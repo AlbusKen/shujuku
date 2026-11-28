@@ -12,9 +12,7 @@ import { isGenerateRawAvailable_ACU, generateRaw_ACU, sendConnectionManagerReque
 import { logDebug_ACU, logError_ACU, logWarn_ACU, normalizeExcludeRules_ACU } from '../../../shared/utils';
 import { applyExcludeRulesToText_ACU, getLatestAIMessageContent_ACU, getPlotFromHistory_ACU, parseIfBlocksInContent_ACU, parseRandomTags_ACU, replaceRandomVariables_ACU } from '../../runtime/helpers-remaining';
 import { replaceDbSqlVariables, withSqlTemplateReadContext_ACU } from '../../runtime/template-vars/sql-query-var';
-import { DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU } from '../../../shared/defaults-json.js';
 import { isSqliteMode } from '../../table/storage-mode';
-import { buildStrictJsonTableFillResponseFormatForData_ACU, cloneStrictPromptSegments_ACU } from './strict-json-table-fill';
 import { preserveNativeToolPostProcessing_ACU, callMainApiChatCompletionText_ACU } from '../api-call';
 import { isConnectionProfileChatCompletion_ACU, isMainApiChatCompletionAvailable_ACU, readMainApiChatCompletionRouting_ACU, sendMainApiChatCompletionRequest_ACU, sendProfileChatCompletionRequest_ACU } from '../../../data/gateways/ai-gateway';
 import { sendCustomApiRequest_ACU } from '../custom-api-transport';
@@ -51,30 +49,8 @@ export class RetryableAiResponseError_ACU extends Error {
     return 'user';
   }
 
-  const STRICT_JSON_PROMPT_LEGACY_TOKEN_DENYLIST_ACU = [
-    'insertRow',
-    'updateRow',
-    'deleteRow',
-    'tableId',
-    'rowIndex',
-  ];
-
-  function warnIfStrictJsonPromptPolluted_ACU(messages: Array<{ role: string; content: string }>) {
-    const hits = new Set<string>();
-    messages.forEach((message) => {
-      const content = String(message?.content || '');
-      STRICT_JSON_PROMPT_LEGACY_TOKEN_DENYLIST_ACU.forEach((token) => {
-        if (content.includes(token)) hits.add(token);
-      });
-    });
-    if (hits.size > 0) {
-      logWarn_ACU(`[严格JSON填表] strict prompt 中检测到 legacy 协议关键词污染：${Array.from(hits).join(', ')}`);
-    }
-  }
-
   export interface RenderTableFillMessagesInput_ACU {
     sourcePromptSegments: Array<{ role: string; content: string }>;
-    strictJsonFillEnabled: boolean;
     sqliteMode: boolean;
     tableFillToolOptIn: boolean;
     chatSnapshot?: any;
@@ -99,15 +75,12 @@ export class RetryableAiResponseError_ACU extends Error {
     input: RenderTableFillMessagesInput_ACU,
   ) {
     const messages: Array<{ role: string; content: string }> = [];
-    let promptSegments = input.sourcePromptSegments;
-    if (!input.strictJsonFillEnabled) {
-        // 默认主段按本次是否真的携带工具对齐：带工具用工具版默认，不带工具用正文 <tableEdit> 格式默认。
-        promptSegments = adaptTableFillPromptSegmentsToToolMode_ACU(promptSegments, input.sqliteMode, toolChannelAvailable);
-        if (!toolChannelAvailable) {
-            logDebug_ACU(input.tableFillToolOptIn
-                ? '[填表] 当前通道无法携带原生工具，降级使用正文 <tableEdit> 格式提示词。'
-                : '[填表] 填表工具调用未开启，使用正文 <tableEdit> 格式提示词。');
-        }
+    // 默认主段按本次是否真的携带工具对齐：带工具用工具版默认，不带工具用正文 <tableEdit> 格式默认。
+    const promptSegments = adaptTableFillPromptSegmentsToToolMode_ACU(input.sourcePromptSegments, input.sqliteMode, toolChannelAvailable);
+    if (!toolChannelAvailable) {
+        logDebug_ACU(input.tableFillToolOptIn
+            ? '[填表] 当前通道无法携带原生工具，降级使用正文 <tableEdit> 格式提示词。'
+            : '[填表] 填表工具调用未开启，使用正文 <tableEdit> 格式提示词。');
     }
 
     let userInfoContent_Table = '';
@@ -210,7 +183,6 @@ export class RetryableAiResponseError_ACU extends Error {
     }
     return withTableFillRetryHistory_ACU(messages, input.tableFillRetryHistory, {
         sqlite: input.sqliteMode,
-        strictJson: input.strictJsonFillEnabled,
         tools: toolChannelAvailable,
     });
   }
@@ -250,13 +222,8 @@ export class RetryableAiResponseError_ACU extends Error {
     // 先用于提示词协议适配；普通请求在异步准备完成后重新读取。
     const initialPresetName = readPresetName();
     const initialChannel = readChannel(initialPresetName);
-    const strictJsonFillEnabled = settings_ACU.strictJsonTableFillEnabled === true;
     const sqliteMode = isSqliteMode();
-    const charCardPromptSetting = strictJsonFillEnabled
-        ? (sqliteMode
-            ? cloneStrictPromptSegments_ACU(settings_ACU.strictJsonSqlCharCardPrompt, DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU)
-            : cloneStrictPromptSegments_ACU(settings_ACU.strictJsonCharCardPrompt, DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU))
-        : settings_ACU.charCardPrompt;
+    const charCardPromptSetting = settings_ACU.charCardPrompt;
 
     let promptSegments = [];
     if (Array.isArray(charCardPromptSetting)) {
@@ -269,7 +236,7 @@ export class RetryableAiResponseError_ACU extends Error {
     const tableFillToolOptIn = settings_ACU.tableFillNativeToolEnabled === true;
     // 判定本次请求实际能否携带填表原生工具：Text Completion 连接与 generateRaw 回退取不回 tool_calls。
     const canUseTools = (channel: ReturnType<typeof getApiConfigByPreset_ACU>) =>
-        !strictJsonFillEnabled && tableFillToolOptIn && isNativeToolChannelAvailable_ACU(channel, forceDirectApi);
+        tableFillToolOptIn && isNativeToolChannelAvailable_ACU(channel, forceDirectApi);
     const initialToolChannelAvailable = canUseTools(initialChannel);
     const sourcePromptSegments = promptSegments;
     // 提取为 renderTableFillMessages_ACU 后的薄委托：闭包捕获全部参数化传入，
@@ -279,7 +246,6 @@ export class RetryableAiResponseError_ACU extends Error {
         toolChannelAvailable,
         {
             sourcePromptSegments,
-            strictJsonFillEnabled,
             sqliteMode,
             tableFillToolOptIn,
             chatSnapshot: options?.chatSnapshot,
@@ -314,38 +280,8 @@ export class RetryableAiResponseError_ACU extends Error {
     const effectiveTavernProfile = apiPresetConfig.tavernProfile;
     const streaming = options?.streaming ?? (settings_ACU.streamingEnabled || false);
 
-    if (strictJsonFillEnabled) {
-        warnIfStrictJsonPromptPolluted_ACU(messages);
-    }
-
-    // 严格 JSON 填表：默认使用 json_schema；DeepSeek 的 OpenAI 协议渠道使用 json_object，
-    // JSON 内部结构仍由既有提示词契约和响应校验约束。
-    // 仅自定义 chat-completions 直连路径能携带（经 custom_include_body 合并进上游请求体）；
-    // tavern 连接预设与主 API（generateRaw）无请求体扩展通道，维持提示词约束。
-    // 后端不支持 response_format 时，用户可在 excludeBodyParams 中填 response_format 剔除。
-    let strictJsonResponseFormat: Record<string, any> | undefined;
-    if (strictJsonFillEnabled) {
-        try {
-            const apiFormat = effectiveApiConfig.customApiFormat || 'openai_compat';
-            const useJsonObject = /deepseek/i.test(String(effectiveApiConfig.model ?? ''))
-                && (apiFormat === 'openai_compat' || apiFormat === 'openai_responses');
-            if (useJsonObject) {
-                strictJsonResponseFormat = { type: 'json_object' };
-            } else {
-                strictJsonResponseFormat = buildStrictJsonTableFillResponseFormatForData_ACU(
-                    sqliteMode,
-                    options?.tableData,
-                    options?.targetSheetKeys,
-                ).responseFormat;
-            }
-        } catch (error) {
-            // schema 构建失败不阻断填表：回退到纯提示词约束。
-            logWarn_ACU('[严格JSON填表] response_format schema 构建失败，本次请求不附加：', error);
-        }
-    }
-    // 正文提取模式挂填表原生工具；严格 JSON 模式已有 response_format 约束，不叠加工具。
     // 自定义直连、Chat Completion 酒馆连接与 Chat Completion 主连接都挂工具；其余通道已降级为正文格式提示词。
-    const tableFillTools = (strictJsonFillEnabled || !tableFillToolChannelAvailable) ? [] : buildTableFillNativeTools_ACU(sqliteMode);
+    const tableFillTools = !tableFillToolChannelAvailable ? [] : buildTableFillNativeTools_ACU(sqliteMode);
     const finalizeTableFillTurn = (turn: AiChatTurn_ACU): string => {
         // 回灌可读的原回复和工具参数，不生成未配对的原生工具历史。
         const rawResponse = [turn.content, ...turn.toolCalls.map(call => `${call.name}(${call.arguments})`)]
@@ -370,9 +306,6 @@ export class RetryableAiResponseError_ACU extends Error {
 
         return await withApiRequestTimeout_ACU(effectiveApiConfig, abortSignal, async (abortSignal) => {
         if (effectiveApiMode === 'tavern') {
-        if (strictJsonResponseFormat) {
-            logDebug_ACU('[严格JSON填表] 酒馆连接预设路径无请求体扩展通道，response_format 未附加，仅靠提示词约束。');
-        }
         const profileId = effectiveTavernProfile;
         if (!profileId) {
             throw new Error('未选择酒馆连接预设。');
@@ -515,9 +448,6 @@ export class RetryableAiResponseError_ACU extends Error {
                 if (directMainText) return directMainText;
                 throw new RetryableAiResponseError_ACU();
             }
-            if (strictJsonResponseFormat) {
-                logDebug_ACU('[严格JSON填表] 主 API（generateRaw）路径无请求体扩展通道，response_format 未附加，仅靠提示词约束。');
-            }
             if (!isGenerateRawAvailable_ACU()) {
                 throw new Error('TavernHelper.generateRaw 函数不存在。请检查酒馆版本。');
             }
@@ -564,12 +494,8 @@ export class RetryableAiResponseError_ACU extends Error {
             const body = buildCustomApiRequestBody_ACU(messages, effectiveApiConfig, {
                 stripModelPrefix: false,
                 streaming,
-                responseFormat: strictJsonResponseFormat,
                 ...(tableFillTools.length ? { tools: tableFillTools } : {}),
             });
-            if (strictJsonResponseFormat) {
-                logDebug_ACU(`[严格JSON填表] 已在请求体附加 ${strictJsonResponseFormat.type} response_format。`);
-            }
 
             logDebug_ACU('ACU: 调用新的后端生成API:', generateUrl, 'Model:', effectiveApiConfig.model);
             // 填表内部请求绕过第三方脚本对生成端点的 fetch 包装（见 data/gateways/pristine-fetch.ts）。

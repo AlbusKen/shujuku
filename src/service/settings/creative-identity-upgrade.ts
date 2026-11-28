@@ -9,8 +9,6 @@ import {
   CREATIVE_IDENTITY_LEGACY_PROMPTS_ACU,
   DEFAULT_CHAR_CARD_PROMPT_ACU,
   DEFAULT_CHAR_CARD_PROMPT_SQL_ACU,
-  DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU,
-  DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU,
   DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU,
   DEFAULT_MERGE_SUMMARY_PROMPT_ACU,
   DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU,
@@ -127,8 +125,6 @@ export function applyCreativeIdentityProfileUpgrade_ACU(settings: Record<string,
   const cardMap = buildContentMap_ACU(
     [legacy.charCard, DEFAULT_CHAR_CARD_PROMPT_ACU],
     [legacy.charCardSql, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU],
-    [legacy.strictJson, DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU],
-    [legacy.strictJsonSql, DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU],
   );
   const plotMap = buildContentMap_ACU(
     [legacy.plotGroup, DEFAULT_PLOT_PROMPT_GROUP_ACU],
@@ -142,10 +138,8 @@ export function applyCreativeIdentityProfileUpgrade_ACU(settings: Record<string,
   const optimizationMap = buildContentMap_ACU([legacy.contentOptimization, DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU]);
 
   let changed = false;
-  for (const key of ['charCardPrompt', 'strictJsonCharCardPrompt', 'strictJsonSqlCharCardPrompt'] as const) {
-    const next = replaceSegments_ACU(settings[key], cardMap);
-    if (next) { settings[key] = next; changed = true; }
-  }
+  const nextCharCardPrompt = replaceSegments_ACU(settings.charCardPrompt, cardMap);
+  if (nextCharCardPrompt) { settings.charCardPrompt = nextCharCardPrompt; changed = true; }
   const plotSettings = upgradePlotSettings_ACU(settings.plotSettings, plotMap, agentMap);
   if (plotSettings) { settings.plotSettings = plotSettings; changed = true; }
   const optimization = upgradePromptHolder_ACU(settings.contentOptimizationSettings, optimizationMap);

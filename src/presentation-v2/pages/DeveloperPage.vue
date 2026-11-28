@@ -16,18 +16,6 @@
       </AcuPanel>
 
       <AcuPanel
-        title="填表高级选项"
-        description="仅在需要严格约束 AI 填表格式时开启，开启后会切到更严格的提示词和解析规则。"
-      >
-        <div class="acu-v2-developer-page__toggle-list">
-          <ToggleRow
-            :item="strictJsonTableFillToggle"
-            @change="settings.setStrictJsonTableFillEnabled($event)"
-          />
-        </div>
-      </AcuPanel>
-
-      <AcuPanel
         :title="developerCopy.panels.formFillRuntime.title"
         :description="developerCopy.panels.formFillRuntime.description"
       >
@@ -83,12 +71,6 @@ const toggles = computed<DeveloperFieldItem[]>(() => [
     value: devOptions.legacyUiMenuVisible.value,
   },
 ]);
-const strictJsonTableFillToggle = computed<DeveloperFieldItem>(() => ({
-  key: "strictJsonTableFillEnabled",
-  label: "严格 JSON 填表响应",
-  description: "默认关闭。开启后要求 AI 按更严格的 JSON 格式输出改表指令。",
-  value: settings.strictJsonTableFillEnabled.value,
-}));
 const maxConcurrentGroups = computed(
   () =>
     settings.numberFields.value.find(

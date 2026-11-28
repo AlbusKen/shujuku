@@ -16,7 +16,6 @@ import { prepareAIInput_ACU } from '../ai/prompt-builder/prompt-prepare';
 import { renderTableFillMessages_ACU } from '../ai/prompt-builder/prompt-api-call';
 import { getApiConfigByPreset_ACU, buildCustomApiRequestBody_ACU, requireResolvedApiPreset_ACU } from '../ai/api-call';
 import { isSqliteMode } from '../table/storage-mode';
-import { cloneStrictPromptSegments_ACU, buildStrictJsonTableFillResponseFormatForData_ACU } from '../ai/prompt-builder/strict-json-table-fill';
 import { buildTableFillNativeTools_ACU } from '../ai/prompt-builder/table-fill-tools';
 import { isNativeToolChannelAvailable_ACU } from '../ai/agent-tool-mode';
 import { estimateTextTk_ACU } from '../../shared/token-estimate';
@@ -31,7 +30,6 @@ import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/
 import { createLorebookReadContext_ACU } from '../worldbook/read-context';
 import { peekChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
 import { getChatSheetGuideDataForIsolationKey_ACU, getCurrentChatTemplateScopeState_ACU } from '../template/chat-scope';
-import { DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU } from '../../shared/defaults-json.js';
 import { evaluatePromptPreviewGate_ACU } from './prompt-preview-gate';
 import { sanitizeApiRequestBodyForPreview_ACU } from './prompt-preview-sanitize';
 import {
@@ -270,13 +268,8 @@ async function renderPreviewRequest_ACU(
 
     const initialPresetName = readPresetName();
     const initialChannel = readChannel(initialPresetName);
-    const strictJsonFillEnabled = (settings_ACU as any).strictJsonTableFillEnabled === true;
     const sqliteMode = isSqliteMode();
-    const charCardPromptSetting = strictJsonFillEnabled
-        ? (sqliteMode
-            ? cloneStrictPromptSegments_ACU((settings_ACU as any).strictJsonSqlCharCardPrompt, DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU)
-            : cloneStrictPromptSegments_ACU((settings_ACU as any).strictJsonCharCardPrompt, DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU))
-        : (settings_ACU as any).charCardPrompt;
+    const charCardPromptSetting = (settings_ACU as any).charCardPrompt;
     let promptSegments: any[] = [];
     if (Array.isArray(charCardPromptSetting)) {
         promptSegments = charCardPromptSetting;
@@ -285,12 +278,11 @@ async function renderPreviewRequest_ACU(
     }
     const tableFillToolOptIn = (settings_ACU as any).tableFillNativeToolEnabled === true;
     const canUseTools = (channel: ReturnType<typeof getApiConfigByPreset_ACU>) =>
-        !strictJsonFillEnabled && tableFillToolOptIn && isNativeToolChannelAvailable_ACU(channel, forceDirectApi);
+        tableFillToolOptIn && isNativeToolChannelAvailable_ACU(channel, forceDirectApi);
     const initialToolChannelAvailable = canUseTools(initialChannel);
 
     let messages = await renderTableFillMessages_ACU(dynamicContent, initialToolChannelAvailable, {
         sourcePromptSegments: promptSegments,
-        strictJsonFillEnabled,
         sqliteMode,
         tableFillToolOptIn,
         tableData,
@@ -303,7 +295,6 @@ async function renderPreviewRequest_ACU(
     if (tableFillToolChannelAvailable !== initialToolChannelAvailable) {
         messages = await renderTableFillMessages_ACU(dynamicContent, tableFillToolChannelAvailable, {
             sourcePromptSegments: promptSegments,
-            strictJsonFillEnabled,
             sqliteMode,
             tableFillToolOptIn,
             tableData,
@@ -322,31 +313,10 @@ async function renderPreviewRequest_ACU(
     }
     const streaming = options.streaming ?? ((settings_ACU as any).streamingEnabled || false);
 
-    let strictJsonResponseFormat: Record<string, any> | undefined;
-    if (strictJsonFillEnabled) {
-        try {
-            const apiFormat = effectiveApiConfig.customApiFormat || 'openai_compat';
-            const useJsonObject = /deepseek/i.test(String(effectiveApiConfig.model ?? ''))
-                && (apiFormat === 'openai_compat' || apiFormat === 'openai_responses');
-            if (useJsonObject) {
-                strictJsonResponseFormat = { type: 'json_object' };
-            } else {
-                strictJsonResponseFormat = buildStrictJsonTableFillResponseFormatForData_ACU(
-                    sqliteMode,
-                    tableData,
-                    plan.targetSheetKeys,
-                ).responseFormat;
-            }
-        } catch (error) {
-            // schema 构建失败不阻断预览：回退到纯提示词约束（与真实请求同语义）。
-            strictJsonResponseFormat = undefined;
-        }
-    }
-    const tableFillTools = (strictJsonFillEnabled || !tableFillToolChannelAvailable) ? [] : buildTableFillNativeTools_ACU(sqliteMode);
+    const tableFillTools = !tableFillToolChannelAvailable ? [] : buildTableFillNativeTools_ACU(sqliteMode);
     const requestBody = buildCustomApiRequestBody_ACU(messages, effectiveApiConfig, {
         stripModelPrefix: false,
         streaming,
-        responseFormat: strictJsonResponseFormat,
         ...(tableFillTools.length ? { tools: tableFillTools } : {}),
     });
     return { messages, presetName: String(effectiveTableApiPreset || ''), requestBody };

@@ -24,7 +24,6 @@ const {
     mockSettings: {
       tableApiPreset: 'preset-main',
       charCardPrompt: [{ role: 'SYSTEM', content: '系统 $0' }],
-      strictJsonTableFillEnabled: false,
       tableFillNativeToolEnabled: false,
       streamingEnabled: false,
       autoUpdateTokenThreshold: 10,
@@ -141,17 +140,6 @@ vi.mock('../../../src/shared/utils', async importOriginal => ({
     sheet_1: { name: '背包表', updateConfig: { groupId: 2 } },
   })),
   isSummaryOrOutlineTable_ACU: vi.fn(() => false),
-}));
-
-vi.mock('../../../src/shared/defaults-json.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../../../src/shared/defaults-json.js')>(),
-  DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU: [],
-  DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU: [],
-}));
-
-vi.mock('../../../src/service/ai/prompt-builder/strict-json-table-fill', () => ({
-  cloneStrictPromptSegments_ACU: vi.fn(() => []),
-  buildStrictJsonTableFillResponseFormatForData_ACU: vi.fn(() => ({ responseFormat: { type: 'json_schema' } })),
 }));
 
 vi.mock('../../../src/service/ai/prompt-builder/table-fill-tools', async importOriginal => ({
@@ -338,7 +326,6 @@ describe('previewTableFillPrompt_ACU', () => {
     expect(mockRenderMessages).toHaveBeenCalled();
     const input = mockRenderMessages.mock.calls[0][2] as any;
     expect(input.sourcePromptSegments).toEqual(mockSettings.charCardPrompt);
-    expect(input.strictJsonFillEnabled).toBe(false);
     expect(input.sqliteMode).toBe(false);
   });
 

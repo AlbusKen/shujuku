@@ -226,113 +226,6 @@ DELETE FROM table_name WHERE row_id = 2;
     return `${content.slice(0, start)}${replacement}${content.slice(end)}`;
   }
 
-  function buildStrictJsonNativePrompt_ACU(content) {
-    let next = replaceSection_ACU(content, '## 输出格式（严格执行）', '## 关键规则', `## 输出格式（严格执行）
-
-回复内容必须是一个合法 JSON 对象，且只能包含这个 JSON 对象本身；不要输出 <thought>、<content>、<tableEdit> 或 Markdown 代码块。
-
-你必须在内部完成原本 <thought> 中要求的全部分析，但不要把思考过程写入最终回复。
-
-JSON 根对象必须使用以下结构：
-{"format":"table_edit_ops_v1","ops":[]}
-
-ops 只允许 insert、update、delete 三种操作。
-
-insert 格式：
-{"op":"insert","sheet":"表格名","row":{"字段名":"字段值"}}
-
-update 格式：
-{"op":"update","sheet":"表格名","where":{"字段名":"定位值"},"set":{"字段名":"新值"}}
-
-delete 格式：
-{"op":"delete","sheet":"表格名","where":{"字段名":"定位值"}}
-
-如果没有任何修改，输出：
-{"format":"table_edit_ops_v1","ops":[]}
-
-针对纪要表的额外规则：如果<当前表格数据>里存在纪要表，那么本轮就必须对其进行插入一条新的总结记录。
-日志与纪要语气校准：你在思考纪要时，必须区分“正常恋爱互动”与“暗黑主从文风”。你可以使用正常的交流词汇（如：提议、要求、同意、拒绝、引导、配合、安抚），但【绝对禁止】将情侣间的普通调情与互动过度解读为“权力掌控”、“剥夺反抗”、“精神支配”、“屈服”等单向压迫词汇！
-
-`);
-    next = next.replace('5. 使用insertRow添加新行，updateRow更新已有行，deleteRow删除行', '5. 使用 JSON ops 添加、更新或删除行：insert 表示添加新行，update 表示更新已有行，delete 表示删除行');
-    next = replaceSection_ACU(next, '## 格式要点', '现在开始按此格式执行填表任务。', `## JSON 格式要点
-- 必须输出合法 JSON 对象，不能在 JSON 前后添加任何说明文字
-- JSON 字符串必须使用双引号
-- sheet 必须从当前表格数据列出的表格名或 sheet 标识中复制
-- row、where、set 里的字段名必须从对应表格表头中逐字复制，禁止使用数字列号
-- update/delete 必须使用 where 定位唯一行；如果可能匹配多行，必须增加定位字段
-- 字段值内部需要出现双引号时必须按 JSON 规则转义为\\"
-- 字段值内部需要换行时必须写成\\n，不能直接输出真实换行
-- 如果一句话里含有很多引号，优先改写措辞，尽量避免在 JSON 值里直接嵌套引号
-
-`);
-    return next.replace('现在开始按此格式执行填表任务。', '现在开始按此 JSON 格式执行填表任务。');
-  }
-
-  function buildStrictJsonSqlPrompt_ACU(content) {
-    let next = replaceSection_ACU(content, '## 输出格式（严格执行）', '## 关键规则', `## 输出格式（严格执行）
-
-回复内容必须是一个合法 JSON 对象，且只能包含这个 JSON 对象本身；不要输出 <thought>、<content>、<tableEdit> 或 Markdown 代码块。
-
-你必须在内部完成原本 <thought> 中要求的全部分析，但不要把思考过程写入最终回复。
-
-JSON 根对象必须使用以下结构：
-{"format":"table_edit_sql_v1","sql":""}
-
-sql 必须是字符串，内容是按下文 DDL、Note 和 SQL 编写原则生成的完整 SQL 脚本，可包含多条 INSERT、UPDATE 或 DELETE。
-
-如果没有任何修改，输出：
-{"format":"table_edit_sql_v1","sql":""}
-
-针对纪要表的额外规则：如果<当前表格数据>里存在纪要表，那么本轮就必须对其进行插入一条新的总结记录。
-日志与纪要语气校准：你在思考纪要时，必须区分"正常恋爱互动"与"暗黑主从文风"。你可以使用正常的交流词汇（如：提议、要求、同意、拒绝、引导、配合、安抚），但【绝对禁止】将情侣间的普通调情与互动过度解读为"权力掌控"、"剥夺反抗"、"精神支配"、"屈服"等单向压迫词汇！
-
-`);
-    next = replaceSection_ACU(next, '## SQL 格式要点', '现在开始按此格式执行填表任务。', `## SQL 与 JSON 格式要点
-- 字符串值使用单引号包裹，如 '角色A'
-- 如果字符串值内部包含单引号，使用两个单引号转义，如 '秉持''谁欺负我就打谁''的信念'
-- 数值列直接写数字，不加引号
-- 每条 SQL 语句以分号结尾
-- 多条语句之间用换行分隔；写入 JSON 的 sql 字符串时，换行必须按 JSON 规则表示为\\n
-- 表名和列名使用英文（参照 CREATE TABLE 中的定义）
-- 禁止使用 BEGIN/COMMIT/ROLLBACK 等事务语句，系统会自动处理事务
-- 禁止使用 DROP TABLE / ALTER TABLE / CREATE TABLE 等结构变更语句
-- 必须输出合法 JSON 对象，不能在 JSON 前后添加任何说明文字
-- JSON 字符串必须使用双引号；sql 字符串内部如需双引号必须按 JSON 规则转义为\\"
-
-`);
-    return next.replace('现在开始按此格式执行填表任务。', '现在开始按此 JSON 格式执行填表任务。');
-  }
-
-  export const DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU = DEFAULT_CHAR_CARD_PROMPT_ACU.map(segment => {
-    if (segment.mainSlot === 'A' || segment.isMain) {
-      return {
-        ...segment,
-        // 严格 JSON 默认从工具化前的旧主段派生，保持其内容与历史版本逐字一致。
-        content: buildStrictJsonNativePrompt_ACU(TABLE_FILL_MAIN_PROMPT_HISTORY_ACU.native[0])
-      };
-    }
-    if (segment.isMain2) return { ...segment };
-    if (segment.role === 'assistant' && typeof segment.content === 'string' && segment.content.includes('<thought>')) {
-      return { ...segment, content: '收到，我将只返回指定 JSON 对象。' };
-    }
-    return { ...segment };
-  });
-
-  export const DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU = DEFAULT_CHAR_CARD_PROMPT_SQL_ACU.map(segment => {
-    if (segment.mainSlot === 'A' || segment.isMain) {
-      return {
-        ...segment,
-        content: buildStrictJsonSqlPrompt_ACU(TABLE_FILL_MAIN_PROMPT_HISTORY_ACU.sql[0])
-      };
-    }
-    if (segment.isMain2) return { ...segment };
-    if (segment.role === 'assistant' && typeof segment.content === 'string' && segment.content.includes('<thought>')) {
-      return { ...segment, content: '收到，我将只返回指定 JSON 对象。' };
-    }
-    return { ...segment };
-  });
-
   // --- [默认表模板] 从拆分的独立文件组装 ---
   import { buildDefaultTableTemplateString_ACU, buildOriginalDefaultTableTemplateString_ACU } from "./table-defaults/index.js";
   export const ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU = buildOriginalDefaultTableTemplateString_ACU();
@@ -817,8 +710,6 @@ $CONTENT
   export const CREATIVE_IDENTITY_LEGACY_PROMPTS_ACU = Object.freeze({
     charCard: cloneLegacyPrompt_ACU(DEFAULT_CHAR_CARD_PROMPT_ACU),
     charCardSql: cloneLegacyPrompt_ACU(DEFAULT_CHAR_CARD_PROMPT_SQL_ACU),
-    strictJson: cloneLegacyPrompt_ACU(DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU),
-    strictJsonSql: cloneLegacyPrompt_ACU(DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU),
     plotGroup: cloneLegacyPrompt_ACU(DEFAULT_PLOT_PROMPT_GROUP_ACU),
     timeRecallTask: cloneLegacyPrompt_ACU(DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.plotTasks[0].promptGroup).map((segment, index, group) => index === group.length - 1 ? { ...segment, role: 'assistant', content: '收到，天之音开始执行！' } : segment),
     timeRecallGroup: cloneLegacyPrompt_ACU(DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.promptGroup).map((segment, index, group) => index === group.length - 1 ? { ...segment, role: 'assistant', content: '收到，天之音开始执行！' } : segment),
@@ -835,8 +726,6 @@ $CONTENT
 
   applyFirstCreativeIdentity_ACU(DEFAULT_CHAR_CARD_PROMPT_ACU, '表格数据');
   applyFirstCreativeIdentity_ACU(DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, '表格数据');
-  applyFirstCreativeIdentity_ACU(DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU, '表格数据');
-  applyFirstCreativeIdentity_ACU(DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU, '表格数据');
   applyFirstCreativeIdentity_ACU(DEFAULT_PLOT_PROMPT_GROUP_ACU, '剧情记忆召回');
   applyFirstCreativeIdentity_ACU(DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.plotTasks[0].promptGroup, '记忆召回');
   applyFirstCreativeIdentity_ACU(DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.promptGroup, '记忆召回');

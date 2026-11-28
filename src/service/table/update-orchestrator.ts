@@ -89,7 +89,6 @@ export function resolveTableApiPresetOverride_ACU(tableName: any): string {
 import { checkIfFirstTimeInit_ACU, ensureLegacyStorageMigratedBeforeWrite_ACU } from './table-service';
 import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, buildReplacementPurgedCandidateChat_ACU, collectV2FullCheckpointIndices_ACU, hasAnyV2Checkpoint_ACU } from './storage-frame-v2-persist';
 import { parseAndApplyTableEditsToData_ACU, prepareAIInput_ACU } from '../ai/prompt-builder';
-import { extractStrictJsonTableFillResponse_ACU } from '../ai/prompt-builder/strict-json-table-fill';
 import {
     extractTableEditTagContent_ACU,
     isEmptyOrSqlCommentOnlyTableEdit_ACU,
@@ -1544,29 +1543,12 @@ export async function collectGroupFillResponse_ACU(
                 throw new ModelOutputRetryError_ACU(`填表模型输出过短 (${aiResponse.length} 字符)，低于填表输出最小长度 (${minResponseLength} 字符)`);
             }
             let normalizedAiResponse = aiResponse;
-            let tableEditText = '';
-            if (settings_ACU.strictJsonTableFillEnabled === true) {
-                const extracted = extractStrictJsonTableFillResponse_ACU(aiResponse, {
-                    sqlite: isSqliteMode(),
-                    tableData: job.baseSnapshot,
-                    targetSheetKeys: job.targetSheetKeys,
-                });
-                if (!extracted.ok) {
-                    diagnoseResponse('strict_json_response_invalid');
-                    throw new ModelOutputRetryError_ACU(extracted.retryHint || extracted.error || '严格 JSON 填表响应格式无效');
-                }
-                normalizedAiResponse = extracted.normalizedResponse || aiResponse;
-                tableEditText = isSqliteMode()
-                    ? normalizeTableEditContent_ACU(extracted.tableEditText || '')
-                    : (extracted.tableEditText || '').trim();
-            } else {
-                const extractedTagContent = extractTableEditTagContent_ACU(aiResponse);
-                if (extractedTagContent === null) {
-                    diagnoseResponse('table_edit_block_missing');
-                    throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
-                }
-                tableEditText = extractedTagContent;
+            const extractedTagContent = extractTableEditTagContent_ACU(aiResponse);
+            if (extractedTagContent === null) {
+                diagnoseResponse('table_edit_block_missing');
+                throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
             }
+            const tableEditText = extractedTagContent;
             if (isSqliteMode() && tableEditText && isSqlContent(tableEditText)) {
                 try {
                     // 隐藏列保护使用请求前冻结的 live runtime schema 证据，而不是 baseSnapshot：

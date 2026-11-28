@@ -19,7 +19,7 @@ import { isTakeoverEnabled_ACU } from '../../shared/takeover-control';
 
 // ═══ 业务状态 + 门控逻辑（保留在本文件） ═══
 
-import { DEFAULT_CHAR_CARD_PROMPT_ACU, DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU, DEFAULT_PLOT_SETTINGS_ACU } from '../../shared/defaults-json.js';
+import { DEFAULT_CHAR_CARD_PROMPT_ACU, DEFAULT_PLOT_SETTINGS_ACU } from '../../shared/defaults-json.js';
 import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU } from '../../shared/defaults';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { configureContextToolTransport_ACU } from '../../data/gateways/context-tool-transport';
@@ -256,7 +256,6 @@ export let settings_ACU: any = {
     apiPresetBindingsByChat: {},
     tableApiPreset: '',
     plotApiPreset: '',
-    strictJsonTableFillEnabled: false,
     // 默认关闭：部分渠道只要请求体带 tools 字段就直接报错，开启前需确认渠道支持工具调用。
     tableFillNativeToolEnabled: false,
     // 续写 / 推演的工具方案全局开关；关闭时请求不带 tools，提示词为纯 JSON 版。
@@ -269,8 +268,6 @@ export let settings_ACU: any = {
     // [新增] 按表格名称保存的表级 API 预设覆盖（key=标准化表名, value=presetName）
     tableApiPresetOverridesByName: {} as Record<string, string>,
     charCardPrompt: DEFAULT_CHAR_CARD_PROMPT_ACU,
-    strictJsonCharCardPrompt: DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU,
-    strictJsonSqlCharCardPrompt: DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU,
     // [AI 改表助手] 可编辑提示词卡片段（空数组 = 使用默认硬编码提示词）
     templateAssistantPromptSegments: [] as any[],
     autoUpdateThreshold: DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
@@ -298,7 +295,6 @@ export let settings_ACU: any = {
     apiPresetContextToolBackfillVersion: '',
     creativeIdentityPromptUpgradeVersion: '',
     templateAssistantPromptForceDefaultVersion: '',
-    strictJsonTableFillForceDisableVersion: '',
     tableContextExtractTags: '',
     tableContextExtractRules: [],
     tableContextExcludeTags: '',

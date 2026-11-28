@@ -135,9 +135,7 @@ vi.mock('../../../src/shared/defaults-json.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../../src/shared/defaults-json.js')>(),
   DEFAULT_BUILTIN_PLOT_PRESETS_ACU: [{ name: '时间召回', _acuBuiltinPresetId: 'time-recall', _acuBuiltinPresetVersion: 'test' }],
   DEFAULT_CHAR_CARD_PROMPT_ACU: [{ role: 'USER', content: '默认提示词' }],
-  DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU: [{ role: 'USER', content: '默认 strict json 提示词' }],
   DEFAULT_CHAR_CARD_PROMPT_SQL_ACU: [{ role: 'USER', content: '默认 sql 提示词' }],
-  DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU: [{ role: 'USER', content: '默认 sql strict json 提示词' }],
   TABLE_FILL_MAIN_PROMPT_HISTORY_ACU: { native: ['旧默认原生主段'], sql: ['旧默认 sql 主段'] },
   DEFAULT_MERGE_SUMMARY_PROMPT_ACU: '默认合并提示词',
   DEFAULT_PLOT_SETTINGS_ACU: { enabled: false },
@@ -157,7 +155,6 @@ vi.mock('../../../src/shared/defaults', () => ({
   TABLE_FILL_TOOL_DEFAULT_OFF_VERSION_ACU: 'test-table-fill-tool-default-off',
   API_PRESET_CONTEXT_TOOL_BACKFILL_VERSION_ACU: 'test-api-preset-context-tool-backfill',
   TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU: 'test-template-assistant-prompt-force-default',
-  STRICT_JSON_TABLE_FILL_FORCE_DISABLE_VERSION_ACU: 'test-strict-json-force-disable',
   STREAMING_FORCE_DISABLE_VERSION_ACU: 'test-streaming-force-disable',
   VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU: 'spv3.6.3-keyword-prompt-content-based-refresh',
   VECTOR_MEMORY_SOURCE_TEXT_UPGRADE_VERSION_ACU: 'spv9.2-chronicle-source-text',
@@ -379,16 +376,12 @@ beforeEach(() => {
   mockSettings.dataIsolationEnabled = false;
   mockSettings.storageMode = 'native';
   mockSettings.charCardPrompt = [];
-  mockSettings.strictJsonCharCardPrompt = [];
-  mockSettings.strictJsonSqlCharCardPrompt = [];
   mockSettings.mergeSummaryPrompt = '';
   mockSettings.plotSettings = { plotWorldbookConfig: null };
   mockSettings.plotPresetBindings = {};
   mockSettings.currentTemplatePresetName = '';
   mockSettings.tableTemplateDefaultsRefreshVersion = '';
   mockSettings.tableFillPromptForceDefaultVersion = '';
-  mockSettings.strictJsonTableFillEnabled = false;
-  mockSettings.strictJsonTableFillForceDisableVersion = '';
   mockSettings.maxConcurrentGroups = 1;
   mockSettings.zeroTkOccupyModeDefault = false;
   mockSettings.characterSettings = {};
@@ -1230,43 +1223,31 @@ describe('loadSettings_ACU', () => {
     expect(mockSettings.tableTemplateDefaultsRefreshVersion).toBe('test-table-defaults-refresh');
   });
 
-  it('一次性强制关闭历史严格 JSON 填表开关并写入 marker', () => {
+  it('加载旧配置时自动清除已移除的严格 JSON 遗留字段', () => {
     mockReadProfileSettings.mockReturnValue({
       strictJsonTableFillEnabled: true,
+      strictJsonCharCardPrompt: [{ role: 'USER', content: '旧提示词' }],
+      strictJsonSqlCharCardPrompt: [{ role: 'USER', content: '旧 sql 提示词' }],
+      strictJsonTableFillForceDisableVersion: 'legacy-marker',
     });
 
     loadSettings_ACU();
 
-    expect(mockSettings.strictJsonTableFillEnabled).toBe(false);
-    expect(mockSettings.strictJsonTableFillForceDisableVersion)
-      .toBe('test-strict-json-force-disable');
+    expect(mockSettings).not.toHaveProperty('strictJsonTableFillEnabled');
+    expect(mockSettings).not.toHaveProperty('strictJsonCharCardPrompt');
+    expect(mockSettings).not.toHaveProperty('strictJsonSqlCharCardPrompt');
+    expect(mockSettings).not.toHaveProperty('strictJsonTableFillForceDisableVersion');
   });
 
-  it('已记录严格 JSON 关闭 marker 后保留用户后续重新开启的设置', () => {
-    mockReadProfileSettings.mockReturnValue({
-      strictJsonTableFillEnabled: true,
-      strictJsonTableFillForceDisableVersion: 'test-strict-json-force-disable',
-      tableFillPromptForceDefaultVersion: 'test-prompt-force-default',
-    });
-
-    loadSettings_ACU();
-
-    expect(mockSettings.strictJsonTableFillEnabled).toBe(true);
-  });
-
-  it('一次性强制恢复会覆盖用户自定义的原生与严格 JSON 填表提示词', () => {
+  it('一次性强制恢复会覆盖用户自定义的填表提示词', () => {
     mockReadProfileSettings.mockReturnValue({
       storageMode: 'native',
       charCardPrompt: [{ role: 'USER', content: '用户自定义提示词', enabled: false }],
-      strictJsonCharCardPrompt: [{ role: 'USER', content: '用户自定义 strict json 提示词' }],
-      strictJsonSqlCharCardPrompt: [{ role: 'USER', content: '用户自定义 sql strict json 提示词' }],
     });
 
     loadSettings_ACU();
 
     expect(mockSettings.charCardPrompt).toEqual([{ role: 'USER', content: '默认提示词' }]);
-    expect(mockSettings.strictJsonCharCardPrompt).toEqual([{ role: 'USER', content: '默认 strict json 提示词' }]);
-    expect(mockSettings.strictJsonSqlCharCardPrompt).toEqual([{ role: 'USER', content: '默认 sql strict json 提示词' }]);
     expect(mockSettings.tableFillPromptForceDefaultVersion).toBe('test-prompt-force-default');
   });
 
@@ -1329,21 +1310,21 @@ describe('loadSettings_ACU', () => {
 
   it('多个一次性升级在加载结束合并为一次设置保存', () => {
     mockReadProfileSettings.mockReturnValue({
-      strictJsonTableFillEnabled: true,
       templateAssistantPromptSegments: [{ role: 'SYSTEM', content: '历史自定义', deletable: false }],
       charCardPrompt: [{ role: 'USER', content: '用户自定义提示词' }],
     });
 
     loadSettings_ACU();
 
-    expect(mockSettings.strictJsonTableFillForceDisableVersion).toBe('test-strict-json-force-disable');
     expect(mockSettings.tableFillPromptForceDefaultVersion).toBe('test-prompt-force-default');
     expect(mockSettings.templateAssistantPromptForceDefaultVersion).toBe('test-template-assistant-prompt-force-default');
     expect(mockPersistSettingsToStorage).toHaveBeenCalledTimes(1);
   });
 
   it('加载期统一保存失败时不抛错，下一次加载重试', () => {
-    mockReadProfileSettings.mockReturnValue({ strictJsonTableFillEnabled: true });
+    mockReadProfileSettings.mockReturnValue({
+      charCardPrompt: [{ role: 'USER', content: '用户自定义提示词' }],
+    });
     mockPersistSettingsToStorage.mockReturnValue(false);
 
     expect(() => loadSettings_ACU()).not.toThrow();

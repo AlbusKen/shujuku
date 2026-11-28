@@ -7,8 +7,8 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { STORAGE_KEY_ALL_SETTINGS_ACU, STORAGE_KEY_CUSTOM_TEMPLATE_ACU, normalizeIsolationCode_ACU } from '../../shared/data-constants';
-import { DEFAULT_BUILTIN_PLOT_PRESETS_ACU, DEFAULT_CHAR_CARD_PROMPT_ACU, DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_PLOT_SETTINGS_ACU, DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_TABLE_TEMPLATE_ACU, ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
-import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, STRICT_JSON_TABLE_FILL_FORCE_DISABLE_VERSION_ACU, SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION_ACU, TABLE_FILL_PROMPT_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_PROFILE_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU, TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU, TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU, VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU, VECTOR_MEMORY_LEGACY_MIN_SCORE_DEFAULTS_ACU, VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU, VECTOR_MEMORY_RECALL_PARAMS_FORCE_OVERRIDE_VERSION_ACU, VECTOR_MEMORY_SOURCE_TEXT_UPGRADE_VERSION_ACU, buildDefaultAgentWorldbookControl_ACU, buildDefaultAgentWorldbookPromptTemplates_ACU, buildDefaultPlotWorldbookConfig_ACU, buildDefaultContentOptimizationPromptGroup_ACU, defaultWorldbookConfig_ACU, defaultVectorMemoryConfig_ACU } from '../../shared/defaults';
+import { DEFAULT_BUILTIN_PLOT_PRESETS_ACU, DEFAULT_CHAR_CARD_PROMPT_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_PLOT_SETTINGS_ACU, DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_TABLE_TEMPLATE_ACU, ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
+import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION_ACU, TABLE_FILL_PROMPT_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_PROFILE_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU, TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU, TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU, VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU, VECTOR_MEMORY_LEGACY_MIN_SCORE_DEFAULTS_ACU, VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU, VECTOR_MEMORY_RECALL_PARAMS_FORCE_OVERRIDE_VERSION_ACU, VECTOR_MEMORY_SOURCE_TEXT_UPGRADE_VERSION_ACU, buildDefaultAgentWorldbookControl_ACU, buildDefaultAgentWorldbookPromptTemplates_ACU, buildDefaultPlotWorldbookConfig_ACU, buildDefaultContentOptimizationPromptGroup_ACU, defaultWorldbookConfig_ACU, defaultVectorMemoryConfig_ACU } from '../../shared/defaults';
 import { addDataIsolationHistory_ACU, ensureProfileExists_ACU, normalizeDataIsolationHistory_ACU } from '../../data/repositories/isolation-repo';
 import { TABLE_FILL_MAIN_PROMPT_HISTORY_ACU } from '../../shared/defaults-json.js';
 import { STREAMING_FORCE_DISABLE_VERSION_ACU, TABLE_FILL_TOOL_PROMPT_UPGRADE_VERSION_ACU, TABLE_FILL_TOOL_DEFAULT_OFF_VERSION_ACU, API_PRESET_CONTEXT_TOOL_BACKFILL_VERSION_ACU } from '../../shared/defaults';
@@ -645,6 +645,10 @@ function loadSettingsFromStorage_ACU(): void {
               
               // Deep merge saved settings into defaults to ensure new properties are added
               _set_settings_ACU(deepMerge_ACU(defaultSettings, savedSettings));
+              delete settings_ACU.strictJsonTableFillEnabled;
+              delete settings_ACU.strictJsonCharCardPrompt;
+              delete settings_ACU.strictJsonSqlCharCardPrompt;
+              delete settings_ACU.strictJsonTableFillForceDisableVersion;
 
               // [剧情推进] 迁移/兜底：确保 plotWorldbookConfig 存在且结构完整
               if (!settings_ACU.plotSettings) settings_ACU.plotSettings = JSON.parse(JSON.stringify(DEFAULT_PLOT_SETTINGS_ACU));
@@ -959,7 +963,6 @@ function loadSettingsFromStorage_ACU(): void {
       try {
           forceApiPromptPostProcessingOnce_ACU();
           refreshDefaultTableTemplateOnce_ACU(activeCode);
-          forceDisableStrictJsonTableFillOnce_ACU();
           forceDefaultTableFillPromptsOnce_ACU();
           upgradeTableFillToolPromptOnce_ACU();
           degradeTableFillToolPromptOnce_ACU();
@@ -1141,24 +1144,6 @@ function refreshDefaultTableTemplateOnce_ACU(activeCode: string) {
   }
 
 /**
- * 一次性将历史用户保留的严格 JSON 填表开关关闭。
- * marker 写入后不再执行，用户仍可在高级设置中重新开启。
- */
-function forceDisableStrictJsonTableFillOnce_ACU() {
-      try {
-          if (!settings_ACU || typeof settings_ACU !== 'object') return;
-          if (settings_ACU.strictJsonTableFillForceDisableVersion === STRICT_JSON_TABLE_FILL_FORCE_DISABLE_VERSION_ACU) return;
-
-          settings_ACU.strictJsonTableFillEnabled = false;
-          settings_ACU.strictJsonTableFillForceDisableVersion = STRICT_JSON_TABLE_FILL_FORCE_DISABLE_VERSION_ACU;
-          saveSettingsOrDefer_ACU();
-          logDebug_ACU(`[严格 JSON 填表] 已一次性关闭并记录版本: ${STRICT_JSON_TABLE_FILL_FORCE_DISABLE_VERSION_ACU}`);
-      } catch (error) {
-          logWarn_ACU('[严格 JSON 填表] 一次性关闭失败:', error);
-      }
-  }
-
-/**
  * [spv8.9.2] 一次性强制恢复全部填表提示词为当前版本默认值。
  * marker 写入后不再执行，用户后续仍可正常自定义。
  */
@@ -1170,8 +1155,6 @@ function forceDefaultTableFillPromptsOnce_ACU() {
           settings_ACU.charCardPrompt = cloneDefaultValue_ACU(
               settings_ACU.storageMode === 'sqlite' ? DEFAULT_CHAR_CARD_PROMPT_SQL_ACU : DEFAULT_CHAR_CARD_PROMPT_ACU,
           );
-          settings_ACU.strictJsonCharCardPrompt = cloneDefaultValue_ACU(DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU);
-          settings_ACU.strictJsonSqlCharCardPrompt = cloneDefaultValue_ACU(DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU);
           settings_ACU.tableFillPromptForceDefaultVersion = TABLE_FILL_PROMPT_FORCE_DEFAULT_VERSION_ACU;
           saveSettingsOrDefer_ACU();
           logDebug_ACU(`[填表提示词] 已一次性强制恢复默认提示词并记录版本: ${TABLE_FILL_PROMPT_FORCE_DEFAULT_VERSION_ACU}`);
@@ -1257,7 +1240,7 @@ function degradeTableFillToolPromptOnce_ACU() {
 function upgradeCreativeIdentityPromptsOnce_ACU() {
       if (!settings_ACU || typeof settings_ACU !== 'object') return;
       if (settings_ACU.creativeIdentityPromptUpgradeVersion === CREATIVE_IDENTITY_PROMPT_UPGRADE_VERSION_ACU) return;
-      const keys = ['charCardPrompt', 'strictJsonCharCardPrompt', 'strictJsonSqlCharCardPrompt', 'plotSettings', 'contentOptimizationSettings', 'mergeSummaryPrompt'] as const;
+      const keys = ['charCardPrompt', 'plotSettings', 'contentOptimizationSettings', 'mergeSummaryPrompt'] as const;
       const previous = keys.map(key => [key, (settings_ACU as any)[key]] as const);
       const previousVersion = settings_ACU.creativeIdentityPromptUpgradeVersion;
       try {
@@ -1346,8 +1329,6 @@ function forceUserPrefillProfilePromptsOnce_ACU() {
       const code = normalizeIsolationCode_ACU(settings_ACU.dataIsolationCode || globalMeta_ACU.activeIsolationCode || '');
       const previous = {
           charCardPrompt: settings_ACU.charCardPrompt,
-          strictJsonCharCardPrompt: settings_ACU.strictJsonCharCardPrompt,
-          strictJsonSqlCharCardPrompt: settings_ACU.strictJsonSqlCharCardPrompt,
           plotSettings: settings_ACU.plotSettings,
           version: settings_ACU.userPrefillProfileForceDefaultVersion,
       };
@@ -1355,8 +1336,6 @@ function forceUserPrefillProfilePromptsOnce_ACU() {
           settings_ACU.charCardPrompt = cloneDefaultValue_ACU(
               settings_ACU.storageMode === 'sqlite' ? DEFAULT_CHAR_CARD_PROMPT_SQL_ACU : DEFAULT_CHAR_CARD_PROMPT_ACU,
           );
-          settings_ACU.strictJsonCharCardPrompt = cloneDefaultValue_ACU(DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU);
-          settings_ACU.strictJsonSqlCharCardPrompt = cloneDefaultValue_ACU(DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU);
           if (!settings_ACU.plotSettings || typeof settings_ACU.plotSettings !== 'object') {
               settings_ACU.plotSettings = cloneDefaultValue_ACU(DEFAULT_PLOT_SETTINGS_ACU);
           }
@@ -1366,8 +1345,6 @@ function forceUserPrefillProfilePromptsOnce_ACU() {
           logDebug_ACU(`[提示词预填充] 已一次性覆盖 profile 默认组: ${USER_PREFILL_PROFILE_FORCE_DEFAULT_VERSION_ACU}`);
       } catch (error) {
           settings_ACU.charCardPrompt = previous.charCardPrompt;
-          settings_ACU.strictJsonCharCardPrompt = previous.strictJsonCharCardPrompt;
-          settings_ACU.strictJsonSqlCharCardPrompt = previous.strictJsonSqlCharCardPrompt;
           settings_ACU.plotSettings = previous.plotSettings;
           settings_ACU.userPrefillProfileForceDefaultVersion = previous.version;
           logWarn_ACU('[提示词预填充] profile 覆盖未保存，下一次加载重试:', error);
@@ -1515,7 +1492,6 @@ export   function buildDefaultSettings_ACU() {
           apiPresetBindingsByChat: {},
           tableApiPreset: '',
           plotApiPreset: '',
-          strictJsonTableFillEnabled: false,
           // 默认关闭：部分渠道只要请求体带 tools 字段就直接报错，开启前需确认渠道支持工具调用。
           tableFillNativeToolEnabled: false,
           // 续写 / 推演的工具方案全局开关；关闭时请求不带 tools，提示词为纯 JSON 版。
@@ -1529,8 +1505,6 @@ export   function buildDefaultSettings_ACU() {
           // 不保存入模板，只写进数据库插件设置；同名表跨模板复用
           tableApiPresetOverridesByName: {} as Record<string, string>,
           charCardPrompt: DEFAULT_CHAR_CARD_PROMPT_ACU,
-          strictJsonCharCardPrompt: DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU,
-          strictJsonSqlCharCardPrompt: DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU,
           // [AI 改表助手] 可编辑提示词卡片段（空数组 = 使用默认硬编码提示词）
           templateAssistantPromptSegments: [] as any[],
           autoUpdateThreshold: DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
@@ -1562,7 +1536,6 @@ export   function buildDefaultSettings_ACU() {
           apiPresetContextToolBackfillVersion: '', // [API预设] API工具调用开关补齐到各预设的一次性迁移版本
           creativeIdentityPromptUpgradeVersion: '', // [创作身份声明] 默认提示词身份句一次性升级版本
           templateAssistantPromptForceDefaultVersion: '', // [AI 改表助手] 一次性强制恢复默认提示词版本
-          strictJsonTableFillForceDisableVersion: '', // [填表功能] 一次性关闭严格 JSON 填表版本
           // [填表功能] 正文标签提取，从上下文中提取指定标签的内容发送给AI，User回复不受影响
           tableContextExtractTags: '',
           tableContextExtractRules: [] as any[],

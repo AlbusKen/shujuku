@@ -300,7 +300,7 @@ function cloneJson_ACU<T>(value: T): T {
 /**
  * Identity preparation for a chat without persisted sheet identity: allocates stable keys from
  * display names, syncs uid to the key, and keeps the displaced key/uid as table aliases so old
- * SQL/Strict-JSON references still resolve. Pure and input-preserving; callers decide whether the
+ * SQL references still resolve. Pure and input-preserving; callers decide whether the
  * chat qualifies and how to report diagnostics.
  */
 export function prepareStableSheetIdentities_ACU(templateData: Record<string, any> | null | undefined): StableSheetIdentityPreparation_ACU {

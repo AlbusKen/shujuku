@@ -1,6 +1,5 @@
 import {
   DEFAULT_CHAR_CARD_PROMPT_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU,
-  DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU,
   DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU,
   DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_TIME_RECALL_PLOT_PRESET_ACU, CREATIVE_IDENTITY_LEGACY_PROMPTS_ACU,
 } from '../../shared/defaults-json.js';
@@ -8,7 +7,7 @@ import { CONTENT_SAFETY_CLAUSE_ACU } from '../../shared/content-safety.js';
 import { buildDefaultAgentWorldbookPromptTemplates_ACU, buildDefaultContentOptimizationPromptGroup_ACU } from '../../shared/defaults';
 
 export const CONTENT_SAFETY_PROFILE_PROMPT_KEYS_ACU = [
-  'charCardPrompt', 'strictJsonCharCardPrompt', 'strictJsonSqlCharCardPrompt',
+  'charCardPrompt',
   'plotSettings', 'contentOptimizationSettings', 'mergeSummaryPrompt',
   'templateAssistantPromptSegments',
 ] as const;
@@ -73,8 +72,6 @@ function resetPlotHolder_ACU(holder: Record<string, any>): Record<string, any> {
 export function applyContentSafetyProfileDefaults_ACU(settings: Record<string, any>): void {
   const sql = settings.storageMode === 'sqlite';
   settings.charCardPrompt = clone_ACU(sql ? DEFAULT_CHAR_CARD_PROMPT_SQL_ACU : DEFAULT_CHAR_CARD_PROMPT_ACU);
-  settings.strictJsonCharCardPrompt = clone_ACU(DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU);
-  settings.strictJsonSqlCharCardPrompt = clone_ACU(DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU);
   settings.mergeSummaryPrompt = sql ? DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU : DEFAULT_MERGE_SUMMARY_PROMPT_ACU;
   settings.templateAssistantPromptSegments = [];
 

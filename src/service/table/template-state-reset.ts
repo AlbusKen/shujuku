@@ -40,7 +40,7 @@ function prepareTemplate(templateData: Record<string, any>): PreparedTemplate {
   const malformedKey = entries.find(([, source]) => !source || typeof source !== 'object' || Array.isArray(source))?.[0];
   if (malformedKey) throw new Error(`初始化模板 Sheet 无效：${malformedKey}`);
   // Stable keys replace transport/random keys; the shared preparation keeps displaced key/uid as
-  // tableAliases so later SQL/Strict-JSON requests still resolve the same logical sheet.
+  // tableAliases so later SQL requests still resolve the same logical sheet.
   const identity = prepareStableSheetIdentities_ACU(normalizedTemplateData);
   if (identity.diagnostics.length || identity.keyMap.size !== entries.length) throw new Error(`初始化模板无法分配稳定 Sheet key：${identity.diagnostics.map(item => item.code).join('；')}`);
   const result = identity.data;

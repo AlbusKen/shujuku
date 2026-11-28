@@ -161,10 +161,6 @@ beforeEach(() => {
   mockSettings.tableContextExcludeRules = [];
   mockSettings.streamingEnabled = false;
   mockSettings.promptTemplateSettings = { enabled: true };
-  // strict JSON 相关字段必须逐用例复位，否则前面用例开启后会污染后续用例。
-  mockSettings.strictJsonTableFillEnabled = false;
-  delete mockSettings.strictJsonCharCardPrompt;
-  delete mockSettings.strictJsonSqlCharCardPrompt;
 
   mockApplyExcludeRulesToText.mockImplementation((text: string) => text);
   mockGetApiConfigByPreset.mockReturnValue({
@@ -760,59 +756,7 @@ describe('callCustomOpenAI_ACU — custom fetch 模式', () => {
     expect(overrides.stripModelPrefix).toBe(false);
   });
 
-  it('strict JSON 模式下 custom 直连路径把 json_schema response_format 传入请求体组装', async () => {
-    mockSettings.strictJsonTableFillEnabled = true;
-    mockSettings.strictJsonCharCardPrompt = [
-      { role: 'USER', content: '严格 $0' },
-    ];
-    mockFetch.mockResolvedValue({
-      ok: true,
-      json: async () => ({ choices: [{ message: { content: '{"format":"table_edit_ops_v1","ops":[]}' } }] }),
-    });
-    const result = await callCustomOpenAI_ACU({ tableDataText: '表格' }, null, {
-      tableData: { sheet_0: { uid: 'sheet_0', name: '表', content: [['row_id', 'name']] } },
-      targetSheetKeys: ['sheet_0'],
-    });
-    expect(result).toBe('{"format":"table_edit_ops_v1","ops":[]}');
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-    const overrides = mockBuildCustomBody.mock.calls[mockBuildCustomBody.mock.calls.length - 1][2];
-    expect(overrides.responseFormat).toMatchObject({ type: 'json_schema' });
-    expect(overrides.responseFormat.json_schema.name).toBe('table_edit_ops_response');
-    // 目标表的字段名进入了强 schema 分支（0 号业务列 name）。
-    expect(JSON.stringify(overrides.responseFormat)).toContain('"table_edit_ops_v1"');
-  });
-
-  it.each([
-    { model: 'deepseek-chat', customApiFormat: undefined, expected: 'json_object' },
-    { model: 'deepseek-reasoner', customApiFormat: 'openai_compat', expected: 'json_object' },
-    { model: 'models/deepseek-ai/DeepSeek-V3', customApiFormat: 'openai_compat', expected: 'json_object' },
-    { model: 'DeepSeek-R1', customApiFormat: 'openai_responses', expected: 'json_object' },
-    { model: 'gpt-4', customApiFormat: 'openai_compat', expected: 'json_schema' },
-    { model: 'deepseek-chat', customApiFormat: 'claude_messages', expected: 'json_schema' },
-    { model: 'deepseek-chat', customApiFormat: 'gemini_interactions', expected: 'json_schema' },
-  ])('strict JSON 按模型 $model 与协议 $customApiFormat 使用 $expected', async ({ model, customApiFormat, expected }) => {
-    mockSettings.strictJsonTableFillEnabled = true;
-    mockGetApiConfigByPreset.mockReturnValue({
-      apiMode: 'custom',
-      apiConfig: { sendViaTavern: true, useMainApi: false, url: 'https://api.example.com', model, customApiFormat },
-      tavernProfile: '',
-    });
-    mockFetch.mockResolvedValue({
-      ok: true,
-      json: async () => ({ choices: [{ message: { content: '{"format":"table_edit_ops_v1","ops":[]}' } }] }),
-    });
-    await callCustomOpenAI_ACU({ tableDataText: '表格' }, null, null);
-    const overrides = mockBuildCustomBody.mock.calls[mockBuildCustomBody.mock.calls.length - 1][2];
-    if (expected === 'json_object') {
-      expect(overrides.responseFormat).toEqual({ type: 'json_object' });
-    } else {
-      expect(overrides.responseFormat).toMatchObject({ type: 'json_schema' });
-      expect(overrides.responseFormat.json_schema.name).toBe('table_edit_ops_response');
-    }
-    expect(overrides.tools).toBeUndefined();
-  });
-
-  it.each(['gpt-4', 'deepseek-chat'])('非 strict 模式下 %s 不传 responseFormat', async (model) => {
+  it.each(['gpt-4', 'deepseek-chat'])('custom 直连填表 %s 不传 responseFormat', async (model) => {
     mockGetApiConfigByPreset.mockReturnValue({
       apiMode: 'custom',
       apiConfig: { sendViaTavern: true, useMainApi: false, url: 'https://api.example.com', model },
@@ -825,37 +769,6 @@ describe('callCustomOpenAI_ACU — custom fetch 模式', () => {
     await callCustomOpenAI_ACU({ tableDataText: '表格' });
     const overrides = mockBuildCustomBody.mock.calls[mockBuildCustomBody.mock.calls.length - 1][2];
     expect(overrides.responseFormat).toBeUndefined();
-  });
-
-  it('strict JSON 但 options 缺表数据时回退 wide schema 而不抛错', async () => {
-    mockSettings.strictJsonTableFillEnabled = true;
-    mockSettings.strictJsonCharCardPrompt = [{ role: 'USER', content: '严格 $0' }];
-    mockFetch.mockResolvedValue({
-      ok: true,
-      json: async () => ({ choices: [{ message: { content: '{"format":"table_edit_ops_v1","ops":[]}' } }] }),
-    });
-    await callCustomOpenAI_ACU({ tableDataText: '表格' }, null, null);
-    const overrides = mockBuildCustomBody.mock.calls[mockBuildCustomBody.mock.calls.length - 1][2];
-    expect(overrides.responseFormat).toMatchObject({ type: 'json_schema' });
-  });
-
-  it('strict JSON 使用隔离 prompt 且不把旧协议词注入消息', async () => {
-    mockSettings.strictJsonTableFillEnabled = true;
-    mockSettings.charCardPrompt = [{ role: 'USER', content: '<tableEdit> legacy insertRow' }];
-    mockSettings.strictJsonCharCardPrompt = [{ role: 'USER', content: 'strict json only $0' }];
-    mockFetch.mockResolvedValue({
-      ok: true,
-      json: async () => ({ choices: [{ message: { content: '{"format":"table_edit_ops_v1","ops":[]}' } }] }),
-    });
-    await callCustomOpenAI_ACU({ tableDataText: '表格' }, null, {
-      tableData: { sheet_0: { uid: 'sheet_0', name: '表', content: [['row_id', 'name']] } },
-      targetSheetKeys: ['sheet_0'],
-    });
-    const firstBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-    const content = firstBody.messages.map((m: any) => m.content).join('\n');
-    expect(content).toContain('strict json only 表格');
-    expect(content).not.toContain('<tableEdit>');
-    expect(content).not.toContain('insertRow');
   });
 
 });

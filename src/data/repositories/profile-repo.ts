@@ -179,6 +179,10 @@ export function sanitizeSettingsForProfileSave_ACU(settingsObj: any): any {
     const cloned = safeJsonParse_ACU(safeJsonStringify_ACU(settingsObj, '{}'), {});
     delete cloned.dataIsolationHistory;
     delete cloned.dataIsolationEnabled;
+    delete cloned.strictJsonTableFillEnabled;
+    delete cloned.strictJsonCharCardPrompt;
+    delete cloned.strictJsonSqlCharCardPrompt;
+    delete cloned.strictJsonTableFillForceDisableVersion;
     // 交火/向量模型 API 配置是全局配置，权威副本存放在 globalMeta.vectorMemoryConfigGlobal。
     // profile payload 中继续保存会导致切换隔离标识后旧值反向污染全局配置。
     delete cloned.vectorMemoryConfig;

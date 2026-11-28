@@ -364,7 +364,7 @@ export function rebindSqlMutationTableIdentifiers_ACU(
   const templateSource = supplementalData === undefined
     ? resolveCurrentChatTemplateForAliases_ACU()
     : supplementalData;
-  // 生成路径和 Strict JSON/调度使用同一份显式身份别名契约。SQL token 一旦
+  // 生成路径和调度使用同一份显式身份别名契约。SQL token 一旦
   // 被唯一解析，必须立即替换为物理名；不能因 AI 使用显示名或历史名称而
   // 原样交给 SQLite，再在提交阶段误判为未知/跨表。
   const { aliases, conflicts } = buildSheetTableAliasMap_ACU(

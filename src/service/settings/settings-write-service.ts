@@ -11,8 +11,6 @@ import { saveSettings_ACU, type SaveSettingsResult_ACU } from './settings-servic
 import { getCurrentStorageMode } from '../table/storage-mode';
 import { buildTableFillDefaultPromptSegments_ACU } from '../ai/prompt-builder/table-fill-tools';
 import {
-  DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU,
-  DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU,
   DEFAULT_MERGE_SUMMARY_PROMPT_ACU,
   DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU,
 } from '../../shared/defaults-json.js';
@@ -101,12 +99,10 @@ export function setStorageMode_ACU(mode: 'native' | 'sqlite'): SettingsWriteResu
     return { ok: true, code: 'ok', changed: false };
   }
   return withSettingsWrite_ACU(
-    ['storageMode', 'charCardPrompt', 'strictJsonCharCardPrompt', 'strictJsonSqlCharCardPrompt'],
+    ['storageMode', 'charCardPrompt'],
     () => {
       settings_ACU.storageMode = mode;
       settings_ACU.charCardPrompt = currentTableFillDefaultPrompt_ACU(mode);
-      settings_ACU.strictJsonCharCardPrompt = JSON.parse(JSON.stringify(DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU));
-      settings_ACU.strictJsonSqlCharCardPrompt = JSON.parse(JSON.stringify(DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU));
     },
   );
 }
@@ -193,7 +189,7 @@ export function setCharCardPrompt_ACU(prompt: unknown): SettingsWriteResult_ACU 
 }
 
 /**
- * 当前填表默认提示词（非 strictJson 分支）：按填表工具开关在正文版/工具版默认之间选择，
+ * 当前填表默认提示词：按填表工具开关在正文版/工具版默认之间选择，
  * 避免工具关闭时写入要求调用工具的默认提示词。
  */
 function currentTableFillDefaultPrompt_ACU(mode: 'native' | 'sqlite'): any[] {
@@ -203,64 +199,34 @@ function currentTableFillDefaultPrompt_ACU(mode: 'native' | 'sqlite'): any[] {
   );
 }
 
-/** 解析当前填表提示词应写入的字段名（与 V1 getCurrentPromptSettingKey_ACU 语义一致） */
-function resolveCurrentPromptKey_ACU(mode: 'native' | 'sqlite' = getCurrentStorageMode()): string {
-  if (settings_ACU.strictJsonTableFillEnabled === true) {
-    return mode === 'sqlite' ? 'strictJsonSqlCharCardPrompt' : 'strictJsonCharCardPrompt';
-  }
-  return 'charCardPrompt';
-}
-
-/** 按当前填表模式 + strictJson 分支保存提示词（V1 语义收敛到 service） */
+/** 按当前填表模式保存提示词（V1 语义收敛到 service） */
 export function setCurrentPromptSegments_ACU(prompt: unknown): SettingsWriteResult_ACU {
-  const key = resolveCurrentPromptKey_ACU();
-  return withSettingsWrite_ACU([key], () => {
-    (settings_ACU as Record<string, unknown>)[key] = prompt && typeof prompt === 'object'
-      ? JSON.parse(JSON.stringify(prompt))
-      : prompt;
-  });
+  return setCharCardPrompt_ACU(prompt);
 }
 
-/** 按当前填表模式 + strictJson 分支恢复默认提示词（V1 语义收敛到 service） */
+/** 按当前填表模式恢复默认提示词（V1 语义收敛到 service） */
 export function resetCurrentPromptToDefault_ACU(): SettingsWriteResult_ACU {
   const mode = getCurrentStorageMode();
-  const key = resolveCurrentPromptKey_ACU(mode);
-  const defaultValue = settings_ACU.strictJsonTableFillEnabled === true
-    ? JSON.parse(JSON.stringify(mode === 'sqlite' ? DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU : DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU))
-    : currentTableFillDefaultPrompt_ACU(mode);
-  return withSettingsWrite_ACU([key], () => {
-    (settings_ACU as Record<string, unknown>)[key] = defaultValue;
-  });
+  return applyDefaultCharCardPrompt_ACU(mode);
 }
 
 /** 按指定模式恢复默认填表提示词（applyModeDefaultCharCardPrompt_ACU 语义收敛） */
 export function applyDefaultCharCardPrompt_ACU(mode: 'native' | 'sqlite'): SettingsWriteResult_ACU {
-  const key = resolveCurrentPromptKey_ACU(mode);
-  const defaultValue = settings_ACU.strictJsonTableFillEnabled === true
-    ? JSON.parse(JSON.stringify(mode === 'sqlite' ? DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU : DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU))
-    : currentTableFillDefaultPrompt_ACU(mode);
-  return withSettingsWrite_ACU([key], () => {
-    (settings_ACU as Record<string, unknown>)[key] = defaultValue;
+  const defaultValue = currentTableFillDefaultPrompt_ACU(mode);
+  return withSettingsWrite_ACU(['charCardPrompt'], () => {
+    settings_ACU.charCardPrompt = defaultValue;
   });
 }
 
 /** 恢复默认填表提示词（按当前存储模式） */
 export function resetFormFillPromptsToDefault_ACU(): SettingsWriteResult_ACU {
-  return withSettingsWrite_ACU(
-    ['charCardPrompt', 'strictJsonCharCardPrompt', 'strictJsonSqlCharCardPrompt'],
-    () => {
-      const mode = getCurrentStorageMode();
-      settings_ACU.charCardPrompt = currentTableFillDefaultPrompt_ACU(mode);
-      settings_ACU.strictJsonCharCardPrompt = JSON.parse(JSON.stringify(DEFAULT_CHAR_CARD_PROMPT_STRICT_JSON_ACU));
-      settings_ACU.strictJsonSqlCharCardPrompt = JSON.parse(JSON.stringify(DEFAULT_CHAR_CARD_PROMPT_SQL_STRICT_JSON_ACU));
-    },
-  );
+  return applyDefaultCharCardPrompt_ACU(getCurrentStorageMode());
 }
 
 /**
  * 一次性恢复默认填表提示词与合并纪要提示词（resetAllToDefaults 语义收敛）。
  *
- * 原 V1 行为：无条件写 `charCardPrompt` 与 `mergeSummaryPrompt`（不区分 strictJson 分支），
+ * 原 V1 行为：无条件写 `charCardPrompt` 与 `mergeSummaryPrompt`，
  * 按当前存储模式选择 native/sqlite 默认值。此 API 保持该语义，且两字段原子写入：
  * 任一保存失败则整体回滚。
  *
