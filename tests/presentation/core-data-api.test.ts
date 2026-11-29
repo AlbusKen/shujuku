@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
-    commit: vi.fn(), refresh: vi.fn(), notify: vi.fn(), summary: vi.fn(), queue: vi.fn(), isAutoUpdating: false,
+    commit: vi.fn(), refresh: vi.fn(), notify: vi.fn(), summary: vi.fn(), queue: vi.fn(), isAutoUpdating: false, schedulingPending: 0,
 }));
 vi.mock('../../src/shared/constants', async (importOriginal) => {
     const actual = await importOriginal<typeof import('../../src/shared/constants')>();
@@ -15,6 +15,7 @@ vi.mock('../../src/shared/host-api', () => ({ SillyTavern_API_ACU: {} }));
 vi.mock('../../src/service/runtime/state-manager', () => ({
     currentJsonTableData_ACU: {},
     get isAutoUpdatingCard_ACU() { return h.isAutoUpdating; },
+    get autoFillSchedulingPendingCount_ACU() { return h.schedulingPending; },
     _set_isAutoUpdatingCard_ACU: vi.fn(),
 }));
 vi.mock('../../src/service/worldbook/pipeline', () => ({ loadAllChatMessages_ACU: vi.fn() }));
@@ -81,9 +82,14 @@ describe('importTableAsJson frontend readback option', () => {
     it('reflects active table fill status via isTableFillInProgress', () => {
         const api = createCoreDataApi({} as any);
         h.isAutoUpdating = false;
+        h.schedulingPending = 0;
         expect(api.isTableFillInProgress()).toBe(false);
+        h.schedulingPending = 1;
+        expect(api.isTableFillInProgress()).toBe(true);
+        h.schedulingPending = 0;
         h.isAutoUpdating = true;
         expect(api.isTableFillInProgress()).toBe(true);
         h.isAutoUpdating = false;
+        expect(api.isTableFillInProgress()).toBe(false);
     });
 });

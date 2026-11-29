@@ -8,7 +8,7 @@ import { updateCardUpdateStatusDisplay_ACU } from '../../components/update-statu
 import { isAutoUpdatingCard_ACU, _set_isAutoUpdatingCard_ACU } from '../../components/plot-editors';
 import { showToastr_ACU } from '../../theme/toast';
 import { getChatArray_ACU } from '../../../service/chat/chat-service';
-import { abortAllActiveRequests_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../../../service/runtime/state-manager';
+import { abortAllActiveRequests_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _begin_autoFillScheduling_ACU, _end_autoFillScheduling_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../../../service/runtime/state-manager';
 import { $manualExtraHintCheckbox_ACU } from '../../state/ui-refs';
 import { processUpdates_ACU } from '../update-process';
 import { getSortedSheetKeys_ACU } from '../../../service/template/chat-scope';
@@ -150,6 +150,9 @@ export function cancelPendingAutoFillEvent_ACU(): void {
     };
     if (!canProcessEvent('enqueue')) return Promise.resolve();
     logAutoFillStage_ACU('queued', context);
+    // 入队即标记自动填表调度占位，覆盖前置准备、fill-mode 严格保存与计划构建窗口，
+    // 让外部扩展（如 IGS）在 isTableFillInProgress() 中立即可见，避免在落盘前夕撞窗导入模板。
+    if (typeof _begin_autoFillScheduling_ACU === 'function') _begin_autoFillScheduling_ACU();
     const request = autoUpdateQueueTail_ACU.then(async () => {
       logAutoFillStage_ACU('dequeued', context);
       try {
@@ -188,6 +191,8 @@ export function cancelPendingAutoFillEvent_ACU(): void {
       } catch (error) {
         logAutoFillSkip_ACU('execution_failed', { ...context, stage: 'dispatch' });
         throw error;
+      } finally {
+        if (typeof _end_autoFillScheduling_ACU === 'function') _end_autoFillScheduling_ACU();
       }
     });
     autoUpdateQueueTail_ACU = request.catch(() => {});
@@ -277,6 +282,10 @@ export function cancelPendingAutoFillEvent_ACU(): void {
         logWarn_ACU('[填表模式] 自动填表前补记填表模式异常:', reconcileError);
       }
       if (!canProcessEvent('fill_mode_reconcile')) return false;
+      if (needsAutoFillSchedulingReadinessWait_ACU()) {
+        const runtimeReadyAfterFillMode = await waitForAutoFillSchedulingReady_ACU(canProcessEvent);
+        if (!runtimeReadyAfterFillMode) return false;
+      }
     }
 
     // [重构] 调用 service 层构建更新计划

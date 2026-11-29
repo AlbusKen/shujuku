@@ -2274,89 +2274,218 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         return { success: true, modifiedKeys, tableData: staged.tableData as any };
     }
     if (!options.isImportMode) {
-        const isFirstTimeInit = await checkIfFirstTimeInit_ACU(options.chatView?.chat);
-        // 模板只起指导作用：快照只覆盖模板声明的表。
-        // 模板范围外的表保持休眠，其数据留在更早的帧与保留边界 checkpoint 中，不被覆盖也不被删除。
-        const snapshotScope = capturedTemplateScope;
-        const scopedKeys = (keys: readonly string[]) => filterSheetKeysByTemplateScope_ACU(keys, snapshotScope);
-        const allUnifiedSheetKeys = scopedKeys(getSortedSheetKeys_ACU(workingTableData));
-        const initializedKeys = [...initializedSheetKeys].sort();
-        const keysToSave = isFirstTimeInit
-            ? allUnifiedSheetKeys
-            : scopedKeys([...new Set([...modifiedKeys, ...initializedKeys])].sort());
-        const keysToTrack = scopedKeys([...new Set([...modifiedKeys, ...initializedKeys])].sort());
-        const fillAttemptKeys = [...allTargetSheetKeySet]
-            .filter(sheetKey => Boolean((workingTableData as any)?.[sheetKey]))
-            .filter(sheetKey => scopedKeys([sheetKey]).length > 0)
-            .sort();
-        // 目标楼层前没有 full checkpoint 锚点时，本次写入会被 persist 层当作初始
-        // full checkpoint；pristine 场景只接受 afterData 快照。若已有可临时回放的
-        // orphan artifacts，则必须保留本次 operations，由 persist 验证
-        // temporary replay + operations === afterData 后升级为 integrity_repair checkpoint。
-        // 同 SQLite 路径：只冻结 AI 上下文，不冻结存储锚点事实。
-        // 否则首 bucket 建立 checkpoint 后，后续 bucket 仍会被误判为无锚点。
         const persistChat = options.chatView?.chat ?? getChatArray_ACU();
         const persistIsolationKey = capturedIsolationKey;
-        const hasCheckpointAnchor = hasAnyV2Checkpoint_ACU(
-            persistChat,
-            persistIsolationKey,
-            options.saveTargetIndex,
-        );
-        const hasTemporaryReplayArtifacts = !hasCheckpointAnchor
-            && hasUnanchoredReplayArtifactsForChatV2_ACU(persistChat, persistIsolationKey, { maxMessageIndex: options.saveTargetIndex });
-        let effectiveOperations: TableMutationOperationV2_ACU[] = [];
-        if (hasCheckpointAnchor || hasTemporaryReplayArtifacts) {
-            // operations 必须与 keysToSave 用同一份模板范围：若为范围外的表写增量，
-            // 而 checkpoint 又不含该表，回放时会建不出表并以 no such table 失败。
-            const scopedOperations = operations.filter(operation => {
-                const sheetKey = (operation as any)?.sheetKey;
-                if (typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) return true;
-                return scopedKeys([sheetKey]).length > 0;
-            });
-            effectiveOperations = [...scopedOperations, ...buildSheetReplaceOperationsFromData_ACU(workingTableData, keysToSave, 'system')];
-        } else {
-            // 本次写入将成为初始 full checkpoint，afterData 快照已包含全部结果；
-            // 记录日志便于区分“按设计走 checkpoint”与“锚点判定异常导致数据未落增量”。
-            logDebug_ACU(
-                `[V2 Fill] 目标楼层 #${options.saveTargetIndex} 前无承载目标表的 full checkpoint，`
-                + `本次以初始 checkpoint 形式提交快照（tracked=${keysToTrack.join(',') || '无'}）。`,
+        const snapshotScope = capturedTemplateScope;
+        const scopedKeys = (keys: readonly string[]) => filterSheetKeysByTemplateScope_ACU(keys, snapshotScope);
+        const initializedKeys = [...initializedSheetKeys].sort();
+
+        const mergeLiveNonOwnedSheets_ACU = (
+            candidateData: Record<string, any>,
+            liveData: Record<string, any> | null | undefined,
+            ownedKeys: ReadonlySet<string>,
+        ): Record<string, any> => {
+            if (options.chatView || !liveData || typeof liveData !== 'object') return candidateData;
+            const merged: Record<string, any> = JSON.parse(JSON.stringify(candidateData));
+            for (const [sheetKey, sheet] of Object.entries(liveData)) {
+                if (!sheetKey.startsWith('sheet_') || !sheet || typeof sheet !== 'object') continue;
+                if (ownedKeys.has(sheetKey)) continue;
+                const existedInBase = Object.prototype.hasOwnProperty.call(baseSnapshot || {}, sheetKey);
+                if (!existedInBase) {
+                    // 填表调用期间外部新增的表（如 IGS 建表）：保留到提交视图中，避免发布后被内存覆写清空。
+                    merged[sheetKey] = JSON.parse(JSON.stringify(sheet));
+                    continue;
+                }
+                // 原基底里存在但工作副本已显式移除的表不得复活（保持 fail-closed 缺表检测）。
+                if (!Object.prototype.hasOwnProperty.call(candidateData, sheetKey)) continue;
+                // 原基底里存在的非目标表（如 updateFrequency=0 的才艺技能表）若在调用期间被并发修改，
+                // 合并最新行数据，避免首次填表的全量快照/sheet_replace 覆盖外部写入。
+                if (JSON.stringify(sheet) !== JSON.stringify((baseSnapshot as any)[sheetKey])) {
+                    merged[sheetKey] = JSON.parse(JSON.stringify(sheet));
+                }
+            }
+            return merged;
+        };
+
+        const readConsistentFreshSnapshot_ACU = async (
+            writeSetForRevision: ReturnType<typeof buildWriteSetForSheetKeys_ACU>,
+        ): Promise<{ snapshot: Record<string, any>; baseRevision: string } | null> => {
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+                const beforeRev = captureTableRuntimeRevisionForWriteSet_ACU(writeSetForRevision, {
+                    chatKey: capturedChatKey,
+                    isolationKey: persistIsolationKey,
+                });
+                let snapshot: Record<string, any> | null = null;
+                if (hasAnyV2Checkpoint_ACU(persistChat, persistIsolationKey)) {
+                    try {
+                        const replayed = await loadTableStateFromFramesV2Detailed_ACU(persistChat, persistIsolationKey, {
+                            updateRuntimeState: false,
+                        });
+                        if (replayed?.data && typeof replayed.data === 'object') {
+                            snapshot = JSON.parse(JSON.stringify(replayed.data));
+                        }
+                    } catch {
+                        snapshot = null;
+                    }
+                }
+                if (!snapshot) {
+                    const live = getRuntimeTableDataSnapshot_ACU();
+                    snapshot = live ? JSON.parse(JSON.stringify(live)) : null;
+                }
+                if (!snapshot) return null;
+                const afterRev = captureTableRuntimeRevisionForWriteSet_ACU(writeSetForRevision, {
+                    chatKey: capturedChatKey,
+                    isolationKey: persistIsolationKey,
+                });
+                if (beforeRev === afterRev) {
+                    return { snapshot, baseRevision: beforeRev };
+                }
+            }
+            return null;
+        };
+
+        const canSafelyRebaseOnFreshSnapshot_ACU = (
+            freshSnapshot: Record<string, any>,
+            keysToVerify: readonly string[],
+        ): boolean => {
+            for (const sheetKey of keysToVerify) {
+                const originalSheet = (baseSnapshot as any)?.[sheetKey];
+                const freshSheet = freshSnapshot?.[sheetKey];
+                if (!originalSheet || !freshSheet) return false;
+                if (JSON.stringify(originalSheet.content ?? null) !== JSON.stringify(freshSheet.content ?? null)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        let commitWorkingData: Record<string, any> = workingTableData;
+        let commitBaseRevision = options.baseRevision;
+        let isRebasedCommit = false;
+        let commitResult: Awaited<ReturnType<typeof runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>>> = {
+            success: false,
+            error: '统一提交失败：保存聊天记录失败。',
+            errorCategory: 'infrastructure',
+        };
+
+        for (let rebaseAttempt = 0; rebaseAttempt <= 2; rebaseAttempt += 1) {
+            const isFirstTimeInit = await checkIfFirstTimeInit_ACU(options.chatView?.chat);
+            const hasCheckpointAnchor = hasAnyV2Checkpoint_ACU(
+                persistChat,
+                persistIsolationKey,
+                options.saveTargetIndex,
             );
+            const hasTemporaryReplayArtifacts = !hasCheckpointAnchor
+                && hasUnanchoredReplayArtifactsForChatV2_ACU(persistChat, persistIsolationKey, { maxMessageIndex: options.saveTargetIndex });
+            const allUnifiedSheetKeys = scopedKeys(getSortedSheetKeys_ACU(commitWorkingData));
+            const modifiedOrInitKeys = scopedKeys([...new Set([...modifiedKeys, ...initializedKeys])].sort());
+            const keysToSave = (hasCheckpointAnchor || hasTemporaryReplayArtifacts) && isRebasedCommit
+                ? modifiedOrInitKeys
+                : (isFirstTimeInit ? allUnifiedSheetKeys : modifiedOrInitKeys);
+            const keysToTrack = modifiedOrInitKeys;
+            const fillAttemptKeys = [...allTargetSheetKeySet]
+                .filter(sheetKey => Boolean((commitWorkingData as any)?.[sheetKey]))
+                .filter(sheetKey => scopedKeys([sheetKey]).length > 0)
+                .sort();
+            const liveRuntimeSnapshot = options.chatView ? null : getRuntimeTableDataSnapshot_ACU();
+            const ownedKeysForMerge = new Set<string>([
+                ...allTargetSheetKeySet,
+                ...modifiedOrInitKeys,
+            ]);
+            const tableDataForCommit = isRebasedCommit
+                ? commitWorkingData
+                : mergeLiveNonOwnedSheets_ACU(commitWorkingData, liveRuntimeSnapshot, ownedKeysForMerge);
+
+            let effectiveOperations: TableMutationOperationV2_ACU[] = [];
+            if (hasCheckpointAnchor || hasTemporaryReplayArtifacts) {
+                // operations 必须与 keysToSave 用同一份模板范围：若为范围外的表写增量，
+                // 而 checkpoint 又不含该表，回放时会建不出表并以 no such table 失败。
+                const scopedOperations = operations.filter(operation => {
+                    const sheetKey = (operation as any)?.sheetKey;
+                    if (typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) return true;
+                    return scopedKeys([sheetKey]).length > 0;
+                });
+                effectiveOperations = [...scopedOperations, ...buildSheetReplaceOperationsFromData_ACU(tableDataForCommit, keysToSave, 'system')];
+            } else {
+                // 本次写入将成为初始 full checkpoint，afterData 快照已包含全部结果；
+                // 记录日志便于区分“按设计走 checkpoint”与“锚点判定异常导致数据未落增量”。
+                logDebug_ACU(
+                    `[V2 Fill] 目标楼层 #${options.saveTargetIndex} 前无承载目标表的 full checkpoint，`
+                    + `本次以初始 checkpoint 形式提交快照（tracked=${keysToTrack.join(',') || '无'}）。`,
+                );
+            }
+            const commitWriteKeys = isRebasedCommit
+                ? (modifiedOrInitKeys.length > 0 ? modifiedOrInitKeys : fillAttemptKeys)
+                : [...allTargetSheetKeySet];
+            const revisionWriteSet = modifiedKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
+            commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
+                source: 'group_fill',
+                reason: 'applyUnifiedGroupFillResponses:snapshot',
+                signal: options.signal,
+                ...(options.chatView ? { chatView: options.chatView } : {}),
+                ...(options.swipeBody ? { swipeBody: options.swipeBody } : {}),
+                chatKey: capturedChatKey,
+                isolationKey: capturedIsolationKey,
+                writeSet: buildWriteSetForSheetKeys_ACU(commitWriteKeys, tableDataForCommit),
+                revisionWriteSet,
+                baseRevision: commitBaseRevision,
+                performanceRunId: options.performanceRunId,
+                performanceParentSpanId: options.performanceParentSpanId,
+                workingDataMode: 'none',
+                initialData: baseSnapshot as any,
+                targetMessageIndex: options.saveTargetIndex,
+                targetSheetKeys: keysToSave,
+                updateGroupKeys: fillAttemptKeys,
+                trackingSheetKeys: keysToTrack,
+                trackAsUpdate: true,
+                operations: effectiveOperations,
+                replaceExistingIncremental: options.replaceExistingIncremental,
+                manualRefillProgress: options.manualRefillProgress,
+                ...(options.manualRefillSessionV1 !== undefined ? { manualRefillSessionV1: options.manualRefillSessionV1 } : {}),
+                manualCatchUpRunId: options.manualCatchUpRunId,
+                commitMode: options.commitMode,
+            }, () => ({
+                success: true,
+                value: { modifiedKeys },
+                tableData: tableDataForCommit as any,
+                persist: {
+                    beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(baseSnapshot, options.isImportMode, options.chatView?.chat, capturedIsolationKey),
+                },
+            }));
+            if (commitResult.success) {
+                workingTableData = tableDataForCommit;
+                break;
+            }
+            const isRevisionConflict = !commitResult.aborted
+                && !options.chatView
+                && options.commitMode !== 'stage_only'
+                && /runtime revision conflict/i.test(commitResult.error || '');
+            if (!isRevisionConflict || rebaseAttempt >= 2) break;
+
+            const keysToVerify = modifiedKeys.length > 0
+                ? modifiedKeys
+                : [...allTargetSheetKeySet].filter(sheetKey => Boolean((baseSnapshot as any)?.[sheetKey]));
+            const nextWriteKeys = modifiedOrInitKeys.length > 0 ? modifiedOrInitKeys : keysToVerify;
+            const freshRead = await readConsistentFreshSnapshot_ACU(
+                buildWriteSetForSheetKeys_ACU(nextWriteKeys, baseSnapshot),
+            );
+            if (!freshRead || !canSafelyRebaseOnFreshSnapshot_ACU(freshRead.snapshot, keysToVerify)) {
+                break;
+            }
+            const rebasedData: Record<string, any> = JSON.parse(JSON.stringify(freshRead.snapshot));
+            for (const sheetKey of modifiedOrInitKeys) {
+                if ((workingTableData as any)?.[sheetKey] && rebasedData[sheetKey]) {
+                    rebasedData[sheetKey].content = JSON.parse(JSON.stringify((workingTableData as any)[sheetKey].content));
+                }
+            }
+            logDebug_ACU(
+                `[V2 Fill] 检测到无关并发写入导致的 runtime revision conflict，目标表内容未变更，`
+                + `基于最新快照无损重放本次 AI 填表结果（attempt=${rebaseAttempt + 1}, modified=${modifiedKeys.join(',') || '无'}）。`,
+            );
+            commitWorkingData = rebasedData;
+            commitBaseRevision = freshRead.baseRevision;
+            isRebasedCommit = true;
         }
-        const revisionWriteSet = modifiedKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
-        const commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
-            source: 'group_fill',
-            reason: 'applyUnifiedGroupFillResponses:snapshot',
-            signal: options.signal,
-            ...(options.chatView ? { chatView: options.chatView } : {}),
-            ...(options.swipeBody ? { swipeBody: options.swipeBody } : {}),
-            chatKey: capturedChatKey,
-            isolationKey: capturedIsolationKey,
-            writeSet: buildWriteSetForSheetKeys_ACU([...allTargetSheetKeySet], baseSnapshot),
-            revisionWriteSet,
-            baseRevision: options.baseRevision,
-            performanceRunId: options.performanceRunId,
-            performanceParentSpanId: options.performanceParentSpanId,
-            workingDataMode: 'none',
-            initialData: baseSnapshot as any,
-            targetMessageIndex: options.saveTargetIndex,
-            targetSheetKeys: keysToSave,
-            updateGroupKeys: fillAttemptKeys,
-            trackingSheetKeys: keysToTrack,
-            trackAsUpdate: true,
-            operations: effectiveOperations,
-            replaceExistingIncremental: options.replaceExistingIncremental,
-            manualRefillProgress: options.manualRefillProgress,
-            ...(options.manualRefillSessionV1 !== undefined ? { manualRefillSessionV1: options.manualRefillSessionV1 } : {}),
-            manualCatchUpRunId: options.manualCatchUpRunId,
-            commitMode: options.commitMode,
-        }, () => ({
-            success: true,
-            value: { modifiedKeys },
-            tableData: workingTableData as any,
-            persist: {
-                beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(baseSnapshot, options.isImportMode, options.chatView?.chat, capturedIsolationKey),
-            },
-        }));
         if (!commitResult.success) {
             return {
                 success: false,

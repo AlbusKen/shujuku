@@ -3796,7 +3796,71 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
       assertTemplateCommitChatContext_ACU(chat, options);
       const previousScopeContainer = cloneOptionalJson_ACU(peekChatScopedConfigContainer_ACU(chat));
       const previousGuideContainer = cloneOptionalJson_ACU(peekChatSheetGuideContainer_ACU(chat));
+      let refreshedRootSnapshot: {
+        message: Record<string, any>;
+        hadIsolatedData: boolean;
+        isolatedData: unknown;
+        hadIdentity: boolean;
+        identity: unknown;
+      } | null = null;
       try {
+        // pristineOverride 场景下（会话仅有无数据行的 header-only init checkpoint），
+        // 若只更新 guide/scope 却把旧 header-only full checkpoint 留在聊天帧里，
+        // 后续 reloadStorageProvider() 会优先回放旧 checkpoint，把刚导入的新表/新列静默覆盖掉。
+        // 在同一次原子保存里用新模板的表头快照刷新该 header-only full checkpoint，
+        // 既保留 index=0 锚点避免后续写入触发无锚点拒绝，又确保回放与最新模板一致。
+        if (options.pristineOverride === true && isObjectRecord_ACU(options.templateSource)) {
+          const storageState = classifyTemplateCommitStorageState_ACU(chat, isolationKey);
+          if (storageState.kind === 'template_only_root') {
+            const { message: rootMessage, index: rootIndex } = storageState.checkpoint;
+            const liveContainer = readIsolatedDataContainer_ACU(rootMessage);
+            const liveTagData = liveContainer?.[isolationKey] as any;
+            if (isV2TagData_ACU(liveTagData) && isObjectRecord_ACU(liveTagData.storageFrame)) {
+              const refreshedCheckpointData = deepClone_ACU(options.templateSource) as Record<string, any>;
+              const refreshedSheetKeys = Object.keys(refreshedCheckpointData).filter(key => key.startsWith('sheet_')).sort();
+              const allSheetsValidHeaderOnly = refreshedSheetKeys.length > 0 && refreshedSheetKeys.every(sheetKey => {
+                const sheet = refreshedCheckpointData[sheetKey];
+                return isObjectRecord_ACU(sheet) && Array.isArray(sheet.content) && Array.isArray(sheet.content[0]) && sheet.content[0][0] === 'row_id';
+              });
+              if (allSheetsValidHeaderOnly) {
+                for (const sheetKey of refreshedSheetKeys) {
+                  const sheet = refreshedCheckpointData[sheetKey] as Sheet_ACU;
+                  sheet.content = [deepClone_ACU(sheet.content[0])];
+                  delete (sheet as any).seedRows;
+                }
+                const checkpointResult = buildCanonicalFullCheckpoint_ACU({
+                  createdAt,
+                  reason: 'init',
+                  data: refreshedCheckpointData as TableDataObject_ACU,
+                  event: { filledSheetKeys: [], changedSheetKeys: refreshedSheetKeys, groupKeys: [] },
+                  context: { messageIndex: rootIndex, aiFloor: countAiFloor_ACU(chat, rootIndex), isolationKey },
+                });
+                if (checkpointResult.checkpoint) {
+                  refreshedRootSnapshot = {
+                    message: rootMessage,
+                    hadIsolatedData: Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_IsolatedData'),
+                    isolatedData: cloneOptionalJson_ACU(rootMessage.TavernDB_ACU_IsolatedData),
+                    hadIdentity: Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_Identity'),
+                    identity: cloneOptionalJson_ACU(rootMessage.TavernDB_ACU_Identity),
+                  };
+                  const nextContainer = cloneIsolatedData_ACU(rootMessage) as Record<string, any>;
+                  const nextFrame = nextContainer[isolationKey].storageFrame as TableStorageFrameV2_ACU;
+                  nextFrame.checkpoint = checkpointResult.checkpoint;
+                  delete nextFrame.perSheetCheckpoints;
+                  delete nextFrame.sheetTimelineEvents;
+                  nextFrame.logEntries = [];
+                  nextFrame.headRevision = buildCommitRevision_ACU('checkpoint', generateEntryId_ACU());
+                  rootMessage.TavernDB_ACU_IsolatedData = nextContainer;
+                  writeMessageIdentity_ACU(rootMessage, {
+                    enabled: settings_ACU.dataIsolationEnabled,
+                    code: settings_ACU.dataIsolationCode,
+                  });
+                  logDebug_ACU(`[V2 Persist] scope-only pristine 提交同步刷新 header-only template_only_root: rootIndex=${rootIndex}, sheets=${refreshedSheetKeys.length}, isolationKey=${isolationKey}`);
+                }
+              }
+            }
+          }
+        }
         const guideUpdated = setChatSheetGuideDataForIsolationKey_ACU(isolationKey, options.guideData, {
           reason: options.reason || 'chat_template_scope_only',
           syncTemplateScope: true,
@@ -3809,6 +3873,12 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
         await saveChatToHostStrict_ACU();
         return { saved: true, mode: 'scope_only' as const };
       } catch (error: any) {
+        if (refreshedRootSnapshot) {
+          if (refreshedRootSnapshot.hadIsolatedData) refreshedRootSnapshot.message.TavernDB_ACU_IsolatedData = refreshedRootSnapshot.isolatedData;
+          else delete refreshedRootSnapshot.message.TavernDB_ACU_IsolatedData;
+          if (refreshedRootSnapshot.hadIdentity) refreshedRootSnapshot.message.TavernDB_ACU_Identity = refreshedRootSnapshot.identity;
+          else delete refreshedRootSnapshot.message.TavernDB_ACU_Identity;
+        }
         setChatScopedConfigContainer_ACU(chat, previousScopeContainer);
         setChatSheetGuideContainer_ACU(chat, previousGuideContainer);
         try {

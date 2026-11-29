@@ -375,6 +375,7 @@ export function _set_independentTableStates_ACU(v: any) { independentTableStates
 
 // ═══ 从 plot-editors.ts 迁移的业务状态 ═══
 export let isAutoUpdatingCard_ACU = false;
+export let autoFillSchedulingPendingCount_ACU = 0;
 export let wasStoppedByUser_ACU = false;
 export let contentOptimizationDebounceTimer_ACU: any = null;
 export let chatMutationDebounceTimer_ACU: any = null;
@@ -398,6 +399,8 @@ export function abortAllActiveRequests_ACU() {
 
 export function _set_currentAbortController_ACU(v: any) { currentAbortController_ACU = v; }
 export function _set_isAutoUpdatingCard_ACU(v: any) { isAutoUpdatingCard_ACU = v; }
+export function _begin_autoFillScheduling_ACU() { autoFillSchedulingPendingCount_ACU += 1; }
+export function _end_autoFillScheduling_ACU() { autoFillSchedulingPendingCount_ACU = Math.max(0, autoFillSchedulingPendingCount_ACU - 1); }
 export function _set_manualExtraHint_ACU(v: any) { manualExtraHint_ACU = v; }
 export function _set_wasStoppedByUser_ACU(v: any) { wasStoppedByUser_ACU = v; }
 export function _set_contentOptimizationDebounceTimer_ACU(v: any) { contentOptimizationDebounceTimer_ACU = v; }

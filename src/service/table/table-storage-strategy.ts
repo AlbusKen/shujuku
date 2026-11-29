@@ -393,7 +393,10 @@ function invalidateInFlightInitialization_ACU(): void {
  * 进入当前 chat/isolation 的排他维护锁，避免 hydrate 候选与并发写事务互相覆盖。
  * 持有表写事务的调用方必须在其事务释放后再调用本函数，禁止嵌套获取同一维护锁。
  */
-export async function reloadStorageProvider(): Promise<StorageRuntimeLoadResult_ACU> {
+export async function reloadStorageProvider(options: {
+  /** 调用方已在同一变更链路通过事务按精确 writeSet 推进过 runtime revision，重载仅做视图同步时跳过全表 allRevision 失效。 */
+  skipRuntimeRevisionInvalidation?: boolean;
+} = {}): Promise<StorageRuntimeLoadResult_ACU> {
   // 多个重载请求描述同一个当前 chat/isolation 的目标状态；合并它们，不能让后到请求废弃已持锁航班。
   if (activeReload_ACU) return activeReload_ACU;
   const lifecycleEpoch = runtimeLifecycleEpoch_ACU;
@@ -415,7 +418,11 @@ export async function reloadStorageProvider(): Promise<StorageRuntimeLoadResult_
     const result = await initStorageProvider({ forceNewFlight: true });
     const afterIdentity = captureRuntimeIdentity_ACU(currentProvider);
     if (runtimeIdentityChanged_ACU(beforeIdentity, afterIdentity)) {
-      invalidateTableRuntimeRevision_ACU({ reason: 'reloadStorageProvider:data_changed' });
+      if (options.skipRuntimeRevisionInvalidation) {
+        logDebug_ACU('[StorageStrategy] 重载由精确 writeSet 提交触发，跳过全表 RuntimeRevision 失效。');
+      } else {
+        invalidateTableRuntimeRevision_ACU({ reason: 'reloadStorageProvider:data_changed' });
+      }
     } else {
       logDebug_ACU('[StorageStrategy] 重载前后运行时数据一致，不推进 RuntimeRevision。');
     }

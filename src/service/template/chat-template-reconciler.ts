@@ -243,9 +243,20 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       // P2 identity contract: a matched sheet keeps the persistent chat sheet key
       // (previous.key) as its logical identity. The template may use a different
       // physical table name (e.g. stable pinyin key vs legacy random key), so the
-      // CREATE TABLE identifier must be rebound to the persistent key here, in all
-      // storage modes, before the sheet is published into candidateData/guide.
-      if (typeof reconciled.sheet?.sourceData?.ddl === 'string' && reconciled.sheet.sourceData.ddl.trim()) {
+      // CREATE TABLE identifier must be rebound to the persistent key before the
+      // sheet is published into candidateData/guide.
+      //
+      // In native mode, reconcileMatchedSheet_ACU does not parse or rewrite DDL.
+      // Rebinding DDL on an unchanged matched sheet after `reconciled.changed === false`
+      // leaves the V2 checkpoint untouched while publishing a different DDL into
+      // candidateData/chatScope, causing the next unrelated template import to emit
+      // spurious `sheet_rebase` checkpoints (and bump runtime revisions) on every
+      // untouched table. Only rebind in native mode when the sheet is actually
+      // changing (or merged) and will be committed via `rebaseKeys`.
+      const shouldRebindMatchedDdl = input.storageMode !== 'native'
+        || reconciled.changed
+        || mergedKeys.has(previous.key);
+      if (shouldRebindMatchedDdl && typeof reconciled.sheet?.sourceData?.ddl === 'string' && reconciled.sheet.sourceData.ddl.trim()) {
         reconciled.sheet.sourceData.ddl = rebindCreateTableName_ACU(reconciled.sheet.sourceData.ddl, previous.key);
       }
       candidateData[previous.key] = reconciled.sheet;

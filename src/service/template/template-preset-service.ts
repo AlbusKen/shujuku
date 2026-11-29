@@ -1009,7 +1009,11 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     const postCommitWarnings: string[] = [];
     if (isSqliteMode()) {
         try {
-            await reloadStorageProvider();
+            // v2_commit 已在 commitCurrentFloorTemplateChanges_ACU 按受影响 sheetKeys 精确推进了
+            // runtime revision；此处重载只为让 SQLite provider 看到新引入/变更表，不再误伤全表 allRevision。
+            await reloadStorageProvider(
+                committed.mode === 'v2_commit' ? { skipRuntimeRevisionInvalidation: true } : undefined,
+            );
             if (didSqliteFallbackAfterReload_ACU('sqlite')) {
                 throw new Error('SQLite 运行时重载后已回退到原生模式。');
             }

@@ -28,6 +28,7 @@ const m = vi.hoisted(() => ({
   buildPlan: vi.fn(() => ({ tablesToUpdate: [{ sheetKey: 'sheet_0' }], updateGroups: { group_1: {} } })),
   getChat: vi.fn(() => [{ is_user: true }, { is_user: false }]),
   preCheck: null as { canProceed: boolean; reason?: string; code?: string } | null,
+  schedulingPending: 0,
 }));
 
 vi.mock('../../../src/presentation/components/plot-editors', () => ({
@@ -44,6 +45,8 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   lastTotalAiMessages_ACU: 1, settings_ACU: { autoUpdateEnabled: true, maxConcurrentGroups: 1, silentModeEnabled: true },
   _set_coreApisAreReady_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: vi.fn(),
   _set_manualExtraHint_ACU: vi.fn(), _set_wasStoppedByUser_ACU: vi.fn(),
+  _begin_autoFillScheduling_ACU: () => { m.schedulingPending += 1; },
+  _end_autoFillScheduling_ACU: () => { m.schedulingPending = Math.max(0, m.schedulingPending - 1); },
 }));
 vi.mock('../../../src/service/table/update-scheduler', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/service/table/update-scheduler')>();
@@ -488,6 +491,26 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 逐次串行调度', () => {
     await triggerAutomaticUpdateIfNeeded_ACU();
 
     expect(m.notifyTableFillStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('自动填表入队起至调度结束全程持有 schedulingPending 占位，防止外部扩展在 fill-mode 准备期撞窗', async () => {
+    const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+    m.schedulingPending = 0;
+    let releasePlan!: () => void;
+    let seenDuringExecute = 0;
+    m.executePlan.mockImplementationOnce(async () => {
+      seenDuringExecute = m.schedulingPending;
+      await new Promise<void>(resolve => { releasePlan = resolve; });
+      return { success: true, failedGroups: 0, errors: [] };
+    });
+
+    const run = triggerAutomaticUpdateIfNeeded_ACU();
+    expect(m.schedulingPending).toBe(1);
+    await settleMicrotasks();
+    expect(seenDuringExecute).toBe(1);
+    releasePlan();
+    await run;
+    expect(m.schedulingPending).toBe(0);
   });
 
 });
