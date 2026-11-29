@@ -12,8 +12,20 @@ import { abortAllActiveRequests_ACU, currentChatFileIdentifier_ACU, currentJsonT
 import { $manualExtraHintCheckbox_ACU } from '../../state/ui-refs';
 import { processUpdates_ACU } from '../update-process';
 import { getSortedSheetKeys_ACU } from '../../../service/template/chat-scope';
+import {
+    hasActiveChatTemplateReconciliation_ACU,
+    waitForActiveChatTemplateReconciliation_ACU,
+} from '../../../service/template/template-preset-service';
 import { loadAllChatMessages_ACU } from '../../../service/worldbook/pipeline';
-import { getStorageProvider } from '../../../service/table/table-storage-strategy';
+import {
+    ensureStorageProviderReady_ACU,
+    getStorageProvider,
+    isStorageRuntimeBusyOrUnready_ACU,
+} from '../../../service/table/table-storage-strategy';
+import {
+    isJsonTableLoadInFlight_ACU,
+    waitForJsonTableLoadIdle_ACU,
+} from '../../../service/table/table-service';
 import { topLevelWindow_ACU } from '../../../shared/env';
 import { logDebug_ACU, logWarn_ACU } from '../../../shared/utils';
 import { resolveCurrentChatFillMode_ACU } from '../../../service/fill-mode/fill-mode-chat-record';
@@ -182,6 +194,40 @@ export function cancelPendingAutoFillEvent_ACU(): void {
     return request;
   }
 
+  function needsAutoFillSchedulingReadinessWait_ACU(): boolean {
+    return hasActiveChatTemplateReconciliation_ACU()
+      || isJsonTableLoadInFlight_ACU()
+      || isStorageRuntimeBusyOrUnready_ACU()
+      || !currentJsonTableData_ACU;
+  }
+
+  async function waitForAutoFillSchedulingReady_ACU(
+    canProcessEvent: (stage: string) => boolean,
+  ): Promise<boolean> {
+    // 外部扩展（如 IGS 首次建档）可能在正文交付窗口内并发执行模板协调（ChatSheetGuide 切新 key）
+    // 与 SQLite/表格运行时重载（currentJsonTableData_ACU 临时置空）；先等其收敛再构建更新计划，
+    // 避免 getSortedSheetKeys_ACU 返回空数组而把首轮自动填表静默判成 no_tables_due。
+    for (let round = 0; round < 3; round += 1) {
+      if (hasActiveChatTemplateReconciliation_ACU()) {
+        await waitForActiveChatTemplateReconciliation_ACU();
+        if (!canProcessEvent('template_reconcile_wait')) return false;
+      }
+
+      if (isStorageRuntimeBusyOrUnready_ACU() || isJsonTableLoadInFlight_ACU() || !currentJsonTableData_ACU) {
+        if (isStorageRuntimeBusyOrUnready_ACU() || !currentJsonTableData_ACU) {
+          await ensureStorageProviderReady_ACU().catch((): undefined => undefined);
+        }
+        if (isJsonTableLoadInFlight_ACU()) {
+          await waitForJsonTableLoadIdle_ACU();
+        }
+        if (!canProcessEvent('runtime_ready_wait')) return false;
+      }
+
+      if (!needsAutoFillSchedulingReadinessWait_ACU()) break;
+    }
+    return true;
+  }
+
   async function runAutomaticUpdateIfNeeded_ACU(
     performanceContext?: { runId?: string; parentSpanId?: string },
     context: AutoFillSkipContext_ACU = {},
@@ -198,20 +244,26 @@ export function cancelPendingAutoFillEvent_ACU(): void {
 
     try {
     // 前置检查与更新计划使用同一宿主聊天，不依赖世界书消息投影的加载状态。
-    const liveChat = chatView?.chat ?? getChatArray_ACU();
+    const preCheckChat = chatView?.chat ?? getChatArray_ACU();
     const preCheck = checkAutoUpdatePreConditions_ACU(settings_ACU);
     logAutoFillStage_ACU('preconditions', { ...context, success: preCheck.canProceed });
     if (!preCheck.canProceed) {
       logDebug_ACU(`ACU Auto-Trigger: ${preCheck.reason} Skipping.`);
       logAutoFillSkip_ACU('preconditions_failed', {
         ...context,
-        aiFloorCount: liveChat?.filter((message: any) => isFillEligibleAiMessage_ACU(message)).length || 0,
+        aiFloorCount: preCheckChat?.filter((message: any) => isFillEligibleAiMessage_ACU(message)).length || 0,
         inFlight: isAutoUpdatingCard_ACU,
         preconditionReason: preCheck.code,
       });
       return preCheck.code === 'auto_update_disabled';
     }
 
+    if (!chatView && needsAutoFillSchedulingReadinessWait_ACU()) {
+      const runtimeReady = await waitForAutoFillSchedulingReady_ACU(canProcessEvent);
+      if (!runtimeReady) return false;
+    }
+
+    const liveChat = chatView?.chat ?? getChatArray_ACU();
     // 诊断日志与调度同口径：只计可填表的 AI 回复（排除工具楼与旁白）。
     const totalAiMessages = liveChat.filter(m => isFillEligibleAiMessage_ACU(m)).length;
 
@@ -266,6 +318,12 @@ export function cancelPendingAutoFillEvent_ACU(): void {
     }
     // 实际开始填表请求后才登记任务；同一调度的分组与批次共用一个进度框。
     let autoProgressTask: NoticeTaskHandle_ACU | null = null;
+    let fillStartNotified = false;
+    const notifyAutoFillStartOnce = (): void => {
+      if (chatView || fillStartNotified) return;
+      fillStartNotified = true;
+      try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableFillStart?.(); } catch (_) {}
+    };
     const onAutoGroupedProgress = (event: CardUpdateProgressEvent): void => {
       if (autoGroupedAbortController.signal.aborted) return;
       logAutoFillStage_ACU(event.phase, {
@@ -277,6 +335,7 @@ export function cancelPendingAutoFillEvent_ACU(): void {
         });
       }
       if (!autoProgressTask && event.phase === 'calling_ai') {
+        notifyAutoFillStartOnce();
         autoProgressTask = beginNoticeTask_ACU('自动填表', {
             detail: buildAutoUpdateProgressMessage_ACU(event),
             action: {
@@ -302,7 +361,10 @@ export function cancelPendingAutoFillEvent_ACU(): void {
         result = await executeAutoUpdatePlan_ACU(
             plan,
             settings_ACU,
-            _set_isAutoUpdatingCard_ACU,
+            (updating) => {
+                _set_isAutoUpdatingCard_ACU(updating);
+                if (updating) notifyAutoFillStartOnce();
+            },
             {
                 processUpdates: (indices, mode, options) => {
                     if (!canExecuteAutoFill('process_updates')) return Promise.resolve(false);

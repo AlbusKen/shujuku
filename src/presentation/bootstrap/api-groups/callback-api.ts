@@ -106,6 +106,14 @@ export function createCallbackApi(ctx: ApiGroupContext): Record<string, Function
                 logDebug_ACU('A new table fill start callback has been registered.');
             }
         },
+        // 注销"填表开始"回调
+        unregisterTableFillStartCallback: function(callback: Function) {
+            const index = ctx.tableFillStartCallbacks.indexOf(callback);
+            if (index > -1) {
+                ctx.tableFillStartCallbacks.splice(index, 1);
+                logDebug_ACU('A table fill start callback has been unregistered.');
+            }
+        },
         // 内部使用：通知"填表开始"
         _notifyTableFillStart: function() {
             const callbackCount = ctx.tableFillStartCallbacks.length;

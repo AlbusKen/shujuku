@@ -163,6 +163,8 @@ import {
   applyTemplateSnapshotToScope_ACU,
   applyTemplatePresetToCurrent_ACU,
   applyChatTemplateSnapshotWithReconciliation_ACU,
+  hasActiveChatTemplateReconciliation_ACU,
+  waitForActiveChatTemplateReconciliation_ACU,
   followGlobalTemplateForCurrentChat_ACU,
   getRuntimeTemplateSnapshot_ACU,
   resolveTemplateForExport_ACU,
@@ -1091,6 +1093,46 @@ describe('applyChatTemplateSnapshotWithReconciliation_ACU', () => {
         }),
       }),
     }));
+  });
+
+  it('pristine 模板协调与保存期间暴露在途状态，waitForActiveChatTemplateReconciliation_ACU 等其完全结束后返回', async () => {
+    const legacyCandidate = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_randomA: { ...candidate.sheet_live, uid: 'sheet_randomA', name: '背包' },
+    };
+    switchModeMocks.resolveTemplateSwitchMode.mockReturnValue({ mode: 'pristine' } as any);
+    vi.mocked(sanitizeTemplateSnapshotForChat_ACU).mockReturnValue({ templateObj: legacyCandidate, templateStr: JSON.stringify(legacyCandidate) } as any);
+    vi.mocked(loadTableStateFromFramesV2_ACU).mockResolvedValue(null);
+    vi.mocked(reconcileChatTemplate_ACU).mockImplementation(async ({ templateData }: any) => ({
+      candidateData: templateData,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_bei_bao', sheetData: templateData.sheet_bei_bao }],
+      deletedSheetKeys: [],
+      blockers: [],
+      audit: [],
+    }) as any);
+    let releaseCommit!: (value: any) => void;
+    let markCommitStarted!: () => void;
+    const commitStarted = new Promise<void>(resolve => { markCommitStarted = resolve; });
+    vi.mocked(commitCurrentFloorTemplateScopeOnly_ACU).mockImplementationOnce(() => new Promise(resolve => {
+      releaseCommit = resolve;
+      markCommitStarted();
+    }));
+
+    expect(hasActiveChatTemplateReconciliation_ACU()).toBe(false);
+    const applyPromise = applyChatTemplateSnapshotWithReconciliation_ACU(legacyCandidate);
+    await commitStarted;
+    expect(hasActiveChatTemplateReconciliation_ACU()).toBe(true);
+
+    let waiterDone = false;
+    const waitPromise = waitForActiveChatTemplateReconciliation_ACU().then(() => { waiterDone = true; });
+    await Promise.resolve();
+    expect(waiterDone).toBe(false);
+
+    releaseCommit({ saved: true, mode: 'scope_only' });
+    const [applyResult] = await Promise.all([applyPromise, waitPromise]);
+    expect(applyResult).toMatchObject({ saved: true });
+    expect(waiterDone).toBe(true);
+    expect(hasActiveChatTemplateReconciliation_ACU()).toBe(false);
   });
 
   it.each([

@@ -660,6 +660,34 @@ function rekeyTemplateForPristineChat_ACU(templateData: Record<string, any>): Re
 const activeChatTemplateReconciliations_ACU = new Map<string, Promise<unknown>>();
 let templateReconciliationSequence_ACU = 0;
 
+function getMatchingActiveTemplateReconciliations_ACU(options?: { isolationKey?: string; chat?: any[] }): Promise<unknown>[] {
+    if (activeChatTemplateReconciliations_ACU.size === 0) return [];
+    const chat = options?.chat ?? getChatArray_ACU();
+    const chatIdentity = getActiveChatStorageIdentity_ACU(chat);
+    const isolationKey = options?.isolationKey ?? getCurrentIsolationKey_ACU();
+    const expectedPrefix = `${chatIdentity || 'unresolved-chat'}::${isolationKey}::`;
+    const matches: Promise<unknown>[] = [];
+    for (const [scopeKey, operation] of activeChatTemplateReconciliations_ACU.entries()) {
+        if (scopeKey.startsWith(expectedPrefix) || (!chatIdentity && scopeKey.includes(`::${isolationKey}::`))) {
+            matches.push(operation);
+        }
+    }
+    return matches;
+}
+
+export function hasActiveChatTemplateReconciliation_ACU(options?: { isolationKey?: string; chat?: any[] }): boolean {
+    return getMatchingActiveTemplateReconciliations_ACU(options).length > 0;
+}
+
+/** 等待当前聊天/隔离域进行中的模板协调（含期间续发的协调）全部结束；协调失败不向等待方抛出。 */
+export async function waitForActiveChatTemplateReconciliation_ACU(options?: { isolationKey?: string; chat?: any[] }): Promise<void> {
+    let pending = getMatchingActiveTemplateReconciliations_ACU(options);
+    while (pending.length > 0) {
+        await Promise.all(pending.map(operation => operation.catch((): undefined => undefined)));
+        pending = getMatchingActiveTemplateReconciliations_ACU(options);
+    }
+}
+
 function createTemplateReconciliationRequestId_ACU(): string {
     templateReconciliationSequence_ACU += 1;
     return `template-reconcile-${Date.now().toString(36)}-${templateReconciliationSequence_ACU.toString(36)}`;

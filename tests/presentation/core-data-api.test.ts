@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
-    commit: vi.fn(), refresh: vi.fn(), notify: vi.fn(), summary: vi.fn(), queue: vi.fn(),
+    commit: vi.fn(), refresh: vi.fn(), notify: vi.fn(), summary: vi.fn(), queue: vi.fn(), isAutoUpdating: false,
 }));
 vi.mock('../../src/shared/constants', async (importOriginal) => {
     const actual = await importOriginal<typeof import('../../src/shared/constants')>();
@@ -13,7 +13,9 @@ vi.mock('../../src/shared/utils', () => ({
 }));
 vi.mock('../../src/shared/host-api', () => ({ SillyTavern_API_ACU: {} }));
 vi.mock('../../src/service/runtime/state-manager', () => ({
-    currentJsonTableData_ACU: {}, isAutoUpdatingCard_ACU: false, _set_isAutoUpdatingCard_ACU: vi.fn(),
+    currentJsonTableData_ACU: {},
+    get isAutoUpdatingCard_ACU() { return h.isAutoUpdating; },
+    _set_isAutoUpdatingCard_ACU: vi.fn(),
 }));
 vi.mock('../../src/service/worldbook/pipeline', () => ({ loadAllChatMessages_ACU: vi.fn() }));
 vi.mock('../../src/service/runtime/helpers-remaining', () => ({ getEffectiveAutoUpdateThreshold_ACU: vi.fn() }));
@@ -75,5 +77,13 @@ describe('importTableAsJson frontend readback option', () => {
         h.summary.mockReturnValue(true);
         expect(await createCoreDataApi({} as any).importTableAsJson(json, { awaitFrontendReadback: false })).toBe(true);
         expect(h.queue).toHaveBeenCalledWith({ sourceTableKey: 'sheet_0', reason: 'importTableAsJson' });
+    });
+    it('reflects active table fill status via isTableFillInProgress', () => {
+        const api = createCoreDataApi({} as any);
+        h.isAutoUpdating = false;
+        expect(api.isTableFillInProgress()).toBe(false);
+        h.isAutoUpdating = true;
+        expect(api.isTableFillInProgress()).toBe(true);
+        h.isAutoUpdating = false;
     });
 });

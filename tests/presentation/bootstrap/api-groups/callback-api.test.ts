@@ -114,4 +114,22 @@ describe('_notifyTableUpdate persisted 契约（S2-1）', () => {
 
     expect(good).toHaveBeenCalledWith(mocks.tableData, { persisted: false });
   });
+
+  it('registerTableFillStartCallback 与 unregisterTableFillStartCallback 成对生效', () => {
+    const { api } = makeContext();
+    const first = vi.fn();
+    const second = vi.fn();
+    api.registerTableFillStartCallback(first);
+    api.registerTableFillStartCallback(first);
+    api.registerTableFillStartCallback(second);
+
+    api._notifyTableFillStart();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+
+    api.unregisterTableFillStartCallback(first);
+    api._notifyTableFillStart();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(2);
+  });
 });

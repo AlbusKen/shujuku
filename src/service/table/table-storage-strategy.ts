@@ -106,6 +106,15 @@ export function isStorageRuntimeReadyForSyncRead_ACU(): boolean {
     && currentProvider.isReady();
 }
 
+/** 同步判断存储运行时是否正处于重载/初始化在途，或 SQLite 运行时尚未就绪。 */
+export function isStorageRuntimeBusyOrUnready_ACU(): boolean {
+  if (activeReload_ACU || activeInitialization) return true;
+  if (getCurrentStorageMode() === 'sqlite') {
+    return !isStorageRuntimeReadyForSyncRead_ACU();
+  }
+  return false;
+}
+
 /**
  * 获取当前存储提供者
  * 如果尚未初始化，会根据当前设置自动创建

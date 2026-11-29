@@ -98,6 +98,11 @@ export function createCoreDataApi(ctx: ApiGroupContext): Record<string, Function
             return this.importTableAsJson(jsonString, { mode: 'restore', persist: false });
         },
 
+        // 查询当前是否有数据库自动/手动填表任务正在执行（供外部扩展协调模板导入等写操作）
+        isTableFillInProgress: function() {
+            return Boolean(isAutoUpdatingCard_ACU);
+        },
+
         // 外部触发增量更新
         triggerUpdate: async function() {
             logDebug_ACU('External trigger for database update received.');

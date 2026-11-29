@@ -4,6 +4,7 @@ const m = vi.hoisted(() => ({
   wasStopped: false,
   chatKey: 'chat-a',
   isolationKey: 'isolation-a',
+  tableData: { sheet_0: {} } as Record<string, any> | null,
   executePlan: vi.fn(),
   logSkip: vi.fn(),
   contentGenerationActive: false,
@@ -16,6 +17,14 @@ const m = vi.hoisted(() => ({
   staging: vi.fn(),
   refreshCommittedWorldbook: vi.fn(),
   abortRequests: vi.fn(),
+  notifyTableFillStart: vi.fn(),
+  notifyTableUpdate: vi.fn(),
+  hasActiveTemplateReconcile: vi.fn(() => false),
+  waitForTemplateReconcile: vi.fn(async () => {}),
+  isStorageBusyOrUnready: vi.fn(() => false),
+  ensureStorageReady: vi.fn(async () => ({})),
+  isJsonTableLoadInFlight: vi.fn(() => false),
+  waitForJsonTableLoadIdle: vi.fn(async () => {}),
   buildPlan: vi.fn(() => ({ tablesToUpdate: [{ sheetKey: 'sheet_0' }], updateGroups: { group_1: {} } })),
   getChat: vi.fn(() => [{ is_user: true }, { is_user: false }]),
   preCheck: null as { canProceed: boolean; reason?: string; code?: string } | null,
@@ -31,7 +40,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   hasActiveContentGeneration_ACU: () => m.contentGenerationActive,
   allChatMessages_ACU: [], coreApisAreReady_ACU: true,
   get currentChatFileIdentifier_ACU() { return m.chatKey; },
-  currentJsonTableData_ACU: { sheet_0: {} }, getCurrentIsolationKey_ACU: vi.fn(() => m.isolationKey),
+  get currentJsonTableData_ACU() { return m.tableData; }, getCurrentIsolationKey_ACU: vi.fn(() => m.isolationKey),
   lastTotalAiMessages_ACU: 1, settings_ACU: { autoUpdateEnabled: true, maxConcurrentGroups: 1, silentModeEnabled: true },
   _set_coreApisAreReady_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: vi.fn(),
   _set_manualExtraHint_ACU: vi.fn(), _set_wasStoppedByUser_ACU: vi.fn(),
@@ -53,6 +62,10 @@ vi.mock('../../../src/shared/trigger-diagnostics', () => ({
   logAutoFillStage_ACU: vi.fn(),
 }));
 vi.mock('../../../src/service/template/chat-scope', () => ({ getSortedSheetKeys_ACU: vi.fn(() => ['sheet_0']) }));
+vi.mock('../../../src/service/template/template-preset-service', () => ({
+  hasActiveChatTemplateReconciliation_ACU: (...args: any[]) => m.hasActiveTemplateReconcile(...args),
+  waitForActiveChatTemplateReconciliation_ACU: (...args: any[]) => m.waitForTemplateReconcile(...args),
+}));
 vi.mock('../../../src/service/table/storage-mode', () => ({ isSqliteMode: () => m.sqlite }));
 vi.mock('../../../src/presentation/theme/toast', () => ({ showToastr_ACU: m.showToast }));
 vi.mock('../../../src/shared/notice-hub', () => ({ beginNoticeTask_ACU: m.beginTask }));
@@ -62,8 +75,23 @@ vi.mock('../../../src/presentation/components/status-display', () => ({
 vi.mock('../../../src/presentation/components/update-status-display', () => ({ updateCardUpdateStatusDisplay_ACU: vi.fn() }));
 vi.mock('../../../src/shared/utils', () => ({ logDebug_ACU: vi.fn(), logError_ACU: vi.fn(), logWarn_ACU: vi.fn(), isSummaryOrOutlineTable_ACU: vi.fn() }));
 vi.mock('../../../src/service/worldbook/pipeline', () => ({ loadAllChatMessages_ACU: vi.fn(), updateReadableLorebookEntry_ACU: vi.fn() }));
-vi.mock('../../../src/service/table/table-storage-strategy', () => ({ getStorageProvider: vi.fn(() => ({ getCurrentData: vi.fn() })) }));
-vi.mock('../../../src/shared/env', () => ({ topLevelWindow_ACU: {} }));
+vi.mock('../../../src/service/table/table-storage-strategy', () => ({
+  getStorageProvider: vi.fn(() => ({ getCurrentData: vi.fn() })),
+  ensureStorageProviderReady_ACU: (...args: any[]) => m.ensureStorageReady(...args),
+  isStorageRuntimeBusyOrUnready_ACU: (...args: any[]) => m.isStorageBusyOrUnready(...args),
+}));
+vi.mock('../../../src/service/table/table-service', () => ({
+  isJsonTableLoadInFlight_ACU: (...args: any[]) => m.isJsonTableLoadInFlight(...args),
+  waitForJsonTableLoadIdle_ACU: (...args: any[]) => m.waitForJsonTableLoadIdle(...args),
+}));
+vi.mock('../../../src/shared/env', () => ({
+  topLevelWindow_ACU: {
+    AutoCardUpdaterAPI: {
+      _notifyTableFillStart: (...args: any[]) => m.notifyTableFillStart(...args),
+      _notifyTableUpdate: (...args: any[]) => m.notifyTableUpdate(...args),
+    },
+  },
+}));
 vi.mock('../../../src/presentation/triggers/settings-ui-sync/settings-ui-config', () => ({ purgeOldLayerData_ACU: vi.fn() }));
 vi.mock('../../../src/service/table/update-orchestrator', () => ({
   processGroupedRuntimeChunk_ACU: m.grouped,
@@ -79,6 +107,7 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 逐次串行调度', () => {
     m.contentGenerationActive = false;
     m.chatKey = 'chat-a';
     m.isolationKey = '';
+    m.tableData = { sheet_0: {} };
     m.sqlite = true;
     m.showToast.mockReset();
     m.updateTask.mockReset();
@@ -88,6 +117,14 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 逐次串行调度', () => {
     m.staging.mockReset();
     m.refreshCommittedWorldbook.mockReset().mockResolvedValue([]);
     m.abortRequests.mockReset();
+    m.notifyTableFillStart.mockReset();
+    m.notifyTableUpdate.mockReset();
+    m.hasActiveTemplateReconcile.mockReset().mockReturnValue(false);
+    m.waitForTemplateReconcile.mockReset().mockResolvedValue(undefined);
+    m.isStorageBusyOrUnready.mockReset().mockReturnValue(false);
+    m.ensureStorageReady.mockReset().mockResolvedValue({});
+    m.isJsonTableLoadInFlight.mockReset().mockReturnValue(false);
+    m.waitForJsonTableLoadIdle.mockReset().mockResolvedValue(undefined);
     m.executePlan.mockReset();
     m.logSkip.mockReset();
     m.buildPlan.mockReset();
@@ -336,6 +373,121 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 逐次串行调度', () => {
     expect(m.beginTask).not.toHaveBeenCalled();
     expect(m.abortRequests).not.toHaveBeenCalled();
     expect(m.logSkip).toHaveBeenCalledWith('generation_changed', expect.objectContaining({ stage: expect.stringMatching(/^process_/) }));
+  });
+
+  it('模板协调在途（新聊天首次建表 rekey 窗口）时等待协调收敛后再构建更新计划', async () => {
+    const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+    const reconciledData = { sheet_rekeyed_1: { name: '重要人物表' } };
+    let reconciling = true;
+    let releaseReconcile!: () => void;
+    m.tableData = { sheet_old_0: { name: '重要人物表' } };
+    m.hasActiveTemplateReconcile.mockImplementation(() => reconciling);
+    m.waitForTemplateReconcile.mockImplementation(() => new Promise<void>(resolve => {
+      releaseReconcile = () => {
+        reconciling = false;
+        m.tableData = reconciledData;
+        resolve();
+      };
+    }));
+    m.buildPlan.mockImplementation((_chat: any, data: any) => (
+      data?.sheet_rekeyed_1
+        ? { tablesToUpdate: [{ sheetKey: 'sheet_rekeyed_1' }], updateGroups: { group_1: {} } }
+        : { tablesToUpdate: [], updateGroups: {} }
+    ));
+    m.executePlan.mockResolvedValue({ success: true, failedGroups: 0, errors: [] });
+
+    const run = triggerAutomaticUpdateIfNeeded_ACU();
+    await settleMicrotasks();
+    expect(m.waitForTemplateReconcile).toHaveBeenCalledTimes(1);
+    expect(m.buildPlan).not.toHaveBeenCalled();
+
+    releaseReconcile();
+    await run;
+
+    expect(m.buildPlan).toHaveBeenCalledWith(expect.any(Array), reconciledData, expect.any(Object), '', expect.any(Object));
+    expect(m.executePlan).toHaveBeenCalledTimes(1);
+    expect(m.logSkip).not.toHaveBeenCalled();
+  });
+
+  it('SQLite 运行时重载将内存表临时置空时等待重载完成后再调度，不误判 no_tables_due', async () => {
+    const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+    const hydratedData = { sheet_0: { name: '重要人物表' } };
+    let reloading = true;
+    let releaseReload!: () => void;
+    m.sqlite = true;
+    m.tableData = null;
+    m.isStorageBusyOrUnready.mockImplementation(() => reloading);
+    m.isJsonTableLoadInFlight.mockImplementation(() => reloading);
+    m.ensureStorageReady.mockImplementation(() => new Promise(resolve => {
+      releaseReload = () => {
+        reloading = false;
+        m.tableData = hydratedData;
+        resolve({});
+      };
+    }));
+    m.buildPlan.mockImplementation((_chat: any, data: any) => (
+      data?.sheet_0
+        ? { tablesToUpdate: [{ sheetKey: 'sheet_0' }], updateGroups: { group_1: {} } }
+        : { tablesToUpdate: [], updateGroups: {} }
+    ));
+    m.executePlan.mockResolvedValue({ success: true, failedGroups: 0, errors: [] });
+
+    const run = triggerAutomaticUpdateIfNeeded_ACU();
+    await settleMicrotasks();
+    expect(m.ensureStorageReady).toHaveBeenCalledTimes(1);
+    expect(m.buildPlan).not.toHaveBeenCalled();
+
+    releaseReload();
+    await run;
+
+    expect(m.buildPlan).toHaveBeenCalledWith(expect.any(Array), hydratedData, expect.any(Object), '', expect.any(Object));
+    expect(m.executePlan).toHaveBeenCalledTimes(1);
+    expect(m.logSkip).not.toHaveBeenCalled();
+  });
+
+  it('等待模板协调或存储重载期间发生重生成/切聊天时直接中止，不再构建计划', async () => {
+    const { triggerAutomaticUpdateIfNeeded_ACU, cancelPendingAutoFillEvent_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+    let reconciling = true;
+    let releaseReconcile!: () => void;
+    m.hasActiveTemplateReconcile.mockImplementation(() => reconciling);
+    m.waitForTemplateReconcile.mockImplementation(() => new Promise<void>(resolve => {
+      releaseReconcile = () => {
+        reconciling = false;
+        resolve();
+      };
+    }));
+
+    const run = triggerAutomaticUpdateIfNeeded_ACU();
+    await settleMicrotasks();
+    cancelPendingAutoFillEvent_ACU();
+    releaseReconcile();
+    await run;
+
+    expect(m.buildPlan).not.toHaveBeenCalled();
+    expect(m.executePlan).not.toHaveBeenCalled();
+    expect(m.logSkip).toHaveBeenCalledExactlyOnceWith('generation_changed', expect.objectContaining({
+      stage: 'template_reconcile_wait',
+    }));
+  });
+
+  it('自动填表进入执行阶段时仅触发一次 _notifyTableFillStart 通知', async () => {
+    const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+    m.sqlite = false;
+    m.buildPlan.mockReturnValue({ tablesToUpdate: [{ sheetKey: 'sheet_0' }], updateGroups: { group_1: {} } });
+    m.grouped.mockImplementationOnce(async (_groups: any, _mode: any, options: any) => {
+      options.onProgress({ phase: 'calling_ai', attempt: 1, maxRetries: 1 });
+      return { success: true, failedGroups: [] };
+    });
+    m.executePlan.mockImplementationOnce(async (_plan: any, _settings: any, setUpdating: any, ops: any) => {
+      setUpdating(true);
+      await ops.processGroupedUpdates([], 'auto_independent', {});
+      setUpdating(false);
+      return { success: true, failedGroups: 0, errors: [] };
+    });
+
+    await triggerAutomaticUpdateIfNeeded_ACU();
+
+    expect(m.notifyTableFillStart).toHaveBeenCalledTimes(1);
   });
 
 });

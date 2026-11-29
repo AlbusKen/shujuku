@@ -473,6 +473,11 @@ export function loadOrCreateJsonTableFromChatHistory_ACU(): Promise<JsonTableLoa
   return flight;
 }
 
+/** 同步检查当前是否有聊天表格加载在途。 */
+export function isJsonTableLoadInFlight_ACU(): boolean {
+  return jsonTableLoadFlight_ACU !== null;
+}
+
 /** 等待进行中的聊天表格加载（含其间新发起的加载）全部结束；加载失败不向等待方抛出。 */
 export async function waitForJsonTableLoadIdle_ACU(): Promise<void> {
   let flight: Promise<JsonTableLoadResult_ACU> | null = jsonTableLoadFlight_ACU;
