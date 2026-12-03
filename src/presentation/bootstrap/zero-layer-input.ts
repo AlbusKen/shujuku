@@ -14,7 +14,6 @@ export function installZeroLayerInputGate_ACU(
   const original = source.emit;
   let active = true;
   let queued: symbol | null = null;
-  let sending = false;
   const reject = () => Promise.reject(Object.assign(new Error('零层已接管或拒绝本次生成；原发送不会入楼。'), { name: 'AbortError' }));
   const wrapper: typeof original = function (this: unknown, event, ...args) {
     if (invalidateEvents.includes(event)) queued = null;
@@ -40,10 +39,10 @@ export function installZeroLayerInputGate_ACU(
       const textarea = getHostWindow().document.getElementById('send_textarea') as HTMLTextAreaElement | null;
       const input = textarea?.value ?? '';
       if (!input.trim()) throw new Error('zero-layer-input-required');
-      if (queued || sending) throw new Error('zero-layer-busy');
+      if (queued) throw new Error('zero-layer-busy');
       const ticket = Symbol();
       queued = ticket;
-      // 发送期间保留输入框原文。宿主先退出原生成，再由逻辑发送口校验载体和持久化。
+      // 发送期间保留输入框原文。宿主先退出原生成，再由逻辑发送口校验载体并进入并发/排队通道。
       setTimeout(() => {
         if (!active || queued !== ticket) return;
         queued = null;
@@ -51,15 +50,14 @@ export function installZeroLayerInputGate_ACU(
           assertZeroLayerCarrier_ACU(context);
           const current = readZeroLayerCarrier_ACU(context);
           if (!current?.enabled || current.sessionId !== envelope.sessionId
-            || current.activeBranchId !== envelope.activeBranchId || current.revision !== envelope.revision) {
+            || current.activeBranchId !== envelope.activeBranchId) {
             throw new Error('zero-layer-scope-changed');
           }
-          sending = true;
           void Promise.resolve(submit(input)).then(() => {
             // 只清空仍是本轮原文的输入框；失败、停止或期间已改写的草稿保留，避免同一输入被再次按回车重发。
             if (getSendTextareaValue_ACU() === input) setSendTextareaValue_ACU('');
-          }, report).finally(() => { sending = false; });
-        } catch (error) { sending = false; report(error); }
+          }, report);
+        } catch (error) { report(error); }
       }, 0);
     } catch (error) { report(error); }
     return reject();

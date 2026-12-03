@@ -5,8 +5,8 @@ import { captureZeroLayerTableInput_ACU } from './table-state';
 import { prepareZeroLayerPlot_ACU } from './plot-preparation';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { assertZeroLayerCarrier_ACU, captureZeroLayerCarrier_ACU, readZeroLayerCarrier_ACU, type ZeroLayerCarrierContext_ACU } from './carrier-context';
-import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEffectReceipt_ACU } from './model';
-import type { ZeroLayerRequestLease_ACU } from './host-request-forwarder';
+import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerPlotCandidate_ACU } from './model';
+import type { ZeroLayerCapturedPrompt_ACU, ZeroLayerRequestLease_ACU } from './host-request-forwarder';
 import { bindZeroLayerPromptContext_ACU } from './request-context';
 import { ZeroLayerStore_ACU } from './store';
 import { buildZeroLayerTimeline_ACU, getPublishedZeroLayerPath_ACU, projectZeroLayerPromptHistory_ACU } from './timeline';
@@ -51,9 +51,35 @@ interface ActiveTurn_ACU {
   failure?: unknown;
 }
 
+interface ConcurrentCapture_ACU {
+  context: ZeroLayerCarrierContext_ACU;
+  envelope: ZeroLayerEnvelope_ACU;
+  attemptId: string;
+  input: string;
+  controller: AbortController;
+  marker: string;
+  promptContext: ChatCompletionPromptContext_ACU;
+  messages: unknown[] | null;
+  turnUserMessage: object | null;
+  request: object | null;
+  claimed: boolean;
+  captured: ZeroLayerCapturedPrompt_ACU | null;
+  failure?: unknown;
+}
+
+export interface ZeroLayerConcurrentCaptureInvocation_ACU {
+  readonly quietPrompt: string;
+  readonly signal: AbortSignal;
+  readonly worldInfoScanText: string;
+  readonly sessionId: string;
+  readonly branchId: string;
+  readonly presetName: string;
+}
+
 /** 一次只持有一个正文租约；不持有宿主物理消息写权限。 */
 export class ZeroLayerSession_ACU {
   private active: ActiveTurn_ACU | null = null;
+  private captureLease: ConcurrentCapture_ACU | null = null;
   private preparing = false;
   private recoveryController: AbortController | null = null;
   private recoveryContext: ZeroLayerCarrierContext_ACU | null = null;
@@ -63,11 +89,13 @@ export class ZeroLayerSession_ACU {
     private readonly settleResponse?: ZeroLayerResponseSettlement_ACU,
   ) {}
 
-  hasActiveTurn(): boolean { return this.active !== null || this.preparing || this.recoveryController !== null; }
+  hasActiveTurn(): boolean {
+    return this.active !== null || this.captureLease !== null || this.preparing || this.recoveryController !== null;
+  }
 
   /** 在途正文或启停/恢复租约的物理源是否仍一致；无在途租约时返回 null。 */
   isSourceCurrent(): boolean | null {
-    const context = this.active?.context ?? this.recoveryContext;
+    const context = this.active?.context ?? this.captureLease?.context ?? this.recoveryContext;
     if (!context) return null;
     try { assertZeroLayerCarrier_ACU(context); return true; } catch { return false; }
   }
@@ -204,8 +232,213 @@ export class ZeroLayerSession_ACU {
     this.assertCurrent(active);
   }
 
+  /** 并发打标生成第一阶段（<150ms）：不落盘 pending 回合，仅借宿主装配当前逻辑历史与世界书提示词。 */
+  async beginConcurrentCapture(input: string): Promise<ZeroLayerConcurrentCaptureInvocation_ACU> {
+    if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '零层会话已有在途回合。');
+    if (!input.trim()) throw new ZeroLayerError_ACU('corrupt-data', '零层输入不能为空。');
+    const epoch = this.epoch;
+    this.preparing = true;
+    try {
+      const context = captureZeroLayerCarrier_ACU();
+      const envelope = await this.store.read();
+      assertZeroLayerCarrier_ACU(context);
+      if (epoch !== this.epoch) throw new ZeroLayerError_ACU('scope-changed', '捕获提示词期间会话已失效。');
+      if (!envelope?.enabled) throw new ZeroLayerError_ACU('mode-disabled', '零层模式未启用。');
+      const tableInput = captureZeroLayerTableInput_ACU(envelope, context.chat);
+      const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
+      const attemptId = crypto.randomUUID();
+      const capture: ConcurrentCapture_ACU = {
+        context,
+        envelope,
+        attemptId,
+        input,
+        controller: new AbortController(),
+        marker: `ACU_ZERO_LAYER_CONC_${attemptId.replace(/-/g, '')}`,
+        promptContext: {
+          history: projectZeroLayerPromptHistory_ACU(timeline, input),
+          allTablesJson: structuredClone(tableInput.tableData),
+          storageMode: tableInput.storageMode,
+          assertCurrent: () => this.assertCaptureCurrent(capture),
+        },
+        messages: null,
+        turnUserMessage: null,
+        request: null,
+        claimed: false,
+        captured: null,
+      };
+      this.captureLease = capture;
+      return {
+        quietPrompt: `${capture.marker}_BEGIN\n${input}\n${capture.marker}_END`,
+        signal: capture.controller.signal,
+        worldInfoScanText: buildZeroLayerWorldInfoScanText_ACU(envelope, readZeroLayerWorldInfoScanRounds_ACU()),
+        sessionId: envelope.sessionId,
+        branchId: envelope.activeBranchId,
+        presetName: envelope.apiPresetName,
+      };
+    } finally {
+      this.preparing = false;
+    }
+  }
+
+  /** 释放并发捕获短锁并取出已装配好的 messages/parameters（不改写存档）。 */
+  finishConcurrentCapture(error?: unknown): ZeroLayerCapturedPrompt_ACU {
+    const capture = this.captureLease;
+    this.captureLease = null;
+    if (!capture) throw new ZeroLayerError_ACU('scope-changed', '并发提示词捕获租约已失效。');
+    if (capture.captured) return capture.captured;
+    const failure = capture.failure ?? error;
+    if (failure instanceof ZeroLayerError_ACU) throw failure;
+    throw new ZeroLayerError_ACU(
+      'invalid-transition',
+      failure instanceof Error && failure.message ? `捕获并发提示词失败：${failure.message}` : '捕获并发提示词失败。',
+    );
+  }
+
+  /** 并发打标生成第三阶段（<20ms）：正文返回后按最新 headTurnId 原子落盘并发布，异步队列随后回填表格。 */
+  async commitPreparedTurn(
+    input: string,
+    body: string,
+    options: {
+      requiredEffects?: ZeroLayerEffectReceipt_ACU['kind'][];
+      expectedSessionId?: string;
+      expectedBranchId?: string;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{ envelope: ZeroLayerEnvelope_ACU; turnId: string; attemptId: string }> {
+    if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '已有零层任务正在执行。');
+    if (!input.trim()) throw new ZeroLayerError_ACU('corrupt-data', '零层输入不能为空。');
+    if (typeof body !== 'string' || !body.trim()) throw new ZeroLayerError_ACU('corrupt-data', '回写正文不能为空。');
+    const context = captureZeroLayerCarrier_ACU();
+    const epoch = this.epoch;
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (options.signal?.aborted) controller.abort();
+    this.recoveryController = controller;
+    this.recoveryContext = context;
+    const assertLease = () => {
+      if (epoch !== this.epoch || this.recoveryController !== controller || controller.signal.aborted) {
+        throw new ZeroLayerError_ACU('scope-changed', '回写回合租约已失效。');
+      }
+      assertZeroLayerCarrier_ACU(context);
+    };
+    try {
+      let envelope = await this.store.read();
+      assertLease();
+      if (!envelope?.enabled) throw new ZeroLayerError_ACU('mode-disabled', '零层模式未启用。');
+      if (options.expectedSessionId && envelope.sessionId !== options.expectedSessionId) {
+        throw new ZeroLayerError_ACU('scope-changed', '回写时会话已切换。');
+      }
+      if (options.expectedBranchId && envelope.activeBranchId !== options.expectedBranchId) {
+        throw new ZeroLayerError_ACU('scope-changed', '回写时活动分支已切换。');
+      }
+      envelope = await synchronizeZeroLayerCheckpoints_ACU(this.store, envelope, controller.signal, assertLease);
+      const turnId = crypto.randomUUID();
+      const attemptId = crypto.randomUUID();
+      const tableInput = captureZeroLayerTableInput_ACU(envelope, context.chat);
+      const requiredEffects = [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([
+        ...(options.requiredEffects ?? ['table']),
+        'plot',
+        'simulation',
+      ])];
+      envelope = await this.store.commit({
+        type: 'prepare-turn',
+        turnId,
+        attemptId,
+        input,
+        requiredEffects,
+        tableInput,
+      }, envelope.revision);
+      assertLease();
+      const turn = envelope.turns.find(item => item.turnId === turnId && item.attemptId === attemptId);
+      if (!turn) throw new ZeroLayerError_ACU('revision-conflict', '刚准备的回合在存档中缺失。');
+      const plotCandidate: ZeroLayerPlotCandidate_ACU = {
+        floorId: turn.userFloor.floorId,
+        presetName: '',
+        outcome: 'disabled',
+        finalMessage: null,
+        content: '',
+        taskContents: {},
+        finalPrompts: [],
+        filterEntries: [],
+        agentActive: false,
+      };
+      envelope = await this.store.commit({
+        type: 'prepare-plot',
+        turnId,
+        attemptId,
+        candidate: plotCandidate,
+        receipt: {
+          effectId: `${turnId}:${attemptId}:plot`,
+          kind: 'plot',
+          status: 'durable',
+          fingerprint: getTableDataFingerprint_ACU(plotCandidate),
+        },
+      }, envelope.revision);
+      assertLease();
+      envelope = await this.store.commit({
+        type: 'transition-turn',
+        turnId,
+        attemptId,
+        phase: 'dispatching',
+      }, envelope.revision);
+      assertLease();
+      envelope = await this.store.commit({
+        type: 'transition-turn',
+        turnId,
+        attemptId,
+        phase: 'response-durable',
+        changes: { body, errorCode: null },
+      }, envelope.revision);
+      assertLease();
+      const published = await this.settleAndPublish(envelope, turnId, attemptId, controller.signal, assertLease);
+      return { envelope: published, turnId, attemptId };
+    } finally {
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      if (this.recoveryController === controller) {
+        this.recoveryController = null;
+        this.recoveryContext = null;
+      }
+    }
+  }
+
   /** 请求级历史投影，保留酒馆已装配的角色卡、世界书及其前后位置。 */
   bindPrompt(data: { chat?: unknown[]; dryRun?: boolean }): void {
+    const capture = !this.active ? this.captureLease : null;
+    if (capture) {
+      if (data?.dryRun || !Array.isArray(data?.chat)) return;
+      const start = `${capture.marker}_BEGIN`;
+      const end = `${capture.marker}_END`;
+      const matches = data.chat.flatMap((value, index) => {
+        const message = value as Record<string, unknown>;
+        return typeof message?.content === 'string' && message.content.includes(start) ? [index] : [];
+      });
+      if (!matches.length) return;
+      this.assertCaptureCurrent(capture);
+      if (matches.length !== 1 || capture.messages) throw new ZeroLayerError_ACU('revision-conflict', '并发提示词身份重复或装配重入。');
+      const index = matches[0];
+      const message = data.chat[index] as Record<string, unknown>;
+      const content = message.content as string;
+      const begin = content.indexOf(start);
+      const finish = content.indexOf(end, begin + start.length);
+      if (finish < 0 || content.indexOf(start, begin + start.length) >= 0) {
+        throw new ZeroLayerError_ACU('corrupt-data', '并发提示词标记不完整。');
+      }
+      const replacement: unknown[] = [];
+      const prefix = content.slice(0, begin);
+      const suffix = content.slice(finish + end.length);
+      if (prefix.trim()) replacement.push({ ...message, content: prefix });
+      for (const turn of getPublishedZeroLayerPath_ACU(capture.envelope)) {
+        replacement.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
+      }
+      const turnUserMessage = { role: 'user', content: capture.input };
+      replacement.push(turnUserMessage);
+      if (suffix.trim()) replacement.push({ ...message, content: suffix });
+      data.chat.splice(index, 1, ...replacement);
+      capture.messages = data.chat;
+      capture.turnUserMessage = turnUserMessage;
+      return;
+    }
     const active = this.active;
     if (!active || data?.dryRun || !Array.isArray(data?.chat)) return;
     const start = `${active.marker}_BEGIN`;
@@ -252,6 +485,22 @@ export class ZeroLayerSession_ACU {
   }
 
   bindSettings(data: Record<string, unknown>): void {
+    const capture = !this.active ? this.captureLease : null;
+    if (capture) {
+      if (!capture.messages || !Array.isArray(data?.messages)) return;
+      const same = data.messages === capture.messages || (
+        Boolean(capture.turnUserMessage)
+        && data.messages.includes(capture.turnUserMessage)
+        && data.messages.length === capture.messages.filter(msg => msg && typeof msg === 'object').length
+      );
+      if (!same) return;
+      this.assertCaptureCurrent(capture);
+      if (capture.request && capture.request !== data) throw new ZeroLayerError_ACU('revision-conflict', '并发捕获已绑定其他请求对象。');
+      capture.request = data;
+      data[ZERO_LAYER_REQUEST_ID_ACU] = capture.attemptId;
+      bindZeroLayerPromptContext_ACU(data, capture.promptContext);
+      return;
+    }
     const active = this.active;
     if (!active?.messages || !Array.isArray(data?.messages)) return;
     if (!this.isBoundSettingsMessages(active, data.messages)) return;
@@ -263,6 +512,33 @@ export class ZeroLayerSession_ACU {
   }
 
   claim(request: InterceptedHostRequest_ACU): ZeroLayerRequestLease_ACU | null {
+    const capture = !this.active ? this.captureLease : null;
+    if (capture) {
+      if (request.bodyText === null) return null;
+      let payload: Record<string, unknown>;
+      try { payload = JSON.parse(request.bodyText); }
+      catch { return null; }
+      if (payload?.[ZERO_LAYER_REQUEST_ID_ACU] !== capture.attemptId) {
+        if (request.bodyText.includes(capture.marker)) throw new ZeroLayerError_ACU('corrupt-data', '并发零层请求尚未完成模板绑定，原发送已阻断。');
+        return null;
+      }
+      this.assertCaptureCurrent(capture);
+      if (capture.claimed) throw new ZeroLayerError_ACU('revision-conflict', '本次并发捕获已经认领。');
+      capture.claimed = true;
+      return {
+        signal: capture.controller.signal,
+        presetName: capture.envelope.apiPresetName,
+        isCurrent: () => this.isCaptureCurrent(capture),
+        beforeDispatch: async () => {},
+        commitReply: async () => {},
+        captureOnly: captured => {
+          capture.captured = captured;
+        },
+        fail: async error => {
+          capture.failure = error;
+        },
+      };
+    }
     const active = this.active;
     if (!active || request.bodyText === null) return null;
     let payload: Record<string, unknown>;
@@ -629,6 +905,7 @@ export class ZeroLayerSession_ACU {
     this.epoch += 1;
     this.active?.controller.abort();
     if (this.active) this.preview(this.active, null);
+    this.captureLease?.controller.abort();
     this.recoveryController?.abort();
   }
 
@@ -636,6 +913,7 @@ export class ZeroLayerSession_ACU {
     this.epoch += 1;
     this.cancel();
     this.active = null;
+    this.captureLease = null;
     this.recoveryContext = null;
   }
 
@@ -677,6 +955,22 @@ export class ZeroLayerSession_ACU {
     assertZeroLayerCarrier_ACU(active.context);
     active.envelope = await this.store.commit({ type: 'transition-turn', turnId: active.turnId,
       attemptId: active.attemptId, phase, changes }, active.envelope.revision);
+  }
+
+  private isCaptureCurrent(capture: ConcurrentCapture_ACU): boolean {
+    try { this.assertCaptureCurrent(capture); return true; } catch { return false; }
+  }
+
+  private assertCaptureCurrent(capture: ConcurrentCapture_ACU): void {
+    if (this.captureLease !== capture || capture.controller.signal.aborted) {
+      throw new ZeroLayerError_ACU('scope-changed', '并发捕获租约已中止或失效。');
+    }
+    assertZeroLayerCarrier_ACU(capture.context);
+    const current = readZeroLayerCarrier_ACU(capture.context);
+    if (current?.sessionId !== capture.envelope.sessionId
+      || current.activeBranchId !== capture.envelope.activeBranchId || !current.enabled) {
+      throw new ZeroLayerError_ACU('revision-conflict', '并发捕获期间会话或活动分支已变化。');
+    }
   }
 
   private isCurrent(active: ActiveTurn_ACU): boolean {

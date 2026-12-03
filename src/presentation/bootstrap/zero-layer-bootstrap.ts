@@ -1,5 +1,8 @@
 import { getHostWindow } from '../../shared/runtime-env';
-import type { ZeroLayerRuntime_ACU } from '../../service/zero-layer/runtime';
+import type {
+  ZeroLayerRuntime_ACU,
+  ZeroLayerConcurrentSubmitOptions_ACU,
+} from '../../service/zero-layer/runtime';
 import type { ZeroLayerBranchCommand_ACU } from '../../service/zero-layer/branch-command';
 import type { ZeroLayerExitSelection_ACU } from '../../service/zero-layer/exit-model';
 import { zeroLayerHistoryReader_ACU } from '../../service/zero-layer/history-read';
@@ -503,9 +506,15 @@ export async function recoverZeroLayerExitForPage_ACU() {
   return runtime.recoverExit();
 }
 
-/** 用户/程序正文共用此入口；必需效果由生产运行时决定，不由公开调用方指定。 */
-export async function submitZeroLayerInputForPage_ACU(input: string) {
+/** 用户/程序正文共用此入口；支持传入 { concurrent: true, markerId } 走本地打标并发生成后原子回写，默认按 FIFO 排队不报 busy。 */
+export async function submitZeroLayerInputForPage_ACU(
+  input: string,
+  options?: ZeroLayerConcurrentSubmitOptions_ACU & { concurrent?: boolean },
+) {
   if (typeof input !== 'string' || !input.trim()) throw new ZeroLayerError_ACU('invalid-transition', '请输入本轮正文。');
+  if (options?.concurrent || options?.previewOnly) {
+    return submitZeroLayerConcurrentForPage_ACU(input, options);
+  }
   const context = captureZeroLayerCarrier_ACU();
   const epoch = lifecycleEpoch_ACU;
   const runtime = await loadZeroLayerRuntimeForPage_ACU();
@@ -524,12 +533,12 @@ export async function submitZeroLayerInputForPage_ACU(input: string) {
       if (epoch !== lifecycleEpoch_ACU) throw new ZeroLayerError_ACU('scope-changed', '自动恢复期间聊天已变化。');
     }
   }
-  // 剧情准备期间宿主尚未进入生成，聊天区只有自有正文槽能提示处理中；被在途操作拒绝的请求不改提示。
+  // 剧情准备期间宿主尚未进入生成，聊天区只有自有正文槽能提示处理中；被排队等待的请求不覆写提示。
   if (ownsBusy) stableView_ACU.setBusy(context.key);
   let result: Awaited<ReturnType<typeof runtime.submit>>;
   try {
     try {
-      result = await runtime.submit(input, ['table']);
+      result = await runtime.submitQueued(input, ['table']);
     } catch (submitErr) {
       // 若正文已成功落盘（response-durable），仅因填表模型格式波动/超时导致结算失败，自动沿用上轮表底无损发布，把增量留给下轮补齐，绝不锁死会话
       if (epoch === lifecycleEpoch_ACU && !runtime.session.hasActiveTurn()) {
@@ -560,6 +569,71 @@ export async function submitZeroLayerInputForPage_ACU(input: string) {
   assertZeroLayerCarrier_ACU(context);
   if (epoch === lifecycleEpoch_ACU) await syncConfirmedZeroLayerView_ACU();
   return { sessionId: result.sessionId, branchId: result.activeBranchId, revision: result.revision };
+}
+
+/** 并发打标生成入口：多轮剧情/事件可并行生成，返回后自动按最新 headTurnId 原子落盘并同步视图。 */
+export async function submitZeroLayerConcurrentForPage_ACU(
+  input: string,
+  options: ZeroLayerConcurrentSubmitOptions_ACU = {},
+) {
+  if (typeof input !== 'string' || !input.trim()) throw new ZeroLayerError_ACU('invalid-transition', '请输入本轮正文。');
+  const context = captureZeroLayerCarrier_ACU();
+  const epoch = lifecycleEpoch_ACU;
+  const runtime = await loadZeroLayerRuntimeForPage_ACU();
+  assertZeroLayerCarrier_ACU(context);
+  if (epoch !== lifecycleEpoch_ACU) throw new ZeroLayerError_ACU('scope-changed', '并发发送准备期间聊天已变化。');
+  if (!runtime.session.hasActiveTurn()) {
+    const snap = runtime.store?.readSnapshot?.();
+    const stalePending = snap?.turns?.find(item => item.branchId === snap.activeBranchId
+      && !['published', 'failed', 'cancelled'].includes(item.phase)
+      && !item.continuationIdentity);
+    if (stalePending) {
+      await recoverZeroLayerAutoForPage_ACU({ abandonUnpublished: true });
+      assertZeroLayerCarrier_ACU(context);
+      if (epoch !== lifecycleEpoch_ACU) throw new ZeroLayerError_ACU('scope-changed', '自动恢复期间聊天已变化。');
+    }
+  }
+  const result = await runtime.submitConcurrent(input, options);
+  assertZeroLayerCarrier_ACU(context);
+  if (result.committed && epoch === lifecycleEpoch_ACU) {
+    await syncConfirmedZeroLayerView_ACU();
+  }
+  return result;
+}
+
+/** 将外部/本地并发生成完毕的 { input, body } 直接按标记原子写入零层历史并触发后台填表。 */
+export async function commitZeroLayerPreparedTurnForPage_ACU(payload: {
+  input: string;
+  body: string;
+  markerId?: string;
+  expectedSessionId?: string;
+  expectedBranchId?: string;
+  skipTableBackfill?: boolean;
+}) {
+  if (!payload || typeof payload.input !== 'string' || !payload.input.trim()) {
+    throw new ZeroLayerError_ACU('invalid-transition', '回写回合缺少有效输入。');
+  }
+  if (typeof payload.body !== 'string' || !payload.body.trim()) {
+    throw new ZeroLayerError_ACU('invalid-transition', '回写回合缺少有效正文。');
+  }
+  const context = captureZeroLayerCarrier_ACU();
+  const epoch = lifecycleEpoch_ACU;
+  const runtime = await loadZeroLayerRuntimeForPage_ACU();
+  assertZeroLayerCarrier_ACU(context);
+  if (epoch !== lifecycleEpoch_ACU) throw new ZeroLayerError_ACU('scope-changed', '回写回合期间聊天已变化。');
+  const committed = await runtime.commitPreparedTurn(payload.input, payload.body, {
+    markerId: payload.markerId,
+    expectedSessionId: payload.expectedSessionId,
+    expectedBranchId: payload.expectedBranchId,
+    skipTableBackfill: payload.skipTableBackfill,
+  });
+  assertZeroLayerCarrier_ACU(context);
+  if (epoch === lifecycleEpoch_ACU) await syncConfirmedZeroLayerView_ACU();
+  return committed;
+}
+
+export function getZeroLayerConcurrentTasksForPage_ACU() {
+  return runtime_ACU ? runtime_ACU.listConcurrentTasks() : [];
 }
 
 /** 只由用户显式确认；调用者传入已读取的原回合身份，放弃后才能发送新回合。 */
