@@ -4,12 +4,27 @@
  */
 import { getContinuationRuntime_ACU } from '../../../service/continuation/continuation-runtime';
 import type { ContinuationSettings_ACU } from '../../../service/continuation/model';
+import {
+  getContentReplaceMessageState_ACU,
+  runManualContentReplace_ACU,
+  switchContentReplaceVersion_ACU,
+  type ContentReplaceMessageState_ACU,
+  type RunManualContentReplaceResult_ACU,
+} from '../../../service/chat/chat-service';
+import {
+  cancelContentOptimization_ACU,
+  isContentOptimizationRunning_ACU,
+  type ContentReplaceMode_ACU,
+} from '../../../service/optimization/content-optimization';
 import { settings_ACU } from '../../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../../service/settings/settings-service';
 import { setAutoUpdateEnabled_ACU } from '../../../service/settings/settings-write-service';
 import type { WorldSimulationSettings_ACU } from '../../../service/simulation/model';
 import { getWorldSimulationRuntime_ACU } from '../../../service/simulation/simulation-runtime';
 import { notifyNoticeSettingsChanged_ACU } from '../../../shared/notice-hub';
+import { normalizeExcludeRules_ACU, normalizeExtractRules_ACU } from '../../../shared/utils';
+import { setContentReplaceEnabledBySettings } from '../../../presentation-v2/stores/content-replace-gate';
+import { confirmContentReplaceDiffDialog_ACU } from '../../components/optimization-ui/optimization-ui-diff';
 
 const clone_ACU = <T>(value: T): T => (value === null || value === undefined ? value : structuredClone(value));
 
@@ -95,10 +110,124 @@ function createContinuationApi_ACU() {
   });
 }
 
+function normalizeContentReplaceInt_ACU(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
+function readContentReplaceSettingsSnapshot_ACU(): Record<string, any> {
+  const raw = (settings_ACU.contentOptimizationSettings && typeof settings_ACU.contentOptimizationSettings === 'object')
+    ? settings_ACU.contentOptimizationSettings as Record<string, any>
+    : {};
+  const extractTags = typeof raw.extractTags === 'string' ? raw.extractTags : '';
+  const excludeTags = typeof raw.excludeTags === 'string' ? raw.excludeTags : '';
+  return clone_ACU({
+    enabled: raw.enabled === true,
+    autoOptimize: raw.autoOptimize !== false,
+    rewriteMode: (raw.rewriteMode === 'rewrite' ? 'rewrite' : 'replace') as ContentReplaceMode_ACU,
+    apiPreset: typeof raw.apiPreset === 'string' ? raw.apiPreset : '',
+    seamlessMode: raw.seamlessMode !== false,
+    autoApply: raw.autoApply !== false,
+    showDiff: raw.showDiff !== false,
+    parallelMode: raw.parallelMode === true,
+    minLength: normalizeContentReplaceInt_ACU(raw.minLength, 100, 0, 1000000),
+    maxOptimizations: normalizeContentReplaceInt_ACU(raw.maxOptimizations, 10, 1, 100),
+    loopCount: normalizeContentReplaceInt_ACU(raw.loopCount, 1, 1, 10),
+    retryCount: normalizeContentReplaceInt_ACU(raw.retryCount, 3, 1, 10),
+    extractTags,
+    excludeTags,
+    extractRules: normalizeExtractRules_ACU(raw.extractRules, extractTags),
+    excludeRules: normalizeExcludeRules_ACU(raw.excludeRules, excludeTags),
+  });
+}
+
+function createContentReplaceApi_ACU() {
+  return Object.freeze({
+    getSettings: (): Record<string, any> => readContentReplaceSettingsSnapshot_ACU(),
+    updateSettings(patch: Record<string, any>): Record<string, any> {
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw new TypeError('设置补丁必须是对象');
+      }
+      if (!settings_ACU.contentOptimizationSettings || typeof settings_ACU.contentOptimizationSettings !== 'object') {
+        settings_ACU.contentOptimizationSettings = {};
+      }
+      const cfg = settings_ACU.contentOptimizationSettings as Record<string, any>;
+      if ('enabled' in patch) {
+        if (typeof patch.enabled !== 'boolean') throw new TypeError('enabled 必须是布尔值');
+        setContentReplaceEnabledBySettings(patch.enabled);
+      }
+      for (const boolKey of ['autoOptimize', 'seamlessMode', 'autoApply', 'parallelMode', 'showDiff'] as const) {
+        if (boolKey in patch) {
+          if (typeof patch[boolKey] !== 'boolean') throw new TypeError(`${boolKey} 必须是布尔值`);
+          cfg[boolKey] = patch[boolKey];
+        }
+      }
+      if ('rewriteMode' in patch) {
+        if (patch.rewriteMode !== 'replace' && patch.rewriteMode !== 'rewrite') {
+          throw new RangeError('rewriteMode 仅支持 "replace" 或 "rewrite"');
+        }
+        cfg.rewriteMode = patch.rewriteMode;
+      }
+      for (const strKey of ['apiPreset', 'extractTags', 'excludeTags'] as const) {
+        if (strKey in patch) {
+          cfg[strKey] = String(patch[strKey] ?? '');
+        }
+      }
+      if ('minLength' in patch) cfg.minLength = normalizeContentReplaceInt_ACU(patch.minLength, cfg.minLength ?? 100, 0, 1000000);
+      if ('maxOptimizations' in patch) cfg.maxOptimizations = normalizeContentReplaceInt_ACU(patch.maxOptimizations, cfg.maxOptimizations ?? 10, 1, 100);
+      if ('loopCount' in patch) cfg.loopCount = normalizeContentReplaceInt_ACU(patch.loopCount, cfg.loopCount ?? 1, 1, 10);
+      if ('retryCount' in patch) cfg.retryCount = normalizeContentReplaceInt_ACU(patch.retryCount, cfg.retryCount ?? 3, 1, 10);
+      if ('extractRules' in patch || 'extractTags' in patch) {
+        cfg.extractRules = normalizeExtractRules_ACU(patch.extractRules ?? cfg.extractRules, cfg.extractTags || '');
+      }
+      if ('excludeRules' in patch || 'excludeTags' in patch) {
+        cfg.excludeRules = normalizeExcludeRules_ACU(patch.excludeRules ?? cfg.excludeRules, cfg.excludeTags || '');
+      }
+      saveSettings_ACU();
+      return readContentReplaceSettingsSnapshot_ACU();
+    },
+    getMessageState(messageIndex?: number): ContentReplaceMessageState_ACU {
+      return clone_ACU(getContentReplaceMessageState_ACU(messageIndex));
+    },
+    async run(options: {
+      messageIndex?: number;
+      feedback?: string;
+      mode?: ContentReplaceMode_ACU;
+      apiPreset?: string;
+      confirm?: boolean;
+    } = {}): Promise<RunManualContentReplaceResult_ACU> {
+      const result = await runManualContentReplace_ACU({
+        messageIndex: options?.messageIndex,
+        feedback: options?.feedback,
+        mode: options?.mode,
+        apiPreset: options?.apiPreset,
+        onConfirm: options?.confirm === true ? confirmContentReplaceDiffDialog_ACU : undefined,
+      });
+      return clone_ACU(result);
+    },
+    async switchVersion(
+      target: 'toggle' | 'original' | 'optimized' = 'toggle',
+      messageIndex?: number,
+    ): Promise<{
+      success: boolean;
+      messageIndex: number;
+      activeVersion: 'original' | 'optimized' | null;
+      error?: string;
+    }> {
+      const result = await switchContentReplaceVersion_ACU(target, messageIndex);
+      return clone_ACU(result);
+    },
+    isRunning: (): boolean => isContentOptimizationRunning_ACU(),
+    cancel: (reason?: string) => cancelContentOptimization_ACU(reason),
+  });
+}
+
 export function createFeatureRuntimeApi_ACU() {
   return {
     worldSimulation: createWorldSimulationApi_ACU(),
     continuation: createContinuationApi_ACU(),
+    contentReplace: createContentReplaceApi_ACU(),
     features: Object.freeze({
       keys: (): FeatureToggleKey_ACU[] => Object.keys(FEATURE_TOGGLE_DEFAULTS_ACU) as FeatureToggleKey_ACU[],
       getAll: readFeatureToggles_ACU,

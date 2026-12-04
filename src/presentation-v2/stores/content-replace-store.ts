@@ -6,16 +6,17 @@
  */
 import { defineStore } from 'pinia';
 import { normalizeExcludeRules_ACU, normalizeExtractRules_ACU, logError_ACU } from '../../shared/utils';
-import { buildDefaultContentOptimizationPromptGroup_ACU } from '../../shared/defaults';
-import { getOriginalContent_ACU, replaceChatMessage_ACU } from '../../service/chat/chat-service';
-import { performContentOptimization_ACU } from '../../service/optimization/content-optimization';
+import * as sharedDefaults from '../../shared/defaults';
+import * as chatService from '../../service/chat/chat-service';
+import type { ContentReplaceMessageState_ACU } from '../../service/chat/chat-service';
+import { performContentOptimization_ACU, type ContentReplaceMode_ACU } from '../../service/optimization/content-optimization';
 import { getLastOptimizedMessageIndex_ACU } from '../../service/plot/plot-logic';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
 import { useToastStore } from './toast-store';
 
 export type ContentReplaceMessageKind = 'info' | 'success' | 'warning' | 'error';
-export type ContentReplaceBusyAction = '' | 'test' | 'reoptimize' | 'import-presets' | 'export-preset';
+export type ContentReplaceBusyAction = '' | 'test' | 'reoptimize' | 'manual-run' | 'switch-version' | 'import-presets' | 'export-preset';
 
 export interface ContentReplaceMessage {
   kind: ContentReplaceMessageKind;
@@ -47,6 +48,8 @@ export const CUSTOM_CONTENT_REPLACE_PRESET_VALUE = '__acu_content_replace_custom
 
 interface ContentReplaceState {
   enabled: boolean;
+  autoOptimize: boolean;
+  rewriteMode: ContentReplaceMode_ACU;
   apiPreset: string;
   apiPresetNames: string[];
   seamlessMode: boolean;
@@ -66,11 +69,47 @@ interface ContentReplaceState {
   promptPresets: ContentReplacePreset[];
   activePresetHint: string;
   presetNameDraft: string;
+  manualFeedback: string;
+  targetMessageState: ContentReplaceMessageState_ACU;
   testInput: string;
   testOutput: string;
   lastOptimizedMessageIndex: number;
   busyAction: ContentReplaceBusyAction;
   message: ContentReplaceMessage | null;
+}
+
+function emptyTargetMessageState(): ContentReplaceMessageState_ACU {
+  return {
+    hasTarget: false,
+    messageIndex: -1,
+    messageId: null,
+    swipeId: 0,
+    isRunning: false,
+    hasRevision: false,
+    isManuallyEdited: false,
+    activeVersion: null,
+    canSwitchOriginal: false,
+    canSwitchOptimized: false,
+    mode: null,
+    lastFeedback: '',
+    summary: '',
+    updatedAt: null,
+  };
+}
+
+function readTargetMessageStateSafe(): ContentReplaceMessageState_ACU {
+  if ('getContentReplaceMessageState_ACU' in chatService && typeof chatService.getContentReplaceMessageState_ACU === 'function') {
+    return chatService.getContentReplaceMessageState_ACU();
+  }
+  const idx = getLastOptimizedMessageIndex_ACU();
+  if (idx >= 0) {
+    return {
+      ...emptyTargetMessageState(),
+      hasTarget: true,
+      messageIndex: idx,
+    };
+  }
+  return emptyTargetMessageState();
 }
 
 function clone<T>(value: T): T {
@@ -97,12 +136,12 @@ function normalizePromptSegment(raw: any): ContentReplacePromptSegment | null {
   };
 }
 
-function normalizePromptGroup(raw: unknown): ContentReplacePromptSegment[] {
+function normalizePromptGroup(raw: unknown, mode: ContentReplaceMode_ACU = 'replace'): ContentReplacePromptSegment[] {
   const source = Array.isArray(raw) ? raw : [];
   const normalized = source
     .map(normalizePromptSegment)
     .filter((item): item is ContentReplacePromptSegment => !!item);
-  return normalized.length ? normalized : clone(buildDefaultContentOptimizationPromptGroup_ACU());
+  return normalized.length ? normalized : defaultPromptGroup(mode);
 }
 
 function normalizePresets(raw: unknown): ContentReplacePreset[] {
@@ -136,6 +175,8 @@ function ensureSettingsShape(): Record<string, any> {
   }
   const cfg = settings_ACU.contentOptimizationSettings as Record<string, any>;
   cfg.enabled = cfg.enabled === true;
+  cfg.autoOptimize = cfg.autoOptimize !== false;
+  cfg.rewriteMode = cfg.rewriteMode === 'rewrite' ? 'rewrite' : 'replace';
   cfg.apiPreset = typeof cfg.apiPreset === 'string' ? cfg.apiPreset : '';
   cfg.seamlessMode = cfg.seamlessMode !== false;
   cfg.autoApply = cfg.autoApply !== false;
@@ -149,7 +190,7 @@ function ensureSettingsShape(): Record<string, any> {
   cfg.excludeTags = typeof cfg.excludeTags === 'string' ? cfg.excludeTags : '';
   cfg.extractRules = normalizeExtractRules_ACU(cfg.extractRules, cfg.extractTags);
   cfg.excludeRules = normalizeExcludeRules_ACU(cfg.excludeRules, cfg.excludeTags);
-  cfg.promptGroup = normalizePromptGroup(cfg.promptGroup);
+  cfg.promptGroup = normalizePromptGroup(cfg.promptGroup, cfg.rewriteMode);
   cfg.promptPresets = normalizePresets(cfg.promptPresets);
   return cfg;
 }
@@ -182,8 +223,31 @@ function promptFingerprint(segments: ContentReplacePromptSegment[]): string {
   );
 }
 
-function defaultPromptGroup(): ContentReplacePromptSegment[] {
-  return clone(buildDefaultContentOptimizationPromptGroup_ACU());
+function defaultPromptGroup(mode: ContentReplaceMode_ACU = 'replace'): ContentReplacePromptSegment[] {
+  if (
+    mode === 'rewrite'
+    && 'buildDefaultContentRewritePromptGroup_ACU' in sharedDefaults
+    && typeof sharedDefaults.buildDefaultContentRewritePromptGroup_ACU === 'function'
+  ) {
+    const rewriteBuilt = sharedDefaults.buildDefaultContentRewritePromptGroup_ACU();
+    if (Array.isArray(rewriteBuilt) && rewriteBuilt.length > 0) {
+      return clone(rewriteBuilt);
+    }
+  }
+  return clone(sharedDefaults.buildDefaultContentOptimizationPromptGroup_ACU());
+}
+
+function isBuiltInDefaultPromptGroup(segments: ContentReplacePromptSegment[]): boolean {
+  const fp = promptFingerprint(segments);
+  if (fp === promptFingerprint(defaultPromptGroup('replace'))) return true;
+  if (
+    'buildDefaultContentRewritePromptGroup_ACU' in sharedDefaults
+    && typeof sharedDefaults.buildDefaultContentRewritePromptGroup_ACU === 'function'
+  ) {
+    const rw = sharedDefaults.buildDefaultContentRewritePromptGroup_ACU();
+    if (Array.isArray(rw) && rw.length > 0 && fp === promptFingerprint(clone(rw))) return true;
+  }
+  return false;
 }
 
 function findMatchingPresetName(
@@ -258,6 +322,8 @@ function formatOptimizationResult(result: any): string {
 export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
   state: (): ContentReplaceState => ({
     enabled: false,
+    autoOptimize: true,
+    rewriteMode: 'replace',
     apiPreset: '',
     apiPresetNames: [],
     seamlessMode: true,
@@ -277,6 +343,8 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     promptPresets: [],
     activePresetHint: '',
     presetNameDraft: '',
+    manualFeedback: '',
+    targetMessageState: emptyTargetMessageState(),
     testInput: '',
     testOutput: '',
     lastOptimizedMessageIndex: -1,
@@ -291,37 +359,62 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     selectedPresetName(state): string {
       const selected = findMatchingPresetName(state.promptGroup, state.promptPresets, state.activePresetHint);
       if (selected) return selected;
-      if (promptFingerprint(state.promptGroup) === promptFingerprint(defaultPromptGroup())) return '';
+      if (isBuiltInDefaultPromptGroup(state.promptGroup)) return '';
       return CUSTOM_CONTENT_REPLACE_PRESET_VALUE;
     },
     promptSegmentCount(state): number {
       return state.promptGroup.length;
     },
-    defaultPromptSegmentCount(): number {
-      return defaultPromptGroup().length;
+    defaultPromptSegmentCount(state): number {
+      return defaultPromptGroup(state.rewriteMode).length;
     },
     activePresetLabel(state): string {
       const selected = findMatchingPresetName(state.promptGroup, state.promptPresets, state.activePresetHint);
       if (selected) return selected;
-      return promptFingerprint(state.promptGroup) === promptFingerprint(defaultPromptGroup())
+      return isBuiltInDefaultPromptGroup(state.promptGroup)
         ? DEFAULT_CONTENT_REPLACE_PRESET_NAME
         : '自定义提示词';
     },
     promptTemplateMode(state): 'default' | 'custom' {
-      return promptFingerprint(state.promptGroup) === promptFingerprint(defaultPromptGroup())
+      return isBuiltInDefaultPromptGroup(state.promptGroup)
         ? 'default'
         : 'custom';
     },
     lastOptimizedLabel(state): string {
+      const target = state.targetMessageState;
+      if (target.messageIndex >= 0) {
+        const versionBadge = target.activeVersion === 'original'
+          ? ' · 原稿'
+          : target.activeVersion === 'optimized'
+            ? (target.mode === 'rewrite' ? ' · 重写版' : ' · 替换版')
+            : '';
+        return `第 ${target.messageIndex + 1} 条消息${versionBadge}`;
+      }
       return state.lastOptimizedMessageIndex >= 0
         ? `第 ${state.lastOptimizedMessageIndex + 1} 条消息`
-        : '暂无可重新优化的消息';
+        : '暂无可处理的 AI 消息';
+    },
+    canRunManual(state): boolean {
+      return !state.busyAction && !state.targetMessageState.isRunning
+        && (state.targetMessageState.hasTarget || state.lastOptimizedMessageIndex >= 0);
+    },
+    canSwitchVersion(state): boolean {
+      return !state.busyAction
+        && (state.targetMessageState.canSwitchOriginal || state.targetMessageState.canSwitchOptimized);
+    },
+    switchVersionLabel(state): string {
+      if (state.targetMessageState.activeVersion === 'original') {
+        return state.targetMessageState.mode === 'rewrite' ? '返回重写版' : '返回替换版';
+      }
+      return '查看原稿';
     },
   },
   actions: {
     refreshFromSettings(): void {
       const cfg = ensureSettingsShape();
       this.enabled = cfg.enabled === true;
+      this.autoOptimize = cfg.autoOptimize !== false;
+      this.rewriteMode = cfg.rewriteMode === 'rewrite' ? 'rewrite' : 'replace';
       this.apiPresetNames = readApiPresetNames();
       this.apiPreset = this.apiPresetNames.includes(cfg.apiPreset) ? cfg.apiPreset : '';
       if (cfg.apiPreset !== this.apiPreset) cfg.apiPreset = this.apiPreset;
@@ -341,6 +434,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.promptDirty = false;
       this.promptPresets = clone(cfg.promptPresets || []);
       this.lastOptimizedMessageIndex = getLastOptimizedMessageIndex_ACU();
+      this.targetMessageState = readTargetMessageStateSafe();
       if (this.activePresetHint && !findMatchingPresetName(this.promptGroup, this.promptPresets, this.activePresetHint)) {
         this.activePresetHint = '';
       }
@@ -348,6 +442,8 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     saveToSettings(): void {
       const cfg = ensureSettingsShape();
       cfg.enabled = this.enabled;
+      cfg.autoOptimize = this.autoOptimize;
+      cfg.rewriteMode = this.rewriteMode;
       cfg.apiPreset = this.apiPreset;
       cfg.seamlessMode = this.seamlessMode;
       cfg.autoApply = this.autoApply;
@@ -361,18 +457,28 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg.excludeTags = this.excludeTags;
       cfg.extractRules = normalizeExtractRules_ACU(this.extractRules, this.extractTags);
       cfg.excludeRules = normalizeExcludeRules_ACU(this.excludeRules, this.excludeTags);
-      cfg.promptGroup = normalizePromptGroup(this.promptGroup);
+      cfg.promptGroup = normalizePromptGroup(this.promptGroup, this.rewriteMode);
       cfg.promptPresets = normalizePresets(this.promptPresets);
       persist();
       this.refreshFromSettings();
     },
-    setBoolean(key: 'enabled' | 'seamlessMode' | 'autoApply' | 'showDiff' | 'parallelMode', value: boolean): void {
+    setBoolean(key: 'enabled' | 'autoOptimize' | 'seamlessMode' | 'autoApply' | 'showDiff' | 'parallelMode', value: boolean): void {
       this[key] = !!value;
       this.saveToSettings();
     },
-    setString(key: 'apiPreset' | 'extractTags' | 'excludeTags' | 'presetNameDraft' | 'testInput', value: string): void {
+    setRewriteMode(mode: string): void {
+      const nextMode: ContentReplaceMode_ACU = mode === 'rewrite' ? 'rewrite' : 'replace';
+      if (this.rewriteMode === nextMode) return;
+      const wasDefault = !this.hasSelectedPreset && isBuiltInDefaultPromptGroup(this.promptGroup);
+      this.rewriteMode = nextMode;
+      if (wasDefault) {
+        this.promptGroup = defaultPromptGroup(nextMode);
+      }
+      this.saveToSettings();
+    },
+    setString(key: 'apiPreset' | 'extractTags' | 'excludeTags' | 'presetNameDraft' | 'manualFeedback' | 'testInput', value: string): void {
       this[key] = String(value ?? '');
-      if (key !== 'presetNameDraft' && key !== 'testInput') this.saveToSettings();
+      if (key !== 'presetNameDraft' && key !== 'manualFeedback' && key !== 'testInput') this.saveToSettings();
     },
     setNumber(key: 'minLength' | 'maxOptimizations' | 'loopCount' | 'retryCount', value: number | string): void {
       const bounds = {
@@ -417,7 +523,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.promptDirty = true;
     },
     resetPromptGroup(): void {
-      this.promptGroup = defaultPromptGroup();
+      this.promptGroup = defaultPromptGroup(this.rewriteMode);
       this.promptDirty = true;
       setMessage(this, 'warning', '已载入默认正文替换提示词组，保存后生效。');
     },
@@ -438,7 +544,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       }
       this.promptPresets[index] = {
         name: normalized,
-        promptGroup: normalizePromptGroup(this.promptGroup),
+        promptGroup: normalizePromptGroup(this.promptGroup, this.rewriteMode),
       };
       this.activePresetHint = normalized;
       this.presetNameDraft = normalized;
@@ -451,7 +557,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       if (!normalized) {
         this.activePresetHint = '';
         this.presetNameDraft = '';
-        this.promptGroup = defaultPromptGroup();
+        this.promptGroup = defaultPromptGroup(this.rewriteMode);
         this.saveToSettings();
         this.message = null;
         return;
@@ -475,7 +581,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         setMessage(this, 'warning', '「默认预设」是内置预设，请换一个名称保存。');
         return;
       }
-      const nextPreset = { name, promptGroup: normalizePromptGroup(this.promptGroup) };
+      const nextPreset = { name, promptGroup: normalizePromptGroup(this.promptGroup, this.rewriteMode) };
       const existingIndex = this.promptPresets.findIndex(p => p.name === name);
       if (existingIndex >= 0) this.promptPresets[existingIndex] = nextPreset;
       else this.promptPresets.push(nextPreset);
@@ -486,7 +592,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     },
     createPresetFromDefault(): void {
       const name = uniquePresetName(this.promptPresets, '新正文替换预设');
-      const nextPreset = { name, promptGroup: defaultPromptGroup() };
+      const nextPreset = { name, promptGroup: defaultPromptGroup(this.rewriteMode) };
       this.promptPresets.push(nextPreset);
       this.activePresetHint = name;
       this.presetNameDraft = name;
@@ -502,7 +608,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.promptPresets = this.promptPresets.filter(p => p.name !== name);
       if (this.selectedPresetName === name) {
         this.activePresetHint = '';
-        this.promptGroup = defaultPromptGroup();
+        this.promptGroup = defaultPromptGroup(this.rewriteMode);
       }
       if (this.presetNameDraft === name) this.presetNameDraft = '';
       this.saveToSettings();
@@ -591,7 +697,10 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.busyAction = 'test';
       this.testOutput = '正在调用 AI 进行正文替换测试...';
       try {
-        const result = await performContentOptimization_ACU(input, { currentLoop: 1, userMessage: '' });
+        const options = this.rewriteMode === 'rewrite'
+          ? { currentLoop: 1, userMessage: '', mode: 'rewrite' as const }
+          : { currentLoop: 1, userMessage: '' };
+        const result = await performContentOptimization_ACU(input, options);
         this.testOutput = formatOptimizationResult(result);
         if (result?.success) {
           clearMessageAndToast(this, 'success', '正文替换测试完成。', { muteable: false });
@@ -604,6 +713,62 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         this.testOutput = `优化出错：${e?.message || '未知错误'}`;
         setMessage(this, 'error', '上一次正文替换测试失败，请检查配置或查看运行日志。');
         useToastStore().error(`正文替换测试失败：${e?.message || '未知错误'}`, { muteable: false });
+      } finally {
+        this.busyAction = '';
+      }
+    },
+    async runManualLatest(): Promise<void> {
+      if (!('runManualContentReplace_ACU' in chatService) || typeof chatService.runManualContentReplace_ACU !== 'function') {
+        await this.reoptimizeLatest();
+        return;
+      }
+      const feedback = this.manualFeedback.trim();
+      this.busyAction = 'manual-run';
+      try {
+        const result = await chatService.runManualContentReplace_ACU({
+          feedback,
+          mode: this.rewriteMode,
+        });
+        this.refreshFromSettings();
+        if (!result.success) {
+          setMessage(this, 'error', result.error || '手动执行失败。');
+          useToastStore().error(result.error || '手动执行失败。', { muteable: false });
+          return;
+        }
+        if (!result.applied) {
+          clearMessageAndToast(this, 'info', result.summary || '原文无需修改。', { muteable: false });
+          return;
+        }
+        if (feedback && this.manualFeedback.trim() === feedback) {
+          this.manualFeedback = '';
+        }
+        const actionLabel = result.mode === 'rewrite'
+          ? '已完成全文重写，可随时切换原稿。'
+          : `已替换 ${result.changeCount ?? 1} 处内容，可随时切换原稿。`;
+        clearMessageAndToast(this, 'success', actionLabel, { muteable: false });
+      } catch (e: any) {
+        logError_ACU('[ACU-V2] manual content replace failed', e);
+        setMessage(this, 'error', `手动执行失败：${e?.message || '未知错误'}`);
+        useToastStore().error(`手动执行失败：${e?.message || '未知错误'}`, { muteable: false });
+      } finally {
+        this.busyAction = '';
+      }
+    },
+    async toggleLatestVersion(): Promise<void> {
+      if (!('switchContentReplaceVersion_ACU' in chatService) || typeof chatService.switchContentReplaceVersion_ACU !== 'function') return;
+      this.busyAction = 'switch-version';
+      try {
+        const result = await chatService.switchContentReplaceVersion_ACU('toggle');
+        this.refreshFromSettings();
+        if (!result.success) {
+          setMessage(this, 'warning', result.error || '切换原稿版本失败。');
+          return;
+        }
+        const label = result.activeVersion === 'original' ? '已切换至原稿。' : '已切换回替换/重写版。';
+        clearMessageAndToast(this, 'info', label);
+      } catch (e: any) {
+        logError_ACU('[ACU-V2] switch content replace version failed', e);
+        setMessage(this, 'error', `切换版本失败：${e?.message || '未知错误'}`);
       } finally {
         this.busyAction = '';
       }
@@ -621,7 +786,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       }
       this.busyAction = 'reoptimize';
       try {
-        const originalContent = getOriginalContent_ACU(messageIndex);
+        const originalContent = chatService.getOriginalContent_ACU(messageIndex);
         if (!originalContent) throw new Error('无法获取上次替换前的原文。');
         const result = await performContentOptimization_ACU(originalContent, { currentLoop: 1, userMessage: '' });
         if (!result?.success) throw new Error(result?.error || '正文替换失败。');
@@ -629,7 +794,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
           clearMessageAndToast(this, 'info', '原文已足够好，无需重新替换。', { muteable: false });
           return;
         }
-        const success = await replaceChatMessage_ACU(messageIndex, result.optimizedContent, { originalContent });
+        const success = await chatService.replaceChatMessage_ACU(messageIndex, result.optimizedContent, { originalContent });
         if (!success) throw new Error('写回聊天消息失败。');
         this.refreshFromSettings();
         clearMessageAndToast(this, 'success', `已重新优化并替换 ${result.optimizations.length} 处内容。`, { muteable: false });

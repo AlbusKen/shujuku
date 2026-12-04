@@ -83,4 +83,31 @@ describe('AutoCardUpdaterAPI 格林推演 / 智能续写 / 功能开关', () => 
     expect(() => features.set('unknownToggle', true)).toThrow('不支持的功能开关');
     expect(() => features.set('desktopPetEnabled', 'yes')).toThrow('true 或 false');
   });
+
+  it('contentReplace 公开接口支持读写 autoOptimize / rewriteMode 设置与查询消息状态', () => {
+    const cr = createFeatureRuntimeApi_ACU().contentReplace;
+    expect(cr.getSettings()).toMatchObject({
+      enabled: false,
+      autoOptimize: true,
+      rewriteMode: 'replace',
+    });
+
+    const updated = cr.updateSettings({
+      enabled: true,
+      autoOptimize: false,
+      rewriteMode: 'rewrite',
+      extractTags: 'content',
+    });
+    expect(updated).toMatchObject({
+      enabled: true,
+      autoOptimize: false,
+      rewriteMode: 'rewrite',
+      extractTags: 'content',
+      extractRules: [{ start: '<content', end: '</content>' }],
+    });
+    expect(h.saveSettings).toHaveBeenCalledOnce();
+    expect(() => cr.updateSettings({ rewriteMode: 'invalid' as any })).toThrow('rewriteMode');
+    expect(cr.getMessageState()).toMatchObject({ hasTarget: false, messageIndex: -1 });
+    expect(cr.isRunning()).toBe(false);
+  });
 });

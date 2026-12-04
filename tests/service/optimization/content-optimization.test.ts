@@ -261,4 +261,36 @@ describe('performContentOptimization_ACU', () => {
     const result = await performContentOptimization_ACU('内容', {});
     expect(result.success).toBe(false);
   });
+
+  it('rewrite 全文重写模式剥离 <pre>/<think>、注入附加要求，并仅替换提取标签内部保留外围状态栏', async () => {
+    const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
+    vi.mocked(callAIWithPreset_ACU).mockResolvedValue('<pre>先审稿分析300字</pre>\n<content>全新的自然正文</content>');
+
+    mockSettings.contentOptimizationSettings = {
+      rewriteMode: 'rewrite',
+      extractTags: 'content',
+      extractRules: [{ start: '<content', end: '</content>' }],
+      excludeTags: 'think',
+      retryCount: 1,
+      promptGroup: [
+        { role: 'USER', content: '请重写：\n$CONTENT' },
+      ],
+    };
+
+    const { performContentOptimization_ACU } = await import('../../../src/service/optimization/content-optimization');
+    const source = '<think>旧思考</think>\n<content id="main">生硬的旧正文</content>\n<status>体力: 80</status>';
+    const result = await performContentOptimization_ACU(source, {
+      mode: 'rewrite',
+      feedback: '台词更简练自然',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.mode).toBe('rewrite');
+    expect(result.optimizedContent).toBe('<think>旧思考</think>\n<content id="main">全新的自然正文</content>\n<status>体力: 80</status>');
+
+    const sentMessages = vi.mocked(callAIWithPreset_ACU).mock.calls[0][0];
+    expect(sentMessages[0].content).toContain('生硬的旧正文');
+    expect(sentMessages[0].content).not.toContain('体力: 80');
+    expect(sentMessages[0].content).toContain('【本轮附加要求（最高优先级，请严格遵守）】\n台词更简练自然');
+  });
 });

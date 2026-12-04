@@ -34,6 +34,7 @@ if (window.AutoCardUpdaterAPI) {
 - [AI 调用 API](#ai-调用-api)
 - [格林推演 API](#格林推演-api)
 - [智能续写 API](#智能续写-api)
+- [正文替换与全文重写 API](#正文替换与全文重写-api)
 - [功能开关 API（桌宠 / 气泡 / 功能页）](#功能开关-api桌宠--气泡--功能页)
 - [桌宠与气泡外观 API](#桌宠与气泡外观-api)
 
@@ -2059,6 +2060,49 @@ bubble.updateAppearance({
 // 只恢复待机图；或恢复全部
 pet.resetAppearance('images.idle');
 bubble.resetAppearance();
+```
+
+---
+
+## 正文替换与全文重写 API
+
+通过 `window.AutoCardUpdaterAPI.contentReplace` 访问，适用于自制快捷入口脚本实现**手动替换/全文重写、传入本轮附加要求、查询状态与秒切原稿**。
+
+- 版本数据存储在目标消息 `extra._acu_content_replace_revisions[swipeId]` 中，切换原稿与替换稿**不会新增酒馆原生 Swipe 页码，也不会触发数据库填表回滚**。
+- 当只想通过快捷脚本手动触发、不想每轮回复后自动执行时，可通过 `updateSettings({ autoOptimize: false })` 关闭自动执行。
+
+### 方法一览
+
+- `getMessageState(messageIndex?)`：读取指定楼层（默认最新一条 AI 楼层）的状态：
+  - 返回 `{ hasTarget, messageIndex, messageId, swipeId, isRunning, hasRevision, isManuallyEdited, activeVersion: 'original' | 'optimized' | null, canSwitchOriginal, canSwitchOptimized, mode: 'replace' | 'rewrite' | null, lastFeedback, summary, updatedAt }`
+- `run(options?)`：手动对指定（默认最新）AI 楼层执行一次局部词句替换或全文重写（若已有原稿记录且未被手动编辑，始终基于原稿重跑）：
+  - `options`: `{ messageIndex?: number, feedback?: string, mode?: 'replace' | 'rewrite', apiPreset?: string, confirm?: boolean }`
+  - `feedback`: 非空时作为最高优先级附加要求附在本次提示词末尾（提示词中含 `$FEEDBACK` 时替换该占位符）。
+  - `confirm`: 默认 `false`（直接写回聊天消息）；传 `true` 时弹出对比确认框。
+- `switchVersion(target = 'toggle', messageIndex?)`：在 `'original'`（原稿）与 `'optimized'`（替换/重写稿）之间零请求无损切换。
+- `isRunning()` / `cancel(reason?)`：查询运行状态或终止当前正在请求的正文替换任务。
+- `getSettings()` / `updateSettings(patch)`：读写正文替换配置（支持 `enabled`、`autoOptimize`、`rewriteMode`、`apiPreset`、`seamlessMode`、`autoApply`、`showDiff`、`parallelMode`、`minLength`、`maxOptimizations`、`loopCount`、`retryCount`、`extractTags`、`excludeTags`、`extractRules`、`excludeRules`）。
+
+### 快捷入口脚本调用示例
+
+```javascript
+const cr = window.AutoCardUpdaterAPI.contentReplace;
+
+// 1. 关闭自动触发，默认使用全文重写模式
+cr.updateSettings({ autoOptimize: false, rewriteMode: 'rewrite' });
+
+// 2. 查询最新 AI 回复状态以决定按钮文案
+const state = cr.getMessageState();
+// state.hasRevision 为 true 时按钮可显示「再写一版」，state.canSwitchOriginal 为 true 时显示「查看原稿」
+
+// 3. 带本轮附加要求手动重写最新 AI 回复
+const res = await cr.run({
+    mode: 'rewrite',
+    feedback: '把两人针锋相对的辩论台词改得更生活化，删掉多余的环境比喻。',
+});
+
+// 4. 在「原稿 ↔ 重写版」之间一键来回秒切
+await cr.switchVersion('toggle');
 ```
 
 ---

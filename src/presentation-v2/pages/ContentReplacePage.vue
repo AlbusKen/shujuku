@@ -75,7 +75,25 @@
         :title="contentReplaceCopy.panels.mode.title"
         :description="contentReplaceCopy.panels.mode.description"
       >
+        <AcuFormRow
+          label="改写方式"
+          hint="局部替换按 JSON 逐句改写；全文重写直接生成完整新正文。"
+        >
+          <AcuSegmentedControl
+            :model-value="store.rewriteMode"
+            :options="rewriteModeOptions"
+            aria-label="正文替换改写方式"
+            size="sm"
+            @update:model-value="store.setRewriteMode($event)"
+          />
+        </AcuFormRow>
+
         <div class="acu-v2-content-replace-page__choice-list">
+          <AcuCheckbox
+            :model-value="store.autoOptimize"
+            label="AI 回复后自动执行替换"
+            @update:model-value="store.setBoolean('autoOptimize', $event)"
+          />
           <AcuCheckbox
             :model-value="store.seamlessMode"
             label="无感替换模式"
@@ -99,18 +117,39 @@
         </div>
 
         <div class="acu-v2-content-replace-page__mini-status">
-          <span>最近可重新优化</span>
+          <span>当前目标楼层</span>
           <strong>{{ store.lastOptimizedLabel }}</strong>
         </div>
 
+        <AcuFormRow
+          label="本次附加要求"
+          hint="留空按预设执行；填写后作为最高优先级附在本次提示词末尾。"
+        >
+          <AcuTextarea
+            :model-value="store.manualFeedback"
+            :rows="3"
+            placeholder="输入本次手动替换/重写的附加要求..."
+            @update:model-value="store.setString('manualFeedback', $event)"
+          />
+        </AcuFormRow>
+
         <div class="acu-v2-content-replace-page__actions">
           <AcuButton
-            :loading="store.busyAction === 'reoptimize'"
-            :disabled="store.lastOptimizedMessageIndex < 0"
-            @click="store.reoptimizeLatest"
+            :loading="store.busyAction === 'switch-version'"
+            :disabled="!store.canSwitchVersion"
+            @click="store.toggleLatestVersion"
+          >
+            <i class="fa-solid fa-clock-rotate-left"></i>
+            {{ store.switchVersionLabel }}
+          </AcuButton>
+          <AcuButton
+            variant="primary"
+            :loading="store.busyAction === 'manual-run' || store.busyAction === 'reoptimize'"
+            :disabled="!store.canRunManual"
+            @click="store.runManualLatest"
           >
             <i class="fa-solid fa-rotate-right"></i>
-            重新优化最近一次
+            {{ store.rewriteMode === 'rewrite' ? '手动重写最新回复' : '手动替换最新回复' }}
           </AcuButton>
         </div>
       </AcuPanel>
@@ -306,6 +345,7 @@ import AcuPresetDropdown, {
 } from "../components/_lib/AcuPresetDropdown.vue";
 import type { PromptSegment } from "../components/_lib/AcuPromptSegments.vue";
 import AcuRulePairList from "../components/_lib/AcuRulePairList.vue";
+import AcuSegmentedControl from "../components/_lib/AcuSegmentedControl.vue";
 import AcuSelect from "../components/_lib/AcuSelect.vue";
 import AcuTextarea from "../components/_lib/AcuTextarea.vue";
 import ContentReplacePresetDrawer from "../components/ContentReplacePresetDrawer.vue";
@@ -331,6 +371,10 @@ const {
 const presetDrawerOpen = ref(false);
 const promptDrawerOpen = ref(false);
 const editingPresetName = ref("");
+const rewriteModeOptions = [
+  { value: "replace", label: "局部词句替换" },
+  { value: "rewrite", label: "全文重写" },
+];
 const panelNavItems = [
   { id: "content-replace-basic-panel", label: contentReplaceCopy.nav.basic },
   { id: "content-replace-mode-panel", label: contentReplaceCopy.nav.mode },

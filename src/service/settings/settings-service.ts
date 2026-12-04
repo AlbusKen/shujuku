@@ -1581,7 +1581,9 @@ export   function buildDefaultSettings_ACU() {
           storageMode: 'native' as const,
           // [新增] 正文优化功能
           contentOptimizationSettings: {
-            enabled: false,                    // 是否启用正文优化
+            enabled: false,                    // 是否启用正文优化模块
+            autoOptimize: true,                // AI回复后是否自动执行替换（与手动触发解耦）
+            rewriteMode: 'replace' as 'replace' | 'rewrite', // 改写方式：replace=JSON局部词句替换，rewrite=全文重写
             apiPreset: '',                     // 优化使用的API预设（为空则使用当前配置）
             seamlessMode: true,                // 无感替换模式：显示遮罩，优化完成后直接显示结果
             autoApply: true,                   // 是否自动应用优化结果（关闭时显示对比让用户选择）
