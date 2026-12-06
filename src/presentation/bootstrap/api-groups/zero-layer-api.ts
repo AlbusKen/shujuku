@@ -3,7 +3,9 @@ import { exitZeroLayerForPage_ACU, recoverZeroLayerExitForPage_ACU,
   resyncZeroLayerViewForPage_ACU, bindZeroLayerGameFrameForPage_ACU,
   submitZeroLayerInputForPage_ACU, submitZeroLayerConcurrentForPage_ACU,
   commitZeroLayerPreparedTurnForPage_ACU, getZeroLayerConcurrentTasksForPage_ACU,
-  stopZeroLayerForPage_ACU, setZeroLayerEnabledForPage_ACU } from '../zero-layer-bootstrap';
+  stopZeroLayerForPage_ACU, setZeroLayerEnabledForPage_ACU,
+  registerZeroLayerInputTransformForPage_ACU } from '../zero-layer-bootstrap';
+import type { ZeroLayerInputTransform_ACU } from '../zero-layer-input';
 import type { ZeroLayerConcurrentSubmitOptions_ACU } from '../../../service/zero-layer/runtime';
 import type { ZeroLayerExitSelection_ACU } from '../../../service/zero-layer/exit-model';
 import { zeroLayerHistoryReader_ACU } from '../../../service/zero-layer/history-read';
@@ -39,6 +41,8 @@ export function createZeroLayerExitApi_ACU() {
     }) => commitZeroLayerPreparedTurnForPage_ACU(payload),
     getZeroLayerConcurrentTasks: () => getZeroLayerConcurrentTasksForPage_ACU(),
     stopZeroLayer: () => stopZeroLayerForPage_ACU(),
+    registerZeroLayerInputTransform: (fn: ZeroLayerInputTransform_ACU) =>
+      registerZeroLayerInputTransformForPage_ACU(fn),
   };
 }
 
