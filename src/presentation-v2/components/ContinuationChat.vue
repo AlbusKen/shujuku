@@ -34,6 +34,7 @@
 import { computed } from 'vue';
 import AcuButton from './_lib/AcuButton.vue';
 import ContinuationSessionFeed from './ContinuationSessionFeed.vue';
+import { formatContinuationStopReason } from '../copy/error-enum-labels';
 import type { AgentSessionEntry_ACU } from '../../service/continuation/agent/agent-session-log'; // arch-ok: 仅类型导入，用于 props 标注，编译后无运行时依赖
 import type { ContinuationTask_ACU } from '../../service/continuation/model'; // arch-ok: 仅类型导入，用于 props 标注，编译后无运行时依赖
 
@@ -87,7 +88,7 @@ const placeholder = computed(() => {
 const notice = computed(() => {
   if (props.awaitingHost) return '酒馆正在生成正文。点「停止」会同时打断 Agent 和酒馆生成。';
   if (props.task?.stopReason && props.task.stopReason !== 'manual') {
-    return `任务已停止：${props.task.stopReason}。输入新指令后发送即可继续。`;
+    return `任务已停止：${formatContinuationStopReason(props.task.stopReason)}。输入新指令后发送即可继续。`;
   }
   if (props.task?.lastError) return `上一次失败：${props.task.lastError.message}`;
   return '';

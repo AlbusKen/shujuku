@@ -36,6 +36,7 @@ import { computed } from 'vue';
 import AcuButton from './_lib/AcuButton.vue';
 import WorldSimulationSessionFeed from './WorldSimulationSessionFeed.vue';
 import { formatWorldSimulationAnchorStaleDiff_ACU } from '../simulation/world-simulation-anchor-diff';
+import { formatWorldSimulationStopReason } from '../copy/error-enum-labels';
 import type { WorldSimulationSessionEntry_ACU } from '../../service/simulation/agent/agent-session-log'; // arch-ok: 仅类型导入，用于 props 标注，编译后无运行时依赖
 import type { WorldSimulationTask_ACU } from '../../service/simulation/model'; // arch-ok: 仅类型导入，用于 props 标注，编译后无运行时依赖
 import type { WorldSimulationError_ACU } from '../../service/simulation/model'; // arch-ok: 仅类型导入，用于 props 标注，编译后无运行时依赖
@@ -84,7 +85,7 @@ const placeholder = computed(() => {
 });
 
 const notice = computed(() => {
-  if (props.task?.stopReason) return `任务已停止：${props.task.stopReason}。输入新指令后发送即可继续。`;
+  if (props.task?.stopReason) return `任务已停止：${formatWorldSimulationStopReason(props.task.stopReason)}。输入新指令后发送即可继续。`;
   if (props.lastError) return `上一次失败：${props.lastError.message}`;
   return '';
 });
