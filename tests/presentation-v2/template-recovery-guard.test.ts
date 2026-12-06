@@ -78,7 +78,7 @@ describe('useTemplateRecoveryGuard', () => {
     const dialog = useDialogStore();
 
     expect(dialog.active?.title).toBe('当前 V2 历史需要恢复收敛');
-    expect(dialog.active?.message).toContain('数据管理中诊断并完成恢复收敛');
+    expect(dialog.active?.message).toContain('「数据管理」→「诊断 V2 数据恢复」');
     expect(dialog.active?.message).toContain('sheet_global');
     expect(dialog.active?.dangerMessage).toContain('不会保存或切换模板');
 

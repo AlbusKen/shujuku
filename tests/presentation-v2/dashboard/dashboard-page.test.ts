@@ -652,7 +652,7 @@ describe("DashboardPage", () => {
     const page = document.querySelector(
       ".acu-v2-dashboard-page",
     ) as HTMLElement;
-    expect(page.textContent || "").toContain("最近报错指向 API 配置或连接问题");
+    expect(page.textContent || "").toContain("服务商服务器出错或过载（5xx）");
     expect(page.textContent || "").toContain("查看运行日志");
 
     const logAction = Array.from(
@@ -706,8 +706,8 @@ describe("DashboardPage", () => {
       document.querySelector(".acu-v2-dashboard-page")?.textContent || "";
     expect(text).toContain("交火向量");
     expect(text).toContain("配置不完整");
-    expect(text).toContain("缺少“向量化URL”");
-    expect(text).toContain("缺少“向量化模型名”");
+    expect(text).toContain("缺少“Embedding → URL”");
+    expect(text).toContain("缺少“Embedding → 模型名”");
     expect(text).not.toContain("embeddingEndpoint");
     expect(text).not.toContain("embeddingModel");
     expect(text).not.toContain(`服务${"地址"}`);
@@ -1067,7 +1067,7 @@ describe("DashboardPage", () => {
     storageButtons[1].click();
     await new Promise((r) => setTimeout(r, 0));
 
-    expect(document.body.textContent || "").toContain("存储模式切换失败，详情见运行日志");
+    expect(document.body.textContent || "").toContain("存储模式切换失败：switch failed");
     const { getAllLogs } = await import("../../../src/shared/log-buffer");
     expect(getAllLogs().some((entry) => entry.message.includes("switch failed"))).toBe(true);
 

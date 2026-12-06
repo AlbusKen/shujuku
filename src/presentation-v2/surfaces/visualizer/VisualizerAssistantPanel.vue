@@ -211,7 +211,7 @@
       :is-open="promptDrawerOpen"
       :segments="assistant.promptSegments.value"
       :dirty="assistant.promptDirty.value"
-      :message="null"
+      :message="assistant.promptMessage.value"
       @close="promptDrawerOpen = false"
       @save="assistant.savePrompt"
       @reset="assistant.resetPrompt"

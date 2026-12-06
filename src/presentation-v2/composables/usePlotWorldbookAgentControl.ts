@@ -46,6 +46,7 @@ import {
 import { plotCopy } from '../copy/plot-copy';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
+import { formatAgentWorldbookReason } from '../copy/error-enum-labels';
 
 export type AgentWorldbookBusyAction = 'restore' | 'skillify' | 'clearSkillMeta' | null;
 
@@ -250,7 +251,10 @@ export function usePlotWorldbookAgentControl() {
     }
     const result = await writeAgentWorldbookControlToWorldbook_ACU(patch);
     if (!result.updated) {
-      toast.error(plotCopy.agentControl.config.saveFailed(result.reason || 'unknown'), { muteable: false });
+      const reasonText = result.reason === 'no_config_host_book'
+        ? plotCopy.agentControl.config.saveFailed(result.reason)
+        : plotCopy.agentControl.config.saveFailed(formatAgentWorldbookReason(result.reason));
+      toast.error(reasonText, { muteable: false });
       if (result.stateConfirmed === false) {
         try {
           await refresh();
@@ -275,7 +279,7 @@ export function usePlotWorldbookAgentControl() {
         const takeoverResult = await takeoverWorldbookGreenlights_ACU();
         snapshot.value = await refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU();
         if (takeoverResult.failed > 0 || snapshot.value.active !== true) {
-          toast.warning(`Agent 世界书已切换为接管模式，但物理接管未完全完成：${takeoverResult.reason || 'unknown'}`, { muteable: false });
+          toast.warning(`Agent 世界书已切换为接管模式，但物理接管未完全完成：${formatAgentWorldbookReason(takeoverResult.reason)}`, { muteable: false });
           return true;
         }
       } catch (error: any) {
@@ -293,7 +297,7 @@ export function usePlotWorldbookAgentControl() {
         const restoreResult = await restoreWorldbookGreenlights_ACU({ cleanupMode: 'restore_only' });
         snapshot.value = await refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU();
         if (restoreResult.skipped > 0 || restoreResult.failed > 0) {
-          const message = plotCopy.agentControl.restore.reasons[restoreResult.reason || ''] || `Agent 世界书已关闭，但恢复受控条目未完全完成：${restoreResult.reason || 'unknown'}`;
+          const message = plotCopy.agentControl.restore.reasons[restoreResult.reason || ''] || `Agent 世界书已关闭，但恢复受控条目未完全完成：${formatAgentWorldbookReason(restoreResult.reason)}`;
           toast.warning(message, { muteable: false });
           return true;
         }
@@ -488,7 +492,7 @@ export function usePlotWorldbookAgentControl() {
       const takeoverResult = await takeoverWorldbookGreenlights_ACU();
       snapshot.value = await refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU();
       if (takeoverResult.failed > 0) {
-        toast.warning(`Skill 元数据已更新，但 Agent 世界书接管同步未完全完成：${takeoverResult.reason || 'unknown'}`, { muteable: false });
+        toast.warning(`Skill 元数据已更新，但 Agent 世界书接管同步未完全完成：${formatAgentWorldbookReason(takeoverResult.reason)}`, { muteable: false });
       }
       return true;
     } catch (error: any) {

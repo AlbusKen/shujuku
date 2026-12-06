@@ -579,7 +579,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           if (!demotion.ok && demotion.noReplayRoot === true) {
             logDebug_ACU(`[ACU-V2 Visualizer] 聊天无回放根，跳过降级直接 scope-only：${demotion.reason}`);
           } else if (!demotion.ok) {
-            toastStore.error(`模板保存被降级预检阻止：${demotion.reason || 'template_only_root 降级失败。'}`, { muteable: false });
+            toastStore.error(`模板保存被降级预检阻止：${demotion.reason || '仅模板根帧降级失败。'}`, { muteable: false });
             return false;
           }
           // 注意：与既有非-mate pristine 分支不同，此处**不得**传 pristineOverride: true。
@@ -630,13 +630,13 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           applyTemplateScopeForCurrentChat_ACU();
         } catch (error) {
           logWarn_ACU('[ACU-V2 Visualizer] mate-only commit saved but applyTemplateScopeForCurrentChat failed:', error);
-          toastStore.warning('模板已保存，但模板作用域运行时同步失败；请重新载入当前聊天后重试。', { muteable: false });
+          toastStore.error('模板已保存，但模板作用域运行时同步失败；请重新载入当前聊天后重试。', { muteable: false });
         }
         try {
           _set_currentJsonTableData_ACU(cloneData(orderedData));
         } catch (error) {
           logWarn_ACU('[ACU-V2 Visualizer] mate-only commit saved but runtime data synchronization failed:', error);
-          toastStore.warning('全局配置已保存，但运行时数据同步失败；请重新载入当前聊天后重试。', { muteable: false });
+          toastStore.error('全局配置已保存，但运行时数据同步失败；请重新载入当前聊天后重试。', { muteable: false });
         }
         let lockSaveFailed = false;
         if (options.hasPendingLocks) {
@@ -645,7 +645,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           } catch (error) {
             lockSaveFailed = true;
             logWarn_ACU('[ACU-V2 Visualizer] mate-only commit saved but lock drafts failed:', error);
-            toastStore.warning('全局配置已保存，但表格锁定设置未保存；请重试保存。', { muteable: false });
+            toastStore.error('全局配置已保存，但表格锁定设置未保存；请重试保存。', { muteable: false });
           }
         }
         if (isSqliteMode()) {
@@ -653,14 +653,14 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             await reloadStorageProvider();
           } catch (error) {
             logWarn_ACU('[ACU-V2 Visualizer] mate-only commit saved but reloadStorageProvider failed:', error);
-            toastStore.warning('全局配置已保存，但 SQLite 运行时刷新失败；请重新载入当前聊天后重试。', { muteable: false });
+            toastStore.error('全局配置已保存，但 SQLite 运行时刷新失败；请重新载入当前聊天后重试。', { muteable: false });
           }
         }
         try {
           await refreshMergedDataAndNotify_ACU();
         } catch (error) {
           logWarn_ACU('[ACU-V2 Visualizer] mate-only commit saved but refreshMergedDataAndNotify failed:', error);
-          toastStore.warning('全局配置已保存，但合并数据刷新失败；请重新载入当前聊天后重试。', { muteable: false });
+          toastStore.error('全局配置已保存，但合并数据刷新失败；请重新载入当前聊天后重试。', { muteable: false });
         }
         try {
           (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
@@ -767,7 +767,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
               }
               const selected = (decision.choices || []).find(choice => choice.id === selectedId);
               if (!selected) {
-                toastStore.error(`schema migration 返回了无效选择：${decision.sheetKey}。`, { muteable: false });
+                toastStore.error(`表结构迁移返回了无效选择：${decision.sheetKey}。`, { muteable: false });
                 return false;
               }
               schemaMigrationIntents[decision.sheetKey] = cloneData(selected.intent);
@@ -779,7 +779,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
               pendingLockChanges: cloneData(visualizer.pendingLockChanges), lockDirty: visualizer.lockDirty,
             };
             if (!sameTemplateValue_ACU(preflightSnapshot, currentChoiceSnapshot)) {
-              toastStore.warning('模板结构在 schema migration 选择期间已变化；请重新保存。', { muteable: false });
+              toastStore.warning('模板结构在表结构迁移选择期间已变化；请重新保存。', { muteable: false });
               return false;
             }
             preflight = await preflightSchemaMigrations_ACU({
@@ -796,7 +796,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             && confirmationIssues.length === preflight.blockers.length
             && confirmationIssues.every(issue => issue.code === 'DESTRUCTIVE_COLUMN_DROP_CONFIRMATION_REQUIRED');
           if (!onlyDestructiveDropConfirmation) {
-            toastStore.error(`模板结构未通过 schema migration preflight：${preflight.blockers.join('；')}`, { muteable: false });
+            toastStore.error(`模板结构未通过表结构迁移预检：${preflight.blockers.join('；')}`, { muteable: false });
             return false;
           }
           const confirmed = interactions.confirmDestructiveSchemaChange
@@ -832,7 +832,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             destructiveChangeConfirmed: true,
           });
           if (preflight.blockers.length > 0) {
-            toastStore.error(`模板结构未通过已确认 schema migration preflight：${preflight.blockers.join('；')}`, { muteable: false });
+            toastStore.error(`模板结构未通过已确认的表结构迁移预检：${preflight.blockers.join('；')}`, { muteable: false });
             return false;
           }
         }
@@ -861,7 +861,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           && new Set(actionKeys).size === actionKeys.length
           && actionKeys.every(sheetKey => expectedSchemaKeys.includes(sheetKey));
         if (!actionValid) {
-          toastStore.error('模板结构预检未为每个变更 Sheet 返回 migration 或 rebase action，已拒绝保存。', { muteable: false });
+          toastStore.error('模板结构预检未为每个变更表返回迁移或重建基线操作，已拒绝保存。', { muteable: false });
           return false;
         }
         for (const [sheetKey, mode] of Object.entries(applyModes)) {
@@ -879,7 +879,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           lockDirty: visualizer.lockDirty,
         };
         if (!sameTemplateValue_ACU(preflightSnapshot, currentPreflightSnapshot)) {
-          toastStore.warning('模板结构在 schema migration preflight 期间已变化；请重新保存。', { muteable: false });
+          toastStore.warning('模板结构在表结构迁移预检期间已变化；请重新保存。', { muteable: false });
           return false;
         }
       }
@@ -955,7 +955,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         if (!demotion.ok && demotion.noReplayRoot === true) {
           logDebug_ACU(`[ACU-V2 Visualizer] 聊天无回放根，跳过降级直接 scope-only：${demotion.reason}`);
         } else if (!demotion.ok) {
-          toastStore.error(`模板保存被降级预检阻止：${demotion.reason || 'template_only_root 降级失败。'}`, { muteable: false });
+          toastStore.error(`模板保存被降级预检阻止：${demotion.reason || '仅模板根帧降级失败。'}`, { muteable: false });
           return false;
         }
         const scopeOnlyBaseline = visualizer.templateBaseData && Object.keys(visualizer.templateBaseData).length > 0
@@ -987,7 +987,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             }
           } catch (error) {
             logWarn_ACU('[ACU-V2 Visualizer] scope-only 模板保存后 deletedSheetKeys 痕迹清理失败:', error);
-            toastStore.warning('模板已保存，但已删除表的存储痕迹清理失败；请重新载入当前聊天后重试。', { muteable: false });
+            toastStore.error('模板已保存，但已删除表的存储痕迹清理失败；请重新载入当前聊天后重试。', { muteable: false });
           }
         }
       } else {
@@ -1015,13 +1015,13 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         applyTemplateScopeForCurrentChat_ACU();
       } catch (error) {
         logWarn_ACU('[ACU-V2 Visualizer] template commit saved but applyTemplateScopeForCurrentChat failed:', error);
-        toastStore.warning('模板已保存，但模板作用域运行时同步失败；请重新载入当前聊天后重试。', { muteable: false });
+        toastStore.error('模板已保存，但模板作用域运行时同步失败；请重新载入当前聊天后重试。', { muteable: false });
       }
       try {
         _set_currentJsonTableData_ACU(cloneData(orderedData));
       } catch (error) {
         logWarn_ACU('[ACU-V2 Visualizer] template commit saved but runtime data synchronization failed:', error);
-        toastStore.warning('模板已保存，但运行时数据同步失败；请重新载入当前聊天后重试。', { muteable: false });
+        toastStore.error('模板已保存，但运行时数据同步失败；请重新载入当前聊天后重试。', { muteable: false });
       }
       for (const sheetKey of deletedSheetKeys) {
         delete visualizer.tableLockDrafts[sheetKey];
@@ -1031,7 +1031,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         for (const sheetKey of deletedSheetKeys) deleteTableLocksForSheet_ACU(sheetKey);
       } catch (error) {
         logWarn_ACU('[ACU-V2 Visualizer] template commit saved but deleted-sheet lock cleanup failed:', error);
-        toastStore.warning('模板已保存，但已删除表的锁定状态清理失败；请重新载入当前聊天后重试。', { muteable: false });
+        toastStore.error('模板已保存，但已删除表的锁定状态清理失败；请重新载入当前聊天后重试。', { muteable: false });
       }
       let lockSaveFailed = false;
       const hasPendingLocks = visualizer.lockDirty || visualizer.pendingLockChanges.length > 0;
@@ -1040,14 +1040,14 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       } catch (error) {
         lockSaveFailed = true;
         logWarn_ACU('[ACU-V2 Visualizer] template commit saved but lock drafts failed:', error);
-        toastStore.warning('模板已保存，但表格锁定设置未保存；请重试保存。', { muteable: false });
+        toastStore.error('模板已保存，但表格锁定设置未保存；请重试保存。', { muteable: false });
       }
       if (isSqliteMode()) {
         try {
           await reloadStorageProvider();
         } catch (error) {
           logWarn_ACU('[ACU-V2 Visualizer] template commit saved but reloadStorageProvider failed:', error);
-          toastStore.warning('模板已保存，但 SQLite 运行时刷新失败；请重新载入当前聊天后重试。', { muteable: false });
+          toastStore.error('模板已保存，但 SQLite 运行时刷新失败；请重新载入当前聊天后重试。', { muteable: false });
         }
       }
       if (deletedSummarySheetKeys.length > 0) {
@@ -1063,14 +1063,14 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           }
         } catch (error) {
           logWarn_ACU('[ACU-V2 Visualizer] template commit saved but summary vector index cleanup failed:', error);
-          toastStore.warning('模板已保存，但摘要向量索引清理失败；请重新载入当前聊天后重试。', { muteable: false });
+          toastStore.error('模板已保存，但摘要向量索引清理失败；请重新载入当前聊天后重试。', { muteable: false });
         }
       }
       try {
         await refreshMergedDataAndNotify_ACU();
       } catch (error) {
         logWarn_ACU('[ACU-V2 Visualizer] template commit saved but refreshMergedDataAndNotify failed:', error);
-        toastStore.warning('模板已保存，但合并数据刷新失败；请重新载入当前聊天后重试。', { muteable: false });
+        toastStore.error('模板已保存，但合并数据刷新失败；请重新载入当前聊天后重试。', { muteable: false });
       }
       try {
         (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();

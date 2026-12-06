@@ -452,7 +452,7 @@ export   function mainInitialize_ACU() {
                   case 'failed':
                   case 'skipped':
                   case 'loop_retry':
-                    showToastr_ACU('warning', '本次推进未取得有效提示词，正文发送已停止。', '剧情推进');
+                    showToastr_ACU('error', '本次推进未取得有效提示词，正文发送已停止。', '剧情推进');
                     return;
                   case 'aborted': {
                     if (result.manual === true) {
@@ -615,7 +615,7 @@ export   function mainInitialize_ACU() {
                text: `表格数据加载失败：${message}`,
                action: {
                  label: '打开数据管理',
-                 onClick: async () => { await getUiSurface_ACU()?.openSettings?.(); },
+                 onClick: async () => { await getUiSurface_ACU()?.openSettings?.('data-mgmt'); },
                },
              });
              notifyChatRuntimeReloaded_ACU(chatFileName);
@@ -1300,9 +1300,13 @@ export   function mainInitialize_ACU() {
               });
               if (needsPlan) {
                 stopSend();
-                warn(preSendPhase === 'input_writeback'
-                  ? '剧情最终指令未能写入输入框，正文发送已停止。'
-                  : '剧情发送前处理异常，正文发送已停止。');
+                showToastr_ACU(
+                  'error',
+                  preSendPhase === 'input_writeback'
+                    ? '剧情最终指令未能写入输入框，正文发送已停止。'
+                    : '剧情发送前处理异常，正文发送已停止。',
+                  '剧情推进',
+                );
                 return;
               }
               warn('发送前处理异常，保留当前内容并继续发送。');
@@ -1532,7 +1536,7 @@ export   function mainInitialize_ACU() {
                   text: `表格数据加载失败：${message}`,
                   action: {
                       label: '打开数据管理',
-                      onClick: async () => { await getUiSurface_ACU()?.openSettings?.(); },
+                      onClick: async () => { await getUiSurface_ACU()?.openSettings?.('data-mgmt'); },
                   },
               });
           }

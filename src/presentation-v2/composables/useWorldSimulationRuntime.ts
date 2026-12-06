@@ -21,6 +21,7 @@ import { WORLD_SIMULATION_STOP_REASON_LABELS_ACU, getWorldSimulationRuntime_ACU,
 import type { WorldSimulationOrchestratorResult_ACU } from '../../service/simulation/simulation-orchestrator';
 import { WorldSimulationValidationError_ACU, type WorldSimulationSettings_ACU, type WorldSimulationTaskStatus_ACU } from '../../service/simulation/model';
 import { useToastStore } from '../stores/toast-store';
+import { formatWorldSimulationStopReason, formatWorldSimulationTaskStatus } from '../copy/error-enum-labels';
 import { adaptWorldSimulationAgentPromptsToToolMode_ACU, adaptWorldSimulationPromptSegmentsToToolMode_ACU } from '../../service/simulation/agent/agent-prompt-mode';
 import type { WorldSimulationPromptSegment_ACU } from '../../service/simulation/model';
 import { useAgentToolMode } from './useAgentToolMode';
@@ -38,6 +39,14 @@ const TASK_STATUS_LABELS_ACU: Record<WorldSimulationTaskStatus_ACU, string> = {
 function errorMessage_ACU(error: unknown): string {
   if (error instanceof WorldSimulationValidationError_ACU) return error.error.message;
   return error instanceof Error ? error.message : '格林推演操作失败';
+}
+
+/** 格林推演结构化错误透传 code 给桌宠气泡展示；其他异常维持原有选项形状。 */
+function errorToastOptions_ACU(error: unknown): { muteable: false; code?: string } {
+  if (error instanceof WorldSimulationValidationError_ACU && error.error.code) {
+    return { muteable: false, code: error.error.code };
+  }
+  return { muteable: false };
 }
 
 /** 严格读取失败时给 UI 的结构化文案：保留错误码，用户能据此判断是数据损坏还是聊天不可用。 */
@@ -117,7 +126,7 @@ export function useWorldSimulationRuntime() {
       await runtime().initialize();
       refresh();
     } catch (cause) {
-      toast.error(errorMessage_ACU(cause), { muteable: false });
+      toast.error(errorMessage_ACU(cause), errorToastOptions_ACU(cause));
       refresh();
     }
   }
@@ -159,7 +168,7 @@ export function useWorldSimulationRuntime() {
     const completion = Promise.resolve()
       .then(action)
       .catch(cause => {
-        toast.error(errorMessage_ACU(cause), { muteable: false });
+        toast.error(errorMessage_ACU(cause), errorToastOptions_ACU(cause));
         return false;
       })
       .finally(() => {
@@ -189,9 +198,9 @@ export function useWorldSimulationRuntime() {
   const statusText = computed(() => {
     const current = task.value;
     if (!current) return '尚未创建任务';
-    const parts: string[] = [TASK_STATUS_LABELS_ACU[current.status] ?? current.status];
+    const parts: string[] = [formatWorldSimulationTaskStatus(current.status)];
     if (current.stopReason && ['paused', 'completed', 'failed', 'abandoned'].includes(current.status)) {
-      parts.push(WORLD_SIMULATION_STOP_REASON_LABELS_ACU[current.stopReason] ?? current.stopReason);
+      parts.push(formatWorldSimulationStopReason(current.stopReason));
     }
     const lastError = envelope.value?.lastError;
     if (lastError && ['paused', 'failed'].includes(current.status)) parts.push(`最近错误：${lastError.message}`);
@@ -230,7 +239,10 @@ export function useWorldSimulationRuntime() {
       return true;
     }
     if (result.status === 'failed') {
-      toast.error(result.error.message, { muteable: false });
+      toast.error(
+        result.error.message,
+        result.error.code ? { muteable: false, code: result.error.code } : { muteable: false },
+      );
       return false;
     }
     return true;
@@ -257,7 +269,7 @@ export function useWorldSimulationRuntime() {
     try {
       await runtime().stop();
     } catch (cause) {
-      toast.error(errorMessage_ACU(cause), { muteable: false });
+      toast.error(errorMessage_ACU(cause), errorToastOptions_ACU(cause));
     } finally {
       refresh();
     }
@@ -281,7 +293,7 @@ export function useWorldSimulationRuntime() {
       return 'saved';
     } catch (cause) {
       if (cause instanceof WorldSimulationValidationError_ACU && cause.error.code === 'WORLD_SIMULATION_REVISION_CONFLICT' && cause.error.retryable) return 'busy';
-      toast.error(errorMessage_ACU(cause), { muteable: false });
+      toast.error(errorMessage_ACU(cause), errorToastOptions_ACU(cause));
       refresh();
       return 'failed';
     }
@@ -296,7 +308,7 @@ export function useWorldSimulationRuntime() {
       toast.success('已保存用户要求。');
       return true;
     } catch (cause) {
-      toast.error(errorMessage_ACU(cause), { muteable: false });
+      toast.error(errorMessage_ACU(cause), errorToastOptions_ACU(cause));
       refresh();
       return false;
     } finally {
@@ -317,7 +329,7 @@ export function useWorldSimulationRuntime() {
       toast.success(`已清空格林推演任务、账本、会话记录与 ${outcome.clearedFloors} 个楼层的资料快照，正文未改动。`);
       return true;
     } catch (cause) {
-      toast.error(errorMessage_ACU(cause), { muteable: false });
+      toast.error(errorMessage_ACU(cause), errorToastOptions_ACU(cause));
       refresh();
       return false;
     } finally {

@@ -10,6 +10,8 @@
 import { computed, onScopeDispose, ref, type ComputedRef, type Ref } from 'vue';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { beginNoticeTask_ACU, getNoticeHubSnapshot_ACU, notify_ACU } from '../../shared/notice-hub';
+import { logError_ACU } from '../../shared/utils';
+import { formatErrorDetail, formatManualUpdateDiagnosticMessage } from '../copy/error-enum-labels';
 import {
   getActiveTemplatePresetMeta_ACU,
 } from '../../service/template/template-preset-service';
@@ -213,7 +215,8 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         return;
       }
       if (!planning.success || !planning.plan) {
-        notify_ACU('error', '没法生成补填计划，请稍后再试。', { title: CATCH_UP_TITLE });
+        const planError = planning.error ? `没法生成补填计划：${planning.error}` : '没法生成补填计划，请稍后再试。';
+        notify_ACU('error', planError, { title: CATCH_UP_TITLE });
         return;
       }
       const plan = planning.plan;
@@ -233,16 +236,17 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         confirmLabel: '开始追平',
         cancelLabel: '取消',
       };
-    } catch {
+    } catch (error) {
       if (disposed || generation !== planningGeneration) return;
-      notify_ACU('error', '补填计划生成出错了，请稍后再试。', { title: CATCH_UP_TITLE });
+      logError_ACU('[ACU-V2] deskPet requestCatchUp failed', error);
+      notify_ACU('error', `补填计划生成出错了：${formatErrorDetail(error)}`, { title: CATCH_UP_TITLE });
     } finally {
       if (generation === planningGeneration) planningBusy.value = false;
     }
   }
 
-  function finishCatchUp(kind: 'info' | 'success' | 'warning' | 'error', text: string): void {
-    notify_ACU(kind, text, { title: CATCH_UP_TITLE });
+  function finishCatchUp(kind: 'info' | 'success' | 'warning' | 'error', text: string, code?: string): void {
+    notify_ACU(kind, text, code ? { title: CATCH_UP_TITLE, code } : { title: CATCH_UP_TITLE });
   }
 
   function acceptCatchUp(): void {
@@ -295,24 +299,38 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         }
         const ended = result.outcome === 'complete' || result.outcome === 'no_work' || result.success;
         if (result.outcome === 'sync_pending') {
-          finishCatchUp('warning', '内容已经写入，但世界书还没同步好；可以稍后到「填表工作台」里点「仅同步重试」。');
+          finishCatchUp('warning', '内容已经写入，但世界书同步未完成；可以到「世界书」页或「填表工作台」刷新重试同步。');
         } else if (result.outcome === 'no_work') {
           finishCatchUp('info', '所有表都已经是最新的，不用再补了。');
         } else if (result.outcome === 'progress_metadata_failed') {
           finishCatchUp('warning', '内容已经写入表格，但进度记录没保存成功。这不影响已填的内容，下次补填时会先把进度补记上，不会重填这次写好的部分。');
         } else if (result.outcome === 'integrity_failed') {
-          finishCatchUp('error', '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。可以到「数据管理」里做一次数据恢复检查。');
+          const msg = result.diagnosticCode
+            ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '写入后校验未通过')
+            : (result.error
+                ? `写入后发现数据不一致（${result.error}），已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。`
+                : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。');
+          finishCatchUp('error', msg, result.diagnosticCode);
         } else if (result.outcome === 'blocked') {
-          finishCatchUp('error', '为了不覆盖已有内容，这次补填在开始前停下了。可以先到「数据管理」里的数据恢复检查看一下。');
+          const msg = result.diagnosticCode
+            ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '这次补填在开始前停下了')
+            : (result.error
+                ? `为了不覆盖已有内容，这次补填在开始前停下了：${result.error}。可以先到「数据管理」→「诊断 V2 数据恢复」检查。`
+                : '为了不覆盖已有内容，这次补填在开始前停下了。可以先到「数据管理」→「诊断 V2 数据恢复」检查。');
+          finishCatchUp('error', msg, result.diagnosticCode);
         } else if (result.outcome === 'stopped' || controller.signal.aborted) {
           finishCatchUp('warning', `已停止；已经写好的 ${result.committedBucketCount || 0} 段保留了。`);
         } else if (ended) {
           finishCatchUp('success', `补填完成，共写入 ${result.committedBucketCount || 0} 段。`);
         } else {
-          finishCatchUp('error', '补填没有完成，请稍后再试。');
+          const msg = result.diagnosticCode
+            ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '补填没有完成')
+            : (result.error ? `补填没有完成：${result.error}` : '补填没有完成，请稍后再试。');
+          finishCatchUp('error', msg, result.diagnosticCode);
         }
-      } catch {
-        finishCatchUp('error', '补填过程中出错了，请稍后再试。');
+      } catch (error) {
+        logError_ACU('[ACU-V2] deskPet acceptCatchUp failed', error);
+        finishCatchUp('error', `补填过程中出错了：${formatErrorDetail(error)}`);
       } finally {
         task.end();
         abortController = null;

@@ -404,7 +404,7 @@ describe('usePlotWorldbookAgentControl', () => {
 
     expect(mockWriteControl).toHaveBeenCalledWith({ mode: 'agent', enabled: true });
     expect(mockTakeover).toHaveBeenCalledTimes(1);
-    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining('snapshot_state_write_failed'), { muteable: false });
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining('接管快照状态写入世界书失败'), { muteable: false });
     expect(toast.info).not.toHaveBeenCalledWith('Agent 世界书已切换为接管模式。', { muteable: false });
   });
 
@@ -609,7 +609,7 @@ describe('usePlotWorldbookAgentControl', () => {
 
     expect(mockReadControl).toHaveBeenCalledTimes(2);
     expect(c.maxSkillifyConcurrency.value).toBe(4);
-    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('scope_state_write_unconfirmed'), { muteable: false });
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('范围状态写入后未通过回读确认'), { muteable: false });
   });
 
 

@@ -113,13 +113,13 @@ export function useVectorApiConfig() {
 function formatVectorApiErrors(rawErrors: string[]): string[] {
   return rawErrors.map((error) => {
     if (error.includes("embeddingEndpoint")) {
-      return "缺少“向量化URL”";
+      return "缺少“Embedding → URL”";
     }
     if (error.includes("embeddingModel")) {
-      return "缺少“向量化模型名”";
+      return "缺少“Embedding → 模型名”";
     }
     if (error.includes("rerankEndpoint") || error.includes("rerankModel")) {
-      return "“重排 URL”和“重排模型名”必须同时填写，或同时留空。";
+      return "“Rerank → URL”和“Rerank → 模型名”需要配对填写完整（向量表格模式必填）。";
     }
     return error;
   });

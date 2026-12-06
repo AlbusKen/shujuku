@@ -4,7 +4,7 @@
  * v2 页面只依赖本 composable；旧 settings / chat / worldbook / template service
  * 调用集中在这里，避免 Vue 组件跨进旧 presentation 层。
  */
-import { computed, reactive, ref } from 'vue';
+import { computed, getCurrentScope, onScopeDispose, reactive, ref } from 'vue';
 import { DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU } from '../../shared/defaults-json.js';
 import { normalizeIsolationCode_ACU } from '../../shared/data-constants';
 import { ensureSheetOrderNumbers_ACU, logError_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
@@ -18,6 +18,7 @@ import {
   saveSettings_ACU,
   switchIsolationProfile_ACU,
 } from '../../service/settings/settings-service';
+import { getProfileRecoveryCodes_ACU, subscribeProfileRecovery_ACU } from '../../service/settings/profile-recovery-state';
 import { cleanupLegacyIsolationProfiles_ACU } from '../../service/settings/legacy-isolation-cleanup-service';
 import { normalizeResetDefaultsOptions, hasSelectedResetDefaultsOption, resetAllDefaults_ACU, type ResetDefaultsCleanupOptions } from '../../service/table/reset-defaults-service';
 import { getCurrentStorageMode, isSqliteMode } from '../../service/table/storage-mode';
@@ -31,7 +32,20 @@ import { sanitizeChatSheetsObject_ACU } from '../../service/template/chat-scope'
 import { buildCurrentTableCheckpoint_ACU, parseTableCheckpointFile_ACU, restoreTableCheckpointToLatestAi_ACU, type TableCheckpointFileV1_ACU } from '../../service/table/table-checkpoint-transfer';
 import { buildRegisteredMixedStorageSnapshotTransfer_ACU, commitRegisteredMixedStorageDecision_ACU, getActiveMixedStorageDecisionSummary_ACU, type MixedStorageDecisionSummary_ACU } from '../../service/table/mixed-storage-decision-registry';
 import type { MixedStorageCommitAction_ACU } from '../../shared/models/mixed-storage-commit-action';
-import { commitPreparedV2Recovery_ACU, prepareV2Recovery_ACU, scanV2IsolationDiagnostics_ACU, type CommitPreparedV2RecoveryOptions_ACU, type V2IsolationDiagnostic_ACU, type V2RecoverySummary_ACU } from '../../service/table/table-v2-recovery-service';
+import {
+  commitPreparedV2Recovery_ACU,
+  exportCurrentChatRawV2FramesBackup_ACU,
+  prepareV2Recovery_ACU,
+  scanV2IsolationDiagnostics_ACU,
+  type CommitPreparedV2RecoveryOptions_ACU,
+  type V2IsolationDiagnostic_ACU,
+  type V2RecoverySummary_ACU,
+} from '../../service/table/table-v2-recovery-service';
+import {
+  formatErrorDetail,
+  formatResetDefaultsStep,
+  formatStorageModeLabel,
+} from '../copy/error-enum-labels';
 import { useToastStore } from '../stores/toast-store';
 
 export type DataMgmtMessageKind = 'info' | 'success' | 'warning' | 'error';
@@ -138,6 +152,11 @@ export function useDataManagement() {
   const v2RecoverySummary = ref<V2RecoverySummary_ACU | null>(null);
   const v2IsolationDiagnostics = ref<V2IsolationDiagnostic_ACU[]>([]);
   const isolationHistory = ref<string[]>([]);
+  const profileRecoveryCodes = ref<string[]>(getProfileRecoveryCodes_ACU() || []);
+  const unsubscribeProfileRecovery = subscribeProfileRecovery_ACU(codes => {
+    profileRecoveryCodes.value = codes ? [...codes] : [];
+  });
+  if (getCurrentScope()) onScopeDispose(unsubscribeProfileRecovery);
   const deleteRange = reactive({
     startFloor: 1 as number | string,
     endFloor: '' as number | string,
@@ -220,6 +239,7 @@ export function useDataManagement() {
     activeIsolationCode.value = currentCode;
     isolationCode.value = currentCode;
     isolationHistory.value = getDataIsolationHistory_ACU();
+    profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
     deleteRange.startFloor = settings_ACU.deleteStartFloor || 1;
     deleteRange.endFloor = settings_ACU.deleteEndFloor || '';
     retainRecentLayers.value = normalizeRetainRecentLayers(settings_ACU.retainRecentLayers ?? 100);
@@ -244,15 +264,60 @@ export function useDataManagement() {
       activeIsolationCode.value = targetCode;
       isolationCode.value = targetCode;
       isolationHistory.value = getDataIsolationHistory_ACU();
+    profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
       message.value = null;
       toast.success(`已切换到 ${targetCode || '默认数据（未隔离）'}。`);
     } catch (e: any) {
       logError_ACU('[ACU-V2] applyIsolation failed', e);
       message.value = null;
-      toast.error('切换隔离标识失败，详情见运行日志。');
+      toast.error(`切换隔离标识失败：${formatErrorDetail(e)}`);
     } finally {
       busyAction.value = '';
     }
+  }
+
+  async function recoverProfileCode(code: string): Promise<boolean> {
+    if (busyAction.value) return false;
+    const targetCode = normalizeIsolationCode_ACU(code);
+    busyAction.value = 'recover-profile';
+    try {
+      await switchIsolationProfile_ACU(targetCode);
+      refresh();
+      activeIsolationCode.value = targetCode;
+      isolationCode.value = targetCode;
+      message.value = null;
+      toast.success(`已恢复配置档「${targetCode || '默认配置档'}」，设置写入保护已解除。`);
+      return true;
+    } catch (e: any) {
+      logError_ACU('[ACU-V2] recoverProfileCode failed', e);
+      message.value = null;
+      toast.error(`恢复配置档失败：${formatErrorDetail(e)}`, { muteable: false });
+      return false;
+    } finally {
+      busyAction.value = '';
+    }
+  }
+
+  async function switchIsolationAndPrepareV2Recovery(targetIsolationKey: string): Promise<void> {
+    if (busyAction.value) return;
+    const targetCode = normalizeIsolationCode_ACU(targetIsolationKey);
+    busyAction.value = 'switch-and-prepare-v2-recovery';
+    try {
+      await switchIsolationProfile_ACU(targetCode);
+      refresh();
+      activeIsolationCode.value = targetCode;
+      isolationCode.value = targetCode;
+      v2RecoverySummary.value = null;
+      v2IsolationDiagnostics.value = await scanV2IsolationDiagnostics_ACU();
+    } catch (e: any) {
+      logError_ACU('[ACU-V2] switchIsolationAndPrepareV2Recovery failed', e);
+      message.value = null;
+      toast.error(`切换隔离域失败：${formatErrorDetail(e)}`, { muteable: false });
+      busyAction.value = '';
+      return;
+    }
+    busyAction.value = '';
+    await prepareV2Recovery();
   }
 
   async function removeHistory(code: string): Promise<void> {
@@ -270,6 +335,7 @@ export function useDataManagement() {
         activeIsolationCode.value = '';
         isolationCode.value = '';
         isolationHistory.value = getDataIsolationHistory_ACU();
+    profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
         message.value = null;
         toast.success(`已从历史记录移除标识：${target}；当前已切换到默认数据（未隔离）。`);
       } else {
@@ -279,7 +345,7 @@ export function useDataManagement() {
     } catch (e: any) {
       logError_ACU('[ACU-V2] removeHistory failed', e);
       message.value = null;
-      toast.error('移除历史标识失败，详情见运行日志。');
+      toast.error(`移除历史标识失败：${formatErrorDetail(e)}`);
     } finally {
       busyAction.value = '';
     }
@@ -302,7 +368,7 @@ export function useDataManagement() {
     } catch (e: any) {
       logError_ACU('[ACU-V2] cleanupLegacyIsolationProfiles failed', e);
       message.value = null;
-      toast.error('清理旧隔离标签失败，详情见运行日志。');
+      toast.error(`清理旧隔离标签失败：${formatErrorDetail(e)}`);
     } finally {
       busyAction.value = '';
     }
@@ -317,7 +383,7 @@ export function useDataManagement() {
     } catch (e: any) {
       logError_ACU('[ACU-V2] deleteCurrentIsolationEntries failed', e);
       message.value = null;
-      toast.error('删除注入条目失败，详情见运行日志。');
+      toast.error(`删除注入条目失败：${formatErrorDetail(e)}`);
     } finally {
       busyAction.value = '';
     }
@@ -363,7 +429,7 @@ export function useDataManagement() {
     } catch (e: any) {
       logError_ACU('[ACU-V2] exportCombinedSettings failed', e);
       message.value = null;
-      toast.error('合并配置导出失败，详情见运行日志。');
+      toast.error(`合并配置导出失败：${formatErrorDetail(e)}`);
     }
   }
 
@@ -382,7 +448,7 @@ export function useDataManagement() {
     } catch (e: any) {
       logError_ACU('[ACU-V2] exportJsonData failed', e);
       message.value = null;
-      toast.error('导出 JSON 失败，详情见运行日志。');
+      toast.error(`导出 JSON 失败：${formatErrorDetail(e)}`);
     }
   }
 
@@ -470,19 +536,23 @@ export function useDataManagement() {
     try {
       v2RecoverySummary.value = await prepareV2Recovery_ACU();
       const summary = v2RecoverySummary.value;
-      if (summary.status === 'recoverable_repaired_checkpoint') {
-        toast.warning('检测到可修复的 V2 full checkpoint。请先导出原始 frame 备份，再确认提交。', { muteable: false, durationMs: 6000 });
+      if (summary.status === 'healthy') {
+        toast.success(summary.message || '当前聊天 V2 数据状态健康，无需恢复。');
+      } else if (summary.status === 'recoverable_repaired_checkpoint') {
+        toast.warning('检测到可修复的 V2 完整检查点。建议先导出原始数据帧备份，再确认提交。', { muteable: false, durationMs: 6000 });
       } else if (summary.status === 'recoverable_orphan_data_replace') {
-        toast.warning('检测到无锚点 data_replace。该恢复必须经过两次明确确认。', { muteable: false, durationMs: 6000 });
+        toast.warning('检测到无锚点整表替换记录。该恢复必须经过两次明确确认。', { muteable: false, durationMs: 6000 });
       } else if (summary.status === 'recoverable_temporary_sheet_anchor') {
-        toast.warning('检测到历史回放依赖临时 Sheet 补锚。请提交恢复，将兼容状态固化为 integrity_repair checkpoint。', { muteable: false, durationMs: 6000 });
+        toast.warning('检测到历史回放依赖临时表格补锚。请提交恢复，将兼容状态固化为完整检查点。', { muteable: false, durationMs: 6000 });
       } else if (summary.status === 'recoverable_redundant_full_checkpoint') {
-        toast.warning('检测到同一隔离键下存在多个 full checkpoint（回放只认最后一个，之前增量已失效）。请先导出原始 frame 备份，再提交收敛。', { muteable: false, durationMs: 6000 });
+        toast.warning('检测到同一隔离键下存在多个完整检查点（回放只认最后一个，之前增量已失效）。建议先导出原始数据帧备份，再提交收敛。', { muteable: false, durationMs: 6000 });
+      } else if (summary.status === 'recoverable_from_recovery_backup') {
+        toast.warning('检测到可从历史恢复备份还原的 V2 数据。建议先导出原始数据帧备份，再确认提交。', { muteable: false, durationMs: 6000 });
       } else if (summary.status === 'recoverable_compat_tolerant_replay') {
         if (summary.planId) {
           toast.warning(
             summary.requiresConfirmation
-              ? '检测到聊天历史仅可经兼容宽容回放读出，且兼容结果含 sheetKey 身份归并。确认后可固化为过渡根，恢复写入与追平。'
+              ? '检测到聊天历史仅可经兼容宽容回放读出，且兼容结果含表格身份归并。确认后可固化为过渡根，恢复写入与追平。'
               : '检测到聊天历史仅可经兼容宽容回放读出（写入/追平被拒绝）。请提交固化，把兼容回放结果写成严格可回放的过渡根。',
             { muteable: false, durationMs: 6000 },
           );
@@ -490,7 +560,7 @@ export function useDataManagement() {
           toast.warning(summary.message, { muteable: false, durationMs: 8000 });
         }
       } else if (summary.status === 'unrecoverable_late_checkpoint_artifacts') {
-        toast.warning('检测到较晚 checkpoint 两侧均有 V2 artifact。自动前移会改变后缀回放语义；请先导出恢复备份，再人工核对。', { muteable: false, durationMs: 6000 });
+        toast.warning('检测到较晚检查点两侧均有 V2 数据记录。自动前移会改变后缀回放语义；请先导出原始数据帧备份，再人工核对。', { muteable: false, durationMs: 6000 });
       } else {
         toast.warning(summary.message, { muteable: false, durationMs: 6000 });
       }
@@ -505,22 +575,36 @@ export function useDataManagement() {
 
   function exportV2RecoveryBackups(): void {
     const isolationKey = getCurrentIsolationKey_ACU();
-    const backups = getChatArray_ACU().flatMap((message: any, messageIndex: number) => {
-      if (message?.is_user) return [];
-      const backup = readIsolatedTagData_ACU(message, isolationKey)?.recoveryBackup;
-      return backup ? [{ messageIndex, backup: JSON.parse(JSON.stringify(backup)) }] : [];
-    });
-    if (backups.length === 0) {
-      toast.warning('当前隔离标识没有可导出的 V2 恢复原始 frame 备份。');
-      return;
-    }
     try {
+      const chat = getChatArray_ACU();
+      const rawFramesBackup = exportCurrentChatRawV2FramesBackup_ACU(isolationKey, chat);
       const chatName = String(currentChatFileIdentifier_ACU || 'current_chat').replace(/[\/:*?"<>|]+/g, '_');
-      downloadJson(`TavernDB_v2_recovery_backups_${chatName}_${formatCheckpointExportTimestamp()}.json`, { version: 1, isolationKey, backups });
-      toast.success(`已导出 ${backups.length} 份 V2 恢复原始 frame 备份。`);
+      if (rawFramesBackup.frameCount > 0) {
+        downloadJson(
+          `TavernDB_v2_raw_frames_backup_${chatName}_${formatCheckpointExportTimestamp()}.json`,
+          rawFramesBackup,
+        );
+        toast.success(`已导出当前隔离域 ${rawFramesBackup.frameCount} 帧原始 V2 数据备份。`);
+        return;
+      }
+
+      const legacyRecoveryBackups = (Array.isArray(chat) ? chat : []).flatMap((message: any, messageIndex: number) => {
+        if (message?.is_user) return [];
+        const backup = readIsolatedTagData_ACU(message, isolationKey)?.recoveryBackup;
+        return backup ? [{ messageIndex, backup: JSON.parse(JSON.stringify(backup)) }] : [];
+      });
+      if (legacyRecoveryBackups.length === 0) {
+        toast.warning('当前隔离域没有可导出的 V2 原始数据帧或恢复备份。');
+        return;
+      }
+      downloadJson(
+        `TavernDB_v2_recovery_backups_${chatName}_${formatCheckpointExportTimestamp()}.json`,
+        { version: 1, isolationKey, backups: legacyRecoveryBackups },
+      );
+      toast.success(`已导出 ${legacyRecoveryBackups.length} 份 V2 恢复备份。`);
     } catch (e: any) {
       logError_ACU('[ACU-V2] exportV2RecoveryBackups failed', e);
-      toast.error(`导出 V2 恢复备份失败：${e?.message || '未知错误'}`);
+      toast.error(`导出 V2 原始数据帧备份失败：${formatErrorDetail(e)}`);
     }
   }
 
@@ -583,7 +667,7 @@ export function useDataManagement() {
         ? ['恢复后置条件缺失']
         : [
             !postCondition.runtimeMatches ? '运行时数据不一致' : '',
-            !postCondition.scopeIsChatOverride ? '模板作用域不是 chat_override' : '',
+            !postCondition.scopeIsChatOverride ? '模板作用域未切换为当前聊天覆盖' : '',
             !postCondition.templateMatches ? '聊天模板快照不一致' : '',
             !postCondition.guideMatches ? '指导表不一致' : '',
           ].filter(Boolean);
@@ -593,11 +677,11 @@ export function useDataManagement() {
         ...cleanupWarnings.map(warning => `清理：${warning}`),
       ];
       const targetMessage = `第 ${result.restoredMessageIndex! + 1} 条消息`;
-      const providerMessage = `实际存储：${postCondition?.providerMode || '不可用'}`;
+      const providerMessage = `实际存储：${postCondition?.providerMode ? formatStorageModeLabel(postCondition.providerMode) : '不可用'}`;
       if (warnings.length || postConditionFailures.length || providerFallback) {
         const reasons = [
           ...postConditionFailures,
-          providerFallback ? '目标设置为 SQLite，实际存储 fallback 为 native' : '',
+          providerFallback ? '目标设置为 SQLite，但实际存储已降级为原生 JSON' : '',
           ...warnings,
         ].filter(Boolean).join('；');
         toast.warning(`Checkpoint 已恢复到${targetMessage}，但属于部分成功：${providerMessage}；${reasons}。`, { muteable: false, durationMs: 6000 });
@@ -632,7 +716,7 @@ export function useDataManagement() {
       }
       if (!outcome.success) {
         const hardFailures = outcome.failures.filter(f => f.step !== 'derived_refresh');
-        const summary = outcome.failures.map(f => `${f.step}: ${f.error}`).join('；');
+        const summary = outcome.failures.map(f => `${formatResetDefaultsStep(f.step)}：${f.error}`).join('；');
         message.value = null;
         if (hardFailures.length > 0) {
           toast.error(hardFailures.some(f => f.compensated)
@@ -653,7 +737,7 @@ export function useDataManagement() {
     } catch (e: any) {
       logError_ACU('[ACU-V2] resetAllDefaults failed', e);
       message.value = null;
-      toast.error('恢复默认失败，详情见运行日志。');
+      toast.error(`恢复默认失败：${formatErrorDetail(e)}`);
     } finally {
       busyAction.value = '';
     }
@@ -678,7 +762,7 @@ export function useDataManagement() {
     } catch (e: any) {
       logError_ACU('[ACU-V2] overrideLatestLayerWithTemplate failed', e);
       message.value = null;
-      toast.error('模板覆盖失败，详情见运行日志。');
+      toast.error(`模板覆盖失败：${formatErrorDetail(e)}`);
     } finally {
       busyAction.value = '';
     }
@@ -728,7 +812,7 @@ export function useDataManagement() {
     } catch (e: any) {
       logError_ACU('[ACU-V2] deleteLocalData failed', e);
       message.value = null;
-      toast.error('删除本地数据失败，详情见运行日志。');
+      toast.error(`删除本地数据失败：${formatErrorDetail(e)}`);
     } finally {
       busyAction.value = '';
     }
@@ -737,18 +821,28 @@ export function useDataManagement() {
   async function applyRangeDeletionOutcome(deletedCount: number, sheetNames: string[] | null = null): Promise<void> {
     if (deletedCount > 0) {
       await loadOrCreateJsonTableFromChatHistory_ACU();
-      if (isSqliteMode()) await reloadStorageProvider();
+      let sqliteReloadWarning = '';
+      if (isSqliteMode()) {
+        const reloadResult = await reloadStorageProvider();
+        if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+          sqliteReloadWarning = reloadResult.degraded
+            ? '但 SQLite 运行时重载后已降级为原生 JSON'
+            : '但 SQLite 运行时重载失败';
+        }
+      }
       await refreshMergedDataAndNotify_ACU();
       const worldbookDeleted = await cleanupWorldbookEntriesAfterDataDeletion_ACU();
       refresh();
       const scopeText = sheetNames && sheetNames.length > 0
         ? `表「${sheetNames.join('」「')}」在 ${deletedCount} 条消息中的数据`
         : `${deletedCount} 条消息中的本地数据`;
-      setMessage(
-        message,
-        'success',
-        `已删除 ${scopeText}${worldbookDeleted ? `，并清理 ${worldbookDeleted} 个世界书条目` : ''}。`,
-      );
+      const baseText = `已删除 ${scopeText}${worldbookDeleted ? `，并清理 ${worldbookDeleted} 个世界书条目` : ''}`;
+      if (sqliteReloadWarning) {
+        message.value = null;
+        toast.warning(`${baseText}，${sqliteReloadWarning}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
+        return;
+      }
+      setMessage(message, 'success', `${baseText}。`);
       const text = message.value?.text || '';
       message.value = null;
       toast.success(text, { muteable: false });
@@ -801,6 +895,7 @@ export function useDataManagement() {
     busyAction,
     isolationCode,
     isolationHistory,
+    profileRecoveryCodes,
     mixedStorageDecision,
     v2RecoverySummary,
     v2IsolationDiagnostics,
@@ -824,6 +919,8 @@ export function useDataManagement() {
     refresh,
     getCheckpointTargetStorageMode,
     applyIsolation,
+    recoverProfileCode,
+    switchIsolationAndPrepareV2Recovery,
     removeHistory,
     cleanupLegacyIsolationProfiles,
     deleteCurrentIsolationEntries,

@@ -48,6 +48,7 @@ interface ApiPresetState {
   modelOptions: string[];
   modelLoadStatus: 'idle' | 'loading' | 'success' | 'error';
   modelLoadError: string;
+  lastWriteError: string;
 }
 
 function clone<T>(value: T): T {
@@ -92,6 +93,7 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
     modelOptions: [],
     modelLoadStatus: 'idle',
     modelLoadError: '',
+    lastWriteError: '',
   }),
   getters: {
     defaultPreset(state): AcuV2ApiPreset | null {
@@ -124,8 +126,9 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       this.currentConfigLabel = currentConfig.label;
       this.streamingEnabled = settings_ACU.streamingEnabled === true;
     },
-    /** 应用写操作结果：成功与失败都同步展示态（失败时 service 已回滚内存）；返回 boolean 保持旧契约。 */
+    /** 应用写操作结果：成功与失败都同步展示态并保留失败消息（失败时 service 已回滚内存）；返回 boolean 保持旧契约。 */
     applyWriteResult(result: ApiPresetWriteResult_ACU): boolean {
+      this.lastWriteError = result.ok === true ? '' : (result.message || '操作失败。');
       this.refreshFromSettings();
       return result.ok === true;
     },

@@ -3,9 +3,9 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-async function loadFlow(options: { chat?: any[] } = {}) {
+async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   vi.resetModules();
-  const settings: any = { dataIsolationCode: 'alpha', deleteStartFloor: 1, deleteEndFloor: null, retainRecentLayers: 100, charCardPrompt: [], storageMode: 'native' };
+  const settings: any = { dataIsolationCode: 'alpha', deleteStartFloor: 1, deleteEndFloor: null, retainRecentLayers: 100, charCardPrompt: [], storageMode: options.sqliteMode ? 'sqlite' : 'native' };
   const history = ['alpha', 'beta'];
   const switchIsolation = vi.fn(async (code: string) => { settings.dataIsolationCode = code; });
   const removeHistory = vi.fn((code: string) => history.splice(history.indexOf(code), 1));
@@ -20,13 +20,25 @@ async function loadFlow(options: { chat?: any[] } = {}) {
   const applyTemplateScope = vi.fn();
   const overrideLatest = vi.fn(async () => 2);
   const deleteScoped = vi.fn(async () => ({ path: 'range' as const, deletedCount: 2 }));
-  const reloadProvider = vi.fn(async () => undefined);
+  const reloadProvider = vi.fn(async () => ({ ok: true, degraded: false }));
   const loadOrCreate = vi.fn(async () => undefined);
   const refreshMerged = vi.fn(async () => undefined);
   const cleanupWorldbook = vi.fn(async () => 1);
   const scan = vi.fn(async () => [{ isolationKey: 'alpha', status: 'ok', requiresConfirmation: false, message: 'ok', isCurrentIsolation: true }]);
   const prepare = vi.fn(async () => ({ planId: 'plan-1', status: 'recoverable_orphan_data_replace', isolationKey: 'alpha', requiresConfirmation: true, message: 'recover' }));
   const commit = vi.fn(async () => ({ status: 'committed', planId: 'plan-1' }));
+  const exportRawFrames = vi.fn(() => ({
+    format: 'acu-v2-raw-frames-backup',
+    version: 1,
+    exportedAt: 1700000000000,
+    chatIdentifier: 'chat',
+    isolationKey: settings.dataIsolationCode,
+    frameCount: 2,
+    frames: [
+      { messageIndex: 1, aiFloor: 1, storageFrame: { schemaVersion: 2 } },
+      { messageIndex: 3, aiFloor: 2, storageFrame: { schemaVersion: 2 } },
+    ],
+  }));
 
   vi.doMock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: settings, currentChatFileIdentifier_ACU: 'chat', currentJsonTableData_ACU: { sheet_a: {} }, getCurrentIsolationKey_ACU: () => settings.dataIsolationCode }));
   vi.doMock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: applyTemplateScope, applyCombinedSettingsImport_ACU: vi.fn(), getDataIsolationHistory_ACU: () => [...history], removeDataIsolationHistory_ACU: removeHistory, saveSettings_ACU: vi.fn(), switchIsolationProfile_ACU: switchIsolation }));
@@ -40,9 +52,9 @@ async function loadFlow(options: { chat?: any[] } = {}) {
   vi.doMock('../../../src/service/table/table-service', () => ({ loadOrCreateJsonTableFromChatHistory_ACU: loadOrCreate }));
   vi.doMock('../../../src/service/worldbook/worldbook-cleanup', () => ({ cleanupWorldbookEntriesAfterDataDeletion_ACU: cleanupWorldbook }));
   vi.doMock('../../../src/service/worldbook/pipeline', () => ({ deleteAllGeneratedEntries_ACU: deleteGenerated, refreshMergedDataAndNotify_ACU: refreshMerged }));
-  vi.doMock('../../../src/service/table/storage-mode', () => ({ getCurrentStorageMode: () => 'native', isSqliteMode: () => false }));
+  vi.doMock('../../../src/service/table/storage-mode', () => ({ getCurrentStorageMode: () => (options.sqliteMode ? 'sqlite' : 'native'), isSqliteMode: () => options.sqliteMode === true }));
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({ reloadStorageProvider: reloadProvider }));
-  vi.doMock('../../../src/service/table/table-v2-recovery-service', () => ({ scanV2IsolationDiagnostics_ACU: scan, prepareV2Recovery_ACU: prepare, commitPreparedV2Recovery_ACU: commit }));
+  vi.doMock('../../../src/service/table/table-v2-recovery-service', () => ({ scanV2IsolationDiagnostics_ACU: scan, prepareV2Recovery_ACU: prepare, commitPreparedV2Recovery_ACU: commit, exportCurrentChatRawV2FramesBackup_ACU: exportRawFrames }));
   vi.doMock('../../../src/service/template/template-preset-service', () => ({ applyTemplateSnapshotToScope_ACU: vi.fn(), getDefaultTemplateSnapshot_ACU: vi.fn() }));
 
   const { createPinia, setActivePinia } = await import('pinia');
@@ -55,7 +67,7 @@ async function loadFlow(options: { chat?: any[] } = {}) {
   const toastSuccess = vi.spyOn(toast, 'success').mockImplementation(() => {});
   const toastError = vi.spyOn(toast, 'error').mockImplementation(() => {});
   const toastWarning = vi.spyOn(toast, 'warning').mockImplementation(() => {});
-  return { flow: useDataManagement(), settings, history, switchIsolation, removeHistory, cleanupLegacyIsolation, deleteGenerated, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, scan, prepare, commit, toast, toastSuccess, toastError, toastWarning };
+  return { flow: useDataManagement(), settings, history, switchIsolation, removeHistory, cleanupLegacyIsolation, deleteGenerated, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, scan, prepare, commit, exportRawFrames, toast, toastSuccess, toastError, toastWarning };
 }
 
 beforeEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -236,7 +248,57 @@ describe('useDataManagement', () => {
     expect(above.flow.retainRecentLayersHint.value).toContain('当前聊天已有 1500 个 AI 楼层');
   });
 
+  it('提交前可直接通过 exportCurrentChatRawV2FramesBackup_ACU 导出原始 V2 数据帧备份', async () => {
+    const d = await loadFlow();
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const createObjectURL = vi.fn(() => 'blob:mock-raw');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
 
+    d.flow.exportV2RecoveryBackups();
 
+    expect(d.exportRawFrames).toHaveBeenCalledOnce();
+    expect(clickSpy).toHaveBeenCalledOnce();
+    expect(d.toastSuccess).toHaveBeenCalledWith(expect.stringContaining('2 帧原始 V2 数据备份'));
+    expect(d.toastWarning).not.toHaveBeenCalled();
+  });
+
+  it('V2 诊断返回 healthy 时弹 success 而非 warning', async () => {
+    const d = await loadFlow();
+    d.prepare.mockResolvedValueOnce({
+      status: 'healthy',
+      isolationKey: 'alpha',
+      requiresConfirmation: false,
+      message: '当前 V2 数据健康，无需恢复。',
+    });
+
+    await d.flow.prepareV2Recovery();
+
+    expect(d.toastSuccess).toHaveBeenCalledWith('当前 V2 数据健康，无需恢复。');
+    expect(d.toastWarning).not.toHaveBeenCalled();
+  });
+
+  it('SQLite 局部删除后 reloadStorageProvider 降级时告警而非弹绿色成功', async () => {
+    const d = await loadFlow({ sqliteMode: true });
+    d.reloadProvider.mockResolvedValueOnce({ ok: false, degraded: true });
+
+    await d.flow.deleteLocalData('current');
+
+    expect(d.toastWarning).toHaveBeenCalledWith(
+      expect.stringContaining('SQLite 运行时重载后已降级为原生 JSON'),
+      expect.anything(),
+    );
+    expect(d.toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it('操作异常时在错误提示中保留脱敏错误详情而非吞掉 message', async () => {
+    const d = await loadFlow();
+    d.switchIsolation.mockRejectedValueOnce(new Error('storage quota exceeded'));
+    d.flow.isolationCode.value = 'gamma';
+
+    await d.flow.applyIsolation();
+
+    expect(d.toastError).toHaveBeenCalledWith('切换隔离标识失败：storage quota exceeded');
+  });
 });
 
