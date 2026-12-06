@@ -1133,6 +1133,7 @@ export interface RunManualContentReplaceOptions_ACU {
     feedback?: string;
     mode?: ContentReplaceMode_ACU;
     apiPreset?: string;
+    onProgress?: (stage: 'start' | 'end', detail?: string) => void;
     onConfirm?: (payload: {
         messageIndex: number;
         mode: ContentReplaceMode_ACU;
@@ -1146,11 +1147,13 @@ export interface RunManualContentReplaceOptions_ACU {
 export interface RunManualContentReplaceResult_ACU {
     success: boolean;
     applied: boolean;
+    cancelled?: boolean;
     messageIndex: number;
     mode: ContentReplaceMode_ACU;
     activeVersion: 'original' | 'optimized' | null;
     originalContent?: string;
     optimizedContent?: string;
+    optimizations?: any[];
     summary?: string;
     changeCount?: number;
     error?: string;
@@ -1612,6 +1615,7 @@ export async function runManualContentReplace_ACU(
     const totalLoops = mode === 'rewrite' ? 1 : Math.max(1, Number(config.loopCount || 1));
 
     _set_contentOptimizationAbortRequested_ACU(false);
+    options.onProgress?.('start', mode === 'rewrite' ? '正在重写正文...' : '正在优化正文...');
     try {
         let workingContent = baseContent;
         let finalOptimizedContent = baseContent;
@@ -1631,6 +1635,7 @@ export async function runManualContentReplace_ACU(
                 return {
                     success: false,
                     applied: false,
+                    cancelled: true,
                     messageIndex,
                     mode,
                     activeVersion: getContentReplaceMessageState_ACU(messageIndex).activeVersion,
@@ -1726,6 +1731,7 @@ export async function runManualContentReplace_ACU(
             activeVersion: 'optimized',
             originalContent: baseContent,
             optimizedContent: finalOptimizedContent,
+            optimizations: totalOptimizations,
             summary,
             changeCount: totalOptimizations.length,
         };
@@ -1734,13 +1740,18 @@ export async function runManualContentReplace_ACU(
         return {
             success: false,
             applied: false,
+            ...(aborted ? { cancelled: true } : {}),
             messageIndex,
             mode,
             activeVersion: getContentReplaceMessageState_ACU(messageIndex).activeVersion,
             error: aborted ? '用户已终止正文替换。' : (error?.message || '正文替换执行异常。'),
         };
     } finally {
-        _set_contentOptimizationAbortRequested_ACU(false);
+        try {
+            options.onProgress?.('end');
+        } finally {
+            _set_contentOptimizationAbortRequested_ACU(false);
+        }
     }
 }
 

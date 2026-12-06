@@ -24,7 +24,14 @@ import { getWorldSimulationRuntime_ACU } from '../../../service/simulation/simul
 import { notifyNoticeSettingsChanged_ACU } from '../../../shared/notice-hub';
 import { normalizeExcludeRules_ACU, normalizeExtractRules_ACU } from '../../../shared/utils';
 import { setContentReplaceEnabledBySettings } from '../../../presentation-v2/stores/content-replace-gate';
-import { confirmContentReplaceDiffDialog_ACU } from '../../components/optimization-ui/optimization-ui-diff';
+import { confirmContentReplaceDiffDialog_ACU, showOptimizationDiff_ACU } from '../../components/optimization-ui/optimization-ui-diff';
+import {
+  hideOptimizationOverlay_ACU,
+  hideOptimizationProgressToast_ACU,
+  showOptimizationOverlay_ACU,
+  showOptimizationProgressToast_ACU,
+} from '../../components/optimization-ui/optimization-ui-overlay';
+import { showToastr_ACU } from '../../theme/toast';
 
 const clone_ACU = <T>(value: T): T => (value === null || value === undefined ? value : structuredClone(value));
 
@@ -197,13 +204,55 @@ function createContentReplaceApi_ACU() {
       apiPreset?: string;
       confirm?: boolean;
     } = {}): Promise<RunManualContentReplaceResult_ACU> {
+      const cfg = (settings_ACU.contentOptimizationSettings && typeof settings_ACU.contentOptimizationSettings === 'object')
+        ? settings_ACU.contentOptimizationSettings as Record<string, any>
+        : {};
+      const seamlessMode = cfg.seamlessMode !== false;
+      const autoApply = cfg.autoApply !== false;
+      const showDiff = cfg.showDiff !== false;
+      const shouldConfirm = options?.confirm === true || (options?.confirm !== false && !seamlessMode && !autoApply);
+
       const result = await runManualContentReplace_ACU({
         messageIndex: options?.messageIndex,
         feedback: options?.feedback,
         mode: options?.mode,
         apiPreset: options?.apiPreset,
-        onConfirm: options?.confirm === true ? confirmContentReplaceDiffDialog_ACU : undefined,
+        onProgress: (stage, detail) => {
+          if (stage === 'start') {
+            if (seamlessMode) showOptimizationOverlay_ACU(detail || '正在优化正文...');
+            else showOptimizationProgressToast_ACU(detail || '正在进行正文优化...');
+          } else {
+            hideOptimizationOverlay_ACU();
+            hideOptimizationProgressToast_ACU();
+          }
+        },
+        onConfirm: shouldConfirm
+          ? async (payload) => {
+              hideOptimizationOverlay_ACU();
+              hideOptimizationProgressToast_ACU();
+              return confirmContentReplaceDiffDialog_ACU(payload);
+            }
+          : undefined,
       });
+
+      if (result.success && result.applied) {
+        if (showDiff && !seamlessMode) {
+          showOptimizationDiff_ACU(result.messageIndex, {
+            optimizations: result.optimizations || [{
+              type: result.mode,
+              original: result.originalContent || '',
+              plan: result.summary || '',
+              optimized: result.optimizedContent || '',
+            }],
+            summary: result.summary || '',
+            optimizedContent: result.optimizedContent || '',
+          });
+        } else {
+          showToastr_ACU('success', result.mode === 'rewrite' ? '已完成全文重写' : '已完成正文替换');
+        }
+      } else if (!result.success && !result.cancelled && result.error) {
+        showToastr_ACU('error', result.error);
+      }
       return clone_ACU(result);
     },
     async switchVersion(

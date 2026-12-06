@@ -293,4 +293,55 @@ describe('performContentOptimization_ACU', () => {
     expect(sentMessages[0].content).not.toContain('体力: 80');
     expect(sentMessages[0].content).toContain('【本轮附加要求（最高优先级，请严格遵守）】\n台词更简练自然');
   });
+
+  it('存在自定义 promptGroup 时，rewrite 模式仍使用独立 rewritePromptGroup 或内置全文重写提示词，且拦截误输出的局部替换 JSON', async () => {
+    const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
+    vi.mocked(callAIWithPreset_ACU).mockResolvedValueOnce('{\n  "optimizations": [\n    { "type": "replace", "original": "甲", "optimized": "乙" }\n  ],\n  "summary": "局部替换"\n}');
+
+    mockSettings.contentOptimizationSettings = {
+      rewriteMode: 'rewrite',
+      retryCount: 1,
+      promptGroup: [
+        { role: 'USER', content: '自定义局部替换 JSON 提示词：\n$CONTENT' },
+      ],
+    };
+
+    const { performContentOptimization_ACU } = await import('../../../src/service/optimization/content-optimization');
+    const result = await performContentOptimization_ACU('甲乙丙丁的一段原始正文', { mode: 'rewrite' });
+
+    const sentMessages = vi.mocked(callAIWithPreset_ACU).mock.calls[0][0];
+    expect(sentMessages.map((m: any) => m.content).join('\n')).not.toContain('自定义局部替换 JSON 提示词');
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('局部替换 JSON');
+  });
+
+  it('cancelContentOptimization_ACU 触发 AbortSignal 立即中断正在进行的 AI 请求', async () => {
+    const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
+    vi.mocked(callAIWithPreset_ACU).mockImplementationOnce((_msgs: any[], _preset?: string, _max?: number, signal?: AbortSignal | null) => {
+      return new Promise((_resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error('aborted'));
+          return;
+        }
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    });
+
+    mockSettings.contentOptimizationSettings = {
+      rewriteMode: 'rewrite',
+      retryCount: 3,
+    };
+
+    const { performContentOptimization_ACU, cancelContentOptimization_ACU, _set_contentOptimizationAbortRequested_ACU } = await import('../../../src/service/optimization/content-optimization');
+    _set_contentOptimizationAbortRequested_ACU(false);
+
+    const pending = performContentOptimization_ACU('一段需要被取消的长正文内容', { mode: 'rewrite' });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    cancelContentOptimization_ACU('用户点击终止');
+
+    await expect(pending).rejects.toThrow('用户终止正文优化');
+    expect(vi.mocked(callAIWithPreset_ACU)).toHaveBeenCalledTimes(1);
+    const passedSignal = vi.mocked(callAIWithPreset_ACU).mock.calls[0][3] as AbortSignal;
+    expect(passedSignal?.aborted).toBe(true);
+  });
 });

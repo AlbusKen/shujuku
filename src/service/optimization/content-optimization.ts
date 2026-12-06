@@ -5,6 +5,7 @@ import { getPersonaDescription_ACU, getCharDescription_ACU } from '../../data/ga
 import { callAIWithPreset_ACU } from '../ai/api-call';
 import { applyOptimizations_ACU } from '../../shared/text-optimization';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { abortWithReason_ACU, runWithAbortSignal_ACU } from '../../shared/abort-signal';
 import { saveOptimizationBaseToCache_ACU, loadOptimizationBaseFromCache_ACU } from '../../data/storage/optimization-cache-storage';
 import { formatOutlineTableForPlot_ACU, formatSummaryIndexForPlot_ACU, getLatestAIMessageContent_ACU, getLatestUserMessageContent_ACU, composeSeedMatchContent_ACU, getPlotFromHistory_ACU, getWorldbookContentForPlot_ACU, parseCalcTags_ACU, parseIfBlockRecursive_ACU, parseMaxTags_ACU, parseMinTags_ACU, parseRandomTags_ACU, replaceCalcVariables_ACU, replaceMaxVariables_ACU, replaceMinVariables_ACU, replaceRandomVariables_ACU } from '../runtime/helpers-remaining';
 import { getSummaryIndexContentForPlot_ACU } from '../runtime/plot-runtime/plot-data-format';
@@ -223,40 +224,36 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
     return text.trim();
   }
 
-  function promptGroupSignature_ACU(group: unknown): string {
-    if (!Array.isArray(group) || group.length === 0) return '';
-    return JSON.stringify(
-      group.map((seg: any) => ({
-        role: String(seg?.role || 'user').trim().toLowerCase(),
-        content: String(seg?.content || ''),
-      })),
-    );
+  function looksLikeReplaceJsonOutput_ACU(text: string): boolean {
+    const trimmed = String(text ?? '').trim();
+    if (!trimmed) return false;
+    if (/"optimizations"\s*:\s*\[/i.test(trimmed)) return true;
+    if (/"type"\s*:\s*"replace"/i.test(trimmed) && /"optimized"\s*:/i.test(trimmed)) return true;
+    return false;
   }
 
   function selectPromptGroupForMode_ACU(config: Record<string, any>, mode: ContentReplaceMode_ACU): any[] {
-    const configured = Array.isArray(config.promptGroup) && config.promptGroup.length > 0
-      ? config.promptGroup
-      : null;
     const defaultReplaceGroup = 'DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU' in defaultsJson
       ? (defaultsJson as any).DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU
       : [];
+    const rawRewriteGroup = 'DEFAULT_CONTENT_REWRITE_PROMPT_GROUP_ACU' in defaultsJson
+      ? (defaultsJson as any).DEFAULT_CONTENT_REWRITE_PROMPT_GROUP_ACU
+      : null;
+    const defaultRewriteGroup = Array.isArray(rawRewriteGroup) && rawRewriteGroup.length > 0
+      ? rawRewriteGroup
+      : FALLBACK_REWRITE_PROMPT_GROUP_ACU;
 
     if (mode === 'rewrite') {
-      const rawRewriteGroup = 'DEFAULT_CONTENT_REWRITE_PROMPT_GROUP_ACU' in defaultsJson
-        ? (defaultsJson as any).DEFAULT_CONTENT_REWRITE_PROMPT_GROUP_ACU
+      const configuredRewrite = Array.isArray(config.rewritePromptGroup) && config.rewritePromptGroup.length > 0
+        ? config.rewritePromptGroup
         : null;
-      const rewriteDefault = Array.isArray(rawRewriteGroup) && rawRewriteGroup.length > 0
-        ? rawRewriteGroup
-        : FALLBACK_REWRITE_PROMPT_GROUP_ACU;
-      if (!configured) return rewriteDefault;
-      const defaultReplaceSig = promptGroupSignature_ACU(defaultReplaceGroup);
-      if (defaultReplaceSig && promptGroupSignature_ACU(configured) === defaultReplaceSig) {
-        return rewriteDefault;
-      }
-      return configured;
+      return configuredRewrite || defaultRewriteGroup;
     }
 
-    return configured || defaultReplaceGroup;
+    const configuredReplace = Array.isArray(config.promptGroup) && config.promptGroup.length > 0
+      ? config.promptGroup
+      : null;
+    return configuredReplace || defaultReplaceGroup;
   }
 
   function injectFeedbackIntoMessages_ACU(messages: any[], feedback: string, contentTargetIndices: number[]): void {
@@ -480,9 +477,14 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
 
        for (let attempt = 1; attempt <= maxRetries; attempt++) {
          ensureOptimizationNotCancelled_ACU();
+         const attemptController = new AbortController();
+         activeOptimizationAbortControllers_ACU.add(attemptController);
          try {
            logDebug_ACU(`[正文优化] 调用AI API... (尝试 ${attempt}/${maxRetries})`);
-           responseContent = await callAIWithPreset_ACU(messages, apiPreset);
+           responseContent = await runWithAbortSignal_ACU(
+             attemptController.signal,
+             () => callAIWithPreset_ACU(messages, apiPreset, undefined, attemptController.signal),
+           );
            ensureOptimizationNotCancelled_ACU();
 
            if (responseContent) {
@@ -494,18 +496,20 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
            lastError = new Error('AI API 返回空响应');
            logDebug_ACU(`[正文优化] API返回空响应，尝试 ${attempt}/${maxRetries}`);
          } catch (error: any) {
-           if (contentOptimizationAbortRequested_ACU || error?.message === '用户终止正文优化') {
-             throw error;
+           if (contentOptimizationAbortRequested_ACU || error?.name === 'AbortError' || error?.message === '用户终止正文优化') {
+             throw new Error('用户终止正文优化');
            }
            lastError = error;
            logError_ACU(`[正文优化] API调用失败 (尝试 ${attempt}/${maxRetries}):`, error);
 
            if (attempt < maxRetries) {
-             // 等待一段时间后重试（指数退避：1秒、2秒、4秒...）
+             // 等待一段时间后重试（指数退避：1秒、2秒、4秒...），支持中止立即唤醒
              const delayMs = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
              logDebug_ACU(`[正文优化] 等待 ${delayMs}ms 后重试...`);
-             await new Promise(resolve => setTimeout(resolve, delayMs));
+             await runWithAbortSignal_ACU(attemptController.signal, () => new Promise<void>(resolve => setTimeout(resolve, delayMs)));
            }
+         } finally {
+           activeOptimizationAbortControllers_ACU.delete(attemptController);
          }
        }
 
@@ -534,6 +538,9 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
              });
              if (!cleanedBody || cleanedBody === '...') {
                throw new Error('全文重写返回的正文内容为空');
+             }
+             if (looksLikeReplaceJsonOutput_ACU(cleanedBody)) {
+               throw new Error('全文重写模式收到了局部替换 JSON 格式输出，请检查全文重写提示词配置');
              }
              const optimizedContent = rewriteSegment?.replaceRange
                ? sourceContent.slice(0, rewriteSegment.replaceRange.start)
@@ -588,25 +595,32 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
 
            const delayMs = Math.min(1000 * Math.pow(2, parseAttempt - 1), 10000);
            logDebug_ACU(`[正文优化] 等待 ${delayMs}ms 后重新请求优化结果...`);
-           await new Promise(resolve => setTimeout(resolve, delayMs));
-           ensureOptimizationNotCancelled_ACU();
-
+           const parseController = new AbortController();
+           activeOptimizationAbortControllers_ACU.add(parseController);
            try {
+             await runWithAbortSignal_ACU(parseController.signal, () => new Promise<void>(resolve => setTimeout(resolve, delayMs)));
+             ensureOptimizationNotCancelled_ACU();
+
              logDebug_ACU(`[正文优化] 重新调用AI API以获取更干净的优化结果... (尝试 ${parseAttempt + 1}/${maxRetries})`);
-             parseRetryResponseContent = await callAIWithPreset_ACU(messages, apiPreset);
+             parseRetryResponseContent = await runWithAbortSignal_ACU(
+               parseController.signal,
+               () => callAIWithPreset_ACU(messages, apiPreset, undefined, parseController.signal),
+             );
              ensureOptimizationNotCancelled_ACU();
              if (!parseRetryResponseContent) {
                throw new Error('重试请求未返回有效内容');
              }
            } catch (retryError: any) {
-             if (contentOptimizationAbortRequested_ACU || retryError?.message === '用户终止正文优化') {
-               throw retryError;
+             if (contentOptimizationAbortRequested_ACU || retryError?.name === 'AbortError' || retryError?.message === '用户终止正文优化') {
+               throw new Error('用户终止正文优化');
              }
              parseLastError = retryError;
              logError_ACU(`[正文优化] 解析失败后的重新请求失败 (尝试 ${parseAttempt + 1}/${maxRetries}):`, retryError);
              if (parseAttempt >= maxRetries - 1) {
                break;
              }
+           } finally {
+             activeOptimizationAbortControllers_ACU.delete(parseController);
            }
          }
        }
@@ -934,6 +948,7 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
   export let optimizationProgressToast_ACU: any = null;
   let contentOptimizationRunningCount_ACU = 0;
   let lastOptimizedMessageMeta_ACU: any = null;
+  const activeOptimizationAbortControllers_ACU = new Set<AbortController>();
 
   export function _beginContentOptimizationRun_ACU() {
     contentOptimizationRunningCount_ACU += 1;
@@ -982,6 +997,14 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
    */
   export function cancelContentOptimization_ACU(reason = '正文优化已由用户终止。'): { cancelled: boolean; reason: string } {
     contentOptimizationAbortRequested_ACU = true;
+    for (const controller of activeOptimizationAbortControllers_ACU) {
+      try {
+        abortWithReason_ACU(controller, new Error(reason));
+      } catch {
+        // ignore
+      }
+    }
+    activeOptimizationAbortControllers_ACU.clear();
     return { cancelled: true, reason };
   }
 

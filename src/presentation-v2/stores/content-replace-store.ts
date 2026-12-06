@@ -65,6 +65,8 @@ interface ContentReplaceState {
   extractRules: ContentReplaceRulePair[];
   excludeRules: ContentReplaceRulePair[];
   promptGroup: ContentReplacePromptSegment[];
+  replacePromptGroup: ContentReplacePromptSegment[];
+  rewritePromptGroup: ContentReplacePromptSegment[];
   promptDirty: boolean;
   promptPresets: ContentReplacePreset[];
   activePresetHint: string;
@@ -190,7 +192,8 @@ function ensureSettingsShape(): Record<string, any> {
   cfg.excludeTags = typeof cfg.excludeTags === 'string' ? cfg.excludeTags : '';
   cfg.extractRules = normalizeExtractRules_ACU(cfg.extractRules, cfg.extractTags);
   cfg.excludeRules = normalizeExcludeRules_ACU(cfg.excludeRules, cfg.excludeTags);
-  cfg.promptGroup = normalizePromptGroup(cfg.promptGroup, cfg.rewriteMode);
+  cfg.promptGroup = normalizePromptGroup(cfg.promptGroup, 'replace');
+  cfg.rewritePromptGroup = normalizePromptGroup(cfg.rewritePromptGroup, 'rewrite');
   cfg.promptPresets = normalizePresets(cfg.promptPresets);
   return cfg;
 }
@@ -339,6 +342,8 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     extractRules: [],
     excludeRules: [],
     promptGroup: [],
+    replacePromptGroup: [],
+    rewritePromptGroup: [],
     promptDirty: false,
     promptPresets: [],
     activePresetHint: '',
@@ -430,7 +435,9 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.excludeTags = cfg.excludeTags || '';
       this.extractRules = clone(cfg.extractRules || []);
       this.excludeRules = clone(cfg.excludeRules || []);
-      this.promptGroup = clone(cfg.promptGroup || []);
+      this.replacePromptGroup = clone(cfg.promptGroup || []);
+      this.rewritePromptGroup = clone(cfg.rewritePromptGroup || []);
+      this.promptGroup = clone(this.rewriteMode === 'rewrite' ? this.rewritePromptGroup : this.replacePromptGroup);
       this.promptDirty = false;
       this.promptPresets = clone(cfg.promptPresets || []);
       this.lastOptimizedMessageIndex = getLastOptimizedMessageIndex_ACU();
@@ -457,7 +464,13 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg.excludeTags = this.excludeTags;
       cfg.extractRules = normalizeExtractRules_ACU(this.extractRules, this.extractTags);
       cfg.excludeRules = normalizeExcludeRules_ACU(this.excludeRules, this.excludeTags);
-      cfg.promptGroup = normalizePromptGroup(this.promptGroup, this.rewriteMode);
+      if (this.rewriteMode === 'rewrite') {
+        cfg.rewritePromptGroup = normalizePromptGroup(this.promptGroup, 'rewrite');
+        cfg.promptGroup = normalizePromptGroup(this.replacePromptGroup, 'replace');
+      } else {
+        cfg.promptGroup = normalizePromptGroup(this.promptGroup, 'replace');
+        cfg.rewritePromptGroup = normalizePromptGroup(this.rewritePromptGroup, 'rewrite');
+      }
       cfg.promptPresets = normalizePresets(this.promptPresets);
       persist();
       this.refreshFromSettings();
@@ -469,11 +482,13 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     setRewriteMode(mode: string): void {
       const nextMode: ContentReplaceMode_ACU = mode === 'rewrite' ? 'rewrite' : 'replace';
       if (this.rewriteMode === nextMode) return;
-      const wasDefault = !this.hasSelectedPreset && isBuiltInDefaultPromptGroup(this.promptGroup);
-      this.rewriteMode = nextMode;
-      if (wasDefault) {
-        this.promptGroup = defaultPromptGroup(nextMode);
+      if (this.rewriteMode === 'rewrite') {
+        this.rewritePromptGroup = normalizePromptGroup(this.promptGroup, 'rewrite');
+      } else {
+        this.replacePromptGroup = normalizePromptGroup(this.promptGroup, 'replace');
       }
+      this.rewriteMode = nextMode;
+      this.promptGroup = clone(nextMode === 'rewrite' ? this.rewritePromptGroup : this.replacePromptGroup);
       this.saveToSettings();
     },
     setString(key: 'apiPreset' | 'extractTags' | 'excludeTags' | 'presetNameDraft' | 'manualFeedback' | 'testInput', value: string): void {
