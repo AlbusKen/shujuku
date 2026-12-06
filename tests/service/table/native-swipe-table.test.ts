@@ -52,11 +52,15 @@ vi.mock('../../../src/service/table/table-write-transaction', () => ({
 }));
 
 import {
-  captureNativeSwipeTableIntent_ACU, hasNativeSwipeCandidateChange_ACU,
+  captureNativeSwipeTableIntent_ACU, formatDeletedReplyEarlierFloorSkipNotice_ACU, hasNativeSwipeCandidateChange_ACU,
   readDeletedReplyRollback_ACU, readNativeSwipeWorldbookData_ACU, readNativeSwipeWorldbookProjection_ACU,
   refillNativeSwipeTableCandidate_ACU,
-  registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU,
+  registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU, syncNativeSwipeTableAfterBodyEdit_ACU,
 } from '../../../src/service/table/native-swipe-table';
+import {
+  applyNativeSwipeStatePatches_ACU,
+  planNativeSwipeStateReconcileForWrite_ACU,
+} from '../../../src/service/table/native-swipe-archive';
 import { getCurrentFlightModeState_ACU, stageFlightModeHiddenRowIds_ACU } from '../../../src/service/flight-mode/flight-mode-state';
 import { getTableDataFingerprint_ACU } from '../../../src/service/table/table-data-upgrade-audit';
 import { clearRuntimeOnlyPendingSheets_ACU, markRuntimeOnlyPendingSheets_ACU } from '../../../src/service/table/runtime-only-pending-state';
@@ -577,6 +581,326 @@ describe('原生末楼 Swipe 表格视图', () => {
       } finally {
         setDebugLogEnabled(false);
       }
+    });
+  });
+
+  describe('#90 第二批：归档自愈（非 Swipe 写入 / 正文改写）与删末楼前楼条件回滚', () => {
+    it('非 Swipe 仅改写末楼普通增量帧时自动同步活跃候选归档，切回与再切仍保留改写', async () => {
+      const intentB = await registerSwipe('B');
+      expect(await refillNativeSwipeTableCandidate_ACU(scope, intentB, async ({ chat }) => {
+        chat[2][tableField] = { '': tag('B') };
+        return true;
+      })).toBe('updated');
+
+      const editedTail = tag('B-manual-edit', 'manual_crud');
+      const afterChat = structuredClone(mocks.chat);
+      afterChat[2][tableField] = { '': editedTail };
+      const patches = planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: mocks.chat,
+        afterChat,
+        isolationKey: '',
+        policy: 'sync_or_invalidate',
+        source: 'manual_crud',
+        targetIndex: 2,
+      });
+      expect(patches).toHaveLength(1);
+      expect(patches[0].action).toBe('synced');
+
+      mocks.chat[2][tableField] = { '': editedTail };
+      applyNativeSwipeStatePatches_ACU(mocks.chat, patches);
+
+      // 切回 A 与再切回 B 均正常，且 B 保留手动编辑后的帧
+      select(0);
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+      expect(mocks.chat[2][tableField]['']).toEqual(tag('A'));
+      select(1);
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+      expect(mocks.chat[2][tableField]['']).toEqual(editedTail);
+    });
+
+    it('非 Swipe 改写更早楼层、执行结构/模板/system 写入或遇到已过期归档时自动作废归档', async () => {
+      const intentB = await registerSwipe('B');
+      expect(await refillNativeSwipeTableCandidate_ACU(scope, intentB, async ({ chat }) => {
+        chat[2][tableField] = { '': tag('B') };
+        return true;
+      })).toBe('updated');
+
+      // 1) 改写更早楼层 0 → 作废末楼归档
+      const afterEarlierEdit = structuredClone(mocks.chat);
+      afterEarlierEdit[0][tableField] = { '': seedTag(true) };
+      const earlierPatches = planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: mocks.chat,
+        afterChat: afterEarlierEdit,
+        isolationKey: '',
+        policy: 'sync_or_invalidate',
+        source: 'manual_crud',
+        targetIndex: 0,
+      });
+      expect(earlierPatches).toHaveLength(1);
+      expect(earlierPatches[0]).toMatchObject({ messageIndex: 2, action: 'invalidated', next: undefined });
+
+      // 2) source='system'（如模板覆盖最新层）即使仅改末楼也必须作废归档
+      const afterSystemOverride = structuredClone(mocks.chat);
+      afterSystemOverride[2][tableField] = { '': tag('B-override', 'system') };
+      const systemPatches = planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: mocks.chat,
+        afterChat: afterSystemOverride,
+        isolationKey: '',
+        policy: 'sync_or_invalidate',
+        source: 'system',
+        targetIndex: 2,
+      });
+      expect(systemPatches).toHaveLength(1);
+      expect(systemPatches[0]).toMatchObject({ messageIndex: 2, action: 'invalidated', next: undefined });
+
+      // 3) 末楼写入 sheet_schema_migrate 或 sheetTimelineEvents → 作废归档
+      const afterSchemaChange = structuredClone(mocks.chat);
+      afterSchemaChange[2][tableField] = {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 'schema-1',
+            logEntries: [{ source: 'manual_crud', operations: [{ kind: 'sheet_schema_migrate' }] }],
+          },
+        },
+      };
+      const schemaPatches = planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: mocks.chat,
+        afterChat: afterSchemaChange,
+        isolationKey: '',
+        policy: 'sync_or_invalidate',
+        source: 'manual_crud',
+        targetIndex: 2,
+      });
+      expect(schemaPatches).toHaveLength(1);
+      expect(schemaPatches[0]).toMatchObject({ messageIndex: 2, action: 'invalidated', next: undefined });
+
+      // 4) 应用作废补丁后不再残留过期归档，切回 A 静默跳过不报错
+      const rollback = applyNativeSwipeStatePatches_ACU(mocks.chat, earlierPatches);
+      expect(mocks.chat[2][archiveField]).toBeUndefined();
+      select(0);
+      expect(hasNativeSwipeCandidateChange_ACU(mocks.chat, 2, '')).toBe(false);
+      // 回滚闭包可还原原归档（供宿主保存失败回滚）
+      rollback();
+      expect(mocks.chat[2][archiveField][''].version).toBe(2);
+    });
+
+    it('单候选绑定在非 Swipe 末楼写入时同步 head，在结构写入时作废', () => {
+      mocks.chat[2][archiveField] = {
+        '': { version: 2, slot: 0, bodyFingerprint: getTableDataFingerprint_ACU('A'), head: 'A' },
+      };
+      const afterTail = structuredClone(mocks.chat);
+      afterTail[2][tableField] = { '': tag('A-edited', 'manual_crud') };
+      const syncPatches = planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: mocks.chat,
+        afterChat: afterTail,
+        isolationKey: '',
+        policy: 'sync_or_invalidate',
+        source: 'manual_crud',
+        targetIndex: 2,
+      });
+      expect(syncPatches).toHaveLength(1);
+      expect(syncPatches[0].action).toBe('synced');
+      expect(syncPatches[0].next?.[''].head).toBe('A-edited');
+
+      const invalidatePatches = planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: mocks.chat,
+        afterChat: afterTail,
+        isolationKey: '',
+        policy: 'invalidate_only',
+        targetIndex: 2,
+      });
+      expect(invalidatePatches).toHaveLength(1);
+      expect(invalidatePatches[0]).toMatchObject({ action: 'invalidated', next: undefined });
+    });
+
+    it('非末楼残留的历史 Swipe 归档在前缀被非 Swipe 改写时作废，仅改后续楼层时保持不动', async () => {
+      await registerSwipe('B');
+      mocks.chat.push({ is_user: true, mes: '下一轮' }, { is_user: false, mes: 'D', [tableField]: { '': tag('D') } });
+
+      // 仅修改第 4 楼（> 2）：第 2 楼归档不受影响
+      const afterLater = structuredClone(mocks.chat);
+      afterLater[4][tableField] = { '': tag('D-edited') };
+      expect(planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: mocks.chat,
+        afterChat: afterLater,
+        isolationKey: '',
+        policy: 'sync_or_invalidate',
+        targetIndex: 4,
+      })).toEqual([]);
+
+      // 修改第 0 楼（<= 2）：第 2 楼历史归档作废
+      const afterPrefix = structuredClone(mocks.chat);
+      afterPrefix[0][tableField] = { '': seedTag(true) };
+      const patches = planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: mocks.chat,
+        afterChat: afterPrefix,
+        isolationKey: '',
+        policy: 'sync_or_invalidate',
+        targetIndex: 0,
+      });
+      expect(patches).toHaveLength(1);
+      expect(patches[0]).toMatchObject({ messageIndex: 2, action: 'invalidated', next: undefined });
+    });
+
+    it('正文改写后自动同步活跃候选与非活跃候选正文，后续切换与继续右滑恢复正常', async () => {
+      const intentB = await registerSwipe('B');
+      expect(await refillNativeSwipeTableCandidate_ACU(scope, intentB, async ({ chat }) => {
+        chat[2][tableField] = { '': tag('B') };
+        return true;
+      })).toBe('updated');
+      mocks.save.mockClear();
+
+      // 1) 原地改写活跃候选 B → B 改
+      const reply = mocks.chat[2];
+      reply.swipes[1] = 'B 改';
+      reply.mes = 'B 改';
+      expect(await syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).toBe('synced');
+      expect(mocks.save).toHaveBeenCalledOnce();
+      expect(reply[archiveField][''].activeBody).toBe('B 改');
+
+      // 2) 切回 A 再切回 B 改、继续右滑生成 C 全部成功
+      select(0);
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+      expect(reply[tableField]['']).toEqual(tag('A'));
+      select(1);
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+      expect(reply[tableField]['']).toEqual(tag('B'));
+      expect(['updated', 'registered']).toContain(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe('C')));
+    });
+
+    it('正文改写导致重复正文、空正文、正文与候选槽失配或归档已过期时自动作废归档', async () => {
+      await registerSwipe('B');
+      const reply = mocks.chat[2];
+      mocks.save.mockClear();
+
+      // 1) 改成与其他候选重名
+      reply.swipes[1] = 'A';
+      reply.mes = 'A';
+      expect(await syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).toBe('invalidated');
+      expect(reply[archiveField]).toBeUndefined();
+      expect(mocks.save).toHaveBeenCalledOnce();
+
+      // 2) 改成 mes 与 swipes[slot] 失配（body_mismatch）
+      reply.swipes = ['A'];
+      select(0);
+      reply[tableField] = { '': tag('A') };
+      await registerSwipe('B');
+      mocks.save.mockClear();
+      reply.mes = 'B 仅改了 mes';
+      expect(await syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).toBe('invalidated');
+      expect(reply[archiveField]).toBeUndefined();
+      expect(mocks.save).toHaveBeenCalledOnce();
+    });
+
+    it('正文改写同步遇冷 swipe、正常切候选被动通知时不误作废，保存失败时原子回滚', async () => {
+      await registerSwipe('B');
+      const reply = mocks.chat[2];
+      const beforeArchive = reply[archiveField];
+      mocks.save.mockClear();
+
+      // 1) 冷 swipe 保护：直接跳过不作废
+      reply.tt_swipe_cold = true;
+      expect(await syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).toBe('unchanged');
+      expect(reply[archiveField]).toBe(beforeArchive);
+      delete reply.tt_swipe_cold;
+
+      // 2) 正常切候选触发的 passive_update：不误作废
+      select(0);
+      expect(await syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'passive_update' })).toBe('unchanged');
+      expect(reply[archiveField]).toBe(beforeArchive);
+      expect(mocks.save).not.toHaveBeenCalled();
+
+      // 3) 保存失败原子回滚
+      select(1);
+      reply.swipes[1] = 'B 改';
+      reply.mes = 'B 改';
+      mocks.save.mockRejectedValueOnce(new Error('save failed'));
+      await expect(syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).rejects.toThrow('save failed');
+      expect(reply[archiveField]).toBe(beforeArchive);
+    });
+
+    it('删除末楼时按条件回滚更早楼层：当前帧匹配（含向量镜像刷新）才回滚，已改动则保留并给出可操作提示', async () => {
+      const intentB = await registerSwipe('B');
+      expect(await refillNativeSwipeTableCandidate_ACU(scope, intentB, async ({ chat, onFramesPersisted }) => {
+        chat[0][tableField] = { '': seedTag(true) };
+        chat[2][tableField] = { '': tag('B') };
+        onFramesPersisted?.(2, [0, 2]);
+        return true;
+      })).toBe('updated');
+
+      // 1) 当前帧仍是被删候选写入的帧（即便附加了独立的向量镜像刷新）→ 允许回滚第 0 楼至 seedTag()
+      mocks.chat[0][tableField][''].storageFrame.summaryVectorIndexFrame = {
+        version: 3, sourceTableKey: 'sheet_a', logEntries: [],
+      };
+      const removedMatch = mocks.chat.pop();
+      const matchPlan = readDeletedReplyRollback_ACU(mocks.chat, removedMatch, 'chat', '');
+      expect(matchPlan).not.toBeNull();
+      expect(matchPlan?.hasTailRollback).toBe(true);
+      expect(matchPlan?.tailTag).toBeNull();
+      expect(matchPlan?.earlierFloorRollbacks).toEqual([{
+        messageIndex: 0,
+        expectedTag: seedTag(true),
+        baseTag: seedTag(),
+      }]);
+      expect(matchPlan?.skippedEarlierFloors).toEqual([]);
+      expect(matchPlan?.notice).toBeUndefined();
+      expect(matchPlan?.isCurrent()).toBe(true);
+
+      // 2) 第 0 楼当前帧已被其他路径改写 → 不回滚第 0 楼，给出清晰可操作提示
+      mocks.chat.push(removedMatch);
+      mocks.chat[0][tableField] = { '': tag('floor0-manual', 'manual_crud') };
+      const removedChanged = mocks.chat.pop();
+      const skipPlan = readDeletedReplyRollback_ACU(mocks.chat, removedChanged, 'chat', '');
+      expect(skipPlan).not.toBeNull();
+      expect(skipPlan?.earlierFloorRollbacks).toEqual([]);
+      expect(skipPlan?.skippedEarlierFloors).toEqual([{ messageIndex: 0, reason: 'frame_changed' }]);
+      expect(skipPlan?.notice).toBe(formatDeletedReplyEarlierFloorSkipNotice_ACU([{ messageIndex: 0, reason: 'frame_changed' }]));
+      expect(skipPlan?.notice).toContain('第 0 楼');
+      expect(skipPlan?.notice).toContain('已保留当前表格未自动回滚');
+      expect(skipPlan?.notice).toContain('手动检查');
+
+      // 3) 存在未保存改动时同样保留当前帧并给出可操作提示
+      mocks.chat.push(removedChanged);
+      mocks.chat[0][tableField] = { '': seedTag(true) };
+      markRuntimeOnlyPendingSheets_ACU({ chatKey: 'chat', isolationKey: '' }, { all: true, sheetKeys: [] });
+      const removedPending = mocks.chat.pop();
+      const pendingPlan = readDeletedReplyRollback_ACU(mocks.chat, removedPending, 'chat', '');
+      expect(pendingPlan?.earlierFloorRollbacks).toEqual([]);
+      expect(pendingPlan?.skippedEarlierFloors).toEqual([{ messageIndex: 0, reason: 'pending_unsaved_changes' }]);
+      expect(pendingPlan?.notice).toContain('未保存的改动');
+    });
+
+    it('删除末楼涉及多个更早楼层时逐楼判定：匹配楼回滚、已改写楼保留并只提示未回滚楼层', async () => {
+      mocks.chat.splice(0, mocks.chat.length,
+        { is_user: false, mes: '开场白', [tableField]: { '': seedTag() } },
+        { is_user: true, mes: '继续 1' },
+        { is_user: false, mes: '中楼', [tableField]: { '': tag('mid-base') } },
+        { is_user: true, mes: '继续 2' },
+        { is_user: false, mes: 'A', swipe_id: 0, swipes: ['A'], [tableField]: { '': tag('A') } },
+      );
+      const intentB = await registerSwipe('B');
+      expect(await refillNativeSwipeTableCandidate_ACU(scope, intentB, async ({ chat, onFramesPersisted }) => {
+        chat[0][tableField] = { '': seedTag(true) };
+        chat[2][tableField] = { '': tag('mid-by-B') };
+        chat[4][tableField] = { '': tag('B') };
+        onFramesPersisted?.(4, [0, 2, 4]);
+        return true;
+      })).toBe('updated');
+
+      // 仅改写第 2 楼，保持第 0 楼仍为 B 写入的帧
+      mocks.chat[2][tableField] = { '': tag('mid-manual', 'manual_crud') };
+      const removed = mocks.chat.pop();
+      const plan = readDeletedReplyRollback_ACU(mocks.chat, removed, 'chat', '');
+      expect(plan?.earlierFloorRollbacks).toEqual([{
+        messageIndex: 0,
+        expectedTag: seedTag(true),
+        baseTag: seedTag(),
+      }]);
+      expect(plan?.skippedEarlierFloors).toEqual([{ messageIndex: 2, reason: 'frame_changed' }]);
+      expect(plan?.notice).toContain('第 2 楼');
+      expect(plan?.notice).not.toContain('第 0 楼');
     });
   });
 

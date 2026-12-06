@@ -1,4 +1,5 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
+import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
 import { cloneIsolatedData_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
@@ -817,7 +818,15 @@ export async function commitPreparedV2Recovery_ACU(
         }
 
         const beforeChat = clone_ACU(plan.chat);
+        const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+          beforeChat,
+          afterChat: candidateChat,
+          isolationKey: plan.isolationKey,
+          policy: 'invalidate_only',
+          source: 'system',
+        });
         plan.chat.splice(0, plan.chat.length, ...candidateChat);
+        if (swipePatches.length > 0) applyNativeSwipeStatePatches_ACU(plan.chat, swipePatches);
         try {
           await saveChatToHostStrict_ACU();
         } catch (error) {

@@ -43,6 +43,11 @@ import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from '../table/stora
 import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../table/storage-frame-v2-replay';
 import { appendFrameSheetTimelineEvents_ACU, getLatestFrameSheetCheckpoint_ACU } from '../table/storage-frame-v2-sheet-events';
 import { assertSingleActiveFullCheckpointV2_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
+import {
+    applyNativeSwipeStatePatches_ACU,
+    planNativeSwipeStateReconcileForBodyEdit_ACU,
+    planNativeSwipeStateReconcileForWrite_ACU,
+} from '../table/native-swipe-archive';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { findLatestTransitionCheckpoint_ACU } from '../table/compat-transition-checkpoint';
 import { getOriginalFullFrameFingerprint_ACU, hasActiveProvisionalBridgeAnywhere_ACU, recoverProvisionalBridgeSession_ACU } from '../table/manual-catch-up-provisional-bridge';
@@ -1135,19 +1140,54 @@ export async function replaceChatMessage_ACU(messageIndex: number, newContent: s
             [{ message_id: chat[messageIndex].message_id, mes: newContent, extra: extra }],
             { refresh: 'affected' }
         );
+        const reconcileBodyEditSwipeState = () => {
+            const rawContainer = chat[messageIndex]?.[NATIVE_SWIPE_TABLE_FIELD_ACU];
+            if (!rawContainer || typeof rawContainer !== 'object' || Array.isArray(rawContainer)) return null;
+            const keys = Object.keys(rawContainer);
+            const rollbacks: Array<() => void> = [];
+            for (const key of keys) {
+                const patch = planNativeSwipeStateReconcileForBodyEdit_ACU({
+                    chat,
+                    index: messageIndex,
+                    isolationKey: key,
+                    previousBody: oldContent,
+                    trigger: 'explicit_edit',
+                });
+                if (patch) rollbacks.push(applyNativeSwipeStatePatches_ACU(chat, [patch]));
+            }
+            if (!rollbacks.length) return null;
+            return () => {
+                for (let i = rollbacks.length - 1; i >= 0; i -= 1) rollbacks[i]();
+            };
+        };
         if (success) {
             logDebug_ACU('[正文优化] 消息已通过 setChatMessages API 更新');
+            const rollbackSwipe = reconcileBodyEditSwipeState();
+            if (rollbackSwipe) {
+                try {
+                    await saveChatToHost_ACU();
+                } catch (swipeSaveError) {
+                    rollbackSwipe();
+                    logWarn_ACU('[正文优化] 同步 Swipe 归档状态保存失败，已回滚归档改动:', swipeSaveError);
+                }
+            }
         } else {
             // 降级方案：如果 setChatMessages 不可用，使用原有逻辑
             logDebug_ACU('[正文优化] setChatMessages API 不可用，使用降级方案...');
 
             chat[messageIndex].mes = newContent;
             chat[messageIndex].extra = extra;
+            const rollbackSwipe = reconcileBodyEditSwipeState();
 
             const verifyContent = chat[messageIndex].mes;
             logDebug_ACU(`[正文优化] 修改后验证 - 内容长度: ${verifyContent?.length || 0}, 是否匹配: ${verifyContent === newContent}`);
 
-            await saveChatToHost_ACU();
+            try {
+                await saveChatToHost_ACU();
+            } catch (saveError) {
+                rollbackSwipe?.();
+                throw saveError;
+            }
             logDebug_ACU('[正文优化] 聊天已保存');
 
             await emitMessageUpdated_ACU(messageIndex);
@@ -1813,13 +1853,23 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
             hadIdentity: Object.prototype.hasOwnProperty.call(chat[index], 'TavernDB_ACU_Identity'),
             identity: chat[index].TavernDB_ACU_Identity,
         }));
+        const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+            beforeChat: chat,
+            afterChat: candidateChat,
+            isolationKey,
+            policy: 'invalidate_only',
+            targetIndex: anchorMessageIndex,
+        });
+        let rollbackSwipePatches: (() => void) | null = null;
         try {
             for (const { messageIndex } of affectedMessages) {
                 chat[messageIndex].TavernDB_ACU_IsolatedData = candidateChat[messageIndex].TavernDB_ACU_IsolatedData;
             }
+            rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
             writeMessageIdentity_ACU(anchorMessage, { enabled: settings_ACU.dataIsolationEnabled, code: settings_ACU.dataIsolationCode });
             await saveChatToHostStrict_ACU();
         } catch (error: any) {
+            rollbackSwipePatches?.();
             for (const state of affectedMessages) {
                 if (state.hadIsolatedData) state.message.TavernDB_ACU_IsolatedData = state.isolatedData;
                 else delete state.message.TavernDB_ACU_IsolatedData;
@@ -2264,6 +2314,9 @@ async function clearTableDataAtFloorsCore_ACU(targetMessageIndices: number[], ta
         : true;
 
     let clearedCount = 0;
+    const beforeSwipeChat = chat.map(message => (message && typeof message === 'object'
+        ? { ...message, TavernDB_ACU_IsolatedData: message.TavernDB_ACU_IsolatedData === undefined ? undefined : JSON.parse(JSON.stringify(message.TavernDB_ACU_IsolatedData)) }
+        : message));
 
     for (const idx of targetMessageIndices) {
         if (idx < 0 || idx >= chat.length) continue;
@@ -2287,7 +2340,19 @@ async function clearTableDataAtFloorsCore_ACU(targetMessageIndices: number[], ta
     }
 
     if (clearedCount > 0) {
-        await saveChatToHost_ACU();
+        const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+            beforeChat: beforeSwipeChat,
+            afterChat: chat,
+            isolationKey,
+            policy: 'invalidate_only',
+        });
+        const rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
+        try {
+            await saveChatToHost_ACU();
+        } catch (error) {
+            rollbackSwipePatches();
+            throw error;
+        }
         logDebug_ACU(`[清空楼层] 共清空 ${clearedCount} 条消息的表格数据，聊天已保存。`);
     }
 
@@ -2322,6 +2387,9 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(targetMessageIndi
     const knownSqlTableNames = new Set(targetAliases.sqlTableNames);
     const clearsSummaryOrOutline = tableListContainsSummaryOrOutline_ACU(purgeSheetKeys);
     let clearedCount = 0;
+    const beforeSwipeChat = chat.map(message => (message && typeof message === 'object'
+        ? { ...message, TavernDB_ACU_IsolatedData: message.TavernDB_ACU_IsolatedData === undefined ? undefined : JSON.parse(JSON.stringify(message.TavernDB_ACU_IsolatedData)) }
+        : message));
 
     for (const idx of targetMessageIndices) {
         if (idx < 0 || idx >= chat.length) continue;
@@ -2389,7 +2457,19 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(targetMessageIndi
         });
     }
     if (clearedCount > 0) {
-        await saveChatToHost_ACU();
+        const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+            beforeChat: beforeSwipeChat,
+            afterChat: chat,
+            isolationKey,
+            policy: 'invalidate_only',
+        });
+        const rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
+        try {
+            await saveChatToHost_ACU();
+        } catch (error) {
+            rollbackSwipePatches();
+            throw error;
+        }
         logDebug_ACU(`[手动重填预清理] 共清理 ${clearedCount} 条消息的选中表增量数据，聊天已保存。`);
     }
 
@@ -2901,8 +2981,21 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
         rootFrame.checkpoint = checkpointBuild.checkpoint;
         writeMessageIdentity_ACU(rootMessage, { enabled: settings_ACU.dataIsolationEnabled, code: settings_ACU.dataIsolationCode });
 
+        const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+            beforeChat: chat,
+            afterChat: candidateChat,
+            isolationKey,
+            policy: 'invalidate_only',
+            targetIndex: rootMessageIndex,
+        });
+        const rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
         applyCandidateMessageFields_ACU(chat[rootMessageIndex], candidateChat[rootMessageIndex]);
-        await saveChatToHostStrict_ACU();
+        try {
+            await saveChatToHostStrict_ACU();
+        } catch (saveError) {
+            rollbackSwipePatches();
+            throw saveError;
+        }
         logDebug_ACU(`[手动重填临时根] 已在 AI 楼层 #${rootMessageIndex} 为 ${targetSheetKeys.join(', ')} 建立模板临时根（runId=${fallbackRunId}）。`);
         return { success: true, changed: true, targetMessageIndex: rootMessageIndex };
     } catch (error: any) {

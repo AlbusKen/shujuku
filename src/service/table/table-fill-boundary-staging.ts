@@ -1,4 +1,5 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
+import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
 import type { TableFillChatView_ACU } from './table-fill-request-guard';
 import { readIsolatedDataContainer_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
@@ -860,9 +861,19 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     if (options.signal?.aborted) throw new DOMException('填表任务已取消。', 'AbortError');
     options.chatView?.assertCurrent();
     const before = JSON.parse(JSON.stringify(chat));
+    const swipePatches = !options.chatView
+      ? planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: before,
+        afterChat: candidateChat,
+        isolationKey,
+        policy: 'invalidate_only',
+        targetIndex: options.originalFullIndex,
+      })
+      : [];
     try {
       chat.length = 0;
       chat.push(...candidateChat);
+      if (swipePatches.length > 0) applyNativeSwipeStatePatches_ACU(chat, swipePatches);
       writeMessageIdentity_ACU(candidateOriginalMessage, {
         enabled: settings_ACU.dataIsolationEnabled,
         code: settings_ACU.dataIsolationCode,
