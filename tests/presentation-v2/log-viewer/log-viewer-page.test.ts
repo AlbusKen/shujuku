@@ -126,6 +126,7 @@ describe('AdvancedToolsPage log panel', () => {
     expect(hint).not.toBeNull();
     expect(hint!.dataset.hintId).toBe('http-429');
     expect(hint!.open).toBe(false);
+    expect(hint!.querySelector('.acu-v2-advanced-tools-page__log-hint-code')?.textContent?.trim()).toBe('HTTP_429');
     expect(hint!.textContent).toContain('限流');
     expect(hint!.textContent).toContain('怎么处理');
     expect(hint!.querySelectorAll('.acu-v2-advanced-tools-page__log-hint-steps li').length).toBeGreaterThan(0);
@@ -210,12 +211,14 @@ describe('AdvancedToolsPage log panel', () => {
     expect(pageText).toContain('1 条暂停期间新增日志等待显示');
     expect(document.querySelector('.acu-v2-advanced-tools-page__log-list')?.textContent || '').not.toContain('暂停期间新增');
 
-    findButton('暂停').click();
+    const resumeButton = findButton('继续');
+    resumeButton.click();
     await waitForUi();
 
     pageText = getPage().textContent || '';
     expect(pageText).toContain('暂停期间新增');
     expect(pageText).toContain('实时更新中');
+    expect(findButton('暂停')).toBeTruthy();
 
     mount.__resetAcuV2MountForTests();
   });
@@ -507,5 +510,48 @@ describe('暂停日志的有界计数与生命周期', () => {
     expect(viewer.logs.value).toEqual([]);
     expect(viewer.pendingCount.value).toBe(0);
     logBuffer._resetForTesting();
+  });
+
+  it('关键词搜索同时匹配 tag 与错误码 hint.code，且导出 JSON 附带 hintCode 与 httpStatus', async () => {
+    const { viewer, app, logBuffer } = await mountLogViewerFlow();
+    let exportedBlob: Blob | null = null;
+    vi.stubGlobal('URL', {
+      createObjectURL: vi.fn((blob: Blob) => {
+        exportedBlob = blob;
+        return 'blob:acu-log-export';
+      }),
+      revokeObjectURL: vi.fn(),
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    try {
+      logBuffer.pushLog('error', ['[ACU]', '[正文优化] API请求失败: 429 rate limit']);
+      logBuffer.pushLog('error', ['[ACU]', '[自定义模块] Access to fetch has been blocked by CORS policy']);
+      viewer.refresh();
+
+      // 按 hint.code 搜索
+      viewer.keyword.value = 'HTTP_429';
+      expect(viewer.visibleLogs.value).toHaveLength(1);
+      expect(viewer.visibleLogs.value[0].message).toContain('429');
+
+      // 按 tag 搜索
+      viewer.keyword.value = '自定义模块';
+      expect(viewer.visibleLogs.value).toHaveLength(1);
+      expect(viewer.visibleLogs.value[0].tag).toBe('自定义模块');
+
+      // 导出附带 hintCode 与 httpStatus
+      viewer.keyword.value = '';
+      viewer.exportFiltered();
+      expect(exportedBlob).not.toBeNull();
+      const exportedJson = JSON.parse(await exportedBlob!.text());
+      expect(exportedJson).toEqual([
+        expect.objectContaining({ tag: '正文优化', hintCode: 'HTTP_429', httpStatus: 429 }),
+        expect.objectContaining({ tag: '自定义模块', hintCode: 'NETWORK_CORS' }),
+      ]);
+      expect('httpStatus' in exportedJson[1]).toBe(false);
+    } finally {
+      app.unmount();
+      logBuffer._resetForTesting();
+    }
   });
 });

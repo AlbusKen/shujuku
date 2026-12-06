@@ -11,8 +11,9 @@ import { notify_ACU } from '../../shared/notice-hub';
 import { installSettingsRescueWriter_ACU } from '../../service/settings/settings-persistence-status';
 import { logWarn_ACU } from '../../shared/utils';
 import { registerAcuV2MenuButton } from './menu-button';
-import { ensureAcuV2AppMounted } from './mount';
+import { ensureAcuV2AppMounted, getAcuV2PiniaForBridge } from './mount';
 import { installSettingsPersistenceNotice_ACU } from './settings-persistence-notice';
+import { useRouterStore } from '../stores/router-store';
 import {
   installAutoCardUpdaterV2Api_ACU,
   openAcuV2Shell_ACU,
@@ -30,17 +31,29 @@ export { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualize
  */
 function showAcuV2Toast_ACU(payload: UiToastPayload_ACU): void {
   try {
-    notify_ACU(payload.kind, payload.text, payload.action
-      ? { actions: [{ label: payload.action.label, run: payload.action.onClick }] }
-      : {});
+    notify_ACU(payload.kind, payload.text, {
+      ...(payload.action ? { actions: [{ label: payload.action.label, run: payload.action.onClick }] } : {}),
+      ...(typeof payload.code === 'string' && payload.code.trim() ? { code: payload.code.trim() } : {}),
+    });
   } catch (error) {
     logWarn_ACU(`[ACU toast:${payload.kind}] ${payload.text}`, error);
   }
 }
 
+async function openAcuV2Settings_ACU(pageId?: string): Promise<boolean> {
+  const opened = await openAcuV2Shell_ACU();
+  if (opened && typeof pageId === 'string' && pageId.trim()) {
+    const pinia = getAcuV2PiniaForBridge();
+    if (pinia) {
+      useRouterStore(pinia).setActivePage(pageId.trim());
+    }
+  }
+  return opened;
+}
+
 export function bootstrapAcuV2(): void {
   registerUiSurface_ACU({
-    openSettings: openAcuV2Shell_ACU,
+    openSettings: openAcuV2Settings_ACU,
     openVisualizer: () => openVisualizerSurface_ACU({ source: 'external-api' }),
     refreshVisualizer: requestVisualizerExternalRefresh_ACU,
     isVisualizerActive: isVisualizerSurfaceActive_ACU,
@@ -48,7 +61,7 @@ export function bootstrapAcuV2(): void {
   });
   installAutoCardUpdaterV2Api_ACU();
   installSettingsRescueWriter_ACU();
-  installSettingsPersistenceNotice_ACU({ openShell: openAcuV2Shell_ACU });
+  installSettingsPersistenceNotice_ACU({ openShell: openAcuV2Settings_ACU });
   registerAcuV2MenuButton();
   ensureAcuV2AppMounted();
 }

@@ -19,6 +19,7 @@ import {
 import { acuCancelAnimationFrame, acuRequestAnimationFrame } from '../bootstrap/host-env';
 import { getAcuHostDocument } from '../bootstrap/host-document';
 import { useDevOptions } from './useDevOptions';
+import { type LogErrorHint, resolveLogErrorHint } from './log-error-hints';
 import { useToastStore } from '../stores/toast-store';
 
 export type LogLevelFilter = LogLevel | 'all';
@@ -67,6 +68,30 @@ export function useLogViewer() {
   let unsubscribe: (() => void) | null = null;
   let rafId: number | null = null;
 
+  const hintCache = new Map<number, LogErrorHint | null>();
+
+  function getEntryHint(entry: LogEntry): LogErrorHint | null {
+    if (entry.level !== 'error') return null;
+    let hint = hintCache.get(entry.id);
+    if (hint === undefined) {
+      hint = resolveLogErrorHint(entry);
+      if (hintCache.size > 4000) hintCache.clear();
+      hintCache.set(entry.id, hint);
+    }
+    return hint;
+  }
+
+  function matchesKeyword(entry: LogEntry, needle: string): boolean {
+    if (entry.message.toLowerCase().includes(needle)) return true;
+    if (entry.tag.toLowerCase().includes(needle)) return true;
+    const hint = getEntryHint(entry);
+    if (hint) {
+      if (hint.code.toLowerCase().includes(needle)) return true;
+      if (hint.httpStatus !== undefined && `http ${hint.httpStatus}`.includes(needle)) return true;
+    }
+    return false;
+  }
+
   const tagOptions = computed(() => [
     { value: 'all', label: '全部模块' },
     ...knownTags.value.map(tag => ({ value: tag, label: tag })),
@@ -77,7 +102,7 @@ export function useLogViewer() {
     return logs.value.filter(entry => {
       if (levelFilter.value !== 'all' && entry.level !== levelFilter.value) return false;
       if (tagFilter.value !== 'all' && entry.tag !== tagFilter.value) return false;
-      if (needle && !entry.message.toLowerCase().includes(needle)) return false;
+      if (needle && !matchesKeyword(entry, needle)) return false;
       return true;
     });
   });
@@ -152,12 +177,17 @@ export function useLogViewer() {
   }
 
   function exportFiltered(): void {
-    const exportData = filteredLogs.value.map(entry => ({
-      time: new Date(entry.timestamp).toISOString(),
-      level: entry.level,
-      tag: entry.tag,
-      message: entry.message,
-    }));
+    const exportData = filteredLogs.value.map(entry => {
+      const hint = getEntryHint(entry);
+      return {
+        time: new Date(entry.timestamp).toISOString(),
+        level: entry.level,
+        tag: entry.tag,
+        message: entry.message,
+        ...(hint ? { hintCode: hint.code } : {}),
+        ...(hint?.httpStatus !== undefined ? { httpStatus: hint.httpStatus } : {}),
+      };
+    });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     downloadJson(`acu-logs-${stamp}.json`, exportData);
     message.value = null;

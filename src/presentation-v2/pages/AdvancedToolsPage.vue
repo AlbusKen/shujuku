@@ -179,7 +179,7 @@
             <div class="acu-v2-advanced-tools-page__log-actions">
               <AcuButton :variant="logFlow.paused.value ? 'primary' : 'default'" @click="logFlow.setPaused(!logFlow.paused.value)">
                 <i :class="logFlow.paused.value ? 'fa-solid fa-play' : 'fa-solid fa-pause'"></i>
-                暂停
+                {{ logFlow.paused.value ? '继续' : '暂停' }}
               </AcuButton>
               <AcuButton :disabled="!logFlow.totalCount.value" @click="logFlow.exportFiltered">
                 <i class="fa-solid fa-upload"></i>
@@ -243,7 +243,7 @@
             >
               <summary class="acu-v2-advanced-tools-page__log-hint-summary">
                 <i class="fa-solid fa-lightbulb acu-v2-advanced-tools-page__log-hint-icon" aria-hidden="true"></i>
-                <code class="acu-v2-advanced-tools-page__log-hint-code">{{ hintFor(entry)!.code }}{{ hintFor(entry)!.httpStatus ? ` · HTTP ${hintFor(entry)!.httpStatus}` : '' }}</code>
+                <code class="acu-v2-advanced-tools-page__log-hint-code">{{ formatHintCode(hintFor(entry)!) }}</code>
                 <span class="acu-v2-advanced-tools-page__log-hint-text">{{ hintFor(entry)!.summary }}</span>
                 <span class="acu-v2-advanced-tools-page__log-hint-toggle">怎么处理</span>
               </summary>
@@ -298,6 +298,11 @@ function hintFor(entry: LogEntry): LogErrorHint | null {
     hintCache.set(entry.id, hint);
   }
   return hint;
+}
+
+function formatHintCode(hint: LogErrorHint): string {
+  if (!hint.httpStatus || hint.code === `HTTP_${hint.httpStatus}`) return hint.code;
+  return `${hint.code} · HTTP ${hint.httpStatus}`;
 }
 const panelNavItems = computed(() => [
   ...(showSqlPanel.value ? [{ id: 'advanced-tools-sql-panel', label: advancedToolsCopy.nav.sql }] : []),

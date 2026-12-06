@@ -69,7 +69,13 @@ describe('settings-persistence-notice', () => {
     setState('unsaved');
     const tasks = getNoticeHubSnapshot_ACU().tasks;
     expect(tasks).toHaveLength(1);
-    expect(tasks[0]).toMatchObject({ feature: '配置保存', kind: 'error', busy: false, dismissible: false });
+    expect(tasks[0]).toMatchObject({
+      feature: '配置保存',
+      kind: 'error',
+      code: 'CONFIG_STORAGE_UNSAVED',
+      busy: false,
+      dismissible: false,
+    });
     expect(tasks[0].action?.label).toBe('导出当前配置');
     await runNoticeTaskAction_ACU(tasks[0].id);
     expect(harness.exportBackup).toHaveBeenCalledOnce();
@@ -123,15 +129,22 @@ describe('settings-persistence-notice', () => {
     expect(harness.refreshRescue).toHaveBeenCalledTimes(2);
   });
 
-  it('配置档待选择时登记不可关闭的提示，查看按钮打开面板，选择后结束', async () => {
+  it('配置档待选择时登记不可关闭的 error 提示并带结构化码，查看按钮导航至 data-mgmt，选择后结束', async () => {
     const openShell = vi.fn();
     installSettingsPersistenceNotice_ACU({ openShell });
     setProfileRecoveryCodes_ACU(['alpha']);
     const tasks = getNoticeHubSnapshot_ACU().tasks;
     expect(tasks).toHaveLength(1);
-    expect(tasks[0]).toMatchObject({ feature: '配置档', kind: 'warning', busy: false, dismissible: false });
+    expect(tasks[0]).toMatchObject({
+      feature: '配置档',
+      kind: 'error',
+      code: 'CONFIG_PROFILE_RECOVERY_REQUIRED',
+      busy: false,
+      dismissible: false,
+    });
     await runNoticeTaskAction_ACU(tasks[0].id);
     expect(openShell).toHaveBeenCalledOnce();
+    expect(openShell).toHaveBeenCalledWith('data-mgmt');
     setProfileRecoveryCodes_ACU(null);
     expect(getNoticeHubSnapshot_ACU().tasks).toHaveLength(0);
   });
