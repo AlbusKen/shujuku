@@ -1281,7 +1281,7 @@ export async function saveCurrentDataForTable_ACU(sheetKey: string) {
             tableData: currentJsonTableData_ACU as any,
         }));
         if (!commitResult.success) {
-            logWarn_ACU(`saveCurrentDataForTable_ACU: commit failed: ${commitResult.error || 'unknown error'}`);
+            logError_ACU(`saveCurrentDataForTable_ACU: commit failed: ${commitResult.error || 'unknown error'}`);
         }
     } catch (e) {
         logError_ACU('saveCurrentDataForTable_ACU failed:', e);
@@ -2273,7 +2273,7 @@ export async function overrideLatestLayerWithTemplateCore_ACU(templateData: any)
         tableData: nextTableData as any,
     }));
     if (!commitResult.success) {
-        logWarn_ACU(`[模板覆盖] 公共提交失败：${commitResult.error || 'unknown error'}`);
+        logError_ACU(`[模板覆盖] 公共提交失败：${commitResult.error || 'unknown error'}`);
         return 0;
     }
 

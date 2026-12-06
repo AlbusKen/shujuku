@@ -12,7 +12,7 @@ const h = vi.hoisted(() => ({
 
 vi.mock('../../../src/shared/env', () => ({ topLevelWindow_ACU: h.win }));
 vi.mock('../../../src/shared/constants', () => ({ SCRIPT_ID_PREFIX_ACU: 'ACU' }));
-vi.mock('../../../src/shared/utils', () => ({ logWarn_ACU: vi.fn() }));
+vi.mock('../../../src/shared/utils', () => ({ logWarn_ACU: vi.fn(), logError_ACU: vi.fn() }));
 vi.mock('../../../src/data/storage/tavern-storage', () => ({
   TAVERN_SETTINGS_NAMESPACE_ACU: 'ACU__userscript_settings_v1',
   readSettingsWrittenAt_ACU: (entries: any) => Number(entries?.__acuSettingsWrittenAt) || 0,

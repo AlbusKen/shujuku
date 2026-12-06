@@ -4,10 +4,11 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { mockTavernHelper, mockSillyTavern, mockLogWarn } = vi.hoisted(() => ({
+const { mockTavernHelper, mockSillyTavern, mockLogWarn, mockLogError } = vi.hoisted(() => ({
   mockTavernHelper: {} as any,
   mockSillyTavern: {} as any,
   mockLogWarn: vi.fn(),
+  mockLogError: vi.fn(),
 }));
 
 vi.mock('../../../src/shared/host-api', () => ({
@@ -17,6 +18,7 @@ vi.mock('../../../src/shared/host-api', () => ({
 
 vi.mock('../../../src/shared/utils', () => ({
   logWarn_ACU: mockLogWarn,
+  logError_ACU: mockLogError,
 }));
 
 import {
@@ -28,6 +30,7 @@ import {
   setLorebookEntries_ACU,
   createLorebookEntries_ACU,
   deleteLorebookEntries_ACU,
+  WorldbookHostApiUnavailableError_ACU,
   listLorebooks_ACU,
   getWorldBooks_ACU,
   getCurrentCharPrimaryLorebook_ACU,
@@ -159,9 +162,9 @@ describe('getLorebookEntries_ACU', () => {
 });
 
 describe('setLorebookEntries_ACU', () => {
-  it('API 不可用时静默跳过', async () => {
-    await setLorebookEntries_ACU('book1', []);
-    expect(mockLogWarn).toHaveBeenCalled();
+  it('API 不可用时记录错误日志并抛出 WorldbookHostApiUnavailableError_ACU', async () => {
+    await expect(setLorebookEntries_ACU('book1', [])).rejects.toThrow(WorldbookHostApiUnavailableError_ACU);
+    expect(mockLogError).toHaveBeenCalled();
   });
 
   it('API 可用时调用', async () => {
@@ -172,9 +175,9 @@ describe('setLorebookEntries_ACU', () => {
 });
 
 describe('createLorebookEntries_ACU', () => {
-  it('API 不可用时静默跳过', async () => {
-    await createLorebookEntries_ACU('book1', []);
-    expect(mockLogWarn).toHaveBeenCalled();
+  it('API 不可用时记录错误日志并抛出 WorldbookHostApiUnavailableError_ACU', async () => {
+    await expect(createLorebookEntries_ACU('book1', [])).rejects.toThrow(WorldbookHostApiUnavailableError_ACU);
+    expect(mockLogError).toHaveBeenCalled();
   });
 
   it('API 可用时调用', async () => {
@@ -185,9 +188,9 @@ describe('createLorebookEntries_ACU', () => {
 });
 
 describe('deleteLorebookEntries_ACU', () => {
-  it('API 不可用时静默跳过', async () => {
-    await deleteLorebookEntries_ACU('book1', [1]);
-    expect(mockLogWarn).toHaveBeenCalled();
+  it('API 不可用时记录错误日志并抛出 WorldbookHostApiUnavailableError_ACU', async () => {
+    await expect(deleteLorebookEntries_ACU('book1', [1])).rejects.toThrow(WorldbookHostApiUnavailableError_ACU);
+    expect(mockLogError).toHaveBeenCalled();
   });
 
   it('API 可用时调用', async () => {

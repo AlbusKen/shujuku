@@ -7,7 +7,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const { mockTopLevelWindow } = vi.hoisted(() => ({ mockTopLevelWindow: {} as any }));
 
 vi.mock('../../../src/shared/env', () => ({ topLevelWindow_ACU: mockTopLevelWindow }));
-vi.mock('../../../src/shared/utils', () => ({ logWarn_ACU: vi.fn() }));
+vi.mock('../../../src/shared/utils', () => ({ logWarn_ACU: vi.fn(), logError_ACU: vi.fn() }));
 
 import {
   HOST_SETTINGS_DEBOUNCE_MS_ACU,

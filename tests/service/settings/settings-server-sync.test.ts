@@ -42,6 +42,7 @@ vi.mock('../../../src/data/storage/tavern-storage', () => ({
 vi.mock('../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
+  logError_ACU: vi.fn(),
 }));
 
 import {

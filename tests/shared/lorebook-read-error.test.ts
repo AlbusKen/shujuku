@@ -131,6 +131,24 @@ describe('classifyLorebookReadError_ACU with strict-wrapped errors', () => {
     expect(classifyLorebookReadError_ACU(error)).toBe('scope_changed');
   });
 
+  it('strict read_failed 且全部书级 api_unavailable → api_unavailable，不得压扁成 unknown', () => {
+    const error = strictError([{ bookName: '角色书', errorCategory: 'api_unavailable' }]);
+    expect(classifyLorebookReadError_ACU(error)).toBe('api_unavailable');
+  });
+
+  it('strict status=api_unavailable → api_unavailable', () => {
+    const error = strictError([], 'api_unavailable');
+    expect(classifyLorebookReadError_ACU(error)).toBe('api_unavailable');
+  });
+
+  it('strict mixed api_unavailable + lorebook_not_found → unknown，保持失败关闭', () => {
+    const error = strictError([
+      { bookName: '书A', errorCategory: 'api_unavailable' },
+      { bookName: '书B', errorCategory: 'lorebook_not_found' },
+    ]);
+    expect(classifyLorebookReadError_ACU(error)).toBe('unknown');
+  });
+
   it('strict 安全摘要只输出白名单字段，不复制 message/stack', () => {
     const error = strictError([{ bookName: '旧书', errorCategory: 'lorebook_not_found' }]);
     const summary = summarizeLorebookRuntimeError_ACU(error);

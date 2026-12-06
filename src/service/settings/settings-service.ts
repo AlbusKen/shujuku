@@ -86,7 +86,7 @@ function scheduleSettingsReloadAfterIdbReady_ACU(reason: string): void {
       }
   }).catch(() => {
       settingsReloadAfterIdbScheduled_ACU = false;
-      logWarn_ACU('[设置加载] 延迟重载失败，保存门禁保持关闭，请恢复配置后重新加载。');
+      logError_ACU('[设置加载] 延迟重载失败，保存门禁保持关闭，请恢复配置后重新加载。');
   });
 }
 
@@ -111,7 +111,7 @@ function scheduleSettingsReloadAfterBridgeReady_ACU(reason: string): void {
               notifyChatConfigurationChanged_ACU('fill-mode');
           }
       } catch (error) {
-          logWarn_ACU('[设置加载] 桥接就绪后重载失败，保存门禁保持关闭。', error);
+          logError_ACU('[设置加载] 桥接就绪后重载失败，保存门禁保持关闭。', error);
       }
   });
 }
@@ -125,7 +125,7 @@ function reloadSettingsFromTavernBackend_ACU(): void {
           notifyChatConfigurationChanged_ACU('fill-mode');
       }
   } catch (error) {
-      logWarn_ACU('[设置加载] 从酒馆设置重新加载失败，保存门禁保持关闭。', error);
+      logError_ACU('[设置加载] 从酒馆设置重新加载失败，保存门禁保持关闭。', error);
   }
 }
 
@@ -401,7 +401,7 @@ function checkSettingsWriteGate_ACU(): SaveSettingsResult_ACU | null {
       } else {
           void initTavernSettingsBridge_ACU();
       }
-      logWarn_ACU('[设置保存] 设置尚未完成可靠加载，已拒绝本次保存以避免默认配置覆盖真实配置。');
+      logError_ACU('[设置保存] 设置尚未完成可靠加载，已拒绝本次保存以避免默认配置覆盖真实配置。');
       return {
           saved: false,
           storageType: 'memory',
@@ -414,7 +414,7 @@ function checkSettingsWriteGate_ACU(): SaveSettingsResult_ACU | null {
   if (isConfigLoadBackendStale_ACU()) {
       settingsStorageReadyForSave_ACU = false;
       setSettingsStorageReadyForSave_ACU(false);
-      logWarn_ACU('[设置保存] 已连接酒馆设置，但当前配置来自本地副本；已拒绝保存并从酒馆设置重新加载。');
+      logError_ACU('[设置保存] 已连接酒馆设置，但当前配置来自本地副本；已拒绝保存并从酒馆设置重新加载。');
       return {
           saved: false,
           storageType: 'memory',
@@ -1156,7 +1156,7 @@ export   function loadTemplateFromStorage_ACU(
       } catch (error) {
           if (error instanceof ConfigStorageReadError_ACU && error.reason === 'corrupt') {
               markProfileTemplateReadFailed_ACU(code);
-              logWarn_ACU(`[Profile] 模板内容损坏（code=${code || '(default)'}），已暂用默认模板且保留原模板不写回:`, error);
+              logError_ACU(`[Profile] 模板内容损坏（code=${code || '(default)'}），已暂用默认模板且保留原模板不写回:`, error);
               notify_ACU('warning', TEMPLATE_CORRUPT_NOTICE_TEXT_ACU, { title: '表格模板' });
               _set_TABLE_TEMPLATE_ACU(buildInMemoryDefaultTemplate_ACU());
               return { loaded: 'corrupt_fallback', changed: false };

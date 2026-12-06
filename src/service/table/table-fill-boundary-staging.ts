@@ -928,7 +928,7 @@ export async function publishVerifiedBoundaryHead_ACU(input: {
       if (!hydrated.ok) {
         return {
           ok: false,
-          error: `boundary runtime 发布失败：${hydrated.error || hydrated.failureCode || 'hydrate 未成功'}。持久化聊天仍是权威，请重新 hydrate。`,
+          error: `boundary runtime 发布失败：${hydrated.error || hydrated.failureCode || '重新加载未成功'}。持久化聊天仍是权威，请重新加载当前聊天。`,
           diagnosticCode: 'runtime_publish_failed',
         };
       }
@@ -938,7 +938,7 @@ export async function publishVerifiedBoundaryHead_ACU(input: {
   } catch (error: any) {
     return {
       ok: false,
-      error: `boundary runtime 发布异常：${error?.message || String(error)}。持久化聊天仍是权威，请重新 hydrate。`,
+      error: `boundary runtime 发布异常：${error?.message || String(error)}。持久化聊天仍是权威，请重新加载当前聊天。`,
       diagnosticCode: 'runtime_publish_failed',
     };
   }

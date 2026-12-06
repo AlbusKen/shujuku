@@ -247,6 +247,26 @@ describe('finalizeImportAndCleanup_ACU', () => {
     expect(result.success).toBe(true);
     expect(result.cleanedCount).toBe(1); // 只删除 uid=1
   });
+
+  it('最终世界书写入失败时立即中止清理：保留 ImportedJsonData、分块断点、导入目标与内存数据', async () => {
+    const persisted = { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '龙剑']] } };
+    mockLoadImportedJson.mockResolvedValue(persisted);
+    mockUpdateReadable.mockRejectedValueOnce(new Error('worldbook write failed'));
+
+    const result = await finalizeImportAndCleanup_ACU('lorebook1', ['sheet_0'], '-Selected', 3);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('worldbook write failed');
+    // 严禁执行后续清理步骤
+    expect(mockDeleteImportedJson).not.toHaveBeenCalled();
+    expect(mockGetLorebookEntries).not.toHaveBeenCalled();
+    expect(mockDeleteLorebookEntries).not.toHaveBeenCalled();
+    expect(mockImportTempRemove).not.toHaveBeenCalled();
+    expect(mockSaveSettings).not.toHaveBeenCalled();
+    expect(mockSettings.importWorldbookTarget).toBe('lorebook1');
+    // 必须恢复原 currentJsonTableData_ACU，绝不清空为 null
+    expect(mockSetCurrentJsonTableData).not.toHaveBeenLastCalledWith(null);
+  });
 });
 
 // ═══ clearImportedEntriesCore_ACU ═══

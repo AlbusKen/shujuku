@@ -342,8 +342,8 @@ export class SqliteEngine {
             const conflictedColumns = uniqueMatch[1].trim();
             throw new Error(
               `第 ${i + 1} 条语句失败: ${stmt} → ${errMsg}；` +
-              `冲突来源：本批次前序语句或 seedRows reseed 与 AI INSERT 命中同一 UNIQUE 键（${conflictedColumns}）。` +
-              `建议：检查是否重复初始化同一业务键；若为 AI 初始化请改为 UPDATE 既有行，若为系统 seed 请确认提交链 dataMode（replace/merge 不应 reseed）。`,
+              `冲突来源：当前表已有相同唯一键（${conflictedColumns}）的记录，或本批次前序语句已写入该键。` +
+              `建议：检查是否重复插入同一业务键；若目标记录已存在请改为 UPDATE 更新既有行。`,
             );
           }
           throw new Error(`第 ${i + 1} 条语句失败: ${stmt} → ${errMsg}`);

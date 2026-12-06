@@ -44,7 +44,7 @@ import {
     CHAT_SHEET_GUIDE_FIELD_ACU,
     getActiveChatStorageIdentity_ACU,
 } from '../../data/storage/chat-history';
-import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import {
     cleanupUnreachableSummaryVectorIndexFiles_ACU,
@@ -379,12 +379,21 @@ function isImportProtectedComment_ACU(comment: unknown, importPrefix: string): b
  */
 async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(): Promise<string[]> {
     try {
+        const warnings: string[] = [];
         const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
         if (isSqliteMode()) {
-            await reloadStorageProvider();
+            const reloadResult = await reloadStorageProvider();
+            if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+                const detail = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '运行时重载未完成或已降级';
+                logError_ACU(`[硬清空] SQLite 运行时重载失败或降级：${detail}`, reloadResult);
+                warnings.push(`硬清空已完成，但 SQLite 运行时重载异常：${detail}。`);
+            }
         }
         if (!loadResult.loaded) {
-            return [`硬清空已完成，但回落全局模板空结构失败：${loadResult.error || '模板初始化未完成'}。`];
+            warnings.push(`硬清空已完成，但回落全局模板空结构失败：${loadResult.error || '模板初始化未完成'}。`);
+        }
+        if (warnings.length > 0) {
+            return warnings;
         }
         logDebug_ACU('[硬清空] 运行时已回落为当前全局模板的 header-only 空结构（pristine）。');
         // S1-2：回落即模板运行时变更，广播给模板面板刷新名称/徽标/下拉（回落失败不广播）。

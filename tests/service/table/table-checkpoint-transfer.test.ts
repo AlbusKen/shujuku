@@ -10,7 +10,7 @@ vi.mock('../../../src/shared/utils', () => ({ hashUserInput_ACU: (input: string)
   let hash = 2166136261;
   for (let index = 0; index < input.length; index += 1) hash = Math.imul(hash ^ input.charCodeAt(index), 16777619);
   return (hash >>> 0).toString(16);
-}, logDebug_ACU: vi.fn(), parseTableTemplateJson_ACU: () => h.templateData }));
+}, logDebug_ACU: vi.fn(), logError_ACU: vi.fn(), parseTableTemplateJson_ACU: () => h.templateData }));
 vi.mock('../../../src/data/storage/chat-history', () => ({
   peekChatScopedConfigContainer_ACU: h.peekScope, peekChatSheetGuideContainer_ACU: h.peekGuide,
   setChatScopedConfigContainer_ACU: (_: any, value: any) => { h.scope = value; h.setScope(value); },
@@ -106,6 +106,18 @@ describe('table checkpoint transfer', () => {
     expect(h.providerData).toEqual(data);
     expect(JSON.parse(h.scope.templateStr)).toEqual(data);
     expect(h.guideData).toEqual(data);
+  });
+
+  it('SQLite 模式下 reloadStorageProvider 返回降级结果时写入 derivedRefreshWarnings', async () => {
+    h.sqliteMode = true;
+    h.storageMode = 'sqlite';
+    h.reload.mockResolvedValueOnce({ ok: false, degraded: true, failureCode: 'sqlite_hydrate_failed', error: 'corrupt ddl' });
+
+    const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint);
+
+    expect(result.success).toBe(true);
+    expect(result.derivedRefreshWarnings?.join(' ')).toContain('sqlite_hydrate_failed');
+    expect(result.derivedRefreshWarnings?.join(' ')).toContain('corrupt ddl');
   });
 
 });

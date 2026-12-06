@@ -8,7 +8,7 @@
 import { SCRIPT_ID_PREFIX_ACU } from '../../shared/constants';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { idbRequestToPromise_ACU, idbWriteRequest_ACU, isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
-import { logWarn_ACU } from '../../shared/utils';
+import { logError_ACU } from '../../shared/utils';
 import { TAVERN_SETTINGS_NAMESPACE_ACU, getTavernSettingsNamespace_ACU, persistTavernSettings_ACU, readSettingsWrittenAt_ACU } from './tavern-storage';
 import { buildSettingsNamespaceBackup_ACU, type SettingsNamespaceBackup_ACU } from './settings-namespace-backup';
 import { getSettingsPersistenceState_ACU, subscribeSettingsPersistence_ACU, subscribeSettingsWrites_ACU } from './settings-save-confirm';
@@ -116,7 +116,7 @@ export async function writeSettingsRescue_ACU(record: SettingsRescueRecord_ACU):
             await writeToBackend_ACU(backend, record);
             return backend;
         } catch (error) {
-            logWarn_ACU(`[配置保全] 写入 ${backend} 失败:`, error);
+            logError_ACU(`[配置保全] 写入 ${backend} 失败:`, error);
         }
     }
     return null;
@@ -192,7 +192,7 @@ async function saveRescueNow_ACU(): Promise<void> {
     };
     const backend = await writeSettingsRescue_ACU(record);
     if (backend) lastRescuedWrittenAt_ACU = writtenAt;
-    else logWarn_ACU('[配置保全] 未落盘配置的保全副本写入失败，请导出当前配置。');
+    else logError_ACU('[配置保全] 未落盘配置的保全副本写入失败，请导出当前配置。');
 }
 
 function scheduleRescueWrite_ACU(): void {
