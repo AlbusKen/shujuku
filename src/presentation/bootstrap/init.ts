@@ -41,7 +41,8 @@ import { beginHostGenerationUi_ACU, getSendTextareaValue_ACU, setSendTextareaVal
 import { cancelPendingContentOptimizationEvent_ACU, captureContentOptimizationEventScope_ACU, handleContentOptimizationEvent_ACU } from '../triggers/settings-ui-sync/settings-ui-connect';
 import { cancelPendingAutoFillEvent_ACU, captureAutoFillEventScope_ACU, triggerAutomaticUpdateIfNeeded_ACU } from '../triggers/settings-ui-sync/settings-ui-trigger';
 import {
-  captureNativeSwipeTableIntent_ACU, hasNativeSwipeCandidateChange_ACU, readNativeSwipeWorldbookProjection_ACU,
+  captureNativeSwipeTableIntent_ACU, formatNativeSwipeErrorNotice_ACU, formatNativeSwipeUnsupportedNotice_ACU,
+  hasNativeSwipeCandidateChange_ACU, isNativeSwipeUnsupportedResult_ACU, readNativeSwipeWorldbookProjection_ACU,
   registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU,
   type NativeSwipeTableIntent_ACU, type NativeSwipeTableResult_ACU,
 } from '../../service/table/native-swipe-table';
@@ -243,13 +244,14 @@ export   function mainInitialize_ACU() {
             if (!isCurrent()) return false;
             if (result === 'updated') await flushChatMutationRefresh_ACU('chat_modified_swiped');
             if (result === 'updated' || result === 'registered') return isCurrent();
-            if (result === 'unsupported' || result === 'unsupported_checkpoint') {
-              showToastr_ACU('info', '无法安全切换当前 Swipe 的表格版本，已保留现有表格。', '数据库');
+            if (isNativeSwipeUnsupportedResult_ACU(result)) {
+              logDebug_ACU(`[Swipe] 表格版本切换被拒绝：${result}`);
+              showToastr_ACU('info', formatNativeSwipeUnsupportedNotice_ACU(result), '数据库');
             }
           } catch (error) {
             if (isCurrent() && !(error instanceof DOMException && error.name === 'AbortError')) {
               logWarn_ACU('[Swipe] 保存候选表格状态失败。', error);
-              showToastr_ACU('warning', '无法安全切换当前 Swipe 的表格版本，已保留现有表格。', '数据库');
+              showToastr_ACU('warning', formatNativeSwipeErrorNotice_ACU('无法切换当前 Swipe 的表格版本，已保留现有表格。', error), '数据库');
             }
           }
           return false;
@@ -1296,7 +1298,8 @@ export   function mainInitialize_ACU() {
             } catch (error) {
               if (swipeWorldbookRequest === request && !(error instanceof DOMException && error.name === 'AbortError')) {
                 logWarn_ACU('[Swipe] 正文请求的数据库世界书投影失败。', error);
-                showToastr_ACU('warning', 'Swipe 正文请求的数据库世界书未能回滚，本轮可能仍使用旧候选的表格内容。', '数据库');
+                showToastr_ACU('warning', formatNativeSwipeErrorNotice_ACU(
+                  'Swipe 正文请求的数据库世界书未能回滚，本轮可能仍使用旧候选的表格内容。', error), '数据库');
               }
             }
           });

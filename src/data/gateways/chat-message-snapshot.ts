@@ -51,21 +51,45 @@ export function assertAiMessageSnapshotCurrent_ACU(
   }
 }
 
-/** 酒馆原生 Swipe 先把下标指向末尾之外，正文交付后才有新候选。 */
-export function readTailSwipe_ACU(chat: any[], index: unknown) {
-  if (!Array.isArray(chat) || !Number.isInteger(index) || index !== chat.length - 1) return null;
+export interface TailSwipe_ACU {
+  index: number;
+  message: any;
+  slot: number;
+  swipes: string[];
+  /** 当前槽正文与 mes 一致且在候选中唯一时才有值；新候选尚未交付时为 null。 */
+  body: string | null;
+}
+
+/** 末楼 Swipe 不可用于表格切换的原因，仅供诊断日志使用。 */
+export type TailSwipeIssue_ACU =
+  | 'not_tail' | 'not_ai_message' | 'cold_swipe' | 'missing_swipes' | 'empty_candidate' | 'invalid_slot'
+  | 'body_mismatch' | 'duplicate_body';
+
+/** 与 readTailSwipe_ACU 同一判定，额外给出返回 null 或 body 为 null 的原因。 */
+export function inspectTailSwipe_ACU(chat: any[], index: unknown): { selection: TailSwipe_ACU | null; issue?: TailSwipeIssue_ACU } {
+  if (!Array.isArray(chat) || !Number.isInteger(index) || index !== chat.length - 1) return { selection: null, issue: 'not_tail' };
   const message = chat[index as number];
-  if (!message || message.is_user !== false || message.is_system || hasUnloadedHostSwipes_ACU(message)) return null;
+  if (!message || message.is_user !== false || message.is_system) return { selection: null, issue: 'not_ai_message' };
+  if (hasUnloadedHostSwipes_ACU(message)) return { selection: null, issue: 'cold_swipe' };
   const { swipe_id: slot, swipes } = message;
-  if (!Array.isArray(swipes) || !swipes.length || !swipes.every(value => typeof value === 'string' && value.trim())
-    || !Number.isInteger(slot) || slot < 0 || slot > swipes.length) return null;
+  if (!Array.isArray(swipes) || !swipes.length) return { selection: null, issue: 'missing_swipes' };
+  if (!swipes.every(value => typeof value === 'string' && value.trim())) return { selection: null, issue: 'empty_candidate' };
+  if (!Number.isInteger(slot) || slot < 0 || slot > swipes.length) return { selection: null, issue: 'invalid_slot' };
   const candidate = swipes[slot];
-  return {
+  const body = typeof candidate === 'string' && candidate === body_ACU(message)
+    && swipes.indexOf(candidate) === swipes.lastIndexOf(candidate) ? candidate : null;
+  const selection: TailSwipe_ACU = {
     index: index as number,
     message,
     slot: slot as number,
     swipes: swipes as string[],
-    body: typeof candidate === 'string' && candidate === body_ACU(message)
-      && swipes.indexOf(candidate) === swipes.lastIndexOf(candidate) ? candidate : null,
+    body,
   };
+  if (body !== null || slot === swipes.length) return { selection };
+  return { selection, issue: candidate === body_ACU(message) ? 'duplicate_body' : 'body_mismatch' };
+}
+
+/** 酒馆原生 Swipe 先把下标指向末尾之外，正文交付后才有新候选。 */
+export function readTailSwipe_ACU(chat: any[], index: unknown): TailSwipe_ACU | null {
+  return inspectTailSwipe_ACU(chat, index).selection;
 }
