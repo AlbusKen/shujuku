@@ -217,6 +217,10 @@ export class RetryableAiResponseError_ACU extends Error {
             || !channel.apiConfig.url || !channel.apiConfig.model)) {
             throw new Error('隔离填表缺少数据库独立 API 配置，禁止回退宿主生成。');
         }
+        // 隔离填表不得走宿主主 API；残留的 url/model 不能让 useMainApi 预设被当作独立 API。
+        if (options?.isolatedSnapshot && channel.apiConfig.useMainApi) {
+            throw new Error('该 API 预设启用了主 API，无法用于隔离填表。');
+        }
         return channel;
     };
     // 先用于提示词协议适配；普通请求在异步准备完成后重新读取。
@@ -236,7 +240,7 @@ export class RetryableAiResponseError_ACU extends Error {
     const tableFillToolOptIn = settings_ACU.tableFillNativeToolEnabled === true;
     // 判定本次请求实际能否携带填表原生工具：Text Completion 连接与 generateRaw 回退取不回 tool_calls。
     const canUseTools = (channel: ReturnType<typeof getApiConfigByPreset_ACU>) =>
-        tableFillToolOptIn && isNativeToolChannelAvailable_ACU(channel, forceDirectApi);
+        tableFillToolOptIn && isNativeToolChannelAvailable_ACU(channel);
     const initialToolChannelAvailable = canUseTools(initialChannel);
     const sourcePromptSegments = promptSegments;
     // 提取为 renderTableFillMessages_ACU 后的薄委托：闭包捕获全部参数化传入，
@@ -426,7 +430,7 @@ export class RetryableAiResponseError_ACU extends Error {
         }
 
     } else {
-        if (effectiveApiConfig.useMainApi && !forceDirectApi) {
+        if (effectiveApiConfig.useMainApi) {
             if (tableFillTools.length && isMainApiChatCompletionAvailable_ACU()) {
                 // generateRaw 只返回文本、取不回 tool_calls；带工具时按主连接设置组装请求体直发生成端点。
                 // 工具选择与后处理规则与酒馆连接路径一致：auto 保留模型选择。
@@ -461,29 +465,6 @@ export class RetryableAiResponseError_ACU extends Error {
             return response.trim();
 
         } else {
-            if (forceDirectApi && effectiveApiConfig.useMainApi) {
-                if (effectiveApiConfig.url && effectiveApiConfig.model) {
-                    logDebug_ACU('ACU: 并发模式启用，强制使用独立API路径。');
-                } else {
-                    logWarn_ACU('ACU: 并发模式要求独立API，但URL或模型未配置，回退主API。');
-                    if (isMainApiChatCompletionAvailable_ACU()) {
-                        const directFallbackText = await callMainApiChatCompletionText_ACU(messages, abortSignal, undefined, effectiveApiConfig);
-                        if (directFallbackText) return directFallbackText;
-                        throw new RetryableAiResponseError_ACU();
-                    }
-                    if (!isGenerateRawAvailable_ACU()) {
-                        throw new Error('TavernHelper.generateRaw 函数不存在。请检查酒馆版本。');
-                    }
-                    const response = await generateRaw_ACU({
-                        ordered_prompts: messages,
-                        should_stream: settings_ACU.streamingEnabled || false,
-                    });
-                    if (typeof response !== 'string') {
-                        throw new Error('主API调用未返回预期的文本响应。');
-                    }
-                    return response.trim();
-                }
-            }
             if (!effectiveApiConfig.url || !effectiveApiConfig.model) {
                 throw new Error('自定义API的URL或模型未配置。');
             }
@@ -646,9 +627,11 @@ export class RetryableAiResponseError_ACU extends Error {
                 if (line.startsWith('data: ')) {
                     const data = line.slice(6);
                     if (data === '[DONE]') continue;
-                    
+
+                    let frameError: string | null = null;
                     try {
                         const json = JSON.parse(data);
+                        frameError = readUpstreamErrorMessage_ACU(json);
                         const content = json?.choices?.[0]?.delta?.content;
                         if (content) {
                             fullContent += content;
@@ -673,6 +656,8 @@ export class RetryableAiResponseError_ACU extends Error {
                     } catch (e) {
                         // 忽略解析错误
                     }
+                    // 上游在 HTTP 200 的 SSE 帧里下发 error：必须在 try/catch 之外抛出，否则会被上面的 catch 吞掉。
+                    if (frameError) throw new Error(`API请求失败: ${frameError}`);
                 }
             }
         }
@@ -686,28 +671,44 @@ export class RetryableAiResponseError_ACU extends Error {
     return fullContent;
   }
 
+  /**
+   * 识别上游在 HTTP 200 下返回的 {error: {message}} / {error: "..."}。
+   * 无错误字段时返回 null；有则返回可读文本。
+   */
+  function readUpstreamErrorMessage_ACU(payload: any): string | null {
+    const error = payload?.error;
+    if (!error) return null;
+    if (typeof error === 'string') return error;
+    if (typeof error?.message === 'string' && error.message) return error.message;
+    return JSON.stringify(error);
+  }
+
   async function parseNonStreamResponse_ACU(response: any, onUsage?: (usage: AiUsageMetadata_ACU) => void) {
+    let data: any;
     try {
-        const data = await response.json();
-        const usage = extractResponseUsageMetadata_ACU(data);
-        if (usage && onUsage) {
-            try { onUsage(usage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
-        }
-        if (data?.choices?.[0]?.message?.content) {
-            return data.choices[0].message.content;
-        }
-        if (data?.content) {
-            return data.content;
-        }
-        if (typeof data === 'string') {
-            return data;
-        }
-        logError_ACU('[parseNonStreamResponse] Unknown response format:', data);
-        return null;
+        data = await response.json();
     } catch (e) {
         logError_ACU('[parseNonStreamResponse] Failed to parse response:', e);
         return null;
     }
+    // 上游错误必须原样上抛，不能落入下面的"格式未知→null→可重试"路径。
+    const upstreamError = readUpstreamErrorMessage_ACU(data);
+    if (upstreamError) throw new Error(`API请求失败: ${upstreamError}`);
+    const usage = extractResponseUsageMetadata_ACU(data);
+    if (usage && onUsage) {
+        try { onUsage(usage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
+    }
+    if (data?.choices?.[0]?.message?.content) {
+        return data.choices[0].message.content;
+    }
+    if (data?.content) {
+        return data.content;
+    }
+    if (typeof data === 'string') {
+        return data;
+    }
+    logError_ACU('[parseNonStreamResponse] Unknown response format:', data);
+    return null;
   }
 
   export async function handleApiResponse_ACU(response: any, signal: AbortSignal | null = null, onUsage?: (usage: AiUsageMetadata_ACU) => void, streaming = settings_ACU.streamingEnabled) {

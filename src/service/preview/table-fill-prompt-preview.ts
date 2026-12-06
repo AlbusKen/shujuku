@@ -256,7 +256,6 @@ async function renderPreviewRequest_ACU(
     abortSignal: AbortSignal,
 ): Promise<{ messages: { role: string; content: string }[]; presetName: string; requestBody: Record<string, any> | null }> {
     const options = plan.requestOptions || {};
-    const forceDirectApi = !!options.forceDirectApi;
     const readPresetName = () => String(options.tableApiPreset !== undefined
         ? String(options.tableApiPreset)
         : ((settings_ACU as any).tableApiPreset || '')).trim();
@@ -278,7 +277,7 @@ async function renderPreviewRequest_ACU(
     }
     const tableFillToolOptIn = (settings_ACU as any).tableFillNativeToolEnabled === true;
     const canUseTools = (channel: ReturnType<typeof getApiConfigByPreset_ACU>) =>
-        tableFillToolOptIn && isNativeToolChannelAvailable_ACU(channel, forceDirectApi);
+        tableFillToolOptIn && isNativeToolChannelAvailable_ACU(channel);
     const initialToolChannelAvailable = canUseTools(initialChannel);
 
     let messages = await renderTableFillMessages_ACU(dynamicContent, initialToolChannelAvailable, {
@@ -308,7 +307,7 @@ async function renderPreviewRequest_ACU(
     }
     apiPresetConfig = structuredClone(apiPresetConfig);
     const effectiveApiConfig = (apiPresetConfig as any).apiConfig;
-    if (apiPresetConfig.apiMode === 'tavern' || (effectiveApiConfig.useMainApi && !forceDirectApi)) {
+    if (apiPresetConfig.apiMode === 'tavern' || effectiveApiConfig.useMainApi) {
         return { messages, presetName: effectiveTableApiPreset, requestBody: null };
     }
     const streaming = options.streaming ?? ((settings_ACU as any).streamingEnabled || false);

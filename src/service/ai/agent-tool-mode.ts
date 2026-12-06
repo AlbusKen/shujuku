@@ -22,15 +22,12 @@ export interface NativeToolChannelPreset_ACU {
  * 判定通道能否携带原生工具并取回 tool_calls。
  * Text Completion 连接与 generateRaw 回退只返回正文，必须走 json 协议。
  */
-export function isNativeToolChannelAvailable_ACU(preset: NativeToolChannelPreset_ACU, forceDirectApi = false): boolean {
+export function isNativeToolChannelAvailable_ACU(preset: NativeToolChannelPreset_ACU): boolean {
   if (preset.apiMode === 'tavern') {
     const profile = getConnectionManagerProfiles_ACU().find(item => item.id === preset.tavernProfile);
     return !!profile && isConnectionProfileChatCompletion_ACU(profile);
   }
-  if (preset.apiConfig.useMainApi) {
-    if (!forceDirectApi) return isMainApiChatCompletionAvailable_ACU();
-    return !!(preset.apiConfig.url && preset.apiConfig.model);
-  }
+  if (preset.apiConfig.useMainApi) return isMainApiChatCompletionAvailable_ACU();
   return true;
 }
 
