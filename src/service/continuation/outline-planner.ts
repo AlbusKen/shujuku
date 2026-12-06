@@ -1,5 +1,6 @@
 import { USER_PREFILL_CONTENT_ACU } from '../../shared/user-prefill.js';
 import { agentSnapshotTemplate_ACU, assembleAgentPrompt_ACU, isAgentSnapshotSlot_ACU } from '../../shared/agent-prompt-layout';
+import { isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU } from '../ai/api-call';
 import { callContinuationInternalAi_ACU, CONTINUATION_ROLE_OUTPUT_TOKEN_FLOORS_ACU, type ContinuationInternalAiCallOptions_ACU } from './internal-ai-call';
 import { normalizeContinuationInternalAiRetryLimit_ACU } from './defaults';
 import { resolveContinuationAgentApiPreset_ACU, type ContinuationApiPresetDependencies_ACU, type ContinuationResolvedApiPreset_ACU } from './api-preset';
@@ -112,7 +113,25 @@ const defaultDependencies_ACU: ContinuationOutlinePlannerDependencies_ACU = {
 
 function toPlannerError_ACU(error: unknown): ContinuationError_ACU {
   if (error instanceof ContinuationValidationError_ACU) return error.error;
-  return createContinuationError_ACU('CONTINUATION_INTERNAL_AI_REQUEST_FAILED', 'outline_call', '阶段大纲内部 AI 调用失败', true);
+  const rawMessage = error instanceof Error ? error.message.trim() : (typeof error === 'string' ? error.trim() : '');
+  const status = error && typeof error === 'object' && typeof (error as any).status === 'number'
+    ? (error as any).status
+    : undefined;
+  const errCode = error && typeof error === 'object' && typeof (error as any).code === 'string'
+    ? (error as any).code
+    : undefined;
+  const retryable = !isApiPresetUnresolvedError_ACU(error) && isRetryableAiRequestError_ACU(error);
+  const details: Record<string, unknown> = {};
+  if (status !== undefined) details.status = status;
+  if (errCode) details.causeCode = errCode;
+  if (rawMessage) details.causeMessage = rawMessage;
+  return createContinuationError_ACU(
+    'CONTINUATION_INTERNAL_AI_REQUEST_FAILED',
+    'outline_call',
+    `阶段大纲内部 AI 调用失败${rawMessage ? `：${rawMessage}` : ''}`,
+    retryable,
+    Object.keys(details).length ? details : undefined,
+  );
 }
 
 function compactValidationError_ACU(error: ContinuationError_ACU): string {
@@ -286,7 +305,8 @@ function missingFieldError_ACU(missing: readonly OutlineMissingField_ACU[]): Con
 }
 
 function isRetryableOutlineError_ACU(error: ContinuationError_ACU): boolean {
-  if (error.code === 'CONTINUATION_INTERNAL_AI_REQUEST_FAILED' || error.code === 'CONTINUATION_OUTLINE_JSON_INVALID') return true;
+  if (error.code === 'CONTINUATION_INTERNAL_AI_REQUEST_FAILED') return error.retryable;
+  if (error.code === 'CONTINUATION_OUTLINE_JSON_INVALID') return true;
   if (error.phase === 'outline_validate') return true;
   return error.code === 'CONTINUATION_REPLAN_COMPLETED_PREFIX_CHANGED'
     || error.code === 'CONTINUATION_REPLAN_REMAINING_TURNS_MISMATCH';
@@ -444,7 +464,11 @@ export class ContinuationOutlinePlanner_ACU {
         };
       } catch (error) {
         lastError = toPlannerError_ACU(error);
-        if (!isRetryableOutlineError_ACU(lastError)) throw error;
+        if (!isRetryableOutlineError_ACU(lastError)) {
+          if (error instanceof ContinuationValidationError_ACU) throw error;
+          if (error instanceof Error && (error.name === 'AbortError' || isApiPresetUnresolvedError_ACU(error))) throw error;
+          throw new ContinuationValidationError_ACU(lastError, { cause: error });
+        }
         // 传输错误（502/网络抖动）按设置延时后再打同一前缀，不伪造 assistant 消息。
         // 大纲结构校验失败把原文和错误追加到 transcript，前缀保持不变。
         if (lastError.code === 'CONTINUATION_INTERNAL_AI_REQUEST_FAILED') {
@@ -461,12 +485,18 @@ export class ContinuationOutlinePlanner_ACU {
       }
     }
 
+    const lastMessage = lastError?.message?.trim();
     throw new ContinuationValidationError_ACU(createContinuationError_ACU(
       'CONTINUATION_OUTLINE_RETRY_EXHAUSTED',
       lastError?.phase ?? 'outline_call',
-      '阶段大纲生成重试次数已耗尽',
+      `阶段大纲生成重试次数已耗尽${lastMessage ? `（最后错误：${lastMessage}）` : ''}`,
       false,
-      { attempts: retries + 1, lastErrorCode: lastError?.code ?? 'CONTINUATION_INTERNAL_AI_REQUEST_FAILED' },
+      {
+        attempts: retries + 1,
+        lastErrorCode: lastError?.code ?? 'CONTINUATION_INTERNAL_AI_REQUEST_FAILED',
+        ...(lastMessage ? { lastErrorMessage: lastMessage } : {}),
+        ...(lastError?.details ? { lastErrorDetails: lastError.details } : {}),
+      },
     ));
   }
 }

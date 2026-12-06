@@ -394,12 +394,19 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
         } catch (error: any) {
             const embeddingError = error instanceof EmbeddingBatchExecutionError_ACU ? (error as any).cause : error;
             const message = error?.message || String(error || 'embedding 失败');
-            const credential = isVectorEmbeddingError_ACU(embeddingError)
-                && (Number((embeddingError as any).httpStatus) === 401 || Number((embeddingError as any).httpStatus) === 403);
+            const terminalKinds = new Set(['credential', 'request', 'provider-contract']);
+            const isEmbeddingErr = isVectorEmbeddingError_ACU(embeddingError);
+            const credential = isEmbeddingErr
+                && (embeddingError.kind === 'credential'
+                    || Number((embeddingError as any).httpStatus) === 401
+                    || Number((embeddingError as any).httpStatus) === 403);
+            const retryability: 'retryable' | 'terminal' = (isEmbeddingErr && terminalKinds.has(embeddingError.kind)) || credential
+                ? 'terminal'
+                : 'retryable';
             return emptyResult_ACU({
                 reason: credential ? 'embedding_unauthorized' : 'embedding_failed',
                 errors: [message],
-                retryability: 'retryable',
+                retryability,
                 ...(credential ? {
                     credentialFingerprint: hashUserInput_ACU([
                         String(config.embeddingEndpoint || '').trim(),

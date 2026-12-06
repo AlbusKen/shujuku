@@ -9,7 +9,7 @@ import { loadVectorIndexRegistry_ACU, readVectorIndexJsonFile_ACU } from '../../
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { normalizeSummaryVectorIndexScope_ACU, normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
-import { callAIWithPreset_ACU } from '../ai/api-call';
+import { callAIWithPreset_ACU, isApiPresetUnresolvedError_ACU } from '../ai/api-call';
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { getVectorPipelinePlanForCurrentChat_ACU, isVectorPipelineEnabledForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from '../worldbook/injection-engine';
@@ -199,7 +199,7 @@ function parseKeywords_ACU(text: string): string[] {
         .slice(0, 24)));
 }
 
-async function generateKeywords_ACU(config: any, userInput: string): Promise<string[]> {
+async function generateKeywords_ACU(config: any, userInput: string, signal?: AbortSignal): Promise<string[]> {
     // 用户可关闭关键词 AI：query 只用输入本身，省一次 LLM 往返。缺省（老配置无字段）视为开启。
     if (config.keywordGenerationEnabled === false) return [];
     const recentContext = buildRecentContext_ACU(config.keywordContextPairCount || 1);
@@ -208,10 +208,15 @@ async function generateKeywords_ACU(config: any, userInput: string): Promise<str
     const attempts = Math.max(1, Number(config.keywordGenerationMaxAttempts) || 1);
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
         try {
-            const response = await callAIWithPreset_ACU(messages, config.keywordApiPreset || '');
+            const response = await callAIWithPreset_ACU(messages, config.keywordApiPreset || '', undefined, signal);
             const keywords = parseKeywords_ACU(response || '');
             if (keywords.length > 0) return keywords;
         } catch (error) {
+            throwIfAborted_ACU(signal);
+            if (isApiPresetUnresolvedError_ACU(error)) {
+                logError_ACU(`[交火模式纪要索引] 关键词生成预设不可用：`, error);
+                break;
+            }
             logWarn_ACU(`[交火模式纪要索引] 关键词生成失败 ${attempt}/${attempts}:`, error);
         }
     }
@@ -299,6 +304,7 @@ async function rerankCandidates_ACU(
     candidates: RankedSummaryCandidate_ACU[],
     live: LiveSummaryVectorRows_ACU | null,
     signal?: AbortSignal,
+    rerankRequired = false,
 ): Promise<SummaryRerankOutcome_ACU> {
     const endpoint = normalizeText_ACU(config.rerankEndpoint);
     const model = normalizeText_ACU(config.rerankModel);
@@ -311,6 +317,10 @@ async function rerankCandidates_ACU(
         logDebug_ACU(`[交火模式纪要索引] 候选行 ${rowCandidates.length} ≤ topK ${topK}，跳过 rerank。`);
         return { candidates: rowCandidates, status: 'skipped_within_topk', documentCount: 0 };
     }
+    const modeTag = rerankRequired ? '[向量表格]' : '[交火模式纪要索引]';
+    const impactNote = rerankRequired
+        ? '向量表格模式依赖 Rerank 重排序，本轮召回已终止并撤回纪要条目，不会回退'
+        : '本轮回退到 Embedding 排序';
     try {
         const documents = rowCandidates.map((candidate) => buildRerankDocument_ACU(candidate, live));
         const results = await createRerankScores_ACU({
@@ -328,7 +338,7 @@ async function rerankCandidates_ACU(
             if (item.index >= 0 && item.index < rowCandidates.length) byIndex.set(item.index, item.relevanceScore);
         });
         if (byIndex.size === 0) {
-            logError_ACU(`[交火模式纪要索引] Rerank 响应没有任何可用的评分（endpoint=${endpoint}, model=${model}），本轮回退到 Embedding 排序。请检查服务商返回格式是否为 results[].index / relevance_score。`);
+            logError_ACU(`${modeTag} Rerank 响应没有任何可用的评分（endpoint=${endpoint}, model=${model}），${impactNote}。请检查服务商返回格式是否为 results[].index / relevance_score。`);
             return { candidates: rowCandidates, status: 'empty_response', error: 'rerank 响应中没有可用评分', documentCount: documents.length };
         }
         return {
@@ -341,7 +351,7 @@ async function rerankCandidates_ACU(
     } catch (error) {
         throwIfAborted_ACU(signal);
         const message = error instanceof Error ? error.message : String(error);
-        logError_ACU(`[交火模式纪要索引] Rerank 调用失败（endpoint=${endpoint}, model=${model}），本轮回退到 Embedding 排序：${message}`);
+        logError_ACU(`${modeTag} Rerank 调用失败（endpoint=${endpoint}, model=${model}），${impactNote}：${message}`);
         return { candidates: rowCandidates, status: 'failed', error: message };
     }
 }
@@ -1022,11 +1032,11 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
     }
     const validation = validateSummaryVectorIndexConfig_ACU(config);
     if (!validation.valid) {
-        logWarn_ACU('[交火模式纪要索引] 配置无效，跳过发送前注入:', validation.errors.join('; '));
+        logError_ACU(`${isVectorTable ? '[向量表格]' : '[交火模式纪要索引]'} 配置无效，跳过发送前注入:`, validation.errors.join('; '));
         return { success: false, skipped: true, reason: 'invalid_config' };
     }
     if (vectorPlan?.rerankRequired && (!normalizeText_ACU(config.rerankEndpoint) || !normalizeText_ACU(config.rerankModel))) {
-        logWarn_ACU('[向量表格] rerank 服务未配置，本轮不执行向量召回。');
+        logError_ACU('[向量表格] rerank 服务未配置，本轮不执行向量召回。');
         return await finalizeRecall({
             success: false,
             reason: 'vector_rerank_not_configured',
@@ -1143,7 +1153,7 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
     let queryText = '';
     let queryVector: number[] | Float32Array = [];
     try {
-        keywords = await guarded(() => generateKeywords_ACU(config, userInput));
+        keywords = await guarded(() => generateKeywords_ACU(config, userInput, options.signal));
         queryText = [userInput, keywords.join('，')].filter(Boolean).join('\n关键词：');
         const embeddings = await createEmbeddings_ACU({
             endpoint: config.embeddingEndpoint,
@@ -1155,7 +1165,7 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
         assertActive();
         queryVector = embeddings[0]?.embedding || [];
         if (queryVector.length === 0) {
-            logWarn_ACU('[交火模式纪要索引] query embedding 返回空向量，已中止召回并恢复纪要索引概览:', userInput);
+            logError_ACU(`${isVectorTable ? '[向量表格]' : '[交火模式纪要索引]'} query embedding 返回空向量，本轮召回已终止并恢复纪要索引概览:`, userInput);
             return await finalizeRecall({
                 success: false,
                 reason: 'empty_query_embedding',
@@ -1166,7 +1176,7 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
     } catch (error: any) {
         assertActive();
         const message = error?.message || String(error || 'embedding 调用失败');
-        logWarn_ACU('[交火模式纪要索引] query embedding 失败，已中止召回并恢复纪要索引概览:', message);
+        logError_ACU(`${isVectorTable ? '[向量表格]' : '[交火模式纪要索引]'} query embedding 失败，本轮召回已终止并恢复纪要索引概览:`, message);
         return await finalizeRecall({
             success: false,
             reason: 'embedding_failed',
@@ -1233,7 +1243,14 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
     }
 
     // Rerank 只处理较早行的候选；document 取实时纪要正文，候选行不多于 topK 时跳过。
-    const rerank = await guarded(() => rerankCandidates_ACU(config, queryText, candidates, liveRows, options.signal));
+    const rerank = await guarded(() => rerankCandidates_ACU(
+        config,
+        queryText,
+        candidates,
+        liveRows,
+        options.signal,
+        vectorPlan?.rerankRequired === true,
+    ));
     if (vectorPlan?.rerankRequired && rerank.status !== 'applied' && rerank.status !== 'skipped_within_topk') {
         return await finalizeRecall({
             success: false,

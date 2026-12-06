@@ -66,6 +66,8 @@ export interface SummaryVectorMirrorRebuildResult_ACU {
     skippedRowCount: number;
     chunkCount: number;
     reason?: string;
+    retryability?: 'retryable' | 'terminal';
+    credentialFingerprint?: string;
     errors: string[];
 }
 
@@ -537,11 +539,26 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         } catch (error: any) {
             assertActive();
             const embeddingError = error instanceof EmbeddingBatchExecutionError_ACU ? (error as any).cause : error;
-            const credential = isVectorEmbeddingError_ACU(embeddingError)
-                && (Number((embeddingError as any).httpStatus) === 401 || Number((embeddingError as any).httpStatus) === 403);
+            const terminalKinds = new Set(['credential', 'request', 'provider-contract']);
+            const isEmbeddingErr = isVectorEmbeddingError_ACU(embeddingError);
+            const credential = isEmbeddingErr
+                && (embeddingError.kind === 'credential'
+                    || Number((embeddingError as any).httpStatus) === 401
+                    || Number((embeddingError as any).httpStatus) === 403);
+            const retryability: 'retryable' | 'terminal' = (isEmbeddingErr && terminalKinds.has(embeddingError.kind)) || credential
+                ? 'terminal'
+                : 'retryable';
             return emptyResult_ACU({
                 reason: credential ? 'embedding_unauthorized' : 'embedding_failed',
                 errors: [error?.message || String(error || 'embedding 失败')],
+                retryability,
+                ...(credential ? {
+                    credentialFingerprint: hashUserInput_ACU([
+                        String(config.embeddingEndpoint || '').trim(),
+                        String(config.embeddingModel || '').trim(),
+                        String(config.embeddingApiKey || '').trim(),
+                    ].join('|')),
+                } : {}),
             });
         }
     } else if (reusable.size > 0) {

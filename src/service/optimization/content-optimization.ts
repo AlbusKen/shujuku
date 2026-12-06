@@ -2,7 +2,9 @@ import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU } from '../../shared/defa
 import { currentJsonTableData_ACU, settings_ACU } from '../runtime/state-manager';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { getPersonaDescription_ACU, getCharDescription_ACU } from '../../data/gateways/host-state-gateway';
-import { callAIWithPreset_ACU } from '../ai/api-call';
+import { callAIWithPreset_ACU, isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU } from '../ai/api-call';
+import { abortWithReason_ACU } from '../../shared/abort-signal';
+import { abortableDelay } from '../../shared/abortable-delay';
 import { applyOptimizations_ACU } from '../../shared/text-optimization';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { saveOptimizationBaseToCache_ACU, loadOptimizationBaseFromCache_ACU } from '../../data/storage/optimization-cache-storage';
@@ -187,102 +189,185 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
        }
      });
      
-     // 3. 调用AI API（带自动重试）
+     // 3. 调用AI API（带自动重试与取消信号）
      const apiPreset = config.apiPreset || '';
      logDebug_ACU(`[正文优化] 使用API预设: ${apiPreset || '当前配置'}`);
-     
-     let lastError = null;
-     let responseContent = null;
-     
-     for (let attempt = 1; attempt <= maxRetries; attempt++) {
-       try {
-        logDebug_ACU(`[正文优化] 调用AI API... (尝试 ${attempt}/${maxRetries})`);
-        responseContent = await callAIWithPreset_ACU(messages, apiPreset);
-         
-         if (responseContent) {
-           // API调用成功，跳出重试循环
-           break;
+
+     const optimizationAbortController = new AbortController();
+     const outerSignal: AbortSignal | undefined = options?.signal;
+     const forwardOuterAbort = () => {
+       abortWithReason_ACU(optimizationAbortController, outerSignal?.reason ?? createOptimizationAbortError_ACU());
+     };
+     if (outerSignal?.aborted) {
+       forwardOuterAbort();
+     } else if (outerSignal) {
+       outerSignal.addEventListener('abort', forwardOuterAbort, { once: true });
+     }
+     activeOptimizationAbortControllers_ACU.add(optimizationAbortController);
+
+     let lastError: any = null;
+     let responseContent: string | null = null;
+     let attemptsUsed = 0;
+
+     try {
+       for (let attempt = 1; attempt <= maxRetries; attempt++) {
+         ensureOptimizationNotCancelled_ACU();
+         if (optimizationAbortController.signal.aborted) {
+           throw createOptimizationAbortError_ACU();
          }
-         
-         // 空响应视为失败
-         lastError = new Error('AI API 返回空响应');
-         logDebug_ACU(`[正文优化] API返回空响应，尝试 ${attempt}/${maxRetries}`);
-       } catch (error) {
-         lastError = error;
-         logError_ACU(`[正文优化] API调用失败 (尝试 ${attempt}/${maxRetries}):`, error);
-         
-         if (attempt < maxRetries) {
+         attemptsUsed = attempt;
+         try {
+           logDebug_ACU(`[正文优化] 调用AI API... (尝试 ${attempt}/${maxRetries})`);
+           responseContent = await callAIWithPreset_ACU(messages, apiPreset, undefined, optimizationAbortController.signal);
+           ensureOptimizationNotCancelled_ACU();
+
+           if (responseContent) {
+             // API调用成功，跳出重试循环
+             break;
+           }
+
+           // 空响应视为可重试失败
+           lastError = new Error('AI API 返回空响应');
+           logDebug_ACU(`[正文优化] API返回空响应，尝试 ${attempt}/${maxRetries}`);
+           if (attempt < maxRetries) {
+             const delayMs = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
+             logDebug_ACU(`[正文优化] 等待 ${delayMs}ms 后重试...`);
+             await abortableDelay(delayMs, optimizationAbortController.signal);
+           }
+         } catch (error: any) {
+           lastError = error;
+           if (contentOptimizationAbortRequested_ACU || optimizationAbortController.signal.aborted || error?.name === 'AbortError') {
+             const abortError = error?.name === 'AbortError' ? error : createOptimizationAbortError_ACU();
+             return {
+               success: false,
+               cancelled: true,
+               error: abortError.message,
+               lastError: abortError,
+             };
+           }
+           const retryable = !isApiPresetUnresolvedError_ACU(error) && isRetryableAiRequestError_ACU(error);
+           logError_ACU(`[正文优化] API调用失败 (尝试 ${attempt}/${maxRetries}${retryable ? '' : '，不可重试'}):`, error);
+
+           if (!retryable || attempt >= maxRetries) {
+             break;
+           }
+
            // 等待一段时间后重试（指数退避：1秒、2秒、4秒...）
            const delayMs = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
            logDebug_ACU(`[正文优化] 等待 ${delayMs}ms 后重试...`);
-           await new Promise(resolve => setTimeout(resolve, delayMs));
+           await abortableDelay(delayMs, optimizationAbortController.signal);
          }
        }
-     }
-     
-     // 检查是否所有重试都失败
-     if (!responseContent) {
-       logError_ACU(`[正文优化] 所有重试均失败 (${maxRetries}次)`);
-       return {
-         success: false,
-         error: lastError ? lastError.message : 'API调用失败，已达到最大重试次数',
-         retryExhausted: true
-       };
-     }
-     
-     let parseRetryResponseContent = responseContent;
-     let parseLastError = null;
-     
-     for (let parseAttempt = 1; parseAttempt <= maxRetries; parseAttempt++) {
-       try {
-         // 4. 解析优化结果
-         const parsed = parseOptimizationResponse_ACU(parseRetryResponseContent, maxLength);
-         
-         if (!parsed.success) {
-           throw new Error(parsed.error || '解析失败');
-         }
-         
-         // 5. 应用优化到正文
-         const optimizedContent = applyOptimizations_ACU(content, parsed.optimizations);
-         
-         logDebug_ACU(`[正文优化] 循环 ${currentLoop}/${totalLoops} 完成，共 ${parsed.optimizations.length} 个优化项`);
-         
+
+       // 检查是否所有重试都失败
+       if (!responseContent) {
+         logError_ACU(`[正文优化] API调用最终失败（已尝试 ${attemptsUsed}/${maxRetries} 次）:`, lastError || '未返回有效响应');
          return {
-           success: true,
-           optimizations: parsed.optimizations,
-           summary: parsed.summary,
-           optimizedContent: optimizedContent
+           success: false,
+           error: lastError ? lastError.message : 'API调用失败，已达到最大重试次数',
+           lastError,
+           retryExhausted: true,
          };
-         
-       } catch (error) {
-         parseLastError = error;
-         logError_ACU(`[正文优化] 解析/应用失败 (尝试 ${parseAttempt}/${maxRetries}):`, error);
-         
-         if (parseAttempt >= maxRetries) {
-           break;
+       }
+
+       let parseRetryResponseContent = responseContent;
+       let parseLastError: any = null;
+
+       for (let parseAttempt = 1; parseAttempt <= maxRetries; parseAttempt++) {
+         ensureOptimizationNotCancelled_ACU();
+         if (optimizationAbortController.signal.aborted) {
+           throw createOptimizationAbortError_ACU();
          }
-         
-         const delayMs = Math.min(1000 * Math.pow(2, parseAttempt - 1), 10000);
-         logDebug_ACU(`[正文优化] 等待 ${delayMs}ms 后重新请求优化结果...`);
-         await new Promise(resolve => setTimeout(resolve, delayMs));
-         
+
+         // 4. 解析优化结果（独立 try/catch，避免与正文应用混为一谈）
+         let parsed: any;
          try {
-           logDebug_ACU(`[正文优化] 重新调用AI API以获取更干净的优化结果... (尝试 ${parseAttempt + 1}/${maxRetries})`);
-           parseRetryResponseContent = await callAIWithPreset_ACU(messages, apiPreset);
-           if (!parseRetryResponseContent) {
-             throw new Error('重试请求未返回有效内容');
+           parsed = parseOptimizationResponse_ACU(parseRetryResponseContent, maxLength);
+           if (!parsed.success) {
+             throw new Error(parsed.error || '解析失败');
            }
-         } catch (retryError) {
-           parseLastError = retryError;
-           logError_ACU(`[正文优化] 解析失败后的重新请求失败 (尝试 ${parseAttempt + 1}/${maxRetries}):`, retryError);
-           if (parseAttempt >= maxRetries - 1) {
+         } catch (parseError: any) {
+           parseLastError = parseError;
+           logError_ACU(`[正文优化] 解析响应失败 (尝试 ${parseAttempt}/${maxRetries}):`, parseError);
+
+           if (parseAttempt >= maxRetries) {
              break;
            }
+
+           const delayMs = Math.min(1000 * Math.pow(2, parseAttempt - 1), 10000);
+           logDebug_ACU(`[正文优化] 等待 ${delayMs}ms 后重新请求优化结果...`);
+           await abortableDelay(delayMs, optimizationAbortController.signal);
+           ensureOptimizationNotCancelled_ACU();
+
+           try {
+             logDebug_ACU(`[正文优化] 重新调用AI API以获取更干净的优化结果... (尝试 ${parseAttempt + 1}/${maxRetries})`);
+             parseRetryResponseContent = await callAIWithPreset_ACU(messages, apiPreset, undefined, optimizationAbortController.signal) as string;
+             ensureOptimizationNotCancelled_ACU();
+             if (!parseRetryResponseContent) {
+               throw new Error('重试请求未返回有效内容');
+             }
+           } catch (retryError: any) {
+             parseLastError = retryError;
+             if (contentOptimizationAbortRequested_ACU || optimizationAbortController.signal.aborted || retryError?.name === 'AbortError') {
+               const abortError = retryError?.name === 'AbortError' ? retryError : createOptimizationAbortError_ACU();
+               return {
+                 success: false,
+                 cancelled: true,
+                 error: abortError.message,
+                 lastError: abortError,
+               };
+             }
+             logError_ACU(`[正文优化] 重新调用 AI API 失败 (尝试 ${parseAttempt + 1}/${maxRetries}):`, retryError);
+             if (isApiPresetUnresolvedError_ACU(retryError) || !isRetryableAiRequestError_ACU(retryError) || parseAttempt >= maxRetries - 1) {
+               break;
+             }
+           }
+           continue;
+         }
+
+         // 5. 应用优化到正文（独立 try/catch，不误报为解析失败）
+         try {
+           const optimizedContent = applyOptimizations_ACU(content, parsed.optimizations);
+
+           logDebug_ACU(`[正文优化] 循环 ${currentLoop}/${totalLoops} 完成，共 ${parsed.optimizations.length} 个优化项`);
+
+           return {
+             success: true,
+             optimizations: parsed.optimizations,
+             summary: parsed.summary,
+             optimizedContent: optimizedContent,
+           };
+         } catch (applyError: any) {
+           parseLastError = applyError;
+           logError_ACU('[正文优化] 应用优化项到正文失败:', applyError);
+           return {
+             success: false,
+             error: applyError?.message || '应用优化项到正文失败',
+             lastError: applyError,
+           };
          }
        }
+
+       return {
+         success: false,
+         error: parseLastError?.message || '解析失败',
+         lastError: parseLastError,
+       };
+     } catch (error: any) {
+       if (contentOptimizationAbortRequested_ACU || optimizationAbortController.signal.aborted || error?.name === 'AbortError') {
+         const abortError = error?.name === 'AbortError' ? error : createOptimizationAbortError_ACU();
+         return {
+           success: false,
+           cancelled: true,
+           error: abortError.message,
+           lastError: abortError,
+         };
+       }
+       throw error;
+     } finally {
+       activeOptimizationAbortControllers_ACU.delete(optimizationAbortController);
+       outerSignal?.removeEventListener('abort', forwardOuterAbort);
      }
-     
-     return { success: false, error: parseLastError?.message || '解析失败' };
    }
   
   /**
@@ -592,7 +677,7 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
         logDebug_ACU('[正文优化] JSON标准解析失败，已使用容错提取恢复优化结果');
         return salvaged;
       }
-      logError_ACU('[正文优化] JSON解析失败:', error);
+      logDebug_ACU('[正文优化] JSON标准解析及容错提取均失败:', error);
       return { success: false, error: 'JSON解析失败: ' + error.message };
     }
   }
@@ -601,6 +686,13 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
   export let contentOptimizationAbortRequested_ACU = false;
   export let optimizationProgressToast_ACU: any = null;
   let lastOptimizedMessageMeta_ACU: any = null;
+  const activeOptimizationAbortControllers_ACU = new Set<AbortController>();
+
+  function createOptimizationAbortError_ACU(message = '正文优化已中止（用户终止）'): Error {
+    const err = new Error(message);
+    err.name = 'AbortError';
+    return err;
+  }
 
   export function setLastOptimizationBase_ACU(payload: any = {}) {
     const cache = {
@@ -637,6 +729,10 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
    */
   export function cancelContentOptimization_ACU(reason = '正文优化已由用户终止。'): { cancelled: boolean; reason: string } {
     contentOptimizationAbortRequested_ACU = true;
+    const abortError = createOptimizationAbortError_ACU(reason);
+    for (const controller of activeOptimizationAbortControllers_ACU) {
+      abortWithReason_ACU(controller, abortError);
+    }
     return { cancelled: true, reason };
   }
 
@@ -645,7 +741,7 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
    */
   export function ensureOptimizationNotCancelled_ACU() {
     if (contentOptimizationAbortRequested_ACU) {
-      throw new Error('用户终止正文优化');
+      throw createOptimizationAbortError_ACU();
     }
   }
 

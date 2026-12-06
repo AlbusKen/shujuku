@@ -498,3 +498,49 @@ describe('world simulation terminal run write proof', () => {
       commitCandidate: { baseLedgerRevision: 0, acceptedCandidates: [] } });
   });
 });
+
+describe('Wave 1-A 格林推演错误分流（消除 REVISION_CONFLICT 黑洞）', () => {
+  beforeEach(() => resetWorldSimulationOrchestratorStateForTests_ACU());
+
+  it.each([
+    {
+      label: 'HTTP 401 错误映射到 WORLD_SIMULATION_INTERNAL_AI_FAILED',
+      thrown: Object.assign(new Error('API 请求失败: 401 — invalid key'), { name: 'AgentApiHttpError_ACU', status: 401 }),
+      expectedCode: 'WORLD_SIMULATION_INTERNAL_AI_FAILED',
+    },
+    {
+      label: 'TimeoutError 映射到 WORLD_SIMULATION_INTERNAL_AI_FAILED',
+      thrown: Object.assign(new Error('API 请求超时（30 秒）'), { name: 'TimeoutError' }),
+      expectedCode: 'WORLD_SIMULATION_INTERNAL_AI_FAILED',
+    },
+    {
+      label: 'AbortError 映射到 WORLD_SIMULATION_REQUEST_ABORTED',
+      thrown: Object.assign(new Error('请求已取消'), { name: 'AbortError' }),
+      expectedCode: 'WORLD_SIMULATION_REQUEST_ABORTED',
+    },
+    {
+      label: 'ApiPresetUnresolvedError 映射到 WORLD_SIMULATION_API_PRESET_MISSING',
+      thrown: Object.assign(new Error('API 预设「推演」不存在'), { name: 'ApiPresetUnresolvedError_ACU', code: 'API_PRESET_UNRESOLVED' }),
+      expectedCode: 'WORLD_SIMULATION_API_PRESET_MISSING',
+    },
+    {
+      label: '普通运行时错误映射到 WORLD_SIMULATION_RUNTIME_ERROR',
+      thrown: new TypeError('Cannot read properties of undefined'),
+      expectedCode: 'WORLD_SIMULATION_RUNTIME_ERROR',
+    },
+    {
+      label: '仅真实 stale 冲突映射到 WORLD_SIMULATION_REVISION_CONFLICT',
+      thrown: new Error('WORLD_SIMULATION_LEDGER_STALE'),
+      expectedCode: 'WORLD_SIMULATION_REVISION_CONFLICT',
+    },
+  ])('$label', async ({ thrown, expectedCode }) => {
+    const f = fixture({
+      prepare: async () => ({
+        revision: revision(),
+        execute: async () => { throw thrown; },
+      }),
+    });
+    const res = await f.orchestrator.start({ triggerKind: 'assistant_completed', anchor: anchor(), instruction: '推进' });
+    expect(res).toMatchObject({ status: 'failed', error: { code: expectedCode } });
+  });
+});

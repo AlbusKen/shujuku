@@ -777,7 +777,7 @@ export class ContinuationAgentTurnPlanner_ACU {
       const escalatedBatches = new Set<string>();
       while (iteration <= budget.maxIterations || postReviewDecisionAvailable || maintenanceConvergenceAvailable) {
         if (request.signal?.aborted) {
-          throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'agent_loop', '本轮规划已被用户中断', false));
+          throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'agent_loop', '本轮规划已被用户中止', false));
         }
         totalCalls += 1;
         if (totalCalls > totalCallLimit) {

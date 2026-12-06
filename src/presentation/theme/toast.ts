@@ -31,6 +31,11 @@ export function showToastr_ACU(type: string, message: string, titleOrOptions: an
   }
   if (title === ACU_TOAST_TITLE_ACU) title = '';
   const actions: NoticeAction_ACU[] = Array.isArray(options.acuActions) ? options.acuActions : [];
-  notify_ACU(normalizeNoticeKind_ACU(type), message, { title, actions });
+  const code = typeof options.code === 'string' && options.code.trim() ? options.code.trim() : undefined;
+  notify_ACU(normalizeNoticeKind_ACU(type), message, {
+    title,
+    actions,
+    ...(code ? { code } : {}),
+  });
   return null;
 }

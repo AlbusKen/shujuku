@@ -956,3 +956,34 @@ describe('零层初始化与源历史校验', () => {
     expect(readCurrentZeroLayerTableDataSync_ACU()).toEqual({ active: false });
   });
 });
+
+describe('Wave 1-A 续写错误码单源化与保存错误透出', () => {
+  it('CONTINUATION_ERROR_CODES_ACU 含全部 53 个错误码（含 CONTINUATION_REPLAN_REMAINING_TURNS_MISMATCH）且全部通过持久化校验', async () => {
+    const { CONTINUATION_ERROR_CODES_ACU, createContinuationError_ACU } = await import('../../../src/service/continuation/model');
+    const { validateContinuationEnvelope_ACU } = await import('../../../src/service/continuation/continuation-store');
+    expect(CONTINUATION_ERROR_CODES_ACU).toHaveLength(53);
+    expect(CONTINUATION_ERROR_CODES_ACU).toContain('CONTINUATION_REPLAN_REMAINING_TURNS_MISMATCH');
+
+    for (const code of CONTINUATION_ERROR_CODES_ACU) {
+      const candidate = buildRunningEnvelope_ACU();
+      candidate.activeTask!.status = 'paused';
+      candidate.activeTask!.lastError = createContinuationError_ACU(code, 'replan', `err:${code}`, false);
+      expect(() => validateContinuationEnvelope_ACU(candidate, 'persist')).not.toThrow();
+    }
+  });
+
+  it('saveChat 失败时 error.message 保留底层存储错误摘要', async () => {
+    const chat: any[] = [{ is_user: false, mes: 'hello' }];
+    const saveChat = vi.fn().mockRejectedValueOnce(new Error('QuotaExceededError: storage full'));
+    _set_SillyTavern_API_ACU({ chat, chatId: 'chat-a', getCurrentChatId: () => 'chat-a', saveChat } as any);
+    const store = new FirstFloorContinuationStore_ACU();
+    let caught: any;
+    try {
+      await store.updatePersistedAtomically(() => buildEnvelope_ACU());
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught?.error?.code).toBe('CONTINUATION_PERSIST_FAILED');
+    expect(caught?.error?.message).toContain('QuotaExceededError: storage full');
+  });
+});

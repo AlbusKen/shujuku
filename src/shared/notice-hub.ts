@@ -10,7 +10,7 @@
  *
  * 订阅者异常被就地吞掉：提示通道绝不允许反过来破坏调用方业务流程。
  */
-import { logDebug_ACU } from './utils';
+import { logDebug_ACU, logError_ACU } from './utils';
 
 export type NoticeKind_ACU = 'info' | 'success' | 'warning' | 'error';
 
@@ -25,6 +25,8 @@ export interface Notice_ACU {
   kind: NoticeKind_ACU;
   title: string;
   text: string;
+  /** 仅当 text 因超长被截断时保留未截断原文，供错误诊断提示引擎匹配。 */
+  rawText?: string;
   createdAt: number;
   actions: NoticeAction_ACU[];
   /** 业务错误码（如 CONTINUATION_PERSIST_FAILED）；调用方提供时才有该字段。 */
@@ -43,6 +45,9 @@ export interface NoticeTask_ACU {
   busy: boolean;
   dismissible: boolean;
   action: NoticeAction_ACU | null;
+  actions?: NoticeAction_ACU[];
+  /** 业务错误码（如 CONTINUATION_PERSIST_FAILED）；调用方提供时才有该字段。 */
+  code?: string;
 }
 
 export interface NoticeTaskOptions_ACU {
@@ -51,6 +56,8 @@ export interface NoticeTaskOptions_ACU {
   busy?: boolean;
   dismissible?: boolean;
   action?: NoticeAction_ACU | null;
+  actions?: NoticeAction_ACU[];
+  code?: string;
 }
 
 export interface NoticeTaskPatch_ACU {
@@ -59,12 +66,16 @@ export interface NoticeTaskPatch_ACU {
   dismissible?: boolean;
   /** undefined 保持原样；null 移除操作按钮。 */
   action?: NoticeAction_ACU | null;
+  actions?: NoticeAction_ACU[];
+  code?: string;
 }
 
 export interface NoticeTaskOutcome_ACU {
   kind: NoticeKind_ACU;
   text: string;
   title?: string;
+  code?: string;
+  actions?: NoticeAction_ACU[];
 }
 
 export interface NoticeTaskHandle_ACU {
@@ -130,23 +141,35 @@ function decodeEntities_ACU(text: string): string {
     .replace(/&amp;/gi, '&');
 }
 
-/**
- * 把旧通知里的 HTML 片段压成纯文本：丢掉内嵌按钮（改由结构化 action 表达），
- * 换行类标签转成换行，其余标签剥掉。
- */
-export function toNoticePlainText_ACU(raw: unknown): string {
+const COMMON_HTML_TAG_RE_ACU = /<\/?(?:div|span|p|br|b|i|strong|em|code|pre|a|ul|ol|li|small|hr|h[1-6]|table|tr|td|th|font|style|script|button)\b[^>]*>/gi;
+
+function normalizeNoticePlainText_ACU(raw: unknown): { text: string; rawText?: string } {
   const text = String(raw ?? '')
     .replace(/<button\b[\s\S]*?<\/button>/gi, ' ')
     .replace(/<(style|script)\b[\s\S]*?<\/\1>/gi, ' ')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(div|p|li)>/gi, '\n')
-    .replace(/<[^>]*>/g, '');
+    .replace(COMMON_HTML_TAG_RE_ACU, '');
   const normalized = decodeEntities_ACU(text)
     .split('\n')
     .map(line => line.replace(/\s+/g, ' ').trim())
     .filter(Boolean)
     .join('\n');
-  return normalized.length > MAX_TEXT_LENGTH_ACU ? `${normalized.slice(0, MAX_TEXT_LENGTH_ACU)}…` : normalized;
+  if (normalized.length > MAX_TEXT_LENGTH_ACU) {
+    return {
+      text: `${normalized.slice(0, MAX_TEXT_LENGTH_ACU)}…`,
+      rawText: normalized,
+    };
+  }
+  return { text: normalized };
+}
+
+/**
+ * 把旧通知里的 HTML 片段压成纯文本：丢掉内嵌按钮（改由结构化 action 表达），
+ * 换行类标签转成换行，仅剥离常见 HTML 标签，保留 `<tableEdit>` / `<与此同时>` / `<空>` 等领域标签。
+ */
+export function toNoticePlainText_ACU(raw: unknown): string {
+  return normalizeNoticePlainText_ACU(raw).text;
 }
 
 function makeId_ACU(prefix: string): string {
@@ -177,15 +200,21 @@ export function notifyNoticeSettingsChanged_ACU(): void {
  * @returns 消息 id；空文本、静默或去重命中时返回 null
  */
 export function notify_ACU(kind: NoticeKind_ACU, rawText: unknown, options: NotifyOptions_ACU = {}): string | null {
-  const text = toNoticePlainText_ACU(rawText);
+  const { text, rawText: fullRawText } = normalizeNoticePlainText_ACU(rawText);
   if (!text) return null;
   const title = toNoticePlainText_ACU(options.title || '');
+  const code = typeof options.code === 'string' ? options.code.trim() : '';
   if (isNoticeHubSilent_ACU()) {
-    logDebug_ACU(`[静默模式] 已丢弃通知(${kind})：${title ? `${title} · ` : ''}${text}`);
+    const summary = `${title ? `${title} · ` : ''}${code ? `[${code}] ` : ''}${fullRawText ?? text}`;
+    if (kind === 'error') {
+      logError_ACU(`[静默模式] 已丢弃错误通知：${summary}`);
+    } else {
+      logDebug_ACU(`[静默模式] 已丢弃通知(${kind})：${summary}`);
+    }
     return null;
   }
   const now = Date.now();
-  const key = `${kind}|${title}|${text.slice(0, 120)}`;
+  const key = `${kind}|${code}|${title}|${fullRawText ?? text}`;
   const last = dedupe_ACU.get(key) || 0;
   if (now - last < DEDUPE_WINDOW_MS_ACU) return null;
   dedupe_ACU.set(key, now);
@@ -200,16 +229,22 @@ export function notify_ACU(kind: NoticeKind_ACU, rawText: unknown, options: Noti
     kind,
     title,
     text,
+    ...(fullRawText !== undefined ? { rawText: fullRawText } : {}),
     createdAt: now,
     actions: Array.isArray(options.actions) ? options.actions.filter(action => action && action.label) : [],
   };
-  const code = typeof options.code === 'string' ? options.code.trim() : '';
   if (code) notice.code = code;
   notices_ACU = [...notices_ACU, notice];
   if (notices_ACU.length > NOTICE_QUEUE_LIMIT_ACU) {
     const dropped = notices_ACU.slice(0, notices_ACU.length - NOTICE_QUEUE_LIMIT_ACU);
     notices_ACU = notices_ACU.slice(-NOTICE_QUEUE_LIMIT_ACU);
-    for (const item of dropped) logDebug_ACU(`[通知] 待播队列已满，丢弃最旧通知：${item.text}`);
+    for (const item of dropped) {
+      if (item.kind === 'error') {
+        logError_ACU(`[通知] 待播队列已满，丢弃最旧错误通知：${item.title ? `${item.title} · ` : ''}${item.code ? `[${item.code}] ` : ''}${item.rawText ?? item.text}`);
+      } else {
+        logDebug_ACU(`[通知] 待播队列已满，丢弃最旧通知：${item.text}`);
+      }
+    }
   }
   emit_ACU();
   return notice.id;
@@ -256,6 +291,10 @@ function removeTask_ACU(id: string): boolean {
 export function beginNoticeTask_ACU(feature: string, options: NoticeTaskOptions_ACU = {}): NoticeTaskHandle_ACU {
   const id = makeId_ACU('task');
   let ended = false;
+  const initialCode = typeof options.code === 'string' ? options.code.trim() : '';
+  const initialActions = Array.isArray(options.actions)
+    ? options.actions.filter(action => action && action.label)
+    : undefined;
   tasks_ACU = [...tasks_ACU, {
     id,
     feature: String(feature || '任务'),
@@ -265,6 +304,8 @@ export function beginNoticeTask_ACU(feature: string, options: NoticeTaskOptions_
     busy: options.busy !== false,
     dismissible: options.dismissible === true,
     action: options.action || null,
+    ...(initialActions ? { actions: initialActions } : {}),
+    ...(initialCode ? { code: initialCode } : {}),
   }];
   emit_ACU();
 
@@ -280,6 +321,15 @@ export function beginNoticeTask_ACU(feature: string, options: NoticeTaskOptions_
       if (typeof patch.busy === 'boolean') next.busy = patch.busy;
       if (typeof patch.dismissible === 'boolean') next.dismissible = patch.dismissible;
       if (patch.action !== undefined) next.action = patch.action;
+      if (patch.actions !== undefined) {
+        next.actions = Array.isArray(patch.actions)
+          ? patch.actions.filter(action => action && action.label)
+          : [];
+      }
+      if (patch.code !== undefined) {
+        const trimmed = typeof patch.code === 'string' ? patch.code.trim() : '';
+        next.code = trimmed || undefined;
+      }
       patchTask_ACU(id, next);
     },
     setAction(action: NoticeAction_ACU | null) {
@@ -290,7 +340,16 @@ export function beginNoticeTask_ACU(feature: string, options: NoticeTaskOptions_
       if (ended) return;
       ended = true;
       removeTask_ACU(id);
-      if (outcome?.text) notify_ACU(outcome.kind, outcome.text, { title: outcome.title });
+      if (outcome?.text) {
+        const notifyOptions: NotifyOptions_ACU = { title: outcome.title };
+        if (typeof outcome.code === 'string' && outcome.code.trim()) {
+          notifyOptions.code = outcome.code.trim();
+        }
+        if (Array.isArray(outcome.actions) && outcome.actions.length > 0) {
+          notifyOptions.actions = outcome.actions;
+        }
+        notify_ACU(outcome.kind, outcome.text, notifyOptions);
+      }
     },
   };
 }

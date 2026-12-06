@@ -23,7 +23,7 @@ import { adaptTableFillPromptSegmentsToToolMode_ACU, buildTableFillNativeTools_A
 import { isNativeToolChannelAvailable_ACU } from '../agent-tool-mode';
 import { logAutoFillStage_ACU, logAutoFillSkip_ACU } from '../../../shared/trigger-diagnostics';
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
-import { runWithAbortSignal_ACU, throwIfAborted_ACU } from '../../../shared/abort-signal';
+import { getAbortReason_ACU, runWithAbortSignal_ACU, throwIfAborted_ACU } from '../../../shared/abort-signal';
 
 
 /**
@@ -378,8 +378,15 @@ export class RetryableAiResponseError_ACU extends Error {
 
             rawResult = await responsePromise;
 
-        } catch (error) {
-            logError_ACU(`ACU: 调用酒馆连接预设时出错:`, error);
+        } catch (error: any) {
+            const isTimeoutOrAbort = Boolean(
+                abortSignal?.aborted
+                || error?.name === 'TimeoutError'
+                || error?.name === 'AbortError',
+            );
+            if (!isTimeoutOrAbort) {
+                logError_ACU(`ACU: 调用酒馆连接预设时出错:`, error);
+            }
             try {
                 if (originalProfile && !skipProfileSwitch) {
                     const currentProfileAfterCall = await triggerSlashBypassTakeover_ACU('/profile');
@@ -392,7 +399,25 @@ export class RetryableAiResponseError_ACU extends Error {
             } catch (restoreError) {
                 logError_ACU(`ACU: 恢复原预设时出错:`, restoreError);
             }
-            throw new Error(`API请求失败 (酒馆预设): ${error.message}`);
+            if (abortSignal?.aborted) {
+                throw getAbortReason_ACU(abortSignal);
+            }
+            if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+                throw error;
+            }
+            const wrapped = new Error(`API请求失败 (酒馆预设): ${error?.message || String(error)}`) as Error & {
+                cause?: unknown;
+                status?: number;
+                httpStatus?: number;
+                code?: string;
+                providerBody?: string;
+            };
+            wrapped.cause = error;
+            if (typeof error?.status === 'number') wrapped.status = error.status;
+            if (typeof error?.httpStatus === 'number') wrapped.httpStatus = error.httpStatus;
+            if (typeof error?.code === 'string') wrapped.code = error.code;
+            if (typeof error?.providerBody === 'string') wrapped.providerBody = error.providerBody;
+            throw wrapped;
         } finally {
             if (rawResult !== undefined) {
                 try {
@@ -425,7 +450,20 @@ export class RetryableAiResponseError_ACU extends Error {
         } else if (rawResult && typeof rawResult.content === 'string') {
             return rawResult.content.trim();
         } else {
-            const errorMsg = rawResult?.error || JSON.stringify(rawResult);
+            const rawErr = rawResult?.error;
+            let errorMsg = '';
+            if (typeof rawErr === 'string') {
+                errorMsg = rawErr;
+            } else if (rawErr && typeof rawErr === 'object') {
+                const meta: string[] = [];
+                const errType = rawErr.type ?? rawErr.status;
+                if (typeof errType === 'string' || typeof errType === 'number') meta.push(`type=${errType}`);
+                if (typeof rawErr.code === 'string' || typeof rawErr.code === 'number') meta.push(`code=${rawErr.code}`);
+                const msg = typeof rawErr.message === 'string' ? rawErr.message.trim() : '';
+                errorMsg = `${meta.length ? `[${meta.join(', ')}] ` : ''}${msg}`.trim() || JSON.stringify(rawErr);
+            } else {
+                errorMsg = JSON.stringify(rawResult);
+            }
             throw new Error(`酒馆预设API调用返回无效响应: ${errorMsg}`);
         }
 

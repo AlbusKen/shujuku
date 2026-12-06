@@ -4,9 +4,13 @@ const { mockCallAIWithResolvedPreset_ACU } = vi.hoisted(() => ({
   mockCallAIWithResolvedPreset_ACU: vi.fn(async () => 'ok'),
 }));
 
-vi.mock('../../../src/service/ai/api-call', () => ({
-  callAIWithResolvedPreset_ACU: mockCallAIWithResolvedPreset_ACU,
-}));
+vi.mock('../../../src/service/ai/api-call', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/ai/api-call')>();
+  return {
+    ...actual,
+    callAIWithResolvedPreset_ACU: mockCallAIWithResolvedPreset_ACU,
+  };
+});
 
 import { callContinuationInternalAi_ACU, formatAgentUsageLabel_ACU } from '../../../src/service/continuation/internal-ai-call';
 import type { ContinuationResolvedApiPreset_ACU } from '../../../src/service/continuation/api-preset';

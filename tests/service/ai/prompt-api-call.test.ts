@@ -1108,3 +1108,59 @@ describe('callCustomOpenAI_ACU — 悬挂预设 fail-closed', () => {
     await expect(callCustomOpenAI_ACU({})).resolves.toBe('兼容回复');
   });
 });
+
+describe('Wave 1-A callCustomOpenAI_ACU — tavern 超时分类与错误对象序列化', () => {
+  it('酒馆连接预设触发 TimeoutError 时不提前 logError 原始 AbortError 且保留 TimeoutError 分类', async () => {
+    const { logError_ACU } = await import('../../../src/shared/utils');
+    vi.mocked(logError_ACU).mockClear();
+    mockGetApiConfigByPreset.mockReturnValue({
+      apiMode: 'tavern',
+      apiConfig: { sendViaTavern: true, max_tokens: 4096, requestTimeoutSeconds: 1 },
+      tavernProfile: 'profile-timeout',
+      resolved: true,
+    });
+    mockGetConnectionManagerProfiles.mockReturnValue([
+      { id: 'profile-timeout', name: '预设超时', api: 'openai', preset: 'p1' },
+    ]);
+    mockTriggerSlash.mockResolvedValue('原始预设');
+    mockSendConnectionManagerRequest.mockRejectedValueOnce(
+      Object.assign(new Error('The operation was aborted.'), { name: 'TimeoutError' }),
+    );
+
+    let caught: any;
+    try {
+      await callCustomOpenAI_ACU({});
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught?.name).toBe('TimeoutError');
+    const loggedMsgs = vi.mocked(logError_ACU).mock.calls.map(c => String(c[0]));
+    expect(loggedMsgs.some(m => m.includes('调用酒馆连接预设时出错'))).toBe(false);
+  });
+
+  it('酒馆连接预设返回 rawResult.error 对象时不拼出 [object Object]', async () => {
+    mockGetApiConfigByPreset.mockReturnValue({
+      apiMode: 'tavern',
+      apiConfig: { sendViaTavern: true, max_tokens: 4096 },
+      tavernProfile: 'profile-err-obj',
+      resolved: true,
+    });
+    mockGetConnectionManagerProfiles.mockReturnValue([
+      { id: 'profile-err-obj', name: '预设错误对象', api: 'openai', preset: 'p1' },
+    ]);
+    mockTriggerSlash.mockResolvedValue('原始预设');
+    mockSendConnectionManagerRequest.mockResolvedValueOnce({
+      ok: false,
+      error: { type: 'rate_limit_error', code: '429', message: 'too many requests' },
+    });
+
+    let caught: any;
+    try {
+      await callCustomOpenAI_ACU({});
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught?.message).not.toContain('[object Object]');
+    expect(caught?.message).toContain('too many requests');
+  });
+});

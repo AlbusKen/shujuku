@@ -1338,7 +1338,29 @@ export class ContinuationOrchestrator_ACU {
     if (error instanceof ContinuationValidationError_ACU && error.error.code === 'CONTINUATION_INTERNAL_REQUEST_STALE') {
       return;
     }
-    const lastError = error instanceof ContinuationValidationError_ACU ? error.error : createContinuationError_ACU('CONTINUATION_INTERNAL_AI_REQUEST_FAILED', phase, fallbackMessage, false);
+    const rawMsg = error instanceof Error ? error.message.trim() : (typeof error === 'string' ? error.trim() : '');
+    const status = error && typeof error === 'object' && typeof (error as any).status === 'number'
+      ? (error as any).status
+      : undefined;
+    const causeCode = error && typeof error === 'object' && typeof (error as any).code === 'string'
+      ? (error as any).code
+      : undefined;
+    const composedMessage = rawMsg && !fallbackMessage.includes(rawMsg)
+      ? `${fallbackMessage}：${rawMsg}`
+      : (rawMsg || fallbackMessage);
+    const details: Record<string, unknown> = {};
+    if (status !== undefined) details.status = status;
+    if (causeCode) details.causeCode = causeCode;
+    if (rawMsg) details.causeMessage = rawMsg;
+    const lastError = error instanceof ContinuationValidationError_ACU
+      ? error.error
+      : createContinuationError_ACU(
+          'CONTINUATION_INTERNAL_AI_REQUEST_FAILED',
+          phase,
+          composedMessage,
+          false,
+          Object.keys(details).length ? details : undefined,
+        );
     try {
       await this.dependencies.store.updatePersistedAtomically(current => {
         const envelope = this.requireEnvelope_ACU(current);

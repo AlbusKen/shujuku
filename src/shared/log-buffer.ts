@@ -23,8 +23,10 @@ export interface LogEntry {
   level: LogLevel;
   /** 模块标签（从消息中提取的 [xxx] 部分，如 "SQL"、"ORM"、"条件模板"） */
   tag: string;
-  /** 完整的日志消息（所有 args 拼接后的字符串） */
+  /** 完整的日志消息（所有 args 拼接后的字符串，已隔离原始 Error 堆栈） */
   message: string;
+  /** 可选：从 Error 参数中提取的原始堆栈（与正文隔离，避免函数名污染错误提示匹配） */
+  stack?: string;
 }
 
 export type LogSubscriber = (entry: LogEntry) => void;
@@ -99,7 +101,85 @@ export function extractTag(args: any[]): string {
   return UNCATEGORIZED_TAG;
 }
 
-function normalizeLogArg_ACU(arg: any): string {
+const ERROR_STRUCTURED_FIELDS_ACU = [
+  'code',
+  'status',
+  'httpStatus',
+  'providerCode',
+  'kind',
+  'diagnosticCode',
+  'phase',
+] as const;
+
+/**
+ * 剥离日志正文中的 JS/V8 堆栈帧（如 `at fn (file:line:col)`），
+ * 避免堆栈里的函数名污染后续错误诊断正则匹配。
+ */
+export function stripLogStackTrace_ACU(message: string): string {
+  if (typeof message !== 'string' || !message) return '';
+  const cleanedLines = message
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*at\s+\S+/.test(line) && !/^\s*@https?:\/\//.test(line));
+  return cleanedLines
+    .join('\n')
+    .replace(/\s*\|\s*([A-Za-z_$][\w$]*Error(?::[^\n|]*)?)\s*(?=$|\s*\|)/g, (full, errHeader, offset, source) => {
+      // 如果前面已经出现过相同错误头，说明这是拼接残留的 stack 首行，予以剥离
+      const prefix = source.slice(0, offset);
+      return prefix.includes(errHeader) ? '' : full;
+    })
+    .trim();
+}
+
+function collectErrorMetaParts_ACU(arg: any): string[] {
+  const metaParts: string[] = [];
+  for (const field of ERROR_STRUCTURED_FIELDS_ACU) {
+    try {
+      const value = arg?.[field];
+      if (value !== undefined && value !== null && value !== '') {
+        metaParts.push(`${field}=${typeof value === 'object' ? JSON.stringify(value) : String(value)}`);
+      }
+    } catch {
+      // 忽略异常 getter，避免日志序列化失败
+    }
+  }
+  return metaParts;
+}
+
+function collectErrorStacks_ACU(args: any[]): string | undefined {
+  const stacks: string[] = [];
+  const seen = new WeakSet<object>();
+
+  const visit = (value: any): void => {
+    if (!value || typeof value !== 'object') return;
+    if (seen.has(value)) return;
+    seen.add(value);
+
+    let maybeStack = '';
+    try {
+      maybeStack = typeof value.stack === 'string' ? value.stack.trim() : '';
+    } catch {
+      maybeStack = '';
+    }
+    if ((value instanceof Error || maybeStack) && maybeStack) {
+      stacks.push(maybeStack);
+    }
+
+    try {
+      if (value.cause !== undefined && value.cause !== null && typeof value.cause === 'object') {
+        visit(value.cause);
+      }
+    } catch {
+      // 忽略异常 cause getter
+    }
+  };
+
+  for (const arg of args) {
+    visit(arg);
+  }
+  return stacks.length > 0 ? stacks.join('\n--- caused by ---\n') : undefined;
+}
+
+function normalizeLogArg_ACU(arg: any, seen: WeakSet<object> = new WeakSet()): string {
   if (arg === null) return 'null';
   if (arg === undefined) return 'undefined';
   if (typeof arg === 'string') return arg;
@@ -107,15 +187,36 @@ function normalizeLogArg_ACU(arg: any): string {
   if (typeof arg === 'symbol') return String(arg);
   if (typeof arg === 'function') return `[Function ${arg.name || 'anonymous'}]`;
 
-  const maybeErrorName = typeof arg?.name === 'string' ? arg.name : '';
-  const maybeErrorMessage = typeof arg?.message === 'string' ? arg.message : '';
-  const maybeErrorStack = typeof arg?.stack === 'string' ? arg.stack : '';
-  if (arg instanceof Error || maybeErrorMessage || maybeErrorStack) {
+  if (typeof arg === 'object') {
+    if (seen.has(arg)) return '[Circular]';
+    seen.add(arg);
+  }
+
+  let maybeErrorName = '';
+  let maybeErrorMessage = '';
+  let maybeErrorStack = '';
+  try {
+    maybeErrorName = typeof arg?.name === 'string' ? arg.name : '';
+    maybeErrorMessage = typeof arg?.message === 'string' ? arg.message : '';
+    maybeErrorStack = typeof arg?.stack === 'string' ? arg.stack : '';
+  } catch {
+    return '[Unserializable log argument]';
+  }
+
+  // 仅当确实是 Error 实例或包含堆栈字段时走 Error 分支，避免普通对象带 .message 时剥光业务字段
+  if (arg instanceof Error || maybeErrorStack) {
     const parts: string[] = [];
     const header = `${maybeErrorName || 'Error'}${maybeErrorMessage ? `: ${maybeErrorMessage}` : ''}`;
     parts.push(header);
-    if (maybeErrorStack && maybeErrorStack !== header) parts.push(maybeErrorStack);
-    if (arg?.cause !== undefined) parts.push(`cause=${normalizeLogArg_ACU(arg.cause)}`);
+    const metaParts = collectErrorMetaParts_ACU(arg);
+    if (metaParts.length > 0) parts.push(metaParts.join(', '));
+    try {
+      if (arg?.cause !== undefined) {
+        parts.push(`cause=${normalizeLogArg_ACU(arg.cause, seen)}`);
+      }
+    } catch {
+      parts.push('cause=[Unserializable cause]');
+    }
     return parts.join(' | ');
   }
 
@@ -131,7 +232,7 @@ function normalizeLogArg_ACU(arg: any): string {
       ? arg.constructor.name
       : 'Object';
     const ownProperties = Object.getOwnPropertyNames(arg || {})
-      .map((key) => `${key}=${normalizeLogArg_ACU(arg[key])}`)
+      .map((key) => `${key}=${normalizeLogArg_ACU(arg[key], seen)}`)
       .join(', ');
     if (ownProperties) return `${constructorName}{${ownProperties}}`;
     const stringValue = String(arg);
@@ -145,7 +246,7 @@ function normalizeLogArg_ACU(arg: any): string {
  * 将日志参数序列化为可读的消息字符串
  */
 export function formatArgs(args: any[]): string {
-  return args.map(normalizeLogArg_ACU).join(' ');
+  return args.map((arg) => normalizeLogArg_ACU(arg, new WeakSet())).join(' ');
 }
 
 /**
@@ -201,20 +302,23 @@ export function pushLog(level: LogLevel, args: any[]): void {
   const tag = extractTag(args);
   _knownTags.add(tag);
 
+  const stack = collectErrorStacks_ACU(args);
   const entry: LogEntry = {
     id: _nextId++,
     timestamp: Date.now(),
     level,
     tag,
     message: formatArgs(args),
+    ...(stack ? { stack } : {}),
   };
 
   // 超过条数或正文预算时淘汰完整旧条目，不截断请求/回复。
   _buffer.push(entry);
-  _bufferCharacters += entry.message.length;
+  _bufferCharacters += entry.message.length + (entry.stack?.length || 0);
   while (_buffer.length > 1 &&
     (_buffer.length > MAX_BUFFER_SIZE || _bufferCharacters > MAX_BUFFER_CHARACTERS_ACU)) {
-    _bufferCharacters -= _buffer.shift()!.message.length;
+    const evicted = _buffer.shift()!;
+    _bufferCharacters -= evicted.message.length + (evicted.stack?.length || 0);
   }
 
   // 通知所有订阅者
@@ -247,6 +351,7 @@ export function getLogCount(): number {
 export function clearLogs(): void {
   _buffer = [];
   _bufferCharacters = 0;
+  _knownTags.clear();
 }
 
 /**

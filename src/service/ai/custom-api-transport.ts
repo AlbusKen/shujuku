@@ -98,7 +98,13 @@ async function captureProviderResponse_ACU(response: Response, format: ReturnTyp
     log.write(`回复 HTTP ${response.status}`, raw);
     throwIfAborted_ACU(signal);
     if (!response.ok) return new Response(raw, { status: response.status, headers: response.headers });
-    const isSse = response.headers.get('content-type')?.includes('text/event-stream');
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    const isSse = contentType.includes('text/event-stream');
+    if (!isSse && (contentType.includes('text/html') || /^\s*(?:<!doctype\s+html|<html\b)/i.test(raw))) {
+        const titleMatch = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        const pageTitle = titleMatch?.[1]?.replace(/\s+/g, ' ').trim();
+        throw new Error(`直连 API 代理或网关返回了 HTML 页面而非 JSON（HTTP ${response.status}${pageTitle ? `，标题: ${pageTitle}` : ''}），请检查接口地址、反代或网关拦截配置。`);
+    }
     const normalized = isSse ? normalizeProviderStream_ACU(raw, format) : JSON.stringify(normalizeProviderReply_ACU(JSON.parse(raw), format));
     return new Response(normalized, { status: response.status, headers: { 'Content-Type': isSse ? 'text/event-stream' : 'application/json' } });
 }
