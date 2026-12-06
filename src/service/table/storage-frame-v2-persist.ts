@@ -1,6 +1,6 @@
 import { getChatArray_ACU, saveChatToHost_ACU, saveChatToHostCoalesced_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
-import { readTailSwipe_ACU } from '../../data/gateways/chat-message-snapshot';
+import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
 import { beginMaterialCheckpointSync_ACU, beginMaterialCheckpointSyncTracked_ACU } from '../chat/material-checkpoint-sync';
 import { buildChatFloorIdentity_ACU } from '../../shared/chat-floor-identity';
 import { advanceProvisionalBridgeCommitProgress_ACU, authorizeManualCatchUpBucketWrite_ACU, readActiveProvisionalBridge_ACU } from './manual-catch-up-provisional-bridge';
@@ -1595,17 +1595,38 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
       // 真实写回：直接应用候选的最终容器形态，避免在真实对象上重复判空造成双写不一致。
       // 正常路径（frame 降级为 {version:2, logEntries:[]} 标准空帧）保留 tagData，
       // recoveryBackup 随 tagData 一起落盘；仅畸形空壳才整条移除 tagData。
-      const candidateFinalContainer = candidateChat[rootIndex].TavernDB_ACU_IsolatedData;
-      if (candidateFinalContainer === undefined) delete rootMessage.TavernDB_ACU_IsolatedData;
-      else rootMessage.TavernDB_ACU_IsolatedData = candidateFinalContainer;
-      writeMessageIdentity_ACU(rootMessage, {
-        enabled: settings_ACU.dataIsolationEnabled,
-        code: settings_ACU.dataIsolationCode,
+      const hadRootIsolated = Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_IsolatedData');
+      const previousRootIsolated = rootMessage.TavernDB_ACU_IsolatedData;
+      const hadRootIdentity = Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_Identity');
+      const previousRootIdentity = rootMessage.TavernDB_ACU_Identity;
+      const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: chat,
+        afterChat: candidateChat,
+        isolationKey,
+        policy: 'invalidate_only',
+        targetIndex: rootIndex,
       });
+      const candidateFinalContainer = candidateChat[rootIndex].TavernDB_ACU_IsolatedData;
+      const rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
+      try {
+        if (candidateFinalContainer === undefined) delete rootMessage.TavernDB_ACU_IsolatedData;
+        else rootMessage.TavernDB_ACU_IsolatedData = candidateFinalContainer;
+        writeMessageIdentity_ACU(rootMessage, {
+          enabled: settings_ACU.dataIsolationEnabled,
+          code: settings_ACU.dataIsolationCode,
+        });
 
-      logDebug_ACU(`[V2 Persist] template_only_root 降级完成: requestId=${options.requestId || 'unknown'}, rootIndex=${rootIndex}, reason=${rootCheckpoint.reason}, fingerprint=${afterFingerprint}。`);
-      await saveChatToHostStrict_ACU();
-      return { ok: true, demoted: true };
+        logDebug_ACU(`[V2 Persist] template_only_root 降级完成: requestId=${options.requestId || 'unknown'}, rootIndex=${rootIndex}, reason=${rootCheckpoint.reason}, fingerprint=${afterFingerprint}。`);
+        await saveChatToHostStrict_ACU();
+        return { ok: true, demoted: true };
+      } catch (saveError) {
+        rollbackSwipePatches();
+        if (hadRootIsolated) rootMessage.TavernDB_ACU_IsolatedData = previousRootIsolated;
+        else delete rootMessage.TavernDB_ACU_IsolatedData;
+        if (hadRootIdentity) rootMessage.TavernDB_ACU_Identity = previousRootIdentity;
+        else delete rootMessage.TavernDB_ACU_Identity;
+        throw saveError;
+      }
     });
   } catch (error: any) {
     return { ok: false, demoted: false, reason: error?.message || String(error) };
@@ -3001,19 +3022,17 @@ async function persistTableMutationLogV2Core_ACU(
       identity: message.TavernDB_ACU_Identity,
     };
   });
-  const previousSwipeState = target.message[NATIVE_SWIPE_TABLE_FIELD_ACU];
-  const selected = options.swipeBody ? readTailSwipe_ACU(chat, target.index) : null;
-  const previousBinding = previousSwipeState?.[isolationKey];
-  const bindCandidate = selected && selected.body === options.swipeBody
-    && (!previousBinding || (previousBinding.version === 2 && !previousBinding.entries));
-  const swipeState = bindCandidate ? {
-    existed: Object.prototype.hasOwnProperty.call(target.message, NATIVE_SWIPE_TABLE_FIELD_ACU),
-    previous: previousSwipeState,
-    next: { ...previousSwipeState, [isolationKey]: {
-      version: 2, slot: selected.slot, bodyFingerprint: getTableDataFingerprint_ACU(selected.body),
-      head: isolatedData[isolationKey]?.storageFrame?.headRevision,
-    } },
-  } : null;
+  const swipeCandidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
+  const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+    beforeChat: chat,
+    afterChat: swipeCandidateChat,
+    isolationKey,
+    policy: 'sync_or_invalidate',
+    source: options.source,
+    swipeBody: options.swipeBody,
+    targetIndex: target.index,
+  });
+  const swipePatchedIndices = new Set(swipePatches.map(patch => patch.messageIndex));
   const materialCheckpointSync = materialCheckpointAnchor === null
     ? null
     : beginMaterialCheckpointSyncTracked_ACU(chat, materialCheckpointAnchor);
@@ -3062,17 +3081,18 @@ async function persistTableMutationLogV2Core_ACU(
     if (!message || typeof message !== 'object') return [];
     const keys: string[] = replacementIsolatedDataByMessageIndex.has(index)
       ? ['TavernDB_ACU_IsolatedData', 'TavernDB_ACU_Identity'] : [];
-    if (swipeState && index === target.index) keys.push(NATIVE_SWIPE_TABLE_FIELD_ACU);
+    if (swipePatchedIndices.has(index)) keys.push(NATIVE_SWIPE_TABLE_FIELD_ACU);
     const materialKeys = materialChangedKeysByIndex.get(index);
     if (materialKeys) keys.push(...materialKeys);
     return keys.map(key => ({ index, key, existed: Object.prototype.hasOwnProperty.call(message, key),
       content: JSON.stringify(message[key]) }));
   });
+  let rollbackSwipePatches: (() => void) | null = null;
   try {
     for (const [messageIndex, nextIsolatedData] of replacementIsolatedDataByMessageIndex) {
       chat[messageIndex].TavernDB_ACU_IsolatedData = nextIsolatedData;
     }
-    if (swipeState) target.message[NATIVE_SWIPE_TABLE_FIELD_ACU] = swipeState.next;
+    rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
     writeMessageIdentity_ACU(target.message, {
       enabled: settings_ACU.dataIsolationEnabled,
       code: settings_ACU.dataIsolationCode,
@@ -3108,10 +3128,7 @@ async function persistTableMutationLogV2Core_ACU(
       if (state.hadIdentity) message.TavernDB_ACU_Identity = state.identity;
       else delete message.TavernDB_ACU_Identity;
     }
-    if (swipeState) {
-      if (swipeState.existed) chat[target.index][NATIVE_SWIPE_TABLE_FIELD_ACU] = swipeState.previous;
-      else delete chat[target.index][NATIVE_SWIPE_TABLE_FIELD_ACU];
-    }
+    rollbackSwipePatches?.();
     throw error;
   }
   return { saved: true, messageIndex: target.index, entry };
@@ -3436,6 +3453,14 @@ async function persistTableMutationLogBatchV2Core_ACU(
     hadIdentity: Object.prototype.hasOwnProperty.call(chat[index], 'TavernDB_ACU_Identity'),
     identity: chat[index].TavernDB_ACU_Identity,
   }));
+  const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+    beforeChat: chat,
+    afterChat: candidateChat,
+    isolationKey,
+    policy: 'sync_or_invalidate',
+    source: options.source,
+  });
+  let rollbackSwipePatches: (() => void) | null = null;
   try {
     for (const { index } of snapshots) {
       chat[index].TavernDB_ACU_IsolatedData = candidateChat[index].TavernDB_ACU_IsolatedData;
@@ -3445,10 +3470,12 @@ async function persistTableMutationLogBatchV2Core_ACU(
         delete chat[index].TavernDB_ACU_Identity;
       }
     }
+    rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
     const generationBeforeSave = getTableReplayGeneration_ACU();
     await saveChatToHostStrict_ACU();
     absorbOwnTableSave_ACU(generationBeforeSave);
   } catch (error) {
+    rollbackSwipePatches?.();
     for (const snapshot of snapshots) {
       if (snapshot.hadIsolatedData) snapshot.message.TavernDB_ACU_IsolatedData = snapshot.isolatedData;
       else delete snapshot.message.TavernDB_ACU_IsolatedData;
@@ -3565,14 +3592,24 @@ async function persistTableSheetCheckpointV2Core_ACU(
     ...(frame.perSheetCheckpoints || {}),
     [options.sheetKey]: checkpoint,
   };
+  const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+    beforeChat: chat,
+    afterChat: buildCandidateChatWithIsolatedDataOverrides_ACU(chat, new Map([[target.index, isolatedData]])),
+    isolationKey,
+    policy: 'invalidate_only',
+    targetIndex: target.index,
+  });
+  let rollbackSwipePatches: (() => void) | null = null;
   try {
     target.message.TavernDB_ACU_IsolatedData = isolatedData;
+    rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
     writeMessageIdentity_ACU(target.message, {
       enabled: settings_ACU.dataIsolationEnabled,
       code: settings_ACU.dataIsolationCode,
     });
     await saveChatToHost_ACU();
   } catch (error) {
+    rollbackSwipePatches?.();
     if (hadIsolatedData) {
       target.message.TavernDB_ACU_IsolatedData = previousIsolatedData;
     } else {
@@ -3693,12 +3730,21 @@ export async function persistNullRowCleanupShards_ACU(
       const previousIsolatedData = target.message.TavernDB_ACU_IsolatedData;
       const hadIdentity = Object.prototype.hasOwnProperty.call(target.message, 'TavernDB_ACU_Identity');
       const previousIdentity = target.message.TavernDB_ACU_Identity;
+      let rollbackSwipePatches: (() => void) | null = null;
       try {
         frame.perSheetCheckpoints = {
           ...(frame.perSheetCheckpoints || {}),
           ...Object.fromEntries(checkpoints.map(checkpoint => [checkpoint.sheetKey, checkpoint])),
         };
+        const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+          beforeChat: chat,
+          afterChat: buildCandidateChatWithIsolatedDataOverrides_ACU(chat, new Map([[target.index, isolatedData]])),
+          isolationKey,
+          policy: 'invalidate_only',
+          targetIndex: target.index,
+        });
         target.message.TavernDB_ACU_IsolatedData = isolatedData;
+        rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
         writeMessageIdentity_ACU(target.message, {
           enabled: settings_ACU.dataIsolationEnabled,
           code: settings_ACU.dataIsolationCode,
@@ -3707,6 +3753,7 @@ export async function persistNullRowCleanupShards_ACU(
         logDebug_ACU(`[V2 Persist] 空 row_id 自愈 shard 已保存: messageIndex=${target.index}, checkpoints=${checkpoints.length}, isolationKey=${isolationKey}`);
         return { status: 'persisted', messageIndex: target.index, checkpoints };
       } catch (error: any) {
+        rollbackSwipePatches?.();
         if (hadIsolatedData) target.message.TavernDB_ACU_IsolatedData = previousIsolatedData;
         else delete target.message.TavernDB_ACU_IsolatedData;
         if (hadIdentity) target.message.TavernDB_ACU_Identity = previousIdentity;
@@ -4202,6 +4249,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       const previousGuideContainer = cloneOptionalJson_ACU(peekChatSheetGuideContainer_ACU(chat));
       const messageSnapshots = snapshotTemplateDeleteMessages_ACU(chat, true);
       let rollbackMaterialCheckpoint: (() => void) | null = null;
+      let rollbackSwipePatchesPreFill: (() => void) | null = null;
       try {
         const checkpointData = deepClone_ACU(templateSnapshot);
         const checkpointSheets = Object.keys(checkpointData).filter(key => key.startsWith('sheet_')).sort();
@@ -4240,7 +4288,16 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         delete frame.sheetTimelineEvents;
         frame.logEntries = [];
         frame.headRevision = buildCommitRevision_ACU('checkpoint', generateEntryId_ACU());
+        const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+          beforeChat: chat,
+          afterChat: buildCandidateChatWithIsolatedDataOverrides_ACU(chat, new Map([[target.index, isolatedData]])),
+          isolationKey,
+          policy: 'invalidate_only',
+          source: 'template_assistant',
+          targetIndex: target.index,
+        });
         target.message.TavernDB_ACU_IsolatedData = isolatedData;
+        rollbackSwipePatchesPreFill = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
         writeMessageIdentity_ACU(target.message, {
           enabled: settings_ACU.dataIsolationEnabled,
           code: settings_ACU.dataIsolationCode,
@@ -4260,6 +4317,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         return { saved: true, mode: 'v2_commit', messageIndex: target.index, checkpoints: initialSheetCheckpoints, removedNullRowCount: 0 };
       } catch (error: any) {
         rollbackMaterialCheckpoint?.();
+        rollbackSwipePatchesPreFill?.();
         restoreTemplateDeleteMessageSnapshots_ACU(messageSnapshots);
         setChatScopedConfigContainer_ACU(chat, previousScopeContainer);
         setChatSheetGuideContainer_ACU(chat, previousGuideContainer);
@@ -4292,6 +4350,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     let purgedMessageCount = 0;
     let hardDeleteCheckpointCreated = false;
     let rollbackMaterialCheckpoint: (() => void) | null = null;
+    let rollbackSwipePatchesMain: (() => void) | null = null;
 
     try {
     const introductionSheets = new Map<string, Sheet_ACU>();
@@ -4783,6 +4842,9 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         transactionContext.assertFresh?.('commitCurrentFloorTemplateChanges:before_convergence_save');
       }
       assertTemplateCommitChatContext_ACU(chat, options);
+      const swipeBeforeChat = chat.map(message => (message && typeof message === 'object'
+        ? { ...message, TavernDB_ACU_IsolatedData: cloneOptionalJson_ACU(message.TavernDB_ACU_IsolatedData) }
+        : message));
       sharedStateMutated = true;
       purgedMessageCount = deletedSheetKeys.length === 0 ? 0 : messageSnapshots.reduce((count, snapshot) => (
         purgeSheetKeysFromMessage_ACU(snapshot.message, deletedSheetKeys) ? count + 1 : count
@@ -4791,6 +4853,15 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // isolatedData 在异步准备前已克隆；重新挂回目标消息后必须同步应用删除，
       // 否则会把刚刚从真实消息清理掉的目标 frame 旧快照覆盖回来。
       if (deletedSheetKeys.length > 0) purgeSheetKeysFromMessage_ACU(target.message, deletedSheetKeys);
+      const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: swipeBeforeChat,
+        afterChat: chat,
+        isolationKey,
+        policy: 'invalidate_only',
+        source: 'template_assistant',
+        targetIndex: target.index,
+      });
+      rollbackSwipePatchesMain = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
       writeMessageIdentity_ACU(target.message, {
         enabled: settings_ACU.dataIsolationEnabled,
         code: settings_ACU.dataIsolationCode,
@@ -4824,6 +4895,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       };
     } catch (error: any) {
       rollbackMaterialCheckpoint?.();
+      rollbackSwipePatchesMain?.();
       if (sharedStateMutated) {
         restoreTemplateDeleteMessageSnapshots_ACU(messageSnapshots);
         if (convergenceRootSnapshot) {

@@ -279,6 +279,22 @@ describe('#56 删楼刷新可等待', () => {
     }
   });
 
+  it('删楼守卫返回更早楼层保留提示时透传 deleteRecoveryNotice', async () => {
+    const notice = '删除最新楼层时，第 0 楼当前表格帧已不再是被删候选写入的版本，已保留当前表格未自动回滚。';
+    h.recoverDeleted.mockResolvedValueOnce({
+      recovered: false,
+      graftedCount: 0,
+      skippedEarlierFloorRollbacks: [{ messageIndex: 0, reason: 'frame_changed' }],
+      notice,
+    });
+    await expect(flushChatMutationRefresh_ACU('chat_modified_deleted')).resolves.toEqual({
+      ok: true,
+      degraded: false,
+      worldbookFailed: false,
+      deleteRecoveryNotice: notice,
+    });
+  });
+
 });
 
 });

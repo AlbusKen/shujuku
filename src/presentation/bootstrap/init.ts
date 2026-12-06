@@ -15,7 +15,7 @@ import { attemptToLoadCoreApis_ACU } from '../triggers/settings-ui-sync/settings
 import { formatHostCapabilities_ACU, getLastHostCapabilities_ACU } from '../../shared/host-compat/tavern-helper-compat';
 import { ensureInitialSeedCheckpoint_ACU, handleChatCompletionReady_ACU, loadPresetAndCleanCharacterData_ACU } from '../../service/runtime/helpers-remaining';
 import { SillyTavern_API_ACU, type ACUMessage } from '../../shared/host-api';
-import { consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardGenerationContextBySeq_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, clearUserSendIntent_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, type GenerationContext_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
+import { consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardGenerationContextBySeq_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, hasActiveContentGeneration_ACU, clearUserSendIntent_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, type GenerationContext_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU, loadSettings_ACU } from '../../service/settings/settings-service';
 import { resetScriptStateForNewChat_ACU } from '../../service/worldbook/injection-engine';
 import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../../service/agent/agent-worldbook-takeover';
@@ -44,7 +44,7 @@ import { cancelPendingAutoFillEvent_ACU, captureAutoFillEventScope_ACU, triggerA
 import {
   captureNativeSwipeTableIntent_ACU, formatNativeSwipeErrorNotice_ACU, formatNativeSwipeUnsupportedNotice_ACU,
   hasNativeSwipeCandidateChange_ACU, isNativeSwipeUnsupportedResult_ACU, readNativeSwipeWorldbookProjection_ACU,
-  registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU,
+  registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU, syncNativeSwipeTableAfterBodyEdit_ACU,
   type NativeSwipeTableIntent_ACU, type NativeSwipeTableResult_ACU,
 } from '../../service/table/native-swipe-table';
 import { projectTableWorldbookForRequest_ACU } from '../../service/worldbook/request-table-worldbook';
@@ -1370,12 +1370,52 @@ export   function mainInitialize_ACU() {
                     // #56：宿主重生成删除旧回复后 await 本事件，随后才读取世界书组装正文；
                     // 这里等回滚与世界书刷新完成，避免新请求携带被替换回复派生的表格条目。
                     const refreshed = await flushChatMutationRefresh_ACU('chat_modified_deleted');
+                    if (refreshed.deleteRecoveryNotice) {
+                        showToastr_ACU('warning', refreshed.deleteRecoveryNotice, '数据库');
+                    }
                     if (!refreshed.ok || refreshed.worldbookFailed) {
                         showToastr_ACU('warning', '楼层删除后数据库世界书未能刷新，接下来的生成可能仍携带旧的表格内容。', '数据库');
                     }
                 });
             }
         });
+
+        const editEventTypes = SillyTavern_API_ACU.eventTypes as unknown as Record<string, string | undefined>;
+        const attachSwipeBodySyncListener = (eventName: string | undefined, trigger: 'explicit_edit' | 'passive_update') => {
+            if (!eventName) return;
+            SillyTavern_API_ACU.eventSource.on(eventName, async (data: any) => {
+                const index = typeof data === 'number'
+                    ? data
+                    : (typeof data === 'string' && /^\d+$/.test(data) ? Number(data) : -1);
+                if (!Number.isInteger(index) || index < 0) return;
+                if (trigger === 'explicit_edit' && pendingSwipeRegistration) {
+                    await pendingSwipeRegistration.complete();
+                }
+                if (trigger === 'passive_update' && (nativeSwipeTableIntent || pendingSwipeRegistration || hasActiveContentGeneration_ACU())) {
+                    return;
+                }
+                if (!isTakeoverEnabled_ACU() || isZeroLayerOwnedChat_ACU()) return;
+                const chatKey = currentChatFileIdentifier_ACU;
+                const isolationKey = getCurrentIsolationKey_ACU();
+                const isCurrentChat = captureAutoFillChatScope();
+                try {
+                    const result = await syncNativeSwipeTableAfterBodyEdit_ACU(
+                        { chatKey, isolationKey, isCurrent: isCurrentChat },
+                        index,
+                        { trigger },
+                    );
+                    if (result !== 'unchanged') {
+                        logDebug_ACU(`[Swipe] 第 ${index} 楼正文改写后已自动${result === 'synced' ? '同步' : '作废'} Swipe 表格归档。`, { index, trigger, result });
+                    }
+                } catch (error) {
+                    if (isCurrentChat() && !(error instanceof DOMException && error.name === 'AbortError')) {
+                        logWarn_ACU('[Swipe] 正文改写后同步 Swipe 表格归档失败。', error);
+                    }
+                }
+            });
+        };
+        attachSwipeBodySyncListener(editEventTypes.MESSAGE_EDITED, 'explicit_edit');
+        attachSwipeBodySyncListener(editEventTypes.MESSAGE_UPDATED, 'passive_update');
         logDebug_ACU('ACU: All event listeners attached using eventSource.');
       } else {
         logWarn_ACU('ACU: Could not attach event listeners because eventSource or eventTypes are missing.');

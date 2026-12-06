@@ -19,10 +19,13 @@ const m = vi.hoisted(() => ({
   projectSwipeWorldbook: vi.fn(),
   registerSwipe: vi.fn(),
   restoreSwipe: vi.fn(),
+  syncSwipeBody: vi.fn(async () => 'unchanged'),
+  messageEdited: undefined as undefined | ((messageId: any) => Promise<void>),
+  messageUpdatedListeners: [] as Array<(messageId: any) => Promise<void>>,
   forceSwipeChanged: false,
   currentChatKey: '',
   settings: { plotSettings: {} } as { plotSettings: Record<string, unknown>; worldSimulationPageEnabled?: boolean; plotSendDisguiseDisabled?: boolean },
-  api: { chat: [] as any[], chatId: '', eventTypes: { CHAT_CHANGED: 'chat', MESSAGE_DELETED: 'deleted', MESSAGE_SWIPED: 'swiped', MESSAGE_SENT: 'message_sent', MESSAGE_UPDATED: 'message_updated', MESSAGE_RECEIVED: 'message_received', CHARACTER_MESSAGE_RENDERED: 'character_message_rendered', GENERATION_AFTER_COMMANDS: 'after_commands', GENERATION_STARTED: 'generation_started', GENERATION_ENDED: 'generation_ended', GENERATION_STOPPED: 'generation_stopped' }, eventSource: { on: vi.fn(), makeFirst: vi.fn(), makeLast: vi.fn(), emit: vi.fn() } } as any,
+  api: { chat: [] as any[], chatId: '', eventTypes: { CHAT_CHANGED: 'chat', MESSAGE_DELETED: 'deleted', MESSAGE_SWIPED: 'swiped', MESSAGE_SENT: 'message_sent', MESSAGE_EDITED: 'message_edited', MESSAGE_UPDATED: 'message_updated', MESSAGE_RECEIVED: 'message_received', CHARACTER_MESSAGE_RENDERED: 'character_message_rendered', GENERATION_AFTER_COMMANDS: 'after_commands', GENERATION_STARTED: 'generation_started', GENERATION_ENDED: 'generation_ended', GENERATION_STOPPED: 'generation_stopped' }, eventSource: { on: vi.fn(), makeFirst: vi.fn(), makeLast: vi.fn(), emit: vi.fn() } } as any,
   gate: { lastUserMessageId: 7 as any, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, userSendIntentArmed: true, lastGeneration: { stale: true } as any, generationSeq: 0, activeGenerations: [] as any[] },
   resetTakeover: vi.fn(), dispose: vi.fn(), setData: vi.fn(), setTables: vi.fn(), setMessages: vi.fn(), setTotal: vi.fn(), setChat: vi.fn(),
   setChatMutationTimer: vi.fn(),
@@ -81,6 +84,7 @@ vi.mock('../../../src/service/table/native-swipe-table', async importOriginal =>
     ...actual,
     registerNativeSwipeTableCandidate_ACU: m.registerSwipe,
     restoreNativeSwipeTableCandidate_ACU: (...args: any[]) => m.restoreSwipe(...args),
+    syncNativeSwipeTableAfterBodyEdit_ACU: (...args: any[]) => m.syncSwipeBody(...args),
     hasNativeSwipeCandidateChange_ACU: (...args: Parameters<typeof actual.hasNativeSwipeCandidateChange_ACU>) =>
       m.forceSwipeChanged || actual.hasNativeSwipeCandidateChange_ACU(...args),
   };
@@ -187,8 +191,11 @@ beforeAll(async () => {
       await m.messageSent?.(args[0]);
     } else if (event === 'user_message_rendered') {
       try { await m.userMessageRendered?.(args[0]); } catch { /* 宿主吞监听器异常 */ }
+    } else if (event === 'message_edited') {
+      await m.messageEdited?.(args[0]);
     } else if (event === 'message_updated') {
       await m.messageUpdated(args[0]);
+      for (const listener of m.messageUpdatedListeners) await listener(args[0]);
     } else if (event === 'generation_stopped') {
       m.generationStopped?.();
     } else if (event === 'generation_ended') {
@@ -214,6 +221,8 @@ beforeAll(async () => {
     if (event === 'generation_started') m.generationStarted = callback;
     if (event === 'worldinfo_entries_loaded') m.worldbookLoaded = callback;
     if (event === 'message_sent') m.messageSent = callback;
+    if (event === 'message_edited') m.messageEdited = callback;
+    if (event === 'message_updated') m.messageUpdatedListeners.push(callback);
     if (event === 'message_received') m.messageReceived = callback;
     if (event === 'character_message_rendered') m.characterMessageRendered = callback;
     if (event === 'generation_stopped') {
@@ -235,6 +244,7 @@ beforeAll(async () => {
   const { mainInitialize_ACU } = await import('../../../src/presentation/bootstrap/init');
   reinitialize_ACU = () => {
     m.generationStoppedHandlers.clear();
+    m.messageUpdatedListeners.length = 0;
     mainInitialize_ACU();
   };
   reinitialize_ACU();
@@ -841,6 +851,96 @@ describe('mainInitialize_ACU 正文消息事件自动填表接线', () => {
       expect(m.restoreSwipe).toHaveBeenCalledOnce();
       expect(showToastr_ACU).not.toHaveBeenCalled();
       expect(logWarn_ACU).not.toHaveBeenCalledWith('[Swipe] 保存候选表格状态失败。', expect.anything());
+    });
+  });
+
+  describe('#90 第二批：正文改写事件同步与删末楼前楼保留提示', () => {
+    it('MESSAGE_EDITED 触发显式归档同步，MESSAGE_UPDATED 仅在非生成期触发被动同步', async () => {
+      m.currentChatKey = 'chat-a';
+      m.api.chat = [{ is_user: true, mes: '用户' }, { is_user: false, mes: 'B 改', swipe_id: 1, swipes: ['A', 'B 改'] }];
+      m.syncSwipeBody.mockResolvedValueOnce('synced');
+
+      await m.messageEdited!(1);
+      expect(m.syncSwipeBody).toHaveBeenCalledWith(
+        expect.objectContaining({ chatKey: 'chat-a', isolationKey: 'test-isolation' }),
+        1,
+        { trigger: 'explicit_edit' },
+      );
+
+      // 正文生成进行中时，MESSAGE_UPDATED 不触发被动同步
+      m.syncSwipeBody.mockClear();
+      m.gate.activeGenerations.push({ seq: 99, type: 'normal', params: {}, dryRun: false });
+      try {
+        await m.api.eventSource.emit('message_updated', 1);
+        expect(m.syncSwipeBody).not.toHaveBeenCalled();
+      } finally {
+        m.gate.activeGenerations.pop();
+      }
+
+      // 空闲时 MESSAGE_UPDATED 触发被动同步
+      await m.api.eventSource.emit('message_updated', 1);
+      expect(m.syncSwipeBody).toHaveBeenCalledWith(
+        expect.objectContaining({ chatKey: 'chat-a', isolationKey: 'test-isolation' }),
+        1,
+        { trigger: 'passive_update' },
+      );
+    });
+
+    it('MESSAGE_DELETED 跳过已改写的更早楼层回滚时，向用户弹出清晰的 warning 提示', async () => {
+      const { captureCheckpointVaultForCurrentChat_ACU, resetCheckpointVault_ACU } = await import('../../../src/service/chat/checkpoint-delete-guard');
+      m.currentChatKey = 'chat-a';
+      const baseTag0 = {
+        _acu_storage_version: 2,
+        storageFrame: { version: 2, headRevision: 'cp-0', checkpoint: { kind: 'full', reason: 'init', data: {} }, logEntries: [] },
+      };
+      const candidateTag0 = {
+        _acu_storage_version: 2,
+        storageFrame: { version: 2, headRevision: '1:b0', checkpoint: { kind: 'full', reason: 'init', data: {} }, logEntries: [{ seq: 1, operations: [] }] },
+      };
+      const manualTag0 = {
+        _acu_storage_version: 2,
+        storageFrame: { version: 2, headRevision: '2:m0', checkpoint: { kind: 'full', reason: 'init', data: {} }, logEntries: [{ seq: 2, operations: [] }] },
+      };
+      const tagB2 = {
+        _acu_storage_version: 2,
+        storageFrame: { version: 2, headRevision: '3:b2', logEntries: [{ seq: 3, operations: [] }] },
+      };
+      const floor0: any = { is_user: false, mes: '开场白', TavernDB_ACU_IsolatedData: { 'test-isolation': manualTag0 } };
+      const reply: any = {
+        is_user: false,
+        mes: 'B',
+        swipe_id: 1,
+        swipes: ['A', 'B'],
+        TavernDB_ACU_IsolatedData: { 'test-isolation': tagB2 },
+        TavernDB_ACU_NativeSwipeState: {
+          'test-isolation': {
+            version: 2,
+            activeBody: 'B',
+            activeFingerprint: 'stale-fp',
+            base: { 0: baseTag0, 2: null },
+            entries: [
+              { body: 'A', frames: { 2: tagB2 } },
+              { body: 'B', frames: { 0: candidateTag0, 2: tagB2 } },
+            ],
+          },
+        },
+      };
+      m.api.chat = [floor0, { is_user: true, mes: '继续' }, reply];
+      captureCheckpointVaultForCurrentChat_ACU(m.api.chat);
+      try {
+        m.api.chat.pop();
+        m.refresh.mockResolvedValueOnce({ ok: true, degraded: false, worldbookRefreshFailed: false });
+        await m.chatMutationHandlers.get('deleted')!(m.api.chat.length);
+
+        expect(floor0.TavernDB_ACU_IsolatedData['test-isolation']).toEqual(manualTag0);
+        expect(showToastr_ACU).toHaveBeenCalledWith(
+          'warning',
+          expect.stringContaining('第 0 楼当前表格帧已不再是被删候选写入的版本'),
+          '数据库',
+        );
+      } finally {
+        resetCheckpointVault_ACU();
+      }
     });
   });
 

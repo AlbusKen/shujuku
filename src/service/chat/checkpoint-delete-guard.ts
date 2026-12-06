@@ -27,7 +27,7 @@ import {
     saveChatToHostStrict_ACU,
 } from '../../data/gateways/chat-gateway';
 import { readIsolatedDataContainer_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
-import { readDeletedReplyRollback_ACU } from '../table/native-swipe-table';
+import { readDeletedReplyRollback_ACU, type DeletedReplySkippedEarlierFloor_ACU } from '../table/native-swipe-table';
 import { isV2TagData_ACU } from '../table/storage-strategy-resolver';
 import { assertSingleActiveFullCheckpointV2_ACU } from '../table/storage-frame-v2-persist';
 import {
@@ -81,12 +81,20 @@ interface CheckpointVaultState_ACU {
 }
 
 export interface CheckpointDeleteRecoveryResult_ACU {
-    /** 本轮是否执行了嫁接写入。 */
+    /** 本轮是否执行了嫁接或前楼回滚写入。 */
     recovered: boolean;
     /** 成功嫁接的产物数（full=1、每个 per-sheet checkpoint=1、每个过渡根=1）。 */
     graftedCount: number;
+    /** 删除末楼时按条件回滚至基底的更早楼层下标。 */
+    rolledBackEarlierFloorIndices?: number[];
+    /** 删除末楼时因当前帧已变更或受守卫阻断而保留当前帧的更早楼层。 */
+    skippedEarlierFloorRollbacks?: DeletedReplySkippedEarlierFloor_ACU[];
+    /** 需要展示给用户的清晰可操作提示（如跳过回滚的更早楼层说明）。 */
+    notice?: string;
     error?: string;
 }
+
+const NATIVE_SWIPE_FIELD_ACU = 'TavernDB_ACU_NativeSwipeState';
 
 let vault_ACU: CheckpointVaultState_ACU | null = null;
 let installed_ACU = false;
@@ -335,28 +343,40 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         ? [...capturedVault.messageIndices].find(([, index]) => index === chat.length)?.[0]
         : undefined;
     const replyRollback = deletedTail && readDeletedReplyRollback_ACU(chat, deletedTail, chatKey, rolledIsolationKey);
+    const hasTailRollback = replyRollback ? (replyRollback.hasTailRollback ?? true) : false;
+    const earlierFloorRollbacks = replyRollback?.earlierFloorRollbacks ?? [];
+    const skippedEarlierFloors = replyRollback?.skippedEarlierFloors ?? [];
+    const rollbackNotice = replyRollback?.notice;
+    if (skippedEarlierFloors.length > 0 && rollbackNotice) {
+        logWarn_ACU(`[删楼守卫] ${rollbackNotice}`, { skippedEarlierFloors });
+    }
     const lostItems: GraftPlanItem_ACU[] = [];
     for (const [isolationKey, entries] of capturedVault.entriesByIsolationKey) {
         entries.forEach((entry, vaultIndex) => {
             if (presentMessages.has(entry.messageRef)) return;
-            if (replyRollback && isolationKey === rolledIsolationKey && entry.messageRef === deletedTail) return;
+            if (hasTailRollback && isolationKey === rolledIsolationKey && entry.messageRef === deletedTail) return;
             if (!entryHasArtifacts_ACU(entry)) return;
             lostItems.push({ entry, isolationKey, vaultIndex });
         });
     }
-    if (replyRollback) {
-        const tailAnchors = captureFrameEntry_ACU(deletedTail, replyRollback.tailTag);
+    if (hasTailRollback) {
+        const tailAnchors = captureFrameEntry_ACU(deletedTail, replyRollback!.tailTag);
         if (tailAnchors && entryHasArtifacts_ACU(tailAnchors)) {
             lostItems.push({ entry: tailAnchors, isolationKey: rolledIsolationKey,
                 vaultIndex: capturedVault.entriesByIsolationKey.get(rolledIsolationKey)?.length ?? 0 });
         }
     }
-    const lostReplyMaterial = replyRollback && capturedVault.materialEntries.some(entry => entry.messageRef === deletedTail);
-    if (lostItems.length === 0 && !lostReplyMaterial) {
+    const lostReplyMaterial = hasTailRollback && capturedVault.materialEntries.some(entry => entry.messageRef === deletedTail);
+    if (lostItems.length === 0 && !lostReplyMaterial && earlierFloorRollbacks.length === 0) {
         // 被删回复自身的产物可能已被回滚规则排除；仍须丢弃保管库中的旧条目，
         // 与零嫁接分支保持一致，避免后续删楼重新恢复已撤销的产物。
         captureCheckpointVaultForCurrentChat_ACU(chat);
-        return { recovered: false, graftedCount: 0 };
+        return {
+            recovered: false,
+            graftedCount: 0,
+            ...(skippedEarlierFloors.length > 0 ? { skippedEarlierFloorRollbacks: skippedEarlierFloors } : {}),
+            ...(rollbackNotice ? { notice: rollbackNotice } : {}),
+        };
     }
 
     return runTableWriteTransaction_ACU({
@@ -366,7 +386,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         writeSet: [{ kind: 'all' }],
         maintenanceMode: 'exclusive',
     }, async (): Promise<CheckpointDeleteRecoveryResult_ACU> => {
-        // 只快照将被改写的消息的 IsolatedData 字段，失败时整体还原。
+        // 只快照将被改写的消息的 IsolatedData 与 NativeSwipeState 字段，失败时整体还原。
         const snapshots = new Map<any, string | undefined>();
         const snapshotTarget = (message: any): void => {
             if (snapshots.has(message)) return;
@@ -379,8 +399,33 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 else message.TavernDB_ACU_IsolatedData = JSON.parse(serialized);
             }
         };
+        const swipeSnapshots = new Map<any, { existed: boolean; value: unknown }>();
+        const invalidateMessageSwipeState = (message: any, isolationKey: string): void => {
+            const current = message?.[NATIVE_SWIPE_FIELD_ACU];
+            if (!current || typeof current !== 'object' || Array.isArray(current)
+                || !Object.prototype.hasOwnProperty.call(current, isolationKey)) {
+                return;
+            }
+            if (!swipeSnapshots.has(message)) {
+                swipeSnapshots.set(message, {
+                    existed: Object.prototype.hasOwnProperty.call(message, NATIVE_SWIPE_FIELD_ACU),
+                    value: current,
+                });
+            }
+            const remaining = { ...current };
+            delete remaining[isolationKey];
+            if (Object.keys(remaining).length > 0) message[NATIVE_SWIPE_FIELD_ACU] = remaining;
+            else delete message[NATIVE_SWIPE_FIELD_ACU];
+        };
+        const restoreSwipeSnapshots = (): void => {
+            for (const [message, snap] of swipeSnapshots) {
+                if (snap.existed) message[NATIVE_SWIPE_FIELD_ACU] = snap.value;
+                else delete message[NATIVE_SWIPE_FIELD_ACU];
+            }
+        };
 
         let graftedCount = 0;
+        const rolledBackEarlierFloorIndices: number[] = [];
         const affectedIsolationKeys = new Set<string>();
         const materialSnapshots = snapshotMaterialCheckpointFields_ACU(chat);
         const graftTargetByLostMessage = new Map<any, any>();
@@ -391,6 +436,31 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         try {
             if (replyRollback && (vault_ACU !== capturedVault || getCurrentIsolationKey_ACU() !== rolledIsolationKey || !replyRollback.isCurrent())) {
                 throw new Error('重生成期间数据库表格已改变。');
+            }
+            // 删除末楼时按条件回滚更早楼层：仅对当前帧仍匹配被删候选写入帧的楼层执行回滚。
+            for (const rollbackItem of earlierFloorRollbacks) {
+                const targetMessage = chat[rollbackItem.messageIndex];
+                if (!targetMessage) continue;
+                snapshotTarget(targetMessage);
+                if (rollbackItem.baseTag === null) {
+                    const container = readIsolatedDataContainer_ACU(targetMessage);
+                    if (container && Object.prototype.hasOwnProperty.call(container, rolledIsolationKey)) {
+                        const nextContainer = { ...container };
+                        delete nextContainer[rolledIsolationKey];
+                        if (Object.keys(nextContainer).length === 0) delete targetMessage.TavernDB_ACU_IsolatedData;
+                        else targetMessage.TavernDB_ACU_IsolatedData = nextContainer;
+                    }
+                } else {
+                    const container = readIsolatedDataContainer_ACU(targetMessage);
+                    targetMessage.TavernDB_ACU_IsolatedData = {
+                        ...(container ? deepClone_ACU(container) : {}),
+                        [rolledIsolationKey]: deepClone_ACU(rollbackItem.baseTag),
+                    };
+                }
+                invalidateMessageSwipeState(targetMessage, rolledIsolationKey);
+                rolledBackEarlierFloorIndices.push(rollbackItem.messageIndex);
+                affectedIsolationKeys.add(rolledIsolationKey);
+                logWarn_ACU(`[删楼守卫] 删除最新楼层时，已将第 ${rollbackItem.messageIndex} 楼的表格帧回滚至被删候选写入前的基底。`);
             }
             // 无时间的快照保留更新者优先；timeline 按原物理位置收集后统一嫁接。
             for (const item of [...lostItems].reverse()) {
@@ -498,6 +568,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 if (!hasAnyGraft) continue;
 
                 snapshotTarget(target.message);
+                invalidateMessageSwipeState(target.message, isolationKey);
                 graftTargetByLostMessage.set(entry.messageRef, target.message);
                 const frame = ensureTargetFrame_ACU(target.message, isolationKey);
 
@@ -615,13 +686,19 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 if (material.simulation && graftMaterialSimulationCheckpoint_ACU(chat, targetMessage, material.simulation)) graftedCount += 1;
             }
 
-            if (graftedCount === 0) {
+            if (graftedCount === 0 && rolledBackEarlierFloorIndices.length === 0) {
                 // 全部被跳过、属于被删末尾楼层状态或已无幸存 AI 楼层：无写入无需保存，
                 // 但必须以当前幸存聊天同步保管库，避免已丢弃的被删楼层产物在后续删楼时复活。
                 restoreSnapshots();
+                restoreSwipeSnapshots();
                 restoreMaterialCheckpointFields_ACU(chat, materialSnapshots);
                 captureCheckpointVaultForCurrentChat_ACU(chat);
-                return { recovered: false, graftedCount: 0 };
+                return {
+                    recovered: false,
+                    graftedCount: 0,
+                    ...(skippedEarlierFloors.length > 0 ? { skippedEarlierFloorRollbacks: skippedEarlierFloors } : {}),
+                    ...(rollbackNotice ? { notice: rollbackNotice } : {}),
+                };
             }
 
             for (const isolationKey of affectedIsolationKeys) {
@@ -635,14 +712,29 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
 
             await saveChatToHostStrict_ACU();
             captureCheckpointVaultForCurrentChat_ACU(chat);
-            logWarn_ACU(`[删楼守卫] 删楼 checkpoint 前移恢复完成：共嫁接 ${graftedCount} 个产物。`);
-            return { recovered: true, graftedCount };
+            if (graftedCount > 0) {
+                logWarn_ACU(`[删楼守卫] 删楼 checkpoint 前移恢复完成：共嫁接 ${graftedCount} 个产物。`);
+            }
+            return {
+                recovered: true,
+                graftedCount,
+                ...(rolledBackEarlierFloorIndices.length > 0 ? { rolledBackEarlierFloorIndices } : {}),
+                ...(skippedEarlierFloors.length > 0 ? { skippedEarlierFloorRollbacks: skippedEarlierFloors } : {}),
+                ...(rollbackNotice ? { notice: rollbackNotice } : {}),
+            };
         } catch (error: any) {
             restoreSnapshots();
+            restoreSwipeSnapshots();
             restoreMaterialCheckpointFields_ACU(chat, materialSnapshots);
             const message = error?.message || String(error || '删楼 checkpoint 恢复失败。');
             logError_ACU(`[删楼守卫] 删楼 checkpoint 前移恢复失败，已回滚改动（保管库保留，下次删楼事件重试）：${message}`);
-            return { recovered: false, graftedCount: 0, error: message };
+            return {
+                recovered: false,
+                graftedCount: 0,
+                ...(skippedEarlierFloors.length > 0 ? { skippedEarlierFloorRollbacks: skippedEarlierFloors } : {}),
+                ...(rollbackNotice ? { notice: rollbackNotice } : {}),
+                error: message,
+            };
         }
     });
 }
