@@ -9,7 +9,7 @@ import { withSqlTemplateReadContext_ACU } from '../template-vars/sql-query-var';
  * 从 helpers-plot-runtime.ts 拆出（L532-L1023 + L1513-L1618）
  */
 import { DEFAULT_PLOT_SETTINGS_ACU } from '../../../shared/defaults-json.js';
-import { callApi_ACU, callApiWithPlotPreset_ACU, getApiConfigByPreset_ACU } from '../../ai/api-call';
+import { callApi_ACU, callApiWithPlotPreset_ACU, getApiConfigByPreset_ACU, isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU } from '../../ai/api-call';
 import { abortController_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, planningGuard_ACU, settings_ACU, tempPlotToSave_ACU, _set_tempPlotToSave_ACU, _set_currentJsonTableData_ACU, _set_pendingFinalGenerationGreenlights_ACU } from '../state-manager';
 import { getCurrentCharacterWorldbookBinding_ACU } from '../../../data/gateways/character-gateway';
 import { getChatArray_ACU } from '../../../data/gateways/chat-gateway';
@@ -582,15 +582,22 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
   /** 只使用安全分类，接口响应正文、地址与凭据不进入纠错请求。 */
   function describePlotTaskApiFailure_ACU(error: unknown): string {
     const candidate = error && typeof error === 'object'
-      ? error as { status?: unknown; name?: unknown; code?: unknown } : {};
-    const status = typeof candidate.status === 'number' ? candidate.status : 0;
+      ? error as { status?: unknown; name?: unknown; code?: unknown; message?: unknown; presetName?: unknown } : {};
+    const rawMsg = typeof candidate.message === 'string' ? candidate.message.trim() : '';
+    const extractedStatusMatch = rawMsg.match(/\bHTTP\s+(\d{3})\b/i) || rawMsg.match(/API\s*请求失败[:：]\s*(\d{3})\b/);
+    const status = typeof candidate.status === 'number' && Number.isFinite(candidate.status)
+      ? candidate.status
+      : (extractedStatusMatch ? Number(extractedStatusMatch[1]) : 0);
     if (status === 401 || status === 403) return `API 鉴权或访问权限失败（HTTP ${status}）。`;
     if (status === 408 || status === 504) return `API 请求超时（HTTP ${status}）。`;
     if (status === 413) return 'API 请求体超过服务允许的大小（HTTP 413）。';
     if (status === 429) return 'API 服务限流或配额受限（HTTP 429）。';
     if (Number.isInteger(status) && status >= 500 && status <= 599) return `API 服务端异常（HTTP ${status}）。`;
     if (Number.isInteger(status) && status >= 400 && status <= 499) return `API 拒绝了请求（HTTP ${status}）。`;
-    if (candidate.code === 'API_PRESET_UNRESOLVED') return 'API 预设无法解析，未取得有效响应。';
+    if (candidate.code === 'API_PRESET_UNRESOLVED' || candidate.name === 'ApiPresetUnresolvedError_ACU') {
+      const presetName = typeof candidate.presetName === 'string' ? candidate.presetName.trim() : '';
+      return presetName ? `API 预设「${presetName}」无法解析，未取得有效响应。` : 'API 预设无法解析，未取得有效响应。';
+    }
     if (candidate.name === 'TimeoutError') return 'API 请求超时，未取得有效响应。';
     if (candidate.name === 'AbortError') return 'API 请求被中止（停止生成、切换聊天或宿主取消），未取得有效响应。';
     if (candidate.name === 'TypeError') return 'API 请求出现网络或传输异常，未取得有效响应。';
@@ -712,12 +719,15 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
 
       let rawResponse = '';
       let lastErrorMessage = '';
+      let lastApiError: unknown = null;
       let acceptedTagExtraction: ReturnType<typeof extractPlotTagsFromResponse_ACU> | null = null;
       let apiSucceeded = false;
       let lastAttemptApiFailed = false;
+      let attemptsUsed = 0;
 
       for (let attemptIndex = 0; attemptIndex < maxRetries; attemptIndex++) {
         checkCurrent();
+        attemptsUsed = attemptIndex + 1;
 
         const effectivePlotApiPreset = requestContext
           ? requestContext.resolveTaskApiPreset(normalizedTask)
@@ -728,6 +738,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
 
         let tempMessage = null;
         let apiFailed = false;
+        let shouldStopRetryingApi = false;
         // 每次直接重发原任务消息，失败原因与次数仅用于本地诊断。
         try {
           logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 使用任务级API预设: ${effectivePlotApiPreset || '当前配置'}`);
@@ -738,13 +749,20 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           if (requestContext) requestContext.assertCurrent();
           if (isManualPlotAbort_ACU(apiCallError)) throw apiCallError;
           apiFailed = true;
+          lastApiError = apiCallError;
           lastErrorMessage = describePlotTaskApiFailure_ACU(apiCallError);
           logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次API调用失败:`, lastErrorMessage);
+          if (isApiPresetUnresolvedError_ACU(apiCallError) || !isRetryableAiRequestError_ACU(apiCallError)) {
+            shouldStopRetryingApi = true;
+          }
         }
 
         checkCurrent();
 
         lastAttemptApiFailed = apiFailed;
+        if (apiFailed && shouldStopRetryingApi) {
+          break;
+        }
         if (!apiFailed) {
           rawResponse = typeof tempMessage === 'string' ? tempMessage : '';
           acceptedTagExtraction = null;
@@ -781,6 +799,27 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       }
 
       if (!apiSucceeded) {
+        if (lastAttemptApiFailed) {
+          const apiDetail = lastErrorMessage || 'API 调用失败且已耗尽重试次数。';
+          logError_ACU(
+            `[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] API 调用失败（已尝试 ${attemptsUsed}/${maxRetries} 次）：${apiDetail}`,
+            lastApiError ?? undefined,
+          );
+          return {
+            taskId: normalizedTask.id,
+            taskName: taskLabel,
+            success: false,
+            rawResponse: '',
+            extractedTags: {},
+            injectedFragments: [] as any[],
+            error: apiDetail,
+            apiRetriesExhausted: true,
+            validationRetriesExhausted: false,
+            attempts: attemptsUsed,
+            stage: taskStage,
+            order: normalizedTask.order ?? 0,
+          };
+        }
         return {
           taskId: normalizedTask.id,
           taskName: taskLabel,
@@ -788,10 +827,10 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           rawResponse: '',
           extractedTags: {},
           injectedFragments: [] as any[],
-          error: lastAttemptApiFailed ? 'API 调用失败且已耗尽重试次数。' : `任务回复验收失败且已耗尽重试次数：${lastErrorMessage}`,
-          apiRetriesExhausted: lastAttemptApiFailed,
-          validationRetriesExhausted: !lastAttemptApiFailed,
-          attempts: maxRetries,
+          error: `任务回复验收失败且已耗尽重试次数：${lastErrorMessage}`,
+          apiRetriesExhausted: false,
+          validationRetriesExhausted: true,
+          attempts: attemptsUsed,
           stage: taskStage,
           order: normalizedTask.order ?? 0,
         };
@@ -1147,6 +1186,22 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       const exhaustedTasks = stageFailedResults.filter((result: any) => result.apiRetriesExhausted === true);
       if (stageFailedResults.length > 0) {
         const failedTaskNames = stageFailedResults.map((result: any) => result.taskName || result.taskId || '未命名任务').join('、');
+        let stageErrorMessage: string;
+        if (exhaustedTasks.length > 0) {
+          const lastReason = exhaustedTasks
+            .map((result: any) => String(result.error || '').trim())
+            .filter(Boolean)
+            .join('；') || 'API 调用失败';
+          stageErrorMessage = `剧情推进 API 调用失败（${failedTaskNames}）：${lastReason}，后续阶段与正文发送已停止。`;
+        } else if (validationFailures.length > 0) {
+          stageErrorMessage = `剧情任务未通过验收（${failedTaskNames}），后续阶段与正文发送已停止。`;
+        } else {
+          const otherReasons = stageFailedResults
+            .map((result: any) => String(result.error || '').trim())
+            .filter(Boolean)
+            .join('；');
+          stageErrorMessage = `剧情任务执行失败（${failedTaskNames}）${otherReasons ? `：${otherReasons}` : ''}，后续阶段与正文发送已停止。`;
+        }
         return {
           finalMessage: null as string | null,
           successfulResults,
@@ -1156,7 +1211,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           abortedByStageFailure: true,
           apiRetriesExhausted: exhaustedTasks.length > 0,
           failedStage: stageGroup.stage,
-          errorMessage: `剧情任务未通过验收（${failedTaskNames}），后续阶段与正文发送已停止。`,
+          errorMessage: stageErrorMessage,
         };
       }
 

@@ -258,7 +258,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                     const jsonData = JSON.parse(jsonPart);
                     args = [...initialArgs, jsonData];
                 } catch (jsonError) {
-                    logError_ACU(`Primary JSON parse failed for: "${jsonPart}". Attempting sanitization pipeline...`, jsonError);
+                    logDebug_ACU(`Primary JSON parse failed for: "${jsonPart}". Attempting sanitization pipeline...`, jsonError);
 
                     const originalLooseObjectResult = coerceLooseRowObject_ACU(jsonPart);
                     if (originalLooseObjectResult.success) {
@@ -267,7 +267,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                     } else {
                         const sanitizeResult = sanitizeJsonPipeline_ACU(jsonPart);
                         if (!sanitizeResult.success) {
-                            logError_ACU(`JSON sanitization pipeline failed for: "${jsonPart}"`, new Error(sanitizeResult.error || 'Unknown sanitization error'));
+                            logWarn_ACU(`JSON sanitization pipeline failed for: "${jsonPart}"`, new Error(sanitizeResult.error || 'Unknown sanitization error'));
                             throw jsonError;
                         }
 
@@ -286,8 +286,8 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                                 const sanitizedPreview = sanitizeResult.result.length > 400
                                     ? `${sanitizeResult.result.slice(0, 400)}...`
                                     : sanitizeResult.result;
-                                logError_ACU(`Sanitized JSON parse failed after layers [${sanitizeResult.layersApplied.join(', ') || 'none'}]: "${sanitizedPreview}"`, sanitizedJsonError);
-                                logError_ACU(`[JSON Sanitization] Loose row object recovery failed. Original: ${originalLooseObjectResult.error || 'Unknown'}; Sanitized: ${looseObjectResult.error || 'Unknown'}`);
+                                logWarn_ACU(`Sanitized JSON parse failed after layers [${sanitizeResult.layersApplied.join(', ') || 'none'}]: "${sanitizedPreview}"`, sanitizedJsonError);
+                                logWarn_ACU(`[JSON Sanitization] Loose row object recovery failed. Original: ${originalLooseObjectResult.error || 'Unknown'}; Sanitized: ${looseObjectResult.error || 'Unknown'}`);
                                 throw sanitizedJsonError;
                             }
                         }
@@ -301,14 +301,18 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         }
     };
 
+    const parsedCommandEntries = finalCommandLines.map((line) => ({
+        line,
+        parsed: parseTableEditCommandLine_ACU(line),
+    }));
+
     // 总结表/总体大纲同步新增检查
     let summaryInsertCount = 0;
     let outlineInsertCount = 0;
     const standardizedFillEnabled = settings_ACU?.standardizedTableFillEnabled !== false;
     if (standardizedFillEnabled) {
-        finalCommandLines.forEach(line => {
+        parsedCommandEntries.forEach(({ parsed }) => {
             try {
-                const parsed = parseTableEditCommandLine_ACU(line);
                 if (!parsed || parsed.command !== 'insertRow') return;
                 const tableIndex = parsed.args?.[0];
                 const table = sheets[tableIndex];
@@ -347,8 +351,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
     };
 
     // 逐条应用编辑指令
-    finalCommandLines.forEach(line => {
-        const parsed = parseTableEditCommandLine_ACU(line);
+    parsedCommandEntries.forEach(({ line, parsed }) => {
         if (!parsed) {
             logWarn_ACU(`Skipping malformed or truncated command line: "${line}"`);
             return;

@@ -9,23 +9,40 @@ export const WORLD_GUIDANCE_SIGNAL_MAX_CHARS_ACU = 80 as const;
 export type WorldSimulationTaskStatus_ACU = 'drafting' | 'paused' | 'running' | 'stopping_after_inflight' | 'completed' | 'abandoned' | 'failed';
 export type WorldSimulationStageStatus_ACU = 'planning' | 'running' | 'completed' | 'abandoned' | 'failed';
 export type WorldSimulationTriggerKind_ACU = 'assistant_completed' | 'agent_chat_message';
-export type WorldSimulationErrorCode_ACU =
-  | 'WORLD_SIMULATION_ENVELOPE_INVALID'
-  | 'WORLD_SIMULATION_CHAT_UNAVAILABLE'
-  | 'WORLD_SIMULATION_CHAT_CHANGED'
-  | 'WORLD_SIMULATION_ANCHOR_INVALID'
-  | 'WORLD_SIMULATION_ANCHOR_STALE'
-  | 'WORLD_SIMULATION_REVISION_CONFLICT'
-  | 'WORLD_SIMULATION_PERSIST_FAILED'
-  | 'WORLD_SIMULATION_SNAPSHOT_INVALID'
-  | 'WORLD_SIMULATION_EVIDENCE_UNAUTHORIZED'
-  | 'WORLD_SIMULATION_AGENT_PROTOCOL_INVALID'
-  | 'WORLD_SIMULATION_API_PRESET_MISSING'
-  | 'WORLD_SIMULATION_CONFIG_INVALID';
+export const WORLD_SIMULATION_ERROR_CODES_ACU = [
+  'WORLD_SIMULATION_ENVELOPE_INVALID',
+  'WORLD_SIMULATION_CHAT_UNAVAILABLE',
+  'WORLD_SIMULATION_CHAT_CHANGED',
+  'WORLD_SIMULATION_ANCHOR_INVALID',
+  'WORLD_SIMULATION_ANCHOR_STALE',
+  'WORLD_SIMULATION_REVISION_CONFLICT',
+  'WORLD_SIMULATION_PERSIST_FAILED',
+  'WORLD_SIMULATION_SNAPSHOT_INVALID',
+  'WORLD_SIMULATION_EVIDENCE_UNAUTHORIZED',
+  'WORLD_SIMULATION_AGENT_PROTOCOL_INVALID',
+  'WORLD_SIMULATION_API_PRESET_MISSING',
+  'WORLD_SIMULATION_CONFIG_INVALID',
+  'WORLD_SIMULATION_INTERNAL_AI_FAILED',
+  'WORLD_SIMULATION_REQUEST_ABORTED',
+  'WORLD_SIMULATION_RUNTIME_ERROR',
+] as const;
+export type WorldSimulationErrorCode_ACU = typeof WORLD_SIMULATION_ERROR_CODES_ACU[number];
 export type WorldSimulationErrorPhase_ACU = 'load' | 'persist' | 'anchor' | 'agent_persist' | 'agent_loop' | 'agent_delegate' | 'handoff_summary';
 
 export interface WorldSimulationError_ACU { code: WorldSimulationErrorCode_ACU; phase: WorldSimulationErrorPhase_ACU; message: string; retryable: boolean; details?: Record<string, unknown>; }
-export class WorldSimulationValidationError_ACU extends Error { readonly error: WorldSimulationError_ACU; constructor(error: WorldSimulationError_ACU) { super(error.message); this.name = 'WorldSimulationValidationError_ACU'; this.error = error; } }
+export class WorldSimulationValidationError_ACU extends Error {
+  readonly error: WorldSimulationError_ACU;
+  readonly cause?: unknown;
+
+  constructor(error: WorldSimulationError_ACU, options?: { cause?: unknown }) {
+    super(error.message);
+    this.name = 'WorldSimulationValidationError_ACU';
+    this.error = error;
+    if (options && 'cause' in options) {
+      this.cause = options.cause;
+    }
+  }
+}
 export function createWorldSimulationError_ACU(code: WorldSimulationErrorCode_ACU, phase: WorldSimulationErrorPhase_ACU, message: string, retryable = false, details?: Record<string, unknown>): WorldSimulationError_ACU { return details ? { code, phase, message, retryable, details } : { code, phase, message, retryable }; }
 
 export interface WorldSimulationPromptSegment_ACU { role: string; content: string; snapshotTemplate?: string; enabled: boolean; deletable: boolean; pinned: boolean; }

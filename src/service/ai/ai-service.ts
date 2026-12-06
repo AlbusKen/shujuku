@@ -86,7 +86,23 @@ export async function fetchAvailableModels_ACU(apiUrl: string, apiKey: string, c
         let errorMessage = `API端点状态检查失败: ${response.status} ${response.statusText}.`;
         try {
             const errorJson = JSON.parse(errorText);
-            errorMessage += ` 详情: ${errorJson.error || errorJson.message || errorText}`;
+            const rawErr = errorJson?.error;
+            let detail = '';
+            if (typeof rawErr === 'string') {
+                detail = rawErr;
+            } else if (rawErr && typeof rawErr === 'object') {
+                const meta: string[] = [];
+                const errType = rawErr.type ?? rawErr.status;
+                if (typeof errType === 'string' || typeof errType === 'number') meta.push(`type=${errType}`);
+                if (typeof rawErr.code === 'string' || typeof rawErr.code === 'number') meta.push(`code=${rawErr.code}`);
+                const msg = typeof rawErr.message === 'string' ? rawErr.message.trim() : '';
+                detail = `${meta.length ? `[${meta.join(', ')}] ` : ''}${msg}`.trim() || JSON.stringify(rawErr);
+            } else if (typeof errorJson?.message === 'string') {
+                detail = errorJson.message;
+            } else {
+                detail = errorText;
+            }
+            errorMessage += ` 详情: ${detail}`;
         } catch (e) {
             errorMessage += ` 详情: ${errorText}`;
         }

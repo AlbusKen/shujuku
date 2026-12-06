@@ -9,10 +9,12 @@ export interface UiToastPayload_ACU {
     kind: 'info' | 'success' | 'warning' | 'error';
     text: string;
     action?: UiToastAction_ACU;
+    /** 业务错误码（可选），透传给通知汇流口 */
+    code?: string;
 }
 
 export interface UiSurfaceHandlers_ACU {
-    openSettings: () => Promise<boolean>;
+    openSettings: (pageId?: string) => Promise<boolean> | boolean | void | Promise<void>;
     openVisualizer: () => Promise<boolean>;
     refreshVisualizer: () => Promise<void>;
     isVisualizerActive?: () => boolean;
@@ -45,9 +47,10 @@ export function showUiSurfaceToast_ACU(payload: UiToastPayload_ACU): void {
         // 已注册 handler 抛错时继续走汇流口。
     }
     try {
-        notify_ACU(payload.kind, payload.text, payload.action
-            ? { actions: [{ label: payload.action.label, run: payload.action.onClick }] }
-            : {});
+        notify_ACU(payload.kind, payload.text, {
+            ...(payload.action ? { actions: [{ label: payload.action.label, run: payload.action.onClick }] } : {}),
+            ...(typeof payload.code === 'string' && payload.code.trim() ? { code: payload.code.trim() } : {}),
+        });
     } catch (_) {
         // 提示通道不可用：静默，不让提示通道反过来破坏调用方流程。
     }

@@ -1,5 +1,6 @@
 import { USER_PREFILL_CONTENT_ACU } from '../../shared/user-prefill.js';
 import { createSseEventParser_ACU } from '../../shared/sse-event-parser';
+import { throwIfAborted_ACU } from '../../shared/abort-signal';
 /**
  * 续写与推演共用的原生函数调用。
  * 请求走 /api/backends/chat-completions/generate 时，工具定义放在 body.tools，
@@ -502,7 +503,7 @@ export async function readFetchChatTurn_ACU(response: { headers?: { get(name: st
   const contentType = response.headers?.get('content-type') ?? '';
   if ((!streaming || requireComplete && contentType.includes('application/json')) && !contentType.includes('text/event-stream')) {
     const json = await response.json();
-    if (signal?.aborted) throw new Error('Request aborted');
+    throwIfAborted_ACU(signal);
     if (requireComplete) {
       if (!isCompleteChatResponse_ACU(json)) throw new Error('正文响应缺少完整终态，未确认正文。');
       const record = json as Record<string, any>;
@@ -560,7 +561,7 @@ export async function readFetchChatTurn_ACU(response: { headers?: { get(name: st
   });
   try {
     while (true) {
-      if (signal?.aborted) throw new Error('Request aborted');
+      throwIfAborted_ACU(signal);
       const { done, value } = await reader.read();
       if (done) break;
       parser.push(decoder.decode(value, { stream: true }));
@@ -570,7 +571,7 @@ export async function readFetchChatTurn_ACU(response: { headers?: { get(name: st
     parser.end();
     preview();
     if (requireComplete) {
-      if (signal?.aborted) throw new Error('Request aborted');
+      throwIfAborted_ACU(signal);
       if (!completed) throw new Error('正文流在完整终态前结束，未确认正文。');
     }
   } finally {
@@ -579,16 +580,34 @@ export async function readFetchChatTurn_ACU(response: { headers?: { get(name: st
   return { turn: finishChatTurn_ACU(state), usage: state.usage };
 }
 
+function describeCompleteResponseUpstreamError_ACU(record: Record<string, any>): string {
+  const raw = record.error;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim().slice(0, 300);
+  if (raw && typeof raw === 'object') {
+    const meta: string[] = [];
+    const type = raw.type ?? raw.status;
+    if (typeof type === 'string' || typeof type === 'number') meta.push(`type=${type}`);
+    if (typeof raw.code === 'string' || typeof raw.code === 'number') meta.push(`code=${raw.code}`);
+    const msg = typeof raw.message === 'string' ? raw.message.trim() : '';
+    const combined = `${meta.length ? `[${meta.join(', ')}] ` : ''}${msg}`.trim();
+    if (combined) return combined.slice(0, 300);
+  }
+  return '';
+}
+
 /** 仅用于零层完整正文确认；未知终态不推测为成功。 */
 function isCompleteChatResponse_ACU(json: unknown): boolean {
   if (!json || typeof json !== 'object' || Array.isArray(json)) return false;
   const record = json as Record<string, any>;
-  if (record.error || record.type === 'error') throw new Error('正文响应包含上游错误，未确认正文。');
+  if (record.error || record.type === 'error') {
+    const detail = describeCompleteResponseUpstreamError_ACU(record);
+    throw new Error(`正文响应返回上游错误${detail ? `（${detail}）` : ''}，未确认正文。`);
+  }
   const choice = Array.isArray(record.choices) ? record.choices[0] : undefined;
   const candidate = Array.isArray(record.candidates) ? record.candidates[0] : undefined;
   const reason = choice?.finish_reason ?? record.stop_reason ?? record.delta?.stop_reason ?? candidate?.finishReason;
   if (reason !== undefined && reason !== null && !['stop', 'end_turn', 'stop_sequence', 'STOP'].includes(reason)) {
-    throw new Error('正文响应未正常完成，未确认正文。');
+    throw new Error(`正文响应未正常完成（finish_reason=${String(reason)}），未确认正文。`);
   }
   if (choice?.message?.tool_calls?.length || choice?.delta?.tool_calls?.length
     || record.content_block?.type === 'tool_use' || record.content?.some?.((part: any) => part?.type === 'tool_use')

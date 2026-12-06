@@ -61,6 +61,12 @@ export function summarizePlotRuntimeScope_ACU(scope: PlotRuntimeScope_ACU) {
   };
 }
 
+function extractSafeErrorMessage_ACU(error: any): string {
+  const raw = typeof error?.message === 'string' ? error.message.trim() : '';
+  if (!raw) return '';
+  return raw.length > 300 ? `${raw.slice(0, 300)}…` : raw;
+}
+
 export function summarizePlotRuntimeError_ACU(error: any) {
   if (isStrictLorebookReadError_ACU(error)) {
     return { category: 'strict_lorebook_read', ...summarizeStrictLorebookReadError_ACU(error) };
@@ -71,13 +77,71 @@ export function summarizePlotRuntimeError_ACU(error: any) {
   if (isLorebookReadAbortedError_ACU(error)) {
     return { category: 'aborted' };
   }
-  let category = 'unknown';
-  if (error && typeof error === 'object' && typeof error.name === 'string') {
-    const name = error.name;
+  if (error && typeof error === 'object') {
+    const name = typeof error.name === 'string' ? error.name : '';
+    const code = typeof error.code === 'string' || typeof error.code === 'number' ? error.code : undefined;
+    const rawMsg = extractSafeErrorMessage_ACU(error);
+    const statusMatch = rawMsg.match(/\bHTTP\s+(\d{3})\b/i) || rawMsg.match(/API\s*请求失败[:：]\s*(\d{3})\b/);
+    const status = typeof error.status === 'number' && Number.isFinite(error.status)
+      ? error.status
+      : (typeof error.httpStatus === 'number' && Number.isFinite(error.httpStatus)
+          ? error.httpStatus
+          : (statusMatch ? Number(statusMatch[1]) : undefined));
+
     if (name === 'CharacterLorebookScopeChangedError_ACU' || name === 'CharacterWorldbookApiUnavailableError_ACU' || name === 'CharacterWorldbookBindingContractError_ACU') {
       return { category: 'character_binding', name };
     }
+    if (name === 'ApiPresetUnresolvedError_ACU' || code === 'API_PRESET_UNRESOLVED') {
+      return {
+        category: 'preset_unresolved',
+        ...(name ? { name } : {}),
+        code: code ?? 'API_PRESET_UNRESOLVED',
+        ...(rawMsg ? { message: rawMsg } : {}),
+      };
+    }
+    if (status !== undefined) {
+      return {
+        category: 'http_error',
+        status,
+        ...(name ? { name } : {}),
+        ...(code !== undefined ? { code } : {}),
+        ...(rawMsg ? { message: rawMsg } : {}),
+      };
+    }
+    if (name === 'TimeoutError') {
+      return {
+        category: 'timeout',
+        name,
+        ...(rawMsg ? { message: rawMsg } : {}),
+      };
+    }
+    if (name === 'AbortError') {
+      return { category: 'aborted', name };
+    }
+    if (code !== undefined) {
+      return {
+        category: 'coded_error',
+        code,
+        ...(name ? { name } : {}),
+        ...(rawMsg ? { message: rawMsg } : {}),
+      };
+    }
+    if (name === 'TypeError' || /failed to fetch|fetch failed|network ?error|econnrefused|econnreset|etimedout|socket hang up/i.test(rawMsg)) {
+      return {
+        category: 'network_error',
+        ...(name ? { name } : {}),
+        ...(rawMsg ? { message: rawMsg } : {}),
+      };
+    }
+    if (name && name !== 'Error') {
+      return {
+        category: 'runtime_error',
+        name,
+        ...(rawMsg ? { message: rawMsg } : {}),
+      };
+    }
   }
+  let category = 'unknown';
   if (isTransientLorebookNotFoundError_ACU(error)) {
     category = 'lorebook_not_found';
   }

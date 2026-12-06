@@ -62,6 +62,39 @@ describe('plot-runtime-scope', () => {
     expect(summary).toEqual({ category: 'unknown' });
     expect(JSON.stringify(summary)).not.toContain(sensitiveText);
   });
+
+  it('HTTP/超时/预设缺失/网络错误保留状态码与错误详情，不再抹平为 unknown', () => {
+    expect(summarizePlotRuntimeError_ACU(Object.assign(new Error('API 请求失败: 401 — invalid key'), {
+      name: 'AgentApiHttpError_ACU',
+      status: 401,
+    }))).toMatchObject({
+      category: 'http_error',
+      status: 401,
+      name: 'AgentApiHttpError_ACU',
+      message: expect.stringContaining('401'),
+    });
+
+    expect(summarizePlotRuntimeError_ACU(Object.assign(new Error('API 请求超时（30 秒）'), {
+      name: 'TimeoutError',
+    }))).toMatchObject({
+      category: 'timeout',
+      name: 'TimeoutError',
+    });
+
+    expect(summarizePlotRuntimeError_ACU(Object.assign(new Error('API 预设「剧情」不存在'), {
+      name: 'ApiPresetUnresolvedError_ACU',
+      code: 'API_PRESET_UNRESOLVED',
+    }))).toMatchObject({
+      category: 'preset_unresolved',
+      code: 'API_PRESET_UNRESOLVED',
+    });
+
+    expect(summarizePlotRuntimeError_ACU(new TypeError('Failed to fetch'))).toMatchObject({
+      category: 'network_error',
+      name: 'TypeError',
+      message: 'Failed to fetch',
+    });
+  });
 });
 
   it('preflight 阶段错误摘要透传保留 phase/subphase/category 与 strict 白名单字段，不复制宿主正文/堆栈', () => {

@@ -15,6 +15,7 @@
  */
 
 import { getHostRequestHeaders_ACU } from '../../../data/gateways/ai-gateway';
+import { abortWithReason_ACU, getAbortReason_ACU } from '../../../shared/abort-signal';
 import { isTauriTavernHost_ACU } from '../../../shared/host-detect';
 import type { ContinuationWebResearchSettings_ACU, ContinuationWebSearchProvider_ACU } from '../model';
 import type { AgentWebRefSource_ACU, AgentWebRefStatus_ACU } from './agent-model';
@@ -210,9 +211,17 @@ export class AgentWebClient_ACU {
   /** 直连 fetch（百科 API），带超时。 */
   private async fetchDirect_ACU(url: string, init?: RequestInit): Promise<Response> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), WEB_REQUEST_TIMEOUT_MS_ACU);
+    const timeoutSeconds = Math.round(WEB_REQUEST_TIMEOUT_MS_ACU / 1000);
+    const timer = setTimeout(() => {
+      const timeoutError = new Error(`请求超时（${timeoutSeconds}s）`);
+      timeoutError.name = 'TimeoutError';
+      abortWithReason_ACU(controller, timeoutError);
+    }, WEB_REQUEST_TIMEOUT_MS_ACU);
     try {
       return await this.dependencies.fetch(url, { ...init, signal: controller.signal });
+    } catch (error) {
+      if (controller.signal.aborted) throw getAbortReason_ACU(controller.signal, `请求超时（${timeoutSeconds}s）`);
+      throw error;
     } finally {
       clearTimeout(timer);
     }

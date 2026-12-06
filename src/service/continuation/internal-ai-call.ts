@@ -1,4 +1,4 @@
-import { callAIChatTurn_ACU, callAIWithResolvedPreset_ACU, type AiUsageMetadata_ACU } from '../ai/api-call';
+import { callAIChatTurn_ACU, callAIWithResolvedPreset_ACU, isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU, type AiUsageMetadata_ACU } from '../ai/api-call';
 import type { AiChatTurn_ACU, AiNativeToolDefinition_ACU } from '../ai/native-tool';
 import type { ContinuationResolvedApiPreset_ACU } from './api-preset';
 import { buildOpenAiPromptCacheKey_ACU, supportsExplicitOpenAiCacheKey_ACU } from '../ai/prompt-cache';
@@ -130,9 +130,10 @@ function defaultWait_ACU(ms: number): Promise<void> {
  */
 export function isRetryableContinuationTransportError_ACU(error: unknown): boolean {
   if (error instanceof ContinuationValidationError_ACU) return false;
+  if (isApiPresetUnresolvedError_ACU(error)) return false;
   if (error instanceof DOMException && error.name === 'AbortError') return false;
   if (error instanceof Error && error.name === 'AbortError') return false;
-  return true;
+  return isRetryableAiRequestError_ACU(error);
 }
 
 /**

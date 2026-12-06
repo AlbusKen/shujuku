@@ -1,11 +1,14 @@
 import { buildDefaultWorldSimulationEnvelope_ACU } from './defaults';
 import type { WorldSimulationTargetAnchor_ACU, WorldSimulationCommitCandidate_ACU, WorldSimulationMainLoopResult_ACU } from './agent/agent-model';
 import { buildWorldSimulationProjection_ACU } from './simulation-projection';
+import { isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU } from '../ai/api-call';
 import {
   createWorldSimulationError_ACU,
+  WORLD_SIMULATION_ERROR_CODES_ACU,
   WorldSimulationValidationError_ACU,
   type WorldSimulationEnvelope_ACU,
   type WorldSimulationError_ACU,
+  type WorldSimulationErrorCode_ACU,
   type WorldSimulationLedgerModule_ACU,
   type WorldSimulationRunIdentity_ACU,
   type WorldSimulationStagePlan_ACU,
@@ -118,13 +121,73 @@ function assertRunCurrent_ACU(envelope: WorldSimulationEnvelope_ACU | null, iden
   if (envelope.ledger.revision !== expectedRevision) throw new Error('WORLD_SIMULATION_LEDGER_STALE');
 }
 
+const WORLD_SIMULATION_STALE_CONFLICT_MESSAGES_ACU = new Set([
+  'WORLD_SIMULATION_RUN_STALE',
+  'WORLD_SIMULATION_STAGE_STALE',
+  'WORLD_SIMULATION_LEDGER_STALE',
+]);
+
 function errorFromUnknown_ACU(error: unknown): WorldSimulationError_ACU {
   if (error instanceof WorldSimulationValidationError_ACU) return error.error;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  const trimmedMessage = message.trim();
+  const errorName = error instanceof Error ? error.name : '';
+  const candidate = error && typeof error === 'object'
+    ? error as { status?: unknown; httpStatus?: unknown; code?: unknown }
+    : {};
+  const status = typeof candidate.status === 'number' && Number.isFinite(candidate.status)
+    ? candidate.status
+    : (typeof candidate.httpStatus === 'number' && Number.isFinite(candidate.httpStatus) ? candidate.httpStatus : undefined);
+  const causeCode = typeof candidate.code === 'string' && candidate.code.trim() ? candidate.code.trim() : undefined;
+
+  if (WORLD_SIMULATION_STALE_CONFLICT_MESSAGES_ACU.has(trimmedMessage)) {
+    return createWorldSimulationError_ACU('WORLD_SIMULATION_REVISION_CONFLICT', 'agent_loop', trimmedMessage, false);
+  }
+  if (isApiPresetUnresolvedError_ACU(error) || causeCode === 'API_PRESET_UNRESOLVED') {
+    return createWorldSimulationError_ACU(
+      'WORLD_SIMULATION_API_PRESET_MISSING',
+      'agent_loop',
+      trimmedMessage || '格林推演 API 预设无法解析',
+      false,
+      causeCode ? { causeCode } : undefined,
+    );
+  }
+  if (errorName === 'AbortError' || trimmedMessage === 'Request aborted' || trimmedMessage === '请求已取消') {
+    return createWorldSimulationError_ACU(
+      'WORLD_SIMULATION_REQUEST_ABORTED',
+      'agent_loop',
+      trimmedMessage || '格林推演请求已中止',
+      false,
+    );
+  }
+  const hasHttpOrAiSignal = status !== undefined
+    || errorName === 'TimeoutError'
+    || errorName === 'AgentApiHttpError_ACU'
+    || /\bHTTP\s+\d{3}\b/i.test(trimmedMessage)
+    || /API\s*请求失败|返回上游错误|返回了\s*HTML|failed to fetch|fetch failed|network ?error|timed out|请求超时|socket hang up|econnrefused|econnreset|etimedout/i.test(trimmedMessage)
+    || isRetryableAiRequestError_ACU(error);
+  if (hasHttpOrAiSignal) {
+    const details: Record<string, unknown> = {};
+    if (status !== undefined) details.status = status;
+    if (causeCode) details.causeCode = causeCode;
+    if (errorName) details.errorName = errorName;
+    return createWorldSimulationError_ACU(
+      'WORLD_SIMULATION_INTERNAL_AI_FAILED',
+      'agent_loop',
+      trimmedMessage || '格林推演内部 AI 调用失败',
+      isRetryableAiRequestError_ACU(error),
+      Object.keys(details).length ? details : undefined,
+    );
+  }
+  if ((WORLD_SIMULATION_ERROR_CODES_ACU as readonly string[]).includes(trimmedMessage)) {
+    return createWorldSimulationError_ACU(trimmedMessage as WorldSimulationErrorCode_ACU, 'agent_loop', trimmedMessage, false);
+  }
   return createWorldSimulationError_ACU(
-    'WORLD_SIMULATION_REVISION_CONFLICT',
+    'WORLD_SIMULATION_RUNTIME_ERROR',
     'agent_loop',
-    error instanceof Error ? error.message : String(error),
+    trimmedMessage || '格林推演运行时异常',
     false,
+    errorName || causeCode ? { ...(errorName ? { errorName } : {}), ...(causeCode ? { causeCode } : {}) } : undefined,
   );
 }
 

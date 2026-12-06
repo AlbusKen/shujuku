@@ -1,5 +1,14 @@
-import { logDebug_ACU, logWarn_ACU } from './utils';
+import { logDebug_ACU, logError_ACU, logWarn_ACU } from './utils';
 import { pushLog } from './log-buffer';
+
+const AUTO_FILL_SKIP_ERROR_REASONS_ACU = new Set<AutoFillSkipReason_ACU>([
+  'execution_failed',
+  'request_failed',
+  'input_preparation_failed',
+  'commit_failed',
+  'staging_runner_unavailable',
+  'refresh_failed',
+]);
 
 const AUTO_FILL_SKIP_WARN_REASONS_ACU = new Set<AutoFillSkipReason_ACU>([
   'ambiguous_generated_ai_message',
@@ -104,12 +113,19 @@ function logTriggerSkip_ACU(
   context: AutoFillSkipContext_ACU,
 ): void {
   const detail = { reason, ...pickTriggerContext_ACU(context) };
+  if (AUTO_FILL_SKIP_ERROR_REASONS_ACU.has(reason)) {
+    logError_ACU(`${source} Trigger skipped`, detail);
+    return;
+  }
+  if (AUTO_FILL_SKIP_WARN_REASONS_ACU.has(reason)) {
+    logWarn_ACU(`${source} Trigger skipped`, detail);
+    return;
+  }
   if (source === '[AutoFill]') {
     pushLog('debug', ['[ACU]', `${source} Trigger skipped`, detail]);
     return;
   }
-  const log = AUTO_FILL_SKIP_WARN_REASONS_ACU.has(reason) ? logWarn_ACU : logDebug_ACU;
-  log(`${source} Trigger skipped`, detail);
+  logDebug_ACU(`${source} Trigger skipped`, detail);
 }
 
 function pickTriggerContext_ACU(context: AutoFillSkipContext_ACU): AutoFillSkipContext_ACU {

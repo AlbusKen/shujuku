@@ -1,7 +1,7 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
-import { callAIChatTurn_ACU, callAIWithResolvedPreset_ACU } from '../ai/api-call';
+import { callAIChatTurn_ACU, callAIWithResolvedPreset_ACU, isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU } from '../ai/api-call';
 import { callContinuationInternalAiWithRetry_ACU } from '../continuation/internal-ai-call';
 import { agentNativeTools_ACU, type AiChatTurn_ACU } from '../ai/native-tool';
 import { settings_ACU } from '../runtime/state-manager';
@@ -83,11 +83,16 @@ const WORLD_SIMULATION_RETRY_DELAY_SECONDS_ACU = 3;
 
 function isRetryableWorldSimulationTransportError_ACU(error: unknown): boolean {
   if (error instanceof ZeroLayerError_ACU) return false;
-  if (error instanceof WorldSimulationValidationError_ACU) return false;
+  if (error instanceof WorldSimulationValidationError_ACU) return error.error.retryable === true;
+  if (isApiPresetUnresolvedError_ACU(error)) return false;
   if (error instanceof DOMException && error.name === 'AbortError') return false;
   if (error instanceof Error && error.name === 'AbortError') return false;
-  if (error instanceof Error && error.message === 'WORLD_SIMULATION_RUN_STALE') return false;
-  return true;
+  if (error instanceof Error && (
+    error.message === 'WORLD_SIMULATION_RUN_STALE'
+    || error.message === 'WORLD_SIMULATION_STAGE_STALE'
+    || error.message === 'WORLD_SIMULATION_LEDGER_STALE'
+  )) return false;
+  return isRetryableAiRequestError_ACU(error);
 }
 
 async function invokeWorldSimulationAgent_ACU(
@@ -135,7 +140,7 @@ async function invokeWorldSimulationAgentOnce_ACU(
     });
     if (response.content.trim() || response.toolCalls.length) return response;
     throw new WorldSimulationValidationError_ACU(createWorldSimulationError_ACU(
-      'WORLD_SIMULATION_AGENT_PROTOCOL_INVALID', 'agent_loop', '格林推演 Agent 返回空响应', false, { role },
+      'WORLD_SIMULATION_INTERNAL_AI_FAILED', 'agent_loop', '格林推演 Agent 返回空响应', true, { role, reason: 'empty_response' },
     ));
   } finally {
     settleWorldSimulationInternalAiRequest_ACU(requestId);

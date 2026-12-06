@@ -283,11 +283,48 @@ async function postChatCompletionDirectImpl_ACU(
             try {
                 json = text ? JSON.parse(text) : null;
             } catch {
-                throw new Error(`生成端点返回了无法解析的响应（HTTP ${response.status}）。`);
+                const parseErr = new Error(`生成端点返回了无法解析的响应（HTTP ${response.status}）。`) as Error & { status?: number; providerBody?: string };
+                if (!response.ok) parseErr.status = response.status;
+                const snippet = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+                if (snippet) parseErr.providerBody = snippet;
+                throw parseErr;
             }
             if (!response.ok || json?.error) {
-                const detail = json?.error?.message || (typeof json?.error === 'string' ? json.error : '') || text.slice(0, 300);
-                throw new Error(`API 请求失败: HTTP ${response.status}${detail ? ` ${detail}` : ''}`);
+                const rawErr = json?.error;
+                let detail = '';
+                if (rawErr && typeof rawErr === 'object') {
+                    const meta: string[] = [];
+                    const errType = rawErr.type ?? rawErr.status;
+                    if (typeof errType === 'string' || typeof errType === 'number') meta.push(`type=${errType}`);
+                    if (typeof rawErr.code === 'string' || typeof rawErr.code === 'number') meta.push(`code=${rawErr.code}`);
+                    const errMsg = typeof rawErr.message === 'string' ? rawErr.message.trim() : '';
+                    detail = `${meta.length ? `[${meta.join(', ')}] ` : ''}${errMsg}`.trim() || JSON.stringify(rawErr);
+                } else if (typeof rawErr === 'string') {
+                    detail = rawErr;
+                } else if (typeof json?.message === 'string') {
+                    detail = json.message;
+                } else {
+                    detail = text;
+                }
+                const cleanedDetail = detail
+                    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                const shownDetail = cleanedDetail.length > 300 ? `${cleanedDetail.slice(0, 300)}…` : cleanedDetail;
+                const httpErr = new Error(`API 请求失败: HTTP ${response.status}${shownDetail ? ` ${shownDetail}` : ''}`) as Error & {
+                    status?: number;
+                    providerBody?: string;
+                };
+                if (!response.ok) {
+                    httpErr.status = response.status;
+                } else {
+                    const upstreamStatus = Number(rawErr?.status ?? rawErr?.code);
+                    if (Number.isFinite(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus <= 599) {
+                        httpErr.status = upstreamStatus;
+                    }
+                }
+                if (shownDetail) httpErr.providerBody = shownDetail;
+                throw httpErr;
             }
             return json;
         } finally { observed.finish(); }

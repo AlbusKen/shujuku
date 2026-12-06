@@ -1,5 +1,5 @@
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
-import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import {
     deleteSummaryVectorFlushTask_ACU,
     deleteSummaryVectorFlushTaskStrict_ACU,
@@ -205,7 +205,8 @@ function isAutomaticRebuildTerminalFailure_ACU(reason: string | undefined): bool
         || reason === 'unsupported_replay_base'
         || reason === 'duplicate_row_id'
         || reason === 'target_message_invalid'
-        || reason === 'target_message_not_found';
+        || reason === 'target_message_not_found'
+        || reason === 'embedding_unauthorized';
 }
 
 function clearFlushTimer_ACU(scopeKey: string): void {
@@ -219,7 +220,7 @@ async function markFlushTaskFailure_ACU(
     error: string,
     terminal = false,
     options: { scheduleRetry?: boolean } = {},
-): Promise<void> {
+): Promise<boolean> {
     // P1：claim 后失败（attemptCount 已自增）达到上限时升级为 terminal，
     // 防止确定性失败（如坏文本导致 provider 持续缺向量）无限扣费。
     const attemptCount = Math.max(0, Number(task.attemptCount) || 0);
@@ -260,6 +261,7 @@ async function markFlushTaskFailure_ACU(
         scheduleFlushTaskTimer_ACU(updated);
         logDebug_ACU(`[交火向量索引] flush 失败已自动重排：scope=${task.scopeKey}, attempt=${attemptCount}, delayMs=${retryDelayMs}`);
     }
+    return finalTerminal;
 }
 
 
@@ -558,9 +560,17 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
                     };
                 }
                 const rebuildError = rebuilt.errors.join('; ') || rebuilt.reason || 'automatic_rebuild_failed';
-                const isTerminalFailure = isAutomaticRebuildTerminalFailure_ACU(rebuilt.reason);
-                await markFlushTaskFailure_ACU(task, rebuildError, isTerminalFailure, { scheduleRetry: true });
-                logWarn_ACU(`[交火向量索引] flush 自动重建失败：scope=${task.scopeKey}, reason=${rebuilt.reason || ''}`, rebuildError);
+                if (rebuilt.credentialFingerprint) {
+                    recordCredentialCooldown_ACU(rebuilt.credentialFingerprint, rebuildError);
+                }
+                const isTerminalFailure = rebuilt.retryability === 'terminal'
+                    || isAutomaticRebuildTerminalFailure_ACU(rebuilt.reason);
+                const finalTerminal = await markFlushTaskFailure_ACU(task, rebuildError, isTerminalFailure, { scheduleRetry: true });
+                if (finalTerminal) {
+                    logError_ACU(`[交火向量索引] flush 自动重建终态失败，已停止自动重试：scope=${task.scopeKey}, reason=${rebuilt.reason || ''}`, rebuildError);
+                } else {
+                    logWarn_ACU(`[交火向量索引] flush 自动重建失败：scope=${task.scopeKey}, reason=${rebuilt.reason || ''}`, rebuildError);
+                }
                 return { success: false, reason: rebuilt.reason, result, error: rebuildError };
             }
             const rebuildError = result.errors.join('; ') || result.reason || 'blocked_needs_rebuild';
@@ -607,17 +617,26 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
         // T0c：优先采用 archive 返回的结构化重试性分类（如路径超长 → terminal），
         // 保留既有 reason 硬编码作为兜底，避免 T4 结构化失败落地前遗漏。
         const isTerminalFailure = result.retryability === 'terminal'
+            || result.reason === 'embedding_unauthorized'
             || result.reason === 'summary_vector_index_config_invalid'
             || result.reason === 'target_message_invalid'
             || result.reason === 'target_message_not_found';
-        await markFlushTaskFailure_ACU(task, error, isTerminalFailure, { scheduleRetry: true });
-        logWarn_ACU('[交火向量索引] 防抖 flush 失败:', error);
+        const finalTerminal = await markFlushTaskFailure_ACU(task, error, isTerminalFailure, { scheduleRetry: true });
+        if (finalTerminal) {
+            logError_ACU('[交火向量索引] 防抖 flush 终态失败，已停止自动重试:', error);
+        } else {
+            logWarn_ACU('[交火向量索引] 防抖 flush 失败:', error);
+        }
         return { success: false, reason: result.reason, result, error };
     } catch (error) {
         const message = normalizeErrorMessage_ACU(error);
         if (error instanceof SummaryVectorFlushGenerationInvalidatedError_ACU) return { success: true, skipped: true, reason: 'flush_scope_invalidated' };
-        await markFlushTaskFailure_ACU(task, message, false, { scheduleRetry: true });
-        logWarn_ACU('[交火向量索引] 防抖 flush 异常:', message);
+        const finalTerminal = await markFlushTaskFailure_ACU(task, message, false, { scheduleRetry: true });
+        if (finalTerminal) {
+            logError_ACU('[交火向量索引] 防抖 flush 异常且达到重试上限，已停止自动重试:', message);
+        } else {
+            logWarn_ACU('[交火向量索引] 防抖 flush 异常:', message);
+        }
         return { success: false, reason: 'flush_exception', error: message };
     } finally {
         summaryVectorFlushRunning_ACU.delete(task.scopeKey);

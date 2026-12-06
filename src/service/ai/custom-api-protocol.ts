@@ -62,7 +62,9 @@ const UPSTREAM_ERROR_MESSAGE_LIMIT_ACU = 300;
 
 /** 只取上游错误对象的 type / code / message，供日志分类与用户排查；原始 wire 已由请求日志完整记录。 */
 export function describeProviderUpstreamError_ACU(data: any): string {
-    const raw = data?.error ?? (Array.isArray(data?.errors) ? data.errors[0] : undefined);
+    const raw = data?.error
+        ?? data?.response?.error
+        ?? (Array.isArray(data?.errors) ? data.errors[0] : undefined);
     const fields: string[] = [];
     let message = '';
     if (raw && typeof raw === 'object') {
@@ -74,6 +76,7 @@ export function describeProviderUpstreamError_ACU(data: any): string {
         message = raw;
     }
     if (!raw && typeof data?.status === 'string') fields.push(`status=${data.status}`);
+    if (!raw && typeof data?.message === 'string') message = data.message;
     const trimmed = message.trim();
     const shown = trimmed.length > UPSTREAM_ERROR_MESSAGE_LIMIT_ACU ? `${trimmed.slice(0, UPSTREAM_ERROR_MESSAGE_LIMIT_ACU)}…` : trimmed;
     return `直连 API 返回上游错误${fields.length ? `（${fields.join(', ')}）` : ''}${shown ? `：${shown}` : '。'}`;
@@ -108,7 +111,9 @@ export function normalizeProviderStream_ACU(raw: string, format: CustomApiFormat
         if (!data) continue;
         if (data === '[DONE]') { completed = true; continue; }
         const json = JSON.parse(data);
-        if (json.error || json.type === 'error' || json.type === 'response.failed' || json.event_type === 'error') throw new Error('直连 API 流返回上游错误。');
+        if (json.error || json.type === 'error' || json.type === 'response.failed' || json.event_type === 'error') {
+            throw new Error(describeProviderUpstreamError_ACU(json).replace(/^直连 API 返回上游错误/, '直连 API 流返回上游错误'));
+        }
         if (format === 'openai_responses') {
             if (json.type === 'response.output_text.delta') emit({ content: json.delta });
             if (json.type === 'response.output_item.added' && json.item?.type === 'function_call') emit({ tool_calls: [{ index: json.output_index ?? 0, id: json.item.call_id ?? json.item.id, type: 'function', function: { name: json.item.name, arguments: '' } }] });
