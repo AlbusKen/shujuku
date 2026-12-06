@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   chat: [] as any[],
   save: vi.fn(),
   replay: vi.fn(),
+  bridge: null as unknown,
   flightMode: { enabled: false, enabledAt: 0, hiddenRowIds: [] as string[], bigSummarySheetKey: 'sheet_da_zong_jie' },
   detachedFlightStates: new WeakMap<any[], Record<string, any>>(),
 }));
@@ -40,7 +41,7 @@ vi.mock('../../../src/service/flight-mode/flight-mode-state', () => ({
   },
 }));
 vi.mock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: {} }));
-vi.mock('../../../src/service/table/manual-catch-up-provisional-bridge', () => ({ readActiveProvisionalBridge_ACU: () => null }));
+vi.mock('../../../src/service/table/manual-catch-up-provisional-bridge', () => ({ readActiveProvisionalBridge_ACU: () => mocks.bridge }));
 vi.mock('../../../src/service/table/storage-mode', () => ({ getCurrentStorageMode: () => 'native' }));
 vi.mock('../../../src/service/table/storage-frame-v2-replay', () => ({
   loadTableStateFromFramesV2Detailed_ACU: mocks.replay,
@@ -58,6 +59,8 @@ import {
 } from '../../../src/service/table/native-swipe-table';
 import { getCurrentFlightModeState_ACU, stageFlightModeHiddenRowIds_ACU } from '../../../src/service/flight-mode/flight-mode-state';
 import { getTableDataFingerprint_ACU } from '../../../src/service/table/table-data-upgrade-audit';
+import { clearRuntimeOnlyPendingSheets_ACU, markRuntimeOnlyPendingSheets_ACU } from '../../../src/service/table/runtime-only-pending-state';
+import { clearLogs, getAllLogs, setDebugLogEnabled } from '../../../src/shared/log-buffer';
 
 const scope = { chatKey: 'chat', isolationKey: '', isCurrent: () => true };
 const archiveField = 'TavernDB_ACU_NativeSwipeState';
@@ -102,6 +105,8 @@ async function registerSwipe(body = 'B') {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocks.bridge = null;
+  clearRuntimeOnlyPendingSheets_ACU();
   mocks.flightMode.enabled = false;
   mocks.flightMode.hiddenRowIds = [];
   mocks.flightMode.bigSummarySheetKey = 'sheet_da_zong_jie';
@@ -239,7 +244,7 @@ describe('原生末楼 Swipe 表格视图', () => {
   it('拒绝给没有归属记录的多个旧候选猜测表格归属', async () => {
     mocks.chat[2].swipes.push('X');
     select(1);
-    expect(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe())).toBe('unsupported');
+    expect(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe())).toBe('unsupported_active_body_unknown');
     expect(mocks.save).not.toHaveBeenCalled();
   });
 
@@ -395,7 +400,7 @@ describe('原生末楼 Swipe 表格视图', () => {
       data: view === mocks.chat ? liveData : baseData,
     }));
 
-    expect(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe('B'))).toBe('unsupported');
+    expect(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe('B'))).toBe('unsupported_flight_base');
     expect(mocks.save).not.toHaveBeenCalled();
 
     // 若 liveReplay 存在未收敛兼容修复，同样 fail-closed
@@ -406,7 +411,7 @@ describe('原生末楼 Swipe 表格视图', () => {
         ? { baseKind: 'full_checkpoint', requiresCheckpointConvergence: true, data: baseData }
         : { baseKind: 'full_checkpoint', data: baseData }
     ));
-    expect(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe('B2'))).toBe('unsupported');
+    expect(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe('B2'))).toBe('unsupported_flight_base');
     expect(mocks.save).not.toHaveBeenCalled();
   });
 
@@ -478,4 +483,101 @@ describe('原生末楼 Swipe 表格视图', () => {
     expect(rollback?.tailTag).toBeNull();
     expect(rollback?.isCurrent()).toBe(true);
   });
+
+  describe('拒绝切换时返回具体原因码', () => {
+    it('非 Swipe 路径改写表格帧后，归档指纹过期', async () => {
+      await registerSwipe('B');
+      select(0);
+      mocks.chat[0][tableField] = { '': seedTag(true) };
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('unsupported_archive_stale');
+      expect(mocks.save).toHaveBeenCalledTimes(1);
+    });
+
+    it('现有表格所属候选的正文被改写', async () => {
+      await registerSwipe('B');
+      const reply = mocks.chat[2];
+      reply.swipes[1] = 'B 改';
+      reply.mes = 'B 改';
+      expect(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe('C'))).toBe('unsupported_active_body_missing');
+    });
+
+    it('现有表格所属候选的正文在候选中重复', async () => {
+      await registerSwipe('B');
+      mocks.chat[2].swipes[0] = 'B';
+      expect(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe('C'))).toBe('unsupported_active_body_duplicate');
+    });
+
+    it('停止生成后留下的候选不在归档中', async () => {
+      await registerSwipe('B');
+      mocks.chat[2].swipes.push('C 半截');
+      select(2);
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('unsupported_candidate_missing');
+    });
+
+    it('一键追平的临时锚点尚未完成', async () => {
+      await registerSwipe('B');
+      select(0);
+      mocks.bridge = { anchor: 1 };
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('unsupported_provisional_bridge');
+    });
+
+    it('经典表格模式的隐藏行在 Swipe 之外被改动', async () => {
+      mocks.flightMode.enabled = true;
+      mocks.flightMode.hiddenRowIds = ['1'];
+      mocks.replay.mockResolvedValue({ baseKind: 'full_checkpoint', data: {
+        sheet_da_zong_jie: { name: '大总结', content: [['row_id', '总结'], ['1', '阶段一']] },
+      } });
+      await registerSwipe('B');
+      mocks.flightMode.hiddenRowIds = ['1', '9'];
+      select(0);
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('unsupported_flight_hidden_rows');
+    });
+
+    it('候选尚未登记或已登记时不重复处理', async () => {
+      const unregistered = deliverSwipe('B');
+      expect(await refillNativeSwipeTableCandidate_ACU(scope, unregistered, vi.fn())).toBe('unsupported_candidate_not_registered');
+      expect(['updated', 'registered']).toContain(await registerNativeSwipeTableCandidate_ACU(scope, unregistered));
+      expect(await registerNativeSwipeTableCandidate_ACU(scope, unregistered)).toBe('unsupported_candidate_already_registered');
+    });
+
+    it('末楼帧承载无法回滚的检查点', async () => {
+      mocks.chat[2][tableField][''].storageFrame.manualRefillProgress = { cursor: 1 };
+      expect(await registerNativeSwipeTableCandidate_ACU(scope, deliverSwipe('B'))).toBe('unsupported_checkpoint_unrollable');
+      expect(mocks.save).not.toHaveBeenCalled();
+    });
+
+    it('有未保存的表格改动时抛出可操作的错误', async () => {
+      markRuntimeOnlyPendingSheets_ACU({ chatKey: 'chat', isolationKey: '' }, { all: true, sheetKeys: [] });
+      mocks.chat[2].swipe_id = 1;
+      const intent = captureNativeSwipeTableIntent_ACU(mocks.chat, 2)!;
+      await expect(readNativeSwipeWorldbookProjection_ACU(intent, 'chat', '', vi.fn())).rejects.toThrow('当前表格有未保存的改动。');
+      mocks.chat[2].swipes.push('B');
+      select(1);
+      await expect(registerNativeSwipeTableCandidate_ACU(scope, intent)).rejects.toThrow('请先保存表格改动，再切换 Swipe。');
+      expect(mocks.save).not.toHaveBeenCalled();
+    });
+
+    it('末楼候选不可用时记录一条 debug 原因', () => {
+      const reply = mocks.chat[2];
+      setDebugLogEnabled(true);
+      try {
+        clearLogs();
+        reply.tt_swipe_cold = true;
+        expect(hasNativeSwipeCandidateChange_ACU(mocks.chat, 2, '')).toBe(false);
+        delete reply.tt_swipe_cold;
+        reply.swipes.push('');
+        expect(hasNativeSwipeCandidateChange_ACU(mocks.chat, 2, '')).toBe(false);
+        reply.swipes[1] = 'A';
+        select(1);
+        expect(hasNativeSwipeCandidateChange_ACU(mocks.chat, 2, '')).toBe(false);
+        const logs = getAllLogs().map(entry => entry.message).join('\n');
+        expect(logs).toContain('冷 swipe');
+        expect(logs).toContain('候选列表中有空正文');
+        expect(logs).toContain('当前候选正文与其他候选重复');
+      } finally {
+        setDebugLogEnabled(false);
+      }
+    });
+  });
+
 });

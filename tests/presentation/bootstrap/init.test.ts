@@ -18,6 +18,8 @@ const m = vi.hoisted(() => ({
   worldbookLoaded: undefined as undefined | ((lores: Record<string, any[]>) => Promise<void>),
   projectSwipeWorldbook: vi.fn(),
   registerSwipe: vi.fn(),
+  restoreSwipe: vi.fn(),
+  forceSwipeChanged: false,
   currentChatKey: '',
   settings: { plotSettings: {} } as { plotSettings: Record<string, unknown>; worldSimulationPageEnabled?: boolean; plotSendDisguiseDisabled?: boolean },
   api: { chat: [] as any[], chatId: '', eventTypes: { CHAT_CHANGED: 'chat', MESSAGE_DELETED: 'deleted', MESSAGE_SWIPED: 'swiped', MESSAGE_SENT: 'message_sent', MESSAGE_UPDATED: 'message_updated', MESSAGE_RECEIVED: 'message_received', CHARACTER_MESSAGE_RENDERED: 'character_message_rendered', GENERATION_AFTER_COMMANDS: 'after_commands', GENERATION_STARTED: 'generation_started', GENERATION_ENDED: 'generation_ended', GENERATION_STOPPED: 'generation_stopped' }, eventSource: { on: vi.fn(), makeFirst: vi.fn(), makeLast: vi.fn(), emit: vi.fn() } } as any,
@@ -73,10 +75,16 @@ const m = vi.hoisted(() => ({
 vi.mock('../../../src/shared/host-api', () => ({ SillyTavern_API_ACU: m.api, jQuery_API_ACU: m.jquery }));
 vi.mock('../../../src/shared/env', () => ({ topLevelWindow_ACU: { AutoCardUpdaterAPI: { _notifyTableUpdate: m.notify } } }));
 vi.mock('../../../src/presentation/theme/toast', () => ({ showToastr_ACU: vi.fn() }));
-vi.mock('../../../src/service/table/native-swipe-table', async importOriginal => ({
-  ...await importOriginal<typeof import('../../../src/service/table/native-swipe-table')>(),
-  registerNativeSwipeTableCandidate_ACU: m.registerSwipe,
-}));
+vi.mock('../../../src/service/table/native-swipe-table', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/native-swipe-table')>();
+  return {
+    ...actual,
+    registerNativeSwipeTableCandidate_ACU: m.registerSwipe,
+    restoreNativeSwipeTableCandidate_ACU: (...args: any[]) => m.restoreSwipe(...args),
+    hasNativeSwipeCandidateChange_ACU: (...args: Parameters<typeof actual.hasNativeSwipeCandidateChange_ACU>) =>
+      m.forceSwipeChanged || actual.hasNativeSwipeCandidateChange_ACU(...args),
+  };
+});
 vi.mock('../../../src/presentation/triggers/settings-ui-sync/settings-ui-connect', () => ({
   attemptToLoadCoreApis_ACU: vi.fn(() => true),
   handleContentOptimizationEvent_ACU: (...args: any[]) => m.handleNewMessage(...args),
@@ -156,6 +164,8 @@ vi.mock('../../../src/service/continuation/host-generation-bridge-registry', () 
 import { disposePlotPendingDisguise_ACU } from '../../../src/presentation/components/plot-pending-disguise';
 import { showToastr_ACU } from '../../../src/presentation/theme/toast';
 import { clearLogs, getAllLogs, setDebugLogEnabled } from '../../../src/shared/log-buffer';
+import { formatNativeSwipeUnsupportedNotice_ACU } from '../../../src/service/table/native-swipe-table';
+import { logWarn_ACU } from '../../../src/shared/utils';
 
 let reinitialize_ACU: (() => void) | null = null;
 
@@ -628,7 +638,8 @@ describe('mainInitialize_ACU 正文消息事件自动填表接线', () => {
     }));
   });
 
-  it.each(['unchanged', 'unsupported', 'unsupported_checkpoint'])('登记 %s 记录实际跳过原因，装配层只对不支持状态提示', async result => {
+  it.each(['unchanged', 'unsupported_archive_stale', 'unsupported_checkpoint_replay'] as const)(
+    '登记 %s 记录实际跳过原因，装配层只对不支持状态按原因提示', async result => {
     m.currentChatKey = 'chat-a';
     const reply = { is_user: false, mes: 'A', swipe_id: 1, swipes: ['A'] };
     m.api.chat = [{ is_user: true, mes: '用户' }, reply];
@@ -646,8 +657,50 @@ describe('mainInitialize_ACU 正文消息事件自动填表接线', () => {
     expect(logs).toContain(`"diagnosticCode":"${result}"`);
     expect(logs).not.toContain(reply.mes);
     expect(m.autoUpdate).not.toHaveBeenCalled();
-    expect(showToastr_ACU).toHaveBeenCalledTimes(result === 'unchanged' ? 0 : 1);
+    if (result === 'unchanged') expect(showToastr_ACU).not.toHaveBeenCalled();
+    else expect(showToastr_ACU).toHaveBeenCalledExactlyOnceWith('info', formatNativeSwipeUnsupportedNotice_ACU(result), '数据库');
     setDebugLogEnabled(false);
+  });
+
+  describe('MESSAGE_SWIPED 切回已有候选时恢复表格版本', () => {
+    const swipeBack = async () => {
+      m.currentChatKey = 'chat-a';
+      m.api.chat = [{ is_user: true, mes: '用户' }, { is_user: false, mes: 'A', swipe_id: 0, swipes: ['A', 'B'] }];
+      m.forceSwipeChanged = true;
+      try {
+        await m.chatMutationHandlers.get('swiped')!(1);
+      } finally {
+        m.forceSwipeChanged = false;
+      }
+    };
+
+    it('按拒绝原因提示，并把当前楼层交给恢复', async () => {
+      m.restoreSwipe.mockResolvedValueOnce('unsupported_archive_stale');
+      await swipeBack();
+      expect(m.restoreSwipe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        chatKey: 'chat-a', isolationKey: 'test-isolation',
+      }), 1);
+      expect(showToastr_ACU).toHaveBeenCalledExactlyOnceWith(
+        'info', formatNativeSwipeUnsupportedNotice_ACU('unsupported_archive_stale'), '数据库');
+      expect(vi.mocked(showToastr_ACU).mock.calls[0][1]).toContain('删除最新 AI 楼后重新生成');
+    });
+
+    it('普通异常在提示中透传原因并记录错误对象', async () => {
+      const error = new Error('请先保存表格改动，再切换 Swipe。');
+      m.restoreSwipe.mockRejectedValueOnce(error);
+      await swipeBack();
+      expect(logWarn_ACU).toHaveBeenCalledWith('[Swipe] 保存候选表格状态失败。', error);
+      expect(showToastr_ACU).toHaveBeenCalledExactlyOnceWith(
+        'warning', '无法切换当前 Swipe 的表格版本，已保留现有表格。原因：请先保存表格改动，再切换 Swipe。', '数据库');
+    });
+
+    it('AbortError 静默', async () => {
+      m.restoreSwipe.mockRejectedValueOnce(new DOMException('Swipe 候选已变更。', 'AbortError'));
+      await swipeBack();
+      expect(m.restoreSwipe).toHaveBeenCalledOnce();
+      expect(showToastr_ACU).not.toHaveBeenCalled();
+      expect(logWarn_ACU).not.toHaveBeenCalledWith('[Swipe] 保存候选表格状态失败。', expect.anything());
+    });
   });
 
   it('原生 Swipe 读取世界书时等待本轮投影，普通生成仍使用原条目', async () => {

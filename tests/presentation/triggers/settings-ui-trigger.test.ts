@@ -29,6 +29,7 @@ const m = vi.hoisted(() => ({
   getChat: vi.fn(() => [{ is_user: true }, { is_user: false }]),
   preCheck: null as { canProceed: boolean; reason?: string; code?: string } | null,
   schedulingPending: 0,
+  refillSwipe: vi.fn(),
 }));
 
 vi.mock('../../../src/presentation/components/plot-editors', () => ({
@@ -101,6 +102,13 @@ vi.mock('../../../src/service/table/update-orchestrator', () => ({
   executeAutoFillStagingGroups_ACU: m.staging,
   refreshCommittedWorldbook_ACU: m.refreshCommittedWorldbook,
 }));
+vi.mock('../../../src/service/table/native-swipe-table', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../src/service/table/native-swipe-table')>(),
+  refillNativeSwipeTableCandidate_ACU: (...args: any[]) => m.refillSwipe(...args),
+}));
+
+import { formatNativeSwipeUnsupportedNotice_ACU } from '../../../src/service/table/native-swipe-table';
+import { logWarn_ACU } from '../../../src/shared/utils';
 
 async function settleMicrotasks() { await Promise.resolve(); await Promise.resolve(); }
 
@@ -511,6 +519,38 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 逐次串行调度', () => {
     releasePlan();
     await run;
     expect(m.schedulingPending).toBe(0);
+  });
+
+  describe('原生 Swipe 重填分支', () => {
+    const nativeSwipe = { index: 1, message: { is_user: false }, slot: 1, previousBody: 'A' };
+
+    it.each(['unsupported_archive_stale', 'unsupported_candidate_not_registered'] as const)('拒绝原因 %s 按共享文案提示', async reason => {
+      m.refillSwipe.mockReset().mockResolvedValueOnce(reason);
+      const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+      await triggerAutomaticUpdateIfNeeded_ACU(undefined, { nativeSwipe });
+      expect(m.refillSwipe).toHaveBeenCalledOnce();
+      expect(m.executePlan).not.toHaveBeenCalled();
+      expect(m.showToast).toHaveBeenCalledExactlyOnceWith('info', formatNativeSwipeUnsupportedNotice_ACU(reason), '数据库');
+    });
+
+    it('普通异常透传原因并记录错误对象', async () => {
+      const error = new Error('请先保存表格改动，再切换 Swipe。');
+      m.refillSwipe.mockReset().mockRejectedValueOnce(error);
+      const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+      await triggerAutomaticUpdateIfNeeded_ACU(undefined, { nativeSwipe });
+      expect(logWarn_ACU).toHaveBeenCalledWith('[Swipe] 本次 Swipe 填表未完成。', error);
+      expect(m.showToast).toHaveBeenCalledExactlyOnceWith(
+        'warning', '本次 Swipe 填表未完成，请确认当前候选和表格。原因：请先保存表格改动，再切换 Swipe。', '数据库');
+    });
+
+    it('AbortError 静默', async () => {
+      vi.mocked(logWarn_ACU).mockClear();
+      m.refillSwipe.mockReset().mockRejectedValueOnce(new DOMException('Swipe 候选已变更。', 'AbortError'));
+      const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+      await triggerAutomaticUpdateIfNeeded_ACU(undefined, { nativeSwipe });
+      expect(m.showToast).not.toHaveBeenCalled();
+      expect(logWarn_ACU).not.toHaveBeenCalled();
+    });
   });
 
 });

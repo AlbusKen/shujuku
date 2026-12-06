@@ -1,8 +1,9 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
-import { readTailSwipe_ACU } from '../../data/gateways/chat-message-snapshot';
+import { inspectTailSwipe_ACU, readTailSwipe_ACU, type TailSwipeIssue_ACU } from '../../data/gateways/chat-message-snapshot';
 import { cloneIsolatedData_ACU, NATIVE_SWIPE_TABLE_FIELD_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { FlightModeState_ACU } from '../../shared/models/flight-mode-model';
 import { bumpTableReplayGeneration_ACU } from '../../shared/table-replay-generation';
+import { logDebug_ACU } from '../../shared/utils';
 import { getActiveChatStorageIdentity_ACU } from '../chat/chat-service';
 import {
   getCurrentFlightModeState_ACU,
@@ -35,7 +36,65 @@ interface SwipeArchive {
 }
 interface SwipeScope { chatKey: string; isolationKey: string; isCurrent(): boolean }
 export interface NativeSwipeTableIntent_ACU { index: number; message: any; slot: number; previousBody: string }
-export type NativeSwipeTableResult_ACU = 'unchanged' | 'updated' | 'unsupported' | 'unsupported_checkpoint';
+/** 原生 Swipe 表格切换被拒绝的具体原因；值本身也作为诊断码写入日志。 */
+export type NativeSwipeUnsupportedReason_ACU =
+  | 'unsupported_flight_hidden_rows'
+  | 'unsupported_flight_base'
+  | 'unsupported_active_body_unknown'
+  | 'unsupported_active_body_duplicate'
+  | 'unsupported_active_body_missing'
+  | 'unsupported_archive_stale'
+  | 'unsupported_provisional_bridge'
+  | 'unsupported_candidate_missing'
+  | 'unsupported_candidate_not_registered'
+  | 'unsupported_candidate_already_registered'
+  | 'unsupported_checkpoint_unrollable'
+  | 'unsupported_checkpoint_legacy'
+  | 'unsupported_checkpoint_replay';
+export type NativeSwipeTableResult_ACU = 'unchanged' | 'updated' | NativeSwipeUnsupportedReason_ACU;
+
+const UNSUPPORTED_CAUSES_ACU: Record<NativeSwipeUnsupportedReason_ACU, string> = {
+  unsupported_flight_hidden_rows: '经典表格模式的隐藏纪要与该楼 Swipe 归档记录不一致。',
+  unsupported_flight_base: '经典表格模式下无法确认 Swipe 前的隐藏纪要基底（上一候选可能新增了大总结行，或表格回放未收敛）。',
+  unsupported_active_body_unknown: '该楼已有多个候选，但没有记录现有表格属于哪个候选。',
+  unsupported_active_body_duplicate: '该楼有多个候选正文完全相同，无法确定现有表格属于哪个候选。',
+  unsupported_active_body_missing: '现有表格所属的候选正文已被编辑或删除。',
+  unsupported_archive_stale: '该楼的 Swipe 表格归档已过期（在 Swipe 之外改动过表格，例如手动编辑、手动填表或模板覆盖最新层）。'
+    + '目前只能删除最新 AI 楼后重新生成来恢复该楼的表格切换。',
+  unsupported_provisional_bridge: '一键追平尚有未完成的临时锚点。',
+  unsupported_candidate_missing: '当前候选没有对应的表格版本（例如停止生成后留下、未完成登记的候选）。',
+  unsupported_candidate_not_registered: '当前候选尚未登记表格版本。',
+  unsupported_candidate_already_registered: '新候选已被登记为当前表格版本。',
+  unsupported_checkpoint_unrollable: '该楼承载了无法安全回滚的数据库检查点。',
+  unsupported_checkpoint_legacy: '该聊天的表格仍为旧版存储格式。',
+  unsupported_checkpoint_replay: '目标表格版本无法从完整检查点回放。',
+};
+
+export function isNativeSwipeUnsupportedResult_ACU(result: unknown): result is NativeSwipeUnsupportedReason_ACU {
+  return typeof result === 'string' && Object.prototype.hasOwnProperty.call(UNSUPPORTED_CAUSES_ACU, result);
+}
+
+export function describeNativeSwipeUnsupported_ACU(reason: NativeSwipeUnsupportedReason_ACU): string {
+  return UNSUPPORTED_CAUSES_ACU[reason];
+}
+
+/** 自动填表与 Swipe 切换共用的提示文案。 */
+export function formatNativeSwipeUnsupportedNotice_ACU(reason: NativeSwipeUnsupportedReason_ACU): string {
+  return `无法切换当前 Swipe 的表格版本：${UNSUPPORTED_CAUSES_ACU[reason]}已保留现有表格。`;
+}
+
+/** 普通异常的消息可能包含可操作的提示（如先保存表格改动），提示中原样附带。 */
+export function formatNativeSwipeErrorNotice_ACU(summary: string, error: unknown): string {
+  const message = error instanceof Error ? error.message.trim() : '';
+  return message ? `${summary}原因：${message}` : summary;
+}
+
+const TAIL_SWIPE_ISSUE_TEXT_ACU: Partial<Record<TailSwipeIssue_ACU, string>> = {
+  cold_swipe: '宿主未加载该楼的全部候选（冷 swipe）',
+  empty_candidate: '候选列表中有空正文',
+  duplicate_body: '当前候选正文与其他候选重复',
+  body_mismatch: '当前候选与楼层正文不一致',
+};
 
 export function captureNativeSwipeTableIntent_ACU(chat: any[], index: unknown): NativeSwipeTableIntent_ACU | null {
   const selected = readTailSwipe_ACU(chat, index);
@@ -146,8 +205,11 @@ function readArchive(chat: any[], index: number, isolationKey: string): SwipeArc
   };
 }
 
+/** 仅由 MESSAGE_SWIPED 调用，每次切换最多记录一条跳过原因。 */
 export function hasNativeSwipeCandidateChange_ACU(chat: any[], index: unknown, isolationKey: string): boolean {
-  const selected = readTailSwipe_ACU(chat, index);
+  const { selection: selected, issue } = inspectTailSwipe_ACU(chat, index);
+  const issueText = issue && TAIL_SWIPE_ISSUE_TEXT_ACU[issue];
+  if (issueText) logDebug_ACU(`[Swipe] 第 ${String(index)} 楼的原生 Swipe 表格切换已跳过：${issueText}。`, { index, issue });
   if (!selected?.body) return false;
   const archive = readArchive(chat, selected.index, isolationKey);
   if (archive) return archive.activeBody !== selected.body;
@@ -227,22 +289,25 @@ function resolveRollView(
       const activeEntry = archive.entries.find(entry => entry.body === archive.activeBody);
       if (!validHiddenRowIds(archive.baseHiddenRowIds) || !validHiddenRowIds(activeEntry?.hiddenRowIds)
         || !equal(normalizeHiddenRowIds(activeEntry.hiddenRowIds), liveHiddenRowIds)) {
-        return 'unsupported' as const;
+        return 'unsupported_flight_hidden_rows' as const;
       }
       flightBaseHiddenRowIds = normalizeHiddenRowIds(archive.baseHiddenRowIds);
     } else if (!tag) {
       flightBaseHiddenRowIds = [...(liveHiddenRowIds ?? [])];
     }
   }
-  if (!activeBody || swipes.filter(item => item === activeBody).length !== 1
-    || (archive && archive.activeFingerprint !== liveFingerprint)
-    || readActiveProvisionalBridge_ACU(chat, isolationKey)) return 'unsupported' as const;
+  if (!activeBody) return 'unsupported_active_body_unknown' as const;
+  const activeCount = swipes.filter(item => item === activeBody).length;
+  if (activeCount > 1) return 'unsupported_active_body_duplicate' as const;
+  if (activeCount === 0) return 'unsupported_active_body_missing' as const;
+  if (archive && archive.activeFingerprint !== liveFingerprint) return 'unsupported_archive_stale' as const;
+  if (readActiveProvisionalBridge_ACU(chat, isolationKey)) return 'unsupported_provisional_bridge' as const;
   const rollBase = archive ? archive.base[index] : rollTailTag(tag);
-  if (rollBase === undefined) return 'unsupported_checkpoint' as const;
+  if (rollBase === undefined) return 'unsupported_checkpoint_unrollable' as const;
   const base = { ...archive?.base, [index]: rollBase };
   const detached = withFrames(chat, isolationKey, base);
   const mode = storageMode(detached, isolationKey);
-  if (mode === 'legacy-v1') return 'unsupported_checkpoint' as const;
+  if (mode === 'legacy-v1') return 'unsupported_checkpoint_legacy' as const;
   return {
     previousArchive, archive, liveFingerprint, tag, activeBody, base, detached, mode,
     flightMode, liveHiddenRowIds, flightBaseHiddenRowIds,
@@ -310,7 +375,7 @@ export async function readNativeSwipeWorldbookProjection_ACU(
     || selection.slot !== selection.swipes.length) throw new DOMException('Swipe 候选已变更。', 'AbortError');
   if (hasRuntimeOnlyPendingSheets_ACU({ chatKey, isolationKey })) throw new Error('当前表格有未保存的改动。');
   const view = resolveRollView(chat, intent.index, isolationKey, selection.swipes, intent.slot === 1 ? intent.previousBody : undefined);
-  if (typeof view === 'string') throw new Error('无法确认 Swipe 前的表格基底。');
+  if (typeof view === 'string') throw new Error(`无法确认 Swipe 前的表格基底：${describeNativeSwipeUnsupported_ACU(view)}`);
   let baseData: Record<string, any> = {};
   if (view.mode !== 'empty') {
     const replay = await loadTableStateFromFramesV2Detailed_ACU(view.detached, isolationKey, REPLAY_OPTIONS);
@@ -432,6 +497,7 @@ export async function restoreNativeSwipeTableCandidate_ACU(scope: SwipeScope, in
   const archive = readArchive(chat, index, isolationKey);
   if (!archive || archive.activeBody === body) return 'unchanged';
   const candidate = archive.entries.find(entry => entry.body === body);
+  if (!candidate) return 'unsupported_candidate_missing';
   const flightMode = getCurrentFlightModeState_ACU(chat, isolationKey);
   let liveHiddenRowIds: string[] | undefined;
   let candidateHiddenRowIds: string[] | undefined;
@@ -440,20 +506,20 @@ export async function restoreNativeSwipeTableCandidate_ACU(scope: SwipeScope, in
     const activeEntry = archive.entries.find(entry => entry.body === archive.activeBody);
     if (!validHiddenRowIds(archive.baseHiddenRowIds)
       || !validHiddenRowIds(activeEntry?.hiddenRowIds)
-      || !validHiddenRowIds(candidate?.hiddenRowIds)
+      || !validHiddenRowIds(candidate.hiddenRowIds)
       || !equal(normalizeHiddenRowIds(activeEntry.hiddenRowIds), liveHiddenRowIds)) {
-      return 'unsupported';
+      return 'unsupported_flight_hidden_rows';
     }
     candidateHiddenRowIds = normalizeHiddenRowIds(candidate.hiddenRowIds);
   }
-  if (!candidate || archive.activeFingerprint !== fingerprint(chat, isolationKey)
-    || readActiveProvisionalBridge_ACU(chat, isolationKey)) return 'unsupported';
+  if (archive.activeFingerprint !== fingerprint(chat, isolationKey)) return 'unsupported_archive_stale';
+  if (readActiveProvisionalBridge_ACU(chat, isolationKey)) return 'unsupported_provisional_bridge';
   const previousArchive = message[NATIVE_SWIPE_TABLE_FIELD_ACU];
   const next = withFrames(chat, isolationKey, { ...archive.base, ...candidate.frames });
   const saved = await publishCandidate(target, scope, next, {
     ...archive, activeBody: body, activeFingerprint: fingerprint(next, isolationKey),
   }, () => assertUnchanged(target, isolationKey, previousArchive, archive.activeFingerprint, liveHiddenRowIds), undefined, candidateHiddenRowIds);
-  return saved ? 'updated' : 'unsupported_checkpoint';
+  return saved ? 'updated' : 'unsupported_checkpoint_replay';
 }
 
 /** Persist the unfilled candidate before the host can start generating or selecting again. */
@@ -471,7 +537,7 @@ export async function registerNativeSwipeTableCandidate_ACU(
     previousArchive, archive, liveFingerprint, tag, activeBody, base, detached,
     flightMode, liveHiddenRowIds,
   } = view;
-  if (activeBody === body) return 'unsupported';
+  if (activeBody === body) return 'unsupported_candidate_already_registered';
 
   const assertBase = () => assertUnchanged(target, isolationKey, previousArchive, liveFingerprint, liveHiddenRowIds);
   let baseHiddenRowIds: string[] | undefined;
@@ -481,13 +547,13 @@ export async function registerNativeSwipeTableCandidate_ACU(
       const baseReplay = await loadTableStateFromFramesV2Detailed_ACU(detached, isolationKey, REPLAY_OPTIONS);
       assertBase();
       if (baseReplay?.baseKind !== 'full_checkpoint' || baseReplay.requiresCheckpointConvergence || baseReplay.compatibilityRepairs?.length || !baseReplay.data) {
-        return 'unsupported_checkpoint';
+        return 'unsupported_checkpoint_replay';
       }
       baseData = baseReplay.data;
     }
     const flightResolved = await resolveFlightBaseHiddenRowIds(target.chat, view, isolationKey, baseData);
     assertBase();
-    if (!flightResolved.ok) return 'unsupported';
+    if (!flightResolved.ok) return 'unsupported_flight_base';
     baseHiddenRowIds = flightResolved.baseHiddenRowIds;
   }
 
@@ -508,7 +574,7 @@ export async function registerNativeSwipeTableCandidate_ACU(
     ...(flightMode.enabled ? { baseHiddenRowIds: [...(baseHiddenRowIds ?? [])] } : {}),
     entries: [...entries, nextEntry],
   };
-  if (!await publishCandidate(target, scope, detached, next, assertBase, undefined, baseHiddenRowIds)) return 'unsupported_checkpoint';
+  if (!await publishCandidate(target, scope, detached, next, assertBase, undefined, baseHiddenRowIds)) return 'unsupported_checkpoint_replay';
   const hiddenChanged = flightMode.enabled && !equal(liveHiddenRowIds ?? [], baseHiddenRowIds ?? []);
   return next.activeFingerprint === liveFingerprint && !hiddenChanged ? 'registered' : 'updated';
 }
@@ -522,7 +588,8 @@ export async function refillNativeSwipeTableCandidate_ACU(
   const { isolationKey } = scope;
   const archive = readArchive(chat, index, isolationKey);
   const liveFingerprint = fingerprint(chat, isolationKey);
-  if (!archive || archive.activeBody !== body || archive.activeFingerprint !== liveFingerprint) return 'unsupported';
+  if (!archive || archive.activeBody !== body) return 'unsupported_candidate_not_registered';
+  if (archive.activeFingerprint !== liveFingerprint) return 'unsupported_archive_stale';
   const active = archive.entries.find(entry => entry.body === body)!;
   const flightMode = getCurrentFlightModeState_ACU(chat, isolationKey);
   let liveHiddenRowIds: string[] | undefined;
@@ -531,7 +598,7 @@ export async function refillNativeSwipeTableCandidate_ACU(
     if (!validHiddenRowIds(archive.baseHiddenRowIds)
       || !validHiddenRowIds(active.hiddenRowIds)
       || !equal(normalizeHiddenRowIds(active.hiddenRowIds), liveHiddenRowIds)) {
-      return 'unsupported';
+      return 'unsupported_flight_hidden_rows';
     }
   }
   const previousArchive = message[NATIVE_SWIPE_TABLE_FIELD_ACU];
@@ -615,5 +682,5 @@ export async function refillNativeSwipeTableCandidate_ACU(
       return entry;
     }),
   };
-  return await publishCandidate(target, scope, detached, next, assertBase, changedIndices, candidateHiddenRowIds) ? 'updated' : 'unsupported_checkpoint';
+  return await publishCandidate(target, scope, detached, next, assertBase, changedIndices, candidateHiddenRowIds) ? 'updated' : 'unsupported_checkpoint_replay';
 }

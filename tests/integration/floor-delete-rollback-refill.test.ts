@@ -321,9 +321,9 @@ describe('删楼回滚表格与世界书并在重生成时重新填表（端到�
     const blockedIntent = captureNativeSwipeTableIntent_ACU(chat, 2)!;
     chat[2].swipes.push('B');
     chat[2].mes = 'B';
-    expect(await registerNativeSwipeTableCandidate_ACU(scope, blockedIntent)).toBe('unsupported');
+    expect(await registerNativeSwipeTableCandidate_ACU(scope, blockedIntent)).toBe('unsupported_flight_base');
     const fill = vi.fn();
-    expect(await refillNativeSwipeTableCandidate_ACU(scope, blockedIntent, fill)).toBe('unsupported');
+    expect(await refillNativeSwipeTableCandidate_ACU(scope, blockedIntent, fill)).toBe('unsupported_candidate_not_registered');
     expect(fill).not.toHaveBeenCalled();
     expect(saveChat).not.toHaveBeenCalled();
   });
