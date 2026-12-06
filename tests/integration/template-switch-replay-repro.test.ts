@@ -947,7 +947,7 @@ describe('F2 兼容宽容回放结果契约（修正后）', () => {
     expect(sheetKeys(replay.data)).toEqual([OLD_KEY]);
     expect(replay.data[OLD_KEY].content[1]).toEqual(['1', 'SQL改1', 'SQL改1']);
     // 固化确已尝试并因宿主保存失败回滚：历史保持未固化 tolerant 态，且无残迹。
-    expect(mocks.logWarn).toHaveBeenCalledWith(expect.stringContaining('兼容过渡根固化失败'));
+    expect(mocks.logError).toHaveBeenCalledWith(expect.stringContaining('兼容过渡根后台固化失败'));
     expect(hasAnyCompatTransitionCheckpoint()).toBe(false);
   }, 60000);
 
@@ -1074,7 +1074,7 @@ describe('F2 兼容宽容回放结果契约（修正后）', () => {
     expect(summary.status).toBe('recoverable_compat_tolerant_replay');
     expect(summary.requiresConfirmation).toBe(false);
     expect(summary.sourceMessageIndex).toBe(0);
-    expect(summary.message).toContain('兼容宽容回放');
+    expect(summary.message).toContain('兼容宽容模式');
     expect(summary.message).toContain('unknown_operation_kind_skipped:1');
     expect(summary.message).toContain('身份归并=无');
     // 显式恢复是把兼容结果转成权威根的用户入口：诊断即产出经严格探针验证的固化 plan。
@@ -1111,7 +1111,7 @@ describe('F2 兼容宽容回放结果契约（修正后）', () => {
       expect(result.sheetKeys).toEqual([]);
       expect(result.error).toContain('兼容宽容回放');
       expect(hasRuntimeOnlyPendingSheets_ACU(scope)).toBe(true);
-      expect(mocks.logWarn).toHaveBeenCalledWith(expect.stringContaining('兼容只读态'));
+      expect(mocks.logError).toHaveBeenCalledWith(expect.stringContaining('兼容只读态'));
       await flushPendingCompatTransitionFixations_ACU();
       expect(countAppendedLogEntriesOutsideRoot()).toBe(0);
       expect(hasAnyCompatTransitionCheckpoint()).toBe(false);

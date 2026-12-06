@@ -92,6 +92,7 @@ export interface ActivityTask {
   busy: boolean;
   dismissible: boolean;
   action: ActivityTaskAction | null;
+  code?: string;
 }
 
 export interface NoticeHubState {
@@ -306,6 +307,7 @@ export function useTaskActivity(hubState: NoticeHubState): {
       action: task.action
         ? { label: task.action.label, variant: task.action.variant, run: () => runNoticeTaskAction_ACU(task.id) }
         : null,
+      ...(task.code ? { code: task.code } : {}),
     }));
     const signals = [continuation.value, worldSimulation.value].filter((task): task is ActivityTask => !!task);
     return [...fromHub, ...signals];

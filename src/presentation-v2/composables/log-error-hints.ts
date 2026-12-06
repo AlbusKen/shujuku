@@ -598,7 +598,7 @@ const RULES: HintRule[] = [
   },
   {
     id: 'v2-compat-readonly',
-    test: /兼容宽容回放读出|仅可经兼容|compat_tolerant_replay|v2 恢复收敛|固化为过渡根|兼容过渡根/,
+    test: /兼容宽容(?:回放|模式)读出|仅可经兼容|compat_tolerant_replay|v2 恢复收敛|固化为过渡根|兼容过渡根/,
     summary: '聊天里的表格历史只能以兼容（宽容）模式读出：某条历史增量在严格回放时失败（常见是重复插入同一 row_id）。读取仍然正常，但写入、追平和模板提交会被拒绝。',
     steps: [
       '这不是本次 AI 输出的问题，重试生成不会修复历史，所以插件不会自动重试。',
