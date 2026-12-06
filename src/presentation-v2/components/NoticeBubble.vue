@@ -40,7 +40,7 @@
         @keydown.stop
       >
         <summary class="acu-notice-bubble__hint-summary">
-          <code class="acu-notice-bubble__hint-code">{{ errorCodeLabel }}</code>
+          <code v-if="errorCodeLabel" class="acu-notice-bubble__hint-code">{{ errorCodeLabel }}</code>
           <span class="acu-notice-bubble__hint-text">{{ errorHint.summary }}</span>
           <span class="acu-notice-bubble__hint-toggle">怎么处理</span>
         </summary>
@@ -125,39 +125,77 @@ const tone = computed(() => {
 /** 错误始终显示真实内容，不受桌宠工作内容开关影响。 */
 const showRealContent = computed(() => props.showRealWork || tone.value === "error");
 
+/** 调用方随通知或任务传入的业务错误码（如续写的 CONTINUATION_*），只在错误气泡展示。 */
+const noticeCode = computed(() => {
+  const current = props.slide;
+  if (!current || tone.value !== "error") return "";
+  if (current.type === "notice") return current.notice.code || "";
+  if (current.type === "task") {
+    const taskWithCode = props.task as (ActivityTask & { code?: string }) | null;
+    return taskWithCode?.code || "";
+  }
+  return "";
+});
+
 /**
  * 错误气泡附带与运行日志同一套规则的错误代码与处理步骤；
- * 只命中通用兜底时不显示，避免给出与实际原因无关的建议。
+ * 优先取未截断的 rawText 并透传结构化业务码；命中 generic 时给出轻量运行日志引导。
  */
 const errorHint = computed<LogErrorHint | null>(() => {
   const current = props.slide;
   if (!current || tone.value !== "error") return null;
   let source = "";
-  if (current.type === "notice") source = `${current.notice.title} ${current.notice.text}`;
-  else if (current.type === "task") source = `${props.task?.feature || ""} ${props.task?.detail || ""}`;
-  if (!source.trim()) return null;
-  const hint = resolveErrorTextHint(source);
-  return hint.id === "generic" ? null : hint;
+  if (current.type === "notice") {
+    source = `${current.notice.title} ${current.notice.rawText || current.notice.text}`;
+  } else if (current.type === "task") {
+    source = `${props.task?.feature || ""} ${props.task?.detail || ""}`;
+  }
+  const code = noticeCode.value;
+  if (!source.trim() && !code) return null;
+  const hint = resolveErrorTextHint(source, code || undefined);
+  if (hint.id === "generic") {
+    return {
+      ...hint,
+      summary: "请到「高级工具」→「运行日志」查看完整报错详情。",
+      steps: [
+        "打开插件「高级工具」→「运行日志」，查看相邻日志中的完整报错与上下文。",
+        "如果反复出现，到「高级工具」→「运行日志」点「导出」，把日志连同复现步骤反馈给作者。",
+      ],
+    };
+  }
+  return hint;
 });
 
-/** 调用方随通知传入的业务错误码（如续写的 CONTINUATION_*），只在错误气泡展示。 */
-const noticeCode = computed(() => {
-  const current = props.slide;
-  if (!current || current.type !== "notice" || tone.value !== "error") return "";
-  return current.notice.code || "";
-});
+function isRedundantHintCode(businessCode: string, hintCode: string): boolean {
+  if (!businessCode || !hintCode) return false;
+  const biz = businessCode.toUpperCase();
+  const rule = hintCode.toUpperCase();
+  if (biz === rule || rule === "GENERIC") return true;
+  if (biz.startsWith(`${rule}_`)) return true;
+  if (rule === "CONFIG_STORAGE" && (biz.startsWith("CONFIG_STORAGE_") || biz.startsWith("CONFIG_PROFILE_"))) return true;
+  if (rule === "FILL" && (biz.startsWith("MANUAL_UPDATE_") || biz.startsWith("TABLE_UPDATE_"))) return true;
+  return false;
+}
 
-/** 业务错误码在前、规则错误码与 HTTP 状态码在后，例如「CONTINUATION_PERSIST_FAILED · NETWORK_RESET」。 */
+/** 业务错误码在前、规则错误码与 HTTP 状态码在后，同时去除冗余重复码。 */
 const errorCodeLabel = computed(() => {
   const hint = errorHint.value;
-  if (!hint) return noticeCode.value;
-  const parts = [noticeCode.value, hint.code, hint.httpStatus ? `HTTP ${hint.httpStatus}` : ""];
-  return parts.filter(Boolean).join(" · ");
+  const bizCode = noticeCode.value;
+  if (!hint) return bizCode;
+  const ruleCode = isRedundantHintCode(bizCode, hint.code) ? "" : hint.code;
+  const httpLabel = hint.httpStatus && hint.code !== `HTTP_${hint.httpStatus}`
+    ? `HTTP ${hint.httpStatus}`
+    : "";
+  return [bizCode, ruleCode, httpLabel].filter(Boolean).join(" · ");
 });
+
+const hintOpen = ref(false);
 
 /** 展开处理步骤时暂停轮播，方便看完；收起后继续。 */
 function onHintToggle(event: Event): void {
-  emit((event.target as HTMLDetailsElement).open ? "pause" : "resume");
+  const open = (event.target as HTMLDetailsElement).open;
+  hintOpen.value = open;
+  emit(open ? "pause" : "resume");
 }
 
 const heading = computed(() => {
@@ -225,6 +263,8 @@ function toggleDetail(): void {
 }
 
 function onPointerLeave(event: PointerEvent): void {
+  // 展开处理步骤期间不恢复轮播，避免鼠标移出或触屏点按后立即关掉气泡。
+  if (hintOpen.value) return;
   // 触屏点按后会立刻触发 pointerleave；展开期间不因此恢复轮播。
   if (expanded.value && event.pointerType !== "mouse") return;
   emit("resume");
@@ -232,6 +272,7 @@ function onPointerLeave(event: PointerEvent): void {
 
 watch(() => props.slide?.key, () => {
   expanded.value = false;
+  hintOpen.value = false;
 });
 
 function onClose(): void {

@@ -133,13 +133,46 @@ describe("toast-store", () => {
     expect("code" in withoutCode).toBe(false);
   });
 
-  it("静默模式丢弃一次性通知，常驻进度仍登记为任务", async () => {
+  it("update 结束常驻任务时透传 code 与 actions 到 notice-hub", async () => {
     const { store } = await freshStore();
     const hub = await import("../../../src/shared/notice-hub");
+    hub.__resetNoticeHubForTests_ACU();
+
+    const onClick = vi.fn();
+    const id = store.info("正在填表", { durationMs: 0, feature: "手动填表" });
+    expect(id).toBeTruthy();
+
+    store.update(id!, "error", "填表失败", {
+      durationMs: 4000,
+      code: "MANUAL_UPDATE_FAILED",
+      action: { label: "查看日志", onClick },
+    });
+
+    const snapshot = hub.getNoticeHubSnapshot_ACU();
+    expect(snapshot.tasks).toHaveLength(0);
+    expect(snapshot.notices).toHaveLength(1);
+    expect(snapshot.notices[0]).toMatchObject({
+      kind: "error",
+      text: "填表失败",
+      code: "MANUAL_UPDATE_FAILED",
+    });
+    expect(snapshot.notices[0].actions).toHaveLength(1);
+    expect(snapshot.notices[0].actions[0].label).toBe("查看日志");
+    await hub.runNoticeAction_ACU(snapshot.notices[0].actions[0]);
+    expect(onClick).toHaveBeenCalledOnce();
+  });
+
+  it("静默模式丢弃一次性通知但 error 级通知经 notify_ACU 留痕至运行日志，常驻进度仍登记为任务", async () => {
+    const { store } = await freshStore();
+    const [hub, logBuffer] = await Promise.all([
+      import("../../../src/shared/notice-hub"),
+      import("../../../src/shared/log-buffer"),
+    ]);
+    logBuffer._resetForTesting();
     hub.configureNoticeHub_ACU({ isSilent: () => true });
 
     expect(store.success("已保存")).toBeNull();
-    expect(store.error("操作失败")).toBeNull();
+    expect(store.error("操作失败", { code: "SILENT_ERR_CODE" })).toBeNull();
     expect(
       store.warning("需要处理", {
         muteable: false,
@@ -154,5 +187,9 @@ describe("toast-store", () => {
     expect(hub.getNoticeHubSnapshot_ACU().tasks).toEqual([
       expect.objectContaining({ feature: "外部导入", detail: "正在处理", busy: true }),
     ]);
+
+    const errorLogs = logBuffer.getAllLogs().filter((entry) => entry.level === "error");
+    expect(errorLogs.some((entry) => entry.message.includes("SILENT_ERR_CODE") && entry.message.includes("操作失败"))).toBe(true);
+    logBuffer._resetForTesting();
   });
 });

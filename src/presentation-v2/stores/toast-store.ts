@@ -5,6 +5,7 @@ import {
   notify_ACU,
   type NoticeAction_ACU,
   type NoticeTaskHandle_ACU,
+  type NoticeTaskOutcome_ACU,
 } from "../../shared/notice-hub";
 import { acuClearTimeout, acuSetTimeout, type AcuTimerHandle } from "../bootstrap/host-env";
 
@@ -69,7 +70,7 @@ function clearDismissTimer(id: string): void {
   dismissTimers.delete(id);
 }
 
-function endTask(id: string, outcome?: { kind: ToastKind; text: string }): void {
+function endTask(id: string, outcome?: NoticeTaskOutcome_ACU): void {
   const handle = taskHandles.get(id);
   if (!handle) return;
   taskHandles.delete(id);
@@ -93,8 +94,14 @@ export const useToastStore = defineStore("acu-v2-toast", {
       if (!normalizedText) return null;
 
       const durationMs = resolveDuration(kind, options);
-      // 静默模式丢弃一次性通知；常驻进度仍登记为任务（只是不显示），调用方可继续更新。
-      if (durationMs > 0 && isNoticeHubSilent_ACU()) return null;
+      // 静默模式下仍交由 notify_ACU 处理，使 error 级通知能写入运行日志留痕而不蒸发；
+      // 一次性通知静默时不再进入本地 toast 队列，常驻进度仍登记为任务以便后续更新。
+      if (durationMs > 0 && isNoticeHubSilent_ACU()) {
+        const hubOptions: { code?: string } = {};
+        if (options.code) hubOptions.code = options.code;
+        notify_ACU(kind, normalizedText, hubOptions);
+        return null;
+      }
 
       const id = makeToastId();
       const item: ToastItem = {
@@ -182,6 +189,7 @@ export const useToastStore = defineStore("acu-v2-toast", {
           action,
           busy: options.busy !== false,
           dismissible: options.dismissible === true,
+          ...(options.code ? { code: options.code } : {}),
         };
         if (existing && !existing.ended) {
           existing.update(item.text, patch);
@@ -194,7 +202,13 @@ export const useToastStore = defineStore("acu-v2-toast", {
         return;
       }
       if (existing) {
-        endTask(id, { kind: item.kind, text: item.text });
+        const outcome: NoticeTaskOutcome_ACU = {
+          kind: item.kind,
+          text: item.text,
+          ...(options.code ? { code: options.code } : {}),
+          ...(action ? { actions: [action] } : {}),
+        };
+        endTask(id, outcome);
         return;
       }
       const hubOptions: { actions?: NoticeAction_ACU[]; code?: string } = {};

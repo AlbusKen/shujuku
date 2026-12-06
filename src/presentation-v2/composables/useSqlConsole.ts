@@ -67,6 +67,14 @@ function addHistory(sql: string, success: boolean): void {
   ].slice(0, SQL_CONSOLE_MAX_HISTORY);
 }
 
+function formatSqlToastErrorSummary(error: string): string {
+  const firstLine = String(error || '执行失败')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .find(Boolean) || '执行失败';
+  return firstLine.length > 120 ? `${firstLine.slice(0, 120)}…` : firstLine;
+}
+
 export function __resetSqlConsoleHistoryForTests(): void {
   sqlHistory.value = [];
 }
@@ -177,7 +185,8 @@ export function useSqlConsole() {
         const error = mutationResult.errors.join('\n') || commitResult.error || '执行失败';
         result.value = { ...emptyResult(), kind: 'error', elapsedMs, error };
         addHistory(sql, false);
-        toast.error('执行失败，请检查结果区中的错误信息。');
+        toast.error(`SQL 执行失败：${formatSqlToastErrorSummary(error)}`);
+        logError_ACU(`[ACU-V2 SQL Console] execute failed: ${error}`);
         return;
       }
 
@@ -195,7 +204,7 @@ export function useSqlConsole() {
       const error = e?.message || String(e);
       result.value = { ...emptyResult(), kind: 'error', elapsedMs, error };
       addHistory(sql, false);
-      toast.error('执行失败，请检查结果区中的错误信息。');
+      toast.error(`SQL 执行失败：${formatSqlToastErrorSummary(error)}`);
       logError_ACU(`[ACU-V2 SQL Console] execute failed: ${error}`);
     } finally {
       busyAction.value = '';

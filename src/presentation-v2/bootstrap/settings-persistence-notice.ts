@@ -19,7 +19,7 @@ import {
   type SettingsRescueCandidate_ACU,
 } from '../composables/useSettingsRescue';
 
-export type SettingsPersistenceNoticeOptions_ACU = { openShell?: () => unknown };
+export type SettingsPersistenceNoticeOptions_ACU = { openShell?: (pageId?: string) => unknown };
 
 let handle_ACU: NoticeTaskHandle_ACU | null = null;
 let rescueHandle_ACU: NoticeTaskHandle_ACU | null = null;
@@ -32,6 +32,7 @@ function sync_ACU(state: SettingsPersistenceState_ACU): void {
     handle_ACU = beginNoticeTask_ACU('配置保存', {
       detail: SETTINGS_UNSAVED_TEXT_ACU,
       kind: 'error',
+      code: 'CONFIG_STORAGE_UNSAVED',
       busy: false,
       dismissible: false,
       action: { label: '导出当前配置', run: () => { exportSettingsNamespaceBackup_ACU(); } },
@@ -44,7 +45,7 @@ function sync_ACU(state: SettingsPersistenceState_ACU): void {
   current.end(state === 'confirmed' ? { kind: 'success', text: '配置已重新写入磁盘。' } : undefined);
 }
 
-function syncRescue_ACU(candidate: SettingsRescueCandidate_ACU | null, openShell?: () => unknown): void {
+function syncRescue_ACU(candidate: SettingsRescueCandidate_ACU | null, openShell?: (pageId?: string) => unknown): void {
   rescueHandle_ACU?.end();
   rescueHandle_ACU = null;
   if (!candidate) return;
@@ -57,16 +58,17 @@ function syncRescue_ACU(candidate: SettingsRescueCandidate_ACU | null, openShell
   });
 }
 
-function syncRecovery_ACU(codes: string[] | null, openShell?: () => unknown): void {
+function syncRecovery_ACU(codes: string[] | null, openShell?: (pageId?: string) => unknown): void {
   recoveryHandle_ACU?.end();
   recoveryHandle_ACU = null;
   if (!codes) return;
   recoveryHandle_ACU = beginNoticeTask_ACU('配置档', {
     detail: `未找到全局配置记录，存储中仍有配置档：${codes.join('、')}。请在数据管理中选择配置档，选择前不会写入全局配置。`,
-    kind: 'warning',
+    kind: 'error',
+    code: 'CONFIG_PROFILE_RECOVERY_REQUIRED',
     busy: false,
     dismissible: false,
-    action: openShell ? { label: '查看', run: () => { void openShell(); } } : null,
+    action: openShell ? { label: '查看', run: () => { void openShell('data-mgmt'); } } : null,
   });
 }
 
