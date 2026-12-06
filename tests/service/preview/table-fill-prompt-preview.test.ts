@@ -359,10 +359,10 @@ describe('previewTableFillPrompt_ACU', () => {
     expect(mockBuildBody).not.toHaveBeenCalled();
   });
 
-  it('auto forceDirectApi 即使 useMainApi 也构造独立 API 请求体', async () => {
+  it('auto forceDirectApi 不绕过 useMainApi：残留 url/model 时仍不构造自定义请求体（#87）', async () => {
     mockGetApiConfigByPreset.mockReturnValue({ apiMode: 'custom', apiConfig: { url: 'http://localhost', model: 'm', useMainApi: true }, tavernProfile: '', resolved: true } as any);
-    expect((await previewTableFillPrompt_ACU()).requestBody).not.toBeNull();
-    expect(mockBuildBody).toHaveBeenCalledOnce();
+    expect((await previewTableFillPrompt_ACU()).requestBody).toBeNull();
+    expect(mockBuildBody).not.toHaveBeenCalled();
   });
 
   it('预设名 String().trim 且渲染不禁用生产 SQL 读取', async () => {

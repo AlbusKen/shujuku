@@ -2,7 +2,7 @@
  * tests/service/ai/prompt-api-call.test.ts
  * AI API 调用 — prompt 组装 + 流式/非流式响应处理 单元测试
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const {
   mockSettings,
@@ -148,6 +148,8 @@ import {
   handleApiResponse_ACU,
   RetryableAiResponseError_ACU,
 } from '../../../src/service/ai/prompt-builder/prompt-api-call';
+import * as aiGateway from '../../../src/data/gateways/ai-gateway';
+
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -686,6 +688,63 @@ describe('callCustomOpenAI_ACU — useMainApi 模式', () => {
     mockGenerateRaw.mockResolvedValue(42);
     await expect(callCustomOpenAI_ACU({})).rejects.toThrow('未返回预期的文本响应');
   });
+
+  describe('forceDirectApi 不得绕过 useMainApi（#87）', () => {
+    const staleMainApiPreset = {
+      apiMode: 'custom',
+      apiConfig: { sendViaTavern: true, useMainApi: true, url: 'https://stale.example.com', model: 'stale-model', apiKey: 'sk-stale', max_tokens: 4096 },
+      tavernProfile: '',
+    };
+
+    afterEach(() => {
+      vi.mocked(aiGateway.isMainApiChatCompletionAvailable_ACU).mockReturnValue(false);
+    });
+
+    it('残留 url/model 且主连接为 Chat Completion：走主连接文本路径，不触碰独立端点', async () => {
+      mockGetApiConfigByPreset.mockReturnValue(staleMainApiPreset);
+      vi.mocked(aiGateway.isMainApiChatCompletionAvailable_ACU).mockReturnValue(true);
+      vi.mocked(aiGateway.sendMainApiChatCompletionRequest_ACU).mockResolvedValue({ choices: [{ message: { content: '  主连接回复  ' } }] });
+
+      const result = await callCustomOpenAI_ACU({}, null, { forceDirectApi: true, skipProfileSwitch: true });
+
+      expect(result).toBe('主连接回复');
+      expect(aiGateway.sendMainApiChatCompletionRequest_ACU).toHaveBeenCalledTimes(1);
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(mockBuildCustomBody).not.toHaveBeenCalled();
+      expect(mockGenerateRaw).not.toHaveBeenCalled();
+    });
+
+    it('残留 url/model 且主连接非 Chat Completion：走 generateRaw，不触碰独立端点', async () => {
+      mockGetApiConfigByPreset.mockReturnValue(staleMainApiPreset);
+      vi.mocked(aiGateway.isMainApiChatCompletionAvailable_ACU).mockReturnValue(false);
+      mockGenerateRaw.mockResolvedValue('  raw回复  ');
+
+      const result = await callCustomOpenAI_ACU({}, null, { forceDirectApi: true, skipProfileSwitch: true });
+
+      expect(result).toBe('raw回复');
+      expect(mockGenerateRaw).toHaveBeenCalledTimes(1);
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(mockBuildCustomBody).not.toHaveBeenCalled();
+      expect(aiGateway.sendMainApiChatCompletionRequest_ACU).not.toHaveBeenCalled();
+    });
+
+    it('隔离快照启用了主 API：fail-closed 抛错并说明原因，零网络请求', async () => {
+      const request = callCustomOpenAI_ACU({}, null, {
+        isolatedSnapshot: true,
+        forceDirectApi: true,
+        skipProfileSwitch: true,
+        tableApiPreset: 'snap',
+        apiPresetSnapshot: staleMainApiPreset,
+      });
+
+      await expect(request).rejects.toThrow('主 API');
+      await expect(request).rejects.toThrow('无法用于隔离填表');
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(mockGenerateRaw).not.toHaveBeenCalled();
+      expect(aiGateway.sendMainApiChatCompletionRequest_ACU).not.toHaveBeenCalled();
+    });
+  });
+
 });
 
 // ═══ callCustomOpenAI_ACU — custom fetch 模式 ═══
@@ -769,6 +828,56 @@ describe('callCustomOpenAI_ACU — custom fetch 模式', () => {
     await callCustomOpenAI_ACU({ tableDataText: '表格' });
     const overrides = mockBuildCustomBody.mock.calls[mockBuildCustomBody.mock.calls.length - 1][2];
     expect(overrides.responseFormat).toBeUndefined();
+  });
+
+
+  it('useMainApi:false + forceDirectApi 仍直连独立 API（防回归）', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: '直连回复' } }] }),
+    });
+    const result = await callCustomOpenAI_ACU({}, null, { forceDirectApi: true, skipProfileSwitch: true });
+    expect(result).toBe('直连回复');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockGenerateRaw).not.toHaveBeenCalled();
+  });
+
+  it('HTTP 200 + 非流式 {error:{message}} 抛出含上游原因的普通错误，不是可重试响应错误', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ error: { message: 'rate limited' } }),
+    });
+    const request = callCustomOpenAI_ACU({});
+    await expect(request).rejects.toThrow('rate limited');
+    await expect(request).rejects.not.toBeInstanceOf(RetryableAiResponseError_ACU);
+  });
+
+  it('HTTP 200 + 非流式 {error:"..."} 字符串同样抛出上游原因', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ error: 'rate limited' }),
+    });
+    await expect(callCustomOpenAI_ACU({})).rejects.toThrow('API请求失败: rate limited');
+  });
+
+  it('HTTP 200 + SSE 帧内 error 抛出含上游原因的普通错误，不被解析 catch 吞掉', async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      encoder.encode('data: {"choices":[{"delta":{"content":"半截"}}]}\n\n'),
+      encoder.encode('data: {"error":{"message":"rate limited"}}\n\n'),
+    ];
+    let chunkIndex = 0;
+    const mockReader = {
+      read: vi.fn(async () => chunkIndex < chunks.length
+        ? { done: false, value: chunks[chunkIndex++] }
+        : { done: true, value: undefined }),
+      releaseLock: vi.fn(),
+    };
+    mockFetch.mockResolvedValue({ ok: true, body: { getReader: () => mockReader } });
+    const request = callCustomOpenAI_ACU({}, null, { streaming: true });
+    await expect(request).rejects.toThrow('rate limited');
+    await expect(request).rejects.not.toBeInstanceOf(RetryableAiResponseError_ACU);
+    expect(mockReader.releaseLock).toHaveBeenCalled();
   });
 
 });
