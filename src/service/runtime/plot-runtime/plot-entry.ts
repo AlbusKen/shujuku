@@ -23,6 +23,11 @@ function isTaskAbortedError_ACU(error: unknown): boolean {
     || (error as { message?: unknown } | null)?.message === 'TaskAbortedByUser';
 }
 
+/** 规划在途（不论入口是否持有剧情处理租约）；新发送须按忙碌拒绝。 */
+export function isPlotPlanningInFlight_ACU(): boolean {
+  return (runOptimizationLogic_ACU as any).__inFlight === true;
+}
+
   /**
    * 核心优化逻辑（纯 service 层：读数据→业务决策→写数据→构造返回值）。
    */

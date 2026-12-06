@@ -36,6 +36,7 @@ import { logAutoFillSkip_ACU, logContentOptimizationSkip_ACU } from '../../share
 import { markPlotIntercept_ACU, shouldSkipPlotIntercept_ACU } from '../../service/plot/plot-logic';
 import { orchestrateTavernHelperHook_ACU, orchestrateAfterCommandsStrategy1_ACU, orchestrateAfterCommandsStrategy2_ACU } from '../../service/plot/plot-orchestrator';
 import { flushPlotPendingSave_ACU } from '../../service/runtime/plot-runtime/plot-history-preset';
+import { isPlotPlanningInFlight_ACU } from '../../service/runtime/plot-runtime/plot-entry';
 import { forceFlushChatSave_ACU, refreshMessageBlock_ACU, saveChatToHostStrict_ACU } from '../../service/chat/chat-service';
 import { beginHostGenerationUi_ACU, getSendTextareaValue_ACU, releaseHostSendLock_ACU, setSendTextareaValue_ACU, type HostInputWriteFailure_ACU } from '../../shared/host-input';
 import { cancelPendingContentOptimizationEvent_ACU, captureContentOptimizationEventScope_ACU, handleContentOptimizationEvent_ACU } from '../triggers/settings-ui-sync/settings-ui-connect';
@@ -1092,7 +1093,8 @@ export   function mainInitialize_ACU() {
               debug?.step('plot_skip', { reason: params?._qrf_processed_by_hook ? 'already_processed' : 'event_filtered' });
               return;
             }
-            if (isProcessing_Plot_ACU) {
+            // 外部规划在途时不持有剧情处理租约，仍按忙碌拒绝新发送。
+            if (isProcessing_Plot_ACU || isPlotPlanningInFlight_ACU()) {
               debug?.step('plot_skip', { reason: 'busy' });
               if (shouldProcessPlotForGeneration_ACU(type, params, dryRun)) {
                 debug?.finish('plot_blocked', { reason: 'busy' }, false);

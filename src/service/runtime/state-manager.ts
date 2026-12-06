@@ -58,7 +58,25 @@ export const planningGuard_ACU = {
 };
 
 export let abortController_ACU: any = null;
+// 剧情处理忙标志由所有权租约派生：只有持有者能清空，迟到或旁路的释放不能清掉别人的租约。
+let plotProcessingOwner_ACU: symbol | null = null;
 export let isProcessing_Plot_ACU = false;
+
+/** 取得剧情处理租约；已被占用时返回 null。 */
+export function acquirePlotProcessing_ACU(): symbol | null {
+  if (plotProcessingOwner_ACU) return null;
+  const lease = Symbol('plot-processing');
+  plotProcessingOwner_ACU = lease;
+  isProcessing_Plot_ACU = true;
+  return lease;
+}
+
+/** 仅当 lease 仍是当前持有者时释放。 */
+export function releasePlotProcessing_ACU(lease: symbol | null): void {
+  if (!lease || plotProcessingOwner_ACU !== lease) return;
+  plotProcessingOwner_ACU = null;
+  isProcessing_Plot_ACU = false;
+}
 export let tempPlotToSave_ACU: any = null;
 export let pendingFinalGenerationGreenlights_ACU: any[] = [];
 
@@ -365,7 +383,6 @@ export function _set_coreApisAreReady_ACU(v: any) {
 }
 export function _set_allChatMessages_ACU(v: any) { allChatMessages_ACU = v; }
 export function _set_lastTotalAiMessages_ACU(v: any) { lastTotalAiMessages_ACU = v; }
-export function _set_isProcessing_Plot_ACU(v: any) { isProcessing_Plot_ACU = v; }
 export function _set_abortController_ACU(v: any) { abortController_ACU = v; }
 export function _set_tempPlotToSave_ACU(v: any) { tempPlotToSave_ACU = v; }
 export function _set_pendingFinalGenerationGreenlights_ACU(v: any) { pendingFinalGenerationGreenlights_ACU = Array.isArray(v) ? v : []; }

@@ -54,7 +54,8 @@ import {
   _set_coreApisAreReady_ACU,
   _set_allChatMessages_ACU,
   _set_lastTotalAiMessages_ACU,
-  _set_isProcessing_Plot_ACU,
+  acquirePlotProcessing_ACU,
+  releasePlotProcessing_ACU,
   _set_abortController_ACU,
   _set_tempPlotToSave_ACU,
   _set_pendingBaseStatePlacement_ACU,
@@ -429,6 +430,31 @@ describe('getCurrentIsolationKey_ACU', () => {
 });
 
 // ═══ Setter 函数 ═══
+describe('剧情处理租约', () => {
+  it('只有持有者能释放；B 的释放不会清掉 A 持有的租约', async () => {
+    const mod = await import('../../../src/service/runtime/state-manager');
+    const a = acquirePlotProcessing_ACU();
+    expect(a).not.toBeNull();
+    expect(mod.isProcessing_Plot_ACU).toBe(true);
+    // 已被占用时 B 拿不到租约，伪造的旧租约也不能释放 A。
+    const b = acquirePlotProcessing_ACU();
+    expect(b).toBeNull();
+    releasePlotProcessing_ACU(b);
+    releasePlotProcessing_ACU(Symbol('stale'));
+    expect(mod.isProcessing_Plot_ACU).toBe(true);
+    releasePlotProcessing_ACU(a);
+    expect(mod.isProcessing_Plot_ACU).toBe(false);
+    // 重复释放幂等，且释放后可重新取得。
+    releasePlotProcessing_ACU(a);
+    const c = acquirePlotProcessing_ACU();
+    expect(c).not.toBeNull();
+    releasePlotProcessing_ACU(a);
+    expect(mod.isProcessing_Plot_ACU).toBe(true);
+    releasePlotProcessing_ACU(c);
+    expect(mod.isProcessing_Plot_ACU).toBe(false);
+  });
+});
+
 describe('Setter 函数', () => {
   it('_set_settings_ACU 更新 settings', () => {
     const newSettings = { apiConfig: { url: 'http://test' } };
