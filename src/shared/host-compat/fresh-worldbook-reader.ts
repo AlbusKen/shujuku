@@ -130,13 +130,23 @@ export function createFreshWorldbookReader_ACU(getStApi: GetStApi_ACU, loadWorld
         }
         return Object.values(data.entries).map(nativeToOldEntry_ACU);
     }
+    function captureCurrentCharExtraBooks(avatar: unknown): unknown {
+        const raw = loadedModule?.world_info?.charLore;
+        if (raw === undefined) return undefined;
+        if (!Array.isArray(raw)) return '__invalid_char_lore__';
+        if (typeof avatar !== 'string' || !avatar) return undefined;
+        const charName = avatar.replace(/\.[^/.]+$/, '');
+        return raw.find(item => item?.name === charName)?.extraBooks;
+    }
+
     function captureScope(includeBindings = true): string {
         const api = context();
         const id = api?.characterId ?? api?.this_chid;
-        const character = api?.characters?.[Number(id)];
+        const hasCharId = id !== undefined && id !== null && id !== '';
+        const character = hasCharId ? api?.characters?.[Number(id)] : undefined;
         return JSON.stringify([id, api?.groupId, api?.chatId, api?.getCurrentChatId?.(),
             character?.avatar, character?.data?.extensions?.world,
-            includeBindings ? loadedModule?.world_info?.charLore : undefined]);
+            includeBindings ? captureCurrentCharExtraBooks(character?.avatar) : undefined]);
     }
 
     async function getCharWorldbookNames(characterName = 'current') {
