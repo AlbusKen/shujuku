@@ -4,7 +4,7 @@ const harness = vi.hoisted(() => ({ ns: null as any }));
 
 vi.mock('../../../src/data/storage/tavern-storage', () => ({
   TAVERN_SETTINGS_NAMESPACE_ACU: 'ACU__userscript_settings_v1',
-  getTavernSettingsNamespace_ACU: () => harness.ns,
+  readTavernSettingsNamespace_ACU: () => harness.ns,
 }));
 vi.mock('../../../src/data/storage/settings-save-confirm', () => ({
   getSettingsPersistenceSnapshot_ACU: () => ({

@@ -1,4 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  _resetSettingsLoadReadinessForTests_ACU,
+  setSettingsLoadedFromDefaults_ACU,
+  setSettingsServerCheckState_ACU,
+  setSettingsStorageReadyForSave_ACU,
+} from '../../../src/shared/settings-load-readiness';
 
 const {
   mockEntriesByBook,
@@ -1990,6 +1996,55 @@ describe('clearFinalGenerationGreenlights_ACU with strict readContext (T1 baseli
     const scopeChanged = await clearFinalGenerationGreenlights_ACU(scopeChangedCtx);
     expect(scopeChanged.status).toBe('failed');
     expect(scopeChanged.error!.category).toBe('scope_changed');
+  });
+});
+
+describe('#88 clearLegacyPlotAgentWorldbookSnapshot_ACU 旁路写入门禁', () => {
+  it('设置未就绪或处于默认未核实态时，不调用 persistTavernSettings_ACU；就绪且核实后正常持久化', async () => {
+    const setupLegacySnapshot = () => {
+      mockEntriesByBook.set('角色A世界书', [
+        { uid: 1, enabled: false, keys: ['钥匙A'], comment: '普通条目A', content: '内容A' },
+      ]);
+      (settings_ACU as any).plotSettings.agentWorldbookControlSnapshot = {
+        active: true,
+        selectionSignature: 'hash:{"scope":"agent-worldbook-takeover","books":["角色A世界书"]}',
+        createdAt: 1,
+        books: {
+          '角色A世界书': [
+            { uid: 1, previousEnabled: true, previousKeys: ['钥匙A'], commentHash: 'hash:普通条目A' },
+          ],
+        },
+      };
+    };
+
+    // 1) 未就绪
+    _resetSettingsLoadReadinessForTests_ACU();
+    mockPersistSettings.mockClear();
+    setupLegacySnapshot();
+    await restoreWorldbookGreenlights_ACU();
+    expect((settings_ACU as any).plotSettings.agentWorldbookControlSnapshot).toBeUndefined();
+    expect(mockPersistSettings).not.toHaveBeenCalled();
+
+    // 2) 已就绪但默认态未核实
+    _resetSettingsLoadReadinessForTests_ACU();
+    setSettingsStorageReadyForSave_ACU(true);
+    setSettingsLoadedFromDefaults_ACU(true);
+    setSettingsServerCheckState_ACU('required');
+    mockPersistSettings.mockClear();
+    setupLegacySnapshot();
+    await restoreWorldbookGreenlights_ACU();
+    expect((settings_ACU as any).plotSettings.agentWorldbookControlSnapshot).toBeUndefined();
+    expect(mockPersistSettings).not.toHaveBeenCalled();
+
+    // 3) 已就绪且已核实（非默认态）-> 允许调用 persistTavernSettings_ACU
+    _resetSettingsLoadReadinessForTests_ACU();
+    setSettingsStorageReadyForSave_ACU(true);
+    mockPersistSettings.mockClear();
+    setupLegacySnapshot();
+    await restoreWorldbookGreenlights_ACU();
+    expect((settings_ACU as any).plotSettings.agentWorldbookControlSnapshot).toBeUndefined();
+    expect(mockPersistSettings).toHaveBeenCalledTimes(1);
+    _resetSettingsLoadReadinessForTests_ACU();
   });
 });
 
