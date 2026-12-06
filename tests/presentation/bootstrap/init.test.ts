@@ -39,7 +39,7 @@ const m = vi.hoisted(() => ({
   publicCompletionObserver: vi.fn(),
   getInput: vi.fn(), setInput: vi.fn(),
   beginDisguise: vi.fn(), finishDisguise: vi.fn(), abortPlanning: vi.fn(), generate: vi.fn(),
-  markIntercept: vi.fn(), skipIntercept: vi.fn(() => false), stopGeneration: vi.fn(),
+  markIntercept: vi.fn(), skipIntercept: vi.fn(() => false), stopGeneration: vi.fn(), activateSendButtons: vi.fn(),
   jquery: vi.fn(), clearPendingPlot: vi.fn(),
   input: '',
   shouldProcessSummary: vi.fn(),
@@ -278,6 +278,7 @@ beforeEach(() => {
   })));
   m.input = '';
   m.api.stopGeneration = m.stopGeneration;
+  m.api.activateSendButtons = m.activateSendButtons;
   m.api.name1 = '用户';
   m.api.name2 = '角色';
   m.api.chatId = 'chat-a';
@@ -1851,6 +1852,29 @@ describe('向量模式宿主普通发送', () => {
     expect(m.hostEmit).not.toHaveBeenCalledWith('deleted', expect.anything());
     expect(document.body.dataset.generating).toBeUndefined();
     expect(document.querySelector<HTMLElement>('#mes_stop')!.style.display).toBe('none');
+    // 宿主 Generate 无 try/finally：取消从 emit 外层传播后由下一任务解锁 is_send_press，且不经 stopGeneration。
+    expect(m.activateSendButtons).not.toHaveBeenCalled();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(m.activateSendButtons).toHaveBeenCalledTimes(1);
+    expect(m.stopGeneration).not.toHaveBeenCalled();
+  });
+
+  it('取消后下一任务前已有新生成开始时不解锁宿主', async () => {
+    m.api.chat = [];
+    m.input = '取消轮';
+    m.processBeforeGen.mockImplementationOnce(async () => ({ success: false, reason: 'embedding_failed' }));
+    const seq = m.gate.generationSeq;
+    try {
+      const request = hostSend(vi.fn());
+      await expect(request).rejects.toMatchObject({ name: 'AbortError' });
+      // 抛错时已记下序号；宿主随后开始的新生成不能被这次延迟解锁放开。
+      m.gate.generationSeq = seq + 1;
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(m.activateSendButtons).not.toHaveBeenCalled();
+      expect(m.stopGeneration).not.toHaveBeenCalled();
+    } finally {
+      m.gate.generationSeq = seq;
+    }
   });
 
   it.each(['stop', 'signal', 'chat'])('召回等待中%s立即阻断正文，迟到结果不能续发', async cause => {

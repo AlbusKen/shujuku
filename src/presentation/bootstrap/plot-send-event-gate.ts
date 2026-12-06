@@ -5,10 +5,36 @@ interface PlotEventSource_ACU {
   makeLast?: (event: string, listener: (...args: any[]) => any) => unknown;
 }
 
+/**
+ * 宿主 Generate 无 try/finally：取消从 emit 外层抛出后私有的 unblockGeneration 不会执行，is_send_press 永久为 true。
+ * 在取消抛出的同一时刻同步调用以捕获本次生成身份；返回的解锁函数在下一宏任务执行（宿主已从本次 Generate 退出）。
+ * 返回 undefined 表示本次无需解锁。
+ */
+export type HostReleaseFactory_ACU = () => (() => void) | undefined;
+
+export type PlotSendEventGateOptions_ACU = {
+  releaseHost?: HostReleaseFactory_ACU;
+};
+
 const redirects_ACU = new WeakMap<object, (() => void) | null>();
 const installed_ACU = new WeakMap<object, PlotEventSource_ACU['emit']>();
+const plotReleaseHosts_ACU = new WeakMap<object, HostReleaseFactory_ACU | undefined>();
 
-export function installPlotSendEventGate_ACU(source: PlotEventSource_ACU, eventType: string): void {
+/** 解锁失败不得改变取消的传播。 */
+function captureHostRelease_ACU(factory: HostReleaseFactory_ACU | undefined): (() => void) | undefined {
+  try {
+    return factory?.();
+  } catch {
+    return undefined;
+  }
+}
+
+export function installPlotSendEventGate_ACU(
+  source: PlotEventSource_ACU,
+  eventType: string,
+  options: PlotSendEventGateOptions_ACU = {},
+): void {
+  plotReleaseHosts_ACU.set(source, options.releaseHost);
   if (source.emit === installed_ACU.get(source)) return;
   const original = source.emit;
   const wrapper: PlotEventSource_ACU['emit'] = function (this: unknown, event, ...args) {
@@ -19,8 +45,15 @@ export function installPlotSendEventGate_ACU(source: PlotEventSource_ACU, eventT
       if (!params || !redirects_ACU.has(params)) return result;
       const resume = redirects_ACU.get(params);
       redirects_ACU.delete(params);
-      // 下一任务才启动重生成，确保宿主已从本次 await 退出，不再读取输入框。
-      if (resume) setTimeout(resume, 0);
+      const release = captureHostRelease_ACU(plotReleaseHosts_ACU.get(source));
+      // 下一任务才解锁并启动重生成，确保宿主已从本次 await 退出，不再读取输入框；
+      // 先解锁，重生成才不会被宿主残留的 is_send_press 拒绝。
+      if (release || resume) {
+        setTimeout(() => {
+          try { release?.(); } catch { /* 解锁失败不阻断重生成 */ }
+          resume?.();
+        }, 0);
+      }
       const error = new Error('发送前处理已接管本次生成。');
       error.name = 'AbortError';
       throw error;
@@ -37,6 +70,7 @@ export function redirectPlotSendEvent_ACU(params: object, resume: (() => void) |
 
 type HostEventWaitGate_ACU = {
   wait: (...args: any[]) => Promise<void>;
+  releaseHost?: HostReleaseFactory_ACU;
   /** 正经由外层 emit 派发的事件首参及其计数；兜底监听器据此让位。 */
   wrapped: Map<unknown, number>;
   listening: boolean;
@@ -48,6 +82,8 @@ export type HostEventWaitGateOptions_ACU = {
    * 开启后另注册末位监听器，仅在本次派发未经外层包裹时等待；监听器异常会被吞掉，取消须由后续阶段的门阻断。
    */
   listenerFallback?: boolean;
+  /** 等待从外层 emit 传播取消时复位宿主发送锁；兜底监听器吞掉异常，不经过此路径。 */
+  releaseHost?: HostReleaseFactory_ACU;
 };
 
 const waitGates_ACU = new WeakMap<object, Map<string, HostEventWaitGate_ACU>>();
@@ -78,8 +114,9 @@ export function installHostEventWaitGate_ACU(
   let gate = gates.get(eventType);
   if (gate) {
     gate.wait = wait;
+    gate.releaseHost = options.releaseHost;
   } else {
-    const created: HostEventWaitGate_ACU = { wait, wrapped: new Map(), listening: false };
+    const created: HostEventWaitGate_ACU = { wait, releaseHost: options.releaseHost, wrapped: new Map(), listening: false };
     gate = created;
     gates.set(eventType, created);
     const original = source.emit;
@@ -95,7 +132,13 @@ export function installHostEventWaitGate_ACU(
         if (count > 0) created.wrapped.set(key, count);
         else created.wrapped.delete(key);
       }
-      await created.wait(...args);
+      try {
+        await created.wait(...args);
+      } catch (error) {
+        const release = captureHostRelease_ACU(created.releaseHost);
+        if (release) setTimeout(() => { try { release(); } catch { /* 解锁失败不改变取消 */ } }, 0);
+        throw error;
+      }
       return result;
     };
   }
