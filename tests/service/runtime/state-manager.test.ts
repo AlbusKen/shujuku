@@ -431,6 +431,19 @@ describe('getCurrentIsolationKey_ACU', () => {
 
 // ═══ Setter 函数 ═══
 describe('剧情处理租约', () => {
+  it('按序号精确丢弃上下文，丢弃后不再视为在途正文生成', async () => {
+    const mod = await import('../../../src/service/runtime/state-manager');
+    generationGate_ACU.activeGenerations = [];
+    const body = recordGenerationContext_ACU('normal', {}, false);
+    const quiet = recordGenerationContext_ACU('quiet', {}, false);
+    expect(hasActiveContentGeneration_ACU()).toBe(true);
+    expect(mod.discardGenerationContextBySeq_ACU(body.seq)).toBe(body);
+    expect(generationGate_ACU.activeGenerations).toEqual([quiet]);
+    expect(hasActiveContentGeneration_ACU()).toBe(false);
+    expect(mod.discardGenerationContextBySeq_ACU(body.seq)).toBeNull();
+    generationGate_ACU.activeGenerations = [];
+  });
+
   it('只有持有者能释放；B 的释放不会清掉 A 持有的租约', async () => {
     const mod = await import('../../../src/service/runtime/state-manager');
     const a = acquirePlotProcessing_ACU();

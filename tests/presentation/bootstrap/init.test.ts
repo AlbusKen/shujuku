@@ -100,7 +100,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   hasActiveContentGeneration_ACU: () => m.gate.activeGenerations.some(context => !context.dryRun
     && context.type !== 'quiet' && !context.params?.quiet_prompt?.trim()
     && !context.params?.automatic_trigger),
-  get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, currentJsonTableData_ACU: null, getCurrentIsolationKey_ACU: () => 'test-isolation', discardLatestGenerationContext_ACU: vi.fn(() => m.gate.activeGenerations.pop() || null), markUserSendIntent_ACU: vi.fn(), get isProcessing_Plot_ACU() { return m.processingPlot; }, isQuietLikeGeneration_ACU: (...args: any[]) => m.isQuiet(...args), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: (...args: any[]) => m.recordGeneration(...args), recordLastUserSend_ACU: vi.fn(), settings_ACU: m.settings, consumeGenerationContextForEnded_ACU: () => m.consumeGeneration(), evaluatePlotForGeneration_ACU: (...args: any[]) => { const process = m.shouldProcessPlot(...args) === true; return { process, reason: process ? 'fresh_user_message' : 'no_user_trigger' }; }, shouldProcessPlotForGeneration_ACU: (...args: any[]) => m.shouldProcessPlot(...args), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
+  get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, currentJsonTableData_ACU: null, getCurrentIsolationKey_ACU: () => 'test-isolation', discardLatestGenerationContext_ACU: vi.fn(() => m.gate.activeGenerations.pop() || null), discardGenerationContextBySeq_ACU: (seq: number) => { const index = m.gate.activeGenerations.findIndex(context => context.seq === seq); return index < 0 ? null : m.gate.activeGenerations.splice(index, 1)[0]; }, markUserSendIntent_ACU: vi.fn(), get isProcessing_Plot_ACU() { return m.processingPlot; }, isQuietLikeGeneration_ACU: (...args: any[]) => m.isQuiet(...args), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: (...args: any[]) => m.recordGeneration(...args), recordLastUserSend_ACU: vi.fn(), settings_ACU: m.settings, consumeGenerationContextForEnded_ACU: () => m.consumeGeneration(), evaluatePlotForGeneration_ACU: (...args: any[]) => { const process = m.shouldProcessPlot(...args) === true; return { process, reason: process ? 'fresh_user_message' : 'no_user_trigger' }; }, shouldProcessPlotForGeneration_ACU: (...args: any[]) => m.shouldProcessPlot(...args), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
   _set_allChatMessages_ACU: m.setMessages, _set_currentChatFileIdentifier_ACU: (value: string) => { m.currentChatKey = value; m.setChat(value); }, _set_currentJsonTableData_ACU: m.setData, _set_independentTableStates_ACU: m.setTables, acquirePlotProcessing_ACU: vi.fn(() => null), releasePlotProcessing_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: m.setTotal, _set_tempPlotToSave_ACU: m.clearPendingPlot,
 }));
 vi.mock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: vi.fn(), loadSettings_ACU: vi.fn() }));
@@ -1875,6 +1875,29 @@ describe('向量模式宿主普通发送', () => {
       expect(m.stopGeneration).not.toHaveBeenCalled();
     } finally {
       m.gate.generationSeq = seq;
+    }
+  });
+
+  it('取消后解锁时按序号丢弃被取消生成的上下文，不误删其他在途上下文', async () => {
+    m.api.chat = [];
+    m.input = '取消轮';
+    m.processBeforeGen.mockImplementationOnce(async () => ({ success: false, reason: 'embedding_failed' }));
+    const background = { seq: -1, type: 'quiet', params: {}, dryRun: false };
+    m.gate.activeGenerations.length = 0;
+    m.gate.activeGenerations.push(background);
+    try {
+      // 模拟宿主 GENERATION_STARTED 记录本次正文生成。
+      const cancelled = m.recordGeneration('normal', {}, false);
+      expect(cancelled.seq).toBe(m.gate.generationSeq);
+      await expect(hostSend(vi.fn())).rejects.toMatchObject({ name: 'AbortError' });
+      // 宿主不派发 ENDED/STOPPED；解锁前上下文仍在。
+      expect(m.gate.activeGenerations).toContain(cancelled);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(m.activateSendButtons).toHaveBeenCalledTimes(1);
+      expect(m.gate.activeGenerations.some((context: any) => context.seq === cancelled.seq)).toBe(false);
+      expect(m.gate.activeGenerations).toEqual([background]);
+    } finally {
+      m.gate.activeGenerations.length = 0;
     }
   });
 

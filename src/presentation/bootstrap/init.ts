@@ -15,7 +15,7 @@ import { attemptToLoadCoreApis_ACU } from '../triggers/settings-ui-sync/settings
 import { formatHostCapabilities_ACU, getLastHostCapabilities_ACU } from '../../shared/host-compat/tavern-helper-compat';
 import { ensureInitialSeedCheckpoint_ACU, handleChatCompletionReady_ACU, loadPresetAndCleanCharacterData_ACU } from '../../service/runtime/helpers-remaining';
 import { SillyTavern_API_ACU, type ACUMessage } from '../../shared/host-api';
-import { consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessPlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
+import { consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardGenerationContextBySeq_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessPlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU, loadSettings_ACU } from '../../service/settings/settings-service';
 import { resetScriptStateForNewChat_ACU } from '../../service/worldbook/injection-engine';
 import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../../service/agent/agent-worldbook-takeover';
@@ -1026,11 +1026,17 @@ export   function mainInitialize_ACU() {
           };
           // 取消从 emit 外层传播时宿主 Generate 不会解锁 is_send_press。抛错时记下生成序号，
           // 下一任务序号未变（期间没有新生成开始）才解锁，避免把较新的在途生成误判为空闲。
+          // 该路径宿主也不派发 ENDED/STOPPED：解锁后按身份丢弃被取消生成的上下文，
+          // 否则 hasActiveContentGeneration 永久为真。先解锁再丢弃：hideStopButton 若补发 ENDED 会先消费它。
           const releaseHost: HostReleaseFactory_ACU = () => {
             const seq = generationGate_ACU.generationSeq;
+            const context = generationGate_ACU.activeGenerations.find(item => item.seq === seq);
             return () => {
               if (generationGate_ACU.generationSeq !== seq) return;
               releaseHostSendLock_ACU();
+              if (context && generationGate_ACU.activeGenerations.includes(context)) {
+                discardGenerationContextBySeq_ACU(context.seq);
+              }
             };
           };
           if (SillyTavern_API_ACU.eventTypes.USER_MESSAGE_RENDERED) {

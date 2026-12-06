@@ -146,6 +146,16 @@ export function discardLatestGenerationContext_ACU(): GenerationContext_ACU | nu
   return generationGate_ACU.activeGenerations.pop() || null;
 }
 
+/**
+ * 按序号精确丢弃一项未结束上下文。取消从 emit 外层传播时宿主不派发 ENDED/STOPPED，
+ * 只能由解锁方按身份移除，不能 pop 最近一项（可能是其他在途生成）。
+ */
+export function discardGenerationContextBySeq_ACU(seq: number): GenerationContext_ACU | null {
+  const index = generationGate_ACU.activeGenerations.findIndex(context => context.seq === seq);
+  if (index < 0) return null;
+  return generationGate_ACU.activeGenerations.splice(index, 1)[0];
+}
+
 export function isQuietLikeGeneration_ACU(type: any, params: any) {
   if (type === 'quiet') return true;
   if (params && typeof params.quiet_prompt === 'string' && params.quiet_prompt.trim().length > 0) return true;
