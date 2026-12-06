@@ -23,7 +23,7 @@ const m = vi.hoisted(() => ({
   currentChatKey: '',
   settings: { plotSettings: {} } as { plotSettings: Record<string, unknown>; worldSimulationPageEnabled?: boolean; plotSendDisguiseDisabled?: boolean },
   api: { chat: [] as any[], chatId: '', eventTypes: { CHAT_CHANGED: 'chat', MESSAGE_DELETED: 'deleted', MESSAGE_SWIPED: 'swiped', MESSAGE_SENT: 'message_sent', MESSAGE_UPDATED: 'message_updated', MESSAGE_RECEIVED: 'message_received', CHARACTER_MESSAGE_RENDERED: 'character_message_rendered', GENERATION_AFTER_COMMANDS: 'after_commands', GENERATION_STARTED: 'generation_started', GENERATION_ENDED: 'generation_ended', GENERATION_STOPPED: 'generation_stopped' }, eventSource: { on: vi.fn(), makeFirst: vi.fn(), makeLast: vi.fn(), emit: vi.fn() } } as any,
-  gate: { lastUserMessageId: 7 as any, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, lastGeneration: { stale: true } as any, generationSeq: 0, activeGenerations: [] as any[] },
+  gate: { lastUserMessageId: 7 as any, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, userSendIntentArmed: true, lastGeneration: { stale: true } as any, generationSeq: 0, activeGenerations: [] as any[] },
   resetTakeover: vi.fn(), dispose: vi.fn(), setData: vi.fn(), setTables: vi.fn(), setMessages: vi.fn(), setTotal: vi.fn(), setChat: vi.fn(),
   setChatMutationTimer: vi.fn(),
   notify: vi.fn(), resetScript: vi.fn(), loadPreset: vi.fn(), loadAgentControl: vi.fn(), loadMessages: vi.fn(), refresh: vi.fn(),
@@ -33,7 +33,7 @@ const m = vi.hoisted(() => ({
   vectorPlan: null as any,
   processBeforeGen: vi.fn(),
   orchestrate: vi.fn(),
-  strategy1: vi.fn(), strategy2: vi.fn(), shouldProcessPlot: vi.fn(),
+  strategy1: vi.fn(), strategy2: vi.fn(), shouldProcessPlot: vi.fn(), evaluatePlot: vi.fn(), clearUserSendIntent: vi.fn(),
   flushPlot: vi.fn(), saveChat: vi.fn(),
   persistedChat: [] as any[],
   ensureSeed: vi.fn(), processingPlot: false,
@@ -41,7 +41,7 @@ const m = vi.hoisted(() => ({
   publicCompletionObserver: vi.fn(),
   getInput: vi.fn(), setInput: vi.fn(),
   beginDisguise: vi.fn(), finishDisguise: vi.fn(), abortPlanning: vi.fn(), generate: vi.fn(),
-  markIntercept: vi.fn(), skipIntercept: vi.fn(() => false), stopGeneration: vi.fn(),
+  markIntercept: vi.fn(), skipIntercept: vi.fn(() => false), stopGeneration: vi.fn(), activateSendButtons: vi.fn(),
   jquery: vi.fn(), clearPendingPlot: vi.fn(),
   input: '',
   shouldProcessSummary: vi.fn(),
@@ -108,8 +108,8 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   hasActiveContentGeneration_ACU: () => m.gate.activeGenerations.some(context => !context.dryRun
     && context.type !== 'quiet' && !context.params?.quiet_prompt?.trim()
     && !context.params?.automatic_trigger),
-  get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, currentJsonTableData_ACU: null, getCurrentIsolationKey_ACU: () => 'test-isolation', discardLatestGenerationContext_ACU: vi.fn(() => m.gate.activeGenerations.pop() || null), markUserSendIntent_ACU: vi.fn(), get isProcessing_Plot_ACU() { return m.processingPlot; }, isQuietLikeGeneration_ACU: (...args: any[]) => m.isQuiet(...args), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: (...args: any[]) => m.recordGeneration(...args), recordLastUserSend_ACU: vi.fn(), settings_ACU: m.settings, consumeGenerationContextForEnded_ACU: () => m.consumeGeneration(), evaluatePlotForGeneration_ACU: (...args: any[]) => { const process = m.shouldProcessPlot(...args) === true; return { process, reason: process ? 'fresh_user_message' : 'no_user_trigger' }; }, shouldProcessPlotForGeneration_ACU: (...args: any[]) => m.shouldProcessPlot(...args), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
-  _set_allChatMessages_ACU: m.setMessages, _set_currentChatFileIdentifier_ACU: (value: string) => { m.currentChatKey = value; m.setChat(value); }, _set_currentJsonTableData_ACU: m.setData, _set_independentTableStates_ACU: m.setTables, _set_isProcessing_Plot_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: m.setTotal, _set_tempPlotToSave_ACU: m.clearPendingPlot,
+  get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, currentJsonTableData_ACU: null, getCurrentIsolationKey_ACU: () => 'test-isolation', discardLatestGenerationContext_ACU: vi.fn(() => m.gate.activeGenerations.pop() || null), discardGenerationContextBySeq_ACU: (seq: number) => { const index = m.gate.activeGenerations.findIndex(context => context.seq === seq); return index < 0 ? null : m.gate.activeGenerations.splice(index, 1)[0]; }, clearUserSendIntent_ACU: (...args: any[]) => m.clearUserSendIntent(...args), markUserSendIntent_ACU: vi.fn(), get isProcessing_Plot_ACU() { return m.processingPlot; }, isQuietLikeGeneration_ACU: (...args: any[]) => m.isQuiet(...args), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: (...args: any[]) => m.recordGeneration(...args), recordLastUserSend_ACU: vi.fn(), settings_ACU: m.settings, consumeGenerationContextForEnded_ACU: () => m.consumeGeneration(), evaluatePlotForGeneration_ACU: (...args: any[]) => m.evaluatePlot(...args), shouldProcessPlotForGeneration_ACU: (...args: any[]) => m.shouldProcessPlot(...args), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
+  _set_allChatMessages_ACU: m.setMessages, _set_currentChatFileIdentifier_ACU: (value: string) => { m.currentChatKey = value; m.setChat(value); }, _set_currentJsonTableData_ACU: m.setData, _set_independentTableStates_ACU: m.setTables, acquirePlotProcessing_ACU: vi.fn(() => null), releasePlotProcessing_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: m.setTotal, _set_tempPlotToSave_ACU: m.clearPendingPlot,
 }));
 vi.mock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: vi.fn(), loadSettings_ACU: vi.fn() }));
 vi.mock('../../../src/service/worldbook/injection-engine', () => ({ resetScriptStateForNewChat_ACU: m.resetScript }));
@@ -127,6 +127,7 @@ vi.mock('../../../src/shared/utils', () => ({ cleanChatName_ACU: vi.fn((name: st
 vi.mock('../../../src/service/plot/plot-logic', () => ({ markPlotIntercept_ACU: m.markIntercept, shouldSkipPlotIntercept_ACU: m.skipIntercept }));
 vi.mock('../../../src/service/plot/plot-orchestrator', () => ({ orchestrateTavernHelperHook_ACU: (...args: any[]) => m.orchestrate(...args), orchestrateAfterCommandsStrategy1_ACU: (...args: any[]) => m.strategy1(...args), orchestrateAfterCommandsStrategy2_ACU: (...args: any[]) => m.strategy2(...args) }));
 vi.mock('../../../src/service/runtime/plot-runtime/plot-history-preset', () => ({ flushPlotPendingSave_ACU: (...args: any[]) => m.flushPlot(...args) }));
+vi.mock('../../../src/service/runtime/plot-runtime/plot-entry', () => ({ isPlotPlanningInFlight_ACU: () => false }));
 vi.mock('../../../src/shared/host-input', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../../src/shared/host-input')>(),
   getSendTextareaValue_ACU: () => m.getInput(),
@@ -278,6 +279,15 @@ beforeEach(() => {
   m.strategy2.mockResolvedValue({ action: 'skip' });
 
   m.shouldProcessPlot.mockReturnValue(false);
+  m.evaluatePlot.mockImplementation((...args: any[]) => {
+    const process = m.shouldProcessPlot(...args) === true;
+    return { process, reason: process ? 'fresh_user_message' : 'no_user_trigger' };
+  });
+  m.clearUserSendIntent.mockImplementation((context?: any) => {
+    m.gate.lastUserSendIntentAt = 0;
+    m.gate.userSendIntentArmed = false;
+    if (context) context.userSendIntent = false;
+  });
   m.flushPlot.mockResolvedValue(null);
   m.messageUpdated.mockResolvedValue(undefined);
   m.persistedChat = [];
@@ -288,6 +298,7 @@ beforeEach(() => {
   })));
   m.input = '';
   m.api.stopGeneration = m.stopGeneration;
+  m.api.activateSendButtons = m.activateSendButtons;
   m.api.name1 = '用户';
   m.api.name2 = '角色';
   m.api.chatId = 'chat-a';
@@ -336,7 +347,7 @@ beforeEach(() => {
   m.getSimulationRuntime.mockReturnValue({ handleAssistantCompletion: m.handleSimulationCompletion });
   m.getContinuationRuntime.mockReturnValue({ initialize: m.continuationRuntimeInitialize });
   m.continuationBridge = null;
-  Object.assign(m.gate, { lastUserMessageId: 7, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, lastGeneration: { stale: true }, generationSeq: 3, activeGenerations: [] });
+  Object.assign(m.gate, { lastUserMessageId: 7, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, userSendIntentArmed: true, lastGeneration: { stale: true }, generationSeq: 3, activeGenerations: [] });
 });
 
 describe('用户入楼补写等待上限', () => {
@@ -455,6 +466,136 @@ describe('发送意图捕获', () => {
   });
 });
 
+describe('发送意图生命周期与未识别发送提示 (#85)', () => {
+  it('after_commands 传入本次生成上下文判定，并在结束与停止时按上下文清理发送意图', async () => {
+    const { isRecentUserSendIntent_ACU } = await import('../../../src/service/runtime/state-manager');
+    const debug = { step: vi.fn(), finish: vi.fn() };
+    m.continuationBridge = {
+      onGenerationStarted: vi.fn(() => false),
+      onGenerationStopped: vi.fn(),
+      captureGenerationDebug: vi.fn(() => debug),
+    };
+    m.shouldProcessPlot.mockReturnValue(true);
+    m.shouldProcessSummary.mockReturnValue(false);
+    m.api.chat = [{ is_user: false, mes: '开场白' }];
+    m.input = '用户发送';
+    m.strategy2.mockResolvedValueOnce({ action: 'planned', finalMessage: '最终提示词' });
+
+    m.generationStarted!('normal', {}, false);
+    const context = m.gate.activeGenerations.at(-1);
+    context.userSendIntent = true;
+
+    const params: any = {};
+    await m.api.eventSource.emit('after_commands', 'normal', params, false);
+    expect(m.evaluatePlot).toHaveBeenCalledWith('normal', params, false, context);
+    expect(m.shouldProcessSummary).toHaveBeenCalledWith('normal', params, false, context);
+    expect(isRecentUserSendIntent_ACU).toHaveBeenCalledWith(context);
+    expect(m.clearUserSendIntent).toHaveBeenCalledExactlyOnceWith(context);
+    expect(context.userSendIntent).toBe(false);
+
+    // 停止事件清理未消费的 armed 意图（无参调用）。
+    m.clearUserSendIntent.mockClear();
+    m.gate.userSendIntentArmed = true;
+    m.generationStopped!();
+    expect(m.clearUserSendIntent).toHaveBeenCalledExactlyOnceWith();
+    expect(m.gate.userSendIntentArmed).toBe(false);
+  });
+
+  it('向量模式发送收尾按 send.generationContext 清理意图', async () => {
+    m.vectorPlan = { kind: 'vector' };
+    m.shouldProcessSummary.mockReturnValue(true);
+    m.api.chat = [{ is_user: false, mes: '历史回复' }];
+    m.input = '向量发送';
+    m.processBeforeGen.mockResolvedValueOnce({ success: true, injectedCount: 1 });
+
+    m.generationStarted!('normal', {}, false);
+    const context = m.gate.activeGenerations.at(-1);
+    context.userSendIntent = true;
+
+    await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    expect(m.shouldProcessSummary).toHaveBeenCalledWith('normal', {}, false, context);
+    const message = { is_user: true, mes: '向量发送', name: '用户' };
+    m.input = '';
+    m.api.chat.push(message);
+    await m.api.eventSource.emit('user_message_rendered', 1);
+    await m.api.eventSource.emit('generate_after_data', {}, false);
+    expect(m.clearUserSendIntent).toHaveBeenCalledWith(context);
+    expect(context.userSendIntent).toBe(false);
+  });
+
+  it.each(['no_user_trigger', 'untracked_user_message', 'stale_send_intent'] as const)(
+    '可见发送因 %s 未识别到发送操作时提示用户', async reason => {
+      m.evaluatePlot.mockReturnValue({ process: false, reason });
+      m.shouldProcessSummary.mockReturnValue(false);
+      m.api.chat = [{ is_user: false, mes: '开场白' }];
+      m.input = '用户待发内容';
+
+      await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+      expect(showToastr_ACU).toHaveBeenCalledExactlyOnceWith(
+        'warning', '未识别到本次发送操作，本轮未执行剧情推进；如需推进请重新发送。', '剧情推进',
+      );
+    },
+  );
+
+  it('忙碌分支同样传递上下文：有效发送按忙碌延后，未识别的可见发送给出未识别提示', async () => {
+    m.processingPlot = true;
+    m.api.chat = [{ is_user: false, mes: '开场白' }];
+    m.input = '用户待发内容';
+
+    m.generationStarted!('normal', {}, false);
+    const ctx1 = m.gate.activeGenerations.at(-1);
+    m.evaluatePlot.mockReturnValueOnce({ process: false, reason: 'stale_send_intent' });
+    await expect(m.api.eventSource.emit('after_commands', 'normal', {}, false)).resolves.toBeUndefined();
+    expect(m.evaluatePlot).toHaveBeenCalledWith('normal', {}, false, ctx1);
+    expect(showToastr_ACU).toHaveBeenCalledExactlyOnceWith(
+      'warning', '未识别到本次发送操作，本轮未执行剧情推进；如需推进请重新发送。', '剧情推进',
+    );
+
+    vi.mocked(showToastr_ACU).mockClear();
+    m.generationStarted!('normal', {}, false);
+    const ctx2 = m.gate.activeGenerations.at(-1);
+    m.evaluatePlot.mockReturnValueOnce({ process: true, reason: 'fresh_send_intent' });
+    await expect(m.api.eventSource.emit('after_commands', 'normal', {}, false)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(m.evaluatePlot).toHaveBeenLastCalledWith('normal', {}, false, ctx2);
+    expect(showToastr_ACU).toHaveBeenCalledExactlyOnceWith(
+      'warning', '上一次剧情推进仍在进行，本次发送已延后，请稍候或稍后手动重发', '剧情推进',
+    );
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+
+  it('程序化生成、非发送类型、自动触发与非触发原因保持静默；stale_user_message 仅提示超时', async () => {
+    m.api.chat = [{ is_user: false, mes: '开场白' }];
+
+    // 1) 其他脚本程序化 Generate('normal')（输入框为空或纯空白）保持静默
+    m.evaluatePlot.mockReturnValue({ process: false, reason: 'no_user_trigger' });
+    m.input = '';
+    await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    m.input = '   ';
+    await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+
+    // 2) 非发送类型与自动触发即使输入框有草稿也保持静默
+    m.input = '草稿内容';
+    await m.api.eventSource.emit('after_commands', 'swipe', {}, false);
+    await m.api.eventSource.emit('after_commands', 'impersonate', {}, false);
+    await m.api.eventSource.emit('after_commands', 'quiet', {}, false);
+    await m.api.eventSource.emit('after_commands', 'normal', { automatic_trigger: true }, false);
+
+    // 3) 开关关闭/模式不推进/重试/暂停等非触发原因保持静默
+    for (const reason of ['plot_disabled', 'fill_mode_no_plot', 'retrying', 'takeover_paused']) {
+      m.evaluatePlot.mockReturnValueOnce({ process: false, reason });
+      await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    }
+    expect(showToastr_ACU).not.toHaveBeenCalled();
+
+    // 4) stale_user_message 只弹 #59 超时提示，不弹未识别发送提示
+    m.evaluatePlot.mockReturnValueOnce({ process: false, reason: 'stale_user_message' });
+    await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    expect(showToastr_ACU).toHaveBeenCalledExactlyOnceWith(
+      'warning', '距离本次发送已超过触发时间窗，本轮未执行剧情推进。', '剧情推进',
+    );
+  });
+});
+
 describe('mainInitialize_ACU CHAT_CHANGED 无活动聊天早退', () => {
   it('无效聊天名且无消息时清理运行时，并阻止后续聊天加载', async () => {
     expect(m.chatChanged).toBeTypeOf('function');
@@ -473,7 +614,7 @@ describe('mainInitialize_ACU CHAT_CHANGED 无活动聊天早退', () => {
     expect(m.loadMessages).not.toHaveBeenCalled();
     expect(m.refresh).not.toHaveBeenCalled();
     expect(m.autoUpdate).not.toHaveBeenCalled();
-    expect(m.gate).toEqual({ lastUserMessageId: null, lastUserMessageText: '', lastUserMessageAt: 0, lastUserSendIntentAt: 0, lastGeneration: null, generationSeq: 0, activeGenerations: [] });
+    expect(m.gate).toEqual({ lastUserMessageId: null, lastUserMessageText: '', lastUserMessageAt: 0, lastUserSendIntentAt: 0, userSendIntentArmed: false, lastGeneration: null, generationSeq: 0, activeGenerations: [] });
   });
 
   it('无效聊天名但仍有消息时不误清理运行时', async () => {
@@ -1904,6 +2045,52 @@ describe('向量模式宿主普通发送', () => {
     expect(m.hostEmit).not.toHaveBeenCalledWith('deleted', expect.anything());
     expect(document.body.dataset.generating).toBeUndefined();
     expect(document.querySelector<HTMLElement>('#mes_stop')!.style.display).toBe('none');
+    // 宿主 Generate 无 try/finally：取消从 emit 外层传播后由下一任务解锁 is_send_press，且不经 stopGeneration。
+    expect(m.activateSendButtons).not.toHaveBeenCalled();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(m.activateSendButtons).toHaveBeenCalledTimes(1);
+    expect(m.stopGeneration).not.toHaveBeenCalled();
+  });
+
+  it('取消后下一任务前已有新生成开始时不解锁宿主', async () => {
+    m.api.chat = [];
+    m.input = '取消轮';
+    m.processBeforeGen.mockImplementationOnce(async () => ({ success: false, reason: 'embedding_failed' }));
+    const seq = m.gate.generationSeq;
+    try {
+      const request = hostSend(vi.fn());
+      await expect(request).rejects.toMatchObject({ name: 'AbortError' });
+      // 抛错时已记下序号；宿主随后开始的新生成不能被这次延迟解锁放开。
+      m.gate.generationSeq = seq + 1;
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(m.activateSendButtons).not.toHaveBeenCalled();
+      expect(m.stopGeneration).not.toHaveBeenCalled();
+    } finally {
+      m.gate.generationSeq = seq;
+    }
+  });
+
+  it('取消后解锁时按序号丢弃被取消生成的上下文，不误删其他在途上下文', async () => {
+    m.api.chat = [];
+    m.input = '取消轮';
+    m.processBeforeGen.mockImplementationOnce(async () => ({ success: false, reason: 'embedding_failed' }));
+    const background = { seq: -1, type: 'quiet', params: {}, dryRun: false };
+    m.gate.activeGenerations.length = 0;
+    m.gate.activeGenerations.push(background);
+    try {
+      // 模拟宿主 GENERATION_STARTED 记录本次正文生成。
+      const cancelled = m.recordGeneration('normal', {}, false);
+      expect(cancelled.seq).toBe(m.gate.generationSeq);
+      await expect(hostSend(vi.fn())).rejects.toMatchObject({ name: 'AbortError' });
+      // 宿主不派发 ENDED/STOPPED；解锁前上下文仍在。
+      expect(m.gate.activeGenerations).toContain(cancelled);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(m.activateSendButtons).toHaveBeenCalledTimes(1);
+      expect(m.gate.activeGenerations.some((context: any) => context.seq === cancelled.seq)).toBe(false);
+      expect(m.gate.activeGenerations).toEqual([background]);
+    } finally {
+      m.gate.activeGenerations.length = 0;
+    }
   });
 
   it.each(['stop', 'signal', 'chat'])('召回等待中%s立即阻断正文，迟到结果不能续发', async cause => {

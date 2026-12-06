@@ -58,7 +58,25 @@ export const planningGuard_ACU = {
 };
 
 export let abortController_ACU: any = null;
+// 剧情处理忙标志由所有权租约派生：只有持有者能清空，迟到或旁路的释放不能清掉别人的租约。
+let plotProcessingOwner_ACU: symbol | null = null;
 export let isProcessing_Plot_ACU = false;
+
+/** 取得剧情处理租约；已被占用时返回 null。 */
+export function acquirePlotProcessing_ACU(): symbol | null {
+  if (plotProcessingOwner_ACU) return null;
+  const lease = Symbol('plot-processing');
+  plotProcessingOwner_ACU = lease;
+  isProcessing_Plot_ACU = true;
+  return lease;
+}
+
+/** 仅当 lease 仍是当前持有者时释放。 */
+export function releasePlotProcessing_ACU(lease: symbol | null): void {
+  if (!lease || plotProcessingOwner_ACU !== lease) return;
+  plotProcessingOwner_ACU = null;
+  isProcessing_Plot_ACU = false;
+}
 export let tempPlotToSave_ACU: any = null;
 export let pendingFinalGenerationGreenlights_ACU: any[] = [];
 
@@ -70,6 +88,8 @@ export interface GenerationContext_ACU {
   params: any;
   dryRun: any;
   at: number;
+  /** 本次正文生成开始时绑定的用户发送意图（一次性消费 armed）。 */
+  userSendIntent?: boolean;
 }
 
 export const generationGate_ACU = {
@@ -77,6 +97,8 @@ export const generationGate_ACU = {
   lastUserMessageText: '',
   lastUserMessageAt: 0,
   lastUserSendIntentAt: 0,
+  // 用户点击发送后置位，由下一次正文生成开始时一次性消费；不按墙钟失效（主线程冻结不应让意图过期）。
+  userSendIntentArmed: false,
   // 保留给旧调用方和诊断；自动填表不能再仅依赖这个可被其他插件覆写的单槽。
   lastGeneration: null as GenerationContext_ACU | null,
   generationSeq: 0,
@@ -84,12 +106,23 @@ export const generationGate_ACU = {
 };
 
 export function markUserSendIntent_ACU() {
+  // 仅用于诊断；判定只看 armed 与生成上下文绑定。
   generationGate_ACU.lastUserSendIntentAt = Date.now();
+  // 宿主在途正文生成时会拒绝这次发送，意图不能留给之后无关的生成。
+  if (hasActiveContentGeneration_ACU()) return;
+  generationGate_ACU.userSendIntentArmed = true;
 }
 
-export function isRecentUserSendIntent_ACU() {
-  if (!generationGate_ACU.lastUserSendIntentAt) return false;
-  return (Date.now() - generationGate_ACU.lastUserSendIntentAt) <= USER_SEND_TRIGGER_TTL_MS_ACU;
+/** 发送意图：已绑定到本次生成上下文，或尚未被任何正文生成消费（TavernHelper 在 STARTED 前判定）。 */
+export function isRecentUserSendIntent_ACU(context?: GenerationContext_ACU | null) {
+  return context?.userSendIntent === true || generationGate_ACU.userSendIntentArmed;
+}
+
+/** 意图失效：清除未消费的 armed 与已绑定到 context 的意图。 */
+export function clearUserSendIntent_ACU(context?: GenerationContext_ACU | null) {
+  generationGate_ACU.lastUserSendIntentAt = 0;
+  generationGate_ACU.userSendIntentArmed = false;
+  if (context) context.userSendIntent = false;
 }
 
 export function recordLastUserSend_ACU(messageId: any) {
@@ -115,6 +148,11 @@ export function recordGenerationContext_ACU(type: any, params: any, dryRun: any)
     dryRun,
     at: Date.now(),
   };
+  // 只有会产生正文的生成消费发送意图；quiet/dryRun/自动触发保留给随后的正文生成。
+  if (!dryRun && !isQuietLikeGeneration_ACU(type, params) && !params?.automatic_trigger) {
+    context.userSendIntent = generationGate_ACU.userSendIntentArmed;
+    generationGate_ACU.userSendIntentArmed = false;
+  }
   generationGate_ACU.activeGenerations.push(context);
   generationGate_ACU.lastGeneration = context;
   return context;
@@ -126,6 +164,16 @@ export function recordGenerationContext_ACU(type: any, params: any, dryRun: any)
  */
 export function discardLatestGenerationContext_ACU(): GenerationContext_ACU | null {
   return generationGate_ACU.activeGenerations.pop() || null;
+}
+
+/**
+ * 按序号精确丢弃一项未结束上下文。取消从 emit 外层传播时宿主不派发 ENDED/STOPPED，
+ * 只能由解锁方按身份移除，不能 pop 最近一项（可能是其他在途生成）。
+ */
+export function discardGenerationContextBySeq_ACU(seq: number): GenerationContext_ACU | null {
+  const index = generationGate_ACU.activeGenerations.findIndex(context => context.seq === seq);
+  if (index < 0) return null;
+  return generationGate_ACU.activeGenerations.splice(index, 1)[0];
 }
 
 export function isQuietLikeGeneration_ACU(type: any, params: any) {
@@ -146,15 +194,19 @@ export function isRecentUserSend_ACU() {
   return (Date.now() - generationGate_ACU.lastUserMessageAt) <= USER_SEND_TRIGGER_TTL_MS_ACU;
 }
 
-function hasFreshUserGenerationTrigger_ACU() {
+function hasFreshUserGenerationTrigger_ACU(context?: GenerationContext_ACU | null) {
   const chat = getChatArray_ACU();
   const id = generationGate_ACU.lastUserMessageId;
   const msg = (chat && typeof id === 'number') ? chat[id] : null;
   const isCurrentRecordedUserMessage = !!(msg && msg.is_user && id === (chat.length - 1));
   const hasFreshUserMessage = isCurrentRecordedUserMessage && isRecentUserSend_ACU();
-  const hasFreshIntent = isRecentUserSendIntent_ACU();
+  const hasFreshIntent = isRecentUserSendIntent_ACU(context);
+  // 意图已被另一个仍在途的正文生成消费，未绑定到本次生成（残余情况，例如判定时取到的不是本轮上下文）。
+  // 已结束或已失效的生成不在 activeGenerations 中，不会被误判。
+  const hasStaleIntent = !hasFreshIntent && generationGate_ACU.activeGenerations
+    .some(item => item !== context && item.userSendIntent === true);
   const lastFloorIsUser = !!(chat && chat.length > 0 && chat[chat.length - 1]?.is_user);
-  return { hasFreshUserMessage, hasFreshIntent, isCurrentRecordedUserMessage, lastFloorIsUser, result: hasFreshUserMessage || hasFreshIntent };
+  return { hasFreshUserMessage, hasFreshIntent, hasStaleIntent, isCurrentRecordedUserMessage, lastFloorIsUser, result: hasFreshUserMessage || hasFreshIntent };
 }
 
 /**
@@ -163,6 +215,7 @@ function hasFreshUserGenerationTrigger_ACU() {
  * retrying：处于循环重试流程。
  * stale_user_message：最后一楼是已记录的用户发送，但已超出触发时间窗；
  * untracked_user_message：最后一楼是用户消息，但不是最近记录的那次发送。
+ * stale_send_intent：记录过发送操作，但未能绑定到本次生成。
  */
 export type PlotGenerationGateReason_ACU =
   | 'fresh_user_message'
@@ -176,11 +229,12 @@ export type PlotGenerationGateReason_ACU =
   | 'automatic_trigger'
   | 'stale_user_message'
   | 'untracked_user_message'
+  | 'stale_send_intent'
   | 'no_user_trigger';
 
 export interface PlotGenerationGateDecision_ACU { process: boolean; reason: PlotGenerationGateReason_ACU }
 
-export function evaluatePlotForGeneration_ACU(type: any, params: any, dryRun: any): PlotGenerationGateDecision_ACU {
+export function evaluatePlotForGeneration_ACU(type: any, params: any, dryRun: any, context?: GenerationContext_ACU | null): PlotGenerationGateDecision_ACU {
   const skip = (reason: PlotGenerationGateReason_ACU): PlotGenerationGateDecision_ACU => ({ process: false, reason });
   if (!isTakeoverEnabled_ACU()) return skip('takeover_paused');
   if (dryRun) return skip('dry_run');
@@ -194,22 +248,23 @@ export function evaluatePlotForGeneration_ACU(type: any, params: any, dryRun: an
   if (loopState_ACU.isRetrying) return skip('retrying');
   if (isQuietLikeGeneration_ACU(type, params)) return skip('quiet_generation');
   if (params?.automatic_trigger) return skip('automatic_trigger');
-  const fresh = hasFreshUserGenerationTrigger_ACU();
+  const fresh = hasFreshUserGenerationTrigger_ACU(context);
   let decision: PlotGenerationGateDecision_ACU;
   if (fresh.hasFreshUserMessage) decision = { process: true, reason: 'fresh_user_message' };
   else if (fresh.hasFreshIntent) decision = { process: true, reason: 'fresh_send_intent' };
   else if (fresh.isCurrentRecordedUserMessage) decision = skip('stale_user_message');
   else if (fresh.lastFloorIsUser) decision = skip('untracked_user_message');
+  else if (fresh.hasStaleIntent) decision = skip('stale_send_intent');
   else decision = skip('no_user_trigger');
   logDebug_ACU(`[状态管理] shouldProcessPlot: type=${type}, dryRun=${dryRun}, ${modeLog}, freshMsg=${fresh.hasFreshUserMessage}, freshIntent=${fresh.hasFreshIntent}, result=${decision.process}, reason=${decision.reason}`);
   return decision;
 }
 
-export function shouldProcessPlotForGeneration_ACU(type: any, params: any, dryRun: any) {
-  return evaluatePlotForGeneration_ACU(type, params, dryRun).process;
+export function shouldProcessPlotForGeneration_ACU(type: any, params: any, dryRun: any, context?: GenerationContext_ACU | null) {
+  return evaluatePlotForGeneration_ACU(type, params, dryRun, context).process;
 }
 
-export function shouldProcessSummaryVectorIndexForGeneration_ACU(type: any, params: any, dryRun: any) {
+export function shouldProcessSummaryVectorIndexForGeneration_ACU(type: any, params: any, dryRun: any, context?: GenerationContext_ACU | null) {
   if (!isTakeoverEnabled_ACU()) return false;
   if (dryRun) return false;
   if (type === 'regenerate') return false;
@@ -220,7 +275,7 @@ export function shouldProcessSummaryVectorIndexForGeneration_ACU(type: any, para
     logDebug_ACU(`[状态管理] shouldProcessSummaryVectorIndex: type=${type}, dryRun=${dryRun}, vectorPipeline=false, result=false`);
     return false;
   }
-  const fresh = hasFreshUserGenerationTrigger_ACU();
+  const fresh = hasFreshUserGenerationTrigger_ACU(context);
   logDebug_ACU(`[状态管理] shouldProcessSummaryVectorIndex: type=${type}, dryRun=${dryRun}, vectorPipeline=true, freshMsg=${fresh.hasFreshUserMessage}, freshIntent=${fresh.hasFreshIntent}, result=${fresh.result}`);
   return fresh.result;
 }
@@ -365,7 +420,6 @@ export function _set_coreApisAreReady_ACU(v: any) {
 }
 export function _set_allChatMessages_ACU(v: any) { allChatMessages_ACU = v; }
 export function _set_lastTotalAiMessages_ACU(v: any) { lastTotalAiMessages_ACU = v; }
-export function _set_isProcessing_Plot_ACU(v: any) { isProcessing_Plot_ACU = v; }
 export function _set_abortController_ACU(v: any) { abortController_ACU = v; }
 export function _set_tempPlotToSave_ACU(v: any) { tempPlotToSave_ACU = v; }
 export function _set_pendingFinalGenerationGreenlights_ACU(v: any) { pendingFinalGenerationGreenlights_ACU = Array.isArray(v) ? v : []; }

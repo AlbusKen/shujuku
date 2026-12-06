@@ -5,7 +5,7 @@ import { stopLoopState_ACU } from '../../service/loop/loop-controller';
 // 从 05_core_tail.js 迁入
 
 import { cancelPendingChatMutationRefresh_ACU, flushChatMutationRefresh_ACU, scheduleChatMutationRefresh_ACU } from './chat-mutation-scheduler';
-import { installHostEventWaitGate_ACU, installPlotSendEventGate_ACU, redirectPlotSendEvent_ACU, shouldBypassGenerateAfterDataWaitGate_ACU } from './plot-send-event-gate';
+import { installHostEventWaitGate_ACU, installPlotSendEventGate_ACU, redirectPlotSendEvent_ACU, shouldBypassGenerateAfterDataWaitGate_ACU, type HostReleaseFactory_ACU } from './plot-send-event-gate';
 import { PassiveCompletionReceiver_ACU } from './passive-completion-receiver';
 import { abortWithReason_ACU, runWithAbortSignal_ACU, throwIfAborted_ACU } from '../../shared/abort-signal';
 import { installZeroLayerBootstrap_ACU } from './zero-layer-bootstrap';
@@ -15,7 +15,7 @@ import { attemptToLoadCoreApis_ACU } from '../triggers/settings-ui-sync/settings
 import { formatHostCapabilities_ACU, getLastHostCapabilities_ACU } from '../../shared/host-compat/tavern-helper-compat';
 import { ensureInitialSeedCheckpoint_ACU, handleChatCompletionReady_ACU, loadPresetAndCleanCharacterData_ACU } from '../../service/runtime/helpers-remaining';
 import { SillyTavern_API_ACU, type ACUMessage } from '../../shared/host-api';
-import { consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessPlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
+import { consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardGenerationContextBySeq_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, clearUserSendIntent_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, type GenerationContext_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU, loadSettings_ACU } from '../../service/settings/settings-service';
 import { resetScriptStateForNewChat_ACU } from '../../service/worldbook/injection-engine';
 import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../../service/agent/agent-worldbook-takeover';
@@ -36,8 +36,9 @@ import { logAutoFillSkip_ACU, logContentOptimizationSkip_ACU } from '../../share
 import { markPlotIntercept_ACU, shouldSkipPlotIntercept_ACU } from '../../service/plot/plot-logic';
 import { orchestrateTavernHelperHook_ACU, orchestrateAfterCommandsStrategy1_ACU, orchestrateAfterCommandsStrategy2_ACU } from '../../service/plot/plot-orchestrator';
 import { flushPlotPendingSave_ACU } from '../../service/runtime/plot-runtime/plot-history-preset';
+import { isPlotPlanningInFlight_ACU } from '../../service/runtime/plot-runtime/plot-entry';
 import { forceFlushChatSave_ACU, refreshMessageBlock_ACU, saveChatToHostStrict_ACU } from '../../service/chat/chat-service';
-import { beginHostGenerationUi_ACU, getSendTextareaValue_ACU, setSendTextareaValue_ACU, type HostInputWriteFailure_ACU } from '../../shared/host-input';
+import { beginHostGenerationUi_ACU, getSendTextareaValue_ACU, releaseHostSendLock_ACU, setSendTextareaValue_ACU, type HostInputWriteFailure_ACU } from '../../shared/host-input';
 import { cancelPendingContentOptimizationEvent_ACU, captureContentOptimizationEventScope_ACU, handleContentOptimizationEvent_ACU } from '../triggers/settings-ui-sync/settings-ui-connect';
 import { cancelPendingAutoFillEvent_ACU, captureAutoFillEventScope_ACU, triggerAutomaticUpdateIfNeeded_ACU } from '../triggers/settings-ui-sync/settings-ui-trigger';
 import {
@@ -130,6 +131,7 @@ function clearRuntimeForNoActiveChat_ACU(chatFileName: unknown): void {
   generationGate_ACU.lastUserMessageText = '';
   generationGate_ACU.lastUserMessageAt = 0;
   generationGate_ACU.lastUserSendIntentAt = 0;
+  generationGate_ACU.userSendIntentArmed = false;
   generationGate_ACU.lastGeneration = null;
   generationGate_ACU.generationSeq = 0;
   generationGate_ACU.activeGenerations = [];
@@ -735,6 +737,8 @@ export   function mainInitialize_ACU() {
                 && autoFillStopCandidateSeq === autoFillBodyGeneration.seq) {
                 autoFillBodyGeneration.stopped = true;
               }
+              // 停止后宿主不会再消费本次点击；未绑定的意图不得留给之后无关的生成。
+              clearUserSendIntent_ACU();
               const discarded = discardLatestGenerationContext_ACU();
               // ENDED 可能已先到；仍通知桥把等待中的续写轮转为可重试。
               void getContinuationHostGenerationBridge_ACU()?.onGenerationStopped(discarded?.seq);
@@ -947,6 +951,7 @@ export   function mainInitialize_ACU() {
           type VectorSend = {
             chat: any[]; chatKey: string; isolationKey: string; messageIndex: number;
             awaitUserMessage: boolean;
+            generationContext: GenerationContext_ACU | undefined;
             controller: AbortController; restoreUi: () => void; disposeSignal: () => void;
           };
           let pendingVectorSend: VectorSend | null = null;
@@ -963,7 +968,7 @@ export   function mainInitialize_ACU() {
             send.restoreUi();
             if (pendingVectorSend === send) pendingVectorSend = null;
             if (activeVectorWait === send) activeVectorWait = null;
-            generationGate_ACU.lastUserSendIntentAt = 0;
+            clearUserSendIntent_ACU(send.generationContext);
           };
           const finishVectorGeneration = (send: VectorSend) => {
             releaseVectorSend(send);
@@ -1025,6 +1030,21 @@ export   function mainInitialize_ACU() {
             if (event === SillyTavern_API_ACU.eventTypes.CHAT_CHANGED) cancelVectorSend();
             return originalEmit.call(this, event, ...args);
           };
+          // 取消从 emit 外层传播时宿主 Generate 不会解锁 is_send_press。抛错时记下生成序号，
+          // 下一任务序号未变（期间没有新生成开始）才解锁，避免把较新的在途生成误判为空闲。
+          // 该路径宿主也不派发 ENDED/STOPPED：解锁后按身份丢弃被取消生成的上下文，
+          // 否则 hasActiveContentGeneration 永久为真。先解锁再丢弃：hideStopButton 若补发 ENDED 会先消费它。
+          const releaseHost: HostReleaseFactory_ACU = () => {
+            const seq = generationGate_ACU.generationSeq;
+            const context = generationGate_ACU.activeGenerations.find(item => item.seq === seq);
+            return () => {
+              if (generationGate_ACU.generationSeq !== seq) return;
+              releaseHostSendLock_ACU();
+              if (context && generationGate_ACU.activeGenerations.includes(context)) {
+                discardGenerationContextBySeq_ACU(context.seq);
+              }
+            };
+          };
           if (SillyTavern_API_ACU.eventTypes.USER_MESSAGE_RENDERED) {
             installHostEventWaitGate_ACU(source, SillyTavern_API_ACU.eventTypes.USER_MESSAGE_RENDERED, async (messageId: any) => {
               const pending = pendingVectorSend;
@@ -1037,7 +1057,7 @@ export   function mainInitialize_ACU() {
               // 宿主已保存并渲染用户楼层；外层 emit 传播取消，不会被监听器 catch 吞掉。
               // TT 以绑定副本派发时由兜底监听器等待，取消由 GENERATE_AFTER_DATA 门阻断。
               await waitForVectorRecall(pending, String(message.mes || ''));
-            }, { listenerFallback: true });
+            }, { listenerFallback: true, releaseHost });
           }
           if (SillyTavern_API_ACU.eventTypes.WORLDINFO_ENTRIES_LOADED) {
             installHostEventWaitGate_ACU(source, SillyTavern_API_ACU.eventTypes.WORLDINFO_ENTRIES_LOADED, async (lores: Record<string, any[]>) => {
@@ -1045,6 +1065,8 @@ export   function mainInitialize_ACU() {
               if (!pending || pending.awaitUserMessage) return;
               pendingVectorSend = null;
               // 普通生成已消费输入框；只复用原用户楼，不再读等待中新写的草稿。
+              // 不注入 releaseHost：宿主 getSortedEntries 吞掉此异常并继续 Generate，
+              // 此时解锁会在本次生成仍在途时放开 is_send_press；取消由 GENERATE_AFTER_DATA 门传播并解锁。
               await waitForVectorRecall(pending, String(pending.chat[pending.messageIndex]?.mes || ''), lores);
             });
           }
@@ -1058,15 +1080,15 @@ export   function mainInitialize_ACU() {
                   throw new DOMException('本轮向量召回尚未完成。', 'AbortError');
                 }
               } finally { finishVectorGeneration(send); }
-            });
+            }, { releaseHost });
           }
-          installPlotSendEventGate_ACU(source, eventType);
+          installPlotSendEventGate_ACU(source, eventType, { releaseHost });
           installHostEventWaitGate_ACU(source, eventType, async () => {
             const pending = pendingVectorSend;
             if (!pending) return;
             try { assertVectorSend(pending); }
             catch (error) { releaseVectorSend(pending); throw error; }
-          });
+          }, { releaseHost });
           source.on(eventType, async (type: any, params: any, dryRun: any) => {
             if (!isTakeoverEnabled_ACU()) return;
             const takeoverLease = captureTakeoverLease_ACU();
@@ -1083,25 +1105,37 @@ export   function mainInitialize_ACU() {
               debug?.step('plot_skip', { reason: params?._qrf_processed_by_hook ? 'already_processed' : 'event_filtered' });
               return;
             }
-            if (isProcessing_Plot_ACU) {
+            // 只在用户可见的发送（输入框有待发内容、非自动触发）未识别到发送操作时提示；
+            // 其他脚本程序化 Generate('normal') 保持静默。
+            const warnUnrecognizedSend = (reason: string | undefined) => {
+              if (reason !== 'no_user_trigger' && reason !== 'untracked_user_message' && reason !== 'stale_send_intent') return;
+              if (params?.automatic_trigger || !isPendingDisguiseGenerationType_ACU(type) || !getSendTextareaValue_ACU().trim()) return;
+              showToastr_ACU('warning', '未识别到本次发送操作，本轮未执行剧情推进；如需推进请重新发送。', '剧情推进');
+            };
+            // 外部规划在途时不持有剧情处理租约，仍按忙碌拒绝新发送。
+            if (isProcessing_Plot_ACU || isPlotPlanningInFlight_ACU()) {
               debug?.step('plot_skip', { reason: 'busy' });
-              if (shouldProcessPlotForGeneration_ACU(type, params, dryRun)) {
+              const busyGate = evaluatePlotForGeneration_ACU(type, params, dryRun, generationContext);
+              if (busyGate.process) {
                 debug?.finish('plot_blocked', { reason: 'busy' }, false);
                 // 静默让路用户不可见，至少给出可感知的延后原因。
                 showToastr_ACU('warning', '上一次剧情推进仍在进行，本次发送已延后，请稍候或稍后手动重发', '剧情推进');
                 redirectPlotSendEvent_ACU(params);
+              } else {
+                warnUnrecognizedSend(busyGate.reason);
               }
               return;
             }
-            const recall = shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun);
+            const recall = shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun, generationContext);
             const vectorOnly = getVectorPipelinePlanForCurrentChat_ACU()?.kind === 'vector';
-            const planGate = vectorOnly ? null : evaluatePlotForGeneration_ACU(type, params, dryRun);
+            const planGate = vectorOnly ? null : evaluatePlotForGeneration_ACU(type, params, dryRun, generationContext);
             const plan = planGate?.process === true;
-            debug?.step('plot_start', { plan, recall, freshIntent: isRecentUserSendIntent_ACU(), ...(planGate ? { reason: planGate.reason } : {}) });
-            // #59：最后一楼是本次记录的用户发送但已超出触发时间窗时，提示本轮未执行剧情推进。
-            if (planGate?.reason === 'stale_user_message') showToastr_ACU('warning', '距离本次发送已超过触发时间窗，本轮未执行剧情推进。', '剧情推进');
+            debug?.step('plot_start', { plan, recall, freshIntent: isRecentUserSendIntent_ACU(generationContext), ...(planGate ? { reason: planGate.reason } : {}) });
             const input = getSendTextareaValue_ACU();
             const pendingInput = isPendingDisguiseGenerationType_ACU(type) && !!input.trim();
+            // #59：最后一楼是本次记录的用户发送但已超出触发时间窗时，提示本轮未执行剧情推进。
+            if (planGate?.reason === 'stale_user_message') showToastr_ACU('warning', '距离本次发送已超过触发时间窗，本轮未执行剧情推进。', '剧情推进');
+            else warnUnrecognizedSend(planGate?.reason);
             const chat = SillyTavern_API_ACU.chat;
             const existing = Array.isArray(chat) ? chat[chat.length - 1] : undefined;
             if (!recall && !plan) {
@@ -1144,6 +1178,7 @@ export   function mainInitialize_ACU() {
                 chat, chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU(),
                 messageIndex: pendingInput ? chat.length : chat.length - 1, controller,
                 awaitUserMessage: pendingInput,
+                generationContext,
                 restoreUi: () => { if (!restored) { restored = true; restore(); } },
                 disposeSignal: () => signal?.removeEventListener('abort', abort),
               };
@@ -1274,7 +1309,7 @@ export   function mainInitialize_ACU() {
             } finally {
               // 没交付最终指令时伪装把原文还给发送框，与解除伪装时原文一直留在输入框相同。
               disguise?.release(hostReads);
-              generationGate_ACU.lastUserSendIntentAt = 0;
+              clearUserSendIntent_ACU(generationContext);
             }
           });
         }

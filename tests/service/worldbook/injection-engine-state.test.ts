@@ -38,6 +38,7 @@ const {
     lastUserMessageText: '',
     lastUserMessageAt: 0,
     lastUserSendIntentAt: 0,
+    userSendIntentArmed: false,
     lastGeneration: null as any,
   },
   mockSetCurrentChatFileIdentifier: vi.fn(),
@@ -202,6 +203,7 @@ beforeEach(() => {
   mockGenerationGate.lastUserMessageText = '';
   mockGenerationGate.lastUserMessageAt = 0;
   mockGenerationGate.lastUserSendIntentAt = 0;
+  mockGenerationGate.userSendIntentArmed = false;
   mockGenerationGate.lastGeneration = null;
   mockGetChatArray.mockReturnValue([]);
   mockRunTableWriteTransaction.mockImplementation(async (_options: any, task: any) => task({
@@ -346,11 +348,13 @@ describe('resetScriptStateForNewChat_ACU', () => {
     mockGenerationGate.lastUserMessageId = 5;
     mockGenerationGate.lastUserMessageText = '旧消息';
     mockGenerationGate.lastUserMessageAt = 12345;
+    mockGenerationGate.userSendIntentArmed = true;
     await resetScriptStateForNewChat_ACU('new-chat.jsonl');
     expect(mockGenerationGate.lastUserMessageId).toBeNull();
     expect(mockGenerationGate.lastUserMessageText).toBe('');
     expect(mockGenerationGate.lastUserMessageAt).toBe(0);
     expect(mockGenerationGate.lastUserSendIntentAt).toBe(0);
+    expect(mockGenerationGate.userSendIntentArmed).toBe(false);
     expect(mockGenerationGate.lastGeneration).toBeNull();
   });
 
@@ -358,6 +362,7 @@ describe('resetScriptStateForNewChat_ACU', () => {
     mockGenerationGate.lastUserMessageId = 5;
     mockGenerationGate.lastUserMessageText = '旧消息';
     mockGenerationGate.lastUserMessageAt = 12345;
+    mockGenerationGate.userSendIntentArmed = true;
 
     await resetScriptStateForNewChat_ACU('');
 
@@ -370,6 +375,7 @@ describe('resetScriptStateForNewChat_ACU', () => {
     expect(mockGenerationGate.lastUserMessageId).toBeNull();
     expect(mockGenerationGate.lastUserMessageText).toBe('');
     expect(mockGenerationGate.lastUserMessageAt).toBe(0);
+    expect(mockGenerationGate.userSendIntentArmed).toBe(false);
   });
 
   it('有聊天数组但 chatFileName 临时无效时仍忽略事件保护当前状态', async () => {
