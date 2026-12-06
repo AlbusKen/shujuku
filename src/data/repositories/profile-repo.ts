@@ -11,6 +11,7 @@ import { getConfigStorage_ACU } from '../storage/tavern-storage';
 import { TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 import { ConfigStorageReadError_ACU, readConfigObject_ACU, writeConfigItem_ACU } from '../storage/config-read';
 import { setTakeoverRuntimeEnabled_ACU } from '../../shared/takeover-control';
+import { clearProfileTemplateReadFailed_ACU } from '../../shared/settings-load-readiness';
 
 function readStoredObject_ACU(key: string): Record<string, any> | null {
     try {
@@ -173,6 +174,7 @@ export function saveCurrentProfileTemplate_ACU(templateStr?: string, settings?: 
     const tpl = templateStr !== undefined ? templateStr : TABLE_TEMPLATE_ACU;
     const code = normalizeIsolationCode_ACU(settings?.dataIsolationCode || '');
     writeProfileTemplateToStorage_ACU(code, String(tpl || ''));
+    clearProfileTemplateReadFailed_ACU(code);
 }
 
 export function sanitizeSettingsForProfileSave_ACU(settingsObj: any): any {

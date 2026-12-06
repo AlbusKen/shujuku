@@ -2,6 +2,7 @@
 // 从 01_window_system.js 整体迁入
 
 import { getConfigStorage_ACU, persistTavernSettings_ACU } from '../../service/settings/settings-service';
+import { canPersistSettingsNow_ACU } from '../../shared/settings-load-readiness';
 import { applyACUThemeToDocument_ACU, injectACUWindowStyles, syncACUThemeButtons_ACU, toggleACUTheme_ACU } from './window-styles';
 import { applyTheme, loadCustomThemes } from '../theme/theme-registry';
 import { SCRIPT_ID_PREFIX_ACU } from '../../shared/constants';
@@ -75,6 +76,7 @@ import { jQuery_API_ACU } from '../dom-utils';
    * @param {object} state - 窗口状态 { width, height, isMaximized }
    */
   export function saveWindowState_ACU(windowId: string, state: any) {
+    if (!canPersistSettingsNow_ACU()) return;
     try {
       const states = getWindowStates_ACU();
       states[windowId] = state;
