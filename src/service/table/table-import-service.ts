@@ -1,5 +1,5 @@
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
-import { isSummaryOrOutlineTable_ACU, logDebug_ACU } from '../../shared/utils';
+import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { getChatArray_ACU } from '../chat/chat-service';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
@@ -186,20 +186,36 @@ export async function importTableJsonThroughCommit_ACU(
     };
   }
 
+  const reloadAfterPostCommitIssue = async (baseMessage: string): Promise<string> => {
+    try {
+      const reloadResult = await reloadStorageProvider();
+      if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+        const detail = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '运行时重载未完成或已降级';
+        logError_ACU(`[TableImport] ${baseMessage} 重载运行时失败/降级：${detail}`, reloadResult);
+        return `${baseMessage}（运行时重载失败/降级：${detail}）`;
+      }
+      return baseMessage;
+    } catch (reloadError) {
+      const detail = reloadError instanceof Error ? reloadError.message : String(reloadError);
+      logError_ACU(`[TableImport] ${baseMessage} 重载运行时异常：${detail}`, reloadError);
+      return `${baseMessage}（运行时重载异常：${detail}）`;
+    }
+  };
+
   const provider = getStorageProvider();
   if (typeof provider.replaceAllData !== 'function') {
-    await reloadStorageProvider();
-    return { success: false, persisted: true, failureStage: 'post_commit_runtime', error: '导入数据已保存，但当前存储 provider 不支持运行时全量替换；已尝试重新加载运行时。' };
+    const error = await reloadAfterPostCommitIssue('导入数据已保存，但当前存储 provider 不支持运行时全量替换；已尝试重新加载运行时。');
+    return { success: false, persisted: true, failureStage: 'post_commit_runtime', error };
   }
   try {
     const replaceResult = await provider.replaceAllData(commitResult.tableData);
     if (!replaceResult.success) {
-      await reloadStorageProvider();
-      return { success: false, persisted: true, failureStage: 'post_commit_runtime', error: `导入数据已保存，但运行时全量替换失败；已尝试重新加载运行时：${replaceResult.error || '未知错误'}` };
+      const error = await reloadAfterPostCommitIssue(`导入数据已保存，但运行时全量替换失败；已尝试重新加载运行时：${replaceResult.error || '未知错误'}`);
+      return { success: false, persisted: true, failureStage: 'post_commit_runtime', error };
     }
   } catch (error) {
-    await reloadStorageProvider();
-    return { success: false, persisted: true, failureStage: 'post_commit_runtime', error: `导入数据已保存，但运行时全量替换异常；已尝试重新加载运行时：${error instanceof Error ? error.message : String(error)}` };
+    const message = await reloadAfterPostCommitIssue(`导入数据已保存，但运行时全量替换异常；已尝试重新加载运行时：${error instanceof Error ? error.message : String(error)}`);
+    return { success: false, persisted: true, failureStage: 'post_commit_runtime', error: message };
   }
 
   const hasSummaryTables = Object.keys(commitResult.tableData)

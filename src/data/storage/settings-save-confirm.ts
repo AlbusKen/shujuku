@@ -8,7 +8,7 @@
  * 或来自取消防抖的生命周期 flush，此时补发一次保存再等待。confirmAfter + 10 秒仍未确认即为未落盘。
  */
 import { topLevelWindow_ACU } from '../../shared/env';
-import { logWarn_ACU } from '../../shared/utils';
+import { logError_ACU, logWarn_ACU } from '../../shared/utils';
 
 export type SettingsPersistenceState_ACU = 'confirmed' | 'pending' | 'unsaved' | 'unconfirmable';
 
@@ -70,7 +70,7 @@ function armTimeout_ACU(now: number): void {
     timer_ACU = setTimeout(() => {
         timer_ACU = null;
         if (!pendingWrite_ACU) return;
-        logWarn_ACU('[设置保存确认] 宿主未确认设置保存，配置可能未写入磁盘。');
+        logError_ACU('[设置保存确认] 宿主未确认设置保存，配置可能未写入磁盘。');
         setState_ACU('unsaved');
     }, Math.max(0, confirmAfter_ACU - now) + SETTINGS_CONFIRM_GRACE_MS_ACU);
 }
@@ -145,7 +145,7 @@ export function onSettingsUpdated_ACU(now: number = Date.now()): void {
     try {
         write.resave();
     } catch (error) {
-        logWarn_ACU('[设置保存确认] 补发设置保存失败:', error);
+        logError_ACU('[设置保存确认] 补发设置保存失败:', error);
         markFailed_ACU(latestWriteSeq_ACU);
         return;
     }

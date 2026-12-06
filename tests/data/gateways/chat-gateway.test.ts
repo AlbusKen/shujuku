@@ -4,10 +4,11 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const { mockSillyTavern, mockLogDebug, mockLogWarn, mockIsTauriTavernHost } = vi.hoisted(() => ({
+const { mockSillyTavern, mockLogDebug, mockLogWarn, mockLogError, mockIsTauriTavernHost } = vi.hoisted(() => ({
   mockSillyTavern: {} as any,
   mockLogDebug: vi.fn(),
   mockLogWarn: vi.fn(),
+  mockLogError: vi.fn(),
   mockIsTauriTavernHost: vi.fn(() => false),
 }));
 
@@ -18,6 +19,7 @@ vi.mock('../../../src/shared/host-api', () => ({
 vi.mock('../../../src/shared/utils', () => ({
   logDebug_ACU: mockLogDebug,
   logWarn_ACU: mockLogWarn,
+  logError_ACU: mockLogError,
   cleanChatName_ACU: (name: string) => name.replace(/\.jsonl$|\.json$/i, ''),
 }));
 
@@ -143,9 +145,9 @@ describe('getLastMessageIndex_ACU', () => {
 });
 
 describe('saveChatToHost_ACU', () => {
-  it('saveChat 不可用时静默跳过', async () => {
+  it('saveChat 不可用时记录错误日志并跳过', async () => {
     await saveChatToHost_ACU();
-    expect(mockLogWarn).toHaveBeenCalled();
+    expect(mockLogError).toHaveBeenCalled();
   });
 
   it('saveChat 可用时调用', async () => {

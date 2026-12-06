@@ -22,11 +22,15 @@ export function classifyLorebookReadError_ACU(error: unknown): LorebookReadError
     };
     if (strict.status === 'aborted') return 'aborted';
     if (strict.status === 'scope_changed') return 'scope_changed';
+    if (strict.status === 'api_unavailable') return 'api_unavailable';
     if (strict.status === 'read_failed') {
       const failedBooks = Array.isArray(strict.failedBooks) ? strict.failedBooks : [];
-      // 仅当全部书级失败都是 not-found 时才隔离；mixed/unknown 必须失败关闭。
+      // 仅当全部书级失败都是 not-found 或都是 api_unavailable 时才保留精确分类；mixed/unknown 必须失败关闭。
       if (failedBooks.length > 0 && failedBooks.every(failure => failure?.errorCategory === 'lorebook_not_found')) {
         return 'lorebook_not_found';
+      }
+      if (failedBooks.length > 0 && failedBooks.every(failure => failure?.errorCategory === 'api_unavailable')) {
+        return 'api_unavailable';
       }
     }
     return 'unknown';

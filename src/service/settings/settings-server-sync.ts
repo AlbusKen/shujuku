@@ -17,7 +17,7 @@ import {
   setSettingsServerCheckState_ACU,
   type SettingsFirstWriteServerCheckState_ACU,
 } from '../../shared/settings-load-readiness';
-import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { notify_ACU } from '../../shared/notice-hub';
 import { getHostRequestHeaders_ACU } from '../../data/gateways/ai-gateway';
 import * as tavernStorage_ACU from '../../data/storage/tavern-storage';
@@ -689,7 +689,7 @@ export function verifyServerSettingsBeforeFirstWrite_ACU(options: {
       lastVerificationState_ACU = 'conflict';
       lastVerificationError_ACU = check.message;
       setSettingsServerCheckState_ACU('conflict', check.message);
-      logWarn_ACU(`[设置核对] 发现冲突（${check.reason}），已拒绝默认配置写入并${hydrated ? '准备重载服务器配置' : '等待本地命名空间就绪'}。`);
+      logError_ACU(`[设置核对] 发现冲突（${check.reason}），已拒绝默认配置写入并${hydrated ? '准备重载服务器配置' : '等待本地命名空间就绪'}。`);
       notify_ACU('warning', SERVER_CONFLICT_NOTICE_TEXT_ACU, { title: '配置防覆盖' });
 
       let reloaded = false;
@@ -700,7 +700,7 @@ export function verifyServerSettingsBeforeFirstWrite_ACU(options: {
           reloaded = true;
         } catch (error) {
           reloadError = error instanceof Error ? error.message : String(error);
-          logWarn_ACU('[设置核对] 回填服务器配置后重载失败，保存门禁保持关闭:', error);
+          logError_ACU('[设置核对] 回填服务器配置后重载失败，保存门禁保持关闭:', error);
         }
       }
       return {
@@ -718,7 +718,7 @@ export function verifyServerSettingsBeforeFirstWrite_ACU(options: {
         lastVerificationError_ACU = message;
         setSettingsServerCheckState_ACU('error', message);
       }
-      logWarn_ACU('[设置核对] 向服务器核对现有设置失败，已保持写入阻止:', message);
+      logError_ACU('[设置核对] 向服务器核对现有设置失败，已保持写入阻止:', message);
       return { status: 'error', error: message };
     } finally {
       if (inFlightVerification_ACU?.epoch === startEpoch) {

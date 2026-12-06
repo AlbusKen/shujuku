@@ -95,6 +95,7 @@ vi.mock('../../../src/shared/json-helpers', () => ({
 
 vi.mock('../../../src/shared/utils', () => ({
   logWarn_ACU: vi.fn(),
+  logError_ACU: vi.fn(),
   logDebug_ACU: vi.fn(),
   ensureSheetOrderNumbers_ACU: vi.fn(),
   parseTableTemplateJson_ACU: vi.fn(() => ({ sheet_0: { name: '测试表' } })),

@@ -353,13 +353,13 @@ export function persistTavernSettings_ACU(): number {
             direct = true;
         }
         if (!save) {
-            logWarn_ACU('[TavernStorage] 找不到任何可用的 saveSettings 函数');
+            logError_ACU('[TavernStorage] 找不到任何可用的 saveSettings 函数');
             return noteSettingsWriteFailed_ACU();
         }
         save();
         return noteSettingsWrite_ACU({ direct, resave: save });
     } catch (e) {
-        logWarn_ACU('[TavernStorage] 持久化到酒馆设置失败, 回退到内存模式:', e);
+        logError_ACU('[TavernStorage] 持久化到酒馆设置失败, 回退到内存模式:', e);
         return noteSettingsWriteFailed_ACU();
     }
 }
@@ -428,13 +428,13 @@ export function loadConfigIdbCache_ACU(): Promise<void> {
                 }
             };
             req.onerror = () => {
-                logWarn_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', req.error);
+                logError_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', req.error);
                 configIdbCacheLoadFailed_ACU = true;
                 configIdbCacheLoaded_ACU = true;
                 resolve();
             };
         } catch (e) {
-            logWarn_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', e);
+            logError_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', e);
             configIdbCacheLoadFailed_ACU = true;
             configIdbCacheLoaded_ACU = true;
             resolve();
@@ -461,7 +461,7 @@ export async function configIdbSetCached_ACU(key: string, value: any): Promise<v
         const tx = db.transaction(CONFIG_IDB_STORE_NAME_ACU, 'readwrite');
         await idbWriteRequest_ACU(tx, t => t.objectStore(CONFIG_IDB_STORE_NAME_ACU).put(value, key));
     } catch (e) {
-        logWarn_ACU('[TavernStorage] IndexedDB 配置 set 失败:', e);
+        logError_ACU('[TavernStorage] IndexedDB 配置 set 失败:', e);
     }
 }
 
@@ -475,7 +475,7 @@ export async function configIdbRemoveCached_ACU(key: string): Promise<void> {
         const tx = db.transaction(CONFIG_IDB_STORE_NAME_ACU, 'readwrite');
         await idbWriteRequest_ACU(tx, t => t.objectStore(CONFIG_IDB_STORE_NAME_ACU).delete(key));
     } catch (e) {
-        logWarn_ACU('[TavernStorage] IndexedDB 配置 delete 失败:', e);
+        logError_ACU('[TavernStorage] IndexedDB 配置 delete 失败:', e);
     }
 }
 

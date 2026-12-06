@@ -49,18 +49,18 @@ export function createFreshWorldbookReader_ACU(getStApi: GetStApi_ACU, loadWorld
     }
     let modulePromise: Promise<WorldInfoModule_ACU> | undefined;
     let loadedModule: WorldInfoModule_ACU | undefined;
-    const loadModule = () => {
+    const loadModule = (operation: 'list' | 'entries' | 'bindings' | 'scope' = 'bindings') => {
         if (loadWorldInfoModule) return loadWorldInfoModule().then(module => (loadedModule = module));
         // 绝对宿主 URL 避免 iframe/扩展 bundle 的相对模块路径；仅缓存模块，不缓存绑定值。
         const url = getWorldInfoModuleUrl();
-        if (!url || !canLoadModule()) return Promise.reject(new WorldbookReadError_ACU('api_unavailable', 'module'));
+        if (!url || !canLoadModule()) return Promise.reject(new WorldbookReadError_ACU('api_unavailable', operation));
         // 在主窗口执行 import，避免 iframe 创建另一份 world-info 模块状态。
         modulePromise ??= new Promise<WorldInfoModule_ACU>((resolve, reject) => {
             const win = host();
             const key = `__ACU_WI_MODULE_${Date.now()}_${Math.random().toString(36).slice(2)}`;
             const script = win.document.createElement('script');
             const cleanup = () => { clearTimeout(timer); delete win[key]; script.remove(); };
-            const fail = () => { cleanup(); reject(new WorldbookReadError_ACU('api_unavailable', 'bindings')); };
+            const fail = () => { cleanup(); reject(new WorldbookReadError_ACU('api_unavailable', operation)); };
             const timer = setTimeout(fail, 15000);
             win[key] = { resolve: (module: WorldInfoModule_ACU) => { cleanup(); loadedModule = module; resolve(module); }, reject: fail };
             script.type = 'module';
@@ -68,11 +68,13 @@ export function createFreshWorldbookReader_ACU(getStApi: GetStApi_ACU, loadWorld
             script.textContent = `import(${JSON.stringify(url)}).then(m => window[${JSON.stringify(key)}]?.resolve(m), () => window[${JSON.stringify(key)}]?.reject());`;
             try { (win.document.head || win.document.documentElement).appendChild(script); }
             catch { fail(); }
-        }).catch(() => {
+        }).catch((error) => {
             modulePromise = undefined;
-            throw new WorldbookReadError_ACU('api_unavailable', 'bindings');
+            throw error;
         });
-        return modulePromise;
+        return modulePromise.catch(() => {
+            throw new WorldbookReadError_ACU('api_unavailable', operation);
+        });
     };
     function getWorldInfoModuleUrl(): string | null {
         try {
@@ -84,7 +86,7 @@ export function createFreshWorldbookReader_ACU(getStApi: GetStApi_ACU, loadWorld
         } catch { return null; }
     }
     async function getLorebooks(): Promise<string[]> {
-        const module = await loadModule();
+        const module = await loadModule('list');
         const names = module.world_names;
         if (!Array.isArray(names) || names.some(name => typeof name !== 'string' || !name.trim())) {
             throw new WorldbookReadError_ACU('unknown', 'catalog', { reason: 'invalid_payload' });
@@ -94,9 +96,9 @@ export function createFreshWorldbookReader_ACU(getStApi: GetStApi_ACU, loadWorld
     }
 
     /** 操作级租约只保留身份，不保留正文；缓存命中交付时仍复核绑定和目录。 */
-    async function createReadGuard() {
+    async function createReadGuard(operation: 'scope' | 'entries' = 'scope') {
         const before = captureScope(false);
-        await loadModule();
+        await loadModule(operation);
         if (captureScope(false) !== before) throw new WorldbookReadError_ACU('scope_changed', 'scope');
         const scope = captureScope();
         return async (bookNames: string[] = []) => {
@@ -112,7 +114,7 @@ export function createFreshWorldbookReader_ACU(getStApi: GetStApi_ACU, loadWorld
         };
     }
     async function getLorebookEntries(bookName: string) {
-        const assertCurrent = await createReadGuard();
+        const assertCurrent = await createReadGuard('entries');
         await assertCurrent([bookName]);
         const api = context();
         const module = loadedModule!;
@@ -149,7 +151,7 @@ export function createFreshWorldbookReader_ACU(getStApi: GetStApi_ACU, loadWorld
             : api.characters.find((item: any) => item?.avatar === characterName || item?.name === characterName);
         if (!character) return { primary: null, additional: [] };
         const avatar = character.avatar;
-        const module = await loadModule();
+        const module = await loadModule('bindings');
         const current = context();
         if (characterName === 'current' && captureScope(hadModule) !== initialScope) {
             throw new WorldbookReadError_ACU('scope_changed', 'bindings');

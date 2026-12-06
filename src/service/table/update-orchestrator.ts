@@ -2671,9 +2671,29 @@ async function processGroupedRuntimeChunkCore_ACU(
                 diagnosticCode: 'catch_up_migration_changed_topology',
             };
         }
-        await reloadStorageProvider();
+        const reloadResult = await reloadStorageProvider();
+        if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+            const reloadReason = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '存储运行时重载失败或已降级';
+            logError_ACU(`[TableUpdate] 迁移后存储运行时重载失败或降级：${reloadReason}`, reloadResult);
+            return {
+                success: false,
+                failedGroups: groups.map(group => group.key),
+                error: sanitizeRetryFeedback_ACU(`迁移后存储运行时重载失败：${reloadReason}`, MAX_WARN_ERROR_LENGTH_ACU),
+                committedBucketCount: 0,
+            };
+        }
     } else if (migration.identityPinned) {
-        await reloadStorageProvider();
+        const reloadResult = await reloadStorageProvider();
+        if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+            const reloadReason = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '存储运行时重载失败或已降级';
+            logError_ACU(`[TableUpdate] 固定身份后存储运行时重载失败或降级：${reloadReason}`, reloadResult);
+            return {
+                success: false,
+                failedGroups: groups.map(group => group.key),
+                error: sanitizeRetryFeedback_ACU(`固定身份后存储运行时重载失败：${reloadReason}`, MAX_WARN_ERROR_LENGTH_ACU),
+                committedBucketCount: 0,
+            };
+        }
     }
     // stage_only 只写 run 级隔离 staging，不触碰聊天；普通提交路径才需要先让聊天追上 runtime。
     if (!chatView && options.commitMode !== 'stage_only') {
@@ -4053,7 +4073,12 @@ export async function processUpdatesBatch_ACU(
         return { success: false, error: migration.error || '旧存储迁移失败，已阻止本次填表。' };
     }
     if (migration.migrated || migration.identityPinned) {
-        await reloadStorageProvider();
+        const reloadResult = await reloadStorageProvider();
+        if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+            const reloadReason = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '存储运行时重载失败或已降级';
+            logError_ACU(`[${mode}] 迁移/固定身份后存储运行时重载失败或降级：${reloadReason}`, reloadResult);
+            return { success: false, error: `迁移后存储运行时重载失败，已阻止本次填表：${reloadReason}` };
+        }
     }
     if (!chatView) await flushRuntimeOnlyChangesBeforeFill_ACU('processUpdatesBatch');
 

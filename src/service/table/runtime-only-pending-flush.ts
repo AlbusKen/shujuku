@@ -15,7 +15,7 @@
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
-import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { isSqliteMode } from './storage-mode';
 import { loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
@@ -80,7 +80,7 @@ async function resolveDivergedSheetKeys_ACU(
     if (replay?.baseKind === 'compat_tolerant_replay'
       || replay?.requiresCheckpointConvergence
       || replay?.compatibilityRepairs?.length) {
-      logWarn_ACU('[RuntimeOnlyFlush] 回放处于兼容只读态（严格回放不可用），本次跳过落盘并保留登记。');
+      logError_ACU('[RuntimeOnlyFlush] 回放处于兼容只读态（严格回放不可用），本次跳过落盘并保留登记。');
       return null;
     }
     const replayed = replay?.data as Record<string, unknown> | undefined;
@@ -89,7 +89,7 @@ async function resolveDivergedSheetKeys_ACU(
       serializeSheetContent_ACU(replayed[sheetKey]) !== serializeSheetContent_ACU((runtimeData as Record<string, unknown>)[sheetKey])
     ));
   } catch (error) {
-    logWarn_ACU('[RuntimeOnlyFlush] 回放比对失败，按全部登记表落盘。', error);
+    logError_ACU('[RuntimeOnlyFlush] 回放比对失败，按全部登记表落盘。', error);
     return candidateSheetKeys;
   }
 }
@@ -104,7 +104,7 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     runtimeData = await readRuntimeSnapshot_ACU();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    logWarn_ACU(`[RuntimeOnlyFlush] ${reason}: 无法读取运行时快照，保留待落盘登记。`, error);
+    logError_ACU(`[RuntimeOnlyFlush] ${reason}: 无法读取运行时快照，保留待落盘登记。`, error);
     return { flushed: false, sheetKeys: [], error: message };
   }
   if (!runtimeData) return { flushed: false, sheetKeys: [], error: 'runtime snapshot unavailable' };
@@ -169,7 +169,7 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
   }));
 
   if (!commitResult.success) {
-    logWarn_ACU(`[RuntimeOnlyFlush] ${reason}: 运行时未落盘变更写回聊天失败，保留登记待下次重试：${commitResult.error || 'unknown error'}`);
+    logError_ACU(`[RuntimeOnlyFlush] ${reason}: 运行时未落盘变更写回聊天失败，保留登记待下次重试：${commitResult.error || 'unknown error'}`);
     return { flushed: false, sheetKeys: divergedSheetKeys, error: commitResult.error };
   }
 
