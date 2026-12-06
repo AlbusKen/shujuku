@@ -17,6 +17,7 @@ import type { ZeroLayerBranchCommand_ACU } from './branch-command';
 import { captureZeroLayerCarrier_ACU, assertZeroLayerCarrier_ACU, type ZeroLayerCarrierContext_ACU } from './carrier-context';
 import type { ZeroLayerExitSelection_ACU } from './exit-model';
 import { assertZeroLayerFeatureEnabled_ACU } from './feature-policy';
+import { logWarn_ACU } from '../../shared/utils';
 
 export interface ZeroLayerConcurrentSubmitOptions_ACU {
   readonly markerId?: string;
@@ -428,6 +429,7 @@ export class ZeroLayerRuntime_ACU {
     this.backfillController = controller;
     void (async () => {
       let cleanExit = false;
+      let haltedOnPersistUnknown = false;
       try {
         while (!controller.signal.aborted && !this.closing) {
           let context: ZeroLayerCarrierContext_ACU;
@@ -435,7 +437,11 @@ export class ZeroLayerRuntime_ACU {
           try {
             context = captureZeroLayerCarrier_ACU();
             envelope = this.store.readSnapshot();
-          } catch {
+          } catch (error) {
+            if (error instanceof ZeroLayerError_ACU && error.code === 'persist-unknown') {
+              haltedOnPersistUnknown = true;
+              logWarn_ACU('[zero-layer][table-backfill] 检测到 persist-unknown，停止异步填表重试，等待显式 recover() 后重排。');
+            }
             break;
           }
           if (!envelope?.enabled || envelope.exitManifest) break;
@@ -480,21 +486,50 @@ export class ZeroLayerRuntime_ACU {
                 status: commitStatus,
               },
             );
-            if (!committed.applied && committed.reason === 'scope-changed') break;
-          } catch {
+            if (!committed.applied) {
+              if (committed.reason === 'persist-unknown') {
+                haltedOnPersistUnknown = true;
+                logWarn_ACU('[zero-layer][table-backfill] 回填提交遇到 persist-unknown，立即中止队列，等待显式 recover() 后重排。', {
+                  sessionId: envelope.sessionId,
+                  branchId: envelope.activeBranchId,
+                  turnId: anchor.turnId,
+                });
+                break;
+              }
+              if (committed.reason === 'scope-changed') break;
+            }
+          } catch (error) {
+            if (error instanceof ZeroLayerError_ACU && error.code === 'persist-unknown') {
+              haltedOnPersistUnknown = true;
+              logWarn_ACU('[zero-layer][table-backfill] 回填保存结果未知（persist-unknown），停止自动重试，等待显式 recover() 后重排。', {
+                sessionId: envelope.sessionId,
+                branchId: envelope.activeBranchId,
+                turnId: anchor.turnId,
+              });
+            } else {
+              logWarn_ACU('[zero-layer][table-backfill] 回填提交发生异常，中止本轮队列。', error);
+            }
             break;
           }
         }
       } finally {
         if (this.backfillController === controller) this.backfillController = null;
         this.backfillRunning = false;
-        if (cleanExit && !controller.signal.aborted && !this.closing) {
+        if (cleanExit && !haltedOnPersistUnknown && !controller.signal.aborted && !this.closing) {
           try {
             const latest = this.store.readSnapshot();
             const hasMore = latest?.enabled && !latest.exitManifest
               && getPublishedZeroLayerPath_ACU(latest).some(t => t.tableBackfillStatus === 'pending');
             if (hasMore) this.scheduleTableBackfill();
-          } catch { /* ignore */ }
+          } catch (error) {
+            if (error instanceof ZeroLayerError_ACU && error.code === 'persist-unknown') {
+              logWarn_ACU('[zero-layer][table-backfill] 队列收尾检测到 persist-unknown，停止自动重排，等待显式 recover() 触发。');
+            } else if (!(error instanceof ZeroLayerError_ACU
+              && (error.code === 'chat-unavailable' || error.code === 'carrier-unavailable'
+                || error.code === 'scope-changed' || error.code === 'source-changed'))) {
+              logWarn_ACU('[zero-layer][table-backfill] 队列收尾检查 pending 回填时发生非预期异常。', error);
+            }
+          }
         }
       }
     })();

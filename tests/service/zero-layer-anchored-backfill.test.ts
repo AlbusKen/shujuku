@@ -1,15 +1,30 @@
-import { describe, expect, it, vi } from 'vitest';
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const mockState = vi.hoisted(() => ({
   chat: [] as Record<string, unknown>[],
+  serverChat: null as Record<string, unknown>[] | null,
+  saveError: null as Error | null,
   chatId: 'chat-anchored-backfill-1',
   characterKey: 'char-anchored-1',
+  bridgeConfig: null as any,
+  computeBackfill: vi.fn(),
+  logWarn: vi.fn(),
+  hostEventSource: {
+    emit: vi.fn(),
+    on: vi.fn(),
+    removeListener: vi.fn(),
+  },
 }));
 
 vi.mock('../../src/data/gateways/chat-gateway', () => ({
   getChatArray_ACU: () => mockState.chat,
-  readChatFromHostStrict_ACU: async () => structuredClone(mockState.chat),
-  saveChatToHostStrict_ACU: async () => undefined,
+  readChatFromHostStrict_ACU: async () => structuredClone(mockState.serverChat ?? mockState.chat),
+  saveChatToHostStrict_ACU: async () => {
+    if (mockState.saveError) throw mockState.saveError;
+    mockState.serverChat = structuredClone(mockState.chat);
+  },
   HostChatSaveNotStartedError_ACU: class extends Error {},
 }));
 vi.mock('../../src/data/gateways/host-state-gateway', () => ({
@@ -21,13 +36,110 @@ vi.mock('../../src/data/storage/chat-history', () => ({
 vi.mock('../../src/service/table/table-write-transaction', () => ({
   runChatWriteExclusiveWithTableWrites_ACU: async <T>(work: () => Promise<T>) => work(),
 }));
+vi.mock('../../src/service/zero-layer/table-settlement', async () => {
+  const actual = await vi.importActual<typeof import('../../src/service/zero-layer/table-settlement')>(
+    '../../src/service/zero-layer/table-settlement',
+  );
+  return {
+    ...actual,
+    computeAnchoredTableBackfill_ACU: (...args: any[]) => mockState.computeBackfill(...args),
+  };
+});
+vi.mock('../../src/shared/utils', async () => {
+  const actual = await vi.importActual<typeof import('../../src/shared/utils')>('../../src/shared/utils');
+  return {
+    ...actual,
+    logWarn_ACU: (...args: any[]) => mockState.logWarn(...args),
+  };
+});
+vi.mock('../../src/service/zero-layer/feature-policy', () => ({
+  isZeroLayerFeatureEnabled_ACU: () => true,
+  assertZeroLayerFeatureEnabled_ACU: () => undefined,
+}));
+vi.mock('../../src/service/zero-layer/host-request-forwarder', () => ({
+  installZeroLayerRequestForwarder_ACU: () => () => undefined,
+}));
+vi.mock('../../src/service/zero-layer/host-generation', () => ({
+  isZeroLayerHostInvocation_ACU: () => false,
+  getZeroLayerHostContext_ACU: () => ({
+    eventSource: mockState.hostEventSource,
+    eventTypes: {
+      GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS',
+      CHAT_COMPLETION_PROMPT_READY: 'CHAT_COMPLETION_PROMPT_READY',
+      CHAT_COMPLETION_SETTINGS_READY: 'CHAT_COMPLETION_SETTINGS_READY',
+      CHAT_CHANGED: 'CHAT_CHANGED',
+      MESSAGE_DELETED: 'MESSAGE_DELETED',
+      MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      GENERATION_STOPPED: 'GENERATION_STOPPED',
+    },
+  }),
+  requireZeroLayerHostGeneration_ACU: () => ({
+    eventSource: mockState.hostEventSource,
+    eventTypes: { GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS' },
+  }),
+}));
+vi.mock('../../src/shared/runtime-env', () => ({
+  getHostWindow: () => ({
+    fetch: vi.fn(),
+    document: { getElementById: () => null },
+  }),
+}));
+vi.mock('../../src/presentation/components/zero-layer-stable-view', () => ({
+  ZeroLayerStableView_ACU: class {
+    isMounted = true;
+    mount = vi.fn(async () => undefined);
+    resync = vi.fn(async () => undefined);
+    dispose = vi.fn(() => { this.isMounted = false; });
+    setBusy = vi.fn();
+    isSourceCurrent = vi.fn(() => true);
+    bindGameFrame = vi.fn();
+  },
+}));
+vi.mock('../../src/presentation/theme/toast', () => ({
+  showToastr_ACU: vi.fn(),
+}));
+vi.mock('../../src/service/zero-layer/ordinary-context', () => ({
+  bindOrdinaryZeroLayerContext_ACU: vi.fn(),
+  installOrdinaryZeroLayerRequestGate_ACU: () => () => undefined,
+  invalidateOrdinaryZeroLayerRequests_ACU: vi.fn(),
+}));
+vi.mock('../../src/shared/chat-runtime-reload-signal', () => ({
+  subscribeChatRuntimeReloaded_ACU: () => () => undefined,
+}));
+vi.mock('../../src/service/zero-layer/bridge-config', async () => {
+  const { checkpointFingerprint_ACU } = await vi.importActual<typeof import('../../src/service/zero-layer/checkpoint-payload')>(
+    '../../src/service/zero-layer/checkpoint-payload',
+  );
+  return {
+    captureBridgeConfig_ACU: () => structuredClone(mockState.bridgeConfig),
+    assertBridgeConfig_ACU: (_chat: any[], expected: string) => {
+      if (checkpointFingerprint_ACU(mockState.bridgeConfig) !== expected) {
+        throw new Error('bridge-config-mismatch');
+      }
+    },
+  };
+});
 
-import { ZERO_LAYER_CARRIER_FIELD_ACU, ZERO_LAYER_SCHEMA_VERSION_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerTableResult_ACU } from '../../src/service/zero-layer/model';
-import { physicalHistoryFingerprint_ACU, physicalHistorySnapshot_ACU } from '../../src/service/zero-layer/carrier-context';
+import { ZERO_LAYER_CARRIER_FIELD_ACU, ZERO_LAYER_SCHEMA_VERSION_ACU, ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerTableResult_ACU } from '../../src/service/zero-layer/model';
+import { captureZeroLayerCarrier_ACU, physicalHistoryFingerprint_ACU, physicalHistorySnapshot_ACU } from '../../src/service/zero-layer/carrier-context';
 import { ZeroLayerStore_ACU } from '../../src/service/zero-layer/store';
+import { getZeroLayerRuntime_ACU } from '../../src/service/zero-layer/runtime';
+import { pendingZeroLayerPersistence_ACU } from '../../src/service/zero-layer/persistence-state';
 import { getPublishedZeroLayerPath_ACU } from '../../src/service/zero-layer/timeline';
 import { validateZeroLayerEnvelope_ACU } from '../../src/service/zero-layer/validation';
 import { getTableDataFingerprint_ACU } from '../../src/service/table/table-data-upgrade-audit';
+import { buildBridgeContinuation_ACU } from '../../src/service/zero-layer/bridge-continuation';
+import { buildBridgeSimulation_ACU } from '../../src/service/zero-layer/bridge-simulation';
+import { bridgeCandidateFingerprint_ACU } from '../../src/service/zero-layer/bridge-validation';
+import { checkpointFingerprint_ACU } from '../../src/service/zero-layer/checkpoint-payload';
+import { ZERO_LAYER_BRIDGE_PHASES_ACU, type ZeroLayerBridgeCandidate_ACU, type ZeroLayerBridgeConfig_ACU, type ZeroLayerBridgeState_ACU } from '../../src/service/zero-layer/bridge-model';
+import { bridgeSourceFingerprint_ACU } from '../../src/service/zero-layer/bridge-source';
+import { buildCanonicalFullCheckpoint_ACU } from '../../src/service/table/canonical-checkpoint-builder';
+import {
+  recoverZeroLayerAutoForPage_ACU,
+  recoverZeroLayerBridgeForPage_ACU,
+  recoverZeroLayerForPage_ACU,
+} from '../../src/presentation/bootstrap/zero-layer-bootstrap';
 
 function makeTable(rows: string[][]) {
   return {
@@ -194,6 +306,7 @@ describe('zero-layer anchored async table backfill', () => {
       ],
     };
 
+    validateZeroLayerEnvelope_ACU(envelope);
     mockState.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] = envelope;
     const store = new ZeroLayerStore_ACU();
 
@@ -263,5 +376,256 @@ describe('zero-layer anchored async table backfill', () => {
     });
     expect(wrongBranch.applied).toBe(false);
     expect(wrongBranch.reason).toBe('scope-changed');
+  });
+
+  afterEach(() => {
+    mockState.serverChat = null;
+    mockState.saveError = null;
+    mockState.computeBackfill.mockReset();
+    mockState.logWarn.mockReset();
+    pendingZeroLayerPersistence_ACU.clear();
+  });
+
+  async function buildSinglePendingEnvelope(chatIdSuffix: string) {
+    mockState.chatId = `chat-anchored-backfill-${chatIdSuffix}`;
+    mockState.chat = [{ mes: '开场白', is_user: false, is_system: false, swipe_id: 0 }];
+    const fp = await physicalHistoryFingerprint_ACU(physicalHistorySnapshot_ACU(mockState.chat));
+    const baseTable = makeTable([['1', '林野', '开局']]);
+    const filledTable = makeTable([['1', '林野', '已回填'], ['2', '老陶', '修补完成']]);
+    const placeholder: ZeroLayerTableResult_ACU = {
+      floorId: 'f-a1',
+      tableData: structuredClone(baseTable),
+      completedAiFloorBySheetKey: { sheet_0: 1 },
+      filledSheetKeys: [],
+    };
+    const settledResult: ZeroLayerTableResult_ACU = {
+      floorId: 'f-a1',
+      tableData: structuredClone(filledTable),
+      completedAiFloorBySheetKey: { sheet_0: 2 },
+      filledSheetKeys: ['sheet_0'],
+    };
+    const simResult = {
+      schemaVersion: 1,
+      floorId: 'f-a1',
+      ledger: null,
+      fields: { schemaVersion: 1, columns: {} },
+      archive: { schemaVersion: 1, entries: [] },
+    } as any;
+    const scope = { chatId: mockState.chatId, characterKey: mockState.characterKey };
+    const activationCut = {
+      schemaVersion: 1 as const,
+      sourceFingerprint: fp,
+      messageCount: 1,
+      completedAiCount: 1,
+      refs: [{
+        kind: 'host' as const,
+        messageIndex: 0,
+        swipeId: 0,
+        sourceFingerprint: fp,
+        scope,
+      }],
+    };
+    const bridgeConfig: ZeroLayerBridgeConfig_ACU = {
+      schemaVersion: 1,
+      chatKey: mockState.chatId,
+      isolationKey: '',
+      storageMode: 'native',
+      guideData: {},
+      templateData: structuredClone(baseTable),
+      settings: {
+        dataIsolationEnabled: false,
+        dataIsolationCode: '',
+        autoUpdateEnabled: true,
+        autoUpdateFrequency: 1,
+        skipUpdateFloors: 0,
+        autoUpdateThreshold: 0,
+        updateBatchSize: 1,
+      },
+    };
+    mockState.bridgeConfig = structuredClone(bridgeConfig);
+    const bridgeContinuation = buildBridgeContinuation_ACU(mockState.chat, activationCut);
+    const bridgeSimulation = buildBridgeSimulation_ACU(mockState.chat, activationCut);
+    const fullCheckpoint = buildCanonicalFullCheckpoint_ACU({ createdAt: 500, reason: 'migration', data: structuredClone(baseTable) }).checkpoint!;
+    const bridgeCandidate: ZeroLayerBridgeCandidate_ACU = {
+      schemaVersion: 1,
+      table: {
+        input: {
+          chatKey: mockState.chatId,
+          isolationKey: '',
+          storageMode: 'native',
+          tableData: structuredClone(baseTable),
+          templateData: structuredClone(baseTable),
+          completedAiFloorBySheetKey: { sheet_0: 1 },
+          autoUpdateEnabled: true,
+          scheduling: {
+            autoUpdateFrequency: 1,
+            skipUpdateFloors: 0,
+            autoUpdateThreshold: 0,
+            updateBatchSize: 1,
+          },
+        },
+        payload: fullCheckpoint,
+      },
+      continuation: bridgeContinuation.state,
+      simulation: bridgeSimulation.state,
+      simulationHostCompletion: bridgeSimulation.hostCompletion,
+      availability: {
+        table: 'pristine',
+        continuation: bridgeContinuation.availability,
+        simulation: bridgeSimulation.availability,
+      },
+      fingerprint: '',
+    };
+    bridgeCandidate.fingerprint = bridgeCandidateFingerprint_ACU(bridgeCandidate);
+    const bridgeSourceFp = bridgeSourceFingerprint_ACU(mockState.chat);
+    const reconciledBridge: ZeroLayerBridgeState_ACU = {
+      schemaVersion: 1,
+      migrationId: `mig-${chatIdSuffix}`,
+      phase: 'reconciled',
+      sourceRevision: 1,
+      sourceFingerprint: bridgeSourceFp,
+      createdAt: 500,
+      config: bridgeConfig,
+      configFingerprint: checkpointFingerprint_ACU(bridgeConfig),
+      activationCut,
+      normalizedFingerprint: bridgeCandidate.fingerprint,
+      candidate: bridgeCandidate,
+      receipts: ZERO_LAYER_BRIDGE_PHASES_ACU.map((phase, index) => ({
+        phase,
+        sourceRevision: index + 1,
+        sourceFingerprint: bridgeSourceFp,
+        normalizedFingerprint: index === 0 ? null : bridgeCandidate.fingerprint,
+      })),
+    };
+    const envelope: ZeroLayerEnvelope_ACU = {
+      schemaVersion: ZERO_LAYER_SCHEMA_VERSION_ACU,
+      sessionId: `sess-${chatIdSuffix}`,
+      carrierId: `car-${chatIdSuffix}`,
+      scope,
+      carrierSwipeId: 0,
+      seedBody: '开场白',
+      activationFingerprint: fp,
+      activationMessageCount: 1,
+      enabled: true,
+      apiPresetName: 'preset-1',
+      revision: 10,
+      activeBranchId: 'br-main',
+      branches: [{
+        branchId: 'br-main',
+        headTurnId: 't1',
+        bridge: reconciledBridge,
+        continuation: structuredClone(bridgeContinuation.state),
+        simulation: structuredClone(bridgeSimulation.state),
+      }],
+      turns: [
+        {
+          turnId: 't1',
+          branchId: 'br-main',
+          parentTurnId: null,
+          attemptId: 'att-1',
+          input: '第1轮行动',
+          body: '第1轮正文已发布',
+          phase: 'published',
+          createdAt: 1000,
+          updatedAt: 1000,
+          userFloor: { floorId: 'f-u1', role: 'user', data: {} },
+          assistantFloor: {
+            floorId: 'f-a1',
+            role: 'assistant',
+            data: { table: placeholder, simulation: simResult },
+          },
+          requiredEffects: ['table', 'simulation'],
+          effectReceipts: [
+            { effectId: 'eff-t1-table', kind: 'table', status: 'durable', fingerprint: getTableDataFingerprint_ACU(placeholder) },
+            { effectId: 'eff-t1-sim', kind: 'simulation', status: 'skipped-by-config', fingerprint: 'skip-1' },
+          ],
+          tableBackfillStatus: 'pending',
+          tableInput: {
+            chatKey: mockState.chatId,
+            isolationKey: '',
+            storageMode: 'native',
+            tableData: structuredClone(baseTable),
+            templateData: structuredClone(baseTable),
+            completedAiFloorBySheetKey: { sheet_0: 1 },
+            autoUpdateEnabled: true,
+          },
+          errorCode: null,
+        },
+      ],
+    };
+    validateZeroLayerEnvelope_ACU(envelope);
+    mockState.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] = envelope;
+    mockState.serverChat = structuredClone(mockState.chat);
+    return { envelope, settledResult };
+  }
+
+  it('halts scheduleTableBackfill cleanly on committed.reason === persist-unknown without looping, then resumes to settled after recoverZeroLayerAutoForPage_ACU', async () => {
+    const { envelope, settledResult } = await buildSinglePendingEnvelope('persist-unknown-auto');
+    const runtime = getZeroLayerRuntime_ACU();
+    const ctx = captureZeroLayerCarrier_ACU();
+
+    // 模拟在 computeAnchoredTableBackfill_ACU 计算期间，另一个写入口触发了 persist-unknown
+    mockState.computeBackfill.mockImplementationOnce(async () => {
+      pendingZeroLayerPersistence_ACU.set(ctx.key, {
+        before: structuredClone(envelope),
+        candidate: structuredClone(envelope),
+        source: ctx.source,
+      });
+      return { result: settledResult };
+    }).mockImplementation(async () => ({ result: settledResult }));
+
+    runtime.scheduleTableBackfill();
+
+    // 显式识别 persist-unknown 并记录告警后干净中止，不会重试进入第二轮 computeBackfill
+    await vi.waitFor(() => {
+      expect(mockState.logWarn).toHaveBeenCalled();
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(mockState.computeBackfill).toHaveBeenCalledTimes(1);
+    // 仍处于 fail-closed 的 persist-unknown，且锚点仍为 pending
+    expect(() => runtime.store.readSnapshot()).toThrowError(ZeroLayerError_ACU);
+    expect((mockState.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] as ZeroLayerEnvelope_ACU).turns[0].tableBackfillStatus).toBe('pending');
+
+    // 执行 recoverZeroLayerAutoForPage_ACU：回读成功解除 persist-unknown 后，自动重排并回填至 settled
+    const recovered = await recoverZeroLayerAutoForPage_ACU();
+    expect(recovered.ok).toBe(true);
+
+    await vi.waitFor(() => {
+      const latest = runtime.store.readSnapshot();
+      expect(latest?.turns[0].tableBackfillStatus).toBe('settled');
+    });
+    const finalEnv = runtime.store.readSnapshot()!;
+    expect((finalEnv.turns[0].assistantFloor.data.table as ZeroLayerTableResult_ACU).tableData.sheet_0.content[2]).toEqual(['2', '老陶', '修补完成']);
+    expect(mockState.computeBackfill).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['recoverZeroLayerForPage_ACU', () => recoverZeroLayerForPage_ACU()],
+    ['recoverZeroLayerBridgeForPage_ACU', () => recoverZeroLayerBridgeForPage_ACU()],
+  ])('halts when commitAnchoredTableBackfill throws persist-unknown and automatically settles pending backfill after %s', async (label, runRecover) => {
+    const { settledResult } = await buildSinglePendingEnvelope(`persist-throw-${label}`);
+    const runtime = getZeroLayerRuntime_ACU();
+
+    mockState.computeBackfill.mockImplementation(async () => ({ result: settledResult }));
+    // 首次持久化保存失败，使 ZeroLayerStore 进入 persist-unknown
+    mockState.saveError = new Error('network-save-timeout');
+
+    runtime.scheduleTableBackfill();
+    await vi.waitFor(() => {
+      expect(mockState.logWarn).toHaveBeenCalled();
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(mockState.computeBackfill).toHaveBeenCalledTimes(1);
+    expect(() => runtime.store.readSnapshot()).toThrowError(ZeroLayerError_ACU);
+
+    // 宿主保存恢复正常后执行对应 recover 入口，自动重排 pending 回填至 settled
+    mockState.saveError = null;
+    await runRecover();
+
+    await vi.waitFor(() => {
+      const latest = runtime.store.readSnapshot();
+      expect(latest?.turns[0].tableBackfillStatus).toBe('settled');
+    });
+    expect(mockState.computeBackfill).toHaveBeenCalledTimes(2);
   });
 });
