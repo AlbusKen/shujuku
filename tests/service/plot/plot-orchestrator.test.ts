@@ -6,11 +6,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { markPlotIntercept_ACU } from '../../../src/service/plot/plot-logic';
 import { seedFillModeForTest_ACU } from '../../helpers/fill-mode-seed';
 
-const { mockSettings, mockLoopState, mockIsProcessing, mockSetIsProcessing, mockRunOptimization, mockAbort } = vi.hoisted(() => ({
+const { mockSettings, mockLoopState, mockPlotLease, mockRunOptimization, mockAbort } = vi.hoisted(() => ({
   mockSettings: { plotSettings: { enabled: true } } as any,
   mockLoopState: { isLooping: false, isRetrying: false, awaitingReply: false } as any,
-  mockIsProcessing: false,
-  mockSetIsProcessing: vi.fn(),
+  // 与 state-manager 的租约语义一致：只有持有者能释放。
+  mockPlotLease: { owner: null as symbol | null, inFlight: false },
   mockRunOptimization: vi.fn(),
   mockAbort: vi.fn(),
 }));
@@ -18,11 +18,22 @@ const { mockSettings, mockLoopState, mockIsProcessing, mockSetIsProcessing, mock
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   settings_ACU: mockSettings,
   loopState_ACU: mockLoopState,
-  get isProcessing_Plot_ACU() { return mockIsProcessing; },
-  _set_isProcessing_Plot_ACU: mockSetIsProcessing,
+  get isProcessing_Plot_ACU() { return mockPlotLease.owner !== null; },
+  acquirePlotProcessing_ACU: () => {
+    if (mockPlotLease.owner) return null;
+    mockPlotLease.owner = Symbol('plot-processing');
+    return mockPlotLease.owner;
+  },
+  releasePlotProcessing_ACU: (lease: symbol | null) => {
+    if (lease && mockPlotLease.owner === lease) mockPlotLease.owner = null;
+  },
   abortController_ACU: { abort: mockAbort },
   currentJsonTableData_ACU: {},
   getCurrentIsolationKey_ACU: () => '',
+}));
+
+vi.mock('../../../src/service/runtime/plot-runtime/plot-entry', () => ({
+  isPlotPlanningInFlight_ACU: () => mockPlotLease.inFlight,
 }));
 
 vi.mock('../../../src/service/plot/plot-logic', () => ({
@@ -71,6 +82,8 @@ beforeEach(() => {
   mockLoopState.isLooping = false;
   mockLoopState.isRetrying = false;
   mockLoopState.awaitingReply = false;
+  mockPlotLease.owner = null;
+  mockPlotLease.inFlight = false;
   // 默认按 LLM 模式（允许剧情推进）运行，模式相关用例单独播种。
   seedFillModeForTest_ACU({ record: 'llm' });
 });
@@ -312,10 +325,13 @@ describe('orchestrateAfterCommandsStrategy2_ACU', () => {
       () => orchestrateAfterCommandsStrategy2_ACU('继续', runOptimizationLogicWithUI_ACU),
       () => orchestrateTavernHelperHook_ACU({ user_input: '继续' }, runOptimizationLogicWithUI_ACU),
     ]) {
-      mockSetIsProcessing.mockClear();
+      // inflight 仍返回 busy，但本次调用取得的租约必须释放，不能永久卡住后续发送。
       expect(await call()).toEqual({ action: 'busy' });
-      expect(mockSetIsProcessing).not.toHaveBeenCalledWith(false);
+      expect(mockPlotLease.owner).toBeNull();
     }
+    mockRunOptimization.mockResolvedValue({ success: true, finalMessage: '规划结果', successCount: 1 });
+    expect(await orchestrateAfterCommandsStrategy2_ACU('继续', runOptimizationLogicWithUI_ACU))
+      .toMatchObject({ action: 'planned' });
     for (const reason of [undefined]) {
       mockRunOptimization.mockResolvedValue({ success: false, skipped: true, reason });
       expect(await orchestrateAfterCommandsStrategy2_ACU('继续', runOptimizationLogicWithUI_ACU))

@@ -362,10 +362,15 @@ export function useFormFillSettings(): FormFillSettingsState {
     promptDirty.value = false;
   }
 
+  function failSettingsWrite(text: string): void {
+    message.value = { kind: "error", text, scope: "settings" };
+    toast.error(text, { muteable: false });
+  }
+
   function setTableApiPreset(value: string): void {
     const result = setFeatureApiPreset_ACU("table", String(value || ""));
     if (!result.ok) {
-      message.value = { kind: "error", text: result.message || "API 预设更新失败。", scope: "settings" };
+      failSettingsWrite(result.message || "API 预设更新失败。");
       return;
     }
     tableApiPreset.value = String(value || "");
@@ -376,7 +381,7 @@ export function useFormFillSettings(): FormFillSettingsState {
     const normalized = normalizeNumber(key, rawValue);
     const result = setUpdateNumberFields_ACU({ [key]: normalized });
     if (!result.ok) {
-      message.value = { kind: "error", text: result.message || "设置保存失败。", scope: "settings" };
+      failSettingsWrite(result.message || "设置保存失败。");
       return;
     }
     values.value = { ...values.value, [key]: normalized };
@@ -395,7 +400,7 @@ export function useFormFillSettings(): FormFillSettingsState {
     }
     const result = setUpdateNumberFields_ACU(normalizedPatch);
     if (!result.ok) {
-      message.value = { kind: "error", text: result.message || "设置保存失败。", scope: "settings" };
+      failSettingsWrite(result.message || "设置保存失败。");
       return;
     }
     values.value = nextValues;
@@ -404,30 +409,54 @@ export function useFormFillSettings(): FormFillSettingsState {
 
 
   function setTableEditLastPairOnly(value: boolean): void {
-    tableEditLastPairOnly.value = !!value;
-    settings_ACU.tableEditLastPairOnly = tableEditLastPairOnly.value;
-    saveSettings_ACU();
+    const previous = tableEditLastPairOnly.value;
+    const next = !!value;
+    tableEditLastPairOnly.value = next;
+    settings_ACU.tableEditLastPairOnly = next;
+    const saveResult = saveSettings_ACU();
+    if (saveResult && saveResult.saved === false) {
+      tableEditLastPairOnly.value = previous;
+      settings_ACU.tableEditLastPairOnly = previous;
+      failSettingsWrite(saveResult.error || saveResult.warning || "设置保存失败。");
+      return;
+    }
     message.value = null;
   }
 
   function setTableFillNativeToolEnabled(value: boolean): void {
     // 先按切换前的默认判定是否仍是默认提示词，再改开关，否则比对基准已变。
+    const previous = tableFillNativeToolEnabled.value;
     const wasDefault = promptTemplateMode.value === "default";
-    tableFillNativeToolEnabled.value = !!value;
-    settings_ACU.tableFillNativeToolEnabled = tableFillNativeToolEnabled.value;
+    const next = !!value;
+    tableFillNativeToolEnabled.value = next;
+    settings_ACU.tableFillNativeToolEnabled = next;
+    const saveResult = saveSettings_ACU();
+    if (saveResult && saveResult.saved === false) {
+      tableFillNativeToolEnabled.value = previous;
+      settings_ACU.tableFillNativeToolEnabled = previous;
+      failSettingsWrite(saveResult.error || saveResult.warning || "设置保存失败。");
+      return;
+    }
     // 仍用默认提示词时跟随切换到对应的默认主段；用户改写过的提示词原样保留。
     if (wasDefault) {
       promptSegments.value = currentDefaultPromptSegments();
       promptDirty.value = false;
     }
-    saveSettings_ACU();
     message.value = null;
   }
 
   function setDiscardUnauthorizedTableEditsEnabled(value: boolean): void {
-    discardUnauthorizedTableEditsEnabled.value = !!value;
-    settings_ACU.discardUnauthorizedTableEditsEnabled = discardUnauthorizedTableEditsEnabled.value;
-    saveSettings_ACU();
+    const previous = discardUnauthorizedTableEditsEnabled.value;
+    const next = !!value;
+    discardUnauthorizedTableEditsEnabled.value = next;
+    settings_ACU.discardUnauthorizedTableEditsEnabled = next;
+    const saveResult = saveSettings_ACU();
+    if (saveResult && saveResult.saved === false) {
+      discardUnauthorizedTableEditsEnabled.value = previous;
+      settings_ACU.discardUnauthorizedTableEditsEnabled = previous;
+      failSettingsWrite(saveResult.error || saveResult.warning || "设置保存失败。");
+      return;
+    }
     message.value = null;
   }
 
@@ -438,7 +467,7 @@ export function useFormFillSettings(): FormFillSettingsState {
       normalizeRules(extractRules.value, "", "extract"),
     );
     if (!result.ok) {
-      message.value = { kind: "error", text: result.message || "规则保存失败。", scope: "settings" };
+      failSettingsWrite(result.message || "规则保存失败。");
       return;
     }
     message.value = null;
@@ -451,7 +480,7 @@ export function useFormFillSettings(): FormFillSettingsState {
       normalizeRules(excludeRules.value, "", "exclude"),
     );
     if (!result.ok) {
-      message.value = { kind: "error", text: result.message || "规则保存失败。", scope: "settings" };
+      failSettingsWrite(result.message || "规则保存失败。");
       return;
     }
     message.value = null;

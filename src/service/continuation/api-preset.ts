@@ -26,24 +26,41 @@ const defaultDependencies_ACU: ContinuationApiPresetDependencies_ACU = {
   resolvePreset: resolveApiConfigByPreset_ACU,
 };
 
-function failPreset_ACU(phase: ContinuationErrorPhase_ACU, reason: 'empty' | 'missing'): never {
+function failPreset_ACU(
+  phase: ContinuationErrorPhase_ACU,
+  reason: 'empty' | 'missing',
+  context: { role?: string; presetName?: string } = {},
+): never {
+  const rolePrefix = context.role ? `角色「${context.role}」的` : '';
+  const presetLabel = context.presetName ? `「${context.presetName}」` : '';
   throw new ContinuationValidationError_ACU(createContinuationError_ACU(
     'CONTINUATION_API_PRESET_MISSING',
     phase,
-    reason === 'empty' ? '固定智能续写 API 预设不能为空' : '智能续写 API 预设不存在或已失效',
+    reason === 'empty'
+      ? `${rolePrefix}固定智能续写 API 预设不能为空`
+      : `${rolePrefix}智能续写 API 预设${presetLabel}不存在或已失效`,
     false,
-    { reason },
+    {
+      reason,
+      ...(context.role ? { role: context.role } : {}),
+      ...(context.presetName ? { presetName: context.presetName } : {}),
+    },
   ));
 }
 
-export function resolveContinuationApiPreset_ACU(settings: Pick<ContinuationSettings_ACU, 'apiPresetMode' | 'fixedApiPresetName'>, phase: ContinuationErrorPhase_ACU, dependencies: ContinuationApiPresetDependencies_ACU = defaultDependencies_ACU): ContinuationResolvedApiPreset_ACU {
+export function resolveContinuationApiPreset_ACU(
+  settings: Pick<ContinuationSettings_ACU, 'apiPresetMode' | 'fixedApiPresetName'>,
+  phase: ContinuationErrorPhase_ACU,
+  dependencies: ContinuationApiPresetDependencies_ACU = defaultDependencies_ACU,
+  role?: string,
+): ContinuationResolvedApiPreset_ACU {
   if (settings.apiPresetMode === 'fixed') {
     const presetName = settings.fixedApiPresetName.trim();
-    if (!presetName) failPreset_ACU(phase, 'empty');
+    if (!presetName) failPreset_ACU(phase, 'empty', { role });
     // 固定的是预设身份，不是旧配置对象；同名预设保存后，后续请求必须跟随更新。
     const readPreset = (): ApiPresetResolution_ACU => {
       const resolved = dependencies.resolvePreset(presetName);
-      if (!resolved.resolved) failPreset_ACU(phase, 'missing');
+      if (!resolved.resolved) failPreset_ACU(phase, 'missing', { role, presetName });
       return resolved;
     };
     const resolved = readPreset();
@@ -91,6 +108,6 @@ export function effectiveAgentApiPresetMode_ACU(settings: AgentApiPresetSettings
  */
 export function resolveContinuationAgentApiPreset_ACU(settings: AgentApiPresetSettings_ACU, role: ContinuationAgentApiPresetRole_ACU, phase: ContinuationErrorPhase_ACU, dependencies: ContinuationApiPresetDependencies_ACU = defaultDependencies_ACU): ContinuationResolvedApiPreset_ACU {
   const choice = settings.agentApiPresets?.[role];
-  if (!choice || choice.mode === 'inherit') return resolveContinuationApiPreset_ACU(settings, phase, dependencies);
-  return resolveContinuationApiPreset_ACU({ apiPresetMode: choice.mode, fixedApiPresetName: choice.presetName }, phase, dependencies);
+  if (!choice || choice.mode === 'inherit') return resolveContinuationApiPreset_ACU(settings, phase, dependencies, role);
+  return resolveContinuationApiPreset_ACU({ apiPresetMode: choice.mode, fixedApiPresetName: choice.presetName }, phase, dependencies, role);
 }

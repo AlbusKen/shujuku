@@ -43,6 +43,9 @@ const {
   mockEnsureConfigIdbCacheLoaded,
   mockMigrateKeyToTavernStorage,
   mockSetPendingSettingsReloadFromIdb,
+  mockGetTavernSettingsNamespace,
+  mockGetLoadedTavernSettingsWrittenAt,
+  mockPersistTavernSettings,
   DEFAULT_TEMPLATE_STR_ACU,
   NEW_DEFAULT_TEMPLATE_STR_ACU,
   CUSTOM_TEMPLATE_STR_ACU,
@@ -116,6 +119,9 @@ const {
     mockEnsureConfigIdbCacheLoaded: vi.fn().mockResolvedValue(undefined),
     mockMigrateKeyToTavernStorage: vi.fn(),
     mockSetPendingSettingsReloadFromIdb: vi.fn(),
+    mockGetTavernSettingsNamespace: vi.fn((): Record<string, unknown> | null => null),
+    mockGetLoadedTavernSettingsWrittenAt: vi.fn((): number | null => null),
+    mockPersistTavernSettings: vi.fn(),
     DEFAULT_TEMPLATE_STR_ACU,
     NEW_DEFAULT_TEMPLATE_STR_ACU,
     CUSTOM_TEMPLATE_STR_ACU,
@@ -126,6 +132,8 @@ vi.mock('../../../src/shared/data-constants', () => ({
   STORAGE_KEY_ALL_SETTINGS_ACU: 'ACU_ALL_SETTINGS',
   STORAGE_KEY_CUSTOM_TEMPLATE_ACU: 'ACU_CUSTOM_TEMPLATE',
   STORAGE_KEY_GLOBAL_META_ACU: 'ACU_GLOBAL_META',
+  STORAGE_KEY_PROFILE_PREFIX_ACU: 'ACU_PROFILE',
+  STORAGE_KEY_TEMPLATE_PRESETS_ACU: 'ACU_TEMPLATE_PRESETS',
   getProfileSettingsKey_ACU: (code: string) => `ACU_PROFILE_${code}`,
   getProfileTemplateKey_ACU: (code: string) => `ACU_TEMPLATE_${code}`,
   normalizeIsolationCode_ACU: (code: any) => String(code || '').trim(),
@@ -252,9 +260,19 @@ vi.mock('../../../src/shared/idb-import-temp', () => ({
 }));
 
 vi.mock('../../../src/data/storage/tavern-storage', () => ({
+  TAVERN_SETTINGS_NAMESPACE_ACU: 'ACU__userscript_settings_v1',
+  TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU: '__acuSettingsWrittenAt',
   configIdbCacheLoaded_ACU: false,
   ensureConfigIdbCacheLoaded_ACU: mockEnsureConfigIdbCacheLoaded,
   getConfigStorage_ACU: mockGetConfigStorage,
+  readTavernSettingsNamespace_ACU: mockGetTavernSettingsNamespace,
+  getTavernSettingsNamespace_ACU: mockGetTavernSettingsNamespace,
+  getLoadedTavernSettingsWrittenAt_ACU: mockGetLoadedTavernSettingsWrittenAt,
+  readSettingsWrittenAt_ACU: (entries: any) => {
+    const raw = entries && typeof entries === 'object' ? entries.__acuSettingsWrittenAt : undefined;
+    const val = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  },
   initTavernSettingsBridge_ACU: mockInitTavernSettingsBridge,
   isTavernBridgeInitSettled_ACU: vi.fn(() => true),
   isConfigLoadBackendStale_ACU: vi.fn(() => false),
@@ -263,7 +281,7 @@ vi.mock('../../../src/data/storage/tavern-storage', () => ({
   migrateKeyToTavernStorageIfNeeded_ACU: mockMigrateKeyToTavernStorage,
   pendingSettingsReloadFromIdb_ACU: false,
   _set_pendingSettingsReloadFromIdb_ACU: mockSetPendingSettingsReloadFromIdb,
-  persistTavernSettings_ACU: vi.fn(),
+  persistTavernSettings_ACU: mockPersistTavernSettings,
 }));
 
 const mockPersistenceSnapshot = vi.hoisted(() => ({
@@ -335,21 +353,35 @@ import {
   syncPlotWorldbookSelectionToCharacterStore_ACU,
   _reset_projectedPlotWorldbookScopeKey_ACU,
   loadSettings_ACU,
+  loadTemplateFromStorage_ACU,
   switchIsolationProfile_ACU,
   buildDefaultSettings_ACU,
   applyTemplateScopeForCurrentChat_ACU,
   persistCurrentTemplatePresetName_ACU,
+  setGlobalPlotEnabled_ACU,
   setZeroTkOccupyMode_ACU,
   applyCombinedSettingsImport_ACU,
   forceApiPromptPostProcessingOnce_ACU,
   API_POST_PROCESSING_UPGRADE_VERSION_ACU,
   _set_settingsStorageReadyForSave_ACU,
+  verifySettingsWithServerBeforeFirstWrite_ACU,
+  getSettingsLoadReadinessSnapshot_ACU,
+  TEMPLATE_CORRUPT_NOTICE_TEXT_ACU,
 } from '../../../src/service/settings/settings-service';
+import { SERVER_CONFLICT_NOTICE_TEXT_ACU, _setServerSettingsFetcherForTests_ACU } from '../../../src/service/settings/settings-server-sync';
+import { _resetSettingsLoadReadinessForTests_ACU, isProfileTemplateReadFailed_ACU } from '../../../src/shared/settings-load-readiness';
+import { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU } from '../../../src/shared/notice-hub';
 import { _resetProfileRecoveryState_ACU, getProfileRecoveryCodes_ACU } from '../../../src/service/settings/profile-recovery-state';
 import { afterEach } from 'vitest';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  __resetNoticeHubForTests_ACU();
+  _setServerSettingsFetcherForTests_ACU(null);
+  _resetSettingsLoadReadinessForTests_ACU();
+  mockGetTavernSettingsNamespace.mockReset().mockReturnValue(null);
+  mockGetLoadedTavernSettingsWrittenAt.mockReset().mockReturnValue(null);
+  mockPersistTavernSettings.mockReset();
   mockGetConfigStorage.mockReset().mockReturnValue(undefined);
   mockIsIndexedDbAvailable.mockReset().mockReturnValue(false);
   mockPersistSettingsToStorage.mockReset().mockReturnValue(true);
@@ -1125,7 +1157,7 @@ describe('loadSettings_ACU', () => {
     expect(mockMigrateKeyToTavernStorage).not.toHaveBeenCalled();
     expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'storage_error' });
     expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
-    mockReadProfileSettings.mockReturnValue(null);
+    mockReadProfileSettings.mockReturnValue({ autoUpdateEnabled: true });
     expect(() => loadSettings_ACU()).not.toThrow();
     expect(saveSettings_ACU().saved).toBe(true);
   });
@@ -1142,7 +1174,7 @@ describe('loadSettings_ACU', () => {
     expect(mockEnsureProfileExists).not.toHaveBeenCalled();
   });
 
-  it.each(['global-corrupt', 'profile-corrupt', 'migration-corrupt', 'global-read-failed', 'profile-read-failed'] as const)(
+  it.each(['global-corrupt', 'profile-corrupt', 'migration-corrupt', 'global-read-failed', 'profile-read-failed', 'template-read-failed'] as const)(
     '真实 repository 启动保护：%s 保留原文且不写回', async scenario => {
       const repo = await vi.importActual<typeof import('../../../src/data/repositories/profile-repo')>(
         '../../../src/data/repositories/profile-repo',
@@ -1150,6 +1182,7 @@ describe('loadSettings_ACU', () => {
       const values = new Map<string, string>([
         ['ACU_GLOBAL_META', JSON.stringify({ activeIsolationCode: 'saved', migratedLegacySingleStore: true })],
         ['ACU_PROFILE_saved', '{"apiConfig":{"model":"saved"}}'],
+        ['ACU_TEMPLATE_saved', DEFAULT_TEMPLATE_STR_ACU],
       ]);
       if (scenario === 'global-corrupt') values.set('ACU_GLOBAL_META', '{"activeIsolationCode":"saved","vectorMemoryConfigGlobal":');
       if (scenario === 'profile-corrupt') values.set('ACU_PROFILE_saved', '{"apiConfig":');
@@ -1163,7 +1196,8 @@ describe('loadSettings_ACU', () => {
         _isTavern: true,
         getItem: vi.fn((key: string) => {
           if ((scenario === 'global-read-failed' && key === 'ACU_GLOBAL_META') ||
-              (scenario === 'profile-read-failed' && key === 'ACU_PROFILE_saved')) throw new Error('unavailable');
+              (scenario === 'profile-read-failed' && key === 'ACU_PROFILE_saved') ||
+              (scenario === 'template-read-failed' && key === 'ACU_TEMPLATE_saved')) throw new Error('unavailable');
           return values.get(key) ?? null;
         }),
         setItem: vi.fn((key: string, value: string) => values.set(key, value)),
@@ -1172,6 +1206,7 @@ describe('loadSettings_ACU', () => {
       mockGetConfigStorage.mockReturnValue(storage);
       mockLoadGlobalMeta.mockImplementation(() => Object.assign(mockGlobalMeta, repo.loadGlobalMeta_ACU()));
       mockReadProfileSettings.mockImplementation(repo.readProfileSettingsFromStorage_ACU);
+      mockReadProfileTemplate.mockImplementation(repo.readProfileTemplateFromStorage_ACU);
       expect(() => loadSettings_ACU()).toThrow(expect.objectContaining({
         reason: scenario.endsWith('read-failed') ? 'read_failed' : 'corrupt',
       }));
@@ -1186,6 +1221,49 @@ describe('loadSettings_ACU', () => {
       expect(values).toEqual(original);
     },
   );
+
+  it('真实 repository 启动保护：template-corrupt 隔离暂用默认模板、发出可见提示且普通保存不覆盖原模板', async () => {
+    const repo = await vi.importActual<typeof import('../../../src/data/repositories/profile-repo')>(
+      '../../../src/data/repositories/profile-repo',
+    );
+    const corruptRaw = '{"mate":{"type":"chatSheets"}';
+    const values = new Map<string, string>([
+      ['ACU_GLOBAL_META', JSON.stringify({ activeIsolationCode: 'saved', migratedLegacySingleStore: true })],
+      ['ACU_PROFILE_saved', '{"apiConfig":{"model":"saved"}}'],
+      ['ACU_TEMPLATE_saved', corruptRaw],
+    ]);
+    const storage = {
+      _isTavern: true,
+      getItem: vi.fn((key: string) => values.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => values.set(key, value)),
+      removeItem: vi.fn((key: string) => values.delete(key)),
+    };
+    mockGetConfigStorage.mockReturnValue(storage);
+    mockLoadGlobalMeta.mockImplementation(() => Object.assign(mockGlobalMeta, repo.loadGlobalMeta_ACU()));
+    mockReadProfileSettings.mockImplementation(repo.readProfileSettingsFromStorage_ACU);
+    mockReadProfileTemplate.mockImplementation(repo.readProfileTemplateFromStorage_ACU);
+    mockGetDefaultTemplateSnapshot.mockReturnValue({ templateStr: NEW_DEFAULT_TEMPLATE_STR_ACU });
+
+    expect(() => loadSettings_ACU()).not.toThrow();
+    expect(isProfileTemplateReadFailed_ACU('saved')).toBe(true);
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
+    expect(values.get('ACU_TEMPLATE_saved')).toBe(corruptRaw);
+    expect(getNoticeHubSnapshot_ACU().notices).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'warning', text: TEMPLATE_CORRUPT_NOTICE_TEXT_ACU }),
+      ]),
+    );
+
+    // 后续普通设置保存不覆盖原损坏模板，且保持模板读取失败隔离态
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(values.get('ACU_TEMPLATE_saved')).toBe(corruptRaw);
+    expect(isProfileTemplateReadFailed_ACU('saved')).toBe(true);
+
+    // 用户主动保存/导入模板后，解除该 profile 的模板读取失败隔离态
+    repo.saveCurrentProfileTemplate_ACU(DEFAULT_TEMPLATE_STR_ACU, { dataIsolationCode: 'saved' });
+    expect(values.get('ACU_TEMPLATE_saved')).toBe(DEFAULT_TEMPLATE_STR_ACU);
+    expect(isProfileTemplateReadFailed_ACU('saved')).toBe(false);
+  });
 
   it('一次性默认模板刷新会覆盖旧默认模板', () => {
     mockReadProfileTemplate.mockReturnValue(DEFAULT_TEMPLATE_STR_ACU);
@@ -1361,14 +1439,26 @@ describe('GlobalMeta 缺失时的配置档找回', () => {
     expect(getProfileRecoveryCodes_ACU()).toEqual(['alpha', 'beta']);
   });
 
-  it('GlobalMeta 与非默认配置档都缺失时按首次安装处理，不暂停写入', () => {
+  it('GlobalMeta 与所有配置档都缺失时按首次安装处理，不暂停写入', () => {
     profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
-    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue(['']);
+    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue([]);
 
     loadSettings_ACU();
 
     expect(profileRecoveryMocks.setGlobalMetaWriteSuspended).toHaveBeenLastCalledWith(false);
     expect(getProfileRecoveryCodes_ACU()).toBeNull();
+  });
+
+  it('GlobalMeta 缺失且仅存在默认槽位配置档时：暂停写入 globalMeta，不把空串写入隔离历史', () => {
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
+    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue(['']);
+
+    loadSettings_ACU();
+
+    expect(profileRecoveryMocks.setGlobalMetaWriteSuspended).toHaveBeenLastCalledWith(true);
+    expect(mockGlobalMeta.isolationCodeList).toEqual([]);
+    expect(getProfileRecoveryCodes_ACU()).toBeNull();
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
   });
 
   it('用户切换配置档后恢复写入，其余待找回配置档保留在隔离历史', async () => {
@@ -1382,5 +1472,339 @@ describe('GlobalMeta 缺失时的配置档找回', () => {
     expect(mockAddDataIsolationHistory).toHaveBeenCalledWith('beta', { save: false });
     expect(mockGlobalMeta.activeIsolationCode).toBe('alpha');
     expect(getProfileRecoveryCodes_ACU()).toBeNull();
+    // 配置档找回切换时不得把回落默认配置写回旧默认槽位 ''
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+  });
+});
+
+// ═══ #88 多设备访问防默认覆盖：加载期禁写 + 首次写入前服务器核对 ═══
+describe('#88 设置防覆盖保护', () => {
+  beforeEach(() => {
+    mockGetConfigStorage.mockReturnValue({
+      _isTavern: true,
+      getItem: vi.fn(() => null),
+      removeItem: vi.fn(),
+      keys: vi.fn(() => []),
+    });
+    mockReadProfileSettings.mockReturnValue(null);
+    mockReadProfileTemplate.mockReturnValue(null);
+    mockSaveGlobalMeta.mockReturnValue(true);
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(false);
+    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    _setServerSettingsFetcherForTests_ACU(null);
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(false);
+    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue([]);
+    _resetProfileRecoveryState_ACU();
+  });
+
+  it('globalMeta、配置档设置与模板均缺失时，加载期仅在内存填充默认值，零写回', () => {
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
+    mockGetDefaultTemplateSnapshot.mockReturnValue({ templateStr: NEW_DEFAULT_TEMPLATE_STR_ACU });
+
+    loadSettings_ACU();
+
+    expect(mockSetSettings).toHaveBeenCalled();
+    expect(mockSetTableTemplate).toHaveBeenCalled();
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(mockWriteProfileSettings).not.toHaveBeenCalled();
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
+    expect(getSettingsLoadReadinessSnapshot_ACU()).toMatchObject({
+      loadedFromDefaults: true,
+      serverCheckState: 'required',
+    });
+  });
+
+  it('仅配置档设置缺失（globalMeta 存在但无交火配置）时，加载期不写回任何键', () => {
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(false);
+    mockGlobalMeta.vectorMemoryConfigGlobal = null;
+    delete mockGlobalMeta.plotEnabledGlobal;
+
+    loadSettings_ACU();
+
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(mockWriteProfileSettings).not.toHaveBeenCalled();
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
+    expect(getSettingsLoadReadinessSnapshot_ACU()).toMatchObject({
+      loadedFromDefaults: true,
+      serverCheckState: 'required',
+    });
+  });
+
+  it('globalMeta.vectorMemoryConfigGlobal 迁移但配置档设置缺失时，仅写回 globalMeta，绝不写入默认配置档设置', () => {
+    mockGlobalMeta.vectorMemoryConfigGlobal = {
+      defaultsRefreshVersion: 'old-vector-defaults',
+    };
+    mockReadProfileSettings.mockReturnValue(null);
+
+    loadSettings_ACU();
+
+    expect(mockSaveGlobalMeta).toHaveBeenCalled();
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(mockWriteProfileSettings).not.toHaveBeenCalled();
+  });
+
+  it('globalMeta 缺失但默认槽位存在旧设置时，加载期仍禁止自动写回以免固化空隔离码', () => {
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
+    mockReadProfileSettings.mockReturnValue({
+      charCardPrompt: [{ role: 'USER', content: '已有自定义提示词' }],
+    });
+
+    loadSettings_ACU();
+
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(mockWriteProfileSettings).not.toHaveBeenCalled();
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
+  });
+
+  it.each(['{broken-json', '{}', '[]', '{"mate":{"type":"chatSheets"}}', '{"sheet_0":{"name":"缺mate"}}'])(
+    '模板损坏（%s）时 loadTemplateFromStorage_ACU 隔离暂用默认模板、给出可见提示且绝不写回原模板',
+    raw => {
+      __resetNoticeHubForTests_ACU();
+      mockReadProfileTemplate.mockReturnValue(raw);
+
+      const res = loadTemplateFromStorage_ACU('');
+
+      expect(res).toEqual({ loaded: 'corrupt_fallback', changed: false });
+      expect(isProfileTemplateReadFailed_ACU('')).toBe(true);
+      expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
+      expect(getNoticeHubSnapshot_ACU().notices).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: 'warning', text: TEMPLATE_CORRUPT_NOTICE_TEXT_ACU }),
+        ]),
+      );
+    },
+  );
+
+  it('模板存储层读取失败（read_failed）时 loadTemplateFromStorage_ACU 保留结构化错误不静默吞掉', () => {
+    mockReadProfileTemplate.mockImplementation(() => {
+      throw new ConfigStorageReadError_ACU('ACU_TEMPLATE_', 'read_failed');
+    });
+
+    expect(() => loadTemplateFromStorage_ACU('')).toThrow(expect.objectContaining({
+      code: 'CONFIG_STORAGE_READ_FAILED',
+      reason: 'read_failed',
+    }));
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
+  });
+
+  it('已保存模板已是归一化状态时，加载期不重复写回模板', () => {
+    const normalized = '{"mate":{"type":"chatSheets","version":1,"updateConfigUiSentinel":-1},"sheet_0":{"name":"自定义表","content":[["row_id","列"]],"sourceData":{"ddl":"CREATE TABLE t (row_id INTEGER PRIMARY KEY);"}}}';
+    mockReadProfileTemplate.mockReturnValue(normalized);
+
+    const res = loadTemplateFromStorage_ACU('');
+
+    expect(res).toEqual({ loaded: 'persisted', changed: false });
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
+  });
+
+  it('切换配置档时若目标模板损坏则拒绝切换，不改写旧配置或活动标识', async () => {
+    mockGlobalMeta.activeIsolationCode = 'old';
+    mockReadProfileSettings.mockReturnValue({ autoUpdateEnabled: true });
+    mockReadProfileTemplate.mockImplementation((code: string) => (code === 'broken' ? '{bad' : DEFAULT_TEMPLATE_STR_ACU));
+
+    await expect(switchIsolationProfile_ACU('broken')).rejects.toMatchObject({
+      code: 'CONFIG_STORAGE_READ_FAILED',
+      reason: 'corrupt',
+    });
+    expect(mockGlobalMeta.activeIsolationCode).toBe('old');
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
+  });
+
+  it('默认态首次写入前向服务器核对：确认服务器为空后解锁保存并退出默认态', async () => {
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
+    const fetcher = vi.fn().mockResolvedValue({ status: 'empty', namespace: null });
+    _setServerSettingsFetcherForTests_ACU(fetcher);
+
+    loadSettings_ACU();
+
+    // 首次同步写入被拦下并触发后台服务器核对
+    const firstAttempt = saveSettings_ACU();
+    expect(firstAttempt).toMatchObject({ saved: false, code: 'settings_loading' });
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
+
+    // 等待核对完成（与上面自动触发的请求共享同一 promise）
+    const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verified).toEqual({ status: 'verified', serverEmpty: true });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(getSettingsLoadReadinessSnapshot_ACU()).toMatchObject({
+      loadedFromDefaults: true,
+      serverCheckState: 'verified',
+    });
+
+    // 核对通过后重试保存成功，并解除默认态标记
+    const secondAttempt = saveSettings_ACU();
+    expect(secondAttempt.saved).toBe(true);
+    expect(mockPersistSettingsToStorage).toHaveBeenCalledTimes(1);
+    expect(getSettingsLoadReadinessSnapshot_ACU().loadedFromDefaults).toBe(false);
+  });
+
+  it('默认态首次写入前向服务器核对：服务器已存在配置时拒绝覆盖、只读回填并重载真实配置', async () => {
+    const ns: Record<string, unknown> = {};
+    const store = {
+      _isTavern: true,
+      getItem: vi.fn((key: string) => (Object.prototype.hasOwnProperty.call(ns, key) ? ns[key] : null)),
+      removeItem: vi.fn((key: string) => { delete ns[key]; }),
+      keys: vi.fn(() => Object.keys(ns)),
+    };
+    mockGetConfigStorage.mockReturnValue(store);
+    mockGetTavernSettingsNamespace.mockReturnValue(ns);
+    mockLoadGlobalMeta.mockImplementation(() => {
+      const raw = ns.ACU_GLOBAL_META;
+      if (!raw) {
+        profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
+        Object.assign(mockGlobalMeta, { activeIsolationCode: '', isolationCodeList: [], migratedLegacySingleStore: true });
+      } else {
+        profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(false);
+        Object.assign(mockGlobalMeta, JSON.parse(String(raw)));
+      }
+      return mockGlobalMeta;
+    });
+    mockReadProfileSettings.mockImplementation((code: string) => {
+      const raw = ns[`ACU_PROFILE_${code}`];
+      return raw ? JSON.parse(String(raw)) : null;
+    });
+
+    // 1) 启动时本地命名空间为空 -> 加载默认值，零写入
+    loadSettings_ACU();
+    expect(mockSettings.autoUpdateEnabled).toBe(true);
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+
+    // 2) 服务器实际上存有另一台设备的真实配置
+    const serverNs = {
+      ACU_GLOBAL_META: JSON.stringify({ activeIsolationCode: '', isolationCodeList: [], migratedLegacySingleStore: true }),
+      ACU_PROFILE_: JSON.stringify({ autoUpdateEnabled: false, customField: 'from-device-a' }),
+      __acuSettingsWrittenAt: 1700000000000,
+    };
+    _setServerSettingsFetcherForTests_ACU(vi.fn().mockResolvedValue({ status: 'present', namespace: serverNs }));
+
+    // 3) 首次写入被拦截；核对发现服务器已有设置 -> 只读回填并重载，不调用 persistTavernSettings_ACU
+    expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'settings_loading' });
+    const verifyResult = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verifyResult).toMatchObject({
+      status: 'conflict',
+      reason: 'server_has_settings',
+      hydrated: true,
+      reloaded: true,
+    });
+    expect(mockPersistTavernSettings).not.toHaveBeenCalled();
+    expect(mockSettings.autoUpdateEnabled).toBe(false);
+    expect(mockSettings.customField).toBe('from-device-a');
+    expect(getNoticeHubSnapshot_ACU().notices).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'warning', text: SERVER_CONFLICT_NOTICE_TEXT_ACU }),
+      ]),
+    );
+    expect(getSettingsLoadReadinessSnapshot_ACU()).toMatchObject({
+      loadedFromDefaults: false,
+      serverCheckState: 'not_required',
+    });
+  });
+
+  it('默认态首次写入前服务器核对失败时 fail-closed，持续阻止默认配置写入', async () => {
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
+    _setServerSettingsFetcherForTests_ACU(vi.fn().mockRejectedValue(new Error('网络不可达')));
+
+    loadSettings_ACU();
+
+    expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'settings_loading' });
+    const verifyResult = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verifyResult).toEqual({ status: 'error', error: '网络不可达' });
+    expect(getSettingsLoadReadinessSnapshot_ACU()).toMatchObject({
+      loadedFromDefaults: true,
+      serverCheckState: 'error',
+      serverCheckError: '网络不可达',
+    });
+
+    // 再次尝试保存仍然被拦截且暴露 server_check_failed，绝不把网络失败当成空配置放行
+    const retry = saveSettings_ACU();
+    expect(retry).toMatchObject({ saved: false, code: 'server_check_failed', error: '网络不可达' });
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
+  });
+
+  it('启动早期读空但随后宿主回填了本地酒馆命名空间：saveSettings_ACU 同步拦截并重载，绝不覆盖', () => {
+    const ns: Record<string, unknown> = {};
+    const store = {
+      _isTavern: true,
+      getItem: vi.fn((key: string) => (Object.prototype.hasOwnProperty.call(ns, key) ? ns[key] : null)),
+      removeItem: vi.fn(),
+      keys: vi.fn(() => Object.keys(ns)),
+    };
+    mockGetConfigStorage.mockReturnValue(store);
+    mockLoadGlobalMeta.mockImplementation(() => {
+      const raw = ns.ACU_GLOBAL_META;
+      profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(!raw);
+      if (raw) Object.assign(mockGlobalMeta, JSON.parse(String(raw)));
+      return mockGlobalMeta;
+    });
+    mockReadProfileSettings.mockImplementation((code: string) => {
+      const raw = ns[`ACU_PROFILE_${code}`];
+      return raw ? JSON.parse(String(raw)) : null;
+    });
+
+    loadSettings_ACU();
+    expect(getSettingsLoadReadinessSnapshot_ACU().loadedFromDefaults).toBe(true);
+
+    // 模拟宿主 applySettingsSnapshot 在插件启动后才填充 extension_settings
+    ns.ACU_GLOBAL_META = JSON.stringify({ activeIsolationCode: '', isolationCodeList: [], migratedLegacySingleStore: true });
+    ns.ACU_PROFILE_ = JSON.stringify({ autoUpdateEnabled: false, customField: 'host-late-hydrated' });
+
+    const res = saveSettings_ACU();
+    expect(res).toMatchObject({ saved: false, code: 'server_conflict' });
+    expect(getNoticeHubSnapshot_ACU().notices).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'warning', text: SERVER_CONFLICT_NOTICE_TEXT_ACU }),
+      ]),
+    );
+    expect(mockSettings.autoUpdateEnabled).toBe(false);
+    expect(mockSettings.customField).toBe('host-late-hydrated');
+    expect(getSettingsLoadReadinessSnapshot_ACU().loadedFromDefaults).toBe(false);
+  });
+
+  it('switchIsolationProfile_ACU 在服务器核对返回 stale 时抛错取消切换，不写回旧配置或 globalMeta', async () => {
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
+    let resolveFetch!: (val: { status: 'empty'; namespace: null }) => void;
+    _setServerSettingsFetcherForTests_ACU(vi.fn(() => new Promise<{ status: 'empty'; namespace: null }>(resolve => {
+      resolveFetch = resolve;
+    })));
+
+    loadSettings_ACU();
+    mockSaveGlobalMeta.mockClear();
+    mockPersistSettingsToStorage.mockClear();
+    mockEnsureProfileExists.mockClear();
+
+    const switching = switchIsolationProfile_ACU('next-slot');
+    // 核对在飞期间触发新一轮加载导致 loadEpoch 推进，原核对返回 stale
+    loadSettings_ACU();
+    resolveFetch({ status: 'empty', namespace: null });
+
+    await expect(switching).rejects.toThrow('设置已在核对期间重新加载');
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
+    expect(mockEnsureProfileExists).not.toHaveBeenCalled();
+  });
+
+  it('默认态未核对前，setGlobalPlotEnabled / setZeroTkOccupyMode / persistCurrentTemplatePresetName 同样被阻断', () => {
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
+    _setServerSettingsFetcherForTests_ACU(vi.fn(() => new Promise(() => { /* keep pending */ })));
+
+    loadSettings_ACU();
+    mockSaveGlobalMeta.mockClear();
+    mockPersistSettingsToStorage.mockClear();
+
+    setGlobalPlotEnabled_ACU(false);
+    setZeroTkOccupyMode_ACU(true);
+    persistCurrentTemplatePresetName_ACU(mockSettings, '测试预设', { save: true });
+
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
   });
 });

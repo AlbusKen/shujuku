@@ -7,7 +7,8 @@ import { isTakeoverEnabled_ACU } from '../../shared/takeover-control';
  * 不负责：写回消息、清空输入框、停止生成等 UI 操作。
  */
 
-import { isProcessing_Plot_ACU, loopState_ACU, settings_ACU, _set_isProcessing_Plot_ACU } from '../runtime/state-manager';
+import { acquirePlotProcessing_ACU, isProcessing_Plot_ACU, loopState_ACU, releasePlotProcessing_ACU, settings_ACU } from '../runtime/state-manager';
+import { isPlotPlanningInFlight_ACU } from '../runtime/plot-runtime/plot-entry';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, hashUserInput_ACU } from '../../shared/utils';
 import { DEFAULT_PLOT_SETTINGS_ACU } from '../../shared/defaults-json.js';
 import { isPlotAllowedForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
@@ -204,7 +205,8 @@ export async function orchestrateTavernHelperHook_ACU(
 ): Promise<TavernHelperHookResult> {
     if (!isTakeoverEnabled_ACU()) return { action: 'passthrough' };
     // 1. 判断是否应该处理
-    if (isProcessing_Plot_ACU && !loopState_ACU.isRetrying && !options.should_stream
+    // 外部规划在途时不持有租约，仍按忙碌拒绝新发送。
+    if ((isProcessing_Plot_ACU || isPlotPlanningInFlight_ACU()) && !loopState_ACU.isRetrying && !options.should_stream
         && isPlotAllowedForCurrentChat_ACU()) {
         return { action: 'busy' };
     }
@@ -219,8 +221,8 @@ export async function orchestrateTavernHelperHook_ACU(
     }
 
     // 4. 调用规划
-    _set_isProcessing_Plot_ACU(true);
-    let planningBusy = false;
+    const lease = acquirePlotProcessing_ACU();
+    if (!lease) return { action: 'busy' };
     try {
         const finalMessage = await runPlanning(userMessage, {
             originalUserInput: userMessage,
@@ -232,10 +234,7 @@ export async function orchestrateTavernHelperHook_ACU(
 
         // 5. 处理跳过
         if (finalMessage && (finalMessage as any).skipped) {
-            if (isPlanningBusy_ACU(finalMessage)) {
-                planningBusy = true;
-                return { action: 'busy' };
-            }
+            if (isPlanningBusy_ACU(finalMessage)) return { action: 'busy' };
             if (isPlanningNotRequired_ACU(finalMessage)) return { action: 'passthrough' };
             logDebug_ACU('[剧情推进] Planning skipped in TavernHelper.generate hook (duplicate).');
             return { action: 'skipped' };
@@ -265,7 +264,7 @@ export async function orchestrateTavernHelperHook_ACU(
         logError_ACU('[剧情推进] Error in TavernHelper.generate hook orchestration:', error);
         return { action: 'failed' };
     } finally {
-        if (!planningBusy) _set_isProcessing_Plot_ACU(false);
+        releasePlotProcessing_ACU(lease);
     }
 }
 
@@ -284,7 +283,7 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
     lastMessageIndex: number,
     runPlanning: PlanningFn,
 ): Promise<Strategy1Result> {
-    if (isProcessing_Plot_ACU) return { action: 'busy' };
+    if (isProcessing_Plot_ACU || isPlotPlanningInFlight_ACU()) return { action: 'busy' };
     // 1. 准备策略1上下文
     const context = prepareStrategy1Context_ACU(lastMessage);
     if (!context) {
@@ -301,8 +300,8 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
     }
 
     // 3. 调用规划
-    _set_isProcessing_Plot_ACU(true);
-    let planningBusy = false;
+    const lease = acquirePlotProcessing_ACU();
+    if (!lease) return { action: 'busy' };
     try {
         const finalMessage = await runPlanning(messageToProcess, {
             originalUserInput: messageToProcess,
@@ -314,10 +313,7 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
 
         // 4. 处理跳过
         if (finalMessage && (finalMessage as any).skipped) {
-            if (isPlanningBusy_ACU(finalMessage)) {
-                planningBusy = true;
-                return { action: 'busy' };
-            }
+            if (isPlanningBusy_ACU(finalMessage)) return { action: 'busy' };
             if (isPlanningNotRequired_ACU(finalMessage)) return { action: 'passthrough' };
             logDebug_ACU('[剧情推进] Planning skipped in Strategy 1 (duplicate).');
             return { action: 'skipped' };
@@ -359,7 +355,7 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
     } finally {
         // 只有最终提示词真正写回楼层后，调用方才登记已处理。
         delete lastMessage._plot_processed;
-        if (!planningBusy) _set_isProcessing_Plot_ACU(false);
+        releasePlotProcessing_ACU(lease);
     }
 }
 
@@ -381,11 +377,11 @@ export async function orchestrateAfterCommandsStrategy2_ACU(
         return { action: 'skip' };
     }
 
-    if (isProcessing_Plot_ACU) return { action: 'busy' };
+    if (isProcessing_Plot_ACU || isPlotPlanningInFlight_ACU()) return { action: 'busy' };
     const originalInputText = String(textInBox);
 
-    _set_isProcessing_Plot_ACU(true);
-    let planningBusy = false;
+    const lease = acquirePlotProcessing_ACU();
+    if (!lease) return { action: 'busy' };
     try {
         const finalMessage = await runPlanning(originalInputText, {
             originalUserInput: originalInputText,
@@ -397,10 +393,7 @@ export async function orchestrateAfterCommandsStrategy2_ACU(
 
         // 处理跳过
         if (finalMessage && (finalMessage as any).skipped) {
-            if (isPlanningBusy_ACU(finalMessage)) {
-                planningBusy = true;
-                return { action: 'busy' };
-            }
+            if (isPlanningBusy_ACU(finalMessage)) return { action: 'busy' };
             if (isPlanningNotRequired_ACU(finalMessage)) return { action: 'skip' };
             logDebug_ACU('[剧情推进] Planning skipped in Strategy 2 (duplicate).');
             return { action: 'failed' };
@@ -422,7 +415,7 @@ export async function orchestrateAfterCommandsStrategy2_ACU(
         logError_ACU('[剧情推进] Error processing textarea input (Strategy 2):', error);
         return { action: 'failed' };
     } finally {
-        if (!planningBusy) _set_isProcessing_Plot_ACU(false);
+        releasePlotProcessing_ACU(lease);
         // 消费掉本次发送意图，避免同一次生成链路重复触发
         // 注意：generationGate 的重置由 presentation 层负责（因为它涉及 UI 状态）
     }

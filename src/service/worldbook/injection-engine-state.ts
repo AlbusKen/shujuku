@@ -66,6 +66,7 @@ import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../agent/agent-world
             generationGate_ACU.lastUserMessageText = '';
             generationGate_ACU.lastUserMessageAt = 0;
             generationGate_ACU.lastUserSendIntentAt = 0;
+            generationGate_ACU.userSendIntentArmed = false;
             generationGate_ACU.lastGeneration = null;
             generationGate_ACU.generationSeq = 0;
             generationGate_ACU.activeGenerations = [];
@@ -104,6 +105,7 @@ import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../agent/agent-world
     generationGate_ACU.lastUserMessageText = '';
     generationGate_ACU.lastUserMessageAt = 0;
     generationGate_ACU.lastUserSendIntentAt = 0;
+    generationGate_ACU.userSendIntentArmed = false;
     generationGate_ACU.lastGeneration = null;
     generationGate_ACU.generationSeq = 0;
     generationGate_ACU.activeGenerations = [];

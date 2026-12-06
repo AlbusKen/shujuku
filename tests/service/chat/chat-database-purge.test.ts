@@ -61,7 +61,7 @@ vi.mock('../../../src/service/worldbook/worldbook-service', () => ({
 }));
 vi.mock('../../../src/service/worldbook/injection-engine', () => ({ getInjectionTargetLorebook_ACU: mocks.getTarget }));
 vi.mock('../../../src/shared/constants', () => ({ getImportStablePrefix_ACU: () => '外部导入-' }));
-vi.mock('../../../src/shared/utils', () => ({ logDebug_ACU: vi.fn(), logWarn_ACU: vi.fn() }));
+vi.mock('../../../src/shared/utils', () => ({ logDebug_ACU: vi.fn(), logWarn_ACU: vi.fn(), logError_ACU: vi.fn() }));
 
 import { purgeCurrentChatDatabaseState_ACU } from '../../../src/service/chat/chat-database-purge';
 
@@ -164,6 +164,17 @@ describe('purgeCurrentChatDatabaseState_ACU', () => {
     expect(result.saved).toBe(true);
     expect(mocks.loadOrCreate).toHaveBeenCalledOnce();
     expect(mocks.reloadProvider).toHaveBeenCalledOnce();
+  });
+
+  it('SQLite 模式下 reloadStorageProvider 降级时纳入 cleanupWarnings 而不静默忽略', async () => {
+    mocks.chat = [{ TavernDB_ACU_Data: { sheet_0: {} } }];
+    mocks.sqliteMode.mockReturnValue(true);
+    mocks.reloadProvider.mockResolvedValueOnce({ ok: false, degraded: true, failureCode: 'sqlite_fallback', error: 'wasm init failed' });
+    const result = await purgeCurrentChatDatabaseState_ACU();
+    expect(result.saved).toBe(true);
+    expect(result.cleanupWarnings?.join(' ')).toContain('sqlite_fallback');
+    expect(result.cleanupWarnings?.join(' ')).toContain('wasm init failed');
+    expect(mocks.notifyTemplate).not.toHaveBeenCalled();
   });
 
   it('回落重建失败降级为 cleanupWarnings，不推翻已成功的 purge，也不广播模板变更', async () => {

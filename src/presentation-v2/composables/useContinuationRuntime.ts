@@ -13,6 +13,7 @@ import { buildDefaultContinuationAgentPrompts_ACU } from '../../service/continua
 import { adaptContinuationAgentPromptsToToolMode_ACU, adaptContinuationPromptSegmentsToToolMode_ACU } from '../../service/continuation/agent/agent-prompt-mode';
 import { useAgentToolMode } from './useAgentToolMode';
 import { useToastStore } from '../stores/toast-store';
+import { formatContinuationStopReason, formatContinuationTaskStatus } from '../copy/error-enum-labels';
 import { getContinuationGenerationDebug_ACU, continuationDebugErrorType_ACU, type ContinuationGenerationDebug_ACU } from '../../service/continuation/generation-debug';
 
 /** 连续高压轮上限的可配置上界。页面是 .vue，不能直接 import 服务层常量，由本组合式函数中转。 */
@@ -312,9 +313,9 @@ export function useContinuationRuntime() {
     const current = task.value;
     if (!current) return '尚未创建任务';
     if (isAwaitingHostResult.value) return '等待宿主正文';
-    const parts: string[] = [current.status];
+    const parts: string[] = [formatContinuationTaskStatus(current.status)];
     if (current.stopReason && ['paused', 'completed', 'failed', 'abandoned'].includes(current.status)) {
-      parts.push(CONTINUATION_STOP_REASON_LABELS_ACU[current.stopReason] ?? current.stopReason);
+      parts.push(formatContinuationStopReason(current.stopReason));
     }
     if (current.lastError && ['paused', 'failed'].includes(current.status)) {
       parts.push(`最近错误：${current.lastError.message}`);
@@ -366,13 +367,21 @@ export function useContinuationRuntime() {
       }
       if (actions.stopEpoch !== epochAtStart || actions.messageEpoch !== messageAtStart) return true;
       let startFailure = '';
-      const started = await runInRuntimeScope_ACU(current, isRuntimeCurrent, runtime => runtime.continueTask(), actionBeforeMessage !== null, true, error => { startFailure = errorMessage_ACU(error); });
+      let startFailureCode = '';
+      const started = await runInRuntimeScope_ACU(current, isRuntimeCurrent, runtime => runtime.continueTask(), actionBeforeMessage !== null, true, error => {
+        startFailure = errorMessage_ACU(error);
+        if (error instanceof ContinuationValidationError_ACU && error.error.code) startFailureCode = error.error.code;
+      });
       if (!isRuntimeCurrent()) return false;
       if (actions.stopEpoch !== epochAtStart || actions.messageEpoch !== messageAtStart) return true;
       if (!started) {
         // 启动失败的原因已由编排器落成 lastError（或就是被拒的异常本身）；只说「失败」用户没法判断下一步。
         const reason = startFailure || task.value?.lastError?.message || (busy.value ? '另一项续写操作正在执行' : '');
-        toast.error(reason ? `消息已保存，但启动续写失败：${reason}` : '消息已保存，但启动续写失败。', { muteable: false });
+        const code = startFailureCode || task.value?.lastError?.code;
+        toast.error(
+          reason ? `消息已保存，但启动续写失败：${reason}` : '消息已保存，但启动续写失败。',
+          code ? { muteable: false, code } : { muteable: false },
+        );
       }
       return true;
     } catch (error) {

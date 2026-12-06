@@ -39,7 +39,13 @@ let pendingAfterRun_ACU = false;
 /** 最近一次调度原因；事件流里取最新一条标记 dirty，避免旧原因覆盖新原因。 */
 let latestReason_ACU: 'chat_modified_deleted' | 'chat_modified_swiped' = 'chat_modified_swiped';
 /** 一轮刷新的结果：ok=false 表示合并刷新抛错；degraded=true 表示数据或世界书刷新降级；worldbookFailed 专指世界书条目未更新。 */
-export interface ChatMutationRoundResult_ACU { ok: boolean; degraded: boolean; worldbookFailed: boolean }
+export interface ChatMutationRoundResult_ACU {
+  ok: boolean;
+  degraded: boolean;
+  worldbookFailed: boolean;
+  /** 删楼守卫产生的可操作提示（如更早楼层未自动回滚时保留当前帧的说明）。 */
+  deleteRecoveryNotice?: string;
+}
 /** 当前执行中的轮次；flush 据此等待在途刷新。 */
 let activeRun_ACU: Promise<ChatMutationRoundResult_ACU> | null = null;
 /** 最近完成轮次开始时的代次及其结果；flush 据此判断请求是否已被在途轮次覆盖。 */
@@ -128,6 +134,7 @@ async function executeMutationRound_ACU(awaitFrontendReadback: boolean): Promise
   let ok = true;
   let degraded = false;
   let worldbookFailed = false;
+  let deleteRecoveryNotice: string | undefined;
 
   try {
     const chatIdentity = getActiveChatStorageIdentity_ACU(getChatArray_ACU());
@@ -140,7 +147,8 @@ async function executeMutationRound_ACU(awaitFrontendReadback: boolean): Promise
     // 失败隔离：恢复失败（守卫内部已回滚）不阻断后续冷回放。
     if (latestReason_ACU === 'chat_modified_deleted') {
       try {
-        await recoverLostCheckpointsAfterMessageDeletion_ACU();
+        const recovery = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+        if (recovery?.notice) deleteRecoveryNotice = recovery.notice;
       } catch (e: any) {
         logError_ACU(`[聊天变更] 删楼 checkpoint 前移恢复失败: ${e?.message}`);
       }
@@ -207,7 +215,12 @@ async function executeMutationRound_ACU(awaitFrontendReadback: boolean): Promise
     running_ACU = false;
   }
 
-  const result: ChatMutationRoundResult_ACU = { ok, degraded, worldbookFailed };
+  const result: ChatMutationRoundResult_ACU = {
+    ok,
+    degraded,
+    worldbookFailed,
+    ...(deleteRecoveryNotice ? { deleteRecoveryNotice } : {}),
+  };
   lastCompletedGeneration_ACU = startedGeneration;
   lastResult_ACU = result;
 

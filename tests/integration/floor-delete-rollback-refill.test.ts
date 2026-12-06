@@ -42,7 +42,9 @@ import { getCurrentFlightModeState_ACU, setCurrentFlightModeState_ACU } from '..
 import {
   captureNativeSwipeTableIntent_ACU, readDeletedReplyRollback_ACU,
   registerNativeSwipeTableCandidate_ACU, refillNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU,
+  syncNativeSwipeTableAfterBodyEdit_ACU,
 } from '../../src/service/table/native-swipe-table';
+import { replaceChatMessage_ACU } from '../../src/service/chat/chat-service';
 
 const original = {
   host: SillyTavern_API_ACU,
@@ -321,9 +323,9 @@ describe('删楼回滚表格与世界书并在重生成时重新填表（端到�
     const blockedIntent = captureNativeSwipeTableIntent_ACU(chat, 2)!;
     chat[2].swipes.push('B');
     chat[2].mes = 'B';
-    expect(await registerNativeSwipeTableCandidate_ACU(scope, blockedIntent)).toBe('unsupported');
+    expect(await registerNativeSwipeTableCandidate_ACU(scope, blockedIntent)).toBe('unsupported_flight_base');
     const fill = vi.fn();
-    expect(await refillNativeSwipeTableCandidate_ACU(scope, blockedIntent, fill)).toBe('unsupported');
+    expect(await refillNativeSwipeTableCandidate_ACU(scope, blockedIntent, fill)).toBe('unsupported_candidate_not_registered');
     expect(fill).not.toHaveBeenCalled();
     expect(saveChat).not.toHaveBeenCalled();
   });
@@ -562,5 +564,205 @@ describe('删楼回滚表格与世界书并在重生成时重新填表（端到�
     const plan = buildAutoUpdatePlan_ACU(chat, currentJsonTableData_ACU as any, settings_ACU, '');
     expect(plan.tablesToUpdate.map(item => item.sheetKey)).toEqual(['sheet_items']);
     expect(plan.tablesToUpdate[0].indices).toEqual([0, 2]);
+  });
+
+  it('#90 第二批端到端：非 Swipe 末楼手动编辑自动同步归档，前楼写入与模板覆盖自动作废归档', async () => {
+    setupHost([
+      { is_user: false, mes: '开场白' },
+      { is_user: true, mes: '继续' },
+      { is_user: false, mes: 'A', swipe_id: 0, swipes: ['A'] },
+    ]);
+    const scope = { chatKey: currentChatFileIdentifier_ACU, isolationKey: '', isCurrent: () => true };
+    const persist = (
+      index: number,
+      data: any,
+      options: { chatView?: any; swipeBody?: string; source?: any } = {},
+    ) => runTableWriteTransaction_ACU({
+      source: options.source ?? 'group_fill', reason: 'swipe_heal_e2e', writeSet: [{ kind: 'all' }],
+    }, tx => persistTableMutationLogV2_ACU({
+      targetMessageIndex: index,
+      source: options.source ?? 'group_fill',
+      afterData: data,
+      operations: data.sheet_items.content.slice(1).map((cells: string[]) => ({
+        kind: 'row_upsert' as const, sheetKey: 'sheet_items', rowId: cells[0], cells,
+      })),
+      filledSheetKeys: ['sheet_items'],
+      candidateChangedSheetKeys: ['sheet_items'],
+      chatView: options.chatView,
+      swipeBody: options.swipeBody,
+      strictSave: true,
+      transactionContext: tx,
+    }));
+
+    expect((await persist(0, makeEmptyTemplateData())).saved).toBe(true);
+    expect((await persist(2, makeFilledData('A 的剑'), { swipeBody: 'A' })).saved).toBe(true);
+
+    // 右滑生成并填充 B
+    const reply = chat[2];
+    reply.swipe_id = 1;
+    const intentB = captureNativeSwipeTableIntent_ACU(chat, 2)!;
+    reply.swipes.push('B');
+    reply.mes = 'B';
+    expect(await registerNativeSwipeTableCandidate_ACU(scope, intentB)).toBe('updated');
+    expect(await refillNativeSwipeTableCandidate_ACU(scope, intentB, async view => {
+      expect((await persist(2, makeFilledData('B 的盾'), { chatView: view })).saved).toBe(true);
+      return true;
+    })).toBe('updated');
+
+    // 1) 非 Swipe 手动编辑末楼（manual_crud）→ 自动同步归档，不再报 unsupported_archive_stale
+    const editedB = makeFilledData('B 的盾');
+    editedB.sheet_items.content.push(['2', '手动补的药水', '3']);
+    expect((await persist(2, editedB, { source: 'manual_crud' })).saved).toBe(true);
+
+    const coldReplay = async () => {
+      chat = await readChatFromHostStrict_ACU();
+      (SillyTavern_API_ACU as any).chat = chat;
+      clearLiveReplayCache_ACU();
+      return loadTableStateFromFramesV2Detailed_ACU(chat, '', {
+        updateRuntimeState: false, compatibilityMode: 'disabled', backgroundFixation: 'skip',
+      });
+    };
+    // 切回 A 与再切回 B 均成功，且 B 保留手动编辑数据
+    chat[2].swipe_id = 0;
+    chat[2].mes = 'A';
+    expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+    expect((await coldReplay())?.data?.sheet_items.content).toEqual([['row_id', '物品名', '数量'], ['1', 'A 的剑', '1']]);
+
+    chat[2].swipe_id = 1;
+    chat[2].mes = 'B';
+    expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+    expect((await coldReplay())?.data?.sheet_items.content).toEqual([
+      ['row_id', '物品名', '数量'], ['1', 'B 的盾', '1'], ['2', '手动补的药水', '3'],
+    ]);
+
+    // 2) 非 Swipe 正文改写（如正文优化或用户编辑）自动同步归档
+    chat[2].swipes[1] = 'B 改写后';
+    chat[2].mes = 'B 改写后';
+    expect(await syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).toBe('synced');
+    chat[2].swipe_id = 0;
+    chat[2].mes = 'A';
+    expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+    chat[2].swipe_id = 1;
+    chat[2].mes = 'B 改写后';
+    expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+    expect((await coldReplay())?.data?.sheet_items.content).toEqual([
+      ['row_id', '物品名', '数量'], ['1', 'B 的盾', '1'], ['2', '手动补的药水', '3'],
+    ]);
+
+    // 3) 非 Swipe system 写入（模拟模板覆盖最新层）→ 自动作废归档，不残留过期归档
+    expect((await persist(2, makeEmptyTemplateData(), { source: 'system' })).saved).toBe(true);
+    expect(chat[2].TavernDB_ACU_NativeSwipeState).toBeUndefined();
+    expect(persistedChat[2].TavernDB_ACU_NativeSwipeState).toBeUndefined();
+
+    // 4) 正文优化降级替换（mes 变化而 swipes 未同步导致 body_mismatch）→ 自动作废归档
+    chat[2].swipes = ['A'];
+    chat[2].swipe_id = 0;
+    chat[2].mes = 'A';
+    expect((await persist(2, makeFilledData('A2'), { swipeBody: 'A' })).saved).toBe(true);
+    expect(chat[2].TavernDB_ACU_NativeSwipeState?.['']).toBeDefined();
+    expect(await replaceChatMessage_ACU(2, '优化后的 A2')).toBe(true);
+    expect(chat[2].TavernDB_ACU_NativeSwipeState).toBeUndefined();
+  });
+
+  it('#90 第二批端到端：删末楼时按条件回滚更早楼层（匹配则回滚、已改写则保留并提示）', async () => {
+    const setupCandidateBWritingFloor0 = async () => {
+      setupHost([
+        { is_user: false, mes: '开场白' },
+        { is_user: true, mes: '继续' },
+        { is_user: false, mes: 'A', swipe_id: 0, swipes: ['A'] },
+      ]);
+      const scope = { chatKey: currentChatFileIdentifier_ACU, isolationKey: '', isCurrent: () => true };
+      const persist = (index: number, data: any, chatView?: any, swipeBody?: string) => runTableWriteTransaction_ACU({
+        source: 'group_fill', reason: 'swipe_rollback_e2e', writeSet: [{ kind: 'all' }],
+      }, tx => persistTableMutationLogV2_ACU({
+        targetMessageIndex: index,
+        source: 'group_fill',
+        afterData: data,
+        operations: data.sheet_items.content.slice(1).map((cells: string[]) => ({
+          kind: 'row_upsert' as const, sheetKey: 'sheet_items', rowId: cells[0], cells,
+        })),
+        filledSheetKeys: ['sheet_items'],
+        candidateChangedSheetKeys: ['sheet_items'],
+        chatView,
+        swipeBody,
+        strictSave: true,
+        transactionContext: tx,
+      }));
+      expect((await persist(0, makeEmptyTemplateData())).saved).toBe(true);
+      expect((await persist(2, makeFilledData('A 的剑'), undefined, 'A')).saved).toBe(true);
+
+      const reply = chat[2];
+      reply.swipe_id = 1;
+      const intentB = captureNativeSwipeTableIntent_ACU(chat, 2)!;
+      reply.swipes.push('B');
+      reply.mes = 'B';
+      expect(await registerNativeSwipeTableCandidate_ACU(scope, intentB)).toBe('updated');
+      // 候选 B 的批次同时改写第 0 楼和第 2 楼（batchEndIndex=2 → 非共享历史，记入 archive.base[0] 与 entryB.frames[0]）
+      expect(await refillNativeSwipeTableCandidate_ACU(scope, intentB, async view => {
+        const candidateScopedView = {
+          ...view,
+          onFramesPersisted: (_batchEndIndex: number | undefined, indices: number[]) => view.onFramesPersisted?.(2, indices),
+        };
+        const floor0ByB = makeFilledData('B 写入前楼的护符');
+        expect((await persist(0, floor0ByB, candidateScopedView)).saved).toBe(true);
+        const tailByB = makeFilledData('B 写入前楼的护符');
+        tailByB.sheet_items.content.push(['2', 'B 的盾', '1']);
+        expect((await persist(2, tailByB, candidateScopedView)).saved).toBe(true);
+        return true;
+      })).toBe('updated');
+      captureCheckpointVaultForCurrentChat_ACU(chat);
+    };
+
+    // 场景 1：第 0 楼当前帧仍是被删候选 B 写入的那一帧 → 删除末楼后第 0 楼回滚至空基底
+    await setupCandidateBWritingFloor0();
+    await refreshMergedDataAndNotify_ACU();
+    expect(currentJsonTableData_ACU?.sheet_items?.content).toHaveLength(3);
+
+    chat.pop();
+    const rolled = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(rolled).toEqual({ recovered: true, graftedCount: 0, rolledBackEarlierFloorIndices: [0] });
+    clearLiveReplayCache_ACU();
+    const afterRollbackReplay = await loadTableStateFromFramesV2Detailed_ACU(await readChatFromHostStrict_ACU(), '', {
+      updateRuntimeState: false, compatibilityMode: 'disabled', backgroundFixation: 'skip',
+    });
+    expect(afterRollbackReplay?.data?.sheet_items.content).toEqual([['row_id', '物品名', '数量']]);
+
+    // 场景 2：第 0 楼当前帧已被其他路径改写（不再是 B 写入的那一帧）→ 删除末楼时保留当前帧并给出可操作提示
+    await setupCandidateBWritingFloor0();
+    const externalFloor0Data = makeFilledData('用户手动保留的珍宝');
+    const floor0Tag = structuredClone(chat[0].TavernDB_ACU_IsolatedData['']);
+    floor0Tag.storageFrame.logEntries.push({
+      seq: 99,
+      entryId: 'manual-floor0',
+      createdAt: 9999,
+      source: 'manual_crud',
+      targetMessageIndex: 0,
+      aiFloor: 1,
+      filledSheetKeys: [],
+      changedSheetKeys: ['sheet_items'],
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_items', rowId: '1', cells: ['1', '用户手动保留的珍宝', '1'] }],
+      parentRevision: floor0Tag.storageFrame.headRevision,
+      commitRevision: '99:manual-floor0',
+    });
+    floor0Tag.storageFrame.headRevision = '99:manual-floor0';
+    chat[0].TavernDB_ACU_IsolatedData = { '': floor0Tag };
+    await saveChat();
+    captureCheckpointVaultForCurrentChat_ACU(chat);
+    saveChat.mockClear();
+
+    chat.pop();
+    const kept = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(kept.recovered).toBe(false);
+    expect(kept.graftedCount).toBe(0);
+    expect(kept.skippedEarlierFloorRollbacks).toEqual([{ messageIndex: 0, reason: 'frame_changed' }]);
+    expect(kept.notice).toContain('第 0 楼');
+    expect(kept.notice).toContain('已保留当前表格未自动回滚');
+    expect(saveChat).not.toHaveBeenCalled();
+
+    clearLiveReplayCache_ACU();
+    const preservedReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, '', {
+      updateRuntimeState: false, compatibilityMode: 'disabled', backgroundFixation: 'skip',
+    });
+    expect(preservedReplay?.data?.sheet_items.content).toEqual(externalFloor0Data.sheet_items.content);
   });
 });

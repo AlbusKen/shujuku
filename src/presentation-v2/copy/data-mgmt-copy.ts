@@ -8,15 +8,15 @@ export const dataMgmtCopy = {
     backup: {
       title: "备份与恢复",
       description:
-        "管理配置的备份、导入与导出。合并导入只覆盖提示词与模板，不改旧楼层；“特殊导出”带当前聊天表格数据，切去其他聊天前记得换回空模板以免串数据；Checkpoint 用于完整备份与恢复当前聊天表格和模板。同一 AI 楼层的不同 Swipe 分支共用同一份表格数据。",
+        "用于当前聊天的 Checkpoint 备份与恢复，以及 V2 表格数据恢复诊断。同一 AI 楼层的不同 Swipe 分支共用同一份表格数据。",
       sqliteRuntime: {
         title: "SQLite 运行时诊断",
         description:
           "显示当前聊天的运行状态。重新初始化只重建内存数据，不会改动聊天、Checkpoint、模板或世界书。",
         reloadLabel: "重新初始化当前聊天 SQLite 运行时",
         reloadSuccess: "当前聊天 SQLite 内存运行时已重新初始化。",
-        reloadDegraded: "SQLite 内存运行时重初始化后降级为 native；请查看脱敏状态快照。",
-        reloadFailed: "SQLite 内存运行时重新初始化失败；请查看脱敏状态快照。",
+        reloadDegraded: "SQLite 内存运行时重初始化后已降级为原生 JSON；请查看「高级工具 → 运行日志」。",
+        reloadFailed: "SQLite 内存运行时重新初始化失败；请查看「高级工具 → 运行日志」。",
         healthSnapshot: {
           status: "状态",
           expectedMode: "期望模式",

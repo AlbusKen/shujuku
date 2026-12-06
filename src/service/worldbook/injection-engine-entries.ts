@@ -3,7 +3,7 @@
  * 从 injection-engine.ts 拆出
  */
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
-import { isWorldbookApiAvailable_ACU } from '../../data/gateways/worldbook-gateway';
+import { isWorldbookApiAvailable_ACU, WorldbookHostApiUnavailableError_ACU } from '../../data/gateways/worldbook-gateway';
 import { liveTableWorldbookEntryStore_ACU, type TableWorldbookEntryStore_ACU } from './table-worldbook-entry-store';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { getImportBatchPrefix_ACU } from '../../shared/constants';
@@ -31,8 +31,16 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
       return raw.split(/[,，]/).map(k => k.trim()).filter(Boolean);
   }
 
-  export async function updateOutlineTableEntry_ACU(outlineTable: any, isImport = false, targetLorebookOverride: string | null = null, entryStore?: TableWorldbookEntryStore_ACU) { // [外部导入] 添加 isImport 标志
-    if (!entryStore && !isWorldbookApiAvailable_ACU()) return;
+  export interface WorldbookEntryWriteOptions_ACU {
+      throwOnFailure?: boolean;
+  }
+
+  export async function updateOutlineTableEntry_ACU(outlineTable: any, isImport = false, targetLorebookOverride: string | null = null, entryStore?: TableWorldbookEntryStore_ACU, writeOptions?: WorldbookEntryWriteOptions_ACU) { // [外部导入] 添加 isImport 标志
+    const shouldThrow = Boolean(entryStore || (writeOptions?.throwOnFailure ?? isImport));
+    if (!entryStore && !isWorldbookApiAvailable_ACU()) {
+        if (shouldThrow) throw new WorldbookHostApiUnavailableError_ACU('get_entries');
+        return;
+    }
     const store = entryStore ?? liveTableWorldbookEntryStore_ACU;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
@@ -77,7 +85,7 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
                     }
                 }
             } catch (indexError) {
-                if (entryStore) throw indexError;
+                if (shouldThrow) throw indexError;
                 logWarn_ACU('Failed to update 纪要索引 entry enabled state (no outline data):', indexError);
             }
             return;
@@ -151,16 +159,21 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
                 }
             }
         } catch (indexError) {
-            if (entryStore) throw indexError;
+            if (shouldThrow) throw indexError;
             logWarn_ACU('Failed to update 纪要索引 entry enabled state:', indexError);
         }
     } catch(error) {
         logError_ACU('Failed to update outline table lorebook entry:', error);
+        if (shouldThrow) throw error;
     }
   }
 
-  export async function updateSummaryTableEntries_ACU(summaryTable: any, isImport = false, targetLorebookOverride: string | null = null, entryStore?: TableWorldbookEntryStore_ACU) { // [外部导入] 添加 isImport 标志
-    if (!entryStore && !isWorldbookApiAvailable_ACU()) return;
+  export async function updateSummaryTableEntries_ACU(summaryTable: any, isImport = false, targetLorebookOverride: string | null = null, entryStore?: TableWorldbookEntryStore_ACU, writeOptions?: WorldbookEntryWriteOptions_ACU) { // [外部导入] 添加 isImport 标志
+    const shouldThrow = Boolean(entryStore || (writeOptions?.throwOnFailure ?? isImport));
+    if (!entryStore && !isWorldbookApiAvailable_ACU()) {
+        if (shouldThrow) throw new WorldbookHostApiUnavailableError_ACU('get_entries');
+        return;
+    }
     const store = entryStore ?? liveTableWorldbookEntryStore_ACU;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
@@ -326,11 +339,16 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
 
     } catch(error) {
         logError_ACU('Failed to update summary lorebook entries:', error);
+        if (shouldThrow) throw error;
     }
   }
 
-  export async function updateImportantPersonsRelatedEntries_ACU(importantPersonsTable: any, isImport = false, targetLorebookOverride: string | null = null, entryStore?: TableWorldbookEntryStore_ACU) { // [外部导入] 添加 isImport 标志
-    if (!entryStore && !isWorldbookApiAvailable_ACU()) return;
+  export async function updateImportantPersonsRelatedEntries_ACU(importantPersonsTable: any, isImport = false, targetLorebookOverride: string | null = null, entryStore?: TableWorldbookEntryStore_ACU, writeOptions?: WorldbookEntryWriteOptions_ACU) { // [外部导入] 添加 isImport 标志
+    const shouldThrow = Boolean(entryStore || (writeOptions?.throwOnFailure ?? isImport));
+    if (!entryStore && !isWorldbookApiAvailable_ACU()) {
+        if (shouldThrow) throw new WorldbookHostApiUnavailableError_ACU('get_entries');
+        return;
+    }
     const store = entryStore ?? liveTableWorldbookEntryStore_ACU;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
@@ -605,5 +623,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
 
     } catch(error) {
         logError_ACU('Failed to update important persons related lorebook entries:', error);
+        if (shouldThrow) throw error;
     }
   }

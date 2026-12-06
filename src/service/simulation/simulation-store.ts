@@ -7,6 +7,7 @@ import type { WorldChronicleArchiveDetail_ACU, WorldChronicleArchiveSnapshot_ACU
 import { WORLD_SIMULATION_CHRONICLE_ARCHIVE_SCHEMA_VERSION_ACU } from './agent/agent-model';
 import { validateWorldSimulationAgentPrompts_ACU } from './agent/prompt-template';
 import {
+  WORLD_SIMULATION_ERROR_CODES_ACU,
   WORLD_SIMULATION_FIRST_FLOOR_FIELD_ACU,
   WORLD_CHRONICLE_OVERVIEW_CAP_ACU,
   WORLD_CHRONICLE_HOT_WINDOW_ACU,
@@ -59,7 +60,7 @@ const normalizeLegacyEnum_ACU = <T extends string>(allowed: readonly T[], legacy
   const mapped = typeof value === 'string' ? legacy[value] : undefined;
   return mapped ?? enum_ACU(value, allowed, path, phase);
 };
-const ERROR_CODES_ACU = ['WORLD_SIMULATION_ENVELOPE_INVALID', 'WORLD_SIMULATION_CHAT_UNAVAILABLE', 'WORLD_SIMULATION_CHAT_CHANGED', 'WORLD_SIMULATION_ANCHOR_INVALID', 'WORLD_SIMULATION_ANCHOR_STALE', 'WORLD_SIMULATION_REVISION_CONFLICT', 'WORLD_SIMULATION_PERSIST_FAILED', 'WORLD_SIMULATION_SNAPSHOT_INVALID', 'WORLD_SIMULATION_EVIDENCE_UNAUTHORIZED', 'WORLD_SIMULATION_AGENT_PROTOCOL_INVALID', 'WORLD_SIMULATION_API_PRESET_MISSING', 'WORLD_SIMULATION_CONFIG_INVALID'] as const;
+const ERROR_CODES_ACU = WORLD_SIMULATION_ERROR_CODES_ACU;
 const ERROR_PHASES_ACU = ['load', 'persist', 'anchor', 'agent_persist', 'agent_loop', 'agent_delegate', 'handoff_summary'] as const;
 
 export const WORLD_SIMULATION_STATE_FIELD_ACU = '_qrf_world_simulation_state';
@@ -848,10 +849,25 @@ export class FirstFloorWorldSimulationStore_ACU {
       const stillActive = getChatArray_ACU() === context.chat && getChatArray_ACU()[0] === context.firstMessage && getActiveChatStorageIdentity_ACU(context.chat) === context.chatIdentity;
       if (saveAttempted && stillActive) {
         try { await saveChatToHostStrict_ACU(); }
-        catch (rollbackError) { reject_ACU('WORLD_SIMULATION_PERSIST_FAILED', 'persist', '格林推演状态保存与回滚均失败', { primaryMessage: error instanceof Error ? error.message : String(error), rollbackMessage: rollbackError instanceof Error ? rollbackError.message : String(rollbackError) }); }
+        catch (rollbackError) {
+          const primaryMessage = error instanceof Error ? error.message : String(error);
+          const rollbackMessage = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          reject_ACU(
+            'WORLD_SIMULATION_PERSIST_FAILED',
+            'persist',
+            `格林推演状态保存与回滚均失败：${primaryMessage}${rollbackMessage ? `（回滚失败：${rollbackMessage}）` : ''}`,
+            { primaryMessage, rollbackMessage },
+          );
+        }
       }
       if (error instanceof WorldSimulationValidationError_ACU) throw error;
-      reject_ACU('WORLD_SIMULATION_PERSIST_FAILED', 'persist', '格林推演状态保存失败', { message: error instanceof Error ? error.message : String(error) });
+      const saveMessage = error instanceof Error ? error.message : String(error);
+      reject_ACU(
+        'WORLD_SIMULATION_PERSIST_FAILED',
+        'persist',
+        `格林推演状态保存失败${saveMessage ? `：${saveMessage}` : ''}`,
+        { message: saveMessage },
+      );
     }
   }
 

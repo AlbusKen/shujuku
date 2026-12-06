@@ -41,6 +41,9 @@ import { logAutoFillSkip_ACU, logAutoFillStage_ACU, type AutoFillSkipContext_ACU
 import { isFillEligibleAiMessage_ACU } from '../../../service/runtime/message-handler';
 import { flushChatMutationRefresh_ACU } from '../../bootstrap/chat-mutation-scheduler';
 import {
+    formatNativeSwipeErrorNotice_ACU,
+    formatNativeSwipeUnsupportedNotice_ACU,
+    isNativeSwipeUnsupportedResult_ACU,
     refillNativeSwipeTableCandidate_ACU,
     type NativeSwipeTableIntent_ACU,
 } from '../../../service/table/native-swipe-table';
@@ -170,18 +173,15 @@ export function cancelPendingAutoFillEvent_ACU(): void {
             if (result === 'updated' && canProcessEvent('swipe_refresh')) {
               await flushChatMutationRefresh_ACU('chat_modified_swiped');
             }
-            const notices = {
-              unsupported_checkpoint: '当前楼层承载了无法安全替换的数据库检查点，已保留现有表格。',
-              unsupported: '无法安全切换当前 Swipe 的表格版本，已保留现有表格。',
-            } as const;
-            if (result in notices && canProcessEvent('swipe_notice')) {
-              showToastr_ACU('info', notices[result as keyof typeof notices], '数据库');
+            if (isNativeSwipeUnsupportedResult_ACU(result) && canProcessEvent('swipe_notice')) {
+              showToastr_ACU('info', formatNativeSwipeUnsupportedNotice_ACU(result), '数据库');
             }
             return;
           } catch (error) {
             if (canProcessEvent('swipe_error') && !(error instanceof DOMException && error.name === 'AbortError')) {
               logAutoFillSkip_ACU('execution_failed', { ...context, stage: 'native_swipe' });
-              showToastr_ACU('warning', '本次 Swipe 填表未完成，请确认当前候选和表格。', '数据库');
+              logWarn_ACU('[Swipe] 本次 Swipe 填表未完成。', error);
+              showToastr_ACU('warning', formatNativeSwipeErrorNotice_ACU('本次 Swipe 填表未完成，请确认当前候选和表格。', error), '数据库');
             }
             return;
           }
@@ -454,11 +454,17 @@ export function cancelPendingAutoFillEvent_ACU(): void {
         failedGroupCount: result.failedGroups, diagnosticCode: result.diagnosticCode,
       });
     }
-    if (!result.aborted && result.failedGroups > 0) {
+    if (!result.aborted && (result.failedGroups > 0 || result.success === false)) {
         const firstError = Array.isArray(result.errors) && result.errors.length > 0 ? result.errors[0] : '';
-        showToastr_ACU('warning', firstError
-            ? `并发分组更新有 ${result.failedGroups} 组失败：${firstError}`
-            : `并发分组更新有 ${result.failedGroups} 组失败，请查看日志。`);
+        const errorCode = typeof result.diagnosticCode === 'string' && result.diagnosticCode.trim()
+            ? result.diagnosticCode.trim()
+            : undefined;
+        const message = result.failedGroups > 0
+            ? (firstError
+                ? `并发分组更新有 ${result.failedGroups} 组失败：${firstError}`
+                : `并发分组更新有 ${result.failedGroups} 组失败，请查看「高级工具 → 运行日志」。`)
+            : (firstError || '自动填表未完成，请查看「高级工具 → 运行日志」。');
+        showToastr_ACU('error', message, errorCode ? { code: errorCode } : {});
     }
     if (result.postCommitWarnings?.length) {
         showToastr_ACU('warning', [...new Set(result.postCommitWarnings.map(warning => warning.message))].join('\n'));

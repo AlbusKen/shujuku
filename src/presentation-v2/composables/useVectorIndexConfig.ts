@@ -35,6 +35,16 @@ import type {
   SummaryVectorIndexStats_ACU,
 } from '../../service/vector/summary-vector-index-types';
 import { useToastStore } from '../stores/toast-store';
+import { getCurrentChatFillModeBehavior_ACU } from '../../service/fill-mode/fill-mode-gate';
+import { formatVectorHealthStatus, formatVectorIndexReason } from '../copy/error-enum-labels';
+
+function getVectorIndexDisplayName(): string {
+  try {
+    return getCurrentChatFillModeBehavior_ACU().mode === 'vector' ? '向量表格索引' : '交火索引';
+  } catch {
+    return '交火索引';
+  }
+}
 
 type MessageKind = 'info' | 'success' | 'warning' | 'error';
 type BadgeVariant = 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
@@ -529,7 +539,7 @@ export function useVectorIndexConfig() {
         { muteable: false },
       );
     } catch (error: any) {
-      notify('error', `删除当前交火索引失败：${error?.message || '未知错误'}`, { muteable: false });
+      notify('error', `删除当前${getVectorIndexDisplayName()}失败：${error?.message || '未知错误'}`, { muteable: false });
     } finally {
       maintenanceBusy.value = false;
     }
@@ -539,29 +549,30 @@ export function useVectorIndexConfig() {
     if (maintenanceBusy.value || buildBusy.value) return;
     maintenanceBusy.value = true;
     progressToastId = null;
-    notifyProgress('正在检查旧交火索引...');
+    const indexLabel = getVectorIndexDisplayName();
+    notifyProgress(`正在检查旧${indexLabel}...`);
     try {
       const report = await inspectSummaryVectorIndexHealth_ACU();
       const legacyCount = report.legacyManifestCount || 0;
       if (legacyCount === 0) {
-        notify('info', '当前没有可迁移的旧交火索引。', { muteable: false });
+        notify('info', `当前没有可迁移的旧${indexLabel}。`, { muteable: false });
         return;
       }
 
-      notifyProgress('正在迁移旧交火索引...');
+      notifyProgress(`正在迁移旧${indexLabel}...`);
       const result = await migrateLegacySummaryVectorIndexToContentAddressed_ACU();
       await refreshIndexStatus(false);
       if (result.success && !result.skipped) {
-        notify('success', `旧交火索引非破坏迁移完成：${result.indexedRowCount || 0} 行，${result.chunkCount || 0} 个 chunks。新 V2 pointer 已 durable 发布；旧外置对象未在主提交路径删除，后续由安全 GC 处理。`, { muteable: false });
+        notify('success', `旧${indexLabel}非破坏迁移完成：${result.indexedRowCount || 0} 行，${result.chunkCount || 0} 个分片。新索引指针已持久化发布；旧外置对象未在主提交路径删除，后续由安全回收处理。`, { muteable: false });
         return;
       }
 
       const reason = result.errors?.length
         ? result.errors.join('；')
-        : (result.reason || '无可迁移内容');
-      notify(result.success ? 'info' : 'warning', `旧交火索引迁移未执行：${reason}`, { muteable: false });
+        : (result.reason ? formatVectorIndexReason(result.reason) : '无可迁移内容');
+      notify(result.success ? 'info' : 'warning', `旧${indexLabel}迁移未执行：${reason}`, { muteable: false });
     } catch (error: any) {
-      notify('error', `旧交火索引迁移失败：${error?.message || '未知错误'}`, { muteable: false });
+      notify('error', `旧${indexLabel}迁移失败：${error?.message || '未知错误'}`, { muteable: false });
     } finally {
       maintenanceBusy.value = false;
     }
@@ -571,20 +582,21 @@ export function useVectorIndexConfig() {
     if (buildBusy.value) return;
     buildBusy.value = true;
     progressToastId = null;
-    notifyProgress('正在重建交火索引快照...');
+    const indexLabel = getVectorIndexDisplayName();
+    notifyProgress(`正在重建${indexLabel}快照...`);
     try {
       const result = await rebuildCurrentSummaryVectorIndexNow_ACU();
       if (result.success && !result.skipped) {
-        notify('success', `交火索引快照重建完成：${result.indexedRowCount || 0} 行，${result.chunkCount || 0} 个 chunks。`, { muteable: false });
+        notify('success', `${indexLabel}快照重建完成：${result.indexedRowCount || 0} 行，${result.chunkCount || 0} 个分片。`, { muteable: false });
         await refreshIndexStatus(false);
         return;
       }
       const reason = result.errors?.length
         ? result.errors.join('；')
-        : (result.reason || '无可重建内容');
-      notify(result.success ? 'info' : 'error', `交火索引快照未完成：${reason}`, { muteable: false });
+        : (result.reason ? formatVectorIndexReason(result.reason) : '无可重建内容');
+      notify(result.success ? 'info' : 'error', `${indexLabel}快照未完成：${reason}`, { muteable: false });
     } catch (error: any) {
-      notify('error', `交火索引快照重建失败：${error?.message || '未知错误'}`, { muteable: false });
+      notify('error', `${indexLabel}快照重建失败：${error?.message || '未知错误'}`, { muteable: false });
     } finally {
       buildBusy.value = false;
     }
@@ -610,7 +622,7 @@ export function useVectorIndexConfig() {
       },
       {
         label: '身份健康',
-        value: `${healthReport.value?.status || 'unknown'} / ${healthReport.value?.identityMismatchCount || 0} identity / ${healthReport.value?.pathIdentityCollisionCount || 0} collision / ${healthReport.value?.checksumMismatchCount || 0} checksum`,
+        value: `${formatVectorHealthStatus(healthReport.value?.status)} / 身份异常 ${healthReport.value?.identityMismatchCount || 0} / 路径冲突 ${healthReport.value?.pathIdentityCollisionCount || 0} / 校验异常 ${healthReport.value?.checksumMismatchCount || 0}`,
       },
       {
         label: 'Legacy 待迁移',

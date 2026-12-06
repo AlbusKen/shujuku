@@ -401,6 +401,45 @@ describe('原生读取边界', () => {
     });
   });
 
+  it('原生读取期间其他角色的 charLore 变化不会误报 scope_changed', async () => {
+    const st = makeUsableStApi({ characterId: 0, chatId: 'chat-1', characters: [
+      { avatar: '当前角色.png', data: { extensions: { world: '书' } } },
+      { avatar: '其他角色.png', data: { extensions: { world: '其他书' } } },
+    ] });
+    mockWorldInfoModule.world_info = {
+      charLore: [
+        { name: '当前角色', extraBooks: ['附书A'] },
+        { name: '其他角色', extraBooks: ['其他附书'] },
+      ],
+    };
+    st.loadWorldInfo.mockImplementation(async () => {
+      mockWorldInfoModule.world_info.charLore[1].extraBooks = ['已变更的其他附书'];
+      mockWorldInfoModule.world_info.charLore.push({ name: '新角色', extraBooks: ['新附书'] });
+      return { entries: { 1: { uid: 1, content: '正常内容' } } };
+    });
+    const { api } = buildTavernHelperCompat_ACU(undefined, () => st);
+    await expect(api.getLorebookEntries('书')).resolves.toMatchObject([{ uid: 1, content: '正常内容' }]);
+  });
+
+  it.each([null, ''])('未选角色（characterId=%j）时不会误将 characters[0] 当作当前作用域', async emptyId => {
+    const st = makeUsableStApi({
+      characterId: emptyId,
+      this_chid: emptyId,
+      chatId: 'group-chat-1',
+      characters: [
+        { avatar: '零号角色.png', data: { extensions: { world: '零号书' } } },
+      ],
+    });
+    mockWorldInfoModule.world_info = { charLore: [{ name: '零号角色', extraBooks: ['零号附书'] }] };
+    st.loadWorldInfo.mockImplementation(async () => {
+      st.characters[0].data.extensions.world = '已修改的零号书';
+      mockWorldInfoModule.world_info.charLore[0].extraBooks = [];
+      return { entries: { 1: { uid: 1, content: '群聊正常内容' } } };
+    });
+    const { api } = buildTavernHelperCompat_ACU(undefined, () => st);
+    await expect(api.getLorebookEntries('书')).resolves.toMatchObject([{ uid: 1, content: '群聊正常内容' }]);
+  });
+
   it('保留宿主待保存编辑，不清除或改写原生缓存', async () => {
     const cached = { entries: { 1: { uid: 1, content: '待保存编辑', key: ['关键词'] } } };
     const cache = { delete: vi.fn(), clear: vi.fn(), set: vi.fn() };

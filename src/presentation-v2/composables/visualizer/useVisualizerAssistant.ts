@@ -17,6 +17,7 @@ import {
 } from '../../../service/template-assistant/service';
 import { assertVisualizerDataOpsEditable_ACU } from '../../../service/visualizer/visualizer-data-ops';
 import { useToastStore } from '../../stores/toast-store';
+import { formatTemplateAssistantStopReason } from '../../copy/error-enum-labels';
 import {
   useVisualizerStore,
   type VisualizerAssistantTurnState,
@@ -372,20 +373,16 @@ export function useVisualizerAssistant() {
     && allHighRiskConfirmed.value
     && isLatestDraftForCurrentSheet.value
     && latestResult.value?.session?.stopReason !== 'repair_retry_capped'
-    && latestResult.value?.session?.stopReason !== 'environment_failure',
+    && latestResult.value?.session?.stopReason !== 'environment_failure'
+    && latestResult.value?.session?.stopReason !== 'context_budget_failure',
   );
 
   const sessionSummary = computed(() => {
     const session = latestResult.value?.session;
     if (!session) return '';
-    const stopReasonLabel: Record<string, string> = {
-      empty_operations: 'AI 未生成任何修改（可继续重试）',
-      repair_retry_capped: '修复重试已达上限',
-      environment_failure: 'SQLite 引擎不可用',
-    };
     const repairPart =
       session.repairRetriesUsed > 0 ? ` · 修复 ${session.repairRetriesUsed} 次` : '';
-    return `${stopReasonLabel[session.stopReason] || session.stopReason}${repairPart}`;
+    return `${formatTemplateAssistantStopReason(session.stopReason)}${repairPart}`;
   });
 
   const lastFailure = computed<TemplateAssistantFailureInfo_ACU | null>(() => {
@@ -396,6 +393,7 @@ export function useVisualizerAssistant() {
 
   const promptSegments = ref<TemplateAssistantPromptSegment_ACU[]>([]);
   const promptDirty = ref(false);
+  const promptMessage = ref<{ kind: 'info' | 'success' | 'warning' | 'error'; text: string } | null>(null);
 
   function loadPromptSegments(): void {
     const saved = settings_ACU.templateAssistantPromptSegments;
@@ -410,22 +408,28 @@ export function useVisualizerAssistant() {
       promptSegments.value = buildPseudoRoleTemplateAssistantPromptSegments_ACU();
     }
     promptDirty.value = false;
+    promptMessage.value = null;
   }
 
   function savePrompt(): boolean {
     const result = setTemplateAssistantPrompt_ACU(promptSegments.value);
     if (!result.ok) {
-      toastStore.error(result.message || '提示词保存失败。', { muteable: false });
+      const text = result.message || '提示词保存失败。';
+      promptMessage.value = { kind: 'error', text };
+      toastStore.error(text, { muteable: false });
       return false;
     }
     promptDirty.value = false;
-    toastStore.success('提示词已保存，下一次会话生效。', { muteable: false });
+    const text = '提示词已保存，下一次会话生效。';
+    promptMessage.value = { kind: 'success', text };
+    toastStore.success(text, { muteable: false });
     return true;
   }
 
   function resetPrompt(): void {
     promptSegments.value = buildPseudoRoleTemplateAssistantPromptSegments_ACU();
     promptDirty.value = true;
+    promptMessage.value = { kind: 'info', text: '已载入默认提示词，保存后生效。' };
   }
 
   function addPromptSegment(position: 'top' | 'bottom'): void {
@@ -465,10 +469,14 @@ export function useVisualizerAssistant() {
           deletable: seg?.deletable !== false,
         }));
         promptDirty.value = true;
-        toastStore.success('提示词 JSON 已载入，保存后生效。', { muteable: false });
+        const text = '提示词 JSON 已载入，保存后生效。';
+        promptMessage.value = { kind: 'success', text };
+        toastStore.success(text, { muteable: false });
       })
       .catch((error: any) => {
-        toastStore.error(error?.message || '提示词 JSON 读取失败。', { muteable: false });
+        const text = error?.message || '提示词 JSON 读取失败。';
+        promptMessage.value = { kind: 'error', text };
+        toastStore.error(text, { muteable: false });
       });
   }
 
@@ -484,8 +492,11 @@ export function useVisualizerAssistant() {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+      promptMessage.value = { kind: 'success', text: '提示词 JSON 已导出。' };
     } catch (error: any) {
-      toastStore.error(error?.message || '提示词导出失败。', { muteable: false });
+      const text = error?.message || '提示词导出失败。';
+      promptMessage.value = { kind: 'error', text };
+      toastStore.error(text, { muteable: false });
     }
   }
 
@@ -596,7 +607,7 @@ export function useVisualizerAssistant() {
           requestSheetKey,
           result.session?.lastFailure?.rawText,
         );
-        toastStore.warning(visualizer.assistantErrorMessage, { muteable: false });
+        toastStore.error(visualizer.assistantErrorMessage, { muteable: false });
         return false;
       }
       visualizer.assistantLatestResult = result;
@@ -615,9 +626,14 @@ export function useVisualizerAssistant() {
       return true;
     } catch (error) {
       if (error instanceof TemplateAssistantSessionStoppedError_ACU) {
-        visualizer.assistantErrorMessage = error.message;
-        appendErrorTurn(error.message, requestSheetKey, (error as any)?.failureRawText);
-        toastStore.warning(error.message, { muteable: false });
+        const stopReasonText = formatTemplateAssistantStopReason((error as any)?.reason);
+        const displayMessage = error.message || stopReasonText || 'AI 改表助手会话已中断。';
+        visualizer.assistantErrorMessage = displayMessage;
+        appendErrorTurn(displayMessage, requestSheetKey, (error as any)?.failureRawText);
+        const stopCode = typeof (error as any)?.reason === 'string' && (error as any).reason.trim()
+          ? (error as any).reason.trim()
+          : undefined;
+        toastStore.error(displayMessage, stopCode ? { muteable: false, code: stopCode } : { muteable: false });
       } else {
         const message = error instanceof Error ? error.message : 'AI 改表助手执行失败。';
         visualizer.assistantErrorMessage = message;
@@ -788,14 +804,9 @@ export function useVisualizerAssistant() {
     if (turn.type !== 'final') return '';
     const session = turn.result.session;
     if (!session) return '';
-    const stopReasonLabel: Record<string, string> = {
-      empty_operations: 'AI 未生成任何修改（可继续重试）',
-      repair_retry_capped: '修复重试已达上限',
-      environment_failure: 'SQLite 引擎不可用',
-    };
     const repairPart =
       session.repairRetriesUsed > 0 ? ` · 修复 ${session.repairRetriesUsed} 次` : '';
-    return `${stopReasonLabel[session.stopReason] || session.stopReason}${repairPart}`;
+    return `${formatTemplateAssistantStopReason(session.stopReason)}${repairPart}`;
   }
 
   function getTurnWarnings(turn: VisualizerAssistantTurn): string[] {
@@ -851,6 +862,7 @@ export function useVisualizerAssistant() {
     lastFailure,
     promptSegments,
     promptDirty,
+    promptMessage,
     loadPromptSegments,
     savePrompt,
     resetPrompt,

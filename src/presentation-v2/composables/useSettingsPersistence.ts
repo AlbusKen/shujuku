@@ -37,7 +37,7 @@ export function exportSettingsNamespaceBackup_ACU(): boolean {
     return true;
   } catch (error) {
     logError_ACU('导出当前配置失败:', error);
-    notify_ACU('error', '导出当前配置失败，请检查控制台获取详情。');
+    notify_ACU('error', '导出当前配置失败，请查看「高级工具 → 运行日志」获取详情。');
     return false;
   }
 }

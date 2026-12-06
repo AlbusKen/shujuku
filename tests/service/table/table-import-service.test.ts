@@ -44,6 +44,7 @@ vi.mock('../../../src/service/table/sqlite-template-validation', () => ({
 vi.mock('../../../src/shared/utils', () => ({
   isSummaryOrOutlineTable_ACU: vi.fn((name: string) => name.includes('纪要') || name.includes('总结')),
   logDebug_ACU: vi.fn(),
+  logError_ACU: vi.fn(),
 }));
 
 vi.mock('../../../src/service/table/storage-mode', () => ({
@@ -295,5 +296,22 @@ describe('importTableJsonThroughCommit_ACU', () => {
     expect(applied.persist).toEqual({
       operations: [{ kind: 'data_replace', data: importedData, reason: 'import' }],
     });
+  });
+
+  it('replaceAllData 失败后 reloadStorageProvider 降级时将实际降级原因拼入失败说明', async () => {
+    const importedData = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { name: '背包', content: [['row_id', '物品'], ['1', '铁剑']] },
+    };
+    mocks.replaceAllData.mockResolvedValueOnce({ success: false, error: 'SQLite hydrate failed' });
+    mocks.reloadStorageProvider.mockResolvedValueOnce({ ok: false, degraded: true, failureCode: 'sqlite_fallback', error: 'fallback to native' });
+
+    const result = await importTableJsonThroughCommit_ACU(JSON.stringify(importedData));
+
+    expect(result.success).toBe(false);
+    expect(result.persisted).toBe(true);
+    expect(result.error).toContain('SQLite hydrate failed');
+    expect(result.error).toContain('sqlite_fallback');
+    expect(result.error).toContain('fallback to native');
   });
 });

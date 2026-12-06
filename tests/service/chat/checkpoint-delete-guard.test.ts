@@ -880,4 +880,138 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     });
     expect(laterFrame.logEntries).toEqual([{ seq: 5, operations: [] }]);
   });
+
+  describe('#90 第二批：删末楼按条件回滚更早楼层', () => {
+    it('更早楼层当前帧仍匹配被删候选写入帧时回滚至基底（支持非空基底与清空为 null）并保存', async () => {
+      const baseTag0 = { _acu_storage_version: 2, storageFrame: { version: 2, checkpoint: fullCheckpoint(), logEntries: [] } };
+      const bTag0 = { _acu_storage_version: 2, storageFrame: { version: 2, checkpoint: fullCheckpoint(), logEntries: [{ seq: 9, operations: [] }] } };
+      const floor0 = aiMsg('开场白', bTag0.storageFrame);
+      floor0.TavernDB_ACU_NativeSwipeState = { '': { version: 2, activeBody: 'old' } };
+      const floor1 = aiMsg('中楼', logFrame([{ seq: 10, operations: [] }]));
+      const tailReply = aiMsg('末楼', logFrame([{ seq: 11, operations: [] }]));
+      const chat = [floor0, floor1, tailReply];
+      mockGetChatArray.mockReturnValue(chat);
+      captureCheckpointVaultForCurrentChat_ACU();
+
+      chat.pop();
+      mockReadDeletedReplyRollback.mockReturnValue({
+        hasTailRollback: true,
+        tailTag: null,
+        earlierFloorRollbacks: [
+          { messageIndex: 0, expectedTag: bTag0, baseTag: baseTag0 },
+          { messageIndex: 1, expectedTag: floor1.TavernDB_ACU_IsolatedData[''], baseTag: null },
+        ],
+        skippedEarlierFloors: [],
+        isCurrent: () => true,
+      });
+
+      const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+      expect(result).toEqual({
+        recovered: true,
+        graftedCount: 0,
+        rolledBackEarlierFloorIndices: [0, 1],
+      });
+      expect(floor0.TavernDB_ACU_IsolatedData['']).toEqual(baseTag0);
+      expect(floor0.TavernDB_ACU_NativeSwipeState).toBeUndefined();
+      expect(floor1.TavernDB_ACU_IsolatedData).toBeUndefined();
+      expect(mockSaveChatToHostStrict).toHaveBeenCalledOnce();
+    });
+
+    it('更早楼层当前帧已不再是被删候选写入帧时保留当前帧、不保存并返回可操作提示', async () => {
+      const manualFrame = logFrame([{ seq: 99, operations: [] }]);
+      const floor0 = aiMsg('开场白', manualFrame);
+      const tailReply = aiMsg('末楼', logFrame([{ seq: 11, operations: [] }]));
+      const chat = [floor0, tailReply];
+      mockGetChatArray.mockReturnValue(chat);
+      captureCheckpointVaultForCurrentChat_ACU();
+
+      chat.pop();
+      const notice = '删除最新楼层时，第 0 楼当前表格帧已不再是被删候选写入的版本，已保留当前表格未自动回滚。';
+      mockReadDeletedReplyRollback.mockReturnValue({
+        hasTailRollback: true,
+        tailTag: null,
+        earlierFloorRollbacks: [],
+        skippedEarlierFloors: [{ messageIndex: 0, reason: 'frame_changed' }],
+        notice,
+        isCurrent: () => true,
+      });
+
+      const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+      expect(result).toEqual({
+        recovered: false,
+        graftedCount: 0,
+        skippedEarlierFloorRollbacks: [{ messageIndex: 0, reason: 'frame_changed' }],
+        notice,
+      });
+      expect(floor0.TavernDB_ACU_IsolatedData[''].storageFrame).toEqual(manualFrame);
+      expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+    });
+
+    it('部分更早楼层匹配、部分已改写时，仅回滚匹配楼层、保留已改写楼层并透传提示', async () => {
+      const baseTag0 = { _acu_storage_version: 2, storageFrame: { version: 2, checkpoint: fullCheckpoint(), logEntries: [] } };
+      const bTag0 = { _acu_storage_version: 2, storageFrame: { version: 2, checkpoint: fullCheckpoint(), logEntries: [{ seq: 2, operations: [] }] } };
+      const manualMid = logFrame([{ seq: 88, operations: [] }]);
+      const floor0 = aiMsg('开场白', bTag0.storageFrame);
+      const floor1 = aiMsg('中楼', manualMid);
+      const tailReply = aiMsg('末楼', logFrame([{ seq: 3, operations: [] }]));
+      const chat = [floor0, floor1, tailReply];
+      mockGetChatArray.mockReturnValue(chat);
+      captureCheckpointVaultForCurrentChat_ACU();
+
+      chat.pop();
+      const notice = '删除最新楼层时，第 1 楼当前表格帧已不再是被删候选写入的版本，已保留当前表格未自动回滚。';
+      mockReadDeletedReplyRollback.mockReturnValue({
+        hasTailRollback: true,
+        tailTag: null,
+        earlierFloorRollbacks: [{ messageIndex: 0, expectedTag: bTag0, baseTag: baseTag0 }],
+        skippedEarlierFloors: [{ messageIndex: 1, reason: 'frame_changed' }],
+        notice,
+        isCurrent: () => true,
+      });
+
+      const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+      expect(result).toEqual({
+        recovered: true,
+        graftedCount: 0,
+        rolledBackEarlierFloorIndices: [0],
+        skippedEarlierFloorRollbacks: [{ messageIndex: 1, reason: 'frame_changed' }],
+        notice,
+      });
+      expect(floor0.TavernDB_ACU_IsolatedData['']).toEqual(baseTag0);
+      expect(floor1.TavernDB_ACU_IsolatedData[''].storageFrame).toEqual(manualMid);
+      expect(mockSaveChatToHostStrict).toHaveBeenCalledOnce();
+    });
+
+    it('更早楼层回滚保存失败时原子还原楼层帧与归档字段', async () => {
+      const baseTag0 = { _acu_storage_version: 2, storageFrame: { version: 2, checkpoint: fullCheckpoint(), logEntries: [] } };
+      const bTag0 = { _acu_storage_version: 2, storageFrame: { version: 2, checkpoint: fullCheckpoint(), logEntries: [{ seq: 2, operations: [] }] } };
+      const floor0 = aiMsg('开场白', bTag0.storageFrame);
+      const origSwipe = { '': { version: 2, activeBody: 'old' } };
+      floor0.TavernDB_ACU_NativeSwipeState = origSwipe;
+      const tailReply = aiMsg('末楼', logFrame([{ seq: 3, operations: [] }]));
+      const chat = [floor0, tailReply];
+      mockGetChatArray.mockReturnValue(chat);
+      captureCheckpointVaultForCurrentChat_ACU();
+
+      chat.pop();
+      mockReadDeletedReplyRollback.mockReturnValue({
+        hasTailRollback: true,
+        tailTag: null,
+        earlierFloorRollbacks: [{ messageIndex: 0, expectedTag: bTag0, baseTag: baseTag0 }],
+        skippedEarlierFloors: [],
+        isCurrent: () => true,
+      });
+      mockSaveChatToHostStrict.mockRejectedValueOnce(new Error('host save failed'));
+
+      const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+      expect(result.recovered).toBe(false);
+      expect(result.error).toContain('host save failed');
+      expect(floor0.TavernDB_ACU_IsolatedData[''].storageFrame).toEqual(bTag0.storageFrame);
+      expect(floor0.TavernDB_ACU_NativeSwipeState).toBe(origSwipe);
+    });
+  });
 });

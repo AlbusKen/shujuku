@@ -720,14 +720,16 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         if (result?.success) {
           clearMessageAndToast(this, 'success', '正文替换测试完成。', { muteable: false });
         } else {
-          setMessage(this, 'error', '上一次正文替换测试失败，请检查配置或查看运行日志。');
-          useToastStore().error(`正文替换测试失败：${result?.error || '未知错误'}`, { muteable: false });
+          const reason = result?.error || '未知错误';
+          setMessage(this, 'error', `正文替换测试失败：${reason}`);
+          useToastStore().error(`正文替换测试失败：${reason}`, { muteable: false });
         }
       } catch (e: any) {
         logError_ACU('[ACU-V2] content replace test failed', e);
-        this.testOutput = `优化出错：${e?.message || '未知错误'}`;
-        setMessage(this, 'error', '上一次正文替换测试失败，请检查配置或查看运行日志。');
-        useToastStore().error(`正文替换测试失败：${e?.message || '未知错误'}`, { muteable: false });
+        const reason = e?.message || '未知错误';
+        this.testOutput = `优化出错：${reason}`;
+        setMessage(this, 'error', `正文替换测试失败：${reason}`);
+        useToastStore().error(`正文替换测试失败：${reason}`, { muteable: false });
       } finally {
         this.busyAction = '';
       }
@@ -815,8 +817,9 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         clearMessageAndToast(this, 'success', `已重新优化并替换 ${result.optimizations.length} 处内容。`, { muteable: false });
       } catch (e: any) {
         logError_ACU('[ACU-V2] reoptimize latest failed', e);
-        setMessage(this, 'error', '上一次重新优化失败，请检查配置或查看运行日志。');
-        useToastStore().error(`重新优化失败：${e?.message || '未知错误'}`, { muteable: false });
+        const reason = e?.message || '未知错误';
+        setMessage(this, 'error', `重新优化失败：${reason}`);
+        useToastStore().error(`重新优化失败：${reason}`, { muteable: false });
       } finally {
         this.busyAction = '';
       }

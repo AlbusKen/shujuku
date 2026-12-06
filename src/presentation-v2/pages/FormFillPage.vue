@@ -181,7 +181,7 @@
               manualUpdate.manualUpdateBusy.value
                 ? "填表中..."
                 : manualUpdate.vectorIndexWarning.value
-                  ? "交火索引已启用"
+                  ? "执行手动填表（交火）"
                   : formFillCopy.panels.manual.runLabel
             }}
           </AcuButton>

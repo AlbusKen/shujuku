@@ -3,7 +3,7 @@ import type { FlightModeState_ACU } from '../../shared/models/flight-mode-model'
 import type { AgentWorldbookControlSnapshot_ACU, AgentWorldbookControlSnapshotEntry_ACU } from '../../shared/models/agent-worldbook-model';
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { allChatMessages_ACU, coreApisAreReady_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU, _set_allChatMessages_ACU} from '../runtime/state-manager';
-import { getLorebookEntriesRequired_ACU as gwGetLorebookEntriesRequired_ACU, getLorebookEntries_ACU as gwGetLorebookEntries_ACU, deleteLorebookEntries_ACU as gwDeleteLorebookEntries_ACU, listLorebooks_ACU, getWorldBooks_ACU as gwGetWorldBooks_ACU, isWorldbookApiAvailable_ACU, normalizeLorebookEntriesForRead_ACU, resolveLorebookNameFromList_ACU } from '../../data/gateways/worldbook-gateway';
+import { getLorebookEntriesRequired_ACU as gwGetLorebookEntriesRequired_ACU, getLorebookEntries_ACU as gwGetLorebookEntries_ACU, deleteLorebookEntries_ACU as gwDeleteLorebookEntries_ACU, listLorebooks_ACU, getWorldBooks_ACU as gwGetWorldBooks_ACU, isWorldbookApiAvailable_ACU, normalizeLorebookEntriesForRead_ACU, resolveLorebookNameFromList_ACU, WorldbookHostApiUnavailableError_ACU } from '../../data/gateways/worldbook-gateway';
 import { getCharLorebooks_ACU, getChatMessages_ACU } from '../../data/gateways/character-gateway';
 import { getChatLength_ACU } from '../../data/gateways/chat-gateway';
 import { saveSettings_ACU } from '../settings/settings-service';
@@ -23,7 +23,13 @@ import { buildExistingEntryUpdatePatch_ACU, isLorebookEntryFieldsMatched_ACU } f
 // pipeline.ts
 // 从 05_core_tail.js 迁入
 
-export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, isImport = false, targetLorebookOverride: string | null = null, dataOverride: Record<string, any> | null = null) { // [外部导入] 添加 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
+export   async function updateReadableLorebookEntry_ACU(
+    createIfNeeded = false,
+    isImport = false,
+    targetLorebookOverride: string | null = null,
+    dataOverride: Record<string, any> | null = null,
+    options: { throwOnFailure?: boolean } = {},
+) { // [外部导入] 添加 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
     // [健全性] 新对话开场白阶段：禁止自动创建/更新世界书条目
     // - 仅影响非导入流程（isImport=false）
     // - 仅在“无任何用户消息”的开场白阶段生效
@@ -67,25 +73,31 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
         }
     }
 
+    const effectiveThrowOnFailure = options.throwOnFailure ?? isImport;
     if (!mergedData) {
+        if (effectiveThrowOnFailure) {
+            logError_ACU('Update readable lorebook aborted: no data available.');
+            throw new Error('世界书写入失败：没有可用的表格数据。');
+        }
         logWarn_ACU('Update readable lorebook aborted: no data available.');
         return;
     }
     
-    await syncReadableTableWorldbookEntries_ACU(mergedData, createIfNeeded, isImport, targetLorebookOverride);
+    await syncReadableTableWorldbookEntries_ACU(mergedData, createIfNeeded, isImport, targetLorebookOverride, undefined, undefined, effectiveThrowOnFailure);
 }
 
 export function renderTableWorldbookEntriesForRequest_ACU(
   data: Record<string, any>, book: string, store: TableWorldbookEntryStore_ACU,
   flightModeOverride?: FlightModeState_ACU,
 ): Promise<void> {
-  return syncReadableTableWorldbookEntries_ACU(structuredClone(data), true, false, book, store, flightModeOverride);
+  return syncReadableTableWorldbookEntries_ACU(structuredClone(data), true, false, book, store, flightModeOverride, false);
 }
 
 async function syncReadableTableWorldbookEntries_ACU(
   mergedData: Record<string, any>, createIfNeeded: boolean, isImport: boolean,
   targetLorebookOverride: string | null, entryStore?: TableWorldbookEntryStore_ACU,
   flightModeOverride?: FlightModeState_ACU,
+  throwOnFailure = false,
 ): Promise<void> {
     const store = entryStore ?? liveTableWorldbookEntryStore_ACU;
     const options: [TableWorldbookEntryStore_ACU?] = entryStore ? [entryStore] : [];
@@ -146,28 +158,55 @@ async function syncReadableTableWorldbookEntries_ACU(
         }
     }
 
+    const failures: Array<{ stage: string; error: unknown }> = [];
+    const runSubWriter = async (stage: string, task: () => Promise<void>) => {
+        if (!throwOnFailure || entryStore) {
+            await task();
+            return;
+        }
+        try {
+            await task();
+        } catch (error) {
+            failures.push({ stage, error });
+        }
+    };
+
     // Call all the individual entry updaters
-    await updateImportantPersonsRelatedEntries_ACU(importantPersonsTable, isImport, targetLorebookOverride, ...options);
-    await updateSummaryTableEntries_ACU(summaryTable, isImport, targetLorebookOverride, ...options);
-    await updateOutlineTableEntry_ACU(outlineTable, isImport, targetLorebookOverride, ...options);
+    // isImport=true 时各子写入器默认启用严格失败抛出，无需追加多余参数（保留既有调用签名）；
+    // 非导入路径开启 throwOnFailure 时显式传递 writeOptions。
+    const passExplicitStrictOption = throwOnFailure && !entryStore && !isImport;
+    if (passExplicitStrictOption) {
+        const strictWriteOptions = { throwOnFailure: true } as const;
+        await runSubWriter('important_persons', () => updateImportantPersonsRelatedEntries_ACU(importantPersonsTable, isImport, targetLorebookOverride, undefined, strictWriteOptions));
+        await runSubWriter('summary', () => updateSummaryTableEntries_ACU(summaryTable, isImport, targetLorebookOverride, undefined, strictWriteOptions));
+        await runSubWriter('outline', () => updateOutlineTableEntry_ACU(outlineTable, isImport, targetLorebookOverride, undefined, strictWriteOptions));
+    } else {
+        await runSubWriter('important_persons', () => updateImportantPersonsRelatedEntries_ACU(importantPersonsTable, isImport, targetLorebookOverride, ...options));
+        await runSubWriter('summary', () => updateSummaryTableEntries_ACU(summaryTable, isImport, targetLorebookOverride, ...options));
+        await runSubWriter('outline', () => updateOutlineTableEntry_ACU(outlineTable, isImport, targetLorebookOverride, ...options));
+    }
 
     // [修复] 自定义导出/按行拆分条目是否需要注入，应以 mergedData 中是否存在真实单元格数据为准，
     // 不能再依赖 readableText 判空。
     // 否则当所有表格都开启“按行拆分”后，readableText 会为空，进而误判为“数据库为空”，
     // 导致本应创建的拆分世界书条目被整体跳过。
-    const customExportOptions: [TableWorldbookEntryStore_ACU?, FlightModeState_ACU?] = flightModeOverride
-        ? [entryStore, flightModeOverride]
-        : (entryStore ? [entryStore] : []);
-    if (hasNonEmptyCellData_ACU) {
-        await updateCustomTableExports_ACU(mergedData, isImport, targetLorebookOverride, ...customExportOptions);
+    const customExportData = hasNonEmptyCellData_ACU ? mergedData : null;
+    if (passExplicitStrictOption) {
+        await runSubWriter('custom_exports', () => updateCustomTableExports_ACU(customExportData, isImport, targetLorebookOverride, undefined, flightModeOverride, { throwOnFailure: true }));
     } else {
-        await updateCustomTableExports_ACU(null, isImport, targetLorebookOverride, ...customExportOptions); // 仅清理旧自定义导出条目，不创建新条目
+        const customExportOptions: [TableWorldbookEntryStore_ACU?, FlightModeState_ACU?] = flightModeOverride
+            ? [entryStore, flightModeOverride]
+            : (entryStore ? [entryStore] : []);
+        await runSubWriter('custom_exports', () => updateCustomTableExports_ACU(customExportData, isImport, targetLorebookOverride, ...customExportOptions));
     }
 
     // [修复] 外部导入时优先使用 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (primaryLorebookName) {
         try {
+            if (!entryStore && throwOnFailure && !isWorldbookApiAvailable_ACU()) {
+                throw new WorldbookHostApiUnavailableError_ACU('get_entries');
+            }
             const IMPORT_PREFIX = getImportBatchPrefix_ACU();
             // [修改] 加入隔离标识前缀
             const isoPrefix = getIsolationPrefix_ACU();
@@ -219,8 +258,7 @@ async function syncReadableTableWorldbookEntries_ACU(
                     await store.remove(primaryLorebookName, toDelete);
                     logDebug_ACU(`Deleted ${toDelete.length} lorebook entries because database is empty/reset (readable + wrappers).`);
                 }
-                return; // 数据库为空时，不再继续创建或更新
-            }
+            } else {
 
             const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
             const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
@@ -479,6 +517,7 @@ async function syncReadableTableWorldbookEntries_ACU(
                 await store.create(primaryLorebookName, pendingCreates);
                 logDebug_ACU(`Created ${pendingCreates.length} global/memory lorebook entries.`);
             }
+            }
         } catch(error) {
             if (entryStore) throw error;
             // not-found 属于目标世界书重命名/切换期间的瞬态形态：注入本身可跳过（下次
@@ -488,7 +527,19 @@ async function syncReadableTableWorldbookEntries_ACU(
             } else {
                 logError_ACU('Failed to get or update readable lorebook entry:', error);
             }
+            if (throwOnFailure) {
+                failures.push({ stage: 'readable_entries', error });
+            }
         }
+    }
+    if (throwOnFailure && failures.length > 0) {
+        if (failures.length === 1 && failures[0].error instanceof Error) {
+            throw failures[0].error;
+        }
+        const detail = failures
+            .map(item => `${item.stage}: ${item.error instanceof Error ? item.error.message : String(item.error)}`)
+            .join('；');
+        throw new Error(`世界书条目同步失败（${failures.length} 项）：${detail}`);
     }
   }
 
@@ -667,7 +718,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         const quarantined = consumeLastMergeQuarantinedSheetKeys_ACU();
         if (quarantined.length > 0) {
             degraded = true;
-            logWarn_ACU(`[数据加载] 表格合并已隔离 ${quarantined.length} 张异常表：${quarantined.join('、')}，其余表正常加载。`);
+            logError_ACU(`[数据加载] 表格合并已隔离 ${quarantined.length} 张异常表：${quarantined.join('、')}，其余表正常加载。`);
         }
         const mergeWarnings = consumeLastMergeWarnings_ACU();
         mergeWarnings.forEach(w => logWarn_ACU(w));
@@ -729,7 +780,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         }
         if (normalization.errors.length > 0) {
             degraded = true;
-            logWarn_ACU(`[数据修复] 发现 ${normalization.errors.length} 条无法自动合并的表格行问题。`);
+            logError_ACU(`[数据修复] 发现 ${normalization.errors.length} 条无法自动合并的表格行问题。`);
         }
 
         if (normalization.removedRows.length > 0) {
@@ -747,7 +798,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
                     degraded = true;
                 }
                 if (cleanupResult.status === 'failed') {
-                    logWarn_ACU('[数据修复] 空 row_id 已从内存数据移除，但 V2 shard 自愈持久化失败。', cleanupResult.error);
+                    logError_ACU('[数据修复] 空 row_id 已从内存数据移除，但 V2 shard 自愈持久化失败。', cleanupResult.error);
                 }
             }
         }
@@ -767,12 +818,12 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
     // 更新世界书
     let worldbookRefreshFailed = false;
     try {
-        await updateReadableLorebookEntry_ACU(true, false, null, mergedData);
+        await updateReadableLorebookEntry_ACU(true, false, null, mergedData, { throwOnFailure: true });
         logDebug_ACU('Updated worldbook entries with merged data.');
     } catch (error) {
         degraded = true;
         worldbookRefreshFailed = true;
-        logWarn_ACU('[数据恢复] 表格数据已加载到内存，但世界书刷新失败；保留可读和可导出数据。', error);
+        logError_ACU('[数据恢复] 表格数据已加载到内存，但世界书刷新失败；保留可读和可导出数据。', error);
     }
 
     // 返回结果，UI 通知由 presentation 层调用方负责

@@ -6,7 +6,7 @@ import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { isVectorPipelineEnabledForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
 
 import { settings_ACU, currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
-import { isWorldbookApiAvailable_ACU } from '../../data/gateways/worldbook-gateway';
+import { isWorldbookApiAvailable_ACU, WorldbookHostApiUnavailableError_ACU } from '../../data/gateways/worldbook-gateway';
 import { liveTableWorldbookEntryStore_ACU, type TableWorldbookEntryStore_ACU } from './table-worldbook-entry-store';
 import { saveSettings_ACU } from '../settings/settings-service';
 import { getSortedSheetKeys_ACU } from '../template/chat-scope';
@@ -46,8 +46,13 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
       targetLorebookOverride: string | null = null,
       entryStore?: TableWorldbookEntryStore_ACU,
       flightModeOverride?: FlightModeState_ACU,
+      writeOptions?: { throwOnFailure?: boolean },
   ) {
-      if (!entryStore && !isWorldbookApiAvailable_ACU()) return;
+      const shouldThrow = Boolean(entryStore || (writeOptions?.throwOnFailure ?? isImport));
+      if (!entryStore && !isWorldbookApiAvailable_ACU()) {
+          if (shouldThrow) throw new WorldbookHostApiUnavailableError_ACU('get_entries');
+          return;
+      }
       const store = entryStore ?? liveTableWorldbookEntryStore_ACU;
       if (mergedData) {
           const flightMode = flightModeOverride ?? getCurrentFlightModeState_ACU();
@@ -869,5 +874,6 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
           } else {
               logError_ACU('Failed to update custom table export entries:', error);
           }
+          if (shouldThrow) throw error;
       }
   }

@@ -507,4 +507,12 @@ describe('updateImportantPersonsRelatedEntries_ACU', () => {
     await updateImportantPersonsRelatedEntries_ACU(personsTable);
     expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('Failed to update important persons'), expect.any(Error));
   });
+
+  it('throwOnFailure=true 或 isImport=true 时显式抛出写入异常，不再静默吞错', async () => {
+    mockGetLorebookEntries.mockRejectedValueOnce(new Error('写入失败'));
+    await expect(updateImportantPersonsRelatedEntries_ACU(personsTable, false, null, undefined, { throwOnFailure: true })).rejects.toThrow('写入失败');
+
+    mockGetLorebookEntries.mockRejectedValueOnce(new Error('导入写入失败'));
+    await expect(updateImportantPersonsRelatedEntries_ACU(personsTable, true, 'import-book')).rejects.toThrow('导入写入失败');
+  });
 });

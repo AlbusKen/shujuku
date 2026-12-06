@@ -29,6 +29,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
 vi.mock('../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
+  logError_ACU: vi.fn(),
   // T4：cooldown 指纹用稳定哈希，保证 flush 侧与 archive mock 的 credentialFingerprint 一致。
   hashUserInput_ACU: (text: string) => `hash:${text}`,
 }));

@@ -39,7 +39,7 @@ const reasons_ACU = new Set([
   'aborted', 'loop_retry', 'no_match', 'no_input', 'vector_only', 'pending_snapshot',
   'fresh_user_message', 'fresh_send_intent', 'takeover_paused', 'dry_run', 'plot_disabled',
   'fill_mode_no_plot', 'retrying', 'quiet_generation', 'automatic_trigger',
-  'stale_user_message', 'untracked_user_message', 'no_user_trigger',
+  'stale_user_message', 'untracked_user_message', 'stale_send_intent', 'no_user_trigger',
 ]);
 const errorTypes_ACU = new Set(['Error', 'TypeError', 'ReferenceError', 'RangeError', 'SyntaxError', 'AbortError', 'unknown']);
 export const CONTINUATION_DEBUG_WAIT_MS_ACU = 15_000;

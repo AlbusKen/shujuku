@@ -344,9 +344,16 @@ describe('酒馆响应单次消费与取消', () => {
   });
 
   it.each([['{ "error": { "message": "上游拒绝" } }', 429], ['非 JSON 完整错误正文', 502]])(
-    'HTTP 错误仍记录完整正文，JSON 分行展示且保持原有异常', async (raw, status) => {
+    'HTTP 错误仍记录完整正文，JSON 分行展示且保持原有异常并附带 .status', async (raw, status) => {
       mockFetch.mockResolvedValueOnce(new Response(raw, { status }));
-      await expect(postChatCompletionDirect_ACU({ messages: [] })).rejects.toThrow();
+      let caught: any;
+      try {
+        await postChatCompletionDirect_ACU({ messages: [] });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught.status).toBe(status);
       const expectedBody = status === 429 ? '"message": "上游拒绝"' : raw;
       expect(getAllLogs().find(entry => entry.message.includes('回复 HTTP'))!.message).toContain(expectedBody);
     },

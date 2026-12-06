@@ -108,6 +108,8 @@
 <script setup lang="ts">
 import { computed, onMounted, watch } from "vue";
 import { useChatChangedTick } from "../composables/useChatChangedListener";
+import { logError_ACU } from "../../shared/utils";
+import { formatErrorDetail } from "../copy/error-enum-labels";
 import { useDevOptions } from "../composables/useDevOptions";
 import { useApiPresetSelectOptions } from "../composables/useApiPresetSelectOptions";
 import { usePlotPresetManagement } from "../composables/usePlotPresetManagement";
@@ -216,8 +218,9 @@ async function onImportFile(file: File): Promise<void> {
   try {
     const text = await file.text();
     management.importFromJsonText(text);
-  } catch {
-    /* ignore */
+  } catch (error) {
+    logError_ACU("[ACU-V2] PlotPresetPanel import file failed", error);
+    toast.error(`读取剧情推进预设文件失败：${formatErrorDetail(error, "文件无法读取")}`, { muteable: false });
   }
 }
 

@@ -174,10 +174,16 @@ describe('AdvancedToolsPage SQL panel', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('执行变更失败时展示错误结果', async () => {
+  it('执行变更失败时展示错误结果、写入运行日志并在 Toast 中附带错误摘要', async () => {
     const { mount, executeMutation } = await mountAdvancedToolsSqlPanel({
       mutationResult: { changes: 0, errors: ['no such table: item'] },
     });
+    const [logBuffer, hub] = await Promise.all([
+      import('../../../src/shared/log-buffer'),
+      import('../../../src/shared/notice-hub'),
+    ]);
+    logBuffer.clearLogs();
+    hub.__resetNoticeHubForTests_ACU();
 
     const textarea = document.querySelector<HTMLTextAreaElement>('.acu-v2-advanced-tools-page textarea[aria-label="SQL 语句"]')!;
     textarea.value = "UPDATE item SET name = 'x';";
@@ -194,6 +200,8 @@ describe('AdvancedToolsPage SQL panel', () => {
     expect(text).toContain('no such table: item');
     expect(text).toContain('失败');
     expect(document.querySelector('.acu-v2-advanced-tools-page__sql-history-item--failure')).not.toBeNull();
+    expect(logBuffer.getAllLogs().some(entry => entry.level === 'error' && entry.message.includes('no such table: item'))).toBe(true);
+    expect(hub.getNoticeHubSnapshot_ACU().notices.some(notice => notice.kind === 'error' && notice.text.includes('no such table: item'))).toBe(true);
 
     mount.__resetAcuV2MountForTests();
   });

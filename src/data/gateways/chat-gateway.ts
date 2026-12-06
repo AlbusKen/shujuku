@@ -10,7 +10,7 @@
 
 import { jQuery_API_ACU, SillyTavern_API_ACU } from '../../shared/host-api';
 import { isTauriTavernHost_ACU } from '../../shared/host-detect';
-import { cleanChatName_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { cleanChatName_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { bumpTableReplayGeneration_ACU } from '../../shared/table-replay-generation';
 import { getHostRequestHeaders_ACU } from './ai-gateway';
 
@@ -72,7 +72,7 @@ export async function saveChatToHost_ACU(): Promise<void> {
 /** 合并调度器内部的真实存盘：代次已在 coalesced 入口递增，延后补存不再递增。 */
 async function saveChatToHostRaw_ACU(): Promise<void> {
     if (typeof SillyTavern_API_ACU?.saveChat !== 'function') {
-        logWarn_ACU('[ChatGateway] saveChat 不可用，跳过保存');
+        logError_ACU('[ChatGateway] saveChat 不可用，跳过保存');
         return;
     }
     await SillyTavern_API_ACU.saveChat();
@@ -211,7 +211,7 @@ function startCoalescedRealSave_ACU(): Promise<void> {
 export async function saveChatToHostCoalesced_ACU(): Promise<void> {
     bumpTableReplayGeneration_ACU();
     if (typeof SillyTavern_API_ACU?.saveChat !== 'function') {
-        logWarn_ACU('[ChatGateway] saveChat 不可用，跳过保存');
+        logError_ACU('[ChatGateway] saveChat 不可用，跳过保存');
         return;
     }
     if (_saveInFlight) {
@@ -231,7 +231,7 @@ export async function saveChatToHostCoalesced_ACU(): Promise<void> {
                 if (!_saveDirty || _saveInFlight) return;
                 if (!discardDirtyIfForeign_ACU('兜底定时器')) return;
                 void startCoalescedRealSave_ACU().catch((error: any) => {
-                    logWarn_ACU('[ChatGateway] 存盘合并兜底定时器补存失败:', error?.message || error);
+                    logError_ACU('[ChatGateway] 存盘合并兜底定时器补存失败:', error?.message || error);
                 });
             }, CHAT_SAVE_COALESCE_DEFER_MAX_MS_ACU - (Date.now() - _lastRealSaveAt));
         }
@@ -260,7 +260,7 @@ export async function forceFlushChatSave_ACU(): Promise<void> {
         }
         if (_saveDirty && discardDirtyIfForeign_ACU('强制冲洗')) await startCoalescedRealSave_ACU();
     } catch (error: any) {
-        logWarn_ACU('[ChatGateway] 存盘合并强制冲洗失败:', error?.message || error);
+        logError_ACU('[ChatGateway] 存盘合并强制冲洗失败:', error?.message || error);
     }
 }
 

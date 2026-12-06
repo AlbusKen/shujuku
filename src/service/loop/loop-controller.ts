@@ -130,7 +130,7 @@ export async function handleRetryLogic_ACU(shouldDeleteAiReply: boolean): Promis
             try {
                 await deleteLastMessage_ACU();
             } catch (e) {
-                logError_ACU('[剧情推进] 删除楼层失败:', e);
+                logError_ACU('[自动循环] 删除楼层失败:', e);
             }
         } else {
             logDebug_ACU('[剧情推进] [重试] 不需要删除：最新楼层不是AI。');

@@ -7,7 +7,8 @@ import { beginNoticeTask_ACU } from '../../shared/notice-hub';
 import { abortController_ACU } from '../../service/runtime/state-manager';
 import { ACU_TOAST_CATEGORY_ACU } from '../../shared/constants';
 import { runOptimizationLogic_ACU } from '../../service/runtime/helpers-remaining';
-import { logDebug_ACU } from '../../shared/utils';
+import { logDebug_ACU, logError_ACU } from '../../shared/utils';
+import { formatErrorDetail } from '../../presentation-v2/copy/error-enum-labels';
 
 type PlotPlanningAbortSource_ACU = 'task_action' | 'host_stop' | 'takeover_paused';
 
@@ -54,11 +55,18 @@ export async function runOptimizationLogicWithUI_ACU(userMessage: any, options: 
       ...options,
       reportWarning: (text: string) => showToastr_ACU('warning', text, '剧情推进'),
     });
-  } catch {
+  } catch (error) {
     if (manuallyAborted) {
       return { aborted: true, manual: true, restoreText: String(userMessage || '') };
     }
-    showToastr_ACU('error', '剧情任务处理异常，正文发送已停止。', '剧情推进');
+    logError_ACU('[剧情推进] 剧情任务处理异常:', error);
+    const detail = formatErrorDetail(error, '');
+    showToastr_ACU(
+      'error',
+      detail ? `剧情任务处理异常（${detail}），正文发送已停止。` : '剧情任务处理异常，正文发送已停止。',
+      '剧情推进',
+      { acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR },
+    );
     return { blocked: true };
   } finally {
     // 3. 结束进度任务
@@ -87,7 +95,11 @@ export async function runOptimizationLogicWithUI_ACU(userMessage: any, options: 
   if (!result.success) {
     if (result.errorType === 'no_tasks') return { skipped: true, reason: 'no_tasks' };
     const errorMsg = result.errorMessage || '剧情任务未返回有效结果，正文发送已停止。';
-    showToastr_ACU('error', errorMsg, '规划失败', { acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR });
+    const errorCode = typeof result.errorType === 'string' && result.errorType.trim() ? result.errorType.trim() : undefined;
+    showToastr_ACU('error', errorMsg, '规划失败', {
+      acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR,
+      ...(errorCode ? { code: errorCode } : {}),
+    });
     return { blocked: true, apiRetriesExhausted: result.apiRetriesExhausted === true };
   }
 
@@ -97,7 +109,10 @@ export async function runOptimizationLogicWithUI_ACU(userMessage: any, options: 
   }
 
   if (result.hasPartialFailure) {
-    showToastr_ACU('error', '剧情任务未全部通过验收，正文发送已停止。', '规划失败');
+    showToastr_ACU('error', '剧情任务未全部通过验收，正文发送已停止。', '规划失败', {
+      acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR,
+      code: 'partial_failure',
+    });
     return { blocked: true };
   } else {
     showToastr_ACU(

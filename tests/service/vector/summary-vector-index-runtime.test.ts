@@ -76,7 +76,10 @@ vi.mock('../../../src/data/storage/vector-index-st-files-storage', () => ({
   loadVectorIndexRegistry_ACU: async () => ({ files: h.registry }),
   readVectorIndexJsonFile_ACU: (...a: any[]) => h.readSnapshot(...a),
 }));
-vi.mock('../../../src/service/ai/api-call', () => ({callAIWithPreset_ACU: (...a: any[]) => h.callAI(...a) }));
+vi.mock('../../../src/service/ai/api-call', () => ({
+  callAIWithPreset_ACU: (...a: any[]) => h.callAI(...a),
+  isApiPresetUnresolvedError_ACU: (error: any) => error?.name === 'ApiPresetUnresolvedError_ACU',
+}));
 vi.mock('../../../src/data/gateways/vector-embedding-gateway', () => ({ createEmbeddings_ACU: (...a: any[]) => h.createEmbeddings(...a) }));
 vi.mock('../../../src/service/settings/settings-readers', () => ({ getCurrentWorldbookConfig_ACU: () => ({ zeroTkOccupyMode: false, summaryVectorIndexModeEnabled: true }) }));
 vi.mock('../../../src/data/repositories/profile-repo', () => ({ globalMeta_ACU: { summaryVectorIndexModeGlobal: true } }));
@@ -756,6 +759,35 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
       .resolves.toMatchObject({ skipped: true, reason: 'below_min_rows', mode: 'vector', injectedCount: 2 });
     expect(h.createEmbeddings).not.toHaveBeenCalled();
     expect(applied).toHaveBeenCalledExactlyOnceWith('book', [{ uid: 1, type: 'constant' }, { uid: 2, type: 'constant' }]);
+  });
+
+  it('向量模式与交火模式在 Rerank 失败时输出不同文案，且向量查询失败记 logError 并使用「本轮召回已终止」', async () => {
+    setVectorTableFixture_ACU(1);
+    h.vectorPlan = { kind: 'vector', overrides: { topK: 1, minScore: 0.1, candidateLimit: 10 }, rerankRequired: true };
+    h.chunks = h.rows.map((row: any, index: number) => chunk_ACU(row, `text-${index}`, [1, index * 0.1]));
+    h.config = defaultConfig_ACU({ rerankEndpoint: 'https://rerank.example/v1/rerank', rerankModel: 'bge-reranker', topK: 1, summaryIndexMinScore: 0.1, summaryIndexKeywordMinRows: 1, summaryIndexRecentFixedInjectCount: 0 });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('upstream error', { status: 503 })));
+    const vectorResult = await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'vector rerank fail' });
+    expect(vectorResult).toMatchObject({ success: false, reason: 'vector_rerank_failed', mode: 'vector' });
+    const vectorLogs = vi.mocked(logError_ACU).mock.calls.map(c => String(c[0]));
+    expect(vectorLogs.some(msg => msg.includes('[向量表格]') && msg.includes('不会回退'))).toBe(true);
+    expect(vectorLogs.some(msg => msg.includes('本轮回退到 Embedding 排序'))).toBe(false);
+
+    vi.mocked(logError_ACU).mockClear();
+    h.vectorPlan = null;
+    h.config = defaultConfig_ACU({ rerankEndpoint: 'https://rerank.example/v1/rerank', rerankModel: 'bge-reranker', topK: 1, summaryIndexMinScore: 0.1, summaryIndexKeywordMinRows: 1, summaryIndexRecentFixedInjectCount: 0 });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('upstream error', { status: 503 })));
+    const crossfireResult = await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'crossfire rerank fail' });
+    expect(crossfireResult.mode).toBe('crossfire');
+    const crossfireLogs = vi.mocked(logError_ACU).mock.calls.map(c => String(c[0]));
+    expect(crossfireLogs.some(msg => msg.includes('[交火模式纪要索引]') && msg.includes('本轮回退到 Embedding 排序'))).toBe(true);
+
+    vi.mocked(logError_ACU).mockClear();
+    h.createEmbeddings.mockRejectedValueOnce(new Error('embedding down'));
+    await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'embed fail wording' });
+    const embedLogs = vi.mocked(logError_ACU).mock.calls.map(c => String(c[0]));
+    expect(embedLogs.some(msg => msg.includes('本轮召回已终止'))).toBe(true);
+    expect(embedLogs.some(msg => msg.includes('已中止召回'))).toBe(false);
   });
 
 });

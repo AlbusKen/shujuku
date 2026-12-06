@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const { mockSillyTavern, mockLogWarn, saveChat, mockHost } = vi.hoisted(() => {
+const { mockSillyTavern, mockLogWarn, mockLogError, saveChat, mockHost } = vi.hoisted(() => {
   // mockHost.currentChatId：脏归属比对的聊天键来源（模拟切聊天）；默认 null=宿主不暴露
   // 聊天 id（currentChatKey 返回 null=不可判定，按同聊天处理=旧行为，既有用例不受扰）。
   const mockHost = { currentChatId: null as string | null };
@@ -18,6 +18,7 @@ const { mockSillyTavern, mockLogWarn, saveChat, mockHost } = vi.hoisted(() => {
       getCurrentChatId: () => (mockHost.currentChatId === null ? undefined : mockHost.currentChatId),
     } as any,
     mockLogWarn: vi.fn(),
+    mockLogError: vi.fn(),
     saveChat: vi.fn(),
   };
 });
@@ -30,6 +31,7 @@ vi.mock('../../../src/shared/host-api', () => ({
 vi.mock('../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
   logWarn_ACU: mockLogWarn,
+  logError_ACU: mockLogError,
   cleanChatName_ACU: (name: string) => name.replace(/\.jsonl$|\.json$/i, ''),
 }));
 
@@ -66,6 +68,7 @@ function installDefaultSaveChat() {
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  mockLogError.mockClear();
   vi.useRealTimers();
   // 上一用例可能把聊天键切到别的值：先复位为「宿主不暴露 id」（不可判定=按同聊天），
   // 再收口——否则残留归属会让收口冲洗误判异聊天而清不掉脏。
@@ -115,10 +118,10 @@ describe('saveChatToHostCoalesced_ACU 非运行期', () => {
     expect(gate.calls()).toBe(2);
   });
 
-  it('saveChat 缺失时静默返回并告警，不抛错', async () => {
+  it('saveChat 缺失时静默返回并记录错误，不抛错', async () => {
     delete mockSillyTavern.saveChat;
     await expect(saveChatToHostCoalesced_ACU()).resolves.toBeUndefined();
-    expect(mockLogWarn).toHaveBeenCalled();
+    expect(mockLogError).toHaveBeenCalled();
   });
 });
 

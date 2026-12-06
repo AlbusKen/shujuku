@@ -23,8 +23,6 @@ export type MixedStorageDecisionDiagnosticCode_ACU =
   | 'v2_anchor_missing_with_artifacts'
   | 'v2_replay_failed'
   | 'v2_slot_malformed'
-  | 'v2_static_sheets_not_covered_by_legacy'
-  | 'v2_static_scan_undecodable'
   | 'v2_requires_checkpoint_convergence'
   | 'legacy_requires_confirmation'
   | 'scope_isolation_mismatch'

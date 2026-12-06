@@ -54,6 +54,7 @@ import {
   sleep_ACU,
   injectTavernBridgeIntoTopWindow_ACU,
   tryReadBridgeFromTop_ACU,
+  readTavernSettingsNamespace_ACU,
   getTavernSettingsNamespace_ACU,
   getConfigStorage_ACU,
   configIdbGetCached_ACU,
@@ -462,5 +463,61 @@ describe('setItemIfChanged 写回收敛', () => {
     const keys = getConfigStorage_ACU().keys();
     expect(keys).toEqual(expect.arrayContaining(['same_key', 'mirror_only']));
     expect(keys).not.toContain('gone');
+  });
+});
+
+describe('#88 读路径不修改宿主对象', () => {
+  beforeEach(() => {
+    mockStorage.getItem.mockReturnValue(null);
+    _resetTavernStorageState_ACU();
+    _resetSettingsSaveConfirm_ACU();
+  });
+  afterEach(() => {
+    _resetTavernStorageState_ACU();
+    _resetSettingsSaveConfirm_ACU();
+  });
+
+  it('宿主根对象无 __userscripts 时，只读访问不挂 __userscripts 且宿主保存调用 0 次', () => {
+    _resetTavernStorageState_ACU();
+    const save = vi.fn();
+    const root: Record<string, any> = {};
+    mockTopLevelWindow[TAVERN_BRIDGE_GLOBAL_KEY_ACU] = {
+      extension_settings: root,
+      saveSettingsDebounced: save,
+    };
+
+    expect(readTavernSettingsNamespace_ACU()).toBeNull();
+    expect(getLoadedTavernSettingsWrittenAt_ACU()).toBe(0);
+    const store = getConfigStorage_ACU();
+    expect(store._isTavern).toBe(true);
+    expect(store.getItem('ACU_GLOBAL_META')).toBeNull();
+    expect(store.keys()).toEqual([]);
+    store.removeItem('ACU_GLOBAL_META');
+
+    expect('__userscripts' in root).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('宿主根对象有空 __userscripts 时，只读访问不创建插件命名空间，真正写入时才创建', () => {
+    _resetTavernStorageState_ACU();
+    const save = vi.fn();
+    const root: Record<string, any> = { __userscripts: {} };
+    mockTopLevelWindow[TAVERN_BRIDGE_GLOBAL_KEY_ACU] = {
+      extension_settings: root,
+      saveSettingsDebounced: save,
+    };
+
+    expect(readTavernSettingsNamespace_ACU()).toBeNull();
+    const store = getConfigStorage_ACU();
+    expect(store._isTavern).toBe(true);
+    expect(store.getItem('ACU_GLOBAL_META')).toBeNull();
+    expect(store.keys()).toEqual([]);
+    expect(TAVERN_SETTINGS_NAMESPACE_ACU in root.__userscripts).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+
+    store.setItem('ACU_GLOBAL_META', '{"version":1}');
+    expect(root.__userscripts[TAVERN_SETTINGS_NAMESPACE_ACU]).toBeDefined();
+    expect(root.__userscripts[TAVERN_SETTINGS_NAMESPACE_ACU].ACU_GLOBAL_META).toBe('{"version":1}');
+    expect(save).toHaveBeenCalledTimes(1);
   });
 });

@@ -652,7 +652,7 @@ describe("DashboardPage", () => {
     const page = document.querySelector(
       ".acu-v2-dashboard-page",
     ) as HTMLElement;
-    expect(page.textContent || "").toContain("最近报错指向 API 配置或连接问题");
+    expect(page.textContent || "").toContain("服务商服务器出错或过载（5xx）");
     expect(page.textContent || "").toContain("查看运行日志");
 
     const logAction = Array.from(
@@ -706,8 +706,8 @@ describe("DashboardPage", () => {
       document.querySelector(".acu-v2-dashboard-page")?.textContent || "";
     expect(text).toContain("交火向量");
     expect(text).toContain("配置不完整");
-    expect(text).toContain("缺少“向量化URL”");
-    expect(text).toContain("缺少“向量化模型名”");
+    expect(text).toContain("缺少“Embedding → URL”");
+    expect(text).toContain("缺少“Embedding → 模型名”");
     expect(text).not.toContain("embeddingEndpoint");
     expect(text).not.toContain("embeddingModel");
     expect(text).not.toContain(`服务${"地址"}`);
@@ -973,17 +973,29 @@ describe("DashboardPage", () => {
     document.querySelector<HTMLButtonElement>('.acu-notice-bubble__close')!.click();
     await tick();
     expect(body()).toBe('续写状态保存失败');
-    // 命中处理建议时，业务错误码排在规则错误码之前。
-    expect(document.querySelector('.acu-notice-bubble__hint-code')?.textContent).toBe('CONTINUATION_PERSIST_FAILED · CONTINUATION');
+    // 命中同模块处理建议时，去重冗余的 CONTINUATION 规则码，仅展示业务错误码。
+    expect(document.querySelector('.acu-notice-bubble__hint-code')?.textContent).toBe('CONTINUATION_PERSIST_FAILED');
     expect(document.querySelector('.acu-notice-bubble__code')).toBeNull();
 
     hub.notify_ACU('error', '未知故障', { code: 'CONTINUATION_TASK_NOT_FOUND' });
     document.querySelector<HTMLButtonElement>('.acu-notice-bubble__close')!.click();
     await tick();
     expect(body()).toBe('未知故障');
-    // 只命中通用兜底时不显示处理建议，但业务错误码仍单独展示。
-    expect(document.querySelector('.acu-notice-bubble__hint')).toBeNull();
-    expect(document.querySelector('.acu-notice-bubble__code')?.textContent).toBe('CONTINUATION_TASK_NOT_FOUND');
+    // 业务错误码通过模块前缀兜底命中 continuation 处理建议，并去重冗余规则码。
+    const contFallbackHint = document.querySelector<HTMLDetailsElement>('.acu-notice-bubble__hint');
+    expect(contFallbackHint?.dataset.hintId).toBe('continuation');
+    expect(contFallbackHint?.querySelector('.acu-notice-bubble__hint-code')?.textContent).toBe('CONTINUATION_TASK_NOT_FOUND');
+    expect(document.querySelector('.acu-notice-bubble__code')).toBeNull();
+
+    hub.notify_ACU('error', '未知故障');
+    document.querySelector<HTMLButtonElement>('.acu-notice-bubble__close')!.click();
+    await tick();
+    expect(body()).toBe('未知故障');
+    // 无业务错误码的普通未知报错命中 generic 轻量运行日志引导卡片。
+    const genericHint = document.querySelector<HTMLDetailsElement>('.acu-notice-bubble__hint');
+    expect(genericHint?.dataset.hintId).toBe('generic');
+    expect(genericHint?.textContent).toContain('运行日志');
+    expect(document.querySelector('.acu-notice-bubble__code')).toBeNull();
 
     const task = hub.beginNoticeTask_ACU('剧情推进', { detail: '分析记忆目录', busy: true });
     document.querySelector<HTMLButtonElement>('.acu-notice-bubble__close')!.click();
@@ -1067,7 +1079,7 @@ describe("DashboardPage", () => {
     storageButtons[1].click();
     await new Promise((r) => setTimeout(r, 0));
 
-    expect(document.body.textContent || "").toContain("存储模式切换失败，详情见运行日志");
+    expect(document.body.textContent || "").toContain("存储模式切换失败：switch failed");
     const { getAllLogs } = await import("../../../src/shared/log-buffer");
     expect(getAllLogs().some((entry) => entry.message.includes("switch failed"))).toBe(true);
 

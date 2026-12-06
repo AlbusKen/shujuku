@@ -31,9 +31,13 @@ vi.mock('../../../src/data/gateways/host-state-gateway', () => ({
   getCharDescription_ACU: vi.fn(() => ''),
 }));
 
-vi.mock('../../../src/service/ai/api-call', () => ({
-  callAIWithPreset_ACU: vi.fn(),
-}));
+vi.mock('../../../src/service/ai/api-call', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/ai/api-call')>();
+  return {
+    ...actual,
+    callAIWithPreset_ACU: vi.fn(),
+  };
+});
 
 vi.mock('../../../src/shared/text-optimization', () => ({
   applyOptimizations_ACU: vi.fn((content: string) => content),
@@ -260,6 +264,70 @@ describe('performContentOptimization_ACU', () => {
     const { performContentOptimization_ACU } = await import('../../../src/service/optimization/content-optimization');
     const result = await performContentOptimization_ACU('内容', {});
     expect(result.success).toBe(false);
+    expect(result.lastError).toBeInstanceOf(Error);
+  });
+
+  it('401/403 不可重试错误立即停止重试并保留 lastError', async () => {
+    const { callAIWithPreset_ACU, AgentApiHttpError_ACU } = await import('../../../src/service/ai/api-call');
+    const authErr = new AgentApiHttpError_ACU(401, 'API 请求失败: 401 — invalid key');
+    vi.mocked(callAIWithPreset_ACU).mockRejectedValue(authErr);
+
+    mockSettings.contentOptimizationSettings = { maxOptimizations: 10, loopCount: 1, retryCount: 3 };
+    const { performContentOptimization_ACU } = await import('../../../src/service/optimization/content-optimization');
+    const result = await performContentOptimization_ACU('内容', {});
+    expect(result.success).toBe(false);
+    expect(callAIWithPreset_ACU).toHaveBeenCalledTimes(1);
+    expect(result.lastError).toBe(authErr);
+    expect(result.error).toContain('401');
+  });
+
+  it('取消时 ensureOptimizationNotCancelled_ACU 抛出 AbortError（含已中止/终止），performContentOptimization_ACU 中止并不重试', async () => {
+    cancelContentOptimization_ACU();
+    let caught: any;
+    try { ensureOptimizationNotCancelled_ACU(); } catch (e) { caught = e; }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught.name).toBe('AbortError');
+    expect(caught.message).toContain('已中止');
+    expect(caught.message).toContain('终止');
+
+    const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
+    mockSettings.contentOptimizationSettings = { maxOptimizations: 10, loopCount: 1, retryCount: 3 };
+    const { performContentOptimization_ACU } = await import('../../../src/service/optimization/content-optimization');
+    const result = await performContentOptimization_ACU('内容', {});
+    expect(result).toMatchObject({ success: false, cancelled: true });
+    expect(callAIWithPreset_ACU).not.toHaveBeenCalled();
+  });
+
+  it('解析失败不双打 logError_ACU，重试 API 失败日志不再误带「解析失败」，应用失败与解析失败独立记录', async () => {
+    const { callAIWithPreset_ACU, AgentApiHttpError_ACU } = await import('../../../src/service/ai/api-call');
+    const { logError_ACU } = await import('../../../src/shared/utils');
+    const { applyOptimizations_ACU } = await import('../../../src/shared/text-optimization');
+
+    vi.mocked(callAIWithPreset_ACU)
+      .mockResolvedValueOnce('not-valid-json')
+      .mockRejectedValueOnce(new AgentApiHttpError_ACU(401, 'API 请求失败: 401 — unauthorized'));
+
+    mockSettings.contentOptimizationSettings = { maxOptimizations: 10, loopCount: 1, retryCount: 2 };
+    const { performContentOptimization_ACU } = await import('../../../src/service/optimization/content-optimization');
+    const result = await performContentOptimization_ACU('原始内容', {});
+    expect(result.success).toBe(false);
+    const errorLogs = vi.mocked(logError_ACU).mock.calls.map(args => String(args[0]));
+    expect(errorLogs.filter(msg => msg.includes('解析响应失败'))).toHaveLength(1);
+    expect(errorLogs.some(msg => msg.includes('JSON解析失败'))).toBe(false);
+    const retryLog = errorLogs.find(msg => msg.includes('重新调用 AI API 失败'));
+    expect(retryLog).toBeDefined();
+    expect(retryLog).not.toContain('解析失败');
+
+    vi.clearAllMocks();
+    vi.mocked(callAIWithPreset_ACU).mockResolvedValueOnce(JSON.stringify({
+      optimizations: [{ type: 'replace', original: 'a', optimized: 'b', plan: 'p' }],
+      summary: 's',
+    }));
+    vi.mocked(applyOptimizations_ACU).mockImplementationOnce(() => { throw new Error('apply boom'); });
+    const applyResult = await performContentOptimization_ACU('原始内容', {});
+    expect(applyResult.success).toBe(false);
+    expect(applyResult.error).toContain('apply boom');
+    expect(vi.mocked(logError_ACU).mock.calls[0][0]).toContain('应用优化项到正文失败');
   });
 
   it('rewrite 全文重写模式剥离 <pre>/<think>、注入附加要求，并仅替换提取标签内部保留外围状态栏', async () => {
@@ -339,7 +407,9 @@ describe('performContentOptimization_ACU', () => {
     await new Promise(resolve => setTimeout(resolve, 10));
     cancelContentOptimization_ACU('用户点击终止');
 
-    await expect(pending).rejects.toThrow('用户终止正文优化');
+    const cancelledRes = await pending;
+    expect(cancelledRes.success).toBe(false);
+    expect((cancelledRes as any).cancelled).toBe(true);
     expect(vi.mocked(callAIWithPreset_ACU)).toHaveBeenCalledTimes(1);
     const passedSignal = vi.mocked(callAIWithPreset_ACU).mock.calls[0][3] as AbortSignal;
     expect(passedSignal?.aborted).toBe(true);

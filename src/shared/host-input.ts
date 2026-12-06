@@ -1,5 +1,6 @@
 import { jQuery_API_ACU, SillyTavern_API_ACU } from './host-api';
 import { getHostWindow } from './runtime-env';
+import { logDebug_ACU } from './utils';
 
 /** jQuery 可能来自脚本 iframe；宿主控件必须在酒馆主文档中查询。 */
 function selectHostControl_ACU(selector: string): JQuery<HTMLElement> | undefined {
@@ -24,6 +25,21 @@ export function beginHostGenerationUi_ACU(): () => void {
         if (previousGenerating === undefined) delete body.dataset.generating;
         else body.dataset.generating = previousGenerating;
     };
+}
+
+/**
+ * 外层取消使宿主 Generate 提前退出、不经过私有的 unblockGeneration 时，复位宿主发送锁。
+ * activateSendButtons 是唯一公开入口：is_send_press=false、隐藏停止键、显示 swipe 键；
+ * stopGeneration 不复位 is_send_press，不能替代。
+ */
+export function releaseHostSendLock_ACU(): boolean {
+    const activate = SillyTavern_API_ACU?.activateSendButtons;
+    if (typeof activate !== 'function') {
+        logDebug_ACU('[宿主发送] activateSendButtons 不可用，无法复位宿主发送锁。');
+        return false;
+    }
+    activate();
+    return true;
 }
 
 /** 跨 iframe 查询宿主原生输入框，不依赖脚本侧 jQuery 的状态。 */

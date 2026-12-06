@@ -1,0 +1,375 @@
+/**
+ * tests/service/settings/settings-server-sync.test.ts
+ * 首次写入前服务器设置核对、冲突检测与加载就绪态 单元测试
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const {
+  mockTopLevelWindow,
+  mockGetHostRequestHeaders,
+  mockGetTavernNamespace,
+  mockGetLoadedWrittenAt,
+  mockPersistTavernSettings,
+} = vi.hoisted(() => ({
+  mockTopLevelWindow: {} as Record<string, any>,
+  mockGetHostRequestHeaders: vi.fn((): Record<string, string> => ({ 'X-CSRF-Token': 'csrf-123' })),
+  mockGetTavernNamespace: vi.fn((): Record<string, unknown> | null => null),
+  mockGetLoadedWrittenAt: vi.fn((): number | null => null),
+  mockPersistTavernSettings: vi.fn(),
+}));
+
+vi.mock('../../../src/shared/env', () => ({
+  topLevelWindow_ACU: mockTopLevelWindow,
+}));
+
+vi.mock('../../../src/data/gateways/ai-gateway', () => ({
+  getHostRequestHeaders_ACU: mockGetHostRequestHeaders,
+}));
+
+vi.mock('../../../src/data/storage/tavern-storage', () => ({
+  TAVERN_SETTINGS_NAMESPACE_ACU: 'ACU__userscript_settings_v1',
+  TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU: '__acuSettingsWrittenAt',
+  getTavernSettingsNamespace_ACU: mockGetTavernNamespace,
+  getLoadedTavernSettingsWrittenAt_ACU: mockGetLoadedWrittenAt,
+  persistTavernSettings_ACU: mockPersistTavernSettings,
+  readSettingsWrittenAt_ACU: (entries: any) => {
+    const raw = entries && typeof entries === 'object' ? entries.__acuSettingsWrittenAt : undefined;
+    const val = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  },
+}));
+
+vi.mock('../../../src/shared/utils', () => ({
+  logDebug_ACU: vi.fn(),
+  logWarn_ACU: vi.fn(),
+  logError_ACU: vi.fn(),
+}));
+
+import {
+  STORAGE_KEY_GLOBAL_META_ACU,
+  STORAGE_KEY_ALL_SETTINGS_ACU,
+  getProfileSettingsKey_ACU,
+  getProfileTemplateKey_ACU,
+} from '../../../src/shared/data-constants';
+import {
+  __resetNoticeHubForTests_ACU,
+  getNoticeHubSnapshot_ACU,
+} from '../../../src/shared/notice-hub';
+import {
+  _resetSettingsLoadReadinessForTests_ACU,
+  getSettingsLoadReadinessSnapshot_ACU,
+  isSettingsDeferredLoadPending_ACU,
+  subscribeSettingsLoadReadiness_ACU,
+} from '../../../src/shared/settings-load-readiness';
+import {
+  SERVER_CONFLICT_NOTICE_TEXT_ACU,
+  _setServerSettingsFetcherForTests_ACU,
+  evaluateFirstWriteServerGate_ACU,
+  fetchServerAcuSettingsNamespace_ACU,
+  hydrateLocalTavernNamespaceFromServer_ACU,
+  inspectServerNamespaceConflict_ACU,
+  recordSettingsLoadBaseline_ACU,
+  resetServerWriteVerificationState_ACU,
+  verifyServerSettingsBeforeFirstWrite_ACU,
+} from '../../../src/service/settings/settings-server-sync';
+
+function makeJsonResponse(body: unknown, ok = true, status = 200): Response {
+  return {
+    ok,
+    status,
+    json: vi.fn().mockResolvedValue(body),
+  } as unknown as Response;
+}
+
+function makeMockStore(entries: Record<string, string> = {}, options: { withKeys?: boolean } = {}) {
+  const map = new Map<string, string>(Object.entries(entries));
+  const store: any = {
+    _isTavern: true,
+    getItem: vi.fn((key: string) => (map.has(key) ? map.get(key)! : null)),
+  };
+  if (options.withKeys !== false) {
+    store.keys = vi.fn(() => [...map.keys()]);
+  }
+  return store;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  Object.keys(mockTopLevelWindow).forEach((k) => delete mockTopLevelWindow[k]);
+  mockGetHostRequestHeaders.mockReset().mockReturnValue({ 'X-CSRF-Token': 'csrf-123' });
+  mockGetTavernNamespace.mockReset().mockReturnValue(null);
+  mockGetLoadedWrittenAt.mockReset().mockReturnValue(null);
+  mockPersistTavernSettings.mockReset();
+  _setServerSettingsFetcherForTests_ACU(null);
+  resetServerWriteVerificationState_ACU();
+  _resetSettingsLoadReadinessForTests_ACU();
+});
+
+afterEach(() => {
+  _setServerSettingsFetcherForTests_ACU(null);
+  resetServerWriteVerificationState_ACU();
+  _resetSettingsLoadReadinessForTests_ACU();
+});
+
+describe('fetchServerAcuSettingsNamespace_ACU', () => {
+  it('使用 POST /api/settings/get、no-cache 与宿主请求头提取插件命名空间', async () => {
+    const ns = {
+      [STORAGE_KEY_GLOBAL_META_ACU]: '{"activeIsolationCode":""}',
+      __acuSettingsWrittenAt: 1700000001234,
+    };
+    const fetchSpy = vi.fn().mockResolvedValue(makeJsonResponse({
+      settings: JSON.stringify({
+        extension_settings: {
+          __userscripts: {
+            ACU__userscript_settings_v1: ns,
+          },
+        },
+      }),
+    }));
+    mockTopLevelWindow.fetch = fetchSpy;
+
+    const result = await fetchServerAcuSettingsNamespace_ACU();
+
+    expect(fetchSpy).toHaveBeenCalledWith('/api/settings/get', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': 'csrf-123', 'Content-Type': 'application/json' },
+      body: '{}',
+      cache: 'no-cache',
+    });
+    expect(result).toEqual({ status: 'present', namespace: ns });
+  });
+
+  it('服务器返回 file not find 或无插件命名空间时判定为空', async () => {
+    mockTopLevelWindow.fetch = vi.fn().mockResolvedValue(makeJsonResponse({ result: 'file not find' }));
+    await expect(fetchServerAcuSettingsNamespace_ACU()).resolves.toEqual({ status: 'empty', namespace: null });
+
+    mockTopLevelWindow.fetch = vi.fn().mockResolvedValue(makeJsonResponse({
+      settings: JSON.stringify({ extension_settings: {} }),
+    }));
+    await expect(fetchServerAcuSettingsNamespace_ACU()).resolves.toEqual({ status: 'empty', namespace: null });
+  });
+
+  it.each([
+    ['HTTP 500', () => Promise.resolve(makeJsonResponse({}, false, 500))],
+    ['网络异常', () => Promise.reject(new Error('Failed to fetch'))],
+    ['外层 JSON 损坏', () => Promise.resolve({ ok: true, status: 200, json: () => Promise.reject(new SyntaxError('bad')) })],
+    ['settings JSON 损坏', () => Promise.resolve(makeJsonResponse({ settings: '{corrupt' }))],
+    ['命名空间非对象', () => Promise.resolve(makeJsonResponse({
+      settings: JSON.stringify({ extension_settings: { __userscripts: { ACU__userscript_settings_v1: 'corrupt' } } }),
+    }))],
+  ])('服务器核对异常（%s）严格抛错 fail-closed', async (_label, fetchImpl) => {
+    mockTopLevelWindow.fetch = vi.fn(fetchImpl as any);
+    await expect(fetchServerAcuSettingsNamespace_ACU()).rejects.toThrow();
+  });
+});
+
+describe('inspectServerNamespaceConflict_ACU', () => {
+  it('globalMeta 缺失时，服务器存在已初始化插件键判为冲突；仅存在 __acuSettingsWrittenAt 不算已初始化证据', () => {
+    const baseline = recordSettingsLoadBaseline_ACU({
+      store: makeMockStore(),
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: true,
+      profileTemplateMissing: true,
+    });
+
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: { [STORAGE_KEY_GLOBAL_META_ACU]: '' },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_has_settings' });
+
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: { [getProfileSettingsKey_ACU('')]: '{}' },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_has_settings' });
+
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: { [STORAGE_KEY_ALL_SETTINGS_ACU]: '{}' },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_has_settings' });
+
+    // 规格第 2 条：仅存在 __acuSettingsWrittenAt 不构成已有配置证据
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: { __acuSettingsWrittenAt: 10 },
+    }, baseline)).toEqual({ conflict: false });
+  });
+
+  it('globalMeta 已存在且与服务器一致、当前新配置档在服务器也确实缺失时，不误报冲突', () => {
+    const metaRaw = JSON.stringify({ activeIsolationCode: 'fresh-profile' });
+    const store = makeMockStore({ [STORAGE_KEY_GLOBAL_META_ACU]: metaRaw });
+    const baseline = recordSettingsLoadBaseline_ACU({
+      store,
+      backend: 'tavern',
+      activeCode: 'fresh-profile',
+      globalMetaMissing: false,
+      profileSettingsMissing: true,
+      profileTemplateMissing: true,
+    });
+
+    const result = inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: { [STORAGE_KEY_GLOBAL_META_ACU]: metaRaw },
+    }, baseline);
+
+    expect(result).toEqual({ conflict: false });
+  });
+
+  it('服务器写入标记或正文新于加载基线时判定为 server_newer_settings 冲突', () => {
+    const metaRaw = JSON.stringify({ activeIsolationCode: '' });
+    const settingsKey = getProfileSettingsKey_ACU('');
+    const templateKey = getProfileTemplateKey_ACU('');
+    const store = makeMockStore({
+      [STORAGE_KEY_GLOBAL_META_ACU]: metaRaw,
+      [settingsKey]: '{"autoUpdateEnabled":true}',
+      [templateKey]: '{"mate":{"type":"chatSheets"},"sheet_0":{}}',
+    });
+    mockGetLoadedWrittenAt.mockReturnValue(100);
+    const baseline = recordSettingsLoadBaseline_ACU({
+      store,
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: false,
+      profileSettingsMissing: false,
+      profileTemplateMissing: false,
+    });
+
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [STORAGE_KEY_GLOBAL_META_ACU]: metaRaw,
+        [settingsKey]: '{"autoUpdateEnabled":true}',
+        [templateKey]: '{"mate":{"type":"chatSheets"},"sheet_0":{}}',
+        __acuSettingsWrittenAt: 200,
+      },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_newer_settings' });
+
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [STORAGE_KEY_GLOBAL_META_ACU]: metaRaw,
+        [settingsKey]: '{"autoUpdateEnabled":false}',
+        [templateKey]: '{"mate":{"type":"chatSheets"},"sheet_0":{}}',
+        __acuSettingsWrittenAt: 100,
+      },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_newer_settings' });
+  });
+});
+
+describe('verifyServerSettingsBeforeFirstWrite_ACU 与就绪状态机', () => {
+  it('并发核对共享同一次请求，核对进行中 isSettingsDeferredLoadPending_ACU 为 true，结束后恢复', async () => {
+    recordSettingsLoadBaseline_ACU({
+      store: makeMockStore(),
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: true,
+      profileTemplateMissing: true,
+    });
+
+    let resolveFetch!: (value: { status: 'empty'; namespace: null }) => void;
+    const fetcher = vi.fn(() => new Promise<{ status: 'empty'; namespace: null }>((resolve) => {
+      resolveFetch = resolve;
+    }));
+    _setServerSettingsFetcherForTests_ACU(fetcher);
+
+    const states: string[] = [];
+    const unsubscribe = subscribeSettingsLoadReadiness_ACU((snap) => {
+      states.push(snap.serverCheckState);
+    });
+    const onSettled = vi.fn();
+
+    try {
+      const p1 = verifyServerSettingsBeforeFirstWrite_ACU({ onSettled });
+      const p2 = verifyServerSettingsBeforeFirstWrite_ACU({ onSettled });
+
+      expect(p1).toBe(p2);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(isSettingsDeferredLoadPending_ACU()).toBe(true);
+
+      resolveFetch({ status: 'empty', namespace: null });
+      const res = await p1;
+
+      expect(res).toEqual({ status: 'verified', serverEmpty: true });
+      expect(isSettingsDeferredLoadPending_ACU()).toBe(false);
+      expect(onSettled).toHaveBeenCalledTimes(1);
+      expect(states).toEqual(['checking', 'verified']);
+      expect(evaluateFirstWriteServerGate_ACU({ _isTavern: true })).toEqual({ allow: true });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('在核对在飞期间发生新一次加载（loadEpoch 变更）时，丢弃陈旧核对结果', async () => {
+    recordSettingsLoadBaseline_ACU({
+      store: makeMockStore(),
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: true,
+      profileTemplateMissing: true,
+    });
+
+    let resolveFetch!: (value: { status: 'empty'; namespace: null }) => void;
+    _setServerSettingsFetcherForTests_ACU(() => new Promise((resolve) => { resolveFetch = resolve; }));
+
+    const pending = verifyServerSettingsBeforeFirstWrite_ACU();
+
+    // 核对尚未返回时，发生新一次加载
+    recordSettingsLoadBaseline_ACU({
+      store: makeMockStore(),
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: true,
+      profileTemplateMissing: true,
+    });
+
+    resolveFetch({ status: 'empty', namespace: null });
+    await expect(pending).resolves.toEqual({ status: 'stale' });
+    // 新代次仍要求重新核对，不会被旧代次误放行
+    expect(getSettingsLoadReadinessSnapshot_ACU().serverCheckState).toBe('required');
+    expect(evaluateFirstWriteServerGate_ACU({ _isTavern: true, getItem: () => null })).toMatchObject({
+      allow: false,
+      code: 'settings_loading',
+    });
+  });
+
+  it('冲突时只读回填本地命名空间不调用 persistTavernSettings_ACU，并发出可见冲突提示；命名空间不可用时不触发误重载并保持冲突拦截', async () => {
+    __resetNoticeHubForTests_ACU();
+    recordSettingsLoadBaseline_ACU({
+      store: makeMockStore(),
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: true,
+      profileTemplateMissing: true,
+    });
+    const serverNs = { [STORAGE_KEY_GLOBAL_META_ACU]: '{"activeIsolationCode":"device-a"}' };
+    _setServerSettingsFetcherForTests_ACU(vi.fn().mockResolvedValue({ status: 'present', namespace: serverNs }));
+
+    // 1) 本地命名空间不可用 -> hydrated=false，不误调 onConflictReload，保持 conflict 阻断并发出可见提示
+    const onConflictReload = vi.fn();
+    mockGetTavernNamespace.mockReturnValue(null);
+    const blocked = await verifyServerSettingsBeforeFirstWrite_ACU({ onConflictReload });
+    expect(blocked).toMatchObject({ status: 'conflict', hydrated: false, reloaded: false });
+    expect(onConflictReload).not.toHaveBeenCalled();
+    expect(getNoticeHubSnapshot_ACU().notices).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'warning', text: SERVER_CONFLICT_NOTICE_TEXT_ACU }),
+      ]),
+    );
+    expect(evaluateFirstWriteServerGate_ACU({ _isTavern: true, getItem: () => null })).toMatchObject({
+      allow: false,
+      code: 'server_conflict',
+    });
+
+    // 2) 本地命名空间可用 -> 只读回填且不触发 persistTavernSettings_ACU
+    const localNs: Record<string, unknown> = {};
+    mockGetTavernNamespace.mockReturnValue(localNs);
+    expect(hydrateLocalTavernNamespaceFromServer_ACU(serverNs)).toBe(true);
+    expect(localNs[STORAGE_KEY_GLOBAL_META_ACU]).toBe(serverNs[STORAGE_KEY_GLOBAL_META_ACU]);
+    expect(mockPersistTavernSettings).not.toHaveBeenCalled();
+  });
+});

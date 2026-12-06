@@ -39,7 +39,7 @@ vi.mock('../../../src/service/table/manual-catch-up-provisional-bridge', () => (
   ensureNoActiveProvisionalBridgeForCurrentScope_ACU: vi.fn(async () => ({ ok: true, action: 'none' })),
 }));
 
-import { runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../src/service/table/table-update-commit';
+import { classifyPersistRejection_ACU, runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../src/service/table/table-update-commit';
 import { captureAiMessageSnapshot_ACU } from '../../../src/data/gateways/chat-message-snapshot';
 import {
   clearRuntimeOnlyPendingSheets_ACU,
@@ -625,5 +625,49 @@ describe('填表请求提交边界', () => {
     expect(result).toMatchObject({ success: false, diagnosticCode: 'table_fill_target_stale', errorCategory: 'precondition' });
     expect(apply).not.toHaveBeenCalled();
     expect(mocks.persist).not.toHaveBeenCalled();
+  });
+
+  it('classifyPersistRejection_ACU 将结构性 repair/缺锚点/聊天切换/目标楼层变更归类为 precondition', () => {
+    expect(classifyPersistRejection_ACU('V2 写入前检测到结构性 replay repair，不能自动收敛或继续写入。')).toBe('precondition');
+    expect(classifyPersistRejection_ACU('V2 storage contains frames but no full checkpoint anchor; refusing to create')).toBe('precondition');
+    expect(classifyPersistRejection_ACU('目标聊天已切换，已拒绝旧的表格保存。')).toBe('precondition');
+    expect(classifyPersistRejection_ACU('target AI message changed before persist; abort stale table write.')).toBe('precondition');
+    expect(classifyPersistRejection_ACU('V2 写入被拒绝：本次增量与聊天历史回放状态不一致（写入时基底与回放基底不一致）')).toBe('model');
+    expect(classifyPersistRejection_ACU('host disk full')).toBe('infrastructure');
+  });
+
+  it('旧存储迁移后 reloadStorageProvider 降级时中止提交并透传原因', async () => {
+    mocks.migration.mockResolvedValueOnce({ success: true, migrated: true });
+    mocks.reload.mockResolvedValueOnce({ ok: false, degraded: true, failureCode: 'sqlite_hydrate_failed', error: 'schema mismatch' });
+    const apply = vi.fn();
+
+    const result = await runTableUpdateCommit_ACU(options('migration_reload_degraded'), apply);
+
+    expect(result).toMatchObject({
+      success: false,
+      errorCategory: 'infrastructure',
+      error: expect.stringContaining('schema mismatch'),
+    });
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('持久化失败回滚后 reloadStorageProvider 降级时保留 reloadResult.error', async () => {
+    const validData: any = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { uid: 'sheet_0', name: '测试表', content: [['row_id', '名称'], ['1', '值']] },
+    };
+    mocks.migration.mockResolvedValueOnce({ success: true, migrated: false });
+    mocks.transaction.mockImplementationOnce(async (_opts, task) => task({ runCommit: async (commit: any) => commit() }, null));
+    mocks.persist.mockResolvedValueOnce({ saved: false, error: 'host save failed' });
+    mocks.reload.mockResolvedValueOnce({ ok: false, degraded: true, failureCode: 'sqlite_fallback', error: 'reload degraded reason' });
+
+    const result = await runTableUpdateCommit_ACU(options('rollback_reload_degraded'), async () => ({
+      success: true,
+      tableData: validData,
+    }));
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('host save failed');
+    expect(result.error).toContain('reload degraded reason');
   });
 });

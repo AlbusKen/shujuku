@@ -334,7 +334,8 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
                   '• 模板中有的表格会被覆盖（只保留表头，数据清空）\n' +
                   '• 模板中没有的表格会被忽略（本地数据保持不变）\n' +
                   '• 此操作仅影响最新的一条AI消息\n' +
-                  '• 删除最新层的聊天数据后即可恢复正常\n\n' +
+                  '• 若该楼已有多个 Swipe 候选，覆盖后该楼的 Swipe 表格归档将过期，之后在该楼切换 Swipe 时表格不会跟着切换；' +
+                  '目前只能删除该 AI 楼后重新生成来恢复\n\n' +
                   '确定要继续吗？')) {
           return;
       }

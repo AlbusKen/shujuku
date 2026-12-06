@@ -13,6 +13,9 @@ const {
   mockSaveSettings,
   mockSetEntries,
   mockSettings,
+  mockLogDebug,
+  mockLogWarn,
+  mockLogError,
 } = vi.hoisted(() => ({
   mockEntriesByBook: new Map<string, any[]>(),
   mockCreated: vi.fn(),
@@ -34,6 +37,9 @@ const {
     mockEntriesByBook.set(bookName, (mockEntriesByBook.get(bookName) || []).map(entry => patchByUid.has(String(entry.uid)) ? { ...entry, ...patchByUid.get(String(entry.uid)) } : entry));
   }),
   mockSettings: { plotSettings: {} as any },
+  mockLogDebug: vi.fn(),
+  mockLogWarn: vi.fn(),
+  mockLogError: vi.fn(),
 }));
 
 vi.mock('../../../src/data/gateways/worldbook-gateway', () => ({
@@ -64,8 +70,18 @@ import { createLorebookReadContext_ACU } from '../../../src/service/worldbook/re
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: mockSettings }));
 vi.mock('../../../src/service/settings/settings-service', () => ({ saveSettings_ACU: mockSaveSettings }));
+vi.mock('../../../src/shared/utils', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/shared/utils')>();
+  return {
+    ...actual,
+    logDebug_ACU: mockLogDebug,
+    logWarn_ACU: mockLogWarn,
+    logError_ACU: mockLogError,
+  };
+});
 
 import { getCharLorebooks_ACU, getCurrentCharacterWorldbookBinding_ACU } from '../../../src/data/gateways/worldbook-gateway';
+import { WorldbookReadError_ACU } from '../../../src/shared/host-compat/fresh-worldbook-reader';
 import { buildAgentWorldbookSelectionSignature_ACU } from '../../../src/service/agent/agent-worldbook-snapshot-restore';
 import {
   AGENT_WORLDBOOK_CONFIG_COMMENT_ACU,
@@ -199,6 +215,93 @@ describe('agent worldbook config/state meta', () => {
 
     expect(isAgentWorldbookRuntimeEnabled_ACU()).toBe(false);
     expect(mockSetEntries).not.toHaveBeenCalled();
+    expect(mockGetEntries).toHaveBeenCalledTimes(1);
+    expect(mockLogError).toHaveBeenCalledTimes(1);
+    expect(mockLogWarn).not.toHaveBeenCalled();
+  });
+
+  it('预加载遇到瞬态 scope_changed 时自动重试并恢复启用，不打报错日志', async () => {
+    mockEntriesByBook.set('主世界书', [configEntry(activeScopeState({}))]);
+    mockGetEntries
+      .mockRejectedValueOnce(new WorldbookReadError_ACU('scope_changed', 'scope'))
+      .mockImplementationOnce(async (bookName: string) => mockEntriesByBook.get(bookName) || []);
+
+    await loadAgentWorldbookRuntimeControl_ACU(getAgentWorldbookRuntimeRevision_ACU(), {
+      scopeRetryDelaysMs: [0, 0],
+    });
+
+    expect(isAgentWorldbookRuntimeEnabled_ACU()).toBe(true);
+    expect(getLoadedAgentWorldbookControl_ACU()?.mode).toBe('agent');
+    expect(mockGetEntries).toHaveBeenCalledTimes(2);
+    expect(mockLogError).not.toHaveBeenCalled();
+    expect(mockLogWarn).not.toHaveBeenCalled();
+  });
+
+  it('预加载因 scope_changed 退避期间切换会话时静默中止，不再重试也不报错', async () => {
+    vi.useFakeTimers();
+    try {
+      const revision = getAgentWorldbookRuntimeRevision_ACU();
+      mockGetEntries.mockRejectedValueOnce(new WorldbookReadError_ACU('scope_changed', 'scope'));
+
+      const loading = loadAgentWorldbookRuntimeControl_ACU(revision, { scopeRetryDelaysMs: [150, 350] });
+      await vi.waitFor(() => expect(mockGetEntries).toHaveBeenCalledTimes(1));
+
+      resetAgentWorldbookRuntime_ACU();
+      await vi.advanceTimersByTimeAsync(150);
+      await loading;
+
+      expect(mockGetEntries).toHaveBeenCalledTimes(1);
+      expect(isAgentWorldbookRuntimeEnabled_ACU()).toBe(false);
+      expect(mockLogError).not.toHaveBeenCalled();
+      expect(mockLogWarn).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('预加载持续 scope_changed 耗尽重试后保持关闭并降级为 warn，不打红色 error', async () => {
+    mockGetEntries.mockRejectedValue(new WorldbookReadError_ACU('scope_changed', 'scope'));
+
+    await expect(
+      loadAgentWorldbookRuntimeControl_ACU(getAgentWorldbookRuntimeRevision_ACU(), {
+        scopeRetryDelaysMs: [0, 0],
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(mockGetEntries).toHaveBeenCalledTimes(3);
+    expect(isAgentWorldbookRuntimeEnabled_ACU()).toBe(false);
+    expect(mockLogError).not.toHaveBeenCalled();
+    expect(mockLogWarn).toHaveBeenCalledTimes(1);
+    expect(mockLogWarn.mock.calls[0]?.[1]).toMatchObject({
+      phase: 'load_control',
+      attempts: 3,
+      error: { category: 'scope_changed', operation: 'scope' },
+    });
+  });
+
+  it('预加载因 scope_changed 退避期间不阻塞用户保存配置，且保存后静默放弃旧重试', async () => {
+    vi.useFakeTimers();
+    try {
+      mockEntriesByBook.set('主世界书', [configEntry(activeScopeState({}))]);
+      const revision = getAgentWorldbookRuntimeRevision_ACU();
+      mockGetEntries.mockRejectedValueOnce(new WorldbookReadError_ACU('scope_changed', 'scope'));
+
+      const loading = loadAgentWorldbookRuntimeControl_ACU(revision, { scopeRetryDelaysMs: [150] });
+      await vi.waitFor(() => expect(mockGetEntries).toHaveBeenCalledTimes(1));
+
+      const saved = await writeAgentWorldbookControlToWorldbook_ACU({ mode: 'disabled' });
+      expect(saved.updated).toBe(true);
+      expect(getLoadedAgentWorldbookControl_ACU()?.mode).toBe('disabled');
+
+      await vi.advanceTimersByTimeAsync(150);
+      await loading;
+
+      expect(getLoadedAgentWorldbookControl_ACU()?.mode).toBe('disabled');
+      expect(mockLogError).not.toHaveBeenCalled();
+      expect(mockLogWarn).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('持久配置关闭时可用性检查不读取候选目录', async () => {

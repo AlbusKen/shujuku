@@ -1,4 +1,10 @@
 import { invokeZeroLayerHostGeneration_ACU, requireZeroLayerHostGeneration_ACU } from '../../data/gateways/zero-layer-generation-gateway';
+import {
+  assertResolvedPresetDirectTransport_ACU,
+  callAIWithResolvedPreset_ACU,
+  getApiConfigByPreset_ACU,
+  requireResolvedApiPreset_ACU,
+} from '../ai/api-call';
 import type { ContinuationLogicalRef_ACU, TurnAttemptIdentity_ACU } from '../continuation/model';
 import { installZeroLayerRequestForwarder_ACU } from './host-request-forwarder';
 import { ZeroLayerError_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerEnvelope_ACU } from './model';
@@ -11,6 +17,38 @@ import type { ZeroLayerBranchCommand_ACU } from './branch-command';
 import { captureZeroLayerCarrier_ACU, assertZeroLayerCarrier_ACU, type ZeroLayerCarrierContext_ACU } from './carrier-context';
 import type { ZeroLayerExitSelection_ACU } from './exit-model';
 import { assertZeroLayerFeatureEnabled_ACU } from './feature-policy';
+
+export interface ZeroLayerConcurrentSubmitOptions_ACU {
+  readonly markerId?: string;
+  readonly previewOnly?: boolean;
+  readonly skipTableBackfill?: boolean;
+  readonly signal?: AbortSignal;
+  readonly onPreview?: (text: string) => void;
+}
+
+export interface ZeroLayerConcurrentTaskSnapshot_ACU {
+  readonly markerId: string;
+  readonly status: 'capturing' | 'generating' | 'committing' | 'ready' | 'committed' | 'failed';
+  readonly sessionId: string | null;
+  readonly branchId: string | null;
+  readonly startedAt: number;
+  readonly updatedAt: number;
+  readonly previewLength: number;
+  readonly turnId: string | null;
+  readonly error: string | null;
+}
+
+export interface ZeroLayerConcurrentResult_ACU {
+  readonly ok: true;
+  readonly markerId: string;
+  readonly sessionId: string;
+  readonly branchId: string;
+  readonly body: string;
+  readonly committed: boolean;
+  readonly turnId: string | null;
+  readonly attemptId: string | null;
+  readonly revision: number | null;
+}
 
 /** 页面拥有的装配；初始化只注册拦截器，不创建或启用聊天存档。 */
 export class ZeroLayerRuntime_ACU {
@@ -57,6 +95,19 @@ export class ZeroLayerRuntime_ACU {
   private uninstall: (() => void) | null = null;
   private submitting = false;
   private operationSettled: Promise<void> | null = null;
+  private exclusiveQueueTail: Promise<void> = Promise.resolve();
+  private readonly concurrentTasks = new Map<string, {
+    markerId: string;
+    status: ZeroLayerConcurrentTaskSnapshot_ACU['status'];
+    sessionId: string | null;
+    branchId: string | null;
+    startedAt: number;
+    updatedAt: number;
+    previewLength: number;
+    turnId: string | null;
+    error: string | null;
+    controller: AbortController;
+  }>();
   private closing = false;
   private readonly closeBlocks = new Map<string, { context: ZeroLayerCarrierContext_ACU; release: () => void }>();
   private readonly continuationStops = new Set<() => Promise<void>>();
@@ -121,6 +172,252 @@ export class ZeroLayerRuntime_ACU {
     // 正文已发布并释放主互斥锁后，唤醒独立后台锚点填表队列（不阻塞下一层正文生成）
     this.scheduleTableBackfill();
     return published;
+  }
+
+  /**
+   * 并发打标生成与自动回写：
+   * 1. 短锁捕获宿主已装配提示词（<150ms），不落盘 pending 回合；
+   * 2. 完全释放零层锁后并发直连大模型（多条事件/剧情可真正并行生成）；
+   * 3. 返回后凭 markerId 进入 <20ms 串行写口原子落盘并发布，异步队列随后补齐填表。
+   */
+  async submitConcurrent(
+    input: string,
+    options: ZeroLayerConcurrentSubmitOptions_ACU = {},
+  ): Promise<ZeroLayerConcurrentResult_ACU> {
+    if (!this.uninstall) throw new ZeroLayerError_ACU('mode-disabled', '零层请求拦截器尚未安装。');
+    if (!this.settlement) throw new ZeroLayerError_ACU('effects-pending', '零层结算链尚未接通，禁止发送正文请求。');
+    if (typeof input !== 'string' || !input.trim()) {
+      throw new ZeroLayerError_ACU('corrupt-data', '零层输入不能为空。');
+    }
+    requireZeroLayerHostGeneration_ACU();
+
+    const markerId = String(options.markerId || '').trim() || `zl_mark_${crypto.randomUUID()}`;
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (options.signal?.aborted) controller.abort();
+
+    const now = Date.now();
+    const task = {
+      markerId,
+      status: 'capturing' as ZeroLayerConcurrentTaskSnapshot_ACU['status'],
+      sessionId: null as string | null,
+      branchId: null as string | null,
+      startedAt: now,
+      updatedAt: now,
+      previewLength: 0,
+      turnId: null as string | null,
+      error: null as string | null,
+      controller,
+    };
+    this.concurrentTasks.set(markerId, task);
+    this.pruneConcurrentTasks();
+
+    try {
+      // Stage 1 (<150ms): 排队捕获酒馆已装配好的 messages + parameters 后立刻放锁
+      const captureBundle = await this.runExclusiveQueued(async () => {
+        if (controller.signal.aborted) throw new ZeroLayerError_ACU('scope-changed', '并发生成已在捕获前中止。');
+        const inv = await this.session.beginConcurrentCapture(input);
+        task.sessionId = inv.sessionId;
+        task.branchId = inv.branchId;
+        task.updatedAt = Date.now();
+        let hostError: unknown;
+        try {
+          await invokeZeroLayerHostGeneration_ACU(inv.quietPrompt, inv.signal, inv.worldInfoScanText);
+        } catch (error) {
+          hostError = error;
+        }
+        const captured = this.session.finishConcurrentCapture(hostError);
+        const resolved = getApiConfigByPreset_ACU(captured.presetName);
+        requireResolvedApiPreset_ACU(captured.presetName, resolved);
+        const frozenPreset = { ...resolved, apiConfig: structuredClone(resolved.apiConfig) };
+        assertResolvedPresetDirectTransport_ACU(frozenPreset);
+        return {
+          captured,
+          preset: frozenPreset,
+          sessionId: inv.sessionId,
+          branchId: inv.branchId,
+        };
+      });
+
+      // Stage 2 (完全无锁，支持真正多任务并发请求大模型！)
+      task.status = 'generating';
+      task.updatedAt = Date.now();
+      const body = await callAIWithResolvedPreset_ACU(
+        captureBundle.captured.messages,
+        captureBundle.preset,
+        controller.signal,
+        undefined,
+        {
+          generationParameters: captureBundle.captured.parameters,
+          streaming: captureBundle.captured.streaming,
+          requireDirectTransport: true,
+          onTextPreview: text => {
+            task.previewLength = text.length;
+            task.updatedAt = Date.now();
+            try { options.onPreview?.(text); } catch { /* ignore */ }
+          },
+        },
+      );
+      if (controller.signal.aborted) {
+        throw new ZeroLayerError_ACU('scope-changed', '并发生成已中止。');
+      }
+      if (typeof body !== 'string' || !body.trim()) {
+        throw new ZeroLayerError_ACU('invalid-transition', '并发生成未返回有效正文。');
+      }
+
+      if (options.previewOnly) {
+        task.status = 'ready';
+        task.updatedAt = Date.now();
+        return {
+          ok: true,
+          markerId,
+          sessionId: captureBundle.sessionId,
+          branchId: captureBundle.branchId,
+          body,
+          committed: false,
+          turnId: null,
+          attemptId: null,
+          revision: null,
+        };
+      }
+
+      // Stage 3 (<20ms): 排队原子回写到当前最新分支 headTurnId
+      task.status = 'committing';
+      task.updatedAt = Date.now();
+      const committed = await this.commitPreparedTurn(input, body, {
+        markerId,
+        expectedSessionId: captureBundle.sessionId,
+        expectedBranchId: captureBundle.branchId,
+        skipTableBackfill: options.skipTableBackfill,
+        signal: controller.signal,
+      });
+      task.status = 'committed';
+      task.turnId = committed.turnId;
+      task.updatedAt = Date.now();
+      return {
+        ok: true,
+        markerId,
+        sessionId: committed.sessionId,
+        branchId: committed.branchId,
+        body,
+        committed: true,
+        turnId: committed.turnId,
+        attemptId: committed.attemptId,
+        revision: committed.revision,
+      };
+    } catch (error) {
+      task.status = 'failed';
+      task.error = error instanceof Error ? error.message : String(error);
+      task.updatedAt = Date.now();
+      throw error;
+    } finally {
+      options.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  /** 将已在本地并发生成好的 { input, body } 按最新 headTurnId 原子写入零层历史并发布。 */
+  async commitPreparedTurn(
+    input: string,
+    body: string,
+    options: {
+      markerId?: string;
+      expectedSessionId?: string;
+      expectedBranchId?: string;
+      skipTableBackfill?: boolean;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{
+    ok: true;
+    markerId: string;
+    turnId: string;
+    attemptId: string;
+    sessionId: string;
+    branchId: string;
+    revision: number;
+  }> {
+    if (!this.settlement) throw new ZeroLayerError_ACU('effects-pending', '零层结算链尚未接通，禁止写入回合。');
+    const markerId = String(options.markerId || '').trim() || `zl_commit_${crypto.randomUUID()}`;
+    const committed = await this.runExclusiveQueued(async () => {
+      const prevCarryForward = this.carryForwardNextSettlement;
+      if (options.skipTableBackfill) this.carryForwardNextSettlement = true;
+      try {
+        return await this.session.commitPreparedTurn(input, body, {
+          requiredEffects: ['table'],
+          expectedSessionId: options.expectedSessionId,
+          expectedBranchId: options.expectedBranchId,
+          signal: options.signal,
+        });
+      } finally {
+        this.carryForwardNextSettlement = prevCarryForward;
+      }
+    });
+    if (!options.skipTableBackfill) this.scheduleTableBackfill();
+    return {
+      ok: true,
+      markerId,
+      turnId: committed.turnId,
+      attemptId: committed.attemptId,
+      sessionId: committed.envelope.sessionId,
+      branchId: committed.envelope.activeBranchId,
+      revision: committed.envelope.revision,
+    };
+  }
+
+  /** 按 FIFO 排队执行常规 submit，避免调用方并发提交直接撞上 pending-turn 报错。 */
+  async submitQueued(input: string, requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][]): Promise<ZeroLayerEnvelope_ACU> {
+    if (!this.uninstall) throw new ZeroLayerError_ACU('mode-disabled', '零层请求拦截器尚未安装。');
+    if (!this.settlement) throw new ZeroLayerError_ACU('effects-pending', '零层结算链尚未接通，禁止发送正文请求。');
+    requireZeroLayerHostGeneration_ACU();
+    const published = await this.runExclusiveQueued(async () => {
+      const prepared = await this.session.prepare(input,
+        [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([...requiredEffects, 'simulation'])]);
+      let hostError: unknown;
+      try {
+        await this.session.refreshPrepared(prepared.logicalRef);
+        await invokeZeroLayerHostGeneration_ACU(prepared.quietPrompt, prepared.signal, prepared.worldInfoScanText);
+      } catch (error) {
+        hostError = error;
+      }
+      return await this.session.finish(hostError);
+    });
+    this.scheduleTableBackfill();
+    return published;
+  }
+
+  listConcurrentTasks(): ZeroLayerConcurrentTaskSnapshot_ACU[] {
+    return [...this.concurrentTasks.values()].map(task => ({
+      markerId: task.markerId,
+      status: task.status,
+      sessionId: task.sessionId,
+      branchId: task.branchId,
+      startedAt: task.startedAt,
+      updatedAt: task.updatedAt,
+      previewLength: task.previewLength,
+      turnId: task.turnId,
+      error: task.error,
+    }));
+  }
+
+  private pruneConcurrentTasks(): void {
+    if (this.concurrentTasks.size <= 32) return;
+    for (const [id, task] of this.concurrentTasks.entries()) {
+      if (['committed', 'failed', 'ready'].includes(task.status) && this.concurrentTasks.size > 24) {
+        this.concurrentTasks.delete(id);
+      }
+    }
+  }
+
+  private runExclusiveQueued<T>(work: () => Promise<T>): Promise<T> {
+    const run = async (): Promise<T> => {
+      while (this.submitting && this.operationSettled) {
+        await this.operationSettled;
+      }
+      return this.runExclusive(work, 'normal');
+    };
+    const next = this.exclusiveQueueTail.then(run, run);
+    this.exclusiveQueueTail = next.then(() => {}, () => {});
+    return next;
   }
 
   /** 启动/唤醒后台 FIFO 锚点填表队列：独立于主正文锁运行，按 Turn N -> N+1 顺序回填精确锚点并前向同步。 */
@@ -343,9 +640,22 @@ export class ZeroLayerRuntime_ACU {
 
   invalidate(): void {
     this.abortTableBackfill();
+    for (const task of this.concurrentTasks.values()) {
+      if (['capturing', 'generating', 'committing'].includes(task.status)) {
+        task.controller.abort();
+      }
+    }
+    this.concurrentTasks.clear();
     this.session.invalidate();
   }
-  cancel(): void { this.session.cancel(); }
+  cancel(): void {
+    for (const task of this.concurrentTasks.values()) {
+      if (['capturing', 'generating', 'committing'].includes(task.status)) {
+        task.controller.abort();
+      }
+    }
+    this.session.cancel();
+  }
   dispose(): void {
     this.invalidate();
     this.uninstall?.();

@@ -38,8 +38,8 @@ import {
 import { saveSettings_ACU } from '../settings/settings-service';
 import { runExclusiveAgentWorldbookOperation_ACU } from './agent-worldbook-operation-lock';
 import { getAgentWorldbookRuntimeRevision_ACU, setLoadedAgentWorldbookControl_ACU } from './agent-worldbook-runtime-state';
-import { logError_ACU } from '../../shared/utils';
-import { summarizeLorebookRuntimeError_ACU } from '../../shared/lorebook-read-error';
+import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { classifyLorebookReadError_ACU, summarizeLorebookRuntimeError_ACU } from '../../shared/lorebook-read-error';
 
 export const AGENT_WORLDBOOK_CONFIG_COMMENT_ACU = 'TavernDB-ACU-AgentWorldbookConfig';
 
@@ -638,21 +638,66 @@ export async function readAgentWorldbookControlFromWorldbooks_ACU(readContext?: 
   };
 }
 
+const AGENT_WORLDBOOK_CONTROL_SCOPE_RETRY_DELAYS_MS_ACU = [150, 350] as const;
+
+function waitAgentWorldbookControlRetry_ACU(delayMs: number): Promise<void> {
+  if (delayMs <= 0) return Promise.resolve();
+  return new Promise(resolve => setTimeout(resolve, delayMs));
+}
+
 /** 配置加载阶段读取功能开关；失败只归属 Agent，不影响聊天或剧情初始化。 */
 export async function loadAgentWorldbookRuntimeControl_ACU(
   revision = getAgentWorldbookRuntimeRevision_ACU(),
+  options: { scopeRetryDelaysMs?: readonly number[] } = {},
 ): Promise<void> {
-  await runExclusiveAgentWorldbookOperation_ACU(async () => {
+  const retryDelays = options.scopeRetryDelaysMs ?? AGENT_WORLDBOOK_CONTROL_SCOPE_RETRY_DELAYS_MS_ACU;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    const outcome = await runExclusiveAgentWorldbookOperation_ACU(async (): Promise<
+      | { status: 'done' }
+      | { status: 'retry_scope' }
+    > => {
+      if (revision !== getAgentWorldbookRuntimeRevision_ACU()) return { status: 'done' };
+      try {
+        await readAgentWorldbookControlFromWorldbooks_ACU();
+        if (attempt > 0) {
+          logDebug_ACU('[Agent世界书] 功能配置预加载重试成功。', {
+            phase: 'load_control',
+            attempts: attempt + 1,
+          });
+        }
+        return { status: 'done' };
+      } catch (error) {
+        if (!setLoadedAgentWorldbookControl_ACU(null, revision)) return { status: 'done' };
+        const category = classifyLorebookReadError_ACU(error);
+        const summary = summarizeLorebookRuntimeError_ACU(error) || { category };
+        if (category === 'scope_changed') {
+          if (attempt < retryDelays.length) {
+            logDebug_ACU('[Agent世界书] 功能配置预加载遇到上下文变化，准备短暂重试。', {
+              phase: 'load_control',
+              attempt: attempt + 1,
+              retryDelayMs: retryDelays[attempt],
+              error: summary,
+            });
+            return { status: 'retry_scope' };
+          }
+          logWarn_ACU('[Agent世界书] 上下文切换中，功能配置预加载已中止，本次暂不运行 Agent。', {
+            phase: 'load_control',
+            attempts: attempt + 1,
+            error: summary,
+          });
+          return { status: 'done' };
+        }
+        logError_ACU('[Agent世界书] 功能配置加载失败，本次不运行 Agent。', {
+          phase: 'load_control', error: summary,
+        });
+        return { status: 'done' };
+      }
+    });
+
+    if (outcome.status === 'done') return;
+    await waitAgentWorldbookControlRetry_ACU(retryDelays[attempt]);
     if (revision !== getAgentWorldbookRuntimeRevision_ACU()) return;
-    try {
-      await readAgentWorldbookControlFromWorldbooks_ACU();
-    } catch (error) {
-      if (!setLoadedAgentWorldbookControl_ACU(null, revision)) return;
-      logError_ACU('[Agent世界书] 功能配置加载失败，本次不运行 Agent。', {
-        phase: 'load_control', error: summarizeLorebookRuntimeError_ACU(error) || { category: 'unknown' },
-      });
-    }
-  });
+  }
 }
 
 export async function writeAgentWorldbookStateToWorldbook_ACU(patch: {

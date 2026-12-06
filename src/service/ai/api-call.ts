@@ -10,6 +10,7 @@ import { isGenerateRawAvailable_ACU, generateRaw_ACU, sendConnectionManagerReque
 import { sendCustomApiRequest_ACU } from './custom-api-transport';
 import { presetContextToolArgs_ACU, presetContextToolOptions_ACU } from '../../data/gateways/context-tool-transport';
 import { withApiRequestTimeout_ACU } from './api-request-timeout';
+import { throwIfAborted_ACU } from '../../shared/abort-signal';
 import { isConnectionProfileChatCompletion_ACU, isMainApiChatCompletionAvailable_ACU, readMainApiChatCompletionRouting_ACU, sendMainApiChatCompletionRequest_ACU, sendProfileChatCompletionRequest_ACU } from '../../data/gateways/ai-gateway';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { isTauriTavernHost_ACU } from '../../shared/host-detect';
@@ -28,11 +29,13 @@ export interface CustomIncludeBodyDiagnostic_ACU {
 /** HTTP failure from the host chat-completions bridge. Keeps status available to retry owners. */
 export class AgentApiHttpError_ACU extends Error {
   readonly status: number;
+  readonly providerBody?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, providerBody?: string) {
     super(message);
     this.name = 'AgentApiHttpError_ACU';
     this.status = status;
+    if (providerBody) this.providerBody = providerBody;
   }
 }
 
@@ -62,12 +65,21 @@ export function requireResolvedApiPreset_ACU(presetName: string, config: { resol
 /** 连接层瞬时故障的错误码（Node / undici / 宿主转发会带出）。 */
 const RETRYABLE_NETWORK_CODES_ACU = /^(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENETDOWN|UND_ERR_[A-Z_]+)$/;
 /** 报错文本里的瞬时网络失败特征；浏览器 fetch 失败只给 TypeError + 这类文本。 */
-const RETRYABLE_NETWORK_TEXT_ACU = /failed to fetch|fetch failed|load failed|networkerror|network ?error|net::err_|\btimeout\b|timed out|connection reset|socket hang up|other side closed|\bterminated\b|econnrefused|econnreset|econnaborted|enotfound|eai_again|etimedout|epipe|ehostunreach|enetunreach/i;
+const RETRYABLE_NETWORK_TEXT_ACU = /failed to fetch|fetch failed|load failed|networkerror|network ?error|net::err_|\btimeout\b|timed out|connection reset|socket hang up|other side closed|\bterminated\b|\boffline\b|econnrefused|econnreset|econnaborted|enotfound|eai_again|etimedout|epipe|ehostunreach|enetunreach/i;
 
 function readErrorCode_ACU(value: unknown): string {
   if (!value || typeof value !== 'object') return '';
   const code = (value as { code?: unknown }).code;
   return typeof code === 'string' ? code.toUpperCase() : '';
+}
+
+function extractHttpStatusFromText_ACU(text: string): number | null {
+  if (!text) return null;
+  const match = text.match(/\bHTTP\s+(\d{3})\b/i)
+    || text.match(/API\s*请求失败[:：]\s*(\d{3})\b/);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed >= 100 && parsed <= 599 ? parsed : null;
 }
 
 /**
@@ -81,10 +93,13 @@ export function isRetryableAiRequestError_ACU(error: unknown): boolean {
   const status = Number(candidate.status);
   if (name === 'AbortError') return false;
   if (Number.isFinite(status)) return status === 429 || (status >= 500 && status <= 599);
+  const messageText = String(candidate.message || '');
+  const extractedStatus = extractHttpStatusFromText_ACU(messageText);
+  if (extractedStatus !== null) return extractedStatus === 429 || (extractedStatus >= 500 && extractedStatus <= 599);
   if (name === 'TimeoutError') return true;
   if (RETRYABLE_NETWORK_CODES_ACU.test(readErrorCode_ACU(error)) || RETRYABLE_NETWORK_CODES_ACU.test(readErrorCode_ACU(candidate.cause))) return true;
   const cause = candidate.cause && typeof candidate.cause === 'object' ? String((candidate.cause as { message?: unknown }).message || '') : '';
-  return RETRYABLE_NETWORK_TEXT_ACU.test(`${String(candidate.message || '')} ${cause}`);
+  return RETRYABLE_NETWORK_TEXT_ACU.test(`${messageText} ${cause}`);
 }
 
 function isRecord_ACU(value: unknown): value is Record<string, unknown> {
@@ -504,10 +519,75 @@ export function getApiConfigByPreset_ACU(presetName: string) {
 }
 
 
-/** 错误正文沿原消费路径记录；读取失败不替换既有 HTTP 异常及重试分类。 */
+const HTTP_ERROR_BODY_SUMMARY_LIMIT_ACU = 300;
+
+function sanitizeErrorBodyText_ACU(raw: string): string {
+  const cleaned = raw
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > HTTP_ERROR_BODY_SUMMARY_LIMIT_ACU
+    ? `${cleaned.slice(0, HTTP_ERROR_BODY_SUMMARY_LIMIT_ACU)}…`
+    : cleaned;
+}
+
+function extractHttpErrorBodySummary_ACU(rawText: string): string {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return '';
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') {
+      const errObj = (parsed as any).error;
+      if (errObj && typeof errObj === 'object') {
+        const meta: string[] = [];
+        const errType = errObj.type ?? errObj.status;
+        if (typeof errType === 'string' || typeof errType === 'number') meta.push(`type=${errType}`);
+        if (typeof errObj.code === 'string' || typeof errObj.code === 'number') meta.push(`code=${errObj.code}`);
+        const errMsg = typeof errObj.message === 'string' ? errObj.message.trim() : '';
+        const combined = `${meta.length ? `[${meta.join(', ')}] ` : ''}${errMsg}`.trim();
+        if (combined) return sanitizeErrorBodyText_ACU(combined);
+      } else if (typeof errObj === 'string' && errObj.trim()) {
+        return sanitizeErrorBodyText_ACU(errObj);
+      }
+      if (typeof (parsed as any).message === 'string' && (parsed as any).message.trim()) {
+        return sanitizeErrorBodyText_ACU((parsed as any).message);
+      }
+      if (typeof (parsed as any).detail === 'string' && (parsed as any).detail.trim()) {
+        return sanitizeErrorBodyText_ACU((parsed as any).detail);
+      }
+    }
+  } catch {
+    // 非 JSON 响应体，按纯文本/HTML 摘要处理
+  }
+
+  if (/<(?:!doctype|html|head|body|title)\b/i.test(trimmed)) {
+    const titleMatch = trimmed.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    if (titleMatch?.[1]?.trim()) {
+      return sanitizeErrorBodyText_ACU(`HTML: ${titleMatch[1]}`);
+    }
+    const stripped = trimmed
+      .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ')
+      .replace(/<[^>]*>/g, ' ');
+    return sanitizeErrorBodyText_ACU(stripped);
+  }
+
+  return sanitizeErrorBodyText_ACU(trimmed);
+}
+
+/** 错误正文沿原消费路径提取脱敏摘要；读取失败不替换既有 HTTP 异常及重试分类。 */
 async function throwApiHttpError_ACU(response: Response): Promise<never> {
-    try { await response.text(); } catch { /* 读取诊断由传输日志保留，仍抛原 HTTP 分类。 */ }
-    throw new AgentApiHttpError_ACU(response.status, `API 请求失败: ${response.status}`);
+    let rawText = '';
+    try {
+      rawText = await response.text();
+    } catch {
+      /* 读取诊断由传输日志保留，仍抛原 HTTP 分类。 */
+    }
+    const summary = extractHttpErrorBodySummary_ACU(rawText);
+    const message = summary
+      ? `API 请求失败: ${response.status} — ${summary}`
+      : `API 请求失败: ${response.status}`;
+    throw new AgentApiHttpError_ACU(response.status, message, summary || undefined);
 }
 
 export async function callCustomOpenAI_ACU_Direct(messages: any[]) {
@@ -967,13 +1047,11 @@ export async function callAIChatTurn_ACU(
 }
 
 /**
- * 若 signal 已 abort 则抛出 AbortError，用于宿主 gateway 调用（无法强制中断）返回后立即检查。
+ * 若 signal 已 abort 则透传原始中止原因（含 TimeoutError），用于宿主 gateway 调用（无法强制中断）返回后立即检查。
  */
 function assertNotAborted_ACU(signal?: AbortSignal | null): void {
   if (signal?.aborted) {
-    const err = new Error('请求已取消');
-    (err as any).name = 'AbortError';
-    throw err;
+    throwIfAborted_ACU(signal);
   }
 }
 

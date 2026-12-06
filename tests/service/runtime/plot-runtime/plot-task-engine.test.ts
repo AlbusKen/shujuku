@@ -170,11 +170,15 @@ vi.mock('../../../../src/shared/defaults-json.js', () => ({
   },
 }));
 
-vi.mock('../../../../src/service/ai/api-call', () => ({
-  callApi_ACU: mockCallApi,
-  callApiWithPlotPreset_ACU: mockCallApiWithPlotPreset,
-  getApiConfigByPreset_ACU: mockGetApiConfigByPreset,
-}));
+vi.mock('../../../../src/service/ai/api-call', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../src/service/ai/api-call')>();
+  return {
+    ...actual,
+    callApi_ACU: mockCallApi,
+    callApiWithPlotPreset_ACU: mockCallApiWithPlotPreset,
+    getApiConfigByPreset_ACU: mockGetApiConfigByPreset,
+  };
+});
 
 vi.mock('../../../../src/service/runtime/state-manager', () => ({
   settings_ACU: mockSettings,
@@ -2531,20 +2535,12 @@ describe('runPlotTasksRuntime_ACU', () => {
     { kind: 'success', expected: '' },
     { kind: 'empty', expected: '上一轮没有返回非空文本' },
     { kind: 'extraction', expected: '标签提取发生异常' },
-    { kind: 'api', error: { status: 401 }, expected: '鉴权或访问权限失败（HTTP 401）' },
-    { kind: 'api', error: { status: 403 }, expected: '鉴权或访问权限失败（HTTP 403）' },
-    { kind: 'api', error: { status: 408 }, expected: '请求超时（HTTP 408）' },
     { kind: 'api', error: { status: 504 }, expected: '请求超时（HTTP 504）' },
-    { kind: 'api', error: { status: 413 }, expected: '请求体超过服务允许的大小（HTTP 413）' },
     { kind: 'api', error: { status: 429 }, expected: '限流或配额受限（HTTP 429）' },
     { kind: 'api', error: { status: 503 }, expected: '服务端异常（HTTP 503）' },
-    { kind: 'api', error: { status: 400 }, expected: '拒绝了请求（HTTP 400）' },
-    { kind: 'api', error: { code: 'API_PRESET_UNRESOLVED' }, expected: '预设无法解析' },
     { kind: 'api', error: { name: 'TimeoutError' }, expected: '请求超时，未取得有效响应' },
-    { kind: 'api', error: { name: 'AbortError' }, expected: '请求被中止（停止生成、切换聊天或宿主取消）' },
-    { kind: 'api', error: { name: 'TypeError' }, expected: '网络或传输异常' },
-    { kind: 'api', error: {}, expected: '具体原因尚未确认' },
-  ])('未配置标签时按长度验收，$kind 重试原请求且诊断不进入消息：$expected', async ({ kind, error, expected }) => {
+    { kind: 'api', error: { name: 'TypeError', message: 'Failed to fetch' }, expected: '网络或传输异常' },
+  ])('未配置标签时按长度验收，可重试场景 $kind 重试原请求且诊断不进入消息：$expected', async ({ kind, error, expected }) => {
     const plotSettings = {
       tasks: [{
         id: 'no-tag-config', name: '无标签配置任务', stage: 1, order: 1, maxRetries: 2, minLength: 2,
@@ -2555,7 +2551,8 @@ describe('runPlotTasksRuntime_ACU', () => {
     mockCallApiWithPlotPreset.mockResolvedValue('正常输出');
     if (kind === 'empty') mockCallApiWithPlotPreset.mockResolvedValueOnce('  ');
     if (kind === 'api') {
-      mockCallApiWithPlotPreset.mockRejectedValueOnce(Object.assign(new Error(sensitiveText), error));
+      const errObj = Object.assign(new Error(error?.message || sensitiveText), error);
+      mockCallApiWithPlotPreset.mockRejectedValueOnce(errObj);
     }
     mockExtractPlotTagsFromResponse.mockReturnValue({
       tagNames: [],
@@ -2587,6 +2584,43 @@ describe('runPlotTasksRuntime_ACU', () => {
       if (kind === 'api') expect(JSON.stringify(mockLogWarn.mock.calls)).toContain(expected);
       expect(mockAbortableDelay).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it.each([
+    { error: { status: 401 }, expected: '鉴权或访问权限失败（HTTP 401）' },
+    { error: { status: 403 }, expected: '鉴权或访问权限失败（HTTP 403）' },
+    { error: { status: 404 }, expected: '拒绝了请求（HTTP 404）' },
+    { error: { status: 400 }, expected: '拒绝了请求（HTTP 400）' },
+    { error: { status: 413 }, expected: '请求体超过服务允许的大小（HTTP 413）' },
+    { error: { name: 'ApiPresetUnresolvedError_ACU', code: 'API_PRESET_UNRESOLVED' }, expected: '预设无法解析' },
+    { error: { name: 'AbortError' }, expected: '请求被中止（停止生成、切换聊天或宿主取消）' },
+  ])('不可重试 API 错误 ($expected) 立即终止不盲目重试，返回真实 API 失败文案而非谎报验收失败', async ({ error, expected }) => {
+    const plotSettings = {
+      tasks: [{
+        id: 'non-retryable-task', name: '不可重试任务', stage: 1, order: 1, maxRetries: 3, minLength: 2,
+        promptGroup: [{ role: 'user', content: 'non-retryable-prompt' }],
+      }],
+    };
+    const sensitiveText = '私密接口正文 https://private.example token=secret';
+    mockCallApiWithPlotPreset.mockRejectedValue(Object.assign(new Error(sensitiveText), error));
+
+    const result = await runPlotTasksRuntime_ACU(plotSettings, '当前输入');
+
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
+    expect(mockAbortableDelay).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      finalMessage: null,
+      abortedByStageFailure: true,
+      apiRetriesExhausted: true,
+    });
+    expect(result.errorMessage).toContain('剧情推进 API 调用失败');
+    expect(result.errorMessage).toContain('不可重试任务');
+    expect(result.errorMessage).toContain(expected);
+    expect(result.errorMessage).not.toContain('未通过验收');
+    expect(JSON.stringify(mockLogWarn.mock.calls)).not.toContain(sensitiveText);
+    expect(mockLogError).toHaveBeenCalled();
+    expect(JSON.stringify(mockLogError.mock.calls)).toContain('[剧情推进]');
+    expect(JSON.stringify(mockLogError.mock.calls)).toContain(expected);
   });
 
   it('旧输入包装后追加的新输入必须保留', async () => {

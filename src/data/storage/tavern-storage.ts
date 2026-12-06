@@ -249,7 +249,7 @@ async function runTavernSettingsBridgeInit_ACU(): Promise<boolean> {
     return !!tavernExtensionSettingsRoot_ACU;
 }
 
-export function getTavernSettingsNamespace_ACU(): any {
+function getTavernSettingsRoot_ACU(): any {
     tryReadBridgeFromTop_ACU();
     const root = tavernExtensionSettingsRoot_ACU;
     if (!root) {
@@ -275,6 +275,29 @@ export function getTavernSettingsNamespace_ACU(): any {
         _tavernRootUnavailableWarnReported_ACU = false;
         logDebug_ACU('[TavernStorage] 酒馆设置根对象已恢复可用');
     }
+    return root;
+}
+
+/**
+ * 只读读取插件命名空间：缺失时返回 null，绝不修改宿主 `extensionSettings` 根对象（不挂 `__userscripts`）。
+ * 读路径（getItem / keys / writtenAt 读取 / 快照导出）必须调用本函数，避免加载期污染宿主对象。
+ */
+export function readTavernSettingsNamespace_ACU(): Record<string, any> | null {
+    const root = getTavernSettingsRoot_ACU();
+    if (!root) return null;
+    const userscripts = root.__userscripts;
+    if (!userscripts || typeof userscripts !== 'object') return null;
+    const ns = userscripts[TAVERN_SETTINGS_NAMESPACE_ACU];
+    if (!ns || typeof ns !== 'object') return null;
+    return ns;
+}
+
+/**
+ * 写入路径获取插件命名空间：仅在确实需要写入/回填时才按需创建 `root.__userscripts[NS]`。
+ */
+export function getTavernSettingsNamespace_ACU(): any {
+    const root = getTavernSettingsRoot_ACU();
+    if (!root) return null;
     if (!root.__userscripts) root.__userscripts = {};
     if (!root.__userscripts[TAVERN_SETTINGS_NAMESPACE_ACU]) root.__userscripts[TAVERN_SETTINGS_NAMESPACE_ACU] = {};
     return root.__userscripts[TAVERN_SETTINGS_NAMESPACE_ACU];
@@ -296,13 +319,13 @@ function stampTavernSettingsWrittenAt_ACU(): void {
     ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU] = Math.max(Date.now(), previous + 1);
 }
 
-/** 宿主从磁盘加载的写入标记：本会话首次写入前捕获；尚未写入时读当前命名空间；酒馆设置不可用时为 null。 */
+/** 宿主从磁盘加载的写入标记：本会话首次写入前捕获；尚未写入时只读当前命名空间；酒馆设置不可用时为 null。 */
 export function getLoadedTavernSettingsWrittenAt_ACU(): number | null {
     if (loadedSettingsWrittenAt_ACU !== null) return loadedSettingsWrittenAt_ACU;
     if (!tavernExtensionSettingsRoot_ACU) tryReadBridgeFromTop_ACU();
     if (!tavernExtensionSettingsRoot_ACU) return null;
-    const ns = getTavernSettingsNamespace_ACU();
-    return ns && typeof ns === 'object' ? readSettingsWrittenAt_ACU(ns) : null;
+    const ns = readTavernSettingsNamespace_ACU();
+    return ns && typeof ns === 'object' ? readSettingsWrittenAt_ACU(ns) : 0;
 }
 
 /** 请求宿主保存设置并登记写入，返回写入序号；确认结果见 settings-save-confirm。 */
@@ -330,13 +353,13 @@ export function persistTavernSettings_ACU(): number {
             direct = true;
         }
         if (!save) {
-            logWarn_ACU('[TavernStorage] 找不到任何可用的 saveSettings 函数');
+            logError_ACU('[TavernStorage] 找不到任何可用的 saveSettings 函数');
             return noteSettingsWriteFailed_ACU();
         }
         save();
         return noteSettingsWrite_ACU({ direct, resave: save });
     } catch (e) {
-        logWarn_ACU('[TavernStorage] 持久化到酒馆设置失败, 回退到内存模式:', e);
+        logError_ACU('[TavernStorage] 持久化到酒馆设置失败, 回退到内存模式:', e);
         return noteSettingsWriteFailed_ACU();
     }
 }
@@ -405,13 +428,13 @@ export function loadConfigIdbCache_ACU(): Promise<void> {
                 }
             };
             req.onerror = () => {
-                logWarn_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', req.error);
+                logError_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', req.error);
                 configIdbCacheLoadFailed_ACU = true;
                 configIdbCacheLoaded_ACU = true;
                 resolve();
             };
         } catch (e) {
-            logWarn_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', e);
+            logError_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', e);
             configIdbCacheLoadFailed_ACU = true;
             configIdbCacheLoaded_ACU = true;
             resolve();
@@ -438,7 +461,7 @@ export async function configIdbSetCached_ACU(key: string, value: any): Promise<v
         const tx = db.transaction(CONFIG_IDB_STORE_NAME_ACU, 'readwrite');
         await idbWriteRequest_ACU(tx, t => t.objectStore(CONFIG_IDB_STORE_NAME_ACU).put(value, key));
     } catch (e) {
-        logWarn_ACU('[TavernStorage] IndexedDB 配置 set 失败:', e);
+        logError_ACU('[TavernStorage] IndexedDB 配置 set 失败:', e);
     }
 }
 
@@ -452,16 +475,17 @@ export async function configIdbRemoveCached_ACU(key: string): Promise<void> {
         const tx = db.transaction(CONFIG_IDB_STORE_NAME_ACU, 'readwrite');
         await idbWriteRequest_ACU(tx, t => t.objectStore(CONFIG_IDB_STORE_NAME_ACU).delete(key));
     } catch (e) {
-        logWarn_ACU('[TavernStorage] IndexedDB 配置 delete 失败:', e);
+        logError_ACU('[TavernStorage] IndexedDB 配置 delete 失败:', e);
     }
 }
 
 export function getConfigStorage_ACU(): any {
-    const ns = USE_TAVERN_SETTINGS_STORAGE_ACU ? getTavernSettingsNamespace_ACU() : null;
-    const hasTavern = !!ns;
+    // 读路径绝不在宿主根对象上创建 __userscripts；只要宿主根对象可用即认定连接酒馆设置后端。
+    const hasTavern = USE_TAVERN_SETTINGS_STORAGE_ACU && !!getTavernSettingsRoot_ACU();
     const storage: any = {
         getItem: (key: string) => {
-            if (hasTavern && Object.prototype.hasOwnProperty.call(ns, key)) return ns[key];
+            const ns = hasTavern ? readTavernSettingsNamespace_ACU() : null;
+            if (ns && Object.prototype.hasOwnProperty.call(ns, key)) return ns[key];
             // 缓存加载失败或仍未就绪不能作为键不存在的证据（也不能使用部分读取结果）。
             if (configIdbCacheLoadFailed_ACU || (!configIdbCacheLoaded_ACU && isIndexedDbAvailable_ACU())) {
                 throw new ConfigStorageReadError_ACU(key, 'read_failed');
@@ -479,8 +503,11 @@ export function getConfigStorage_ACU(): any {
                     notifyConfigBackendStaleIfNeeded_ACU();
                     throw new ConfigStorageWriteBlockedError_ACU(key);
                 }
-                ns[key] = v;
-                persistTavernSettings_ACU();
+                const ns = getTavernSettingsNamespace_ACU();
+                if (ns) {
+                    ns[key] = v;
+                    persistTavernSettings_ACU();
+                }
             } else if (!FORBID_BROWSER_LOCAL_STORAGE_FOR_CONFIG_ACU && storage_ACU?.setItem) {
                 storage_ACU.setItem(key, v);
             }
@@ -492,8 +519,11 @@ export function getConfigStorage_ACU(): any {
                     notifyConfigBackendStaleIfNeeded_ACU();
                     throw new ConfigStorageWriteBlockedError_ACU(key);
                 }
-                delete ns[key];
-                persistTavernSettings_ACU();
+                const ns = readTavernSettingsNamespace_ACU();
+                if (ns && Object.prototype.hasOwnProperty.call(ns, key)) {
+                    delete ns[key];
+                    persistTavernSettings_ACU();
+                }
             } else if (!FORBID_BROWSER_LOCAL_STORAGE_FOR_CONFIG_ACU && storage_ACU?.removeItem) {
                 storage_ACU.removeItem(key);
             }
@@ -504,7 +534,8 @@ export function getConfigStorage_ACU(): any {
     /** 酒馆模式下内容未变且没有未落盘写入时跳过，避免加载期重复请求宿主保存；未落盘时照常写入以便重试。 */
     storage.setItemIfChanged = (key: string, value: any): boolean => {
         const v = String(value);
-        if (hasTavern && Object.prototype.hasOwnProperty.call(ns, key) && ns[key] === v) {
+        const ns = hasTavern ? readTavernSettingsNamespace_ACU() : null;
+        if (ns && Object.prototype.hasOwnProperty.call(ns, key) && ns[key] === v) {
             const state = getSettingsPersistenceState_ACU();
             if (state === 'confirmed' || state === 'pending') return false;
         }
@@ -516,7 +547,8 @@ export function getConfigStorage_ACU(): any {
         if (configIdbCacheLoadFailed_ACU || (!configIdbCacheLoaded_ACU && isIndexedDbAvailable_ACU())) {
             throw new ConfigStorageReadError_ACU('keys', 'read_failed');
         }
-        const keys = new Set<string>(hasTavern ? Object.keys(ns) : []);
+        const ns = hasTavern ? readTavernSettingsNamespace_ACU() : null;
+        const keys = new Set<string>(ns ? Object.keys(ns) : []);
         for (const key of configIdbCache_ACU.keys()) {
             if (!configIdbDeletedKeys_ACU.has(key)) keys.add(key);
         }

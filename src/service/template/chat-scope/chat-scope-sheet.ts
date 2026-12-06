@@ -3,6 +3,7 @@
  * Sheet 排序和清洗（E 组）
  */
 import { DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU} from '../../../shared/defaults-json.js';
+import { canPersistProfileTemplateNow_ACU } from '../../../shared/settings-load-readiness';
 import { readProfileTemplateFromStorage_ACU, saveCurrentProfileTemplate_ACU } from '../../../data/repositories/profile-repo';
 import { DEFAULT_TEMPLATE_PRESET_OPTION_VALUE_ACU, deriveTemplatePresetNameForImport_ACU, getCurrentTemplatePresetName_ACU, normalizeTemplatePresetSelectionValue_ACU } from '../../../shared/template-preset-utils';
 import { CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU, CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU, CHAT_SHEET_GUIDE_VERSION_ACU, CHAT_TEMPLATE_ARCHIVE_OPTION_PREFIX_ACU, LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU, MAX_CHAT_TEMPLATE_ARCHIVES_PER_TAG_ACU, getChatScopedConfigContainer_ACU, getChatSheetGuideContainer_ACU, normalizeChatScopedConfigContainer_ACU } from '../../../data/storage/chat-history';
@@ -204,9 +205,11 @@ export function getTemplateSheetKeys_ACU() {
                     });
                 }
                 logDebug_ACU('[OrderNo] Chat template order numbers initialized and persisted to current chat scope.');
-            } else {
+            } else if (canPersistProfileTemplateNow_ACU(settings_ACU?.dataIsolationCode || '')) {
                 saveCurrentProfileTemplate_ACU(TABLE_TEMPLATE_ACU, settings_ACU);
                 logDebug_ACU('[OrderNo] Global template order numbers initialized and persisted.');
+            } else {
+                logDebug_ACU('[OrderNo] Global template order numbers initialized in memory only (settings not ready, unverified default state, or template read failed).');
             }
         } catch (e) {
             logWarn_ACU('[OrderNo] Failed to persist initialized template order numbers:', e);

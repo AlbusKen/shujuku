@@ -1,8 +1,9 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
-import { readTailSwipe_ACU } from '../../data/gateways/chat-message-snapshot';
+import { inspectTailSwipe_ACU, readTailSwipe_ACU, type TailSwipeIssue_ACU } from '../../data/gateways/chat-message-snapshot';
 import { cloneIsolatedData_ACU, NATIVE_SWIPE_TABLE_FIELD_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { FlightModeState_ACU } from '../../shared/models/flight-mode-model';
 import { bumpTableReplayGeneration_ACU } from '../../shared/table-replay-generation';
+import { logDebug_ACU } from '../../shared/utils';
 import { getActiveChatStorageIdentity_ACU } from '../chat/chat-service';
 import {
   getCurrentFlightModeState_ACU,
@@ -11,31 +12,163 @@ import {
 } from '../flight-mode/flight-mode-state';
 import { settings_ACU } from '../runtime/state-manager';
 import { readActiveProvisionalBridge_ACU } from './manual-catch-up-provisional-bridge';
+import {
+  applyNativeSwipeStatePatches_ACU,
+  computeSwipeFingerprint_ACU,
+  hasSwipeFrame_ACU,
+  normalizeSwipeHiddenRowIds_ACU,
+  planNativeSwipeStateReconcileForBodyEdit_ACU,
+  readSwipeArchive_ACU,
+  readSwipeBoundBody_ACU,
+  readSwipeFrames_ACU,
+  rollTailTag_ACU,
+  stripSwipeVectorMirror_ACU,
+  swipeEqual_ACU,
+  swipeTagsEqualIgnoringVectorMirror_ACU,
+  validSwipeHiddenRowIds_ACU,
+  type SwipeArchiveV2_ACU,
+  type SwipeCandidate_ACU,
+  type SwipeFrames_ACU,
+  type SwipeTag_ACU,
+} from './native-swipe-archive';
 import { hasRuntimeOnlyPendingSheets_ACU } from './runtime-only-pending-state';
 import { getCurrentStorageMode } from './storage-mode';
 import { loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
-import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
-import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
+import { resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
 import type { TableFillChatView_ACU } from './table-fill-request-guard';
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
 
 const TABLE_FIELD = 'TavernDB_ACU_IsolatedData';
 const REPLAY_OPTIONS = { updateRuntimeState: false, compatibilityMode: 'disabled', backgroundFixation: 'skip' } as const;
-type Tag = NonNullable<ReturnType<typeof readIsolatedTagData_ACU>>;
-type Frames = Record<number, Tag | null>;
-interface Candidate { body: string; frames: Frames; hiddenRowIds?: string[] }
-interface SwipeArchive {
-  version: 2;
-  activeBody: string;
-  activeFingerprint: string;
-  /** Shared values where at least one candidate differs. */
-  base: Frames;
-  baseHiddenRowIds?: string[];
-  entries: Candidate[];
-}
+type Tag = SwipeTag_ACU;
+type Frames = SwipeFrames_ACU;
+type Candidate = SwipeCandidate_ACU;
+type SwipeArchive = SwipeArchiveV2_ACU;
 interface SwipeScope { chatKey: string; isolationKey: string; isCurrent(): boolean }
 export interface NativeSwipeTableIntent_ACU { index: number; message: any; slot: number; previousBody: string }
-export type NativeSwipeTableResult_ACU = 'unchanged' | 'updated' | 'unsupported' | 'unsupported_checkpoint';
+export interface DeletedReplyEarlierFloorRollback_ACU {
+  messageIndex: number;
+  expectedTag: Tag | null;
+  baseTag: Tag | null;
+}
+export type DeletedReplySkippedEarlierFloorReason_ACU =
+  | 'frame_changed'
+  | 'pending_unsaved_changes'
+  | 'flight_hidden_rows_changed'
+  | 'provisional_bridge'
+  | 'legacy_storage';
+export interface DeletedReplySkippedEarlierFloor_ACU {
+  messageIndex: number;
+  reason: DeletedReplySkippedEarlierFloorReason_ACU;
+}
+export interface DeletedReplyRollbackPlan_ACU {
+  /** 是否应按被删候选的 tailTag 替代常规末楼失锚嫁接。 */
+  hasTailRollback: boolean;
+  tailTag: Tag | null;
+  /** 当前帧仍与被删候选写入帧一致的更早楼层，应回滚至 baseTag。 */
+  earlierFloorRollbacks: DeletedReplyEarlierFloorRollback_ACU[];
+  /** 当前帧已不再是被删候选写入帧（或受守卫阻断）的更早楼层，保留当前帧并提示用户。 */
+  skippedEarlierFloors: DeletedReplySkippedEarlierFloor_ACU[];
+  /** 存在 skippedEarlierFloors 时的可操作中文提示文案。 */
+  notice?: string;
+  isCurrent: () => boolean;
+}
+export type NativeSwipeBodySyncResult_ACU = 'unchanged' | 'synced' | 'invalidated';
+/** 原生 Swipe 表格切换被拒绝的具体原因；值本身也作为诊断码写入日志。 */
+export type NativeSwipeUnsupportedReason_ACU =
+  | 'unsupported_flight_hidden_rows'
+  | 'unsupported_flight_base'
+  | 'unsupported_active_body_unknown'
+  | 'unsupported_active_body_duplicate'
+  | 'unsupported_active_body_missing'
+  | 'unsupported_archive_stale'
+  | 'unsupported_provisional_bridge'
+  | 'unsupported_candidate_missing'
+  | 'unsupported_candidate_not_registered'
+  | 'unsupported_candidate_already_registered'
+  | 'unsupported_checkpoint_unrollable'
+  | 'unsupported_checkpoint_legacy'
+  | 'unsupported_checkpoint_replay';
+export type NativeSwipeTableResult_ACU = 'unchanged' | 'updated' | NativeSwipeUnsupportedReason_ACU;
+
+const UNSUPPORTED_CAUSES_ACU: Record<NativeSwipeUnsupportedReason_ACU, string> = {
+  unsupported_flight_hidden_rows: '经典表格模式的隐藏纪要与该楼 Swipe 归档记录不一致。',
+  unsupported_flight_base: '经典表格模式下无法确认 Swipe 前的隐藏纪要基底（上一候选可能新增了大总结行，或表格回放未收敛）。',
+  unsupported_active_body_unknown: '该楼已有多个候选，但没有记录现有表格属于哪个候选。',
+  unsupported_active_body_duplicate: '该楼有多个候选正文完全相同，无法确定现有表格属于哪个候选。',
+  unsupported_active_body_missing: '现有表格所属的候选正文已被编辑或删除。',
+  unsupported_archive_stale: '该楼的 Swipe 表格归档已过期（在 Swipe 之外改动过表格，例如手动编辑、手动填表或模板覆盖最新层）。'
+    + '目前只能删除最新 AI 楼后重新生成来恢复该楼的表格切换。',
+  unsupported_provisional_bridge: '一键追平尚有未完成的临时锚点。',
+  unsupported_candidate_missing: '当前候选没有对应的表格版本（例如停止生成后留下、未完成登记的候选）。',
+  unsupported_candidate_not_registered: '当前候选尚未登记表格版本。',
+  unsupported_candidate_already_registered: '新候选已被登记为当前表格版本。',
+  unsupported_checkpoint_unrollable: '该楼承载了无法安全回滚的数据库检查点。',
+  unsupported_checkpoint_legacy: '该聊天的表格仍为旧版存储格式。',
+  unsupported_checkpoint_replay: '目标表格版本无法从完整检查点回放。',
+};
+
+export function isNativeSwipeUnsupportedResult_ACU(result: unknown): result is NativeSwipeUnsupportedReason_ACU {
+  return typeof result === 'string' && Object.prototype.hasOwnProperty.call(UNSUPPORTED_CAUSES_ACU, result);
+}
+
+export function describeNativeSwipeUnsupported_ACU(reason: NativeSwipeUnsupportedReason_ACU): string {
+  return UNSUPPORTED_CAUSES_ACU[reason];
+}
+
+/** 自动填表与 Swipe 切换共用的提示文案。 */
+export function formatNativeSwipeUnsupportedNotice_ACU(reason: NativeSwipeUnsupportedReason_ACU): string {
+  return `无法切换当前 Swipe 的表格版本：${UNSUPPORTED_CAUSES_ACU[reason]}已保留现有表格。`;
+}
+
+/** 普通异常的消息可能包含可操作的提示（如先保存表格改动），提示中原样附带。 */
+export function formatNativeSwipeErrorNotice_ACU(summary: string, error: unknown): string {
+  const message = error instanceof Error ? error.message.trim() : '';
+  return message ? `${summary}原因：${message}` : summary;
+}
+
+/** 删除末楼时，若部分更早楼层无法自动回滚，生成清晰可操作的提示文案。 */
+export function formatDeletedReplyEarlierFloorSkipNotice_ACU(
+  skipped: readonly DeletedReplySkippedEarlierFloor_ACU[],
+): string {
+  if (!skipped.length) return '';
+  const floorList = (indices: readonly number[]) => `第 ${indices.join('、')} 楼`;
+  const byReason = new Map<DeletedReplySkippedEarlierFloorReason_ACU, number[]>();
+  for (const item of skipped) {
+    const list = byReason.get(item.reason) ?? [];
+    list.push(item.messageIndex);
+    byReason.set(item.reason, list);
+  }
+  const parts: string[] = [];
+  for (const [reason, indices] of byReason) {
+    const floors = floorList(indices);
+    switch (reason) {
+      case 'frame_changed':
+        parts.push(`删除最新楼层时，${floors}当前表格帧已不再是被删候选写入的版本（可能已被其他编辑或填表改动），已保留当前表格未自动回滚。如需撤销该楼改动，请在表格编辑器或数据管理中手动检查并调整。`);
+        break;
+      case 'pending_unsaved_changes':
+        parts.push(`删除最新楼层时，检测到当前表格有未保存的改动，已保留${floors}当前表格未自动回滚。请先保存或放弃未保存改动，再手动检查该楼表格。`);
+        break;
+      case 'flight_hidden_rows_changed':
+        parts.push(`删除最新楼层时，经典表格模式的隐藏纪要已变动，已保留${floors}当前表格未自动回滚。请在表格编辑器或数据管理中手动检查该楼表格与隐藏纪要状态。`);
+        break;
+      case 'provisional_bridge':
+        parts.push(`删除最新楼层时，一键追平尚有未完成的临时锚点，已保留${floors}当前表格未自动回滚。请先完成或回滚一键追平，再检查该楼表格。`);
+        break;
+      case 'legacy_storage':
+        parts.push(`删除最新楼层时，当前聊天仍为旧版表格存储格式，已保留${floors}当前表格未自动回滚。请先完成存储升级后再检查该楼表格。`);
+        break;
+    }
+  }
+  return parts.join(' ');
+}
+
+const TAIL_SWIPE_ISSUE_TEXT_ACU: Partial<Record<TailSwipeIssue_ACU, string>> = {
+  cold_swipe: '宿主未加载该楼的全部候选（冷 swipe）',
+  empty_candidate: '候选列表中有空正文',
+  duplicate_body: '当前候选正文与其他候选重复',
+  body_mismatch: '当前候选与楼层正文不一致',
+};
 
 export function captureNativeSwipeTableIntent_ACU(chat: any[], index: unknown): NativeSwipeTableIntent_ACU | null {
   const selected = readTailSwipe_ACU(chat, index);
@@ -44,33 +177,16 @@ export function captureNativeSwipeTableIntent_ACU(chat: any[], index: unknown): 
     : null;
 }
 
-function readFrames(chat: any[], isolationKey: string) {
-  return chat.map(message => readIsolatedTagData_ACU(message, isolationKey));
-}
+const readFrames = readSwipeFrames_ACU;
+const fingerprint = computeSwipeFingerprint_ACU;
+const equal = swipeEqual_ACU;
+const hasFrame = hasSwipeFrame_ACU;
+const validHiddenRowIds = validSwipeHiddenRowIds_ACU;
+const normalizeHiddenRowIds = normalizeSwipeHiddenRowIds_ACU;
+const rollTailTag = rollTailTag_ACU;
+const readArchive = readSwipeArchive_ACU;
+const readBoundBody = readSwipeBoundBody_ACU;
 
-function fingerprint(chat: any[], isolationKey: string) {
-  // Vector mirrors follow the selected tables and can be refreshed independently.
-  return getTableDataFingerprint_ACU(readFrames(chat, isolationKey).map(tag => {
-    if (!isV2TagData_ACU(tag) || !tag.storageFrame.summaryVectorIndexFrame) return tag;
-    const { summaryVectorIndexFrame: _mirror, ...frame } = tag.storageFrame;
-    return { ...tag, storageFrame: frame };
-  }));
-}
-
-function equal(a: unknown, b: unknown) { return JSON.stringify(a) === JSON.stringify(b); }
-function hasFrame(frames: Frames, index: string | number) { return Object.prototype.hasOwnProperty.call(frames, index); }
-function validHiddenRowIds(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every(item => typeof item === 'string');
-}
-function normalizeHiddenRowIds(value?: readonly string[]): string[] {
-  if (!Array.isArray(value)) return [];
-  const ids = new Set<string>();
-  for (const raw of value) {
-    const id = String(raw ?? '').trim();
-    if (id) ids.add(id);
-  }
-  return [...ids].sort();
-}
 function collectSheetRowIds(tableData: Record<string, any> | null | undefined, sheetKey: string): Set<string> {
   const ids = new Set<string>();
   const content = tableData?.[sheetKey]?.content;
@@ -94,60 +210,11 @@ function hasBigSummaryRowIncrease(
   return [...liveIds].some(id => !baseIds.has(id));
 }
 
-function validFrames(frames: unknown, lastIndex: number): frames is Frames {
-  return !!frames && typeof frames === 'object' && !Array.isArray(frames)
-    && Object.entries(frames).every(([key, tag]) => /^(0|[1-9]\d*)$/.test(key)
-      && Number(key) <= lastIndex && (tag === null || isV2TagData_ACU(tag)));
-}
-
-/** Remove reply-local edits while keeping storage anchors needed by the normal fill path. */
-function rollTailTag(tag: Tag | null): Tag | null | undefined {
-  if (!tag) return null;
-  if (!isV2TagData_ACU(tag) || tag.storageFrame.manualRefillProgress || tag.storageFrame.checkpoint?.manualRefillProgress
-    || tag.storageFrame.sheetTimelineEvents?.length || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return undefined;
-  const { checkpoint, perSheetCheckpoints, summaryVectorIndexFrame, logEntries } = tag.storageFrame;
-  if (checkpoint?.kind === 'full' && checkpoint.reason === 'compaction') return undefined;
-  const initialFill = checkpoint?.kind === 'full' && checkpoint.reason === 'init'
-    && Boolean(checkpoint.event?.filledSheetKeys?.length || checkpoint.event?.groupKeys?.length);
-  if (initialFill) return Object.keys(perSheetCheckpoints || {}).length ? undefined : null;
-  if (!checkpoint && !Object.keys(perSheetCheckpoints || {}).length) return null;
-  return { ...tag, storageFrame: {
-    version: 2, logEntries: [],
-    ...(checkpoint ? { checkpoint } : {}),
-    ...(perSheetCheckpoints ? { perSheetCheckpoints } : {}),
-    ...(summaryVectorIndexFrame?.checkpoint ? { summaryVectorIndexFrame: { ...summaryVectorIndexFrame, logEntries: [] } } : {}),
-    headRevision: logEntries[0] ? logEntries[0].parentRevision : tag.storageFrame.headRevision,
-  } };
-}
-
-function readArchive(chat: any[], index: number, isolationKey: string): SwipeArchive | null {
-  const raw = chat[index]?.[NATIVE_SWIPE_TABLE_FIELD_ACU]?.[isolationKey];
-  if (raw?.version === 2 && typeof raw.activeBody === 'string' && typeof raw.activeFingerprint === 'string'
-    && validFrames(raw.base, index) && hasFrame(raw.base, index) && Array.isArray(raw.entries)
-    && (raw.baseHiddenRowIds === undefined || validHiddenRowIds(raw.baseHiddenRowIds))
-    && raw.entries.every((entry: Candidate) => typeof entry?.body === 'string' && validFrames(entry.frames, index)
-      && (entry.hiddenRowIds === undefined || validHiddenRowIds(entry.hiddenRowIds))
-      && Object.keys(entry.frames).every(key => hasFrame(raw.base, key)))
-    && new Set(raw.entries.map((entry: Candidate) => entry.body)).size === raw.entries.length
-    && raw.entries.some((entry: Candidate) => entry.body === raw.activeBody)) return raw;
-
-  if (raw?.version !== 1 || !Array.isArray(raw.entries) || typeof raw.activeBody !== 'string'
-    || !raw.entries.every((entry: { body: string; tag: Tag }) => typeof entry?.body === 'string' && isV2TagData_ACU(entry.tag))
-    || new Set(raw.entries.map((entry: { body: string }) => entry.body)).size !== raw.entries.length) return null;
-  const active = raw.entries.find((entry: { body: string }) => entry.body === raw.activeBody);
-  if (!active || !equal(active.tag, readIsolatedTagData_ACU(chat[index], isolationKey))
-    || raw.prefixFingerprint !== getTableDataFingerprint_ACU(readFrames(chat.slice(0, index), isolationKey))) return null;
-  const base = rollTailTag(active.tag);
-  if (base === undefined) return null;
-  return {
-    version: 2, activeBody: raw.activeBody, activeFingerprint: fingerprint(chat, isolationKey),
-    base: { [index]: base },
-    entries: raw.entries.map((entry: { body: string; tag: Tag }) => ({ body: entry.body, frames: { [index]: entry.tag } })),
-  };
-}
-
+/** 仅由 MESSAGE_SWIPED 调用，每次切换最多记录一条跳过原因。 */
 export function hasNativeSwipeCandidateChange_ACU(chat: any[], index: unknown, isolationKey: string): boolean {
-  const selected = readTailSwipe_ACU(chat, index);
+  const { selection: selected, issue } = inspectTailSwipe_ACU(chat, index);
+  const issueText = issue && TAIL_SWIPE_ISSUE_TEXT_ACU[issue];
+  if (issueText) logDebug_ACU(`[Swipe] 第 ${String(index)} 楼的原生 Swipe 表格切换已跳过：${issueText}。`, { index, issue });
   if (!selected?.body) return false;
   const archive = readArchive(chat, selected.index, isolationKey);
   if (archive) return archive.activeBody !== selected.body;
@@ -198,16 +265,6 @@ function storageMode(chat: any[], isolationKey: string) {
   }).mode;
 }
 
-function readBoundBody(message: any, isolationKey: string, swipes: string[]): string | undefined {
-  const binding = message[NATIVE_SWIPE_TABLE_FIELD_ACU]?.[isolationKey];
-  if (binding?.version !== 2 || binding.entries !== undefined || !Number.isInteger(binding.slot)) return;
-  const tag = readIsolatedTagData_ACU(message, isolationKey);
-  const body = swipes[binding.slot];
-  if (isV2TagData_ACU(tag)
-    && typeof binding.head === 'string' && binding.head === tag.storageFrame.headRevision
-    && body && binding.bodyFingerprint === getTableDataFingerprint_ACU(body)) return body;
-}
-
 function resolveRollView(
   chat: any[], index: number, isolationKey: string, swipes: string[], solePreviousCandidate?: string,
 ) {
@@ -227,22 +284,25 @@ function resolveRollView(
       const activeEntry = archive.entries.find(entry => entry.body === archive.activeBody);
       if (!validHiddenRowIds(archive.baseHiddenRowIds) || !validHiddenRowIds(activeEntry?.hiddenRowIds)
         || !equal(normalizeHiddenRowIds(activeEntry.hiddenRowIds), liveHiddenRowIds)) {
-        return 'unsupported' as const;
+        return 'unsupported_flight_hidden_rows' as const;
       }
       flightBaseHiddenRowIds = normalizeHiddenRowIds(archive.baseHiddenRowIds);
     } else if (!tag) {
       flightBaseHiddenRowIds = [...(liveHiddenRowIds ?? [])];
     }
   }
-  if (!activeBody || swipes.filter(item => item === activeBody).length !== 1
-    || (archive && archive.activeFingerprint !== liveFingerprint)
-    || readActiveProvisionalBridge_ACU(chat, isolationKey)) return 'unsupported' as const;
+  if (!activeBody) return 'unsupported_active_body_unknown' as const;
+  const activeCount = swipes.filter(item => item === activeBody).length;
+  if (activeCount > 1) return 'unsupported_active_body_duplicate' as const;
+  if (activeCount === 0) return 'unsupported_active_body_missing' as const;
+  if (archive && archive.activeFingerprint !== liveFingerprint) return 'unsupported_archive_stale' as const;
+  if (readActiveProvisionalBridge_ACU(chat, isolationKey)) return 'unsupported_provisional_bridge' as const;
   const rollBase = archive ? archive.base[index] : rollTailTag(tag);
-  if (rollBase === undefined) return 'unsupported_checkpoint' as const;
+  if (rollBase === undefined) return 'unsupported_checkpoint_unrollable' as const;
   const base = { ...archive?.base, [index]: rollBase };
   const detached = withFrames(chat, isolationKey, base);
   const mode = storageMode(detached, isolationKey);
-  if (mode === 'legacy-v1') return 'unsupported_checkpoint' as const;
+  if (mode === 'legacy-v1') return 'unsupported_checkpoint_legacy' as const;
   return {
     previousArchive, archive, liveFingerprint, tag, activeBody, base, detached, mode,
     flightMode, liveHiddenRowIds, flightBaseHiddenRowIds,
@@ -250,32 +310,221 @@ function resolveRollView(
 }
 
 /** Share the reply-local rollback with physical deletion, which preserves the surviving history. */
-export function readDeletedReplyRollback_ACU(chat: any[], deleted: any, chatKey: string, isolationKey: string) {
-  if (!deleted?.[NATIVE_SWIPE_TABLE_FIELD_ACU]?.[isolationKey]
-    || hasRuntimeOnlyPendingSheets_ACU({ chatKey, isolationKey })) return null;
+export function readDeletedReplyRollback_ACU(
+  chat: any[], deleted: any, chatKey: string, isolationKey: string,
+): DeletedReplyRollbackPlan_ACU | null {
+  if (!deleted?.[NATIVE_SWIPE_TABLE_FIELD_ACU]?.[isolationKey]) return null;
   const before = [...chat, deleted];
   const index = chat.length;
   const selected = readTailSwipe_ACU(before, index);
   if (!selected?.body) return null;
-  const view = resolveRollView(before, index, isolationKey, selected.swipes);
-  if (typeof view === 'string' || view.activeBody !== selected.body) return null;
-  // 物理删楼链路不会回滚 chatMetadata.flightModeByIsolationKey.hiddenRowIds：
-  // 仅当本楼明确未改变 hiddenRowIds（与基底一致）时才放行，否则保持 fail-closed。
-  if (view.flightMode.enabled && (
-    view.flightBaseHiddenRowIds === undefined
-    || !equal(view.flightBaseHiddenRowIds, view.liveHiddenRowIds)
-  )) return null;
+
+  const archive = readArchive(before, index, isolationKey);
+  const activeEntry = archive && archive.activeBody === selected.body
+    ? archive.entries.find(entry => entry.body === archive.activeBody)
+    : undefined;
+  const earlierCandidates: DeletedReplyEarlierFloorRollback_ACU[] = activeEntry && archive
+    ? Object.keys(activeEntry.frames)
+      .map(Number)
+      .filter(i => i >= 0 && i < index && hasFrame(archive.base, i))
+      .sort((a, b) => a - b)
+      .flatMap(i => {
+        const expectedTag = activeEntry.frames[i];
+        const baseTag = archive.base[i];
+        if (swipeTagsEqualIgnoringVectorMirror_ACU(expectedTag, baseTag)) return [];
+        return [{ messageIndex: i, expectedTag, baseTag }];
+      })
+    : [];
+
+  const previousArchive = deleted[NATIVE_SWIPE_TABLE_FIELD_ACU];
+  const makeBlockedEarlierPlan = (reason: DeletedReplySkippedEarlierFloorReason_ACU): DeletedReplyRollbackPlan_ACU | null => {
+    if (!earlierCandidates.length) return null;
+    const skippedEarlierFloors: DeletedReplySkippedEarlierFloor_ACU[] = earlierCandidates.map(item => ({
+      messageIndex: item.messageIndex,
+      reason,
+    }));
+    return {
+      hasTailRollback: false,
+      tailTag: null,
+      earlierFloorRollbacks: [],
+      skippedEarlierFloors,
+      notice: formatDeletedReplyEarlierFloorSkipNotice_ACU(skippedEarlierFloors),
+      isCurrent: () => getChatArray_ACU() === chat && chat.length === index
+        && chat.every((message, i) => message === before[i])
+        && deleted[NATIVE_SWIPE_TABLE_FIELD_ACU] === previousArchive,
+    };
+  };
+
+  if (hasRuntimeOnlyPendingSheets_ACU({ chatKey, isolationKey })) {
+    return makeBlockedEarlierPlan('pending_unsaved_changes');
+  }
+  if (readActiveProvisionalBridge_ACU(before, isolationKey)) {
+    return makeBlockedEarlierPlan('provisional_bridge');
+  }
+
+  const flightMode = getCurrentFlightModeState_ACU(before, isolationKey);
+  const liveHiddenRowIds = flightMode.enabled ? normalizeHiddenRowIds(flightMode.hiddenRowIds) : undefined;
+  if (flightMode.enabled) {
+    // 物理删楼链路不会回滚 chatMetadata.flightModeByIsolationKey.hiddenRowIds：
+    // 仅当本楼明确未改变 hiddenRowIds（与基底一致）时才放行，否则保持 fail-closed。
+    const flightAligned = archive && activeEntry
+      ? validHiddenRowIds(archive.baseHiddenRowIds)
+        && validHiddenRowIds(activeEntry.hiddenRowIds)
+        && equal(normalizeHiddenRowIds(archive.baseHiddenRowIds), liveHiddenRowIds)
+        && equal(normalizeHiddenRowIds(activeEntry.hiddenRowIds), liveHiddenRowIds)
+      : (!archive && !readIsolatedTagData_ACU(deleted, isolationKey));
+    if (!flightAligned) {
+      return makeBlockedEarlierPlan('flight_hidden_rows_changed');
+    }
+  }
+
+  // 非多候选归档（如单候选绑定）或 activeBody 不匹配时，沿用严格回滚视图判定。
+  if (!archive || !activeEntry) {
+    const view = resolveRollView(before, index, isolationKey, selected.swipes);
+    if (typeof view === 'string' || view.activeBody !== selected.body) return null;
+    if (view.flightMode.enabled && (
+      view.flightBaseHiddenRowIds === undefined
+      || !equal(view.flightBaseHiddenRowIds, view.liveHiddenRowIds)
+    )) return null;
+    return {
+      hasTailRollback: true,
+      tailTag: view.base[index],
+      earlierFloorRollbacks: [],
+      skippedEarlierFloors: [],
+      isCurrent: () => getChatArray_ACU() === chat && chat.length === index
+        && chat.every((message, i) => message === before[i])
+        && deleted[NATIVE_SWIPE_TABLE_FIELD_ACU] === view.previousArchive
+        && fingerprint(before, isolationKey) === view.liveFingerprint
+        && (!view.flightMode.enabled || equal(
+          normalizeHiddenRowIds(getCurrentFlightModeState_ACU(chat, isolationKey).hiddenRowIds),
+          view.liveHiddenRowIds,
+        )),
+    };
+  }
+
+  const detachedBase = withFrames(before, isolationKey, archive.base);
+  if (storageMode(detachedBase, isolationKey) === 'legacy-v1' || storageMode(before, isolationKey) === 'legacy-v1') {
+    return makeBlockedEarlierPlan('legacy_storage');
+  }
+
+  const liveFingerprint = fingerprint(before, isolationKey);
+  const archiveFresh = archive.activeFingerprint === liveFingerprint;
+  if (!archiveFresh && earlierCandidates.length === 0) return null;
+
+  const expectedTailTag = hasFrame(activeEntry.frames, index) ? activeEntry.frames[index] : archive.base[index];
+  const actualTailTag = readIsolatedTagData_ACU(deleted, isolationKey);
+  const tailMatches = swipeTagsEqualIgnoringVectorMirror_ACU(actualTailTag, expectedTailTag);
+
+  const earlierFloorRollbacks: DeletedReplyEarlierFloorRollback_ACU[] = [];
+  const skippedEarlierFloors: DeletedReplySkippedEarlierFloor_ACU[] = [];
+  for (const item of earlierCandidates) {
+    const currentTag = readIsolatedTagData_ACU(chat[item.messageIndex], isolationKey);
+    if (swipeTagsEqualIgnoringVectorMirror_ACU(currentTag, item.expectedTag)) {
+      earlierFloorRollbacks.push(item);
+    } else {
+      skippedEarlierFloors.push({ messageIndex: item.messageIndex, reason: 'frame_changed' });
+    }
+  }
+
+  const hasTailRollback = archiveFresh || tailMatches;
+  if (!hasTailRollback && earlierFloorRollbacks.length === 0 && skippedEarlierFloors.length === 0) {
+    return null;
+  }
+
+  const expectedEarlierSnapshots = earlierFloorRollbacks.map(item => ({
+    messageIndex: item.messageIndex,
+    tag: stripSwipeVectorMirror_ACU(readIsolatedTagData_ACU(chat[item.messageIndex], isolationKey)),
+  }));
+  const notice = skippedEarlierFloors.length > 0
+    ? formatDeletedReplyEarlierFloorSkipNotice_ACU(skippedEarlierFloors)
+    : undefined;
+
   return {
-    tailTag: view.base[index],
+    hasTailRollback,
+    tailTag: hasTailRollback ? archive.base[index] : null,
+    earlierFloorRollbacks,
+    skippedEarlierFloors,
+    ...(notice ? { notice } : {}),
     isCurrent: () => getChatArray_ACU() === chat && chat.length === index
       && chat.every((message, i) => message === before[i])
-      && deleted[NATIVE_SWIPE_TABLE_FIELD_ACU] === view.previousArchive
-      && fingerprint(before, isolationKey) === view.liveFingerprint
-      && (!view.flightMode.enabled || equal(
+      && deleted[NATIVE_SWIPE_TABLE_FIELD_ACU] === previousArchive
+      && fingerprint(before, isolationKey) === liveFingerprint
+      && expectedEarlierSnapshots.every(item =>
+        swipeTagsEqualIgnoringVectorMirror_ACU(
+          readIsolatedTagData_ACU(chat[item.messageIndex], isolationKey),
+          item.tag,
+        ),
+      )
+      && (!flightMode.enabled || equal(
         normalizeHiddenRowIds(getCurrentFlightModeState_ACU(chat, isolationKey).hiddenRowIds),
-        view.liveHiddenRowIds,
+        liveHiddenRowIds,
       )),
   };
+}
+
+/**
+ * 楼层正文改写（MESSAGE_EDITED / 正文优化 / MESSAGE_UPDATED）后，自动同步或作废该楼的 Swipe 归档。
+ * 无需变更时直接返回 'unchanged'（零锁零保存）；需要变更时在表写事务内原子落盘并在失败时回滚。
+ */
+export async function syncNativeSwipeTableAfterBodyEdit_ACU(
+  scope: SwipeScope,
+  index: number,
+  options: { previousBody?: string; trigger?: 'explicit_edit' | 'passive_update' } = {},
+): Promise<NativeSwipeBodySyncResult_ACU> {
+  if (!scope.isCurrent()) return 'unchanged';
+  const chat = getChatArray_ACU();
+  if (!Array.isArray(chat) || !Number.isInteger(index) || index < 0 || index >= chat.length) return 'unchanged';
+  const { isolationKey } = scope;
+  const trigger = options.trigger ?? 'explicit_edit';
+  const prePlan = planNativeSwipeStateReconcileForBodyEdit_ACU({
+    chat,
+    index,
+    isolationKey,
+    previousBody: options.previousBody,
+    trigger,
+    flightMode: getCurrentFlightModeState_ACU(chat, isolationKey),
+  });
+  if (!prePlan) return 'unchanged';
+
+  const message = chat[index];
+  const identity = getActiveChatStorageIdentity_ACU(chat);
+  const mode = getCurrentStorageMode();
+  return runTableWriteTransaction_ACU({
+    source: 'auto_fill',
+    reason: 'native_swipe_body_sync',
+    chatKey: scope.chatKey,
+    isolationKey,
+    writeSet: [{ kind: 'all' as const }],
+    workingDataMode: 'none',
+  }, tx => tx.runCommit(async (): Promise<NativeSwipeBodySyncResult_ACU> => {
+    if (!scope.isCurrent()
+      || getChatArray_ACU() !== chat
+      || getActiveChatStorageIdentity_ACU(chat) !== identity
+      || getCurrentStorageMode() !== mode
+      || chat[index] !== message) {
+      throw new DOMException('Swipe 候选已变更。', 'AbortError');
+    }
+    tx.assertFresh?.('native_swipe_body_sync');
+    const patch = planNativeSwipeStateReconcileForBodyEdit_ACU({
+      chat,
+      index,
+      isolationKey,
+      previousBody: options.previousBody,
+      trigger,
+      flightMode: getCurrentFlightModeState_ACU(chat, isolationKey),
+    });
+    if (!patch) return 'unchanged';
+    const rollback = applyNativeSwipeStatePatches_ACU(chat, [patch]);
+    try {
+      await saveChatToHostStrict_ACU({
+        verifyFields: [{ messageIndex: index, field: NATIVE_SWIPE_TABLE_FIELD_ACU }],
+      });
+      return patch.action === 'synced' ? 'synced' : 'invalidated';
+    } catch (error) {
+      rollback();
+      throw error;
+    }
+  }));
 }
 
 async function resolveFlightBaseHiddenRowIds(
@@ -310,7 +559,7 @@ export async function readNativeSwipeWorldbookProjection_ACU(
     || selection.slot !== selection.swipes.length) throw new DOMException('Swipe 候选已变更。', 'AbortError');
   if (hasRuntimeOnlyPendingSheets_ACU({ chatKey, isolationKey })) throw new Error('当前表格有未保存的改动。');
   const view = resolveRollView(chat, intent.index, isolationKey, selection.swipes, intent.slot === 1 ? intent.previousBody : undefined);
-  if (typeof view === 'string') throw new Error('无法确认 Swipe 前的表格基底。');
+  if (typeof view === 'string') throw new Error(`无法确认 Swipe 前的表格基底：${describeNativeSwipeUnsupported_ACU(view)}`);
   let baseData: Record<string, any> = {};
   if (view.mode !== 'empty') {
     const replay = await loadTableStateFromFramesV2Detailed_ACU(view.detached, isolationKey, REPLAY_OPTIONS);
@@ -432,6 +681,7 @@ export async function restoreNativeSwipeTableCandidate_ACU(scope: SwipeScope, in
   const archive = readArchive(chat, index, isolationKey);
   if (!archive || archive.activeBody === body) return 'unchanged';
   const candidate = archive.entries.find(entry => entry.body === body);
+  if (!candidate) return 'unsupported_candidate_missing';
   const flightMode = getCurrentFlightModeState_ACU(chat, isolationKey);
   let liveHiddenRowIds: string[] | undefined;
   let candidateHiddenRowIds: string[] | undefined;
@@ -440,20 +690,20 @@ export async function restoreNativeSwipeTableCandidate_ACU(scope: SwipeScope, in
     const activeEntry = archive.entries.find(entry => entry.body === archive.activeBody);
     if (!validHiddenRowIds(archive.baseHiddenRowIds)
       || !validHiddenRowIds(activeEntry?.hiddenRowIds)
-      || !validHiddenRowIds(candidate?.hiddenRowIds)
+      || !validHiddenRowIds(candidate.hiddenRowIds)
       || !equal(normalizeHiddenRowIds(activeEntry.hiddenRowIds), liveHiddenRowIds)) {
-      return 'unsupported';
+      return 'unsupported_flight_hidden_rows';
     }
     candidateHiddenRowIds = normalizeHiddenRowIds(candidate.hiddenRowIds);
   }
-  if (!candidate || archive.activeFingerprint !== fingerprint(chat, isolationKey)
-    || readActiveProvisionalBridge_ACU(chat, isolationKey)) return 'unsupported';
+  if (archive.activeFingerprint !== fingerprint(chat, isolationKey)) return 'unsupported_archive_stale';
+  if (readActiveProvisionalBridge_ACU(chat, isolationKey)) return 'unsupported_provisional_bridge';
   const previousArchive = message[NATIVE_SWIPE_TABLE_FIELD_ACU];
   const next = withFrames(chat, isolationKey, { ...archive.base, ...candidate.frames });
   const saved = await publishCandidate(target, scope, next, {
     ...archive, activeBody: body, activeFingerprint: fingerprint(next, isolationKey),
   }, () => assertUnchanged(target, isolationKey, previousArchive, archive.activeFingerprint, liveHiddenRowIds), undefined, candidateHiddenRowIds);
-  return saved ? 'updated' : 'unsupported_checkpoint';
+  return saved ? 'updated' : 'unsupported_checkpoint_replay';
 }
 
 /** Persist the unfilled candidate before the host can start generating or selecting again. */
@@ -471,7 +721,7 @@ export async function registerNativeSwipeTableCandidate_ACU(
     previousArchive, archive, liveFingerprint, tag, activeBody, base, detached,
     flightMode, liveHiddenRowIds,
   } = view;
-  if (activeBody === body) return 'unsupported';
+  if (activeBody === body) return 'unsupported_candidate_already_registered';
 
   const assertBase = () => assertUnchanged(target, isolationKey, previousArchive, liveFingerprint, liveHiddenRowIds);
   let baseHiddenRowIds: string[] | undefined;
@@ -481,13 +731,13 @@ export async function registerNativeSwipeTableCandidate_ACU(
       const baseReplay = await loadTableStateFromFramesV2Detailed_ACU(detached, isolationKey, REPLAY_OPTIONS);
       assertBase();
       if (baseReplay?.baseKind !== 'full_checkpoint' || baseReplay.requiresCheckpointConvergence || baseReplay.compatibilityRepairs?.length || !baseReplay.data) {
-        return 'unsupported_checkpoint';
+        return 'unsupported_checkpoint_replay';
       }
       baseData = baseReplay.data;
     }
     const flightResolved = await resolveFlightBaseHiddenRowIds(target.chat, view, isolationKey, baseData);
     assertBase();
-    if (!flightResolved.ok) return 'unsupported';
+    if (!flightResolved.ok) return 'unsupported_flight_base';
     baseHiddenRowIds = flightResolved.baseHiddenRowIds;
   }
 
@@ -508,7 +758,7 @@ export async function registerNativeSwipeTableCandidate_ACU(
     ...(flightMode.enabled ? { baseHiddenRowIds: [...(baseHiddenRowIds ?? [])] } : {}),
     entries: [...entries, nextEntry],
   };
-  if (!await publishCandidate(target, scope, detached, next, assertBase, undefined, baseHiddenRowIds)) return 'unsupported_checkpoint';
+  if (!await publishCandidate(target, scope, detached, next, assertBase, undefined, baseHiddenRowIds)) return 'unsupported_checkpoint_replay';
   const hiddenChanged = flightMode.enabled && !equal(liveHiddenRowIds ?? [], baseHiddenRowIds ?? []);
   return next.activeFingerprint === liveFingerprint && !hiddenChanged ? 'registered' : 'updated';
 }
@@ -522,7 +772,8 @@ export async function refillNativeSwipeTableCandidate_ACU(
   const { isolationKey } = scope;
   const archive = readArchive(chat, index, isolationKey);
   const liveFingerprint = fingerprint(chat, isolationKey);
-  if (!archive || archive.activeBody !== body || archive.activeFingerprint !== liveFingerprint) return 'unsupported';
+  if (!archive || archive.activeBody !== body) return 'unsupported_candidate_not_registered';
+  if (archive.activeFingerprint !== liveFingerprint) return 'unsupported_archive_stale';
   const active = archive.entries.find(entry => entry.body === body)!;
   const flightMode = getCurrentFlightModeState_ACU(chat, isolationKey);
   let liveHiddenRowIds: string[] | undefined;
@@ -531,7 +782,7 @@ export async function refillNativeSwipeTableCandidate_ACU(
     if (!validHiddenRowIds(archive.baseHiddenRowIds)
       || !validHiddenRowIds(active.hiddenRowIds)
       || !equal(normalizeHiddenRowIds(active.hiddenRowIds), liveHiddenRowIds)) {
-      return 'unsupported';
+      return 'unsupported_flight_hidden_rows';
     }
   }
   const previousArchive = message[NATIVE_SWIPE_TABLE_FIELD_ACU];
@@ -615,5 +866,5 @@ export async function refillNativeSwipeTableCandidate_ACU(
       return entry;
     }),
   };
-  return await publishCandidate(target, scope, detached, next, assertBase, changedIndices, candidateHiddenRowIds) ? 'updated' : 'unsupported_checkpoint';
+  return await publishCandidate(target, scope, detached, next, assertBase, changedIndices, candidateHiddenRowIds) ? 'updated' : 'unsupported_checkpoint_replay';
 }

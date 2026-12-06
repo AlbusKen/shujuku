@@ -1508,6 +1508,50 @@ describe('refreshMergedDataAndNotify_ACU', () => {
     expect(result?.mergedData).toEqual(expect.objectContaining({ sheet_0: expect.objectContaining({ name: '冷路径表' }) }));
   });
 
+  it('世界书子写入器失败时准确标记 degraded=true 与 worldbookRefreshFailed=true 并记 logError', async () => {
+    const mergedData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: { name: '测试表', content: [['row_id', '列1'], ['1', '值1']] },
+    };
+    mockMergeAllIndependentTables.mockResolvedValue(mergedData);
+    mockGetSortedSheetKeys.mockReturnValue(['sheet_0']);
+    mockReorderDataBySheetKeys.mockReturnValue(mergedData);
+    mockUpdateCustomTableExports.mockRejectedValueOnce(new Error('custom export write failed'));
+
+    const result = await refreshMergedDataAndNotify_ACU();
+
+    expect(result).toMatchObject({
+      degraded: true,
+      worldbookRefreshFailed: true,
+    });
+    expect(mockLogError).toHaveBeenCalledWith(
+      expect.stringContaining('世界书刷新失败'),
+      expect.any(Error),
+    );
+  });
+
+  it('世界书主可读条目写入失败时准确标记 degraded=true 与 worldbookRefreshFailed=true', async () => {
+    const mergedData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: { name: '测试表', content: [['row_id', '列1'], ['1', '值1']] },
+    };
+    mockMergeAllIndependentTables.mockResolvedValue(mergedData);
+    mockGetSortedSheetKeys.mockReturnValue(['sheet_0']);
+    mockReorderDataBySheetKeys.mockReturnValue(mergedData);
+    mockGwCreateLorebookEntries.mockRejectedValueOnce(new Error('readable create failed'));
+
+    const result = await refreshMergedDataAndNotify_ACU();
+
+    expect(result).toMatchObject({
+      degraded: true,
+      worldbookRefreshFailed: true,
+    });
+    expect(mockLogError).toHaveBeenCalledWith(
+      expect.stringContaining('世界书刷新失败'),
+      expect.any(Error),
+    );
+  });
+
 });
 
 describe('updateReadableLorebookEntry_ACU', () => {
@@ -1719,6 +1763,15 @@ describe('updateReadableLorebookEntry_ACU', () => {
 
     expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [201, 202, 203]);
     expect(mockUpdateCustomTableExports).toHaveBeenCalledWith(null, false, null);
+  });
+
+  it('外部导入模式（isImport=true）世界书写入失败时显式抛出异常而非静默假成功', async () => {
+    mockCurrentJsonTableData.value = {
+      sheet_0: { name: '导入表', content: [['row_id', '列1'], ['1', '值1']] },
+    };
+    mockGwCreateLorebookEntries.mockRejectedValueOnce(new Error('disk full'));
+
+    await expect(updateReadableLorebookEntry_ACU(true, true, 'import-book')).rejects.toThrow('disk full');
   });
 });
 

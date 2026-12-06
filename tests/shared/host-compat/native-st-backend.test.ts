@@ -156,8 +156,13 @@ describe('世界书列表与角色绑定（原生模块）', () => {
     expect(await backend.getLorebooks()).toEqual(['书A', '书B']);
 
     mockHost.document.head.appendChild = (script: any) => script.onerror();
-    const failing = createNativeStBackend_ACU(() => makeStApi());
-    await expect(failing.getLorebooks()).rejects.toMatchObject({ category: 'api_unavailable' });
+    const failing = createNativeStBackend_ACU(() => makeStApi({
+      characters: [{ name: 'Alice', avatar: 'Alice.png', data: { extensions: { world: '主书' } } }],
+      characterId: 0,
+    }));
+    await expect(failing.getLorebooks()).rejects.toMatchObject({ category: 'api_unavailable', operation: 'list' });
+    await expect(failing.getLorebookEntries('书A')).rejects.toMatchObject({ category: 'api_unavailable', operation: 'entries' });
+    await expect(failing.getCharWorldbookNames('current')).rejects.toMatchObject({ category: 'api_unavailable', operation: 'bindings' });
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 

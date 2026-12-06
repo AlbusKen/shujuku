@@ -14,6 +14,7 @@ import {
   getSubscriberCount,
   extractTag,
   formatArgs,
+  stripLogStackTrace_ACU,
   _resetForTesting,
   setDebugLogEnabled,
   setWarnLogEnabled,
@@ -154,12 +155,14 @@ describe('完整正文容量', () => {
 // clearLogs
 // ═══════════════════════════════════════════════════════════════
 describe('clearLogs', () => {
-  it('清空所有日志', () => {
-    pushLog('debug', ['[ACU]', 'test']);
-    pushLog('error', ['[ACU]', 'test2']);
+  it('清空所有日志并同步清空 _knownTags', () => {
+    pushLog('debug', ['[ACU]', '[SQL] test']);
+    pushLog('error', ['[ACU]', '[ORM] test2']);
+    expect(getKnownTags()).toEqual(['ORM', 'SQL']);
     clearLogs();
     expect(getLogCount()).toBe(0);
     expect(getAllLogs()).toEqual([]);
+    expect(getKnownTags()).toEqual([]);
   });
 });
 
@@ -225,6 +228,59 @@ describe('formatArgs', () => {
 
   it('布尔值转为字符串', () => {
     expect(formatArgs([true, false])).toBe('true false');
+  });
+
+  it('Error 保留结构化字段（code/status/httpStatus/providerCode/kind/diagnosticCode/phase）并隔离 stack', () => {
+    const err = Object.assign(new Error('rate limited'), {
+      code: 'RATE_LIMIT',
+      status: 429,
+      httpStatus: 429,
+      providerCode: 'insufficient_quota',
+      kind: 'credential',
+      diagnosticCode: 'diag_1',
+      phase: 'outline_call',
+    });
+    err.stack = 'Error: rate limited\n    at clearImportLocalStorage_ACU (index.js:10:5)\n    at callback (index.js:20:3)';
+    pushLog('error', ['[ACU]', '[AI] 请求失败:', err]);
+    const entry = getAllLogs()[0];
+    expect(entry.message).toContain('Error: rate limited');
+    expect(entry.message).toContain('code=RATE_LIMIT');
+    expect(entry.message).toContain('status=429');
+    expect(entry.message).toContain('providerCode=insufficient_quota');
+    expect(entry.message).toContain('kind=credential');
+    expect(entry.message).toContain('diagnosticCode=diag_1');
+    expect(entry.message).toContain('phase=outline_call');
+    expect(entry.message).not.toContain('clearImportLocalStorage_ACU');
+    expect(entry.stack).toContain('clearImportLocalStorage_ACU');
+  });
+
+  it('普通对象含字符串 .message 时不走 Error 分支，不剥离 code/status 等业务字段', () => {
+    const plain = { message: 'forbidden', code: 'E_FORBIDDEN', status: 403, extra: true };
+    const formatted = formatArgs([plain]);
+    expect(formatted).toBe(JSON.stringify(plain));
+    expect(formatted).toContain('"code":"E_FORBIDDEN"');
+    expect(formatted).toContain('"status":403');
+  });
+
+  it('循环 cause 不会引发栈溢出', () => {
+    const a: any = new Error('err-a');
+    const b: any = new Error('err-b');
+    a.cause = b;
+    b.cause = a;
+    expect(() => formatArgs([a])).not.toThrow();
+    const text = formatArgs([a]);
+    expect(text).toContain('err-a');
+    expect(text).toContain('err-b');
+    expect(text).toContain('[Circular]');
+  });
+
+  it('stripLogStackTrace_ACU 安全剥离嵌入式 V8 堆栈帧', () => {
+    const raw = 'Error: boom\n    at clearImportLocalStorage_ACU (app.js:12:3)\n    at agentLoop (app.js:99:1)\n保留正文';
+    const stripped = stripLogStackTrace_ACU(raw);
+    expect(stripped).toContain('Error: boom');
+    expect(stripped).toContain('保留正文');
+    expect(stripped).not.toContain('clearImportLocalStorage_ACU');
+    expect(stripped).not.toContain('agentLoop');
   });
 });
 

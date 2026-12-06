@@ -409,4 +409,19 @@ describe('ContinuationOutlinePlanner_ACU', () => {
     const rewrittenCompleted = { ...planned, outline: { ...planned.outline, nodes: [{ ...planned.outline.nodes[0], turns: [{ ...planned.outline.nodes[0].turns[0], goal: '篡改已完成轮次' }, ...planned.outline.nodes[0].turns.slice(1)] }, ...planned.outline.nodes.slice(1)] } };
     await expectCode_ACU(async () => acceptPlannedStageRevision_ACU(rewrittenCompleted, settings_ACU(), constraints), 'CONTINUATION_REPLAN_COMPLETED_PREFIX_CHANGED');
   });
+
+  it('401/403 不可重试错误立即停止重试并保留根因摘要，不吞错', async () => {
+    const authErr = Object.assign(new Error('API 请求失败: 401 — invalid key'), { status: 401 });
+    const { planner, callInternalAi } = createPlanner_ACU([authErr, tagOutline_ACU(6)]);
+    let caught: any;
+    try {
+      await planner.plan(request_ACU(settings_ACU(2)));
+    } catch (error) {
+      caught = error;
+    }
+    expect(callInternalAi).toHaveBeenCalledTimes(1);
+    expect(caught?.error?.code).toBe('CONTINUATION_INTERNAL_AI_REQUEST_FAILED');
+    expect(caught?.error?.message).toContain('invalid key');
+    expect(caught?.error?.details).toMatchObject({ status: 401 });
+  });
 });

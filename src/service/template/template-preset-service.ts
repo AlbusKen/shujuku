@@ -18,7 +18,7 @@ import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-histor
 import { buildChatSheetGuideDataFromData_ACU, buildChatSheetGuideDataFromTemplateObj_ACU, buildChatTemplateScopeStateFromCurrent_ACU, clearChatSheetGuideDataForIsolationKey_ACU, getChatSheetGuideDataForIsolationKey_ACU, getCurrentChatTemplateScopeState_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, listChatTemplatePresetEntries_ACU, migrateLegacyTemplateScopeForCurrentChat_ACU, normalizeTemplateScopeIsolationKey_ACU, normalizeTemplateScopeMode_ACU, sanitizeChatSheetsObject_ACU, sanitizeTemplateSnapshotForChat_ACU, setCurrentChatTemplateScopeState_ACU } from '../template/chat-scope';
 import { refreshMergedDataAndNotify_ACU } from '../worldbook/pipeline';
 import { safeJsonParse_ACU, safeJsonStringify_ACU } from '../../shared/json-helpers';
-import { ensureSheetOrderNumbers_ACU, logDebug_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
+import { ensureSheetOrderNumbers_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { buildDefaultExportConfig_ACU, ensureExportConfigDefaults_ACU } from '../worldbook/injection-engine';
 import {
     detectDisplayNameTranslationHazards_ACU,
@@ -72,7 +72,7 @@ function saveTemplatePresetsStore_ACU(obj: any) {
         store?.setItem?.(STORAGE_KEY_TEMPLATE_PRESETS_ACU, safeJsonStringify_ACU(obj, '{}'));
         return true;
     } catch (e) {
-        logWarn_ACU('[TemplatePresets] Failed to save:', e);
+        logError_ACU('[TemplatePresets] Failed to save:', e);
         return false;
     }
 }
@@ -452,7 +452,9 @@ export async function persistTemplateScopeSelectionState_ACU(presetName: string,
             });
             try {
                 clearChatSheetGuideDataForIsolationKey_ACU({ isolationKey: normalizedKey });
-            } catch (e) {}
+            } catch (e) {
+                logWarn_ACU('[TemplateScope] 清理当前隔离域指导表失败:', e);
+            }
             shouldSaveChat = true;
         }
     }
@@ -564,11 +566,18 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
     });
     applyTemplateScopeForCurrentChat_ACU();
 
-    try { await refreshMergedDataAndNotify_ACU(); } catch (e) {}
+    let refreshWarning = '';
+    try {
+        await refreshMergedDataAndNotify_ACU();
+    } catch (e) {
+        logError_ACU('[TemplateScope] 模板应用后刷新合并数据与世界书失败:', e);
+        refreshWarning = `模板已保存，但运行时数据刷新失败：${e instanceof Error ? e.message : String(e)}`;
+    }
     notifyTemplateRuntimeCommitted_ACU();
     const postCommitWarning = [
         typeof reconciledForGlobalSwitch?.postCommitWarning === 'string' ? reconciledForGlobalSwitch.postCommitWarning : '',
         persisted.saveWarning,
+        refreshWarning,
     ].filter(Boolean).join('\n');
     return {
         saved: true as const,
@@ -1019,14 +1028,14 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             }
         } catch (error) {
             postCommitWarnings.push(`模板已保存，但 SQLite 运行时重建失败：${error instanceof Error ? error.message : String(error)}`);
-            logWarn_ACU('[TemplateScope] 聊天模板提交成功，但 SQLite 运行时重建失败:', error);
+            logError_ACU('[TemplateScope] 聊天模板提交成功，但 SQLite 运行时重建失败:', error);
         }
     }
     try {
         await refreshMergedDataAndNotify_ACU();
     } catch (error) {
         postCommitWarnings.push(`模板已保存，但运行时数据刷新失败：${error instanceof Error ? error.message : String(error)}`);
-        logWarn_ACU('[TemplateScope] 聊天模板提交成功，但运行时刷新失败:', error);
+        logError_ACU('[TemplateScope] 聊天模板提交成功，但运行时刷新失败:', error);
     }
     const postCommitWarning = postCommitWarnings.join('；');
     return {

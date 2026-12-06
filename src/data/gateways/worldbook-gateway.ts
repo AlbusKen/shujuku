@@ -9,7 +9,7 @@
 
 import { TavernHelper_API_ACU } from '../../shared/host-api';
 import { getCharLorebooks_ACU, getCurrentCharacterWorldbookBinding_ACU } from './character-gateway';
-import { logWarn_ACU } from '../../shared/utils';
+import { logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { classifyLorebookReadError_ACU } from '../../shared/lorebook-read-error';
 
 // ═══ 可用性检查 ═══
@@ -136,15 +136,18 @@ export function isLorebookNotFoundError_ACU(error: unknown): boolean {
  * 仅 strict pipeline 与清绿灯预检使用；不改变现有宽松 CRUD 语义。
  */
 export class WorldbookHostApiUnavailableError_ACU extends Error {
-    readonly operation: 'get_entries' | 'set_entries' | 'delete_entries' | 'read_scope';
-    constructor(operation: 'get_entries' | 'set_entries' | 'delete_entries' | 'read_scope') {
+    readonly operation: 'get_entries' | 'set_entries' | 'create_entries' | 'delete_entries' | 'read_scope';
+    constructor(operation: 'get_entries' | 'set_entries' | 'create_entries' | 'delete_entries' | 'read_scope') {
         super(`WorldbookHostApiUnavailable:${operation}`);
         this.name = 'WorldbookHostApiUnavailableError_ACU';
         this.operation = operation;
     }
 }
 
-function requireTavernHelperApi_ACU(operation: 'get_entries' | 'set_entries' | 'delete_entries', method: 'getLorebookEntries' | 'setLorebookEntries' | 'deleteLorebookEntries'): void {
+function requireTavernHelperApi_ACU(
+    operation: 'get_entries' | 'set_entries' | 'create_entries' | 'delete_entries',
+    method: 'getLorebookEntries' | 'setLorebookEntries' | 'createLorebookEntries' | 'deleteLorebookEntries',
+): void {
     if (!TavernHelper_API_ACU || typeof TavernHelper_API_ACU[method] !== 'function') {
         throw new WorldbookHostApiUnavailableError_ACU(operation);
     }
@@ -179,6 +182,11 @@ export async function setLorebookEntriesRequired_ACU(bookName: string, entries: 
     await TavernHelper_API_ACU.setLorebookEntries(bookName, entries);
 }
 
+export async function createLorebookEntriesRequired_ACU(bookName: string, entries: any[]): Promise<void> {
+    requireTavernHelperApi_ACU('create_entries', 'createLorebookEntries');
+    await TavernHelper_API_ACU.createLorebookEntries(bookName, entries);
+}
+
 export async function deleteLorebookEntriesRequired_ACU(bookName: string, uids: any[]): Promise<void> {
     requireTavernHelperApi_ACU('delete_entries', 'deleteLorebookEntries');
     await TavernHelper_API_ACU.deleteLorebookEntries(bookName, uids);
@@ -191,8 +199,8 @@ export async function deleteLorebookEntriesRequired_ACU(bookName: string, uids: 
  */
 export async function setLorebookEntries_ACU(bookName: string, entries: any[]): Promise<void> {
     if (!TavernHelper_API_ACU || typeof TavernHelper_API_ACU.setLorebookEntries !== 'function') {
-        logWarn_ACU('[WorldbookGateway] setLorebookEntries 不可用，跳过');
-        return;
+        logError_ACU('[WorldbookGateway] setLorebookEntries 不可用，拒绝静默跳过写入');
+        throw new WorldbookHostApiUnavailableError_ACU('set_entries');
     }
     await TavernHelper_API_ACU.setLorebookEntries(bookName, entries);
 }
@@ -204,8 +212,8 @@ export async function setLorebookEntries_ACU(bookName: string, entries: any[]): 
  */
 export async function createLorebookEntries_ACU(bookName: string, entries: any[]): Promise<void> {
     if (!TavernHelper_API_ACU || typeof TavernHelper_API_ACU.createLorebookEntries !== 'function') {
-        logWarn_ACU('[WorldbookGateway] createLorebookEntries 不可用，跳过');
-        return;
+        logError_ACU('[WorldbookGateway] createLorebookEntries 不可用，拒绝静默跳过写入');
+        throw new WorldbookHostApiUnavailableError_ACU('create_entries');
     }
     await TavernHelper_API_ACU.createLorebookEntries(bookName, entries);
 }
@@ -217,8 +225,8 @@ export async function createLorebookEntries_ACU(bookName: string, entries: any[]
  */
 export async function deleteLorebookEntries_ACU(bookName: string, uids: any[]): Promise<void> {
     if (!TavernHelper_API_ACU || typeof TavernHelper_API_ACU.deleteLorebookEntries !== 'function') {
-        logWarn_ACU('[WorldbookGateway] deleteLorebookEntries 不可用，跳过');
-        return;
+        logError_ACU('[WorldbookGateway] deleteLorebookEntries 不可用，拒绝静默跳过删除');
+        throw new WorldbookHostApiUnavailableError_ACU('delete_entries');
     }
     await TavernHelper_API_ACU.deleteLorebookEntries(bookName, uids);
 }

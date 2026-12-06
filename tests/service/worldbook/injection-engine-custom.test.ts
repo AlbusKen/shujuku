@@ -1007,5 +1007,14 @@ describe('updateCustomTableExports_ACU', () => {
       expect(await readIndex()).toMatchObject({ uid: 9, content: '新一轮交火筛选正文' });
       expect(mockSetLorebookEntries.mock.calls.flatMap(call => call[1] || []).every((entry: any) => !('content' in entry))).toBe(true);
     });
+
+    it('throwOnFailure=true 或 isImport=true 时显式抛出异常而非静默假成功', async () => {
+      const data = setupChronicleIndexExport();
+      mockGetLorebookEntries.mockRejectedValueOnce(new Error('导出写入失败'));
+      await expect(updateCustomTableExports_ACU(data, false, null, undefined, undefined, { throwOnFailure: true })).rejects.toThrow('导出写入失败');
+
+      mockGetLorebookEntries.mockRejectedValueOnce(new Error('导入导出失败'));
+      await expect(updateCustomTableExports_ACU(data, true, 'import-book')).rejects.toThrow('导入导出失败');
+    });
   });
 });

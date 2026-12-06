@@ -10,6 +10,13 @@ import {
 } from '../ai/api-call';
 import { settings_ACU } from '../runtime/state-manager';
 
+export interface ZeroLayerCapturedPrompt_ACU {
+  readonly messages: unknown[];
+  readonly parameters: Record<string, unknown>;
+  readonly presetName: string;
+  readonly streaming: boolean;
+}
+
 export interface ZeroLayerRequestLease_ACU {
   readonly signal: AbortSignal;
   readonly presetName: string;
@@ -18,6 +25,8 @@ export interface ZeroLayerRequestLease_ACU {
   beforeDispatch(): Promise<void>;
   /** 接收完整正文并完成保存；回调成功不意味着宿主可继续入楼。 */
   commitReply(body: string): Promise<void>;
+  /** 仅捕获宿主已装配的 messages 与参数后立即放行，用于并发打标生成，不在锁内等待远端大模型。 */
+  captureOnly?(captured: ZeroLayerCapturedPrompt_ACU): void;
   /** 仅展示累计正文；不取得保存或发布资格。 */
   preview?(body: string): void;
   endPreview?(): void;
@@ -100,6 +109,16 @@ async function forward_ACU(
     }
     // 酒馆 quiet 装配固定 stream:false，不是正文的流式选择；此时沿认领时冻结的数据库流式开关。
     const requestStreaming = payload.type === 'quiet' ? streaming : payload.stream as boolean | undefined ?? streaming;
+    // 并发打标捕获模式：仅抓取宿主已装配的最终消息与参数后立即释放宿主，远端生成在锁外并发执行。
+    if (typeof lease.captureOnly === 'function') {
+      lease.captureOnly({
+        messages: structuredClone(payload.messages),
+        parameters,
+        presetName: lease.presetName,
+        streaming: requestStreaming,
+      });
+      return;
+    }
     // 在 durable dispatch 意图之前复核；非直发回退不能丢参数或重入正文拦截器。
     assertResolvedPresetDirectTransport_ACU(preset);
     await lease.beforeDispatch();

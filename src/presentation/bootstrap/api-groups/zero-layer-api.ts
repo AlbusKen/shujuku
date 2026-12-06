@@ -1,8 +1,10 @@
 import { exitZeroLayerForPage_ACU, recoverZeroLayerExitForPage_ACU,
   recoverZeroLayerAutoForPage_ACU,
   resyncZeroLayerViewForPage_ACU, bindZeroLayerGameFrameForPage_ACU,
-  submitZeroLayerInputForPage_ACU, stopZeroLayerForPage_ACU,
-  setZeroLayerEnabledForPage_ACU } from '../zero-layer-bootstrap';
+  submitZeroLayerInputForPage_ACU, submitZeroLayerConcurrentForPage_ACU,
+  commitZeroLayerPreparedTurnForPage_ACU, getZeroLayerConcurrentTasksForPage_ACU,
+  stopZeroLayerForPage_ACU, setZeroLayerEnabledForPage_ACU } from '../zero-layer-bootstrap';
+import type { ZeroLayerConcurrentSubmitOptions_ACU } from '../../../service/zero-layer/runtime';
 import type { ZeroLayerExitSelection_ACU } from '../../../service/zero-layer/exit-model';
 import { zeroLayerHistoryReader_ACU } from '../../../service/zero-layer/history-read';
 import type { ZeroLayerHistoryApi_ACU } from '../../../service/zero-layer/history-model';
@@ -19,7 +21,23 @@ export function createZeroLayerExitApi_ACU() {
     resyncZeroLayerView: () => resyncZeroLayerViewForPage_ACU(),
     bindZeroLayerGameFrame: (frame: HTMLIFrameElement, origin: string) =>
       bindZeroLayerGameFrameForPage_ACU(frame, origin),
-    submitZeroLayerInput: (input: string) => submitZeroLayerInputForPage_ACU(input),
+    submitZeroLayerInput: (
+      input: string,
+      options?: ZeroLayerConcurrentSubmitOptions_ACU & { concurrent?: boolean },
+    ) => submitZeroLayerInputForPage_ACU(input, options),
+    submitZeroLayerConcurrent: (
+      input: string,
+      options?: ZeroLayerConcurrentSubmitOptions_ACU,
+    ) => submitZeroLayerConcurrentForPage_ACU(input, options),
+    commitZeroLayerPreparedTurn: (payload: {
+      input: string;
+      body: string;
+      markerId?: string;
+      expectedSessionId?: string;
+      expectedBranchId?: string;
+      skipTableBackfill?: boolean;
+    }) => commitZeroLayerPreparedTurnForPage_ACU(payload),
+    getZeroLayerConcurrentTasks: () => getZeroLayerConcurrentTasksForPage_ACU(),
     stopZeroLayer: () => stopZeroLayerForPage_ACU(),
   };
 }

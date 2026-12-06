@@ -13,6 +13,7 @@ import {
   setLorebookEntriesRequired_ACU,
 } from '../../data/gateways/worldbook-gateway';
 import { persistTavernSettings_ACU } from '../../data/storage/tavern-storage';
+import { canPersistSettingsNow_ACU } from '../../shared/settings-load-readiness';
 import { hashUserInput_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { classifyLorebookReadError_ACU, summarizeLorebookRuntimeError_ACU } from '../../shared/lorebook-read-error';
 import { buildAgentWorldbookSnapshotSelectionSignature_ACU } from '../../shared/agent-worldbook-snapshot';
@@ -462,7 +463,9 @@ function clearLegacyPlotAgentWorldbookSnapshot_ACU(): boolean {
   if (!settings_ACU.plotSettings || typeof settings_ACU.plotSettings !== 'object') return false;
   if (!Object.prototype.hasOwnProperty.call(settings_ACU.plotSettings, 'agentWorldbookControlSnapshot')) return false;
   delete (settings_ACU.plotSettings as any).agentWorldbookControlSnapshot;
-  persistTavernSettings_ACU();
+  if (canPersistSettingsNow_ACU()) {
+    persistTavernSettings_ACU();
+  }
   return true;
 }
 

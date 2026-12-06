@@ -16,7 +16,7 @@
           :disabled="!store.hasPresets"
           placeholder="未选择 API 预设"
           @update:model-value="selectPreset"
-          @set-default="store.setDefaultPreset($event)"
+          @set-default="setDefaultPreset"
         />
         <AcuIconButton
           icon="fa-solid fa-plus"
@@ -354,7 +354,17 @@ function startCreateDraft(): void {
 }
 
 function selectPreset(name: string): void {
-  store.setActivePresetForCurrentChat(name);
+  const ok = store.setActivePresetForCurrentChat(name);
+  if (!ok) {
+    toast.error(store.lastWriteError || "切换当前聊天 API 预设失败。", { muteable: false });
+  }
+}
+
+function setDefaultPreset(name: string): void {
+  const ok = store.setDefaultPreset(name);
+  if (!ok) {
+    toast.error(store.lastWriteError || "设置默认 API 预设失败。", { muteable: false });
+  }
 }
 
 async function deletePreset(name: string): Promise<void> {
@@ -365,7 +375,10 @@ async function deletePreset(name: string): Promise<void> {
     confirmVariant: "danger",
   });
   if (!confirmed) return;
-  store.deletePreset(name);
+  const ok = store.deletePreset(name);
+  if (!ok) {
+    toast.error(store.lastWriteError || "删除 API 预设失败。", { muteable: false });
+  }
 }
 
 function presetMeta(preset: AcuV2ApiPreset): string {
@@ -403,13 +416,15 @@ function saveActiveDraft(): void {
   const preset = apiPresetFromDraft(activeDraft);
   const ok = store.savePreset(preset, activeDraftOriginalName.value);
   if (!ok) {
-    activeDraftError.value = "预设保存失败。";
+    activeDraftError.value = store.lastWriteError || "预设保存失败。";
+    toast.error(activeDraftError.value, { muteable: false });
     return;
   }
   if (formMode.value === "create") {
     const activateOk = store.setActivePresetForCurrentChat(preset.name);
     if (!activateOk) {
-      activeDraftError.value = "预设已保存，但切换为当前聊天预设失败。";
+      activeDraftError.value = store.lastWriteError || "预设已保存，但切换为当前聊天预设失败。";
+      toast.error(activeDraftError.value, { muteable: false });
       return;
     }
   }

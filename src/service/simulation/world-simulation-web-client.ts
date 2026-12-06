@@ -1,4 +1,5 @@
 import { getHostRequestHeaders_ACU } from '../../data/gateways/ai-gateway';
+import { abortWithReason_ACU, getAbortReason_ACU } from '../../shared/abort-signal';
 import { isTauriTavernHost_ACU } from '../../shared/host-detect';
 import { WORLD_SIMULATION_WEB_PROVIDERS_ACU, type WorldSimulationWebProvider_ACU, type WorldSimulationWebResearchSettings_ACU } from './model';
 
@@ -30,8 +31,28 @@ export function evaluateWorldSimulationWebUrl_ACU(raw: string, extra: string): s
 export class WorldSimulationWebClient_ACU {
   constructor(private readonly fetcher: typeof fetch = (input, init) => globalThis.fetch(input, init)) {}
   private async fetch_ACU(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 20000);
-    try { return await this.fetcher(input, { ...init, signal: controller.signal }); } finally { clearTimeout(timer); }
+    const controller = new AbortController();
+    const outerSignal = init?.signal ?? null;
+    const onOuterAbort = () => abortWithReason_ACU(controller, getAbortReason_ACU(outerSignal, '请求已中止'));
+    if (outerSignal?.aborted) {
+      onOuterAbort();
+    } else if (outerSignal) {
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      const timeoutError = new Error('请求超时（20s）');
+      timeoutError.name = 'TimeoutError';
+      abortWithReason_ACU(controller, timeoutError);
+    }, 20000);
+    try {
+      return await this.fetcher(input, { ...init, signal: controller.signal });
+    } catch (error) {
+      if (controller.signal.aborted) throw getAbortReason_ACU(controller.signal, '请求已中止');
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
+    }
   }
   private async visit_ACU(url: string): Promise<{ ok: true; text: string } | { ok: false; note: string }> {
     // TauriTavern 只提供 /api/search/searxng，其余转发路径直接报告宿主不支持。
