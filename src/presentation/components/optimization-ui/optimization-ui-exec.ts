@@ -240,7 +240,7 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
         showToastr_ACU('success', '优化已应用');
       } else {
         jQuery_API_ACU(this).prop('disabled', false).text('应用优化');
-        showToastr_ACU('error', '应用失败');
+        showToastr_ACU('error', '应用优化失败：未能将结果写回当前聊天消息，请检查聊天状态后重试。');
       }
     });
   }
@@ -338,15 +338,18 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
           ensureOptimizationNotCancelled_ACU();
           
           if (!result.success) {
-            logDebug_ACU(`[正文优化] 第 ${loop} 轮优化失败:`, result.error);
+            const errorDetail = result.error || '未知错误';
+            logError_ACU(`[正文优化] 第 ${loop} 轮优化失败:`, errorDetail);
             if (loop === 1) {
               if (config.seamlessMode) {
                 hideOptimizationOverlay_ACU();
               } else {
                 hideOptimizationProgressToast_ACU();
               }
+              showToastr_ACU('error', `正文优化失败：${errorDetail}`);
               return false;
             }
+            showToastr_ACU('warning', `正文优化第 ${loop} 轮失败（${errorDetail}），将仅应用前 ${loop - 1} 轮结果。`);
             break;
           }
           
@@ -380,12 +383,17 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
           return true;
         }
         
-        await replaceChatMessage_ACU(messageIndex, finalOptimizedContent);
+        const replaced = await replaceChatMessage_ACU(messageIndex, finalOptimizedContent);
         
         if (config.seamlessMode) {
           hideOptimizationOverlay_ACU();
         } else {
           hideOptimizationProgressToast_ACU();
+        }
+
+        if (!replaced) {
+          showToastr_ACU('error', '正文优化已生成，但写回聊天消息失败，请检查聊天状态后重试。');
+          return false;
         }
         
         if (config.showDiff && !config.seamlessMode) {
@@ -404,7 +412,7 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
         return await executeContentOptimizationWithConfirm_ACU(messageIndex, content, userMessage, loopCount);
       }
       
-    } catch (error) {
+    } catch (error: any) {
       if (contentOptimizationAbortRequested_ACU || error?.message === '用户终止正文优化') {
         logDebug_ACU('[正文优化] 用户已取消正文优化');
         return false;
@@ -415,6 +423,7 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
       } else {
         hideOptimizationProgressToast_ACU();
       }
+      showToastr_ACU('error', `正文优化执行失败：${error?.message || '未知错误'}`);
       return false;
     } finally {
       hideOptimizationOverlay_ACU();
@@ -504,7 +513,12 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
             resolve(nextResult);
           } else {
             // 所有轮次完成，应用最终结果。
-            await replaceChatMessage_ACU(messageIndex, result.optimizedContent);
+            const replaced = await replaceChatMessage_ACU(messageIndex, result.optimizedContent);
+            if (!replaced) {
+              showToastr_ACU('error', '正文优化已生成，但写回聊天消息失败，请检查聊天状态后重试。');
+              resolve(false);
+              return;
+            }
             showToastr_ACU('success', `正文优化完成，共 ${totalLoops} 轮优化，累计 ${newTotalOptimizations.length} 处改进`);
             resolve(true);
           }

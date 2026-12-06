@@ -91,7 +91,7 @@
           :open="expandedHistoryStageIds.has(stage.stageId)"
           @toggle="onHistoryStageToggle(stage.stageId, $event)"
         >
-          <summary>第 {{ stage.stageNumber }} 阶段 · {{ stage.status }} · {{ stage.completedTurns }} / {{ stageTotalTurns(stage) }} 轮</summary>
+          <summary>第 {{ stage.stageNumber }} 阶段 · {{ formatContinuationStageStatus(stage.status) }} · {{ stage.completedTurns }} / {{ stageTotalTurns(stage) }} 轮</summary>
           <template v-if="expandedHistoryStageIds.has(stage.stageId)">
           <template v-for="revision in [displayRevision(stage)]" :key="revision?.revision ?? 'no-revision'">
             <section v-if="revision" class="acu-v2-continuation-materials__outline-summary">
@@ -106,7 +106,7 @@
           <details v-if="olderRevisions(stage).length" class="acu-v2-continuation-materials__history">
             <summary>旧 revision（{{ olderRevisions(stage).length }}）</summary>
             <details v-for="revision in olderRevisions(stage)" :key="revision.revision" class="acu-v2-continuation-materials__history-revision">
-              <summary>revision {{ revision.revision }} · {{ revision.reason }} · {{ revision.outline.title }}</summary>
+              <summary>修订 {{ revision.revision }} · {{ formatContinuationRevisionReason(revision.reason) }} · {{ revision.outline.title }}</summary>
               <ol class="acu-v2-continuation-materials__list"><li v-for="node in revision.outline.nodes" :key="node.id"><strong>{{ node.title }}</strong>：{{ node.goal }}</li></ol>
             </details>
           </details>
@@ -451,6 +451,7 @@ import AcuButton from './_lib/AcuButton.vue';
 import AcuTextarea from './_lib/AcuTextarea.vue';
 import UserRequirementsEditor from './UserRequirementsEditor.vue';
 import { useContinuationMaterials, CONTINUATION_MATERIAL_MODULE_LABELS_ACU } from '../composables/useContinuationMaterials';
+import { formatContinuationRevisionReason, formatContinuationStageStatus } from '../copy/error-enum-labels';
 
 import type { ContinuationStage_ACU, ContinuationTask_ACU, StageOutline_ACU, StageRevision_ACU } from '../../service/continuation/model'; // arch-ok: 仅类型导入，用于 props 标注，编译后无运行时依赖
 import type { AgentWritableModule_ACU } from '../../service/continuation/agent/agent-model'; // arch-ok: 仅类型导入，用于 emits 与分栏记录标注，编译后无运行时依赖

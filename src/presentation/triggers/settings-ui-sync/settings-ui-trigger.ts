@@ -454,11 +454,17 @@ export function cancelPendingAutoFillEvent_ACU(): void {
         failedGroupCount: result.failedGroups, diagnosticCode: result.diagnosticCode,
       });
     }
-    if (!result.aborted && result.failedGroups > 0) {
+    if (!result.aborted && (result.failedGroups > 0 || result.success === false)) {
         const firstError = Array.isArray(result.errors) && result.errors.length > 0 ? result.errors[0] : '';
-        showToastr_ACU('warning', firstError
-            ? `并发分组更新有 ${result.failedGroups} 组失败：${firstError}`
-            : `并发分组更新有 ${result.failedGroups} 组失败，请查看日志。`);
+        const errorCode = typeof result.diagnosticCode === 'string' && result.diagnosticCode.trim()
+            ? result.diagnosticCode.trim()
+            : undefined;
+        const message = result.failedGroups > 0
+            ? (firstError
+                ? `并发分组更新有 ${result.failedGroups} 组失败：${firstError}`
+                : `并发分组更新有 ${result.failedGroups} 组失败，请查看「高级工具 → 运行日志」。`)
+            : (firstError || '自动填表未完成，请查看「高级工具 → 运行日志」。');
+        showToastr_ACU('error', message, errorCode ? { code: errorCode } : {});
     }
     if (result.postCommitWarnings?.length) {
         showToastr_ACU('warning', [...new Set(result.postCommitWarnings.map(warning => warning.message))].join('\n'));

@@ -19,7 +19,7 @@ export const contentReplaceCopy = {
     preset: {
       title: "正文替换预设",
       description:
-        "下拉框切换正文替换预设，点星标设为全局默认。内置默认预设无法修改，请使用“从默认新建”。",
+        "通过下拉框切换正文替换预设。内置默认预设无法修改，请使用“从默认新建”。",
     },
     filter: {
       title: "标签筛选",

@@ -145,7 +145,7 @@ export const dashboardCopy = {
     },
     missingDdlBadge: "模板未适配",
     missingDdlSummary(count: number, total: number, names: string): string {
-      return `当前是 SQLite 模式，但有 ${count}/${total} 张表 SQL 语法不完整：${names}。请去“表格模板”里补齐，或切回原生 JSON。`;
+      return `当前是 SQLite 模式，但有 ${count}/${total} 张表 SQL 语法不完整：${names}。请去“填表工作台 → 表格模板预设 → 打开可视化表格编辑器”里补齐，或切回原生 JSON。`;
     },
     invalidDdlBadge: "模板不适配",
     invalidDdlSummary(count: number, total: number, names: string): string {
@@ -174,10 +174,10 @@ export const dashboardCopy = {
     readFailedSummary(message: string): string {
       return `交火向量配置读取失败：${message}。`;
     },
-    readFailedFallback: "请到填表工作台重新检查向量服务配置",
-    missingEmbeddingEndpoint: "缺少“向量化URL”",
-    missingEmbeddingModel: "缺少“向量化模型名”",
-    rerankPairRequired: "“重排 URL”和“重排模型名”必须同时填写，或同时留空。",
+    readFailedFallback: "请到“填表模式”重新检查向量服务配置",
+    missingEmbeddingEndpoint: "缺少“Embedding → URL”",
+    missingEmbeddingModel: "缺少“Embedding → 模型名”",
+    rerankPairRequired: "“Rerank → URL”和“Rerank → 模型名”需要配对填写完整（向量表格模式必填）。",
   },
   logs: {
     title: "运行日志",

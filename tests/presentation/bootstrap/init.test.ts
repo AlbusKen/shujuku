@@ -1936,7 +1936,7 @@ describe('发送前处理楼层生命周期', () => {
     expect(JSON.stringify(vi.mocked(logError_ACU).mock.calls)).not.toContain(finalMessage);
     expect(JSON.stringify(vi.mocked(logError_ACU).mock.calls)).not.toContain('敏感载荷');
     const { showToastr_ACU } = await import('../../../src/presentation/theme/toast');
-    expect(showToastr_ACU).toHaveBeenCalledWith('warning', '剧情最终指令未能写入输入框，正文发送已停止。', '剧情推进');
+    expect(showToastr_ACU).toHaveBeenCalledWith('error', '剧情最终指令未能写入输入框，正文发送已停止。', '剧情推进');
   });
 
   it.each(['textarea', 'floor'])('伪装建不起来（%s）时按解除伪装继续：原文留在输入框，规划照常沿原请求发送', async failure => {

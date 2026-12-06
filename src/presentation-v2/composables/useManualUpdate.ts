@@ -32,6 +32,8 @@ import { refreshMergedDataAndNotify_ACU } from '../../service/worldbook/pipeline
 import { getCurrentCharPrimaryLorebook_ACU } from '../../service/worldbook/worldbook-service';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { getNoticeHubSnapshot_ACU } from '../../shared/notice-hub';
+import { logError_ACU } from '../../shared/utils';
+import { formatErrorDetail, formatManualUpdateDiagnosticMessage } from '../copy/error-enum-labels';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
 
@@ -268,15 +270,16 @@ export function useManualUpdate(): ManualUpdateState {
     progressToastId = toast.info(text, progressToastOptions(onAbort));
   }
 
-  function finishToast(kind: MessageKind, text: string): void {
+  function finishToast(kind: MessageKind, text: string, code?: string): void {
+    const options = code ? { muteable: false as const, code } : { muteable: false as const };
     if (progressToastId) {
-      if (toast.update(progressToastId, kind, text, { muteable: false })) {
+      if (toast.update(progressToastId, kind, text, options)) {
         progressToastId = null;
         return;
       }
       progressToastId = null;
     }
-    toast[kind](text, { muteable: false });
+    toast[kind](text, options);
   }
 
   function requestAbort(): void {
@@ -557,10 +560,16 @@ export function useManualUpdate(): ManualUpdateState {
                 : ''}${result.postCommitWarnings?.length
                   ? `\n${[...new Set(result.postCommitWarnings.map(warning => warning.message))].join('\n')}`
                   : ''}`
-          : (abortRequested ? '手动填表任务已由用户终止。' : (result.error || '手动填表失败。')),
+          : (abortRequested
+              ? '手动填表任务已由用户终止。'
+              : (result.diagnosticCode
+                  ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '手动填表失败')
+                  : (result.error || '手动填表失败。'))),
+        result.success || abortRequested ? undefined : result.diagnosticCode,
       );
     } catch (error: any) {
-      finishToast('error', error?.message || '手动填表执行异常。');
+      logError_ACU('[ACU-V2] runManualUpdate failed', error);
+      finishToast('error', `手动填表执行异常：${formatErrorDetail(error)}`);
     } finally {
       manualUpdateBusy.value = false;
       refresh();
@@ -690,18 +699,32 @@ export function useManualUpdate(): ManualUpdateState {
       } else if (result.outcome === 'progress_metadata_failed') {
         finishToast('warning', '内容已经写入表格，但进度记录没保存成功。这不影响已填的内容，下次补填时会先把进度补记上，不会重填这次写好的部分。');
       } else if (result.outcome === 'integrity_failed') {
-        finishToast('error', '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。可以到「数据管理」里做一次数据恢复检查。详细信息可在运行日志里查看。');
+        const msg = result.diagnosticCode
+          ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '写入后校验未通过')
+          : (result.error
+              ? `写入后发现数据不一致（${result.error}），已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。`
+              : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。详细信息可在「高级工具 → 运行日志」查看。');
+        finishToast('error', msg, result.diagnosticCode);
       } else if (result.outcome === 'blocked') {
-        finishToast('error', '为了不覆盖已有内容，这次追平在开始前停下了。可以先到「数据管理」里的数据恢复检查看一下。');
+        const msg = result.diagnosticCode
+          ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '这次追平在开始前停下了')
+          : (result.error
+              ? `为了不覆盖已有内容，这次追平在开始前停下了：${result.error}。可以先到「数据管理」→「诊断 V2 数据恢复」检查。`
+              : '为了不覆盖已有内容，这次追平在开始前停下了。可以先到「数据管理」→「诊断 V2 数据恢复」检查。');
+        finishToast('error', msg, result.diagnosticCode);
       } else if (result.outcome === 'stopped' || catchUpAbortController.signal.aborted) {
         finishToast('warning', `追平已停止；已经写好的 ${result.committedBucketCount || 0} 段保留了。`);
       } else if (result.success) {
         finishToast('success', `追平完成，共写入 ${result.committedBucketCount || 0} 段。`);
       } else {
-        finishToast('error', '追平没有完成，请稍后再试。');
+        const msg = result.diagnosticCode
+          ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '追平没有完成')
+          : (result.error ? `追平没有完成：${result.error}` : '追平没有完成，请稍后再试。');
+        finishToast('error', msg, result.diagnosticCode);
       }
-    } catch {
-      finishToast('error', '追平过程中出错了，请稍后再试。');
+    } catch (error) {
+      logError_ACU('[ACU-V2] runManualCatchUp failed', error);
+      finishToast('error', `追平过程中出错了：${formatErrorDetail(error)}`);
     } finally {
       catchUpAbortController = null;
       catchUpBusy.value = false;

@@ -1,7 +1,7 @@
 export const developerCopy = {
   panels: {
     gatedFields: {
-      title: "开发者 gated 字段",
+      title: "开发者专属开关",
       description:
         "集中管理开发者专属功能。默认关闭，不建议无经验用户开启。",
     },

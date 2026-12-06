@@ -244,7 +244,7 @@ export function useImportFlow(): UseImportFlow {
   async function clearImportedEntries(): Promise<void> {
     const target = await resolveTargetLorebook(store.worldbookTarget);
     if (!target) {
-      notify('error', '无法清除导入条目：未设置数据注入目标。');
+      notify('error', '无法清除导入条目：未设置写入目标。');
       return;
     }
     store.setBusy(true);
@@ -267,7 +267,7 @@ export function useImportFlow(): UseImportFlow {
   async function deleteImportedEntries(): Promise<void> {
     const target = await resolveTargetLorebook(store.worldbookTarget);
     if (!target) {
-      notify('error', '无法删除注入条目：未设置导入数据注入目标世界书。');
+      notify('error', '无法删除写入条目：未设置外部导入写入目标世界书。');
       return;
     }
     store.setBusy(true);
@@ -319,7 +319,7 @@ export function useImportFlow(): UseImportFlow {
 
     const target = await resolveTargetLorebook(store.worldbookTarget);
     if (!target) {
-      notify('error', '无法注入：未设置导入数据注入目标世界书。');
+      notify('error', '无法写入：未设置外部导入写入目标世界书。');
       return;
     }
 
@@ -328,7 +328,7 @@ export function useImportFlow(): UseImportFlow {
       ? store.selectedSheetKeys.slice()
       : store.availableSheetKeys.slice();
     if (store.hasTableSelection && selectedSheetKeys.length === 0) {
-      notify('error', '未选择任何表格，无法注入。请先在"注入表选择"中勾选至少一个表。');
+      notify('error', '未选择任何表格，无法写入。请先在“写入表格选择”中勾选至少一个表。');
       return;
     }
 
@@ -398,7 +398,7 @@ export function useImportFlow(): UseImportFlow {
           status.currentIndex = i;
           await importTempSet_ACU(STORAGE_KEY_IMPORTED_STATUS_ACU, JSON.stringify(status));
           await store.refreshStaging();
-          notify('error', `分块 ${i + 1}/${allChunks.length} 处理失败，已保存断点。${lastError || '请稍后点击继续注入。'}`, { muteable: false });
+          notify('error', `分块 ${i + 1}/${allChunks.length} 处理失败，已保存断点。${lastError || '请稍后点击继续写入。'}`, { muteable: false });
           return;
         }
 

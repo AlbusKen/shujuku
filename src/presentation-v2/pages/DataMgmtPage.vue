@@ -6,6 +6,32 @@
 
     <AcuPanelGrid class="acu-v2-data-mgmt-page__layout">
       <div class="acu-v2-data-mgmt-page__panel-stack">
+        <AcuPanel
+          v-if="flow.profileRecoveryCodes.value.length > 0"
+          data-testid="profile-recovery-panel"
+          title="配置档找回"
+          description="检测到全局配置索引缺失，但本地仍保留已有配置档。请选择一个配置档恢复，恢复后即可解除设置写入保护。"
+        >
+          <div class="acu-v2-data-mgmt-page__form-stack">
+            <div
+              v-for="code in flow.profileRecoveryCodes.value"
+              :key="code || '__default__'"
+              class="acu-v2-data-mgmt-page__history-item"
+            >
+              <span class="acu-v2-data-mgmt-page__history-code">{{ code || '默认配置档' }}</span>
+              <AcuButton
+                size="sm"
+                variant="primary"
+                :disabled="!!flow.busyAction.value || runtimeDiagnostic.busy.value"
+                :loading="flow.busyAction.value === 'recover-profile'"
+                @click="onRecoverProfileCode(code)"
+              >
+                切换并恢复
+              </AcuButton>
+            </div>
+          </div>
+        </AcuPanel>
+
         <AcuPanel v-if="SHOW_LEGACY_DATA_MGMT_UI"
           :title="dataMgmtCopy.panels.isolation.title"
           :description="dataMgmtCopy.panels.isolation.description"
@@ -156,12 +182,12 @@
           >
             <h3 id="acu-mixed-storage-title" class="acu-v2-data-mgmt-page__section-title">混合存储决议</h3>
             <p class="acu-v2-data-mgmt-page__section-description">
-              当前聊天同时存在旧版与新版数据。决议：{{ flow.mixedStorageDecision.value.kind }}。
+              当前聊天同时存在旧版与新版数据。决议：<span :title="flow.mixedStorageDecision.value.kind">{{ formatMixedStorageDecisionKind(flow.mixedStorageDecision.value.kind) }}</span>。
               <template v-if="flow.mixedStorageDecision.value.diagnosticCodes.length">
-                诊断：{{ flow.mixedStorageDecision.value.diagnosticCodes.join('、') }}。
+                诊断：<span :title="flow.mixedStorageDecision.value.diagnosticCodes.join(', ')">{{ formatMixedStorageDiagnosticCodes(flow.mixedStorageDecision.value.diagnosticCodes).join('、') }}</span>。
               </template>
               <template v-if="flow.mixedStorageDecision.value.anchorStatus || flow.mixedStorageDecision.value.replayStatus">
-                锚点：{{ flow.mixedStorageDecision.value.anchorStatus }}；回放：{{ flow.mixedStorageDecision.value.replayStatus }}；
+                锚点：<span :title="flow.mixedStorageDecision.value.anchorStatus">{{ formatMixedStorageAnchorStatus(flow.mixedStorageDecision.value.anchorStatus) }}</span>；回放：<span :title="flow.mixedStorageDecision.value.replayStatus">{{ formatMixedStorageReplayStatus(flow.mixedStorageDecision.value.replayStatus) }}</span>；
                 静态表数：{{ flow.mixedStorageDecision.value.staticSheetKeyCount }}。
               </template>
               建议先各自导出备份，再按当前方案确认提交。
@@ -198,11 +224,11 @@
             <h3 id="acu-v2-recovery-title" class="acu-v2-data-mgmt-page__section-title">V2 数据恢复诊断</h3>
             <p class="acu-v2-data-mgmt-page__section-description">
               {{ flow.v2RecoverySummary.value.message }}
-              恢复仅使用服务端冻结候选，不会从页面读取或提交可编辑表格数据。
+              恢复仅使用系统校验锁定的候选，不会从页面读取或提交可编辑表格数据。
             </p>
             <div class="acu-v2-data-mgmt-page__checkpoint-actions">
               <AcuButton block :disabled="!!flow.busyAction.value || runtimeDiagnostic.busy.value" @click="flow.exportV2RecoveryBackups">
-                导出已保存的原始 frame 备份
+                导出原始数据帧备份
               </AcuButton>
               <AcuButton
                 v-if="flow.v2RecoverySummary.value.status === 'recoverable_repaired_checkpoint' || flow.v2RecoverySummary.value.status === 'recoverable_temporary_sheet_anchor' || flow.v2RecoverySummary.value.status === 'recoverable_redundant_full_checkpoint' || flow.v2RecoverySummary.value.status === 'recoverable_from_recovery_backup'"
@@ -246,8 +272,20 @@
               <div v-for="diagnostic in flow.v2IsolationDiagnostics.value" :key="diagnostic.isolationKey" class="acu-v2-data-mgmt-page__history-item">
                 <strong>{{ diagnostic.isolationKey || '默认隔离域' }}</strong>
                 <p>{{ diagnostic.message }}</p>
-                <p v-if="!diagnostic.isCurrentIsolation">请切换到该隔离域后重新诊断；当前恢复提交不会跨隔离域执行。</p>
-                <p v-else-if="diagnostic.status.startsWith('recoverable_')">当前隔离域存在可恢复候选，请使用下方“诊断 V2 数据恢复”生成可提交计划。</p>
+                <template v-if="!diagnostic.isCurrentIsolation">
+                  <p>当前恢复提交不会跨隔离域执行；可先切换到该隔离域并重新诊断。</p>
+                  <AcuButton
+                    size="sm"
+                    variant="primary"
+                    data-testid="switch-isolation-diagnose-btn"
+                    :disabled="!!flow.busyAction.value || runtimeDiagnostic.busy.value"
+                    :loading="flow.busyAction.value === 'switch-and-prepare-v2-recovery'"
+                    @click="onSwitchIsolationAndDiagnose(diagnostic.isolationKey)"
+                  >
+                    切换到该隔离域并诊断
+                  </AcuButton>
+                </template>
+                <p v-else-if="diagnostic.status.startsWith('recoverable_')">当前隔离域存在可恢复候选，请点击下方「诊断 V2 数据恢复」生成可提交计划。</p>
               </div>
             </div>
           </section>
@@ -261,12 +299,12 @@
             </h3>
             <p class="acu-v2-data-mgmt-page__meta">{{ dataMgmtCopy.panels.backup.sqliteRuntime.description }}</p>
             <dl class="acu-v2-data-mgmt-page__runtime-health" data-testid="sqlite-runtime-health">
-              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.status }}</dt><dd>{{ runtimeDiagnostic.health.value.status }}</dd></div>
-              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.expectedMode }}</dt><dd>{{ runtimeDiagnostic.health.value.expectedMode }}</dd></div>
-              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.activeMode }}</dt><dd>{{ runtimeDiagnostic.health.value.activeMode || dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.unavailable }}</dd></div>
-              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.source }}</dt><dd>{{ runtimeDiagnostic.health.value.source || dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.unavailable }}</dd></div>
+              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.status }}</dt><dd :title="runtimeDiagnostic.health.value.status">{{ formatSqliteRuntimeStatus(runtimeDiagnostic.health.value.status) }}</dd></div>
+              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.expectedMode }}</dt><dd :title="runtimeDiagnostic.health.value.expectedMode">{{ formatStorageModeLabel(runtimeDiagnostic.health.value.expectedMode) }}</dd></div>
+              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.activeMode }}</dt><dd :title="runtimeDiagnostic.health.value.activeMode || undefined">{{ runtimeDiagnostic.health.value.activeMode ? formatStorageModeLabel(runtimeDiagnostic.health.value.activeMode) : dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.unavailable }}</dd></div>
+              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.source }}</dt><dd :title="runtimeDiagnostic.health.value.source">{{ runtimeDiagnostic.health.value.source ? formatSqliteRuntimeSource(runtimeDiagnostic.health.value.source) : dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.unavailable }}</dd></div>
               <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.loadToken }}</dt><dd>{{ runtimeDiagnostic.health.value.loadToken }}</dd></div>
-              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.failureCode }}</dt><dd>{{ runtimeDiagnostic.health.value.failureCode || dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.unavailable }}</dd></div>
+              <div><dt>{{ dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.failureCode }}</dt><dd :title="runtimeDiagnostic.health.value.failureCode">{{ runtimeDiagnostic.health.value.failureCode ? formatSqliteRuntimeFailureCode(runtimeDiagnostic.health.value.failureCode) : dataMgmtCopy.panels.backup.sqliteRuntime.healthSnapshot.unavailable }}</dd></div>
             </dl>
             <div v-if="runtimeDiagnostic.isVisible.value" class="acu-v2-data-mgmt-page__checkpoint-actions">
               <AcuButton
@@ -405,7 +443,9 @@
             <p class="acu-v2-data-mgmt-page__meta">
               {{ flow.hasDeleteSheetSelection.value
                 ? `当前已限定 ${flow.deleteSheetKeys.value.length} 张表：${flow.selectedDeleteSheetNames.value.join('、')}。按表删除不会硬清空，即便范围覆盖全部楼层。`
-                : '楼层范围同时作用于两个删除按钮。「删除所有本地数据」在范围覆盖全部 AI 楼层时执行硬清空，范围为局部时只删除对应楼层的填表数据。' }}
+                : (SHOW_LEGACY_DATA_MGMT_UI
+                    ? '楼层范围同时作用于两个删除按钮。「删除所有本地数据」在范围覆盖全部 AI 楼层时执行硬清空，范围为局部时只删除对应楼层的填表数据。'
+                    : '「删除所有本地数据」在范围覆盖全部 AI 楼层时执行硬清空，范围为局部时只删除对应楼层的填表数据。') }}
             </p>
 
           <div
@@ -475,6 +515,16 @@ import {
   type ResetDefaultsCleanupOptions,
 } from "../composables/useDataManagement";
 import { dataMgmtCopy } from "../copy/data-mgmt-copy";
+import {
+  formatMixedStorageAnchorStatus,
+  formatMixedStorageDecisionKind,
+  formatMixedStorageDiagnosticCodes,
+  formatMixedStorageReplayStatus,
+  formatSqliteRuntimeFailureCode,
+  formatSqliteRuntimeSource,
+  formatSqliteRuntimeStatus,
+  formatStorageModeLabel,
+} from "../copy/error-enum-labels";
 import { useDialogStore } from "../stores/dialog-store";
 import type { MixedStorageCommitAction_ACU } from "../../shared/models/mixed-storage-commit-action";
 
@@ -551,6 +601,16 @@ async function onApplyIsolation(): Promise<void> {
   await flow.applyIsolation();
 }
 
+async function onRecoverProfileCode(code: string): Promise<void> {
+  if (runtimeDiagnostic.busy.value) return;
+  await flow.recoverProfileCode(code);
+}
+
+async function onSwitchIsolationAndDiagnose(isolationKey: string): Promise<void> {
+  if (runtimeDiagnostic.busy.value) return;
+  await flow.switchIsolationAndPrepareV2Recovery(isolationKey);
+}
+
 async function onRemoveHistory(code: string): Promise<void> {
   if (runtimeDiagnostic.busy.value) return;
   await flow.removeHistory(code);
@@ -590,8 +650,8 @@ async function onImportTableCheckpoint(file: File): Promise<void> {
   if (runtimeDiagnostic.busy.value) return;
   const checkpoint = await flow.parseTableCheckpoint(file);
   if (!checkpoint) return;
-  const sourceStorageMode = checkpoint.source.storageMode;
-  const targetStorageMode = flow.getCheckpointTargetStorageMode();
+  const sourceStorageMode = formatStorageModeLabel(checkpoint.source.storageMode);
+  const targetStorageMode = formatStorageModeLabel(flow.getCheckpointTargetStorageMode());
   const confirmed = await dialogStore.confirm({
     title: "恢复当前聊天 Checkpoint",
     message: `导入将清空当前聊天全部 AI 楼层、所有隔离标识的本地表格数据。
@@ -699,7 +759,7 @@ async function onCommitMixedStorageDecision(action: MixedStorageCommitAction_ACU
   const confirmed = await dialogStore.confirm({
     title: isMerge ? '提交混合存储合并候选' : '保留 V2 数据并清理 legacy',
     message: isMerge
-      ? '将只提交服务端冻结且已审计通过的合并候。页面不会提交任何可编辑表格数据。确认继续？'
+      ? '将只提交系统校验锁定且已审计通过的合并候选。页面不会提交任何可编辑表格数据。确认继续？'
       : '将保留已验证的 V2 数据并清理冗余 legacy-v1 数据。确认继续？',
     confirmLabel: isMerge ? '继续提交候选' : '保留 V2',
     confirmVariant: 'danger',
@@ -708,7 +768,7 @@ async function onCommitMixedStorageDecision(action: MixedStorageCommitAction_ACU
   if (isMerge) {
     const secondConfirmed = await dialogStore.confirm({
       title: '再次确认合并候选',
-      message: '候选内容以服务端冻结决议为准；提交后不会用 legacy 数据覆盖 V2。确认提交？',
+      message: '候选内容以系统校验锁定的决议为准；提交后不会用 legacy 数据覆盖 V2。确认提交？',
       confirmLabel: '确认提交候选',
       confirmVariant: 'danger',
     });
@@ -732,10 +792,10 @@ async function onCommitV2Recovery(mode: V2RecoveryCommitMode): Promise<void> {
         ? '固化兼容回放为过渡根'
         : '应用 V2 Checkpoint 修复',
     message: isOrphan
-      ? '将只提交服务端冻结的无锚点 data_replace 候选。原始 frame 会保留为隔离备份，页面不会提交任何可编辑表格数据。确认继续？'
+      ? '将只提交系统校验锁定的无锚点 data_replace 候选。原始 frame 会保留为隔离备份，页面不会提交任何可编辑表格数据。确认继续？'
       : isCompatFixation
         ? '将把当前兼容宽容回放的读取结果写成严格可回放的过渡根（写在消息 tagData，不改写任何 storage frame）。固化后写入与追平恢复正常；原始历史仍完整保留。确认继续？'
-        : '将只提交服务端冻结且已审计通过的 Checkpoint 修复候选。原始 frame 会保留为隔离备份。确认继续？',
+        : '将只提交系统校验锁定且已审计通过的 Checkpoint 修复候选。原始 frame 会保留为隔离备份。确认继续？',
     confirmLabel: isOrphan ? '继续恢复' : isCompatFixation ? '固化' : '应用修复',
     confirmVariant: 'danger',
   });
@@ -743,7 +803,7 @@ async function onCommitV2Recovery(mode: V2RecoveryCommitMode): Promise<void> {
   if (isOrphan) {
     const secondConfirmed = await dialogStore.confirm({
       title: '再次确认无锚点恢复',
-      message: '无锚点 data_replace 会被提升为新的 full checkpoint。恢复内容完全以服务端冻结候选为准。确认提交？',
+      message: '无锚点 data_replace 会被提升为新的 full checkpoint。恢复内容完全以系统校验锁定的候选为准。确认提交？',
       confirmLabel: '确认提交恢复',
       confirmVariant: 'danger',
     });

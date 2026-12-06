@@ -66,8 +66,8 @@ const toggles = computed<DeveloperFieldItem[]>(() => [
   },
   {
     key: "legacyUiMenuVisible",
-    label: "旧 UI 入口",
-    description: "在酒馆扩展菜单中显示旧版 UI 入口。默认隐藏，新界面出问题时可临时开启。",
+    label: "扩展菜单备用入口",
+    description: "在酒馆扩展菜单中显示额外快捷入口（打开的仍是当前界面）。默认隐藏，需要时可开启。",
     value: devOptions.legacyUiMenuVisible.value,
   },
 ]);

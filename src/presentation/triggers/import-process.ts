@@ -46,21 +46,21 @@ export   async function processImportedTxtAsUpdates_ACU() {
       // 先获取导入目标世界书
       const importTargetLorebook = await getImportWorldbookTarget_ACU();
       if (!importTargetLorebook) {
-          showToastr_ACU('error', '无法注入：未设置导入数据注入目标世界书。');
+          showToastr_ACU('error', '无法写入：未设置外部导入写入目标世界书。');
           return;
       }
       const importTarget = importTargetLorebook === 'character'
         ? await getCurrentCharPrimaryLorebook_ACU()
           : importTargetLorebook;
       if (!importTarget) {
-          showToastr_ACU('error', '无法注入：未找到实际导入目标世界书。');
+          showToastr_ACU('error', '无法写入：未找到实际写入目标世界书。');
           return;
       }
 
       // 读取当前表选择（空且曾选择过 => 不允许执行）
       const selectedSheetKeys = getSelectedImportTableKeys_ACU();
       if (settings_ACU.hasImportTableSelection && (!selectedSheetKeys || selectedSheetKeys.length === 0)) {
-          showToastr_ACU('error', '未选择任何表格，无法注入。请先在"注入表选择"中勾选至少一个表。');
+          showToastr_ACU('error', '未选择任何表格，无法写入。请先在“写入表格选择”中勾选至少一个表。');
           return;
       }
       const selectionSig = JSON.stringify(selectedSheetKeys || []);
@@ -86,6 +86,8 @@ export   async function processImportedTxtAsUpdates_ACU() {
           
           let success = false;
           let attempt = 0;
+          let lastError = '';
+          let lastDiagnosticCode = '';
           const MAX_RETRIES = 3;
 
           while (attempt < MAX_RETRIES && !success) {
@@ -95,11 +97,22 @@ export   async function processImportedTxtAsUpdates_ACU() {
               
               if (!success) {
                   attempt++;
-                  logError_ACU(`处理区块 ${i + 1} 失败, 尝试次数 ${attempt}:`, "Update process returned false.");
+                  lastError = String((updateResult as any)?.error || '').trim();
+                  lastDiagnosticCode = String((updateResult as any)?.diagnosticCode || '').trim();
+                  logError_ACU(
+                      `处理区块 ${i + 1} 失败, 尝试次数 ${attempt}:`,
+                      lastError || '更新流程未成功完成。',
+                      lastDiagnosticCode ? { diagnosticCode: lastDiagnosticCode } : undefined,
+                  );
                   if (attempt >= MAX_RETRIES) {
                       status!.currentIndex = i;
                       await importTempSet_ACU(STORAGE_KEY_IMPORTED_STATUS_ACU, JSON.stringify(status));
-                      showToastr_ACU('error', `处理失败次数过多，操作已终止。请稍后点击"继续"重试。`);
+                      const detail = lastError ? `原因：${lastError}。` : '';
+                      showToastr_ACU(
+                          'error',
+                          `分块 ${i + 1}/${allChunks.length} 处理失败，已保存断点。${detail}请稍后点击“继续写入”重试。`,
+                          lastDiagnosticCode ? { code: lastDiagnosticCode } : {},
+                      );
                       void updateImportStatusUI_ACU();
                       if (typeof setImportInjectButtonEnabled_ACU === 'function') setImportInjectButtonEnabled_ACU(true);
                       return;
@@ -172,7 +185,7 @@ export   async function clearImportLocalStorage_ACU(notify = true) {
 export   async function clearImportedEntries_ACU(notify = true) {
     const targetLorebook = await getInjectionTargetLorebook_ACU();
     if (!targetLorebook) {
-        showToastr_ACU('error', '无法清除导入条目：未设置数据注入目标。', { acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR });
+        showToastr_ACU('error', '无法清除导入条目：未设置写入目标。', { acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR });
         return;
     }
 
@@ -198,7 +211,7 @@ export   async function clearImportedEntries_ACU(notify = true) {
 export   async function deleteImportedEntries_ACU() {
       const targetLorebook = await getImportWorldbookTarget_ACU();
       if (!targetLorebook) {
-          showToastr_ACU('error', '无法删除注入条目：未设置导入数据注入目标世界书。');
+          showToastr_ACU('error', '无法删除写入条目：未设置外部导入写入目标世界书。');
           return;
       }
 

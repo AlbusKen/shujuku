@@ -23,6 +23,7 @@ import {
   subscribeAgentSessionLog_ACU,
 } from "../../service/continuation/agent/agent-session-log";
 import { getContinuationRuntime_ACU } from "../../service/continuation/continuation-runtime";
+import { ContinuationValidationError_ACU } from "../../service/continuation/model";
 import { getChatArray_ACU } from "../../data/gateways/chat-gateway";
 import { getActiveChatStorageIdentity_ACU } from "../../data/storage/chat-history";
 import { settings_ACU } from "../../service/runtime/state-manager";
@@ -211,7 +212,10 @@ function useContinuationSignal(): ComputedRef<ActivityTask | null> {
     try {
       await runtime.orchestrator.stopTask();
     } catch (cause) {
-      notify_ACU("error", errorText(cause));
+      const code = cause instanceof ContinuationValidationError_ACU && cause.error.code
+        ? cause.error.code
+        : undefined;
+      notify_ACU("error", errorText(cause), code ? { code } : undefined);
     } finally {
       try {
         // 停止写盘期间已切聊天时，不打断新聊天的正文。
@@ -253,7 +257,22 @@ function useWorldSimulationSignal(): ComputedRef<ActivityTask | null> {
   // 原浮动进度卡会在结束后短暂显示终态；并入气泡后改为一条结果消息。
   watch(runtime.running, (running, wasRunning) => {
     if (running || !wasRunning || !view.value.terminal) return;
-    notify_ACU(view.value.phase === "completed" ? "success" : "warning", view.value.label, { title: "格林推演" });
+    const lastEntry = runtime.entries.value[runtime.entries.value.length - 1];
+    const isManualStop = runtime.task.value?.stopReason === "manual"
+      || (lastEntry?.kind === "run_failed" && lastEntry?.detail === "用户停止");
+    const isFailed = view.value.phase === "interrupted" && !isManualStop;
+    const kind: NoticeKind_ACU = view.value.phase === "completed"
+      ? "success"
+      : isFailed
+        ? "error"
+        : "warning";
+    const lastErrorCode = isFailed
+      ? runtime.envelope.value?.lastError?.code
+      : undefined;
+    notify_ACU(kind, view.value.label, {
+      title: "格林推演",
+      ...(lastErrorCode ? { code: lastErrorCode } : {}),
+    });
   });
 
   return computed(() => runtime.running.value

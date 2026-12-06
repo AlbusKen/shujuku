@@ -65,7 +65,7 @@ describe('summary vector index UI recovery', () => {
 
     expect(h.rebuild).toHaveBeenCalledTimes(1);
     expect(h.beginTask).toHaveBeenCalledWith('交火索引', { detail: '正在重建交火索引快照...' });
-    expect(h.toast).toHaveBeenCalledWith('success', '交火索引快照重建完成：6 行，3 个 chunks。', expect.any(Object));
+    expect(h.toast).toHaveBeenCalledWith('success', '交火索引快照重建完成：6 行，3 个分片。', expect.any(Object));
     expect(h.taskEnd).toHaveBeenCalledTimes(2);
   });
 
@@ -130,8 +130,8 @@ describe('summary vector index UI recovery', () => {
     await processSummaryVectorIndexBeforeGenerationWithUI_ACU({ userInput: '继续', source: 'test' });
 
     expect(h.toastError).toHaveBeenCalledWith(
-      expect.stringContaining('embedding_failed'),
-      { muteable: false },
+      expect.stringContaining('向量化（Embedding）接口调用失败'),
+      { muteable: false, code: 'embedding_failed' },
     );
     expect(h.toastError.mock.calls[0][0]).toContain('insufficient balance');
     expect(h.rebuild).not.toHaveBeenCalled();

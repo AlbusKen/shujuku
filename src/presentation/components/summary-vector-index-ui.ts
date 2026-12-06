@@ -14,7 +14,8 @@ import { rebuildCurrentSummaryVectorIndexNow_ACU } from '../../service/vector/su
 import { isSummaryVectorIndexSourceTextOutdated_ACU, type SummaryVectorIndexArchiveResult_ACU } from '../../service/vector/summary-vector-index-archive-service';
 import { getLatestSummaryVectorIndexSnapshotState_ACU } from '../../service/vector/summary-vector-index-state-service';
 import { validateSummaryVectorIndexConfig_ACU } from '../../service/vector/vector-memory-config';
-import { isVectorPipelineEnabledForCurrentChat_ACU } from '../../service/fill-mode/fill-mode-gate';
+import { getCurrentChatFillModeBehavior_ACU, isVectorPipelineEnabledForCurrentChat_ACU } from '../../service/fill-mode/fill-mode-gate';
+import { formatVectorIndexReason } from '../../presentation-v2/copy/error-enum-labels';
 import { showToastr_ACU } from '../theme/toast';
 
 const SUMMARY_VECTOR_REBUILD_REQUIRED_REASONS_ACU = new Set([
@@ -35,17 +36,29 @@ function shouldNotifySummaryVectorRecallFailure_ACU(result: SummaryVectorIndexRu
   return !!result && result.success === false && result.skipped !== true;
 }
 
+function getCurrentVectorIndexLabel_ACU(): { indexName: string; recallFeature: string } {
+  try {
+    if (getCurrentChatFillModeBehavior_ACU().mode === 'vector') {
+      return { indexName: '向量表格索引', recallFeature: '向量召回' };
+    }
+  } catch {
+    // 测试环境未初始化填表模式时回退默认名称
+  }
+  return { indexName: SUMMARY_VECTOR_INDEX_FEATURE_ACU, recallFeature: SUMMARY_VECTOR_RECALL_FEATURE_ACU };
+}
+
 function notifySummaryVectorRecallFailure_ACU(result: SummaryVectorIndexRuntimeResult_ACU): void {
-  const reason = String(result?.reason || 'unknown');
+  const reasonCode = String(result?.reason || 'unknown');
+  const reasonLabel = formatVectorIndexReason(reasonCode);
   const detail = String(result?.error || '').trim();
   const isVectorTable = result?.mode === 'vector';
   const title = isVectorTable ? '向量表格记忆召回失败' : '交火记忆召回失败';
   const recovery = isVectorTable ? '已撤回本轮纪要蓝灯' : '已恢复纪要索引全量概览';
   const text = detail
-    ? `${title}（${reason}）：${detail}。${recovery}。请检查 Embedding / Rerank 接口、额度与模型配置。`
-    : `${title}（${reason}）。${recovery}。请检查 Embedding / Rerank 接口、额度与模型配置。`;
+    ? `${title}（${reasonLabel}）：${detail}。${recovery}。请检查 Embedding / Rerank 接口、额度与模型配置。`
+    : `${title}（${reasonLabel}）。${recovery}。请检查 Embedding / Rerank 接口、额度与模型配置。`;
   try {
-    useToastStore().error(text, { muteable: false });
+    useToastStore().error(text, { muteable: false, code: reasonCode });
     return;
   } catch {
     showToastr_ACU('error', text);
@@ -72,26 +85,27 @@ export async function rebuildCurrentSummaryVectorIndexWithUI_ACU(
 ): Promise<SummaryVectorIndexArchiveResult_ACU> {
   const assertActive = () => { throwIfAborted_ACU(options.signal); options.assertActive?.(); };
   assertActive();
-  const task = beginNoticeTask_ACU(SUMMARY_VECTOR_INDEX_FEATURE_ACU, { detail: '正在重建交火索引快照...' });
+  const { indexName } = getCurrentVectorIndexLabel_ACU();
+  const task = beginNoticeTask_ACU(indexName, { detail: `正在重建${indexName}快照...` });
   try {
     const result = await rebuildCurrentSummaryVectorIndexNow_ACU(options);
     assertActive();
     if (result.success && !result.skipped) {
       showToastr_ACU(
         'success',
-        `交火索引快照重建完成：${result.indexedRowCount || 0} 行，${result.chunkCount || 0} 个 chunks。`,
+        `${indexName}快照重建完成：${result.indexedRowCount || 0} 行，${result.chunkCount || 0} 个分片。`,
         { acuToastCategory: ACU_TOAST_CATEGORY_ACU.PLAN_OK },
       );
       return result;
     }
     const reason = result.errors?.length
       ? result.errors.join('；')
-      : (result.reason || '无可重建内容');
-    showToastr_ACU(result.success ? 'info' : 'error', `交火索引快照未完成：${reason}`);
+      : (result.reason ? formatVectorIndexReason(result.reason) : '无可重建内容');
+    showToastr_ACU(result.success ? 'info' : 'error', `${indexName}快照未完成：${reason}`);
     return result;
   } catch (error: any) {
     assertActive();
-    showToastr_ACU('error', `交火索引快照重建失败：${error?.message || '未知错误'}`);
+    showToastr_ACU('error', `${indexName}快照重建失败：${error?.message || '未知错误'}`);
     throw error;
   } finally {
     task.end();

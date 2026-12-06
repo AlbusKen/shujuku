@@ -3,6 +3,12 @@
     :title="formFillCopy.panels.update.title"
     :description="formFillCopy.panels.update.description"
   >
+    <AcuMessage
+      v-if="settings.message.value && settings.message.value.scope === 'settings'"
+      :kind="settings.message.value.kind"
+    >
+      {{ settings.message.value.text }}
+    </AcuMessage>
     <div class="acu-form-fill-update-settings-panel__settings-groups">
       <section class="acu-form-fill-update-settings-panel__setting-group">
         <AcuFormRow
@@ -83,6 +89,7 @@ import { formFillCopy } from "../copy/form-fill-copy";
 import AcuDisclosureGroup from "./_lib/AcuDisclosureGroup.vue";
 import AcuFormRow from "./_lib/AcuFormRow.vue";
 import AcuInput from "./_lib/AcuInput.vue";
+import AcuMessage from "./_lib/AcuMessage.vue";
 import AcuPanel from "./_lib/AcuPanel.vue";
 import AcuSelect, { type AcuSelectOption } from "./_lib/AcuSelect.vue";
 import AcuToggle from "./_lib/AcuToggle.vue";

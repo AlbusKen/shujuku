@@ -5,6 +5,7 @@ import {
 } from '../../service/table/table-storage-strategy';
 import { isSqliteMode } from '../../service/table/storage-mode';
 import { dataMgmtCopy } from '../copy/data-mgmt-copy';
+import { formatSqliteRuntimeFailureCode } from '../copy/error-enum-labels';
 import { useToastStore } from '../stores/toast-store';
 
 const HEALTH_REFRESH_INTERVAL_MS = 1000;
@@ -53,13 +54,27 @@ export function useSqliteRuntimeDiagnostic() {
       if (result.ok) {
         toast.success(dataMgmtCopy.panels.backup.sqliteRuntime.reloadSuccess);
       } else if (result.degraded) {
-        toast.warning(dataMgmtCopy.panels.backup.sqliteRuntime.reloadDegraded);
+        const failureCode = health.value.failureCode;
+        const reason = failureCode ? `（${formatSqliteRuntimeFailureCode(failureCode)}）` : '';
+        toast.warning(
+          `${dataMgmtCopy.panels.backup.sqliteRuntime.reloadDegraded}${reason}`,
+          failureCode ? { code: failureCode } : undefined,
+        );
       } else {
-        toast.error(dataMgmtCopy.panels.backup.sqliteRuntime.reloadFailed);
+        const failureCode = health.value.failureCode;
+        const reason = failureCode ? `（${formatSqliteRuntimeFailureCode(failureCode)}）` : '';
+        toast.error(
+          `${dataMgmtCopy.panels.backup.sqliteRuntime.reloadFailed}${reason}`,
+          failureCode ? { code: failureCode } : undefined,
+        );
       }
     } catch {
       refresh();
-      toast.error(dataMgmtCopy.panels.backup.sqliteRuntime.reloadFailed);
+      const failureCode = health.value.failureCode;
+      toast.error(
+        dataMgmtCopy.panels.backup.sqliteRuntime.reloadFailed,
+        failureCode ? { code: failureCode } : undefined,
+      );
     } finally {
       busy.value = false;
     }

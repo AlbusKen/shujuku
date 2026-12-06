@@ -103,10 +103,10 @@ describe('DeveloperPage', () => {
     const page = document.querySelector('.acu-v2-developer-page');
     expect(page).not.toBeNull();
     const text = page!.textContent || '';
-    expect(text).toContain('开发者 gated 字段');
+    expect(text).toContain('开发者专属开关');
     expect(text).toContain('填表执行参数');
     expect(text).not.toContain('填表高级选项');
-    expect(text).toContain('旧 UI 入口');
+    expect(text).toContain('扩展菜单备用入口');
     expect(text).not.toContain('严格 JSON 填表响应');
     expect(document.querySelector('button[data-acu-toggle-key="strictJsonTableFillEnabled"]')).toBeNull();
     expect(text).not.toContain('填表使用工具调用');
