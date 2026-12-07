@@ -68,13 +68,26 @@ import { continuationDebugErrorType_ACU } from '../../service/continuation/gener
 import { bindWorldSimulationInternalAiGenerationStarted_ACU, consumeWorldSimulationInternalAiGenerationEnded_ACU, hasWorldSimulationInternalAiInflight_ACU } from '../../service/simulation/simulation-internal-ai-events';
 import { createWorldSimulationCompletionIntentForCurrentChat_ACU, getWorldSimulationRuntime_ACU } from '../../service/simulation/simulation-runtime';
 import { reconcileCurrentChatFillModeOnOpen_ACU } from '../../service/fill-mode/fill-mode-reconcile';
+import * as fillModeGate_ACU from '../../service/fill-mode/fill-mode-gate';
 import { getVectorPipelinePlanForCurrentChat_ACU, isVectorPipelineEnabledForCurrentChat_ACU } from '../../service/fill-mode/fill-mode-gate';
+import { runHybridAlgoNormalModeRecall_ACU } from '../../service/hybrid-algo-recall/runtime';
 import { subscribeSettingsDeferredLoadSettled_ACU } from '../../shared/settings-load-readiness';
 
 /** 零层占用（未完成退出桥接或保存未知）的聊天：物理前缀已冻结为桥接基线，普通自动填表不能写入。 */
 function isZeroLayerOwnedChat_ACU(): boolean {
   try { readOrdinaryZeroLayerState_ACU(); return false; }
   catch { return true; }
+}
+
+/** 安全读取混合算法召回门控（兼容仅部分 mock fill-mode-gate 的旧单测）。 */
+function isHybridAlgoRecallEnabledSafe_ACU(): boolean {
+  try {
+    const fn = (fillModeGate_ACU as Record<string, unknown>).isHybridAlgoRecallEnabledForCurrentChat_ACU;
+    return typeof fn === 'function' ? Boolean((fn as () => boolean)()) : false;
+  } catch (error) {
+    logWarn_ACU('[填表模式] 混合算法召回门控读取失败，本轮不执行本地算法召回:', error);
+    return false;
+  }
 }
 
 
@@ -416,6 +429,19 @@ export   function mainInitialize_ACU() {
                   } catch (error) {
                     // T5：发送前注入失败不得中断宿主生成（与 GENERATION_AFTER_COMMANDS 的降级一致）。
                     logWarn_ACU('[交火模式纪要索引] TavernHelper.generate 发送前注入失败，继续原始生成:', error);
+                  }
+                } else if (isHybridAlgoRecallEnabledSafe_ACU()) {
+                  const userInput = String(options.user_input || options.prompt || getSendTextareaValue_ACU() || '').trim();
+                  try {
+                    const hybridResult = await runHybridAlgoNormalModeRecall_ACU({
+                      userInput,
+                      chat: Array.isArray(SillyTavern_API_ACU?.chat) ? SillyTavern_API_ACU.chat : undefined,
+                      source: 'tavernhelper',
+                      assertActive: () => takeoverLease.assertActive(),
+                    });
+                    logDebug_ACU(`[混合算法召回] TavernHelper.generate 发送前处理完成：success=${hybridResult.success}, skipped=${hybridResult.skipped === true}, belowThreshold=${hybridResult.belowThreshold === true}, blueLights=${hybridResult.blueLightCount ?? 0}, elapsedMs=${hybridResult.elapsedMs ?? 0}`);
+                  } catch (error) {
+                    logWarn_ACU('[混合算法召回] TavernHelper.generate 发送前召回失败，继续原始生成:', error);
                   }
                 }
 
@@ -945,15 +971,17 @@ export   function mainInitialize_ACU() {
           });
         });
 
-        // 向量模式沿宿主普通发送；剧情模式保留既有伪装与续发链路。
+        // 向量模式与混合算法召回模式沿宿主普通发送；剧情模式保留既有伪装与续发链路。
         if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
           const source = SillyTavern_API_ACU.eventSource;
           const eventType = SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS;
           type VectorSend = {
+            kind: 'vector' | 'hybrid_algo';
             chat: any[]; chatKey: string; isolationKey: string; messageIndex: number;
             awaitUserMessage: boolean;
             generationContext: GenerationContext_ACU | undefined;
             controller: AbortController; restoreUi: () => void; disposeSignal: () => void;
+            appliedLorebookEntries?: { book: string; entries: Array<{ uid: unknown; type: string }> };
           };
           let pendingVectorSend: VectorSend | null = null;
           let activeVectorWait: VectorSend | null = null;
@@ -984,8 +1012,55 @@ export   function mainInitialize_ACU() {
             }
           };
           subscribeTakeoverControl_ACU(enabled => { if (!enabled) cancelVectorSend(); });
+          const syncBlueLightsToLores = (
+            lores: Record<string, any[]>,
+            book: string,
+            entries: Array<{ uid: unknown; type: string }>,
+          ) => {
+            const types = new Map(entries.map(entry => [String(entry.uid), entry.type]));
+            for (const list of Object.values(lores)) {
+              if (!Array.isArray(list)) continue;
+              for (const entry of list) {
+                if (entry?.world !== book || !types.has(String(entry.uid))) continue;
+                entry.constant = types.get(String(entry.uid)) === 'constant';
+              }
+            }
+          };
           const waitForVectorRecall = async (send: VectorSend, userInput: string, lores?: Record<string, any[]>) => {
             activeVectorWait = send;
+            if (send.kind === 'hybrid_algo') {
+              try {
+                assertVectorSend(send);
+                await runWithAbortSignal_ACU(send.controller.signal, async () => {
+                  await ensureInitialSeedCheckpointBeforeGeneration_ACU('hybrid_algo_after_user_message');
+                  assertVectorSend(send);
+                  const result = await runHybridAlgoNormalModeRecall_ACU({
+                    userInput,
+                    chat: send.chat,
+                    source: lores ? 'worldinfo_entries_loaded' : 'user_message_rendered',
+                    assertActive: () => assertVectorSend(send),
+                    onEntriesApplied: (book, entries) => {
+                      assertVectorSend(send);
+                      send.appliedLorebookEntries = { book, entries };
+                      if (lores) syncBlueLightsToLores(lores, book, entries);
+                    },
+                  });
+                  assertVectorSend(send);
+                  if (!result.success && !result.skipped) {
+                    logWarn_ACU('[混合算法召回] 发送前召回未完成（fail-safe 放行本次发送）:', result.reason || 'unknown');
+                  }
+                });
+              } catch (error) {
+                assertVectorSend(send);
+                if ((error instanceof DOMException || error instanceof Error) && error.name === 'AbortError') {
+                  throw error;
+                }
+                logWarn_ACU('[混合算法召回] 发送前召回异常（fail-safe 放行本次发送）:', error);
+              } finally {
+                releaseVectorSend(send);
+              }
+              return;
+            }
             try {
               assertVectorSend(send);
               const result = await runWithAbortSignal_ACU(send.controller.signal, async () => {
@@ -996,14 +1071,7 @@ export   function mainInitialize_ACU() {
                   assertActive: () => assertVectorSend(send),
                   onVectorTableEntriesApplied: lores ? (book, entries) => {
                     assertVectorSend(send);
-                    const types = new Map(entries.map(entry => [String(entry.uid), entry.type]));
-                    for (const list of Object.values(lores)) {
-                      if (!Array.isArray(list)) continue;
-                      for (const entry of list) {
-                        if (entry?.world !== book || !types.has(String(entry.uid))) continue;
-                        entry.constant = types.get(String(entry.uid)) === 'constant';
-                      }
-                    }
+                    syncBlueLightsToLores(lores, book, entries);
                   } : undefined,
                 });
                 assertVectorSend(send);
@@ -1063,12 +1131,23 @@ export   function mainInitialize_ACU() {
           if (SillyTavern_API_ACU.eventTypes.WORLDINFO_ENTRIES_LOADED) {
             installHostEventWaitGate_ACU(source, SillyTavern_API_ACU.eventTypes.WORLDINFO_ENTRIES_LOADED, async (lores: Record<string, any[]>) => {
               const pending = pendingVectorSend;
-              if (!pending || pending.awaitUserMessage) return;
-              pendingVectorSend = null;
-              // 普通生成已消费输入框；只复用原用户楼，不再读等待中新写的草稿。
-              // 不注入 releaseHost：宿主 getSortedEntries 吞掉此异常并继续 Generate，
-              // 此时解锁会在本次生成仍在途时放开 is_send_press；取消由 GENERATE_AFTER_DATA 门传播并解锁。
-              await waitForVectorRecall(pending, String(pending.chat[pending.messageIndex]?.mes || ''), lores);
+              if (pending && !pending.awaitUserMessage) {
+                pendingVectorSend = null;
+                // 普通生成已消费输入框；只复用原用户楼，不再读等待中新写的草稿。
+                // 不注入 releaseHost：宿主 getSortedEntries 吞掉此异常并继续 Generate，
+                // 此时解锁会在本次生成仍在途时放开 is_send_press；取消由 GENERATE_AFTER_DATA 门传播并解锁。
+                await waitForVectorRecall(pending, String(pending.chat[pending.messageIndex]?.mes || ''), lores);
+                return;
+              }
+              const currentSend = vectorGenerationSend;
+              if (currentSend?.kind === 'hybrid_algo' && currentSend.appliedLorebookEntries && lores) {
+                assertVectorSend(currentSend);
+                syncBlueLightsToLores(
+                  lores,
+                  currentSend.appliedLorebookEntries.book,
+                  currentSend.appliedLorebookEntries.entries,
+                );
+              }
             });
           }
           if (SillyTavern_API_ACU.eventTypes.GENERATE_AFTER_DATA) {
@@ -1127,11 +1206,22 @@ export   function mainInitialize_ACU() {
               }
               return;
             }
-            const recall = shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun, generationContext);
-            const vectorOnly = getVectorPipelinePlanForCurrentChat_ACU()?.kind === 'vector';
-            const planGate = vectorOnly ? null : evaluatePlotForGeneration_ACU(type, params, dryRun, generationContext);
+            const hybridAlgoOnly = isHybridAlgoRecallEnabledSafe_ACU();
+            const recall = hybridAlgoOnly
+              ? false
+              : shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun, generationContext);
+            const vectorOnly = !hybridAlgoOnly && getVectorPipelinePlanForCurrentChat_ACU()?.kind === 'vector';
+            const hybridAlgoRecall = hybridAlgoOnly
+              && !isQuietLikeGeneration_ACU(type, params)
+              && !params?.automatic_trigger
+              && type !== 'swipe'
+              && type !== 'impersonate'
+              && !isZeroLayerOwnedChat_ACU();
+            const planGate = (vectorOnly || hybridAlgoOnly)
+              ? null
+              : evaluatePlotForGeneration_ACU(type, params, dryRun, generationContext);
             const plan = planGate?.process === true;
-            debug?.step('plot_start', { plan, recall, freshIntent: isRecentUserSendIntent_ACU(generationContext), ...(planGate ? { reason: planGate.reason } : {}) });
+            debug?.step('plot_start', { plan, recall: recall || hybridAlgoRecall, freshIntent: isRecentUserSendIntent_ACU(generationContext), ...(planGate ? { reason: planGate.reason } : {}) });
             const input = getSendTextareaValue_ACU();
             const pendingInput = isPendingDisguiseGenerationType_ACU(type) && !!input.trim();
             // #59：最后一楼是本次记录的用户发送但已超出触发时间窗时，提示本轮未执行剧情推进。
@@ -1139,7 +1229,7 @@ export   function mainInitialize_ACU() {
             else warnUnrecognizedSend(planGate?.reason);
             const chat = SillyTavern_API_ACU.chat;
             const existing = Array.isArray(chat) ? chat[chat.length - 1] : undefined;
-            if (!recall && !plan) {
+            if (!recall && !plan && !hybridAlgoRecall) {
               // 剧情推进和向量召回都关闭时，普通用户首轮发送同样需要把初始模板 checkpoint 落在 0 层开场白，
               // 让首个 AI 回复的填表增量写入新回复楼层而不是把带填表数据的 init full checkpoint 直接写在新回复上。
               if ((pendingInput || existing?.is_user)
@@ -1150,13 +1240,14 @@ export   function mainInitialize_ACU() {
                 && !isZeroLayerOwnedChat_ACU()) {
                 await ensureInitialSeedCheckpointBeforeGeneration_ACU('generation_after_commands_before_ai', { allowPendingFirstUserMessage: true });
               }
-              debug?.step('plot_skip', { reason: vectorOnly ? 'vector_only' : (planGate?.reason ?? 'disabled_or_ineligible') });
+              debug?.step('plot_skip', { reason: hybridAlgoOnly ? 'hybrid_algo_only' : (vectorOnly ? 'vector_only' : (planGate?.reason ?? 'disabled_or_ineligible')) });
               return;
             }
             if (!pendingInput && !existing?.is_user) { debug?.step('plot_skip', { reason: 'no_input' }); return; }
             const originalText = pendingInput ? input : String(existing.mes || '');
-            if (vectorOnly) {
-              debug?.step('plot_skip', { reason: 'vector_only' });
+            if (vectorOnly || hybridAlgoOnly) {
+              const sendKind: VectorSend['kind'] = hybridAlgoOnly ? 'hybrid_algo' : 'vector';
+              debug?.step('plot_skip', { reason: hybridAlgoOnly ? 'hybrid_algo_only' : 'vector_only' });
               // 让原普通发送创建用户楼层，不清空输入框、不建立 AI 占位或重生成。
               // 宿主在入楼前终止时可能不再派发渲染事件；新发送释放已取消的旧租约。
               if (vectorGenerationSend?.controller.signal.aborted) {
@@ -1164,7 +1255,13 @@ export   function mainInitialize_ACU() {
               }
               if (pendingVectorSend || activeVectorWait) {
                 // 静默让路用户不可见，至少给出可感知的延后原因。
-                showToastr_ACU('warning', '上一次剧情向量索引仍在进行，本次发送已延后，请稍候或稍后手动重发', '剧情推进');
+                showToastr_ACU(
+                  'warning',
+                  hybridAlgoOnly
+                    ? '上一次混合算法召回仍在进行，本次发送已延后，请稍候或稍后手动重发'
+                    : '上一次剧情向量索引仍在进行，本次发送已延后，请稍候或稍后手动重发',
+                  hybridAlgoOnly ? '混合算法召回' : '剧情推进',
+                );
                 redirectPlotSendEvent_ACU(params);
                 return;
               }
@@ -1176,6 +1273,7 @@ export   function mainInitialize_ACU() {
               const restore = beginHostGenerationUi_ACU();
               let restored = false;
               const send: VectorSend = {
+                kind: sendKind,
                 chat, chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU(),
                 messageIndex: pendingInput ? chat.length : chat.length - 1, controller,
                 awaitUserMessage: pendingInput,
@@ -1184,6 +1282,14 @@ export   function mainInitialize_ACU() {
                 disposeSignal: () => signal?.removeEventListener('abort', abort),
               };
               if (!pendingInput && !SillyTavern_API_ACU.eventTypes.WORLDINFO_ENTRIES_LOADED) {
+                if (hybridAlgoOnly) {
+                  try {
+                    await waitForVectorRecall(send, originalText);
+                  } finally {
+                    finishVectorGeneration(send);
+                  }
+                  return;
+                }
                 finishVectorGeneration(send);
                 // 静默放弃用户不可见，至少给出可感知的原因；本轮按普通发送继续。
                 showToastr_ACU('warning', '世界书条目尚未就绪，本轮剧情向量索引未处理，本次发送已按普通发送继续', '剧情推进');

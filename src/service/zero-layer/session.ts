@@ -16,6 +16,10 @@ import type { ZeroLayerBranchCommand_ACU } from './branch-command';
 import type { ZeroLayerExitSelection_ACU } from './exit-model';
 import { notifyZeroLayerViewPreview_ACU } from './view-preview';
 import { buildZeroLayerWorldInfoScanText_ACU, readZeroLayerWorldInfoScanRounds_ACU } from './world-info-scan';
+import { resolveCurrentChatFillMode_ACU } from '../fill-mode/fill-mode-chat-record';
+import { resolveFillPlan_ACU } from '../fill-mode/fill-mode-resolver';
+import { buildZeroLayerHybridAlgoRecallInjection_ACU } from '../hybrid-algo-recall/runtime';
+import { logWarn_ACU } from '../../shared/utils';
 
 /** 仅用于本地装配到 fetch 的归属传递；数据库请求不携带该字段。 */
 export const ZERO_LAYER_REQUEST_ID_ACU = '_acu_zero_layer_attempt_id';
@@ -174,18 +178,52 @@ export class ZeroLayerSession_ACU {
     } finally { this.preparing = false; }
   }
 
+  /**
+   * 零层纯同步混合算法召回装配：仅当当前聊天模式为 hybrid_algo 时执行，
+   * 绝不读取或修改任何宿主世界书状态，仅产出请求内注入消息与重复绿灯过滤文本。
+   */
+  private buildHybridAlgoPromptContext(
+    allTablesJson: ChatCompletionPromptContext_ACU['allTablesJson'],
+    history: readonly Record<string, unknown>[],
+    currentInput: string,
+  ): Pick<ChatCompletionPromptContext_ACU, 'hybridAlgoRecallPrompts' | 'hybridAlgoFilterTexts'> {
+    try {
+      const resolved = resolveCurrentChatFillMode_ACU();
+      if (resolved.mode !== 'hybrid_algo') return {};
+      const plan = resolveFillPlan_ACU(resolved.preferences.preferences, resolved.mode).hybridAlgoRecall;
+      const injection = buildZeroLayerHybridAlgoRecallInjection_ACU({
+        tableData: allTablesJson,
+        history,
+        currentInput,
+        plan,
+      });
+      if (injection.prompts.length === 0) return {};
+      return {
+        hybridAlgoRecallPrompts: injection.prompts,
+        ...(injection.filterTexts.length > 0 ? { hybridAlgoFilterTexts: injection.filterTexts } : {}),
+      };
+    } catch (error) {
+      logWarn_ACU('[ZeroLayer][HybridAlgoRecall] 零层请求内纯算法召回装配失败，已跳过本轮注入:', error);
+      return {};
+    }
+  }
+
   private createPreparedLease(
     envelope: ZeroLayerEnvelope_ACU, context: ZeroLayerCarrierContext_ACU, turnId: string, attemptId: string,
   ): ActiveTurn_ACU {
     const turn = envelope.turns.find(item => item.turnId === turnId && item.attemptId === attemptId);
     if (!turn?.tableInput) throw new ZeroLayerError_ACU('effects-pending', '准备回合缺少表格快照。');
     const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
+    const history = projectZeroLayerPromptHistory_ACU(timeline, turn.input);
+    const allTablesJson = structuredClone(turn.tableInput.tableData);
+    const hybridAlgoPromptContext = this.buildHybridAlgoPromptContext(allTablesJson, history, turn.input);
     const active: ActiveTurn_ACU = {
       context, envelope, turnId, attemptId, controller: new AbortController(),
       marker: `ACU_ZERO_LAYER_${attemptId.replace(/-/g, '')}`,
-      promptContext: { history: projectZeroLayerPromptHistory_ACU(timeline, turn.input),
-        allTablesJson: structuredClone(turn.tableInput.tableData), storageMode: turn.tableInput.storageMode,
+      promptContext: { history,
+        allTablesJson, storageMode: turn.tableInput.storageMode,
         ...(turn.plotCandidate ? { plotCandidate: structuredClone(turn.plotCandidate) } : {}),
+        ...hybridAlgoPromptContext,
         assertCurrent: () => this.assertCurrent(active) },
       messages: null, turnUserMessage: null, request: null, claimed: false, dispatchStarted: false, responseSaved: false,
       settlementFailed: false, previewSequence: 0, previewOpen: false,
@@ -246,6 +284,9 @@ export class ZeroLayerSession_ACU {
       if (!envelope?.enabled) throw new ZeroLayerError_ACU('mode-disabled', '零层模式未启用。');
       const tableInput = captureZeroLayerTableInput_ACU(envelope, context.chat);
       const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
+      const history = projectZeroLayerPromptHistory_ACU(timeline, input);
+      const allTablesJson = structuredClone(tableInput.tableData);
+      const hybridAlgoPromptContext = this.buildHybridAlgoPromptContext(allTablesJson, history, input);
       const attemptId = crypto.randomUUID();
       const capture: ConcurrentCapture_ACU = {
         context,
@@ -255,9 +296,10 @@ export class ZeroLayerSession_ACU {
         controller: new AbortController(),
         marker: `ACU_ZERO_LAYER_CONC_${attemptId.replace(/-/g, '')}`,
         promptContext: {
-          history: projectZeroLayerPromptHistory_ACU(timeline, input),
-          allTablesJson: structuredClone(tableInput.tableData),
+          history,
+          allTablesJson,
           storageMode: tableInput.storageMode,
+          ...hybridAlgoPromptContext,
           assertCurrent: () => this.assertCaptureCurrent(capture),
         },
         messages: null,
