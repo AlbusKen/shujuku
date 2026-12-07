@@ -7,6 +7,7 @@ import type {
   ConfidencePoolEdge_ACU,
   ConfidencePoolSnapshot_ACU,
   HybridAlgoQuery_ACU,
+  HybridAlgoQueryIntent_ACU,
   HybridAlgoQueryTurn_ACU,
 } from './types';
 
@@ -23,6 +24,10 @@ const EXPLICIT_COREFERENCE_CUE_REGEX =
 
 /** 人称代词搭配实质提问/动作时的弱指代线索 */
 const PRONOUN_FOLLOWUP_REGEX = /(?:他|她|它|他们|她们|这人|那人|这家伙)/;
+
+/** 0ms 通用时间回溯 / 前后演变对比线索（零题材硬编码） */
+const TEMPORAL_RETROSPECTIVE_CUE_REGEX =
+  /(最早|当初|最初|第一次|起初|从前|以前|前后|对比|变化|演变|回顾|始末|来龙去脉|一路走来|一路以来|早先|起先|从头|昔日|当年|当初那|变化多大|前后对比|最早一次)/;
 
 function detectCoreferenceCue_ACU(currentInput: string, currentTokenCount: number): boolean {
   if (!currentInput) return false;
@@ -88,6 +93,7 @@ export function buildHybridAlgoQuery_ACU(
 
   // 2. 门控判定：本轮命中实体/概念或含指代提示词时 recentScale = 1.0，否则降权 0.2
   const hasCoreferenceCue = detectCoreferenceCue_ACU(currentInput, curTokens.length);
+  const hasTemporalRetrospectiveCue = TEMPORAL_RETROSPECTIVE_CUE_REGEX.test(currentInput);
   const hasDirectSignal = curEntities.length > 0 || curConcepts.size > 0 || hasCoreferenceCue;
   const recentScale = hasDirectSignal ? 1.0 : 0.2;
   const isLowInformationChitchat = !hasDirectSignal && curTokens.length <= 2;
@@ -197,6 +203,23 @@ export function buildHybridAlgoQuery_ACU(
     graph: graphTargetWeights.size > 0,
   };
 
+  // 6. 0ms 查询意图自适应路由（严格基于纯结构与通用线索，零题材字典）
+  // 统计高置信查询实体数（wq >= 0.45），避免弱场景锚点或近轮旁白实体误触发多实体路由
+  let strongEntityCount = 0;
+  for (const wq of entityWeights.values()) {
+    if (wq >= 0.45) strongEntityCount += 1;
+  }
+  let intent: HybridAlgoQueryIntent_ACU = 'standard';
+  if (isLowInformationChitchat) {
+    intent = 'chitchat';
+  } else if (hasTemporalRetrospectiveCue) {
+    intent = 'temporal_retrospective';
+  } else if (strongEntityCount >= 2) {
+    intent = 'multi_entity';
+  } else if (entityWeights.size === 0 && (conceptWeights.size > 0 || hasCoreferenceCue)) {
+    intent = 'abstract_zero_entity';
+  }
+
   return {
     currentInput,
     recentTurns,
@@ -210,5 +233,7 @@ export function buildHybridAlgoQuery_ACU(
     hasCoreferenceCue,
     isLowInformationChitchat,
     activeChannels,
+    intent,
+    hasTemporalRetrospectiveCue,
   };
 }

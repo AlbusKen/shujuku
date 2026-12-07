@@ -10,6 +10,7 @@ import {
   parseLogicalDay_ACU,
 } from '../../../src/service/hybrid-algo-recall/chronicle-extractor';
 import { buildHybridAlgoQuery_ACU } from '../../../src/service/hybrid-algo-recall/query-builder';
+import { runHybridAlgoRecall_ACU } from '../../../src/service/hybrid-algo-recall/scorer';
 import { tokenizeTextForBm25_ACU } from '../../../src/service/hybrid-algo-recall/tokenizer';
 import {
   buildFantasyMysteryDataset_ACU,
@@ -210,5 +211,74 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     });
     expect(corefQuery.hasCoreferenceCue).toBe(true);
     expect(corefQuery.entityWeights.get('ent:林建国')).toBeGreaterThanOrEqual(0.7);
+  });
+
+  it('v3 轻量线索线、暗指、主/次实体焦点权重与 0ms 查询意图路由', () => {
+    const tableData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chronicle: {
+        uid: 'sheet_chronicle',
+        name: '纪要表',
+        content: [
+          ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
+          [
+            'r1',
+            '第1天',
+            '旧港',
+            '沈青在旧港发现异常暗号',
+            '沈青夜巡旧港发现木箱暗记。',
+            'AM0001',
+            '实体:沈青[主],旧港[次] | 概念:探索线索 | 重要度:high | 伏笔:木箱暗记 | 线索线:旧港暗记案 | 暗指:暗中试探',
+          ],
+          [
+            'r2',
+            '第2天',
+            '茶楼',
+            '沈青与顾宁在茶楼核对木箱暗记',
+            '沈青与顾宁核对旧港木箱暗记并锁定来源。',
+            'AM0002',
+            '实体:沈青[主],顾宁[主],茶楼[次] | 概念:探索线索 | 重要度:high | 伏笔:无 | 线索线:旧港暗记案 | 暗指:步步追查',
+          ],
+          [
+            'r3',
+            '第3天',
+            '茶楼',
+            '茶楼日常饮茶提及沈青',
+            '众人闲谈时顺带提起沈青曾在旧港值夜。',
+            'AM0003',
+            '实体:茶楼[主],沈青[次] | 概念:关系情感 | 重要度:normal | 伏笔:无',
+          ],
+        ],
+      },
+    };
+
+    const pool = buildConfidencePool_ACU(tableData);
+    const meta2 = pool.rowMetaByRowId.get('r2')!;
+    expect(pool.arcThreadRowIds?.get('arc:旧港暗记案')).toEqual(['r1', 'r2']);
+    expect(meta2.subtextCues).toEqual(['步步追查']);
+    expect(meta2.entityRoles).toMatchObject({
+      'ent:沈青': 'focal',
+      'ent:顾宁': 'focal',
+      'ent:茶楼': 'secondary',
+    });
+
+    // 0ms 查询意图路由覆盖多实体、时间回溯、零实体抽象与闲聊
+    expect(buildHybridAlgoQuery_ACU({ currentInput: '沈青和顾宁在查什么？', pool }).intent).toBe('multi_entity');
+    const retroQ = buildHybridAlgoQuery_ACU({ currentInput: '最早发现暗号的时候发生了什么？', pool });
+    expect(retroQ.intent).toBe('temporal_retrospective');
+    expect(retroQ.hasTemporalRetrospectiveCue).toBe(true);
+    expect(buildHybridAlgoQuery_ACU({ currentInput: '背后暗中试探的真相是什么？', pool }).intent).toBe('abstract_zero_entity');
+    expect(buildHybridAlgoQuery_ACU({ currentInput: '嗯，好的，先走吧。', pool }).intent).toBe('chitchat');
+
+    // 多实体联合交集奖励 + [主]/[次] 焦点权重应让 r2（双主实体）稳居首位，且时间回溯去近度保护早期带伏笔行 r1 的先验分高于 r2
+    const recall = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '最早沈青和顾宁核对暗记的事',
+      config: { resultCount: 2, recentFixedCount: 0 },
+    });
+    expect(recall.rankedRowIds[0]).toBe('r2');
+    const c1 = recall.candidates.find((c) => c.rowId === 'r1')!;
+    const c2 = recall.candidates.find((c) => c.rowId === 'r2')!;
+    expect(c1.priorScore).toBeGreaterThan(c2.priorScore);
   });
 });

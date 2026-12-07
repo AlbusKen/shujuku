@@ -24,6 +24,7 @@ import {
   buildFantasyMysteryDataset_ACU,
   buildWastelandDataset_ACU,
 } from '../tests/fixtures/hybrid-algo-recall/benchmark-datasets';
+import { buildV3ReprocessedDataset_ACU } from '../tests/fixtures/hybrid-algo-recall/v3-tag-reprocessor';
 import {
   buildAllComparisonQueryCases_ACU,
   type ComparisonQueryCase_ACU,
@@ -2660,6 +2661,7 @@ export function buildEnvSetupGuide_ACU(): string {
     "    $env:ACU_LLM_BENCHMARK_CHECKPOINT='path/cp.jsonl' # 可选，JSONL 断点续跑缓存",
     "    $env:ACU_LLM_BENCHMARK_REPLAY_CHECKPOINT='path/cp.jsonl' # 可选，纯离线只读重放冻结 LLM 结果（零外网/零 API Key）",
     "    $env:ACU_LLM_BENCHMARK_REPLAY_ONLY='1'           # 可选，配合 CHECKPOINT 启用纯离线重放",
+    "    $env:ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS='1' # 可选，启用 v3 一次性静态重处理召回标签（正文/概览/编码 100% 不变）",
     "    $env:ACU_LLM_BENCHMARK_OUT='path/to/report.md'   # 可选，写出完整 Markdown 报表",
     '  Bash:',
     '    export ACU_LLM_BENCHMARK_BASE_URL="https://api.openai.com/v1"',
@@ -2688,12 +2690,22 @@ async function writeReportToFile_ACU(filePath: string, content: string): Promise
 export async function runCliBenchmark_ACU(
   env?: Record<string, string | undefined>,
 ): Promise<ComparisonBenchmarkReport_ACU> {
-  const wasteland = buildWastelandDataset_ACU();
-  const fantasy = buildFantasyMysteryDataset_ACU();
+  const sourceEnv = env ?? getRuntimeProcess_ACU()?.env ?? {};
+  const useV3ReprocessedTags =
+    String(sourceEnv.ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS || '').trim() === '1' ||
+    String(sourceEnv.ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS || '').trim().toLowerCase() === 'true';
+  const baseWasteland = buildWastelandDataset_ACU();
+  const baseFantasy = buildFantasyMysteryDataset_ACU();
+  const wasteland = useV3ReprocessedTags ? buildV3ReprocessedDataset_ACU(baseWasteland) : baseWasteland;
+  const fantasy = useV3ReprocessedTags ? buildV3ReprocessedDataset_ACU(baseFantasy) : baseFantasy;
   const datasets = { wasteland, fantasy };
   const allQueries = buildAllComparisonQueryCases_ACU(datasets);
 
-  const sourceEnv = env ?? getRuntimeProcess_ACU()?.env ?? {};
+  if (useV3ReprocessedTags) {
+    console.log(
+      '[LLM Benchmark] 已启用 ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS=1（v3-full：仅按新填表引导一次性静态重处理召回标签列，不含前因指针与可变伏笔状态，纪要正文/概览/编码及弱模型空标签行 100% 不变）',
+    );
+  }
   const replayConfig = resolveReplayCheckpointConfigFromEnv_ACU(sourceEnv);
   const envConfig = replayConfig ? null : resolveOpenAiBenchmarkConfigFromEnv_ACU(sourceEnv);
   const limit =

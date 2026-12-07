@@ -14,6 +14,15 @@ export type ConfidencePoolEntitySource_ACU = 'table_hard' | 'fill_ai' | 'merged'
 
 export type ChronicleSalienceLevel_ACU = 'milestone' | 'high' | 'normal' | 'low';
 
+export type RecallTagEntityRole_ACU = 'focal' | 'secondary';
+
+export type HybridAlgoQueryIntent_ACU =
+  | 'chitchat'
+  | 'multi_entity'
+  | 'temporal_retrospective'
+  | 'abstract_zero_entity'
+  | 'standard';
+
 export interface ConfidencePoolEntity_ACU {
   /** 规范实体键，如 "ent:林建国" */
   id: string;
@@ -87,11 +96,15 @@ export interface ConfidencePoolSnapshot_ACU {
   cooccurrenceEdges: Map<string, ConfidencePoolEdge_ACU[]>;
   /** 每条纪要行解析后的规范化召回元数据（按 rowId 索引） */
   rowMetaByRowId: Map<string, ChronicleRecallMeta_ACU>;
+  /** v3：事件线索线 ID（arc:<name>）-> 关联 rowId 列表 */
+  arcThreadRowIds?: Map<string, string[]>;
 }
 
 export interface ParsedRecallTagEntity_ACU {
   canonical: string;
   aliases: string[];
+  /** v3 可选：主/次焦点角色标注（[主]/[次] 或 主:/辅:） */
+  role?: RecallTagEntityRole_ACU;
 }
 
 export interface ParsedRecallTag_ACU {
@@ -101,6 +114,10 @@ export interface ParsedRecallTag_ACU {
   openHooks: string[];
   freeTerms: string[];
   hasStructuredFormat: boolean;
+  /** v3 可选：轻量事件线索线 / 剧情线名称列表 */
+  arcThreads?: string[];
+  /** v3 可选：暗指 / 潜台词 / 隐喻线索词 */
+  subtextCues?: string[];
 }
 
 export interface ChronicleRecallMeta_ACU {
@@ -110,6 +127,8 @@ export interface ChronicleRecallMeta_ACU {
   entities: string[];
   /** 显式出现在召回标签或地点列中的高权重实体 ID 集合 */
   explicitEntities: string[];
+  /** v3：实体主/次焦点角色映射（entityId -> 'focal' | 'secondary'） */
+  entityRoles?: Record<string, RecallTagEntityRole_ACU>;
   /** 在本行发现的别名映射 entityId -> aliases */
   aliases: Record<string, string[]>;
   /** 规范概念 ID 列表（含标签与正文命中） */
@@ -118,6 +137,10 @@ export interface ChronicleRecallMeta_ACU {
   explicitConcepts: string[];
   salience: ChronicleSalienceLevel_ACU;
   openHooks: string[];
+  /** v3：规范事件线索线 ID 列表（arc:<name>） */
+  arcThreads?: string[];
+  /** v3：暗指 / 潜台词线索词 */
+  subtextCues?: string[];
   hasRecallTag: boolean;
   schemaVersion: 1;
 }
@@ -186,6 +209,10 @@ export interface HybridAlgoQuery_ACU {
   hasCoreferenceCue: boolean;
   isLowInformationChitchat: boolean;
   activeChannels: HybridAlgoActiveChannels_ACU;
+  /** v3：0ms 通用查询意图路由结果 */
+  intent?: HybridAlgoQueryIntent_ACU;
+  /** v3：是否命中时间回溯/前后对比信号 */
+  hasTemporalRetrospectiveCue?: boolean;
 }
 
 export interface HybridAlgoRecallWeights_ACU {

@@ -12,6 +12,7 @@ export type {
   ExtractedTableCorpus_ACU,
   HybridAlgoActiveChannels_ACU,
   HybridAlgoQuery_ACU,
+  HybridAlgoQueryIntent_ACU,
   HybridAlgoQueryTurn_ACU,
   HybridAlgoRecallCandidateScore_ACU,
   HybridAlgoRecallConfig_ACU,
@@ -20,6 +21,7 @@ export type {
   ParsedRecallTag_ACU,
   ParsedRecallTagEntity_ACU,
   PoolConfidenceTier_ACU,
+  RecallTagEntityRole_ACU,
   RunHybridAlgoRecallInput_ACU,
 } from './types';
 

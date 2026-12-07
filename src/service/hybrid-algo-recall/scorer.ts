@@ -42,6 +42,7 @@ const BM25F_FIELD_WEIGHTS_ACU = {
   summary: 2.2,
   keyDialogue: 1.6,
   chronicleText: 1.0,
+  v3Cues: 1.15,
 } as const;
 
 const BM25F_FIELD_B_ACU = {
@@ -49,6 +50,7 @@ const BM25F_FIELD_B_ACU = {
   summary: 0.6,
   keyDialogue: 0.6,
   chronicleText: 0.65,
+  v3Cues: 0.4,
 } as const;
 
 const DEFAULT_BM25_SATURATION_TAU_ACU = 5.0;
@@ -73,13 +75,42 @@ const STAGE2_MAX_ARC_TERMS_ACU = 18;
 const STAGE2_ROW_TOP_TERMS_ACU = 14;
 const STAGE2_TEMPORAL_WINDOW_ACU = 5;
 const RARE_MORPHEME_MAX_DF_RATIO_ACU = 0.14;
+const PPR_DAMPING_ACU = 0.72;
+const PPR_STEPS_ACU = 2;
+const RRF_K_ACU = 24;
 
 interface PrecomputedArcTerm_ACU {
   term: string;
   weight: number;
 }
 
+interface SparseGraphEdge_ACU {
+  idx: number;
+  weight: number;
+}
+
+interface PrecomputedHeterogeneousGraph_ACU {
+  rowCount: number;
+  entityNodeCount: number;
+  conceptNodeCount: number;
+  arcNodeCount: number;
+  hasExplicitArcThreads: boolean;
+  rowToEntities: SparseGraphEdge_ACU[][];
+  entityToRows: SparseGraphEdge_ACU[][];
+  rowEntDeg: Float64Array;
+  entRowDeg: Float64Array;
+  rowToConcepts: SparseGraphEdge_ACU[][];
+  conceptToRows: SparseGraphEdge_ACU[][];
+  rowConDeg: Float64Array;
+  conRowDeg: Float64Array;
+  rowToArcs: SparseGraphEdge_ACU[][];
+  arcToRows: SparseGraphEdge_ACU[][];
+  rowArcDeg: Float64Array;
+  arcRowDeg: Float64Array;
+}
+
 interface PrecomputedRowIndex_ACU {
+  docIndex: number;
   row: ExtractedChronicleRow_ACU;
   meta: ChronicleRecallMeta_ACU;
   entityStrengths: Map<string, number>;
@@ -95,6 +126,8 @@ interface PrecomputedRowIndex_ACU {
   dialogueFieldLen: number;
   chronicleFieldTf: Map<string, number>;
   chronicleFieldLen: number;
+  v3CuesFieldTf: Map<string, number>;
+  v3CuesFieldLen: number;
   summaryBigrams: Set<string>;
   topArcTerms: PrecomputedArcTerm_ACU[];
   topArcTermSet: Set<string>;
@@ -109,10 +142,12 @@ interface PrecomputedCorpusIndex_ACU {
   avgSummaryLen: number;
   avgDialogueLen: number;
   avgChronicleLen: number;
+  avgV3CuesLen: number;
   bm25Idf: Map<string, number>;
   rareCharIdf: Map<string, number>;
   rows: PrecomputedRowIndex_ACU[];
   docByRowId: Map<string, PrecomputedRowIndex_ACU>;
+  heteroGraph: PrecomputedHeterogeneousGraph_ACU;
 }
 
 const scorerCorpusLruCache_ACU = new Map<string, PrecomputedCorpusIndex_ACU>();
@@ -163,6 +198,7 @@ function getOrBuildCorpusIndex_ACU(
   let totalSummaryLen = 0;
   let totalDialogueLen = 0;
   let totalChronicleLen = 0;
+  let totalV3CuesLen = 0;
   const termDf = new Map<string, number>();
   const charDf = new Map<string, number>();
   const rowCharInfo: Array<{ primary: Set<string>; secondary: Set<string> }> = [];
@@ -186,13 +222,45 @@ function getOrBuildCorpusIndex_ACU(
       schemaVersion: 1,
     };
 
-    // 实体匹配权重：显式标签/地点为 1.0；弱模型无标签时正文命中也给 1.0，避免降级受损
+    // 实体匹配权重（v3 支持 [主]/[次] 焦点置信衰减 + 兼容旧标签结构化焦点判定）：
+    // - 显式 [主] = 1.0；显式 [次] = 0.58；
+    // - 旧格式无显式标注时，概览提及或前 2 位显式实体 = 1.0，其余显式实体 = 0.82；
+    // - 正文提及 = 0.78（弱模型缺标签行保持 1.0，避免降级受损）。
     const explicitEntSet = new Set(meta.explicitEntities);
+    const entityRoles = meta.entityRoles || {};
+    const hasExplicitRoleTags = Object.keys(entityRoles).length > 0;
+    const summaryEntityIds = new Set<string>();
+    if (!hasExplicitRoleTags && meta.hasRecallTag && row.summary) {
+      const sumMatches = matchPoolEntities_ACU(row.summary, pool);
+      for (let sm = 0; sm < sumMatches.length; sm += 1) {
+        summaryEntityIds.add(sumMatches[sm].entityId);
+      }
+    }
+    const explicitRankByEnt = new Map<string, number>();
+    for (let eIdx = 0; eIdx < meta.explicitEntities.length; eIdx += 1) {
+      explicitRankByEnt.set(meta.explicitEntities[eIdx], eIdx);
+    }
+
     const bodyEntityWeight = meta.hasRecallTag ? 0.85 : 1.0;
     const entityStrengths = new Map<string, number>();
     for (let j = 0; j < meta.entities.length; j += 1) {
       const entityId = meta.entities[j];
-      entityStrengths.set(entityId, explicitEntSet.has(entityId) ? 1.0 : bodyEntityWeight);
+      const explicitRole = entityRoles[entityId];
+      if (explicitRole === 'focal') {
+        entityStrengths.set(entityId, 1.0);
+      } else if (explicitRole === 'secondary') {
+        entityStrengths.set(entityId, 0.84);
+      } else if (explicitEntSet.has(entityId)) {
+        if (!hasExplicitRoleTags && meta.hasRecallTag) {
+          const rank = explicitRankByEnt.get(entityId) ?? 99;
+          const isLegacyFocal = summaryEntityIds.has(entityId) || rank < 2;
+          entityStrengths.set(entityId, isLegacyFocal ? 1.0 : 0.94);
+        } else {
+          entityStrengths.set(entityId, 1.0);
+        }
+      } else {
+        entityStrengths.set(entityId, bodyEntityWeight);
+      }
     }
 
     // 概念向量及预计算 L2 范数
@@ -209,8 +277,10 @@ function getOrBuildCorpusIndex_ACU(
       normSq += weight * weight;
     }
 
-    // 4 个 BM25F 字段分词：tags/hooks (3.0) > summary (2.2) > keyDialogue (1.6) > chronicleText (1.0)
-    // 仅取解析后的伏笔/概念/自由词，避免原始字段键（如「实体:」「重要度:high」）污染 BM25F
+    // 5 个 BM25F 字段分词：tags/hooks (3.0) > summary (2.2) > keyDialogue (1.6) > v3Cues (1.15) > chronicleText (1.0)
+    // 将 v3 暗指/线索线词条放入独立温和字段（1.15），防止泛化潜台词膨胀 tagsFieldLen 或压过概览/伏笔主字段
+    const subtextCuesText = (row.parsedRecallTags.subtextCues || []).join(' ');
+    const arcThreadsText = (row.parsedRecallTags.arcThreads || []).join(' ');
     const tagsTokens = tokenizeTextForBm25_ACU(
       [
         row.location,
@@ -222,6 +292,10 @@ function getOrBuildCorpusIndex_ACU(
         .join(' '),
       pool,
     );
+    const v3CuesTokens =
+      subtextCuesText || arcThreadsText
+        ? tokenizeTextForBm25_ACU(`${subtextCuesText} ${arcThreadsText}`.trim(), pool)
+        : [];
 
     const summaryTokens = tokenizeTextForBm25_ACU(row.summary, pool);
     const dialogueTokens = tokenizeTextForBm25_ACU(row.keyDialogue, pool);
@@ -231,11 +305,13 @@ function getOrBuildCorpusIndex_ACU(
     const summaryFieldTf = buildTokenFreqMap_ACU(summaryTokens);
     const dialogueFieldTf = buildTokenFreqMap_ACU(dialogueTokens);
     const chronicleFieldTf = buildTokenFreqMap_ACU(chronicleTokens);
+    const v3CuesFieldTf = buildTokenFreqMap_ACU(v3CuesTokens);
 
     totalTagsLen += tagsTokens.length;
     totalSummaryLen += summaryTokens.length;
     totalDialogueLen += dialogueTokens.length;
     totalChronicleLen += chronicleTokens.length;
+    totalV3CuesLen += v3CuesTokens.length;
 
     // 统计文档频次 DF（去重）
     const seenTerms = new Set<string>();
@@ -243,6 +319,7 @@ function getOrBuildCorpusIndex_ACU(
     for (const t of summaryFieldTf.keys()) seenTerms.add(t);
     for (const t of dialogueFieldTf.keys()) seenTerms.add(t);
     for (const t of chronicleFieldTf.keys()) seenTerms.add(t);
+    for (const t of v3CuesFieldTf.keys()) seenTerms.add(t);
     for (const t of seenTerms) {
       termDf.set(t, (termDf.get(t) || 0) + 1);
     }
@@ -251,6 +328,8 @@ function getOrBuildCorpusIndex_ACU(
       row.location,
       row.summary,
       row.parsedRecallTags.openHooks.join(' '),
+      subtextCuesText,
+      arcThreadsText,
       row.parsedRecallTags.freeTerms.join(' '),
     ]
       .filter(Boolean)
@@ -267,6 +346,7 @@ function getOrBuildCorpusIndex_ACU(
 
     const mmrSource = row.summary || row.chronicleText.slice(0, 80);
     indexedRows.push({
+      docIndex: i,
       row,
       meta,
       entityStrengths,
@@ -282,6 +362,8 @@ function getOrBuildCorpusIndex_ACU(
       dialogueFieldLen: dialogueTokens.length,
       chronicleFieldTf,
       chronicleFieldLen: chronicleTokens.length,
+      v3CuesFieldTf,
+      v3CuesFieldLen: v3CuesTokens.length,
       summaryBigrams: extractBigramSet_ACU(mmrSource),
       topArcTerms: [],
       topArcTermSet: new Set<string>(),
@@ -289,10 +371,41 @@ function getOrBuildCorpusIndex_ACU(
     });
   }
 
+  // v3：语料自学习统计短语加权（轻量正向 PMI 短语增强，全部在缓存构建阶段完成，热查询零额外开销）
   const bm25Idf = new Map<string, number>();
   const n = Math.max(1, docCount);
+  const maxPmiPhraseDf = Math.max(2, Math.floor(docCount * 0.4));
   for (const [term, df] of termDf) {
-    bm25Idf.set(term, Math.log(1 + (n - df + 0.5) / (df + 0.5)));
+    let idf = Math.log(1 + (n - df + 0.5) / (df + 0.5));
+    if (docCount >= 8 && df >= 2 && df <= maxPmiPhraseDf && !term.startsWith('ent:')) {
+      const len = term.length;
+      if (len === 2 && term.charCodeAt(0) >= 0x4e00 && term.charCodeAt(1) >= 0x4e00) {
+        const df0 = charDf.get(term[0]) || 0;
+        const df1 = charDf.get(term[1]) || 0;
+        if (df0 > 0 && df1 > 0) {
+          const pmi = Math.log((df * n) / (df0 * df1));
+          if (pmi >= 1.15) {
+            idf *= 1 + Math.min(0.18, 0.07 * (pmi - 0.9));
+          }
+        }
+      } else if (
+        len === 3 &&
+        term.charCodeAt(0) >= 0x4e00 &&
+        term.charCodeAt(1) >= 0x4e00 &&
+        term.charCodeAt(2) >= 0x4e00
+      ) {
+        const df0 = charDf.get(term[0]) || 0;
+        const df1 = charDf.get(term[1]) || 0;
+        const df2 = charDf.get(term[2]) || 0;
+        if (df0 > 0 && df1 > 0 && df2 > 0) {
+          const pmi3 = 0.5 * Math.log((df * n * n) / (df0 * df1 * df2));
+          if (pmi3 >= 1.25) {
+            idf *= 1 + Math.min(0.2, 0.07 * (pmi3 - 0.95));
+          }
+        }
+      }
+    }
+    bm25Idf.set(term, idf);
   }
 
   // 语料统计派生高 IDF 稀有汉字语素表（零硬编码字典、纯语料 DF/IDF 门控）
@@ -371,6 +484,113 @@ function getOrBuildCorpusIndex_ACU(
     docByRowId.set(indexedRows[i].row.rowId, indexedRows[i]);
   }
 
+  // v3：预计算轻量稀疏异构图（O(N × d)）：纪要行 ↔ 非泛化实体 / 概念 / 轻量事件线索线
+  const entityIdToNodeIdx = new Map<string, number>();
+  const conceptIdToNodeIdx = new Map<string, number>();
+  const arcIdToNodeIdx = new Map<string, number>();
+  const maxPprEntityDf = Math.max(2, Math.floor(docCount * 0.5));
+  const maxPprConceptDf = Math.max(2, Math.floor(docCount * 0.55));
+  const maxPprArcDf = Math.max(2, Math.floor(docCount * 0.45));
+
+  for (const [entId, ent] of pool.entitiesById) {
+    if (ent.df >= 2 && ent.df <= maxPprEntityDf) {
+      entityIdToNodeIdx.set(entId, entityIdToNodeIdx.size);
+    }
+  }
+  for (const [conId, con] of pool.conceptsById) {
+    if (con.df >= 2 && con.df <= maxPprConceptDf) {
+      conceptIdToNodeIdx.set(conId, conceptIdToNodeIdx.size);
+    }
+  }
+  if (pool.arcThreadRowIds) {
+    for (const [arcId, rIds] of pool.arcThreadRowIds) {
+      if (rIds.length >= 2 && rIds.length <= maxPprArcDf) {
+        arcIdToNodeIdx.set(arcId, arcIdToNodeIdx.size);
+      }
+    }
+  }
+
+  const entityNodeCount = entityIdToNodeIdx.size;
+  const conceptNodeCount = conceptIdToNodeIdx.size;
+  const arcNodeCount = arcIdToNodeIdx.size;
+
+  const rowToEntities: SparseGraphEdge_ACU[][] = Array.from({ length: docCount }, (): SparseGraphEdge_ACU[] => []);
+  const entityToRows: SparseGraphEdge_ACU[][] = Array.from({ length: entityNodeCount }, (): SparseGraphEdge_ACU[] => []);
+  const rowEntDeg = new Float64Array(docCount);
+  const entRowDeg = new Float64Array(entityNodeCount);
+
+  const rowToConcepts: SparseGraphEdge_ACU[][] = Array.from({ length: docCount }, (): SparseGraphEdge_ACU[] => []);
+  const conceptToRows: SparseGraphEdge_ACU[][] = Array.from({ length: conceptNodeCount }, (): SparseGraphEdge_ACU[] => []);
+  const rowConDeg = new Float64Array(docCount);
+  const conRowDeg = new Float64Array(conceptNodeCount);
+
+  const rowToArcs: SparseGraphEdge_ACU[][] = Array.from({ length: docCount }, (): SparseGraphEdge_ACU[] => []);
+  const arcToRows: SparseGraphEdge_ACU[][] = Array.from({ length: arcNodeCount }, (): SparseGraphEdge_ACU[] => []);
+  const rowArcDeg = new Float64Array(docCount);
+  const arcRowDeg = new Float64Array(arcNodeCount);
+
+  const hasExplicitArcThreads = arcNodeCount > 0;
+
+  for (let r = 0; r < indexedRows.length; r += 1) {
+    const doc = indexedRows[r];
+    for (const [entId, strength] of doc.entityStrengths) {
+      const eIdx = entityIdToNodeIdx.get(entId);
+      if (eIdx === undefined) continue;
+      const ent = pool.entitiesById.get(entId);
+      const idf = ent?.idf ?? 1.0;
+      // IDF² 边权：让 PPR 更聚焦于高区分度事件实体，抑制常规泛化角色扩散
+      const w = strength * idf * idf * (ent?.confidence ?? 0.65);
+      if (w <= 0) continue;
+      rowToEntities[r].push({ idx: eIdx, weight: w });
+      entityToRows[eIdx].push({ idx: r, weight: w });
+      rowEntDeg[r] += w;
+      entRowDeg[eIdx] += w;
+    }
+
+    for (const [conId, strength] of doc.conceptStrengths) {
+      const cIdx = conceptIdToNodeIdx.get(conId);
+      if (cIdx === undefined) continue;
+      const con = pool.conceptsById.get(conId);
+      const w = strength * (con?.idf ?? 1.0) * (con?.confidence ?? 0.65);
+      if (w <= 0) continue;
+      rowToConcepts[r].push({ idx: cIdx, weight: w });
+      conceptToRows[cIdx].push({ idx: r, weight: w });
+      rowConDeg[r] += w;
+      conRowDeg[cIdx] += w;
+    }
+
+    for (const arcId of doc.meta.arcThreads || []) {
+      const aIdx = arcIdToNodeIdx.get(arcId);
+      if (aIdx === undefined) continue;
+      const arcSize = pool.arcThreadRowIds?.get(arcId)?.length || 2;
+      const w = Math.log(1 + docCount / Math.max(1, arcSize));
+      rowToArcs[r].push({ idx: aIdx, weight: w });
+      arcToRows[aIdx].push({ idx: r, weight: w });
+      rowArcDeg[r] += w;
+      arcRowDeg[aIdx] += w;
+    }
+  }
+
+  const heteroGraph: PrecomputedHeterogeneousGraph_ACU = {
+    rowCount: docCount,
+    entityNodeCount,
+    conceptNodeCount,
+    arcNodeCount,
+    hasExplicitArcThreads,
+    rowToEntities,
+    entityToRows,
+    rowEntDeg,
+    entRowDeg,
+    rowToConcepts,
+    conceptToRows,
+    rowConDeg,
+    conRowDeg,
+    rowToArcs,
+    arcToRows,
+    rowArcDeg,
+    arcRowDeg,
+  };
+
   const built: PrecomputedCorpusIndex_ACU = {
     fingerprint: pool.fingerprint,
     docCount,
@@ -379,10 +599,12 @@ function getOrBuildCorpusIndex_ACU(
     avgSummaryLen: docCount > 0 ? Math.max(1, totalSummaryLen / docCount) : 1,
     avgDialogueLen: docCount > 0 ? Math.max(1, totalDialogueLen / docCount) : 1,
     avgChronicleLen: docCount > 0 ? Math.max(1, totalChronicleLen / docCount) : 1,
+    avgV3CuesLen: docCount > 0 ? Math.max(1, totalV3CuesLen / docCount) : 1,
     bm25Idf,
     rareCharIdf,
     rows: indexedRows,
     docByRowId,
+    heteroGraph,
   };
 
   if (!bypassCache) {
@@ -462,6 +684,7 @@ function computePriorScore_ACU(
   maxRowOrder: number,
   meta: ChronicleRecallMeta_ACU,
   recencyHalfLifeRows: number,
+  suppressRecency = false,
 ): number {
   const deltaRows = Math.max(0, maxRowOrder - rowOrder);
   const recency = 1 / (1 + deltaRows / recencyHalfLifeRows);
@@ -469,8 +692,125 @@ function computePriorScore_ACU(
   if (meta.openHooks.length > 0) {
     salience = Math.min(1.0, salience + 0.15);
   }
+  // 时间回溯/对比意图关闭近度偏袒，保护长局早中期事件不被最新行挤出
+  if (suppressRecency) {
+    return clamp01_ACU(0.02 * recency + 0.98 * salience);
+  }
   // 长期记忆召回以内容相关性与事件显著度为主，近度仅作温和并列决胜（近期记忆已由 recentFixedCount 独立保底）
   return clamp01_ACU(0.22 * recency + 0.78 * salience);
+}
+
+/**
+ * 轻量异构图 2 步度数归一化 Personalized PageRank（O(steps × N × d)）。
+ * 通过 1/deg(u) 归一化天然抑制高频泛化节点，温和聚合跨幕同事件线与实体-概念子社区。
+ */
+function runHeterogeneousPpr_ACU(
+  graph: PrecomputedHeterogeneousGraph_ACU,
+  seeds: ReadonlyArray<{ docIndex: number; weight: number }>,
+): Float64Array {
+  const n = graph.rowCount;
+  const restart = new Float64Array(n);
+  const curr = new Float64Array(n);
+  if (n === 0 || seeds.length === 0) return curr;
+
+  for (let i = 0; i < seeds.length; i += 1) {
+    const s = seeds[i];
+    if (s.docIndex >= 0 && s.docIndex < n && s.weight > 0) {
+      restart[s.docIndex] += s.weight;
+    }
+  }
+  curr.set(restart);
+
+  const next = new Float64Array(n);
+  const entMass = new Float64Array(graph.entityNodeCount);
+  const conMass = new Float64Array(graph.conceptNodeCount);
+  const arcMass = new Float64Array(graph.arcNodeCount);
+
+  for (let step = 0; step < PPR_STEPS_ACU; step += 1) {
+    next.fill(0);
+    entMass.fill(0);
+    conMass.fill(0);
+    arcMass.fill(0);
+
+    for (let r = 0; r < n; r += 1) {
+      const mass = curr[r];
+      if (mass < 1e-6) continue;
+
+      const aDeg = graph.rowArcDeg[r];
+      const eDeg = graph.rowEntDeg[r];
+      const kDeg = graph.rowConDeg[r];
+
+      // 克制轻量线索线权重，温和聚合跨幕同线记忆同时避免挤掉其他相关长尾目标
+      const rawA = aDeg > 0 ? 0.3 : 0;
+      const rawE = eDeg > 0 ? 0.52 : 0;
+      const rawK = kDeg > 0 ? 0.18 : 0;
+      const shareSum = rawA + rawE + rawK;
+      if (shareSum <= 0) {
+        next[r] += mass;
+        continue;
+      }
+
+      if (aDeg > 0) {
+        const m = (mass * (rawA / shareSum)) / aDeg;
+        const edges = graph.rowToArcs[r];
+        for (let i = 0; i < edges.length; i += 1) {
+          arcMass[edges[i].idx] += m * edges[i].weight;
+        }
+      }
+      if (eDeg > 0) {
+        const m = (mass * (rawE / shareSum)) / eDeg;
+        const edges = graph.rowToEntities[r];
+        for (let i = 0; i < edges.length; i += 1) {
+          entMass[edges[i].idx] += m * edges[i].weight;
+        }
+      }
+      if (kDeg > 0) {
+        const m = (mass * (rawK / shareSum)) / kDeg;
+        const edges = graph.rowToConcepts[r];
+        for (let i = 0; i < edges.length; i += 1) {
+          conMass[edges[i].idx] += m * edges[i].weight;
+        }
+      }
+    }
+
+    for (let a = 0; a < graph.arcNodeCount; a += 1) {
+      const m = arcMass[a];
+      const deg = graph.arcRowDeg[a];
+      if (m < 1e-6 || deg <= 0) continue;
+      const scale = m / deg;
+      const edges = graph.arcToRows[a];
+      for (let i = 0; i < edges.length; i += 1) {
+        next[edges[i].idx] += scale * edges[i].weight;
+      }
+    }
+    for (let e = 0; e < graph.entityNodeCount; e += 1) {
+      const m = entMass[e];
+      const deg = graph.entRowDeg[e];
+      if (m < 1e-6 || deg <= 0) continue;
+      const scale = m / deg;
+      const edges = graph.entityToRows[e];
+      for (let i = 0; i < edges.length; i += 1) {
+        next[edges[i].idx] += scale * edges[i].weight;
+      }
+    }
+    for (let c = 0; c < graph.conceptNodeCount; c += 1) {
+      const m = conMass[c];
+      const deg = graph.conRowDeg[c];
+      if (m < 1e-6 || deg <= 0) continue;
+      const scale = m / deg;
+      const edges = graph.conceptToRows[c];
+      for (let i = 0; i < edges.length; i += 1) {
+        next[edges[i].idx] += scale * edges[i].weight;
+      }
+    }
+
+    const stay = 1 - PPR_DAMPING_ACU;
+    for (let r = 0; r < n; r += 1) {
+      curr[r] = stay * restart[r] + PPR_DAMPING_ACU * next[r];
+    }
+  }
+
+  return curr;
 }
 
 /**
@@ -508,12 +848,13 @@ export function scoreAndSelectChronicleRows_ACU(params: {
 
   // 预计算查询侧归一化项与扁平化数组（避免在 N 行热循环内重复 Map/IDF 查找）
   let queryEntityDenom = 0;
-  const queryEntityItems: Array<{ entityId: string; wq: number; weightedIdf: number }> = [];
+  const queryEntityItems: Array<{ entityId: string; wq: number; idf: number; weightedIdf: number }> = [];
   for (const [entityId, wq] of query.entityWeights) {
     const ent = pool.entitiesById.get(entityId);
-    const weightedIdf = wq * (ent?.confidence ?? 0.55) * (ent?.idf ?? 1.0);
+    const idf = ent?.idf ?? 1.0;
+    const weightedIdf = wq * (ent?.confidence ?? 0.55) * idf;
     queryEntityDenom += weightedIdf;
-    queryEntityItems.push({ entityId, wq, weightedIdf });
+    queryEntityItems.push({ entityId, wq, idf, weightedIdf });
   }
 
   let queryConceptNormSq = 0;
@@ -549,11 +890,42 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   }
 
   const active = query.activeChannels;
+  // v3：0ms 查询意图自适应通道权重（按需调节各通道相对比重，保持归一化 [0, 1] 与闲聊闸门零退化）
+  const intent = query.intent || (query.isLowInformationChitchat ? 'chitchat' : 'standard');
+  const suppressRecency = Boolean(query.hasTemporalRetrospectiveCue || intent === 'temporal_retrospective');
+  const effectiveWeights = {
+    entity:
+      intent === 'multi_entity'
+        ? cfg.weights.entity * 1.18
+        : cfg.weights.entity,
+    bm25:
+      intent === 'abstract_zero_entity'
+        ? cfg.weights.bm25 * 1.12
+        : intent === 'temporal_retrospective'
+          ? cfg.weights.bm25 * 1.08
+          : cfg.weights.bm25,
+    concept:
+      intent === 'abstract_zero_entity'
+        ? cfg.weights.concept * 1.32
+        : intent === 'temporal_retrospective'
+          ? cfg.weights.concept * 1.12
+          : intent === 'multi_entity'
+            ? cfg.weights.concept * 0.96
+            : cfg.weights.concept,
+    graph:
+      intent === 'abstract_zero_entity'
+        ? cfg.weights.graph * 1.28
+        : intent === 'multi_entity'
+          ? cfg.weights.graph * 0.84
+          : intent === 'temporal_retrospective'
+            ? cfg.weights.graph * 1.05
+            : cfg.weights.graph,
+  };
   const activeWeightSum =
-    (active.entity ? cfg.weights.entity : 0) +
-    (active.bm25 ? cfg.weights.bm25 : 0) +
-    (active.concept ? cfg.weights.concept : 0) +
-    (active.graph ? cfg.weights.graph : 0);
+    (active.entity ? effectiveWeights.entity : 0) +
+    (active.bm25 ? effectiveWeights.bm25 : 0) +
+    (active.concept ? effectiveWeights.concept : 0) +
+    (active.graph ? effectiveWeights.graph : 0);
 
   // 保持 S_ent 与 S_bm25 正交：当实体通道已激活且查询包含非实体词时，
   // BM25F 跳过 ent:* 归并键，避免单一实体命中同时撑高两路分数并伪触发多路共振。
@@ -615,6 +987,9 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   }
 
   const scoredCandidates: HybridAlgoRecallCandidateScore_ACU[] = [];
+  const docCount = corpusIndex.docCount;
+  const coordinationScores = new Float64Array(docCount);
+  let hasAnyCoordination = false;
   const docIndexByRowId = corpusIndex.docByRowId;
   const activeSnapshot = { ...active };
 
@@ -622,9 +997,13 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     const doc = corpusIndex.rows[i];
 
     // -----------------------------------------------------------------------
-    // 信号 1：规范实体匹配分 S_ent ∈ [0, 1]
+    // 信号 1：规范实体匹配分 S_ent ∈ [0, 1] + 多实体联合交集协调统计
     // -----------------------------------------------------------------------
     let entityScore = 0;
+    let matchedStrengthSum = 0;
+    let matchedIdfSum = 0;
+    let matchedWeightedStrengthSum = 0;
+    let matchedStrongEntityCount = 0;
     const matchedEntityIds: string[] = [];
     if (active.entity && doc.entityStrengths.size > 0) {
       let num = 0;
@@ -635,7 +1014,11 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         if (md === undefined) continue;
         matchedEntityIds.push(item.entityId);
         if (item.wq > maxMatchedWq) maxMatchedWq = item.wq;
+        if (item.wq >= 0.45) matchedStrongEntityCount += 1;
         num += item.weightedIdf * md;
+        matchedStrengthSum += md;
+        matchedIdfSum += item.idf;
+        matchedWeightedStrengthSum += item.wq * item.idf * md;
       }
       if (num > 0) {
         const attenuation = Math.min(1, maxMatchedWq);
@@ -657,6 +1040,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         1 - BM25F_FIELD_B_ACU.keyDialogue + BM25F_FIELD_B_ACU.keyDialogue * (doc.dialogueFieldLen / corpusIndex.avgDialogueLen);
       const chronicleNorm =
         1 - BM25F_FIELD_B_ACU.chronicleText + BM25F_FIELD_B_ACU.chronicleText * (doc.chronicleFieldLen / corpusIndex.avgChronicleLen);
+      const hasV3Cues = doc.v3CuesFieldLen > 0;
+      const v3CuesNorm = hasV3Cues
+        ? 1 - BM25F_FIELD_B_ACU.v3Cues + BM25F_FIELD_B_ACU.v3Cues * (doc.v3CuesFieldLen / corpusIndex.avgV3CuesLen)
+        : 1;
 
       for (let tIdx = 0; tIdx < activeBm25QueryTerms.length; tIdx += 1) {
         const qTerm = activeBm25QueryTerms[tIdx];
@@ -665,13 +1052,15 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         const tfSum = doc.summaryFieldTf.get(term) || 0;
         const tfDlg = doc.dialogueFieldTf.get(term) || 0;
         const tfChr = doc.chronicleFieldTf.get(term) || 0;
-        if (tfTags === 0 && tfSum === 0 && tfDlg === 0 && tfChr === 0) continue;
+        const tfCues = hasV3Cues ? (doc.v3CuesFieldTf.get(term) || 0) : 0;
+        if (tfTags === 0 && tfSum === 0 && tfDlg === 0 && tfChr === 0 && tfCues === 0) continue;
 
         let pseudoTf = 0;
         if (tfTags > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.tagsAndEntities * (tfTags / tagsNorm);
         if (tfSum > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.summary * (tfSum / summaryNorm);
         if (tfDlg > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.keyDialogue * (tfDlg / dialogueNorm);
         if (tfChr > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.chronicleText * (tfChr / chronicleNorm);
+        if (tfCues > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.v3Cues * (tfCues / v3CuesNorm);
 
         rawBm25 += qTerm.wqIdf * ((pseudoTf * (BM25F_K1_ACU + 1)) / (pseudoTf + BM25F_K1_ACU));
       }
@@ -760,18 +1149,19 @@ export function scoreAndSelectChronicleRows_ACU(params: {
       corpusIndex.maxRowOrder,
       doc.meta,
       cfg.recencyHalfLifeRows,
+      suppressRecency,
     );
 
     // -----------------------------------------------------------------------
-    // 自适应分母加权融合 + 温和强单通道保底 + 多路共振 + 先验调节最终分
+    // 自适应分母加权融合 + 温和强单通道保底 + 多实体联合交集奖励 + 多路共振 + 先验调节最终分
     // -----------------------------------------------------------------------
     const weightedCoreRelevance =
       activeWeightSum > 0
         ? clamp01_ACU(
-            ((active.entity ? cfg.weights.entity * entityScore : 0) +
-              (active.bm25 ? cfg.weights.bm25 * bm25Score : 0) +
-              (active.concept ? cfg.weights.concept * conceptScore : 0) +
-              (active.graph ? cfg.weights.graph * graphScore : 0)) /
+            ((active.entity ? effectiveWeights.entity * entityScore : 0) +
+              (active.bm25 ? effectiveWeights.bm25 * bm25Score : 0) +
+              (active.concept ? effectiveWeights.concept * conceptScore : 0) +
+              (active.graph ? effectiveWeights.graph * graphScore : 0)) /
               activeWeightSum,
           )
         : 0;
@@ -787,7 +1177,36 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     if (graphScore >= cfg.resonanceThreshold) resonantChannelCount += 1;
 
     const resonanceMultiplier = resonantChannelCount >= 2 ? cfg.resonanceMultiplier : 1.0;
-    const boostedRelevance = clamp01_ACU(coreRelevance * resonanceMultiplier);
+
+    // v3：多实体联合交集奖励（Coordination Bonus）+ 焦点实体与概念协同奖励
+    let coordinationBonus = 0;
+    let coordinationScore = 0;
+    if (!query.isLowInformationChitchat && coreRelevance >= cfg.minRelevance * 0.85) {
+      const m = matchedEntityIds.length;
+      if (queryEntityItems.length >= 2 && m >= 2) {
+        const avgStrength = matchedStrengthSum / m;
+        const avgIdfFactor = Math.min(1.28, matchedIdfSum / (m * 1.8));
+        const coverage = Math.min(1, m / Math.min(queryEntityItems.length, 4));
+        const strongScale = matchedStrongEntityCount >= 2 ? 1.0 : 0.55;
+        coordinationBonus = Math.min(
+          0.15,
+          (0.05 * (m - 1) + 0.04 * coverage) * (0.5 + 0.5 * avgStrength) * avgIdfFactor * strongScale,
+        );
+        coordinationScore = clamp01_ACU(
+          (matchedWeightedStrengthSum / (queryEntityDenom + 0.4)) * (0.65 + 0.35 * coverage),
+        );
+      } else if (m >= 1 && matchedConceptIds.length >= 1) {
+        const avgStrength = matchedStrengthSum / m;
+        coordinationBonus = Math.min(0.035, 0.03 * avgStrength * conceptScore);
+        coordinationScore = clamp01_ACU(0.6 * entityScore * avgStrength + 0.4 * conceptScore);
+      }
+    }
+    if (coordinationScore > 0) {
+      coordinationScores[doc.docIndex] = coordinationScore;
+      hasAnyCoordination = true;
+    }
+
+    const boostedRelevance = clamp01_ACU(coreRelevance * resonanceMultiplier + coordinationBonus);
     const rawFinalScore = clamp01_ACU(
       boostedRelevance * (0.88 + 0.12 * priorScore) + 0.02 * priorScore,
     );
@@ -821,10 +1240,6 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   // =========================================================================
   // 选条流程
   // =========================================================================
-  const rowByRowId = new Map<string, ExtractedChronicleRow_ACU>(
-    rows.map((row) => [row.rowId, row]),
-  );
-
   // 1. 总有效行数 <= resultCount：直接返回 belowThreshold: true（全量保留）
   if (rows.length <= cfg.resultCount) {
     for (const candidate of scoredCandidates) {
@@ -990,6 +1405,11 @@ export function scoreAndSelectChronicleRows_ACU(params: {
       doc: PrecomputedRowIndex_ACU,
       seedDoc: PrecomputedRowIndex_ACU,
     ): boolean => {
+      if (doc.meta.arcThreads && doc.meta.arcThreads.length > 0 && seedDoc.meta.arcThreads && seedDoc.meta.arcThreads.length > 0) {
+        for (let a = 0; a < seedDoc.meta.arcThreads.length; a += 1) {
+          if (doc.meta.arcThreads.includes(seedDoc.meta.arcThreads[a])) return true;
+        }
+      }
       for (let e = 0; e < seedDoc.nonHubEntities.length; e += 1) {
         if (doc.entityStrengths.has(seedDoc.nonHubEntities[e])) return true;
       }
@@ -1005,10 +1425,46 @@ export function scoreAndSelectChronicleRows_ACU(params: {
       return false;
     };
 
+    // v3：运行异构图 2 步度数归一化 PPR 随机游走（聚合跨幕事件线 / 显式因果链 / 实体-概念子社区）
+    const pprSeeds = seedInfos.map((info) => ({ docIndex: info.doc.docIndex, weight: info.weight }));
+    const isPprSeed = new Uint8Array(docCount);
+    for (let s = 0; s < pprSeeds.length; s += 1) {
+      isPprSeed[pprSeeds[s].docIndex] = 1;
+    }
+    const pprMass = runHeterogeneousPpr_ACU(corpusIndex.heteroGraph, pprSeeds);
+    let maxNonSeedPpr = 0;
+    for (let r = 0; r < pprMass.length; r += 1) {
+      if (isPprSeed[r] === 0 && pprMass[r] > maxNonSeedPpr) {
+        maxNonSeedPpr = pprMass[r];
+      }
+    }
+    const pprTau = Math.max(0.018, maxNonSeedPpr * 0.62);
+    const hasArcThreads = corpusIndex.heteroGraph.hasExplicitArcThreads;
+
+    // 计算轻量线索线与种子的温和亲和度（克制上限，保护 Recall@20 长尾目标不被同线行挤出）
+    const seedArcWeights = new Map<string, number>();
+    if (hasArcThreads) {
+      for (let s = 0; s < seedInfos.length; s += 1) {
+        const seedDoc = seedInfos[s].doc;
+        const ws = seedInfos[s].weight;
+        for (const arcId of seedDoc.meta.arcThreads || []) {
+          seedArcWeights.set(arcId, (seedArcWeights.get(arcId) || 0) + ws);
+        }
+      }
+    }
+
+    const stage1Scores = new Float64Array(docCount);
+    const stage2Scores = new Float64Array(docCount);
+    const nonFixedDocIndices = new Int32Array(nonFixedCandidates.length);
+    const isAbstractZeroEntity = intent === 'abstract_zero_entity';
+
     for (let i = 0; i < nonFixedCandidates.length; i += 1) {
       const candidate = nonFixedCandidates[i];
       const doc = docIndexByRowId.get(candidate.rowId);
       if (!doc) continue;
+      const dIdx = doc.docIndex;
+      nonFixedDocIndices[i] = dIdx;
+      stage1Scores[dIdx] = candidate.rawFinalScore;
 
       let arcEntNum = 0;
       for (let e = 0; e < arcEntEntries.length; e += 1) {
@@ -1058,21 +1514,114 @@ export function scoreAndSelectChronicleRows_ACU(params: {
       }
       const arcTempScore = arcTempRaw > 0 ? clamp01_ACU(arcTempRaw * 1.15) : 0;
 
-      const arcScore = clamp01_ACU(
-        0.46 * arcEntScore + 0.14 * arcConScore + 0.16 * arcLexScore + 0.24 * arcTempScore,
+      const arcScore = isAbstractZeroEntity
+        ? clamp01_ACU(0.32 * arcEntScore + 0.24 * arcConScore + 0.24 * arcLexScore + 0.2 * arcTempScore)
+        : clamp01_ACU(0.46 * arcEntScore + 0.14 * arcConScore + 0.16 * arcLexScore + 0.24 * arcTempScore);
+
+      // 异构图 PPR 分 + 轻量线索线温和亲和度
+      const rawPpr = pprMass[dIdx] || 0;
+      let pprScore = rawPpr > 1e-5 ? clamp01_ACU(rawPpr / (rawPpr + pprTau)) : 0;
+      if (hasArcThreads) {
+        let arcThreadMatch = 0;
+        for (const arcId of doc.meta.arcThreads || []) {
+          const aw = seedArcWeights.get(arcId);
+          if (aw) arcThreadMatch += aw;
+        }
+        const arcBoost = Math.min(0.18, Math.min(1, arcThreadMatch) * 0.18);
+        if (arcBoost > 0) {
+          pprScore = clamp01_ACU(pprScore + arcBoost * (1 - pprScore * 0.5));
+        }
+      }
+
+      const stage2Score = hasArcThreads
+        ? clamp01_ACU(0.62 * arcScore + 0.38 * pprScore)
+        : clamp01_ACU(0.78 * arcScore + 0.22 * pprScore);
+      stage2Scores[dIdx] = stage2Score;
+    }
+
+    // v3：多路 RRF（Reciprocal Rank Fusion）校准融合（纯整型索引排序，零 Map 分配）
+    const nfLen = nonFixedCandidates.length;
+    const orderIdx = new Array<number>(nfLen);
+    for (let i = 0; i < nfLen; i += 1) orderIdx[i] = i;
+
+    const rankS1 = new Int32Array(docCount);
+    const rankS2 = new Int32Array(docCount);
+    const rankCoord = new Int32Array(docCount);
+
+    orderIdx.sort(
+      (a, b) =>
+        stage1Scores[nonFixedDocIndices[b]] - stage1Scores[nonFixedDocIndices[a]] ||
+        nonFixedCandidates[b].boostedRelevance - nonFixedCandidates[a].boostedRelevance ||
+        nonFixedCandidates[b].rowOrder - nonFixedCandidates[a].rowOrder,
+    );
+    for (let r = 0; r < nfLen; r += 1) rankS1[nonFixedDocIndices[orderIdx[r]]] = r + 1;
+
+    orderIdx.sort(
+      (a, b) =>
+        stage2Scores[nonFixedDocIndices[b]] - stage2Scores[nonFixedDocIndices[a]] ||
+        stage1Scores[nonFixedDocIndices[b]] - stage1Scores[nonFixedDocIndices[a]] ||
+        nonFixedCandidates[b].rowOrder - nonFixedCandidates[a].rowOrder,
+    );
+    for (let r = 0; r < nfLen; r += 1) rankS2[nonFixedDocIndices[orderIdx[r]]] = r + 1;
+
+    const hasCoordChannel = queryEntityItems.length >= 2 && hasAnyCoordination;
+    if (hasCoordChannel) {
+      const coordIndices: number[] = [];
+      for (let i = 0; i < nfLen; i += 1) {
+        if (coordinationScores[nonFixedDocIndices[i]] > 0) coordIndices.push(i);
+      }
+      coordIndices.sort(
+        (a, b) =>
+          coordinationScores[nonFixedDocIndices[b]] - coordinationScores[nonFixedDocIndices[a]] ||
+          stage1Scores[nonFixedDocIndices[b]] - stage1Scores[nonFixedDocIndices[a]] ||
+          nonFixedCandidates[b].rowOrder - nonFixedCandidates[a].rowOrder,
       );
+      for (let r = 0; r < coordIndices.length; r += 1) {
+        rankCoord[nonFixedDocIndices[coordIndices[r]]] = r + 1;
+      }
+    }
+
+    const rrfMax = 1 / (RRF_K_ACU + 1);
+
+    for (let i = 0; i < nfLen; i += 1) {
+      const candidate = nonFixedCandidates[i];
+      const dIdx = nonFixedDocIndices[i];
+      const s1 = stage1Scores[dIdx];
+      const stage2Score = stage2Scores[dIdx];
 
       // 分数自适应 RM3 凸组合插值：
       // - Stage 1 高置信直接命中保持低 λ（保护 Top-1~Top-5 精准度与 MRR）；
-      // - Stage 1 中尾段候选提高 λ（抑制离题纯 BM25 尾噪，充分提拔同事件线/因果链记忆进入 Top-20）。
-      const s1 = candidate.rawFinalScore;
-      const lambdaArc = (0.16 + 0.34 * (1 - s1)) * seedConfidenceGate;
-      const fusedRawFinal = clamp01_ACU((1 - lambdaArc) * s1 + lambdaArc * arcScore);
+      // - Stage 1 中尾段候选提高 λ（抑制离题纯 BM25 尾噪，温和提拔同事件线记忆进入 Top-20）。
+      const lambdaArc = (0.14 + 0.36 * (1 - s1)) * seedConfidenceGate;
+      const calibratedScore = clamp01_ACU((1 - lambdaArc) * s1 + lambdaArc * stage2Score);
+
+      let fusedRawFinal = calibratedScore;
+      if (s1 > 0 || stage2Score >= 0.05) {
+        const r1 = rankS1[dIdx] || nfLen;
+        const r2 = rankS2[dIdx] || nfLen;
+        let rrfRaw: number;
+        if (hasCoordChannel) {
+          const r3 = rankCoord[dIdx];
+          rrfRaw =
+            0.58 / (RRF_K_ACU + r1) +
+            0.28 / (RRF_K_ACU + r2) +
+            (r3 > 0 ? 0.14 / (RRF_K_ACU + r3) : 0);
+        } else {
+          rrfRaw = 0.66 / (RRF_K_ACU + r1) + 0.34 / (RRF_K_ACU + r2);
+        }
+        const rrfNorm = clamp01_ACU(rrfRaw / rrfMax);
+        // 置信自适应 RRF 混合权重：首位高分稳保 MRR，中尾段充分利用 RRF 消除量纲失真
+        const rrfBlend = (0.05 + 0.07 * (1 - s1)) * seedConfidenceGate;
+        fusedRawFinal = clamp01_ACU((1 - rrfBlend) * calibratedScore + rrfBlend * rrfNorm);
+      }
+
       candidate.rawFinalScore = round4_ACU(fusedRawFinal);
       candidate.finalScore = candidate.rawFinalScore;
 
       if (!stage1EligibleSet.has(candidate.rowId)) {
-        if (seedConfidence >= 0.2 && arcScore >= 0.16 && candidate.rawFinalScore >= cfg.minFinalScore) {
+        // 仅高置信强关联 Stage 2 候选（stage2Score >= 0.18）直接进入主池竞争，避免弱间接扩展挤掉 Stage 1 直接命中；
+        // 中等关联候选进入 softBackfillPool 柔和补齐 Top-20 叙事上下文。
+        if (seedConfidence >= 0.2 && stage2Score >= 0.18 && candidate.rawFinalScore >= cfg.minFinalScore) {
           primaryEligible.push(candidate);
         } else {
           const hasSubstantiveLink =
@@ -1080,10 +1629,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
             candidate.matchedConceptIds.length > 0 ||
             candidate.matchedGraphEdges.length > 0 ||
             candidate.bm25Score >= 0.04 ||
-            arcScore >= 0.07;
+            stage2Score >= 0.07;
           if (
             hasSubstantiveLink &&
-            (candidate.coreRelevance >= 0.03 || arcScore >= 0.07) &&
+            (candidate.coreRelevance >= 0.03 || stage2Score >= 0.07) &&
             candidate.rawFinalScore >= cfg.minFinalScore
           ) {
             softBackfillPool.push(candidate);
@@ -1169,7 +1718,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   // 汇总最终结果
   const selectedChronologicalRows = [...recentFixedList, ...rankedSelected]
     .sort((a, b) => a.rowOrder - b.rowOrder)
-    .map((c) => rowByRowId.get(c.rowId)!)
+    .map((c) => docIndexByRowId.get(c.rowId)?.row!)
     .filter(Boolean);
 
   const recentFixedRowIds = [...recentFixedList]
