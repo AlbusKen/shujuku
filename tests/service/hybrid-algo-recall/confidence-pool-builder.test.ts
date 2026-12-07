@@ -1,0 +1,167 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  buildConfidencePool_ACU,
+  clearConfidencePoolCache_ACU,
+  CONFIDENCE_POOL_CACHE_MAX_ACU,
+  getConfidencePoolCacheSize_ACU,
+} from '../../../src/service/hybrid-algo-recall/confidence-pool-builder';
+import {
+  extractTableCorpus_ACU,
+  parseLogicalDay_ACU,
+} from '../../../src/service/hybrid-algo-recall/chronicle-extractor';
+import { tokenizeTextForBm25_ACU } from '../../../src/service/hybrid-algo-recall/tokenizer';
+import {
+  buildFantasyMysteryDataset_ACU,
+  buildWastelandDataset_ACU,
+} from '../../fixtures/hybrid-algo-recall/benchmark-datasets';
+
+describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', () => {
+  beforeEach(() => {
+    clearConfidencePoolCache_ACU();
+  });
+
+  it('区分物理 rowOrder 与逻辑天数 parsedDay，兼容多模板表头别名', () => {
+    expect(parseLogicalDay_ACU('第12天 傍晚')).toBe(12);
+    expect(parseLogicalDay_ACU('第 三 日')).toBe(3);
+    expect(parseLogicalDay_ACU('Day 25')).toBe(25);
+    expect(parseLogicalDay_ACU('2026-03-15')).toBe(Math.floor(Date.UTC(2026, 2, 15) / 86400000));
+    expect(parseLogicalDay_ACU('未知时段')).toBeNull();
+
+    const wasteland = extractTableCorpus_ACU(buildWastelandDataset_ACU());
+    expect(wasteland.rows.length).toBe(64);
+    expect(wasteland.rows[0].rowOrder).toBe(0);
+    expect(wasteland.rows[0].parsedDay).toBe(1);
+    expect(wasteland.rows[1].rowOrder).toBe(1);
+    expect(wasteland.rows[1].parsedDay).toBe(1);
+
+    const fantasy = extractTableCorpus_ACU(buildFantasyMysteryDataset_ACU());
+    expect(fantasy.rows.length).toBe(44);
+    expect(fantasy.rows[0].parsedDay).toBe(Math.floor(Date.UTC(2026, 2, 1) / 86400000));
+  });
+
+  it('正确执行 L1 硬源(1.0 verified)、L2 软源晋升(0.55→0.85+)与别名并归', () => {
+    const tableData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chars: {
+        uid: 'sheet_chars',
+        name: '重要角色表',
+        content: [
+          ['row_id', '姓名', '别名'],
+          ['1', '林建国', '林医生'],
+        ],
+      },
+      sheet_big: {
+        uid: 'sheet_big',
+        name: '大总结',
+        content: [
+          ['row_id', '摘要'],
+          ['1', '大总结表绝不能作为L1硬源实体'],
+        ],
+      },
+      sheet_chronicle: {
+        uid: 'sheet_chronicle',
+        name: '纪要表',
+        content: [
+          ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
+          ['r1', '第1天', '旧诊所', '林建国救治伤员', '老林给伤员包扎。', 'AM0001', '实体:林建国(老林),黑砂团,孤立词条 | 概念:伤病救治 | 重要度:high | 伏笔:无'],
+          ['r2', '第2天', '北站', '黑砂团夜袭北站', '黑砂团在北站抢夺物资。', 'AM0002', '实体:黑砂团,老林 | 概念:冲突战斗 | 重要度:high | 伏笔:无'],
+          ['r3', '第3天', '南门', '整理物资', '清点物资。', 'AM0003', '实体:黑砂团 | 概念:资源补给 | 重要度:normal | 伏笔:无'],
+        ],
+      },
+    };
+
+    const pool = buildConfidencePool_ACU(tableData);
+
+    // L1 硬源：林建国 confidence = 1.0, verified，且归并了 L2 新发现别名「老林」
+    const lin = pool.entitiesById.get('ent:林建国');
+    expect(lin).toBeDefined();
+    expect(lin!.confidence).toBe(1.0);
+    expect(lin!.tier).toBe('verified');
+    expect(lin!.source).toBe('merged');
+    expect(pool.aliasToEntityId.get('林医生')).toBe('ent:林建国');
+    expect(pool.aliasToEntityId.get('老林')).toBe('ent:林建国');
+
+    // L2 软源在 >=2 条独立纪要复现：自动晋升 trusted (0.85~0.95)
+    const heisha = pool.entitiesById.get('ent:黑砂团');
+    expect(heisha).toBeDefined();
+    expect(heisha!.tier).toBe('trusted');
+    expect(heisha!.confidence).toBeGreaterThanOrEqual(0.85);
+    expect(heisha!.confidence).toBeLessThanOrEqual(0.95);
+    expect(heisha!.mentionCount).toBe(3);
+
+    // L2 仅出现 1 次的实体保持 provisional (0.55)
+    const isolated = pool.entitiesById.get('ent:孤立词条');
+    expect(isolated).toBeDefined();
+    expect(isolated!.tier).toBe('provisional');
+    expect(isolated!.confidence).toBe(0.55);
+
+    // 大总结表未被纳入 L1 硬源
+    expect(pool.entitiesById.has('ent:大总结表绝不能作为L1硬源实体')).toBe(false);
+  });
+
+  it('仅保留共现 >= 2 且 PMI > 0 的 Top-8 1-hop 邻接边', () => {
+    const pool = buildConfidencePool_ACU(buildWastelandDataset_ACU());
+    const rustEdges = pool.cooccurrenceEdges.get('ent:铁锈帮') || [];
+    expect(rustEdges.length).toBeGreaterThan(0);
+    expect(rustEdges.length).toBeLessThanOrEqual(8);
+
+    for (const edge of rustEdges) {
+      expect(edge.cooccurrenceCount).toBeGreaterThanOrEqual(2);
+      expect(edge.pmi).toBeGreaterThan(0);
+      expect(edge.weight).toBeGreaterThan(0);
+      expect(edge.weight).toBeLessThanOrEqual(1);
+    }
+
+    // 铁锈帮与韩烈、北货运站应建立高置信 1-hop 共现边
+    const targets = rustEdges.map((e) => e.targetId);
+    expect(targets).toContain('ent:韩烈');
+    expect(targets).toContain('ent:北货运站');
+  });
+
+  it('删行或切换分支时指纹变化且零串台，LRU 缓存严格遵守 8 条上限', () => {
+    const branchA = buildWastelandDataset_ACU();
+    const poolA = buildConfidencePool_ACU(branchA);
+    expect(poolA.entitiesById.has('ent:黑砂掠夺团')).toBe(true);
+
+    // 分支 B 删除包含「黑砂掠夺团」的纪要行
+    const branchB = JSON.parse(JSON.stringify(branchA));
+    branchB.sheet_w_chronicle.content = branchB.sheet_w_chronicle.content.filter(
+      (row: any[], idx: number) => idx === 0 || !String(row[7] || '').includes('黑砂掠夺团'),
+    );
+    const poolB = buildConfidencePool_ACU(branchB);
+    expect(poolB.fingerprint).not.toBe(poolA.fingerprint);
+    expect(poolB.entitiesById.has('ent:黑砂掠夺团')).toBe(false);
+
+    // 验证有界 LRU 上限 8
+    clearConfidencePoolCache_ACU();
+    for (let i = 0; i < CONFIDENCE_POOL_CACHE_MAX_ACU + 4; i += 1) {
+      const variant = JSON.parse(JSON.stringify(branchB));
+      variant.sheet_w_chronicle.content.push([
+        `X${i}`,
+        `AM900${i}`,
+        `第${40 + i}天`,
+        '红杉营地',
+        `测试分支变异${i}`,
+        `测试内容${i}`,
+        '',
+        `实体:变异体${i} | 重要度:normal`,
+      ]);
+      buildConfidencePool_ACU(variant);
+    }
+    expect(getConfidencePoolCacheSize_ACU()).toBe(CONFIDENCE_POOL_CACHE_MAX_ACU);
+  });
+
+  it('分词器严格杜绝单字噪声、保留实体归并键与 2/3-gram 及字母数字编码', () => {
+    const pool = buildConfidencePool_ACU(buildWastelandDataset_ACU());
+    const tokens = tokenizeTextForBm25_ACU('老林的 KEY-07B 密钥卡在旧诊所吗？', pool);
+
+    // 包含别名归并后的规范实体键
+    expect(tokens).toContain('ent:林建国');
+    expect(tokens).toContain('ent:旧诊所');
+    // 包含保留编码
+    expect(tokens).toContain('key-07b');
+    // 严格零单字 CJK 噪声
+    const singleCjk = tokens.filter((t) => /^[\u3400-\u9fff]$/.test(t));
+    expect(singleCjk).toEqual([]);
+  });
+});

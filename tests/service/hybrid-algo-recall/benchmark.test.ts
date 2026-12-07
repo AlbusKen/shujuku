@@ -1,0 +1,286 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  clearConfidencePoolCache_ACU,
+  clearScorerCorpusCache_ACU,
+  extractTableCorpus_ACU,
+  runHybridAlgoRecall_ACU,
+} from '../../../src/service/hybrid-algo-recall';
+import {
+  clearBm25CorpusCache_ACU,
+  sparseSearchBm25_ACU,
+  tokenizeBm25Text_ACU,
+  type SummaryHybridCandidate_ACU,
+} from '../../../src/service/vector/summary-vector-hybrid-retrieval';
+import {
+  BENCHMARK_QUERY_CASES_ACU,
+  buildFantasyMysteryDataset_ACU,
+  buildScaleTestDataset_ACU,
+  buildWastelandDataset_ACU,
+} from '../../fixtures/hybrid-algo-recall/benchmark-datasets';
+
+function buildLegacyBm25Candidates(tableData: Record<string, any>): SummaryHybridCandidate_ACU[] {
+  const corpus = extractTableCorpus_ACU(tableData);
+  return corpus.rows.map((row) => ({
+    row: {
+      rowKey: row.rowId,
+      rowId: row.rowId,
+      rowOrder: row.rowOrder,
+      timeSpan: row.timeSpan,
+      location: row.location,
+      summary: row.summary,
+      indexCode: row.indexCode,
+      vectorSourceText: '',
+      chunkIds: [`chunk:${row.rowId}`],
+    },
+    chunk: {
+      chunkId: `chunk:${row.rowId}`,
+      rowKey: row.rowId,
+      rowOrder: row.rowOrder,
+      text: [row.summary, row.chronicleText, row.keyDialogue].filter(Boolean).join('\n'),
+      vector: [],
+      sequence: row.rowOrder,
+    },
+    score: 0,
+  }));
+}
+
+describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对比', () => {
+  const wastelandData = buildWastelandDataset_ACU();
+  const fantasyData = buildFantasyMysteryDataset_ACU();
+
+  beforeEach(() => {
+    clearConfidencePoolCache_ACU();
+    clearScorerCorpusCache_ACU();
+    clearBm25CorpusCache_ACU();
+  });
+
+  it('量化评测：Recall@5 >= 0.85、MRR >= 0.75、闲聊假阳性率 <= 0.10，并显著优于旧稀疏检索', () => {
+    const positiveCases = BENCHMARK_QUERY_CASES_ACU.filter((c) => !c.isChitchat);
+    const chitchatCases = BENCHMARK_QUERY_CASES_ACU.filter((c) => c.isChitchat);
+
+    expect(positiveCases.length).toBeGreaterThanOrEqual(20);
+    expect(chitchatCases.length).toBeGreaterThanOrEqual(5);
+    expect(BENCHMARK_QUERY_CASES_ACU.length).toBeGreaterThanOrEqual(25);
+
+    // 1. 评测新纯算法引擎
+    let hitsAt5 = 0;
+    let mrrSum = 0;
+    const missedPositiveIds: string[] = [];
+
+    for (const tc of positiveCases) {
+      const tableData = tc.dataset === 'wasteland' ? wastelandData : fantasyData;
+      // 评测排位指标时关闭近期固定窗口（recentFixedCount = 0），纯粹检验排序召回能力
+      const result = runHybridAlgoRecall_ACU({
+        tableData,
+        currentInput: tc.currentInput,
+        recentTurns: tc.recentTurns,
+        locationHint: tc.locationHint,
+        config: {
+          resultCount: 12,
+          recentFixedCount: 0,
+        },
+      });
+
+      const ranked = result.rankedRowIds;
+      const top5 = ranked.slice(0, 5);
+      const hitAt5 = tc.expectedRowIds.some((id) => top5.includes(id));
+      if (hitAt5) {
+        hitsAt5 += 1;
+      } else {
+        missedPositiveIds.push(`${tc.id}(top5=${top5.join(',')},expected=${tc.expectedRowIds.join(',')})`);
+      }
+
+      const firstRankIdx = ranked.findIndex((id) => tc.expectedRowIds.includes(id));
+      if (firstRankIdx >= 0) {
+        mrrSum += 1 / (firstRankIdx + 1);
+      }
+    }
+
+    const recallAt5 = hitsAt5 / positiveCases.length;
+    const mrr = mrrSum / positiveCases.length;
+
+    // 2. 评测闲聊假阳性率（开启默认 recentFixedCount=3，检查噪声门控后的 rankedRowIds 必须为空）
+    let chitchatFalsePositives = 0;
+    const fpDetails: string[] = [];
+
+    for (const tc of chitchatCases) {
+      const tableData = tc.dataset === 'wasteland' ? wastelandData : fantasyData;
+      const result = runHybridAlgoRecall_ACU({
+        tableData,
+        currentInput: tc.currentInput,
+        recentTurns: tc.recentTurns,
+        locationHint: tc.locationHint,
+        config: {
+          resultCount: 12,
+          recentFixedCount: 3,
+        },
+      });
+      if (result.rankedRowIds.length > 0) {
+        chitchatFalsePositives += 1;
+        fpDetails.push(`${tc.id}(ranked=${result.rankedRowIds.join(',')})`);
+      }
+    }
+    const falsePositiveRate = chitchatFalsePositives / chitchatCases.length;
+
+    // 3. 对比旧 summary-vector-hybrid-retrieval.ts 稀疏 BM25 基线
+    const legacyWastelandCandidates = buildLegacyBm25Candidates(wastelandData);
+    const legacyFantasyCandidates = buildLegacyBm25Candidates(fantasyData);
+
+    let legacyHitsAt5 = 0;
+    let legacyMrrSum = 0;
+    for (const tc of positiveCases) {
+      const candidates =
+        tc.dataset === 'wasteland' ? legacyWastelandCandidates : legacyFantasyCandidates;
+      const legacyResults = sparseSearchBm25_ACU(tc.currentInput, candidates, 12, tc.dataset);
+      const legacyRanked = legacyResults.map((c) => c.row.rowId);
+      const top5 = legacyRanked.slice(0, 5);
+      if (tc.expectedRowIds.some((id) => top5.includes(id))) {
+        legacyHitsAt5 += 1;
+      }
+      const firstIdx = legacyRanked.findIndex((id) => tc.expectedRowIds.includes(id));
+      if (firstIdx >= 0) {
+        legacyMrrSum += 1 / (firstIdx + 1);
+      }
+    }
+    const legacyRecallAt5 = legacyHitsAt5 / positiveCases.length;
+    const legacyMrr = legacyMrrSum / positiveCases.length;
+
+    let legacyChitchatFp = 0;
+    for (const tc of chitchatCases) {
+      const candidates =
+        tc.dataset === 'wasteland' ? legacyWastelandCandidates : legacyFantasyCandidates;
+      const legacyResults = sparseSearchBm25_ACU(tc.currentInput, candidates, 12, tc.dataset);
+      if (legacyResults.length > 0) legacyChitchatFp += 1;
+    }
+    const legacyFpRate = legacyChitchatFp / chitchatCases.length;
+
+    // 输出实测量化评测报告（供验收记录）
+    console.log(
+      [
+        '[HybridAlgo Benchmark Report]',
+        `New Engine  -> Recall@5=${recallAt5.toFixed(4)} (${hitsAt5}/${positiveCases.length}), MRR=${mrr.toFixed(4)}, ChitchatFP=${falsePositiveRate.toFixed(4)} (${chitchatFalsePositives}/${chitchatCases.length})`,
+        `Legacy BM25 -> Recall@5=${legacyRecallAt5.toFixed(4)} (${legacyHitsAt5}/${positiveCases.length}), MRR=${legacyMrr.toFixed(4)}, ChitchatFP=${legacyFpRate.toFixed(4)} (${legacyChitchatFp}/${chitchatCases.length})`,
+        missedPositiveIds.length > 0 ? `Missed: ${missedPositiveIds.join('; ')}` : 'Missed: none',
+        fpDetails.length > 0 ? `FP: ${fpDetails.join('; ')}` : 'FP: none',
+      ].join('\n'),
+    );
+
+    // 验证旧分词确实产生单字噪声，而新引擎无此缺陷
+    expect(tokenizeBm25Text_ACU('今天天气不错').some((t) => t.length === 1)).toBe(true);
+
+    // 核心量化验收门槛
+    expect(recallAt5).toBeGreaterThanOrEqual(0.85);
+    expect(mrr).toBeGreaterThanOrEqual(0.75);
+    expect(falsePositiveRate).toBeLessThanOrEqual(0.1);
+
+    // 与旧稀疏检索对比：新引擎在 Recall@5、MRR、假阳性率三项指标全面领先
+    expect(recallAt5).toBeGreaterThan(legacyRecallAt5);
+    expect(mrr).toBeGreaterThan(legacyMrr);
+    expect(falsePositiveRate).toBeLessThan(legacyFpRate);
+  });
+
+  it('MMR 多样性软惩罚：防止日常同质巡逻霸榜，将关键转折事件提拔进 Top-5', () => {
+    const queryInput = '红杉营地南门例行巡逻与清点木栅栏铁丝网';
+    const withMmr = runHybridAlgoRecall_ACU({
+      tableData: wastelandData,
+      currentInput: queryInput,
+      config: {
+        resultCount: 8,
+        recentFixedCount: 0,
+        mmrPenalty: 0.78,
+      },
+    });
+    const withoutMmr = runHybridAlgoRecall_ACU({
+      tableData: wastelandData,
+      currentInput: queryInput,
+      config: {
+        resultCount: 8,
+        recentFixedCount: 0,
+        mmrPenalty: 1.0,
+      },
+    });
+
+    const routinePatrolIds = new Set(['W07', 'W13', 'W17', 'W22', 'W30', 'W36', 'W44']);
+    const penalizedCandidates = withMmr.candidates.filter(
+      (c) => routinePatrolIds.has(c.rowId) && c.mmrFactor < 1.0,
+    );
+    expect(penalizedCandidates.length).toBeGreaterThan(0);
+
+    const top5RoutineWithMmr = withMmr.rankedRowIds.slice(0, 5).filter((id) => routinePatrolIds.has(id)).length;
+    const top5RoutineWithoutMmr = withoutMmr.rankedRowIds.slice(0, 5).filter((id) => routinePatrolIds.has(id)).length;
+    expect(top5RoutineWithoutMmr).toBeGreaterThanOrEqual(4);
+    expect(top5RoutineWithMmr).toBeLessThan(top5RoutineWithoutMmr);
+  });
+
+  it('有效行数 <= resultCount 时返回 belowThreshold=true 并全量保留；超出时保留近期固定窗口', () => {
+    const smallData = buildFantasyMysteryDataset_ACU();
+    smallData.sheet_f_chronicle.content = smallData.sheet_f_chronicle.content.slice(0, 9); // 8 rows
+    const below = runHybridAlgoRecall_ACU({
+      tableData: smallData,
+      currentInput: '随便问问',
+      config: { resultCount: 12, recentFixedCount: 3 },
+    });
+    expect(below.belowThreshold).toBe(true);
+    expect(below.selectedRowIds.length).toBe(8);
+    expect(below.candidates.every((c) => c.selectionReason === 'below_threshold_all')).toBe(true);
+
+    const normal = runHybridAlgoRecall_ACU({
+      tableData: wastelandData,
+      currentInput: '老林的药箱怎么丢的？',
+      config: { resultCount: 10, recentFixedCount: 3 },
+    });
+    expect(normal.belowThreshold).toBe(false);
+    expect(normal.recentFixedRowIds).toEqual(['W62', 'W63', 'W64']);
+    expect(normal.selectedRowIds.length).toBeLessThanOrEqual(10);
+    expect(normal.selectedRowIds).toContain('W12');
+  });
+
+  it('性能压测：150 行纪要单次召回耗时 < 5ms（稳态与平均耗时均达标）', () => {
+    const scaleData = buildScaleTestDataset_ACU(150);
+    expect(extractTableCorpus_ACU(scaleData).rows.length).toBe(150);
+
+    // 预热（建立指纹 LRU 缓存，模拟真实会话内多次查询）
+    const coldResult = runHybridAlgoRecall_ACU({
+      tableData: scaleData,
+      currentInput: '老林在北货运站查探铁锈帮那批木箱时发生了什么？',
+      recentTurns: [{ role: 'user', text: '之前青霉素冷藏箱也在旧诊所失窃过。' }],
+      locationHint: '红杉营地',
+    });
+
+    const queries = [
+      '老林那箱药箱后来怎么样了？',
+      '阿晚胳膊还疼吗，退烧了吗？',
+      '疤面韩和铁锈帮在北站干了什么？',
+      '大柱子欠哑巴商贩的机油还清了吗？',
+      '七号地堡的 KEY-07B 密钥卡在哪找到的？',
+      '嗯，今天天气真不错，先歇会儿吧。',
+      '小念截获的 147.8MHz 电码是谁发的？',
+      '周明哲最后是怎么牺牲的？',
+      '上游枯井里的 S-404 菌株罐装到净水厂了吗？',
+      '灰塔商队的军火账目结清没？',
+    ];
+
+    const durations: number[] = [];
+    for (const q of queries) {
+      const start = performance.now();
+      const res = runHybridAlgoRecall_ACU({
+        tableData: scaleData,
+        currentInput: q,
+        locationHint: '红杉营地',
+      });
+      const elapsed = performance.now() - start;
+      durations.push(elapsed);
+      expect(res.totalRowCount).toBe(150);
+    }
+
+    const avgMs = durations.reduce((sum, v) => sum + v, 0) / durations.length;
+    const maxMs = Math.max(...durations);
+
+    console.log(
+      `[HybridAlgo 150-Row Latency] cold=${coldResult.elapsedMs.toFixed(3)}ms, warmAvg=${avgMs.toFixed(3)}ms, warmMax=${maxMs.toFixed(3)}ms`,
+    );
+
+    expect(avgMs).toBeLessThan(5);
+    expect(maxMs).toBeLessThan(5);
+  });
+});
