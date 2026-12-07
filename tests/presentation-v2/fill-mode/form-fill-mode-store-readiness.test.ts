@@ -143,7 +143,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
       vector: { resultCount: 30, minScore: 0.35, candidateLimit: 200 },
       hybridAlgo: {
         resultCount: 20,
-        recentFixedCount: 3,
+        recentFixedCount: 2,
         minRelevance: 0.18,
         mmrPenalty: 0.78,
         recencyHalfLifeRows: 40,
@@ -154,7 +154,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
     const store = useFormFillModeStore();
     expect(store.profiles.hybridAlgo).toEqual({
       resultCount: 20,
-      recentFixedCount: 3,
+      recentFixedCount: 2,
       minRelevance: 0.18,
       mmrPenalty: 0.78,
       recencyHalfLifeRows: 40,
@@ -195,7 +195,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
     store.setHybridAlgoRecentFixedCount(-5);
     expect(store.profiles.hybridAlgo.recentFixedCount).toBe(0);
     store.setHybridAlgoRecentFixedCount('' as unknown as number);
-    expect(store.profiles.hybridAlgo.recentFixedCount).toBe(3);
+    expect(store.profiles.hybridAlgo.recentFixedCount).toBe(2);
 
     store.setHybridAlgoMinRelevance(2);
     expect(store.profiles.hybridAlgo.minRelevance).toBe(1);

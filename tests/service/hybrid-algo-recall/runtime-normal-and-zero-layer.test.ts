@@ -521,8 +521,8 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       { uid: 102, comment: 'TavernDB-ACU-CustomExport-纪要表-2', keys: ['AM0002'], type: 'constant' },
       { uid: 103, comment: 'TavernDB-ACU-CustomExport-纪要表-3', keys: ['AM0003'], type: 'keyword' },
       { uid: 104, comment: 'TavernDB-ACU-CustomExport-纪要表-4', keys: ['AM0004'], type: 'keyword' },
-      { uid: 105, comment: 'TavernDB-ACU-CustomExport-纪要表-5', keys: ['AM0005'], type: 'constant' },
-      { uid: 106, comment: 'TavernDB-ACU-CustomExport-纪要表-6', keys: ['AM0006'], type: 'keyword' },
+      { uid: 105, comment: 'TavernDB-ACU-CustomExport-纪要表-5', keys: ['AM0005'], type: 'keyword' },
+      { uid: 106, comment: 'TavernDB-ACU-CustomExport-纪要表-6', keys: ['AM0006'], type: 'constant' },
       { uid: 199, comment: 'TavernDB-ACU-CustomExport-纪要索引', keys: [], type: 'constant' },
     ];
     mocks.getLorebookEntries.mockImplementation(async () => structuredClone(mocks.worldbookEntries));
@@ -574,8 +574,8 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
         ],
         characterLore: [
           { world: 'test-chronicle-book', uid: 104, constant: false },
-          { world: 'test-chronicle-book', uid: 105, constant: true },
-          { world: 'test-chronicle-book', uid: 106, constant: false },
+          { world: 'test-chronicle-book', uid: 105, constant: false },
+          { world: 'test-chronicle-book', uid: 106, constant: true },
         ],
       };
 
@@ -596,19 +596,19 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       expect(res.success).toBe(true);
       expect(res.belowThreshold).toBe(false);
       expect(res.totalRowCount).toBe(6);
-      // 选中的应包含 AM0001 / AM0004（旧诊所+老林+药）以及近期保底 AM0006
+      // 选中的应包含 AM0001 / AM0004（旧诊所+老林+药）以及近期保底 AM0005（默认跳过最新 1 条 AM0006）
       expect(res.selectedIndexCodes).toContain('AM0001');
       expect(res.selectedIndexCodes).toContain('AM0004');
-      expect(res.selectedIndexCodes).toContain('AM0006');
+      expect(res.selectedIndexCodes).toContain('AM0005');
       expect(res.blueLightCount).toBe(3);
 
       // 核对世界书条目已被精准切换，且纪要索引条目未被误改
       const byUid = new Map(mocks.worldbookEntries.map((e) => [e.uid, e.type]));
       expect(byUid.get(101)).toBe('constant'); // AM0001
       expect(byUid.get(104)).toBe('constant'); // AM0004
-      expect(byUid.get(106)).toBe('constant'); // AM0006 (recent fixed)
+      expect(byUid.get(105)).toBe('constant'); // AM0005 (recent fixed, skip latest AM0006)
       expect(byUid.get(102)).toBe('keyword'); // 原先蓝灯应恢复绿灯
-      expect(byUid.get(105)).toBe('keyword'); // 原先蓝灯应恢复绿灯
+      expect(byUid.get(106)).toBe('keyword'); // 原先蓝灯应恢复绿灯
       expect(byUid.get(199)).toBe('constant'); // 纪要索引不受影响
 
       // 核对内存 lores 同步仅作用于目标世界书，不影响 other-book
@@ -616,8 +616,8 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       expect(lores.globalLore[1].constant).toBe(false); // uid 102 restored
       expect(lores.globalLore[2].constant).toBe(false); // uid 101 in other-book untouched
       expect(lores.characterLore[0].constant).toBe(true); // uid 104
-      expect(lores.characterLore[1].constant).toBe(false); // uid 105 restored
-      expect(lores.characterLore[2].constant).toBe(true); // uid 106
+      expect(lores.characterLore[1].constant).toBe(true); // uid 105 (recent fixed)
+      expect(lores.characterLore[2].constant).toBe(false); // uid 106 restored
 
       // 诊断快照已写入
       const diag = getLastHybridAlgoRecallDiagnostic_ACU();
@@ -735,13 +735,13 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       expect(prompt.content).not.toContain('row_id');
       expect(prompt.content).not.toContain('row_1');
 
-      // 包含选中的核心纪要并按原始时间序排列（AM0001 在 AM0004 之前，AM0004 在 AM0006 之前）
+      // 包含选中的核心纪要并按原始时间序排列（AM0001 在 AM0004 之前，AM0004 在近期保底 AM0005 之前）
       const idx1 = prompt.content.indexOf('AM0001');
       const idx4 = prompt.content.indexOf('AM0004');
-      const idx6 = prompt.content.indexOf('AM0006');
+      const idx5 = prompt.content.indexOf('AM0005');
       expect(idx1).toBeGreaterThan(-1);
       expect(idx4).toBeGreaterThan(idx1);
-      expect(idx6).toBeGreaterThan(idx4);
+      expect(idx5).toBeGreaterThan(idx4);
 
       // filterTexts 同时包含全可见列行与 index_only 裁剪变体，方便精确去重宿主世界书绿灯
       expect(injection.filterTexts.some((t) => t.includes('AM0001') && t.includes('林建国救治重伤队员'))).toBe(true);
@@ -928,8 +928,8 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
           { world: 'test-chronicle-book', uid: 101, constant: false },
           { world: 'test-chronicle-book', uid: 102, constant: true },
           { world: 'test-chronicle-book', uid: 104, constant: false },
-          { world: 'test-chronicle-book', uid: 105, constant: true },
-          { world: 'test-chronicle-book', uid: 106, constant: false },
+          { world: 'test-chronicle-book', uid: 105, constant: false },
+          { world: 'test-chronicle-book', uid: 106, constant: true },
           { world: 'unrelated-book', uid: 101, constant: false },
         ],
       };
@@ -949,9 +949,9 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       );
       expect(byUid.get(101)).toBe(true); // AM0001
       expect(byUid.get(104)).toBe(true); // AM0004
-      expect(byUid.get(106)).toBe(true); // AM0006 (recent fixed)
+      expect(byUid.get(105)).toBe(true); // AM0005 (recent fixed, skip latest AM0006)
       expect(byUid.get(102)).toBe(false); // 恢复绿灯
-      expect(byUid.get(105)).toBe(false); // 恢复绿灯
+      expect(byUid.get(106)).toBe(false); // 恢复绿灯
       expect(lores.globalLore.find((e) => e.world === 'unrelated-book')?.constant).toBe(false);
     });
 
@@ -969,7 +969,8 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
           { world: 'test-chronicle-book', uid: 101, constant: false },
           { world: 'test-chronicle-book', uid: 102, constant: true },
           { world: 'test-chronicle-book', uid: 104, constant: false },
-          { world: 'test-chronicle-book', uid: 106, constant: false },
+          { world: 'test-chronicle-book', uid: 105, constant: false },
+          { world: 'test-chronicle-book', uid: 106, constant: true },
         ],
       };
       await mocks.eventSource.emit('worldinfo_entries_loaded', lores);
@@ -982,7 +983,8 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       expect(lores.characterLore[0].constant).toBe(true); // AM0001
       expect(lores.characterLore[1].constant).toBe(false); // AM0002 restored
       expect(lores.characterLore[2].constant).toBe(true); // AM0004
-      expect(lores.characterLore[3].constant).toBe(true); // AM0006
+      expect(lores.characterLore[3].constant).toBe(true); // AM0005 (recent fixed)
+      expect(lores.characterLore[4].constant).toBe(false); // AM0006 restored
     });
   });
 });

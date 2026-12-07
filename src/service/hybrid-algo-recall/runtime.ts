@@ -206,6 +206,9 @@ function normalizePlanToConfig_ACU(
   return {
     ...(plan.resultCount !== undefined ? { resultCount: plan.resultCount } : {}),
     ...(plan.recentFixedCount !== undefined ? { recentFixedCount: plan.recentFixedCount } : {}),
+    ...('recentSkipLatestCount' in plan && plan.recentSkipLatestCount !== undefined
+      ? { recentSkipLatestCount: plan.recentSkipLatestCount }
+      : {}),
     ...(plan.minRelevance !== undefined ? { minRelevance: plan.minRelevance } : {}),
     ...(plan.mmrPenalty !== undefined ? { mmrPenalty: plan.mmrPenalty } : {}),
     ...(plan.recencyHalfLifeRows !== undefined

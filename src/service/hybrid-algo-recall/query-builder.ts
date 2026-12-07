@@ -50,6 +50,28 @@ function mergeWeightMax_ACU(target: Map<string, number>, key: string, weight: nu
 }
 
 /**
+ * 1-hop 共现图谱源节点 Hub 抑制因子（纯统计 DF 比例平滑衰减，零题材硬编码）：
+ * - 低频专属实体/概念保持全权扩散；
+ * - 极高频主角/全勤实体（如 dfRatio > 0.45）大幅压低扩散权，避免提到主角即拖出全书无关大弧。
+ */
+function computeGraphSourceHubDamp_ACU(df: number, totalDocs: number, isConcept: boolean): number {
+  if (totalDocs < 6 || df <= 0) return 1.0;
+  const dfRatio = df / totalDocs;
+  if (!isConcept) {
+    if (dfRatio <= 0.22) return 1.0;
+    if (dfRatio <= 0.45) {
+      return 1.0 - 0.72 * ((dfRatio - 0.22) / 0.23);
+    }
+    return Math.max(0.03, 0.28 * Math.exp(-7.5 * (dfRatio - 0.45)));
+  }
+  if (dfRatio <= 0.3) return 1.0;
+  if (dfRatio <= 0.55) {
+    return 1.0 - 0.65 * ((dfRatio - 0.3) / 0.25);
+  }
+  return Math.max(0.08, 0.35 * Math.exp(-5.0 * (dfRatio - 0.55)));
+}
+
+/**
  * 构建读时查询表示：
  * - 主输入（currentInput）最高权重（1.0）；
  * - 近 2 轮上下文指代补全受门控保护：
@@ -120,17 +142,21 @@ export function buildHybridAlgoQuery_ACU(
       }
 
       const turnConcepts = matchPoolConcepts_ACU(turnText, pool);
+      // 超长 AI 回复（数千字）会顺带扫中几乎全部基础概念槽，按文本长度温和衰减近轮概念权（短对话 <= 300 字无衰减）
+      const conceptTurnLengthDamp = Math.min(1, 300 / Math.max(300, turnText.length));
+      const conceptTurnWeight = turnWeight * 0.85 * Math.max(0.2, Math.sqrt(conceptTurnLengthDamp));
       for (const conceptId of turnConcepts.keys()) {
-        mergeWeightMax_ACU(conceptWeights, conceptId, turnWeight * 0.85);
+        mergeWeightMax_ACU(conceptWeights, conceptId, conceptTurnWeight);
       }
 
       // 近轮纯正文 BM25 噪声衰减：
-      // - 存在明确指代词时保留较高权重保障 2 轮指代消解；
-      // - 无指代词且本轮已有直接信号时，按文本长度衰减并压低纯正文 n-gram 权重（约 0.06~0.14），
-      //   避免大段酒馆氛围描写中的无关词淹没用户本轮核心提问词。
-      const lengthDamp = Math.min(1, 50 / Math.max(50, turnText.length));
+      // - 存在纯指代词且本轮无直接实体时保留温和平方根衰减，保障 2 轮指代消解；
+      // - 其余情况严格按长度衰减，避免超长酒馆 AI 正文（数千字）注入数千无关 n-gram 淹没用户本轮核心词。
+      const lengthDamp = Math.min(1, 60 / Math.max(60, turnText.length));
       const bm25TurnFactor = hasCoreferenceCue
-        ? (pureCoreferenceBoost ? 0.65 : 0.38) * Math.max(0.5, lengthDamp)
+        ? pureCoreferenceBoost
+          ? 0.65 * Math.max(0.18, Math.sqrt(lengthDamp))
+          : 0.34 * lengthDamp
         : 0.28 * lengthDamp;
       const bm25TurnWeight = Number((turnWeight * bm25TurnFactor).toFixed(4));
 
@@ -186,14 +212,26 @@ export function buildHybridAlgoQuery_ACU(
   };
 
   for (const [sourceEntityId, queryEntityWeight] of entityWeights) {
-    const sourceConfidence = pool.entitiesById.get(sourceEntityId)?.confidence ?? 0.55;
-    propagateEdgesFromNode(sourceEntityId, queryEntityWeight, sourceConfidence, 1.0);
+    const sourceEnt = pool.entitiesById.get(sourceEntityId);
+    const sourceConfidence = sourceEnt?.confidence ?? 0.55;
+    const hubDamp = computeGraphSourceHubDamp_ACU(
+      sourceEnt?.df ?? 0,
+      pool.chronicleRowCount,
+      false,
+    );
+    propagateEdgesFromNode(sourceEntityId, queryEntityWeight, sourceConfidence, hubDamp);
   }
 
-  // 概念节点温和 1-hop 扩散（×0.62 衰减防漂移），让无实体抽象/情绪题也能激活图谱通道
+  // 概念节点温和 1-hop 扩散（×0.62 衰减 + Hub 抑制防漂移）：
+  // 零实体抽象/隐喻查询（entityWeights.size === 0）依赖概念作为唯一图谱种子，保持全权概念扩散避免抽象题图谱失活。
+  const isZeroEntityQuery = entityWeights.size === 0;
   for (const [sourceConceptId, queryConceptWeight] of conceptWeights) {
-    const sourceConfidence = pool.conceptsById.get(sourceConceptId)?.confidence ?? 0.65;
-    propagateEdgesFromNode(sourceConceptId, queryConceptWeight, sourceConfidence, 0.62);
+    const sourceCon = pool.conceptsById.get(sourceConceptId);
+    const sourceConfidence = sourceCon?.confidence ?? 0.65;
+    const hubDamp = isZeroEntityQuery
+      ? 1.0
+      : computeGraphSourceHubDamp_ACU(sourceCon?.df ?? 0, pool.chronicleRowCount, true);
+    propagateEdgesFromNode(sourceConceptId, queryConceptWeight, sourceConfidence, 0.62 * hubDamp);
   }
 
   const activeChannels = {

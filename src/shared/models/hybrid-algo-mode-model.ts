@@ -18,7 +18,9 @@ export const HYBRID_ALGO_PENDING_ENABLE_FIELD_ACU = 'hybridAlgoPendingEnableByIs
 
 /** 默认召回参数常量 */
 export const HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU = 20;
-export const HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU = 3;
+export const HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU = 2;
+/** 近期固定窗口默认跳过的最新纪要条数（最新 1 条已有完整对话上下文，仍参与正常打分竞争） */
+export const HYBRID_ALGO_RECENT_SKIP_LATEST_DEFAULT_ACU = 1;
 export const HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU = 0.18;
 export const HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU = 0.78;
 export const HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU = 25;
@@ -27,7 +29,7 @@ export const HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU = 25;
 export interface HybridAlgoPreferencesConfig_ACU {
   /** 保留相关纪要条数（默认 20，范围 1~200）；有效纪要行数 <= 此值时全量保留 */
   resultCount: number;
-  /** 近期固定保留条数（默认 3，范围 0~50） */
+  /** 近期固定保留条数（默认 2，范围 0~50；默认跳过最新 1 条，保底倒数第 2~N+1 条） */
   recentFixedCount: number;
   /** 相关性最低门槛 R（默认 0.18，范围 0~1） */
   minRelevance: number;
