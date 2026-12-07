@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {
   buildConfidencePool_ACU,
   matchPoolConcepts_ACU,
@@ -12,6 +15,7 @@ import {
   createOpenAiLlmRecallInvoker_ACU,
   DEFAULT_BENCHMARK_TOP_K_ACU,
   ensureTavernStoryContextForQuery_ACU,
+  estimateMessagesTokenCount_ACU,
   extractChronicleCodeMapping_ACU,
   formatBackgroundSheetsForLlmRecall_ACU,
   formatChronicleIndexForLlmRecall_ACU,
@@ -35,6 +39,7 @@ import {
   EXPANDED_STANDARD_QUERY_CASES_ACU,
   STRESS_QUERY_CASES_ACU,
 } from '../../fixtures/hybrid-algo-recall/stress-queries';
+import { buildSimulatedWorldbookLore_ACU } from '../../fixtures/hybrid-algo-recall/worldbook-lore-fixture';
 
 describe('hybrid-algo-recall vs LLM 逻辑召回对比评测套件（120 题 + 真实纪要索引目录 + Top-20）', () => {
   const wastelandData = buildWastelandDataset_ACU();
@@ -317,8 +322,14 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
         expect(passage.length, `${datasetName} 段落长度过长`).toBeLessThanOrEqual(220);
         expect(matchPoolEntities_ACU(passage, wastelandPool)).toEqual([]);
         expect(matchPoolEntities_ACU(passage, fantasyPool)).toEqual([]);
-        expect(matchPoolConcepts_ACU(passage, wastelandPool).size).toBe(0);
-        expect(matchPoolConcepts_ACU(passage, fantasyPool).size).toBe(0);
+        expect(
+          [...matchPoolConcepts_ACU(passage, wastelandPool).keys()],
+          `${datasetName} 段落命中 wastelandPool 概念: ${passage.slice(0, 24)}`,
+        ).toEqual([]);
+        expect(
+          [...matchPoolConcepts_ACU(passage, fantasyPool).keys()],
+          `${datasetName} 段落命中 fantasyPool 概念: ${passage.slice(0, 24)}`,
+        ).toEqual([]);
         expect(passage).not.toMatch(/\b(?:AM|FM)\d{4}\b/i);
         expect(passage).not.toContain('召回标签');
         expect(passage).not.toContain('实体:');
@@ -482,7 +493,7 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
     const completionOrder: string[] = [];
     const concurrentInvoker: LlmRecallInvoker_ACU = async (req) => {
       const idx = subsetQueries.findIndex((q) => q.id === req.queryId);
-      await new Promise((resolve) => setTimeout(resolve, (subsetQueries.length - idx) * 8));
+      await new Promise((resolve) => setTimeout(resolve, (subsetQueries.length - idx) * 25));
       completionOrder.push(req.queryId);
       return {
         content: `<recall>\n${subsetQueries[idx].expectedCodes[0] ?? 'NONE'}\n</recall>`,
@@ -705,5 +716,151 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
         ),
       ].join('\n'),
     );
+  });
+
+  it('3-4w TK 动态世界书设定（蓝灯常驻+绿灯触发）：规模达标、条目多样、动态差异显著且严格零剧透/零编码泄露', () => {
+    for (const ds of ['wasteland', 'fantasy'] as const) {
+      const loreA = buildSimulatedWorldbookLore_ACU(ds, {
+        targetTokens: 35000,
+        contextText: ds === 'wasteland' ? '诊所 抗生素 短波电台 净水泵' : '钟楼图书馆 星图 雾港走私 银叶草',
+        queryId: `${ds}-A`,
+      });
+      const loreB = buildSimulatedWorldbookLore_ACU(ds, {
+        targetTokens: 35000,
+        contextText: ds === 'wasteland' ? '北境霜原 废车场 掠夺团 围墙巡逻' : '玫瑰庄园 满月祭典 城防督察 暗影刺客',
+        queryId: `${ds}-B`,
+      });
+
+      expect(loreA.estimatedTokens).toBeGreaterThanOrEqual(34500);
+      expect(loreA.estimatedTokens).toBeLessThanOrEqual(40000);
+      expect(loreA.entryCount).toBeGreaterThanOrEqual(120);
+      expect(loreA.constantEntryCount).toBeGreaterThanOrEqual(90);
+      expect(loreA.dynamicEntryCount).toBeGreaterThanOrEqual(20);
+      expect(loreA.matchedKeywordEntryCount).toBeGreaterThan(0);
+
+      // 不同上下文触发的绿灯子集应存在明显差异
+      const setA = new Set(loreA.triggeredEntryIds);
+      const setB = new Set(loreB.triggeredEntryIds);
+      let diffCount = 0;
+      for (const id of setA) if (!setB.has(id)) diffCount += 1;
+      for (const id of setB) if (!setA.has(id)) diffCount += 1;
+      expect(diffCount).toBeGreaterThanOrEqual(8);
+
+      // 条目标题多样性检查
+      const titles = [...loreA.text.matchAll(/^## \[世界书条目 #\d+\].*$/gm)].map((m) => m[0]);
+      expect(titles.length).toBe(loreA.entryCount);
+      expect(new Set(titles).size).toBe(titles.length);
+
+      // 零编码泄露、零召回标签泄露、零题解剧透
+      for (const txt of [loreA.text, loreB.text]) {
+        expect(txt).not.toMatch(/\b(?:AM|FM)\d{4}\b/i);
+        expect(txt).not.toContain('召回标签');
+        expect(txt).not.toContain('recall_tags');
+        expect(txt).not.toContain('实体:');
+        expect(txt).not.toContain('概念:');
+        expect(txt).not.toContain('KEY-07B');
+        expect(txt).not.toContain('S-404');
+        expect(txt).not.toContain('ARC-99');
+        expect(txt).not.toContain('147.8MHz');
+        expect(txt).not.toContain('这箱抗生素能救十条命');
+        expect(txt).not.toContain('溶洞深处排列着十二口冰晶蒸馏釜');
+      }
+    }
+  });
+
+  it('世界书注入 $1、LLM-as-Reference 核心一致性统计与 JSONL 断点续跑读写校验', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'acu-wb-bench-'));
+    const checkpointPath = path.join(tmpDir, 'cp.jsonl');
+    try {
+      const sampleQueries = [
+        buildAllComparisonQueryCases_ACU(datasets).find((q) => q.id === 'W-Q01')!,
+        buildAllComparisonQueryCases_ACU(datasets).find((q) => q.id === 'F-Q01')!,
+        buildAllComparisonQueryCases_ACU(datasets).find((q) => q.isChitchat)!,
+      ];
+
+      // 首次运行：第 2 题故意失败，验证仅成功的 2 题写入 checkpoint 且 $1 含世界书、$5 不含召回标签
+      const firstCalls: string[] = [];
+      let observedPromptTokens = 0;
+      const firstInvoker: LlmRecallInvoker_ACU = async (req) => {
+        firstCalls.push(req.queryId);
+        const joined = req.messages.map((m) => m.content).join('\n');
+        expect(joined).toContain('<世界书背景设定>');
+        expect(joined).toContain('</世界书背景设定>');
+        expect(joined).toContain('| 概览 | 编码索引 |');
+        expect(joined).not.toContain('召回标签');
+        observedPromptTokens = Math.max(observedPromptTokens, estimateMessagesTokenCount_ACU(req.messages));
+
+        if (req.queryId === 'F-Q01') {
+          throw new Error('simulated transient network error');
+        }
+        const tc = sampleQueries.find((q) => q.id === req.queryId)!;
+        return {
+          content: tc.isChitchat ? '<recall>\nNONE\n</recall>' : `<recall>\n${tc.expectedCodes[0]}\n</recall>`,
+          latencyMs: 250,
+          promptTokens: 38500,
+          completionTokens: 40,
+          totalTokens: 38540,
+          model: 'mock-wb-llm',
+        };
+      };
+
+      const run1 = await runComparisonBenchmark_ACU({
+        datasets,
+        queries: sampleQueries,
+        llmInvoker: firstInvoker,
+        worldbookLoreTokens: 35000,
+        checkpointPath,
+      });
+
+      expect(firstCalls).toEqual(['W-Q01', 'F-Q01', sampleQueries[2].id]);
+      expect(observedPromptTokens).toBeGreaterThan(40000);
+      expect(run1.groups.all.engines.llm_recall?.errorCount).toBe(1);
+      expect(run1.worldbookLore?.enabled).toBe(true);
+      expect(run1.worldbookLore?.maxMeasuredPromptTokens).toBe(38500);
+
+      // 确认 checkpoint 仅含 2 条成功记录且绝不含 sk-
+      const cpRaw = await fs.readFile(checkpointPath, 'utf8');
+      const cpLines = cpRaw.trim().split(/\r?\n/);
+      expect(cpLines.length).toBe(2);
+      expect(cpRaw).not.toContain('sk-');
+
+      // 第二次续跑：应跳过已完成的 2 题，只调用失败的 F-Q01
+      const secondCalls: string[] = [];
+      const secondInvoker: LlmRecallInvoker_ACU = async (req) => {
+        secondCalls.push(req.queryId);
+        const tc = sampleQueries.find((q) => q.id === req.queryId)!;
+        return {
+          content: `<recall>\n${tc.expectedCodes[0]}\n</recall>`,
+          latencyMs: 300,
+          promptTokens: 39200,
+          completionTokens: 45,
+          totalTokens: 39245,
+          model: 'mock-wb-llm',
+        };
+      };
+
+      const run2 = await runComparisonBenchmark_ACU({
+        datasets,
+        queries: sampleQueries,
+        llmInvoker: secondInvoker,
+        worldbookLoreTokens: 35000,
+        checkpointPath,
+      });
+
+      expect(secondCalls).toEqual(['F-Q01']);
+      expect(run2.groups.all.engines.llm_recall?.errorCount).toBe(0);
+      expect(run2.groups.all.llmReference?.hybrid_algo.evaluatedQueryCount).toBe(3);
+      expect(run2.groups.all.llmReference?.hybrid_algo.llmNonEmptyCount).toBe(2);
+      expect(run2.groups.all.llmReference?.hybrid_algo.llmEmptyCount).toBe(1);
+      expect(run2.markdownReport).toContain('## 核心主表：以 LLM 召回为标准的一致性评估（LLM-as-Reference）');
+      expect(run2.markdownReport).toContain('动态世界书注入');
+      // LLM-as-Reference 主表应置顶于常规基准题之前
+      const refIdx = run2.markdownReport.indexOf('## 核心主表：以 LLM 召回为标准的一致性评估（LLM-as-Reference）');
+      const stdIdx = run2.markdownReport.indexOf('## 常规基准题');
+      expect(refIdx).toBeGreaterThan(-1);
+      expect(refIdx).toBeLessThan(stdIdx);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
