@@ -1,0 +1,641 @@
+/**
+ * service/hybrid-algo-recall/runtime.ts — 混合算法召回双模式统一运行入口
+ *
+ * 1. 普通模式：runHybridAlgoNormalModeRecall_ACU
+ *    基于 currentJsonTableData_ACU + 近 2 轮非系统对话执行纯算法召回，
+ *    通过共享 chronicle-blue-light.ts 切换纪要行蓝灯（行数 <= resultCount 时全量蓝灯）。
+ * 2. 零层单楼模式：buildZeroLayerHybridAlgoRecallInjection_ACU
+ *    纯同步、零宿主世界书 API 读写；基于零层分支快照装配请求内 ZeroLayerFinalPrompt_ACU[]
+ *    与重复绿灯去重片段 filterTexts[]，严格隐藏「召回标签」与 row_id 列。
+ */
+import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
+import { SillyTavern_API_ACU } from '../../shared/host-api';
+import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
+import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import * as fillModeGate_ACU from '../fill-mode/fill-mode-gate';
+import type { HybridAlgoRecallPlan_ACU } from '../fill-mode/fill-mode-resolver';
+import { currentJsonTableData_ACU } from '../runtime/state-manager';
+import {
+  applyChronicleTableBlueLights_ACU,
+  isHybridAlgoRecallTagColumn_ACU,
+  type ChronicleBlueLightEntriesAppliedCallback_ACU,
+} from '../worldbook/chronicle-blue-light';
+import {
+  DEFAULT_ENTRY_PLACEMENT_ACU,
+  normalizePlacementConfig_ACU,
+} from '../worldbook/injection-engine-config';
+import type { ZeroLayerPlotCandidate_ACU } from '../zero-layer/model';
+import { isChronicleSheetName_ACU } from './chronicle-extractor';
+import { runHybridAlgoRecall_ACU } from './scorer';
+import type {
+  HybridAlgoQueryTurn_ACU,
+  HybridAlgoRecallCandidateScore_ACU,
+  HybridAlgoRecallConfig_ACU,
+  HybridAlgoRecallResult_ACU,
+} from './types';
+
+export type ZeroLayerFinalPrompt_ACU = ZeroLayerPlotCandidate_ACU['finalPrompts'][number];
+
+export type HybridAlgoRecallDiagnosticMode_ACU = 'normal' | 'zero-layer';
+
+export interface HybridAlgoRecallDiagnosticCandidate_ACU {
+  rowId: string;
+  indexCode: string;
+  summary: string;
+  finalScore: number;
+  coreRelevance: number;
+  entityScore: number;
+  bm25Score: number;
+  conceptScore: number;
+  graphScore: number;
+  priorScore: number;
+  selected: boolean;
+  selectionReason: HybridAlgoRecallCandidateScore_ACU['selectionReason'];
+}
+
+export interface HybridAlgoRecallDiagnosticSnapshot_ACU {
+  timestamp: number;
+  mode: HybridAlgoRecallDiagnosticMode_ACU;
+  belowThreshold: boolean;
+  totalRowCount: number;
+  selectedCount: number;
+  blueLightCount?: number;
+  elapsedMs: number;
+  selectedIndexCodes: string[];
+  selectedRowIds: string[];
+  recentFixedRowIds: string[];
+  rankedRowIds: string[];
+  topCandidates: HybridAlgoRecallDiagnosticCandidate_ACU[];
+  error?: string;
+}
+
+export interface RunHybridAlgoNormalModeRecallOptions_ACU {
+  userInput: string;
+  chat?: readonly Record<string, unknown>[];
+  tableData?: TableDataObject_ACU | Record<string, any> | null;
+  plan?: Partial<HybridAlgoRecallConfig_ACU> | HybridAlgoRecallPlan_ACU | null;
+  source?: string;
+  assertActive?: () => void;
+  onEntriesApplied?: ChronicleBlueLightEntriesAppliedCallback_ACU;
+}
+
+export interface RunHybridAlgoNormalModeRecallResult_ACU {
+  success: boolean;
+  skipped?: boolean;
+  reason?: string;
+  belowThreshold?: boolean;
+  totalRowCount?: number;
+  selectedCount?: number;
+  blueLightCount?: number;
+  selectedIndexCodes?: string[];
+  elapsedMs?: number;
+  recallResult?: HybridAlgoRecallResult_ACU;
+}
+
+export interface BuildZeroLayerHybridAlgoRecallInjectionInput_ACU {
+  tableData: TableDataObject_ACU | Record<string, any> | null | undefined;
+  history?: readonly Record<string, unknown>[];
+  currentInput: string;
+  plan?: Partial<HybridAlgoRecallConfig_ACU> | HybridAlgoRecallPlan_ACU | null;
+}
+
+export interface ZeroLayerHybridAlgoRecallInjection_ACU {
+  prompts: ZeroLayerFinalPrompt_ACU[];
+  filterTexts: string[];
+  belowThreshold: boolean;
+  totalRowCount: number;
+  selectedCount: number;
+  selectedIndexCodes: string[];
+  elapsedMs: number;
+  recallResult: HybridAlgoRecallResult_ACU;
+}
+
+const DEFAULT_ZERO_LAYER_HYBRID_INJECTION_TEMPLATE_ACU = '<记忆回溯>\n$1\n</记忆回溯>';
+const MAX_DIAGNOSTIC_TOP_CANDIDATES_ACU = 8;
+
+let lastHybridAlgoRecallDiagnostic_ACU: HybridAlgoRecallDiagnosticSnapshot_ACU | null = null;
+
+function cloneDiagnosticSnapshot_ACU(
+  snapshot: HybridAlgoRecallDiagnosticSnapshot_ACU | null,
+): HybridAlgoRecallDiagnosticSnapshot_ACU | null {
+  if (!snapshot) return null;
+  return {
+    ...snapshot,
+    selectedIndexCodes: [...snapshot.selectedIndexCodes],
+    selectedRowIds: [...snapshot.selectedRowIds],
+    recentFixedRowIds: [...snapshot.recentFixedRowIds],
+    rankedRowIds: [...snapshot.rankedRowIds],
+    topCandidates: snapshot.topCandidates.map((item) => ({ ...item })),
+  };
+}
+
+/** 读取最近一次混合算法召回诊断快照（返回深拷贝副本，供调试日志与后续 UI 使用）。 */
+export function getLastHybridAlgoRecallDiagnostic_ACU(): HybridAlgoRecallDiagnosticSnapshot_ACU | null {
+  return cloneDiagnosticSnapshot_ACU(lastHybridAlgoRecallDiagnostic_ACU);
+}
+
+/** 写入最近一次混合算法召回诊断快照。 */
+export function setLastHybridAlgoRecallDiagnostic_ACU(
+  snapshot: HybridAlgoRecallDiagnosticSnapshot_ACU | null,
+): void {
+  lastHybridAlgoRecallDiagnostic_ACU = cloneDiagnosticSnapshot_ACU(snapshot);
+}
+
+/** 清空最近一次混合算法召回诊断快照（供测试与聊天切换清理使用）。 */
+export function clearLastHybridAlgoRecallDiagnostic_ACU(): void {
+  lastHybridAlgoRecallDiagnostic_ACU = null;
+}
+
+function isHybridAlgoRecallEnabledSafe_ACU(): boolean {
+  const fn = (fillModeGate_ACU as Record<string, unknown>).isHybridAlgoRecallEnabledForCurrentChat_ACU;
+  if (typeof fn !== 'function') return false;
+  return Boolean((fn as () => boolean)());
+}
+
+function getHybridAlgoRecallPlanSafe_ACU(): HybridAlgoRecallPlan_ACU | null {
+  const fn = (fillModeGate_ACU as Record<string, unknown>).getHybridAlgoRecallPlanForCurrentChat_ACU;
+  if (typeof fn !== 'function') return null;
+  return (fn as () => HybridAlgoRecallPlan_ACU | null)();
+}
+
+function isAbortError_ACU(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  return (error as { name?: unknown }).name === 'AbortError';
+}
+
+function buildDiagnosticFromResult_ACU(
+  mode: HybridAlgoRecallDiagnosticMode_ACU,
+  result: HybridAlgoRecallResult_ACU,
+  blueLightCount?: number,
+): HybridAlgoRecallDiagnosticSnapshot_ACU {
+  return {
+    timestamp: Date.now(),
+    mode,
+    belowThreshold: result.belowThreshold,
+    totalRowCount: result.totalRowCount,
+    selectedCount: result.selectedRows.length,
+    ...(blueLightCount !== undefined ? { blueLightCount } : {}),
+    elapsedMs: result.elapsedMs,
+    selectedIndexCodes: [...result.selectedIndexCodes],
+    selectedRowIds: [...result.selectedRowIds],
+    recentFixedRowIds: [...result.recentFixedRowIds],
+    rankedRowIds: [...result.rankedRowIds],
+    topCandidates: result.candidates
+      .slice(0, MAX_DIAGNOSTIC_TOP_CANDIDATES_ACU)
+      .map((candidate) => ({
+        rowId: candidate.rowId,
+        indexCode: candidate.indexCode,
+        summary: candidate.summary,
+        finalScore: candidate.finalScore,
+        coreRelevance: candidate.coreRelevance,
+        entityScore: candidate.entityScore,
+        bm25Score: candidate.bm25Score,
+        conceptScore: candidate.conceptScore,
+        graphScore: candidate.graphScore,
+        priorScore: candidate.priorScore,
+        selected: candidate.selected,
+        selectionReason: candidate.selectionReason,
+      })),
+  };
+}
+
+function normalizePlanToConfig_ACU(
+  plan: Partial<HybridAlgoRecallConfig_ACU> | HybridAlgoRecallPlan_ACU | null | undefined,
+): Partial<HybridAlgoRecallConfig_ACU> | undefined {
+  if (!plan || typeof plan !== 'object') return undefined;
+  return {
+    ...(plan.resultCount !== undefined ? { resultCount: plan.resultCount } : {}),
+    ...(plan.recentFixedCount !== undefined ? { recentFixedCount: plan.recentFixedCount } : {}),
+    ...(plan.minRelevance !== undefined ? { minRelevance: plan.minRelevance } : {}),
+    ...(plan.mmrPenalty !== undefined ? { mmrPenalty: plan.mmrPenalty } : {}),
+    ...(plan.recencyHalfLifeRows !== undefined
+      ? { recencyHalfLifeRows: plan.recencyHalfLifeRows }
+      : {}),
+    ...('minFinalScore' in plan && plan.minFinalScore !== undefined
+      ? { minFinalScore: plan.minFinalScore }
+      : {}),
+    ...('mmrJaccardThreshold' in plan && plan.mmrJaccardThreshold !== undefined
+      ? { mmrJaccardThreshold: plan.mmrJaccardThreshold }
+      : {}),
+    ...('weights' in plan && plan.weights !== undefined ? { weights: plan.weights } : {}),
+  };
+}
+
+/**
+ * 从聊天历史或零层逻辑历史中提取最近 2 轮非系统对话文本，并自动剔除末尾与本轮输入重复的用户楼层。
+ */
+export function extractRecentTurnsForHybridAlgoRecall_ACU(
+  messages: readonly Record<string, unknown>[] | null | undefined,
+  currentInput: string,
+): HybridAlgoQueryTurn_ACU[] {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const normalizedCurrentInput = String(currentInput ?? '').trim();
+  const nonSystemTurns: HybridAlgoQueryTurn_ACU[] = [];
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== 'object') continue;
+    const rawRole = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
+    if (msg.is_system === true || rawRole === 'system') continue;
+
+    const rawText =
+      typeof msg.mes === 'string'
+        ? msg.mes
+        : typeof msg.content === 'string'
+          ? msg.content
+          : '';
+    const text = rawText.trim();
+    if (!text) continue;
+
+    const role: 'user' | 'assistant' =
+      msg.is_user === true || rawRole === 'user' ? 'user' : 'assistant';
+    nonSystemTurns.push({ role, text });
+  }
+
+  if (nonSystemTurns.length > 0 && normalizedCurrentInput) {
+    const last = nonSystemTurns[nonSystemTurns.length - 1];
+    if (last.role === 'user' && last.text === normalizedCurrentInput) {
+      nonSystemTurns.pop();
+    }
+  }
+
+  return nonSystemTurns.slice(-2);
+}
+
+function findChronicleSheetInTableData_ACU(
+  tableData: TableDataObject_ACU | Record<string, any> | null | undefined,
+): Sheet_ACU | null {
+  if (!tableData || typeof tableData !== 'object') return null;
+  let candidate: Sheet_ACU | null = null;
+  for (const key of Object.keys(tableData)) {
+    if (!key.startsWith('sheet_')) continue;
+    const sheet = tableData[key] as Sheet_ACU | undefined;
+    if (!sheet || typeof sheet !== 'object' || !Array.isArray(sheet.content)) continue;
+    const name = String(sheet.name ?? '').trim();
+    if (!isChronicleSheetName_ACU(name)) continue;
+    if (!candidate || name === '纪要表') {
+      candidate = sheet;
+    }
+  }
+  return candidate;
+}
+
+interface VisibleFormatColumn_ACU {
+  sourceIndex: number;
+  header: string;
+  physicalName: string;
+}
+
+function isRowIdFormatColumn_ACU(col: VisibleFormatColumn_ACU): boolean {
+  const headerKey = col.header.trim().toLowerCase();
+  const physicalKey = col.physicalName.trim().toLowerCase();
+  if (
+    headerKey === 'row_id' ||
+    headerKey === 'rowid' ||
+    physicalKey === 'row_id' ||
+    physicalKey === 'rowid'
+  ) {
+    return true;
+  }
+  if (col.sourceIndex === 0 && !headerKey) {
+    return true;
+  }
+  return false;
+}
+
+function resolveZeroLayerChronicleVisibleColumns_ACU(sheet: Sheet_ACU): VisibleFormatColumn_ACU[] {
+  let rawColumns: VisibleFormatColumn_ACU[] = [];
+  try {
+    rawColumns = getSheetColumnProjection_ACU(sheet).visibleColumns.map((col) => ({
+      sourceIndex: col.sourceIndex,
+      header: String(col.header ?? '').trim(),
+      physicalName: String(col.physicalName ?? '').trim(),
+    }));
+  } catch {
+    const headerRow = Array.isArray(sheet.content?.[0]) ? sheet.content[0] : [];
+    rawColumns = headerRow.map((cell, index) => {
+      const text = String(cell ?? '').trim();
+      return { sourceIndex: index, header: text, physicalName: text };
+    });
+  }
+
+  return rawColumns.filter((col) => {
+    if (isRowIdFormatColumn_ACU(col)) return false;
+    if (isHybridAlgoRecallTagColumn_ACU(col.header, col.physicalName)) return false;
+    return true;
+  });
+}
+
+function resolveMainColumnsForExportDedup_ACU(
+  sheet: Sheet_ACU,
+  visibleColumns: VisibleFormatColumn_ACU[],
+): VisibleFormatColumn_ACU[] {
+  const cfg = sheet.exportConfig;
+  if (!cfg || cfg.extraIndexEnabled !== true) return visibleColumns;
+  const extraCols = Array.isArray(cfg.extraIndexColumns) ? cfg.extraIndexColumns : [];
+  const modeMap =
+    cfg.extraIndexColumnModes && typeof cfg.extraIndexColumnModes === 'object'
+      ? (cfg.extraIndexColumnModes as Record<string, string>)
+      : {};
+  const indexOnlyHeaders = new Set<string>();
+  for (const colName of extraCols) {
+    if (typeof colName === 'string' && modeMap[colName] === 'index_only') {
+      indexOnlyHeaders.add(colName);
+    }
+  }
+  if (indexOnlyHeaders.size === 0) return visibleColumns;
+  return visibleColumns.filter((col) => !indexOnlyHeaders.has(col.header));
+}
+
+function formatChronicleRowLine_ACU(
+  rawRow: readonly (string | null)[],
+  columns: readonly VisibleFormatColumn_ACU[],
+): string {
+  const cells = columns.map((col) => {
+    const v = rawRow[col.sourceIndex];
+    return v === null || v === undefined ? '' : String(v);
+  });
+  return `| ${cells.join(' | ')} |`;
+}
+
+function applyInjectionTemplate_ACU(template: unknown, tableMarkdown: string): string {
+  const raw = typeof template === 'string' ? template.trim() : '';
+  if (!raw) {
+    return DEFAULT_ZERO_LAYER_HYBRID_INJECTION_TEMPLATE_ACU.replace('$1', () => tableMarkdown);
+  }
+  if (raw.includes('$1')) {
+    return raw.replace('$1', () => tableMarkdown);
+  }
+  return `${raw}\n${tableMarkdown}`;
+}
+
+function mapEntryPlacementToZeroLayerPromptPlacement_ACU(
+  rawPlacement: unknown,
+): Pick<ZeroLayerFinalPrompt_ACU, 'position' | 'depth' | 'role'> {
+  const source =
+    rawPlacement && typeof rawPlacement === 'object'
+      ? (rawPlacement as Record<string, unknown>)
+      : {};
+  const rawPos = String(source.position ?? '').trim().toLowerCase();
+  const normalized = normalizePlacementConfig_ACU(rawPlacement, DEFAULT_ENTRY_PLACEMENT_ACU);
+
+  let position: ZeroLayerFinalPrompt_ACU['position'];
+  if (normalized.position === 'before_character_definition') {
+    position = 'before_character_definition';
+  } else if (normalized.position === 'after_character_definition') {
+    position = 'after_character_definition';
+  } else {
+    position = 'at_depth';
+  }
+
+  let role: ZeroLayerFinalPrompt_ACU['role'] = 'system';
+  if (
+    source.role === 1 ||
+    source.role === 'user' ||
+    rawPos === 'at_depth_as_user'
+  ) {
+    role = 'user';
+  } else if (
+    source.role === 2 ||
+    source.role === 'assistant' ||
+    rawPos === 'at_depth_as_assistant'
+  ) {
+    role = 'assistant';
+  }
+
+  const parsedDepth = Number.isFinite(normalized.depth) ? Math.trunc(normalized.depth) : 2;
+  const depth = position === 'at_depth' ? Math.max(0, parsedDepth) : 0;
+
+  return { position, depth, role };
+}
+
+/**
+ * 普通模式发送前纯算法召回入口：
+ * - 读取当前表格与近期 2 轮非系统对话执行 `< 5ms` 本地召回；
+ * - 若有效纪要行数 <= resultCount（belowThreshold），全量纪要行切蓝灯；
+ * - 否则仅选中行（Top-K + 近期保底）切蓝灯，其余恢复绿灯；
+ * - 主动取消/切换聊天等 AbortError 正常抛出以阻断失效发送；其余异常 fail-safe，不阻断主发送。
+ */
+export async function runHybridAlgoNormalModeRecall_ACU(
+  options: RunHybridAlgoNormalModeRecallOptions_ACU,
+): Promise<RunHybridAlgoNormalModeRecallResult_ACU> {
+  try {
+    options.assertActive?.();
+
+    const explicitPlan = options.plan !== undefined ? options.plan : undefined;
+    let effectivePlan = explicitPlan;
+    if (effectivePlan === undefined) {
+      if (!isHybridAlgoRecallEnabledSafe_ACU()) {
+        return { success: true, skipped: true, reason: 'hybrid_algo_disabled' };
+      }
+      effectivePlan = getHybridAlgoRecallPlanSafe_ACU();
+      if (!effectivePlan) {
+        return { success: true, skipped: true, reason: 'hybrid_algo_plan_unavailable' };
+      }
+    } else if (effectivePlan === null) {
+      return { success: true, skipped: true, reason: 'hybrid_algo_plan_unavailable' };
+    }
+
+    const tableData =
+      options.tableData !== undefined ? options.tableData : currentJsonTableData_ACU;
+    if (!tableData || typeof tableData !== 'object') {
+      return { success: true, skipped: true, reason: 'no_table_data' };
+    }
+
+    const chat =
+      options.chat ??
+      (Array.isArray(SillyTavern_API_ACU?.chat)
+        ? (SillyTavern_API_ACU.chat as Record<string, unknown>[])
+        : []);
+    const currentInput = String(options.userInput ?? '').trim();
+    const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(chat, currentInput);
+
+    const recallResult = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput,
+      recentTurns,
+      config: normalizePlanToConfig_ACU(effectivePlan),
+    });
+
+    options.assertActive?.();
+
+    const blueLightCount = recallResult.belowThreshold
+      ? await applyChronicleTableBlueLights_ACU([], {
+          all: true,
+          assertActive: options.assertActive,
+          onEntriesApplied: options.onEntriesApplied,
+        })
+      : await applyChronicleTableBlueLights_ACU(recallResult.selectedIndexCodes, {
+          assertActive: options.assertActive,
+          onEntriesApplied: options.onEntriesApplied,
+        });
+
+    setLastHybridAlgoRecallDiagnostic_ACU(
+      buildDiagnosticFromResult_ACU('normal', recallResult, blueLightCount),
+    );
+
+    logDebug_ACU(
+      `[混合算法召回][normal] source=${options.source || 'default'}, total=${recallResult.totalRowCount}, selected=${recallResult.selectedRows.length}, belowThreshold=${recallResult.belowThreshold}, blueLights=${blueLightCount}, elapsedMs=${recallResult.elapsedMs}`,
+    );
+
+    return {
+      success: true,
+      belowThreshold: recallResult.belowThreshold,
+      totalRowCount: recallResult.totalRowCount,
+      selectedCount: recallResult.selectedRows.length,
+      blueLightCount,
+      selectedIndexCodes: [...recallResult.selectedIndexCodes],
+      elapsedMs: recallResult.elapsedMs,
+      recallResult,
+    };
+  } catch (error) {
+    if (isAbortError_ACU(error)) {
+      throw error;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    logWarn_ACU('[混合算法召回][normal] 发送前召回异常（fail-safe，不阻断发送）:', error);
+    setLastHybridAlgoRecallDiagnostic_ACU({
+      timestamp: Date.now(),
+      mode: 'normal',
+      belowThreshold: false,
+      totalRowCount: 0,
+      selectedCount: 0,
+      blueLightCount: 0,
+      elapsedMs: 0,
+      selectedIndexCodes: [],
+      selectedRowIds: [],
+      recentFixedRowIds: [],
+      rankedRowIds: [],
+      topCandidates: [],
+      error: message,
+    });
+    return {
+      success: false,
+      reason: message,
+    };
+  }
+}
+
+/**
+ * 零层单楼专用纯同步纯算法召回装配入口：
+ * - 严格纯同步、绝不触碰任何宿主世界书 API；
+ * - 基于当前零层分支 tableData 与 history（提取近 2 轮非系统对话）执行召回；
+ * - belowThreshold 时全量装配有效纪要行，否则按原始时间序装配选中行；
+ * - 格式化严格过滤「召回标签 / recall_tags」与 row_id 列；
+ * - 同步产出 filterTexts[] 用于在 processChatCompletionReady_ACU 中剔除宿主世界书偶然绿灯触发的重复纪要内容。
+ */
+export function buildZeroLayerHybridAlgoRecallInjection_ACU(
+  input: BuildZeroLayerHybridAlgoRecallInjectionInput_ACU,
+): ZeroLayerHybridAlgoRecallInjection_ACU {
+  let effectivePlan = input.plan;
+  if (effectivePlan === undefined) {
+    try {
+      effectivePlan = getHybridAlgoRecallPlanSafe_ACU();
+    } catch {
+      effectivePlan = null;
+    }
+  }
+
+  const currentInput = String(input.currentInput ?? '').trim();
+  const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(input.history, currentInput);
+
+  const recallResult = runHybridAlgoRecall_ACU({
+    tableData: input.tableData,
+    currentInput,
+    recentTurns,
+    config: normalizePlanToConfig_ACU(effectivePlan),
+  });
+
+  setLastHybridAlgoRecallDiagnostic_ACU(
+    buildDiagnosticFromResult_ACU('zero-layer', recallResult),
+  );
+
+  const emptyResult = (): ZeroLayerHybridAlgoRecallInjection_ACU => ({
+    prompts: [],
+    filterTexts: [],
+    belowThreshold: recallResult.belowThreshold,
+    totalRowCount: recallResult.totalRowCount,
+    selectedCount: 0,
+    selectedIndexCodes: [],
+    elapsedMs: recallResult.elapsedMs,
+    recallResult,
+  });
+
+  if (recallResult.selectedRows.length === 0) {
+    return emptyResult();
+  }
+
+  const chronicleSheet = findChronicleSheetInTableData_ACU(input.tableData);
+  if (!chronicleSheet) {
+    return emptyResult();
+  }
+
+  const visibleColumns = resolveZeroLayerChronicleVisibleColumns_ACU(chronicleSheet);
+  if (visibleColumns.length === 0) {
+    return emptyResult();
+  }
+
+  const headers = visibleColumns.map((col) => col.header);
+  const formattedRowLines: string[] = [];
+  const filterTextSet = new Set<string>();
+  const dedupMainColumns = resolveMainColumnsForExportDedup_ACU(chronicleSheet, visibleColumns);
+  const hasDistinctDedupColumns =
+    dedupMainColumns.length > 0 && dedupMainColumns.length !== visibleColumns.length;
+
+  // recallResult.selectedRows 在 scorer 中已按 rowOrder 升序排列（belowThreshold 时为全量有效行）
+  for (const row of recallResult.selectedRows) {
+    const rowLine = formatChronicleRowLine_ACU(row.rawRow, visibleColumns);
+    formattedRowLines.push(rowLine);
+    if (rowLine.trim()) {
+      filterTextSet.add(rowLine.trim());
+    }
+    if (hasDistinctDedupColumns) {
+      const mainRowLine = formatChronicleRowLine_ACU(row.rawRow, dedupMainColumns);
+      if (mainRowLine.trim()) {
+        filterTextSet.add(mainRowLine.trim());
+      }
+    }
+  }
+
+  const tableMarkdown = [
+    `| ${headers.join(' | ')} |`,
+    `|${headers.map(() => '---').join('|')}|`,
+    ...formattedRowLines,
+  ].join('\n');
+
+  const content = applyInjectionTemplate_ACU(
+    chronicleSheet.exportConfig?.injectionTemplate,
+    tableMarkdown,
+  );
+  const placement = mapEntryPlacementToZeroLayerPromptPlacement_ACU(
+    chronicleSheet.exportConfig?.entryPlacement,
+  );
+
+  const prompts: ZeroLayerFinalPrompt_ACU[] = content.trim()
+    ? [
+        {
+          role: placement.role,
+          position: placement.position,
+          depth: placement.depth,
+          content,
+        },
+      ]
+    : [];
+
+  const filterTexts = Array.from(filterTextSet).sort((a, b) => b.length - a.length);
+
+  logDebug_ACU(
+    `[混合算法召回][zero-layer] total=${recallResult.totalRowCount}, selected=${recallResult.selectedRows.length}, belowThreshold=${recallResult.belowThreshold}, prompts=${prompts.length}, filterTexts=${filterTexts.length}, elapsedMs=${recallResult.elapsedMs}`,
+  );
+
+  return {
+    prompts,
+    filterTexts,
+    belowThreshold: recallResult.belowThreshold,
+    totalRowCount: recallResult.totalRowCount,
+    selectedCount: recallResult.selectedRows.length,
+    selectedIndexCodes: [...recallResult.selectedIndexCodes],
+    elapsedMs: recallResult.elapsedMs,
+    recallResult,
+  };
+}

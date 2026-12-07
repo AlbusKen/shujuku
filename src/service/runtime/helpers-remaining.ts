@@ -211,11 +211,107 @@ export {
     return currentJsonTableData_ACU || {};
   }
 
+  function removeHybridAlgoFilterTextsFromString_ACU(text: string, sortedNeedles: readonly string[]) {
+    let result = String(text || '');
+    let removedCount = 0;
+    for (const needle of sortedNeedles) {
+      if (!result.includes(needle)) continue;
+      const pattern = new RegExp(`(?:\\n{0,2})${escapeAgentWorldbookRegExp_ACU(needle)}(?:\\n{0,2})`, 'g');
+      const before = result;
+      result = result.replace(pattern, '\n\n');
+      if (result !== before) removedCount++;
+    }
+    return {
+      text: removedCount > 0 ? normalizeAgentWorldbookFilteredText_ACU(result) : text,
+      removedCount,
+    };
+  }
+
+  /**
+   * 零层混合算法召回注入前去重：仅剔除由宿主世界书偶然绿灯触发的系统/世界书消息中的重复纪要片段，
+   * 绝不触碰用户或角色正文楼层；若独立系统消息被完全清空且非角色卡位置锚点，则一并移除空壳消息。
+   */
+  function filterHybridAlgoDuplicateWorldbookText_ACU(messages: any[], filterTexts: readonly string[]) {
+    if (!Array.isArray(messages) || !Array.isArray(filterTexts) || filterTexts.length === 0) return 0;
+    const sortedNeedles = Array.from(
+      new Set(filterTexts.map(item => String(item ?? '').trim()).filter(Boolean)),
+    ).sort((a, b) => b.length - a.length);
+    if (sortedNeedles.length === 0) return 0;
+
+    let totalRemoved = 0;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i];
+      if (!shouldFilterNativeWorldbookMessage_ACU(message)) continue;
+      const isAnchor = isNativeWorldbookPromptMessage_ACU(message);
+      if (typeof message.content === 'string') {
+        const res = removeHybridAlgoFilterTextsFromString_ACU(message.content, sortedNeedles);
+        if (res.removedCount > 0) {
+          totalRemoved += res.removedCount;
+          if (!res.text && !isAnchor) {
+            messages.splice(i, 1);
+          } else {
+            message.content = res.text;
+          }
+        }
+      } else if (Array.isArray(message.content)) {
+        let removedInMessage = 0;
+        for (const part of message.content) {
+          if (!part || part.type !== 'text' || typeof part.text !== 'string') continue;
+          const res = removeHybridAlgoFilterTextsFromString_ACU(part.text, sortedNeedles);
+          if (res.removedCount > 0) {
+            part.text = res.text;
+            removedInMessage += res.removedCount;
+          }
+        }
+        if (removedInMessage > 0) {
+          totalRemoved += removedInMessage;
+          const allTextPartsEmpty = message.content.length > 0 && message.content.every(
+            (part: any) => part && part.type === 'text' && !String(part.text || '').trim(),
+          );
+          if (allTextPartsEmpty && !isAnchor) {
+            messages.splice(i, 1);
+          }
+        }
+      }
+    }
+    return totalRemoved;
+  }
+
+  function normalizeHybridAlgoPromptsForMessages_ACU(
+    messages: any[],
+    prompts: readonly ZeroLayerFinalPrompt_ACU[],
+  ): ZeroLayerFinalPrompt_ACU[] {
+    const historyCount = messages.filter(
+      message => message?.injected !== true && (message?.role === 'user' || message?.role === 'assistant'),
+    ).length;
+    return prompts.map(prompt => {
+      if (prompt.position === 'at_depth') {
+        const rawDepth = Number.isSafeInteger(prompt.depth) && prompt.depth >= 0 ? prompt.depth : 0;
+        const clampedDepth = Math.min(rawDepth, historyCount);
+        return clampedDepth === prompt.depth ? prompt : { ...prompt, depth: clampedDepth };
+      }
+      const identifier = prompt.position === 'before_character_definition' ? 'worldInfoBefore' : 'worldInfoAfter';
+      const anchorCount = messages.filter(
+        message => [message?.identifier, message?.id, message?.name].includes(identifier),
+      ).length;
+      if (anchorCount === 1) return prompt;
+      return {
+        ...prompt,
+        position: 'at_depth',
+        depth: Math.min(2, historyCount),
+      };
+    });
+  }
+
+  export type ZeroLayerFinalPrompt_ACU = ZeroLayerPlotCandidate_ACU['finalPrompts'][number];
+
   /** 请求级历史与表格快照；不改变普通模式的默认读取来源。 */
   export interface ChatCompletionPromptContext_ACU {
     history: readonly Record<string, unknown>[];
     allTablesJson?: ReturnType<typeof getTableDataForPrompt_ACU>;
     plotCandidate?: ZeroLayerPlotCandidate_ACU;
+    hybridAlgoRecallPrompts?: ZeroLayerFinalPrompt_ACU[];
+    hybridAlgoFilterTexts?: string[];
     storageMode?: 'native' | 'sqlite';
     sqlReadContext?: SqlTemplateReadContext_ACU | null;
     /** 异步读取结束后复核回合身份，拒绝迟到请求的模板写回。 */
@@ -247,6 +343,19 @@ export {
         filterNativeWorldbookGreenlightsFromMessages_ACU(data.messages, plotCandidate.filterEntries);
         injectZeroLayerFinalPrompts_ACU(data.messages, plotCandidate.finalPrompts);
       }
+      requestContext?.assertCurrent?.();
+    }
+    const hybridAlgoRecallPrompts = requestContext?.hybridAlgoRecallPrompts;
+    if (Array.isArray(hybridAlgoRecallPrompts) && hybridAlgoRecallPrompts.length > 0 && Array.isArray(data?.messages)) {
+      const hybridAlgoFilterTexts = requestContext?.hybridAlgoFilterTexts;
+      if (Array.isArray(hybridAlgoFilterTexts) && hybridAlgoFilterTexts.length > 0) {
+        const filteredHybridCount = filterHybridAlgoDuplicateWorldbookText_ACU(data.messages, hybridAlgoFilterTexts);
+        if (filteredHybridCount > 0) {
+          logDebug_ACU('[混合算法召回] 已剔除零层请求内宿主世界书重复绿灯纪要片段，数量:', filteredHybridCount);
+        }
+      }
+      const normalizedPrompts = normalizeHybridAlgoPromptsForMessages_ACU(data.messages, hybridAlgoRecallPrompts);
+      injectZeroLayerFinalPrompts_ACU(data.messages, normalizedPrompts);
       requestContext?.assertCurrent?.();
     }
     if (!settings_ACU?.promptTemplateSettings?.enabled) {
