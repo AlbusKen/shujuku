@@ -130,17 +130,23 @@ function cloneTableData_ACU(data: TableDataObject_ACU): TableDataObject_ACU {
 
 /**
  * 原则：回放宽容、写入严格。persist 拒绝写入时按"谁的错"分类，决定调用方能否重试：
- * - 写时严格探针拒绝（本次增量叠加到目标楼层历史上不能严格回放，典型是 AI 重复插行
- *   撞 UNIQUE）→ 'model'：是这份 AI 结果的问题，历史没被写坏，chunk 级重试会把错误反馈
- *   给模型重新生成。
+ * - 写时严格探针拒绝中，若表现为表/列结构不匹配（has no column named / no such table / no such column）
+ *   或早期楼层增量导致后续楼层冲突（导致后续楼层 #N 无法严格回放）→ 'precondition'：
+ *   根因是 live/历史结构或后续楼层历史不兼容，重试 AI 只会继续撞墙，必须立刻停止重试。
+ * - 其余写时严格探针拒绝（典型是 AI 重复插行撞 UNIQUE）→ 'model'：是这份 AI 结果的问题，
+ *   历史没被写坏，chunk 级重试会把错误反馈给模型重新生成。
  * - 兼容只读门闸拒绝（聊天历史本身只能宽容回放）→ 'precondition'：重试 AI 修不好历史，
  *   必须在数据管理中显式恢复；不重试，避免浪费 AI 调用。
  * - 其余 → 'infrastructure'。
  */
+const WRITE_GUARD_NON_RETRYABLE_PATTERN_ACU = /\bhas no column named\b|\bno such table\b|\bno such column\b|导致后续楼层\s*#\d+\s*无法严格回放/i;
+
 export function classifyPersistRejection_ACU(error: string | undefined): TableUpdateCommitErrorCategory_ACU {
-  if (isAppendedOperationsWriteRejection_ACU(error)) return 'model';
-  if (isCompatReadonlyWriteRejection_ACU(error)) return 'precondition';
   const message = typeof error === 'string' ? error : '';
+  if (isAppendedOperationsWriteRejection_ACU(error)) {
+    return WRITE_GUARD_NON_RETRYABLE_PATTERN_ACU.test(message) ? 'precondition' : 'model';
+  }
+  if (isCompatReadonlyWriteRejection_ACU(error)) return 'precondition';
   if (
     message.includes('结构性 replay repair')
     || message.includes('no full checkpoint anchor')

@@ -588,6 +588,68 @@ describe('persistTableMutationLogV2_ACU incremental replacement', () => {
     expect(mocks.saveChatStrict).not.toHaveBeenCalled();
   });
 
+  it('向早期楼层追加增量时，若导致后续楼层严格回放冲突则拒绝落盘并标记后续楼层冲突', async () => {
+    const message0 = seedFrame({ logEntries: [] });
+    mocks.chat.push(
+      { is_user: true, mes: 'u1' },
+      {
+        is_user: false,
+        mes: 'ai2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1,
+                createdAt: 200,
+                operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_a', tableName: 'a', reason: 'system', statements: ["INSERT INTO a (row_id, value) VALUES (1, 'later')"] }],
+              }],
+            },
+          },
+        },
+      },
+    );
+    const message0Before = JSON.parse(JSON.stringify(message0));
+    const probeCalls: any[] = [];
+    mocks.loadReplayDetailed.mockImplementation(async (_chat: any[], _key: string, options: any) => {
+      if (options?.compatibilityMode === 'disabled') {
+        probeCalls.push(options);
+        if (options.maxMessageIndex === 0) {
+          return { baseKind: 'full_checkpoint', data: {} };
+        }
+        throw new V2ReplayOperationError_ACU(
+          { messageIndex: 2, seq: 1, operationIndex: 0, kind: 'sql_sheet_batch' },
+          new Error('UNIQUE constraint failed: a.row_id'),
+        );
+      }
+      return undefined;
+    });
+    const { persistTableMutationLogV2_ACU } = await import('../../../src/service/table/storage-frame-v2-persist');
+
+    const result = await persistTableMutationLogV2_ACU({
+      targetMessageIndex: 0,
+      source: 'manual_fill',
+      afterData: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB } as any,
+      filledSheetKeys: [],
+      candidateChangedSheetKeys: ['sheet_a'],
+      operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_a', tableName: 'a', reason: 'system', statements: ["INSERT INTO a (row_id, value) VALUES (1, 'early')"] }] as any,
+      transactionContext: makeTransaction(),
+      assumeCommitLock: true,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('写入时基底与回放基底不一致');
+    expect(result.error).toContain('导致后续楼层 #2 无法严格回放');
+    expect(result.error).toContain('UNIQUE constraint failed');
+    expect(probeCalls).toHaveLength(2);
+    expect(probeCalls[0]).toMatchObject({ maxMessageIndex: 0, compatibilityMode: 'disabled' });
+    expect(probeCalls[1].maxMessageIndex).toBeUndefined();
+    expect(message0).toEqual(message0Before);
+    expect(mocks.saveChat).not.toHaveBeenCalled();
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+  });
+
   it('已有 checkpoint 的单表增量只复制相关 afterData，不遍历未写入表', async () => {
     const message = seedFrame({ logEntries: [] });
     const untouchedToJson = vi.fn(() => {

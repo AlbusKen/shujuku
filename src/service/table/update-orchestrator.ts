@@ -99,7 +99,7 @@ import { buildGuidedBaseDataFromSheetGuide_ACU, getSortedSheetKeys_ACU } from '.
 import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
-import { hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
+import { hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
 import { createDetachedSqlTableService_ACU, ensureStorageProviderReady_ACU, getStorageProvider, reloadStorageProvider } from './table-storage-strategy';
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
 import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
@@ -350,6 +350,8 @@ export interface BatchUpdateProgressContext {
     /** 自动计划统一在所有组完成后执行 purge，批次不得提前消费清理的滚动阈值。 */
     planManaged?: boolean;
     chatView?: TableFillChatView_ACU;
+    /** 本批写入目标早于后续 V2 状态/结构变更帧：使用历史楼层基底与 detached SQLite 执行。 */
+    historicalBoundedSql?: boolean;
 }
 
 /** 表格提交后的派生刷新告警；不得作为重新执行表格变更的依据。 */
@@ -647,6 +649,78 @@ async function captureFillExecutionScope_ACU(
     const result = { chatKey, isolationKey, promptMessages, templateScope, sqlApplyScope };
     performanceSpan.end({ messageCount: liveChat.length });
     return result;
+}
+
+/**
+ * 为「写入目标早于后续 V2 状态/结构变更帧」的 SQLite 历史楼层 bucket 冻结专属 schema 作用域：
+ * 通过 detached SQLite 实例加载该楼层回放出的 historicalBaseData，导出携带真实
+ * `_acu_runtimeEffectiveSchema` 描述符的运行时快照并捕获 `SqlTableApplyScope_ACU`，
+ * 使 Prompt、表/列别名重绑定、列白名单校验与 detached SQLite 执行严格使用该历史楼层当时的结构，
+ * 避免最新楼层（head）新增/改名列泄漏到早期楼层增量并触发 V2 写前探针 schema 不匹配。
+ */
+async function captureHistoricalSqlApplyScope_ACU(
+    chat: any[],
+    isolationKey: string,
+    historicalBaseData: TableDataObject_ACU,
+): Promise<SqlTableApplyScope_ACU> {
+    const detached = createDetachedSqlTableService_ACU();
+    let hydratedRuntimeData: TableDataObject_ACU | null = null;
+    let runtimeSchemaFailure: SqlTableApplyScope_ACU['runtimeSchemaFailure'] | undefined;
+    try {
+        const loaded = await detached.loadFromData(historicalBaseData);
+        if (loaded.error || !detached.isReady()) {
+            runtimeSchemaFailure = {
+                code: 'SQL_RUNTIME_SCHEMA_INVALID_ACU',
+                message: loaded.error || '历史楼层 SQLite 基底未能就绪，无法冻结历史 schema。',
+            };
+        } else {
+            hydratedRuntimeData = detached.getCurrentData();
+            if (!hydratedRuntimeData) {
+                runtimeSchemaFailure = {
+                    code: 'SQL_RUNTIME_SCHEMA_INVALID_ACU',
+                    message: '历史楼层 SQLite 基底未导出表格数据，无法冻结历史 schema。',
+                };
+            }
+        }
+    } catch (error: any) {
+        runtimeSchemaFailure = {
+            code: 'provider_unavailable',
+            message: `历史楼层 SQLite 基底初始化失败：${String(error?.message || error)}`,
+        };
+    } finally {
+        detached.dispose();
+    }
+    let scope = captureSqlTableApplyScope_ACU({
+        chat,
+        isolationKey,
+        runtimeData: hydratedRuntimeData,
+        templateData: historicalBaseData,
+    });
+    if (runtimeSchemaFailure) {
+        scope = { ...scope, runtimeSchemaFailure };
+    }
+    return scope;
+}
+
+/**
+ * 历史楼层填表的模板范围投影：表级白名单沿用当前模板范围（不写范围外休眠表），
+ * 列级结构使用该历史楼层实际存在的表定义（不把后续改名/删除的历史列误隐藏，也不把未来新增列泄漏进历史楼层）。
+ */
+function intersectTemplateScopeWithHistoricalData_ACU(
+    baseTemplateScope: TemplateScope_ACU,
+    historicalTemplateData: TableDataObject_ACU,
+): TemplateScope_ACU {
+    const historicalScope = buildTemplateScopeFromData_ACU(historicalTemplateData);
+    if (!historicalScope) return baseTemplateScope;
+    if (!baseTemplateScope) return historicalScope;
+    const sheetKeys = new Set<string>();
+    const sheets: Record<string, any> = {};
+    for (const sheetKey of historicalScope.sheetKeys) {
+        if (!baseTemplateScope.sheetKeys.has(sheetKey)) continue;
+        sheetKeys.add(sheetKey);
+        sheets[sheetKey] = historicalScope.sheets[sheetKey];
+    }
+    return { sheetKeys, sheets };
 }
 
 interface ManualRuntimeUpdateGroup_ACU {
@@ -1130,7 +1204,7 @@ function mergeGuideStructureIntoBaseData_ACU(data: Record<string, any>): Record<
 
 async function loadV2ReplayMergeBase_ACU(
     batchNumber: number,
-    options: { maxMessageIndex?: number } = {},
+    options: { maxMessageIndex?: number; preserveHistoricalSchema?: boolean } = {},
     replayEvidence?: import('./v2-replay-session').V2ReplayEvidence_ACU | null,
     chatView?: TableFillChatView_ACU,
 ): Promise<{ data: Record<string, any> | null; attempted: boolean; failed?: string }> {
@@ -1146,7 +1220,7 @@ async function loadV2ReplayMergeBase_ACU(
 
     try {
         const replayResult = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
-            ...options,
+            ...(Number.isInteger(options.maxMessageIndex) ? { maxMessageIndex: options.maxMessageIndex } : {}),
             updateRuntimeState: false,
             allowTemporaryTemplateBaseline: true,
             throwOnRecoveryRequired: true,
@@ -1168,11 +1242,15 @@ async function loadV2ReplayMergeBase_ACU(
         }
         const cloned = cloneTableDataSnapshot_ACU(replayResult?.data as any);
         if (!hasUsableRuntimeTableData_ACU(cloned)) return { data: null, attempted: true };
-        const mergedData = mergeGuideStructureIntoBaseData_ACU(cloned as Record<string, any>);
-        if (!chatView) _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(mergedData)));
+        const mergedData = options.preserveHistoricalSchema
+            ? (cloned as Record<string, any>)
+            : mergeGuideStructureIntoBaseData_ACU(cloned as Record<string, any>);
+        if (!chatView && !options.preserveHistoricalSchema) {
+            _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(mergedData)));
+        }
         const scope = Number.isInteger(options.maxMessageIndex) ? `<=${options.maxMessageIndex}` : 'latest';
         const baseKind = replayResult?.baseKind === 'temporary_template_baseline' ? 'temporary-template' : 'checkpoint';
-        logDebug_ACU(`[Batch ${batchNumber}] Using V2 replay state as merge base (${scope}, base=${baseKind}).`);
+        logDebug_ACU(`[Batch ${batchNumber}] Using V2 replay state as merge base (${scope}, base=${baseKind}${options.preserveHistoricalSchema ? ', historical-schema' : ''}).`);
         return { data: mergedData, attempted: true };
     } catch (error) {
         // 回放异常与「边界内确实没有数据」必须区分开。
@@ -1283,8 +1361,10 @@ export async function buildBatchMergeBase_ACU(
     options: {
         maxMessageIndex?: number;
         chatView?: TableFillChatView_ACU;
-        /** 本批 SQL 将在 live runtime 上执行（非 stage_only）：SQLite 模式下以 live runtime 快照为基底。 */
+        /** 本批 SQL 将在 live runtime 上执行（非 stage_only 且目标不早于后续 V2 变更帧）：SQLite 模式下以 live runtime 快照为基底。 */
         liveRuntimeAuthoritative?: boolean;
+        /** 历史边界写入：忠实保留回放得到的历史表结构，不用当前最新 guide 覆写历史 DDL 或注入未来新增表。 */
+        preserveHistoricalSchema?: boolean;
     } = {},
     replayEvidence?: import('./v2-replay-session').V2ReplayEvidence_ACU | null,
 ): Promise<{ data: Record<string, any> | null; error: string | null }> {
@@ -1293,7 +1373,10 @@ export async function buildBatchMergeBase_ACU(
         chatView?.assertCurrent();
         const hasBoundedScope = Number.isInteger(options.maxMessageIndex)
             && !(chatView && options.liveRuntimeAuthoritative && isSqliteMode());
-        const replayOptions = hasBoundedScope ? { maxMessageIndex: options.maxMessageIndex } : {};
+        const replayOptions = {
+            ...(hasBoundedScope ? { maxMessageIndex: options.maxMessageIndex } : {}),
+            ...(options.preserveHistoricalSchema ? { preserveHistoricalSchema: true } : {}),
+        };
         if (options.liveRuntimeAuthoritative && !chatView) {
             const liveRuntimeBase = await readLiveSqliteRuntimeMergeBase_ACU(batchNumber);
             if (liveRuntimeBase) return { data: liveRuntimeBase, error: null };
@@ -1759,19 +1842,25 @@ function buildMixedSqliteFormatError_ACU(nonSqlResponses: GroupFillResponse_ACU[
     return `SQLite 严格模式下同一批分组填表禁止混合 SQL/非 SQL 输出；以下分组未返回 SQL tableEdit：${groupLabels}。请只重试这些分组，并输出 SQL。`;
 }
 
-/** Run the same SQL application against the scoped candidate when present. */
+/** Run the same SQL application against the scoped candidate or historical floor snapshot when present. */
 async function withFillSqlProvider_ACU<T>(
     chatView: TableFillChatView_ACU | undefined,
     apply: (provider: Awaited<ReturnType<typeof ensureStorageProviderReady_ACU>>) => Promise<T>,
+    historicalBaseData?: TableDataObject_ACU | null,
 ): Promise<T> {
-    if (!chatView) return apply(await ensureStorageProviderReady_ACU());
-    const base = await buildBatchMergeBase_ACU(1, { chatView });
-    if (!base.data) throw new Error(base.error || '无法建立 Swipe 的 SQLite 基底。');
+    if (!chatView && !historicalBaseData) return apply(await ensureStorageProviderReady_ACU());
+    const baseData = historicalBaseData ?? await (async () => {
+        const base = await buildBatchMergeBase_ACU(1, { chatView });
+        if (!base.data) throw new Error(base.error || '无法建立 Swipe 的 SQLite 基底。');
+        return base.data as TableDataObject_ACU;
+    })();
     const provider = createDetachedSqlTableService_ACU();
     try {
-        const loaded = await provider.loadFromData(base.data as TableDataObject_ACU);
-        if (loaded.error || !provider.isReady()) throw new Error(loaded.error || 'Swipe SQLite 未就绪。');
-        chatView.assertCurrent();
+        const loaded = await provider.loadFromData(baseData);
+        if (loaded.error || !provider.isReady()) {
+            throw new Error(loaded.error || (historicalBaseData ? '历史楼层 SQLite 基底未就绪。' : 'Swipe SQLite 未就绪。'));
+        }
+        chatView?.assertCurrent();
         return await apply(provider);
     } finally {
         provider.dispose();
@@ -1803,6 +1892,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         signal?: AbortSignal;
         chatView?: TableFillChatView_ACU;
         swipeBody?: string;
+        /** 目标楼层早于后续 V2 状态/结构变更帧：使用 detached SQLite 在历史基底上执行，落盘后再重载 live SQLite。 */
+        useHistoricalBoundedSql?: boolean;
     }
 ): Promise<CardUpdateResult> {
     if (options.signal?.aborted) return { success: false, modifiedKeys: [], aborted: true };
@@ -2162,10 +2253,12 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(baseSnapshot, options.isImportMode, options.chatView?.chat, capturedIsolationKey),
                 },
             };
-        }));
+        }, options.useHistoricalBoundedSql ? (baseSnapshot as TableDataObject_ACU) : undefined));
 
         if (!commitResult.success || !commitResult.value) {
-            if (!options.chatView) _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(baseSnapshot || {})) as any);
+            if (!options.chatView && !options.useHistoricalBoundedSql) {
+                _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(baseSnapshot || {})) as any);
+            }
             return {
                 success: false,
                 ...(commitResult.aborted ? { aborted: true } : {}),
@@ -2175,8 +2268,18 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             };
         }
         const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
+        if (options.useHistoricalBoundedSql && !options.chatView && !options.isImportMode) {
+            const reloadResult = await reloadStorageProvider();
+            if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+                const reloadReason = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '存储运行时重载失败或已降级';
+                logError_ACU(`[TableUpdate] 早期楼层 SQL 提交后同步 live SQLite 失败或降级：${reloadReason}`, reloadResult);
+            }
+        }
         if (!options.chatView && !options.isImportMode && options.syncAfterCommit !== false && commitResult.tableData) {
-            postCommitWarnings.push(...await refreshCommittedWorldbook_ACU(commitResult.tableData));
+            const worldbookSource = options.useHistoricalBoundedSql
+                ? (currentJsonTableData_ACU || commitResult.tableData)
+                : commitResult.tableData;
+            postCommitWarnings.push(...await refreshCommittedWorldbook_ACU(worldbookSource));
         }
         return {
             success: true,
@@ -2843,10 +2946,16 @@ async function processGroupedRuntimeChunkCore_ACU(
                 explicitMergeBaseBounds.length === 1 ? explicitMergeBaseBounds[0] : Number.NEGATIVE_INFINITY,
                 bucketFirstMessageIndex - 1,
             );
+            const bucketLiveChat = chatView?.chat ?? getChatArray_ACU();
+            const isHistoricalBoundedSqlBucket = isSqliteMode()
+                && options.commitMode !== 'stage_only'
+                && !options.isImportMode
+                && !chatView
+                && hasV2StateMutationsAfterMessageIndex_ACU(bucketLiveChat, executionScope.isolationKey, bucket.saveTargetIndex);
             const mergeBaseMaxMessageIndex = resolveBucketMergeBaseMaxMessageIndex_ACU({
                 lowerBound: mergeBaseLowerBound,
                 saveTargetIndex: bucket.saveTargetIndex,
-                chat: chatView?.chat ?? getChatArray_ACU(),
+                chat: bucketLiveChat,
                 isolationKey: executionScope.isolationKey,
                 replaceExistingIncremental: options.replaceExistingIncremental === true,
                 preserveLowerBound: options.commitMode === 'stage_only' || options.skipWriteTargetAdmission === true,
@@ -2860,8 +2969,10 @@ async function processGroupedRuntimeChunkCore_ACU(
                 : await buildBatchMergeBase_ACU(bucket.batchNumber, {
                     maxMessageIndex: mergeBaseMaxMessageIndex,
                     // stage_only 在 detached provider 上执行，基底必须来自聊天回放；
-                    // 其余 bucket 的 SQL 直接写 live runtime，基底以 live runtime 为准。
-                    liveRuntimeAuthoritative: options.commitMode !== 'stage_only',
+                    // 写入目标早于后续 V2 变更帧时，同样必须以目标楼层回放的历史状态/schema 为准，
+                    // 不能拿最新楼层的 live SQLite（可能已发生 schema 迁移或后续写行）冒充早期楼层基底。
+                    liveRuntimeAuthoritative: options.commitMode !== 'stage_only' && !isHistoricalBoundedSqlBucket,
+                    preserveHistoricalSchema: isHistoricalBoundedSqlBucket,
                     ...(chatView ? { chatView } : {}),
                 }, replayEvidence);
             if (!baseResult.data) {
@@ -2890,10 +3001,23 @@ async function processGroupedRuntimeChunkCore_ACU(
                 firstError = firstError || (error instanceof Error ? error.message : String(error));
                 break;
             }
-            if (!chatView && !options.stagingSession) {
+            if (!chatView && !options.stagingSession && !isHistoricalBoundedSqlBucket) {
                 _set_currentJsonTableData_ACU(mergedBatchData);
             }
             const baseSnapshot = JSON.parse(JSON.stringify(mergedBatchData));
+            const bucketSqlApplyScope = isHistoricalBoundedSqlBucket
+                ? await captureHistoricalSqlApplyScope_ACU(
+                    bucketLiveChat,
+                    executionScope.isolationKey,
+                    baseSnapshot as TableDataObject_ACU,
+                )
+                : executionScope.sqlApplyScope;
+            const bucketTemplateScope = isHistoricalBoundedSqlBucket && bucketSqlApplyScope
+                ? intersectTemplateScopeWithHistoricalData_ACU(
+                    executionScope.templateScope,
+                    bucketSqlApplyScope.templateData,
+                )
+                : executionScope.templateScope;
             const bucketSheetKeys = [...new Set(bucket.plannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
             const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
                 buildWriteSetForSheetKeys_ACU(bucketSheetKeys, baseSnapshot),
@@ -2949,8 +3073,8 @@ async function processGroupedRuntimeChunkCore_ACU(
                     chatKey: executionScope.chatKey,
                     isolationKey: executionScope.isolationKey,
                     ...(chatView ? { chatOverride: chatView.chat } : {}),
-                    templateScope: executionScope.templateScope,
-                    sqlApplyScope: executionScope.sqlApplyScope,
+                    templateScope: bucketTemplateScope,
+                    sqlApplyScope: bucketSqlApplyScope,
                     performanceRunId: options.performanceRunId,
                     performanceParentSpanId: options.performanceParentSpanId,
                 });
@@ -3128,8 +3252,9 @@ async function processGroupedRuntimeChunkCore_ACU(
                 baseRevision,
                 chatKey: executionScope.chatKey,
                 isolationKey: executionScope.isolationKey,
-                templateScope: executionScope.templateScope,
-                sqlApplyScope: executionScope.sqlApplyScope,
+                templateScope: bucketTemplateScope,
+                sqlApplyScope: bucketSqlApplyScope,
+                ...(isHistoricalBoundedSqlBucket ? { useHistoricalBoundedSql: true } : {}),
                 manualCatchUpRunId: options.manualCatchUpRunId,
                 commitMode: options.commitMode,
                 stagingSession: options.stagingSession,
@@ -3589,9 +3714,30 @@ export async function executeCardUpdateCore_ACU(
             lastAiResponse = '';
             const attemptReadContext = createLorebookReadContext_ACU({ source: 'form_fill_legacy', isActive: () => !effectiveAbortController?.signal.aborted, isAborted: () => effectiveAbortController?.signal.aborted === true });
             try {
-                const rawBaseSnapshot: Record<string, any> = (chatView
+                const useHistoricalBoundedSql = isSqliteMode()
+                    && !isImportMode
+                    && !chatView
+                    && (
+                        progressContext?.historicalBoundedSql === true
+                        || (Boolean(progressContext?.batchBaseSnapshot)
+                            && hasV2StateMutationsAfterMessageIndex_ACU(readChat() || [], executionScope.isolationKey, saveTargetIndex))
+                    );
+                const rawBaseSnapshot: Record<string, any> = ((chatView || useHistoricalBoundedSql)
                     ? progressContext?.batchBaseSnapshot
                     : getRuntimeTableDataSnapshot_ACU(progressContext?.batchBaseSnapshot || null)) || {};
+                const attemptSqlApplyScope = useHistoricalBoundedSql
+                    ? await captureHistoricalSqlApplyScope_ACU(
+                        readChat() || [],
+                        executionScope.isolationKey,
+                        rawBaseSnapshot as TableDataObject_ACU,
+                    )
+                    : executionScope.sqlApplyScope;
+                const attemptTemplateScope = useHistoricalBoundedSql && attemptSqlApplyScope
+                    ? intersectTemplateScopeWithHistoricalData_ACU(
+                        executionScope.templateScope,
+                        attemptSqlApplyScope.templateData,
+                    )
+                    : executionScope.templateScope;
                 const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
                     buildWriteSetForSheetKeys_ACU(targetSheetKeys, rawBaseSnapshot),
                     { chatKey: executionScope.chatKey, isolationKey: executionScope.isolationKey },
@@ -3611,8 +3757,8 @@ export async function executeCardUpdateCore_ACU(
                     chatKey: executionScope.chatKey,
                     isolationKey: executionScope.isolationKey,
                     ...(chatView ? { chatOverride: chatView.chat } : {}),
-                    templateScope: executionScope.templateScope,
-                    sqlApplyScope: executionScope.sqlApplyScope,
+                    templateScope: attemptTemplateScope,
+                    sqlApplyScope: attemptSqlApplyScope,
                 };
                 const collectResult = await collectGroupFillResponse_ACU(
                     currentJob,
@@ -3671,7 +3817,7 @@ export async function executeCardUpdateCore_ACU(
                             parseResult = provider.applyEditsWithSystemRowIds(
                                 [collectResult.tableEditText || ''],
                                 updateMode,
-                                executionScope.sqlApplyScope,
+                                attemptSqlApplyScope,
                             );
                         } catch (error: any) {
                             const isRuntimeSchemaError = error instanceof SqlRuntimeSnapshotError_ACU
@@ -3771,7 +3917,7 @@ export async function executeCardUpdateCore_ACU(
                                 beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(rawBaseSnapshot, isImportMode, chatView?.chat, executionScope.isolationKey),
                             },
                         };
-                    }));
+                    }, useHistoricalBoundedSql ? (rawBaseSnapshot as TableDataObject_ACU) : undefined));
 
                     if (!commitResult.success || !commitResult.value) {
                         if (commitResult.aborted) return { success: false, modifiedKeys: [], aborted: true };
@@ -3786,8 +3932,18 @@ export async function executeCardUpdateCore_ACU(
                         );
                     }
                     modifiedKeys = commitResult.value.modifiedKeys;
+                    if (useHistoricalBoundedSql && !chatView && !isImportMode) {
+                        const reloadResult = await reloadStorageProvider();
+                        if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+                            const reloadReason = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '存储运行时重载失败或已降级';
+                            logError_ACU(`[TableUpdate] executeCardUpdateCore 早期楼层 SQL 提交后同步 live SQLite 失败或降级：${reloadReason}`, reloadResult);
+                        }
+                    }
                     if (!chatView && !isImportMode && commitResult.tableData) {
-                        postCommitWarnings.push(...await refreshCommittedWorldbook_ACU(commitResult.tableData));
+                        const worldbookSource = useHistoricalBoundedSql
+                            ? (currentJsonTableData_ACU || commitResult.tableData)
+                            : commitResult.tableData;
+                        postCommitWarnings.push(...await refreshCommittedWorldbook_ACU(worldbookSource));
                     }
                     success = true;
                     break;
@@ -4119,15 +4275,20 @@ export async function processUpdatesBatch_ACU(
 
             // 构建合并基底：本路径始终追加写入 finalSaveTargetIndex，基底须覆盖到该楼层既有帧
             // （例如前端开局脚本写入的 init checkpoint），与 persist 回放叠加顺序一致。
+            const batchIsolationKey = getCurrentIsolationKey_ACU();
+            const isHistoricalBoundedSqlBatch = isSqliteMode()
+                && !chatView
+                && hasV2StateMutationsAfterMessageIndex_ACU(chatHistory, batchIsolationKey, finalSaveTargetIndex);
             const mergeBaseMaxMessageIndex = resolveBucketMergeBaseMaxMessageIndex_ACU({
                 lowerBound: firstMessageIndexOfBatch - 1,
                 saveTargetIndex: finalSaveTargetIndex,
                 chat: chatHistory,
-                isolationKey: getCurrentIsolationKey_ACU(),
+                isolationKey: batchIsolationKey,
             });
             const baseResult = await buildBatchMergeBase_ACU(batchNumber, {
                 maxMessageIndex: mergeBaseMaxMessageIndex,
-                liveRuntimeAuthoritative: true,
+                liveRuntimeAuthoritative: !isHistoricalBoundedSqlBatch,
+                preserveHistoricalSchema: isHistoricalBoundedSqlBatch,
                 ...(chatView ? { chatView } : {}),
             });
             if (!baseResult.data) {
@@ -4152,11 +4313,10 @@ export async function processUpdatesBatch_ACU(
             // 非 SQLite 路径仍按批次之前的聊天历史加载表格数据。
             if (!isSqliteMode()) {
                 const batchSheetKeys = getSortedSheetKeys_ACU(mergedBatchData);
-                const batchIsolationKey = getCurrentIsolationKey_ACU();
                 const loadResult = loadBatchBaseData_ACU(chatHistory, firstMessageIndexOfBatch, batchIsolationKey, batchSheetKeys, mergedBatchData);
                 logDebug_ACU(`[Batch ${batchNumber}] Loaded ${loadResult.foundCount}/${loadResult.totalCount} tables from history before index ${firstMessageIndexOfBatch}. Missing tables will use template structure (header-only).`);
             }
-            if (!chatView) _set_currentJsonTableData_ACU(mergedBatchData);
+            if (!chatView && !isHistoricalBoundedSqlBatch) _set_currentJsonTableData_ACU(mergedBatchData);
 
             // 计算上下文范围
             let sliceStartIndex = firstMessageIndexOfBatch;
@@ -4212,6 +4372,7 @@ export async function processUpdatesBatch_ACU(
                     totalBatches: batches.length,
                     planManaged: options.planManaged === true,
                     batchBaseSnapshot: JSON.parse(JSON.stringify(mergedBatchData)),
+                    ...(isHistoricalBoundedSqlBatch ? { historicalBoundedSql: true } : {}),
                     ...(chatView ? { chatView } : {}),
                 },
                 batchAbortController,
@@ -4776,6 +4937,39 @@ export async function orchestrateManualCatchUp_ACU(
                     error: `V2 replay 未恢复所选表：${missingSheetKeys.join('、') || '无可用回放数据'}。`,
                     diagnosticCode: 'replay_missing_selected_sheet',
                 };
+            }
+            const liveChat = getChatArray_ACU();
+            const currentIsoKey = getCurrentIsolationKey_ACU();
+            const hasLaterMutations = hasV2StateMutationsAfterMessageIndex_ACU(liveChat, currentIsoKey, safeTargetMessageIndex);
+            if (hasLaterMutations) {
+                // 追平终点早于后续 V2 状态/结构变更帧时，内存运行时已重载为全聊天 head，
+                // 需分别确认终点历史边界严格可回放，并验证全聊天 head 严格回放与运行时一致。
+                const headReplay = await loadTableStateFromFramesV2Detailed_ACU(liveChat, currentIsoKey, {
+                    updateRuntimeState: false,
+                });
+                if (headReplay?.baseKind === 'compat_tolerant_replay') {
+                    return {
+                        error: `V2 head replay 仅可经兼容宽容回放读出（严格回放失败：${headReplay.legacyToleranceDiagnosis?.strictError || '未知错误'}）。请先执行恢复收敛。`,
+                        diagnosticCode: 'replay_requires_checkpoint_convergence',
+                    };
+                }
+                if (hasStructuralReplayCompatibilityRepairs_ACU(headReplay?.compatibilityRepairs)) {
+                    const affectedSheetKeys = [...new Set((headReplay.compatibilityRepairs || []).map(item => item.sheetKey))];
+                    return {
+                        error: `V2 head replay 存在结构性兼容修复：${affectedSheetKeys.join('、') || '未知 Sheet'}。请先执行恢复收敛。`,
+                        diagnosticCode: 'replay_requires_checkpoint_convergence',
+                    };
+                }
+                const headData = headReplay?.data as Record<string, any> | undefined;
+                const missingHeadSheetKeys = selectedSheetKeys.filter(sheetKey => !headData?.[sheetKey]);
+                if (!headData || missingHeadSheetKeys.length > 0) {
+                    return {
+                        error: `V2 head replay 未恢复所选表：${missingHeadSheetKeys.join('、') || '无可用回放数据'}。`,
+                        diagnosticCode: 'replay_missing_selected_sheet',
+                    };
+                }
+                _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(headData)));
+                return {};
             }
             // 存在 sheet 只证明锚点可见，不证明本轮 bucket 的 operations 真正进入可回放
             // 时间线。对运行时产生的数据内容逐表比对，防止“有表头但本轮数据被最后 checkpoint

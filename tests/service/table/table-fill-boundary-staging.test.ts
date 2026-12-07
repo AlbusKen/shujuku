@@ -85,7 +85,8 @@ describe('planTableFillBoundaryStaging_ACU', () => {
 });
 
 
-import { splitMessageIndicesAtBoundary_ACU, splitMessageIndicesAtSchemaBoundaries_ACU } from '../../../src/service/table/table-fill-boundary-staging';
+import { collectV2SchemaBoundaryIndices_ACU, splitMessageIndicesAtBoundary_ACU, splitMessageIndicesAtSchemaBoundaries_ACU } from '../../../src/service/table/table-fill-boundary-staging';
+import { hasV2StateMutationsAfterMessageIndex_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 
 describe('splitMessageIndicesAtBoundary_ACU', () => {
   it('无 full 根时整段作为普通单段，基底取首楼前一层', () => {
@@ -174,6 +175,57 @@ describe('splitMessageIndicesAtBoundary_ACU', () => {
   it('无 schema 边界时与旧 split 行为一致', () => {
     expect(splitMessageIndicesAtSchemaBoundaries_ACU([10, 20, 30, 40, 50], 30, [], new Set([30])))
       .toEqual(splitMessageIndicesAtBoundary_ACU([10, 20, 30, 40, 50], 30, new Set([30])));
+  });
+
+  it('collectV2SchemaBoundaryIndices_ACU 同步识别 logEntries 中的 sheet_schema_migrate 与 sheet_replace 并按此拆段', () => {
+    const mkFrame = (storageFrame: any) => ({
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': { _acu_storage_version: 2, storageFrame },
+      },
+    });
+    const chat = [
+      mkFrame({ version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: {} }, logEntries: [] }),
+      { is_user: false, mes: 'plain' },
+      mkFrame({ version: 2, logEntries: [{ seq: 1, operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_a', statements: [] }] }] }),
+      mkFrame({ version: 2, logEntries: [{ seq: 1, operations: [{ kind: 'sheet_schema_migrate', sheetKey: 'sheet_a' }] }] }),
+      mkFrame({ version: 2, logEntries: [{ seq: 1, operations: [{ kind: 'sheet_replace', sheetKey: 'sheet_b' }] }] }),
+    ];
+
+    const boundaries = collectV2SchemaBoundaryIndices_ACU(chat, '');
+    expect(boundaries).toEqual([
+      { index: 3, kind: 'sheet_schema_migrate' },
+      { index: 4, kind: 'sheet_replace' },
+    ]);
+
+    const segments = splitMessageIndicesAtSchemaBoundaries_ACU([1, 2, 3, 4], 0, boundaries, new Set([0]));
+    expect(segments).toEqual([
+      { indices: [1, 2], saveTargetIndex: 2, mergeBaseMaxMessageIndex: 0 },
+      { indices: [3], saveTargetIndex: 3, mergeBaseMaxMessageIndex: 3, boundaryKind: 'sheet_schema_migrate' },
+      { indices: [4], saveTargetIndex: 4, mergeBaseMaxMessageIndex: 4, boundaryKind: 'sheet_replace' },
+    ]);
+  });
+
+  it('hasV2StateMutationsAfterMessageIndex_ACU 区分实质状态变更与纯进度 metadata 帧', () => {
+    const mkFrame = (storageFrame: any) => ({
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': { _acu_storage_version: 2, storageFrame },
+      },
+    });
+    const chatWithProgressOnly = [
+      mkFrame({ version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: {} }, logEntries: [] }),
+      mkFrame({ version: 2, logEntries: [{ seq: 1, operations: [], manualRefillProgress: { status: 'committed' } }] }),
+    ];
+    expect(hasV2StateMutationsAfterMessageIndex_ACU(chatWithProgressOnly, '', 0)).toBe(false);
+
+    const chatWithSchemaMigrate = [
+      ...chatWithProgressOnly,
+      mkFrame({ version: 2, logEntries: [{ seq: 1, operations: [{ kind: 'sheet_schema_migrate', sheetKey: 'sheet_a' }] }] }),
+    ];
+    expect(hasV2StateMutationsAfterMessageIndex_ACU(chatWithSchemaMigrate, '', 0)).toBe(true);
+    expect(hasV2StateMutationsAfterMessageIndex_ACU(chatWithSchemaMigrate, '', 1)).toBe(true);
+    expect(hasV2StateMutationsAfterMessageIndex_ACU(chatWithSchemaMigrate, '', 2)).toBe(false);
   });
 });
 

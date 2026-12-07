@@ -92,3 +92,19 @@ export function frameHasSheetTimelineArtifacts_ACU(frame: TableStorageFrameV2_AC
   return frame.sheetTimelineEvents !== undefined
     && (!Array.isArray(frame.sheetTimelineEvents) || frame.sheetTimelineEvents.length > 0);
 }
+
+/**
+ * 判断单个 V2 storageFrame 是否包含会改变表格数据或表结构的实质状态变更。
+ * 纯 metadata / progress-only entry（operations 为空数组）不算状态变更。
+ */
+export function frameHasTableStateMutationsV2_ACU(frame: TableStorageFrameV2_ACU | undefined | null): boolean {
+  if (!frame || typeof frame !== 'object') return false;
+  if (frame.checkpoint) return true;
+  try {
+    if (getFrameSheetCheckpointRecords_ACU(frame).length > 0) return true;
+  } catch {
+    return true;
+  }
+  const entries = Array.isArray(frame.logEntries) ? frame.logEntries : [];
+  return entries.some(entry => Array.isArray(entry?.operations) && entry.operations.length > 0);
+}

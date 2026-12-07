@@ -627,12 +627,15 @@ describe('填表请求提交边界', () => {
     expect(mocks.persist).not.toHaveBeenCalled();
   });
 
-  it('classifyPersistRejection_ACU 将结构性 repair/缺锚点/聊天切换/目标楼层变更归类为 precondition', () => {
+  it('classifyPersistRejection_ACU 将结构性 repair/缺锚点/聊天切换/目标楼层变更及 write-guard 结构/后缀冲突归类为 precondition', () => {
     expect(classifyPersistRejection_ACU('V2 写入前检测到结构性 replay repair，不能自动收敛或继续写入。')).toBe('precondition');
     expect(classifyPersistRejection_ACU('V2 storage contains frames but no full checkpoint anchor; refusing to create')).toBe('precondition');
     expect(classifyPersistRejection_ACU('目标聊天已切换，已拒绝旧的表格保存。')).toBe('precondition');
     expect(classifyPersistRejection_ACU('target AI message changed before persist; abort stale table write.')).toBe('precondition');
     expect(classifyPersistRejection_ACU('V2 写入被拒绝：本次增量与聊天历史回放状态不一致（写入时基底与回放基底不一致）')).toBe('model');
+    expect(classifyPersistRejection_ACU('V2 写入被拒绝：本次增量与聊天历史回放状态不一致（写入时基底与回放基底不一致），已阻止写出不可严格回放的历史：table zhujuexinxibiao has no column named location_name')).toBe('precondition');
+    expect(classifyPersistRejection_ACU('V2 写入被拒绝：本次增量与聊天历史回放状态不一致（写入时基底与回放基底不一致），已阻止写出不可严格回放的历史：no such table: missing_tbl')).toBe('precondition');
+    expect(classifyPersistRejection_ACU('V2 写入被拒绝：本次增量与聊天历史回放状态不一致（写入时基底与回放基底不一致），已阻止写出不可严格回放的历史：早期楼层增量导致后续楼层 #8 无法严格回放：UNIQUE constraint failed')).toBe('precondition');
     expect(classifyPersistRejection_ACU('host disk full')).toBe('infrastructure');
   });
 

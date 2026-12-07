@@ -732,6 +732,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
     // 当回溯找不到任何表格数据时（mergedData 为 null），
     // 优先用"已保存指导表的物化结构（不展开 seedRows）"作为基底；
     // 若不存在指导表，才使用"模板结构（不展开预置数据）"。
+    const fromTemplateFallback = !mergedData;
     if (!mergedData) {
         const currentIsolationKey = getCurrentIsolationKey_ACU();
         const guide = getChatSheetGuideDataForIsolationKey_ACU(currentIsolationKey);
@@ -829,6 +830,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
     // 返回结果，UI 通知由 presentation 层调用方负责
     return {
         mergedData,
+        fromTemplateFallback,
         integrityFixed,
         removedNullRowCount,
         canonicalIssues,

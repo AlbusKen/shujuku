@@ -6429,7 +6429,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
 
     const baseSnapshot = {
       mate: { type: 'acu', version: 1 },
-      sheet_0: { uid: 'inventory', name: '表A', sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, value TEXT NOT NULL);' }, content: [['row_id', 'value']], updateConfig: {}, exportConfig: {}, orderNo: 0 },
+      sheet_0: { uid: 'inventory', name: '表A', sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, value TEXT NOT NULL);' }, content: [['row_id', 'value'], ['1', 'tpl-a']], updateConfig: {}, exportConfig: {}, orderNo: 0 },
     } as any;
     const responses = [
       { success: true, attempt: 1, aiResponse: "<tableEdit>INSERT INTO inventory (row_id, value) VALUES (999, 'sql-conflict');</tableEdit>", tableEditText: "INSERT INTO inventory (row_id, value) VALUES (999, 'sql-conflict');", job: { groupKey: 'a', groupId: 1, batchNumber: 1, saveTargetIndex: 3, targetSheetKeys: ['sheet_0'], updateMode: 'auto_standard', requestOptions: null, messagesForContext: [], baseSnapshot, isImportMode: false } },
@@ -9784,6 +9784,125 @@ describe('Issue #83B 手动重填按表逐批持久化与断点续跑', () => {
     expect(mockClearManualRefillSheetDataInRange).not.toHaveBeenCalled();
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('SQLite 历史楼层边界追平与 schema 隔离（根因 1 回归）', () => {
+  it('写入目标早于后续 sheet_schema_migrate 帧时，按目标楼层历史 schema 冻结并经 detached SQLite 提交，不泄漏未来列', async () => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const oldDdl = 'CREATE TABLE protagonist_info ( -- 主角信息表\n  row_id INTEGER PRIMARY KEY,\n  character_name TEXT NOT NULL -- 姓名\n);';
+    const newDdl = 'CREATE TABLE protagonist_info ( -- 主角信息表\n  row_id INTEGER PRIMARY KEY,\n  character_name TEXT NOT NULL, -- 姓名\n  location_name TEXT -- 所在地点\n);';
+    const historicalSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: {
+        uid: 'protagonist_info',
+        name: '主角信息表',
+        sourceData: { ddl: oldDdl },
+        content: [['row_id', '姓名']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+    const headSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: {
+        uid: 'protagonist_info',
+        name: '主角信息表',
+        sourceData: { ddl: newDdl },
+        content: [['row_id', '姓名', '所在地点']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+
+    vi.mocked(isSqliteMode).mockReturnValue(true);
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(headSnapshot as any);
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(headSnapshot as any);
+    mockCurrentJsonTableData = JSON.parse(JSON.stringify(headSnapshot));
+    mockChatArrayForSeedStage.length = 0;
+    mockChatArrayForSeedStage.push(
+      {
+        is_user: false,
+        mes: '开场白锚点',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: JSON.parse(JSON.stringify(historicalSnapshot)) },
+              logEntries: [],
+            },
+          },
+        },
+      } as any,
+      { is_user: true, mes: 'u1' } as any,
+      { is_user: false, mes: 'ai2' } as any,
+      { is_user: false, mes: 'ai3（待追平早期楼层）' } as any,
+      { is_user: true, mes: 'u4' } as any,
+      {
+        is_user: false,
+        mes: 'ai5（此楼执行过加列迁移）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1,
+                createdAt: 500,
+                operations: [{ kind: 'sheet_schema_migrate', sheetKey: 'sheet_0', targetDdl: newDdl }],
+              }],
+            },
+          },
+        },
+      } as any,
+    );
+
+    let capturedPromptTableData: any = null;
+    let capturedSqlApplyScope: any = null;
+    mockPrepareAIInput.mockImplementation(async (_msgs: any, _mode: any, _keys: any, opts?: any) => {
+      capturedPromptTableData = opts?.tableData;
+      capturedSqlApplyScope = opts?.sqlApplyScope;
+      return { tableDataText: 'mock-prompt' };
+    });
+    mockCallCustomOpenAI.mockResolvedValue("<tableEdit>INSERT INTO protagonist_info (character_name) VALUES ('林默');</tableEdit>");
+    mockPersistTablesToChatMessage.mockResolvedValue({ saved: true, messageIndex: 3 });
+    mockReloadStorageProvider.mockClear();
+
+    try {
+      const result = await processGroupedRuntimeChunk_ACU([{
+        key: 'group_0',
+        groupId: 0,
+        indices: [3],
+        batchSize: 1,
+        sheetKeys: ['sheet_0'],
+        requestOptions: null,
+        mergeBaseMaxMessageIndex: 2,
+      }], 'manual_independent', {
+        replaceExistingIncremental: true,
+        syncAfterCommit: false,
+      });
+
+      expect(result.success).toBe(true);
+      // Prompt 与冻结的 sqlApplyScope 均使用第 3 楼历史 schema（不含未来列 location_name）
+      expect(capturedPromptTableData?.sheet_0?.content?.[0]).toEqual(['row_id', '姓名']);
+      expect(capturedPromptTableData?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
+      expect(capturedSqlApplyScope?.templateData?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
+      expect(capturedSqlApplyScope?.runtimeData?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
+      // 落盘的 sql_sheet_batch 基于历史 schema 生成，并在落盘后同步重载 live SQLite
+      const persistArgs = mockPersistTablesToChatMessage.mock.calls[0]?.[0];
+      expect(persistArgs?.targetMessageIndex).toBe(3);
+      expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).toContain("INSERT INTO zhujuexinxibiao (row_id, character_name) VALUES (1, '林默')");
+      expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).not.toContain('location_name');
+      expect(mockReloadStorageProvider).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+    }
   });
 });
 

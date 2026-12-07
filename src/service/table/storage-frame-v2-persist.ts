@@ -17,7 +17,7 @@ import { normalizeGuideData_ACU, setChatSheetGuideDataForIsolationKey_ACU } from
 import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-engine';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
 import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
-import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, loadTableStateFromFramesV2Detailed_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
+import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
 import { formatCanonicalRowIssues_ACU, normalizeCanonicalTableRows_ACU } from '../../shared/canonical-row-normalizer';
 import { createSheetInsertPlan, generateDDL, validateDDLTextAgainstHeaders_ACU } from '../../data/sqlite/schema-mapper';
@@ -694,26 +694,48 @@ async function validateAppendedOperationsReplayCandidate_ACU(
     scope,
     { legacyToleranceDiagnosis: { strictError, tolerances: [], identityRemaps: [] } },
   );
-  let replay;
-  try {
-    replay = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
-      maxMessageIndex: targetMessageIndex,
-      updateRuntimeState: false,
-      yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
-      compatibilityMode: 'disabled',
-    });
-  } catch (error) {
-    const strictError = error instanceof Error ? error.message : String(error);
-    return error instanceof V2ReplayOperationError_ACU && isAppendedFailure(error)
-      ? buildAppendedOperationsWriteRejectionMessage_ACU(strictError)
-      : compatReadonlyRejection(strictError);
-  }
-  if (replay?.baseKind === 'compat_tolerant_replay') {
-    const diagnosis = replay.legacyToleranceDiagnosis;
-    const strictError = diagnosis?.strictError || '严格回放失败';
-    return isAppendedFailure(diagnosis?.strictFailure)
-      ? buildAppendedOperationsWriteRejectionMessage_ACU(strictError)
-      : compatReadonlyRejection(strictError);
+  const probeReplay = async (probeOptions: { maxMessageIndex?: number }, isSuffixProbe: boolean): Promise<string | null> => {
+    let replay;
+    try {
+      replay = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
+        ...probeOptions,
+        updateRuntimeState: false,
+        yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
+        compatibilityMode: 'disabled',
+      });
+    } catch (error) {
+      const strictError = error instanceof Error ? error.message : String(error);
+      if (error instanceof V2ReplayOperationError_ACU && isAppendedFailure(error)) {
+        return buildAppendedOperationsWriteRejectionMessage_ACU(strictError);
+      }
+      if (isSuffixProbe && error instanceof V2ReplayOperationError_ACU && error.messageIndex > targetMessageIndex) {
+        return buildAppendedOperationsWriteRejectionMessage_ACU(
+          `早期楼层增量导致后续楼层 #${error.messageIndex} 无法严格回放：${strictError}`,
+        );
+      }
+      return compatReadonlyRejection(strictError);
+    }
+    if (replay?.baseKind === 'compat_tolerant_replay') {
+      const diagnosis = replay.legacyToleranceDiagnosis;
+      const strictError = diagnosis?.strictError || '严格回放失败';
+      const strictFailure = diagnosis?.strictFailure;
+      if (isAppendedFailure(strictFailure)) {
+        return buildAppendedOperationsWriteRejectionMessage_ACU(strictError);
+      }
+      if (isSuffixProbe && strictFailure && strictFailure.messageIndex > targetMessageIndex) {
+        return buildAppendedOperationsWriteRejectionMessage_ACU(
+          `早期楼层增量导致后续楼层 #${strictFailure.messageIndex} 无法严格回放：${strictError}`,
+        );
+      }
+      return compatReadonlyRejection(strictError);
+    }
+    return null;
+  };
+
+  const boundaryError = await probeReplay({ maxMessageIndex: targetMessageIndex }, false);
+  if (boundaryError) return boundaryError;
+  if (hasV2StateMutationsAfterMessageIndex_ACU(candidateChat, isolationKey, targetMessageIndex)) {
+    return await probeReplay({}, true);
   }
   return null;
 }

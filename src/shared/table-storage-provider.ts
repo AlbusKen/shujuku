@@ -179,7 +179,17 @@ export interface ITableStorageProvider {
    * `error` 是正常空 schema（empty-schema mapper 已发布、引擎已就绪），
    * 不是失败；只有 `error` 存在才表示加载失败。
    */
-  loadFromData?(data: TableDataObject_ACU | null): Promise<{
+  loadFromData?(
+    data: TableDataObject_ACU | null,
+    options?: {
+      /**
+       * 显式允许在传入空表快照（无真实数据行）时用当前模板覆写结构并物化 seedRows。
+       * 仅用于无聊天持久化历史的全新聊天/模板兜底；已有持久化 checkpoint 时必须为 false/缺省，
+       * 防止 live SQLite 内存结构被静默改写并与持久化 checkpoint 分叉。
+       */
+      allowTemplateSeedOverlay?: boolean;
+    },
+  ): Promise<{
     loaded: boolean;
     source: 'merged' | 'initialized' | 'empty';
     error?: string;

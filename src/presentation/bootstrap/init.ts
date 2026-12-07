@@ -515,6 +515,7 @@ export   function mainInitialize_ACU() {
                         storageMode: 'sqlite',
                         lifecycleEpoch: getRuntimeLifecycleEpoch_ACU(),
                         source: 'merged_refresh',
+                        fromTemplateFallback: refreshResult.fromTemplateFallback === true,
                     })
                     : null;
                 if (envelope) {
@@ -1473,6 +1474,7 @@ export   function mainInitialize_ACU() {
                       storageMode: 'sqlite',
                       lifecycleEpoch: getRuntimeLifecycleEpoch_ACU(),
                       source: 'merged_refresh',
+                      fromTemplateFallback: refreshResult.fromTemplateFallback === true,
                   })
                   : null;
               if (envelope) {

@@ -41,6 +41,11 @@ export interface CanonicalSnapshotEnvelope_ACU {
   readonly headRevision?: string;
   /** 受限来源枚举。 */
   readonly source: CanonicalSnapshotSource_ACU;
+  /**
+   * 指示该快照来自无持久化聊天历史时的模板/指导表兜底，而非已落盘的聊天 checkpoint。
+   * 仅当为 true 时，SQLite hydrate 才允许按当前模板物化初始 seedRows。
+   */
+  readonly fromTemplateFallback?: boolean;
   /** 规范化数据指纹：用于测试、诊断和可选运行时复核。 */
   readonly fingerprint: string;
   /** 仅诊断：创建时刻。不是 freshness 判据。 */
@@ -55,6 +60,7 @@ export interface CreateCanonicalSnapshotEnvelopeParams_ACU {
   storageMode: 'native' | 'sqlite';
   lifecycleEpoch: number;
   source: CanonicalSnapshotSource_ACU;
+  fromTemplateFallback?: boolean;
   headRevision?: string | null;
 }
 
@@ -75,6 +81,7 @@ export function createCanonicalSnapshotEnvelope_ACU(
     lifecycleEpoch: params.lifecycleEpoch,
     ...(params.headRevision ? { headRevision: String(params.headRevision) } : {}),
     source: params.source,
+    ...(params.fromTemplateFallback === true ? { fromTemplateFallback: true } : {}),
     fingerprint: getTableDataFingerprint_ACU(data),
     createdAt: Date.now(),
   };

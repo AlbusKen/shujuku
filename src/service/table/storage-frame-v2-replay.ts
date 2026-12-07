@@ -27,7 +27,7 @@ import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU, reu
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { buildReplayOptionsFingerprint_ACU, computeReplayHeadRevisionDigest_ACU, validateV2ReplayEvidenceFresh_ACU } from './v2-replay-session';
 import { getV2ImportBaselineAiFloor_ACU } from './table-import-baseline';
-import { frameHasSheetTimelineArtifacts_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
+import { frameHasSheetTimelineArtifacts_ACU, frameHasTableStateMutationsV2_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import { getTableReplayGeneration_ACU, registerOwnTableSaveListener_ACU } from '../../shared/table-replay-generation';
 
 interface V2FrameRef_ACU {
@@ -791,6 +791,26 @@ export function buildAppendedOperationsWriteRejectionMessage_ACU(detail: string)
 export function isAppendedOperationsWriteRejection_ACU(error: unknown): boolean {
   const message = error instanceof Error ? error.message : (typeof error === 'string' ? error : '');
   return message.includes(V2_WRITE_GUARD_MARKER_ACU);
+}
+
+/**
+ * 检查聊天中是否存在位于 targetMessageIndex 之后的实质 V2 状态/结构变更帧。
+ * 用于识别「向早期楼层写入」场景（例如追平/回填早于后续 schema 迁移或后续数据帧的楼层），
+ * 避免拿最新楼层的 live SQLite runtime 基底/schema 去生成或执行早期楼层增量。
+ */
+export function hasV2StateMutationsAfterMessageIndex_ACU(
+  chat: any[] | null | undefined,
+  isolationKey: string,
+  targetMessageIndex: number,
+): boolean {
+  if (!Array.isArray(chat) || !Number.isInteger(targetMessageIndex) || targetMessageIndex < 0) return false;
+  for (let index = targetMessageIndex + 1; index < chat.length; index += 1) {
+    const tagData = readIsolatedTagData_ACU(chat[index], isolationKey);
+    if (!isV2TagData_ACU(tagData)) continue;
+    const frame = (tagData as any).storageFrame as TableStorageFrameV2_ACU | undefined;
+    if (frameHasTableStateMutationsV2_ACU(frame)) return true;
+  }
+  return false;
 }
 
 /**

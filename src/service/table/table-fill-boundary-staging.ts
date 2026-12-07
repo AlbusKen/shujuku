@@ -431,18 +431,21 @@ export interface BoundarySegment_ACU {
   readonly saveTargetIndex: number;
   readonly mergeBaseMaxMessageIndex: number;
   /** P3: when this segment starts at a schema timeline boundary, record the boundary kind. */
-  readonly boundaryKind?: 'sheet_introduction' | 'sheet_rebase' | 'sheet_reveal' | 'sheet_hide';
+  readonly boundaryKind?: TableFillSchemaBoundaryKind_ACU;
 }
 
 /**
- * P3: schema timeline boundary kind collected from V2 per-sheet checkpoints.
+ * P3: schema timeline boundary kind collected from V2 per-sheet checkpoints
+ * and logEntries schema-mutating operations (sheet_schema_migrate / sheet_replace).
  * These are the structural switch points that a catch-up run must isolate.
  */
 export type TableFillSchemaBoundaryKind_ACU =
   | 'sheet_introduction'
   | 'sheet_rebase'
   | 'sheet_reveal'
-  | 'sheet_hide';
+  | 'sheet_hide'
+  | 'sheet_schema_migrate'
+  | 'sheet_replace';
 
 export interface TableFillSchemaBoundary_ACU {
   readonly index: number;
@@ -478,6 +481,25 @@ export function collectV2SchemaBoundaryIndices_ACU(
       if (typeof kind !== 'string' || !knownKinds.has(kind as TableFillSchemaBoundaryKind_ACU)) continue;
       if (!seen.has(i)) {
         seen.set(i, kind as TableFillSchemaBoundaryKind_ACU);
+      }
+    }
+    if (!seen.has(i) && Array.isArray(frame.logEntries)) {
+      let detectedLogBoundary: TableFillSchemaBoundaryKind_ACU | null = null;
+      for (const entry of frame.logEntries) {
+        const operations = Array.isArray(entry?.operations) ? entry.operations : [];
+        for (const op of operations) {
+          if (op?.kind === 'sheet_schema_migrate') {
+            detectedLogBoundary = 'sheet_schema_migrate';
+            break;
+          }
+          if (op?.kind === 'sheet_replace' && !detectedLogBoundary) {
+            detectedLogBoundary = 'sheet_replace';
+          }
+        }
+        if (detectedLogBoundary === 'sheet_schema_migrate') break;
+      }
+      if (detectedLogBoundary) {
+        seen.set(i, detectedLogBoundary);
       }
     }
   }

@@ -476,7 +476,9 @@ export async function hydrateStorageProviderFromSnapshot_ACU(
 
   const nextProvider = createProvider('sqlite');
   try {
-    const result = await nextProvider.loadFromData(envelope.data);
+    const result = envelope.fromTemplateFallback === true
+      ? await nextProvider.loadFromData(envelope.data, { allowTemplateSeedOverlay: true })
+      : await nextProvider.loadFromData(envelope.data);
     const failure = evaluateProviderPublishFailure_ACU(result, nextProvider, 'provider_not_ready_after_hydrate');
     if (failure) {
       nextProvider.dispose();
@@ -570,7 +572,9 @@ async function loadProviderForCurrentChat_ACU(
   if (typeof provider.loadFromData !== 'function') {
     throw new Error('[StorageStrategy] SQLite provider 未实现 canonical snapshot hydrate。');
   }
-  return provider.loadFromData(replay.data || null);
+  return replay.source === 'initialized'
+    ? provider.loadFromData(replay.data || null, { allowTemplateSeedOverlay: true })
+    : provider.loadFromData(replay.data || null);
 }
 
 /**

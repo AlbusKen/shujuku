@@ -1482,7 +1482,10 @@ export class SqlTableService implements ITableStorageProvider {
   }> {
     try {
       const mergedData = await mergeAllIndependentTables_ACU();
-      return await this.loadFromData(mergedData as TableDataObject_ACU | null);
+      return await this.loadFromData(
+        mergedData as TableDataObject_ACU | null,
+        mergedData ? { allowTemplateSeedOverlay: false } : undefined,
+      );
     } catch (e: any) {
       const errMsg = e?.message || String(e);
       logError_ACU(`[SqlTableService] 回放聊天数据失败: ${errMsg}`);
@@ -1500,7 +1503,10 @@ export class SqlTableService implements ITableStorageProvider {
    * （引擎已初始化、empty-schema mapper 已发布、`isReady() === true`）；
    * 仅当 `error` 存在时才表示加载失败，此时 runtime 被重置为 not-ready。
    */
-  async loadFromData(data: TableDataObject_ACU | null): Promise<{
+  async loadFromData(
+    data: TableDataObject_ACU | null,
+    options?: { allowTemplateSeedOverlay?: boolean },
+  ): Promise<{
     loaded: boolean;
     source: 'merged' | 'initialized' | 'empty';
     error?: string;
@@ -1536,17 +1542,29 @@ export class SqlTableService implements ITableStorageProvider {
     }
 
     try {
-      // 判断 mergedData 是否包含真正的用户/AI 写入的数据行，还是仅有模板空壳。
-      const hasRealDataRows = mergedData && Object.keys(mergedData)
-        .filter(k => k.startsWith('sheet_'))
-        .some(k => {
-          const sheet = (mergedData as any)[k];
-          if (!sheet?.content || !Array.isArray(sheet.content) || sheet.content.length <= 1) return false;
-          if (sheet._acu_from_base_state) return false;
-          return true;
-        });
+      // 区分「已有持久化表结构的空快照」与「尚未落盘的新聊天/基底模板空壳」：
+      // 只要 mergedData 已包含持久化 sheet_*（且并非全部来自旧版 greeting base_state），
+      // 即使所有表当前均无数据行（如空 full checkpoint 或全清空后保存），也绝不得进入
+      // _buildInitialRuntimeTableData_ACU 用当前最新模板静默覆写 sourceData.ddl/content[0] 或回灌 seedRows；
+      // 否则 live SQLite 结构会与聊天里已持久化的 checkpoint 分叉，触发 V2 写前探针报 has no column named。
+      const sheetKeys = mergedData
+        ? Object.keys(mergedData).filter(k => k.startsWith('sheet_'))
+        : [];
+      const hasAnySheet = sheetKeys.length > 0;
+      const allSheetsFromBaseState = hasAnySheet
+        && sheetKeys.every(k => Boolean((mergedData as any)[k]?._acu_from_base_state));
+      const hasRealDataRows = hasAnySheet && sheetKeys.some(k => {
+        const sheet = (mergedData as any)[k];
+        if (!sheet?.content || !Array.isArray(sheet.content) || sheet.content.length <= 1) return false;
+        if (sheet._acu_from_base_state) return false;
+        return true;
+      });
+      const allowTemplateOverlay = options?.allowTemplateSeedOverlay === true
+        || (options?.allowTemplateSeedOverlay !== false && shouldUseInitialSeedRows_ACU());
+      const shouldBuildInitialFromTemplate = !this.isolatedRuntime_ACU
+        && (!hasAnySheet || allSheetsFromBaseState || (!hasRealDataRows && allowTemplateOverlay));
 
-      if ((!mergedData || !hasRealDataRows) && !this.isolatedRuntime_ACU) {
+      if (shouldBuildInitialFromTemplate) {
         const runtimeSeedSource = mergedData;
         const runtimeSeedData = this._buildInitialRuntimeTableData_ACU(runtimeSeedSource);
         if (runtimeSeedData) {
@@ -1577,6 +1595,12 @@ export class SqlTableService implements ITableStorageProvider {
         return { loaded: false, source: 'empty' };
       }
 
+      for (const k of sheetKeys) {
+        const sheet = (mergedData as any)[k];
+        if (sheet && typeof sheet === 'object') {
+          delete sheet._acu_from_base_state;
+        }
+      }
       this.syncBridge.loadFromTableData(mergedData as TableDataObject_ACU, { strict: true, allowRuntimeDdlFallback: true });
       this._validateRuntimeSchema_ACU(mergedData as TableDataObject_ACU);
       this._publishCanonicalView_ACU(mergedData as TableDataObject_ACU);

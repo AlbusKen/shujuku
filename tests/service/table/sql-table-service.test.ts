@@ -1467,6 +1467,71 @@ describe('SqlTableService', () => {
       expect(canonicalData.sheet_0.content[1]).toEqual(['1', '铁剑', '3']);
     });
 
+    it('已有持久化空 checkpoint 快照（0 行）时，绝不用更新后的全局模板静默覆写 DDL/表头或回灌 seedRows', async () => {
+      const oldDdl = `CREATE TABLE zhujuexinxibiao ( -- 主角信息表\n  row_id INTEGER PRIMARY KEY,\n  character_name TEXT NOT NULL -- 姓名\n);`;
+      const newTemplateDdl = `CREATE TABLE zhujuexinxibiao ( -- 主角信息表\n  row_id INTEGER PRIMARY KEY,\n  character_name TEXT NOT NULL, -- 姓名\n  location_name TEXT -- 所在地点\n);`;
+      const persistedEmptyCheckpoint: any = {
+        mate: { type: 'acu', version: 1 },
+        sheet_0: {
+          uid: 'zhujuexinxibiao',
+          name: '主角信息表',
+          sourceData: { ddl: oldDdl },
+          content: [['row_id', '姓名']],
+          updateConfig: {},
+          exportConfig: {},
+          orderNo: 0,
+        },
+      };
+      const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
+        mate: { type: 'acu', version: 1 },
+        sheet_0: {
+          uid: 'zhujuexinxibiao',
+          name: '主角信息表',
+          sourceData: { ddl: newTemplateDdl },
+          content: [['row_id', '姓名', '所在地点']],
+          updateConfig: {},
+          exportConfig: {},
+          orderNo: 0,
+        },
+      } as any);
+      mockGetEffectiveSeedRows.mockReturnValue([['1', '默认主角', '新手村']]);
+
+      const result = await service.loadFromData(persistedEmptyCheckpoint);
+
+      expect(result).toEqual({ loaded: true, source: 'merged' });
+      expect(service.isReady()).toBe(true);
+      const query = service.executeQuery('SELECT * FROM zhujuexinxibiao');
+      expect(query.rowCount).toBe(0);
+      const tableInfo = service.executeQuery('PRAGMA table_info(zhujuexinxibiao)');
+      const physicalColumns = tableInfo.values.map(row => String(row[1]));
+      expect(physicalColumns).toEqual(['row_id', 'character_name']);
+      expect(physicalColumns).not.toContain('location_name');
+      expect((service.getCurrentData() as any)?.sheet_0?.content).toEqual([['row_id', '姓名']]);
+      expect((service.getCurrentData() as any)?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
+    });
+
+    it('仅在显式 allowTemplateSeedOverlay=true（无持久化历史的新聊天模板兜底）时才按模板物化 seedRows', async () => {
+      const emptyTemplateShell: any = {
+        mate: { type: 'acu', version: 1 },
+        sheet_0: {
+          uid: 'inventory',
+          name: 'inventory',
+          sourceData: { ddl: TEST_DDL },
+          content: [['row_id', 'item_name', 'quantity']],
+          updateConfig: {},
+          exportConfig: {},
+          orderNo: 0,
+        },
+      };
+      mockGetEffectiveSeedRows.mockReturnValue([['1', '初始铁剑', '2']]);
+
+      const result = await service.loadFromData(emptyTemplateShell, { allowTemplateSeedOverlay: true });
+
+      expect(result).toEqual({ loaded: true, source: 'initialized' });
+      expect(service.executeQuery('SELECT item_name, quantity FROM inventory').values).toEqual([['初始铁剑', 2]]);
+    });
+
     it('从错序旧 chronicle snapshot hydrate 后保持 SQLite ready 与字段语义', async () => {
       const canonicalData = JSON.parse(JSON.stringify(testTableData));
       canonicalData.sheet_0.uid = 'chronicle';
