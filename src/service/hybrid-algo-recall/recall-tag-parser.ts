@@ -50,20 +50,6 @@ const HOOK_FIELD_KEYS = new Set([
   'openhooks',
 ]);
 
-const ARC_THREAD_FIELD_KEYS = new Set([
-  '线索线',
-  '事件线',
-  '剧情线',
-  '主线',
-  '支线',
-  'arc',
-  'arcs',
-  'thread',
-  'threads',
-  'arc_threads',
-  'arcthreads',
-]);
-
 const SUBTEXT_FIELD_KEYS = new Set([
   '暗指',
   '潜台词',
@@ -341,7 +327,6 @@ export function parseRecallTagText_ACU(rawText: unknown): ParsedRecallTag_ACU {
     const conceptsSet = new Set<string>();
     const openHooksSet = new Set<string>();
     const freeTermsSet = new Set<string>();
-    const arcThreadsSet = new Set<string>();
     const subtextCuesSet = new Set<string>();
     let salience: ChronicleSalienceLevel_ACU | null = null;
     let structuredFieldCount = 0;
@@ -396,16 +381,6 @@ export function parseRecallTagText_ACU(rawText: unknown): ParsedRecallTag_ACU {
           continue;
         }
 
-        if (ARC_THREAD_FIELD_KEYS.has(rawKey)) {
-          structuredFieldCount += 1;
-          if (!isEmptyPlaceholder_ACU(rawValue)) {
-            for (const thread of splitSimpleList_ACU(rawValue)) {
-              if (thread.length >= 2) arcThreadsSet.add(thread);
-            }
-          }
-          continue;
-        }
-
         if (SUBTEXT_FIELD_KEYS.has(rawKey)) {
           structuredFieldCount += 1;
           if (!isEmptyPlaceholder_ACU(rawValue)) {
@@ -427,7 +402,6 @@ export function parseRecallTagText_ACU(rawText: unknown): ParsedRecallTag_ACU {
       }
     }
 
-    const arcThreads = Array.from(arcThreadsSet);
     const subtextCues = Array.from(subtextCuesSet);
 
     return {
@@ -437,7 +411,6 @@ export function parseRecallTagText_ACU(rawText: unknown): ParsedRecallTag_ACU {
       openHooks: Array.from(openHooksSet),
       freeTerms: Array.from(freeTermsSet),
       hasStructuredFormat: structuredFieldCount > 0,
-      ...(arcThreads.length > 0 ? { arcThreads } : {}),
       ...(subtextCues.length > 0 ? { subtextCues } : {}),
     };
   } catch {

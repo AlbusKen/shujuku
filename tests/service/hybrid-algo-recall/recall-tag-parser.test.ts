@@ -81,9 +81,9 @@ describe('hybrid-algo-recall: recall-tag-parser & model helpers', () => {
     expect(inferGenericSalience_ACU('商队抵达城门登记入城文书')).toBe('normal');
   });
 
-  it('向后兼容解析 v3 一次性静态扩展字段：主/次实体标注、轻量线索线与暗指，保持静态伏笔语义', () => {
+  it('向后兼容解析 v3 一次性静态扩展字段：[主]/[次] 实体焦点标注与暗指，保持静态伏笔语义且不再解析线索线字段', () => {
     const parsed = parseRecallTagText_ACU(
-      '实体:林建国(老林)[主],白鸦[次],主:旧诊所,辅:红杉营地 | 概念:伤病救治 | 重要度:milestone | 伏笔:失窃药箱 | 线索线:诊所失窃案,北站暗线 | 暗指:内鬼猜忌,信任裂痕',
+      '实体:林建国(老林)[主],白鸦[次],主:旧诊所,辅:红杉营地 | 概念:伤病救治 | 重要度:milestone | 伏笔:失窃药箱 | 暗指:内鬼猜忌,信任裂痕',
     );
     expect(parsed.hasStructuredFormat).toBe(true);
     expect(parsed.entities).toEqual([
@@ -92,17 +92,16 @@ describe('hybrid-algo-recall: recall-tag-parser & model helpers', () => {
       { canonical: '旧诊所', aliases: [], role: 'focal' },
       { canonical: '红杉营地', aliases: [], role: 'secondary' },
     ]);
-    expect(parsed.arcThreads).toEqual(['诊所失窃案', '北站暗线']);
     expect(parsed.subtextCues).toEqual(['内鬼猜忌', '信任裂痕']);
     expect(parsed.openHooks).toEqual(['失窃药箱']);
+    expect((parsed as Record<string, unknown>).arcThreads).toBeUndefined();
 
     const altKeys = parseRecallTagText_ACU(
-      '实体:顾长明【主】 | 伏笔:密道钥匙 | 事件线:王室身世案 | 潜台词:忠心护主',
+      '实体:顾长明【主】 | 伏笔:密道钥匙 | 潜台词:忠心护主',
     );
     expect(altKeys.entities).toEqual([
       { canonical: '顾长明', aliases: [], role: 'focal' },
     ]);
-    expect(altKeys.arcThreads).toEqual(['王室身世案']);
     expect(altKeys.subtextCues).toEqual(['忠心护主']);
     expect(altKeys.openHooks).toEqual(['密道钥匙']);
   });

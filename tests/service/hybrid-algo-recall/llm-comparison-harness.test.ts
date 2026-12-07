@@ -987,7 +987,7 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
     }
   });
 
-  it('buildV3ReprocessedDataset_ACU 硬性校验：非标签列 100% 逐字不变、弱模型空标签保留、纯一次性静态标签（不含前因/已回收/未闭合）', () => {
+  it('buildV3ReprocessedDataset_ACU 硬性校验：非标签列 100% 逐字不变、弱模型空标签保留、纯一次性静态标签（不含前因/线索线/伏笔状态/已回收/未闭合）', () => {
     const pairs: Array<{ name: string; base: Record<string, any>; sheetKey: string }> = [
       { name: 'wasteland', base: buildWastelandDataset_ACU(), sheetKey: 'sheet_w_chronicle' },
       { name: 'fantasy', base: buildFantasyMysteryDataset_ACU(), sheetKey: 'sheet_f_chronicle' },
@@ -1024,7 +1024,7 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
 
       const pool = buildConfidencePool_ACU(reprocessed);
       let emptyCount = 0;
-      let arcRowCount = 0;
+      let focalRowCount = 0;
       let subtextRowCount = 0;
 
       for (let r = 1; r < baseRows.length; r += 1) {
@@ -1054,22 +1054,25 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
           continue;
         }
 
-        // 严格遵守用户移除决策：不含前因指针，也不含未闭合/已回收等可变伏笔状态
+        // 严格遵守精简移除决策：不含前因:、线索线:、伏笔状态:、已回收、未闭合，且不冗余强制输出 [次]
         expect(nextTag, `${name} row ${r} 不得包含前因:`).not.toContain('前因:');
+        expect(nextTag, `${name} row ${r} 不得包含线索线:`).not.toContain('线索线:');
         expect(nextTag, `${name} row ${r} 不得包含伏笔状态:`).not.toContain('伏笔状态:');
         expect(nextTag, `${name} row ${r} 不得包含已回收`).not.toContain('已回收');
         expect(nextTag, `${name} row ${r} 不得包含未闭合`).not.toContain('未闭合');
+        expect(nextTag, `${name} row ${r} 不得输出冗余 [次]`).not.toContain('[次]');
 
         const rowId = String(nRow[0] ?? '');
         const meta = pool.rowMetaByRowId.get(rowId);
         expect(meta).toBeDefined();
-        if ((meta?.arcThreads || []).length > 0) arcRowCount += 1;
+        if (Object.values(meta?.entityRoles || {}).includes('focal')) focalRowCount += 1;
         if ((meta?.subtextCues || []).length > 0) subtextRowCount += 1;
       }
 
       expect(emptyCount).toBeGreaterThanOrEqual(2);
-      expect(arcRowCount).toBeGreaterThan(20);
-      expect(subtextRowCount).toBeGreaterThan(30);
+      expect(focalRowCount).toBeGreaterThan(50);
+      expect(subtextRowCount).toBeGreaterThanOrEqual(10);
+      expect(subtextRowCount).toBeLessThan(Math.floor((baseRows.length - 1) * 0.65));
     }
   });
 });
