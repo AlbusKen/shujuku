@@ -360,4 +360,171 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     });
     expect(selectiveCueRecall.candidates.find((c) => c.rowId === 'd12')!.bm25Score).toBeGreaterThan(0);
   });
+
+  it('近期固定窗口默认跳过最新 1 条、保底倒数第 2/3 条，支持小池边界兜底，且非闲聊查询严格填满 resultCount', () => {
+    const rows: (string | null)[][] = [
+      ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
+    ];
+    for (let i = 1; i <= 25; i += 1) {
+      const special =
+        i === 3
+          ? { summary: '地下室发现密封铜匣与密信', text: '阿宁在旧库房地砖下撬出密封铜匣与火漆密信。', tag: '实体:阿宁,铜匣 | 概念:秘密真相 | 重要度:high | 伏笔:铜匣密码' }
+          : i === 25
+            ? { summary: '码头钟声敲响启航仪式', text: '蒸汽货轮在码头鸣笛启航，船长宣读航行公约。', tag: '实体:蒸汽货轮,船长 | 概念:生死转折 | 重要度:normal | 伏笔:无' }
+            : { summary: `日常巡查记录第${i}幕`, text: `营地第${i}天平静度过，值班人员例行交接。`, tag: `实体:值班员${i} | 概念:日常杂务${i} | 重要度:low | 伏笔:无` };
+      rows.push([
+        `r${i}`,
+        `第${i}天`,
+        i === 3 ? '旧库房' : i === 25 ? '码头' : '营地',
+        special.summary,
+        special.text,
+        `AM${String(i).padStart(4, '0')}`,
+        special.tag,
+      ]);
+    }
+    const tableData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chronicle: { uid: 'sheet_chronicle', name: '纪要表', content: rows },
+    };
+
+    // 1. 默认 recentFixedCount=2, recentSkipLatestCount=1：固定 r23、r24，跳过最新 r25，并填满 20 条
+    const resNormal = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '阿宁找到的密封铜匣和密信后来怎样了？',
+    });
+    expect(resNormal.belowThreshold).toBe(false);
+    expect(resNormal.recentFixedRowIds).toEqual(['r23', 'r24']);
+    expect(resNormal.selectedRowIds.length).toBe(20);
+    expect(resNormal.rankedRowIds.length).toBe(18);
+    expect(resNormal.selectedRowIds).toContain('r3');
+    expect(resNormal.candidates.find((c) => c.rowId === 'r24')!.selectionReason).toBe('recent_fixed');
+    expect(resNormal.candidates.find((c) => c.rowId === 'r25')!.selectionReason).not.toBe('recent_fixed');
+
+    // 2. 最新第 1 条 r25 不硬排除：本轮直接询问码头启航时凭高分入选 ranked
+    const resLatest = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '码头蒸汽货轮启航仪式上船长宣读了什么公约？',
+    });
+    expect(resLatest.recentFixedRowIds).toEqual(['r23', 'r24']);
+    expect(resLatest.rankedRowIds).toContain('r25');
+    expect(resLatest.selectedRowIds).toContain('r25');
+    expect(resLatest.selectedRowIds.length).toBe(20);
+
+    // 3. 纯闲聊严格守住闸门：rankedRowIds 仍为空，仅保留近期固定窗口
+    const resChitchat = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '嗯，今天天气真不错，先歇会儿吧。',
+    });
+    expect(resChitchat.recentFixedRowIds).toEqual(['r23', 'r24']);
+    expect(resChitchat.rankedRowIds).toEqual([]);
+    expect(resChitchat.selectedRowIds).toEqual(['r23', 'r24']);
+
+    // 4. 边界安全：recentSkipLatestCount 超过总行数或池受限时绝不越界崩溃
+    const resEdgeSkip = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '阿宁的密封铜匣',
+      config: { resultCount: 5, recentFixedCount: 2, recentSkipLatestCount: 99 },
+    });
+    expect(resEdgeSkip.recentFixedRowIds).toEqual([]);
+    expect(resEdgeSkip.selectedRowIds.length).toBe(5);
+    expect(resEdgeSkip.selectedRowIds).toContain('r3');
+
+    const smallPoolTable = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chronicle: { uid: 'sheet_chronicle', name: '纪要表', content: rows.slice(0, 4) }, // 3 rows
+    };
+    const resTight = runHybridAlgoRecall_ACU({
+      tableData: smallPoolTable,
+      currentInput: '阿宁的密封铜匣',
+      config: { resultCount: 2, recentFixedCount: 3, recentSkipLatestCount: 1 },
+    });
+    expect(resTight.recentFixedRowIds).toEqual(['r1', 'r2']);
+    expect(resTight.selectedRowIds.length).toBe(2);
+  });
+
+  it('纯数学优化验证：长查询 BM25F 不饱和且凸显高 IDF 精准词、1-hop Hub 节点抑制、df=1 细概念不稀释基础概念槽', () => {
+    const rows: (string | null)[][] = [
+      ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
+    ];
+    for (let i = 1; i <= 24; i += 1) {
+      const isPinpoint = i === 4;
+      const isEmotion = i === 7;
+      const isSpecificPair = i === 10 || i === 11;
+      const hubTag = i <= 16 ? '主角甲,' : ''; // dfRatio = 16/24 = 66.7% > 45%
+      const pairTag = isSpecificPair ? '专员乙,铁匣,' : '';
+      const singletons = Array.from({ length: 10 }, (_, k) => `细概念_${i}_${k}`).join(',');
+      const summary = isPinpoint
+        ? '破译暗码获取古琴线索'
+        : isEmotion
+          ? '两人拌嘴吃醋后坦白心意'
+          : isSpecificPair
+            ? '专员乙核验铁匣封印'
+            : `长途跋涉记录第${i}段`;
+      const text = isPinpoint
+        ? '主角甲在旧书店翻出暗码手抄本，查到古琴琴身刻有暗记。'
+        : isEmotion
+          ? '夜色下两人因误会吃醋拌嘴，随后相拥坦白心意化解隔阂。'
+          : isSpecificPair
+            ? '专员乙在仓库查验铁匣，发现双层夹板里的旧档案。'
+            : `队伍继续在山谷与营地之间推进，清点装备与补给，商议后续行动方案与路线安排，记录第${i}段常规行程细节。`;
+      const conceptTag = isEmotion
+        ? `关系情感,${singletons}`
+        : `探索线索,${singletons}`;
+      rows.push([
+        `m${i}`,
+        `第${i}天`,
+        '城郊',
+        summary,
+        text,
+        `AM${String(i).padStart(4, '0')}`,
+        `实体:${hubTag}${pairTag}角色${i} | 概念:${conceptTag} | 重要度:normal | 伏笔:无`,
+      ]);
+    }
+    const tableData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chronicle: { uid: 'sheet_chronicle', name: '纪要表', content: rows },
+    };
+    const pool = buildConfidencePool_ACU(tableData);
+
+    // 1. 1-hop Hub 抑制：高 DF 主角甲（66.7%）的扩散目标权重远低于低 DF 专员乙（8.3%）
+    const qHub = buildHybridAlgoQuery_ACU({ currentInput: '主角甲在哪里？', pool });
+    const qSpec = buildHybridAlgoQuery_ACU({ currentInput: '专员乙在哪里？', pool });
+    const maxHubGraphW = Math.max(0, ...qHub.graphTargetWeights.values());
+    const specTargetW = qSpec.graphTargetWeights.get('ent:铁匣') ?? 0;
+    expect(specTargetW).toBeGreaterThan(maxHubGraphW * 2);
+
+    // 2. 长查询 BM25F 不饱和：300+ 字长输入中无关长纪要不饱和到 0.8+，精准高 IDF 词（古琴/暗码）稳居首位
+    const longQuery =
+      '队伍继续在山谷与营地之间推进并清点装备与补给，商议后续行动方案与路线安排，整理各项行程细节与物资清单，顺便回顾沿途经过的营地状态与人员分工情况，同时主角甲想起了之前在旧书店查到的古琴与暗码手抄本，打算核对琴身暗记。' +
+      '大家沿着山道继续商议接下来的常规行动计划、补给分配、夜间值守与撤离路线安排，确保各方人员配合顺畅无误。';
+    const longRes = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: longQuery,
+      config: { resultCount: 5, recentFixedCount: 0 },
+    });
+    const pinpoint = longRes.candidates.find((c) => c.rowId === 'm4')!;
+    const bgDocs = longRes.candidates.filter((c) => c.rowId !== 'm4' && c.rowId !== 'm7');
+    const medianBgBm25 = bgDocs.map((c) => c.bm25Score).sort((a, b) => a - b)[Math.floor(bgDocs.length / 2)];
+    expect(medianBgBm25).toBeLessThan(0.5);
+    expect(pinpoint.bm25Score).toBeGreaterThan(medianBgBm25 + 0.15);
+    expect(longRes.rankedRowIds[0]).toBe('m4');
+
+    // 3. df=1 细概念不稀释基础概念槽：m7 挂了 10 个 df=1 动态细概念，但匹配「关系情感」仍具高 conceptScore
+    const emoRes = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '她是不是吃醋赌气了，两人之间到底是什么心意？',
+      config: { resultCount: 5, recentFixedCount: 0 },
+    });
+    const emoCand = emoRes.candidates.find((c) => c.rowId === 'm7')!;
+    expect(emoCand.conceptScore).toBeGreaterThan(0.45);
+    expect(emoRes.rankedRowIds[0]).toBe('m7');
+
+    // 4. 直接查询 df=1 动态细概念本身时仍可精准命中（不因剔除基础范数而丢召回）
+    const singletonRes = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '细概念_7_0',
+      config: { resultCount: 5, recentFixedCount: 0 },
+    });
+    expect(singletonRes.candidates.find((c) => c.rowId === 'm7')!.conceptScore).toBeGreaterThan(0.4);
+  });
 });

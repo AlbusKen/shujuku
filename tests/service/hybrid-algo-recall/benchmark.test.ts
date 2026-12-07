@@ -17,7 +17,10 @@ import {
   buildScaleTestDataset_ACU,
   buildWastelandDataset_ACU,
 } from '../../fixtures/hybrid-algo-recall/benchmark-datasets';
-import { HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU } from '../../../src/shared/models/hybrid-algo-mode-model';
+import {
+  HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+  HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+} from '../../../src/shared/models/hybrid-algo-mode-model';
 
 function buildLegacyBm25Candidates(tableData: Record<string, any>): SummaryHybridCandidate_ACU[] {
   const corpus = extractTableCorpus_ACU(tableData);
@@ -114,7 +117,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     const recallAt20 = hitsAt20 / positiveCases.length;
     const mrr = mrrSum / positiveCases.length;
 
-    // 2. 评测闲聊假阳性率（开启默认 recentFixedCount=3，检查噪声门控后的 rankedRowIds 必须为空）
+    // 2. 评测闲聊假阳性率（开启默认 recentFixedCount=2 且跳过最新 1 条，检查噪声门控后的 rankedRowIds 必须为空）
     let chitchatFalsePositives = 0;
     const fpDetails: string[] = [];
 
@@ -127,7 +130,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
         locationHint: tc.locationHint,
         config: {
           resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
-          recentFixedCount: 3,
+          recentFixedCount: HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
         },
       });
       if (result.rankedRowIds.length > 0) {
@@ -246,7 +249,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     expect(top5RoutineWithMmr).toBeLessThan(top5RoutineWithoutMmr);
   });
 
-  it('有效行数 <= resultCount（默认 20）时返回 belowThreshold=true 并全量保留；超出时保留近期固定窗口', () => {
+  it('有效行数 <= resultCount（默认 20）时返回 belowThreshold=true 并全量保留；超出时默认跳过倒数第 1 条、固定倒数第 2/3 条且填满 20 条', () => {
     const smallData = buildFantasyMysteryDataset_ACU();
     smallData.sheet_f_chronicle.content = smallData.sheet_f_chronicle.content.slice(0, 17); // 16 rows <= default 20
     const below = runHybridAlgoRecall_ACU({
@@ -257,15 +260,38 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     expect(below.selectedRowIds.length).toBe(16);
     expect(below.candidates.every((c) => c.selectionReason === 'below_threshold_all')).toBe(true);
 
-    const normal = runHybridAlgoRecall_ACU({
+    // 默认配置：recentFixedCount = 2、recentSkipLatestCount = 1 -> 固定倒数第 2、3 条（W118, W119），跳过最新 W120，且总输出严格填满 20 条
+    const normalDefault = runHybridAlgoRecall_ACU({
+      tableData: wastelandData,
+      currentInput: '老林的药箱怎么丢的？',
+    });
+    expect(normalDefault.belowThreshold).toBe(false);
+    expect(normalDefault.recentFixedRowIds).toEqual(['W118', 'W119']);
+    expect(normalDefault.selectedRowIds.length).toBe(20);
+    expect(normalDefault.rankedRowIds.length).toBe(18);
+    expect(normalDefault.selectedRowIds).toContain('W12');
+
+    // 最新第 1 条（W120）不硬排除：与本轮强相关时可凭高分进入 rankedRowIds
+    const latestRelevant = runHybridAlgoRecall_ACU({
+      tableData: wastelandData,
+      currentInput: '金秋晚霞下红杉营地首个无饥荒丰收祭怎么样了？',
+    });
+    expect(latestRelevant.belowThreshold).toBe(false);
+    expect(latestRelevant.recentFixedRowIds).toEqual(['W118', 'W119']);
+    expect(latestRelevant.rankedRowIds).toContain('W120');
+    expect(latestRelevant.selectedRowIds).toContain('W120');
+    expect(latestRelevant.selectedRowIds.length).toBe(20);
+
+    // 显式指定 recentFixedCount=3 时，默认跳过最新 1 条，保底倒数第 2~4 条（W117, W118, W119）
+    const customFixed = runHybridAlgoRecall_ACU({
       tableData: wastelandData,
       currentInput: '老林的药箱怎么丢的？',
       config: { resultCount: 20, recentFixedCount: 3 },
     });
-    expect(normal.belowThreshold).toBe(false);
-    expect(normal.recentFixedRowIds).toEqual(['W118', 'W119', 'W120']);
-    expect(normal.selectedRowIds.length).toBeLessThanOrEqual(20);
-    expect(normal.selectedRowIds).toContain('W12');
+    expect(customFixed.belowThreshold).toBe(false);
+    expect(customFixed.recentFixedRowIds).toEqual(['W117', 'W118', 'W119']);
+    expect(customFixed.selectedRowIds.length).toBe(20);
+    expect(customFixed.selectedRowIds).toContain('W12');
   });
 
   it('性能压测：150 行纪要单次召回耗时 < 5ms（稳态与平均耗时均达标）', () => {

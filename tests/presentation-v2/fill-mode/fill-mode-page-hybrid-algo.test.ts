@@ -125,7 +125,7 @@ async function mountFillModePage(opts: MountFillModePageOptions = {}) {
     vector: { resultCount: 30, minScore: 0.35, candidateLimit: 200 },
     hybridAlgo: {
       resultCount: 20,
-      recentFixedCount: 3,
+      recentFixedCount: 2,
       minRelevance: 0.18,
       mmrPenalty: 0.78,
       recencyHalfLifeRows: 25,
@@ -244,7 +244,8 @@ describe('FillModePage · 混合算法召回（实验）', () => {
       .toEqual({ value: '20', min: '1', max: '200', step: '1' });
     expect(page!.textContent || '').toContain('默认 20 条');
     expect({ value: recentFixedInput.value, min: recentFixedInput.min, max: recentFixedInput.max, step: recentFixedInput.step })
-      .toEqual({ value: '3', min: '0', max: '50', step: '1' });
+      .toEqual({ value: '2', min: '0', max: '50', step: '1' });
+    expect(page!.textContent || '').toContain('倒数第 2、3 条');
     expect({ value: minRelevanceInput.value, min: minRelevanceInput.min, max: minRelevanceInput.max, step: minRelevanceInput.step })
       .toEqual({ value: '0.18', min: '0', max: '1', step: '0.02' });
     expect({ value: mmrPenaltyInput.value, min: mmrPenaltyInput.min, max: mmrPenaltyInput.max, step: mmrPenaltyInput.step })

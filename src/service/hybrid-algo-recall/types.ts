@@ -221,6 +221,8 @@ export interface HybridAlgoRecallWeights_ACU {
 export interface HybridAlgoRecallConfig_ACU {
   resultCount: number;
   recentFixedCount: number;
+  /** 近期固定窗口跳过的最新纪要条数（默认 1，即跳过倒数第 1 条，固定倒数第 2~N+1 条；被跳过条仍参与正常打分竞争） */
+  recentSkipLatestCount?: number;
   minRelevance: number;
   minFinalScore?: number;
   mmrPenalty: number;

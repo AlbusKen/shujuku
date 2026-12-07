@@ -3,6 +3,7 @@ import {
   HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
   HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
   HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+  HYBRID_ALGO_RECENT_SKIP_LATEST_DEFAULT_ACU,
   HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
 } from '../../shared/models/hybrid-algo-mode-model';
 import {
@@ -20,6 +21,7 @@ import {
 import type {
   ChronicleRecallMeta_ACU,
   ChronicleSalienceLevel_ACU,
+  ConfidencePoolConcept_ACU,
   ConfidencePoolSnapshot_ACU,
   ExtractedChronicleRow_ACU,
   HybridAlgoQuery_ACU,
@@ -78,7 +80,11 @@ const STAGE2_MAX_ARC_ENTITIES_ACU = 16;
 const STAGE2_MAX_ARC_CONCEPTS_ACU = 8;
 const STAGE2_MAX_ARC_TERMS_ACU = 18;
 const STAGE2_ROW_TOP_TERMS_ACU = 14;
-const STAGE2_TEMPORAL_WINDOW_ACU = 5;
+const STAGE2_TEMPORAL_WINDOW_ACU = 3;
+const STAGE2_MAX_ARC_ENTITY_DF_RATIO_ACU = 0.36;
+const STAGE2_MAX_ARC_CONCEPT_DF_RATIO_ACU = 0.45;
+const PPR_MAX_ENTITY_DF_RATIO_ACU = 0.38;
+const PPR_MAX_CONCEPT_DF_RATIO_ACU = 0.45;
 const RARE_MORPHEME_MAX_DF_RATIO_ACU = 0.14;
 const PPR_DAMPING_ACU = 0.72;
 const PPR_STEPS_ACU = 2;
@@ -117,7 +123,8 @@ interface PrecomputedRowIndex_ACU {
   subtextConceptSet: Set<string>;
   nonHubEntities: string[];
   nonHubConcepts: string[];
-  conceptVectorNorm: number;
+  /** 核心概念向量（基础概念槽 + 复现 df>=2 动态概念）的平方 L2 范数；一次性 df<=1 细概念不拉爆分母 */
+  coreConceptNormSq: number;
   tagsFieldTf: Map<string, number>;
   tagsFieldLen: number;
   summaryFieldTf: Map<string, number>;
@@ -144,6 +151,7 @@ interface PrecomputedCorpusIndex_ACU {
   avgChronicleLen: number;
   avgV3CuesLen: number;
   bm25Idf: Map<string, number>;
+  bm25Df: Map<string, number>;
   rareCharIdf: Map<string, number>;
   rows: PrecomputedRowIndex_ACU[];
   docByRowId: Map<string, PrecomputedRowIndex_ACU>;
@@ -155,6 +163,16 @@ const scorerCorpusLruCache_ACU = new Map<string, PrecomputedCorpusIndex_ACU>();
 /** 清空打分器语料倒排指纹缓存（供测试使用）。 */
 export function clearScorerCorpusCache_ACU(): void {
   scorerCorpusLruCache_ACU.clear();
+}
+
+function computeEffectiveConceptScale_ACU(
+  conceptObj: ConfidencePoolConcept_ACU | undefined,
+): number {
+  const conf = conceptObj?.confidence ?? 0.65;
+  const idf = conceptObj?.idf ?? 1.0;
+  // 温和封顶 + 亚线性 IDF：避免极高 DF 泛化槽被抬高，也避免高 IDF 复现细概念平方范数碾压跨题材基础概念槽
+  const scaledIdf = Math.min(2.2, Math.pow(Math.max(0.1, idf), 0.88));
+  return conf * scaledIdf;
 }
 
 function buildTokenFreqMap_ACU(tokens: string[]): Map<string, number> {
@@ -279,18 +297,23 @@ function getOrBuildCorpusIndex_ACU(
       }
     }
 
-    // 概念向量及预计算 L2 范数
+    // 概念向量及预计算核心平方 L2 范数：
+    // 仅基础概念槽（isBaseSlot）与跨行复现概念（df >= 2）计入 coreConceptNormSq；
+    // 一次性 df <= 1 细概念保留在 conceptStrengths 中，仅在查询显式命中时同步计入分子与有效分母，防止长局细概念稀释基础概念槽。
     const explicitConSet = new Set(meta.explicitConcepts);
     const bodyConceptWeight = meta.hasRecallTag ? 0.85 : 1.0;
     const conceptStrengths = new Map<string, number>();
-    let normSq = 0;
+    let coreNormSq = 0;
     for (let j = 0; j < meta.concepts.length; j += 1) {
       const conceptId = meta.concepts[j];
       const strength = explicitConSet.has(conceptId) ? 1.0 : bodyConceptWeight;
       conceptStrengths.set(conceptId, strength);
       const conceptObj = pool.conceptsById.get(conceptId);
-      const weight = strength * (conceptObj?.confidence ?? 0.65) * (conceptObj?.idf ?? 1.0);
-      normSq += weight * weight;
+      const isCoreConcept = !conceptObj || conceptObj.isBaseSlot || conceptObj.df >= 2;
+      if (isCoreConcept) {
+        const weight = strength * computeEffectiveConceptScale_ACU(conceptObj);
+        coreNormSq += weight * weight;
+      }
     }
 
     // 5 个 BM25F 字段分词：tags/hooks (3.0) > summary (2.2) > keyDialogue (1.6) > chronicleText (1.0) > v3Cues (0.85)
@@ -386,7 +409,7 @@ function getOrBuildCorpusIndex_ACU(
       subtextConceptSet: new Set<string>(meta.subtextConceptIds || []),
       nonHubEntities: [],
       nonHubConcepts: [],
-      conceptVectorNorm: Math.sqrt(normSq),
+      coreConceptNormSq: coreNormSq,
       tagsFieldTf,
       tagsFieldLen: tagsTokens.length,
       summaryFieldTf,
@@ -406,9 +429,11 @@ function getOrBuildCorpusIndex_ACU(
 
   // v3：语料自学习统计短语加权（轻量正向 PMI 短语增强，全部在缓存构建阶段完成，热查询零额外开销）
   const bm25Idf = new Map<string, number>();
+  const bm25Df = new Map<string, number>();
   const n = Math.max(1, docCount);
   const maxPmiPhraseDf = Math.max(2, Math.floor(docCount * 0.4));
   for (const [term, df] of termDf) {
+    bm25Df.set(term, df);
     let idf = Math.log(1 + (n - df + 0.5) / (df + 0.5));
     if (docCount >= 8 && df >= 2 && df <= maxPmiPhraseDf && !term.startsWith('ent:')) {
       const len = term.length;
@@ -442,6 +467,7 @@ function getOrBuildCorpusIndex_ACU(
   }
   for (const [term, cueDf] of v3CueOnlyTermDf) {
     if (bm25Idf.has(term)) continue;
+    bm25Df.set(term, cueDf);
     bm25Idf.set(term, Math.log(1 + (n - cueDf + 0.5) / (cueDf + 0.5)));
   }
 
@@ -471,8 +497,8 @@ function getOrBuildCorpusIndex_ACU(
   }
 
   // 预计算每行的非泛化实体/概念列表与高 IDF 概览/伏笔词（供 Stage 2 叙事弧线 PRF O(1) 复用）
-  const maxArcEntityDf = Math.max(2, Math.floor(docCount * 0.55));
-  const maxArcConceptDf = Math.max(2, Math.floor(docCount * 0.65));
+  const maxArcEntityDf = Math.max(2, Math.floor(docCount * STAGE2_MAX_ARC_ENTITY_DF_RATIO_ACU));
+  const maxArcConceptDf = Math.max(2, Math.floor(docCount * STAGE2_MAX_ARC_CONCEPT_DF_RATIO_ACU));
   for (let i = 0; i < indexedRows.length; i += 1) {
     const doc = indexedRows[i];
     for (const entId of doc.entityStrengths.keys()) {
@@ -524,8 +550,8 @@ function getOrBuildCorpusIndex_ACU(
   // v3：预计算轻量稀疏异构图（O(N × d)）：纪要行 ↔ 非泛化实体 / 概念
   const entityIdToNodeIdx = new Map<string, number>();
   const conceptIdToNodeIdx = new Map<string, number>();
-  const maxPprEntityDf = Math.max(2, Math.floor(docCount * 0.5));
-  const maxPprConceptDf = Math.max(2, Math.floor(docCount * 0.55));
+  const maxPprEntityDf = Math.max(2, Math.floor(docCount * PPR_MAX_ENTITY_DF_RATIO_ACU));
+  const maxPprConceptDf = Math.max(2, Math.floor(docCount * PPR_MAX_CONCEPT_DF_RATIO_ACU));
 
   for (const [entId, ent] of pool.entitiesById) {
     if (ent.df >= 2 && ent.df <= maxPprEntityDf) {
@@ -604,6 +630,7 @@ function getOrBuildCorpusIndex_ACU(
     avgChronicleLen: docCount > 0 ? Math.max(1, totalChronicleLen / docCount) : 1,
     avgV3CuesLen: docCount > 0 ? Math.max(1, totalV3CuesLen / docCount) : 1,
     bm25Idf,
+    bm25Df,
     rareCharIdf,
     rows: indexedRows,
     docByRowId,
@@ -632,6 +659,11 @@ function normalizeRecallConfig_ACU(
     0,
     Math.floor(Number(partial?.recentFixedCount ?? HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU)),
   );
+  const rawSkipLatest = partial?.recentSkipLatestCount;
+  const recentSkipLatestCount =
+    rawSkipLatest === undefined || !Number.isFinite(Number(rawSkipLatest))
+      ? HYBRID_ALGO_RECENT_SKIP_LATEST_DEFAULT_ACU
+      : Math.max(0, Math.floor(Number(rawSkipLatest)));
   const minRelevance = Math.min(
     1,
     Math.max(0, Number(partial?.minRelevance ?? HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU)),
@@ -653,6 +685,7 @@ function normalizeRecallConfig_ACU(
   return {
     resultCount,
     recentFixedCount,
+    recentSkipLatestCount,
     minRelevance,
     minFinalScore,
     mmrPenalty,
@@ -699,8 +732,9 @@ function computePriorScore_ACU(
   if (suppressRecency) {
     return clamp01_ACU(0.02 * recency + 0.98 * salience);
   }
-  // 长期记忆召回以内容相关性与事件显著度为主，近度仅作温和并列决胜（近期记忆已由 recentFixedCount 独立保底）
-  return clamp01_ACU(0.22 * recency + 0.78 * salience);
+  // 长期记忆召回以内容相关性与事件显著度为主，近期连贯已由对话上下文与近期保底窗口承担，
+  // 温和下调先验近度权重（0.12），保护早期高相关原点不被近期无关行靠时间分挤出。
+  return clamp01_ACU(0.12 * recency + 0.88 * salience);
 }
 
 /**
@@ -839,16 +873,26 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   }
 
   let queryConceptNormSq = 0;
-  const queryConceptItems: Array<{ conceptId: string; wq: number; qVal: number; dScale: number }> = [];
+  const queryConceptItems: Array<{
+    conceptId: string;
+    wq: number;
+    qVal: number;
+    dScale: number;
+    isSingleton: boolean;
+  }> = [];
   for (const [conceptId, wq] of query.conceptWeights) {
     const con = pool.conceptsById.get(conceptId);
-    const dScale = (con?.confidence ?? 0.65) * (con?.idf ?? 1.0);
+    const dScale = computeEffectiveConceptScale_ACU(con);
     const qVal = wq * dScale;
+    const isSingleton = Boolean(con && !con.isBaseSlot && con.df <= 1);
     queryConceptNormSq += qVal * qVal;
-    queryConceptItems.push({ conceptId, wq, qVal, dScale });
+    queryConceptItems.push({ conceptId, wq, qVal, dScale, isSingleton });
   }
   const queryConceptNorm = Math.sqrt(queryConceptNormSq);
 
+  const corpusDocCount = Math.max(1, corpusIndex.docCount);
+  let graphQueryMass = 0;
+  let expectedBgGraph = 0;
   const queryGraphItems: Array<{
     targetId: string;
     wg: number;
@@ -856,19 +900,33 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     edges: Array<{ sourceId: string; targetId: string; weight: number }> | undefined;
   }> = [];
   for (const [targetId, wg] of query.graphTargetWeights) {
-    const targetIdf =
-      pool.entitiesById.get(targetId)?.idf ?? pool.conceptsById.get(targetId)?.idf ?? 1.0;
+    const entTarget = pool.entitiesById.get(targetId);
+    const conTarget = entTarget ? undefined : pool.conceptsById.get(targetId);
+    const targetIdf = entTarget?.idf ?? conTarget?.idf ?? 1.0;
+    const targetDf = entTarget?.df ?? conTarget?.df ?? 1;
     const idfFactor = Math.min(1.5, Math.max(0.55, targetIdf / 2.2));
+    const weightedFactor = wg * idfFactor;
+    graphQueryMass += weightedFactor;
+    expectedBgGraph += weightedFactor * (targetDf / corpusDocCount);
     const rawEdges = query.graphEdgesByTarget.get(targetId);
     queryGraphItems.push({
       targetId,
       wg,
-      weightedFactor: wg * idfFactor,
+      weightedFactor,
       edges: rawEdges
         ? rawEdges.map((e) => ({ sourceId: e.sourceId, targetId: e.targetId, weight: e.weight }))
         : undefined,
     });
   }
+  // 自适应 graphSaturationTau：短查询保持原灵敏度（~0.65），多实体/多概念长查询随扩散总质量与背景期望平滑上调，
+  // 防止无关行因 1-hop 边堆叠出现 g=0.8+ 而误触发多路共振。
+  const effectiveGraphTau =
+    queryGraphItems.length <= 0
+      ? cfg.graphSaturationTau
+      : Math.max(
+          cfg.graphSaturationTau,
+          cfg.graphSaturationTau * (0.62 + 0.22 * Math.sqrt(graphQueryMass)) + 1.6 * expectedBgGraph,
+        );
 
   const active = query.activeChannels;
   // v3：0ms 查询意图自适应通道权重（按需调节各通道相对比重，保持归一化 [0, 1] 与闲聊闸门零退化）
@@ -921,23 +979,61 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   }
   const skipEntityTokensInBm25 = active.entity && hasNonEntityBm25Terms;
 
-  // 查询长度自适应 BM25F 饱和度 + 语料内有效词预过滤（零语义改变，大幅加速热查询）
+  // 查询长度与背景噪音双自适应 BM25F 饱和度 + 低 DF 高 IDF 主输入精准词加权（零题材硬编码）
   let bm25QueryMass = 0;
-  const activeBm25QueryTerms: Array<{ term: string; wqIdf: number }> = [];
   if (active.bm25) {
     for (const [term, wq] of query.bm25TermWeights) {
       if (skipEntityTokensInBm25 && term.startsWith('ent:')) continue;
       bm25QueryMass += wq * wq;
+    }
+  }
+  const isLongBm25Query = bm25QueryMass > 15;
+  const maxCorpusIdf = Math.log(1 + (corpusDocCount - 0.5) / 1.5);
+  let activeIdfMass = 0;
+  let expectedBgBm25 = 0;
+  const activeBm25QueryTerms: Array<{ term: string; wqIdf: number }> = [];
+  if (active.bm25) {
+    for (const [term, wq] of query.bm25TermWeights) {
+      if (skipEntityTokensInBm25 && term.startsWith('ent:')) continue;
       const idf = corpusIndex.bm25Idf.get(term);
       if (idf !== undefined && idf > 0) {
-        activeBm25QueryTerms.push({ term, wqIdf: wq * idf });
+        const df = corpusIndex.bm25Df.get(term) ?? 1;
+        const dfRatio = df / corpusDocCount;
+        let specificityFactor = 1.0;
+        if (
+          corpusIndex.docCount >= 8 &&
+          query.recentScale >= 1.0 &&
+          wq >= 0.8 &&
+          maxCorpusIdf > 0
+        ) {
+          const rarity = clamp01_ACU(idf / maxCorpusIdf);
+          if (rarity > 0.55) {
+            // 低 DF 高 IDF 主输入词超线性增益（最高 1.85×），凸显精准原点词而不淹没于泛化词流
+            specificityFactor = 1 + 0.85 * Math.pow((rarity - 0.55) / 0.45, 1.35);
+          }
+          if (isLongBm25Query && dfRatio > 0.35) {
+            // 长查询中泛化高频 2-gram 温和降权，抑制无关长纪要靠背景共现拉满 BM25
+            specificityFactor *= Math.max(0.35, 1 - (dfRatio - 0.35) * 1.4);
+          }
+        }
+        const wqIdf = wq * idf * specificityFactor;
+        activeIdfMass += wqIdf;
+        expectedBgBm25 += wqIdf * dfRatio * 1.55;
+        activeBm25QueryTerms.push({ term, wqIdf });
       }
     }
   }
+  const shortBm25Tau =
+    cfg.bm25SaturationTau * Math.min(1.35, Math.max(0.45, 0.42 + 0.09 * bm25QueryMass));
+  // 解除长查询 1.35× 硬上限：以理论随机背景命中期望为主导平滑伸缩，使无关背景文档落在 0.20 附近而精准高 IDF 命中保留 0.60~0.80 区分度
+  const longBm25Tau =
+    cfg.bm25SaturationTau * 0.5 +
+    2.15 * expectedBgBm25 +
+    0.035 * Math.pow(Math.max(0, activeIdfMass - 25), 0.78);
   const effectiveBm25Tau =
     query.isLowInformationChitchat || bm25QueryMass <= 0
       ? cfg.bm25SaturationTau
-      : cfg.bm25SaturationTau * Math.min(1.35, Math.max(0.45, 0.42 + 0.09 * bm25QueryMass));
+      : Math.max(shortBm25Tau, longBm25Tau);
 
   // 仅从本轮主输入非实体片段提取语料级高 IDF 稀有汉字语素（保持与 S_ent 严格正交、低信息闲聊禁用）
   const activeRareQueryChars: Array<{ ch: string; idf: number }> = [];
@@ -1048,12 +1144,17 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     }
 
     // -----------------------------------------------------------------------
-    // 信号 3：动态概念槽相似度分 S_concept ∈ [0, 1]（幅值衰减余弦 + 暗指概念只加分不稀释范数）
+    // 信号 3：动态概念槽相似度分 S_concept ∈ [0, 1]（核心概念范数 + 命中一次性细概念动态计入 + 暗指概念不稀释）
     // -----------------------------------------------------------------------
     let conceptScore = 0;
     const matchedConceptIds: string[] = [];
-    if (active.concept && queryConceptNorm > 0 && (doc.conceptVectorNorm > 0 || doc.subtextConceptSet.size > 0)) {
+    if (
+      active.concept &&
+      queryConceptNorm > 0 &&
+      (doc.conceptStrengths.size > 0 || doc.subtextConceptSet.size > 0)
+    ) {
       let dot = 0;
+      let matchedSingletonNormSq = 0;
       let subtextDot = 0;
       let subtextNormSq = 0;
       let maxMatchedWq = 0;
@@ -1063,7 +1164,11 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         if (md !== undefined) {
           matchedConceptIds.push(item.conceptId);
           if (item.wq > maxMatchedWq) maxMatchedWq = item.wq;
-          dot += item.qVal * (md * item.dScale);
+          const dVal = md * item.dScale;
+          dot += item.qVal * dVal;
+          if (item.isSingleton) {
+            matchedSingletonNormSq += dVal * dVal;
+          }
         } else if (doc.subtextConceptSet.has(item.conceptId)) {
           matchedConceptIds.push(item.conceptId);
           if (item.wq > maxMatchedWq) maxMatchedWq = item.wq;
@@ -1073,9 +1178,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         }
       }
       if (dot > 0 || subtextDot > 0) {
+        const effectiveDocNormSq = doc.coreConceptNormSq + matchedSingletonNormSq;
         const cosine =
-          doc.conceptVectorNorm > 0
-            ? (dot + subtextDot) / (queryConceptNorm * doc.conceptVectorNorm)
+          effectiveDocNormSq > 0
+            ? (dot + subtextDot) / (queryConceptNorm * Math.sqrt(effectiveDocNormSq))
             : (subtextDot / (queryConceptNorm * Math.max(1e-6, Math.sqrt(subtextNormSq)))) * 0.65;
         const attenuation = Math.min(1, maxMatchedWq);
         conceptScore = clamp01_ACU(cosine * attenuation);
@@ -1106,7 +1212,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
       if (rawGraph > 0) {
         const attenuation = Math.min(1, maxMatchedWg * 1.6);
         graphScore = clamp01_ACU(
-          attenuation * (rawGraph / (rawGraph + cfg.graphSaturationTau)),
+          attenuation * (rawGraph / (rawGraph + effectiveGraphTau)),
         );
       }
     }
@@ -1258,13 +1364,19 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     };
   }
 
-  // 2. 保留末尾 min(recentFixedCount, resultCount) 条近期固定窗口
+  // 2. 跳过最新 recentSkipLatestCount 条（默认 1 条：已有完整对话上下文，不硬排除，仍进入打分池竞争），
+  //    保底保留其前方 min(recentFixedCount, resultCount) 条近期固定窗口（默认倒数第 2、3 条）
   const recentWindowSize = Math.min(cfg.recentFixedCount, cfg.resultCount);
+  const recentSkip = Math.max(0, cfg.recentSkipLatestCount);
   const byRowOrderDesc = [...scoredCandidates].sort((a, b) => b.rowOrder - a.rowOrder);
   const recentFixedSet = new Set<string>();
   const recentFixedList: HybridAlgoRecallCandidateScore_ACU[] = [];
 
-  for (let i = 0; i < recentWindowSize && i < byRowOrderDesc.length; i += 1) {
+  for (
+    let i = recentSkip;
+    i < byRowOrderDesc.length && recentFixedList.length < recentWindowSize;
+    i += 1
+  ) {
     const candidate = byRowOrderDesc[i];
     candidate.selected = true;
     candidate.selectionReason = 'recent_fixed';
@@ -1294,6 +1406,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
 
   const primaryEligible: HybridAlgoRecallCandidateScore_ACU[] = [...stage1Eligible];
   const softBackfillPool: HybridAlgoRecallCandidateScore_ACU[] = [];
+  const tailBackfillPool: HybridAlgoRecallCandidateScore_ACU[] = [];
 
   // 严守闲聊闸门：低信息闲聊或 Stage 1 无任何候选通过严格门控时，绝不触发 Stage 2 或柔和补位
   if (!query.isLowInformationChitchat && stage1Eligible.length > 0 && remainingSlots > 0) {
@@ -1369,7 +1482,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         if (edge.targetKind !== 'entity') continue;
         if (arcEntRaw.has(edge.targetId)) continue;
         const targetEnt = pool.entitiesById.get(edge.targetId);
-        if (!targetEnt || targetEnt.df > Math.max(2, Math.floor(corpusIndex.docCount * 0.55))) {
+        if (
+          !targetEnt ||
+          targetEnt.df > Math.max(2, Math.floor(corpusIndex.docCount * STAGE2_MAX_ARC_ENTITY_DF_RATIO_ACU))
+        ) {
           continue;
         }
         const propagatedW = srcWeight * edge.weight * 0.35;
@@ -1481,17 +1597,16 @@ export function scoreAndSelectChronicleRows_ACU(params: {
           arcTempRaw += seedInfo.weight * 1.0;
         } else if (dist <= STAGE2_TEMPORAL_WINDOW_ACU) {
           if (hasTemporalCohesion(doc, seedInfo.doc)) {
-            const proximity =
-              dist === 1 ? 0.8 : dist === 2 ? 0.6 : dist === 3 ? 0.44 : dist === 4 ? 0.3 : 0.2;
+            const proximity = dist === 1 ? 0.65 : dist === 2 ? 0.34 : 0.14;
             arcTempRaw += seedInfo.weight * proximity;
           }
         }
       }
-      const arcTempScore = arcTempRaw > 0 ? clamp01_ACU(arcTempRaw * 1.15) : 0;
+      const arcTempScore = arcTempRaw > 0 ? clamp01_ACU(arcTempRaw) : 0;
 
       const arcScore = isAbstractZeroEntity
-        ? clamp01_ACU(0.32 * arcEntScore + 0.24 * arcConScore + 0.24 * arcLexScore + 0.2 * arcTempScore)
-        : clamp01_ACU(0.46 * arcEntScore + 0.14 * arcConScore + 0.16 * arcLexScore + 0.24 * arcTempScore);
+        ? clamp01_ACU(0.34 * arcEntScore + 0.26 * arcConScore + 0.25 * arcLexScore + 0.15 * arcTempScore)
+        : clamp01_ACU(0.48 * arcEntScore + 0.16 * arcConScore + 0.18 * arcLexScore + 0.18 * arcTempScore);
 
       // 异构图 PPR 分（实体-概念子社区温和聚合）
       const rawPpr = pprMass[dIdx] || 0;
@@ -1598,6 +1713,9 @@ export function scoreAndSelectChronicleRows_ACU(params: {
             candidate.rawFinalScore >= cfg.minFinalScore
           ) {
             softBackfillPool.push(candidate);
+          } else if (candidate.rawFinalScore >= cfg.minFinalScore) {
+            // 非闲聊且已存在有效 Stage 1 命中的正常查询：兜底尾池，确保输出填满 resultCount（默认 20 条）不欠条截断
+            tailBackfillPool.push(candidate);
           }
         }
       }
@@ -1652,6 +1770,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
           (curr.finalScore === best.finalScore && curr.coreRelevance > best.coreRelevance) ||
           (curr.finalScore === best.finalScore &&
             curr.coreRelevance === best.coreRelevance &&
+            curr.priorScore > best.priorScore) ||
+          (curr.finalScore === best.finalScore &&
+            curr.coreRelevance === best.coreRelevance &&
+            curr.priorScore === best.priorScore &&
             curr.rowOrder > best.rowOrder)
         ) {
           bestIdx = i;
@@ -1675,6 +1797,9 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   runMmrSelectionPass(primaryEligible);
   if (rankedSelected.length < remainingSlots && softBackfillPool.length > 0) {
     runMmrSelectionPass(softBackfillPool);
+  }
+  if (rankedSelected.length < remainingSlots && tailBackfillPool.length > 0) {
+    runMmrSelectionPass(tailBackfillPool);
   }
 
   // 汇总最终结果
