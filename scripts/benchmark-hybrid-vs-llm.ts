@@ -29,6 +29,11 @@ import {
   type ComparisonQueryCase_ACU,
   type ComparisonQuerySuite_ACU,
 } from '../tests/fixtures/hybrid-algo-recall/stress-queries';
+import {
+  buildSimulatedWorldbookLore_ACU,
+  type WorldbookDatasetKind_ACU,
+  type WorldbookLoreBuildResult_ACU,
+} from '../tests/fixtures/hybrid-algo-recall/worldbook-lore-fixture';
 
 // ============================================================================
 // 类型定义
@@ -131,6 +136,38 @@ export interface ComparisonPerQueryResult_ACU {
   };
   diffTag: string;
   hasDifference: boolean;
+  worldbookStats?: Omit<WorldbookLoreBuildResult_ACU, 'text' | 'dataset'>;
+}
+
+export interface LlmReferenceAgreementMetrics_ACU {
+  engine: 'hybrid_algo' | 'legacy_sparse';
+  evaluatedQueryCount: number;
+  llmNonEmptyCount: number;
+  llmEmptyCount: number;
+  avgLlmCodeCount: number;
+  avgOverlapCount: number;
+  llmSetRecallAtK: number | null;
+  llmTop5CoverageAt20: number | null;
+  llmTop10CoverageAt20: number | null;
+  llmTop1HitAt20: number | null;
+  llmTop1HitAt5: number | null;
+  jaccardAtK: number | null;
+  emptyAgreementCount: number;
+  emptyAgreementRate: number | null;
+}
+
+export interface WorldbookLoreBenchmarkSummary_ACU {
+  enabled: boolean;
+  targetTokens: number;
+  avgEntryCount: number;
+  avgConstantEntries: number;
+  avgDynamicEntries: number;
+  avgMatchedKeywordEntries: number;
+  avgCharCount: number;
+  avgEstimatedTokens: number;
+  avgDynamicDiffRate: number;
+  avgMeasuredPromptTokens: number;
+  maxMeasuredPromptTokens: number;
 }
 
 export interface EngineGroupMetrics_ACU {
@@ -169,6 +206,10 @@ export interface ComparisonGroupSummary_ACU {
     legacy_sparse: EngineGroupMetrics_ACU;
     llm_recall?: EngineGroupMetrics_ACU;
   };
+  llmReference?: {
+    hybrid_algo: LlmReferenceAgreementMetrics_ACU;
+    legacy_sparse: LlmReferenceAgreementMetrics_ACU;
+  };
 }
 
 export interface StressCategorySummary_ACU {
@@ -204,6 +245,8 @@ export interface ComparisonBenchmarkOptions_ACU {
   contextLimit?: number;
   llmMaxTokens?: number;
   llmTemperature?: number;
+  worldbookLoreTokens?: number;
+  checkpointPath?: string;
   onQueryComplete?: (
     completed: number,
     total: number,
@@ -220,6 +263,7 @@ export interface ComparisonBenchmarkReport_ACU {
   llmMaxTokens?: number;
   llmTemperature?: number;
   maxPromptTokens: number;
+  worldbookLore?: WorldbookLoreBenchmarkSummary_ACU;
   groups: {
     standard: ComparisonGroupSummary_ACU;
     stress: ComparisonGroupSummary_ACU;
@@ -242,6 +286,8 @@ export interface OpenAiBenchmarkEnvConfig_ACU {
   concurrency: number;
   limit?: number;
   reportOutPath?: string;
+  worldbookLoreTokens?: number;
+  checkpointPath?: string;
   maxRetries?: number;
   retryBaseDelayMs?: number;
 }
@@ -704,12 +750,28 @@ export const TAVERN_RP_FALLBACK_PASSAGES_ACU: Record<'wasteland' | 'fantasy', re
     '午后的阳光穿过塑料布搭成的顶棚，在夯土屋地上投下一层淡白的光晕。角落里的旧风扇早已停转，只有屋外一阵紧似一阵的旱风吹得帆布帘子啪啪作响。木凳边摆着一只擦得发亮的铁皮壶，壶盖微微颤动，散出几缕白蒙蒙的热气。四周难得安静下来，连平日里最爱在院墙边打转的野雀都躲进了阴凉处歇脚。对面那人靠在斑驳的椅背上稍作喘息，随手掸去肩头沾上的灰尘，抬眼看向你，似乎正等着听你接下来的话。',
     '夜色降临得比往常更早，厚重的云层遮住了大半边星空，只漏出几缕惨淡的月色洒在碎石空地上。屋内的炉火已经拨成暗红的炭块，噼啪轻响间驱散了荒野深夜渗进门缝的寒意。长条桌面上摊着几张卷边的旧纸，边角压着半块磨圆的鹅卵石，以免被穿堂风掀翻。屋里没有人催促，只有炭火安静燃烧的微弱声响填满空隙。坐在灯影边缘的人轻轻呼出一口气，将双手拢在暖意附近，侧过头认真望向你，静候你的回应。',
     '清晨的薄雾贴着荒草地缓缓散开，露水打湿了院门外歪斜的路标，在初升的日光里泛出微弱亮意。棚屋里的空气还带着昨夜残留的微凉，几缕淡烟从灶台烟囱笔直升向灰蓝色的天际。简陋的木架上整整齐齐叠着洗褪色的旧外套，风从半掩的木窗吹进来，拂得窗帘轻轻摆动。趁着白日里的喧嚣尚未涌起，屋里这片刻清静显得格外难得。你面前的人顺手理了理袖口，放缓呼吸在长凳上坐稳，目光温和地落回你身上。',
+    '日头偏西时分，斜照的余晖从狭窄的透气窗格透进屋角，把空中缓慢浮沉的细尘照得清晰可见。墙边靠着几根磨得发亮的木扁担，斑驳的水泥地上放着一只补过锡底的铝盆。屋外偶有风沙拂过晒衣绳，带起轻微的吱呀声，很快又重归寂寥。桌上的白开水已经凉透，水面映着天花板剥落的灰影。坐在对面那人轻轻敲了两下粗糙桌面，收起方才走神的神色，平静地望过来等你接话。',
+    '正午的酷热让整片院落都陷入昏沉，连檐下挂着的风干草束也一动不动地垂着。半地穴小屋里倒还算阴凉，泥坯墙隔住了外面刺目的白光，只留门帘缝隙漏进一道细长亮线。木箱充当的矮几上摆着半块切开的旧肥皂和一块折好的粗纱巾，井然有序。四周听不见任何杂音，只有远处不知名的虫鸣断断续续传来。你身侧的人慢慢喝完杯底最后一口温水，放下杯子转过脸，安静候着你的下文。',
+    '入秋后的头一场冷风吹得窗纸鼓鼓作响，屋里提前生起了小铁炉，松柴燃烧的轻微爆裂声让狭小空间多了几分暖意。墙角堆着几只洗净晾干的旧麻袋，铁钩上挂着两盏擦净玻璃罩的马灯。窗外灰蒙蒙的云层压得很低，远山轮廓隐在苍白的天色里显得格外遥远。屋里此刻只有你们两人，气氛沉静而松弛。坐在火边的人用火钳轻轻拨拢灰烬，抬起头投来专注而耐心的眼神。',
+    '雨停后的清晨格外清爽，屋檐滴落的水珠敲在门口空铁桶上，发出清脆而富有节奏的叮咚声。泥土被雨水润湿后泛出深褐色，空气中浮动着潮湿碎草与淡木烟的气息。木桌擦拭得干干净净，一旁的小铁盒里整齐码着几枚磨圆的纽扣和粗棉线。趁着地面还未晒干、众人暂未出门的间隙，棚屋里难得一片从容。对面那人将双肘搭在膝头微微前倾，神情平和，示意你可以慢慢说下去。',
+    '深冬的午后没有多少暖意，淡薄的日影贴着砖墙缓缓挪动，把木门上的旧木纹照得清清楚楚。屋内角落的炭盆散着稳稳的暗红微光，铝壶里刚烧滚的热水正冒着细细的白雾。窗台上放着一只盛满干沙的旧铁罐，罐口插着几支风干的野芦苇，为灰暗屋舍添了几分景致。屋里安安静静，谁也没有急着打破沉默。你对面的人把烤暖的双手交叠在桌上，微微颔首，等着听你的想法。',
+    '暮春的晚风比平日柔和许多，吹过院外低矮的沙棘丛，送来一阵淡淡的干草气息。棚屋门口挂着一盏亮度不高的旧吊灯，光晕刚好笼罩住木桌和两张拼凑起来的折叠椅。桌上摆着两只粗糙陶碗，旁边放着一只叠得方方正正的帆布小包。远处天边还留着一抹橘红晚霞，很快便被渐浓的夜色一点点吞没。坐在你对侧的人放缓了呼吸，神态自若地靠在椅背上，静静聆听着你的下一句。',
+    '闷热的傍晚终于迎来一阵凉爽穿堂风，帆布门帘被吹得高高扬起，又缓缓落下。屋内摆设简单，靠墙一排钉牢的木板架上放着几个空玻璃瓶与卷起的旧报纸，桌角点着半截矮胖的白色石蜡烛。烛光在微风里轻轻摇曳，映得人眉眼也柔和了许多。屋外院子里早已散去人影，只剩下风掠过铁皮屋顶的低沉回响。你身旁的人收回整理衣领的手，目光沉静而坦然，候着你继续往下谈。',
+    '初夏的晨光来得极早，淡金色的光线沿着矮窗台漫进屋里，把磨旧的方凳边缘勾出一道亮边。墙角的小泥灶早已熄火，只余微温，空气中留着一点刚焙过的淡焦香气。桌面上空荡荡的，唯有一只磨损发白的旧搪瓷盘扣在角落里。窗外几只灰雀停在木桩上短促啾鸣两声，旋即振翅飞向远方空阔的天空。对面那人顺手把垂落的衣袖挽起一折，神色轻松而认真，静静等着你开口。',
   ],
   fantasy: [
     '细雨悄无声息地敲打着高挑的拱形玻璃窗，水痕沿着铅条窗格蜿蜒滑落，将窗外朦胧的街灯揉成一片温暖的昏黄。客厅壁炉里的松木烧得正旺，淡雅的树脂香气混合着红茶的微苦在室内缓缓弥漫。长绒地毯吸收了所有脚步声，只有墙角那座老式摆钟一板一眼地滴答走动，提醒着夜色已深。坐在扶手椅里的人轻轻放下描金瓷杯，瓷底与托盘相碰发出一声清脆轻响，随后抬起眼帘静静凝视着你，等待着你继续往下说。',
     '午后的斜阳穿过庭院里的常青藤架，将细碎的金色光斑洒在青石回廊上。微风拂过修剪整齐的灌木丛，带来一阵清淡的草叶气息，几片落瓣打着旋儿滑过石阶，最终停在喷泉干涸的边缘。廊下的藤椅旁摆着一只雕花铜盘，茶壶里的琥珀色茶汤正冒着细细的袅袅轻烟。四下静谧安详，唯有远处檐角风铃偶尔发出一两声清越脆响。你身侧的人指尖轻叩桌面，神情沉静而专注，微微倾身过来，准备聆听你的想法。',
     '暮色四合之际，长廊两侧的黄铜壁灯依次亮起，暖橘色的烛影在深色胡桃木护墙板上轻轻摇曳。厚重的天鹅绒帷幔半掩着露台，将晚风里微凉的湿意挡在屋外，只留下一室沉稳而柔和的静谧。橡木圆桌上铺着素雅的亚麻桌布，几支未燃尽的蜂蜡高烛静静立在银色烛台中央，火苗随气流微微倾斜。此刻四周并无旁人打扰，对面的人合上手中那册空白笔记本，眉眼舒展地望向你，礼貌而耐心地候着你开口。',
     '晨光沿着石砌露台缓缓漫进书房，照亮空气里细微浮动的尘埃，连书架顶层陈旧的皮面烫金纹路也镀上了一层柔和浅金。窗外海风轻缓地穿过花园树冠，枝叶沙沙作响，夹杂着远处集市尚未喧闹起来的零星人声。雕花木案边放着一盏刚沏好的花草茶，清润的热气在微凉晨风中迅速消散。在这段难得的宁静晨光里，坐在窗畔软椅中的人缓缓收回眺望天际的目光，唇角带着一抹淡然浅笑，安静等着你的下一句话。',
+    '初秋的薄雾笼罩着青瓦屋脊，客厅高窗外隐约可见几只白鸥盘旋掠过灰蓝天空。室内燃着细小的白桦木块，暖意恰到好处地驱散了海滨早间特有的潮冷。红木茶几上并排摆着两只素白骨瓷碟，一旁银质糖钳擦拭得光可鉴人，空气里飘着淡淡的柑橘与烘焙面香。摆钟刚敲过清越的半点音，屋内随即回归安宁。坐在软垫沙发对面的人轻拢了一下袖口，神色温和沉着，专注地等待着你的回应。',
+    '傍晚的云霞把石拱长窗染上一层温柔的绯金色，光线斜斜落在拼花木地板上，拉出修长而规整的格影。房间一角立着一架久未掀盖的老式木质立琴，琴顶摆着一只插有几支干薰衣草的青釉细颈瓶。窗外街道渐渐安静下来，偶有马车铁轮滚过远巷的轻响随之消散。茶杯里的红茶尚有余温，气氛松弛得宜。你面前的人微微偏过头，将双手轻搭在扶手上，眼神清朗地示意你继续说下去。',
+    '深夜的骤雨刚歇，檐口残水沿着铜质落水管发出低缓而均匀的流声，让整间偏厅显得格外幽静。桌心那盏绿釉玻璃罩台灯洒下一圈柔和暖光，照亮摊开的素白信笺与一旁静止不动的黄铜镇纸。厚实的织花窗帘严实拉拢，隔绝了外头湿冷夜风，室内只留一丝清淡的雪松木香。坐在灯影边缘的人轻轻呼出一口气，神情泰然自若，抬眼望向你，静静候着你的下文。',
+    '春日晴朗的上午，敞开的百叶木窗迎进一阵夹带微咸水汽的暖风，白色薄纱帘随之轻轻鼓起又落回窗框。圆桌中央摆着一只装满清水的透明玻璃碗，水面浮着两片刚摘下的鲜绿薄荷叶。廊外花圃传来园丁修剪枝条的轻微咔嚓声，更衬出屋内的安闲与惬意。对面那人将摊开的手掌轻轻覆在膝上，神态从容不迫，含笑凝望过来等你开口。',
+    '冬日阴沉的午后天色暗得很快，侍者早已提前替厅内点上三支长柄蜂蜡烛，温暖昏黄的光晕在镜框边缘流转。深色羊毛毯铺在壁炉前的石砖上，木炭偶尔爆出一两点微弱火星，发出细碎悦耳的轻响。小几上那只陶制咖啡壶仍散着温润的焦苦香气，两只杯子静静挨在托盘一角。此刻满室静谧无声，坐在高背椅中的人舒缓地靠回软垫，目光温和而认真地落在你身上。',
+    '微凉的清风顺着半开的拱门拂过回廊，墙面悬着的风景油画在柔光下显出温润厚重的色泽。长条木案上整整齐齐码着几方未拆封的白色亚麻手帕和一只圆润的玻璃沙漏，细沙早已尽数落入底部。远方港湾隐约传来一声低沉悠长的轮船汽笛，随后便彻底归于沉寂。你身旁的人收回望向庭院碎石小径的视线，微微颔首，神色宁定地等待你的下一句。',
+    '盛夏的午后骄阳炽烈，半掩的深绿木百叶挡住了大部分刺眼光线，只在凉爽的石砖地面切出一道道明亮细条。高挑的石膏天花板下安静得能听见冰块在玻璃杯里轻碰杯壁的清脆微响，空气中飘着一丝清爽的柠檬清香。书柜与长椅都擦拭得纤尘不染，透着老宅特有的妥帖与整洁。对面那人轻轻转动指尖的素银戒环，姿态闲适而专注，静候着你的想法。',
+    '临近黄昏的海风带起几片落叶拍在窗棂上，很快又滑向安静的庭院草坪。书房内只亮着一盏低矮的黄铜油灯，灯影温柔地铺满深褐桌面，映出几册素面皮装空本的柔和轮廓。角落里的落地座钟慢条斯理地走着，每一次滴答都像在替这间安静屋舍丈量安稳时光。坐在对侧扶手椅里的人微微放缓语调前的呼吸，眉目舒展，耐心等着你把话说下去。',
   ],
 };
 
@@ -829,6 +891,11 @@ export function resolveOpenAiBenchmarkConfigFromEnv_ACU(
   const limit = parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_LIMIT);
   const reportOutRaw = String(sourceEnv.ACU_LLM_BENCHMARK_OUT || '').trim();
   const reportOutPath = reportOutRaw || undefined;
+  const worldbookLoreTokens = parseOptionalNonNegativeInt_ACU(
+    sourceEnv.ACU_LLM_BENCHMARK_WORLDBOOK_TOKENS,
+  );
+  const checkpointRaw = String(sourceEnv.ACU_LLM_BENCHMARK_CHECKPOINT || '').trim();
+  const checkpointPath = checkpointRaw || undefined;
   const maxRetries = parseOptionalNonNegativeInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_MAX_RETRIES);
 
   return {
@@ -842,6 +909,8 @@ export function resolveOpenAiBenchmarkConfigFromEnv_ACU(
     concurrency,
     ...(limit !== undefined ? { limit } : {}),
     ...(reportOutPath !== undefined ? { reportOutPath } : {}),
+    ...(worldbookLoreTokens !== undefined ? { worldbookLoreTokens } : {}),
+    ...(checkpointPath !== undefined ? { checkpointPath } : {}),
     ...(maxRetries !== undefined ? { maxRetries } : {}),
   };
 }
@@ -1218,6 +1287,87 @@ function aggregateEngineMetrics_ACU(
   };
 }
 
+function computeLlmReferenceMetrics_ACU(
+  engine: 'hybrid_algo' | 'legacy_sparse',
+  results: ComparisonPerQueryResult_ACU[],
+): LlmReferenceAgreementMetrics_ACU {
+  let evaluatedQueryCount = 0;
+  let llmNonEmptyCount = 0;
+  let llmEmptyCount = 0;
+  let totalLlmCodes = 0;
+  let totalOverlap = 0;
+  let setRecallSum = 0;
+  let top5CovSum = 0;
+  let top10CovSum = 0;
+  let top1Hit20Count = 0;
+  let top1Hit5Count = 0;
+  let jaccardSum = 0;
+  let emptyAgreementCount = 0;
+
+  for (const r of results) {
+    const llm = r.engines.llm_recall;
+    if (!llm || llm.error) continue;
+    evaluatedQueryCount += 1;
+
+    const alg = r.engines[engine];
+    const llmTopK = llm.topKCodes.map((c) => c.toUpperCase());
+    const algTopK = alg.topKCodes.map((c) => c.toUpperCase());
+    const algTop20 = alg.rankedCodes.slice(0, 20).map((c) => c.toUpperCase());
+    const algTop5 = alg.rankedCodes.slice(0, 5).map((c) => c.toUpperCase());
+
+    if (llmTopK.length === 0) {
+      llmEmptyCount += 1;
+      if (algTopK.length === 0) {
+        emptyAgreementCount += 1;
+      }
+      continue;
+    }
+
+    llmNonEmptyCount += 1;
+    const llmSet = new Set(llmTopK);
+    const algSet = new Set(algTopK);
+    const alg20Set = new Set(algTop20);
+    const alg5Set = new Set(algTop5);
+
+    let overlap = 0;
+    for (const c of llmSet) {
+      if (algSet.has(c)) overlap += 1;
+    }
+    const unionSize = new Set([...llmSet, ...algSet]).size;
+
+    const llmTop5 = llmTopK.slice(0, 5);
+    const llmTop10 = llmTopK.slice(0, 10);
+    const hit5 = llmTop5.filter((c) => alg20Set.has(c)).length;
+    const hit10 = llmTop10.filter((c) => alg20Set.has(c)).length;
+
+    totalLlmCodes += llmSet.size;
+    totalOverlap += overlap;
+    setRecallSum += overlap / llmSet.size;
+    top5CovSum += hit5 / llmTop5.length;
+    top10CovSum += hit10 / llmTop10.length;
+    if (alg20Set.has(llmTopK[0])) top1Hit20Count += 1;
+    if (alg5Set.has(llmTopK[0])) top1Hit5Count += 1;
+    jaccardSum += unionSize > 0 ? overlap / unionSize : 0;
+  }
+
+  return {
+    engine,
+    evaluatedQueryCount,
+    llmNonEmptyCount,
+    llmEmptyCount,
+    avgLlmCodeCount: llmNonEmptyCount > 0 ? totalLlmCodes / llmNonEmptyCount : 0,
+    avgOverlapCount: llmNonEmptyCount > 0 ? totalOverlap / llmNonEmptyCount : 0,
+    llmSetRecallAtK: llmNonEmptyCount > 0 ? setRecallSum / llmNonEmptyCount : null,
+    llmTop5CoverageAt20: llmNonEmptyCount > 0 ? top5CovSum / llmNonEmptyCount : null,
+    llmTop10CoverageAt20: llmNonEmptyCount > 0 ? top10CovSum / llmNonEmptyCount : null,
+    llmTop1HitAt20: llmNonEmptyCount > 0 ? top1Hit20Count / llmNonEmptyCount : null,
+    llmTop1HitAt5: llmNonEmptyCount > 0 ? top1Hit5Count / llmNonEmptyCount : null,
+    jaccardAtK: llmNonEmptyCount > 0 ? jaccardSum / llmNonEmptyCount : null,
+    emptyAgreementCount,
+    emptyAgreementRate: llmEmptyCount > 0 ? emptyAgreementCount / llmEmptyCount : null,
+  };
+}
+
 function buildGroupSummary_ACU(
   groupKey: 'standard' | 'stress' | 'all',
   label: string,
@@ -1244,6 +1394,13 @@ function buildGroupSummary_ACU(
       )
     : undefined;
 
+  const llmReference = llmEnabled
+    ? {
+        hybrid_algo: computeLlmReferenceMetrics_ACU('hybrid_algo', results),
+        legacy_sparse: computeLlmReferenceMetrics_ACU('legacy_sparse', results),
+      }
+    : undefined;
+
   return {
     groupKey,
     label,
@@ -1255,6 +1412,7 @@ function buildGroupSummary_ACU(
       legacy_sparse: legacyMetrics,
       ...(llmMetrics ? { llm_recall: llmMetrics } : {}),
     },
+    ...(llmReference ? { llmReference } : {}),
   };
 }
 
@@ -1411,10 +1569,152 @@ function buildStressCategoryBreakdown_ACU(
   return summaries;
 }
 
+interface LlmCheckpointRecord_ACU {
+  queryId: string;
+  dataset: string;
+  model?: string;
+  content: string;
+  latencyMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  savedAt: string;
+}
+
+export async function loadLlmCheckpointMap_ACU(
+  checkpointPath: string,
+): Promise<Map<string, LlmRecallInvokeResponse_ACU>> {
+  const map = new Map<string, LlmRecallInvokeResponse_ACU>();
+  if (!checkpointPath.trim()) return map;
+  const fsModuleId = 'node:fs/promises';
+  const fsMod = (await import(fsModuleId)) as {
+    readFile: (path: string, encoding: string) => Promise<string>;
+  };
+  let raw = '';
+  try {
+    raw = await fsMod.readFile(checkpointPath, 'utf8');
+  } catch {
+    return map;
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const rec = JSON.parse(trimmed) as Partial<LlmCheckpointRecord_ACU>;
+      if (!rec.queryId || typeof rec.content !== 'string') continue;
+      map.set(rec.queryId, {
+        content: rec.content,
+        latencyMs: Number(rec.latencyMs ?? 0) || 0,
+        promptTokens: Number(rec.promptTokens ?? 0) || 0,
+        completionTokens: Number(rec.completionTokens ?? 0) || 0,
+        totalTokens: Number(rec.totalTokens ?? 0) || 0,
+        model: rec.model,
+      });
+    } catch {
+      // 忽略截断/损坏行，容错续跑
+    }
+  }
+  return map;
+}
+
+export async function appendLlmCheckpointRecord_ACU(
+  checkpointPath: string,
+  record: LlmCheckpointRecord_ACU,
+): Promise<void> {
+  const fsModuleId = 'node:fs/promises';
+  const pathModuleId = 'node:path';
+  const fsMod = (await import(fsModuleId)) as {
+    mkdir: (path: string, options?: { recursive?: boolean }) => Promise<string | undefined>;
+    appendFile: (path: string, data: string, encoding: string) => Promise<void>;
+  };
+  const pathMod = (await import(pathModuleId)) as { dirname: (path: string) => string };
+  const dir = pathMod.dirname(checkpointPath);
+  if (dir) {
+    await fsMod.mkdir(dir, { recursive: true });
+  }
+  // 严格只落盘评测结果字段，绝不包含任何 API Key
+  const safeLine = JSON.stringify({
+    queryId: record.queryId,
+    dataset: record.dataset,
+    model: record.model,
+    content: record.content,
+    latencyMs: record.latencyMs,
+    promptTokens: record.promptTokens,
+    completionTokens: record.completionTokens,
+    totalTokens: record.totalTokens,
+    savedAt: record.savedAt,
+  });
+  await fsMod.appendFile(checkpointPath, `${safeLine}\n`, 'utf8');
+}
+
+function computeWorldbookLoreSummary_ACU(
+  targetTokens: number,
+  results: ComparisonPerQueryResult_ACU[],
+): WorldbookLoreBenchmarkSummary_ACU | undefined {
+  const withWb = results.filter((r) => Boolean(r.worldbookStats));
+  if (withWb.length === 0) return undefined;
+  const n = withWb.length;
+  const avgEntryCount = withWb.reduce((s, r) => s + r.worldbookStats!.entryCount, 0) / n;
+  const avgConstantEntries = withWb.reduce((s, r) => s + r.worldbookStats!.constantEntryCount, 0) / n;
+  const avgDynamicEntries = withWb.reduce((s, r) => s + r.worldbookStats!.dynamicEntryCount, 0) / n;
+  const avgMatchedKeywordEntries =
+    withWb.reduce((s, r) => s + r.worldbookStats!.matchedKeywordEntryCount, 0) / n;
+  const avgCharCount = withWb.reduce((s, r) => s + r.worldbookStats!.charCount, 0) / n;
+  const avgEstimatedTokens = withWb.reduce((s, r) => s + r.worldbookStats!.estimatedTokens, 0) / n;
+
+  // 计算相邻同数据集题目间绿灯触发集合差异率（非重叠条目 / 总条目）
+  const byDataset = new Map<string, ComparisonPerQueryResult_ACU[]>();
+  for (const r of withWb) {
+    const arr = byDataset.get(r.dataset) ?? [];
+    arr.push(r);
+    byDataset.set(r.dataset, arr);
+  }
+  let diffRatioSum = 0;
+  let diffPairCount = 0;
+  for (const arr of byDataset.values()) {
+    for (let i = 1; i < arr.length; i += 1) {
+      const a = new Set(arr[i - 1].worldbookStats!.triggeredEntryIds);
+      const b = new Set(arr[i].worldbookStats!.triggeredEntryIds);
+      let symDiff = 0;
+      for (const id of a) if (!b.has(id)) symDiff += 1;
+      for (const id of b) if (!a.has(id)) symDiff += 1;
+      const avgTotal = (arr[i - 1].worldbookStats!.entryCount + arr[i].worldbookStats!.entryCount) / 2;
+      if (avgTotal > 0) {
+        diffRatioSum += symDiff / (2 * avgTotal);
+        diffPairCount += 1;
+      }
+    }
+  }
+
+  const promptSamples = results
+    .map((r) => r.engines.llm_recall?.promptTokens ?? 0)
+    .filter((t) => t > 0);
+  const avgMeasuredPromptTokens =
+    promptSamples.length > 0
+      ? promptSamples.reduce((s, t) => s + t, 0) / promptSamples.length
+      : 0;
+  const maxMeasuredPromptTokens =
+    promptSamples.length > 0 ? Math.max(...promptSamples) : 0;
+
+  return {
+    enabled: true,
+    targetTokens,
+    avgEntryCount,
+    avgConstantEntries,
+    avgDynamicEntries,
+    avgMatchedKeywordEntries,
+    avgCharCount,
+    avgEstimatedTokens,
+    avgDynamicDiffRate: diffPairCount > 0 ? diffRatioSum / diffPairCount : 0,
+    avgMeasuredPromptTokens,
+    maxMeasuredPromptTokens,
+  };
+}
+
 /**
  * 并排运行三路召回引擎（`hybrid_algo`、`legacy_sparse`、`llm_recall`），
  * 产出分组量化指标（常规题 / 高难度加压题 / 全量总计，同时含 Recall@5 / Recall@10 / Recall@20 / MRR）、
- * 难度分类拆解、逐题差异清单与 Markdown 对比报表。
+ * LLM-as-Reference 一致性评估、难度分类拆解、逐题差异清单与 Markdown 对比报表。
  */
 export async function runComparisonBenchmark_ACU(
   options: ComparisonBenchmarkOptions_ACU,
@@ -1432,13 +1732,19 @@ export async function runComparisonBenchmark_ACU(
     contextLimit,
     llmMaxTokens,
     llmTemperature,
+    worldbookLoreTokens = 0,
+    checkpointPath,
     onQueryComplete,
   } = options;
 
   const effectiveTopK = Math.max(1, Math.floor(Number(topK) || DEFAULT_BENCHMARK_TOP_K_ACU));
   const retrievalLimit = Math.max(20, effectiveTopK);
   const effectiveConcurrency = Math.max(1, Math.floor(Number(concurrency) || 1));
+  const effectiveWorldbookTokens = Math.max(0, Math.floor(Number(worldbookLoreTokens) || 0));
   const llmEnabled = typeof llmInvoker === 'function';
+  const checkpointMap =
+    llmEnabled && checkpointPath ? await loadLlmCheckpointMap_ACU(checkpointPath) : new Map<string, LlmRecallInvokeResponse_ACU>();
+  let checkpointWriteChain: Promise<void> = Promise.resolve();
 
   clearConfidencePoolCache_ACU();
   clearScorerCorpusCache_ACU();
@@ -1554,8 +1860,178 @@ export async function runComparisonBenchmark_ACU(
 
     // 3. 真实 / Mock LLM 逻辑召回（llm_recall）
     let llmOutcome: EnginePerQueryOutcome_ACU | undefined;
-    if (llmEnabled && llmInvoker) {
-      if (fatalLlmError) {
+    let worldbookStats: Omit<WorldbookLoreBuildResult_ACU, 'text' | 'dataset'> | undefined;
+
+    if (effectiveWorldbookTokens > 0) {
+      const wbDataset: WorldbookDatasetKind_ACU =
+        tc.dataset === 'fantasy' ? 'fantasy' : 'wasteland';
+      const wbContextText = [
+        ...effectiveRecentTurns.map((t) => t.text),
+        tc.currentInput,
+        tc.locationHint || '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const lore = buildSimulatedWorldbookLore_ACU(wbDataset, {
+        targetTokens: effectiveWorldbookTokens,
+        contextText: wbContextText,
+        queryId: tc.id,
+      });
+      worldbookStats = {
+        entryCount: lore.entryCount,
+        constantEntryCount: lore.constantEntryCount,
+        dynamicEntryCount: lore.dynamicEntryCount,
+        matchedKeywordEntryCount: lore.matchedKeywordEntryCount,
+        triggeredEntryIds: lore.triggeredEntryIds,
+        charCount: lore.charCount,
+        estimatedTokens: lore.estimatedTokens,
+      };
+      if (llmEnabled && llmInvoker) {
+        const mergedBackground = [
+          meta.backgroundText,
+          `<世界书背景设定>\n${lore.text}\n</世界书背景设定>`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        const cachedResp = checkpointMap.get(tc.id);
+        if (cachedResp) {
+          if (cachedResp.model) resolvedModelLabel = cachedResp.model;
+          const parsedCodes = parseLlmRecallCodes_ACU(cachedResp.content, meta.mapping.validCodes);
+          const parsedRowIds = parsedCodes.map((code) => meta.mapping.codeToRowId.get(code) || code);
+          llmOutcome = evaluateRankedOutcome_ACU({
+            engine: 'llm_recall',
+            rankedRowIds: parsedRowIds,
+            rankedCodes: parsedCodes,
+            expectedRowIds,
+            expectedCodes,
+            isChitchat,
+            topK: effectiveTopK,
+            latencyMs: cachedResp.latencyMs ?? 0,
+            promptTokens: cachedResp.promptTokens ?? 0,
+            completionTokens: cachedResp.completionTokens ?? 0,
+            totalTokens:
+              cachedResp.totalTokens ??
+              (cachedResp.promptTokens ?? 0) + (cachedResp.completionTokens ?? 0),
+            rawResponse: cachedResp.content,
+          });
+        } else if (fatalLlmError) {
+          llmOutcome = evaluateRankedOutcome_ACU({
+            engine: 'llm_recall',
+            rankedRowIds: [],
+            rankedCodes: [],
+            expectedRowIds,
+            expectedCodes,
+            isChitchat,
+            topK: effectiveTopK,
+            latencyMs: 0,
+            error: `已中止(${fatalLlmError})`,
+          });
+        } else {
+          const messages = buildLlmRecallMessages_ACU(
+            {
+              currentInput: tc.currentInput,
+              recentTurns: effectiveRecentTurns,
+              locationHint: tc.locationHint,
+              backgroundContext: mergedBackground,
+              topK: effectiveTopK,
+            },
+            meta.chronicleIndexText,
+            promptTemplate,
+          );
+          const llmStart = performance.now();
+          try {
+            const resp = await llmInvoker({
+              queryId: tc.id,
+              dataset: tc.dataset,
+              messages,
+              topK: effectiveTopK,
+              validCodes: meta.mapping.validCodes,
+            });
+            const measuredLatency =
+              typeof resp.latencyMs === 'number' && Number.isFinite(resp.latencyMs)
+                ? resp.latencyMs
+                : performance.now() - llmStart;
+            if (resp.model) resolvedModelLabel = resp.model;
+            const promptTokens = resp.promptTokens ?? 0;
+            const completionTokens = resp.completionTokens ?? 0;
+            const totalTokens = resp.totalTokens ?? promptTokens + completionTokens;
+            if (checkpointPath) {
+              checkpointWriteChain = checkpointWriteChain.then(() =>
+                appendLlmCheckpointRecord_ACU(checkpointPath, {
+                  queryId: tc.id,
+                  dataset: tc.dataset,
+                  model: resp.model || resolvedModelLabel,
+                  content: resp.content,
+                  latencyMs: measuredLatency,
+                  promptTokens,
+                  completionTokens,
+                  totalTokens,
+                  savedAt: new Date().toISOString(),
+                }),
+              );
+              await checkpointWriteChain;
+            }
+            const parsedCodes = parseLlmRecallCodes_ACU(resp.content, meta.mapping.validCodes);
+            const parsedRowIds = parsedCodes.map(
+              (code) => meta.mapping.codeToRowId.get(code) || code,
+            );
+            llmOutcome = evaluateRankedOutcome_ACU({
+              engine: 'llm_recall',
+              rankedRowIds: parsedRowIds,
+              rankedCodes: parsedCodes,
+              expectedRowIds,
+              expectedCodes,
+              isChitchat,
+              topK: effectiveTopK,
+              latencyMs: measuredLatency,
+              promptTokens,
+              completionTokens,
+              totalTokens,
+              rawResponse: resp.content,
+            });
+          } catch (err) {
+            const measuredLatency = performance.now() - llmStart;
+            const message = err instanceof Error ? err.message : String(err);
+            if (!fatalLlmError && /\bHTTP\s+(401|402)\b/i.test(message)) {
+              fatalLlmError = message;
+            }
+            llmOutcome = evaluateRankedOutcome_ACU({
+              engine: 'llm_recall',
+              rankedRowIds: [],
+              rankedCodes: [],
+              expectedRowIds,
+              expectedCodes,
+              isChitchat,
+              topK: effectiveTopK,
+              latencyMs: measuredLatency,
+              error: message,
+            });
+          }
+        }
+      }
+    } else if (llmEnabled && llmInvoker) {
+      const cachedResp = checkpointMap.get(tc.id);
+      if (cachedResp) {
+        if (cachedResp.model) resolvedModelLabel = cachedResp.model;
+        const parsedCodes = parseLlmRecallCodes_ACU(cachedResp.content, meta.mapping.validCodes);
+        const parsedRowIds = parsedCodes.map((code) => meta.mapping.codeToRowId.get(code) || code);
+        llmOutcome = evaluateRankedOutcome_ACU({
+          engine: 'llm_recall',
+          rankedRowIds: parsedRowIds,
+          rankedCodes: parsedCodes,
+          expectedRowIds,
+          expectedCodes,
+          isChitchat,
+          topK: effectiveTopK,
+          latencyMs: cachedResp.latencyMs ?? 0,
+          promptTokens: cachedResp.promptTokens ?? 0,
+          completionTokens: cachedResp.completionTokens ?? 0,
+          totalTokens:
+            cachedResp.totalTokens ??
+            (cachedResp.promptTokens ?? 0) + (cachedResp.completionTokens ?? 0),
+          rawResponse: cachedResp.content,
+        });
+      } else if (fatalLlmError) {
         llmOutcome = evaluateRankedOutcome_ACU({
           engine: 'llm_recall',
           rankedRowIds: [],
@@ -1596,6 +2072,25 @@ export async function runComparisonBenchmark_ACU(
           if (resp.model) {
             resolvedModelLabel = resp.model;
           }
+          const promptTokens = resp.promptTokens ?? 0;
+          const completionTokens = resp.completionTokens ?? 0;
+          const totalTokens = resp.totalTokens ?? promptTokens + completionTokens;
+          if (checkpointPath) {
+            checkpointWriteChain = checkpointWriteChain.then(() =>
+              appendLlmCheckpointRecord_ACU(checkpointPath, {
+                queryId: tc.id,
+                dataset: tc.dataset,
+                model: resp.model || resolvedModelLabel,
+                content: resp.content,
+                latencyMs: measuredLatency,
+                promptTokens,
+                completionTokens,
+                totalTokens,
+                savedAt: new Date().toISOString(),
+              }),
+            );
+            await checkpointWriteChain;
+          }
           const parsedCodes = parseLlmRecallCodes_ACU(resp.content, meta.mapping.validCodes);
           const parsedRowIds = parsedCodes.map(
             (code) => meta.mapping.codeToRowId.get(code) || code,
@@ -1609,10 +2104,9 @@ export async function runComparisonBenchmark_ACU(
             isChitchat,
             topK: effectiveTopK,
             latencyMs: measuredLatency,
-            promptTokens: resp.promptTokens ?? 0,
-            completionTokens: resp.completionTokens ?? 0,
-            totalTokens:
-              resp.totalTokens ?? (resp.promptTokens ?? 0) + (resp.completionTokens ?? 0),
+            promptTokens,
+            completionTokens,
+            totalTokens,
             rawResponse: resp.content,
           });
         } catch (err) {
@@ -1663,6 +2157,7 @@ export async function runComparisonBenchmark_ACU(
       },
       diffTag,
       hasDifference,
+      ...(worldbookStats ? { worldbookStats } : {}),
     };
 
     perQueryResults[index] = resultEntry;
@@ -1690,10 +2185,16 @@ export async function runComparisonBenchmark_ACU(
     await Promise.all(workers);
   }
 
+  await checkpointWriteChain;
+
   const maxPromptTokens = perQueryResults.reduce(
     (max, r) => Math.max(max, r.engines.llm_recall?.promptTokens ?? 0),
     0,
   );
+  const worldbookLore =
+    effectiveWorldbookTokens > 0
+      ? computeWorldbookLoreSummary_ACU(effectiveWorldbookTokens, perQueryResults)
+      : undefined;
 
   const standardResults = perQueryResults.filter((r) => r.suite === 'standard');
   const stressResults = perQueryResults.filter((r) => r.suite === 'stress');
@@ -1731,6 +2232,7 @@ export async function runComparisonBenchmark_ACU(
     ...(llmMaxTokens !== undefined ? { llmMaxTokens } : {}),
     ...(llmTemperature !== undefined ? { llmTemperature } : {}),
     maxPromptTokens,
+    ...(worldbookLore ? { worldbookLore } : {}),
     groups,
     stressByCategory,
     perQueryResults,
@@ -1829,7 +2331,65 @@ export function formatComparisonReportMarkdown_ACU(
   lines.push(
     `- **LLM 对照状态**: ${report.llmEnabled ? `已启用 (\`${report.llmModelLabel}\`)${llmParamSuffix}` : '未配置 API Key（仅运行本地两路对照）'}`,
   );
+  if (report.worldbookLore?.enabled) {
+    const wb = report.worldbookLore;
+    const measuredNote =
+      wb.maxMeasuredPromptTokens > 0
+        ? `；实测 \`prompt_tokens\` 均值 **${wb.avgMeasuredPromptTokens.toFixed(0)}** / 峰值 **${wb.maxMeasuredPromptTokens}**`
+        : '';
+    lines.push(
+      `- **动态世界书注入 ($1 \`<世界书背景设定>\`)**: 已启用（目标 ${wb.targetTokens} TK；均 ${wb.avgEntryCount.toFixed(1)} 条 = 蓝灯常驻 ${wb.avgConstantEntries.toFixed(1)} 条 + 绿灯动态 ${wb.avgDynamicEntries.toFixed(1)} 条 [其中关键词直触 ${wb.avgMatchedKeywordEntries.toFixed(1)} 条]；均 ${wb.avgCharCount.toFixed(0)} 字 / 估算 ${wb.avgEstimatedTokens.toFixed(0)} TK；相邻题动态差异率 ${(wb.avgDynamicDiffRate * 100).toFixed(1)}%${measuredNote}；纯算法与旧稀疏零消耗）`,
+    );
+  }
   lines.push('');
+
+  // 核心主表：以 LLM 召回为标准的一致性评估（LLM-as-Reference）
+  if (report.llmEnabled && report.groups.all.llmReference) {
+    lines.push('## 核心主表：以 LLM 召回为标准的一致性评估（LLM-as-Reference）');
+    lines.push('');
+    lines.push(
+      `> 以 \`${report.llmModelLabel}\` 实际召回的 Top-${k} 编码集合 \`L\` 为参照标准，评估纯算法（\`hybrid_algo\`）与旧稀疏（\`legacy_sparse\`）与真实 LLM 召回结果的重合度与判空一致性。`,
+    );
+    lines.push('');
+    lines.push(
+      `| 评测分组 | 引擎 | LLM全集覆盖率 (Overlap@${k}) | 平均重合条数 | LLM Top-5 覆盖率@20 | LLM Top-10 覆盖率@20 | LLM Top-1 命中率@20 / @5 | Jaccard@${k} | LLM判空一致率 |`,
+    );
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+    const refGroups: ComparisonGroupSummary_ACU[] = [
+      report.groups.all,
+      report.groups.standard,
+      report.groups.stress,
+    ];
+    for (const grp of refGroups) {
+      if (grp.queryCount === 0 || !grp.llmReference) continue;
+      for (const m of [grp.llmReference.hybrid_algo, grp.llmReference.legacy_sparse]) {
+        const overlapCell =
+          m.llmSetRecallAtK !== null ? `${(m.llmSetRecallAtK * 100).toFixed(1)}%` : 'N/A';
+        const avgPairCell =
+          m.llmNonEmptyCount > 0
+            ? `${m.avgOverlapCount.toFixed(2)} / ${m.avgLlmCodeCount.toFixed(2)} 条`
+            : 'N/A';
+        const top5Cell =
+          m.llmTop5CoverageAt20 !== null ? `${(m.llmTop5CoverageAt20 * 100).toFixed(1)}%` : 'N/A';
+        const top10Cell =
+          m.llmTop10CoverageAt20 !== null ? `${(m.llmTop10CoverageAt20 * 100).toFixed(1)}%` : 'N/A';
+        const top1Cell =
+          m.llmTop1HitAt20 !== null && m.llmTop1HitAt5 !== null
+            ? `${(m.llmTop1HitAt20 * 100).toFixed(1)}% / ${(m.llmTop1HitAt5 * 100).toFixed(1)}%`
+            : 'N/A';
+        const jaccCell = m.jaccardAtK !== null ? `${(m.jaccardAtK * 100).toFixed(1)}%` : 'N/A';
+        const emptyCell = formatPct_ACU(
+          m.emptyAgreementRate,
+          m.emptyAgreementCount,
+          m.llmEmptyCount,
+        );
+        lines.push(
+          `| ${grp.label} | ${formatEngineDisplayName_ACU(m.engine)} | ${overlapCell} | ${avgPairCell} | ${top5Cell} | ${top10Cell} | ${top1Cell} | ${jaccCell} | ${emptyCell} |`,
+        );
+      }
+    }
+    lines.push('');
+  }
 
   const groupList: ComparisonGroupSummary_ACU[] = [
     report.groups.standard,
@@ -1960,6 +2520,8 @@ export function buildEnvSetupGuide_ACU(): string {
     "    $env:ACU_LLM_BENCHMARK_CONTEXT_LIMIT='120000'    # 可选",
     "    $env:ACU_LLM_BENCHMARK_CONCURRENCY='6'           # 可选，默认 1",
     "    $env:ACU_LLM_BENCHMARK_LIMIT='1'                 # 可选，冒烟限制题数",
+    "    $env:ACU_LLM_BENCHMARK_WORLDBOOK_TOKENS='35000'  # 可选，注入 3-4w TK 动态世界书设定",
+    "    $env:ACU_LLM_BENCHMARK_CHECKPOINT='path/cp.jsonl' # 可选，JSONL 断点续跑缓存",
     "    $env:ACU_LLM_BENCHMARK_OUT='path/to/report.md'   # 可选，写出完整 Markdown 报表",
     '  Bash:',
     '    export ACU_LLM_BENCHMARK_BASE_URL="https://api.openai.com/v1"',
@@ -2001,6 +2563,13 @@ export async function runCliBenchmark_ACU(
     envConfig?.concurrency ?? parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_CONCURRENCY) ?? 1;
   const reportOutPath =
     envConfig?.reportOutPath ?? (String(sourceEnv.ACU_LLM_BENCHMARK_OUT || '').trim() || undefined);
+  const worldbookLoreTokens =
+    envConfig?.worldbookLoreTokens ??
+    parseOptionalNonNegativeInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_WORLDBOOK_TOKENS) ??
+    0;
+  const checkpointPath =
+    envConfig?.checkpointPath ??
+    (String(sourceEnv.ACU_LLM_BENCHMARK_CHECKPOINT || '').trim() || undefined);
 
   let llmInvoker: LlmRecallInvoker_ACU | null = null;
   let llmModelLabel = '未启用 (仅本地双路)';
@@ -2009,7 +2578,7 @@ export async function runCliBenchmark_ACU(
     llmInvoker = createOpenAiLlmRecallInvoker_ACU(envConfig);
     llmModelLabel = envConfig.model;
     console.log(
-      `[LLM Benchmark] 已启用真实 LLM 对照：model=${envConfig.model}, endpoint=${normalizeChatCompletionsEndpoint_ACU(envConfig.baseUrl)}, temp=${envConfig.temperature}, max_tokens=${envConfig.maxTokens ?? 'default'}, contextLimit=${envConfig.contextLimit ?? 'unset'}, concurrency=${concurrency}, queries=${queries.length}`,
+      `[LLM Benchmark] 已启用真实 LLM 对照：model=${envConfig.model}, endpoint=${normalizeChatCompletionsEndpoint_ACU(envConfig.baseUrl)}, temp=${envConfig.temperature}, max_tokens=${envConfig.maxTokens ?? 'default'}, contextLimit=${envConfig.contextLimit ?? 'unset'}, worldbookTokens=${worldbookLoreTokens}, checkpoint=${checkpointPath ? 'enabled' : 'disabled'}, concurrency=${concurrency}, queries=${queries.length}`,
     );
   } else {
     console.log(buildEnvSetupGuide_ACU());
@@ -2030,6 +2599,8 @@ export async function runCliBenchmark_ACU(
     contextLimit: envConfig?.contextLimit,
     llmMaxTokens: envConfig?.maxTokens,
     llmTemperature: envConfig?.temperature,
+    worldbookLoreTokens,
+    checkpointPath,
     onQueryComplete: envConfig
       ? (completed, total, res) => {
           const llm = res.engines.llm_recall;
@@ -2043,7 +2614,7 @@ export async function runCliBenchmark_ACU(
                 ? `HIT@R${llm.firstHitRank}`
                 : 'MISS';
           console.log(
-            `[Progress ${completed}/${total}] ${res.id} (${res.suite}/${res.category}) -> llm=${status}, latency=${(llm?.latencyMs ?? 0).toFixed(0)}ms, tokens=${llm?.totalTokens ?? 0}`,
+            `[Progress ${completed}/${total}] ${res.id} (${res.suite}/${res.category}) -> llm=${status}, latency=${(llm?.latencyMs ?? 0).toFixed(0)}ms, promptTk=${llm?.promptTokens ?? 0}, totalTk=${llm?.totalTokens ?? 0}`,
           );
         }
       : undefined,
@@ -2062,20 +2633,23 @@ function isDirectCliInvocation_ACU(): boolean {
   const proc = getRuntimeProcess_ACU();
   if (!proc) return false;
   if (proc.env?.VITEST || proc.env?.NODE_ENV === 'test') return false;
-  const entry = proc.argv?.[1];
-  if (!entry) return false;
-  const normalizedEntry = entry.replace(/\\/g, '/').toLowerCase();
-  return (
-    normalizedEntry.endsWith('/scripts/benchmark-hybrid-vs-llm.ts') ||
-    normalizedEntry === 'scripts/benchmark-hybrid-vs-llm.ts' ||
-    normalizedEntry.endsWith('/scripts/benchmark-hybrid-vs-llm.js')
-  );
+  const entries = (proc.argv ?? []).slice(1);
+  return entries.some((entry) => {
+    const normalizedEntry = String(entry || '').replace(/\\/g, '/').toLowerCase();
+    return (
+      normalizedEntry.endsWith('/scripts/benchmark-hybrid-vs-llm.ts') ||
+      normalizedEntry === 'scripts/benchmark-hybrid-vs-llm.ts' ||
+      normalizedEntry.endsWith('/scripts/benchmark-hybrid-vs-llm.js')
+    );
+  });
 }
 
 if (isDirectCliInvocation_ACU()) {
-  runCliBenchmark_ACU().catch((err) => {
+  try {
+    await runCliBenchmark_ACU();
+  } catch (err) {
     console.error('[LLM Benchmark] 执行失败:', err);
     const proc = getRuntimeProcess_ACU();
     if (proc) proc.exitCode = 1;
-  });
+  }
 }
