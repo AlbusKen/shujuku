@@ -13,6 +13,7 @@ import { callAIWithPreset_ACU, isApiPresetUnresolvedError_ACU } from '../ai/api-
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { getVectorPipelinePlanForCurrentChat_ACU, isVectorPipelineEnabledForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from '../worldbook/injection-engine';
+import { applyChronicleTableBlueLights_ACU } from '../worldbook/chronicle-blue-light';
 import {
     createLorebookEntries_ACU,
     getLorebookEntries_ACU,
@@ -543,42 +544,14 @@ async function applyVectorTableBlueLights_ACU(
     selectedRows: ChatSummaryVectorIndexRow_ACU[],
     options: { all?: boolean; assertActive?: () => void; onVectorTableEntriesApplied?: SummaryVectorIndexRuntimeOptions_ACU['onVectorTableEntriesApplied'] } = {},
 ): Promise<number> {
-    options.assertActive?.();
-    if (!isWorldbookApiAvailable_ACU()) return 0;
-    const targetLorebook = await getInjectionTargetLorebook_ACU();
-    options.assertActive?.();
-    if (!targetLorebook) return 0;
-    const summary = findSummaryTable_ACU();
-    const exportConfig = summary?.table?.exportConfig || {};
-    const restoreType = exportConfig.entryType === 'constant' ? 'constant' : 'keyword';
-    const entryName = normalizeText_ACU(exportConfig.entryName || summary?.table?.name || '纪要');
-    const rowPrefix = [getIsolationPrefix_ACU(), 'TavernDB-ACU-CustomExport-', entryName, '-'].join('');
-    const isChronicleRowComment = (comment: string): boolean =>
-        comment.startsWith(rowPrefix) && /^\d+$/.test(comment.slice(rowPrefix.length));
-    const selectedCodes = new Set(
-        (Array.isArray(selectedRows) ? selectedRows : [])
-            .map((row) => normalizeText_ACU(row?.indexCode))
-            .filter(Boolean),
-    );
-    const entries = await getLorebookEntries_ACU(targetLorebook);
-    options.assertActive?.();
-    const updates: Array<{ uid: any; type: string }> = [];
-    const applied: Array<{ uid: unknown; type: string }> = [];
-    let blueLightCount = 0;
-    for (const entry of Array.isArray(entries) ? entries : []) {
-        if (entry?.uid == null || !isChronicleRowComment(String(entry?.comment || ''))) continue;
-        const keys = Array.isArray(entry.keys) ? entry.keys.map((key: any) => normalizeText_ACU(key)) : [];
-        const selected = options.all === true || keys.some((key: string) => selectedCodes.has(key));
-        if (selected) blueLightCount += 1;
-        const nextType = selected ? 'constant' : restoreType;
-        applied.push({ uid: entry.uid, type: nextType });
-        if (entry.type !== nextType) updates.push({ uid: entry.uid, type: nextType });
-    }
-    options.assertActive?.();
-    if (updates.length > 0) await setLorebookEntries_ACU(targetLorebook, updates);
-    options.assertActive?.();
-    options.onVectorTableEntriesApplied?.(targetLorebook, applied);
-    return blueLightCount;
+    const selectedIndexCodes = (Array.isArray(selectedRows) ? selectedRows : [])
+        .map((row) => normalizeText_ACU(row?.indexCode))
+        .filter(Boolean);
+    return applyChronicleTableBlueLights_ACU(selectedIndexCodes, {
+        all: options.all,
+        assertActive: options.assertActive,
+        onEntriesApplied: options.onVectorTableEntriesApplied,
+    });
 }
 
 /**
