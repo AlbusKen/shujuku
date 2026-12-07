@@ -1211,7 +1211,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         // 仅命中高频基础概念槽（无低频/特定动态概念支撑）时，按最稀有命中槽的 DF 比例施加温和置信饱和上限，
         // 防止单个或纯高频通用基础槽在低维向量中打出 0.85~1.0 的极端余弦压倒实打实的实体/BM25 命中。
         if (corpusDocCount >= 10 && matchedNonBaseOrRareCount === 0 && minMatchedDfRatio >= 0.3) {
-          const genericSlotCeiling = Math.max(0.45, Math.min(0.6, 0.72 - 0.45 * minMatchedDfRatio));
+          const genericSlotCeiling = Math.max(0.45, Math.min(0.62, 0.74 - 0.45 * minMatchedDfRatio));
           if (cosine > genericSlotCeiling) cosine = genericSlotCeiling;
         }
         const attenuation = Math.min(1, maxMatchedWq);
