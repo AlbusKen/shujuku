@@ -152,7 +152,7 @@ describe('prompt-prepare T15 hardening', () => {
   });
 
   describe('原生模式 $0 渲染加固', () => {
-    it('剥离 SQL示例/更新SQL示例/多行 VALUES，使用带列号竖线行格式并转义竖线与换行，且非空表 Insert Trigger 不回退 initNode', async () => {
+    it('剥离 SQL示例/更新SQL示例/多行 VALUES，使用 0 基紧凑 JSON 对象渲染行且绝不产生 \\|，且非空表 Insert Trigger 不回退 initNode', async () => {
       const tableData = {
         sheet_0: {
           uid: 'sheet_0',
@@ -183,7 +183,41 @@ describe('prompt-prepare T15 hardening', () => {
       expect(text).toContain('- Insert Trigger: N/A');
       expect(text).not.toContain('初始化唯一条目');
       expect(text).toContain('- Update Trigger: 每轮更新时间。');
-      expect(text).toContain('[0] | 0:王城,北门 | 1:主线\\|关键 | 2:第一行\\n第二行 |');
+      expect(text).toContain('  [0] {"0":"王城,北门","1":"主线|关键","2":"第一行\\n第二行"}');
+      expect(text).not.toContain('\\|');
+    });
+
+    it('T21: 原生模式 $0 渲染含 |、,、"、\\n 的 recall_tags 纪要行时输出合法 JSON 且绝不出现 \\|', async () => {
+      const tableData = JSON.parse(JSON.parse(DEFAULT_TABLE_TEMPLATE_ACU));
+      const chronicleKey = Object.keys(tableData).find((k) => tableData[k]?.name === '纪要表')!;
+      tableData[chronicleKey] = appendRecallTagColumnToChronicleSheet_ACU(tableData[chronicleKey]);
+      const recallTags = '实体:寒冬[主],莉莉,艾芙.aic,帕拉塞尔苏斯,五月花号,复古旅馆 | 概念:情报交易,"双引号"测试 | 重要度:milestone | 伏笔:旧日契约';
+      tableData[chronicleKey].content.push([
+        '37',
+        'AM0037',
+        '2026-03-15 21:00 ~ 2026-03-15 21:40',
+        '复古旅馆密谈,交换底牌',
+        '第一段："确认线索"\n第二段：约定次日会合',
+        '莉莉:"小心五月花号"',
+        recallTags,
+      ]);
+
+      const result = await prepareAIInput_ACU([], 'full', [chronicleKey], { tableData });
+      const text = result!.tableDataText;
+
+      expect(text).not.toContain('\\|');
+      const rowLine = text.split('\n').find((line) => line.trim().startsWith('[0] '));
+      expect(rowLine).toBeDefined();
+      const jsonPart = rowLine!.trim().slice('[0] '.length);
+      const parsed = JSON.parse(jsonPart);
+      expect(parsed).toEqual({
+        '0': 'AM0037',
+        '1': '2026-03-15 21:00 ~ 2026-03-15 21:40',
+        '2': '复古旅馆密谈,交换底牌',
+        '3': '第一段："确认线索"\n第二段：约定次日会合',
+        '4': '莉莉:"小心五月花号"',
+        '5': recallTags,
+      });
     });
 
     it('补齐原生模式锁定软提示（映射为 0 基行号与可见列标）', async () => {
