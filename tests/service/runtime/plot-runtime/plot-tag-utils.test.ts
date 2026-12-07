@@ -34,7 +34,9 @@ vi.mock('../../../../src/service/runtime/template-vars', () => ({
 
 import {
   getNormalizedPlotMessageRole_ACU,
+  parseTagList_ACU,
   extractLastTagContent_ACU,
+  inspectPlotTagExtraction_ACU,
   extractPlotTagsFromResponse_ACU,
   extractAllTagContents_ACU,
   getPlotPlaceholderTagNames_ACU,
@@ -51,6 +53,11 @@ import {
   tryRenderPlotTemplateWithEjs_ACU,
   renderPlotTaskContentWithIsolatedVariables_ACU,
 } from '../../../../src/service/runtime/plot-runtime/plot-tag-utils';
+import {
+  stripThinkingBlocks_ACU,
+  stripThinkingAndUiBlocks_ACU,
+  extractJsonObjectTextSafe_ACU,
+} from '../../../../src/shared/text-thinking-utils';
 
 describe('getNormalizedPlotMessageRole_ACU', () => {
   it('AI → assistant', () => expect(getNormalizedPlotMessageRole_ACU('AI')).toBe('assistant'));
@@ -381,5 +388,80 @@ describe('buildFinalPlotInjectionMessage_ACU', () => {
   it('空指令使用默认指令', () => {
     const result = buildFinalPlotInjectionMessage_ACU('', [], new Map());
     expect(result).toContain('SYSTEM_DIRECTIVE');
+  });
+  it('支持中文与连字符标签名占位符替换', () => {
+    const tags = new Map<string, any>([['剧情-规划', ['推进主线']]]);
+    const result = buildFinalPlotInjectionMessage_ACU('头部 {{剧情-规划}} 尾部', [], tags);
+    expect(result).toBe('头部 <剧情-规划>推进主线</剧情-规划> 尾部');
+  });
+});
+
+// ═══ T16：思考块剥离、标签容错、截断诊断与非 ASCII 标签名 ═══
+describe('text-thinking-utils & plot-tag-utils T16 加固', () => {
+  it('stripThinkingBlocks_ACU 完整剥离 think/thinking/thought（含属性、空白、嵌套、自闭合与尾部未闭合）', () => {
+    expect(stripThinkingBlocks_ACU('<think>草稿<recall>AM0001</recall></think>\n<recall>AM0002</recall>'))
+      .toBe('<recall>AM0002</recall>');
+    expect(stripThinkingBlocks_ACU('<THINKING type="cot">内层<thought>子块</thought></ thinking >正文'))
+      .toBe('正文');
+    expect(stripThinkingBlocks_ACU('<think/>保留正文<thought >尾部未闭合草稿'))
+      .toBe('保留正文');
+    expect(stripThinkingBlocks_ACU('<think>整段全在未闭合思考块里<recall>AM0001</recall>'))
+      .toBe('');
+  });
+
+  it('stripThinkingAndUiBlocks_ACU 同时剥离思考块与 StatusPlaceHolderImpl/JSONPatch 块', () => {
+    const raw = '<think>推理</think>正文A<StatusPlaceHolderImpl id="s1">状态数据</StatusPlaceHolderImpl>正文B<JSONPatch>{"op":"replace"}</JSONPatch>';
+    expect(stripThinkingAndUiBlocks_ACU(raw)).toBe('正文A正文B');
+  });
+
+  it('extractJsonObjectTextSafe_ACU 先剥思考块、围栏优先、再括号平衡扫描', () => {
+    const withThinkAndFence = '<think>候选 {"wrong": 1}</think>\n说明 {未闭合花括号\n```json\n{"ok": true, "msg": "含 } 和 \\"引号\\""}\n```';
+    expect(JSON.parse(extractJsonObjectTextSafe_ACU(withThinkAndFence)!)).toEqual({
+      ok: true,
+      msg: '含 } 和 "引号"',
+    });
+
+    const multipleInline = '前文 {坏的\n草稿 {"v": 1}\n最终 {"v": 2, "nested": {"k": 3}} 尾注';
+    expect(JSON.parse(extractJsonObjectTextSafe_ACU(multipleInline)!)).toEqual({
+      v: 2,
+      nested: { k: 3 },
+    });
+  });
+
+  it('extractLastTagContent_ACU 先剥离思考块并支持开闭标签属性与空白容错', () => {
+    const textWithDecoy = '<think><recall>AM0001</recall></think><thinking>再想想<recall>AM9999</recall></thinking><recall type="v2" >AM0002</ recall >';
+    expect(extractLastTagContent_ACU(textWithDecoy, 'recall')).toBe('AM0002');
+
+    const onlyInThinking = '<thought><recall>AM0001</recall></thought>正文没有标签';
+    expect(extractLastTagContent_ACU(onlyInThinking, 'recall')).toBeNull();
+  });
+
+  it('inspectPlotTagExtraction_ACU 精确区分完整闭合、缺失与未闭合（截断）标签', () => {
+    const response = '<think><recall>AM0001</recall><supplement>草稿</supplement></think><match>AM0002</match><recall>AM0002未闭合';
+    const inspection = inspectPlotTagExtraction_ACU(response, 'match，supplement <recall>');
+    expect(inspection.tagNames).toEqual(['match', 'supplement', 'recall']);
+    expect(inspection.extractedTags).toEqual({ match: 'AM0002' });
+    expect(inspection.missingTags).toEqual(['supplement']);
+    expect(inspection.unclosedTags).toEqual(['recall']);
+    expect(inspection.allComplete).toBe(false);
+  });
+
+  it('parseTagList_ACU 与 extractPlotTagsFromResponse_ACU 统一支持中英文逗号、空格与外层尖括号', () => {
+    expect(parseTagList_ACU('<recall>，supplement  plot, <RECALL>')).toEqual(['recall', 'supplement', 'plot']);
+    const result = extractPlotTagsFromResponse_ACU(
+      '<recall>AM0002</recall><supplement>补充</supplement>',
+      '<recall> ， supplement',
+    );
+    expect(result.tagNames).toEqual(['recall', 'supplement']);
+    expect(result.extractedTags).toEqual({ recall: 'AM0002', supplement: '补充' });
+  });
+
+  it('占位符与标签映射支持中文与连字符标签名', () => {
+    expect(getPlotPlaceholderTagNames_ACU('{{记忆召回}} 与 {{plot-plan}}')).toEqual(['记忆召回', 'plot-plan']);
+    const tagMap = buildPlotTagMapFromText_ACU('<think><记忆召回>草稿</记忆召回></think><记忆召回 attr="1">正文</ 记忆召回 ><plot-plan>计划</plot-plan>');
+    expect(tagMap.get('记忆召回')).toEqual(['正文']);
+    expect(tagMap.get('plot-plan')).toEqual(['计划']);
+    expect(replacePlotTagPlaceholders_ACU('A={{记忆召回}};B={{plot-plan}}', tagMap))
+      .toBe('A=<记忆召回>正文</记忆召回>;B=<plot-plan>计划</plot-plan>');
   });
 });

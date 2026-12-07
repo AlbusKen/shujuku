@@ -4,6 +4,7 @@ import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import type { StrictLorebookReadContext_ACU } from '../worldbook/pipeline';
 import { getAgentRuntimeLorebookEntries_ACU } from './agent-worldbook-runtime-read';
 import { normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { extractJsonObjectTextSafe_ACU } from '../../shared/text-thinking-utils';
 import { normalizeTkBudgetNumber_ACU } from '../../shared/token-estimate';
 import { callAIWithPreset_ACU, isRetryableAiRequestError_ACU } from '../ai/api-call';
 import { countTextTokens_ACU } from '../ai/token-counter';
@@ -153,12 +154,39 @@ function resolveLegacyPreviousPlotPlaceholder_ACU(recentContext: string, legacyP
   return String(legacyPlotContent || '').trim();
 }
 
-function extractJsonObjectText_ACU(text: string): string | null {
-  const cleaned = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  return cleaned.slice(start, end + 1);
+function validateAgentDecisionPayloadSchema_ACU(parsed: unknown): { valid: boolean; reason?: string } {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { valid: false, reason: 'invalid_agent_schema_not_object' };
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.fallbackMode === true) {
+    return { valid: true };
+  }
+
+  const hasTaskPlan = Object.prototype.hasOwnProperty.call(record, 'taskPlan') && record.taskPlan !== undefined;
+  const hasPlotGreenlights = Object.prototype.hasOwnProperty.call(record, 'plotGreenlights') && record.plotGreenlights !== undefined;
+  const hasFinalGreenlights = Object.prototype.hasOwnProperty.call(record, 'finalGenerationGreenlights') && record.finalGenerationGreenlights !== undefined;
+
+  const taskPlanValid = hasTaskPlan && Array.isArray(record.taskPlan);
+  const plotGreenlightsValid = hasPlotGreenlights
+    && !!record.plotGreenlights
+    && typeof record.plotGreenlights === 'object'
+    && !Array.isArray(record.plotGreenlights);
+  const finalGreenlightsValid = hasFinalGreenlights && Array.isArray(record.finalGenerationGreenlights);
+
+  if (hasTaskPlan && !taskPlanValid) {
+    return { valid: false, reason: 'invalid_agent_schema_taskPlan' };
+  }
+  if (hasPlotGreenlights && !plotGreenlightsValid) {
+    return { valid: false, reason: 'invalid_agent_schema_plotGreenlights' };
+  }
+  if (hasFinalGreenlights && !finalGreenlightsValid) {
+    return { valid: false, reason: 'invalid_agent_schema_finalGenerationGreenlights' };
+  }
+  if (!taskPlanValid && !plotGreenlightsValid && !finalGreenlightsValid) {
+    return { valid: false, reason: 'invalid_agent_schema_missing_fields' };
+  }
+  return { valid: true };
 }
 
 function emptyDecision_ACU(effectiveTasks: any[], fallbackReason: string): AgentDecisionResult_ACU {
@@ -189,13 +217,18 @@ function resolveResolvedAgentWorldbookControl_ACU(params: {
   return fromPlotSettings && typeof fromPlotSettings === 'object' ? fromPlotSettings as AgentWorldbookControl_ACU : null;
 }
 
-function parseAgentDecisionResponse_ACU(responseText: string): any | null {
-  const jsonText = extractJsonObjectText_ACU(responseText);
-  if (!jsonText) return null;
+function parseAgentDecisionResponse_ACU(responseText: string): { parsed: any | null; errorReason?: string } {
+  const jsonText = extractJsonObjectTextSafe_ACU(responseText);
+  if (!jsonText) return { parsed: null, errorReason: 'invalid_agent_json' };
   try {
-    return JSON.parse(jsonText);
+    const parsed = JSON.parse(jsonText);
+    const schemaCheck = validateAgentDecisionPayloadSchema_ACU(parsed);
+    if (!schemaCheck.valid) {
+      return { parsed: null, errorReason: schemaCheck.reason || 'invalid_agent_schema' };
+    }
+    return { parsed };
   } catch {
-    return null;
+    return { parsed: null, errorReason: 'invalid_agent_json' };
   }
 }
 
@@ -703,9 +736,10 @@ async function runAgentDecisionShard_ACU(params: {
       lastErrorMessage = '';
       continue;
     }
-    const parsed = parseAgentDecisionResponse_ACU(rawResponse);
+    const { parsed, errorReason } = parseAgentDecisionResponse_ACU(rawResponse);
     if (parsed && parsed.fallbackMode !== true) return { shard: params.shard, rawResponse, parsed };
-    failureReason = parsed?.reason || 'invalid_agent_response';
+    failureReason = parsed?.reason || errorReason || 'invalid_agent_response';
+    logWarn_ACU(`[Agent决策] 分片 ${params.shard.index + 1}/${params.shardCount} 第 ${attempt}/${params.maxAiAttempts} 次响应格式无效或降级：${failureReason}`);
     lastError = null;
     lastErrorMessage = '';
   }

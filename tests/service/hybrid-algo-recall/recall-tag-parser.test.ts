@@ -105,4 +105,27 @@ describe('hybrid-algo-recall: recall-tag-parser & model helpers', () => {
     expect(altKeys.subtextCues).toEqual(['忠心护主']);
     expect(altKeys.openHooks).toEqual(['密道钥匙']);
   });
+
+  it('顶层切分具备括号感知，括号内部的 | 与 ； 不会劈断实体别名', () => {
+    const parsed = parseRecallTagText_ACU(
+      '实体:林建国(老林|林叔),旧诊所（老医馆；北巷诊所） | 概念:伤病救治 | 重要度:high',
+    );
+    expect(parsed.hasStructuredFormat).toBe(true);
+    expect(parsed.entities).toEqual([
+      { canonical: '林建国', aliases: ['老林', '林叔'] },
+      { canonical: '旧诊所', aliases: ['老医馆', '北巷诊所'] },
+    ]);
+    expect(parsed.concepts).toEqual(['伤病救治']);
+    expect(parsed.salience).toBe('high');
+    expect(parsed.freeTerms).toEqual([]);
+  });
+
+  it('行尾未闭合括号遇到换行符时重置深度，不吞掉下一行结构化字段', () => {
+    const parsed = parseRecallTagText_ACU(
+      '实体:林建国(老林\n概念:伤病救治 | 重要度:milestone',
+    );
+    expect(parsed.hasStructuredFormat).toBe(true);
+    expect(parsed.concepts).toEqual(['伤病救治']);
+    expect(parsed.salience).toBe('milestone');
+  });
 });

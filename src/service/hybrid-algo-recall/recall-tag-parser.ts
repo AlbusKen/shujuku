@@ -168,6 +168,45 @@ export function inferGenericSalience_ACU(text: unknown): ChronicleSalienceLevel_
 }
 
 /**
+ * 顶层字段切分：按 `|` / `｜` / `;` / `；` / 换行切分，
+ * 但忽略 `(...)` / `（...）` / `[...]` / `【...】` 内部的 `|` / `｜` / `;` / `；`
+ * （如 `林建国(老林|林叔)`、`旧诊所（老医馆；北巷诊所）` 不会被从括号中间劈断）。
+ * 遇到换行符时强制切分并重置括号深度，避免某行未闭合括号吞掉后续字段。
+ */
+function splitTopLevelSegmentsOutsideParentheses_ACU(raw: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let depth = 0;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '\r' || ch === '\n') {
+      const trimmed = current.trim();
+      if (trimmed) segments.push(trimmed);
+      current = '';
+      depth = 0;
+      continue;
+    }
+    if (ch === '(' || ch === '（' || ch === '[' || ch === '【') {
+      depth += 1;
+      current += ch;
+    } else if (ch === ')' || ch === '）' || ch === ']' || ch === '】') {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+    } else if (depth === 0 && (ch === '|' || ch === '｜' || ch === ';' || ch === '；')) {
+      const trimmed = current.trim();
+      if (trimmed) segments.push(trimmed);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  const tail = current.trim();
+  if (tail) segments.push(tail);
+  return segments;
+}
+
+/**
  * 按逗号/顿号分割实体列表，但保留括号内部的逗号（如 `林建国(老林,林叔),旧诊所`）。
  */
 function splitOutsideParentheses_ACU(raw: string): string[] {
@@ -234,7 +273,7 @@ function parseEntityItem_ACU(rawItem: string): ParsedRecallTagEntity_ACU | null 
     matchedSpans.push(match[0]);
     const inside = match[1];
     inside
-      .split(/[,，、/|｜]+/)
+      .split(/[,，、/|｜;；]+/)
       .map((part) => cleanToken_ACU(part))
       .filter((part) => !isEmptyPlaceholder_ACU(part))
       .forEach((alias) => aliases.push(alias));
@@ -331,11 +370,8 @@ export function parseRecallTagText_ACU(rawText: unknown): ParsedRecallTag_ACU {
     let salience: ChronicleSalienceLevel_ACU | null = null;
     let structuredFieldCount = 0;
 
-    // 顶层按 `|` / `｜` / `;` / `；` / 换行切分
-    const segments = text
-      .split(/[|｜;；\r\n]+/)
-      .map((seg) => seg.trim())
-      .filter(Boolean);
+    // 顶层按括号感知的 `|` / `｜` / `;` / `；` / 换行切分
+    const segments = splitTopLevelSegmentsOutsideParentheses_ACU(text);
 
     for (const segment of segments) {
       const colonIdx = segment.search(/[:：]/);

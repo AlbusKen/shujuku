@@ -7,6 +7,7 @@ import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-da
 import { commitVectorMetadataPatch_ACU } from './summary-vector-index-chat-commit';
 import { loadVectorIndexRegistry_ACU, readVectorIndexJsonFile_ACU } from '../../data/storage/vector-index-st-files-storage';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { stripThinkingAndUiBlocks_ACU, stripThinkingBlocks_ACU } from '../../shared/text-thinking-utils';
 import { normalizeSummaryVectorIndexScope_ACU, normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { callAIWithPreset_ACU, isApiPresetUnresolvedError_ACU } from '../ai/api-call';
@@ -140,7 +141,9 @@ function buildRecentContext_ACU(pairCount: number): string {
     return chat.slice(Math.max(0, chat.length - limit))
         .map((message: any) => {
             const role = message?.is_user ? '用户' : 'AI';
-            const text = normalizeText_ACU(message?.mes).replace(/<[^>]+>/g, '').trim();
+            const text = stripThinkingAndUiBlocks_ACU(normalizeText_ACU(message?.mes))
+                .replace(/<[^>]+>/g, '')
+                .trim();
             return text ? `${role}: ${text}` : '';
         })
         .filter(Boolean)
@@ -160,29 +163,43 @@ function renderKeywordPromptMessages_ACU(segments: any[], variables: { recentCon
         .filter((segment) => segment.content);
 }
 
-function extractTaggedContent_ACU(text: string, tagName: string): string {
-    const source = String(text || '');
-    const pattern = new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
-    const match = source.match(pattern);
-    return match ? String(match[1] || '').trim() : '';
+function extractLastKeywordsBlock_ACU(strippedText: string): string {
+    const closedPattern = /<keywords(?:\s[^>]*)?>([\s\S]*?)<\/\s*keywords\s*>/gi;
+    let foundClosed = false;
+    let lastClosedContent = '';
+    let match: RegExpExecArray | null;
+    while ((match = closedPattern.exec(strippedText)) !== null) {
+        const openEnd = match[0].indexOf('>');
+        if (openEnd > 0 && /\/\s*>$/.test(match[0].slice(0, openEnd + 1))) continue;
+        foundClosed = true;
+        lastClosedContent = String(match[1] || '').trim();
+    }
+    if (foundClosed) return lastClosedContent;
+
+    // 截断容错：缺闭合 </keywords> 时，取最后一个开标签之后的文本
+    const openPattern = /<keywords(?:\s[^>]*)?>/gi;
+    let lastOpenEnd = -1;
+    while ((match = openPattern.exec(strippedText)) !== null) {
+        if (/\/\s*>$/.test(match[0])) continue;
+        lastOpenEnd = match.index + match[0].length;
+    }
+    if (lastOpenEnd >= 0) {
+        return strippedText.slice(lastOpenEnd).trim();
+    }
+    return '';
 }
 
-function stripThinkingBlocks_ACU(text: string): string {
-    return String(text || '')
-        .replace(/<thinking[^>]*>[\s\S]*?<\/thinking>/gi, '')
-        .replace(/<thought[^>]*>[\s\S]*?<\/thought>/gi, '')
-        .replace(/<\/?(?:thinking|thought)[^>]*>/gi, '')
-        .trim();
-}
-
-function parseKeywords_ACU(text: string): string[] {
-    const normalized = normalizeText_ACU(text);
-    // 优先：从 <keywords> 标签提取
-    let keywordContent = extractTaggedContent_ACU(normalized, 'keywords');
-    // 回退：从 "关键词：" 前缀提取（兼容不遵循 XML 标签的 AI 输出）
+export function parseKeywords_ACU(text: string): string[] {
+    const stripped = stripThinkingBlocks_ACU(normalizeText_ACU(text));
+    if (!stripped) {
+        logWarn_ACU('[交火模式纪要索引] AI 回复剥离思考块后为空，跳过关键词提取。');
+        return [];
+    }
+    // 优先：先剥离思考块后，从最后一个 <keywords> 标签提取（支持属性/空白与截断容错）
+    let keywordContent = extractLastKeywordsBlock_ACU(stripped);
+    // 回退：从单行 "关键词：" 前缀提取（不贪婪吞到文末）
     if (!keywordContent) {
-        const stripped = stripThinkingBlocks_ACU(normalized);
-        const fallbackMatch = stripped.match(/关键词[：:]\s*([\s\S]+?)$/i);
+        const fallbackMatch = stripped.match(/关键词[：:]\s*([^\r\n]+)/i);
         if (fallbackMatch) {
             keywordContent = fallbackMatch[1].trim();
             logDebug_ACU('[交火模式纪要索引] AI 未使用 <keywords> 标签，已从"关键词："前缀回退提取。');
@@ -192,12 +209,12 @@ function parseKeywords_ACU(text: string): string[] {
         logWarn_ACU('[交火模式纪要索引] AI 回复中未找到 <keywords> 标签或"关键词："前缀，跳过关键词提取。');
         return [];
     }
-    return Array.from(new Set(keywordContent
+    const cleanedItems = keywordContent
         .replace(/<[^>]+>/g, '')
         .split(/[，,、\n;；|]/g)
         .map((item) => item.replace(/^[-*\d.、\s]+/, '').trim())
-        .filter((item) => item.length > 0)
-        .slice(0, 24)));
+        .filter((item) => item.length > 0);
+    return Array.from(new Set(cleanedItems)).slice(0, 24);
 }
 
 async function generateKeywords_ACU(config: any, userInput: string, signal?: AbortSignal): Promise<string[]> {

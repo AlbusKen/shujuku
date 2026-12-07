@@ -34,10 +34,14 @@ const {
   mockMergeAllIndependentTables,
   mockFormatSummaryIndexForPlot,
   mockFormatOutlineTableForPlot,
+  mockGetSummaryIndexContentForPlot,
+  mockUnwrapEventOverviewShell,
   mockGetNormalizedPlotMessageRole,
   mockTryRenderPlotTemplateWithEjs,
   mockRenderPlotTaskContentWithIsolatedVariables,
   mockExtractPlotTagsFromResponse,
+  mockInspectPlotTagExtraction,
+  mockParseTagList,
   mockGetPlotPlaceholderTagNames,
   mockBuildPlotTagMapFromText,
   mockReplacePlotTagPlaceholders,
@@ -124,10 +128,14 @@ const {
     mockMergeAllIndependentTables: vi.fn(),
     mockFormatSummaryIndexForPlot: vi.fn(),
     mockFormatOutlineTableForPlot: vi.fn(),
+    mockGetSummaryIndexContentForPlot: vi.fn(),
+    mockUnwrapEventOverviewShell: vi.fn((content: string) => String(content ?? '').replace(/^<已发生的事件概览(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/\s*已发生的事件概览\s*>$/i, '$1')),
     mockGetNormalizedPlotMessageRole: vi.fn(),
     mockTryRenderPlotTemplateWithEjs: vi.fn(),
     mockRenderPlotTaskContentWithIsolatedVariables: vi.fn(),
     mockExtractPlotTagsFromResponse: vi.fn(),
+    mockInspectPlotTagExtraction: vi.fn(),
+    mockParseTagList: vi.fn(),
     mockGetPlotPlaceholderTagNames: vi.fn(),
     mockBuildPlotTagMapFromText: vi.fn(),
     mockReplacePlotTagPlaceholders: vi.fn(),
@@ -300,7 +308,8 @@ vi.mock('../../../../src/service/runtime/plot-runtime/plot-data-format', () => (
   formatTableDataForLLM_ACU: vi.fn(),
   formatOutlineTableForPlot_ACU: mockFormatOutlineTableForPlot,
   formatSummaryIndexForPlot_ACU: mockFormatSummaryIndexForPlot,
-  getSummaryIndexContentForPlot_ACU: vi.fn(),
+  getSummaryIndexContentForPlot_ACU: mockGetSummaryIndexContentForPlot,
+  unwrapEventOverviewShell_ACU: mockUnwrapEventOverviewShell,
 }));
 
 vi.mock('../../../../src/service/runtime/plot-runtime/plot-tag-utils', () => ({
@@ -308,6 +317,8 @@ vi.mock('../../../../src/service/runtime/plot-runtime/plot-tag-utils', () => ({
   tryRenderPlotTemplateWithEjs_ACU: mockTryRenderPlotTemplateWithEjs,
   renderPlotTaskContentWithIsolatedVariables_ACU: mockRenderPlotTaskContentWithIsolatedVariables,
   extractPlotTagsFromResponse_ACU: mockExtractPlotTagsFromResponse,
+  inspectPlotTagExtraction_ACU: mockInspectPlotTagExtraction,
+  parseTagList_ACU: mockParseTagList,
   getPlotPlaceholderTagNames_ACU: mockGetPlotPlaceholderTagNames,
   buildPlotTagMapFromText_ACU: mockBuildPlotTagMapFromText,
   replacePlotTagPlaceholders_ACU: mockReplacePlotTagPlaceholders,
@@ -479,10 +490,54 @@ beforeEach(() => {
   mockMergeAllIndependentTables.mockResolvedValue(null);
   mockFormatSummaryIndexForPlot.mockReturnValue({ success: true, content: '纪要索引' });
   mockFormatOutlineTableForPlot.mockReturnValue('总体大纲');
+  mockGetSummaryIndexContentForPlot.mockResolvedValue(null);
+  mockUnwrapEventOverviewShell.mockImplementation((content: string) => {
+    let current = String(content ?? '');
+    for (let i = 0; i < 5; i++) {
+      const m = current.trim().match(/^<已发生的事件概览(?:\s[^>]*)?>([\s\S]*?)<\/\s*已发生的事件概览\s*>$/i);
+      if (!m) break;
+      current = m[1].trim();
+    }
+    return current;
+  });
   mockGetNormalizedPlotMessageRole.mockImplementation((role: any) => String(role || 'user').toLowerCase());
   mockTryRenderPlotTemplateWithEjs.mockImplementation(async (text: string) => text);
   mockRenderPlotTaskContentWithIsolatedVariables.mockImplementation((text: string) => text);
   mockExtractPlotTagsFromResponse.mockImplementation(() => ({ tagNames: [], extractedTags: {}, injectedFragments: [], injectOnlyTags: {}, injectOnlyFragments: [], injectOnlyTagNames: [] }));
+  mockParseTagList.mockImplementation((input: string | string[]) => {
+    const parts = Array.isArray(input)
+      ? input.flatMap(item => String(item || '').split(/[,，\s]+/g))
+      : String(input || '').split(/[,，\s]+/g);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const part of parts) {
+      const clean = part.trim().replace(/^<+\/?|\/?>+$/g, '').replace(/[<>]/g, '').trim();
+      if (!clean) continue;
+      const lower = clean.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push(clean);
+    }
+    return out;
+  });
+  mockInspectPlotTagExtraction.mockImplementation((rawText: string, tagsInput: string | string[]) => {
+    const tagNames = mockParseTagList(tagsInput);
+    const extractedTags: Record<string, string> = {};
+    const missingTags: string[] = [];
+    const unclosedTags: string[] = [];
+    const source = String(rawText || '');
+    for (const tag of tagNames) {
+      const closed = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/\\s*${tag}\\s*>`, 'i').exec(source);
+      if (closed) {
+        extractedTags[tag] = closed[1];
+      } else if (new RegExp(`<${tag}(?:\\s[^>]*)?>`, 'i').test(source)) {
+        unclosedTags.push(tag);
+      } else {
+        missingTags.push(tag);
+      }
+    }
+    return { tagNames, extractedTags, missingTags, unclosedTags, allComplete: missingTags.length === 0 && unclosedTags.length === 0 };
+  });
   mockGetPlotPlaceholderTagNames.mockReturnValue([]);
   mockBuildPlotTagMapFromText.mockReturnValue(new Map());
   mockReplacePlotTagPlaceholders.mockImplementation((text: string) => text);
@@ -2398,23 +2453,21 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
   });
   it.each([
-    { isolated: false, acceptedTag: 'plot' },
-    { isolated: true, acceptedTag: 'plot' },
-    { isolated: false, acceptedTag: 'memory' },
-    { isolated: true, acceptedTag: 'memory' },
-  ])('重试直接重发原请求，任一配置标签闭合即通过（隔离调用=$isolated，标签=$acceptedTag）', async ({ isolated, acceptedTag }) => {
+    { isolated: false },
+    { isolated: true },
+  ])('多标签强验收要求全部配置标签闭合，标签失败重试附带 user 角色定向纠偏提示（隔离调用=$isolated）', async ({ isolated }) => {
     const plotSettings = {
       tasks: [{
-        id: 'tag-retry', name: '标签重试任务', stage: 1, order: 1, maxRetries: 3, minLength: 100,
-        extractTags: 'plot,unused', extractInjectTags: 'memory',
+        id: 'tag-retry', name: '标签重试任务', stage: 1, order: 1, maxRetries: 3, minLength: 40,
+        extractTags: 'recall,supplement', extractInjectTags: 'memory',
         promptGroup: [{ role: 'user', content: 'tag-retry-prompt' }],
       }],
     };
-    const acceptedContent = acceptedTag === 'memory' ? '' : '有效剧情'.repeat(30);
-    const acceptedResponse = `${'足够长度的任务结果'.repeat(10)}<${acceptedTag}>${acceptedContent}</${acceptedTag}><unused>未闭合`;
-    const shortResponse = '第一次没有标签';
+    const partialResponse = `${'第二轮仅闭合一个标签且另一个疑似截断'.repeat(3)}<memory></memory><recall>AM0001未闭合`;
+    const acceptedResponse = `${'第三轮全部标签均完整闭合'.repeat(3)}<memory></memory><recall>AM0001</recall><supplement></supplement>`;
+    const shortResponse = '第一次太短';
     mockCallApiWithPlotPreset.mockResolvedValueOnce(shortResponse)
-      .mockResolvedValueOnce(`${'第二次长度足够但无完整配置标签'.repeat(10)}<plot>未闭合<memory>未闭合<unknown>非配置标签</unknown>`)
+      .mockResolvedValueOnce(partialResponse)
       .mockResolvedValueOnce(acceptedResponse);
     const contextCall = vi.fn((messages: any[], preset: string) => mockCallApiWithPlotPreset(messages, preset));
     const requestContext = isolated ? {
@@ -2422,23 +2475,35 @@ describe('runPlotTasksRuntime_ACU', () => {
       sqlReadContext: null, ejsContext: {}, finalPromptEntries: [], assertCurrent: vi.fn(),
       resolveTaskApiPreset: () => '', callApi: contextCall,
     } : undefined;
-    const { extractPlotTagsFromResponse_ACU } = await vi.importActual<
+    const actualTagUtils = await vi.importActual<
       typeof import('../../../../src/service/runtime/plot-runtime/plot-tag-utils')
     >('../../../../src/service/runtime/plot-runtime/plot-tag-utils');
-    mockExtractPlotTagsFromResponse.mockImplementation(extractPlotTagsFromResponse_ACU);
+    mockExtractPlotTagsFromResponse.mockImplementation(actualTagUtils.extractPlotTagsFromResponse_ACU);
+    mockInspectPlotTagExtraction.mockImplementation(actualTagUtils.inspectPlotTagExtraction_ACU);
+    mockParseTagList.mockImplementation(actualTagUtils.parseTagList_ACU);
 
-    const result = await runPlotTasksRuntime_ACU(plotSettings, '当前输入', { requestContext });
+    const reportWarning = vi.fn();
+    const result = await runPlotTasksRuntime_ACU(plotSettings, '当前输入', { requestContext, reportWarning });
 
     expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(3);
     expect(contextCall).toHaveBeenCalledTimes(isolated ? 3 : 0);
     const firstMessages = mockCallApiWithPlotPreset.mock.calls[0][0];
-    const retryMessages = mockCallApiWithPlotPreset.mock.calls[1][0];
-    const finalMessages = mockCallApiWithPlotPreset.mock.calls[2][0];
+    const secondMessages = mockCallApiWithPlotPreset.mock.calls[1][0];
+    const thirdMessages = mockCallApiWithPlotPreset.mock.calls[2][0];
     expect(firstMessages).toEqual([{ role: 'user', content: 'tag-retry-prompt' }]);
-    expect(retryMessages).toBe(firstMessages);
-    expect(retryMessages).toEqual(firstMessages);
-    expect(finalMessages).toBe(firstMessages);
-    expect(finalMessages).toEqual(firstMessages);
+    // 第一次是长度不足（非标签失败），重发原消息
+    expect(secondMessages).toBe(firstMessages);
+    // 第二次多标签不全（缺失 supplement、未闭合 recall），第三次重试必须附带 user 角色纠偏提示且严禁 role=system
+    expect(thirdMessages).toHaveLength(2);
+    expect(thirdMessages[0]).toEqual({ role: 'user', content: 'tag-retry-prompt' });
+    expect(thirdMessages[1].role).toBe('user');
+    expect(thirdMessages[1].content).toContain('<supplement>...</supplement>');
+    expect(thirdMessages[1].content).toContain('<recall>...</recall>');
+    expect(thirdMessages[1].content).toContain('空标签');
+    expect(thirdMessages.some((m: any) => m.role === 'system')).toBe(false);
+    // 告警精确区分缺失与未闭合标签
+    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('缺失标签 [supplement]'));
+    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('未闭合（疑似截断）标签 [recall]'));
     expect(mockExtractPlotTagsFromResponse).toHaveBeenCalledTimes(2);
     expect(mockAbortableDelay).toHaveBeenCalledTimes(2);
     expect(result.apiRetriesExhausted).not.toBe(true);
@@ -2446,7 +2511,7 @@ describe('runPlotTasksRuntime_ACU', () => {
       expect.objectContaining({
         taskId: 'tag-retry',
         rawResponse: acceptedResponse,
-        extractedTags: { [acceptedTag]: acceptedContent },
+        extractedTags: { memory: '', recall: 'AM0001', supplement: '' },
       }),
     ]);
   });
@@ -2486,7 +2551,7 @@ describe('runPlotTasksRuntime_ACU', () => {
         taskId: 'tag-fail',
         taskName: '标签失败任务',
         attempts: 2,
-        reason: expect.stringContaining('任务回复未包含任何完整闭合的配置标签'),
+        reason: expect.stringContaining('任务回复标签不完整：缺失标签 [plot]'),
       }],
     });
     expect(JSON.stringify(mockLogError.mock.calls)).not.toContain('始终无标签');
@@ -2494,8 +2559,10 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
     const retryMessages = mockCallApiWithPlotPreset.mock.calls[1][0];
     expect(mockCallApiWithPlotPreset.mock.calls[0][0]).toHaveLength(1);
-    expect(retryMessages).toBe(mockCallApiWithPlotPreset.mock.calls[0][0]);
-    expect(retryMessages).toEqual(mockCallApiWithPlotPreset.mock.calls[0][0]);
+    expect(retryMessages).toHaveLength(2);
+    expect(retryMessages[1].role).toBe('user');
+    expect(retryMessages[1].content).toContain('<plot>...</plot>');
+    expect(JSON.stringify(retryMessages)).not.toContain('始终无标签');
     expect(mockCallApiWithPlotPreset.mock.calls.some((call: any[]) => call[0][0].content === 'stage-2-continue')).toBe(false);
     expect(mockSetTempPlotToSave).not.toHaveBeenCalled();
   });
@@ -2647,6 +2714,66 @@ describe('runPlotTasksRuntime_ACU', () => {
         promptGroup: [{ role: 'user', content: '$8' }] }],
     }, input);
     expect(mockCallApiWithPlotPreset.mock.calls[0][0][0].content).toBe(expected);
+  });
+
+  it('T16：{zhaohui}/{sulv1} 替换无花括号残留，且单遍内容槽位注入阻止 $1/$8 二次误替换', async () => {
+    mockBuildCombinedWorldbookContentByStrategy.mockResolvedValue('世界书含 $5 和 {zhaohui} 和 zhaohui 和 $&');
+    mockFormatSummaryIndexForPlot.mockReturnValue({ success: true, content: 'AM0001 | 纪要真值' });
+
+    await runPlotTasksRuntime_ACU({
+      recallCount: 25,
+      rateMain: 3,
+      tasks: [{
+        id: 'tpl-order', name: '模板顺序', stage: 1, order: 1, maxRetries: 1,
+        promptGroup: [{
+          role: 'user',
+          content: 'min({zhaohui}, total) / 裸zhaohui / {sulv1} / $1 / $5 / $8',
+        }],
+      }],
+    }, '用户输入含 $5 和 {zhaohui} 和 zhaohui');
+
+    const sent = mockCallApiWithPlotPreset.mock.calls[0][0][0].content;
+    expect(sent).toContain('min(25, total) / 裸25 / 3 /');
+    expect(sent).not.toContain('{25}');
+    expect(sent).not.toContain('{3}');
+    // 世界书与用户输入中的 $5 / {zhaohui} / zhaohui 必须原样保留，不得被二次替换
+    expect(sent).toContain('世界书含 $5 和 {zhaohui} 和 zhaohui 和 $&');
+    expect(sent).toContain('用户输入含 $5 和 {zhaohui} 和 zhaohui');
+    expect(sent).toContain('AM0001 | 纪要真值');
+  });
+
+  it('T16：$7 默认先剥离思考块与 StatusPlaceHolderImpl；$5 不受 contextExcludeRules 误杀且去重双重事件概览壳', async () => {
+    mockGetChatArray.mockReturnValue([
+      { is_user: false, mes: '<think>隐藏推理内容</think>前文正文<StatusPlaceHolderImpl>状态栏噪声</StatusPlaceHolderImpl><p>段落</p>' },
+      { is_user: true, mes: '本轮输入' },
+    ]);
+    mockGetSummaryIndexContentForPlot.mockResolvedValue('<已发生的事件概览>\n| 时间跨度 | 概要 | 编码索引 |\n| 2026-03-01 | 关键事件 | AM0001 |\n</已发生的事件概览>');
+    // 模拟宽泛的 contextExcludeRules：会把非真值槽位中的“关键事件”删掉
+    mockApplyExcludeRulesToText.mockImplementation((text: string) => String(text ?? '').replace(/关键事件/g, '[已排除]'));
+
+    await runPlotTasksRuntime_ACU({
+      contextTurnCount: 1,
+      contextExcludeRules: [{ start: '关键', end: '事件' }],
+      tasks: [{
+        id: 'slot-isolation', name: '槽位隔离', stage: 1, order: 1, maxRetries: 1,
+        promptGroup: [{
+          role: 'user',
+          content: '<已发生的事件概览>\n$5\n</已发生的事件概览>\n$7\n$8',
+        }],
+      }],
+    }, '本轮输入提到关键事件');
+
+    const sent = mockCallApiWithPlotPreset.mock.calls[0][0][0].content;
+    // $7 已彻底剥离思考块与 StatusPlaceHolderImpl 内容
+    expect(sent).toContain('前文正文段落');
+    expect(sent).not.toContain('隐藏推理内容');
+    expect(sent).not.toContain('状态栏噪声');
+    // $5 真值槽位未被 contextExcludeRules 误杀，且没有双重 <已发生的事件概览>
+    expect(sent).toContain('| 2026-03-01 | 关键事件 | AM0001 |');
+    expect(sent.match(/<已发生的事件概览>/g)?.length).toBe(1);
+    expect(sent.match(/<\/已发生的事件概览>/g)?.length).toBe(1);
+    // 非真值槽位（$8）仍正常受 contextExcludeRules 处理
+    expect(sent).toContain('本轮输入提到[已排除]');
   });
 
 

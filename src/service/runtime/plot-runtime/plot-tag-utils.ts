@@ -5,6 +5,7 @@
  */
 import { logWarn_ACU } from '../../../shared/utils';
 import { normalizePositiveInteger_ACU } from '../../../shared/utils';
+import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
 import type { PlotRequestContext_ACU } from './plot-request-context';
 import { withSqlTemplateReadContext_ACU } from '../template-vars/sql-query-var';
 import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRandomTags_ACU, replaceRandomVariables_ACU, parseCalcTags_ACU, parseMaxTags_ACU, parseMinTags_ACU, replaceCalcVariables_ACU, replaceMaxVariables_ACU, replaceMinVariables_ACU, parseIfBlockRecursive_ACU, replaceDbSqlVariables } from '../template-vars';
@@ -108,38 +109,141 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
 
   // ═══ XML 标签提取与占位符 ═══
 
+  const PLOT_TAG_NAME_CLASS_ACU = '[^<>\\{\\}\\s/="\\\']+';
+
+  function escapePlotTagRegExp_ACU(value: string): string {
+    return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function normalizeSingleTagName_ACU(rawTagName: string): string {
+    return String(rawTagName || '')
+      .trim()
+      .replace(/^<+\/?|\/?>+$/g, '')
+      .replace(/[<>]/g, '')
+      .trim();
+  }
+
+  function isThinkingTagName_ACU(tagName: string): boolean {
+    return /^(?:think|thinking|thought)$/i.test(tagName);
+  }
+
+  function prepareTextForTagExtraction_ACU(text: string, tagName: string): string {
+    const raw = String(text || '');
+    if (!raw) return '';
+    return isThinkingTagName_ACU(tagName) ? raw : stripThinkingBlocks_ACU(raw);
+  }
+
+  /**
+   * 统一标签列表解析：支持英文逗号、中文逗号、空白分隔，自动去外层 `<>` 与 `/` 并按大小写不敏感去重。
+   */
+  export function parseTagList_ACU(input: string | string[]): string[] {
+    const rawItems = Array.isArray(input)
+      ? input.flatMap((item) => String(item || '').split(/[,，\s]+/g))
+      : String(input || '').split(/[,，\s]+/g);
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const rawItem of rawItems) {
+      const tagName = normalizeSingleTagName_ACU(rawItem);
+      if (!tagName) continue;
+      const lower = tagName.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      result.push(tagName);
+    }
+    return result;
+  }
+
+  function scanTagPairs_ACU(source: string, tagName: string): { contents: string[]; hasOpeningTag: boolean } {
+    const escaped = escapePlotTagRegExp_ACU(tagName);
+    const tokenPattern = new RegExp(`<(?:(${escaped})(?:\\s[^>]*)?|\\/\\s*(${escaped})\\s*)>`, 'gi');
+    const contents: string[] = [];
+    let hasOpeningTag = false;
+    let lastOpenContentStart = -1;
+    let match: RegExpExecArray | null;
+
+    while ((match = tokenPattern.exec(source)) !== null) {
+      const fullToken = match[0];
+      const isOpenTag = match[1] !== undefined;
+      if (isOpenTag) {
+        if (/\/\s*>$/.test(fullToken)) continue;
+        hasOpeningTag = true;
+        lastOpenContentStart = match.index + fullToken.length;
+      } else if (lastOpenContentStart >= 0) {
+        contents.push(source.slice(lastOpenContentStart, match.index));
+        lastOpenContentStart = -1;
+      }
+    }
+
+    return { contents, hasOpeningTag };
+  }
+
+  export interface PlotTagExtractionInspection_ACU {
+    tagNames: string[];
+    extractedTags: Record<string, string>;
+    missingTags: string[];
+    unclosedTags: string[];
+    allComplete: boolean;
+  }
+
   export function extractLastTagContent_ACU(text: string, rawTagName: string) {
     if (!text || !rawTagName) return null;
-    const tagName = String(rawTagName).trim();
+    const tagName = normalizeSingleTagName_ACU(rawTagName);
     if (!tagName) return null;
 
-    const lower = String(text).toLowerCase();
-    const open = `<${tagName.toLowerCase()}>`;
-    const close = `</${tagName.toLowerCase()}>`;
+    const source = prepareTextForTagExtraction_ACU(text, tagName);
+    if (!source) return null;
 
-    const closeIdx = lower.lastIndexOf(close);
-    if (closeIdx === -1) return null;
+    const { contents } = scanTagPairs_ACU(source, tagName);
+    return contents.length > 0 ? contents[contents.length - 1] : null;
+  }
 
-    const openIdx = lower.lastIndexOf(open, closeIdx);
-    if (openIdx === -1) return null;
+  /**
+   * 检查回复对目标标签集合的提取完整性，区分：
+   * - extractedTags: 完整闭合的标签内容
+   * - missingTags: 连开标签都未出现的标签
+   * - unclosedTags: 出现开标签但缺少闭合标签（疑似 max_tokens 截断）的标签
+   */
+  export function inspectPlotTagExtraction_ACU(
+    text: string,
+    tagNamesInput: string | string[],
+  ): PlotTagExtractionInspection_ACU {
+    const tagNames = parseTagList_ACU(tagNamesInput);
+    const extractedTags: Record<string, string> = {};
+    const missingTags: string[] = [];
+    const unclosedTags: string[] = [];
 
-    const contentStart = openIdx + open.length;
-    return String(text).slice(contentStart, closeIdx);
+    for (const tagName of tagNames) {
+      const source = prepareTextForTagExtraction_ACU(text, tagName);
+      if (!source) {
+        missingTags.push(tagName);
+        continue;
+      }
+      const { contents, hasOpeningTag } = scanTagPairs_ACU(source, tagName);
+      if (contents.length > 0) {
+        extractedTags[tagName] = contents[contents.length - 1];
+      } else if (hasOpeningTag) {
+        unclosedTags.push(tagName);
+      } else {
+        missingTags.push(tagName);
+      }
+    }
+
+    return {
+      tagNames,
+      extractedTags,
+      missingTags,
+      unclosedTags,
+      allComplete: missingTags.length === 0 && unclosedTags.length === 0,
+    };
   }
 
   export function extractPlotTagsFromResponse_ACU(text: string, extractTags: string, extractInjectTags: string = '') {
-    const injectTagNames = String(extractInjectTags || '')
-      .split(',')
-      .map((tag: string) => tag.trim())
-      .filter(Boolean);
-
-    const normalTagNames = String(extractTags || '')
-      .split(',')
-      .map((tag: string) => tag.trim())
-      .filter(Boolean);
+    const injectTagNames = parseTagList_ACU(extractInjectTags || '');
+    const normalTagNames = parseTagList_ACU(extractTags || '');
 
     // 构建注入标签集合（优先级高）
     const injectTagNameSet = new Set(injectTagNames.map((t: string) => t.toLowerCase()));
+    const dedupedNormalTagNames = normalTagNames.filter((t: string) => !injectTagNameSet.has(t.toLowerCase()));
 
     const extractedTags: Record<string, string> = {};
     const injectedFragments: string[] = [];
@@ -163,11 +267,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     });
 
     // 再提取 extractTags 的标签（同名标签被 extractInjectTags 覆盖，不重复提取）
-    normalTagNames.forEach((tagName: string) => {
-      if (injectTagNameSet.has(tagName.toLowerCase())) {
-        // 同名标签已被 extractInjectTags 处理，跳过
-        return;
-      }
+    dedupedNormalTagNames.forEach((tagName: string) => {
       const content = extractLastTagContent_ACU(text, tagName);
       if (content !== null) {
         extractedTags[tagName] = content;
@@ -176,7 +276,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     });
 
     return {
-      tagNames: [...injectTagNames, ...normalTagNames],
+      tagNames: [...injectTagNames, ...dedupedNormalTagNames],
       extractedTags,
       injectedFragments,
       injectOnlyTags,
@@ -187,31 +287,17 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
 
   export function extractAllTagContents_ACU(text: string, rawTagName: string) {
     if (!text || !rawTagName) return [];
-    const tagName = String(rawTagName).trim();
+    const tagName = normalizeSingleTagName_ACU(rawTagName);
     if (!tagName) return [];
 
-    const source = String(text);
-    const lower = source.toLowerCase();
-    const open = `<${tagName.toLowerCase()}>`;
-    const close = `</${tagName.toLowerCase()}>`;
-    const contents = [];
-    let searchIndex = 0;
+    const source = prepareTextForTagExtraction_ACU(text, tagName);
+    if (!source) return [];
 
-    while (searchIndex < lower.length) {
-      const openIdx = lower.indexOf(open, searchIndex);
-      if (openIdx === -1) break;
-      const contentStart = openIdx + open.length;
-      const closeIdx = lower.indexOf(close, contentStart);
-      if (closeIdx === -1) break;
-      contents.push(source.slice(contentStart, closeIdx));
-      searchIndex = closeIdx + close.length;
-    }
-
-    return contents;
+    return scanTagPairs_ACU(source, tagName).contents;
   }
 
   export function getPlotPlaceholderTagNames_ACU(text: string) {
-    const placeholderPattern = /\{\{(\w+)\}\}/g;
+    const placeholderPattern = new RegExp(`\\{\\{(${PLOT_TAG_NAME_CLASS_ACU})\\}\\}`, 'g');
     const names: string[] = [];
     let match;
 
@@ -229,7 +315,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     if (!sourceText.trim()) return tagMap;
 
     if (Array.isArray(requestedTagNames) && requestedTagNames.length > 0) {
-      [...new Set(requestedTagNames.map((tagName: string) => String(tagName || '').trim()).filter(Boolean))].forEach((tagName: string) => {
+      parseTagList_ACU(requestedTagNames).forEach((tagName: string) => {
         const contents = extractAllTagContents_ACU(sourceText, tagName);
         if (contents.length > 0) {
           tagMap.set(tagName, contents);
@@ -238,9 +324,12 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
       return tagMap;
     }
 
-    const tagPattern = /<(\w+)>([\s\S]*?)<\/\1>/g;
+    const cleanedSource = stripThinkingBlocks_ACU(sourceText);
+    const tagPattern = new RegExp(`<(${PLOT_TAG_NAME_CLASS_ACU})(?:\\s[^>]*)?>([\\s\\S]*?)<\\/\\s*\\1\\s*>`, 'gi');
     let match;
-    while ((match = tagPattern.exec(sourceText)) !== null) {
+    while ((match = tagPattern.exec(cleanedSource)) !== null) {
+      const fullOpenTagEnd = match[0].indexOf('>');
+      if (fullOpenTagEnd > 0 && /\/\s*>$/.test(match[0].slice(0, fullOpenTagEnd + 1))) continue;
       const tagName = String(match[1] || '').trim();
       if (!tagName) continue;
       if (!tagMap.has(tagName)) tagMap.set(tagName, []);
@@ -304,7 +393,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
   export function replacePlotTagPlaceholders_ACU(text: string, tagSourceMap: Map<string, any>, fallbackTagSourceMap: Map<string, any> = new Map()) {
     const sourceText = String(text || '');
     if (!sourceText) return '';
-    const placeholderPattern = /\{\{(\w+)\}\}/g;
+    const placeholderPattern = new RegExp(`\\{\\{(${PLOT_TAG_NAME_CLASS_ACU})\\}\\}`, 'g');
 
     return sourceText.replace(placeholderPattern, (placeholder, tagName) => {
       const resolvedValue = resolvePlotTagValueWithFallback_ACU(tagSourceMap, fallbackTagSourceMap, tagName);
@@ -432,7 +521,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     const defaultDirective = '[SYSTEM_DIRECTIVE: You are a storyteller. The following <plot> block is your absolute script for this turn. You MUST follow the <directive> within it to generate the story.]';
     const baseDirective = String(finalSystemDirectiveContent || '').trim() || defaultDirective;
     const rawFallbackText = buildPlotRawFallbackText_ACU(taskResults);
-    const placeholderPattern = /\{\{(\w+)\}\}/g;
+    const placeholderPattern = new RegExp(`\\{\\{(${PLOT_TAG_NAME_CLASS_ACU})\\}\\}`, 'g');
     const placeholderNames = [];
     let match;
 
