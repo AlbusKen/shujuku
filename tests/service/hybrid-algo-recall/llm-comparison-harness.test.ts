@@ -1,9 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  buildConfidencePool_ACU,
+  matchPoolConcepts_ACU,
+  matchPoolEntities_ACU,
+} from '../../../src/service/hybrid-algo-recall';
+import {
   buildEnvSetupGuide_ACU,
+  buildLegacySparseQueryText_ACU,
   buildLlmRecallMessages_ACU,
+  buildTavernStoryPassage_ACU,
   createOpenAiLlmRecallInvoker_ACU,
   DEFAULT_BENCHMARK_TOP_K_ACU,
+  ensureTavernStoryContextForQuery_ACU,
   extractChronicleCodeMapping_ACU,
   formatBackgroundSheetsForLlmRecall_ACU,
   formatChronicleIndexForLlmRecall_ACU,
@@ -12,6 +20,7 @@ import {
   resolveOpenAiBenchmarkConfigFromEnv_ACU,
   runCliBenchmark_ACU,
   runComparisonBenchmark_ACU,
+  TAVERN_RP_FALLBACK_PASSAGES_ACU,
   type LlmRecallInvoker_ACU,
 } from '../../../scripts/benchmark-hybrid-vs-llm';
 import {
@@ -285,10 +294,60 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
     expect(parseLlmRecallCodes_ACU('<recall>AM00010, am0002</recall>', validCodes)).toEqual([
       'AM0002',
     ]);
+    // 缺少 <recall> 标签时，<think> 推理块内提到的候选编码不应污染最终解析结果
+    expect(
+      parseLlmRecallCodes_ACU(
+        '<think>先排除 AM0001 和 AM0002，真正相关的是 AM0046。</think>\n最终命中：AM0046',
+        validCodes,
+      ),
+    ).toEqual(['AM0046']);
     expect(parseLlmRecallCodes_ACU('', validCodes)).toEqual([]);
   });
 
-  it('环境变量解析、Mock HTTP OpenAI 调用器与无 Key 优雅降级（默认 Top-20 全量 120 题）', async () => {
+  it('统一「酒馆正文 + 用户输入」补全：120 题均含 assistant 酒馆正文，且补全段落零泄题、零实体/概念污染', () => {
+    const wastelandPool = buildConfidencePool_ACU(wastelandData);
+    const fantasyPool = buildConfidencePool_ACU(fantasyData);
+    const allQueries = buildAllComparisonQueryCases_ACU(datasets);
+
+    // 验证所有补全场景模板长度合规、零实体命中、零概念命中、零编码/标签泄露
+    for (const [datasetName, passages] of Object.entries(TAVERN_RP_FALLBACK_PASSAGES_ACU)) {
+      expect(passages.length).toBeGreaterThanOrEqual(3);
+      for (const passage of passages) {
+        expect(passage.length, `${datasetName} 段落长度过短`).toBeGreaterThanOrEqual(120);
+        expect(passage.length, `${datasetName} 段落长度过长`).toBeLessThanOrEqual(220);
+        expect(matchPoolEntities_ACU(passage, wastelandPool)).toEqual([]);
+        expect(matchPoolEntities_ACU(passage, fantasyPool)).toEqual([]);
+        expect(matchPoolConcepts_ACU(passage, wastelandPool).size).toBe(0);
+        expect(matchPoolConcepts_ACU(passage, fantasyPool).size).toBe(0);
+        expect(passage).not.toMatch(/\b(?:AM|FM)\d{4}\b/i);
+        expect(passage).not.toContain('召回标签');
+        expect(passage).not.toContain('实体:');
+        expect(passage).not.toContain('概念:');
+      }
+    }
+
+    // 验证全量 120 题经补全后每题都至少含 1 段非空 assistant 酒馆正文，且同题号多次调用完全确定性
+    for (const tc of allQueries) {
+      const turns = ensureTavernStoryContextForQuery_ACU(tc);
+      const turnsRepeat = ensureTavernStoryContextForQuery_ACU(tc);
+      expect(turns).toEqual(turnsRepeat);
+
+      const assistantTurns = turns.filter((t) => t.role === 'assistant' && t.text.trim().length > 0);
+      expect(assistantTurns.length, `题号 ${tc.id} 缺少 assistant 酒馆正文`).toBeGreaterThanOrEqual(1);
+
+      // 合并给 legacy_sparse 的文本也必须同时包含酒馆正文和用户输入
+      const mergedLegacy = buildLegacySparseQueryText_ACU(tc.currentInput, turns);
+      expect(mergedLegacy).toContain(tc.currentInput.trim());
+      expect(mergedLegacy).toContain(assistantTurns[assistantTurns.length - 1].text.trim());
+    }
+
+    // 确认无原始 recentTurns 的题目确实获得 120~220 字补全正文
+    const fallbackSample = buildTavernStoryPassage_ACU({ id: 'W-Q01', dataset: 'wasteland' });
+    expect(fallbackSample.length).toBeGreaterThanOrEqual(120);
+    expect(fallbackSample.length).toBeLessThanOrEqual(220);
+  });
+
+  it('环境变量解析、max_tokens 透传、429/5xx 指数退避重试、并发保序与无 Key 优雅降级', async () => {
     expect(resolveOpenAiBenchmarkConfigFromEnv_ACU({})).toBeNull();
     expect(
       resolveOpenAiBenchmarkConfigFromEnv_ACU({
@@ -301,15 +360,25 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
       ACU_LLM_BENCHMARK_BASE_URL: 'https://example.invalid/v1/',
       ACU_LLM_BENCHMARK_API_KEY: 'sk-test-key',
       ACU_LLM_BENCHMARK_MODEL: 'gpt-4o-mini',
-      ACU_LLM_BENCHMARK_TEMPERATURE: '0.1',
+      ACU_LLM_BENCHMARK_TEMPERATURE: '1',
       ACU_LLM_BENCHMARK_TIMEOUT_MS: '15000',
+      ACU_LLM_BENCHMARK_MAX_TOKENS: '8196',
+      ACU_LLM_BENCHMARK_CONTEXT_LIMIT: '120000',
+      ACU_LLM_BENCHMARK_CONCURRENCY: '6',
+      ACU_LLM_BENCHMARK_LIMIT: '1',
+      ACU_LLM_BENCHMARK_OUT: 'scratch/report.md',
     });
     expect(cfg).toEqual({
       baseUrl: 'https://example.invalid/v1/',
       apiKey: 'sk-test-key',
       model: 'gpt-4o-mini',
-      temperature: 0.1,
+      temperature: 1,
       timeoutMs: 15000,
+      maxTokens: 8196,
+      contextLimit: 120000,
+      concurrency: 6,
+      limit: 1,
+      reportOutPath: 'scratch/report.md',
     });
     expect(normalizeChatCompletionsEndpoint_ACU('https://example.invalid/v1/')).toBe(
       'https://example.invalid/v1/chat/completions',
@@ -318,35 +387,156 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
       'https://example.invalid/v1/chat/completions',
     );
 
-    const mockFetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      statusText: 'OK',
-      json: async () => ({
-        model: 'gpt-4o-mini',
-        choices: [{ message: { content: '<recall>\nAM0012\nAM0002\n</recall>' } }],
-        usage: { prompt_tokens: 1200, completion_tokens: 45, total_tokens: 1245 },
-      }),
-    })) as unknown as typeof fetch;
+    // 验证 max_tokens/temperature 透传、429/503 自动重试成功，且忽略 reasoning_content
+    let attempts = 0;
+    let capturedBody: Record<string, unknown> | null = null;
+    const retryMockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      attempts += 1;
+      capturedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      if (attempts === 1) {
+        return {
+          ok: false,
+          status: 429,
+          statusText: 'Too Many Requests',
+          headers: new Headers(),
+          text: async () => 'rate limited',
+        };
+      }
+      if (attempts === 2) {
+        return {
+          ok: false,
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: new Headers(),
+          text: async () => 'upstream busy',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        json: async () => ({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              message: {
+                reasoning_content: '思考过程提到了 AM0001 但这不应该被解析',
+                content: '<recall>\nAM0012\nAM0002\n</recall>',
+              },
+            },
+          ],
+          usage: { prompt_tokens: 1200, completion_tokens: 45, total_tokens: 1245 },
+        }),
+      };
+    }) as unknown as typeof fetch;
 
-    const invoker = createOpenAiLlmRecallInvoker_ACU(cfg!, mockFetch);
+    const invoker = createOpenAiLlmRecallInvoker_ACU(
+      { ...cfg!, maxRetries: 3, retryBaseDelayMs: 1 },
+      retryMockFetch,
+    );
     const resp = await invoker({
       queryId: 'W-Q01',
       dataset: 'wasteland',
       messages: [{ role: 'user', content: 'test' }],
       topK: 20,
-      validCodes: ['AM0002', 'AM0012'],
+      validCodes: ['AM0001', 'AM0002', 'AM0012'],
     });
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-    expect(resp.content).toContain('AM0012');
+    expect(retryMockFetch).toHaveBeenCalledTimes(3);
+    expect(capturedBody).toMatchObject({
+      model: 'gpt-4o-mini',
+      temperature: 1,
+      max_tokens: 8196,
+    });
+    expect(resp.content).toBe('<recall>\nAM0012\nAM0002\n</recall>');
+    expect(resp.content).not.toContain('AM0001');
     expect(resp.promptTokens).toBe(1200);
     expect(resp.completionTokens).toBe(45);
     expect(resp.totalTokens).toBe(1245);
+
+    // 验证 404/400 非可重试错误立刻失败，不浪费重试次数
+    const notFoundFetch = vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      statusText: 'Not Found',
+      headers: new Headers(),
+      text: async () => '{"error":{"message":"Model Not Exist"}}',
+    })) as unknown as typeof fetch;
+    const failFastInvoker = createOpenAiLlmRecallInvoker_ACU(
+      { ...cfg!, maxRetries: 3, retryBaseDelayMs: 1 },
+      notFoundFetch,
+    );
+    await expect(
+      failFastInvoker({
+        queryId: 'W-Q01',
+        dataset: 'wasteland',
+        messages: [{ role: 'user', content: 'test' }],
+        topK: 20,
+        validCodes: ['AM0001'],
+      }),
+    ).rejects.toThrow(/HTTP 404/);
+    expect(notFoundFetch).toHaveBeenCalledTimes(1);
+
+    // 验证并发池（concurrency=4 + 倒序完成延迟）最终 perQueryResults 顺序严格与输入题序一致
+    const subsetQueries = buildAllComparisonQueryCases_ACU(datasets).slice(0, 6);
+    const completionOrder: string[] = [];
+    const concurrentInvoker: LlmRecallInvoker_ACU = async (req) => {
+      const idx = subsetQueries.findIndex((q) => q.id === req.queryId);
+      await new Promise((resolve) => setTimeout(resolve, (subsetQueries.length - idx) * 8));
+      completionOrder.push(req.queryId);
+      return {
+        content: `<recall>\n${subsetQueries[idx].expectedCodes[0] ?? 'NONE'}\n</recall>`,
+        promptTokens: 500,
+        completionTokens: 20,
+        totalTokens: 520,
+        model: 'concurrent-mock',
+      };
+    };
+    const concurrentReport = await runComparisonBenchmark_ACU({
+      datasets,
+      queries: subsetQueries,
+      llmInvoker: concurrentInvoker,
+      concurrency: 4,
+      contextLimit: 120000,
+      llmMaxTokens: 8196,
+      llmTemperature: 1,
+    });
+    expect(concurrentReport.concurrency).toBe(4);
+    expect(concurrentReport.perQueryResults.map((r) => r.id)).toEqual(
+      subsetQueries.map((q) => q.id),
+    );
+    // 确认确实并发乱序完成过，但最终结果严格保序
+    expect(completionOrder).not.toEqual(subsetQueries.map((q) => q.id));
+    expect(concurrentReport.markdownReport).toContain('max_tokens=8196');
+    expect(concurrentReport.markdownReport).toContain('contextLimit=120000');
+
+    // 验证 HTTP 402 余额不足时：及时中止后续 LLM 调用，且闲聊报错不误算为有效拦截（FP=null）
+    const chitchatAndPositive = [
+      buildAllComparisonQueryCases_ACU(datasets).find((q) => q.isChitchat)!,
+      ...subsetQueries.slice(0, 2),
+    ];
+    let billingCalls = 0;
+    const billingErrInvoker: LlmRecallInvoker_ACU = async () => {
+      billingCalls += 1;
+      throw new Error('HTTP 402 Payment Required: Insufficient Balance');
+    };
+    const billingReport = await runComparisonBenchmark_ACU({
+      datasets,
+      queries: chitchatAndPositive,
+      llmInvoker: billingErrInvoker,
+      concurrency: 1,
+    });
+    expect(billingCalls).toBe(1);
+    expect(billingReport.groups.all.engines.llm_recall?.errorCount).toBe(3);
+    expect(billingReport.groups.all.engines.llm_recall?.chitchatCount).toBe(0);
+    expect(billingReport.groups.all.engines.llm_recall?.chitchatFalsePositiveRate).toBeNull();
+    expect(billingReport.perQueryResults[0].diffTag).toBe('LLM调用失败(跳过对比)');
 
     const guide = buildEnvSetupGuide_ACU();
     expect(guide).toContain('ACU_LLM_BENCHMARK_BASE_URL');
     expect(guide).toContain('ACU_LLM_BENCHMARK_API_KEY');
     expect(guide).toContain('ACU_LLM_BENCHMARK_MODEL');
+    expect(guide).toContain('ACU_LLM_BENCHMARK_MAX_TOKENS');
 
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
@@ -374,9 +564,11 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
       expect(tc).toBeDefined();
       expect(req.topK).toBe(20);
 
-      // 断言每次送入 LLM 的消息都严格只提供纪要索引目录，隐藏正文、重要对话与召回标签
+      // 断言每次送入 LLM 的消息都严格只提供纪要索引目录，隐藏正文、重要对话与召回标签，且均含酒馆正文段落
       const fullPrompt = req.messages.map((m) => m.content).join('\n');
       expect(fullPrompt).toContain('| 概览 | 编码索引 |');
+      expect(fullPrompt).toContain('assistant：“');
+      expect(fullPrompt).not.toContain('（无前文对话）');
       expect(fullPrompt).not.toContain('召回标签');
       expect(fullPrompt).not.toContain('实体:');
       expect(fullPrompt).not.toContain('这箱抗生素能救十条命');
