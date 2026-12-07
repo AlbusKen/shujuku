@@ -135,6 +135,8 @@ export interface ChronicleRecallMeta_ACU {
   openHooks: string[];
   /** v3：暗指 / 潜台词线索词 */
   subtextCues?: string[];
+  /** v3：经 DF 抗噪门控后仅由暗指词桥接出的概念 ID（只加分不稀释核心概念范数与共现图） */
+  subtextConceptIds?: string[];
   hasRecallTag: boolean;
   schemaVersion: 1;
 }

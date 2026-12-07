@@ -559,7 +559,6 @@ export function buildConfidencePoolFromCorpus_ACU(
       row.chronicleText,
       row.parsedRecallTags.freeTerms.join(' '),
       row.parsedRecallTags.openHooks.join(' '),
-      selectiveSubtextCues.join(' '),
     ]
       .filter(Boolean)
       .join(' ');
@@ -570,6 +569,17 @@ export function buildConfidencePoolFromCorpus_ACU(
     const matchedConcepts = matchPoolConcepts_ACU(fullText, interimPool);
     for (const conceptId of matchedConcepts.keys()) {
       allConcepts.add(conceptId);
+    }
+
+    // 仅由 DF 门控后的暗指词桥接出的补充概念单独存放（不混入 allConcepts，避免稀释概念余弦分母与污染 PMI 共现图）
+    const subtextConceptIds: string[] = [];
+    if (selectiveSubtextCues.length > 0) {
+      const subtextMatched = matchPoolConcepts_ACU(selectiveSubtextCues.join(' '), interimPool);
+      for (const conceptId of subtextMatched.keys()) {
+        if (!allConcepts.has(conceptId)) {
+          subtextConceptIds.push(conceptId);
+        }
+      }
     }
 
     for (const entityId of allEntities) {
@@ -595,6 +605,7 @@ export function buildConfidencePoolFromCorpus_ACU(
       salience,
       openHooks: [...row.parsedRecallTags.openHooks],
       subtextCues,
+      ...(subtextConceptIds.length > 0 ? { subtextConceptIds } : {}),
       hasRecallTag: row.parsedRecallTags.hasStructuredFormat,
       schemaVersion: 1,
     });

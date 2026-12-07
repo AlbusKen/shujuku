@@ -54,7 +54,7 @@ const BM25F_FIELD_B_ACU = {
 } as const;
 
 const FOCAL_ENTITY_BOOST_ACU = 1.07;
-const LEGACY_FOCAL_ENTITY_BOOST_ACU = 1.05;
+const LEGACY_FOCAL_ENTITY_BOOST_ACU = 1.06;
 const SUBTEXT_CUE_MAX_DF_RATIO_ACU = 0.16;
 const SUBTEXT_CUE_DF_GATE_MIN_DOCS_ACU = 10;
 
@@ -114,6 +114,7 @@ interface PrecomputedRowIndex_ACU {
   meta: ChronicleRecallMeta_ACU;
   entityStrengths: Map<string, number>;
   conceptStrengths: Map<string, number>;
+  subtextConceptSet: Set<string>;
   nonHubEntities: string[];
   nonHubConcepts: string[];
   conceptVectorNorm: number;
@@ -199,6 +200,7 @@ function getOrBuildCorpusIndex_ACU(
   let totalChronicleLen = 0;
   let totalV3CuesLen = 0;
   const termDf = new Map<string, number>();
+  const v3CueOnlyTermDf = new Map<string, number>();
   const charDf = new Map<string, number>();
   const rowCharInfo: Array<{ primary: Set<string>; secondary: Set<string> }> = [];
   const indexedRows: PrecomputedRowIndex_ACU[] = [];
@@ -343,15 +345,17 @@ function getOrBuildCorpusIndex_ACU(
     totalChronicleLen += chronicleTokens.length;
     totalV3CuesLen += v3CuesFieldLen;
 
-    // 统计文档频次 DF（去重）
-    const seenTerms = new Set<string>();
-    for (const t of tagsFieldTf.keys()) seenTerms.add(t);
-    for (const t of summaryFieldTf.keys()) seenTerms.add(t);
-    for (const t of dialogueFieldTf.keys()) seenTerms.add(t);
-    for (const t of chronicleFieldTf.keys()) seenTerms.add(t);
-    for (const t of v3CuesFieldTf.keys()) seenTerms.add(t);
-    for (const t of seenTerms) {
+    // 统计文档频次 DF（去重；v3 暗指词条单独计数，不稀释核心字段词汇的 BM25 IDF）
+    const seenCoreTerms = new Set<string>();
+    for (const t of tagsFieldTf.keys()) seenCoreTerms.add(t);
+    for (const t of summaryFieldTf.keys()) seenCoreTerms.add(t);
+    for (const t of dialogueFieldTf.keys()) seenCoreTerms.add(t);
+    for (const t of chronicleFieldTf.keys()) seenCoreTerms.add(t);
+    for (const t of seenCoreTerms) {
       termDf.set(t, (termDf.get(t) || 0) + 1);
+    }
+    for (const t of v3CuesFieldTf.keys()) {
+      v3CueOnlyTermDf.set(t, (v3CueOnlyTermDf.get(t) || 0) + 1);
     }
 
     const primaryCharText = [
@@ -379,6 +383,7 @@ function getOrBuildCorpusIndex_ACU(
       meta,
       entityStrengths,
       conceptStrengths,
+      subtextConceptSet: new Set<string>(meta.subtextConceptIds || []),
       nonHubEntities: [],
       nonHubConcepts: [],
       conceptVectorNorm: Math.sqrt(normSq),
@@ -434,6 +439,10 @@ function getOrBuildCorpusIndex_ACU(
       }
     }
     bm25Idf.set(term, idf);
+  }
+  for (const [term, cueDf] of v3CueOnlyTermDf) {
+    if (bm25Idf.has(term)) continue;
+    bm25Idf.set(term, Math.log(1 + (n - cueDf + 0.5) / (cueDf + 0.5)));
   }
 
   // 语料统计派生高 IDF 稀有汉字语素表（零硬编码字典、纯语料 DF/IDF 门控）
@@ -868,7 +877,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   const effectiveWeights = {
     entity:
       intent === 'multi_entity'
-        ? cfg.weights.entity * 1.18
+        ? cfg.weights.entity * 1.1
         : cfg.weights.entity,
     bm25:
       intent === 'abstract_zero_entity'
@@ -1039,23 +1048,35 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     }
 
     // -----------------------------------------------------------------------
-    // 信号 3：动态概念槽相似度分 S_concept ∈ [0, 1]（幅值衰减余弦，防闲聊穿透）
+    // 信号 3：动态概念槽相似度分 S_concept ∈ [0, 1]（幅值衰减余弦 + 暗指概念只加分不稀释范数）
     // -----------------------------------------------------------------------
     let conceptScore = 0;
     const matchedConceptIds: string[] = [];
-    if (active.concept && queryConceptNorm > 0 && doc.conceptVectorNorm > 0) {
+    if (active.concept && queryConceptNorm > 0 && (doc.conceptVectorNorm > 0 || doc.subtextConceptSet.size > 0)) {
       let dot = 0;
+      let subtextDot = 0;
+      let subtextNormSq = 0;
       let maxMatchedWq = 0;
       for (let cIdx = 0; cIdx < queryConceptItems.length; cIdx += 1) {
         const item = queryConceptItems[cIdx];
         const md = doc.conceptStrengths.get(item.conceptId);
-        if (md === undefined) continue;
-        matchedConceptIds.push(item.conceptId);
-        if (item.wq > maxMatchedWq) maxMatchedWq = item.wq;
-        dot += item.qVal * (md * item.dScale);
+        if (md !== undefined) {
+          matchedConceptIds.push(item.conceptId);
+          if (item.wq > maxMatchedWq) maxMatchedWq = item.wq;
+          dot += item.qVal * (md * item.dScale);
+        } else if (doc.subtextConceptSet.has(item.conceptId)) {
+          matchedConceptIds.push(item.conceptId);
+          if (item.wq > maxMatchedWq) maxMatchedWq = item.wq;
+          const subVal = 0.15 * item.dScale;
+          subtextDot += item.qVal * subVal;
+          subtextNormSq += subVal * subVal;
+        }
       }
-      if (dot > 0) {
-        const cosine = dot / (queryConceptNorm * doc.conceptVectorNorm);
+      if (dot > 0 || subtextDot > 0) {
+        const cosine =
+          doc.conceptVectorNorm > 0
+            ? (dot + subtextDot) / (queryConceptNorm * doc.conceptVectorNorm)
+            : (subtextDot / (queryConceptNorm * Math.max(1e-6, Math.sqrt(subtextNormSq)))) * 0.65;
         const attenuation = Math.min(1, maxMatchedWq);
         conceptScore = clamp01_ACU(cosine * attenuation);
       }
