@@ -5,11 +5,11 @@ export const importantCharsSheet = {
   uid: "sheet_NcBlYRH5",
   name: "重要角色表",
   sourceData: {
-    note: "记录所有关键NPC的详细信息和动态状态。（列号为 0 基，与表格数据中的列标一致）\n- 列0: 姓名 - NPC的名字，不得与表中已有角色重名。\n- 列1: 性别/年龄 - NPC的生理性别和年龄。\n- 列2: 一句话介绍 \u2013 用不超过15字概括角色身份背景，不含主观评价。\n- 列3: 外貌特征 - 对NPC外貌和当前衣着的详细描述，对女性角色可包含身材描写；对男性角色无需描写。\n- 列4: 持有的重要物品 - NPC拥有的关键重要物品列表，用分号分隔。\n- 列5: 是否离场 - 判断该角色是否能直接与主角互动，填写\u201C是\u201D或\u201C否\u201D。\n- 列6: 过往经历 - 记录角色背景与关键事件，随剧情增量更新，不超过300字，超过时需压缩。",
-    initNode: "游戏初始化时为当前在场的重要人物分别插入一个条目。",
-    deleteNode: "禁止删除。",
-    updateNode: "已有角色的状态、关系、想法或经历变化时更新；若角色死亡需在姓名旁标注（已死亡）。\nSQL示例: UPDATE important_characters SET is_absent = '是', past_experience = '新增经历...' WHERE name = '角色名';",
-    insertNode: "剧情中有未记录的重要人物登场时添加。\nSQL示例: INSERT INTO important_characters (name, gender_age, brief_intro, appearance, key_items, is_absent, past_experience) VALUES ('角色名', '女/20', '简介', '外貌描述', '物品', '否', '经历');",
+    note: "记录对剧情产生作用的关键角色及其动态状态。\n\n【列定义】（0 基列号）\n- 列0: 姓名 name（必填，唯一，不可与表中已有角色重名）\n- 列1: 性别/年龄 gender_age\n- 列2: 一句话介绍 brief_intro（≤15字，仅写客观身份或事实，不含性格标签）\n- 列3: 外貌特征 appearance（客观描写外貌与当前着装）\n- 列4: 持有的重要物品 key_items（分号分隔，无则留空）\n- 列5: 是否离场 is_absent（枚举：是 / 否）\n- 列6: 过往经历 past_experience（随剧情增量更新，≤300字，超出时压缩）",
+    initNode: "故事初始化时为当前已知的重要角色分别插入条目；若开局无重要角色可留空不插行。",
+    deleteNode: "禁止。",
+    updateNode: "已有角色的状态、物品或经历变化时按 name 更新；若角色死亡须在姓名旁标注（已死亡）。\nSQL示例: UPDATE important_characters SET is_absent = '是', past_experience = '协助主角脱险后暂离城东' WHERE name = '林默';",
+    insertNode: "未记录的新重要角色登场时新增。\nSQL示例: INSERT INTO important_characters (name, gender_age, brief_intro, appearance, key_items, is_absent, past_experience) VALUES ('林默', '男/32', '城东诊所医师', '短发戴眼镜，穿浅灰外套', '旧药箱;诊所钥匙', '否', '长期在城东行医。');",
     ddl: `CREATE TABLE important_characters ( -- 重要角色表
   row_id INTEGER PRIMARY KEY, -- 行号
   name TEXT NOT NULL UNIQUE, -- 姓名

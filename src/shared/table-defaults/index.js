@@ -17,6 +17,7 @@ import { chronicleSheet } from './chronicle.js';
 import { optionsSheet } from './options.js';
 import { mateConfig } from './mate.js';
 import { romanceDefaultSheetOverrides } from './romance-overrides.js';
+import { LEGACY_TABLE_TEMPLATE_SNAPSHOTS_V147_ACU } from './legacy-v147-snapshots.js';
 
 function cloneTableDefault_ACU(value) {
   return JSON.parse(JSON.stringify(value));
@@ -172,5 +173,6 @@ export {
   questsEventsSheet,
   chronicleSheet,
   optionsSheet,
-  mateConfig
+  mateConfig,
+  LEGACY_TABLE_TEMPLATE_SNAPSHOTS_V147_ACU
 };
