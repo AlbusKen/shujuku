@@ -511,13 +511,14 @@ function resolvePromptRowWindow_ACU(
             if (rowsToProcess.length > 0) {
                 rowsToProcess.forEach((row: any, index: number) => {
                     const originalRowIndex = startIndex + index;
-                    const rowData = visibleColumns
-                        .map((column, visibleColIndex) => {
-                            const rawValue = Array.isArray(row) ? row[column.sourceIndex] : null;
-                            return `${visibleColIndex}:${escapePromptCellValue_ACU(rawValue)}`;
-                        })
-                        .join(' | ');
-                    tableDataText += `  [${originalRowIndex}] | ${rowData} |\n`;
+                    const rowObj: Record<string, string> = {};
+                    visibleColumns.forEach((column, visibleColIndex) => {
+                        const rawValue = Array.isArray(row) ? row[column.sourceIndex] : null;
+                        rowObj[String(visibleColIndex)] = (rawValue === null || rawValue === undefined)
+                            ? ''
+                            : String(rawValue);
+                    });
+                    tableDataText += `  [${originalRowIndex}] ${JSON.stringify(rowObj)}\n`;
                 });
             } else {
                 tableDataText += '  (No data rows)\n';

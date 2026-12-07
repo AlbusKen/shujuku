@@ -81,6 +81,58 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
     return result;
   }
 
+  const VALID_JSON_SIMPLE_ESCAPES_ACU = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']);
+  const HEX_4_RE_ACU = /^[0-9a-fA-F]{4}$/;
+
+  /**
+   * 字符串字面量感知的 JSON 非法转义清洗器：
+   * 仅在 JSON 双引号字符串内部扫描反斜杠 `\`：
+   * - 合法 JSON 转义（\" \\ \/ \b \f \n \r \t 与 \uXXXX）原样完整保留并正确步进；
+   * - 非法转义（如 \|、\'、\~、\ 空格、不完整 \u 或末尾孤立反斜杠）剥离多余的 `\`，保留原字符。
+   * 对合法 JSON 100% 等价无副作用。
+   */
+  export function sanitizeInvalidJsonEscapesInStrings_ACU(jsonText: string): string {
+    if (typeof jsonText !== 'string' || !jsonText || !jsonText.includes('\\')) return jsonText;
+    let result = '';
+    let inString = false;
+    for (let i = 0; i < jsonText.length; i += 1) {
+      const ch = jsonText[i];
+      if (!inString) {
+        if (ch === '"') inString = true;
+        result += ch;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        result += ch;
+        continue;
+      }
+      if (ch === '\\') {
+        if (i + 1 >= jsonText.length) {
+          // 字符串末尾孤立反斜杠：剥离多余的 \
+          continue;
+        }
+        const next = jsonText[i + 1];
+        if (VALID_JSON_SIMPLE_ESCAPES_ACU.has(next)) {
+          result += '\\' + next;
+          i += 1;
+          continue;
+        }
+        if (next === 'u' && i + 5 < jsonText.length && HEX_4_RE_ACU.test(jsonText.slice(i + 2, i + 6))) {
+          result += jsonText.slice(i, i + 6);
+          i += 5;
+          continue;
+        }
+        // 非法转义：剥离多余的 \，保留原字符
+        result += next;
+        i += 1;
+        continue;
+      }
+      result += ch;
+    }
+    return result;
+  }
+
   /** 仅在 JSON 双引号字符串外部将误写的中文全角冒号 `：` 规范为 ASCII `:`。 */
   function normalizeFullWidthColonsOutsideJsonStrings_ACU(text: string): string {
     let result = '';
@@ -309,10 +361,17 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
         const cmd = match[1];
         if (cmd === 'deleteRow') {
           if (!/^\s*\d+\s*,\s*\d+\s*$/.test(match[2])) continue;
-        } else if (counts.openBrace === 0) {
+          complete.push(stripped);
           continue;
         }
-        complete.push(stripped);
+        if (counts.openBrace === 0) {
+          continue;
+        }
+        const firstBrace = stripped.indexOf('{');
+        const sanitized = firstBrace >= 0
+          ? `${stripped.slice(0, firstBrace)}${sanitizeInvalidJsonEscapesInStrings_ACU(stripped.slice(firstBrace))}`
+          : stripped;
+        complete.push(sanitized);
       }
     }
     return complete;
@@ -641,7 +700,11 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
                 args = JSON.parse(`[${argsString}]`);
             } else {
                 const paramsPart = argsString.substring(0, firstBracket).trim();
-                let jsonPart = argsString.substring(firstBracket);
+                const rawJsonPart = argsString.substring(firstBracket);
+                const jsonPart = sanitizeInvalidJsonEscapesInStrings_ACU(rawJsonPart);
+                if (jsonPart !== rawJsonPart) {
+                    logDebug_ACU('[JSON Sanitization] Sanitized invalid escape sequences inside JSON string literals.');
+                }
                 const initialArgs = JSON.parse(`[${paramsPart.replace(/,$/, '')}]`);
                 try {
                     const jsonData = JSON.parse(jsonPart);
@@ -670,21 +733,22 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
                                 throw jsonError;
                             }
 
+                            const sanitizedPayload = sanitizeInvalidJsonEscapesInStrings_ACU(sanitizeResult.result);
                             try {
-                                const jsonData = JSON.parse(sanitizeResult.result);
+                                const jsonData = JSON.parse(sanitizedPayload);
                                 args = [...initialArgs, jsonData];
                                 if (sanitizeResult.layersApplied.length > 0) {
                                     logWarn_ACU(`[JSON Sanitization] Applied layers: ${sanitizeResult.layersApplied.join(', ')}`);
                                 }
                             } catch (sanitizedJsonError) {
-                                const looseObjectResult = coerceLooseRowObject_ACU(sanitizeResult.result);
+                                const looseObjectResult = coerceLooseRowObject_ACU(sanitizedPayload);
                                 if (looseObjectResult.success) {
                                     args = [...initialArgs, looseObjectResult.result];
                                     logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from sanitized payload via loose parsing. Keys: ${looseObjectResult.recoveredKeys.join(', ')}`);
                                 } else {
-                                    const sanitizedPreview = sanitizeResult.result.length > 400
-                                        ? `${sanitizeResult.result.slice(0, 400)}...`
-                                        : sanitizeResult.result;
+                                    const sanitizedPreview = sanitizedPayload.length > 400
+                                        ? `${sanitizedPayload.slice(0, 400)}...`
+                                        : sanitizedPayload;
                                     logWarn_ACU(`Sanitized JSON parse failed after layers [${sanitizeResult.layersApplied.join(', ') || 'none'}]: "${sanitizedPreview}"`, sanitizedJsonError);
                                     logWarn_ACU(`[JSON Sanitization] Loose row object recovery failed. Original: ${originalLooseObjectResult.error || 'Unknown'}; Sanitized: ${looseObjectResult.error || 'Unknown'}`);
                                     throw sanitizedJsonError;

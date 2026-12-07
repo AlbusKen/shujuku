@@ -620,7 +620,7 @@ describe('prepareAIInput_ACU — 显式 tableData 模式', () => {
 
     expect(result).not.toBeNull();
     expect(result!.tableDataText).toContain('[0:姓名], [1:状态]');
-    expect(result!.tableDataText).toContain('[0] | 0:助手 | 1:正常 |');
+    expect(result!.tableDataText).toContain('  [0] {"0":"助手","1":"正常"}');
     expect(result!.tableDataText).not.toContain('旧备注');
     expect(result!.tableDataText).not.toContain('不可见');
   });

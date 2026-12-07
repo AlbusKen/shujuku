@@ -56,6 +56,7 @@ import {
   extractTableEditInner_ACU,
   extractTableEditTagContent_ACU,
   parseAndApplyTableEditsToData_ACU,
+  sanitizeInvalidJsonEscapesInStrings_ACU,
   stripThinkingBlocksForTableEdit_ACU,
 } from '../../../../src/service/ai/prompt-builder/table-edit-parser';
 
@@ -259,6 +260,94 @@ describe('table-edit-parser T15 hardening', () => {
       expect(warnMessages.some(msg => msg.includes('updateRow 行号越界'))).toBe(true);
       expect(warnMessages.some(msg => msg.includes('deleteRow 行号越界'))).toBe(true);
       expect(warnMessages.some(msg => msg.includes('非数字列键 "item_name"'))).toBe(true);
+    });
+  });
+
+  describe('T21: JSON 非法转义容错与真机 AM0037 回归', () => {
+    it('真机 AM0037 含 \\| 的 insertRow 成功解析且第 5 列写入干净的 |（无反斜杠）', () => {
+      const tableData: any = {
+        sheet_0: { uid: 'sheet_0', name: '全局数据表', content: [['row_id', 'v']], updateConfig: {} },
+        sheet_1: { uid: 'sheet_1', name: '主角信息', content: [['row_id', 'v']], updateConfig: {} },
+        sheet_2: { uid: 'sheet_2', name: '角色表', content: [['row_id', 'v']], updateConfig: {} },
+        sheet_3: { uid: 'sheet_3', name: '技能表', content: [['row_id', 'v']], updateConfig: {} },
+        sheet_4: { uid: 'sheet_4', name: '物品表', content: [['row_id', 'v']], updateConfig: {} },
+        sheet_5: { uid: 'sheet_5', name: '任务表', content: [['row_id', 'v']], updateConfig: {} },
+        sheet_6: {
+          uid: 'sheet_6',
+          name: '纪要表',
+          content: [['row_id', '编码索引', '时间跨度', '摘要', '纪要正文', '关键对话', '召回标签']],
+          updateConfig: {},
+        },
+      };
+
+      const aiResponse = [
+        '<tableEdit>',
+        'insertRow(6, {"0":"AM0037","1":"2026-03-15 21:00 ~ 21:40","2":"复古旅馆密谈","3":"寒冬与莉莉交换线索。","4":"莉莉:小心五月花号","5":"实体:寒冬[主],莉莉,艾芙.aic,帕拉塞尔苏斯,五月花号,复古旅馆 \\| 概念:情报交易 \\| 重要度:milestone \\| 伏笔:旧日契约 \\| 暗指:黑潮前兆"})',
+        '</tableEdit>',
+      ].join('\n');
+
+      const result = parseAndApplyTableEditsToData_ACU(aiResponse, tableData, 'standard');
+      expect(result).toMatchObject({ success: true, appliedEdits: 1, modifiedKeys: ['sheet_6'] });
+      expect(tableData.sheet_6.content).toHaveLength(2);
+      expect(tableData.sheet_6.content[1][1]).toBe('AM0037');
+      expect(tableData.sheet_6.content[1][6]).toBe(
+        '实体:寒冬[主],莉莉,艾芙.aic,帕拉塞尔苏斯,五月花号,复古旅馆 | 概念:情报交易 | 重要度:milestone | 伏笔:旧日契约 | 暗指:黑潮前兆',
+      );
+      expect(tableData.sheet_6.content[1][6]).not.toContain('\\|');
+    });
+
+    it('混合合法转义与非法转义：精准保留 \\"、\\\\、\\\\|、\\n、\\r、\\t、\\/、\\u4e2d，安全还原 \\| 与 \\\' 等非法转义', () => {
+      const rawJson = '{"0":"引\\"号\\"","1":"路径C:\\\\dir","2":"字面反斜杠+竖线:\\\\|保留","3":"行1\\n行2\\r\\t\\/\\u4e2d","4":"非法转义:a \\| b, it\\\'s ok, \\~wave, \\ space, bad\\u123g"}';
+      const sanitized = sanitizeInvalidJsonEscapesInStrings_ACU(rawJson);
+      const parsed = JSON.parse(sanitized);
+
+      expect(parsed).toEqual({
+        '0': '引"号"',
+        '1': '路径C:\\dir',
+        '2': '字面反斜杠+竖线:\\|保留',
+        '3': '行1\n行2\r\t/中',
+        '4': "非法转义:a | b, it's ok, ~wave,  space, badu123g",
+      });
+
+      // 末尾孤立反斜杠不抛异常且安全剥离
+      expect(sanitizeInvalidJsonEscapesInStrings_ACU('{"0":"abc\\')).toBe('{"0":"abc');
+      // 合法 JSON 100% 原样返回
+      const validJson = '{"0":"a\\"b\\\\c\\\\|d\\n\\r\\t\\/\\b\\f\\u4e2d"}';
+      expect(sanitizeInvalidJsonEscapesInStrings_ACU(validJson)).toBe(validJson);
+    });
+
+    it('updateRow 含非法转义以及截断抢救路径均正常解析不退化', () => {
+      const tableData: any = {
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '纪要表',
+          content: [
+            ['row_id', '编码', '召回标签'],
+            ['1', 'AM0036', '旧标签'],
+          ],
+          updateConfig: {},
+        },
+      };
+
+      const truncatedWithInvalidEscapes = [
+        '<tableEdit>',
+        'updateRow(0, 0, {"1":"实体:寒冬[主] \\| 备注:it\\\'s updated \\\\| 保留反斜杠"})',
+        'insertRow(0, {"0":"AM0037","1":"实体:莉莉 \\| 重要度:milestone"})',
+        'insertRow(0, {"0":"AM0038","1":"截断未完',
+      ].join('\n');
+
+      // 截断抢救提取链路提前清洗非法转义并丢弃尾部残片
+      const salvaged = extractTableEditTagContent_ACU(truncatedWithInvalidEscapes);
+      expect(salvaged).toBe([
+        'updateRow(0, 0, {"1":"实体:寒冬[主] | 备注:it\'s updated \\\\| 保留反斜杠"})',
+        'insertRow(0, {"0":"AM0037","1":"实体:莉莉 | 重要度:milestone"})',
+      ].join('\n'));
+
+      // 主解析应用链路端到端写入正确
+      const result = parseAndApplyTableEditsToData_ACU(truncatedWithInvalidEscapes, tableData, 'standard');
+      expect(result).toMatchObject({ success: true, appliedEdits: 2, modifiedKeys: ['sheet_0'] });
+      expect(tableData.sheet_0.content[1][2]).toBe("实体:寒冬[主] | 备注:it's updated \\| 保留反斜杠");
+      expect(tableData.sheet_0.content[2].slice(1)).toEqual(['AM0037', '实体:莉莉 | 重要度:milestone']);
     });
   });
 });
