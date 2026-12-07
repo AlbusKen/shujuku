@@ -119,6 +119,7 @@ export interface ComparisonPerQueryResult_ACU {
   difficulty: string;
   description: string;
   currentInput: string;
+  effectiveRecentTurns: HybridAlgoQueryTurn_ACU[];
   isChitchat: boolean;
   expectedRowIds: string[];
   expectedCodes: string[];
@@ -199,12 +200,26 @@ export interface ComparisonBenchmarkOptions_ACU {
   promptTemplate?: LlmRecallPromptTemplate_ACU;
   includeBackgroundContext?: boolean;
   llmModelLabel?: string;
+  concurrency?: number;
+  contextLimit?: number;
+  llmMaxTokens?: number;
+  llmTemperature?: number;
+  onQueryComplete?: (
+    completed: number,
+    total: number,
+    result: ComparisonPerQueryResult_ACU,
+  ) => void;
 }
 
 export interface ComparisonBenchmarkReport_ACU {
   topK: number;
   llmEnabled: boolean;
   llmModelLabel: string;
+  concurrency: number;
+  contextLimit?: number;
+  llmMaxTokens?: number;
+  llmTemperature?: number;
+  maxPromptTokens: number;
   groups: {
     standard: ComparisonGroupSummary_ACU;
     stress: ComparisonGroupSummary_ACU;
@@ -222,6 +237,13 @@ export interface OpenAiBenchmarkEnvConfig_ACU {
   model: string;
   temperature: number;
   timeoutMs: number;
+  maxTokens?: number;
+  contextLimit?: number;
+  concurrency: number;
+  limit?: number;
+  reportOutPath?: string;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
 }
 
 interface RuntimeProcessLike_ACU {
@@ -592,6 +614,9 @@ function stripNonAnswerBlocks_ACU(text: string): string {
     .replace(/<self_check>[\s\S]*?<\/self_check>/gi, ' ')
     .replace(/<thought>[\s\S]*?<\/thought>/gi, ' ')
     .replace(/<thinking>[\s\S]*?<\/thinking>/gi, ' ')
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<think>[\s\S]*$/gi, ' ')
+    .replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, ' ')
     .replace(/<supplement>[\s\S]*?<\/supplement>/gi, ' ');
 }
 
@@ -670,8 +695,119 @@ export function parseLlmRecallCodes_ACU(
 }
 
 // ============================================================================
-// 4. OpenAI 兼容接口调用器（环境变量读取 + 耗时与 Token 统计）
+// 3.5 统一「酒馆正文 + 用户输入」确定性上下文补全（公平无泄题、零实体/概念污染）
 // ============================================================================
+
+export const TAVERN_RP_FALLBACK_PASSAGES_ACU: Record<'wasteland' | 'fantasy', readonly string[]> = {
+  wasteland: [
+    '黄昏的风卷着细沙掠过低矮的铁皮棚檐，发出断续而沉闷的呼啸。屋里只点着一盏昏黄的煤油小灯，灯芯在玻璃罩内微微晃动，将斑驳墙面拉出长短不一的斜影。桌角放着两只磕掉瓷边的搪瓷杯，杯壁还残留着些许温热，空气中混着尘土与旧帆布的气味。窗外天色彻底沉进灰紫色的暮霭，远处荒原空旷寂静，偶有碎砾滚落坡底。你身旁的人收回望向窗外的视线，慢条斯理地摩挲着手里的粗布袖口，神色平静地等着你开口。',
+    '午后的阳光穿过塑料布搭成的顶棚，在夯土屋地上投下一层淡白的光晕。角落里的旧风扇早已停转，只有屋外一阵紧似一阵的旱风吹得帆布帘子啪啪作响。木凳边摆着一只擦得发亮的铁皮壶，壶盖微微颤动，散出几缕白蒙蒙的热气。四周难得安静下来，连平日里最爱在院墙边打转的野雀都躲进了阴凉处歇脚。对面那人靠在斑驳的椅背上稍作喘息，随手掸去肩头沾上的灰尘，抬眼看向你，似乎正等着听你接下来的话。',
+    '夜色降临得比往常更早，厚重的云层遮住了大半边星空，只漏出几缕惨淡的月色洒在碎石空地上。屋内的炉火已经拨成暗红的炭块，噼啪轻响间驱散了荒野深夜渗进门缝的寒意。长条桌面上摊着几张卷边的旧纸，边角压着半块磨圆的鹅卵石，以免被穿堂风掀翻。屋里没有人催促，只有炭火安静燃烧的微弱声响填满空隙。坐在灯影边缘的人轻轻呼出一口气，将双手拢在暖意附近，侧过头认真望向你，静候你的回应。',
+    '清晨的薄雾贴着荒草地缓缓散开，露水打湿了院门外歪斜的路标，在初升的日光里泛出微弱亮意。棚屋里的空气还带着昨夜残留的微凉，几缕淡烟从灶台烟囱笔直升向灰蓝色的天际。简陋的木架上整整齐齐叠着洗褪色的旧外套，风从半掩的木窗吹进来，拂得窗帘轻轻摆动。趁着白日里的喧嚣尚未涌起，屋里这片刻清静显得格外难得。你面前的人顺手理了理袖口，放缓呼吸在长凳上坐稳，目光温和地落回你身上。',
+  ],
+  fantasy: [
+    '细雨悄无声息地敲打着高挑的拱形玻璃窗，水痕沿着铅条窗格蜿蜒滑落，将窗外朦胧的街灯揉成一片温暖的昏黄。客厅壁炉里的松木烧得正旺，淡雅的树脂香气混合着红茶的微苦在室内缓缓弥漫。长绒地毯吸收了所有脚步声，只有墙角那座老式摆钟一板一眼地滴答走动，提醒着夜色已深。坐在扶手椅里的人轻轻放下描金瓷杯，瓷底与托盘相碰发出一声清脆轻响，随后抬起眼帘静静凝视着你，等待着你继续往下说。',
+    '午后的斜阳穿过庭院里的常青藤架，将细碎的金色光斑洒在青石回廊上。微风拂过修剪整齐的灌木丛，带来一阵清淡的草叶气息，几片落瓣打着旋儿滑过石阶，最终停在喷泉干涸的边缘。廊下的藤椅旁摆着一只雕花铜盘，茶壶里的琥珀色茶汤正冒着细细的袅袅轻烟。四下静谧安详，唯有远处檐角风铃偶尔发出一两声清越脆响。你身侧的人指尖轻叩桌面，神情沉静而专注，微微倾身过来，准备聆听你的想法。',
+    '暮色四合之际，长廊两侧的黄铜壁灯依次亮起，暖橘色的烛影在深色胡桃木护墙板上轻轻摇曳。厚重的天鹅绒帷幔半掩着露台，将晚风里微凉的湿意挡在屋外，只留下一室沉稳而柔和的静谧。橡木圆桌上铺着素雅的亚麻桌布，几支未燃尽的蜂蜡高烛静静立在银色烛台中央，火苗随气流微微倾斜。此刻四周并无旁人打扰，对面的人合上手中那册空白笔记本，眉眼舒展地望向你，礼貌而耐心地候着你开口。',
+    '晨光沿着石砌露台缓缓漫进书房，照亮空气里细微浮动的尘埃，连书架顶层陈旧的皮面烫金纹路也镀上了一层柔和浅金。窗外海风轻缓地穿过花园树冠，枝叶沙沙作响，夹杂着远处集市尚未喧闹起来的零星人声。雕花木案边放着一盏刚沏好的花草茶，清润的热气在微凉晨风中迅速消散。在这段难得的宁静晨光里，坐在窗畔软椅中的人缓缓收回眺望天际的目光，唇角带着一抹淡然浅笑，安静等着你的下一句话。',
+  ],
+};
+
+function hashDeterministicIndex_ACU(seed: string, modulo: number): number {
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return Math.abs(hash >>> 0) % Math.max(1, modulo);
+}
+
+/**
+ * 为尚未包含酒馆助手正文楼层的评测题生成确定性的沉浸式场景 RP 正文段落（约 175~190 字）：
+ * - 按数据集（废土/奇幻）与题号稳定选取氛围描写；
+ * - 严禁泄露任何目标纪要编码、目标事件答案、角色/地点实体或基础概念词，确保三路对比绝对公平。
+ */
+export function buildTavernStoryPassage_ACU(
+  tc: Pick<ComparisonQueryCase_ACU, 'id' | 'dataset'>,
+): string {
+  const pool =
+    tc.dataset === 'fantasy'
+      ? TAVERN_RP_FALLBACK_PASSAGES_ACU.fantasy
+      : TAVERN_RP_FALLBACK_PASSAGES_ACU.wasteland;
+  const idx = hashDeterministicIndex_ACU(`${tc.dataset}:${tc.id}`, pool.length);
+  return pool[idx];
+}
+
+/**
+ * 确保 120 题中每一题都具备「上一轮酒馆助手正文（role: 'assistant'）+ 用户输入」同口径输入：
+ * - 若题目已有非空 assistant 楼层，原样保留全部 recentTurns；
+ * - 若题目缺少 assistant 楼层，追加确定性的零泄题场景 RP 正文作为 assistant 楼层。
+ */
+export function ensureTavernStoryContextForQuery_ACU(
+  tc: Pick<ComparisonQueryCase_ACU, 'id' | 'dataset' | 'recentTurns'>,
+): HybridAlgoQueryTurn_ACU[] {
+  const existing = (Array.isArray(tc.recentTurns) ? tc.recentTurns : [])
+    .filter((turn) => turn && typeof turn.text === 'string' && turn.text.trim().length > 0)
+    .map((turn) => ({
+      role: turn.role,
+      text: turn.text.trim(),
+    }));
+
+  const hasAssistantTurn = existing.some(
+    (turn) => String(turn.role || '').trim().toLowerCase() === 'assistant',
+  );
+  if (hasAssistantTurn) {
+    return existing;
+  }
+
+  return [
+    ...existing,
+    {
+      role: 'assistant',
+      text: buildTavernStoryPassage_ACU(tc),
+    },
+  ];
+}
+
+/**
+ * 为旧稀疏 BM25 引擎构建与 `hybrid_algo` / `llm_recall` 同口径的「酒馆正文（近 2 轮）+ 用户输入」合并查询文本。
+ */
+export function buildLegacySparseQueryText_ACU(
+  currentInput: string,
+  recentTurns: readonly HybridAlgoQueryTurn_ACU[],
+): string {
+  const parts = recentTurns
+    .slice(-2)
+    .map((t) => String(t?.text || '').trim())
+    .filter(Boolean);
+  const trimmedInput = String(currentInput || '').trim();
+  if (trimmedInput) {
+    parts.push(trimmedInput);
+  }
+  return parts.join('\n');
+}
+
+// ============================================================================
+// 4. OpenAI 兼容接口调用器（环境变量读取 + 并发重试 + 耗时与 Token 统计）
+// ============================================================================
+
+function parseOptionalPositiveInt_ACU(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.floor(num);
+}
+
+function parseOptionalNonNegativeInt_ACU(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) return undefined;
+  return Math.floor(num);
+}
 
 export function resolveOpenAiBenchmarkConfigFromEnv_ACU(
   env?: Record<string, string | undefined>,
@@ -687,6 +823,13 @@ export function resolveOpenAiBenchmarkConfigFromEnv_ACU(
 
   const temperatureRaw = Number(sourceEnv.ACU_LLM_BENCHMARK_TEMPERATURE ?? '0');
   const timeoutRaw = Number(sourceEnv.ACU_LLM_BENCHMARK_TIMEOUT_MS ?? '60000');
+  const maxTokens = parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_MAX_TOKENS);
+  const contextLimit = parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_CONTEXT_LIMIT);
+  const concurrency = parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_CONCURRENCY) ?? 1;
+  const limit = parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_LIMIT);
+  const reportOutRaw = String(sourceEnv.ACU_LLM_BENCHMARK_OUT || '').trim();
+  const reportOutPath = reportOutRaw || undefined;
+  const maxRetries = parseOptionalNonNegativeInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_MAX_RETRIES);
 
   return {
     baseUrl,
@@ -694,6 +837,12 @@ export function resolveOpenAiBenchmarkConfigFromEnv_ACU(
     model,
     temperature: Number.isFinite(temperatureRaw) ? temperatureRaw : 0,
     timeoutMs: Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 60000,
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(contextLimit !== undefined ? { contextLimit } : {}),
+    concurrency,
+    ...(limit !== undefined ? { limit } : {}),
+    ...(reportOutPath !== undefined ? { reportOutPath } : {}),
+    ...(maxRetries !== undefined ? { maxRetries } : {}),
   };
 }
 
@@ -705,68 +854,182 @@ export function normalizeChatCompletionsEndpoint_ACU(baseUrl: string): string {
   return `${trimmed}/chat/completions`;
 }
 
+/**
+ * 粗估消息组 Token 数（中文约 1 字 ≈ 1 token，ASCII 约 4 字符 ≈ 1 token），用于发送前上下文预算校验。
+ */
+export function estimateMessagesTokenCount_ACU(messages: readonly LlmChatMessage_ACU[]): number {
+  let total = 0;
+  for (const msg of messages) {
+    const content = String(msg?.content || '');
+    let cjk = 0;
+    for (let i = 0; i < content.length; i += 1) {
+      if (content.charCodeAt(i) > 0x7f) cjk += 1;
+    }
+    const ascii = content.length - cjk;
+    total += cjk + Math.ceil(ascii / 4) + 6;
+  }
+  return total;
+}
+
+class BenchmarkHttpError_ACU extends Error {
+  status: number;
+  retryable: boolean;
+  retryAfterMs?: number;
+
+  constructor(message: string, status: number, retryable: boolean, retryAfterMs?: number) {
+    super(message);
+    this.name = 'BenchmarkHttpError_ACU';
+    this.status = status;
+    this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function isRetryableStatus_ACU(status: number): boolean {
+  return status === 429 || status === 408 || status >= 500;
+}
+
+function parseRetryAfterMs_ACU(headerValue: string | null | undefined): number | undefined {
+  if (!headerValue) return undefined;
+  const seconds = Number(headerValue.trim());
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(30000, Math.floor(seconds * 1000));
+  }
+  return undefined;
+}
+
+function isRetryableError_ACU(err: unknown): { retryable: boolean; retryAfterMs?: number } {
+  if (err instanceof BenchmarkHttpError_ACU) {
+    return { retryable: err.retryable, retryAfterMs: err.retryAfterMs };
+  }
+  if (err instanceof Error) {
+    if (err.name === 'AbortError' || /timeout|aborted|fetch failed|network|econnreset|etimedout/i.test(err.message)) {
+      return { retryable: true };
+    }
+  }
+  return { retryable: false };
+}
+
+function sleepMs_ACU(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export function createOpenAiLlmRecallInvoker_ACU(
   config: OpenAiBenchmarkEnvConfig_ACU,
   fetchImpl?: typeof fetch,
 ): LlmRecallInvoker_ACU {
   const endpoint = normalizeChatCompletionsEndpoint_ACU(config.baseUrl);
   const effectiveFetch = fetchImpl ?? globalThis.fetch;
+  const maxRetries =
+    typeof config.maxRetries === 'number' && Number.isFinite(config.maxRetries) && config.maxRetries >= 0
+      ? Math.floor(config.maxRetries)
+      : 3;
+  const retryBaseDelayMs =
+    typeof config.retryBaseDelayMs === 'number' &&
+    Number.isFinite(config.retryBaseDelayMs) &&
+    config.retryBaseDelayMs >= 0
+      ? config.retryBaseDelayMs
+      : 1000;
 
   return async (request: LlmRecallInvokeRequest_ACU): Promise<LlmRecallInvokeResponse_ACU> => {
-    const start = performance.now();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), config.timeoutMs);
-
-    try {
-      const response = await effectiveFetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${config.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: config.model,
-          messages: request.messages,
-          temperature: config.temperature,
-        }),
-        signal: controller.signal,
-      });
-
-      const elapsedMs = performance.now() - start;
-      if (!response.ok) {
-        const errorText = await response.text().catch(() => '');
+    if (
+      typeof config.contextLimit === 'number' &&
+      Number.isFinite(config.contextLimit) &&
+      config.contextLimit > 0
+    ) {
+      const estimatedInputTokens = estimateMessagesTokenCount_ACU(request.messages);
+      if (estimatedInputTokens > config.contextLimit) {
         throw new Error(
-          `HTTP ${response.status} ${response.statusText}${errorText ? `: ${errorText.slice(0, 240)}` : ''}`,
+          `Estimated prompt tokens (${estimatedInputTokens}) exceed contextLimit (${config.contextLimit}) for query ${request.queryId}`,
         );
       }
-
-      const payload = (await response.json()) as {
-        model?: string;
-        choices?: { message?: { content?: string } }[];
-        usage?: {
-          prompt_tokens?: number;
-          completion_tokens?: number;
-          total_tokens?: number;
-        };
-      };
-
-      const content = String(payload?.choices?.[0]?.message?.content ?? '');
-      const promptTokens = Number(payload?.usage?.prompt_tokens ?? 0) || 0;
-      const completionTokens = Number(payload?.usage?.completion_tokens ?? 0) || 0;
-      const totalTokens =
-        Number(payload?.usage?.total_tokens ?? promptTokens + completionTokens) || 0;
-
-      return {
-        content,
-        latencyMs: elapsedMs,
-        promptTokens,
-        completionTokens,
-        totalTokens,
-        model: payload?.model || config.model,
-      };
-    } finally {
-      clearTimeout(timer);
     }
+
+    const requestBody: Record<string, unknown> = {
+      model: config.model,
+      messages: request.messages,
+      temperature: config.temperature,
+    };
+    if (
+      typeof config.maxTokens === 'number' &&
+      Number.isFinite(config.maxTokens) &&
+      config.maxTokens > 0
+    ) {
+      requestBody.max_tokens = Math.floor(config.maxTokens);
+    }
+
+    const serializedBody = JSON.stringify(requestBody);
+    const totalStart = performance.now();
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+
+      try {
+        const response = await effectiveFetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${config.apiKey}`,
+          },
+          body: serializedBody,
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          const errorText = await response.text().catch(() => '');
+          const retryAfterMs = parseRetryAfterMs_ACU(
+            typeof response.headers?.get === 'function' ? response.headers.get('retry-after') : null,
+          );
+          throw new BenchmarkHttpError_ACU(
+            `HTTP ${response.status} ${response.statusText}${errorText ? `: ${errorText.slice(0, 300)}` : ''}`,
+            response.status,
+            isRetryableStatus_ACU(response.status),
+            retryAfterMs,
+          );
+        }
+
+        const payload = (await response.json()) as {
+          model?: string;
+          choices?: { message?: { content?: string | null; reasoning_content?: string | null } }[];
+          usage?: {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            total_tokens?: number;
+          };
+        };
+
+        const elapsedMs = performance.now() - totalStart;
+        // 严格只读取最终 message.content，绝不将 reasoning_content 混入解析正文
+        const content = String(payload?.choices?.[0]?.message?.content ?? '');
+        const promptTokens = Number(payload?.usage?.prompt_tokens ?? 0) || 0;
+        const completionTokens = Number(payload?.usage?.completion_tokens ?? 0) || 0;
+        const totalTokens =
+          Number(payload?.usage?.total_tokens ?? promptTokens + completionTokens) || 0;
+
+        return {
+          content,
+          latencyMs: elapsedMs,
+          promptTokens,
+          completionTokens,
+          totalTokens,
+          model: payload?.model || config.model,
+        };
+      } catch (err) {
+        const { retryable, retryAfterMs } = isRetryableError_ACU(err);
+        if (!retryable || attempt >= maxRetries) {
+          throw err;
+        }
+        const backoffMs =
+          retryAfterMs ?? Math.min(15000, retryBaseDelayMs * Math.pow(2, attempt));
+        await sleepMs_ACU(backoffMs);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    throw new Error(`Unexpected retry loop exit for query ${request.queryId}`);
   };
 }
 
@@ -849,7 +1112,7 @@ function evaluateRankedOutcome_ACU(params: {
       hitAtK: null,
       firstHitRank: null,
       mrr: null,
-      falsePositive: rankedRowIds.length > 0 || rankedCodes.length > 0,
+      falsePositive: error ? null : rankedRowIds.length > 0 || rankedCodes.length > 0,
       latencyMs,
       promptTokens,
       completionTokens,
@@ -1001,6 +1264,10 @@ function classifyQueryDiff_ACU(
   legacy: EnginePerQueryOutcome_ACU,
   llm?: EnginePerQueryOutcome_ACU,
 ): { diffTag: string; hasDifference: boolean } {
+  if (llm?.error) {
+    return { diffTag: 'LLM调用失败(跳过对比)', hasDifference: true };
+  }
+
   if (isChitchat) {
     const hFp = hybrid.falsePositive === true;
     const lFp = legacy.falsePositive === true;
@@ -1161,10 +1428,16 @@ export async function runComparisonBenchmark_ACU(
     promptTemplate = 'time_recall',
     includeBackgroundContext = true,
     llmModelLabel = llmInvoker ? 'custom-llm' : '未启用 (仅本地双路)',
+    concurrency = 1,
+    contextLimit,
+    llmMaxTokens,
+    llmTemperature,
+    onQueryComplete,
   } = options;
 
   const effectiveTopK = Math.max(1, Math.floor(Number(topK) || DEFAULT_BENCHMARK_TOP_K_ACU));
   const retrievalLimit = Math.max(20, effectiveTopK);
+  const effectiveConcurrency = Math.max(1, Math.floor(Number(concurrency) || 1));
   const llmEnabled = typeof llmInvoker === 'function';
 
   clearConfidencePoolCache_ACU();
@@ -1197,10 +1470,13 @@ export async function runComparisonBenchmark_ACU(
     });
   }
 
-  const perQueryResults: ComparisonPerQueryResult_ACU[] = [];
+  const perQueryResults: ComparisonPerQueryResult_ACU[] = new Array(queries.length);
   let resolvedModelLabel = llmModelLabel;
+  let completedCount = 0;
+  let fatalLlmError: string | null = null;
 
-  for (const tc of queries) {
+  const evaluateSingleQuery = async (index: number): Promise<void> => {
+    const tc = queries[index];
     const meta = datasetMeta.get(tc.dataset);
     if (!meta) {
       throw new Error(`Dataset "${tc.dataset}" not found in options.datasets for query "${tc.id}"`);
@@ -1220,12 +1496,15 @@ export async function runComparisonBenchmark_ACU(
             .map((rowId) => meta.mapping.rowIdToCode.get(rowId) || '')
             .filter(Boolean);
 
+    // 统一「一段酒馆正文 + 用户输入」同口径输入（缺省 assistant 楼层由确定性零泄题场景正文补全）
+    const effectiveRecentTurns = ensureTavernStoryContextForQuery_ACU(tc);
+
     // 1. 纯算法引擎（hybrid_algo）
     const hybridStart = performance.now();
     const hybridResult = runHybridAlgoRecall_ACU({
       tableData: meta.tableData,
       currentInput: tc.currentInput,
-      recentTurns: tc.recentTurns,
+      recentTurns: effectiveRecentTurns,
       locationHint: tc.locationHint,
       config: {
         resultCount: retrievalLimit,
@@ -1248,10 +1527,11 @@ export async function runComparisonBenchmark_ACU(
       latencyMs: hybridLatency,
     });
 
-    // 2. 旧稀疏检索对照（legacy_sparse BM25）
+    // 2. 旧稀疏检索对照（legacy_sparse BM25，合并近 2 轮酒馆正文 + 用户输入保持同口径输入）
+    const legacyQueryText = buildLegacySparseQueryText_ACU(tc.currentInput, effectiveRecentTurns);
     const legacyStart = performance.now();
     const legacyResults = sparseSearchBm25_ACU(
-      tc.currentInput,
+      legacyQueryText,
       meta.legacyCandidates,
       retrievalLimit,
       tc.dataset,
@@ -1275,56 +1555,7 @@ export async function runComparisonBenchmark_ACU(
     // 3. 真实 / Mock LLM 逻辑召回（llm_recall）
     let llmOutcome: EnginePerQueryOutcome_ACU | undefined;
     if (llmEnabled && llmInvoker) {
-      const messages = buildLlmRecallMessages_ACU(
-        {
-          currentInput: tc.currentInput,
-          recentTurns: tc.recentTurns,
-          locationHint: tc.locationHint,
-          backgroundContext: meta.backgroundText,
-          topK: effectiveTopK,
-        },
-        meta.chronicleIndexText,
-        promptTemplate,
-      );
-
-      const llmStart = performance.now();
-      try {
-        const resp = await llmInvoker({
-          queryId: tc.id,
-          dataset: tc.dataset,
-          messages,
-          topK: effectiveTopK,
-          validCodes: meta.mapping.validCodes,
-        });
-        const measuredLatency =
-          typeof resp.latencyMs === 'number' && Number.isFinite(resp.latencyMs)
-            ? resp.latencyMs
-            : performance.now() - llmStart;
-        if (resp.model) {
-          resolvedModelLabel = resp.model;
-        }
-        const parsedCodes = parseLlmRecallCodes_ACU(resp.content, meta.mapping.validCodes);
-        const parsedRowIds = parsedCodes.map(
-          (code) => meta.mapping.codeToRowId.get(code) || code,
-        );
-        llmOutcome = evaluateRankedOutcome_ACU({
-          engine: 'llm_recall',
-          rankedRowIds: parsedRowIds,
-          rankedCodes: parsedCodes,
-          expectedRowIds,
-          expectedCodes,
-          isChitchat,
-          topK: effectiveTopK,
-          latencyMs: measuredLatency,
-          promptTokens: resp.promptTokens ?? 0,
-          completionTokens: resp.completionTokens ?? 0,
-          totalTokens:
-            resp.totalTokens ?? (resp.promptTokens ?? 0) + (resp.completionTokens ?? 0),
-          rawResponse: resp.content,
-        });
-      } catch (err) {
-        const measuredLatency = performance.now() - llmStart;
-        const message = err instanceof Error ? err.message : String(err);
+      if (fatalLlmError) {
         llmOutcome = evaluateRankedOutcome_ACU({
           engine: 'llm_recall',
           rankedRowIds: [],
@@ -1333,9 +1564,75 @@ export async function runComparisonBenchmark_ACU(
           expectedCodes,
           isChitchat,
           topK: effectiveTopK,
-          latencyMs: measuredLatency,
-          error: message,
+          latencyMs: 0,
+          error: `已中止(${fatalLlmError})`,
         });
+      } else {
+        const messages = buildLlmRecallMessages_ACU(
+          {
+            currentInput: tc.currentInput,
+            recentTurns: effectiveRecentTurns,
+            locationHint: tc.locationHint,
+            backgroundContext: meta.backgroundText,
+            topK: effectiveTopK,
+          },
+          meta.chronicleIndexText,
+          promptTemplate,
+        );
+
+        const llmStart = performance.now();
+        try {
+          const resp = await llmInvoker({
+            queryId: tc.id,
+            dataset: tc.dataset,
+            messages,
+            topK: effectiveTopK,
+            validCodes: meta.mapping.validCodes,
+          });
+          const measuredLatency =
+            typeof resp.latencyMs === 'number' && Number.isFinite(resp.latencyMs)
+              ? resp.latencyMs
+              : performance.now() - llmStart;
+          if (resp.model) {
+            resolvedModelLabel = resp.model;
+          }
+          const parsedCodes = parseLlmRecallCodes_ACU(resp.content, meta.mapping.validCodes);
+          const parsedRowIds = parsedCodes.map(
+            (code) => meta.mapping.codeToRowId.get(code) || code,
+          );
+          llmOutcome = evaluateRankedOutcome_ACU({
+            engine: 'llm_recall',
+            rankedRowIds: parsedRowIds,
+            rankedCodes: parsedCodes,
+            expectedRowIds,
+            expectedCodes,
+            isChitchat,
+            topK: effectiveTopK,
+            latencyMs: measuredLatency,
+            promptTokens: resp.promptTokens ?? 0,
+            completionTokens: resp.completionTokens ?? 0,
+            totalTokens:
+              resp.totalTokens ?? (resp.promptTokens ?? 0) + (resp.completionTokens ?? 0),
+            rawResponse: resp.content,
+          });
+        } catch (err) {
+          const measuredLatency = performance.now() - llmStart;
+          const message = err instanceof Error ? err.message : String(err);
+          if (!fatalLlmError && /\bHTTP\s+(401|402)\b/i.test(message)) {
+            fatalLlmError = message;
+          }
+          llmOutcome = evaluateRankedOutcome_ACU({
+            engine: 'llm_recall',
+            rankedRowIds: [],
+            rankedCodes: [],
+            expectedRowIds,
+            expectedCodes,
+            isChitchat,
+            topK: effectiveTopK,
+            latencyMs: measuredLatency,
+            error: message,
+          });
+        }
       }
     }
 
@@ -1346,7 +1643,7 @@ export async function runComparisonBenchmark_ACU(
       llmOutcome,
     );
 
-    perQueryResults.push({
+    const resultEntry: ComparisonPerQueryResult_ACU = {
       id: tc.id,
       suite: tc.suite,
       dataset: tc.dataset,
@@ -1354,6 +1651,7 @@ export async function runComparisonBenchmark_ACU(
       difficulty: tc.difficulty,
       description: tc.description,
       currentInput: tc.currentInput,
+      effectiveRecentTurns,
       isChitchat,
       expectedRowIds,
       expectedCodes,
@@ -1365,8 +1663,37 @@ export async function runComparisonBenchmark_ACU(
       },
       diffTag,
       hasDifference,
+    };
+
+    perQueryResults[index] = resultEntry;
+    completedCount += 1;
+    if (typeof onQueryComplete === 'function') {
+      onQueryComplete(completedCount, queries.length, resultEntry);
+    }
+  };
+
+  if (effectiveConcurrency <= 1 || queries.length <= 1) {
+    for (let i = 0; i < queries.length; i += 1) {
+      await evaluateSingleQuery(i);
+    }
+  } else {
+    let nextIndex = 0;
+    const workerCount = Math.min(effectiveConcurrency, queries.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const current = nextIndex;
+        nextIndex += 1;
+        if (current >= queries.length) break;
+        await evaluateSingleQuery(current);
+      }
     });
+    await Promise.all(workers);
   }
+
+  const maxPromptTokens = perQueryResults.reduce(
+    (max, r) => Math.max(max, r.engines.llm_recall?.promptTokens ?? 0),
+    0,
+  );
 
   const standardResults = perQueryResults.filter((r) => r.suite === 'standard');
   const stressResults = perQueryResults.filter((r) => r.suite === 'stress');
@@ -1399,6 +1726,11 @@ export async function runComparisonBenchmark_ACU(
     topK: effectiveTopK,
     llmEnabled,
     llmModelLabel: resolvedModelLabel,
+    concurrency: effectiveConcurrency,
+    ...(contextLimit !== undefined ? { contextLimit } : {}),
+    ...(llmMaxTokens !== undefined ? { llmMaxTokens } : {}),
+    ...(llmTemperature !== undefined ? { llmTemperature } : {}),
+    maxPromptTokens,
     groups,
     stressByCategory,
     perQueryResults,
@@ -1480,9 +1812,23 @@ export function formatComparisonReportMarkdown_ACU(
     `- **评测规模**: 常规结构化正例 ${report.groups.standard.positiveCount} 题 + 纯闲聊抗噪 ${report.groups.standard.chitchatCount} 题 + 高难加压 ${report.groups.stress.queryCount} 题 = 共 ${report.groups.all.queryCount} 题`,
   );
   lines.push(
-    '- **公平对照口径**: 正例排序均关闭近期保底（`recentFixedCount=0`）并采用统一候选上限；闲聊抗噪启用默认 `recentFixedCount=3` 检验 `rankedRowIds` 为空；LLM 仅获取真实世界书「纪要索引」目录（概览 + 编码索引，不泄露正文/对话/召回标签）',
+    '- **公平对照口径（统一「酒馆正文 + 用户输入」）**: 全部题目均以一致的「上一轮酒馆助手正文（缺省助手楼层由确定性零泄题场景 RP 正文补全）+ 本轮用户输入」同时送入三路引擎——`hybrid_algo` 接收 `recentTurns + currentInput`（正例 `recentFixedCount=0`，闲聊 `recentFixedCount=3` 验空）；`legacy_sparse` 合并近 2 轮酒馆正文与用户输入做稀疏 BM25；`llm_recall` 接收 `$7`（酒馆正文/前文）+ `$8`（用户输入）+ `$5`（真实世界书「纪要索引」目录：仅概览 + 编码索引，不泄露正文/对话/召回标签）',
   );
-  lines.push(`- **LLM 对照状态**: ${report.llmEnabled ? `已启用 (\`${report.llmModelLabel}\`)` : '未配置 API Key（仅运行本地两路对照）'}`);
+  const llmParamBits: string[] = [];
+  if (report.llmTemperature !== undefined) llmParamBits.push(`temperature=${report.llmTemperature}`);
+  if (report.llmMaxTokens !== undefined) llmParamBits.push(`max_tokens=${report.llmMaxTokens}`);
+  if (report.contextLimit !== undefined) {
+    const budgetNote =
+      report.maxPromptTokens > 0
+        ? ` (实测峰值输入 ${report.maxPromptTokens} / ${report.contextLimit} tokens)`
+        : '';
+    llmParamBits.push(`contextLimit=${report.contextLimit}${budgetNote}`);
+  }
+  if (report.concurrency > 1) llmParamBits.push(`concurrency=${report.concurrency}`);
+  const llmParamSuffix = llmParamBits.length > 0 ? ` [${llmParamBits.join(', ')}]` : '';
+  lines.push(
+    `- **LLM 对照状态**: ${report.llmEnabled ? `已启用 (\`${report.llmModelLabel}\`)${llmParamSuffix}` : '未配置 API Key（仅运行本地两路对照）'}`,
+  );
   lines.push('');
 
   const groupList: ComparisonGroupSummary_ACU[] = [
@@ -1497,14 +1843,14 @@ export function formatComparisonReportMarkdown_ACU(
     lines.push('');
     if (hasCustomKColumn) {
       lines.push(
-        `| 引擎 | Recall@5 | Recall@10 | Recall@20 | Recall@${k} | MRR | 闲聊假阳性率 | 平均延迟 (ms) | Token 消耗 |`,
+        `| 引擎 | Recall@5 | Recall@10 | Recall@20 | Recall@${k} | MRR | 闲聊假阳性率 | 平均延迟 (ms) | Token 消耗 | 错误数 |`,
       );
-      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     } else {
       lines.push(
-        '| 引擎 | Recall@5 | Recall@10 | Recall@20 | MRR | 闲聊假阳性率 | 平均延迟 (ms) | Token 消耗 |',
+        '| 引擎 | Recall@5 | Recall@10 | Recall@20 | MRR | 闲聊假阳性率 | 平均延迟 (ms) | Token 消耗 | 错误数 |',
       );
-      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     }
 
     const orderedMetrics: EngineGroupMetrics_ACU[] = [
@@ -1526,13 +1872,14 @@ export function formatComparisonReportMarkdown_ACU(
       );
       const latencyCell = `${m.avgLatencyMs.toFixed(2)} ms`;
       const tokensCell = formatTokensCell_ACU(m);
+      const errorCell = String(m.errorCount);
       if (hasCustomKColumn) {
         lines.push(
-          `| ${formatEngineDisplayName_ACU(m.engine)} | ${r5Cell} | ${r10Cell} | ${r20Cell} | ${rKCell} | ${mrrCell} | ${fpCell} | ${latencyCell} | ${tokensCell} |`,
+          `| ${formatEngineDisplayName_ACU(m.engine)} | ${r5Cell} | ${r10Cell} | ${r20Cell} | ${rKCell} | ${mrrCell} | ${fpCell} | ${latencyCell} | ${tokensCell} | ${errorCell} |`,
         );
       } else {
         lines.push(
-          `| ${formatEngineDisplayName_ACU(m.engine)} | ${r5Cell} | ${r10Cell} | ${r20Cell} | ${mrrCell} | ${fpCell} | ${latencyCell} | ${tokensCell} |`,
+          `| ${formatEngineDisplayName_ACU(m.engine)} | ${r5Cell} | ${r10Cell} | ${r20Cell} | ${mrrCell} | ${fpCell} | ${latencyCell} | ${tokensCell} | ${errorCell} |`,
         );
       }
     }
@@ -1608,11 +1955,34 @@ export function buildEnvSetupGuide_ACU(): string {
     "    $env:ACU_LLM_BENCHMARK_BASE_URL='https://api.openai.com/v1'",
     "    $env:ACU_LLM_BENCHMARK_API_KEY='sk-xxxx'",
     "    $env:ACU_LLM_BENCHMARK_MODEL='gpt-4o-mini'",
+    "    $env:ACU_LLM_BENCHMARK_TEMPERATURE='1'           # 可选",
+    "    $env:ACU_LLM_BENCHMARK_MAX_TOKENS='8196'         # 可选",
+    "    $env:ACU_LLM_BENCHMARK_CONTEXT_LIMIT='120000'    # 可选",
+    "    $env:ACU_LLM_BENCHMARK_CONCURRENCY='6'           # 可选，默认 1",
+    "    $env:ACU_LLM_BENCHMARK_LIMIT='1'                 # 可选，冒烟限制题数",
+    "    $env:ACU_LLM_BENCHMARK_OUT='path/to/report.md'   # 可选，写出完整 Markdown 报表",
     '  Bash:',
     '    export ACU_LLM_BENCHMARK_BASE_URL="https://api.openai.com/v1"',
     '    export ACU_LLM_BENCHMARK_API_KEY="sk-xxxx"',
     '    export ACU_LLM_BENCHMARK_MODEL="gpt-4o-mini"',
   ].join('\n');
+}
+
+async function writeReportToFile_ACU(filePath: string, content: string): Promise<void> {
+  const fsModuleId = 'node:fs/promises';
+  const pathModuleId = 'node:path';
+  const fsMod = (await import(fsModuleId)) as {
+    mkdir: (path: string, options?: { recursive?: boolean }) => Promise<string | undefined>;
+    writeFile: (path: string, data: string, encoding: string) => Promise<void>;
+  };
+  const pathMod = (await import(pathModuleId)) as {
+    dirname: (path: string) => string;
+  };
+  const dir = pathMod.dirname(filePath);
+  if (dir) {
+    await fsMod.mkdir(dir, { recursive: true });
+  }
+  await fsMod.writeFile(filePath, content, 'utf8');
 }
 
 export async function runCliBenchmark_ACU(
@@ -1621,9 +1991,17 @@ export async function runCliBenchmark_ACU(
   const wasteland = buildWastelandDataset_ACU();
   const fantasy = buildFantasyMysteryDataset_ACU();
   const datasets = { wasteland, fantasy };
-  const queries = buildAllComparisonQueryCases_ACU(datasets);
+  const allQueries = buildAllComparisonQueryCases_ACU(datasets);
 
-  const envConfig = resolveOpenAiBenchmarkConfigFromEnv_ACU(env);
+  const sourceEnv = env ?? getRuntimeProcess_ACU()?.env ?? {};
+  const envConfig = resolveOpenAiBenchmarkConfigFromEnv_ACU(sourceEnv);
+  const limit = envConfig?.limit ?? parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_LIMIT);
+  const queries = limit !== undefined ? allQueries.slice(0, limit) : allQueries;
+  const concurrency =
+    envConfig?.concurrency ?? parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_CONCURRENCY) ?? 1;
+  const reportOutPath =
+    envConfig?.reportOutPath ?? (String(sourceEnv.ACU_LLM_BENCHMARK_OUT || '').trim() || undefined);
+
   let llmInvoker: LlmRecallInvoker_ACU | null = null;
   let llmModelLabel = '未启用 (仅本地双路)';
 
@@ -1631,14 +2009,13 @@ export async function runCliBenchmark_ACU(
     llmInvoker = createOpenAiLlmRecallInvoker_ACU(envConfig);
     llmModelLabel = envConfig.model;
     console.log(
-      `[LLM Benchmark] 已启用真实 LLM 对照：model=${envConfig.model}, endpoint=${normalizeChatCompletionsEndpoint_ACU(envConfig.baseUrl)}`,
+      `[LLM Benchmark] 已启用真实 LLM 对照：model=${envConfig.model}, endpoint=${normalizeChatCompletionsEndpoint_ACU(envConfig.baseUrl)}, temp=${envConfig.temperature}, max_tokens=${envConfig.maxTokens ?? 'default'}, contextLimit=${envConfig.contextLimit ?? 'unset'}, concurrency=${concurrency}, queries=${queries.length}`,
     );
   } else {
     console.log(buildEnvSetupGuide_ACU());
     console.log('');
   }
 
-  const sourceEnv = env ?? getRuntimeProcess_ACU()?.env ?? {};
   const topKRaw = Number(sourceEnv.ACU_LLM_BENCHMARK_TOP_K);
   const cliTopK =
     Number.isFinite(topKRaw) && topKRaw >= 1 ? Math.floor(topKRaw) : DEFAULT_BENCHMARK_TOP_K_ACU;
@@ -1649,7 +2026,33 @@ export async function runCliBenchmark_ACU(
     llmInvoker,
     topK: cliTopK,
     llmModelLabel,
+    concurrency,
+    contextLimit: envConfig?.contextLimit,
+    llmMaxTokens: envConfig?.maxTokens,
+    llmTemperature: envConfig?.temperature,
+    onQueryComplete: envConfig
+      ? (completed, total, res) => {
+          const llm = res.engines.llm_recall;
+          const status = llm?.error
+            ? `ERR(${llm.error.slice(0, 80)})`
+            : res.isChitchat
+              ? llm?.falsePositive
+                ? 'FP'
+                : 'OK(NONE)'
+              : llm?.hitAtK
+                ? `HIT@R${llm.firstHitRank}`
+                : 'MISS';
+          console.log(
+            `[Progress ${completed}/${total}] ${res.id} (${res.suite}/${res.category}) -> llm=${status}, latency=${(llm?.latencyMs ?? 0).toFixed(0)}ms, tokens=${llm?.totalTokens ?? 0}`,
+          );
+        }
+      : undefined,
   });
+
+  if (reportOutPath) {
+    await writeReportToFile_ACU(reportOutPath, report.markdownReport);
+    console.log(`[LLM Benchmark] 完整 Markdown 报表已写入: ${reportOutPath}`);
+  }
 
   console.log(report.markdownReport);
   return report;
