@@ -214,8 +214,110 @@ function decodeJsonStringBody_ACU(body: string): string {
   return decoder.feed(`{"content":"${body}`) + decoder.finish();
 }
 
-/** content 缺失时的退回正文：JSON 参数取全部字符串值按出现顺序换行拼接；非 JSON 参数整段即回复。 */
+const GENERIC_EMIT_WRAPPER_KEYS_ACU = new Set(['content', 'text', 'reply', 'message']);
+const XML_TAG_KEY_RE_ACU = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+
+function escapeRegExpForTag_ACU(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function formatNamedEmitField_ACU(key: string, value: string): string {
+  const trimmedKey = key.trim();
+  if (!trimmedKey || GENERIC_EMIT_WRAPPER_KEYS_ACU.has(trimmedKey.toLowerCase()) || !XML_TAG_KEY_RE_ACU.test(trimmedKey)) {
+    return value;
+  }
+  const escapedKey = escapeRegExpForTag_ACU(trimmedKey);
+  const alreadyWrappedRe = new RegExp(`^<\\s*${escapedKey}(?:\\s[^>]*)?>[\\s\\S]*<\\/\\s*${escapedKey}\\s*>$`, 'i');
+  if (alreadyWrappedRe.test(value.trim())) {
+    return value;
+  }
+  return `<${trimmedKey}>\n${value}\n</${trimmedKey}>`;
+}
+
+function formatParsedEmitObjectFallback_ACU(record: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value === 'string') {
+      if (value) parts.push(formatNamedEmitField_ACU(key, value));
+      continue;
+    }
+    if (value && typeof value === 'object') {
+      try {
+        const nested = collectJsonStringValues_ACU(JSON.stringify(value));
+        if (nested.length > 0) parts.push(formatNamedEmitField_ACU(key, nested.join('\n')));
+      } catch { /* 无法序列化的字段跳过 */ }
+    }
+  }
+  return parts.join('\n');
+}
+
+/** 扫描截断的顶层 JSON 对象，尽量保留具名键为 `<key>\nvalue\n</key>`。 */
+function collectTruncatedTopLevelObjectFallback_ACU(source: string): string {
+  const parts: string[] = [];
+  let depth = 0;
+  let expectingKey = false;
+  let expectingValue = false;
+  let currentKey = '';
+  let at = 0;
+
+  const readJsonStringAt = (start: number): { decoded: string; nextIndex: number } => {
+    let end = start + 1;
+    let escaped = false;
+    while (end < source.length && (escaped || source[end] !== '"')) {
+      escaped = !escaped && source[end] === '\\';
+      end += 1;
+    }
+    const decoded = decodeJsonStringBody_ACU(source.slice(start + 1, end));
+    return { decoded, nextIndex: end < source.length ? end + 1 : source.length };
+  };
+
+  while (at < source.length) {
+    const ch = source[at];
+    if (ch === '"') {
+      const { decoded, nextIndex } = readJsonStringAt(at);
+      if (depth === 1 && expectingKey) {
+        currentKey = decoded;
+        expectingKey = false;
+      } else if (depth === 1 && expectingValue) {
+        if (decoded) parts.push(formatNamedEmitField_ACU(currentKey, decoded));
+        currentKey = '';
+        expectingValue = false;
+      } else if (depth > 1 && decoded) {
+        parts.push(decoded);
+      }
+      at = nextIndex;
+      continue;
+    }
+    if (ch === '{' || ch === '[') {
+      depth += 1;
+      if (depth === 1 && ch === '{') expectingKey = true;
+      expectingValue = false;
+    } else if (ch === '}' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 1 && ch === ':') {
+      expectingValue = true;
+    } else if (depth === 1 && ch === ',') {
+      expectingKey = true;
+      expectingValue = false;
+      currentKey = '';
+    }
+    at += 1;
+  }
+
+  return parts.join('\n');
+}
+
+/**
+ * content 缺失时的退回正文：
+ * - 若顶层 JSON 对象拆分了具名字符串字段（排除 content/text/reply/message 等通用包装键），
+ *   保留键名为 `<key>\nvalue\n</key>` XML 标签壳，防止下游依赖标签提取的链路失效；
+ * - 其他 JSON 结构按出现顺序换行拼接字符串值；非 JSON 参数整段即回复。
+ */
 export function readEmitFallbackText_ACU(args: unknown): string {
+  if (args && typeof args === 'object' && !Array.isArray(args)) {
+    const formatted = formatParsedEmitObjectFallback_ACU(args as Record<string, unknown>);
+    if (formatted) return formatted;
+  }
   let source = '';
   if (typeof args === 'string') source = args;
   else if (args && typeof args === 'object') {
@@ -224,6 +326,18 @@ export function readEmitFallbackText_ACU(args: unknown): string {
   const trimmed = source.trimStart();
   if (!trimmed) return '';
   if (!/^[{["]/.test(trimmed)) return source;
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return formatParsedEmitObjectFallback_ACU(parsed as Record<string, unknown>);
+      }
+    } catch {
+      const salvaged = collectTruncatedTopLevelObjectFallback_ACU(trimmed);
+      if (salvaged) return salvaged;
+    }
+  }
   return collectJsonStringValues_ACU(trimmed).join('\n');
 }
 

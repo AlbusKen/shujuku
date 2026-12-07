@@ -34,6 +34,161 @@ import { getClassicRecentChronicleRows_ACU, resolveSheetSourceDataPlaceholders_A
 
 const AUTHOR_SQL_TABLE_IDENTIFIER_ACU = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+interface HiddenChroniclePromptHint_ACU {
+    hiddenCount: number;
+    nextCode: string;
+}
+
+/** 转义表格单元格中的竖线与真实换行，避免破坏竖线分列结构或把单行拆成多行。 */
+function escapePromptCellValue_ACU(value: unknown): string {
+    if (value === null || value === undefined) return '';
+    return String(value)
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .replace(/\|/g, '\\|')
+        .replace(/\n/g, '\\n');
+}
+
+/** 将多行文本安全转为 SQL 行注释体（每行前补 `-- `）。 */
+function formatSqlCommentText_ACU(text: unknown): string {
+    return String(text ?? '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .replace(/\n/g, '\n-- ');
+}
+
+/** 判断空表 INIT 规则是否显式声明“无需初始化 / 不得以初始化为由”，若是则使用中性空表提示。 */
+function shouldUseNeutralEmptyTableHint_ACU(initNode: unknown): boolean {
+    if (typeof initNode !== 'string' || !initNode) return false;
+    return /无需初始化|不得以初始化为由/.test(initNode);
+}
+
+/**
+ * 原生模式 $0 剥离异模式 SQL 示例行（SQL示例 / 更新SQL示例 / INSERT INTO / UPDATE / DELETE FROM 等），
+ * 避免原生模式模型看到 WHERE row_id = 1 等 SQL 噪音。
+ */
+function stripSqlExamplesForNativeMode_ACU(text: unknown): string {
+    if (typeof text !== 'string' || !text.trim()) return '';
+    const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    const kept: string[] = [];
+    let skippingSqlContinuation = false;
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+            skippingSqlContinuation = false;
+            if (kept.length > 0 && kept[kept.length - 1] !== '') {
+                kept.push('');
+            }
+            continue;
+        }
+        if (/^【[^】]*SQL示例[^】]*】$/.test(trimmed)) {
+            skippingSqlContinuation = false;
+            continue;
+        }
+        const isSqlExampleStart = /^(?:(?:新增|更新|删除|初始化)?SQL\s*示例(?:\s*[（(][^）)]*[）)])?\s*[:：]|(?:INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+)/i.test(trimmed);
+        if (isSqlExampleStart) {
+            skippingSqlContinuation = !trimmed.endsWith(';');
+            continue;
+        }
+        if (skippingSqlContinuation && /^(?:VALUES|SET|WHERE|AND|OR|ON)\b/i.test(trimmed)) {
+            if (trimmed.endsWith(';')) skippingSqlContinuation = false;
+            continue;
+        }
+        skippingSqlContinuation = false;
+        kept.push(line);
+    }
+    while (kept.length > 0 && kept[kept.length - 1] === '') {
+        kept.pop();
+    }
+    return kept.join('\n').trim();
+}
+
+/**
+ * 飞行模式隐藏全部纪要行时，依据隐藏历史行推算下一 AM 编码，防止模型重新从 AM0001 编号。
+ */
+function resolveHiddenChroniclePromptHint_ACU(
+    unprojectedTable: any,
+    hiddenRowIds: readonly string[],
+): HiddenChroniclePromptHint_ACU | null {
+    if (!unprojectedTable || String(unprojectedTable.name || '').trim() !== '纪要表') return null;
+    if (!Array.isArray(unprojectedTable.content) || unprojectedTable.content.length <= 1) return null;
+    const hiddenSet = new Set(hiddenRowIds.map(id => String(id ?? '').trim()).filter(Boolean));
+    if (hiddenSet.size === 0) return null;
+
+    const allUnprojectedRows = unprojectedTable.content.slice(1);
+    const hiddenRows = allUnprojectedRows.filter((row: any) => Array.isArray(row) && hiddenSet.has(String(row[0] ?? '').trim()));
+    if (hiddenRows.length === 0) return null;
+
+    const headers = Array.isArray(unprojectedTable.content[0]) ? unprojectedTable.content[0] : [];
+    const codeColIdx = headers.findIndex((h: unknown, idx: number) => idx > 0 && typeof h === 'string' && /编码|索引/.test(h));
+    let maxCodeNum = 0;
+    for (const row of allUnprojectedRows) {
+        if (!Array.isArray(row)) continue;
+        const candidates = codeColIdx > 0 ? [row[codeColIdx], ...row.slice(1)] : row.slice(1);
+        for (const cell of candidates) {
+            const match = /^AM(\d+)$/i.exec(String(cell ?? '').trim());
+            if (match) {
+                const parsed = Number.parseInt(match[1], 10);
+                if (Number.isFinite(parsed) && parsed > maxCodeNum) maxCodeNum = parsed;
+            }
+        }
+    }
+    const nextNum = Math.max(maxCodeNum, hiddenRows.length) + 1;
+    return {
+        hiddenCount: hiddenRows.length,
+        nextCode: `AM${String(nextNum).padStart(4, '0')}`,
+    };
+}
+
+/** 原生模式锁定信息软约束提示，与 SQL 模式锁定提示语义对齐。 */
+function buildNativeLockPromptNote_ACU(
+    sheetKey: string,
+    content: any[][] | null | undefined,
+    visibleColumns: Array<{ sourceIndex: number; header: string }>,
+): string {
+    try {
+        if (!Array.isArray(content) || !Array.isArray(content[0])) return '';
+        const identities = getTableLockIdentitiesForSheet_ACU(sheetKey, content);
+        if (!identities.hasAny) return '';
+        const rowIdToIndex = new Map<string, number>();
+        for (let i = 1; i < content.length; i += 1) {
+            const row = content[i];
+            if (!Array.isArray(row)) continue;
+            const rowId = String(row[0] ?? '').trim();
+            if (rowId && !rowIdToIndex.has(rowId)) rowIdToIndex.set(rowId, i - 1);
+        }
+        const colNameToLabel = new Map<string, string>();
+        visibleColumns.forEach((col, visibleIdx) => {
+            colNameToLabel.set(col.header, `[${visibleIdx}:${col.header}]`);
+        });
+        const parts: string[] = [];
+        if (identities.rowIds.size > 0) {
+            const rowLabels = [...identities.rowIds].map(rowId => {
+                const idx = rowIdToIndex.get(rowId);
+                return idx !== undefined ? `行[${idx}]` : `row_id=${rowId}`;
+            });
+            parts.push(`锁定行（禁止 updateRow/deleteRow）：${rowLabels.join('、')}`);
+        }
+        if (identities.colNames.size > 0) {
+            const colLabels = [...identities.colNames].map(name => colNameToLabel.get(name) || `「${name}」`);
+            parts.push(`锁定列（禁止修改该列任何值）：${colLabels.join('、')}`);
+        }
+        if (identities.cellPairs.length > 0) {
+            const cellLabels = identities.cellPairs.map(([rowId, colName]) => {
+                const idx = rowIdToIndex.get(rowId);
+                const rowLabel = idx !== undefined ? `行[${idx}]` : `row_id=${rowId}`;
+                const colLabel = colNameToLabel.get(colName) || `列「${colName}」`;
+                return `(${rowLabel}, ${colLabel})`;
+            });
+            parts.push(`锁定单元格（禁止修改）：${cellLabels.join('、')}`);
+        }
+        if (parts.length === 0) return '';
+        return `  - [锁定] 用户已锁定以下目标，请勿在指令中修改它们（违规修改会被系统拦截）：\n${parts.map(part => `    - ${part}`).join('\n')}\n`;
+    } catch {
+        return '';
+    }
+}
+
 interface PromptRowWindow_ACU {
     rowsToProcess: any[];
     startIndex: number;
@@ -199,6 +354,7 @@ function resolvePromptRowWindow_ACU(
         }
     } catch (e) { logWarn_ACU('[AI输入准备] ensureChatSheetGuideSeeded 失败, seed rows 可能不完整:', e); }
 
+    const unprojectedWorkingTableData = workingTableData;
     const flightMode = getCurrentFlightModeState_ACU(options.chatOverride, options.isolationKey);
     if (flightMode.enabled && flightMode.hiddenRowIds.length > 0) {
         try {
@@ -262,6 +418,9 @@ function resolvePromptRowWindow_ACU(
         }
 
         // SQLite 模式：输出 DDL + 注释数据格式；数据只来自运行时 DB，不再从模板 seedRows 兜底。
+        const hiddenChronicleHint = (flightMode.enabled && flightMode.hiddenRowIds.length > 0)
+            ? resolveHiddenChroniclePromptHint_ACU(unprojectedWorkingTableData?.[sheetKey], flightMode.hiddenRowIds)
+            : null;
         if (sqlMode) {
             const selectedPromptName = promptTableNameForSheet?.(sheetKey);
             if (selectedPromptName && typeof selectedPromptName === 'object' && 'ok' in selectedPromptName) {
@@ -270,6 +429,7 @@ function resolvePromptRowWindow_ACU(
             tableDataText += formatTableForSqliteMode(table, tableIndex, sheetKey, _seedGuideDataForThisPrepare_ACU, {
                 allowSeedRowsFallback: false,
                 flightModeEnabled: flightMode.enabled,
+                hiddenChronicleHint,
                 ...(selectedPromptName as { authoredTableName?: string; runtimeTableName?: string }),
             });
             // 锁定信息软约束：硬保护由执行后差异回滚兜底，此处提示模型避开锁定目标，
@@ -294,6 +454,7 @@ function resolvePromptRowWindow_ACU(
         const effectiveAllRows = (allRows.length > 0) ? allRows : (seedRows.length > 0 ? seedRows : []);
         const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
         const visibleHeaders = visibleColumns.map(column => column.header);
+        const nativeLockNote = buildNativeLockPromptNote_ACU(sheetKey, rawTable?.content, visibleColumns);
 
         if (effectiveAllRows.length === 0) {
             tableDataText += `[${tableIndex}:${table.name}]\n`;
@@ -305,25 +466,41 @@ function resolvePromptRowWindow_ACU(
             tableDataText += `  Columns: ${headers}\n`;
 
             if (table.sourceData) {
-                tableDataText += `  - Note: ${table.sourceData.note || 'N/A'}\n`;
-                const initNodeContent = table.sourceData.initNode || table.sourceData.insertNode || 'N/A';
-                tableDataText += `  - Init Trigger: ${initNodeContent}\n`;
+                const noteText = stripSqlExamplesForNativeMode_ACU(table.sourceData.note) || 'N/A';
+                const initNodeRaw = table.sourceData.initNode || table.sourceData.insertNode || '';
+                const initNodeText = stripSqlExamplesForNativeMode_ACU(initNodeRaw) || 'N/A';
+                tableDataText += `  - Note: ${noteText}\n`;
+                tableDataText += `  - Init Trigger: ${initNodeText}\n`;
             }
-            tableDataText += `  (该表格为空，请进行初始化。)\n\n`;
+            tableDataText += nativeLockNote;
+            if (hiddenChronicleHint) {
+                tableDataText += `  - [飞行模式提示] 已有隐藏纪要 ${hiddenChronicleHint.hiddenCount} 条，新增编码须从 ${hiddenChronicleHint.nextCode} 递增，禁止从 AM0001 重新编号。\n`;
+                tableDataText += `  (当前无可见新纪要，请按规则新增记录并从 ${hiddenChronicleHint.nextCode} 递增编码。)\n\n`;
+            } else if (shouldUseNeutralEmptyTableHint_ACU(table.sourceData?.initNode)) {
+                tableDataText += `  (该表格当前为空，请严格按上方 Init Trigger 规则决定是否写入。)\n\n`;
+            } else {
+                tableDataText += `  (该表格为空，请进行初始化。)\n\n`;
+            }
         } else {
             tableDataText += `[${tableIndex}:${table.name}]\n`;
             // [修复] 同上——列头编号 0 基，与原生 DSL 对象键语义对齐
             const headers = visibleHeaders.length > 0 ? visibleHeaders.map((h: any, i: number) => `[${i}:${h}]`).join(', ') : 'No Headers';
             tableDataText += `  Columns: ${headers}\n`;
             if (table.sourceData) {
-                tableDataText += `  - Note: ${table.sourceData.note || 'N/A'}\n`;
-                tableDataText += `  - Insert Trigger: ${table.sourceData.insertNode || table.sourceData.initNode || 'N/A'}\n`;
-                tableDataText += `  - Update Trigger: ${table.sourceData.updateNode || 'N/A'}\n`;
-                tableDataText += `  - Delete Trigger: ${table.sourceData.deleteNode || 'N/A'}\n`;
+                const noteText = stripSqlExamplesForNativeMode_ACU(table.sourceData.note) || 'N/A';
+                // 非空表 Insert Trigger 仅读 insertNode，不回退到 initNode，避免误用初始化规则。
+                const insertNodeText = stripSqlExamplesForNativeMode_ACU(table.sourceData.insertNode) || 'N/A';
+                const updateNodeText = stripSqlExamplesForNativeMode_ACU(table.sourceData.updateNode) || 'N/A';
+                const deleteNodeText = stripSqlExamplesForNativeMode_ACU(table.sourceData.deleteNode) || 'N/A';
+                tableDataText += `  - Note: ${noteText}\n`;
+                tableDataText += `  - Insert Trigger: ${insertNodeText}\n`;
+                tableDataText += `  - Update Trigger: ${updateNodeText}\n`;
+                tableDataText += `  - Delete Trigger: ${deleteNodeText}\n`;
             }
             if (isUsingSeedRows) {
                 tableDataText += `  - SeedRows: 已提供模板基础数据（尚未写入聊天楼层数据；本次填表可直接基于这些行更新）\n`;
             }
+            tableDataText += nativeLockNote;
 
             const rowWindow = resolvePromptRowWindow_ACU(table, effectiveAllRows, flightMode.enabled);
             const { rowsToProcess, startIndex } = rowWindow;
@@ -334,8 +511,13 @@ function resolvePromptRowWindow_ACU(
             if (rowsToProcess.length > 0) {
                 rowsToProcess.forEach((row: any, index: number) => {
                     const originalRowIndex = startIndex + index;
-                    const rowData = visibleColumns.map(column => Array.isArray(row) ? row[column.sourceIndex] : null).join(', ');
-                    tableDataText += `  [${originalRowIndex}] ${rowData}\n`;
+                    const rowData = visibleColumns
+                        .map((column, visibleColIndex) => {
+                            const rawValue = Array.isArray(row) ? row[column.sourceIndex] : null;
+                            return `${visibleColIndex}:${escapePromptCellValue_ACU(rawValue)}`;
+                        })
+                        .join(' | ');
+                    tableDataText += `  [${originalRowIndex}] | ${rowData} |\n`;
                 });
             } else {
                 tableDataText += '  (No data rows)\n';
@@ -460,10 +642,11 @@ function resolvePromptRowWindow_ACU(
     };
     const manualExtraHintText = manualExtraHint_ACU || '';
 
-    // SQLite 模式下追加 SQL 编辑格式兜底说明（Q17 确认：$0 自带格式说明）
+    // SQLite 模式下上提全局单次契约声明并追加中性 SQL 编辑格式兜底说明（避免每表重复声明，并兼容工具模式与正文模式）
     if (isSqliteMode() && tableDataText) {
+        const globalDisclaimer = '-- [SQL 写入契约] SQL 写入时，各表上方 CREATE TABLE 中的表名和列名是本轮唯一权威；不得使用其他名称，Note/Trigger 中与其不一致的示例不得照抄，必须按对应 CREATE TABLE 定义改写。\n\n';
         const identifierContract = 'SQL 表名和列名必须严格照抄上方对应 CREATE TABLE 中提供的标识符，不得翻译、缩写、猜测或改写。';
-        tableDataText += `\n-- [SQL 编辑格式说明]\n-- 请在 <tableEdit> 标签内仅使用 INSERT INTO / INSERT OR REPLACE INTO / REPLACE INTO / UPDATE / DELETE FROM 数据变更语句\n-- ${identifierContract}\n-- 上方 CREATE TABLE 仅用于说明表结构，严禁复制或输出 CREATE、ALTER、DROP、SELECT、PRAGMA、VACUUM、BEGIN、COMMIT、ROLLBACK 等语句\n-- 所有 UPDATE 和 DELETE 必须带 WHERE 条件，优先参考各表 Note 中的 SQL 示例和 DDL 中的 UNIQUE 约束选择定位方式\n-- 普通 INSERT 必须显式列出业务列，不得包含 row_id；row_id 由系统在执行前分配稳定身份\n-- INSERT OR REPLACE / REPLACE INTO 按 SQLite 原生整行替换语义执行，应显式提供目标列及用于冲突定位的 row_id 或 UNIQUE 列\n-- 支持表达式更新（如 SET quantity = quantity + 1）、条件批量更新、CASE 条件更新等标准 SQL 写法\n-- 每条语句以分号结尾，多条语句用换行分隔\n`;
+        tableDataText = `${globalDisclaimer}${tableDataText}\n-- [SQL 编辑格式说明]\n-- 请仅使用 INSERT INTO / INSERT OR REPLACE INTO / REPLACE INTO / UPDATE / DELETE FROM 数据变更语句；若通过工具提交则写入 sql 参数，否则写入 <tableEdit> 标签内\n-- ${identifierContract}\n-- 上方 CREATE TABLE 仅用于说明表结构，严禁复制或输出 CREATE、ALTER、DROP、SELECT、PRAGMA、VACUUM、BEGIN、COMMIT、ROLLBACK 等语句\n-- 所有 UPDATE 和 DELETE 必须带 WHERE 条件，优先参考各表 Note 中的 SQL 示例和 DDL 中的 UNIQUE 约束选择定位方式\n-- 普通 INSERT 必须显式列出业务列，不得包含 row_id；row_id 由系统在执行前分配稳定身份\n-- INSERT OR REPLACE / REPLACE INTO 按 SQLite 原生整行替换语义执行，应显式提供目标列及用于冲突定位的 row_id 或 UNIQUE 列\n-- 支持表达式更新（如 SET quantity = quantity + 1）、条件批量更新、CASE 条件更新等标准 SQL 写法\n-- 每条语句以分号结尾，多条语句用换行分隔\n`;
     }
 
     return {
@@ -619,7 +802,7 @@ export function formatTableForSqliteMode(
     tableIndex: number,
     sheetKey: string,
     guideData: any,
-    options: { allowSeedRowsFallback?: boolean; runtimeTableName?: string; authoredTableName?: string; flightModeEnabled?: boolean } = {},
+    options: { allowSeedRowsFallback?: boolean; runtimeTableName?: string; authoredTableName?: string; flightModeEnabled?: boolean; hiddenChronicleHint?: HiddenChroniclePromptHint_ACU | null } = {},
 ): string {
     let text = '';
     const projection = getSheetColumnProjection_ACU(table);
@@ -679,25 +862,13 @@ export function formatTableForSqliteMode(
     // 按名称匹配会把全部列过滤掉；sourceIndex 是 SQLite 实际建表与表头之间的唯一对齐轴。
     const allowSeedRowsFallback = options.allowSeedRowsFallback !== false;
 
-    // 输出 DDL
+    // 输出 DDL（全局契约声明已上提至 $0 顶部单次输出，此处不再每表重复 2 行固定免责声明）
     text += ddl.trim() + '\n';
     if (resolvedDDL.source !== 'explicit') {
         text += `-- WARNING: ${resolvedDDL.diagnostics[0]} 原始 DDL 未被改写。\n`;
     }
-    text += '-- SQL 写入时，以上 CREATE TABLE 中的列名是本轮唯一权威；Note/Trigger 中与其不一致的示例不得照抄，必须按上述列名改写。\n';
-    if (options.authoredTableName) {
-        text += `-- SQL 写入必须严格使用本表上方 CREATE TABLE 中的表名 ${options.authoredTableName}；不得使用其他名称。\n`;
-    }
 
-    // 输出 Note 和 Trigger（作为 SQL 注释）
-    if (table.sourceData) {
-        if (table.sourceData.note) text += `-- Note: ${table.sourceData.note.replace(/\n/g, '\n-- ')}\n`;
-        if (table.sourceData.insertNode) text += `-- INSERT: ${table.sourceData.insertNode}\n`;
-        if (table.sourceData.updateNode) text += `-- UPDATE: ${table.sourceData.updateNode}\n`;
-        if (table.sourceData.deleteNode) text += `-- DELETE: ${table.sourceData.deleteNode}\n`;
-    }
-
-    // 获取有效数据行
+    // 获取有效数据行（先判空表/非空表，空表分支与原生模式对齐，仅输出 Note + INIT，不输出 INSERT/UPDATE/DELETE）
     const allRows = table.content.slice(1);
     const seedRows = allowSeedRowsFallback ? getEffectiveSeedRowsForSheet_ACU(sheetKey, { guideData, allowTemplateFallback: true }) : [];
     const isUsingSeedRows = (allRows.length === 0 && seedRows.length > 0);
@@ -708,11 +879,29 @@ export function formatTableForSqliteMode(
     const effectiveAllRows = sourceRows;
 
     if (effectiveAllRows.length === 0) {
-        if (table.sourceData?.initNode) {
-            text += `-- INIT: ${table.sourceData.initNode.replace(/\n/g, '\n-- ')}\n`;
+        if (table.sourceData?.note) {
+            text += `-- Note: ${formatSqlCommentText_ACU(table.sourceData.note)}\n`;
         }
-        text += `-- (该表格为空，请进行初始化。)\n\n`;
+        if (table.sourceData?.initNode) {
+            text += `-- INIT: ${formatSqlCommentText_ACU(table.sourceData.initNode)}\n`;
+        }
+        if (options.hiddenChronicleHint) {
+            text += `-- [飞行模式提示] 已有隐藏纪要 ${options.hiddenChronicleHint.hiddenCount} 条，新增编码须从 ${options.hiddenChronicleHint.nextCode} 递增，禁止从 AM0001 重新编号。\n`;
+            text += `-- (当前无可见新纪要，请按规则新增记录并从 ${options.hiddenChronicleHint.nextCode} 递增编码。)\n\n`;
+        } else if (shouldUseNeutralEmptyTableHint_ACU(table.sourceData?.initNode)) {
+            text += `-- (该表格当前为空，请严格按上方 INIT 规则决定是否写入。)\n\n`;
+        } else {
+            text += `-- (该表格为空，请进行初始化。)\n\n`;
+        }
         return text;
+    }
+
+    // 输出 Note 和 Trigger（作为 SQL 注释，多行统一补齐 `-- ` 前缀）
+    if (table.sourceData) {
+        if (table.sourceData.note) text += `-- Note: ${formatSqlCommentText_ACU(table.sourceData.note)}\n`;
+        if (table.sourceData.insertNode) text += `-- INSERT: ${formatSqlCommentText_ACU(table.sourceData.insertNode)}\n`;
+        if (table.sourceData.updateNode) text += `-- UPDATE: ${formatSqlCommentText_ACU(table.sourceData.updateNode)}\n`;
+        if (table.sourceData.deleteNode) text += `-- DELETE: ${formatSqlCommentText_ACU(table.sourceData.deleteNode)}\n`;
     }
 
     if (isUsingSeedRows) {
@@ -754,7 +943,7 @@ export function formatTableForSqliteMode(
     text += `\n-- 当前数据 (${rowsToProcess.length} rows)\n`;
     text += `-- | ${headers.join(' | ')} |\n`;
     rowsToProcess.forEach((row: any) => {
-        const orderedValues = columnMappings.map(mapping => Array.isArray(row) ? row[mapping.sourceIndex] : null);
+        const orderedValues = columnMappings.map(mapping => escapePromptCellValue_ACU(Array.isArray(row) ? row[mapping.sourceIndex] : null));
         text += `-- | ${orderedValues.join(' | ')} |\n`;
     });
     text += '\n';

@@ -168,7 +168,8 @@ describe('formatTableForSqliteMode', () => {
     };
     const result = formatTableForSqliteMode(table, 0, 'sheet_0', null);
     expect(result).toContain('CREATE TABLE inventory');
-    expect(result).toContain('以上 CREATE TABLE 中的列名是本轮唯一权威');
+    // 免责声明已上提至 $0 全局单次声明，单表格式不再重复输出
+    expect(result).not.toContain('以上 CREATE TABLE 中的列名是本轮唯一权威');
   });
 
   it('作者英文表名覆盖内部 runtime 名，供 AI 作为写入契约使用', () => {
@@ -188,7 +189,6 @@ describe('formatTableForSqliteMode', () => {
 
     expect(result).toContain('CREATE TABLE protagonist_info');
     expect(result).not.toContain('CREATE TABLE zhujuexinxi');
-    expect(result).toContain('SQL 写入必须严格使用本表上方 CREATE TABLE 中的表名 protagonist_info；不得使用其他名称。');
   });
 
   it('未传 runtimeTableName 时保持原 DDL 表名（向后兼容）', () => {
@@ -242,7 +242,6 @@ describe('formatTableForSqliteMode', () => {
     expect(result).toContain('-- INSERT: 获得新物品时插入');
     expect(result).toContain('-- UPDATE: 物品数量变化时更新');
     expect(result).toContain('-- DELETE: 丢弃物品时删除');
-    expect(result).toContain('Note/Trigger 中与其不一致的示例不得照抄');
   });
 
   // ═══════════════════════════════════════════════════════════════
@@ -621,7 +620,7 @@ describe('prepareAIInput_ACU — 显式 tableData 模式', () => {
 
     expect(result).not.toBeNull();
     expect(result!.tableDataText).toContain('[0:姓名], [1:状态]');
-    expect(result!.tableDataText).toContain('[0] 助手, 正常');
+    expect(result!.tableDataText).toContain('[0] | 0:助手 | 1:正常 |');
     expect(result!.tableDataText).not.toContain('旧备注');
     expect(result!.tableDataText).not.toContain('不可见');
   });

@@ -1,0 +1,372 @@
+/**
+ * tests/service/ai/prompt-builder/prompt-prepare-hardening.test.ts
+ * T15: 原生模式与 SQLite 模式 $0 渲染加固单测
+ */
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+const {
+  mockGetTableLockIdentities,
+  mockGetCurrentFlightModeState,
+} = vi.hoisted(() => ({
+  mockGetTableLockIdentities: vi.fn(() => ({
+    rowIds: new Set<string>(),
+    colNames: new Set<string>(),
+    cellPairs: [] as [string, string][],
+    hasAny: false,
+  })),
+  mockGetCurrentFlightModeState: vi.fn(() => ({
+    enabled: false,
+    hiddenRowIds: [] as string[],
+    bigSummarySheetKey: '',
+  })),
+}));
+
+let mockIsSqliteMode = false;
+let mockCurrentJsonTableData: any = null;
+let mockSettings: any = {};
+
+vi.mock('../../../../src/service/template/chat-scope', () => ({
+  getEffectiveSeedRowsForSheet_ACU: vi.fn(() => []),
+  ensureChatSheetGuideSeeded_ACU: vi.fn().mockResolvedValue(null),
+  attachSeedRowsToCurrentDataFromGuide_ACU: vi.fn(),
+  getSortedSheetKeys_ACU: vi.fn((data: any) => (data ? Object.keys(data).filter(k => k.startsWith('sheet_')) : [])),
+  resolveTemplateScope_ACU: vi.fn(() => null),
+  filterSheetKeysByTemplateScope_ACU: vi.fn((keys: string[]) => [...keys]),
+  projectSheetForTemplateScope_ACU: vi.fn((sheet: any) => sheet),
+}));
+
+vi.mock('../../../../src/shared/utils', () => ({
+  logDebug_ACU: vi.fn(),
+  logWarn_ACU: vi.fn(),
+  logError_ACU: vi.fn(),
+  isSummaryOrOutlineTable_ACU: vi.fn(() => false),
+  normalizeExtractRules_ACU: vi.fn(() => []),
+  normalizeExcludeRules_ACU: vi.fn(() => []),
+}));
+
+vi.mock('../../../../src/service/runtime/state-manager', () => ({
+  get manualExtraHint_ACU() { return ''; },
+  get currentChatFileIdentifier_ACU() { return null; },
+  get currentJsonTableData_ACU() { return mockCurrentJsonTableData; },
+  get settings_ACU() { return mockSettings; },
+}));
+
+vi.mock('../../../../src/service/runtime/helpers-table-lock', () => ({
+  getTableLockIdentitiesForSheet_ACU: (...args: any[]) => mockGetTableLockIdentities(...args),
+}));
+
+vi.mock('../../../../src/data/gateways/worldbook-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../src/data/gateways/worldbook-gateway')>();
+  return {
+    ...actual,
+    createLorebookReadGuard_ACU: vi.fn(async () => async () => {}),
+    listLorebooks_ACU: vi.fn(async () => []),
+    getLorebookEntries_ACU: vi.fn(async () => []),
+  };
+});
+
+vi.mock('../../../../src/service/worldbook/injection-engine', () => ({
+  getInjectionTargetLorebook_ACU: vi.fn(async () => null),
+}));
+
+vi.mock('../../../../src/data/gateways/character-gateway', () => ({
+  getCurrentCharacterWorldbookBinding_ACU: vi.fn(async () => ({ primary: null, additional: [], orderedNames: [] })),
+}));
+
+vi.mock('../../../../src/data/gateways/host-state-gateway', () => ({
+  getUserName_ACU: vi.fn(() => '用户'),
+  getCurrentCharacterCardKey_ACU: vi.fn(() => null),
+}));
+
+vi.mock('../../../../src/service/worldbook/pipeline', () => ({
+  getCombinedWorldbookContent_ACU: vi.fn().mockResolvedValue(''),
+}));
+
+vi.mock('../../../../src/service/agent/agent-worldbook-takeover', () => ({
+  resolvePreTakeoverWorldbookSnapshot_ACU: vi.fn(async () => ({
+    snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
+    expectedSignature: '',
+  })),
+}));
+
+vi.mock('../../../../src/service/runtime/helpers-remaining', () => ({
+  applyContextTagFilters_ACU: vi.fn((content: string) => content),
+}));
+
+vi.mock('../../../../src/service/runtime/template-vars/sql-query-var', () => ({
+  replaceDbSqlVariables: vi.fn((content: string) => content),
+}));
+
+vi.mock('../../../../src/service/table/storage-mode', () => ({
+  isSqliteMode: vi.fn(() => mockIsSqliteMode),
+}));
+
+vi.mock('../../../../src/service/table/table-storage-strategy', () => ({
+  ensureStorageProviderReady_ACU: vi.fn(async () => ({
+    mode: 'sqlite',
+    isReady: () => true,
+    getCurrentData: () => mockCurrentJsonTableData,
+  })),
+  getStorageRuntimeHealth_ACU: vi.fn(() => ({
+    status: 'ready', expectedMode: 'sqlite', activeMode: 'sqlite', loadToken: 1,
+  })),
+}));
+
+vi.mock('../../../../src/service/flight-mode/flight-mode-state', () => ({
+  getCurrentFlightModeState_ACU: (...args: any[]) => mockGetCurrentFlightModeState(...args),
+}));
+
+vi.mock('../../../../src/service/flight-mode/flight-mode-hidden-rows', async () =>
+  await vi.importActual('../../../../src/service/flight-mode/flight-mode-hidden-rows')
+);
+
+import {
+  formatTableForSqliteMode,
+  prepareAIInput_ACU,
+} from '../../../../src/service/ai/prompt-builder/prompt-prepare';
+
+describe('prompt-prepare T15 hardening', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockIsSqliteMode = false;
+    mockCurrentJsonTableData = null;
+    mockSettings = {
+      tableContextExtractTags: '',
+      tableContextExcludeTags: '',
+      tableContextExtractRules: '',
+      tableContextExcludeRules: '',
+    };
+    mockGetTableLockIdentities.mockReturnValue({
+      rowIds: new Set(),
+      colNames: new Set(),
+      cellPairs: [],
+      hasAny: false,
+    });
+    mockGetCurrentFlightModeState.mockReturnValue({
+      enabled: false,
+      hiddenRowIds: [],
+      bigSummarySheetKey: '',
+    });
+  });
+
+  describe('原生模式 $0 渲染加固', () => {
+    it('剥离 SQL示例/更新SQL示例/多行 VALUES，使用带列号竖线行格式并转义竖线与换行，且非空表 Insert Trigger 不回退 initNode', async () => {
+      const tableData = {
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '全局数据表',
+          sourceData: {
+            note: '记录当前状态。\nSQL示例: SELECT * FROM global_state;',
+            initNode: '初始化唯一条目。',
+            insertNode: '',
+            updateNode: '每轮更新时间。\n【更新SQL示例（同日推进）】\n更新SQL示例(同日): UPDATE global_state SET cur_time = \'2026-02-03 12:00\' WHERE row_id = 1;\nINSERT INTO global_state (a)\nVALUES (\'x\');',
+            deleteNode: '禁止删除。\nSQL示例: DELETE FROM global_state WHERE row_id = 1;',
+          },
+          content: [
+            ['row_id', '地点', '标签', '说明'],
+            ['1', '王城,北门', '主线|关键', '第一行\n第二行'],
+          ],
+          updateConfig: {},
+        },
+      };
+
+      const result = await prepareAIInput_ACU([], 'standard', null, { tableData });
+      const text = result!.tableDataText;
+
+      expect(text).not.toContain('SQL示例');
+      expect(text).not.toContain('WHERE row_id = 1');
+      expect(text).not.toContain('INSERT INTO global_state');
+      expect(text).not.toContain('VALUES (\'x\')');
+      expect(text).toContain('- Note: 记录当前状态。');
+      expect(text).toContain('- Insert Trigger: N/A');
+      expect(text).not.toContain('初始化唯一条目');
+      expect(text).toContain('- Update Trigger: 每轮更新时间。');
+      expect(text).toContain('[0] | 0:王城,北门 | 1:主线\\|关键 | 2:第一行\\n第二行 |');
+    });
+
+    it('补齐原生模式锁定软提示（映射为 0 基行号与可见列标）', async () => {
+      mockGetTableLockIdentities.mockReturnValue({
+        rowIds: new Set(['r1']),
+        colNames: new Set(['状态']),
+        cellPairs: [['r2', '姓名']],
+        hasAny: true,
+      });
+
+      const tableData = {
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '角色表',
+          sourceData: {
+            ddl: 'CREATE TABLE chars (row_id INTEGER PRIMARY KEY, name TEXT, legacy TEXT, status TEXT);',
+            hiddenPhysicalColumns: ['legacy'],
+          },
+          content: [
+            ['row_id', '姓名', '旧备注', '状态'],
+            ['r1', '艾莉丝', '隐藏1', '在场'],
+            ['r2', '林默', '隐藏2', '离场'],
+          ],
+          updateConfig: {},
+        },
+      };
+
+      const result = await prepareAIInput_ACU([], 'standard', null, { tableData });
+      const text = result!.tableDataText;
+
+      expect(text).toContain('[锁定]');
+      expect(text).toContain('锁定行（禁止 updateRow/deleteRow）：行[0]');
+      expect(text).toContain('锁定列（禁止修改该列任何值）：[1:状态]');
+      expect(text).toContain('锁定单元格（禁止修改）：(行[1], [0:姓名])');
+    });
+
+    it('原生模式空表含「无需初始化」或「不得以初始化为由」时输出中性提示', async () => {
+      const tableData = {
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '大总结表',
+          sourceData: {
+            note: '仅达到阈值后汇总。',
+            initNode: '开局无需初始化，不得以初始化为由写入空总结。',
+          },
+          content: [['row_id', '总结']],
+          updateConfig: {},
+        },
+      };
+
+      const result = await prepareAIInput_ACU([], 'standard', null, { tableData });
+      expect(result!.tableDataText).toContain('该表格当前为空，请严格按上方 Init Trigger 规则决定是否写入。');
+      expect(result!.tableDataText).not.toContain('请进行初始化');
+    });
+
+    it('flight_mode 隐藏全部纪要行后注入下一编码递增提示，防止从 AM0001 重编', async () => {
+      mockGetCurrentFlightModeState.mockReturnValue({
+        enabled: true,
+        hiddenRowIds: ['1', '2', '3'],
+        bigSummarySheetKey: 'sheet_summary',
+      });
+      const tableData = {
+        sheet_chronicle: {
+          uid: 'sheet_chronicle',
+          name: '纪要表',
+          sourceData: { note: '轮次日志', initNode: '插入记录' },
+          content: [
+            ['row_id', '时间跨度', '纪要', '编码索引'],
+            ['1', 't1', '事件1', 'AM0001'],
+            ['2', 't2', '事件2', 'AM0002'],
+            ['3', 't3', '事件3', 'AM0007'],
+          ],
+          updateConfig: {},
+        },
+      };
+
+      const result = await prepareAIInput_ACU([], 'standard', null, { tableData });
+      expect(result!.tableDataText).toContain('已有隐藏纪要 3 条，新增编码须从 AM0008 递增');
+      expect(result!.tableDataText).not.toContain('该表格为空，请进行初始化');
+    });
+  });
+
+  describe('SQLite 模式 $0 渲染加固', () => {
+    beforeEach(() => {
+      mockIsSqliteMode = true;
+    });
+
+    it('多行 INSERT/UPDATE/DELETE Trigger 每行补齐 -- 注释前缀，并转义单元格竖线与换行', () => {
+      const table = {
+        name: '背包物品表',
+        sourceData: {
+          ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT, recall_tags TEXT);',
+          note: '备注1\n备注2',
+          insertNode: '获得新物品时插入。\nSQL示例: INSERT INTO inventory (item_name, recall_tags) VALUES (\'剑\', \'武器\');',
+          updateNode: '数量变化时更新。\n第二行更新说明',
+          deleteNode: '耗尽时删除。\n第二行删除说明',
+        },
+        content: [
+          ['row_id', 'item_name', 'recall_tags'],
+          ['1', '长剑\n精钢', '武器|主力|近战'],
+        ],
+        updateConfig: {},
+      };
+
+      const result = formatTableForSqliteMode(table, 0, 'sheet_0', null);
+      expect(result).toContain('-- Note: 备注1\n-- 备注2');
+      expect(result).toContain('-- INSERT: 获得新物品时插入。\n-- SQL示例: INSERT INTO inventory');
+      expect(result).toContain('-- UPDATE: 数量变化时更新。\n-- 第二行更新说明');
+      expect(result).toContain('-- DELETE: 耗尽时删除。\n-- 第二行删除说明');
+      expect(result).toContain('-- | 1 | 长剑\\n精钢 | 武器\\|主力\\|近战 |');
+    });
+
+    it('空表分支仅输出 Note + INIT，绝不输出 INSERT: 禁止 / UPDATE / DELETE', () => {
+      const table = {
+        name: '全局状态表',
+        sourceData: {
+          ddl: 'CREATE TABLE global_state (row_id INTEGER PRIMARY KEY, location TEXT);',
+          note: '全局状态仅保留一行。',
+          initNode: '开局插入唯一条目。',
+          insertNode: '禁止。',
+          updateNode: '每轮更新。',
+          deleteNode: '禁止删除。',
+        },
+        content: [['row_id', 'location']],
+        updateConfig: {},
+      };
+
+      const result = formatTableForSqliteMode(table, 0, 'sheet_0', null);
+      expect(result).toContain('-- Note: 全局状态仅保留一行。');
+      expect(result).toContain('-- INIT: 开局插入唯一条目。');
+      expect(result).not.toContain('-- INSERT:');
+      expect(result).not.toContain('-- UPDATE:');
+      expect(result).not.toContain('-- DELETE:');
+    });
+
+    it('空表 INIT 含「无需初始化」或「不得以初始化为由」时输出中性提示', () => {
+      const table = {
+        name: '大总结表',
+        sourceData: {
+          ddl: 'CREATE TABLE big_summary (row_id INTEGER PRIMARY KEY, summary TEXT);',
+          initNode: '开局无需初始化，不得以初始化为由强行写入。',
+        },
+        content: [['row_id', 'summary']],
+        updateConfig: {},
+      };
+
+      const result = formatTableForSqliteMode(table, 0, 'sheet_0', null);
+      expect(result).toContain('-- (该表格当前为空，请严格按上方 INIT 规则决定是否写入。)');
+      expect(result).not.toContain('请进行初始化');
+    });
+
+    it('多表渲染时免责声明上提为 $0 全局单次声明，且尾部说明中性兼容工具与正文模式', async () => {
+      const tableData = {
+        sheet_0: {
+          uid: 't0',
+          name: '表一',
+          sourceData: { ddl: 'CREATE TABLE table_one (row_id INTEGER PRIMARY KEY, v TEXT);' },
+          content: [['row_id', 'v'], ['1', 'a']],
+          updateConfig: {},
+        },
+        sheet_1: {
+          uid: 't1',
+          name: '表二',
+          sourceData: { ddl: 'CREATE TABLE table_two (row_id INTEGER PRIMARY KEY, v TEXT);' },
+          content: [['row_id', 'v'], ['1', 'b']],
+          updateConfig: {},
+        },
+        sheet_2: {
+          uid: 't2',
+          name: '表三',
+          sourceData: { ddl: 'CREATE TABLE table_three (row_id INTEGER PRIMARY KEY, v TEXT);' },
+          content: [['row_id', 'v'], ['1', 'c']],
+          updateConfig: {},
+        },
+      };
+
+      const result = await prepareAIInput_ACU([], 'standard', null, { tableData });
+      const text = result!.tableDataText;
+
+      // 全局单次声明仅出现 1 次，而不是每表重复 3 次
+      expect(text.match(/\[SQL 写入契约\]/g)).toHaveLength(1);
+      expect(text.match(/Note\/Trigger 中与其不一致的示例不得照抄/g)).toHaveLength(1);
+      // 尾部说明中性表述，与 table_sql 工具模式无冲突
+      expect(text).toContain('若通过工具提交则写入 sql 参数，否则写入 <tableEdit> 标签内');
+      expect(text).not.toContain('请在 <tableEdit> 标签内仅使用');
+    });
+  });
+});

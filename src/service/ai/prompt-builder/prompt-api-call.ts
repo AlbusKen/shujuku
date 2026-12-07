@@ -112,16 +112,23 @@ export class RetryableAiResponseError_ACU extends Error {
         return applyExcludeRulesToText_ACU(text, { excludeRules: tableExcludeRules, excludeTags: tableExcludeTags });
     };
 
+    const placeholderMap: Record<string, string> = {
+        '$0': filterTableInjectedContent(dynamicContent.tableDataText, '$0'),
+        '$1': filterTableInjectedContent(dynamicContent.messagesText, '$1'),
+        '$4': filterTableInjectedContent(dynamicContent.worldbookContent, '$4'),
+        '$6': filterTableInjectedContent(lastPlotContent || '', '$6'),
+        '$8': filterTableInjectedContent(dynamicContent.manualExtraHint || '', '$8'),
+        '$9': filterTableInjectedContent(dynamicContent.worldbookDatabaseExcludedContent || '', '$9'),
+        '$U': filterTableInjectedContent(userInfoContent_Table, '$U'),
+        '$C': filterTableInjectedContent(charInfoContent_Table, '$C'),
+    };
+
     for (const segment of promptSegments) {
-        let finalContent = segment.content;
-        finalContent = finalContent.replace('$0', filterTableInjectedContent(dynamicContent.tableDataText, '$0'));
-        finalContent = finalContent.replace('$1', filterTableInjectedContent(dynamicContent.messagesText, '$1'));
-        finalContent = finalContent.replace('$4', filterTableInjectedContent(dynamicContent.worldbookContent, '$4'));
-        finalContent = finalContent.replace(/\$6/g, filterTableInjectedContent(lastPlotContent || '', '$6'));
-        finalContent = finalContent.replace('$8', filterTableInjectedContent(dynamicContent.manualExtraHint || '', '$8'));
-        finalContent = finalContent.replace(/\$9/g, filterTableInjectedContent(dynamicContent.worldbookDatabaseExcludedContent || '', '$9'));
-        finalContent = finalContent.replace(/\$U/g, filterTableInjectedContent(userInfoContent_Table, '$U'));
-        finalContent = finalContent.replace(/\$C/g, filterTableInjectedContent(charInfoContent_Table, '$C'));
+        // 单遍回调替换：避免 $1 正文中的 $4/$6/$800 被二次展开，并避免 $&/$'/$` 等特殊替换符污染。
+        let finalContent = segment.content.replace(
+            /\$(?:([014689])(?!\d)|([UC]))/g,
+            (match: string) => placeholderMap[match] ?? match,
+        );
 
         if (typeof dynamicContent?.resolveTableWorldbookContent === 'function') {
           const tableTokens: Array<{ raw: string; tableName: string }> = [];
@@ -647,6 +654,7 @@ export class RetryableAiResponseError_ACU extends Error {
     let buffer = '';
     // usage 出现在流末尾的独立 chunk（choices 为空数组），需开启 stream_options.include_usage 才会下发。
     let capturedUsage: AiUsageMetadata_ACU | null = null;
+    let truncationReason: string | null = null;
 
     try {
         while (true) {
@@ -662,8 +670,9 @@ export class RetryableAiResponseError_ACU extends Error {
             buffer = lines.pop() || '';
 
             for (const line of lines) {
-                if (line.startsWith('data: ')) {
-                    const data = line.slice(6);
+                const trimmedLine = line.endsWith('\r') ? line.slice(0, -1) : line;
+                if (trimmedLine.startsWith('data: ')) {
+                    const data = trimmedLine.slice(6);
                     if (data === '[DONE]') continue;
 
                     let frameError: string | null = null;
@@ -674,10 +683,16 @@ export class RetryableAiResponseError_ACU extends Error {
                         if (content) {
                             fullContent += content;
                         }
+                        if (json?.choices?.[0]?.finish_reason === 'length') {
+                            truncationReason = 'length';
+                        }
                         // Anthropic SSE 分支（接口协议=claude_messages 时后端原样透传 Anthropic 流，不归一化）：
                         // content_block_delta(text_delta).delta.text 拼内容；message_stop 视为流结束（等价 [DONE]）。
                         if (json?.type === 'content_block_delta' && json?.delta?.type === 'text_delta' && typeof json?.delta?.text === 'string') {
                             fullContent += json.delta.text;
+                        }
+                        if (json?.delta?.stop_reason === 'max_tokens' || json?.stop_reason === 'max_tokens') {
+                            truncationReason = 'max_tokens';
                         }
                         // Gemini SSE 分支（接口协议=gemini_interactions 时后端原样透传 generateContent 流）：
                         // candidates[0].content.parts[].text 拼接（跳过 thought 段）；流结束由连接关闭界定。
@@ -688,6 +703,9 @@ export class RetryableAiResponseError_ACU extends Error {
                                     fullContent += part.text;
                                 }
                             }
+                        }
+                        if (json?.candidates?.[0]?.finishReason === 'MAX_TOKENS') {
+                            truncationReason = 'MAX_TOKENS';
                         }
                         const usage = extractResponseUsageMetadata_ACU(json);
                         capturedUsage = mergeAiUsageMetadata_ACU(capturedUsage, usage);
@@ -703,6 +721,9 @@ export class RetryableAiResponseError_ACU extends Error {
         reader.releaseLock();
     }
 
+    if (truncationReason) {
+        logWarn_ACU(`[streamToText] 检测到模型输出因长度上限被截断 (reason=${truncationReason}, receivedLength=${fullContent.length})，内容可能不完整。`);
+    }
     if (capturedUsage && onUsage) {
         try { onUsage(capturedUsage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
     }
@@ -736,13 +757,57 @@ export class RetryableAiResponseError_ACU extends Error {
     if (usage && onUsage) {
         try { onUsage(usage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
     }
-    if (data?.choices?.[0]?.message?.content) {
-        return data.choices[0].message.content;
+    const detectNonStreamTruncation = (payload: any): string | null => {
+        if (payload?.choices?.[0]?.finish_reason === 'length') return 'length';
+        if (payload?.stop_reason === 'max_tokens') return 'max_tokens';
+        if (payload?.candidates?.[0]?.finishReason === 'MAX_TOKENS') return 'MAX_TOKENS';
+        return null;
+    };
+    const truncationReason = detectNonStreamTruncation(data);
+    const warnIfTruncated = (text: string) => {
+        if (truncationReason) {
+            logWarn_ACU(`[parseNonStreamResponse] 检测到模型输出因长度上限被截断 (reason=${truncationReason}, receivedLength=${text.length})，内容可能不完整。`);
+        }
+    };
+
+    const openAiContent = data?.choices?.[0]?.message?.content;
+    if (typeof openAiContent === 'string' && openAiContent) {
+        warnIfTruncated(openAiContent);
+        return openAiContent;
     }
-    if (data?.content) {
+    if (Array.isArray(openAiContent)) {
+        const text = openAiContent
+            .filter((part: any) => part && part.type === 'text' && typeof part.text === 'string')
+            .map((part: any) => part.text)
+            .join('');
+        warnIfTruncated(text);
+        return text;
+    }
+    // Anthropic Messages 非流式响应：content 为内容块数组，仅拼接 type === 'text'，跳过 thinking 等非正文块。
+    if (Array.isArray(data?.content)) {
+        const text = data.content
+            .filter((part: any) => part && part.type === 'text' && typeof part.text === 'string')
+            .map((part: any) => part.text)
+            .join('');
+        warnIfTruncated(text);
+        return text;
+    }
+    if (typeof data?.content === 'string') {
+        warnIfTruncated(data.content);
         return data.content;
     }
+    // Gemini generateContent 非流式响应：candidates[0].content.parts[] 拼接 text 并跳过 thought 块。
+    const geminiParts = data?.candidates?.[0]?.content?.parts;
+    if (Array.isArray(geminiParts)) {
+        const text = geminiParts
+            .filter((part: any) => part && typeof part.text === 'string' && part.thought !== true)
+            .map((part: any) => part.text)
+            .join('');
+        warnIfTruncated(text);
+        return text;
+    }
     if (typeof data === 'string') {
+        warnIfTruncated(data);
         return data;
     }
     logError_ACU('[parseNonStreamResponse] Unknown response format:', data);
