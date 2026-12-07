@@ -53,7 +53,7 @@ export interface ConfidencePoolConcept_ACU {
 }
 
 export interface ConfidencePoolEdge_ACU {
-  /** 起点规范实体 ID（ent:...） */
+  /** 起点规范实体或概念 ID（ent:... 或 concept:...） */
   sourceId: string;
   /** 终点规范实体或概念 ID（ent:... 或 concept:...） */
   targetId: string;
@@ -83,7 +83,7 @@ export interface ConfidencePoolSnapshot_ACU {
   sortedConceptTerms: string[];
   /** 首字符索引，加速概念匹配 */
   conceptTermsByFirstChar: Map<string, string[]>;
-  /** 1-hop 正向 PMI 共现图：sourceEntityId -> Top-8 邻接边 */
+  /** 1-hop 正向 PMI 共现图：实体(Top-8) / 概念(Top-12) 双向邻接边 */
   cooccurrenceEdges: Map<string, ConfidencePoolEdge_ACU[]>;
   /** 每条纪要行解析后的规范化召回元数据（按 rowId 索引） */
   rowMetaByRowId: Map<string, ChronicleRecallMeta_ACU>;

@@ -17,6 +17,7 @@ import type {
 export const CONFIDENCE_POOL_CACHE_MAX_ACU = 8;
 
 const TOP_COOCCURRENCE_EDGES_PER_ENTITY_ACU = 8;
+const TOP_COOCCURRENCE_EDGES_PER_CONCEPT_ACU = 12;
 const MIN_COOCCURRENCE_COUNT_ACU = 2;
 
 interface ConfidencePoolCacheEntry_ACU {
@@ -47,44 +48,62 @@ export function computeTableDataFingerprint_ACU(
 
   let h1 = 2166136261 >>> 0;
   let h2 = 33554467 >>> 0;
-  const mixChar = (code: number) => {
-    h1 ^= code;
-    h1 = Math.imul(h1, 16777619) >>> 0;
-    h2 ^= (code + 0x9e3779b9) & 0xffff;
-    h2 = Math.imul(h2, 2246822519) >>> 0;
-  };
-  const mixString = (str: string) => {
-    for (let i = 0; i < str.length; i += 1) {
-      mixChar(str.charCodeAt(i));
-    }
-    mixChar(31); // unit separator
-  };
 
   const sheetKeys = Object.keys(tableData)
     .filter((key) => key.startsWith('sheet_'))
     .sort();
 
   let totalRows = 0;
-  for (const key of sheetKeys) {
+  for (let k = 0; k < sheetKeys.length; k += 1) {
+    const key = sheetKeys[k];
     const sheet = tableData[key];
     if (!sheet || typeof sheet !== 'object' || !Array.isArray(sheet.content)) continue;
-    mixString(key);
-    mixString(String(sheet.name ?? ''));
+
+    for (let i = 0; i < key.length; i += 1) {
+      const code = key.charCodeAt(i);
+      h1 = Math.imul(h1 ^ code, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ ((code + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+    }
+    h1 = Math.imul(h1 ^ 31, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ ((31 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+
+    const sheetName = String(sheet.name ?? '');
+    for (let i = 0; i < sheetName.length; i += 1) {
+      const code = sheetName.charCodeAt(i);
+      h1 = Math.imul(h1 ^ code, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ ((code + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+    }
+    h1 = Math.imul(h1 ^ 31, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ ((31 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+
     const content = sheet.content as unknown[][];
-    totalRows += content.length;
-    mixChar(content.length & 0xffff);
-    for (let r = 0; r < content.length; r += 1) {
+    const rowLen = content.length;
+    totalRows += rowLen;
+    const lenCode = rowLen & 0xffff;
+    h1 = Math.imul(h1 ^ lenCode, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ ((lenCode + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+
+    for (let r = 0; r < rowLen; r += 1) {
       const row = content[r];
       if (!Array.isArray(row)) continue;
       for (let c = 0; c < row.length; c += 1) {
         const cell = row[c];
         if (cell !== null && cell !== undefined) {
-          mixString(String(cell));
+          const str = typeof cell === 'string' ? cell : String(cell);
+          for (let i = 0; i < str.length; i += 1) {
+            const code = str.charCodeAt(i);
+            h1 = Math.imul(h1 ^ code, 16777619) >>> 0;
+            h2 = Math.imul(h2 ^ ((code + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+          }
+          h1 = Math.imul(h1 ^ 31, 16777619) >>> 0;
+          h2 = Math.imul(h2 ^ ((31 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
         } else {
-          mixChar(29);
+          h1 = Math.imul(h1 ^ 29, 16777619) >>> 0;
+          h2 = Math.imul(h2 ^ ((29 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
         }
       }
-      mixChar(30); // record separator
+      h1 = Math.imul(h1 ^ 30, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ ((30 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
     }
   }
 
@@ -564,6 +583,8 @@ export function buildConfidencePoolFromCorpus_ACU(
     const pairCounts = new Map<string, number>();
     const entityEntityKey = (a: string, b: string) => (a < b ? `EE\u0000${a}\u0000${b}` : `EE\u0000${b}\u0000${a}`);
     const entityConceptKey = (e: string, c: string) => `EC\u0000${e}\u0000${c}`;
+    const conceptConceptKey = (a: string, b: string) =>
+      a < b ? `CC\u0000${a}\u0000${b}` : `CC\u0000${b}\u0000${a}`;
 
     // 过滤过高覆盖率（>75% 文档出现）的“主角/全剧通用节点”，避免共现图被泛化污染
     const maxEntityDfForGraph = Math.max(2, Math.floor(totalDocs * 0.75));
@@ -587,10 +608,18 @@ export function buildConfidencePoolFromCorpus_ACU(
         }
       }
 
-      // Entity -> Concept 共现
+      // Entity <-> Concept 双向共现
       for (let i = 0; i < ents.length; i += 1) {
         for (let j = 0; j < cons.length; j += 1) {
           const key = entityConceptKey(ents[i], cons[j]);
+          pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+        }
+      }
+
+      // Concept <-> Concept 双向共现
+      for (let i = 0; i < cons.length; i += 1) {
+        for (let j = i + 1; j < cons.length; j += 1) {
+          const key = conceptConceptKey(cons[i], cons[j]);
           pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
         }
       }
@@ -637,7 +666,7 @@ export function buildConfidencePoolFromCorpus_ACU(
         const pmi = Math.log((cooc * totalDocs) / (dfE * dfC));
         if (pmi <= 0) continue;
         const freqFactor = Math.min(1, Math.log2(1 + cooc) / 3);
-        // Entity->Concept 边略微保守于 Entity->Entity 边（×0.85），防止概念过度发散
+        // Entity<->Concept 边略微保守于 Entity<->Entity 边（×0.85），防止概念过度发散
         const weight = Number((0.85 * (pmi / (pmi + 1.5)) * (0.55 + 0.45 * freqFactor)).toFixed(4));
         pushEdge({
           sourceId: firstId,
@@ -647,10 +676,42 @@ export function buildConfidencePoolFromCorpus_ACU(
           pmi: Number(pmi.toFixed(4)),
           weight,
         });
+        pushEdge({
+          sourceId: secondId,
+          targetId: firstId,
+          targetKind: 'entity',
+          cooccurrenceCount: cooc,
+          pmi: Number(pmi.toFixed(4)),
+          weight,
+        });
+      } else if (kind === 'CC') {
+        const dfA = conceptsById.get(firstId)?.df || 0;
+        const dfB = conceptsById.get(secondId)?.df || 0;
+        if (dfA <= 0 || dfB <= 0) continue;
+        const pmi = Math.log((cooc * totalDocs) / (dfA * dfB));
+        if (pmi <= 0) continue;
+        const freqFactor = Math.min(1, Math.log2(1 + cooc) / 3);
+        const weight = Number((0.8 * (pmi / (pmi + 1.5)) * (0.55 + 0.45 * freqFactor)).toFixed(4));
+        pushEdge({
+          sourceId: firstId,
+          targetId: secondId,
+          targetKind: 'concept',
+          cooccurrenceCount: cooc,
+          pmi: Number(pmi.toFixed(4)),
+          weight,
+        });
+        pushEdge({
+          sourceId: secondId,
+          targetId: firstId,
+          targetKind: 'concept',
+          cooccurrenceCount: cooc,
+          pmi: Number(pmi.toFixed(4)),
+          weight,
+        });
       }
     }
 
-    // 每个实体严格只保留 Top-8 邻接边
+    // 实体节点保留 Top-8 邻接边，概念节点保留 Top-12 邻接边
     for (const [sourceId, edges] of cooccurrenceEdges) {
       edges.sort(
         (a, b) =>
@@ -659,8 +720,11 @@ export function buildConfidencePoolFromCorpus_ACU(
           b.pmi - a.pmi ||
           a.targetId.localeCompare(b.targetId),
       );
-      if (edges.length > TOP_COOCCURRENCE_EDGES_PER_ENTITY_ACU) {
-        cooccurrenceEdges.set(sourceId, edges.slice(0, TOP_COOCCURRENCE_EDGES_PER_ENTITY_ACU));
+      const maxEdges = sourceId.startsWith('concept:')
+        ? TOP_COOCCURRENCE_EDGES_PER_CONCEPT_ACU
+        : TOP_COOCCURRENCE_EDGES_PER_ENTITY_ACU;
+      if (edges.length > maxEdges) {
+        cooccurrenceEdges.set(sourceId, edges.slice(0, maxEdges));
       }
     }
   }

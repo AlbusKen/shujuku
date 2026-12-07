@@ -9,6 +9,7 @@ import {
   extractTableCorpus_ACU,
   parseLogicalDay_ACU,
 } from '../../../src/service/hybrid-algo-recall/chronicle-extractor';
+import { buildHybridAlgoQuery_ACU } from '../../../src/service/hybrid-algo-recall/query-builder';
 import { tokenizeTextForBm25_ACU } from '../../../src/service/hybrid-algo-recall/tokenizer';
 import {
   buildFantasyMysteryDataset_ACU,
@@ -163,5 +164,51 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     // 严格零单字 CJK 噪声
     const singleCjk = tokens.filter((t) => /^[\u3400-\u9fff]$/.test(t));
     expect(singleCjk).toEqual([]);
+  });
+
+  it('构建 Concept->Entity 与 Concept<->Concept 双向正向 PMI 边，并支持概念 1-hop 扩散与近轮正文噪声衰减', () => {
+    const pool = buildConfidencePool_ACU(buildWastelandDataset_ACU());
+    const conceptEdges = pool.cooccurrenceEdges.get('concept:伤病救治') || [];
+    expect(conceptEdges.length).toBeGreaterThan(0);
+    expect(conceptEdges.length).toBeLessThanOrEqual(12);
+    for (const edge of conceptEdges) {
+      expect(edge.cooccurrenceCount).toBeGreaterThanOrEqual(2);
+      expect(edge.pmi).toBeGreaterThan(0);
+      expect(edge.weight).toBeGreaterThan(0);
+      expect(edge.weight).toBeLessThanOrEqual(1);
+    }
+    expect(conceptEdges.some((e) => e.targetKind === 'entity')).toBe(true);
+
+    // 纯抽象概念查询（无显式实体）应通过 Concept->Entity/Concept 边激活图谱通道
+    const conceptOnlyQuery = buildHybridAlgoQuery_ACU({
+      currentInput: '伤势痊愈和药剂消毒的情况怎样？',
+      pool,
+    });
+    expect(conceptOnlyQuery.activeChannels.concept).toBe(true);
+    expect(conceptOnlyQuery.activeChannels.graph).toBe(true);
+    expect(conceptOnlyQuery.graphTargetWeights.size).toBeGreaterThan(0);
+
+    // 无指代词时，长段近轮氛围正文的 BM25 词权应被大幅压低，不淹没本轮核心提问词
+    const longProse =
+      '黄昏的风卷着细沙掠过低矮的铁皮棚檐，发出断续而沉闷的呼啸。屋里只点着一盏昏黄的煤油小灯，灯芯在玻璃罩内微微晃动，将斑驳墙面拉出长短不一的斜影。桌角放着两只磕掉瓷边的搪瓷杯，空气中混着尘土与旧帆布的气味。';
+    const noisyTurnQuery = buildHybridAlgoQuery_ACU({
+      currentInput: '抗生素药箱在哪？',
+      recentTurns: [{ role: 'assistant', text: longProse }],
+      pool,
+    });
+    const proseTokenWeight = noisyTurnQuery.bm25TermWeights.get('煤油') ?? 0;
+    const currentTokenWeight = noisyTurnQuery.bm25TermWeights.get('抗生') ?? 0;
+    expect(currentTokenWeight).toBe(1);
+    expect(proseTokenWeight).toBeGreaterThan(0);
+    expect(proseTokenWeight).toBeLessThan(0.15);
+
+    // 有明确回溯指代词时，近轮上下文保持更高指代权重
+    const corefQuery = buildHybridAlgoQuery_ACU({
+      currentInput: '当初那场争执后来怎么样了？',
+      recentTurns: [{ role: 'user', text: '说起老林与药箱失窃的事，当时吵得很凶。' }],
+      pool,
+    });
+    expect(corefQuery.hasCoreferenceCue).toBe(true);
+    expect(corefQuery.entityWeights.get('ent:林建国')).toBeGreaterThanOrEqual(0.7);
   });
 });
