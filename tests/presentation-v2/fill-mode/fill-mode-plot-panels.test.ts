@@ -167,13 +167,13 @@ describe('PlotPage', () => {
     const { useFormFillModeStore } = await import('../../../src/presentation-v2/stores/form-fill-mode-store');
     const { nextTick } = await import('vue');
     const modeStore = useFormFillModeStore();
-    for (const mode of ['classic', 'vector', 'llm', 'crossfire'] as const) {
+    for (const mode of ['classic', 'vector', 'hybrid_algo', 'llm', 'crossfire'] as const) {
       repo.globalMeta_ACU.formFillPreferencesGlobal = { ...read.preferences, selectedMode: mode };
       modeStore.refresh();
       await nextTick();
       expect(document.querySelector('.acu-v2-sidebar [data-page-id="plot"]')).not.toBeNull();
       expect(!!document.querySelector('#plot-preset-panel')).toBe(mode === 'llm' || mode === 'crossfire');
-      expect(!!document.querySelector('.acu-v2-plot-page__empty')).toBe(mode === 'classic' || mode === 'vector');
+      expect(!!document.querySelector('.acu-v2-plot-page__empty')).toBe(mode === 'classic' || mode === 'vector' || mode === 'hybrid_algo');
     }
     // 通过实际侧栏按钮离开并重开，验证轻量档不只是注册表中有页面。
     document.querySelector<HTMLButtonElement>('.acu-v2-sidebar [data-page-id="fill-mode"]')!.click();

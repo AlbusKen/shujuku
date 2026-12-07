@@ -42,6 +42,26 @@
           </div>
         </AcuFormRow>
 
+        <AcuFormRow
+          v-if="hybridAlgoNotReady"
+          :label="fillModeCopy.hybridAlgoReadiness.label"
+          :hint="hybridAlgoReadinessHint"
+        >
+          <div class="acu-v2-fill-mode-page__readiness" :data-acu-hybrid-algo-readiness="formFillMode.hybridAlgoReadiness.status">
+            <span
+              class="acu-v2-fill-mode-page__readiness-status"
+              :class="{ 'acu-v2-fill-mode-page__readiness-status--failed': formFillMode.hybridAlgoReadiness.status === 'failed' }"
+            >{{ hybridAlgoReadinessTitle }}</span>
+            <AcuButton
+              size="sm"
+              :loading="formFillMode.retryingHybridAlgo"
+              :disabled="formFillMode.switching"
+              data-acu-hybrid-algo-retry="1"
+              @click="formFillMode.retryHybridAlgoEnable()"
+            >{{ fillModeCopy.hybridAlgoReadiness.retryLabel }}</AcuButton>
+          </div>
+        </AcuFormRow>
+
         <div class="acu-v2-fill-mode-page__intro" :data-acu-fill-mode-intro="formFillMode.selectedMode">
           <p class="acu-v2-fill-mode-page__intro-summary">{{ currentIntro.summary }}</p>
           <p class="acu-v2-fill-mode-page__intro-line">
@@ -104,7 +124,66 @@
           </AcuFormRow>
         </template>
 
-        <!-- 填表工具调用对四种模式都生效，始终显示。 -->
+        <template v-if="formFillMode.selectedMode === 'hybrid_algo'">
+          <AcuFormRow
+            label="保留相关纪要条数"
+            hint="每轮最多召回并保留多少条相关纪要（默认 12 条，范围 1~200）；有效纪要总条数不超过此值时全量保留，无需外部向量或 AI 请求。"
+          >
+            <AcuInput
+              type="number"
+              :min="1"
+              :max="200"
+              :step="1"
+              :model-value="formFillMode.profiles.hybridAlgo.resultCount"
+              data-acu-hybrid-algo-field="resultCount"
+              @change="formFillMode.setHybridAlgoResultCount($event)"
+            />
+          </AcuFormRow>
+          <AcuFormRow
+            label="近期固定保留条数"
+            hint="保底保留最新多少条纪要不参与淘汰（默认 3 条，范围 0~50），防止刚发生的剧情断档。"
+          >
+            <AcuInput
+              type="number"
+              :min="0"
+              :max="50"
+              :step="1"
+              :model-value="formFillMode.profiles.hybridAlgo.recentFixedCount"
+              data-acu-hybrid-algo-field="recentFixedCount"
+              @change="formFillMode.setHybridAlgoRecentFixedCount($event)"
+            />
+          </AcuFormRow>
+          <AcuFormRow
+            label="相关性最低门槛"
+            hint="本地多路融合得分低于此门槛的纪要将被过滤（默认 0.18，范围 0~1），适当调高可减少闲聊误召回。"
+          >
+            <AcuInput
+              type="number"
+              :min="0"
+              :max="1"
+              :step="0.02"
+              :model-value="formFillMode.profiles.hybridAlgo.minRelevance"
+              data-acu-hybrid-algo-field="minRelevance"
+              @change="formFillMode.setHybridAlgoMinRelevance($event)"
+            />
+          </AcuFormRow>
+          <AcuFormRow
+            label="同质去重惩罚系数"
+            hint="MMR 多样性重排的软惩罚系数（默认 0.78，范围 0.3~1.0）；越小越偏向过滤高度相似的日常纪要，1.0 表示不惩罚。"
+          >
+            <AcuInput
+              type="number"
+              :min="0.3"
+              :max="1"
+              :step="0.02"
+              :model-value="formFillMode.profiles.hybridAlgo.mmrPenalty"
+              data-acu-hybrid-algo-field="mmrPenalty"
+              @change="formFillMode.setHybridAlgoMmrPenalty($event)"
+            />
+          </AcuFormRow>
+        </template>
+
+        <!-- 填表工具调用对所有模式都生效，始终显示。 -->
         <AcuFormRow
           :label="fillModeCopy.panels.mode.nativeToolLabel"
           :hint="fillModeCopy.panels.mode.nativeToolHint"
@@ -174,6 +253,18 @@ const classicReadinessHint = computed(() => {
   return "";
 });
 
+const hybridAlgoNotReady = computed(() => formFillMode.selectedMode === "hybrid_algo"
+  && (formFillMode.hybridAlgoReadiness.status === "pending" || formFillMode.hybridAlgoReadiness.status === "failed"));
+const hybridAlgoReadinessTitle = computed(() => formFillMode.hybridAlgoReadiness.status === "failed"
+  ? fillModeCopy.hybridAlgoReadiness.failedTitle
+  : fillModeCopy.hybridAlgoReadiness.pendingTitle);
+const hybridAlgoReadinessHint = computed(() => {
+  const readiness = formFillMode.hybridAlgoReadiness;
+  if (readiness.status === "failed") return fillModeCopy.hybridAlgoReadiness.failed(readiness.error);
+  if (readiness.status === "pending") return fillModeCopy.hybridAlgoReadiness.pending(readiness.reason);
+  return "";
+});
+
 /** 向量表格与交火模式需要向量服务与索引维护面板。 */
 const vectorPanelMode = computed<"vector" | "crossfire" | null>(() => {
   const mode = formFillMode.selectedMode;
@@ -203,7 +294,7 @@ const panelNavItems = computed(() => {
 });
 
 function isFillMode(value: string): value is FillMode {
-  return value === "classic" || value === "vector" || value === "llm" || value === "crossfire";
+  return value === "classic" || value === "vector" || value === "llm" || value === "crossfire" || value === "hybrid_algo";
 }
 
 async function selectFillMode(value: string): Promise<void> {
@@ -211,10 +302,13 @@ async function selectFillMode(value: string): Promise<void> {
   const options = { confirmIrreversibleChange: false, confirmTemplateScopeChange: false };
   let result = await formFillMode.selectMode(value, options);
   if ("reason" in result && result.reason === "irreversible_confirmation_required") {
+    const leaveCopy = result.currentMode === "hybrid_algo"
+      ? fillModeCopy.leaveHybridAlgo
+      : fillModeCopy.leaveClassic;
     const confirmed = await dialogStore.confirm({
-      title: fillModeCopy.leaveClassic.title,
-      message: fillModeCopy.leaveClassic.message(FILL_MODE_INTROS[value].label),
-      confirmLabel: fillModeCopy.leaveClassic.confirmLabel,
+      title: leaveCopy.title,
+      message: leaveCopy.message(FILL_MODE_INTROS[value].label),
+      confirmLabel: leaveCopy.confirmLabel,
       confirmVariant: "danger",
     });
     if (!confirmed) return;
