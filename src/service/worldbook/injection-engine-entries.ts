@@ -11,17 +11,26 @@ import { ensureExportConfigDefaults_ACU, normalizePlacementConfig_ACU, getFixedP
 import { buildUsedOrderSet_ACU, allocOrder_ACU, allocConsecutiveOrderBlock_ACU } from './injection-engine-order';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from './injection-engine-state';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
+import { isHybridAlgoRecallTagColumn_ACU, isSummaryOrOutlineTableForExport_ACU } from './chronicle-blue-light';
 import {
     buildExistingEntryUpdatePatch_ACU,
     doesCreatedEntryNeedOrderFix_ACU,
     isLorebookEntryFieldsMatched_ACU,
 } from './entry-diff';
 
-function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[][] } {
-    const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
+export function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[][] } {
+    const hideRecallTagColumn = isSummaryOrOutlineTableForExport_ACU(table?.name);
+    const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => {
+        if (column.sourceIndex <= 0) return false;
+        if (hideRecallTagColumn && isHybridAlgoRecallTagColumn_ACU(column.header, column.physicalName)) {
+            return false;
+        }
+        return true;
+    });
+    const dataRows = Array.isArray(table?.content) ? table.content.slice(1) : [];
     return {
         headers: visibleColumns.map(column => column.header),
-        rows: table.content.slice(1).map((row: any[]) => visibleColumns.map(column => row[column.sourceIndex])),
+        rows: dataRows.map((row: any[]) => visibleColumns.map(column => row[column.sourceIndex])),
     };
 }
 

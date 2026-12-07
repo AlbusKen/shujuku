@@ -20,6 +20,7 @@ import { splitKeywordsByComma_ACU } from './injection-engine-entries';
 import { isSqliteMode } from '../table/storage-mode';
 import { buildExternalCustomTableExportComment_ACU, type ExternalCustomTableExportMarker_ACU } from './worldbook-placeholder-classification';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
+import { isHybridAlgoRecallTagColumn_ACU, isSummaryOrOutlineTableForExport_ACU } from './chronicle-blue-light';
 import { getCurrentFlightModeState_ACU } from '../flight-mode/flight-mode-state';
 import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-mode-hidden-rows';
 import type { FlightModeState_ACU } from '../../shared/models/flight-mode-model';
@@ -35,6 +36,17 @@ const summaryIndexSourceRowsByScope_ACU = new Map<string, Set<string>>();
 
 export function __resetCustomTableExportStateForTests_ACU(): void {
     summaryIndexSourceRowsByScope_ACU.clear();
+}
+
+function getWorldbookExportVisibleColumns_ACU(table: any) {
+    const hideRecallTagColumn = isSummaryOrOutlineTableForExport_ACU(table?.name);
+    return getSheetColumnProjection_ACU(table).visibleColumns.filter(column => {
+        if (column.sourceIndex <= 0) return false;
+        if (hideRecallTagColumn && isHybridAlgoRecallTagColumn_ACU(column.header, column.physicalName)) {
+            return false;
+        }
+        return true;
+    });
 }
 
   // [新增] 处理自定义表格导出逻辑
@@ -282,8 +294,7 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
               const isCrossfireSummaryEntry = extraIndexSpec.entryName === '纪要索引';
               if (!isImport && isCrossfireSummaryEntry && marker) {
                   const table = mergedData[marker.sheetKey];
-                  const columns = getSheetColumnProjection_ACU(table).visibleColumns
-                      .filter(column => column.sourceIndex > 0);
+                  const columns = getWorldbookExportVisibleColumns_ACU(table);
                   for (const row of table.content.slice(1)) {
                       const rowId = String(row[0] ?? '').trim();
                       const hasData = columns.some(column => String(row[column.sourceIndex] ?? '').trim() !== '');
@@ -345,7 +356,7 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
                   : '';
               const entryPlacement = normalizePlacementConfig_ACU(config.entryPlacement, DEFAULT_ENTRY_PLACEMENT_ACU);
               const extraIndexPlacement = normalizePlacementConfig_ACU(config.extraIndexPlacement, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU);
-              const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
+              const visibleColumns = getWorldbookExportVisibleColumns_ACU(table);
               const headers: string[] = visibleColumns.map(column => column.header);
               const rows = table.content.slice(1).map((row: any[]) => visibleColumns.map(column => row[column.sourceIndex]));
               const hasAnyNonEmptyExportCell_ACU = (row: any[]) => Array.isArray(row) && row.some((cell: any) => {
