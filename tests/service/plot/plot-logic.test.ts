@@ -589,10 +589,10 @@ describe('syncLegacyPlotSettingsFromTask_ACU', () => {
 describe('ensurePlotTasksCompat_ACU', () => {
   it('规范化任务并同步 legacy，精确升级时间召回尾段且保留自定义', async () => {
     const defaults = await vi.importActual<typeof import('../../../src/shared/defaults-json.js')>('../../../src/shared/defaults-json.js');
-    const defaultTail = defaults.DEFAULT_PLOT_PROMPT_GROUP_ACU.at(-1);
-    expect(defaultTail).toMatchObject({ role: 'user', content: USER_PREFILL_CONTENT_ACU });
-    expect(defaults.DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.promptGroup.at(-1)).toEqual(defaultTail);
-    expect(defaults.DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.plotTasks[0].promptGroup.at(-1)).toEqual(defaultTail);
+    expect(defaults.DEFAULT_PLOT_PROMPT_GROUP_ACU.some((s: any) => s?.content === USER_PREFILL_CONTENT_ACU)).toBe(false);
+    expect(defaults.DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.promptGroup.some((s: any) => s?.content === USER_PREFILL_CONTENT_ACU)).toBe(false);
+    expect(defaults.DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.plotTasks[0].promptGroup.some((s: any) => s?.content === USER_PREFILL_CONTENT_ACU)).toBe(false);
+    expect(defaults.DEFAULT_TIME_RECALL_PLOT_PRESET_ACU._acuBuiltinPresetVersion).toBe('v5.0');
     expect(defaults.CREATIVE_IDENTITY_LEGACY_PROMPTS_ACU.timeRecallTask.at(-1)).toMatchObject({ role: 'assistant', content: '收到，天之音开始执行！' });
     const rules = { role: 'USER', content: '自定义时间分组规则', mainSlot: 'B', isMain2: true };
     const legacyTail = { role: 'assistant', content: '收到，天之音开始执行！', enabled: false, deletable: true };

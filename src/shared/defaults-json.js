@@ -9,7 +9,7 @@
 import { USER_PREFILL_CONTENT_ACU } from "./user-prefill.js";
 import { withCreativeIdentity_ACU } from "./creative-identity.js";
 import { withContentSafetyIdentity_ACU } from "./content-safety.js";
-import { buildDefaultTableTemplateString_ACU, buildOriginalDefaultTableTemplateString_ACU } from "./table-defaults/index.js";
+import { buildDefaultTableTemplateString_ACU, buildOriginalDefaultTableTemplateString_ACU, LEGACY_TABLE_TEMPLATE_SNAPSHOTS_V147_ACU } from "./table-defaults/index.js";
 
 function clonePromptValue_ACU(value) {
   return JSON.parse(JSON.stringify(value));
@@ -469,6 +469,7 @@ export const TABLE_FILL_MAIN_PROMPT_HISTORY_ACU = Object.freeze({
 // --- [默认表模板] 从拆分的独立文件组装 ---
 export const ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU = buildOriginalDefaultTableTemplateString_ACU();
 export const DEFAULT_TABLE_TEMPLATE_ACU = buildDefaultTableTemplateString_ACU();
+export { LEGACY_TABLE_TEMPLATE_SNAPSHOTS_V147_ACU };
 export let TABLE_TEMPLATE_ACU = DEFAULT_TABLE_TEMPLATE_ACU;
 
 // ============================================================================
