@@ -96,8 +96,6 @@ export interface ConfidencePoolSnapshot_ACU {
   cooccurrenceEdges: Map<string, ConfidencePoolEdge_ACU[]>;
   /** 每条纪要行解析后的规范化召回元数据（按 rowId 索引） */
   rowMetaByRowId: Map<string, ChronicleRecallMeta_ACU>;
-  /** v3：事件线索线 ID（arc:<name>）-> 关联 rowId 列表 */
-  arcThreadRowIds?: Map<string, string[]>;
 }
 
 export interface ParsedRecallTagEntity_ACU {
@@ -114,8 +112,6 @@ export interface ParsedRecallTag_ACU {
   openHooks: string[];
   freeTerms: string[];
   hasStructuredFormat: boolean;
-  /** v3 可选：轻量事件线索线 / 剧情线名称列表 */
-  arcThreads?: string[];
   /** v3 可选：暗指 / 潜台词 / 隐喻线索词 */
   subtextCues?: string[];
 }
@@ -137,10 +133,10 @@ export interface ChronicleRecallMeta_ACU {
   explicitConcepts: string[];
   salience: ChronicleSalienceLevel_ACU;
   openHooks: string[];
-  /** v3：规范事件线索线 ID 列表（arc:<name>） */
-  arcThreads?: string[];
   /** v3：暗指 / 潜台词线索词 */
   subtextCues?: string[];
+  /** v3：经 DF 抗噪门控后仅由暗指词桥接出的概念 ID（只加分不稀释核心概念范数与共现图） */
+  subtextConceptIds?: string[];
   hasRecallTag: boolean;
   schemaVersion: 1;
 }

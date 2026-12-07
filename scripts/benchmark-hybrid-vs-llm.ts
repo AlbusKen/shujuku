@@ -2703,7 +2703,7 @@ export async function runCliBenchmark_ACU(
 
   if (useV3ReprocessedTags) {
     console.log(
-      '[LLM Benchmark] 已启用 ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS=1（v3-full：仅按新填表引导一次性静态重处理召回标签列，不含前因指针与可变伏笔状态，纪要正文/概览/编码及弱模型空标签行 100% 不变）',
+      '[LLM Benchmark] 已启用 ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS=1（v3-full：仅按精简新填表引导一次性静态重处理召回标签列，不含前因指针、线索线与可变伏笔状态，纪要正文/概览/编码及弱模型空标签行 100% 不变）',
     );
   }
   const replayConfig = resolveReplayCheckpointConfigFromEnv_ACU(sourceEnv);

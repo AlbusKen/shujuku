@@ -20,6 +20,8 @@ export const CONFIDENCE_POOL_CACHE_MAX_ACU = 8;
 const TOP_COOCCURRENCE_EDGES_PER_ENTITY_ACU = 8;
 const TOP_COOCCURRENCE_EDGES_PER_CONCEPT_ACU = 12;
 const MIN_COOCCURRENCE_COUNT_ACU = 2;
+const SUBTEXT_CUE_MAX_DF_RATIO_ACU = 0.16;
+const SUBTEXT_CUE_DF_GATE_MIN_DOCS_ACU = 10;
 
 interface ConfidencePoolCacheEntry_ACU {
   pool: ConfidencePoolSnapshot_ACU;
@@ -297,6 +299,28 @@ export function buildConfidencePoolFromCorpus_ACU(
   const explicitRowConcepts = new Map<string, Set<string>>();
   const rowDiscoveredAliases = new Map<string, Record<string, string[]>>();
   const rowEntityRoles = new Map<string, Record<string, RecallTagEntityRole_ACU>>();
+  const totalDocs = corpus.rows.length;
+
+  // 预统计暗指/潜台词词条的文档频次（DF 抗噪保护：过滤高频泛化暗指词，防止污染概念索引与共现图谱）
+  const subtextCueDf = new Map<string, number>();
+  for (const row of corpus.rows) {
+    const cues = row.parsedRecallTags.subtextCues || [];
+    if (cues.length === 0) continue;
+    const seenRowCues = new Set<string>();
+    for (const rawCue of cues) {
+      const normCue = normalizeSurface_ACU(rawCue);
+      if (normCue.length < 2 || seenRowCues.has(normCue)) continue;
+      seenRowCues.add(normCue);
+      subtextCueDf.set(normCue, (subtextCueDf.get(normCue) || 0) + 1);
+    }
+  }
+  const maxSubtextCueDf = Math.max(3, Math.floor(totalDocs * SUBTEXT_CUE_MAX_DF_RATIO_ACU));
+  const isSelectiveSubtextCue = (rawCue: string): boolean => {
+    const normCue = normalizeSurface_ACU(rawCue);
+    if (normCue.length < 2) return false;
+    if (totalDocs < SUBTEXT_CUE_DF_GATE_MIN_DOCS_ACU) return true;
+    return (subtextCueDf.get(normCue) || 0) <= maxSubtextCueDf;
+  };
 
   const markEntityRow = (entityId: string, row: ExtractedChronicleRow_ACU) => {
     let set = entityDistinctRows.get(entityId);
@@ -468,10 +492,10 @@ export function buildConfidencePoolFromCorpus_ACU(
       }
     }
 
-    // 3c. v3 暗指/潜台词词条注册为概念检索触发词（不强行向每行注入额外显式基础槽，避免稀释全库概念 IDF）
+    // 3c. v3 暗指/潜台词词条注册为概念检索触发词（带 DF 抗噪门控：跳过高频泛化暗指词，避免稀释概念 IDF 与污染图谱）
     for (const rawCue of row.parsedRecallTags.subtextCues || []) {
+      if (!isSelectiveSubtextCue(rawCue)) continue;
       const normCue = normalizeSurface_ACU(rawCue);
-      if (normCue.length < 2) continue;
       if (termToConceptIds.has(normCue)) continue;
       for (const baseTerm of sortedBaseTerms) {
         if (baseTerm.length >= 2 && normCue.includes(baseTerm)) {
@@ -508,10 +532,9 @@ export function buildConfidencePoolFromCorpus_ACU(
   };
 
   // =========================================================================
-  // 4. 全行扫描（合并标签特征 + 正文/地点/对话特征，完成实体晋升与轻量事件线元数据）
+  // 4. 全行扫描（合并标签特征 + 正文/地点/对话特征，完成实体晋升）
   // =========================================================================
   const rowMetaByRowId = new Map<string, ChronicleRecallMeta_ACU>();
-  const arcThreadRowIds = new Map<string, string[]>();
 
   for (const row of corpus.rows) {
     const expEntities = new Set<string>(explicitRowEntities.get(row.rowId) || []);
@@ -527,6 +550,7 @@ export function buildConfidencePoolFromCorpus_ACU(
     const allEntities = new Set<string>(expEntities);
     const allConcepts = new Set<string>(expConcepts);
     const subtextCues = [...(row.parsedRecallTags.subtextCues || [])];
+    const selectiveSubtextCues = subtextCues.filter(isSelectiveSubtextCue);
 
     const fullText = [
       row.location,
@@ -535,7 +559,6 @@ export function buildConfidencePoolFromCorpus_ACU(
       row.chronicleText,
       row.parsedRecallTags.freeTerms.join(' '),
       row.parsedRecallTags.openHooks.join(' '),
-      subtextCues.join(' '),
     ]
       .filter(Boolean)
       .join(' ');
@@ -548,26 +571,22 @@ export function buildConfidencePoolFromCorpus_ACU(
       allConcepts.add(conceptId);
     }
 
+    // 仅由 DF 门控后的暗指词桥接出的补充概念单独存放（不混入 allConcepts，避免稀释概念余弦分母与污染 PMI 共现图）
+    const subtextConceptIds: string[] = [];
+    if (selectiveSubtextCues.length > 0) {
+      const subtextMatched = matchPoolConcepts_ACU(selectiveSubtextCues.join(' '), interimPool);
+      for (const conceptId of subtextMatched.keys()) {
+        if (!allConcepts.has(conceptId)) {
+          subtextConceptIds.push(conceptId);
+        }
+      }
+    }
+
     for (const entityId of allEntities) {
       markEntityRow(entityId, row);
     }
     for (const conceptId of allConcepts) {
       markConceptRow(conceptId, row.rowId);
-    }
-
-    // v3：收集规范化轻量事件线索线（arc:<name>）
-    const rowArcThreads: string[] = [];
-    const seenArcIds = new Set<string>();
-    for (const rawThread of row.parsedRecallTags.arcThreads || []) {
-      const normThread = normalizeSurface_ACU(rawThread);
-      if (normThread.length < 2) continue;
-      const arcId = `arc:${normThread}`;
-      if (seenArcIds.has(arcId)) continue;
-      seenArcIds.add(arcId);
-      rowArcThreads.push(arcId);
-      const list = arcThreadRowIds.get(arcId);
-      if (list) list.push(row.rowId);
-      else arcThreadRowIds.set(arcId, [row.rowId]);
     }
 
     const salience =
@@ -585,8 +604,8 @@ export function buildConfidencePoolFromCorpus_ACU(
       explicitConcepts: Array.from(expConcepts),
       salience,
       openHooks: [...row.parsedRecallTags.openHooks],
-      arcThreads: rowArcThreads,
       subtextCues,
+      ...(subtextConceptIds.length > 0 ? { subtextConceptIds } : {}),
       hasRecallTag: row.parsedRecallTags.hasStructuredFormat,
       schemaVersion: 1,
     });
@@ -595,7 +614,6 @@ export function buildConfidencePoolFromCorpus_ACU(
   // =========================================================================
   // 5. L2 晋升与 L3 统计源派生（DF/IDF + 1-hop 正向 PMI 共现图）
   // =========================================================================
-  const totalDocs = corpus.rows.length;
 
   for (const [entityId, entity] of entitiesById) {
     const distinctCount = entityDistinctRows.get(entityId)?.size || 0;
@@ -782,7 +800,6 @@ export function buildConfidencePoolFromCorpus_ACU(
     ...interimPool,
     cooccurrenceEdges,
     rowMetaByRowId,
-    arcThreadRowIds,
   };
 }
 

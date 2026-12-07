@@ -213,7 +213,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(corefQuery.entityWeights.get('ent:林建国')).toBeGreaterThanOrEqual(0.7);
   });
 
-  it('v3 轻量线索线、暗指、主/次实体焦点权重与 0ms 查询意图路由', () => {
+  it('v3 暗指、只加分不扣分实体焦点权重、DF 抗噪保护与 0ms 查询意图路由', () => {
     const tableData = {
       mate: { type: 'chatSheets', version: 1 },
       sheet_chronicle: {
@@ -228,7 +228,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
             '沈青在旧港发现异常暗号',
             '沈青夜巡旧港发现木箱暗记。',
             'AM0001',
-            '实体:沈青[主],旧港[次] | 概念:探索线索 | 重要度:high | 伏笔:木箱暗记 | 线索线:旧港暗记案 | 暗指:暗中试探',
+            '实体:沈青[主],旧港 | 概念:探索线索 | 重要度:high | 伏笔:木箱暗记 | 暗指:暗中试探',
           ],
           [
             'r2',
@@ -237,7 +237,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
             '沈青与顾宁在茶楼核对木箱暗记',
             '沈青与顾宁核对旧港木箱暗记并锁定来源。',
             'AM0002',
-            '实体:沈青[主],顾宁[主],茶楼[次] | 概念:探索线索 | 重要度:high | 伏笔:无 | 线索线:旧港暗记案 | 暗指:步步追查',
+            '实体:沈青[主],顾宁[主],茶楼 | 概念:探索线索 | 重要度:high | 伏笔:无 | 暗指:步步追查',
           ],
           [
             'r3',
@@ -254,12 +254,11 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
 
     const pool = buildConfidencePool_ACU(tableData);
     const meta2 = pool.rowMetaByRowId.get('r2')!;
-    expect(pool.arcThreadRowIds?.get('arc:旧港暗记案')).toEqual(['r1', 'r2']);
+    expect((pool as unknown as Record<string, unknown>).arcThreadRowIds).toBeUndefined();
     expect(meta2.subtextCues).toEqual(['步步追查']);
     expect(meta2.entityRoles).toMatchObject({
       'ent:沈青': 'focal',
       'ent:顾宁': 'focal',
-      'ent:茶楼': 'secondary',
     });
 
     // 0ms 查询意图路由覆盖多实体、时间回溯、零实体抽象与闲聊
@@ -270,7 +269,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(buildHybridAlgoQuery_ACU({ currentInput: '背后暗中试探的真相是什么？', pool }).intent).toBe('abstract_zero_entity');
     expect(buildHybridAlgoQuery_ACU({ currentInput: '嗯，好的，先走吧。', pool }).intent).toBe('chitchat');
 
-    // 多实体联合交集奖励 + [主]/[次] 焦点权重应让 r2（双主实体）稳居首位，且时间回溯去近度保护早期带伏笔行 r1 的先验分高于 r2
+    // 多实体联合交集奖励 + [主] 温和正向增益应让 r2（双主实体）稳居首位，且时间回溯去近度保护早期带伏笔行 r1 的先验分高于 r2
     const recall = runHybridAlgoRecall_ACU({
       tableData,
       currentInput: '最早沈青和顾宁核对暗记的事',
@@ -280,5 +279,85 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     const c1 = recall.candidates.find((c) => c.rowId === 'r1')!;
     const c2 = recall.candidates.find((c) => c.rowId === 'r2')!;
     expect(c1.priorScore).toBeGreaterThan(c2.priorScore);
+
+    // 只加分不扣分硬性验证：[次] 实体保底权重 1.0 不低于无标记显式实体，[主] 实体温和高于 1.0
+    const additiveTable = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chronicle: {
+        uid: 'sheet_chronicle',
+        name: '纪要表',
+        content: [
+          ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
+          [
+            'a1',
+            '第1天',
+            '北港',
+            '记录条目甲',
+            '记录条目甲正文内容。',
+            'AM0001',
+            '实体:北港[主],林默[次] | 概念:探索线索 | 重要度:normal | 伏笔:无',
+          ],
+          [
+            'a2',
+            '第1天',
+            '北港',
+            '记录条目乙',
+            '记录条目乙正文内容。',
+            'AM0002',
+            '实体:北港[主],林默 | 概念:探索线索 | 重要度:normal | 伏笔:无',
+          ],
+          [
+            'a3',
+            '第1天',
+            '北港',
+            '记录条目丙',
+            '记录条目丙正文内容。',
+            'AM0003',
+            '实体:林默[主],北港 | 概念:探索线索 | 重要度:normal | 伏笔:无',
+          ],
+        ],
+      },
+    };
+    const additiveRecall = runHybridAlgoRecall_ACU({
+      tableData: additiveTable,
+      currentInput: '林默',
+      config: { resultCount: 3, recentFixedCount: 0 },
+    });
+    const scoreSecondary = additiveRecall.candidates.find((c) => c.rowId === 'a1')!.entityScore;
+    const scoreUnmarked = additiveRecall.candidates.find((c) => c.rowId === 'a2')!.entityScore;
+    const scoreFocal = additiveRecall.candidates.find((c) => c.rowId === 'a3')!.entityScore;
+    expect(scoreSecondary).toBeGreaterThan(0);
+    expect(scoreSecondary).toBe(scoreUnmarked);
+    expect(scoreFocal).toBeGreaterThan(scoreUnmarked);
+    expect(scoreFocal / scoreUnmarked).toBeLessThanOrEqual(1.1);
+
+    // 暗指词 DF 抗噪保护：高频泛化暗指词不注册进概念触发索引，也不在 BM25F 中污染打分；低频精准暗指词正常生效
+    const dfRows: (string | null)[][] = [
+      ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
+    ];
+    for (let i = 1; i <= 12; i += 1) {
+      const subtext = i <= 6 ? '暗指:泛化试探' : i === 12 ? '暗指:精准隐情' : '';
+      const tag = `实体:人物${i}[主] | 概念:日常记录 | 重要度:normal | 伏笔:无${subtext ? ` | ${subtext}` : ''}`;
+      dfRows.push([`d${i}`, `第${i}天`, '城中', `事件${i}`, `平淡记录第${i}条。`, `AM00${String(i).padStart(2, '0')}`, tag]);
+    }
+    const dfTable = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chronicle: { uid: 'sheet_chronicle', name: '纪要表', content: dfRows },
+    };
+    const dfPool = buildConfidencePool_ACU(dfTable);
+    expect(dfPool.termToConceptIds.has('泛化试探')).toBe(false);
+    expect(dfPool.termToConceptIds.has('精准隐情')).toBe(true);
+    const noisyCueRecall = runHybridAlgoRecall_ACU({
+      tableData: dfTable,
+      currentInput: '泛化试探',
+      config: { resultCount: 5, recentFixedCount: 0 },
+    });
+    expect(noisyCueRecall.candidates.find((c) => c.rowId === 'd1')!.bm25Score).toBe(0);
+    const selectiveCueRecall = runHybridAlgoRecall_ACU({
+      tableData: dfTable,
+      currentInput: '精准隐情',
+      config: { resultCount: 5, recentFixedCount: 0 },
+    });
+    expect(selectiveCueRecall.candidates.find((c) => c.rowId === 'd12')!.bm25Score).toBeGreaterThan(0);
   });
 });
