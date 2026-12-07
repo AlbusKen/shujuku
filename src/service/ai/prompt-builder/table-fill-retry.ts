@@ -21,7 +21,7 @@ export function withTableFillRetryHistory_ACU(
   for (const turn of history) {
     if (turn.response) extra.push({ role: 'assistant', content: turn.response });
     extra.push({
-      role: 'system',
+      role: 'user',
       content: `【填表纠错】\n具体报错：${turn.error}\n修正要求：针对上述错误修正上一条回复，按原任务重新提交本轮完整修改；保留有效内容，不编造数据。${outputGuide}\n${editGuide}`,
     });
   }

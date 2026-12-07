@@ -57,9 +57,18 @@ function isTableFillMainSegment_ACU(segment: any): boolean {
 }
 
 /**
+ * 识别主段中强绑定原生工具提交的特征文案（用户微调其他字句后仍可能残留）。
+ * 在 !toolEnabled 通道下若不降级，模型会被锁死在调用不存在的工具上。
+ */
+function hasToolOnlyTableFillDirective_ACU(content: string): boolean {
+  return /必须调用\s*table_(?:edit|sql)\s*工具/.test(content)
+    && /正文里不要再写任何/.test(content);
+}
+
+/**
  * 按本次请求是否携带填表工具适配提示词主段；只替换逐字命中默认正文的主段，用户改写过的主段与其余段原样保留。
  * - 携带工具：历史正文格式默认（含中间默认）替换为工具版默认。
- * - 不携带工具：工具版默认降级为正文 <tableEdit> 格式默认，避免提示词要求调用不存在的工具。
+ * - 不携带工具：工具版默认或残留“必须调用 table_edit/table_sql 工具 + 正文里不要再写任何”的主段降级为正文 <tableEdit> 格式默认，避免提示词要求调用不存在的工具。
  * @param segments 本次请求的提示词段
  * @param sqlite 是否为 SQLite 存储模式
  * @param toolEnabled 本次请求是否携带填表工具
@@ -75,7 +84,9 @@ export function adaptTableFillPromptSegmentsToToolMode_ACU(segments: any[], sqli
   return segments.map(segment => {
     if (!isTableFillMainSegment_ACU(segment) || typeof segment.content !== 'string') return segment;
     if (toolEnabled) return bodyDefaults.includes(segment.content) ? { ...segment, content: toolDefault } : segment;
-    return segment.content === toolDefault ? { ...segment, content: bodyDefaults[0] } : segment;
+    return (segment.content === toolDefault || hasToolOnlyTableFillDirective_ACU(segment.content))
+      ? { ...segment, content: bodyDefaults[0] }
+      : segment;
   });
 }
 
@@ -122,7 +133,7 @@ export function resolveTableFillToolTurn_ACU(turn: AiChatTurn_ACU, sqlite: boole
     if (typeof value !== 'string') return { ok: false, error: `${toolName} 工具参数缺少字符串字段 ${argName}。` };
     if (value.trim()) parts.push(value.trim());
   }
-  const residual = content.replace(/<tableEdit>[\s\S]*?<\/tableEdit>/gi, '').trim();
+  const residual = content.replace(/<\s*tableEdit(?:\s[^>]*)?>[\s\S]*?<\/\s*tableEdit\s*>/gi, '').trim();
   const block = `<tableEdit>\n${parts.join('\n')}\n</tableEdit>`;
   return { ok: true, text: residual ? `${residual}\n${block}` : block, viaTool: true };
 }

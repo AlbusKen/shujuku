@@ -481,7 +481,7 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     expect(content).not.toContain('$0');
     expect(content).not.toContain('$U');
     expect(calledMessages.map((message: any) => message.role)).toEqual(
-      retry ? ['user', 'assistant', 'system', 'assistant', 'system', 'assistant'] : ['user', 'assistant'],
+      retry ? ['user', 'assistant', 'user', 'assistant', 'user', 'assistant'] : ['user', 'assistant'],
     );
     expect(calledMessages[calledMessages.length - 1]).toEqual({ role: 'assistant', content: '原始预填充' });
     if (retry) {

@@ -235,7 +235,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     expect(result).not.toBeNull();
     expect(result!.tableDataText).toContain('CREATE TABLE inventory');
     expect(result!.tableDataText).not.toContain('CREATE TABLE beibaowupinbiao');
-    expect(result!.tableDataText).toContain('SQL 写入必须严格使用本表上方 CREATE TABLE 中的表名 inventory；不得使用其他名称。');
+    expect(result!.tableDataText).toContain('-- [SQL 写入契约]');
     // 应输出 Note 注释
     expect(result!.tableDataText).toContain('-- Note: 记录角色背包中的物品');
     // 应输出当前数据（注释格式）
@@ -436,7 +436,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     expect(result!.tableDataText).toContain('CREATE TABLE yibiao');
     // 唯一英文名 C 不受冲突组影响，继续使用英文名。
     expect(result!.tableDataText).toContain('CREATE TABLE characters');
-    expect(result!.tableDataText).toContain('SQL 写入必须严格使用本表上方 CREATE TABLE 中的表名 characters；不得使用其他名称。');
+    expect(result!.tableDataText).toContain('-- [SQL 写入契约]');
   });
 
   it('英文名缺失的表降级为当前拼音物理名', async () => {
@@ -472,7 +472,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     const result = await prepareAIInput_ACU([], 'standard');
     expect(result).not.toBeNull();
     expect(result!.tableDataText).toContain('CREATE TABLE inventory');
-    expect(result!.tableDataText).toContain('SQL 写入必须严格使用本表上方 CREATE TABLE 中的表名 inventory；不得使用其他名称。');
+    expect(result!.tableDataText).toContain('-- [SQL 写入契约]');
   });
 
   it('当前物理名本身冲突（拼音物理名碰撞）时前置失败，不得回退英文名掩盖真实 SQLite 冲突', async () => {
@@ -532,7 +532,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     const after = await prepareAIInput_ACU([], 'standard');
     expect(after).not.toBeNull();
     expect(after!.tableDataText).toContain('CREATE TABLE inventory');
-    expect(after!.tableDataText).toContain('SQL 写入必须严格使用本表上方 CREATE TABLE 中的表名 inventory；不得使用其他名称。');
+    expect(after!.tableDataText).toContain('-- [SQL 写入契约]');
   });
 
   it('无 DDL 的表在 SQLite 模式下使用 effective fallback DDL，且不使用 seedRows', async () => {

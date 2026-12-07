@@ -5,7 +5,9 @@
  * JSON 清洗管线已提取到 json-sanitizer.ts
  */
 import { currentJsonTableData_ACU, settings_ACU } from '../../runtime/state-manager';
-import { ensureStableRowIdsForSeedRows_ACU, getEffectiveSeedRowsForSheet_ACU, getSortedSheetKeys_ACU } from '../../template/chat-scope';
+import * as chatScope_ACU from '../../template/chat-scope';
+import type { TemplateScope_ACU } from '../../template/chat-scope';
+import { getSheetColumnProjection_ACU } from '../../../shared/ddl-utils';
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
 import { applySummaryIndexSequenceToTable_ACU, formatSummaryIndexCode_ACU, getSummaryIndexColumnIndex_ACU, getTableLocksForSheet_ACU, isSpecialIndexLockEnabled_ACU } from '../../runtime/helpers-remaining';
 import { sanitizeJsonPipeline_ACU, coerceLooseRowObject_ACU } from './json-sanitizer';
@@ -13,15 +15,173 @@ import { isSqliteMode } from '../../table/storage-mode';
 import { stripJsonCommentsPreservingStrings_ACU } from '../../../shared/json-helpers';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../../shared/stable-row-id-allocator';
 
+  /**
+   * 剥离模型思考块（<think> / <thinking> / <thought>），避免草稿中提及的 <tableEdit> 污染提取。
+   * 同时清除末尾未闭合的思考块开标签，防止截断草稿被误当作正式编辑块。
+   */
+  export function stripThinkingBlocksForTableEdit_ACU(text: string): string {
+    if (typeof text !== 'string' || !text) return '';
+    let stripped = text.replace(/<\s*(think|thinking|thought)(?:\s[^>]*)?>[\s\S]*?<\/\s*\1\s*>/gi, '');
+    stripped = stripped.replace(/<\s*(think|thinking|thought)(?:\s[^>]*)?>[\s\S]*$/i, '');
+    return stripped;
+  }
+
   function normalizeAiResponseForTableEditParsing_ACU(text: string) {
     if (typeof text !== 'string') return '';
     let cleaned = text.trim();
+    // 仅清理 JS 字符串拼接残留与外层单引号包裹，禁止对正文做全局 \\n / ： 替换，
+    // 否则会破坏合法 JSON 字符串中的 \n 转义与中文全角冒号。
     cleaned = cleaned.replace(/'\s*\+\s*'/g, '');
     if (cleaned.startsWith("'") && cleaned.endsWith("'")) cleaned = cleaned.slice(1, -1);
-    cleaned = cleaned.replace(/\\n/g, '\n');
-    cleaned = cleaned.replace(/\\\\"/g, '\\"');
-    cleaned = cleaned.replace(/：/g, ':');
     return cleaned;
+  }
+
+  /** 仅在双引号/单引号字符串字面量之外将字面量 `\n` 还原为真实换行，绝不破坏 JSON/SQL 字符串内部转义。 */
+  function replaceEscapedNewlinesOutsideStrings_ACU(text: string): string {
+    let result = '';
+    let quote: '"' | "'" | null = null;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (quote === '"') {
+        result += ch;
+        if (ch === '\\' && i + 1 < text.length) {
+          result += text[i + 1];
+          i += 1;
+        } else if (ch === '"') {
+          quote = null;
+        }
+        continue;
+      }
+      if (quote === "'") {
+        result += ch;
+        if (ch === '\\' && i + 1 < text.length) {
+          result += text[i + 1];
+          i += 1;
+        } else if (ch === "'") {
+          if (text[i + 1] === "'") {
+            result += text[i + 1];
+            i += 1;
+          } else {
+            quote = null;
+          }
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        result += ch;
+        continue;
+      }
+      if (ch === '\\' && text[i + 1] === 'n') {
+        result += '\n';
+        i += 1;
+        continue;
+      }
+      result += ch;
+    }
+    return result;
+  }
+
+  /** 仅在 JSON 双引号字符串外部将误写的中文全角冒号 `：` 规范为 ASCII `:`。 */
+  function normalizeFullWidthColonsOutsideJsonStrings_ACU(text: string): string {
+    let result = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        result += ch;
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        result += ch;
+        continue;
+      }
+      result += ch === '：' ? ':' : ch;
+    }
+    return result;
+  }
+
+  /** 统计 JSON 双引号字符串外部的花括号与圆括号计数，防止单元格值含 `{`/`}` 干扰指令边界。 */
+  function countDelimitersOutsideJsonStrings_ACU(text: string): {
+    openBrace: number;
+    closeBrace: number;
+    openParen: number;
+    closeParen: number;
+    inString: boolean;
+  } {
+    let openBrace = 0;
+    let closeBrace = 0;
+    let openParen = 0;
+    let closeParen = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{') openBrace += 1;
+      else if (ch === '}') closeBrace += 1;
+      else if (ch === '(') openParen += 1;
+      else if (ch === ')') closeParen += 1;
+    }
+    return { openBrace, closeBrace, openParen, closeParen, inString };
+  }
+
+  /** 仅在 JSON 双引号字符串外部定位一行内拼接的多条 DSL 指令起始位置。 */
+  function splitSingleLineMultiDslCommands_ACU(line: string): string[] {
+    const positions: number[] = [];
+    const cmdStartRe = /^(?:insertRow|deleteRow|updateRow)\s*\(/;
+    let inString = false;
+    let escaped = false;
+    let expectStart = true;
+
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        expectStart = false;
+        continue;
+      }
+      if (expectStart) {
+        if (/\s/.test(ch)) continue;
+        if (cmdStartRe.test(line.slice(i))) {
+          positions.push(i);
+        }
+        expectStart = false;
+        continue;
+      }
+      if (ch === ';') {
+        expectStart = true;
+      }
+    }
+
+    if (positions.length <= 1) {
+      return [line.replace(/;\s*$/, '')];
+    }
+    const result: string[] = [];
+    for (let i = 0; i < positions.length; i += 1) {
+      const start = positions[i];
+      const end = i + 1 < positions.length ? positions[i + 1] : line.length;
+      const subCommand = line.substring(start, end).replace(/;\s*$/, '').trim();
+      if (subCommand) result.push(subCommand);
+    }
+    return result;
   }
 
   function stripOuterMarkdownCodeFence_ACU(text: string): string {
@@ -37,13 +197,170 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
   export function normalizeTableEditContent_ACU(inner: string): string {
     let cleaned = String(inner || '').replace(/<!--|-->/g, '').trim();
     if (cleaned && !cleaned.includes('\n') && /\\n/.test(cleaned)) {
-      cleaned = cleaned.replace(/\\n/g, '\n').trim();
+      cleaned = replaceEscapedNewlinesOutsideStrings_ACU(cleaned).trim();
     }
     return stripOuterMarkdownCodeFence_ACU(cleaned);
   }
 
+  const SQL_SALVAGE_DML_RE_ACU = /^(?:INSERT(?:\s+OR\s+[A-Z]+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+[A-Z]+)?|DELETE\s+FROM)\b/i;
+
+  /** 从未闭合截断 SQL 文本中提取所有以分号完整结束的合法 DML 语句。 */
+  function extractCompleteSqlStatementsForSalvage_ACU(text: string): string[] {
+    const statements: string[] = [];
+    let start = 0;
+    let quote: "'" | '"' | null = null;
+    let inLineComment = false;
+    let inBlockComment = false;
+
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i += 1;
+        }
+        continue;
+      }
+      if (quote) {
+        if (ch === quote) {
+          if (next === quote) {
+            i += 1;
+          } else {
+            quote = null;
+          }
+        }
+        continue;
+      }
+      if (ch === '-' && next === '-') {
+        inLineComment = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === ';') {
+        const rawStmt = text.slice(start, i + 1).trim();
+        start = i + 1;
+        if (!rawStmt) continue;
+        // 去掉前导注释行后判断是否为合法 DML 语句
+        const effective = rawStmt
+          .split('\n')
+          .map(l => l.trim())
+          .filter(l => l && !l.startsWith('--'))
+          .join('\n')
+          .trim();
+        if (SQL_SALVAGE_DML_RE_ACU.test(effective)) {
+          statements.push(rawStmt);
+        }
+      }
+    }
+    return statements;
+  }
+
+  /** 重组并过滤出完整闭合的 DSL 指令行（丢弃尾部截断残片）。 */
+  function extractCompleteDslCommandsForSalvage_ACU(text: string): string[] {
+    const rawLines = text.split('\n');
+    const reconstructed: string[] = [];
+    let current = '';
+    let isInJsonBlock = false;
+
+    for (const line of rawLines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let lineContent = trimmed;
+      if (!isInJsonBlock && lineContent.includes('//')) {
+        lineContent = stripJsonCommentsPreservingStrings_ACU(lineContent).trim();
+      }
+      if (!lineContent) continue;
+      if (/^(?:insertRow|updateRow|deleteRow)\s*\(/.test(lineContent) && !isInJsonBlock) {
+        if (current) reconstructed.push(current);
+        current = lineContent;
+      } else if (current) {
+        current += ' ' + lineContent;
+      }
+      if (current) {
+        const counts = countDelimitersOutsideJsonStrings_ACU(current);
+        isInJsonBlock = counts.inString || counts.openBrace > counts.closeBrace;
+      }
+    }
+    if (current) reconstructed.push(current);
+
+    const complete: string[] = [];
+    for (const candidate of reconstructed) {
+      for (const sub of splitSingleLineMultiDslCommands_ACU(candidate)) {
+        const stripped = stripJsonCommentsPreservingStrings_ACU(sub).trim();
+        if (!stripped) continue;
+        const match = /^(insertRow|updateRow|deleteRow)\s*\(([\s\S]*)\)\s*;?$/.exec(stripped);
+        if (!match) continue;
+        const counts = countDelimitersOutsideJsonStrings_ACU(stripped);
+        if (counts.inString || counts.openParen === 0 || counts.openParen !== counts.closeParen) continue;
+        if (counts.openBrace !== counts.closeBrace) continue;
+        const cmd = match[1];
+        if (cmd === 'deleteRow') {
+          if (!/^\s*\d+\s*,\s*\d+\s*$/.test(match[2])) continue;
+        } else if (counts.openBrace === 0) {
+          continue;
+        }
+        complete.push(stripped);
+      }
+    }
+    return complete;
+  }
+
   /**
-   * 从完整闭合的 <tableEdit>...</tableEdit> 标签提取编辑文本（大小写不敏感）。
+   * 抢救缺少 `</tableEdit>` 闭合标签的截断块：仅提取其中完整合法的 DSL 或 SQL 指令行，
+   * 丢弃末尾残缺片段，并明确输出截断告警；空内容或无合法指令时返回 null。
+   */
+  function salvageTruncatedTableEditContent_ACU(tailRaw: string): string | null {
+    let cleaned = String(tailRaw || '').replace(/<!--|-->/g, '').trim();
+    if (!cleaned) return null;
+    if (!cleaned.includes('\n') && /\\n/.test(cleaned)) {
+      cleaned = replaceEscapedNewlinesOutsideStrings_ACU(cleaned).trim();
+    }
+    // 剥离可能残留在开头的未闭合代码围栏（如 ```sql）与末尾闭合围栏
+    cleaned = cleaned.replace(/^```[a-zA-Z0-9_-]*\s*\r?\n?/, '').replace(/\r?\n?```\s*$/, '').trim();
+    if (!cleaned) return null;
+
+    if (isSqlContent(cleaned)) {
+      const statements = extractCompleteSqlStatementsForSalvage_ACU(cleaned);
+      if (statements.length === 0) return null;
+      logWarn_ACU(`[tableEdit] 检测到未闭合的 <tableEdit> 截断块，已抢救 ${statements.length} 条完整 SQL 语句（末尾截断部分已丢弃）。`);
+      return statements.join('\n');
+    }
+
+    const commands = extractCompleteDslCommandsForSalvage_ACU(cleaned);
+    if (commands.length === 0) return null;
+    logWarn_ACU(`[tableEdit] 检测到未闭合的 <tableEdit> 截断块，已抢救 ${commands.length} 条完整 DSL 指令（末尾截断部分已丢弃）。`);
+    return commands.join('\n');
+  }
+
+  /** 查找所有 <tableEdit ...> 开标签的位置（兼容空白与属性）。 */
+  function findTableEditOpenTagMatches_ACU(text: string): Array<{ index: number; end: number }> {
+    const matches: Array<{ index: number; end: number }> = [];
+    const openRe = /<\s*tableEdit(?:\s[^>]*)?>/ig;
+    let m: RegExpExecArray | null;
+    while ((m = openRe.exec(text)) !== null) {
+      matches.push({ index: m.index, end: openRe.lastIndex });
+    }
+    return matches;
+  }
+
+  /**
+   * 从完整闭合的 <tableEdit>...</tableEdit> 标签提取编辑文本（大小写不敏感，兼容标签内空白与属性）。
+   * 提取前先剥离 <think>/<thinking>/<thought> 块；若开标签存在但尾部截断缺失闭标签且包含完整合法指令行，
+   * 抢救完整指令并记录截断告警。
    * 与 extractTableEditInner_ACU 共享 tableEditLastPairOnly 规则（默认取最后一对），
    * 避免 collect 阶段取首对而解析阶段取末对导致 SQL 落入快照解析器报错。
    */
@@ -52,35 +369,47 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
     options: { useLastPairOnly?: boolean } = {},
   ): string | null {
     if (typeof text !== 'string' || !text.trim()) return null;
+    const withoutThinking = stripThinkingBlocksForTableEdit_ACU(text);
+    if (!withoutThinking.trim()) return null;
     const useLastPairOnly = options.useLastPairOnly ?? (settings_ACU?.tableEditLastPairOnly !== false);
     let inner: string | null = null;
     if (useLastPairOnly) {
-      const fullRe = /<tableEdit>([\s\S]*?)<\/tableEdit>/ig;
+      const fullRe = /<\s*tableEdit(?:\s[^>]*)?>([\s\S]*?)<\/\s*tableEdit\s*>/ig;
       let lastMatch: RegExpExecArray | null = null;
       let match: RegExpExecArray | null;
-      while ((match = fullRe.exec(text)) !== null) {
+      while ((match = fullRe.exec(withoutThinking)) !== null) {
         lastMatch = match;
       }
       if (lastMatch && typeof lastMatch[1] === 'string') {
         inner = lastMatch[1];
       }
     } else {
-      const fullMatch = text.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i);
+      const fullMatch = withoutThinking.match(/<\s*tableEdit(?:\s[^>]*)?>([\s\S]*?)<\/\s*tableEdit\s*>/i);
       if (fullMatch && typeof fullMatch[1] === 'string') {
         inner = fullMatch[1];
       }
     }
-    if (inner === null) return null;
-    return normalizeTableEditContent_ACU(inner);
+    if (inner !== null) {
+      return normalizeTableEditContent_ACU(inner);
+    }
+
+    // 截断未闭合抢救：开标签存在且之后无闭合标签时，抢救其中完整合法指令行
+    const openMatches = findTableEditOpenTagMatches_ACU(withoutThinking);
+    if (openMatches.length === 0) return null;
+    const targetOpen = useLastPairOnly ? openMatches[openMatches.length - 1] : openMatches[0];
+    const tailAfterOpen = withoutThinking.slice(targetOpen.end);
+    if (/<\/\s*tableEdit\s*>/i.test(tailAfterOpen)) return null;
+    return salvageTruncatedTableEditContent_ACU(tailAfterOpen);
   }
 
   export function extractTableEditInner_ACU(text: string, options: any = {}) {
     const { allowNoTableEditTags = true, useLastPairOnly = (settings_ACU?.tableEditLastPairOnly !== false) } = options;
-    const cleaned = normalizeAiResponseForTableEditParsing_ACU(text);
+    const normalized = normalizeAiResponseForTableEditParsing_ACU(text);
+    const cleaned = stripThinkingBlocksForTableEdit_ACU(normalized).trim();
     if (!cleaned) return null;
 
     if (useLastPairOnly) {
-      const fullRe = /<tableEdit>([\s\S]*?)<\/tableEdit>/ig;
+      const fullRe = /<\s*tableEdit(?:\s[^>]*)?>([\s\S]*?)<\/\s*tableEdit\s*>/ig;
       let lastMatch = null;
       let m;
       while ((m = fullRe.exec(cleaned)) !== null) {
@@ -90,17 +419,21 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         return { inner: lastMatch[1], cleaned, mode: 'full_last' };
       }
     } else {
-      const fullMatch = cleaned.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i);
+      const fullMatch = cleaned.match(/<\s*tableEdit(?:\s[^>]*)?>([\s\S]*?)<\/\s*tableEdit\s*>/i);
       if (fullMatch && typeof fullMatch[1] === 'string') {
         return { inner: fullMatch[1], cleaned, mode: 'full' };
       }
     }
 
-    const lowerCleaned = cleaned.toLowerCase();
-    const openTag = '<tableedit>';
-    const closeTag = '</tableedit>';
-    const hasOpen = lowerCleaned.includes(openTag);
-    const hasClose = lowerCleaned.includes(closeTag);
+    const openMatches = findTableEditOpenTagMatches_ACU(cleaned);
+    const closeMatches: Array<{ index: number; end: number }> = [];
+    const closeRe = /<\/\s*tableEdit\s*>/ig;
+    let closeM: RegExpExecArray | null;
+    while ((closeM = closeRe.exec(cleaned)) !== null) {
+      closeMatches.push({ index: closeM.index, end: closeRe.lastIndex });
+    }
+    const hasOpen = openMatches.length > 0;
+    const hasClose = closeMatches.length > 0;
     const hasAnyTag = hasOpen || hasClose;
 
     const commentRe = /<!--([\s\S]*?)-->/g;
@@ -117,38 +450,59 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
 
     const hasCommands = (s: string) => /(insertRow|updateRow|deleteRow)\s*\(/.test(s);
     const candidates = commentBlocks.filter(b => hasCommands(b.content));
-    if (!candidates.length) return null;
-
-    let chosen = null;
-    if (hasOpen && !hasClose) {
-      const openIdx = useLastPairOnly ? lowerCleaned.lastIndexOf(openTag) : cleaned.search(/<tableEdit>/i);
-      chosen = candidates.find(b => b.start > openIdx) || (useLastPairOnly ? candidates[candidates.length - 1] : candidates[0]);
-    } else if (!hasOpen && hasClose) {
-      const closeIdx = useLastPairOnly ? lowerCleaned.lastIndexOf(closeTag) : cleaned.search(/<\/tableEdit>/i);
-      for (let i = candidates.length - 1; i >= 0; i--) {
-        if (candidates[i].end < closeIdx) { chosen = candidates[i]; break; }
+    if (candidates.length) {
+      let chosen = null;
+      if (hasOpen && !hasClose) {
+        const openIdx = useLastPairOnly ? openMatches[openMatches.length - 1].index : openMatches[0].index;
+        chosen = candidates.find(b => b.start > openIdx) || (useLastPairOnly ? candidates[candidates.length - 1] : candidates[0]);
+      } else if (!hasOpen && hasClose) {
+        const closeIdx = useLastPairOnly ? closeMatches[closeMatches.length - 1].index : closeMatches[0].index;
+        for (let i = candidates.length - 1; i >= 0; i--) {
+          if (candidates[i].end < closeIdx) { chosen = candidates[i]; break; }
+        }
+        chosen = chosen || candidates[candidates.length - 1];
+      } else if (hasAnyTag) {
+        const lastOpenIdx = hasOpen ? openMatches[openMatches.length - 1].index : -1;
+        const lastCloseIdx = hasClose ? closeMatches[closeMatches.length - 1].index : -1;
+        const tagIdx = useLastPairOnly
+          ? (lastCloseIdx !== -1 ? lastCloseIdx : lastOpenIdx)
+          : (hasOpen ? openMatches[0].index : closeMatches[0].index);
+        let bestDist = Infinity;
+        candidates.forEach(b => {
+          const dist = Math.min(Math.abs(b.start - tagIdx), Math.abs(b.end - tagIdx));
+          if (dist < bestDist) { bestDist = dist; chosen = b; }
+        });
+      } else if (allowNoTableEditTags) {
+        chosen = useLastPairOnly ? candidates[candidates.length - 1] : candidates[0];
       }
-      chosen = chosen || candidates[candidates.length - 1];
-    } else if (hasAnyTag) {
-      const lastOpenIdx = lowerCleaned.lastIndexOf(openTag);
-      const lastCloseIdx = lowerCleaned.lastIndexOf(closeTag);
-      const tagIdx = useLastPairOnly
-        ? (lastCloseIdx !== -1 ? lastCloseIdx : lastOpenIdx)
-        : (hasOpen ? cleaned.search(/<tableEdit>/i) : cleaned.search(/<\/tableEdit>/i));
-      let bestDist = Infinity;
-      candidates.forEach(b => {
-        const dist = Math.min(Math.abs(b.start - tagIdx), Math.abs(b.end - tagIdx));
-        if (dist < bestDist) { bestDist = dist; chosen = b; }
-      });
-    } else if (allowNoTableEditTags) {
-      chosen = useLastPairOnly ? candidates[candidates.length - 1] : candidates[0];
+
+      if (chosen) {
+        return { inner: chosen.raw, cleaned, mode: 'comment_fallback', hasOpen, hasClose };
+      }
     }
 
-    if (!chosen) return null;
-    return { inner: chosen.raw, cleaned, mode: 'comment_fallback', hasOpen, hasClose };
+    // 截断未闭合抢救：开标签存在但无对应闭标签（且无 <!-- --> 包裹）时，抢救完整合法指令行
+    if (hasOpen) {
+      const targetOpen = useLastPairOnly ? openMatches[openMatches.length - 1] : openMatches[0];
+      const tailAfterOpen = cleaned.slice(targetOpen.end);
+      if (!/<\/\s*tableEdit\s*>/i.test(tailAfterOpen)) {
+        const salvaged = salvageTruncatedTableEditContent_ACU(tailAfterOpen);
+        if (salvaged) {
+          return { inner: salvaged, cleaned, mode: 'truncated_salvage', hasOpen: true, hasClose: false };
+        }
+      }
+    }
+
+    return null;
   }
 
-  export function parseAndApplyTableEditsToData_ACU(aiResponse: string, tableData: any, updateMode = 'standard', isImportMode = false) {
+  export function parseAndApplyTableEditsToData_ACU(
+    aiResponse: string,
+    tableData: any,
+    updateMode = 'standard',
+    isImportMode = false,
+    options: { templateScope?: TemplateScope_ACU; isolationKey?: string } = {},
+  ) {
     if (!tableData) {
         logError_ACU('Cannot apply edits, tableData is not loaded.');
         return false;
@@ -197,9 +551,8 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         }
 
         if (commandReconstructor) {
-            const totalOpen = (commandReconstructor.match(/{/g) || []).length;
-            const totalClose = (commandReconstructor.match(/}/g) || []).length;
-            if (totalOpen > totalClose) {
+            const counts = countDelimitersOutsideJsonStrings_ACU(commandReconstructor);
+            if (counts.inString || counts.openBrace > counts.closeBrace) {
                 isInJsonBlock = true;
             } else {
                 isInJsonBlock = false;
@@ -211,29 +564,66 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         commandLines.push(commandReconstructor);
     }
     
-    // 二次处理：拆分挤在一行里的多条指令
+    // 二次处理：拆分挤在一行里的多条指令（跳过字符串字面量内部的分号）
     const finalCommandLines: string[] = [];
     commandLines.forEach(line => {
-        const multiCommandPattern = /(?:^|;\s*)((?:insertRow|deleteRow|updateRow)\s*\()/g;
-        const positions = [];
-        let match;
-        while ((match = multiCommandPattern.exec(line)) !== null) {
-            positions.push(match.index + (match[0].length - match[1].length));
-        }
-        if (positions.length <= 1) {
-            finalCommandLines.push(line.replace(/;\s*$/, ''));
-        } else {
-            for (let i = 0; i < positions.length; i++) {
-                const start = positions[i];
-                const end = i + 1 < positions.length ? positions[i + 1] : line.length;
-                const subCommand = line.substring(start, end).replace(/;\s*$/, '').trim();
-                if (subCommand) finalCommandLines.push(subCommand);
-            }
-        }
+        finalCommandLines.push(...splitSingleLineMultiDslCommands_ACU(line));
     });
 
-    const sheetKeysForIndexing = getSortedSheetKeys_ACU(tableData);
+    const readOptionalChatScopeFn_ACU = <K extends keyof typeof chatScope_ACU>(name: K): ((...args: any[]) => any) | null => {
+        try {
+            if (!Object.prototype.hasOwnProperty.call(chatScope_ACU, name)) return null;
+            const fn = (chatScope_ACU as Record<string, unknown>)[name as string];
+            return typeof fn === 'function' ? (fn as (...args: any[]) => any) : null;
+        } catch {
+            return null;
+        }
+    };
+
+    // 与 prompt-prepare.ts L221 对齐表索引：按 templateScope 过滤 sheetKeys；
+    // 若运行于无 chatScope 的纯单测环境（或非空全局模板与独立测试数据无交集），平滑回退到全部表键。
+    const allSortedSheetKeys = chatScope_ACU.getSortedSheetKeys_ACU(tableData);
+    const hasExplicitTemplateScope = Boolean(options && Object.prototype.hasOwnProperty.call(options, 'templateScope'));
+    let resolvedTemplateScope: TemplateScope_ACU = hasExplicitTemplateScope ? (options.templateScope ?? null) : null;
+    const resolveTemplateScopeFn = readOptionalChatScopeFn_ACU('resolveTemplateScope_ACU');
+    if (!hasExplicitTemplateScope && resolveTemplateScopeFn) {
+        try {
+            resolvedTemplateScope = resolveTemplateScopeFn(options?.isolationKey);
+        } catch (e) {
+            logWarn_ACU('[表格编辑] 解析 templateScope 失败，已回退到全部表键:', e);
+            resolvedTemplateScope = null;
+        }
+    }
+    let sheetKeysForIndexing = allSortedSheetKeys;
+    const filterSheetKeysFn = readOptionalChatScopeFn_ACU('filterSheetKeysByTemplateScope_ACU');
+    if (resolvedTemplateScope && filterSheetKeysFn) {
+        const filteredKeys = filterSheetKeysFn(allSortedSheetKeys, resolvedTemplateScope);
+        if (hasExplicitTemplateScope || filteredKeys.length > 0 || resolvedTemplateScope.sheetKeys.size === 0) {
+            sheetKeysForIndexing = filteredKeys;
+        }
+    }
     const sheets = sheetKeysForIndexing.map(key => tableData[key]);
+
+    // 计算表可见业务列（0 基可见列号 -> 物理列 sourceIndex），与 prompt-prepare.ts 隐藏列投影严格对齐。
+    const projectSheetFn = readOptionalChatScopeFn_ACU('projectSheetForTemplateScope_ACU');
+    const resolveVisibleDataColumnsForTable_ACU = (table: any, sheetKey?: string): Array<{ sourceIndex: number; header: string }> => {
+        const headerRow = Array.isArray(table?.content?.[0]) ? table.content[0] : [];
+        const fallbackColumns = headerRow.slice(1).map((header: any, idx: number) => ({
+            sourceIndex: idx + 1,
+            header: String(header ?? ''),
+        }));
+        try {
+            const projectedTable = (resolvedTemplateScope && sheetKey && projectSheetFn)
+                ? projectSheetFn(table, resolvedTemplateScope, sheetKey)
+                : table;
+            return getSheetColumnProjection_ACU(projectedTable).visibleColumns
+                .filter(column => column.sourceIndex > 0)
+                .map(column => ({ sourceIndex: column.sourceIndex, header: column.header }));
+        } catch (e) {
+            logWarn_ACU(`[表格编辑] 解析表 ${table?.name || sheetKey || '(unknown)'} 的可见列投影失败，回退为物理列序:`, e);
+            return fallbackColumns;
+        }
+    };
     let appliedEdits = 0;
     const editCountsByTable: Record<string, number> = {};
 
@@ -259,36 +649,47 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                     args = [...initialArgs, jsonData];
                 } catch (jsonError) {
                     logDebug_ACU(`Primary JSON parse failed for: "${jsonPart}". Attempting sanitization pipeline...`, jsonError);
-
-                    const originalLooseObjectResult = coerceLooseRowObject_ACU(jsonPart);
-                    if (originalLooseObjectResult.success) {
-                        args = [...initialArgs, originalLooseObjectResult.result];
-                        logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from original payload via loose parsing. Keys: ${originalLooseObjectResult.recoveredKeys.join(', ')}`);
-                    } else {
-                        const sanitizeResult = sanitizeJsonPipeline_ACU(jsonPart);
-                        if (!sanitizeResult.success) {
-                            logWarn_ACU(`JSON sanitization pipeline failed for: "${jsonPart}"`, new Error(sanitizeResult.error || 'Unknown sanitization error'));
-                            throw jsonError;
-                        }
-
+                    // 仅对 JSON 字符串外部的误写中文冒号做安全规范化，绝不破坏字符串内部的中文冒号。
+                    const normalizedJsonPart = normalizeFullWidthColonsOutsideJsonStrings_ACU(jsonPart);
+                    let parsedAfterColonFix = false;
+                    if (normalizedJsonPart !== jsonPart) {
                         try {
-                            const jsonData = JSON.parse(sanitizeResult.result);
+                            const jsonData = JSON.parse(normalizedJsonPart);
                             args = [...initialArgs, jsonData];
-                            if (sanitizeResult.layersApplied.length > 0) {
-                                logWarn_ACU(`[JSON Sanitization] Applied layers: ${sanitizeResult.layersApplied.join(', ')}`);
+                            parsedAfterColonFix = true;
+                        } catch { /* 继续进入清洗管线 */ }
+                    }
+                    if (!parsedAfterColonFix) {
+                        const originalLooseObjectResult = coerceLooseRowObject_ACU(normalizedJsonPart);
+                        if (originalLooseObjectResult.success) {
+                            args = [...initialArgs, originalLooseObjectResult.result];
+                            logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from original payload via loose parsing. Keys: ${originalLooseObjectResult.recoveredKeys.join(', ')}`);
+                        } else {
+                            const sanitizeResult = sanitizeJsonPipeline_ACU(normalizedJsonPart);
+                            if (!sanitizeResult.success) {
+                                logWarn_ACU(`JSON sanitization pipeline failed for: "${jsonPart}"`, new Error(sanitizeResult.error || 'Unknown sanitization error'));
+                                throw jsonError;
                             }
-                        } catch (sanitizedJsonError) {
-                            const looseObjectResult = coerceLooseRowObject_ACU(sanitizeResult.result);
-                            if (looseObjectResult.success) {
-                                args = [...initialArgs, looseObjectResult.result];
-                                logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from sanitized payload via loose parsing. Keys: ${looseObjectResult.recoveredKeys.join(', ')}`);
-                            } else {
-                                const sanitizedPreview = sanitizeResult.result.length > 400
-                                    ? `${sanitizeResult.result.slice(0, 400)}...`
-                                    : sanitizeResult.result;
-                                logWarn_ACU(`Sanitized JSON parse failed after layers [${sanitizeResult.layersApplied.join(', ') || 'none'}]: "${sanitizedPreview}"`, sanitizedJsonError);
-                                logWarn_ACU(`[JSON Sanitization] Loose row object recovery failed. Original: ${originalLooseObjectResult.error || 'Unknown'}; Sanitized: ${looseObjectResult.error || 'Unknown'}`);
-                                throw sanitizedJsonError;
+
+                            try {
+                                const jsonData = JSON.parse(sanitizeResult.result);
+                                args = [...initialArgs, jsonData];
+                                if (sanitizeResult.layersApplied.length > 0) {
+                                    logWarn_ACU(`[JSON Sanitization] Applied layers: ${sanitizeResult.layersApplied.join(', ')}`);
+                                }
+                            } catch (sanitizedJsonError) {
+                                const looseObjectResult = coerceLooseRowObject_ACU(sanitizeResult.result);
+                                if (looseObjectResult.success) {
+                                    args = [...initialArgs, looseObjectResult.result];
+                                    logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from sanitized payload via loose parsing. Keys: ${looseObjectResult.recoveredKeys.join(', ')}`);
+                                } else {
+                                    const sanitizedPreview = sanitizeResult.result.length > 400
+                                        ? `${sanitizeResult.result.slice(0, 400)}...`
+                                        : sanitizeResult.result;
+                                    logWarn_ACU(`Sanitized JSON parse failed after layers [${sanitizeResult.layersApplied.join(', ') || 'none'}]: "${sanitizedPreview}"`, sanitizedJsonError);
+                                    logWarn_ACU(`[JSON Sanitization] Loose row object recovery failed. Original: ${originalLooseObjectResult.error || 'Unknown'}; Sanitized: ${looseObjectResult.error || 'Unknown'}`);
+                                    throw sanitizedJsonError;
+                                }
                             }
                         }
                     }
@@ -337,7 +738,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
             if (!Array.isArray(table.content) || table.content.length !== 1) return;
             let sr = (Array.isArray(table.seedRows) && table.seedRows.length > 0) ? table.seedRows : null;
             if (!sr && table.uid && String(table.uid).startsWith('sheet_')) {
-                sr = getEffectiveSeedRowsForSheet_ACU(String(table.uid), { guideData: null, allowTemplateFallback: true });
+                sr = chatScope_ACU.getEffectiveSeedRowsForSheet_ACU(String(table.uid), { guideData: null, allowTemplateFallback: true });
                 if (Array.isArray(sr) && sr.length > 0) {
                     try { table.seedRows = JSON.parse(JSON.stringify(sr)); } catch (e) {}
                 }
@@ -345,7 +746,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
             if (!Array.isArray(sr) || sr.length === 0) return;
             const headerRow = Array.isArray(table.content[0]) ? JSON.parse(JSON.stringify(table.content[0])) : ["row_id"];
             // seedRows 是明确的新行来源；在物化时分配身份，不能把空 row_id 留给 V2 persist 拒绝。
-            const seed = ensureStableRowIdsForSeedRows_ACU(sr);
+            const seed = chatScope_ACU.ensureStableRowIdsForSeedRows_ACU(sr);
             table.content = [headerRow, ...seed];
         } catch (e) { logWarn_ACU('[表格编辑] restoreSeedRows 失败:', e); }
     };
@@ -392,20 +793,36 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                         logDebug_ACU(`[屏蔽] 总结表/总体大纲新增不同步：忽略 insertRow (tableIndex: ${tableIndex}, tableName: ${table.name})`);
                         break;
                     }
-                    if (table && table.content && typeof data === 'object') {
+                    if (table && table.content && data && typeof data === 'object') {
                         const reservedRowIds = createStableRowIdReservation_ACU(table.content.slice(1));
-                        const newRow: any[] = [allocateStableRowId_ACU(reservedRowIds)];
-                        const headers = table.content[0].slice(1);
+                        const physicalColumnCount = Array.isArray(table.content[0]) ? table.content[0].length : 1;
+                        const newRow: any[] = [
+                            allocateStableRowId_ACU(reservedRowIds),
+                            ...new Array(Math.max(0, physicalColumnCount - 1)).fill(''),
+                        ];
+                        const visibleDataColumns = resolveVisibleDataColumnsForTable_ACU(table, sheetKey);
+                        Object.keys(data).forEach(rawKey => {
+                            if (!/^\d+$/.test(rawKey.trim())) {
+                                logWarn_ACU(`[表格编辑] insertRow 忽略非数字列键 "${rawKey}" (tableIndex: ${tableIndex}, tableName: ${table.name})。`);
+                            } else {
+                                const visibleIdx = Number.parseInt(rawKey, 10);
+                                if (visibleIdx >= visibleDataColumns.length) {
+                                    logWarn_ACU(`[表格编辑] insertRow 可见列号越界 "${rawKey}" (tableIndex: ${tableIndex}, tableName: ${table.name}, visibleColumns: ${visibleDataColumns.length})。`);
+                                }
+                            }
+                        });
+                        visibleDataColumns.forEach((column, visibleColIndex) => {
+                            const nextVal = data[visibleColIndex] ?? data[String(visibleColIndex)] ?? '';
+                            if (column.sourceIndex > 0 && column.sourceIndex < newRow.length) {
+                                newRow[column.sourceIndex] = nextVal;
+                            }
+                        });
                         const specialIndexCol = (isSummaryTable && sheetKey && isSpecialIndexLockEnabled_ACU(sheetKey))
                             ? getSummaryIndexColumnIndex_ACU(table)
                             : -1;
-                        headers.forEach((_: any, colIndex: number) => {
-                            let nextVal = data[colIndex] ?? data[String(colIndex)] ?? "";
-                            if (colIndex === specialIndexCol) {
-                                nextVal = formatSummaryIndexCode_ACU(table.content.length);
-                            }
-                            newRow.push(nextVal);
-                        });
+                        if (specialIndexCol >= 0 && specialIndexCol + 1 < newRow.length) {
+                            newRow[specialIndexCol + 1] = formatSummaryIndexCode_ACU(table.content.length);
+                        }
                         table.content.push(newRow);
                         if (isSummaryTable && specialIndexCol >= 0) {
                             applySummaryIndexSequenceToTable_ACU(table, specialIndexCol);
@@ -450,19 +867,21 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                             break;
                         }
                     }
-                    if (table && table.content && table.content.length > rowIndex + 1) {
-                        // 行锁与 SQL 模式差异回滚语义对齐：锁定行不可被删除。
-                        // 传入工作副本 content：身份锁按当前副本解析，插行/删行后不错位。
-                        const deleteLockState = sheetKey ? getTableLocksForSheet_ACU(sheetKey, table.content) : { rows: new Set(), cols: new Set(), cells: new Set() };
-                        if (deleteLockState.rows.has(rowIndex)) {
-                            logDebug_ACU(`[锁定] 行锁定阻止 deleteRow (tableIndex: ${tableIndex}, rowIndex: ${rowIndex})`);
-                            break;
-                        }
-                        table.content.splice(rowIndex + 1, 1);
-                        logDebug_ACU(`Applied deleteRow to table ${tableIndex} (${table.name}) at index ${rowIndex}`);
-                        appliedEdits++;
-                        editCountsByTable[table.name] = (editCountsByTable[table.name] || 0) + 1;
+                    if (!table || !table.content || !Number.isInteger(rowIndex) || rowIndex < 0 || table.content.length <= rowIndex + 1) {
+                        logWarn_ACU(`[表格编辑] deleteRow 行号越界或无效 (tableIndex: ${tableIndex}, tableName: ${table.name}, rowIndex: ${rowIndex}, totalRows: ${Math.max(0, (table?.content?.length || 1) - 1)})，已跳过。`);
+                        break;
                     }
+                    // 行锁与 SQL 模式差异回滚语义对齐：锁定行不可被删除。
+                    // 传入工作副本 content：身份锁按当前副本解析，插行/删行后不错位。
+                    const deleteLockState = sheetKey ? getTableLocksForSheet_ACU(sheetKey, table.content) : { rows: new Set(), cols: new Set(), cells: new Set() };
+                    if (deleteLockState.rows.has(rowIndex)) {
+                        logDebug_ACU(`[锁定] 行锁定阻止 deleteRow (tableIndex: ${tableIndex}, rowIndex: ${rowIndex})`);
+                        break;
+                    }
+                    table.content.splice(rowIndex + 1, 1);
+                    logDebug_ACU(`Applied deleteRow to table ${tableIndex} (${table.name}) at index ${rowIndex}`);
+                    appliedEdits++;
+                    editCountsByTable[table.name] = (editCountsByTable[table.name] || 0) + 1;
                     break;
                 }
                 case 'updateRow': {
@@ -499,20 +918,34 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                             break;
                         }
                     }
-                    if (table && table.content && table.content.length > rowIndex + 1 && typeof data === 'object') {
+                    if (!table || !table.content || !Number.isInteger(rowIndex) || rowIndex < 0 || table.content.length <= rowIndex + 1) {
+                        logWarn_ACU(`[表格编辑] updateRow 行号越界或无效 (tableIndex: ${tableIndex}, tableName: ${table.name}, rowIndex: ${rowIndex}, totalRows: ${Math.max(0, (table?.content?.length || 1) - 1)})，已跳过。`);
+                        break;
+                    }
+                    if (data && typeof data === 'object') {
                         // 传入工作副本 content：身份锁按当前副本解析索引，前序 insertRow/deleteRow 不会造成锁错位。
                         const lockState = sheetKey ? getTableLocksForSheet_ACU(sheetKey, table.content) : { rows: new Set(), cols: new Set(), cells: new Set() };
                         if (lockState.rows.has(rowIndex)) {
                             logDebug_ACU(`[锁定] 行锁定阻止 updateRow (tableIndex: ${tableIndex}, rowIndex: ${rowIndex})`);
                             break;
                         }
+                        const visibleDataColumns = resolveVisibleDataColumnsForTable_ACU(table, sheetKey);
                         Object.keys(data).forEach(colIndexStr => {
-                            const colIndex = parseInt(colIndexStr, 10);
-                            if (isNaN(colIndex)) return;
-                            if (lockState.cols.has(colIndex)) return;
-                            if (lockState.cells.has(`${rowIndex}:${colIndex}`)) return;
-                            if (table.content[rowIndex + 1].length > colIndex + 1) {
-                                table.content[rowIndex + 1][colIndex + 1] = data[colIndexStr];
+                            if (!/^\d+$/.test(colIndexStr.trim())) {
+                                logWarn_ACU(`[表格编辑] updateRow 忽略非数字列键 "${colIndexStr}" (tableIndex: ${tableIndex}, tableName: ${table.name}, rowIndex: ${rowIndex})。`);
+                                return;
+                            }
+                            const visibleColIndex = Number.parseInt(colIndexStr, 10);
+                            const targetCol = visibleDataColumns[visibleColIndex];
+                            if (!targetCol) {
+                                logWarn_ACU(`[表格编辑] updateRow 可见列号越界 "${colIndexStr}" (tableIndex: ${tableIndex}, tableName: ${table.name}, rowIndex: ${rowIndex}, visibleColumns: ${visibleDataColumns.length})，已跳过。`);
+                                return;
+                            }
+                            const physicalDataColIndex = targetCol.sourceIndex - 1;
+                            if (lockState.cols.has(physicalDataColIndex)) return;
+                            if (lockState.cells.has(`${rowIndex}:${physicalDataColIndex}`)) return;
+                            if (table.content[rowIndex + 1].length > targetCol.sourceIndex) {
+                                table.content[rowIndex + 1][targetCol.sourceIndex] = data[colIndexStr];
                             }
                         });
                         if (isSummaryTable && sheetKey && isSpecialIndexLockEnabled_ACU(sheetKey)) {
