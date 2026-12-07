@@ -142,7 +142,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
       classic: { recentChronicleRows: 15 },
       vector: { resultCount: 30, minScore: 0.35, candidateLimit: 200 },
       hybridAlgo: {
-        resultCount: 12,
+        resultCount: 20,
         recentFixedCount: 3,
         minRelevance: 0.18,
         mmrPenalty: 0.78,
@@ -153,7 +153,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
 
     const store = useFormFillModeStore();
     expect(store.profiles.hybridAlgo).toEqual({
-      resultCount: 12,
+      resultCount: 20,
       recentFixedCount: 3,
       minRelevance: 0.18,
       mmrPenalty: 0.78,
@@ -188,7 +188,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
     store.setHybridAlgoResultCount(0);
     expect(store.profiles.hybridAlgo.resultCount).toBe(1);
     store.setHybridAlgoResultCount(Number.NaN);
-    expect(store.profiles.hybridAlgo.resultCount).toBe(12);
+    expect(store.profiles.hybridAlgo.resultCount).toBe(20);
 
     store.setHybridAlgoRecentFixedCount(99);
     expect(store.profiles.hybridAlgo.recentFixedCount).toBe(50);
@@ -218,10 +218,10 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
     vi.spyOn(profileRepo, 'saveGlobalMeta_ACU').mockReturnValue(false);
 
     const store = useFormFillModeStore();
-    expect(store.profiles.hybridAlgo.resultCount).toBe(12);
+    expect(store.profiles.hybridAlgo.resultCount).toBe(20);
 
     store.setHybridAlgoResultCount(36);
-    expect(store.profiles.hybridAlgo.resultCount).toBe(12);
+    expect(store.profiles.hybridAlgo.resultCount).toBe(20);
     expect(store.saveError).toBeTruthy();
   });
 });

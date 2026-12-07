@@ -127,7 +127,7 @@
         <template v-if="formFillMode.selectedMode === 'hybrid_algo'">
           <AcuFormRow
             label="保留相关纪要条数"
-            hint="每轮最多召回并保留多少条相关纪要（默认 12 条，范围 1~200）；有效纪要总条数不超过此值时全量保留，无需外部向量或 AI 请求。"
+            hint="每轮最多召回并保留多少条相关纪要（默认 20 条，范围 1~200）；有效纪要总条数不超过此值时全量保留，无需外部向量或 AI 请求。"
           >
             <AcuInput
               type="number"
