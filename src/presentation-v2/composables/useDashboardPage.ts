@@ -57,6 +57,7 @@ import { dashboardCopy } from "../copy/dashboard-copy";
 import { useToastStore } from "../stores/toast-store";
 import { useApiPresetStore } from "../stores/api-preset-store";
 import { useDevOptions } from "./useDevOptions";
+import { useTableDataUpdatedSubscription } from "./useTableDataUpdatedListener";
 
 type MessageKind = "info" | "success" | "warning" | "error";
 type HealthKind = "ok" | "info" | "warning" | "error";
@@ -988,6 +989,17 @@ export function useDashboardPage(): DashboardPageState {
     return isContentReplaceEnabledBySettings();
   });
 
+  function refreshTableDataSnapshot(): void {
+    const next = safeReadSnapshot();
+    chatFileIdentifier.value = next.chatFileIdentifier;
+    coreApisReady.value = next.coreApisReady;
+    isolationKey.value = next.isolationKey;
+    storageMode.value = next.storageMode;
+    dataRefreshTick.value++;
+  }
+
+  useTableDataUpdatedSubscription(refreshTableDataSnapshot);
+
   onMounted(() => {
     unsubscribeLogs = subscribe((entry) => {
       if (entry.level === "debug") return;
@@ -1014,12 +1026,7 @@ export function useDashboardPage(): DashboardPageState {
     refreshDevOptions();
     ensurePromptTemplateEnabled();
     syncContentReplaceAvailability();
-    const next = safeReadSnapshot();
-    chatFileIdentifier.value = next.chatFileIdentifier;
-    coreApisReady.value = next.coreApisReady;
-    isolationKey.value = next.isolationKey;
-    storageMode.value = next.storageMode;
-    dataRefreshTick.value++;
+    refreshTableDataSnapshot();
   }
 
   function setToggle(key: string, value: boolean): void {

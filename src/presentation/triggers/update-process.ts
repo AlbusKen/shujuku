@@ -13,6 +13,7 @@ export { saveCurrentDataForTable_ACU } from '../../service/chat/chat-service';
 import { $statusMessageSpan_ACU } from '../state/ui-refs';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { beginNoticeTask_ACU, type NoticeTaskHandle_ACU } from '../../shared/notice-hub';
+import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { resetManualUpdateButton_ACU, shouldShowVectorMemoryManualUpdateWarning_ACU, syncManualUpdateButtonAvailability_ACU } from '../components/status-display';
 import { updateCardUpdateStatusDisplay_ACU } from '../components/update-status-display';
 import { collectManualExtraHint_ACU } from './settings-ui-sync';
@@ -44,6 +45,7 @@ function notifyTableFillStart() {
 
 function notifyTableUpdate() {
     try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI._notifyTableUpdate(); } catch (_) {}
+    notifyTableDataUpdated_ACU({ reason: 'update_process', persisted: true });
 }
 
 function updateStatusDisplay() {
@@ -167,7 +169,12 @@ function beginTableFillTask(feature: string, detail: string, abortController?: A
  * presentation 层自己决定"怎么展示"
  */
 function handleProgressEvent(event: CardUpdateProgressEvent, isSilentMode: boolean, progressTask?: NoticeTaskHandle_ACU | null) {
-    if (isSilentMode) return;
+    if (isSilentMode) {
+        if (event.phase === 'complete') {
+            notifyTableDataUpdated_ACU({ reason: 'update_process_silent_complete', persisted: true });
+        }
+        return;
+    }
     const message = buildProgressMessage(event);
     updateStatusText(message, false);
     progressTask?.update(message);

@@ -54,6 +54,10 @@ async function mountFormFillPage(
     // 历史 fixture：reason:'periodic' 仅表示旧数据兼容，新策略不再生成 periodic full checkpoint。
     { messageIndex: 4, aiFloor: 3, reason: 'periodic', createdAt: 2 },
   ],
+  dynamicState?: {
+    chatMessages?: any[];
+    resolveHistory?: (chat: any[], options: any) => Record<string, any>;
+  },
 ) {
   vi.resetModules();
   document.body.innerHTML = '';
@@ -128,14 +132,15 @@ async function mountFormFillPage(
     setZeroTkOccupyMode_ACU: vi.fn((enabled: boolean) => { settings.zeroTkOccupyModeDefault = enabled; }),
     setSummaryVectorIndexMode_ACU: vi.fn((enabled: boolean) => { settings.summaryVectorIndexModeDefault = enabled; }),
   }));
+  const defaultChatMessages = [
+    { is_user: true, mes: 'u1' },
+    { is_user: false, mes: 'a1' },
+    { is_user: true, mes: 'u2' },
+    { is_user: false, mes: 'a2' },
+    { is_user: false, mes: 'a3' },
+  ];
   vi.doMock('../../../src/service/chat/chat-service', () => ({
-    getChatArray_ACU: () => [
-      { is_user: true, mes: 'u1' },
-      { is_user: false, mes: 'a1' },
-      { is_user: true, mes: 'u2' },
-      { is_user: false, mes: 'a2' },
-      { is_user: false, mes: 'a3' },
-    ],
+    getChatArray_ACU: () => dynamicState?.chatMessages ?? defaultChatMessages,
   }));
   vi.doMock('../../../src/service/settings/settings-readers', () => ({
     getCurrentWorldbookConfig_ACU: () => worldbookConfig,
@@ -200,16 +205,20 @@ async function mountFormFillPage(
     getActiveTemplatePresetMeta_ACU: () => ({ displayName: '默认预设', scopeLabel: '全局' }),
   }));
   vi.doMock('../../../src/service/table/table-history', () => ({
-    collectV2CheckpointFloorsFromChat_ACU: () => checkpointFloors,
-    resolveTableHistoryStateFromChat_ACU: (_chat: any[], options: any) => ({
-      latestAiMessageIndex: 4,
-      latestDataMessageIndex: 3,
-      lastTrackedUpdateMessageIndex: options.sheetKey === 'sheet_a' ? 1 : -1,
-      latestDataAiFloor: 2,
-      lastTrackedUpdateAiFloor: options.sheetKey === 'sheet_a' ? 1 : 0,
-      hasAnyData: true,
-      hasTrackedUpdate: options.sheetKey === 'sheet_a',
-    }),
+    collectV2CheckpointFloorsFromChat_ACU: () => checkpointFloors.slice(),
+    resolveTableHistoryStateFromChat_ACU: (chat: any[], options: any) => (
+      dynamicState?.resolveHistory
+        ? dynamicState.resolveHistory(chat, options)
+        : {
+            latestAiMessageIndex: 4,
+            latestDataMessageIndex: 3,
+            lastTrackedUpdateMessageIndex: options.sheetKey === 'sheet_a' ? 1 : -1,
+            latestDataAiFloor: 2,
+            lastTrackedUpdateAiFloor: options.sheetKey === 'sheet_a' ? 1 : 0,
+            hasAnyData: true,
+            hasTrackedUpdate: options.sheetKey === 'sheet_a',
+          }
+    ),
   }));
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({
     reloadStorageProvider: vi.fn(async () => {}),
@@ -1238,5 +1247,104 @@ describe('FormFillPage · 手动填表面板', () => {
     expect(await readToastText(mount)).toContain('没有再次调用 AI');
 
     mount.__resetAcuV2MountForTests();
+  });
+
+  it('停留在填表工作台不切页时，一键追平或后台写盘完成后自动更新进度明细、存档位置与预计处理范围，卸载后退订无泄漏', async () => {
+    const checkpointFloors = [
+      { messageIndex: 1, aiFloor: 1, reason: 'init', createdAt: 1 },
+    ];
+    const chatMessages = [
+      { is_user: true, mes: 'u1' },
+      { is_user: false, mes: 'a1' },
+      { is_user: true, mes: 'u2' },
+      { is_user: false, mes: 'a2' },
+      { is_user: false, mes: 'a3' },
+    ];
+    let trackedFloorBySheet: Record<string, number> = { sheet_a: 1, sheet_b: 0 };
+
+    const { mount, orchestrateCatchUp } = await mountFormFillPage(
+      createSettings(),
+      'form-fill',
+      checkpointFloors,
+      {
+        chatMessages,
+        resolveHistory: (_chat, opts) => {
+          const floor = trackedFloorBySheet[opts.sheetKey] ?? 0;
+          return {
+            latestAiMessageIndex: chatMessages.length - 1,
+            latestDataMessageIndex: floor > 0 ? 1 : -1,
+            lastTrackedUpdateMessageIndex: floor > 0 ? 1 : -1,
+            latestDataAiFloor: floor,
+            lastTrackedUpdateAiFloor: floor,
+            hasAnyData: floor > 0,
+            hasTrackedUpdate: floor > 0,
+          };
+        },
+      },
+    );
+    const [{ nextTick }, signal] = await Promise.all([
+      import('vue'),
+      import('../../../src/shared/table-data-update-signal'),
+    ]);
+
+    // useDashboardPage + useManualUpdate 各订阅一次
+    expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(2);
+
+    const readStatusRows = () =>
+      Array.from(document.querySelectorAll<HTMLTableRowElement>('.acu-v2-form-fill-page__status-table tbody tr'))
+        .map(tr => Array.from(tr.querySelectorAll('td')).map(td => td.textContent?.trim() || ''));
+
+    // 初始：sheet_a 停在第 1 层（未记录 2，就绪），sheet_b 未初始；完整存档只有第 1 条
+    expect(readStatusRows()).toEqual([
+      ['角色状态', '2', '2', '1', '就绪'],
+      ['事件记录', '2', '—', '未初始', '待初始'],
+    ]);
+    expect(document.querySelector('.acu-v2-form-fill-page__checkpoint-label')?.textContent).toContain('第 1 条 AI 回复');
+
+    // 1. 直接在工作台点击「一键追平还没填的内容」：模拟写盘将两张表追平到第 3 层并更新 checkpoint
+    orchestrateCatchUp.mockImplementationOnce(async () => {
+      trackedFloorBySheet = { sheet_a: 3, sheet_b: 3 };
+      checkpointFloors.push({ messageIndex: 4, aiFloor: 3, reason: 'manual', createdAt: 2 });
+      return {
+        success: true,
+        outcome: 'complete',
+        committedBucketCount: 2,
+        dataCommitted: true,
+      };
+    });
+
+    const catchUpBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
+      .find(btn => btn.textContent?.includes('一键追平还没填的内容'))!;
+    catchUpBtn.click();
+    await new Promise(r => setTimeout(r, 0));
+    await clickDialogButton('开始追平');
+    await new Promise(r => setTimeout(r, 0));
+    await nextTick();
+
+    // 不切页直接刷新为第 3 层（未记录 0，下次触发 5）且完整存档位置更新
+    expect(readStatusRows()).toEqual([
+      ['角色状态', '2', '0', '3', '5'],
+      ['事件记录', '2', '0', '3', '5'],
+    ]);
+    expect(document.querySelector('.acu-v2-form-fill-page__checkpoint-label')?.textContent).toContain('第 3 条 AI 回复');
+
+    // 2. 模拟新来一条 AI 回复并由后台自动填表写盘到第 4 层
+    chatMessages.push({ is_user: false, mes: 'a4' });
+    trackedFloorBySheet = { sheet_a: 4, sheet_b: 4 };
+    signal.notifyTableDataUpdated_ACU({ reason: 'auto_update_complete', persisted: true });
+    await Promise.resolve();
+    await nextTick();
+
+    expect(readStatusRows()).toEqual([
+      ['角色状态', '2', '0', '4', '6'],
+      ['事件记录', '2', '0', '4', '6'],
+    ]);
+    const statusPanelText = document.querySelector('#form-fill-status-panel')?.textContent || '';
+    expect(statusPanelText).toContain('AI回复累计条数: 4');
+    expect(statusPanelText).toContain('预计处理范围：第 2~4 条 AI 回复');
+
+    // 3. 卸载页面后所有订阅清零
+    mount.__resetAcuV2MountForTests();
+    expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(0);
   });
 });

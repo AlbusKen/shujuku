@@ -10,6 +10,7 @@
 import { computed, onScopeDispose, ref, type ComputedRef, type Ref } from 'vue';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { beginNoticeTask_ACU, getNoticeHubSnapshot_ACU, notify_ACU } from '../../shared/notice-hub';
+import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { logError_ACU } from '../../shared/utils';
 import { formatErrorDetail, formatManualUpdateDiagnosticMessage } from '../copy/error-enum-labels';
 import {
@@ -296,6 +297,9 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         );
         if (result.dataCommitted === true) {
           try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.(); } catch { /* 忽略宿主通知失败 */ }
+        }
+        if (result.dataCommitted === true || (result.success && (result.committedBucketCount ?? 0) > 0)) {
+          notifyTableDataUpdated_ACU({ reason: 'desk_pet_catch_up_complete', persisted: true });
         }
         const ended = result.outcome === 'complete' || result.outcome === 'no_work' || result.success;
         if (result.outcome === 'sync_pending') {

@@ -1370,3 +1370,50 @@ describe('零层面板入口反馈', () => {
     expect(send.title).toContain('零层操作进行中');
   });
 });
+
+describe('DashboardPage 填表/追平落盘自动刷新', () => {
+  it('停留在仪表盘不切页时，收到表格写盘完成信号后自动刷新表格更新健康卡并在卸载时退订', async () => {
+    const historyState: Record<string, unknown> = {
+      lastTrackedUpdateMessageIndex: 1,
+      lastTrackedUpdateAiFloor: 1,
+      hasAnyData: true,
+      hasTrackedUpdate: true,
+    };
+    const { mount } = await mountDashboardPage(createSettings(), createTableData(), {
+      historyState,
+    });
+    const [{ nextTick }, signal] = await Promise.all([
+      import('vue'),
+      import('../../../src/shared/table-data-update-signal'),
+    ]);
+
+    const readTableHealthCard = () =>
+      Array.from(document.querySelectorAll<HTMLElement>('.acu-v2-dashboard-page__health-item'))
+        .find((el) => el.textContent?.includes('表格更新'));
+
+    // 初始：共 3 条 AI 回复、上次更新第 1 层、频率 2 -> 积压待更新
+    expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(1);
+    const beforeCard = readTableHealthCard();
+    expect(beforeCard).toBeDefined();
+    expect(beforeCard!.textContent).toContain('待更新');
+    expect(beforeCard!.textContent).toContain('1 张表已到触发点但最后更新楼层没有前进');
+
+    // 模拟后台追平/填表写盘落到第 3 层，不切页直接发通知
+    historyState.lastTrackedUpdateMessageIndex = 4;
+    historyState.lastTrackedUpdateAiFloor = 3;
+    signal.notifyTableDataUpdated_ACU({ reason: 'manual_catch_up_complete', persisted: true });
+    await Promise.resolve();
+    await nextTick();
+
+    const afterCard = readTableHealthCard();
+    expect(afterCard).toBeDefined();
+    expect(afterCard!.textContent).toContain('正常');
+    expect(afterCard!.textContent).toContain('当前 1 张自动更新表没有积压');
+    expect(afterCard!.textContent).toContain('已有 3 条 AI 回复');
+
+    // 卸载后彻底退订，无泄漏
+    mount.__resetAcuV2MountForTests();
+    lastMountedApp = null;
+    expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(0);
+  });
+});

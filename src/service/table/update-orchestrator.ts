@@ -39,6 +39,7 @@ import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU } from 
 import type { ITableStorageProvider, SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { rebindSheetKeysThroughTableAliases_ACU, SheetTableAliasResolutionError_ACU } from '../../shared/sql-read-resolver';
+import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { recoverProvisionalBridgeSession_ACU, hasActiveProvisionalBridgeAnywhere_ACU } from './manual-catch-up-provisional-bridge';
 import {
   assembleBucketWorkingView_ACU,
@@ -496,6 +497,7 @@ async function settleStagedBoundaryAndPublish_ACU(
     });
     await session?.discard();
     if (!published.ok) return published;
+    notifyTableDataUpdated_ACU({ reason: 'boundary_staging_published', persisted: true });
     return { ok: true };
 }
 
@@ -6385,6 +6387,7 @@ export async function orchestrateManualUpdate_ACU(
                     logError_ACU('[Manual Refill] 重填完成后提交完整单表 checkpoint 失败:', snapshotResult.error);
                     return await failManualRefillSession(snapshotResult.error || '手动重填完成后提交完整单表 checkpoint 失败。');
                 }
+                notifyTableDataUpdated_ACU({ reason: 'manual_refill_snapshot_committed', persisted: true });
                 if (isVectorPipelineEnabledForCurrentChat_ACU()) {
                     await runSummaryVectorFollowupAfterTableFill_ACU({
                         tableData: completedData as Record<string, any>,
@@ -6407,6 +6410,8 @@ export async function orchestrateManualUpdate_ACU(
             if (!boundaryCheckpoint.success) {
                 checkpointWarning = boundaryCheckpoint.error || '边界 checkpoint 建立失败。';
                 logWarn_ACU(`[Manual Update] 手动填表完成，但边界 checkpoint 建立失败: ${checkpointWarning}`);
+            } else {
+                notifyTableDataUpdated_ACU({ reason: 'manual_refill_complete', persisted: true });
             }
         } catch (error: any) {
             checkpointWarning = error?.message || String(error || '边界 checkpoint 建立异常。');
