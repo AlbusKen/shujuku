@@ -871,6 +871,50 @@ function parseOptionalNonNegativeInt_ACU(raw: string | undefined): number | unde
   return Math.floor(num);
 }
 
+export interface CheckpointReplayBenchmarkEnvConfig_ACU {
+  checkpointPath: string;
+  modelLabel?: string;
+  limit?: number;
+  reportOutPath?: string;
+  worldbookLoreTokens?: number;
+}
+
+export function resolveReplayCheckpointConfigFromEnv_ACU(
+  env?: Record<string, string | undefined>,
+): CheckpointReplayBenchmarkEnvConfig_ACU | null {
+  const sourceEnv = env ?? getRuntimeProcess_ACU()?.env ?? {};
+  const replayDirectPath = String(sourceEnv.ACU_LLM_BENCHMARK_REPLAY_CHECKPOINT || '').trim();
+  const replayOnlyFlag = String(sourceEnv.ACU_LLM_BENCHMARK_REPLAY_ONLY || '')
+    .trim()
+    .toLowerCase();
+  const isReplayOnly =
+    replayOnlyFlag === '1' || replayOnlyFlag === 'true' || replayOnlyFlag === 'yes';
+  const fallbackCheckpointPath = isReplayOnly
+    ? String(sourceEnv.ACU_LLM_BENCHMARK_CHECKPOINT || '').trim()
+    : '';
+
+  const checkpointPath = replayDirectPath || fallbackCheckpointPath;
+  if (!checkpointPath) {
+    return null;
+  }
+
+  const modelLabel = String(sourceEnv.ACU_LLM_BENCHMARK_MODEL || '').trim() || undefined;
+  const limit = parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_LIMIT);
+  const reportOutRaw = String(sourceEnv.ACU_LLM_BENCHMARK_OUT || '').trim();
+  const reportOutPath = reportOutRaw || undefined;
+  const worldbookLoreTokens = parseOptionalNonNegativeInt_ACU(
+    sourceEnv.ACU_LLM_BENCHMARK_WORLDBOOK_TOKENS,
+  );
+
+  return {
+    checkpointPath,
+    ...(modelLabel !== undefined ? { modelLabel } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(reportOutPath !== undefined ? { reportOutPath } : {}),
+    ...(worldbookLoreTokens !== undefined ? { worldbookLoreTokens } : {}),
+  };
+}
+
 export function resolveOpenAiBenchmarkConfigFromEnv_ACU(
   env?: Record<string, string | undefined>,
 ): OpenAiBenchmarkEnvConfig_ACU | null {
@@ -1579,6 +1623,98 @@ interface LlmCheckpointRecord_ACU {
   completionTokens: number;
   totalTokens: number;
   savedAt: string;
+}
+
+export async function loadLlmCheckpointForReplay_ACU(
+  checkpointPath: string,
+): Promise<Map<string, LlmRecallInvokeResponse_ACU>> {
+  const trimmedPath = String(checkpointPath || '').trim();
+  if (!trimmedPath) {
+    throw new Error('Offline checkpoint replay requires a non-empty checkpointPath');
+  }
+  const fsModuleId = 'node:fs/promises';
+  const fsMod = (await import(fsModuleId)) as {
+    readFile: (path: string, encoding: string) => Promise<string>;
+  };
+  let raw = '';
+  try {
+    raw = await fsMod.readFile(trimmedPath, 'utf8');
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to read replay checkpoint "${trimmedPath}": ${reason}`);
+  }
+
+  const map = new Map<string, LlmRecallInvokeResponse_ACU>();
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    let rec: Partial<LlmCheckpointRecord_ACU>;
+    try {
+      rec = JSON.parse(trimmed) as Partial<LlmCheckpointRecord_ACU>;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Invalid JSON in replay checkpoint "${trimmedPath}" at line ${i + 1}: ${reason}`);
+    }
+    if (!rec.queryId || typeof rec.content !== 'string') {
+      throw new Error(
+        `Invalid record in replay checkpoint "${trimmedPath}" at line ${i + 1}: missing queryId or content`,
+      );
+    }
+    const promptTokens = Number(rec.promptTokens ?? 0) || 0;
+    const completionTokens = Number(rec.completionTokens ?? 0) || 0;
+    const totalTokens = Number(rec.totalTokens ?? promptTokens + completionTokens) || 0;
+    map.set(rec.queryId, {
+      content: rec.content,
+      latencyMs: Number(rec.latencyMs ?? 0) || 0,
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      model: rec.model,
+    });
+  }
+
+  if (map.size === 0) {
+    throw new Error(`Replay checkpoint "${trimmedPath}" contains no valid records`);
+  }
+  return map;
+}
+
+/**
+ * 创建纯离线只读 Checkpoint 重放调用器（零网络请求、零 API Key、绝不写回 checkpoint）。
+ * 缺失任何 queryId 时显式抛错，绝不静默忽略。
+ */
+export function createCheckpointReplayLlmRecallInvoker_ACU(
+  checkpointSource: string | ReadonlyMap<string, LlmRecallInvokeResponse_ACU>,
+): LlmRecallInvoker_ACU {
+  let loadedMapPromise: Promise<ReadonlyMap<string, LlmRecallInvokeResponse_ACU>> | null =
+    typeof checkpointSource === 'string' ? null : Promise.resolve(checkpointSource);
+
+  const getMap = (): Promise<ReadonlyMap<string, LlmRecallInvokeResponse_ACU>> => {
+    if (!loadedMapPromise) {
+      loadedMapPromise = loadLlmCheckpointForReplay_ACU(checkpointSource as string);
+    }
+    return loadedMapPromise;
+  };
+
+  return async (request: LlmRecallInvokeRequest_ACU): Promise<LlmRecallInvokeResponse_ACU> => {
+    const map = await getMap();
+    const record = map.get(request.queryId);
+    if (!record) {
+      throw new Error(
+        `Offline checkpoint replay missing frozen LLM record for queryId "${request.queryId}"`,
+      );
+    }
+    return {
+      content: record.content,
+      latencyMs: record.latencyMs ?? 0,
+      promptTokens: record.promptTokens ?? 0,
+      completionTokens: record.completionTokens ?? 0,
+      totalTokens:
+        record.totalTokens ?? (record.promptTokens ?? 0) + (record.completionTokens ?? 0),
+      model: record.model,
+    };
+  };
 }
 
 export async function loadLlmCheckpointMap_ACU(
@@ -2522,6 +2658,8 @@ export function buildEnvSetupGuide_ACU(): string {
     "    $env:ACU_LLM_BENCHMARK_LIMIT='1'                 # 可选，冒烟限制题数",
     "    $env:ACU_LLM_BENCHMARK_WORLDBOOK_TOKENS='35000'  # 可选，注入 3-4w TK 动态世界书设定",
     "    $env:ACU_LLM_BENCHMARK_CHECKPOINT='path/cp.jsonl' # 可选，JSONL 断点续跑缓存",
+    "    $env:ACU_LLM_BENCHMARK_REPLAY_CHECKPOINT='path/cp.jsonl' # 可选，纯离线只读重放冻结 LLM 结果（零外网/零 API Key）",
+    "    $env:ACU_LLM_BENCHMARK_REPLAY_ONLY='1'           # 可选，配合 CHECKPOINT 启用纯离线重放",
     "    $env:ACU_LLM_BENCHMARK_OUT='path/to/report.md'   # 可选，写出完整 Markdown 报表",
     '  Bash:',
     '    export ACU_LLM_BENCHMARK_BASE_URL="https://api.openai.com/v1"',
@@ -2556,25 +2694,57 @@ export async function runCliBenchmark_ACU(
   const allQueries = buildAllComparisonQueryCases_ACU(datasets);
 
   const sourceEnv = env ?? getRuntimeProcess_ACU()?.env ?? {};
-  const envConfig = resolveOpenAiBenchmarkConfigFromEnv_ACU(sourceEnv);
-  const limit = envConfig?.limit ?? parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_LIMIT);
+  const replayConfig = resolveReplayCheckpointConfigFromEnv_ACU(sourceEnv);
+  const envConfig = replayConfig ? null : resolveOpenAiBenchmarkConfigFromEnv_ACU(sourceEnv);
+  const limit =
+    replayConfig?.limit ??
+    envConfig?.limit ??
+    parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_LIMIT);
   const queries = limit !== undefined ? allQueries.slice(0, limit) : allQueries;
-  const concurrency =
-    envConfig?.concurrency ?? parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_CONCURRENCY) ?? 1;
+  const concurrency = replayConfig
+    ? 1
+    : (envConfig?.concurrency ??
+      parseOptionalPositiveInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_CONCURRENCY) ??
+      1);
   const reportOutPath =
-    envConfig?.reportOutPath ?? (String(sourceEnv.ACU_LLM_BENCHMARK_OUT || '').trim() || undefined);
+    replayConfig?.reportOutPath ??
+    envConfig?.reportOutPath ??
+    (String(sourceEnv.ACU_LLM_BENCHMARK_OUT || '').trim() || undefined);
   const worldbookLoreTokens =
+    replayConfig?.worldbookLoreTokens ??
     envConfig?.worldbookLoreTokens ??
     parseOptionalNonNegativeInt_ACU(sourceEnv.ACU_LLM_BENCHMARK_WORLDBOOK_TOKENS) ??
     0;
-  const checkpointPath =
-    envConfig?.checkpointPath ??
-    (String(sourceEnv.ACU_LLM_BENCHMARK_CHECKPOINT || '').trim() || undefined);
+  const checkpointPath = replayConfig
+    ? undefined
+    : (envConfig?.checkpointPath ??
+      (String(sourceEnv.ACU_LLM_BENCHMARK_CHECKPOINT || '').trim() || undefined));
 
   let llmInvoker: LlmRecallInvoker_ACU | null = null;
   let llmModelLabel = '未启用 (仅本地双路)';
 
-  if (envConfig) {
+  if (replayConfig) {
+    const frozenMap = await loadLlmCheckpointForReplay_ACU(replayConfig.checkpointPath);
+    const missingIds = queries.filter((q) => !frozenMap.has(q.id)).map((q) => q.id);
+    if (missingIds.length > 0) {
+      throw new Error(
+        `Offline checkpoint replay "${replayConfig.checkpointPath}" is missing ${missingIds.length} queryId(s): ${missingIds.slice(0, 10).join(', ')}`,
+      );
+    }
+    let inferredModel: string | undefined;
+    for (const q of queries) {
+      const m = frozenMap.get(q.id)?.model;
+      if (m) {
+        inferredModel = m;
+        break;
+      }
+    }
+    llmInvoker = createCheckpointReplayLlmRecallInvoker_ACU(frozenMap);
+    llmModelLabel = replayConfig.modelLabel || inferredModel || 'checkpoint-replay';
+    console.log(
+      `[LLM Benchmark] 已启用纯离线 Checkpoint 重放模式（零外网请求/零 API Key）：model=${llmModelLabel}, checkpoint=${replayConfig.checkpointPath}, records=${frozenMap.size}, worldbookTokens=${worldbookLoreTokens}, queries=${queries.length}`,
+    );
+  } else if (envConfig) {
     llmInvoker = createOpenAiLlmRecallInvoker_ACU(envConfig);
     llmModelLabel = envConfig.model;
     console.log(

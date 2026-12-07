@@ -12,6 +12,7 @@ import {
   buildLegacySparseQueryText_ACU,
   buildLlmRecallMessages_ACU,
   buildTavernStoryPassage_ACU,
+  createCheckpointReplayLlmRecallInvoker_ACU,
   createOpenAiLlmRecallInvoker_ACU,
   DEFAULT_BENCHMARK_TOP_K_ACU,
   ensureTavernStoryContextForQuery_ACU,
@@ -19,9 +20,11 @@ import {
   extractChronicleCodeMapping_ACU,
   formatBackgroundSheetsForLlmRecall_ACU,
   formatChronicleIndexForLlmRecall_ACU,
+  loadLlmCheckpointForReplay_ACU,
   normalizeChatCompletionsEndpoint_ACU,
   parseLlmRecallCodes_ACU,
   resolveOpenAiBenchmarkConfigFromEnv_ACU,
+  resolveReplayCheckpointConfigFromEnv_ACU,
   runCliBenchmark_ACU,
   runComparisonBenchmark_ACU,
   TAVERN_RP_FALLBACK_PASSAGES_ACU,
@@ -860,6 +863,115 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
       expect(refIdx).toBeGreaterThan(-1);
       expect(refIdx).toBeLessThan(stdIdx);
     } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('纯离线 Checkpoint 重放模式：零外网请求、零 API Key、只读不改文件且缺失题显式报错', async () => {
+    expect(resolveReplayCheckpointConfigFromEnv_ACU({})).toBeNull();
+    expect(
+      resolveReplayCheckpointConfigFromEnv_ACU({
+        ACU_LLM_BENCHMARK_CHECKPOINT: 'frozen.jsonl',
+      }),
+    ).toBeNull();
+    expect(
+      resolveReplayCheckpointConfigFromEnv_ACU({
+        ACU_LLM_BENCHMARK_REPLAY_CHECKPOINT: 'frozen.jsonl',
+        ACU_LLM_BENCHMARK_LIMIT: '3',
+      }),
+    ).toEqual({
+      checkpointPath: 'frozen.jsonl',
+      limit: 3,
+    });
+    expect(
+      resolveReplayCheckpointConfigFromEnv_ACU({
+        ACU_LLM_BENCHMARK_CHECKPOINT: 'frozen2.jsonl',
+        ACU_LLM_BENCHMARK_REPLAY_ONLY: '1',
+        ACU_LLM_BENCHMARK_MODEL: 'frozen-model-x',
+      }),
+    ).toEqual({
+      checkpointPath: 'frozen2.jsonl',
+      modelLabel: 'frozen-model-x',
+    });
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'acu-replay-bench-'));
+    const cpPath = path.join(tmpDir, 'frozen.jsonl');
+    const first3 = buildAllComparisonQueryCases_ACU(datasets).slice(0, 3);
+    const frozenLines = first3.map((tc, idx) =>
+      JSON.stringify({
+        queryId: tc.id,
+        dataset: tc.dataset,
+        model: 'deepseek-v4.1-flash',
+        content: `<recall>\n${tc.expectedCodes[0] ?? 'NONE'}\n</recall>`,
+        latencyMs: 1200 + idx * 100,
+        promptTokens: 41000 + idx * 50,
+        completionTokens: 120,
+        totalTokens: 41120 + idx * 50,
+        savedAt: '2026-12-07T00:00:00.000Z',
+      }),
+    );
+    const originalContent = `${frozenLines.join('\n')}\n`;
+    await fs.writeFile(cpPath, originalContent, 'utf8');
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      throw new Error('Network call is strictly forbidden in offline replay mode');
+    });
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      const loadedMap = await loadLlmCheckpointForReplay_ACU(cpPath);
+      expect(loadedMap.size).toBe(3);
+
+      const replayInvoker = createCheckpointReplayLlmRecallInvoker_ACU(cpPath);
+      const replayed = await replayInvoker({
+        queryId: first3[0].id,
+        dataset: first3[0].dataset,
+        messages: [{ role: 'user', content: 'unused offline' }],
+        topK: 20,
+        validCodes: ['AM0001'],
+      });
+      expect(replayed.model).toBe('deepseek-v4.1-flash');
+      expect(replayed.promptTokens).toBe(41000);
+      expect(replayed.latencyMs).toBe(1200);
+
+      // 缺失题必须显式报错，绝不静默忽略
+      await expect(
+        replayInvoker({
+          queryId: 'MISSING-Q999',
+          dataset: 'wasteland',
+          messages: [],
+          topK: 20,
+          validCodes: [],
+        }),
+      ).rejects.toThrow(/MISSING-Q999/);
+
+      // CLI 纯离线重放：零 API Key、零 fetch、只读不改 checkpoint 文件
+      const cliReport = await runCliBenchmark_ACU({
+        ACU_LLM_BENCHMARK_REPLAY_CHECKPOINT: cpPath,
+        ACU_LLM_BENCHMARK_LIMIT: '3',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(cliReport.llmEnabled).toBe(true);
+      expect(cliReport.llmModelLabel).toBe('deepseek-v4.1-flash');
+      expect(cliReport.groups.all.engines.llm_recall?.errorCount).toBe(0);
+      expect(cliReport.groups.all.engines.llm_recall?.totalPromptTokens).toBe(41000 + 41050 + 41100);
+      expect(cliReport.groups.all.llmReference?.hybrid_algo.evaluatedQueryCount).toBe(3);
+
+      // 确认冻结文件未被改写
+      const afterContent = await fs.readFile(cpPath, 'utf8');
+      expect(afterContent).toBe(originalContent);
+
+      // 请求超出 checkpoint 覆盖的题数时应显式报错（缺失第 4 题）
+      await expect(
+        runCliBenchmark_ACU({
+          ACU_LLM_BENCHMARK_CHECKPOINT: cpPath,
+          ACU_LLM_BENCHMARK_REPLAY_ONLY: '1',
+          ACU_LLM_BENCHMARK_LIMIT: '4',
+        }),
+      ).rejects.toThrow(/missing 1 queryId/i);
+    } finally {
+      fetchSpy.mockRestore();
+      logSpy.mockRestore();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });

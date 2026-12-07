@@ -19,7 +19,7 @@ export interface BuildHybridAlgoQueryInput_ACU {
 
 /** 明确的中文指代/承接追问线索（触发近 2 轮上下文全权补全） */
 const EXPLICIT_COREFERENCE_CUE_REGEX =
-  /(那件|那次|那批|那个|那些|那位|那家伙|那件事|那笔账|那封信|那个约定|那份|那人|上次|之前|刚才|后来|之后|怎么样了|好了没|好点没|治好了没|查出来|查到|结果呢|下落|解决了吗|还疼吗|还在吗|他呢|她呢|他们呢|它呢|到底怎么样|有没有消息|找到没|找着没|追到没|交货没|谈妥没|人呢)/;
+  /(那件|那次|那批|那个|那些|那位|那家伙|那件事|那笔账|那封信|那个约定|那份|那人|上次|之前|刚才|后来|之后|当初|那时|那时候|先前|从前|昔日|那场|那晚|那夜|那日|那回|那笔|那桩|当年|还记得|回想起|怎么样了|好了没|好点没|治好了没|查出来|查到|结果呢|下落|解决了吗|还疼吗|还在吗|他呢|她呢|他们呢|它呢|到底怎么样|有没有消息|找到没|找着没|追到没|交货没|谈妥没|人呢)/;
 
 /** 人称代词搭配实质提问/动作时的弱指代线索 */
 const PRONOUN_FOLLOWUP_REGEX = /(?:他|她|它|他们|她们|这人|那人|这家伙)/;
@@ -115,12 +115,24 @@ export function buildHybridAlgoQuery_ACU(
 
       const turnConcepts = matchPoolConcepts_ACU(turnText, pool);
       for (const conceptId of turnConcepts.keys()) {
-        mergeWeightMax_ACU(conceptWeights, conceptId, turnWeight * 0.9);
+        mergeWeightMax_ACU(conceptWeights, conceptId, turnWeight * 0.85);
       }
 
-      const turnTokens = tokenizeTextForBm25_ACU(turnText, pool, { excludeEntitySpans: true });
-      for (const token of turnTokens) {
-        mergeWeightMax_ACU(bm25TermWeights, token, turnWeight * 0.75);
+      // 近轮纯正文 BM25 噪声衰减：
+      // - 存在明确指代词时保留较高权重保障 2 轮指代消解；
+      // - 无指代词且本轮已有直接信号时，按文本长度衰减并压低纯正文 n-gram 权重（约 0.06~0.14），
+      //   避免大段酒馆氛围描写中的无关词淹没用户本轮核心提问词。
+      const lengthDamp = Math.min(1, 50 / Math.max(50, turnText.length));
+      const bm25TurnFactor = hasCoreferenceCue
+        ? (pureCoreferenceBoost ? 0.65 : 0.38) * Math.max(0.5, lengthDamp)
+        : 0.28 * lengthDamp;
+      const bm25TurnWeight = Number((turnWeight * bm25TurnFactor).toFixed(4));
+
+      if (bm25TurnWeight > 0) {
+        const turnTokens = tokenizeTextForBm25_ACU(turnText, pool, { excludeEntitySpans: true });
+        for (const token of turnTokens) {
+          mergeWeightMax_ACU(bm25TermWeights, token, bm25TurnWeight);
+        }
       }
     }
   }
@@ -137,21 +149,25 @@ export function buildHybridAlgoQuery_ACU(
     }
   }
 
-  // 5. 1-hop 正向 PMI 共现图谱扩散（严格单跳，排除已直接命中的实体/概念以保持正交性）
+  // 5. 1-hop 正向 PMI 共现图谱扩散（严格单跳，支持 Entity->Entity/Concept 与 Concept->Entity/Concept，排除已直接命中项以保持正交性）
   const graphTargetWeights = new Map<string, number>();
   const graphEdgesByTarget = new Map<string, ConfidencePoolEdge_ACU[]>();
 
-  for (const [sourceEntityId, queryEntityWeight] of entityWeights) {
-    const outgoing = pool.cooccurrenceEdges.get(sourceEntityId);
-    if (!outgoing || outgoing.length === 0) continue;
-    const sourceConfidence = pool.entitiesById.get(sourceEntityId)?.confidence ?? 0.55;
+  const propagateEdgesFromNode = (
+    sourceId: string,
+    querySourceWeight: number,
+    sourceConfidence: number,
+    hopDecay: number,
+  ) => {
+    const outgoing = pool.cooccurrenceEdges.get(sourceId);
+    if (!outgoing || outgoing.length === 0) return;
 
     for (let i = 0; i < outgoing.length; i += 1) {
       const edge = outgoing[i];
       if (edge.targetKind === 'entity' && entityWeights.has(edge.targetId)) continue;
       if (edge.targetKind === 'concept' && conceptWeights.has(edge.targetId)) continue;
 
-      const propagated = queryEntityWeight * edge.weight * sourceConfidence;
+      const propagated = querySourceWeight * edge.weight * sourceConfidence * hopDecay;
       if (propagated <= 0) continue;
 
       const prev = graphTargetWeights.get(edge.targetId) || 0;
@@ -161,6 +177,17 @@ export function buildHybridAlgoQuery_ACU(
       if (edgeList) edgeList.push(edge);
       else graphEdgesByTarget.set(edge.targetId, [edge]);
     }
+  };
+
+  for (const [sourceEntityId, queryEntityWeight] of entityWeights) {
+    const sourceConfidence = pool.entitiesById.get(sourceEntityId)?.confidence ?? 0.55;
+    propagateEdgesFromNode(sourceEntityId, queryEntityWeight, sourceConfidence, 1.0);
+  }
+
+  // 概念节点温和 1-hop 扩散（×0.62 衰减防漂移），让无实体抽象/情绪题也能激活图谱通道
+  for (const [sourceConceptId, queryConceptWeight] of conceptWeights) {
+    const sourceConfidence = pool.conceptsById.get(sourceConceptId)?.confidence ?? 0.65;
+    propagateEdgesFromNode(sourceConceptId, queryConceptWeight, sourceConfidence, 0.62);
   }
 
   const activeChannels = {
