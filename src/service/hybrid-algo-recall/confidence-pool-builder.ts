@@ -11,6 +11,7 @@ import type {
   ConfidencePoolSnapshot_ACU,
   ExtractedChronicleRow_ACU,
   ExtractedTableCorpus_ACU,
+  RecallTagEntityRole_ACU,
 } from './types';
 
 /** 指纹 LRU 缓存上限（严格有界，不跨分支污染） */
@@ -46,8 +47,8 @@ export function computeTableDataFingerprint_ACU(
 ): string {
   if (!tableData || typeof tableData !== 'object') return 'empty:0:0';
 
-  let h1 = 2166136261 >>> 0;
-  let h2 = 33554467 >>> 0;
+  let h1 = 2166136261 | 0;
+  let h2 = 33554467 | 0;
 
   const sheetKeys = Object.keys(tableData)
     .filter((key) => key.startsWith('sheet_'))
@@ -61,27 +62,27 @@ export function computeTableDataFingerprint_ACU(
 
     for (let i = 0; i < key.length; i += 1) {
       const code = key.charCodeAt(i);
-      h1 = Math.imul(h1 ^ code, 16777619) >>> 0;
-      h2 = Math.imul(h2 ^ ((code + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+      h1 = Math.imul(h1 ^ code, 16777619);
+      h2 = Math.imul(h2 ^ code, 2246822519);
     }
-    h1 = Math.imul(h1 ^ 31, 16777619) >>> 0;
-    h2 = Math.imul(h2 ^ ((31 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+    h1 = Math.imul(h1 ^ 31, 16777619);
+    h2 = Math.imul(h2 ^ 31, 2246822519);
 
     const sheetName = String(sheet.name ?? '');
     for (let i = 0; i < sheetName.length; i += 1) {
       const code = sheetName.charCodeAt(i);
-      h1 = Math.imul(h1 ^ code, 16777619) >>> 0;
-      h2 = Math.imul(h2 ^ ((code + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+      h1 = Math.imul(h1 ^ code, 16777619);
+      h2 = Math.imul(h2 ^ code, 2246822519);
     }
-    h1 = Math.imul(h1 ^ 31, 16777619) >>> 0;
-    h2 = Math.imul(h2 ^ ((31 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+    h1 = Math.imul(h1 ^ 31, 16777619);
+    h2 = Math.imul(h2 ^ 31, 2246822519);
 
     const content = sheet.content as unknown[][];
     const rowLen = content.length;
     totalRows += rowLen;
     const lenCode = rowLen & 0xffff;
-    h1 = Math.imul(h1 ^ lenCode, 16777619) >>> 0;
-    h2 = Math.imul(h2 ^ ((lenCode + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+    h1 = Math.imul(h1 ^ lenCode, 16777619);
+    h2 = Math.imul(h2 ^ lenCode, 2246822519);
 
     for (let r = 0; r < rowLen; r += 1) {
       const row = content[r];
@@ -90,24 +91,24 @@ export function computeTableDataFingerprint_ACU(
         const cell = row[c];
         if (cell !== null && cell !== undefined) {
           const str = typeof cell === 'string' ? cell : String(cell);
-          for (let i = 0; i < str.length; i += 1) {
-            const code = str.charCodeAt(i);
-            h1 = Math.imul(h1 ^ code, 16777619) >>> 0;
-            h2 = Math.imul(h2 ^ ((code + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+          const len = str.length;
+          let cellHash = 2166136261 | 0;
+          for (let i = 0; i < len; i += 1) {
+            cellHash = Math.imul(cellHash ^ str.charCodeAt(i), 16777619);
           }
-          h1 = Math.imul(h1 ^ 31, 16777619) >>> 0;
-          h2 = Math.imul(h2 ^ ((31 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+          h1 = Math.imul(h1 ^ cellHash ^ len, 16777619);
+          h2 = Math.imul(h2 ^ ((cellHash >>> 16) ^ (cellHash & 0xffff) ^ len), 2246822519);
         } else {
-          h1 = Math.imul(h1 ^ 29, 16777619) >>> 0;
-          h2 = Math.imul(h2 ^ ((29 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+          h1 = Math.imul(h1 ^ 29, 16777619);
+          h2 = Math.imul(h2 ^ 29, 2246822519);
         }
       }
-      h1 = Math.imul(h1 ^ 30, 16777619) >>> 0;
-      h2 = Math.imul(h2 ^ ((30 + 0x9e3779b9) & 0xffff), 2246822519) >>> 0;
+      h1 = Math.imul(h1 ^ 30, 16777619);
+      h2 = Math.imul(h2 ^ 30, 2246822519);
     }
   }
 
-  return `fp_${sheetKeys.length}_${totalRows}_${h1.toString(36)}_${h2.toString(36)}`;
+  return `fp_${sheetKeys.length}_${totalRows}_${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
 }
 
 function buildFirstCharIndex_ACU(sortedTerms: string[]): Map<string, string[]> {
@@ -295,6 +296,20 @@ export function buildConfidencePoolFromCorpus_ACU(
   const explicitRowEntities = new Map<string, Set<string>>();
   const explicitRowConcepts = new Map<string, Set<string>>();
   const rowDiscoveredAliases = new Map<string, Record<string, string[]>>();
+  const rowEntityRoles = new Map<string, Record<string, RecallTagEntityRole_ACU>>();
+
+  // v3：预建编码索引 -> rowId 映射（用于校验显式前因编码、过滤幻觉与自指）
+  const codeToRowId = new Map<string, string>();
+  for (const row of corpus.rows) {
+    const codeKey = row.indexCode.trim().toUpperCase();
+    if (codeKey && !codeToRowId.has(codeKey)) {
+      codeToRowId.set(codeKey, row.rowId);
+    }
+    const rowIdKey = row.rowId.trim().toUpperCase();
+    if (rowIdKey && !codeToRowId.has(rowIdKey)) {
+      codeToRowId.set(rowIdKey, row.rowId);
+    }
+  }
 
   const markEntityRow = (entityId: string, row: ExtractedChronicleRow_ACU) => {
     let set = entityDistinctRows.get(entityId);
@@ -322,6 +337,14 @@ export function buildConfidencePoolFromCorpus_ACU(
     const rowEntSet = new Set<string>();
     const rowConSet = new Set<string>();
     const aliasesMap: Record<string, string[]> = {};
+    const rolesMap: Record<string, RecallTagEntityRole_ACU> = {};
+
+    const recordEntityRole = (entityId: string, role?: RecallTagEntityRole_ACU) => {
+      if (!role) return;
+      if (role === 'focal' || !rolesMap[entityId]) {
+        rolesMap[entityId] = role;
+      }
+    };
 
     // 3a. 折叠召回标签中的实体与别名
     for (const tagEntity of row.parsedRecallTags.entities) {
@@ -361,6 +384,7 @@ export function buildConfidencePoolFromCorpus_ACU(
           );
         }
         rowEntSet.add(matchedEntityId);
+        recordEntityRole(matchedEntityId, tagEntity.role);
         markEntityRow(matchedEntityId, row);
       } else {
         const normCanonical = normalizeSurface_ACU(tagEntity.canonical);
@@ -396,11 +420,12 @@ export function buildConfidencePoolFromCorpus_ACU(
           aliasesMap[entityId] = [...uniqueAliases];
         }
         rowEntSet.add(entityId);
+        recordEntityRole(entityId, tagEntity.role);
         markEntityRow(entityId, row);
       }
     }
 
-    // 3b. 折叠召回标签中的概念（优先收敛至基础概念槽，新概念动态注册并与基础槽建立桥接）
+    // 3b. 折叠召回标签中的概念与暗指/潜台词（优先收敛至基础概念槽，新概念动态注册并与基础槽建立桥接）
     for (const rawConcept of row.parsedRecallTags.concepts) {
       const normConcept = normalizeSurface_ACU(rawConcept);
       if (normConcept.length < 2) continue;
@@ -456,9 +481,25 @@ export function buildConfidencePoolFromCorpus_ACU(
       }
     }
 
+    // 3c. v3 暗指/潜台词词条注册为概念检索触发词（不强行向每行注入额外显式基础槽，避免稀释全库概念 IDF）
+    for (const rawCue of row.parsedRecallTags.subtextCues || []) {
+      const normCue = normalizeSurface_ACU(rawCue);
+      if (normCue.length < 2) continue;
+      if (termToConceptIds.has(normCue)) continue;
+      for (const baseTerm of sortedBaseTerms) {
+        if (baseTerm.length >= 2 && normCue.includes(baseTerm)) {
+          const baseIds = baseTermToConceptIds.get(baseTerm) || [];
+          for (const baseId of baseIds) {
+            addTermToConceptIndex_ACU(termToConceptIds, rawCue, baseId);
+          }
+        }
+      }
+    }
+
     explicitRowEntities.set(row.rowId, rowEntSet);
     explicitRowConcepts.set(row.rowId, rowConSet);
     rowDiscoveredAliases.set(row.rowId, aliasesMap);
+    rowEntityRoles.set(row.rowId, rolesMap);
   }
 
   // 构建表层词索引以支持正文扫描（确保弱模型无召回标签时同样可覆盖池实体与概念）
@@ -480,9 +521,12 @@ export function buildConfidencePoolFromCorpus_ACU(
   };
 
   // =========================================================================
-  // 4. 全行扫描（合并标签特征 + 正文/地点/对话特征，完成实体晋升与每行元数据）
+  // 4. 全行扫描（合并标签特征 + 正文/地点/对话特征，完成实体晋升、因果边与事件线元数据）
   // =========================================================================
   const rowMetaByRowId = new Map<string, ChronicleRecallMeta_ACU>();
+  const arcThreadRowIds = new Map<string, string[]>();
+  const causalPrevRowIdsByRowId = new Map<string, string[]>();
+  const causalNextRowIdsByRowId = new Map<string, string[]>();
 
   for (const row of corpus.rows) {
     const expEntities = new Set<string>(explicitRowEntities.get(row.rowId) || []);
@@ -497,6 +541,7 @@ export function buildConfidencePoolFromCorpus_ACU(
 
     const allEntities = new Set<string>(expEntities);
     const allConcepts = new Set<string>(expConcepts);
+    const subtextCues = [...(row.parsedRecallTags.subtextCues || [])];
 
     const fullText = [
       row.location,
@@ -505,6 +550,7 @@ export function buildConfidencePoolFromCorpus_ACU(
       row.chronicleText,
       row.parsedRecallTags.freeTerms.join(' '),
       row.parsedRecallTags.openHooks.join(' '),
+      subtextCues.join(' '),
     ]
       .filter(Boolean)
       .join(' ');
@@ -524,6 +570,47 @@ export function buildConfidencePoolFromCorpus_ACU(
       markConceptRow(conceptId, row.rowId);
     }
 
+    // v3：校验显式因果前驱编码（自动过滤语料中不存在的幻觉编码与自指）
+    const validCausalPrevCodes: string[] = [];
+    const validCausalPrevRowIds: string[] = [];
+    const seenPrevRowIds = new Set<string>();
+    for (const rawCode of row.parsedRecallTags.causalPrevCodes || []) {
+      const upper = rawCode.trim().toUpperCase();
+      if (!upper) continue;
+      const targetRowId = codeToRowId.get(upper);
+      if (!targetRowId || targetRowId === row.rowId || seenPrevRowIds.has(targetRowId)) {
+        continue;
+      }
+      seenPrevRowIds.add(targetRowId);
+      validCausalPrevCodes.push(upper);
+      validCausalPrevRowIds.push(targetRowId);
+
+      const nextList = causalNextRowIdsByRowId.get(targetRowId);
+      if (nextList) {
+        if (!nextList.includes(row.rowId)) nextList.push(row.rowId);
+      } else {
+        causalNextRowIdsByRowId.set(targetRowId, [row.rowId]);
+      }
+    }
+    if (validCausalPrevRowIds.length > 0) {
+      causalPrevRowIdsByRowId.set(row.rowId, validCausalPrevRowIds);
+    }
+
+    // v3：收集规范化事件线索线（arc:<name>）
+    const rowArcThreads: string[] = [];
+    const seenArcIds = new Set<string>();
+    for (const rawThread of row.parsedRecallTags.arcThreads || []) {
+      const normThread = normalizeSurface_ACU(rawThread);
+      if (normThread.length < 2) continue;
+      const arcId = `arc:${normThread}`;
+      if (seenArcIds.has(arcId)) continue;
+      seenArcIds.add(arcId);
+      rowArcThreads.push(arcId);
+      const list = arcThreadRowIds.get(arcId);
+      if (list) list.push(row.rowId);
+      else arcThreadRowIds.set(arcId, [row.rowId]);
+    }
+
     const salience =
       row.parsedRecallTags.salience ||
       inferGenericSalience_ACU([row.summary, row.chronicleText, row.keyDialogue].filter(Boolean).join(' '));
@@ -533,11 +620,16 @@ export function buildConfidencePoolFromCorpus_ACU(
       indexCode: row.indexCode,
       entities: Array.from(allEntities),
       explicitEntities: Array.from(expEntities),
+      entityRoles: rowEntityRoles.get(row.rowId) || {},
       aliases: rowDiscoveredAliases.get(row.rowId) || {},
       concepts: Array.from(allConcepts),
       explicitConcepts: Array.from(expConcepts),
       salience,
       openHooks: [...row.parsedRecallTags.openHooks],
+      hookStatus: row.parsedRecallTags.hookStatus ?? null,
+      causalPrevCodes: validCausalPrevCodes,
+      arcThreads: rowArcThreads,
+      subtextCues,
       hasRecallTag: row.parsedRecallTags.hasStructuredFormat,
       schemaVersion: 1,
     });
@@ -733,6 +825,10 @@ export function buildConfidencePoolFromCorpus_ACU(
     ...interimPool,
     cooccurrenceEdges,
     rowMetaByRowId,
+    codeToRowId,
+    arcThreadRowIds,
+    causalPrevRowIdsByRowId,
+    causalNextRowIdsByRowId,
   };
 }
 

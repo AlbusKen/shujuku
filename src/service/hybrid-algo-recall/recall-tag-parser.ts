@@ -2,6 +2,8 @@ import type {
   ChronicleSalienceLevel_ACU,
   ParsedRecallTag_ACU,
   ParsedRecallTagEntity_ACU,
+  RecallTagEntityRole_ACU,
+  RecallTagHookStatus_ACU,
 } from './types';
 
 const ENTITY_FIELD_KEYS = new Set([
@@ -48,6 +50,62 @@ const HOOK_FIELD_KEYS = new Set([
   'open_hooks',
   'openhooks',
 ]);
+
+const CAUSAL_PREV_FIELD_KEYS = new Set([
+  '前因',
+  '关联',
+  '因果',
+  '前驱',
+  '前序',
+  '承接',
+  'causal',
+  'causal_prev',
+  'causalprev',
+  'prev',
+  'prev_codes',
+]);
+
+const ARC_THREAD_FIELD_KEYS = new Set([
+  '线索线',
+  '事件线',
+  '剧情线',
+  '主线',
+  '支线',
+  'arc',
+  'arcs',
+  'thread',
+  'threads',
+  'arc_threads',
+  'arcthreads',
+]);
+
+const SUBTEXT_FIELD_KEYS = new Set([
+  '暗指',
+  '潜台词',
+  '隐喻',
+  '隐含',
+  '言外之意',
+  'subtext',
+  'subtext_cues',
+  'metaphor',
+  'cues',
+]);
+
+const HOOK_STATUS_FIELD_KEYS = new Set([
+  '伏笔状态',
+  '线索状态',
+  '悬念状态',
+  'hook_status',
+  'hookstatus',
+]);
+
+const RESOLVED_HOOK_MARKER_REGEX =
+  /(?:[\[(（【]\s*(?:已回收|已完结|已闭合|已解决|已收束|已兑现|resolved|closed)\s*[\])）】]|(?:已回收|已完结|已闭合|已解决|已收束|已兑现))/i;
+
+const OPEN_HOOK_MARKER_REGEX =
+  /(?:[\[(（【]\s*(?:未闭合|未回收|未解|待回收|进行中|open|active)\s*[\])）】])/i;
+
+const CAUSAL_CODE_TOKEN_REGEX = /[A-Za-z][A-Za-z0-9_-]{0,15}\d/g;
 
 const EMPTY_PLACEHOLDER_VALUES = new Set([
   '无',
@@ -183,8 +241,63 @@ function splitOutsideParentheses_ACU(raw: string): string[] {
   return items;
 }
 
+function normalizeHookStatus_ACU(raw: unknown): RecallTagHookStatus_ACU | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = cleanToken_ACU(raw).toLowerCase().replace(/\s+/g, '');
+  if (!cleaned || isEmptyPlaceholder_ACU(cleaned)) return null;
+  if (
+    cleaned === 'resolved' ||
+    cleaned === 'closed' ||
+    cleaned === 'done' ||
+    cleaned.includes('已回收') ||
+    cleaned.includes('已完结') ||
+    cleaned.includes('已闭合') ||
+    cleaned.includes('已解决') ||
+    cleaned.includes('已收束') ||
+    cleaned.includes('已兑现')
+  ) {
+    return 'resolved';
+  }
+  if (
+    cleaned === 'open' ||
+    cleaned === 'active' ||
+    cleaned === 'pending' ||
+    cleaned.includes('未闭合') ||
+    cleaned.includes('未回收') ||
+    cleaned.includes('未解') ||
+    cleaned.includes('待回收') ||
+    cleaned.includes('进行中')
+  ) {
+    return 'open';
+  }
+  return null;
+}
+
 function parseEntityItem_ACU(rawItem: string): ParsedRecallTagEntity_ACU | null {
-  const trimmed = cleanToken_ACU(rawItem);
+  let working = String(rawItem || '').trim();
+  if (!working) return null;
+
+  // 提取 v3 主/次焦点标注（必须在 cleanToken_ACU 剥离【】前完成）
+  let role: RecallTagEntityRole_ACU | undefined;
+  const prefixMatch = working.match(/^(主|核心|次|辅|背景)\s*[:：]\s*(.+)$/);
+  if (prefixMatch) {
+    const marker = prefixMatch[1];
+    role = marker === '主' || marker === '核心' ? 'focal' : 'secondary';
+    working = prefixMatch[2].trim();
+  }
+
+  const focalTagRegex = /\s*[\[【]\s*(?:主|核心|focal)\s*[\]】]\s*/gi;
+  const secondaryTagRegex = /\s*[\[【]\s*(?:次|辅|背景|secondary)\s*[\]】]\s*/gi;
+  if (focalTagRegex.test(working)) {
+    role = 'focal';
+    working = working.replace(focalTagRegex, ' ').trim();
+  }
+  if (secondaryTagRegex.test(working)) {
+    if (!role) role = 'secondary';
+    working = working.replace(secondaryTagRegex, ' ').trim();
+  }
+
+  const trimmed = cleanToken_ACU(working);
   if (isEmptyPlaceholder_ACU(trimmed)) return null;
 
   // 支持 `林建国(老林,林叔)`、`林建国（老林）` 以及多组括号
@@ -222,6 +335,7 @@ function parseEntityItem_ACU(rawItem: string): ParsedRecallTagEntity_ACU | null 
   return {
     canonical,
     aliases: uniqueAliases,
+    ...(role ? { role } : {}),
   };
 }
 
@@ -242,8 +356,14 @@ function mergeEntityIntoList_ACU(
     target.push({
       canonical: incoming.canonical,
       aliases: [...incoming.aliases],
+      ...(incoming.role ? { role: incoming.role } : {}),
     });
     return;
+  }
+  if (incoming.role === 'focal') {
+    existing.role = 'focal';
+  } else if (incoming.role === 'secondary' && !existing.role) {
+    existing.role = 'secondary';
   }
   const aliasSet = new Set(existing.aliases.map((a) => a.toLowerCase()));
   for (const alias of incoming.aliases) {
@@ -284,7 +404,13 @@ export function parseRecallTagText_ACU(rawText: unknown): ParsedRecallTag_ACU {
     const conceptsSet = new Set<string>();
     const openHooksSet = new Set<string>();
     const freeTermsSet = new Set<string>();
+    const causalPrevCodesSet = new Set<string>();
+    const arcThreadsSet = new Set<string>();
+    const subtextCuesSet = new Set<string>();
     let salience: ChronicleSalienceLevel_ACU | null = null;
+    let explicitHookStatus: RecallTagHookStatus_ACU | null = null;
+    let inlineHookResolvedCount = 0;
+    let inlineHookOpenCount = 0;
     let structuredFieldCount = 0;
 
     // 顶层按 `|` / `｜` / `;` / `；` / 换行切分
@@ -330,8 +456,61 @@ export function parseRecallTagText_ACU(rawText: unknown): ParsedRecallTag_ACU {
         if (HOOK_FIELD_KEYS.has(rawKey)) {
           structuredFieldCount += 1;
           if (!isEmptyPlaceholder_ACU(rawValue)) {
-            for (const hook of splitSimpleList_ACU(rawValue)) {
-              openHooksSet.add(hook);
+            for (const rawHook of splitOutsideParentheses_ACU(rawValue)) {
+              let hookText = rawHook.trim();
+              if (!hookText) continue;
+              if (RESOLVED_HOOK_MARKER_REGEX.test(hookText)) {
+                inlineHookResolvedCount += 1;
+                hookText = hookText.replace(RESOLVED_HOOK_MARKER_REGEX, '').trim();
+              } else if (OPEN_HOOK_MARKER_REGEX.test(hookText)) {
+                inlineHookOpenCount += 1;
+                hookText = hookText.replace(OPEN_HOOK_MARKER_REGEX, '').trim();
+              } else {
+                inlineHookOpenCount += 1;
+              }
+              const cleanedHook = cleanToken_ACU(hookText);
+              if (!isEmptyPlaceholder_ACU(cleanedHook)) {
+                openHooksSet.add(cleanedHook);
+              }
+            }
+          }
+          continue;
+        }
+
+        if (HOOK_STATUS_FIELD_KEYS.has(rawKey)) {
+          structuredFieldCount += 1;
+          const parsedStatus = normalizeHookStatus_ACU(rawValue);
+          if (parsedStatus) explicitHookStatus = parsedStatus;
+          continue;
+        }
+
+        if (CAUSAL_PREV_FIELD_KEYS.has(rawKey)) {
+          structuredFieldCount += 1;
+          if (!isEmptyPlaceholder_ACU(rawValue)) {
+            const matches = rawValue.match(CAUSAL_CODE_TOKEN_REGEX) || [];
+            for (const code of matches) {
+              const upper = code.trim().toUpperCase();
+              if (upper.length >= 2) causalPrevCodesSet.add(upper);
+            }
+          }
+          continue;
+        }
+
+        if (ARC_THREAD_FIELD_KEYS.has(rawKey)) {
+          structuredFieldCount += 1;
+          if (!isEmptyPlaceholder_ACU(rawValue)) {
+            for (const thread of splitSimpleList_ACU(rawValue)) {
+              if (thread.length >= 2) arcThreadsSet.add(thread);
+            }
+          }
+          continue;
+        }
+
+        if (SUBTEXT_FIELD_KEYS.has(rawKey)) {
+          structuredFieldCount += 1;
+          if (!isEmptyPlaceholder_ACU(rawValue)) {
+            for (const cue of splitSimpleList_ACU(rawValue)) {
+              if (cue.length >= 2) subtextCuesSet.add(cue);
             }
           }
           continue;
@@ -348,6 +527,18 @@ export function parseRecallTagText_ACU(rawText: unknown): ParsedRecallTag_ACU {
       }
     }
 
+    const derivedHookStatus: RecallTagHookStatus_ACU | null =
+      explicitHookStatus ??
+      (inlineHookResolvedCount > 0 && inlineHookOpenCount === 0
+        ? 'resolved'
+        : inlineHookResolvedCount > 0 && inlineHookOpenCount > 0
+          ? 'open'
+          : null);
+
+    const causalPrevCodes = Array.from(causalPrevCodesSet);
+    const arcThreads = Array.from(arcThreadsSet);
+    const subtextCues = Array.from(subtextCuesSet);
+
     return {
       entities,
       concepts: Array.from(conceptsSet),
@@ -355,6 +546,10 @@ export function parseRecallTagText_ACU(rawText: unknown): ParsedRecallTag_ACU {
       openHooks: Array.from(openHooksSet),
       freeTerms: Array.from(freeTermsSet),
       hasStructuredFormat: structuredFieldCount > 0,
+      ...(causalPrevCodes.length > 0 ? { causalPrevCodes } : {}),
+      ...(arcThreads.length > 0 ? { arcThreads } : {}),
+      ...(subtextCues.length > 0 ? { subtextCues } : {}),
+      ...(derivedHookStatus !== null ? { hookStatus: derivedHookStatus } : {}),
     };
   } catch {
     return emptyResult;

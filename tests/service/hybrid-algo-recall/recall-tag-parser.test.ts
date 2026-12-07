@@ -80,4 +80,33 @@ describe('hybrid-algo-recall: recall-tag-parser & model helpers', () => {
     expect(inferGenericSalience_ACU('众人傍晚喝茶闲聊，平静度过无事发生')).toBe('low');
     expect(inferGenericSalience_ACU('商队抵达城门登记入城文书')).toBe('normal');
   });
+
+  it('向后兼容解析 v3 扩展字段：主/次实体标注、前因编码、线索线、暗指与伏笔状态', () => {
+    const parsed = parseRecallTagText_ACU(
+      '实体:林建国(老林)[主],白鸦[次],主:旧诊所,辅:红杉营地 | 概念:伤病救治 | 重要度:milestone | 伏笔:失窃药箱[已回收] | 前因:am0002,AM0012,am0002 | 线索线:诊所失窃案,北站暗线 | 暗指:内鬼猜忌,信任裂痕',
+    );
+    expect(parsed.hasStructuredFormat).toBe(true);
+    expect(parsed.entities).toEqual([
+      { canonical: '林建国', aliases: ['老林'], role: 'focal' },
+      { canonical: '白鸦', aliases: [], role: 'secondary' },
+      { canonical: '旧诊所', aliases: [], role: 'focal' },
+      { canonical: '红杉营地', aliases: [], role: 'secondary' },
+    ]);
+    expect(parsed.causalPrevCodes).toEqual(['AM0002', 'AM0012']);
+    expect(parsed.arcThreads).toEqual(['诊所失窃案', '北站暗线']);
+    expect(parsed.subtextCues).toEqual(['内鬼猜忌', '信任裂痕']);
+    expect(parsed.openHooks).toEqual(['失窃药箱']);
+    expect(parsed.hookStatus).toBe('resolved');
+
+    const withExplicitStatus = parseRecallTagText_ACU(
+      '实体:顾长明【主】 | 伏笔:密道钥匙 | 伏笔状态:已完结 | 关联:fm0010 | 事件线:王室身世案 | 潜台词:忠心护主',
+    );
+    expect(withExplicitStatus.entities).toEqual([
+      { canonical: '顾长明', aliases: [], role: 'focal' },
+    ]);
+    expect(withExplicitStatus.causalPrevCodes).toEqual(['FM0010']);
+    expect(withExplicitStatus.arcThreads).toEqual(['王室身世案']);
+    expect(withExplicitStatus.subtextCues).toEqual(['忠心护主']);
+    expect(withExplicitStatus.hookStatus).toBe('resolved');
+  });
 });

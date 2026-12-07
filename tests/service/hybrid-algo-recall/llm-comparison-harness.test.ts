@@ -35,6 +35,7 @@ import {
   buildFantasyMysteryDataset_ACU,
   buildWastelandDataset_ACU,
 } from '../../fixtures/hybrid-algo-recall/benchmark-datasets';
+import { buildV3ReprocessedDataset_ACU } from '../../fixtures/hybrid-algo-recall/v3-tag-reprocessor';
 import {
   buildAllComparisonQueryCases_ACU,
   buildCoreStandardComparisonQueryCases_ACU,
@@ -969,10 +970,121 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
           ACU_LLM_BENCHMARK_LIMIT: '4',
         }),
       ).rejects.toThrow(/missing 1 queryId/i);
+
+      // 支持 ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS=1 与离线重放组合运行
+      const v3FullCliReport = await runCliBenchmark_ACU({
+        ACU_LLM_BENCHMARK_REPLAY_CHECKPOINT: cpPath,
+        ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS: '1',
+        ACU_LLM_BENCHMARK_LIMIT: '3',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(v3FullCliReport.llmEnabled).toBe(true);
+      expect(v3FullCliReport.groups.all.queryCount).toBe(3);
     } finally {
       fetchSpy.mockRestore();
       logSpy.mockRestore();
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('buildV3ReprocessedDataset_ACU 硬性校验：非标签列 100% 逐字不变、弱模型空标签保留、所有前因严格满足 prevRowOrder < currentRowOrder', () => {
+    const pairs: Array<{ name: string; base: Record<string, any>; sheetKey: string }> = [
+      { name: 'wasteland', base: buildWastelandDataset_ACU(), sheetKey: 'sheet_w_chronicle' },
+      { name: 'fantasy', base: buildFantasyMysteryDataset_ACU(), sheetKey: 'sheet_f_chronicle' },
+    ];
+
+    for (const { name, base, sheetKey } of pairs) {
+      const baseSnapshot = JSON.stringify(base);
+      const reprocessed = buildV3ReprocessedDataset_ACU(base);
+
+      // 不原地修改原始数据集
+      expect(JSON.stringify(base)).toBe(baseSnapshot);
+
+      // LLM 看到的纪要索引目录必须逐字 100% 一致（确保复用冻结 LLM 断点零偏差）
+      expect(formatChronicleIndexForLlmRecall_ACU(reprocessed)).toBe(
+        formatChronicleIndexForLlmRecall_ACU(base),
+      );
+      expect(formatBackgroundSheetsForLlmRecall_ACU(reprocessed)).toBe(
+        formatBackgroundSheetsForLlmRecall_ACU(base),
+      );
+
+      // 所有非纪要表完全一致
+      for (const key of Object.keys(base)) {
+        if (key === sheetKey) continue;
+        expect(reprocessed[key], `${name}.${key} 被意外改动`).toEqual(base[key]);
+      }
+
+      const baseRows = base[sheetKey].content as (string | null)[][];
+      const nextRows = reprocessed[sheetKey].content as (string | null)[][];
+      expect(nextRows.length).toBe(baseRows.length);
+      expect(nextRows[0]).toEqual(baseRows[0]);
+
+      const tagColIdx = baseRows[0].indexOf('召回标签');
+      const codeColIdx = baseRows[0].indexOf('编码索引');
+      expect(tagColIdx).toBeGreaterThan(0);
+      expect(codeColIdx).toBeGreaterThan(0);
+
+      const rowOrderByCode = new Map<string, number>();
+      for (let r = 1; r < baseRows.length; r += 1) {
+        const code = String(baseRows[r][codeColIdx] ?? '').trim().toUpperCase();
+        rowOrderByCode.set(code, r - 1);
+      }
+
+      let emptyCount = 0;
+      let causalEdgeCount = 0;
+      let arcRowCount = 0;
+      let subtextRowCount = 0;
+
+      for (let r = 1; r < baseRows.length; r += 1) {
+        const bRow = baseRows[r];
+        const nRow = nextRows[r];
+        expect(nRow.length).toBe(bRow.length);
+
+        // 除召回标签列外，每一列都必须逐字 100% 一致
+        for (let c = 0; c < bRow.length; c += 1) {
+          if (c === tagColIdx) continue;
+          expect(nRow[c], `${name} row ${r} col ${c} 被改动`).toBe(bRow[c]);
+        }
+
+        const baseTag = String(bRow[tagColIdx] ?? '');
+        const nextTag = String(nRow[tagColIdx] ?? '');
+
+        // 原空标签（weak_model_no_tag）必须严格保持空字符串不动
+        if (!baseTag.trim()) {
+          emptyCount += 1;
+          expect(nextTag, `${name} row ${r} 空标签被意外填充`).toBe('');
+          continue;
+        }
+
+        // 原非结构化弱模型自由文本标签保持原样不动
+        if (!baseTag.includes('实体:') && !baseTag.includes('概念:')) {
+          expect(nextTag, `${name} row ${r} 弱模型自由文本标签被意外改动`).toBe(baseTag);
+          continue;
+        }
+
+        // 校验前因编码严格存在于语料中且严格满足 prevRowOrder < currentRowOrder（零未来剧透、零自指）
+        const currentOrder = r - 1;
+        const pool = buildConfidencePool_ACU(reprocessed);
+        const rowId = String(nRow[0] ?? '');
+        const meta = pool.rowMetaByRowId.get(rowId);
+        expect(meta).toBeDefined();
+        for (const prevCode of meta?.causalPrevCodes || []) {
+          const prevOrder = rowOrderByCode.get(prevCode.toUpperCase());
+          expect(prevOrder, `${name} row ${rowId} 存在非法前因编码 ${prevCode}`).toBeDefined();
+          expect(
+            prevOrder!,
+            `${name} row ${rowId} 前因 ${prevCode} 违反因果时序 (${prevOrder} >= ${currentOrder})`,
+          ).toBeLessThan(currentOrder);
+          causalEdgeCount += 1;
+        }
+        if ((meta?.arcThreads || []).length > 0) arcRowCount += 1;
+        if ((meta?.subtextCues || []).length > 0) subtextRowCount += 1;
+      }
+
+      expect(emptyCount).toBeGreaterThanOrEqual(2);
+      expect(causalEdgeCount).toBeGreaterThan(20);
+      expect(arcRowCount).toBeGreaterThan(20);
+      expect(subtextRowCount).toBeGreaterThan(30);
     }
   });
 });
