@@ -88,6 +88,15 @@ describe('table-edit-parser T15 hardening', () => {
       expect(extractTableEditTagContent_ACU(draftOnly)).toBeNull();
       expect(extractTableEditInner_ACU(draftOnly)).toBeNull();
     });
+
+    it('自闭合 <think /> 不吞掉后续 <tableEdit>，且嵌套思考块内草稿被完整剥离', () => {
+      const withSelfClosing = '<think />\n<tableEdit>\ninsertRow(0, {"0":"保留行"})\n</tableEdit>';
+      expect(extractTableEditTagContent_ACU(withSelfClosing)).toBe('insertRow(0, {"0":"保留行"})');
+
+      const withNestedDraft = '<think>外层<think>内层</think>草稿<tableEdit>insertRow(0, {"0":"草稿"})</tableEdit></think>\n<tableEdit>insertRow(0, {"0":"正式"})</tableEdit>';
+      expect(extractTableEditTagContent_ACU(withNestedDraft, { useLastPairOnly: false }))
+        .toBe('insertRow(0, {"0":"正式"})');
+    });
   });
 
   describe('未闭合 <tableEdit> 截断抢救', () => {

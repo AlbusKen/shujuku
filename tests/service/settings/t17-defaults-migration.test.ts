@@ -335,6 +335,27 @@ describe('T17 老用户平滑无损升级迁移', () => {
     expect(mockSettings.charCardPrompt).toEqual(buildTableFillDefaultPromptSegments_ACU(true, true));
   });
 
+  it('未经过 spv9.7 降级的 SQL 工具版老用户加载后安全降级为 SQL 正文默认，不会误变原生正文默认', () => {
+    const markersWithoutToolDefaultOff = {
+      ...buildV147ProfileMarkers(),
+      tableFillToolDefaultOffVersion: '',
+    };
+    const v147SqlToolWithSafety = LEGACY_DEFAULT_PROMPTS_V147_ACU.charCardSqlGroups[2];
+    mockReadProfileSettings.mockReturnValue({
+      ...markersWithoutToolDefaultOff,
+      storageMode: 'sqlite',
+      tableFillNativeToolEnabled: false,
+      charCardPrompt: JSON.parse(JSON.stringify(v147SqlToolWithSafety)),
+    });
+
+    loadSettings_ACU();
+
+    const mainSeg = mockSettings.charCardPrompt.find((s: any) => s.mainSlot === 'A' || s.isMain);
+    expect(mainSeg.content).toContain('INSERT INTO');
+    expect(mainSeg.content).not.toContain('insertRow(表格ID');
+    expect(mockSettings.tableFillToolDefaultOffVersion).toBe(TABLE_FILL_TOOL_DEFAULT_OFF_VERSION_ACU);
+  });
+
   it('手动改过哪怕一句话的用户自定义填表/剧情/时间召回/交火关键词/模板，加载后 100% 原样保留绝不覆盖', () => {
     const customCharCard = JSON.parse(JSON.stringify(LEGACY_DEFAULT_PROMPTS_V147_ACU.charCardNativeGroups[5]));
     customCharCard[4].content += '\n用户补充的一句话填表偏好';

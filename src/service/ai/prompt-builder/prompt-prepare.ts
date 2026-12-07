@@ -57,10 +57,10 @@ function formatSqlCommentText_ACU(text: unknown): string {
         .replace(/\n/g, '\n-- ');
 }
 
-/** 判断空表 INIT 规则是否显式声明“无需初始化 / 不得以初始化为由”，若是则使用中性空表提示。 */
+/** 判断空表 INIT 规则是否显式声明“无需初始化 / 不得以初始化为由 / 留空不插行”，若是则使用中性空表提示。 */
 function shouldUseNeutralEmptyTableHint_ACU(initNode: unknown): boolean {
     if (typeof initNode !== 'string' || !initNode) return false;
-    return /无需初始化|不得以初始化为由/.test(initNode);
+    return /无需初始化|不得以初始化为由|留空不插行/.test(initNode);
 }
 
 /**

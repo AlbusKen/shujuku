@@ -403,6 +403,8 @@ describe('text-thinking-utils & plot-tag-utils T16 加固', () => {
       .toBe('<recall>AM0002</recall>');
     expect(stripThinkingBlocks_ACU('<THINKING type="cot">内层<thought>子块</thought></ thinking >正文'))
       .toBe('正文');
+    expect(stripThinkingBlocks_ACU('<think>外层<think>内层</think>草稿<recall>AM0001</recall></think><recall>AM0002</recall>'))
+      .toBe('<recall>AM0002</recall>');
     expect(stripThinkingBlocks_ACU('<think/>保留正文<thought >尾部未闭合草稿'))
       .toBe('保留正文');
     expect(stripThinkingBlocks_ACU('<think>整段全在未闭合思考块里<recall>AM0001</recall>'))

@@ -60,15 +60,16 @@ function isTableFillMainSegment_ACU(segment: any): boolean {
  * 识别主段中强绑定原生工具提交的特征文案（用户微调其他字句后仍可能残留）。
  * 在 !toolEnabled 通道下若不降级，模型会被锁死在调用不存在的工具上。
  */
-function hasToolOnlyTableFillDirective_ACU(content: string): boolean {
-  return /必须调用\s*table_(?:edit|sql)\s*工具/.test(content)
+function hasToolOnlyTableFillDirective_ACU(content: string, sqlite: boolean): boolean {
+  const toolDirective = sqlite ? /必须调用\s*table_sql\s*工具/ : /必须调用\s*table_edit\s*工具/;
+  return toolDirective.test(content)
     && /正文里不要再写任何/.test(content);
 }
 
 /**
  * 按本次请求是否携带填表工具适配提示词主段；只替换逐字命中默认正文的主段，用户改写过的主段与其余段原样保留。
  * - 携带工具：历史正文格式默认（含中间默认）替换为工具版默认。
- * - 不携带工具：工具版默认或残留“必须调用 table_edit/table_sql 工具 + 正文里不要再写任何”的主段降级为正文 <tableEdit> 格式默认，避免提示词要求调用不存在的工具。
+ * - 不携带工具：工具版默认或残留当前存储模式对应“必须调用 table_edit/table_sql 工具 + 正文里不要再写任何”的主段降级为正文 <tableEdit> 格式默认，避免提示词要求调用不存在的工具，且不误伤另一存储模式的工具主段。
  * @param segments 本次请求的提示词段
  * @param sqlite 是否为 SQLite 存储模式
  * @param toolEnabled 本次请求是否携带填表工具
@@ -84,7 +85,7 @@ export function adaptTableFillPromptSegmentsToToolMode_ACU(segments: any[], sqli
   return segments.map(segment => {
     if (!isTableFillMainSegment_ACU(segment) || typeof segment.content !== 'string') return segment;
     if (toolEnabled) return bodyDefaults.includes(segment.content) ? { ...segment, content: toolDefault } : segment;
-    return (segment.content === toolDefault || hasToolOnlyTableFillDirective_ACU(segment.content))
+    return (segment.content === toolDefault || hasToolOnlyTableFillDirective_ACU(segment.content, sqlite))
       ? { ...segment, content: bodyDefaults[0] }
       : segment;
   });

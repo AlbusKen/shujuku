@@ -429,5 +429,47 @@ describe('prompt-prepare T15 hardening', () => {
         expect(trimmed.startsWith('--')).toBe(true);
       }
     });
+
+    it('空表状态下：原生与 SQLite 模式对 T17「留空不插行」可选表输出中性提示、对必选表保留初始化提示，且 SQLite 空表不输出 INSERT: 禁止', async () => {
+      const emptyTplNative = JSON.parse(JSON.parse(DEFAULT_TABLE_TEMPLATE_ACU));
+      mockIsSqliteMode = false;
+      const nativeRes = await prepareAIInput_ACU([], 'full', null, { tableData: emptyTplNative });
+      const nativeText = nativeRes!.tableDataText;
+      expect(nativeText).not.toContain('SQL示例');
+      expect(nativeText).not.toContain('WHERE row_id');
+      expect(nativeText).toContain('[3:主角技能表]');
+      expect(nativeText).toContain('留空不插行');
+      expect(nativeText).toContain('(该表格当前为空，请严格按上方 Init Trigger 规则决定是否写入。)');
+      expect(nativeText).toContain('(该表格为空，请进行初始化。)');
+
+      const emptyTplSql = JSON.parse(JSON.parse(DEFAULT_TABLE_TEMPLATE_ACU));
+      mockIsSqliteMode = true;
+      const sqlRes = await prepareAIInput_ACU([], 'full', null, { tableData: emptyTplSql });
+      const sqlText = sqlRes!.tableDataText;
+      expect(sqlText).not.toContain('-- INSERT: 禁止');
+      expect(sqlText).not.toContain('-- UPDATE:');
+      expect(sqlText).not.toContain('-- DELETE:');
+      expect(sqlText).toContain('-- (该表格当前为空，请严格按上方 INIT 规则决定是否写入。)');
+      expect(sqlText).toContain('-- (该表格为空，请进行初始化。)');
+    });
+
+    it('SQLite 模式渲染 hybrid_algo 纪要表数据行时正确转义 recall_tags 中的竖线 |', async () => {
+      mockIsSqliteMode = true;
+      const tableData = JSON.parse(JSON.parse(DEFAULT_TABLE_TEMPLATE_ACU));
+      const chronicleKey = Object.keys(tableData).find((k) => tableData[k]?.name === '纪要表')!;
+      tableData[chronicleKey] = appendRecallTagColumnToChronicleSheet_ACU(tableData[chronicleKey]);
+      tableData[chronicleKey].content.push([
+        '1',
+        'AM0001',
+        '2026-03-15 09:00 ~ 2026-03-15 09:30',
+        '茶馆会面',
+        '本轮纪要正文',
+        '林默:货单异常',
+        '实体:林默[主],老街茶馆 | 概念:线索调查 | 重要度:high | 伏笔:货单去向',
+      ]);
+
+      const result = await prepareAIInput_ACU([], 'full', [chronicleKey], { tableData });
+      expect(result!.tableDataText).toContain('实体:林默[主],老街茶馆 \\| 概念:线索调查 \\| 重要度:high \\| 伏笔:货单去向');
+    });
   });
 });
