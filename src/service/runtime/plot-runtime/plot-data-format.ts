@@ -47,6 +47,40 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
     return output;
   }
 
+  /**
+   * 剥离最外层完整包裹的 `<已发生的事件概览>...</已发生的事件概览>` 外壳（兼容多层嵌套），
+   * 避免 `$5` 注入到提示词模板的 `<已发生的事件概览>\n$5\n</已发生的事件概览>` 时出现双重外壳。
+   * 若外壳前后存在其他正文、标签未闭合或包含多个并列块，则保留原文。
+   */
+  export function unwrapEventOverviewShell_ACU(content: string): string {
+    const raw = String(content ?? '');
+    let current = raw;
+    const openTagRegex = /^<已发生的事件概览(?:\s[^>]*)?>/i;
+    const tagRegex = /<(\/?)\s*已发生的事件概览(?:\s[^>]*)?>/gi;
+    for (let pass = 0; pass < 10; pass += 1) {
+      const trimmed = current.trim();
+      const openMatch = openTagRegex.exec(trimmed);
+      if (!openMatch) break;
+      let depth = 0;
+      let closingStart = -1;
+      let closingEnd = -1;
+      tagRegex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = tagRegex.exec(trimmed)) !== null) {
+        const isClose = match[1] === '/';
+        depth += isClose ? -1 : 1;
+        if (depth === 0) {
+          closingStart = match.index;
+          closingEnd = match.index + match[0].length;
+          break;
+        }
+      }
+      if (closingEnd !== trimmed.length || closingStart < openMatch[0].length) break;
+      current = trimmed.slice(openMatch[0].length, closingStart).trim();
+    }
+    return current;
+  }
+
   /** 从世界书获取"纪要索引"条目内容（用于$5优先替换） */
   export async function getSummaryIndexContentForPlot_ACU(plotSettings: any, readContext?: PlotWorldbookReadContext_ACU) {
     if (!plotSettings) return null;
@@ -81,7 +115,7 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
           });
           if (indexEntry?.content) {
             logDebug_ACU('[剧情推进] $5 从世界书纪要索引条目获取成功' + (indexEntry.enabled ? '' : '(条目已禁用)'));
-            return indexEntry.content;
+            return unwrapEventOverviewShell_ACU(indexEntry.content);
           }
       }
       return null;
@@ -158,9 +192,17 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
 
       const summaryColIdx = headerRow.findIndex((h: any) => {
         const name = String(h ?? '').trim();
-        return name === '概览' || name === '概要';
+        return name === '概览' || name === '概要' || name.toLowerCase() === 'summary';
       });
-      const indexColIdx = headerRow.findIndex((h: any) => String(h ?? '').trim() === '编码索引');
+      const indexColIdx = headerRow.findIndex((h: any) => {
+        const name = String(h ?? '').trim();
+        return name === '编码索引' || name.toLowerCase() === 'code_index';
+      });
+      const timeSpanColIdx = headerRow.findIndex((h: any) => {
+        const name = String(h ?? '').trim();
+        const lower = name.toLowerCase();
+        return name === '时间跨度' || name === '时间' || lower === 'time_span' || lower === 'timespan';
+      });
 
       if (summaryColIdx === -1 || indexColIdx === -1) {
         logWarn_ACU('[剧情推进] formatSummaryIndexForPlot_ACU: 未找到概要列或编码索引列，概要列索引=', summaryColIdx, ', 编码索引列索引=', indexColIdx);
@@ -168,7 +210,9 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
       }
 
       let out = `## 表格: 纪要索引\n`;
-      out += `Columns: 概要, 编码索引\n`;
+      out += timeSpanColIdx !== -1
+        ? `Columns: 时间跨度, 概要, 编码索引\n`
+        : `Columns: 概要, 编码索引\n`;
 
       const rows = summaryTable.content.slice(1).filter((r: any) => Array.isArray(r));
       if (rows.length === 0) {
@@ -179,7 +223,12 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
       rows.forEach((row: any, idx: number) => {
         const summary = row[summaryColIdx] ? String(row[summaryColIdx]).trim() : '';
         const indexCode = row[indexColIdx] ? String(row[indexColIdx]).trim() : '';
-        if (summary || indexCode) {
+        const timeSpan = timeSpanColIdx !== -1 && row[timeSpanColIdx] ? String(row[timeSpanColIdx]).trim() : '';
+        if (timeSpanColIdx !== -1) {
+          if (timeSpan || summary || indexCode) {
+            out += `- [${idx}] 时间跨度: ${timeSpan} | 概要: ${summary} | 编码索引: ${indexCode}\n`;
+          }
+        } else if (summary || indexCode) {
           out += `- [${idx}] 概要: ${summary} | 编码索引: ${indexCode}\n`;
         }
       });

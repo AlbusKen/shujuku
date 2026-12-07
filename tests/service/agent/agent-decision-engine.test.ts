@@ -937,4 +937,82 @@ describe('runAgentDecisionForPlot_ACU', () => {
 
     expect(result.plotGreenlights.task_id).toEqual([{ bookName: '剧情书', uid: 1, reason: '预算裁剪' }, { bookName: '剧情书', uid: 3, reason: '预算裁剪' }]);
   });
+
+  it('T16：思考块中含干扰 JSON 时，仍能从正文围栏/平衡括号准确提取最终决策 JSON', async () => {
+    mockCallAIWithPreset.mockResolvedValueOnce([
+      '<think>先试一下 {"taskPlan": [], "finalGenerationGreenlights": []} 但不对</think>',
+      '下面给出最终结果（注意格式 {仅作说明）：',
+      '```json',
+      JSON.stringify({
+        taskPlan: [{ taskId: 'task_id', run: true, effectiveStage: 1, effectiveOrder: 0, reason: '包含 } 与 "引号"' }],
+        plotGreenlights: { task_id: [{ entries: [1], reason: '命中陈默' }] },
+        finalGenerationGreenlights: [{ entries: [1], reason: '正文需要' }],
+        fallbackMode: false,
+      }),
+      '```',
+    ].join('\n'));
+
+    const result = await runAgentDecisionForPlot_ACU({
+      plotSettings: { agentWorldbookControl: { enabled: true, mode: 'agent' } },
+      userMessage: '敲门',
+      sharedContext: {},
+      enabledTasks: [{ id: 'task id', name: '默认任务', description: '需要判断的剧情任务', enabled: true, promptGroup: { messages: [] } }],
+    });
+
+    expect(result.active).toBe(true);
+    expect(result.finalGenerationGreenlights).toEqual([{ bookName: '剧情书', uid: 12, reason: '正文需要' }]);
+    expect(result.plotGreenlights.task_id).toEqual([{ bookName: '剧情书', uid: 12, reason: '命中陈默' }]);
+  });
+
+  it('T16：空对象或非法 Schema 响应不再静默放行，触发重试并在成功前拒绝', async () => {
+    mockCallAIWithPreset
+      .mockResolvedValueOnce('{}')
+      .mockResolvedValueOnce(JSON.stringify({ taskPlan: 'not-an-array' }))
+      .mockResolvedValueOnce(JSON.stringify({
+        taskPlan: [{ taskId: 'task_id', run: true, effectiveStage: 1, effectiveOrder: 0 }],
+        plotGreenlights: {},
+        finalGenerationGreenlights: [{ entries: [1], reason: '第三次合法响应' }],
+        fallbackMode: false,
+      }));
+
+    const result = await runAgentDecisionForPlot_ACU({
+      plotSettings: {
+        agentWorldbookControl: {
+          enabled: true,
+          mode: 'agent',
+          contextSettings: { agentAiMaxRetries: 3 },
+        },
+      },
+      userMessage: '敲门',
+      sharedContext: {},
+      enabledTasks: [{ id: 'task id', name: '默认任务', description: '需要判断的剧情任务', enabled: true, promptGroup: { messages: [] } }],
+    });
+
+    expect(mockCallAIWithPreset).toHaveBeenCalledTimes(3);
+    expect(result.active).toBe(true);
+    expect(result.finalGenerationGreenlights).toEqual([{ bookName: '剧情书', uid: 12, reason: '第三次合法响应' }]);
+  });
+
+  it('T16：单次返回空对象且无重试机会时降级，且显式 fallbackMode=true 保留原原因语义', async () => {
+    const originalTask = { id: 'task id', name: '默认任务', description: '需要判断的剧情任务', enabled: true, promptGroup: { messages: [] } };
+    mockCallAIWithPreset.mockResolvedValueOnce('{}');
+    const emptyObjResult = await runAgentDecisionForPlot_ACU({
+      plotSettings: { agentWorldbookControl: { enabled: true, mode: 'agent', contextSettings: { agentAiMaxRetries: 1 } } },
+      userMessage: '敲门',
+      sharedContext: {},
+      enabledTasks: [originalTask],
+    });
+    expect(emptyObjResult.active).toBe(false);
+    expect(emptyObjResult.fallbackReason).toBe('invalid_agent_schema_missing_fields');
+
+    mockCallAIWithPreset.mockResolvedValueOnce(JSON.stringify({ fallbackMode: true, reason: 'explicit_agent_fallback' }));
+    const explicitFallbackResult = await runAgentDecisionForPlot_ACU({
+      plotSettings: { agentWorldbookControl: { enabled: true, mode: 'agent', contextSettings: { agentAiMaxRetries: 1 } } },
+      userMessage: '敲门',
+      sharedContext: {},
+      enabledTasks: [originalTask],
+    });
+    expect(explicitFallbackResult.active).toBe(false);
+    expect(explicitFallbackResult.fallbackReason).toBe('explicit_agent_fallback');
+  });
 });

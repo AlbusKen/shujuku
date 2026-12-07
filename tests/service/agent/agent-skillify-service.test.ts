@@ -575,4 +575,19 @@ describe('agent worldbook skillify candidate filtering', () => {
     expect(mockCallAIWithPreset).toHaveBeenCalledTimes(3);
   });
 
+  it('T16：思考块含花括号与多段文本时仍能准确提取 Skillify JSON 对象', () => {
+    const response = [
+      '<think>草稿 {"description":"错误描述","triggerWhen":"错误触发"}</think>',
+      '说明 {未闭合花括号，最终结果如下：',
+      '```json',
+      '{"description":"酒馆暗门设定（含 } 字符）","triggerWhen":"角色进入酒馆或调查吧台时"}',
+      '```',
+    ].join('\n');
+
+    expect(parseAgentSkillifyResponse_ACU(response)).toEqual({
+      description: '酒馆暗门设定（含 } 字符）',
+      triggerWhen: '角色进入酒馆或调查吧台时',
+    });
+  });
+
 });

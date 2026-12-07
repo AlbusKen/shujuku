@@ -4,6 +4,7 @@ import { settings_ACU } from '../runtime/state-manager';
 import { getLorebookEntriesByNames_ACU } from '../worldbook/pipeline';
 import { countTextTokens_ACU } from '../ai/token-counter';
 import { buildDefaultAgentWorldbookControl_ACU } from '../../shared/defaults';
+import { extractJsonObjectTextSafe_ACU } from '../../shared/text-thinking-utils';
 import {
   parseWorldbookSkillMetaFromComment_ACU,
   saveWorldbookEntrySkillMeta_ACU,
@@ -205,20 +206,12 @@ export function buildWorldbookSkillifyPrompt_ACU(
     : renderAgentPromptSegments_ACU(getDefaultAgentSkillifyPromptSegments_ACU(), placeholders, { enableSqlRender: true, promptKind: 'skillify' });
 }
 
-function extractJsonObjectText_ACU(text: string): string | null {
-  const cleaned = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  return cleaned.slice(start, end + 1);
-}
-
-
 export function parseAgentSkillifyResponse_ACU(responseText: string): Pick<WorldbookSkillMeta_ACU, 'description' | 'triggerWhen'> | null {
-  const jsonText = extractJsonObjectText_ACU(responseText);
+  const jsonText = extractJsonObjectTextSafe_ACU(responseText);
   if (!jsonText) return null;
   try {
     const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const description = typeof parsed.description === 'string' ? parsed.description.trim() : '';
     const triggerWhen = typeof parsed.triggerWhen === 'string' ? parsed.triggerWhen.trim() : '';
     if (!description && !triggerWhen) return null;
