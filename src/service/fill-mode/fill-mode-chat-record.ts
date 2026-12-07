@@ -10,6 +10,7 @@ import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { getActiveChatStorageIdentity_ACU, peekChatScopedConfigField_ACU } from '../../data/storage/chat-history';
 import { getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { getCurrentFlightModeState_ACU } from '../flight-mode/flight-mode-state';
+import { getCurrentHybridAlgoModeState_ACU } from '../hybrid-algo-recall/hybrid-algo-mode-state';
 import { hasLegacyFillModeTableData_ACU, hasLegacyVectorHistoryForCurrentChat_ACU, hasSummaryVectorDataForCurrentChat_ACU } from './fill-mode-chat-evidence';
 import {
   isFillMode_ACU,
@@ -36,6 +37,8 @@ export interface CurrentChatFillMode_ACU {
 
 export interface UnrecordedChatFillModeInput_ACU {
   flightModeActive: boolean;
+  /** 混合算法召回模式已启用时，避免无记录回退误判为旧模式。 */
+  hybridAlgoModeActive?: boolean;
   /** 已加载且属于旧模式兼容范围的表格数据或旧向量索引历史。 */
   hasLegacyData: boolean;
   /** 同步可读的有效向量；只在 hasLegacyData 时参与判定。 */
@@ -46,13 +49,14 @@ export interface UnrecordedChatFillModeInput_ACU {
 export interface UnrecordedChatFillMode_ACU {
   mode: FillMode_ACU;
   source: Exclude<ChatFillModeSource_ACU, 'chat'>;
-  /** 推导依据：flight 为飞行开关；legacy_table 为旧表格/向量证据，补记前须异步核验向量。 */
-  basis: 'flight' | 'legacy_table' | 'preferred';
+  /** 推导依据：flight 为飞行开关；hybrid_algo 为混合算法开关；legacy_table 为旧表格/向量证据，补记前须异步核验向量。 */
+  basis: 'flight' | 'hybrid_algo' | 'legacy_table' | 'preferred';
 }
 
 /** 无记录时的模式推导（纯函数）：过渡期判定与补记共用。 */
 export function resolveUnrecordedChatFillMode_ACU(input: UnrecordedChatFillModeInput_ACU): UnrecordedChatFillMode_ACU {
   if (input.flightModeActive) return { mode: 'classic', source: 'legacy', basis: 'flight' };
+  if (input.hybridAlgoModeActive) return { mode: 'hybrid_algo', source: 'legacy', basis: 'hybrid_algo' };
   if (input.hasLegacyData) {
     return { mode: input.hasSummaryVectorData ? 'crossfire' : 'llm', source: 'legacy', basis: 'legacy_table' };
   }
@@ -84,12 +88,23 @@ export function isClassicModeActiveForCurrentChat_ACU(): boolean {
   }
 }
 
+/** 混合算法召回模式内部数据：加列与归档状态是否已启用。 */
+export function isHybridAlgoModeActiveForCurrentChat_ACU(): boolean {
+  try {
+    return getCurrentHybridAlgoModeState_ACU().enabled === true;
+  } catch (_) {
+    return false;
+  }
+}
+
 /** 按当前聊天的同步证据推导无记录时的模式。 */
 export function resolveUnrecordedChatFillModeForCurrentChat_ACU(preferredMode: FillMode_ACU): UnrecordedChatFillMode_ACU {
   const flightModeActive = isClassicModeActiveForCurrentChat_ACU();
-  const hasLegacyData = !flightModeActive && (hasLegacyFillModeTableData_ACU() || hasLegacyVectorHistoryForCurrentChat_ACU());
+  const hybridAlgoModeActive = !flightModeActive && isHybridAlgoModeActiveForCurrentChat_ACU();
+  const hasLegacyData = !flightModeActive && !hybridAlgoModeActive && (hasLegacyFillModeTableData_ACU() || hasLegacyVectorHistoryForCurrentChat_ACU());
   return resolveUnrecordedChatFillMode_ACU({
     flightModeActive,
+    hybridAlgoModeActive,
     hasLegacyData,
     hasSummaryVectorData: hasLegacyData && hasSummaryVectorDataForCurrentChat_ACU(),
     preferredMode,

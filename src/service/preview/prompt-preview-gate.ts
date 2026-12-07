@@ -82,15 +82,29 @@ function collectSharedBlockers_ACU(): PromptPreviewBlocker_ACU[] {
   return blockers;
 }
 
+const FILL_MODE_DISPLAY_LABELS_ACU: Record<string, string> = {
+  classic: '经典表格模式',
+  vector: '向量表格模式',
+  llm: 'LLM模型逻辑召回模式',
+  crossfire: '交火模式',
+  hybrid_algo: '混合算法召回（实验）',
+};
+
+function formatFillModeLabel_ACU(fillMode: string): string {
+  if (!fillMode) return '未知';
+  return FILL_MODE_DISPLAY_LABELS_ACU[fillMode] || fillMode;
+}
+
 export function evaluatePromptPreviewGate_ACU(): PromptPreviewGateResult_ACU {
   const fillMode = readCurrentFillMode_ACU();
+  const fillModeLabel = formatFillModeLabel_ACU(fillMode);
   const sharedBlockers = collectSharedBlockers_ACU();
 
   const tableFillBlockers = [...sharedBlockers];
   if (fillMode !== 'classic' && fillMode !== 'llm') {
     tableFillBlockers.push({
       feature: 'fill_mode',
-      reason: `当前聊天填表模式为「${fillMode || '未知'}」，仅经典表格/LLM 填表模式支持预览`,
+      reason: `当前聊天填表模式为「${fillModeLabel}」，仅经典表格/LLM 填表模式支持预览`,
     });
   }
 
@@ -98,7 +112,7 @@ export function evaluatePromptPreviewGate_ACU(): PromptPreviewGateResult_ACU {
   if (fillMode !== 'llm') {
     plotBlockers.push({
       feature: 'fill_mode',
-      reason: `剧情任务预览要求 LLM 填表模式，当前为「${fillMode || '未知'}」`,
+      reason: `剧情任务预览要求 LLM 填表模式，当前为「${fillModeLabel}」`,
     });
   }
   if ((settings_ACU as any)?.plotSettings?.enabled !== true) {

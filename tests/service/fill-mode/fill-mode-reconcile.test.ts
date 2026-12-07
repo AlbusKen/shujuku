@@ -7,6 +7,8 @@ const h = vi.hoisted(() => ({
   settings: { plotSettings: { enabled: true } } as any,
   pending: false,
   enable: vi.fn(),
+  hybridPending: false,
+  enableHybridAlgo: vi.fn(),
   strictSave: vi.fn(),
 }));
 
@@ -25,16 +27,24 @@ vi.mock('../../../src/service/flight-mode/flight-mode-transition', () => ({
   disableFlightMode_ACU: vi.fn(),
   hasPendingFlightModeEnable_ACU: () => h.pending,
 }));
+vi.mock('../../../src/service/hybrid-algo-recall/hybrid-algo-mode-transition', () => ({
+  enableHybridAlgoMode_ACU: h.enableHybridAlgo,
+  disableHybridAlgoMode_ACU: vi.fn(),
+  hasPendingHybridAlgoModeEnable_ACU: () => h.hybridPending,
+}));
 
 import { getChatArray_ACU } from '../../../src/data/gateways/chat-gateway';
 import { normalizeChatScopedConfigContainer_ACU, peekChatScopedConfigContainer_ACU, setChatScopedConfigContainer_ACU } from '../../../src/data/storage/chat-history';
+import { HYBRID_ALGO_MODE_SCOPED_FIELD_ACU } from '../../../src/shared/models/hybrid-algo-mode-model';
 import { resolveCurrentChatFillMode_ACU } from '../../../src/service/fill-mode/fill-mode-chat-record';
-import { isPlotAllowedForCurrentChat_ACU } from '../../../src/service/fill-mode/fill-mode-gate';
+import { isHybridAlgoRecallEnabledForCurrentChat_ACU, isPlotAllowedForCurrentChat_ACU, isVectorPipelineEnabledForCurrentChat_ACU } from '../../../src/service/fill-mode/fill-mode-gate';
 import {
   __resetFillModeReconcileForTests_ACU,
   getClassicReadinessForCurrentChat_ACU,
+  getHybridAlgoReadinessForCurrentChat_ACU,
   reconcileCurrentChatFillModeOnOpen_ACU,
   retryClassicEnableForCurrentChat_ACU,
+  retryHybridAlgoEnableForCurrentChat_ACU,
 } from '../../../src/service/fill-mode/fill-mode-reconcile';
 import { setSettingsDeferredLoadPending_ACU } from '../../../src/shared/settings-load-readiness';
 import { resetFillModeSeed_ACU, seedFillModeForTest_ACU } from '../../helpers/fill-mode-seed';
@@ -58,6 +68,19 @@ function enableSucceeds(): any {
   return { ok: true };
 }
 
+/** 模拟混合算法模式启用成功：与真实实现一样，混合算法开关与 hybrid_algo 记录同次写入。 */
+function enableHybridAlgoSucceeds(): any {
+  const chat = getChatArray_ACU();
+  const container = normalizeChatScopedConfigContainer_ACU(peekChatScopedConfigContainer_ACU(chat));
+  container[HYBRID_ALGO_MODE_SCOPED_FIELD_ACU] = {
+    [h.isolationKey]: { enabled: true, enabledAt: 2, chronicleSheetKey: 'sheet_chronicle', recallColumnAdded: true },
+  };
+  container.fillModeByIsolationKey = { [h.isolationKey]: { mode: 'hybrid_algo', recordedAt: 2 } };
+  setChatScopedConfigContainer_ACU(chat, container);
+  h.hybridPending = false;
+  return { ok: true, chronicleRowCount: 0 };
+}
+
 describe('reconcileCurrentChatFillModeOnOpen_ACU', () => {
   beforeEach(() => {
     __resetFillModeReconcileForTests_ACU();
@@ -65,7 +88,9 @@ describe('reconcileCurrentChatFillModeOnOpen_ACU', () => {
     h.isolationKey = '';
     h.chatKey = 'fill-mode-test-chat';
     h.pending = false;
+    h.hybridPending = false;
     h.enable.mockReset().mockImplementation(async () => enableSucceeds());
+    h.enableHybridAlgo.mockReset().mockImplementation(async () => enableHybridAlgoSucceeds());
     h.strictSave.mockReset().mockResolvedValue(undefined);
   });
 
@@ -150,7 +175,11 @@ describe('reconcileCurrentChatFillModeOnOpen_ACU', () => {
   it('刷新降级：pending(table_not_loaded)，不写记录也不启用', async () => {
     seedFillModeForTest_ACU({ preferred: 'classic' });
     const result = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: false });
-    expect(result).toEqual({ record: null, readiness: { status: 'pending', reason: 'table_not_loaded' } });
+    expect(result).toEqual({
+      record: null,
+      readiness: { status: 'pending', reason: 'table_not_loaded' },
+      hybridAlgoReadiness: { status: 'not_hybrid_algo' },
+    });
     expect(h.enable).not.toHaveBeenCalled();
     expect(h.strictSave).not.toHaveBeenCalled();
     expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ recordStatus: 'absent' });
@@ -227,5 +256,75 @@ describe('reconcileCurrentChatFillModeOnOpen_ACU', () => {
     const settledResult = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
     expect(settledResult.record).toEqual({ recorded: true, mode: 'vector' });
     expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ mode: 'vector', recordStatus: 'recorded' });
+  });
+
+  it('新对话偏好 hybrid_algo：写记录并自动调用 enableHybridAlgoMode_ACU 补完加列，就绪', async () => {
+    seedFillModeForTest_ACU({ preferred: 'hybrid_algo' });
+    const result = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+    expect(result.record).toEqual({ recorded: true, mode: 'hybrid_algo' });
+    expect(h.enableHybridAlgo).toHaveBeenCalledTimes(1);
+    expect(h.enable).not.toHaveBeenCalled();
+    expect(result.readiness).toEqual({ status: 'not_classic' });
+    expect(result.hybridAlgoReadiness).toEqual({ status: 'ready' });
+    expect(getHybridAlgoReadinessForCurrentChat_ACU()).toEqual({ status: 'ready' });
+    expect(isHybridAlgoRecallEnabledForCurrentChat_ACU()).toBe(true);
+    expect(isVectorPipelineEnabledForCurrentChat_ACU()).toBe(false);
+    expect(isPlotAllowedForCurrentChat_ACU()).toBe(false);
+  });
+
+  it('记录 hybrid_algo 且启用半完成：打开时补完', async () => {
+    seedFillModeForTest_ACU({ record: 'hybrid_algo' });
+    const chat = getChatArray_ACU();
+    const container = normalizeChatScopedConfigContainer_ACU(peekChatScopedConfigContainer_ACU(chat));
+    container[HYBRID_ALGO_MODE_SCOPED_FIELD_ACU] = {
+      [h.isolationKey]: { enabled: true, enabledAt: 1, chronicleSheetKey: 'sheet_chronicle', recallColumnAdded: true },
+    };
+    setChatScopedConfigContainer_ACU(chat, container);
+    h.hybridPending = true;
+
+    expect(getHybridAlgoReadinessForCurrentChat_ACU()).toEqual({ status: 'pending', reason: 'not_reconciled' });
+    const result = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+    expect(h.enableHybridAlgo).toHaveBeenCalledTimes(1);
+    expect(result.hybridAlgoReadiness).toEqual({ status: 'ready' });
+  });
+
+  it('记录 hybrid_algo 启用失败：保留诊断供 UI 重试，重试成功后就绪', async () => {
+    seedFillModeForTest_ACU({ record: 'hybrid_algo' });
+    h.enableHybridAlgo.mockResolvedValueOnce({ ok: false, reason: 'chronicle_not_empty', chronicleRowCount: 3 });
+
+    const failed = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+    expect(failed.hybridAlgoReadiness).toMatchObject({
+      status: 'failed',
+      reason: 'chronicle_not_empty',
+      error: expect.stringContaining('3'),
+    });
+    expect(getHybridAlgoReadinessForCurrentChat_ACU()).toMatchObject({
+      status: 'failed',
+      reason: 'chronicle_not_empty',
+    });
+    expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ mode: 'hybrid_algo', recordStatus: 'recorded' });
+
+    await expect(retryHybridAlgoEnableForCurrentChat_ACU()).resolves.toEqual({ status: 'ready' });
+    expect(h.enableHybridAlgo).toHaveBeenCalledTimes(2);
+    expect(getHybridAlgoReadinessForCurrentChat_ACU()).toEqual({ status: 'ready' });
+  });
+
+  it('hybrid_algo 刷新降级（tableLoaded=false）：pending(table_not_loaded)，不启用', async () => {
+    seedFillModeForTest_ACU({ preferred: 'hybrid_algo' });
+    const result = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: false });
+    expect(result.hybridAlgoReadiness).toEqual({ status: 'pending', reason: 'table_not_loaded' });
+    expect(getHybridAlgoReadinessForCurrentChat_ACU()).toEqual({ status: 'pending', reason: 'table_not_loaded' });
+    expect(h.enableHybridAlgo).not.toHaveBeenCalled();
+  });
+
+  it('hybrid_algo 启用抛异常：failed(enable_exception)', async () => {
+    seedFillModeForTest_ACU({ record: 'hybrid_algo' });
+    h.enableHybridAlgo.mockRejectedValueOnce(new Error('模板提交异常'));
+    const result = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+    expect(result.hybridAlgoReadiness).toEqual({
+      status: 'failed',
+      reason: 'enable_exception',
+      error: '模板提交异常',
+    });
   });
 });
