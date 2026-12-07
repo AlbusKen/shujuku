@@ -12,6 +12,7 @@ import { updateCardUpdateStatusDisplay_ACU } from './update-status-display';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { getUiSurface_ACU } from '../../shared/ui-surface-registry';
 import { logDebug_ACU } from '../../shared/utils';
+import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { loadTemplatePresetSelect_ACU } from './template-preset-ui';
 import { loadPlotSettingsToUI_ACU } from '../pages/popup-helpers';
 
@@ -71,6 +72,10 @@ export async function refreshMergedDataAndNotifyWithUI_ACU(
             logDebug_ACU('Failed to refresh card update status display:', error);
         }
     }
+    notifyTableDataUpdated_ACU({
+        reason: 'refresh_merged_data_ui',
+        persisted: notifyMeta?.persisted !== false,
+    });
 
     // 4. 仅当本次确实通知了前端读取方且调用方需要时才等待回读窗口，避免无读取方时白等
     if (didNotifyFrontend && awaitFrontendReadback) {

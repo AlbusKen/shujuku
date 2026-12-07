@@ -32,10 +32,12 @@ import { refreshMergedDataAndNotify_ACU } from '../../service/worldbook/pipeline
 import { getCurrentCharPrimaryLorebook_ACU } from '../../service/worldbook/worldbook-service';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { getNoticeHubSnapshot_ACU } from '../../shared/notice-hub';
+import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { logError_ACU } from '../../shared/utils';
 import { formatErrorDetail, formatManualUpdateDiagnosticMessage } from '../copy/error-enum-labels';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
+import { useTableDataUpdatedSubscription } from './useTableDataUpdatedListener';
 
 type MessageKind = 'info' | 'success' | 'warning' | 'error';
 
@@ -344,7 +346,7 @@ export function useManualUpdate(): ManualUpdateState {
   const checkpointFloors = computed(() => {
     void refreshTick.value;
     try {
-      return collectV2CheckpointFloorsFromChat_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
+      return collectV2CheckpointFloorsFromChat_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU()).slice();
     } catch {
       return [];
     }
@@ -420,12 +422,19 @@ export function useManualUpdate(): ManualUpdateState {
     }
   });
 
+  function refreshTableDataSnapshot(): void {
+    selectedManualTableKeys.value = resolveManualSelection(runtimeExecutionSheetKeys());
+    refreshTick.value++;
+  }
+
   function refresh(): void {
     selectedManualTableKeys.value = resolveManualSelection(runtimeExecutionSheetKeys());
     manualContextDepth.value = resolveManualContextDepth();
     manualBatchSize.value = resolveManualBatchSize();
     refreshTick.value++;
   }
+
+  useTableDataUpdatedSubscription(refreshTableDataSnapshot);
 
   function setManualContextDepth(value: number | string): void {
     const normalized = normalizeNonNegativeInteger(value, manualContextDepth.value);
@@ -512,6 +521,7 @@ export function useManualUpdate(): ManualUpdateState {
         if (!abortRequested) notifyProgress(progressLabel(event));
         if (event.phase === 'complete') {
           try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.(); } catch (_) {}
+          notifyTableDataUpdated_ACU({ reason: 'manual_update_batch_complete', persisted: true });
           refreshTick.value++;
         }
       };
@@ -550,6 +560,9 @@ export function useManualUpdate(): ManualUpdateState {
           executionSnapshot: { sheetKeys: snapshotRuntimeKeys },
         },
       );
+      if (result.success) {
+        notifyTableDataUpdated_ACU({ reason: 'manual_update_complete', persisted: true });
+      }
       finishToast(
         result.success ? (result.checkpointWarning || result.postCommitWarnings?.length ? 'warning' : 'success') : (abortRequested || result.error?.includes('终止') ? 'warning' : 'error'),
         result.success
@@ -589,6 +602,7 @@ export function useManualUpdate(): ManualUpdateState {
       }
       const result = await refreshMergedDataAndNotify_ACU();
       refresh();
+      notifyTableDataUpdated_ACU({ reason: 'catch_up_sync_retry', persisted: true });
       if (result.degraded) {
         showCatchUpSyncPending();
         return;
@@ -683,7 +697,12 @@ export function useManualUpdate(): ManualUpdateState {
         refreshMergedDataAndNotify_ACU,
         {
           abortController: catchUpAbortController,
-          onProgress: event => notifyProgress(progressLabel(event), requestCatchUpAbort),
+          onProgress: event => {
+            notifyProgress(progressLabel(event), requestCatchUpAbort);
+            if (event.phase === 'complete') {
+              notifyTableDataUpdated_ACU({ reason: 'manual_catch_up_batch_complete', persisted: true });
+            }
+          },
           // 把确认前快照传给 service 层：orchestrator 内部会再次校验 runtime 一致性，
           // 使 TOCTOU 防护延伸到 UI 复检之后的异步窗口。
           executionSnapshot: { sheetKeys: snapshotRuntimeKeys },
@@ -691,6 +710,9 @@ export function useManualUpdate(): ManualUpdateState {
       );
       if (result.dataCommitted === true) {
         try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.(); } catch (_) {}
+      }
+      if (result.dataCommitted === true || (result.success && (result.committedBucketCount ?? 0) > 0)) {
+        notifyTableDataUpdated_ACU({ reason: 'manual_catch_up_complete', persisted: true });
       }
       if (result.outcome === 'sync_pending') {
         showCatchUpSyncPending();

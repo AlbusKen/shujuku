@@ -3,6 +3,7 @@ import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } fro
 import { TableFillTargetStaleError_ACU } from '../../data/gateways/chat-message-snapshot';
 import type { SqlMutationResult } from '../../shared/table-storage-provider';
 import { logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { ensureLegacyStorageMigratedBeforeWrite_ACU, persistTablesToChatMessage_ACU } from './table-service';
 import { ensureStorageProviderReady_ACU, reloadStorageProvider } from './table-storage-strategy';
@@ -428,7 +429,13 @@ export async function runTableUpdateCommit_ACU<T>(
             markRuntimeOnlyPendingAfterSkipChatSave_ACU(options, revisionWriteSet, applied.tableData);
           }
 
-          if (!options.chatView) _set_currentJsonTableData_ACU(cloneTableData_ACU(applied.tableData));
+          if (!options.chatView) {
+            _set_currentJsonTableData_ACU(cloneTableData_ACU(applied.tableData));
+            notifyTableDataUpdated_ACU({
+              reason: options.reason,
+              persisted: !options.skipChatSave && saved,
+            });
+          }
           return {
             success: true,
             value: applied.value,

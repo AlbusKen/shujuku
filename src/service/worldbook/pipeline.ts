@@ -11,6 +11,7 @@ import { getChatSheetGuideDataForIsolationKey_ACU, getSortedSheetKeys_ACU, mater
 import { getImportBatchPrefix_ACU, getImportStablePrefix_ACU } from '../../shared/constants';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { isEntryBlocked_ACU } from '../../shared/utils';
+import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { classifyLorebookReadError_ACU, summarizeStrictLorebookReadError_ACU as sharedSummarizeStrictLorebookReadError_ACU } from '../../shared/lorebook-read-error';
 import { WorldbookReadError_ACU } from '../../shared/host-compat/fresh-worldbook-reader';
 import { resolveLorebookReadTargets_ACU } from './read-scope';
@@ -826,6 +827,9 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         worldbookRefreshFailed = true;
         logError_ACU('[数据恢复] 表格数据已加载到内存，但世界书刷新失败；保留可读和可导出数据。', error);
     }
+
+    // 通知订阅表格数据的 V2 页面自动重读最新运行时与楼层进度状态（订阅方异常已隔离）
+    notifyTableDataUpdated_ACU({ reason: 'refresh_merged_data', persisted: true });
 
     // 返回结果，UI 通知由 presentation 层调用方负责
     return {

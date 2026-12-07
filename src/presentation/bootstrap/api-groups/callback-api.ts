@@ -5,6 +5,7 @@
 
 import { currentJsonTableData_ACU } from '../../../service/runtime/state-manager';
 import { logDebug_ACU, logError_ACU } from '../../../shared/utils';
+import { notifyTableDataUpdated_ACU } from '../../../shared/table-data-update-signal';
 
 export interface ApiGroupContext {
     /** 表格更新回调列表 */
@@ -97,7 +98,9 @@ export function createCallbackApi(ctx: ApiGroupContext): Record<string, Function
         },
         // 内部使用：通知更新；meta.persisted=false 表示本次更新未写入聊天持久化（默认按已落盘处理）
         _notifyTableUpdate: function(meta?: Partial<TableUpdateNotifyMeta_ACU>) {
-            notifyTableUpdateCallbacksSafely_ACU(ctx, { persisted: meta?.persisted !== false });
+            const persisted = meta?.persisted !== false;
+            notifyTableUpdateCallbacksSafely_ACU(ctx, { persisted });
+            notifyTableDataUpdated_ACU({ reason: 'api_notify_table_update', persisted });
         },
         // 注册"填表开始"回调
         registerTableFillStartCallback: function(callback: Function) {
