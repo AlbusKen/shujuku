@@ -5,9 +5,26 @@
  * 向量表格的召回参数独立保存在 vector 下，运行时不读取交火的召回参数。
  */
 import { globalMeta_ACU, saveGlobalMeta_ACU } from '../../data/repositories/profile-repo';
+import {
+  HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
+  HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
+  HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
+  HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+  HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+  type HybridAlgoPreferencesConfig_ACU,
+} from '../../shared/models/hybrid-algo-mode-model';
 
-export type FillMode_ACU = 'classic' | 'vector' | 'llm' | 'crossfire';
-export const FILL_MODES_ACU: readonly FillMode_ACU[] = ['classic', 'vector', 'llm', 'crossfire'];
+export {
+  HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
+  HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
+  HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
+  HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+  HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+  type HybridAlgoPreferencesConfig_ACU,
+};
+
+export type FillMode_ACU = 'classic' | 'vector' | 'llm' | 'crossfire' | 'hybrid_algo';
+export const FILL_MODES_ACU: readonly FillMode_ACU[] = ['classic', 'vector', 'llm', 'crossfire', 'hybrid_algo'];
 export const FILL_MODE_PREFERENCES_KEY_ACU = 'formFillPreferencesGlobal';
 export const CLASSIC_RECENT_CHRONICLE_ROWS_DEFAULT_ACU = 15;
 export const VECTOR_RESULT_COUNT_DEFAULT_ACU = 30;
@@ -26,7 +43,13 @@ export interface FillModePreferences_ACU {
     /** 候选上限：送入 rerank 的候选分片上限，运行时不小于 resultCount。 */
     candidateLimit: number;
   };
+  /** 混合算法召回（实验）独立参数块；与向量表格、交火参数完全隔离。 */
+  hybridAlgo: HybridAlgoPreferencesConfig_ACU;
 }
+
+export type SaveFillModePreferencesInput_ACU = Omit<FillModePreferences_ACU, 'hybridAlgo'> & {
+  hybridAlgo?: HybridAlgoPreferencesConfig_ACU;
+};
 
 export interface FillModePreferencesRead_ACU {
   preferences: FillModePreferences_ACU;
@@ -48,14 +71,18 @@ function readInt_ACU(value: unknown, fallback: number, min: number, max: number,
   return num;
 }
 
-function readScore_ACU(value: unknown, fallback: number, field: string, diagnostics: string[]): number {
+function readFloatRange_ACU(value: unknown, fallback: number, min: number, max: number, field: string, diagnostics: string[]): number {
   if (value === undefined) return fallback;
   const num = Number(value);
-  if (!Number.isFinite(num) || num < 0 || num > 1) {
+  if (!Number.isFinite(num) || num < min || num > max) {
     diagnostics.push(`${field} 非法（${String(value)}），已回退为 ${fallback}`);
     return fallback;
   }
   return num;
+}
+
+function readScore_ACU(value: unknown, fallback: number, field: string, diagnostics: string[]): number {
+  return readFloatRange_ACU(value, fallback, 0, 1, field, diagnostics);
 }
 
 export function normalizeFillModePreferences_ACU(
@@ -69,6 +96,14 @@ export function normalizeFillModePreferences_ACU(
     if (isFillMode_ACU(source.selectedMode)) selectedMode = source.selectedMode;
     else diagnostics.push(`selectedMode 非法（${String(source.selectedMode)}），已回退为 ${fallbackMode}`);
   }
+  let hybridRaw: Record<string, any> | undefined;
+  if (source.hybridAlgo !== undefined) {
+    if (source.hybridAlgo && typeof source.hybridAlgo === 'object' && !Array.isArray(source.hybridAlgo)) {
+      hybridRaw = source.hybridAlgo as Record<string, any>;
+    } else {
+      diagnostics.push(`hybridAlgo 结构非法（${String(source.hybridAlgo)}），已回退为默认值`);
+    }
+  }
   // 旧 llm 偏好不参与请求；读时忽略，下次成功保存仅写回有效字段。
   return {
     preferences: {
@@ -81,6 +116,13 @@ export function normalizeFillModePreferences_ACU(
         resultCount: readInt_ACU(source.vector?.resultCount, VECTOR_RESULT_COUNT_DEFAULT_ACU, 1, 1000, 'vector.resultCount', diagnostics),
         minScore: readScore_ACU(source.vector?.minScore, VECTOR_MIN_SCORE_DEFAULT_ACU, 'vector.minScore', diagnostics),
         candidateLimit: readInt_ACU(source.vector?.candidateLimit, VECTOR_CANDIDATE_LIMIT_DEFAULT_ACU, 1, 5000, 'vector.candidateLimit', diagnostics),
+      },
+      hybridAlgo: {
+        resultCount: readInt_ACU(hybridRaw?.resultCount, HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU, 1, 200, 'hybridAlgo.resultCount', diagnostics),
+        recentFixedCount: readInt_ACU(hybridRaw?.recentFixedCount, HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU, 0, 50, 'hybridAlgo.recentFixedCount', diagnostics),
+        minRelevance: readFloatRange_ACU(hybridRaw?.minRelevance, HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU, 0, 1, 'hybridAlgo.minRelevance', diagnostics),
+        mmrPenalty: readFloatRange_ACU(hybridRaw?.mmrPenalty, HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU, 0.3, 1.0, 'hybridAlgo.mmrPenalty', diagnostics),
+        recencyHalfLifeRows: readInt_ACU(hybridRaw?.recencyHalfLifeRows, HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU, 1, 500, 'hybridAlgo.recencyHalfLifeRows', diagnostics),
       },
     },
     diagnostics,
@@ -137,9 +179,12 @@ export function resolveSheetSourceDataPlaceholders_ACU<T extends { sourceData?: 
 
 /** 保存全局填表偏好：写入失败时回滚内存值并返回结构化错误。 */
 export function saveFillModePreferences_ACU(
-  next: FillModePreferences_ACU,
+  next: SaveFillModePreferencesInput_ACU,
 ): { ok: true; preferences: FillModePreferences_ACU } | { ok: false; error: string } {
-  const { preferences, diagnostics } = normalizeFillModePreferences_ACU(next);
+  const input = next && typeof next === 'object' && next.hybridAlgo === undefined
+    ? { ...next, hybridAlgo: readFillModePreferences_ACU().preferences.hybridAlgo }
+    : next;
+  const { preferences, diagnostics } = normalizeFillModePreferences_ACU(input);
   if (diagnostics.length) return { ok: false, error: diagnostics.join('；') };
   const hadKey = Object.prototype.hasOwnProperty.call(globalMeta_ACU, FILL_MODE_PREFERENCES_KEY_ACU);
   const previous = globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU];

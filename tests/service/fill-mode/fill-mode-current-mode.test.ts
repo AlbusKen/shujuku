@@ -15,12 +15,28 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 import { setChatScopedConfigContainer_ACU, normalizeChatScopedConfigContainer_ACU, peekChatScopedConfigContainer_ACU } from '../../../src/data/storage/chat-history';
 import { globalMeta_ACU } from '../../../src/data/repositories/profile-repo';
-import { FILL_MODE_PREFERENCES_KEY_ACU, type FillMode_ACU } from '../../../src/service/fill-mode/fill-mode-preferences';
+import {
+  FILL_MODE_PREFERENCES_KEY_ACU,
+  HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
+  HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
+  HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
+  HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+  HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+  normalizeFillModePreferences_ACU,
+  readFillModePreferences_ACU,
+  saveFillModePreferences_ACU,
+  type FillMode_ACU,
+} from '../../../src/service/fill-mode/fill-mode-preferences';
+import {
+  HYBRID_ALGO_MODE_SCOPED_FIELD_ACU,
+} from '../../../src/shared/models/hybrid-algo-mode-model';
 import { stageChatFillModeRecord_ACU, resolveCurrentChatFillMode_ACU, resolveUnrecordedChatFillMode_ACU } from '../../../src/service/fill-mode/fill-mode-chat-record';
 import { getFillModeBehavior_ACU, resolveFillPlan_ACU } from '../../../src/service/fill-mode/fill-mode-resolver';
 import {
   evaluatePlotPermissionForCurrentChat_ACU,
+  getHybridAlgoRecallPlanForCurrentChat_ACU,
   getVectorPipelinePlanForCurrentChat_ACU,
+  isHybridAlgoRecallEnabledForCurrentChat_ACU,
   isPlotAllowedForCurrentChat_ACU,
   isVectorPipelineEnabledForCurrentChat_ACU,
 } from '../../../src/service/fill-mode/fill-mode-gate';
@@ -83,29 +99,115 @@ afterEach(() => {
   else globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU] = savedPreferences;
 });
 
-describe('填表模式行为映射', () => {
-  it('四种模式对应剧情推进与向量管线', () => {
-    expect(getFillModeBehavior_ACU('classic')).toEqual({ plotAllowed: false, vectorPipeline: null });
-    expect(getFillModeBehavior_ACU('vector')).toEqual({ plotAllowed: false, vectorPipeline: 'vector' });
-    expect(getFillModeBehavior_ACU('llm')).toEqual({ plotAllowed: true, vectorPipeline: null });
-    expect(getFillModeBehavior_ACU('crossfire')).toEqual({ plotAllowed: true, vectorPipeline: 'crossfire' });
+describe('填表模式行为映射与偏好校验', () => {
+  it('五种模式对应剧情推进、向量管线与本地混合算法门控', () => {
+    expect(getFillModeBehavior_ACU('classic')).toEqual({ plotAllowed: false, vectorPipeline: null, localAlgoRecall: false });
+    expect(getFillModeBehavior_ACU('vector')).toEqual({ plotAllowed: false, vectorPipeline: 'vector', localAlgoRecall: false });
+    expect(getFillModeBehavior_ACU('llm')).toEqual({ plotAllowed: true, vectorPipeline: null, localAlgoRecall: false });
+    expect(getFillModeBehavior_ACU('crossfire')).toEqual({ plotAllowed: true, vectorPipeline: 'crossfire', localAlgoRecall: false });
+    expect(getFillModeBehavior_ACU('hybrid_algo')).toEqual({ plotAllowed: false, vectorPipeline: null, localAlgoRecall: true });
   });
 
-  it('运行计划只由模式决定', () => {
-    const preferences = { schemaVersion: 1 as const, selectedMode: 'classic' as const, classic: { recentChronicleRows: 15 }, vector: { resultCount: 30, minScore: 0.35, candidateLimit: 20 } };
+  it('运行计划只由模式决定，hybrid_algo 输出独立召回参数且禁用向量管线', () => {
+    const preferences = {
+      schemaVersion: 1 as const,
+      selectedMode: 'classic' as const,
+      classic: { recentChronicleRows: 15 },
+      vector: { resultCount: 30, minScore: 0.35, candidateLimit: 20 },
+      hybridAlgo: {
+        resultCount: 16,
+        recentFixedCount: 4,
+        minRelevance: 0.22,
+        mmrPenalty: 0.8,
+        recencyHalfLifeRows: 30,
+      },
+    };
     expect(resolveFillPlan_ACU(preferences, 'vector')).toMatchObject({
       mode: 'vector',
       unmaskChronicleEntriesForContinuation: true,
+      hybridAlgoRecall: null,
       vectorPipeline: { kind: 'vector', rerankRequired: true, overrides: { topK: 30, minScore: 0.35, candidateLimit: 30 } },
     });
-    expect(resolveFillPlan_ACU(preferences, 'crossfire')).toMatchObject({ vectorPipeline: { kind: 'crossfire', overrides: null }, unmaskChronicleEntriesForContinuation: false });
-    expect(resolveFillPlan_ACU(preferences, 'classic').vectorPipeline).toBeNull();
-    expect(resolveFillPlan_ACU(preferences, 'llm').vectorPipeline).toBeNull();
+    expect(resolveFillPlan_ACU(preferences, 'crossfire')).toMatchObject({
+      vectorPipeline: { kind: 'crossfire', overrides: null },
+      hybridAlgoRecall: null,
+      unmaskChronicleEntriesForContinuation: false,
+    });
+    expect(resolveFillPlan_ACU(preferences, 'classic')).toMatchObject({
+      vectorPipeline: null,
+      hybridAlgoRecall: null,
+      unmaskChronicleEntriesForContinuation: false,
+    });
+    expect(resolveFillPlan_ACU(preferences, 'llm')).toMatchObject({
+      vectorPipeline: null,
+      hybridAlgoRecall: null,
+      unmaskChronicleEntriesForContinuation: false,
+    });
+    expect(resolveFillPlan_ACU(preferences, 'hybrid_algo')).toEqual({
+      mode: 'hybrid_algo',
+      vectorPipeline: null,
+      hybridAlgoRecall: {
+        resultCount: 16,
+        recentFixedCount: 4,
+        minRelevance: 0.22,
+        mmrPenalty: 0.8,
+        recencyHalfLifeRows: 30,
+      },
+      unmaskChronicleEntriesForContinuation: true,
+    });
   });
 
-  it('无记录推导：飞行开关 > 旧表格数据 > 偏好', () => {
+  it('旧配置缺失 hybridAlgo 字段时不报诊断直接填默认值，非法值回退并记诊断', () => {
+    const legacy = normalizeFillModePreferences_ACU({
+      schemaVersion: 1,
+      selectedMode: 'vector',
+      classic: { recentChronicleRows: 15 },
+      vector: { resultCount: 30, minScore: 0.35, candidateLimit: 200 },
+    });
+    expect(legacy.diagnostics).toEqual([]);
+    expect(legacy.preferences.hybridAlgo).toEqual({
+      resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+      recentFixedCount: HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+      minRelevance: HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
+      mmrPenalty: HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
+      recencyHalfLifeRows: HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
+    });
+
+    const invalid = normalizeFillModePreferences_ACU({
+      schemaVersion: 1,
+      selectedMode: 'hybrid_algo',
+      hybridAlgo: {
+        resultCount: 0,
+        recentFixedCount: 99,
+        minRelevance: 1.5,
+        mmrPenalty: 0.1,
+        recencyHalfLifeRows: 1.5,
+      },
+    });
+    expect(invalid.preferences.selectedMode).toBe('hybrid_algo');
+    expect(invalid.diagnostics).toHaveLength(5);
+    expect(invalid.preferences.hybridAlgo).toEqual({
+      resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+      recentFixedCount: HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+      minRelevance: HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
+      mmrPenalty: HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
+      recencyHalfLifeRows: HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
+    });
+
+    // 非法值保存时 fail-closed 拒绝
+    const failedSave = saveFillModePreferences_ACU({
+      ...legacy.preferences,
+      hybridAlgo: { ...legacy.preferences.hybridAlgo, mmrPenalty: 0.2 },
+    });
+    expect(failedSave.ok).toBe(false);
+    expect(readFillModePreferences_ACU().preferences.hybridAlgo.mmrPenalty).toBe(HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU);
+  });
+
+  it('无记录推导：飞行开关 > 混合算法开关 > 旧表格数据 > 偏好', () => {
     expect(resolveUnrecordedChatFillMode_ACU({ flightModeActive: true, hasLegacyData: true, hasSummaryVectorData: true, preferredMode: 'vector' }))
       .toEqual({ mode: 'classic', source: 'legacy', basis: 'flight' });
+    expect(resolveUnrecordedChatFillMode_ACU({ flightModeActive: false, hybridAlgoModeActive: true, hasLegacyData: true, hasSummaryVectorData: true, preferredMode: 'classic' }))
+      .toEqual({ mode: 'hybrid_algo', source: 'legacy', basis: 'hybrid_algo' });
     expect(resolveUnrecordedChatFillMode_ACU({ flightModeActive: false, hasLegacyData: true, hasSummaryVectorData: true, preferredMode: 'classic' }))
       .toEqual({ mode: 'crossfire', source: 'legacy', basis: 'legacy_table' });
     expect(resolveUnrecordedChatFillMode_ACU({ flightModeActive: false, hasLegacyData: true, hasSummaryVectorData: false, preferredMode: 'classic' }))
@@ -116,7 +218,7 @@ describe('填表模式行为映射', () => {
 });
 
 describe('当前对话模式（真实 scoped container 播种）', () => {
-  it.each(['classic', 'vector', 'llm', 'crossfire'] as const)('记录 %s 为唯一权威', (mode) => {
+  it.each(['classic', 'vector', 'llm', 'crossfire', 'hybrid_algo'] as const)('记录 %s 为唯一权威', (mode) => {
     seedPreferredMode(mode === 'classic' ? 'llm' : 'classic');
     seedRecord(mode);
     expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ mode, source: 'chat', recordStatus: 'recorded' });
@@ -124,6 +226,18 @@ describe('当前对话模式（真实 scoped container 播种）', () => {
     expect(isPlotAllowedForCurrentChat_ACU()).toBe(behavior.plotAllowed);
     expect(isVectorPipelineEnabledForCurrentChat_ACU()).toBe(behavior.vectorPipeline !== null);
     expect(getVectorPipelinePlanForCurrentChat_ACU()?.kind ?? null).toBe(behavior.vectorPipeline);
+    expect(isHybridAlgoRecallEnabledForCurrentChat_ACU()).toBe(behavior.localAlgoRecall);
+    if (mode === 'hybrid_algo') {
+      expect(getHybridAlgoRecallPlanForCurrentChat_ACU()).toEqual({
+        resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+        recentFixedCount: HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+        minRelevance: HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
+        mmrPenalty: HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
+        recencyHalfLifeRows: HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
+      });
+    } else {
+      expect(getHybridAlgoRecallPlanForCurrentChat_ACU()).toBeNull();
+    }
   });
 
   it('记录 classic 且飞行开关未启用：仍是 classic，不推进剧情', () => {
@@ -173,10 +287,25 @@ describe('当前对话模式（真实 scoped container 播种）', () => {
     expect(getVectorPipelinePlanForCurrentChat_ACU()).toMatchObject({ kind: 'crossfire', overrides: null });
   });
 
-  it.each(['classic', 'vector', 'llm', 'crossfire'] as const)('无记录新对话按偏好 %s', (mode) => {
+  it('无记录且混合算法开关已开（含纪要数据）：推导为 hybrid_algo，不误判为旧模式', () => {
+    seedPreferredMode('llm');
+    seedContainer(container => {
+      container[HYBRID_ALGO_MODE_SCOPED_FIELD_ACU] = {
+        [h.isolationKey]: { enabled: true, enabledAt: 1, chronicleSheetKey: 'sheet_chronicle', recallColumnAdded: true },
+      };
+    });
+    h.tableData = legacyChronicleTable();
+    expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ mode: 'hybrid_algo', source: 'legacy', recordStatus: 'absent' });
+    expect(isHybridAlgoRecallEnabledForCurrentChat_ACU()).toBe(true);
+    expect(isVectorPipelineEnabledForCurrentChat_ACU()).toBe(false);
+    expect(isPlotAllowedForCurrentChat_ACU()).toBe(false);
+  });
+
+  it.each(['classic', 'vector', 'llm', 'crossfire', 'hybrid_algo'] as const)('无记录新对话按偏好 %s', (mode) => {
     seedPreferredMode(mode);
     expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ mode, source: 'preferred', recordStatus: 'absent' });
     expect(isPlotAllowedForCurrentChat_ACU()).toBe(getFillModeBehavior_ACU(mode).plotAllowed);
+    expect(isHybridAlgoRecallEnabledForCurrentChat_ACU()).toBe(getFillModeBehavior_ACU(mode).localAlgoRecall);
   });
 
   it('偏好未保存时新对话默认 classic，剧情不推进', () => {

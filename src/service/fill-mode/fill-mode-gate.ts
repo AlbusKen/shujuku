@@ -15,6 +15,7 @@ import {
   getFillModeBehavior_ACU,
   resolveFillPlan_ACU,
   type FillModeBehavior_ACU,
+  type HybridAlgoRecallPlan_ACU,
   type ResolvedFillPlan_ACU,
   type VectorPipelinePlan_ACU,
 } from './fill-mode-resolver';
@@ -83,8 +84,30 @@ export function resolveFillPlanForCurrentChat_ACU(): ResolvedFillPlan_ACU {
 
 /**
  * 向量管线的请求级计划：向量表格返回带覆写的计划，交火返回沿用 vectorMemoryConfig 的计划，
- * 经典与 LLM 返回 null。
+ * 经典、LLM 与混合算法召回返回 null。
  */
 export function getVectorPipelinePlanForCurrentChat_ACU(): VectorPipelinePlan_ACU | null {
   return resolveFillPlanForCurrentChat_ACU().vectorPipeline;
+}
+
+/** 当前对话是否启用混合算法召回模式（fail-closed，推导失败时返回 false 并记录诊断）。 */
+export function isHybridAlgoRecallEnabledForCurrentChat_ACU(): boolean {
+  try {
+    return getCurrentChatFillModeBehavior_ACU().localAlgoRecall === true;
+  } catch (error) {
+    logWarn_ACU('[填表模式] 混合算法召回门控推导失败，未启用混合算法召回:', error);
+    return false;
+  }
+}
+
+/**
+ * 混合算法召回模式的请求级参数计划：仅 hybrid_algo 返回有效计划，其余模式或推导失败返回 null。
+ */
+export function getHybridAlgoRecallPlanForCurrentChat_ACU(): HybridAlgoRecallPlan_ACU | null {
+  try {
+    return resolveFillPlanForCurrentChat_ACU().hybridAlgoRecall;
+  } catch (error) {
+    logWarn_ACU('[填表模式] 混合算法召回计划推导失败，已回退为空计划:', error);
+    return null;
+  }
 }

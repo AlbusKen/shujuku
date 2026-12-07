@@ -1,7 +1,7 @@
 /**
  * fill-mode-copy — 填表模式页文案。
  *
- * 四种模式的完整名称、简介与优缺点集中在此，供下拉菜单与说明面板共用。
+ * 五种模式的完整名称、简介与优缺点集中在此，供下拉菜单与说明面板共用。
  */
 import type { FillMode_ACU } from '../../service/fill-mode/fill-mode-preferences';
 
@@ -37,6 +37,12 @@ export const FILL_MODE_INTROS: Record<FillMode_ACU, FillModeIntro> = {
     pros: '结合向量模式与 AI 召回两者的优点。',
     cons: '既要配置向量参数，写正文前也会额外调用一次 AI。',
   },
+  hybrid_algo: {
+    label: '混合算法召回（实验）',
+    summary: '在纪要表新增「召回标签」列构建动态可置信池，以本地 5 路纯算法融合重排自动挑出相关纪要（支持普通与零层单楼模式）。',
+    pros: '毫秒级（<5ms）本地确定性召回，无需 Embedding/Rerank 或额外 AI 请求，零额外 API 费用与耗时，支持普通与零层单楼模式。',
+    cons: '需在空白纪要表的新对话中启用以自动新增「召回标签」列；极端纯抽象隐喻推理略弱于大模型。',
+  },
 };
 
 export const fillModeCopy = {
@@ -52,7 +58,7 @@ export const fillModeCopy = {
         return `当前聊天使用「${currentLabel}」，纪要已超出经典模式上限，无法切回。想用回经典模式请新开聊天，记得先把它设为默认。`;
       }
       if (reason === 'record_invalid') {
-        return '当前对话的填表模式记录无法识别，为避免纪要表超出经典模式的纪要窗口，已拒绝切回经典表格模式。';
+        return '当前对话的填表模式记录无法识别，为避免模板与纪要状态错乱，已拒绝切换填表模式。';
       }
       if (reason === 'no_active_chat') {
         return '当前没有打开的对话，无法切换对话的填表模式。点击五角星可以设置新对话的偏好模式。';
@@ -62,6 +68,18 @@ export const fillModeCopy = {
       }
       if (reason === 'classic_disable_failed') {
         return `无法退出经典表格模式，当前对话仍使用经典表格模式。${error ? `原因：${error}` : ''}`;
+      }
+      if (reason === 'hybrid_algo_chronicle_not_empty') {
+        return `当前对话的纪要表已有数据，无法切入「混合算法召回（实验）」。请先将其设为五角星默认模式，再新开空白对话使用。${error ? `详情：${error}` : ''}`;
+      }
+      if (reason === 'hybrid_algo_zero_layer_locked') {
+        return `当前对话已激活零层单楼模式，禁止切换入或切出「混合算法召回（实验）」。请在开启零层前选好模式，或设为新对话默认偏好后新开对话再启零层。${error ? `详情：${error}` : ''}`;
+      }
+      if (reason === 'hybrid_algo_enable_failed') {
+        return `无法启用混合算法召回（实验），当前对话仍使用「${currentLabel}」。${error ? `原因：${error}` : ''}`;
+      }
+      if (reason === 'hybrid_algo_disable_failed') {
+        return `无法退出混合算法召回（实验），当前对话仍使用混合算法召回（实验）。${error ? `原因：${error}` : ''}`;
       }
       return `填表模式保存失败，当前对话仍使用「${currentLabel}」。${error ? `原因：${error}` : ''}`;
     },
@@ -73,10 +91,17 @@ export const fillModeCopy = {
       return `即将切换为「${targetLabel}」。切换后会删掉大总结表并恢复旧纪要显示，且之后不能再切回经典模式。`;
     },
   },
+  leaveHybridAlgo: {
+    title: '退出混合算法召回（实验）',
+    confirmLabel: '确认隐藏列并切换',
+    message(targetLabel: string): string {
+      return `即将切换为「${targetLabel}」。当前纪要表已有数据，切出后系统将自动隐藏「召回标签」列（所有历史纪要与标签数据均完整保留），但之后无法再切回「混合算法召回（实验）」。`;
+    },
+  },
   templateChanged: {
     title: '表格模板已修改',
     confirmLabel: '恢复模板并切换',
-    message: '启用经典模式后模板被改过，继续切换会恢复成切换前的模板，覆盖这些修改。',
+    message: '启用当前模式后模板被改过，继续切换会恢复成切换前的模板，覆盖这些修改。',
   },
   classicReadiness: {
     label: '经典表格状态',
@@ -90,6 +115,20 @@ export const fillModeCopy = {
     },
     failed(error: string): string {
       return `经典表格启用失败，已按经典模式跳过剧情推进和向量召回。原因：${error}`;
+    },
+  },
+  hybridAlgoReadiness: {
+    label: '混合算法召回状态',
+    retryLabel: '重新启用',
+    pendingTitle: '未就绪',
+    failedTitle: '启用失败',
+    pending(reason: string): string {
+      if (reason === 'table_not_loaded') return '表格数据还没加载完成，加载后重新打开聊天或点“重新启用”。';
+      if (reason === 'chat_changed') return '启用过程中切换了聊天，请点“重新启用”。';
+      return '混合算法召回（实验）尚未完成纪要表加列，已跳过剧情推进与向量召回。';
+    },
+    failed(error: string): string {
+      return `混合算法召回（实验）启用失败，已跳过剧情推进与向量召回。原因：${error}`;
     },
   },
   panels: {

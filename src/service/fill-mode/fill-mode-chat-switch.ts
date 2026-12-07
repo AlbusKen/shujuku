@@ -22,9 +22,21 @@ import {
   type FlightModeTransitionResult_ACU,
 } from '../flight-mode/flight-mode-transition';
 import { type FillMode_ACU } from './fill-mode-preferences';
-import { isChronicleBelowClassicThreshold_ACU } from '../flight-mode/flight-mode-state';
+import { canEnableFlightMode_ACU, isChronicleBelowClassicThreshold_ACU } from '../flight-mode/flight-mode-state';
+import {
+  canEnableHybridAlgoMode_ACU,
+  countChronicleRowsForHybridAlgo_ACU,
+  hasPendingHybridAlgoModeEnable_ACU,
+  isZeroLayerActiveForHybridAlgoGuard_ACU,
+} from '../hybrid-algo-recall/hybrid-algo-mode-state';
+import {
+  disableHybridAlgoMode_ACU,
+  enableHybridAlgoMode_ACU,
+  type HybridAlgoModeTransitionResult_ACU,
+} from '../hybrid-algo-recall/hybrid-algo-mode-transition';
 import {
   isClassicModeActiveForCurrentChat_ACU,
+  isHybridAlgoModeActiveForCurrentChat_ACU,
   resolveCurrentChatFillMode_ACU,
   resolveUnrecordedChatFillModeForCurrentChat_ACU,
 } from './fill-mode-chat-record';
@@ -32,11 +44,11 @@ import { stageChatFillModeRecord_ACU } from './fill-mode-chat-record-fields';
 import { hasExistingTableDataForCurrentChat_ACU, inspectSummaryVectorDataForCurrentChat_ACU } from './fill-mode-chat-evidence';
 
 export interface SetChatFillModeOptions_ACU {
-  /** 用户已在显式弹窗中确认达到纪要阈值后的不可逆切换。 */
+  /** 用户已在显式弹窗中确认达到纪要阈值（经典模式）或已有纪要数据（混合算法模式）后的不可逆切换。 */
   confirmIrreversibleChange?: boolean;
-  /** 用户已确认：切出经典时按启用前归档恢复模板，覆盖启用后对模板的修改。 */
+  /** 用户已确认：切出经典/混合算法模式时按启用前归档恢复模板，覆盖启用后对模板的修改。 */
   confirmTemplateScopeChange?: boolean;
-  /** 外部（如角色卡）已用不含大总结的新模板替换当前会话模板时，切出经典模式保留当前模板不回滚旧归档。 */
+  /** 外部（如角色卡）已用不含大总结/召回标签的新模板替换当前会话模板时，切出保留当前模板不回滚旧归档。 */
   preserveReplacedTemplate?: boolean;
 }
 
@@ -45,7 +57,10 @@ export type SetChatFillModeResult_ACU =
   | {
     ok: false;
     reason: 'no_active_chat' | 'classic_locked' | 'record_invalid' | 'save_failed'
-      | 'classic_enable_failed' | 'classic_disable_failed' | 'template_scope_changed'
+      | 'classic_enable_failed' | 'classic_disable_failed'
+      | 'hybrid_algo_chronicle_not_empty' | 'hybrid_algo_zero_layer_locked'
+      | 'hybrid_algo_enable_failed' | 'hybrid_algo_disable_failed'
+      | 'template_scope_changed'
       | 'irreversible_confirmation_required';
     currentMode: FillMode_ACU;
     error?: string;
@@ -68,6 +83,50 @@ export function describeClassicTransitionFailure_ACU(result: FlightModeTransitio
   if (result.reason === 'chronicle_not_found') return '当前表格模板没有纪要表。';
   if (result.reason === 'template_unavailable') return '当前对话的表格模板不可用。';
   return result.error || (result.blockers?.length ? result.blockers.join('；') : '') || result.reason || '未知原因';
+}
+
+export function describeHybridAlgoTransitionFailure_ACU(result: HybridAlgoModeTransitionResult_ACU): string {
+  if (result.reason === 'zero_layer_active_locked') {
+    return '当前对话已激活零层单楼模式，禁止切换入或切出混合算法召回模式。';
+  }
+  if (result.reason === 'table_not_loaded') return '当前对话的表格数据尚未加载完成。';
+  if (result.reason === 'chronicle_not_found') return '当前表格模板没有纪要表。';
+  if (result.reason === 'chronicle_not_empty') {
+    return `当前纪要表已有 ${result.chronicleRowCount ?? '?'} 条数据，无法切入混合算法召回模式。`;
+  }
+  if (result.reason === 'template_unavailable') return '当前对话的表格模板不可用。';
+  return result.error || (result.blockers?.length ? result.blockers.join('；') : '') || result.reason || '未知原因';
+}
+
+function mapHybridAlgoEnableFailure_ACU(
+  result: HybridAlgoModeTransitionResult_ACU,
+  currentMode: FillMode_ACU,
+): Extract<SetChatFillModeResult_ACU, { ok: false }> {
+  const error = describeHybridAlgoTransitionFailure_ACU(result);
+  if (result.reason === 'zero_layer_active_locked') {
+    return { ok: false, reason: 'hybrid_algo_zero_layer_locked', currentMode, error };
+  }
+  if (result.reason === 'chronicle_not_empty') {
+    return { ok: false, reason: 'hybrid_algo_chronicle_not_empty', currentMode, error };
+  }
+  return { ok: false, reason: 'hybrid_algo_enable_failed', currentMode, error };
+}
+
+function mapHybridAlgoDisableFailure_ACU(
+  result: HybridAlgoModeTransitionResult_ACU,
+  currentMode: FillMode_ACU,
+): Extract<SetChatFillModeResult_ACU, { ok: false }> {
+  if (result.reason === 'irreversible_confirmation_required') {
+    return { ok: false, reason: 'irreversible_confirmation_required', currentMode };
+  }
+  if (result.reason === 'template_scope_changed') {
+    return { ok: false, reason: 'template_scope_changed', currentMode };
+  }
+  const error = describeHybridAlgoTransitionFailure_ACU(result);
+  if (result.reason === 'zero_layer_active_locked') {
+    return { ok: false, reason: 'hybrid_algo_zero_layer_locked', currentMode, error };
+  }
+  return { ok: false, reason: 'hybrid_algo_disable_failed', currentMode, error };
 }
 
 async function writeCurrentChatFillMode_ACU(mode: FillMode_ACU): Promise<WriteResult_ACU> {
@@ -98,37 +157,146 @@ export async function setCurrentChatFillMode_ACU(
   const current = resolveCurrentChatFillMode_ACU();
   const currentMode = current.mode;
   if (current.recordStatus === 'no_chat') return { ok: false, reason: 'no_active_chat', currentMode };
-  if (mode === currentMode && current.recordStatus === 'recorded'
-    && (mode !== 'classic' || isClassicModeActiveForCurrentChat_ACU())) return { ok: true, mode, changed: false };
+
+  const classicActive = isClassicModeActiveForCurrentChat_ACU();
+  const hybridAlgoActive = isHybridAlgoModeActiveForCurrentChat_ACU();
+
+  if (
+    mode === currentMode
+    && current.recordStatus === 'recorded'
+    && (mode !== 'classic' || classicActive)
+    && (mode !== 'hybrid_algo' || hybridAlgoActive)
+  ) {
+    return { ok: true, mode, changed: false };
+  }
+
+  // 1. 切入 classic 预检
   if (mode === 'classic' && hasExistingTableDataForCurrentChat_ACU()) {
     if (current.recordStatus === 'invalid') return { ok: false, reason: 'record_invalid', currentMode };
     if (currentMode !== 'classic' && !isChronicleBelowClassicThreshold_ACU()) {
       return { ok: false, reason: 'classic_locked', currentMode };
     }
   }
-  // 先切换飞行模式：失败则整次切换拒绝，记录保持不变。
-  const classicActive = isClassicModeActiveForCurrentChat_ACU();
-  if (mode === 'classic' && !classicActive) {
-    const enabled = await enableFlightMode_ACU();
-    if (!enabled.ok) {
-      return { ok: false, reason: 'classic_enable_failed', currentMode, error: describeClassicTransitionFailure_ACU(enabled) };
+
+  // 2. 切入 hybrid_algo 预检（须在停用 classic 之前执行，防止停完 classic 却无法启用 hybrid_algo）
+  if (mode === 'hybrid_algo' && !hybridAlgoActive) {
+    if (current.recordStatus === 'invalid' && hasExistingTableDataForCurrentChat_ACU()) {
+      return { ok: false, reason: 'record_invalid', currentMode };
     }
-    return { ok: true, mode, changed: mode !== currentMode };
-  } else if (mode !== 'classic' && classicActive) {
+    if (isZeroLayerActiveForHybridAlgoGuard_ACU()) {
+      return mapHybridAlgoEnableFailure_ACU({ ok: false, reason: 'zero_layer_active_locked' }, currentMode);
+    }
+    if (!hasPendingHybridAlgoModeEnable_ACU()) {
+      const check = canEnableHybridAlgoMode_ACU(currentJsonTableData_ACU);
+      if (!check.canEnable) {
+        return mapHybridAlgoEnableFailure_ACU(
+          { ok: false, reason: check.reason, chronicleRowCount: check.chronicleRowCount },
+          currentMode,
+        );
+      }
+    }
+  }
+
+  // 3. 切出 hybrid_algo 预检
+  if (mode !== 'hybrid_algo' && hybridAlgoActive) {
+    if (isZeroLayerActiveForHybridAlgoGuard_ACU()) {
+      return mapHybridAlgoDisableFailure_ACU({ ok: false, reason: 'zero_layer_active_locked' }, currentMode);
+    }
+    const rowCount = countChronicleRowsForHybridAlgo_ACU(currentJsonTableData_ACU);
+    if (rowCount === null) {
+      return mapHybridAlgoDisableFailure_ACU({ ok: false, reason: 'table_not_loaded' }, currentMode);
+    }
+    if (rowCount > 0 && !options.confirmIrreversibleChange) {
+      return { ok: false, reason: 'irreversible_confirmation_required', currentMode };
+    }
+    if (mode === 'classic' && !classicActive) {
+      const classicCheck = canEnableFlightMode_ACU(currentJsonTableData_ACU);
+      if (!classicCheck.canEnable) {
+        return {
+          ok: false,
+          reason: 'classic_enable_failed',
+          currentMode,
+          error: describeClassicTransitionFailure_ACU({
+            ok: false,
+            reason: classicCheck.reason,
+            visibleChronicleRowCount: classicCheck.visibleChronicleRowCount,
+          }),
+        };
+      }
+    }
+  }
+
+  // 4. 执行 classic 退出（涵盖 classic -> vector/llm/crossfire/hybrid_algo）
+  if (mode !== 'classic' && classicActive) {
     if (!isChronicleBelowClassicThreshold_ACU() && !options.confirmIrreversibleChange) {
       return { ok: false, reason: 'irreversible_confirmation_required', currentMode };
     }
     const disabled = await disableFlightMode_ACU({
       confirmTemplateScopeChange: options.confirmTemplateScopeChange === true,
       preserveReplacedTemplate: options.preserveReplacedTemplate === true,
-      fillMode: mode,
+      fillMode: mode === 'hybrid_algo' ? 'llm' : mode,
     });
     if (!disabled.ok) {
       if (disabled.reason === 'template_scope_changed') return { ok: false, reason: 'template_scope_changed', currentMode };
       return { ok: false, reason: 'classic_disable_failed', currentMode, error: describeClassicTransitionFailure_ACU(disabled) };
     }
+    if (mode !== 'hybrid_algo') {
+      return { ok: true, mode, changed: mode !== currentMode };
+    }
+    // classic -> hybrid_algo：经典已停用，继续执行 hybrid_algo 加列启用
+    const enabled = await enableHybridAlgoMode_ACU();
+    if (!enabled.ok) {
+      return mapHybridAlgoEnableFailure_ACU(enabled, resolveCurrentChatFillMode_ACU().mode);
+    }
+    return { ok: true, mode: 'hybrid_algo', changed: mode !== currentMode };
+  }
+
+  // 5. 执行 hybrid_algo 退出（涵盖 hybrid_algo -> vector/llm/crossfire/classic）
+  if (mode !== 'hybrid_algo' && hybridAlgoActive) {
+    const disabled = await disableHybridAlgoMode_ACU({
+      confirmIrreversibleChange: options.confirmIrreversibleChange === true,
+      confirmTemplateScopeChange: options.confirmTemplateScopeChange === true,
+      preserveReplacedTemplate: options.preserveReplacedTemplate === true,
+      fillMode: mode === 'classic' ? 'llm' : mode,
+    });
+    if (!disabled.ok) {
+      return mapHybridAlgoDisableFailure_ACU(disabled, currentMode);
+    }
+    if (mode !== 'classic') {
+      return { ok: true, mode, changed: mode !== currentMode };
+    }
+    // hybrid_algo -> classic：混合算法已停用，继续启用经典模式
+    const enabled = await enableFlightMode_ACU();
+    if (!enabled.ok) {
+      return {
+        ok: false,
+        reason: 'classic_enable_failed',
+        currentMode: resolveCurrentChatFillMode_ACU().mode,
+        error: describeClassicTransitionFailure_ACU(enabled),
+      };
+    }
+    return { ok: true, mode: 'classic', changed: mode !== currentMode };
+  }
+
+  // 6. 切入 classic（来源为 vector / llm / crossfire 或未激活的 classic）
+  if (mode === 'classic' && !classicActive) {
+    const enabled = await enableFlightMode_ACU();
+    if (!enabled.ok) {
+      return { ok: false, reason: 'classic_enable_failed', currentMode, error: describeClassicTransitionFailure_ACU(enabled) };
+    }
     return { ok: true, mode, changed: mode !== currentMode };
   }
+
+  // 7. 切入 hybrid_algo（来源为 vector / llm / crossfire 或未激活的 hybrid_algo）
+  if (mode === 'hybrid_algo' && !hybridAlgoActive) {
+    const enabled = await enableHybridAlgoMode_ACU();
+    if (!enabled.ok) {
+      return mapHybridAlgoEnableFailure_ACU(enabled, currentMode);
+    }
+    return { ok: true, mode, changed: mode !== currentMode };
+  }
+
+  // 8. 纯记录切换（vector / llm / crossfire 之间互切）
   const written = await writeCurrentChatFillMode_ACU(mode);
   if ('reason' in written) {
     return { ok: false, reason: written.reason, currentMode, ...(written.error ? { error: written.error } : {}) };
@@ -138,8 +306,9 @@ export async function setCurrentChatFillMode_ACU(
 
 /**
  * 注入剧情推进预设时的填表模式联动：
- * 仅当当前对话处于 classic（经典）或 vector（向量）时切换为 llm（LLM 召回）；
+ * 当当前对话处于 classic（经典）、vector（向量）或 hybrid_algo（混合算法召回）时切换为 llm（LLM 召回）；
  * 当前已是 crossfire（交火）或 llm 时保持不变，绝不降级交火模式。
+ * 处于 hybrid_algo 且已有纪要数据时走同一确认守卫链路，绝不静默绕过确认。
  */
 export async function promoteCurrentChatFillModeForPlotPreset_ACU(
   options: SetChatFillModeOptions_ACU = {},

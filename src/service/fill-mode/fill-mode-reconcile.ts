@@ -1,7 +1,7 @@
 /**
- * 打开对话时的填表模式协调：补记模式 → 经典模式补完飞行开关 → 登记经典就绪状态。
+ * 打开对话时的填表模式协调：补记模式 → 经典模式补完飞行开关 / 混合算法模式补完加列 → 登记就绪状态。
  * 就绪状态按 chatKey + isolationKey 存于内存，不持久化，下次打开对话重新评估。
- * 经典启用失败不改写模式记录：记录仍为 classic，剧情与向量门禁照常按模式跳过。
+ * 启用失败不改写模式记录：记录仍保持原模式，剧情与向量门禁照常按模式跳过。
  */
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
@@ -12,9 +12,19 @@ import {
   hasPendingFlightModeEnable_ACU,
   type FlightModeTransitionResult_ACU,
 } from '../flight-mode/flight-mode-transition';
-import { isClassicModeActiveForCurrentChat_ACU, resolveCurrentChatFillMode_ACU } from './fill-mode-chat-record';
+import {
+  enableHybridAlgoMode_ACU,
+  hasPendingHybridAlgoModeEnable_ACU,
+  type HybridAlgoModeTransitionResult_ACU,
+} from '../hybrid-algo-recall/hybrid-algo-mode-transition';
+import {
+  isClassicModeActiveForCurrentChat_ACU,
+  isHybridAlgoModeActiveForCurrentChat_ACU,
+  resolveCurrentChatFillMode_ACU,
+} from './fill-mode-chat-record';
 import {
   describeClassicTransitionFailure_ACU,
+  describeHybridAlgoTransitionFailure_ACU,
   ensureCurrentChatFillModeRecorded_ACU,
   type EnsureChatFillModeResult_ACU,
 } from './fill-mode-chat-switch';
@@ -30,6 +40,17 @@ export type ClassicReadiness_ACU =
   | { status: 'pending'; reason: 'table_not_loaded' | 'not_reconciled' | 'chat_changed' }
   | { status: 'failed'; reason: ClassicReadinessFailure_ACU; error: string };
 
+export type HybridAlgoReadinessFailure_ACU =
+  | NonNullable<HybridAlgoModeTransitionResult_ACU['reason']>
+  | 'record_invalid'
+  | 'enable_exception';
+
+export type HybridAlgoReadiness_ACU =
+  | { status: 'not_hybrid_algo' }
+  | { status: 'ready' }
+  | { status: 'pending'; reason: 'table_not_loaded' | 'not_reconciled' | 'chat_changed' }
+  | { status: 'failed'; reason: HybridAlgoReadinessFailure_ACU; error: string };
+
 export interface ReconcileFillModeOptions_ACU {
   /** 表格数据已可靠加载（刷新未降级）。未加载时不补记也不补完。 */
   tableLoaded: boolean;
@@ -38,9 +59,11 @@ export interface ReconcileFillModeOptions_ACU {
 export interface ReconcileFillModeResult_ACU {
   record: EnsureChatFillModeResult_ACU | null;
   readiness: ClassicReadiness_ACU;
+  hybridAlgoReadiness?: HybridAlgoReadiness_ACU;
 }
 
 const readinessByScope_ACU = new Map<string, ClassicReadiness_ACU>();
+const hybridAlgoReadinessByScope_ACU = new Map<string, HybridAlgoReadiness_ACU>();
 const inFlightByScope_ACU = new Map<string, Promise<ReconcileFillModeResult_ACU>>();
 
 function currentScopeKey_ACU(): string {
@@ -51,9 +74,19 @@ function isClassicReady_ACU(): boolean {
   return isClassicModeActiveForCurrentChat_ACU() && !hasPendingFlightModeEnable_ACU();
 }
 
+function isHybridAlgoReady_ACU(): boolean {
+  return isHybridAlgoModeActiveForCurrentChat_ACU() && !hasPendingHybridAlgoModeEnable_ACU();
+}
+
 function setReadiness_ACU(scopeKey: string, readiness: ClassicReadiness_ACU): void {
   const previous = readinessByScope_ACU.get(scopeKey);
   readinessByScope_ACU.set(scopeKey, readiness);
+  if (JSON.stringify(previous) !== JSON.stringify(readiness)) notifyChatConfigurationChanged_ACU('fill-mode');
+}
+
+function setHybridAlgoReadiness_ACU(scopeKey: string, readiness: HybridAlgoReadiness_ACU): void {
+  const previous = hybridAlgoReadinessByScope_ACU.get(scopeKey);
+  hybridAlgoReadinessByScope_ACU.set(scopeKey, readiness);
   if (JSON.stringify(previous) !== JSON.stringify(readiness)) notifyChatConfigurationChanged_ACU('fill-mode');
 }
 
@@ -67,14 +100,35 @@ export function getClassicReadinessForCurrentChat_ACU(): ClassicReadiness_ACU {
   return stored;
 }
 
+/** 当前对话的混合算法召回模式就绪状态；非混合算法模式返回 not_hybrid_algo。 */
+export function getHybridAlgoReadinessForCurrentChat_ACU(): HybridAlgoReadiness_ACU {
+  const current = resolveCurrentChatFillMode_ACU();
+  if (current.recordStatus === 'no_chat' || current.mode !== 'hybrid_algo') return { status: 'not_hybrid_algo' };
+  if (isHybridAlgoReady_ACU()) return { status: 'ready' };
+  const stored = hybridAlgoReadinessByScope_ACU.get(currentScopeKey_ACU());
+  if (!stored || stored.status === 'ready' || stored.status === 'not_hybrid_algo') return { status: 'pending', reason: 'not_reconciled' };
+  return stored;
+}
+
 async function runReconcile_ACU(scopeKey: string, options: ReconcileFillModeOptions_ACU): Promise<ReconcileFillModeResult_ACU> {
-  if (resolveCurrentChatFillMode_ACU().recordStatus === 'no_chat') return { record: null, readiness: { status: 'not_classic' } };
+  if (resolveCurrentChatFillMode_ACU().recordStatus === 'no_chat') {
+    return { record: null, readiness: { status: 'not_classic' }, hybridAlgoReadiness: { status: 'not_hybrid_algo' } };
+  }
   if (isSettingsDeferredLoadPending_ACU()) {
-    return { record: null, readiness: getClassicReadinessForCurrentChat_ACU() };
+    return {
+      record: null,
+      readiness: getClassicReadinessForCurrentChat_ACU(),
+      hybridAlgoReadiness: getHybridAlgoReadinessForCurrentChat_ACU(),
+    };
   }
   if (!options.tableLoaded) {
     setReadiness_ACU(scopeKey, { status: 'pending', reason: 'table_not_loaded' });
-    return { record: null, readiness: getClassicReadinessForCurrentChat_ACU() };
+    setHybridAlgoReadiness_ACU(scopeKey, { status: 'pending', reason: 'table_not_loaded' });
+    return {
+      record: null,
+      readiness: getClassicReadinessForCurrentChat_ACU(),
+      hybridAlgoReadiness: getHybridAlgoReadinessForCurrentChat_ACU(),
+    };
   }
 
   let record: EnsureChatFillModeResult_ACU | null = null;
@@ -83,21 +137,67 @@ async function runReconcile_ACU(scopeKey: string, options: ReconcileFillModeOpti
   } catch (error) {
     logWarn_ACU('[填表模式] 对话填表模式补记异常:', error);
   }
-  if (currentScopeKey_ACU() !== scopeKey) return { record, readiness: { status: 'pending', reason: 'chat_changed' } };
+  if (currentScopeKey_ACU() !== scopeKey) {
+    return {
+      record,
+      readiness: { status: 'pending', reason: 'chat_changed' },
+      hybridAlgoReadiness: { status: 'pending', reason: 'chat_changed' },
+    };
+  }
 
   const current = resolveCurrentChatFillMode_ACU();
+  if (current.mode === 'hybrid_algo') {
+    readinessByScope_ACU.delete(scopeKey);
+    if (isHybridAlgoReady_ACU()) {
+      setHybridAlgoReadiness_ACU(scopeKey, { status: 'ready' });
+      return { record, readiness: { status: 'not_classic' }, hybridAlgoReadiness: { status: 'ready' } };
+    }
+    if (current.recordStatus === 'invalid') {
+      const hybridAlgoReadiness: HybridAlgoReadiness_ACU = {
+        status: 'failed',
+        reason: 'record_invalid',
+        error: '对话填表模式记录无法识别，未启用混合算法召回模式。',
+      };
+      setHybridAlgoReadiness_ACU(scopeKey, hybridAlgoReadiness);
+      return { record, readiness: { status: 'not_classic' }, hybridAlgoReadiness };
+    }
+
+    let hybridAlgoReadiness: HybridAlgoReadiness_ACU;
+    try {
+      const result = await enableHybridAlgoMode_ACU();
+      if (result.ok) {
+        hybridAlgoReadiness = { status: 'ready' };
+        logDebug_ACU(`[填表模式] 混合算法召回模式已启用：scope=${scopeKey.replace('\u0000', '/')}, reason=${result.reason || 'enabled'}`);
+      } else {
+        hybridAlgoReadiness = {
+          status: 'failed',
+          reason: result.reason || 'commit_failed',
+          error: describeHybridAlgoTransitionFailure_ACU(result),
+        };
+        logWarn_ACU(`[填表模式] 混合算法召回模式启用失败：scope=${scopeKey.replace('\u0000', '/')}, reason=${hybridAlgoReadiness.reason}, error=${hybridAlgoReadiness.error}`);
+      }
+    } catch (error: any) {
+      hybridAlgoReadiness = { status: 'failed', reason: 'enable_exception', error: String(error?.message || error || '未知错误') };
+      logWarn_ACU('[填表模式] 混合算法召回模式启用异常:', error);
+    }
+    setHybridAlgoReadiness_ACU(scopeKey, hybridAlgoReadiness);
+    return { record, readiness: { status: 'not_classic' }, hybridAlgoReadiness };
+  }
+
+  hybridAlgoReadinessByScope_ACU.delete(scopeKey);
+
   if (current.mode !== 'classic') {
     readinessByScope_ACU.delete(scopeKey);
-    return { record, readiness: { status: 'not_classic' } };
+    return { record, readiness: { status: 'not_classic' }, hybridAlgoReadiness: { status: 'not_hybrid_algo' } };
   }
   if (isClassicReady_ACU()) {
     setReadiness_ACU(scopeKey, { status: 'ready' });
-    return { record, readiness: { status: 'ready' } };
+    return { record, readiness: { status: 'ready' }, hybridAlgoReadiness: { status: 'not_hybrid_algo' } };
   }
   if (current.recordStatus === 'invalid') {
     const readiness: ClassicReadiness_ACU = { status: 'failed', reason: 'record_invalid', error: '对话填表模式记录无法识别，未启用经典表格。' };
     setReadiness_ACU(scopeKey, readiness);
-    return { record, readiness };
+    return { record, readiness, hybridAlgoReadiness: { status: 'not_hybrid_algo' } };
   }
 
   let readiness: ClassicReadiness_ACU;
@@ -115,7 +215,7 @@ async function runReconcile_ACU(scopeKey: string, options: ReconcileFillModeOpti
     logWarn_ACU('[填表模式] 经典表格启用异常:', error);
   }
   setReadiness_ACU(scopeKey, readiness);
-  return { record, readiness };
+  return { record, readiness, hybridAlgoReadiness: { status: 'not_hybrid_algo' } };
 }
 
 /** 打开对话的唯一协调入口；同一对话并发调用复用同一次执行。 */
@@ -136,8 +236,16 @@ export async function retryClassicEnableForCurrentChat_ACU(): Promise<ClassicRea
   return (await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded })).readiness;
 }
 
+/** 手动重新启用混合算法召回模式：经同一协调入口补记与补完加列。 */
+export async function retryHybridAlgoEnableForCurrentChat_ACU(): Promise<HybridAlgoReadiness_ACU> {
+  const tableLoaded = !!currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object';
+  const result = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded });
+  return result.hybridAlgoReadiness ?? getHybridAlgoReadinessForCurrentChat_ACU();
+}
+
 /** 仅供测试：清空就绪状态与并发标记。 */
 export function __resetFillModeReconcileForTests_ACU(): void {
   readinessByScope_ACU.clear();
+  hybridAlgoReadinessByScope_ACU.clear();
   inFlightByScope_ACU.clear();
 }
