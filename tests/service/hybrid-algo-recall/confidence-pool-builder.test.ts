@@ -527,4 +527,68 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     });
     expect(singletonRes.candidates.find((c) => c.rowId === 'm7')!.conceptScore).toBeGreaterThan(0.4);
   });
+
+  it('单高频基础概念槽低维余弦平滑与置信上限：不产生 0.95+ 虚高余弦压倒实打实的实体/BM25 命中', () => {
+    const rows: (string | null)[][] = [
+      ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
+    ];
+    // 构造 20 行语料，其中 12 行（dfRatio=60%）均含高频基础概念槽「关系情感」
+    for (let i = 1; i <= 20; i += 1) {
+      if (i === 5) {
+        // 真正相关的目标行：实体「陈岚」+ BM25 词「石桥告别」+ 复现概念，且含其他核心概念
+        rows.push([
+          'g5',
+          '第5天',
+          '石桥',
+          '陈岚在石桥前告别并移交密档',
+          '陈岚在石桥前喊停众人，与主角拥抱告别后交出密档独自离去。',
+          'AM0005',
+          '实体:陈岚[主],石桥 | 概念:关系情感,秘密真相,生死转折 | 重要度:high | 伏笔:密档去向',
+        ]);
+      } else if (i === 18) {
+        // 干扰行：只挂了单个高 DF 基础概念槽「关系情感」+ 多个 df=1 细概念，且无实体命中
+        rows.push([
+          'g18',
+          '第18天',
+          '旧仓库',
+          '沈墨在旧仓库整理器具后相拥脱困',
+          '沈墨独自困守旧仓库多日，同伴现身相救后二人相拥离开。',
+          'AM0018',
+          '实体:沈墨[主],旧仓库 | 概念:关系情感,旧仓库枯坐,器具清点,脱困离场 | 重要度:high | 伏笔:无',
+        ]);
+      } else {
+        const hasBaseEmotion = i <= 12;
+        rows.push([
+          `g${i}`,
+          `第${i}天`,
+          '城区',
+          `城区常规记事第${i}幕`,
+          `第${i}天城区正常运转，成员完成例行交接与巡检。`,
+          `AM${String(i).padStart(4, '0')}`,
+          `实体:配角${i}[主] | 概念:${hasBaseEmotion ? '关系情感,' : ''}探索线索 | 重要度:normal | 伏笔:无`,
+        ]);
+      }
+    }
+
+    const tableData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chronicle: { uid: 'sheet_chronicle', name: '纪要表', content: rows },
+    };
+
+    const res = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '陈岚当初在石桥前告别的事，以及大家之间的私人感情与关系',
+      config: { resultCount: 5, recentFixedCount: 0 },
+    });
+
+    const target = res.candidates.find((c) => c.rowId === 'g5')!;
+    const genericDistractor = res.candidates.find((c) => c.rowId === 'g18')!;
+
+    // 仅命中单个高 DF 基础概念槽「关系情感」的干扰行，conceptScore 必须受温和平滑与上限保护，绝不出现 0.95+ 虚高余弦
+    expect(genericDistractor.conceptScore).toBeGreaterThan(0);
+    expect(genericDistractor.conceptScore).toBeLessThan(0.65);
+    // 实打实命中实体 + BM25 的目标行必须稳稳排在纯高频基础概念干扰行之前
+    expect(target.finalScore).toBeGreaterThan(genericDistractor.finalScore);
+    expect(res.rankedRowIds[0]).toBe('g5');
+  });
 });

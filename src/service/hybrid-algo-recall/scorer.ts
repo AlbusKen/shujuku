@@ -59,6 +59,8 @@ const FOCAL_ENTITY_BOOST_ACU = 1.07;
 const LEGACY_FOCAL_ENTITY_BOOST_ACU = 1.06;
 const SUBTEXT_CUE_MAX_DF_RATIO_ACU = 0.16;
 const SUBTEXT_CUE_DF_GATE_MIN_DOCS_ACU = 10;
+/** 概念余弦低维/低信息量温和贝叶斯 L2 平滑项：防止单个或少量高 DF 基础概念槽自消 IDF 打出 0.95+ 虚高余弦 */
+const CONCEPT_COSINE_PRIOR_SQ_ACU = 0.05;
 
 const DEFAULT_BM25_SATURATION_TAU_ACU = 5.0;
 const DEFAULT_ENTITY_ALPHA_ACU = 0.5;
@@ -873,24 +875,33 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   }
 
   let queryConceptNormSq = 0;
+  let maxQueryConceptWq = 0;
   const queryConceptItems: Array<{
     conceptId: string;
     wq: number;
     qVal: number;
     dScale: number;
     isSingleton: boolean;
+    isBaseSlot: boolean;
+    dfRatio: number;
   }> = [];
+  const corpusDocCount = Math.max(1, corpusIndex.docCount);
   for (const [conceptId, wq] of query.conceptWeights) {
     const con = pool.conceptsById.get(conceptId);
     const dScale = computeEffectiveConceptScale_ACU(con);
     const qVal = wq * dScale;
     const isSingleton = Boolean(con && !con.isBaseSlot && con.df <= 1);
+    const isBaseSlot = Boolean(con?.isBaseSlot);
+    const dfRatio = con ? con.df / corpusDocCount : 0;
+    if (wq > maxQueryConceptWq) maxQueryConceptWq = wq;
     queryConceptNormSq += qVal * qVal;
-    queryConceptItems.push({ conceptId, wq, qVal, dScale, isSingleton });
+    queryConceptItems.push({ conceptId, wq, qVal, dScale, isSingleton, isBaseSlot, dfRatio });
   }
   const queryConceptNorm = Math.sqrt(queryConceptNormSq);
-
-  const corpusDocCount = Math.max(1, corpusIndex.docCount);
+  // 查询侧 L2 平滑项按 maxQueryConceptWq² 等比缩放，避免仅由低权近轮上下文触发概念时对 wq 双重衰减
+  const scaledQueryConceptPriorSq =
+    CONCEPT_COSINE_PRIOR_SQ_ACU * Math.max(0.0025, maxQueryConceptWq * maxQueryConceptWq);
+  const regularizedQueryConceptNorm = Math.sqrt(queryConceptNormSq + scaledQueryConceptPriorSq);
   let graphQueryMass = 0;
   let expectedBgGraph = 0;
   const queryGraphItems: Array<{
@@ -1144,7 +1155,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     }
 
     // -----------------------------------------------------------------------
-    // 信号 3：动态概念槽相似度分 S_concept ∈ [0, 1]（核心概念范数 + 命中一次性细概念动态计入 + 暗指概念不稀释）
+    // 信号 3：动态概念槽相似度分 S_concept ∈ [0, 1]（温和贝叶斯 L2 余弦平滑 + 纯高频基础槽置信上限 + 暗指概念不稀释）
     // -----------------------------------------------------------------------
     let conceptScore = 0;
     const matchedConceptIds: string[] = [];
@@ -1155,6 +1166,8 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     ) {
       let dot = 0;
       let matchedSingletonNormSq = 0;
+      let matchedNonBaseOrRareCount = 0;
+      let minMatchedDfRatio = 1;
       let subtextDot = 0;
       let subtextNormSq = 0;
       let maxMatchedWq = 0;
@@ -1164,6 +1177,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         if (md !== undefined) {
           matchedConceptIds.push(item.conceptId);
           if (item.wq > maxMatchedWq) maxMatchedWq = item.wq;
+          if (item.dfRatio < minMatchedDfRatio) minMatchedDfRatio = item.dfRatio;
+          if (!item.isBaseSlot || item.dfRatio < 0.3) {
+            matchedNonBaseOrRareCount += 1;
+          }
           const dVal = md * item.dScale;
           dot += item.qVal * dVal;
           if (item.isSingleton) {
@@ -1172,6 +1189,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         } else if (doc.subtextConceptSet.has(item.conceptId)) {
           matchedConceptIds.push(item.conceptId);
           if (item.wq > maxMatchedWq) maxMatchedWq = item.wq;
+          if (item.dfRatio < minMatchedDfRatio) minMatchedDfRatio = item.dfRatio;
+          if (!item.isBaseSlot || item.dfRatio < 0.3) {
+            matchedNonBaseOrRareCount += 1;
+          }
           const subVal = 0.15 * item.dScale;
           subtextDot += item.qVal * subVal;
           subtextNormSq += subVal * subVal;
@@ -1179,10 +1200,20 @@ export function scoreAndSelectChronicleRows_ACU(params: {
       }
       if (dot > 0 || subtextDot > 0) {
         const effectiveDocNormSq = doc.coreConceptNormSq + matchedSingletonNormSq;
-        const cosine =
+        let cosine =
           effectiveDocNormSq > 0
-            ? (dot + subtextDot) / (queryConceptNorm * Math.sqrt(effectiveDocNormSq))
-            : (subtextDot / (queryConceptNorm * Math.max(1e-6, Math.sqrt(subtextNormSq)))) * 0.65;
+            ? (dot + subtextDot) /
+              (regularizedQueryConceptNorm * Math.sqrt(effectiveDocNormSq + CONCEPT_COSINE_PRIOR_SQ_ACU))
+            : (subtextDot /
+                (regularizedQueryConceptNorm *
+                  Math.sqrt(Math.max(1e-6, subtextNormSq) + CONCEPT_COSINE_PRIOR_SQ_ACU))) *
+              0.65;
+        // 仅命中高频基础概念槽（无低频/特定动态概念支撑）时，按最稀有命中槽的 DF 比例施加温和置信饱和上限，
+        // 防止单个或纯高频通用基础槽在低维向量中打出 0.85~1.0 的极端余弦压倒实打实的实体/BM25 命中。
+        if (corpusDocCount >= 10 && matchedNonBaseOrRareCount === 0 && minMatchedDfRatio >= 0.3) {
+          const genericSlotCeiling = Math.max(0.45, Math.min(0.62, 0.74 - 0.45 * minMatchedDfRatio));
+          if (cosine > genericSlotCeiling) cosine = genericSlotCeiling;
+        }
         const attenuation = Math.min(1, maxMatchedWq);
         conceptScore = clamp01_ACU(cosine * attenuation);
       }
