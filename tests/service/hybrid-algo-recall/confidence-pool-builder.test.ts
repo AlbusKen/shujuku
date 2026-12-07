@@ -28,14 +28,14 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(parseLogicalDay_ACU('未知时段')).toBeNull();
 
     const wasteland = extractTableCorpus_ACU(buildWastelandDataset_ACU());
-    expect(wasteland.rows.length).toBe(64);
+    expect(wasteland.rows.length).toBe(120);
     expect(wasteland.rows[0].rowOrder).toBe(0);
     expect(wasteland.rows[0].parsedDay).toBe(1);
     expect(wasteland.rows[1].rowOrder).toBe(1);
     expect(wasteland.rows[1].parsedDay).toBe(1);
 
     const fantasy = extractTableCorpus_ACU(buildFantasyMysteryDataset_ACU());
-    expect(fantasy.rows.length).toBe(44);
+    expect(fantasy.rows.length).toBe(100);
     expect(fantasy.rows[0].parsedDay).toBe(Math.floor(Date.UTC(2026, 2, 1) / 86400000));
   });
 

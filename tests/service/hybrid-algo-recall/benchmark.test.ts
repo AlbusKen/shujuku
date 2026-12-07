@@ -17,6 +17,7 @@ import {
   buildScaleTestDataset_ACU,
   buildWastelandDataset_ACU,
 } from '../../fixtures/hybrid-algo-recall/benchmark-datasets';
+import { HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU } from '../../../src/shared/models/hybrid-algo-mode-model';
 
 function buildLegacyBm25Candidates(tableData: Record<string, any>): SummaryHybridCandidate_ACU[] {
   const corpus = extractTableCorpus_ACU(tableData);
@@ -54,7 +55,11 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     clearBm25CorpusCache_ACU();
   });
 
-  it('量化评测：Recall@5 >= 0.85、MRR >= 0.75、闲聊假阳性率 <= 0.10，并显著优于旧稀疏检索', () => {
+  it('量化评测：120/100 长局语料下默认 Top-20 召回、Recall@5 >= 0.85、MRR >= 0.75、闲聊假阳性率 <= 0.10，并显著优于旧稀疏检索', () => {
+    expect(extractTableCorpus_ACU(wastelandData).rows.length).toBe(120);
+    expect(extractTableCorpus_ACU(fantasyData).rows.length).toBe(100);
+    expect(HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU).toBe(20);
+
     const positiveCases = BENCHMARK_QUERY_CASES_ACU.filter((c) => !c.isChitchat);
     const chitchatCases = BENCHMARK_QUERY_CASES_ACU.filter((c) => c.isChitchat);
 
@@ -62,8 +67,10 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     expect(chitchatCases.length).toBeGreaterThanOrEqual(5);
     expect(BENCHMARK_QUERY_CASES_ACU.length).toBeGreaterThanOrEqual(25);
 
-    // 1. 评测新纯算法引擎
+    // 1. 评测新纯算法引擎（采用默认 resultCount=20，同时统计 Recall@5 / Recall@10 / Recall@20 / MRR）
     let hitsAt5 = 0;
+    let hitsAt10 = 0;
+    let hitsAt20 = 0;
     let mrrSum = 0;
     const missedPositiveIds: string[] = [];
 
@@ -76,19 +83,25 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
         recentTurns: tc.recentTurns,
         locationHint: tc.locationHint,
         config: {
-          resultCount: 12,
+          resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
           recentFixedCount: 0,
         },
       });
 
       const ranked = result.rankedRowIds;
       const top5 = ranked.slice(0, 5);
+      const top10 = ranked.slice(0, 10);
+      const top20 = ranked.slice(0, 20);
       const hitAt5 = tc.expectedRowIds.some((id) => top5.includes(id));
+      const hitAt10 = tc.expectedRowIds.some((id) => top10.includes(id));
+      const hitAt20 = tc.expectedRowIds.some((id) => top20.includes(id));
       if (hitAt5) {
         hitsAt5 += 1;
       } else {
         missedPositiveIds.push(`${tc.id}(top5=${top5.join(',')},expected=${tc.expectedRowIds.join(',')})`);
       }
+      if (hitAt10) hitsAt10 += 1;
+      if (hitAt20) hitsAt20 += 1;
 
       const firstRankIdx = ranked.findIndex((id) => tc.expectedRowIds.includes(id));
       if (firstRankIdx >= 0) {
@@ -97,6 +110,8 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     }
 
     const recallAt5 = hitsAt5 / positiveCases.length;
+    const recallAt10 = hitsAt10 / positiveCases.length;
+    const recallAt20 = hitsAt20 / positiveCases.length;
     const mrr = mrrSum / positiveCases.length;
 
     // 2. 评测闲聊假阳性率（开启默认 recentFixedCount=3，检查噪声门控后的 rankedRowIds 必须为空）
@@ -111,7 +126,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
         recentTurns: tc.recentTurns,
         locationHint: tc.locationHint,
         config: {
-          resultCount: 12,
+          resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
           recentFixedCount: 3,
         },
       });
@@ -122,20 +137,32 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     }
     const falsePositiveRate = chitchatFalsePositives / chitchatCases.length;
 
-    // 3. 对比旧 summary-vector-hybrid-retrieval.ts 稀疏 BM25 基线
+    // 3. 对比旧 summary-vector-hybrid-retrieval.ts 稀疏 BM25 基线（同口径 Top-20 候选）
     const legacyWastelandCandidates = buildLegacyBm25Candidates(wastelandData);
     const legacyFantasyCandidates = buildLegacyBm25Candidates(fantasyData);
 
     let legacyHitsAt5 = 0;
+    let legacyHitsAt10 = 0;
+    let legacyHitsAt20 = 0;
     let legacyMrrSum = 0;
     for (const tc of positiveCases) {
       const candidates =
         tc.dataset === 'wasteland' ? legacyWastelandCandidates : legacyFantasyCandidates;
-      const legacyResults = sparseSearchBm25_ACU(tc.currentInput, candidates, 12, tc.dataset);
+      const legacyResults = sparseSearchBm25_ACU(
+        tc.currentInput,
+        candidates,
+        HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+        tc.dataset,
+      );
       const legacyRanked = legacyResults.map((c) => c.row.rowId);
-      const top5 = legacyRanked.slice(0, 5);
-      if (tc.expectedRowIds.some((id) => top5.includes(id))) {
+      if (tc.expectedRowIds.some((id) => legacyRanked.slice(0, 5).includes(id))) {
         legacyHitsAt5 += 1;
+      }
+      if (tc.expectedRowIds.some((id) => legacyRanked.slice(0, 10).includes(id))) {
+        legacyHitsAt10 += 1;
+      }
+      if (tc.expectedRowIds.some((id) => legacyRanked.slice(0, 20).includes(id))) {
+        legacyHitsAt20 += 1;
       }
       const firstIdx = legacyRanked.findIndex((id) => tc.expectedRowIds.includes(id));
       if (firstIdx >= 0) {
@@ -143,13 +170,20 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
       }
     }
     const legacyRecallAt5 = legacyHitsAt5 / positiveCases.length;
+    const legacyRecallAt10 = legacyHitsAt10 / positiveCases.length;
+    const legacyRecallAt20 = legacyHitsAt20 / positiveCases.length;
     const legacyMrr = legacyMrrSum / positiveCases.length;
 
     let legacyChitchatFp = 0;
     for (const tc of chitchatCases) {
       const candidates =
         tc.dataset === 'wasteland' ? legacyWastelandCandidates : legacyFantasyCandidates;
-      const legacyResults = sparseSearchBm25_ACU(tc.currentInput, candidates, 12, tc.dataset);
+      const legacyResults = sparseSearchBm25_ACU(
+        tc.currentInput,
+        candidates,
+        HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+        tc.dataset,
+      );
       if (legacyResults.length > 0) legacyChitchatFp += 1;
     }
     const legacyFpRate = legacyChitchatFp / chitchatCases.length;
@@ -157,10 +191,10 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     // 输出实测量化评测报告（供验收记录）
     console.log(
       [
-        '[HybridAlgo Benchmark Report]',
-        `New Engine  -> Recall@5=${recallAt5.toFixed(4)} (${hitsAt5}/${positiveCases.length}), MRR=${mrr.toFixed(4)}, ChitchatFP=${falsePositiveRate.toFixed(4)} (${chitchatFalsePositives}/${chitchatCases.length})`,
-        `Legacy BM25 -> Recall@5=${legacyRecallAt5.toFixed(4)} (${legacyHitsAt5}/${positiveCases.length}), MRR=${legacyMrr.toFixed(4)}, ChitchatFP=${legacyFpRate.toFixed(4)} (${legacyChitchatFp}/${chitchatCases.length})`,
-        missedPositiveIds.length > 0 ? `Missed: ${missedPositiveIds.join('; ')}` : 'Missed: none',
+        '[HybridAlgo Benchmark Report (120/100 Long-Campaign Corpus)]',
+        `New Engine  -> Recall@5=${recallAt5.toFixed(4)} (${hitsAt5}/${positiveCases.length}), Recall@10=${recallAt10.toFixed(4)} (${hitsAt10}/${positiveCases.length}), Recall@20=${recallAt20.toFixed(4)} (${hitsAt20}/${positiveCases.length}), MRR=${mrr.toFixed(4)}, ChitchatFP=${falsePositiveRate.toFixed(4)} (${chitchatFalsePositives}/${chitchatCases.length})`,
+        `Legacy BM25 -> Recall@5=${legacyRecallAt5.toFixed(4)} (${legacyHitsAt5}/${positiveCases.length}), Recall@10=${legacyRecallAt10.toFixed(4)} (${legacyHitsAt10}/${positiveCases.length}), Recall@20=${legacyRecallAt20.toFixed(4)} (${legacyHitsAt20}/${positiveCases.length}), MRR=${legacyMrr.toFixed(4)}, ChitchatFP=${legacyFpRate.toFixed(4)} (${legacyChitchatFp}/${chitchatCases.length})`,
+        missedPositiveIds.length > 0 ? `Missed@5: ${missedPositiveIds.join('; ')}` : 'Missed@5: none',
         fpDetails.length > 0 ? `FP: ${fpDetails.join('; ')}` : 'FP: none',
       ].join('\n'),
     );
@@ -212,26 +246,25 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     expect(top5RoutineWithMmr).toBeLessThan(top5RoutineWithoutMmr);
   });
 
-  it('有效行数 <= resultCount 时返回 belowThreshold=true 并全量保留；超出时保留近期固定窗口', () => {
+  it('有效行数 <= resultCount（默认 20）时返回 belowThreshold=true 并全量保留；超出时保留近期固定窗口', () => {
     const smallData = buildFantasyMysteryDataset_ACU();
-    smallData.sheet_f_chronicle.content = smallData.sheet_f_chronicle.content.slice(0, 9); // 8 rows
+    smallData.sheet_f_chronicle.content = smallData.sheet_f_chronicle.content.slice(0, 17); // 16 rows <= default 20
     const below = runHybridAlgoRecall_ACU({
       tableData: smallData,
       currentInput: '随便问问',
-      config: { resultCount: 12, recentFixedCount: 3 },
     });
     expect(below.belowThreshold).toBe(true);
-    expect(below.selectedRowIds.length).toBe(8);
+    expect(below.selectedRowIds.length).toBe(16);
     expect(below.candidates.every((c) => c.selectionReason === 'below_threshold_all')).toBe(true);
 
     const normal = runHybridAlgoRecall_ACU({
       tableData: wastelandData,
       currentInput: '老林的药箱怎么丢的？',
-      config: { resultCount: 10, recentFixedCount: 3 },
+      config: { resultCount: 20, recentFixedCount: 3 },
     });
     expect(normal.belowThreshold).toBe(false);
-    expect(normal.recentFixedRowIds).toEqual(['W62', 'W63', 'W64']);
-    expect(normal.selectedRowIds.length).toBeLessThanOrEqual(10);
+    expect(normal.recentFixedRowIds).toEqual(['W118', 'W119', 'W120']);
+    expect(normal.selectedRowIds.length).toBeLessThanOrEqual(20);
     expect(normal.selectedRowIds).toContain('W12');
   });
 

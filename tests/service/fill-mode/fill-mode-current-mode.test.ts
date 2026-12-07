@@ -158,6 +158,7 @@ describe('填表模式行为映射与偏好校验', () => {
   });
 
   it('旧配置缺失 hybridAlgo 字段时不报诊断直接填默认值，非法值回退并记诊断', () => {
+    expect(HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU).toBe(20);
     const legacy = normalizeFillModePreferences_ACU({
       schemaVersion: 1,
       selectedMode: 'vector',

@@ -14,7 +14,12 @@ import {
   DEFAULT_PLOT_PROMPT_GROUP_ACU,
   DEFAULT_TIME_RECALL_PLOT_PRESET_ACU,
 } from '../src/shared/defaults-json.js';
-import { isHybridAlgoRecallTagColumn_ACU } from '../src/shared/models/hybrid-algo-mode-model';
+import {
+  HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+  isHybridAlgoRecallTagColumn_ACU,
+} from '../src/shared/models/hybrid-algo-mode-model';
+
+export const DEFAULT_BENCHMARK_TOP_K_ACU = HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU;
 import {
   buildFantasyMysteryDataset_ACU,
   buildWastelandDataset_ACU,
@@ -80,12 +85,20 @@ export type LlmRecallInvoker_ACU = (
 
 export type ComparisonEngineName_ACU = 'hybrid_algo' | 'legacy_sparse' | 'llm_recall';
 
+export interface FormatChronicleIndexOptions_ACU {
+  /** 是否附加「时间跨度」列；默认 false，严格对齐 chronicle.js 默认 extraIndexColumns: ['概览', '编码索引'] */
+  includeTimeSpan?: boolean;
+}
+
 export interface EnginePerQueryOutcome_ACU {
   engine: ComparisonEngineName_ACU;
   rankedRowIds: string[];
   rankedCodes: string[];
   topKRowIds: string[];
   topKCodes: string[];
+  hitAt5: boolean | null;
+  hitAt10: boolean | null;
+  hitAt20: boolean | null;
   hitAtK: boolean | null;
   firstHitRank: number | null;
   mrr: number | null;
@@ -123,6 +136,12 @@ export interface EngineGroupMetrics_ACU {
   engine: ComparisonEngineName_ACU;
   queryCount: number;
   positiveCount: number;
+  hitsAt5: number;
+  recallAt5: number | null;
+  hitsAt10: number;
+  recallAt10: number | null;
+  hitsAt20: number;
+  recallAt20: number | null;
   hitsAtK: number;
   recallAtK: number | null;
   mrr: number | null;
@@ -154,10 +173,19 @@ export interface ComparisonGroupSummary_ACU {
 export interface StressCategorySummary_ACU {
   category: string;
   queryCount: number;
+  hybridRecallAt5: number;
+  hybridRecallAt10: number;
+  hybridRecallAt20: number;
   hybridRecallAtK: number;
   hybridMrr: number;
+  legacyRecallAt5: number;
+  legacyRecallAt10: number;
+  legacyRecallAt20: number;
   legacyRecallAtK: number;
   legacyMrr: number;
+  llmRecallAt5?: number;
+  llmRecallAt10?: number;
+  llmRecallAt20?: number;
   llmRecallAtK?: number;
   llmMrr?: number;
 }
@@ -167,6 +195,7 @@ export interface ComparisonBenchmarkOptions_ACU {
   queries: readonly ComparisonQueryCase_ACU[];
   llmInvoker?: LlmRecallInvoker_ACU | null;
   topK?: number;
+  includeTimeSpanInIndex?: boolean;
   promptTemplate?: LlmRecallPromptTemplate_ACU;
   includeBackgroundContext?: boolean;
   llmModelLabel?: string;
@@ -235,54 +264,57 @@ export function extractChronicleCodeMapping_ACU(
   return { validCodes, codeToRowId, rowIdToCode };
 }
 
+function sanitizeMarkdownTableCell_ACU(value: string): string {
+  return value.replace(/\r?\n+/g, ' ').replace(/\|/g, '\\|').trim();
+}
+
+function buildMarkdownTable_ACU(headers: readonly string[], rows: readonly string[][]): string {
+  const lines: string[] = [
+    `| ${headers.join(' | ')} |`,
+    `|${headers.map(() => '---').join('|')}|`,
+  ];
+  for (const row of rows) {
+    const cells = headers.map((_, idx) => sanitizeMarkdownTableCell_ACU(row[idx] ?? ''));
+    lines.push(`| ${cells.join(' | ')} |`);
+  }
+  return lines.join('\n');
+}
+
 /**
- * 严格对齐项目 `llm` 模式 `$5` 纪要索引格式：
- * - 输出 `## 表格: 纪要索引` + `Columns: ...` + `- [idx] ...` 行结构（与 plot-data-format.ts 一致）
- * - 包含编码索引、时间跨度、地点、概要、纪要摘要（及非空重要对话）
- * - 严格隐藏 `召回标签` / `召回锚点` / `recall_tags` 列，确保纯算法与 LLM 对比公平无泄漏
+ * 严格对齐项目真实世界书「纪要索引」条目（`TavernDB-ACU-CustomExport-纪要索引`）：
+ * - 对应 `src/shared/table-defaults/chronicle.js` 的 `extraIndexEntryName: "纪要索引"`、
+ *   `extraIndexColumns: ["概览", "编码索引"]`、`extraIndexInjectionTemplate: "<已发生的事件概览>\n$1\n</已发生的事件概览>"`
+ * - 与 `src/service/worldbook/injection-engine-custom.ts` 的 `buildMarkdownTableFromRows_ACU` + `buildExtraIndexEntryBlock_ACU` 渲染结果一致
+ * - 默认仅提供「概览 + 编码索引」两列（可选 `includeTimeSpan: true` 时附加「时间跨度」列）
+ * - 绝不泄露 300 字纪要正文、重要对话、地点列或 `召回标签` / `召回锚点` / `recall_tags` 列，确保真实 LLM 召回评测口径零作弊
  */
 export function formatChronicleIndexForLlmRecall_ACU(
   tableData: Record<string, any>,
+  options?: FormatChronicleIndexOptions_ACU,
 ): string {
   if (!tableData || typeof tableData !== 'object') {
     return '纪要索引：未获取到表格数据。';
   }
 
+  const includeTimeSpan = options?.includeTimeSpan === true;
+  const headers = includeTimeSpan ? ['时间跨度', '概览', '编码索引'] : ['概览', '编码索引'];
   const corpus = extractTableCorpus_ACU(tableData);
-  if (corpus.rows.length === 0) {
-    return '## 表格: 纪要索引\nColumns: 编码索引, 时间跨度, 地点, 概要, 纪要\n(无数据行)\n';
-  }
 
-  const hasDialogue = corpus.rows.some((row) => row.keyDialogue.trim().length > 0);
-  const columns = ['编码索引', '时间跨度', '地点', '概要', '纪要'];
-  if (hasDialogue) {
-    columns.push('重要对话');
-  }
-
-  const safeColumns = columns.filter((col) => !isHybridAlgoRecallTagColumn_ACU(col));
-
-  const lines: string[] = [
-    '## 表格: 纪要索引',
-    `Columns: ${safeColumns.join(', ')}`,
-  ];
-
-  corpus.rows.forEach((row, idx) => {
+  const tableRows: string[][] = [];
+  for (const row of corpus.rows) {
+    const summary = row.summary.trim();
     const indexCode = (row.indexCode || row.rowId || '').trim();
-    const parts: string[] = [];
-    if (indexCode) parts.push(`编码索引: ${indexCode}`);
-    if (row.timeSpan.trim()) parts.push(`时间跨度: ${row.timeSpan.trim()}`);
-    if (row.location.trim()) parts.push(`地点: ${row.location.trim()}`);
-    if (row.summary.trim()) parts.push(`概要: ${row.summary.trim()}`);
-    if (row.chronicleText.trim()) parts.push(`纪要: ${row.chronicleText.trim()}`);
-    if (hasDialogue && row.keyDialogue.trim()) {
-      parts.push(`重要对话: ${row.keyDialogue.trim()}`);
+    const timeSpan = row.timeSpan.trim();
+    if (!summary && !indexCode) continue;
+    if (includeTimeSpan) {
+      tableRows.push([timeSpan, summary, indexCode]);
+    } else {
+      tableRows.push([summary, indexCode]);
     }
-    if (parts.length > 0) {
-      lines.push(`- [${idx}] ${parts.join(' | ')}`);
-    }
-  });
+  }
 
-  return `${lines.join('\n')}\n`;
+  const markdownTable = buildMarkdownTable_ACU(headers, tableRows);
+  return `<已发生的事件概览>\n${markdownTable}\n</已发生的事件概览>\n`;
 }
 
 /**
@@ -373,8 +405,9 @@ function buildBenchmarkRecallOutputConstraint_ACU(topK: number): string {
     '==========================================',
     'BENCHMARK OUTPUT ALIGNMENT (STRICT)',
     '==========================================',
-    `- Only select codes that actually appear in the chronicle index above (e.g. AM0001 / FM0001). Never invent codes.`,
-    `- Rank the selected codes from MOST relevant to LEAST relevant (at most ${topK} codes).`,
+    '- Base your recall judgment strictly on the provided 纪要索引目录（概览 + 编码索引，位于 <已发生的事件概览> 中）and conversation context.',
+    `- Only select codes that actually appear in the 纪要索引目录 above (e.g. AM0001 / FM0001). Never invent codes.`,
+    `- Rank the selected codes from MOST relevant to LEAST relevant (select at most ${topK} codes).`,
     '- Evaluate substantive relevance via [REAL LINK] / [WEAK LINK] (因果链、人物关系、共同经历、物品线索、矛盾挑战、情感主题、隐喻暗指、多线索关联).',
     '- CRITICAL CHITCHAT GATE: If <user_input> / <用户本轮输入> is pure chitchat, casual greeting, acknowledgement, or weather small talk with NO substantive link to any chronicle entry, DO NOT pad with fallback entries — output exactly:',
     '<recall>',
@@ -432,11 +465,31 @@ function resolveBasePromptSegments_ACU(
   };
 }
 
+function unwrapOverviewTagIfPresent_ACU(text: string): string {
+  const trimmed = text.trim();
+  const openTag = '<已发生的事件概览>';
+  const closeTag = '</已发生的事件概览>';
+  if (trimmed.startsWith(openTag) && trimmed.endsWith(closeTag)) {
+    return trimmed.slice(openTag.length, trimmed.length - closeTag.length).trim();
+  }
+  return trimmed;
+}
+
 function applyPlotPlaceholders_ACU(
   templateText: string,
   replacements: Record<string, string>,
 ): string {
   let out = templateText;
+  // 若模板自身已将 $5 包裹在 <已发生的事件概览>\n$5\n</已发生的事件概览> 中，避免与世界书纪要索引条目产生双层重复标签
+  if (
+    out.includes('<已发生的事件概览>\n$5\n</已发生的事件概览>') &&
+    typeof replacements.$5 === 'string' &&
+    replacements.$5.trim().startsWith('<已发生的事件概览>')
+  ) {
+    out = out
+      .split('<已发生的事件概览>\n$5\n</已发生的事件概览>')
+      .join(`<已发生的事件概览>\n${unwrapOverviewTagIfPresent_ACU(replacements.$5)}\n</已发生的事件概览>`);
+  }
   for (const [token, value] of Object.entries(replacements)) {
     if (!out.includes(token)) continue;
     out = out.split(token).join(value);
@@ -448,8 +501,8 @@ function applyPlotPlaceholders_ACU(
  * 复用项目 `llm` 模式真实记忆召回提示词结构，组装标准 OpenAI Chat Completions 消息数组。
  * - 默认复用 `DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.plotTasks[0].promptGroup`（时间召回任务模板）
  * - 支持传入 `'default_plot'` 复用 `DEFAULT_PLOT_PROMPT_GROUP_ACU`，或自定义模板字符串/消息组
- * - 注入 `$5`（纪要索引）、`$7`（前文对话）、`$8`（本轮输入）、`$1`（背景设定）、`{zhaohui}`（召回上限）
- * - 明确约束按相关度降序输出命中编码，无相关（如纯闲聊）时在 `<recall>` 中输出 `NONE`
+ * - 注入 `$5`（真实世界书纪要索引目录：概览 + 编码索引）、`$7`（前文对话）、`$8`（本轮输入）、`$1`（背景设定）、`{zhaohui}`（召回上限，默认 20）
+ * - 明确约束按相关度降序输出最多 topK（默认 20）条命中编码，无相关（如纯闲聊）时在 `<recall>` 中输出 `NONE`
  */
 export function buildLlmRecallMessages_ACU(
   query: string | LlmRecallQueryInput_ACU,
@@ -458,7 +511,10 @@ export function buildLlmRecallMessages_ACU(
 ): LlmChatMessage_ACU[] {
   const normalizedQuery: LlmRecallQueryInput_ACU =
     typeof query === 'string' ? { currentInput: query } : query;
-  const topK = Math.max(1, Math.floor(Number(normalizedQuery.topK) || 5));
+  const topK = Math.max(
+    1,
+    Math.floor(Number(normalizedQuery.topK) || DEFAULT_BENCHMARK_TOP_K_ACU),
+  );
 
   const userInputWithHint = normalizedQuery.locationHint?.trim()
     ? `${normalizedQuery.currentInput.trim()}\n[当前地点线索: ${normalizedQuery.locationHint.trim()}]`
@@ -787,6 +843,9 @@ function evaluateRankedOutcome_ACU(params: {
       rankedCodes,
       topKRowIds,
       topKCodes,
+      hitAt5: null,
+      hitAt10: null,
+      hitAt20: null,
       hitAtK: null,
       firstHitRank: null,
       mrr: null,
@@ -821,6 +880,9 @@ function evaluateRankedOutcome_ACU(params: {
     }
   }
 
+  const hitAt5 = firstHitRank !== null && firstHitRank <= 5;
+  const hitAt10 = firstHitRank !== null && firstHitRank <= 10;
+  const hitAt20 = firstHitRank !== null && firstHitRank <= 20;
   const hitAtK = firstHitRank !== null && firstHitRank <= topK;
   const mrr = firstHitRank !== null ? 1 / firstHitRank : 0;
 
@@ -830,6 +892,9 @@ function evaluateRankedOutcome_ACU(params: {
     rankedCodes,
     topKRowIds,
     topKCodes,
+    hitAt5,
+    hitAt10,
+    hitAt20,
     hitAtK,
     firstHitRank,
     mrr,
@@ -850,6 +915,9 @@ function aggregateEngineMetrics_ACU(
   const positiveOutcomes = outcomes.filter((o) => o.hitAtK !== null);
   const chitchatOutcomes = outcomes.filter((o) => o.falsePositive !== null);
 
+  const hitsAt5 = positiveOutcomes.filter((o) => o.hitAt5 === true).length;
+  const hitsAt10 = positiveOutcomes.filter((o) => o.hitAt10 === true).length;
+  const hitsAt20 = positiveOutcomes.filter((o) => o.hitAt20 === true).length;
   const hitsAtK = positiveOutcomes.filter((o) => o.hitAtK === true).length;
   const mrrSum = positiveOutcomes.reduce((sum, o) => sum + (o.mrr ?? 0), 0);
   const chitchatFalsePositives = chitchatOutcomes.filter((o) => o.falsePositive === true).length;
@@ -864,6 +932,12 @@ function aggregateEngineMetrics_ACU(
     engine,
     queryCount: outcomes.length,
     positiveCount: positiveOutcomes.length,
+    hitsAt5,
+    recallAt5: positiveOutcomes.length > 0 ? hitsAt5 / positiveOutcomes.length : null,
+    hitsAt10,
+    recallAt10: positiveOutcomes.length > 0 ? hitsAt10 / positiveOutcomes.length : null,
+    hitsAt20,
+    recallAt20: positiveOutcomes.length > 0 ? hitsAt20 / positiveOutcomes.length : null,
     hitsAtK,
     recallAtK: positiveOutcomes.length > 0 ? hitsAtK / positiveOutcomes.length : null,
     mrr: positiveOutcomes.length > 0 ? mrrSum / positiveOutcomes.length : null,
@@ -1024,24 +1098,42 @@ function buildStressCategoryBreakdown_ACU(
   const summaries: StressCategorySummary_ACU[] = [];
   for (const [category, items] of byCategory.entries()) {
     const n = items.length;
+    const hybridHits5 = items.filter((i) => i.engines.hybrid_algo.hitAt5 === true).length;
+    const hybridHits10 = items.filter((i) => i.engines.hybrid_algo.hitAt10 === true).length;
+    const hybridHits20 = items.filter((i) => i.engines.hybrid_algo.hitAt20 === true).length;
     const hybridHits = items.filter((i) => i.engines.hybrid_algo.hitAtK === true).length;
     const hybridMrr = items.reduce((s, i) => s + (i.engines.hybrid_algo.mrr ?? 0), 0) / n;
+    const legacyHits5 = items.filter((i) => i.engines.legacy_sparse.hitAt5 === true).length;
+    const legacyHits10 = items.filter((i) => i.engines.legacy_sparse.hitAt10 === true).length;
+    const legacyHits20 = items.filter((i) => i.engines.legacy_sparse.hitAt20 === true).length;
     const legacyHits = items.filter((i) => i.engines.legacy_sparse.hitAtK === true).length;
     const legacyMrr = items.reduce((s, i) => s + (i.engines.legacy_sparse.mrr ?? 0), 0) / n;
 
     const entry: StressCategorySummary_ACU = {
       category,
       queryCount: n,
+      hybridRecallAt5: hybridHits5 / n,
+      hybridRecallAt10: hybridHits10 / n,
+      hybridRecallAt20: hybridHits20 / n,
       hybridRecallAtK: hybridHits / n,
       hybridMrr,
+      legacyRecallAt5: legacyHits5 / n,
+      legacyRecallAt10: legacyHits10 / n,
+      legacyRecallAt20: legacyHits20 / n,
       legacyRecallAtK: legacyHits / n,
       legacyMrr,
     };
 
     if (llmEnabled) {
+      const llmHits5 = items.filter((i) => i.engines.llm_recall?.hitAt5 === true).length;
+      const llmHits10 = items.filter((i) => i.engines.llm_recall?.hitAt10 === true).length;
+      const llmHits20 = items.filter((i) => i.engines.llm_recall?.hitAt20 === true).length;
       const llmHits = items.filter((i) => i.engines.llm_recall?.hitAtK === true).length;
       const llmMrr =
         items.reduce((s, i) => s + (i.engines.llm_recall?.mrr ?? 0), 0) / n;
+      entry.llmRecallAt5 = llmHits5 / n;
+      entry.llmRecallAt10 = llmHits10 / n;
+      entry.llmRecallAt20 = llmHits20 / n;
       entry.llmRecallAtK = llmHits / n;
       entry.llmMrr = llmMrr;
     }
@@ -1054,7 +1146,8 @@ function buildStressCategoryBreakdown_ACU(
 
 /**
  * 并排运行三路召回引擎（`hybrid_algo`、`legacy_sparse`、`llm_recall`），
- * 产出分组量化指标（常规题 / 高难度加压题 / 全量总计）、难度分类拆解、逐题差异清单与 Markdown 对比报表。
+ * 产出分组量化指标（常规题 / 高难度加压题 / 全量总计，同时含 Recall@5 / Recall@10 / Recall@20 / MRR）、
+ * 难度分类拆解、逐题差异清单与 Markdown 对比报表。
  */
 export async function runComparisonBenchmark_ACU(
   options: ComparisonBenchmarkOptions_ACU,
@@ -1063,14 +1156,15 @@ export async function runComparisonBenchmark_ACU(
     datasets,
     queries,
     llmInvoker = null,
-    topK = 5,
+    topK = DEFAULT_BENCHMARK_TOP_K_ACU,
+    includeTimeSpanInIndex = false,
     promptTemplate = 'time_recall',
     includeBackgroundContext = true,
     llmModelLabel = llmInvoker ? 'custom-llm' : '未启用 (仅本地双路)',
   } = options;
 
-  const effectiveTopK = Math.max(1, Math.floor(Number(topK) || 5));
-  const retrievalLimit = Math.max(12, effectiveTopK);
+  const effectiveTopK = Math.max(1, Math.floor(Number(topK) || DEFAULT_BENCHMARK_TOP_K_ACU));
+  const retrievalLimit = Math.max(20, effectiveTopK);
   const llmEnabled = typeof llmInvoker === 'function';
 
   clearConfidencePoolCache_ACU();
@@ -1093,7 +1187,9 @@ export async function runComparisonBenchmark_ACU(
     datasetMeta.set(datasetKey, {
       tableData,
       mapping: extractChronicleCodeMapping_ACU(tableData),
-      chronicleIndexText: formatChronicleIndexForLlmRecall_ACU(tableData),
+      chronicleIndexText: formatChronicleIndexForLlmRecall_ACU(tableData, {
+        includeTimeSpan: includeTimeSpanInIndex,
+      }),
       backgroundText: includeBackgroundContext
         ? formatBackgroundSheetsForLlmRecall_ACU(tableData)
         : '',
@@ -1359,7 +1455,11 @@ function formatOutcomeSummary_ACU(
       ? `FP [${outcome.topKCodes.slice(0, 3).join(',')}]`
       : 'OK (NONE)';
   }
-  const codes = outcome.topKCodes.length > 0 ? outcome.topKCodes.join(',') : '(空)';
+  const previewCodes =
+    outcome.topKCodes.length > 6
+      ? `${outcome.topKCodes.slice(0, 6).join(',')},...+${outcome.topKCodes.length - 6}`
+      : outcome.topKCodes.join(',');
+  const codes = previewCodes.length > 0 ? previewCodes : '(空)';
   if (outcome.hitAtK) {
     return `HIT@R${outcome.firstHitRank} [${codes}]`;
   }
@@ -1371,11 +1471,17 @@ export function formatComparisonReportMarkdown_ACU(
 ): string {
   const lines: string[] = [];
   const k = report.topK;
+  const hasCustomKColumn = k !== 5 && k !== 10 && k !== 20;
 
   lines.push('# 纯算法 vs 旧稀疏 vs LLM 逻辑召回对比评测报告');
   lines.push('');
-  lines.push(`- **截断 Top-K**: \`Top-${k}\`（Recall@${k} / MRR）`);
-  lines.push(`- **评测规模**: 常规 ${report.groups.standard.queryCount} 题 + 高难加压 ${report.groups.stress.queryCount} 题 = 共 ${report.groups.all.queryCount} 题`);
+  lines.push(`- **主截断 Top-K**: \`Top-${k}\`（同步统计 \`Recall@5\` / \`Recall@10\` / \`Recall@20\` / \`MRR\`）`);
+  lines.push(
+    `- **评测规模**: 常规结构化正例 ${report.groups.standard.positiveCount} 题 + 纯闲聊抗噪 ${report.groups.standard.chitchatCount} 题 + 高难加压 ${report.groups.stress.queryCount} 题 = 共 ${report.groups.all.queryCount} 题`,
+  );
+  lines.push(
+    '- **公平对照口径**: 正例排序均关闭近期保底（`recentFixedCount=0`）并采用统一候选上限；闲聊抗噪启用默认 `recentFixedCount=3` 检验 `rankedRowIds` 为空；LLM 仅获取真实世界书「纪要索引」目录（概览 + 编码索引，不泄露正文/对话/召回标签）',
+  );
   lines.push(`- **LLM 对照状态**: ${report.llmEnabled ? `已启用 (\`${report.llmModelLabel}\`)` : '未配置 API Key（仅运行本地两路对照）'}`);
   lines.push('');
 
@@ -1389,8 +1495,17 @@ export function formatComparisonReportMarkdown_ACU(
     if (group.queryCount === 0) continue;
     lines.push(`## ${group.label}`);
     lines.push('');
-    lines.push(`| 引擎 | Recall@${k} | MRR | 闲聊假阳性率 | 平均延迟 (ms) | Token 消耗 |`);
-    lines.push('| --- | --- | --- | --- | --- | --- |');
+    if (hasCustomKColumn) {
+      lines.push(
+        `| 引擎 | Recall@5 | Recall@10 | Recall@20 | Recall@${k} | MRR | 闲聊假阳性率 | 平均延迟 (ms) | Token 消耗 |`,
+      );
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+    } else {
+      lines.push(
+        '| 引擎 | Recall@5 | Recall@10 | Recall@20 | MRR | 闲聊假阳性率 | 平均延迟 (ms) | Token 消耗 |',
+      );
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+    }
 
     const orderedMetrics: EngineGroupMetrics_ACU[] = [
       group.engines.hybrid_algo,
@@ -1399,7 +1514,10 @@ export function formatComparisonReportMarkdown_ACU(
     ];
 
     for (const m of orderedMetrics) {
-      const recallCell = formatPct_ACU(m.recallAtK, m.hitsAtK, m.positiveCount);
+      const r5Cell = formatPct_ACU(m.recallAt5, m.hitsAt5, m.positiveCount);
+      const r10Cell = formatPct_ACU(m.recallAt10, m.hitsAt10, m.positiveCount);
+      const r20Cell = formatPct_ACU(m.recallAt20, m.hitsAt20, m.positiveCount);
+      const rKCell = formatPct_ACU(m.recallAtK, m.hitsAtK, m.positiveCount);
       const mrrCell = formatScore_ACU(m.mrr);
       const fpCell = formatPct_ACU(
         m.chitchatFalsePositiveRate,
@@ -1408,9 +1526,15 @@ export function formatComparisonReportMarkdown_ACU(
       );
       const latencyCell = `${m.avgLatencyMs.toFixed(2)} ms`;
       const tokensCell = formatTokensCell_ACU(m);
-      lines.push(
-        `| ${formatEngineDisplayName_ACU(m.engine)} | ${recallCell} | ${mrrCell} | ${fpCell} | ${latencyCell} | ${tokensCell} |`,
-      );
+      if (hasCustomKColumn) {
+        lines.push(
+          `| ${formatEngineDisplayName_ACU(m.engine)} | ${r5Cell} | ${r10Cell} | ${r20Cell} | ${rKCell} | ${mrrCell} | ${fpCell} | ${latencyCell} | ${tokensCell} |`,
+        );
+      } else {
+        lines.push(
+          `| ${formatEngineDisplayName_ACU(m.engine)} | ${r5Cell} | ${r10Cell} | ${r20Cell} | ${mrrCell} | ${fpCell} | ${latencyCell} | ${tokensCell} |`,
+        );
+      }
     }
     lines.push('');
   }
@@ -1419,19 +1543,23 @@ export function formatComparisonReportMarkdown_ACU(
     lines.push('## 高难度加压题分维度表现');
     lines.push('');
     if (report.llmEnabled) {
-      lines.push(`| 难度维度 | 题数 | hybrid_algo Recall@${k} / MRR | legacy_sparse Recall@${k} / MRR | llm_recall Recall@${k} / MRR |`);
+      lines.push(
+        '| 难度维度 | 题数 | hybrid_algo (R@5 / R@10 / R@20 / MRR) | legacy_sparse (R@5 / R@10 / R@20 / MRR) | llm_recall (R@5 / R@10 / R@20 / MRR) |',
+      );
       lines.push('| --- | --- | --- | --- | --- |');
       for (const row of report.stressByCategory) {
         lines.push(
-          `| \`${row.category}\` | ${row.queryCount} | ${(row.hybridRecallAtK * 100).toFixed(1)}% / ${row.hybridMrr.toFixed(3)} | ${(row.legacyRecallAtK * 100).toFixed(1)}% / ${row.legacyMrr.toFixed(3)} | ${((row.llmRecallAtK ?? 0) * 100).toFixed(1)}% / ${(row.llmMrr ?? 0).toFixed(3)} |`,
+          `| \`${row.category}\` | ${row.queryCount} | ${(row.hybridRecallAt5 * 100).toFixed(1)}% / ${(row.hybridRecallAt10 * 100).toFixed(1)}% / ${(row.hybridRecallAt20 * 100).toFixed(1)}% / ${row.hybridMrr.toFixed(3)} | ${(row.legacyRecallAt5 * 100).toFixed(1)}% / ${(row.legacyRecallAt10 * 100).toFixed(1)}% / ${(row.legacyRecallAt20 * 100).toFixed(1)}% / ${row.legacyMrr.toFixed(3)} | ${((row.llmRecallAt5 ?? 0) * 100).toFixed(1)}% / ${((row.llmRecallAt10 ?? 0) * 100).toFixed(1)}% / ${((row.llmRecallAt20 ?? 0) * 100).toFixed(1)}% / ${(row.llmMrr ?? 0).toFixed(3)} |`,
         );
       }
     } else {
-      lines.push(`| 难度维度 | 题数 | hybrid_algo Recall@${k} / MRR | legacy_sparse Recall@${k} / MRR |`);
+      lines.push(
+        '| 难度维度 | 题数 | hybrid_algo (R@5 / R@10 / R@20 / MRR) | legacy_sparse (R@5 / R@10 / R@20 / MRR) |',
+      );
       lines.push('| --- | --- | --- | --- |');
       for (const row of report.stressByCategory) {
         lines.push(
-          `| \`${row.category}\` | ${row.queryCount} | ${(row.hybridRecallAtK * 100).toFixed(1)}% / ${row.hybridMrr.toFixed(3)} | ${(row.legacyRecallAtK * 100).toFixed(1)}% / ${row.legacyMrr.toFixed(3)} |`,
+          `| \`${row.category}\` | ${row.queryCount} | ${(row.hybridRecallAt5 * 100).toFixed(1)}% / ${(row.hybridRecallAt10 * 100).toFixed(1)}% / ${(row.hybridRecallAt20 * 100).toFixed(1)}% / ${row.hybridMrr.toFixed(3)} | ${(row.legacyRecallAt5 * 100).toFixed(1)}% / ${(row.legacyRecallAt10 * 100).toFixed(1)}% / ${(row.legacyRecallAt20 * 100).toFixed(1)}% / ${row.legacyMrr.toFixed(3)} |`,
         );
       }
     }
@@ -1510,11 +1638,16 @@ export async function runCliBenchmark_ACU(
     console.log('');
   }
 
+  const sourceEnv = env ?? getRuntimeProcess_ACU()?.env ?? {};
+  const topKRaw = Number(sourceEnv.ACU_LLM_BENCHMARK_TOP_K);
+  const cliTopK =
+    Number.isFinite(topKRaw) && topKRaw >= 1 ? Math.floor(topKRaw) : DEFAULT_BENCHMARK_TOP_K_ACU;
+
   const report = await runComparisonBenchmark_ACU({
     datasets,
     queries,
     llmInvoker,
-    topK: 5,
+    topK: cliTopK,
     llmModelLabel,
   });
 

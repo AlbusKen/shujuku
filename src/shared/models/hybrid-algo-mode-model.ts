@@ -17,7 +17,7 @@ export const HYBRID_ALGO_MODE_SCOPED_FIELD_ACU = 'hybridAlgoModeByIsolationKey';
 export const HYBRID_ALGO_PENDING_ENABLE_FIELD_ACU = 'hybridAlgoPendingEnableByIsolationKey';
 
 /** 默认召回参数常量 */
-export const HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU = 12;
+export const HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU = 20;
 export const HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU = 3;
 export const HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU = 0.18;
 export const HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU = 0.78;
@@ -25,7 +25,7 @@ export const HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU = 25;
 
 /** 全局填表模式偏好中的混合算法召回配置块 */
 export interface HybridAlgoPreferencesConfig_ACU {
-  /** 保留相关纪要条数（默认 12，范围 1~200）；有效纪要行数 <= 此值时全量保留 */
+  /** 保留相关纪要条数（默认 20，范围 1~200）；有效纪要行数 <= 此值时全量保留 */
   resultCount: number;
   /** 近期固定保留条数（默认 3，范围 0~50） */
   recentFixedCount: number;
