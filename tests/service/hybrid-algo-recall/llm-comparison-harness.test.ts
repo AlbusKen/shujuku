@@ -213,9 +213,9 @@ describe('hybrid-algo-recall vs LLM 逻辑召回对比评测套件（120 题 + �
       'time_recall',
     );
 
-    expect(timeRecallMsgs.length).toBeGreaterThanOrEqual(4);
+    expect(timeRecallMsgs.length).toBeGreaterThanOrEqual(3);
     expect(timeRecallMsgs[0].role).toBe('system');
-    expect(timeRecallMsgs[0].content).toContain('天之音');
+    expect(timeRecallMsgs[0].content).toContain('时间维度记忆召回');
 
     const joined = timeRecallMsgs.map((m) => m.content).join('\n');
     // 已完成占位符替换，无残留槽位，且无双层重复 <已发生的事件概览>

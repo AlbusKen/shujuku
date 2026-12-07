@@ -186,9 +186,11 @@ describe('appendRecallTagColumnToChronicleSheet_ACU（纯函数加列）', () =>
     expect(updated.exportConfig.entryType).toBe('keyword');
     expect(updated.exportConfig.splitByRow).toBe(true);
     expect(updated.sourceData.note).toContain(
-      '- 列5: 召回标签 - 固定格式「实体:人物(别名)[主],地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」；可选扩展「| 暗指:潜台词词」（一次性静态填写，[主]标注核心焦点实体）',
+      '- 列5: 召回标签 - 必填 4 段固定格式「实体:人物(别名)[主],地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」；可选扩展「| 暗指:潜台词词」',
     );
+    expect(updated.sourceData.note).toContain('值内禁止出现 |、; 或换行');
     expect(updated.sourceData.note).toContain('暗指:');
+    expect(updated.sourceData.initNode).toContain('列5（召回标签 / recall_tags）');
     expect(updated.sourceData.note).not.toContain('线索线:');
     expect(updated.sourceData.note).not.toContain('前因:');
     expect(updated.sourceData.note).not.toContain('伏笔状态:');
@@ -241,6 +243,26 @@ describe('appendRecallTagColumnToChronicleSheet_ACU（纯函数加列）', () =>
     expect(updated.sourceData.ddl).toContain('UNIQUE(code_index)');
     expect(updated.sourceData.ddl!.indexOf('recall_tags TEXT')).toBeLessThan(updated.sourceData.ddl!.indexOf('UNIQUE(code_index)'));
     expect(updated.sourceData.note).toContain('- 列2: 召回标签 -');
+  });
+
+  it('将召回标签插入【列定义】小节末尾，并同步补齐 initNode 与 6 列 SQL示例且幂等', () => {
+    const sheet = buildChronicleSheet({ withDDL: true });
+    sheet.content = [['row_id', '编码索引', '时间跨度', '概览', '纪要', '重要对话']];
+    sheet.sourceData.note = '轮次日志。\n\n【列定义】（0 基列号）\n- 列0: 编码索引 code_index\n- 列1: 时间跨度 time_span\n- 列2: 概览 summary\n- 列3: 纪要 chronicle_text\n- 列4: 重要对话 key_dialogue\n\n【纪要与对话规范】\n- 客观记录。';
+    sheet.sourceData.initNode = '故事初始化时插入首条记录（AM0001）。';
+    sheet.sourceData.insertNode = "每轮插入一条记录；code_index、time_span、summary、chronicle_text 必填。\nSQL示例: INSERT INTO chronicle (code_index, time_span, summary, chronicle_text, key_dialogue) VALUES ('AM0002', '2026-03-15 09:00 ~ 2026-03-15 09:30', '会面', '正文', NULL);";
+
+    const once = appendRecallTagColumnToChronicleSheet_ACU(sheet);
+    const twice = appendRecallTagColumnToChronicleSheet_ACU(once);
+
+    expect(twice).toEqual(once);
+    const note = once.sourceData.note;
+    expect(note.indexOf('- 列5: 召回标签 -')).toBeGreaterThan(note.indexOf('- 列4: 重要对话'));
+    expect(note.indexOf('- 列5: 召回标签 -')).toBeLessThan(note.indexOf('【纪要与对话规范】'));
+    expect(once.sourceData.initNode).toContain('列5（召回标签 / recall_tags）');
+    expect(once.sourceData.insertNode).toContain('chronicle_text、recall_tags 必填');
+    expect(once.sourceData.insertNode).toContain('INSERT INTO chronicle (code_index, time_span, summary, chronicle_text, key_dialogue, recall_tags) VALUES');
+    expect(once.sourceData.insertNode).toContain("重要度:high | 伏笔:药箱下落');");
   });
 });
 

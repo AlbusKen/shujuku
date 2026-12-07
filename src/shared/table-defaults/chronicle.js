@@ -5,11 +5,11 @@ export const chronicleSheet = {
   uid: "sheet_3NoMc1wI",
   name: "纪要表",
   sourceData: {
-    note: "轮次日志，每轮交互后必须立即插入一条新记录。（列号为 0 基，与表格数据中的列标一致）\n- 列0: 时间跨度 - 本轮事件发生的精确时间范围。\n- 列1: 地点 - 本轮事件发生的地点，从大到小描述。\n- 列2: 纪要 - 以第三方视角客观记录本轮事件，不得加入推测、情绪化语言、负面解读或主观判断。内容必须基于正文明确发生的事实，不得补充未出现的情节，不少于300字，结尾部分禁止进行总结或者升华。\n- 列3: 概要 - 30字以内，一句话概括纪要内容。\n- 列4: 编码索引 - 格式为 AMXXXX，XXXX从0001递增，不得与已有编号重复。\n",
-    initNode: "故事初始化时，插入一条新记录用于记录初始化剧情。",
-    deleteNode: "禁止删除。",
-    updateNode: "禁止操作。",
-    insertNode: "每轮交互结束后插入一条新记录。\n时间跨度格式必须为 YYYY-MM-DD HH:MM ~ YYYY-MM-DD HH:MM。\nSQL示例: INSERT INTO chronicle (time_span, location, chronicle_text, summary, code_index) VALUES ('2024-03-15 14:00 ~ 2024-03-15 15:00', '王城·中央广场', '本轮纪要内容...', '一句话概括', 'AM0002');",
+    note: "轮次剧情日志，每轮交互结束后插入一条新记录（单次批量处理多轮时整合为一条）。\n\n【列定义】（0 基列号）\n- 列0: 时间跨度 time_span（必填，格式 YYYY-MM-DD HH:MM ~ YYYY-MM-DD HH:MM）\n- 列1: 地点 location（必填，由大到小简明描述）\n- 列2: 纪要 chronicle_text（必填，240-480字，第三方中立客观记录正文明确事实，去修辞对话与主观评论，开放收尾，禁止总结升华或过度解读）\n- 列3: 概览 summary（必填，≤30字，一句话概括本轮核心事件）\n- 列4: 编码索引 code_index（必填，唯一，AM0001 起四位递增，不可重号）",
+    initNode: "故事初始化时插入首条记录（AM0001），记录开局事件。",
+    deleteNode: "禁止。",
+    updateNode: "禁止。",
+    insertNode: "每轮交互结束后插入一条新记录；全部 5 列均须填写，编码索引按上一条递增。\nSQL示例: INSERT INTO chronicle (time_span, location, chronicle_text, summary, code_index) VALUES ('2026-03-15 09:00 ~ 2026-03-15 09:30', '老城区·老街茶馆', '本轮客观纪要正文...', '茶馆会面获取线索', 'AM0002');",
     ddl: `CREATE TABLE chronicle ( -- 纪要表
   row_id INTEGER PRIMARY KEY, -- 行号
   time_span TEXT NOT NULL CHECK(time_span GLOB '????-??-?? ??:?? ~ ????-??-?? ??:??'), -- 时间跨度
@@ -47,12 +47,14 @@ export const chronicleSheet = {
     extraIndexEnabled: true,
     extraIndexEntryName: "纪要索引",
     extraIndexColumns: [
-      "概览",
-      "编码索引"
+      "编码索引",
+      "时间跨度",
+      "概览"
     ],
     extraIndexColumnModes: {
-      "概览": "index_only",
-      "编码索引": "both"
+      "编码索引": "both",
+      "时间跨度": "both",
+      "概览": "index_only"
     },
     extraIndexInjectionTemplate: "<已发生的事件概览>\n$1\n</已发生的事件概览>",
     entryPlacement: {

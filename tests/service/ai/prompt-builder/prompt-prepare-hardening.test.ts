@@ -124,6 +124,8 @@ import {
   formatTableForSqliteMode,
   prepareAIInput_ACU,
 } from '../../../../src/service/ai/prompt-builder/prompt-prepare';
+import { DEFAULT_TABLE_TEMPLATE_ACU } from '../../../../src/shared/defaults-json.js';
+import { appendRecallTagColumnToChronicleSheet_ACU } from '../../../../src/service/hybrid-algo-recall/hybrid-algo-mode-transition';
 
 describe('prompt-prepare T15 hardening', () => {
   beforeEach(() => {
@@ -367,6 +369,65 @@ describe('prompt-prepare T15 hardening', () => {
       // 尾部说明中性表述，与 table_sql 工具模式无冲突
       expect(text).toContain('若通过工具提交则写入 sql 参数，否则写入 <tableEdit> 标签内');
       expect(text).not.toContain('请在 <tableEdit> 标签内仅使用');
+    });
+  });
+
+  describe('T17 新版默认 8 表模板渲染验证（Native 与 SQLite 模式）', () => {
+    function buildPopulatedDefaultTemplateData() {
+      const tpl = JSON.parse(JSON.parse(DEFAULT_TABLE_TEMPLATE_ACU));
+      // 给各表补一行示例数据以同时覆盖非空表的 Insert/Update/Delete Trigger 渲染
+      for (const key of Object.keys(tpl).filter((k) => k.startsWith('sheet_'))) {
+        const headers = tpl[key].content[0];
+        tpl[key].content.push(headers.map((_: unknown, idx: number) => (idx === 0 ? '1' : `值${idx}`)));
+      }
+      return tpl;
+    }
+
+    it('原生模式渲染新版默认 8 表模板时干净剥离全部 SQL 示例噪音，无残留 WHERE row_id / INSERT INTO', async () => {
+      mockIsSqliteMode = false;
+      const tableData = buildPopulatedDefaultTemplateData();
+
+      const result = await prepareAIInput_ACU([], 'full', null, { tableData });
+      const text = result!.tableDataText;
+
+      expect(text).toContain('[0:全局数据表]');
+      expect(text).toContain('[6:纪要表]');
+      expect(text).toContain('[7:选项表]');
+      expect(text).not.toContain('SQL示例');
+      expect(text).not.toContain('WHERE row_id');
+      expect(text).not.toContain('INSERT INTO');
+      expect(text).not.toContain('UPDATE ');
+      expect(text).not.toContain('DELETE FROM');
+    });
+
+    it('SQLite 模式渲染新版默认 8 表模板（含 hybrid_algo 6 列纪要表）时所有多行注释均有 -- 前缀且含 recall_tags 6 列示例', async () => {
+      mockIsSqliteMode = true;
+      const tableData = buildPopulatedDefaultTemplateData();
+      const chronicleKey = Object.keys(tableData).find((k) => tableData[k]?.name === '纪要表')!;
+      tableData[chronicleKey] = appendRecallTagColumnToChronicleSheet_ACU(tableData[chronicleKey]);
+
+      const result = await prepareAIInput_ACU([], 'full', null, { tableData });
+      const text = result!.tableDataText;
+
+      expect(text).toContain('CREATE TABLE global_state');
+      expect(text).toContain('CREATE TABLE chronicle');
+      expect(text).toContain('recall_tags TEXT -- 召回标签');
+      expect(text).toContain('INSERT INTO chronicle (code_index, time_span, summary, chronicle_text, key_dialogue, recall_tags) VALUES');
+      // 校验除 CREATE TABLE 定义体、空行外，没有任何漏加 -- 前缀的裸说明行
+      let insideCreateTable = false;
+      for (const line of text.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (/^CREATE\s+TABLE\b/i.test(trimmed)) {
+          insideCreateTable = true;
+          continue;
+        }
+        if (insideCreateTable) {
+          if (/^\)\s*;/.test(trimmed)) insideCreateTable = false;
+          continue;
+        }
+        expect(trimmed.startsWith('--')).toBe(true);
+      }
     });
   });
 });

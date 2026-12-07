@@ -5,11 +5,11 @@ export const protagonistInfoSheet = {
   uid: "sheet_DpKcVGqg",
   name: "主角信息表",
   sourceData: {
-    note: "记录主角的核心身份信息。此表有且仅有一行。（列号为 0 基，与表格数据中的列标一致）\n- 列0: 人物名称 - 主角的名字。\n- 列1: 性别/年龄 - 主角的生理性别和年龄。\n- 列2: 外貌特征 - 对主角外貌的客观文字描写。\n- 列3: 职业/身份 - 主角在社会中的主要角色。\n- 列4: 过往经历 - 记录主角的背景故事和后续的关键经历，随剧情增量更新，不超过300字，超过时需压缩。\n- 列5: 性格特点 - 对主角核心性格的概括。",
-    initNode: "游戏初始化时，插入主角的唯一条目。",
-    deleteNode: "禁止删除。",
-    updateNode: "'过往经历'列会根据剧情发展持续增量更新，当主角各项状态发生改变时更新。\nSQL示例: UPDATE protagonist_info SET past_experience = '更新后的经历内容', occupation = '新职业' WHERE row_id = 1;",
-    insertNode: "禁止操作。",
+    note: "记录主角的核心身份信息。此表有且仅有一行。\n\n【列定义】（0 基列号）\n- 列0: 人物名称 char_name（必填）\n- 列1: 性别/年龄 gender_age\n- 列2: 外貌特征 appearance（客观简明）\n- 列3: 职业/身份 occupation\n- 列4: 过往经历 past_experience（随剧情增量更新，≤300字，超出时压缩）\n- 列5: 性格特点 personality",
+    initNode: "故事初始化时插入主角的唯一条目。",
+    deleteNode: "禁止。",
+    updateNode: "主角身份、外貌、性格或过往经历变化时更新。\nSQL示例: UPDATE protagonist_info SET past_experience = '在旧档案室找到失踪记录', occupation = '调查员' WHERE row_id = 1;",
+    insertNode: "禁止。",
 ddl: `CREATE TABLE protagonist_info ( -- 主角信息表
   row_id INTEGER PRIMARY KEY, -- 行号
   char_name TEXT NOT NULL, -- 人物名称

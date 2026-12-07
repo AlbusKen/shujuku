@@ -7,12 +7,12 @@ export const mateConfig = {
   updateConfigUiSentinel: -1,
   globalInjectionConfig: {
     readableEntryPlacement: {
-      position: "before_char",
+      position: "before_character_definition",
       depth: 2,
       order: 99981
     },
     wrapperPlacement: {
-      position: "before_char",
+      position: "before_character_definition",
       depth: 2,
       order: 99980
     }

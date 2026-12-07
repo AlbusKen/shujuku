@@ -175,6 +175,9 @@ vi.mock('../../../src/shared/defaults', () => ({
   CREATIVE_IDENTITY_PROMPT_UPGRADE_VERSION_ACU: 'spv9.6-creative-identity-prompt',
   CONTENT_SAFETY_PROMPT_FORCE_DEFAULT_VERSION_ACU: 'test-content-safety-default-prompts',
   CONTENT_SAFETY_PLOT_PRESET_RESTORE_VERSION_ACU: 'test-content-safety-plot-preset-restore',
+  DEFAULT_PROMPTS_REFACTOR_UPGRADE_VERSION_ACU: 'test-t17-prompts-refactor',
+  VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU: 'test-t17-keyword-prompt-refactor',
+  LEGACY_VECTOR_KEYWORD_PROMPT_GROUPS_V147_ACU: [],
 
   defaultWorldbookConfig_ACU: {
     zeroTkOccupyMode: false,

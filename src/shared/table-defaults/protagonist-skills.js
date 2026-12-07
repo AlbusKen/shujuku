@@ -5,11 +5,11 @@ export const protagonistSkillsSheet = {
   uid: "sheet_lEARaBa8",
   name: "主角技能表",
   sourceData: {
-    note: "记录主角获得的所有技能项目。（列号为 0 基，与表格数据中的列标一致）\n- 列0: 技能名称 - 技能的名称，不得与表中已有技能重名。\n- 列1: 技能类型 - 技能的类别（如：\u201C被动\u201D、\u201C主动\u201D）。\n- 列2: 等级/阶段 - 技能的当前等级或阶段。\n- 列3: 效果描述 - 技能在当前等级下的具体效果。",
-    initNode: "游戏初始化时，根据设定为主角添加初始技能。",
-    deleteNode: "技能因剧情被剥夺或替换时删除。\nSQL示例: DELETE FROM protagonist_skills WHERE skill_name = '被剥夺的技能';",
-    updateNode: "已有技能被升级时更新其等级/阶段和效果描述。\nSQL示例: UPDATE protagonist_skills SET skill_level = 'Lv.3', effect_desc = '新效果描述' WHERE skill_name = '火球术';",
-    insertNode: "主角获得新的技能时添加。\nSQL示例: INSERT INTO protagonist_skills (skill_name, skill_type, skill_level, effect_desc) VALUES ('新技能', '主动', 'Lv.1', '效果描述');",
+    note: "记录主角掌握的技能、专长或特殊能力。\n\n【列定义】（0 基列号）\n- 列0: 技能名称 skill_name（必填，唯一，不可重名）\n- 列1: 技能类型 skill_type（枚举：主动 / 被动）\n- 列2: 等级/阶段 skill_level（如「入门」「熟练」「精通」或等级标识）\n- 列3: 效果描述 effect_desc（简明写当前阶段效果）",
+    initNode: "故事初始化时根据设定为主角添加初始技能或专长；若当前世界观或开局无对应设定，留空不插行，切勿编造。",
+    deleteNode: "技能因剧情失去或被替换时按 skill_name 删除。\nSQL示例: DELETE FROM protagonist_skills WHERE skill_name = '旧技能';",
+    updateNode: "已有技能熟练度、阶段或效果变化时按 skill_name 更新。\nSQL示例: UPDATE protagonist_skills SET skill_level = '精通', effect_desc = '可在低光环境下快速完成止血包扎' WHERE skill_name = '野外急救';",
+    insertNode: "主角习得新技能或专长时新增。\nSQL示例: INSERT INTO protagonist_skills (skill_name, skill_type, skill_level, effect_desc) VALUES ('野外急救', '主动', '熟练', '使用基础医疗用品处理外伤');",
     ddl: `CREATE TABLE protagonist_skills ( -- 主角技能表
   row_id INTEGER PRIMARY KEY, -- 行号
   skill_name TEXT NOT NULL UNIQUE, -- 技能名称

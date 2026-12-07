@@ -221,8 +221,8 @@ export const VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU = [
   'recentFixedInjectCount',
   'rerankBatchSize',
 ] as const;
-// note 列号改 0 基（与 $0 序列化对齐）+ 失效硬约束措辞改为写作规范；仍用默认模板的用户一次性刷新。
-export const TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU = 'spv8.8.5-table-note-zero-based-columns';
+// note 列号改 0 基 + T17 默认 8 表模板统一通用中性风格与约束清理；仍用未改默认模板的用户一次性平滑刷新。
+export const TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU = 'spv9.11-t17-table-defaults-refactor';
 // V2 writer 一次性强制开启迁移：无论用户此前是否显式关闭，
 // 迁移执行一次后写入 marker，之后用户仍可再次手动关闭并被永久保留。
 export const SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION_ACU = 'spv3.6.10-v2-writer-force-enable';
@@ -253,6 +253,9 @@ export const API_PRESET_CONTEXT_TOOL_BACKFILL_VERSION_ACU = 'spv9.9-api-preset-c
 // 1.3.1 内容声明迁移曾把剧情预设的自定义提示词组整组换成默认组：从迁移备份一次性恢复仍保持迁移结果的自定义组，
 // 之后用户改动过的组与内置默认组不变。
 export const CONTENT_SAFETY_PLOT_PRESET_RESTORE_VERSION_ACU = 'spv9.10-content-safety-plot-preset-restore';
+// T17 默认提示词重构一次性平滑升级：仅当已保存提示词精确匹配 1.4.7/历史默认快照时才刷新，用户自定义 100% 保留。
+export const DEFAULT_PROMPTS_REFACTOR_UPGRADE_VERSION_ACU = 'spv9.11-t17-prompts-refactor';
+export const VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU = 'spv9.11-t17-keyword-prompt-refactor';
 
 
 
@@ -336,35 +339,78 @@ export const defaultVectorMemoryConfig_ACU = {
         + '优先级：人物、地点、时间、事件、目标、冲突、道具、组织、关系变化、未解决问题。\n'
         + '\n'
         + '【输出格式 — 必须严格遵守】\n'
-        + '你的回复必须且只能包含以下两部分，不得使用其他任何格式：\n'
+        + '回复必须且只能包含以下两个完整闭合标签块，不得使用其他任何格式：\n'
         + '\n'
         + '<thinking>\n'
-        + '逐步分析最近上下文、当前用户输入、涉及人物、地点、时间、事件、目标、冲突、道具、组织、关系变化和未解决问题。\n'
+        + '用 2-4 句简明提炼核心人物、地点、事件与未解线索，禁止冗长展开导致输出截断。\n'
         + '</thinking>\n'
         + '<keywords>关键词1，关键词2，关键词3</keywords>\n'
         + '\n'
         + '【硬性规则】\n'
-        + '- 关键词必须且只能放在 <keywords></keywords> 标签之间。\n'
-        + '- 禁止使用"关键词："前缀输出，禁止使用编号或列表格式。\n'
-        + '- <keywords> 标签内只放关键词或短语，不要放解释句、编号、前后缀说明。\n'
-        + '- 多个关键词必须使用中文逗号分隔。\n'
-        + '- 尽量输出 12 个，最多 24 个。\n'
-        + '- <keywords> 标签外的任何内容都不会被用于检索匹配。',
+        + '- 关键词必须且只能放在完整闭合的 <keywords></keywords> 标签之间。\n'
+        + '- 禁止使用「关键词:」「关键词：」前缀，禁止使用编号、列表或 Markdown 代码块（```）。\n'
+        + '- <keywords> 标签内只放关键词或短语，不要放解释句或前后缀说明；多个关键词使用中文逗号分隔。\n'
+        + '- 尽量输出 12 个，最多 24 个；禁止在 </keywords> 后追加任何文字。',
       deletable: false,
     },
     {
       role: 'user',
-      content: '最近上下文：\n$RECENT_CONTEXT\n\n当前用户输入：\n$USER_INPUT\n\n请根据以上内容生成交火模式纪要索引召回关键词。先在 <thinking> 中分析，然后在 <keywords></keywords> 标签中输出关键词。',
-      deletable: true,
-    },
-    {
-      role: 'user',
-      content: USER_PREFILL_CONTENT_ACU,
+      content: '最近上下文：\n$RECENT_CONTEXT\n\n当前用户输入：\n$USER_INPUT\n\n请先在 <thinking> 中简明分析，再严格以闭合的 <keywords>...</keywords> 标签输出检索关键词；禁止使用 Markdown 代码块或追加任何解释文字。',
       deletable: true,
     },
   ],
   recallCandidateLimit: 1000,
 };
+
+const V147_LEGACY_VECTOR_KEYWORD_PROMPT_GROUP_RAW_ACU = [
+  {
+    role: 'system',
+    content: '你负责为交火模式纪要索引召回生成检索关键词。\n'
+      + '你会看到最近对话上下文和当前用户输入。\n'
+      + '目标：输出最相关的 12 个简洁关键词或短语，用于纪要索引召回与重排序。\n'
+      + '优先级：人物、地点、时间、事件、目标、冲突、道具、组织、关系变化、未解决问题。\n'
+      + '\n'
+      + '【输出格式 — 必须严格遵守】\n'
+      + '你的回复必须且只能包含以下两部分，不得使用其他任何格式：\n'
+      + '\n'
+      + '<thinking>\n'
+      + '逐步分析最近上下文、当前用户输入、涉及人物、地点、时间、事件、目标、冲突、道具、组织、关系变化和未解决问题。\n'
+      + '</thinking>\n'
+      + '<keywords>关键词1，关键词2，关键词3</keywords>\n'
+      + '\n'
+      + '【硬性规则】\n'
+      + '- 关键词必须且只能放在 <keywords></keywords> 标签之间。\n'
+      + '- 禁止使用"关键词："前缀输出，禁止使用编号或列表格式。\n'
+      + '- <keywords> 标签内只放关键词或短语，不要放解释句、编号、前后缀说明。\n'
+      + '- 多个关键词必须使用中文逗号分隔。\n'
+      + '- 尽量输出 12 个，最多 24 个。\n'
+      + '- <keywords> 标签外的任何内容都不会被用于检索匹配。',
+    deletable: false,
+  },
+  {
+    role: 'user',
+    content: '最近上下文：\n$RECENT_CONTEXT\n\n当前用户输入：\n$USER_INPUT\n\n请根据以上内容生成交火模式纪要索引召回关键词。先在 <thinking> 中分析，然后在 <keywords></keywords> 标签中输出关键词。',
+    deletable: true,
+  },
+  {
+    role: 'user',
+    content: USER_PREFILL_CONTENT_ACU,
+    deletable: true,
+  },
+];
+
+/** 1.4.7（T17 重构前）交火关键词提示词组历史快照（含声明前、创作声明、内容安全声明三态），供平滑无损迁移识别。 */
+export const LEGACY_VECTOR_KEYWORD_PROMPT_GROUPS_V147_ACU = Object.freeze([
+  JSON.parse(JSON.stringify(V147_LEGACY_VECTOR_KEYWORD_PROMPT_GROUP_RAW_ACU)),
+  V147_LEGACY_VECTOR_KEYWORD_PROMPT_GROUP_RAW_ACU.map((seg, idx) => (
+    idx === 0 ? { ...seg, content: withCreativeIdentity_ACU(seg.content, '检索关键词', '交火关键词生成助手') } : { ...seg }
+  )),
+  withFirstIdentitySegment_ACU(
+    JSON.parse(JSON.stringify(V147_LEGACY_VECTOR_KEYWORD_PROMPT_GROUP_RAW_ACU)),
+    '检索关键词',
+    '交火关键词生成助手',
+  ),
+]);
 
 /** 创作身份声明前的默认组快照；仅供一次性升级识别未改写的旧默认段。 */
 export const CREATIVE_IDENTITY_LEGACY_SHARED_PROMPTS_ACU = {

@@ -5,11 +5,11 @@ export const questsEventsSheet = {
   uid: "sheet_etak47Ve",
   name: "任务与事件表",
   sourceData: {
-    note: "记录所有当前正在进行的任务。（列号为 0 基，与表格数据中的列标一致）\n- 列0: 任务名称 - 任务的标题，不得与表中已有任务重名。\n- 列1: 任务类型 - \u201C主线任务\u201D或\u201C支线任务\u201D。\n- 列2: 发布者 - 发布该任务的角色或势力。\n- 列3: 详细描述 - 任务的目标和要求。\n- 列4: 当前进度 - 对任务完成度的简要描述。\n- 列5: 任务时限 - 完成任务的剩余时间。\n- 列6: 奖励 - 完成任务可获得的奖励。\n- 列7: 惩罚 - 任务失败的后果。",
-    initNode: "游戏初始化时，根据剧情与设定添加一条主线剧情。",
-    deleteNode: "任务完成、失败或过期时删除。\nSQL示例: DELETE FROM quests_events WHERE quest_name = '已完成的任务';",
-    updateNode: "任务取得关键进展时进行更新。\nSQL示例: UPDATE quests_events SET current_progress = '已完成第一阶段', time_limit = '剩余3天' WHERE quest_name = '拯救公主';",
-    insertNode: "主角接取或触发新的主线或支线任务时添加。\nSQL示例: INSERT INTO quests_events (quest_name, quest_type, issuer, detail_desc, current_progress, time_limit, reward, penalty) VALUES ('新任务', '支线任务', '村长', '任务描述', '刚接取', '7天', '金币100', '声望降低');",
+    note: "记录当前进行中的主线、支线任务或明确待办事件。\n\n【列定义】（0 基列号）\n- 列0: 任务名称 quest_name（必填，唯一，不可重名）\n- 列1: 任务类型 quest_type（枚举：主线任务 / 支线任务）\n- 列2: 发布者 issuer（委托人、势力或「自发」）\n- 列3: 详细描述 detail_desc（目标与要求）\n- 列4: 当前进度 current_progress\n- 列5: 任务时限 time_limit（无明确时限时原生填 '' / SQL 填 NULL）\n- 列6: 奖励 reward（无明确奖励时原生填 '' / SQL 填 NULL）\n- 列7: 惩罚 penalty（无明确惩罚时原生填 '' / SQL 填 NULL）",
+    initNode: "故事初始化时根据剧情与设定添加初始主线或明确待办事项；若当前世界观或开局无对应设定，留空不插行，切勿编造。",
+    deleteNode: "任务完成、失败或取消时按 quest_name 删除。\nSQL示例: DELETE FROM quests_events WHERE quest_name = '核查仓库失窃案';",
+    updateNode: "任务取得关键进展或时限变化时按 quest_name 更新。\nSQL示例: UPDATE quests_events SET current_progress = '已取得值班记录', time_limit = '剩余2天' WHERE quest_name = '核查仓库失窃案';",
+    insertNode: "主角接取或触发新的主线/支线任务时新增。\nSQL示例: INSERT INTO quests_events (quest_name, quest_type, issuer, detail_desc, current_progress, time_limit, reward, penalty) VALUES ('核查仓库失窃案', '主线任务', '老周', '查明城东仓库物资去向', '刚接手', '3天', NULL, NULL);",
     ddl: `CREATE TABLE quests_events ( -- 任务与事件表
   row_id INTEGER PRIMARY KEY, -- 行号
   quest_name TEXT NOT NULL UNIQUE, -- 任务名称

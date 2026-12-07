@@ -189,6 +189,50 @@ function textMentionsRecallTagColumn_ACU(text: string): boolean {
     || /\brecall_tags\b/i.test(text);
 }
 
+const RECALL_TAG_SQL_EXAMPLE_VALUE_ACU = '实体:林建国(老林)[主],旧诊所 | 概念:伤病救治,医疗补给 | 重要度:high | 伏笔:药箱下落';
+
+/**
+ * 将「召回标签」列定义插入 note 的【列定义】小节末尾；若不存在该小节则追加至 note 末尾。
+ */
+function insertRecallTagNoteLine_ACU(existingNote: string, noteLine: string): string {
+  const trimmed = existingNote.replace(/\s+$/, '');
+  if (!trimmed) return noteLine;
+  const lines = trimmed.split('\n');
+  const sectionIdx = lines.findIndex((line) => line.includes('【列定义】'));
+  if (sectionIdx < 0) {
+    return `${trimmed}\n${noteLine}`;
+  }
+  let insertAt = sectionIdx + 1;
+  while (insertAt < lines.length) {
+    const line = lines[insertAt].trim();
+    if (!line || /^【[^】]+】/.test(line)) break;
+    insertAt += 1;
+  }
+  lines.splice(insertAt, 0, noteLine);
+  return lines.join('\n');
+}
+
+/**
+ * 若文本中已有不含 recall_tags 的 INSERT INTO SQL 示例，同步补齐第 6 列 recall_tags 及单行示例值，
+ * 并顺带更新必填列说明，避免 SQLite 模式照抄旧 5 列示例而漏填 recall_tags。
+ */
+function upgradeChronicleTriggerTextForRecallTag_ACU(text: string): string {
+  if (!text) return '';
+  let upgraded = text
+    .replace(/(chronicle_text)(\s*必填)/g, `$1、${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}$2`)
+    .replace(/全部\s*5\s*列均须填写/g, '全部 6 列均须填写');
+  upgraded = upgraded.replace(
+    /(INSERT\s+INTO\s+[A-Za-z0-9_"]+\s*\(([^)]+)\)\s*VALUES\s*\(([^;]+)\)\s*;)/gi,
+    (fullMatch, _stmt, cols, vals) => {
+      if (/\brecall_tags\b/i.test(cols)) return fullMatch;
+      return fullMatch
+        .replace(`(${cols})`, `(${cols.trimEnd()}, ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU})`)
+        .replace(`(${vals})`, `(${vals.trimEnd()}, '${RECALL_TAG_SQL_EXAMPLE_VALUE_ACU}')`);
+    },
+  );
+  return upgraded;
+}
+
 /**
  * 纯函数：为纪要表模板追加「召回标签」列、SQLite DDL 物理列、sourceData 填表说明与导出配置。
  * 绝不原地修改传入的 sheet；已存在「召回标签」/「recall_tags」时幂等跳过重复追加。
@@ -231,20 +275,24 @@ export function appendRecallTagColumnToChronicleSheet_ACU(sheet: Sheet_ACU): She
     next.sourceData.ddl = appendRecallTagColumnToDDL_ACU(next.sourceData.ddl);
   }
 
-  const noteLine = `- 列${zeroBasedColNum}: ${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} - 固定格式「实体:人物(别名)[主],地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」；可选扩展「| 暗指:潜台词词」（一次性静态填写，[主]标注核心焦点实体）`;
+  const noteLine = `- 列${zeroBasedColNum}: ${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} - 必填 4 段固定格式「实体:人物(别名)[主],地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」；可选扩展「| 暗指:潜台词词」（对应列 ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}，同段多值用英文逗号 , 分隔，值内禁止出现 |、; 或换行；一次性静态填写，[主]与「暗指:」为可选扩展）`;
   const existingNote = typeof next.sourceData.note === 'string' ? next.sourceData.note : '';
   if (!textMentionsRecallTagColumn_ACU(existingNote)) {
-    next.sourceData.note = existingNote.trim()
-      ? `${existingNote.replace(/\s+$/, '')}\n${noteLine}`
-      : noteLine;
+    next.sourceData.note = insertRecallTagNoteLine_ACU(existingNote, noteLine);
   }
 
-  const insertHint = `列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}）按固定格式一次性静态填写，例如「实体:林建国(老林)[主],旧诊所 | 概念:伤病救治,医疗补给 | 重要度:high | 伏笔:药箱下落 | 暗指:内鬼猜忌」，无伏笔填「无」；[主]与「暗指:」为可选扩展。`;
+  const initHint = `首条记录须同步填写列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}），按 Note 固定 4 段格式静态填写，多值用英文逗号 , 分隔、值内禁用 |、; 与换行，无伏笔填「无」。`;
+  const existingInitNode = typeof next.sourceData.initNode === 'string' ? next.sourceData.initNode : '';
+  if (!textMentionsRecallTagColumn_ACU(existingInitNode)) {
+    const upgradedInit = upgradeChronicleTriggerTextForRecallTag_ACU(existingInitNode).replace(/\s+$/, '');
+    next.sourceData.initNode = upgradedInit ? `${upgradedInit}\n${initHint}` : initHint;
+  }
+
+  const insertHint = `列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}）必填，按固定 4 段格式一次性静态填写，例如「${RECALL_TAG_SQL_EXAMPLE_VALUE_ACU} | 暗指:内鬼猜忌」，多值用英文逗号 , 分隔，值内禁用 |、; 与换行，无伏笔填「无」；[主]与「暗指:」为可选扩展。`;
   const existingInsertNode = typeof next.sourceData.insertNode === 'string' ? next.sourceData.insertNode : '';
   if (!textMentionsRecallTagColumn_ACU(existingInsertNode)) {
-    next.sourceData.insertNode = existingInsertNode.trim()
-      ? `${existingInsertNode.replace(/\s+$/, '')}\n${insertHint}`
-      : insertHint;
+    const upgradedInsert = upgradeChronicleTriggerTextForRecallTag_ACU(existingInsertNode).replace(/\s+$/, '');
+    next.sourceData.insertNode = upgradedInsert ? `${upgradedInsert}\n${insertHint}` : insertHint;
   }
 
   if (Array.isArray(next.sourceData.hiddenPhysicalColumns)) {
@@ -287,7 +335,13 @@ function stripRecallTagColumnFromChronicleSheet_ACU(sheet: Sheet_ACU): Sheet_ACU
     if (typeof next.sourceData.note === 'string') {
       next.sourceData.note = next.sourceData.note
         .split('\n')
-        .filter((line) => !line.includes(HYBRID_ALGO_RECALL_COLUMN_NAME_ACU))
+        .filter((line) => !line.includes(HYBRID_ALGO_RECALL_COLUMN_NAME_ACU) && !/\brecall_tags\b/i.test(line))
+        .join('\n');
+    }
+    if (typeof next.sourceData.initNode === 'string') {
+      next.sourceData.initNode = next.sourceData.initNode
+        .split('\n')
+        .filter((line) => !line.includes(HYBRID_ALGO_RECALL_COLUMN_NAME_ACU) && !/\brecall_tags\b/i.test(line))
         .join('\n');
     }
     if (typeof next.sourceData.insertNode === 'string') {
