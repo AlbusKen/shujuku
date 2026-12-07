@@ -185,8 +185,18 @@ describe('appendRecallTagColumnToChronicleSheet_ACU（纯函数加列）', () =>
     expect(updated.content[0]).toEqual(['row_id', '时间跨度', '地点', '纪要', '概览', '编码索引', HYBRID_ALGO_RECALL_COLUMN_NAME_ACU]);
     expect(updated.exportConfig.entryType).toBe('keyword');
     expect(updated.exportConfig.splitByRow).toBe(true);
-    expect(updated.sourceData.note).toContain('- 列5: 召回标签 - 固定格式「实体:人物(别名),地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:未闭合线索或无」');
+    expect(updated.sourceData.note).toContain('- 列5: 召回标签 - 固定格式「实体:人物(别名)[主],地点[次] | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」');
+    expect(updated.sourceData.note).toContain('线索线:');
+    expect(updated.sourceData.note).toContain('暗指:');
+    expect(updated.sourceData.note).not.toContain('前因:');
+    expect(updated.sourceData.note).not.toContain('AMxxxx');
+    expect(updated.sourceData.note).not.toContain('已回收');
+    expect(updated.sourceData.note).not.toContain('未闭合');
     expect(updated.sourceData.insertNode).toContain('列5（召回标签 / recall_tags）');
+    expect(updated.sourceData.insertNode).not.toContain('前因:');
+    expect(updated.sourceData.insertNode).not.toMatch(/\bAM\d{4}\b/);
+    expect(updated.sourceData.insertNode).not.toContain('已回收');
+    expect(updated.sourceData.insertNode).not.toContain('未闭合');
 
     const ddl = String(updated.sourceData.ddl || '');
     expect(ddl).toContain('recall_tags TEXT -- 召回标签');

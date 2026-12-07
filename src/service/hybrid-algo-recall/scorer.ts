@@ -94,7 +94,6 @@ interface PrecomputedHeterogeneousGraph_ACU {
   entityNodeCount: number;
   conceptNodeCount: number;
   arcNodeCount: number;
-  hasExplicitCausalEdges: boolean;
   hasExplicitArcThreads: boolean;
   rowToEntities: SparseGraphEdge_ACU[][];
   entityToRows: SparseGraphEdge_ACU[][];
@@ -108,8 +107,6 @@ interface PrecomputedHeterogeneousGraph_ACU {
   arcToRows: SparseGraphEdge_ACU[][];
   rowArcDeg: Float64Array;
   arcRowDeg: Float64Array;
-  causalNeighbors: SparseGraphEdge_ACU[][];
-  causalDeg: Float64Array;
 }
 
 interface PrecomputedRowIndex_ACU {
@@ -252,7 +249,7 @@ function getOrBuildCorpusIndex_ACU(
       if (explicitRole === 'focal') {
         entityStrengths.set(entityId, 1.0);
       } else if (explicitRole === 'secondary') {
-        entityStrengths.set(entityId, 0.8);
+        entityStrengths.set(entityId, 0.84);
       } else if (explicitEntSet.has(entityId)) {
         if (!hasExplicitRoleTags && meta.hasRecallTag) {
           const rank = explicitRankByEnt.get(entityId) ?? 99;
@@ -487,7 +484,7 @@ function getOrBuildCorpusIndex_ACU(
     docByRowId.set(indexedRows[i].row.rowId, indexedRows[i]);
   }
 
-  // v3：预计算轻量稀疏异构图（O(N × d)）：纪要行 ↔ 非泛化实体 / 概念 / 事件线索线 + 显式因果双向边
+  // v3：预计算轻量稀疏异构图（O(N × d)）：纪要行 ↔ 非泛化实体 / 概念 / 轻量事件线索线
   const entityIdToNodeIdx = new Map<string, number>();
   const conceptIdToNodeIdx = new Map<string, number>();
   const arcIdToNodeIdx = new Map<string, number>();
@@ -532,10 +529,7 @@ function getOrBuildCorpusIndex_ACU(
   const rowArcDeg = new Float64Array(docCount);
   const arcRowDeg = new Float64Array(arcNodeCount);
 
-  const causalNeighbors: SparseGraphEdge_ACU[][] = Array.from({ length: docCount }, (): SparseGraphEdge_ACU[] => []);
-  const causalDeg = new Float64Array(docCount);
-  let hasExplicitCausalEdges = false;
-  let hasExplicitArcThreads = arcNodeCount > 0;
+  const hasExplicitArcThreads = arcNodeCount > 0;
 
   for (let r = 0; r < indexedRows.length; r += 1) {
     const doc = indexedRows[r];
@@ -575,26 +569,6 @@ function getOrBuildCorpusIndex_ACU(
       rowArcDeg[r] += w;
       arcRowDeg[aIdx] += w;
     }
-
-    // 显式因果双向边：前驱权重 1.0，后继权重 0.85
-    const seenCausal = new Map<number, number>();
-    const prevIds = pool.causalPrevRowIdsByRowId?.get(doc.row.rowId) || [];
-    for (let p = 0; p < prevIds.length; p += 1) {
-      const targetDoc = docByRowId.get(prevIds[p]);
-      if (!targetDoc || targetDoc.docIndex === r) continue;
-      seenCausal.set(targetDoc.docIndex, Math.max(seenCausal.get(targetDoc.docIndex) || 0, 1.0));
-    }
-    const nextIds = pool.causalNextRowIdsByRowId?.get(doc.row.rowId) || [];
-    for (let nx = 0; nx < nextIds.length; nx += 1) {
-      const targetDoc = docByRowId.get(nextIds[nx]);
-      if (!targetDoc || targetDoc.docIndex === r) continue;
-      seenCausal.set(targetDoc.docIndex, Math.max(seenCausal.get(targetDoc.docIndex) || 0, 0.85));
-    }
-    for (const [neighborIdx, w] of seenCausal) {
-      causalNeighbors[r].push({ idx: neighborIdx, weight: w });
-      causalDeg[r] += w;
-      hasExplicitCausalEdges = true;
-    }
   }
 
   const heteroGraph: PrecomputedHeterogeneousGraph_ACU = {
@@ -602,7 +576,6 @@ function getOrBuildCorpusIndex_ACU(
     entityNodeCount,
     conceptNodeCount,
     arcNodeCount,
-    hasExplicitCausalEdges,
     hasExplicitArcThreads,
     rowToEntities,
     entityToRows,
@@ -616,8 +589,6 @@ function getOrBuildCorpusIndex_ACU(
     arcToRows,
     rowArcDeg,
     arcRowDeg,
-    causalNeighbors,
-    causalDeg,
   };
 
   const built: PrecomputedCorpusIndex_ACU = {
@@ -718,8 +689,7 @@ function computePriorScore_ACU(
   const deltaRows = Math.max(0, maxRowOrder - rowOrder);
   const recency = 1 / (1 + deltaRows / recencyHalfLifeRows);
   let salience = SALIENCE_PRIOR_WEIGHTS_ACU[meta.salience] ?? 0.35;
-  // v3：已回收/已闭合的伏笔不再获得未闭合先验加分
-  if (meta.openHooks.length > 0 && meta.hookStatus !== 'resolved') {
+  if (meta.openHooks.length > 0) {
     salience = Math.min(1.0, salience + 0.15);
   }
   // 时间回溯/对比意图关闭近度偏袒，保护长局早中期事件不被最新行挤出
@@ -731,8 +701,8 @@ function computePriorScore_ACU(
 }
 
 /**
- * 轻量异构图 2-3 步度数归一化 Personalized PageRank（O(steps × N × d)）。
- * 通过 1/deg(u) 归一化天然抑制高频泛化节点，聚合跨幕同事件线/因果链社区。
+ * 轻量异构图 2 步度数归一化 Personalized PageRank（O(steps × N × d)）。
+ * 通过 1/deg(u) 归一化天然抑制高频泛化节点，温和聚合跨幕同事件线与实体-概念子社区。
  */
 function runHeterogeneousPpr_ACU(
   graph: PrecomputedHeterogeneousGraph_ACU,
@@ -766,28 +736,20 @@ function runHeterogeneousPpr_ACU(
       const mass = curr[r];
       if (mass < 1e-6) continue;
 
-      const cDeg = graph.causalDeg[r];
       const aDeg = graph.rowArcDeg[r];
       const eDeg = graph.rowEntDeg[r];
       const kDeg = graph.rowConDeg[r];
 
-      const rawC = cDeg > 0 ? 0.44 : 0;
-      const rawA = aDeg > 0 ? 0.28 : 0;
-      const rawE = eDeg > 0 ? 0.36 : 0;
-      const rawK = kDeg > 0 ? 0.12 : 0;
-      const shareSum = rawC + rawA + rawE + rawK;
+      // 克制轻量线索线权重，温和聚合跨幕同线记忆同时避免挤掉其他相关长尾目标
+      const rawA = aDeg > 0 ? 0.3 : 0;
+      const rawE = eDeg > 0 ? 0.52 : 0;
+      const rawK = kDeg > 0 ? 0.18 : 0;
+      const shareSum = rawA + rawE + rawK;
       if (shareSum <= 0) {
         next[r] += mass;
         continue;
       }
 
-      if (cDeg > 0) {
-        const m = (mass * (rawC / shareSum)) / cDeg;
-        const edges = graph.causalNeighbors[r];
-        for (let i = 0; i < edges.length; i += 1) {
-          next[edges[i].idx] += m * edges[i].weight;
-        }
-      }
       if (aDeg > 0) {
         const m = (mass * (rawA / shareSum)) / aDeg;
         const edges = graph.rowToArcs[r];
@@ -1477,29 +1439,17 @@ export function scoreAndSelectChronicleRows_ACU(params: {
       }
     }
     const pprTau = Math.max(0.018, maxNonSeedPpr * 0.62);
-    const hasRichGraphSignals =
-      corpusIndex.heteroGraph.hasExplicitCausalEdges || corpusIndex.heteroGraph.hasExplicitArcThreads;
+    const hasArcThreads = corpusIndex.heteroGraph.hasExplicitArcThreads;
 
-    // 计算直接因果（1-2 跳）/线索线与种子的显式亲和度（精准提拔显式前因/后继链与同线索线核心行）
-    const directCausalAffinity = new Float64Array(corpusIndex.docCount);
+    // 计算轻量线索线与种子的温和亲和度（克制上限，保护 Recall@20 长尾目标不被同线行挤出）
     const seedArcWeights = new Map<string, number>();
-    for (let s = 0; s < seedInfos.length; s += 1) {
-      const seedDoc = seedInfos[s].doc;
-      const ws = seedInfos[s].weight;
-      const cNeighbors = corpusIndex.heteroGraph.causalNeighbors[seedDoc.docIndex];
-      for (let nIdx = 0; nIdx < cNeighbors.length; nIdx += 1) {
-        const nb = cNeighbors[nIdx];
-        directCausalAffinity[nb.idx] += ws * nb.weight;
-        const hop2Neighbors = corpusIndex.heteroGraph.causalNeighbors[nb.idx];
-        for (let h2 = 0; h2 < hop2Neighbors.length; h2 += 1) {
-          const nb2 = hop2Neighbors[h2];
-          if (nb2.idx !== seedDoc.docIndex) {
-            directCausalAffinity[nb2.idx] += ws * nb.weight * nb2.weight * 0.45;
-          }
+    if (hasArcThreads) {
+      for (let s = 0; s < seedInfos.length; s += 1) {
+        const seedDoc = seedInfos[s].doc;
+        const ws = seedInfos[s].weight;
+        for (const arcId of seedDoc.meta.arcThreads || []) {
+          seedArcWeights.set(arcId, (seedArcWeights.get(arcId) || 0) + ws);
         }
-      }
-      for (const arcId of seedDoc.meta.arcThreads || []) {
-        seedArcWeights.set(arcId, (seedArcWeights.get(arcId) || 0) + ws);
       }
     }
 
@@ -1568,26 +1518,23 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         ? clamp01_ACU(0.32 * arcEntScore + 0.24 * arcConScore + 0.24 * arcLexScore + 0.2 * arcTempScore)
         : clamp01_ACU(0.46 * arcEntScore + 0.14 * arcConScore + 0.16 * arcLexScore + 0.24 * arcTempScore);
 
-      // 异构图 PPR 分 + 显式因果/事件线 1 跳亲和度
+      // 异构图 PPR 分 + 轻量线索线温和亲和度
       const rawPpr = pprMass[dIdx] || 0;
       let pprScore = rawPpr > 1e-5 ? clamp01_ACU(rawPpr / (rawPpr + pprTau)) : 0;
-      if (hasRichGraphSignals) {
+      if (hasArcThreads) {
         let arcThreadMatch = 0;
         for (const arcId of doc.meta.arcThreads || []) {
           const aw = seedArcWeights.get(arcId);
           if (aw) arcThreadMatch += aw;
         }
-        const directBoost = Math.min(
-          0.24,
-          directCausalAffinity[dIdx] * 0.32 + Math.min(1, arcThreadMatch) * 0.16,
-        );
-        if (directBoost > 0) {
-          pprScore = clamp01_ACU(pprScore + directBoost * (1 - pprScore * 0.5));
+        const arcBoost = Math.min(0.18, Math.min(1, arcThreadMatch) * 0.18);
+        if (arcBoost > 0) {
+          pprScore = clamp01_ACU(pprScore + arcBoost * (1 - pprScore * 0.5));
         }
       }
 
-      const stage2Score = hasRichGraphSignals
-        ? clamp01_ACU(0.6 * arcScore + 0.4 * pprScore)
+      const stage2Score = hasArcThreads
+        ? clamp01_ACU(0.62 * arcScore + 0.38 * pprScore)
         : clamp01_ACU(0.78 * arcScore + 0.22 * pprScore);
       stage2Scores[dIdx] = stage2Score;
     }
@@ -1644,8 +1591,8 @@ export function scoreAndSelectChronicleRows_ACU(params: {
 
       // 分数自适应 RM3 凸组合插值：
       // - Stage 1 高置信直接命中保持低 λ（保护 Top-1~Top-5 精准度与 MRR）；
-      // - Stage 1 中尾段候选提高 λ（抑制离题纯 BM25 尾噪，充分提拔同事件线/因果链记忆进入 Top-20）。
-      const lambdaArc = (0.14 + 0.42 * (1 - s1)) * seedConfidenceGate;
+      // - Stage 1 中尾段候选提高 λ（抑制离题纯 BM25 尾噪，温和提拔同事件线记忆进入 Top-20）。
+      const lambdaArc = (0.14 + 0.36 * (1 - s1)) * seedConfidenceGate;
       const calibratedScore = clamp01_ACU((1 - lambdaArc) * s1 + lambdaArc * stage2Score);
 
       let fusedRawFinal = calibratedScore;

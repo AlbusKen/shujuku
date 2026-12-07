@@ -2661,7 +2661,7 @@ export function buildEnvSetupGuide_ACU(): string {
     "    $env:ACU_LLM_BENCHMARK_CHECKPOINT='path/cp.jsonl' # 可选，JSONL 断点续跑缓存",
     "    $env:ACU_LLM_BENCHMARK_REPLAY_CHECKPOINT='path/cp.jsonl' # 可选，纯离线只读重放冻结 LLM 结果（零外网/零 API Key）",
     "    $env:ACU_LLM_BENCHMARK_REPLAY_ONLY='1'           # 可选，配合 CHECKPOINT 启用纯离线重放",
-    "    $env:ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS='1' # 可选，启用 v3 因果重处理召回标签（正文/概览/编码 100% 不变）",
+    "    $env:ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS='1' # 可选，启用 v3 一次性静态重处理召回标签（正文/概览/编码 100% 不变）",
     "    $env:ACU_LLM_BENCHMARK_OUT='path/to/report.md'   # 可选，写出完整 Markdown 报表",
     '  Bash:',
     '    export ACU_LLM_BENCHMARK_BASE_URL="https://api.openai.com/v1"',
@@ -2703,7 +2703,7 @@ export async function runCliBenchmark_ACU(
 
   if (useV3ReprocessedTags) {
     console.log(
-      '[LLM Benchmark] 已启用 ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS=1（v3-full：仅按新填表引导严格因果重处理召回标签列，纪要正文/概览/编码及弱模型空标签行 100% 不变）',
+      '[LLM Benchmark] 已启用 ACU_LLM_BENCHMARK_V3_REPROCESSED_TAGS=1（v3-full：仅按新填表引导一次性静态重处理召回标签列，不含前因指针与可变伏笔状态，纪要正文/概览/编码及弱模型空标签行 100% 不变）',
     );
   }
   const replayConfig = resolveReplayCheckpointConfigFromEnv_ACU(sourceEnv);

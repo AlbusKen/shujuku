@@ -298,19 +298,6 @@ export function buildConfidencePoolFromCorpus_ACU(
   const rowDiscoveredAliases = new Map<string, Record<string, string[]>>();
   const rowEntityRoles = new Map<string, Record<string, RecallTagEntityRole_ACU>>();
 
-  // v3：预建编码索引 -> rowId 映射（用于校验显式前因编码、过滤幻觉与自指）
-  const codeToRowId = new Map<string, string>();
-  for (const row of corpus.rows) {
-    const codeKey = row.indexCode.trim().toUpperCase();
-    if (codeKey && !codeToRowId.has(codeKey)) {
-      codeToRowId.set(codeKey, row.rowId);
-    }
-    const rowIdKey = row.rowId.trim().toUpperCase();
-    if (rowIdKey && !codeToRowId.has(rowIdKey)) {
-      codeToRowId.set(rowIdKey, row.rowId);
-    }
-  }
-
   const markEntityRow = (entityId: string, row: ExtractedChronicleRow_ACU) => {
     let set = entityDistinctRows.get(entityId);
     if (!set) {
@@ -521,12 +508,10 @@ export function buildConfidencePoolFromCorpus_ACU(
   };
 
   // =========================================================================
-  // 4. 全行扫描（合并标签特征 + 正文/地点/对话特征，完成实体晋升、因果边与事件线元数据）
+  // 4. 全行扫描（合并标签特征 + 正文/地点/对话特征，完成实体晋升与轻量事件线元数据）
   // =========================================================================
   const rowMetaByRowId = new Map<string, ChronicleRecallMeta_ACU>();
   const arcThreadRowIds = new Map<string, string[]>();
-  const causalPrevRowIdsByRowId = new Map<string, string[]>();
-  const causalNextRowIdsByRowId = new Map<string, string[]>();
 
   for (const row of corpus.rows) {
     const expEntities = new Set<string>(explicitRowEntities.get(row.rowId) || []);
@@ -570,33 +555,7 @@ export function buildConfidencePoolFromCorpus_ACU(
       markConceptRow(conceptId, row.rowId);
     }
 
-    // v3：校验显式因果前驱编码（自动过滤语料中不存在的幻觉编码与自指）
-    const validCausalPrevCodes: string[] = [];
-    const validCausalPrevRowIds: string[] = [];
-    const seenPrevRowIds = new Set<string>();
-    for (const rawCode of row.parsedRecallTags.causalPrevCodes || []) {
-      const upper = rawCode.trim().toUpperCase();
-      if (!upper) continue;
-      const targetRowId = codeToRowId.get(upper);
-      if (!targetRowId || targetRowId === row.rowId || seenPrevRowIds.has(targetRowId)) {
-        continue;
-      }
-      seenPrevRowIds.add(targetRowId);
-      validCausalPrevCodes.push(upper);
-      validCausalPrevRowIds.push(targetRowId);
-
-      const nextList = causalNextRowIdsByRowId.get(targetRowId);
-      if (nextList) {
-        if (!nextList.includes(row.rowId)) nextList.push(row.rowId);
-      } else {
-        causalNextRowIdsByRowId.set(targetRowId, [row.rowId]);
-      }
-    }
-    if (validCausalPrevRowIds.length > 0) {
-      causalPrevRowIdsByRowId.set(row.rowId, validCausalPrevRowIds);
-    }
-
-    // v3：收集规范化事件线索线（arc:<name>）
+    // v3：收集规范化轻量事件线索线（arc:<name>）
     const rowArcThreads: string[] = [];
     const seenArcIds = new Set<string>();
     for (const rawThread of row.parsedRecallTags.arcThreads || []) {
@@ -626,8 +585,6 @@ export function buildConfidencePoolFromCorpus_ACU(
       explicitConcepts: Array.from(expConcepts),
       salience,
       openHooks: [...row.parsedRecallTags.openHooks],
-      hookStatus: row.parsedRecallTags.hookStatus ?? null,
-      causalPrevCodes: validCausalPrevCodes,
       arcThreads: rowArcThreads,
       subtextCues,
       hasRecallTag: row.parsedRecallTags.hasStructuredFormat,
@@ -825,10 +782,7 @@ export function buildConfidencePoolFromCorpus_ACU(
     ...interimPool,
     cooccurrenceEdges,
     rowMetaByRowId,
-    codeToRowId,
     arcThreadRowIds,
-    causalPrevRowIdsByRowId,
-    causalNextRowIdsByRowId,
   };
 }
 

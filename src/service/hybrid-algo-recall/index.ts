@@ -22,7 +22,6 @@ export type {
   ParsedRecallTagEntity_ACU,
   PoolConfidenceTier_ACU,
   RecallTagEntityRole_ACU,
-  RecallTagHookStatus_ACU,
   RunHybridAlgoRecallInput_ACU,
 } from './types';
 

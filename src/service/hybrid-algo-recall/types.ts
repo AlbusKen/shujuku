@@ -16,8 +16,6 @@ export type ChronicleSalienceLevel_ACU = 'milestone' | 'high' | 'normal' | 'low'
 
 export type RecallTagEntityRole_ACU = 'focal' | 'secondary';
 
-export type RecallTagHookStatus_ACU = 'open' | 'resolved';
-
 export type HybridAlgoQueryIntent_ACU =
   | 'chitchat'
   | 'multi_entity'
@@ -98,14 +96,8 @@ export interface ConfidencePoolSnapshot_ACU {
   cooccurrenceEdges: Map<string, ConfidencePoolEdge_ACU[]>;
   /** 每条纪要行解析后的规范化召回元数据（按 rowId 索引） */
   rowMetaByRowId: Map<string, ChronicleRecallMeta_ACU>;
-  /** v3：规范编码索引（大写）-> rowId 映射（用于因果前驱编码防幻觉校验） */
-  codeToRowId?: Map<string, string>;
   /** v3：事件线索线 ID（arc:<name>）-> 关联 rowId 列表 */
   arcThreadRowIds?: Map<string, string[]>;
-  /** v3：显式因果前驱图（rowId -> 前驱 rowId[]，已去自指与幻觉） */
-  causalPrevRowIdsByRowId?: Map<string, string[]>;
-  /** v3：显式因果后继图（rowId -> 后继 rowId[]） */
-  causalNextRowIdsByRowId?: Map<string, string[]>;
 }
 
 export interface ParsedRecallTagEntity_ACU {
@@ -122,14 +114,10 @@ export interface ParsedRecallTag_ACU {
   openHooks: string[];
   freeTerms: string[];
   hasStructuredFormat: boolean;
-  /** v3 可选：显式因果前驱编码列表（大写去重，如 AM0012） */
-  causalPrevCodes?: string[];
-  /** v3 可选：事件线索线 / 剧情线名称列表 */
+  /** v3 可选：轻量事件线索线 / 剧情线名称列表 */
   arcThreads?: string[];
   /** v3 可选：暗指 / 潜台词 / 隐喻线索词 */
   subtextCues?: string[];
-  /** v3 可选：伏笔状态（open / resolved） */
-  hookStatus?: RecallTagHookStatus_ACU | null;
 }
 
 export interface ChronicleRecallMeta_ACU {
@@ -149,10 +137,6 @@ export interface ChronicleRecallMeta_ACU {
   explicitConcepts: string[];
   salience: ChronicleSalienceLevel_ACU;
   openHooks: string[];
-  /** v3：伏笔闭合状态（已回收则不再享受未闭合先验加分） */
-  hookStatus?: RecallTagHookStatus_ACU | null;
-  /** v3：经语料校验并过滤自指/幻觉后的显式因果前驱编码 */
-  causalPrevCodes?: string[];
   /** v3：规范事件线索线 ID 列表（arc:<name>） */
   arcThreads?: string[];
   /** v3：暗指 / 潜台词线索词 */

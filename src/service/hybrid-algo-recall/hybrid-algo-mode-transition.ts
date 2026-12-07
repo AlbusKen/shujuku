@@ -231,7 +231,7 @@ export function appendRecallTagColumnToChronicleSheet_ACU(sheet: Sheet_ACU): She
     next.sourceData.ddl = appendRecallTagColumnToDDL_ACU(next.sourceData.ddl);
   }
 
-  const noteLine = `- 列${zeroBasedColNum}: ${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} - 固定格式「实体:人物(别名),地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:未闭合线索或无」；可选扩展「| 前因:AMxxxx | 线索线:事件线名 | 暗指:潜台词词 | 伏笔状态:未闭合/已回收」（焦点实体可标[主]/[次]）`;
+  const noteLine = `- 列${zeroBasedColNum}: ${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} - 固定格式「实体:人物(别名)[主],地点[次] | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」；可选扩展「| 线索线:事件线名 | 暗指:潜台词词」（一次性静态填写）`;
   const existingNote = typeof next.sourceData.note === 'string' ? next.sourceData.note : '';
   if (!textMentionsRecallTagColumn_ACU(existingNote)) {
     next.sourceData.note = existingNote.trim()
@@ -239,7 +239,7 @@ export function appendRecallTagColumnToChronicleSheet_ACU(sheet: Sheet_ACU): She
       : noteLine;
   }
 
-  const insertHint = `列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}）按固定格式填写，例如「实体:林建国(老林)[主],旧诊所[次] | 概念:伤病救治,医疗补给 | 重要度:high | 伏笔:药箱下落 | 前因:AM0002 | 线索线:诊所失窃案 | 暗指:内鬼猜忌」，无伏笔填「无」，已收束可加「伏笔状态:已回收」；前因/线索线/暗指与[主]/[次]为可选扩展。`;
+  const insertHint = `列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}）按固定格式一次性静态填写，例如「实体:林建国(老林)[主],旧诊所[次] | 概念:伤病救治,医疗补给 | 重要度:high | 伏笔:药箱下落 | 线索线:诊所失窃案 | 暗指:内鬼猜忌」，无伏笔填「无」；线索线、暗指与[主]/[次]为可选扩展。`;
   const existingInsertNode = typeof next.sourceData.insertNode === 'string' ? next.sourceData.insertNode : '';
   if (!textMentionsRecallTagColumn_ACU(existingInsertNode)) {
     next.sourceData.insertNode = existingInsertNode.trim()

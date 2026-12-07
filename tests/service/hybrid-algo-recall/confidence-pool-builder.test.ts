@@ -213,7 +213,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(corefQuery.entityWeights.get('ent:林建国')).toBeGreaterThanOrEqual(0.7);
   });
 
-  it('v3 异构图防幻觉因果边、线索线、已回收伏笔去先验与 0ms 查询意图路由', () => {
+  it('v3 轻量线索线、暗指、主/次实体焦点权重与 0ms 查询意图路由', () => {
     const tableData = {
       mate: { type: 'chatSheets', version: 1 },
       sheet_chronicle: {
@@ -237,7 +237,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
             '沈青与顾宁在茶楼核对木箱暗记',
             '沈青与顾宁核对旧港木箱暗记并锁定来源。',
             'AM0002',
-            '实体:沈青[主],顾宁[主],茶楼[次] | 概念:探索线索 | 重要度:high | 伏笔:木箱暗记[已回收] | 前因:AM0001,AM0002,AM9999 | 线索线:旧港暗记案 | 暗指:步步追查',
+            '实体:沈青[主],顾宁[主],茶楼[次] | 概念:探索线索 | 重要度:high | 伏笔:无 | 线索线:旧港暗记案 | 暗指:步步追查',
           ],
           [
             'r3',
@@ -254,12 +254,8 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
 
     const pool = buildConfidencePool_ACU(tableData);
     const meta2 = pool.rowMetaByRowId.get('r2')!;
-    // 自指 AM0002 与不存在的幻觉编码 AM9999 均被过滤，仅保留合法前因 AM0001
-    expect(meta2.causalPrevCodes).toEqual(['AM0001']);
-    expect(pool.causalPrevRowIdsByRowId?.get('r2')).toEqual(['r1']);
-    expect(pool.causalNextRowIdsByRowId?.get('r1')).toEqual(['r2']);
     expect(pool.arcThreadRowIds?.get('arc:旧港暗记案')).toEqual(['r1', 'r2']);
-    expect(meta2.hookStatus).toBe('resolved');
+    expect(meta2.subtextCues).toEqual(['步步追查']);
     expect(meta2.entityRoles).toMatchObject({
       'ent:沈青': 'focal',
       'ent:顾宁': 'focal',
@@ -274,7 +270,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(buildHybridAlgoQuery_ACU({ currentInput: '背后暗中试探的真相是什么？', pool }).intent).toBe('abstract_zero_entity');
     expect(buildHybridAlgoQuery_ACU({ currentInput: '嗯，好的，先走吧。', pool }).intent).toBe('chitchat');
 
-    // 多实体联合交集奖励 + [主]/[次] 焦点权重应让 r2（双主实体）稳居首位，且已回收伏笔先验分低于未闭合同级行 r1（同忽略近度）
+    // 多实体联合交集奖励 + [主]/[次] 焦点权重应让 r2（双主实体）稳居首位，且时间回溯去近度保护早期带伏笔行 r1 的先验分高于 r2
     const recall = runHybridAlgoRecall_ACU({
       tableData,
       currentInput: '最早沈青和顾宁核对暗记的事',

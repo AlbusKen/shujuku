@@ -987,7 +987,7 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
     }
   });
 
-  it('buildV3ReprocessedDataset_ACU 硬性校验：非标签列 100% 逐字不变、弱模型空标签保留、所有前因严格满足 prevRowOrder < currentRowOrder', () => {
+  it('buildV3ReprocessedDataset_ACU 硬性校验：非标签列 100% 逐字不变、弱模型空标签保留、纯一次性静态标签（不含前因/已回收/未闭合）', () => {
     const pairs: Array<{ name: string; base: Record<string, any>; sheetKey: string }> = [
       { name: 'wasteland', base: buildWastelandDataset_ACU(), sheetKey: 'sheet_w_chronicle' },
       { name: 'fantasy', base: buildFantasyMysteryDataset_ACU(), sheetKey: 'sheet_f_chronicle' },
@@ -1020,18 +1020,10 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
       expect(nextRows[0]).toEqual(baseRows[0]);
 
       const tagColIdx = baseRows[0].indexOf('召回标签');
-      const codeColIdx = baseRows[0].indexOf('编码索引');
       expect(tagColIdx).toBeGreaterThan(0);
-      expect(codeColIdx).toBeGreaterThan(0);
 
-      const rowOrderByCode = new Map<string, number>();
-      for (let r = 1; r < baseRows.length; r += 1) {
-        const code = String(baseRows[r][codeColIdx] ?? '').trim().toUpperCase();
-        rowOrderByCode.set(code, r - 1);
-      }
-
+      const pool = buildConfidencePool_ACU(reprocessed);
       let emptyCount = 0;
-      let causalEdgeCount = 0;
       let arcRowCount = 0;
       let subtextRowCount = 0;
 
@@ -1062,27 +1054,20 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
           continue;
         }
 
-        // 校验前因编码严格存在于语料中且严格满足 prevRowOrder < currentRowOrder（零未来剧透、零自指）
-        const currentOrder = r - 1;
-        const pool = buildConfidencePool_ACU(reprocessed);
+        // 严格遵守用户移除决策：不含前因指针，也不含未闭合/已回收等可变伏笔状态
+        expect(nextTag, `${name} row ${r} 不得包含前因:`).not.toContain('前因:');
+        expect(nextTag, `${name} row ${r} 不得包含伏笔状态:`).not.toContain('伏笔状态:');
+        expect(nextTag, `${name} row ${r} 不得包含已回收`).not.toContain('已回收');
+        expect(nextTag, `${name} row ${r} 不得包含未闭合`).not.toContain('未闭合');
+
         const rowId = String(nRow[0] ?? '');
         const meta = pool.rowMetaByRowId.get(rowId);
         expect(meta).toBeDefined();
-        for (const prevCode of meta?.causalPrevCodes || []) {
-          const prevOrder = rowOrderByCode.get(prevCode.toUpperCase());
-          expect(prevOrder, `${name} row ${rowId} 存在非法前因编码 ${prevCode}`).toBeDefined();
-          expect(
-            prevOrder!,
-            `${name} row ${rowId} 前因 ${prevCode} 违反因果时序 (${prevOrder} >= ${currentOrder})`,
-          ).toBeLessThan(currentOrder);
-          causalEdgeCount += 1;
-        }
         if ((meta?.arcThreads || []).length > 0) arcRowCount += 1;
         if ((meta?.subtextCues || []).length > 0) subtextRowCount += 1;
       }
 
       expect(emptyCount).toBeGreaterThanOrEqual(2);
-      expect(causalEdgeCount).toBeGreaterThan(20);
       expect(arcRowCount).toBeGreaterThan(20);
       expect(subtextRowCount).toBeGreaterThan(30);
     }

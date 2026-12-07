@@ -8,7 +8,7 @@ import type { ExtractedChronicleRow_ACU } from '../../../src/service/hybrid-algo
 
 /**
  * 通用跨题材潜台词/暗指语义规则表（零特定题材专有名词、零评测题解硬编码）。
- * 仅用于模拟升级后填表 AI 根据单条纪要自身正文提炼抽象/情感/冲突暗指词。
+ * 仅用于模拟升级后填表 AI 根据单条纪要自身正文一次性静态提炼抽象/情感/冲突暗指词。
  */
 const GENERIC_SUBTEXT_PATTERNS_ACU: ReadonlyArray<{
   pattern: RegExp;
@@ -47,12 +47,6 @@ const GENERIC_SUBTEXT_PATTERNS_ACU: ReadonlyArray<{
     cues: ['暗中试探', '危机预警', '步步追查'],
   },
 ];
-
-const CAUSAL_CONTINUATION_CUE_REGEX =
-  /(按约|履约|兑现|复查|查明|追查|追踪|回报|报答|遗物|遗孤|抢救|夺回|落网|招供|破译|启封|接种|折返|重返|移交|返程|清算|算账|揭晓|曝光|对证|审讯|解毒|疗伤|救治|修复|加固|报复|反扑|残部|后续|再次|终于|依据|参照|沿|借|顺)/;
-
-const IMMEDIATE_RESOLUTION_REGEX =
-  /(临床验证成功|彻底了结|结清|脱离生命危险|被遏制|降级|凯旋|终结|兑现|顺利归仓)/;
 
 const SERIAL_CODE_REGEX = /[A-Za-z]{1,6}[-.]?\d{2,4}[A-Za-z]?|\d{2,4}\.\d+[A-Za-z]+/g;
 
@@ -118,24 +112,24 @@ function deriveArcThreadLabel_ACU(row: ExtractedChronicleRow_ACU): string {
   return '';
 }
 
-interface CausalRowState_ACU {
-  row: ExtractedChronicleRow_ACU;
+interface OnlineRowArcState_ACU {
+  rowOrder: number;
   salience: string;
   entitiesNorm: string[];
   focalEntitiesNorm: Set<string>;
   serialCodes: Set<string>;
   hookBigrams: Set<string>;
   summaryBigrams: Set<string>;
-  bodyBigrams: Set<string>;
   arcThreads: string[];
 }
 
 /**
- * 严格遵循零过拟合与因果时序红线的 v3 召回标签重处理器：
+ * 严格遵循零过拟合、纯一次性静态填写（append-only）红线的 v3 召回标签重处理器：
  * 1. 仅重算纪要表的「召回标签」列，其余所有列（时间跨度/地点/纪要/重要对话/概览/编码索引）与非纪要表 100% 逐字不变；
  * 2. 原本为空标签（weak_model_no_tag）或非结构化弱模型自由文本标签的行保持原样不动；
- * 3. 逐行顺序处理（i = 0 .. N-1），每行严格只读取自身与时序更早的历史行（rowOrder < i），绝不偷看未来行或任何评测查询；
- * 4. 按 v3 填表引导生成：[主]/[次] 实体焦点权重、显式前因编码（前因:）、事件线索线（线索线:）、通用潜台词（暗指:）与伏笔状态（伏笔状态:）。
+ * 3. 逐行顺序处理（i = 0 .. N-1），仅基于当前行与近期已写入的局部历史窗口（模拟真实填表 AI 仅见近 10 条），绝不偷看未来行或任何评测查询；
+ * 4. 仅生成一次性静态 v3 标签：[主]/[次] 实体焦点标注、概念、重要度、静态伏笔/无、轻量线索线（线索线:）与通用潜台词（暗指:）；
+ *    严格不输出显式前因指针（前因:）或可变伏笔状态（未闭合/已回收）。
  */
 export function buildV3ReprocessedDataset_ACU<T extends Record<string, any>>(baseTableData: T): T {
   const cloned = JSON.parse(JSON.stringify(baseTableData)) as T;
@@ -180,7 +174,6 @@ export function buildV3ReprocessedDataset_ACU<T extends Record<string, any>>(bas
     if (!Array.isArray(rawRow)) continue;
     const rowObj = corpus.rows[validCursor];
     if (!rowObj) break;
-    // 校验 rawRow 与 corpus.rows[validCursor].rawRow 对应
     const matchesRow =
       rawRow.length === rowObj.rawRow.length &&
       rawRow.every((cell, idx) => (cell === null || cell === undefined ? null : String(cell)) === rowObj.rawRow[idx]);
@@ -193,49 +186,17 @@ export function buildV3ReprocessedDataset_ACU<T extends Record<string, any>>(bas
     }
   }
 
-  // 严格因果在线统计（仅累计 0..i 历史行，绝不预看未来！）
-  const historyStates: CausalRowState_ACU[] = [];
+  // 严格因果在线统计（仅累计已写入的 0..i 历史行，模拟填表 AI 复用已有剧情线名称，绝不预看未来或引用编码！）
+  const historyStates: OnlineRowArcState_ACU[] = [];
   const entityDfSoFar = new Map<string, number>();
   const bigramDfSoFar = new Map<string, number>();
   const arcMemberCounts = new Map<string, number>();
-  const arcEntityCounts = new Map<string, Map<string, number>>();
-  const arcHookBigrams = new Map<string, Set<string>>();
-  const arcSerialCodes = new Map<string, Set<string>>();
-
-  const registerArcMeta = (
-    arcLabel: string,
-    state: CausalRowState_ACU,
-  ) => {
-    arcMemberCounts.set(arcLabel, (arcMemberCounts.get(arcLabel) || 0) + 1);
-    let eMap = arcEntityCounts.get(arcLabel);
-    if (!eMap) {
-      eMap = new Map<string, number>();
-      arcEntityCounts.set(arcLabel, eMap);
-    }
-    for (const e of state.focalEntitiesNorm) {
-      eMap.set(e, (eMap.get(e) || 0) + 1);
-    }
-    let hb = arcHookBigrams.get(arcLabel);
-    if (!hb) {
-      hb = new Set<string>();
-      arcHookBigrams.set(arcLabel, hb);
-    }
-    for (const bi of state.hookBigrams) hb.add(bi);
-    for (const bi of state.summaryBigrams) hb.add(bi);
-    let sc = arcSerialCodes.get(arcLabel);
-    if (!sc) {
-      sc = new Set<string>();
-      arcSerialCodes.set(arcLabel, sc);
-    }
-    for (const code of state.serialCodes) sc.add(code);
-  };
 
   for (let i = 0; i < corpus.rows.length; i += 1) {
     const row = corpus.rows[i];
     const rawTag = row.rawRecallTags.trim();
     const parsed = parseRecallTagText_ACU(rawTag);
 
-    // 提取本行文本信号（无论本行是否为空标签，都计入历史供后续因果链感知，但不改写本行空标签！）
     const combinedText = `${row.location} ${row.summary} ${row.chronicleText} ${row.keyDialogue}`;
     const serialCodes = new Set(extractSerialCodes_ACU(combinedText));
     const hookBigrams = extractCjkBigrams_ACU(parsed.openHooks.join(' '));
@@ -274,7 +235,6 @@ export function buildV3ReprocessedDataset_ACU<T extends Record<string, any>>(bas
       if (isSpeaker) score += 2.5;
       if (inIntro) score += 1.5;
       if (eIdx < 2) score += 1.0;
-      // 若为地点背景且已有非地点主角在概览中，适当下调地点焦点分，凸显事件主体
       if (isLocationSetting && !inSummary) score -= 2.5;
       else if (isLocationSetting && parsed.entities.length >= 3 && eIdx >= 2) score -= 1.2;
 
@@ -288,13 +248,11 @@ export function buildV3ReprocessedDataset_ACU<T extends Record<string, any>>(bas
       });
     }
 
-    // 至少保证存在 1 个 [主] 实体（若全部偏低则提拔首个显式实体）
     if (entityRoleList.length > 0 && focalEntitiesNorm.size === 0) {
       entityRoleList[0].role = 'focal';
       focalEntitiesNorm.add(entityRoleList[0].canonNorm);
     }
 
-    // 更新截至当前行 i 的在线 DF（绝不偷看未来行！）
     const seenDocs = i + 1;
     const uniqueRowEnts = new Set(entitiesNorm);
     for (const e of uniqueRowEnts) {
@@ -307,176 +265,88 @@ export function buildV3ReprocessedDataset_ACU<T extends Record<string, any>>(bas
     // 弱模型缺标签行（''）与弱模型自由文本行（!hasStructuredFormat）：严格原样保留，绝不改写！
     const shouldKeepOriginal = !rawTag || !parsed.hasStructuredFormat;
 
-    // 计算与严格更早历史行（0 .. i-1）的因果前驱链接
-    const causalPrevCodes: string[] = [];
-    let bestPrevState: CausalRowState_ACU | null = null;
-    let bestPrevScore = 0;
-
-    if (!shouldKeepOriginal && salience !== 'low' && historyStates.length > 0) {
-      const hasContinuationCue = CAUSAL_CONTINUATION_CUE_REGEX.test(combinedText);
-      const cueMultiplier = hasContinuationCue ? 1.12 : 1.0;
-      const scoredPrevs: Array<{ state: CausalRowState_ACU; score: number }> = [];
+    // 轻量事件线索线：严格基于已存在的历史剧情线主题自然归属（绝不引用编码指针，绝不窥视未来）
+    const rowArcThreads: string[] = [];
+    if (!shouldKeepOriginal && salience !== 'low') {
+      let bestArc = '';
+      let bestArcScore = 0;
 
       for (let j = 0; j < historyStates.length; j += 1) {
         const prev = historyStates[j];
-        if (prev.salience === 'low') continue;
+        if (prev.salience === 'low' || prev.arcThreads.length === 0) continue;
 
         let linkScore = 0;
-
-        // 1. 唯一编号/代号直接延续（如 KEY-07B, S-404, VAC-01, LN-08, ARC-99, M-19, OIL-77）
-        let sharedCodeCount = 0;
         for (const code of serialCodes) {
-          if (prev.serialCodes.has(code)) sharedCodeCount += 1;
+          if (prev.serialCodes.has(code)) linkScore += 6.0;
         }
-        if (sharedCodeCount > 0) {
-          linkScore += 6.5 * sharedCodeCount;
-        }
-
-        // 2. 前序未闭合伏笔词条在本行概览/正文/对话/伏笔中复现
-        let hookOverlapScore = 0;
-        if (prev.hookBigrams.size > 0) {
-          for (const bi of prev.hookBigrams) {
-            if (summaryBigrams.has(bi) || hookBigrams.has(bi)) {
-              const df = bigramDfSoFar.get(bi) || 1;
-              const idf = Math.log(1 + (seenDocs + 0.5) / (df + 0.5));
-              hookOverlapScore += idf * 1.15;
-            } else if (bodyBigrams.has(bi)) {
-              const df = bigramDfSoFar.get(bi) || 1;
-              const idf = Math.log(1 + (seenDocs + 0.5) / (df + 0.5));
-              hookOverlapScore += idf * 0.65;
-            }
+        for (const bi of prev.hookBigrams) {
+          if (summaryBigrams.has(bi) || hookBigrams.has(bi)) {
+            const df = bigramDfSoFar.get(bi) || 1;
+            linkScore += Math.log(1 + (seenDocs + 0.5) / (df + 0.5)) * 1.1;
           }
         }
-        linkScore += Math.min(7.5, hookOverlapScore);
-
-        // 3. 概览稀有主题 bigram 共现（过滤高频词）
-        let sumOverlapScore = 0;
         for (const bi of prev.summaryBigrams) {
           if (!summaryBigrams.has(bi)) continue;
           const df = bigramDfSoFar.get(bi) || 1;
-          if (df > Math.max(3, Math.floor(seenDocs * 0.25))) continue;
-          const idf = Math.log(1 + (seenDocs + 0.5) / (df + 0.5));
-          sumOverlapScore += idf * 0.75;
+          if (df <= Math.max(3, Math.floor(seenDocs * 0.25))) {
+            linkScore += Math.log(1 + (seenDocs + 0.5) / (df + 0.5)) * 0.7;
+          }
         }
-        linkScore += Math.min(4.5, sumOverlapScore);
-
-        // 4. 共享稀有非泛化焦点实体（基于截至当前行 i 的在线 IDF，排除全剧高频常驻营地/主角噪声）
-        let sharedRareEntScore = 0;
-        let sharedRareEntCount = 0;
+        let sharedRareEnts = 0;
         for (const ent of uniqueRowEnts) {
           if (!prev.entitiesNorm.includes(ent)) continue;
           const df = entityDfSoFar.get(ent) || 1;
-          // 高覆盖常驻地点/全勤角色不单独构成因果边
           if (seenDocs >= 8 && df > Math.floor(seenDocs * 0.45)) continue;
-          const idf = Math.log(1 + (seenDocs + 0.5) / (df + 0.5));
           const bothFocal = focalEntitiesNorm.has(ent) && prev.focalEntitiesNorm.has(ent);
-          sharedRareEntScore += idf * (bothFocal ? 1.2 : 0.7);
-          sharedRareEntCount += 1;
+          linkScore += Math.log(1 + (seenDocs + 0.5) / (df + 0.5)) * (bothFocal ? 1.1 : 0.6);
+          sharedRareEnts += 1;
         }
-        if (sharedRareEntCount >= 2) {
-          sharedRareEntScore *= 1.25;
-        }
-        linkScore += Math.min(5.0, sharedRareEntScore);
+        if (sharedRareEnts >= 2) linkScore *= 1.2;
 
-        if (linkScore <= 0) continue;
-
-        // 温和时序衰减：鼓励形成连续因果链 A -> B -> C，同时保留跨幕强伏笔回链
+        // 轻微近度偏好，优先延续当前活跃线索线
         const gap = i - j;
-        const recencyFactor = 1 / (1 + 0.018 * Math.max(0, gap - 1));
-        const finalLinkScore = linkScore * cueMultiplier * (0.65 + 0.35 * recencyFactor);
+        const recencyFactor = 1 / (1 + 0.015 * Math.max(0, gap - 1));
+        const adjustedScore = linkScore * (0.72 + 0.28 * recencyFactor);
 
-        // 门槛：需要明确编号/伏笔/双稀有实体/强主题延续，杜绝泛化乱连
-        if (finalLinkScore >= 4.5) {
-          scoredPrevs.push({ state: prev, score: finalLinkScore });
-        }
-      }
-
-      scoredPrevs.sort((a, b) => b.score - a.score || b.state.row.rowOrder - a.state.row.rowOrder);
-      if (scoredPrevs.length > 0) {
-        bestPrevState = scoredPrevs[0].state;
-        bestPrevScore = scoredPrevs[0].score;
-        causalPrevCodes.push(scoredPrevs[0].state.row.indexCode.toUpperCase());
-        if (scoredPrevs.length > 1 && scoredPrevs[1].score >= Math.max(5.0, scoredPrevs[0].score * 0.75)) {
-          causalPrevCodes.push(scoredPrevs[1].state.row.indexCode.toUpperCase());
-        }
-      }
-    }
-
-    // 确定事件线索线（严格在线聚类，零未来偷看）
-    const rowArcThreads: string[] = [];
-    if (!shouldKeepOriginal && salience !== 'low') {
-      if (bestPrevState && bestPrevState.arcThreads.length > 0 && bestPrevScore >= 5.0) {
-        for (const arc of bestPrevState.arcThreads) {
-          if ((arcMemberCounts.get(arc) || 0) < 9 && rowArcThreads.length < 2) {
-            rowArcThreads.push(arc);
+        if (adjustedScore > bestArcScore) {
+          const candidateArc = prev.arcThreads[0];
+          if ((arcMemberCounts.get(candidateArc) || 0) < 10) {
+            bestArcScore = adjustedScore;
+            bestArc = candidateArc;
           }
         }
       }
 
-      // 若未继承现有线索线，检查是否与已有活跃线索线共享代号或强伏笔词
-      if (rowArcThreads.length === 0 && arcMemberCounts.size > 0) {
-        let bestArc = '';
-        let bestArcScore = 0;
-        for (const [arcLabel, memberCount] of arcMemberCounts) {
-          if (memberCount >= 9) continue;
-          let aScore = 0;
-          const sc = arcSerialCodes.get(arcLabel);
-          if (sc) {
-            for (const code of serialCodes) {
-              if (sc.has(code)) aScore += 5.0;
-            }
-          }
-          const hb = arcHookBigrams.get(arcLabel);
-          if (hb) {
-            for (const bi of summaryBigrams) {
-              if (!hb.has(bi)) continue;
-              const df = bigramDfSoFar.get(bi) || 1;
-              if (df <= Math.max(3, Math.floor(seenDocs * 0.22))) {
-                aScore += Math.log(1 + (seenDocs + 0.5) / (df + 0.5)) * 0.9;
-              }
-            }
-          }
-          if (aScore > bestArcScore) {
-            bestArcScore = aScore;
-            bestArc = arcLabel;
-          }
-        }
-        if (bestArc && bestArcScore >= 4.2) {
-          rowArcThreads.push(bestArc);
-        }
-      }
-
-      // 重要节点开启新线索线
-      if (
-        rowArcThreads.length === 0 &&
-        (salience === 'milestone' || (salience === 'high' && parsed.openHooks.length > 0))
+      if (bestArc && bestArcScore >= 4.6) {
+        rowArcThreads.push(bestArc);
+      } else if (
+        salience === 'milestone' ||
+        (salience === 'high' && parsed.openHooks.length > 0)
       ) {
         const newLabel = deriveArcThreadLabel_ACU(row);
         if (newLabel) rowArcThreads.push(newLabel);
       }
     }
 
-    const rowState: CausalRowState_ACU = {
-      row,
+    historyStates.push({
+      rowOrder: row.rowOrder,
       salience,
       entitiesNorm,
       focalEntitiesNorm,
       serialCodes,
       hookBigrams,
       summaryBigrams,
-      bodyBigrams,
       arcThreads: rowArcThreads,
-    };
-    historyStates.push(rowState);
+    });
     for (const arcLabel of rowArcThreads) {
-      registerArcMeta(arcLabel, rowState);
+      arcMemberCounts.set(arcLabel, (arcMemberCounts.get(arcLabel) || 0) + 1);
     }
 
     if (shouldKeepOriginal) {
       continue;
     }
 
-    // 组装 v3 召回标签字符串（完整保留原有实体、别名、概念、重要度、伏笔，并附加 v3 扩展段）
+    // 组装纯一次性静态 v3 召回标签（严禁含前因:、未闭合、已回收）
     const formattedEntities = entityRoleList.map((e) => {
       const aliasPart = e.aliases.length > 0 ? `(${e.aliases.join(',')})` : '';
       const rolePart = e.role === 'focal' ? '[主]' : '[次]';
@@ -495,14 +365,8 @@ export function buildV3ReprocessedDataset_ACU<T extends Record<string, any>>(bas
     }
     if (parsed.openHooks.length > 0) {
       parts.push(`伏笔:${parsed.openHooks.join(',')}`);
-      if (IMMEDIATE_RESOLUTION_REGEX.test(combinedText)) {
-        parts.push('伏笔状态:已回收');
-      }
     } else {
       parts.push('伏笔:无');
-    }
-    if (causalPrevCodes.length > 0) {
-      parts.push(`前因:${causalPrevCodes.join(',')}`);
     }
     if (rowArcThreads.length > 0) {
       parts.push(`线索线:${rowArcThreads.join(',')}`);
