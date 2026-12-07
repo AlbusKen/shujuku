@@ -4,10 +4,7 @@
  * 供剧情推进标签提取、交火/向量召回关键词解析、Agent 决策与 Skillify 等全召回通道复用。
  */
 
-const SELF_CLOSING_THINKING_TAG_REGEX_ACU = /<(?:think|thinking|thought)(?:\s[^>]*)?\/\s*>/gi;
-const CLOSED_THINKING_BLOCK_REGEX_ACU = /<(think|thinking|thought)(?:\s[^>]*)?>[\s\S]*?<\/\s*\1\s*>/gi;
-const UNCLOSED_THINKING_TAIL_REGEX_ACU = /<(?:think|thinking|thought)(?:\s[^>]*)?>[\s\S]*$/i;
-const ORPHAN_THINKING_CLOSE_TAG_REGEX_ACU = /<\/\s*(?:think|thinking|thought)\s*>/gi;
+const THINKING_TAG_TOKEN_REGEX_ACU = /<(?:(\/)\s*(thinking|thought|think)\s*|(thinking|thought|think)(?:\s[^>]*)?\/?)>/gi;
 
 const UI_NOISE_BLOCK_PATTERNS_ACU: RegExp[] = [
   /<StatusPlaceHolderImpl(?:\s[^>]*)?>[\s\S]*?<\/\s*StatusPlaceHolderImpl\s*>/gi,
@@ -18,32 +15,65 @@ const UI_NOISE_BLOCK_PATTERNS_ACU: RegExp[] = [
 
 /**
  * 剥离文本中的所有思考块（<think> / <thinking> / <thought>）：
- * - 大小写不敏感，容忍开标签属性与开闭标签内多余空白；
- * - 循环剥离嵌套或连续出现的思考块；
+ * - 大小写不敏感，容忍开标签属性、自闭合标签与闭合标签内多余空白；
+ * - 使用线性时间栈扫描器，准确剥离同标签/跨标签嵌套思考块与连续思考块；
  * - 正确处理未闭合尾部思考块（保留前置正文；整段均在未闭合思考块内时返回空串）；
  * - 清理孤立闭合思考标签，不误杀正常正文。
  */
 export function stripThinkingBlocks_ACU(text: string): string {
   if (!text) return '';
-  let current = String(text);
+  const source = String(text);
+  const stack: string[] = [];
+  let out = '';
+  let cursor = 0;
 
-  // 先剥离自闭合思考标签，避免被误判为未闭合开标签而吞掉后续正文
-  current = current.replace(SELF_CLOSING_THINKING_TAG_REGEX_ACU, '');
+  THINKING_TAG_TOKEN_REGEX_ACU.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = THINKING_TAG_TOKEN_REGEX_ACU.exec(source)) !== null) {
+    const token = match[0];
+    const tokenStart = match.index;
+    const tokenEnd = tokenStart + token.length;
+    const isClose = match[1] === '/';
 
-  // 循环剥离完整闭合的思考块（兼容嵌套）
-  for (let pass = 0; pass < 16; pass += 1) {
-    const next = current.replace(CLOSED_THINKING_BLOCK_REGEX_ACU, '');
-    if (next === current) break;
-    current = next;
+    if (isClose) {
+      const closeTag = String(match[2] || '').toLowerCase();
+      if (stack.length === 0) {
+        // 顶层孤立闭合标签：保留前面正文并跳过该闭合标签
+        out += source.slice(cursor, tokenStart);
+        cursor = tokenEnd;
+        continue;
+      }
+      const matchIdx = stack.lastIndexOf(closeTag);
+      if (matchIdx >= 0) {
+        stack.length = matchIdx;
+        if (stack.length === 0) {
+          cursor = tokenEnd;
+        }
+      }
+      continue;
+    }
+
+    const isSelfClosing = /\/\s*>$/.test(token);
+    if (isSelfClosing) {
+      if (stack.length === 0) {
+        out += source.slice(cursor, tokenStart);
+        cursor = tokenEnd;
+      }
+      continue;
+    }
+
+    const openTag = String(match[3] || '').toLowerCase();
+    if (stack.length === 0) {
+      out += source.slice(cursor, tokenStart);
+    }
+    stack.push(openTag);
   }
 
-  // 剥离尾部未闭合思考块（保留其前面的正文；若整段处于思考块内则清空）
-  current = current.replace(UNCLOSED_THINKING_TAIL_REGEX_ACU, '');
+  if (stack.length === 0) {
+    out += source.slice(cursor);
+  }
 
-  // 清理残留孤立闭合标签
-  current = current.replace(ORPHAN_THINKING_CLOSE_TAG_REGEX_ACU, '');
-
-  return current.trim();
+  return out.trim();
 }
 
 /**

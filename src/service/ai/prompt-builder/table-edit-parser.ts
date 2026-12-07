@@ -14,16 +14,15 @@ import { sanitizeJsonPipeline_ACU, coerceLooseRowObject_ACU } from './json-sanit
 import { isSqliteMode } from '../../table/storage-mode';
 import { stripJsonCommentsPreservingStrings_ACU } from '../../../shared/json-helpers';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../../shared/stable-row-id-allocator';
+import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
 
   /**
    * 剥离模型思考块（<think> / <thinking> / <thought>），避免草稿中提及的 <tableEdit> 污染提取。
-   * 同时清除末尾未闭合的思考块开标签，防止截断草稿被误当作正式编辑块。
+   * 复用 shared/text-thinking-utils.ts 的统一剥离器，正确处理自闭合思考标签、嵌套思考块与尾部未闭合思考块。
    */
   export function stripThinkingBlocksForTableEdit_ACU(text: string): string {
     if (typeof text !== 'string' || !text) return '';
-    let stripped = text.replace(/<\s*(think|thinking|thought)(?:\s[^>]*)?>[\s\S]*?<\/\s*\1\s*>/gi, '');
-    stripped = stripped.replace(/<\s*(think|thinking|thought)(?:\s[^>]*)?>[\s\S]*$/i, '');
-    return stripped;
+    return stripThinkingBlocks_ACU(text);
   }
 
   function normalizeAiResponseForTableEditParsing_ACU(text: string) {
