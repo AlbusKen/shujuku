@@ -1024,4 +1024,75 @@ describe('useVisualizerAssistant', () => {
     expect(assistant.canApply.value).toBe(true);
   });
 
+  it('v3 row_id 守卫仅提供 missingRowIds（无前后行数）时准确展示缺失行且绝不显示 -1', async () => {
+    const { buildVisualizerAssistantHighRiskItems } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerAssistant');
+    const items = buildVisualizerAssistantHighRiskItems({
+      compileResult: { diff: {}, highRiskItems: [] },
+      session: {
+        v3RowIdGuardFindings: [{
+          code: 'row_id_set_reduction',
+          sheetKey: 'sheet_a',
+          missingRowIds: ['2', '3'],
+        }],
+      },
+    } as any, 'sheet_a');
+
+    expect(items).toHaveLength(1);
+    expect(items[0]?.label).toContain('sheet_a');
+    expect(items[0]?.label).toContain('缺失 2 行');
+    expect(items[0]?.label).toContain('2, 3');
+    expect(items[0]?.label).not.toContain('-1');
+  });
+
+  it('v3 row_id 守卫同时提供前后行数与 missingRowIds 时完整展示缩减信息', async () => {
+    const { buildVisualizerAssistantHighRiskItems } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerAssistant');
+    const items = buildVisualizerAssistantHighRiskItems({
+      compileResult: { diff: {}, highRiskItems: [] },
+      session: {
+        v3RowIdGuardFindings: [{
+          code: 'row_id_set_reduction',
+          sheetKey: 'sheet_a',
+          beforeRowCount: 5,
+          afterRowCount: 3,
+          missingRowIds: ['4', '5'],
+        }],
+      },
+    } as any, 'sheet_a');
+
+    expect(items).toHaveLength(1);
+    expect(items[0]?.label).toContain('行数由 5 缩减到 3');
+    expect(items[0]?.label).toContain('缺失 2 行');
+    expect(items[0]?.label).not.toContain('-1');
+  });
+
+  it('多轮 priorTurns 会限制历史窗口并压缩超长 rawText，防止上下文无限膨胀', async () => {
+    const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+    const { useVisualizerAssistant } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerAssistant');
+    const visualizer = useVisualizerStore();
+    visualizer.loadSnapshot({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_a: { uid: 'sheet_a', name: 'A表', orderNo: 0, content: [[null, '姓名'], [null, 'A']] },
+    }, ['sheet_a']);
+
+    const hugeRaw = `<templateAssistantDraft>{"summary":"超长草稿","padding":"${'x'.repeat(5000)}"}</templateAssistantDraft>`;
+    mockRunSession.mockImplementation(async (input: any) => buildResult(input, {
+      aiRawText: hugeRaw,
+      draft: { summary: `摘要-${input.userRequest}` },
+    }));
+
+    const assistant = useVisualizerAssistant();
+    for (let i = 1; i <= 8; i += 1) {
+      assistant.userRequest.value = `第${i}轮`;
+      await assistant.run();
+    }
+
+    const lastCallInput = mockRunSession.mock.calls[mockRunSession.mock.calls.length - 1]?.[0];
+    expect(lastCallInput.priorTurns).toHaveLength(6);
+    expect(lastCallInput.priorTurns[0]?.user).toBe('第2轮');
+    expect(lastCallInput.priorTurns[5]?.user).toBe('第7轮');
+    // 超长 rawText 已被压缩为摘要而非透传 5000+ 字符原始 JSON
+    expect(lastCallInput.priorTurns[5]?.assistant).toContain('[历史草稿摘要] 摘要-第7轮');
+    expect(String(lastCallInput.priorTurns[5]?.assistant || '').length).toBeLessThan(1000);
+  });
+
 });
