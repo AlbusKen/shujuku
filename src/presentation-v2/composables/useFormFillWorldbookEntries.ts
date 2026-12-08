@@ -6,7 +6,7 @@
  *   - usePlot…：plotSettings.plotWorldbookConfig.enabledEntries（剧情推进）
  *   - 本文件：worldbookConfig.enabledEntries（填表 / 提示词附带）
  *
- * 同样过滤掉数据库生成条目和包含屏蔽关键词的条目，避免误开关。
+ * 同样过滤掉数据库生成条目，避免误开关。
  */
 import { ref, shallowRef } from 'vue';
 import { getLorebookEntriesByNames_ACU } from '../../service/worldbook/pipeline';

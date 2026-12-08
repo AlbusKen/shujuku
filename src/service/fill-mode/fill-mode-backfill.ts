@@ -19,7 +19,7 @@ import {
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { beginNoticeTask_ACU } from '../../shared/notice-hub';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
-import { callAIWithResolvedPreset_ACU } from '../ai/api-call';
+import { callAIWithResolvedPreset_ACU, requireResolvedApiPreset_ACU } from '../ai/api-call';
 import { getCurrentFlightModeState_ACU, stageFlightModeHiddenRowIds_ACU } from '../flight-mode/flight-mode-state';
 import {
   HYBRID_CHRONICLE_COLUMN_ALIASES_ACU,
@@ -433,7 +433,9 @@ export function resolveBackfillApiPreset_ACU(preferredSheetNames: string[]): Ret
   if (!presetName) {
     presetName = String(settings_ACU?.tableApiPreset || '').trim();
   }
-  return resolveApiConfigByPreset_ACU(presetName);
+  const resolved = resolveApiConfigByPreset_ACU(presetName);
+  requireResolvedApiPreset_ACU(presetName, resolved);
+  return resolved;
 }
 
 function defaultBackfillAiCaller_ACU(

@@ -110,9 +110,13 @@ vi.mock('../../src/data/repositories/chat-message-data-repo', () => ({
   readIsolatedTagData_ACU: () => null,
 }));
 
-vi.mock('../../src/service/ai/api-call', () => ({
-  callAIWithResolvedPreset_ACU: h.callAi,
-}));
+vi.mock('../../src/service/ai/api-call', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/ai/api-call')>();
+  return {
+    ...actual,
+    callAIWithResolvedPreset_ACU: h.callAi,
+  };
+});
 
 vi.mock('../../src/service/table/table-update-commit', () => ({
   runTableUpdateCommit_ACU: h.tableCommit,
@@ -405,6 +409,15 @@ describe('fill-mode-backfill 纯逻辑：分批、并发池、预设解析与零
     h.settings.tableApiPresetOverridesByName = { 大总结: 'summary-override-preset' };
     expect(resolveBackfillApiPreset_ACU(['大总结', '纪要表']).apiConfig.model).toBe('summary-model');
     expect(resolveBackfillApiPreset_ACU(['纪要表']).apiConfig.model).toBe('db-model');
+  });
+
+  it('resolveBackfillApiPreset_ACU 指定不存在的预设时 fail-closed 明确报错', () => {
+    h.settings.tableApiPreset = 'deleted-db-preset';
+    expect(() => resolveBackfillApiPreset_ACU(['纪要表'])).toThrow(/deleted-db-preset/);
+
+    h.settings.tableApiPreset = 'db-preset';
+    h.settings.tableApiPresetOverridesByName = { 大总结: 'missing-override-preset' };
+    expect(() => resolveBackfillApiPreset_ACU(['大总结', '纪要表'])).toThrow(/missing-override-preset/);
   });
 
   it('补充填表提示词严格仅包含纪要表紧凑行数据，绝不携带聊天上下文、用户输入、世界书或其他业务表', () => {

@@ -45,7 +45,6 @@ import { usePlotWorldbookConfig } from '../composables/usePlotWorldbookConfig';
 import { usePlotWorldbookEntries } from '../composables/usePlotWorldbookEntries';
 import { useChatChangedTick } from '../composables/useChatChangedListener';
 import { beginNoticeTask_ACU } from '../../shared/notice-hub';
-import { runWorldbookAutoSelectForTarget_ACU } from '../../service/worldbook/worldbook-auto-select';
 import { fillModeCopy } from '../copy/fill-mode-copy';
 import { plotCopy } from '../copy/plot-copy';
 
@@ -98,6 +97,9 @@ async function onAutoOptimizePlotEntries(): Promise<void> {
   });
   try {
     const bookNames = await plotWorldbook.resolveBookNames();
+    const { runWorldbookAutoSelectForTarget_ACU } = await import(
+      '../../service/worldbook/worldbook-auto-select'
+    );
     const res = await runWorldbookAutoSelectForTarget_ACU('plot', { bookNames });
     if (res.ok && res.result) {
       task.end({

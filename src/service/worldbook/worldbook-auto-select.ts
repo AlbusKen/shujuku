@@ -10,7 +10,10 @@
  */
 
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
-import { getCurrentCharacterWorldbookBinding_ACU } from '../../data/gateways/worldbook-gateway';
+import {
+  getCurrentCharacterWorldbookBinding_ACU,
+  getLorebookEntries_ACU,
+} from '../../data/gateways/worldbook-gateway';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { buildWorldbookEntryDisplayLabel_ACU } from '../../shared/agent-worldbook-comment';
 import {
@@ -28,7 +31,6 @@ import { getCurrentCharacterScopeKey_ACU, resolveCurrentCharacterScope_ACU } fro
 import { getCharacterWorldbookAutoSelectRecord_ACU } from '../settings/settings-readers';
 import { applyPlotWorldbookSelectionForCurrentCharacter_ACU } from '../settings/settings-service';
 import { withSettingsWrite_ACU, type SettingsWriteResult_ACU } from '../settings/settings-write-service';
-import { getLorebookEntriesByNames_ACU } from './pipeline';
 
 export type WorldbookAutoSelectTarget_ACU = 'fill' | 'plot';
 
@@ -115,9 +117,8 @@ function normalizeUniqueBookNames_ACU(names: unknown): string[] {
 export function isDatabaseGeneratedWorldbookEntryForAutoSelect_ACU(entry: any): boolean {
   if (!entry || typeof entry !== 'object') return false;
   const raw = String(entry.comment || entry.name || '').trim();
-  const withoutIsolation = raw.replace(/^ACU-\[[^\]]+\]-/, '');
-  if (withoutIsolation.trim().startsWith('外部导入-')) return false;
-  const normalized = withoutIsolation.replace(/^外部导入-(?:[^-]+-)?/, '');
+  const normalized = raw.replace(/^ACU-\[[^\]]+\]-/, '').trim();
+  if (normalized.startsWith('外部导入-')) return false;
   return (
     normalized.startsWith('TavernDB-ACU-OutlineTable')
     || normalized.startsWith('TavernDB-ACU-')
@@ -248,6 +249,24 @@ function buildCandidatesForBooks_ACU(
   return { target, bookNames: [...bookNames], candidates };
 }
 
+async function loadLorebookEntriesByNames_ACU(bookNames: string[]): Promise<Record<string, any[]>> {
+  const uniqueNames = normalizeUniqueBookNames_ACU(bookNames);
+  if (uniqueNames.length === 0) return {};
+  const entriesMap: Record<string, any[]> = {};
+  await Promise.all(
+    uniqueNames.map(async (bookName) => {
+      try {
+        const entries = await getLorebookEntries_ACU(bookName);
+        entriesMap[bookName] = Array.isArray(entries) ? entries : [];
+      } catch (error) {
+        logWarn_ACU(`[WorldbookAutoSelect] 读取世界书 "${bookName}" 条目失败，跳过该书:`, error);
+        entriesMap[bookName] = [];
+      }
+    }),
+  );
+  return entriesMap;
+}
+
 async function resolveTargetPlans_ACU(
   charKey: string,
   targets: WorldbookAutoSelectTarget_ACU[],
@@ -286,7 +305,7 @@ async function resolveTargetPlans_ACU(
 
   const allBookNames = normalizeUniqueBookNames_ACU([...fillBookNames, ...plotBookNames]);
   const entriesMap = allBookNames.length > 0
-    ? ((await getLorebookEntriesByNames_ACU(allBookNames)) as Record<string, any[]>)
+    ? await loadLorebookEntriesByNames_ACU(allBookNames)
     : {};
 
   return {

@@ -185,6 +185,7 @@ const extensionConfig = {
   output: {
     file: 'dist/extension/index.js',
     format: 'es',
+    inlineDynamicImports: true,
     sourcemap: false,
   },
   treeshake: true,

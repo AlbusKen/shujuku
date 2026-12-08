@@ -31,18 +31,12 @@ import {
 } from '../hybrid-algo-recall/hybrid-algo-mode-state';
 import * as hybridAlgoTransition_ACU from '../hybrid-algo-recall/hybrid-algo-mode-transition';
 import type { HybridAlgoModeTransitionResult_ACU } from '../hybrid-algo-recall/hybrid-algo-mode-transition';
-import {
-  commitClassicBigSummaryBackfill_ACU,
-  commitHybridAlgoRecallTagsBackfill_ACU,
-  generateClassicBigSummaryBackfill_ACU,
-  generateHybridAlgoRecallTagsBackfill_ACU,
-  inspectClassicBackfillNeed_ACU,
-  inspectHybridAlgoBackfillNeed_ACU,
-  type BackfillAiCaller_ACU,
-  type ClassicBackfillInspection_ACU,
-  type FillModeBackfillInfo_ACU,
-  type FillModeBackfillProgress_ACU,
-  type HybridAlgoBackfillInspection_ACU,
+import type {
+  BackfillAiCaller_ACU,
+  ClassicBackfillInspection_ACU,
+  FillModeBackfillInfo_ACU,
+  FillModeBackfillProgress_ACU,
+  HybridAlgoBackfillInspection_ACU,
 } from './fill-mode-backfill';
 import {
   isClassicModeActiveForCurrentChat_ACU,
@@ -211,6 +205,14 @@ export async function setCurrentChatFillMode_ACU(
     };
   }
 
+  let backfillModulePromise: Promise<typeof import('./fill-mode-backfill')> | null = null;
+  const loadBackfillModule = () => {
+    if (!backfillModulePromise) {
+      backfillModulePromise = import('./fill-mode-backfill');
+    }
+    return backfillModulePromise;
+  };
+
   // 2. 目标模式前置检查与缺失内容检测（纯内存只读，绝不提前停用旧模式）
   let hybridBackfillInspection: HybridAlgoBackfillInspection_ACU | null = null;
   if (mode === 'hybrid_algo' && !hybridAlgoActive) {
@@ -223,6 +225,7 @@ export async function setCurrentChatFillMode_ACU(
         );
       }
     }
+    const { inspectHybridAlgoBackfillNeed_ACU } = await loadBackfillModule();
     hybridBackfillInspection = inspectHybridAlgoBackfillNeed_ACU(currentJsonTableData_ACU);
     if (!hybridBackfillInspection) {
       return mapHybridAlgoEnableFailure_ACU({ ok: false, reason: 'table_not_loaded' }, currentMode);
@@ -253,6 +256,7 @@ export async function setCurrentChatFillMode_ACU(
         }),
       };
     }
+    const { inspectClassicBackfillNeed_ACU } = await loadBackfillModule();
     classicBackfillInspection = inspectClassicBackfillNeed_ACU(currentJsonTableData_ACU, recentLimit);
     if (!classicBackfillInspection) {
       return {
@@ -329,6 +333,7 @@ export async function setCurrentChatFillMode_ACU(
   let generatedRecallTags: Map<string, string> | null = null;
   if (hybridBackfillInspection && hybridBackfillInspection.missingRows.length > 0) {
     try {
+      const { generateHybridAlgoRecallTagsBackfill_ACU } = await loadBackfillModule();
       const backfillResult = await generateHybridAlgoRecallTagsBackfill_ACU(hybridBackfillInspection, {
         signal: options.signal,
         onProgress: options.onBackfillProgress,
@@ -349,6 +354,7 @@ export async function setCurrentChatFillMode_ACU(
   let generatedBigSummaries: { summaries: string[]; overflowRowIds: string[] } | null = null;
   if (classicBackfillInspection && classicBackfillInspection.overflowRows.length > 0) {
     try {
+      const { generateClassicBigSummaryBackfill_ACU } = await loadBackfillModule();
       const backfillResult = await generateClassicBigSummaryBackfill_ACU(classicBackfillInspection, {
         signal: options.signal,
         onProgress: options.onBackfillProgress,
@@ -412,6 +418,7 @@ export async function setCurrentChatFillMode_ACU(
       };
     }
     if (generatedBigSummaries && generatedBigSummaries.summaries.length > 0) {
+      const { commitClassicBigSummaryBackfill_ACU } = await loadBackfillModule();
       const persisted = await commitClassicBigSummaryBackfill_ACU(
         generatedBigSummaries.summaries,
         generatedBigSummaries.overflowRowIds,
@@ -436,6 +443,7 @@ export async function setCurrentChatFillMode_ACU(
       return mapHybridAlgoEnableFailure_ACU(enabled, resolveCurrentChatFillMode_ACU().mode);
     }
     if (generatedRecallTags && generatedRecallTags.size > 0) {
+      const { commitHybridAlgoRecallTagsBackfill_ACU } = await loadBackfillModule();
       const persisted = await commitHybridAlgoRecallTagsBackfill_ACU(generatedRecallTags);
       if (!persisted.ok) {
         return {

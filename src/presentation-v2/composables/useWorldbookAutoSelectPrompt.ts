@@ -12,11 +12,6 @@ import { subscribeChatRuntimeReloaded_ACU } from '../../shared/chat-runtime-relo
 import { beginNoticeTask_ACU } from '../../shared/notice-hub';
 import { subscribeSettingsDeferredLoadSettled_ACU } from '../../shared/settings-load-readiness';
 import { logWarn_ACU } from '../../shared/utils';
-import {
-  evaluateWorldbookAutoSelectEligibility_ACU,
-  recordWorldbookAutoSelectDeclined_ACU,
-  runWorldbookAutoSelectForCurrentCharacter_ACU,
-} from '../../service/worldbook/worldbook-auto-select';
 import { useDialogStore } from '../stores/dialog-store';
 import { useRootShellStore } from '../stores/root-shell-store';
 
@@ -42,9 +37,11 @@ export function useWorldbookAutoSelectPrompt(): void {
     const chatFileName = String(rawChatFileName ?? '').trim();
     const seq = ++evaluationSeq;
 
+    let autoSelectService: typeof import('../../service/worldbook/worldbook-auto-select');
     let eligibility;
     try {
-      eligibility = await evaluateWorldbookAutoSelectEligibility_ACU();
+      autoSelectService = await import('../../service/worldbook/worldbook-auto-select');
+      eligibility = await autoSelectService.evaluateWorldbookAutoSelectEligibility_ACU();
     } catch (error) {
       logWarn_ACU('[WorldbookAutoSelect] 评估新角色卡世界书优化条件失败:', error);
       return;
@@ -77,7 +74,7 @@ export function useWorldbookAutoSelectPrompt(): void {
       if (unmounted) return;
 
       if (!confirmed) {
-        const declineResult = recordWorldbookAutoSelectDeclined_ACU(eligibility.charKey);
+        const declineResult = autoSelectService.recordWorldbookAutoSelectDeclined_ACU(eligibility.charKey);
         if (!declineResult.ok) {
           logWarn_ACU('[WorldbookAutoSelect] 记录暂不需要状态失败:', declineResult.message);
         }
@@ -89,7 +86,7 @@ export function useWorldbookAutoSelectPrompt(): void {
       });
 
       try {
-        const result = await runWorldbookAutoSelectForCurrentCharacter_ACU({
+        const result = await autoSelectService.runWorldbookAutoSelectForCurrentCharacter_ACU({
           charKey: eligibility.charKey,
           fillPlan: eligibility.fillPlan,
           plotPlan: eligibility.plotPlan,

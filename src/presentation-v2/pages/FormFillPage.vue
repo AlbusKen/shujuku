@@ -402,7 +402,6 @@ import { useTemplateRuntimeChangeTick } from "../composables/useTemplateRuntimeC
 import { useUiCloseGuard } from "../composables/useUiCloseGuard";
 import { useWorldbookSelector } from "../composables/useWorldbookSelector";
 import { beginNoticeTask_ACU } from "../../shared/notice-hub";
-import { runWorldbookAutoSelectForTarget_ACU } from "../../service/worldbook/worldbook-auto-select";
 import { formFillCopy } from "../copy/form-fill-copy";
 import { tableCopy } from "../copy/table-copy";
 import { useDialogStore } from "../stores/dialog-store";
@@ -521,6 +520,9 @@ async function onAutoOptimizeFillEntries(): Promise<void> {
   });
   try {
     const bookNames = await entriesSource.resolveBookNames();
+    const { runWorldbookAutoSelectForTarget_ACU } = await import(
+      "../../service/worldbook/worldbook-auto-select"
+    );
     const res = await runWorldbookAutoSelectForTarget_ACU("fill", { bookNames });
     if (res.ok && res.result) {
       task.end({

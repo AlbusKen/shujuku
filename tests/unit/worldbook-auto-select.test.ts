@@ -25,13 +25,9 @@ const mockApplyPlotSelection = vi.fn(() => {
   return { scopeKey: mockScope.key, outcome: 'restored' as const };
 });
 const mockGetCharBinding = vi.fn(async () => mockCharBinding);
-const mockGetEntriesByNames = vi.fn(async (names: string[]) => {
-  const out: Record<string, any[]> = {};
-  for (const name of names) {
-    out[name] = Array.isArray(mockEntriesByBook[name]) ? mockEntriesByBook[name] : [];
-  }
-  return out;
-});
+const mockGetLorebookEntries = vi.fn(async (bookName: string) => (
+  Array.isArray(mockEntriesByBook[bookName]) ? mockEntriesByBook[bookName] : []
+));
 const mockSetLorebookEntries = vi.fn();
 const mockCreateLorebookEntries = vi.fn();
 const mockDeleteLorebookEntries = vi.fn();
@@ -92,7 +88,7 @@ function resetFixtures(): void {
   mockSaveSettings.mockImplementation(() => mockSaveResult);
   mockApplyPlotSelection.mockClear();
   mockGetCharBinding.mockClear();
-  mockGetEntriesByNames.mockClear();
+  mockGetLorebookEntries.mockClear();
   mockSetLorebookEntries.mockClear();
   mockCreateLorebookEntries.mockClear();
   mockDeleteLorebookEntries.mockClear();
@@ -112,12 +108,10 @@ async function importServiceModule() {
   }));
   vi.doMock('../../src/data/gateways/worldbook-gateway', () => ({
     getCurrentCharacterWorldbookBinding_ACU: mockGetCharBinding,
+    getLorebookEntries_ACU: mockGetLorebookEntries,
     setLorebookEntries_ACU: mockSetLorebookEntries,
     createLorebookEntries_ACU: mockCreateLorebookEntries,
     deleteLorebookEntries_ACU: mockDeleteLorebookEntries,
-  }));
-  vi.doMock('../../src/service/worldbook/pipeline', () => ({
-    getLorebookEntriesByNames_ACU: mockGetEntriesByNames,
   }));
   vi.doMock('../../src/service/settings/character-scope', () => ({
     resolveCurrentCharacterScope_ACU: () => mockScope,
@@ -587,7 +581,6 @@ describe('UI 交互：WorldbookEntryToolbar 手动按钮与 useWorldbookAutoSele
     vi.doUnmock('../../src/service/runtime/state-manager');
     vi.doUnmock('../../src/data/gateways/chat-gateway');
     vi.doUnmock('../../src/data/gateways/worldbook-gateway');
-    vi.doUnmock('../../src/service/worldbook/pipeline');
     vi.doUnmock('../../src/service/settings/character-scope');
     vi.doUnmock('../../src/service/settings/settings-service');
     vi.doUnmock('../../src/service/settings/api-preset-service');

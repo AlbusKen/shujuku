@@ -1,7 +1,7 @@
 /**
  * usePlotWorldbookEntries — 剧情推进世界书条目级启用/禁用
  *
- * 从 service 层加载条目列表，过滤掉数据库生成条目和屏蔽词条目，
+ * 从 service 层加载条目列表，过滤掉数据库生成条目，
  * 暴露 reactive 分组列表 + selectAll / deselectAll / toggleEntry，
  * 持久化到 plotWorldbookConfig.enabledEntries。
  */
