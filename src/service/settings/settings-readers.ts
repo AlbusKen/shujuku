@@ -7,7 +7,7 @@
 
 import { currentJsonTableData_ACU, settings_ACU } from '../runtime/state-manager';
 import { globalMeta_ACU } from '../../data/repositories/profile-repo';
-import { defaultWorldbookConfig_ACU } from '../../shared/defaults';
+import { defaultWorldbookConfig_ACU, type CharacterWorldbookAutoSelectRecord_ACU } from '../../shared/defaults';
 import { deepMerge_ACU, logDebug_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { CHARACTER_SCOPE_DEFAULT_KEY_ACU, getCurrentCharacterScopeKey_ACU, getLegacyChatScopeKey_ACU } from './character-scope';
@@ -71,6 +71,18 @@ export function getCurrentCharSettings_ACU() {
 /** 获取当前角色的世界书配置 */
 export function getCurrentWorldbookConfig_ACU() {
     return getCurrentCharSettings_ACU().worldbookConfig;
+}
+
+/** 读取指定角色卡的世界书自动优化状态记录（纯读取，无副作用）。 */
+export function getCharacterWorldbookAutoSelectRecord_ACU(charKey: string): CharacterWorldbookAutoSelectRecord_ACU | null {
+    const key = String(charKey || '').trim();
+    if (!key) return null;
+    const store = settings_ACU?.worldbookAutoSelectByCharacter;
+    if (!store || typeof store !== 'object' || Array.isArray(store)) return null;
+    const raw = store[key];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (raw.status !== 'optimized' && raw.status !== 'declined') return null;
+    return raw as CharacterWorldbookAutoSelectRecord_ACU;
 }
 
 /**
