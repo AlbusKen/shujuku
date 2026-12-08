@@ -309,9 +309,10 @@ describe('当前对话模式（真实 scoped container 播种）', () => {
     expect(isHybridAlgoRecallEnabledForCurrentChat_ACU()).toBe(getFillModeBehavior_ACU(mode).localAlgoRecall);
   });
 
-  it('偏好未保存时新对话默认 classic，剧情不推进', () => {
-    expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ mode: 'classic', source: 'preferred' });
+  it('偏好未保存时新对话默认 hybrid_algo，剧情不推进且启用本地混合算法召回', () => {
+    expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ mode: 'hybrid_algo', source: 'preferred' });
     expect(isPlotAllowedForCurrentChat_ACU()).toBe(false);
+    expect(isHybridAlgoRecallEnabledForCurrentChat_ACU()).toBe(true);
   });
 
   it('记录按隔离标签区分', () => {

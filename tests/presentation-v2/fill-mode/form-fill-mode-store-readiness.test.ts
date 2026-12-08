@@ -83,7 +83,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
       value: 'hybrid_algo',
       label: FILL_MODE_INTROS.hybrid_algo.label,
     });
-    expect(hybridOpt!.label).toBe('混合算法召回（实验）');
+    expect(hybridOpt!.label).toBe('混合算法召回');
   });
 
   it('经典启用失败时显示 failed，重新启用成功后刷新为 ready', async () => {

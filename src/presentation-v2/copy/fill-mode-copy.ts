@@ -39,7 +39,7 @@ export const FILL_MODE_INTROS: Record<FillMode_ACU, FillModeIntro> = {
     cons: '既要配置向量参数，写正文前也会额外调用一次 AI。',
   },
   hybrid_algo: {
-    label: '混合算法召回（实验）',
+    label: '混合算法召回',
     summary: '在纪要表新增「召回标签」列构建动态可置信池，以本地 5 路纯算法融合重排自动挑出相关纪要（支持普通与零层单楼模式）。',
     pros: '毫秒级（<5ms）本地确定性召回，无需 Embedding/Rerank 或额外 AI 请求，零额外 API 费用与耗时，支持普通与零层单楼模式。',
     cons: '已有纪要的对话切入时需确认后由 AI 分批补充缺失的「召回标签」；极端纯抽象隐喻推理略弱于大模型。',
@@ -71,16 +71,16 @@ export const fillModeCopy = {
         return `无法退出经典表格模式，当前对话仍使用经典表格模式。${error ? `原因：${error}` : ''}`;
       }
       if (reason === 'hybrid_algo_chronicle_not_empty') {
-        return `当前对话的纪要表已有数据，需确认补充缺失的「召回标签」后方可切入「混合算法召回（实验）」。${error ? `详情：${error}` : ''}`;
+        return `当前对话的纪要表已有数据，需确认补充缺失的「召回标签」后方可切入「混合算法召回」。${error ? `详情：${error}` : ''}`;
       }
       if (reason === 'hybrid_algo_zero_layer_locked') {
-        return `当前对话已激活零层单楼模式，禁止切换入或切出「混合算法召回（实验）」。请在开启零层前选好模式，或设为新对话默认偏好后新开对话再启零层。${error ? `详情：${error}` : ''}`;
+        return `当前对话已激活零层单楼模式，禁止切换入或切出「混合算法召回」。请在开启零层前选好模式，或设为新对话默认偏好后新开对话再启零层。${error ? `详情：${error}` : ''}`;
       }
       if (reason === 'hybrid_algo_enable_failed') {
-        return `无法启用混合算法召回（实验），当前对话仍使用「${currentLabel}」。${error ? `原因：${error}` : ''}`;
+        return `无法启用混合算法召回，当前对话仍使用「${currentLabel}」。${error ? `原因：${error}` : ''}`;
       }
       if (reason === 'hybrid_algo_disable_failed') {
-        return `无法退出混合算法召回（实验），当前对话仍使用混合算法召回（实验）。${error ? `原因：${error}` : ''}`;
+        return `无法退出混合算法召回，当前对话仍使用混合算法召回。${error ? `原因：${error}` : ''}`;
       }
       if (reason === 'backfill_failed') {
         return `补充填表未完成，已取消本次切换，当前对话仍保持「${currentLabel}」且表格数据未改动。${error ? `原因：${error}` : ''}`;
@@ -99,10 +99,10 @@ export const fillModeCopy = {
     },
   },
   leaveHybridAlgo: {
-    title: '退出混合算法召回（实验）',
+    title: '退出混合算法召回',
     confirmLabel: '确认隐藏列并切换',
     message(targetLabel: string): string {
-      return `即将切换为「${targetLabel}」。当前纪要表已有数据，切出后系统将自动隐藏「召回标签」列，所有历史纪要与标签数据均完整保留；后续仍可随时切回「混合算法召回（实验）」，仅对新增缺失行补充标签。`;
+      return `即将切换为「${targetLabel}」。当前纪要表已有数据，切出后系统将自动隐藏「召回标签」列，所有历史纪要与标签数据均完整保留；后续仍可随时切回「混合算法召回」，仅对新增缺失行补充标签。`;
     },
   },
   backfillHybridAlgo: {
@@ -155,10 +155,10 @@ export const fillModeCopy = {
     pending(reason: string): string {
       if (reason === 'table_not_loaded') return '表格数据还没加载完成，加载后重新打开聊天或点“重新启用”。';
       if (reason === 'chat_changed') return '启用过程中切换了聊天，请点“重新启用”。';
-      return '混合算法召回（实验）尚未完成纪要表加列，已跳过剧情推进与向量召回。';
+      return '混合算法召回尚未完成纪要表加列，已跳过剧情推进与向量召回。';
     },
     failed(error: string): string {
-      return `混合算法召回（实验）启用失败，已跳过剧情推进与向量召回。原因：${error}`;
+      return `混合算法召回启用失败，已跳过剧情推进与向量召回。原因：${error}`;
     },
   },
   panels: {

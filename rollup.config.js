@@ -23,8 +23,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const BUILD_MODE = process.env.BUILD_MODE || 'userscript';
+const MANIFEST_VERSION = String(JSON.parse(readFileSync(join(__dirname, 'manifest.json'), 'utf8')).version || '').trim();
 const PACKAGE_VERSION = JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version;
-const ACU_BUILD_VERSION = process.env.ACU_BUILD_VERSION || PACKAGE_VERSION;
+const ACU_BUILD_VERSION = process.env.ACU_BUILD_VERSION || MANIFEST_VERSION || PACKAGE_VERSION;
 
 const USER_SCRIPT_BANNER = `// ==UserScript==
 // @name         龙血玄黄·数据库
@@ -80,6 +81,7 @@ function createReplacePlugin() {
     values: {
       'process.env.NODE_ENV': JSON.stringify('production'),
       'globalThis.__ACU_BUILD_VERSION__': JSON.stringify(ACU_BUILD_VERSION),
+      'globalThis.__ACU_MANIFEST_VERSION__': JSON.stringify(MANIFEST_VERSION),
       'globalThis.__ACU_SQLITE_ENGINE__': JSON.stringify(ACU_SQLITE_ENGINE),
       [SQL_WASM_BASE64_GLOBAL]: sqlWasmBase64Value,
       '__ACU_SQLITE_ENGINE_IMPORT__': SQL_WASM_IMPORT_ID,

@@ -25,6 +25,7 @@ import { assertZeroLayerFeatureEnabled_ACU, isZeroLayerFeatureEnabled_ACU } from
 import { installZeroLayerRetirement_ACU } from './zero-layer-retirement';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { subscribeChatRuntimeReloaded_ACU } from '../../shared/chat-runtime-reload-signal';
+import { ACU_PRODUCT_DISPLAY_NAME_ACU } from '../../shared/product-brand';
 
 let runtime_ACU: ZeroLayerRuntime_ACU | null = null;
 let releaseOrdinaryGate_ACU: (() => void) | null = null;
@@ -227,7 +228,7 @@ async function autoActivateZeroLayerIfCardRequires_ACU(): Promise<void> {
     if (warnedNoPresetEpoch_ACU !== epoch) {
       warnedNoPresetEpoch_ACU = epoch;
       try {
-        showToastr_ACU('warning', '当前角色卡需要零层模式：请先在「奶·数据库 I → API」配置一个自定义 API 预设（端点与模型），系统将自动启用。', '零层自动切换');
+        showToastr_ACU('warning', `当前角色卡需要零层模式：请先在「${ACU_PRODUCT_DISPLAY_NAME_ACU} → API」配置一个自定义 API 预设（端点与模型），系统将自动启用。`, '零层自动切换');
       } catch { /* ignore */ }
     }
     return;

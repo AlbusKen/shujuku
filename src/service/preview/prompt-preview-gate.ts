@@ -87,7 +87,7 @@ const FILL_MODE_DISPLAY_LABELS_ACU: Record<string, string> = {
   vector: '向量表格模式',
   llm: 'LLM模型逻辑召回模式',
   crossfire: '交火模式',
-  hybrid_algo: '混合算法召回（实验）',
+  hybrid_algo: '混合算法召回',
 };
 
 function formatFillModeLabel_ACU(fillMode: string): string {

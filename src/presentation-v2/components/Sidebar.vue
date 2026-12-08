@@ -16,7 +16,10 @@
           :aria-label="`${productDisplayName}（连续点击五次打开功能档位设置）`"
           @click="onBrandTitleClick"
         >{{ productDisplayName }}</button>
-        <span class="acu-v2-sidebar__brand-tag">{{ uiMode.modeLabel }}</span>
+        <span class="acu-v2-sidebar__brand-meta">
+          <span class="acu-v2-sidebar__brand-tag">{{ uiMode.modeLabel }}</span>
+          <span class="acu-v2-sidebar__brand-version" data-acu-brand-version="1">{{ productVersionLabel }}</span>
+        </span>
       </span>
     </div>
 
@@ -50,7 +53,7 @@ import { onBeforeUnmount, ref } from 'vue';
 import lightBrandImage from '../assets/brand-modes/light.png';
 import mediumBrandImage from '../assets/brand-modes/medium.png';
 import highBrandImage from '../assets/brand-modes/high.png';
-import { ACU_PRODUCT_DISPLAY_NAME_ACU } from '../../shared/product-brand';
+import { ACU_PRODUCT_DISPLAY_NAME_ACU, ACU_PRODUCT_VERSION_ACU } from '../../shared/product-brand';
 import { acuClearTimeout, acuSetTimeout, type AcuTimerHandle } from '../bootstrap/host-env';
 import { useDialogStore } from '../stores/dialog-store';
 import { useRouterStore } from '../stores/router-store';
@@ -74,6 +77,9 @@ const router = useRouterStore();
 const uiMode = useUiModeStore();
 const dialogStore = useDialogStore();
 const productDisplayName = ACU_PRODUCT_DISPLAY_NAME_ACU;
+const productVersionLabel = /^v/i.test(ACU_PRODUCT_VERSION_ACU)
+  ? ACU_PRODUCT_VERSION_ACU
+  : `v${ACU_PRODUCT_VERSION_ACU}`;
 // 左上角奶龙头像随功能档位切换。
 const brandImages: Record<AcuUiTier, string> = {
   low: lightBrandImage,
@@ -231,11 +237,27 @@ function setActivePage(pageId: string): void {
   color: var(--acu-accent);
 }
 
-.acu-v2-sidebar__brand-tag {
-  display: block;
+.acu-v2-sidebar__brand-meta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--acu-space-150, 6px);
   margin-top: var(--acu-space-075, 3px);
   font-size: var(--acu-font-size-caption, 11px);
+  line-height: 1.25;
   color: var(--acu-text-3);
+}
+
+.acu-v2-sidebar__brand-tag {
+  display: inline-block;
+  min-width: 0;
+}
+
+.acu-v2-sidebar__brand-version {
+  display: inline-block;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+  white-space: nowrap;
 }
 
 .acu-v2-sidebar__group {

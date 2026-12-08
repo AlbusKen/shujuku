@@ -547,7 +547,7 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
   });
 
   it('classic -> hybrid_algo（有 2 条缺少召回标签的纪要）：未确认补充时先门控拦截，绝不提前停用 classic', async () => {
-    await expect(setCurrentChatFillMode_ACU('classic')).resolves.toEqual({ ok: true, mode: 'classic', changed: false });
+    await expect(setCurrentChatFillMode_ACU('classic')).resolves.toEqual({ ok: true, mode: 'classic', changed: true });
     expect(h.container.flightModeByIsolationKey[''].enabled).toBe(true);
 
     // 写入 2 条纪要（均无召回标签）
@@ -578,7 +578,7 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
   });
 
   it('classic ↔ hybrid_algo（0 行）互切全链路成功，状态完全隔离', async () => {
-    await expect(setCurrentChatFillMode_ACU('classic')).resolves.toEqual({ ok: true, mode: 'classic', changed: false });
+    await expect(setCurrentChatFillMode_ACU('classic')).resolves.toEqual({ ok: true, mode: 'classic', changed: true });
     expect(h.container.flightModeByIsolationKey[''].enabled).toBe(true);
 
     // classic -> hybrid_algo（0 行）
@@ -596,7 +596,7 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
   });
 
   it('hybrid_algo -> classic（有 2 条带有效召回标签的纪要）：确认后隐藏列并启用 classic，历史标签完整保留且可直接切回 hybrid_algo', async () => {
-    await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({ ok: true, mode: 'hybrid_algo', changed: true });
+    await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({ ok: true, mode: 'hybrid_algo', changed: false });
     h.tableData.sheet_ji_yao_biao.content.push(
       ['1', '2024-01-01', '营地', '纪要1', '概1', 'AM0001', '实体:主角 | 概念:探索线索 | 重要度:normal | 伏笔:无'],
       ['2', '2024-01-02', '营地', '纪要2', '概2', 'AM0002', '实体:主角 | 概念:资源补给 | 重要度:normal | 伏笔:无'],
@@ -641,7 +641,7 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
   });
 
   it('promoteCurrentChatFillModeForPlotPreset_ACU 在 hybrid_algo 有数据时不静默绕过二次确认', async () => {
-    await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({ ok: true, mode: 'hybrid_algo', changed: true });
+    await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({ ok: true, mode: 'hybrid_algo', changed: false });
     h.tableData.sheet_ji_yao_biao.content.push(
       ['1', '2024-01-01', '营地', '纪要1', '概1', 'AM0001', '实体:主角 | 概念:探索线索 | 重要度:normal | 伏笔:无'],
     );
@@ -660,18 +660,20 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
     expect(h.container.fillModeByIsolationKey[''].mode).toBe('llm');
   });
 
-  it('prompt-preview-gate 与 fill-mode-copy 正确展示混合算法召回（实验）中文名与文案', async () => {
-    await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({ ok: true, mode: 'hybrid_algo', changed: true });
+  it('prompt-preview-gate 与 fill-mode-copy 正确展示混合算法召回中文名与文案', async () => {
+    await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({ ok: true, mode: 'hybrid_algo', changed: false });
 
     const gate = evaluatePromptPreviewGate_ACU();
     expect(gate.tableFill.available).toBe(false);
-    expect(gate.tableFill.blockers[0].reason).toContain('混合算法召回（实验）');
+    expect(gate.tableFill.blockers[0].reason).toContain('混合算法召回');
+    expect(gate.tableFill.blockers[0].reason).not.toContain('实验');
     expect(gate.plot.available).toBe(false);
-    expect(gate.plot.blockers[0].reason).toContain('混合算法召回（实验）');
+    expect(gate.plot.blockers[0].reason).toContain('混合算法召回');
+    expect(gate.plot.blockers[0].reason).not.toContain('实验');
 
-    expect(FILL_MODE_INTROS.hybrid_algo.label).toBe('混合算法召回（实验）');
+    expect(FILL_MODE_INTROS.hybrid_algo.label).toBe('混合算法召回');
     expect(fillModeCopy.reject.message('hybrid_algo_chronicle_not_empty', '经典表格模式')).toContain('纪要表已有数据');
-    expect(fillModeCopy.reject.message('hybrid_algo_zero_layer_locked', '混合算法召回（实验）')).toContain('零层单楼模式');
+    expect(fillModeCopy.reject.message('hybrid_algo_zero_layer_locked', '混合算法召回')).toContain('零层单楼模式');
     expect(fillModeCopy.leaveHybridAlgo.message('LLM模型逻辑召回模式')).toContain('召回标签');
     expect(fillModeCopy.hybridAlgoReadiness.failed('模板异常')).toContain('模板异常');
   });

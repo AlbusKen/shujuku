@@ -1,5 +1,5 @@
 /**
- * FillModePage 集成 — 混合算法召回（实验）选项、4 项参数设置、就绪重试栏、切出二次确认与向量面板隔离
+ * FillModePage 集成 — 混合算法召回选项、4 项参数设置、就绪重试栏、切出二次确认与向量面板隔离
  *
  * @vitest-environment jsdom
  */
@@ -197,7 +197,7 @@ afterEach(() => {
   document.head.innerHTML = '';
 });
 
-describe('FillModePage · 混合算法召回（实验）', () => {
+describe('FillModePage · 混合算法召回', () => {
   it('展示混合算法召回选项、简介文案与 4 项参数设置，且绝不渲染向量配置面板', async () => {
     const { mount, profileRepo, saveGlobalMeta } = await mountFillModePage({ initialMode: 'hybrid_algo' });
 
@@ -477,7 +477,7 @@ describe('FillModePage · 混合算法召回（实验）', () => {
     expect(document.querySelector('[data-acu-fill-mode-intro="hybrid_algo"]')).not.toBeNull();
 
     // 文案不再包含过时的「不能切回 / 无法再切回」限制说法
-    expect(fillModeCopy.leaveClassic.message('混合算法召回（实验）')).not.toContain('不能再切回');
+    expect(fillModeCopy.leaveClassic.message('混合算法召回')).not.toContain('不能再切回');
     expect(fillModeCopy.leaveHybridAlgo.message('经典表格模式')).not.toContain('无法再切回');
     expect(fillModeCopy.panels.mode.selectHint).not.toContain('其他模式不能切换到经典模式');
 

@@ -10,7 +10,7 @@ import { FILL_MODE_PREFERENCES_KEY_ACU, type FillMode_ACU } from '../../src/serv
 export interface FillModeSeed_ACU {
   /** 对话记录；省略或 null 表示无记录。 */
   record?: FillMode_ACU | null;
-  /** 五角星偏好；省略或 null 表示从未保存（默认 classic）。 */
+  /** 五角星偏好；省略或 null 表示从未保存（默认 hybrid_algo）。 */
   preferred?: FillMode_ACU | null;
   /** 经典方案内部的飞行开关。 */
   flightEnabled?: boolean;

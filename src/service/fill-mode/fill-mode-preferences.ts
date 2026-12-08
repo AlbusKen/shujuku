@@ -25,6 +25,7 @@ export {
 
 export type FillMode_ACU = 'classic' | 'vector' | 'llm' | 'crossfire' | 'hybrid_algo';
 export const FILL_MODES_ACU: readonly FillMode_ACU[] = ['classic', 'vector', 'llm', 'crossfire', 'hybrid_algo'];
+export const DEFAULT_FILL_MODE_ACU: FillMode_ACU = 'hybrid_algo';
 export const FILL_MODE_PREFERENCES_KEY_ACU = 'formFillPreferencesGlobal';
 export const CLASSIC_RECENT_CHRONICLE_ROWS_DEFAULT_ACU = 15;
 export const VECTOR_RESULT_COUNT_DEFAULT_ACU = 30;
@@ -43,7 +44,7 @@ export interface FillModePreferences_ACU {
     /** 候选上限：送入 rerank 的候选分片上限，运行时不小于 resultCount。 */
     candidateLimit: number;
   };
-  /** 混合算法召回（实验）独立参数块；与向量表格、交火参数完全隔离。 */
+  /** 混合算法召回独立参数块；与向量表格、交火参数完全隔离。 */
   hybridAlgo: HybridAlgoPreferencesConfig_ACU;
 }
 
@@ -87,7 +88,7 @@ function readScore_ACU(value: unknown, fallback: number, field: string, diagnost
 
 export function normalizeFillModePreferences_ACU(
   raw: unknown,
-  fallbackMode: FillMode_ACU = 'classic',
+  fallbackMode: FillMode_ACU = DEFAULT_FILL_MODE_ACU,
 ): { preferences: FillModePreferences_ACU; diagnostics: string[] } {
   const source = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, any>;
   const diagnostics: string[] = [];
@@ -130,7 +131,7 @@ export function normalizeFillModePreferences_ACU(
 }
 
 /**
- * 读取全局填表偏好（五角星）。缺失时不写回，默认 classic。
+ * 读取全局填表偏好（五角星）。缺失时不写回，默认 hybrid_algo。
  * 偏好只决定未记录对话的模式；已记录的对话以对话记录为准。
  */
 export function readFillModePreferences_ACU(): FillModePreferencesRead_ACU {

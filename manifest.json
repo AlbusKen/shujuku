@@ -1,12 +1,12 @@
 {
-    "display_name": "龙血玄黄·数据库 1.4.4",
+    "display_name": "龙血玄黄·数据库 2.0",
     "loading_order": 200,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "",
     "author": "Cline (AI Assisted)",
-    "version": "1.4.4",
+    "version": "2.0",
     "homePage": "",
     "auto_update": false
 }

@@ -1,6 +1,11 @@
 import { defineConfig } from 'vitest/config';
+import { readFileSync } from 'fs';
 import path from 'path';
 import vuePlugin from 'unplugin-vue/vite';
+
+const MANIFEST_VERSION = String(
+  JSON.parse(readFileSync(path.resolve(__dirname, 'manifest.json'), 'utf8')).version || '',
+).trim();
 
 /**
  * SillyTavern 宿主模块在生产环境通过 rollup external 标记不打包，
@@ -47,6 +52,7 @@ export default defineConfig({
     },
   },
   define: {
+    'globalThis.__ACU_MANIFEST_VERSION__': JSON.stringify(MANIFEST_VERSION),
     __VUE_OPTIONS_API__: 'true',
     __VUE_PROD_DEVTOOLS__: 'false',
     __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
