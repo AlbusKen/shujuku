@@ -393,6 +393,135 @@ describe('DeskPetActionMenu 动作菜单', () => {
     expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__detect')).toBeNull();
   });
 
+  it('最近本地召回可切换详情视图、展开单条纪要正文并返回主菜单', async () => {
+    const refreshSpy = vi.fn();
+    const actionMenu = mountMenu({
+      latestRecall: {
+        status: 'ready',
+        hint: '2 条',
+        metaLine: '命中 2/18 条 · 普通模式 · 2ms · 15:40:00',
+        queryText: '去旧诊所找林默拿药箱',
+        emptyMessage: '',
+        errorMessage: '',
+        items: [
+          {
+            rowId: 'r2',
+            indexCode: 'AM0002',
+            timeSpan: '2026-03-16 09:00',
+            location: '城东·旧诊所',
+            summary: '林默把药箱藏在柜底',
+            chronicleText: '林默将备用药箱藏于诊所木柜底层，并叮嘱主角遇险时来取。',
+            badgeLabel: '近期保底',
+            badgeTone: 'fixed',
+          },
+          {
+            rowId: 'r1',
+            indexCode: 'AM0001',
+            timeSpan: '2026-03-15 21:00',
+            location: '',
+            summary: '初次在码头受伤',
+            chronicleText: '主角在旧码头遇袭受伤，林默赶来包扎。',
+            badgeLabel: '算法 0.86',
+            badgeTone: 'ranked',
+          },
+        ],
+      },
+      onRefreshRecall: refreshSpy,
+    });
+    await nextTick();
+
+    const recallBtn = [...actionMenu.menu.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__action')][5];
+    expect(recallBtn.querySelector('.acu-desk-pet-menu__hint')?.textContent).toBe('2 条');
+
+    recallBtn.click();
+    await nextTick();
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__recall')).not.toBeNull();
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__recall-meta')?.textContent).toContain('命中 2/18 条');
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__recall-query')?.textContent).toContain('去旧诊所找林默拿药箱');
+
+    const itemHeads = [...actionMenu.menu.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__recall-item-head')];
+    expect(itemHeads).toHaveLength(2);
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__recall-body')).toBeNull();
+
+    itemHeads[0].click();
+    await nextTick();
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__recall-location')?.textContent).toContain('城东·旧诊所');
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__recall-body')?.textContent).toContain('木柜底层');
+
+    actionMenu.menu.querySelector<HTMLButtonElement>('.acu-desk-pet-menu__recall-back')!.click();
+    await nextTick();
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__recall')).toBeNull();
+    expect(actionMenu.menu.querySelectorAll('.acu-desk-pet-menu__section')).toHaveLength(2);
+  });
+
+  it('最近召回记录在无记录、异常状态及移动端窄屏下自适应展示', async () => {
+    const emptyMenu = mountMenu({
+      latestRecall: {
+        status: 'empty',
+        hint: '暂无',
+        metaLine: '',
+        queryText: '',
+        emptyMessage: '当前「混合算法召回」模式下还没有召回记录。',
+        errorMessage: '',
+        items: [],
+      },
+    });
+    await nextTick();
+    [...emptyMenu.menu.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__action')][5].click();
+    await nextTick();
+    expect(emptyMenu.menu.querySelector('.acu-desk-pet-menu__recall-empty')?.textContent).toContain('还没有召回记录');
+
+    const errMenu = mountMenu({
+      latestRecall: {
+        status: 'error',
+        hint: '异常',
+        metaLine: '混合算法 · 普通模式 · 15:41:00',
+        queryText: '测试输入',
+        emptyMessage: '',
+        errorMessage: 'worldbook_write_timeout',
+        items: [],
+      },
+    });
+    await nextTick();
+    [...errMenu.menu.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__action')][5].click();
+    await nextTick();
+    expect(errMenu.menu.querySelector('.acu-desk-pet-menu__recall-error')?.textContent).toContain('worldbook_write_timeout');
+
+    const mobileMenu = mountMenu({
+      anchor: { x: 300, y: 400, width: 72, height: 72 },
+      viewportWidth: 390,
+      viewportHeight: 844,
+      latestRecall: {
+        status: 'ready',
+        hint: '1 条',
+        metaLine: '向量表格 · 命中 1/35 条 · Rerank · 120ms',
+        queryText: '移动端自适应测试',
+        emptyMessage: '',
+        errorMessage: '',
+        items: [
+          {
+            rowId: '1',
+            indexCode: 'AM0001',
+            timeSpan: '2026-03-16 10:00',
+            location: '老街茶馆',
+            summary: '测试概览',
+            chronicleText: '测试正文内容',
+            badgeLabel: '重排 0.92',
+            badgeTone: 'ranked',
+          },
+        ],
+      },
+    });
+    await nextTick();
+    [...mobileMenu.menu.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__action')][5].click();
+    await nextTick();
+    expect(mobileMenu.menu.style.width).toBe('368px');
+    expect(mobileMenu.menu.style.maxHeight).toBe('540px');
+    expect(mobileMenu.menu.style.transform).toBe('translate3d(11px, 302px, 0)');
+    expect(mobileMenu.menu.querySelector('.acu-desk-pet-menu__panel')?.classList.contains('is-recall-open')).toBe(true);
+  });
+
   it('追平执行中禁用追平按钮，确认卡替换动作列表', async () => {
     const busyMenu = mountMenu({ busy: true });
     await nextTick();

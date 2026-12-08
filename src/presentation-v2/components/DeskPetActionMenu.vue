@@ -7,7 +7,7 @@
     aria-label="桌宠动作菜单"
     :style="menuStyle"
   >
-    <div class="acu-desk-pet-menu__panel" :style="paletteStyle">
+    <div class="acu-desk-pet-menu__panel" :class="{ 'is-recall-open': isRecallViewOpen }" :style="paletteStyle">
       <div v-if="confirm" class="acu-desk-pet-menu__confirm" role="group" :aria-label="confirm.title">
         <p class="acu-desk-pet-menu__confirm-title">{{ confirm.title }}</p>
         <p class="acu-desk-pet-menu__confirm-text">{{ confirm.message }}</p>
@@ -23,6 +23,85 @@
           >
             {{ confirm.confirmLabel || "开始追平" }}
           </button>
+        </div>
+      </div>
+
+      <div v-else-if="isRecallViewOpen && latestRecall" class="acu-desk-pet-menu__recall" role="group" aria-label="最近召回记录">
+        <div class="acu-desk-pet-menu__recall-header">
+          <button
+            ref="recallBackEl"
+            type="button"
+            class="acu-desk-pet-menu__recall-back"
+            role="menuitem"
+            title="返回动作菜单"
+            @click="closeRecall"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M9.8 3.6 5.4 8l4.4 4.4" />
+            </svg>
+            <span>返回</span>
+          </button>
+          <p class="acu-desk-pet-menu__recall-title">最近召回记录</p>
+        </div>
+
+        <p v-if="latestRecall.metaLine" class="acu-desk-pet-menu__recall-meta">
+          {{ latestRecall.metaLine }}
+        </p>
+
+        <p
+          v-if="latestRecall.queryText"
+          class="acu-desk-pet-menu__recall-query"
+          :title="latestRecall.queryText"
+        >
+          输入：{{ latestRecall.queryText }}
+        </p>
+
+        <p v-if="latestRecall.status === 'error'" class="acu-desk-pet-menu__recall-error">
+          召回失败：{{ latestRecall.errorMessage }}
+        </p>
+
+        <p
+          v-else-if="latestRecall.status === 'empty' || latestRecall.items.length === 0"
+          class="acu-desk-pet-menu__recall-empty"
+        >
+          {{ latestRecall.emptyMessage }}
+        </p>
+
+        <div v-else class="acu-desk-pet-menu__recall-list" role="list">
+          <div
+            v-for="item in latestRecall.items"
+            :key="item.rowId"
+            class="acu-desk-pet-menu__recall-item"
+            role="listitem"
+          >
+            <button
+              type="button"
+              class="acu-desk-pet-menu__recall-item-head"
+              role="menuitem"
+              :aria-expanded="isRecallItemExpanded(item.rowId)"
+              :disabled="!hasRecallItemDetail(item)"
+              @click="toggleRecallItem(item.rowId)"
+            >
+              <span class="acu-desk-pet-menu__recall-item-top">
+                <span class="acu-desk-pet-menu__recall-code">{{ item.indexCode }}</span>
+                <span
+                  class="acu-desk-pet-menu__recall-badge"
+                  :class="`is-${item.badgeTone}`"
+                >{{ item.badgeLabel }}</span>
+                <span v-if="item.timeSpan" class="acu-desk-pet-menu__recall-time">{{ item.timeSpan }}</span>
+              </span>
+              <span class="acu-desk-pet-menu__recall-summary">
+                {{ item.summary || item.chronicleText || "（无概览）" }}
+              </span>
+            </button>
+            <div
+              v-if="isRecallItemExpanded(item.rowId) && hasRecallItemDetail(item)"
+              class="acu-desk-pet-menu__recall-detail"
+            >
+              <p v-if="item.location" class="acu-desk-pet-menu__recall-location">地点：{{ item.location }}</p>
+              <p v-if="item.chronicleText" class="acu-desk-pet-menu__recall-body">{{ item.chronicleText }}</p>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -109,6 +188,21 @@
               <span class="acu-desk-pet-menu__detect-value" :title="row.value">{{ row.value }}</span>
             </div>
           </div>
+          <button
+            v-if="latestRecall"
+            type="button"
+            class="acu-desk-pet-menu__action"
+            role="menuitem"
+            title="查看最新一次混合算法或向量表格召回命中的纪要内容。"
+            @click="openRecall"
+          >
+            <svg class="acu-desk-pet-menu__icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3.2 3.2h9.6v9.6H3.2z" />
+              <path d="M5.4 6h5.2M5.4 8.5h5.2M5.4 11h3.2" />
+            </svg>
+            <span class="acu-desk-pet-menu__label">最近召回记录</span>
+            <span class="acu-desk-pet-menu__hint">{{ latestRecall.hint }}</span>
+          </button>
         </div>
       </template>
 
@@ -132,7 +226,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { NoticeBubbleAppearance_ACU } from "../../shared/desk-pet-appearance";
 import type { DeskPetRect } from "../composables/useTaskActivity";
-import type { DeskPetMenuConfigRow, DeskPetMenuConfirm } from "./desk-pet-action-menu";
+import type {
+  DeskPetMenuConfigRow,
+  DeskPetMenuConfirm,
+  DeskPetMenuRecallItem,
+  DeskPetMenuRecallView,
+} from "./desk-pet-action-menu";
 
 const props = withDefaults(defineProps<{
   anchor: DeskPetRect;
@@ -145,6 +244,8 @@ const props = withDefaults(defineProps<{
   confirm?: DeskPetMenuConfirm | null;
   /** 当前配置检测结果（实时读取，展开时展示）。 */
   configRows?: DeskPetMenuConfigRow[];
+  /** 最新一次本地混合算法召回结果（点击「最近本地召回」查看）。 */
+  latestRecall?: DeskPetMenuRecallView | null;
   /** 与气泡共用同一套外观配色，避免自定义主题下两块 UI 割裂。 */
   colors?: NoticeBubbleAppearance_ACU["colors"];
 }>(), {
@@ -152,6 +253,7 @@ const props = withDefaults(defineProps<{
   busy: false,
   confirm: null,
   configRows: () => [],
+  latestRecall: null,
   colors: undefined,
 });
 
@@ -162,14 +264,20 @@ const emit = defineEmits<{
   (event: "open-visualizer"): void;
   (event: "catch-up"): void;
   (event: "detect"): void;
+  (event: "refresh-recall"): void;
   (event: "confirm-catch-up"): void;
   (event: "cancel-catch-up"): void;
 }>();
 
 const MENU_WIDTH_PX = 236;
 const NARROW_MENU_WIDTH_PX = 248;
+const RECALL_MENU_WIDTH_PX = 340;
+const MOBILE_RECALL_MENU_WIDTH_PX = 368;
 const MENU_MAX_HEIGHT_PX = 420;
+const RECALL_MENU_MAX_HEIGHT_PX = 460;
+const MOBILE_RECALL_MENU_MAX_HEIGHT_PX = 540;
 const VIEWPORT_MARGIN_PX = 8;
+const MOBILE_RECALL_MARGIN_PX = 10;
 const ANCHOR_GAP_PX = 10;
 const NARROW_VIEWPORT_PX = 640;
 
@@ -177,15 +285,26 @@ type MenuSide = "right" | "left" | "below" | "above";
 
 const menuEl = ref<HTMLElement | null>(null);
 const firstActionEl = ref<HTMLButtonElement | null>(null);
+const recallBackEl = ref<HTMLButtonElement | null>(null);
 const menuSize = ref({ width: 0, height: 0 });
 const detectOpen = ref(false);
+const recallOpen = ref(false);
+const expandedRecallRowIds = ref<string[]>([]);
 let ownerDocument: Document | null = null;
 let resizeObserver: ResizeObserver | null = null;
+
+const isRecallViewOpen = computed(() => recallOpen.value && !!props.latestRecall && !props.confirm);
 
 const isNarrow = computed(() => props.viewportWidth > 0 && props.viewportWidth < NARROW_VIEWPORT_PX);
 
 const menuWidth = computed(() => {
   const vw = props.viewportWidth;
+  if (isRecallViewOpen.value) {
+    const margin = isNarrow.value ? MOBILE_RECALL_MARGIN_PX : VIEWPORT_MARGIN_PX;
+    const preferred = isNarrow.value ? MOBILE_RECALL_MENU_WIDTH_PX : RECALL_MENU_WIDTH_PX;
+    if (vw <= 0) return preferred;
+    return Math.max(60, Math.min(preferred, vw - margin * 2));
+  }
   const preferred = isNarrow.value ? NARROW_MENU_WIDTH_PX : MENU_WIDTH_PX;
   // 视口尚未测量时先用设计宽度；极端窄屏也不小于 60px，避免负宽度。
   if (vw <= 0) return preferred;
@@ -194,6 +313,15 @@ const menuWidth = computed(() => {
 
 const menuMaxHeight = computed(() => {
   const vh = props.viewportHeight;
+  if (isRecallViewOpen.value) {
+    if (isNarrow.value) {
+      if (vh <= 0) return MOBILE_RECALL_MENU_MAX_HEIGHT_PX;
+      const ratioBudget = Math.round(vh * 0.72);
+      return Math.max(180, Math.min(MOBILE_RECALL_MENU_MAX_HEIGHT_PX, ratioBudget, vh - MOBILE_RECALL_MARGIN_PX * 2));
+    }
+    if (vh <= 0) return RECALL_MENU_MAX_HEIGHT_PX;
+    return Math.max(180, Math.min(RECALL_MENU_MAX_HEIGHT_PX, vh - VIEWPORT_MARGIN_PX * 2));
+  }
   if (vh <= 0) return MENU_MAX_HEIGHT_PX;
   return Math.max(160, Math.min(MENU_MAX_HEIGHT_PX, vh - VIEWPORT_MARGIN_PX * 2));
 });
@@ -207,6 +335,9 @@ const side = computed<MenuSide>(() => {
   const vw = props.viewportWidth;
   const vh = props.viewportHeight;
   if (vw <= 0 || vh <= 0) return "right";
+  if (isRecallViewOpen.value && isNarrow.value) {
+    return vh - (y + height) >= y ? "below" : "above";
+  }
   const needW = menuWidth.value + ANCHOR_GAP_PX + VIEWPORT_MARGIN_PX;
   const needH = Math.min(measuredHeight.value, menuMaxHeight.value) + ANCHOR_GAP_PX + VIEWPORT_MARGIN_PX;
   const spaces: Array<[MenuSide, number]> = [
@@ -227,6 +358,12 @@ const menuPosition = computed(() => {
   const vw = props.viewportWidth;
   const vh = props.viewportHeight;
   const size = { width: menuWidth.value, height: Math.min(measuredHeight.value, menuMaxHeight.value) };
+  if (isRecallViewOpen.value && isNarrow.value && vw > 0 && vh > 0) {
+    const margin = MOBILE_RECALL_MARGIN_PX;
+    const centeredX = Math.max(margin, Math.round((vw - size.width) / 2));
+    const centeredY = Math.max(margin, Math.min(vh - size.height - margin, Math.round((vh - size.height) / 2)));
+    return { x: centeredX, y: centeredY };
+  }
   const centerX = x + width / 2;
   const centerY = y + height / 2;
   const clampX = (value: number) => Math.min(
@@ -283,6 +420,33 @@ function toggleDetect(): void {
   if (detectOpen.value) emit("detect");
 }
 
+function openRecall(): void {
+  emit("refresh-recall");
+  expandedRecallRowIds.value = [];
+  recallOpen.value = true;
+}
+
+function closeRecall(): void {
+  recallOpen.value = false;
+  expandedRecallRowIds.value = [];
+}
+
+function hasRecallItemDetail(item: DeskPetMenuRecallItem): boolean {
+  return Boolean(item.chronicleText || item.location);
+}
+
+function isRecallItemExpanded(rowId: string): boolean {
+  return expandedRecallRowIds.value.includes(rowId);
+}
+
+function toggleRecallItem(rowId: string): void {
+  if (expandedRecallRowIds.value.includes(rowId)) {
+    expandedRecallRowIds.value = expandedRecallRowIds.value.filter(id => id !== rowId);
+  } else {
+    expandedRecallRowIds.value = [...expandedRecallRowIds.value, rowId];
+  }
+}
+
 function cancelCatchUp(): void {
   emit("cancel-catch-up");
 }
@@ -331,7 +495,8 @@ function onDocumentKeydown(event: KeyboardEvent): void {
 
 async function focusAction(): Promise<void> {
   await nextTick();
-  (firstActionEl.value
+  (recallBackEl.value
+    ?? firstActionEl.value
     ?? menuEl.value?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))?.focus();
 }
 
@@ -341,7 +506,22 @@ watch(() => props.autoFocus, enabled => {
   if (enabled) void focusAction();
 });
 
-watch(() => props.confirm, async () => {
+watch(() => props.confirm, async value => {
+  if (value) recallOpen.value = false;
+  const hadFocus = isInsideMenu(ownerDocument?.activeElement ?? null);
+  await nextTick();
+  measure();
+  if (hadFocus) await focusAction();
+});
+
+watch(() => props.latestRecall, value => {
+  if (!value) {
+    recallOpen.value = false;
+    expandedRecallRowIds.value = [];
+  }
+});
+
+watch(isRecallViewOpen, async () => {
   const hadFocus = isInsideMenu(ownerDocument?.activeElement ?? null);
   await nextTick();
   measure();
@@ -649,6 +829,236 @@ onBeforeUnmount(() => {
   color: var(--dpm-bg);
 }
 
+.acu-desk-pet-menu__panel.is-recall-open {
+  overflow: hidden;
+}
+
+.acu-desk-pet-menu__recall {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  gap: 6px;
+  padding: 2px 2px 1px;
+}
+
+.acu-desk-pet-menu__recall-header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  padding-right: 26px;
+}
+
+.acu-desk-pet-menu__recall-back {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding: 0 7px 0 4px;
+  border: 1px solid color-mix(in srgb, var(--dpm-border) 85%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dpm-text);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.acu-desk-pet-menu__recall-back svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.acu-desk-pet-menu__recall-back:hover,
+.acu-desk-pet-menu__recall-back:focus-visible {
+  background: color-mix(in srgb, var(--dpm-accent) 14%, transparent);
+  outline: none;
+}
+
+.acu-desk-pet-menu__recall-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.acu-desk-pet-menu__recall-meta {
+  flex: 0 0 auto;
+  margin: 0;
+  color: var(--dpm-muted);
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+.acu-desk-pet-menu__recall-query {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 5px 7px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--dpm-accent) 8%, transparent);
+  color: var(--dpm-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.acu-desk-pet-menu__recall-empty,
+.acu-desk-pet-menu__recall-error {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 9px 8px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.acu-desk-pet-menu__recall-empty {
+  border: 1px dashed color-mix(in srgb, var(--dpm-border) 75%, transparent);
+  background: color-mix(in srgb, var(--dpm-accent) 5%, transparent);
+  color: var(--dpm-muted);
+}
+
+.acu-desk-pet-menu__recall-error {
+  border: 1px solid color-mix(in srgb, var(--dpm-danger) 55%, transparent);
+  background: color-mix(in srgb, var(--dpm-danger) 8%, transparent);
+  color: var(--dpm-danger-text);
+}
+
+.acu-desk-pet-menu__recall-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  gap: 5px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding-right: 1px;
+  scrollbar-width: thin;
+}
+
+.acu-desk-pet-menu__recall-item {
+  flex: 0 0 auto;
+  border: 1px solid color-mix(in srgb, var(--dpm-border) 68%, transparent);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--dpm-bg) 55%, #fff);
+  overflow: hidden;
+}
+
+.acu-desk-pet-menu__recall-item-head {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.acu-desk-pet-menu__recall-item-head:hover:not(:disabled),
+.acu-desk-pet-menu__recall-item-head:focus-visible {
+  background: color-mix(in srgb, var(--dpm-accent) 10%, transparent);
+  outline: none;
+}
+
+.acu-desk-pet-menu__recall-item-head:disabled {
+  cursor: default;
+}
+
+.acu-desk-pet-menu__recall-item-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.acu-desk-pet-menu__recall-code {
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.acu-desk-pet-menu__recall-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  background: color-mix(in srgb, var(--dpm-accent) 16%, transparent);
+  color: var(--dpm-text);
+}
+
+.acu-desk-pet-menu__recall-badge.is-fixed {
+  background: color-mix(in srgb, var(--dpm-accent) 26%, transparent);
+}
+
+.acu-desk-pet-menu__recall-badge.is-all {
+  background: color-mix(in srgb, var(--dpm-border) 45%, transparent);
+  color: var(--dpm-muted);
+}
+
+.acu-desk-pet-menu__recall-time {
+  margin-left: auto;
+  max-width: 100%;
+  color: var(--dpm-muted);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.acu-desk-pet-menu__recall-summary {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dpm-text);
+  overflow-wrap: anywhere;
+}
+
+.acu-desk-pet-menu__recall-detail {
+  padding: 5px 8px 7px;
+  border-top: 1px dashed color-mix(in srgb, var(--dpm-border) 60%, transparent);
+  background: color-mix(in srgb, var(--dpm-accent) 4%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.acu-desk-pet-menu__recall-location {
+  margin: 0;
+  color: var(--dpm-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.acu-desk-pet-menu__recall-body {
+  margin: 0;
+  color: var(--dpm-text);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 @keyframes acu-desk-pet-menu-in {
   from {
     opacity: 0;
@@ -662,7 +1072,7 @@ onBeforeUnmount(() => {
 
 @media (max-width: 640px) {
   .acu-desk-pet-menu__panel {
-    padding: 6px;
+    padding: 8px;
     font-size: 13px;
   }
 
@@ -673,6 +1083,55 @@ onBeforeUnmount(() => {
 
   .acu-desk-pet-menu__section-title {
     font-size: 10.5px;
+  }
+
+  .acu-desk-pet-menu__close {
+    top: 6px;
+    right: 6px;
+    width: 28px;
+    height: 28px;
+    padding: 6px;
+  }
+
+  .acu-desk-pet-menu__recall-header {
+    padding-right: 32px;
+  }
+
+  .acu-desk-pet-menu__recall-back {
+    min-height: 30px;
+    padding: 0 10px 0 6px;
+    font-size: 12px;
+  }
+
+  .acu-desk-pet-menu__recall-title {
+    font-size: 13.5px;
+  }
+
+  .acu-desk-pet-menu__recall-meta {
+    font-size: 11px;
+  }
+
+  .acu-desk-pet-menu__recall-query {
+    padding: 6px 8px;
+    font-size: 11.5px;
+  }
+
+  .acu-desk-pet-menu__recall-item-head {
+    padding: 8px 10px;
+    gap: 4px;
+  }
+
+  .acu-desk-pet-menu__recall-summary {
+    font-size: 12px;
+  }
+
+  .acu-desk-pet-menu__recall-detail {
+    padding: 7px 10px 9px;
+  }
+
+  .acu-desk-pet-menu__recall-body {
+    font-size: 12px;
+    line-height: 1.6;
   }
 }
 

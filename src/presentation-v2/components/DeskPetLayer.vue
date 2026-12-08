@@ -20,6 +20,7 @@
         :busy="quickActions.busy.value"
         :confirm="quickActions.confirm.value"
         :config-rows="quickActions.configRows.value"
+        :latest-recall="quickActions.latestRecall.value"
         :colors="hubState.bubbleAppearance.value.colors"
         @close="closeMenu"
         @open-dashboard="openDashboard"
@@ -27,6 +28,7 @@
         @open-visualizer="openVisualizer"
         @catch-up="quickActions.requestCatchUp"
         @detect="quickActions.detect"
+        @refresh-recall="quickActions.refreshRecall"
         @confirm-catch-up="startCatchUp"
         @cancel-catch-up="quickActions.cancelCatchUp"
       />
@@ -79,6 +81,7 @@ const pet = ref<InstanceType<typeof DeskPet> | null>(null);
 const menu = ref<InstanceType<typeof DeskPetActionMenu> | null>(null);
 
 async function requestMenu(source: "pointer" | "keyboard"): Promise<void> {
+  quickActions.refreshRecall();
   menuOpen.value = true;
   if (source === "keyboard") {
     await nextTick();
