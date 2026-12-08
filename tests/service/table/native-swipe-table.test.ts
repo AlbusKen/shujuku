@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   bridge: null as unknown,
   flightMode: { enabled: false, enabledAt: 0, hiddenRowIds: [] as string[], bigSummarySheetKey: 'sheet_da_zong_jie' },
   detachedFlightStates: new WeakMap<any[], Record<string, any>>(),
+  txOptionsLog: [] as any[],
 }));
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
@@ -40,16 +41,30 @@ vi.mock('../../../src/service/flight-mode/flight-mode-state', () => ({
     return () => { mocks.flightMode.hiddenRowIds = previous; };
   },
 }));
-vi.mock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: {} }));
+vi.mock('../../../src/service/runtime/state-manager', () => ({
+  settings_ACU: {},
+  currentChatFileIdentifier_ACU: 'chat',
+  currentJsonTableData_ACU: null,
+  getCurrentIsolationKey_ACU: () => '',
+}));
 vi.mock('../../../src/service/table/manual-catch-up-provisional-bridge', () => ({ readActiveProvisionalBridge_ACU: () => mocks.bridge }));
 vi.mock('../../../src/service/table/storage-mode', () => ({ getCurrentStorageMode: () => 'native' }));
 vi.mock('../../../src/service/table/storage-frame-v2-replay', () => ({
   loadTableStateFromFramesV2Detailed_ACU: mocks.replay,
 }));
-vi.mock('../../../src/service/table/table-write-transaction', () => ({
-  runTableWriteTransaction_ACU: async (_options: unknown, task: (ctx: any) => unknown) =>
-    task({ runCommit: (commit: () => unknown) => commit() }),
-}));
+vi.mock('../../../src/service/table/table-write-transaction', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/table-write-transaction')>();
+  return {
+    ...actual,
+    runTableWriteTransaction_ACU: (
+      options: Parameters<typeof actual.runTableWriteTransaction_ACU>[0],
+      task: Parameters<typeof actual.runTableWriteTransaction_ACU>[1],
+    ) => {
+      mocks.txOptionsLog.push(options);
+      return actual.runTableWriteTransaction_ACU(options, task);
+    },
+  };
+});
 
 import {
   captureNativeSwipeTableIntent_ACU, formatDeletedReplyEarlierFloorSkipNotice_ACU, hasNativeSwipeCandidateChange_ACU,
@@ -65,6 +80,11 @@ import { getCurrentFlightModeState_ACU, stageFlightModeHiddenRowIds_ACU } from '
 import { getTableDataFingerprint_ACU } from '../../../src/service/table/table-data-upgrade-audit';
 import { clearRuntimeOnlyPendingSheets_ACU, markRuntimeOnlyPendingSheets_ACU } from '../../../src/service/table/runtime-only-pending-state';
 import { clearLogs, getAllLogs, setDebugLogEnabled } from '../../../src/shared/log-buffer';
+import {
+  _resetTableWriteTransactionLocksForTest_ACU,
+  captureTableRuntimeRevisionForWriteSet_ACU,
+  runTableWriteTransaction_ACU,
+} from '../../../src/service/table/table-write-transaction';
 
 const scope = { chatKey: 'chat', isolationKey: '', isCurrent: () => true };
 const archiveField = 'TavernDB_ACU_NativeSwipeState';
@@ -109,6 +129,8 @@ async function registerSwipe(body = 'B') {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocks.txOptionsLog = [];
+  _resetTableWriteTransactionLocksForTest_ACU();
   mocks.bridge = null;
   clearRuntimeOnlyPendingSheets_ACU();
   mocks.flightMode.enabled = false;
@@ -819,6 +841,95 @@ describe('原生末楼 Swipe 表格视图', () => {
       mocks.save.mockRejectedValueOnce(new Error('save failed'));
       await expect(syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).rejects.toThrow('save failed');
       expect(reply[archiveField]).toBe(beforeArchive);
+    });
+
+    it('syncNativeSwipeTableAfterBodyEdit_ACU 使用 derived_metadata 语义，不推进源表 allRevision 且不击穿在途 tx.assertFresh()', async () => {
+      const intentB = await registerSwipe('B');
+      expect(await refillNativeSwipeTableCandidate_ACU(scope, intentB, async ({ chat }) => {
+        chat[2][tableField] = { '': tag('B') };
+        return true;
+      })).toBe('updated');
+      mocks.save.mockClear();
+      mocks.txOptionsLog = [];
+
+      // 模拟自动填表在 AI 请求前已捕获的源表基线快照（逐表与全表两种口径）
+      const sheetBaseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
+        [{ kind: 'sheet', sheetKey: 'sheet_a' }],
+        { chatKey: 'chat', isolationKey: '' },
+      );
+      const allBaseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
+        [{ kind: 'all' }],
+        { chatKey: 'chat', isolationKey: '' },
+      );
+
+      // 1) 正文同步路径：改写活跃候选正文
+      const reply = mocks.chat[2];
+      reply.swipes[1] = 'B 改';
+      reply.mes = 'B 改';
+      expect(await syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).toBe('synced');
+
+      // 2) 归档作废路径：造成 body_mismatch
+      reply.mes = 'B 仅改了 mes';
+      expect(await syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).toBe('invalidated');
+
+      // 两次写事务均声明 revisionImpact: 'derived_metadata'
+      const bodySyncTxOptions = mocks.txOptionsLog.filter(item => item.reason === 'native_swipe_body_sync');
+      expect(bodySyncTxOptions).toHaveLength(2);
+      expect(bodySyncTxOptions.every(item => item.revisionImpact === 'derived_metadata')).toBe(true);
+
+      // 源表 runtimeRevision / allRevision 均未被推进
+      expect(captureTableRuntimeRevisionForWriteSet_ACU(
+        [{ kind: 'sheet', sheetKey: 'sheet_a' }],
+        { chatKey: 'chat', isolationKey: '' },
+      )).toBe(sheetBaseRevision);
+      expect(captureTableRuntimeRevisionForWriteSet_ACU(
+        [{ kind: 'all' }],
+        { chatKey: 'chat', isolationKey: '' },
+      )).toBe(allBaseRevision);
+
+      // 在途持有旧 baseRevision 的源表写事务调用 tx.assertFresh() 不被虚假 runtime revision conflict 击穿
+      await expect(runTableWriteTransaction_ACU({
+        source: 'auto_fill',
+        reason: 'inflight_auto_fill_all',
+        chatKey: 'chat',
+        isolationKey: '',
+        baseRevision: allBaseRevision,
+        writeSet: [{ kind: 'all' }],
+        workingDataMode: 'none',
+      }, tx => tx.runCommit(() => {
+        tx.assertFresh?.('inflight_auto_fill_all');
+        return 'checked';
+      }, []))).resolves.toBe('checked');
+
+      await expect(runTableWriteTransaction_ACU({
+        source: 'auto_fill',
+        reason: 'inflight_auto_fill_sheet',
+        chatKey: 'chat',
+        isolationKey: '',
+        baseRevision: sheetBaseRevision,
+        writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }],
+        workingDataMode: 'none',
+      }, tx => tx.runCommit(() => {
+        tx.assertFresh?.('inflight_auto_fill_sheet');
+        return 'committed';
+      }))).resolves.toBe('committed');
+
+      // 对照验证：真实 source_table 提交确实会推进 revision，旧基线随后会被 assertFresh() 拦截
+      expect(captureTableRuntimeRevisionForWriteSet_ACU(
+        [{ kind: 'sheet', sheetKey: 'sheet_a' }],
+        { chatKey: 'chat', isolationKey: '' },
+      )).not.toBe(sheetBaseRevision);
+      await expect(runTableWriteTransaction_ACU({
+        source: 'auto_fill',
+        reason: 'stale_auto_fill_sheet',
+        chatKey: 'chat',
+        isolationKey: '',
+        baseRevision: sheetBaseRevision,
+        writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }],
+        workingDataMode: 'none',
+      }, tx => tx.runCommit(() => {
+        tx.assertFresh?.('stale_auto_fill_sheet');
+      }))).rejects.toThrow('runtime revision conflict');
     });
 
     it('删除末楼时按条件回滚更早楼层：当前帧匹配（含向量镜像刷新）才回滚，已改动则保留并给出可操作提示', async () => {

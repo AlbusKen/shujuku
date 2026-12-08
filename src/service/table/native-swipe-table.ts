@@ -489,11 +489,14 @@ export async function syncNativeSwipeTableAfterBodyEdit_ACU(
   const message = chat[index];
   const identity = getActiveChatStorageIdentity_ACU(chat);
   const mode = getCurrentStorageMode();
+  // 仅同步或作废派生 Swipe 归档元数据（NATIVE_SWIPE_TABLE_FIELD_ACU），不改写源表帧；
+  // 保持写锁互斥，但不推进源表 allRevision，避免击穿在途自动填表的 tx.assertFresh()。
   return runTableWriteTransaction_ACU({
     source: 'auto_fill',
     reason: 'native_swipe_body_sync',
     chatKey: scope.chatKey,
     isolationKey,
+    revisionImpact: 'derived_metadata',
     writeSet: [{ kind: 'all' as const }],
     workingDataMode: 'none',
   }, tx => tx.runCommit(async (): Promise<NativeSwipeBodySyncResult_ACU> => {
