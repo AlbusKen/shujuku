@@ -865,8 +865,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
 
   // 预计算查询侧归一化项与扁平化数组（避免在 N 行热循环内重复 Map/IDF 查找）
   let queryEntityDenom = 0;
+  let maxQueryEntityWq = 0;
   const queryEntityItems: Array<{ entityId: string; wq: number; idf: number; weightedIdf: number }> = [];
   for (const [entityId, wq] of query.entityWeights) {
+    if (wq > maxQueryEntityWq) maxQueryEntityWq = wq;
     const ent = pool.entitiesById.get(entityId);
     const idf = ent?.idf ?? 1.0;
     const weightedIdf = wq * (ent?.confidence ?? 0.55) * idf;
@@ -904,6 +906,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   const regularizedQueryConceptNorm = Math.sqrt(queryConceptNormSq + scaledQueryConceptPriorSq);
   let graphQueryMass = 0;
   let expectedBgGraph = 0;
+  let maxQueryGraphWg = 0;
   const queryGraphItems: Array<{
     targetId: string;
     wg: number;
@@ -911,6 +914,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     edges: Array<{ sourceId: string; targetId: string; weight: number }> | undefined;
   }> = [];
   for (const [targetId, wg] of query.graphTargetWeights) {
+    if (wg > maxQueryGraphWg) maxQueryGraphWg = wg;
     const entTarget = pool.entitiesById.get(targetId);
     const conTarget = entTarget ? undefined : pool.conceptsById.get(targetId);
     const targetIdf = entTarget?.idf ?? conTarget?.idf ?? 1.0;
@@ -971,12 +975,6 @@ export function scoreAndSelectChronicleRows_ACU(params: {
             ? cfg.weights.graph * 1.05
             : cfg.weights.graph,
   };
-  const activeWeightSum =
-    (active.entity ? effectiveWeights.entity : 0) +
-    (active.bm25 ? effectiveWeights.bm25 : 0) +
-    (active.concept ? effectiveWeights.concept : 0) +
-    (active.graph ? effectiveWeights.graph : 0);
-
   // 保持 S_ent 与 S_bm25 正交：当实体通道已激活且查询包含非实体词时，
   // BM25F 跳过 ent:* 归并键，避免单一实体命中同时撑高两路分数并伪触发多路共振。
   let hasNonEntityBm25Terms = false;
@@ -992,17 +990,41 @@ export function scoreAndSelectChronicleRows_ACU(params: {
 
   // 查询长度与背景噪音双自适应 BM25F 饱和度 + 低 DF 高 IDF 主输入精准词加权（零题材硬编码）
   let bm25QueryMass = 0;
+  let maxQueryBm25Wq = 0;
   if (active.bm25) {
     for (const [term, wq] of query.bm25TermWeights) {
       if (skipEntityTokensInBm25 && term.startsWith('ent:')) continue;
+      if (wq > maxQueryBm25Wq) maxQueryBm25Wq = wq;
       bm25QueryMass += wq * wq;
     }
   }
+  // 各激活通道按查询侧最大权重上限（channelStrengthCap ∈ [0, 1]）等比缩放分子与分母贡献：
+  // - 仅对非低信息闲聊生效：避免 hasDirectSignal=false 时由 recentScale=0.2 引入的低权近轮实体/概念/图谱通道（上限 <= 0.09）
+  //   按满权重 1.0 占去 70% 分母稀释本轮强 BM25 命中；
+  // - 低信息闲聊（isLowInformationChitchat=true）保持未收缩分母，防止 1~2 个日常虚词反客为主穿透 minRelevance。
+  const useChannelStrengthCaps = !query.isLowInformationChitchat;
+  const channelStrengthCaps = {
+    entity: active.entity ? (useChannelStrengthCaps ? clamp01_ACU(maxQueryEntityWq) : 1) : 0,
+    bm25: active.bm25 ? (useChannelStrengthCaps ? clamp01_ACU(maxQueryBm25Wq) : 1) : 0,
+    concept: active.concept ? (useChannelStrengthCaps ? clamp01_ACU(maxQueryConceptWq) : 1) : 0,
+    graph: active.graph ? (useChannelStrengthCaps ? clamp01_ACU(maxQueryGraphWg * 1.6) : 1) : 0,
+  };
+  const weightedChannelWeights = {
+    entity: active.entity ? effectiveWeights.entity * channelStrengthCaps.entity : 0,
+    bm25: active.bm25 ? effectiveWeights.bm25 * channelStrengthCaps.bm25 : 0,
+    concept: active.concept ? effectiveWeights.concept * channelStrengthCaps.concept : 0,
+    graph: active.graph ? effectiveWeights.graph * channelStrengthCaps.graph : 0,
+  };
+  const activeWeightSum =
+    weightedChannelWeights.entity +
+    weightedChannelWeights.bm25 +
+    weightedChannelWeights.concept +
+    weightedChannelWeights.graph;
   const isLongBm25Query = bm25QueryMass > 15;
   const maxCorpusIdf = Math.log(1 + (corpusDocCount - 0.5) / 1.5);
   let activeIdfMass = 0;
   let expectedBgBm25 = 0;
-  const activeBm25QueryTerms: Array<{ term: string; wqIdf: number }> = [];
+  const activeBm25QueryTerms: Array<{ term: string; wqIdf: number; isDirect: boolean; isShortCjkBigram: boolean }> = [];
   if (active.bm25) {
     for (const [term, wq] of query.bm25TermWeights) {
       if (skipEntityTokensInBm25 && term.startsWith('ent:')) continue;
@@ -1030,7 +1052,9 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         const wqIdf = wq * idf * specificityFactor;
         activeIdfMass += wqIdf;
         expectedBgBm25 += wqIdf * dfRatio * 1.55;
-        activeBm25QueryTerms.push({ term, wqIdf });
+        const isDirect = wq >= 0.8;
+        const isShortCjkBigram = term.length === 2 && !/[a-z0-9]/i.test(term);
+        activeBm25QueryTerms.push({ term, wqIdf, isDirect, isShortCjkBigram });
       }
     }
   }
@@ -1119,6 +1143,8 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     // -----------------------------------------------------------------------
     let bm25Score = 0;
     let rawBm25 = 0;
+    let matchedDirectBm25Count = 0;
+    let matchedDirectStrongTerm = false;
     if (active.bm25 && activeBm25QueryTerms.length > 0) {
       const tagsNorm =
         1 - BM25F_FIELD_B_ACU.tagsAndEntities + BM25F_FIELD_B_ACU.tagsAndEntities * (doc.tagsFieldLen / corpusIndex.avgTagsLen);
@@ -1142,6 +1168,13 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         const tfChr = doc.chronicleFieldTf.get(term) || 0;
         const tfCues = hasV3Cues ? (doc.v3CuesFieldTf.get(term) || 0) : 0;
         if (tfTags === 0 && tfSum === 0 && tfDlg === 0 && tfChr === 0 && tfCues === 0) continue;
+
+        if (qTerm.isDirect) {
+          matchedDirectBm25Count += 1;
+          if (!qTerm.isShortCjkBigram) {
+            matchedDirectStrongTerm = true;
+          }
+        }
 
         let pseudoTf = 0;
         if (tfTags > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.tagsAndEntities * (tfTags / tagsNorm);
@@ -1269,6 +1302,16 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     }
     if (rawBm25 > 0) {
       bm25Score = clamp01_ACU(rawBm25 / (rawBm25 + effectiveBm25Tau));
+      // 当本轮无直接实体/概念/指代信号（recentScale < 1.0）且缺乏多词/长词本轮词条支撑时，
+      // 对偶发单 2-gram（如闲聊修饰词「柔和」）或纯单字语素辅助命中施加温和衰减，
+      // 防止日常闲聊在无分母稀释下误穿 minRelevance，同时保留隐喻/跨度查询的相对排序与真实多词 BM25 满权。
+      if (query.recentScale < 1.0 && !query.isLowInformationChitchat && !matchedDirectStrongTerm) {
+        if (matchedDirectBm25Count === 1) {
+          bm25Score = clamp01_ACU(bm25Score * 0.4);
+        } else if (matchedDirectBm25Count === 0) {
+          bm25Score = clamp01_ACU(bm25Score * 0.65);
+        }
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -1288,10 +1331,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     const weightedCoreRelevance =
       activeWeightSum > 0
         ? clamp01_ACU(
-            ((active.entity ? effectiveWeights.entity * entityScore : 0) +
-              (active.bm25 ? effectiveWeights.bm25 * bm25Score : 0) +
-              (active.concept ? effectiveWeights.concept * conceptScore : 0) +
-              (active.graph ? effectiveWeights.graph * graphScore : 0)) /
+            (weightedChannelWeights.entity * entityScore +
+              weightedChannelWeights.bm25 * bm25Score +
+              weightedChannelWeights.concept * conceptScore +
+              weightedChannelWeights.graph * graphScore) /
               activeWeightSum,
           )
         : 0;
@@ -1778,7 +1821,10 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     }
   };
 
-  const runMmrSelectionPass = (poolList: HybridAlgoRecallCandidateScore_ACU[]) => {
+  const runMmrSelectionPass = (
+    poolList: HybridAlgoRecallCandidateScore_ACU[],
+    options?: { preserveFilteredOutReason?: boolean },
+  ) => {
     const remaining = poolList.map((cand) => ({
       cand,
       bigrams: docIndexByRowId.get(cand.rowId)?.summaryBigrams,
@@ -1820,8 +1866,11 @@ export function scoreAndSelectChronicleRows_ACU(params: {
       applyMmrFromPicked(pickedItem.bigrams, remaining);
     }
 
+    const preserveFilteredOut = Boolean(options?.preserveFilteredOutReason);
     for (let i = 0; i < remaining.length; i += 1) {
-      remaining[i].cand.selectionReason = 'cutoff';
+      if (!preserveFilteredOut || remaining[i].cand.selectionReason !== 'filtered_out') {
+        remaining[i].cand.selectionReason = 'cutoff';
+      }
     }
   };
 
@@ -1831,6 +1880,24 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   }
   if (rankedSelected.length < remainingSlots && tailBackfillPool.length > 0) {
     runMmrSelectionPass(tailBackfillPool);
+  }
+  // 足额召回兜底：当有效行数 > resultCount 时，无论是否低信息闲聊、空输入、Stage 1 无命中或阈值偏高，
+  // 均从未被选中的非保底候选池按 finalScore -> coreRelevance -> priorScore -> rowOrder 降序并经 MMR 去重补齐至 resultCount。
+  if (rankedSelected.length < remainingSlots) {
+    const alreadyPickedSet = new Set<string>();
+    for (let i = 0; i < rankedSelected.length; i += 1) {
+      alreadyPickedSet.add(rankedSelected[i].rowId);
+    }
+    const quotaFallbackPool: HybridAlgoRecallCandidateScore_ACU[] = [];
+    for (let i = 0; i < nonFixedCandidates.length; i += 1) {
+      const cand = nonFixedCandidates[i];
+      if (!alreadyPickedSet.has(cand.rowId)) {
+        quotaFallbackPool.push(cand);
+      }
+    }
+    if (quotaFallbackPool.length > 0) {
+      runMmrSelectionPass(quotaFallbackPool, { preserveFilteredOutReason: true });
+    }
   }
 
   // 汇总最终结果
