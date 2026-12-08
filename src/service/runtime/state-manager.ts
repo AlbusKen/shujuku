@@ -149,7 +149,7 @@ export function recordGenerationContext_ACU(type: any, params: any, dryRun: any)
     at: Date.now(),
   };
   // 只有会产生正文的生成消费发送意图；quiet/dryRun/自动触发保留给随后的正文生成。
-  if (!dryRun && !isQuietLikeGeneration_ACU(type, params) && !params?.automatic_trigger) {
+  if (isContentGenerationContext_ACU(context)) {
     context.userSendIntent = generationGate_ACU.userSendIntentArmed;
     generationGate_ACU.userSendIntentArmed = false;
   }
@@ -161,9 +161,17 @@ export function recordGenerationContext_ACU(type: any, params: any, dryRun: any)
 /**
  * 宿主的 GENERATION_STOPPED 不携带 generation id，只能关闭最近一个未结束生成。
  * 这比让陈旧上下文持续污染下一次 GENERATION_ENDED 更安全。
+ * 若丢弃的是正文生成，按宿主单正文互斥语义一并清理更早残留的正文上下文（如工具调用递归重入），
+ * 同时严格保留仍在途的 quiet/dryRun/automatic_trigger 后台生成上下文。
  */
 export function discardLatestGenerationContext_ACU(): GenerationContext_ACU | null {
-  return generationGate_ACU.activeGenerations.pop() || null;
+  const discarded = generationGate_ACU.activeGenerations.pop() || null;
+  if (discarded && isContentGenerationContext_ACU(discarded)) {
+    generationGate_ACU.activeGenerations = generationGate_ACU.activeGenerations.filter(
+      item => !isContentGenerationContext_ACU(item),
+    );
+  }
+  return discarded;
 }
 
 /**
@@ -182,11 +190,16 @@ export function isQuietLikeGeneration_ACU(type: any, params: any) {
   return false;
 }
 
+/** 判定一条生成上下文是否属于真实正文生成（排除 quiet/dryRun/automatic_trigger 后台请求）。 */
+export function isContentGenerationContext_ACU(context: GenerationContext_ACU): boolean {
+  return !context.dryRun
+    && !isQuietLikeGeneration_ACU(context.type, context.params)
+    && !context.params?.automatic_trigger;
+}
+
 /** 自动完成任务只等待真实正文生成；后台请求不占用正文完成门控。 */
 export function hasActiveContentGeneration_ACU(): boolean {
-  return generationGate_ACU.activeGenerations.some(context => !context.dryRun
-    && !isQuietLikeGeneration_ACU(context.type, context.params)
-    && !context.params?.automatic_trigger);
+  return generationGate_ACU.activeGenerations.some(isContentGenerationContext_ACU);
 }
 
 export function isRecentUserSend_ACU() {
@@ -284,9 +297,16 @@ export function shouldProcessSummaryVectorIndexForGeneration_ACU(type: any, para
  * 消费与本次 GENERATION_ENDED 对应的最近生成上下文。
  * 事件 API 没有 generation id，因此按完成顺序（栈）配对；配合 makeFirst，避免其他插件在
  * 同一 ended 回调里新开 quiet 生成后覆盖当前正文生成的判定。
+ * 宿主单正文互斥但工具调用递归重入等场景可能多次触发 GENERATION_STARTED 而仅配对一次 ENDED：
+ * 当本次消费的是正文生成时，一并清理更早残留的正文上下文，严格保留仍在途的后台生成上下文。
  */
 export function consumeGenerationContextForEnded_ACU(): GenerationContext_ACU | null {
   const activeContext = generationGate_ACU.activeGenerations.pop();
+  if (activeContext && isContentGenerationContext_ACU(activeContext)) {
+    generationGate_ACU.activeGenerations = generationGate_ACU.activeGenerations.filter(
+      item => !isContentGenerationContext_ACU(item),
+    );
+  }
   // lastGeneration 仅保留给旧调用方。已有受追踪生成全部消费后，不能重复使用最后一个
   // quiet 上下文，否则下一次无关 GENERATION_ENDED 会被持续误拦截。
   return activeContext || (generationGate_ACU.generationSeq === 0 ? generationGate_ACU.lastGeneration : null);
