@@ -176,4 +176,31 @@ describe('readFetchChatTurn_ACU SSE 事件解析', () => {
     expect(parsed.turn.toolCalls).toEqual([{ id: 'call_1', name: 'search', arguments: '{"q":"x"}' }]);
     expect(parsed.usage).toEqual({ total_tokens: 3 });
   });
+
+  it('streaming=true 且 requireComplete=false 收到 application/json（含 Anthropic 数组 content）时自动按 JSON 解包', async () => {
+    const jsonResp = new Response(JSON.stringify({
+      type: 'message',
+      content: [
+        { type: 'thinking', thinking: '思考过程' },
+        { type: 'text', text: '{"items":[{"row_id":"1"}]}' },
+      ],
+      usage: { input_tokens: 10, output_tokens: 5 },
+    }), { headers: { 'Content-Type': 'application/json' } });
+
+    const parsed = await readFetchChatTurn_ACU(jsonResp, true, null, false);
+    expect(parsed.turn.content).toBe('{"items":[{"row_id":"1"}]}');
+    expect(parsed.usage).toEqual({ input_tokens: 10, output_tokens: 5 });
+  });
+
+  it('chatTurnFromJson_ACU 兼容 OpenAI 数组 content 与 Anthropic 非流式数组 content', () => {
+    const openAiArr = chatTurnFromJson_ACU({
+      choices: [{ message: { content: [{ type: 'text', text: '甲' }, { type: 'text', text: '乙' }] } }],
+    });
+    expect(openAiArr.turn.content).toBe('甲乙');
+
+    const anthropicArr = chatTurnFromJson_ACU({
+      content: [{ type: 'thinking', thinking: '草稿' }, { type: 'text', text: '正文' }],
+    });
+    expect(anthropicArr.turn.content).toBe('正文');
+  });
 });

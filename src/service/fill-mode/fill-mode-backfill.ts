@@ -438,12 +438,29 @@ export function resolveBackfillApiPreset_ACU(preferredSheetNames: string[]): Ret
   return resolved;
 }
 
+export function resolveBackfillStreamingEnabled_ACU(): boolean {
+  return Boolean(settings_ACU?.streamingEnabled);
+}
+
+function formatBackfillDiagnosticContext_ACU(
+  resolved: ReturnType<typeof resolveApiConfigByPreset_ACU>,
+  batchSize: number,
+): string {
+  const apiMode = String(resolved?.apiMode || 'unknown');
+  const useMainApi = Boolean(resolved?.apiConfig?.useMainApi);
+  const streaming = resolveBackfillStreamingEnabled_ACU();
+  const model = String(resolved?.apiConfig?.model || '').trim() || '(未指定)';
+  return `apiMode=${apiMode}, useMainApi=${useMainApi}, streaming=${streaming}, model=${model}, batchSize=${batchSize}`;
+}
+
 function defaultBackfillAiCaller_ACU(
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
   resolved: ReturnType<typeof resolveApiConfigByPreset_ACU>,
   signal?: AbortSignal | null,
 ): Promise<string | null> {
-  return callAIWithResolvedPreset_ACU(messages, resolved, signal, undefined, { streaming: false });
+  return callAIWithResolvedPreset_ACU(messages, resolved, signal, undefined, {
+    streaming: resolveBackfillStreamingEnabled_ACU(),
+  });
 }
 
 function formatCompactChronicleRowForPrompt_ACU(row: CompactChronicleBackfillRow_ACU): Record<string, string> {
@@ -457,15 +474,15 @@ function formatCompactChronicleRowForPrompt_ACU(row: CompactChronicleBackfillRow
 }
 
 const RECALL_TAG_BACKFILL_SYSTEM_PROMPT_ACU = [
-  '你是纪要表「召回标签」批处理提取器。仅根据输入的纪要行生成结构化召回标签，输出严格 JSON，不要解释或附加任何多余文字。',
+  '你是纪要表「召回标签」批处理提取器。仅根据输入的纪要行生成结构化召回标签，输出严格 JSON，不要解释、不要 Markdown 代码块或附加任何多余文字。',
   '输出格式：{"items":[{"row_id":"<原样row_id>","recall_tags":"实体:... | 概念:... | 重要度:milestone/high/normal/low | 伏笔:..."}]}',
   '规则：',
-  '1. items 必须一一覆盖输入的每一个 row_id，不得遗漏或篡改 row_id。',
-  '2. recall_tags 为单行（禁止换行、分号），4 段以 " | " 分隔：',
+  '1. 【必填】items 必须一一覆盖输入的每一个 row_id，不得遗漏、合并或篡改 row_id；每一行的 recall_tags 均为必填项，严禁留空、省略、写 null 或整栏只填「无」「-」「暂无」等占位符。',
+  '2. recall_tags 必须为单行（禁止换行、分号），严格包含 4 段并以 " | " 分隔：',
   '   - 实体:人物(别名)[主],地点/物品（核心主角或焦点实体可加[主]，多个用英文逗号 , 分隔）',
   '   - 概念:2~5个主题/事件概念词（英文逗号 , 分隔）',
   '   - 重要度:仅取 milestone / high / normal / low 之一',
-  '   - 伏笔:未解线索/承诺/悬念，无则填「无」',
+  '   - 伏笔:未解线索/承诺/悬念，仅当本行确实无伏笔时该段填「伏笔:无」',
   '   - 可选追加 " | 暗指:潜台词词"（仅当确有隐含信息时）。',
 ].join('\n');
 
@@ -593,6 +610,9 @@ async function processRecallTagBatchWithRetry_ACU(
         }
       } catch (error: any) {
         lastError = String(error?.message || error || '调用失败');
+        logWarn_ACU(
+          `[填表模式补充] 召回标签分片调用失败（attempt=${attempt}/${maxRetries}，${formatBackfillDiagnosticContext_ACU(resolved, chunk.length)}）：${lastError}`,
+        );
         nextMissing.push(...chunk);
       }
     }
@@ -600,7 +620,7 @@ async function processRecallTagBatchWithRetry_ACU(
     remainingRows = nextMissing;
     if (remainingRows.length > 0 && attempt < maxRetries) {
       logWarn_ACU(
-        `[填表模式补充] 召回标签批次局部重试（attempt=${attempt + 1}/${maxRetries}，剩余 ${remainingRows.length} 行）：${lastError}`,
+        `[填表模式补充] 召回标签批次局部重试（attempt=${attempt + 1}/${maxRetries}，剩余 ${remainingRows.length} 行，${formatBackfillDiagnosticContext_ACU(resolved, remainingRows.length)}）：${lastError}`,
       );
     }
   }
@@ -775,10 +795,13 @@ async function processClassicBigSummaryBatchWithRetry_ACU(
       lastError = '模型返回空大总结内容';
     } catch (error: any) {
       lastError = String(error?.message || error || '调用失败');
+      logWarn_ACU(
+        `[填表模式补充] 经典大总结第 ${batchIndex + 1}/${totalBatches} 批调用失败（attempt=${attempt}/${maxRetries}，${formatBackfillDiagnosticContext_ACU(resolved, batchRows.length)}）：${lastError}`,
+      );
     }
     if (attempt < maxRetries) {
       logWarn_ACU(
-        `[填表模式补充] 经典大总结第 ${batchIndex + 1}/${totalBatches} 批重试（attempt=${attempt + 1}/${maxRetries}）：${lastError}`,
+        `[填表模式补充] 经典大总结第 ${batchIndex + 1}/${totalBatches} 批重试（attempt=${attempt + 1}/${maxRetries}，${formatBackfillDiagnosticContext_ACU(resolved, batchRows.length)}）：${lastError}`,
       );
     }
   }

@@ -186,19 +186,25 @@ describe('appendRecallTagColumnToChronicleSheet_ACU（纯函数加列）', () =>
     expect(updated.exportConfig.entryType).toBe('keyword');
     expect(updated.exportConfig.splitByRow).toBe(true);
     expect(updated.sourceData.note).toContain(
-      '- 列5: 召回标签 - 必填 4 段固定格式「实体:人物(别名)[主],地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」；可选扩展「| 暗指:潜台词词」',
+      '- 列5: 召回标签 - 【必填，严禁留空/省略或填「无」「-」「暂无」等占位符】4 段固定格式「实体:人物(别名)[主],地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」；可选扩展「| 暗指:潜台词词」',
     );
     expect(updated.sourceData.note).toContain('值内禁止出现 |、; 或换行');
     expect(updated.sourceData.note).toContain('暗指:');
+    expect(updated.sourceData.initNode).toContain('【必填】');
     expect(updated.sourceData.initNode).toContain('列5（召回标签 / recall_tags）');
+    expect(updated.sourceData.initNode).toContain('严禁留空、省略或整栏填「无」「-」「暂无」等占位符');
     expect(updated.sourceData.note).not.toContain('线索线:');
     expect(updated.sourceData.note).not.toContain('前因:');
     expect(updated.sourceData.note).not.toContain('伏笔状态:');
     expect(updated.sourceData.note).not.toContain('AMxxxx');
     expect(updated.sourceData.note).not.toContain('已回收');
     expect(updated.sourceData.note).not.toContain('未闭合');
+    expect(updated.sourceData.insertNode).toContain('【必填】');
     expect(updated.sourceData.insertNode).toContain('列5（召回标签 / recall_tags）');
+    expect(updated.sourceData.insertNode).toContain('严禁留空、省略或整栏填「无」「-」「暂无」等占位符');
     expect(updated.sourceData.insertNode).toContain('[主]与「暗指:」为可选扩展');
+    // 默认 updateNode 为禁止类提示时保持原样，不矛盾地注入更新提示
+    expect(updated.sourceData.updateNode).toBe('禁止操作。');
     expect(updated.sourceData.insertNode).not.toContain('线索线:');
     expect(updated.sourceData.insertNode).not.toContain('前因:');
     expect(updated.sourceData.insertNode).not.toContain('伏笔状态:');
@@ -263,6 +269,18 @@ describe('appendRecallTagColumnToChronicleSheet_ACU（纯函数加列）', () =>
     expect(once.sourceData.insertNode).toContain('chronicle_text、recall_tags 必填');
     expect(once.sourceData.insertNode).toContain('INSERT INTO chronicle (code_index, time_span, summary, chronicle_text, key_dialogue, recall_tags) VALUES');
     expect(once.sourceData.insertNode).toContain("重要度:high | 伏笔:药箱下落');");
+  });
+
+  it('自定义纪要表允许 updateNode 时同步追加召回标签必填提示且幂等', () => {
+    const sheet = buildChronicleSheet({ withDDL: true });
+    sheet.sourceData.updateNode = '仅在修正本轮纪要笔误时更新。';
+
+    const once = appendRecallTagColumnToChronicleSheet_ACU(sheet);
+    const twice = appendRecallTagColumnToChronicleSheet_ACU(once);
+
+    expect(twice).toEqual(once);
+    expect(once.sourceData.updateNode).toContain('【必填】更新纪要行时须同步保持或补全列5（召回标签 / recall_tags）');
+    expect(once.sourceData.updateNode).toContain('严禁清空、省略或填「无」「-」「暂无」等占位符');
   });
 });
 

@@ -31,6 +31,8 @@ import { replaceDbSqlVariables } from '../../runtime/template-vars/sql-query-var
 import { getCurrentFlightModeState_ACU } from '../../flight-mode/flight-mode-state';
 import { projectFlightModeHiddenChronicleRows_ACU } from '../../flight-mode/flight-mode-hidden-rows';
 import { getClassicRecentChronicleRows_ACU, resolveSheetSourceDataPlaceholders_ACU } from '../../fill-mode/fill-mode-preferences';
+import { isHybridAlgoRecallTagColumn_ACU } from '../../../shared/models/hybrid-algo-mode-model';
+import { isChronicleSheetName_ACU } from '../../hybrid-algo-recall/chronicle-extractor';
 
 const AUTHOR_SQL_TABLE_IDENTIFIER_ACU = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -138,6 +140,32 @@ function resolveHiddenChroniclePromptHint_ACU(
         hiddenCount: hiddenRows.length,
         nextCode: `AM${String(nextNum).padStart(4, '0')}`,
     };
+}
+
+/** 当纪要表存在可见的「召回标签 / recall_tags」列时，返回原生模式（JSON）必填列提示行。 */
+function buildNativeRecallTagRequiredNote_ACU(
+    tableName: unknown,
+    visibleColumns: Array<{ sourceIndex: number; header: string; physicalName?: string }>,
+): string {
+    if (!isChronicleSheetName_ACU(String(tableName || ''))) return '';
+    const idx = visibleColumns.findIndex((col) => isHybridAlgoRecallTagColumn_ACU(col.header, col.physicalName));
+    if (idx < 0) return '';
+    const col = visibleColumns[idx];
+    return `  - [必填列约束] 列${idx}「${col.header}」为【必填项】，每条新增或更新纪要都必须按「实体:... | 概念:... | 重要度:milestone/high/normal/low | 伏笔:...」4 段单行格式填写（禁用换行与分号），严禁留空、省略或整栏填「无」「-」「暂无」等占位符。\n`;
+}
+
+/** 当纪要表存在可见的「召回标签 / recall_tags」列时，返回 SQLite 模式必填列注释行。 */
+function buildSqlRecallTagRequiredNote_ACU(
+    tableName: unknown,
+    visibleMappings: EffectiveDDLColumnMap_ACU['mappings'],
+): string {
+    if (!isChronicleSheetName_ACU(String(tableName || ''))) return '';
+    const target = visibleMappings.find((mapping) => isHybridAlgoRecallTagColumn_ACU(mapping.displayName, mapping.sqlName));
+    if (!target) return '';
+    const displayLabel = target.displayName && target.displayName !== target.sqlName
+        ? `${target.sqlName}（${target.displayName}）`
+        : target.sqlName;
+    return `-- [必填列约束] 列「${displayLabel}」为【必填项】，每次写入或更新纪要行都必须在列清单与值中按「实体:... | 概念:... | 重要度:milestone/high/normal/low | 伏笔:...」4 段单行格式填写（禁用换行与分号），严禁省略该列、写 NULL、留空或整栏填「无」「-」「暂无」等占位符。\n`;
 }
 
 /** 原生模式锁定信息软约束提示，与 SQL 模式锁定提示语义对齐。 */
@@ -455,6 +483,7 @@ function resolvePromptRowWindow_ACU(
         const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
         const visibleHeaders = visibleColumns.map(column => column.header);
         const nativeLockNote = buildNativeLockPromptNote_ACU(sheetKey, rawTable?.content, visibleColumns);
+        const nativeRecallTagNote = buildNativeRecallTagRequiredNote_ACU(table.name, visibleColumns);
 
         if (effectiveAllRows.length === 0) {
             tableDataText += `[${tableIndex}:${table.name}]\n`;
@@ -472,6 +501,7 @@ function resolvePromptRowWindow_ACU(
                 tableDataText += `  - Note: ${noteText}\n`;
                 tableDataText += `  - Init Trigger: ${initNodeText}\n`;
             }
+            tableDataText += nativeRecallTagNote;
             tableDataText += nativeLockNote;
             if (hiddenChronicleHint) {
                 tableDataText += `  - [飞行模式提示] 已有隐藏纪要 ${hiddenChronicleHint.hiddenCount} 条，新增编码须从 ${hiddenChronicleHint.nextCode} 递增，禁止从 AM0001 重新编号。\n`;
@@ -500,6 +530,7 @@ function resolvePromptRowWindow_ACU(
             if (isUsingSeedRows) {
                 tableDataText += `  - SeedRows: 已提供模板基础数据（尚未写入聊天楼层数据；本次填表可直接基于这些行更新）\n`;
             }
+            tableDataText += nativeRecallTagNote;
             tableDataText += nativeLockNote;
 
             const rowWindow = resolvePromptRowWindow_ACU(table, effectiveAllRows, flightMode.enabled);
@@ -879,6 +910,11 @@ export function formatTableForSqliteMode(
     // sourceIndex 取值会双重重映射错位（test31 场景第 3 个值被读成 undefined）。
     const effectiveAllRows = sourceRows;
 
+    const columnMappings: EffectiveDDLColumnMap_ACU['mappings'] = projection.hiddenPhysicalColumns.length === 0
+        ? resolvedDDL.columnMap.mappings
+        : resolvedDDL.columnMap.mappings.filter((mapping: EffectiveDDLColumnMap_ACU['mappings'][number]) => visibleSourceIndexes.has(mapping.sourceIndex));
+    const sqlRecallTagNote = buildSqlRecallTagRequiredNote_ACU(table.name, columnMappings);
+
     if (effectiveAllRows.length === 0) {
         if (table.sourceData?.note) {
             text += `-- Note: ${formatSqlCommentText_ACU(table.sourceData.note)}\n`;
@@ -886,6 +922,7 @@ export function formatTableForSqliteMode(
         if (table.sourceData?.initNode) {
             text += `-- INIT: ${formatSqlCommentText_ACU(table.sourceData.initNode)}\n`;
         }
+        text += sqlRecallTagNote;
         if (options.hiddenChronicleHint) {
             text += `-- [飞行模式提示] 已有隐藏纪要 ${options.hiddenChronicleHint.hiddenCount} 条，新增编码须从 ${options.hiddenChronicleHint.nextCode} 递增，禁止从 AM0001 重新编号。\n`;
             text += `-- (当前无可见新纪要，请按规则新增记录并从 ${options.hiddenChronicleHint.nextCode} 递增编码。)\n\n`;
@@ -904,14 +941,12 @@ export function formatTableForSqliteMode(
         if (table.sourceData.updateNode) text += `-- UPDATE: ${formatSqlCommentText_ACU(table.sourceData.updateNode)}\n`;
         if (table.sourceData.deleteNode) text += `-- DELETE: ${formatSqlCommentText_ACU(table.sourceData.deleteNode)}\n`;
     }
+    text += sqlRecallTagNote;
 
     if (isUsingSeedRows) {
         text += `-- SeedRows: 已提供模板基础数据（尚未写入聊天楼层数据；本次填表可直接基于这些行更新）\n`;
     }
 
-    const columnMappings: EffectiveDDLColumnMap_ACU['mappings'] = projection.hiddenPhysicalColumns.length === 0
-        ? resolvedDDL.columnMap.mappings
-        : resolvedDDL.columnMap.mappings.filter((mapping: EffectiveDDLColumnMap_ACU['mappings'][number]) => visibleSourceIndexes.has(mapping.sourceIndex));
     const headers = columnMappings.map(mapping => mapping.sqlName);
     const sendRowsSqlTemplate = typeof table.updateConfig?.sendRowsSqlTemplate === 'string'
         ? table.updateConfig.sendRowsSqlTemplate.trim()

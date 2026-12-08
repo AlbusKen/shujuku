@@ -217,4 +217,85 @@ describe('prompt-api-call T15 hardening', () => {
       expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining(`reason=${expectedReason}`));
     });
   });
+
+  describe('流式/非流式 Content-Type 不匹配回退与空正文诊断', () => {
+    it('streaming=false 但上游返回 text/event-stream 时自动回退到 SSE 流式解析（含 data: 无空格与无尾换行）', async () => {
+      const encoder = new TextEncoder();
+      const chunks = [
+        encoder.encode('data:{"choices":[{"delta":{"content":"{\\"items\\":["}}]}\n\n'),
+        encoder.encode('data: {"choices":[{"delta":{"content":"{\\"row_id\\":\\"1\\"}"}}]}\n'),
+        encoder.encode('data: {"choices":[{"delta":{"content":"]}"}}]}'),
+      ];
+      let idx = 0;
+      const response = {
+        headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null) },
+        json: vi.fn().mockRejectedValue(new SyntaxError('Unexpected token d in JSON')),
+        body: {
+          getReader: () => ({
+            read: vi.fn(async () => (idx < chunks.length ? { done: false, value: chunks[idx++] } : { done: true, value: undefined })),
+            releaseLock: vi.fn(),
+          }),
+        },
+      };
+
+      const result = await handleApiResponse_ACU(response, null, undefined, false);
+      expect(result).toBe('{"items":[{"row_id":"1"}]}');
+      expect(response.json).not.toHaveBeenCalled();
+      expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('自动回退到 SSE 流式解析'));
+    });
+
+    it('streaming=true 但上游返回 application/json 时自动回退到非流式 JSON 解析', async () => {
+      const response = {
+        headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json; charset=utf-8' : null) },
+        json: vi.fn().mockResolvedValue({
+          choices: [{ message: { content: '{"items":[]}' }, finish_reason: 'stop' }],
+        }),
+        body: {
+          getReader: vi.fn(),
+        },
+      };
+
+      const result = await handleApiResponse_ACU(response, null, undefined, true);
+      expect(result).toBe('{"items":[]}');
+      expect(response.json).toHaveBeenCalledTimes(1);
+      expect(response.body.getReader).not.toHaveBeenCalled();
+      expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('自动回退到非流式 JSON 解析'));
+    });
+
+    it('非流式思考模型推理耗尽 max_tokens（content 为空但含 reasoning_content）记录截断与 reasoningOnly 诊断告警', async () => {
+      const response = {
+        json: vi.fn().mockResolvedValue({
+          choices: [{
+            message: { content: '', reasoning_content: '长段内部思考...' },
+            finish_reason: 'length',
+          }],
+        }),
+      };
+
+      const result = await handleApiResponse_ACU(response, null, undefined, false);
+      expect(result).toBeNull();
+      expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('reason=length'));
+      expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('reasoningOnly=true'));
+    });
+
+    it('非流式 OpenAI content_filter 与 Gemini SAFETY/blockReason 空正文输出清晰告警而非吞掉原因', async () => {
+      const openAiFiltered = {
+        json: vi.fn().mockResolvedValue({
+          choices: [{ message: { content: null }, finish_reason: 'content_filter' }],
+        }),
+      };
+      expect(await handleApiResponse_ACU(openAiFiltered, null, undefined, false)).toBeNull();
+      expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('stopReason=content_filter'));
+
+      mockLogWarn.mockClear();
+      const geminiBlocked = {
+        json: vi.fn().mockResolvedValue({
+          promptFeedback: { blockReason: 'SAFETY' },
+          candidates: [{ finishReason: 'SAFETY' }],
+        }),
+      };
+      expect(await handleApiResponse_ACU(geminiBlocked, null, undefined, false)).toBeNull();
+      expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('blockReason=SAFETY'));
+    });
+  });
 });
