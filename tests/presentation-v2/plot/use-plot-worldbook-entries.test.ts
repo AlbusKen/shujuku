@@ -209,10 +209,11 @@ describe('usePlotWorldbookEntries', () => {
       { uid: 2, disabled: true, isConstant: true, agentTakeoverState: 'taken_over', checked: false },
       { uid: 4, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
       { uid: 5, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
+      { uid: 6, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
     ]);
     expect(settings.plotSettings.plotWorldbookConfig.enabledEntries.MyBook).toEqual([]);
     c.selectAll();
-    expect(settings.plotSettings.plotWorldbookConfig.enabledEntries.MyBook).toEqual([1, 4, 5]);
+    expect(settings.plotSettings.plotWorldbookConfig.enabledEntries.MyBook).toEqual([1, 4, 5, 6]);
   });
 
   it('loadEntries 显示并默认启用非 snapshot 命中的 constant 条目', async () => {
@@ -259,7 +260,7 @@ describe('usePlotWorldbookEntries', () => {
     expect(mockSaveSettings).not.toHaveBeenCalled();
   });
 
-  it('loadEntries 过滤屏蔽词条目', async () => {
+  it('loadEntries 不再使用硬编码关键词黑名单隐藏规则/思维链条目', async () => {
     mockGetEntries.mockResolvedValue({
       'B': [
         makeEntry(10, '角色规则'),
@@ -272,7 +273,7 @@ describe('usePlotWorldbookEntries', () => {
     await c.loadEntries(['B']);
 
     const uids = c.groups.value[0].entries.map(e => e.uid);
-    expect(uids).toEqual([12]);
+    expect(uids).toEqual([10, 11, 12]);
   });
 
 

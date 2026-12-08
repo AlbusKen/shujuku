@@ -140,10 +140,11 @@ describe('useFormFillWorldbookEntries', () => {
       { uid: 2, disabled: true, isConstant: true, agentTakeoverState: 'taken_over', checked: false },
       { uid: 4, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
       { uid: 5, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
+      { uid: 6, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
     ]);
     expect(worldbookConfig.enabledEntries.CharBook).toEqual([]);
     c.selectAll();
-    expect(worldbookConfig.enabledEntries.CharBook).toEqual([1, 4, 5]);
+    expect(worldbookConfig.enabledEntries.CharBook).toEqual([1, 4, 5, 6]);
   });
 
   it('分类前刷新持久 snapshot，pending 条目不视为已接管', async () => {

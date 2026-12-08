@@ -17,11 +17,13 @@
 
     <WorldbookEntryToolbar
       :filter="filter"
+      :show-auto-optimize-control="showAutoOptimizeControl"
+      :auto-optimizing="autoOptimizing"
       :show-skillify-controls="false"
       @update:filter="$emit('update:filter', $event)"
       @select-all="$emit('select-all')"
       @deselect-all="$emit('deselect-all')"
-
+      @auto-optimize="$emit('auto-optimize')"
     />
     <WorldbookEntryList
       :groups="groups"
@@ -64,11 +66,15 @@ withDefaults(defineProps<{
   entryError?: string;
   emptyText?: string;
   filterable?: boolean;
+  showAutoOptimizeControl?: boolean;
+  autoOptimizing?: boolean;
 }>(), {
   filterable: true,
   emptyText: '所选世界书中无可显示的条目。',
   entryStatus: 'success',
   entryError: '',
+  showAutoOptimizeControl: false,
+  autoOptimizing: false,
 });
 
 defineEmits<{
@@ -78,6 +84,7 @@ defineEmits<{
   (e: 'update:filter', value: string): void;
   (e: 'select-all'): void;
   (e: 'deselect-all'): void;
+  (e: 'auto-optimize'): void;
   (e: 'toggle', bookName: string, uid: number, checked: boolean): void;
   (e: 'toggle-group', bookName: string): void;
 }>();

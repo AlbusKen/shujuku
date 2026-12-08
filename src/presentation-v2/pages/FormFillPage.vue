@@ -318,10 +318,13 @@
             :groups="entries.groups.value"
             :loading="entries.status.value === 'loading'"
             :empty-text="entryEmptyText"
+            :show-auto-optimize-control="true"
+            :auto-optimizing="isAutoOptimizingEntries"
             @update:source="onEntriesSourceChange($event)"
             @toggle-book="onEntriesManualBookToggle"
             @select-all="entries.selectAll()"
             @deselect-all="entries.deselectAll()"
+            @auto-optimize="onAutoOptimizeFillEntries"
             @toggle="(bookName: string, uid: number, checked: boolean) => entries.toggleEntry(bookName, uid, checked)"
             @toggle-group="entries.toggleGroupExpanded($event)"
           />
@@ -398,6 +401,8 @@ import { usePromptPreview } from "../composables/usePromptPreview";
 import { useTemplateRuntimeChangeTick } from "../composables/useTemplateRuntimeChangeListener";
 import { useUiCloseGuard } from "../composables/useUiCloseGuard";
 import { useWorldbookSelector } from "../composables/useWorldbookSelector";
+import { beginNoticeTask_ACU } from "../../shared/notice-hub";
+import { runWorldbookAutoSelectForTarget_ACU } from "../../service/worldbook/worldbook-auto-select";
 import { formFillCopy } from "../copy/form-fill-copy";
 import { tableCopy } from "../copy/table-copy";
 import { useDialogStore } from "../stores/dialog-store";
@@ -419,6 +424,7 @@ const injectionTargetLabel = ref("");
 const entriesSourceLabel = ref("");
 const entryEmptyText = ref(tableCopy.worldbook.emptyDefault);
 const promptDrawerOpen = ref(false);
+const isAutoOptimizingEntries = ref(false);
 
 const panelNavItems = [
   { id: "form-fill-status-panel", label: formFillCopy.nav.status },
@@ -505,6 +511,40 @@ function onEntriesSourceChange(value: WorldbookSource): void {
 function onEntriesManualBookToggle(name: string, checked: boolean): void {
   entriesSource.toggleManualBook(name, checked);
   void refreshEntriesGroups();
+}
+
+async function onAutoOptimizeFillEntries(): Promise<void> {
+  if (isAutoOptimizingEntries.value) return;
+  isAutoOptimizingEntries.value = true;
+  const task = beginNoticeTask_ACU("填表世界书智能选择", {
+    detail: "正在调用数据库预设筛选填表世界书条目...",
+  });
+  try {
+    const bookNames = await entriesSource.resolveBookNames();
+    const res = await runWorldbookAutoSelectForTarget_ACU("fill", { bookNames });
+    if (res.ok && res.result) {
+      task.end({
+        kind: "success",
+        title: "填表世界书优化完成",
+        text: `填表世界书选择优化完成：保留 ${res.result.keptCount}/${res.result.totalCount} 条（仅在数据库内部生效）`,
+      });
+      await refreshEntriesGroups();
+    } else {
+      task.end({
+        kind: "error",
+        title: "填表世界书优化失败",
+        text: res.error || "填表世界书选择优化失败（原配置未改动）",
+      });
+    }
+  } catch (error) {
+    task.end({
+      kind: "error",
+      title: "填表世界书优化失败",
+      text: error instanceof Error ? error.message : "填表世界书选择优化失败",
+    });
+  } finally {
+    isAutoOptimizingEntries.value = false;
+  }
 }
 
 async function onInjectionTargetChange(value: string): Promise<void> {
