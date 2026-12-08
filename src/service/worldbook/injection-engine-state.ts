@@ -17,6 +17,8 @@ import { getImportStablePrefix_ACU } from '../../shared/constants';
 import { purgeSheetKeysFromMessage_ACU } from '../../data/repositories/chat-message-data-repo';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../agent/agent-worldbook-takeover';
+import { clearLastHybridAlgoRecallDiagnostic_ACU } from '../hybrid-algo-recall/runtime';
+import { clearLastVectorTableRecallDiagnostic_ACU } from '../vector/summary-vector-index-recall-status';
 
   async function enforceCleanupOfCharacterWorldbook_ACU() {
       // 延迟一段时间，确保其他操作完成
@@ -57,6 +59,8 @@ import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../agent/agent-world
         if (!Array.isArray(getChatArray_ACU()) || getChatArray_ACU().length === 0) {
             logDebug_ACU(`ACU: Received invalid chat file name "${chatFileName}" with no active chat. Clearing runtime state.`);
             resetPlotAgentWorldbookSessionSnapshot_ACU();
+            clearLastHybridAlgoRecallDiagnostic_ACU();
+            clearLastVectorTableRecallDiagnostic_ACU();
             _set_currentChatFileIdentifier_ACU('');
             _set_currentJsonTableData_ACU(null);
             _set_independentTableStates_ACU({});
@@ -94,6 +98,8 @@ import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../agent/agent-world
     // 当前角色卡绑定在后续读取时重新解析；这里只清除上一会话的内存快照。
     // 不得删除或重写旧世界书中的持久 Agent state。
     resetPlotAgentWorldbookSessionSnapshot_ACU();
+    clearLastHybridAlgoRecallDiagnostic_ACU();
+    clearLastVectorTableRecallDiagnostic_ACU();
 
     _set_currentJsonTableData_ACU(null);
     _set_independentTableStates_ACU({});

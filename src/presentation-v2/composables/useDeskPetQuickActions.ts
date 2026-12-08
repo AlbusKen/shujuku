@@ -9,8 +9,10 @@
  */
 import { computed, onScopeDispose, ref, type ComputedRef, type Ref } from 'vue';
 import { topLevelWindow_ACU } from '../../shared/env';
-import { beginNoticeTask_ACU, getNoticeHubSnapshot_ACU, notify_ACU } from '../../shared/notice-hub';
-import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
+import { beginNoticeTask_ACU, getNoticeHubSnapshot_ACU, notify_ACU, subscribeNoticeHub_ACU } from '../../shared/notice-hub';
+import { notifyTableDataUpdated_ACU, subscribeTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
+import { subscribeChatConfigurationChanges_ACU } from '../../shared/chat-configuration-change';
+import { subscribeChatRuntimeReloaded_ACU } from '../../shared/chat-runtime-reload-signal';
 import { logError_ACU } from '../../shared/utils';
 import { formatErrorDetail, formatManualUpdateDiagnosticMessage } from '../copy/error-enum-labels';
 import {
@@ -29,12 +31,28 @@ import {
 import { getSortedSheetKeys_ACU } from '../../service/template/chat-scope';
 import { refreshMergedDataAndNotify_ACU } from '../../service/worldbook/pipeline';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../../service/runtime/state-manager';
+import { resolveCurrentChatFillMode_ACU } from '../../service/fill-mode/fill-mode-chat-record';
+import {
+  getLastHybridAlgoRecallDiagnostic_ACU,
+  subscribeHybridAlgoRecallDiagnostic_ACU,
+  type HybridAlgoRecallDiagnosticSnapshot_ACU,
+} from '../../service/hybrid-algo-recall/runtime';
+import {
+  getLastVectorTableRecallDiagnostic_ACU,
+  subscribeVectorTableRecallDiagnostic_ACU,
+  type VectorTableRecallDiagnosticSnapshot_ACU,
+} from '../../service/vector/summary-vector-index-recall-status';
 import { getAcuV2PiniaForBridge, openAcuV2App } from '../bootstrap/mount';
 import { useApiPresetStore } from '../stores/api-preset-store';
 import { usePlotPresetStore } from '../stores/plot-preset-store';
 import { useRouterStore } from '../stores/router-store';
 import { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualizer-surface';
-import type { DeskPetMenuConfigRow, DeskPetMenuConfirm } from '../components/desk-pet-action-menu';
+import type {
+  DeskPetMenuConfigRow,
+  DeskPetMenuConfirm,
+  DeskPetMenuRecallItem,
+  DeskPetMenuRecallView,
+} from '../components/desk-pet-action-menu';
 
 const CATCH_UP_TITLE = '一键追平';
 /** 与填表工作台一致的任务特征名，用于阻止并发追平。 */
@@ -86,9 +104,260 @@ interface PendingCatchUp {
   plan: ManualCatchUpPlan_ACU;
 }
 
+function formatRecallTimestamp(timestamp: number): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return '';
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function formatRecallElapsed(elapsedMs: number): string {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return '';
+  if (elapsedMs < 1) return '<1ms';
+  return `${Math.round(elapsedMs)}ms`;
+}
+
+function buildRecallBadge(
+  selectionReason: string,
+  finalScore: number,
+  belowThreshold: boolean,
+): Pick<DeskPetMenuRecallItem, 'badgeLabel' | 'badgeTone'> {
+  if (belowThreshold || selectionReason === 'below_threshold_all') {
+    return { badgeLabel: '全量保留', badgeTone: 'all' };
+  }
+  if (selectionReason === 'recent_fixed') {
+    return { badgeLabel: '近期保底', badgeTone: 'fixed' };
+  }
+  const scoreText = Number.isFinite(finalScore) && finalScore > 0 ? ` ${finalScore.toFixed(2)}` : '';
+  return { badgeLabel: `算法${scoreText}`, badgeTone: 'ranked' };
+}
+
+function normalizeRecallItemRowId(rowId: string, indexCode: string, fallbackIndex: number): string {
+  const trimmedRowId = String(rowId || '').trim();
+  if (trimmedRowId) return trimmedRowId;
+  const trimmedCode = String(indexCode || '').trim();
+  if (trimmedCode) return `code-${trimmedCode}-${fallbackIndex + 1}`;
+  return `row-${fallbackIndex + 1}`;
+}
+
+function formatRecallIndexCode(indexCode: string, rowId: string, fallbackIndex: number): string {
+  const trimmedCode = String(indexCode || '').trim();
+  if (trimmedCode) return trimmedCode;
+  const trimmedRowId = String(rowId || '').trim();
+  if (trimmedRowId) return `#${trimmedRowId}`;
+  return `#${fallbackIndex + 1}`;
+}
+
+function matchesRecallScope(
+  snapshot: { chatFileIdentifier?: string; isolationKey?: string } | null,
+  activeChatId: string,
+  activeIsolationKey: string,
+): boolean {
+  if (!snapshot) return false;
+  const normalizedActiveChatId = String(activeChatId || '').trim();
+  const normalizedSnapshotChatId = String(snapshot.chatFileIdentifier ?? '').trim();
+  if (!normalizedActiveChatId || !normalizedSnapshotChatId) return false;
+  if (normalizedSnapshotChatId !== normalizedActiveChatId) return false;
+  const snapshotIsolationKey = String(snapshot.isolationKey ?? '');
+  if (snapshot.isolationKey !== undefined && snapshotIsolationKey !== activeIsolationKey) return false;
+  return true;
+}
+
+function buildHybridDeskPetRecallView(
+  snapshot: HybridAlgoRecallDiagnosticSnapshot_ACU,
+): DeskPetMenuRecallView {
+  const modeLabel = snapshot.mode === 'zero-layer' ? '零层模式' : '普通模式';
+  const elapsedLabel = formatRecallElapsed(snapshot.elapsedMs);
+  const timeLabel = formatRecallTimestamp(snapshot.timestamp);
+
+  if (snapshot.error) {
+    const parts = ['混合算法', modeLabel, timeLabel].filter(Boolean);
+    return {
+      status: 'error',
+      hint: '异常',
+      metaLine: parts.join(' · '),
+      queryText: String(snapshot.queryText || '').trim(),
+      emptyMessage: '',
+      errorMessage: snapshot.error,
+      items: [],
+    };
+  }
+
+  const rawItems: DeskPetMenuRecallItem[] = Array.isArray(snapshot.selectedItems)
+    ? snapshot.selectedItems.map((item, index) => {
+        const badge = buildRecallBadge(item.selectionReason, item.finalScore, snapshot.belowThreshold);
+        const rowId = normalizeRecallItemRowId(item.rowId, item.indexCode, index);
+        return {
+          rowId,
+          indexCode: formatRecallIndexCode(item.indexCode, item.rowId, index),
+          timeSpan: item.timeSpan || '',
+          location: item.location || '',
+          summary: item.summary || '',
+          chronicleText: item.chronicleText || '',
+          ...badge,
+        };
+      })
+    : snapshot.topCandidates
+        .filter((candidate) => candidate.selected)
+        .map((candidate, index) => {
+          const badge = buildRecallBadge(candidate.selectionReason, candidate.finalScore, snapshot.belowThreshold);
+          const rowId = normalizeRecallItemRowId(candidate.rowId, candidate.indexCode, index);
+          return {
+            rowId,
+            indexCode: formatRecallIndexCode(candidate.indexCode, candidate.rowId, index),
+            timeSpan: '',
+            location: '',
+            summary: candidate.summary || '',
+            chronicleText: '',
+            ...badge,
+          };
+        });
+
+  const countText = snapshot.belowThreshold
+    ? `全量 ${snapshot.selectedCount}/${snapshot.totalRowCount} 条`
+    : `命中 ${snapshot.selectedCount}/${snapshot.totalRowCount} 条`;
+  const parts = ['混合算法', countText, modeLabel, elapsedLabel, timeLabel].filter(Boolean);
+
+  return {
+    status: 'ready',
+    hint: `${snapshot.selectedCount} 条`,
+    metaLine: parts.join(' · '),
+    queryText: String(snapshot.queryText || '').trim(),
+    emptyMessage:
+      snapshot.totalRowCount === 0
+        ? '本次召回时纪要表为空，未注入任何纪要。'
+        : '本次没有达到相关性门槛的纪要条目。',
+    errorMessage: '',
+    items: rawItems,
+  };
+}
+
+function buildVectorRecallBadge(
+  item: VectorTableRecallDiagnosticSnapshot_ACU['selectedItems'][number],
+  belowThreshold: boolean,
+): Pick<DeskPetMenuRecallItem, 'badgeLabel' | 'badgeTone'> {
+  if (belowThreshold || item.selectionReason === 'below_threshold_all') {
+    return { badgeLabel: '全量保留', badgeTone: 'all' };
+  }
+  if (typeof item.rerankScore === 'number' && Number.isFinite(item.rerankScore)) {
+    return { badgeLabel: `重排 ${item.rerankScore.toFixed(2)}`, badgeTone: 'ranked' };
+  }
+  if (typeof item.score === 'number' && Number.isFinite(item.score)) {
+    return { badgeLabel: `向量 ${item.score.toFixed(2)}`, badgeTone: 'ranked' };
+  }
+  return { badgeLabel: '向量命中', badgeTone: 'ranked' };
+}
+
+function buildVectorDeskPetRecallView(
+  snapshot: VectorTableRecallDiagnosticSnapshot_ACU,
+): DeskPetMenuRecallView {
+  const elapsedLabel = formatRecallElapsed(snapshot.elapsedMs);
+  const timeLabel = formatRecallTimestamp(snapshot.timestamp);
+  const rankLabel = snapshot.rerankStatus === 'applied' ? 'Rerank' : '';
+
+  if (snapshot.error) {
+    const parts = ['向量表格', timeLabel].filter(Boolean);
+    return {
+      status: 'error',
+      hint: '异常',
+      metaLine: parts.join(' · '),
+      queryText: String(snapshot.queryText || '').trim(),
+      emptyMessage: '',
+      errorMessage: snapshot.error,
+      items: [],
+    };
+  }
+
+  const rawItems: DeskPetMenuRecallItem[] = snapshot.selectedItems.map((item, index) => {
+    const badge = buildVectorRecallBadge(item, snapshot.belowThreshold);
+    const rowId = normalizeRecallItemRowId(item.rowId, item.indexCode, index);
+    return {
+      rowId,
+      indexCode: formatRecallIndexCode(item.indexCode, item.rowId, index),
+      timeSpan: item.timeSpan || '',
+      location: item.location || '',
+      summary: item.summary || '',
+      chronicleText: item.chronicleText || '',
+      ...badge,
+    };
+  });
+
+  const countText = snapshot.belowThreshold
+    ? `全量 ${snapshot.selectedCount}/${snapshot.totalRowCount} 条`
+    : `命中 ${snapshot.selectedCount}/${snapshot.totalRowCount} 条`;
+  const parts = ['向量表格', countText, rankLabel, elapsedLabel, timeLabel].filter(Boolean);
+
+  return {
+    status: 'ready',
+    hint: `${snapshot.selectedCount} 条`,
+    metaLine: parts.join(' · '),
+    queryText: String(snapshot.queryText || '').trim(),
+    emptyMessage:
+      snapshot.totalRowCount === 0
+        ? '本次召回时纪要表为空，未注入任何纪要。'
+        : '本次向量检索未命中达到最低分门槛的纪要条目。',
+    errorMessage: '',
+    items: rawItems,
+  };
+}
+
+function resolveActiveRecallMode(): 'hybrid_algo' | 'vector' | null {
+  try {
+    const mode = resolveCurrentChatFillMode_ACU().mode;
+    return mode === 'hybrid_algo' || mode === 'vector' ? mode : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildDeskPetRecallView(
+  activeMode: 'hybrid_algo' | 'vector' | null,
+  hybridSnapshot: HybridAlgoRecallDiagnosticSnapshot_ACU | null,
+  vectorSnapshot: VectorTableRecallDiagnosticSnapshot_ACU | null,
+  activeChatId: string,
+  activeIsolationKey: string,
+): DeskPetMenuRecallView | null {
+  if (!activeMode) return null;
+
+  if (activeMode === 'hybrid_algo') {
+    if (matchesRecallScope(hybridSnapshot, activeChatId, activeIsolationKey)) {
+      return buildHybridDeskPetRecallView(hybridSnapshot!);
+    }
+    return {
+      status: 'empty',
+      hint: '暂无',
+      metaLine: '',
+      queryText: '',
+      emptyMessage: hybridSnapshot
+        ? '当前对话在「混合算法召回」模式下还没有召回记录（上一条记录来自其他对话或隔离作用域）。发送消息后会自动更新。'
+        : '当前「混合算法召回」模式下还没有召回记录，发送一条消息后即可在这里查看最新一次召回的纪要内容。',
+      errorMessage: '',
+      items: [],
+    };
+  }
+
+  if (matchesRecallScope(vectorSnapshot, activeChatId, activeIsolationKey)) {
+    return buildVectorDeskPetRecallView(vectorSnapshot!);
+  }
+  return {
+    status: 'empty',
+    hint: '暂无',
+    metaLine: '',
+    queryText: '',
+    emptyMessage: vectorSnapshot
+      ? '当前对话在「向量表格模式」下还没有召回记录（上一条记录来自其他对话或隔离作用域）。发送消息后会自动更新。'
+      : '当前「向量表格模式」下还没有召回记录，发送一条消息后即可在这里查看最新一次召回的纪要内容。',
+    errorMessage: '',
+    items: [],
+  };
+}
+
 export interface DeskPetQuickActions {
   /** 「检测当前配置」的行数据，随设置变化实时重算。 */
   configRows: ComputedRef<DeskPetMenuConfigRow[]>;
+  /** 「最近召回记录」的展示数据；仅在混合算法召回或向量表格模式下非空。 */
+  latestRecall: ComputedRef<DeskPetMenuRecallView | null>;
   /** 追平规划或执行中：菜单按钮置灰，避免重复触发。 */
   busy: ComputedRef<boolean>;
   /** 非空时菜单切换为内联确认卡片。 */
@@ -96,6 +365,7 @@ export interface DeskPetQuickActions {
   openLogs: () => void;
   openVisualizer: () => void;
   detect: () => void;
+  refreshRecall: () => void;
   requestCatchUp: () => Promise<void>;
   acceptCatchUp: () => void;
   cancelCatchUp: () => void;
@@ -108,6 +378,30 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   const catchUpBusy = ref(false);
   const confirm = ref<DeskPetMenuConfirm | null>(null);
   const detectVersion = ref(0);
+  const recallVersion = ref(0);
+  const unsubscribeHybridRecall = subscribeHybridAlgoRecallDiagnostic_ACU(() => {
+    recallVersion.value += 1;
+  });
+  const unsubscribeVectorRecall = subscribeVectorTableRecallDiagnostic_ACU(() => {
+    recallVersion.value += 1;
+  });
+  const unsubscribeChatConfig = subscribeChatConfigurationChanges_ACU(() => {
+    recallVersion.value += 1;
+  });
+  const unsubscribeChatReload = subscribeChatRuntimeReloaded_ACU(() => {
+    recallVersion.value += 1;
+  });
+  const unsubscribeTableDataUpdated = subscribeTableDataUpdated_ACU(() => {
+    recallVersion.value += 1;
+  });
+  let lastSettingsVersion = getNoticeHubSnapshot_ACU().settingsVersion;
+  const unsubscribeNoticeHub = subscribeNoticeHub_ACU(() => {
+    const nextSettingsVersion = getNoticeHubSnapshot_ACU().settingsVersion;
+    if (nextSettingsVersion !== lastSettingsVersion) {
+      lastSettingsVersion = nextSettingsVersion;
+      recallVersion.value += 1;
+    }
+  });
   let pending: PendingCatchUp | null = null;
   let abortController: AbortController | null = null;
   let planningGeneration = 0;
@@ -159,9 +453,42 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     return rows;
   });
 
+  const latestRecall = computed<DeskPetMenuRecallView | null>(() => {
+    void recallVersion.value;
+    const activeMode = resolveActiveRecallMode();
+    if (!activeMode) return null;
+    let hybridSnapshot: HybridAlgoRecallDiagnosticSnapshot_ACU | null = null;
+    if (activeMode === 'hybrid_algo') {
+      try {
+        hybridSnapshot = getLastHybridAlgoRecallDiagnostic_ACU();
+      } catch {
+        hybridSnapshot = null;
+      }
+    }
+    let vectorSnapshot: VectorTableRecallDiagnosticSnapshot_ACU | null = null;
+    if (activeMode === 'vector') {
+      try {
+        vectorSnapshot = getLastVectorTableRecallDiagnostic_ACU();
+      } catch {
+        vectorSnapshot = null;
+      }
+    }
+    return buildDeskPetRecallView(
+      activeMode,
+      hybridSnapshot,
+      vectorSnapshot,
+      String(currentChatFileIdentifier_ACU || ''),
+      String(getCurrentIsolationKey_ACU() || ''),
+    );
+  });
+
   function detect(): void {
     refreshPreviewStores();
     detectVersion.value += 1;
+  }
+
+  function refreshRecall(): void {
+    recallVersion.value += 1;
   }
 
   function openLogs(): void {
@@ -345,6 +672,12 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
 
   onScopeDispose(() => {
     disposed = true;
+    unsubscribeHybridRecall();
+    unsubscribeVectorRecall();
+    unsubscribeChatConfig();
+    unsubscribeChatReload();
+    unsubscribeTableDataUpdated();
+    unsubscribeNoticeHub();
     cancelCatchUp();
     if (abortController && !abortController.signal.aborted) abortController.abort();
     abortController = null;
@@ -352,11 +685,13 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
 
   return {
     configRows,
+    latestRecall,
     busy,
     confirm,
     openLogs,
     openVisualizer,
     detect,
+    refreshRecall,
     requestCatchUp,
     acceptCatchUp,
     cancelCatchUp,

@@ -14,7 +14,11 @@ import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-d
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import * as fillModeGate_ACU from '../fill-mode/fill-mode-gate';
 import type { HybridAlgoRecallPlan_ACU } from '../fill-mode/fill-mode-resolver';
-import { currentJsonTableData_ACU } from '../runtime/state-manager';
+import {
+  currentChatFileIdentifier_ACU,
+  currentJsonTableData_ACU,
+  getCurrentIsolationKey_ACU,
+} from '../runtime/state-manager';
 import {
   applyChronicleTableBlueLights_ACU,
   isHybridAlgoRecallTagColumn_ACU,
@@ -53,6 +57,17 @@ export interface HybridAlgoRecallDiagnosticCandidate_ACU {
   selectionReason: HybridAlgoRecallCandidateScore_ACU['selectionReason'];
 }
 
+export interface HybridAlgoRecallDiagnosticSelectedItem_ACU {
+  rowId: string;
+  indexCode: string;
+  timeSpan: string;
+  location: string;
+  summary: string;
+  chronicleText: string;
+  finalScore: number;
+  selectionReason: HybridAlgoRecallCandidateScore_ACU['selectionReason'];
+}
+
 export interface HybridAlgoRecallDiagnosticSnapshot_ACU {
   timestamp: number;
   mode: HybridAlgoRecallDiagnosticMode_ACU;
@@ -61,10 +76,14 @@ export interface HybridAlgoRecallDiagnosticSnapshot_ACU {
   selectedCount: number;
   blueLightCount?: number;
   elapsedMs: number;
+  queryText?: string;
+  chatFileIdentifier?: string;
+  isolationKey?: string;
   selectedIndexCodes: string[];
   selectedRowIds: string[];
   recentFixedRowIds: string[];
   rankedRowIds: string[];
+  selectedItems?: HybridAlgoRecallDiagnosticSelectedItem_ACU[];
   topCandidates: HybridAlgoRecallDiagnosticCandidate_ACU[];
   error?: string;
 }
@@ -114,6 +133,33 @@ const DEFAULT_ZERO_LAYER_HYBRID_INJECTION_TEMPLATE_ACU = '<记忆回溯>\n$1\n</
 const MAX_DIAGNOSTIC_TOP_CANDIDATES_ACU = 8;
 
 let lastHybridAlgoRecallDiagnostic_ACU: HybridAlgoRecallDiagnosticSnapshot_ACU | null = null;
+const hybridAlgoRecallDiagnosticListeners_ACU = new Set<() => void>();
+
+function notifyHybridAlgoRecallDiagnosticListeners_ACU(): void {
+  for (const listener of [...hybridAlgoRecallDiagnosticListeners_ACU]) {
+    try {
+      listener();
+    } catch {
+      /* 单个观察者异常不得影响召回主链路 */
+    }
+  }
+}
+
+function readCurrentRecallScope_ACU(): { chatFileIdentifier: string; isolationKey: string } {
+  let chatFileIdentifier = '';
+  try {
+    chatFileIdentifier = String(currentChatFileIdentifier_ACU || '');
+  } catch {
+    chatFileIdentifier = '';
+  }
+  let isolationKey = '';
+  try {
+    isolationKey = typeof getCurrentIsolationKey_ACU === 'function' ? String(getCurrentIsolationKey_ACU() || '') : '';
+  } catch {
+    isolationKey = '';
+  }
+  return { chatFileIdentifier, isolationKey };
+}
 
 function cloneDiagnosticSnapshot_ACU(
   snapshot: HybridAlgoRecallDiagnosticSnapshot_ACU | null,
@@ -125,6 +171,9 @@ function cloneDiagnosticSnapshot_ACU(
     selectedRowIds: [...snapshot.selectedRowIds],
     recentFixedRowIds: [...snapshot.recentFixedRowIds],
     rankedRowIds: [...snapshot.rankedRowIds],
+    ...(Array.isArray(snapshot.selectedItems)
+      ? { selectedItems: snapshot.selectedItems.map((item) => ({ ...item })) }
+      : {}),
     topCandidates: snapshot.topCandidates.map((item) => ({ ...item })),
   };
 }
@@ -134,16 +183,26 @@ export function getLastHybridAlgoRecallDiagnostic_ACU(): HybridAlgoRecallDiagnos
   return cloneDiagnosticSnapshot_ACU(lastHybridAlgoRecallDiagnostic_ACU);
 }
 
+/** 订阅最近一次混合算法召回诊断快照变化（供桌宠菜单等 UI 实时刷新）。 */
+export function subscribeHybridAlgoRecallDiagnostic_ACU(listener: () => void): () => void {
+  hybridAlgoRecallDiagnosticListeners_ACU.add(listener);
+  return () => {
+    hybridAlgoRecallDiagnosticListeners_ACU.delete(listener);
+  };
+}
+
 /** 写入最近一次混合算法召回诊断快照。 */
 export function setLastHybridAlgoRecallDiagnostic_ACU(
   snapshot: HybridAlgoRecallDiagnosticSnapshot_ACU | null,
 ): void {
   lastHybridAlgoRecallDiagnostic_ACU = cloneDiagnosticSnapshot_ACU(snapshot);
+  notifyHybridAlgoRecallDiagnosticListeners_ACU();
 }
 
 /** 清空最近一次混合算法召回诊断快照（供测试与聊天切换清理使用）。 */
 export function clearLastHybridAlgoRecallDiagnostic_ACU(): void {
   lastHybridAlgoRecallDiagnostic_ACU = null;
+  notifyHybridAlgoRecallDiagnosticListeners_ACU();
 }
 
 function isHybridAlgoRecallEnabledSafe_ACU(): boolean {
@@ -163,11 +222,56 @@ function isAbortError_ACU(error: unknown): boolean {
   return (error as { name?: unknown }).name === 'AbortError';
 }
 
+function buildSelectedDiagnosticItems_ACU(
+  result: HybridAlgoRecallResult_ACU,
+): HybridAlgoRecallDiagnosticSelectedItem_ACU[] {
+  const rowById = new Map(result.selectedRows.map((row) => [row.rowId, row]));
+  const candidateById = new Map(result.candidates.map((candidate) => [candidate.rowId, candidate]));
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  const pushId = (rowId: string) => {
+    if (!rowId || seen.has(rowId) || !rowById.has(rowId)) return;
+    seen.add(rowId);
+    orderedIds.push(rowId);
+  };
+
+  if (result.belowThreshold) {
+    result.selectedRows.forEach((row) => pushId(row.rowId));
+  } else {
+    result.recentFixedRowIds.forEach(pushId);
+    result.rankedRowIds.forEach(pushId);
+    result.selectedRows.forEach((row) => pushId(row.rowId));
+  }
+
+  return orderedIds.map((rowId) => {
+    const row = rowById.get(rowId)!;
+    const candidate = candidateById.get(rowId);
+    return {
+      rowId: row.rowId,
+      indexCode: row.indexCode,
+      timeSpan: row.timeSpan,
+      location: row.location,
+      summary: row.summary,
+      chronicleText: row.chronicleText,
+      finalScore: candidate?.finalScore ?? 0,
+      selectionReason:
+        candidate?.selectionReason ??
+        (result.belowThreshold
+          ? 'below_threshold_all'
+          : result.recentFixedRowIds.includes(rowId)
+            ? 'recent_fixed'
+            : 'ranked'),
+    };
+  });
+}
+
 function buildDiagnosticFromResult_ACU(
   mode: HybridAlgoRecallDiagnosticMode_ACU,
   result: HybridAlgoRecallResult_ACU,
   blueLightCount?: number,
+  queryText?: string,
 ): HybridAlgoRecallDiagnosticSnapshot_ACU {
+  const scope = readCurrentRecallScope_ACU();
   return {
     timestamp: Date.now(),
     mode,
@@ -176,10 +280,14 @@ function buildDiagnosticFromResult_ACU(
     selectedCount: result.selectedRows.length,
     ...(blueLightCount !== undefined ? { blueLightCount } : {}),
     elapsedMs: result.elapsedMs,
+    ...(queryText !== undefined ? { queryText } : {}),
+    chatFileIdentifier: scope.chatFileIdentifier,
+    isolationKey: scope.isolationKey,
     selectedIndexCodes: [...result.selectedIndexCodes],
     selectedRowIds: [...result.selectedRowIds],
     recentFixedRowIds: [...result.recentFixedRowIds],
     rankedRowIds: [...result.rankedRowIds],
+    selectedItems: buildSelectedDiagnosticItems_ACU(result),
     topCandidates: result.candidates
       .slice(0, MAX_DIAGNOSTIC_TOP_CANDIDATES_ACU)
       .map((candidate) => ({
@@ -441,7 +549,27 @@ export async function runHybridAlgoNormalModeRecall_ACU(
 
     const tableData =
       options.tableData !== undefined ? options.tableData : currentJsonTableData_ACU;
+    const currentInput = String(options.userInput ?? '').trim();
     if (!tableData || typeof tableData !== 'object') {
+      const scope = readCurrentRecallScope_ACU();
+      setLastHybridAlgoRecallDiagnostic_ACU({
+        timestamp: Date.now(),
+        mode: 'normal',
+        belowThreshold: false,
+        totalRowCount: 0,
+        selectedCount: 0,
+        blueLightCount: 0,
+        elapsedMs: 0,
+        queryText: currentInput,
+        chatFileIdentifier: scope.chatFileIdentifier,
+        isolationKey: scope.isolationKey,
+        selectedIndexCodes: [],
+        selectedRowIds: [],
+        recentFixedRowIds: [],
+        rankedRowIds: [],
+        selectedItems: [],
+        topCandidates: [],
+      });
       return { success: true, skipped: true, reason: 'no_table_data' };
     }
 
@@ -450,7 +578,6 @@ export async function runHybridAlgoNormalModeRecall_ACU(
       (Array.isArray(SillyTavern_API_ACU?.chat)
         ? (SillyTavern_API_ACU.chat as Record<string, unknown>[])
         : []);
-    const currentInput = String(options.userInput ?? '').trim();
     const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(chat, currentInput);
 
     const recallResult = runHybridAlgoRecall_ACU({
@@ -474,7 +601,7 @@ export async function runHybridAlgoNormalModeRecall_ACU(
         });
 
     setLastHybridAlgoRecallDiagnostic_ACU(
-      buildDiagnosticFromResult_ACU('normal', recallResult, blueLightCount),
+      buildDiagnosticFromResult_ACU('normal', recallResult, blueLightCount, currentInput),
     );
 
     logDebug_ACU(
@@ -497,6 +624,7 @@ export async function runHybridAlgoNormalModeRecall_ACU(
     }
     const message = error instanceof Error ? error.message : String(error);
     logWarn_ACU('[混合算法召回][normal] 发送前召回异常（fail-safe，不阻断发送）:', error);
+    const scope = readCurrentRecallScope_ACU();
     setLastHybridAlgoRecallDiagnostic_ACU({
       timestamp: Date.now(),
       mode: 'normal',
@@ -505,10 +633,14 @@ export async function runHybridAlgoNormalModeRecall_ACU(
       selectedCount: 0,
       blueLightCount: 0,
       elapsedMs: 0,
+      queryText: String(options.userInput ?? '').trim(),
+      chatFileIdentifier: scope.chatFileIdentifier,
+      isolationKey: scope.isolationKey,
       selectedIndexCodes: [],
       selectedRowIds: [],
       recentFixedRowIds: [],
       rankedRowIds: [],
+      selectedItems: [],
       topCandidates: [],
       error: message,
     });
@@ -550,7 +682,7 @@ export function buildZeroLayerHybridAlgoRecallInjection_ACU(
   });
 
   setLastHybridAlgoRecallDiagnostic_ACU(
-    buildDiagnosticFromResult_ACU('zero-layer', recallResult),
+    buildDiagnosticFromResult_ACU('zero-layer', recallResult, undefined, currentInput),
   );
 
   const emptyResult = (): ZeroLayerHybridAlgoRecallInjection_ACU => ({
