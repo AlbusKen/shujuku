@@ -1,8 +1,25 @@
-import type { CustomApiFormat_ACU } from '../settings/api-preset-service';
+import { normalizeReasoningEffort_ACU, type ApiReasoningEffort_ACU, type CustomApiFormat_ACU } from '../settings/api-preset-service';
 
+const isRecord = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 const text = (value: any): string => typeof value === 'string' ? value : Array.isArray(value)
     ? value.map(part => typeof part === 'string' ? part : part?.text ?? '').join('') : '';
 const args = (value: any): any => typeof value === 'string' ? JSON.parse(value || '{}') : value ?? {};
+
+const CLAUDE_EFFORT_BY_REASONING_EFFORT: Readonly<Record<Exclude<ApiReasoningEffort_ACU, 'none'>, 'low' | 'medium' | 'high' | 'max'>> = {
+    minimal: 'low',
+    low: 'low',
+    medium: 'medium',
+    high: 'high',
+    xhigh: 'max',
+};
+
+const GEMINI_THINKING_LEVEL_BY_REASONING_EFFORT: Readonly<Record<Exclude<ApiReasoningEffort_ACU, 'none'>, 'minimal' | 'low' | 'medium' | 'high'>> = {
+    minimal: 'minimal',
+    low: 'low',
+    medium: 'medium',
+    high: 'high',
+    xhigh: 'high',
+};
 
 /** 直连保留消息顺序、身份与工具事务，不读取预设后处理，也不生成伪对话。 */
 export function processDirectMessages_ACU(input: any[]): any[] {
@@ -21,8 +38,15 @@ export function providerEndpoint_ACU(raw: string, format: CustomApiFormat_ACU): 
 
 /** 把通用消息转换为协议请求；附加主体参数由发送层在转换后合并。 */
 export function buildProviderRequest_ACU(body: Record<string, any>, format: CustomApiFormat_ACU): Record<string, any> {
-    if (format === 'openai_compat') return { ...body };
-    const { messages, max_tokens, tools, tool_choice, response_format, ...rest } = body;
+    if (format === 'openai_compat') {
+        const compatBody = { ...body };
+        if (compatBody.reasoning_effort === undefined) delete compatBody.reasoning_effort;
+        return compatBody;
+    }
+    const { messages, max_tokens, tools, tool_choice, response_format, reasoning_effort, ...rest } = body;
+    const effort: ApiReasoningEffort_ACU | null = typeof reasoning_effort === 'string' && reasoning_effort.trim() !== ''
+        ? normalizeReasoningEffort_ACU(reasoning_effort)
+        : null;
     if (format === 'openai_responses') {
         const input = messages.flatMap((m: any) => {
             if (m.role === 'tool') return [{ type: 'function_call_output', call_id: m.tool_call_id, output: text(m.content) }];
@@ -30,7 +54,12 @@ export function buildProviderRequest_ACU(body: Record<string, any>, format: Cust
             for (const call of m.tool_calls ?? []) items.push({ type: 'function_call', call_id: call.id, ...call.function });
             return items;
         });
-        return { ...rest, input, max_output_tokens: max_tokens,
+        const { reasoning: rawReasoning, ...responsesRest } = rest;
+        const reasoning = effort !== null
+            ? (isRecord(rawReasoning) ? { effort, ...rawReasoning } : (rawReasoning !== undefined ? rawReasoning : { effort }))
+            : rawReasoning;
+        return { ...responsesRest, input, max_output_tokens: max_tokens,
+            ...(reasoning !== undefined ? { reasoning } : {}),
             ...(tools?.length ? { tools: tools.map((t: any) => ({ type: 'function', ...t.function })), tool_choice } : {}),
             ...(response_format ? { text: { format: response_format.type === 'json_schema' ? { type: 'json_schema', ...response_format.json_schema } : response_format } } : {}) };
     }
@@ -42,18 +71,34 @@ export function buildProviderRequest_ACU(body: Record<string, any>, format: Cust
                 : [...(m.content ? [{ type: 'text', text: text(m.content) }] : []), ...(m.tool_calls ?? []).map((c: any) => ({ type: 'tool_use', id: c.id, name: c.function.name, input: args(c.function.arguments) }))],
         }));
         const { top_p, temperature, model, stream } = rest;
+        const claudeEffort = effort && effort !== 'none' ? CLAUDE_EFFORT_BY_REASONING_EFFORT[effort] : null;
+        const mergedOutputConfig: Record<string, any> = {
+            ...(response_format ? { format: { type: 'json_schema', schema: response_format.json_schema?.schema ?? { type: 'object' } } } : {}),
+            ...(claudeEffort ? { effort: claudeEffort } : {}),
+            ...(isRecord(rest.output_config) ? rest.output_config : {}),
+        };
+        const outputConfig = Object.keys(mergedOutputConfig).length > 0
+            ? mergedOutputConfig
+            : (rest.output_config !== undefined ? rest.output_config : undefined);
         return { model, stream, temperature, top_p, max_tokens, messages: converted, ...(system.length ? { system } : {}),
             ...(tools?.length ? { tools: tools.map((t: any) => ({ name: t.function.name, description: t.function.description, input_schema: t.function.parameters })), tool_choice: { type: 'auto' } } : {}),
-            ...(response_format ? { output_config: { format: { type: 'json_schema', schema: response_format.json_schema?.schema ?? { type: 'object' } } } } : {}) };
+            ...(outputConfig !== undefined ? { output_config: outputConfig } : {}) };
     }
     const input = messages.filter((m: any) => m.role !== 'system').flatMap((m: any) => {
         if (m.role === 'tool') return [{ type: 'function_result', call_id: m.tool_call_id, result: text(m.content) }];
         return [...(m.content ? [{ type: m.role === 'assistant' ? 'model_output' : 'user_input', content: [{ type: 'text', text: text(m.content) }] }] : []),
             ...(m.tool_calls ?? []).map((c: any) => ({ type: 'function_call', id: c.id, name: c.function.name, arguments: args(c.function.arguments) }))];
     });
+    const thinkingLevel = effort && effort !== 'none' ? GEMINI_THINKING_LEVEL_BY_REASONING_EFFORT[effort] : null;
+    const generationConfig = {
+        max_output_tokens: max_tokens,
+        ...(tools?.length ? { tool_choice: 'auto' } : {}),
+        ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
+        ...(isRecord(rest.generation_config) ? rest.generation_config : {}),
+    };
     return { model: rest.model, stream: rest.stream, store: false, input,
         system_instruction: messages.filter((m: any) => m.role === 'system').map((m: any) => text(m.content)).join('\n\n'),
-        generation_config: { max_output_tokens: max_tokens, ...(tools?.length ? { tool_choice: 'auto' } : {}) },
+        generation_config: generationConfig,
         ...(tools?.length ? { tools: tools.map((t: any) => ({ type: 'function', ...t.function })) } : {}),
         ...(response_format ? { response_format: { type: 'json', schema: response_format.json_schema?.schema ?? { type: 'object' } } } : {}) };
 }

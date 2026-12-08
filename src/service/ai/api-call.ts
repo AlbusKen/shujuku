@@ -16,7 +16,7 @@ import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { isTauriTavernHost_ACU } from '../../shared/host-detect';
 import { supportsExplicitOpenAiCacheKey_ACU } from './prompt-cache';
 import { resolveRequestMaxTokens_ACU } from './request-max-tokens';
-import { resolveApiConfigByPreset_ACU, normalizeCustomApiFormat_ACU, normalizePromptPostProcessing_ACU, type ApiPresetApiConfig_ACU, type ApiPresetApiMode_ACU } from '../settings/api-preset-service';
+import { resolveApiConfigByPreset_ACU, normalizeCustomApiFormat_ACU, normalizePromptPostProcessing_ACU, normalizeReasoningEffort_ACU, type ApiPresetApiConfig_ACU, type ApiPresetApiMode_ACU } from '../settings/api-preset-service';
 import { resolvePlotApiTransport_ACU } from './plot-api-route';
 
 type CustomIncludeBodyRootType_ACU = 'empty' | 'mapping' | 'sequence' | 'scalar' | 'invalid';
@@ -326,6 +326,10 @@ export function buildCustomApiRequestBody_ACU(
     ? normalizeSTNativeProxyBase_ACU(effectiveApiConfig.url, stNativeSource)
     : effectiveApiConfig.url;
 
+  const reasoningEffort = normalizeReasoningEffort_ACU(
+    effectiveApiConfig?.reasoningEffort ?? effectiveApiConfig?.reasoning_effort,
+  );
+
   const body: Record<string, any> = {
     // 统一将 messages 的 role 归一为小写（system / user / assistant）。
     //
@@ -359,7 +363,7 @@ export function buildCustomApiRequestBody_ACU(
     ...(isTauriTavern_ACU ? { custom_api_format: customApiFormat } : {}),
     group_names: [],
     include_reasoning: false,
-    reasoning_effort: 'medium',
+    reasoning_effort: reasoningEffort,
     enable_web_search: false,
     request_images: false,
     reverse_proxy: reverseProxy,

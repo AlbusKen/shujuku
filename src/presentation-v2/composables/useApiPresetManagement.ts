@@ -1,11 +1,14 @@
 import {
   API_PROMPT_POST_PROCESSING_DEFAULT_ACU,
+  API_REASONING_EFFORT_DEFAULT_ACU,
   CUSTOM_API_FORMAT_DEFAULT_ACU,
   API_REQUEST_TIMEOUT_DEFAULT_ACU,
   normalizeApiRequestTimeout_ACU,
   normalizeCustomApiFormat_ACU,
   normalizePromptPostProcessing_ACU,
+  normalizeReasoningEffort_ACU,
   type ApiPromptPostProcessingValue_ACU,
+  type ApiReasoningEffort_ACU,
   type CustomApiFormat_ACU,
 } from '../../service/settings/api-preset-service';
 import type { AcuV2ApiMode, AcuV2ApiPreset } from '../stores/api-preset-store';
@@ -28,6 +31,8 @@ export interface ApiPresetDraft {
   promptPostProcessing: ApiPromptPostProcessingValue_ACU;
   /** 接口协议（预设级）：openai_compat / openai_responses / claude_messages / gemini_interactions */
   customApiFormat: CustomApiFormat_ACU;
+  /** 思维强度（预设级）：none / minimal / low / medium / high / xhigh，默认 low。 */
+  reasoningEffort: ApiReasoningEffort_ACU;
   /** API工具调用（预设级），默认开启。 */
   contextToolTransportEnabled: boolean;
 }
@@ -38,6 +43,10 @@ export function setApiPresetDraftPromptPostProcessing(draft: ApiPresetDraft, val
 
 export function setApiPresetDraftCustomApiFormat(draft: ApiPresetDraft, value: unknown): void {
   draft.customApiFormat = normalizeCustomApiFormat_ACU(value);
+}
+
+export function setApiPresetDraftReasoningEffort(draft: ApiPresetDraft, value: unknown): void {
+  draft.reasoningEffort = normalizeReasoningEffort_ACU(value);
 }
 
 /** Effective connection mode — flattens apiMode + useMainApi into 3 user-visible states. */
@@ -79,6 +88,7 @@ export function createEmptyApiPresetDraft(): ApiPresetDraft {
     requestHeaders: '',
     promptPostProcessing: API_PROMPT_POST_PROCESSING_DEFAULT_ACU,
     customApiFormat: CUSTOM_API_FORMAT_DEFAULT_ACU,
+    reasoningEffort: API_REASONING_EFFORT_DEFAULT_ACU,
     contextToolTransportEnabled: true,
   };
 }
@@ -103,6 +113,9 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
     // 草稿若显示为「未选择」，用户直接保存就会把行为静默改成 none。
     promptPostProcessing: normalizePromptPostProcessing_ACU(preset.apiConfig.promptPostProcessing),
     customApiFormat: normalizeCustomApiFormat_ACU(preset.apiConfig.customApiFormat),
+    reasoningEffort: normalizeReasoningEffort_ACU(
+      preset.apiConfig.reasoningEffort ?? (preset.apiConfig as { reasoning_effort?: unknown }).reasoning_effort,
+    ),
     contextToolTransportEnabled: preset.apiConfig.contextToolTransportEnabled !== false,
   };
 }
@@ -126,6 +139,7 @@ export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
       requestHeaders: draft.requestHeaders || '',
       promptPostProcessing: normalizePromptPostProcessing_ACU(draft.promptPostProcessing),
       customApiFormat: normalizeCustomApiFormat_ACU(draft.customApiFormat),
+      reasoningEffort: normalizeReasoningEffort_ACU(draft.reasoningEffort),
       contextToolTransportEnabled: draft.contextToolTransportEnabled !== false,
     },
   };

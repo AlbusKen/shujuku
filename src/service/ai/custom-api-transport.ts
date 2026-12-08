@@ -4,7 +4,7 @@ import { parse as parseYaml } from 'yaml';
 import { pristineFetch_ACU } from '../../data/gateways/pristine-fetch';
 import { getHostRequestHeaders_ACU } from '../../data/gateways/ai-gateway';
 import { createApiRequestLog_ACU, observeApiResponse_ACU, type ApiRequestLog_ACU } from '../../shared/api-request-log';
-import { normalizeCustomApiFormat_ACU } from '../settings/api-preset-service';
+import { normalizeCustomApiFormat_ACU, normalizeReasoningEffort_ACU } from '../settings/api-preset-service';
 import { buildProviderRequest_ACU, normalizeProviderReply_ACU, processDirectMessages_ACU, providerEndpoint_ACU, normalizeProviderStream_ACU } from './custom-api-protocol';
 import { applyContextToolTransport_ACU } from '../../data/gateways/context-tool-transport';
 import { rewriteContextToolResponse_ACU } from '../../data/gateways/context-tool-response';
@@ -53,20 +53,40 @@ async function sendCustomApiRequestImpl_ACU(
         } catch (error) { log.write('请求失败', error); throw error; }
     }
     const format = normalizeCustomApiFormat_ACU(config.customApiFormat);
+    const excludedKeys = new Set(exclusions(String(config.excludeBodyParams ?? '')));
     const base: Record<string, any> = {};
     const bridgeKeys = new Set(['chat_completion_source', 'custom_api_format', 'group_names', 'include_reasoning',
-        'reasoning_effort', 'enable_web_search', 'request_images', 'reverse_proxy', 'proxy_password', 'custom_url',
+        'enable_web_search', 'request_images', 'reverse_proxy', 'proxy_password', 'custom_url',
         'custom_include_headers', 'custom_include_body', 'custom_exclude_body', 'custom_prompt_post_processing', 'preserve_multiple_system']);
     for (const [key, value] of Object.entries(transport.body)) {
-        if (!bridgeKeys.has(key) && value !== undefined) base[key] = value;
+        if (bridgeKeys.has(key) || value === undefined) continue;
+        if (key === 'reasoning_effort' && excludedKeys.has('reasoning_effort')) continue;
+        base[key] = value;
+    }
+    if (
+        base.reasoning_effort === undefined
+        && !excludedKeys.has('reasoning_effort')
+        && (config?.reasoningEffort !== undefined || config?.reasoning_effort !== undefined)
+    ) {
+        base.reasoning_effort = normalizeReasoningEffort_ACU(config.reasoningEffort ?? config.reasoning_effort);
     }
     const included = includeBody(String(transport.body.custom_include_body ?? config.bodyParams ?? ''));
-    const body = buildProviderRequest_ACU({ ...base, ...included,
-        messages: processDirectMessages_ACU(included.messages ?? base.messages) }, format);
-    // 协议原生附加字段在转换后保留；通用字段只由协议转换器写入，不能重新覆盖为旧协议。
+    const body = buildProviderRequest_ACU({
+        ...base,
+        ...included,
+        ...(excludedKeys.has('reasoning_effort') ? { reasoning_effort: undefined } : {}),
+        messages: processDirectMessages_ACU(included.messages ?? base.messages),
+    }, format);
+    // 协议原生附加字段在转换后保留；通用字段及已合并的思维强度结构只由协议转换器写入，不能重新覆盖为旧协议。
     const convertedKeys = new Set(['messages', 'max_tokens', 'tools', 'tool_choice', 'response_format']);
+    if (format !== 'openai_compat') {
+        convertedKeys.add('reasoning_effort');
+        if (format === 'openai_responses') convertedKeys.add('reasoning');
+        if (format === 'claude_messages') convertedKeys.add('output_config');
+        if (format === 'gemini_interactions') convertedKeys.add('generation_config');
+    }
     for (const [key, value] of Object.entries(included)) if (!convertedKeys.has(key) && !bridgeKeys.has(key)) body[key] = value;
-    for (const key of exclusions(String(config.excludeBodyParams ?? ''))) delete body[key];
+    for (const key of excludedKeys) delete body[key];
     const headers = new Headers({ 'Content-Type': 'application/json' });
     if (config.apiKey) {
         if (format === 'claude_messages') headers.set('x-api-key', config.apiKey);

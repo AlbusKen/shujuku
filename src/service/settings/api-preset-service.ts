@@ -95,6 +95,31 @@ export function normalizeCustomApiFormat_ACU(value: unknown): CustomApiFormat_AC
   return (CUSTOM_API_FORMAT_VALUES_ACU as readonly string[]).includes(raw) ? (raw as CustomApiFormat_ACU) : CUSTOM_API_FORMAT_DEFAULT_ACU;
 }
 
+/**
+ * 思维强度（预设级）：OpenAI 标准 6 档枚举（none / minimal / low / medium / high / xhigh）。
+ * 新建预设与缺失/非法旧预设均归一为 low；直连时按接口协议映射，仍支持 excludeBodyParams 与 bodyParams。
+ */
+export type ApiReasoningEffort_ACU = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+
+export const API_REASONING_EFFORT_VALUES_ACU: readonly ApiReasoningEffort_ACU[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+];
+
+export const API_REASONING_EFFORT_DEFAULT_ACU: ApiReasoningEffort_ACU = 'low';
+
+export function normalizeReasoningEffort_ACU(value: unknown): ApiReasoningEffort_ACU {
+  if (typeof value !== 'string') return API_REASONING_EFFORT_DEFAULT_ACU;
+  const normalized = value.trim().toLowerCase();
+  return (API_REASONING_EFFORT_VALUES_ACU as readonly string[]).includes(normalized)
+    ? (normalized as ApiReasoningEffort_ACU)
+    : API_REASONING_EFFORT_DEFAULT_ACU;
+}
+
 export const API_REQUEST_TIMEOUT_DEFAULT_ACU = 300;
 export function normalizeApiRequestTimeout_ACU(value: unknown): number {
   const seconds = Number(value);
@@ -117,6 +142,8 @@ export interface ApiPresetApiConfig_ACU {
   promptPostProcessing: ApiPromptPostProcessingValue_ACU;
   /** 接口协议（预设级），见 CustomApiFormat_ACU。 */
   customApiFormat: CustomApiFormat_ACU;
+  /** 思维强度（预设级），OpenAI 标准 6 档，默认 low。 */
+  reasoningEffort?: ApiReasoningEffort_ACU;
   /** API工具调用（预设级）：发送前只保留首条消息，其余提示词转为 turn_ 函数；缺省视为开启。 */
   contextToolTransportEnabled?: boolean;
 }
@@ -170,10 +197,11 @@ export function normalizeApiConfig_ACU(value: any): ApiPresetApiConfig_ACU {
     requestHeaders: typeof source.requestHeaders === 'string' ? source.requestHeaders : '',
     promptPostProcessing: normalizePromptPostProcessing_ACU(source.promptPostProcessing),
     customApiFormat: normalizeCustomApiFormat_ACU(source.customApiFormat),
+    reasoningEffort: normalizeReasoningEffort_ACU(source.reasoningEffort ?? source.reasoning_effort),
     contextToolTransportEnabled: source.contextToolTransportEnabled !== false,
     ...Object.fromEntries(
       Object.entries(source).filter(([key]) =>
-        !['url', 'apiKey', 'model', 'useMainApi', 'requestTimeoutSeconds', 'sendViaTavern', 'max_tokens', 'maxTokens', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'promptPostProcessing', 'customApiFormat', 'contextToolTransportEnabled'].includes(key)
+        !['url', 'apiKey', 'model', 'useMainApi', 'requestTimeoutSeconds', 'sendViaTavern', 'max_tokens', 'maxTokens', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'promptPostProcessing', 'customApiFormat', 'reasoningEffort', 'reasoning_effort', 'contextToolTransportEnabled'].includes(key)
       )
     ),
   };
@@ -293,6 +321,7 @@ export function getActiveApiPresetName_ACU(chatKey?: string): string {
     preset.apiConfig.requestHeaders === current.requestHeaders &&
     preset.apiConfig.promptPostProcessing === current.promptPostProcessing &&
     preset.apiConfig.customApiFormat === current.customApiFormat &&
+    normalizeReasoningEffort_ACU(preset.apiConfig.reasoningEffort) === normalizeReasoningEffort_ACU(current.reasoningEffort) &&
     preset.apiConfig.contextToolTransportEnabled === current.contextToolTransportEnabled
   );
   return matched?.name ?? '';

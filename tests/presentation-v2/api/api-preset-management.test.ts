@@ -10,6 +10,7 @@ import {
   applyConnectionMode,
   connectionModeFromDraft,
   createEmptyApiPresetDraft,
+  setApiPresetDraftReasoningEffort,
 } from '../../../src/presentation-v2/composables/useApiPresetManagement';
 
 describe('api preset draft helpers', () => {
@@ -229,10 +230,64 @@ describe('api preset draft helpers', () => {
     expect(preset.apiConfig.customApiFormat).toBe('openai_compat');
   });
 
-  it('空白草稿默认 merge_tools 后处理与兼容 OpenAI 协议', () => {
+  it('空白草稿默认 merge_tools 后处理、兼容 OpenAI 协议与 low 思维强度', () => {
     const draft = createEmptyApiPresetDraft();
 
     expect(draft.promptPostProcessing).toBe('merge_tools');
     expect(draft.customApiFormat).toBe('openai_compat');
+    expect(draft.reasoningEffort).toBe('low');
+  });
+
+  it('旧预设缺失 reasoningEffort 或带 legacy reasoning_effort 时正确回填与保存，支持 6 档标准值', () => {
+    const legacyDraft = apiPresetDraftFromPreset({
+      name: 'legacy-effort',
+      apiMode: 'custom',
+      apiConfig: {
+        url: 'https://legacy.test',
+        apiKey: '',
+        model: 'm',
+        useMainApi: false,
+        max_tokens: 2000,
+        temperature: 1,
+      } as any,
+      tavernProfile: '',
+    });
+    expect(legacyDraft.reasoningEffort).toBe('low');
+    expect(apiPresetFromDraft(legacyDraft).apiConfig.reasoningEffort).toBe('low');
+
+    const snakeDraft = apiPresetDraftFromPreset({
+      name: 'legacy-snake',
+      apiMode: 'custom',
+      apiConfig: {
+        url: 'https://legacy.test',
+        apiKey: '',
+        model: 'm',
+        useMainApi: false,
+        max_tokens: 2000,
+        temperature: 1,
+        reasoning_effort: 'HIGH',
+      } as any,
+      tavernProfile: '',
+    });
+    expect(snakeDraft.reasoningEffort).toBe('high');
+
+    for (const level of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const) {
+      setApiPresetDraftReasoningEffort(legacyDraft, level);
+      expect(legacyDraft.reasoningEffort).toBe(level);
+      expect(apiPresetFromDraft(legacyDraft).apiConfig.reasoningEffort).toBe(level);
+    }
+
+    setApiPresetDraftReasoningEffort(legacyDraft, 'unsupported-level');
+    expect(legacyDraft.reasoningEffort).toBe('low');
+
+    const sanitized = apiPresetFromDraft({
+      ...createEmptyApiPresetDraft(),
+      name: 'invalid-effort',
+      useMainApi: false,
+      url: 'https://x.test',
+      model: 'm',
+      reasoningEffort: 'unknown' as any,
+    });
+    expect(sanitized.apiConfig.reasoningEffort).toBe('low');
   });
 });
