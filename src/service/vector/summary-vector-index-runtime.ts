@@ -22,7 +22,23 @@ import {
     setLorebookEntries_ACU,
 } from '../worldbook/worldbook-service';
 import { getEffectiveSummaryVectorIndexConfig_ACU, validateSummaryVectorIndexConfig_ACU } from './vector-memory-config';
-import { setLastSummaryVectorRecallSucceeded_ACU } from './summary-vector-index-recall-status';
+import {
+    clearLastVectorTableRecallDiagnostic_ACU,
+    getLastVectorTableRecallDiagnostic_ACU,
+    setLastSummaryVectorRecallSucceeded_ACU,
+    setLastVectorTableRecallDiagnostic_ACU,
+    subscribeVectorTableRecallDiagnostic_ACU,
+    type VectorTableRecallDiagnosticItem_ACU,
+    type VectorTableRecallDiagnosticSnapshot_ACU,
+} from './summary-vector-index-recall-status';
+export {
+    clearLastVectorTableRecallDiagnostic_ACU,
+    getLastVectorTableRecallDiagnostic_ACU,
+    setLastVectorTableRecallDiagnostic_ACU,
+    subscribeVectorTableRecallDiagnostic_ACU,
+    type VectorTableRecallDiagnosticItem_ACU,
+    type VectorTableRecallDiagnosticSnapshot_ACU,
+};
 import { enqueueSummaryVectorIndexFlush_ACU } from './summary-vector-index-flush-queue';
 import {
     chatHasLegacySummaryVectorFields_ACU,
@@ -571,6 +587,85 @@ async function applyVectorTableBlueLights_ACU(
     });
 }
 
+interface VectorTableDiagnosticMeta_ACU {
+    queryText: string;
+    startedAt: number;
+    liveRows?: LiveSummaryVectorRows_ACU | null;
+    overviewRows?: ChatSummaryVectorIndexRow_ACU[];
+    rankedSelected?: SummaryIndexSelectedCandidate_ACU[];
+}
+
+function readCurrentVectorDiagnosticScope_ACU(): { chatFileIdentifier: string; isolationKey: string } {
+    let chatFileIdentifier = '';
+    try {
+        chatFileIdentifier = String(currentChatFileIdentifier_ACU || '');
+    } catch {
+        chatFileIdentifier = '';
+    }
+    let isolationKey = '';
+    try {
+        isolationKey = typeof getCurrentIsolationKey_ACU === 'function' ? String(getCurrentIsolationKey_ACU() || '') : '';
+    } catch {
+        isolationKey = '';
+    }
+    return { chatFileIdentifier, isolationKey };
+}
+
+function buildVectorDiagnosticItemsFromPreparedRows_ACU(
+    rows: SummaryVectorArchivePreparedRow_ACU[],
+): VectorTableRecallDiagnosticItem_ACU[] {
+    return rows.map((row) => ({
+        rowId: String(row.rowId || ''),
+        indexCode: String(row.indexCode || ''),
+        timeSpan: String(row.timeSpan || ''),
+        location: String(row.location || ''),
+        summary: String(row.summary || ''),
+        chronicleText: String(row.chronicleText || ''),
+        selectionReason: 'below_threshold_all',
+    }));
+}
+
+function buildVectorDiagnosticItemsFromIndexRows_ACU(
+    rows: ChatSummaryVectorIndexRow_ACU[],
+    liveRows?: LiveSummaryVectorRows_ACU | null,
+): VectorTableRecallDiagnosticItem_ACU[] {
+    return rows.map((row) => {
+        const live = liveRows?.byRowKey.get(row.rowKey) || (row.rowId ? liveRows?.byRowId.get(row.rowId) : undefined);
+        return {
+            rowId: String(row.rowId || live?.rowId || ''),
+            indexCode: String(row.indexCode || live?.indexCode || ''),
+            timeSpan: String(live?.timeSpan || row.timeSpan || ''),
+            location: String(live?.location || row.location || ''),
+            summary: String(live?.summary || row.summary || ''),
+            chronicleText: String(live?.chronicleText || row.vectorSourceText || ''),
+            selectionReason: 'below_threshold_all',
+        };
+    });
+}
+
+function buildVectorDiagnosticItemsFromSelected_ACU(
+    selected: SummaryIndexSelectedCandidate_ACU[],
+    liveRows?: LiveSummaryVectorRows_ACU | null,
+): VectorTableRecallDiagnosticItem_ACU[] {
+    return selected.map((candidate) => {
+        const row = candidate.row;
+        const live = liveRows?.byRowKey.get(row.rowKey) || (row.rowId ? liveRows?.byRowId.get(row.rowId) : undefined);
+        const score = candidate.kind === 'ranked' ? candidate.score : undefined;
+        const rerankScore = candidate.kind === 'ranked' ? candidate.rerankScore : undefined;
+        return {
+            rowId: String(row.rowId || live?.rowId || ''),
+            indexCode: String(row.indexCode || live?.indexCode || ''),
+            timeSpan: String(live?.timeSpan || row.timeSpan || ''),
+            location: String(live?.location || row.location || ''),
+            summary: String(live?.summary || row.summary || ''),
+            chronicleText: String(live?.chronicleText || row.vectorSourceText || ''),
+            ...(score !== undefined ? { score } : {}),
+            ...(rerankScore !== undefined ? { rerankScore } : {}),
+            selectionReason: 'ranked',
+        };
+    });
+}
+
 /**
  * 向量表格的结果收尾：不保护也不改写纪要索引（普通导出始终写完整目录，与 LLM 召回一致）；
  * 纪要行数不足保留相关纪要条数而不召回时，全部纪要条目切为蓝灯；
@@ -580,26 +675,103 @@ async function finalizeVectorTableRecallResult_ACU(
     result: SummaryVectorIndexRuntimeResult_ACU,
     assertActive?: () => void,
     onVectorTableEntriesApplied?: SummaryVectorIndexRuntimeOptions_ACU['onVectorTableEntriesApplied'],
+    diagnosticMeta?: VectorTableDiagnosticMeta_ACU,
 ): Promise<SummaryVectorIndexRuntimeResult_ACU> {
     assertActive?.();
     if (result.reason === 'deduped') return result;
     setLastSummaryVectorRecallSucceeded_ACU(false);
+    const scope = readCurrentVectorDiagnosticScope_ACU();
+    const elapsedMs = diagnosticMeta ? Math.max(0, Date.now() - diagnosticMeta.startedAt) : 0;
+    const queryText = diagnosticMeta?.queryText ?? '';
     if (result.reason === 'below_min_rows') {
+        const allItems = diagnosticMeta?.liveRows?.rows?.length
+            ? buildVectorDiagnosticItemsFromPreparedRows_ACU(diagnosticMeta.liveRows.rows)
+            : diagnosticMeta?.overviewRows?.length
+                ? buildVectorDiagnosticItemsFromIndexRows_ACU(diagnosticMeta.overviewRows, diagnosticMeta.liveRows)
+                : [];
         try {
             const blueLightCount = await applyVectorTableBlueLights_ACU([], { all: true, assertActive, onVectorTableEntriesApplied });
             logDebug_ACU(['[向量表格] 纪要行数不足保留相关纪要条数，不召回，全部 ', blueLightCount, ' 条纪要条目切为蓝灯。'].join(''));
+            setLastVectorTableRecallDiagnostic_ACU({
+                timestamp: Date.now(),
+                belowThreshold: true,
+                totalRowCount: allItems.length,
+                selectedCount: allItems.length,
+                blueLightCount,
+                elapsedMs,
+                queryText,
+                chatFileIdentifier: scope.chatFileIdentifier,
+                isolationKey: scope.isolationKey,
+                selectedItems: allItems,
+            });
             return { ...result, injectedCount: blueLightCount };
         } catch (error: any) {
             assertActive?.();
             logWarn_ACU('[向量表格] 不召回时将纪要条目切为蓝灯失败:', error?.message || error);
+            setLastVectorTableRecallDiagnostic_ACU({
+                timestamp: Date.now(),
+                belowThreshold: true,
+                totalRowCount: allItems.length,
+                selectedCount: 0,
+                blueLightCount: 0,
+                elapsedMs,
+                queryText,
+                chatFileIdentifier: scope.chatFileIdentifier,
+                isolationKey: scope.isolationKey,
+                selectedItems: [],
+                error: error?.message || String(error || '切为蓝灯失败'),
+            });
         }
-    } else if (!(result.success === true && result.skipped !== true)) {
+    } else if (result.success === true && result.skipped !== true) {
+        const selectedItems = diagnosticMeta?.rankedSelected
+            ? buildVectorDiagnosticItemsFromSelected_ACU(diagnosticMeta.rankedSelected, diagnosticMeta.liveRows)
+            : [];
+        const totalRowCount =
+            diagnosticMeta?.overviewRows?.length ??
+            diagnosticMeta?.liveRows?.rows?.length ??
+            selectedItems.length;
+        setLastVectorTableRecallDiagnostic_ACU({
+            timestamp: Date.now(),
+            belowThreshold: false,
+            totalRowCount,
+            selectedCount: selectedItems.length,
+            blueLightCount: result.injectedCount,
+            elapsedMs,
+            queryText,
+            chatFileIdentifier: scope.chatFileIdentifier,
+            isolationKey: scope.isolationKey,
+            ...(result.rerankStatus ? { rerankStatus: result.rerankStatus } : {}),
+            selectedItems,
+        });
+    } else {
         try {
             await applyVectorTableBlueLights_ACU([], { assertActive, onVectorTableEntriesApplied });
         } catch (error: any) {
             assertActive?.();
             logWarn_ACU('[向量表格] 召回未成功，撤回纪要蓝灯失败:', error?.message || error);
         }
+        const isEmptyOutcome =
+            result.reason === 'no_candidates' ||
+            result.reason === 'no_selected_rows' ||
+            result.reason === 'no_chunks';
+        const totalRowCount =
+            diagnosticMeta?.overviewRows?.length ??
+            diagnosticMeta?.liveRows?.rows?.length ??
+            0;
+        setLastVectorTableRecallDiagnostic_ACU({
+            timestamp: Date.now(),
+            belowThreshold: false,
+            totalRowCount,
+            selectedCount: 0,
+            blueLightCount: 0,
+            elapsedMs,
+            queryText,
+            chatFileIdentifier: scope.chatFileIdentifier,
+            isolationKey: scope.isolationKey,
+            ...(result.rerankStatus ? { rerankStatus: result.rerankStatus } : {}),
+            selectedItems: [],
+            ...(isEmptyOutcome ? {} : { error: result.error || result.reason || '向量召回失败' }),
+        });
     }
     return result;
 }
@@ -982,6 +1154,7 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
     }
     lastRuntimeSignature_ACU = signature;
     lastRuntimeAt_ACU = Date.now();
+    const recallStartedAt = Date.now();
 
     // 向量表格模式：请求级覆写，不改写 vectorMemoryConfig，交火参数保持原值。
     const vectorPlan = getVectorPipelinePlanForCurrentChat_ACU();
@@ -1002,20 +1175,34 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
             summaryIndexCandidateLimit: vectorPlan.overrides.candidateLimit,
         }
         : baseConfig;
+    let latestLiveRowsForDiagnostic: LiveSummaryVectorRows_ACU | null = null;
     const finalizeRecall = async (
         result: SummaryVectorIndexRuntimeResult_ACU,
         overviewRows?: ChatSummaryVectorIndexRow_ACU[],
+        rankedSelected?: SummaryIndexSelectedCandidate_ACU[],
     ): Promise<SummaryVectorIndexRuntimeResult_ACU> => {
         assertActive();
         const stamped: SummaryVectorIndexRuntimeResult_ACU = { ...result, mode: isVectorTable ? 'vector' : 'crossfire' };
         return isVectorTable
-            ? finalizeVectorTableRecallResult_ACU(stamped, assertActive, options.onVectorTableEntriesApplied)
+            ? finalizeVectorTableRecallResult_ACU(
+                stamped,
+                assertActive,
+                options.onVectorTableEntriesApplied,
+                {
+                    queryText: userInput,
+                    startedAt: recallStartedAt,
+                    liveRows: latestLiveRowsForDiagnostic,
+                    overviewRows,
+                    rankedSelected,
+                },
+            )
             : finalizeSummaryVectorRecallResult_ACU(stamped, overviewRows);
     };
     // 向量表格：实时纪要行数不足保留相关纪要条数时不召回，全部纪要条目直接切为蓝灯，
     // 不依赖向量索引与 embedding / rerank 配置（新对话尚未建索引时同样生效）。
     if (isVectorTable && vectorPlan?.overrides) {
         const liveForThreshold = buildLiveSummaryVectorRows_ACU();
+        latestLiveRowsForDiagnostic = liveForThreshold;
         if (liveForThreshold && liveForThreshold.rows.length < vectorPlan.overrides.topK) {
             return await finalizeRecall({ success: false, skipped: true, reason: 'below_min_rows' });
         }
@@ -1041,6 +1228,7 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
         return { success: false, skipped: true, reason: 'summary_table_not_found' };
     }
     const liveRows = buildLiveSummaryVectorRows_ACU();
+    latestLiveRowsForDiagnostic = liveRows;
     const resolveHead = () => resolveSummaryVectorMirrorHead_ACU({
         chat,
         isolationKey,
@@ -1304,6 +1492,7 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
     }
 
     if (isVectorTable) {
+        const rankedSelected = Array.from(selectedByRow.values());
         const blueLightCount = await applyVectorTableBlueLights_ACU(selected.map((candidate) => candidate.row), {
             assertActive, onVectorTableEntriesApplied: options.onVectorTableEntriesApplied,
         });
@@ -1320,7 +1509,7 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
             rerankError: rerank.error,
             rerankDocumentCount: rerank.documentCount,
             keywordGenerationEnabled: false,
-        }, rows);
+        }, rows, rankedSelected);
     }
 
     const content = buildSummaryIndexOverwriteContent_ACU(selected);
