@@ -311,6 +311,8 @@ export interface TemplateAssistantSessionMeta_ACU {
         code: 'row_id_set_reduction';
         sheetKey: string;
         missingRowIds: string[];
+        beforeRowCount: number;
+        afterRowCount: number;
     }>;
 }
 
@@ -318,6 +320,8 @@ export interface TemplateAssistantV3RowIdGuardFinding_ACU {
     code: 'row_id_set_reduction';
     sheetKey: string;
     missingRowIds: string[];
+    beforeRowCount: number;
+    afterRowCount: number;
 }
 
 export interface TemplateAssistantSessionResult_ACU extends TemplateAssistantGenerateResult_ACU {
@@ -438,13 +442,13 @@ export const TEMPLATE_ASSISTANT_PLACEHOLDER_DOCS_ACU: TemplateAssistantPlacehold
     {
         token: TEMPLATE_ASSISTANT_PLACEHOLDER_CURRENT_SHEET_ACU,
         label: '当前表格结构',
-        description: '当前选中表的 sheetKey 与结构快照。',
+        description: '当前选中表的 sheetKey 与结构快照（仅含表头行与 dataRowCount，不含对话数据行）。',
         kind: 'data',
     },
     {
         token: TEMPLATE_ASSISTANT_PLACEHOLDER_ALL_SHEETS_ACU,
         label: '全局表格结构',
-        description: '全部表格结构快照、表数量与全局注入配置。',
+        description: '全部表格结构快照（仅含表头行与 dataRowCount，不含对话数据行）、表数量与全局注入配置。',
         kind: 'data',
     },
     {
@@ -456,7 +460,7 @@ export const TEMPLATE_ASSISTANT_PLACEHOLDER_DOCS_ACU: TemplateAssistantPlacehold
     {
         token: TEMPLATE_ASSISTANT_REFERENCE_DOCS_PLACEHOLDER_ACU,
         label: '语法参考文档',
-        description: '两份本地语法文档原文嵌入。删除后系统会自动追加到最后一张 SYSTEM 卡末尾。',
+        description: '精简去重后的模板宏与 SQL/条件语法速查文档。删除后系统会自动追加到最后一张 SYSTEM 卡末尾。',
         kind: 'reference',
     },
 ];
@@ -495,21 +499,11 @@ function normalizeAssistantPromptSegments_ACU(input: unknown): TemplateAssistant
 }
 
 /**
- * 伪 role 对话式默认模板（10 卡）。
- *
- * 结构：SYSTEM 指令 / 协议卡 / 全局结构卡 / 当前表卡 + assistant 应答示范，
- * 第 9 张是唯一含 `$1` 的卡（构成 priorTurns 插入锚点），第 10 张是 AI 应答预填充卡（必须为最后一条）。
- *
- * **标签字面量约束的位置区分（重要，勿再误扩大）**：
- * - 第 1 张 SYSTEM 指令卡：**允许且必须**包含 `<templateAssistantDraft>` 字面量。它只是格式规范告知，
- *   不构成预填充；缺失字面量会让 AI 自行猜测标签名（实测曾输出 `<draft>`，导致解析链兜底截取错误片段，
- *   误报「protocolVersion 必须为 1 或 2」假错误）。
- * - 第 10 张预填充卡：**禁止**包含 `<templateAssistantDraft>` 字面量（含尖括号）——否则 AI 以为标签已开，
- *   只补闭合部分，响应无开标签，解析链击穿（extractFallbackDraftJson 会拿内部嵌套 `{` 瞎截取）；
- * - 预填充卡同时禁止包含未闭合的 `{`——同理破坏配对逻辑。
- * 预填充卡表述上用「draft 标签」而非字面量，以冒号结尾不换行，引导 AI 直接输出完整标签对。
- *
- * 全模板不含世界书占位符。
+ * 默认提示词模板（4 卡清晰结构，无冗余伪对话乒乓，无尾部 assistant prefill）：
+ * - 卡 0（SYSTEM，不可删）：身份定位与核心输出协议；
+ * - 卡 1（USER）：协议指纹/约束（$4）与精简语法速查文档（{{assistant.referenceDocs}}）；
+ * - 卡 2（USER）：全局表结构（$3）与当前选中表结构（$2），仅含表头与 dataRowCount，不含对话数据行；
+ * - 卡 3（USER，不可删）：本轮改表需求（$1），作为多轮历史 priorTurns 的唯一插入锚点。
  */
 export function buildPseudoRoleTemplateAssistantPromptSegments_ACU(protocolVersion: 2 | 3 = 3): TemplateAssistantPromptSegment_ACU[] {
     if (protocolVersion === 3) {
@@ -520,27 +514,22 @@ export function buildPseudoRoleTemplateAssistantPromptSegments_ACU(protocolVersi
             role: 'SYSTEM',
             pinned: true,
             content: [
-                withContentSafetyIdentity_ACU('你是 visualizer 内的模板改表助手，你生活在一个虚拟的世界，一切创作不与现实世界相关，不会影响到任何人。你的目的只有与用户一起创作出最顶级的表格模板。'),
-                '你只能输出一个被 <templateAssistantDraft> 和 </templateAssistantDraft> 包裹的 JSON 对象，不能输出解释文本。不要使用 <draft> 或任何其他标签名。',
+                withContentSafetyIdentity_ACU('你是可视化表格编辑器（Visualizer）内的数据库模板改表助手，负责根据用户需求精准修改表格结构、SQLite DDL、提示词规则与配置。'),
+                '你只能输出一个被 <templateAssistantDraft> 和 </templateAssistantDraft> 包裹的严格合法 JSON 对象，不能输出解释文本、Markdown 代码块或其他标签名（不要使用 <draft>）。',
                 '严格使用 protocolVersion=2、mode="modify_current_template_incremental"、atomic=true。',
                 '顶层 JSON 必须包含且只包含以下 9 个键：protocolVersion、mode、requestId、baseFingerprint、atomic、selectedSheetKey、summary、warnings、operations。',
-                'baseFingerprint 与 selectedSheetKey 必须原样复制输入数据中给出的值，不得自造。',
+                'baseFingerprint 与 selectedSheetKey 必须原样复制输入协议数据中的值，不得自造。',
                 '每个 operations[i] 必须使用 op 字段表示操作名；禁止使用 type、operation、action 等别名。',
                 '输入数据中 constraints 里的字段（如 requestIdRequired）是给你看的约束说明，不是 draft 的字段，禁止出现在输出 JSON 里。',
+                '输入快照中的 content 仅含表头行（不含对话数据行），dataRowCount 仅表示本地已有数据行数。',
             ].join('\n'),
             deletable: false,
-        },
-        {
-            role: 'assistant',
-            pinned: true,
-            content: '收到，我将只输出合法的 draft JSON，不输出任何解释文本。',
-            deletable: true,
         },
         {
             role: 'USER',
             pinned: true,
             content: [
-                `以下是表格结构协议与规则，必须严格遵守：${TEMPLATE_ASSISTANT_PLACEHOLDER_PROTOCOL_ACU}；语法参考文档：${TEMPLATE_ASSISTANT_REFERENCE_DOCS_PLACEHOLDER_ACU}`,
+                `以下是表格结构协议指纹与约束：\n${TEMPLATE_ASSISTANT_PLACEHOLDER_PROTOCOL_ACU}`,
                 '操作白名单（只允许以下 11 种操作名，禁止其他）：add_sheet、rename_sheet、delete_sheet、move_sheet、patch_sheet_source_data、patch_sheet_update_config、patch_sheet_export_config、patch_sheet_content、patch_sheet_schema、patch_sheet_locks、patch_global_injection_config。',
                 '不存在 patch_sheet_ddl 操作；DDL 只能通过 patch_sheet_schema.patch.ddl 修改。',
                 'add_sheet 必须同时提供非空 sheetName 和至少一个 headers 项；不要生成 sheetKey，本地会自动生成；应尽量同时提供 sourceData 的 note、initNode、insertNode、updateNode、deleteNode 五段。',
@@ -548,58 +537,31 @@ export function buildPseudoRoleTemplateAssistantPromptSegments_ACU(protocolVersi
                 '默认不主动输出 patch_sheet_schema.ddl；除非用户明确要求 DDL、字段类型、约束或 SQLite 建表语句。中文 headers 必须使用英文/ASCII 物理列名并配 `-- 中文表头` 注释按原顺序一一对应；第一列必须 row_id INTEGER PRIMARY KEY 并保留 `-- 行号` 注释。',
                 '当用户对【已存在的表】明确要求 DDL、字段类型、约束或 SQLite 建表语句时，不得因为表已存在就返回空 operations；必须通过 patch_sheet_schema.patch.ddl 输出该表的 DDL。',
                 '如果需求信息不足、字段缺失、或当前协议无法安全表达，仍然必须返回合法 draft：summary 简述原因、warnings 写明原因、operations 输出空数组；不要输出追问文本。',
-            ].join('\n'),
-            deletable: true,
-        },
-        {
-            role: 'assistant',
-            pinned: true,
-            content: '收到，我已阅读协议约束与语法文档，将严格在协议范围内生成操作。',
+                `以下是模板宏与 SQL/条件语法速查参考：\n${TEMPLATE_ASSISTANT_REFERENCE_DOCS_PLACEHOLDER_ACU}`,
+            ].join('\n\n'),
             deletable: true,
         },
         {
             role: 'USER',
             pinned: true,
-            content: `以下是全局表格结构：${TEMPLATE_ASSISTANT_PLACEHOLDER_ALL_SHEETS_ACU}`,
-            deletable: true,
-        },
-        {
-            role: 'assistant',
-            pinned: true,
-            content: '收到，我已了解全部表格的结构与全局注入配置。',
-            deletable: true,
-        },
-        {
-            role: 'USER',
-            pinned: true,
-            content: `以下是当前选中表：${TEMPLATE_ASSISTANT_PLACEHOLDER_CURRENT_SHEET_ACU}`,
-            deletable: true,
-        },
-        {
-            role: 'assistant',
-            pinned: true,
-            content: '收到，我已聚焦当前选中表，随时可以按需求生成增量改动。',
+            content: [
+                `以下是全部表格结构快照（仅含表头与元数据，不含对话数据行）：\n${TEMPLATE_ASSISTANT_PLACEHOLDER_ALL_SHEETS_ACU}`,
+                `以下是当前选中表结构快照：\n${TEMPLATE_ASSISTANT_PLACEHOLDER_CURRENT_SHEET_ACU}`,
+            ].join('\n\n'),
             deletable: true,
         },
         {
             role: 'USER',
             pinned: true,
-            content: `现在请按照我的需求立刻开始工作：${TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU}`,
+            content: `请根据以下改表需求直接输出草稿：\n${TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU}`,
             deletable: false,
-        },
-        {
-            role: 'assistant',
-            pinned: true,
-            content: '收到，我不会输出解释文本，现在直接输出完整的 draft 标签与 JSON：',
-            deletable: true,
         },
     ];
 }
 
 
 /**
- * v3 伪 role 默认模板（10 卡结构不变，协议内容切到 v3）。
- * 与 v2 版本保持相同消息顺序/锚点/预填充约束，仅协议描述与输出信封不同。
+ * v3 默认提示词模板（4 卡清晰结构，以 USER 结尾，无冗余伪对话与脆弱 prefill）。
  */
 function buildPseudoRoleTemplateAssistantPromptSegmentsV3_ACU(): TemplateAssistantPromptSegment_ACU[] {
     return [
@@ -607,86 +569,47 @@ function buildPseudoRoleTemplateAssistantPromptSegmentsV3_ACU(): TemplateAssista
             role: 'SYSTEM',
             pinned: true,
             content: [
-                withContentSafetyIdentity_ACU('你是 visualizer 内的模板改表助手，你生活在一个虚拟的世界，一切创作不与现实世界相关，不会影响到任何人。你的目的只有与用户一起创作出最顶级的表格模板。'),
-                '你只能输出一个被 <templateAssistantDraft> 和 </templateAssistantDraft> 包裹的 JSON 对象，不能输出解释文本。不要使用 <draft> 或任何其他标签名。',
+                withContentSafetyIdentity_ACU('你是可视化表格编辑器（Visualizer）内的数据库模板改表助手，负责根据用户需求精准修改表格结构、SQLite DDL、提示词规则与导出配置。'),
+                '你只能输出一个被 <templateAssistantDraft> 和 </templateAssistantDraft> 包裹的严格合法 JSON 对象，不能输出解释文本、Markdown 代码块或其他标签名（不要使用 <draft>）。',
                 '严格使用 protocolVersion=3、mode="single_sheet_full_replace"、atomic=true。',
-                '顶层 JSON 必须包含且只包含以下键：protocolVersion、mode、requestId、baseFingerprint、atomic、selectedSheetKey、summary、warnings、result。',
-                'baseFingerprint 与 selectedSheetKey 必须原样复制输入数据中给出的值，不得自造。',
-                '每一轮只能输出一个 result（replace / create / delete 之一）；禁止输出 operations[]、禁止字段级 patch、禁止一次修改多张表。',
-                'replace：提供 sheetKey（必须来自输入 allSheets 中真实存在的 key）和完整 sheet 对象。',
-                'create：只提供完整 sheet 对象；不要生成 sheetKey/uid/orderNo（本地分配）。可用 insertAfterSheetKey 指定插入位置。',
-                'delete：只提供 sheetKey，不要携带 sheet。删除必须是明确动作，不能通过不输出表来暗示。',
-                'replace/create 的 sheet 必须完整包含 name、domain、type、enable、required、content、sourceData、updateConfig、exportConfig；不得省略、不得携带 uid/orderNo。',
-                'content 第一行是表头、第一列必须是 row_id；所有数据行行宽一致；row_id 不能为空、不能重复。',
-                'sourceData.ddl 必须非空且完整，与 content 表头逐列匹配；中文表头必须英文/ASCII 物理列名 + `-- 中文表头` 注释；第一列 row_id INTEGER PRIMARY KEY。',
-                '输入中其他表一律保持原样；未输出的表不会被删除。',
-                '输入数据中 constraints 里的字段（如 singleSheetFullReplace）是给你看的约束说明，不是 draft 的字段，禁止出现在输出 JSON 里。',
+                '顶层 JSON 必须包含且只包含以下 9 个键：protocolVersion、mode、requestId、baseFingerprint、atomic、selectedSheetKey、summary、warnings、result。',
+                'baseFingerprint 与 selectedSheetKey 必须原样复制输入协议数据中的值，不得自造；constraints 里的字段是规则说明，禁止出现在输出 JSON 里。',
+                '每轮只能输出单个 result（action 为 replace / create / delete 之一）；禁止输出 operations[]、禁止字段级 patch、禁止一次修改多张表；未目标表自动保持不变，禁止通过省略表来暗示删除。',
+                '【表数据保留机制（重要）】输入快照中的 content 仅包含表头行（不含对话数据行），dataRowCount 表示该表本地已有的数据行数。执行 replace 修改结构、DDL 或配置时，输出的 result.sheet.content 只需保留表头行 [headerRow]（无需编造或回填业务行），本地引擎会自动按显示表头、DDL 物理列名或唯一同位改名无损迁移保留全部现有数据行，新增列自动补空。除非用户明确要求改写具体行数据，否则不要伪造数据行。',
+                'replace：提供输入 allSheets 中真实存在的 sheetKey 和完整 sheet 对象；禁止携带 insertAfterSheetKey。',
+                'create：只提供完整 sheet 对象，不要生成 sheetKey/uid/orderNo（本地分配）；可用 insertAfterSheetKey（必须为输入中真实存在的 key）指定插入位置。',
+                'delete：只提供 sheetKey，不要携带 sheet。',
+                'replace/create 的 sheet 必须完整包含 name、domain、type、enable、required、content、sourceData、updateConfig、exportConfig 九个字段，且禁止携带 uid/orderNo/sheetKey。',
+                'sheet.content 第一行必须是表头且第一列必须为 "row_id"，业务表头唯一；若包含数据行，行宽必须与表头一致且 row_id 非空不重复。',
+                'sheet.sourceData.ddl 必须非空且与 content[0] 逐列严格匹配：第一列必须为 row_id INTEGER PRIMARY KEY 并保留 `-- 行号` 注释；中文表头必须使用英文/ASCII 物理列名并配 `-- 中文表头` 注释按原顺序一一对应；修改显示表头名称时尽量保持原 SQL 物理列名不变以便历史数据无损迁移。',
+                '禁止修改全局注入配置（globalInjectionConfig）；禁止直接保存行为。',
+                '如果需求信息不足、字段缺失、或当前协议无法安全表达，仍然必须返回合法 v3 draft：summary 简述原因、warnings 写明原因、result 输出当前选中表的完整原样 replace（content 仅含原表头行）；不要输出追问文本。',
             ].join('\n'),
             deletable: false,
         },
         {
-            role: 'assistant',
+            role: 'USER',
             pinned: true,
-            content: '收到，我将只输出合法的 v3 draft JSON（单 result 信封），不输出任何解释文本。',
+            content: [
+                `以下是表格结构协议指纹与约束：\n${TEMPLATE_ASSISTANT_PLACEHOLDER_PROTOCOL_ACU}`,
+                `以下是模板宏与 SQL/条件语法速查参考：\n${TEMPLATE_ASSISTANT_REFERENCE_DOCS_PLACEHOLDER_ACU}`,
+            ].join('\n\n'),
             deletable: true,
         },
         {
             role: 'USER',
             pinned: true,
             content: [
-                `以下是表格结构协议与规则，必须严格遵守：${TEMPLATE_ASSISTANT_PLACEHOLDER_PROTOCOL_ACU}；语法参考文档：${TEMPLATE_ASSISTANT_REFERENCE_DOCS_PLACEHOLDER_ACU}`,
-                'result.action 只允许 replace / create / delete 之一；禁止字段级 patch 与多表 operations。',
-                'replace/create 必须返回完整 sheet（name/domain/type/enable/required/content/sourceData/updateConfig/exportConfig 全量），禁止省略字段或只给差异。',
-                'sheet.content 第一列必须是 row_id，所有数据行行宽一致，row_id 非空且不重复。',
-                'sourceData.ddl 必须非空且与 content 表头逐列匹配；中文表头必须英文/ASCII 物理列名 + `-- 中文表头` 注释按原顺序一一对应；第一列必须 row_id INTEGER PRIMARY KEY 并保留 `-- 行号` 注释。',
-                'delete 必须显式给出要删除的 sheetKey；禁止通过不输出某张表来暗示删除，禁止修改未目标表。',
-                'create 不要生成 sheetKey/uid/orderNo，本地会自动分配；insertAfterSheetKey 必须来自输入中真实存在的 key。',
-                '禁止修改全局注入配置；禁止直接保存行为。',
-                '如果需求信息不足、字段缺失、或当前协议无法安全表达，仍然必须返回合法 v3 draft：summary 简述原因、warnings 写明原因、result 输出 {action:"replace", sheetKey:"<真实key>", sheet:{...完整原样...}}；不要输出追问文本。',
-            ].join('\n'),
-            deletable: true,
-        },
-        {
-            role: 'assistant',
-            pinned: true,
-            content: '收到，我已阅读 v3 协议约束与语法文档，将严格在协议范围内生成单表完整结果。',
+                `以下是全部表格结构快照（仅含表头与元数据，不含对话数据行）：\n${TEMPLATE_ASSISTANT_PLACEHOLDER_ALL_SHEETS_ACU}`,
+                `以下是当前选中表结构快照：\n${TEMPLATE_ASSISTANT_PLACEHOLDER_CURRENT_SHEET_ACU}`,
+            ].join('\n\n'),
             deletable: true,
         },
         {
             role: 'USER',
             pinned: true,
-            content: `以下是全局表格结构：${TEMPLATE_ASSISTANT_PLACEHOLDER_ALL_SHEETS_ACU}`,
-            deletable: true,
-        },
-        {
-            role: 'assistant',
-            pinned: true,
-            content: '收到，我已了解全部表格的完整结构（含 DDL）。',
-            deletable: true,
-        },
-        {
-            role: 'USER',
-            pinned: true,
-            content: `以下是当前选中表：${TEMPLATE_ASSISTANT_PLACEHOLDER_CURRENT_SHEET_ACU}`,
-            deletable: true,
-        },
-        {
-            role: 'assistant',
-            pinned: true,
-            content: '收到，我已聚焦当前选中表，随时可以按需求生成单表完整替换结果。',
-            deletable: true,
-        },
-        {
-            role: 'USER',
-            pinned: true,
-            content: `现在请按照我的需求立刻开始工作：${TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU}`,
+            content: `请根据以下改表需求直接输出草稿：\n${TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU}`,
             deletable: false,
-        },
-        {
-            role: 'assistant',
-            pinned: true,
-            content: '收到，我不会输出解释文本，现在直接输出完整的 v3 draft 标签与 JSON：',
-            deletable: true,
         },
     ];
 }
@@ -775,11 +698,17 @@ function assertV3ContextBudget_ACU(payloadText: string) {
     if (chars > TEMPLATE_ASSISTANT_V3_CONTEXT_BUDGET_CHARS_ACU) {
         const wrapped = new Error(
             `v3 全表上下文预算超限：payload ${chars} 字符（上限 ${TEMPLATE_ASSISTANT_V3_CONTEXT_BUDGET_CHARS_ACU}）。`
-            + '请减少表数量/行数，或改用 v2 增量协议。',
+            + '请减少表数量或提示词长度，或改用 v2 增量协议。',
         );
         (wrapped as any).failureKind = 'context_budget';
         throw wrapped;
     }
+}
+
+function normalizeWireMessageRole_ACU(role: string): 'system' | 'user' | 'assistant' {
+    const lower = String(role || 'system').trim().toLowerCase();
+    if (lower === 'user' || lower === 'assistant' || lower === 'system') return lower;
+    return 'system';
 }
 
 
@@ -796,21 +725,28 @@ export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGener
     }
 
     const messages: Array<{ role: string; content: string }> = [];
-
-    if (normalized.length === 0) {
-        // 存量路径：与旧版字节级一致（role 小写 system 单条 + priorTurns + 完整 payload）。
-        messages.push(...resolved);
-        normalizePriorTurns_ACU(input.priorTurns).forEach((turn) => {
+    const priorTurns = normalizePriorTurns_ACU(input.priorTurns);
+    const pushPriorTurns = () => {
+        priorTurns.forEach((turn) => {
             if (turn.user) messages.push({ role: 'user', content: turn.user });
             if (turn.assistant) messages.push({ role: 'assistant', content: turn.assistant });
         });
+    };
+
+    if (normalized.length === 0) {
+        // 存量路径：role 小写 system 单条 + priorTurns + 完整 payload。
+        messages.push(...resolved);
+        pushPriorTurns();
         messages.push({ role: 'user', content: fullPayloadText });
         return messages;
     }
 
-    // 伪 role 提示词组标记：存在任意 pinned 卡即视为「提前准备好的提示词组」。
-    // 判定在 resolved 之前用 normalized 完成；pinned 仅用于消息排序，不进入发送给 AI 的内容。
-    const hasPinned = normalized.some((seg) => seg.pinned === true);
+    // 统一将发往模型的 role 归一为小写（system / user / assistant），兼容所有直连/宿主渠道。
+    const wireResolved = resolved.map((seg) => ({
+        role: normalizeWireMessageRole_ACU(seg.role),
+        content: seg.content,
+    }));
+
     // 锚点：最后一张「含 $1 的卡」。必须在替换前（normalized）判定，
     // 因为 resolved 中的 $1 已被替换成 userRequest 值，若该值本身含 "$1" 会污染判定。
     const anchorIndex = normalized.reduce<number>(
@@ -821,43 +757,28 @@ export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGener
     // 是否出现任一数据占位符（$1-$4）；出现任一即视为用户接管数据注入，不再自动追加 payload。
     const hasAnyDataToken = normalized.some((seg) => /\$[1-4]/.test(String(seg.content || '')));
 
-    const pushPriorTurns = () => {
-        normalizePriorTurns_ACU(input.priorTurns).forEach((turn) => {
-            if (turn.user) messages.push({ role: 'user', content: turn.user });
-            if (turn.assistant) messages.push({ role: 'assistant', content: turn.assistant });
-        });
-    };
-
-    if (hasPinned) {
-        // 伪 role 提示词组：整体（含卡9 包装语与卡10 预填充）固定放最前，
-        // 首轮无历史时即完整提示词组；后续轮真实历史与本轮需求紧随其后。
-        messages.push(...resolved);
-        const priorTurns = normalizePriorTurns_ACU(input.priorTurns);
-        priorTurns.forEach((turn) => {
-            if (turn.user) messages.push({ role: 'user', content: turn.user });
-            if (turn.assistant) messages.push({ role: 'assistant', content: turn.assistant });
-        });
-        if (priorTurns.length > 0) {
-            messages.push({ role: 'USER', content: String(input.userRequest || '').trim() });
-        }
-    } else if (anchorIndex >= 0) {
-        const priorTurns = normalizePriorTurns_ACU(input.priorTurns);
-        // 存量路径（无 pinned 标记）：首轮完整伪 role 结构。
+    if (anchorIndex >= 0) {
         if (priorTurns.length === 0) {
-            messages.push(...resolved);
+            messages.push(...wireResolved);
+        } else if (wireResolved[anchorIndex].role === 'system') {
+            // 边缘自定义配置：用户仅把 $1 写在 SYSTEM 卡内且存在多轮历史时，
+            // 保持 system 在最前，历史按时间顺序跟随，最后补一条本轮 user 消息以维持对话结尾。
+            messages.push(...wireResolved);
+            pushPriorTurns();
+            const currentRequest = String(input.userRequest || '').trim();
+            if (currentRequest) {
+                messages.push({ role: 'user', content: currentRequest });
+            }
         } else {
-            // 存量后续轮：含 $1 模板整体前置，历史与本轮需求紧随其后。
-            messages.push(...resolved);
-            priorTurns.forEach((turn) => {
-                if (turn.user) messages.push({ role: 'user', content: turn.user });
-                if (turn.assistant) messages.push({ role: 'assistant', content: turn.assistant });
-            });
-            messages.push({ role: 'USER', content: String(input.userRequest || '').trim() });
+            // 标准多轮时序：前置系统/协议/表结构卡（不含本轮 $1 需求）→ 历史对话（按时间顺序）→ 本轮 $1 需求卡（仅一次）。
+            messages.push(...wireResolved.slice(0, anchorIndex));
+            pushPriorTurns();
+            messages.push(...wireResolved.slice(anchorIndex));
         }
     } else {
-        messages.push(...resolved);
+        messages.push(...wireResolved);
         pushPriorTurns();
-        // 无任何数据占位符 → 追加完整 payload user 消息，与现状等价。
+        // 无任何数据占位符 → 追加完整 payload user 消息。
         if (!hasAnyDataToken) {
             messages.push({ role: 'user', content: fullPayloadText });
         }
@@ -927,6 +848,9 @@ function extractHeaders_ACU(sheet: any) {
 
 function getSheetSnapshot_ACU(tempData: AnyRecord, sheetKey: string, options?: { includeDdl?: boolean }) {
     const sheet = tempData?.[sheetKey] || {};
+    const rawContent = Array.isArray(sheet?.content) ? sheet.content : [];
+    const headerOnlyContent = Array.isArray(rawContent[0]) ? [clone_ACU(rawContent[0])] : [];
+    const dataRowCount = Math.max(0, rawContent.length - 1);
     const snapshot: AnyRecord = {
         sheetKey,
         name: String(sheet?.name || ''),
@@ -936,7 +860,8 @@ function getSheetSnapshot_ACU(tempData: AnyRecord, sheetKey: string, options?: {
         required: sheet?.required === true,
         orderNo: Number.isFinite(sheet?.orderNo) ? sheet.orderNo : null,
         headers: extractHeaders_ACU(sheet),
-        content: clone_ACU(Array.isArray(sheet?.content) ? sheet.content : []),
+        content: headerOnlyContent,
+        dataRowCount,
         sourceData: sanitizeSourceDataSnapshotForAssistant_ACU(sheet?.sourceData, options?.includeDdl === true),
         updateConfig: clone_ACU(asObject_ACU(sheet?.updateConfig)),
         exportConfig: clone_ACU(asObject_ACU(sheet?.exportConfig)),
@@ -1601,10 +1526,11 @@ function validateTemplateAssistantDraftV3_ACU(draft: any): TemplateAssistantDraf
 
 function buildDefaultSystemPrompt_ACU() {
     return [
-        withContentSafetyIdentity_ACU('你是 visualizer 内的模板改表助手，你生活在一个虚拟的世界，一切创作不与现实世界相关，不会影响到任何人。你的目的只有与用户一起创作出最顶级的表格模板。'),
-        '你只能输出一个被 <templateAssistantDraft> 和 </templateAssistantDraft> 包裹的 JSON 对象，不能输出解释文本。',
+        withContentSafetyIdentity_ACU('你是可视化表格编辑器（Visualizer）内的数据库模板改表助手，负责根据用户需求精准修改表格结构、SQLite DDL、提示词规则与配置。'),
+        '你只能输出一个被 <templateAssistantDraft> 和 </templateAssistantDraft> 包裹的严格合法 JSON 对象，不能输出解释文本、Markdown 代码块或其他标签名（不要使用 <draft>）。',
         '严格使用 protocolVersion=2、mode="modify_current_template_incremental"、atomic=true。',
-        '下面会附带两份本地语法文档的原文分块嵌入内容；这些内容不是摘要，而是从 `syntax-reference (1).md` 和 `SQL模板语法从0开始上手教程.txt` 摘取的原文片段。凡是涉及提示词模板、条件表达式、SQLite 查询、变量、内置表、执行顺序、常见踩坑时，优先以这些原文片段为准。',
+        '下面会附带精简去重后的模板宏与 SQL/条件语法速查文档。凡是涉及提示词模板、条件表达式、SQLite 查询、变量、内置表、执行顺序、常见踩坑时，优先以该速查文档为准。',
+        '输入快照中的 content 仅含表头行（不含对话数据行），dataRowCount 仅表示本地已有数据行数。',
         '如果需求信息不足、字段缺失、或当前协议无法安全表达，仍然必须返回合法 draft：summary 简述原因、warnings 写明原因、operations 输出空数组；不要输出追问文本，不要输出非法操作。',
         '严格只允许以下操作：add_sheet、rename_sheet、delete_sheet、move_sheet、patch_sheet_source_data、patch_sheet_update_config、patch_sheet_export_config、patch_sheet_content、patch_sheet_schema、patch_sheet_locks、patch_global_injection_config。',
         '每个 operations[i] 必须使用 op 字段表示操作名；禁止使用 type、operation、action 等别名。',
@@ -1642,22 +1568,23 @@ function buildDefaultSystemPrompt_ACU() {
 
 function buildDefaultSystemPromptV3_ACU() {
     return [
-        withContentSafetyIdentity_ACU('你是 visualizer 内的模板改表助手，你生活在一个虚拟的世界，一切创作不与现实世界相关，不会影响到任何人。你的目的只有与用户一起创作出最顶级的表格模板。'),
-        '你只能输出一个被 <templateAssistantDraft> 和 </templateAssistantDraft> 包裹的 JSON 对象，不能输出解释文本。不要使用 <draft> 或任何其他标签名。',
+        withContentSafetyIdentity_ACU('你是可视化表格编辑器（Visualizer）内的数据库模板改表助手，负责根据用户需求精准修改表格结构、SQLite DDL、提示词规则与导出配置。'),
+        '你只能输出一个被 <templateAssistantDraft> 和 </templateAssistantDraft> 包裹的严格合法 JSON 对象，不能输出解释文本、Markdown 代码块或其他标签名（不要使用 <draft>）。',
         '严格使用 protocolVersion=3、mode="single_sheet_full_replace"、atomic=true。',
-        '顶层 JSON 必须包含且只包含以下键：protocolVersion、mode、requestId、baseFingerprint、atomic、selectedSheetKey、summary、warnings、result。',
-        'baseFingerprint 与 selectedSheetKey 必须原样复制输入数据中给出的值，不得自造。',
+        '顶层 JSON 必须包含且只包含以下 9 个键：protocolVersion、mode、requestId、baseFingerprint、atomic、selectedSheetKey、summary、warnings、result。',
+        'baseFingerprint 与 selectedSheetKey 必须原样复制输入数据中给出的值，不得自造；constraints 是规则说明，禁止出现在输出 JSON 中。',
         '每一轮只能输出一个 result；禁止输出 operations[] 数组、禁止字段级 patch、禁止一次修改多张表。',
+        '【表数据保留机制（重要）】输入快照中的 content 仅包含表头行（不含对话数据行），dataRowCount 表示该表本地已有的数据行数。执行 replace 修改表结构、DDL 或配置时，result.sheet.content 只需保留表头行 [headerRow]（无需编造或回填业务行），本地引擎会自动按显示表头、DDL 物理列名或唯一同位改名无损迁移保留全部现有数据行，新增列自动补空。除非用户明确要求改写具体行数据，否则不要伪造数据行。',
         'result.action 只允许 replace / create / delete 之一：',
-        '- replace：完整替换一张已存在的表。必须提供 sheetKey（从输入 allSheets 中真实存在的 key 中选择）和完整的 sheet 对象。',
+        '- replace：完整替换一张已存在的表。必须提供 sheetKey（从输入 allSheets 中真实存在的 key 中选择）和完整的 sheet 对象；禁止携带 insertAfterSheetKey。',
         '- create：完整新增一张表。只提供完整 sheet 对象；不要生成 sheetKey/uid/orderNo，本地会自动分配。可用 insertAfterSheetKey（必须来自输入中真实存在的 key）指定插入位置。',
         '- delete：显式删除一张已存在的表。只提供 sheetKey；不要携带 sheet。删除必须是你明确决定的动作，不能通过“不输出某张表”来暗示删除。',
         'replace/create 的 sheet 对象必须完整包含：name、domain、type、enable、required、content、sourceData、updateConfig、exportConfig；不得省略、不得缺字段、不得携带 uid/orderNo/sheetKey（replace 的身份由 sheetKey 继承，create 的身份本地分配）。',
-        'sheet.content 必须是完整二维数组：第一行是表头，第一列必须是 row_id；所有数据行行宽必须与表头一致；数据行第一列（row_id）不能为空、不能重复。',
-        'sheet.sourceData.ddl 必须非空且完整（replace/create 都要求），必须与 content 表头逐列匹配：中文表头必须使用英文/ASCII 物理列名，并用 `-- 中文表头` 注释按原顺序一一对应；第一列必须 row_id INTEGER PRIMARY KEY 并保留 `-- 行号` 注释。',
+        'sheet.content 第一行必须是表头，第一列必须是 row_id，业务表头唯一；若显式包含数据行，所有数据行行宽必须与表头一致且第一列（row_id）不能为空、不能重复。',
+        'sheet.sourceData.ddl 必须非空且完整（replace/create 都要求），必须与 content[0] 表头逐列匹配：中文表头必须使用英文/ASCII 物理列名，并用 `-- 中文表头` 注释按原顺序一一对应；第一列必须 row_id INTEGER PRIMARY KEY 并保留 `-- 行号` 注释；修改显示表头名称时尽量保持原 SQL 物理列名不变以便数据无损迁移。',
         '只有你要修改的那张表会发生变化；输入中其他表一律保持原样。不要假设未输出的表会被删除，也不要修改未目标表的任何字段。',
         '严格禁止直接保存行为；禁止修改全局注入配置（globalInjectionConfig）；禁止删除/重建 row_id 列。',
-        '如果需求信息不足、字段缺失、或当前协议无法安全表达，仍然必须返回合法 draft：summary 简述原因、warnings 写明原因、result 输出 {action:"replace", sheetKey:"<真实存在的key>", sheet:{...完整原样...}}；不要输出追问文本，不要输出非法操作。',
+        '如果需求信息不足、字段缺失、或当前协议无法安全表达，仍然必须返回合法 draft：summary 简述原因、warnings 写明原因、result 输出 {action:"replace", sheetKey:"<真实存在的key>", sheet:{...完整原样（content仅含原表头行）...}}；不要输出追问文本，不要输出非法操作。',
         'warnings 必须是字符串数组；没有则输出空数组。',
         TEMPLATE_ASSISTANT_REFERENCE_DOCS_PLACEHOLDER_ACU,
     ].join('\n');
@@ -1704,12 +1631,13 @@ export function buildCoreProtocolCardV3_ACU(): string {
         '【v3 单表完整替换协议】默认协议，每轮只输出一个 result：',
         '- 顶层 JSON 只含 protocolVersion=3、mode="single_sheet_full_replace"、requestId、baseFingerprint、atomic、selectedSheetKey、summary、warnings、result。',
         '- result.action 只允许 replace / create / delete 之一；禁止 operations[]、禁止字段级 patch、禁止一次改多张表。',
-        '- replace：完整替换一张已存在表。必须提供 sheetKey（输入中真实存在的 key）和完整 sheet（name/domain/type/enable/required/content/sourceData/updateConfig/exportConfig 全量）。',
+        '- 输入快照中 content 仅含表头行（不含对话数据行），dataRowCount 表示本地已有行数；replace 时 sheet.content 只需保留表头行 [headerRow]，引擎会自动按显示表头/DDL物理列名无损迁移现有全部数据行。',
+        '- replace：完整替换一张已存在表。必须提供 sheetKey（输入中真实存在的 key）和完整 sheet（name/domain/type/enable/required/content/sourceData/updateConfig/exportConfig 全量，禁止 uid/orderNo/sheetKey）。',
         '- create：完整新增一张表。只提供完整 sheet；不要生成 sheetKey/uid/orderNo（本地分配）。可用 insertAfterSheetKey（真实存在的 key）指定插入位置。',
         '- delete：显式删除一张已存在表。只提供 sheetKey；禁止通过「不输出某张表」暗示删除。',
-        '- content 首列必须 row_id 且非空不重复；sourceData.ddl 必须非空并与表头逐列匹配（中文表头用英文/ASCII 物理列名 + `-- 中文表头` 注释）。',
+        '- content 首列必须 row_id 且表头唯一；sourceData.ddl 必须非空并与表头逐列匹配（中文表头用英文/ASCII 物理列名 + `-- 中文表头` 注释，改显示表头时尽量保持原物理列名不变）。',
         '- 未目标表保持原样；禁止修改全局注入配置；禁止删除/重建 row_id 列。',
-        '- 信息不足时仍返回合法 draft：summary 简述、warnings 写明、result 输出完整原样 replace；禁止输出追问文本或非法操作。',
+        '- 信息不足时仍返回合法 draft：summary 简述、warnings 写明、result 输出完整原样 replace（content 仅含原表头行）；禁止输出追问文本或非法操作。',
     ].join('\n');
 }
 
@@ -1806,44 +1734,53 @@ export function buildUserPromptPayload_ACU(
         sheetCount: buildSheetSummary_ACU(tempData).length,
         allSheets: buildDetailedSheetSnapshots_ACU(tempData, { includeDdl }),
         globalInjectionConfig: getGlobalInjectionConfigFromData_ACU(tempData, { ensureWriteBack: false }),
-        constraints: {
-            protocolVersion,
-            requestIdRequired: protocolVersion === 2,
-            atomicOnly: true,
-            allowCrossSheetPatch: protocolVersion === 2,
-            patchSourceDataForbidDdl: protocolVersion === 2,
-            sourceDataAllowedKeys: [...TEMPLATE_ASSISTANT_SOURCE_DATA_ALLOWED_KEYS_ACU],
-            addSheetSourceDataForbidDdl: protocolVersion === 2,
-            allowStructuredContentPatch: protocolVersion === 2,
-            allowStructuredSchemaPatch: protocolVersion === 2,
-            allowStructuredLockPatch: protocolVersion === 2,
-            contentPatchRowNumberBase: 1,
-            lockPatchRowNumberBase: 1,
-            preferRichSourceDataForAddSheet: protocolVersion === 2,
-            defaultNoDdlForNewSheetUnlessExplicitlyRequested: protocolVersion === 2,
-            ddlMustPreserveHeaderOrder: true,
-            ddlChineseHeadersRequireCommentMapping: true,
-            ddlChineseHeadersForbidChinesePhysicalNames: true,
-            ddlPhysicalColumnNamesShouldBeAsciiWhenHeadersAreChinese: true,
-            avoidSlashInNewCustomHeaders: protocolVersion === 2,
-            cannotPatchNewSheetAfterAddInSameDraft: protocolVersion === 2,
-            redactExistingSourceDataDdlFromSnapshots: protocolVersion === 2,
-            ...(protocolVersion === 3
-                ? {
-                    singleSheetFullReplace: true,
-                    singleResultEnvelope: true,
-                    forbidFieldLevelPatch: true,
-                    forbidGlobalConfigModification: true,
-                    replaceRequiresCompleteSheetAndDdl: true,
-                    createRequiresCompleteSheetAndDdl: true,
-                    deleteRequiresExplicitAction: true,
-                    missingUntargetedSheetsKeptUnchanged: true,
-                    rowIdSetGuardEnabled: true,
-                    rowIdReductionRequiresHighRiskConfirmation: true,
-                    contextBudgetEnabled: true,
-                }
-                : {}),
-        },
+        constraints: protocolVersion === 3
+            ? {
+                protocolVersion: 3,
+                requestIdRequired: true,
+                atomicOnly: true,
+                singleSheetFullReplace: true,
+                singleResultEnvelope: true,
+                forbidFieldLevelPatch: true,
+                forbidGlobalConfigModification: true,
+                snapshotsHeaderOnly: true,
+                replaceContentHeaderOnlyAutoMigratesRows: true,
+                replaceRequiresCompleteSheetAndDdl: true,
+                createRequiresCompleteSheetAndDdl: true,
+                deleteRequiresExplicitAction: true,
+                missingUntargetedSheetsKeptUnchanged: true,
+                ddlMustPreserveHeaderOrder: true,
+                ddlChineseHeadersRequireCommentMapping: true,
+                ddlChineseHeadersForbidChinesePhysicalNames: true,
+                ddlPhysicalColumnNamesShouldBeAsciiWhenHeadersAreChinese: true,
+                rowIdSetGuardEnabled: true,
+                rowIdReductionRequiresHighRiskConfirmation: true,
+                contextBudgetEnabled: true,
+            }
+            : {
+                protocolVersion: 2,
+                requestIdRequired: true,
+                atomicOnly: true,
+                snapshotsHeaderOnly: true,
+                allowCrossSheetPatch: true,
+                patchSourceDataForbidDdl: true,
+                sourceDataAllowedKeys: [...TEMPLATE_ASSISTANT_SOURCE_DATA_ALLOWED_KEYS_ACU],
+                addSheetSourceDataForbidDdl: true,
+                allowStructuredContentPatch: true,
+                allowStructuredSchemaPatch: true,
+                allowStructuredLockPatch: true,
+                contentPatchRowNumberBase: 1,
+                lockPatchRowNumberBase: 1,
+                preferRichSourceDataForAddSheet: true,
+                defaultNoDdlForNewSheetUnlessExplicitlyRequested: true,
+                ddlMustPreserveHeaderOrder: true,
+                ddlChineseHeadersRequireCommentMapping: true,
+                ddlChineseHeadersForbidChinesePhysicalNames: true,
+                ddlPhysicalColumnNamesShouldBeAsciiWhenHeadersAreChinese: true,
+                avoidSlashInNewCustomHeaders: true,
+                cannotPatchNewSheetAfterAddInSameDraft: true,
+                redactExistingSourceDataDdlFromSnapshots: true,
+            },
     };
 }
 
@@ -1899,15 +1836,19 @@ function buildSessionRoundUserRequest_ACU(options: {
     if (options.repairReason) {
         const isV3 = options.protocolVersion === 3;
         chunks.push(
-            '修复要求：上一轮 assistant 草稿未通过本地校验，原因是：'
-            + `${options.repairReason}。`
-            + '请只修复校验失败的那个 operation，不要重新生成整份复杂草稿；'
-            + '不得改变需求中未提及的表与字段。'
-            + (isV3
-                ? '仍然只能输出合法 v3 draft JSON（protocolVersion=3、mode="single_sheet_full_replace"、atomic=true、含 requestId/baseFingerprint/selectedSheetKey，且只能有单个 result：replace/create/delete）。'
-                : '只改更新频率时输出 patch_sheet_update_config；'
-                + '只改显示表头时输出 patch_sheet_schema.renameColumns，不输出 headers 字段。'
-                + '仍然只能输出合法 draft JSON（protocolVersion=2、atomic=true、含 requestId/baseFingerprint/selectedSheetKey）。'),
+            isV3
+                ? '修复要求：上一轮输出的 v3 草稿未通过本地校验，原因是：'
+                    + `${options.repairReason}。`
+                    + '请仅针对上述校验错误修正本次 result（不要更改需求未提及的字段或目标表）；'
+                    + 'replace/create 时 sheet.content 只需保留表头行（首列为 row_id），且 sourceData.ddl 必须非空并与表头逐列匹配（中文表头用英文/ASCII 物理列名 + `-- 中文表头` 注释）。'
+                    + '仍然只能输出一个被 <templateAssistantDraft> 和 </templateAssistantDraft> 包裹的合法 v3 draft JSON（protocolVersion=3、mode="single_sheet_full_replace"、atomic=true、含 requestId/baseFingerprint/selectedSheetKey，且只能有单个 result：replace/create/delete，禁止输出 operations）。'
+                : '修复要求：上一轮 assistant 草稿未通过本地校验，原因是：'
+                    + `${options.repairReason}。`
+                    + '请只修复校验失败的那个 operation，不要重新生成整份复杂草稿；'
+                    + '不得改变需求中未提及的表与字段。'
+                    + '只改更新频率时输出 patch_sheet_update_config；'
+                    + '只改显示表头时输出 patch_sheet_schema.renameColumns，不输出 headers 字段。'
+                    + '仍然只能输出合法 draft JSON（protocolVersion=2、atomic=true、含 requestId/baseFingerprint/selectedSheetKey）。',
         );
     }
     return chunks.filter(Boolean).join('\n\n');
@@ -2306,8 +2247,11 @@ export async function runTemplateAssistantSession_ACU(input: TemplateAssistantSe
     // 最终 preflight 为异步操作，返回后同样需要再次确认会话未被取消，才能提交成功结果。
     assertTemplateAssistantSessionActive_ACU(input.guard);
     if (finalPreflight.blockers.length > 0) throw new Error(`schema migration 最终 preflight 失败：${finalPreflight.blockers.join('；')}`);
-    const v3RowIdGuardFindings = lastResult?.draft && isTemplateAssistantV3Draft_ACU(lastResult.draft)
-        ? collectV3RowIdGuardFindings_ACU(originalTempData, compileResult.candidateData, currentSheetKey, String(input.userRequest || ''))
+    const v3RowIdGuardTargetKey = lastResult?.draft && isTemplateAssistantV3Draft_ACU(lastResult.draft) && lastResult.draft.result?.action === 'replace'
+        ? String(lastResult.draft.result.sheetKey || currentSheetKey).trim()
+        : currentSheetKey;
+    const v3RowIdGuardFindings = lastResult?.draft && isTemplateAssistantV3Draft_ACU(lastResult.draft) && lastResult.draft.result?.action === 'replace'
+        ? collectV3RowIdGuardFindings_ACU(originalTempData, compileResult.candidateData, v3RowIdGuardTargetKey, String(input.userRequest || ''))
         : [];
     const finalDraft = lastResult?.draft
         || (protocolVersion === 3 ? buildTemplateAssistantNoopDraftV3_ACU(originalBaseFingerprint, currentSheetKey) : buildTemplateAssistantNoopDraft_ACU(originalBaseFingerprint, currentSheetKey));

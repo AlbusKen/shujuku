@@ -1,5 +1,5 @@
 import { TABLE_ORDER_FIELD_ACU } from '../../shared/constants';
-import { parseDDLColumnNames, updateDDLColumnComment, validateDDLTextAgainstHeaders_ACU } from '../../shared/ddl-utils';
+import { parseDDLColumnInfos_ACU, parseDDLColumnNames, updateDDLColumnComment, validateDDLTextAgainstHeaders_ACU } from '../../shared/ddl-utils';
 import { allocateStableSheetKeys_ACU, canonicalizeDisplayName_ACU } from '../../shared/sheet-identity';
 import { isSummaryOrOutlineTable_ACU } from '../../shared/utils';
 import type { SchemaMigrationPreflightIntent_ACU } from '../table/schema-migration-preflight';
@@ -999,6 +999,140 @@ export function buildTemplateAssistantCumulativeCompileResult_ACU(input: Templat
  * - sourceData.ddl 必须非空且通过 validateDDLTextAgainstHeaders_ACU；
  * - row_id 集合守卫：空/重复拒绝；replace 未请求删行时，若 AI 少给行 → 阻断（防止静默丢行）。
  */
+function omitDdlFromSourceData_ACU(sourceData: any): AnyRecord {
+    if (!isObject_ACU(sourceData)) return {};
+    const out: AnyRecord = {};
+    Object.keys(sourceData).forEach((key) => {
+        if (key === 'ddl') return;
+        out[key] = sourceData[key];
+    });
+    return out;
+}
+
+/**
+ * 计算 v3 replace 时新业务列到旧业务列的无损映射（1-based，索引 0 恒为 row_id）。
+ * 优先级：
+ * 1. 显示表头精确匹配；
+ * 2. beforeDdl / afterDdl 的 SQL 物理列名匹配（不区分大小写）；
+ * 3. 兜底：业务列总数未变且仅有唯一 1 列在同一位置更名时，按同位置映射。
+ */
+function computeV3ColumnMapping_ACU(
+    beforeHeaderRow: string[],
+    afterHeaderRow: string[],
+    beforeDdl: string,
+    afterDdl: string,
+): { newToOld: number[]; usedOldIndices: Set<number> } {
+    const afterLen = afterHeaderRow.length;
+    const beforeLen = beforeHeaderRow.length;
+    const newToOld = new Array<number>(afterLen).fill(-1);
+    const usedOldIndices = new Set<number>();
+    if (afterLen > 0 && beforeLen > 0) {
+        newToOld[0] = 0;
+        usedOldIndices.add(0);
+    }
+
+    // 1. 显示表头精确匹配
+    for (let newIdx = 1; newIdx < afterLen; newIdx += 1) {
+        const targetHeader = afterHeaderRow[newIdx];
+        if (!targetHeader) continue;
+        for (let oldIdx = 1; oldIdx < beforeLen; oldIdx += 1) {
+            if (usedOldIndices.has(oldIdx)) continue;
+            if (beforeHeaderRow[oldIdx] === targetHeader) {
+                newToOld[newIdx] = oldIdx;
+                usedOldIndices.add(oldIdx);
+                break;
+            }
+        }
+    }
+
+    // 2. 通过 beforeDdl / afterDdl 的 SQL 物理列名匹配（处理显示表头改名但物理列不变）
+    const beforeDdlCols = beforeDdl ? parseDDLColumnInfos_ACU(beforeDdl) : [];
+    const afterDdlCols = afterDdl ? parseDDLColumnInfos_ACU(afterDdl) : [];
+    const hasAlignedDdls = beforeDdlCols.length === beforeLen && afterDdlCols.length === afterLen;
+    if (hasAlignedDdls) {
+        const oldPhysicalToIdx = new Map<string, number>();
+        for (let oldIdx = 1; oldIdx < beforeLen; oldIdx += 1) {
+            if (usedOldIndices.has(oldIdx)) continue;
+            const sqlName = String(beforeDdlCols[oldIdx]?.sqlName || '').trim().toLowerCase();
+            if (sqlName && !oldPhysicalToIdx.has(sqlName)) {
+                oldPhysicalToIdx.set(sqlName, oldIdx);
+            }
+        }
+        for (let newIdx = 1; newIdx < afterLen; newIdx += 1) {
+            if (newToOld[newIdx] >= 0) continue;
+            const afterSqlName = String(afterDdlCols[newIdx]?.sqlName || '').trim().toLowerCase();
+            if (!afterSqlName) continue;
+            const matchedOldIdx = oldPhysicalToIdx.get(afterSqlName);
+            if (matchedOldIdx !== undefined && !usedOldIndices.has(matchedOldIdx)) {
+                newToOld[newIdx] = matchedOldIdx;
+                usedOldIndices.add(matchedOldIdx);
+            }
+        }
+    }
+
+    // 3. 兜底：无对齐 DDL 可做物理列映射时，若业务列总数未变、其余列均原位不变且仅有唯一 1 列在同一位置更名，按同位置保留数据
+    // （当双侧均有对齐 DDL 且物理列名不同，说明是删旧列+增新列，不能把旧列脏数据错误拷入新列）
+    if (!hasAlignedDdls && beforeLen === afterLen) {
+        const unmatchedNew: number[] = [];
+        const unmatchedOld: number[] = [];
+        for (let i = 1; i < afterLen; i += 1) {
+            if (newToOld[i] < 0) unmatchedNew.push(i);
+            if (!usedOldIndices.has(i)) unmatchedOld.push(i);
+        }
+        if (unmatchedNew.length === 1 && unmatchedOld.length === 1 && unmatchedNew[0] === unmatchedOld[0]) {
+            const pos = unmatchedNew[0];
+            let othersUnchanged = true;
+            for (let i = 1; i < afterLen; i += 1) {
+                if (i === pos) continue;
+                if (newToOld[i] !== i) {
+                    othersUnchanged = false;
+                    break;
+                }
+            }
+            if (othersUnchanged) {
+                newToOld[pos] = pos;
+                usedOldIndices.add(pos);
+            }
+        }
+    }
+
+    return { newToOld, usedOldIndices };
+}
+
+function projectBaselineRowsForV3Replace_ACU(
+    baselineRows: any[],
+    afterHeaderWidth: number,
+    newToOld: number[],
+): any[][] {
+    return baselineRows.map((row) => {
+        const sourceRow = Array.isArray(row) ? row : [];
+        const projected = new Array<any>(afterHeaderWidth).fill('');
+        projected[0] = sourceRow[0] !== undefined ? clone_ACU(sourceRow[0]) : null;
+        for (let newIdx = 1; newIdx < afterHeaderWidth; newIdx += 1) {
+            const oldIdx = newToOld[newIdx];
+            if (oldIdx >= 1 && oldIdx < sourceRow.length && sourceRow[oldIdx] !== undefined) {
+                projected[newIdx] = clone_ACU(sourceRow[oldIdx]);
+            } else {
+                projected[newIdx] = '';
+            }
+        }
+        return projected;
+    });
+}
+
+function summarizeV3ContentRowChanges_ACU(beforeRows: any[], afterRows: any[]): string[] {
+    if (beforeRows.length !== afterRows.length) {
+        return [`数据行变化（${beforeRows.length} -> ${afterRows.length} 行）`];
+    }
+    let modifiedCount = 0;
+    for (let i = 0; i < beforeRows.length; i += 1) {
+        if (!isSameValue_ACU(beforeRows[i], afterRows[i])) {
+            modifiedCount += 1;
+        }
+    }
+    return modifiedCount > 0 ? [`修改 ${modifiedCount} 行数据`] : [];
+}
+
 function compileTemplateAssistantDraftV3_ACU(
     tempData: AnyRecord,
     sheetOrder: string[] | null | undefined,
@@ -1030,31 +1164,123 @@ function compileTemplateAssistantDraftV3_ACU(
             throw new Error('v3 replace 必须提供非空 sheetKey');
         }
         const sheet = ensureSheetExists_ACU(candidateData, targetSheetKey);
-        const beforeName = String(sheet.name || targetSheetKey);
+        const beforeSheet = clone_ACU(sheet);
+        const beforeName = String(beforeSheet.name || targetSheetKey);
         const normalized = normalizeV3FullSheet_ACU(result.sheet, targetSheetKey);
+
+        const beforeContent = Array.isArray(beforeSheet.content) ? beforeSheet.content : [];
+        const beforeHeaderRow = Array.isArray(beforeContent[0])
+            ? beforeContent[0].map((item: any) => String(item ?? '').trim())
+            : [];
+        const baselineRows = beforeContent.slice(1);
+        const afterHeaderRow = normalized.content[0].map((item: any) => String(item ?? '').trim());
+        const beforeDdl = String(beforeSheet?.sourceData?.ddl || '');
+        const afterDdl = String(normalized.sourceData?.ddl || '');
+        const { newToOld, usedOldIndices } = computeV3ColumnMapping_ACU(
+            beforeHeaderRow,
+            afterHeaderRow,
+            beforeDdl,
+            afterDdl,
+        );
+
+        // 上下文瘦身配套保护：发送给 AI 的表快照不含对话数据行，因此 AI 返回的 replace
+        // 通常只包含表头行（content.length === 1）。此时必须将基线数据行按新列映射无损迁移，
+        // 绝不能清空原有数据行；若 AI 显式返回了数据行（content.length > 1），则保留 AI 的行并走既有守卫。
+        const aiProvidedDataRows = normalized.content.length > 1;
+        if (!aiProvidedDataRows && baselineRows.length > 0) {
+            const migratedRows = projectBaselineRowsForV3Replace_ACU(
+                baselineRows,
+                afterHeaderRow.length,
+                newToOld,
+            );
+            normalized.content = [normalized.content[0], ...migratedRows];
+        }
 
         // 物理列重命名：DDL 中物理列名/注释变化但业务表头未变。由 preflight 后续复核，
         // 此处只识别并给出风险标签（不阻断），避免重复实现 preflight 逻辑。
-        const beforeDdl = String(sheet?.sourceData?.ddl || '');
-        const afterDdl = String(normalized.sourceData?.ddl || '');
         if (beforeDdl && afterDdl && beforeDdl !== afterDdl) {
             highRiskItems.push({ type: 'patch_sheet_schema', label: `更新 DDL: ${normalized.name || beforeName}` });
         }
 
         candidateData[targetSheetKey] = {
             ...normalized,
-            uid: sheet.uid ?? targetSheetKey,
+            uid: beforeSheet.uid ?? targetSheetKey,
             [TABLE_ORDER_FIELD_ACU]: orderedSheetKeys.indexOf(targetSheetKey),
         };
         maybeApplySpecialIndexSequenceToSheet_ACU(candidateData[targetSheetKey], targetSheetKey, {});
-        diff.patchedContentSheets.push({ sheetKey: targetSheetKey, name: normalized.name || beforeName, changes: ['单表完整替换'] });
+        const afterSheet = candidateData[targetSheetKey];
+        const displayName = afterSheet.name || beforeName;
+
+        // 精准字段级 diff：按实际变化维度拆分为表名 / 结构 / 提示词 / 更新参数 / 世界书配置 / 数据内容
+        if (beforeName !== afterSheet.name) {
+            diff.renamedSheets.push({ sheetKey: targetSheetKey, beforeName, afterName: afterSheet.name });
+        }
+
+        const schemaChanges: string[] = [];
+        for (let newIdx = 1; newIdx < afterHeaderRow.length; newIdx += 1) {
+            const oldIdx = newToOld[newIdx];
+            if (oldIdx >= 1 && beforeHeaderRow[oldIdx] !== afterHeaderRow[newIdx]) {
+                schemaChanges.push(`列改名: ${beforeHeaderRow[oldIdx]} -> ${afterHeaderRow[newIdx]}`);
+            }
+        }
+        for (let oldIdx = 1; oldIdx < beforeHeaderRow.length; oldIdx += 1) {
+            if (!usedOldIndices.has(oldIdx)) {
+                schemaChanges.push(`删除列: ${beforeHeaderRow[oldIdx]}`);
+                highRiskItems.push({ type: 'patch_sheet_schema', label: `删除列: ${displayName}.${beforeHeaderRow[oldIdx]}` });
+            }
+        }
+        for (let newIdx = 1; newIdx < afterHeaderRow.length; newIdx += 1) {
+            if (newToOld[newIdx] < 0) {
+                schemaChanges.push(`新增列: ${afterHeaderRow[newIdx]}`);
+            }
+        }
+        const beforeHeaders = beforeHeaderRow.slice(1);
+        const afterHeaders = afterHeaderRow.slice(1);
+        if (schemaChanges.length === 0 && !isSameValue_ACU(beforeHeaders, afterHeaders)) {
+            schemaChanges.push('调整列顺序');
+        }
         if (beforeDdl !== afterDdl) {
-            diff.patchedSchemaSheets.push({ sheetKey: targetSheetKey, name: normalized.name || beforeName, changes: ['DDL 已更新'] });
+            schemaChanges.push('DDL 已更新');
             // DDL 变化交给 preflight 判断 migration/rebase，不在此伪造 intent。
         }
-        if (beforeName !== normalized.name) {
-            diff.renamedSheets.push({ sheetKey: targetSheetKey, beforeName, afterName: normalized.name });
+        const changedMetaProps: string[] = [];
+        if (String(beforeSheet.domain ?? 'chat') !== String(afterSheet.domain ?? 'chat')) changedMetaProps.push('domain');
+        if (String(beforeSheet.type ?? 'dynamic') !== String(afterSheet.type ?? 'dynamic')) changedMetaProps.push('type');
+        if ((beforeSheet.enable !== false) !== (afterSheet.enable !== false)) changedMetaProps.push('enable');
+        if ((beforeSheet.required === true) !== (afterSheet.required === true)) changedMetaProps.push('required');
+        if (changedMetaProps.length > 0) {
+            schemaChanges.push(`表属性变更: ${changedMetaProps.join(', ')}`);
         }
+        if (schemaChanges.length > 0) {
+            diff.patchedSchemaSheets.push({ sheetKey: targetSheetKey, name: displayName, changes: schemaChanges });
+        }
+
+        const changedSourceKeys = listChangedLeafKeys_ACU(
+            omitDdlFromSourceData_ACU(beforeSheet.sourceData),
+            omitDdlFromSourceData_ACU(afterSheet.sourceData),
+        );
+        if (changedSourceKeys.length > 0) {
+            diff.patchedSourceDataSheets.push({ sheetKey: targetSheetKey, name: displayName, keys: changedSourceKeys });
+        }
+
+        const changedUpdateConfigKeys = listChangedLeafKeys_ACU(beforeSheet.updateConfig, afterSheet.updateConfig);
+        if (changedUpdateConfigKeys.length > 0) {
+            diff.patchedUpdateConfigSheets.push({ sheetKey: targetSheetKey, name: displayName, keys: changedUpdateConfigKeys });
+        }
+
+        const changedExportConfigKeys = listChangedLeafKeys_ACU(beforeSheet.exportConfig, afterSheet.exportConfig);
+        if (changedExportConfigKeys.length > 0) {
+            diff.patchedExportConfigSheets.push({ sheetKey: targetSheetKey, name: displayName, keys: changedExportConfigKeys });
+        }
+
+        const afterRows = Array.isArray(afterSheet.content) ? afterSheet.content.slice(1) : [];
+        if (aiProvidedDataRows && !isSameValue_ACU(baselineRows, afterRows)) {
+            const contentChanges = summarizeV3ContentRowChanges_ACU(baselineRows, afterRows);
+            if (contentChanges.length > 0) {
+                diff.patchedContentSheets.push({ sheetKey: targetSheetKey, name: displayName, changes: contentChanges });
+            }
+        }
+
         focusSheetKey = targetSheetKey;
     } else if (action === 'create') {
         const normalized = normalizeV3FullSheet_ACU(result.sheet, '');
@@ -1240,19 +1466,30 @@ export function collectV3RowIdGuardFindings_ACU(
     candidateData: AnyRecord,
     sheetKey: string,
     userRequest: string,
-): Array<{ code: 'row_id_set_reduction'; sheetKey: string; missingRowIds: string[] }> {
+): Array<{
+    code: 'row_id_set_reduction';
+    sheetKey: string;
+    missingRowIds: string[];
+    beforeRowCount: number;
+    afterRowCount: number;
+}> {
     const baseline = baselineData?.[sheetKey];
     const candidate = candidateData?.[sheetKey];
     if (!baseline || !candidate) return [];
     const baselineIds = extractRowIds_ACU(baseline);
     const candidateIds = extractRowIds_ACU(candidate);
-    const baselineSet = new Set(baselineIds);
     const missing = baselineIds.filter((rowId) => !candidateIds.includes(rowId));
     if (missing.length === 0) return [];
     // 用户需求显式提到「删除/移除/去掉」等动作时，认为删行是有意的，交给高风险确认流程而非硬阻断。
     const explicitDeleteIntent = /删除|移除|去掉|清除|drop|delete|remove/i.test(String(userRequest || ''));
     if (explicitDeleteIntent) return [];
-    return [{ code: 'row_id_set_reduction', sheetKey, missingRowIds: missing }];
+    return [{
+        code: 'row_id_set_reduction',
+        sheetKey,
+        missingRowIds: missing,
+        beforeRowCount: baselineIds.length,
+        afterRowCount: candidateIds.length,
+    }];
 }
 
 function extractRowIds_ACU(sheet: any): string[] {
@@ -1262,6 +1499,6 @@ function extractRowIds_ACU(sheet: any): string[] {
         .filter(Boolean);
 }
 
-export function hasV3RowIdSetReduction_ACU(findings: Array<{ code: 'row_id_set_reduction'; sheetKey: string; missingRowIds: string[] }>): boolean {
+export function hasV3RowIdSetReduction_ACU(findings: Array<{ code: 'row_id_set_reduction'; sheetKey: string; missingRowIds: string[]; beforeRowCount?: number; afterRowCount?: number }>): boolean {
     return findings.length > 0;
 }

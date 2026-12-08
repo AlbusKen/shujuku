@@ -64,8 +64,10 @@ vi.mock('../../../src/service/table/schema-migration-preflight', () => ({
 
 import { SqliteRuntimeUnavailableError_ACU } from '../../../src/data/sqlite/sqlite-engine';
 
+import { buildTemplateAssistantEmbeddedReferenceText_ACU } from '../../../src/service/template-assistant/reference-docs';
 import {
   buildTemplateAssistantFingerprint_ACU,
+  buildUserPromptPayload_ACU,
   createTemplateAssistantSessionGuard_ACU,
   generateTemplateAssistantDraft_ACU,
   getTemplateAssistantApplyBaselineFingerprint_ACU,
@@ -392,16 +394,14 @@ describe('template assistant service', () => {
     expect(systemPrompt).toContain('operations 输出空数组');
     expect(systemPrompt).toContain('{"op":"add_sheet","sheetName":"角色关系表","headers":["角色A","角色B","关系","备注"]}');
     expect(systemPrompt).toContain('{"op":"add_sheet","sheetName":"战利品表","headers":["物品名称","数量","描述/效果","类别"]');
-    expect(systemPrompt).toContain('从 `syntax-reference (1).md` 和 `SQL模板语法从0开始上手教程.txt` 摘取的原文片段');
-    expect(systemPrompt).toContain('【原文嵌入 / syntax-reference (1).md / 导读：两种运行模式的能力差异】');
-    expect(systemPrompt).toContain('【原文嵌入 / SQL模板语法从0开始上手教程.txt / 第一个能用的例子（先看这个）】');
-    expect(systemPrompt).toContain('语法能否生效取决于当前运行模式。**在看每一节前先对照这张表**：');
+    expect(systemPrompt).toContain('精简去重后的模板宏与 SQL/条件语法速查文档');
+    expect(systemPrompt).toContain('【参考文档 / syntax-reference.md / 一、运行模式能力差异】');
     expect(systemPrompt).toContain('你身上有 {[db.背包物品表.where(\'物品名称\', \'铁剑\').get(\'数量\')]} 把铁剑。');
-    expect(systemPrompt).toContain('### 3.2 `<if cell="表达式">`');
-    expect(systemPrompt).toContain('变量 · 存一个值反复用（as 和 $v:）');
-    expect(systemPrompt).toContain('· 只能用英文、数字、下划线');
-    expect(systemPrompt).toContain('· 不能用中文');
-    expect(systemPrompt).toContain('如果你写了 {[db...]} 结果屏幕上原样显示没变成数字，就是模式没开。');
+    expect(systemPrompt).toContain('<if cell="表名/行标识/列名 运算符 比较值">');
+    expect(systemPrompt).toContain('消息内变量：`as` 与 `$v:`');
+    expect(systemPrompt).toContain('变量名仅允许英文、数字、下划线且不能以数字开头（禁止中文）');
+    expect(systemPrompt).not.toContain('SQL模板语法从0开始上手教程.txt');
+    expect(systemPrompt).not.toContain('你生活在一个虚拟的世界');
   });
 
   it('生成阶段将 compiler 收集的 migration intent 传给共享 preflight', async () => {
@@ -873,6 +873,139 @@ describe('template assistant service', () => {
       });
       expect(mockCallAIWithPreset).toHaveBeenCalledTimes(1);
       expect(result.draft.protocolVersion).toBe(2);
+    });
+
+    it('已有 200 行大量对话数据的表，快照剥离全部数据行仅留表头与 dataRowCount，不触发 v3 预算超限', async () => {
+      const tempData = buildTempData_ACU();
+      tempData.sheet_a.content = [['row_id', '姓名', '长剧情记录']];
+      for (let i = 1; i <= 200; i += 1) {
+        tempData.sheet_a.content.push([i, `角色${i}`, `第${i}行超长对话内容_${'剧'.repeat(300)}`]);
+      }
+      tempData.sheet_a.sourceData.ddl = 'CREATE TABLE a (row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 姓名\n  log TEXT -- 长剧情记录\n);';
+      const fp = buildTemplateAssistantFingerprint_ACU(tempData);
+      const payload = buildUserPromptPayload_ACU(
+        { tempData, currentSheetKey: 'sheet_a', userRequest: '新增一列 阵营', protocolVersion: 3 },
+        fp,
+        3,
+      );
+      const serialized = JSON.stringify(payload);
+
+      expect(payload.selectedSheet.content).toEqual([['row_id', '姓名', '长剧情记录']]);
+      expect(payload.selectedSheet.dataRowCount).toBe(200);
+      expect(payload.allSheets[0].content).toEqual([['row_id', '姓名', '长剧情记录']]);
+      expect(payload.allSheets[0].dataRowCount).toBe(200);
+      expect(serialized).not.toContain('超长对话内容');
+      expect(serialized.length).toBeLessThan(10_000);
+
+      mockCallAIWithPreset.mockResolvedValue(`<templateAssistantDraft>${JSON.stringify({
+        protocolVersion: 3,
+        mode: 'single_sheet_full_replace',
+        requestId: 'req-big-table',
+        baseFingerprint: fp,
+        atomic: true,
+        selectedSheetKey: 'sheet_a',
+        summary: '新增阵营列',
+        warnings: [],
+        result: {
+          action: 'replace',
+          sheetKey: 'sheet_a',
+          sheet: {
+            name: 'A表',
+            domain: 'chat',
+            type: 'dynamic',
+            enable: true,
+            required: false,
+            content: [['row_id', '姓名', '长剧情记录', '阵营']],
+            sourceData: {
+              ...tempData.sheet_a.sourceData,
+              ddl: 'CREATE TABLE a (row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 姓名\n  log TEXT, -- 长剧情记录\n  faction TEXT -- 阵营\n);',
+            },
+            updateConfig: tempData.sheet_a.updateConfig,
+            exportConfig: tempData.sheet_a.exportConfig,
+          },
+        },
+      })}</templateAssistantDraft>`);
+
+      const result = await generateTemplateAssistantDraft_ACU({
+        tempData,
+        currentSheetKey: 'sheet_a',
+        sheetOrder: ['sheet_a'],
+        userRequest: '新增一列 阵营',
+        protocolVersion: 3,
+      });
+      expect(mockCallAIWithPreset).toHaveBeenCalledTimes(1);
+      expect(result.draft.protocolVersion).toBe(3);
+    });
+  });
+
+  describe('v3 协议约束、修复提示词与精简参考文档', () => {
+    it('v3 constraints 不包含 v2 专属 false 字段，且正确声明 requestIdRequired 与 header-only 自动迁移', () => {
+      const tempData = buildTempData_ACU();
+      const payload = buildUserPromptPayload_ACU(
+        { tempData, currentSheetKey: 'sheet_a', userRequest: '改表', protocolVersion: 3 },
+        'acu-struct:v3',
+        3,
+      );
+      expect(payload.constraints.protocolVersion).toBe(3);
+      expect(payload.constraints.requestIdRequired).toBe(true);
+      expect(payload.constraints.snapshotsHeaderOnly).toBe(true);
+      expect(payload.constraints.replaceContentHeaderOnlyAutoMigratesRows).toBe(true);
+      expect(payload.constraints.singleSheetFullReplace).toBe(true);
+      // 不应存在 v2 误导字段
+      expect(payload.constraints.allowCrossSheetPatch).toBeUndefined();
+      expect(payload.constraints.patchSourceDataForbidDdl).toBeUndefined();
+      expect(payload.constraints.addSheetSourceDataForbidDdl).toBeUndefined();
+      expect(payload.constraints.allowStructuredContentPatch).toBeUndefined();
+      expect(payload.constraints.allowStructuredSchemaPatch).toBeUndefined();
+      expect(payload.constraints.allowStructuredLockPatch).toBeUndefined();
+    });
+
+    it('v3 校验失败重试时的修复提示词面向 result 而非 v2 operation', async () => {
+      const tempData = buildTempData_ACU();
+      const fp = buildTemplateAssistantFingerprint_ACU(tempData);
+      const validV3 = `<templateAssistantDraft>${JSON.stringify({
+        protocolVersion: 3,
+        mode: 'single_sheet_full_replace',
+        requestId: 'req-v3-retry',
+        baseFingerprint: fp,
+        atomic: true,
+        selectedSheetKey: 'sheet_a',
+        summary: '已修复',
+        warnings: [],
+        result: { action: 'delete', sheetKey: 'sheet_a' },
+      })}</templateAssistantDraft>`;
+
+      mockCallAIWithPreset
+        .mockResolvedValueOnce('非 JSON 输出')
+        .mockResolvedValueOnce(validV3);
+
+      const result = await runTemplateAssistantSession_ACU({
+        tempData,
+        currentSheetKey: 'sheet_a',
+        sheetOrder: ['sheet_a'],
+        userRequest: '删除 A表',
+        protocolVersion: 3,
+        maxRepairRetries: 1,
+      });
+
+      expect(result.session.stopReason).toBe('success');
+      expect(result.session.repairRetriesUsed).toBe(1);
+      const secondCallMessages = mockCallAIWithPreset.mock.calls[1]?.[0] || [];
+      const retryUserMessage = String(secondCallMessages[secondCallMessages.length - 1]?.content || '');
+      expect(retryUserMessage).toContain('修正本次 result');
+      expect(retryUserMessage).toContain('禁止输出 operations');
+      expect(retryUserMessage).not.toContain('那个 operation');
+      expect(retryUserMessage).not.toContain('patch_sheet_update_config');
+    });
+
+    it('精简去重后的参考文档体积可控且保留全部核心语法与内置表', () => {
+      const text = buildTemplateAssistantEmbeddedReferenceText_ACU();
+      expect(text.length).toBeLessThan(5000);
+      expect(text).toContain('global_state');
+      expect(text).toContain('inventory');
+      expect(text).toContain('Pipeline');
+      expect(text).toContain('<if cond="...">');
+      expect(text).not.toContain('SQL模板语法从0开始上手教程.txt');
     });
   });
 
