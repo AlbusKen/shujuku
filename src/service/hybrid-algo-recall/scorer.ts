@@ -999,13 +999,15 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     }
   }
   // 各激活通道按查询侧最大权重上限（channelStrengthCap ∈ [0, 1]）等比缩放分子与分母贡献：
-  // 避免 hasDirectSignal=false 时仅由 recentScale=0.2 引入的低权近轮实体/概念/图谱通道（上限 <= 0.09）
-  // 按满权重 1.0 占去 70% 分母稀释本轮强 BM25 命中，同时保持凸加权组合不破坏闲聊衰减保护。
+  // - 仅对非低信息闲聊生效：避免 hasDirectSignal=false 时由 recentScale=0.2 引入的低权近轮实体/概念/图谱通道（上限 <= 0.09）
+  //   按满权重 1.0 占去 70% 分母稀释本轮强 BM25 命中；
+  // - 低信息闲聊（isLowInformationChitchat=true）保持未收缩分母，防止 1~2 个日常虚词反客为主穿透 minRelevance。
+  const useChannelStrengthCaps = !query.isLowInformationChitchat;
   const channelStrengthCaps = {
-    entity: active.entity ? clamp01_ACU(maxQueryEntityWq) : 0,
-    bm25: active.bm25 ? clamp01_ACU(maxQueryBm25Wq) : 0,
-    concept: active.concept ? clamp01_ACU(maxQueryConceptWq) : 0,
-    graph: active.graph ? clamp01_ACU(maxQueryGraphWg * 1.6) : 0,
+    entity: active.entity ? (useChannelStrengthCaps ? clamp01_ACU(maxQueryEntityWq) : 1) : 0,
+    bm25: active.bm25 ? (useChannelStrengthCaps ? clamp01_ACU(maxQueryBm25Wq) : 1) : 0,
+    concept: active.concept ? (useChannelStrengthCaps ? clamp01_ACU(maxQueryConceptWq) : 1) : 0,
+    graph: active.graph ? (useChannelStrengthCaps ? clamp01_ACU(maxQueryGraphWg * 1.6) : 1) : 0,
   };
   const weightedChannelWeights = {
     entity: active.entity ? effectiveWeights.entity * channelStrengthCaps.entity : 0,
@@ -1022,7 +1024,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   const maxCorpusIdf = Math.log(1 + (corpusDocCount - 0.5) / 1.5);
   let activeIdfMass = 0;
   let expectedBgBm25 = 0;
-  const activeBm25QueryTerms: Array<{ term: string; wqIdf: number }> = [];
+  const activeBm25QueryTerms: Array<{ term: string; wqIdf: number; isDirect: boolean; isShortCjkBigram: boolean }> = [];
   if (active.bm25) {
     for (const [term, wq] of query.bm25TermWeights) {
       if (skipEntityTokensInBm25 && term.startsWith('ent:')) continue;
@@ -1033,7 +1035,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         let specificityFactor = 1.0;
         if (
           corpusIndex.docCount >= 8 &&
-          !query.isLowInformationChitchat &&
+          query.recentScale >= 1.0 &&
           wq >= 0.8 &&
           maxCorpusIdf > 0
         ) {
@@ -1050,7 +1052,9 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         const wqIdf = wq * idf * specificityFactor;
         activeIdfMass += wqIdf;
         expectedBgBm25 += wqIdf * dfRatio * 1.55;
-        activeBm25QueryTerms.push({ term, wqIdf });
+        const isDirect = wq >= 0.8;
+        const isShortCjkBigram = term.length === 2 && !/[a-z0-9]/i.test(term);
+        activeBm25QueryTerms.push({ term, wqIdf, isDirect, isShortCjkBigram });
       }
     }
   }
@@ -1139,6 +1143,8 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     // -----------------------------------------------------------------------
     let bm25Score = 0;
     let rawBm25 = 0;
+    let matchedDirectBm25Count = 0;
+    let matchedDirectStrongTerm = false;
     if (active.bm25 && activeBm25QueryTerms.length > 0) {
       const tagsNorm =
         1 - BM25F_FIELD_B_ACU.tagsAndEntities + BM25F_FIELD_B_ACU.tagsAndEntities * (doc.tagsFieldLen / corpusIndex.avgTagsLen);
@@ -1162,6 +1168,13 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         const tfChr = doc.chronicleFieldTf.get(term) || 0;
         const tfCues = hasV3Cues ? (doc.v3CuesFieldTf.get(term) || 0) : 0;
         if (tfTags === 0 && tfSum === 0 && tfDlg === 0 && tfChr === 0 && tfCues === 0) continue;
+
+        if (qTerm.isDirect) {
+          matchedDirectBm25Count += 1;
+          if (!qTerm.isShortCjkBigram) {
+            matchedDirectStrongTerm = true;
+          }
+        }
 
         let pseudoTf = 0;
         if (tfTags > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.tagsAndEntities * (tfTags / tagsNorm);
@@ -1289,6 +1302,16 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     }
     if (rawBm25 > 0) {
       bm25Score = clamp01_ACU(rawBm25 / (rawBm25 + effectiveBm25Tau));
+      // 当本轮无直接实体/概念/指代信号（recentScale < 1.0）且缺乏多词/长词本轮词条支撑时，
+      // 对偶发单 2-gram（如闲聊修饰词「柔和」）或纯单字语素辅助命中施加温和衰减，
+      // 防止日常闲聊在无分母稀释下误穿 minRelevance，同时保留隐喻/跨度查询的相对排序与真实多词 BM25 满权。
+      if (query.recentScale < 1.0 && !query.isLowInformationChitchat && !matchedDirectStrongTerm) {
+        if (matchedDirectBm25Count === 1) {
+          bm25Score = clamp01_ACU(bm25Score * 0.4);
+        } else if (matchedDirectBm25Count === 0) {
+          bm25Score = clamp01_ACU(bm25Score * 0.65);
+        }
+      }
     }
 
     // -----------------------------------------------------------------------

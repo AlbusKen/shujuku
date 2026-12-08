@@ -410,14 +410,21 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(resLatest.selectedRowIds).toContain('r25');
     expect(resLatest.selectedRowIds.length).toBe(20);
 
-    // 3. 纯闲聊严格守住闸门：rankedRowIds 仍为空，仅保留近期固定窗口
+    // 3. 纯闲聊不误触发 Stage 1/2 相关性膨胀，但仍通过先验+MMR 兜底补位严格填满 resultCount=20（绝不退化为 2 条）
     const resChitchat = runHybridAlgoRecall_ACU({
       tableData,
       currentInput: '嗯，今天天气真不错，先歇会儿吧。',
     });
+    expect(resChitchat.belowThreshold).toBe(false);
     expect(resChitchat.recentFixedRowIds).toEqual(['r23', 'r24']);
-    expect(resChitchat.rankedRowIds).toEqual([]);
-    expect(resChitchat.selectedRowIds).toEqual(['r23', 'r24']);
+    expect(resChitchat.rankedRowIds.length).toBe(18);
+    expect(resChitchat.selectedRowIds.length).toBe(20);
+    expect(new Set(resChitchat.selectedRowIds).size).toBe(20);
+    // 高显著度+未解伏笔行 r3 在先验兜底中排在首位，且所有非保底行均未误穿 minRelevance=0.18
+    expect(resChitchat.rankedRowIds[0]).toBe('r3');
+    expect(
+      resChitchat.candidates.every((c) => c.coreRelevance < 0.18),
+    ).toBe(true);
 
     // 4. 边界安全：recentSkipLatestCount 超过总行数或池受限时绝不越界崩溃
     const resEdgeSkip = runHybridAlgoRecall_ACU({
@@ -590,5 +597,209 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     // 实打实命中实体 + BM25 的目标行必须稳稳排在纯高频基础概念干扰行之前
     expect(target.finalScore).toBeGreaterThan(genericDistractor.finalScore);
     expect(res.rankedRowIds[0]).toBe('g5');
+  });
+
+  it('足额召回兜底保证（35 行、resultCount=20）：闲聊短句、空输入、无直接实体长句+富实体近轮上下文、超高阈值均严格返回 20 条且无重复', () => {
+    const rows: (string | null)[][] = [
+      ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
+    ];
+    for (let i = 1; i <= 35; i += 1) {
+      if (i === 4) {
+        rows.push([
+          'q4',
+          '第4天',
+          '地下档案室',
+          '发现加密青铜罗盘与硫磺配方',
+          '队员在地下档案室石缝里翻出刻满星纹的青铜罗盘与一张旧硫磺火药配方手稿。',
+          'AM0004',
+          '实体:地下档案室 | 概念:探索线索 | 重要度:milestone | 伏笔:青铜罗盘机关',
+        ]);
+      } else if (i === 12) {
+        rows.push([
+          'q12',
+          '第12天',
+          '北境关隘',
+          '北境关隘决战与盟约重签',
+          '沈烈与林建国在北境关隘击退黑砂掠夺团并重签防务盟约。',
+          'AM0012',
+          '实体:沈烈[主],林建国[主],黑砂掠夺团,北境关隘 | 概念:冲突战斗,交易承诺 | 重要度:high | 伏笔:掠夺团残部',
+        ]);
+      } else if (i >= 28 && i <= 32) {
+        rows.push([
+          `q${i}`,
+          `第${i}天`,
+          '旧诊所',
+          `林建国与沈烈在旧诊所整备医疗物资第${i}次`,
+          `林建国在旧诊所清点绷带，沈烈与黑砂掠夺团旧部核对防线伤员情况。`,
+          `AM${String(i).padStart(4, '0')}`,
+          '实体:林建国,沈烈,旧诊所,黑砂掠夺团 | 概念:伤病救治,冲突战斗 | 重要度:normal | 伏笔:无',
+        ]);
+      } else {
+        rows.push([
+          `q${i}`,
+          `第${i}天`,
+          '营地外围',
+          `营地日常杂务与值守记录第${i}幕`,
+          `第${i}天营地各组按例值守换班，修补棚顶并登记柴火余量。`,
+          `AM${String(i).padStart(4, '0')}`,
+          `实体:值守员${i} | 概念:日常杂务${i} | 重要度:low | 伏笔:无`,
+        ]);
+      }
+    }
+    const tableData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chronicle: { uid: 'sheet_chronicle', name: '纪要表', content: rows },
+    };
+
+    const richRecentTurns = [
+      { role: 'user', text: '林建国刚才在旧诊所和沈烈谈起黑砂掠夺团的伤病救治与冲突战斗。' },
+      { role: 'assistant', text: '沈烈点头表示旧诊所的伤病救治物资已经就位，林建国随后去核对防务清单。' },
+    ];
+
+    const assertFullQuota20 = (res: ReturnType<typeof runHybridAlgoRecall_ACU>, label: string) => {
+      expect(res.belowThreshold, label).toBe(false);
+      expect(res.totalRowCount, label).toBe(35);
+      expect(res.selectedRows.length, label).toBe(20);
+      expect(res.selectedRowIds.length, label).toBe(20);
+      expect(res.recentFixedRowIds, label).toEqual(['q33', 'q34']);
+      expect(res.rankedRowIds.length, label).toBe(18);
+      expect(new Set(res.selectedRowIds).size, label).toBe(20);
+      // 严格按时间行序升序输出
+      for (let i = 1; i < res.selectedRows.length; i += 1) {
+        expect(res.selectedRows[i].rowOrder, label).toBeGreaterThan(res.selectedRows[i - 1].rowOrder);
+      }
+      const selectedCount = res.candidates.filter((c) => c.selected).length;
+      const unselected = res.candidates.filter((c) => !c.selected);
+      expect(selectedCount, label).toBe(20);
+      expect(unselected.length, label).toBe(15);
+      for (const c of res.candidates) {
+        if (c.selected) {
+          expect(['recent_fixed', 'ranked'], label).toContain(c.selectionReason);
+        } else {
+          expect(['cutoff', 'filtered_out'], label).toContain(c.selectionReason);
+        }
+      }
+    };
+
+    // ① 纯闲聊短句（嗯 / 好的 / 继续）
+    for (const shortChitchat of ['嗯', '好的', '继续']) {
+      const res = runHybridAlgoRecall_ACU({
+        tableData,
+        currentInput: shortChitchat,
+        recentTurns: richRecentTurns,
+      });
+      expect(res.query.isLowInformationChitchat).toBe(true);
+      assertFullQuota20(res, `chitchat:${shortChitchat}`);
+      // 严守闲聊衰减：即使近轮富实体/概念，也不能误穿 minRelevance=0.18
+      expect(res.candidates.every((c) => c.coreRelevance < 0.18)).toBe(true);
+    }
+
+    // ② 空输入 ""
+    const emptyRes = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '',
+    });
+    assertFullQuota20(emptyRes, 'emptyInput');
+    // 全员无相关性分时按 priorScore（milestone/high + openHooks + recency）优先补位
+    expect(emptyRes.rankedRowIds.slice(0, 2)).toEqual(['q4', 'q12']);
+
+    // ③ 无直接实体/概念命中的自然语言长句 + 近 2 轮富实体上下文
+    const noDirectEntityLong = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '晚风吹过走廊的时候大家顺手把晾在窗台上的湿衣服收进屋里叠好放进柜子',
+      recentTurns: richRecentTurns,
+    });
+    expect(noDirectEntityLong.query.recentScale).toBe(0.2);
+    assertFullQuota20(noDirectEntityLong, 'noDirectEntityLong');
+
+    // ④ 极高门槛 minRelevance: 0.99 & minFinalScore: 0.99
+    const extremeThreshold = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '林建国在旧诊所和沈烈核对伤员',
+      config: {
+        resultCount: 20,
+        minRelevance: 0.99,
+        minFinalScore: 0.99,
+      },
+    });
+    assertFullQuota20(extremeThreshold, 'extremeThreshold');
+  });
+
+  it('跨通道分母稀释修复：hasDirectSignal=false 且近 2 轮含其他实体/概念时，本轮强 BM25 命中早期纪要不被分母稀释出局且稳居前列', () => {
+    const rows: (string | null)[][] = [
+      ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
+    ];
+    for (let i = 1; i <= 30; i += 1) {
+      if (i === 3) {
+        // 早期目标行：仅通过本轮自然语言 BM25 关键词（青铜罗盘 / 松脂竹简刻度）命中，不含近轮实体/概念
+        rows.push([
+          'd3',
+          '第3天',
+          '偏僻石窟',
+          '藏匿青铜罗盘与松脂竹简刻度',
+          '探路队在偏僻石窟暗匣里留下一具青铜罗盘和一份旧松脂竹简刻度表。',
+          'AM0003',
+          '实体:探路队 | 概念:器物封存 | 重要度:normal | 伏笔:无',
+        ]);
+      } else if (i >= 22 && i <= 27) {
+        // 近期干扰行：富含近 2 轮上下文提到的实体与概念，并挂接未在近轮出现的共现邻居「铁门岗哨」以点亮 1-hop 图谱通道
+        rows.push([
+          `d${i}`,
+          `第${i}天`,
+          '旧诊所',
+          `林建国与周衡在旧诊所救治伤员第${i}幕`,
+          `林建国和周衡在旧诊所给伤员包扎换药，商议抵御黑砂团突袭铁门岗哨的医疗与防务方案。`,
+          `AM${String(i).padStart(4, '0')}`,
+          '实体:林建国[主],周衡[主],旧诊所,黑砂团,铁门岗哨 | 概念:伤病救治,冲突战斗 | 重要度:high | 伏笔:防务缺口',
+        ]);
+      } else {
+        rows.push([
+          `d${i}`,
+          `第${i}天`,
+          '营地',
+          `营地常规记录第${i}日`,
+          `第${i}天营地平静无事，成员轮换值勤并整理日常器具。`,
+          `AM${String(i).padStart(4, '0')}`,
+          `实体:队员${i} | 概念:常规值勤${i} | 重要度:low | 伏笔:无`,
+        ]);
+      }
+    }
+    const tableData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_chronicle: { uid: 'sheet_chronicle', name: '纪要表', content: rows },
+    };
+
+    const res = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '翻开木匣细看青铜罗盘与松脂竹简刻度并抄录在纸页上',
+      recentTurns: [
+        { role: 'user', text: '林建国和周衡刚才还在旧诊所讨论黑砂团突袭后的伤病救治和冲突战斗。' },
+        { role: 'assistant', text: '周衡把绷带放回旧诊所药柜，提醒林建国留心黑砂团动向。' },
+      ],
+    });
+
+    // 确认本轮触发了 hasDirectSignal=false（recentScale=0.2）且近轮同时点亮 entity/concept/graph/bm25 四路
+    expect(res.query.recentScale).toBe(0.2);
+    expect(res.query.isLowInformationChitchat).toBe(false);
+    expect(res.query.activeChannels).toEqual({
+      entity: true,
+      bm25: true,
+      concept: true,
+      graph: true,
+    });
+
+    // 仍严格足额召回 20 条
+    expect(res.belowThreshold).toBe(false);
+    expect(res.selectedRows.length).toBe(20);
+
+    const target = res.candidates.find((c) => c.rowId === 'd3')!;
+    const distractor = res.candidates.find((c) => c.rowId === 'd27')!;
+
+    // 目标行 BM25 命中不再被低权近轮通道稀释跌破 minRelevance=0.18，且稳居第一并大幅领先近轮实体干扰行
+    expect(target.bm25Score).toBeGreaterThan(0.35);
+    expect(target.coreRelevance).toBeGreaterThanOrEqual(0.25);
+    expect(target.finalScore).toBeGreaterThan(distractor.finalScore + 0.15);
+    expect(res.rankedRowIds[0]).toBe('d3');
+    expect(res.selectedRowIds).toContain('d3');
   });
 });

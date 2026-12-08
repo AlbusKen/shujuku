@@ -18,6 +18,7 @@ import {
   buildWastelandDataset_ACU,
 } from '../../fixtures/hybrid-algo-recall/benchmark-datasets';
 import {
+  HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
   HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
   HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
 } from '../../../src/shared/models/hybrid-algo-mode-model';
@@ -117,7 +118,9 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     const recallAt20 = hitsAt20 / positiveCases.length;
     const mrr = mrrSum / positiveCases.length;
 
-    // 2. 评测闲聊假阳性率（开启默认 recentFixedCount=2 且跳过最新 1 条，检查噪声门控后的 rankedRowIds 必须为空）
+    // 2. 评测闲聊假阳性率（开启默认 recentFixedCount=2 且跳过最新 1 条）：
+    //    足额召回策略要求总输出严格填满 resultCount=20（recent_fixed 2 条 + 兜底补位 18 条），
+    //    以「是否存在非固定候选误穿 Stage 1 相关性门槛（coreRelevance >= minRelevance）」度量闲聊相关误触发率。
     let chitchatFalsePositives = 0;
     const fpDetails: string[] = [];
 
@@ -133,9 +136,21 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
           recentFixedCount: HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
         },
       });
-      if (result.rankedRowIds.length > 0) {
+      expect(result.belowThreshold).toBe(false);
+      expect(result.selectedRows.length).toBe(HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU);
+      expect(result.recentFixedRowIds.length).toBe(HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU);
+      expect(result.rankedRowIds.length).toBe(
+        HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU - HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+      );
+      const fixedSet = new Set(result.recentFixedRowIds);
+      const leakedRelevant = result.candidates.filter(
+        (c) => !fixedSet.has(c.rowId) && c.coreRelevance >= HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
+      );
+      if (leakedRelevant.length > 0) {
         chitchatFalsePositives += 1;
-        fpDetails.push(`${tc.id}(ranked=${result.rankedRowIds.join(',')})`);
+        fpDetails.push(
+          `${tc.id}(leaked=${leakedRelevant.map((c) => `${c.rowId}:${c.coreRelevance}`).join(',')})`,
+        );
       }
     }
     const falsePositiveRate = chitchatFalsePositives / chitchatCases.length;
