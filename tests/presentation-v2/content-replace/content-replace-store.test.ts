@@ -198,4 +198,56 @@ describe('useContentReplaceStore', () => {
     expect(store.message).toBeNull();
     expect(toast.items.map(item => item.text)).toContain('已重新优化并替换 1 处内容。');
   });
+
+  it('[P1-4] promptPresets 按模式隔离，历史无 mode 预设兼容为 replace 且切换模式不互相覆盖', async () => {
+    const { store, settings } = await setupStore();
+
+    // 模拟历史旧预设（无 mode 字段）
+    settings.contentOptimizationSettings.promptPresets = [
+      { name: '同名预设', promptGroup: [{ role: 'USER', content: '旧替换预设 $CONTENT', deletable: true }] },
+    ];
+    store.refreshFromSettings();
+    expect(store.currentModePresets).toHaveLength(1);
+    expect(store.currentModePresets[0].mode).toBe('replace');
+
+    // 切换到 rewrite 模式：不应看到 replace 预设，且可保存同名 rewrite 预设而不覆盖 replace 预设
+    store.setRewriteMode('rewrite');
+    expect(store.currentModePresets).toEqual([]);
+    store.updatePromptSegment(0, { content: '专属重写预设 $CONTENT' });
+    store.setString('presetNameDraft', '同名预设');
+    store.savePreset();
+
+    expect(store.currentModePresets).toHaveLength(1);
+    expect(store.currentModePresets[0].mode).toBe('rewrite');
+    expect(settings.contentOptimizationSettings.promptPresets).toHaveLength(2);
+
+    // 切回 replace 模式，旧预设完好无损
+    store.setRewriteMode('replace');
+    expect(store.currentModePresets).toHaveLength(1);
+    expect(store.currentModePresets[0].promptGroup[0].content).toBe('旧替换预设 $CONTENT');
+
+    // 在 replace 模式下删除同名预设，不影响 rewrite 模式的同名预设
+    store.deletePresetByName('同名预设');
+    expect(store.currentModePresets).toEqual([]);
+    store.setRewriteMode('rewrite');
+    expect(store.currentModePresets).toHaveLength(1);
+    expect(store.currentModePresets[0].promptGroup[0].content).toBe('专属重写预设 $CONTENT');
+  });
+
+  it('[P1-4] setRewriteMode 切换模式时不将未点击保存的 promptDirty 草稿静默落盘', async () => {
+    const { store, settings } = await setupStore();
+    const savedReplaceContent = settings.contentOptimizationSettings.promptGroup[0].content;
+
+    store.updatePromptSegment(0, { content: '尚未保存的草稿内容 $CONTENT' });
+    expect(store.promptDirty).toBe(true);
+
+    store.setRewriteMode('rewrite');
+    expect(settings.contentOptimizationSettings.rewriteMode).toBe('rewrite');
+    expect(settings.contentOptimizationSettings.promptGroup[0].content).toBe(savedReplaceContent);
+    expect(store.promptDirty).toBe(false);
+
+    // 切回 replace 模式仍恢复已保存内容，而非未保存草稿
+    store.setRewriteMode('replace');
+    expect(store.promptGroup[0].content).toBe(savedReplaceContent);
+  });
 });

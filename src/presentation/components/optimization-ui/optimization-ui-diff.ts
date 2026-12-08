@@ -335,6 +335,103 @@ import { getOriginalContent_ACU, reoptimizeMessage_ACU, replaceChatMessage_ACU }
       }],
     });
   }
+
+  /**
+   * 展示正文替换/全文重写确认对话框（纯确认语义，不自行写盘，返回用户是否确认应用）
+   */
+  export function confirmContentReplaceDiffDialog_ACU(payload: {
+    messageIndex: number;
+    mode: 'replace' | 'rewrite';
+    originalContent: string;
+    optimizedContent: string;
+    optimizations: any[];
+    summary: string;
+  }): Promise<boolean> {
+    if (!jQuery_API_ACU) return Promise.resolve(true);
+
+    return new Promise((resolve) => {
+      const title = payload.mode === 'rewrite' ? '正文重写预览确认' : '正文替换建议确认';
+      const dialogHtml = `
+        <div class="acu-optimization-dialog acu-dialog-classic" style="
+          position: fixed;
+          top: 10px;
+          left: 50%;
+          transform: translateX(-50%);
+          background: var(--acu-bg-0, #24221f);
+          border: 1px solid var(--acu-border, #36332e);
+          border-radius: 2px;
+          padding: 20px;
+          max-width: 800px;
+          width: calc(100% - 20px);
+          max-height: calc(90vh - 20px);
+          overflow-y: auto;
+          z-index: 100000;
+          color: var(--acu-text, #c1b9ad);
+          box-sizing: border-box;
+        ">
+          <h3 style="margin: 0 0 8px 0; color: var(--acu-accent, #7d4940); font-size: 1.1em;">${escapeHtml_ACU(title)}</h3>
+          <p style="margin: 0 0 12px 0; color: var(--acu-text-dim, #8a8075);">${escapeHtml_ACU(payload.summary || '')}</p>
+          <div class="optimization-list" style="margin-bottom: 16px; max-height: 420px; overflow-y: auto;">
+            ${payload.optimizations.map((opt: any) => `
+              <div class="optimization-item" style="
+                background: rgba(0, 0, 0, 0.2);
+                border-radius: 1px;
+                padding: 12px;
+                margin-bottom: 8px;
+                border-left: 2px solid var(--acu-border, #36332e);
+              ">
+                <div style="color: var(--acu-text-dim, #8a8075); margin-bottom: 8px; text-decoration: line-through; opacity: 0.7; white-space: pre-wrap;">
+                  <strong>原稿：</strong>${escapeHtml_ACU(String(opt.original || '').substring(0, 300))}${String(opt.original || '').length > 300 ? '...' : ''}
+                </div>
+                <div style="color: var(--acu-text, #c1b9ad); font-size: 12px; margin-bottom: 8px; padding: 8px; background: rgba(125, 73, 64, 0.1); border-radius: 1px; border-left: 2px solid var(--acu-accent, #7d4940);">
+                  <strong>说明：</strong>${escapeHtml_ACU(opt.plan || opt.reason || '未说明')}
+                </div>
+                <div style="color: #6a8a6a; white-space: pre-wrap;">
+                  <strong>新稿：</strong>${escapeHtml_ACU(String(opt.optimized || '').substring(0, 400))}${String(opt.optimized || '').length > 400 ? '...' : ''}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+          <div style="display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap;">
+            <button id="acu-confirm-opt-cancel" style="
+              padding: 8px 16px;
+              border: 1px solid var(--acu-border, #36332e);
+              background: transparent;
+              color: var(--acu-text-dim, #8a8075);
+              border-radius: 1px;
+              cursor: pointer;
+              min-width: 80px;
+            ">取消</button>
+            <button id="acu-confirm-opt-apply" style="
+              padding: 8px 16px;
+              border: none;
+              background: var(--acu-accent, #7d4940);
+              color: var(--acu-bg-0, #24221f);
+              border-radius: 1px;
+              cursor: pointer;
+              font-weight: 600;
+              min-width: 100px;
+            ">确认应用</button>
+          </div>
+        </div>
+        <div id="acu-confirm-opt-backdrop" style="
+          position: fixed;
+          top: 0; left: 0; right: 0; bottom: 0;
+          background: rgba(0, 0, 0, 0.6);
+          z-index: 99999;
+        "></div>
+      `;
+
+      const cleanup = (accepted: boolean) => {
+        jQuery_API_ACU!('.acu-optimization-dialog, #acu-confirm-opt-backdrop').remove();
+        resolve(accepted);
+      };
+
+      jQuery_API_ACU('body').append(dialogHtml);
+      jQuery_API_ACU('#acu-confirm-opt-cancel, #acu-confirm-opt-backdrop').on('click', () => cleanup(false));
+      jQuery_API_ACU('#acu-confirm-opt-apply').on('click', () => cleanup(true));
+    });
+  }
   
   /**
    * HTML转义

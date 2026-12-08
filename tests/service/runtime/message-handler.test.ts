@@ -219,6 +219,15 @@ describe('evaluateNewMessageAction_ACU', () => {
       );
       expect(result.action).toBe('optimize_then_update');
     });
+
+    it('enabled=true 但 autoOptimize=false 时跳过自动替换并返回 update_only', () => {
+      const result = evaluateNewMessageAction_ACU(
+        [{ is_user: false, mes: 'AI回复' }],
+        false, true, false,
+        { enabled: true, autoOptimize: false, parallelMode: false, autoApply: true, seamlessMode: true },
+      );
+      expect(result.action).toBe('update_only');
+    });
   });
 
   // ═══ lastMessageIndex ═══

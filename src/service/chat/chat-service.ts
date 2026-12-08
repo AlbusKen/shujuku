@@ -22,14 +22,15 @@ export {
 export { purgeCurrentChatDatabaseState_ACU, type ChatDatabasePurgeResult_ACU } from './chat-database-purge';
 export { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 
-import { getChatArray_ACU, saveChatToHost_ACU, saveChatToHostStrict_ACU, setChatMessages_ACU, emitMessageUpdated_ACU } from '../../data/gateways/chat-gateway';
+import { getChatArray_ACU, saveChatToHost_ACU, saveChatToHostStrict_ACU, setChatMessages_ACU, emitMessageUpdated_ACU, refreshMessageBlock_ACU } from '../../data/gateways/chat-gateway';
+import { hasUnloadedHostSwipes_ACU } from '../../data/gateways/chat-message-snapshot';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, isSummaryOrOutlineTable_ACU } from '../../shared/utils';
-import { getLastOptimizationBase_ACU, setLastOptimizationBase_ACU } from '../optimization/content-optimization';
+import { getLastOptimizationBase_ACU, isContentOptimizationRunning_ACU, performContentOptimization_ACU, setLastOptimizationBase_ACU, _beginContentOptimizationRun_ACU, _endContentOptimizationRun_ACU, _set_contentOptimizationAbortRequested_ACU, contentOptimizationAbortRequested_ACU, type ContentReplaceMode_ACU } from '../optimization/content-optimization';
 import { settings_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { sanitizeSheetForStorage_ACU } from '../template/chat-scope';
 import { MESSAGE_TABLE_FIELDS_ACU, NATIVE_SWIPE_TABLE_FIELD_ACU, clearTableFieldsForIsolation_ACU, collectSheetIdentityAliasesForPurge_ACU, isEmptyV2StorageFrameShell_ACU, isPrunableEmptyTagDataAfterV2FrameRemoval_ACU, purgeManualRefillIncrementalSheetKeysFromMessage_ACU, purgeSheetKeysFromMessage_ACU, purgeSheetKeysFromMessageForIsolation_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { MAX_CHECKPOINT_RISK_DETAILS_ACU, scanTargetKeysResidue_ACU } from '../../data/repositories/target-keys-diagnostics';
-import { LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU } from '../../data/storage/chat-history';
+import { LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU, getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 import { peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
 import { normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { runTableUpdateCommit_ACU } from '../table/table-update-commit';
@@ -1103,13 +1104,417 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
     return { changed, foldFiles };
 }
 
+export const CONTENT_REPLACE_REVISIONS_FIELD_ACU = '_acu_content_replace_revisions';
+
+export interface ContentReplaceRevisionSlot_ACU {
+    version: 1;
+    originalContent: string;
+    optimizedContent: string;
+    activeVersion: 'original' | 'optimized';
+    mode: ContentReplaceMode_ACU;
+    feedback?: string;
+    summary?: string;
+    updatedAt: number;
+}
+
+export interface ContentReplaceMessageState_ACU {
+    hasTarget: boolean;
+    messageIndex: number;
+    messageId: number | string | null;
+    swipeId: number;
+    isRunning: boolean;
+    hasRevision: boolean;
+    isManuallyEdited: boolean;
+    activeVersion: 'original' | 'optimized' | null;
+    canSwitchOriginal: boolean;
+    canSwitchOptimized: boolean;
+    mode: ContentReplaceMode_ACU | null;
+    lastFeedback: string;
+    summary: string;
+    updatedAt: number | null;
+}
+
+export interface RunManualContentReplaceOptions_ACU {
+    messageIndex?: number;
+    feedback?: string;
+    mode?: ContentReplaceMode_ACU;
+    apiPreset?: string;
+    onProgress?: (stage: 'start' | 'end', detail?: string) => void;
+    onConfirm?: (payload: {
+        messageIndex: number;
+        mode: ContentReplaceMode_ACU;
+        originalContent: string;
+        optimizedContent: string;
+        optimizations: any[];
+        summary: string;
+    }) => Promise<boolean>;
+}
+
+export interface RunManualContentReplaceResult_ACU {
+    success: boolean;
+    applied: boolean;
+    cancelled?: boolean;
+    stale?: boolean;
+    code?: string;
+    messageIndex: number;
+    mode: ContentReplaceMode_ACU;
+    activeVersion: 'original' | 'optimized' | null;
+    originalContent?: string;
+    optimizedContent?: string;
+    optimizations?: any[];
+    summary?: string;
+    changeCount?: number;
+    error?: string;
+}
+
+interface ManualContentReplaceTargetSnapshot_ACU {
+    chatIdentity: string;
+    chatFileIdentifier: string;
+    messageIndex: number;
+    messageRef: any;
+    messageId: any;
+    swipeId: number;
+    initialBody: string;
+    initialBodyFingerprint: string;
+}
+
+function getMessageSwipeIndex_ACU(msg: any): number {
+    const raw = msg?.swipe_id;
+    return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : 0;
+}
+
+function getMessageBodyText_ACU(msg: any): string {
+    return String(msg?.mes ?? msg?.message ?? '');
+}
+
+function isPlainRecord_ACU(val: unknown): val is Record<string, any> {
+    return !!val && typeof val === 'object' && !Array.isArray(val);
+}
+
+function cloneExtraForWrite_ACU(extra: unknown): Record<string, any> {
+    if (!isPlainRecord_ACU(extra)) return {};
+    try {
+        return structuredClone(extra);
+    } catch {
+        return JSON.parse(JSON.stringify(extra));
+    }
+}
+
+function readRevisionSlotForMessage_ACU(msg: any): ContentReplaceRevisionSlot_ACU | null {
+    if (!msg || typeof msg !== 'object') return null;
+    const extra = isPlainRecord_ACU(msg.extra) ? msg.extra : null;
+    if (!extra) return null;
+
+    const swipeKey = String(getMessageSwipeIndex_ACU(msg));
+    const revisions = isPlainRecord_ACU(extra[CONTENT_REPLACE_REVISIONS_FIELD_ACU])
+        ? extra[CONTENT_REPLACE_REVISIONS_FIELD_ACU]
+        : null;
+    const rawSlot = revisions ? revisions[swipeKey] : null;
+    if (
+        isPlainRecord_ACU(rawSlot)
+        && typeof rawSlot.originalContent === 'string'
+        && typeof rawSlot.optimizedContent === 'string'
+    ) {
+        return {
+            version: 1,
+            originalContent: rawSlot.originalContent,
+            optimizedContent: rawSlot.optimizedContent,
+            activeVersion: rawSlot.activeVersion === 'original' ? 'original' : 'optimized',
+            mode: rawSlot.mode === 'rewrite' ? 'rewrite' : 'replace',
+            ...(typeof rawSlot.feedback === 'string' && rawSlot.feedback ? { feedback: rawSlot.feedback } : {}),
+            ...(typeof rawSlot.summary === 'string' && rawSlot.summary ? { summary: rawSlot.summary } : {}),
+            updatedAt: Number(rawSlot.updatedAt || 0),
+        };
+    }
+
+    // 兼容历史仅写入 extra._acu_original_content 的旧消息（仅默认槽位生效，避免多 Swipe 串台）
+    if (swipeKey === '0' && typeof extra._acu_original_content === 'string' && extra._acu_original_content) {
+        const currentMes = getMessageBodyText_ACU(msg);
+        if (currentMes && currentMes !== extra._acu_original_content) {
+            return {
+                version: 1,
+                originalContent: extra._acu_original_content,
+                optimizedContent: currentMes,
+                activeVersion: 'optimized',
+                mode: 'replace',
+                updatedAt: Number(extra._acu_last_optimized_at || 0),
+            };
+        }
+    }
+
+    return null;
+}
+
+function isEligibleAiTargetMessage_ACU(msg: any): boolean {
+    return !!msg && !msg.is_user && !msg.is_system && msg?.extra?.type !== 'narrator';
+}
+
+function captureManualReplaceTargetSnapshot_ACU(
+    chat: any[],
+    messageIndex: number,
+    msg: any,
+): ManualContentReplaceTargetSnapshot_ACU {
+    const initialBody = getMessageBodyText_ACU(msg);
+    return {
+        chatIdentity: getActiveChatStorageIdentity_ACU(chat),
+        chatFileIdentifier: currentChatFileIdentifier_ACU,
+        messageIndex,
+        messageRef: msg,
+        messageId: msg?.message_id,
+        swipeId: getMessageSwipeIndex_ACU(msg),
+        initialBody,
+        initialBodyFingerprint: getTableDataFingerprint_ACU(initialBody),
+    };
+}
+
+interface ManualReplaceTargetVerifyResult_ACU {
+    valid: boolean;
+    chat?: any[];
+    msg?: any;
+    code?: string;
+    error?: string;
+}
+
+function verifyManualReplaceTargetSnapshot_ACU(
+    snapshot: ManualContentReplaceTargetSnapshot_ACU,
+): ManualReplaceTargetVerifyResult_ACU {
+    const liveChat = getChatArray_ACU();
+    const liveChatIdentity = getActiveChatStorageIdentity_ACU(liveChat);
+    if (liveChatIdentity !== snapshot.chatIdentity || currentChatFileIdentifier_ACU !== snapshot.chatFileIdentifier) {
+        return {
+            valid: false,
+            code: 'chat_changed',
+            error: '当前聊天已切换，已中止写回正文替换结果，避免跨聊天写入。',
+        };
+    }
+    const liveMsg = liveChat?.[snapshot.messageIndex];
+    if (!liveMsg || !isEligibleAiTargetMessage_ACU(liveMsg)) {
+        return {
+            valid: false,
+            code: 'target_missing',
+            error: '目标 AI 回复已不存在或已被删除，已中止写回正文替换结果。',
+        };
+    }
+    if (
+        liveMsg !== snapshot.messageRef
+        || (snapshot.messageId !== undefined && liveMsg.message_id !== snapshot.messageId)
+    ) {
+        return {
+            valid: false,
+            code: 'target_changed',
+            error: '目标消息对象或身份已发生变化，已中止写回正文替换结果。',
+        };
+    }
+    if (getMessageSwipeIndex_ACU(liveMsg) !== snapshot.swipeId) {
+        return {
+            valid: false,
+            code: 'swipe_changed',
+            error: '目标回复已切换 Swipe，已中止写回正文替换结果。',
+        };
+    }
+    const liveBody = getMessageBodyText_ACU(liveMsg);
+    if (liveBody !== snapshot.initialBody || getTableDataFingerprint_ACU(liveBody) !== snapshot.initialBodyFingerprint) {
+        return {
+            valid: false,
+            code: 'body_modified',
+            error: '目标回复正文在执行期间已被修改，已中止写回以避免覆盖最新内容。',
+        };
+    }
+    return { valid: true, chat: liveChat, msg: liveMsg };
+}
+
 /**
- * 替换聊天消息内容（正文优化核心逻辑）
- * 从 presentation/components/optimization-ui/optimization-ui-exec.ts 搬迁
+ * 解析目标 AI 消息索引；未指定时默认取当前聊天最后一条有效 AI 回复。
+ */
+export function resolveTargetContentReplaceMessageIndex_ACU(requestedIndex?: number): number {
+    const chat = getChatArray_ACU();
+    if (!Array.isArray(chat) || chat.length === 0) return -1;
+
+    if (typeof requestedIndex === 'number' && Number.isInteger(requestedIndex)) {
+        if (requestedIndex < 0 || requestedIndex >= chat.length) return -1;
+        return isEligibleAiTargetMessage_ACU(chat[requestedIndex]) ? requestedIndex : -1;
+    }
+
+    for (let i = chat.length - 1; i >= 0; i--) {
+        if (isEligibleAiTargetMessage_ACU(chat[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/**
+ * 解析指定消息用于本次替换/重写的基准原稿：
+ * - 若该 Swipe 已有版本记录且当前正文未被用户手动改写，始终返回最初的 originalContent；
+ * - 若用户已手动编辑过正文（既不等于 originalContent 也不等于 optimizedContent），以手改后的当前正文为新原稿。
+ */
+export function resolveContentReplaceBase_ACU(messageIndex: number): string | null {
+    const chat = getChatArray_ACU();
+    const msg = chat?.[messageIndex];
+    if (!msg) return null;
+    const currentText = getMessageBodyText_ACU(msg);
+    const slot = readRevisionSlotForMessage_ACU(msg);
+    if (!slot) return currentText;
+    if (currentText === slot.optimizedContent || currentText === slot.originalContent) {
+        return slot.originalContent;
+    }
+    return currentText;
+}
+
+async function applyMessageTextAndExtraToHost_ACU(
+    messageIndex: number,
+    newContent: string,
+    nextExtra: Record<string, any>,
+    previousBody?: string,
+): Promise<boolean> {
+    const chat = getChatArray_ACU();
+    const msg = chat?.[messageIndex];
+    if (!msg) return false;
+
+    // 写前完整快照：保证宿主保存或同步失败时可完整回滚 mes / message / extra / swipes / 表格归档
+    const hadMes = Object.prototype.hasOwnProperty.call(msg, 'mes');
+    const prevMes = msg.mes;
+    const hadMessage = Object.prototype.hasOwnProperty.call(msg, 'message');
+    const prevMessage = msg.message;
+    const hadExtra = Object.prototype.hasOwnProperty.call(msg, 'extra');
+    const prevExtraSnapshot = isPlainRecord_ACU(msg.extra) ? cloneExtraForWrite_ACU(msg.extra) : msg.extra;
+
+    const swipeId = getMessageSwipeIndex_ACU(msg);
+    const canTouchSwipeSlot = (targetMsg: any): boolean => {
+        if (!targetMsg || !Array.isArray(targetMsg.swipes)) return false;
+        if (swipeId < 0 || swipeId >= targetMsg.swipes.length) return false;
+        // 遵循 chat-message-snapshot 冷 swipe 语义：不触碰未加载的 null/非字符串槽位，也不越界扩写
+        if (hasUnloadedHostSwipes_ACU(targetMsg) && typeof targetMsg.swipes[swipeId] !== 'string') return false;
+        return true;
+    };
+    const hasSwipeSlot = canTouchSwipeSlot(msg);
+    const prevSwipeSlotValue = hasSwipeSlot ? msg.swipes[swipeId] : undefined;
+
+    const restoreMessageFields = (targetMsg: any) => {
+        if (!targetMsg || typeof targetMsg !== 'object') return;
+        if (hadMes) targetMsg.mes = prevMes;
+        else delete targetMsg.mes;
+        if (hadMessage) targetMsg.message = prevMessage;
+        else delete targetMsg.message;
+        if (hadExtra) targetMsg.extra = isPlainRecord_ACU(prevExtraSnapshot) ? cloneExtraForWrite_ACU(prevExtraSnapshot) : prevExtraSnapshot;
+        else delete targetMsg.extra;
+        if (hasSwipeSlot && Array.isArray(targetMsg.swipes) && swipeId >= 0 && swipeId < targetMsg.swipes.length) {
+            targetMsg.swipes[swipeId] = prevSwipeSlotValue;
+        }
+    };
+
+    const reconcileBodyEditSwipeState = (targetChat: any[]) => {
+        if (typeof previousBody !== 'string') return null;
+        const rawContainer = targetChat?.[messageIndex]?.[NATIVE_SWIPE_TABLE_FIELD_ACU];
+        if (!rawContainer || typeof rawContainer !== 'object' || Array.isArray(rawContainer)) return null;
+        const keys = Object.keys(rawContainer);
+        const rollbacks: Array<() => void> = [];
+        for (const key of keys) {
+            const patch = planNativeSwipeStateReconcileForBodyEdit_ACU({
+                chat: targetChat,
+                index: messageIndex,
+                isolationKey: key,
+                previousBody,
+                trigger: 'explicit_edit',
+            });
+            if (patch) rollbacks.push(applyNativeSwipeStatePatches_ACU(targetChat, [patch]));
+        }
+        if (!rollbacks.length) return null;
+        return () => {
+            for (let i = rollbacks.length - 1; i >= 0; i -= 1) rollbacks[i]();
+        };
+    };
+
+    let success = false;
+    try {
+        success = await setChatMessages_ACU(
+            [{ message_id: msg.message_id ?? messageIndex, mes: newContent, message: newContent, extra: nextExtra }],
+            { refresh: 'affected' },
+        );
+    } catch (setError) {
+        restoreMessageFields(msg);
+        throw setError;
+    }
+
+    if (success) {
+        const liveChat = getChatArray_ACU();
+        const liveMsg = liveChat?.[messageIndex] ?? msg;
+        let needSave = false;
+        const liveHasSwipeSlot = canTouchSwipeSlot(liveMsg);
+        const prevLiveSwipeSlotValue = liveHasSwipeSlot ? liveMsg.swipes[swipeId] : undefined;
+        if (liveHasSwipeSlot && liveMsg.swipes[swipeId] !== newContent) {
+            liveMsg.swipes[swipeId] = newContent;
+            needSave = true;
+        }
+        const rollbackSwipe = reconcileBodyEditSwipeState(liveChat);
+        if (needSave || rollbackSwipe) {
+            try {
+                await saveChatToHost_ACU();
+            } catch (swipeSaveError) {
+                rollbackSwipe?.();
+                restoreMessageFields(liveMsg);
+                if (!hasSwipeSlot && liveHasSwipeSlot && Array.isArray(liveMsg.swipes) && swipeId >= 0 && swipeId < liveMsg.swipes.length) {
+                    liveMsg.swipes[swipeId] = prevLiveSwipeSlotValue;
+                }
+                if (liveMsg !== msg) restoreMessageFields(msg);
+                try {
+                    await setChatMessages_ACU(
+                        [{
+                            message_id: msg.message_id ?? messageIndex,
+                            mes: prevMes,
+                            message: hadMessage ? prevMessage : prevMes,
+                            extra: prevExtraSnapshot,
+                        }],
+                        { refresh: 'affected' },
+                    );
+                } catch {
+                    // best-effort host revert; in-memory rollback already completed
+                }
+                logWarn_ACU('[正文优化] 同步 Swipe/归档状态保存失败，已完整回滚消息与归档改动:', swipeSaveError);
+                throw swipeSaveError;
+            }
+        }
+        return true;
+    }
+
+    // 降级方案：直接更新聊天数组并同步 swipes 与归档，保存失败则完整回滚
+    msg.mes = newContent;
+    if (hadMessage) msg.message = newContent;
+    msg.extra = nextExtra;
+    if (hasSwipeSlot) {
+        msg.swipes[swipeId] = newContent;
+    }
+    const rollbackSwipe = reconcileBodyEditSwipeState(chat);
+    try {
+        await saveChatToHost_ACU();
+    } catch (saveError) {
+        rollbackSwipe?.();
+        restoreMessageFields(msg);
+        throw saveError;
+    }
+    if (typeof refreshMessageBlock_ACU === 'function') {
+        await refreshMessageBlock_ACU(messageIndex);
+    } else {
+        await emitMessageUpdated_ACU(messageIndex);
+    }
+    return true;
+}
+
+/**
+ * 替换聊天消息内容（正文优化/重写核心写回逻辑）
+ * 从 presentation/components/optimization-ui/optimization-ui-exec.ts 搬迁并扩展多版本原地切换支持
  */
 export async function replaceChatMessage_ACU(messageIndex: number, newContent: string, options: any = {}) {
     try {
         logDebug_ACU(`[正文优化] replaceChatMessage_ACU 开始执行, messageIndex=${messageIndex}, newContent长度=${newContent?.length || 0}`);
+
+        if (options?.expectedTarget) {
+            const check = verifyManualReplaceTargetSnapshot_ACU(options.expectedTarget);
+            if (!check.valid) {
+                logWarn_ACU(`[正文优化] 写回前身份校验失败 (${check.code}): ${check.error}`);
+                return false;
+            }
+        }
 
         const chat = getChatArray_ACU();
         if (!chat || !chat[messageIndex]) {
@@ -1117,81 +1522,52 @@ export async function replaceChatMessage_ACU(messageIndex: number, newContent: s
             throw new Error('消息不存在');
         }
 
-        const oldContent = chat[messageIndex].mes;
-        logDebug_ACU(`[正文优化] 原内容长度: ${oldContent?.length || 0}, 新内容长度: ${newContent?.length || 0}`);
+        const msg = chat[messageIndex];
+        const oldContent = getMessageBodyText_ACU(msg);
+        logDebug_ACU(`[正文优化] 原内容长度: ${oldContent.length}, 新内容长度: ${newContent?.length || 0}`);
 
-        // 保存原始内容到 extra 字段，用于"重新优化"功能
-        // 只有当 extra._acu_original_content 不存在时才保存（避免覆盖最初的原始内容）
-        const extra = chat[messageIndex].extra || {};
-        if (!extra._acu_original_content) {
-            extra._acu_original_content = options.originalContent ?? oldContent;
-            logDebug_ACU(`[正文优化] 保存原始内容到 extra._acu_original_content，长度: ${extra._acu_original_content?.length || 0}`);
+        const baseOriginal = typeof options.originalContent === 'string' && options.originalContent.length > 0
+            ? options.originalContent
+            : (resolveContentReplaceBase_ACU(messageIndex) ?? oldContent);
+
+        const now = Date.now();
+        const swipeKey = String(getMessageSwipeIndex_ACU(msg));
+        const extra = cloneExtraForWrite_ACU(msg.extra);
+
+        // 兼容旧字段：未手改时保留最初原稿，手改重置基准时同步更新
+        if (!extra._acu_original_content || baseOriginal !== extra._acu_original_content) {
+            extra._acu_original_content = baseOriginal;
+            logDebug_ACU(`[正文优化] 保存原始内容到 extra._acu_original_content，长度: ${baseOriginal.length}`);
         }
-        extra._acu_last_optimized_at = Date.now();
-        extra._acu_last_optimized_message_id = chat[messageIndex].message_id;
+        extra._acu_last_optimized_at = now;
+        extra._acu_last_optimized_message_id = msg.message_id;
+
+        const existingRevisions = isPlainRecord_ACU(extra[CONTENT_REPLACE_REVISIONS_FIELD_ACU])
+            ? { ...extra[CONTENT_REPLACE_REVISIONS_FIELD_ACU] }
+            : {};
+        const mode: ContentReplaceMode_ACU = options.mode === 'rewrite' ? 'rewrite' : 'replace';
+        const feedback = typeof options.feedback === 'string' ? options.feedback.trim() : '';
+        const summary = typeof options.summary === 'string' ? options.summary.trim() : '';
+
+        existingRevisions[swipeKey] = {
+            version: 1,
+            originalContent: baseOriginal,
+            optimizedContent: newContent,
+            activeVersion: 'optimized',
+            mode,
+            ...(feedback ? { feedback } : {}),
+            ...(summary ? { summary } : {}),
+            updatedAt: now,
+        } satisfies ContentReplaceRevisionSlot_ACU;
+        extra[CONTENT_REPLACE_REVISIONS_FIELD_ACU] = existingRevisions;
+
+        await applyMessageTextAndExtraToHost_ACU(messageIndex, newContent, extra, oldContent);
+
         setLastOptimizationBase_ACU({
             messageIndex,
-            messageId: chat[messageIndex].message_id,
-            baseContent: extra._acu_original_content || options.originalContent || oldContent || ''
+            messageId: msg.message_id,
+            baseContent: baseOriginal || oldContent || '',
         });
-
-        // 使用酒馆的 setChatMessages API 来更新消息内容，确保渲染及时生效
-        const success = await setChatMessages_ACU(
-            [{ message_id: chat[messageIndex].message_id, mes: newContent, extra: extra }],
-            { refresh: 'affected' }
-        );
-        const reconcileBodyEditSwipeState = () => {
-            const rawContainer = chat[messageIndex]?.[NATIVE_SWIPE_TABLE_FIELD_ACU];
-            if (!rawContainer || typeof rawContainer !== 'object' || Array.isArray(rawContainer)) return null;
-            const keys = Object.keys(rawContainer);
-            const rollbacks: Array<() => void> = [];
-            for (const key of keys) {
-                const patch = planNativeSwipeStateReconcileForBodyEdit_ACU({
-                    chat,
-                    index: messageIndex,
-                    isolationKey: key,
-                    previousBody: oldContent,
-                    trigger: 'explicit_edit',
-                });
-                if (patch) rollbacks.push(applyNativeSwipeStatePatches_ACU(chat, [patch]));
-            }
-            if (!rollbacks.length) return null;
-            return () => {
-                for (let i = rollbacks.length - 1; i >= 0; i -= 1) rollbacks[i]();
-            };
-        };
-        if (success) {
-            logDebug_ACU('[正文优化] 消息已通过 setChatMessages API 更新');
-            const rollbackSwipe = reconcileBodyEditSwipeState();
-            if (rollbackSwipe) {
-                try {
-                    await saveChatToHost_ACU();
-                } catch (swipeSaveError) {
-                    rollbackSwipe();
-                    logWarn_ACU('[正文优化] 同步 Swipe 归档状态保存失败，已回滚归档改动:', swipeSaveError);
-                }
-            }
-        } else {
-            // 降级方案：如果 setChatMessages 不可用，使用原有逻辑
-            logDebug_ACU('[正文优化] setChatMessages API 不可用，使用降级方案...');
-
-            chat[messageIndex].mes = newContent;
-            chat[messageIndex].extra = extra;
-            const rollbackSwipe = reconcileBodyEditSwipeState();
-
-            const verifyContent = chat[messageIndex].mes;
-            logDebug_ACU(`[正文优化] 修改后验证 - 内容长度: ${verifyContent?.length || 0}, 是否匹配: ${verifyContent === newContent}`);
-
-            try {
-                await saveChatToHost_ACU();
-            } catch (saveError) {
-                rollbackSwipe?.();
-                throw saveError;
-            }
-            logDebug_ACU('[正文优化] 聊天已保存');
-
-            await emitMessageUpdated_ACU(messageIndex);
-        }
 
         logDebug_ACU(`[正文优化] 消息 ${messageIndex} 已更新完成`);
         return true;
@@ -1207,11 +1583,23 @@ export async function replaceChatMessage_ACU(messageIndex: number, newContent: s
  * 从 presentation/components/optimization-ui/optimization-ui-exec.ts 搬迁
  */
 export function getOriginalContent_ACU(messageIndex: number) {
+    const chat = getChatArray_ACU();
+    const msg = chat?.[messageIndex];
+    if (msg) {
+        const slot = readRevisionSlotForMessage_ACU(msg);
+        if (slot) {
+            const currentText = getMessageBodyText_ACU(msg);
+            if (currentText === slot.optimizedContent || currentText === slot.originalContent) {
+                return slot.originalContent;
+            }
+            return currentText;
+        }
+    }
+
     const cachedBase = getLastOptimizationBase_ACU();
     if (cachedBase?.baseContent) {
-        const chat = getChatArray_ACU();
-        if (cachedBase.messageId != null) {
-            const matchedIndex = chat.findIndex(msg => msg && !msg.is_user && msg.message_id === cachedBase.messageId);
+        if (cachedBase.messageId != null && Array.isArray(chat)) {
+            const matchedIndex = chat.findIndex(item => item && !item.is_user && item.message_id === cachedBase.messageId);
             if (matchedIndex === messageIndex) {
                 return cachedBase.baseContent;
             }
@@ -1221,12 +1609,430 @@ export function getOriginalContent_ACU(messageIndex: number) {
         }
     }
 
-    const chat = getChatArray_ACU();
-    if (!chat || !chat[messageIndex]) {
+    if (!msg) {
         return null;
     }
-    const extra = chat[messageIndex].extra || {};
+    const extra = msg.extra || {};
     return extra._acu_original_content || null;
+}
+
+/**
+ * 查询目标楼层（默认最新 AI 楼层）的正文替换与原稿版本状态
+ */
+export function getContentReplaceMessageState_ACU(requestedIndex?: number): ContentReplaceMessageState_ACU {
+    const isRunning = isContentOptimizationRunning_ACU();
+    const messageIndex = resolveTargetContentReplaceMessageIndex_ACU(requestedIndex);
+    const chat = getChatArray_ACU();
+    const msg = messageIndex >= 0 ? chat?.[messageIndex] : null;
+
+    if (!msg) {
+        return {
+            hasTarget: false,
+            messageIndex: -1,
+            messageId: null,
+            swipeId: 0,
+            isRunning,
+            hasRevision: false,
+            isManuallyEdited: false,
+            activeVersion: null,
+            canSwitchOriginal: false,
+            canSwitchOptimized: false,
+            mode: null,
+            lastFeedback: '',
+            summary: '',
+            updatedAt: null,
+        };
+    }
+
+    const swipeId = getMessageSwipeIndex_ACU(msg);
+    const currentText = getMessageBodyText_ACU(msg);
+    const slot = readRevisionSlotForMessage_ACU(msg);
+
+    if (!slot || slot.originalContent === slot.optimizedContent) {
+        return {
+            hasTarget: Boolean(currentText.trim()),
+            messageIndex,
+            messageId: msg.message_id ?? null,
+            swipeId,
+            isRunning,
+            hasRevision: false,
+            isManuallyEdited: false,
+            activeVersion: null,
+            canSwitchOriginal: false,
+            canSwitchOptimized: false,
+            mode: null,
+            lastFeedback: '',
+            summary: '',
+            updatedAt: null,
+        };
+    }
+
+    const matchesOriginal = currentText === slot.originalContent;
+    const matchesOptimized = currentText === slot.optimizedContent;
+    const isManuallyEdited = !matchesOriginal && !matchesOptimized;
+    const activeVersion: 'original' | 'optimized' | null = isManuallyEdited
+        ? null
+        : (matchesOriginal ? 'original' : 'optimized');
+
+    return {
+        hasTarget: Boolean(currentText.trim()),
+        messageIndex,
+        messageId: msg.message_id ?? null,
+        swipeId,
+        isRunning,
+        hasRevision: !isManuallyEdited,
+        isManuallyEdited,
+        activeVersion,
+        canSwitchOriginal: !isRunning && !isManuallyEdited && activeVersion === 'optimized',
+        canSwitchOptimized: !isRunning && !isManuallyEdited && activeVersion === 'original',
+        mode: slot.mode,
+        lastFeedback: slot.feedback || '',
+        summary: slot.summary || '',
+        updatedAt: slot.updatedAt || null,
+    };
+}
+
+/**
+ * 在消息内部无损切换「原稿」与「替换/重写版」（不新增原生 Swipe，透传 previousBody 同步原生 Swipe 表格归档）
+ */
+export async function switchContentReplaceVersion_ACU(
+    target: 'toggle' | 'original' | 'optimized' = 'toggle',
+    requestedIndex?: number,
+): Promise<{
+    success: boolean;
+    messageIndex: number;
+    activeVersion: 'original' | 'optimized' | null;
+    error?: string;
+}> {
+    if (isContentOptimizationRunning_ACU()) {
+        return { success: false, messageIndex: -1, activeVersion: null, error: '正在执行正文替换，请等待完成后再切换版本。' };
+    }
+
+    const messageIndex = resolveTargetContentReplaceMessageIndex_ACU(requestedIndex);
+    const chat = getChatArray_ACU();
+    const msg = messageIndex >= 0 ? chat?.[messageIndex] : null;
+    if (!msg) {
+        return { success: false, messageIndex: -1, activeVersion: null, error: '未找到可切换版本的 AI 回复。' };
+    }
+
+    const slot = readRevisionSlotForMessage_ACU(msg);
+    if (!slot || slot.originalContent === slot.optimizedContent) {
+        return { success: false, messageIndex, activeVersion: null, error: '当前回复尚未生成可切换的替换版本。' };
+    }
+
+    const currentText = getMessageBodyText_ACU(msg);
+    if (currentText !== slot.originalContent && currentText !== slot.optimizedContent) {
+        return {
+            success: false,
+            messageIndex,
+            activeVersion: null,
+            error: '当前回复已被手动编辑，为防止覆盖手改内容已停止自动切换版本。',
+        };
+    }
+
+    const currentVersion: 'original' | 'optimized' = currentText === slot.originalContent ? 'original' : 'optimized';
+    const nextVersion: 'original' | 'optimized' = target === 'toggle'
+        ? (currentVersion === 'original' ? 'optimized' : 'original')
+        : (target === 'original' ? 'original' : 'optimized');
+
+    const nextContent = nextVersion === 'original' ? slot.originalContent : slot.optimizedContent;
+    if (currentVersion === nextVersion && currentText === nextContent) {
+        return { success: true, messageIndex, activeVersion: nextVersion };
+    }
+
+    const swipeKey = String(getMessageSwipeIndex_ACU(msg));
+    const extra = cloneExtraForWrite_ACU(msg.extra);
+    const existingRevisions = isPlainRecord_ACU(extra[CONTENT_REPLACE_REVISIONS_FIELD_ACU])
+        ? { ...extra[CONTENT_REPLACE_REVISIONS_FIELD_ACU] }
+        : {};
+    existingRevisions[swipeKey] = {
+        ...slot,
+        activeVersion: nextVersion,
+    };
+    extra[CONTENT_REPLACE_REVISIONS_FIELD_ACU] = existingRevisions;
+
+    try {
+        // 必须透传 previousBody（currentText），触发 planNativeSwipeStateReconcileForBodyEdit_ACU 同步原生 Swipe 表格归档
+        const ok = await applyMessageTextAndExtraToHost_ACU(messageIndex, nextContent, extra, currentText);
+        if (!ok) {
+            return { success: false, messageIndex, activeVersion: currentVersion, error: '写回聊天消息失败。' };
+        }
+        return { success: true, messageIndex, activeVersion: nextVersion };
+    } catch (error: any) {
+        logError_ACU('[正文优化] 切换原稿/替换版本保存失败:', error);
+        return {
+            success: false,
+            messageIndex,
+            activeVersion: currentVersion,
+            error: error?.message || '写回聊天消息失败。',
+        };
+    }
+}
+
+/**
+ * 手动对指定（默认最新）AI 回复执行正文替换或全文重写（不依赖 autoOptimize / enabled 自动门控）
+ */
+export async function runManualContentReplace_ACU(
+    options: RunManualContentReplaceOptions_ACU = {},
+): Promise<RunManualContentReplaceResult_ACU> {
+    const config = settings_ACU.contentOptimizationSettings || {};
+    const mode: ContentReplaceMode_ACU = options.mode === 'rewrite' || (options.mode !== 'replace' && config.rewriteMode === 'rewrite')
+        ? 'rewrite'
+        : 'replace';
+
+    if (isContentOptimizationRunning_ACU()) {
+        return {
+            success: false,
+            applied: false,
+            code: 'already_running',
+            messageIndex: -1,
+            mode,
+            activeVersion: null,
+            error: '当前已有正文替换任务正在运行，请稍候或先取消当前任务。',
+        };
+    }
+
+    const messageIndex = resolveTargetContentReplaceMessageIndex_ACU(options.messageIndex);
+    const chat = getChatArray_ACU();
+    const msg = messageIndex >= 0 ? chat?.[messageIndex] : null;
+    if (!msg) {
+        return {
+            success: false,
+            applied: false,
+            code: 'target_missing',
+            messageIndex: -1,
+            mode,
+            activeVersion: null,
+            error: '未找到可处理的 AI 回复。',
+        };
+    }
+
+    // 入口捕获三重异步校验身份快照（聊天身份、目标消息对象/ID、swipe_id、初始正文与指纹）
+    const targetSnapshot = captureManualReplaceTargetSnapshot_ACU(chat, messageIndex, msg);
+
+    const resolvedBase = resolveContentReplaceBase_ACU(messageIndex) ?? targetSnapshot.initialBody;
+    const baseContent = resolvedBase.trim() ? resolvedBase : '';
+    if (!baseContent.trim() || baseContent.trim() === '...') {
+        return {
+            success: false,
+            applied: false,
+            code: 'empty_body',
+            messageIndex,
+            mode,
+            activeVersion: null,
+            error: '目标回复正文为空，无法执行替换或重写。',
+        };
+    }
+
+    let userMessage = '';
+    for (let i = messageIndex - 1; i >= 0; i--) {
+        if (chat[i] && chat[i].is_user) {
+            userMessage = String(chat[i].mes ?? '');
+            break;
+        }
+    }
+
+    const feedback = typeof options.feedback === 'string' ? options.feedback.trim() : '';
+    const apiPreset = typeof options.apiPreset === 'string' ? options.apiPreset : undefined;
+    const totalLoops = mode === 'rewrite' ? 1 : Math.max(1, Number(config.loopCount || 1));
+
+    const readSafeActiveVersion = (): 'original' | 'optimized' | null => {
+        const check = verifyManualReplaceTargetSnapshot_ACU(targetSnapshot);
+        return check.valid ? getContentReplaceMessageState_ACU(messageIndex).activeVersion : null;
+    };
+
+    const makeStaleResult = (code: string, error: string): RunManualContentReplaceResult_ACU => ({
+        success: false,
+        applied: false,
+        stale: true,
+        code,
+        messageIndex,
+        mode,
+        activeVersion: null,
+        error,
+    });
+
+    // 并发锁覆盖 runManualContentReplace_ACU 完整生命周期（含 LLM 等待、onConfirm 弹窗确认与最终写回）
+    _beginContentOptimizationRun_ACU?.();
+    _set_contentOptimizationAbortRequested_ACU(false);
+    options.onProgress?.('start', mode === 'rewrite' ? '正在重写正文...' : '正在优化正文...');
+    try {
+        let workingContent = baseContent;
+        let finalOptimizedContent = baseContent;
+        let totalOptimizations: any[] = [];
+        let lastSummary = '';
+
+        for (let loop = 1; loop <= totalLoops; loop++) {
+            const result = await performContentOptimization_ACU(workingContent, {
+                currentLoop: loop,
+                userMessage,
+                feedback,
+                mode,
+                apiPreset,
+            });
+
+            if (contentOptimizationAbortRequested_ACU || (result as any)?.cancelled) {
+                return {
+                    success: false,
+                    applied: false,
+                    cancelled: true,
+                    code: 'cancelled',
+                    messageIndex,
+                    mode,
+                    activeVersion: readSafeActiveVersion(),
+                    error: (result as any)?.error || '用户已终止正文替换。',
+                };
+            }
+
+            // 校验点 1：LLM 返回后校验聊天身份、目标消息、swipe_id 与正文未被修改
+            const afterLlmCheck = verifyManualReplaceTargetSnapshot_ACU(targetSnapshot);
+            if (!afterLlmCheck.valid) {
+                logWarn_ACU(`[正文优化] LLM 返回后身份校验失败 (${afterLlmCheck.code}): ${afterLlmCheck.error}`);
+                return makeStaleResult(afterLlmCheck.code || 'target_stale', afterLlmCheck.error || '目标状态已变化，已中止写回。');
+            }
+
+            if (!result.success) {
+                if (loop === 1) {
+                    return {
+                        success: false,
+                        applied: false,
+                        messageIndex,
+                        mode,
+                        activeVersion: readSafeActiveVersion(),
+                        error: result.error || '正文替换失败。',
+                    };
+                }
+                break;
+            }
+
+            if (!Array.isArray(result.optimizations) || result.optimizations.length === 0) {
+                break;
+            }
+
+            totalOptimizations = totalOptimizations.concat(result.optimizations);
+            finalOptimizedContent = String(result.optimizedContent ?? workingContent);
+            workingContent = finalOptimizedContent;
+            if (result.summary) lastSummary = result.summary;
+        }
+
+        if (totalOptimizations.length === 0 || finalOptimizedContent === baseContent) {
+            return {
+                success: true,
+                applied: false,
+                messageIndex,
+                mode,
+                activeVersion: readSafeActiveVersion(),
+                originalContent: baseContent,
+                optimizedContent: baseContent,
+                summary: lastSummary || '原文无需修改',
+                changeCount: 0,
+            };
+        }
+
+        const summary = lastSummary || (mode === 'rewrite' ? '已完成全文重写' : `共 ${totalOptimizations.length} 处替换改进`);
+        if (typeof options.onConfirm === 'function') {
+            const accepted = await options.onConfirm({
+                messageIndex,
+                mode,
+                originalContent: baseContent,
+                optimizedContent: finalOptimizedContent,
+                optimizations: totalOptimizations,
+                summary,
+            });
+            if (contentOptimizationAbortRequested_ACU) {
+                return {
+                    success: false,
+                    applied: false,
+                    cancelled: true,
+                    code: 'cancelled',
+                    messageIndex,
+                    mode,
+                    activeVersion: readSafeActiveVersion(),
+                    error: '用户已终止正文替换。',
+                };
+            }
+            if (!accepted) {
+                return {
+                    success: true,
+                    applied: false,
+                    messageIndex,
+                    mode,
+                    activeVersion: readSafeActiveVersion(),
+                    originalContent: baseContent,
+                    optimizedContent: finalOptimizedContent,
+                    summary,
+                    changeCount: totalOptimizations.length,
+                };
+            }
+            // 校验点 2：onConfirm 弹窗返回后校验聊天身份、目标消息、swipe_id 与正文未被修改
+            const afterConfirmCheck = verifyManualReplaceTargetSnapshot_ACU(targetSnapshot);
+            if (!afterConfirmCheck.valid) {
+                logWarn_ACU(`[正文优化] onConfirm 返回后身份校验失败 (${afterConfirmCheck.code}): ${afterConfirmCheck.error}`);
+                return makeStaleResult(afterConfirmCheck.code || 'target_stale', afterConfirmCheck.error || '目标状态已变化，已中止写回。');
+            }
+        }
+
+        // 校验点 3：最终写回前再次校验身份，同时透传 expectedTarget 供 replaceChatMessage_ACU 写前复核
+        const beforeWriteCheck = verifyManualReplaceTargetSnapshot_ACU(targetSnapshot);
+        if (!beforeWriteCheck.valid) {
+            logWarn_ACU(`[正文优化] 写回前身份校验失败 (${beforeWriteCheck.code}): ${beforeWriteCheck.error}`);
+            return makeStaleResult(beforeWriteCheck.code || 'target_stale', beforeWriteCheck.error || '目标状态已变化，已中止写回。');
+        }
+
+        const saved = await replaceChatMessage_ACU(messageIndex, finalOptimizedContent, {
+            originalContent: baseContent,
+            mode,
+            feedback,
+            summary,
+            expectedTarget: targetSnapshot,
+        });
+        if (!saved) {
+            const postFailCheck = verifyManualReplaceTargetSnapshot_ACU(targetSnapshot);
+            if (!postFailCheck.valid) {
+                return makeStaleResult(postFailCheck.code || 'target_stale', postFailCheck.error || '目标状态已变化，已中止写回。');
+            }
+            return {
+                success: false,
+                applied: false,
+                code: 'write_failed',
+                messageIndex,
+                mode,
+                activeVersion: readSafeActiveVersion(),
+                error: '写回聊天消息失败。',
+            };
+        }
+
+        return {
+            success: true,
+            applied: true,
+            messageIndex,
+            mode,
+            activeVersion: 'optimized',
+            originalContent: baseContent,
+            optimizedContent: finalOptimizedContent,
+            optimizations: totalOptimizations,
+            summary,
+            changeCount: totalOptimizations.length,
+        };
+    } catch (error: any) {
+        const aborted = contentOptimizationAbortRequested_ACU || error?.name === 'AbortError' || error?.message === '用户终止正文优化';
+        return {
+            success: false,
+            applied: false,
+            ...(aborted ? { cancelled: true, code: 'cancelled' } : {}),
+            messageIndex,
+            mode,
+            activeVersion: readSafeActiveVersion(),
+            error: aborted ? '用户已终止正文替换。' : (error?.message || '正文替换执行异常。'),
+        };
+    } finally {
+        try {
+            options.onProgress?.('end');
+        } finally {
+            _set_contentOptimizationAbortRequested_ACU(false);
+            _endContentOptimizationRun_ACU?.();
+        }
+    }
 }
 
 /**

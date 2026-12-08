@@ -16,7 +16,7 @@ import { buildChatPlotScopeStateFromSettings_ACU, clearCurrentChatPlotScopeState
 import { SCRIPT_ID_PREFIX_ACU } from '../../../shared/constants';
 import { escapeHtml_ACU } from '../../../shared/html-helpers';
 import { cleanChatName_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, normalizeExcludeRules_ACU, normalizeExtractRules_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU } from '../../../shared/utils';
-import { cancelContentOptimization_ACU, contentOptimizationAbortRequested_ACU, ensureOptimizationNotCancelled_ACU, getLastOptimizationBase_ACU, optimizationProgressToast_ACU, performContentOptimization_ACU, setLastOptimizationBase_ACU, _set_optimizationProgressToast_ACU, _set_contentOptimizationAbortRequested_ACU } from '../../../service/optimization/content-optimization';
+import { cancelContentOptimization_ACU, contentOptimizationAbortRequested_ACU, ensureOptimizationNotCancelled_ACU, getLastOptimizationBase_ACU, optimizationProgressToast_ACU, performContentOptimization_ACU, setLastOptimizationBase_ACU, _set_optimizationProgressToast_ACU, _set_contentOptimizationAbortRequested_ACU, type ContentReplaceMode_ACU } from '../../../service/optimization/content-optimization';
 import { applyContextTagFilters_ACU } from '../../../service/runtime/helpers-remaining';
 import { getActivePlotEditorSettings_ACU, getPlotPromptContentByIdFromSettings_ACU, setPlotPromptContentByIdForSettings_ACU } from '../../../service/plot/plot-logic';
 
@@ -34,13 +34,8 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
    */
   export async function reoptimizeMessage_ACU(messageIndex: number) {
     const config = settings_ACU.contentOptimizationSettings || {};
+    const mode: ContentReplaceMode_ACU = config.rewriteMode === 'rewrite' ? 'rewrite' : 'replace';
     _set_contentOptimizationAbortRequested_ACU(false);
-    
-    // 检查是否启用
-    if (!config.enabled) {
-      showToastr_ACU('warning', '正文优化功能未启用');
-      return false;
-    }
     
     const chat = getChatArray_ACU();
     if (!chat || !chat[messageIndex]) {
@@ -67,16 +62,17 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
     logDebug_ACU(`[重新优化] 开始重新优化消息 ${messageIndex}，内容长度: ${originalContent.length}`);
     
     if (config.seamlessMode) {
-      showOptimizationOverlay_ACU('正在重新优化正文...');
+      showOptimizationOverlay_ACU(mode === 'rewrite' ? '正在重新重写正文...' : '正在重新优化正文...');
     } else {
-      showOptimizationProgressToast_ACU('正在进行正文优化（重新优化）...');
+      showOptimizationProgressToast_ACU(mode === 'rewrite' ? '正在进行正文重写（重新执行）...' : '正在进行正文优化（重新优化）...');
     }
     
     try {
       ensureOptimizationNotCancelled_ACU();
       const result = await performContentOptimization_ACU(originalContent, {
         currentLoop: 1,
-        userMessage: ''
+        userMessage: '',
+        mode,
       });
       
       hideOptimizationOverlay_ACU();
@@ -102,7 +98,7 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
     } catch (error) {
       hideOptimizationOverlay_ACU();
       hideOptimizationProgressToast_ACU();
-      if (contentOptimizationAbortRequested_ACU || error?.message === '用户终止正文优化') {
+      if (contentOptimizationAbortRequested_ACU || error?.name === 'AbortError' || error?.message === '用户终止正文优化') {
         logDebug_ACU('[重新优化] 用户已取消正文优化');
         return false;
       }
@@ -233,7 +229,11 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
     jQuery_API_ACU('#acu-opt-apply').on('click', async function() {
       jQuery_API_ACU(this).prop('disabled', true).text('应用中...');
       
-      const success = await replaceChatMessage_ACU(messageIndex, result.optimizedContent, { originalContent: getOriginalContent_ACU(messageIndex) || originalContent });
+      const success = await replaceChatMessage_ACU(messageIndex, result.optimizedContent, {
+        originalContent: getOriginalContent_ACU(messageIndex) || originalContent,
+        mode: result.mode === 'rewrite' ? 'rewrite' : 'replace',
+        summary: result.summary,
+      });
       
       if (success) {
         jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
@@ -252,10 +252,11 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
    */
   export async function executeContentOptimization_ACU(messageIndex: number) {
     const config = settings_ACU.contentOptimizationSettings || {};
+    const mode: ContentReplaceMode_ACU = config.rewriteMode === 'rewrite' ? 'rewrite' : 'replace';
     _set_contentOptimizationAbortRequested_ACU(false);
     
-    // 检查是否启用
-    if (!config.enabled) {
+    // 检查是否启用且允许自动执行
+    if (!config.enabled || config.autoOptimize === false) {
       return false;
     }
     
@@ -305,8 +306,8 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
       return false;
     }
     
-    const loopCount = config.loopCount || 1;
-    logDebug_ACU(`[正文优化] 开始优化消息 ${messageIndex}，原始长度 ${content.length}，处理后长度 ${processedContent.length}，循环次数: ${loopCount}`);
+    const loopCount = mode === 'rewrite' ? 1 : (config.loopCount || 1);
+    logDebug_ACU(`[正文优化] 开始优化消息 ${messageIndex}，原始长度 ${content.length}，处理后长度 ${processedContent.length}，模式: ${mode}，循环次数: ${loopCount}`);
     
     if (config.seamlessMode) {
       showOptimizationOverlay_ACU(loopCount > 1 ? `正在优化正文 (1/${loopCount})...` : '正在优化正文...');
@@ -333,7 +334,8 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
           
           const result = await performContentOptimization_ACU(currentContent, {
             currentLoop: loop,
-            userMessage: userMessage
+            userMessage: userMessage,
+            mode,
           });
           ensureOptimizationNotCancelled_ACU();
           
@@ -383,7 +385,11 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
           return true;
         }
         
-        const replaced = await replaceChatMessage_ACU(messageIndex, finalOptimizedContent);
+        const replaced = await replaceChatMessage_ACU(messageIndex, finalOptimizedContent, {
+          originalContent: content,
+          mode,
+          summary: mode === 'rewrite' ? '已完成全文重写' : `共 ${loopCount} 轮优化，累计 ${totalOptimizations.length} 处改进`,
+        });
         
         if (config.seamlessMode) {
           hideOptimizationOverlay_ACU();
@@ -409,11 +415,11 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
         return true;
       } else {
         hideOptimizationProgressToast_ACU();
-        return await executeContentOptimizationWithConfirm_ACU(messageIndex, content, userMessage, loopCount);
+        return await executeContentOptimizationWithConfirm_ACU(messageIndex, content, userMessage, loopCount, 1, null, [], mode);
       }
       
     } catch (error: any) {
-      if (contentOptimizationAbortRequested_ACU || error?.message === '用户终止正文优化') {
+      if (contentOptimizationAbortRequested_ACU || error?.name === 'AbortError' || error?.message === '用户终止正文优化') {
         logDebug_ACU('[正文优化] 用户已取消正文优化');
         return false;
       }
@@ -443,19 +449,36 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
    * @param {Array} totalOptimizations - 累计优化项（内部使用）
    * @returns {Promise<boolean>} 是否成功
    */
-  async function executeContentOptimizationWithConfirm_ACU(messageIndex: number, content: string, userMessage: string, totalLoops: number, currentLoop = 1, currentContent: string | null = null, totalOptimizations: any[] = []) {
+  async function executeContentOptimizationWithConfirm_ACU(
+    messageIndex: number,
+    content: string,
+    userMessage: string,
+    totalLoops: number,
+    currentLoop = 1,
+    currentContent: string | null = null,
+    totalOptimizations: any[] = [],
+    modeArg?: ContentReplaceMode_ACU,
+  ) {
+    const config = settings_ACU.contentOptimizationSettings || {};
+    const mode: ContentReplaceMode_ACU = modeArg === 'rewrite' || (modeArg !== 'replace' && config.rewriteMode === 'rewrite')
+      ? 'rewrite'
+      : 'replace';
     // 使用传入的当前内容，或者原始内容
     let workingContent = currentContent !== null ? currentContent : content;
     
-    logDebug_ACU(`[正文优化-手动确认] 执行第 ${currentLoop}/${totalLoops} 轮优化`);
+    logDebug_ACU(`[正文优化-手动确认] 执行第 ${currentLoop}/${totalLoops} 轮优化，模式: ${mode}`);
     
     // 执行优化
     const result = await performContentOptimization_ACU(workingContent, {
       currentLoop: currentLoop,
-      userMessage: userMessage
+      userMessage: userMessage,
+      mode,
     });
     
     if (!result.success) {
+      if ((result as any).cancelled) {
+        return false;
+      }
       logDebug_ACU(`[正文优化-手动确认] 第 ${currentLoop} 轮优化失败:`, result.error);
       // 如果是第一轮就失败，显示错误
       if (currentLoop === 1) {
@@ -472,7 +495,7 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
       // 如果没有优化项，检查是否还有下一轮
       if (currentLoop < totalLoops) {
         // 继续下一轮（使用当前内容）
-        return await executeContentOptimizationWithConfirm_ACU(messageIndex, content, userMessage, totalLoops, currentLoop + 1, workingContent, totalOptimizations);
+        return await executeContentOptimizationWithConfirm_ACU(messageIndex, content, userMessage, totalLoops, currentLoop + 1, workingContent, totalOptimizations, mode);
       } else {
         // 所有优化轮次完成。
         if (totalOptimizations.length > 0) {
@@ -491,7 +514,9 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
     return new Promise((resolve) => {
       showOptimizationDiffDialogForLoop_ACU(messageIndex, {
         optimizations: result.optimizations,
-        summary: `第 ${currentLoop}/${totalLoops} 轮优化，本轮 ${result.optimizations.length} 处改进`,
+        summary: mode === 'rewrite'
+          ? '已完成全文重写预览'
+          : `第 ${currentLoop}/${totalLoops} 轮优化，本轮 ${result.optimizations.length} 处改进`,
         optimizedContent: result.optimizedContent,
         currentLoop: currentLoop,
         totalLoops: totalLoops,
@@ -508,18 +533,25 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
               totalLoops,
               currentLoop + 1,
               result.optimizedContent,
-              newTotalOptimizations
+              newTotalOptimizations,
+              mode
             );
             resolve(nextResult);
           } else {
-            // 所有轮次完成，应用最终结果。
-            const replaced = await replaceChatMessage_ACU(messageIndex, result.optimizedContent);
+            // 所有轮次完成，应用最终结果（透传 originalContent、mode 与 summary）。
+            const replaced = await replaceChatMessage_ACU(messageIndex, result.optimizedContent, {
+              originalContent: content,
+              mode,
+              summary: mode === 'rewrite'
+                ? '已完成全文重写'
+                : `共 ${totalLoops} 轮优化，累计 ${newTotalOptimizations.length} 处改进`,
+            });
             if (!replaced) {
               showToastr_ACU('error', '正文优化已生成，但写回聊天消息失败，请检查聊天状态后重试。');
               resolve(false);
               return;
             }
-            showToastr_ACU('success', `正文优化完成，共 ${totalLoops} 轮优化，累计 ${newTotalOptimizations.length} 处改进`);
+            showToastr_ACU('success', mode === 'rewrite' ? '已完成全文重写' : `正文优化完成，共 ${totalLoops} 轮优化，累计 ${newTotalOptimizations.length} 处改进`);
             resolve(true);
           }
         } else if (action === 'skip') {
@@ -532,7 +564,8 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
               totalLoops,
               currentLoop + 1,
               workingContent,  // 使用未优化的内容
-              totalOptimizations  // 不累积本轮优化项
+              totalOptimizations,  // 不累积本轮优化项
+              mode
             );
             resolve(nextResult);
           } else {

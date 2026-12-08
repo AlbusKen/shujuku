@@ -63,6 +63,7 @@ vi.mock('../../../src/data/gateways/chat-gateway', () => ({
   deleteLastMessage_ACU: vi.fn(),
   setChatMessages_ACU: mockSetChatMessages,
   emitMessageUpdated_ACU: mockEmitMessageUpdated,
+  refreshMessageBlock_ACU: vi.fn(async () => undefined),
 }));
 
 vi.mock('../../../src/shared/utils', () => ({

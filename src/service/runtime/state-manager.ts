@@ -399,6 +399,8 @@ export let settings_ACU: any = {
     },
     contentOptimizationSettings: {
       enabled: false,
+      autoOptimize: true,
+      rewriteMode: 'replace' as 'replace' | 'rewrite',
       apiPreset: '',
       seamlessMode: true,
       autoApply: true,
@@ -408,6 +410,7 @@ export let settings_ACU: any = {
       loopCount: 1,
       retryCount: 3,
       promptGroup: [],
+      rewritePromptGroup: [],
     },
     characterSettings: {},
 };

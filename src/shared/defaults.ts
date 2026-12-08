@@ -453,7 +453,7 @@ export const defaultWorldbookConfig_ACU = {
   vectorMemory: defaultVectorMemoryConfig_ACU,
 };
 
-import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU } from './defaults-json.js';
+import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU, DEFAULT_CONTENT_REWRITE_PROMPT_GROUP_ACU } from './defaults-json.js';
 import { USER_PREFILL_CONTENT_ACU } from './user-prefill.js';
 import { withCreativeIdentity_ACU } from './creative-identity.js';
 import { withContentSafetyIdentity_ACU } from './content-safety.js';
@@ -463,11 +463,27 @@ export function buildDefaultContentOptimizationPromptGroup_ACU({ mainContent = '
     const src = DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU;
     const base = Array.isArray(src) ? JSON.parse(JSON.stringify(src)) : [];
 
-    // 如果提供了主内容，替换 $CONTENT 占位符
+    // 如果提供了主内容，替换 $CONTENT 占位符（函数形式避免正文含 $& / $$ 吞字）
     if (mainContent) {
         base.forEach((item: any) => {
             if (item.content && typeof item.content === 'string') {
-                item.content = item.content.replace(/\$CONTENT/g, mainContent);
+                item.content = item.content.replace(/\$CONTENT/g, () => mainContent);
+            }
+        });
+    }
+
+    return base;
+}
+
+/** 构建默认全文重写提示词组（纯数据构造，无运行时依赖） */
+export function buildDefaultContentRewritePromptGroup_ACU({ mainContent = '' } = {}) {
+    const src = DEFAULT_CONTENT_REWRITE_PROMPT_GROUP_ACU;
+    const base = Array.isArray(src) ? JSON.parse(JSON.stringify(src)) : [];
+
+    if (mainContent) {
+        base.forEach((item: any) => {
+            if (item.content && typeof item.content === 'string') {
+                item.content = item.content.replace(/\$CONTENT/g, () => mainContent);
             }
         });
     }

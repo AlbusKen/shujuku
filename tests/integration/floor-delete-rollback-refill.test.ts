@@ -654,13 +654,21 @@ describe('删楼回滚表格与世界书并在重生成时重新填表（端到�
     expect(chat[2].TavernDB_ACU_NativeSwipeState).toBeUndefined();
     expect(persistedChat[2].TavernDB_ACU_NativeSwipeState).toBeUndefined();
 
-    // 4) 正文优化降级替换（mes 变化而 swipes 未同步导致 body_mismatch）→ 自动作废归档
+    // 4) 正文优化降级替换（同步更新 mes 与当前 swipes 槽位）→ 同步更新归档指纹，保留原生 Swipe 归档
     chat[2].swipes = ['A'];
     chat[2].swipe_id = 0;
     chat[2].mes = 'A';
     expect((await persist(2, makeFilledData('A2'), { swipeBody: 'A' })).saved).toBe(true);
-    expect(chat[2].TavernDB_ACU_NativeSwipeState?.['']).toBeDefined();
+    const oldFingerprint = chat[2].TavernDB_ACU_NativeSwipeState?.['']?.bodyFingerprint;
+    expect(oldFingerprint).toBeDefined();
     expect(await replaceChatMessage_ACU(2, '优化后的 A2')).toBe(true);
+    expect(chat[2].swipes[0]).toBe('优化后的 A2');
+    expect(chat[2].TavernDB_ACU_NativeSwipeState?.['']?.bodyFingerprint).toBeDefined();
+    expect(chat[2].TavernDB_ACU_NativeSwipeState?.['']?.bodyFingerprint).not.toBe(oldFingerprint);
+
+    // 5) 外部异常改动导致 mes 与 swipes[0] 不一致（body_mismatch）→ 自动作废归档
+    chat[2].mes = '外部手改未同步 swipes';
+    expect(await syncNativeSwipeTableAfterBodyEdit_ACU(scope, 2, { trigger: 'explicit_edit' })).toBe('invalidated');
     expect(chat[2].TavernDB_ACU_NativeSwipeState).toBeUndefined();
   });
 

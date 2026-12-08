@@ -285,9 +285,9 @@ export function evaluateNewMessageAction_ACU(
         return { action: 'update_only', reason: 'Message author differs from the active character; checking table updates without content optimization', lastMessageIndex };
     }
 
-    // 决定执行模式
+    // 决定执行模式（仅在模块启用且开启自动执行时自动触发；关闭 autoOptimize 时仍支持手动/API 触发）
     const config = contentOptimizationSettings || {};
-    if (config.enabled) {
+    if (config.enabled && config.autoOptimize !== false) {
         if (config.parallelMode) {
             return { action: 'optimize_parallel', reason: 'Parallel mode enabled', lastMessageIndex };
         } else if (!config.autoApply && !config.seamlessMode) {

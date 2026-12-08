@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
   settings: {} as Record<string, unknown>,
-  saveSettings: vi.fn(),
+  saveSettings: vi.fn((): any => ({ saved: true, storageType: 'tavern' })),
   setAutoUpdate: vi.fn(),
   notify: vi.fn(),
   sim: {
@@ -22,6 +22,12 @@ const h = vi.hoisted(() => ({
     continueTask: vi.fn(),
     stopGeneration: vi.fn(),
   },
+  showProgress: vi.fn(),
+  hideProgress: vi.fn(),
+  showDiff: vi.fn(),
+  confirmDiff: vi.fn(async () => true),
+  showToast: vi.fn(),
+  runManual: vi.fn(),
 }));
 
 vi.mock('../../../../src/service/simulation/simulation-runtime', () => ({ getWorldSimulationRuntime_ACU: () => h.sim }));
@@ -30,6 +36,26 @@ vi.mock('../../../../src/service/runtime/state-manager', () => ({ settings_ACU: 
 vi.mock('../../../../src/service/settings/settings-service', () => ({ saveSettings_ACU: () => h.saveSettings() }));
 vi.mock('../../../../src/service/settings/settings-write-service', () => ({ setAutoUpdateEnabled_ACU: (value: boolean) => h.setAutoUpdate(value) }));
 vi.mock('../../../../src/shared/notice-hub', () => ({ notifyNoticeSettingsChanged_ACU: () => h.notify() }));
+vi.mock('../../../../src/presentation/components/optimization-ui/optimization-ui-overlay', () => ({
+  showOptimizationOverlay_ACU: (...args: any[]) => h.showProgress(...args),
+  hideOptimizationOverlay_ACU: (...args: any[]) => h.hideProgress(...args),
+  showOptimizationProgressToast_ACU: (...args: any[]) => h.showProgress(...args),
+  hideOptimizationProgressToast_ACU: (...args: any[]) => h.hideProgress(...args),
+}));
+vi.mock('../../../../src/presentation/components/optimization-ui/optimization-ui-diff', () => ({
+  confirmContentReplaceDiffDialog_ACU: (...args: any[]) => h.confirmDiff(...args),
+  showOptimizationDiff_ACU: (...args: any[]) => h.showDiff(...args),
+}));
+vi.mock('../../../../src/presentation/theme/toast', () => ({
+  showToastr_ACU: (...args: any[]) => h.showToast(...args),
+}));
+vi.mock('../../../../src/service/chat/chat-service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../src/service/chat/chat-service')>();
+  return {
+    ...actual,
+    runManualContentReplace_ACU: (...args: any[]) => h.runManual(...args),
+  };
+});
 
 import { createFeatureRuntimeApi_ACU } from '../../../../src/presentation/bootstrap/api-groups/feature-runtime-api';
 
@@ -82,5 +108,96 @@ describe('AutoCardUpdaterAPI 格林推演 / 智能续写 / 功能开关', () => 
     expect(h.setAutoUpdate).toHaveBeenCalledWith(false);
     expect(() => features.set('unknownToggle', true)).toThrow('不支持的功能开关');
     expect(() => features.set('desktopPetEnabled', 'yes')).toThrow('true 或 false');
+  });
+
+  it('contentReplace 公开接口支持读写 autoOptimize / rewriteMode 设置与查询消息状态', () => {
+    const cr = createFeatureRuntimeApi_ACU().contentReplace;
+    expect(cr.getSettings()).toMatchObject({
+      enabled: false,
+      autoOptimize: true,
+      rewriteMode: 'replace',
+    });
+
+    const updated = cr.updateSettings({
+      enabled: true,
+      autoOptimize: false,
+      rewriteMode: 'rewrite',
+      extractTags: 'content',
+    });
+    expect(updated).toMatchObject({
+      enabled: true,
+      autoOptimize: false,
+      rewriteMode: 'rewrite',
+      extractTags: 'content',
+      extractRules: [{ start: '<content', end: '</content>' }],
+    });
+    expect(h.saveSettings).toHaveBeenCalledOnce();
+    expect(() => cr.updateSettings({ rewriteMode: 'invalid' as any })).toThrow('rewriteMode');
+    expect(cr.getMessageState()).toMatchObject({ hasTarget: false, messageIndex: -1 });
+    expect(cr.isRunning()).toBe(false);
+  });
+
+  it('[P1-5] contentReplace.updateSettings 在 saveSettings_ACU 返回失败时抛错并回滚内存设置', () => {
+    h.settings.contentOptimizationSettings = {
+      enabled: false,
+      autoOptimize: true,
+      rewriteMode: 'replace',
+    };
+    h.saveSettings.mockReturnValueOnce({
+      saved: false,
+      storageType: 'memory',
+      code: 'settings_loading',
+      warning: '设置仍在加载中，本次保存已被阻止',
+    });
+
+    const cr = createFeatureRuntimeApi_ACU().contentReplace;
+    expect(() => cr.updateSettings({ enabled: true, rewriteMode: 'rewrite', autoOptimize: false }))
+      .toThrow('设置仍在加载中');
+    expect(h.settings.contentOptimizationSettings).toEqual({
+      enabled: false,
+      autoOptimize: true,
+      rewriteMode: 'replace',
+    });
+  });
+
+  it('contentReplace.run 在非静默模式下自动挂载进度气泡、确认弹窗（当 autoApply=false）与结果摘要', async () => {
+    h.settings.contentOptimizationSettings = {
+      enabled: true,
+      seamlessMode: false,
+      autoApply: false,
+      showDiff: true,
+      rewriteMode: 'rewrite',
+    };
+    h.runManual.mockImplementationOnce(async (opts: any) => {
+      opts.onProgress?.('start', '正在重写正文...');
+      const ok = await opts.onConfirm?.({
+        messageIndex: 1,
+        mode: 'rewrite',
+        originalContent: '原稿',
+        optimizedContent: '新稿',
+        optimizations: [{ type: 'rewrite', original: '原稿', plan: '重写', optimized: '新稿' }],
+        summary: '已完成全文重写',
+      });
+      opts.onProgress?.('end');
+      return {
+        success: true,
+        applied: Boolean(ok),
+        messageIndex: 1,
+        mode: 'rewrite',
+        activeVersion: 'optimized',
+        originalContent: '原稿',
+        optimizedContent: '新稿',
+        optimizations: [{ type: 'rewrite', original: '原稿', plan: '重写', optimized: '新稿' }],
+        summary: '已完成全文重写',
+      };
+    });
+
+    const cr = createFeatureRuntimeApi_ACU().contentReplace;
+    const res = await cr.run({ feedback: '更自然' });
+    expect(res.applied).toBe(true);
+    expect(h.showProgress).toHaveBeenCalledWith('正在重写正文...');
+    expect(h.confirmDiff).toHaveBeenCalledTimes(1);
+    expect(h.hideProgress).toHaveBeenCalled();
+    expect(h.showDiff).toHaveBeenCalledTimes(1);
   });
 });
