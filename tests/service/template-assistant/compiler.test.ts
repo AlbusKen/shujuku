@@ -13,10 +13,14 @@ vi.mock('../../../src/service/worldbook/injection-engine', async () => {
   };
 });
 
-vi.mock('../../../src/shared/utils', () => ({
-  isSummaryOrOutlineTable_ACU: (name: string) => /纪要|大纲/.test(String(name || '')),
-  logWarn_ACU: vi.fn(),
-}));
+vi.mock('../../../src/shared/utils', async () => {
+  const actual = await vi.importActual<any>('../../../src/shared/utils');
+  return {
+    ...actual,
+    isSummaryOrOutlineTable_ACU: (name: string) => /纪要|大纲/.test(String(name || '')),
+    logWarn_ACU: vi.fn(),
+  };
+});
 
 vi.mock('../../../src/service/runtime/helpers-remaining', () => ({
   isSpecialIndexLockEnabled_ACU: vi.fn(() => true),
@@ -36,6 +40,7 @@ vi.mock('../../../src/service/runtime/helpers-remaining', () => ({
 }));
 
 import { collectV3RowIdGuardFindings_ACU, compileTemplateAssistantDraft_ACU } from '../../../src/service/template-assistant/compiler';
+import { preflightSchemaMigrations_ACU } from '../../../src/service/table/schema-migration-preflight';
 
 function buildTempData_ACU() {
   return {
@@ -765,8 +770,8 @@ describe('v3 单表完整替换协议', () => {
 
     expect(result.candidateData.sheet_a.content).toEqual([
       ['row_id', '备注', '角色名', '战力'],
-      [1, '旧备注1', '甲', ''],
-      [2, '旧备注2', '乙', ''],
+      ['1', '旧备注1', '甲', null],
+      ['2', '旧备注2', '乙', null],
     ]);
     // 精准字段级 diff：只记录结构变化，不误报数据行修改或未变配置
     expect(result.diff.patchedContentSheets).toEqual([]);
@@ -810,8 +815,8 @@ describe('v3 单表完整替换协议', () => {
 
     expect(result.candidateData.sheet_a.content).toEqual([
       ['row_id', '角色名', '备注'],
-      [1, '甲', '备注1'],
-      [2, '乙', '备注2'],
+      ['1', '甲', '备注1'],
+      ['2', '乙', '备注2'],
     ]);
     expect(result.diff.patchedSchemaSheets[0]?.changes).toContain('列改名: 姓名 -> 角色名');
     expect(result.diff.patchedContentSheets).toEqual([]);
@@ -846,7 +851,7 @@ describe('v3 单表完整替换协议', () => {
       draft: buildV3ReplaceDraft_ACU(fp, 'sheet_a', replacedSheet),
     });
 
-    expect(result.candidateData.sheet_a.content).toEqual([['row_id', '姓名', '备注'], [1, '甲', '旧备注']]);
+    expect(result.candidateData.sheet_a.content).toEqual([['row_id', '姓名', '备注'], ['1', '甲', '旧备注']]);
     expect(result.diff.patchedSchemaSheets).toEqual([]);
     expect(result.diff.patchedContentSheets).toEqual([]);
     expect(result.diff.patchedSourceDataSheets).toEqual([{ sheetKey: 'sheet_a', name: 'A表', keys: ['note'] }]);
@@ -891,6 +896,141 @@ describe('v3 单表完整替换协议', () => {
       beforeRowCount: 3,
       afterRowCount: 1,
     }]);
+  });
+
+  it('真实 preflightSchemaMigrations_ACU 联调：已有数据行的表经 v3 replace 仅返表头行①新增 nullable TEXT 列、②新增 DEFAULT 字面量列、③列显示表头改名，均 0 blocker 通过', async () => {
+    const buildPreflightBaseline = () => {
+      const data = buildTempData_ACU();
+      data.sheet_a.content = [
+        ['row_id', '姓名', '备注'],
+        [1, '甲', '旧备注1'],
+        [2, '乙', null],
+      ];
+      data.sheet_a.sourceData.ddl = [
+        'CREATE TABLE a ( -- A表',
+        '  row_id INTEGER PRIMARY KEY, -- 行号',
+        '  name TEXT, -- 姓名',
+        '  remark TEXT -- 备注',
+        ');',
+      ].join('\n');
+      return data;
+    };
+
+    // ① 新增 nullable TEXT 列（V1 safe subset：新增列必须填充 null 且 row_id 归一为字符串）
+    {
+      const baseline = buildPreflightBaseline();
+      const replaced = buildV3FullSheet_ACU({
+        content: [['row_id', '姓名', '备注', '临时测试备注']],
+        sourceData: {
+          ...baseline.sheet_a.sourceData,
+          ddl: [
+            'CREATE TABLE a ( -- A表',
+            '  row_id INTEGER PRIMARY KEY, -- 行号',
+            '  name TEXT, -- 姓名',
+            '  remark TEXT, -- 备注',
+            '  temp_test_note TEXT -- 临时测试备注',
+            ');',
+          ].join('\n'),
+        },
+      });
+      const compiled = compileTemplateAssistantDraft_ACU({
+        tempData: baseline,
+        sheetOrder: ['sheet_a', 'sheet_b', 'sheet_summary'],
+        currentSheetKey: 'sheet_a',
+        draft: buildV3ReplaceDraft_ACU(fp, 'sheet_a', replaced),
+      });
+      expect(compiled.candidateData.sheet_a.content).toEqual([
+        ['row_id', '姓名', '备注', '临时测试备注'],
+        ['1', '甲', '旧备注1', null],
+        ['2', '乙', null, null],
+      ]);
+
+      const preflight = await preflightSchemaMigrations_ACU({
+        baselineData: baseline,
+        candidateData: compiled.candidateData as any,
+      });
+      expect(preflight.blockers).toEqual([]);
+      expect(preflight.applyModes?.sheet_a).toBe('migration');
+      expect(preflight.operations).toHaveLength(1);
+      expect(preflight.operations[0]).toMatchObject({ kind: 'sheet_schema_migrate', contractVersion: 1, sheetKey: 'sheet_a' });
+    }
+
+    // ② 新增带 DEFAULT '无' 列（V2 ddl_literal_default：新增列必须按字面量填充 '无'）
+    {
+      const baseline = buildPreflightBaseline();
+      const replaced = buildV3FullSheet_ACU({
+        content: [['row_id', '姓名', '备注', '阵营']],
+        sourceData: {
+          ...baseline.sheet_a.sourceData,
+          ddl: [
+            'CREATE TABLE a ( -- A表',
+            '  row_id INTEGER PRIMARY KEY, -- 行号',
+            '  name TEXT, -- 姓名',
+            '  remark TEXT, -- 备注',
+            "  faction TEXT NOT NULL DEFAULT '无' -- 阵营",
+            ');',
+          ].join('\n'),
+        },
+      });
+      const compiled = compileTemplateAssistantDraft_ACU({
+        tempData: baseline,
+        sheetOrder: ['sheet_a', 'sheet_b', 'sheet_summary'],
+        currentSheetKey: 'sheet_a',
+        draft: buildV3ReplaceDraft_ACU(fp, 'sheet_a', replaced),
+      });
+      expect(compiled.candidateData.sheet_a.content).toEqual([
+        ['row_id', '姓名', '备注', '阵营'],
+        ['1', '甲', '旧备注1', '无'],
+        ['2', '乙', null, '无'],
+      ]);
+
+      const preflight = await preflightSchemaMigrations_ACU({
+        baselineData: baseline,
+        candidateData: compiled.candidateData as any,
+      });
+      expect(preflight.blockers).toEqual([]);
+      expect(preflight.applyModes?.sheet_a).toBe('migration');
+      expect(preflight.operations).toHaveLength(1);
+      expect(preflight.operations[0]).toMatchObject({ kind: 'sheet_schema_migrate', contractVersion: 2, sheetKey: 'sheet_a' });
+    }
+
+    // ③ 给现有列改显示表头（保留物理列 name，仅更新显示表头与注释）
+    {
+      const baseline = buildPreflightBaseline();
+      const replaced = buildV3FullSheet_ACU({
+        content: [['row_id', '角色名', '备注']],
+        sourceData: {
+          ...baseline.sheet_a.sourceData,
+          ddl: [
+            'CREATE TABLE a ( -- A表',
+            '  row_id INTEGER PRIMARY KEY, -- 行号',
+            '  name TEXT, -- 角色名',
+            '  remark TEXT -- 备注',
+            ');',
+          ].join('\n'),
+        },
+      });
+      const compiled = compileTemplateAssistantDraft_ACU({
+        tempData: baseline,
+        sheetOrder: ['sheet_a', 'sheet_b', 'sheet_summary'],
+        currentSheetKey: 'sheet_a',
+        draft: buildV3ReplaceDraft_ACU(fp, 'sheet_a', replaced),
+      });
+      expect(compiled.candidateData.sheet_a.content).toEqual([
+        ['row_id', '角色名', '备注'],
+        ['1', '甲', '旧备注1'],
+        ['2', '乙', null],
+      ]);
+
+      const preflight = await preflightSchemaMigrations_ACU({
+        baselineData: baseline,
+        candidateData: compiled.candidateData as any,
+      });
+      expect(preflight.blockers).toEqual([]);
+      expect(preflight.applyModes?.sheet_a).toBe('migration');
+      expect(preflight.operations).toHaveLength(1);
+      expect(preflight.operations[0]).toMatchObject({ kind: 'sheet_schema_migrate', contractVersion: 1, sheetKey: 'sheet_a' });
+    }
   });
 });
 

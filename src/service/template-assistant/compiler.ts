@@ -1,5 +1,5 @@
 import { TABLE_ORDER_FIELD_ACU } from '../../shared/constants';
-import { parseDDLColumnInfos_ACU, parseDDLColumnNames, updateDDLColumnComment, validateDDLTextAgainstHeaders_ACU } from '../../shared/ddl-utils';
+import { parseDDLColumnInfos_ACU, parseDDLColumnNames, parseDDLSafeDefaultLiteral_ACU, updateDDLColumnComment, validateDDLTextAgainstHeaders_ACU } from '../../shared/ddl-utils';
 import { allocateStableSheetKeys_ACU, canonicalizeDisplayName_ACU } from '../../shared/sheet-identity';
 import { isSummaryOrOutlineTable_ACU } from '../../shared/utils';
 import type { SchemaMigrationPreflightIntent_ACU } from '../table/schema-migration-preflight';
@@ -1099,21 +1099,50 @@ function computeV3ColumnMapping_ACU(
     return { newToOld, usedOldIndices };
 }
 
+function resolveV3AddedColumnDefaultValue_ACU(
+    afterDdlCols: ReturnType<typeof parseDDLColumnInfos_ACU>,
+    afterHeaderWidth: number,
+    newIdx: number,
+): string | null {
+    if (afterDdlCols.length === afterHeaderWidth) {
+        const literal = parseDDLSafeDefaultLiteral_ACU(afterDdlCols[newIdx]?.defaultExpression);
+        if (literal) {
+            if (literal.kind === 'null') return null;
+            if (literal.kind === 'boolean') return literal.value ? '1' : '0';
+            return String(literal.value);
+        }
+    }
+    return null;
+}
+
 function projectBaselineRowsForV3Replace_ACU(
     baselineRows: any[],
     afterHeaderWidth: number,
     newToOld: number[],
+    afterDdl: string,
 ): any[][] {
+    const trimmedAfterDdl = String(afterDdl || '').trim();
+    const afterDdlCols = trimmedAfterDdl ? parseDDLColumnInfos_ACU(trimmedAfterDdl) : [];
+    const addedDefaults = new Array<string | null>(afterHeaderWidth).fill(null);
+    for (let newIdx = 1; newIdx < afterHeaderWidth; newIdx += 1) {
+        if (newToOld[newIdx] < 0) {
+            addedDefaults[newIdx] = resolveV3AddedColumnDefaultValue_ACU(afterDdlCols, afterHeaderWidth, newIdx);
+        }
+    }
     return baselineRows.map((row) => {
         const sourceRow = Array.isArray(row) ? row : [];
-        const projected = new Array<any>(afterHeaderWidth).fill('');
-        projected[0] = sourceRow[0] !== undefined ? clone_ACU(sourceRow[0]) : null;
-        for (let newIdx = 1; newIdx < afterHeaderWidth; newIdx += 1) {
+        const projected = new Array<any>(afterHeaderWidth).fill(null);
+        for (let newIdx = 0; newIdx < afterHeaderWidth; newIdx += 1) {
             const oldIdx = newToOld[newIdx];
-            if (oldIdx >= 1 && oldIdx < sourceRow.length && sourceRow[oldIdx] !== undefined) {
-                projected[newIdx] = clone_ACU(sourceRow[oldIdx]);
+            if (oldIdx >= 0) {
+                const rawVal = oldIdx < sourceRow.length ? sourceRow[oldIdx] : undefined;
+                if (rawVal == null) {
+                    projected[newIdx] = null;
+                } else {
+                    projected[newIdx] = trimmedAfterDdl ? String(rawVal) : clone_ACU(rawVal);
+                }
             } else {
-                projected[newIdx] = '';
+                projected[newIdx] = addedDefaults[newIdx];
             }
         }
         return projected;
@@ -1192,6 +1221,7 @@ function compileTemplateAssistantDraftV3_ACU(
                 baselineRows,
                 afterHeaderRow.length,
                 newToOld,
+                afterDdl,
             );
             normalized.content = [normalized.content[0], ...migratedRows];
         }
