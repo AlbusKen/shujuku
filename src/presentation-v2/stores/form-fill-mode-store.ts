@@ -58,6 +58,7 @@ interface FormFillModeState {
   preferredMode: FillMode;
   profiles: FormFillProfiles;
   saveError: string | null;
+  backfillProgressText: string | null;
   switching: boolean;
   retryingClassic: boolean;
   retryingHybridAlgo: boolean;
@@ -86,7 +87,7 @@ function clampScore(value: unknown, fallback: number): number {
   return clampRange(value, fallback, 0, 1);
 }
 
-function readState(): Omit<FormFillModeState, 'switching' | 'saveError' | 'retryingClassic' | 'retryingHybridAlgo'> {
+function readState(): Omit<FormFillModeState, 'switching' | 'saveError' | 'backfillProgressText' | 'retryingClassic' | 'retryingHybridAlgo'> {
   const current = resolveCurrentChatFillMode_ACU();
   const { preferences } = current.preferences;
   return {
@@ -109,6 +110,7 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
   state: (): FormFillModeState => ({
     ...readState(),
     saveError: null,
+    backfillProgressText: null,
     switching: false,
     retryingClassic: false,
     retryingHybridAlgo: false,
@@ -117,12 +119,22 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
     /** 切换当前对话的模式；被拒绝时不改动视图，由调用方提示原因。 */
     async selectMode(mode: FillMode, options: SetChatFillModeOptions_ACU = {}): Promise<SetChatFillModeResult_ACU> {
       this.switching = true;
+      this.backfillProgressText = null;
       try {
-        const result = await setCurrentChatFillMode_ACU(mode, options);
+        const effectiveOptions = options.confirmBackfill === true && !options.onBackfillProgress
+          ? {
+            ...options,
+            onBackfillProgress: (progress: { message: string }) => {
+              this.backfillProgressText = progress.message;
+            },
+          }
+          : options;
+        const result = await setCurrentChatFillMode_ACU(mode, effectiveOptions);
         return result;
       } finally {
         // 包括抛错在内，始终回读实际状态。
         this.refresh();
+        this.backfillProgressText = null;
         this.switching = false;
       }
     },

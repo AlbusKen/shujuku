@@ -106,9 +106,15 @@ export function countChronicleRowsForHybridAlgo_ACU(
   return chronicle.sheet.content.slice(1).filter((row: any) => Array.isArray(row)).length;
 }
 
+export interface CanEnableHybridAlgoOptions_ACU {
+  /** 允许在已有纪要行时启用（由模式切换流程配合补充填表确认后开启）。默认 false 保持 fail-closed。 */
+  allowNonEmptyChronicle?: boolean;
+}
+
 /** 切入混合算法召回模式前的完整 fail-closed 守卫检查。 */
 export function canEnableHybridAlgoMode_ACU(
   tableData: any = currentJsonTableData_ACU,
+  options: CanEnableHybridAlgoOptions_ACU = {},
 ): HybridAlgoModeEnableCheck_ACU {
   const rowCount = countChronicleRowsForHybridAlgo_ACU(tableData);
   if (isZeroLayerActiveForHybridAlgoGuard_ACU()) {
@@ -134,7 +140,7 @@ export function canEnableHybridAlgoMode_ACU(
     };
   }
   const chronicleRowCount = chronicle.sheet.content.slice(1).filter((row: any) => Array.isArray(row)).length;
-  if (chronicleRowCount > 0) {
+  if (chronicleRowCount > 0 && options.allowNonEmptyChronicle !== true) {
     return {
       canEnable: false,
       chronicleRowCount,
@@ -144,7 +150,7 @@ export function canEnableHybridAlgoMode_ACU(
   }
   return {
     canEnable: true,
-    chronicleRowCount: 0,
+    chronicleRowCount,
     chronicleSheetKey: chronicle.key,
   };
 }

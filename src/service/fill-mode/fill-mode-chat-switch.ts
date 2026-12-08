@@ -1,10 +1,13 @@
 /**
  * 对话级填表模式记录（写入侧）：切换当前对话模式、为未记录的对话补记模式。
  *
- * 经典表格模式与飞行模式合并为同一个开关：切入经典即启用飞行模式，切出经典即停用；
- * 飞行模式状态是经典模式的权威来源，模式记录只在切换成功后写入。
- * 纪要总行数低于大总结阈值时可往返切换；达到阈值后从经典切出须显式确认，且不能切回。
- * 表格尚未加载时不放宽限制；记录无法识别时拒绝切回经典（fail-closed）。
+ * 五种模式（classic / hybrid_algo / vector / llm / crossfire）在普通对话中支持任意方向互切：
+ * - 切入 hybrid_algo 时检测缺失有效「召回标签」的纪要行（含隐藏列/经典隐藏行），无缺失直切，有缺失须用户确认后
+ *   仅基于纪要表分批并发补充召回标签再落盘；
+ * - 切入 classic 时检测超出近期窗口（recentChronicleRows）的较早纪要行，未超限直切，超限须用户确认后
+ *   仅基于较早纪要行分块并发生成大总结再落盘；
+ * - 补充阶段严格先在纯内存完成并校验通过，再执行模式切换与持久化，任何补充失败零污染回滚；
+ * - 保留零层单楼锁定（zero_layer_active_locked）、损坏记录（record_invalid）、无会话（no_active_chat）等 fail-closed 守卫。
  */
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
@@ -16,12 +19,9 @@ import {
   setChatScopedConfigContainer_ACU,
 } from '../../data/storage/chat-history';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
-import {
-  disableFlightMode_ACU,
-  enableFlightMode_ACU,
-  type FlightModeTransitionResult_ACU,
-} from '../flight-mode/flight-mode-transition';
-import { type FillMode_ACU } from './fill-mode-preferences';
+import * as flightModeTransition_ACU from '../flight-mode/flight-mode-transition';
+import type { FlightModeTransitionResult_ACU } from '../flight-mode/flight-mode-transition';
+import { getClassicRecentChronicleRows_ACU, type FillMode_ACU } from './fill-mode-preferences';
 import { canEnableFlightMode_ACU, isChronicleBelowClassicThreshold_ACU } from '../flight-mode/flight-mode-state';
 import {
   canEnableHybridAlgoMode_ACU,
@@ -29,11 +29,21 @@ import {
   hasPendingHybridAlgoModeEnable_ACU,
   isZeroLayerActiveForHybridAlgoGuard_ACU,
 } from '../hybrid-algo-recall/hybrid-algo-mode-state';
+import * as hybridAlgoTransition_ACU from '../hybrid-algo-recall/hybrid-algo-mode-transition';
+import type { HybridAlgoModeTransitionResult_ACU } from '../hybrid-algo-recall/hybrid-algo-mode-transition';
 import {
-  disableHybridAlgoMode_ACU,
-  enableHybridAlgoMode_ACU,
-  type HybridAlgoModeTransitionResult_ACU,
-} from '../hybrid-algo-recall/hybrid-algo-mode-transition';
+  commitClassicBigSummaryBackfill_ACU,
+  commitHybridAlgoRecallTagsBackfill_ACU,
+  generateClassicBigSummaryBackfill_ACU,
+  generateHybridAlgoRecallTagsBackfill_ACU,
+  inspectClassicBackfillNeed_ACU,
+  inspectHybridAlgoBackfillNeed_ACU,
+  type BackfillAiCaller_ACU,
+  type ClassicBackfillInspection_ACU,
+  type FillModeBackfillInfo_ACU,
+  type FillModeBackfillProgress_ACU,
+  type HybridAlgoBackfillInspection_ACU,
+} from './fill-mode-backfill';
 import {
   isClassicModeActiveForCurrentChat_ACU,
   isHybridAlgoModeActiveForCurrentChat_ACU,
@@ -43,13 +53,23 @@ import {
 import { stageChatFillModeRecord_ACU } from './fill-mode-chat-record-fields';
 import { hasExistingTableDataForCurrentChat_ACU, inspectSummaryVectorDataForCurrentChat_ACU } from './fill-mode-chat-evidence';
 
+export type { FillModeBackfillInfo_ACU, FillModeBackfillProgress_ACU };
+
 export interface SetChatFillModeOptions_ACU {
-  /** 用户已在显式弹窗中确认达到纪要阈值（经典模式）或已有纪要数据（混合算法模式）后的不可逆切换。 */
+  /** 用户已在显式弹窗中确认切出经典模式（移除大总结）或切出混合算法模式（隐藏召回标签列）。 */
   confirmIrreversibleChange?: boolean;
   /** 用户已确认：切出经典/混合算法模式时按启用前归档恢复模板，覆盖启用后对模板的修改。 */
   confirmTemplateScopeChange?: boolean;
   /** 外部（如角色卡）已用不含大总结/召回标签的新模板替换当前会话模板时，切出保留当前模板不回滚旧归档。 */
   preserveReplacedTemplate?: boolean;
+  /** 用户已确认：切入经典/混合算法模式时允许调用数据库预设 AI 仅基于纪要表补充缺失内容。 */
+  confirmBackfill?: boolean;
+  /** 补充填表进度回调（可选）。 */
+  onBackfillProgress?: (progress: FillModeBackfillProgress_ACU) => void;
+  /** 可选取消信号，透传给补充填表 LLM 调用。 */
+  signal?: AbortSignal | null;
+  /** 仅供测试注入自定义 LLM 调用器。 */
+  backfillCallAi?: BackfillAiCaller_ACU;
 }
 
 export type SetChatFillModeResult_ACU =
@@ -61,8 +81,13 @@ export type SetChatFillModeResult_ACU =
       | 'hybrid_algo_chronicle_not_empty' | 'hybrid_algo_zero_layer_locked'
       | 'hybrid_algo_enable_failed' | 'hybrid_algo_disable_failed'
       | 'template_scope_changed'
-      | 'irreversible_confirmation_required';
+      | 'irreversible_confirmation_required'
+      | 'backfill_confirmation_required'
+      | 'backfill_failed'
+      | 'backfill_persist_failed';
     currentMode: FillMode_ACU;
+    targetMode?: FillMode_ACU;
+    backfillInfo?: FillModeBackfillInfo_ACU;
     error?: string;
   };
 
@@ -170,24 +195,27 @@ export async function setCurrentChatFillMode_ACU(
     return { ok: true, mode, changed: false };
   }
 
-  // 1. 切入 classic 预检
-  if (mode === 'classic' && hasExistingTableDataForCurrentChat_ACU()) {
-    if (current.recordStatus === 'invalid') return { ok: false, reason: 'record_invalid', currentMode };
-    if (currentMode !== 'classic' && !isChronicleBelowClassicThreshold_ACU()) {
-      return { ok: false, reason: 'classic_locked', currentMode };
-    }
+  // 1. 零层单楼锁定与损坏记录等 fail-closed 硬守卫（只读预检，零变更）
+  if ((mode === 'classic' || mode === 'hybrid_algo') && current.recordStatus === 'invalid' && hasExistingTableDataForCurrentChat_ACU()) {
+    return { ok: false, reason: 'record_invalid', currentMode };
+  }
+  if (
+    ((mode === 'hybrid_algo' && !hybridAlgoActive) || (mode !== 'hybrid_algo' && hybridAlgoActive))
+    && isZeroLayerActiveForHybridAlgoGuard_ACU()
+  ) {
+    return {
+      ok: false,
+      reason: 'hybrid_algo_zero_layer_locked',
+      currentMode,
+      error: describeHybridAlgoTransitionFailure_ACU({ ok: false, reason: 'zero_layer_active_locked' }),
+    };
   }
 
-  // 2. 切入 hybrid_algo 预检（须在停用 classic 之前执行，防止停完 classic 却无法启用 hybrid_algo）
+  // 2. 目标模式前置检查与缺失内容检测（纯内存只读，绝不提前停用旧模式）
+  let hybridBackfillInspection: HybridAlgoBackfillInspection_ACU | null = null;
   if (mode === 'hybrid_algo' && !hybridAlgoActive) {
-    if (current.recordStatus === 'invalid' && hasExistingTableDataForCurrentChat_ACU()) {
-      return { ok: false, reason: 'record_invalid', currentMode };
-    }
-    if (isZeroLayerActiveForHybridAlgoGuard_ACU()) {
-      return mapHybridAlgoEnableFailure_ACU({ ok: false, reason: 'zero_layer_active_locked' }, currentMode);
-    }
     if (!hasPendingHybridAlgoModeEnable_ACU()) {
-      const check = canEnableHybridAlgoMode_ACU(currentJsonTableData_ACU);
+      const check = canEnableHybridAlgoMode_ACU(currentJsonTableData_ACU, { allowNonEmptyChronicle: true });
       if (!check.canEnable) {
         return mapHybridAlgoEnableFailure_ACU(
           { ok: false, reason: check.reason, chronicleRowCount: check.chronicleRowCount },
@@ -195,13 +223,49 @@ export async function setCurrentChatFillMode_ACU(
         );
       }
     }
+    hybridBackfillInspection = inspectHybridAlgoBackfillNeed_ACU(currentJsonTableData_ACU);
+    if (!hybridBackfillInspection) {
+      return mapHybridAlgoEnableFailure_ACU({ ok: false, reason: 'table_not_loaded' }, currentMode);
+    }
   }
 
-  // 3. 切出 hybrid_algo 预检
-  if (mode !== 'hybrid_algo' && hybridAlgoActive) {
-    if (isZeroLayerActiveForHybridAlgoGuard_ACU()) {
-      return mapHybridAlgoDisableFailure_ACU({ ok: false, reason: 'zero_layer_active_locked' }, currentMode);
+  let classicBackfillInspection: ClassicBackfillInspection_ACU | null = null;
+  if (mode === 'classic' && !classicActive) {
+    if (!currentJsonTableData_ACU || typeof currentJsonTableData_ACU !== 'object' || Array.isArray(currentJsonTableData_ACU)) {
+      return {
+        ok: false,
+        reason: 'classic_enable_failed',
+        currentMode,
+        error: '当前对话的表格数据尚未加载完成。',
+      };
     }
+    const recentLimit = getClassicRecentChronicleRows_ACU();
+    const classicCheck = canEnableFlightMode_ACU(currentJsonTableData_ACU, recentLimit, { allowOverflowChronicle: true });
+    if (!classicCheck.canEnable) {
+      return {
+        ok: false,
+        reason: 'classic_enable_failed',
+        currentMode,
+        error: describeClassicTransitionFailure_ACU({
+          ok: false,
+          reason: classicCheck.reason,
+          visibleChronicleRowCount: classicCheck.visibleChronicleRowCount,
+        }),
+      };
+    }
+    classicBackfillInspection = inspectClassicBackfillNeed_ACU(currentJsonTableData_ACU, recentLimit);
+    if (!classicBackfillInspection) {
+      return {
+        ok: false,
+        reason: 'classic_enable_failed',
+        currentMode,
+        error: '当前表格模板没有纪要表或纪要表尚未加载完成。',
+      };
+    }
+  }
+
+  // 3. 切出与补充确认门控（全部确认在任何 LLM 调用或模式写操作之前完成，避免浪费 token 或半途脏态）
+  if (mode !== 'hybrid_algo' && hybridAlgoActive) {
     const rowCount = countChronicleRowsForHybridAlgo_ACU(currentJsonTableData_ACU);
     if (rowCount === null) {
       return mapHybridAlgoDisableFailure_ACU({ ok: false, reason: 'table_not_loaded' }, currentMode);
@@ -209,29 +273,105 @@ export async function setCurrentChatFillMode_ACU(
     if (rowCount > 0 && !options.confirmIrreversibleChange) {
       return { ok: false, reason: 'irreversible_confirmation_required', currentMode };
     }
-    if (mode === 'classic' && !classicActive) {
-      const classicCheck = canEnableFlightMode_ACU(currentJsonTableData_ACU);
-      if (!classicCheck.canEnable) {
-        return {
-          ok: false,
-          reason: 'classic_enable_failed',
-          currentMode,
-          error: describeClassicTransitionFailure_ACU({
-            ok: false,
-            reason: classicCheck.reason,
-            visibleChronicleRowCount: classicCheck.visibleChronicleRowCount,
-          }),
-        };
-      }
-    }
   }
 
-  // 4. 执行 classic 退出（涵盖 classic -> vector/llm/crossfire/hybrid_algo）
   if (mode !== 'classic' && classicActive) {
     if (!isChronicleBelowClassicThreshold_ACU() && !options.confirmIrreversibleChange) {
       return { ok: false, reason: 'irreversible_confirmation_required', currentMode };
     }
-    const disabled = await disableFlightMode_ACU({
+  }
+
+  if (hybridBackfillInspection && hybridBackfillInspection.missingRows.length > 0 && !options.confirmBackfill) {
+    return {
+      ok: false,
+      reason: 'backfill_confirmation_required',
+      currentMode,
+      targetMode: 'hybrid_algo',
+      backfillInfo: hybridBackfillInspection.backfillInfo,
+    };
+  }
+
+  if (classicBackfillInspection && classicBackfillInspection.overflowRows.length > 0 && !options.confirmBackfill) {
+    return {
+      ok: false,
+      reason: 'backfill_confirmation_required',
+      currentMode,
+      targetMode: 'classic',
+      backfillInfo: classicBackfillInspection.backfillInfo,
+    };
+  }
+
+  if (
+    mode !== 'classic'
+    && classicActive
+    && !options.confirmTemplateScopeChange
+    && typeof flightModeTransition_ACU.needsTemplateScopeConfirmationToDisableFlightMode_ACU === 'function'
+    && flightModeTransition_ACU.needsTemplateScopeConfirmationToDisableFlightMode_ACU({
+      preserveReplacedTemplate: options.preserveReplacedTemplate === true,
+    })
+  ) {
+    return { ok: false, reason: 'template_scope_changed', currentMode };
+  }
+
+  if (
+    mode !== 'hybrid_algo'
+    && hybridAlgoActive
+    && !options.confirmTemplateScopeChange
+    && typeof hybridAlgoTransition_ACU.needsTemplateScopeConfirmationToDisableHybridAlgo_ACU === 'function'
+    && hybridAlgoTransition_ACU.needsTemplateScopeConfirmationToDisableHybridAlgo_ACU({
+      preserveReplacedTemplate: options.preserveReplacedTemplate === true,
+    })
+  ) {
+    return { ok: false, reason: 'template_scope_changed', currentMode };
+  }
+
+  // 4. 先在纯内存执行 LLM 补充填表并通过校验；失败立即返回，绝不污染旧模式、模板或表格数据
+  let generatedRecallTags: Map<string, string> | null = null;
+  if (hybridBackfillInspection && hybridBackfillInspection.missingRows.length > 0) {
+    try {
+      const backfillResult = await generateHybridAlgoRecallTagsBackfill_ACU(hybridBackfillInspection, {
+        signal: options.signal,
+        onProgress: options.onBackfillProgress,
+        callAi: options.backfillCallAi,
+      });
+      generatedRecallTags = backfillResult.tagsByRowId;
+    } catch (error: any) {
+      return {
+        ok: false,
+        reason: 'backfill_failed',
+        currentMode,
+        targetMode: 'hybrid_algo',
+        error: String(error?.message || error || '召回标签补充失败'),
+      };
+    }
+  }
+
+  let generatedBigSummaries: { summaries: string[]; overflowRowIds: string[] } | null = null;
+  if (classicBackfillInspection && classicBackfillInspection.overflowRows.length > 0) {
+    try {
+      const backfillResult = await generateClassicBigSummaryBackfill_ACU(classicBackfillInspection, {
+        signal: options.signal,
+        onProgress: options.onBackfillProgress,
+        callAi: options.backfillCallAi,
+      });
+      generatedBigSummaries = {
+        summaries: backfillResult.summaries,
+        overflowRowIds: backfillResult.overflowRowIds,
+      };
+    } catch (error: any) {
+      return {
+        ok: false,
+        reason: 'backfill_failed',
+        currentMode,
+        targetMode: 'classic',
+        error: String(error?.message || error || '经典大总结补充失败'),
+      };
+    }
+  }
+
+  // 5. 执行旧模式退出（classic / hybrid_algo）
+  if (mode !== 'classic' && classicActive) {
+    const disabled = await flightModeTransition_ACU.disableFlightMode_ACU({
       confirmTemplateScopeChange: options.confirmTemplateScopeChange === true,
       preserveReplacedTemplate: options.preserveReplacedTemplate === true,
       fillMode: mode === 'hybrid_algo' ? 'llm' : mode,
@@ -243,17 +383,10 @@ export async function setCurrentChatFillMode_ACU(
     if (mode !== 'hybrid_algo') {
       return { ok: true, mode, changed: mode !== currentMode };
     }
-    // classic -> hybrid_algo：经典已停用，继续执行 hybrid_algo 加列启用
-    const enabled = await enableHybridAlgoMode_ACU();
-    if (!enabled.ok) {
-      return mapHybridAlgoEnableFailure_ACU(enabled, resolveCurrentChatFillMode_ACU().mode);
-    }
-    return { ok: true, mode: 'hybrid_algo', changed: mode !== currentMode };
   }
 
-  // 5. 执行 hybrid_algo 退出（涵盖 hybrid_algo -> vector/llm/crossfire/classic）
   if (mode !== 'hybrid_algo' && hybridAlgoActive) {
-    const disabled = await disableHybridAlgoMode_ACU({
+    const disabled = await hybridAlgoTransition_ACU.disableHybridAlgoMode_ACU({
       confirmIrreversibleChange: options.confirmIrreversibleChange === true,
       confirmTemplateScopeChange: options.confirmTemplateScopeChange === true,
       preserveReplacedTemplate: options.preserveReplacedTemplate === true,
@@ -265,8 +398,11 @@ export async function setCurrentChatFillMode_ACU(
     if (mode !== 'classic') {
       return { ok: true, mode, changed: mode !== currentMode };
     }
-    // hybrid_algo -> classic：混合算法已停用，继续启用经典模式
-    const enabled = await enableFlightMode_ACU();
+  }
+
+  // 6. 切入 classic 并落盘补充的经典大总结 + hiddenRowIds
+  if (mode === 'classic' && !classicActive) {
+    const enabled = await flightModeTransition_ACU.enableFlightMode_ACU({ allowOverflowChronicle: true });
     if (!enabled.ok) {
       return {
         ok: false,
@@ -275,25 +411,43 @@ export async function setCurrentChatFillMode_ACU(
         error: describeClassicTransitionFailure_ACU(enabled),
       };
     }
+    if (generatedBigSummaries && generatedBigSummaries.summaries.length > 0) {
+      const persisted = await commitClassicBigSummaryBackfill_ACU(
+        generatedBigSummaries.summaries,
+        generatedBigSummaries.overflowRowIds,
+      );
+      if (!persisted.ok) {
+        return {
+          ok: false,
+          reason: 'backfill_persist_failed',
+          currentMode: resolveCurrentChatFillMode_ACU().mode,
+          targetMode: 'classic',
+          error: persisted.error || '经典大总结持久化失败',
+        };
+      }
+    }
     return { ok: true, mode: 'classic', changed: mode !== currentMode };
   }
 
-  // 6. 切入 classic（来源为 vector / llm / crossfire 或未激活的 classic）
-  if (mode === 'classic' && !classicActive) {
-    const enabled = await enableFlightMode_ACU();
-    if (!enabled.ok) {
-      return { ok: false, reason: 'classic_enable_failed', currentMode, error: describeClassicTransitionFailure_ACU(enabled) };
-    }
-    return { ok: true, mode, changed: mode !== currentMode };
-  }
-
-  // 7. 切入 hybrid_algo（来源为 vector / llm / crossfire 或未激活的 hybrid_algo）
+  // 7. 切入 hybrid_algo 并落盘补充的召回标签
   if (mode === 'hybrid_algo' && !hybridAlgoActive) {
-    const enabled = await enableHybridAlgoMode_ACU();
+    const enabled = await hybridAlgoTransition_ACU.enableHybridAlgoMode_ACU({ allowNonEmptyChronicle: true });
     if (!enabled.ok) {
-      return mapHybridAlgoEnableFailure_ACU(enabled, currentMode);
+      return mapHybridAlgoEnableFailure_ACU(enabled, resolveCurrentChatFillMode_ACU().mode);
     }
-    return { ok: true, mode, changed: mode !== currentMode };
+    if (generatedRecallTags && generatedRecallTags.size > 0) {
+      const persisted = await commitHybridAlgoRecallTagsBackfill_ACU(generatedRecallTags);
+      if (!persisted.ok) {
+        return {
+          ok: false,
+          reason: 'backfill_persist_failed',
+          currentMode: resolveCurrentChatFillMode_ACU().mode,
+          targetMode: 'hybrid_algo',
+          error: persisted.error || '召回标签持久化失败',
+        };
+      }
+    }
+    return { ok: true, mode: 'hybrid_algo', changed: mode !== currentMode };
   }
 
   // 8. 纯记录切换（vector / llm / crossfire 之间互切）

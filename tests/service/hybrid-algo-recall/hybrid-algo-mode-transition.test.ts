@@ -546,11 +546,11 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
     });
   });
 
-  it('classic -> hybrid_algo（有 2 条纪要）：先预检拦截，绝不提前停用 classic', async () => {
+  it('classic -> hybrid_algo（有 2 条缺少召回标签的纪要）：未确认补充时先门控拦截，绝不提前停用 classic', async () => {
     await expect(setCurrentChatFillMode_ACU('classic')).resolves.toEqual({ ok: true, mode: 'classic', changed: false });
     expect(h.container.flightModeByIsolationKey[''].enabled).toBe(true);
 
-    // 写入 2 条纪要（低于 classic 15 条上限，但不符合 hybrid_algo 0 行门槛）
+    // 写入 2 条纪要（均无召回标签）
     h.tableData.sheet_ji_yao_biao.content.push(
       ['1', '2024-01-01', '营地', '纪要1', '概1', 'AM0001'],
       ['2', '2024-01-02', '营地', '纪要2', '概2', 'AM0002'],
@@ -560,8 +560,16 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
     const result = await setCurrentChatFillMode_ACU('hybrid_algo');
     expect(result).toMatchObject({
       ok: false,
-      reason: 'hybrid_algo_chronicle_not_empty',
+      reason: 'backfill_confirmation_required',
       currentMode: 'classic',
+      targetMode: 'hybrid_algo',
+      backfillInfo: {
+        kind: 'hybrid_algo_recall_tags',
+        missingCount: 2,
+        totalChronicleRows: 2,
+        batchCount: 1,
+        concurrency: 1,
+      },
     });
     // classic 未被停用、未发生任何模板提交
     expect(h.commit.mock.calls.length).toBe(commitCallsBefore);
@@ -587,7 +595,7 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
     expect(h.container.fillModeByIsolationKey[''].mode).toBe('classic');
   });
 
-  it('hybrid_algo -> classic（有 2 条纪要）：走不可逆二次确认，确认后隐藏列并启用 classic，之后不可再切回 hybrid_algo', async () => {
+  it('hybrid_algo -> classic（有 2 条带有效召回标签的纪要）：确认后隐藏列并启用 classic，历史标签完整保留且可直接切回 hybrid_algo', async () => {
     await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({ ok: true, mode: 'hybrid_algo', changed: true });
     h.tableData.sheet_ji_yao_biao.content.push(
       ['1', '2024-01-01', '营地', '纪要1', '概1', 'AM0001', '实体:主角 | 概念:探索线索 | 重要度:normal | 伏笔:无'],
@@ -609,11 +617,17 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
     expect(h.container.flightModeByIsolationKey[''].enabled).toBe(true);
     expect(h.tableData.sheet_ji_yao_biao.sourceData.hiddenPhysicalColumns).toContain('recall_tags');
 
-    await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toMatchObject({
-      ok: false,
-      reason: 'hybrid_algo_chronicle_not_empty',
-      currentMode: 'classic',
+    // 全部 2 条纪要在隐藏列中均保留了有效召回标签，无需 LLM 补充即可直接切回 hybrid_algo
+    await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({
+      ok: true,
+      mode: 'hybrid_algo',
+      changed: true,
     });
+    expect(h.container.flightModeByIsolationKey[''].enabled).toBe(false);
+    expect(h.container[HYBRID_ALGO_MODE_SCOPED_FIELD_ACU][''].enabled).toBe(true);
+    const projection = getSheetColumnProjection_ACU(h.tableData.sheet_ji_yao_biao);
+    expect(projection.visibleColumns.map((c) => c.header)).toContain('召回标签');
+    expect(projection.hiddenPhysicalColumns).not.toContain('recall_tags');
   });
 
   it('零层激活时 setCurrentChatFillMode_ACU 返回 hybrid_algo_zero_layer_locked', async () => {

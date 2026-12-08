@@ -40,6 +40,11 @@ export type FlightModeTransitionResult_ACU = {
   blockers?: string[];
 };
 
+export interface EnableFlightModeOptions_ACU {
+  /** 允许在可见纪要超出近期窗口时启用（由模式切换流程确认并完成大总结补充后传入）。默认 false。 */
+  allowOverflowChronicle?: boolean;
+}
+
 export interface DisableFlightModeOptions_ACU {
   /** 用户已明确确认：停用将按 archive 恢复模板，并覆盖启用后对该会话模板的修改。 */
   confirmTemplateScopeChange?: boolean;
@@ -195,11 +200,15 @@ export function hasPendingFlightModeEnable_ACU(): boolean {
   }
 }
 
-export async function enableFlightMode_ACU(): Promise<FlightModeTransitionResult_ACU> {
+export async function enableFlightMode_ACU(
+  options: EnableFlightModeOptions_ACU = {},
+): Promise<FlightModeTransitionResult_ACU> {
   const currentState = getCurrentFlightModeState_ACU();
   if (currentState.enabled) return { ok: true, reason: 'already_enabled' };
 
-  const check = canEnableFlightMode_ACU(currentJsonTableData_ACU);
+  const check = canEnableFlightMode_ACU(currentJsonTableData_ACU, undefined, {
+    allowOverflowChronicle: options.allowOverflowChronicle === true,
+  });
   const template = parseEffectiveTemplate_ACU();
 
   // 上次启用已提交模板、但开关状态没能落盘：按待完成归档补完，不重复提交模板。
@@ -297,6 +306,34 @@ export async function enableFlightMode_ACU(): Promise<FlightModeTransitionResult
   }
   setSpecialIndexLockEnabled_ACU(resolved.key, false);
   return { ok: true, visibleChronicleRowCount: check.visibleChronicleRowCount };
+}
+
+/** 预判停用经典模式时是否需要 template_scope_changed 确认（供切换前门控避免浪费 LLM 补充调用）。 */
+export function needsTemplateScopeConfirmationToDisableFlightMode_ACU(
+  options: Pick<DisableFlightModeOptions_ACU, 'preserveReplacedTemplate'> = {},
+): boolean {
+  const currentState = getCurrentFlightModeState_ACU();
+  if (!currentState.enabled) return false;
+  const archive = currentState.archive;
+  const enabledTemplateStr = String(archive?.enabledTemplateStr || '');
+  const currentTemplateStr = getCurrentEffectiveTemplateText_ACU();
+  const templateChanged = !!(enabledTemplateStr && currentTemplateStr && enabledTemplateStr !== currentTemplateStr);
+  if (!templateChanged) return false;
+  if (options.preserveReplacedTemplate) {
+    const currentTemplate = parseEffectiveTemplate_ACU();
+    const hasBigSummaryInTemplate = !!(
+      currentTemplate
+      && (Object.prototype.hasOwnProperty.call(currentTemplate, currentState.bigSummarySheetKey)
+        || findSheetByName_ACU(currentTemplate, FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME_ACU))
+    );
+    const hasBigSummaryInData = !!(
+      currentJsonTableData_ACU
+      && (Object.prototype.hasOwnProperty.call(currentJsonTableData_ACU, currentState.bigSummarySheetKey)
+        || findSheetByName_ACU(currentJsonTableData_ACU, FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME_ACU))
+    );
+    if (currentTemplate && !hasBigSummaryInTemplate && !hasBigSummaryInData) return false;
+  }
+  return true;
 }
 
 export async function disableFlightMode_ACU(options: DisableFlightModeOptions_ACU = {}): Promise<FlightModeTransitionResult_ACU> {
