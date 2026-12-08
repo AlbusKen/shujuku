@@ -184,6 +184,9 @@ export function buildHybridAlgoQuery_ACU(
   // 5. 1-hop 正向 PMI 共现图谱扩散（严格单跳，支持 Entity->Entity/Concept 与 Concept->Entity/Concept，排除已直接命中项以保持正交性）
   const graphTargetWeights = new Map<string, number>();
   const graphEdgesByTarget = new Map<string, ConfidencePoolEdge_ACU[]>();
+  // 当本轮无直接实体/概念/指代信号（recentScale=0.2）时，限制多条近轮弱边叠加的图谱目标权重上限，
+  // 使其与近轮实体权重（<= 0.09）保持同一量级，防止堆叠后反向抬高图谱通道分母占比或误穿透门控。
+  const maxGraphTargetWeight = hasDirectSignal ? 1.2 : Math.min(1.2, recentScale * 0.45);
 
   const propagateEdgesFromNode = (
     sourceId: string,
@@ -203,7 +206,7 @@ export function buildHybridAlgoQuery_ACU(
       if (propagated <= 0) continue;
 
       const prev = graphTargetWeights.get(edge.targetId) || 0;
-      graphTargetWeights.set(edge.targetId, Math.min(1.2, prev + propagated));
+      graphTargetWeights.set(edge.targetId, Math.min(maxGraphTargetWeight, prev + propagated));
 
       const edgeList = graphEdgesByTarget.get(edge.targetId);
       if (edgeList) edgeList.push(edge);
