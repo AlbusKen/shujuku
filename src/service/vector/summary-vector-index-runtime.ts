@@ -611,11 +611,22 @@ function readCurrentVectorDiagnosticScope_ACU(): { chatFileIdentifier: string; i
     return { chatFileIdentifier, isolationKey };
 }
 
+function resolveVectorDiagnosticRowId_ACU(
+    candidates: Array<unknown>,
+    fallbackIndex: number,
+): string {
+    for (const value of candidates) {
+        const text = normalizeText_ACU(value);
+        if (text) return text;
+    }
+    return `row-${fallbackIndex + 1}`;
+}
+
 function buildVectorDiagnosticItemsFromPreparedRows_ACU(
     rows: SummaryVectorArchivePreparedRow_ACU[],
 ): VectorTableRecallDiagnosticItem_ACU[] {
-    return rows.map((row) => ({
-        rowId: String(row.rowId || ''),
+    return rows.map((row, index) => ({
+        rowId: resolveVectorDiagnosticRowId_ACU([row.rowId, row.rowKey, row.indexCode], index),
         indexCode: String(row.indexCode || ''),
         timeSpan: String(row.timeSpan || ''),
         location: String(row.location || ''),
@@ -629,10 +640,13 @@ function buildVectorDiagnosticItemsFromIndexRows_ACU(
     rows: ChatSummaryVectorIndexRow_ACU[],
     liveRows?: LiveSummaryVectorRows_ACU | null,
 ): VectorTableRecallDiagnosticItem_ACU[] {
-    return rows.map((row) => {
+    return rows.map((row, index) => {
         const live = liveRows?.byRowKey.get(row.rowKey) || (row.rowId ? liveRows?.byRowId.get(row.rowId) : undefined);
         return {
-            rowId: String(row.rowId || live?.rowId || ''),
+            rowId: resolveVectorDiagnosticRowId_ACU(
+                [row.rowId, live?.rowId, row.rowKey, row.indexCode, live?.indexCode],
+                index,
+            ),
             indexCode: String(row.indexCode || live?.indexCode || ''),
             timeSpan: String(live?.timeSpan || row.timeSpan || ''),
             location: String(live?.location || row.location || ''),
@@ -647,13 +661,16 @@ function buildVectorDiagnosticItemsFromSelected_ACU(
     selected: SummaryIndexSelectedCandidate_ACU[],
     liveRows?: LiveSummaryVectorRows_ACU | null,
 ): VectorTableRecallDiagnosticItem_ACU[] {
-    return selected.map((candidate) => {
+    return selected.map((candidate, index) => {
         const row = candidate.row;
         const live = liveRows?.byRowKey.get(row.rowKey) || (row.rowId ? liveRows?.byRowId.get(row.rowId) : undefined);
         const score = candidate.kind === 'ranked' ? candidate.score : undefined;
         const rerankScore = candidate.kind === 'ranked' ? candidate.rerankScore : undefined;
         return {
-            rowId: String(row.rowId || live?.rowId || ''),
+            rowId: resolveVectorDiagnosticRowId_ACU(
+                [row.rowId, live?.rowId, row.rowKey, row.indexCode, live?.indexCode],
+                index,
+            ),
             indexCode: String(row.indexCode || live?.indexCode || ''),
             timeSpan: String(live?.timeSpan || row.timeSpan || ''),
             location: String(live?.location || row.location || ''),
@@ -706,6 +723,7 @@ async function finalizeVectorTableRecallResult_ACU(
             });
             return { ...result, injectedCount: blueLightCount };
         } catch (error: any) {
+            if (error?.name === 'AbortError') throw error;
             assertActive?.();
             logWarn_ACU('[向量表格] 不召回时将纪要条目切为蓝灯失败:', error?.message || error);
             setLastVectorTableRecallDiagnostic_ACU({
@@ -747,6 +765,7 @@ async function finalizeVectorTableRecallResult_ACU(
         try {
             await applyVectorTableBlueLights_ACU([], { assertActive, onVectorTableEntriesApplied });
         } catch (error: any) {
+            if (error?.name === 'AbortError') throw error;
             assertActive?.();
             logWarn_ACU('[向量表格] 召回未成功，撤回纪要蓝灯失败:', error?.message || error);
         }
@@ -1209,8 +1228,15 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
     }
     const validation = validateSummaryVectorIndexConfig_ACU(config);
     if (!validation.valid) {
-        logError_ACU(`${isVectorTable ? '[向量表格]' : '[交火模式纪要索引]'} 配置无效，跳过发送前注入:`, validation.errors.join('; '));
-        return { success: false, skipped: true, reason: 'invalid_config' };
+        const detail = validation.errors.join('; ');
+        logError_ACU(`${isVectorTable ? '[向量表格]' : '[交火模式纪要索引]'} 配置无效，跳过发送前注入:`, detail);
+        const invalidResult: SummaryVectorIndexRuntimeResult_ACU = {
+            success: false,
+            skipped: true,
+            reason: 'invalid_config',
+            ...(isVectorTable ? { error: detail || '向量配置无效' } : {}),
+        };
+        return isVectorTable ? await finalizeRecall(invalidResult) : invalidResult;
     }
     if (vectorPlan?.rerankRequired && (!normalizeText_ACU(config.rerankEndpoint) || !normalizeText_ACU(config.rerankModel))) {
         logError_ACU('[向量表格] rerank 服务未配置，本轮不执行向量召回。');
@@ -1225,7 +1251,13 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
     const isolationKey = getCurrentIsolationKey_ACU();
     const selectedSummary = findSummaryTable_ACU();
     if (!selectedSummary?.summaryKey) {
-        return { success: false, skipped: true, reason: 'summary_table_not_found' };
+        const missingSummaryResult: SummaryVectorIndexRuntimeResult_ACU = {
+            success: false,
+            skipped: true,
+            reason: 'summary_table_not_found',
+            ...(isVectorTable ? { error: '未找到纪要表，无法执行向量召回' } : {}),
+        };
+        return isVectorTable ? await finalizeRecall(missingSummaryResult) : missingSummaryResult;
     }
     const liveRows = buildLiveSummaryVectorRows_ACU();
     latestLiveRowsForDiagnostic = liveRows;
@@ -1251,15 +1283,39 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
     }
     if (head.status === 'no_mirror') {
         if (chatHasLegacySummaryVectorFields_ACU(chat)) {
-            return { success: false, skipped: true, reason: 'legacy_vector_scheme_rebuild_required' };
+            const legacyResult: SummaryVectorIndexRuntimeResult_ACU = {
+                success: false,
+                skipped: true,
+                reason: 'legacy_vector_scheme_rebuild_required',
+                ...(isVectorTable ? { error: '检测到旧版向量索引字段，需要先重建向量索引' } : {}),
+            };
+            return isVectorTable ? await finalizeRecall(legacyResult) : legacyResult;
         }
-        return { success: false, skipped: true, reason: 'no_mirror' };
+        const noMirrorResult: SummaryVectorIndexRuntimeResult_ACU = {
+            success: false,
+            skipped: true,
+            reason: 'no_mirror',
+            ...(isVectorTable ? { error: '当前对话尚未建立向量索引，请先构建索引' } : {}),
+        };
+        return isVectorTable ? await finalizeRecall(noMirrorResult) : noMirrorResult;
     }
     if (head.status === 'embedding_identity_changed') {
-        return { success: false, skipped: true, reason: 'embedding_identity_changed_rebuild_required' };
+        const identityChangedResult: SummaryVectorIndexRuntimeResult_ACU = {
+            success: false,
+            skipped: true,
+            reason: 'embedding_identity_changed_rebuild_required',
+            ...(isVectorTable ? { error: 'Embedding 模型或维度已变更，需要先重建向量索引' } : {}),
+        };
+        return isVectorTable ? await finalizeRecall(identityChangedResult) : identityChangedResult;
     }
     if (head.status !== 'ok') {
-        return { success: false, skipped: true, reason: `mirror_${head.status}` };
+        const mirrorErrorResult: SummaryVectorIndexRuntimeResult_ACU = {
+            success: false,
+            skipped: true,
+            reason: `mirror_${head.status}`,
+            ...(isVectorTable ? { error: `向量索引状态异常（${head.status}），无法执行召回` } : {}),
+        };
+        return isVectorTable ? await finalizeRecall(mirrorErrorResult) : mirrorErrorResult;
     }
     const materialized = await guarded(() => materializeSummaryVectorMirrorHead_ACU(head, liveRows));
     if (head.head.size > 0 && materialized.rows.length === 0) {
@@ -1493,9 +1549,36 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
 
     if (isVectorTable) {
         const rankedSelected = Array.from(selectedByRow.values());
-        const blueLightCount = await applyVectorTableBlueLights_ACU(selected.map((candidate) => candidate.row), {
-            assertActive, onVectorTableEntriesApplied: options.onVectorTableEntriesApplied,
-        });
+        let blueLightCount = 0;
+        try {
+            blueLightCount = await applyVectorTableBlueLights_ACU(selected.map((candidate) => candidate.row), {
+                assertActive, onVectorTableEntriesApplied: options.onVectorTableEntriesApplied,
+            });
+        } catch (error: any) {
+            if (error?.name === 'AbortError') {
+                throw error;
+            }
+            assertActive();
+            const message = error?.message || String(error || '切为蓝灯失败');
+            logWarn_ACU('[向量表格] 召回结果切为蓝灯失败:', message);
+            setLastSummaryVectorRecallSucceeded_ACU(false);
+            const scope = readCurrentVectorDiagnosticScope_ACU();
+            setLastVectorTableRecallDiagnostic_ACU({
+                timestamp: Date.now(),
+                belowThreshold: false,
+                totalRowCount: rows.length,
+                selectedCount: 0,
+                blueLightCount: 0,
+                elapsedMs: Math.max(0, Date.now() - recallStartedAt),
+                queryText: userInput,
+                chatFileIdentifier: scope.chatFileIdentifier,
+                isolationKey: scope.isolationKey,
+                ...(rerank.status ? { rerankStatus: rerank.status } : {}),
+                selectedItems: [],
+                error: message,
+            });
+            throw error;
+        }
         logDebug_ACU(['[向量表格] 召回 ', selected.length, ' 条纪要，已切为蓝灯 ', blueLightCount, ' 条，其余纪要条目保持模板类型；纪要索引保持完整目录。rerank=', rerank.status].join(''));
         return await finalizeRecall({
             success: true,

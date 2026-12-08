@@ -244,7 +244,7 @@ const props = withDefaults(defineProps<{
   confirm?: DeskPetMenuConfirm | null;
   /** 当前配置检测结果（实时读取，展开时展示）。 */
   configRows?: DeskPetMenuConfigRow[];
-  /** 最新一次本地混合算法召回结果（点击「最近本地召回」查看）。 */
+  /** 最新一次混合算法或向量表格召回结果（点击「最近召回记录」查看）。 */
   latestRecall?: DeskPetMenuRecallView | null;
   /** 与气泡共用同一套外观配色，避免自定义主题下两块 UI 割裂。 */
   colors?: NoticeBubbleAppearance_ACU["colors"];
@@ -376,9 +376,9 @@ const menuPosition = computed(() => {
   );
   switch (side.value) {
     case "right":
-      return { x: x + width + ANCHOR_GAP_PX, y: clampY(centerY - size.height / 2) };
+      return { x: clampX(x + width + ANCHOR_GAP_PX), y: clampY(centerY - size.height / 2) };
     case "left":
-      return { x: x - ANCHOR_GAP_PX - size.width, y: clampY(centerY - size.height / 2) };
+      return { x: clampX(x - ANCHOR_GAP_PX - size.width), y: clampY(centerY - size.height / 2) };
     case "below":
       return { x: clampX(centerX - size.width / 2), y: clampY(y + height + ANCHOR_GAP_PX) };
     default:
@@ -514,9 +514,27 @@ watch(() => props.confirm, async value => {
   if (hadFocus) await focusAction();
 });
 
+const recallSnapshotSignature = computed(() => {
+  const value = props.latestRecall;
+  if (!value) return "";
+  return [
+    value.status,
+    value.metaLine,
+    value.queryText,
+    value.errorMessage,
+    value.items.map(item => item.rowId).join(","),
+  ].join("|");
+});
+
 watch(() => props.latestRecall, value => {
   if (!value) {
     recallOpen.value = false;
+    expandedRecallRowIds.value = [];
+  }
+});
+
+watch(recallSnapshotSignature, (next, prev) => {
+  if (next !== prev) {
     expandedRecallRowIds.value = [];
   }
 });

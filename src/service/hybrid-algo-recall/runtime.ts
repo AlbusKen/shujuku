@@ -549,7 +549,27 @@ export async function runHybridAlgoNormalModeRecall_ACU(
 
     const tableData =
       options.tableData !== undefined ? options.tableData : currentJsonTableData_ACU;
+    const currentInput = String(options.userInput ?? '').trim();
     if (!tableData || typeof tableData !== 'object') {
+      const scope = readCurrentRecallScope_ACU();
+      setLastHybridAlgoRecallDiagnostic_ACU({
+        timestamp: Date.now(),
+        mode: 'normal',
+        belowThreshold: false,
+        totalRowCount: 0,
+        selectedCount: 0,
+        blueLightCount: 0,
+        elapsedMs: 0,
+        queryText: currentInput,
+        chatFileIdentifier: scope.chatFileIdentifier,
+        isolationKey: scope.isolationKey,
+        selectedIndexCodes: [],
+        selectedRowIds: [],
+        recentFixedRowIds: [],
+        rankedRowIds: [],
+        selectedItems: [],
+        topCandidates: [],
+      });
       return { success: true, skipped: true, reason: 'no_table_data' };
     }
 
@@ -558,7 +578,6 @@ export async function runHybridAlgoNormalModeRecall_ACU(
       (Array.isArray(SillyTavern_API_ACU?.chat)
         ? (SillyTavern_API_ACU.chat as Record<string, unknown>[])
         : []);
-    const currentInput = String(options.userInput ?? '').trim();
     const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(chat, currentInput);
 
     const recallResult = runHybridAlgoRecall_ACU({

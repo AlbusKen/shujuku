@@ -18,6 +18,7 @@ vi.mock('../../../src/presentation-v2/composables/useTaskActivity', () => ({
 
 import DeskPet from '../../../src/presentation-v2/components/DeskPet.vue';
 import DeskPetActionMenu from '../../../src/presentation-v2/components/DeskPetActionMenu.vue';
+import type { DeskPetMenuRecallView } from '../../../src/presentation-v2/components/desk-pet-action-menu';
 import NoticeBubble from '../../../src/presentation-v2/components/NoticeBubble.vue';
 import { useNoticeCarousel, type NoticeSlide } from '../../../src/presentation-v2/composables/useNoticeCarousel';
 import {
@@ -520,6 +521,84 @@ describe('DeskPetActionMenu 动作菜单', () => {
     expect(mobileMenu.menu.style.maxHeight).toBe('540px');
     expect(mobileMenu.menu.style.transform).toBe('translate3d(11px, 302px, 0)');
     expect(mobileMenu.menu.querySelector('.acu-desk-pet-menu__panel')?.classList.contains('is-recall-open')).toBe(true);
+  });
+
+  it('召回快照更新时自动重置已展开条目，且窄桌面窗口左右定位夹紧在视口内', async () => {
+    const recallRef = ref<DeskPetMenuRecallView>({
+      status: 'ready',
+      hint: '1 条',
+      metaLine: '混合算法 · 命中 1/10 条 · 普通模式 · 2ms · 15:40:00',
+      queryText: '第一轮查询',
+      emptyMessage: '',
+      errorMessage: '',
+      items: [
+        {
+          rowId: 'r1',
+          indexCode: 'AM0001',
+          timeSpan: 'Day 1',
+          location: '旧仓库',
+          summary: '第一轮概览',
+          chronicleText: '第一轮正文内容',
+          badgeLabel: '算法 0.88',
+          badgeTone: 'ranked',
+        },
+      ],
+    });
+    // 桌面窄窗 660x320：anchor 在中间偏左，左右空间均不足 340+10+8=358 且上下更窄，left/right 分支必须经 clampX 夹紧
+    const wrapper = mountComponent(
+      defineComponent({
+        setup() {
+          return () => h(DeskPetActionMenu, {
+            anchor: { x: 260, y: 120, width: 72, height: 72 },
+            viewportWidth: 660,
+            viewportHeight: 320,
+            latestRecall: recallRef.value,
+          });
+        },
+      }),
+      {},
+    );
+    await nextTick();
+    const menuEl = wrapper.querySelector<HTMLElement>('.acu-desk-pet-menu')!;
+    [...menuEl.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__action')][5].click();
+    await nextTick();
+
+    // 验证左右定位被夹紧在 [8, 660 - 340 - 8] = [8, 312]
+    const match = menuEl.style.transform.match(/translate3d\((-?\d+)px,\s*(-?\d+)px,\s*0\)/);
+    expect(match).not.toBeNull();
+    const posX = Number(match![1]);
+    expect(posX).toBeGreaterThanOrEqual(8);
+    expect(posX).toBeLessThanOrEqual(660 - 340 - 8);
+
+    // 展开第一轮条目
+    const head1 = menuEl.querySelector<HTMLButtonElement>('.acu-desk-pet-menu__recall-item-head')!;
+    head1.click();
+    await nextTick();
+    expect(menuEl.querySelector('.acu-desk-pet-menu__recall-body')?.textContent).toBe('第一轮正文内容');
+
+    // 切换到新一轮快照（即使包含相同 rowId），展开态应被自动重置
+    recallRef.value = {
+      status: 'ready',
+      hint: '1 条',
+      metaLine: '混合算法 · 命中 1/11 条 · 普通模式 · 3ms · 15:41:00',
+      queryText: '第二轮查询',
+      emptyMessage: '',
+      errorMessage: '',
+      items: [
+        {
+          rowId: 'r1',
+          indexCode: 'AM0001',
+          timeSpan: 'Day 1',
+          location: '旧仓库',
+          summary: '第二轮概览',
+          chronicleText: '第二轮正文内容',
+          badgeLabel: '算法 0.91',
+          badgeTone: 'ranked',
+        },
+      ],
+    };
+    await nextTick();
+    expect(menuEl.querySelector('.acu-desk-pet-menu__recall-body')).toBeNull();
   });
 
   it('追平执行中禁用追平按钮，确认卡替换动作列表', async () => {

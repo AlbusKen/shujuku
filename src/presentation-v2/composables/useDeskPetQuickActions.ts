@@ -9,9 +9,10 @@
  */
 import { computed, onScopeDispose, ref, type ComputedRef, type Ref } from 'vue';
 import { topLevelWindow_ACU } from '../../shared/env';
-import { beginNoticeTask_ACU, getNoticeHubSnapshot_ACU, notify_ACU } from '../../shared/notice-hub';
-import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
+import { beginNoticeTask_ACU, getNoticeHubSnapshot_ACU, notify_ACU, subscribeNoticeHub_ACU } from '../../shared/notice-hub';
+import { notifyTableDataUpdated_ACU, subscribeTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { subscribeChatConfigurationChanges_ACU } from '../../shared/chat-configuration-change';
+import { subscribeChatRuntimeReloaded_ACU } from '../../shared/chat-runtime-reload-signal';
 import { logError_ACU } from '../../shared/utils';
 import { formatErrorDetail, formatManualUpdateDiagnosticMessage } from '../copy/error-enum-labels';
 import {
@@ -132,15 +133,33 @@ function buildRecallBadge(
   return { badgeLabel: `算法${scoreText}`, badgeTone: 'ranked' };
 }
 
+function normalizeRecallItemRowId(rowId: string, indexCode: string, fallbackIndex: number): string {
+  const trimmedRowId = String(rowId || '').trim();
+  if (trimmedRowId) return trimmedRowId;
+  const trimmedCode = String(indexCode || '').trim();
+  if (trimmedCode) return `code-${trimmedCode}-${fallbackIndex + 1}`;
+  return `row-${fallbackIndex + 1}`;
+}
+
+function formatRecallIndexCode(indexCode: string, rowId: string, fallbackIndex: number): string {
+  const trimmedCode = String(indexCode || '').trim();
+  if (trimmedCode) return trimmedCode;
+  const trimmedRowId = String(rowId || '').trim();
+  if (trimmedRowId) return `#${trimmedRowId}`;
+  return `#${fallbackIndex + 1}`;
+}
+
 function matchesRecallScope(
   snapshot: { chatFileIdentifier?: string; isolationKey?: string } | null,
   activeChatId: string,
   activeIsolationKey: string,
 ): boolean {
   if (!snapshot) return false;
-  const snapshotChatId = String(snapshot.chatFileIdentifier || '');
-  const snapshotIsolationKey = String(snapshot.isolationKey || '');
-  if (snapshotChatId && activeChatId && snapshotChatId !== activeChatId) return false;
+  const normalizedActiveChatId = String(activeChatId || '').trim();
+  const normalizedSnapshotChatId = String(snapshot.chatFileIdentifier ?? '').trim();
+  if (!normalizedActiveChatId || !normalizedSnapshotChatId) return false;
+  if (normalizedSnapshotChatId !== normalizedActiveChatId) return false;
+  const snapshotIsolationKey = String(snapshot.isolationKey ?? '');
   if (snapshot.isolationKey !== undefined && snapshotIsolationKey !== activeIsolationKey) return false;
   return true;
 }
@@ -166,11 +185,12 @@ function buildHybridDeskPetRecallView(
   }
 
   const rawItems: DeskPetMenuRecallItem[] = Array.isArray(snapshot.selectedItems)
-    ? snapshot.selectedItems.map((item) => {
+    ? snapshot.selectedItems.map((item, index) => {
         const badge = buildRecallBadge(item.selectionReason, item.finalScore, snapshot.belowThreshold);
+        const rowId = normalizeRecallItemRowId(item.rowId, item.indexCode, index);
         return {
-          rowId: item.rowId,
-          indexCode: item.indexCode || `#${item.rowId}`,
+          rowId,
+          indexCode: formatRecallIndexCode(item.indexCode, item.rowId, index),
           timeSpan: item.timeSpan || '',
           location: item.location || '',
           summary: item.summary || '',
@@ -180,11 +200,12 @@ function buildHybridDeskPetRecallView(
       })
     : snapshot.topCandidates
         .filter((candidate) => candidate.selected)
-        .map((candidate) => {
+        .map((candidate, index) => {
           const badge = buildRecallBadge(candidate.selectionReason, candidate.finalScore, snapshot.belowThreshold);
+          const rowId = normalizeRecallItemRowId(candidate.rowId, candidate.indexCode, index);
           return {
-            rowId: candidate.rowId,
-            indexCode: candidate.indexCode || `#${candidate.rowId}`,
+            rowId,
+            indexCode: formatRecallIndexCode(candidate.indexCode, candidate.rowId, index),
             timeSpan: '',
             location: '',
             summary: candidate.summary || '',
@@ -248,11 +269,12 @@ function buildVectorDeskPetRecallView(
     };
   }
 
-  const rawItems: DeskPetMenuRecallItem[] = snapshot.selectedItems.map((item) => {
+  const rawItems: DeskPetMenuRecallItem[] = snapshot.selectedItems.map((item, index) => {
     const badge = buildVectorRecallBadge(item, snapshot.belowThreshold);
+    const rowId = normalizeRecallItemRowId(item.rowId, item.indexCode, index);
     return {
-      rowId: item.rowId,
-      indexCode: item.indexCode || `#${item.rowId}`,
+      rowId,
+      indexCode: formatRecallIndexCode(item.indexCode, item.rowId, index),
       timeSpan: item.timeSpan || '',
       location: item.location || '',
       summary: item.summary || '',
@@ -363,8 +385,20 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   const unsubscribeVectorRecall = subscribeVectorTableRecallDiagnostic_ACU(() => {
     recallVersion.value += 1;
   });
-  const unsubscribeChatConfig = subscribeChatConfigurationChanges_ACU((source) => {
-    if (source === 'fill-mode') {
+  const unsubscribeChatConfig = subscribeChatConfigurationChanges_ACU(() => {
+    recallVersion.value += 1;
+  });
+  const unsubscribeChatReload = subscribeChatRuntimeReloaded_ACU(() => {
+    recallVersion.value += 1;
+  });
+  const unsubscribeTableDataUpdated = subscribeTableDataUpdated_ACU(() => {
+    recallVersion.value += 1;
+  });
+  let lastSettingsVersion = getNoticeHubSnapshot_ACU().settingsVersion;
+  const unsubscribeNoticeHub = subscribeNoticeHub_ACU(() => {
+    const nextSettingsVersion = getNoticeHubSnapshot_ACU().settingsVersion;
+    if (nextSettingsVersion !== lastSettingsVersion) {
+      lastSettingsVersion = nextSettingsVersion;
       recallVersion.value += 1;
     }
   });
@@ -641,6 +675,9 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     unsubscribeHybridRecall();
     unsubscribeVectorRecall();
     unsubscribeChatConfig();
+    unsubscribeChatReload();
+    unsubscribeTableDataUpdated();
+    unsubscribeNoticeHub();
     cancelCatchUp();
     if (abortController && !abortController.signal.aborted) abortController.abort();
     abortController = null;

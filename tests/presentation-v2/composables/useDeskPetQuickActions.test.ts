@@ -108,7 +108,7 @@ async function importQuickActions() {
   }));
 
   const { useDeskPetQuickActions } = await import('../../../src/presentation-v2/composables/useDeskPetQuickActions');
-  const { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU, beginNoticeTask_ACU } = await import('../../../src/shared/notice-hub');
+  const { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU, beginNoticeTask_ACU, notifyNoticeSettingsChanged_ACU } = await import('../../../src/shared/notice-hub');
   const {
     clearLastHybridAlgoRecallDiagnostic_ACU,
     setLastHybridAlgoRecallDiagnostic_ACU,
@@ -118,6 +118,8 @@ async function importQuickActions() {
     setLastVectorTableRecallDiagnostic_ACU,
   } = await import('../../../src/service/vector/summary-vector-index-recall-status');
   const { notifyChatConfigurationChanged_ACU } = await import('../../../src/shared/chat-configuration-change');
+  const { notifyChatRuntimeReloaded_ACU } = await import('../../../src/shared/chat-runtime-reload-signal');
+  const { notifyTableDataUpdated_ACU } = await import('../../../src/shared/table-data-update-signal');
   __resetNoticeHubForTests_ACU();
   clearLastHybridAlgoRecallDiagnostic_ACU();
   clearLastVectorTableRecallDiagnostic_ACU();
@@ -141,6 +143,9 @@ async function importQuickActions() {
     setLastVectorTableRecallDiagnostic_ACU,
     clearLastVectorTableRecallDiagnostic_ACU,
     notifyChatConfigurationChanged_ACU,
+    notifyChatRuntimeReloaded_ACU,
+    notifyNoticeSettingsChanged_ACU,
+    notifyTableDataUpdated_ACU,
   };
 }
 
@@ -422,6 +427,99 @@ describe('useDeskPetQuickActions', () => {
 
     clearLastHybridAlgoRecallDiagnostic_ACU();
     clearLastVectorTableRecallDiagnostic_ACU();
+    scope.stop();
+  });
+
+  it('matchesRecallScope 在任一侧 chatFileIdentifier 为空时严格判不等，且聊天重载/隔离切换自动刷新', async () => {
+    const {
+      actions,
+      runtime,
+      scope,
+      setLastHybridAlgoRecallDiagnostic_ACU,
+      clearLastHybridAlgoRecallDiagnostic_ACU,
+      notifyChatRuntimeReloaded_ACU,
+      notifyNoticeSettingsChanged_ACU,
+    } = await importQuickActions();
+
+    let activeIso = 'iso-1';
+    runtime.getCurrentIsolationKey_ACU = () => activeIso;
+    runtime.currentChatFileIdentifier_ACU = 'chat-a';
+
+    setLastHybridAlgoRecallDiagnostic_ACU({
+      timestamp: Date.now(),
+      mode: 'normal',
+      belowThreshold: false,
+      totalRowCount: 4,
+      selectedCount: 1,
+      blueLightCount: 1,
+      elapsedMs: 1.5,
+      queryText: '测试作用域隔离',
+      chatFileIdentifier: 'chat-a',
+      isolationKey: 'iso-1',
+      selectedIndexCodes: [''],
+      selectedRowIds: [''],
+      recentFixedRowIds: [],
+      rankedRowIds: [''],
+      selectedItems: [
+        {
+          rowId: '',
+          indexCode: '',
+          timeSpan: '2026-03-16',
+          location: '书房',
+          summary: '缺省编号条目的回退校验',
+          chronicleText: '正文内容',
+          finalScore: 0.72,
+          selectionReason: 'ranked',
+        },
+      ],
+      topCandidates: [],
+    });
+
+    // indexCode 与 rowId 均缺省时不得渲染孤立 "#"，rowId 也不得为空串
+    expect(actions.latestRecall.value?.status).toBe('ready');
+    expect(actions.latestRecall.value?.items[0].rowId).toBe('row-1');
+    expect(actions.latestRecall.value?.items[0].indexCode).toBe('#1');
+
+    // 退出到无活动聊天页（activeChatId === ''）：严格判不等，绝不泄漏旧聊天快照
+    runtime.currentChatFileIdentifier_ACU = '';
+    notifyChatRuntimeReloaded_ACU('');
+    expect(actions.latestRecall.value?.status).toBe('empty');
+
+    // 恢复到 chat-a，再切换隔离作用域并通过设置变更通知自动刷新（无需手动 refreshRecall）
+    runtime.currentChatFileIdentifier_ACU = 'chat-a';
+    notifyChatRuntimeReloaded_ACU('chat-a');
+    expect(actions.latestRecall.value?.status).toBe('ready');
+
+    activeIso = 'iso-2';
+    notifyNoticeSettingsChanged_ACU();
+    expect(actions.latestRecall.value?.status).toBe('empty');
+
+    // 快照侧 chatFileIdentifier 为空时，无论当前聊天非空还是为空均不得匹配
+    activeIso = 'iso-1';
+    setLastHybridAlgoRecallDiagnostic_ACU({
+      timestamp: Date.now(),
+      mode: 'normal',
+      belowThreshold: false,
+      totalRowCount: 1,
+      selectedCount: 1,
+      elapsedMs: 1,
+      queryText: '空聊天ID快照',
+      chatFileIdentifier: '',
+      isolationKey: 'iso-1',
+      selectedIndexCodes: ['AM0001'],
+      selectedRowIds: ['1'],
+      recentFixedRowIds: [],
+      rankedRowIds: ['1'],
+      selectedItems: [],
+      topCandidates: [],
+    });
+    expect(actions.latestRecall.value?.status).toBe('empty');
+
+    runtime.currentChatFileIdentifier_ACU = '';
+    notifyChatRuntimeReloaded_ACU('');
+    expect(actions.latestRecall.value?.status).toBe('empty');
+
+    clearLastHybridAlgoRecallDiagnostic_ACU();
     scope.stop();
   });
 });
