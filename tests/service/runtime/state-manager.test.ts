@@ -42,6 +42,7 @@ import {
   recordGenerationContext_ACU,
   discardGenerationContextBySeq_ACU,
   isQuietLikeGeneration_ACU,
+  isContentGenerationContext_ACU,
   hasActiveContentGeneration_ACU,
   isRecentUserSend_ACU,
   shouldProcessPlotForGeneration_ACU,
@@ -260,6 +261,145 @@ describe('recordGenerationContext_ACU', () => {
     expect(hasActiveContentGeneration_ACU()).toBe(false);
     expect(consumeGenerationContextForEnded_ACU()).toBeNull();
     expect(discardLatestGenerationContext_ACU()).toBeNull();
+  });
+
+  it('isContentGenerationContext_ACU 统一区分正文生成与后台生成', () => {
+    const content = recordGenerationContext_ACU('normal', {}, false);
+    const quiet = recordGenerationContext_ACU('quiet', {}, false);
+    const quietPrompt = recordGenerationContext_ACU('normal', { quiet_prompt: '后台提示' }, false);
+    const dryRun = recordGenerationContext_ACU('normal', {}, true);
+    const automatic = recordGenerationContext_ACU('normal', { automatic_trigger: true }, false);
+
+    expect(isContentGenerationContext_ACU(content)).toBe(true);
+    expect(isContentGenerationContext_ACU(quiet)).toBe(false);
+    expect(isContentGenerationContext_ACU(quietPrompt)).toBe(false);
+    expect(isContentGenerationContext_ACU(dryRun)).toBe(false);
+    expect(isContentGenerationContext_ACU(automatic)).toBe(false);
+  });
+
+  describe('工具调用递归重入与正文上下文残留清理', () => {
+    it.each([2, 3])('递归重入 %d 次正文生成仅配对 1 次结束时清空残留正文，且下一条发送正常触发剧情推进', count => {
+      _set_settings_ACU({ plotSettings: { enabled: true } });
+      mockGetChatArray.mockReturnValue([{ is_user: false, mes: '开场' }]);
+
+      markUserSendIntent_ACU();
+      const contexts = Array.from({ length: count }, () => recordGenerationContext_ACU('normal', {}, false));
+      expect(contexts[0].userSendIntent).toBe(true);
+      for (const reentrant of contexts.slice(1)) {
+        expect(reentrant.userSendIntent).toBe(false);
+      }
+      expect(hasActiveContentGeneration_ACU()).toBe(true);
+
+      const latest = contexts[contexts.length - 1];
+      expect(consumeGenerationContextForEnded_ACU()).toBe(latest);
+      expect(generationGate_ACU.activeGenerations).toEqual([]);
+      expect(hasActiveContentGeneration_ACU()).toBe(false);
+
+      markUserSendIntent_ACU();
+      expect(generationGate_ACU.userSendIntentArmed).toBe(true);
+      const next = recordGenerationContext_ACU('normal', {}, false);
+      expect(next.userSendIntent).toBe(true);
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false, next)).toEqual({
+        process: true,
+        reason: 'fresh_send_intent',
+      });
+    });
+
+    it('混合嵌套 [content#1, quiet#1, content#2] 正文结束 1 次清除残留正文并保留后台上下文', () => {
+      _set_settings_ACU({ plotSettings: { enabled: true } });
+      mockGetChatArray.mockReturnValue([{ is_user: false, mes: '开场' }]);
+
+      markUserSendIntent_ACU();
+      const content1 = recordGenerationContext_ACU('normal', {}, false);
+      const quiet1 = recordGenerationContext_ACU('quiet', {}, false);
+      const dryRun1 = recordGenerationContext_ACU('normal', {}, true);
+      const auto1 = recordGenerationContext_ACU('normal', { automatic_trigger: true }, false);
+      const content2 = recordGenerationContext_ACU('normal', {}, false);
+
+      expect(content1.userSendIntent).toBe(true);
+      expect(content2.userSendIntent).toBe(false);
+      expect(consumeGenerationContextForEnded_ACU()).toBe(content2);
+      expect(generationGate_ACU.activeGenerations).toEqual([quiet1, dryRun1, auto1]);
+      expect(hasActiveContentGeneration_ACU()).toBe(false);
+
+      markUserSendIntent_ACU();
+      expect(generationGate_ACU.userSendIntentArmed).toBe(true);
+      const next = recordGenerationContext_ACU('normal', {}, false);
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false, next)).toEqual({
+        process: true,
+        reason: 'fresh_send_intent',
+      });
+    });
+
+    it('混合嵌套 [content#1, content#2, quiet#1] 先结束 quiet 不解除正文门控，再结束正文 1 次即清空所有正文上下文', () => {
+      markUserSendIntent_ACU();
+      const content1 = recordGenerationContext_ACU('normal', {}, false);
+      const content2 = recordGenerationContext_ACU('normal', {}, false);
+      const quiet1 = recordGenerationContext_ACU('quiet', {}, false);
+
+      expect(consumeGenerationContextForEnded_ACU()).toBe(quiet1);
+      expect(generationGate_ACU.activeGenerations).toEqual([content1, content2]);
+      expect(hasActiveContentGeneration_ACU()).toBe(true);
+
+      // 真实在途正文未结束前，新发送意图仍被拒绝（保留 #85 保护）。
+      markUserSendIntent_ACU();
+      expect(generationGate_ACU.userSendIntentArmed).toBe(false);
+
+      expect(consumeGenerationContextForEnded_ACU()).toBe(content2);
+      expect(generationGate_ACU.activeGenerations).toEqual([]);
+      expect(hasActiveContentGeneration_ACU()).toBe(false);
+    });
+
+    it('停止路径 [content#1, content#2] 调用 1 次 discardLatestGenerationContext_ACU 清空残留正文且后续发送恢复', () => {
+      _set_settings_ACU({ plotSettings: { enabled: true } });
+      mockGetChatArray.mockReturnValue([{ is_user: false, mes: '开场' }]);
+
+      markUserSendIntent_ACU();
+      const content1 = recordGenerationContext_ACU('normal', {}, false);
+      const content2 = recordGenerationContext_ACU('normal', {}, false);
+      expect(content1.userSendIntent).toBe(true);
+      expect(content2.userSendIntent).toBe(false);
+
+      expect(discardLatestGenerationContext_ACU()).toBe(content2);
+      expect(generationGate_ACU.activeGenerations).toEqual([]);
+      expect(hasActiveContentGeneration_ACU()).toBe(false);
+
+      markUserSendIntent_ACU();
+      expect(generationGate_ACU.userSendIntentArmed).toBe(true);
+      const next = recordGenerationContext_ACU('normal', {}, false);
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false, next)).toEqual({
+        process: true,
+        reason: 'fresh_send_intent',
+      });
+    });
+
+    it('停止路径 [content#1, quiet#1, content#2] 清空残留正文并保留后台上下文，停止后台不解除在途正文', () => {
+      _set_settings_ACU({ plotSettings: { enabled: true } });
+      mockGetChatArray.mockReturnValue([{ is_user: false, mes: '开场' }]);
+
+      markUserSendIntent_ACU();
+      const content1 = recordGenerationContext_ACU('normal', {}, false);
+      const quiet1 = recordGenerationContext_ACU('quiet', {}, false);
+      const content2 = recordGenerationContext_ACU('normal', {}, false);
+      expect(content1.userSendIntent).toBe(true);
+
+      expect(discardLatestGenerationContext_ACU()).toBe(content2);
+      expect(generationGate_ACU.activeGenerations).toEqual([quiet1]);
+      expect(hasActiveContentGeneration_ACU()).toBe(false);
+
+      markUserSendIntent_ACU();
+      const next = recordGenerationContext_ACU('normal', {}, false);
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false, next)).toEqual({
+        process: true,
+        reason: 'fresh_send_intent',
+      });
+
+      // 补充校验：若栈顶是后台生成，停止它不误清更早的正文上下文。
+      const quiet2 = recordGenerationContext_ACU('quiet', {}, false);
+      expect(discardLatestGenerationContext_ACU()).toBe(quiet2);
+      expect(generationGate_ACU.activeGenerations).toEqual([quiet1, next]);
+      expect(hasActiveContentGeneration_ACU()).toBe(true);
+    });
   });
 
 });
