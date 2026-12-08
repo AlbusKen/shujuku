@@ -210,7 +210,19 @@ describe('flight-mode-transition', () => {
 
     await expect(setCurrentChatFillMode_ACU('llm', { confirmIrreversibleChange: true, confirmTemplateScopeChange: true }))
       .resolves.toEqual({ ok: true, mode: 'llm', changed: true });
-    expect(await setCurrentChatFillMode_ACU('classic')).toMatchObject({ ok: false, reason: 'classic_locked' });
+    // 纪要行超出近期窗口（16 > 15）再切回经典时，不再永久锁死，而是要求确认补充大总结
+    h.tableData.sheet_chronicle.content = [['row_id'], ...Array.from({ length: 16 }, (_, i) => [String(i + 1)])];
+    expect(await setCurrentChatFillMode_ACU('classic')).toMatchObject({
+      ok: false,
+      reason: 'backfill_confirmation_required',
+      targetMode: 'classic',
+      backfillInfo: expect.objectContaining({
+        kind: 'classic_big_summary',
+        missingCount: 1,
+        totalChronicleRows: 16,
+        recentLimit: 15,
+      }),
+    });
     expect(h.commit).toHaveBeenCalledWith(expect.any(Object), expect.objectContaining({
       source: 'flight_mode_disable',
       hardDeleteMissingSheets: true,

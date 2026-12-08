@@ -68,8 +68,13 @@ export type HybridAlgoModeTransitionResult_ACU = {
   blockers?: string[];
 };
 
+export interface EnableHybridAlgoModeOptions_ACU {
+  /** 允许在已有纪要行时启用（由模式切换流程确认或补充后传入）。默认 false 保持原有 fail-closed 行为。 */
+  allowNonEmptyChronicle?: boolean;
+}
+
 export interface DisableHybridAlgoModeOptions_ACU {
-  /** 纪要表已有数据时必须显式二次确认：切出后将隐藏「召回标签」列且无法再切回。 */
+  /** 纪要表已有数据时必须显式二次确认：切出后将隐藏「召回标签」列且保留历史标签数据。 */
   confirmIrreversibleChange?: boolean;
   /** 用户已明确确认：停用将按 archive 恢复模板，并覆盖启用后对该会话模板的修改。 */
   confirmTemplateScopeChange?: boolean;
@@ -468,7 +473,9 @@ async function clearPendingEnableBestEffort_ACU(): Promise<void> {
   }
 }
 
-export async function enableHybridAlgoMode_ACU(): Promise<HybridAlgoModeTransitionResult_ACU> {
+export async function enableHybridAlgoMode_ACU(
+  options: EnableHybridAlgoModeOptions_ACU = {},
+): Promise<HybridAlgoModeTransitionResult_ACU> {
   const currentState = getCurrentHybridAlgoModeState_ACU();
   if (currentState.enabled) return { ok: true, reason: 'already_enabled' };
 
@@ -516,7 +523,9 @@ export async function enableHybridAlgoMode_ACU(): Promise<HybridAlgoModeTransiti
     return { ok: true, reason: 'recovered_pending_enable', chronicleRowCount: rowCount };
   }
 
-  const check = canEnableHybridAlgoMode_ACU(currentJsonTableData_ACU);
+  const check = canEnableHybridAlgoMode_ACU(currentJsonTableData_ACU, {
+    allowNonEmptyChronicle: options.allowNonEmptyChronicle === true,
+  });
   if (!check.canEnable) {
     return { ok: false, reason: check.reason, chronicleRowCount: check.chronicleRowCount };
   }
@@ -615,6 +624,28 @@ export async function enableHybridAlgoMode_ACU(): Promise<HybridAlgoModeTransiti
   }
 
   return { ok: true, chronicleRowCount: check.chronicleRowCount };
+}
+
+/** 预判停用混合算法模式时是否需要 template_scope_changed 确认（供切换前门控避免浪费 LLM 补充调用）。 */
+export function needsTemplateScopeConfirmationToDisableHybridAlgo_ACU(
+  options: Pick<DisableHybridAlgoModeOptions_ACU, 'preserveReplacedTemplate'> = {},
+): boolean {
+  const currentState = getCurrentHybridAlgoModeState_ACU();
+  if (!currentState.enabled) return false;
+  const archive = currentState.archive;
+  const enabledTemplateStr = String(archive?.enabledTemplateStr || '');
+  const currentTemplateStr = getCurrentEffectiveTemplateText_ACU();
+  const templateChanged = !!(enabledTemplateStr && currentTemplateStr && enabledTemplateStr !== currentTemplateStr);
+  if (!templateChanged) return false;
+  if (options.preserveReplacedTemplate) {
+    const currentTemplate = parseEffectiveTemplate_ACU();
+    const templateChronicle = findChronicleSheetForHybridAlgo_ACU(currentTemplate);
+    const runtimeChronicle = findChronicleSheetForHybridAlgo_ACU(currentJsonTableData_ACU);
+    const hasRecallInTemplate = !!(templateChronicle && sheetHasRecallTagColumn_ACU(templateChronicle.sheet));
+    const hasRecallInData = !!(runtimeChronicle && sheetHasRecallTagColumn_ACU(runtimeChronicle.sheet));
+    if (currentTemplate && !hasRecallInTemplate && !hasRecallInData) return false;
+  }
+  return true;
 }
 
 export async function disableHybridAlgoMode_ACU(

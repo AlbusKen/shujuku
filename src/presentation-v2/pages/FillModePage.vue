@@ -74,6 +74,10 @@
           </p>
         </div>
 
+        <AcuMessage v-if="formFillMode.backfillProgressText" kind="info" data-acu-fill-mode-backfill-progress="1">
+          {{ formFillMode.backfillProgressText }}
+        </AcuMessage>
+
         <AcuMessage v-if="formFillMode.saveError" kind="error">
           {{ formFillMode.saveError }}
         </AcuMessage>
@@ -204,6 +208,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, watch } from "vue";
+import type { SetChatFillModeOptions_ACU } from "../../service/fill-mode/fill-mode-chat-switch";
 import { subscribeChatConfigurationChanges_ACU } from "../../shared/chat-configuration-change";
 import AcuButton from "../components/_lib/AcuButton.vue";
 import AcuFormRow from "../components/_lib/AcuFormRow.vue";
@@ -299,32 +304,54 @@ function isFillMode(value: string): value is FillMode {
 
 async function selectFillMode(value: string): Promise<void> {
   if (!isFillMode(value)) return;
-  const options = { confirmIrreversibleChange: false, confirmTemplateScopeChange: false };
+  const options: SetChatFillModeOptions_ACU = {
+    confirmIrreversibleChange: false,
+    confirmTemplateScopeChange: false,
+  };
   let result = await formFillMode.selectMode(value, options);
-  if ("reason" in result && result.reason === "irreversible_confirmation_required") {
-    const leaveCopy = result.currentMode === "hybrid_algo"
-      ? fillModeCopy.leaveHybridAlgo
-      : fillModeCopy.leaveClassic;
-    const confirmed = await dialogStore.confirm({
-      title: leaveCopy.title,
-      message: leaveCopy.message(FILL_MODE_INTROS[value].label),
-      confirmLabel: leaveCopy.confirmLabel,
-      confirmVariant: "danger",
-    });
-    if (!confirmed) return;
-    options.confirmIrreversibleChange = true;
-    result = await formFillMode.selectMode(value, options);
-  }
-  if ("reason" in result && result.reason === "template_scope_changed") {
-    const confirmed = await dialogStore.confirm({
-      title: fillModeCopy.templateChanged.title,
-      message: fillModeCopy.templateChanged.message,
-      confirmLabel: fillModeCopy.templateChanged.confirmLabel,
-      confirmVariant: "danger",
-    });
-    if (!confirmed) return;
-    options.confirmTemplateScopeChange = true;
-    result = await formFillMode.selectMode(value, options);
+  for (let step = 0; step < 4 && "reason" in result; step += 1) {
+    if (result.reason === "irreversible_confirmation_required" && !options.confirmIrreversibleChange) {
+      const leaveCopy = result.currentMode === "hybrid_algo"
+        ? fillModeCopy.leaveHybridAlgo
+        : fillModeCopy.leaveClassic;
+      const confirmed = await dialogStore.confirm({
+        title: leaveCopy.title,
+        message: leaveCopy.message(FILL_MODE_INTROS[value].label),
+        confirmLabel: leaveCopy.confirmLabel,
+        confirmVariant: "danger",
+      });
+      if (!confirmed) return;
+      options.confirmIrreversibleChange = true;
+      result = await formFillMode.selectMode(value, options);
+      continue;
+    }
+    if (result.reason === "backfill_confirmation_required" && !options.confirmBackfill) {
+      const backfillCopy = result.backfillInfo?.kind === "classic_big_summary"
+        ? fillModeCopy.backfillClassic
+        : fillModeCopy.backfillHybridAlgo;
+      const confirmed = await dialogStore.confirm({
+        title: backfillCopy.title,
+        message: backfillCopy.message(result.backfillInfo),
+        confirmLabel: backfillCopy.confirmLabel,
+      });
+      if (!confirmed) return;
+      options.confirmBackfill = true;
+      result = await formFillMode.selectMode(value, options);
+      continue;
+    }
+    if (result.reason === "template_scope_changed" && !options.confirmTemplateScopeChange) {
+      const confirmed = await dialogStore.confirm({
+        title: fillModeCopy.templateChanged.title,
+        message: fillModeCopy.templateChanged.message,
+        confirmLabel: fillModeCopy.templateChanged.confirmLabel,
+        confirmVariant: "danger",
+      });
+      if (!confirmed) return;
+      options.confirmTemplateScopeChange = true;
+      result = await formFillMode.selectMode(value, options);
+      continue;
+    }
+    break;
   }
   if ("reason" in result) {
     await dialogStore.alert({

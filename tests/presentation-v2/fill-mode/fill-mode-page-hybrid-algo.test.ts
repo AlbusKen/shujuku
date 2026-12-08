@@ -432,4 +432,55 @@ describe('FillModePage · 混合算法召回（实验）', () => {
     expect(profileRepo.globalMeta_ACU.formFillPreferencesGlobal.selectedMode).toBe('hybrid_algo');
     mount.__resetAcuV2MountForTests();
   });
+
+  it('切入 hybrid_algo 或 classic 缺少对应内容时先弹出补充确认框，取消不切换、确认后携 confirmBackfill 完成切换', async () => {
+    const backfillInfo = {
+      kind: 'hybrid_algo_recall_tags' as const,
+      missingCount: 4,
+      totalChronicleRows: 6,
+      batchCount: 1,
+      concurrency: 1,
+    };
+    const { mount, setCurrentChatFillMode } = await mountFillModePage({
+      initialMode: 'llm',
+      onSelectMode: async (mode, options) => {
+        if (mode === 'hybrid_algo' && !options.confirmBackfill) {
+          return {
+            ok: false,
+            reason: 'backfill_confirmation_required',
+            currentMode: 'llm',
+            targetMode: 'hybrid_algo',
+            backfillInfo,
+          };
+        }
+        return { ok: true, mode, changed: true };
+      },
+    });
+
+    // 1) 点击切入 hybrid_algo -> 弹出补充确认框 -> 取消不切换
+    await clickModeOption(FILL_MODE_INTROS.hybrid_algo.label);
+    const dialog = await waitForDialog();
+    expect(dialog.textContent).toContain(fillModeCopy.backfillHybridAlgo.title);
+    expect(dialog.textContent).toContain('其中 4 条缺少有效的「召回标签」');
+    await clickDialogButton('取消');
+    expect(setCurrentChatFillMode).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[data-acu-fill-mode-intro="llm"]')).not.toBeNull();
+
+    // 2) 再次点击并确认 -> 携带 confirmBackfill: true 完成切换
+    await clickModeOption(FILL_MODE_INTROS.hybrid_algo.label);
+    await clickDialogButton(fillModeCopy.backfillHybridAlgo.confirmLabel);
+    expect(setCurrentChatFillMode).toHaveBeenCalledTimes(3);
+    expect(setCurrentChatFillMode.mock.calls[2][0]).toBe('hybrid_algo');
+    expect(setCurrentChatFillMode.mock.calls[2][1]).toMatchObject({
+      confirmBackfill: true,
+    });
+    expect(document.querySelector('[data-acu-fill-mode-intro="hybrid_algo"]')).not.toBeNull();
+
+    // 文案不再包含过时的「不能切回 / 无法再切回」限制说法
+    expect(fillModeCopy.leaveClassic.message('混合算法召回（实验）')).not.toContain('不能再切回');
+    expect(fillModeCopy.leaveHybridAlgo.message('经典表格模式')).not.toContain('无法再切回');
+    expect(fillModeCopy.panels.mode.selectHint).not.toContain('其他模式不能切换到经典模式');
+
+    mount.__resetAcuV2MountForTests();
+  });
 });

@@ -147,16 +147,22 @@ export function countVisibleChronicleRows_ACU(tableData: any = currentJsonTableD
   return chronicle.content.slice(1).filter((row: any) => Array.isArray(row) && !hidden.has(String(row[0] ?? '').trim())).length;
 }
 
+export interface CanEnableFlightModeOptions_ACU {
+  /** 允许在可见纪要超出近期窗口时启用（由模式切换流程配合大总结补充确认后开启）。默认 false。 */
+  allowOverflowChronicle?: boolean;
+}
+
 /** 启用门槛与大总结提示词中的条数共用经典模式 recentChronicleRows。 */
 export function canEnableFlightMode_ACU(
   tableData: any = currentJsonTableData_ACU,
   maxVisibleRows: number = getClassicRecentChronicleRows_ACU(),
+  options: CanEnableFlightModeOptions_ACU = {},
 ): FlightModeEnableCheck_ACU {
   if (!getChronicleSheet_ACU(tableData)) {
     return { canEnable: false, visibleChronicleRowCount: 0, reason: 'chronicle_not_found' };
   }
   const visibleChronicleRowCount = countVisibleChronicleRows_ACU(tableData);
-  if (visibleChronicleRowCount > maxVisibleRows) {
+  if (visibleChronicleRowCount > maxVisibleRows && options.allowOverflowChronicle !== true) {
     return { canEnable: false, visibleChronicleRowCount, reason: 'too_many_visible_chronicle_rows' };
   }
   return { canEnable: true, visibleChronicleRowCount };
