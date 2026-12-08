@@ -421,7 +421,15 @@ export function absorbChatCompletionEvent_ACU(state: ChatTurnAccumulator_ACU, js
   const delta = choice?.delta && typeof choice.delta === 'object' ? choice.delta as Record<string, unknown> : undefined;
   const message = choice?.message && typeof choice.message === 'object' ? choice.message as Record<string, unknown> : undefined;
   const packet = delta ?? message;
-  if (packet && typeof packet.content === 'string') state.content += packet.content;
+  if (packet && typeof packet.content === 'string') {
+    state.content += packet.content;
+  } else if (packet && Array.isArray(packet.content)) {
+    for (const part of packet.content) {
+      if (part && typeof part === 'object' && (part as Record<string, unknown>).type === 'text' && typeof (part as Record<string, unknown>).text === 'string') {
+        state.content += (part as Record<string, unknown>).text as string;
+      }
+    }
+  }
   const listed = packet?.tool_calls;
   if (Array.isArray(listed)) {
     listed.forEach((raw, fallback) => absorbOpenAiToolCall_ACU(state, raw, fallback));
@@ -493,15 +501,23 @@ export function chatTurnFromJson_ACU(data: unknown): { turn: AiChatTurn_ACU; usa
   const state = accumulator_ACU();
   absorbChatCompletionEvent_ACU(state, data);
   if (typeof data === 'string') state.content = data;
-  else if (data && typeof data === 'object' && typeof (data as { content?: unknown }).content === 'string' && !state.content) {
-    state.content = (data as { content: string }).content;
+  else if (data && typeof data === 'object' && !state.content) {
+    const rawContent = (data as { content?: unknown }).content;
+    if (typeof rawContent === 'string') {
+      state.content = rawContent;
+    } else if (Array.isArray(rawContent)) {
+      state.content = rawContent
+        .filter((part: any) => part && part.type === 'text' && typeof part.text === 'string')
+        .map((part: any) => part.text)
+        .join('');
+    }
   }
   return { turn: finishChatTurn_ACU(state), usage: state.usage };
 }
 
 export async function readFetchChatTurn_ACU(response: { headers?: { get(name: string): string | null }; json: () => Promise<unknown>; body?: { getReader(): ReadableStreamDefaultReader<Uint8Array> } }, streaming: boolean, signal?: AbortSignal | null, requireComplete = false, onTextPreview?: (body: string) => void): Promise<{ turn: AiChatTurn_ACU; usage: unknown }> {
-  const contentType = response.headers?.get('content-type') ?? '';
-  if ((!streaming || requireComplete && contentType.includes('application/json')) && !contentType.includes('text/event-stream')) {
+  const contentType = (response.headers?.get('content-type') ?? '').toLowerCase();
+  if ((!streaming || contentType.includes('application/json')) && !contentType.includes('text/event-stream')) {
     const json = await response.json();
     throwIfAborted_ACU(signal);
     if (requireComplete) {
@@ -510,6 +526,9 @@ export async function readFetchChatTurn_ACU(response: { headers?: { get(name: st
       if (Array.isArray(record.content)) {
         return chatTurnFromJson_ACU({ content: record.content.filter((part: any) => part?.type === 'text').map((part: any) => part.text).join(''), usage: record.usage });
       }
+    } else if (json && typeof json === 'object' && !Array.isArray(json) && (json as Record<string, any>).error) {
+      const detail = describeCompleteResponseUpstreamError_ACU(json as Record<string, any>);
+      throw new Error(`API请求失败: ${detail || '上游返回错误'}`);
     }
     return chatTurnFromJson_ACU(json);
   }

@@ -505,5 +505,38 @@ describe('prompt-prepare T15 hardening', () => {
       const result = await prepareAIInput_ACU([], 'full', [chronicleKey], { tableData });
       expect(result!.tableDataText).toContain('实体:林默[主],老街茶馆 \\| 概念:线索调查 \\| 重要度:high \\| 伏笔:货单去向');
     });
+
+    it('原生（JSON）与 SQLite 模式渲染含可见召回标签列的纪要表时均输出必填列约束，隐藏该列时不输出', async () => {
+      const baseData = JSON.parse(JSON.parse(DEFAULT_TABLE_TEMPLATE_ACU));
+      const chronicleKey = Object.keys(baseData).find((k) => baseData[k]?.name === '纪要表')!;
+      baseData[chronicleKey] = appendRecallTagColumnToChronicleSheet_ACU(baseData[chronicleKey]);
+
+      mockIsSqliteMode = false;
+      const nativeRes = await prepareAIInput_ACU([], 'full', [chronicleKey], { tableData: JSON.parse(JSON.stringify(baseData)) });
+      expect(nativeRes!.tableDataText).toContain('[必填列约束]');
+      expect(nativeRes!.tableDataText).toContain('「召回标签」为【必填项】');
+      expect(nativeRes!.tableDataText).toContain('严禁留空、省略或整栏填「无」「-」「暂无」等占位符');
+      expect(nativeRes!.tableDataText).not.toContain('INSERT INTO');
+
+      mockIsSqliteMode = true;
+      const sqlRes = await prepareAIInput_ACU([], 'full', [chronicleKey], { tableData: JSON.parse(JSON.stringify(baseData)) });
+      expect(sqlRes!.tableDataText).toContain('-- [必填列约束]');
+      expect(sqlRes!.tableDataText).toContain('「recall_tags（召回标签）」为【必填项】');
+      expect(sqlRes!.tableDataText).toContain('严禁省略该列、写 NULL、留空或整栏填「无」「-」「暂无」等占位符');
+
+      // 隐藏 recall_tags 列（例如从 hybrid_algo 切出后）不应再提示必填
+      const hiddenData = JSON.parse(JSON.stringify(baseData));
+      hiddenData[chronicleKey].sourceData.hiddenPhysicalColumns = ['recall_tags'];
+      mockIsSqliteMode = true;
+      const hiddenSqlRes = await prepareAIInput_ACU([], 'full', [chronicleKey], { tableData: hiddenData });
+      expect(hiddenSqlRes!.tableDataText).not.toContain('[必填列约束]');
+
+      mockIsSqliteMode = false;
+      const hiddenNativeData = JSON.parse(JSON.stringify(baseData));
+      delete hiddenNativeData[chronicleKey].sourceData.ddl;
+      hiddenNativeData[chronicleKey].sourceData.hiddenPhysicalColumns = ['召回标签'];
+      const hiddenNativeRes = await prepareAIInput_ACU([], 'full', [chronicleKey], { tableData: hiddenNativeData });
+      expect(hiddenNativeRes!.tableDataText).not.toContain('[必填列约束]');
+    });
   });
 });

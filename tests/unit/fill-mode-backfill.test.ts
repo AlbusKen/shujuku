@@ -170,6 +170,7 @@ import {
   planClassicBigSummaryBatches_ACU,
   planRecallTagBackfillBatches_ACU,
   resolveBackfillApiPreset_ACU,
+  resolveBackfillStreamingEnabled_ACU,
   runWithBoundedConcurrency_ACU,
   type CompactChronicleBackfillRow_ACU,
 } from '../../src/service/fill-mode/fill-mode-backfill';
@@ -432,6 +433,12 @@ describe('fill-mode-backfill 纯逻辑：分批、并发池、预设解析与零
     expect(recallJoined).not.toContain('NEVER_LEAK_OTHER_SHEET');
     expect(recallJoined).not.toContain('NEVER_LEAK_WORLDBOOK');
 
+    // 系统提示词显式强调 recall_tags 为必填项，严禁留空/省略/占位符
+    const recallSystemPrompt = recallMessages[0].content;
+    expect(recallSystemPrompt).toContain('【必填】');
+    expect(recallSystemPrompt).toContain('严禁留空、省略、写 null 或整栏只填「无」「-」「暂无」等占位符');
+    expect(recallSystemPrompt).toContain('仅当本行确实无伏笔时该段填「伏笔:无」');
+
     const classicMessages = buildClassicBigSummaryMessages_ACU(hybridInspect.batches[0], 0, 1);
     const classicJoined = JSON.stringify(classicMessages);
     expect(classicJoined).toContain('林建国');
@@ -488,6 +495,34 @@ describe('fill-mode-backfill 纯逻辑：分批、并发池、预设解析与零
     expect(h.noticeUpdates.some((msg) => msg.includes('已完成 1/1 批'))).toBe(true);
     expect(h.noticeEnded).toHaveLength(1);
     expect(h.noticeEnded[0].kind).toBe('success');
+  });
+
+  it('默认补充填表 AI 调用器跟随 settings_ACU.streamingEnabled，不再硬编码 streaming: false', async () => {
+    h.tableData.sheet_ji_yao_biao.content.push(makeChronicleRow(1));
+    const inspection = inspectHybridAlgoBackfillNeed_ACU(h.tableData)!;
+
+    h.settings.streamingEnabled = true;
+    expect(resolveBackfillStreamingEnabled_ACU()).toBe(true);
+    h.callAi.mockResolvedValueOnce(JSON.stringify({
+      items: [{ row_id: '1', recall_tags: '实体:林建国[主],地点1 | 概念:线索追踪 | 重要度:high | 伏笔:无' }],
+    }));
+
+    const resStream = await generateHybridAlgoRecallTagsBackfill_ACU(inspection);
+    expect(resStream.filledCount).toBe(1);
+    expect(h.callAi).toHaveBeenCalledTimes(1);
+    expect(h.callAi.mock.calls[0][4]).toEqual({ streaming: true });
+
+    h.callAi.mockClear();
+    h.settings.streamingEnabled = false;
+    expect(resolveBackfillStreamingEnabled_ACU()).toBe(false);
+    h.callAi.mockResolvedValueOnce(JSON.stringify({
+      items: [{ row_id: '1', recall_tags: '实体:林建国[主],地点1 | 概念:线索追踪 | 重要度:high | 伏笔:无' }],
+    }));
+
+    const resNonStream = await generateHybridAlgoRecallTagsBackfill_ACU(inspection);
+    expect(resNonStream.filledCount).toBe(1);
+    expect(h.callAi).toHaveBeenCalledTimes(1);
+    expect(h.callAi.mock.calls[0][4]).toEqual({ streaming: false });
   });
 
   it('经典大总结并发生成严格按 batchIndex 升序组装，且单批失败自动重试', async () => {

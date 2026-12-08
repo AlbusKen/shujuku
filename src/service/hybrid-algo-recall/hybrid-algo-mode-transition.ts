@@ -217,6 +217,11 @@ function insertRecallTagNoteLine_ACU(existingNote: string, noteLine: string): st
   return lines.join('\n');
 }
 
+function isProhibitedTriggerText_ACU(text: string): boolean {
+  const trimmed = String(text || '').trim();
+  return !trimmed || /^(?:禁止|严禁)(?:操作|更新|修改|编辑)?[。.]?$/.test(trimmed);
+}
+
 /**
  * 若文本中已有不含 recall_tags 的 INSERT INTO SQL 示例，同步补齐第 6 列 recall_tags 及单行示例值，
  * 并顺带更新必填列说明，避免 SQLite 模式照抄旧 5 列示例而漏填 recall_tags。
@@ -224,7 +229,7 @@ function insertRecallTagNoteLine_ACU(existingNote: string, noteLine: string): st
 function upgradeChronicleTriggerTextForRecallTag_ACU(text: string): string {
   if (!text) return '';
   let upgraded = text
-    .replace(/(chronicle_text)(\s*必填)/g, `$1、${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}$2`)
+    .replace(/(chronicle_text)(\s*(?:必填|必须全部填写))/g, `$1、${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}$2`)
     .replace(/全部\s*5\s*列均须填写/g, '全部 6 列均须填写');
   upgraded = upgraded.replace(
     /(INSERT\s+INTO\s+[A-Za-z0-9_"]+\s*\(([^)]+)\)\s*VALUES\s*\(([^;]+)\)\s*;)/gi,
@@ -280,24 +285,31 @@ export function appendRecallTagColumnToChronicleSheet_ACU(sheet: Sheet_ACU): She
     next.sourceData.ddl = appendRecallTagColumnToDDL_ACU(next.sourceData.ddl);
   }
 
-  const noteLine = `- 列${zeroBasedColNum}: ${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} - 必填 4 段固定格式「实体:人物(别名)[主],地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」；可选扩展「| 暗指:潜台词词」（对应列 ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}，同段多值用英文逗号 , 分隔，值内禁止出现 |、; 或换行；一次性静态填写，[主]与「暗指:」为可选扩展）`;
+  const noteLine = `- 列${zeroBasedColNum}: ${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} - 【必填，严禁留空/省略或填「无」「-」「暂无」等占位符】4 段固定格式「实体:人物(别名)[主],地点 | 概念:主题词1,主题词2 | 重要度:milestone/high/normal/low | 伏笔:伏笔线索或无」；可选扩展「| 暗指:潜台词词」（对应列 ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}，同段多值用英文逗号 , 分隔，值内禁止出现 |、; 或换行；每条新增或更新纪要均须一次性静态填写，[主]与「暗指:」为可选扩展）`;
   const existingNote = typeof next.sourceData.note === 'string' ? next.sourceData.note : '';
   if (!textMentionsRecallTagColumn_ACU(existingNote)) {
     next.sourceData.note = insertRecallTagNoteLine_ACU(existingNote, noteLine);
   }
 
-  const initHint = `首条记录须同步填写列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}），按 Note 固定 4 段格式静态填写，多值用英文逗号 , 分隔、值内禁用 |、; 与换行，无伏笔填「无」。`;
+  const initHint = `【必填】首条记录须同步填写列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}），严禁留空、省略或整栏填「无」「-」「暂无」等占位符；按 Note 固定 4 段格式静态填写，多值用英文逗号 , 分隔、值内禁用 |、; 与换行，仅当本行无伏笔时该段填「伏笔:无」。`;
   const existingInitNode = typeof next.sourceData.initNode === 'string' ? next.sourceData.initNode : '';
   if (!textMentionsRecallTagColumn_ACU(existingInitNode)) {
     const upgradedInit = upgradeChronicleTriggerTextForRecallTag_ACU(existingInitNode).replace(/\s+$/, '');
     next.sourceData.initNode = upgradedInit ? `${upgradedInit}\n${initHint}` : initHint;
   }
 
-  const insertHint = `列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}）必填，按固定 4 段格式一次性静态填写，例如「${RECALL_TAG_SQL_EXAMPLE_VALUE_ACU} | 暗指:内鬼猜忌」，多值用英文逗号 , 分隔，值内禁用 |、; 与换行，无伏笔填「无」；[主]与「暗指:」为可选扩展。`;
+  const insertHint = `【必填】每条新增纪要都必须填写列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}），严禁留空、省略或整栏填「无」「-」「暂无」等占位符；按固定 4 段格式一次性静态填写，例如「${RECALL_TAG_SQL_EXAMPLE_VALUE_ACU} | 暗指:内鬼猜忌」，多值用英文逗号 , 分隔，值内禁用 |、; 与换行，仅当本行无伏笔时该段填「伏笔:无」；[主]与「暗指:」为可选扩展。`;
   const existingInsertNode = typeof next.sourceData.insertNode === 'string' ? next.sourceData.insertNode : '';
   if (!textMentionsRecallTagColumn_ACU(existingInsertNode)) {
     const upgradedInsert = upgradeChronicleTriggerTextForRecallTag_ACU(existingInsertNode).replace(/\s+$/, '');
     next.sourceData.insertNode = upgradedInsert ? `${upgradedInsert}\n${insertHint}` : insertHint;
+  }
+
+  const updateHint = `【必填】更新纪要行时须同步保持或补全列${zeroBasedColNum}（${HYBRID_ALGO_RECALL_COLUMN_NAME_ACU} / ${HYBRID_ALGO_RECALL_COLUMN_SQL_NAME_ACU}）为有效 4 段固定格式，严禁清空、省略或填「无」「-」「暂无」等占位符。`;
+  const existingUpdateNode = typeof next.sourceData.updateNode === 'string' ? next.sourceData.updateNode : '';
+  if (!isProhibitedTriggerText_ACU(existingUpdateNode) && !textMentionsRecallTagColumn_ACU(existingUpdateNode)) {
+    const upgradedUpdate = upgradeChronicleTriggerTextForRecallTag_ACU(existingUpdateNode).replace(/\s+$/, '');
+    next.sourceData.updateNode = upgradedUpdate ? `${upgradedUpdate}\n${updateHint}` : updateHint;
   }
 
   if (Array.isArray(next.sourceData.hiddenPhysicalColumns)) {
@@ -351,6 +363,12 @@ function stripRecallTagColumnFromChronicleSheet_ACU(sheet: Sheet_ACU): Sheet_ACU
     }
     if (typeof next.sourceData.insertNode === 'string') {
       next.sourceData.insertNode = next.sourceData.insertNode
+        .split('\n')
+        .filter((line) => !line.includes(HYBRID_ALGO_RECALL_COLUMN_NAME_ACU) && !/\brecall_tags\b/i.test(line))
+        .join('\n');
+    }
+    if (typeof next.sourceData.updateNode === 'string') {
+      next.sourceData.updateNode = next.sourceData.updateNode
         .split('\n')
         .filter((line) => !line.includes(HYBRID_ALGO_RECALL_COLUMN_NAME_ACU) && !/\brecall_tags\b/i.test(line))
         .join('\n');
