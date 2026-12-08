@@ -4,6 +4,16 @@
       <AcuButton @click="$emit('select-all')">全选</AcuButton>
       <AcuButton @click="$emit('deselect-all')">全不选</AcuButton>
     </template>
+    <AcuButton
+      v-if="showAutoOptimizeControl"
+      variant="primary"
+      :loading="autoOptimizing"
+      :disabled="autoOptimizing"
+      data-acu-wb-auto-optimize="1"
+      @click="$emit('auto-optimize')"
+    >
+      AI 智能选择
+    </AcuButton>
     <template v-if="showSkillifyControls">
       <AcuButton @click="$emit('skillify-select-all')">Skill 全选</AcuButton>
       <AcuButton @click="$emit('skillify-deselect-all')">Skill 全不选</AcuButton>
@@ -28,9 +38,13 @@ import AcuInput from './_lib/AcuInput.vue';
 withDefaults(defineProps<{
   filter: string;
   showEntrySelectionControls?: boolean;
+  showAutoOptimizeControl?: boolean;
+  autoOptimizing?: boolean;
   showSkillifyControls?: boolean;
 }>(), {
   showEntrySelectionControls: true,
+  showAutoOptimizeControl: false,
+  autoOptimizing: false,
   showSkillifyControls: false,
 });
 
@@ -38,6 +52,7 @@ defineEmits<{
   (e: 'update:filter', value: string): void;
   (e: 'select-all'): void;
   (e: 'deselect-all'): void;
+  (e: 'auto-optimize'): void;
   (e: 'skillify-select-all'): void;
   (e: 'skillify-deselect-all'): void;
   (e: 'skillify-selected'): void;

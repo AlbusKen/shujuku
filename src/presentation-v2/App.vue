@@ -141,10 +141,9 @@
           <Sidebar variant="drawer" @navigate="closeMobileNav" />
         </aside>
       </div>
-
-      <AcuDialogHost />
     </div>
 
+    <AcuDialogHost />
   </div>
 </template>
 
@@ -160,6 +159,7 @@ import MainArea from "./components/MainArea.vue";
 import Sidebar from "./components/Sidebar.vue";
 import { useChatChangedListener } from "./composables/useChatChangedListener";
 import { useTemplateRuntimeChangeListener } from "./composables/useTemplateRuntimeChangeListener";
+import { useWorldbookAutoSelectPrompt } from "./composables/useWorldbookAutoSelectPrompt";
 import { useDevOptions } from "./composables/useDevOptions";
 import { SETTINGS_UNSAVED_TEXT_ACU, useSettingsPersistence } from "./composables/useSettingsPersistence";
 import { useSettingsRescue } from "./composables/useSettingsRescue";
@@ -220,6 +220,48 @@ const mobileNavDrawerStyle = {
 };
 let themeMenuCloseTimer: AcuTimerHandle | undefined;
 let mobileNavCloseTimer: AcuTimerHandle | undefined;
+let dialogRootHideTimer: AcuTimerHandle | undefined;
+let revealedRootForDialog = false;
+const DIALOG_ROOT_HIDE_DELAY_MS = 170;
+
+function clearDialogRootHideTimer(): void {
+  if (dialogRootHideTimer === undefined) return;
+  acuClearTimeout(dialogRootHideTimer);
+  dialogRootHideTimer = undefined;
+}
+
+watch(
+  () => [Boolean(dialogStore.active), rootShell.isOpen] as const,
+  ([hasActiveDialog, isShellOpen]) => {
+    const root = getAcuHostDocument().getElementById("acu-app-v2") as HTMLElement | null;
+    if (!root) return;
+    if (isShellOpen) {
+      clearDialogRootHideTimer();
+      revealedRootForDialog = false;
+      return;
+    }
+    if (hasActiveDialog) {
+      clearDialogRootHideTimer();
+      if (root.style.display === "none") {
+        root.style.display = "";
+        revealedRootForDialog = true;
+      }
+      return;
+    }
+    if (revealedRootForDialog) {
+      clearDialogRootHideTimer();
+      dialogRootHideTimer = acuSetTimeout(() => {
+        dialogRootHideTimer = undefined;
+        if (!rootShell.isOpen && !dialogStore.active && revealedRootForDialog) {
+          const currentRoot = getAcuHostDocument().getElementById("acu-app-v2") as HTMLElement | null;
+          if (currentRoot) currentRoot.style.display = "none";
+          revealedRootForDialog = false;
+        }
+      }, DIALOG_ROOT_HIDE_DELAY_MS);
+    }
+  },
+  { immediate: true },
+);
 
 const shellTitle = computed(() =>
   visualizer.isActive ? "数据库编辑器" : router.activePage?.title || ACU_PRODUCT_SHORT_NAME_ACU,
@@ -329,6 +371,7 @@ onBeforeUnmount(() => {
   doc.removeEventListener("click", onDocPointer, true);
   clearThemeMenuCloseTimer();
   clearMobileNavCloseTimer();
+  clearDialogRootHideTimer();
 });
 
 onMounted(() => {
@@ -337,6 +380,7 @@ onMounted(() => {
 
 useChatChangedListener();
 useTemplateRuntimeChangeListener();
+useWorldbookAutoSelectPrompt();
 
 // 关掉"启用开发者选项"且当前页是开发者一级页时，回退到默认页（plan §D24）
 const devOptions = useDevOptions();

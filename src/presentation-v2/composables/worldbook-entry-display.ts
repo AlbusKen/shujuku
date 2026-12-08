@@ -42,12 +42,6 @@ export interface WorldbookEntryDisplayView_ACU {
   disabled: boolean;
 }
 
-const PAGE_BLOCKED_KEYWORDS_ACU = [
-  '规则', '思维链', 'cot', 'MVU', 'mvu', '变量', '状态',
-  'Status', 'Rule', 'rule', '检定', '判断', '叙事', '文风',
-  'InitVar', '格式',
-];
-
 export function buildWorldbookSnapshotEntryIndexByBook_ACU(
   snapshot: AgentWorldbookControlSnapshot_ACU,
 ): Map<string, Map<string, AgentWorldbookControlSnapshotEntry_ACU>> {
@@ -109,7 +103,7 @@ export function isWorldbookEntryVisibleForPageUI_ACU(
       || normalized.startsWith('总结条目')
       || normalized.startsWith('小总结条目')) return false;
   }
-  return !PAGE_BLOCKED_KEYWORDS_ACU.some(keyword => comment.includes(keyword));
+  return true;
 }
 
 export function resolveWorldbookEntryTakeoverState_ACU(

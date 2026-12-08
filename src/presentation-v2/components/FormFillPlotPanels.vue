@@ -19,10 +19,13 @@
       :entry-status="wbEntries.status.value"
       :entry-error="wbEntries.error.value"
       :empty-text="entryEmptyText"
+      :show-auto-optimize-control="true"
+      :auto-optimizing="isAutoOptimizingEntries"
       @update:source="onWorldbookSourceChange($event)"
       @toggle-book="onManualWorldbookToggle"
       @select-all="wbEntries.selectAll()"
       @deselect-all="wbEntries.deselectAll()"
+      @auto-optimize="onAutoOptimizePlotEntries"
       @toggle="(bookName: string, uid: number, checked: boolean) => wbEntries.toggleEntry(bookName, uid, checked)"
       @toggle-group="wbEntries.toggleGroupExpanded($event)"
     />
@@ -41,6 +44,8 @@ import { useWorldbookSelector } from '../composables/useWorldbookSelector';
 import { usePlotWorldbookConfig } from '../composables/usePlotWorldbookConfig';
 import { usePlotWorldbookEntries } from '../composables/usePlotWorldbookEntries';
 import { useChatChangedTick } from '../composables/useChatChangedListener';
+import { beginNoticeTask_ACU } from '../../shared/notice-hub';
+import { runWorldbookAutoSelectForTarget_ACU } from '../../service/worldbook/worldbook-auto-select';
 import { fillModeCopy } from '../copy/fill-mode-copy';
 import { plotCopy } from '../copy/plot-copy';
 
@@ -51,6 +56,7 @@ const plotWorldbook = usePlotWorldbookConfig();
 const wbEntries = usePlotWorldbookEntries();
 const entryFilter = ref('');
 const entryEmptyText = ref(plotCopy.worldbook.emptyDefault);
+const isAutoOptimizingEntries = ref(false);
 
 async function refreshWorldbookEntries(): Promise<void> {
   let names: string[];
@@ -82,6 +88,40 @@ function onWorldbookSourceChange(value: WorldbookSource): void {
 function onManualWorldbookToggle(name: string, checked: boolean): void {
   plotWorldbook.toggleManualBook(name, checked);
   void refreshWorldbookEntries();
+}
+
+async function onAutoOptimizePlotEntries(): Promise<void> {
+  if (isAutoOptimizingEntries.value) return;
+  isAutoOptimizingEntries.value = true;
+  const task = beginNoticeTask_ACU('推进世界书智能选择', {
+    detail: '正在调用数据库预设筛选推进世界书条目...',
+  });
+  try {
+    const bookNames = await plotWorldbook.resolveBookNames();
+    const res = await runWorldbookAutoSelectForTarget_ACU('plot', { bookNames });
+    if (res.ok && res.result) {
+      task.end({
+        kind: 'success',
+        title: '推进世界书优化完成',
+        text: `推进世界书选择优化完成：保留 ${res.result.keptCount}/${res.result.totalCount} 条（仅在数据库内部生效）`,
+      });
+      await refreshWorldbookEntries();
+    } else {
+      task.end({
+        kind: 'error',
+        title: '推进世界书优化失败',
+        text: res.error || '推进世界书选择优化失败（原配置未改动）',
+      });
+    }
+  } catch (error) {
+    task.end({
+      kind: 'error',
+      title: '推进世界书优化失败',
+      text: error instanceof Error ? error.message : '推进世界书选择优化失败',
+    });
+  } finally {
+    isAutoOptimizingEntries.value = false;
+  }
 }
 
 const currentWorldbookLabel = computed<string>(() => {

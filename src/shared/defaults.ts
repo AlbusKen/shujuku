@@ -191,6 +191,23 @@ export function buildDefaultPlotWorldbookConfig_ACU() {
   };
 }
 
+export type CharacterWorldbookAutoSelectStatus_ACU = 'optimized' | 'declined';
+
+export interface CharacterWorldbookAutoSelectRecord_ACU {
+  status: CharacterWorldbookAutoSelectStatus_ACU;
+  updatedAt: number;
+  fillKeptCount?: number;
+  fillTotalCount?: number;
+  plotKeptCount?: number;
+  plotTotalCount?: number;
+}
+
+export type CharacterWorldbookAutoSelectStore_ACU = Record<string, CharacterWorldbookAutoSelectRecord_ACU>;
+
+export function buildDefaultWorldbookAutoSelectByCharacter_ACU(): CharacterWorldbookAutoSelectStore_ACU {
+  return {};
+}
+
 // --- [填表功能] 自动更新阈值默认常量 ---
 export const DEFAULT_AUTO_UPDATE_THRESHOLD_ACU = 3;
 export const DEFAULT_AUTO_UPDATE_FREQUENCY_ACU = 1;
