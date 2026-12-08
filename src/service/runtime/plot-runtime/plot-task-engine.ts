@@ -596,32 +596,43 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
   }
 
   interface PlotTagValidationFailureDiagnostics_ACU {
-    missingTags: string[];
+    noCompleteTag: boolean;
     unclosedTags: string[];
     configuredTags: string[];
   }
 
   /**
    * 构造标签验收失败后的定向纠偏重试消息（严格使用 user 角色，禁止 system 防止 Claude 置顶）。
-   * 仅透出配置标签名与缺失/未闭合分类，不包含任何模型原始回复或敏感接口信息。
+   * 仅透出配置标签名与未闭合/缺失完整标签状态，不包含任何模型原始回复或敏感接口信息。
    */
   function buildPlotTagRetryCorrectionMessage_ACU(diagnostics: PlotTagValidationFailureDiagnostics_ACU): { role: 'user'; content: string } {
+    const unclosedTagsText = diagnostics.unclosedTags.map(tag => `<${tag}>...</${tag}>`).join('、');
+    const configuredTagsText = diagnostics.configuredTags.map(tag => `<${tag}>...</${tag}>`).join('、');
     const issueParts: string[] = [];
-    if (diagnostics.missingTags.length > 0) {
-      issueParts.push(`缺失必选标签：${diagnostics.missingTags.map(tag => `<${tag}>...</${tag}>`).join('、')}`);
+    if (diagnostics.noCompleteTag) {
+      issueParts.push('未检测到任何完整闭合的配置标签');
     }
     if (diagnostics.unclosedTags.length > 0) {
-      issueParts.push(`存在未闭合标签（疑似截断）：${diagnostics.unclosedTags.map(tag => `<${tag}>...</${tag}>`).join('、')}`);
+      issueParts.push(`存在未闭合标签（疑似截断）：${unclosedTagsText}`);
     }
-    const exampleTag = diagnostics.missingTags[0] || diagnostics.unclosedTags[0] || diagnostics.configuredTags[0] || 'recall';
-    const requiredTagsText = diagnostics.configuredTags.map(tag => `<${tag}>...</${tag}>`).join('、');
+
+    const lines: string[] = [
+      `[格式纠偏] 上一轮回复未通过标签完整性验收（${issueParts.join('；')}）。`,
+    ];
+
+    if (diagnostics.unclosedTags.length > 0 && diagnostics.noCompleteTag) {
+      lines.push(`请按原任务规范重新输出本次所需的标签，并补全未闭合标签的闭合标签：${unclosedTagsText}，确保内容完整不截断，不要仅写在思考过程中。`);
+    } else if (diagnostics.unclosedTags.length > 0) {
+      lines.push(`请按原任务规范重新输出，并补全未闭合标签的闭合标签：${unclosedTagsText}，确保内容完整不截断，不要仅写在思考过程中。`);
+    } else {
+      lines.push(`请按原任务规范重新输出任务所需标签并确保完整闭合${configuredTagsText ? `（可选配置标签：${configuredTagsText}）` : ''}，不要省略闭合标签，也不要仅写在思考过程中。`);
+    }
+
+    lines.push('条件或可选标签若未满足触发条件，请按原任务规范不输出，无需输出空标签。');
+
     return {
       role: 'user',
-      content: [
-        `[格式纠偏] 上一轮回复未通过标签完整性验收（${issueParts.join('；')}）。`,
-        `请严格按原任务规范重新输出，并确保所有必选标签均完整闭合：${requiredTagsText}。`,
-        `若某标签当前无命中项，也必须输出完整闭合的空标签（例如 <${exampleTag}></${exampleTag}>），不要省略闭合标签，也不要仅写在思考过程中。`,
-      ].join('\n'),
+      content: lines.join('\n'),
     };
   }
 
@@ -829,22 +840,29 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
                 normalizedTask.extractInjectTags || '',
                 normalizedTask.extractTags || '',
               ]);
-              const extractedTagNames = new Set(Object.keys(extraction.extractedTags || {}).map(tag => tag.toLowerCase()));
-              const allTagsComplete = configuredTagList.every(tag => extractedTagNames.has(tag.toLowerCase()));
-              if (configuredTagList.length > 0 && !allTagsComplete) {
+              if (configuredTagList.length > 0) {
+                const extractedTagNames = new Set(Object.keys(extraction.extractedTags || {}).map(tag => tag.toLowerCase()));
+                const hasAnyCompleteTag = configuredTagList.some(tag => extractedTagNames.has(tag.toLowerCase()));
                 const inspection = inspectPlotTagExtraction_ACU(rawResponse, configuredTagList);
                 const unclosedLowerSet = new Set((inspection?.unclosedTags || []).map(tag => tag.toLowerCase()));
-                const missingTags = configuredTagList.filter(tag => !extractedTagNames.has(tag.toLowerCase()) && !unclosedLowerSet.has(tag.toLowerCase()));
                 const unclosedTags = configuredTagList.filter(tag => !extractedTagNames.has(tag.toLowerCase()) && unclosedLowerSet.has(tag.toLowerCase()));
-                const detailParts: string[] = [];
-                if (missingTags.length > 0) detailParts.push(`缺失标签 [${missingTags.join(', ')}]`);
-                if (unclosedTags.length > 0) detailParts.push(`未闭合（疑似截断）标签 [${unclosedTags.join(', ')}]`);
-                lastErrorMessage = `任务回复标签不完整：${detailParts.join('；')}。`;
-                lastTagFailureDiagnostics = {
-                  missingTags,
-                  unclosedTags,
-                  configuredTags: configuredTagList,
-                };
+                if (!hasAnyCompleteTag || unclosedTags.length > 0) {
+                  if (!hasAnyCompleteTag && unclosedTags.length > 0) {
+                    lastErrorMessage = `任务回复未包含任何完整闭合的配置标签，且存在未闭合（疑似截断）标签 [${unclosedTags.join(', ')}]。`;
+                  } else if (unclosedTags.length > 0) {
+                    lastErrorMessage = `任务回复存在未闭合（疑似截断）标签 [${unclosedTags.join(', ')}]。`;
+                  } else {
+                    lastErrorMessage = `任务回复未包含任何完整闭合的配置标签（可选：${configuredTagList.join('、')}）。`;
+                  }
+                  lastTagFailureDiagnostics = {
+                    noCompleteTag: !hasAnyCompleteTag,
+                    unclosedTags,
+                    configuredTags: configuredTagList,
+                  };
+                } else {
+                  acceptedTagExtraction = extraction;
+                  apiSucceeded = true;
+                }
               } else {
                 acceptedTagExtraction = extraction;
                 apiSucceeded = true;

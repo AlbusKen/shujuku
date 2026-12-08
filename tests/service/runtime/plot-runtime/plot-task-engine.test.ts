@@ -2455,7 +2455,7 @@ describe('runPlotTasksRuntime_ACU', () => {
   it.each([
     { isolated: false },
     { isolated: true },
-  ])('多标签强验收要求全部配置标签闭合，标签失败重试附带 user 角色定向纠偏提示（隔离调用=$isolated）', async ({ isolated }) => {
+  ])('多标签验收存在未闭合标签时触发重试并附带 user 角色定向纠偏，省略未触发条件标签不报错（隔离调用=$isolated）', async ({ isolated }) => {
     const plotSettings = {
       tasks: [{
         id: 'tag-retry', name: '标签重试任务', stage: 1, order: 1, maxRetries: 3, minLength: 40,
@@ -2464,7 +2464,7 @@ describe('runPlotTasksRuntime_ACU', () => {
       }],
     };
     const partialResponse = `${'第二轮仅闭合一个标签且另一个疑似截断'.repeat(3)}<memory></memory><recall>AM0001未闭合`;
-    const acceptedResponse = `${'第三轮全部标签均完整闭合'.repeat(3)}<memory></memory><recall>AM0001</recall><supplement></supplement>`;
+    const acceptedResponse = `${'第三轮补全未闭合标签并省略条件标签'.repeat(3)}<memory></memory><recall>AM0001</recall>`;
     const shortResponse = '第一次太短';
     mockCallApiWithPlotPreset.mockResolvedValueOnce(shortResponse)
       .mockResolvedValueOnce(partialResponse)
@@ -2493,17 +2493,20 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(firstMessages).toEqual([{ role: 'user', content: 'tag-retry-prompt' }]);
     // 第一次是长度不足（非标签失败），重发原消息
     expect(secondMessages).toBe(firstMessages);
-    // 第二次多标签不全（缺失 supplement、未闭合 recall），第三次重试必须附带 user 角色纠偏提示且严禁 role=system
+    // 第二次存在未闭合 recall（省略条件标签 supplement 不算失败），第三次重试仅点名 recall，严禁 role=system 与强制空标签文案
     expect(thirdMessages).toHaveLength(2);
     expect(thirdMessages[0]).toEqual({ role: 'user', content: 'tag-retry-prompt' });
     expect(thirdMessages[1].role).toBe('user');
-    expect(thirdMessages[1].content).toContain('<supplement>...</supplement>');
     expect(thirdMessages[1].content).toContain('<recall>...</recall>');
-    expect(thirdMessages[1].content).toContain('空标签');
+    expect(thirdMessages[1].content).not.toContain('<supplement>...</supplement>');
+    expect(thirdMessages[1].content).not.toContain('必选标签');
+    expect(thirdMessages[1].content).not.toContain('必须输出完整闭合的空标签');
+    expect(thirdMessages[1].content).not.toMatch(/<[^/>]+><\/[^>]+>/);
+    expect(thirdMessages[1].content).not.toContain('AM0001未闭合');
     expect(thirdMessages.some((m: any) => m.role === 'system')).toBe(false);
-    // 告警精确区分缺失与未闭合标签
-    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('缺失标签 [supplement]'));
-    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('未闭合（疑似截断）标签 [recall]'));
+    // 告警仅报告未闭合标签 recall，不误报未输出的 supplement
+    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('任务回复存在未闭合（疑似截断）标签 [recall]'));
+    expect(reportWarning.mock.calls.some((call: any[]) => String(call[0]).includes('supplement'))).toBe(false);
     expect(mockExtractPlotTagsFromResponse).toHaveBeenCalledTimes(2);
     expect(mockAbortableDelay).toHaveBeenCalledTimes(2);
     expect(result.apiRetriesExhausted).not.toBe(true);
@@ -2511,7 +2514,215 @@ describe('runPlotTasksRuntime_ACU', () => {
       expect.objectContaining({
         taskId: 'tag-retry',
         rawResponse: acceptedResponse,
-        extractedTags: { memory: '', recall: 'AM0001', supplement: '' },
+        extractedTags: { memory: '', recall: 'AM0001' },
+      }),
+    ]);
+  });
+
+  it('多标签配置仅输出一个完整闭合标签并省略条件标签时一次通过不重试', async () => {
+    const plotSettings = {
+      tasks: [{
+        id: 'conditional-tag-ok', name: '条件标签任务', stage: 1, order: 1, maxRetries: 3,
+        extractTags: 'plot, chaos',
+        promptGroup: [{ role: 'user', content: 'conditional-tag-prompt' }],
+      }],
+    };
+    const response = '<plot>本轮剧情推演内容</plot>';
+    mockCallApiWithPlotPreset.mockResolvedValueOnce(response);
+    const actualTagUtils = await vi.importActual<
+      typeof import('../../../../src/service/runtime/plot-runtime/plot-tag-utils')
+    >('../../../../src/service/runtime/plot-runtime/plot-tag-utils');
+    mockExtractPlotTagsFromResponse.mockImplementation(actualTagUtils.extractPlotTagsFromResponse_ACU);
+    mockInspectPlotTagExtraction.mockImplementation(actualTagUtils.inspectPlotTagExtraction_ACU);
+    mockParseTagList.mockImplementation(actualTagUtils.parseTagList_ACU);
+
+    const reportWarning = vi.fn();
+    const result = await runPlotTasksRuntime_ACU(plotSettings, '当前输入', { reportWarning });
+
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
+    expect(mockAbortableDelay).not.toHaveBeenCalled();
+    expect(reportWarning).not.toHaveBeenCalled();
+    expect(result.abortedByStageFailure).not.toBe(true);
+    expect(result.successfulResults).toEqual([
+      expect.objectContaining({
+        taskId: 'conditional-tag-ok',
+        rawResponse: response,
+        extractedTags: { plot: '本轮剧情推演内容' },
+      }),
+    ]);
+  });
+
+  it('多标签配置中一个完整闭合、另一个未闭合时触发精准截断纠偏并在补全后通过', async () => {
+    const plotSettings = {
+      tasks: [{
+        id: 'partial-unclosed', name: '部分未闭合任务', stage: 1, order: 1, maxRetries: 2,
+        extractTags: 'plot, chaos',
+        promptGroup: [{ role: 'user', content: 'partial-unclosed-prompt' }],
+      }],
+    };
+    const truncatedResponse = '<plot>正常剧情</plot><chaos>截断的混乱事件';
+    const fixedResponse = '<plot>正常剧情</plot><chaos>完整的混乱事件</chaos>';
+    mockCallApiWithPlotPreset.mockResolvedValueOnce(truncatedResponse)
+      .mockResolvedValueOnce(fixedResponse);
+    const actualTagUtils = await vi.importActual<
+      typeof import('../../../../src/service/runtime/plot-runtime/plot-tag-utils')
+    >('../../../../src/service/runtime/plot-runtime/plot-tag-utils');
+    mockExtractPlotTagsFromResponse.mockImplementation(actualTagUtils.extractPlotTagsFromResponse_ACU);
+    mockInspectPlotTagExtraction.mockImplementation(actualTagUtils.inspectPlotTagExtraction_ACU);
+    mockParseTagList.mockImplementation(actualTagUtils.parseTagList_ACU);
+
+    const reportWarning = vi.fn();
+    const result = await runPlotTasksRuntime_ACU(plotSettings, '当前输入', { reportWarning });
+
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+    const retryMessages = mockCallApiWithPlotPreset.mock.calls[1][0];
+    expect(retryMessages).toHaveLength(2);
+    expect(retryMessages[1].role).toBe('user');
+    expect(retryMessages.some((m: any) => m.role === 'system')).toBe(false);
+    expect(retryMessages[1].content).toContain('<chaos>...</chaos>');
+    expect(retryMessages[1].content).not.toContain('<plot>...</plot>');
+    expect(retryMessages[1].content).not.toContain('必选标签');
+    expect(retryMessages[1].content).not.toContain('必须输出完整闭合的空标签');
+    expect(retryMessages[1].content).not.toContain('截断的混乱事件');
+    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('任务回复存在未闭合（疑似截断）标签 [chaos]'));
+    expect(result.successfulResults).toEqual([
+      expect.objectContaining({
+        taskId: 'partial-unclosed',
+        rawResponse: fixedResponse,
+        extractedTags: { plot: '正常剧情', chaos: '完整的混乱事件' },
+      }),
+    ]);
+  });
+
+  it('多标签配置未输出任何标签时触发重试，不强求全部标签或空标签，下一轮输出任一完整标签即通过', async () => {
+    const plotSettings = {
+      tasks: [{
+        id: 'plain-text-retry', name: '纯文本重试任务', stage: 1, order: 1, maxRetries: 2,
+        extractTags: 'plot, chaos',
+        promptGroup: [{ role: 'user', content: 'plain-text-prompt' }],
+      }],
+    };
+    const plainResponse = '这是一段完全没有标签的普通文本';
+    const secondResponse = '<plot>仅输出触发的主标签即可</plot>';
+    mockCallApiWithPlotPreset.mockResolvedValueOnce(plainResponse)
+      .mockResolvedValueOnce(secondResponse);
+    const actualTagUtils = await vi.importActual<
+      typeof import('../../../../src/service/runtime/plot-runtime/plot-tag-utils')
+    >('../../../../src/service/runtime/plot-runtime/plot-tag-utils');
+    mockExtractPlotTagsFromResponse.mockImplementation(actualTagUtils.extractPlotTagsFromResponse_ACU);
+    mockInspectPlotTagExtraction.mockImplementation(actualTagUtils.inspectPlotTagExtraction_ACU);
+    mockParseTagList.mockImplementation(actualTagUtils.parseTagList_ACU);
+
+    const reportWarning = vi.fn();
+    const result = await runPlotTasksRuntime_ACU(plotSettings, '当前输入', { reportWarning });
+
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+    const retryMessages = mockCallApiWithPlotPreset.mock.calls[1][0];
+    expect(retryMessages).toHaveLength(2);
+    expect(retryMessages[1].role).toBe('user');
+    expect(retryMessages.some((m: any) => m.role === 'system')).toBe(false);
+    expect(retryMessages[1].content).toContain('<plot>...</plot>');
+    expect(retryMessages[1].content).toContain('<chaos>...</chaos>');
+    expect(retryMessages[1].content).not.toContain('必选标签');
+    expect(retryMessages[1].content).not.toContain('必须输出完整闭合的空标签');
+    expect(retryMessages[1].content).not.toMatch(/<[^/>]+><\/[^>]+>/);
+    expect(retryMessages[1].content).not.toContain(plainResponse);
+    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('任务回复未包含任何完整闭合的配置标签（可选：plot、chaos）'));
+    expect(result.successfulResults).toEqual([
+      expect.objectContaining({
+        taskId: 'plain-text-retry',
+        rawResponse: secondResponse,
+        extractedTags: { plot: '仅输出触发的主标签即可' },
+      }),
+    ]);
+  });
+
+  it('既无完整闭合标签又存在未闭合标签时，同时报告无完整标签与截断标签并在补全后通过', async () => {
+    const plotSettings = {
+      tasks: [{
+        id: 'only-unclosed', name: '仅未闭合标签任务', stage: 1, order: 1, maxRetries: 2,
+        extractTags: 'plot, chaos',
+        promptGroup: [{ role: 'user', content: 'only-unclosed-prompt' }],
+      }],
+    };
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<chaos>只开了头没闭合')
+      .mockResolvedValueOnce('<chaos>完整闭合</chaos>');
+    const actualTagUtils = await vi.importActual<
+      typeof import('../../../../src/service/runtime/plot-runtime/plot-tag-utils')
+    >('../../../../src/service/runtime/plot-runtime/plot-tag-utils');
+    mockExtractPlotTagsFromResponse.mockImplementation(actualTagUtils.extractPlotTagsFromResponse_ACU);
+    mockInspectPlotTagExtraction.mockImplementation(actualTagUtils.inspectPlotTagExtraction_ACU);
+    mockParseTagList.mockImplementation(actualTagUtils.parseTagList_ACU);
+
+    const reportWarning = vi.fn();
+    const result = await runPlotTasksRuntime_ACU(plotSettings, '当前输入', { reportWarning });
+
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('任务回复未包含任何完整闭合的配置标签，且存在未闭合（疑似截断）标签 [chaos]'));
+    const retryMessages = mockCallApiWithPlotPreset.mock.calls[1][0];
+    expect(retryMessages[1].role).toBe('user');
+    expect(retryMessages[1].content).toContain('<chaos>...</chaos>');
+    expect(retryMessages[1].content).not.toContain('必选标签');
+    expect(result.successfulResults).toEqual([
+      expect.objectContaining({
+        taskId: 'only-unclosed',
+        extractedTags: { chaos: '完整闭合' },
+      }),
+    ]);
+  });
+
+  it('extractInjectTags 与 extractTags 混合配置下，仅输出 1 个完整闭合标签即通过，存在任意未闭合标签仍失败', async () => {
+    const actualTagUtils = await vi.importActual<
+      typeof import('../../../../src/service/runtime/plot-runtime/plot-tag-utils')
+    >('../../../../src/service/runtime/plot-runtime/plot-tag-utils');
+    mockExtractPlotTagsFromResponse.mockImplementation(actualTagUtils.extractPlotTagsFromResponse_ACU);
+    mockInspectPlotTagExtraction.mockImplementation(actualTagUtils.inspectPlotTagExtraction_ACU);
+    mockParseTagList.mockImplementation(actualTagUtils.parseTagList_ACU);
+
+    const makeSettings = (maxRetries = 2) => ({
+      tasks: [{
+        id: 'mixed-tags', name: '混合标签任务', stage: 1, order: 1, maxRetries,
+        extractInjectTags: 'memory',
+        extractTags: 'plot, chaos',
+        promptGroup: [{ role: 'user', content: 'mixed-tags-prompt' }],
+      }],
+    });
+
+    // 场景 1：仅输出 extractInjectTags 中的 1 个完整闭合标签即一次通过
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<memory>注入记忆</memory>');
+    const injectOnlyResult = await runPlotTasksRuntime_ACU(makeSettings(2), '当前输入');
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
+    expect(injectOnlyResult.successfulResults).toEqual([
+      expect.objectContaining({
+        taskId: 'mixed-tags',
+        extractedTags: { memory: '注入记忆' },
+      }),
+    ]);
+
+    // 场景 2：仅输出 extractTags 中的 1 个完整闭合标签也一次通过
+    mockCallApiWithPlotPreset.mockClear();
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<plot>普通剧情</plot>');
+    const extractOnlyResult = await runPlotTasksRuntime_ACU(makeSettings(2), '当前输入');
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
+    expect(extractOnlyResult.successfulResults).toEqual([
+      expect.objectContaining({
+        taskId: 'mixed-tags',
+        extractedTags: { plot: '普通剧情' },
+      }),
+    ]);
+
+    // 场景 3：已闭合 extractInjectTags 但 extractTags 中存在未闭合标签时仍判定失败并重试
+    mockCallApiWithPlotPreset.mockClear();
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<memory>注入记忆</memory><chaos>未闭合截断')
+      .mockResolvedValueOnce('<memory>注入记忆</memory><chaos>完整闭合</chaos>');
+    const reportWarning = vi.fn();
+    const unclosedMixedResult = await runPlotTasksRuntime_ACU(makeSettings(2), '当前输入', { reportWarning });
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('任务回复存在未闭合（疑似截断）标签 [chaos]'));
+    expect(unclosedMixedResult.successfulResults).toEqual([
+      expect.objectContaining({
+        taskId: 'mixed-tags',
+        extractedTags: { memory: '注入记忆', chaos: '完整闭合' },
       }),
     ]);
   });
@@ -2551,7 +2762,7 @@ describe('runPlotTasksRuntime_ACU', () => {
         taskId: 'tag-fail',
         taskName: '标签失败任务',
         attempts: 2,
-        reason: expect.stringContaining('任务回复标签不完整：缺失标签 [plot]'),
+        reason: expect.stringContaining('任务回复未包含任何完整闭合的配置标签（可选：plot）'),
       }],
     });
     expect(JSON.stringify(mockLogError.mock.calls)).not.toContain('始终无标签');
@@ -2562,6 +2773,8 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(retryMessages).toHaveLength(2);
     expect(retryMessages[1].role).toBe('user');
     expect(retryMessages[1].content).toContain('<plot>...</plot>');
+    expect(retryMessages[1].content).not.toContain('必选标签');
+    expect(retryMessages[1].content).not.toContain('必须输出完整闭合的空标签');
     expect(JSON.stringify(retryMessages)).not.toContain('始终无标签');
     expect(mockCallApiWithPlotPreset.mock.calls.some((call: any[]) => call[0][0].content === 'stage-2-continue')).toBe(false);
     expect(mockSetTempPlotToSave).not.toHaveBeenCalled();
