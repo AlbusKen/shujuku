@@ -1,6 +1,7 @@
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { getApiConfigByPreset_ACU, requireResolvedApiPreset_ACU } from '../ai/api-call';
+import { normalizeApiRequestTimeout_ACU } from '../settings/api-preset-service';
 import { getCurrentStorageMode } from '../table/storage-mode';
 import { createDetachedSqlTableService_ACU } from '../table/table-storage-strategy';
 import { captureSqlTableApplyScope_ACU } from '../table/sql-table-service';
@@ -17,7 +18,18 @@ import { validateZeroLayerTableResult_ACU, validateZeroLayerTableData_ACU, valid
 import type { ZeroLayerResponseSettlement_ACU } from './session';
 import type { ZeroLayerStore_ACU } from './store';
 
-const ZERO_LAYER_TABLE_BUCKET_TIMEOUT_MS_ACU = 45_000;
+const ZERO_LAYER_TABLE_BUCKET_TIMEOUT_MIN_MS_ACU = 120_000;
+const ZERO_LAYER_TABLE_BUCKET_TIMEOUT_MAX_MS_ACU = 300_000;
+
+export function resolveZeroLayerTableBucketTimeoutMs_ACU(
+  apiConfig?: { requestTimeoutSeconds?: unknown } | null,
+): number {
+  const seconds = normalizeApiRequestTimeout_ACU(apiConfig?.requestTimeoutSeconds);
+  return Math.max(
+    ZERO_LAYER_TABLE_BUCKET_TIMEOUT_MIN_MS_ACU,
+    Math.min(ZERO_LAYER_TABLE_BUCKET_TIMEOUT_MAX_MS_ACU, seconds * 1000),
+  );
+}
 
 /** 正文已持久化后才进入；仅产出逻辑回合候选，不调用物理表格写口。 */
 export function createZeroLayerTableSettlement_ACU(store: ZeroLayerStore_ACU): ZeroLayerResponseSettlement_ACU {
@@ -156,6 +168,7 @@ export function createZeroLayerTableSettlement_ACU(store: ZeroLayerStore_ACU): Z
           const forwardAbort = () => bucketController.abort();
           controller.signal.addEventListener('abort', forwardAbort, { once: true });
           if (controller.signal.aborted) forwardAbort();
+          const bucketTimeoutMs = resolveZeroLayerTableBucketTimeoutMs_ACU(apiPresetSnapshot.apiConfig);
           let bucketTimedOut = false;
           let bucketTimer: ReturnType<typeof setTimeout> | null = null;
           const timeoutPromise = new Promise<never>((_, reject) => {
@@ -163,7 +176,7 @@ export function createZeroLayerTableSettlement_ACU(store: ZeroLayerStore_ACU): Z
               bucketTimedOut = true;
               bucketController.abort();
               reject(new ZeroLayerError_ACU('effects-pending', '逻辑填表结算超时，将沿用当前表底顺延至下轮补齐。'));
-            }, ZERO_LAYER_TABLE_BUCKET_TIMEOUT_MS_ACU);
+            }, bucketTimeoutMs);
           });
           let response;
           try {
@@ -462,12 +475,13 @@ export async function computeAnchoredTableBackfill_ACU(
         const forwardAbort = () => bucketController.abort();
         controller.signal.addEventListener('abort', forwardAbort, { once: true });
         if (controller.signal.aborted) forwardAbort();
+        const bucketTimeoutMs = resolveZeroLayerTableBucketTimeoutMs_ACU(apiPresetSnapshot.apiConfig);
         let bucketTimer: ReturnType<typeof setTimeout> | null = null;
         const timeoutPromise = new Promise<never>((_, reject) => {
           bucketTimer = setTimeout(() => {
             bucketController.abort();
             reject(new ZeroLayerError_ACU('effects-pending', '后台锚点填表超时'));
-          }, ZERO_LAYER_TABLE_BUCKET_TIMEOUT_MS_ACU);
+          }, bucketTimeoutMs);
         });
         let response;
         try {
