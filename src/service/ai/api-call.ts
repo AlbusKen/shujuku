@@ -363,7 +363,7 @@ export function buildCustomApiRequestBody_ACU(
     ...(isTauriTavern_ACU ? { custom_api_format: customApiFormat } : {}),
     group_names: [],
     include_reasoning: false,
-    reasoning_effort: reasoningEffort,
+    ...(reasoningEffort !== 'default' ? { reasoning_effort: reasoningEffort } : {}),
     enable_web_search: false,
     request_images: false,
     reverse_proxy: reverseProxy,
@@ -383,6 +383,9 @@ export function buildCustomApiRequestBody_ACU(
       : effectiveApiConfig.sendViaTavern === false ? { tool_choice: 'none' } : {}),
     ...opts.generationParameters,
   };
+  if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim().toLowerCase() === 'default') {
+    delete body.reasoning_effort;
+  }
   if (promptPostProcessing) {
     // 「未选择」（''）时省略该键，酒馆后端（getPromptPostProcessing）按 none 处理，原样透传消息。
     body.custom_prompt_post_processing = promptPostProcessing;

@@ -1,11 +1,16 @@
-import { normalizeReasoningEffort_ACU, type ApiReasoningEffort_ACU, type CustomApiFormat_ACU } from '../settings/api-preset-service';
+import {
+    normalizeReasoningEffort_ACU,
+    type ApiExplicitReasoningEffort_ACU,
+    type ApiReasoningEffort_ACU,
+    type CustomApiFormat_ACU,
+} from '../settings/api-preset-service';
 
 const isRecord = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 const text = (value: any): string => typeof value === 'string' ? value : Array.isArray(value)
     ? value.map(part => typeof part === 'string' ? part : part?.text ?? '').join('') : '';
 const args = (value: any): any => typeof value === 'string' ? JSON.parse(value || '{}') : value ?? {};
 
-const CLAUDE_EFFORT_BY_REASONING_EFFORT: Readonly<Record<Exclude<ApiReasoningEffort_ACU, 'none'>, 'low' | 'medium' | 'high' | 'max'>> = {
+const CLAUDE_EFFORT_BY_REASONING_EFFORT: Readonly<Record<Exclude<ApiExplicitReasoningEffort_ACU, 'none'>, 'low' | 'medium' | 'high' | 'max'>> = {
     minimal: 'low',
     low: 'low',
     medium: 'medium',
@@ -13,7 +18,7 @@ const CLAUDE_EFFORT_BY_REASONING_EFFORT: Readonly<Record<Exclude<ApiReasoningEff
     xhigh: 'max',
 };
 
-const GEMINI_THINKING_LEVEL_BY_REASONING_EFFORT: Readonly<Record<Exclude<ApiReasoningEffort_ACU, 'none'>, 'minimal' | 'low' | 'medium' | 'high'>> = {
+const GEMINI_THINKING_LEVEL_BY_REASONING_EFFORT: Readonly<Record<Exclude<ApiExplicitReasoningEffort_ACU, 'none'>, 'minimal' | 'low' | 'medium' | 'high'>> = {
     minimal: 'minimal',
     low: 'low',
     medium: 'medium',
@@ -40,13 +45,20 @@ export function providerEndpoint_ACU(raw: string, format: CustomApiFormat_ACU): 
 export function buildProviderRequest_ACU(body: Record<string, any>, format: CustomApiFormat_ACU): Record<string, any> {
     if (format === 'openai_compat') {
         const compatBody = { ...body };
-        if (compatBody.reasoning_effort === undefined) delete compatBody.reasoning_effort;
+        if (
+            compatBody.reasoning_effort === undefined
+            || (typeof compatBody.reasoning_effort === 'string' && compatBody.reasoning_effort.trim().toLowerCase() === 'default')
+        ) {
+            delete compatBody.reasoning_effort;
+        }
         return compatBody;
     }
     const { messages, max_tokens, tools, tool_choice, response_format, reasoning_effort, ...rest } = body;
-    const effort: ApiReasoningEffort_ACU | null = typeof reasoning_effort === 'string' && reasoning_effort.trim() !== ''
+    const normalizedEffort: ApiReasoningEffort_ACU | null = typeof reasoning_effort === 'string' && reasoning_effort.trim() !== ''
         ? normalizeReasoningEffort_ACU(reasoning_effort)
         : null;
+    const effort: ApiExplicitReasoningEffort_ACU | null =
+        normalizedEffort && normalizedEffort !== 'default' ? normalizedEffort : null;
     if (format === 'openai_responses') {
         const input = messages.flatMap((m: any) => {
             if (m.role === 'tool') return [{ type: 'function_call_output', call_id: m.tool_call_id, output: text(m.content) }];
