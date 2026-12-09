@@ -106,12 +106,39 @@ export function isLikelyStringCloser_ACU(text: string, quoteIndex: number, strin
     const nextChar = nextMeta.char;
     if (!nextChar) return stringKind !== 'key';
     if (stringKind === 'key') return nextChar === ':';
-    if (nextChar === '}' || nextChar === ']') return true;
+    if (nextChar === '}' || nextChar === ']') {
+        const afterCloser = getNextNonWhitespaceMeta_ACU(text, nextMeta.index + 1).char;
+        return !afterCloser || afterCloser === ',' || afterCloser === '}' || afterCloser === ']';
+    }
     if (nextChar !== ',') return false;
 
-    const afterComma = getNextNonWhitespaceMeta_ACU(text, nextMeta.index + 1).char;
+    const afterCommaMeta = getNextNonWhitespaceMeta_ACU(text, nextMeta.index + 1);
+    const afterComma = afterCommaMeta.char;
     if (!afterComma) return true;
-    if (containerType === 'object') return afterComma === '"' || afterComma === '}';
+    if (containerType === 'object') {
+        if (afterComma === '}') return true;
+        if (afterComma !== '"') return false;
+        let esc = false;
+        let closeKeyQuote = -1;
+        for (let j = afterCommaMeta.index + 1; j < text.length; j += 1) {
+            const c = text[j];
+            if (esc) {
+                esc = false;
+                continue;
+            }
+            if (c === '\\') {
+                esc = true;
+                continue;
+            }
+            if (c === '"') {
+                closeKeyQuote = j;
+                break;
+            }
+        }
+        if (closeKeyQuote === -1) return true;
+        const afterKeyQuote = getNextNonWhitespaceMeta_ACU(text, closeKeyQuote + 1).char;
+        return !afterKeyQuote || afterKeyQuote === ':' || afterKeyQuote === '：';
+    }
     if (containerType === 'array') return afterComma === ']' || isLikelyJsonValueStart_ACU(afterComma);
     return isLikelyJsonValueStart_ACU(afterComma) || afterComma === '}' || afterComma === ']';
 }
