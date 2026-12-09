@@ -1073,42 +1073,58 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
                         }
                     }
                     if (!recovered) {
-                        const originalLooseObjectResult = coerceLooseRowObject_ACU(normalizedJsonPart);
-                        if (originalLooseObjectResult.success) {
-                            args = [...initialArgs, originalLooseObjectResult.result];
-                            logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from original payload via loose parsing. Keys: ${originalLooseObjectResult.recoveredKeys.join(', ')}`);
-                        } else {
-                            const sanitizeResult = sanitizeJsonPipeline_ACU(normalizedJsonPart);
-                            if (!sanitizeResult.success) {
-                                logWarn_ACU(`JSON sanitization pipeline failed for: "${jsonPart}"`, new Error(sanitizeResult.error || 'Unknown sanitization error'));
-                                throw jsonError;
-                            }
+                        const sanitizeResult = sanitizeJsonPipeline_ACU(normalizedJsonPart);
+                        let sanitizedPayload = '';
+                        let sanitizedJsonError: unknown = null;
 
-                            const sanitizedPayload = sanitizeInvalidJsonEscapesInStrings_ACU(sanitizeResult.result);
+                        if (sanitizeResult.success) {
+                            sanitizedPayload = sanitizeInvalidJsonEscapesInStrings_ACU(sanitizeResult.result);
                             try {
                                 const jsonData = JSON.parse(sanitizedPayload);
                                 args = [...initialArgs, jsonData];
+                                recovered = true;
                                 if (sanitizeResult.layersApplied.length > 0 || missingClosingParen) {
                                     logWarn_ACU(`[JSON Sanitization] Applied layers: ${sanitizeResult.layersApplied.join(', ') || 'none'}${missingClosingParen ? '; closeMissingParen' : ''}`);
                                 }
-                            } catch (sanitizedJsonError) {
-                                const repairedAfterSanitize = repairMinorUnterminatedRowObjectJson_ACU(sanitizedPayload, { missingClosingParen });
-                                if (repairedAfterSanitize) {
-                                    args = [...initialArgs, repairedAfterSanitize.parsed];
-                                    logWarn_ACU(`[JSON Recovery] Deterministically recovered ${command} row object after sanitization (layers: ${sanitizeResult.layersApplied.join(', ') || 'none'}; repairs: ${repairedAfterSanitize.repairs.join(', ')}).`);
+                            } catch (err) {
+                                sanitizedJsonError = err;
+                                // 仅当原始负载本身存在未闭合字符串/未闭合花括号时，才允许对清洗结果补全尾部定界符；
+                                // 禁止对清洗层因非法语法字面量（如 `123abc`）误转义产生的伪未闭合字符串强行闭合。
+                                const originalDelimiters = countDelimitersOutsideJsonStrings_ACU(normalizedJsonPart);
+                                if (originalDelimiters.inString || originalDelimiters.openBrace > originalDelimiters.closeBrace) {
+                                    const repairedAfterSanitize = repairMinorUnterminatedRowObjectJson_ACU(sanitizedPayload, { missingClosingParen });
+                                    if (repairedAfterSanitize) {
+                                        args = [...initialArgs, repairedAfterSanitize.parsed];
+                                        recovered = true;
+                                        logWarn_ACU(`[JSON Recovery] Deterministically recovered ${command} row object after sanitization (layers: ${sanitizeResult.layersApplied.join(', ') || 'none'}; repairs: ${repairedAfterSanitize.repairs.join(', ')}).`);
+                                    }
+                                }
+                            }
+                        } else {
+                            logWarn_ACU(`JSON sanitization pipeline failed for: "${jsonPart}"`, new Error(sanitizeResult.error || 'Unknown sanitization error'));
+                        }
+
+                        if (!recovered) {
+                            const originalLooseObjectResult = coerceLooseRowObject_ACU(normalizedJsonPart);
+                            if (originalLooseObjectResult.success) {
+                                args = [...initialArgs, originalLooseObjectResult.result];
+                                logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from original payload via loose parsing. Keys: ${originalLooseObjectResult.recoveredKeys.join(', ')}`);
+                            } else {
+                                const looseObjectResult = sanitizedPayload
+                                    ? coerceLooseRowObject_ACU(sanitizedPayload)
+                                    : { success: false, result: null, recoveredKeys: [] as string[], error: sanitizeResult.error || 'Sanitization skipped' };
+                                if (looseObjectResult.success) {
+                                    args = [...initialArgs, looseObjectResult.result];
+                                    logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from sanitized payload via loose parsing. Keys: ${looseObjectResult.recoveredKeys.join(', ')}`);
                                 } else {
-                                    const looseObjectResult = coerceLooseRowObject_ACU(sanitizedPayload);
-                                    if (looseObjectResult.success) {
-                                        args = [...initialArgs, looseObjectResult.result];
-                                        logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from sanitized payload via loose parsing. Keys: ${looseObjectResult.recoveredKeys.join(', ')}`);
-                                    } else {
+                                    if (sanitizedPayload) {
                                         const sanitizedPreview = sanitizedPayload.length > 400
                                             ? `${sanitizedPayload.slice(0, 400)}...`
                                             : sanitizedPayload;
                                         logWarn_ACU(`Sanitized JSON parse failed after layers [${sanitizeResult.layersApplied.join(', ') || 'none'}]: "${sanitizedPreview}"`, sanitizedJsonError);
-                                        logWarn_ACU(`[JSON Sanitization] Loose row object recovery failed. Original: ${originalLooseObjectResult.error || 'Unknown'}; Sanitized: ${looseObjectResult.error || 'Unknown'}`);
-                                        throw sanitizedJsonError;
                                     }
+                                    logWarn_ACU(`[JSON Sanitization] Loose row object recovery failed. Original: ${originalLooseObjectResult.error || 'Unknown'}; Sanitized: ${looseObjectResult.error || 'Unknown'}`);
+                                    throw sanitizedJsonError || jsonError;
                                 }
                             }
                         }

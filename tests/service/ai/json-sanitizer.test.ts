@@ -449,4 +449,20 @@ describe('isLikelyStringCloser_ACU', () => {
   it('文本末尾且是 key 返回 false', () => {
     expect(isLikelyStringCloser_ACU('"key"', 4, 'key', null)).toBe(false);
   });
+  it('对象值内逗号后引号若非键值对（后续无冒号）返回 false，避免截断正文导致未闭合字符串', () => {
+    const text = '{"0":"她说"你好", "朋友"点头"}';
+    const quoteAfterHello = text.indexOf('", "朋友"');
+    expect(isLikelyStringCloser_ACU(text, quoteAfterHello, 'value', 'object')).toBe(false);
+    const sanitized = escapeUnescapedQuotesLayer_ACU(text);
+    expect(sanitized.success).toBe(true);
+    expect(JSON.parse(sanitized.result)).toEqual({ '0': '她说"你好", "朋友"点头' });
+  });
+  it('对象值内花括号后若紧跟正文文本返回 false，避免误闭合字符串', () => {
+    const text = '{"0":"代码 {"a":"b"} 结束"}';
+    const quoteAfterB = text.indexOf('"} 结束');
+    expect(isLikelyStringCloser_ACU(text, quoteAfterB, 'value', 'object')).toBe(false);
+    const sanitized = escapeUnescapedQuotesLayer_ACU(text);
+    expect(sanitized.success).toBe(true);
+    expect(JSON.parse(sanitized.result)).toEqual({ '0': '代码 {"a":"b"} 结束' });
+  });
 });
