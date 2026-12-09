@@ -6,11 +6,13 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
   mockLogWarn,
+  mockLogError,
   mockResolveTemplateScope,
   mockFilterSheetKeysByTemplateScope,
   mockProjectSheetForTemplateScope,
 } = vi.hoisted(() => ({
   mockLogWarn: vi.fn(),
+  mockLogError: vi.fn(),
   mockResolveTemplateScope: vi.fn(() => null as any),
   mockFilterSheetKeysByTemplateScope: vi.fn((keys: string[], scope: any) =>
     scope ? keys.filter(k => scope.sheetKeys.has(k)) : [...keys]),
@@ -27,7 +29,7 @@ vi.mock('../../../../src/service/runtime/state-manager', () => ({
 vi.mock('../../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
   logWarn_ACU: mockLogWarn,
-  logError_ACU: vi.fn(),
+  logError_ACU: mockLogError,
   isSummaryOrOutlineTable_ACU: vi.fn(() => false),
 }));
 
@@ -53,9 +55,11 @@ vi.mock('../../../../src/service/runtime/helpers-remaining', () => ({
 }));
 
 import {
+  escapeControlCharsInsideJsonStrings_ACU,
   extractTableEditInner_ACU,
   extractTableEditTagContent_ACU,
   parseAndApplyTableEditsToData_ACU,
+  repairMinorUnterminatedRowObjectJson_ACU,
   sanitizeInvalidJsonEscapesInStrings_ACU,
   stripThinkingBlocksForTableEdit_ACU,
 } from '../../../../src/service/ai/prompt-builder/table-edit-parser';
@@ -348,6 +352,167 @@ describe('table-edit-parser T15 hardening', () => {
       expect(result).toMatchObject({ success: true, appliedEdits: 2, modifiedKeys: ['sheet_0'] });
       expect(tableData.sheet_0.content[1][2]).toBe("实体:寒冬[主] | 备注:it's updated \\| 保留反斜杠");
       expect(tableData.sheet_0.content[2].slice(1)).toEqual(['AM0037', '实体:莉莉 | 重要度:milestone']);
+    });
+  });
+
+  describe('Phase 5A: 副表 insertRow/updateRow 未闭合字符串与裸换行容错解析加固', () => {
+    const createSubTableData = () => ({
+      sheet_0: { uid: 'sheet_0', name: '全局表', content: [['row_id', 'v']], updateConfig: {} },
+      sheet_1: { uid: 'sheet_1', name: '主角表', content: [['row_id', 'v']], updateConfig: {} },
+      sheet_2: { uid: 'sheet_2', name: '角色表', content: [['row_id', 'v']], updateConfig: {} },
+      sheet_3: {
+        uid: 'sheet_3',
+        name: '纪要副表',
+        content: [
+          ['row_id', '编码', '摘要', '正文', '标签'],
+          ['1', 'AM0001', '初始摘要', '初始正文', '初始标签'],
+        ],
+        updateConfig: {},
+      },
+    } as any);
+
+    it('正常 insertRow / updateRow 零影响（不触发容错恢复或错误日志）', () => {
+      const tableData = createSubTableData();
+      const aiResponse = [
+        '<tableEdit>',
+        'insertRow(3, {"0":"AM0002","1":"正常摘要","2":"正文第一行\\n正文第二行","3":"标签:正常"})',
+        'updateRow(3, 0, {"1":"已更新摘要","2":"包含\\"引号\\"与：冒号"})',
+        '</tableEdit>',
+      ].join('\n');
+
+      const result = parseAndApplyTableEditsToData_ACU(aiResponse, tableData, 'standard');
+      expect(result).toMatchObject({ success: true, appliedEdits: 2, modifiedKeys: ['sheet_3'] });
+      expect(tableData.sheet_3.content).toHaveLength(3);
+      expect(tableData.sheet_3.content[1].slice(1)).toEqual(['AM0001', '已更新摘要', '包含"引号"与：冒号', '初始标签']);
+      expect(tableData.sheet_3.content[2].slice(1)).toEqual(['AM0002', '正常摘要', '正文第一行\n正文第二行', '标签:正常']);
+      expect(mockLogError).not.toHaveBeenCalled();
+      expect(mockLogWarn).not.toHaveBeenCalled();
+    });
+
+    it('字符串值内含未转义裸换行 \\n（含多行正文与 URL）时安全转义并保留真实换行', () => {
+      const tableData = createSubTableData();
+      const aiResponse = [
+        '<tableEdit>',
+        'insertRow(3, {"0":"AM0002","1":"长文记录","2":"第一段正文',
+        'https://example.com/a//b',
+        '第三段正文","3":"召回标签"})',
+        'updateRow(3, 0, {"2":"更新第一行',
+        '更新第二行"})',
+        '</tableEdit>',
+      ].join('\n');
+
+      const result = parseAndApplyTableEditsToData_ACU(aiResponse, tableData, 'standard');
+      expect(result).toMatchObject({ success: true, appliedEdits: 2, modifiedKeys: ['sheet_3'] });
+      expect(tableData.sheet_3.content[1][3]).toBe('更新第一行\n更新第二行');
+      expect(tableData.sheet_3.content[2].slice(1)).toEqual([
+        'AM0002',
+        '长文记录',
+        '第一段正文\nhttps://example.com/a//b\n第三段正文',
+        '召回标签',
+      ]);
+      expect(mockLogError).not.toHaveBeenCalled();
+      expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('escapeControlChars'));
+    });
+
+    it('实机 AM0002 场景：尾部缺失闭合引号（位于 }) 之前）或缺失右花括号/右圆括号时确定性恢复', () => {
+      const tableData = createSubTableData();
+      const aiResponse = [
+        '<tableEdit>',
+        // 缺闭合引号，保留 })
+        'insertRow(3, {"0":"AM0002","1":"漏引号","2":"正文末尾忘记闭合引号})',
+        // 缺右圆括号 )，保留 "}
+        'insertRow(3, {"0":"AM0003","1":"漏右圆括号","2":"正文完整"}',
+        // 缺右花括号 }，保留 ")
+        'insertRow(3, {"0":"AM0004","1":"漏右花括号","2":"正文完整")',
+        // 缺闭合引号与右花括号，保留 )
+        'insertRow(3, {"0":"AM0005","1":"漏引号与右花括号","2":"正文末尾缺引号和右花括号)',
+        // 缺闭合引号且紧跟后续 updateRow，不吞并下一条指令；updateRow 同时含裸换行与漏引号
+        'insertRow(3, {"0":"AM0006","1":"不吞并下一行","2":"正文含\\"转义引号\\"})',
+        'updateRow(3, 0, {"1":"更新摘要","2":"第一行',
+        '第二行缺引号与右圆括号}',
+        '</tableEdit>',
+      ].join('\n');
+
+      const result = parseAndApplyTableEditsToData_ACU(aiResponse, tableData, 'standard');
+      expect(result).toMatchObject({ success: true, appliedEdits: 6, modifiedKeys: ['sheet_3'] });
+      expect(tableData.sheet_3.content).toHaveLength(7);
+      expect(tableData.sheet_3.content[1].slice(1)).toEqual(['AM0001', '更新摘要', '第一行\n第二行缺引号与右圆括号', '初始标签']);
+      expect(tableData.sheet_3.content[2].slice(1)).toEqual(['AM0002', '漏引号', '正文末尾忘记闭合引号', '']);
+      expect(tableData.sheet_3.content[3].slice(1)).toEqual(['AM0003', '漏右圆括号', '正文完整', '']);
+      expect(tableData.sheet_3.content[4].slice(1)).toEqual(['AM0004', '漏右花括号', '正文完整', '']);
+      expect(tableData.sheet_3.content[5].slice(1)).toEqual(['AM0005', '漏引号与右花括号', '正文末尾缺引号和右花括号', '']);
+      expect(tableData.sheet_3.content[6].slice(1)).toEqual(['AM0006', '不吞并下一行', '正文含"转义引号"', '']);
+      expect(mockLogError).not.toHaveBeenCalled();
+    });
+
+    it('正文内含未转义引号后跟逗号引号或花括号，以及叠加尾部缺引号时可安全恢复', () => {
+      const tableData = createSubTableData();
+      const aiResponse = [
+        '<tableEdit>',
+        'insertRow(3, {"0":"AM0002","1":"对话","2":"她说"你好", "朋友"微笑并写下 {"k":"v"} 标记"})',
+        'insertRow(3, {"0":"AM0003","1":"组合瑕疵","2":"她说"小心"后转身离开})',
+        '</tableEdit>',
+      ].join('\n');
+
+      const result = parseAndApplyTableEditsToData_ACU(aiResponse, tableData, 'standard');
+      expect(result).toMatchObject({ success: true, appliedEdits: 2, modifiedKeys: ['sheet_3'] });
+      expect(tableData.sheet_3.content[2][3]).toBe('她说"你好", "朋友"微笑并写下 {"k":"v"} 标记');
+      expect(tableData.sheet_3.content[3][3]).toBe('她说"小心"后转身离开');
+      expect(mockLogError).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['完全缺失尾部全部定界符（半截截断）', '<tableEdit>insertRow(3, {"0":"AM0002","1":"严重截断到一半</tableEdit>'],
+      ['残缺空对象 {)', '<tableEdit>insertRow(3, {)</tableEdit>'],
+      ['残缺空对象 {', '<tableEdit>insertRow(3, {</tableEdit>'],
+      ['在键名处截断', '<tableEdit>insertRow(3, {"0":"AM0002","1)</tableEdit>'],
+      ['冒号后缺值直接闭合 }', '<tableEdit>insertRow(3, {"0":"AM0002","1":})</tableEdit>'],
+      ['冒号后缺值直接闭合 )', '<tableEdit>insertRow(3, {"0":"AM0002","1":)</tableEdit>'],
+      ['非合法 JSON 对象正文', '<tableEdit>insertRow(3, {not_valid_json_at_all})</tableEdit>'],
+      ['畸形连续冒号', '<tableEdit>insertRow(3, {"0":::"损坏冒号"})</tableEdit>'],
+      ['非法字面量片段', '<tableEdit>insertRow(3, {"0":"AM0002", 123abc})</tableEdit>'],
+      ['命令尾部垃圾字符', '<tableEdit>insertRow(3, {"0":"AM0002","1":"值"}) trailing_garbage</tableEdit>'],
+      ['嵌套数组未闭合', '<tableEdit>updateRow(3, 0, {"1":[1, 2)</tableEdit>'],
+      ['字符串值内未配对 ( 对应 ) 不误判为命令闭合', '<tableEdit>insertRow(3, {"0":"AM0002","1":"被截断(未闭合)</tableEdit>'],
+    ])('真正严重损坏指令仍按既有规范报错（logError），不静默吞错或伪造空行：%s', (_label, aiResponse) => {
+      const tableData = createSubTableData();
+      const beforeSnapshot = JSON.parse(JSON.stringify(tableData.sheet_3.content));
+
+      const result = parseAndApplyTableEditsToData_ACU(aiResponse, tableData, 'standard');
+      expect(result).toMatchObject({ success: true, appliedEdits: 0, modifiedKeys: [] });
+      expect(tableData.sheet_3.content).toEqual(beforeSnapshot);
+      expect(mockLogError).toHaveBeenCalledWith(
+        expect.stringContaining('Failed to parse command line:'),
+        expect.any(Error),
+      );
+    });
+
+    it('deleteRow 缺失右括号保持严格拒收，不自动补全破坏性删除指令', () => {
+      const tableData = createSubTableData();
+      const beforeSnapshot = JSON.parse(JSON.stringify(tableData.sheet_3.content));
+
+      const deleteResult = parseAndApplyTableEditsToData_ACU('<tableEdit>deleteRow(3, 0</tableEdit>', tableData, 'standard');
+      expect(deleteResult).toMatchObject({ success: true, appliedEdits: 0, modifiedKeys: [] });
+      expect(tableData.sheet_3.content).toEqual(beforeSnapshot);
+    });
+
+    it('纯函数单测：escapeControlCharsInsideJsonStrings_ACU 与 repairMinorUnterminatedRowObjectJson_ACU 精确守卫边界', () => {
+      expect(escapeControlCharsInsideJsonStrings_ACU('{\n  "0": "a\nb\tc\rd"\n}')).toBe('{\n  "0": "a\\nb\\tc\\rd"\n}');
+      expect(escapeControlCharsInsideJsonStrings_ACU('{"0": "a\\nb"}')).toBe('{"0": "a\\nb"}');
+
+      expect(repairMinorUnterminatedRowObjectJson_ACU('{"0":"AM0002","1":"正文}')).toMatchObject({
+        parsed: { '0': 'AM0002', '1': '正文' },
+        repairs: ['closeMissingQuoteBeforeBrace'],
+      });
+      expect(repairMinorUnterminatedRowObjectJson_ACU('{"0":"AM0002","1":"正文",')).toMatchObject({
+        parsed: { '0': 'AM0002', '1': '正文' },
+        repairs: ['removeTrailingComma', 'closeMissingBrace'],
+      });
+      // 无任何尾部定界符且 missingClosingParen=true -> 必须返回 null
+      expect(repairMinorUnterminatedRowObjectJson_ACU('{"0":"AM0002","1":"截断未完', { missingClosingParen: true })).toBeNull();
+      // 空对象残片 / 单空值残片 -> 必须返回 null
+      expect(repairMinorUnterminatedRowObjectJson_ACU('{')).toBeNull();
+      expect(repairMinorUnterminatedRowObjectJson_ACU('{"0":"}')).toBeNull();
     });
   });
 });

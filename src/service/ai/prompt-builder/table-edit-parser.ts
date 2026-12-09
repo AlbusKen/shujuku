@@ -133,6 +133,313 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
     return result;
   }
 
+  /**
+   * 仅在 JSON 双引号字符串字面量内部转义未转义的裸控制字符（`\n`、`\r`、`\t` 及 0x00-0x1F）。
+   * 对字符串外部与已合法转义的序列零副作用。
+   */
+  export function escapeControlCharsInsideJsonStrings_ACU(jsonText: string): string {
+    if (typeof jsonText !== 'string' || !jsonText) return jsonText;
+    let result = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < jsonText.length; i += 1) {
+      const ch = jsonText[i];
+      if (!inString) {
+        if (ch === '"') inString = true;
+        result += ch;
+        continue;
+      }
+      if (escaped) {
+        result += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        result += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        result += ch;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        if (ch === '\n') result += '\\n';
+        else if (ch === '\r') result += '\\r';
+        else if (ch === '\t') result += '\\t';
+        else if (ch === '\b') result += '\\b';
+        else if (ch === '\f') result += '\\f';
+        else result += `\\u${code.toString(16).padStart(4, '0')}`;
+        continue;
+      }
+      result += ch;
+    }
+    return result;
+  }
+
+  const JSON_NUMBER_LITERAL_PREFIX_RE_ACU = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/;
+  const EXPLICIT_DSL_COMMAND_LINE_RE_ACU = /^(?:insertRow\s*\(\s*\d+\s*,|updateRow\s*\(\s*\d+\s*,\s*\d+\s*,|deleteRow\s*\(\s*\d+\s*,\s*\d+\s*\))/;
+
+  /**
+   * 确定性恢复单行行对象 JSON 的轻微语法瑕疵：
+   * - 字符串值内裸换行 `\n` / `\r` / `\t` 等控制字符转义；
+   * - 顶层行对象尾部缺失闭合引号 `"`（位于 `}` 之前，或在完整闭合 `)` 之前与 `}` 一并缺失）；
+   * - 顶层行对象全部键值已闭合但缺失尾部右花括号 `}`（可伴随尾逗号）。
+   *
+   * 安全边界：
+   * - 存在结构语法错误、未闭合嵌套容器、在键名/冒号后截断、完全缺失全部尾部定界符（`"`, `}`, `)` 均缺失）
+   *   或会产出空对象 `{}` 时一律返回 null，严禁静默吞掉损坏数据或伪造空行。
+   */
+  export function repairMinorUnterminatedRowObjectJson_ACU(
+    jsonText: string,
+    options: { missingClosingParen?: boolean } = {},
+  ): { repaired: string; parsed: Record<string, any>; repairs: string[] } | null {
+    if (typeof jsonText !== 'string') return null;
+    const trimmed = jsonText.trim();
+    if (!trimmed.startsWith('{')) return null;
+
+    const repairs: string[] = [];
+    const working = escapeControlCharsInsideJsonStrings_ACU(trimmed);
+    if (working !== trimmed) {
+      repairs.push('escapeControlChars');
+      try {
+        const directParsed = JSON.parse(working);
+        if (directParsed && typeof directParsed === 'object' && !Array.isArray(directParsed)) {
+          if (options.missingClosingParen) repairs.push('closeMissingParen');
+          return { repaired: working, parsed: directParsed, repairs };
+        }
+      } catch {
+        // 继续尝试确定性尾部闭合恢复
+      }
+    }
+
+    type ContainerState = {
+      type: 'object' | 'array';
+      expecting: 'keyOrEnd' | 'key' | 'colon' | 'value' | 'valueOrEnd' | 'commaOrEnd';
+      entryCount: number;
+    };
+
+    const containerStack: ContainerState[] = [];
+    let inString = false;
+    let escapeNext = false;
+    let stringKind: 'key' | 'value' | null = null;
+    let stringStartIndex = -1;
+    let rootClosed = false;
+    let structuralError = false;
+
+    for (let i = 0; i < working.length; i += 1) {
+      const ch = working[i];
+      if (rootClosed) {
+        if (!/\s/.test(ch)) {
+          structuralError = true;
+          break;
+        }
+        continue;
+      }
+
+      if (inString) {
+        if (escapeNext) {
+          escapeNext = false;
+          continue;
+        }
+        if (ch === '\\') {
+          escapeNext = true;
+          continue;
+        }
+        if (ch === '"') {
+          inString = false;
+          const top = containerStack[containerStack.length - 1];
+          if (stringKind === 'key') {
+            if (top && top.type === 'object') top.expecting = 'colon';
+          } else if (top) {
+            top.expecting = 'commaOrEnd';
+            top.entryCount += 1;
+          }
+          stringKind = null;
+        }
+        continue;
+      }
+
+      if (/\s/.test(ch)) continue;
+
+      const top = containerStack[containerStack.length - 1];
+      if (ch === '{') {
+        if (containerStack.length === 0 || (top && (top.expecting === 'value' || top.expecting === 'valueOrEnd'))) {
+          containerStack.push({ type: 'object', expecting: 'keyOrEnd', entryCount: 0 });
+        } else {
+          structuralError = true;
+          break;
+        }
+        continue;
+      }
+      if (ch === '[') {
+        if (top && (top.expecting === 'value' || top.expecting === 'valueOrEnd')) {
+          containerStack.push({ type: 'array', expecting: 'valueOrEnd', entryCount: 0 });
+        } else {
+          structuralError = true;
+          break;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        if (!top) {
+          structuralError = true;
+          break;
+        }
+        if (top.type === 'object' && (top.expecting === 'keyOrEnd' || top.expecting === 'key')) {
+          inString = true;
+          stringKind = 'key';
+          stringStartIndex = i;
+        } else if (top.expecting === 'value' || top.expecting === 'valueOrEnd') {
+          inString = true;
+          stringKind = 'value';
+          stringStartIndex = i;
+        } else {
+          structuralError = true;
+          break;
+        }
+        continue;
+      }
+      if (ch === ':') {
+        if (top && top.type === 'object' && top.expecting === 'colon') {
+          top.expecting = 'value';
+        } else {
+          structuralError = true;
+          break;
+        }
+        continue;
+      }
+      if (ch === ',') {
+        if (top && top.expecting === 'commaOrEnd') {
+          top.expecting = top.type === 'object' ? 'key' : 'value';
+        } else {
+          structuralError = true;
+          break;
+        }
+        continue;
+      }
+      if (ch === '}') {
+        if (top && top.type === 'object' && (top.expecting === 'keyOrEnd' || top.expecting === 'commaOrEnd')) {
+          containerStack.pop();
+          if (containerStack.length === 0) {
+            rootClosed = true;
+          } else {
+            const parent = containerStack[containerStack.length - 1];
+            parent.expecting = 'commaOrEnd';
+            parent.entryCount += 1;
+          }
+        } else {
+          structuralError = true;
+          break;
+        }
+        continue;
+      }
+      if (ch === ']') {
+        if (top && top.type === 'array' && (top.expecting === 'valueOrEnd' || top.expecting === 'commaOrEnd')) {
+          containerStack.pop();
+          if (containerStack.length > 0) {
+            const parent = containerStack[containerStack.length - 1];
+            parent.expecting = 'commaOrEnd';
+            parent.entryCount += 1;
+          } else {
+            structuralError = true;
+            break;
+          }
+        } else {
+          structuralError = true;
+          break;
+        }
+        continue;
+      }
+      if (top && (top.expecting === 'value' || top.expecting === 'valueOrEnd')) {
+        const rest = working.slice(i);
+        let tokenLen = 0;
+        if (rest.startsWith('true')) tokenLen = 4;
+        else if (rest.startsWith('false')) tokenLen = 5;
+        else if (rest.startsWith('null')) tokenLen = 4;
+        else {
+          const numMatch = JSON_NUMBER_LITERAL_PREFIX_RE_ACU.exec(rest);
+          if (numMatch) tokenLen = numMatch[0].length;
+        }
+        const nextAfterToken = working[i + tokenLen] || '';
+        if (tokenLen > 0 && (!nextAfterToken || /[\s,}\]]/.test(nextAfterToken))) {
+          i += tokenLen - 1;
+          top.expecting = 'commaOrEnd';
+          top.entryCount += 1;
+          continue;
+        }
+      }
+
+      structuralError = true;
+      break;
+    }
+
+    if (structuralError) return null;
+
+    let repaired: string | null = null;
+    if (rootClosed) {
+      if (repairs.length === 0 && !options.missingClosingParen) return null;
+      repaired = working;
+    } else if (containerStack.length === 1 && containerStack[0].type === 'object') {
+      const root = containerStack[0];
+      if (!inString) {
+        if (root.expecting === 'commaOrEnd' && root.entryCount > 0) {
+          repaired = `${working}}`;
+          repairs.push('closeMissingBrace');
+        } else if (root.expecting === 'key' && root.entryCount > 0) {
+          repaired = `${working.replace(/,\s*$/, '')}}`;
+          repairs.push('removeTrailingComma', 'closeMissingBrace');
+        }
+      } else if (stringKind === 'value' && stringStartIndex >= 0) {
+        const rawUnclosedBody = working.slice(stringStartIndex + 1);
+        if (/\}\s*$/.test(working)) {
+          const lastBraceIdx = working.lastIndexOf('}');
+          const valueBeforeBrace = working.slice(stringStartIndex + 1, lastBraceIdx);
+          if (root.entryCount === 0 && valueBeforeBrace.trim().length === 0) {
+            return null;
+          }
+          repaired = `${working.slice(0, lastBraceIdx)}"${working.slice(lastBraceIdx)}`;
+          repairs.push('closeMissingQuoteBeforeBrace');
+        } else if (!options.missingClosingParen) {
+          const valueBody = escapeNext ? rawUnclosedBody.slice(0, -1) : rawUnclosedBody;
+          if (root.entryCount === 0 && valueBody.trim().length === 0) {
+            return null;
+          }
+          // 防止将字符串值内部未配对的 `(` 对应的 `)` 误判为命令闭合右括号
+          let openParensInValue = 0;
+          let closeParensInValue = 0;
+          for (let j = 0; j < valueBody.length; j += 1) {
+            if (valueBody[j] === '(') openParensInValue += 1;
+            else if (valueBody[j] === ')') closeParensInValue += 1;
+          }
+          if (openParensInValue > closeParensInValue) {
+            return null;
+          }
+          const base = escapeNext ? working.slice(0, -1) : working;
+          repaired = `${base}"}`;
+          repairs.push('closeMissingQuoteAndBrace');
+        }
+      }
+    }
+
+    if (!repaired) return null;
+    if (options.missingClosingParen) {
+      repairs.push('closeMissingParen');
+    }
+
+    try {
+      const parsed = JSON.parse(repaired);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      const keys = Object.keys(parsed);
+      if (keys.length === 0 || keys.some(k => !k.trim())) return null;
+      return { repaired, parsed, repairs };
+    } catch {
+      return null;
+    }
+  }
+
   /** 仅在 JSON 双引号字符串外部将误写的中文全角冒号 `：` 规范为 ASCII `:`。 */
   function normalizeFullWidthColonsOutsideJsonStrings_ACU(text: string): string {
     let result = '';
@@ -590,31 +897,42 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
     const commandLines = [];
     let commandReconstructor = '';
     let isInJsonBlock = false;
+    let isInString = false;
 
     originalLines.forEach(line => {
-        const trimmedLine = line.trim();
+        const rawLineNoCr = line.replace(/\r$/, '');
+        const trimmedLine = rawLineNoCr.trim();
         if (trimmedLine === '') return;
 
-        let lineContent = trimmedLine;
-        if (!isInJsonBlock && lineContent.includes('//')) lineContent = stripJsonCommentsPreservingStrings_ACU(lineContent).trim();
-        if (lineContent === '') return;
+        const isExplicitNewCommand = EXPLICIT_DSL_COMMAND_LINE_RE_ACU.test(trimmedLine);
+        let lineContent = isInString && !isExplicitNewCommand ? rawLineNoCr : trimmedLine;
+        if ((!isInJsonBlock || isExplicitNewCommand) && lineContent.includes('//')) {
+            lineContent = stripJsonCommentsPreservingStrings_ACU(lineContent).trim();
+        }
+        if (lineContent.trim() === '') return;
 
-        if ((lineContent.startsWith('insertRow') || lineContent.startsWith('deleteRow') || lineContent.startsWith('updateRow')) && !isInJsonBlock) {
+        const startsNewCommand = (
+            !isInJsonBlock && /^(?:insertRow|deleteRow|updateRow)\s*\(/.test(lineContent)
+        ) || (
+            isInJsonBlock && isExplicitNewCommand
+        );
+
+        if (startsNewCommand) {
             if (commandReconstructor) {
                 commandLines.push(commandReconstructor);
             }
             commandReconstructor = lineContent;
+        } else if (commandReconstructor) {
+            // 字符串字面量内跨行保留真实换行，交由后续 JSON 容错转义为 \n，不丢失换行语义
+            commandReconstructor += (isInString ? '\n' : ' ') + lineContent;
         } else {
-            commandReconstructor += ' ' + lineContent;
+            commandReconstructor = lineContent;
         }
 
         if (commandReconstructor) {
             const counts = countDelimitersOutsideJsonStrings_ACU(commandReconstructor);
-            if (counts.inString || counts.openBrace > counts.closeBrace) {
-                isInJsonBlock = true;
-            } else {
-                isInJsonBlock = false;
-            }
+            isInString = counts.inString;
+            isInJsonBlock = counts.inString || counts.openBrace > counts.closeBrace;
         }
     });
 
@@ -690,13 +1008,23 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
         try {
             let commandLineWithoutComment = stripJsonCommentsPreservingStrings_ACU(rawLine).trim();
             if (!commandLineWithoutComment) return null;
-            const match = commandLineWithoutComment.match(/^(insertRow|deleteRow|updateRow)\s*\((.*)\);?$/);
-            if (!match) return null;
+            let missingClosingParen = false;
+            let match = commandLineWithoutComment.match(/^(insertRow|deleteRow|updateRow)\s*\(([\s\S]*)\)\s*;?$/);
+            if (!match) {
+                // 仅对 insertRow / updateRow 尝试补全尾部缺失右括号，deleteRow 保持严格完整匹配
+                const unclosedMatch = commandLineWithoutComment.match(/^(insertRow|updateRow)\s*\(([\s\S]*?)\s*;?$/);
+                if (!unclosedMatch) return null;
+                match = unclosedMatch;
+                missingClosingParen = true;
+            }
             const command = match[1];
             const argsString = match[2];
             let args;
             const firstBracket = argsString.indexOf('{');
             if (firstBracket === -1) {
+                if (missingClosingParen) {
+                    throw new SyntaxError('Unterminated command missing row object and closing parenthesis');
+                }
                 args = JSON.parse(`[${argsString}]`);
             } else {
                 const paramsPart = argsString.substring(0, firstBracket).trim();
@@ -706,52 +1034,97 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
                     logDebug_ACU('[JSON Sanitization] Sanitized invalid escape sequences inside JSON string literals.');
                 }
                 const initialArgs = JSON.parse(`[${paramsPart.replace(/,$/, '')}]`);
+                if (missingClosingParen) {
+                    const expectedPrefixCount = command === 'updateRow' ? 2 : 1;
+                    const hasValidPrefix = Array.isArray(initialArgs)
+                        && initialArgs.length === expectedPrefixCount
+                        && initialArgs.every((arg: unknown) => typeof arg === 'number' && Number.isInteger(arg) && arg >= 0);
+                    if (!hasValidPrefix) {
+                        throw new SyntaxError(`Invalid prefix arguments for unterminated ${command} command`);
+                    }
+                }
                 try {
                     const jsonData = JSON.parse(jsonPart);
                     args = [...initialArgs, jsonData];
+                    if (missingClosingParen) {
+                        logWarn_ACU(`[JSON Recovery] Deterministically recovered ${command} command missing trailing closing parenthesis.`);
+                    }
                 } catch (jsonError) {
                     logDebug_ACU(`Primary JSON parse failed for: "${jsonPart}". Attempting sanitization pipeline...`, jsonError);
                     // 仅对 JSON 字符串外部的误写中文冒号做安全规范化，绝不破坏字符串内部的中文冒号。
                     const normalizedJsonPart = normalizeFullWidthColonsOutsideJsonStrings_ACU(jsonPart);
-                    let parsedAfterColonFix = false;
+                    let recovered = false;
                     if (normalizedJsonPart !== jsonPart) {
                         try {
                             const jsonData = JSON.parse(normalizedJsonPart);
                             args = [...initialArgs, jsonData];
-                            parsedAfterColonFix = true;
-                        } catch { /* 继续进入清洗管线 */ }
-                    }
-                    if (!parsedAfterColonFix) {
-                        const originalLooseObjectResult = coerceLooseRowObject_ACU(normalizedJsonPart);
-                        if (originalLooseObjectResult.success) {
-                            args = [...initialArgs, originalLooseObjectResult.result];
-                            logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from original payload via loose parsing. Keys: ${originalLooseObjectResult.recoveredKeys.join(', ')}`);
-                        } else {
-                            const sanitizeResult = sanitizeJsonPipeline_ACU(normalizedJsonPart);
-                            if (!sanitizeResult.success) {
-                                logWarn_ACU(`JSON sanitization pipeline failed for: "${jsonPart}"`, new Error(sanitizeResult.error || 'Unknown sanitization error'));
-                                throw jsonError;
+                            recovered = true;
+                            if (missingClosingParen) {
+                                logWarn_ACU(`[JSON Recovery] Deterministically recovered ${command} command (normalizeFullWidthColon, closeMissingParen).`);
                             }
+                        } catch { /* 继续进入容错恢复与清洗管线 */ }
+                    }
+                    if (!recovered) {
+                        const minorRepair = repairMinorUnterminatedRowObjectJson_ACU(normalizedJsonPart, { missingClosingParen });
+                        if (minorRepair) {
+                            args = [...initialArgs, minorRepair.parsed];
+                            recovered = true;
+                            logWarn_ACU(`[JSON Recovery] Deterministically recovered minor malformed ${command} row object (${minorRepair.repairs.join(', ')}).`);
+                        }
+                    }
+                    if (!recovered) {
+                        const sanitizeResult = sanitizeJsonPipeline_ACU(normalizedJsonPart);
+                        let sanitizedPayload = '';
+                        let sanitizedJsonError: unknown = null;
 
-                            const sanitizedPayload = sanitizeInvalidJsonEscapesInStrings_ACU(sanitizeResult.result);
+                        if (sanitizeResult.success) {
+                            sanitizedPayload = sanitizeInvalidJsonEscapesInStrings_ACU(sanitizeResult.result);
                             try {
                                 const jsonData = JSON.parse(sanitizedPayload);
                                 args = [...initialArgs, jsonData];
-                                if (sanitizeResult.layersApplied.length > 0) {
-                                    logWarn_ACU(`[JSON Sanitization] Applied layers: ${sanitizeResult.layersApplied.join(', ')}`);
+                                recovered = true;
+                                if (sanitizeResult.layersApplied.length > 0 || missingClosingParen) {
+                                    logWarn_ACU(`[JSON Sanitization] Applied layers: ${sanitizeResult.layersApplied.join(', ') || 'none'}${missingClosingParen ? '; closeMissingParen' : ''}`);
                                 }
-                            } catch (sanitizedJsonError) {
-                                const looseObjectResult = coerceLooseRowObject_ACU(sanitizedPayload);
+                            } catch (err) {
+                                sanitizedJsonError = err;
+                                // 仅当原始负载本身存在未闭合字符串/未闭合花括号时，才允许对清洗结果补全尾部定界符；
+                                // 禁止对清洗层因非法语法字面量（如 `123abc`）误转义产生的伪未闭合字符串强行闭合。
+                                const originalDelimiters = countDelimitersOutsideJsonStrings_ACU(normalizedJsonPart);
+                                if (originalDelimiters.inString || originalDelimiters.openBrace > originalDelimiters.closeBrace) {
+                                    const repairedAfterSanitize = repairMinorUnterminatedRowObjectJson_ACU(sanitizedPayload, { missingClosingParen });
+                                    if (repairedAfterSanitize) {
+                                        args = [...initialArgs, repairedAfterSanitize.parsed];
+                                        recovered = true;
+                                        logWarn_ACU(`[JSON Recovery] Deterministically recovered ${command} row object after sanitization (layers: ${sanitizeResult.layersApplied.join(', ') || 'none'}; repairs: ${repairedAfterSanitize.repairs.join(', ')}).`);
+                                    }
+                                }
+                            }
+                        } else {
+                            logWarn_ACU(`JSON sanitization pipeline failed for: "${jsonPart}"`, new Error(sanitizeResult.error || 'Unknown sanitization error'));
+                        }
+
+                        if (!recovered) {
+                            const originalLooseObjectResult = coerceLooseRowObject_ACU(normalizedJsonPart);
+                            if (originalLooseObjectResult.success) {
+                                args = [...initialArgs, originalLooseObjectResult.result];
+                                logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from original payload via loose parsing. Keys: ${originalLooseObjectResult.recoveredKeys.join(', ')}`);
+                            } else {
+                                const looseObjectResult = sanitizedPayload
+                                    ? coerceLooseRowObject_ACU(sanitizedPayload)
+                                    : { success: false, result: null, recoveredKeys: [] as string[], error: sanitizeResult.error || 'Sanitization skipped' };
                                 if (looseObjectResult.success) {
                                     args = [...initialArgs, looseObjectResult.result];
                                     logWarn_ACU(`[JSON Sanitization] Recovered malformed row object from sanitized payload via loose parsing. Keys: ${looseObjectResult.recoveredKeys.join(', ')}`);
                                 } else {
-                                    const sanitizedPreview = sanitizedPayload.length > 400
-                                        ? `${sanitizedPayload.slice(0, 400)}...`
-                                        : sanitizedPayload;
-                                    logWarn_ACU(`Sanitized JSON parse failed after layers [${sanitizeResult.layersApplied.join(', ') || 'none'}]: "${sanitizedPreview}"`, sanitizedJsonError);
+                                    if (sanitizedPayload) {
+                                        const sanitizedPreview = sanitizedPayload.length > 400
+                                            ? `${sanitizedPayload.slice(0, 400)}...`
+                                            : sanitizedPayload;
+                                        logWarn_ACU(`Sanitized JSON parse failed after layers [${sanitizeResult.layersApplied.join(', ') || 'none'}]: "${sanitizedPreview}"`, sanitizedJsonError);
+                                    }
                                     logWarn_ACU(`[JSON Sanitization] Loose row object recovery failed. Original: ${originalLooseObjectResult.error || 'Unknown'}; Sanitized: ${looseObjectResult.error || 'Unknown'}`);
-                                    throw sanitizedJsonError;
+                                    throw sanitizedJsonError || jsonError;
                                 }
                             }
                         }
