@@ -2,7 +2,7 @@ import {
   ZERO_LAYER_SCHEMA_VERSION_ACU, ZeroLayerError_ACU,
   type ZeroLayerEnvelope_ACU, type ZeroLayerTurn_ACU, type ZeroLayerTurnPhase_ACU,
   type ZeroLayerEffectReceipt_ACU, type ZeroLayerTableInput_ACU, type ZeroLayerTableCandidate_ACU,
-  type ZeroLayerPlotCandidate_ACU,
+  type ZeroLayerPlotCandidate_ACU, type ZeroLayerTurnPrompt_ACU, type ZeroLayerDbAssistOptions_ACU,
 } from './model';
 import type { ZeroLayerCarrierContext_ACU } from './carrier-context';
 import type { TurnAttemptIdentity_ACU } from '../continuation/model';
@@ -20,7 +20,9 @@ export type ZeroLayerCommand_ACU =
   | { type: 'set-enabled'; enabled: boolean; apiPresetName?: string }
   | { type: 'prepare-turn'; turnId: string; attemptId: string; input: string;
       requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][]; tableInput?: ZeroLayerTableInput_ACU;
-      continuationIdentity?: TurnAttemptIdentity_ACU }
+      continuationIdentity?: TurnAttemptIdentity_ACU;
+      turnPrompts?: ZeroLayerTurnPrompt_ACU[];
+      dbAssist?: ZeroLayerDbAssistOptions_ACU }
   | { type: 'transition-turn'; turnId: string; attemptId: string; phase: ZeroLayerTurnPhase_ACU;
       changes?: Pick<Partial<ZeroLayerTurn_ACU>, 'body' | 'effectReceipts' | 'errorCode'> }
   | { type: 'abandon-turn'; turnId: string; attemptId: string }
@@ -153,6 +155,8 @@ export function applyZeroLayerCommand_ACU(
         },
         ...(command.tableInput ? { tableInput: structuredClone(command.tableInput) } : {}),
         ...(command.continuationIdentity ? { continuationIdentity: structuredClone(command.continuationIdentity) } : {}),
+        ...(command.turnPrompts !== undefined ? { turnPrompts: structuredClone(command.turnPrompts) } : {}),
+        ...(command.dbAssist !== undefined ? { dbAssist: structuredClone(command.dbAssist) } : {}),
       });
     } else {
       const turn = candidate.turns.find(item => item.turnId === command.turnId);

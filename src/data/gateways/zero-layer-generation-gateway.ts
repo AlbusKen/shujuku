@@ -39,20 +39,63 @@ export function requireZeroLayerHostGeneration_ACU(): SillyTavernAPI_Type {
 }
 
 const WORLD_INFO_SCAN_PROMPT_KEY_ACU = 'acu_zero_layer_world_info_scan';
+const SYSTEM_TURN_PROMPT_KEY_PREFIX_ACU = 'acu_zero_layer_turn_prompt';
+/** SillyTavern extension_prompt_types.IN_PROMPT = 0（@types/iframe 中省略了 0，运行时按宿主枚举传入）。 */
+const EXTENSION_PROMPT_IN_PROMPT_ACU = 0 as Parameters<SillyTavernAPI_Type['setExtensionPrompt']>[2];
+/** SillyTavern extension_prompt_roles: SYSTEM=0, USER=1, ASSISTANT=2 */
+const EXTENSION_PROMPT_ROLE_MAP_ACU: Readonly<Record<'system' | 'user' | 'assistant', number>> = {
+  system: 0,
+  user: 1,
+  assistant: 2,
+};
+let systemTurnPromptInvocationSeq_ACU = 0;
+
+export interface ZeroLayerHostSystemPrompt_ACU {
+  readonly id: string;
+  readonly content: string;
+  readonly role?: 'system' | 'user' | 'assistant';
+}
 
 /** 只请求装配并走宿主实际 fetch；最终原请求由零层拦截器阻断。 */
-async function invokeZeroLayerHostGenerationImpl_ACU(quietPrompt: string, signal: AbortSignal, worldInfoScanText = ''): Promise<void> {
+async function invokeZeroLayerHostGenerationImpl_ACU(
+  quietPrompt: string,
+  signal: AbortSignal,
+  worldInfoScanText = '',
+  systemPrompts?: ReadonlyArray<ZeroLayerHostSystemPrompt_ACU>,
+): Promise<void> {
   const api = requireZeroLayerHostGeneration_ACU();
   if (signal.aborted) throw new DOMException('本轮已停止。', 'AbortError');
   const options = {
     quiet_prompt: quietPrompt, quietToLoud: false, signal,
   };
   // 位置 -1 不注入提示词；scan=true 只让本次 quiet 装配的世界书扫描看到最近逻辑对话。
-  const scanned = !!worldInfoScanText && typeof api.setExtensionPrompt === 'function';
+  const canSetPrompt = typeof api.setExtensionPrompt === 'function';
+  const scanned = !!worldInfoScanText && canSetPrompt;
+  const activeSystemPrompts = canSetPrompt && systemPrompts?.length ? systemPrompts : [];
+  const registeredSystemKeys: string[] = [];
+  const invocationSeq = activeSystemPrompts.length ? ++systemTurnPromptInvocationSeq_ACU : 0;
+  const isThisInvocationActive = () => !signal.aborted && invocations_ACU.has(options);
   invocations_ACU.add(options);
   try {
-    if (scanned) await api.setExtensionPrompt(WORLD_INFO_SCAN_PROMPT_KEY_ACU, worldInfoScanText, -1, 0, true, 0,
-      () => invocations_ACU.has(options));
+    if (scanned) {
+      await api.setExtensionPrompt(WORLD_INFO_SCAN_PROMPT_KEY_ACU, worldInfoScanText, -1, 0, true, 0,
+        isThisInvocationActive);
+    }
+    for (let index = 0; index < activeSystemPrompts.length; index += 1) {
+      const prompt = activeSystemPrompts[index];
+      const key = `${SYSTEM_TURN_PROMPT_KEY_PREFIX_ACU}_${invocationSeq}_${index}`;
+      const roleEnum = EXTENSION_PROMPT_ROLE_MAP_ACU[prompt.role ?? 'system'] ?? 0;
+      await api.setExtensionPrompt(
+        key,
+        prompt.content,
+        EXTENSION_PROMPT_IN_PROMPT_ACU,
+        0,
+        false,
+        roleEnum,
+        isThisInvocationActive,
+      );
+      registeredSystemKeys.push(key);
+    }
     await api.generate('quiet', options);
   } finally {
     invocations_ACU.delete(options);
@@ -60,8 +103,19 @@ async function invokeZeroLayerHostGenerationImpl_ACU(quietPrompt: string, signal
       try { await api.setExtensionPrompt(WORLD_INFO_SCAN_PROMPT_KEY_ACU, '', -1, 0, false); }
       catch { /* filter 已随调用结束失效，清空失败不影响后续生成。 */ }
     }
+    for (const key of registeredSystemKeys) {
+      try { await api.setExtensionPrompt(key, '', EXTENSION_PROMPT_IN_PROMPT_ACU, 0, false); }
+      catch { /* filter 已随调用结束失效，清空失败不吞掉原错误。 */ }
+    }
   }
 }
 
-export const invokeZeroLayerHostGeneration_ACU: typeof invokeZeroLayerHostGenerationImpl_ACU = (prompt, signal, scanText = '') =>
-  runTakeoverRequest_ACU(merged => invokeZeroLayerHostGenerationImpl_ACU(prompt, merged, scanText), signal);
+export const invokeZeroLayerHostGeneration_ACU: typeof invokeZeroLayerHostGenerationImpl_ACU = (
+  prompt,
+  signal,
+  scanText = '',
+  systemPrompts,
+) => runTakeoverRequest_ACU(
+  merged => invokeZeroLayerHostGenerationImpl_ACU(prompt, merged, scanText, systemPrompts),
+  signal,
+);

@@ -2,6 +2,7 @@ import {
   ZERO_LAYER_SCHEMA_VERSION_ACU, ZeroLayerError_ACU,
   type ZeroLayerEnvelope_ACU, type ZeroLayerTurn_ACU, type ZeroLayerTurnPhase_ACU,
   type ZeroLayerTableResult_ACU, type ZeroLayerTableCandidate_ACU, type ZeroLayerPlotCandidate_ACU,
+  type ZeroLayerTurnPrompt_ACU, type ZeroLayerDbAssistOptions_ACU,
 } from './model';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
@@ -101,6 +102,37 @@ export function validateZeroLayerPlotCandidate_ACU(raw: unknown, floorId: string
   }
 }
 
+export function validateZeroLayerTurnPrompts_ACU(raw: unknown): asserts raw is ZeroLayerTurnPrompt_ACU[] {
+  requireZeroLayerValue_ACU(Array.isArray(raw), '回合附加提示词 turnPrompts 必须为数组。');
+  for (const item of raw) {
+    requireZeroLayerValue_ACU(record_ACU(item), '回合附加提示词段必须为对象。');
+    requireZeroLayerValue_ACU(id_ACU(item.id), '回合附加提示词段 id 必须为非空字符串。');
+    requireZeroLayerValue_ACU(typeof item.content === 'string', '回合附加提示词段 content 必须为字符串。');
+    requireZeroLayerValue_ACU(item.position === 'system' || item.position === 'depth',
+      '回合附加提示词段 position 必须为 system 或 depth。');
+    if (item.position === 'depth') {
+      requireZeroLayerValue_ACU(integer_ACU(item.depth),
+        'position 为 depth 的回合附加提示词段必须提供非负整数 depth。');
+    } else if (item.depth !== undefined) {
+      requireZeroLayerValue_ACU(integer_ACU(item.depth), '回合附加提示词段 depth 必须为非负整数。');
+    }
+    if (item.role !== undefined) {
+      requireZeroLayerValue_ACU(item.role === 'system' || item.role === 'user' || item.role === 'assistant',
+        '回合附加提示词段 role 必须为 system、user 或 assistant。');
+    }
+  }
+}
+
+export function validateZeroLayerDbAssist_ACU(raw: unknown): asserts raw is ZeroLayerDbAssistOptions_ACU {
+  requireZeroLayerValue_ACU(record_ACU(raw), '回合数据库辅助开关 dbAssist 必须为对象。');
+  if (raw.plot !== undefined) {
+    requireZeroLayerValue_ACU(typeof raw.plot === 'boolean', '回合 dbAssist.plot 必须为布尔值。');
+  }
+  if (raw.hybridRecall !== undefined) {
+    requireZeroLayerValue_ACU(typeof raw.hybridRecall === 'boolean', '回合 dbAssist.hybridRecall 必须为布尔值。');
+  }
+}
+
 /** 确认标记必须与同一载体内的真实正文结算一致，不能只凭逻辑序号认领。 */
 export function validateZeroLayerContinuationReceipt_ACU(turn: ZeroLayerTurn_ACU, sessionId: string): void {
   const identity = turn.continuationIdentity;
@@ -196,6 +228,12 @@ function validateTurn_ACU(raw: unknown): asserts raw is ZeroLayerTurn_ACU {
       && receipt.status === 'durable' && receipt.effectId === `${raw.turnId}:${raw.attemptId}:plot`
       && receipt.fingerprint === getTableDataFingerprint_ACU(raw.plotCandidate)),
     '已保存剧情候选缺少本轮持久回执。');
+  }
+  if (raw.turnPrompts !== undefined) {
+    validateZeroLayerTurnPrompts_ACU(raw.turnPrompts);
+  }
+  if (raw.dbAssist !== undefined) {
+    validateZeroLayerDbAssist_ACU(raw.dbAssist);
   }
   const tableResult = (raw.assistantFloor as ZeroLayerTurn_ACU['assistantFloor']).data.table;
   if (tableResult !== undefined) {
