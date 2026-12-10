@@ -619,7 +619,9 @@ export async function submitZeroLayerInputForPage_ACU(
   let result: Awaited<ReturnType<typeof runtime.submit>>;
   try {
     try {
-      result = await runtime.submitQueued(input, ['table']);
+      result = options !== undefined
+        ? await runtime.submitQueued(input, ['table'], options)
+        : await runtime.submitQueued(input, ['table']);
     } catch (submitErr) {
       // 若正文已成功落盘（response-durable），仅因填表模型格式波动/超时导致结算失败，自动沿用上轮表底无损发布，把增量留给下轮补齐，绝不锁死会话
       if (epoch === lifecycleEpoch_ACU && !runtime.session.hasActiveTurn()) {

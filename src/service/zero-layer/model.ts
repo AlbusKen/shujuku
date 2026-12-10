@@ -63,6 +63,27 @@ export interface ZeroLayerTableCandidate_ACU extends ZeroLayerTableResult_ACU {
   completedBucketIds: string[];
 }
 
+/** 单轮附加提示词段；步骤 1 仅定义与透传，步骤 2 接入请求级注入。 */
+export interface ZeroLayerTurnPrompt_ACU {
+  id: string;
+  content: string;
+  position: 'system' | 'depth';
+  depth?: number;
+  role?: 'system' | 'user' | 'assistant';
+}
+
+/** 逐次提交的数据库辅助开关；缺省均为 true。 */
+export interface ZeroLayerDbAssistOptions_ACU {
+  readonly plot?: boolean;
+  readonly hybridRecall?: boolean;
+}
+
+/** 会话准备与并发捕获共享的逐次提交选项子集。 */
+export interface ZeroLayerPrepareOptions_ACU {
+  readonly dbAssist?: ZeroLayerDbAssistOptions_ACU;
+  readonly turnPrompts?: ReadonlyArray<ZeroLayerTurnPrompt_ACU>;
+}
+
 /** 正文前确认的剧情结果；仅保存业务文本，不包含 API 配置。 */
 export interface ZeroLayerPlotCandidate_ACU {
   floorId: string;

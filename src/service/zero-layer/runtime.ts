@@ -7,7 +7,8 @@ import {
 } from '../ai/api-call';
 import type { ContinuationLogicalRef_ACU, TurnAttemptIdentity_ACU } from '../continuation/model';
 import { installZeroLayerRequestForwarder_ACU } from './host-request-forwarder';
-import { ZeroLayerError_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerEnvelope_ACU } from './model';
+import { ZeroLayerError_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerEnvelope_ACU,
+  type ZeroLayerDbAssistOptions_ACU, type ZeroLayerTurnPrompt_ACU } from './model';
 import { ZeroLayerSession_ACU, type ZeroLayerResponseSettlement_ACU, type ZeroLayerPreparedInvocation_ACU } from './session';
 import { ZeroLayerStore_ACU } from './store';
 import { carryForwardZeroLayerTableSettlement_ACU, computeAnchoredTableBackfill_ACU, createZeroLayerTableSettlement_ACU } from './table-settlement';
@@ -19,12 +20,16 @@ import type { ZeroLayerExitSelection_ACU } from './exit-model';
 import { assertZeroLayerFeatureEnabled_ACU } from './feature-policy';
 import { logWarn_ACU } from '../../shared/utils';
 
+export type { ZeroLayerDbAssistOptions_ACU, ZeroLayerTurnPrompt_ACU } from './model';
+
 export interface ZeroLayerConcurrentSubmitOptions_ACU {
   readonly markerId?: string;
   readonly previewOnly?: boolean;
   readonly skipTableBackfill?: boolean;
   readonly signal?: AbortSignal;
   readonly onPreview?: (text: string) => void;
+  readonly dbAssist?: ZeroLayerDbAssistOptions_ACU;
+  readonly turnPrompts?: ReadonlyArray<ZeroLayerTurnPrompt_ACU>;
 }
 
 export interface ZeroLayerConcurrentTaskSnapshot_ACU {
@@ -140,9 +145,15 @@ export class ZeroLayerRuntime_ACU {
   async submit(input: string, requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][],
     continuationIdentity?: TurnAttemptIdentity_ACU,
     beforeSend?: (ref: ContinuationLogicalRef_ACU) => Promise<void>,
+    options?: ZeroLayerConcurrentSubmitOptions_ACU,
   ): Promise<ZeroLayerEnvelope_ACU> {
-    return this.submitPrepared(() => this.session.prepare(input,
-      [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([...requiredEffects, 'simulation'])], continuationIdentity), beforeSend);
+    return this.submitPrepared(
+      () => this.session.prepare(input,
+        [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([...requiredEffects, 'simulation'])],
+        continuationIdentity, options),
+      beforeSend,
+      options,
+    );
   }
 
   /** 仅恢复未发送正文且剧情候选已确认的回合；不重新调用剧情 API。 */
@@ -155,7 +166,9 @@ export class ZeroLayerRuntime_ACU {
   private async submitPrepared(
     prepare: () => Promise<ZeroLayerPreparedInvocation_ACU>,
     beforeSend?: (ref: ContinuationLogicalRef_ACU) => Promise<void>,
+    options?: ZeroLayerConcurrentSubmitOptions_ACU,
   ): Promise<ZeroLayerEnvelope_ACU> {
+    void options;
     if (!this.uninstall) throw new ZeroLayerError_ACU('mode-disabled', '零层请求拦截器尚未安装。');
     if (!this.settlement) throw new ZeroLayerError_ACU('effects-pending', '零层结算链尚未接通，禁止发送正文请求。');
     requireZeroLayerHostGeneration_ACU();
@@ -218,7 +231,7 @@ export class ZeroLayerRuntime_ACU {
       // Stage 1 (<150ms): 排队捕获酒馆已装配好的 messages + parameters 后立刻放锁
       const captureBundle = await this.runExclusiveQueued(async () => {
         if (controller.signal.aborted) throw new ZeroLayerError_ACU('scope-changed', '并发生成已在捕获前中止。');
-        const inv = await this.session.beginConcurrentCapture(input);
+        const inv = await this.session.beginConcurrentCapture(input, options);
         task.sessionId = inv.sessionId;
         task.branchId = inv.branchId;
         task.updatedAt = Date.now();
@@ -366,24 +379,23 @@ export class ZeroLayerRuntime_ACU {
   }
 
   /** 按 FIFO 排队执行常规 submit，避免调用方并发提交直接撞上 pending-turn 报错。 */
-  async submitQueued(input: string, requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][]): Promise<ZeroLayerEnvelope_ACU> {
+  async submitQueued(
+    input: string,
+    requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][],
+    options?: ZeroLayerConcurrentSubmitOptions_ACU,
+  ): Promise<ZeroLayerEnvelope_ACU> {
     if (!this.uninstall) throw new ZeroLayerError_ACU('mode-disabled', '零层请求拦截器尚未安装。');
     if (!this.settlement) throw new ZeroLayerError_ACU('effects-pending', '零层结算链尚未接通，禁止发送正文请求。');
     requireZeroLayerHostGeneration_ACU();
-    const published = await this.runExclusiveQueued(async () => {
-      const prepared = await this.session.prepare(input,
-        [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([...requiredEffects, 'simulation'])]);
-      let hostError: unknown;
-      try {
-        await this.session.refreshPrepared(prepared.logicalRef);
-        await invokeZeroLayerHostGeneration_ACU(prepared.quietPrompt, prepared.signal, prepared.worldInfoScanText);
-      } catch (error) {
-        hostError = error;
+    const run = async (): Promise<ZeroLayerEnvelope_ACU> => {
+      while (this.submitting && this.operationSettled) {
+        await this.operationSettled;
       }
-      return await this.session.finish(hostError);
-    });
-    this.scheduleTableBackfill();
-    return published;
+      return this.submit(input, requiredEffects, undefined, undefined, options);
+    };
+    const next = this.exclusiveQueueTail.then(run, run);
+    this.exclusiveQueueTail = next.then(() => {}, () => {});
+    return next;
   }
 
   listConcurrentTasks(): ZeroLayerConcurrentTaskSnapshot_ACU[] {

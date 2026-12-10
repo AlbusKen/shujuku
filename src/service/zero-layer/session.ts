@@ -5,7 +5,8 @@ import { captureZeroLayerTableInput_ACU } from './table-state';
 import { prepareZeroLayerPlot_ACU } from './plot-preparation';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { assertZeroLayerCarrier_ACU, captureZeroLayerCarrier_ACU, readZeroLayerCarrier_ACU, type ZeroLayerCarrierContext_ACU } from './carrier-context';
-import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerPlotCandidate_ACU } from './model';
+import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEffectReceipt_ACU,
+  type ZeroLayerPlotCandidate_ACU, type ZeroLayerPrepareOptions_ACU } from './model';
 import type { ZeroLayerCapturedPrompt_ACU, ZeroLayerRequestLease_ACU } from './host-request-forwarder';
 import { bindZeroLayerPromptContext_ACU } from './request-context';
 import { ZeroLayerStore_ACU } from './store';
@@ -80,6 +81,20 @@ export interface ZeroLayerConcurrentCaptureInvocation_ACU {
   readonly presetName: string;
 }
 
+function createDisabledZeroLayerPlotCandidate_ACU(floorId: string): ZeroLayerPlotCandidate_ACU {
+  return {
+    floorId,
+    presetName: '',
+    outcome: 'disabled',
+    finalMessage: null,
+    content: '',
+    taskContents: {},
+    finalPrompts: [],
+    filterEntries: [],
+    agentActive: false,
+  };
+}
+
 /** 一次只持有一个正文租约；不持有宿主物理消息写权限。 */
 export class ZeroLayerSession_ACU {
   private active: ActiveTurn_ACU | null = null;
@@ -104,16 +119,26 @@ export class ZeroLayerSession_ACU {
     try { assertZeroLayerCarrier_ACU(context); return true; } catch { return false; }
   }
 
-  async prepare(input: string, requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][], continuationIdentity?: TurnAttemptIdentity_ACU): Promise<ZeroLayerPreparedInvocation_ACU> {
+  async prepare(
+    input: string,
+    requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][],
+    continuationIdentity?: TurnAttemptIdentity_ACU,
+    options?: ZeroLayerPrepareOptions_ACU,
+  ): Promise<ZeroLayerPreparedInvocation_ACU> {
     if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '零层会话已有在途回合。');
     if (!input.trim()) throw new ZeroLayerError_ACU('corrupt-data', '零层输入不能为空。');
     this.preparing = true;
     try {
-      return await this.prepareWithinLease(input, requiredEffects, continuationIdentity);
+      return await this.prepareWithinLease(input, requiredEffects, continuationIdentity, options);
     } finally { this.preparing = false; }
   }
 
-  private async prepareWithinLease(input: string, requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][], continuationIdentity?: TurnAttemptIdentity_ACU): Promise<ZeroLayerPreparedInvocation_ACU> {
+  private async prepareWithinLease(
+    input: string,
+    requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][],
+    continuationIdentity?: TurnAttemptIdentity_ACU,
+    options?: ZeroLayerPrepareOptions_ACU,
+  ): Promise<ZeroLayerPreparedInvocation_ACU> {
     const epoch = this.epoch;
     const context = captureZeroLayerCarrier_ACU();
     let envelope = await this.store.read();
@@ -134,12 +159,14 @@ export class ZeroLayerSession_ACU {
     assertZeroLayerCarrier_ACU(context);
     if (epoch !== this.epoch) throw new ZeroLayerError_ACU('scope-changed', '准备保存后会话已失效，请恢复已保存回合。');
     const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
-    const active = this.createPreparedLease(envelope, context, turnId, attemptId);
+    const active = this.createPreparedLease(envelope, context, turnId, attemptId, options);
     this.active = active;
     try {
       const turn = active.envelope.turns.find(item => item.turnId === turnId)!;
-      const candidate = await prepareZeroLayerPlot_ACU(turn,
-        projectZeroLayerPromptHistory_ACU(timeline), active.controller.signal, () => this.assertCurrent(active));
+      const candidate = options?.dbAssist?.plot === false
+        ? createDisabledZeroLayerPlotCandidate_ACU(turn.userFloor.floorId)
+        : await prepareZeroLayerPlot_ACU(turn,
+          projectZeroLayerPromptHistory_ACU(timeline), active.controller.signal, () => this.assertCurrent(active));
       this.assertCurrent(active);
       active.envelope = await this.store.commit({ type: 'prepare-plot', turnId, attemptId, candidate,
         receipt: { effectId: `${turnId}:${attemptId}:plot`, kind: 'plot', status: 'durable',
@@ -209,14 +236,20 @@ export class ZeroLayerSession_ACU {
   }
 
   private createPreparedLease(
-    envelope: ZeroLayerEnvelope_ACU, context: ZeroLayerCarrierContext_ACU, turnId: string, attemptId: string,
+    envelope: ZeroLayerEnvelope_ACU,
+    context: ZeroLayerCarrierContext_ACU,
+    turnId: string,
+    attemptId: string,
+    options?: ZeroLayerPrepareOptions_ACU,
   ): ActiveTurn_ACU {
     const turn = envelope.turns.find(item => item.turnId === turnId && item.attemptId === attemptId);
     if (!turn?.tableInput) throw new ZeroLayerError_ACU('effects-pending', '准备回合缺少表格快照。');
     const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
     const history = projectZeroLayerPromptHistory_ACU(timeline, turn.input);
     const allTablesJson = structuredClone(turn.tableInput.tableData);
-    const hybridAlgoPromptContext = this.buildHybridAlgoPromptContext(allTablesJson, history, turn.input);
+    const hybridAlgoPromptContext = options?.dbAssist?.hybridRecall === false
+      ? {}
+      : this.buildHybridAlgoPromptContext(allTablesJson, history, turn.input);
     const active: ActiveTurn_ACU = {
       context, envelope, turnId, attemptId, controller: new AbortController(),
       marker: `ACU_ZERO_LAYER_${attemptId.replace(/-/g, '')}`,
@@ -271,7 +304,10 @@ export class ZeroLayerSession_ACU {
   }
 
   /** 并发打标生成第一阶段（<150ms）：不落盘 pending 回合，仅借宿主装配当前逻辑历史与世界书提示词。 */
-  async beginConcurrentCapture(input: string): Promise<ZeroLayerConcurrentCaptureInvocation_ACU> {
+  async beginConcurrentCapture(
+    input: string,
+    options?: ZeroLayerPrepareOptions_ACU,
+  ): Promise<ZeroLayerConcurrentCaptureInvocation_ACU> {
     if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '零层会话已有在途回合。');
     if (!input.trim()) throw new ZeroLayerError_ACU('corrupt-data', '零层输入不能为空。');
     const epoch = this.epoch;
@@ -286,7 +322,9 @@ export class ZeroLayerSession_ACU {
       const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
       const history = projectZeroLayerPromptHistory_ACU(timeline, input);
       const allTablesJson = structuredClone(tableInput.tableData);
-      const hybridAlgoPromptContext = this.buildHybridAlgoPromptContext(allTablesJson, history, input);
+      const hybridAlgoPromptContext = options?.dbAssist?.hybridRecall === false
+        ? {}
+        : this.buildHybridAlgoPromptContext(allTablesJson, history, input);
       const attemptId = crypto.randomUUID();
       const capture: ConcurrentCapture_ACU = {
         context,
@@ -299,6 +337,7 @@ export class ZeroLayerSession_ACU {
           history,
           allTablesJson,
           storageMode: tableInput.storageMode,
+          plotCandidate: createDisabledZeroLayerPlotCandidate_ACU(attemptId),
           ...hybridAlgoPromptContext,
           assertCurrent: () => this.assertCaptureCurrent(capture),
         },
@@ -394,17 +433,7 @@ export class ZeroLayerSession_ACU {
       assertLease();
       const turn = envelope.turns.find(item => item.turnId === turnId && item.attemptId === attemptId);
       if (!turn) throw new ZeroLayerError_ACU('revision-conflict', '刚准备的回合在存档中缺失。');
-      const plotCandidate: ZeroLayerPlotCandidate_ACU = {
-        floorId: turn.userFloor.floorId,
-        presetName: '',
-        outcome: 'disabled',
-        finalMessage: null,
-        content: '',
-        taskContents: {},
-        finalPrompts: [],
-        filterEntries: [],
-        agentActive: false,
-      };
+      const plotCandidate = createDisabledZeroLayerPlotCandidate_ACU(turn.userFloor.floorId);
       envelope = await this.store.commit({
         type: 'prepare-plot',
         turnId,
