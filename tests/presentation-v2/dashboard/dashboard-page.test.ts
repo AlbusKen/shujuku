@@ -1312,7 +1312,7 @@ describe('零层面板入口反馈', () => {
     return { root, status, nextTick };
   }
 
-  it('关闭时解释禁用原因，选择预设并启用后可发送，失败保留草稿', async () => {
+  it('关闭时无需选择预设即可直接启用，启用后可发送，失败保留草稿', async () => {
     const { root, status, nextTick } = await mountPanel();
     const toggle = Array.from(root.querySelectorAll<HTMLButtonElement>('button[role="switch"]'))
       .find(button => button.textContent?.includes('当前聊天启用零层'))!;
@@ -1322,21 +1322,15 @@ describe('零层面板入口反馈', () => {
     input.value = '开始';
     input.dispatchEvent(new Event('input', { bubbles: true }));
     await nextTick();
-    expect(toggle.disabled).toBe(true);
-    expect(toggle.title).toContain('请先选择');
+    expect(toggle.disabled).toBe(false);
     expect(send.disabled).toBe(true);
     expect(root.querySelector('#acu-zero-layer-send-hint')?.textContent).toContain('尚未启用');
     send.click();
     expect(status.submit).not.toHaveBeenCalled();
 
-    root.querySelector<HTMLButtonElement>('.acu-select__trigger')!.click();
-    await nextTick();
-    root.querySelector<HTMLElement>('.acu-select__item')!.click();
-    await nextTick();
-    expect(toggle.disabled).toBe(false);
     toggle.click();
     await nextTick();
-    expect(status.setEnabled).toHaveBeenCalledWith(true, 'database-direct');
+    expect(status.setEnabled).toHaveBeenCalledWith(true);
     expect(send.disabled).toBe(false);
     send.click();
     await status.submit.mock.results[0].value;

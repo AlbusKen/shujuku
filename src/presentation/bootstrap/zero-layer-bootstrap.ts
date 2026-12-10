@@ -23,9 +23,7 @@ import { getZeroLayerHostContext_ACU, requireZeroLayerHostGeneration_ACU } from 
 import { registerZeroLayerPageOperations_ACU } from '../../service/zero-layer/page-operations';
 import { assertZeroLayerFeatureEnabled_ACU, isZeroLayerFeatureEnabled_ACU } from '../../service/zero-layer/feature-policy';
 import { installZeroLayerRetirement_ACU } from './zero-layer-retirement';
-import { settings_ACU } from '../../service/runtime/state-manager';
 import { subscribeChatRuntimeReloaded_ACU } from '../../shared/chat-runtime-reload-signal';
-import { ACU_PRODUCT_DISPLAY_NAME_ACU } from '../../shared/product-brand';
 
 let runtime_ACU: ZeroLayerRuntime_ACU | null = null;
 let releaseOrdinaryGate_ACU: (() => void) | null = null;
@@ -33,7 +31,6 @@ let loading_ACU: Promise<ZeroLayerRuntime_ACU> | null = null;
 let installedSource_ACU: object | null = null;
 let lifecycleEpoch_ACU = 0;
 let autoActivatingEpoch_ACU = -1;
-let warnedNoPresetEpoch_ACU = -1;
 let autoActivateRetryTimer_ACU: ReturnType<typeof setTimeout> | null = null;
 let autoActivateRetryKey_ACU = '';
 let autoActivateRetryCount_ACU = 0;
@@ -163,29 +160,6 @@ function readZeroLayerBootstrapPayload_ACU(card: Record<string, any> | null): {
   return raw;
 }
 
-export function pickDefaultZeroLayerApiPreset_ACU(): string {
-  try {
-    const presets = Array.isArray((settings_ACU as any)?.apiPresets) ? (settings_ACU as any).apiPresets : [];
-    const eligible = presets.filter((item: any) =>
-      item
-      && item.apiMode === 'custom'
-      && !item.apiConfig?.useMainApi
-      && item.apiConfig?.url
-      && item.apiConfig?.model
-      && typeof item.name === 'string'
-      && item.name.trim(),
-    );
-    if (!eligible.length) return '';
-    const remembered = String((settings_ACU as any)?.lastZeroLayerApiPreset || '').trim();
-    if (remembered && eligible.some((p: any) => p.name === remembered)) return remembered;
-    const active = String((settings_ACU as any)?.apiPreset || '').trim();
-    if (active && eligible.some((p: any) => p.name === active)) return active;
-    return String(eligible[0].name).trim();
-  } catch {
-    return '';
-  }
-}
-
 export function isIncompleteInitialZeroLayerAutoActivation_ACU(carrier: ZeroLayerEnvelope_ACU | null | undefined): boolean {
   if (!carrier || carrier.enabled || carrier.exitManifest) return false;
   if (!Array.isArray(carrier.turns) || carrier.turns.length > 0) return false;
@@ -221,16 +195,6 @@ async function autoActivateZeroLayerIfCardRequires_ACU(): Promise<void> {
       if (!isIncompleteInitialZeroLayerAutoActivation_ACU(existingCarrier)) return;
     }
   } catch {
-    return;
-  }
-  const presetName = pickDefaultZeroLayerApiPreset_ACU();
-  if (!presetName) {
-    if (warnedNoPresetEpoch_ACU !== epoch) {
-      warnedNoPresetEpoch_ACU = epoch;
-      try {
-        showToastr_ACU('warning', `当前角色卡需要零层模式：请先在「${ACU_PRODUCT_DISPLAY_NAME_ACU} → API」配置一个自定义 API 预设（端点与模型），系统将自动启用。`, '零层自动切换');
-      } catch { /* ignore */ }
-    }
     return;
   }
 
@@ -270,7 +234,7 @@ async function autoActivateZeroLayerIfCardRequires_ACU(): Promise<void> {
       }
     }
     try {
-      await setZeroLayerEnabledForPage_ACU(true, presetName);
+      await setZeroLayerEnabledForPage_ACU(true);
     } catch (enableErr) {
       const enableCode = enableErr instanceof ZeroLayerError_ACU ? enableErr.code : '';
       if (epoch === lifecycleEpoch_ACU && enableCode === 'persist-unknown') {
@@ -279,14 +243,14 @@ async function autoActivateZeroLayerIfCardRequires_ACU(): Promise<void> {
           autoActivatingEpoch_ACU = -1;
           return;
         }
-        await setZeroLayerEnabledForPage_ACU(true, presetName);
+        await setZeroLayerEnabledForPage_ACU(true);
       } else {
         throw enableErr;
       }
     }
     autoActivateRetryCount_ACU = 0;
     if (epoch === lifecycleEpoch_ACU) {
-      try { showToastr_ACU('info', `已为「${card?.name || '当前角色卡'}」自动切换至零层单楼模式（预设：${presetName}）`, '零层'); }
+      try { showToastr_ACU('info', `已为「${card?.name || '当前角色卡'}」自动切换至零层单楼模式`, '零层'); }
       catch { /* ignore */ }
     }
   } catch (error) {
@@ -500,6 +464,7 @@ export async function loadZeroLayerRuntimeForPage_ACU(): Promise<ZeroLayerRuntim
 
 /** 两种页面入口共用显式操作；装配本身不创建或启用存档。 */
 export async function setZeroLayerEnabledForPage_ACU(enabled: boolean, apiPresetName?: string) {
+  void apiPresetName;
   if (typeof enabled !== 'boolean') throw new ZeroLayerError_ACU('invalid-transition', '开启意图必须为布尔值。');
   if (!enabled) inputGate_ACU?.cancel();
   else {
@@ -508,17 +473,13 @@ export async function setZeroLayerEnabledForPage_ACU(enabled: boolean, apiPreset
       throw new ZeroLayerError_ACU('invalid-transition', '宿主缺少入楼前输入分流事件，不能启用零层。');
     }
   }
-  const resolvedPresetName = enabled ? (apiPresetName?.trim() || pickDefaultZeroLayerApiPreset_ACU() || undefined) : apiPresetName;
   const context = captureZeroLayerCarrier_ACU();
   const epoch = lifecycleEpoch_ACU;
   const runtime = await loadZeroLayerRuntimeForPage_ACU();
   assertZeroLayerCarrier_ACU(context);
   if (epoch !== lifecycleEpoch_ACU) throw new ZeroLayerError_ACU('scope-changed', '启停准备期间聊天已变化。');
-  const envelope = await runtime.setEnabled(enabled, resolvedPresetName);
+  const envelope = await runtime.setEnabled(enabled);
   assertZeroLayerCarrier_ACU(context);
-  if (enabled && resolvedPresetName) {
-    try { (settings_ACU as any).lastZeroLayerApiPreset = resolvedPresetName; } catch { /* ignore */ }
-  }
   if (enabled) await syncConfirmedZeroLayerView_ACU();
   else invalidateZeroLayerView_ACU();
   return envelope;
