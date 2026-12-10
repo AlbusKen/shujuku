@@ -63,7 +63,7 @@ export interface ZeroLayerTableCandidate_ACU extends ZeroLayerTableResult_ACU {
   completedBucketIds: string[];
 }
 
-/** 单轮附加提示词段；步骤 1 仅定义与透传，步骤 2 接入请求级注入。 */
+/** 单轮附加提示词段；请求级注入，不进入逻辑历史投影。 */
 export interface ZeroLayerTurnPrompt_ACU {
   id: string;
   content: string;
@@ -127,6 +127,10 @@ export interface ZeroLayerTurn_ACU {
   /** 异步锚点填表状态：pending 表示正文已先发布、后台队列正按 (turnId, floorId) 精确回填。 */
   tableBackfillStatus?: 'pending' | 'settled' | 'skipped';
   plotCandidate?: ZeroLayerPlotCandidate_ACU;
+  /** 本轮请求级附加提示词段；仅用于本次发送与恢复重发，不进入逻辑历史投影。 */
+  turnPrompts?: ZeroLayerTurnPrompt_ACU[];
+  /** 本轮提交时的数据库辅助开关快照；用于恢复重发时保持一致行为。 */
+  dbAssist?: ZeroLayerDbAssistOptions_ACU;
   /** 与续写规划的完整尝试身份绑定；不是宿主生成序号或物理楼层号。 */
   continuationIdentity?: TurnAttemptIdentity_ACU;
   /** 仅错误码，不持久化上游载荷或鉴权信息。 */

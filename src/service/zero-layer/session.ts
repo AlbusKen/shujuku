@@ -6,7 +6,8 @@ import { prepareZeroLayerPlot_ACU } from './plot-preparation';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { assertZeroLayerCarrier_ACU, captureZeroLayerCarrier_ACU, readZeroLayerCarrier_ACU, type ZeroLayerCarrierContext_ACU } from './carrier-context';
 import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEffectReceipt_ACU,
-  type ZeroLayerPlotCandidate_ACU, type ZeroLayerPrepareOptions_ACU } from './model';
+  type ZeroLayerPlotCandidate_ACU, type ZeroLayerPrepareOptions_ACU, type ZeroLayerTurnPrompt_ACU } from './model';
+import { validateZeroLayerDbAssist_ACU, validateZeroLayerTurnPrompts_ACU } from './validation';
 import type { ZeroLayerCapturedPrompt_ACU, ZeroLayerRequestLease_ACU } from './host-request-forwarder';
 import { bindZeroLayerPromptContext_ACU } from './request-context';
 import { ZeroLayerStore_ACU } from './store';
@@ -31,6 +32,8 @@ export interface ZeroLayerPreparedInvocation_ACU {
   readonly logicalRef: ContinuationLogicalRef_ACU;
   /** 只供酒馆世界书扫描的最近逻辑对话；不进入提示词，空串表示关闭。 */
   readonly worldInfoScanText: string;
+  /** 本次请求级注入的 system 段落（含 recoverPrepared 从存档取回的段落）。 */
+  readonly systemPrompts?: ReadonlyArray<ZeroLayerTurnPrompt_ACU>;
 }
 export type ZeroLayerResponseSettlement_ACU = (
   envelope: ZeroLayerEnvelope_ACU, turnId: string, attemptId: string, signal: AbortSignal,
@@ -44,6 +47,8 @@ interface ActiveTurn_ACU {
   controller: AbortController;
   marker: string;
   promptContext: ChatCompletionPromptContext_ACU;
+  systemPrompts: ZeroLayerTurnPrompt_ACU[];
+  depthPrompts: ZeroLayerTurnPrompt_ACU[];
   messages: unknown[] | null;
   turnUserMessage: object | null;
   request: object | null;
@@ -64,6 +69,7 @@ interface ConcurrentCapture_ACU {
   controller: AbortController;
   marker: string;
   promptContext: ChatCompletionPromptContext_ACU;
+  depthPrompts: ZeroLayerTurnPrompt_ACU[];
   messages: unknown[] | null;
   turnUserMessage: object | null;
   request: object | null;
@@ -79,6 +85,34 @@ export interface ZeroLayerConcurrentCaptureInvocation_ACU {
   readonly sessionId: string;
   readonly branchId: string;
   readonly presetName: string;
+  readonly systemPrompts?: ReadonlyArray<ZeroLayerTurnPrompt_ACU>;
+}
+
+/** 按逻辑历史深度插入 position='depth' 段落：depth 0 在最后一条之后，depth n 在倒数第 n 条之前，超长插在开头；同深度保持数组顺序。 */
+function applyZeroLayerDepthPrompts_ACU(
+  logicalMessages: unknown[],
+  depthPrompts: ReadonlyArray<ZeroLayerTurnPrompt_ACU>,
+): unknown[] {
+  if (!depthPrompts.length) return logicalMessages;
+  const total = logicalMessages.length;
+  const buckets = new Map<number, Array<{ role: 'system' | 'user' | 'assistant'; content: string }>>();
+  for (const prompt of depthPrompts) {
+    if (prompt.position !== 'depth') continue;
+    const depth = prompt.depth ?? 0;
+    const slot = Math.max(0, total - depth);
+    const entry = { role: prompt.role ?? 'system', content: prompt.content };
+    const existing = buckets.get(slot);
+    if (existing) existing.push(entry);
+    else buckets.set(slot, [entry]);
+  }
+  if (!buckets.size) return logicalMessages;
+  const result: unknown[] = [];
+  for (let index = 0; index <= total; index += 1) {
+    const injected = buckets.get(index);
+    if (injected) result.push(...injected);
+    if (index < total) result.push(logicalMessages[index]);
+  }
+  return result;
 }
 
 function createDisabledZeroLayerPlotCandidate_ACU(floorId: string): ZeroLayerPlotCandidate_ACU {
@@ -153,9 +187,19 @@ export class ZeroLayerSession_ACU {
     const attemptId = crypto.randomUUID();
     const tableInput = captureZeroLayerTableInput_ACU(envelope, context.chat);
     assertZeroLayerCarrier_ACU(context);
+    const persistedTurnPrompts = options?.turnPrompts !== undefined
+      ? structuredClone([...options.turnPrompts])
+      : undefined;
+    const persistedDbAssist = options?.dbAssist !== undefined
+      ? structuredClone(options.dbAssist)
+      : undefined;
     envelope = await this.store.commit({ type: 'prepare-turn', turnId, attemptId, input,
       requiredEffects: [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([...requiredEffects, 'plot', ...(continuationIdentity ? ['continuation' as const] : [])])],
-      tableInput, ...(continuationIdentity ? { continuationIdentity } : {}) }, envelope.revision);
+      tableInput,
+      ...(continuationIdentity ? { continuationIdentity } : {}),
+      ...(persistedTurnPrompts !== undefined ? { turnPrompts: persistedTurnPrompts } : {}),
+      ...(persistedDbAssist !== undefined ? { dbAssist: persistedDbAssist } : {}),
+    }, envelope.revision);
     assertZeroLayerCarrier_ACU(context);
     if (epoch !== this.epoch) throw new ZeroLayerError_ACU('scope-changed', '准备保存后会话已失效，请恢复已保存回合。');
     const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
@@ -247,7 +291,15 @@ export class ZeroLayerSession_ACU {
     const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
     const history = projectZeroLayerPromptHistory_ACU(timeline, turn.input);
     const allTablesJson = structuredClone(turn.tableInput.tableData);
-    const hybridAlgoPromptContext = options?.dbAssist?.hybridRecall === false
+    const dbAssist = options?.dbAssist ?? turn.dbAssist;
+    const turnPrompts = options?.turnPrompts ?? turn.turnPrompts;
+    const systemPrompts = turnPrompts
+      ? structuredClone(turnPrompts.filter(item => item.position === 'system'))
+      : [];
+    const depthPrompts = turnPrompts
+      ? structuredClone(turnPrompts.filter(item => item.position === 'depth'))
+      : [];
+    const hybridAlgoPromptContext = dbAssist?.hybridRecall === false
       ? {}
       : this.buildHybridAlgoPromptContext(allTablesJson, history, turn.input);
     const active: ActiveTurn_ACU = {
@@ -258,6 +310,8 @@ export class ZeroLayerSession_ACU {
         ...(turn.plotCandidate ? { plotCandidate: structuredClone(turn.plotCandidate) } : {}),
         ...hybridAlgoPromptContext,
         assertCurrent: () => this.assertCurrent(active) },
+      systemPrompts,
+      depthPrompts,
       messages: null, turnUserMessage: null, request: null, claimed: false, dispatchStarted: false, responseSaved: false,
       settlementFailed: false, previewSequence: 0, previewOpen: false,
     };
@@ -269,7 +323,8 @@ export class ZeroLayerSession_ACU {
     return { quietPrompt: `${active.marker}_BEGIN\n${turn.input}\n${active.marker}_END`, signal: active.controller.signal,
       logicalRef: { sessionId: active.envelope.sessionId, branchId: turn.branchId,
         turnId: turn.turnId, attemptId: turn.attemptId, floorId: turn.assistantFloor.floorId },
-      worldInfoScanText: buildZeroLayerWorldInfoScanText_ACU(active.envelope, readZeroLayerWorldInfoScanRounds_ACU()) };
+      worldInfoScanText: buildZeroLayerWorldInfoScanText_ACU(active.envelope, readZeroLayerWorldInfoScanRounds_ACU()),
+      ...(active.systemPrompts.length > 0 ? { systemPrompts: structuredClone(active.systemPrompts) } : {}) };
   }
 
   /** 续写等待身份保存后接纳新 revision；正文与其它回合数据必须仍是原候选。 */
@@ -310,6 +365,8 @@ export class ZeroLayerSession_ACU {
   ): Promise<ZeroLayerConcurrentCaptureInvocation_ACU> {
     if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '零层会话已有在途回合。');
     if (!input.trim()) throw new ZeroLayerError_ACU('corrupt-data', '零层输入不能为空。');
+    if (options?.turnPrompts !== undefined) validateZeroLayerTurnPrompts_ACU(options.turnPrompts);
+    if (options?.dbAssist !== undefined) validateZeroLayerDbAssist_ACU(options.dbAssist);
     const epoch = this.epoch;
     this.preparing = true;
     try {
@@ -322,6 +379,12 @@ export class ZeroLayerSession_ACU {
       const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
       const history = projectZeroLayerPromptHistory_ACU(timeline, input);
       const allTablesJson = structuredClone(tableInput.tableData);
+      const systemPrompts = options?.turnPrompts
+        ? structuredClone(options.turnPrompts.filter(item => item.position === 'system'))
+        : [];
+      const depthPrompts = options?.turnPrompts
+        ? structuredClone(options.turnPrompts.filter(item => item.position === 'depth'))
+        : [];
       const hybridAlgoPromptContext = options?.dbAssist?.hybridRecall === false
         ? {}
         : this.buildHybridAlgoPromptContext(allTablesJson, history, input);
@@ -341,6 +404,7 @@ export class ZeroLayerSession_ACU {
           ...hybridAlgoPromptContext,
           assertCurrent: () => this.assertCaptureCurrent(capture),
         },
+        depthPrompts,
         messages: null,
         turnUserMessage: null,
         request: null,
@@ -355,6 +419,7 @@ export class ZeroLayerSession_ACU {
         sessionId: envelope.sessionId,
         branchId: envelope.activeBranchId,
         presetName: envelope.apiPresetName,
+        ...(systemPrompts.length > 0 ? { systemPrompts } : {}),
       };
     } finally {
       this.preparing = false;
@@ -499,11 +564,13 @@ export class ZeroLayerSession_ACU {
       const prefix = content.slice(0, begin);
       const suffix = content.slice(finish + end.length);
       if (prefix.trim()) replacement.push({ ...message, content: prefix });
+      const logicalMessages: unknown[] = [];
       for (const turn of getPublishedZeroLayerPath_ACU(capture.envelope)) {
-        replacement.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
+        logicalMessages.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
       }
       const turnUserMessage = { role: 'user', content: capture.input };
-      replacement.push(turnUserMessage);
+      logicalMessages.push(turnUserMessage);
+      replacement.push(...applyZeroLayerDepthPrompts_ACU(logicalMessages, capture.depthPrompts));
       if (suffix.trim()) replacement.push({ ...message, content: suffix });
       data.chat.splice(index, 1, ...replacement);
       capture.messages = data.chat;
@@ -533,14 +600,16 @@ export class ZeroLayerSession_ACU {
     const prefix = content.slice(0, begin);
     const suffix = content.slice(finish + end.length);
     if (prefix.trim()) replacement.push({ ...message, content: prefix });
+    const logicalMessages: unknown[] = [];
     for (const turn of getPublishedZeroLayerPath_ACU(active.envelope)) {
-      replacement.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
+      logicalMessages.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
     }
     const turn = active.envelope.turns.find(item => item.turnId === active.turnId)!;
     if (!turn.plotCandidate) throw new ZeroLayerError_ACU('effects-pending', '正文装配缺少已确认的剧情候选。');
-    if (turn.plotCandidate.finalMessage) replacement.push({ role: 'system', content: turn.plotCandidate.finalMessage });
+    if (turn.plotCandidate.finalMessage) logicalMessages.push({ role: 'system', content: turn.plotCandidate.finalMessage });
     const turnUserMessage = { role: 'user', content: turn.input };
-    replacement.push(turnUserMessage);
+    logicalMessages.push(turnUserMessage);
+    replacement.push(...applyZeroLayerDepthPrompts_ACU(logicalMessages, active.depthPrompts));
     if (suffix.trim()) replacement.push({ ...message, content: suffix });
     data.chat.splice(index, 1, ...replacement);
     active.messages = data.chat;

@@ -168,17 +168,27 @@ export class ZeroLayerRuntime_ACU {
     beforeSend?: (ref: ContinuationLogicalRef_ACU) => Promise<void>,
     options?: ZeroLayerConcurrentSubmitOptions_ACU,
   ): Promise<ZeroLayerEnvelope_ACU> {
-    void options;
     if (!this.uninstall) throw new ZeroLayerError_ACU('mode-disabled', '零层请求拦截器尚未安装。');
     if (!this.settlement) throw new ZeroLayerError_ACU('effects-pending', '零层结算链尚未接通，禁止发送正文请求。');
     requireZeroLayerHostGeneration_ACU();
     const published = await this.runExclusive(async () => {
       const prepared = await prepare();
+      const systemPrompts = prepared.systemPrompts?.length
+        ? prepared.systemPrompts
+        : options?.turnPrompts?.filter(item => item.position === 'system');
       let hostError: unknown;
       try {
         await beforeSend?.(prepared.logicalRef);
         await this.session.refreshPrepared(prepared.logicalRef);
-        await invokeZeroLayerHostGeneration_ACU(prepared.quietPrompt, prepared.signal, prepared.worldInfoScanText);
+        if (systemPrompts?.length) {
+          await invokeZeroLayerHostGeneration_ACU(
+            prepared.quietPrompt, prepared.signal, prepared.worldInfoScanText, systemPrompts,
+          );
+        } else {
+          await invokeZeroLayerHostGeneration_ACU(
+            prepared.quietPrompt, prepared.signal, prepared.worldInfoScanText,
+          );
+        }
       }
       catch (error) { hostError = error; }
       return await this.session.finish(hostError);
@@ -235,9 +245,18 @@ export class ZeroLayerRuntime_ACU {
         task.sessionId = inv.sessionId;
         task.branchId = inv.branchId;
         task.updatedAt = Date.now();
+        const systemPrompts = inv.systemPrompts?.length
+          ? inv.systemPrompts
+          : options.turnPrompts?.filter(item => item.position === 'system');
         let hostError: unknown;
         try {
-          await invokeZeroLayerHostGeneration_ACU(inv.quietPrompt, inv.signal, inv.worldInfoScanText);
+          if (systemPrompts?.length) {
+            await invokeZeroLayerHostGeneration_ACU(
+              inv.quietPrompt, inv.signal, inv.worldInfoScanText, systemPrompts,
+            );
+          } else {
+            await invokeZeroLayerHostGeneration_ACU(inv.quietPrompt, inv.signal, inv.worldInfoScanText);
+          }
         } catch (error) {
           hostError = error;
         }
