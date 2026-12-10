@@ -224,47 +224,94 @@ describe('零层宿主上下文', () => {
   });
 });
 
-describe('零层数据库请求转发', () => {
+describe('零层主 API 请求转发', () => {
   let release: (() => void) | undefined;
   afterEach(() => {
     release?.(); release = undefined;
-    vi.doUnmock('../../../src/service/ai/api-call');
-    vi.doUnmock('../../../src/service/runtime/state-manager');
+    delete mockSillyTavern.chatCompletionSettings;
+    delete mockSillyTavern.getRequestHeaders;
+    vi.doUnmock('../../../src/data/gateways/ai-gateway');
   });
 
-  it('捕获的最终消息沿数据库直连路线处理，成功与失败均不放行酒馆原请求', async () => {
-    const originalFetch = vi.fn();
+  it('捕获的最终请求原样经 pristineFetch 转发到酒馆主 API，成功与失败均不放行酒馆原请求', async () => {
+    const encoder = new TextEncoder();
+    const makeSseResponse = (text: string) => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`));
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`));
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+    const forwardedCalls: Array<{ input: unknown; init: any }> = [];
+    const originalFetch = vi.fn(async (input: unknown, init?: any) => {
+      forwardedCalls.push({ input, init });
+      return makeSseResponse('主 API 正文');
+    });
     mockTopLevelWindow.fetch = originalFetch;
     mockTopLevelWindow.location = { href: 'https://tavern.invalid/', origin: 'https://tavern.invalid' };
-    const preset = { apiMode: 'custom', apiConfig: { url: 'https://database.invalid', model: 'database-model', useMainApi: false } };
-    const callAI = vi.fn().mockResolvedValue('数据库正文');
-    vi.doMock('../../../src/service/ai/api-call', () => ({
-      getApiConfigByPreset_ACU: () => preset,
-      requireResolvedApiPreset_ACU: vi.fn(), assertResolvedPresetDirectTransport_ACU: vi.fn(),
-      callAIWithResolvedPreset_ACU: callAI,
-    }));
-    vi.doMock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: { streamingEnabled: true } }));
+    mockSillyTavern.chatCompletionSettings = { stream_openai: true };
+    mockSillyTavern.getRequestHeaders = () => ({ 'X-CSRF-Token': 'host-csrf', 'Content-Type': 'application/json' });
+
     const { installZeroLayerRequestForwarder_ACU } = await import('../../../src/service/zero-layer/host-request-forwarder');
-    const lease = { signal: new AbortController().signal, presetName: 'database-direct',
-      isCurrent: () => true, beforeDispatch: vi.fn(async () => {}),
-      commitReply: vi.fn(async () => {}), fail: vi.fn(async () => {}) };
+    const { INTERNAL_GENERATION_FETCH_ACU } = await import('../../../src/data/gateways/host-generation-interceptor');
+    const lease = {
+      signal: new AbortController().signal,
+      presetName: 'deleted-legacy-preset',
+      isCurrent: () => true,
+      beforeDispatch: vi.fn(async () => {}),
+      commitReply: vi.fn(async () => {}),
+      preview: vi.fn(),
+      endPreview: vi.fn(),
+      fail: vi.fn(async () => {}),
+    };
     release = installZeroLayerRequestForwarder_ACU({ isActive: () => true, claim: () => lease });
     const messages = [{ role: 'user', content: '最终装配行动' }];
     const send = () => mockTopLevelWindow.fetch('/api/backends/chat-completions/generate', {
-      method: 'POST', body: JSON.stringify({ messages, model: 'host-model', type: 'quiet',
-        stream: false, max_tokens: 512, _acu_zero_layer_attempt_id: 'attempt' }),
+      method: 'POST',
+      headers: { 'X-CSRF-Token': 'req-csrf', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages,
+        model: 'host-model',
+        chat_completion_source: 'custom',
+        custom_url: 'https://host-main.invalid/v1',
+        type: 'quiet',
+        stream: false,
+        max_tokens: 512,
+        temperature: 0.8,
+        custom_extension_flag: 'keep-me',
+        _acu_zero_layer_attempt_id: 'attempt',
+      }),
     });
+
     await expect(send()).rejects.toMatchObject({ name: 'AbortError' });
-    expect(callAI).toHaveBeenCalledWith(messages, preset, expect.any(AbortSignal), undefined,
-      expect.objectContaining({ streaming: true, requireDirectTransport: true,
-        generationParameters: { type: 'quiet', max_tokens: 512 } }));
-    expect(lease.beforeDispatch).toHaveBeenCalledBefore(callAI);
-    expect(lease.commitReply).toHaveBeenCalledWith('数据库正文');
-    expect(originalFetch).not.toHaveBeenCalled();
-    callAI.mockRejectedValueOnce(new Error('database failed'));
+    expect(forwardedCalls).toHaveLength(1);
+    expect(forwardedCalls[0].input).toBe('/api/backends/chat-completions/generate');
+    expect(forwardedCalls[0].init[INTERNAL_GENERATION_FETCH_ACU]).toBe(true);
+    expect(forwardedCalls[0].init.headers).toMatchObject({ 'X-CSRF-Token': 'req-csrf', 'Content-Type': 'application/json' });
+    const forwardedBody = JSON.parse(forwardedCalls[0].init.body);
+    expect(forwardedBody).toEqual({
+      messages,
+      model: 'host-model',
+      chat_completion_source: 'custom',
+      custom_url: 'https://host-main.invalid/v1',
+      type: 'quiet',
+      stream: true,
+      max_tokens: 512,
+      temperature: 0.8,
+      custom_extension_flag: 'keep-me',
+    });
+    expect(forwardedBody._acu_zero_layer_attempt_id).toBeUndefined();
+    expect(lease.beforeDispatch).toHaveBeenCalledBefore(originalFetch);
+    expect(lease.preview).toHaveBeenCalledWith('主 API 正文');
+    expect(lease.commitReply).toHaveBeenCalledWith('主 API 正文');
+    expect(lease.endPreview).toHaveBeenCalledTimes(1);
+
+    originalFetch.mockRejectedValueOnce(new Error('main api failed'));
     await expect(send()).rejects.toMatchObject({ name: 'AbortError' });
-    expect(lease.fail).toHaveBeenCalledWith(expect.objectContaining({ message: 'database failed' }));
+    expect(lease.fail).toHaveBeenCalledWith(expect.objectContaining({ message: 'main api failed' }));
     expect(lease.commitReply).toHaveBeenCalledTimes(1);
-    expect(originalFetch).not.toHaveBeenCalled();
+    expect(forwardedCalls).toHaveLength(1);
   });
 });

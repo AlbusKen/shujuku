@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   resolveFillMode: vi.fn(),
   buildHybridRecall: vi.fn(),
   invokeHostGeneration: vi.fn(),
-  callAIWithResolvedPreset: vi.fn(),
+  forwardHostRequest: vi.fn(),
   claimHandler: null as null | ((req: { bodyText: string | null }) => any),
   ensurePlotAgentHydrated: vi.fn(),
   getAgentWorldbookEntries: vi.fn(),
@@ -86,6 +86,7 @@ vi.mock('../../src/service/zero-layer/host-request-forwarder', () => ({
       if (mocks.claimHandler === hooks.claim) mocks.claimHandler = null;
     };
   },
+  forwardZeroLayerHostRequest_ACU: (...args: unknown[]) => mocks.forwardHostRequest(...args),
 }));
 
 vi.mock('../../src/service/zero-layer/feature-policy', () => ({
@@ -329,7 +330,7 @@ describe('zero-layer options propagation & dbAssist switches (Step 1)', () => {
 
     mocks.ensurePlotAgentHydrated.mockResolvedValue(undefined);
     mocks.getAgentWorldbookEntries.mockResolvedValue([]);
-    mocks.callAIWithResolvedPreset.mockResolvedValue('并发生成的正文回复');
+    mocks.forwardHostRequest.mockResolvedValue('并发生成的正文回复');
   });
 
   it('keeps default behavior unchanged when dbAssist is omitted (serial plot + hybridRecall, concurrent hybridRecall + empty plotCandidate)', async () => {
@@ -490,10 +491,10 @@ describe('zero-layer options propagation & dbAssist switches (Step 1)', () => {
       runtime.session.bindSettings(data);
       const lease = mocks.claimHandler?.({ bodyText: JSON.stringify(data) });
       lease?.captureOnly?.({
-        messages: msgs,
-        parameters: {},
+        payload: { messages: msgs, stream: false },
+        headers: { 'Content-Type': 'application/json' },
         streaming: false,
-        presetName: 'preset-main',
+        messages: msgs,
       });
     });
 

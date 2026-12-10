@@ -18,7 +18,7 @@ const mocks = vi.hoisted(() => ({
   preparePlot: vi.fn(),
   resolveFillMode: vi.fn(),
   buildHybridRecall: vi.fn(),
-  callAIWithResolvedPreset: vi.fn(),
+  forwardHostRequest: vi.fn(),
   claimHandler: null as null | ((req: { bodyText: string | null }) => any),
   extensionPrompts: new Map<string, ExtensionPromptEntry>(),
   setExtensionPromptCalls: [] as Array<{
@@ -106,6 +106,7 @@ vi.mock('../../src/service/zero-layer/host-request-forwarder', () => ({
       if (mocks.claimHandler === hooks.claim) mocks.claimHandler = null;
     };
   },
+  forwardZeroLayerHostRequest_ACU: (...args: unknown[]) => mocks.forwardHostRequest(...args),
 }));
 
 vi.mock('../../src/service/zero-layer/feature-policy', () => ({
@@ -372,7 +373,7 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
       prompts: [{ role: 'system', content: '<记忆回溯>哨站旧地图</记忆回溯>', position: 'at_depth', depth: 2 }],
       filterTexts: ['哨站旧地图'],
     });
-    mocks.callAIWithResolvedPreset.mockResolvedValue('并发生成正文');
+    mocks.forwardHostRequest.mockResolvedValue('并发生成正文');
     await seedZeroLayerChat();
   });
 
@@ -541,8 +542,8 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
     const seenSerialMessages: Array<Array<{ role: string; content: string }>> = [];
     const seenConcurrentMessages: Array<Array<{ role: string; content: string }>> = [];
 
-    mocks.callAIWithResolvedPreset.mockImplementation(async (messages: Array<{ role: string; content: string }>) => {
-      seenConcurrentMessages.push(structuredClone(messages));
+    mocks.forwardHostRequest.mockImplementation(async (captured: { payload: { messages: Array<{ role: string; content: string }> } }) => {
+      seenConcurrentMessages.push(structuredClone(captured.payload.messages));
       if (seenConcurrentMessages.length === 1) {
         return concurrentStage2Gate.promise;
       }
@@ -556,11 +557,12 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
       const lease = mocks.claimHandler?.({ bodyText: JSON.stringify(data) });
       expect(lease).toBeTruthy();
       if (typeof lease.captureOnly === 'function') {
+        const clonedMessages = structuredClone(messages);
         lease.captureOnly({
-          messages: structuredClone(messages),
-          parameters: {},
+          payload: { messages: clonedMessages, stream: false },
+          headers: { 'Content-Type': 'application/json' },
           streaming: false,
-          presetName: 'preset-main',
+          messages: clonedMessages,
         });
         return;
       }
