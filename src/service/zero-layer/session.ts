@@ -838,7 +838,8 @@ export class ZeroLayerSession_ACU {
 
   /** 聊天级启用必须先确认三类首基线；普通初始化和未知保存恢复不混用。 */
   async setEnabled(enabled: boolean, apiPresetName?: string): Promise<ZeroLayerEnvelope_ACU> {
-    return this.configureBridge({ enabled, apiPresetName });
+    void apiPresetName;
+    return this.configureBridge({ enabled });
   }
 
   /** 仅显式回读并续接已保存迁移；不自动启用，不发送任何模型请求。 */
@@ -846,7 +847,7 @@ export class ZeroLayerSession_ACU {
     return this.configureBridge({ recover: true });
   }
 
-  private async configureBridge(options: { enabled?: boolean; apiPresetName?: string; recover?: boolean }): Promise<ZeroLayerEnvelope_ACU> {
+  private async configureBridge(options: { enabled?: boolean; recover?: boolean }): Promise<ZeroLayerEnvelope_ACU> {
     if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '已有零层任务正在执行。');
     const context = captureZeroLayerCarrier_ACU();
     const epoch = this.epoch;
@@ -865,10 +866,10 @@ export class ZeroLayerSession_ACU {
       let envelope = options.recover ? await this.store.recover() : await this.store.readPersisted();
       assertLease();
       if (!envelope) {
-        if (options.enabled !== true || !options.apiPresetName?.trim()) {
-          throw new ZeroLayerError_ACU('carrier-unavailable', '零层存档尚未初始化，首次启用需要数据库 API 预设。');
+        if (options.enabled !== true) {
+          throw new ZeroLayerError_ACU('carrier-unavailable', '零层存档尚未初始化。');
         }
-        envelope = await this.store.commit({ type: 'initialize', apiPresetName: options.apiPresetName }, null);
+        envelope = await this.store.commit({ type: 'initialize', apiPresetName: '' }, null);
         assertLease();
       }
       if (options.enabled === true || options.recover) {
@@ -876,10 +877,8 @@ export class ZeroLayerSession_ACU {
         assertLease();
       }
       if (options.enabled !== undefined && (options.enabled === false
-        || envelope.enabled !== options.enabled
-        || options.apiPresetName !== undefined && envelope.apiPresetName !== options.apiPresetName)) {
-        envelope = await this.store.commit({ type: 'set-enabled', enabled: options.enabled,
-          ...(options.apiPresetName === undefined ? {} : { apiPresetName: options.apiPresetName }) }, envelope.revision);
+        || envelope.enabled !== options.enabled)) {
+        envelope = await this.store.commit({ type: 'set-enabled', enabled: options.enabled }, envelope.revision);
         assertLease();
       }
       const confirmed = await this.store.read();

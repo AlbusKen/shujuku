@@ -58,6 +58,7 @@ vi.mock('../../src/service/zero-layer/feature-policy', () => ({
 }));
 vi.mock('../../src/service/zero-layer/host-request-forwarder', () => ({
   installZeroLayerRequestForwarder_ACU: () => () => undefined,
+  forwardZeroLayerHostRequest_ACU: vi.fn(async () => '正文'),
 }));
 vi.mock('../../src/service/zero-layer/host-generation', () => ({
   isZeroLayerHostInvocation_ACU: () => false,

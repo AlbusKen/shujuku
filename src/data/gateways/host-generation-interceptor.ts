@@ -10,6 +10,8 @@ export interface InterceptedHostRequest_ACU {
   readonly signal: AbortSignal | null;
   /** 宿主 JSON 字符串的同步身份锚；非字符串请求不做猜测认领。 */
   readonly bodyText: string | null;
+  /** 宿主 fetch 传入的请求头快照（含 CSRF 等认证头），供原样转发沿用。 */
+  readonly headers?: Record<string, string>;
   /** 延迟读取副本；认领必须在读取前同步完成，避免串入下一轮。 */
   readPayload(): Promise<Record<string, unknown>>;
 }
@@ -72,6 +74,7 @@ export function installHostGenerationInterceptor_ACU(
         url: url.href,
         signal,
         bodyText: typeof init?.body === 'string' ? init.body : null,
+        headers: readHeaders_ACU(request, init),
         readPayload: createPayloadReader_ACU(request, init),
       });
       if (run) return cancelHostRequest_ACU(run, signal);
@@ -87,6 +90,28 @@ export function installHostGenerationInterceptor_ACU(
     disposed = true;
     if (host.fetch === wrapper) host.fetch = original;
   };
+}
+
+function readHeaders_ACU(request: Request | null, init?: RequestInit): Record<string, string> {
+  const source = init?.headers !== undefined ? init.headers : request?.headers;
+  const result: Record<string, string> = {};
+  if (!source) return result;
+  if (typeof (source as Headers).forEach === 'function') {
+    (source as Headers).forEach((value, key) => { result[key] = value; });
+    return result;
+  }
+  if (Array.isArray(source)) {
+    for (const pair of source) {
+      if (Array.isArray(pair) && pair.length >= 2) result[String(pair[0])] = String(pair[1]);
+    }
+    return result;
+  }
+  if (typeof source === 'object') {
+    for (const [key, value] of Object.entries(source)) {
+      if (value !== undefined) result[key] = String(value);
+    }
+  }
+  return result;
 }
 
 function createPayloadReader_ACU(request: Request | null, init?: RequestInit): InterceptedHostRequest_ACU['readPayload'] {

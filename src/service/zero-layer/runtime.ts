@@ -1,12 +1,6 @@
 import { invokeZeroLayerHostGeneration_ACU, requireZeroLayerHostGeneration_ACU } from '../../data/gateways/zero-layer-generation-gateway';
-import {
-  assertResolvedPresetDirectTransport_ACU,
-  callAIWithResolvedPreset_ACU,
-  getApiConfigByPreset_ACU,
-  requireResolvedApiPreset_ACU,
-} from '../ai/api-call';
 import type { ContinuationLogicalRef_ACU, TurnAttemptIdentity_ACU } from '../continuation/model';
-import { installZeroLayerRequestForwarder_ACU } from './host-request-forwarder';
+import { forwardZeroLayerHostRequest_ACU, installZeroLayerRequestForwarder_ACU } from './host-request-forwarder';
 import { ZeroLayerError_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerEnvelope_ACU,
   type ZeroLayerDbAssistOptions_ACU, type ZeroLayerTurnPrompt_ACU } from './model';
 import { ZeroLayerSession_ACU, type ZeroLayerResponseSettlement_ACU, type ZeroLayerPreparedInvocation_ACU } from './session';
@@ -242,31 +236,22 @@ export class ZeroLayerRuntime_ACU {
           hostError = error;
         }
         const captured = this.session.finishConcurrentCapture(hostError);
-        const resolved = getApiConfigByPreset_ACU(captured.presetName);
-        requireResolvedApiPreset_ACU(captured.presetName, resolved);
-        const frozenPreset = { ...resolved, apiConfig: structuredClone(resolved.apiConfig) };
-        assertResolvedPresetDirectTransport_ACU(frozenPreset);
         return {
           captured,
-          preset: frozenPreset,
           sessionId: inv.sessionId,
           branchId: inv.branchId,
         };
       });
 
-      // Stage 2 (完全无锁，支持真正多任务并发请求大模型！)
+      // Stage 2 (完全无锁，复用酒馆主 API 原样转发函数，支持真正多任务并发请求！)
       task.status = 'generating';
       task.updatedAt = Date.now();
-      const body = await callAIWithResolvedPreset_ACU(
-        captureBundle.captured.messages,
-        captureBundle.preset,
-        controller.signal,
-        undefined,
+      const body = await forwardZeroLayerHostRequest_ACU(
+        captureBundle.captured,
         {
-          generationParameters: captureBundle.captured.parameters,
-          streaming: captureBundle.captured.streaming,
-          requireDirectTransport: true,
-          onTextPreview: text => {
+          signal: controller.signal,
+          onPreview: text => {
+            if (controller.signal.aborted) return;
             task.previewLength = text.length;
             task.updatedAt = Date.now();
             try { options.onPreview?.(text); } catch { /* ignore */ }

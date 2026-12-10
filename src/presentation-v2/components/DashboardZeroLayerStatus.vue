@@ -9,11 +9,9 @@
     <p v-if="status.view.value.revision !== null">
       存档版本 {{ status.view.value.revision }} · 当前逻辑 head：{{ status.view.value.headTurnId ?? '尚无已发布回合' }}
     </p>
-    <AcuSelect v-model="preset" :options="presetOptions" size="sm" placeholder="选择正文独立 API 预设"
-      :disabled="locked || status.view.value.intent === true" />
     <AcuToggle :model-value="status.view.value.intent === true" label="当前聊天启用零层"
       :disabled="!!enableBlockedReason" :title="enableBlockedReason || undefined"
-      @update:model-value="value => status.setEnabled(value, preset)" />
+      @update:model-value="value => status.setEnabled(value)" />
     <p v-if="status.view.value.intent === false">{{ activationHint }}</p>
     <label for="acu-zero-layer-wi-rounds">最近几轮零层对话参与世界书扫描（全局，0 为关闭）</label>
     <AcuInput id="acu-zero-layer-wi-rounds" v-model="worldInfoRounds" type="number" size="sm"
@@ -67,12 +65,9 @@ import AcuButton from './_lib/AcuButton.vue';
 import AcuToggle from './_lib/AcuToggle.vue';
 import AcuSelect from './_lib/AcuSelect.vue';
 import AcuInput from './_lib/AcuInput.vue';
-import { useApiPresetStore } from '../stores/api-preset-store';
 import { useZeroLayerStatus } from '../composables/useZeroLayerStatus';
 
 const status = useZeroLayerStatus();
-const presets = useApiPresetStore();
-const preset = ref('');
 const input = ref('');
 const branch = ref('');
 const head = ref('');
@@ -85,21 +80,13 @@ function commitWorldInfoRounds(value: string | number) {
   if (!status.setWorldInfoScanRounds(value)) worldInfoRounds.value = status.worldInfoScanRounds.value;
 }
 const locked = computed(() => status.working.value || status.view.value.status === 'loading');
-const presetOptions = computed(() => presets.presets.filter(item => item.apiMode === 'custom'
-  && !item.apiConfig.useMainApi && item.apiConfig.url && item.apiConfig.model)
-  .map(item => ({ value: item.name, label: item.name })));
 const enableBlockedReason = computed(() => {
   if (status.working.value) return '零层操作进行中，请等待完成或停止任务。';
   if (status.view.value.status === 'loading') return '正在读取当前聊天状态。';
   if (status.view.value.intent === null) return status.view.value.detail;
-  if (!status.view.value.intent && !presetOptions.value.some(item => item.value === preset.value)) {
-    return '请先选择可用的正文独立 API 预设。';
-  }
   return '';
 });
-const activationHint = computed(() => !presetOptions.value.length
-  ? '请先在 API 页配置自定义预设（端点与模型），再选择预设并打开“当前聊天启用零层”。'
-  : '先选择正文独立 API 预设，打开“当前聊天启用零层”，再输入行动并发送逻辑回合。');
+const activationHint = '打开“当前聊天启用零层”，再输入行动并发送逻辑回合（正文直接使用酒馆主 API）。';
 const sendBlockedReason = computed(() => {
   if (status.working.value) return '零层操作进行中，请等待完成或停止任务。';
   if (status.view.value.status === 'loading') return '正在读取当前聊天状态。';
@@ -111,12 +98,10 @@ const sendBlockedReason = computed(() => {
   return '';
 });
 watch(() => status.controls.value, value => {
-  presets.refreshFromSettings();
-  preset.value = value.apiPresetName || preset.value;
   branch.value = value.branchId;
   if (!value.heads.some(item => item.value === head.value)) head.value = '';
 });
-async function refresh() { presets.refreshFromSettings(); await status.refresh(); }
+async function refresh() { await status.refresh(); }
 async function send() {
   if (sendBlockedReason.value) return;
   const draft = input.value;
