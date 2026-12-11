@@ -23,7 +23,10 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     if (requestContext) {
       requestContext.assertCurrent();
       if (!(window as any).EjsTemplate?.evalTemplate) return content;
-      const rendered = await (window as any).EjsTemplate.evalTemplate(content, structuredClone(requestContext.ejsContext));
+      const context = await (window as any).EjsTemplate.prepareContext();
+      requestContext.assertCurrent();
+      Object.assign(context, structuredClone(requestContext.ejsContext));
+      const rendered = await (window as any).EjsTemplate.evalTemplate(content, context);
       requestContext.assertCurrent();
       return rendered;
     }

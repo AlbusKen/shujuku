@@ -58,6 +58,7 @@ import {
   stripThinkingAndUiBlocks_ACU,
   extractJsonObjectTextSafe_ACU,
 } from '../../../../src/shared/text-thinking-utils';
+import type { PlotRequestContext_ACU } from '../../../../src/service/runtime/plot-runtime/plot-request-context';
 
 describe('getNormalizedPlotMessageRole_ACU', () => {
   it('AI → assistant', () => expect(getNormalizedPlotMessageRole_ACU('AI')).toBe('assistant'));
@@ -294,6 +295,78 @@ describe('tryRenderPlotTemplateWithEjs_ACU', () => {
       },
     };
     expect(await tryRenderPlotTemplateWithEjs_ACU('原始')).toBe('原始');
+  });
+
+  function createRequestContext(): PlotRequestContext_ACU {
+    return {
+      history: [],
+      tableData: {},
+      presetName: 'test',
+      signal: new AbortController().signal,
+      sqlReadContext: null,
+      ejsContext: {
+        chat: [{ mes: '本轮历史' }],
+        allTablesJson: { sheet_0: { content: [['本轮表格']] } },
+        userMessage: '本轮输入',
+      },
+      finalPromptEntries: [],
+      assertCurrent: vi.fn(),
+      resolveTaskApiPreset: vi.fn(() => 'test'),
+      callApi: vi.fn(async () => null),
+    };
+  }
+
+  it('请求上下文保留酒馆标准变量，并以本轮快照覆盖同名字段', async () => {
+    const requestContext = createRequestContext();
+    const context = {
+      userName: '助手',
+      chat: [{ mes: '宿主历史' }],
+      allTablesJson: { sheet_host: {} },
+      userMessage: '宿主输入',
+    };
+    const prepareContext = vi.fn(async () => context);
+    const evalTemplate = vi.fn(async (_content: string, received: Record<string, any>) => {
+      expect(requestContext.assertCurrent).toHaveBeenCalledTimes(2);
+      return received.userName;
+    });
+    (globalThis as any).window = { EjsTemplate: { prepareContext, evalTemplate } };
+
+    expect(await tryRenderPlotTemplateWithEjs_ACU('<%- userName %>', requestContext)).toBe('助手');
+    expect(prepareContext).toHaveBeenCalledExactlyOnceWith();
+    expect(evalTemplate).toHaveBeenCalledExactlyOnceWith('<%- userName %>', {
+      userName: '助手',
+      ...requestContext.ejsContext,
+    });
+    expect(evalTemplate.mock.calls[0][1]).toBe(context);
+    expect(context.chat).not.toBe(requestContext.ejsContext.chat);
+    expect(context.allTablesJson).not.toBe(requestContext.ejsContext.allTablesJson);
+    expect(requestContext.assertCurrent).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['prepareContext', 'evalTemplate'] as const)('请求上下文中 %s 抛错时原样向外传播', async (stage) => {
+    const error = new Error(`${stage} failed`);
+    const prepareContext = vi.fn(async () => ({}));
+    const evalTemplate = vi.fn(async () => 'rendered');
+    const ejsTemplate = { prepareContext, evalTemplate };
+    ejsTemplate[stage].mockRejectedValueOnce(error);
+    (globalThis as any).window = { EjsTemplate: ejsTemplate };
+
+    await expect(tryRenderPlotTemplateWithEjs_ACU('<%- userName %>', createRequestContext())).rejects.toBe(error);
+    if (stage === 'prepareContext') expect(evalTemplate).not.toHaveBeenCalled();
+  });
+
+  it('准备酒馆上下文期间请求失效时不继续渲染', async () => {
+    const error = new Error('request expired');
+    const requestContext = createRequestContext();
+    const prepareContext = vi.fn(async () => {
+      vi.mocked(requestContext.assertCurrent).mockImplementation(() => { throw error; });
+      return {};
+    });
+    const evalTemplate = vi.fn();
+    (globalThis as any).window = { EjsTemplate: { prepareContext, evalTemplate } };
+
+    await expect(tryRenderPlotTemplateWithEjs_ACU('<%- userName %>', requestContext)).rejects.toBe(error);
+    expect(evalTemplate).not.toHaveBeenCalled();
   });
 });
 
