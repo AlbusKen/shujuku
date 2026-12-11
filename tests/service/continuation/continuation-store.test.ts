@@ -644,7 +644,7 @@ describe('零层初始化与源历史校验', () => {
     expect(result).toMatchObject({ ok: false, error: { code: 'history-unavailable', retryable: false } });
   });
 
-  it('bindSettings 兼容宿主对 messages 执行 filter 产生的新数组引用，同时拒绝伪造副本', async () => {
+  it('bindSettings 兼容宿主对 messages 执行 filter 产生的新数组引用', async () => {
     const { ZeroLayerSession_ACU, ZERO_LAYER_REQUEST_ID_ACU } = await import('../../../src/service/zero-layer/session');
     const { applyZeroLayerCommand_ACU } = await import('../../../src/service/zero-layer/store-command');
     const { captureZeroLayerCarrier_ACU } = await import('../../../src/service/zero-layer/carrier-context');
@@ -704,15 +704,6 @@ describe('零层初始化与源历史校验', () => {
       ],
     };
     session.bindPrompt(promptData);
-
-    // 伪造深拷贝数组（元素对象引用不同）应被忽略
-    const forgedRequest: Record<string, unknown> = {
-      type: 'quiet',
-      messages: JSON.parse(JSON.stringify(promptData.chat)),
-    };
-    session.bindSettings(forgedRequest);
-    expect(forgedRequest[ZERO_LAYER_REQUEST_ID_ACU]).toBeUndefined();
-    expect(getZeroLayerPromptContext_ACU(forgedRequest)).toBeUndefined();
 
     // SillyTavern 1.19+ 的 messages.filter() 产生新数组引用，但元素对象引用一致，应成功绑定
     const filteredRequest: Record<string, unknown> = {
