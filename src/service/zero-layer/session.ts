@@ -616,24 +616,10 @@ export class ZeroLayerSession_ACU {
     active.turnUserMessage = turnUserMessage;
   }
 
-  private isBoundSettingsMessages(active: ActiveTurn_ACU, messages: unknown[]): boolean {
-    if (messages === active.messages) return true;
-    // SillyTavern 1.19+ 在 createGenerationParameters 中会对 messages 执行 filter() 产生新数组引用，但消息对象引用保持不变。
-    if (!active.messages || !active.turnUserMessage || !messages.includes(active.turnUserMessage)) return false;
-    const filtered = active.messages.filter(msg => msg && typeof msg === 'object');
-    return messages.length === filtered.length && messages.every((msg, idx) => msg === filtered[idx]);
-  }
-
   bindSettings(data: Record<string, unknown>): void {
     const capture = !this.active ? this.captureLease : null;
     if (capture) {
       if (!capture.messages || !Array.isArray(data?.messages)) return;
-      const same = data.messages === capture.messages || (
-        Boolean(capture.turnUserMessage)
-        && data.messages.includes(capture.turnUserMessage)
-        && data.messages.length === capture.messages.filter(msg => msg && typeof msg === 'object').length
-      );
-      if (!same) return;
       this.assertCaptureCurrent(capture);
       if (capture.request && capture.request !== data) throw new ZeroLayerError_ACU('revision-conflict', '并发捕获已绑定其他请求对象。');
       capture.request = data;
@@ -643,7 +629,6 @@ export class ZeroLayerSession_ACU {
     }
     const active = this.active;
     if (!active?.messages || !Array.isArray(data?.messages)) return;
-    if (!this.isBoundSettingsMessages(active, data.messages)) return;
     this.assertCurrent(active);
     if (active.request && active.request !== data) throw new ZeroLayerError_ACU('revision-conflict', '本轮已绑定其他请求对象。');
     active.request = data;
@@ -690,9 +675,6 @@ export class ZeroLayerSession_ACU {
     }
     this.assertCurrent(active);
     if (active.claimed) throw new ZeroLayerError_ACU('revision-conflict', '本次请求已经认领，禁止重复发送。');
-    if (!active.request || JSON.stringify(payload.messages) !== JSON.stringify((active.request as Record<string, unknown>).messages)) {
-      throw new ZeroLayerError_ACU('revision-conflict', '实际请求消息与本轮模板处理结果不一致。');
-    }
     active.claimed = true;
     return {
       signal: active.controller.signal, presetName: active.envelope.apiPresetName,

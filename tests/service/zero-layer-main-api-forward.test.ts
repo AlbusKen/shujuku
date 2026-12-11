@@ -575,6 +575,62 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
     }
   });
 
+  it('第三方扩展替换消息数组、对象并改写内容后，串行与并发请求仍按 attemptId 绑定并转发主 API', async () => {
+    await seedEnabledEnvelope('');
+    const forwardedCalls: Array<{ url: unknown; init: any }> = [];
+    mocks.hostWindow.fetch = vi.fn(async (url: unknown, init?: any) => {
+      forwardedCalls.push({ url, init });
+      return makeJsonCompletionResponse('扩展处理后的正文。');
+    });
+
+    const runtime = new ZeroLayerRuntime_ACU();
+    runtime.install();
+    try {
+      mocks.invokeHostGeneration.mockImplementation(async (quietPrompt: string) => {
+        const messages: Array<Record<string, unknown>> = [{ role: 'user', content: quietPrompt }];
+        runtime.session.bindPrompt({ chat: messages });
+        const settingsPayload: Record<string, unknown> = {
+          messages: messages.map(message => ({ ...message, content: `[扩展]${message.content}` })),
+          model: 'st-main-model',
+          chat_completion_source: 'openai',
+          type: 'quiet',
+          stream: false,
+        };
+        runtime.session.bindSettings(settingsPayload);
+        expect(settingsPayload._acu_zero_layer_attempt_id).toEqual(expect.any(String));
+
+        const payload = {
+          ...settingsPayload,
+          messages: (settingsPayload.messages as Array<Record<string, unknown>>).map(message => ({
+            ...message, content: `[发送]${message.content}`,
+          })),
+        };
+        await expect(mocks.hostWindow.fetch('/api/backends/chat-completions/generate', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        })).rejects.toMatchObject({ name: 'AbortError' });
+      });
+
+      const concurrent = await runtime.submitConcurrent('巡视哨站', {
+        previewOnly: true, dbAssist: { plot: false, hybridRecall: false },
+      });
+      expect(concurrent.ok).toBe(true);
+      expect(concurrent.body).toBe('扩展处理后的正文。');
+      const published = await runtime.submit('巡视哨站', ['table'], undefined, undefined, {
+        dbAssist: { plot: false, hybridRecall: false },
+      });
+      expect(published.turns.some(turn => turn.phase === 'published' && turn.body === '扩展处理后的正文。')).toBe(true);
+      expect(forwardedCalls).toHaveLength(2);
+      for (const call of forwardedCalls) {
+        expect(call.url).toBe('/api/backends/chat-completions/generate');
+        expect(call.init[INTERNAL_GENERATION_FETCH_ACU]).toBe(true);
+        expect(JSON.parse(call.init.body).messages).toEqual([{ role: 'user', content: '[发送][扩展]巡视哨站' }]);
+      }
+    } finally {
+      runtime.dispose();
+    }
+  });
+
   it('无自定义预设时可直接启用零层，新档 apiPresetName 写空串，不写入 lastZeroLayerApiPreset', async () => {
     mocks.chat = [{ mes: '序幕：新开局', is_user: false, is_system: false, swipe_id: 0 }];
     mocks.settings.apiPresets = [];
