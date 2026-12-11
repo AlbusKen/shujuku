@@ -10,7 +10,6 @@ import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { transitionZeroLayerTurn_ACU, validateZeroLayerEnvelope_ACU, validateZeroLayerTableCandidate_ACU, validateZeroLayerPlotCandidate_ACU } from './validation';
 import { applyZeroLayerCheckpointCommand_ACU, type ZeroLayerCheckpointCommand_ACU } from './checkpoint-command';
 import { applyZeroLayerBridgeCommand_ACU, type ZeroLayerBridgeCommand_ACU } from './bridge-command';
-import { assertBridgeSource_ACU } from './bridge-source';
 import { applyZeroLayerBranchCommand_ACU, type ZeroLayerBranchCommand_ACU } from './branch-command';
 import { abandonZeroLayerTurn_ACU, suspendZeroLayerEnvelope_ACU } from './lifecycle-command';
 import { assertZeroLayerFeatureEnabled_ACU } from './feature-policy';
@@ -128,8 +127,6 @@ export function applyZeroLayerCommand_ACU(
       if (bridge?.phase !== 'reconciled') {
         throw new ZeroLayerError_ACU('effects-pending', '存量桥接尚未确认，禁止启用零层。');
       }
-      // 显式重启保留 pending 原身份；prepare-turn 仍阻断新请求，只能恢复原持久阶段。
-      assertBridgeSource_ACU(context.chat, bridge.sourceFingerprint);
     }
     candidate.enabled = command.enabled;
     if (command.apiPresetName !== undefined) candidate.apiPresetName = command.apiPresetName;
