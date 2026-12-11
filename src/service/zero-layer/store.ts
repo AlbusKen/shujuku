@@ -560,10 +560,9 @@ export class ZeroLayerStore_ACU {
     if (sameEnvelope_ACU(before, candidate)) return structuredClone(candidate);
     const bridge = candidate.branches.find(branch => branch.branchId === candidate.activeBranchId)?.bridge;
     const previousBridge = before?.branches.find(branch => branch.branchId === before.activeBranchId)?.bridge;
-    // Reconcile 和首次启用的保存窗口同样受保护；正常逻辑工作不重新读取旧基底。
+    // 桥接未完成及 Reconcile 的保存窗口受保护；已完成桥接的启用和正常逻辑工作不重新读取旧基底。
     const verifyBridge = () => {
-      if (bridge && (bridge.phase !== 'reconciled' || previousBridge?.phase !== 'reconciled'
-        || candidate.enabled && !before?.enabled)) {
+      if (bridge && (bridge.phase !== 'reconciled' || previousBridge?.phase !== 'reconciled')) {
         assertBridgeSource_ACU(context.chat, bridge.sourceFingerprint);
         assertBridgeConfig_ACU(context.chat, bridge.configFingerprint);
       }

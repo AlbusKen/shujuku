@@ -560,6 +560,21 @@ describe('zero-layer anchored async table backfill', () => {
     return { envelope, settledResult };
   }
 
+  it('enables a reconciled bridge after chat[0] receives database scoped config', async () => {
+    const { envelope } = await buildSinglePendingEnvelope('enable-after-scoped-config');
+    envelope.enabled = false;
+    mockState.chat[0].TavernDB_ACU_ScopedConfig = {
+      fillModeByIsolationKey: { '': { mode: 'llm', recordedAt: 2000 } },
+    };
+
+    const store = new ZeroLayerStore_ACU();
+    const enabled = await store.commit({ type: 'set-enabled', enabled: true }, envelope.revision);
+
+    expect(enabled.enabled).toBe(true);
+    expect((mockState.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] as ZeroLayerEnvelope_ACU).enabled).toBe(true);
+    expect((mockState.serverChat![0][ZERO_LAYER_CARRIER_FIELD_ACU] as ZeroLayerEnvelope_ACU).enabled).toBe(true);
+  });
+
   it('halts scheduleTableBackfill cleanly on committed.reason === persist-unknown without looping, then resumes to settled after recoverZeroLayerAutoForPage_ACU', async () => {
     const { envelope, settledResult } = await buildSinglePendingEnvelope('persist-unknown-auto');
     const runtime = getZeroLayerRuntime_ACU();
