@@ -400,16 +400,16 @@ export function installZeroLayerBootstrap_ACU(): void {
     runtime_ACU?.invalidate();
     scheduleRestore();
   };
-  listen(events.CHAT_CHANGED, invalidate);
   listen(events.MESSAGE_DELETED, invalidate);
   listen(events.MESSAGE_SWIPED, invalidate);
-  // 不依赖编辑事件来推测新历史；只要已挂载正文槽或在途零层租约（含首次启用/桥接）确认物理源未变且均未失配，就不误杀。
+  // 同聊天重绘也会触发 CHAT_CHANGED；与编辑/更新事件一样，正文槽或在途租约确认物理源未变且均未失配时保留。
   const revalidate = () => {
     const viewCurrent = stableView_ACU.isSourceCurrent();
     const sessionCurrent = runtime_ACU?.session.isSourceCurrent() ?? null;
     if ((viewCurrent === true || sessionCurrent === true) && viewCurrent !== false && sessionCurrent !== false) return;
     invalidate();
   };
+  listen(events.CHAT_CHANGED, revalidate);
   const editEvents = events as unknown as Record<string, string>;
   if (editEvents.MESSAGE_EDITED) listen(editEvents.MESSAGE_EDITED, revalidate);
   if (editEvents.MESSAGE_UPDATED) listen(editEvents.MESSAGE_UPDATED, revalidate);

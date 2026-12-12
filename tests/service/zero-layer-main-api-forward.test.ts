@@ -222,7 +222,7 @@ import { emptyZeroLayerSimulation_ACU } from '../../src/service/zero-layer/simul
 import { ZeroLayerRuntime_ACU } from '../../src/service/zero-layer/runtime';
 import { ZeroLayerSession_ACU } from '../../src/service/zero-layer/session';
 import { ZeroLayerStore_ACU } from '../../src/service/zero-layer/store';
-import { setZeroLayerEnabledForPage_ACU } from '../../src/presentation/bootstrap/zero-layer-bootstrap';
+import { loadZeroLayerRuntimeForPage_ACU, setZeroLayerEnabledForPage_ACU } from '../../src/presentation/bootstrap/zero-layer-bootstrap';
 
 function makeJsonCompletionResponse(content: string, finishReason = 'stop'): Response {
   return new Response(JSON.stringify({
@@ -296,6 +296,7 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
   });
 
   afterEach(() => {
+    window.dispatchEvent(new Event('pagehide'));
     releaseForwarder?.();
     releaseForwarder = null;
   });
@@ -629,6 +630,43 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
     } finally {
       runtime.dispose();
     }
+  });
+
+  it('同聊天重发 CHAT_CHANGED 不作废已发出的首回合，响应仍可完成发布', async () => {
+    await seedEnabledEnvelope('');
+    const { session } = await loadZeroLayerRuntimeForPage_ACU();
+    const prepared = await session.prepare('巡视哨站', ['table', 'simulation'], undefined, {
+      dbAssist: { plot: false, hybridRecall: false },
+    });
+    const messages = [{ role: 'user', content: prepared.quietPrompt }];
+    mocks.hostEventSource.emit('CHAT_COMPLETION_PROMPT_READY', { chat: messages });
+    const payload = { messages };
+    mocks.hostEventSource.emit('CHAT_COMPLETION_SETTINGS_READY', payload);
+    const lease = session.claim({
+      url: '/api/backends/chat-completions/generate', signal: prepared.signal,
+      bodyText: JSON.stringify(payload), readPayload: async () => payload,
+    })!;
+    await lease.beforeDispatch();
+
+    mocks.hostEventSource.emit('CHAT_CHANGED', mocks.chatId);
+
+    expect(lease.isCurrent()).toBe(true);
+    await lease.commitReply('哨站安全。');
+    const published = await session.finish();
+    expect(published.turns[0]).toMatchObject({ phase: 'published', body: '哨站安全。' });
+  });
+
+  it('复用聊天数组但替换同文载体时，CHAT_CHANGED 仍作废在途零层租约', async () => {
+    await seedEnabledEnvelope('');
+    const { session } = await loadZeroLayerRuntimeForPage_ACU();
+    const prepared = await session.prepare('巡视哨站', ['table', 'simulation'], undefined, {
+      dbAssist: { plot: false, hybridRecall: false },
+    });
+    mocks.chat.splice(0, mocks.chat.length, structuredClone(mocks.chat[0]));
+    mocks.hostEventSource.emit('CHAT_CHANGED', mocks.chatId);
+
+    expect(prepared.signal.aborted).toBe(true);
+    expect(session.hasActiveTurn()).toBe(false);
   });
 
   it('无自定义预设时可直接启用零层，新档 apiPresetName 写空串，不写入 lastZeroLayerApiPreset', async () => {
