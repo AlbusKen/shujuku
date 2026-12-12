@@ -777,10 +777,10 @@ describe('buildCustomApiRequestBody_ACU', () => {
     expect(body.max_tokens).toBe(20000);
     expect(body.temperature).toBe(1.0);
     expect(body.top_p).toBe(0.95);
-    expect(body.reasoning_effort).toBe('low');
+    expect(body).not.toHaveProperty('reasoning_effort');
   });
 
-  it('reasoningEffort 缺省/非法回退 low，支持 6 档标准值、legacy reasoning_effort 与 generationParameters 覆盖', () => {
+  it('reasoningEffort 缺省/非法/default 时省略 reasoning_effort，支持 6 档固定值、legacy reasoning_effort 与 generationParameters 覆盖', () => {
     for (const effort of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const) {
       const body = buildCustomApiRequestBody_ACU(
         [{ role: 'user', content: 'test' }],
@@ -792,9 +792,16 @@ describe('buildCustomApiRequestBody_ACU', () => {
     expect(
       buildCustomApiRequestBody_ACU(
         [{ role: 'user', content: 'test' }],
+        { url: 'https://api.example.com', model: 'gpt-4', reasoningEffort: 'default' },
+      ),
+    ).not.toHaveProperty('reasoning_effort');
+
+    expect(
+      buildCustomApiRequestBody_ACU(
+        [{ role: 'user', content: 'test' }],
         { url: 'https://api.example.com', model: 'gpt-4', reasoningEffort: 'invalid' as any },
-      ).reasoning_effort,
-    ).toBe('low');
+      ),
+    ).not.toHaveProperty('reasoning_effort');
 
     expect(
       buildCustomApiRequestBody_ACU(
@@ -806,10 +813,18 @@ describe('buildCustomApiRequestBody_ACU', () => {
     expect(
       buildCustomApiRequestBody_ACU(
         [{ role: 'user', content: 'test' }],
-        { url: 'https://api.example.com', model: 'gpt-4', reasoningEffort: 'low' },
+        { url: 'https://api.example.com', model: 'gpt-4', reasoningEffort: 'default' },
         { generationParameters: { reasoning_effort: 'xhigh' } },
       ).reasoning_effort,
     ).toBe('xhigh');
+
+    expect(
+      buildCustomApiRequestBody_ACU(
+        [{ role: 'user', content: 'test' }],
+        { url: 'https://api.example.com', model: 'gpt-4', reasoningEffort: 'high' },
+        { generationParameters: { reasoning_effort: 'default' } },
+      ),
+    ).not.toHaveProperty('reasoning_effort');
   });
 
   it('messages 的 role 以大写 SYSTEM/USER 传入时归一为小写', () => {
@@ -1562,7 +1577,7 @@ describe('活动 API 预设保存后的新请求', () => {
 });
 
 describe('思维强度双渠道与直连四协议映射', () => {
-  it('酒馆转发透传归一化后的 reasoning_effort（旧预设默认 low，自定义档位按设置发送）', async () => {
+  it('酒馆转发：旧预设/自动（default）不携带 reasoning_effort，显式档位按设置发送', async () => {
     const { sendCustomApiRequest_ACU } = await import('../../../src/service/ai/custom-api-transport');
     mockFetch.mockImplementation(async () => new Response(
       JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
@@ -1571,11 +1586,48 @@ describe('思维强度双渠道与直连四协议映射', () => {
 
     const legacyConfig = { sendViaTavern: true, url: 'https://proxy.test/v1', model: 'gpt-5' };
     await sendCustomApiRequest_ACU(legacyConfig, buildCustomApiRequestBody_ACU([{ role: 'user', content: 'hi' }], legacyConfig));
-    expect(JSON.parse(mockFetch.mock.calls[0][1].body).reasoning_effort).toBe('low');
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body)).not.toHaveProperty('reasoning_effort');
+
+    const defaultConfig = { sendViaTavern: true, url: 'https://proxy.test/v1', model: 'gpt-5', reasoningEffort: 'default' };
+    await sendCustomApiRequest_ACU(defaultConfig, buildCustomApiRequestBody_ACU([{ role: 'user', content: 'hi' }], defaultConfig));
+    expect(JSON.parse(mockFetch.mock.calls[1][1].body)).not.toHaveProperty('reasoning_effort');
 
     const highConfig = { sendViaTavern: true, url: 'https://proxy.test/v1', model: 'gpt-5', reasoningEffort: 'xhigh' };
     await sendCustomApiRequest_ACU(highConfig, buildCustomApiRequestBody_ACU([{ role: 'user', content: 'hi' }], highConfig));
-    expect(JSON.parse(mockFetch.mock.calls[1][1].body).reasoning_effort).toBe('xhigh');
+    expect(JSON.parse(mockFetch.mock.calls[2][1].body).reasoning_effort).toBe('xhigh');
+  });
+
+  it('buildProviderRequest_ACU 思维强度=default 时四协议均不注入推理强度字段', async () => {
+    const { buildProviderRequest_ACU } = await import('../../../src/service/ai/custom-api-protocol');
+    const base = {
+      model: 'test-model',
+      stream: false,
+      max_tokens: 2048,
+      temperature: 0.7,
+      top_p: 0.95,
+      reasoning_effort: 'default',
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'hello' },
+      ],
+    };
+
+    const compat = buildProviderRequest_ACU(base, 'openai_compat');
+    expect(compat).not.toHaveProperty('reasoning_effort');
+
+    const responses = buildProviderRequest_ACU(base, 'openai_responses');
+    expect(responses).not.toHaveProperty('reasoning_effort');
+    expect(responses).not.toHaveProperty('reasoning');
+
+    const claude = buildProviderRequest_ACU(base, 'claude_messages');
+    expect(claude).not.toHaveProperty('reasoning_effort');
+    expect(claude).not.toHaveProperty('thinking');
+    expect(claude).not.toHaveProperty('output_config');
+
+    const gemini = buildProviderRequest_ACU(base, 'gemini_interactions');
+    expect(gemini).not.toHaveProperty('reasoning_effort');
+    expect(gemini.generation_config).not.toHaveProperty('thinking_level');
+    expect(gemini.generation_config.max_output_tokens).toBe(2048);
   });
 
   it.each(['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const)(
@@ -1790,7 +1842,7 @@ describe('思维强度双渠道与直连四协议映射', () => {
     expect(sentGemini).not.toHaveProperty('reasoning_effort');
   });
 
-  it('sendCustomApiRequest_ACU 直连纯合成调用未传 reasoning_effort 时不凭空注入，传入 config.reasoningEffort 时自动补入', async () => {
+  it('sendCustomApiRequest_ACU 直连纯合成调用未传或为 default 时不注入，传入显式 config.reasoningEffort 时自动补入', async () => {
     const { sendCustomApiRequest_ACU } = await import('../../../src/service/ai/custom-api-transport');
     mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { headers: { 'Content-Type': 'application/json' } }));
     await sendCustomApiRequest_ACU(
@@ -1798,6 +1850,15 @@ describe('思维强度双渠道与直连四协议映射', () => {
       { model: 'm', messages: [{ role: 'user', content: 'hi' }] },
     );
     expect(JSON.parse(mockFetch.mock.calls.at(-1)![1].body)).not.toHaveProperty('reasoning_effort');
+
+    mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ status: 'completed', output: [] }), { headers: { 'Content-Type': 'application/json' } }));
+    await sendCustomApiRequest_ACU(
+      { sendViaTavern: false, url: 'https://direct.test/v1', model: 'm', customApiFormat: 'openai_responses', reasoningEffort: 'default' },
+      { model: 'm', messages: [{ role: 'user', content: 'hi' }] },
+    );
+    const sentDefault = JSON.parse(mockFetch.mock.calls.at(-1)![1].body);
+    expect(sentDefault).not.toHaveProperty('reasoning');
+    expect(sentDefault).not.toHaveProperty('reasoning_effort');
 
     mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ status: 'completed', output: [] }), { headers: { 'Content-Type': 'application/json' } }));
     await sendCustomApiRequest_ACU(

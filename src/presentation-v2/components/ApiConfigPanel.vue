@@ -158,7 +158,7 @@
       >
         <AcuFormRow
           label="思维强度"
-          hint="新建与旧预设默认 low；酒馆转发与直连均生效（直连按接口协议自动映射），如模型不支持可在下方「排除主体参数」填入 reasoning_effort。"
+          hint="新建与旧预设默认自动（default，不主动发送该参数，由模型/接口按默认策略处理）；选择固定档位后酒馆转发与直连均生效（直连按接口协议自动映射）。"
         >
           <AcuSelect
             :options="reasoningEffortOptions"
@@ -304,9 +304,10 @@ const customApiFormatOptions: AcuSelectOption[] = [
   { value: "gemini_interactions", label: "兼容 Gemini Interactions" },
 ];
 const reasoningEffortOptions: AcuSelectOption[] = [
+  { value: "default", label: "自动（default，默认）" },
   { value: "none", label: "关闭（none）" },
   { value: "minimal", label: "极低（minimal）" },
-  { value: "low", label: "低（low，默认）" },
+  { value: "low", label: "低（low）" },
   { value: "medium", label: "中（medium）" },
   { value: "high", label: "高（high）" },
   { value: "xhigh", label: "极高（xhigh）" },

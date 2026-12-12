@@ -38,25 +38,25 @@ beforeEach(() => {
 });
 
 describe('API 预设思维强度（reasoningEffort）归一化与兼容', () => {
-  it('暴露 OpenAI 标准 6 档白名单与默认 low', () => {
-    expect(API_REASONING_EFFORT_VALUES_ACU).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
-    expect(API_REASONING_EFFORT_DEFAULT_ACU).toBe('low');
+  it('暴露自动（default）+ OpenAI 标准 6 档白名单与默认 default', () => {
+    expect(API_REASONING_EFFORT_VALUES_ACU).toEqual(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+    expect(API_REASONING_EFFORT_DEFAULT_ACU).toBe('default');
   });
 
-  it('normalizeReasoningEffort_ACU 支持 6 档大小写/空白归一化，缺失与非法值一律回退 low', () => {
+  it('normalizeReasoningEffort_ACU 支持 7 档大小写/空白归一化，缺失与非法值一律回退 default', () => {
     for (const level of API_REASONING_EFFORT_VALUES_ACU) {
       expect(normalizeReasoningEffort_ACU(level)).toBe(level);
       expect(normalizeReasoningEffort_ACU(`  ${level.toUpperCase()}  `)).toBe(level);
     }
 
     for (const invalid of [undefined, null, '', '   ', 123, true, {}, [], 'auto', 'max', 'ultra', 'toString', '__proto__']) {
-      expect(normalizeReasoningEffort_ACU(invalid)).toBe('low');
+      expect(normalizeReasoningEffort_ACU(invalid)).toBe('default');
     }
   });
 
-  it('normalizeApiConfig_ACU 为旧配置补齐默认 low，兼容 legacy reasoning_effort 且不残留蛇形副本', () => {
+  it('normalizeApiConfig_ACU 为旧配置补齐默认 default，兼容 legacy reasoning_effort 且不残留蛇形副本', () => {
     const legacyMissing = normalizeApiConfig_ACU({ url: 'https://old.test', model: 'm', useMainApi: false });
-    expect(legacyMissing.reasoningEffort).toBe('low');
+    expect(legacyMissing.reasoningEffort).toBe('default');
     expect(legacyMissing).not.toHaveProperty('reasoning_effort');
 
     const legacySnake = normalizeApiConfig_ACU({
@@ -85,10 +85,10 @@ describe('API 预设思维强度（reasoningEffort）归一化与兼容', () => 
       model: 'm',
       reasoningEffort: 'invalid-level',
     });
-    expect(invalidValue.reasoningEffort).toBe('low');
+    expect(invalidValue.reasoningEffort).toBe('default');
   });
 
-  it('normalizePresetList_ACU 保持旧预设兼容并默认 low', () => {
+  it('normalizePresetList_ACU 保持旧预设兼容并默认 default', () => {
     const presets = normalizePresetList_ACU([
       {
         name: 'legacy-preset',
@@ -104,20 +104,20 @@ describe('API 预设思维强度（reasoningEffort）归一化与兼容', () => 
       },
     ]);
 
-    expect(presets[0].apiConfig.reasoningEffort).toBe('low');
+    expect(presets[0].apiConfig.reasoningEffort).toBe('default');
     expect(presets[1].apiConfig.reasoningEffort).toBe('xhigh');
   });
 
-  it('getActiveApiPresetName_ACU 纳入 reasoningEffort 比对且兼容旧预设默认 low', () => {
+  it('getActiveApiPresetName_ACU 纳入 reasoningEffort 比对且兼容旧预设默认 default', () => {
     Object.assign(mockSettings, {
       apiMode: 'custom',
       tavernProfile: '',
       defaultApiPresetName: '',
       apiPresetBindingsByChat: {},
-      apiConfig: { url: 'https://match.test', apiKey: 'k', model: 'm', useMainApi: false, max_tokens: 4096, temperature: 1, reasoningEffort: 'low' },
+      apiConfig: { url: 'https://match.test', apiKey: 'k', model: 'm', useMainApi: false, max_tokens: 4096, temperature: 1, reasoningEffort: 'default' },
       apiPresets: [
         {
-          name: 'legacy-low',
+          name: 'legacy-default',
           apiMode: 'custom',
           tavernProfile: '',
           apiConfig: { url: 'https://match.test', apiKey: 'k', model: 'm', useMainApi: false, max_tokens: 4096, temperature: 1 },
@@ -131,7 +131,7 @@ describe('API 预设思维强度（reasoningEffort）归一化与兼容', () => 
       ],
     });
 
-    expect(getActiveApiPresetName_ACU()).toBe('legacy-low');
+    expect(getActiveApiPresetName_ACU()).toBe('legacy-default');
 
     mockSettings.apiConfig.reasoningEffort = 'high';
     expect(getActiveApiPresetName_ACU()).toBe('high-effort');
@@ -140,8 +140,8 @@ describe('API 预设思维强度（reasoningEffort）归一化与兼容', () => 
     expect(getActiveApiPresetName_ACU()).toBe('');
   });
 
-  it('buildDefaultSettings_ACU 的默认 apiConfig 包含 reasoningEffort=low', () => {
+  it('buildDefaultSettings_ACU 的默认 apiConfig 包含 reasoningEffort=default', () => {
     const defaults = buildDefaultSettings_ACU();
-    expect(defaults.apiConfig.reasoningEffort).toBe('low');
+    expect(defaults.apiConfig.reasoningEffort).toBe('default');
   });
 });
