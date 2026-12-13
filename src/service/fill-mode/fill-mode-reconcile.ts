@@ -3,10 +3,13 @@
  * 就绪状态按 chatKey + isolationKey 存于内存，不持久化，下次打开对话重新评估。
  * 启用失败不改写模式记录：记录仍保持原模式，剧情与向量门禁照常按模式跳过。
  */
+import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
+import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
 import { isSettingsDeferredLoadPending_ACU } from '../../shared/settings-load-readiness';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { runTableUpdateApplyWithScopeLock_ACU } from '../table/table-update-queue';
 import {
   enableFlightMode_ACU,
   hasPendingFlightModeEnable_ACU,
@@ -64,7 +67,9 @@ export interface ReconcileFillModeResult_ACU {
 
 const readinessByScope_ACU = new Map<string, ClassicReadiness_ACU>();
 const hybridAlgoReadinessByScope_ACU = new Map<string, HybridAlgoReadiness_ACU>();
-const inFlightByScope_ACU = new Map<string, Promise<ReconcileFillModeResult_ACU>>();
+const inFlightByScope_ACU = new Map<string, {
+  chatId: string; first: unknown; task: Promise<ReconcileFillModeResult_ACU>;
+}>();
 
 function currentScopeKey_ACU(): string {
   return `${String(currentChatFileIdentifier_ACU || '')}\u0000${String(getCurrentIsolationKey_ACU() ?? '')}`;
@@ -218,15 +223,33 @@ async function runReconcile_ACU(scopeKey: string, options: ReconcileFillModeOpti
   return { record, readiness, hybridAlgoReadiness: { status: 'not_hybrid_algo' } };
 }
 
-/** 打开对话的唯一协调入口；同一对话并发调用复用同一次执行。 */
+/** 补记会改首楼；零层从 Inventory 到 Reconcile 冻结整段聊天，不能在两次保存之间插入补记。 */
+export function runExclusiveWithFillModeReconcile_ACU<T>(chatId: string, task: () => Promise<T>): Promise<T> {
+  return runTableUpdateApplyWithScopeLock_ACU(`chat-open:${chatId}`, task);
+}
+
+/** 同一首楼并发调用复用同一次执行；宿主重载同名聊天时，不能复用还在排队的旧任务。 */
 export function reconcileCurrentChatFillModeOnOpen_ACU(options: ReconcileFillModeOptions_ACU): Promise<ReconcileFillModeResult_ACU> {
   const scopeKey = currentScopeKey_ACU();
+  const chat = getChatArray_ACU();
+  const first = chat[0];
+  const chatId = getActiveChatStorageIdentity_ACU(chat);
   const existing = inFlightByScope_ACU.get(scopeKey);
-  if (existing) return existing;
-  const task = runReconcile_ACU(scopeKey, options).finally(() => {
-    if (inFlightByScope_ACU.get(scopeKey) === task) inFlightByScope_ACU.delete(scopeKey);
+  if (existing && existing.first === first && existing.chatId === chatId) return existing.task;
+  const task = runExclusiveWithFillModeReconcile_ACU(chatId, async (): Promise<ReconcileFillModeResult_ACU> => {
+    const active = getChatArray_ACU();
+    if (active[0] !== first || getActiveChatStorageIdentity_ACU(active) !== chatId || currentScopeKey_ACU() !== scopeKey) {
+      return {
+        record: null,
+        readiness: { status: 'pending', reason: 'chat_changed' },
+        hybridAlgoReadiness: { status: 'pending', reason: 'chat_changed' },
+      };
+    }
+    return runReconcile_ACU(scopeKey, options);
+  }).finally(() => {
+    if (inFlightByScope_ACU.get(scopeKey)?.task === task) inFlightByScope_ACU.delete(scopeKey);
   });
-  inFlightByScope_ACU.set(scopeKey, task);
+  inFlightByScope_ACU.set(scopeKey, { chatId, first, task });
   return task;
 }
 
