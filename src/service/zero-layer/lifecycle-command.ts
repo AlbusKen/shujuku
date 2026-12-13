@@ -4,7 +4,7 @@ import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 
 /** 调用者先撤销并等待运行租约；单次 carrier 提交冻结阶段，保留所有恢复素材。 */
 export function suspendZeroLayerEnvelope_ACU(source: ZeroLayerEnvelope_ACU,
-  apiPresetName?: string): ZeroLayerEnvelope_ACU {
+  apiPresetName?: string, disabledByUser?: boolean): ZeroLayerEnvelope_ACU {
   const next = validateZeroLayerEnvelope_ACU(source);
   const now = Date.now();
   for (const turn of next.turns) {
@@ -41,6 +41,7 @@ export function suspendZeroLayerEnvelope_ACU(source: ZeroLayerEnvelope_ACU,
     }
   }
   next.enabled = false;
+  if (disabledByUser) next.disabledByUser = true;
   if (apiPresetName !== undefined) next.apiPresetName = apiPresetName;
   if (getTableDataFingerprint_ACU(next) === getTableDataFingerprint_ACU(source)) return next;
   next.revision += 1;

@@ -37,6 +37,9 @@ const mocks = vi.hoisted(() => {
         CHAT_COMPLETION_PROMPT_READY: 'CHAT_COMPLETION_PROMPT_READY',
         CHAT_COMPLETION_SETTINGS_READY: 'CHAT_COMPLETION_SETTINGS_READY',
         CHAT_CHANGED: 'CHAT_CHANGED',
+        CHAT_CREATED: 'CHAT_CREATED',
+        CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+        APP_READY: 'APP_READY',
         MESSAGE_DELETED: 'MESSAGE_DELETED',
         MESSAGE_SWIPED: 'MESSAGE_SWIPED',
         GENERATION_STOPPED: 'GENERATION_STOPPED',
@@ -196,12 +199,12 @@ vi.mock('../../src/service/simulation/simulation-runtime', () => ({
 
 vi.mock('../../src/presentation/components/zero-layer-stable-view', () => ({
   ZeroLayerStableView_ACU: class {
-    isMounted = true;
-    mount = vi.fn(async () => undefined);
+    isMounted = false;
+    mount = vi.fn(async () => { this.isMounted = true; });
     resync = vi.fn(async () => undefined);
     dispose = vi.fn(() => { this.isMounted = false; });
     setBusy = vi.fn();
-    isSourceCurrent = vi.fn(() => true);
+    isSourceCurrent = vi.fn(() => this.isMounted ? true : null);
     bindGameFrame = vi.fn();
   },
 }));
@@ -211,18 +214,24 @@ vi.mock('../../src/presentation/theme/toast', () => ({
 }));
 
 import { INTERNAL_GENERATION_FETCH_ACU } from '../../src/data/gateways/host-generation-interceptor';
+import * as chatGateway from '../../src/data/gateways/chat-gateway';
 import {
   installZeroLayerRequestForwarder_ACU,
   type ZeroLayerRequestLease_ACU,
 } from '../../src/service/zero-layer/host-request-forwarder';
-import { ZERO_LAYER_CARRIER_FIELD_ACU, ZERO_LAYER_SCHEMA_VERSION_ACU, type ZeroLayerEnvelope_ACU } from '../../src/service/zero-layer/model';
+import { ZERO_LAYER_CARRIER_FIELD_ACU, ZERO_LAYER_SCHEMA_VERSION_ACU, ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU } from '../../src/service/zero-layer/model';
 import { physicalHistoryFingerprint_ACU, physicalHistorySnapshot_ACU } from '../../src/service/zero-layer/carrier-context';
 import { emptyZeroLayerContinuation_ACU } from '../../src/service/zero-layer/continuation-store';
 import { emptyZeroLayerSimulation_ACU } from '../../src/service/zero-layer/simulation-store';
 import { ZeroLayerRuntime_ACU } from '../../src/service/zero-layer/runtime';
 import { ZeroLayerSession_ACU } from '../../src/service/zero-layer/session';
 import { ZeroLayerStore_ACU } from '../../src/service/zero-layer/store';
-import { loadZeroLayerRuntimeForPage_ACU, setZeroLayerEnabledForPage_ACU } from '../../src/presentation/bootstrap/zero-layer-bootstrap';
+import { installZeroLayerBootstrap_ACU, loadZeroLayerRuntimeForPage_ACU, setZeroLayerEnabledForPage_ACU } from '../../src/presentation/bootstrap/zero-layer-bootstrap';
+import { getZeroLayerPageOperations_ACU } from '../../src/service/zero-layer/page-operations';
+import { createZeroLayerExitApi_ACU } from '../../src/presentation/bootstrap/api-groups/zero-layer-api';
+import { notifyChatRuntimeReloaded_ACU } from '../../src/shared/chat-runtime-reload-signal';
+import { showToastr_ACU } from '../../src/presentation/theme/toast';
+import * as carrierContext from '../../src/service/zero-layer/carrier-context';
 
 function makeJsonCompletionResponse(content: string, finishReason = 'stop'): Response {
   return new Response(JSON.stringify({
@@ -667,6 +676,138 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
 
     expect(prepared.signal.aborted).toBe(true);
     expect(session.hasActiveTurn()).toBe(false);
+  });
+
+  describe('零层卡首楼自动启用', () => {
+    const card = { name: '末日求生卡', data: { extensions: {
+      zero_layer: true, acu_zero_layer_bootstrap: { tableTemplate: MINIMAL_BRIDGE_TABLE_DATA },
+    } } };
+    const initGameSession = vi.fn(async () => ({ success: true }));
+    const store = new ZeroLayerStore_ACU();
+    const waitForActivation = async () => {
+      // 保存通知在 session 最后一次回读前发出；等页面确认完成，避免下一条用例撞上在途租约。
+      await vi.waitFor(() => expect(showToastr_ACU).toHaveBeenCalledWith(
+        'info', expect.stringContaining('自动切换至零层单楼模式'), '零层',
+      ));
+      expect(store.readSnapshot()?.enabled).toBe(true);
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      mocks.chat = [{ mes: '序幕：新开局' }];
+      mocks.hostWindow.SillyTavern = { getContext: () => ({ characters: [card], characterId: 0 }) };
+      mocks.hostWindow.AutoCardUpdaterAPI = { initGameSession };
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      delete mocks.hostWindow.SillyTavern;
+      delete mocks.hostWindow.AutoCardUpdaterAPI;
+    });
+
+    it('首次 capture 抛 chat-unavailable，首楼渲染事件到达后重新捕获并启用', async () => {
+      const capture = vi.spyOn(carrierContext, 'captureZeroLayerCarrier_ACU');
+      const identity = mocks.chatId;
+      mocks.chatId = '';
+      try {
+        installZeroLayerBootstrap_ACU();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(capture.mock.results[0]).toMatchObject({ type: 'throw', value: { code: 'chat-unavailable' } });
+        expect(initGameSession).not.toHaveBeenCalled();
+      } finally {
+        mocks.chatId = identity;
+      }
+      mocks.hostEventSource.emit('CHARACTER_MESSAGE_RENDERED', 0);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(initGameSession).toHaveBeenCalledTimes(1);
+      await waitForActivation();
+    });
+
+    it('短重试耗尽后，同聊天运行时加载完成仍可重入，连续事件不重复注入', async () => {
+      const read = vi.spyOn(chatGateway, 'readChatFromHostStrict_ACU')
+        .mockRejectedValue(new chatGateway.HostChatSaveNotStartedError_ACU('聊天尚未就绪'));
+      await loadZeroLayerRuntimeForPage_ACU();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(read).toHaveBeenCalledTimes(4);
+      expect(showToastr_ACU).toHaveBeenCalledWith('warning', expect.stringContaining('聊天尚未就绪'), '零层');
+      read.mockRestore();
+      notifyChatRuntimeReloaded_ACU(mocks.chatId);
+      notifyChatRuntimeReloaded_ACU(mocks.chatId);
+      await vi.advanceTimersByTimeAsync(0);
+      await waitForActivation();
+      expect(initGameSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('面板关闭随存档保留，重载与聊天事件不会重启；卡片显式启用可清除标记', async () => {
+      await setZeroLayerEnabledForPage_ACU(true);
+      await getZeroLayerPageOperations_ACU().setEnabled(false);
+      const closed = await store.readPersistedSnapshot();
+      expect(closed).toMatchObject({ enabled: false, disabledByUser: true });
+      mocks.chat = structuredClone(mocks.chat);
+      const enable = vi.spyOn(ZeroLayerRuntime_ACU.prototype, 'setEnabled');
+      mocks.hostEventSource.emit('CHAT_CHANGED', mocks.chatId);
+      await vi.advanceTimersByTimeAsync(0);
+      notifyChatRuntimeReloaded_ACU(mocks.chatId);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(enable).not.toHaveBeenCalled();
+      expect(store.readSnapshot()).toEqual(closed);
+
+      await createZeroLayerExitApi_ACU().setZeroLayerEnabled(true);
+      expect(store.readSnapshot()?.enabled).toBe(true);
+      expect(store.readSnapshot()).not.toHaveProperty('disabledByUser');
+    });
+
+    it('自动启用途中回读到用户已关闭的权威存档，不覆盖关闭意图', async () => {
+      const session = new ZeroLayerSession_ACU(store);
+      await session.setEnabled(true);
+      const closed = await session.setEnabled(false);
+      const persisted = structuredClone(mocks.chat);
+      delete (mocks.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] as ZeroLayerEnvelope_ACU).disabledByUser;
+      vi.spyOn(chatGateway, 'readChatFromHostStrict_ACU').mockResolvedValueOnce(persisted);
+      const commit = vi.spyOn(ZeroLayerStore_ACU.prototype, 'commit');
+      const enable = vi.spyOn(ZeroLayerRuntime_ACU.prototype, 'setEnabled');
+      installZeroLayerBootstrap_ACU();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.waitFor(() => expect(enable).toHaveBeenCalledTimes(1));
+      await expect(enable.mock.results[0].value).resolves.toEqual(closed);
+      expect(commit).not.toHaveBeenCalled();
+      expect(store.readSnapshot()).toEqual(closed);
+    });
+
+    it('非就绪类 capture 错误明确提示，不按短重试反复执行', async () => {
+      const capture = vi.spyOn(carrierContext, 'captureZeroLayerCarrier_ACU')
+        .mockImplementation(() => { throw new ZeroLayerError_ACU('corrupt-data', '存档损坏'); });
+      installZeroLayerBootstrap_ACU();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(showToastr_ACU).toHaveBeenCalledWith('warning', expect.stringContaining('存档损坏'), '零层');
+      expect(initGameSession).not.toHaveBeenCalled();
+    });
+
+    it('旧存档没有关闭标记：已 reconciled 且 revision > 6 仍续启原会话，不重灌模板', async () => {
+      const opened = await new ZeroLayerSession_ACU(store).setEnabled(true);
+      const legacy = await store.commit({ type: 'set-enabled', enabled: false }, opened.revision);
+      expect(legacy).not.toHaveProperty('disabledByUser');
+      expect(legacy.revision).toBeGreaterThan(6);
+      expect(legacy.branches[0].bridge?.phase).toBe('reconciled');
+      installZeroLayerBootstrap_ACU();
+      await vi.advanceTimersByTimeAsync(0);
+      await waitForActivation();
+      expect(store.readSnapshot()?.sessionId).toBe(legacy.sessionId);
+      expect(initGameSession).not.toHaveBeenCalled();
+    });
+
+    it('多楼聊天即使收到就绪信号也不自动启用', async () => {
+      mocks.chat.push({ mes: '普通消息', is_user: true });
+      installZeroLayerBootstrap_ACU();
+      await vi.advanceTimersByTimeAsync(0);
+      mocks.hostEventSource.emit('APP_READY');
+      notifyChatRuntimeReloaded_ACU(mocks.chatId);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(initGameSession).not.toHaveBeenCalled();
+      expect(store.readSnapshot()).toBeNull();
+    });
   });
 
   it('无自定义预设时可直接启用零层，新档 apiPresetName 写空串，不写入 lastZeroLayerApiPreset', async () => {

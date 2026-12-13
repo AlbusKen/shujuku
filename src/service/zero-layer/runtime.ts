@@ -1,7 +1,7 @@
 import { invokeZeroLayerHostGeneration_ACU, requireZeroLayerHostGeneration_ACU } from '../../data/gateways/zero-layer-generation-gateway';
 import type { ContinuationLogicalRef_ACU, TurnAttemptIdentity_ACU } from '../continuation/model';
 import { forwardZeroLayerHostRequest_ACU, installZeroLayerRequestForwarder_ACU } from './host-request-forwarder';
-import { ZeroLayerError_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerEnvelope_ACU,
+import { ZeroLayerError_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEnableGuard_ACU,
   type ZeroLayerDbAssistOptions_ACU, type ZeroLayerTurnPrompt_ACU } from './model';
 import { ZeroLayerSession_ACU, type ZeroLayerResponseSettlement_ACU, type ZeroLayerPreparedInvocation_ACU } from './session';
 import { ZeroLayerStore_ACU } from './store';
@@ -586,9 +586,10 @@ export class ZeroLayerRuntime_ACU {
   }
 
   /** 显式启停共用 session 写租约；首次启用先严格确认桥接首基线。 */
-  async setEnabled(enabled: boolean, apiPresetName?: string): Promise<ZeroLayerEnvelope_ACU> {
+  async setEnabled(enabled: boolean, apiPresetName?: string,
+    canEnable?: ZeroLayerEnableGuard_ACU): Promise<ZeroLayerEnvelope_ACU> {
     if (enabled) assertZeroLayerFeatureEnabled_ACU();
-    if (enabled) return this.runExclusive(() => this.session.setEnabled(true, apiPresetName));
+    if (enabled) return this.runExclusive(() => this.session.setEnabled(true, apiPresetName, canEnable));
     if (this.closing) throw new ZeroLayerError_ACU('pending-turn', '零层关闭正在收尾。');
     const context = captureZeroLayerCarrier_ACU();
     const previous = this.closeBlocks.get(context.key);

@@ -216,6 +216,8 @@ export interface ZeroLayerEnvelope_ACU {
   activationFingerprint: string;
   activationMessageCount: number;
   enabled: boolean;
+  /** 仅显式关闭时写入；旧版 v1 存档缺省不代表用户关闭。 */
+  disabledByUser?: boolean;
   apiPresetName: string;
   revision: number;
   activeBranchId: string;
@@ -224,6 +226,9 @@ export interface ZeroLayerEnvelope_ACU {
   /** 显式退出的保存意图与普通接入证明；不删除逻辑历史。 */
   exitManifest?: ZeroLayerExitManifest_ACU;
 }
+
+/** 自动启用时，按服务器刚回读的已有存档再次判断启用意图。 */
+export type ZeroLayerEnableGuard_ACU = (current: ZeroLayerEnvelope_ACU) => boolean;
 
 export type ZeroLayerErrorCode_ACU = 'chat-unavailable' | 'carrier-unavailable'
   | 'scope-changed' | 'source-changed' | 'corrupt-data' | 'unsupported-version'

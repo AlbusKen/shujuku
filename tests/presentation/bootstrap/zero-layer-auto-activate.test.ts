@@ -34,9 +34,9 @@ describe('isIncompleteInitialZeroLayerAutoActivation_ACU', () => {
     expect(isIncompleteInitialZeroLayerAutoActivation_ACU(makeEnvelope({ enabled: false, revision: 6 }, 'reconciled'))).toBe(true);
   });
 
-  it('returns false when already enabled, manually disabled after activation (rev >= 8), has turns, or has exitManifest', () => {
+  it('returns false when already enabled, explicitly disabled, has turns, or has exitManifest', () => {
     expect(isIncompleteInitialZeroLayerAutoActivation_ACU(makeEnvelope({ enabled: true, revision: 7 }, 'reconciled'))).toBe(false);
-    expect(isIncompleteInitialZeroLayerAutoActivation_ACU(makeEnvelope({ enabled: false, revision: 8 }, 'reconciled'))).toBe(false);
+    expect(isIncompleteInitialZeroLayerAutoActivation_ACU(makeEnvelope({ enabled: false, disabledByUser: true, revision: 8 }, 'reconciled'))).toBe(false);
     expect(isIncompleteInitialZeroLayerAutoActivation_ACU(makeEnvelope({ enabled: false, revision: 5, turns: [{} as any] }, 'activated'))).toBe(false);
     expect(isIncompleteInitialZeroLayerAutoActivation_ACU(makeEnvelope({ enabled: false, revision: 5, exitManifest: { phase: 'prepared' } as any }, 'activated'))).toBe(false);
     expect(isIncompleteInitialZeroLayerAutoActivation_ACU(null)).toBe(false);
