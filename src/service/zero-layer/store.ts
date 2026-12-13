@@ -469,7 +469,12 @@ export class ZeroLayerStore_ACU {
         throw new ZeroLayerError_ACU('persist-unknown', '上次保存尚未确认，启停不能代替显式恢复。');
       }
       const beforeRaw = context.carrier[ZERO_LAYER_CARRIER_FIELD_ACU];
-      const messages = await readChatFromHostStrict_ACU();
+      const messages = await readChatFromHostStrict_ACU().catch(error => {
+        if (error instanceof HostChatSaveNotStartedError_ACU) {
+          throw new ZeroLayerError_ACU('chat-unavailable', error.message);
+        }
+        throw error;
+      });
       assertZeroLayerCarrier_ACU(context);
       if (physicalHistorySnapshot_ACU(messages) !== context.source
         || (pending && pending.source !== context.source)) {

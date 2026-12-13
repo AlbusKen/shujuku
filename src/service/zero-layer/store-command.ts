@@ -16,7 +16,7 @@ import { assertZeroLayerFeatureEnabled_ACU } from './feature-policy';
 
 export type ZeroLayerCommand_ACU =
   | { type: 'initialize'; apiPresetName: string }
-  | { type: 'set-enabled'; enabled: boolean; apiPresetName?: string }
+  | { type: 'set-enabled'; enabled: boolean; disabledByUser?: boolean; apiPresetName?: string }
   | { type: 'prepare-turn'; turnId: string; attemptId: string; input: string;
       requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][]; tableInput?: ZeroLayerTableInput_ACU;
       continuationIdentity?: TurnAttemptIdentity_ACU;
@@ -121,7 +121,7 @@ export function applyZeroLayerCommand_ACU(
   // 关闭后遗留的发送未知回合同样只能由用户显式放弃，不要求先重新启用。
   if (command.type === 'abandon-turn') return abandonZeroLayerTurn_ACU(candidate, command.turnId, command.attemptId);
   if (command.type === 'set-enabled') {
-    if (!command.enabled) return suspendZeroLayerEnvelope_ACU(candidate, command.apiPresetName);
+    if (!command.enabled) return suspendZeroLayerEnvelope_ACU(candidate, command.apiPresetName, command.disabledByUser);
     if (command.enabled) {
       const bridge = candidate.branches.find(branch => branch.branchId === candidate.activeBranchId)!.bridge;
       if (bridge?.phase !== 'reconciled') {
@@ -129,6 +129,7 @@ export function applyZeroLayerCommand_ACU(
       }
     }
     candidate.enabled = command.enabled;
+    delete candidate.disabledByUser;
     if (command.apiPresetName !== undefined) candidate.apiPresetName = command.apiPresetName;
   } else {
     if (!candidate.enabled) throw new ZeroLayerError_ACU('mode-disabled', '零层模式未启用。');

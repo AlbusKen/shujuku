@@ -284,6 +284,8 @@ export function validateZeroLayerEnvelope_ACU(raw: unknown): ZeroLayerEnvelope_A
     && integer_ACU(raw.activationMessageCount) && raw.activationMessageCount > 0, '零层存档序号无效。');
   requireZeroLayerValue_ACU(typeof raw.seedBody === 'string' && typeof raw.enabled === 'boolean'
     && typeof raw.apiPresetName === 'string', '零层配置或开场白无效。');
+  requireZeroLayerValue_ACU(raw.disabledByUser === undefined || typeof raw.disabledByUser === 'boolean',
+    '零层用户关闭标记无效。');
   requireZeroLayerValue_ACU(Array.isArray(raw.branches) && raw.branches.length > 0
     && Array.isArray(raw.turns), '零层分支或回合列表无效。');
   const branchIds = new Set<string>();

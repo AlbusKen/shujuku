@@ -5,7 +5,7 @@ import { captureZeroLayerTableInput_ACU } from './table-state';
 import { prepareZeroLayerPlot_ACU } from './plot-preparation';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { assertZeroLayerCarrier_ACU, captureZeroLayerCarrier_ACU, readZeroLayerCarrier_ACU, type ZeroLayerCarrierContext_ACU } from './carrier-context';
-import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEffectReceipt_ACU,
+import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEnableGuard_ACU, type ZeroLayerEffectReceipt_ACU,
   type ZeroLayerPlotCandidate_ACU, type ZeroLayerPrepareOptions_ACU, type ZeroLayerTurnPrompt_ACU } from './model';
 import { validateZeroLayerDbAssist_ACU, validateZeroLayerTurnPrompts_ACU } from './validation';
 import type { ZeroLayerCapturedPrompt_ACU, ZeroLayerRequestLease_ACU } from './host-request-forwarder';
@@ -888,9 +888,10 @@ export class ZeroLayerSession_ACU {
   }
 
   /** 聊天级启用必须先确认三类首基线；普通初始化和未知保存恢复不混用。 */
-  async setEnabled(enabled: boolean, apiPresetName?: string): Promise<ZeroLayerEnvelope_ACU> {
+  async setEnabled(enabled: boolean, apiPresetName?: string,
+    canEnable?: ZeroLayerEnableGuard_ACU): Promise<ZeroLayerEnvelope_ACU> {
     void apiPresetName;
-    return this.configureBridge({ enabled });
+    return this.configureBridge({ enabled, canEnable });
   }
 
   /** 仅显式回读并续接已保存迁移；不自动启用，不发送任何模型请求。 */
@@ -898,7 +899,9 @@ export class ZeroLayerSession_ACU {
     return this.configureBridge({ recover: true });
   }
 
-  private async configureBridge(options: { enabled?: boolean; recover?: boolean }): Promise<ZeroLayerEnvelope_ACU> {
+  private async configureBridge(options: {
+    enabled?: boolean; recover?: boolean; canEnable?: ZeroLayerEnableGuard_ACU;
+  }): Promise<ZeroLayerEnvelope_ACU> {
     if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '已有零层任务正在执行。');
     const context = captureZeroLayerCarrier_ACU();
     const epoch = this.epoch;
@@ -916,6 +919,8 @@ export class ZeroLayerSession_ACU {
       // 启停不能把保存未知当成一次自动恢复；只有显式 recover 入口解除该门禁。
       let envelope = options.recover ? await this.store.recover() : await this.store.readPersisted();
       assertLease();
+      // 自动启用预检时看到的是本地快照；回读可能才拿到用户关闭标记、退出记录或逻辑回合。
+      if (envelope && options.canEnable && !options.canEnable(envelope)) return envelope;
       if (!envelope) {
         if (options.enabled !== true) {
           throw new ZeroLayerError_ACU('carrier-unavailable', '零层存档尚未初始化。');
@@ -929,7 +934,9 @@ export class ZeroLayerSession_ACU {
       }
       if (options.enabled !== undefined && (options.enabled === false
         || envelope.enabled !== options.enabled)) {
-        envelope = await this.store.commit({ type: 'set-enabled', enabled: options.enabled }, envelope.revision);
+        envelope = await this.store.commit({
+          type: 'set-enabled', enabled: options.enabled, disabledByUser: !options.enabled,
+        }, envelope.revision);
         assertLease();
       }
       const confirmed = await this.store.read();
