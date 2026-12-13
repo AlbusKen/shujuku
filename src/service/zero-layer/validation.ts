@@ -108,8 +108,11 @@ export function validateZeroLayerTurnPrompts_ACU(raw: unknown): asserts raw is Z
     requireZeroLayerValue_ACU(record_ACU(item), '回合附加提示词段必须为对象。');
     requireZeroLayerValue_ACU(id_ACU(item.id), '回合附加提示词段 id 必须为非空字符串。');
     requireZeroLayerValue_ACU(typeof item.content === 'string', '回合附加提示词段 content 必须为字符串。');
-    requireZeroLayerValue_ACU(item.position === 'system' || item.position === 'depth',
-      '回合附加提示词段 position 必须为 system 或 depth。');
+    requireZeroLayerValue_ACU(item.position === 'system' || item.position === 'depth' || item.position === 'input',
+      '回合附加提示词段 position 必须为 system、depth 或 input。');
+    if (item.position === 'input') {
+      requireZeroLayerValue_ACU(item.content.trim(), 'position 为 input 的回合附加提示词段 content 不能为空。');
+    }
     if (item.position === 'depth') {
       requireZeroLayerValue_ACU(integer_ACU(item.depth),
         'position 为 depth 的回合附加提示词段必须提供非负整数 depth。');
