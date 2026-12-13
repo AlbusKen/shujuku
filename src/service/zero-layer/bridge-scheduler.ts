@@ -4,18 +4,23 @@ import type { ZeroLayerCarrierContext_ACU } from './carrier-context';
 import { assertZeroLayerCarrier_ACU } from './carrier-context';
 import { ZeroLayerStore_ACU } from './store';
 import type { ZeroLayerCommand_ACU } from './store-command';
-import { assertBridgeSource_ACU } from './bridge-source';
+import { assertBridgeSource_ACU, bridgeSourceFingerprint_ACU } from './bridge-source';
 import { assertBridgeConfig_ACU } from './bridge-config';
+import { canRefreshBridge_ACU } from './bridge-command';
+import { buildBridgeTable_ACU } from './bridge-table';
 import { buildBridgeCandidate_ACU } from './bridge-candidate';
 import { checkpointFingerprint_ACU as fingerprint } from './checkpoint-payload';
 
 /** 每次 commit 自带服务器严格回读；未知保存直接退出，只能由显式恢复入口处理。 */
 export async function synchronizeZeroLayerBridge_ACU(store: ZeroLayerStore_ACU,
   source: ZeroLayerEnvelope_ACU, context: ZeroLayerCarrierContext_ACU,
-  signal: AbortSignal, assertLease: () => void): Promise<ZeroLayerEnvelope_ACU> {
+  signal: AbortSignal, assertLease: () => void, allowRefresh: boolean): Promise<ZeroLayerEnvelope_ACU> {
   let current = source;
   const sessionId = source.sessionId;
   const branchId = source.activeBranchId;
+  const branch = source.branches.find(item => item.branchId === branchId)!;
+  const refresh = allowRefresh && canRefreshBridge_ACU(source, branch) ? branch.bridge : undefined;
+  const refreshSourceFingerprint = refresh && bridgeSourceFingerprint_ACU(context.chat);
   const assertCurrent = () => {
     assertLease();
     throwIfAborted_ACU(signal);
@@ -24,7 +29,7 @@ export async function synchronizeZeroLayerBridge_ACU(store: ZeroLayerStore_ACU,
       throw new ZeroLayerError_ACU('scope-changed', '桥接会话或分支已变化。');
     }
     const bridge = current.branches.find(branch => branch.branchId === branchId)?.bridge;
-    if (bridge) {
+    if (bridge && bridge !== refresh) {
       assertBridgeSource_ACU(context.chat, bridge.sourceFingerprint);
       assertBridgeConfig_ACU(context.chat, bridge.configFingerprint);
     }
@@ -42,11 +47,19 @@ export async function synchronizeZeroLayerBridge_ACU(store: ZeroLayerStore_ACU,
     current = confirmed;
   };
   assertCurrent();
-  let bridge = current.branches.find(branch => branch.branchId === branchId)!.bridge;
-  if (bridge?.phase === 'reconciled') return current;
-  if (current.enabled) throw new ZeroLayerError_ACU('migration-conflict', '已启用的旧载体不能覆盖首基线。');
-  if (!bridge) {
-    await commit({ type: 'begin-bridge', migrationId: crypto.randomUUID() });
+  let bridge = branch.bridge;
+  if (refresh) {
+    if (refreshSourceFingerprint === refresh.sourceFingerprint) return current;
+    // 源指纹也包含宿主元数据；只在物理表回放结果变化时重建。
+    const { table } = await buildBridgeTable_ACU(structuredClone(context.chat), refresh.createdAt, refresh.config);
+    if (JSON.stringify(table.input) === JSON.stringify(refresh.candidate!.table.input)) return current;
+    assertBridgeConfig_ACU(context.chat, refresh.configFingerprint);
+  } else {
+    if (bridge?.phase === 'reconciled') return current;
+    if (current.enabled) throw new ZeroLayerError_ACU('migration-conflict', '已启用的旧载体不能覆盖首基线。');
+  }
+  if (!bridge || refresh) {
+    await commit({ type: 'begin-bridge', migrationId: crypto.randomUUID(), refreshSourceFingerprint });
   }
 
   const nextPhase = { inventory: 'normalized', normalized: 'candidate', candidate: 'verified',

@@ -85,6 +85,9 @@ export class ZeroLayerRuntime_ACU {
       }
       await this.continuationSettlement(settled, turnId, attemptId, signal);
     }
+  }, () => {
+    // 并发生成会释放会话租约，但仍在使用捕获时的首基线。
+    return [...this.concurrentTasks.values()].some(task => ['capturing', 'generating', 'committing'].includes(task.status));
   });
   private settlement: ZeroLayerResponseSettlement_ACU | null = null;
   private carryForwardNextSettlement = false;

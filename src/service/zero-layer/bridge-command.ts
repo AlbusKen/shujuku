@@ -1,4 +1,4 @@
-import type { ZeroLayerEnvelope_ACU } from './model';
+import type { ZeroLayerBranch_ACU, ZeroLayerEnvelope_ACU } from './model';
 import { ZeroLayerError_ACU } from './model';
 import type { ZeroLayerCarrierContext_ACU } from './carrier-context';
 import { captureBridgeActivationCut_ACU, bridgeSourceFingerprint_ACU, assertBridgeSource_ACU } from './bridge-source';
@@ -8,9 +8,18 @@ import { captureBridgeConfig_ACU, assertBridgeConfig_ACU } from './bridge-config
 import { checkpointFingerprint_ACU } from './checkpoint-payload';
 
 export type ZeroLayerBridgeCommand_ACU =
-  | { type: 'begin-bridge'; migrationId: string }
+  | { type: 'begin-bridge'; migrationId: string; refreshSourceFingerprint?: string }
   | { type: 'advance-bridge'; migrationId: string; phase: Exclude<ZeroLayerBridgePhase_ACU, 'inventory'>;
       candidate?: ZeroLayerBridgeCandidate_ACU };
+
+/** 只有仍是首基线副本的续写和推演，才能随表格一起重新桥接。 */
+export function canRefreshBridge_ACU(source: ZeroLayerEnvelope_ACU, branch: ZeroLayerBranch_ACU): boolean {
+  const bridge = branch.bridge;
+  return source.enabled && source.turns.length === 0 && !source.exitManifest && !branch.checkpoints
+    && bridge?.phase === 'reconciled'
+    && JSON.stringify(branch.continuation) === JSON.stringify(bridge.candidate!.continuation)
+    && JSON.stringify(branch.simulation) === JSON.stringify(bridge.candidate!.simulation);
+}
 
 /** 纯阶段迁移；每次推进必须经 carrier 严格保存回读后才能发出下一命令。 */
 export function applyZeroLayerBridgeCommand_ACU(source: ZeroLayerEnvelope_ACU,
@@ -18,10 +27,15 @@ export function applyZeroLayerBridgeCommand_ACU(source: ZeroLayerEnvelope_ACU,
   const next = structuredClone(source);
   const branch = next.branches.find(item => item.branchId === next.activeBranchId)!;
   if (command.type === 'begin-bridge') {
-    if (next.enabled || next.turns.length || branch.bridge || branch.continuation || branch.simulation || branch.checkpoints) {
+    if (command.refreshSourceFingerprint && canRefreshBridge_ACU(next, branch)) {
+      next.enabled = false;
+      delete branch.continuation;
+      delete branch.simulation;
+    } else if (next.enabled || next.turns.length || branch.bridge || branch.continuation || branch.simulation || branch.checkpoints) {
       throw new ZeroLayerError_ACU('migration-conflict', '已有逻辑工作状态，禁止覆盖首基线。');
     }
-    const sourceFingerprint = bridgeSourceFingerprint_ACU(context.chat);
+    // 重建沿用回放前的来源，交给保存锁内的 verifyBridge 核对，不重新取样。
+    const sourceFingerprint = command.refreshSourceFingerprint ?? bridgeSourceFingerprint_ACU(context.chat);
     const config = captureBridgeConfig_ACU(context.chat);
     branch.bridge = { schemaVersion: 1, migrationId: command.migrationId, phase: 'inventory',
       sourceRevision: source.revision, sourceFingerprint,

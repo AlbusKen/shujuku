@@ -150,6 +150,7 @@ export class ZeroLayerSession_ACU {
   constructor(
     private readonly store = new ZeroLayerStore_ACU(),
     private readonly settleResponse?: ZeroLayerResponseSettlement_ACU,
+    private readonly hasConcurrentTask?: () => boolean,
   ) {}
 
   hasActiveTurn(): boolean {
@@ -941,7 +942,8 @@ export class ZeroLayerSession_ACU {
         assertLease();
       }
       if (options.enabled === true || options.recover) {
-        envelope = await synchronizeZeroLayerBridge_ACU(this.store, envelope, context, controller.signal, assertLease);
+        const allowRefresh = options.enabled === true && !this.hasConcurrentTask?.();
+        envelope = await synchronizeZeroLayerBridge_ACU(this.store, envelope, context, controller.signal, assertLease, allowRefresh);
         assertLease();
       }
       if (options.enabled !== undefined && (options.enabled === false
