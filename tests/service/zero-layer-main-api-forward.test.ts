@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => {
   };
   return {
     chat: [] as Record<string, unknown>[],
+    table: { mate: { type: 'chatSheets', version: 1 } } as Record<string, any>,
     chatId: 'chat-main-api-1',
     characterKey: 'char-main-api-1',
     hostWindow: {
@@ -78,6 +79,7 @@ vi.mock('../../src/data/gateways/ai-gateway', () => ({
 vi.mock('../../src/data/gateways/chat-gateway', () => ({
   getChatArray_ACU: () => mocks.chat,
   readChatFromHostStrict_ACU: async () => structuredClone(mocks.chat),
+  saveChatToHostCoalesced_ACU: async () => undefined,
   saveChatToHostStrict_ACU: async () => undefined,
   HostChatSaveNotStartedError_ACU: class extends Error {},
 }));
@@ -95,8 +97,8 @@ vi.mock('../../src/data/storage/chat-history', async importOriginal => {
   };
 });
 
-vi.mock('../../src/service/table/table-write-transaction', () => ({
-  runChatWriteExclusiveWithTableWrites_ACU: async <T>(work: () => Promise<T>) => work(),
+vi.mock('../../src/presentation/components/pipeline-ui-helpers', () => ({
+  refreshMergedDataAndNotifyWithUI_ACU: vi.fn(),
 }));
 
 vi.mock('../../src/service/zero-layer/table-state', () => ({
@@ -115,7 +117,7 @@ const MINIMAL_BRIDGE_TABLE_DATA = {
   mate: { type: 'chatSheets', version: 1 },
   sheet_main: {
     uid: 'sheet_main',
-    name: '主表',
+    name: '重要角色表',
     orderNo: 0,
     sourceData: { note: '', initNode: '', insertNode: '', updateNode: '', deleteNode: '' },
     updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
@@ -124,26 +126,6 @@ const MINIMAL_BRIDGE_TABLE_DATA = {
   },
 };
 
-vi.mock('../../src/service/zero-layer/bridge-config', () => ({
-  captureBridgeConfig_ACU: () => ({
-    schemaVersion: 1,
-    chatKey: mocks.chatId,
-    isolationKey: '',
-    storageMode: 'native',
-    guideData: structuredClone(MINIMAL_BRIDGE_TABLE_DATA),
-    templateData: structuredClone(MINIMAL_BRIDGE_TABLE_DATA),
-    settings: {
-      dataIsolationEnabled: false,
-      dataIsolationCode: '',
-      autoUpdateEnabled: true,
-      autoUpdateFrequency: 1,
-      skipUpdateFloors: 0,
-      autoUpdateThreshold: 3,
-      updateBatchSize: 3,
-    },
-  }),
-  assertBridgeConfig_ACU: () => undefined,
-}));
 
 vi.mock('../../src/data/gateways/zero-layer-generation-gateway', () => ({
   requireZeroLayerHostGeneration_ACU: () => mocks.sillyTavern,
@@ -170,28 +152,17 @@ vi.mock('../../src/service/ai/api-call', () => ({
 
 vi.mock('../../src/service/runtime/state-manager', () => ({
   settings_ACU: mocks.settings,
-  currentJsonTableData_ACU: { mate: { type: 'chatSheets', version: 1 } },
+  get currentJsonTableData_ACU() { return mocks.table; },
+  _set_currentJsonTableData_ACU: (data: Record<string, any>) => { mocks.table = data; },
   currentChatFileIdentifier_ACU: 'chat-main-api-1',
   getCurrentIsolationKey_ACU: () => '',
 }));
 
 vi.mock('../../src/service/simulation/simulation-runtime', () => ({
   getWorldSimulationRuntime_ACU: () => ({
-    handleLogicalCompletion: async (envelope: ZeroLayerEnvelope_ACU, turnId: string, attemptId: string) => {
-      const store = new ZeroLayerStore_ACU();
-      await store.commit({
-        type: 'record-effect',
-        turnId,
-        attemptId,
-        receipt: {
-          effectId: `${turnId}:${attemptId}:simulation`,
-          kind: 'simulation',
-          status: 'skipped-by-config',
-          fingerprint: `sim-${turnId}`,
-        },
-        userData: {},
-        assistantData: {},
-      }, envelope.revision);
+    handleLogicalCompletion: async (envelope: ZeroLayerEnvelope_ACU, turnId: string) => {
+      const store = new ZeroLayerSimulationStore_ACU();
+      await store.skipAutomatic(store.anchorForTurn(turnId, envelope));
     },
     stop: async () => undefined,
   }),
@@ -220,15 +191,20 @@ import {
   type ZeroLayerRequestLease_ACU,
 } from '../../src/service/zero-layer/host-request-forwarder';
 import { ZERO_LAYER_CARRIER_FIELD_ACU, ZERO_LAYER_SCHEMA_VERSION_ACU, ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU } from '../../src/service/zero-layer/model';
+import { ZERO_LAYER_BRIDGE_PHASES_ACU } from '../../src/service/zero-layer/bridge-model';
 import { physicalHistoryFingerprint_ACU, physicalHistorySnapshot_ACU } from '../../src/service/zero-layer/carrier-context';
-import { emptyZeroLayerContinuation_ACU } from '../../src/service/zero-layer/continuation-store';
-import { emptyZeroLayerSimulation_ACU } from '../../src/service/zero-layer/simulation-store';
+import { emptyZeroLayerContinuation_ACU, ZeroLayerContinuationStore_ACU } from '../../src/service/zero-layer/continuation-store';
+import { emptyZeroLayerSimulation_ACU, ZeroLayerSimulationStore_ACU } from '../../src/service/zero-layer/simulation-store';
 import { ZeroLayerRuntime_ACU } from '../../src/service/zero-layer/runtime';
 import { ZeroLayerSession_ACU } from '../../src/service/zero-layer/session';
 import { ZeroLayerStore_ACU } from '../../src/service/zero-layer/store';
 import { installZeroLayerBootstrap_ACU, loadZeroLayerRuntimeForPage_ACU, setZeroLayerEnabledForPage_ACU } from '../../src/presentation/bootstrap/zero-layer-bootstrap';
 import { getZeroLayerPageOperations_ACU } from '../../src/service/zero-layer/page-operations';
 import { createZeroLayerExitApi_ACU } from '../../src/presentation/bootstrap/api-groups/zero-layer-api';
+import { createTableCrudApi } from '../../src/presentation/bootstrap/api-groups/table-crud-api';
+import * as tableState from '../../src/service/zero-layer/table-state';
+import * as chatScope from '../../src/service/template/chat-scope';
+import * as forwarder from '../../src/service/zero-layer/host-request-forwarder';
 import { notifyChatRuntimeReloaded_ACU } from '../../src/shared/chat-runtime-reload-signal';
 import { showToastr_ACU } from '../../src/presentation/theme/toast';
 import * as carrierContext from '../../src/service/zero-layer/carrier-context';
@@ -293,6 +269,7 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(chatScope, 'getChatSheetGuideDataForIsolationKey_ACU').mockReturnValue(MINIMAL_BRIDGE_TABLE_DATA);
     mocks.hostEventSource.clear();
     mocks.sillyTavern.chatCompletionSettings = { stream_openai: false };
     mocks.sillyTavern.getRequestHeaders.mockReturnValue({
@@ -306,6 +283,7 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
 
   afterEach(() => {
     window.dispatchEvent(new Event('pagehide'));
+    vi.restoreAllMocks();
     releaseForwarder?.();
     releaseForwarder = null;
   });
@@ -701,7 +679,6 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
 
     afterEach(() => {
       vi.useRealTimers();
-      vi.restoreAllMocks();
       delete mocks.hostWindow.SillyTavern;
       delete mocks.hostWindow.AutoCardUpdaterAPI;
     });
@@ -737,6 +714,132 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
       await vi.advanceTimersByTimeAsync(0);
       await waitForActivation();
       expect(initGameSession).toHaveBeenCalledTimes(1);
+    });
+
+    describe('零回合显式启用', () => {
+      const api = createZeroLayerExitApi_ACU();
+      const crud = createTableCrudApi({ tableUpdateCallbacks: [], tableFillStartCallbacks: [], getApi: () => api });
+      const insertRole = async (name: string) => {
+        expect(await crud.insertRow('重要角色表', { 名称: name })).toBeGreaterThan(0);
+      };
+
+      beforeEach(async () => {
+        mocks.sillyTavern.chat = mocks.chat;
+        mocks.table = structuredClone(MINIMAL_BRIDGE_TABLE_DATA);
+        const actual = await vi.importActual<typeof tableState>('../../src/service/zero-layer/table-state');
+        vi.spyOn(tableState, 'captureZeroLayerTableInput_ACU').mockImplementation(actual.captureZeroLayerTableInput_ACU);
+        vi.spyOn(chatScope, 'getCurrentChatTemplateScopeState_ACU').mockReturnValue({
+          mode: 'chat_override', templateStr: JSON.stringify(MINIMAL_BRIDGE_TABLE_DATA),
+        });
+        installZeroLayerBootstrap_ACU();
+        await vi.advanceTimersByTimeAsync(0);
+        await waitForActivation();
+      });
+
+      afterEach(() => {
+        delete mocks.sillyTavern.chat;
+        mocks.table = { mate: { type: 'chatSheets', version: 1 } };
+      });
+
+      it('insertRow 后重新冻结首基线，逐阶段递增 revision，发布后下一回合继承新行', async () => {
+        const initial = store.readSnapshot()!;
+        await insertRole('林霁');
+        const revisions: number[] = [];
+        vi.spyOn(chatGateway, 'saveChatToHostStrict_ACU').mockImplementation(async () => {
+          revisions.push((mocks.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] as ZeroLayerEnvelope_ACU).revision);
+        });
+        const refreshed = await api.setZeroLayerEnabled(true);
+        expect(refreshed.sessionId).toBe(initial.sessionId);
+        expect(refreshed.activeBranchId).toBe(initial.activeBranchId);
+        expect(refreshed.branches[0].bridge!.migrationId).not.toBe(initial.branches[0].bridge!.migrationId);
+        await expect(api.setZeroLayerEnabled(true)).resolves.toEqual(refreshed);
+        const saves = ZERO_LAYER_BRIDGE_PHASES_ACU.length + 1;
+        expect(revisions).toEqual(Array.from({ length: saves }, (_, index) => initial.revision + index + 1));
+        expect(refreshed.revision).toBe(initial.revision + saves);
+        await api.commitZeroLayerPreparedTurn({ input: '序章', body: '林霁抵达。', skipTableBackfill: true });
+        await api.commitZeroLayerPreparedTurn({ input: '下一回合', body: '出发。', skipTableBackfill: true });
+        const published = store.readSnapshot()!;
+        expect(published.turns.map(turn => turn.phase)).toEqual(['published', 'published']);
+        for (const turn of published.turns) {
+          expect(turn.tableInput!.tableData.sheet_main).toMatchObject({ content: [['row_id', '名称'], [expect.any(String), '林霁']] });
+        }
+        await expect(api.setZeroLayerEnabled(true)).resolves.toEqual(published);
+        await insertRole('新角色');
+        await expect(api.setZeroLayerEnabled(true)).rejects.toMatchObject({ code: 'migration-conflict' });
+        expect(store.readSnapshot()).toEqual(published);
+      });
+
+      it('物理表未变时不重新保存', async () => {
+        const before = store.readSnapshot();
+        const save = vi.spyOn(chatGateway, 'saveChatToHostStrict_ACU');
+        await expect(api.setZeroLayerEnabled(true)).resolves.toEqual(before);
+        mocks.chat[0].extra = { display_text: '仅更新显示' };
+        await expect(api.setZeroLayerEnabled(true)).resolves.toEqual(before);
+        expect(save).not.toHaveBeenCalled();
+      });
+
+      it('回放与 Inventory 写入之间来源再变，保存校验拒绝替换首基线', async () => {
+        const before = store.readSnapshot();
+        await insertRole('林霁');
+        const save = vi.spyOn(chatGateway, 'saveChatToHostStrict_ACU');
+        const commit = ZeroLayerStore_ACU.prototype.commit;
+        vi.spyOn(ZeroLayerStore_ACU.prototype, 'commit').mockImplementationOnce(function (this: ZeroLayerStore_ACU, command, revision) {
+          mocks.chat[0].extra = { display_text: '保存前变化' };
+          return commit.call(this, command, revision);
+        });
+        await expect(api.setZeroLayerEnabled(true)).rejects.toMatchObject({ code: 'migration-conflict' });
+        expect(save).not.toHaveBeenCalled();
+        expect(store.readSnapshot()).toEqual(before);
+      });
+
+      it('并发捕获和锁外生成期间不重建，预览完成后可显式刷新', async () => {
+        const runtime = await loadZeroLayerRuntimeForPage_ACU();
+        const before = store.readSnapshot();
+        await insertRole('林霁');
+        mocks.invokeHostGeneration.mockImplementationOnce(async (quietPrompt: string) => {
+          await expect(api.setZeroLayerEnabled(true)).rejects.toMatchObject({ code: 'pending-turn' });
+          const messages = [{ role: 'user', content: quietPrompt }];
+          runtime.session.bindPrompt({ chat: messages });
+          const request = { messages, type: 'quiet', stream: false };
+          runtime.session.bindSettings(request);
+          await mocks.hostWindow.fetch('/api/backends/chat-completions/generate', {
+            method: 'POST', body: JSON.stringify(request),
+          });
+        });
+        vi.spyOn(forwarder, 'forwardZeroLayerHostRequest_ACU').mockImplementationOnce(async () => {
+          expect(runtime.session.hasActiveTurn()).toBe(false);
+          await expect(api.setZeroLayerEnabled(true)).rejects.toMatchObject({ code: 'migration-conflict' });
+          return '预览';
+        });
+        await runtime.submitConcurrent('预览序章', { previewOnly: true, dbAssist: { hybridRecall: false } });
+        expect(store.readSnapshot()).toEqual(before);
+        expect((await api.setZeroLayerEnabled(true)).revision).toBeGreaterThan(before!.revision);
+      });
+
+      it('显式恢复不能替代重新启用，开场正文变更仍由物理历史校验拒绝', async () => {
+        const runtime = await loadZeroLayerRuntimeForPage_ACU();
+        const before = store.readSnapshot();
+        await insertRole('林霁');
+        await expect(runtime.recoverBridge()).rejects.toMatchObject({ code: 'migration-conflict' });
+        expect(store.readSnapshot()).toEqual(before);
+        mocks.chat[0].mes = '已编辑的开场';
+        await expect(api.setZeroLayerEnabled(true)).rejects.toMatchObject({ code: 'source-changed' });
+      });
+
+      it.each(['checkpoint', '续写', '推演'])('不覆盖已有的%s状态', async kind => {
+        if (kind === 'checkpoint') {
+          const current = mocks.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] as ZeroLayerEnvelope_ACU;
+          current.branches[0].checkpoints = { schemaVersion: 1, active: null, pending: null, cleanupPending: false, replayFrames: {} };
+        } else if (kind === '续写') {
+          await new ZeroLayerContinuationStore_ACU(store).updateState(state => { state.conversation.updatedAt++; });
+        } else {
+          await new ZeroLayerSimulationStore_ACU(store).updateState(state => { state.userRequirements.requirements.push('保留规划'); });
+        }
+        const before = store.readSnapshot();
+        await insertRole('林霁');
+        await expect(api.setZeroLayerEnabled(true)).rejects.toMatchObject({ code: 'migration-conflict' });
+        expect(store.readSnapshot()).toEqual(before);
+      });
     });
 
     it('面板关闭随存档保留，重载与聊天事件不会重启；卡片显式启用可清除标记', async () => {
