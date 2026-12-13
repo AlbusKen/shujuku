@@ -627,7 +627,7 @@ export interface LoadTableStateFromFramesV2Options_ACU {
    * 阶段 H：多 boundary 前向捕获（可选）。
    *
    * 传入严格递增的消息索引数组时，本次调用在 frame 循环中按消息顺序推进，
-   * 每当 frameRefs 的消息索引命中该数组就 materialize 并深克隆捕获一次快照，
+   * 每当 frameRefs 的消息索引命中该数组就导出一份独立快照，连续 SQL 仍在同一运行时执行，
    * 返回 Map<boundary, TableReplayResultV2_ACU>。
    *
    * 只对「所有 boundary 共享同一起算 full checkpoint」的场景生效：此时从同一
@@ -636,14 +636,13 @@ export interface LoadTableStateFromFramesV2Options_ACU {
    * registry 推导不丢）。任何 boundary 起算 checkpoint 不同（跨 checkpoint 段）
    * 时，本选项被忽略，调用方应回退逐次冷 replay。
    *
-   * 仅在 updateRuntimeState:false（只读路径）生效；副作用路径不得用多 boundary
-   * 捕获（中间 materialize 会破坏 schedule replay 的连续性）。
+   * 仅在 updateRuntimeState:false 的只读路径生效。
    */
   captureBoundaries?: number[];
   /**
    * 阶段 H：前向捕获结果写入的目标容器（可选）。
    *
-   * 与 captureBoundaries 配合：core 在每个命中 boundary 处 materialize 并深克隆
+   * 与 captureBoundaries 配合，core 在每个命中 boundary 处复制当前
    * 快照后写入此 Map（key=boundary 消息索引）。仅 updateRuntimeState:false 生效。
    * 未传入时 core 使用内部临时 Map（快照随调用结束丢弃，等价于无 capture 消费方，
    * 零额外成本）。外层多 boundary API 必须传入才能读回各 boundary 快照。
@@ -654,9 +653,8 @@ export interface LoadTableStateFromFramesV2Options_ACU {
    *
    * 每条 table entry 的 operations / patches 应用完毕、replay state 完整（未处于
    * 单条 SQLite batch 或事务半执行状态）时调用一次。回调通过 context.readSheet
-   * 按 sheetKey 读取当前状态的单表深克隆：读取前 core 会 materialize SQL runtime，
-   * 随后 SQL op 重新 hydrate（与 captureBoundaries 同一代价模型），因此调用方应只对
-   * 真正需要观察的 entry 读取。
+   * 按 sheetKey 读取单表深克隆。同一回调只在首次读取时导出当前 SQL 状态，
+   * 导出后仍在原运行时执行后续 SQL。
    *
    * 仅在 updateRuntimeState:false（只读路径）允许；副作用路径传入直接抛错。
    * 传入回调的调用与 replayEvidence 复用、in-flight 去重严格互斥：命中复用会跳过
@@ -2992,6 +2990,12 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   const capturedBoundaries = options.captureSink
     ?? new Map<number, TableReplayResultV2_ACU>();
 
+  // 读取中间结果不能切断连续 SQL。重新导入可能把文本 '010' 变成 '10'，
+  // 改变后续 WHERE 的命中行。调用方只向外返回所需数据的副本。
+  const readCurrentState = () => runtime.loaded
+    ? getExportedSqlReplayRuntimeState_ACU(runtime, state)
+    : state;
+
   try {
     // 阶段 B2：单次回放调用内复用的 alias registry 上下文。仅在此调用内
     // 存活（不写模块全局/跨请求复用），默认安全启用（options.enableAliasContext
@@ -3117,6 +3121,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       };
       const notifyEntryApplied_ACU = async (appliedEntry: TableMutationLogEntryV2_ACU): Promise<void> => {
         if (typeof options.onEntryApplied !== 'function') return;
+        let entryState: TableDataObject_ACU | undefined;
         await options.onEntryApplied({
           messageIndex: ref.messageIndex,
           aiFloor: ref.aiFloor,
@@ -3124,9 +3129,9 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
           readSheet: async (sheetKey: string) => {
             const key = String(sheetKey || '').trim();
             if (!key.startsWith('sheet_')) return null;
-            await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
+            entryState ??= readCurrentState();
             const resolved = redirectReplaySheetKey_ACU(identity, key);
-            const sheet = (state as Record<string, unknown>)[resolved] ?? (state as Record<string, unknown>)[key];
+            const sheet = entryState[resolved] ?? entryState[key];
             if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) return null;
             return deepClone_ACU(sheet as Sheet_ACU);
           },
@@ -3262,12 +3267,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
         }
       }
       await applyDueIntroductions(Number.POSITIVE_INFINITY);
-      // 阶段 H：多 boundary 前向捕获。命中 captureBoundaries 的消息索引在
-      // 该 frame 处理完毕（state 完整、SQLite 已 materialize）后捕获一次快照。
-      // 仅只读路径（updateRuntimeState:false）允许：中间 materialize 不会破坏
-      // schedule replay（只读路径本就不写 schedule），且捕获的是该 boundary 的
-      // canonical 完整状态。同起算 checkpoint 语义下，此快照与「单独 replay 到
-      // 该 boundary」完全一致。
+      // 阶段 H：在本帧结束时捕获与单独读到该楼一致的快照。
       if (captureBoundarySet.size > 0 && captureBoundarySet.has(ref.messageIndex)) {
         if (options.updateRuntimeState !== false) {
           throw new Error('[V2 Replay] captureBoundaries 仅在 updateRuntimeState:false 的只读路径下允许。');
@@ -3277,18 +3277,24 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
         // baseKind 与 repair 状态：外层 API 须据此校验（任一 boundary 依赖 repair
         // 即整体失败，不得返回不完整快照）。metrics 为该 boundary 捕获时的累计值
         // 浅拷贝（不共享同一引用，外层可安全持有各快照）。
-        await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
-        mergeSameNameSheetIdentitiesForReplay_ACU(state, identity, `boundary@${ref.messageIndex}`, aliasContext, metrics);
+        // 最后一帧可直接完成最终导出，避免同一结果重复导出。
+        if (ref === frameRefs[frameRefs.length - 1]) await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
+        const snapshotData = deepClone_ACU(readCurrentState());
+        // 中间楼层的同名表归并只属于该快照，不应重定向后续操作的 sheetKey。
+        const snapshotMerges = mergeLegacySheetIdentities_ACU(snapshotData, identity.preferredKeys, {
+          distinctCurrentNames: identity.distinctCurrentNames,
+        });
+        const remaps = [...identity.merges, ...snapshotMerges.remaps];
         const snapshotBaseKind = baseKind;
         const snapshotRepairs = compatibilityRepairs.length > 0 ? [...compatibilityRepairs] : undefined;
         capturedBoundaries.set(ref.messageIndex, {
-          data: deepClone_ACU(state),
+          data: snapshotData,
           baseKind: snapshotBaseKind,
           metrics: { ...metrics },
           capturedBoundary: ref.messageIndex,
           ...(snapshotRepairs ? { compatibilityRepairs: snapshotRepairs } : {}),
           ...(snapshotRepairs ? { requiresCheckpointConvergence: true } : {}),
-          ...(identity.merges.length > 0 ? { identityMerges: identity.merges.map(remap => ({ ...remap })) } : {}),
+          ...(remaps.length > 0 ? { identityMerges: deepClone_ACU(remaps) } : {}),
         });
         captureBoundarySet.delete(ref.messageIndex);
       }
