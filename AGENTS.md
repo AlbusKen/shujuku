@@ -13,7 +13,7 @@
 ## 本地打包与发布
 - 本地打包入口是 `package.json` 的 `build` 脚本；在当前工作区直接执行，不为范围明确的发布另建隔离工作区或委派子代理。PowerShell 命令：`$env:ACU_BUILD_VERSION='<目标版本>'; & npm.cmd run build`。不使用 package.json 的 1.0.0 作为安装版本。
 - 构建前确定目标版本，不在本文件写死版本号：以 `git show origin/main:index.js | Select-String -Pattern '@version'` 读到的版本头为基线，再用 `git describe --tags --abbrev=0 --match 'naiv*' origin/main` 核对最新发布标签。二者一致时，新版本发布在基线上递增补丁位（助手另行指定版本号时以指定为准），同版本重发沿用基线。二者冲突时停止并请助手裁决。不要按版本号大小排序 `naiv*` 标签取最大值：`naiv1.5.8` 是早于 1.3 的历史错号标签。
-- 构建会同步根目录 `index.js` 与 `酒馆助手脚本-龙血玄黄·数据库.json`；提交前核对脚本语法、版本头及 JSON 的 `content` 与 `index.js` 完全一致。
+- 构建会同步根目录 `index.js`、`酒馆助手脚本-龙血玄黄·数据库.json` 与 `manifest.json` 的版本；提交前核对脚本语法、版本头及 JSON 的 `content` 与 `index.js` 完全一致。
 - 发布暂存直接执行 `git add -A`；`dist/` 是构建中间目录，已被 `.gitignore` 忽略且不再受 Git 跟踪（`dist/index.bundle.js` 已移出跟踪），add all 不会暂存它。不要重新 `git add -f` dist 产物；发布产物仅为根目录 `index.js` 与安装 JSON。
 - `AGENTS.md` 是项目规则文档；因根目录 Markdown 被忽略，明确需要提交规则时仅对该文件使用 `git add -f -- AGENTS.md`，不强制添加其他忽略文件。
 - 助手明确授权发布后，直接完成本地打包、产物核验、`git add -A` 全量暂存（排除 `dist`）、提交和推送，不重复询问已明确的流程。提交推送到 `main`；发布标签名为 `naiv<目标版本>`，同版本重发按授权覆盖该标签。覆盖标签使用远端旧标签对象的 `--force-with-lease`，主分支不强推。

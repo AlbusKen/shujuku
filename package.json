@@ -5,9 +5,9 @@
   "type": "module",
   "description": "龙血玄黄·数据库 1.3.5 (AutoCardUpdater) - SillyTavern 数据库自动更新脚本",
   "scripts": {
-    "build": "rollup -c && node scripts/fix-generated-whitespace.mjs && node scripts/sync-userscript-json.mjs",
-    "build:nocheck": "rollup -c && node scripts/fix-generated-whitespace.mjs && node scripts/sync-userscript-json.mjs",
-    "build:concat": "node scripts/run-rollup.mjs concat && node scripts/fix-generated-whitespace.mjs && node scripts/sync-userscript-json.mjs",
+    "build": "rollup -c && node scripts/fix-generated-whitespace.mjs && node scripts/sync-userscript-json.mjs && node scripts/sync-manifest-version.mjs",
+    "build:nocheck": "rollup -c && node scripts/fix-generated-whitespace.mjs && node scripts/sync-userscript-json.mjs && node scripts/sync-manifest-version.mjs",
+    "build:concat": "node scripts/run-rollup.mjs concat && node scripts/fix-generated-whitespace.mjs && node scripts/sync-userscript-json.mjs && node scripts/sync-manifest-version.mjs",
     "build:extension": "node scripts/run-rollup.mjs extension",
     "build:all": "node scripts/run-rollup.mjs all && node scripts/fix-generated-whitespace.mjs && node scripts/sync-userscript-json.mjs dist/index.bundle.js",
     "sync:json": "node scripts/sync-userscript-json.mjs",
