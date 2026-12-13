@@ -45,6 +45,7 @@ import {
   reconcileCurrentChatFillModeOnOpen_ACU,
   retryClassicEnableForCurrentChat_ACU,
   retryHybridAlgoEnableForCurrentChat_ACU,
+  runExclusiveWithFillModeReconcile_ACU,
 } from '../../../src/service/fill-mode/fill-mode-reconcile';
 import { setSettingsDeferredLoadPending_ACU } from '../../../src/shared/settings-load-readiness';
 import { resetFillModeSeed_ACU, seedFillModeForTest_ACU } from '../../helpers/fill-mode-seed';
@@ -201,6 +202,27 @@ describe('reconcileCurrentChatFillModeOnOpen_ACU', () => {
     ]);
     expect(a).toBe(b);
     expect(h.enable).toHaveBeenCalledTimes(1);
+  });
+
+  it('等待首楼桥接时宿主重载同一聊天：旧补记失效，新首楼的补记不能复用旧任务', async () => {
+    const chat = seedFillModeForTest_ACU({ preferred: 'llm' });
+    const first = chat[0];
+    const gate = Promise.withResolvers<void>();
+    const bridge = runExclusiveWithFillModeReconcile_ACU(h.chatKey, () => gate.promise);
+    const stale = reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+    chat[0] = { ...first };
+    const fresh = reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+    gate.resolve();
+    await bridge;
+    expect(await stale).toEqual({
+      record: null,
+      readiness: { status: 'pending', reason: 'chat_changed' },
+      hybridAlgoReadiness: { status: 'pending', reason: 'chat_changed' },
+    });
+    expect(first).not.toHaveProperty('TavernDB_ACU_ScopedConfig');
+    expect((await fresh).record).toEqual({ recorded: true, mode: 'llm' });
+    expect(h.strictSave).toHaveBeenCalledTimes(1);
+    expect(chat[0].TavernDB_ACU_ScopedConfig.fillModeByIsolationKey[''].mode).toBe('llm');
   });
 
   it('新对话仅含 init checkpoint（模板预置行）：不误判为旧会话，仍按偏好补记', async () => {

@@ -206,6 +206,9 @@ import * as tableState from '../../src/service/zero-layer/table-state';
 import * as chatScope from '../../src/service/template/chat-scope';
 import * as forwarder from '../../src/service/zero-layer/host-request-forwarder';
 import { notifyChatRuntimeReloaded_ACU } from '../../src/shared/chat-runtime-reload-signal';
+import { resetCurrentChatTableStateFromTemplate_ACU } from '../../src/service/table/template-state-reset';
+import { reconcileCurrentChatFillModeOnOpen_ACU } from '../../src/service/fill-mode/fill-mode-reconcile';
+import * as preferences from '../../src/service/fill-mode/fill-mode-preferences';
 import { showToastr_ACU } from '../../src/presentation/theme/toast';
 import * as carrierContext from '../../src/service/zero-layer/carrier-context';
 
@@ -714,6 +717,67 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
       await vi.advanceTimersByTimeAsync(0);
       await waitForActivation();
       expect(initGameSession).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['序列化前', '序列化后'])('首载模板后，Inventory %s补记填表模式，首楼仍完成桥接并启用', async timing => {
+      const gateway = await vi.importActual<typeof chatGateway>('../../src/data/gateways/chat-gateway');
+      vi.spyOn(chatGateway, 'saveChatToHostStrict_ACU').mockImplementation(gateway.saveChatToHostStrict_ACU);
+      vi.spyOn(chatGateway, 'readChatFromHostStrict_ACU').mockImplementation(gateway.readChatFromHostStrict_ACU);
+      vi.mocked(chatScope.getChatSheetGuideDataForIsolationKey_ACU).mockRestore();
+      vi.spyOn(preferences, 'readFillModePreferences_ACU').mockReturnValue({
+        ...preferences.normalizeFillModePreferences_ACU({ selectedMode: 'llm' }), source: 'stored',
+      });
+      const recovery = vi.spyOn(ZeroLayerRuntime_ACU.prototype, 'recoverBridge');
+      initGameSession.mockImplementationOnce(async () => {
+        const result = await resetCurrentChatTableStateFromTemplate_ACU(MINIMAL_BRIDGE_TABLE_DATA, { reason: 'game_init' });
+        return { success: result.saved, message: result.error };
+      });
+      const host = mocks.sillyTavern;
+      const table = mocks.table;
+      const chatId = mocks.chatId;
+      mocks.chatId = `chat-first-open-${timing}`;
+      let persisted = structuredClone(mocks.chat);
+      let reconcile: ReturnType<typeof reconcileCurrentChatFillModeOnOpen_ACU> | undefined;
+      let saving = false;
+      const nextSave = Promise.withResolvers<void>();
+      mocks.sillyTavern = {
+        ...host, chat: mocks.chat, chatId: mocks.chatId, chatMetadata: {},
+        characterId: 0, characters: [{ ...card, avatar: 'card.png' }],
+        saveChat: async () => {
+          // 宿主 saveChatConditional 等待空档后才序列化 chat；下一次保存可晚于本次回读。
+          if (saving) await nextSave.promise;
+          const current = mocks.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] as ZeroLayerEnvelope_ACU | undefined;
+          if (!reconcile && current?.branches[0].bridge?.phase === 'inventory') {
+            if (timing === '序列化后') persisted = structuredClone(mocks.chat);
+            saving = true;
+            reconcile = reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+            saving = false;
+            if (timing === '序列化后') return;
+          }
+          persisted = structuredClone(mocks.chat);
+        },
+      };
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json([{}, ...persisted]));
+      try {
+        installZeroLayerBootstrap_ACU();
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.waitFor(() => expect(showToastr_ACU).toHaveBeenCalled());
+        nextSave.resolve();
+        expect((await reconcile)?.record).toEqual({ recorded: true, mode: 'llm' });
+        expect(initGameSession).toHaveBeenCalledTimes(1);
+        expect(persisted[0].TavernDB_ACU_IsolatedData).toMatchObject({ '': { storageFrame: { checkpoint: { reason: 'init' } } } });
+        expect(persisted[0].TavernDB_ACU_ScopedConfig).toMatchObject({ fillModeByIsolationKey: { '': { mode: 'llm' } } });
+        expect(persisted[0][ZERO_LAYER_CARRIER_FIELD_ACU]).toMatchObject({
+          enabled: true, revision: 7, turns: [], branches: [{ bridge: { phase: 'reconciled' } }],
+        });
+        expect(recovery).not.toHaveBeenCalled();
+        await waitForActivation();
+      } finally {
+        nextSave.resolve();
+        mocks.sillyTavern = host;
+        mocks.chatId = chatId;
+        mocks.table = table;
+      }
     });
 
     describe('零回合显式启用', () => {

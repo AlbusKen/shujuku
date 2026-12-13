@@ -24,6 +24,7 @@ import { registerZeroLayerPageOperations_ACU } from '../../service/zero-layer/pa
 import { assertZeroLayerFeatureEnabled_ACU, isZeroLayerFeatureEnabled_ACU } from '../../service/zero-layer/feature-policy';
 import { installZeroLayerRetirement_ACU } from './zero-layer-retirement';
 import { subscribeChatRuntimeReloaded_ACU } from '../../shared/chat-runtime-reload-signal';
+import { runExclusiveWithFillModeReconcile_ACU } from '../../service/fill-mode/fill-mode-reconcile';
 
 let runtime_ACU: ZeroLayerRuntime_ACU | null = null;
 let releaseOrdinaryGate_ACU: (() => void) | null = null;
@@ -230,21 +231,22 @@ async function autoActivateZeroLayerIfCardRequires_ACU(): Promise<void> {
         if (!isIncompleteInitialZeroLayerAutoActivation_ACU(afterInit)) return;
       }
     }
-    const activate = () => setZeroLayerEnabledForPage_ACU(true, undefined, isIncompleteInitialZeroLayerAutoActivation_ACU);
-    let activated: ZeroLayerEnvelope_ACU;
-    try {
-      activated = await activate();
-    } catch (enableErr) {
-      const enableCode = enableErr instanceof ZeroLayerError_ACU ? enableErr.code : '';
-      if (epoch === lifecycleEpoch_ACU && enableCode === 'persist-unknown') {
-        const recovered = await recoverZeroLayerBridgeForPage_ACU();
-        if (epoch !== lifecycleEpoch_ACU || !isIncompleteInitialZeroLayerAutoActivation_ACU(recovered)) return;
-        activated = await activate();
-      } else {
+    const activated = await runExclusiveWithFillModeReconcile_ACU(context.scope.chatId, async () => {
+      if (epoch !== lifecycleEpoch_ACU) return;
+      assertZeroLayerCarrier_ACU(context);
+      const activate = () => setZeroLayerEnabledForPage_ACU(true, undefined, isIncompleteInitialZeroLayerAutoActivation_ACU);
+      try {
+        return await activate();
+      } catch (enableErr) {
+        if (epoch === lifecycleEpoch_ACU && enableErr instanceof ZeroLayerError_ACU && enableErr.code === 'persist-unknown') {
+          const recovered = await recoverZeroLayerBridgeForPage_ACU();
+          if (epoch !== lifecycleEpoch_ACU || !isIncompleteInitialZeroLayerAutoActivation_ACU(recovered)) return;
+          return activate();
+        }
         throw enableErr;
       }
-    }
-    if (epoch !== lifecycleEpoch_ACU || !activated.enabled) return;
+    });
+    if (epoch !== lifecycleEpoch_ACU || !activated?.enabled) return;
     autoActivateRetryCount_ACU = 0;
     showToastr_ACU('info', `已为「${card?.name || '当前角色卡'}」自动切换至零层单楼模式`, '零层');
   } catch (error) {
