@@ -189,6 +189,7 @@ import { ZeroLayerRuntime_ACU } from '../../src/service/zero-layer/runtime';
 import { ZeroLayerSession_ACU } from '../../src/service/zero-layer/session';
 import { ZeroLayerStore_ACU } from '../../src/service/zero-layer/store';
 import { applyZeroLayerCommand_ACU } from '../../src/service/zero-layer/store-command';
+import { projectZeroLayerHistory_ACU } from '../../src/service/zero-layer/history-projection';
 import { buildZeroLayerTimeline_ACU, projectZeroLayerPromptHistory_ACU } from '../../src/service/zero-layer/timeline';
 import { validateZeroLayerEnvelope_ACU } from '../../src/service/zero-layer/validation';
 import { getTableDataFingerprint_ACU } from '../../src/service/table/table-data-upgrade-audit';
@@ -532,6 +533,27 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
     session.invalidate();
   });
 
+  it.each(['serial', 'concurrent'])('appends input segments in order to only the current user message (%s)', async mode => {
+    const session = new ZeroLayerSession_ACU(new ZeroLayerStore_ACU());
+    const options = {
+      dbAssist: { plot: false, hybridRecall: false },
+      turnPrompts: [
+        { id: 'format', position: 'input', content: '[格式要求]' },
+        { id: 'example', position: 'input', content: '[示例]', role: 'assistant', depth: 1 },
+      ],
+    } as const;
+    const invocation = mode === 'serial'
+      ? await session.prepare('向北走', ['table'], undefined, options)
+      : await session.beginConcurrentCapture('向北走', options);
+
+    expect(await assembleHostMessages(session, invocation.quietPrompt)).toEqual([
+      { role: 'system', content: '[主提示词]' },
+      { role: 'assistant', content: '序幕：风雪中的旧哨站' },
+      { role: 'user', content: '向北走\n\n[格式要求]\n\n[示例]' },
+    ]);
+    session.invalidate();
+  });
+
   it('isolates system and depth turnPrompts between concurrent capture and serial submit running concurrently', async () => {
     const runtime = new ZeroLayerRuntime_ACU();
     runtime.install();
@@ -738,6 +760,7 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
     const turnPrompts: ZeroLayerTurnPrompt_ACU[] = [
       { id: 'sys-event', content: '[事件背景设定]', position: 'system', role: 'system' },
       { id: 'depth-remind', content: '[决策点提醒]', position: 'depth', depth: 0, role: 'system' },
+      { id: 'input-format', content: '[本轮格式]', position: 'input' },
       { id: 'depth-recall', content: '[记忆片段]', position: 'depth', depth: 1, role: 'user' },
     ];
     const dbAssist = { plot: false, hybridRecall: false };
@@ -785,13 +808,13 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
       expect(mocks.preparePlot).not.toHaveBeenCalled();
       expect(mocks.buildHybridRecall).not.toHaveBeenCalled();
 
-      // Restored system + depth turnPrompts entered the resumed request
+      // Restored input stays inside this turn's user message, before the independent depth 0 prompt.
       expect(resumedMessages).toEqual([
         { role: 'system', content: '[主提示词]' },
         { role: 'system', content: '[事件背景设定]' },
         { role: 'assistant', content: '序幕：风雪中的旧哨站' },
         { role: 'user', content: '[记忆片段]' },
-        { role: 'user', content: '推开铁门探查' },
+        { role: 'user', content: '推开铁门探查\n\n[本轮格式]' },
         { role: 'system', content: '[决策点提醒]' },
       ]);
       // System extension prompt was cleared after request completed
@@ -800,6 +823,9 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
       // turn.input stores ONLY player input; logical history projection excludes turnPrompts
       const publishedTurn = published.turns.find(t => t.turnId === prepared.logicalRef.turnId)!;
       expect(publishedTurn.input).toBe('推开铁门探查');
+      expect(publishedTurn.turnPrompts).toEqual(turnPrompts);
+      expect(mocks.chat.map(message => message.mes)).toEqual(['序幕：风雪中的旧哨站']);
+      expect(JSON.stringify(projectZeroLayerHistory_ACU(published))).not.toContain('[本轮格式]');
       const timeline = buildZeroLayerTimeline_ACU(published, mocks.chat);
       const projected = projectZeroLayerPromptHistory_ACU(timeline, '下一轮输入');
       const projectedTexts = projected.map(item => String(item.mes));
@@ -809,7 +835,7 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
         '铁门后是一间堆满旧箱子的储藏室。',
         '下一轮输入',
       ]);
-      for (const forbidden of ['[事件背景设定]', '[决策点提醒]', '[记忆片段]']) {
+      for (const forbidden of ['[事件背景设定]', '[决策点提醒]', '[本轮格式]', '[记忆片段]']) {
         expect(projectedTexts.some(text => text.includes(forbidden))).toBe(false);
       }
 
@@ -851,6 +877,8 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
       { label: 'empty id', patch: { turnPrompts: [{ id: '   ', content: 'x', position: 'system' }] }, messagePattern: /id/ },
       { label: 'non-string id', patch: { turnPrompts: [{ id: 123, content: 'x', position: 'system' }] }, messagePattern: /id/ },
       { label: 'non-string content', patch: { turnPrompts: [{ id: 'p1', content: 42, position: 'system' }] }, messagePattern: /content/ },
+      { label: 'empty input content', patch: { turnPrompts: [{ id: 'p1', content: '', position: 'input' }] }, messagePattern: /content/ },
+      { label: 'blank input content', patch: { turnPrompts: [{ id: 'p1', content: '  ', position: 'input' }] }, messagePattern: /content/ },
       { label: 'invalid position', patch: { turnPrompts: [{ id: 'p1', content: 'x', position: 'after' }] }, messagePattern: /position/ },
       { label: 'depth missing when position=depth', patch: { turnPrompts: [{ id: 'p1', content: 'x', position: 'depth' }] }, messagePattern: /depth/ },
       { label: 'negative depth', patch: { turnPrompts: [{ id: 'p1', content: 'x', position: 'depth', depth: -1 }] }, messagePattern: /depth/ },

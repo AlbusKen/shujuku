@@ -49,6 +49,7 @@ interface ActiveTurn_ACU {
   promptContext: ChatCompletionPromptContext_ACU;
   systemPrompts: ZeroLayerTurnPrompt_ACU[];
   depthPrompts: ZeroLayerTurnPrompt_ACU[];
+  inputSuffix: string;
   messages: unknown[] | null;
   turnUserMessage: object | null;
   request: object | null;
@@ -70,6 +71,7 @@ interface ConcurrentCapture_ACU {
   marker: string;
   promptContext: ChatCompletionPromptContext_ACU;
   depthPrompts: ZeroLayerTurnPrompt_ACU[];
+  inputSuffix: string;
   messages: unknown[] | null;
   turnUserMessage: object | null;
   request: object | null;
@@ -86,6 +88,14 @@ export interface ZeroLayerConcurrentCaptureInvocation_ACU {
   readonly branchId: string;
   readonly presetName: string;
   readonly systemPrompts?: ReadonlyArray<ZeroLayerTurnPrompt_ACU>;
+}
+
+function buildZeroLayerInputSuffix_ACU(prompts: ReadonlyArray<ZeroLayerTurnPrompt_ACU> = []): string {
+  let suffix = '';
+  for (const prompt of prompts) {
+    if (prompt.position === 'input') suffix += `\n\n${prompt.content}`;
+  }
+  return suffix;
 }
 
 /** 按逻辑历史深度插入 position='depth' 段落：depth 0 在最后一条之后，depth n 在倒数第 n 条之前，超长插在开头；同深度保持数组顺序。 */
@@ -312,6 +322,7 @@ export class ZeroLayerSession_ACU {
         assertCurrent: () => this.assertCurrent(active) },
       systemPrompts,
       depthPrompts,
+      inputSuffix: buildZeroLayerInputSuffix_ACU(turnPrompts),
       messages: null, turnUserMessage: null, request: null, claimed: false, dispatchStarted: false, responseSaved: false,
       settlementFailed: false, previewSequence: 0, previewOpen: false,
     };
@@ -405,6 +416,7 @@ export class ZeroLayerSession_ACU {
           assertCurrent: () => this.assertCaptureCurrent(capture),
         },
         depthPrompts,
+        inputSuffix: buildZeroLayerInputSuffix_ACU(options?.turnPrompts),
         messages: null,
         turnUserMessage: null,
         request: null,
@@ -568,7 +580,7 @@ export class ZeroLayerSession_ACU {
       for (const turn of getPublishedZeroLayerPath_ACU(capture.envelope)) {
         logicalMessages.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
       }
-      const turnUserMessage = { role: 'user', content: capture.input };
+      const turnUserMessage = { role: 'user', content: capture.input + capture.inputSuffix };
       logicalMessages.push(turnUserMessage);
       replacement.push(...applyZeroLayerDepthPrompts_ACU(logicalMessages, capture.depthPrompts));
       if (suffix.trim()) replacement.push({ ...message, content: suffix });
@@ -607,7 +619,7 @@ export class ZeroLayerSession_ACU {
     const turn = active.envelope.turns.find(item => item.turnId === active.turnId)!;
     if (!turn.plotCandidate) throw new ZeroLayerError_ACU('effects-pending', '正文装配缺少已确认的剧情候选。');
     if (turn.plotCandidate.finalMessage) logicalMessages.push({ role: 'system', content: turn.plotCandidate.finalMessage });
-    const turnUserMessage = { role: 'user', content: turn.input };
+    const turnUserMessage = { role: 'user', content: turn.input + active.inputSuffix };
     logicalMessages.push(turnUserMessage);
     replacement.push(...applyZeroLayerDepthPrompts_ACU(logicalMessages, active.depthPrompts));
     if (suffix.trim()) replacement.push({ ...message, content: suffix });

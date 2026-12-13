@@ -67,7 +67,8 @@ export interface ZeroLayerTableCandidate_ACU extends ZeroLayerTableResult_ACU {
 export interface ZeroLayerTurnPrompt_ACU {
   id: string;
   content: string;
-  position: 'system' | 'depth';
+  /** input 仅在请求中追加到本轮 user 消息，不改变回合输入。 */
+  position: 'system' | 'depth' | 'input';
   depth?: number;
   role?: 'system' | 'user' | 'assistant';
 }
