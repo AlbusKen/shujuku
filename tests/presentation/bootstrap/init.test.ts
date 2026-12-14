@@ -2531,7 +2531,7 @@ describe('零层真实宿主发送接管', () => {
     });
     const runtime = { install: vi.fn(), invalidate: vi.fn(), dispose: vi.fn(), cancel: vi.fn(),
       session: { hasActiveTurn: () => false, bindPrompt: vi.fn(), bindSettings: vi.fn() },
-      submit: vi.fn(async () => {
+      submitQueued: vi.fn(async () => {
         envelope.revision += 1;
         snapshot = { ...snapshot, revision: envelope.revision, headTurnId: `turn-${envelope.revision}`,
           currentBody: `本轮正文-${envelope.revision}`, snapshotToken: `snapshot-native-${envelope.revision}` };
@@ -2576,12 +2576,12 @@ describe('零层真实宿主发送接管', () => {
       await expect(hostSend()).rejects.toMatchObject({ name: 'AbortError' });
       expect(physicalWrite).not.toHaveBeenCalled();
       expect(input.value).toBe('零层行动');
-      await vi.waitFor(() => expect(runtime.submit).toHaveBeenCalledWith('零层行动', ['table']));
+      await vi.waitFor(() => expect(runtime.submitQueued).toHaveBeenCalledWith('零层行动', ['table']));
       await vi.waitFor(() => expect(slot.textContent).toBe('本轮正文-2'));
       input.value = '第二轮行动';
       m.input = input.value;
       await expect(hostSend()).rejects.toMatchObject({ name: 'AbortError' });
-      await vi.waitFor(() => expect(runtime.submit).toHaveBeenCalledWith('第二轮行动', ['table']));
+      await vi.waitFor(() => expect(runtime.submitQueued).toHaveBeenCalledWith('第二轮行动', ['table']));
       await vi.waitFor(() => expect(slot.textContent).toBe('本轮正文-3'));
       expect(root.querySelector('.acu-zero-layer-body')).toBe(slot);
       expect(root.querySelectorAll('.acu-zero-layer-body')).toHaveLength(1);
