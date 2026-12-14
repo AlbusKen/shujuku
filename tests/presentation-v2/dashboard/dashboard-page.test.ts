@@ -1386,7 +1386,8 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
         .find((el) => el.textContent?.includes('表格更新'));
 
     // 初始：共 3 条 AI 回复、上次更新第 1 层、频率 2 -> 积压待更新
-    expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(1);
+    // useDashboardPage + App.vue 挂载的 DeskPetLayer(useDeskPetQuickActions) 各订阅一次
+    expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(2);
     const beforeCard = readTableHealthCard();
     expect(beforeCard).toBeDefined();
     expect(beforeCard!.textContent).toContain('待更新');
