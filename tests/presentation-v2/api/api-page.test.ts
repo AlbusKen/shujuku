@@ -265,7 +265,7 @@ describe('ApiPage', () => {
     reopened.mount.__resetAcuV2MountForTests();
   });
 
-  it('思维强度下拉框暴露 6 档选项，旧预设无字段默认 low 且不触发虚假 dirty，修改保存并重开保持', async () => {
+  it('思维强度下拉框暴露 7 档选项，旧预设无字段默认 default 且不触发虚假 dirty，修改保存并重开保持', async () => {
     const settings = createSettings();
     settings.apiPresetBindingsByChat['chat-page'].presetName = 'alpha';
     const { mount } = await mountApiPage(settings);
@@ -275,7 +275,7 @@ describe('ApiPage', () => {
       .find(item => (item.textContent || '').includes('思维强度')) as HTMLElement;
     expect(row).toBeDefined();
     const trigger = row.querySelector('.acu-select__trigger') as HTMLButtonElement;
-    expect(trigger.textContent?.trim()).toBe('低（low，默认）');
+    expect(trigger.textContent?.trim()).toBe('自动（default，默认）');
 
     const saveButton = Array.from(page.querySelectorAll('button'))
       .find(btn => btn.textContent?.includes('保存当前预设')) as HTMLButtonElement;
@@ -285,9 +285,10 @@ describe('ApiPage', () => {
     await Promise.resolve();
     const options = Array.from(document.querySelectorAll('.acu-select__item')) as HTMLElement[];
     expect(options.map(option => option.textContent?.trim())).toEqual([
+      '自动（default，默认）',
       '关闭（none）',
       '极低（minimal）',
-      '低（low，默认）',
+      '低（low）',
       '中（medium）',
       '高（high）',
       '极高（xhigh）',
@@ -310,7 +311,7 @@ describe('ApiPage', () => {
     reopened.mount.__resetAcuV2MountForTests();
   });
 
-  it('新建自定义预设时思维强度默认为 low 并持久化', async () => {
+  it('新建自定义预设时思维强度默认为 default 并持久化', async () => {
     const { mount, settings } = await mountApiPage();
     const page = document.querySelector('.acu-v2-api-page') as HTMLElement;
 
@@ -326,7 +327,7 @@ describe('ApiPage', () => {
 
     const effortRow = Array.from(page.querySelectorAll('.acu-form-row'))
       .find(item => (item.textContent || '').includes('思维强度')) as HTMLElement;
-    expect((effortRow.querySelector('.acu-select__trigger') as HTMLButtonElement).textContent?.trim()).toBe('低（low，默认）');
+    expect((effortRow.querySelector('.acu-select__trigger') as HTMLButtonElement).textContent?.trim()).toBe('自动（default，默认）');
 
     const fillInput = (label: string, value: string) => {
       const row = Array.from(page.querySelectorAll('.acu-form-row')).find(
@@ -347,7 +348,7 @@ describe('ApiPage', () => {
     await Promise.resolve();
 
     const created = settings.apiPresets.find(preset => preset.name === 'new-custom');
-    expect((created?.apiConfig as any)?.reasoningEffort).toBe('low');
+    expect((created?.apiConfig as any)?.reasoningEffort).toBe('default');
     mount.__resetAcuV2MountForTests();
   });
 

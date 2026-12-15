@@ -185,6 +185,71 @@
               @change="formFillMode.setHybridAlgoMmrPenalty($event)"
             />
           </AcuFormRow>
+          <AcuFormRow
+            label="标签补齐自动重试次数"
+            hint="召回标签分批补齐单批失败时的自动重试次数（默认 2 次，范围 0~10）；网络或 API 较不稳定时可适当调高。"
+          >
+            <AcuInput
+              type="number"
+              :min="0"
+              :max="10"
+              :step="1"
+              :model-value="formFillMode.profiles.hybridAlgo.backfillMaxRetries ?? 2"
+              data-acu-hybrid-algo-field="backfillMaxRetries"
+              @change="formFillMode.setHybridAlgoBackfillMaxRetries($event)"
+            />
+          </AcuFormRow>
+          <AcuFormRow
+            label="召回标签完整性维护"
+            hint="无需切换填表模式，直接检查并补齐缺失或格式无效的召回标签；已成功批次会分批保存，中途失败后可继续补齐剩余行，绝不修改已有有效标签与纪要正文。"
+          >
+            <div class="acu-v2-fill-mode-page__tag-maintenance" data-acu-hybrid-algo-tag-maintenance="1">
+              <div class="acu-v2-fill-mode-page__tag-stats" data-acu-hybrid-algo-tag-stats="1">
+                <template v-if="!formFillMode.hybridAlgoTagHealth.available">
+                  <span>当前会话尚未加载纪要表</span>
+                </template>
+                <template v-else-if="!formFillMode.hybridAlgoTagHealth.hasRecallTagColumn">
+                  <span>纪要总数 {{ formFillMode.hybridAlgoTagHealth.totalRows }} 条｜尚未添加「召回标签」列</span>
+                </template>
+                <template v-else>
+                  <span>纪要总数 {{ formFillMode.hybridAlgoTagHealth.totalRows }} 条</span>
+                  <span>有效标签 {{ formFillMode.hybridAlgoTagHealth.validCount }} 条</span>
+                  <span
+                    :class="{ 'acu-v2-fill-mode-page__tag-missing': formFillMode.hybridAlgoTagHealth.missingCount > 0 }"
+                  >缺失/无效 {{ formFillMode.hybridAlgoTagHealth.missingCount }} 条</span>
+                </template>
+              </div>
+              <div class="acu-v2-fill-mode-page__tag-actions">
+                <AcuButton
+                  size="sm"
+                  :disabled="formFillMode.switching || formFillMode.backfillingRecallTags"
+                  data-acu-hybrid-algo-check-tags="1"
+                  @click="formFillMode.checkHybridAlgoRecallTagHealth()"
+                >检查完整性</AcuButton>
+                <AcuButton
+                  size="sm"
+                  variant="primary"
+                  :loading="formFillMode.backfillingRecallTags"
+                  :disabled="
+                    formFillMode.switching
+                    || formFillMode.backfillingRecallTags
+                    || !formFillMode.hybridAlgoTagHealth.available
+                    || !formFillMode.hybridAlgoTagHealth.hasRecallTagColumn
+                    || formFillMode.hybridAlgoTagHealth.missingCount === 0
+                  "
+                  data-acu-hybrid-algo-backfill-tags="1"
+                  @click="formFillMode.runHybridAlgoRecallTagMaintenance()"
+                >{{ recallTagBackfillButtonLabel }}</AcuButton>
+              </div>
+            </div>
+          </AcuFormRow>
+          <AcuMessage
+            v-if="formFillMode.recallTagMaintenanceMessage"
+            :kind="formFillMode.recallTagMaintenanceKind"
+            data-acu-hybrid-algo-tag-message="1"
+          >
+            {{ formFillMode.recallTagMaintenanceMessage }}
+          </AcuMessage>
         </template>
 
         <!-- 填表工具调用对所有模式都生效，始终显示。 -->
@@ -210,6 +275,7 @@
 import { computed, onBeforeUnmount, onMounted, watch } from "vue";
 import type { SetChatFillModeOptions_ACU } from "../../service/fill-mode/fill-mode-chat-switch";
 import { subscribeChatConfigurationChanges_ACU } from "../../shared/chat-configuration-change";
+import { subscribeTableDataUpdated_ACU } from "../../shared/table-data-update-signal";
 import AcuButton from "../components/_lib/AcuButton.vue";
 import AcuFormRow from "../components/_lib/AcuFormRow.vue";
 import AcuInput from "../components/_lib/AcuInput.vue";
@@ -268,6 +334,13 @@ const hybridAlgoReadinessHint = computed(() => {
   if (readiness.status === "failed") return fillModeCopy.hybridAlgoReadiness.failed(readiness.error);
   if (readiness.status === "pending") return fillModeCopy.hybridAlgoReadiness.pending(readiness.reason);
   return "";
+});
+const recallTagBackfillButtonLabel = computed(() => {
+  const missing = formFillMode.hybridAlgoTagHealth.missingCount;
+  if (formFillMode.recallTagMaintenanceKind === "warning" && missing > 0 && formFillMode.recallTagMaintenanceMessage?.includes("继续补齐")) {
+    return `继续补齐剩余标签（${missing}）`;
+  }
+  return missing > 0 ? `一键补齐召回标签（${missing}）` : "一键补齐召回标签";
 });
 
 /** 向量表格与交火模式需要向量服务与索引维护面板。 */
@@ -367,7 +440,12 @@ function setPreferredMode(value: string): void {
 
 onMounted(() => formFillMode.refresh());
 watch([useChatChangedTick(), useChatMutationTick()], () => formFillMode.refresh());
-onBeforeUnmount(subscribeChatConfigurationChanges_ACU(() => formFillMode.refresh()));
+const unsubscribeConfigChanges = subscribeChatConfigurationChanges_ACU(() => formFillMode.refresh());
+const unsubscribeTableUpdates = subscribeTableDataUpdated_ACU(() => formFillMode.refresh());
+onBeforeUnmount(() => {
+  unsubscribeConfigChanges();
+  unsubscribeTableUpdates();
+});
 </script>
 
 <style scoped>
@@ -428,5 +506,30 @@ onBeforeUnmount(subscribeChatConfigurationChanges_ACU(() => formFillMode.refresh
 
 .acu-v2-fill-mode-page__intro-tag--con {
   color: var(--acu-warning);
+}
+
+.acu-v2-fill-mode-page__tag-maintenance {
+  display: flex;
+  flex-direction: column;
+  gap: var(--acu-space-2, 8px);
+}
+
+.acu-v2-fill-mode-page__tag-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--acu-space-2, 8px);
+  font-size: var(--acu-font-size-caption, 11px);
+  color: var(--acu-text-2);
+}
+
+.acu-v2-fill-mode-page__tag-missing {
+  color: var(--acu-warning);
+  font-weight: 650;
+}
+
+.acu-v2-fill-mode-page__tag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--acu-space-2, 8px);
 }
 </style>

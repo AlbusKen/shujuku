@@ -7,6 +7,9 @@
  */
 import { defineStore } from 'pinia';
 import {
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_DEFAULT_ACU,
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_MAX_ACU,
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_MIN_ACU,
   HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
   HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
   HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
@@ -19,6 +22,15 @@ import {
   type FillModePreferences_ACU,
   type HybridAlgoPreferencesConfig_ACU,
 } from '../../service/fill-mode/fill-mode-preferences';
+import {
+  inspectHybridAlgoRecallTagHealth_ACU,
+  type HybridAlgoRecallTagHealth_ACU,
+} from '../../service/fill-mode/recall-tag-health';
+import {
+  runHybridAlgoRecallTagMaintenanceBackfill_ACU,
+  type HybridAlgoRecallTagMaintenanceOptions_ACU,
+  type HybridAlgoRecallTagMaintenanceResult_ACU,
+} from '../../service/fill-mode/fill-mode-backfill';
 import {
   resolveCurrentChatFillMode_ACU,
   type ChatFillModeSource_ACU,
@@ -55,13 +67,18 @@ interface FormFillModeState {
   classicReadiness: ClassicReadiness_ACU;
   /** 混合算法召回就绪状态：当前模式为混合算法时反映纪要表加列是否已补完，非混合算法为 not_hybrid_algo。 */
   hybridAlgoReadiness: HybridAlgoReadiness_ACU;
+  /** 混合算法召回标签完整性统计（只读快照）。 */
+  hybridAlgoTagHealth: HybridAlgoRecallTagHealth_ACU;
   preferredMode: FillMode;
   profiles: FormFillProfiles;
   saveError: string | null;
   backfillProgressText: string | null;
+  recallTagMaintenanceMessage: string | null;
+  recallTagMaintenanceKind: 'info' | 'success' | 'warning' | 'error';
   switching: boolean;
   retryingClassic: boolean;
   retryingHybridAlgo: boolean;
+  backfillingRecallTags: boolean;
 }
 
 function parseFiniteNumber(value: unknown): number | null {
@@ -87,7 +104,10 @@ function clampScore(value: unknown, fallback: number): number {
   return clampRange(value, fallback, 0, 1);
 }
 
-function readState(): Omit<FormFillModeState, 'switching' | 'saveError' | 'backfillProgressText' | 'retryingClassic' | 'retryingHybridAlgo'> {
+function readState(): Omit<
+  FormFillModeState,
+  'switching' | 'saveError' | 'backfillProgressText' | 'recallTagMaintenanceMessage' | 'recallTagMaintenanceKind' | 'retryingClassic' | 'retryingHybridAlgo' | 'backfillingRecallTags'
+> {
   const current = resolveCurrentChatFillMode_ACU();
   const { preferences } = current.preferences;
   return {
@@ -96,6 +116,7 @@ function readState(): Omit<FormFillModeState, 'switching' | 'saveError' | 'backf
     recordStatus: current.recordStatus,
     classicReadiness: getClassicReadinessForCurrentChat_ACU(),
     hybridAlgoReadiness: getHybridAlgoReadinessForCurrentChat_ACU(),
+    hybridAlgoTagHealth: inspectHybridAlgoRecallTagHealth_ACU(),
     preferredMode: preferences.selectedMode,
     profiles: {
       classic: { ...preferences.classic },
@@ -111,9 +132,12 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
     ...readState(),
     saveError: null,
     backfillProgressText: null,
+    recallTagMaintenanceMessage: null,
+    recallTagMaintenanceKind: 'info',
     switching: false,
     retryingClassic: false,
     retryingHybridAlgo: false,
+    backfillingRecallTags: false,
   }),
   actions: {
     /** 切换当前对话的模式；被拒绝时不改动视图，由调用方提示原因。 */
@@ -198,6 +222,86 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
     setHybridAlgoMmrPenalty(value: number): void {
       this.profiles.hybridAlgo.mmrPenalty = clampRange(value, HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU, 0.3, 1.0);
       this.persistPreferences();
+    },
+    setHybridAlgoBackfillMaxRetries(value: number): void {
+      this.profiles.hybridAlgo.backfillMaxRetries = clampInteger(
+        value,
+        HYBRID_ALGO_BACKFILL_MAX_RETRIES_DEFAULT_ACU,
+        HYBRID_ALGO_BACKFILL_MAX_RETRIES_MIN_ACU,
+        HYBRID_ALGO_BACKFILL_MAX_RETRIES_MAX_ACU,
+      );
+      this.persistPreferences();
+    },
+    /** 主动刷新召回标签完整性统计并给出状态摘要。 */
+    checkHybridAlgoRecallTagHealth(): HybridAlgoRecallTagHealth_ACU {
+      const health = inspectHybridAlgoRecallTagHealth_ACU();
+      this.hybridAlgoTagHealth = health;
+      if (!health.available) {
+        this.recallTagMaintenanceKind = 'info';
+        this.recallTagMaintenanceMessage = '当前对话未加载纪要表，无法检查召回标签。';
+      } else if (!health.hasRecallTagColumn) {
+        this.recallTagMaintenanceKind = 'warning';
+        this.recallTagMaintenanceMessage = `「${health.chronicleSheetName}」尚未包含「召回标签」列，请先完成混合算法模式就绪启用。`;
+      } else if (health.totalRows === 0) {
+        this.recallTagMaintenanceKind = 'info';
+        this.recallTagMaintenanceMessage = `「${health.chronicleSheetName}」当前暂无纪要行。`;
+      } else if (health.missingCount === 0) {
+        this.recallTagMaintenanceKind = 'success';
+        this.recallTagMaintenanceMessage = `检查通过：共 ${health.totalRows} 条纪要，有效召回标签 ${health.validCount} 条，无缺失。`;
+      } else {
+        this.recallTagMaintenanceKind = 'warning';
+        this.recallTagMaintenanceMessage = `发现 ${health.missingCount} 条缺失或无效召回标签（共 ${health.totalRows} 条纪要，有效 ${health.validCount} 条），可点击一键补齐。`;
+      }
+      return health;
+    },
+    /** 在混合算法模式下直接一键补齐缺失/无效召回标签（支持分批落盘与失败后续传）。 */
+    async runHybridAlgoRecallTagMaintenance(
+      options: HybridAlgoRecallTagMaintenanceOptions_ACU = {},
+    ): Promise<HybridAlgoRecallTagMaintenanceResult_ACU> {
+      if (this.backfillingRecallTags) {
+        return {
+          ok: false,
+          partialSaved: false,
+          savedCount: 0,
+          filledCount: 0,
+          remainingMissingCount: this.hybridAlgoTagHealth.missingCount,
+          totalTargetCount: this.hybridAlgoTagHealth.missingCount,
+          completedBatches: 0,
+          totalBatches: 0,
+          health: this.hybridAlgoTagHealth,
+          error: '已有召回标签补齐任务正在进行中。',
+        };
+      }
+      this.backfillingRecallTags = true;
+      this.backfillProgressText = null;
+      this.recallTagMaintenanceMessage = null;
+      try {
+        const result = await runHybridAlgoRecallTagMaintenanceBackfill_ACU({
+          ...options,
+          maxRetries: options.maxRetries ?? this.profiles.hybridAlgo.backfillMaxRetries,
+          onProgress: (progress) => {
+            this.backfillProgressText = progress.message;
+            options.onProgress?.(progress);
+          },
+        });
+        if (result.ok) {
+          this.recallTagMaintenanceKind = 'success';
+          this.recallTagMaintenanceMessage = result.savedCount > 0
+            ? `补齐完成：已保存 ${result.savedCount} 条召回标签，当前 ${result.health.validCount}/${result.health.totalRows} 条有效。`
+            : `所有 ${result.health.totalRows} 条纪要的召回标签均已完整，无需补齐。`;
+        } else if (result.partialSaved) {
+          this.recallTagMaintenanceKind = 'warning';
+          this.recallTagMaintenanceMessage = `已保留并保存 ${result.savedCount} 条召回标签，剩余 ${result.remainingMissingCount} 条缺失，可再次点击继续补齐（原因：${result.error || '未知错误'}）。`;
+        } else {
+          this.recallTagMaintenanceKind = 'error';
+          this.recallTagMaintenanceMessage = `召回标签补齐失败：${result.error || '未知错误'}`;
+        }
+        return result;
+      } finally {
+        this.refresh();
+        this.backfillProgressText = null;
+        this.backfillingRecallTags = false;
+      }
     },
     persistPreferences(): void {
       const result = saveFillModePreferences_ACU({

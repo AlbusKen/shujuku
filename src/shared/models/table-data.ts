@@ -96,12 +96,17 @@ export interface GlobalInjectionConfig_ACU {
   wrapperPlacement: PlacementConfig_ACU;
 }
 
+/** SQLite 快照加载 TEXT 列的保留策略 */
+export type SqliteTextHydrationMode_ACU = 'legacy_numeric_literal' | 'preserve_text';
+
 /** mate 元信息块 */
 export interface Mate_ACU {
   type: string;
   version: number;
   updateConfigUiSentinel: number;
   globalInjectionConfig: GlobalInjectionConfig_ACU;
+  /** 新建聊天与显式升级后的聊天使用 'preserve_text'（参数绑定保留 TEXT 前导零/尾随零）；缺省按旧档兼容规则处理。 */
+  sqliteTextHydrationMode?: SqliteTextHydrationMode_ACU;
 }
 
 /** 完整的表格数据对象（currentJsonTableData_ACU 的类型） */

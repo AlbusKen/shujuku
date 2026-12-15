@@ -60,7 +60,10 @@ async function sendCustomApiRequestImpl_ACU(
         'custom_include_headers', 'custom_include_body', 'custom_exclude_body', 'custom_prompt_post_processing', 'preserve_multiple_system']);
     for (const [key, value] of Object.entries(transport.body)) {
         if (bridgeKeys.has(key) || value === undefined) continue;
-        if (key === 'reasoning_effort' && excludedKeys.has('reasoning_effort')) continue;
+        if (key === 'reasoning_effort') {
+            if (excludedKeys.has('reasoning_effort')) continue;
+            if (typeof value === 'string' && value.trim().toLowerCase() === 'default') continue;
+        }
         base[key] = value;
     }
     if (
@@ -68,7 +71,10 @@ async function sendCustomApiRequestImpl_ACU(
         && !excludedKeys.has('reasoning_effort')
         && (config?.reasoningEffort !== undefined || config?.reasoning_effort !== undefined)
     ) {
-        base.reasoning_effort = normalizeReasoningEffort_ACU(config.reasoningEffort ?? config.reasoning_effort);
+        const normalizedEffort = normalizeReasoningEffort_ACU(config.reasoningEffort ?? config.reasoning_effort);
+        if (normalizedEffort !== 'default') {
+            base.reasoning_effort = normalizedEffort;
+        }
     }
     const included = includeBody(String(transport.body.custom_include_body ?? config.bodyParams ?? ''));
     const body = buildProviderRequest_ACU({
@@ -85,7 +91,11 @@ async function sendCustomApiRequestImpl_ACU(
         if (format === 'claude_messages') convertedKeys.add('output_config');
         if (format === 'gemini_interactions') convertedKeys.add('generation_config');
     }
-    for (const [key, value] of Object.entries(included)) if (!convertedKeys.has(key) && !bridgeKeys.has(key)) body[key] = value;
+    for (const [key, value] of Object.entries(included)) {
+        if (convertedKeys.has(key) || bridgeKeys.has(key)) continue;
+        if (key === 'reasoning_effort' && typeof value === 'string' && value.trim().toLowerCase() === 'default') continue;
+        body[key] = value;
+    }
     for (const key of excludedKeys) delete body[key];
     const headers = new Headers({ 'Content-Type': 'application/json' });
     if (config.apiKey) {

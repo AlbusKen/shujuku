@@ -18,6 +18,7 @@ import {
   markRuntimeOnlyPendingSheets_ACU,
   runRegisteredRuntimeOnlyPendingFlush_ACU,
 } from './runtime-only-pending-state';
+import { notifyHybridAlgoRecallTagCompletenessAfterFill_ACU } from '../fill-mode/recall-tag-health';
 
 export interface TableUpdateCommitApplyContext_ACU {
   transactionContext: TableWriteTransactionContext_ACU;
@@ -435,6 +436,17 @@ export async function runTableUpdateCommit_ACU<T>(
               reason: options.reason,
               persisted: !options.skipChatSave && saved,
             });
+            if (saved) {
+              try {
+                notifyHybridAlgoRecallTagCompletenessAfterFill_ACU({
+                  source: options.source,
+                  tableData: applied.tableData,
+                  targetSheetKeys,
+                });
+              } catch (checkError) {
+                logWarn_ACU('[TableUpdateCommit] 日常填表召回标签完整性检查异常（已忽略）:', checkError);
+              }
+            }
           }
           return {
             success: true,

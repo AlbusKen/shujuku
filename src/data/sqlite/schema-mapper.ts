@@ -75,6 +75,59 @@ export function generateDDL(sheet: Sheet_ACU, fallbackTableName?: string): strin
 // INSERT 生成
 // ═══════════════════════════════════════════════════════════════
 
+export interface ParameterizedInsertStatement_ACU {
+  sql: string;
+  params: (string | null)[];
+}
+
+/**
+ * 从 Sheet 生成参数化 INSERT 语句（通过 ? 绑定保留 TEXT 列原文，避免 '010' / '1.20' 丢失前导或尾随零；
+ * INTEGER / REAL 列仍由 SQLite 类型亲和性自动转为数值类型）。
+ */
+export function generateParameterizedInserts(
+  sheet: Sheet_ACU,
+  tableName?: string,
+  plan?: SheetInsertPlan_ACU,
+): ParameterizedInsertStatement_ACU[] {
+  const content = sheet.content;
+  if (!Array.isArray(content) || content.length < 2) return [];
+
+  const headers = content[0];
+  if (!Array.isArray(headers) || headers.length === 0) return [];
+
+  const tblName = tableName
+    || parseDDLTableName(sheet.sourceData?.ddl || '')
+    || sheet.uid
+    || 'unknown_table';
+
+  logDebug_ACU(`[Schema] generateParameterizedInserts: 表=${tblName}, 数据行数=${content.length - 1}`);
+
+  const resolvedPlan = plan || createSheetInsertPlan(sheet);
+  const columnNames = resolvedPlan.mappings.map(mapping => mapping.sqlName);
+  const placeholders = columnNames.map(() => '?').join(', ');
+  const sql = `INSERT INTO ${sanitizeIdentifier(tblName)} (${columnNames.map(sanitizeIdentifier).join(', ')}) VALUES (${placeholders});`;
+
+  const statements: ParameterizedInsertStatement_ACU[] = [];
+  for (let r = 1; r < content.length; r++) {
+    const row = content[r];
+    if (!Array.isArray(row)) continue;
+
+    const params: (string | null)[] = [];
+    for (const mapping of resolvedPlan.mappings) {
+      const val = mapping.sourceIndex < row.length ? row[mapping.sourceIndex] : null;
+      if (mapping.required && (val === null || val === undefined)) {
+        throw new Error(`第 ${r} 行缺少必需列「${mapping.sqlName}」的值`);
+      }
+      const normalizedVal = normalizeConstrainedValue(mapping.sqlName, val);
+      params.push(normalizedVal === null || normalizedVal === undefined ? null : String(normalizedVal));
+    }
+
+    statements.push({ sql, params });
+  }
+
+  return statements;
+}
+
 /**
  * 从 Sheet 生成 INSERT 语句（灌入 content 数据）
  * content[0] 是表头，content[1:] 是数据行

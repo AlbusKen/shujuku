@@ -230,15 +230,15 @@ describe('api preset draft helpers', () => {
     expect(preset.apiConfig.customApiFormat).toBe('openai_compat');
   });
 
-  it('空白草稿默认 merge_tools 后处理、兼容 OpenAI 协议与 low 思维强度', () => {
+  it('空白草稿默认 merge_tools 后处理、兼容 OpenAI 协议与 default 思维强度', () => {
     const draft = createEmptyApiPresetDraft();
 
     expect(draft.promptPostProcessing).toBe('merge_tools');
     expect(draft.customApiFormat).toBe('openai_compat');
-    expect(draft.reasoningEffort).toBe('low');
+    expect(draft.reasoningEffort).toBe('default');
   });
 
-  it('旧预设缺失 reasoningEffort 或带 legacy reasoning_effort 时正确回填与保存，支持 6 档标准值', () => {
+  it('旧预设缺失 reasoningEffort 或带 legacy reasoning_effort 时正确回填与保存，支持 7 档标准值', () => {
     const legacyDraft = apiPresetDraftFromPreset({
       name: 'legacy-effort',
       apiMode: 'custom',
@@ -252,8 +252,8 @@ describe('api preset draft helpers', () => {
       } as any,
       tavernProfile: '',
     });
-    expect(legacyDraft.reasoningEffort).toBe('low');
-    expect(apiPresetFromDraft(legacyDraft).apiConfig.reasoningEffort).toBe('low');
+    expect(legacyDraft.reasoningEffort).toBe('default');
+    expect(apiPresetFromDraft(legacyDraft).apiConfig.reasoningEffort).toBe('default');
 
     const snakeDraft = apiPresetDraftFromPreset({
       name: 'legacy-snake',
@@ -271,14 +271,14 @@ describe('api preset draft helpers', () => {
     });
     expect(snakeDraft.reasoningEffort).toBe('high');
 
-    for (const level of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const) {
+    for (const level of ['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const) {
       setApiPresetDraftReasoningEffort(legacyDraft, level);
       expect(legacyDraft.reasoningEffort).toBe(level);
       expect(apiPresetFromDraft(legacyDraft).apiConfig.reasoningEffort).toBe(level);
     }
 
     setApiPresetDraftReasoningEffort(legacyDraft, 'unsupported-level');
-    expect(legacyDraft.reasoningEffort).toBe('low');
+    expect(legacyDraft.reasoningEffort).toBe('default');
 
     const sanitized = apiPresetFromDraft({
       ...createEmptyApiPresetDraft(),
@@ -288,6 +288,6 @@ describe('api preset draft helpers', () => {
       model: 'm',
       reasoningEffort: 'unknown' as any,
     });
-    expect(sanitized.apiConfig.reasoningEffort).toBe('low');
+    expect(sanitized.apiConfig.reasoningEffort).toBe('default');
   });
 });

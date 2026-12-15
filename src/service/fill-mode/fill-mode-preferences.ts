@@ -6,6 +6,9 @@
  */
 import { globalMeta_ACU, saveGlobalMeta_ACU } from '../../data/repositories/profile-repo';
 import {
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_DEFAULT_ACU,
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_MAX_ACU,
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_MIN_ACU,
   HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
   HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
   HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
@@ -15,6 +18,9 @@ import {
 } from '../../shared/models/hybrid-algo-mode-model';
 
 export {
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_DEFAULT_ACU,
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_MAX_ACU,
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_MIN_ACU,
   HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
   HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
   HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
@@ -124,6 +130,14 @@ export function normalizeFillModePreferences_ACU(
         minRelevance: readFloatRange_ACU(hybridRaw?.minRelevance, HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU, 0, 1, 'hybridAlgo.minRelevance', diagnostics),
         mmrPenalty: readFloatRange_ACU(hybridRaw?.mmrPenalty, HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU, 0.3, 1.0, 'hybridAlgo.mmrPenalty', diagnostics),
         recencyHalfLifeRows: readInt_ACU(hybridRaw?.recencyHalfLifeRows, HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU, 1, 500, 'hybridAlgo.recencyHalfLifeRows', diagnostics),
+        backfillMaxRetries: readInt_ACU(
+          hybridRaw?.backfillMaxRetries,
+          HYBRID_ALGO_BACKFILL_MAX_RETRIES_DEFAULT_ACU,
+          HYBRID_ALGO_BACKFILL_MAX_RETRIES_MIN_ACU,
+          HYBRID_ALGO_BACKFILL_MAX_RETRIES_MAX_ACU,
+          'hybridAlgo.backfillMaxRetries',
+          diagnostics,
+        ),
       },
     },
     diagnostics,
@@ -153,6 +167,11 @@ const SOURCE_DATA_TEXT_FIELDS_ACU = ['note', 'initNode', 'insertNode', 'updateNo
 
 export function getClassicRecentChronicleRows_ACU(): number {
   return readFillModePreferences_ACU().preferences.classic.recentChronicleRows;
+}
+
+export function getHybridAlgoBackfillMaxRetries_ACU(): number {
+  return readFillModePreferences_ACU().preferences.hybridAlgo.backfillMaxRetries
+    ?? HYBRID_ALGO_BACKFILL_MAX_RETRIES_DEFAULT_ACU;
 }
 
 export function resolveRecentChronicleRowsPlaceholder_ACU(text: string, recentChronicleRows: number): string {

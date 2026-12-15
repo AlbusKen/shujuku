@@ -31,7 +31,7 @@ export interface ApiPresetDraft {
   promptPostProcessing: ApiPromptPostProcessingValue_ACU;
   /** 接口协议（预设级）：openai_compat / openai_responses / claude_messages / gemini_interactions */
   customApiFormat: CustomApiFormat_ACU;
-  /** 思维强度（预设级）：none / minimal / low / medium / high / xhigh，默认 low。 */
+  /** 思维强度（预设级）：default（自动）/ none / minimal / low / medium / high / xhigh，默认 default。 */
   reasoningEffort: ApiReasoningEffort_ACU;
   /** API工具调用（预设级），默认开启。 */
   contextToolTransportEnabled: boolean;

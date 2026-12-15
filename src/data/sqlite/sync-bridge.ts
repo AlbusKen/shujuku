@@ -9,7 +9,7 @@
  */
 
 import { SqliteEngine } from './sqlite-engine';
-import { buildRuntimeFallbackDDL_ACU, createSheetInsertPlan, generateInserts, resultToContent, parseDDLTableName, parseDDLColumnNames, buildColumnNameMap, resolveEffectiveDDL } from './schema-mapper';
+import { buildRuntimeFallbackDDL_ACU, createSheetInsertPlan, generateInserts, generateParameterizedInserts, resultToContent, parseDDLTableName, parseDDLColumnNames, buildColumnNameMap, resolveEffectiveDDL } from './schema-mapper';
 import type { TableDataObject_ACU, Sheet_ACU, Mate_ACU } from '../../shared/models/table-data';
 import { hashUserInput_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { formatCanonicalRowIssues_ACU, normalizeCanonicalTableRows_ACU, repairLegacyAutoMergedRowTails_ACU, repairLegacyOrphanIdentityColumn_ACU } from '../../shared/canonical-row-normalizer';
@@ -58,6 +58,7 @@ export interface RuntimeEffectiveSchema_ACU {
 export class SyncBridge {
   private readonly runtimeFallbackDiagnostics = new Map<string, RuntimeDdlFallbackDiagnostic_ACU>();
   private readonly runtimeEffectiveSchemas = new Map<string, RuntimeEffectiveSchema_ACU>();
+  private _preserveTextValues = false;
 
   constructor(private engine: SqliteEngine) {}
 
@@ -100,6 +101,8 @@ export class SyncBridge {
   loadFromTableData(data: TableDataObject_ACU, options: {
     strict?: boolean;
     allowRuntimeDdlFallback?: boolean;
+    /** 显式覆盖 TEXT 原文保留策略；未传时遵循 data.mate.sqliteTextHydrationMode === 'preserve_text'。 */
+    preserveTextValues?: boolean;
   } = {}): void {
     this._loadFromTableData(data, options, false);
   }
@@ -114,13 +117,17 @@ export class SyncBridge {
 
   private _loadFromTableData(
     data: TableDataObject_ACU,
-    options: { strict?: boolean; allowRuntimeDdlFallback?: boolean },
+    options: { strict?: boolean; allowRuntimeDdlFallback?: boolean; preserveTextValues?: boolean },
     legacyDuplicateRowIds: boolean,
   ): void {
     if (!data || typeof data !== 'object') return;
     if (!this.engine.isReady) {
       throw new Error('SyncBridge: SqliteEngine 未初始化');
     }
+    const preserveTextValues = options.preserveTextValues !== undefined
+      ? options.preserveTextValues === true
+      : data.mate?.sqliteTextHydrationMode === 'preserve_text';
+    this._preserveTextValues = preserveTextValues;
 
     // strict hydrate 必须在副本上校验，失败时不得清洗或改写调用方快照。
     const workingData = options.strict ? JSON.parse(JSON.stringify(data)) as TableDataObject_ACU : data;
@@ -177,6 +184,7 @@ export class SyncBridge {
           options.allowRuntimeDdlFallback === true,
           physicalTableNames.get(key),
           legacyDuplicateRowIds,
+          preserveTextValues,
         );
       } catch (e: any) {
         const errorMessage = e?.message || String(e);
@@ -281,6 +289,7 @@ export class SyncBridge {
       throw new Error('SyncBridge: SqliteEngine 未初始化');
     }
     const statements: string[] = [];
+    const paramsList: ((string | null)[] | undefined)[] = [];
     let metaMap: Map<string, SheetMeta> | null = null;
     for (const { sheetKey, sheet } of entries) {
       if (!sheetKey || !sheet || !Array.isArray(sheet.content)) continue;
@@ -312,11 +321,24 @@ export class SyncBridge {
         tableName = parseDDLTableName(resolved.effectiveDDL) || candidateName;
       }
       const plan = createSheetInsertPlan(sheet, runtimeSchema.columnMap);
-      const inserts = generateInserts(sheet, tableName, plan);
-      statements.push(`DELETE FROM ${tableName};`, ...inserts);
+      statements.push(`DELETE FROM ${tableName};`);
+      paramsList.push(undefined);
+      if (this._preserveTextValues) {
+        const parameterized = generateParameterizedInserts(sheet, tableName, plan);
+        for (const item of parameterized) {
+          statements.push(item.sql);
+          paramsList.push(item.params);
+        }
+      } else {
+        const inserts = generateInserts(sheet, tableName, plan);
+        for (const sql of inserts) {
+          statements.push(sql);
+          paramsList.push(undefined);
+        }
+      }
     }
     if (statements.length === 0) return;
-    this.engine.runBatch(statements);
+    this.engine.runBatch(statements, this._preserveTextValues ? paramsList : undefined);
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -330,6 +352,7 @@ export class SyncBridge {
     allowRuntimeDdlFallback: boolean,
     runtimeTableName?: string,
     legacyDuplicateRowIds = false,
+    preserveTextValues = false,
   ): void {
     const resolvedDDL = resolveEffectiveDDL(sheet, sheet.uid || sheetKey, runtimeTableName);
     if (resolvedDDL.source === 'fallback_invalid' && !allowRuntimeDdlFallback) {
@@ -348,24 +371,37 @@ export class SyncBridge {
 
       // 映射或行数据错误必须在执行 DDL 前失败，绝不能被 runtime schema fallback 掩盖。
       const plan = createSheetInsertPlan(sheet, candidate.columnMap);
-      const inserts = generateInserts(sheet, tableName, plan);
-      this.engine.runBatch(
-        [effectiveDDL, ...inserts, metaSql],
-        [
-          undefined,
-          ...new Array<undefined>(inserts.length).fill(undefined),
+      const metaParams = [
+        sheetKey,
+        sheet.uid || sheetKey,
+        sheet.name || sheetKey,
+        sheet.orderNo ?? 0,
+        JSON.stringify(sheet.sourceData || {}),
+        JSON.stringify(sheet.updateConfig || {}),
+        JSON.stringify(sheet.exportConfig || {}),
+        tableName,
+      ];
+      if (preserveTextValues) {
+        const parameterized = generateParameterizedInserts(sheet, tableName, plan);
+        this.engine.runBatch(
+          [effectiveDDL, ...parameterized.map(item => item.sql), metaSql],
           [
-            sheetKey,
-            sheet.uid || sheetKey,
-            sheet.name || sheetKey,
-            sheet.orderNo ?? 0,
-            JSON.stringify(sheet.sourceData || {}),
-            JSON.stringify(sheet.updateConfig || {}),
-            JSON.stringify(sheet.exportConfig || {}),
-            tableName,
+            undefined,
+            ...parameterized.map(item => item.params),
+            metaParams,
           ],
-        ],
-      );
+        );
+      } else {
+        const inserts = generateInserts(sheet, tableName, plan);
+        this.engine.runBatch(
+          [effectiveDDL, ...inserts, metaSql],
+          [
+            undefined,
+            ...new Array<undefined>(inserts.length).fill(undefined),
+            metaParams,
+          ],
+        );
+      }
     };
 
     if (resolvedDDL.source !== 'explicit') {

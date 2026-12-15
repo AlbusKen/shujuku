@@ -269,7 +269,21 @@ describe('FillModePage · 混合算法召回', () => {
       minRelevance: 0.24,
       mmrPenalty: 0.68,
       recencyHalfLifeRows: 25,
+      backfillMaxRetries: 2,
     });
+
+    // 新增：自动重试次数设置与召回标签完整性维护区域渲染
+    const retriesInput = page!.querySelector<HTMLInputElement>('[data-acu-hybrid-algo-field="backfillMaxRetries"] input')!;
+    expect(retriesInput).not.toBeNull();
+    expect({ value: retriesInput.value, min: retriesInput.min, max: retriesInput.max, step: retriesInput.step })
+      .toEqual({ value: '2', min: '0', max: '10', step: '1' });
+    retriesInput.value = '4';
+    retriesInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+    expect(profileRepo.globalMeta_ACU.formFillPreferencesGlobal.hybridAlgo.backfillMaxRetries).toBe(4);
+    expect(page!.querySelector('[data-acu-hybrid-algo-tag-maintenance="1"]')).not.toBeNull();
+    expect(page!.querySelector('[data-acu-hybrid-algo-check-tags="1"]')).not.toBeNull();
+    expect(page!.querySelector('[data-acu-hybrid-algo-backfill-tags="1"]')).not.toBeNull();
 
     mount.__resetAcuV2MountForTests();
   });

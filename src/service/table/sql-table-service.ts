@@ -2040,7 +2040,18 @@ export class SqlTableService implements ITableStorageProvider {
       sheet.content = ensureStableRowIdsForSheetContent_ACU(sheet.content);
     }
 
-    return hasSheet ? baseData : null;
+    if (hasSheet) {
+      const existingMate = (baseData.mate && typeof baseData.mate === 'object' ? baseData.mate : {}) as Partial<Mate_ACU>;
+      if (!existingMate.sqliteTextHydrationMode) {
+        baseData.mate = {
+          ...DEFAULT_MATE_ACU,
+          ...existingMate,
+          sqliteTextHydrationMode: 'preserve_text',
+        } as Mate_ACU;
+      }
+      return baseData;
+    }
+    return null;
   }
 
 

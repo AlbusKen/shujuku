@@ -172,6 +172,7 @@ describe('填表模式行为映射与偏好校验', () => {
       minRelevance: HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
       mmrPenalty: HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
       recencyHalfLifeRows: HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
+      backfillMaxRetries: 2,
     });
 
     const invalid = normalizeFillModePreferences_ACU({
@@ -183,16 +184,18 @@ describe('填表模式行为映射与偏好校验', () => {
         minRelevance: 1.5,
         mmrPenalty: 0.1,
         recencyHalfLifeRows: 1.5,
+        backfillMaxRetries: 99,
       },
     });
     expect(invalid.preferences.selectedMode).toBe('hybrid_algo');
-    expect(invalid.diagnostics).toHaveLength(5);
+    expect(invalid.diagnostics).toHaveLength(6);
     expect(invalid.preferences.hybridAlgo).toEqual({
       resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
       recentFixedCount: HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
       minRelevance: HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
       mmrPenalty: HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU,
       recencyHalfLifeRows: HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU,
+      backfillMaxRetries: 2,
     });
 
     // 非法值保存时 fail-closed 拒绝

@@ -363,7 +363,11 @@ export function buildCustomApiRequestBody_ACU(
     ...(isTauriTavern_ACU ? { custom_api_format: customApiFormat } : {}),
     group_names: [],
     include_reasoning: false,
-    reasoning_effort: reasoningEffort,
+    // default（自动）：OpenAI 兼容 / TauriTavern / 直连省略该键；原版 SillyTavern 酒馆转发走原生源（claude/makersuite）时
+    // 省略会落入 ST 固定预算兜底（Claude 1024 / Gemini 2.5 Flash 0），须显式传 ST 的 'auto' 才表示自动。
+    ...(reasoningEffort !== 'default'
+      ? { reasoning_effort: reasoningEffort }
+      : (effectiveApiConfig.sendViaTavern !== false && stNativeSource ? { reasoning_effort: 'auto' } : {})),
     enable_web_search: false,
     request_images: false,
     reverse_proxy: reverseProxy,
@@ -383,6 +387,10 @@ export function buildCustomApiRequestBody_ACU(
       : effectiveApiConfig.sendViaTavern === false ? { tool_choice: 'none' } : {}),
     ...opts.generationParameters,
   };
+  if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim().toLowerCase() === 'default') {
+    if (effectiveApiConfig.sendViaTavern !== false && stNativeSource) body.reasoning_effort = 'auto';
+    else delete body.reasoning_effort;
+  }
   if (promptPostProcessing) {
     // 「未选择」（''）时省略该键，酒馆后端（getPromptPostProcessing）按 none 处理，原样透传消息。
     body.custom_prompt_post_processing = promptPostProcessing;

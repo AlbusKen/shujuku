@@ -24,6 +24,10 @@ export const HYBRID_ALGO_RECENT_SKIP_LATEST_DEFAULT_ACU = 1;
 export const HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU = 0.18;
 export const HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU = 0.78;
 export const HYBRID_ALGO_RECENCY_HALF_LIFE_DEFAULT_ACU = 25;
+/** 召回标签补充的默认自动重试次数与允许范围 */
+export const HYBRID_ALGO_BACKFILL_MAX_RETRIES_DEFAULT_ACU = 2;
+export const HYBRID_ALGO_BACKFILL_MAX_RETRIES_MIN_ACU = 0;
+export const HYBRID_ALGO_BACKFILL_MAX_RETRIES_MAX_ACU = 10;
 
 /** 全局填表模式偏好中的混合算法召回配置块 */
 export interface HybridAlgoPreferencesConfig_ACU {
@@ -37,6 +41,8 @@ export interface HybridAlgoPreferencesConfig_ACU {
   mmrPenalty: number;
   /** 时效平滑半衰期行数（默认 25，范围 1~500） */
   recencyHalfLifeRows: number;
+  /** 召回标签补充单批自动重试次数（默认 2，范围 0~10） */
+  backfillMaxRetries?: number;
 }
 
 /** 启用混合算法召回模式前保存的模板与导出配置归档 */

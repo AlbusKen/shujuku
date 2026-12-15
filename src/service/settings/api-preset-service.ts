@@ -96,12 +96,15 @@ export function normalizeCustomApiFormat_ACU(value: unknown): CustomApiFormat_AC
 }
 
 /**
- * 思维强度（预设级）：OpenAI 标准 6 档枚举（none / minimal / low / medium / high / xhigh）。
- * 新建预设与缺失/非法旧预设均归一为 low；直连时按接口协议映射，仍支持 excludeBodyParams 与 bodyParams。
+ * 思维强度（预设级）：自动（default）+ OpenAI 标准 6 档枚举（none / minimal / low / medium / high / xhigh）。
+ * 新建预设与缺失/非法旧预设均归一为 default（自动：不主动发送推理强度参数，由模型/接口按默认策略处理）；
+ * 选择显式档位时酒馆转发与直连均生效（直连按接口协议映射），仍支持 excludeBodyParams 与 bodyParams。
  */
-export type ApiReasoningEffort_ACU = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+export type ApiReasoningEffort_ACU = 'default' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+export type ApiExplicitReasoningEffort_ACU = Exclude<ApiReasoningEffort_ACU, 'default'>;
 
 export const API_REASONING_EFFORT_VALUES_ACU: readonly ApiReasoningEffort_ACU[] = [
+  'default',
   'none',
   'minimal',
   'low',
@@ -110,7 +113,7 @@ export const API_REASONING_EFFORT_VALUES_ACU: readonly ApiReasoningEffort_ACU[] 
   'xhigh',
 ];
 
-export const API_REASONING_EFFORT_DEFAULT_ACU: ApiReasoningEffort_ACU = 'low';
+export const API_REASONING_EFFORT_DEFAULT_ACU: ApiReasoningEffort_ACU = 'default';
 
 export function normalizeReasoningEffort_ACU(value: unknown): ApiReasoningEffort_ACU {
   if (typeof value !== 'string') return API_REASONING_EFFORT_DEFAULT_ACU;
@@ -142,7 +145,7 @@ export interface ApiPresetApiConfig_ACU {
   promptPostProcessing: ApiPromptPostProcessingValue_ACU;
   /** 接口协议（预设级），见 CustomApiFormat_ACU。 */
   customApiFormat: CustomApiFormat_ACU;
-  /** 思维强度（预设级），OpenAI 标准 6 档，默认 low。 */
+  /** 思维强度（预设级），自动（default）+ OpenAI 标准 6 档，默认 default。 */
   reasoningEffort?: ApiReasoningEffort_ACU;
   /** API工具调用（预设级）：发送前只保留首条消息，其余提示词转为 turn_ 函数；缺省视为开启。 */
   contextToolTransportEnabled?: boolean;

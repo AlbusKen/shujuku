@@ -158,6 +158,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
       minRelevance: 0.18,
       mmrPenalty: 0.78,
       recencyHalfLifeRows: 40,
+      backfillMaxRetries: 2,
     });
 
     store.setHybridAlgoResultCount(24);
@@ -172,6 +173,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
       minRelevance: 0.26,
       mmrPenalty: 0.64,
       recencyHalfLifeRows: 40,
+      backfillMaxRetries: 2,
     });
     expect(profileRepo.globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU].hybridAlgo).toEqual({
       resultCount: 24,
@@ -179,8 +181,18 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
       minRelevance: 0.26,
       mmrPenalty: 0.64,
       recencyHalfLifeRows: 40,
+      backfillMaxRetries: 2,
     });
     expect(saveSpy).toHaveBeenCalledTimes(4);
+
+    store.setHybridAlgoBackfillMaxRetries(5);
+    expect(store.profiles.hybridAlgo.backfillMaxRetries).toBe(5);
+    store.setHybridAlgoBackfillMaxRetries(99);
+    expect(store.profiles.hybridAlgo.backfillMaxRetries).toBe(10);
+    store.setHybridAlgoBackfillMaxRetries(-3);
+    expect(store.profiles.hybridAlgo.backfillMaxRetries).toBe(0);
+    store.setHybridAlgoBackfillMaxRetries(Number.NaN);
+    expect(store.profiles.hybridAlgo.backfillMaxRetries).toBe(2);
 
     // 边界钳制与非法输入回退默认
     store.setHybridAlgoResultCount(999);

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTableHistoryApi } from '../../src/presentation/bootstrap/api-groups/table-history-api';
+import { loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { _set_SillyTavern_API_ACU, SillyTavern_API_ACU } from '../../src/shared/host-api';
 import {
     _set_currentJsonTableData_ACU, currentJsonTableData_ACU,
@@ -62,6 +63,88 @@ afterEach(() => {
 });
 
 describe('public history API using real SQLite replay', () => {
+    function twoSqlEntries(name: string, key: string, unique: boolean) {
+        const opening = chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
+        const sheet = opening.checkpoint.data.sheet_inventory;
+        if (unique) sheet.sourceData.ddl = sheet.sourceData.ddl.replace('name TEXT', 'name TEXT UNIQUE');
+        sheet.content[1][1] = key;
+        opening.logEntries = [entry(0, [`INSERT INTO inventory (row_id, name, rating) VALUES (2, '${name}', 2)`])];
+        chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries =
+            [entry(2, [`UPDATE inventory SET rating = rating + 1 WHERE name = '${key}'`])];
+    }
+
+    it.each([
+        ['010', '10', true],
+        ['010', '10', false],
+        ['1.20', '1.2', false],
+        ['A10', '10', true],
+    ] as const)('批量读取不改变后续 SQL 的命中行，%s 与 %s，唯一约束=%s', async (name, key, unique) => {
+        twoSqlEntries(name, key, unique);
+        const before = structuredClone(chat);
+        const single = await read([2]);
+        expect(single.success).toBe(true);
+        const expected = single.snapshots[0].data;
+        expect(expected.sheet_inventory.content.slice(1).map((r: any[]) => [r[1], Number(r[2])]))
+            .toEqual([[key, 2.25], [name, 2]]);
+        for (const indices of [[0, 2], [2, 1, 0]]) {
+            const batch = await read(indices);
+            expect(batch.success, batch.error).toBe(true);
+            expect(batch.snapshots.find((s: any) => s.messageIndex === 2).data).toEqual(expected);
+            const first = batch.snapshots.find((s: any) => s.messageIndex === 0);
+            expect(Number(first.data.sheet_inventory.content[1][2])).toBe(1.25);
+        }
+        expect(chat).toEqual(before);
+        expect(saveChat).not.toHaveBeenCalled();
+    });
+
+    it('观察同楼两笔连续 SQL 时不重新导入，回调多次取得的单表互相独立', async () => {
+        twoSqlEntries('010', '10', true);
+        const first = chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
+        const later = chat[2].TavernDB_ACU_IsolatedData[''].storageFrame;
+        first.logEntries.push({ ...later.logEntries[0], seq: 2, targetMessageIndex: 0, aiFloor: 1 });
+        const before = structuredClone(chat);
+        const observed: number[] = [];
+        const result = await loadTableStateFromFramesV2Detailed_ACU(chat, '', {
+            maxMessageIndex: 0, updateRuntimeState: false, compatibilityMode: 'disabled',
+            onEntryApplied: async ({ readSheet }) => {
+                const copy = await readSheet('sheet_inventory');
+                copy!.content[1][1] = 'edited';
+                const next = await readSheet('sheet_inventory');
+                expect(next!.content[1][1]).toBe('10');
+                expect(next!.content[2][1]).toBe('010');
+                observed.push(Number(next!.content[1][2]));
+            },
+        });
+        expect(observed).toEqual([1.25, 2.25]);
+        expect(result?.metrics).toMatchObject({ sqliteHydrateCount: 1, sqliteMaterializeCount: 1 });
+        expect(chat).toEqual(before);
+        expect(saveChat).not.toHaveBeenCalled();
+    });
+
+    it('同名表只在所读楼层的副本内归并，后面仍能按原键重命名其中一张', async () => {
+        const originalData = checkpoint();
+        const other = structuredClone(originalData.sheet_inventory);
+        other.uid = 'other';
+        other.content[1][0] = '2';
+        other.sourceData.ddl = other.sourceData.ddl.replace('TABLE inventory', 'TABLE other');
+        chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].operations = [
+            { kind: 'data_replace', data: { ...originalData, sheet_other: other } },
+        ];
+        chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].operations = [
+            { kind: 'meta_update', sheetKey: 'sheet_other', meta: { name: 'other' } },
+        ];
+        const before = structuredClone(chat);
+        const early = await read([0]);
+        const late = await read([2]);
+        const batch = await read([0, 2]);
+        expect(early.snapshots[0].data.sheet_inventory.content).toHaveLength(3);
+        expect(late.snapshots[0].data.sheet_inventory.content).toHaveLength(2);
+        expect(late.snapshots[0].data.sheet_other.name).toBe('other');
+        expect(batch.snapshots).toEqual([early.snapshots[0], late.snapshots[0]]);
+        expect(chat).toEqual(before);
+        expect(saveChat).not.toHaveBeenCalled();
+    });
+
     it('includes opening SQL, inherits frameless messages, and returns distinct historical states without publishing or saving', async () => {
         const beforeChat = structuredClone(chat), beforeCurrent = structuredClone(currentJsonTableData_ACU);
         const result = await read([2, 0, 1]);

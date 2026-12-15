@@ -12,10 +12,6 @@
  */
 import { getChatArray_ACU, getLastMessageIndex_ACU } from '../../data/gateways/chat-gateway';
 import { FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME_ACU } from '../../shared/models/flight-mode-model';
-import {
-  HYBRID_ALGO_RECALL_COLUMN_ALIASES_ACU,
-  isHybridAlgoRecallTagColumn_ACU,
-} from '../../shared/models/hybrid-algo-mode-model';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { beginNoticeTask_ACU } from '../../shared/notice-hub';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
@@ -29,15 +25,28 @@ import {
   HYBRID_TIME_SPAN_COLUMN_ALIASES_ACU,
 } from '../hybrid-algo-recall/chronicle-extractor';
 import { findChronicleSheetForHybridAlgo_ACU } from '../hybrid-algo-recall/hybrid-algo-mode-state';
-import { parseRecallTagText_ACU } from '../hybrid-algo-recall/recall-tag-parser';
-import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { resolveApiConfigByPreset_ACU } from '../settings/api-preset-service';
 import { isSqliteMode } from '../table/storage-mode';
 import { getLatestAiMessageIndexFromChat_ACU } from '../table/table-history';
 import { reloadStorageProvider } from '../table/table-storage-strategy';
 import { runTableUpdateCommit_ACU } from '../table/table-update-commit';
 import { updateReadableLorebookEntry_ACU } from '../worldbook/pipeline';
-import { getClassicRecentChronicleRows_ACU } from './fill-mode-preferences';
+import {
+  getClassicRecentChronicleRows_ACU,
+  getHybridAlgoBackfillMaxRetries_ACU,
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_MAX_ACU,
+  HYBRID_ALGO_BACKFILL_MAX_RETRIES_MIN_ACU,
+} from './fill-mode-preferences';
+import { isHybridAlgoModeActiveForCurrentChat_ACU } from './fill-mode-chat-record';
+import {
+  inspectHybridAlgoRecallTagHealth_ACU,
+  isValidRecallTagText_ACU,
+  resolveRecallTagColumnIndex_ACU,
+  type HybridAlgoRecallTagHealth_ACU,
+} from './recall-tag-health';
+
+export { inspectHybridAlgoRecallTagHealth_ACU, type HybridAlgoRecallTagHealth_ACU };
 
 export const FILL_MODE_BACKFILL_DEFAULT_CONCURRENCY_ACU = 3;
 export const FILL_MODE_BACKFILL_MAX_CONCURRENCY_ACU = 4;
@@ -121,6 +130,24 @@ export interface ClassicBackfillGenerationResult_ACU {
   batchCount: number;
 }
 
+export interface HybridAlgoRecallTagMaintenanceOptions_ACU extends FillModeBackfillRunOptions_ACU {
+  /** 分批持久化间隔（默认每完成 3 批落盘一次，失败时也会立即落盘已成功批次）。 */
+  saveEveryBatches?: number;
+}
+
+export interface HybridAlgoRecallTagMaintenanceResult_ACU {
+  ok: boolean;
+  partialSaved: boolean;
+  savedCount: number;
+  filledCount: number;
+  remainingMissingCount: number;
+  totalTargetCount: number;
+  completedBatches: number;
+  totalBatches: number;
+  health: HybridAlgoRecallTagHealth_ACU;
+  error?: string;
+}
+
 export interface FillModeBackfillCommitResult_ACU {
   ok: boolean;
   error?: string;
@@ -144,30 +171,14 @@ function resolveColumnIndex_ACU(headerRow: unknown[], aliases: readonly string[]
 }
 
 export function resolveRecallTagColumnIndexForBackfill_ACU(headerRow: unknown[]): number {
-  for (let i = 0; i < headerRow.length; i += 1) {
-    if (isHybridAlgoRecallTagColumn_ACU(headerRow[i], headerRow[i])) {
-      return i;
-    }
-  }
-  return resolveColumnIndex_ACU(headerRow, HYBRID_ALGO_RECALL_COLUMN_ALIASES_ACU);
+  return resolveRecallTagColumnIndex_ACU(headerRow);
 }
 
 /**
  * 校验单条召回标签文本是否符合结构化格式要求（禁止原始换行，且 parseRecallTagText_ACU 识别到有效结构化字段）。
  */
 export function isValidRecallTagValue_ACU(rawText: unknown): boolean {
-  if (rawText === null || rawText === undefined) return false;
-  const text = String(rawText).trim();
-  if (!text) return false;
-  if (/[\r\n]/.test(text)) return false;
-  const parsed = parseRecallTagText_ACU(text);
-  if (!parsed.hasStructuredFormat) return false;
-  return (
-    parsed.entities.length > 0
-    || parsed.concepts.length > 0
-    || parsed.salience !== null
-    || parsed.openHooks.length > 0
-  );
+  return isValidRecallTagText_ACU(rawText);
 }
 
 function sanitizeRecallTagCandidate_ACU(raw: unknown): string {
@@ -183,8 +194,9 @@ function clampConcurrency_ACU(value?: number): number {
 }
 
 function clampMaxRetries_ACU(value?: number): number {
-  const num = Number.isFinite(value) ? Math.floor(Number(value)) : FILL_MODE_BACKFILL_MAX_RETRIES_ACU;
-  return Math.max(0, Math.min(5, num));
+  const fallback = getHybridAlgoBackfillMaxRetries_ACU();
+  const num = Number.isFinite(value) ? Math.floor(Number(value)) : fallback;
+  return Math.max(HYBRID_ALGO_BACKFILL_MAX_RETRIES_MIN_ACU, Math.min(HYBRID_ALGO_BACKFILL_MAX_RETRIES_MAX_ACU, num));
 }
 
 function extractCompactChronicleRows_ACU(sheet: Sheet_ACU): CompactChronicleBackfillRow_ACU[] {
@@ -922,10 +934,235 @@ async function syncPostBackfillRuntimeAndLorebook_ACU(contextLabel: string): Pro
 }
 
 /**
+ * 混合算法召回模式下的独立「召回标签」一键补齐与断点续传引擎：
+ * - 仅处理缺失或格式无效的纪要行，绝不覆盖已有有效召回标签或纪要正文；
+ * - 支持按批次阶段性落盘（默认每完成 3 批落盘一次），任一批次重试耗尽失败时仍保留并持久化已成功批次；
+ * - 下次点击可直接从剩余缺失行继续补充（自动断点续传），并在收口时统一同步 SQLite 运行时与世界书。
+ */
+export async function runHybridAlgoRecallTagMaintenanceBackfill_ACU(
+  options: HybridAlgoRecallTagMaintenanceOptions_ACU = {},
+): Promise<HybridAlgoRecallTagMaintenanceResult_ACU> {
+  const initialHealth = inspectHybridAlgoRecallTagHealth_ACU(currentJsonTableData_ACU);
+  if (!isHybridAlgoModeActiveForCurrentChat_ACU()) {
+    return {
+      ok: false,
+      partialSaved: false,
+      savedCount: 0,
+      filledCount: 0,
+      remainingMissingCount: initialHealth.missingCount,
+      totalTargetCount: initialHealth.missingCount,
+      completedBatches: 0,
+      totalBatches: 0,
+      health: initialHealth,
+      error: '当前对话未处于混合算法召回模式，无法执行召回标签维护补齐。',
+    };
+  }
+  if (!initialHealth.available) {
+    return {
+      ok: false,
+      partialSaved: false,
+      savedCount: 0,
+      filledCount: 0,
+      remainingMissingCount: 0,
+      totalTargetCount: 0,
+      completedBatches: 0,
+      totalBatches: 0,
+      health: initialHealth,
+      error: '当前表格数据中找不到纪要表，无法补齐召回标签。',
+    };
+  }
+  if (!initialHealth.hasRecallTagColumn) {
+    return {
+      ok: false,
+      partialSaved: false,
+      savedCount: 0,
+      filledCount: 0,
+      remainingMissingCount: initialHealth.missingCount,
+      totalTargetCount: initialHealth.missingCount,
+      completedBatches: 0,
+      totalBatches: 0,
+      health: initialHealth,
+      error: '纪要表尚未添加「召回标签」列，请先完成混合算法模式启用。',
+    };
+  }
+
+  const inspection = inspectHybridAlgoBackfillNeed_ACU(currentJsonTableData_ACU, {
+    concurrency: options.concurrency,
+  });
+  if (!inspection || inspection.missingRows.length === 0 || inspection.batches.length === 0) {
+    return {
+      ok: true,
+      partialSaved: false,
+      savedCount: 0,
+      filledCount: 0,
+      remainingMissingCount: 0,
+      totalTargetCount: 0,
+      completedBatches: 0,
+      totalBatches: 0,
+      health: initialHealth,
+    };
+  }
+
+  const startChatId = String(currentChatFileIdentifier_ACU || '');
+  const startIsolationKey = String(getCurrentIsolationKey_ACU() ?? '');
+  const concurrency = clampConcurrency_ACU(options.concurrency ?? inspection.backfillInfo.concurrency);
+  const maxRetries = clampMaxRetries_ACU(options.maxRetries);
+  const saveEveryBatches = Math.max(1, Math.floor(Number.isFinite(options.saveEveryBatches) ? Number(options.saveEveryBatches) : 3));
+  const callAi = options.callAi ?? defaultBackfillAiCaller_ACU;
+  const resolved = resolveBackfillApiPreset_ACU([inspection.chronicleSheetName, '纪要表']);
+  const totalBatches = inspection.batches.length;
+  const totalTargetCount = inspection.missingRows.length;
+
+  let completedBatches = 0;
+  let savedCount = 0;
+  let batchesSinceLastFlush = 0;
+  let firstError: string | null = null;
+  let persistError: string | null = null;
+  let anyPersisted = false;
+  const pendingTags = new Map<string, string>();
+  let flushChain: Promise<void> = Promise.resolve();
+
+  const task = beginNoticeTask_ACU('召回标签补齐', {
+    detail: `正在补齐「召回标签」：已完成 0/${totalBatches} 批（待补 ${totalTargetCount} 条，已保存 0 条）...`,
+  });
+
+  const emitProgress = () => {
+    const message = `正在补齐「召回标签」：已完成 ${completedBatches}/${totalBatches} 批（已保存 ${savedCount}/${totalTargetCount} 条）...`;
+    task.update(message);
+    try {
+      options.onProgress?.({
+        kind: 'hybrid_algo_recall_tags',
+        completedBatches,
+        totalBatches,
+        missingCount: totalTargetCount,
+        message,
+      });
+    } catch (_) {
+      // 进度回调异常不影响补齐主流程
+    }
+  };
+
+  const enqueueFlush = (force: boolean): Promise<void> => {
+    flushChain = flushChain.then(async () => {
+      if (pendingTags.size === 0) return;
+      if (!force && batchesSinceLastFlush < saveEveryBatches) return;
+      if (
+        String(currentChatFileIdentifier_ACU || '') !== startChatId
+        || String(getCurrentIsolationKey_ACU() ?? '') !== startIsolationKey
+      ) {
+        persistError = persistError || '补齐期间对话已切换，已中止写入以保护原数据。';
+        pendingTags.clear();
+        return;
+      }
+      const batchToCommit = new Map(pendingTags);
+      pendingTags.clear();
+      batchesSinceLastFlush = 0;
+      const persisted = await commitHybridAlgoRecallTagsBackfill_ACU(batchToCommit, { skipPostSync: true });
+      if (!persisted.ok) {
+        persistError = persistError || persisted.error || '分批保存召回标签失败';
+        return;
+      }
+      anyPersisted = true;
+      savedCount += batchToCommit.size;
+      emitProgress();
+    });
+    return flushChain;
+  };
+
+  emitProgress();
+
+  let nextIndex = 0;
+  const limit = Math.max(1, Math.min(concurrency, inspection.batches.length));
+  const runWorker = async () => {
+    while (true) {
+      if (firstError !== null || persistError !== null || options.signal?.aborted) return;
+      const currentIndex = nextIndex;
+      if (currentIndex >= inspection.batches.length) return;
+      nextIndex += 1;
+
+      try {
+        const batchMap = await processRecallTagBatchWithRetry_ACU(
+          inspection.batches[currentIndex],
+          resolved,
+          callAi,
+          maxRetries,
+          options.signal,
+        );
+        for (const [rowId, tag] of batchMap.entries()) {
+          pendingTags.set(rowId, tag);
+        }
+        completedBatches += 1;
+        batchesSinceLastFlush += 1;
+        emitProgress();
+        if (batchesSinceLastFlush >= saveEveryBatches) {
+          await enqueueFlush(false);
+        }
+      } catch (error: any) {
+        if (firstError === null) {
+          firstError = String(error?.message || error || '召回标签批次生成失败');
+        }
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  // 无论全部成功还是中途失败，均将已成功生成的剩余批次安全落盘，实现断点续传。
+  await enqueueFlush(true);
+  if (anyPersisted) {
+    await syncPostBackfillRuntimeAndLorebook_ACU('召回标签维护补齐');
+  }
+
+  const finalHealth = inspectHybridAlgoRecallTagHealth_ACU(currentJsonTableData_ACU);
+  const combinedError = persistError || firstError || (options.signal?.aborted ? '召回标签补齐已取消' : null);
+
+  if (combinedError) {
+    const partialText = savedCount > 0
+      ? `已保存 ${savedCount} 条有效标签，剩余 ${finalHealth.missingCount} 条可继续补齐（原因：${combinedError}）。`
+      : `补齐失败：${combinedError}`;
+    task.end({
+      kind: savedCount > 0 ? 'warning' : 'error',
+      title: '召回标签补齐',
+      text: partialText,
+    });
+    return {
+      ok: false,
+      partialSaved: savedCount > 0,
+      savedCount,
+      filledCount: savedCount,
+      remainingMissingCount: finalHealth.missingCount,
+      totalTargetCount,
+      completedBatches,
+      totalBatches,
+      health: finalHealth,
+      error: combinedError,
+    };
+  }
+
+  task.end({
+    kind: 'success',
+    title: '召回标签补齐',
+    text: `已完成 ${savedCount} 条纪要的「召回标签」补齐。`,
+  });
+  return {
+    ok: true,
+    partialSaved: false,
+    savedCount,
+    filledCount: savedCount,
+    remainingMissingCount: finalHealth.missingCount,
+    totalTargetCount,
+    completedBatches,
+    totalBatches,
+    health: finalHealth,
+  };
+}
+
+/**
  * 将内存生成的新算法「召回标签」原子写入纪要表并持久化到聊天记录/SQLite 与世界书。
  */
 export async function commitHybridAlgoRecallTagsBackfill_ACU(
   tagsByRowId: Map<string, string>,
+  options: { skipPostSync?: boolean } = {},
 ): Promise<FillModeBackfillCommitResult_ACU> {
   if (tagsByRowId.size === 0) return { ok: true };
   if (!currentJsonTableData_ACU || typeof currentJsonTableData_ACU !== 'object') {
@@ -991,7 +1228,9 @@ export async function commitHybridAlgoRecallTagsBackfill_ACU(
     return { ok: false, error: commitResult.error || '召回标签持久化失败' };
   }
 
-  await syncPostBackfillRuntimeAndLorebook_ACU('召回标签补充');
+  if (options.skipPostSync !== true) {
+    await syncPostBackfillRuntimeAndLorebook_ACU('召回标签补充');
+  }
   return { ok: true };
 }
 
