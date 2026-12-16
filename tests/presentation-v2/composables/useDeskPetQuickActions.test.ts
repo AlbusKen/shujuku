@@ -65,7 +65,31 @@ async function importQuickActions() {
     scope: 'global',
     scopeLabel: '全局',
   }));
-  const settings: any = { skipUpdateFloors: 0 };
+  const settings: any = {
+    skipUpdateFloors: 0,
+    autoUpdateEnabled: true,
+    autoUpdateFrequency: 1,
+    autoUpdateThreshold: 3,
+    defaultApiPresetName: '填表预设',
+    apiPresets: [
+      {
+        name: '填表预设',
+        apiMode: 'custom',
+        tavernProfile: '',
+        apiConfig: { url: '', apiKey: '', model: '', useMainApi: true },
+      },
+      {
+        name: '专用填表预设',
+        apiMode: 'custom',
+        tavernProfile: '',
+        apiConfig: { url: 'https://api.example.com/v1', apiKey: 'sk-secret-1234567890', model: 'gpt-4.1', useMainApi: false, sendViaTavern: true },
+      },
+    ],
+    plotSettings: { enabled: true },
+    plotApiPreset: '专用填表预设',
+    worldbookConfig: { injectionTarget: 'character', source: 'character', manualSelection: [] },
+    characterSettings: {},
+  };
   settings.skipUpdateFloors = 0;
 
   vi.doMock('../../../src/service/table/update-orchestrator', () => ({
@@ -84,28 +108,32 @@ async function importQuickActions() {
   const runtime = { settings_ACU: settings, currentChatFileIdentifier_ACU: 'chat-a', getCurrentIsolationKey_ACU: () => '' };
   vi.doMock('../../../src/service/runtime/state-manager', () => runtime);
   vi.doMock('../../../src/service/fill-mode/fill-mode-chat-record', () => ({
-    resolveCurrentChatFillMode_ACU: () => ({ mode: currentFillMode }),
+    resolveCurrentChatFillMode_ACU: () => ({ mode: currentFillMode, source: 'chat', recordStatus: 'recorded' }),
+  }));
+  vi.doMock('../../../src/service/fill-mode/fill-mode-gate', () => ({
+    evaluatePlotPermissionForCurrentChat_ACU: () => ({
+      allowed: currentFillMode === 'llm' || currentFillMode === 'crossfire',
+      reason: currentFillMode === 'llm' || currentFillMode === 'crossfire' ? 'allowed' : 'fill_mode_no_plot',
+      behavior: null,
+    }),
+  }));
+  vi.doMock('../../../src/service/fill-mode/fill-mode-reconcile', () => ({
+    getClassicReadinessForCurrentChat_ACU: () => ({ status: 'ready' }),
+    getHybridAlgoReadinessForCurrentChat_ACU: () => ({ status: 'ready' }),
+  }));
+  vi.doMock('../../../src/service/fill-mode/recall-tag-health', () => ({
+    inspectHybridAlgoRecallTagHealth_ACU: () => ({
+      available: true,
+      chronicleSheetName: '纪要表',
+      hasRecallTagColumn: true,
+      totalRows: 5,
+      validCount: 5,
+      missingCount: 0,
+    }),
   }));
   vi.doMock('../../../src/presentation-v2/bootstrap/mount', () => ({ openAcuV2App, getAcuV2PiniaForBridge }));
   vi.doMock('../../../src/presentation-v2/surfaces/visualizer/open-visualizer-surface', () => ({ openVisualizerSurface_ACU }));
   vi.doMock('../../../src/presentation-v2/stores/router-store', () => ({ useRouterStore: () => ({ setActivePage }) }));
-  vi.doMock('../../../src/presentation-v2/stores/api-preset-store', () => ({
-    useApiPresetStore: () => ({
-      activePresetName: '填表预设',
-      presets: [{ name: '专用填表预设' }],
-      currentConfigLabel: '酒馆主 API',
-      refreshFromSettings: vi.fn(),
-    }),
-  }));
-  vi.doMock('../../../src/presentation-v2/stores/plot-preset-store', () => ({
-    usePlotPresetStore: () => ({
-      enabled: true,
-      activePresetName: '剧情预设',
-      defaultPresetName: '',
-      pageApiPresetName: '剧情 API 预设',
-      refreshFromSettings: vi.fn(),
-    }),
-  }));
 
   const { useDeskPetQuickActions } = await import('../../../src/presentation-v2/composables/useDeskPetQuickActions');
   const { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU, beginNoticeTask_ACU, notifyNoticeSettingsChanged_ACU } = await import('../../../src/shared/notice-hub');
@@ -161,15 +189,32 @@ beforeEach(() => {
 });
 
 describe('useDeskPetQuickActions', () => {
-  it('检测配置汇总模板、填表 API、剧情预设与剧情 API', async () => {
+  it('检测配置返回脱敏分组与去重 API 明细，按当前模式与开关派生，并支持一键复制脱敏报告', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
     const { actions, scope } = await importQuickActions();
-    expect(actions.configRows.value.map(row => row.label)).toEqual(['表格模板', '填表 API', '剧情预设', '剧情 API']);
-    expect(actions.configRows.value.map(row => row.value)).toEqual([
-      '默认预设（全局）',
-      '填表预设',
-      '剧情预设',
-      '剧情 API 预设',
-    ]);
+    const view = actions.configInspection.value;
+    expect(view.coreSection.title).toBe('基础与开关');
+    expect(view.fillModeSection.title).toBe('填表模式');
+    expect(view.worldbookSection.title).toBe('世界书读写');
+    expect(view.coreSection.fields.find(f => f.id === 'template')?.value).toContain('默认预设（全局）');
+    expect(view.apiBindings.find(b => b.id === 'api-table')?.value).toBe('跟随默认（填表预设）');
+    expect(view.apiPresets).toHaveLength(1);
+    expect(view.apiPresets[0].connectionType).toBe('酒馆主 API');
+    // 混合算法模式下不显示剧情推进 API
+    expect(view.apiBindings.find(b => b.id === 'api-plot')).toBeUndefined();
+
+    const copied = await actions.copyConfigReport();
+    expect(copied).toBe(true);
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copiedText = (writeText.mock.calls[0] as unknown as [string])[0];
+    expect(copiedText).toContain('已自动脱敏');
+    expect(copiedText).toContain('API 工具调用');
+    expect(copiedText).not.toContain('sk-secret-1234567890');
+    expect(copiedText).not.toContain('https://api.example.com');
     scope.stop();
   });
 
@@ -177,8 +222,17 @@ describe('useDeskPetQuickActions', () => {
     const { actions, scope, runtime } = await importQuickActions();
     runtime.settings_ACU.tableApiPreset = name;
     actions.detect();
-    expect(actions.configRows.value.find(row => row.label === '填表 API')?.value)
-      .toBe(name === '专用填表预设' ? name : `${name}（已失效）`);
+    const view = actions.configInspection.value;
+    const tableBinding = view.apiBindings.find(item => item.id === 'api-table');
+    if (name === '专用填表预设') {
+      expect(tableBinding?.value).toBe('专用填表预设');
+      expect(tableBinding?.tone).toBe('neutral');
+      expect(view.apiPresets[0]?.modelLabel).toBe('gpt-4.1');
+      expect(view.apiPresets[0]?.sendViaLabel).toBe('酒馆转发');
+    } else {
+      expect(tableBinding?.value).toBe('失效预设（预设已失效）');
+      expect(tableBinding?.tone).toBe('error');
+    }
     scope.stop();
   });
 

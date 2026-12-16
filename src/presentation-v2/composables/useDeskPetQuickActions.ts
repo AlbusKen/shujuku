@@ -13,11 +13,9 @@ import { beginNoticeTask_ACU, getNoticeHubSnapshot_ACU, notify_ACU, subscribeNot
 import { notifyTableDataUpdated_ACU, subscribeTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { subscribeChatConfigurationChanges_ACU } from '../../shared/chat-configuration-change';
 import { subscribeChatRuntimeReloaded_ACU } from '../../shared/chat-runtime-reload-signal';
+import { subscribeTakeoverControl_ACU } from '../../shared/takeover-control';
 import { logError_ACU } from '../../shared/utils';
 import { formatErrorDetail, formatManualUpdateDiagnosticMessage } from '../copy/error-enum-labels';
-import {
-  getActiveTemplatePresetMeta_ACU,
-} from '../../service/template/template-preset-service';
 import {
   orchestrateManualCatchUp_ACU,
   prepareManualCatchUpPlan_ACU,
@@ -43,12 +41,15 @@ import {
   type VectorTableRecallDiagnosticSnapshot_ACU,
 } from '../../service/vector/summary-vector-index-recall-status';
 import { getAcuV2PiniaForBridge, openAcuV2App } from '../bootstrap/mount';
-import { useApiPresetStore } from '../stores/api-preset-store';
-import { usePlotPresetStore } from '../stores/plot-preset-store';
+import { getAcuHostDocument, getAcuHostWindow } from '../bootstrap/host-document';
 import { useRouterStore } from '../stores/router-store';
 import { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualizer-surface';
+import {
+  buildDeskPetConfigInspection,
+  formatDeskPetConfigReport,
+} from './desk-pet-config-inspector';
 import type {
-  DeskPetMenuConfigRow,
+  DeskPetMenuConfigView,
   DeskPetMenuConfirm,
   DeskPetMenuRecallItem,
   DeskPetMenuRecallView,
@@ -354,8 +355,8 @@ function buildDeskPetRecallView(
 }
 
 export interface DeskPetQuickActions {
-  /** 「检测当前配置」的行数据，随设置变化实时重算。 */
-  configRows: ComputedRef<DeskPetMenuConfigRow[]>;
+  /** 「检测当前配置」的视图数据（纯同步只读、已脱敏），随设置变化实时重算。 */
+  configInspection: ComputedRef<DeskPetMenuConfigView>;
   /** 「最近召回记录」的展示数据；仅在混合算法召回或向量表格模式下非空。 */
   latestRecall: ComputedRef<DeskPetMenuRecallView | null>;
   /** 追平规划或执行中：菜单按钮置灰，避免重复触发。 */
@@ -365,15 +366,48 @@ export interface DeskPetQuickActions {
   openLogs: () => void;
   openVisualizer: () => void;
   detect: () => void;
+  copyConfigReport: () => Promise<boolean>;
   refreshRecall: () => void;
   requestCatchUp: () => Promise<void>;
   acceptCatchUp: () => void;
   cancelCatchUp: () => void;
 }
 
+async function writeTextToClipboard(text: string): Promise<boolean> {
+  try {
+    const hostWin = getAcuHostWindow();
+    const clipboard = hostWin?.navigator?.clipboard ?? globalThis.navigator?.clipboard;
+    if (clipboard && typeof clipboard.writeText === 'function') {
+      await clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 移动端部分浏览器或非安全上下文下回退到 textarea + execCommand
+  }
+
+  try {
+    const doc = getAcuHostDocument();
+    if (!doc?.body || typeof doc.execCommand !== 'function') return false;
+    const textarea = doc.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    doc.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const ok = doc.execCommand('copy');
+    textarea.remove();
+    return ok === true;
+  } catch {
+    return false;
+  }
+}
+
 export function useDeskPetQuickActions(): DeskPetQuickActions {
-  const apiPresetStore = useApiPresetStore();
-  const plotPresetStore = usePlotPresetStore();
   const planningBusy = ref(false);
   const catchUpBusy = ref(false);
   const confirm = ref<DeskPetMenuConfirm | null>(null);
@@ -387,12 +421,18 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   });
   const unsubscribeChatConfig = subscribeChatConfigurationChanges_ACU(() => {
     recallVersion.value += 1;
+    detectVersion.value += 1;
   });
   const unsubscribeChatReload = subscribeChatRuntimeReloaded_ACU(() => {
     recallVersion.value += 1;
+    detectVersion.value += 1;
   });
   const unsubscribeTableDataUpdated = subscribeTableDataUpdated_ACU(() => {
     recallVersion.value += 1;
+    detectVersion.value += 1;
+  });
+  const unsubscribeTakeover = subscribeTakeoverControl_ACU(() => {
+    detectVersion.value += 1;
   });
   let lastSettingsVersion = getNoticeHubSnapshot_ACU().settingsVersion;
   const unsubscribeNoticeHub = subscribeNoticeHub_ACU(() => {
@@ -400,6 +440,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     if (nextSettingsVersion !== lastSettingsVersion) {
       lastSettingsVersion = nextSettingsVersion;
       recallVersion.value += 1;
+      detectVersion.value += 1;
     }
   });
   let pending: PendingCatchUp | null = null;
@@ -411,46 +452,11 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     task => task.busy && task.feature === MANUAL_CATCH_UP_FEATURE,
   );
 
-
   const busy = computed(() => planningBusy.value || catchUpBusy.value);
 
-  function refreshPreviewStores(): void {
-    try { apiPresetStore.refreshFromSettings(); } catch { /* 预览失败不阻断动作 */ }
-    try { plotPresetStore.refreshFromSettings(); } catch { /* 预览失败不阻断动作 */ }
-  }
-
-  refreshPreviewStores();
-
-  const configRows = computed<DeskPetMenuConfigRow[]>(() => {
+  const configInspection = computed<DeskPetMenuConfigView>(() => {
     void detectVersion.value;
-    const rows: DeskPetMenuConfigRow[] = [];
-
-    try {
-      const meta = getActiveTemplatePresetMeta_ACU();
-      rows.push({ label: '表格模板', value: `${meta.displayName || '默认预设'}（${meta.scopeLabel}）` });
-    } catch {
-      rows.push({ label: '表格模板', value: '读取失败' });
-    }
-
-    const tablePreset = String(settings_ACU.tableApiPreset || '').trim();
-    rows.push({
-      label: '填表 API',
-      value: tablePreset
-        ? `${tablePreset}${apiPresetStore.presets.some(preset => preset.name === tablePreset) ? '' : '（已失效）'}`
-        : apiPresetStore.activePresetName || apiPresetStore.currentConfigLabel || '当前 API 配置不完整',
-    });
-
-    if (plotPresetStore.enabled) {
-      rows.push({
-        label: '剧情预设',
-        value: plotPresetStore.activePresetName || plotPresetStore.defaultPresetName || '未选择预设',
-      });
-      rows.push({ label: '剧情 API', value: plotPresetStore.pageApiPresetName || '跟随默认 API' });
-    } else {
-      rows.push({ label: '剧情预设', value: '剧情推进已关闭' });
-      rows.push({ label: '剧情 API', value: '—' });
-    }
-    return rows;
+    return buildDeskPetConfigInspection();
   });
 
   const latestRecall = computed<DeskPetMenuRecallView | null>(() => {
@@ -483,8 +489,17 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   });
 
   function detect(): void {
-    refreshPreviewStores();
     detectVersion.value += 1;
+  }
+
+  async function copyConfigReport(): Promise<boolean> {
+    detectVersion.value += 1;
+    const report = formatDeskPetConfigReport(configInspection.value);
+    const copied = await writeTextToClipboard(report);
+    if (!copied) {
+      notify_ACU('warning', '复制失败，当前浏览器未允许访问剪贴板。', { title: '检测当前配置' });
+    }
+    return copied;
   }
 
   function refreshRecall(): void {
@@ -677,6 +692,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     unsubscribeChatConfig();
     unsubscribeChatReload();
     unsubscribeTableDataUpdated();
+    unsubscribeTakeover();
     unsubscribeNoticeHub();
     cancelCatchUp();
     if (abortController && !abortController.signal.aborted) abortController.abort();
@@ -684,13 +700,14 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   });
 
   return {
-    configRows,
+    configInspection,
     latestRecall,
     busy,
     confirm,
     openLogs,
     openVisualizer,
     detect,
+    copyConfigReport,
     refreshRecall,
     requestCatchUp,
     acceptCatchUp,

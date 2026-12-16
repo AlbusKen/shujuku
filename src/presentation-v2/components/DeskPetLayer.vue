@@ -17,9 +17,12 @@
         :anchor="petRect"
         :viewport-width="viewport.width"
         :viewport-height="viewport.height"
+        :viewport-offset-left="viewport.offsetLeft"
+        :viewport-offset-top="viewport.offsetTop"
         :busy="quickActions.busy.value"
         :confirm="quickActions.confirm.value"
-        :config-rows="quickActions.configRows.value"
+        :config-inspection="quickActions.configInspection.value"
+        :copy-config-report="quickActions.copyConfigReport"
         :latest-recall="quickActions.latestRecall.value"
         :colors="hubState.bubbleAppearance.value.colors"
         @close="closeMenu"
@@ -75,12 +78,13 @@ const quickActions = useDeskPetQuickActions();
 
 const portalTarget = ref<HTMLElement | null>(null);
 const petRect = ref<DeskPetRect | null>(null);
-const viewport = ref({ width: 0, height: 0 });
+const viewport = ref({ width: 0, height: 0, offsetLeft: 0, offsetTop: 0 });
 const menuOpen = ref(false);
 const pet = ref<InstanceType<typeof DeskPet> | null>(null);
 const menu = ref<InstanceType<typeof DeskPetActionMenu> | null>(null);
 
 async function requestMenu(source: "pointer" | "keyboard"): Promise<void> {
+  quickActions.detect();
   quickActions.refreshRecall();
   menuOpen.value = true;
   if (source === "keyboard") {
@@ -125,17 +129,45 @@ watch(() => hubState.petEnabled.value, enabled => {
 
 function readViewport(): void {
   const win = getAcuHostWindow();
-  viewport.value = { width: win.innerWidth || 0, height: win.innerHeight || 0 };
+  const vv = win.visualViewport;
+  if (vv && vv.width > 0 && vv.height > 0) {
+    viewport.value = {
+      width: Math.round(vv.width),
+      height: Math.round(vv.height),
+      offsetLeft: Math.round(vv.offsetLeft || 0),
+      offsetTop: Math.round(vv.offsetTop || 0),
+    };
+    return;
+  }
+  viewport.value = {
+    width: win.innerWidth || 0,
+    height: win.innerHeight || 0,
+    offsetLeft: 0,
+    offsetTop: 0,
+  };
 }
+
+let trackedVisualViewport: VisualViewport | null = null;
 
 onMounted(() => {
   portalTarget.value = getAcuHostDocument().body;
   readViewport();
-  getAcuHostWindow().addEventListener("resize", readViewport);
+  const win = getAcuHostWindow();
+  win.addEventListener("resize", readViewport);
+  if (win.visualViewport) {
+    trackedVisualViewport = win.visualViewport;
+    trackedVisualViewport.addEventListener("resize", readViewport);
+    trackedVisualViewport.addEventListener("scroll", readViewport);
+  }
 });
 
 onBeforeUnmount(() => {
   getAcuHostWindow().removeEventListener("resize", readViewport);
+  if (trackedVisualViewport) {
+    trackedVisualViewport.removeEventListener("resize", readViewport);
+    trackedVisualViewport.removeEventListener("scroll", readViewport);
+    trackedVisualViewport = null;
+  }
 });
 </script>
 
