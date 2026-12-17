@@ -2924,6 +2924,38 @@ async function persistTableMutationLogV2Core_ACU(
         if (introduced.length > 0) {
           appendFrameSheetTimelineEvents_ACU(frame, introduced);
           logDebug_ACU(`[V2 Persist] 为本楼缺失的目标表补写 per-sheet checkpoint：${introduced.map(c => c.sheetKey).join('、')}（messageIndex=${target.index}）。`);
+          // 兜底保护：首次引入的新表其 per-sheet 锚点被裁为 header-only；若本次针对该表的
+          // operations 仅由行级增量（row_upsert/row_delete）构成（例如基于内存模板种子行做的
+          // 差分），且未能覆盖 afterData 中的全部行，则仅将该新表升级为 sheet_replace，
+          // 确保种子行与所有数据行在严格回放中零丢失。
+          for (const sheetKey of missingSheetKeys) {
+            const afterSheet = (afterData as any)[sheetKey] as Sheet_ACU | undefined;
+            if (!afterSheet || !Array.isArray(afterSheet.content) || afterSheet.content.length <= 1) continue;
+            const sheetOps = operations.filter(op => (op as any)?.sheetKey === sheetKey);
+            if (sheetOps.length === 0) continue;
+            const onlyRowLevelOps = sheetOps.every(op => op.kind === 'row_upsert' || op.kind === 'row_delete');
+            if (!onlyRowLevelOps) continue;
+            const coveredRowIds = new Set<string>();
+            for (const op of sheetOps) {
+              if (op.kind === 'row_upsert') coveredRowIds.add(String(op.rowId ?? '').trim());
+              else if (op.kind === 'row_delete') coveredRowIds.delete(String(op.rowId ?? '').trim());
+            }
+            const missingRows = afterSheet.content.slice(1).some(row => {
+              const rowId = Array.isArray(row) ? String(row[0] ?? '').trim() : '';
+              return !rowId || !coveredRowIds.has(rowId);
+            });
+            if (missingRows) {
+              const filtered = operations.filter(op => (op as any)?.sheetKey !== sheetKey);
+              filtered.push({
+                kind: 'sheet_replace',
+                sheetKey,
+                sheet: deepClone_ACU(afterSheet),
+                reason: 'system',
+              });
+              operations.splice(0, operations.length, ...filtered);
+              logDebug_ACU(`[V2 Persist] 新引入表 ${sheetKey} 含未覆盖的初始行，已自动回退为 sheet_replace 保底。`);
+            }
+          }
         }
       }
     }

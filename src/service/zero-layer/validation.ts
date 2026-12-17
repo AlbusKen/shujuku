@@ -397,6 +397,7 @@ export function transitionZeroLayerTurn_ACU(
       delete continuation.workingFrame;
     }
     branch.headTurnId = turn.turnId;
+    delete turn.tableCandidate;
     turn.publishedMaterials = capturePublishedMaterials_ACU(candidate, turn);
   }
   candidate.revision += 1;

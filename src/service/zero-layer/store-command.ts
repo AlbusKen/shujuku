@@ -79,6 +79,9 @@ export function mergeZeroLayerEffectReceipt_ACU(
   turn.effectReceipts.push(structuredClone(command.receipt));
   turn.userFloor.data = userData;
   turn.assistantFloor.data = assistantData;
+  if (command.receipt.kind === 'table') {
+    delete turn.tableCandidate;
+  }
   if (command.tableBackfillStatus !== undefined) {
     turn.tableBackfillStatus = command.tableBackfillStatus;
   }

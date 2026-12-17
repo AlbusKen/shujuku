@@ -22,6 +22,7 @@ import { loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-repla
 import { getLatestTableAppendMessageIndexFromChat_ACU } from './table-history';
 import { ensureStorageProviderReady_ACU } from './table-storage-strategy';
 import { runTableUpdateCommit_ACU } from './table-update-commit';
+import { buildIncrementalSheetOperationsFromDiff_ACU } from './sheet-diff-operations';
 import {
   clearRuntimeOnlyPendingSheets_ACU,
   readRuntimeOnlyPendingSheets_ACU,
@@ -68,7 +69,7 @@ async function resolveDivergedSheetKeys_ACU(
   targetMessageIndex: number,
   runtimeData: TableDataObject_ACU,
   candidateSheetKeys: string[],
-): Promise<string[] | null> {
+): Promise<{ divergedSheetKeys: string[]; replayedData: Record<string, unknown> | null } | null> {
   try {
     const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
       maxMessageIndex: targetMessageIndex,
@@ -84,13 +85,16 @@ async function resolveDivergedSheetKeys_ACU(
       return null;
     }
     const replayed = replay?.data as Record<string, unknown> | undefined;
-    if (!replayed) return candidateSheetKeys;
-    return candidateSheetKeys.filter(sheetKey => (
-      serializeSheetContent_ACU(replayed[sheetKey]) !== serializeSheetContent_ACU((runtimeData as Record<string, unknown>)[sheetKey])
-    ));
+    if (!replayed) return { divergedSheetKeys: candidateSheetKeys, replayedData: null };
+    return {
+      divergedSheetKeys: candidateSheetKeys.filter(sheetKey => (
+        serializeSheetContent_ACU(replayed[sheetKey]) !== serializeSheetContent_ACU((runtimeData as Record<string, unknown>)[sheetKey])
+      )),
+      replayedData: replayed,
+    };
   } catch (error) {
     logError_ACU('[RuntimeOnlyFlush] 回放比对失败，按全部登记表落盘。', error);
-    return candidateSheetKeys;
+    return { divergedSheetKeys: candidateSheetKeys, replayedData: null };
   }
 }
 
@@ -125,23 +129,29 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     return { flushed: false, sheetKeys: [], error: 'no AI message to persist runtime-only changes' };
   }
 
-  const divergedSheetKeys = await resolveDivergedSheetKeys_ACU(chat, scope.isolationKey, targetMessageIndex, runtimeData, candidateSheetKeys);
-  if (divergedSheetKeys === null) {
+  const diverged = await resolveDivergedSheetKeys_ACU(chat, scope.isolationKey, targetMessageIndex, runtimeData, candidateSheetKeys);
+  if (diverged === null) {
     // 保留登记：恢复收敛完成后，下次提交或构建基底前的 flush 会重试。
     return { flushed: false, sheetKeys: [], error: '聊天历史仅可经兼容宽容回放读出（严格回放失败），已跳过 runtime-only 落盘；请先完成 V2 恢复收敛。' };
   }
+  const { divergedSheetKeys, replayedData } = diverged;
   if (divergedSheetKeys.length === 0) {
     clearRuntimeOnlyPendingSheets_ACU(scope);
     logDebug_ACU(`[RuntimeOnlyFlush] ${reason}: 运行时与聊天回放一致，无需落盘（${candidateSheetKeys.join('、')}）。`);
     return { flushed: false, sheetKeys: [] };
   }
 
-  const operations: TableMutationOperationV2_ACU[] = divergedSheetKeys.map(sheetKey => ({
-    kind: 'sheet_replace',
-    sheetKey,
-    sheet: cloneJson_ACU((runtimeData as Record<string, any>)[sheetKey]) as Sheet_ACU,
-    reason: 'system',
-  }));
+  const operations: TableMutationOperationV2_ACU[] = buildIncrementalSheetOperationsFromDiff_ACU(
+    replayedData,
+    runtimeData,
+    divergedSheetKeys,
+    'system',
+  );
+  if (operations.length === 0) {
+    clearRuntimeOnlyPendingSheets_ACU(scope);
+    logDebug_ACU(`[RuntimeOnlyFlush] ${reason}: 差分结果为空，无需落盘（${divergedSheetKeys.join('、')}）。`);
+    return { flushed: false, sheetKeys: [] };
+  }
   const writeSet = divergedSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
 
   const commitResult = await runTableUpdateCommit_ACU<null>({

@@ -67,6 +67,7 @@ import { createLorebookReadContext_ACU, type LorebookReadContext_ACU } from '../
 import { abortableDelay } from '../../shared/abortable-delay';
 
 import { applyTableDelta_ACU, isDeltaTagData_ACU } from './table-delta';
+import { buildIncrementalSheetOperationsFromDiff_ACU } from './sheet-diff-operations';
 /**
  * 表名标准化：trim 后空串视为无效键
  */
@@ -1074,15 +1075,22 @@ function buildSheetReplaceOperationsFromData_ACU(
 }
 
 /**
- * 对 afterData 中给定持久化范围内的总结/大纲表应用自动编号，返回内容实际变化的表键。
+ * 对 afterData 中给定持久化范围内的总结/大纲表应用自动编号，返回内容实际变化的表键
+ * 以及自动编号前的最小化差分基线（仅包含内容发生变化的表，用于生成行级 `row_upsert`）。
  *
  * 编号只作用于本次会被持久化的表（scopeKeys）：编号变更必须随 afterData 一起落盘，
  * 否则 persist 的 replay === afterData 校验会失败或编号静默丢失。调用方须对返回的
- * 表键追加 sheet_replace 操作——sql_sheet_batch 回放不应用编号，必须由 replace 覆盖
- * 才能保证回放结果与 afterData 一致（回放零语义改动）。
+ * 表键追加由 `buildIncrementalSheetOperationsFromDiff_ACU` 生成的行级增量（或无损兜底
+ * `sheet_replace`）——sql_sheet_batch 回放不应用编号，必须由后续操作补齐才能保证
+ * 回放结果与 afterData 逐字节一致（回放零语义改动，且避免每次填表写入整张纪要表）。
  */
-function applyAutoNumberingWithinScope_ACU(afterData: Record<string, any>, scopeKeys: readonly string[]): string[] {
-    if (!afterData || typeof afterData !== 'object' || !Array.isArray(scopeKeys) || scopeKeys.length === 0) return [];
+function applyAutoNumberingWithinScopeWithBaseline_ACU(
+    afterData: Record<string, any>,
+    scopeKeys: readonly string[],
+): { renumberedSheetKeys: string[]; beforeSnapshot: Record<string, any> } {
+    if (!afterData || typeof afterData !== 'object' || !Array.isArray(scopeKeys) || scopeKeys.length === 0) {
+        return { renumberedSheetKeys: [], beforeSnapshot: {} };
+    }
     const view: Record<string, any> = {};
     const before = new Map<string, string>();
     for (const sheetKey of scopeKeys) {
@@ -1093,11 +1101,22 @@ function applyAutoNumberingWithinScope_ACU(afterData: Record<string, any>, scope
         before.set(sheetKey, JSON.stringify(sheet.content ?? null));
     }
     applySpecialIndexSequenceToSummaryTables_ACU(view);
-    const renumbered: string[] = [];
+    const renumberedSheetKeys: string[] = [];
+    const beforeSnapshot: Record<string, any> = {};
     for (const [sheetKey, snapshot] of before) {
-        if (JSON.stringify(view[sheetKey]?.content ?? null) !== snapshot) renumbered.push(sheetKey);
+        if (JSON.stringify(view[sheetKey]?.content ?? null) !== snapshot) {
+            renumberedSheetKeys.push(sheetKey);
+            beforeSnapshot[sheetKey] = {
+                ...view[sheetKey],
+                content: JSON.parse(snapshot),
+            };
+        }
     }
-    return renumbered;
+    return { renumberedSheetKeys, beforeSnapshot };
+}
+
+function applyAutoNumberingWithinScope_ACU(afterData: Record<string, any>, scopeKeys: readonly string[]): string[] {
+    return applyAutoNumberingWithinScopeWithBaseline_ACU(afterData, scopeKeys).renumberedSheetKeys;
 }
 
 /**
@@ -2198,7 +2217,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             const keysToTrack = scopedKeys([...new Set([...modifiedKeys, ...initializedKeys])].sort());
             // 自动编号（live SQL 填表出口）：作用于本次持久化范围内启用锁的总结/大纲表，
             // 并同步回写活跃 SQLite provider，保持内存快照、SQLite 引擎与 V2 回放三者一致。
-            const renumberedSheetKeys = applyAutoNumberingWithinScope_ACU(runtimeData, keysToSave);
+            const autoNumbering = applyAutoNumberingWithinScopeWithBaseline_ACU(runtimeData, keysToSave);
+            const renumberedSheetKeys = autoNumbering.renumberedSheetKeys;
             syncAutoNumberedSheetsToSqlProvider_ACU(provider, runtimeData, renumberedSheetKeys);
             // 与快照路径同理：缺少 full checkpoint 锚点时本次写入是初始
             // checkpoint，只接受 afterData，不能附带 sql_sheet_batch operations；但若已存在
@@ -2230,9 +2250,16 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     }
                     operations.push(...operationBuild.operations);
                 }
-                // sql_sheet_batch 回放不应用自动编号：对编号实际变化的表追加 sheet_replace
-                // 覆盖，保证回放结果与 afterData（含编号）逐字节一致。
-                operations.push(...buildSheetReplaceOperationsFromData_ACU(runtimeData, renumberedSheetKeys, 'system'));
+                // sql_sheet_batch 回放不应用自动编号：仅对编号实际变化的行追加行级 row_upsert
+                // （不满足行级差分条件时自动无损回退为 sheet_replace），保证回放与 afterData 逐字节一致。
+                operations.push(
+                    ...buildIncrementalSheetOperationsFromDiff_ACU(
+                        autoNumbering.beforeSnapshot,
+                        runtimeData,
+                        renumberedSheetKeys,
+                        'system',
+                    ),
+                );
             } else {
                 logDebug_ACU(
                     `[V2 Fill] 目标楼层 #${options.saveTargetIndex} 前无承载目标表的 full checkpoint，`
@@ -2360,6 +2387,15 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         parsedKeys.forEach((sheetKey: string) => modifiedKeySet.add(sheetKey));
     }
 
+    const preSpecialIndexSnapshot: Record<string, any> = {};
+    if (operations.length > 0) {
+        for (const sheetKey of new Set<string>([...modifiedKeySet, ...initializedSheetKeys])) {
+            const sheet = (workingTableData as any)?.[sheetKey];
+            if (sheet && typeof sheet === 'object') {
+                preSpecialIndexSnapshot[sheetKey] = JSON.parse(JSON.stringify(sheet));
+            }
+        }
+    }
     applySpecialIndexSequenceToSummaryTables_ACU(workingTableData);
 
     const modifiedKeys = [...modifiedKeySet].sort();
@@ -2469,6 +2505,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         };
 
         let commitWorkingData: Record<string, any> = workingTableData;
+        let commitBaseSnapshot: Record<string, any> = baseSnapshot;
         let commitBaseRevision = options.baseRevision;
         let isRebasedCommit = false;
         let commitResult: Awaited<ReturnType<typeof runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>>> = {
@@ -2514,7 +2551,40 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     if (typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) return true;
                     return scopedKeys([sheetKey]).length > 0;
                 });
-                effectiveOperations = [...scopedOperations, ...buildSheetReplaceOperationsFromData_ACU(tableDataForCommit, keysToSave, 'system')];
+                if (hasTemporaryReplayArtifacts) {
+                    effectiveOperations = [
+                        ...scopedOperations,
+                        ...buildSheetReplaceOperationsFromData_ACU(tableDataForCommit, keysToSave, 'system'),
+                    ];
+                } else if (scopedOperations.length > 0) {
+                    const scopedSqlSheetKeys = new Set<string>(
+                        scopedOperations
+                            .filter((op): op is Extract<TableMutationOperationV2_ACU, { kind: 'sql_sheet_batch' }> => op.kind === 'sql_sheet_batch')
+                            .map(op => op.sheetKey),
+                    );
+                    const nonSqlKeys = keysToSave.filter(sheetKey => !scopedSqlSheetKeys.has(sheetKey));
+                    const sqlFollowupKeys = keysToSave.filter(sheetKey => scopedSqlSheetKeys.has(sheetKey));
+                    const nonSqlOps = buildIncrementalSheetOperationsFromDiff_ACU(
+                        commitBaseSnapshot,
+                        tableDataForCommit,
+                        nonSqlKeys,
+                        'system',
+                    );
+                    const sqlFollowupOps = buildIncrementalSheetOperationsFromDiff_ACU(
+                        preSpecialIndexSnapshot,
+                        tableDataForCommit,
+                        sqlFollowupKeys,
+                        'system',
+                    );
+                    effectiveOperations = [...scopedOperations, ...nonSqlOps, ...sqlFollowupOps];
+                } else {
+                    effectiveOperations = buildIncrementalSheetOperationsFromDiff_ACU(
+                        commitBaseSnapshot,
+                        tableDataForCommit,
+                        keysToSave,
+                        'system',
+                    );
+                }
             } else {
                 // 本次写入将成为初始 full checkpoint，afterData 快照已包含全部结果；
                 // 记录日志便于区分“按设计走 checkpoint”与“锚点判定异常导致数据未落增量”。
@@ -2592,6 +2662,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 + `基于最新快照无损重放本次 AI 填表结果（attempt=${rebaseAttempt + 1}, modified=${modifiedKeys.join(',') || '无'}）。`,
             );
             commitWorkingData = rebasedData;
+            commitBaseSnapshot = freshRead.snapshot;
             commitBaseRevision = freshRead.baseRevision;
             isRebasedCommit = true;
         }
@@ -3907,10 +3978,18 @@ export async function executeCardUpdateCore_ACU(
                             })
                             : fillAttemptKeys;
                         // 自动编号（卡级 SQL 出口）：只作用于本次持久化范围内的表，同步回写活跃
-                        // SQLite provider 并追加 sheet_replace，消除 live/SQLite/回放编号漂移。
-                        const renumberedSheetKeys = applyAutoNumberingWithinScope_ACU(runtimeData, keysToActuallySave);
+                        // SQLite provider 并仅对编号变化行追加行级 row_upsert（不满足条件时无损回退 sheet_replace）。
+                        const autoNumbering = applyAutoNumberingWithinScopeWithBaseline_ACU(runtimeData, keysToActuallySave);
+                        const renumberedSheetKeys = autoNumbering.renumberedSheetKeys;
                         syncAutoNumberedSheetsToSqlProvider_ACU(provider, runtimeData, renumberedSheetKeys);
-                        operations.push(...buildSheetReplaceOperationsFromData_ACU(runtimeData, renumberedSheetKeys, 'system'));
+                        operations.push(
+                            ...buildIncrementalSheetOperationsFromDiff_ACU(
+                                autoNumbering.beforeSnapshot,
+                                runtimeData,
+                                renumberedSheetKeys,
+                                'system',
+                            ),
+                        );
                         const revisionWriteSet = parsedKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
 
                         return {
@@ -4066,7 +4145,12 @@ export async function executeCardUpdateCore_ACU(
                             return keysToTrackAsUpdated.includes(sheetKey);
                         })
                         : fillAttemptKeys;
-                    const operations = buildSheetReplaceOperationsFromData_ACU(workingTableData, keysToActuallySave, 'system');
+                    const operations = buildIncrementalSheetOperationsFromDiff_ACU(
+                        rawBaseSnapshot,
+                        workingTableData,
+                        keysToActuallySave,
+                        'system',
+                    );
 
                     return {
                         success: true,

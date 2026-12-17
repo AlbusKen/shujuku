@@ -31,6 +31,7 @@ import { isSqliteMode } from '../table/storage-mode';
 import { getLatestAiMessageIndexFromChat_ACU } from '../table/table-history';
 import { reloadStorageProvider } from '../table/table-storage-strategy';
 import { runTableUpdateCommit_ACU } from '../table/table-update-commit';
+import { buildIncrementalOperationsForSheetDiff_ACU } from '../table/sheet-diff-operations';
 import { updateReadableLorebookEntry_ACU } from '../worldbook/pipeline';
 import {
   getClassicRecentChronicleRows_ACU,
@@ -1201,6 +1202,7 @@ export async function commitHybridAlgoRecallTagsBackfill_ACU(
       return { success: false, error: '纪要表缺少「召回标签」列，无法写入补充结果。' };
     }
 
+    const beforeSheet = JSON.parse(JSON.stringify(sheet)) as Sheet_ACU;
     let updatedCount = 0;
     for (let rowIndex = 1; rowIndex < sheet.content.length; rowIndex += 1) {
       const row = sheet.content[rowIndex];
@@ -1209,9 +1211,15 @@ export async function commitHybridAlgoRecallTagsBackfill_ACU(
       const nextTag = tagsByRowId.get(rowId);
       if (!nextTag) continue;
       while (row.length < headers.length) row.push(null);
+      if (row[recallColIdx] === nextTag) continue;
       row[recallColIdx] = nextTag;
       updatedCount += 1;
     }
+
+    const diffOperations = buildIncrementalOperationsForSheetDiff_ACU(sheetKey, beforeSheet, sheet, 'system');
+    const operations = diffOperations.length > 0
+      ? diffOperations
+      : [{ kind: 'sheet_replace' as const, sheetKey, sheet, reason: 'system' as const }];
 
     return {
       success: true,
@@ -1219,7 +1227,7 @@ export async function commitHybridAlgoRecallTagsBackfill_ACU(
       tableData: data,
       mutationResult: { changes: updatedCount, errors: [] },
       persist: {
-        operations: [{ kind: 'sheet_replace', sheetKey, sheet, reason: 'system' }],
+        operations,
       },
     };
   });
@@ -1285,6 +1293,7 @@ export async function commitClassicBigSummaryBackfill_ACU(
     if (!data || !sheet) {
       return { success: false, error: '「大总结」表结构异常，无法写入补充结果。' };
     }
+    const beforeSheet = JSON.parse(JSON.stringify(sheet)) as Sheet_ACU;
     const headerRow = Array.isArray(sheet.content?.[0]) && sheet.content[0].length >= 2
       ? [...sheet.content[0]]
       : ['row_id', '总结'];
@@ -1295,13 +1304,18 @@ export async function commitClassicBigSummaryBackfill_ACU(
     });
     sheet.content = [headerRow, ...summaryRows];
 
+    const diffOperations = buildIncrementalOperationsForSheetDiff_ACU(bigSummaryKey, beforeSheet, sheet, 'system');
+    const operations = diffOperations.length > 0
+      ? diffOperations
+      : [{ kind: 'sheet_replace' as const, sheetKey: bigSummaryKey, sheet, reason: 'system' as const }];
+
     return {
       success: true,
       value: summaryRows.length,
       tableData: data,
       mutationResult: { changes: summaryRows.length, errors: [] },
       persist: {
-        operations: [{ kind: 'sheet_replace', sheetKey: bigSummaryKey, sheet, reason: 'system' }],
+        operations,
         beforePersist: () => {
           const rollback = stageFlightModeHiddenRowIds_ACU(normalizedHiddenIds);
           return rollback ? { rollback } : undefined;

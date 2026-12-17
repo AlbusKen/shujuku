@@ -1780,9 +1780,7 @@ describe('executeCardUpdateCore_ACU', () => {
     expect(persistOptions.transactionContext).toBe(txCtx);
     expect(persistOptions.tableData.sheet_1.content).toContainEqual(['2', '新B']);
     expect(persistOptions.operations).toEqual([
-      { kind: 'sheet_replace', sheetKey: 'sheet_1', sheet: expect.objectContaining({
-        content: [['row_id', '值'], ['1', '旧B'], ['2', '新B']],
-      }), reason: 'system' },
+      { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: ['2', '新B'] },
     ]);
     expect(mockCurrentJsonTableData.sheet_0.content).toEqual([['row_id', '值'], ['1', '旧A']]);
   });
@@ -5704,12 +5702,8 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     }));
     const savePayload = mockPersistTablesToChatMessage.mock.calls[0][0];
     expect(savePayload.operations).toEqual([
-      { kind: 'sheet_replace', sheetKey: 'sheet_0', sheet: expect.objectContaining({
-        content: [['row_id', '值'], ['1', 'base-a'], ['2', '来自A']],
-      }), reason: 'system' },
-      { kind: 'sheet_replace', sheetKey: 'sheet_1', sheet: expect.objectContaining({
-        content: [['row_id', '值'], ['1', 'base-b'], ['2', '来自B']],
-      }), reason: 'system' },
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '来自A'] },
+      { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: ['2', '来自B'] },
     ]);
     expect(savePayload.operations.some((operation: any) => operation.kind === 'data_replace')).toBe(false);
     expect(mockSaveIndependentTable).not.toHaveBeenCalled();
@@ -5913,7 +5907,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     ]);
   });
 
-  it('锚点存在时恢复增量提交，仍然生成 sheet_replace operations', async () => {
+  it('锚点存在时恢复增量提交，生成最小化行级 row_upsert operations', async () => {
     const baseSnapshot = {
       sheet_0: { name: '表A', content: [['row_id', '值'], ['1', 'base-a']] },
     };
@@ -5927,9 +5921,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     expect(result.success).toBe(true);
     const savePayload = mockPersistTablesToChatMessage.mock.calls[0][0];
     expect(savePayload.operations).toEqual([
-      { kind: 'sheet_replace', sheetKey: 'sheet_0', sheet: expect.objectContaining({
-        content: [['row_id', '值'], ['1', 'base-a'], ['2', '来自A']],
-      }), reason: 'system' },
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '来自A'] },
     ]);
   });
 
@@ -5962,10 +5954,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     }));
     const savePayload = mockPersistTablesToChatMessage.mock.calls[0][0];
     expect(savePayload.operations).toEqual([
-      { kind: 'sheet_replace', sheetKey: 'sheet_0', sheet: expect.objectContaining({
-        content: [['row_id', '值'], ['1', 'base-a'], ['2', '来自A']],
-      }), reason: 'system' },
-      { kind: 'sheet_replace', sheetKey: 'sheet_1', sheet: expect.objectContaining({ content: [['row_id', '值'], ['1', 'base-b']] }), reason: 'system' },
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '来自A'] },
     ]);
     expect(savePayload.operations.some((operation: any) => operation.kind === 'data_replace')).toBe(false);
   });
@@ -6037,7 +6026,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     vi.mocked(isSqliteMode).mockReturnValue(false);
   });
 
-  it('SQL 模式 live 填表出口对总结表应用自动编号，并以 sheet_replace 保证回放一致', async () => {
+  it('SQL 模式 live 填表出口对总结表应用自动编号，并以行级 row_upsert 保证回放一致', async () => {
     const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
     const { isSummaryOrOutlineTable_ACU } = await import('../../../src/shared/utils');
     vi.mocked(isSqliteMode).mockReturnValue(true);
@@ -6059,15 +6048,14 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
       // 自动编号已应用到 live 出口（编码列按 /编码|索引/ 匹配失败时回退末列）
       const savedData = mockPersistTablesToChatMessage.mock.calls[0][0].tableData;
       expect(savedData.sheet_0.content).toEqual([['row_id', 'value'], ['1', 'AM0001'], ['2', 'AM0002']]);
-      // 回放一致性：sql_sheet_batch 回放不应用编号，必须由末位 sheet_replace 覆盖
+      // 回放一致性：sql_sheet_batch 回放不应用编号，对编号变化的行追加最小化 row_upsert
       const operations = mockPersistTablesToChatMessage.mock.calls[0][0].operations;
-      expect(operations[operations.length - 1]).toEqual({
-        kind: 'sheet_replace',
-        sheetKey: 'sheet_0',
-        sheet: expect.objectContaining({ content: [['row_id', 'value'], ['1', 'AM0001'], ['2', 'AM0002']] }),
-        reason: 'system',
-      });
       expect(operations.some((op: any) => op.kind === 'sql_sheet_batch' && op.sheetKey === 'sheet_0')).toBe(true);
+      expect(operations.some((op: any) => op.kind === 'sheet_replace')).toBe(false);
+      expect(operations.slice(1)).toEqual([
+        { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'AM0001'] },
+        { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'AM0002'] },
+      ]);
     } finally {
       vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
       vi.mocked(isSqliteMode).mockReturnValue(false);

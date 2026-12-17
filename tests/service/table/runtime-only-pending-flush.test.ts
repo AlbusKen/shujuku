@@ -81,7 +81,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     expect(mocks.commit).not.toHaveBeenCalled();
   });
 
-  it('登记表与回放不一致时，以 sheet_replace 写回最新 AI 楼层并清空登记', async () => {
+  it('登记表与回放不一致时，以最小化行级增量写回最新 AI 楼层并清空登记', async () => {
     markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_a', 'sheet_b'] });
 
     const result = await flushRuntimeOnlyPendingChanges_ACU('processUpdatesBatch');
@@ -101,10 +101,10 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
       writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }],
     });
     expect(options.operations).toEqual([{
-      kind: 'sheet_replace',
+      kind: 'row_upsert',
       sheetKey: 'sheet_a',
-      sheet: expect.objectContaining({ content: [['row_id', '值'], ['1', '前端写入']] }),
-      reason: 'system',
+      rowId: '1',
+      cells: ['1', '前端写入'],
     }]);
     const applied = apply({});
     expect(applied.success).toBe(true);
@@ -154,7 +154,12 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_a'] });
     const result = await flushRuntimeOnlyPendingChanges_ACU('test');
     expect(result.flushed).toBe(true);
-    expect(mocks.commit.mock.calls[0][0].operations[0].sheet.content).toEqual([['row_id', '值'], ['1', 'native 行']]);
+    expect(mocks.commit.mock.calls[0][0].operations).toEqual([{
+      kind: 'row_upsert',
+      sheetKey: 'sheet_a',
+      rowId: '1',
+      cells: ['1', 'native 行'],
+    }]);
   });
 
   it('模块加载即向 state 注册落盘器，提交模型可通过注册入口触发', async () => {
