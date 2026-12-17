@@ -21,7 +21,7 @@ import { withApiRequestTimeout_ACU } from '../api-request-timeout';
 import { chatTurnFromJson_ACU, readFetchChatTurn_ACU, type AiChatTurn_ACU } from '../native-tool';
 import { adaptTableFillPromptSegmentsToToolMode_ACU, buildTableFillNativeTools_ACU, resolveTableFillToolTurn_ACU } from './table-fill-tools';
 import { isNativeToolChannelAvailable_ACU } from '../agent-tool-mode';
-import { logAutoFillStage_ACU, logAutoFillSkip_ACU } from '../../../shared/trigger-diagnostics';
+import { extractAutoFillErrorDetails_ACU, logAutoFillStage_ACU, logAutoFillSkip_ACU } from '../../../shared/trigger-diagnostics';
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
 import { getAbortReason_ACU, runWithAbortSignal_ACU, throwIfAborted_ACU } from '../../../shared/abort-signal';
 
@@ -554,6 +554,7 @@ export class RetryableAiResponseError_ACU extends Error {
                 ? error.code : (error as { name?: string })?.name === 'ApiPresetUnresolvedError_ACU'
                     ? 'api_preset_unresolved' : (error as { code?: string })?.code === 'api_channel_changed_during_preparation'
                         ? 'api_channel_changed_during_preparation' : 'api_request_failed',
+            ...extractAutoFillErrorDetails_ACU(error),
         });
         throw error;
     } finally {

@@ -38,7 +38,7 @@ import { buildBatchMergeBase_ACU, executeAutoFillStagingGroups_ACU, processGroup
 import type { TableFillChatView_ACU } from '../../../service/table/table-fill-request-guard';
 import { isSqliteMode } from '../../../service/table/storage-mode';
 import { startRuntimePerformanceSpan_ACU } from '../../../shared/runtime-performance';
-import { logAutoFillSkip_ACU, logAutoFillStage_ACU, type AutoFillSkipContext_ACU } from '../../../shared/trigger-diagnostics';
+import { extractAutoFillErrorDetails_ACU, logAutoFillSkip_ACU, logAutoFillStage_ACU, type AutoFillSkipContext_ACU } from '../../../shared/trigger-diagnostics';
 import { isFillEligibleAiMessage_ACU } from '../../../service/runtime/message-handler';
 import { flushChatMutationRefresh_ACU } from '../../bootstrap/chat-mutation-scheduler';
 import {
@@ -182,7 +182,11 @@ export function cancelPendingAutoFillEvent_ACU(): void {
             return;
           } catch (error) {
             if (canProcessEvent('swipe_error') && !(error instanceof DOMException && error.name === 'AbortError')) {
-              logAutoFillSkip_ACU('execution_failed', { ...context, stage: 'native_swipe' });
+              logAutoFillSkip_ACU('execution_failed', {
+                ...context,
+                stage: 'native_swipe',
+                ...extractAutoFillErrorDetails_ACU(error),
+              });
               logWarn_ACU('[Swipe] 本次 Swipe 填表未完成。', error);
               showToastr_ACU('warning', formatNativeSwipeErrorNotice_ACU('本次 Swipe 填表未完成，请确认当前候选和表格。', error), '数据库');
             }
@@ -192,7 +196,11 @@ export function cancelPendingAutoFillEvent_ACU(): void {
         await runAutomaticUpdateIfNeeded_ACU({ ...performanceContext, runId }, context, canProcessEvent);
         logAutoFillStage_ACU('queue_completed', context);
       } catch (error) {
-        logAutoFillSkip_ACU('execution_failed', { ...context, stage: 'dispatch' });
+        logAutoFillSkip_ACU('execution_failed', {
+          ...context,
+          stage: 'dispatch',
+          ...extractAutoFillErrorDetails_ACU(error),
+        });
         throw error;
       } finally {
         if (typeof _end_autoFillScheduling_ACU === 'function') _end_autoFillScheduling_ACU();
@@ -344,6 +352,7 @@ export function cancelPendingAutoFillEvent_ACU(): void {
       if (event.phase === 'retry' || event.phase === 'error') {
         logAutoFillSkip_ACU('execution_failed', {
           ...context, stage: event.phase, batchNumber: event.currentBatch, attempt: event.attempt,
+          ...(event.message ? extractAutoFillErrorDetails_ACU(event.message) : {}),
         });
       }
       if (!autoProgressTask && event.phase === 'calling_ai') {
@@ -451,10 +460,12 @@ export function cancelPendingAutoFillEvent_ACU(): void {
       failedGroupCount: result.failedGroups, diagnosticCode: result.diagnosticCode,
     });
     if (result.success === false || result.failedGroups > 0) {
+      const firstResultError = Array.isArray(result.errors) && result.errors.length > 0 ? result.errors[0] : '';
       logAutoFillSkip_ACU(result.diagnosticCode === 'staging_runner_unavailable'
         ? 'staging_runner_unavailable' : 'execution_failed', {
         ...context, stage: 'execute', groupCount: result.totalGroups,
         failedGroupCount: result.failedGroups, diagnosticCode: result.diagnosticCode,
+        ...(firstResultError ? extractAutoFillErrorDetails_ACU(firstResultError) : {}),
       });
     }
     if (!result.aborted && (result.failedGroups > 0 || result.success === false)) {

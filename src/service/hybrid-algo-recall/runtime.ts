@@ -10,8 +10,13 @@
  */
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { SillyTavern_API_ACU } from '../../shared/host-api';
+import { notify_ACU } from '../../shared/notice-hub';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import type {
+  GeminiDecisionsScoreBatchRequest_ACU,
+  GeminiDecisionsScoreBatchResult_ACU,
+} from '../../data/gateways/gemini-decisions-gateway';
 import * as fillModeGate_ACU from '../fill-mode/fill-mode-gate';
 import type { HybridAlgoRecallPlan_ACU } from '../fill-mode/fill-mode-resolver';
 import {
@@ -30,6 +35,16 @@ import {
 } from '../worldbook/injection-engine-config';
 import type { ZeroLayerPlotCandidate_ACU } from '../zero-layer/model';
 import { isChronicleSheetName_ACU } from './chronicle-extractor';
+import {
+  getHybridAlgoDecisionScoringReadiness_ACU,
+  normalizeHybridAlgoDecisionScoringConfig_ACU,
+  readHybridAlgoDecisionScoringConfig_ACU,
+  type HybridAlgoDecisionScoringConfig_ACU,
+} from './decision-model-config';
+import {
+  runHybridAlgoDecisionModelRecall_ACU,
+  type RunHybridAlgoDecisionModelRecallResult_ACU,
+} from './decision-model-scorer';
 import { runHybridAlgoRecall_ACU } from './scorer';
 import type {
   HybridAlgoQueryTurn_ACU,
@@ -85,6 +100,8 @@ export interface HybridAlgoRecallDiagnosticSnapshot_ACU {
   rankedRowIds: string[];
   selectedItems?: HybridAlgoRecallDiagnosticSelectedItem_ACU[];
   topCandidates: HybridAlgoRecallDiagnosticCandidate_ACU[];
+  scoringEngine?: 'local' | 'decision_model';
+  decisionFallbackReason?: string;
   error?: string;
 }
 
@@ -93,6 +110,13 @@ export interface RunHybridAlgoNormalModeRecallOptions_ACU {
   chat?: readonly Record<string, unknown>[];
   tableData?: TableDataObject_ACU | Record<string, any> | null;
   plan?: Partial<HybridAlgoRecallConfig_ACU> | HybridAlgoRecallPlan_ACU | null;
+  /** 可选覆盖本轮决策模型评分配置；传 null 表示强制走本地纯算法 */
+  decisionConfig?: Partial<HybridAlgoDecisionScoringConfig_ACU> | null;
+  /** 可选注入批次请求实现，供单测使用 */
+  decisionRequestBatch?: (
+    req: GeminiDecisionsScoreBatchRequest_ACU,
+  ) => Promise<GeminiDecisionsScoreBatchResult_ACU>;
+  signal?: AbortSignal;
   source?: string;
   assertActive?: () => void;
   onEntriesApplied?: ChronicleBlueLightEntriesAppliedCallback_ACU;
@@ -108,6 +132,8 @@ export interface RunHybridAlgoNormalModeRecallResult_ACU {
   blueLightCount?: number;
   selectedIndexCodes?: string[];
   elapsedMs?: number;
+  scoringEngine?: 'local' | 'decision_model';
+  decisionFallbackReason?: string;
   recallResult?: HybridAlgoRecallResult_ACU;
 }
 
@@ -304,7 +330,70 @@ function buildDiagnosticFromResult_ACU(
         selected: candidate.selected,
         selectionReason: candidate.selectionReason,
       })),
+    scoringEngine: 'local',
   };
+}
+
+function buildDiagnosticFromDecisionResult_ACU(
+  result: Extract<RunHybridAlgoDecisionModelRecallResult_ACU, { status: 'success' }>,
+  blueLightCount: number,
+  queryText: string,
+): HybridAlgoRecallDiagnosticSnapshot_ACU {
+  const scope = readCurrentRecallScope_ACU();
+  const scoreByRowId = new Map(result.candidates.map((c) => [c.row.rowId, c.fineScore]));
+  return {
+    timestamp: Date.now(),
+    mode: 'normal',
+    belowThreshold: false,
+    totalRowCount: result.totalRowCount,
+    selectedCount: result.selectedRows.length,
+    blueLightCount,
+    elapsedMs: result.elapsedMs,
+    queryText,
+    chatFileIdentifier: scope.chatFileIdentifier,
+    isolationKey: scope.isolationKey,
+    selectedIndexCodes: [...result.selectedIndexCodes],
+    selectedRowIds: [...result.selectedRowIds],
+    recentFixedRowIds: [],
+    rankedRowIds: [...result.rankedRowIds],
+    selectedItems: result.selectedRows.map((row) => ({
+      rowId: row.rowId,
+      indexCode: row.indexCode,
+      timeSpan: row.timeSpan,
+      location: row.location,
+      summary: row.summary,
+      chronicleText: row.chronicleText,
+      finalScore: scoreByRowId.get(row.rowId) ?? 0,
+      selectionReason: 'ranked',
+    })),
+    topCandidates: result.candidates
+      .slice(0, MAX_DIAGNOSTIC_TOP_CANDIDATES_ACU)
+      .map((candidate) => ({
+        rowId: candidate.row.rowId,
+        indexCode: candidate.row.indexCode,
+        summary: candidate.row.summary,
+        finalScore: candidate.fineScore,
+        coreRelevance: candidate.fineScore,
+        entityScore: 0,
+        bm25Score: 0,
+        conceptScore: 0,
+        graphScore: 0,
+        priorScore: 0,
+        selected: candidate.selected,
+        selectionReason: candidate.selected ? 'ranked' : 'filtered_out',
+      })),
+    scoringEngine: 'decision_model',
+  };
+}
+
+function resolveEffectiveDecisionScoringConfig_ACU(
+  override: RunHybridAlgoNormalModeRecallOptions_ACU['decisionConfig'],
+): HybridAlgoDecisionScoringConfig_ACU | null {
+  if (override === null) return null;
+  if (override !== undefined) {
+    return normalizeHybridAlgoDecisionScoringConfig_ACU(override).config;
+  }
+  return readHybridAlgoDecisionScoringConfig_ACU().config;
 }
 
 function normalizePlanToConfig_ACU(
@@ -580,6 +669,111 @@ export async function runHybridAlgoNormalModeRecall_ACU(
         : []);
     const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(chat, currentInput);
 
+    // 可选：Google Gemini Decisions API 两阶段评分通道（默认关闭）
+    let decisionFallbackReason: string | undefined;
+    const effectiveDecisionConfig = resolveEffectiveDecisionScoringConfig_ACU(options.decisionConfig);
+    if (effectiveDecisionConfig?.enabled) {
+      const readiness = getHybridAlgoDecisionScoringReadiness_ACU(effectiveDecisionConfig);
+      if (!readiness.ready) {
+        decisionFallbackReason = readiness.reason || '决策模型配置不完整';
+        logWarn_ACU(
+          `[混合算法召回][normal][decision-model] ${decisionFallbackReason}，本轮回退到本地混合算法召回。`,
+        );
+        notify_ACU(
+          'warning',
+          `决策模型评分配置不完整（${decisionFallbackReason}），本轮已回退到本地混合算法召回。`,
+          { title: '决策模型评分' },
+        );
+      } else {
+        try {
+          const decisionResult = await runHybridAlgoDecisionModelRecall_ACU({
+            tableData,
+            currentInput,
+            recentTurns,
+            config: effectiveDecisionConfig,
+            signal: options.signal,
+            requestBatch: options.decisionRequestBatch,
+          });
+          options.assertActive?.();
+
+          if (decisionResult.status === 'skipped') {
+            const scope = readCurrentRecallScope_ACU();
+            setLastHybridAlgoRecallDiagnostic_ACU({
+              timestamp: Date.now(),
+              mode: 'normal',
+              belowThreshold: false,
+              totalRowCount: 0,
+              selectedCount: 0,
+              blueLightCount: 0,
+              elapsedMs: decisionResult.elapsedMs,
+              queryText: currentInput,
+              chatFileIdentifier: scope.chatFileIdentifier,
+              isolationKey: scope.isolationKey,
+              selectedIndexCodes: [],
+              selectedRowIds: [],
+              recentFixedRowIds: [],
+              rankedRowIds: [],
+              selectedItems: [],
+              topCandidates: [],
+              scoringEngine: 'decision_model',
+            });
+            return {
+              success: true,
+              skipped: true,
+              reason: decisionResult.reason,
+              scoringEngine: 'decision_model',
+              elapsedMs: decisionResult.elapsedMs,
+            };
+          }
+
+          // 关键语义：零命中（selectedIndexCodes = []）绝不走 { all: true }，
+          // 必须撤回上一轮蓝灯使本轮 0 条纪要亮蓝灯。
+          const blueLightCount = await applyChronicleTableBlueLights_ACU(
+            decisionResult.selectedIndexCodes,
+            {
+              assertActive: options.assertActive,
+              onEntriesApplied: options.onEntriesApplied,
+            },
+          );
+
+          setLastHybridAlgoRecallDiagnostic_ACU(
+            buildDiagnosticFromDecisionResult_ACU(decisionResult, blueLightCount, currentInput),
+          );
+
+          logDebug_ACU(
+            `[混合算法召回][normal][decision-model] source=${options.source || 'default'}, total=${decisionResult.totalRowCount}, coarse=${decisionResult.coarseExecuted}(${decisionResult.coarseBatchCount}), selected=${decisionResult.selectedRows.length}, blueLights=${blueLightCount}, elapsedMs=${decisionResult.elapsedMs}`,
+          );
+
+          return {
+            success: true,
+            belowThreshold: false,
+            totalRowCount: decisionResult.totalRowCount,
+            selectedCount: decisionResult.selectedRows.length,
+            blueLightCount,
+            selectedIndexCodes: [...decisionResult.selectedIndexCodes],
+            elapsedMs: decisionResult.elapsedMs,
+            scoringEngine: 'decision_model',
+          };
+        } catch (decisionError) {
+          if (isAbortError_ACU(decisionError)) {
+            throw decisionError;
+          }
+          decisionFallbackReason =
+            decisionError instanceof Error ? decisionError.message : String(decisionError);
+          logWarn_ACU(
+            '[混合算法召回][normal][decision-model] 决策模型评分失败，本轮回退到本地混合算法召回:',
+            decisionError,
+          );
+          notify_ACU(
+            'warning',
+            `决策模型评分失败（${decisionFallbackReason}），本轮已回退到本地混合算法召回。`,
+            { title: '决策模型评分' },
+          );
+          options.assertActive?.();
+        }
+      }
+    }
+
     const recallResult = runHybridAlgoRecall_ACU({
       tableData,
       currentInput,
@@ -600,9 +794,16 @@ export async function runHybridAlgoNormalModeRecall_ACU(
           onEntriesApplied: options.onEntriesApplied,
         });
 
-    setLastHybridAlgoRecallDiagnostic_ACU(
-      buildDiagnosticFromResult_ACU('normal', recallResult, blueLightCount, currentInput),
+    const localDiagnostic = buildDiagnosticFromResult_ACU(
+      'normal',
+      recallResult,
+      blueLightCount,
+      currentInput,
     );
+    if (decisionFallbackReason) {
+      localDiagnostic.decisionFallbackReason = decisionFallbackReason;
+    }
+    setLastHybridAlgoRecallDiagnostic_ACU(localDiagnostic);
 
     logDebug_ACU(
       `[混合算法召回][normal] source=${options.source || 'default'}, total=${recallResult.totalRowCount}, selected=${recallResult.selectedRows.length}, belowThreshold=${recallResult.belowThreshold}, blueLights=${blueLightCount}, elapsedMs=${recallResult.elapsedMs}`,
@@ -616,6 +817,8 @@ export async function runHybridAlgoNormalModeRecall_ACU(
       blueLightCount,
       selectedIndexCodes: [...recallResult.selectedIndexCodes],
       elapsedMs: recallResult.elapsedMs,
+      scoringEngine: 'local',
+      ...(decisionFallbackReason ? { decisionFallbackReason } : {}),
       recallResult,
     };
   } catch (error) {

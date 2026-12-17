@@ -1,0 +1,517 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { TableDataObject_ACU } from '../../../src/shared/models/table-data';
+import {
+  GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU,
+  GEMINI_DECISIONS_DEFAULT_MODEL_ACU,
+  buildGeminiDecisionsHeaders_ACU,
+  normalizeGeminiDecisionsEndpoint_ACU,
+  parseAndValidateGeminiDecisionsAnswers_ACU,
+  type GeminiDecisionsScoreBatchRequest_ACU,
+  type GeminiDecisionsScoreQuestion_ACU,
+} from '../../../src/data/gateways/gemini-decisions-gateway';
+import {
+  HYBRID_ALGO_DECISION_SCORING_KEY_ACU,
+  buildDefaultHybridAlgoDecisionScoringConfig_ACU,
+  readHybridAlgoDecisionScoringConfig_ACU,
+  saveHybridAlgoDecisionScoringConfig_ACU,
+} from '../../../src/service/hybrid-algo-recall/decision-model-config';
+import {
+  DECISION_MODEL_SCORE_CRITERIA_ACU,
+  DECISION_MODEL_TAG_BUDGETS_ACU,
+  buildCompactDecisionTagHint_ACU,
+  runHybridAlgoDecisionModelRecall_ACU,
+} from '../../../src/service/hybrid-algo-recall/decision-model-scorer';
+
+const runtimeMocks = vi.hoisted(() => ({
+  saveGlobalMetaOk: true,
+  notifyCalls: [] as Array<{ kind: string; text: string; options?: unknown }>,
+  blueLightCalls: [] as Array<{ codes: string[]; all?: boolean }>,
+  currentBlueLights: new Set<string>(),
+}));
+
+vi.mock('../../../src/data/repositories/profile-repo', () => ({
+  globalMeta_ACU: {} as Record<string, any>,
+  saveGlobalMeta_ACU: vi.fn(() => runtimeMocks.saveGlobalMetaOk),
+}));
+
+vi.mock('../../../src/shared/notice-hub', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/shared/notice-hub')>();
+  return {
+    ...actual,
+    notify_ACU: vi.fn((kind: string, text: string, options?: unknown) => {
+      runtimeMocks.notifyCalls.push({ kind, text, options });
+    }),
+  };
+});
+
+vi.mock('../../../src/service/worldbook/chronicle-blue-light', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/worldbook/chronicle-blue-light')>();
+  return {
+    ...actual,
+    applyChronicleTableBlueLights_ACU: vi.fn(async (codes: readonly string[], options: any = {}) => {
+      options.assertActive?.();
+      const normalized = Array.from(codes || []).map((c) => String(c));
+      runtimeMocks.blueLightCalls.push({ codes: normalized, all: options.all });
+      if (options.all === true) {
+        runtimeMocks.currentBlueLights = new Set(['__ALL__']);
+        return 999;
+      }
+      runtimeMocks.currentBlueLights = new Set(normalized);
+      return normalized.length;
+    }),
+  };
+});
+
+function buildChronicleTable(count: number, opts: { withTags?: boolean; onlyTags?: boolean } = {}): TableDataObject_ACU {
+  const rows: (string | null)[][] = [
+    [null, '时间跨度', '地点', '概要', '编码索引', '纪要', '重要对话', '召回标签'],
+  ];
+  for (let i = 0; i < count; i += 1) {
+    const code = `AM${String(i + 1).padStart(4, '0')}`;
+    const tags = opts.withTags
+      ? `实体:林建国(老林),旧诊所 | 概念:伤病救治,线索追查 | 重要度:high | 伏笔:药箱下落 | 暗指:雨夜咳嗽 | 自由词:不应该出现`
+      : '';
+    if (opts.onlyTags) {
+      rows.push([String(i + 1), '', '', '', code, '', '', tags || '实体:测试']);
+    } else {
+      rows.push([
+        String(i + 1),
+        `第${i + 1}天`,
+        `地点${i + 1}`,
+        `第${i + 1}条概要：林建国与药箱线索`,
+        code,
+        `第${i + 1}条完整纪要正文：这是编号 ${code} 的详细事件经过。`,
+        `林建国：“第${i + 1}句关键对话。”`,
+        tags,
+      ]);
+    }
+  }
+  return {
+    sheet_chronicle: {
+      uid: 'sheet_chronicle',
+      name: '纪要表',
+      content: rows,
+    },
+  };
+}
+
+describe('gemini-decisions-gateway helpers', () => {
+  it('规范化官方端点与自定义反代路径，拒绝非 http/https 协议', () => {
+    expect(normalizeGeminiDecisionsEndpoint_ACU('')).toBe(GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU);
+    expect(normalizeGeminiDecisionsEndpoint_ACU('https://generativelanguage.googleapis.com')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/decisions',
+    );
+    expect(normalizeGeminiDecisionsEndpoint_ACU('https://proxy.example.com/v1beta/')).toBe(
+      'https://proxy.example.com/v1beta/decisions',
+    );
+    expect(normalizeGeminiDecisionsEndpoint_ACU('https://proxy.example.com/custom/decisions')).toBe(
+      'https://proxy.example.com/custom/decisions',
+    );
+    expect(() => normalizeGeminiDecisionsEndpoint_ACU('ftp://example.com/v1beta/decisions')).toThrow();
+    expect(() => normalizeGeminiDecisionsEndpoint_ACU('not-a-url')).toThrow();
+  });
+
+  it('构建直连请求头时仅带 Content-Type 与 x-goog-api-key', () => {
+    const headers = buildGeminiDecisionsHeaders_ACU('AIza-test-key');
+    expect(headers).toEqual({
+      'Content-Type': 'application/json',
+      'x-goog-api-key': 'AIza-test-key',
+    });
+  });
+
+  it('scoreChecked 严格按 ID 对齐并拒绝缺失、多余、拒答、非 score 与越界分数', () => {
+    const questions: GeminiDecisionsScoreQuestion_ACU[] = [
+      { id: 'f_0', instructions: 'q0', criteria: DECISION_MODEL_SCORE_CRITERIA_ACU },
+      { id: 'f_1', instructions: 'q1', criteria: DECISION_MODEL_SCORE_CRITERIA_ACU },
+    ];
+
+    // 乱序返回仍按 ID 严格对齐
+    const valid = parseAndValidateGeminiDecisionsAnswers_ACU(
+      {
+        answers: {
+          f_1: { type: 'score', score: 2.6, confidence: 0.8 },
+          f_0: { type: 'score', score: 0.4, confidence: 0.9 },
+        },
+      },
+      questions,
+      'fine#1',
+    );
+    expect(valid.answersById.f_0.score).toBe(0.4);
+    expect(valid.answersById.f_1.score).toBe(2.6);
+
+    // 缺失 ID 报错
+    expect(() =>
+      parseAndValidateGeminiDecisionsAnswers_ACU(
+        { answers: { f_0: { type: 'score', score: 1.0 } } },
+        questions,
+      ),
+    ).toThrow(/缺少题目 ID/);
+
+    // 多出未知 ID 报错
+    expect(() =>
+      parseAndValidateGeminiDecisionsAnswers_ACU(
+        {
+          answers: {
+            f_0: { type: 'score', score: 1.0 },
+            f_1: { type: 'score', score: 2.0 },
+            f_extra: { type: 'score', score: 1.0 },
+          },
+        },
+        questions,
+      ),
+    ).toThrow(/未请求的题目 ID/);
+
+    // 非 score 类型报错
+    expect(() =>
+      parseAndValidateGeminiDecisionsAnswers_ACU(
+        {
+          answers: {
+            f_0: { type: 'choose', score: 1.0 },
+            f_1: { type: 'score', score: 2.0 },
+          },
+        },
+        questions,
+      ),
+    ).toThrow(/类型异常/);
+
+    // 拒答报错
+    expect(() =>
+      parseAndValidateGeminiDecisionsAnswers_ACU(
+        {
+          answers: {
+            f_0: { type: 'score', score: 0, refusal: 'blocked' },
+            f_1: { type: 'score', score: 2.0 },
+          },
+        },
+        questions,
+      ),
+    ).toThrow(/拒答/);
+
+    // 越界或 NaN 报错
+    expect(() =>
+      parseAndValidateGeminiDecisionsAnswers_ACU(
+        {
+          answers: {
+            f_0: { type: 'score', score: 3.5 },
+            f_1: { type: 'score', score: 2.0 },
+          },
+        },
+        questions,
+      ),
+    ).toThrow(/分值越界/);
+    expect(() =>
+      parseAndValidateGeminiDecisionsAnswers_ACU(
+        {
+          answers: {
+            f_0: { type: 'score', score: Number.NaN },
+            f_1: { type: 'score', score: 2.0 },
+          },
+        },
+        questions,
+      ),
+    ).toThrow(/分值越界/);
+  });
+});
+
+describe('buildCompactDecisionTagHint_ACU', () => {
+  it('按 32/16/16/16 UTF-16 字符预算整项跳过并剔除重要度与自由词', () => {
+    const raw =
+      '实体:林建国(老林),旧诊所,这是一个非常非常长到必然超出预算的超长实体名称,短名 | '
+      + '概念:伤病救治,医疗补给,超出十六个字符预算的概念项名 | '
+      + '重要度:milestone | '
+      + '伏笔:药箱下落,密室钥匙,超级长的伏笔描述超过了十六字预算 | '
+      + '暗指:雨夜咳嗽,旧伤复发,很长很长很长很长的潜台词提示 | '
+      + '自由词:绝不能透传的自由词';
+
+    const hint = buildCompactDecisionTagHint_ACU(raw);
+    expect(hint).toContain('林建国(老林)');
+    expect(hint).toContain('旧诊所');
+    expect(hint).toContain('短名');
+    expect(hint).not.toContain('超出预算的超长实体');
+    expect(hint).not.toContain('milestone');
+    expect(hint).not.toContain('重要度');
+    expect(hint).not.toContain('绝不能透传的自由词');
+
+    // 验证四栏各自严格在 UTF-16 预算内
+    const sectionMap = new Map(
+      hint.split(' | ').map((part) => {
+        const idx = part.indexOf(':');
+        return [part.slice(0, idx), part.slice(idx + 1)];
+      }),
+    );
+    expect((sectionMap.get('实体') || '').length).toBeLessThanOrEqual(DECISION_MODEL_TAG_BUDGETS_ACU.entities);
+    expect((sectionMap.get('概念') || '').length).toBeLessThanOrEqual(DECISION_MODEL_TAG_BUDGETS_ACU.concepts);
+    expect((sectionMap.get('伏笔') || '').length).toBeLessThanOrEqual(DECISION_MODEL_TAG_BUDGETS_ACU.openHooks);
+    expect((sectionMap.get('暗指') || '').length).toBeLessThanOrEqual(DECISION_MODEL_TAG_BUDGETS_ACU.subtextCues);
+  });
+
+  it('无标签或空占位时返回空字符串', () => {
+    expect(buildCompactDecisionTagHint_ACU('')).toBe('');
+    expect(buildCompactDecisionTagHint_ACU('无')).toBe('');
+  });
+});
+
+describe('runHybridAlgoDecisionModelRecall_ACU 两阶段调度', () => {
+  const baseConfig = {
+    ...buildDefaultHybridAlgoDecisionScoringConfig_ACU(),
+    enabled: true,
+    apiKey: 'AIza-unit-test-key',
+    model: GEMINI_DECISIONS_DEFAULT_MODEL_ACU,
+    minScore: 2.0,
+    timeoutMs: 15_000,
+  };
+
+  it('仅含召回标签而无正文/概要/对话的行不计入有效候选，返回 skipped(no_rows)', async () => {
+    const requestBatch = vi.fn();
+    const res = await runHybridAlgoDecisionModelRecall_ACU({
+      tableData: buildChronicleTable(3, { onlyTags: true }),
+      currentInput: '药箱在哪里？',
+      recentTurns: [],
+      config: baseConfig,
+      requestBatch,
+    });
+    expect(res.status).toBe('skipped');
+    if (res.status === 'skipped') {
+      expect(res.reason).toBe('no_rows');
+    }
+    expect(requestBatch).not.toHaveBeenCalled();
+  });
+
+  it('短聊天（<= 40 条）：跳过粗筛，单次原文细评且不附带召回标签', async () => {
+    const calls: GeminiDecisionsScoreBatchRequest_ACU[] = [];
+    const res = await runHybridAlgoDecisionModelRecall_ACU({
+      tableData: buildChronicleTable(12, { withTags: true }),
+      currentInput: '旧诊所的药箱还在吗？',
+      recentTurns: [{ role: 'assistant', text: '雨夜里有人敲响了门。' }],
+      config: baseConfig,
+      requestBatch: async (req) => {
+        calls.push(req);
+        const answersById: Record<string, { id: string; score: number }> = {};
+        for (const q of req.questions) {
+          answersById[q.id] = { id: q.id, score: q.id === 'f_2' || q.id === 'f_9' ? 2.5 : 0.6 };
+        }
+        return { answersById };
+      },
+    });
+
+    expect(res.status).toBe('success');
+    if (res.status === 'success') {
+      expect(res.coarseExecuted).toBe(false);
+      expect(res.coarseBatchCount).toBe(0);
+      expect(res.fineBatchCount).toBe(1);
+      expect(res.selectedIndexCodes).toEqual(['AM0003', 'AM0010']);
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0].batchLabel).toBe('fine#1');
+    expect(calls[0].questions).toHaveLength(12);
+    // 细评正文包含原文和重要对话，绝不附带辅助标签
+    expect(calls[0].questions[0].instructions).toContain('详细事件经过');
+    expect(calls[0].questions[0].instructions).toContain('重要对话');
+    expect(calls[0].questions[0].instructions).not.toContain('辅助标签');
+  });
+
+  it('长聊天（> 40 条）：粗筛按 120 条分批带紧凑标签与免责声明，Top-40 独立原文细评不透传标签或粗筛分', async () => {
+    const calls: GeminiDecisionsScoreBatchRequest_ACU[] = [];
+    const res = await runHybridAlgoDecisionModelRecall_ACU({
+      tableData: buildChronicleTable(135, { withTags: true }),
+      currentInput: '追查药箱下落',
+      recentTurns: [],
+      config: baseConfig,
+      requestBatch: async (req) => {
+        calls.push(req);
+        const answersById: Record<string, { id: string; score: number }> = {};
+        if (req.batchLabel?.startsWith('coarse#')) {
+          for (const q of req.questions) {
+            const idx = Number(q.id.slice(2));
+            // 让 100..134（35 条）以及 5..14（10 条同分检验稳定排序）进入高位
+            let score = 0.5;
+            if (idx >= 100) score = 2.8;
+            else if (idx >= 5 && idx <= 14) score = 2.0;
+            answersById[q.id] = { id: q.id, score };
+          }
+        } else {
+          for (const q of req.questions) {
+            const idx = Number(q.id.slice(2));
+            answersById[q.id] = { id: q.id, score: idx === 5 || idx === 134 ? 2.9 : 1.1 };
+          }
+        }
+        return { answersById };
+      },
+    });
+
+    expect(calls).toHaveLength(3);
+    // 两批粗筛：120 + 15
+    expect(calls[0].batchLabel).toBe('coarse#1');
+    expect(calls[0].questions).toHaveLength(120);
+    expect(calls[1].batchLabel).toBe('coarse#2');
+    expect(calls[1].questions).toHaveLength(15);
+    expect(calls[0].questions[0].instructions).toContain('辅助标签:');
+    expect(calls[0].questions[0].instructions).toContain('标签可能不准确');
+    expect(calls[0].questions[0].instructions).not.toContain('详细事件经过');
+
+    // 第三次是细评 Top-40：35 条(100..134) + 同分稳定排序的前 5 条(5..9)
+    expect(calls[2].batchLabel).toBe('fine#1');
+    expect(calls[2].questions).toHaveLength(40);
+    const fineIds = calls[2].questions.map((q) => q.id);
+    expect(fineIds).toContain('f_134');
+    expect(fineIds).toContain('f_5');
+    expect(fineIds).toContain('f_9');
+    expect(fineIds).not.toContain('f_10');
+    // 细评绝不泄露辅助标签或粗筛分数
+    expect(calls[2].questions[0].instructions).toContain('详细事件经过');
+    expect(calls[2].questions[0].instructions).not.toContain('辅助标签');
+    expect(calls[2].questions[0].instructions).not.toContain('2.8');
+
+    expect(res.status).toBe('success');
+    if (res.status === 'success') {
+      expect(res.coarseExecuted).toBe(true);
+      expect(res.coarseBatchCount).toBe(2);
+      expect(res.selectedIndexCodes).toEqual(['AM0006', 'AM0135']);
+    }
+  });
+});
+
+describe('decision-model-config 独立持久化与回滚', () => {
+  beforeEach(async () => {
+    const repo = await import('../../../src/data/repositories/profile-repo');
+    delete repo.globalMeta_ACU[HYBRID_ALGO_DECISION_SCORING_KEY_ACU];
+    runtimeMocks.saveGlobalMetaOk = true;
+  });
+
+  it('默认关闭，支持局部保存与保存失败回滚', async () => {
+    const initial = readHybridAlgoDecisionScoringConfig_ACU();
+    expect(initial.source).toBe('default');
+    expect(initial.config.enabled).toBe(false);
+    expect(initial.config.model).toBe(GEMINI_DECISIONS_DEFAULT_MODEL_ACU);
+    expect(initial.config.minScore).toBe(2.0);
+
+    const saved = saveHybridAlgoDecisionScoringConfig_ACU({
+      enabled: true,
+      apiKey: 'AIza-secret',
+      minScore: 2.3,
+    });
+    expect(saved.ok).toBe(true);
+    expect(readHybridAlgoDecisionScoringConfig_ACU().config).toMatchObject({
+      enabled: true,
+      apiKey: 'AIza-secret',
+      minScore: 2.3,
+    });
+
+    // 保存失败时必须完整回滚
+    runtimeMocks.saveGlobalMetaOk = false;
+    const failed = saveHybridAlgoDecisionScoringConfig_ACU({ minScore: 1.5 });
+    expect(failed.ok).toBe(false);
+    expect(readHybridAlgoDecisionScoringConfig_ACU().config.minScore).toBe(2.3);
+  });
+});
+
+describe('runHybridAlgoNormalModeRecall_ACU 决策模型三轮回归（命中→零命中清灯→失败告警回退）', () => {
+  beforeEach(() => {
+    runtimeMocks.notifyCalls = [];
+    runtimeMocks.blueLightCalls = [];
+    runtimeMocks.currentBlueLights = new Set();
+  });
+
+  it('第 1 轮命中 A → 第 2 轮纯寒暄零命中撤回蓝灯（不走 all:true）→ 第 3 轮超时显式告警并回退本轮本地召回', async () => {
+    const { runHybridAlgoNormalModeRecall_ACU, getLastHybridAlgoRecallDiagnostic_ACU } = await import(
+      '../../../src/service/hybrid-algo-recall/runtime'
+    );
+    const tableData = buildChronicleTable(5, { withTags: true });
+    const decisionConfig = {
+      ...buildDefaultHybridAlgoDecisionScoringConfig_ACU(),
+      enabled: true,
+      apiKey: 'AIza-test',
+      minScore: 2.0,
+    };
+    const plan = {
+      resultCount: 2,
+      recentFixedCount: 1,
+      minRelevance: 0.1,
+      mmrPenalty: 0.78,
+      recencyHalfLifeRows: 25,
+    };
+
+    // 第 1 轮：命中 AM0001
+    const turn1 = await runHybridAlgoNormalModeRecall_ACU({
+      userInput: '林建国的药箱藏在哪？',
+      chat: [],
+      tableData,
+      plan,
+      decisionConfig,
+      decisionRequestBatch: async (req) => ({
+        answersById: Object.fromEntries(
+          req.questions.map((q) => [q.id, { id: q.id, score: q.id === 'f_0' ? 2.7 : 0.3 }]),
+        ),
+      }),
+    });
+    expect(turn1.success).toBe(true);
+    expect(turn1.scoringEngine).toBe('decision_model');
+    expect(turn1.selectedIndexCodes).toEqual(['AM0001']);
+    expect(runtimeMocks.blueLightCalls[0]).toEqual({ codes: ['AM0001'], all: undefined });
+    expect(Array.from(runtimeMocks.currentBlueLights)).toEqual(['AM0001']);
+
+    // 第 2 轮：纯寒暄「早上好」全员低于门槛 → 零命中（[]）必须清空 AM0001，绝不走 all:true
+    const turn2 = await runHybridAlgoNormalModeRecall_ACU({
+      userInput: '早上好',
+      chat: [],
+      tableData,
+      plan,
+      decisionConfig,
+      decisionRequestBatch: async (req) => ({
+        answersById: Object.fromEntries(
+          req.questions.map((q) => [q.id, { id: q.id, score: 0.0 }]),
+        ),
+      }),
+    });
+    expect(turn2.success).toBe(true);
+    expect(turn2.scoringEngine).toBe('decision_model');
+    expect(turn2.belowThreshold).toBe(false);
+    expect(turn2.selectedIndexCodes).toEqual([]);
+    expect(turn2.blueLightCount).toBe(0);
+    expect(runtimeMocks.blueLightCalls[1]).toEqual({ codes: [], all: undefined });
+    expect(Array.from(runtimeMocks.currentBlueLights)).toEqual([]);
+
+    // 第 3 轮：决策模型超时 → 绝不静默当零命中，必须显式告警并回退到本轮本地混合算法召回
+    const turn3 = await runHybridAlgoNormalModeRecall_ACU({
+      userInput: '林建国旧诊所的药箱',
+      chat: [],
+      tableData,
+      plan,
+      decisionConfig,
+      decisionRequestBatch: async () => {
+        throw new Error('决策模型评分超时（15000ms，fine#1），已中断。');
+      },
+    });
+    expect(turn3.success).toBe(true);
+    expect(turn3.scoringEngine).toBe('local');
+    expect(turn3.decisionFallbackReason).toContain('超时');
+    expect(turn3.blueLightCount).toBeGreaterThan(0);
+    expect(runtimeMocks.notifyCalls.some((n) => n.kind === 'warning' && n.text.includes('回退到本地混合算法召回'))).toBe(true);
+    expect(getLastHybridAlgoRecallDiagnostic_ACU()?.decisionFallbackReason).toContain('超时');
+  });
+
+  it('切聊/中止产生 AbortError 时直接抛出，不回退也不提交陈旧蓝灯', async () => {
+    const { runHybridAlgoNormalModeRecall_ACU } = await import(
+      '../../../src/service/hybrid-algo-recall/runtime'
+    );
+    const abortErr = Object.assign(new Error('aborted'), { name: 'AbortError' });
+    await expect(
+      runHybridAlgoNormalModeRecall_ACU({
+        userInput: '林建国',
+        chat: [],
+        tableData: buildChronicleTable(3, { withTags: true }),
+        plan: { resultCount: 2, recentFixedCount: 1, minRelevance: 0.1, mmrPenalty: 0.78, recencyHalfLifeRows: 25 },
+        decisionConfig: {
+          ...buildDefaultHybridAlgoDecisionScoringConfig_ACU(),
+          enabled: true,
+          apiKey: 'AIza-test',
+        },
+        decisionRequestBatch: async () => {
+          throw abortErr;
+        },
+      }),
+    ).rejects.toThrow('aborted');
+    expect(runtimeMocks.blueLightCalls).toHaveLength(0);
+    expect(runtimeMocks.notifyCalls).toHaveLength(0);
+  });
+});

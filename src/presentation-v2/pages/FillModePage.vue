@@ -250,6 +250,87 @@
           >
             {{ formFillMode.recallTagMaintenanceMessage }}
           </AcuMessage>
+          <AcuFormRow
+            label="决策模型评分（Gemini Decisions，实验性）"
+            hint="默认关闭。开启后在普通模式发送/Swipe 召回时改用 Google Gemini Decisions API 两阶段评分：≤40 条直接原文细评，>40 条先概览+紧凑标签粗筛 Top-40 再独立原文细评；纯寒暄零命中会撤回全部蓝灯，失败或超时将显式告警并回退本轮本地混合算法召回。"
+          >
+            <AcuToggle
+              :model-value="formFillMode.decisionScoring.enabled"
+              aria-label="决策模型评分（Gemini Decisions，实验性）"
+              data-acu-hybrid-algo-decision-toggle="1"
+              @update:model-value="formFillMode.setHybridAlgoDecisionEnabled($event)"
+            />
+          </AcuFormRow>
+          <template v-if="formFillMode.decisionScoring.enabled">
+            <AcuMessage kind="warning" data-acu-hybrid-algo-decision-privacy="1">
+              隐私与外部请求提示：启用后，每轮发送前会将当前输入、近期对话上下文、候选历史纪要原文及粗筛紧凑标签发送至下方配置的 Decisions API 端点；若不希望发送给外部模型，请保持关闭以使用纯本地算法。
+            </AcuMessage>
+            <AcuFormRow
+              label="Decisions API 端点"
+              hint="默认指向官方 Google Gemini Decisions API（https://generativelanguage.googleapis.com/v1beta/decisions），也可填写兼容的反代地址。"
+            >
+              <AcuInput
+                type="text"
+                placeholder="https://generativelanguage.googleapis.com/v1beta/decisions"
+                :model-value="formFillMode.decisionScoring.endpoint"
+                data-acu-hybrid-algo-decision-field="endpoint"
+                @change="formFillMode.setHybridAlgoDecisionEndpoint($event)"
+              />
+            </AcuFormRow>
+            <AcuFormRow
+              label="Gemini API Key"
+              hint="通过 x-goog-api-key 请求头直连提交，不会混入酒馆宿主请求头，也不会出现在脱敏配置诊断报告中。"
+            >
+              <AcuInput
+                type="password"
+                autocomplete="off"
+                placeholder="AIza..."
+                :model-value="formFillMode.decisionScoring.apiKey"
+                data-acu-hybrid-algo-decision-field="apiKey"
+                @change="formFillMode.setHybridAlgoDecisionApiKey($event)"
+              />
+            </AcuFormRow>
+            <AcuFormRow
+              label="决策模型名称"
+              hint="默认 gemini-decision-2（Google AI Studio 免费档可用，0 输出 token）。"
+            >
+              <AcuInput
+                type="text"
+                placeholder="gemini-decision-2"
+                :model-value="formFillMode.decisionScoring.model"
+                data-acu-hybrid-algo-decision-field="model"
+                @change="formFillMode.setHybridAlgoDecisionModel($event)"
+              />
+            </AcuFormRow>
+            <AcuFormRow
+              label="决策命中最低分"
+              hint="0~3 分连续量表的命中门槛（默认 2.0，范围 0.1~3.0）；所有候选低于门槛时零命中并清空上一轮蓝灯。"
+            >
+              <AcuInput
+                type="number"
+                :min="0.1"
+                :max="3"
+                :step="0.1"
+                :model-value="formFillMode.decisionScoring.minScore"
+                data-acu-hybrid-algo-decision-field="minScore"
+                @change="formFillMode.setHybridAlgoDecisionMinScore($event)"
+              />
+            </AcuFormRow>
+            <AcuFormRow
+              label="决策评分总超时（秒）"
+              hint="单轮粗筛+细评共享的总超时上限（默认 15 秒，范围 3~60 秒）；超时后显式告警并回退本轮本地召回。"
+            >
+              <AcuInput
+                type="number"
+                :min="3"
+                :max="60"
+                :step="1"
+                :model-value="Math.round(formFillMode.decisionScoring.timeoutMs / 1000)"
+                data-acu-hybrid-algo-decision-field="timeoutSec"
+                @change="formFillMode.setHybridAlgoDecisionTimeoutSec($event)"
+              />
+            </AcuFormRow>
+          </template>
         </template>
 
         <!-- 填表工具调用对所有模式都生效，始终显示。 -->

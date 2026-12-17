@@ -497,4 +497,43 @@ describe('FillModePage · 混合算法召回', () => {
 
     mount.__resetAcuV2MountForTests();
   });
+
+  it('决策模型评分默认关闭，开启后展示隐私提示与独立配置项并写入独立持久化键', async () => {
+    const { mount, profileRepo } = await mountFillModePage({
+      initialMode: 'hybrid_algo',
+    });
+
+    // 默认关闭：仅渲染开关，不展开敏感配置项与隐私提示
+    const toggleWrap = document.querySelector('[data-acu-hybrid-algo-decision-toggle="1"]');
+    expect(toggleWrap).not.toBeNull();
+    expect(document.querySelector('[data-acu-hybrid-algo-decision-privacy="1"]')).toBeNull();
+
+    // 点击开启开关
+    const toggleBtn = toggleWrap!.querySelector('button') ?? toggleWrap as HTMLElement;
+    toggleBtn.click();
+    await nextTick();
+    await nextTick();
+
+    expect(document.querySelector('[data-acu-hybrid-algo-decision-privacy="1"]')).not.toBeNull();
+    const apiKeyInput = document.querySelector<HTMLInputElement>(
+      '[data-acu-hybrid-algo-decision-field="apiKey"] input',
+    );
+    expect(apiKeyInput).not.toBeNull();
+    expect(apiKeyInput!.type).toBe('password');
+
+    apiKeyInput!.value = 'AIza-demo-key';
+    apiKeyInput!.dispatchEvent(new Event('change'));
+    await nextTick();
+
+    expect(profileRepo.globalMeta_ACU.hybridAlgoDecisionScoringGlobal).toMatchObject({
+      enabled: true,
+      apiKey: 'AIza-demo-key',
+      model: 'gemini-decision-2',
+      minScore: 2,
+    });
+    // 独立存储，不污染既有 formFillPreferencesGlobal.hybridAlgo 结构
+    expect(profileRepo.globalMeta_ACU.formFillPreferencesGlobal?.hybridAlgo?.decisionScoring).toBeUndefined();
+
+    mount.__resetAcuV2MountForTests();
+  });
 });

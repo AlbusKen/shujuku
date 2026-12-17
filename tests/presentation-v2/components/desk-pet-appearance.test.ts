@@ -367,31 +367,127 @@ describe('DeskPetActionMenu 动作菜单', () => {
     expect(events).toEqual(['logs', 'visualizer', 'catch-up']);
   });
 
-  it('检测当前配置展开内联结果面板并保持可收起', async () => {
+  it('检测当前配置切换独立子视图、支持复制脱敏报告并返回主菜单，移动端显示遮罩并叠加 visualViewport 偏移', async () => {
     const detects = vi.fn();
-    const actionMenu = mountMenu({
-      configRows: [
-        { label: '表格模板', value: '默认预设（全局）' },
-        { label: '填表 API', value: '酒馆主 API' },
+    const copySpy = vi.fn(async () => true);
+    const configInspection = {
+      version: 'v2.1.7',
+      menuHint: '查看',
+      paused: false,
+      checkedAtText: '17:08:00',
+      coreSection: {
+        id: 'core',
+        title: '基础与开关',
+        fields: [
+          { id: 'takeover', label: '数据库接管', value: '运行中', tone: 'neutral' as const },
+          { id: 'storage-mode', label: '存储模式', value: 'SQLite', badge: 'DDL 已适配', tone: 'neutral' as const },
+        ],
+      },
+      fillModeSection: {
+        id: 'fill-mode',
+        title: '填表模式',
+        fields: [
+          { id: 'fill-mode-current', label: '当前模式', value: '混合算法召回（对话记录）', tone: 'neutral' as const, fullWidth: true },
+          { id: 'table-fill-native-tool', label: '填表使用工具调用', value: '关', tone: 'neutral' as const },
+        ],
+      },
+      apiBindings: [
+        { id: 'api-table', label: '填表 API', value: '主力预设', tone: 'neutral' as const },
       ],
+      apiPresets: [
+        {
+          id: 'preset:主力预设',
+          name: '主力预设',
+          roles: ['填表'],
+          connectionType: '自定义 API' as const,
+          apiToolEnabledLabel: '开' as const,
+          isCustomChannel: true,
+          sendViaLabel: '酒馆转发' as const,
+          customApiFormatLabel: 'OpenAI 兼容',
+          modelLabel: 'gemini-2.5-flash',
+          reasoningEffortLabel: '自动',
+          promptPostProcessingLabel: '合并同角色(含工具)',
+          hasBodyParams: false,
+          hasExcludeBodyParams: false,
+          hasRequestHeaders: false,
+          tone: 'neutral' as const,
+        },
+      ],
+      worldbookSection: {
+        id: 'worldbook',
+        title: '世界书读写',
+        fields: [
+          { id: 'wb-target', label: '写入目标', value: '角色卡主世界书', tone: 'neutral' as const },
+          { id: 'wb-source', label: '填表读取', value: '角色卡世界书', tone: 'neutral' as const },
+        ],
+      },
+    };
+
+    const actionMenu = mountMenu({
+      configInspection,
+      copyConfigReport: copySpy,
       onDetect: detects,
     });
     await nextTick();
-    const toggle = [...actionMenu.menu.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__action')][4];
-    expect(toggle.getAttribute('aria-expanded')).toBe('false');
-    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__detect')).toBeNull();
+    const openBtn = [...actionMenu.menu.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__action')][4];
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__config')).toBeNull();
 
-    toggle.click();
+    openBtn.click();
     await nextTick();
     expect(detects).toHaveBeenCalledTimes(1);
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    const rows = [...actionMenu.menu.querySelectorAll('.acu-desk-pet-menu__detect-row')];
-    expect(rows.map(row => row.querySelector('.acu-desk-pet-menu__detect-label')?.textContent)).toEqual(['表格模板', '填表 API']);
-    expect(rows.map(row => row.querySelector('.acu-desk-pet-menu__detect-value')?.textContent)).toEqual(['默认预设（全局）', '酒馆主 API']);
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__config')).not.toBeNull();
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__config-version')?.textContent?.trim()).toBe('v2.1.7');
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__config-preset-name')?.textContent?.trim()).toBe('主力预设');
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__config-extras')?.textContent).toContain('主体参数：未填写');
+    const labels = [...actionMenu.menu.querySelectorAll('.acu-desk-pet-menu__config-label')].map(el => el.textContent);
+    expect(labels).toContain('数据库接管');
+    expect(labels).toContain('填表使用工具调用');
+    expect(labels).toContain('API 工具调用');
+    expect(labels).toContain('思维强度');
+    expect(labels).toContain('提示词后处理');
 
-    toggle.click();
+    const toolButtons = [...actionMenu.menu.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__tool-btn')];
+    toolButtons[0].click();
     await nextTick();
-    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__detect')).toBeNull();
+    expect(detects).toHaveBeenCalledTimes(2);
+
+    toolButtons[1].click();
+    await Promise.resolve();
+    await nextTick();
+    expect(copySpy).toHaveBeenCalledTimes(1);
+    expect(toolButtons[1].textContent?.trim()).toBe('已复制');
+
+    actionMenu.menu.querySelector<HTMLButtonElement>('.acu-desk-pet-menu__recall-back')!.click();
+    await nextTick();
+    expect(actionMenu.menu.querySelector('.acu-desk-pet-menu__config')).toBeNull();
+    expect(actionMenu.menu.querySelectorAll('.acu-desk-pet-menu__section')).toHaveLength(2);
+
+    // 移动端窄屏：渲染防穿透遮罩并叠加 visualViewport 偏移
+    const mobileClose: boolean[] = [];
+    const mobileHost = mountComponent(DeskPetActionMenu, {
+      anchor: { x: 280, y: 500, width: 72, height: 72 },
+      viewportWidth: 390,
+      viewportHeight: 700,
+      viewportOffsetLeft: 0,
+      viewportOffsetTop: 40,
+      configInspection,
+      onClose: (restoreFocus: boolean) => mobileClose.push(restoreFocus),
+    });
+    await nextTick();
+    expect(mobileHost.querySelector('.acu-desk-pet-menu__backdrop')).toBeNull();
+    const mobileMenuEl = mobileHost.querySelector<HTMLElement>('.acu-desk-pet-menu')!;
+    [...mobileMenuEl.querySelectorAll<HTMLButtonElement>('.acu-desk-pet-menu__action')][4].click();
+    await nextTick();
+
+    const backdrop = mobileHost.querySelector<HTMLElement>('.acu-desk-pet-menu__backdrop');
+    expect(backdrop).not.toBeNull();
+    expect(mobileMenuEl.style.width).toBe('368px');
+    expect(mobileMenuEl.style.transform).toBe('translate3d(11px, 270px, 0)');
+    expect(mobileMenuEl.querySelector('.acu-desk-pet-menu__panel')?.classList.contains('is-config-open')).toBe(true);
+
+    backdrop!.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+    await nextTick();
+    expect(mobileClose).toEqual([false]);
   });
 
   it('最近本地召回可切换详情视图、展开单条纪要正文并返回主菜单', async () => {

@@ -61,10 +61,14 @@ vi.mock('../../../src/service/table/update-scheduler', async (importOriginal) =>
 });
 vi.mock('../../../src/service/chat/chat-service', () => ({ getChatArray_ACU: (...args: any[]) => m.getChat(...args), saveChatToHost_ACU: vi.fn() }));
 vi.mock('../../../src/shared/runtime-performance', () => ({ startRuntimePerformanceSpan_ACU: vi.fn(() => ({ id: 'span', end: vi.fn() })) }));
-vi.mock('../../../src/shared/trigger-diagnostics', () => ({
-  logAutoFillSkip_ACU: (...args: any[]) => m.logSkip(...args),
-  logAutoFillStage_ACU: vi.fn(),
-}));
+vi.mock('../../../src/shared/trigger-diagnostics', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/shared/trigger-diagnostics')>();
+  return {
+    ...actual,
+    logAutoFillSkip_ACU: (...args: any[]) => m.logSkip(...args),
+    logAutoFillStage_ACU: vi.fn(),
+  };
+});
 vi.mock('../../../src/service/template/chat-scope', () => ({ getSortedSheetKeys_ACU: vi.fn(() => ['sheet_0']) }));
 vi.mock('../../../src/service/template/template-preset-service', () => ({
   hasActiveChatTemplateReconciliation_ACU: (...args: any[]) => m.hasActiveTemplateReconcile(...args),

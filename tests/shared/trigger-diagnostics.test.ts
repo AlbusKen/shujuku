@@ -12,7 +12,7 @@ vi.mock('../../src/shared/utils', () => ({
   logError_ACU: mockLogError,
 }));
 
-import { logAutoFillSkip_ACU } from '../../src/shared/trigger-diagnostics';
+import { extractAutoFillErrorDetails_ACU, logAutoFillSkip_ACU } from '../../src/shared/trigger-diagnostics';
 import { _resetForTesting, getAllLogs, setDebugLogEnabled, subscribe } from '../../src/shared/log-buffer';
 
 describe('logAutoFillSkip_ACU', () => {
@@ -78,5 +78,34 @@ describe('logAutoFillSkip_ACU', () => {
     setDebugLogEnabled(false);
     logAutoFillSkip_ACU('no_tables_due');
     expect(getAllLogs()).toHaveLength(1);
+  });
+
+  it('Issue #99: 白名单保留脱敏后的 error / message / httpStatus，过滤正文并自动提取状态码', () => {
+    const details = extractAutoFillErrorDetails_ACU(new Error('API请求失败: 429 rate limit exceeded Bearer secret-token-123456'));
+    expect(details).toEqual({
+      error: 'API请求失败: 429 rate limit exceeded Bearer [REDACTED]',
+      httpStatus: 429,
+    });
+
+    logAutoFillSkip_ACU('request_failed', {
+      stage: 'request',
+      batchNumber: 2,
+      diagnosticCode: 'api_request_failed',
+      ...details,
+      rawPrompt: 'must-not-leak',
+    } as any);
+
+    expect(mockLogError).toHaveBeenCalledOnce();
+    const [, logged] = mockLogError.mock.calls[0];
+    expect(logged).toMatchObject({
+      reason: 'request_failed',
+      stage: 'request',
+      batchNumber: 2,
+      diagnosticCode: 'api_request_failed',
+      error: 'API请求失败: 429 rate limit exceeded Bearer [REDACTED]',
+      httpStatus: 429,
+    });
+    expect(JSON.stringify(logged)).not.toContain('must-not-leak');
+    expect(JSON.stringify(logged)).not.toContain('secret-token-123456');
   });
 });

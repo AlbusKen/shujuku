@@ -918,11 +918,23 @@ const RULES: HintRule[] = [
     ],
   },
   {
+    id: 'api-request-failed',
+    tier: 'module',
+    attachHttpStatus: true,
+    test: /"reason"\s*:\s*"request_failed"|"diagnosticcode"\s*:\s*"api_request_failed"|reason\s*[:=]\s*request_failed|\bapi_request_failed\b/,
+    summary: '自动填表调用 AI 接口失败（未返回具体状态码，通常是网络抖动、中转异常或模型配置问题）。',
+    steps: [
+      '先检查本条日志里的 error / httpStatus 字段，或核对「API」页当前填表预设的接口地址、密钥、模型名与通道设置。',
+      '如果使用直连容易被跨域或代理拦截，可尝试开启「通过酒馆渠道发送」；反之可切换直连排查。',
+      RETRY_LATER,
+    ],
+  },
+  {
     id: 'fill',
     tier: 'module',
     test: ({ text }) =>
       !/合并配置导出|导出合并配置/.test(text)
-      && /manual (?:refill|update)|重填|填表|update process|\bbatch\b|merge|合并|fillfirstlayer|数据加载|triggerupdate|manualupdate/.test(text),
+      && /manual (?:refill|update)|重填|填表|update process|\bbatch(?:number)?\b|merge|合并|fillfirstlayer|数据加载|triggerupdate|manualupdate|trigger skipped|\[autofill\]|execution_failed|commit_failed|input_preparation_failed|staging_runner_unavailable/.test(text),
     summary: '填表 / 数据合并流程失败。',
     steps: [
       SEE_PREVIOUS_LOG,

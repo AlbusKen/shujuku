@@ -853,6 +853,7 @@ function buildReachableFileIdentityKey_ACU(file: SummaryVectorIndexReachableFile
 }
 
 function collectMirrorFrameReachableFiles_ACU(
+    chatKey: string,
     messageIndex: number,
     isolationKey: string,
     sourceTableKey: string,
@@ -860,31 +861,78 @@ function collectMirrorFrameReachableFiles_ACU(
 ): SummaryVectorIndexReachableFile_ACU[] {
     const files: SummaryVectorIndexReachableFile_ACU[] = [];
     const seen = new Set<string>();
-    const push = (path: string, role: SummaryVectorIndexReachableFile_ACU['role'], checksum?: string) => {
+    const scope = normalizeSummaryVectorIndexScope_ACU({ chatKey, isolationKey, sourceTableKey });
+    const buildExpectedIdentity = (
+        embedding: any,
+        indexId: string,
+    ): NonNullable<SummaryVectorIndexReachableFile_ACU['expectedIdentity']> => ({
+        chatKey: scope.chatKey,
+        isolationKey: scope.isolationKey,
+        sourceTableKey: scope.sourceTableKey,
+        indexId: String(indexId || ''),
+        embeddingModel: String(embedding?.model || embedding?.embeddingModel || '').trim(),
+        dimension: Math.max(0, Math.floor(Number(embedding?.dimension) || 0)),
+    });
+    const push = (
+        path: string,
+        role: SummaryVectorIndexReachableFile_ACU['role'],
+        options: {
+            checksum?: string;
+            indexId?: string;
+            embedding?: any;
+            manifestKey?: string;
+        } = {},
+    ) => {
         const normalized = String(path || '').trim();
         if (!normalized || seen.has(normalized)) return;
         seen.add(normalized);
+        const indexId = String(options.indexId || '').trim();
         files.push({
             path: normalized,
             references: [{ messageIndex, isolationKey }],
             role,
+            expectedIdentity: buildExpectedIdentity(options.embedding, indexId),
+            indexId: indexId || undefined,
             messageIndex,
             isolationKey,
-            sourceTableKey,
-            manifestKey: normalized,
-            checksum,
+            sourceTableKey: scope.sourceTableKey,
+            manifestKey: String(options.manifestKey || indexId || normalized),
+            checksum: options.checksum,
         });
     };
     const checkpoint = mirror?.checkpoint;
+    const checkpointManifestId = String(checkpoint?.manifestRef?.manifestHash || checkpoint?.vectorRevision || '').trim();
     if (checkpoint?.manifestRef?.path) {
-        push(checkpoint.manifestRef.path, 'manifest', checkpoint.manifestRef.checksum);
+        push(checkpoint.manifestRef.path, 'manifest', {
+            checksum: checkpoint.manifestRef.checksum,
+            indexId: checkpointManifestId,
+            embedding: checkpoint.embedding,
+            manifestKey: checkpointManifestId || checkpoint.manifestRef.path,
+        });
     }
     for (const packRef of checkpoint?.packRefs || []) {
-        if (packRef?.path) push(packRef.path, 'vector_pack', packRef.checksum);
+        if (packRef?.path) {
+            const packId = String(packRef.packHash || packRef.packKey || checkpointManifestId || '').trim();
+            push(packRef.path, 'vector_pack', {
+                checksum: packRef.checksum,
+                indexId: packId,
+                embedding: checkpoint?.embedding,
+                manifestKey: checkpointManifestId || packId || packRef.path,
+            });
+        }
     }
     for (const entry of mirror?.logEntries || []) {
+        const entryEmbedding = entry?.embedding || checkpoint?.embedding;
         for (const packRef of entry?.packRefs || []) {
-            if (packRef?.path) push(packRef.path, 'vector_pack', packRef.checksum);
+            if (packRef?.path) {
+                const packId = String(packRef.packHash || packRef.packKey || entry?.entryId || '').trim();
+                push(packRef.path, 'vector_pack', {
+                    checksum: packRef.checksum,
+                    indexId: packId,
+                    embedding: entryEmbedding,
+                    manifestKey: checkpointManifestId || String(entry?.entryId || '') || packId || packRef.path,
+                });
+            }
         }
     }
     return files;
@@ -935,6 +983,7 @@ export async function collectSummaryVectorIndexReachability_ACU(): Promise<Summa
                 if (!mirror) return;
                 if (mirror.checkpoint?.manifestRef) manifestCount += 1;
                 collectMirrorFrameReachableFiles_ACU(
+                    chatKey,
                     messageIndex,
                     isolationKey,
                     String(mirror.sourceTableKey || mirror.checkpoint?.sourceTableKey || ''),
@@ -2968,12 +3017,14 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
                     isolationKey: file.expectedIdentity?.isolationKey || file.manifest?.isolationKey || '',
                     sourceTableKey: file.expectedIdentity?.sourceTableKey || file.manifest?.sourceTableKey || '',
                 });
-                const expectedEmbeddingModel = file.manifest?.embeddingModel || '';
-                const expectedDimension = Number(file.manifest?.dimension || 0);
+                const expectedEmbeddingModel = file.expectedIdentity?.embeddingModel || file.manifest?.embeddingModel || '';
+                const expectedDimension = Number(file.expectedIdentity?.dimension || file.manifest?.dimension || 0);
                 const activeChunkIds = Array.isArray(file.manifest?.snapshot?.activeChunkIds) ? file.manifest!.snapshot!.activeChunkIds.map((item) => String(item)) : [];
                 const packKeyFromPath = String(rawPack.packKey || '');
+                const expectedMirrorPackHash = !file.manifest ? String(file.indexId || '').trim() : '';
                 const identityMismatch = Number(pack.version) !== SUMMARY_VECTOR_INDEX_CONTENT_PACK_VERSION_ACU
                     || !packKeyFromPath
+                    || (expectedMirrorPackHash && packKeyFromPath !== expectedMirrorPackHash)
                     || String(pack.packScope || '') !== expectedScope
                     || String(pack.embeddingModel || '') !== expectedEmbeddingModel
                     || Number(pack.dimension) !== expectedDimension

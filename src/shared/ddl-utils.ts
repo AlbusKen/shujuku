@@ -747,7 +747,7 @@ export function injectRowIdPrimaryKeyColumn_ACU(ddl: string): string {
 
 export function validateDDLTextAgainstHeaders_ACU(
   ddlText: string,
-  tableHeaders: string[],
+  tableHeaders: Array<string | null | undefined>,
 ): { valid: boolean; message: string } {
   const rawHeaders = Array.isArray(tableHeaders) ? tableHeaders : [];
   const trimmed = String(ddlText || '').trim();

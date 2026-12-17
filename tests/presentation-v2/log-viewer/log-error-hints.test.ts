@@ -432,4 +432,33 @@ describe('真实生产日志误判防护矩阵', () => {
     expect(resolveErrorTextHint('empty response').steps.join('\n')).toContain('开启流式输出');
     expect(resolveErrorTextHint('tableData is not loaded').steps.join('\n')).toContain('填表工作台');
   });
+
+  it('Issue #99: AutoFill Trigger skipped 携带根因或字段时精确归类，不误落 generic', () => {
+    // 带真实 HTTP 429 错误上下文时优先命中 http-429
+    const withHttp429 = resolveLogErrorHint({
+      level: 'error',
+      tag: 'AutoFill',
+      message:
+        '[AutoFill] Trigger skipped {"reason":"request_failed","batchNumber":1,"stage":"request","diagnosticCode":"api_request_failed","error":"API请求失败: 429 rate limit exceeded","httpStatus":429}',
+    });
+    expect(withHttp429?.id).toBe('http-429');
+
+    // 仅带 reason=request_failed / diagnosticCode=api_request_failed 无具体错误文本时命中 api-request-failed
+    const bareRequestFailed = resolveLogErrorHint({
+      level: 'error',
+      tag: 'AutoFill',
+      message:
+        '[AutoFill] Trigger skipped {"reason":"request_failed","batchNumber":1,"stage":"request","diagnosticCode":"api_request_failed"}',
+    });
+    expect(bareRequestFailed?.id).toBe('api-request-failed');
+
+    // 非 request_failed 的 AutoFill Trigger skipped（带 batchNumber / execution_failed）命中 fill
+    const executionFailed = resolveLogErrorHint({
+      level: 'error',
+      tag: 'AutoFill',
+      message:
+        '[AutoFill] Trigger skipped {"reason":"execution_failed","batchNumber":2,"stage":"execute"}',
+    });
+    expect(executionFailed?.id).toBe('fill');
+  });
 });

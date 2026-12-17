@@ -61,7 +61,7 @@ import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performance';
-import { logAutoFillSkip_ACU, logAutoFillStage_ACU } from '../../shared/trigger-diagnostics';
+import { extractAutoFillErrorDetails_ACU, logAutoFillSkip_ACU, logAutoFillStage_ACU } from '../../shared/trigger-diagnostics';
 import { showUiSurfaceToast_ACU } from '../../shared/ui-surface-registry';
 import { createLorebookReadContext_ACU, type LorebookReadContext_ACU } from '../worldbook/read-context';
 import { abortableDelay } from '../../shared/abortable-delay';
@@ -1478,10 +1478,11 @@ export async function collectGroupFillResponse_ACU(
     const effectiveAbortController = abortController || new AbortController();
     const isStopped = () => effectiveAbortController.signal.aborted || (options.respectGlobalStop !== false && wasStoppedByUser_ACU);
     const maxRetries = options.maxRetriesOverride || settings_ACU.tableMaxRetries || 3;
-    const diagnoseInput = (diagnosticCode: string, attempt = 0): void => {
+    const diagnoseInput = (diagnosticCode: string, attempt = 0, error?: unknown): void => {
         if (job.requestOptions?.autoFillDiagnostics) logAutoFillSkip_ACU('input_preparation_failed', {
             runId: job.performanceRunId || job.requestOptions.performanceRunId,
             batchNumber: job.batchNumber, stage: 'prepare', diagnosticCode, attempt,
+            ...(error !== undefined ? extractAutoFillErrorDetails_ACU(error) : {}),
         });
     };
     if (isStopped()) {
@@ -1493,8 +1494,8 @@ export async function collectGroupFillResponse_ACU(
     // 必须在 AI 调用前 fail-closed，避免消耗 token 后在提交阶段才失败。
     const runtimeSchemaFailure = job.sqlApplyScope?.runtimeSchemaFailure;
     if (runtimeSchemaFailure) {
-        diagnoseInput('runtime_schema_unavailable');
         const error = `SQLite runtime schema 冻结失败（${runtimeSchemaFailure.code}）：${runtimeSchemaFailure.message}`;
+        diagnoseInput('runtime_schema_unavailable', 0, error);
         return {
             job,
             success: false,
@@ -1590,10 +1591,11 @@ export async function collectGroupFillResponse_ACU(
             });
             let aiResponse: string;
             let submittedViaTool = false;
-            const diagnoseResponse = (diagnosticCode: string): void => {
+            const diagnoseResponse = (diagnosticCode: string, error?: unknown): void => {
                 if (job.requestOptions?.autoFillDiagnostics) logAutoFillSkip_ACU('execution_failed', {
                     runId: job.performanceRunId || job.requestOptions.performanceRunId,
                     batchNumber: job.batchNumber, stage: 'response', attempt, diagnosticCode,
+                    ...(error !== undefined ? extractAutoFillErrorDetails_ACU(error) : {}),
                 });
             };
             try {
@@ -1667,6 +1669,7 @@ export async function collectGroupFillResponse_ACU(
             }
             if (lastErrorCategory !== 'model' && error?.name !== 'TimeoutError') {
                 const safeError = sanitizeRetryFeedback_ACU(lastErrorMessage, MAX_WARN_ERROR_LENGTH_ACU);
+                logError_ACU(`[${formatGroupAttemptLabel_ACU(job)}] 填表失败（第 ${attempt} 次，不可重试）: ${safeError}`);
                 return {
                     job,
                     success: false,
@@ -1691,6 +1694,7 @@ export async function collectGroupFillResponse_ACU(
     }
 
     const safeError = sanitizeRetryFeedback_ACU(lastErrorMessage, MAX_WARN_ERROR_LENGTH_ACU);
+    logError_ACU(`[${formatGroupAttemptLabel_ACU(job)}] 填表在 ${maxRetries} 次尝试后仍失败: ${safeError}`);
     return {
         job,
         success: false,
@@ -2670,6 +2674,7 @@ export function applyUnifiedGroupFillResponses_ACU(
             if (!result.success) logAutoFillSkip_ACU('commit_failed', {
                 runId: options.performanceRunId, stage: 'commit',
                 diagnosticCode: result.diagnosticCode, errorCategory: result.errorCategory,
+                ...(result.error ? extractAutoFillErrorDetails_ACU(result.error) : {}),
             });
         }
         return result;
@@ -2677,6 +2682,7 @@ export function applyUnifiedGroupFillResponses_ACU(
         performanceSpan.end({ success: false });
         if (autoFill) logAutoFillSkip_ACU('commit_failed', {
             runId: options.performanceRunId, stage: 'commit', diagnosticCode: 'commit_exception',
+            ...extractAutoFillErrorDetails_ACU(error),
         });
         throw error;
     });
@@ -3358,6 +3364,7 @@ export function processGroupedRuntimeChunk_ACU(
             if (!result.success) logAutoFillSkip_ACU(result.aborted ? 'user_aborted' : 'execution_failed', {
                 runId: options.performanceRunId, stage: 'group',
                 diagnosticCode: result.diagnosticCode, failedGroupCount: result.failedGroups.length,
+                ...(result.error ? extractAutoFillErrorDetails_ACU(result.error) : {}),
             });
         }
         return result;
@@ -3365,6 +3372,7 @@ export function processGroupedRuntimeChunk_ACU(
         performanceSpan.end({ success: false });
         if (autoFill) logAutoFillSkip_ACU('execution_failed', {
             runId: options.performanceRunId, stage: 'group', diagnosticCode: 'group_execution_exception',
+            ...extractAutoFillErrorDetails_ACU(error),
         });
         throw error;
     });
@@ -3698,6 +3706,7 @@ export async function executeCardUpdateCore_ACU(
             };
             if (autoFill) logAutoFillSkip_ACU('execution_failed', {
                 ...diagnosticContext, stage: 'admission', diagnosticCode: 'write_target_before_replay_root',
+                ...extractAutoFillErrorDetails_ACU(admissionFailure.reason),
             });
             return {
                 success: false,
@@ -3927,6 +3936,7 @@ export async function executeCardUpdateCore_ACU(
                         if (autoFill) logAutoFillSkip_ACU('commit_failed', {
                             ...diagnosticContext, stage: 'commit', attempt,
                             errorCategory: commitResult.errorCategory, diagnosticCode: 'legacy_commit_rejected',
+                            ...(commitResult.error ? extractAutoFillErrorDetails_ACU(commitResult.error) : {}),
                         });
                         throw new UpdateAttemptError_ACU(
                             commitResult.error || '解析或应用AI更新时出错',
@@ -4100,6 +4110,7 @@ export async function executeCardUpdateCore_ACU(
                 if (autoFill) logAutoFillSkip_ACU('execution_failed', {
                     ...diagnosticContext, stage: 'legacy_attempt', attempt,
                     diagnosticCode: 'legacy_attempt_failed',
+                    ...extractAutoFillErrorDetails_ACU(error),
                 });
                 const safeError = sanitizeRetryFeedback_ACU(error?.message || String(error), MAX_WARN_ERROR_LENGTH_ACU);
                 logWarn_ACU(`第 ${attempt} 次尝试失败: ${safeError}`);
@@ -4115,6 +4126,7 @@ export async function executeCardUpdateCore_ACU(
                     ? error.category
                     : 'infrastructure';
                 if (errorCategory !== 'model') {
+                    logError_ACU(`[TableUpdate] 填表失败（第 ${attempt} 次，不可重试）: ${safeError}`);
                     return { success: false, modifiedKeys: [], error: safeError, errorCategory };
                 }
                 retryHistory.push({ response: lastAiResponse, error: sanitizeRetryFeedback_ACU(safeError) });

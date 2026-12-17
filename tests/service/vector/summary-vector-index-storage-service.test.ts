@@ -85,6 +85,7 @@ import {
   loadSummaryVectorIndexChunksFromManifest_ACU,
   persistSummaryVectorIndexSnapshot_ACU,
 } from '../../../src/service/vector/summary-vector-index-storage-service';
+import { buildVectorIndexSingleSnapshotV2ScopeToken_ACU } from '../../../src/data/storage/vector-index-st-files-storage';
 
 function manifest_ACU(): any {
   const storageIdentity = { layoutVersion: 2, scopeFingerprint: 'scope-a', writeGeneration: 'write-a', revision: 3 };
@@ -734,6 +735,99 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
       missingFileCount: 0,
     }));
     expect(h.logWarn).not.toHaveBeenCalled();
+  });
+
+  it('Issue #100: 删除索引重建后的 V3 镜像帧（含 checkpoint 与 delta packRefs）通过健康检查，篡改 embedding 身份时仍报错', async () => {
+    const scopeToken = buildVectorIndexSingleSnapshotV2ScopeToken_ACU({
+      chatKey: 'chat-a',
+      isolationKey: 'iso-a',
+      sourceTableKey: 'sheet_summary',
+    });
+    const manifestPath = 'TavernDB_ACU_vector_v2vcp_scope_mf_rebuilt';
+    const pack1Path = 'TavernDB_ACU_vector_v2pk_scope_packhash1';
+    const pack2Path = 'TavernDB_ACU_vector_v2pk_scope_packhash2';
+    const embedding = {
+      endpointFingerprint: 'ep-1',
+      model: 'text-embedding-3-small',
+      dimension: 3,
+      sourceTextVersion: 2,
+    };
+
+    h.chat = [{
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        'iso-a': {
+          storageFrame: {
+            version: 2,
+            checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: {} },
+            summaryVectorIndexFrame: {
+              version: 3,
+              sourceTableKey: 'sheet_summary',
+              checkpoint: {
+                kind: 'vector_full',
+                createdAt: 2,
+                reason: 'rebuild_user',
+                sourceTableKey: 'sheet_summary',
+                tableCheckpointFingerprint: 'fp-1',
+                embedding,
+                rowCount: 1,
+                vectorRevision: 'rev-1',
+                manifestRef: { manifestHash: 'mfhash1', path: manifestPath, byteLength: 64 },
+                packRefs: [{ packHash: 'packhash1', path: pack1Path, chunkCount: 1, byteLength: 128 }],
+              },
+              logEntries: [{
+                seq: 1,
+                entryId: 'delta-1',
+                createdAt: 3,
+                sourceTableEntry: { entryId: 't-1', commitRevision: null, messageIndex: 0 },
+                embedding,
+                packRefs: [{ packHash: 'packhash2', path: pack2Path, chunkCount: 1, byteLength: 128 }],
+                operations: [{ kind: 'row_add', rowId: '2', chunks: [{ packHash: 'packhash2', chunkIndex: 0 }], vectorSourceHash: 's2' }],
+              }],
+            },
+          },
+        },
+      },
+    }];
+    h.registry.mockResolvedValue({ files: [] });
+    const makePackBlob = (packKey: string, chunkId: string, model = 'text-embedding-3-small', dim = 3) => ({
+      version: 1,
+      schema: 'content_addressed_vector_pack',
+      packKey,
+      packScope: scopeToken,
+      embeddingModel: model,
+      dimension: dim,
+      chunks: [{
+        chunkKey: `ck-${chunkId}`,
+        chunkId,
+        rowKey: chunkId,
+        vectorEncoding: 'f32b64',
+        vector: 'AACAPwAAAEAAAEBA',
+      }],
+    });
+    h.read.mockImplementation(async (path: string) => {
+      if (path === manifestPath) return { ok: true, data: { schema: 'summary_vector_mirror_manifest', version: 1, rows: [] } };
+      if (path === pack1Path) return { ok: true, data: makePackBlob('packhash1', '1') };
+      if (path === pack2Path) return { ok: true, data: makePackBlob('packhash2', '2') };
+      return { ok: false, error: 'missing' };
+    });
+
+    const healthyReport = await inspectSummaryVectorIndexHealth_ACU();
+    expect(healthyReport.status).toBe('healthy');
+    expect(healthyReport.issues).toEqual([]);
+
+    // 篡改 pack2 的 embeddingModel 后，健康检查必须检出 identity_mismatch
+    h.read.mockImplementation(async (path: string) => {
+      if (path === manifestPath) return { ok: true, data: { schema: 'summary_vector_mirror_manifest', version: 1, rows: [] } };
+      if (path === pack1Path) return { ok: true, data: makePackBlob('packhash1', '1') };
+      if (path === pack2Path) return { ok: true, data: makePackBlob('packhash2', '2', 'wrong-model', 3) };
+      return { ok: false, error: 'missing' };
+    });
+    const mismatchReport = await inspectSummaryVectorIndexHealth_ACU();
+    expect(mismatchReport.status).not.toBe('healthy');
+    expect(mismatchReport.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'identity_mismatch', path: pack2Path }),
+    ]));
   });
 
   it('legacy single-file snapshot 在 health 中标记为待迁移，但保持兼容可读', async () => {

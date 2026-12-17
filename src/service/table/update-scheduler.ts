@@ -8,7 +8,7 @@ import { isTakeoverEnabled_ACU } from '../../shared/takeover-control';
 
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performance';
-import { logAutoFillSkip_ACU, logAutoFillStage_ACU } from '../../shared/trigger-diagnostics';
+import { extractAutoFillErrorDetails_ACU, logAutoFillSkip_ACU, logAutoFillStage_ACU } from '../../shared/trigger-diagnostics';
 import { getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStatesFromChat_ACU } from './table-history';
 import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/message-handler';
@@ -330,11 +330,12 @@ export async function executeAutoUpdatePlan_ACU(
             runId: performanceContext?.runId, groupCount: chunkKeys.length, success: groupedResult.success,
         });
         if (!groupedResult.success) {
+            const groupedError = groupedResult.error || '分组更新失败，未返回具体错误。';
             logAutoFillSkip_ACU('execution_failed', {
                 runId: performanceContext?.runId, stage: 'group', failedGroupCount: groupedResult.failedGroups.length,
+                ...extractAutoFillErrorDetails_ACU(groupedError),
             });
             failedGroupKeys.push(...groupedResult.failedGroups);
-            const groupedError = groupedResult.error || '分组更新失败，未返回具体错误。';
             groupedResult.failedGroups.forEach(groupKey => pushGroupError_ACU(groupKey, groupedError));
         }
     };
@@ -418,6 +419,7 @@ export async function executeAutoUpdatePlan_ACU(
         logAutoFillSkip_ACU(runnerUnavailableGroupKeys.length ? 'staging_runner_unavailable' : 'execution_failed', {
             runId: performanceContext?.runId, stage: 'execute', groupCount: totalGroups,
             failedGroupCount: failedGroupKeys.length,
+            ...(failedGroupErrors.length > 0 ? extractAutoFillErrorDetails_ACU(failedGroupErrors[0]) : {}),
         });
     }
 
@@ -493,6 +495,7 @@ export async function executeAutoUpdatePlan_ACU(
       setAutoUpdating(false);
       logAutoFillSkip_ACU(executionStage === 'refresh' ? 'refresh_failed' : 'execution_failed', {
           runId: performanceContext?.runId, stage: executionStage,
+          ...extractAutoFillErrorDetails_ACU(error),
       });
       throw error;
     } finally {
