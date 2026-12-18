@@ -113,6 +113,20 @@ export async function flushChatMutationRefresh_ACU(
   return run;
 }
 
+/**
+ * 等待当前已在途或已防抖排队的聊天变更刷新（如删楼回滚/滑动重载）完成；
+ * 若当前无在途或待执行的刷新，立即返回不触发额外重载。
+ */
+export async function waitForPendingChatMutationRefresh_ACU(): Promise<void> {
+  if (chatMutationDebounceTimer_ACU) {
+    await flushChatMutationRefresh_ACU(latestReason_ACU);
+    return;
+  }
+  while (activeRun_ACU) {
+    await activeRun_ACU.catch((): void => undefined);
+  }
+}
+
 /** 同一时刻最多一轮；执行中再次请求只登记补跑。awaitFrontendReadback=false 时本轮不等待前端回读窗口。 */
 function startMutationRound_ACU(awaitFrontendReadback = true): Promise<ChatMutationRoundResult_ACU> | null {
   if (running_ACU) {

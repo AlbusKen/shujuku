@@ -16,31 +16,53 @@ import {
   GEMINI_DECISIONS_MIN_TIMEOUT_MS_ACU,
   normalizeGeminiDecisionsEndpoint_ACU,
 } from '../../data/gateways/gemini-decisions-gateway';
+import {
+  OPENAI_DECISIONS_DEFAULT_ENDPOINT_ACU,
+  OPENAI_DECISIONS_DEFAULT_MODEL_ACU,
+  normalizeOpenAIDecisionsEndpoint_ACU,
+} from '../../data/gateways/openai-decisions-gateway';
 import { globalMeta_ACU, saveGlobalMeta_ACU } from '../../data/repositories/profile-repo';
 
+export type HybridAlgoDecisionProtocol_ACU = 'gemini' | 'openai';
+
 export const HYBRID_ALGO_DECISION_SCORING_KEY_ACU = 'hybridAlgoDecisionScoringGlobal';
+export const HYBRID_ALGO_DECISION_DEFAULT_PROTOCOL_ACU: HybridAlgoDecisionProtocol_ACU = 'gemini';
 export const HYBRID_ALGO_DECISION_MIN_SCORE_LOWER_ACU = 0.1;
 export const HYBRID_ALGO_DECISION_MIN_SCORE_UPPER_ACU = GEMINI_DECISIONS_MAX_SCORE_ACU;
 export const HYBRID_ALGO_DECISION_DEFAULT_MIN_SCORE_ACU = GEMINI_DECISIONS_DEFAULT_MIN_SCORE_THRESHOLD_ACU;
 export const HYBRID_ALGO_DECISION_DEFAULT_ENDPOINT_ACU = GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU;
+export const HYBRID_ALGO_DECISION_OPENAI_DEFAULT_ENDPOINT_ACU = OPENAI_DECISIONS_DEFAULT_ENDPOINT_ACU;
 export const HYBRID_ALGO_DECISION_DEFAULT_MODEL_ACU = GEMINI_DECISIONS_DEFAULT_MODEL_ACU;
+export const HYBRID_ALGO_DECISION_OPENAI_DEFAULT_MODEL_ACU = OPENAI_DECISIONS_DEFAULT_MODEL_ACU;
 export const HYBRID_ALGO_DECISION_DEFAULT_TIMEOUT_MS_ACU = GEMINI_DECISIONS_DEFAULT_TIMEOUT_MS_ACU;
 export const HYBRID_ALGO_DECISION_MIN_TIMEOUT_MS_ACU = GEMINI_DECISIONS_MIN_TIMEOUT_MS_ACU;
 export const HYBRID_ALGO_DECISION_MAX_TIMEOUT_MS_ACU = GEMINI_DECISIONS_MAX_TIMEOUT_MS_ACU;
+export const HYBRID_ALGO_DECISION_DEFAULT_COARSE_THRESHOLD_ACU = 120;
+export const HYBRID_ALGO_DECISION_MIN_COARSE_THRESHOLD_ACU = 10;
+export const HYBRID_ALGO_DECISION_MAX_COARSE_THRESHOLD_ACU = 500;
+export const HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU = 40;
+export const HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU = 5;
+export const HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU = 200;
 
 export interface HybridAlgoDecisionScoringConfig_ACU {
   /** 是否启用决策模型两阶段评分（默认 false，实验性） */
   enabled: boolean;
-  /** Google Gemini Decisions API 端点（支持自定义反代基址） */
+  /** Decisions API 协议类型（默认 gemini；可选 openai 兼容 OpenAI / Nace Drex） */
+  protocol: HybridAlgoDecisionProtocol_ACU;
+  /** Decisions API 端点（支持自定义反代基址） */
   endpoint: string;
-  /** Gemini API Key */
+  /** Decisions API Key */
   apiKey: string;
-  /** 决策模型名（默认 gemini-decision-2） */
+  /** 决策模型名（Gemini 默认 gemini-decision-2；OpenAI 默认 gpt-6-luna） */
   model: string;
   /** 最终命中最低分门槛（0.1~3.0，默认 2.0） */
   minScore: number;
   /** 整轮决策评分超时上限（毫秒，3000~60000，默认 15000） */
   timeoutMs: number;
+  /** 粗排启动阈值（有效纪要 <= 该值时跳过粗排直接全量正文评分，10~500，默认 120） */
+  coarseThreshold: number;
+  /** 精排候选数量（触发粗排后送入全文细评的 Top-K 数量，5~200，默认 40） */
+  fineTopK: number;
 }
 
 export interface HybridAlgoDecisionScoringRead_ACU {
@@ -49,14 +71,44 @@ export interface HybridAlgoDecisionScoringRead_ACU {
   diagnostics: string[];
 }
 
-export function buildDefaultHybridAlgoDecisionScoringConfig_ACU(): HybridAlgoDecisionScoringConfig_ACU {
+export function getDefaultDecisionEndpointForProtocol_ACU(
+  protocol: HybridAlgoDecisionProtocol_ACU,
+): string {
+  return protocol === 'openai'
+    ? OPENAI_DECISIONS_DEFAULT_ENDPOINT_ACU
+    : GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU;
+}
+
+export function getDefaultDecisionModelForProtocol_ACU(
+  protocol: HybridAlgoDecisionProtocol_ACU,
+): string {
+  return protocol === 'openai'
+    ? OPENAI_DECISIONS_DEFAULT_MODEL_ACU
+    : GEMINI_DECISIONS_DEFAULT_MODEL_ACU;
+}
+
+export function normalizeDecisionEndpointForProtocol_ACU(
+  protocol: HybridAlgoDecisionProtocol_ACU,
+  rawEndpoint?: string,
+): string {
+  return protocol === 'openai'
+    ? normalizeOpenAIDecisionsEndpoint_ACU(rawEndpoint)
+    : normalizeGeminiDecisionsEndpoint_ACU(rawEndpoint);
+}
+
+export function buildDefaultHybridAlgoDecisionScoringConfig_ACU(
+  protocol: HybridAlgoDecisionProtocol_ACU = HYBRID_ALGO_DECISION_DEFAULT_PROTOCOL_ACU,
+): HybridAlgoDecisionScoringConfig_ACU {
   return {
     enabled: false,
-    endpoint: GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU,
+    protocol,
+    endpoint: getDefaultDecisionEndpointForProtocol_ACU(protocol),
     apiKey: '',
-    model: GEMINI_DECISIONS_DEFAULT_MODEL_ACU,
+    model: getDefaultDecisionModelForProtocol_ACU(protocol),
     minScore: GEMINI_DECISIONS_DEFAULT_MIN_SCORE_THRESHOLD_ACU,
     timeoutMs: GEMINI_DECISIONS_DEFAULT_TIMEOUT_MS_ACU,
+    coarseThreshold: HYBRID_ALGO_DECISION_DEFAULT_COARSE_THRESHOLD_ACU,
+    fineTopK: HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU,
   };
 }
 
@@ -64,16 +116,27 @@ export function normalizeHybridAlgoDecisionScoringConfig_ACU(raw: unknown): {
   config: HybridAlgoDecisionScoringConfig_ACU;
   diagnostics: string[];
 } {
-  const defaults = buildDefaultHybridAlgoDecisionScoringConfig_ACU();
+  const baseDefaults = buildDefaultHybridAlgoDecisionScoringConfig_ACU();
   const diagnostics: string[] = [];
   if (raw === undefined || raw === null) {
-    return { config: defaults, diagnostics };
+    return { config: baseDefaults, diagnostics };
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     diagnostics.push('hybridAlgoDecisionScoringGlobal 结构非法，已使用默认值');
-    return { config: defaults, diagnostics };
+    return { config: baseDefaults, diagnostics };
   }
   const source = raw as Record<string, unknown>;
+
+  let protocol: HybridAlgoDecisionProtocol_ACU = baseDefaults.protocol;
+  if (source.protocol !== undefined) {
+    if (source.protocol === 'gemini' || source.protocol === 'openai') {
+      protocol = source.protocol;
+    } else {
+      diagnostics.push(`protocol 非法（${String(source.protocol)}），已回退为 ${baseDefaults.protocol}`);
+    }
+  }
+
+  const defaults = buildDefaultHybridAlgoDecisionScoringConfig_ACU(protocol);
 
   let enabled = defaults.enabled;
   if (source.enabled !== undefined) {
@@ -89,7 +152,7 @@ export function normalizeHybridAlgoDecisionScoringConfig_ACU(raw: unknown): {
         endpoint = defaults.endpoint;
       } else {
         try {
-          endpoint = normalizeGeminiDecisionsEndpoint_ACU(trimmed);
+          endpoint = normalizeDecisionEndpointForProtocol_ACU(protocol, trimmed);
         } catch {
           diagnostics.push('endpoint 格式非法，已回退为默认端点');
           endpoint = defaults.endpoint;
@@ -143,14 +206,47 @@ export function normalizeHybridAlgoDecisionScoringConfig_ACU(raw: unknown): {
     }
   }
 
+  let coarseThreshold = defaults.coarseThreshold;
+  if (source.coarseThreshold !== undefined) {
+    const parsed = Number(source.coarseThreshold);
+    if (
+      Number.isInteger(parsed)
+      && parsed >= HYBRID_ALGO_DECISION_MIN_COARSE_THRESHOLD_ACU
+      && parsed <= HYBRID_ALGO_DECISION_MAX_COARSE_THRESHOLD_ACU
+    ) {
+      coarseThreshold = parsed;
+    } else {
+      diagnostics.push(
+        `coarseThreshold 非法（${String(source.coarseThreshold)}），已回退为 ${defaults.coarseThreshold}`,
+      );
+    }
+  }
+
+  let fineTopK = defaults.fineTopK;
+  if (source.fineTopK !== undefined) {
+    const parsed = Number(source.fineTopK);
+    if (
+      Number.isInteger(parsed)
+      && parsed >= HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU
+      && parsed <= HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU
+    ) {
+      fineTopK = parsed;
+    } else {
+      diagnostics.push(`fineTopK 非法（${String(source.fineTopK)}），已回退为 ${defaults.fineTopK}`);
+    }
+  }
+
   return {
     config: {
       enabled,
+      protocol,
       endpoint,
       apiKey,
       model,
       minScore,
       timeoutMs,
+      coarseThreshold,
+      fineTopK,
     },
     diagnostics,
   };
@@ -187,8 +283,9 @@ export function getHybridAlgoDecisionScoringReadiness_ACU(
   if (!String(config.model || '').trim()) {
     return { ready: false, reason: '未配置决策模型名称' };
   }
+  const protocol: HybridAlgoDecisionProtocol_ACU = config.protocol === 'openai' ? 'openai' : 'gemini';
   try {
-    normalizeGeminiDecisionsEndpoint_ACU(config.endpoint);
+    normalizeDecisionEndpointForProtocol_ACU(protocol, config.endpoint);
   } catch (error: any) {
     return { ready: false, reason: error?.message || '决策模型端点地址无效' };
   }
@@ -201,9 +298,24 @@ export function saveHybridAlgoDecisionScoringConfig_ACU(
 ): { ok: true; config: HybridAlgoDecisionScoringConfig_ACU } | { ok: false; error: string } {
   const current = readHybridAlgoDecisionScoringConfig_ACU().config;
   const merged: Record<string, unknown> = { ...current, ...patch };
+  const nextProtocol: HybridAlgoDecisionProtocol_ACU =
+    merged.protocol === 'openai' || merged.protocol === 'gemini'
+      ? merged.protocol
+      : current.protocol;
+
+  // 切换协议时，若用户此前使用的是旧协议默认端点/默认模型且本次未显式覆盖，自动切至新协议默认值。
+  if (patch.protocol !== undefined && nextProtocol !== current.protocol) {
+    if (patch.endpoint === undefined && current.endpoint === getDefaultDecisionEndpointForProtocol_ACU(current.protocol)) {
+      merged.endpoint = getDefaultDecisionEndpointForProtocol_ACU(nextProtocol);
+    }
+    if (patch.model === undefined && current.model === getDefaultDecisionModelForProtocol_ACU(current.protocol)) {
+      merged.model = getDefaultDecisionModelForProtocol_ACU(nextProtocol);
+    }
+  }
+
   if (typeof merged.endpoint === 'string' && merged.endpoint.trim()) {
     try {
-      merged.endpoint = normalizeGeminiDecisionsEndpoint_ACU(merged.endpoint);
+      merged.endpoint = normalizeDecisionEndpointForProtocol_ACU(nextProtocol, merged.endpoint);
     } catch (error: any) {
       return { ok: false, error: error?.message || '决策模型 API 端点格式无效。' };
     }

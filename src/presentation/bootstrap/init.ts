@@ -4,7 +4,7 @@ import { stopLoopState_ACU } from '../../service/loop/loop-controller';
 // init.ts — 初始化编排（presentation 层：负责事件绑定、UI 初始化、模块串联）
 // 从 05_core_tail.js 迁入
 
-import { cancelPendingChatMutationRefresh_ACU, flushChatMutationRefresh_ACU, scheduleChatMutationRefresh_ACU } from './chat-mutation-scheduler';
+import { cancelPendingChatMutationRefresh_ACU, flushChatMutationRefresh_ACU, scheduleChatMutationRefresh_ACU, waitForPendingChatMutationRefresh_ACU } from './chat-mutation-scheduler';
 import { installHostEventWaitGate_ACU, installPlotSendEventGate_ACU, redirectPlotSendEvent_ACU, shouldBypassGenerateAfterDataWaitGate_ACU, type HostReleaseFactory_ACU } from './plot-send-event-gate';
 import { PassiveCompletionReceiver_ACU } from './passive-completion-receiver';
 import { abortWithReason_ACU, runWithAbortSignal_ACU, throwIfAborted_ACU } from '../../shared/abort-signal';
@@ -1032,12 +1032,16 @@ export   function mainInitialize_ACU() {
               try {
                 assertVectorSend(send);
                 await runWithAbortSignal_ACU(send.controller.signal, async () => {
+                  // 若刚刚发生删楼/滑动回滚，先等回滚与数据重载完成，确保基于当前有效纪要执行召回。
+                  await waitForPendingChatMutationRefresh_ACU();
+                  assertVectorSend(send);
                   await ensureInitialSeedCheckpointBeforeGeneration_ACU('hybrid_algo_after_user_message');
                   assertVectorSend(send);
                   const result = await runHybridAlgoNormalModeRecall_ACU({
                     userInput,
                     chat: send.chat,
                     source: lores ? 'worldinfo_entries_loaded' : 'user_message_rendered',
+                    signal: send.controller.signal,
                     assertActive: () => assertVectorSend(send),
                     onEntriesApplied: (book, entries) => {
                       assertVectorSend(send);
@@ -1133,10 +1137,19 @@ export   function mainInitialize_ACU() {
               const pending = pendingVectorSend;
               if (pending && !pending.awaitUserMessage) {
                 pendingVectorSend = null;
-                // 普通生成已消费输入框；只复用原用户楼，不再读等待中新写的草稿。
+                // 普通生成或重生成已消费输入框；只复用目标用户楼最新内容，不再读等待中新写的草稿。
                 // 不注入 releaseHost：宿主 getSortedEntries 吞掉此异常并继续 Generate，
                 // 此时解锁会在本次生成仍在途时放开 is_send_press；取消由 GENERATE_AFTER_DATA 门传播并解锁。
-                await waitForVectorRecall(pending, String(pending.chat[pending.messageIndex]?.mes || ''), lores);
+                let targetUserMessage = pending.chat[pending.messageIndex];
+                if (!targetUserMessage?.is_user) {
+                  for (let idx = pending.chat.length - 1; idx >= 0; idx -= 1) {
+                    if (pending.chat[idx]?.is_user) {
+                      targetUserMessage = pending.chat[idx];
+                      break;
+                    }
+                  }
+                }
+                await waitForVectorRecall(pending, String(targetUserMessage?.mes || ''), lores);
                 return;
               }
               const currentSend = vectorGenerationSend;
@@ -1180,8 +1193,10 @@ export   function mainInitialize_ACU() {
               : undefined;
             debug?.step('after_commands', { seq: generationContext?.seq,
               quietLike: isQuietLikeGeneration_ACU(type, params), dryRun: Boolean(dryRun), automatic: Boolean(params?.automatic_trigger) });
+            const hybridAlgoOnly = isHybridAlgoRecallEnabledSafe_ACU();
             // 内部生成继续自己的请求；普通用户发送不能借忙碌早退绕过规划。
-            if (dryRun || type === 'regenerate' || params?._qrf_processed_by_hook) {
+            // 混合算法召回（含决策模型）需要在删楼/编辑后 regenerate 时基于最新有效纪要与用户输入重算蓝灯。
+            if (dryRun || params?._qrf_processed_by_hook || (type === 'regenerate' && !hybridAlgoOnly)) {
               debug?.step('plot_skip', { reason: params?._qrf_processed_by_hook ? 'already_processed' : 'event_filtered' });
               return;
             }
@@ -1206,7 +1221,6 @@ export   function mainInitialize_ACU() {
               }
               return;
             }
-            const hybridAlgoOnly = isHybridAlgoRecallEnabledSafe_ACU();
             const recall = hybridAlgoOnly
               ? false
               : shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun, generationContext);
@@ -1229,12 +1243,22 @@ export   function mainInitialize_ACU() {
             else warnUnrecognizedSend(planGate?.reason);
             const chat = SillyTavern_API_ACU.chat;
             const existing = Array.isArray(chat) ? chat[chat.length - 1] : undefined;
+            // regenerate 场景：用户可能先删 AI 楼再改 User 楼后重生成（末尾已是 User），
+            // 也可能直接点重生成（宿主稍后 pop 末尾 AI 楼，倒数第二楼为目标 User）。
+            let existingUserIndex = existing?.is_user ? chat.length - 1 : -1;
+            if (existingUserIndex < 0 && type === 'regenerate' && hybridAlgoRecall && Array.isArray(chat) && chat.length >= 2) {
+              if (chat[chat.length - 2]?.is_user) {
+                existingUserIndex = chat.length - 2;
+              }
+            }
+            const existingUserMessage = existingUserIndex >= 0 ? chat[existingUserIndex] : undefined;
             if (!recall && !plan && !hybridAlgoRecall) {
               // 剧情推进和向量召回都关闭时，普通用户首轮发送同样需要把初始模板 checkpoint 落在 0 层开场白，
               // 让首个 AI 回复的填表增量写入新回复楼层而不是把带填表数据的 init full checkpoint 直接写在新回复上。
               if ((pendingInput || existing?.is_user)
                 && !isQuietLikeGeneration_ACU(type, params)
                 && !params?.automatic_trigger
+                && type !== 'regenerate'
                 && type !== 'swipe'
                 && type !== 'impersonate'
                 && !isZeroLayerOwnedChat_ACU()) {
@@ -1243,8 +1267,8 @@ export   function mainInitialize_ACU() {
               debug?.step('plot_skip', { reason: hybridAlgoOnly ? 'hybrid_algo_only' : (vectorOnly ? 'vector_only' : (planGate?.reason ?? 'disabled_or_ineligible')) });
               return;
             }
-            if (!pendingInput && !existing?.is_user) { debug?.step('plot_skip', { reason: 'no_input' }); return; }
-            const originalText = pendingInput ? input : String(existing.mes || '');
+            if (!pendingInput && !existingUserMessage) { debug?.step('plot_skip', { reason: 'no_input' }); return; }
+            const originalText = pendingInput ? input : String(existingUserMessage.mes || '');
             if (vectorOnly || hybridAlgoOnly) {
               const sendKind: VectorSend['kind'] = hybridAlgoOnly ? 'hybrid_algo' : 'vector';
               debug?.step('plot_skip', { reason: hybridAlgoOnly ? 'hybrid_algo_only' : 'vector_only' });
@@ -1275,7 +1299,7 @@ export   function mainInitialize_ACU() {
               const send: VectorSend = {
                 kind: sendKind,
                 chat, chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU(),
-                messageIndex: pendingInput ? chat.length : chat.length - 1, controller,
+                messageIndex: pendingInput ? chat.length : existingUserIndex, controller,
                 awaitUserMessage: pendingInput,
                 generationContext,
                 restoreUi: () => { if (!restored) { restored = true; restore(); } },

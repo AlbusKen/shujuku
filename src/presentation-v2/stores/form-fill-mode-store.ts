@@ -50,14 +50,21 @@ import {
   type HybridAlgoReadiness_ACU,
 } from '../../service/fill-mode/fill-mode-reconcile';
 import {
+  HYBRID_ALGO_DECISION_DEFAULT_COARSE_THRESHOLD_ACU,
+  HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU,
   HYBRID_ALGO_DECISION_DEFAULT_MIN_SCORE_ACU,
   HYBRID_ALGO_DECISION_DEFAULT_TIMEOUT_MS_ACU,
+  HYBRID_ALGO_DECISION_MAX_COARSE_THRESHOLD_ACU,
+  HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU,
   HYBRID_ALGO_DECISION_MAX_TIMEOUT_MS_ACU,
+  HYBRID_ALGO_DECISION_MIN_COARSE_THRESHOLD_ACU,
+  HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU,
   HYBRID_ALGO_DECISION_MIN_SCORE_LOWER_ACU,
   HYBRID_ALGO_DECISION_MIN_SCORE_UPPER_ACU,
   HYBRID_ALGO_DECISION_MIN_TIMEOUT_MS_ACU,
   readHybridAlgoDecisionScoringConfig_ACU,
   saveHybridAlgoDecisionScoringConfig_ACU,
+  type HybridAlgoDecisionProtocol_ACU,
   type HybridAlgoDecisionScoringConfig_ACU,
 } from '../../service/hybrid-algo-recall/decision-model-config';
 import { FILL_MODE_INTROS } from '../copy/fill-mode-copy';
@@ -259,6 +266,10 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
     setHybridAlgoDecisionEnabled(enabled: boolean): void {
       this.persistDecisionScoringPatch({ enabled: Boolean(enabled) });
     },
+    setHybridAlgoDecisionProtocol(protocol: string): void {
+      const normalized: HybridAlgoDecisionProtocol_ACU = protocol === 'openai' ? 'openai' : 'gemini';
+      this.persistDecisionScoringPatch({ protocol: normalized });
+    },
     setHybridAlgoDecisionEndpoint(endpoint: string | number): void {
       this.persistDecisionScoringPatch({ endpoint: String(endpoint ?? '').trim() });
     },
@@ -283,6 +294,24 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
       const defaultSec = Math.round(HYBRID_ALGO_DECISION_DEFAULT_TIMEOUT_MS_ACU / 1000);
       const clampedSec = clampInteger(seconds, defaultSec, minSec, maxSec);
       this.persistDecisionScoringPatch({ timeoutMs: clampedSec * 1000 });
+    },
+    setHybridAlgoDecisionCoarseThreshold(value: string | number): void {
+      const clamped = clampInteger(
+        value,
+        HYBRID_ALGO_DECISION_DEFAULT_COARSE_THRESHOLD_ACU,
+        HYBRID_ALGO_DECISION_MIN_COARSE_THRESHOLD_ACU,
+        HYBRID_ALGO_DECISION_MAX_COARSE_THRESHOLD_ACU,
+      );
+      this.persistDecisionScoringPatch({ coarseThreshold: clamped });
+    },
+    setHybridAlgoDecisionFineTopK(value: string | number): void {
+      const clamped = clampInteger(
+        value,
+        HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU,
+        HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU,
+        HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU,
+      );
+      this.persistDecisionScoringPatch({ fineTopK: clamped });
     },
     /** 主动刷新召回标签完整性统计并给出状态摘要。 */
     checkHybridAlgoRecallTagHealth(): HybridAlgoRecallTagHealth_ACU {
@@ -375,6 +404,11 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
     },
   },
 });
+
+export const DECISION_PROTOCOL_OPTIONS: Array<{ value: HybridAlgoDecisionProtocol_ACU; label: string }> = [
+  { value: 'gemini', label: 'Google Gemini Decisions (/v1beta/decisions)' },
+  { value: 'openai', label: 'OpenAI-compatible Decisions (/v1/decisions，兼容 Nace Drex)' },
+];
 
 export const FORM_FILL_MODE_OPTIONS: Array<{ value: FillMode; label: string }> = [
   { value: 'classic', label: FILL_MODE_INTROS.classic.label },

@@ -527,9 +527,49 @@ describe('FillModePage · 混合算法召回', () => {
 
     expect(profileRepo.globalMeta_ACU.hybridAlgoDecisionScoringGlobal).toMatchObject({
       enabled: true,
+      protocol: 'gemini',
       apiKey: 'AIza-demo-key',
       model: 'gemini-decision-2',
       minScore: 2,
+      coarseThreshold: 120,
+      fineTopK: 40,
+    });
+    // 切换协议到 OpenAI-compatible Decisions，默认端点与模型自动联动切换
+    const protocolTrigger = document.querySelector<HTMLButtonElement>(
+      '[data-acu-hybrid-algo-decision-field="protocol"] .acu-select__trigger',
+    );
+    expect(protocolTrigger).not.toBeNull();
+    protocolTrigger!.click();
+    await nextTick();
+    const protocolItems = Array.from(
+      document.querySelectorAll<HTMLLIElement>('[data-acu-hybrid-algo-decision-field="protocol"] .acu-select__item'),
+    );
+    const openAiItem = protocolItems.find((item) => item.textContent?.includes('OpenAI-compatible'));
+    expect(openAiItem).toBeDefined();
+    openAiItem!.click();
+    await nextTick();
+
+    const coarseInput = document.querySelector<HTMLInputElement>(
+      '[data-acu-hybrid-algo-decision-field="coarseThreshold"] input',
+    );
+    const fineTopKInput = document.querySelector<HTMLInputElement>(
+      '[data-acu-hybrid-algo-decision-field="fineTopK"] input',
+    );
+    expect(coarseInput).not.toBeNull();
+    expect(fineTopKInput).not.toBeNull();
+    coarseInput!.value = '180';
+    coarseInput!.dispatchEvent(new Event('change'));
+    fineTopKInput!.value = '50';
+    fineTopKInput!.dispatchEvent(new Event('change'));
+    await nextTick();
+
+    expect(profileRepo.globalMeta_ACU.hybridAlgoDecisionScoringGlobal).toMatchObject({
+      enabled: true,
+      protocol: 'openai',
+      endpoint: 'https://api.openai.com/v1/decisions',
+      model: 'gpt-6-luna',
+      coarseThreshold: 180,
+      fineTopK: 50,
     });
     // 独立存储，不污染既有 formFillPreferencesGlobal.hybridAlgo 结构
     expect(profileRepo.globalMeta_ACU.formFillPreferencesGlobal?.hybridAlgo?.decisionScoring).toBeUndefined();

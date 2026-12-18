@@ -266,25 +266,36 @@
               隐私与外部请求提示：启用后，每轮发送前会将当前输入、近期对话上下文、候选历史纪要原文及粗筛紧凑标签发送至下方配置的 Decisions API 端点；若不希望发送给外部模型，请保持关闭以使用纯本地算法。
             </AcuMessage>
             <AcuFormRow
+              label="决策模型 API 协议"
+              hint="默认 Google Gemini Decisions；可切换为 OpenAI-compatible Decisions（POST /v1/decisions，兼容 OpenAI 官方与 Nace Drex 系列）。"
+            >
+              <AcuSelect
+                :options="decisionProtocolOptions"
+                :model-value="formFillMode.decisionScoring.protocol"
+                data-acu-hybrid-algo-decision-field="protocol"
+                @update:model-value="formFillMode.setHybridAlgoDecisionProtocol($event)"
+              />
+            </AcuFormRow>
+            <AcuFormRow
               label="Decisions API 端点"
-              hint="默认指向官方 Google Gemini Decisions API（https://generativelanguage.googleapis.com/v1beta/decisions），也可填写兼容的反代地址。"
+              :hint="decisionEndpointHint"
             >
               <AcuInput
                 type="text"
-                placeholder="https://generativelanguage.googleapis.com/v1beta/decisions"
+                :placeholder="decisionEndpointPlaceholder"
                 :model-value="formFillMode.decisionScoring.endpoint"
                 data-acu-hybrid-algo-decision-field="endpoint"
                 @change="formFillMode.setHybridAlgoDecisionEndpoint($event)"
               />
             </AcuFormRow>
             <AcuFormRow
-              label="Gemini API Key"
-              hint="通过 x-goog-api-key 请求头直连提交，不会混入酒馆宿主请求头，也不会出现在脱敏配置诊断报告中。"
+              :label="decisionApiKeyLabel"
+              :hint="decisionApiKeyHint"
             >
               <AcuInput
                 type="password"
                 autocomplete="off"
-                placeholder="AIza..."
+                :placeholder="decisionApiKeyPlaceholder"
                 :model-value="formFillMode.decisionScoring.apiKey"
                 data-acu-hybrid-algo-decision-field="apiKey"
                 @change="formFillMode.setHybridAlgoDecisionApiKey($event)"
@@ -292,14 +303,42 @@
             </AcuFormRow>
             <AcuFormRow
               label="决策模型名称"
-              hint="默认 gemini-decision-2（Google AI Studio 免费档可用，0 输出 token）。"
+              :hint="decisionModelHint"
             >
               <AcuInput
                 type="text"
-                placeholder="gemini-decision-2"
+                :placeholder="decisionModelPlaceholder"
                 :model-value="formFillMode.decisionScoring.model"
                 data-acu-hybrid-algo-decision-field="model"
                 @change="formFillMode.setHybridAlgoDecisionModel($event)"
+              />
+            </AcuFormRow>
+            <AcuFormRow
+              label="粗排启动阈值"
+              hint="有效纪要条数不超过此值时跳过概要粗排，直接对全部有效纪要执行正文精排（默认 120 条，范围 10~500）。"
+            >
+              <AcuInput
+                type="number"
+                :min="10"
+                :max="500"
+                :step="1"
+                :model-value="formFillMode.decisionScoring.coarseThreshold"
+                data-acu-hybrid-algo-decision-field="coarseThreshold"
+                @change="formFillMode.setHybridAlgoDecisionCoarseThreshold($event)"
+              />
+            </AcuFormRow>
+            <AcuFormRow
+              label="精排候选数量"
+              hint="超过粗排启动阈值后，从粗排结果中选取送入完整正文独立精排的候选条数（默认 40 条，范围 5~200）。"
+            >
+              <AcuInput
+                type="number"
+                :min="5"
+                :max="200"
+                :step="1"
+                :model-value="formFillMode.decisionScoring.fineTopK"
+                data-acu-hybrid-algo-decision-field="fineTopK"
+                @change="formFillMode.setHybridAlgoDecisionFineTopK($event)"
               />
             </AcuFormRow>
             <AcuFormRow
@@ -365,6 +404,7 @@ import AcuMobilePanelNav from "../components/_lib/AcuMobilePanelNav.vue";
 import AcuPanel from "../components/_lib/AcuPanel.vue";
 import AcuPanelGrid from "../components/_lib/AcuPanelGrid.vue";
 import AcuPresetDropdown from "../components/_lib/AcuPresetDropdown.vue";
+import AcuSelect from "../components/_lib/AcuSelect.vue";
 import AcuToggle from "../components/_lib/AcuToggle.vue";
 import FormFillVectorPanels from "../components/FormFillVectorPanels.vue";
 import { useChatChangedTick, useChatMutationTick } from "../composables/useChatChangedListener";
@@ -372,6 +412,7 @@ import { useFormFillSettings } from "../composables/useFormFillSettings";
 import { FILL_MODE_INTROS, fillModeCopy } from "../copy/fill-mode-copy";
 import { vectorIndexCopy } from "../copy/vector-index-copy";
 import {
+  DECISION_PROTOCOL_OPTIONS,
   FORM_FILL_MODE_OPTIONS,
   useFormFillModeStore,
   type FillMode,
@@ -383,6 +424,37 @@ const dialogStore = useDialogStore();
 const formFillSettings = useFormFillSettings();
 
 const modeItems = FORM_FILL_MODE_OPTIONS.map((option) => ({ value: option.value, label: option.label }));
+const decisionProtocolOptions = DECISION_PROTOCOL_OPTIONS.map((option) => ({ value: option.value, label: option.label }));
+const isOpenAIDecisionProtocol = computed(() => formFillMode.decisionScoring.protocol === "openai");
+const decisionEndpointPlaceholder = computed(() =>
+  isOpenAIDecisionProtocol.value
+    ? "https://api.openai.com/v1/decisions"
+    : "https://generativelanguage.googleapis.com/v1beta/decisions",
+);
+const decisionEndpointHint = computed(() =>
+  isOpenAIDecisionProtocol.value
+    ? "支持 OpenAI 官方（https://api.openai.com/v1/decisions）、Nace Drex（https://console.nace.ai/v1/decisions）或兼容反代地址。"
+    : "默认指向官方 Google Gemini Decisions API（https://generativelanguage.googleapis.com/v1beta/decisions），也可填写兼容的反代地址。",
+);
+const decisionApiKeyLabel = computed(() =>
+  isOpenAIDecisionProtocol.value ? "Decisions API Key (Bearer)" : "Gemini API Key",
+);
+const decisionApiKeyPlaceholder = computed(() =>
+  isOpenAIDecisionProtocol.value ? "sk-... / nace_sk_..." : "AIza...",
+);
+const decisionApiKeyHint = computed(() =>
+  isOpenAIDecisionProtocol.value
+    ? "通过 Authorization: Bearer 请求头直连提交，不会混入酒馆宿主请求头，也不会出现在脱敏配置诊断报告中。"
+    : "通过 x-goog-api-key 请求头直连提交，不会混入酒馆宿主请求头，也不会出现在脱敏配置诊断报告中。",
+);
+const decisionModelPlaceholder = computed(() =>
+  isOpenAIDecisionProtocol.value ? "gpt-6-luna / drex-latest" : "gemini-decision-2",
+);
+const decisionModelHint = computed(() =>
+  isOpenAIDecisionProtocol.value
+    ? "填写服务商提供的决策模型名，例如 OpenAI 的 gpt-6-luna 或 Nace 的 drex-latest / drex-max-v2。"
+    : "默认 gemini-decision-2（Google AI Studio 免费档可用，0 输出 token）。",
+);
 const currentIntro = computed(() => FILL_MODE_INTROS[formFillMode.selectedMode]);
 const currentModeHint = computed(() => {
   const status = formFillMode.recordStatus;

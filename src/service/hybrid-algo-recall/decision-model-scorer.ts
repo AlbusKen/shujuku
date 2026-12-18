@@ -20,16 +20,26 @@ import {
   type GeminiDecisionsScoreBatchResult_ACU,
   type GeminiDecisionsScoreQuestion_ACU,
 } from '../../data/gateways/gemini-decisions-gateway';
+import { requestOpenAIDecisionsScoreBatch_ACU } from '../../data/gateways/openai-decisions-gateway';
 import { throwIfAborted_ACU } from '../../shared/abort-signal';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { extractTableCorpus_ACU } from './chronicle-extractor';
-import type { HybridAlgoDecisionScoringConfig_ACU } from './decision-model-config';
+import {
+  HYBRID_ALGO_DECISION_DEFAULT_COARSE_THRESHOLD_ACU,
+  HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU,
+  HYBRID_ALGO_DECISION_MAX_COARSE_THRESHOLD_ACU,
+  HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU,
+  HYBRID_ALGO_DECISION_MIN_COARSE_THRESHOLD_ACU,
+  HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU,
+  type HybridAlgoDecisionScoringConfig_ACU,
+} from './decision-model-config';
 import { parseRecallTagText_ACU } from './recall-tag-parser';
 import type { ExtractedChronicleRow_ACU, HybridAlgoQueryTurn_ACU } from './types';
 
-export const DECISION_MODEL_FINE_THRESHOLD_ACU = 40;
+export const DECISION_MODEL_FINE_THRESHOLD_ACU = HYBRID_ALGO_DECISION_DEFAULT_COARSE_THRESHOLD_ACU;
 export const DECISION_MODEL_COARSE_BATCH_SIZE_ACU = 120;
-export const DECISION_MODEL_FINE_TOP_K_ACU = 40;
+export const DECISION_MODEL_FINE_TOP_K_ACU = HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU;
+export const DECISION_MODEL_FINE_BATCH_SIZE_ACU = 40;
 export const DECISION_MODEL_TAG_BUDGETS_ACU = {
   entities: 32,
   concepts: 16,
@@ -267,18 +277,38 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
     };
   }
 
-  const requestBatch = input.requestBatch ?? requestGeminiDecisionsScoreBatch_ACU;
+  const defaultRequestBatch =
+    input.config.protocol === 'openai'
+      ? requestOpenAIDecisionsScoreBatch_ACU
+      : requestGeminiDecisionsScoreBatch_ACU;
+  const requestBatch = input.requestBatch ?? defaultRequestBatch;
   const totalTimeoutMs = Math.max(1000, Math.floor(Number(input.config.timeoutMs) || 15_000));
   const deadlineAt = startedAt + totalTimeoutMs;
   const sharedContext = buildSharedContextInput_ACU(input.recentTurns, input.currentInput);
+
+  const rawCoarseThreshold = Number(input.config.coarseThreshold);
+  const coarseThreshold = Number.isInteger(rawCoarseThreshold)
+    ? Math.min(
+        HYBRID_ALGO_DECISION_MAX_COARSE_THRESHOLD_ACU,
+        Math.max(HYBRID_ALGO_DECISION_MIN_COARSE_THRESHOLD_ACU, rawCoarseThreshold),
+      )
+    : HYBRID_ALGO_DECISION_DEFAULT_COARSE_THRESHOLD_ACU;
+
+  const rawFineTopK = Number(input.config.fineTopK);
+  const fineTopK = Number.isInteger(rawFineTopK)
+    ? Math.min(
+        HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU,
+        Math.max(HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU, rawFineTopK),
+      )
+    : HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU;
 
   let coarseExecuted = false;
   let coarseBatchCount = 0;
   const coarseScoresByRowOrder = new Map<number, number>();
   let finePool: ExtractedChronicleRow_ACU[] = validRows;
 
-  // 阶段一：当有效纪要 > 40 条时执行分批粗筛（每批最多 120 条，概要 + 紧凑标签），取 Top-40
-  if (validRows.length > DECISION_MODEL_FINE_THRESHOLD_ACU) {
+  // 阶段一：当有效纪要 > coarseThreshold（默认 120）时执行分批粗筛（每批最多 120 条，概要 + 紧凑标签），取 Top-fineTopK（默认 40）
+  if (validRows.length > coarseThreshold) {
     coarseExecuted = true;
     for (let offset = 0; offset < validRows.length; offset += DECISION_MODEL_COARSE_BATCH_SIZE_ACU) {
       throwIfAborted_ACU(input.signal);
@@ -322,36 +352,51 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
         if (scoreB !== scoreA) return scoreB - scoreA;
         return a.rowOrder - b.rowOrder;
       })
-      .slice(0, DECISION_MODEL_FINE_TOP_K_ACU);
+      .slice(0, fineTopK);
   }
 
-  // 阶段二：针对短聊天全量或粗筛 Top-40 执行独立原文细评（不携带标签、粗筛分或排名）
-  throwIfAborted_ACU(input.signal);
-  const fineQuestions: GeminiDecisionsScoreQuestion_ACU[] = finePool.map((row) => ({
-    id: `f_${row.rowOrder}`,
-    instructions: buildFineQuestionInstructions_ACU(row),
-    criteria: DECISION_MODEL_SCORE_CRITERIA_ACU,
-  }));
+  // 阶段二：针对未超过粗排阈值的全量或粗筛 Top-K 执行独立原文细评（不携带标签、粗筛分或排名）
+  // 当候选数大于单批精排上限（40）时自动分批，避免单请求负载过大。
+  let fineBatchCount = 0;
+  const fineScoresByRowOrder = new Map<number, number>();
+  for (let offset = 0; offset < finePool.length; offset += DECISION_MODEL_FINE_BATCH_SIZE_ACU) {
+    throwIfAborted_ACU(input.signal);
+    const batchRows = finePool.slice(offset, offset + DECISION_MODEL_FINE_BATCH_SIZE_ACU);
+    fineBatchCount += 1;
+    const batchLabel = `fine#${fineBatchCount}`;
+    const fineQuestions: GeminiDecisionsScoreQuestion_ACU[] = batchRows.map((row) => ({
+      id: `f_${row.rowOrder}`,
+      instructions: buildFineQuestionInstructions_ACU(row),
+      criteria: DECISION_MODEL_SCORE_CRITERIA_ACU,
+    }));
 
-  const fineRemainingTimeoutMs = computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, 'fine#1');
-  const fineResponse = await requestBatch({
-    endpoint: input.config.endpoint,
-    apiKey: input.config.apiKey,
-    model: input.config.model,
-    input: sharedContext,
-    questions: fineQuestions,
-    batchLabel: 'fine#1',
-    timeoutMs: fineRemainingTimeoutMs,
-    signal: input.signal,
-  });
+    const fineRemainingTimeoutMs = computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, batchLabel);
+    const fineResponse = await requestBatch({
+      endpoint: input.config.endpoint,
+      apiKey: input.config.apiKey,
+      model: input.config.model,
+      input: sharedContext,
+      questions: fineQuestions,
+      batchLabel,
+      timeoutMs: fineRemainingTimeoutMs,
+      signal: input.signal,
+    });
+
+    for (const row of batchRows) {
+      const answer = fineResponse.answersById[`f_${row.rowOrder}`];
+      if (!answer || !Number.isFinite(answer.score)) {
+        throw new Error(`细评阶段缺失有效分值（rowOrder=${row.rowOrder}，${batchLabel}）。`);
+      }
+      fineScoresByRowOrder.set(row.rowOrder, answer.score);
+    }
+  }
 
   const minScore = Number.isFinite(input.config.minScore) ? input.config.minScore : 2.0;
   const candidates: DecisionModelCandidateScore_ACU[] = finePool.map((row) => {
-    const answer = fineResponse.answersById[`f_${row.rowOrder}`];
-    if (!answer || !Number.isFinite(answer.score)) {
-      throw new Error(`细评阶段缺失有效分值（rowOrder=${row.rowOrder}，fine#1）。`);
+    const fineScore = fineScoresByRowOrder.get(row.rowOrder);
+    if (fineScore === undefined || !Number.isFinite(fineScore)) {
+      throw new Error(`细评阶段缺失有效分值（rowOrder=${row.rowOrder}，fine）。`);
     }
-    const fineScore = answer.score;
     const selected = fineScore > 0 && fineScore >= minScore;
     const coarseScore = coarseScoresByRowOrder.get(row.rowOrder);
     return {
@@ -392,7 +437,7 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
     totalRowCount: validRows.length,
     coarseExecuted,
     coarseBatchCount,
-    fineBatchCount: 1,
+    fineBatchCount,
     selectedIndexCodes,
     selectedRowIds,
     selectedRows,

@@ -10,6 +10,15 @@ import {
   type GeminiDecisionsScoreQuestion_ACU,
 } from '../../../src/data/gateways/gemini-decisions-gateway';
 import {
+  OPENAI_DECISIONS_DEFAULT_ENDPOINT_ACU,
+  OPENAI_DECISIONS_DEFAULT_MODEL_ACU,
+  buildOpenAIDecisionsHeaders_ACU,
+  convertCriteriaToOpenAIDecisionLevels_ACU,
+  normalizeOpenAIDecisionsEndpoint_ACU,
+  parseAndValidateOpenAIDecisionsAnswers_ACU,
+  requestOpenAIDecisionsScoreBatch_ACU,
+} from '../../../src/data/gateways/openai-decisions-gateway';
+import {
   HYBRID_ALGO_DECISION_SCORING_KEY_ACU,
   buildDefaultHybridAlgoDecisionScoringConfig_ACU,
   readHybridAlgoDecisionScoringConfig_ACU,
@@ -513,5 +522,306 @@ describe('runHybridAlgoNormalModeRecall_ACU 决策模型三轮回归（命中→
     ).rejects.toThrow('aborted');
     expect(runtimeMocks.blueLightCalls).toHaveLength(0);
     expect(runtimeMocks.notifyCalls).toHaveLength(0);
+  });
+});
+
+describe('openai-decisions-gateway（OpenAI-compatible / Nace Drex Decisions API）', () => {
+  it('规范化 OpenAI / Nace / 自定义反代端点并校验协议', () => {
+    expect(normalizeOpenAIDecisionsEndpoint_ACU('')).toBe(OPENAI_DECISIONS_DEFAULT_ENDPOINT_ACU);
+    expect(normalizeOpenAIDecisionsEndpoint_ACU('https://console.nace.ai/v1')).toBe(
+      'https://console.nace.ai/v1/decisions',
+    );
+    expect(normalizeOpenAIDecisionsEndpoint_ACU('https://console.nace.ai/v1/decisions')).toBe(
+      'https://console.nace.ai/v1/decisions',
+    );
+    expect(normalizeOpenAIDecisionsEndpoint_ACU('https://proxy.example.com')).toBe(
+      'https://proxy.example.com/v1/decisions',
+    );
+    expect(normalizeOpenAIDecisionsEndpoint_ACU('https://proxy.example.com/custom')).toBe(
+      'https://proxy.example.com/custom/v1/decisions',
+    );
+    expect(() => normalizeOpenAIDecisionsEndpoint_ACU('ftp://console.nace.ai/v1/decisions')).toThrow();
+    expect(() => normalizeOpenAIDecisionsEndpoint_ACU('not-a-valid-url')).toThrow();
+  });
+
+  it('使用 Authorization Bearer 请求头且不混入宿主头', () => {
+    expect(buildOpenAIDecisionsHeaders_ACU('nace_sk_test')).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer nace_sk_test',
+    });
+  });
+
+  it('将有序四档 criteria 正确映射为 OpenAI levels（label + description）', () => {
+    const levels = convertCriteriaToOpenAIDecisionLevels_ACU(DECISION_MODEL_SCORE_CRITERIA_ACU);
+    expect(levels).toHaveLength(4);
+    expect(levels[0].label).toBe('0 - 无关或纯寒暄');
+    expect(levels[0].description).toContain('当前对话完全不需要该历史纪要');
+    expect(levels[3].label).toBe('3 - 核心必召回');
+    expect(levels[3].description).toContain('核心事件');
+  });
+
+  it('严格校验 answers 数组：保留连续期望分，拒绝缺失、重复、未知 name、拒答、非 score 与越界分数', () => {
+    const questions: GeminiDecisionsScoreQuestion_ACU[] = [
+      { id: 'f_0', instructions: 'q0', criteria: DECISION_MODEL_SCORE_CRITERIA_ACU },
+      { id: 'f_1', instructions: 'q1', criteria: DECISION_MODEL_SCORE_CRITERIA_ACU },
+    ];
+
+    const parsed = parseAndValidateOpenAIDecisionsAnswers_ACU(
+      {
+        model: 'drex-latest',
+        answers: [
+          { type: 'score', name: 'f_1', score: 2.37, confidence: 0.91 },
+          { type: 'score', name: 'f_0', score: 0.42, confidence: 0.88 },
+        ],
+        usage: { input_tokens: 120, output_tokens: 0, total_tokens: 120 },
+      },
+      questions,
+      'fine#1',
+    );
+    expect(parsed.answersById.f_0).toEqual({ id: 'f_0', score: 0.42, confidence: 0.88 });
+    expect(parsed.answersById.f_1).toEqual({ id: 'f_1', score: 2.37, confidence: 0.91 });
+    expect(parsed.usage).toEqual({ totalInputTokens: 120, totalOutputTokens: 0, totalTokens: 120 });
+
+    // 非数组 answers 报错
+    expect(() =>
+      parseAndValidateOpenAIDecisionsAnswers_ACU({ answers: { f_0: { score: 1 } } }, questions),
+    ).toThrow(/answers 数组/);
+    // 缺失 ID 报错
+    expect(() =>
+      parseAndValidateOpenAIDecisionsAnswers_ACU(
+        { answers: [{ type: 'score', name: 'f_0', score: 1.5 }] },
+        questions,
+      ),
+    ).toThrow(/缺少题目 ID/);
+    // 重复 name 报错
+    expect(() =>
+      parseAndValidateOpenAIDecisionsAnswers_ACU(
+        {
+          answers: [
+            { type: 'score', name: 'f_0', score: 1.5 },
+            { type: 'score', name: 'f_0', score: 2.1 },
+          ],
+        },
+        questions,
+      ),
+    ).toThrow(/重复题目 ID/);
+    // 未知 name 报错
+    expect(() =>
+      parseAndValidateOpenAIDecisionsAnswers_ACU(
+        {
+          answers: [
+            { type: 'score', name: 'f_0', score: 1.5 },
+            { type: 'score', name: 'f_99', score: 2.1 },
+          ],
+        },
+        questions,
+      ),
+    ).toThrow(/未请求的题目 ID/);
+    // 拒答/越界报错
+    expect(() =>
+      parseAndValidateOpenAIDecisionsAnswers_ACU(
+        {
+          answers: [
+            { type: 'score', name: 'f_0', refusal: 'blocked' },
+            { type: 'score', name: 'f_1', score: 2.0 },
+          ],
+        },
+        questions,
+      ),
+    ).toThrow(/拒答或错误/);
+    expect(() =>
+      parseAndValidateOpenAIDecisionsAnswers_ACU(
+        {
+          answers: [
+            { type: 'score', name: 'f_0', score: 3.2 },
+            { type: 'score', name: 'f_1', score: 2.0 },
+          ],
+        },
+        questions,
+      ),
+    ).toThrow(/分值越界/);
+  });
+
+  it('requestOpenAIDecisionsScoreBatch_ACU 构造 POST /v1/decisions 请求并按 protocol=openai 接入两阶段评分', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      const answers = (body.questions as Array<{ name: string }>).map((q) => ({
+        type: 'score',
+        name: q.name,
+        score: q.name === 'f_1' ? 2.65 : 0.4,
+        confidence: 0.9,
+      }));
+      return new Response(
+        JSON.stringify({ model: body.model, answers, usage: { input_tokens: 50, output_tokens: 0, total_tokens: 50 } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    try {
+      const directRes = await requestOpenAIDecisionsScoreBatch_ACU({
+        endpoint: 'https://console.nace.ai/v1',
+        apiKey: 'nace_sk_demo',
+        model: 'drex-latest',
+        input: '测试上下文',
+        questions: [
+          { id: 'f_0', instructions: '题目0', criteria: DECISION_MODEL_SCORE_CRITERIA_ACU },
+          { id: 'f_1', instructions: '题目1', criteria: DECISION_MODEL_SCORE_CRITERIA_ACU },
+        ],
+        batchLabel: 'fine#1',
+      });
+      expect(directRes.answersById.f_1.score).toBe(2.65);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [calledUrl, calledInit] = fetchSpy.mock.calls[0];
+      expect(calledUrl).toBe('https://console.nace.ai/v1/decisions');
+      expect((calledInit?.headers as Record<string, string>).Authorization).toBe('Bearer nace_sk_demo');
+      const sentBody = JSON.parse(String(calledInit?.body || '{}'));
+      expect(sentBody.model).toBe('drex-latest');
+      expect(Array.isArray(sentBody.questions)).toBe(true);
+      expect(sentBody.questions[0]).toMatchObject({
+        type: 'score',
+        name: 'f_0',
+      });
+      expect(Array.isArray(sentBody.questions[0].levels)).toBe(true);
+      expect(sentBody.questions[0].levels).toHaveLength(4);
+
+      // 通过 runHybridAlgoDecisionModelRecall_ACU 自动按 protocol='openai' 路由到 OpenAI 网关
+      fetchSpy.mockClear();
+      const scorerRes = await runHybridAlgoDecisionModelRecall_ACU({
+        tableData: buildChronicleTable(3, { withTags: true }),
+        currentInput: '药箱线索',
+        recentTurns: [],
+        config: {
+          ...buildDefaultHybridAlgoDecisionScoringConfig_ACU('openai'),
+          enabled: true,
+          endpoint: 'https://console.nace.ai/v1',
+          apiKey: 'nace_sk_demo',
+          model: 'drex-latest',
+          minScore: 2.0,
+        },
+      });
+      expect(scorerRes.status).toBe('success');
+      if (scorerRes.status === 'success') {
+        expect(scorerRes.selectedIndexCodes).toEqual(['AM0002']);
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0][0]).toBe('https://console.nace.ai/v1/decisions');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe('decision-model-config 协议切换与解耦粗排/精排参数', () => {
+  beforeEach(async () => {
+    const repo = await import('../../../src/data/repositories/profile-repo');
+    delete repo.globalMeta_ACU[HYBRID_ALGO_DECISION_SCORING_KEY_ACU];
+    runtimeMocks.saveGlobalMetaOk = true;
+  });
+
+  it('默认保持 gemini 协议、粗排阈值 120、精排候选 40，切协议时自动切换默认端点与模型并保留自定义值', () => {
+    const defaults = readHybridAlgoDecisionScoringConfig_ACU().config;
+    expect(defaults).toMatchObject({
+      enabled: false,
+      protocol: 'gemini',
+      endpoint: GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU,
+      model: GEMINI_DECISIONS_DEFAULT_MODEL_ACU,
+      coarseThreshold: 120,
+      fineTopK: 40,
+    });
+
+    // 从默认 gemini 切到 openai：端点与模型自动切换到 OpenAI 默认值
+    const switched = saveHybridAlgoDecisionScoringConfig_ACU({ protocol: 'openai' });
+    expect(switched.ok).toBe(true);
+    if (switched.ok) {
+      expect(switched.config.protocol).toBe('openai');
+      expect(switched.config.endpoint).toBe(OPENAI_DECISIONS_DEFAULT_ENDPOINT_ACU);
+      expect(switched.config.model).toBe(OPENAI_DECISIONS_DEFAULT_MODEL_ACU);
+    }
+
+    // 自定义 Nace 端点与 Drex 模型及自定义粗排/精排参数
+    const custom = saveHybridAlgoDecisionScoringConfig_ACU({
+      endpoint: 'https://console.nace.ai/v1',
+      model: 'drex-latest',
+      coarseThreshold: 200,
+      fineTopK: 60,
+    });
+    expect(custom.ok).toBe(true);
+    if (custom.ok) {
+      expect(custom.config.endpoint).toBe('https://console.nace.ai/v1/decisions');
+      expect(custom.config.model).toBe('drex-latest');
+      expect(custom.config.coarseThreshold).toBe(200);
+      expect(custom.config.fineTopK).toBe(60);
+    }
+  });
+
+  it('解耦粗排启动阈值与精排候选数量：<= 120 条直接分批全文精排，> 自定义阈值时按自定义 fineTopK 筛选', async () => {
+    const directCalls: GeminiDecisionsScoreBatchRequest_ACU[] = [];
+    const res100 = await runHybridAlgoDecisionModelRecall_ACU({
+      tableData: buildChronicleTable(100, { withTags: true }),
+      currentInput: '药箱在哪里',
+      recentTurns: [],
+      config: {
+        ...buildDefaultHybridAlgoDecisionScoringConfig_ACU(),
+        enabled: true,
+        apiKey: 'AIza-test',
+        coarseThreshold: 120,
+        fineTopK: 40,
+      },
+      requestBatch: async (req) => {
+        directCalls.push(req);
+        const answersById: Record<string, { id: string; score: number }> = {};
+        for (const q of req.questions) {
+          answersById[q.id] = { id: q.id, score: q.id === 'f_85' ? 2.9 : 0.3 };
+        }
+        return { answersById };
+      },
+    });
+    expect(res100.status).toBe('success');
+    if (res100.status === 'success') {
+      expect(res100.coarseExecuted).toBe(false);
+      expect(res100.coarseBatchCount).toBe(0);
+      expect(res100.fineBatchCount).toBe(3); // 40 + 40 + 20
+      expect(res100.selectedIndexCodes).toEqual(['AM0086']);
+    }
+    expect(directCalls.map((c) => [c.batchLabel, c.questions.length])).toEqual([
+      ['fine#1', 40],
+      ['fine#2', 40],
+      ['fine#3', 20],
+    ]);
+
+    // 自定义阈值 50 + fineTopK 15：60 条触发粗排并仅送 Top-15 进入精排
+    const customCalls: GeminiDecisionsScoreBatchRequest_ACU[] = [];
+    const res60 = await runHybridAlgoDecisionModelRecall_ACU({
+      tableData: buildChronicleTable(60, { withTags: true }),
+      currentInput: '追查旧诊所',
+      recentTurns: [],
+      config: {
+        ...buildDefaultHybridAlgoDecisionScoringConfig_ACU(),
+        enabled: true,
+        apiKey: 'AIza-test',
+        coarseThreshold: 50,
+        fineTopK: 15,
+      },
+      requestBatch: async (req) => {
+        customCalls.push(req);
+        const answersById: Record<string, { id: string; score: number }> = {};
+        for (const q of req.questions) {
+          const idx = Number(q.id.slice(2));
+          answersById[q.id] = { id: q.id, score: idx >= 45 ? 2.7 : 0.5 };
+        }
+        return { answersById };
+      },
+    });
+    expect(res60.status).toBe('success');
+    if (res60.status === 'success') {
+      expect(res60.coarseExecuted).toBe(true);
+      expect(res60.coarseBatchCount).toBe(1);
+      expect(res60.fineBatchCount).toBe(1);
+      expect(res60.selectedIndexCodes).toHaveLength(15);
+    }
+    expect(customCalls.map((c) => [c.batchLabel, c.questions.length])).toEqual([
+      ['coarse#1', 60],
+      ['fine#1', 15],
+    ]);
   });
 });
