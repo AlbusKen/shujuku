@@ -19,6 +19,14 @@ import {
   requestOpenAIDecisionsScoreBatch_ACU,
 } from '../../../src/data/gateways/openai-decisions-gateway';
 import {
+  DecisionsApiHttpError_ACU,
+  buildDecisionsProxyUrl_ACU,
+  buildDecisionsTransportHeaders_ACU,
+  resolveDecisionsRequestUrl_ACU,
+  sanitizeDecisionErrorText_ACU,
+} from '../../../src/data/gateways/decisions-transport';
+import { requestGeminiDecisionsScoreBatch_ACU } from '../../../src/data/gateways/gemini-decisions-gateway';
+import {
   HYBRID_ALGO_DECISION_SCORING_KEY_ACU,
   buildDefaultHybridAlgoDecisionScoringConfig_ACU,
   readHybridAlgoDecisionScoringConfig_ACU,
@@ -28,6 +36,7 @@ import {
   DECISION_MODEL_SCORE_CRITERIA_ACU,
   DECISION_MODEL_TAG_BUDGETS_ACU,
   buildCompactDecisionTagHint_ACU,
+  clearDecisionModelScoreCache_ACU,
   runHybridAlgoDecisionModelRecall_ACU,
 } from '../../../src/service/hybrid-algo-recall/decision-model-scorer';
 
@@ -36,7 +45,31 @@ const runtimeMocks = vi.hoisted(() => ({
   notifyCalls: [] as Array<{ kind: string; text: string; options?: unknown }>,
   blueLightCalls: [] as Array<{ codes: string[]; all?: boolean }>,
   currentBlueLights: new Set<string>(),
+  hostRequestHeaders: { 'X-CSRF-Token': 'csrf-token-123', 'content-type': 'text/plain', authorization: 'Bearer host-should-not-win' } as Record<string, string>,
+  debugLogs: [] as string[],
+  warnLogs: [] as string[],
 }));
+
+vi.mock('../../../src/data/gateways/ai-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/data/gateways/ai-gateway')>();
+  return {
+    ...actual,
+    getHostRequestHeaders_ACU: vi.fn(() => ({ ...runtimeMocks.hostRequestHeaders })),
+  };
+});
+
+vi.mock('../../../src/shared/utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/shared/utils')>();
+  return {
+    ...actual,
+    logDebug_ACU: vi.fn((...args: unknown[]) => {
+      runtimeMocks.debugLogs.push(args.map((a) => String(a)).join(' '));
+    }),
+    logWarn_ACU: vi.fn((...args: unknown[]) => {
+      runtimeMocks.warnLogs.push(args.map((a) => String(a)).join(' '));
+    }),
+  };
+});
 
 vi.mock('../../../src/data/repositories/profile-repo', () => ({
   globalMeta_ACU: {} as Record<string, any>,
@@ -261,6 +294,10 @@ describe('buildCompactDecisionTagHint_ACU', () => {
 });
 
 describe('runHybridAlgoDecisionModelRecall_ACU 两阶段调度', () => {
+  beforeEach(() => {
+    clearDecisionModelScoreCache_ACU();
+  });
+
   const baseConfig = {
     ...buildDefaultHybridAlgoDecisionScoringConfig_ACU(),
     enabled: true,
@@ -823,5 +860,338 @@ describe('decision-model-config 协议切换与解耦粗排/精排参数', () =>
       ['coarse#1', 60],
       ['fine#1', 15],
     ]);
+  });
+});
+
+describe('Issue #102：宿主 CORS 代理传输层、内存缓存/并发去重与结构化 Debug 日志', () => {
+  beforeEach(() => {
+    clearDecisionModelScoreCache_ACU();
+    runtimeMocks.notifyCalls.length = 0;
+    runtimeMocks.blueLightCalls.length = 0;
+    runtimeMocks.currentBlueLights.clear();
+    runtimeMocks.debugLogs.length = 0;
+    runtimeMocks.warnLogs.length = 0;
+  });
+
+  it('direct 与 host_proxy 传输层隔离：host_proxy 走 /proxy/<encodedUrl>、合并宿主 CSRF 且上游鉴权优先，direct 绝不混入宿主头', () => {
+    const endpoint = 'https://console.nace.ai/v1/decisions';
+    expect(resolveDecisionsRequestUrl_ACU(endpoint, 'direct')).toBe(endpoint);
+    expect(resolveDecisionsRequestUrl_ACU(endpoint, 'host_proxy')).toBe(buildDecisionsProxyUrl_ACU(endpoint));
+    expect(resolveDecisionsRequestUrl_ACU(endpoint, 'host_proxy')).toBe(
+      `/proxy/${encodeURIComponent(endpoint)}`,
+    );
+
+    const directHeaders = buildDecisionsTransportHeaders_ACU(
+      { 'Content-Type': 'application/json', Authorization: 'Bearer nace_sk_real' },
+      'direct',
+    );
+    expect(directHeaders).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer nace_sk_real',
+    });
+    expect(directHeaders['X-CSRF-Token']).toBeUndefined();
+
+    const proxyHeaders = buildDecisionsTransportHeaders_ACU(
+      { 'Content-Type': 'application/json', Authorization: 'Bearer nace_sk_real' },
+      'host_proxy',
+    );
+    expect(proxyHeaders['X-CSRF-Token']).toBe('csrf-token-123');
+    expect(proxyHeaders['Content-Type']).toBe('application/json');
+    expect(proxyHeaders.Authorization).toBe('Bearer nace_sk_real');
+    expect((proxyHeaders as Record<string, string>).authorization).toBeUndefined();
+    expect((proxyHeaders as Record<string, string>)['content-type']).toBeUndefined();
+
+    expect(
+      sanitizeDecisionErrorText_ACU('failed with Bearer nace_sk_secret999 and AIzaSySecretKey123456', 'nace_sk_secret999'),
+    ).not.toContain('nace_sk_secret999');
+    expect(
+      sanitizeDecisionErrorText_ACU('failed with AIzaSySecretKey123456'),
+    ).not.toContain('AIzaSySecretKey123456');
+  });
+
+  it('Gemini 与 OpenAI 两种协议均支持 host_proxy 转发，代理不可用时明确提示且不静默回退直连', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      // 1. OpenAI-compatible 走 host_proxy 成功
+      fetchSpy.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            model: 'drex-latest',
+            answers: [{ type: 'score', name: 'f_0', score: 2.4 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      const openaiRes = await requestOpenAIDecisionsScoreBatch_ACU({
+        endpoint: 'https://console.nace.ai/v1',
+        apiKey: 'nace_sk_proxy_test',
+        model: 'drex-latest',
+        input: 'ctx',
+        questions: [{ id: 'f_0', instructions: 'q0', criteria: DECISION_MODEL_SCORE_CRITERIA_ACU }],
+        batchLabel: 'fine#1',
+        transportMode: 'host_proxy',
+      });
+      expect(openaiRes.answersById.f_0.score).toBe(2.4);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0][0]).toBe(
+        `/proxy/${encodeURIComponent('https://console.nace.ai/v1/decisions')}`,
+      );
+      expect(fetchSpy.mock.calls[0][1]?.credentials).toBe('same-origin');
+      expect((fetchSpy.mock.calls[0][1]?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-token-123');
+      expect((fetchSpy.mock.calls[0][1]?.headers as Record<string, string>).Authorization).toBe(
+        'Bearer nace_sk_proxy_test',
+      );
+
+      // 2. Gemini 走 host_proxy 成功
+      fetchSpy.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            answers: { f_0: { type: 'score', score: 2.1 } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      const geminiRes = await requestGeminiDecisionsScoreBatch_ACU({
+        endpoint: GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU,
+        apiKey: 'AIza-proxy-test',
+        model: GEMINI_DECISIONS_DEFAULT_MODEL_ACU,
+        input: 'ctx',
+        questions: [{ id: 'f_0', instructions: 'q0', criteria: DECISION_MODEL_SCORE_CRITERIA_ACU }],
+        batchLabel: 'fine#1',
+        transportMode: 'host_proxy',
+      });
+      expect(geminiRes.answersById.f_0.score).toBe(2.1);
+      expect(fetchSpy.mock.calls[1][0]).toBe(
+        `/proxy/${encodeURIComponent(GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU)}`,
+      );
+      expect((fetchSpy.mock.calls[1][1]?.headers as Record<string, string>)['x-goog-api-key']).toBe('AIza-proxy-test');
+
+      // 3. 宿主代理未启用（HTTP 404）：只发 1 次请求、不静默改走直连，抛出带明确提示和脱敏信息的错误
+      fetchSpy.mockResolvedValueOnce(
+        new Response('Cannot POST /proxy/ - key nace_sk_leak_secret', { status: 404 }),
+      );
+      await expect(
+        requestOpenAIDecisionsScoreBatch_ACU({
+          endpoint: 'https://console.nace.ai/v1',
+          apiKey: 'nace_sk_leak_secret',
+          model: 'drex-latest',
+          input: 'ctx',
+          questions: [{ id: 'f_0', instructions: 'q0', criteria: DECISION_MODEL_SCORE_CRITERIA_ACU }],
+          batchLabel: 'fine#1',
+          transportMode: 'host_proxy',
+        }),
+      ).rejects.toSatisfy((err: unknown) => {
+        expect(err).toBeInstanceOf(DecisionsApiHttpError_ACU);
+        const httpErr = err as DecisionsApiHttpError_ACU;
+        expect(httpErr.status).toBe(404);
+        expect(httpErr.stage).toBe('fine#1');
+        expect(httpErr.proxyUnavailable).toBe(true);
+        expect(httpErr.message).toContain('enableCorsProxy: true');
+        expect(httpErr.message).not.toContain('nace_sk_leak_secret');
+        return true;
+      });
+      // 绝不静默重试直连：总调用次数仍为 3
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('重 Roll 评分内存缓存：同输入命中缓存零请求、仅改 minScore 复用原分重筛、改发言/换槽失效、失败不缓存，并支持在途去重', async () => {
+    const tableData = buildChronicleTable(4, { withTags: true });
+    const baseCfg = {
+      ...buildDefaultHybridAlgoDecisionScoringConfig_ACU('openai'),
+      enabled: true,
+      endpoint: 'https://console.nace.ai/v1',
+      apiKey: 'nace_sk_cache_test',
+      model: 'drex-latest',
+      minScore: 2.0,
+    };
+
+    const requestBatch = vi.fn(async (req: GeminiDecisionsScoreBatchRequest_ACU) => {
+      const answersById: Record<string, { id: string; score: number }> = {};
+      for (const q of req.questions) {
+        const idx = Number(q.id.slice(2));
+        answersById[q.id] = { id: q.id, score: idx === 0 ? 2.6 : idx === 1 ? 1.7 : 0.4 };
+      }
+      return { answersById };
+    });
+
+    // 第 1 次：miss，调用远程
+    const r1 = await runHybridAlgoDecisionModelRecall_ACU({
+      tableData,
+      currentInput: '旧诊所的药箱',
+      recentTurns: [],
+      config: baseCfg,
+      cacheScopeKey: 'chat-A::iso-1',
+      requestBatch,
+    });
+    expect(r1.status).toBe('success');
+    if (r1.status === 'success') {
+      expect(r1.cacheStatus).toBe('miss');
+      expect(r1.selectedIndexCodes).toEqual(['AM0001']);
+    }
+    expect(requestBatch).toHaveBeenCalledTimes(1);
+
+    // 第 2 次：完全同输入（重 Roll）→ 命中缓存，不重复请求
+    const r2 = await runHybridAlgoDecisionModelRecall_ACU({
+      tableData,
+      currentInput: '旧诊所的药箱',
+      recentTurns: [],
+      config: baseCfg,
+      cacheScopeKey: 'chat-A::iso-1',
+      requestBatch,
+    });
+    expect(r2.status).toBe('success');
+    if (r2.status === 'success') {
+      expect(r2.cacheStatus).toBe('hit');
+      expect(r2.selectedIndexCodes).toEqual(['AM0001']);
+    }
+    expect(requestBatch).toHaveBeenCalledTimes(1);
+
+    // 第 3 次：仅调低 minScore 至 1.5 → 仍命中缓存，复用原分重筛出 AM0001 + AM0002
+    const r3 = await runHybridAlgoDecisionModelRecall_ACU({
+      tableData,
+      currentInput: '旧诊所的药箱',
+      recentTurns: [],
+      config: { ...baseCfg, minScore: 1.5 },
+      cacheScopeKey: 'chat-A::iso-1',
+      requestBatch,
+    });
+    expect(r3.status).toBe('success');
+    if (r3.status === 'success') {
+      expect(r3.cacheStatus).toBe('hit');
+      expect(r3.selectedIndexCodes).toEqual(['AM0001', 'AM0002']);
+    }
+    expect(requestBatch).toHaveBeenCalledTimes(1);
+
+    // 第 4 次：切换隔离槽/聊天作用域 → 不串档，重新请求
+    const r4 = await runHybridAlgoDecisionModelRecall_ACU({
+      tableData,
+      currentInput: '旧诊所的药箱',
+      recentTurns: [],
+      config: baseCfg,
+      cacheScopeKey: 'chat-B::iso-2',
+      requestBatch,
+    });
+    expect(r4.status).toBe('success');
+    if (r4.status === 'success') {
+      expect(r4.cacheStatus).toBe('miss');
+    }
+    expect(requestBatch).toHaveBeenCalledTimes(2);
+
+    // 第 5 次：同输入在途并发去重，且单个调用方取消不影响另一调用方
+    let resolveDeferred!: (v: any) => void;
+    const deferredRequest = vi.fn(
+      () =>
+        new Promise<any>((resolve) => {
+          resolveDeferred = resolve;
+        }),
+    );
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = runHybridAlgoDecisionModelRecall_ACU({
+      tableData,
+      currentInput: '并发去重测试输入',
+      recentTurns: [],
+      config: baseCfg,
+      cacheScopeKey: 'chat-A::iso-1',
+      signal: ac1.signal,
+      requestBatch: deferredRequest,
+    });
+    const p2 = runHybridAlgoDecisionModelRecall_ACU({
+      tableData,
+      currentInput: '并发去重测试输入',
+      recentTurns: [],
+      config: baseCfg,
+      cacheScopeKey: 'chat-A::iso-1',
+      signal: ac2.signal,
+      requestBatch: deferredRequest,
+    });
+    expect(deferredRequest).toHaveBeenCalledTimes(1);
+    ac1.abort();
+    await expect(p1).rejects.toMatchObject({ name: 'AbortError' });
+    resolveDeferred({
+      answersById: {
+        f_0: { id: 'f_0', score: 2.8 },
+        f_1: { id: 'f_1', score: 0.2 },
+        f_2: { id: 'f_2', score: 0.1 },
+        f_3: { id: 'f_3', score: 0.0 },
+      },
+    });
+    const res2 = await p2;
+    expect(res2.status).toBe('success');
+    if (res2.status === 'success') {
+      expect(res2.cacheStatus).toBe('in_flight_reused');
+      expect(res2.selectedIndexCodes).toEqual(['AM0001']);
+    }
+  });
+
+  it('runtime 成功与失败路径输出结构化 Debug/Warn 日志（含阶段、缓存状态、原始分数、蓝灯数与脱敏错误）', async () => {
+    const { runHybridAlgoNormalModeRecall_ACU } = await import(
+      '../../../src/service/hybrid-algo-recall/runtime'
+    );
+    const tableData = buildChronicleTable(3, { withTags: true });
+    const plan = { resultCount: 2, recentFixedCount: 1, minRelevance: 0.1, mmrPenalty: 0.78, recencyHalfLifeRows: 25 };
+    const cfg = {
+      ...buildDefaultHybridAlgoDecisionScoringConfig_ACU('openai'),
+      enabled: true,
+      transportMode: 'host_proxy' as const,
+      endpoint: 'https://console.nace.ai/v1',
+      apiKey: 'nace_sk_secret_log_check',
+      model: 'drex-latest',
+      minScore: 2.0,
+    };
+
+    const ok = await runHybridAlgoNormalModeRecall_ACU({
+      userInput: '测试日志输出',
+      chat: [],
+      tableData,
+      plan,
+      decisionConfig: cfg,
+      decisionRequestBatch: async (req) => ({
+        answersById: Object.fromEntries(
+          req.questions.map((q) => [q.id, { id: q.id, score: q.id === 'f_0' ? 2.75 : 0.35 }]),
+        ),
+      }),
+    });
+    expect(ok.success).toBe(true);
+    const decisionDebugLog = runtimeMocks.debugLogs.find((line) =>
+      line.includes('[decision-model]') && line.includes('rawScores='),
+    );
+    expect(decisionDebugLog).toBeDefined();
+    expect(decisionDebugLog).toContain('protocol=openai');
+    expect(decisionDebugLog).toContain('transport=host_proxy');
+    expect(decisionDebugLog).toContain('cache=miss');
+    expect(decisionDebugLog).toContain('stage=直接正文评分(direct_fine)');
+    expect(decisionDebugLog).toContain('AM0001:2.75');
+    expect(decisionDebugLog).toContain('blueLights=1');
+    expect(decisionDebugLog).not.toContain('nace_sk_secret_log_check');
+
+    // 失败日志含阶段、HTTP 状态码且绝不泄漏 API Key
+    const fail = await runHybridAlgoNormalModeRecall_ACU({
+      userInput: '触发失败日志',
+      chat: [],
+      tableData,
+      plan,
+      decisionConfig: cfg,
+      decisionRequestBatch: async () => {
+        throw new DecisionsApiHttpError_ACU('代理失败 nace_sk_secret_log_check', {
+          stage: 'fine#1',
+          status: 403,
+          transportMode: 'host_proxy',
+          proxyUnavailable: true,
+        });
+      },
+    });
+    expect(fail.success).toBe(true);
+    expect(fail.scoringEngine).toBe('local');
+    const decisionWarnLog = runtimeMocks.warnLogs.find((line) =>
+      line.includes('[decision-model]') && line.includes('httpStatus=403'),
+    );
+    expect(decisionWarnLog).toBeDefined();
+    expect(decisionWarnLog).toContain('stage=fine#1');
+    expect(decisionWarnLog).toContain('transport=host_proxy');
+    expect(decisionWarnLog).not.toContain('nace_sk_secret_log_check');
   });
 });

@@ -7,13 +7,10 @@
  * - 使用 `score` 题型（4 档 rubric → 连续期望分 [0, 3]，0 输出 token）
  * - 严格按唯一 question ID 对齐并校验响应（scoreChecked），禁止按顺序猜对齐或放过缺失/越界/拒答项
  */
-import { runTakeoverRequest_ACU } from '../../shared/takeover-control';
 import {
-  abortWithReason_ACU,
-  getAbortReason_ACU,
-  runWithAbortSignal_ACU,
-  throwIfAborted_ACU,
-} from '../../shared/abort-signal';
+  executeDecisionsJsonPost_ACU,
+  type DecisionsTransportMode_ACU,
+} from './decisions-transport';
 
 export const GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU =
   'https://generativelanguage.googleapis.com/v1beta/decisions';
@@ -52,6 +49,7 @@ export interface GeminiDecisionsScoreBatchRequest_ACU {
   batchLabel?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  transportMode?: DecisionsTransportMode_ACU;
 }
 
 export interface GeminiDecisionsScoreBatchResult_ACU {
@@ -241,59 +239,16 @@ export async function requestGeminiDecisionsScoreBatch_ACU(
   };
 
   const timeoutMs = normalizeTimeoutMs_ACU(request.timeoutMs);
-
-  return runTakeoverRequest_ACU(async () => {
-    throwIfAborted_ACU(request.signal);
-    const controller = new AbortController();
-    let timedOut = false;
-    const onExternalAbort = () => abortWithReason_ACU(controller, getAbortReason_ACU(request.signal));
-    request.signal?.addEventListener('abort', onExternalAbort, { once: true });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-
-    try {
-      let response: Response;
-      let rawBody: string;
-      try {
-        response = await fetch(endpoint, {
-          method: 'POST',
-          headers: buildGeminiDecisionsHeaders_ACU(apiKey),
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        });
-        throwIfAborted_ACU(controller.signal);
-        rawBody = await runWithAbortSignal_ACU(controller.signal, () => response.text());
-        throwIfAborted_ACU(controller.signal);
-      } catch (error: any) {
-        throwIfAborted_ACU(request.signal);
-        if (timedOut || controller.signal.aborted || error?.name === 'AbortError') {
-          throw new Error(`决策模型评分超时（${timeoutMs}ms，${batchLabel}），已中断。`);
-        }
-        throw new Error(
-          `决策模型评分网络失败（${batchLabel}）：${error?.message || String(error || '未知错误')}`,
-        );
-      }
-
-      if (!response.ok) {
-        const snippet = String(rawBody || response.statusText || '').slice(0, 300);
-        throw new Error(`决策模型请求失败（${batchLabel}）: ${response.status} ${snippet}`);
-      }
-
-      let parsedPayload: unknown;
-      try {
-        parsedPayload = JSON.parse(rawBody);
-      } catch {
-        throw new Error(
-          `决策模型响应不是合法 JSON（${batchLabel}，前 200 字符：${rawBody.slice(0, 200)}）。`,
-        );
-      }
-
-      return parseAndValidateGeminiDecisionsAnswers_ACU(parsedPayload, request.questions, batchLabel);
-    } finally {
-      request.signal?.removeEventListener('abort', onExternalAbort);
-      clearTimeout(timer);
-    }
+  const { parsedPayload } = await executeDecisionsJsonPost_ACU({
+    normalizedEndpoint: endpoint,
+    transportMode: request.transportMode,
+    upstreamHeaders: buildGeminiDecisionsHeaders_ACU(apiKey),
+    payload,
+    batchLabel,
+    timeoutMs,
+    signal: request.signal,
+    secretToRedact: apiKey,
   });
+
+  return parseAndValidateGeminiDecisionsAnswers_ACU(parsedPayload, request.questions, batchLabel);
 }

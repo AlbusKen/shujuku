@@ -21,7 +21,13 @@ import {
   type GeminiDecisionsScoreQuestion_ACU,
 } from '../../data/gateways/gemini-decisions-gateway';
 import { requestOpenAIDecisionsScoreBatch_ACU } from '../../data/gateways/openai-decisions-gateway';
-import { throwIfAborted_ACU } from '../../shared/abort-signal';
+import {
+  abortWithReason_ACU,
+  getAbortReason_ACU,
+  runWithAbortSignal_ACU,
+  throwIfAborted_ACU,
+} from '../../shared/abort-signal';
+import { sha256Base64UrlSync_ACU } from '../../shared/sha256-sync';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { extractTableCorpus_ACU } from './chronicle-extractor';
 import {
@@ -31,7 +37,10 @@ import {
   HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU,
   HYBRID_ALGO_DECISION_MIN_COARSE_THRESHOLD_ACU,
   HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU,
+  normalizeDecisionEndpointForProtocol_ACU,
+  type HybridAlgoDecisionProtocol_ACU,
   type HybridAlgoDecisionScoringConfig_ACU,
+  type HybridAlgoDecisionTransportMode_ACU,
 } from './decision-model-config';
 import { parseRecallTagText_ACU } from './recall-tag-parser';
 import type { ExtractedChronicleRow_ACU, HybridAlgoQueryTurn_ACU } from './types';
@@ -67,6 +76,9 @@ export interface DecisionModelCandidateScore_ACU {
   selected: boolean;
 }
 
+export type DecisionModelCacheStatus_ACU = 'hit' | 'miss' | 'in_flight_reused';
+export type DecisionModelStageMode_ACU = 'direct_fine' | 'two_stage';
+
 export type RunHybridAlgoDecisionModelRecallResult_ACU =
   | {
       status: 'skipped';
@@ -76,9 +88,16 @@ export type RunHybridAlgoDecisionModelRecallResult_ACU =
   | {
       status: 'success';
       totalRowCount: number;
+      stageMode: DecisionModelStageMode_ACU;
       coarseExecuted: boolean;
+      coarseCandidateCount: number;
       coarseBatchCount: number;
+      fineCandidateCount: number;
       fineBatchCount: number;
+      returnedScoreCount: number;
+      cacheStatus: DecisionModelCacheStatus_ACU;
+      protocol: HybridAlgoDecisionProtocol_ACU;
+      transportMode: HybridAlgoDecisionTransportMode_ACU;
       selectedIndexCodes: string[];
       selectedRowIds: string[];
       selectedRows: ExtractedChronicleRow_ACU[];
@@ -93,10 +112,191 @@ export interface RunHybridAlgoDecisionModelRecallInput_ACU {
   recentTurns: readonly HybridAlgoQueryTurn_ACU[];
   config: HybridAlgoDecisionScoringConfig_ACU;
   signal?: AbortSignal;
+  /** 可选作用域键（如 `chatId::isolationKey`），按聊天与隔离槽隔离内存缓存与在途去重 */
+  cacheScopeKey?: string;
+  /** 是否启用内存评分缓存与同输入在途去重（默认 true；仅缓存成功且完整的原始评分结果） */
+  useCache?: boolean;
   /** 可选注入批次请求实现，供单测使用 */
   requestBatch?: (
     req: GeminiDecisionsScoreBatchRequest_ACU,
   ) => Promise<GeminiDecisionsScoreBatchResult_ACU>;
+}
+
+interface DecisionModelRawScoreOutcome_ACU {
+  totalRowCount: number;
+  stageMode: DecisionModelStageMode_ACU;
+  coarseExecuted: boolean;
+  coarseCandidateCount: number;
+  coarseBatchCount: number;
+  fineCandidateCount: number;
+  fineBatchCount: number;
+  returnedScoreCount: number;
+  rawCandidates: Array<{
+    row: ExtractedChronicleRow_ACU;
+    coarseScore?: number;
+    fineScore: number;
+  }>;
+}
+
+interface InFlightDecisionRequestEntry_ACU {
+  controller: AbortController;
+  waiterCount: number;
+  promise: Promise<DecisionModelRawScoreOutcome_ACU>;
+}
+
+const MAX_DECISION_SCORE_CACHE_ENTRIES_ACU = 16;
+const decisionScoreCache_ACU = new Map<string, DecisionModelRawScoreOutcome_ACU>();
+const inFlightDecisionRequests_ACU = new Map<string, InFlightDecisionRequestEntry_ACU>();
+
+/** 清空进程内决策模型评分缓存（供测试与显式重置使用）。 */
+export function clearDecisionModelScoreCache_ACU(): void {
+  decisionScoreCache_ACU.clear();
+}
+
+function readDecisionScoreCache_ACU(cacheKey: string): DecisionModelRawScoreOutcome_ACU | undefined {
+  const cached = decisionScoreCache_ACU.get(cacheKey);
+  if (!cached) return undefined;
+  // LRU：命中后刷新到队尾
+  decisionScoreCache_ACU.delete(cacheKey);
+  decisionScoreCache_ACU.set(cacheKey, cached);
+  return cached;
+}
+
+function writeDecisionScoreCache_ACU(cacheKey: string, outcome: DecisionModelRawScoreOutcome_ACU): void {
+  if (decisionScoreCache_ACU.has(cacheKey)) {
+    decisionScoreCache_ACU.delete(cacheKey);
+  }
+  decisionScoreCache_ACU.set(cacheKey, outcome);
+  while (decisionScoreCache_ACU.size > MAX_DECISION_SCORE_CACHE_ENTRIES_ACU) {
+    const oldestKey = decisionScoreCache_ACU.keys().next().value;
+    if (oldestKey === undefined) break;
+    decisionScoreCache_ACU.delete(oldestKey);
+  }
+}
+
+/**
+ * 基于实际参与评分的模型配置、上下文与候选纪要内容构建缓存指纹：
+ * - 不包含楼层 ID 或数据库版本号（避免删楼回滚但有效输入未变时误失效）；
+ * - 不包含 `minScore`（调整门槛可直接复用已有原始评分重新筛选）；
+ * - 绝不包含明文 `apiKey`。
+ */
+export function buildDecisionModelScoringFingerprint_ACU(params: {
+  protocol: HybridAlgoDecisionProtocol_ACU;
+  endpoint: string;
+  model: string;
+  coarseThreshold: number;
+  fineTopK: number;
+  sharedContext: string;
+  validRows: readonly ExtractedChronicleRow_ACU[];
+}): string {
+  const willRunCoarse = params.validRows.length > params.coarseThreshold;
+  let normalizedEndpoint = String(params.endpoint || '').trim();
+  try {
+    normalizedEndpoint = normalizeDecisionEndpointForProtocol_ACU(params.protocol, normalizedEndpoint);
+  } catch {
+    // 非法端点交由网关报错，此处保留规范化前文本以保证指纹函数不抛错
+  }
+  const rowDigests = params.validRows.map((row) => [
+    row.rowOrder,
+    row.rowId,
+    row.indexCode,
+    row.timeSpan,
+    row.location,
+    row.summary,
+    row.chronicleText,
+    row.keyDialogue,
+    willRunCoarse ? buildCompactDecisionTagHint_ACU(row.rawRecallTags) : '',
+  ]);
+  return sha256Base64UrlSync_ACU(
+    JSON.stringify({
+      v: 1,
+      protocol: params.protocol,
+      endpoint: normalizedEndpoint,
+      model: String(params.model || '').trim(),
+      coarseThreshold: params.coarseThreshold,
+      fineTopK: params.fineTopK,
+      sharedContext: params.sharedContext,
+      rows: rowDigests,
+    }),
+  );
+}
+
+function finalizeDecisionModelRecallResult_ACU(
+  raw: DecisionModelRawScoreOutcome_ACU,
+  options: {
+    minScore: number;
+    cacheStatus: DecisionModelCacheStatus_ACU;
+    protocol: HybridAlgoDecisionProtocol_ACU;
+    transportMode: HybridAlgoDecisionTransportMode_ACU;
+    startedAt: number;
+  },
+): Extract<RunHybridAlgoDecisionModelRecallResult_ACU, { status: 'success' }> {
+  const candidates: DecisionModelCandidateScore_ACU[] = raw.rawCandidates.map((item) => ({
+    row: item.row,
+    ...(item.coarseScore !== undefined ? { coarseScore: item.coarseScore } : {}),
+    fineScore: item.fineScore,
+    selected: item.fineScore > 0 && item.fineScore >= options.minScore,
+  }));
+
+  // 候选列表按细评分降序、行序升序排列（便于诊断面板与日志展示高分项）
+  candidates.sort((a, b) => {
+    if (b.fineScore !== a.fineScore) return b.fineScore - a.fineScore;
+    return a.row.rowOrder - b.row.rowOrder;
+  });
+
+  const rankedRowIds = candidates.filter((item) => item.selected).map((item) => item.row.rowId);
+
+  // 最终选中行按时间/行序升序输出，并按 indexCode 去重
+  const selectedRows = candidates
+    .filter((item) => item.selected)
+    .map((item) => item.row)
+    .sort((a, b) => a.rowOrder - b.rowOrder);
+
+  const selectedRowIds = selectedRows.map((row) => row.rowId);
+  const seenCodes = new Set<string>();
+  const selectedIndexCodes: string[] = [];
+  for (const row of selectedRows) {
+    const code = String(row.indexCode || '').trim();
+    if (code && !seenCodes.has(code)) {
+      seenCodes.add(code);
+      selectedIndexCodes.push(code);
+    }
+  }
+
+  return {
+    status: 'success',
+    totalRowCount: raw.totalRowCount,
+    stageMode: raw.stageMode,
+    coarseExecuted: raw.coarseExecuted,
+    coarseCandidateCount: raw.coarseCandidateCount,
+    coarseBatchCount: raw.coarseBatchCount,
+    fineCandidateCount: raw.fineCandidateCount,
+    fineBatchCount: raw.fineBatchCount,
+    returnedScoreCount: raw.returnedScoreCount,
+    cacheStatus: options.cacheStatus,
+    protocol: options.protocol,
+    transportMode: options.transportMode,
+    selectedIndexCodes,
+    selectedRowIds,
+    selectedRows,
+    rankedRowIds,
+    candidates,
+    elapsedMs: Math.max(0, nowMs_ACU() - options.startedAt),
+  };
+}
+
+async function awaitSharedInFlightWithCallerSignal_ACU(
+  entry: InFlightDecisionRequestEntry_ACU,
+  callerSignal?: AbortSignal,
+): Promise<DecisionModelRawScoreOutcome_ACU> {
+  try {
+    return await runWithAbortSignal_ACU(callerSignal, () => entry.promise);
+  } finally {
+    entry.waiterCount = Math.max(0, entry.waiterCount - 1);
+    if (callerSignal?.aborted && entry.waiterCount === 0 && !entry.controller.signal.aborted) {
+      abortWithReason_ACU(entry.controller, getAbortReason_ACU(callerSignal));
+    }
+  }
 }
 
 function nowMs_ACU(): number {
@@ -277,14 +477,18 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
     };
   }
 
+  const protocol: HybridAlgoDecisionProtocol_ACU =
+    input.config.protocol === 'openai' ? 'openai' : 'gemini';
+  const transportMode: HybridAlgoDecisionTransportMode_ACU =
+    input.config.transportMode === 'host_proxy' ? 'host_proxy' : 'direct';
   const defaultRequestBatch =
-    input.config.protocol === 'openai'
+    protocol === 'openai'
       ? requestOpenAIDecisionsScoreBatch_ACU
       : requestGeminiDecisionsScoreBatch_ACU;
   const requestBatch = input.requestBatch ?? defaultRequestBatch;
   const totalTimeoutMs = Math.max(1000, Math.floor(Number(input.config.timeoutMs) || 15_000));
-  const deadlineAt = startedAt + totalTimeoutMs;
   const sharedContext = buildSharedContextInput_ACU(input.recentTurns, input.currentInput);
+  const minScore = Number.isFinite(input.config.minScore) ? input.config.minScore : 2.0;
 
   const rawCoarseThreshold = Number(input.config.coarseThreshold);
   const coarseThreshold = Number.isInteger(rawCoarseThreshold)
@@ -302,147 +506,210 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
       )
     : HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU;
 
-  let coarseExecuted = false;
-  let coarseBatchCount = 0;
-  const coarseScoresByRowOrder = new Map<number, number>();
-  let finePool: ExtractedChronicleRow_ACU[] = validRows;
+  const cacheEnabled = input.useCache !== false;
+  const scopeKey = String(input.cacheScopeKey ?? '__default__');
+  const cacheKey = cacheEnabled
+    ? `${scopeKey}\n${buildDecisionModelScoringFingerprint_ACU({
+        protocol,
+        endpoint: input.config.endpoint,
+        model: input.config.model,
+        coarseThreshold,
+        fineTopK,
+        sharedContext,
+        validRows,
+      })}`
+    : '';
 
-  // 阶段一：当有效纪要 > coarseThreshold（默认 120）时执行分批粗筛（每批最多 120 条，概要 + 紧凑标签），取 Top-fineTopK（默认 40）
-  if (validRows.length > coarseThreshold) {
-    coarseExecuted = true;
-    for (let offset = 0; offset < validRows.length; offset += DECISION_MODEL_COARSE_BATCH_SIZE_ACU) {
+  if (cacheEnabled) {
+    const cachedRaw = readDecisionScoreCache_ACU(cacheKey);
+    if (cachedRaw) {
       throwIfAborted_ACU(input.signal);
-      const batchRows = validRows.slice(offset, offset + DECISION_MODEL_COARSE_BATCH_SIZE_ACU);
-      coarseBatchCount += 1;
-      const tagHints = batchRows.map((row) => buildCompactDecisionTagHint_ACU(row.rawRecallTags));
-      const batchHasAnyTag = tagHints.some(Boolean);
+      return finalizeDecisionModelRecallResult_ACU(cachedRaw, {
+        minScore,
+        cacheStatus: 'hit',
+        protocol,
+        transportMode,
+        startedAt,
+      });
+    }
 
-      const questions: GeminiDecisionsScoreQuestion_ACU[] = batchRows.map((row, idx) => ({
-        id: `c_${row.rowOrder}`,
-        instructions: buildCoarseQuestionInstructions_ACU(row, tagHints[idx], batchHasAnyTag),
+    const existingInFlight = inFlightDecisionRequests_ACU.get(cacheKey);
+    if (existingInFlight) {
+      existingInFlight.waiterCount += 1;
+      const sharedRaw = await awaitSharedInFlightWithCallerSignal_ACU(existingInFlight, input.signal);
+      throwIfAborted_ACU(input.signal);
+      return finalizeDecisionModelRecallResult_ACU(sharedRaw, {
+        minScore,
+        cacheStatus: 'in_flight_reused',
+        protocol,
+        transportMode,
+        startedAt,
+      });
+    }
+  }
+
+  const executeRemoteScoring = async (effectiveSignal?: AbortSignal): Promise<DecisionModelRawScoreOutcome_ACU> => {
+    const deadlineAt = nowMs_ACU() + totalTimeoutMs;
+    let coarseExecuted = false;
+    let coarseBatchCount = 0;
+    let returnedScoreCount = 0;
+    const coarseScoresByRowOrder = new Map<number, number>();
+    let finePool: ExtractedChronicleRow_ACU[] = validRows;
+
+    // 阶段一：当有效纪要 > coarseThreshold（默认 120）时执行分批粗筛（每批最多 120 条，概要 + 紧凑标签），取 Top-fineTopK（默认 40）
+    if (validRows.length > coarseThreshold) {
+      coarseExecuted = true;
+      for (let offset = 0; offset < validRows.length; offset += DECISION_MODEL_COARSE_BATCH_SIZE_ACU) {
+        throwIfAborted_ACU(effectiveSignal);
+        const batchRows = validRows.slice(offset, offset + DECISION_MODEL_COARSE_BATCH_SIZE_ACU);
+        coarseBatchCount += 1;
+        const tagHints = batchRows.map((row) => buildCompactDecisionTagHint_ACU(row.rawRecallTags));
+        const batchHasAnyTag = tagHints.some(Boolean);
+
+        const questions: GeminiDecisionsScoreQuestion_ACU[] = batchRows.map((row, idx) => ({
+          id: `c_${row.rowOrder}`,
+          instructions: buildCoarseQuestionInstructions_ACU(row, tagHints[idx], batchHasAnyTag),
+          criteria: DECISION_MODEL_SCORE_CRITERIA_ACU,
+        }));
+
+        const batchLabel = `coarse#${coarseBatchCount}`;
+        const remainingTimeoutMs = computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, batchLabel);
+        const response = await requestBatch({
+          endpoint: input.config.endpoint,
+          apiKey: input.config.apiKey,
+          model: input.config.model,
+          input: sharedContext,
+          questions,
+          batchLabel,
+          timeoutMs: remainingTimeoutMs,
+          signal: effectiveSignal,
+          transportMode,
+        });
+
+        for (const row of batchRows) {
+          const answer = response.answersById[`c_${row.rowOrder}`];
+          if (!answer || !Number.isFinite(answer.score)) {
+            throw new Error(`粗筛阶段缺失有效分值（rowOrder=${row.rowOrder}，${batchLabel}）。`);
+          }
+          coarseScoresByRowOrder.set(row.rowOrder, answer.score);
+          returnedScoreCount += 1;
+        }
+      }
+
+      finePool = [...validRows]
+        .sort((a, b) => {
+          const scoreA = coarseScoresByRowOrder.get(a.rowOrder) ?? -Infinity;
+          const scoreB = coarseScoresByRowOrder.get(b.rowOrder) ?? -Infinity;
+          if (scoreB !== scoreA) return scoreB - scoreA;
+          return a.rowOrder - b.rowOrder;
+        })
+        .slice(0, fineTopK);
+    }
+
+    // 阶段二：针对未超过粗排阈值的全量或粗筛 Top-K 执行独立原文细评（不携带标签、粗筛分或排名）
+    // 当候选数大于单批精排上限（40）时自动分批，避免单请求负载过大。
+    let fineBatchCount = 0;
+    const fineScoresByRowOrder = new Map<number, number>();
+    for (let offset = 0; offset < finePool.length; offset += DECISION_MODEL_FINE_BATCH_SIZE_ACU) {
+      throwIfAborted_ACU(effectiveSignal);
+      const batchRows = finePool.slice(offset, offset + DECISION_MODEL_FINE_BATCH_SIZE_ACU);
+      fineBatchCount += 1;
+      const batchLabel = `fine#${fineBatchCount}`;
+      const fineQuestions: GeminiDecisionsScoreQuestion_ACU[] = batchRows.map((row) => ({
+        id: `f_${row.rowOrder}`,
+        instructions: buildFineQuestionInstructions_ACU(row),
         criteria: DECISION_MODEL_SCORE_CRITERIA_ACU,
       }));
 
-      const batchLabel = `coarse#${coarseBatchCount}`;
-      const remainingTimeoutMs = computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, batchLabel);
-      const response = await requestBatch({
+      const fineRemainingTimeoutMs = computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, batchLabel);
+      const fineResponse = await requestBatch({
         endpoint: input.config.endpoint,
         apiKey: input.config.apiKey,
         model: input.config.model,
         input: sharedContext,
-        questions,
+        questions: fineQuestions,
         batchLabel,
-        timeoutMs: remainingTimeoutMs,
-        signal: input.signal,
+        timeoutMs: fineRemainingTimeoutMs,
+        signal: effectiveSignal,
+        transportMode,
       });
 
       for (const row of batchRows) {
-        const answer = response.answersById[`c_${row.rowOrder}`];
+        const answer = fineResponse.answersById[`f_${row.rowOrder}`];
         if (!answer || !Number.isFinite(answer.score)) {
-          throw new Error(`粗筛阶段缺失有效分值（rowOrder=${row.rowOrder}，${batchLabel}）。`);
+          throw new Error(`细评阶段缺失有效分值（rowOrder=${row.rowOrder}，${batchLabel}）。`);
         }
-        coarseScoresByRowOrder.set(row.rowOrder, answer.score);
+        fineScoresByRowOrder.set(row.rowOrder, answer.score);
+        returnedScoreCount += 1;
       }
     }
 
-    finePool = [...validRows]
-      .sort((a, b) => {
-        const scoreA = coarseScoresByRowOrder.get(a.rowOrder) ?? -Infinity;
-        const scoreB = coarseScoresByRowOrder.get(b.rowOrder) ?? -Infinity;
-        if (scoreB !== scoreA) return scoreB - scoreA;
-        return a.rowOrder - b.rowOrder;
-      })
-      .slice(0, fineTopK);
-  }
-
-  // 阶段二：针对未超过粗排阈值的全量或粗筛 Top-K 执行独立原文细评（不携带标签、粗筛分或排名）
-  // 当候选数大于单批精排上限（40）时自动分批，避免单请求负载过大。
-  let fineBatchCount = 0;
-  const fineScoresByRowOrder = new Map<number, number>();
-  for (let offset = 0; offset < finePool.length; offset += DECISION_MODEL_FINE_BATCH_SIZE_ACU) {
-    throwIfAborted_ACU(input.signal);
-    const batchRows = finePool.slice(offset, offset + DECISION_MODEL_FINE_BATCH_SIZE_ACU);
-    fineBatchCount += 1;
-    const batchLabel = `fine#${fineBatchCount}`;
-    const fineQuestions: GeminiDecisionsScoreQuestion_ACU[] = batchRows.map((row) => ({
-      id: `f_${row.rowOrder}`,
-      instructions: buildFineQuestionInstructions_ACU(row),
-      criteria: DECISION_MODEL_SCORE_CRITERIA_ACU,
-    }));
-
-    const fineRemainingTimeoutMs = computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, batchLabel);
-    const fineResponse = await requestBatch({
-      endpoint: input.config.endpoint,
-      apiKey: input.config.apiKey,
-      model: input.config.model,
-      input: sharedContext,
-      questions: fineQuestions,
-      batchLabel,
-      timeoutMs: fineRemainingTimeoutMs,
-      signal: input.signal,
+    const rawCandidates = finePool.map((row) => {
+      const fineScore = fineScoresByRowOrder.get(row.rowOrder);
+      if (fineScore === undefined || !Number.isFinite(fineScore)) {
+        throw new Error(`细评阶段缺失有效分值（rowOrder=${row.rowOrder}，fine）。`);
+      }
+      const coarseScore = coarseScoresByRowOrder.get(row.rowOrder);
+      return {
+        row,
+        ...(coarseScore !== undefined ? { coarseScore } : {}),
+        fineScore,
+      };
     });
 
-    for (const row of batchRows) {
-      const answer = fineResponse.answersById[`f_${row.rowOrder}`];
-      if (!answer || !Number.isFinite(answer.score)) {
-        throw new Error(`细评阶段缺失有效分值（rowOrder=${row.rowOrder}，${batchLabel}）。`);
-      }
-      fineScoresByRowOrder.set(row.rowOrder, answer.score);
-    }
-  }
-
-  const minScore = Number.isFinite(input.config.minScore) ? input.config.minScore : 2.0;
-  const candidates: DecisionModelCandidateScore_ACU[] = finePool.map((row) => {
-    const fineScore = fineScoresByRowOrder.get(row.rowOrder);
-    if (fineScore === undefined || !Number.isFinite(fineScore)) {
-      throw new Error(`细评阶段缺失有效分值（rowOrder=${row.rowOrder}，fine）。`);
-    }
-    const selected = fineScore > 0 && fineScore >= minScore;
-    const coarseScore = coarseScoresByRowOrder.get(row.rowOrder);
     return {
-      row,
-      ...(coarseScore !== undefined ? { coarseScore } : {}),
-      fineScore,
-      selected,
+      totalRowCount: validRows.length,
+      stageMode: coarseExecuted ? 'two_stage' : 'direct_fine',
+      coarseExecuted,
+      coarseCandidateCount: coarseExecuted ? validRows.length : 0,
+      coarseBatchCount,
+      fineCandidateCount: finePool.length,
+      fineBatchCount,
+      returnedScoreCount,
+      rawCandidates,
     };
-  });
+  };
 
-  // 候选列表按细评分降序、行序升序排列（便于诊断面板展示高分项）
-  candidates.sort((a, b) => {
-    if (b.fineScore !== a.fineScore) return b.fineScore - a.fineScore;
-    return a.row.rowOrder - b.row.rowOrder;
-  });
-
-  const rankedRowIds = candidates.filter((item) => item.selected).map((item) => item.row.rowId);
-
-  // 最终选中行按时间/行序升序输出，并按 indexCode 去重
-  const selectedRows = candidates
-    .filter((item) => item.selected)
-    .map((item) => item.row)
-    .sort((a, b) => a.rowOrder - b.rowOrder);
-
-  const selectedRowIds = selectedRows.map((row) => row.rowId);
-  const seenCodes = new Set<string>();
-  const selectedIndexCodes: string[] = [];
-  for (const row of selectedRows) {
-    const code = String(row.indexCode || '').trim();
-    if (code && !seenCodes.has(code)) {
-      seenCodes.add(code);
-      selectedIndexCodes.push(code);
-    }
+  if (!cacheEnabled) {
+    const raw = await executeRemoteScoring(input.signal);
+    return finalizeDecisionModelRecallResult_ACU(raw, {
+      minScore,
+      cacheStatus: 'miss',
+      protocol,
+      transportMode,
+      startedAt,
+    });
   }
 
-  return {
-    status: 'success',
-    totalRowCount: validRows.length,
-    coarseExecuted,
-    coarseBatchCount,
-    fineBatchCount,
-    selectedIndexCodes,
-    selectedRowIds,
-    selectedRows,
-    rankedRowIds,
-    candidates,
-    elapsedMs: Math.max(0, nowMs_ACU() - startedAt),
+  const sharedController = new AbortController();
+  const entry: InFlightDecisionRequestEntry_ACU = {
+    controller: sharedController,
+    waiterCount: 1,
+    promise: executeRemoteScoring(sharedController.signal).then(
+      (raw) => {
+        if (inFlightDecisionRequests_ACU.get(cacheKey) === entry) {
+          inFlightDecisionRequests_ACU.delete(cacheKey);
+        }
+        writeDecisionScoreCache_ACU(cacheKey, raw);
+        return raw;
+      },
+      (error) => {
+        if (inFlightDecisionRequests_ACU.get(cacheKey) === entry) {
+          inFlightDecisionRequests_ACU.delete(cacheKey);
+        }
+        throw error;
+      },
+    ),
   };
+  inFlightDecisionRequests_ACU.set(cacheKey, entry);
+
+  const raw = await awaitSharedInFlightWithCallerSignal_ACU(entry, input.signal);
+  throwIfAborted_ACU(input.signal);
+  return finalizeDecisionModelRecallResult_ACU(raw, {
+    minScore,
+    cacheStatus: 'miss',
+    protocol,
+    transportMode,
+    startedAt,
+  });
 }

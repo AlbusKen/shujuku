@@ -17,6 +17,10 @@ import type {
   GeminiDecisionsScoreBatchRequest_ACU,
   GeminiDecisionsScoreBatchResult_ACU,
 } from '../../data/gateways/gemini-decisions-gateway';
+import {
+  DecisionsApiHttpError_ACU,
+  sanitizeDecisionErrorText_ACU,
+} from '../../data/gateways/decisions-transport';
 import * as fillModeGate_ACU from '../fill-mode/fill-mode-gate';
 import type { HybridAlgoRecallPlan_ACU } from '../fill-mode/fill-mode-resolver';
 import {
@@ -685,6 +689,8 @@ export async function runHybridAlgoNormalModeRecall_ACU(
           { title: '决策模型评分' },
         );
       } else {
+        const recallScope = readCurrentRecallScope_ACU();
+        const cacheScopeKey = `${recallScope.chatFileIdentifier}::${recallScope.isolationKey}`;
         try {
           const decisionResult = await runHybridAlgoDecisionModelRecall_ACU({
             tableData,
@@ -692,12 +698,12 @@ export async function runHybridAlgoNormalModeRecall_ACU(
             recentTurns,
             config: effectiveDecisionConfig,
             signal: options.signal,
+            cacheScopeKey,
             requestBatch: options.decisionRequestBatch,
           });
           options.assertActive?.();
 
           if (decisionResult.status === 'skipped') {
-            const scope = readCurrentRecallScope_ACU();
             setLastHybridAlgoRecallDiagnostic_ACU({
               timestamp: Date.now(),
               mode: 'normal',
@@ -707,8 +713,8 @@ export async function runHybridAlgoNormalModeRecall_ACU(
               blueLightCount: 0,
               elapsedMs: decisionResult.elapsedMs,
               queryText: currentInput,
-              chatFileIdentifier: scope.chatFileIdentifier,
-              isolationKey: scope.isolationKey,
+              chatFileIdentifier: recallScope.chatFileIdentifier,
+              isolationKey: recallScope.isolationKey,
               selectedIndexCodes: [],
               selectedRowIds: [],
               recentFixedRowIds: [],
@@ -717,6 +723,9 @@ export async function runHybridAlgoNormalModeRecall_ACU(
               topCandidates: [],
               scoringEngine: 'decision_model',
             });
+            logDebug_ACU(
+              `[混合算法召回][normal][decision-model] skipped=no_rows, source=${options.source || 'default'}, protocol=${effectiveDecisionConfig.protocol}, transport=${effectiveDecisionConfig.transportMode}, elapsedMs=${decisionResult.elapsedMs}`,
+            );
             return {
               success: true,
               skipped: true,
@@ -740,8 +749,21 @@ export async function runHybridAlgoNormalModeRecall_ACU(
             buildDiagnosticFromDecisionResult_ACU(decisionResult, blueLightCount, currentInput),
           );
 
+          const maxLoggedScores = 40;
+          const scoreItems = decisionResult.candidates.slice(0, maxLoggedScores).map((item) => {
+            const label = String(item.row.indexCode || item.row.rowId || `#${item.row.rowOrder}`);
+            const fineStr = item.fineScore.toFixed(2);
+            const coarseStr = item.coarseScore !== undefined ? `(c:${item.coarseScore.toFixed(2)})` : '';
+            return `${label}:${fineStr}${coarseStr}`;
+          });
+          const overflowCount = Math.max(0, decisionResult.candidates.length - maxLoggedScores);
+          const scoresSummary =
+            overflowCount > 0 ? `${scoreItems.join(', ')}, ...(+${overflowCount})` : scoreItems.join(', ');
+          const stageLabel =
+            decisionResult.stageMode === 'two_stage' ? '两阶段评分(two_stage)' : '直接正文评分(direct_fine)';
+
           logDebug_ACU(
-            `[混合算法召回][normal][decision-model] source=${options.source || 'default'}, total=${decisionResult.totalRowCount}, coarse=${decisionResult.coarseExecuted}(${decisionResult.coarseBatchCount}), selected=${decisionResult.selectedRows.length}, blueLights=${blueLightCount}, elapsedMs=${decisionResult.elapsedMs}`,
+            `[混合算法召回][normal][decision-model] source=${options.source || 'default'}, protocol=${decisionResult.protocol}, transport=${decisionResult.transportMode}, cache=${decisionResult.cacheStatus}, stage=${stageLabel}, validRows=${decisionResult.totalRowCount}, coarseCandidates=${decisionResult.coarseCandidateCount}(batches=${decisionResult.coarseBatchCount}), fineCandidates=${decisionResult.fineCandidateCount}(batches=${decisionResult.fineBatchCount}), returnedScores=${decisionResult.returnedScoreCount}, minScore=${effectiveDecisionConfig.minScore}, selected=${decisionResult.selectedRows.length}[${decisionResult.selectedIndexCodes.join(',')}], blueLights=${blueLightCount}, elapsedMs=${decisionResult.elapsedMs}, rawScores=[${scoresSummary}]`,
           );
 
           return {
@@ -758,11 +780,17 @@ export async function runHybridAlgoNormalModeRecall_ACU(
           if (isAbortError_ACU(decisionError)) {
             throw decisionError;
           }
-          decisionFallbackReason =
+          const rawReason =
             decisionError instanceof Error ? decisionError.message : String(decisionError);
+          decisionFallbackReason = sanitizeDecisionErrorText_ACU(rawReason, effectiveDecisionConfig.apiKey);
+          const errorStage =
+            decisionError instanceof DecisionsApiHttpError_ACU ? decisionError.stage : 'unknown';
+          const errorStatus =
+            decisionError instanceof DecisionsApiHttpError_ACU && decisionError.status !== undefined
+              ? String(decisionError.status)
+              : 'n/a';
           logWarn_ACU(
-            '[混合算法召回][normal][decision-model] 决策模型评分失败，本轮回退到本地混合算法召回:',
-            decisionError,
+            `[混合算法召回][normal][decision-model] 决策模型评分失败，本轮回退到本地混合算法召回: protocol=${effectiveDecisionConfig.protocol}, transport=${effectiveDecisionConfig.transportMode}, stage=${errorStage}, httpStatus=${errorStatus}, error=${decisionFallbackReason}`,
           );
           notify_ACU(
             'warning',

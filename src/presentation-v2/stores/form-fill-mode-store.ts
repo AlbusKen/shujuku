@@ -66,6 +66,7 @@ import {
   saveHybridAlgoDecisionScoringConfig_ACU,
   type HybridAlgoDecisionProtocol_ACU,
   type HybridAlgoDecisionScoringConfig_ACU,
+  type HybridAlgoDecisionTransportMode_ACU,
 } from '../../service/hybrid-algo-recall/decision-model-config';
 import { FILL_MODE_INTROS } from '../copy/fill-mode-copy';
 
@@ -270,6 +271,10 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
       const normalized: HybridAlgoDecisionProtocol_ACU = protocol === 'openai' ? 'openai' : 'gemini';
       this.persistDecisionScoringPatch({ protocol: normalized });
     },
+    setHybridAlgoDecisionTransportMode(mode: string): void {
+      const normalized: HybridAlgoDecisionTransportMode_ACU = mode === 'host_proxy' ? 'host_proxy' : 'direct';
+      this.persistDecisionScoringPatch({ transportMode: normalized });
+    },
     setHybridAlgoDecisionEndpoint(endpoint: string | number): void {
       this.persistDecisionScoringPatch({ endpoint: String(endpoint ?? '').trim() });
     },
@@ -408,6 +413,11 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
 export const DECISION_PROTOCOL_OPTIONS: Array<{ value: HybridAlgoDecisionProtocol_ACU; label: string }> = [
   { value: 'gemini', label: 'Google Gemini Decisions (/v1beta/decisions)' },
   { value: 'openai', label: 'OpenAI-compatible Decisions (/v1/decisions，兼容 Nace Drex)' },
+];
+
+export const DECISION_TRANSPORT_OPTIONS: Array<{ value: HybridAlgoDecisionTransportMode_ACU; label: string }> = [
+  { value: 'direct', label: '前端直连（默认）' },
+  { value: 'host_proxy', label: '酒馆宿主代理（CORS Proxy /proxy/）' },
 ];
 
 export const FORM_FILL_MODE_OPTIONS: Array<{ value: FillMode; label: string }> = [

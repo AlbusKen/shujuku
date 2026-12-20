@@ -277,6 +277,17 @@
               />
             </AcuFormRow>
             <AcuFormRow
+              label="请求方式"
+              :hint="decisionTransportHint"
+            >
+              <AcuSelect
+                :options="decisionTransportOptions"
+                :model-value="formFillMode.decisionScoring.transportMode"
+                data-acu-hybrid-algo-decision-field="transportMode"
+                @update:model-value="formFillMode.setHybridAlgoDecisionTransportMode($event)"
+              />
+            </AcuFormRow>
+            <AcuFormRow
               label="Decisions API 端点"
               :hint="decisionEndpointHint"
             >
@@ -413,6 +424,7 @@ import { FILL_MODE_INTROS, fillModeCopy } from "../copy/fill-mode-copy";
 import { vectorIndexCopy } from "../copy/vector-index-copy";
 import {
   DECISION_PROTOCOL_OPTIONS,
+  DECISION_TRANSPORT_OPTIONS,
   FORM_FILL_MODE_OPTIONS,
   useFormFillModeStore,
   type FillMode,
@@ -425,7 +437,14 @@ const formFillSettings = useFormFillSettings();
 
 const modeItems = FORM_FILL_MODE_OPTIONS.map((option) => ({ value: option.value, label: option.label }));
 const decisionProtocolOptions = DECISION_PROTOCOL_OPTIONS.map((option) => ({ value: option.value, label: option.label }));
+const decisionTransportOptions = DECISION_TRANSPORT_OPTIONS.map((option) => ({ value: option.value, label: option.label }));
 const isOpenAIDecisionProtocol = computed(() => formFillMode.decisionScoring.protocol === "openai");
+const isHostProxyDecisionTransport = computed(() => formFillMode.decisionScoring.transportMode === "host_proxy");
+const decisionTransportHint = computed(() =>
+  isHostProxyDecisionTransport.value
+    ? "经酒馆宿主 /proxy/ 接口转发请求以绕过浏览器跨域限制（端点仍填正常 http/https 地址，无需手动拼接 /proxy/）。SillyTavern 需在 config.yaml 开启 enableCorsProxy: true，TauriTavern 需放行代理目标；不会静默切回直连。"
+    : "默认由浏览器直接向下方端点发起请求（不混入宿主请求头）；若第三方服务商或反代未开放浏览器 CORS 跨域，可切换为「酒馆宿主代理」。",
+);
 const decisionEndpointPlaceholder = computed(() =>
   isOpenAIDecisionProtocol.value
     ? "https://api.openai.com/v1/decisions"

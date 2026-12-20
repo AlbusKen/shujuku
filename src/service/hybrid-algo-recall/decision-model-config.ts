@@ -21,12 +21,19 @@ import {
   OPENAI_DECISIONS_DEFAULT_MODEL_ACU,
   normalizeOpenAIDecisionsEndpoint_ACU,
 } from '../../data/gateways/openai-decisions-gateway';
+import {
+  DECISIONS_DEFAULT_TRANSPORT_MODE_ACU,
+  type DecisionsTransportMode_ACU,
+} from '../../data/gateways/decisions-transport';
 import { globalMeta_ACU, saveGlobalMeta_ACU } from '../../data/repositories/profile-repo';
 
 export type HybridAlgoDecisionProtocol_ACU = 'gemini' | 'openai';
+export type HybridAlgoDecisionTransportMode_ACU = DecisionsTransportMode_ACU;
 
 export const HYBRID_ALGO_DECISION_SCORING_KEY_ACU = 'hybridAlgoDecisionScoringGlobal';
 export const HYBRID_ALGO_DECISION_DEFAULT_PROTOCOL_ACU: HybridAlgoDecisionProtocol_ACU = 'gemini';
+export const HYBRID_ALGO_DECISION_DEFAULT_TRANSPORT_MODE_ACU: HybridAlgoDecisionTransportMode_ACU =
+  DECISIONS_DEFAULT_TRANSPORT_MODE_ACU;
 export const HYBRID_ALGO_DECISION_MIN_SCORE_LOWER_ACU = 0.1;
 export const HYBRID_ALGO_DECISION_MIN_SCORE_UPPER_ACU = GEMINI_DECISIONS_MAX_SCORE_ACU;
 export const HYBRID_ALGO_DECISION_DEFAULT_MIN_SCORE_ACU = GEMINI_DECISIONS_DEFAULT_MIN_SCORE_THRESHOLD_ACU;
@@ -49,6 +56,8 @@ export interface HybridAlgoDecisionScoringConfig_ACU {
   enabled: boolean;
   /** Decisions API 协议类型（默认 gemini；可选 openai 兼容 OpenAI / Nace Drex） */
   protocol: HybridAlgoDecisionProtocol_ACU;
+  /** 网络请求方式（默认 direct 前端直连；可选 host_proxy 经酒馆宿主 /proxy/ 转发） */
+  transportMode: HybridAlgoDecisionTransportMode_ACU;
   /** Decisions API 端点（支持自定义反代基址） */
   endpoint: string;
   /** Decisions API Key */
@@ -102,6 +111,7 @@ export function buildDefaultHybridAlgoDecisionScoringConfig_ACU(
   return {
     enabled: false,
     protocol,
+    transportMode: HYBRID_ALGO_DECISION_DEFAULT_TRANSPORT_MODE_ACU,
     endpoint: getDefaultDecisionEndpointForProtocol_ACU(protocol),
     apiKey: '',
     model: getDefaultDecisionModelForProtocol_ACU(protocol),
@@ -142,6 +152,17 @@ export function normalizeHybridAlgoDecisionScoringConfig_ACU(raw: unknown): {
   if (source.enabled !== undefined) {
     if (typeof source.enabled === 'boolean') enabled = source.enabled;
     else diagnostics.push(`enabled 非法（${String(source.enabled)}），已回退为 false`);
+  }
+
+  let transportMode: HybridAlgoDecisionTransportMode_ACU = defaults.transportMode;
+  if (source.transportMode !== undefined) {
+    if (source.transportMode === 'direct' || source.transportMode === 'host_proxy') {
+      transportMode = source.transportMode;
+    } else {
+      diagnostics.push(
+        `transportMode 非法（${String(source.transportMode)}），已回退为 ${defaults.transportMode}`,
+      );
+    }
   }
 
   let endpoint = defaults.endpoint;
@@ -240,6 +261,7 @@ export function normalizeHybridAlgoDecisionScoringConfig_ACU(raw: unknown): {
     config: {
       enabled,
       protocol,
+      transportMode,
       endpoint,
       apiKey,
       model,

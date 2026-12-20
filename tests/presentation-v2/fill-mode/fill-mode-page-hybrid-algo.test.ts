@@ -566,10 +566,33 @@ describe('FillModePage · 混合算法召回', () => {
     expect(profileRepo.globalMeta_ACU.hybridAlgoDecisionScoringGlobal).toMatchObject({
       enabled: true,
       protocol: 'openai',
+      transportMode: 'direct',
       endpoint: 'https://api.openai.com/v1/decisions',
       model: 'gpt-6-luna',
       coarseThreshold: 180,
       fineTopK: 50,
+    });
+
+    // 切换请求方式到「酒馆宿主代理」并校验独立持久化
+    const transportTrigger = document.querySelector<HTMLButtonElement>(
+      '[data-acu-hybrid-algo-decision-field="transportMode"] .acu-select__trigger',
+    );
+    expect(transportTrigger).not.toBeNull();
+    transportTrigger!.click();
+    await nextTick();
+    const transportItems = Array.from(
+      document.querySelectorAll<HTMLLIElement>('[data-acu-hybrid-algo-decision-field="transportMode"] .acu-select__item'),
+    );
+    const hostProxyItem = transportItems.find((item) => item.textContent?.includes('酒馆宿主代理'));
+    expect(hostProxyItem).toBeDefined();
+    hostProxyItem!.click();
+    await nextTick();
+
+    expect(profileRepo.globalMeta_ACU.hybridAlgoDecisionScoringGlobal).toMatchObject({
+      enabled: true,
+      protocol: 'openai',
+      transportMode: 'host_proxy',
+      endpoint: 'https://api.openai.com/v1/decisions',
     });
     // 独立存储，不污染既有 formFillPreferencesGlobal.hybridAlgo 结构
     expect(profileRepo.globalMeta_ACU.formFillPreferencesGlobal?.hybridAlgo?.decisionScoring).toBeUndefined();
