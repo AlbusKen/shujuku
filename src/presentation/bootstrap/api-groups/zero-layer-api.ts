@@ -4,8 +4,10 @@ import { exitZeroLayerForPage_ACU, recoverZeroLayerExitForPage_ACU,
   submitZeroLayerInputForPage_ACU, submitZeroLayerConcurrentForPage_ACU,
   commitZeroLayerPreparedTurnForPage_ACU, getZeroLayerConcurrentTasksForPage_ACU,
   stopZeroLayerForPage_ACU, setZeroLayerEnabledForPage_ACU,
-  registerZeroLayerInputTransformForPage_ACU } from '../zero-layer-bootstrap';
+  registerZeroLayerInputTransformForPage_ACU,
+  registerZeroLayerPromptInputTransformForPage_ACU } from '../zero-layer-bootstrap';
 import type { ZeroLayerInputTransform_ACU } from '../zero-layer-input';
+import type { ZeroLayerPromptInputTransform_ACU } from '../../../service/zero-layer/prompt-input-transform';
 import type { ZeroLayerConcurrentSubmitOptions_ACU } from '../../../service/zero-layer/runtime';
 import type { ZeroLayerExitSelection_ACU } from '../../../service/zero-layer/exit-model';
 import { zeroLayerHistoryReader_ACU } from '../../../service/zero-layer/history-read';
@@ -43,6 +45,8 @@ export function createZeroLayerExitApi_ACU() {
     stopZeroLayer: () => stopZeroLayerForPage_ACU(),
     registerZeroLayerInputTransform: (fn: ZeroLayerInputTransform_ACU) =>
       registerZeroLayerInputTransformForPage_ACU(fn),
+    registerZeroLayerPromptInputTransform: (fn: ZeroLayerPromptInputTransform_ACU) =>
+      registerZeroLayerPromptInputTransformForPage_ACU(fn),
   };
 }
 

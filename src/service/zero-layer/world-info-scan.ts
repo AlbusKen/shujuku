@@ -1,6 +1,7 @@
 import { settings_ACU } from '../runtime/state-manager';
 import type { ZeroLayerEnvelope_ACU } from './model';
 import { getPublishedZeroLayerPath_ACU } from './timeline';
+import { projectZeroLayerPromptInput_ACU } from './prompt-input-transform';
 
 export const ZERO_LAYER_WORLD_INFO_SCAN_DEFAULT_ROUNDS_ACU = 2;
 export const ZERO_LAYER_WORLD_INFO_SCAN_MAX_ROUNDS_ACU = 100;
@@ -19,6 +20,16 @@ export function readZeroLayerWorldInfoScanRounds_ACU(): number {
 export function buildZeroLayerWorldInfoScanText_ACU(envelope: ZeroLayerEnvelope_ACU, rounds: number): string {
   if (rounds <= 0) return '';
   return getPublishedZeroLayerPath_ACU(envelope).slice(-rounds)
-    .flatMap((turn, index) => index === 0 ? [turn.body ?? ''] : [turn.input, turn.body ?? ''])
+    .flatMap((turn, index) => index === 0
+      ? [turn.body ?? '']
+      : [
+        projectZeroLayerPromptInput_ACU(turn.input, {
+          sessionId: envelope.sessionId,
+          branchId: turn.branchId,
+          turnId: turn.turnId,
+          phase: 'scan',
+        }),
+        turn.body ?? '',
+      ])
     .filter(text => text.trim()).join('\n');
 }

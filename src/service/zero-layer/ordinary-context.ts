@@ -2,6 +2,7 @@ import { assertZeroLayerCarrier_ACU } from './carrier-context';
 import { readOrdinaryZeroLayerState_ACU } from './ordinary-state';
 import { bindZeroLayerPromptContext_ACU, onZeroLayerTemplateReady_ACU } from './request-context';
 import { buildZeroLayerTimeline_ACU, projectZeroLayerPromptHistory_ACU, getPublishedZeroLayerPath_ACU } from './timeline';
+import { projectZeroLayerPromptInput_ACU } from './prompt-input-transform';
 import { ZeroLayerError_ACU } from './model';
 import { sha256HexSync_ACU } from '../../shared/sha256-sync';
 import { installHostGenerationInterceptor_ACU, type InterceptedHostRequest_ACU } from '../../data/gateways/host-generation-interceptor';
@@ -91,7 +92,16 @@ export function bindOrdinaryZeroLayerContext_ACU(request: Record<string, unknown
   };
   assertCurrent();
   const archive = getPublishedZeroLayerPath_ACU(envelope).flatMap(turn => [
-    { role: 'user', content: turn.input }, { role: 'assistant', content: turn.body! },
+    {
+      role: 'user',
+      content: projectZeroLayerPromptInput_ACU(turn.input, {
+        sessionId: envelope.sessionId,
+        branchId: turn.branchId,
+        turnId: turn.turnId,
+        phase: 'history',
+      }),
+    },
+    { role: 'assistant', content: turn.body! },
   ]);
   bindZeroLayerPromptContext_ACU(request, { history, assertCurrent });
   messages.splice(anchors[0] + 1, 0, ...archive);
