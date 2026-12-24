@@ -3,6 +3,7 @@ import * as sheetIdentity from '../../src/shared/sheet-identity';
 import {
   buildSheetTableAliasMap_ACU,
   rebindSheetKeysThroughTableAliases_ACU,
+  rebindSheetKeysThroughTableAliasesDetailed_ACU,
   resolveHistoricalSheetKeyMigrations_ACU,
   resolveReadQuerySql_ACU,
   buildSheetColumnAliasMap_ACU,
@@ -643,8 +644,159 @@ describe('sql read resolver', () => {
       sheet_new: { uid: 'new_uid', name: '新表', sourceData: { ddl: 'CREATE TABLE new_table (row_id INTEGER PRIMARY KEY);' } },
     } as any;
 
-    expect(() => rebindSheetKeysThroughTableAliases_ACU(['sheet_old'], scheduled, target))
-      .toThrow(/无法证明/);
+    let caught: unknown;
+    try {
+      rebindSheetKeysThroughTableAliases_ACU(['sheet_old'], scheduled, target);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(SheetTableAliasResolutionError_ACU);
+    expect((caught as SheetTableAliasResolutionError_ACU).message).toMatch(/无法证明/);
+    expect((caught as SheetTableAliasResolutionError_ACU).reason).toBe('no_target_candidate');
+    expect((caught as SheetTableAliasResolutionError_ACU).sourceSheetKey).toBe('sheet_old');
+    expect((caught as SheetTableAliasResolutionError_ACU).sourceSheetName).toBe('旧表');
+  });
+
+  it('collectUnmatchedTarget=true 时仅收集源快照唯一可解析且目标无候选的表，其余表正常重绑定', () => {
+    const scheduled = {
+      sheet_dormant: {
+        uid: 'dormant_uid',
+        name: '全局与当前场景表',
+        sourceData: { ddl: 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY);' },
+      },
+      sheet_legacy_inv: {
+        uid: 'legacy_inv_uid',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY);' },
+      },
+    } as any;
+    const target = {
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY);' },
+      },
+    } as any;
+
+    const result = rebindSheetKeysThroughTableAliasesDetailed_ACU(
+      ['sheet_dormant', 'dormant_uid', 'sheet_legacy_inv'],
+      scheduled,
+      target,
+      { collectUnmatchedTarget: true },
+    );
+
+    expect(result.reboundSheetKeys).toEqual(['sheet_bei_bao_wu_pin_biao']);
+    expect(result.unmatchedSourceSheets).toEqual([
+      {
+        selector: 'sheet_dormant',
+        sourceSheetKey: 'sheet_dormant',
+        sourceSheetName: '全局与当前场景表',
+        reason: 'no_target_candidate',
+      },
+    ]);
+  });
+
+  it('collectUnmatchedTarget=true 时对歧义、多对一、多候选、源别名无法解析与目标不可用仍 fail closed 并携带结构化 reason', () => {
+    const expectReason = (fn: () => unknown, reason: string) => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(SheetTableAliasResolutionError_ACU);
+      expect((caught as SheetTableAliasResolutionError_ACU).reason).toBe(reason);
+    };
+
+    // 1. 目标不可用
+    expectReason(
+      () => rebindSheetKeysThroughTableAliasesDetailed_ACU(['sheet_a'], {}, null, { collectUnmatchedTarget: true }),
+      'target_unavailable',
+    );
+
+    // 2. 源别名无法解析（不在源快照也不在目标）
+    expectReason(
+      () => rebindSheetKeysThroughTableAliasesDetailed_ACU(
+        ['sheet_ghost'],
+        { sheet_a: { uid: 'a', name: '表A', sourceData: { ddl: 'CREATE TABLE tbl_a (row_id INTEGER PRIMARY KEY);' } } } as any,
+        { sheet_a: { uid: 'a', name: '表A', sourceData: { ddl: 'CREATE TABLE tbl_a (row_id INTEGER PRIMARY KEY);' } } } as any,
+        { collectUnmatchedTarget: true },
+      ),
+      'source_alias_unresolved',
+    );
+
+    // 3. 源别名歧义（调度快照内共享声明别名冲突）
+    expectReason(
+      () => rebindSheetKeysThroughTableAliasesDetailed_ACU(
+        ['共享别名'],
+        {
+          sheet_a: { uid: 'a', name: '源表甲', sourceData: { ddl: 'CREATE TABLE tbl_a (row_id INTEGER PRIMARY KEY);', tableAliases: ['共享别名'] } },
+          sheet_b: { uid: 'b', name: '源表乙', sourceData: { ddl: 'CREATE TABLE tbl_b (row_id INTEGER PRIMARY KEY);', tableAliases: ['共享别名'] } },
+        } as any,
+        { sheet_c: { uid: 'c', name: '其他表', sourceData: { ddl: 'CREATE TABLE tbl_c (row_id INTEGER PRIMARY KEY);' } } } as any,
+        { collectUnmatchedTarget: true },
+      ),
+      'source_alias_ambiguous',
+    );
+
+    // 3b. 源侧共享别名冲突且该别名命中目标表（不得误判为未声明休眠表）
+    expectReason(
+      () => rebindSheetKeysThroughTableAliasesDetailed_ACU(
+        ['sheet_a'],
+        {
+          sheet_a: { uid: 'a', name: '源表甲', sourceData: { ddl: 'CREATE TABLE tbl_a (row_id INTEGER PRIMARY KEY);', tableAliases: ['共享别名'] } },
+          sheet_b: { uid: 'b', name: '源表乙', sourceData: { ddl: 'CREATE TABLE tbl_b (row_id INTEGER PRIMARY KEY);', tableAliases: ['共享别名'] } },
+        } as any,
+        { sheet_target: { uid: 't', name: '目标表', sourceData: { ddl: 'CREATE TABLE tbl_t (row_id INTEGER PRIMARY KEY);', tableAliases: ['共享别名'] } } } as any,
+        { collectUnmatchedTarget: true },
+      ),
+      'source_alias_ambiguous',
+    );
+
+    // 4. 目标一对多歧义
+    expectReason(
+      () => rebindSheetKeysThroughTableAliasesDetailed_ACU(
+        ['sheet_old'],
+        { sheet_old: { uid: 'old', name: '背包', sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY);' } } } as any,
+        {
+          sheet_inv_a: { uid: 'inv_a', name: '旧背包', sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY);' } },
+          sheet_inv_b: { uid: 'inv_b', name: '新背包', sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY);' } },
+        } as any,
+        { collectUnmatchedTarget: true },
+      ),
+      'target_alias_ambiguous',
+    );
+
+    // 5. 多候选（源表不同别名分别指向目标中两张不同物理表）
+    expectReason(
+      () => rebindSheetKeysThroughTableAliasesDetailed_ACU(
+        ['sheet_old'],
+        { sheet_old: { uid: 'old', name: '旧表名', sourceData: { ddl: 'CREATE TABLE old_ddl (row_id INTEGER PRIMARY KEY);' } } } as any,
+        {
+          sheet_by_name: { uid: 't1', name: '旧表名', sourceData: { ddl: 'CREATE TABLE tbl_one (row_id INTEGER PRIMARY KEY);' } },
+          sheet_by_ddl: { uid: 't2', name: '新表名', sourceData: { ddl: 'CREATE TABLE old_ddl (row_id INTEGER PRIMARY KEY);' } },
+        } as any,
+        { collectUnmatchedTarget: true },
+      ),
+      'multiple_target_candidates',
+    );
+
+    // 6. 多对一冲突（同批混有休眠表时仍不能放过冲突）
+    expectReason(
+      () => rebindSheetKeysThroughTableAliasesDetailed_ACU(
+        ['sheet_dormant', 'sheet_old_a', 'sheet_old_b'],
+        {
+          sheet_dormant: { uid: 'd', name: '休眠表', sourceData: { ddl: 'CREATE TABLE dormant_tbl (row_id INTEGER PRIMARY KEY);' } },
+          sheet_old_a: { uid: 'old_a', name: '旧表甲', sourceData: { ddl: 'CREATE TABLE shared_a (row_id INTEGER PRIMARY KEY);' } },
+          sheet_old_b: { uid: 'old_b', name: '旧表乙', sourceData: { ddl: 'CREATE TABLE shared_b (row_id INTEGER PRIMARY KEY);' } },
+        } as any,
+        {
+          sheet_stable: { uid: 'old_b', name: '新表', sourceData: { ddl: 'CREATE TABLE shared_a (row_id INTEGER PRIMARY KEY);' } },
+        } as any,
+        { collectUnmatchedTarget: true },
+      ),
+      'many_to_one_conflict',
+    );
   });
 
   it('规范显示名相同即迁移历史随机 key，不依赖 DDL 名', () => {
