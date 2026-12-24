@@ -38,7 +38,7 @@ import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU } from './storage-frame-v2-types';
 import type { ITableStorageProvider, SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
-import { rebindSheetKeysThroughTableAliases_ACU, SheetTableAliasResolutionError_ACU } from '../../shared/sql-read-resolver';
+import { rebindSheetKeysThroughTableAliases_ACU, rebindSheetKeysThroughTableAliasesDetailed_ACU, SheetTableAliasResolutionError_ACU } from '../../shared/sql-read-resolver';
 import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { recoverProvisionalBridgeSession_ACU, hasActiveProvisionalBridgeAnywhere_ACU } from './manual-catch-up-provisional-bridge';
 import {
@@ -2897,9 +2897,41 @@ async function processGroupedRuntimeChunkCore_ACU(
     try {
         scopedGroups = groups
             .map(group => {
-                const reboundSheetKeys = templateForLookup
-                    ? rebindSheetKeysThroughTableAliases_ACU(group.sheetKeys || [], schedulingIdentitySnapshot, templateForLookup)
-                    : [...(group.sheetKeys || [])];
+                let reboundSheetKeys: string[];
+                if (templateForLookup) {
+                    const rebindResult = rebindSheetKeysThroughTableAliasesDetailed_ACU(
+                        group.sheetKeys || [],
+                        schedulingIdentitySnapshot,
+                        templateForLookup,
+                        { collectUnmatchedTarget: Boolean(templateScope) },
+                    );
+                    if (rebindResult.unmatchedSourceSheets.length > 0) {
+                        const declaredButMissing = templateScope
+                            ? rebindResult.unmatchedSourceSheets.filter(entry => templateScope.sheetKeys.has(entry.sourceSheetKey))
+                            : rebindResult.unmatchedSourceSheets;
+                        if (declaredButMissing.length > 0) {
+                            const firstMissing = declaredButMissing[0];
+                            throw new SheetTableAliasResolutionError_ACU(
+                                `表身份重绑定失败：别名「${firstMissing.selector}」无法证明其在当前基底中的对应表。`,
+                                {
+                                    reason: 'no_target_candidate',
+                                    selector: firstMissing.selector,
+                                    sourceSheetKey: firstMissing.sourceSheetKey,
+                                    sourceSheetName: firstMissing.sourceSheetName,
+                                },
+                            );
+                        }
+                        const droppedLabels = rebindResult.unmatchedSourceSheets.map(entry =>
+                            entry.sourceSheetName
+                                ? `${entry.sourceSheetKey}（${entry.sourceSheetName}）`
+                                : entry.sourceSheetKey,
+                        );
+                        logWarn_ACU(`[TemplateScope] ${formatGroupReference_ACU(group)} 剔除模板未声明的休眠表：${droppedLabels.join('、')}。`);
+                    }
+                    reboundSheetKeys = rebindResult.reboundSheetKeys;
+                } else {
+                    reboundSheetKeys = [...(group.sheetKeys || [])];
+                }
                 const scopedSheetKeys = filterSheetKeysByTemplateScope_ACU(reboundSheetKeys, templateScope);
                 if (scopedSheetKeys.length === reboundSheetKeys.length) return { ...group, sheetKeys: scopedSheetKeys };
                 const dropped = reboundSheetKeys.filter(sheetKey => !scopedSheetKeys.includes(sheetKey));

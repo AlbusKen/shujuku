@@ -7473,6 +7473,439 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
   });
 
+  it('grouped 同组含模板未声明的表与有效表（模板范围已知）时，剔除未声明休眠表并记录 warn，有效表正常填写且保留运行时数据', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { logWarn_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const runtimeSnapshot = {
+      mate: { type: 'acu' },
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);' },
+        content: [['row_id', 'scene'], ['1', '历史场景数据']],
+      },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    } as any;
+    const activeTemplate = {
+      mate: { type: 'acu' },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    } as any;
+    mockCurrentJsonTableData = structuredClone(runtimeSnapshot);
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(activeTemplate);
+    mockResolveTemplateScope.mockReturnValue({
+      sheetKeys: new Set(['sheet_bei_bao_wu_pin_biao']),
+      sheets: { sheet_bei_bao_wu_pin_biao: activeTemplate.sheet_bei_bao_wu_pin_biao },
+    } as any);
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      {
+        is_user: false,
+        mes: '历史 V2 锚点',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 1,
+                data: structuredClone(runtimeSnapshot),
+              },
+              logEntries: [],
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI回复' },
+    ]);
+    mockPrepareAIInput.mockResolvedValue({ tableDataText: '仅有效表' });
+    mockCallCustomOpenAI.mockResolvedValue('<tableEdit>valid-only</tableEdit>');
+    mockParseAndApplyTableEditsToData.mockImplementation((_response: string, tableData: any) => {
+      tableData.sheet_bei_bao_wu_pin_biao.content.push(['1', '铁剑']);
+      return { success: true, modifiedKeys: ['sheet_bei_bao_wu_pin_biao'], appliedEdits: 1 };
+    });
+
+    try {
+      const result = await processGroupedRuntimeChunk_ACU([
+        {
+          key: '0|3|3|0|-1|1|3|normal',
+          groupId: 0,
+          indices: [1],
+          batchSize: 3,
+          sheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao', 'sheet_bei_bao_wu_pin_biao'],
+          requestOptions: null,
+        },
+      ], 'auto_standard');
+
+      expect(result.success, result.error).toBe(true);
+      expect(result.failedGroups).toEqual([]);
+      expect(mockPrepareAIInput).toHaveBeenCalledTimes(1);
+      expect(mockPrepareAIInput.mock.calls[0][2]).toEqual(['sheet_bei_bao_wu_pin_biao']);
+      expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(1);
+      const persistPayload = mockPersistTablesToChatMessage.mock.calls[0][0];
+      expect(persistPayload.targetSheetKeys).toEqual(['sheet_bei_bao_wu_pin_biao']);
+      expect(persistPayload.targetSheetKeys).not.toContain('sheet_quan_ju_yu_dang_qian_chang_jing_biao');
+      expect(mockCurrentJsonTableData.sheet_quan_ju_yu_dang_qian_chang_jing_biao.content).toEqual([
+        ['row_id', 'scene'],
+        ['1', '历史场景数据'],
+      ]);
+      expect(persistPayload.tableData.sheet_quan_ju_yu_dang_qian_chang_jing_biao.content).toEqual([
+        ['row_id', 'scene'],
+        ['1', '历史场景数据'],
+      ]);
+      expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
+        args.some(arg => typeof arg === 'string' && arg.includes('sheet_quan_ju_yu_dang_qian_chang_jing_biao') && arg.includes('全局与当前场景表')),
+      )).toBe(true);
+    } finally {
+      mockResolveTemplateScope.mockReturnValue(null as any);
+    }
+  });
+
+  it('grouped 组内全部表均未在模板中声明（模板范围已知）时不调用 AI、不报失败，并记录 warn 且保留运行时数据', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { logWarn_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    mockCurrentJsonTableData = {
+      mate: { type: 'acu' },
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);' },
+        content: [['row_id', 'scene'], ['1', '休眠保留行']],
+      },
+    };
+    const activeTemplate = {
+      mate: { type: 'acu' },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    } as any;
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(activeTemplate);
+    mockResolveTemplateScope.mockReturnValue({
+      sheetKeys: new Set(['sheet_bei_bao_wu_pin_biao']),
+      sheets: { sheet_bei_bao_wu_pin_biao: activeTemplate.sheet_bei_bao_wu_pin_biao },
+    } as any);
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户' },
+      { is_user: false, mes: 'AI回复' },
+    ]);
+
+    try {
+      const result = await processGroupedRuntimeChunk_ACU([
+        {
+          key: '0|3|3|0|-1|1|3|normal',
+          groupId: 0,
+          indices: [1],
+          batchSize: 3,
+          sheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+          requestOptions: null,
+        },
+      ], 'auto_standard');
+
+      expect(result).toEqual({ success: true, failedGroups: [], committedBucketCount: 0 });
+      expect(mockPrepareAIInput).not.toHaveBeenCalled();
+      expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+      expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+      expect(mockCurrentJsonTableData.sheet_quan_ju_yu_dang_qian_chang_jing_biao.content).toEqual([
+        ['row_id', 'scene'],
+        ['1', '休眠保留行'],
+      ]);
+      expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
+        args.some(arg => typeof arg === 'string' && arg.includes('sheet_quan_ju_yu_dang_qian_chang_jing_biao') && arg.includes('全局与当前场景表')),
+      )).toBe(true);
+    } finally {
+      mockResolveTemplateScope.mockReturnValue(null as any);
+    }
+  });
+
+  it('【复现 B】SQLite 历史楼层基底缺少后来新增的表时，第二次重绑定抛出无法证明对应表', async () => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const invDdl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);';
+    const sceneDdl = 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);';
+    const historicalSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: invDdl },
+        content: [['row_id', 'item']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+    const headSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: invDdl },
+        content: [['row_id', 'item']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: sceneDdl },
+        content: [['row_id', 'scene']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    };
+
+    vi.mocked(isSqliteMode).mockReturnValue(true);
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(headSnapshot as any);
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(headSnapshot as any);
+    mockCurrentJsonTableData = structuredClone(headSnapshot);
+    mockChatArrayForSeedStage.length = 0;
+    mockChatArrayForSeedStage.push(
+      {
+        is_user: false,
+        mes: '开场白锚点（当时尚无场景表）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: structuredClone(historicalSnapshot) },
+              logEntries: [],
+            },
+          },
+        },
+      } as any,
+      { is_user: true, mes: 'u1' } as any,
+      { is_user: false, mes: 'ai2' } as any,
+      { is_user: true, mes: 'u3' } as any,
+      { is_user: false, mes: 'ai4（第一批落盘目标）' } as any,
+      { is_user: true, mes: 'u5' } as any,
+      {
+        is_user: false,
+        mes: 'ai6（后续楼层存在 V2 变更帧，触发早期 bucket 历史基底回放）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1,
+                createdAt: 600,
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bei_bao_wu_pin_biao', rowId: '1', cells: ['1', '后续物品'] }],
+              }],
+            },
+          },
+        },
+      } as any,
+    );
+
+    try {
+      const result = await processGroupedRuntimeChunk_ACU([{
+        key: '0|3|3|0|-1|0,2,4,6|3|normal',
+        groupId: 0,
+        indices: [0, 2, 4, 6],
+        batchSize: 3,
+        sheetKeys: ['sheet_bei_bao_wu_pin_biao', 'sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+        requestOptions: null,
+      }], 'auto_standard');
+
+      // 仅记录复现与触发条件，不改动第二处抛点语义（保持 fail closed）
+      expect(result.success).toBe(false);
+      expect(result.failedGroups).toEqual(['0|3|3|0|-1|0,2,4,6|3|normal']);
+      expect(result.error).toContain('sheet_quan_ju_yu_dang_qian_chang_jing_biao');
+      expect(result.error).toContain('无法证明其在当前基底中的对应表');
+      expect(mockPrepareAIInput).not.toHaveBeenCalled();
+      expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+      expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+    }
+  });
+
+  it('grouped 模板范围未知时，运行时存在但模板未声明的表仍 fail closed', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    mockCurrentJsonTableData = {
+      mate: { type: 'acu' },
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);' },
+        content: [['row_id', 'scene'], ['1', '历史场景数据']],
+      },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    };
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
+      mate: { type: 'acu' },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    } as any);
+    // 模板范围显式保持未知（null）
+    mockResolveTemplateScope.mockReturnValue(null as any);
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户' },
+      { is_user: false, mes: 'AI回复' },
+    ]);
+
+    const result = await processGroupedRuntimeChunk_ACU([
+      {
+        key: 'unknown-scope-group',
+        groupId: 0,
+        indices: [1],
+        batchSize: 3,
+        sheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao', 'sheet_bei_bao_wu_pin_biao'],
+        requestOptions: null,
+      },
+    ], 'auto_standard');
+
+    expect(result.success).toBe(false);
+    expect(result.failedGroups).toEqual(['unknown-scope-group']);
+    expect(result.error).toContain('无法证明其在当前基底中的对应表');
+    expect(mockPrepareAIInput).not.toHaveBeenCalled();
+    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+  });
+
+  it('grouped 模板范围已知时，一对多歧义、多对一冲突、多候选与源别名无法解析仍 fail closed', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户' },
+      { is_user: false, mes: 'AI回复' },
+    ]);
+
+    try {
+      // 1. 一对多歧义
+      mockCurrentJsonTableData = {
+        sheet_in05z9vz: {
+          uid: 'sheet_in05z9vz',
+          name: '背包物品表',
+          sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+          content: [['row_id', 'item']],
+        },
+      };
+      const ambiguousTpl = {
+        mate: { type: 'acu' },
+        sheet_inventory_a: {
+          uid: 'sheet_inventory_a',
+          name: '旧背包',
+          sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+          content: [['row_id', 'item']],
+        },
+        sheet_inventory_b: {
+          uid: 'sheet_inventory_b',
+          name: '新背包',
+          sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+          content: [['row_id', 'item']],
+        },
+      } as any;
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(ambiguousTpl);
+      mockResolveTemplateScope.mockReturnValue({
+        sheetKeys: new Set(['sheet_inventory_a', 'sheet_inventory_b']),
+        sheets: { sheet_inventory_a: ambiguousTpl.sheet_inventory_a, sheet_inventory_b: ambiguousTpl.sheet_inventory_b },
+      } as any);
+      const ambiguousRes = await processGroupedRuntimeChunk_ACU([
+        { key: 'known-scope-ambiguous', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_in05z9vz'], requestOptions: null },
+      ], 'auto_standard');
+      expect(ambiguousRes.success).toBe(false);
+      expect(ambiguousRes.failedGroups).toEqual(['known-scope-ambiguous']);
+      expect(ambiguousRes.error).toContain('歧义');
+
+      // 2. 多对一冲突
+      mockCurrentJsonTableData = {
+        sheet_old_a: { uid: 'old_a', name: '旧表甲', sourceData: { ddl: 'CREATE TABLE shared_a (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+        sheet_old_b: { uid: 'old_b', name: '旧表乙', sourceData: { ddl: 'CREATE TABLE shared_b (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      };
+      const manyToOneTpl = {
+        mate: { type: 'acu' },
+        sheet_stable: { uid: 'old_b', name: '新表', sourceData: { ddl: 'CREATE TABLE shared_a (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      } as any;
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(manyToOneTpl);
+      mockResolveTemplateScope.mockReturnValue({
+        sheetKeys: new Set(['sheet_stable']),
+        sheets: { sheet_stable: manyToOneTpl.sheet_stable },
+      } as any);
+      const manyToOneRes = await processGroupedRuntimeChunk_ACU([
+        { key: 'known-scope-many-to-one', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_old_a', 'sheet_old_b'], requestOptions: null },
+      ], 'auto_standard');
+      expect(manyToOneRes.success).toBe(false);
+      expect(manyToOneRes.failedGroups).toEqual(['known-scope-many-to-one']);
+      expect(manyToOneRes.error).toContain('多对一冲突');
+
+      // 3. 多候选
+      mockCurrentJsonTableData = {
+        sheet_old: { uid: 'old', name: '旧表名', sourceData: { ddl: 'CREATE TABLE old_ddl (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      };
+      const multiCandidateTpl = {
+        mate: { type: 'acu' },
+        sheet_by_name: { uid: 't1', name: '旧表名', sourceData: { ddl: 'CREATE TABLE tbl_one (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+        sheet_by_ddl: { uid: 't2', name: '新表名', sourceData: { ddl: 'CREATE TABLE old_ddl (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      } as any;
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(multiCandidateTpl);
+      mockResolveTemplateScope.mockReturnValue({
+        sheetKeys: new Set(['sheet_by_name', 'sheet_by_ddl']),
+        sheets: { sheet_by_name: multiCandidateTpl.sheet_by_name, sheet_by_ddl: multiCandidateTpl.sheet_by_ddl },
+      } as any);
+      const multiCandidateRes = await processGroupedRuntimeChunk_ACU([
+        { key: 'known-scope-multi-candidate', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_old'], requestOptions: null },
+      ], 'auto_standard');
+      expect(multiCandidateRes.success).toBe(false);
+      expect(multiCandidateRes.failedGroups).toEqual(['known-scope-multi-candidate']);
+      expect(multiCandidateRes.error).toContain('多个别名证据指向不同物理表');
+
+      // 4. 源别名无法解析
+      mockCurrentJsonTableData = {
+        sheet_valid: { uid: 'sheet_valid', name: '有效表', sourceData: { ddl: 'CREATE TABLE valid_tbl (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      };
+      const validOnlyTpl = {
+        mate: { type: 'acu' },
+        sheet_valid: { uid: 'sheet_valid', name: '有效表', sourceData: { ddl: 'CREATE TABLE valid_tbl (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      } as any;
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(validOnlyTpl);
+      mockResolveTemplateScope.mockReturnValue({
+        sheetKeys: new Set(['sheet_valid']),
+        sheets: { sheet_valid: validOnlyTpl.sheet_valid },
+      } as any);
+      const unresolvedRes = await processGroupedRuntimeChunk_ACU([
+        { key: 'known-scope-unresolved', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_ghost_unknown', 'sheet_valid'], requestOptions: null },
+      ], 'auto_standard');
+      expect(unresolvedRes.success).toBe(false);
+      expect(unresolvedRes.failedGroups).toEqual(['known-scope-unresolved']);
+      expect(unresolvedRes.error).toContain('无法解析别名');
+
+      expect(mockPrepareAIInput).not.toHaveBeenCalled();
+      expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+      expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    } finally {
+      mockResolveTemplateScope.mockReturnValue(null as any);
+    }
+  });
+
   it('外部插件推进 runtime revision 后提交不中断，且不触发 RuntimeRevision 专用重放', async () => {
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
