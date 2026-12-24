@@ -38,7 +38,7 @@ import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU } from './storage-frame-v2-types';
 import type { ITableStorageProvider, SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
-import { rebindSheetKeysThroughTableAliases_ACU, rebindSheetKeysThroughTableAliasesDetailed_ACU, SheetTableAliasResolutionError_ACU } from '../../shared/sql-read-resolver';
+import { rebindSheetKeysThroughTableAliasesDetailed_ACU, SheetTableAliasResolutionError_ACU } from '../../shared/sql-read-resolver';
 import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { recoverProvisionalBridgeSession_ACU, hasActiveProvisionalBridgeAnywhere_ACU } from './manual-catch-up-provisional-bridge';
 import {
@@ -3095,21 +3095,53 @@ async function processGroupedRuntimeChunkCore_ACU(
             const mergedBatchData = options.stagingSession
                 ? assembleBucketWorkingView_ACU(baseResult.data, options.stagingSession.getTargetOverlay())
                 : baseResult.data;
+            // 手动重填（clearBeforeUpdate）已预先破坏性清理选中表范围，末尾会按 targetKeys
+            // 提交终态快照并清除会话；若跳过历史缺表会导致未重填的表被误报完成或数据丢失，
+            // 因此手动重填路径保持原有 fail-closed 拦截。
+            const isManualRefillPath = options.skipWriteTargetAdmission === true || Boolean(options.buildManualRefillSession);
+            const allowHistoricalMissingTableSkip = isHistoricalBoundedSqlBucket && !isManualRefillPath;
+            let attemptPlannedJobs: PlannedGroupedRuntimeJob_ACU[];
             try {
-                bucket.plannedJobs = bucket.plannedJobs.map(plannedJob => ({
-                    ...plannedJob,
-                    group: {
-                        ...plannedJob.group,
-                        sheetKeys: rebindSheetKeysThroughTableAliases_ACU(
-                            plannedJob.group.sheetKeys || [],
-                            templateForLookup || schedulingIdentitySnapshot,
-                            mergedBatchData,
-                        ),
-                    },
-                }));
+                attemptPlannedJobs = [];
+                for (const plannedJob of bucket.plannedJobs) {
+                    const sourceSheetKeys = plannedJob.group.sheetKeys || [];
+                    const rebindResult = rebindSheetKeysThroughTableAliasesDetailed_ACU(
+                        sourceSheetKeys,
+                        templateForLookup || schedulingIdentitySnapshot,
+                        mergedBatchData,
+                        { collectUnmatchedTarget: allowHistoricalMissingTableSkip },
+                    );
+                    if (rebindResult.unmatchedSourceSheets.length > 0) {
+                        const skippedLabels = rebindResult.unmatchedSourceSheets.map(entry =>
+                            entry.sourceSheetName
+                                ? `${entry.sourceSheetKey}（${entry.sourceSheetName}）`
+                                : entry.sourceSheetKey,
+                        );
+                        logWarn_ACU(
+                            `[Batch ${plannedJob.batchNumber}] ${formatGroupReference_ACU(plannedJob.group)} 历史楼层基底（target=${bucket.saveTargetIndex}）尚不存在表，本批跳过：${skippedLabels.join('、')}。`,
+                        );
+                    }
+                    if (sourceSheetKeys.length > 0 && rebindResult.reboundSheetKeys.length === 0) {
+                        logWarn_ACU(
+                            `[Batch ${plannedJob.batchNumber}] ${formatGroupReference_ACU(plannedJob.group)} 历史楼层基底（target=${bucket.saveTargetIndex}）缺少本组全部目标表，已跳过本组并继续后续批次。`,
+                        );
+                        continue;
+                    }
+                    attemptPlannedJobs.push({
+                        ...plannedJob,
+                        group: {
+                            ...plannedJob.group,
+                            sheetKeys: rebindResult.reboundSheetKeys,
+                        },
+                    });
+                }
             } catch (error) {
                 bucket.plannedJobs.forEach(job => failedGroups.add(job.group.key));
                 firstError = firstError || (error instanceof Error ? error.message : String(error));
+                break;
+            }
+            if (attemptPlannedJobs.length === 0) {
+                bucketSucceeded = true;
                 break;
             }
             if (!chatView && !options.stagingSession && !isHistoricalBoundedSqlBucket) {
@@ -3129,14 +3161,14 @@ async function processGroupedRuntimeChunkCore_ACU(
                     bucketSqlApplyScope.templateData,
                 )
                 : executionScope.templateScope;
-            const bucketSheetKeys = [...new Set(bucket.plannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
+            const bucketSheetKeys = [...new Set(attemptPlannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
             const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
                 buildWriteSetForSheetKeys_ACU(bucketSheetKeys, baseSnapshot),
                 { chatKey: executionScope.chatKey, isolationKey: executionScope.isolationKey },
             );
 
             const jobs: GroupFillJob_ACU[] = [];
-            for (const plannedJob of bucket.plannedJobs) {
+            for (const plannedJob of attemptPlannedJobs) {
                 const isAutoUpdateMode = mode && mode.startsWith('auto');
                 const lastAiMessageInBatch = chatHistory[plannedJob.lastMessageIndexOfBatch];
                 const lastAiMessageContent = lastAiMessageInBatch?.mes || lastAiMessageInBatch?.message || '';
@@ -3329,8 +3361,8 @@ async function processGroupedRuntimeChunkCore_ACU(
                 break;
             }
             emitBucketProgress(bucketIndex, { phase: 'saving' });
-            const replacementMessageIndices = [...new Set(bucket.plannedJobs.flatMap(job => job.messageIndices))].sort((left, right) => left - right);
-            const replacementSheetKeys = [...new Set(bucket.plannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
+            const replacementMessageIndices = [...new Set(attemptPlannedJobs.flatMap(job => job.messageIndices))].sort((left, right) => left - right);
+            const replacementSheetKeys = [...new Set(attemptPlannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
             const nextManualRefillSession = options.commitMode !== 'stage_only' && options.buildManualRefillSession
                 ? options.buildManualRefillSession({
                     saveTargetIndex: bucket.saveTargetIndex,
@@ -4429,13 +4461,31 @@ export async function processUpdatesBatch_ACU(
             let effectiveTargetSheetKeys = targetSheetKeys;
             if (Array.isArray(targetSheetKeys) && targetSheetKeys.length > 0) {
                 try {
-                    effectiveTargetSheetKeys = rebindSheetKeysThroughTableAliases_ACU(
+                    const rebindResult = rebindSheetKeysThroughTableAliasesDetailed_ACU(
                         targetSheetKeys,
                         schedulingIdentitySnapshot,
                         mergedBatchData,
+                        { collectUnmatchedTarget: isHistoricalBoundedSqlBatch },
                     );
+                    if (rebindResult.unmatchedSourceSheets.length > 0) {
+                        const skippedLabels = rebindResult.unmatchedSourceSheets.map(entry =>
+                            entry.sourceSheetName
+                                ? `${entry.sourceSheetKey}（${entry.sourceSheetName}）`
+                                : entry.sourceSheetKey,
+                        );
+                        logWarn_ACU(
+                            `[Batch ${batchNumber}] 历史楼层基底（target=${finalSaveTargetIndex}）尚不存在表，本批跳过：${skippedLabels.join('、')}。`,
+                        );
+                    }
+                    effectiveTargetSheetKeys = rebindResult.reboundSheetKeys;
                 } catch (error) {
                     return { success: false, failedBatch: batchNumber, error: error instanceof Error ? error.message : String(error) };
+                }
+                if (effectiveTargetSheetKeys.length === 0) {
+                    logWarn_ACU(
+                        `[Batch ${batchNumber}] 历史楼层基底（target=${finalSaveTargetIndex}）缺少本批全部目标表，已跳过本批并继续后续批次。`,
+                    );
+                    continue;
                 }
             }
 
