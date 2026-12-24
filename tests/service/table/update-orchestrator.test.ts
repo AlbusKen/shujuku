@@ -1855,6 +1855,12 @@ describe('processUpdatesBatch_ACU', () => {
       ]);
       const executeUpdate = vi.fn().mockResolvedValue({ success: true, modifiedKeys: [] } as CardUpdateResult);
 
+      // 非历史批次以 live SQLite 为基底：让 live provider 只含历史表，调度快照仍含场景表，才真正构成「基底缺表」。
+      mockEnsureStorageProviderReady.mockResolvedValueOnce({
+        mode: 'sqlite',
+        isReady: () => true,
+        getCurrentData: () => structuredClone(historicalSnapshot),
+      } as any);
       const nonHistoricalRes = await processUpdatesBatch_ACU(
         [2],
         'auto_standard',
@@ -7275,6 +7281,9 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
       ['2', '药水'],
     ]);
     vi.mocked(isSqliteMode).mockReturnValue(false);
+    // vi.clearAllMocks 不还原 mockReturnValue；不在此还原会把旧随机 key 的 guide 注入后续用例的 live 基底。
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+    vi.mocked(buildGuidedBaseDataFromSheetGuide_ACU).mockReturnValue(undefined as any);
   });
 
   it('SQL 模式下部分表无反馈时，仍用模板结构与基础数据初始化缺失表', async () => {
@@ -8094,6 +8103,11 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     mockPersistTablesToChatMessage
       .mockResolvedValueOnce({ saved: true, messageIndex: 4 })
       .mockResolvedValueOnce({ saved: true, messageIndex: 6 });
+    // 历史 bucket 提交后运行时暂为历史楼层数据；生产 reloadStorageProvider 会从聊天重载回 head，这里模拟该副作用。
+    mockReloadStorageProvider.mockImplementationOnce(async () => {
+      mockCurrentJsonTableData = structuredClone(headSnapshot);
+      return { ok: true, degraded: false, source: 'merged' };
+    });
     const committedBuckets: Array<{ saveTargetIndex: number; sheetKeys: string[] }> = [];
 
     try {
