@@ -708,6 +708,65 @@ describe('K1 存档语义、数据守恒、备份策略与边界守卫', () => {
     expect(postRootResult.commit).toBeNull();
   });
 
+  it('阻断 4：扫描覆盖到聊天末尾，目标楼层之后存在损坏容器、损坏隔离槽或坏 V2 记录时，评估阶段即返回 partial_unreadable（不先报 ready）', async () => {
+    // (1) 楼 0-1 有合法 V2 历史，楼 2（目标楼层之后）为损坏 JSON 容器
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'floor-1-ok',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }],
+        }],
+      }),
+      { is_user: false, mes: '尾部损坏容器楼层', TavernDB_ACU_IsolatedData: '{corrupt-trailing-json' },
+    ];
+    const trailingCorrupt = await prepareCurrentTableArchive_ACU();
+    expect(trailingCorrupt.status).toBe('partial_unreadable');
+    expect(trailingCorrupt.planId).toBeUndefined();
+    expect(trailingCorrupt.requiresConfirmation).toBe(true);
+    expect(trailingCorrupt.unreadableSheets.some(item => item.messageIndex === 2 && !item.attributable)).toBe(true);
+    expect(h.save).not.toHaveBeenCalled();
+
+    // (2) 目标楼层之后存在非对象隔离槽（如字符串/数组）
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }),
+      { is_user: false, mes: '尾部损坏标签槽', TavernDB_ACU_IsolatedData: { '': 'corrupt-tag-slot' } },
+    ];
+    const trailingCorruptTag = await prepareCurrentTableArchive_ACU();
+    expect(trailingCorruptTag.status).toBe('partial_unreadable');
+    expect(trailingCorruptTag.planId).toBeUndefined();
+    expect(trailingCorruptTag.unreadableSheets.some(item => item.messageIndex === 1 && !item.attributable)).toBe(true);
+
+    // (3) 整聊仅有损坏容器（无合法 V2 历史）-> 返回 unreadable_or_empty 而非 no_v2_history
+    resetHarness();
+    h.chat = [
+      { is_user: false, mes: '开场白' },
+      { is_user: false, mes: '损坏容器', TavernDB_ACU_IsolatedData: '{corrupt-only' },
+    ];
+    const onlyCorrupt = await prepareCurrentTableArchive_ACU();
+    expect(onlyCorrupt.status).toBe('unreadable_or_empty');
+    expect(onlyCorrupt.planId).toBeUndefined();
+    expect(onlyCorrupt.unreadableSheets.some(item => item.messageIndex === 1)).toBe(true);
+  });
+
   it('阻断 3：移除 spv79TransitionCheckpoint 与 compatTransitionCheckpoint 前写入对应楼层恢复备份（含无 storageFrame 楼层）且可无损导出，旧备份格式仍可读', async () => {
     const existingBackup = {
       version: 1 as const,

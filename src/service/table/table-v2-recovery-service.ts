@@ -2116,7 +2116,7 @@ function hasAnyRestorableRecoveryBackup_ACU(chat: any[], isolationKey: string): 
 function scanArchiveUnreadableRecords_ACU(
   chat: any[],
   isolationKey: string,
-  targetMessageIndex: number,
+  scanMaxMessageIndex: number,
   rootMessageIndex: number,
   transitionRef: ReturnType<typeof findLatestTransitionCheckpoint_ACU>,
 ): {
@@ -2125,7 +2125,7 @@ function scanArchiveUnreadableRecords_ACU(
 } {
   const unreadableOldRecords: CurrentTableArchiveUnreadableRecord_ACU[] = [];
   const atOrAfterRootUnreadable: CurrentTableArchiveUnreadableRecord_ACU[] = [];
-  const upperBound = Math.min(chat.length - 1, targetMessageIndex);
+  const upperBound = Math.min(chat.length - 1, scanMaxMessageIndex);
 
   for (let messageIndex = 0; messageIndex <= upperBound; messageIndex += 1) {
     const message = chat[messageIndex];
@@ -2142,6 +2142,20 @@ function scanArchiveUnreadableRecords_ACU(
       unreadableOldRecords.push(record);
       if (messageIndex >= rootMessageIndex) atOrAfterRootUnreadable.push(record);
       continue;
+    }
+    if (containerInspection.status === 'valid') {
+      const rawTagValue = containerInspection.container[isolationKey];
+      if (rawTagValue !== undefined && rawTagValue !== null && (typeof rawTagValue !== 'object' || Array.isArray(rawTagValue))) {
+        const record: CurrentTableArchiveUnreadableRecord_ACU = {
+          messageIndex,
+          aiFloor,
+          reason: '该楼层的隔离域槽位数据不是有效对象，无法解析',
+          attributable: false,
+        };
+        unreadableOldRecords.push(record);
+        if (messageIndex >= rootMessageIndex) atOrAfterRootUnreadable.push(record);
+        continue;
+      }
     }
     const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
     if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) continue;
@@ -2480,6 +2494,16 @@ export async function prepareCurrentTableArchive_ACU(
 
   const targetMessageIndex = findLatestAiMessageIndexWithV2History_ACU(chat, isolationKey);
   if (targetMessageIndex < 0) {
+    const trailingScan = scanArchiveUnreadableRecords_ACU(chat, isolationKey, chat.length - 1, 0, null);
+    if (trailingScan.atOrAfterRootUnreadable.length > 0) {
+      const detail = trailingScan.atOrAfterRootUnreadable
+        .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}）：${item.reason}`)
+        .join('；');
+      return reject('unreadable_or_empty', `检测到损坏的表格数据容器且没有可读的 V2 历史：${detail}。`, {
+        unreadableOldRecords: trailingScan.unreadableOldRecords,
+        unreadableSheets: trailingScan.atOrAfterRootUnreadable,
+      });
+    }
     return reject('no_v2_history', '当前隔离标识下没有带表格历史痕迹的 AI 回复，未生成新存档计划。');
   }
 
@@ -2488,7 +2512,7 @@ export async function prepareCurrentTableArchive_ACU(
   const { unreadableOldRecords, atOrAfterRootUnreadable } = scanArchiveUnreadableRecords_ACU(
     chat,
     isolationKey,
-    targetMessageIndex,
+    chat.length - 1,
     rootMessageIndex,
     transitionRef,
   );
