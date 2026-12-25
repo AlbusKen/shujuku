@@ -3823,10 +3823,11 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     expect(keys).toHaveLength(1);
     expect(result!.data[keys[0]].content).toEqual([['row_id', 'name'], ['1', 'SQL最新值']]);
     const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(JSON.parse(before), '');
-    expect(lifecycle.activeSheetKeys).toHaveLength(1);
-    expect(lifecycle.hiddenSheetKeys).toEqual([]);
-    expect(lifecycle.statusBySheetKey[oldKey]?.status).toBe('active');
+    expect(lifecycle.activeSheetKeys).toEqual([newKey]);
+    expect(lifecycle.hiddenSheetKeys).toEqual([oldKey]);
     expect(lifecycle.statusBySheetKey[newKey]?.status).toBe('active');
+    expect(lifecycle.statusBySheetKey[oldKey]?.status).toBe('hidden');
+    expect(lifecycle.statusBySheetKey[oldKey]?.restoreSourceData?.content).toEqual([['row_id', 'name'], ['1', 'SQL最新值']]);
     expect(JSON.stringify(chat)).toBe(before);
   });
 
@@ -6914,5 +6915,86 @@ describe('deriveSheetLifecycleFromFramesV2_ACU：同名隐藏表与活跃表并�
     expect(lifecycle.statusBySheetKey.sheet_b?.status).toBe('active');
     expect(lifecycle.statusBySheetKey.sheet_old?.status).toBe('hidden');
     expect(lifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldHidden.content);
+  });
+
+  it('严格回放 sheet_hide：已归并活跃表隐藏旧键仍隐藏归并后的表；未登记重定向的旧键不误删同名活跃表', async () => {
+    const activeA = makeRoleSheet('sheet_a', [['1', '活跃A']]);
+    const activeB = makeRoleSheet('sheet_b', [['1', '活跃B']]);
+    const oldHidden = makeRoleSheet('sheet_old', [['1', '旧隐藏行']]);
+
+    // 1. 活跃表 sheet_a 与 sheet_b 同名归并（sheet_b -> sheet_a）后，sheet_hide(sheet_b) 仍隐藏归并后的 sheet_a
+    const mergedHideChat = [
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_a: activeA },
+        },
+        sheetTimelineEvents: [
+          {
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 2,
+              reason: 'schema_change',
+              sheetKey: 'sheet_b',
+              data: activeB,
+              timeline: { kind: 'sheet_rebase', activateAtMessageIndex: 0, afterSeq: 0 },
+            },
+          },
+          {
+            ordinal: 1,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 3,
+              reason: 'schema_change',
+              sheetKey: 'sheet_b',
+              data: activeB,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+            },
+          },
+        ],
+      }),
+    ];
+    clearLiveReplayCache_ACU();
+    const mergedReplay = await loadTableStateFromFramesV2Detailed_ACU(mergedHideChat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(Object.keys(mergedReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual([]);
+    const mergedLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mergedHideChat, '');
+    expect(mergedLifecycle.activeSheetKeys).toEqual([]);
+    expect(mergedLifecycle.hiddenSheetKeys).toEqual(['sheet_a']);
+
+    // 2. 同帧活跃 sheet_a 与未登记重定向的同名 sheet_hide(sheet_old)：严格回放不删 sheet_a
+    const isolatedHideChat = [
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 10,
+          reason: 'compaction',
+          data: { mate: { type: 'acu', version: 1 }, sheet_a: activeA },
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'compaction',
+            sheetKey: 'sheet_old',
+            data: oldHidden,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }),
+    ];
+    clearLiveReplayCache_ACU();
+    const isolatedReplay = await loadTableStateFromFramesV2Detailed_ACU(isolatedHideChat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(Object.keys(isolatedReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_a']);
+    expect(isolatedReplay!.data.sheet_a.content).toEqual(activeA.content);
   });
 });

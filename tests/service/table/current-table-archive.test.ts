@@ -95,6 +95,7 @@ import {
   persistTableMutationLogV2_ACU,
 } from '../../../src/service/table/storage-frame-v2-persist';
 import {
+  buildCurrentTableArchivePreTailBaseFrame_ACU,
   commitPreparedCurrentTableArchive_ACU,
   commitPreparedV2Recovery_ACU,
   establishCurrentTableArchive_ACU,
@@ -2716,14 +2717,25 @@ describe('K1 安全改写、保存失败回滚与切聊保护（seq-safe-rewrite
       expect(assessment.status).toBe('ready');
       expect(assessment.migratedHiddenSheetKeys).toEqual(['sheet_old']);
 
-      // 说明：当前范围禁止修改严格回放 applySheetCheckpointsForReplay_ACU，因此建档候选经
-      // validateCurrentTableArchiveCandidate_ACU 执行严格回放时会被 sheet_hide(sheet_old) 按名误删活跃表
-      // sheet_current 而拒绝提交（见 K4 报告阻断项 1）。此处仅验证已修复范围内的计划识别与写后核对口径。
-      const beforeLifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
-      expect(beforeLifecycle.activeSheetKeys).toEqual(['sheet_current']);
-      expect(beforeLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
-      expect(beforeLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
-      expect(beforeLifecycle.statusBySheetKey.sheet_old?.hideSourcePresetName).toBe('旧预设A');
+      const commit = await commitPreparedCurrentTableArchive_ACU(assessment.planId!);
+      expect(commit).toEqual(expect.objectContaining({ status: 'committed' }));
+      expect(commit.migratedHiddenSheetKeys).toEqual(['sheet_old']);
+
+      // 建档后：新存档目标层同时保留活跃表 sheet_current 和迁移来的隐藏表 sheet_old
+      const postLifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+      expect(postLifecycle.activeSheetKeys).toEqual(['sheet_current']);
+      expect(postLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+      expect(postLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+      expect(postLifecycle.statusBySheetKey.sheet_old?.hideSourcePresetName).toBe('旧预设A');
+
+      // 严格回放仍完整保留活跃表 sheet_current（不被同帧迁移的 sheet_hide(sheet_old) 误删）
+      clearLiveReplayCache_ACU();
+      const postReplay = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(Object.keys(postReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+      expect(postReplay!.data.sheet_current.content).toEqual(currentRole.content);
 
       // 写后核对口径验证：如果目标层漏迁了 sheet_old 的 sheet_hide，新存档后 lifecycle 能直接发现缺失
       const leakedChat = [
@@ -2741,36 +2753,99 @@ describe('K1 安全改写、保存失败回滚与切聊保护（seq-safe-rewrite
       const leakedLifecycle = deriveSheetLifecycleFromFramesV2_ACU(leakedChat, '');
       expect(leakedLifecycle.hiddenSheetKeys).toEqual([]);
       expect(leakedLifecycle.hiddenSheetKeys).not.toEqual(assessment.migratedHiddenSheetKeys);
+    });
 
-      const migratedChat = [
+    it('删末楼/重生成上一楼快照（buildCurrentTableArchivePreTailBaseFrame_ACU）：两张同名表均保留且严格回放完整', async () => {
+      const oldRole = makeSheet('角色表', [['1', '旧勇者'], ['2', '隐藏旧行']], { uid: 'sheet_old' });
+      const currentRole = makeSheet('角色表', [['1', '新主角']], { uid: 'sheet_current' });
+      const currentRoleFloor3 = makeSheet('角色表', [['1', '新主角'], ['2', '末楼新增']], { uid: 'sheet_current' });
+      h.chat = [
         aiMsg({
           version: 2,
           checkpoint: {
             kind: 'full',
-            createdAt: 10,
-            reason: 'integrity_repair',
-            data: { mate: { type: 'acu', version: 1 }, sheet_current: currentRole },
+            createdAt: 1,
+            reason: 'init',
+            data: { mate: { type: 'acu', version: 1 }, sheet_old: oldRole },
           },
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
           sheetTimelineEvents: [{
             ordinal: 0,
             checkpoint: {
               kind: 'sheet_full',
               createdAt: 2,
-              reason: 'integrity_repair',
+              reason: 'schema_change',
               sheetKey: 'sheet_old',
               hideSourcePresetName: '旧预设A',
               data: oldRole,
-              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
             },
           }],
           logEntries: [],
         }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 3,
+              reason: 'schema_change',
+              sheetKey: 'sheet_current',
+              data: currentRole,
+              timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [{
+            seq: 1,
+            entryId: 'floor-3-append',
+            createdAt: 4,
+            source: 'manual_fill',
+            targetMessageIndex: 3,
+            aiFloor: 4,
+            filledSheetKeys: ['sheet_current'],
+            changedSheetKeys: ['sheet_current'],
+            groupKeys: [],
+            operations: [{ kind: 'sheet_replace', sheetKey: 'sheet_current', sheet: currentRoleFloor3, reason: 'manual_crud' }],
+          }],
+        }),
       ];
-      const migratedLifecycle = deriveSheetLifecycleFromFramesV2_ACU(migratedChat, '');
-      expect(migratedLifecycle.activeSheetKeys).toEqual(['sheet_current']);
-      expect(migratedLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
-      expect(migratedLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
-      expect(migratedLifecycle.statusBySheetKey.sheet_old?.hideSourcePresetName).toBe('旧预设A');
+
+      const preTail = await buildCurrentTableArchivePreTailBaseFrame_ACU(h.chat, '', 2, { activateAtMessageIndex: 2 });
+      expect(preTail.ok).toBe(true);
+      if (!preTail.ok) return;
+      expect(Object.keys(preTail.fullCheckpoint.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+      expect(preTail.fullCheckpoint.data.sheet_current.content).toEqual(currentRole.content);
+      expect(preTail.hiddenCheckpoints.map(cp => cp.sheetKey)).toEqual(['sheet_old']);
+      expect(preTail.hiddenCheckpoints[0].data.content).toEqual(oldRole.content);
+
+      // 将上一楼快照装回独立帧做严格回放与 lifecycle 验证：活跃表不被同帧 hide 误删，隐藏表完整
+      const singleFrameChat = [
+        aiMsg({
+          version: 2,
+          checkpoint: preTail.fullCheckpoint,
+          sheetTimelineEvents: preTail.hiddenCheckpoints.map((cp, ordinal) => ({ ordinal, checkpoint: cp })),
+          logEntries: [],
+        }),
+      ];
+      clearLiveReplayCache_ACU();
+      const replayed = await loadTableStateFromFramesV2Detailed_ACU(singleFrameChat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(Object.keys(replayed!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+      expect(replayed!.data.sheet_current.content).toEqual(currentRole.content);
+      const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(singleFrameChat, '');
+      expect(lifecycle.activeSheetKeys).toEqual(['sheet_current']);
+      expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+      expect(lifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
     });
   });
 });

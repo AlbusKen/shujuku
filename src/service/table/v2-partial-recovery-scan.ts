@@ -2249,18 +2249,9 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       const logicalCandidate = deepClone_ACU(buildLogicalActiveState());
 
       if (checkpoint.timeline?.kind === 'sheet_hide') {
-        const incoming = deepClone_ACU(checkpoint.data);
-        const resolvedKey = supersedeSameNameSheetForReplay_ACU(
-          logicalCandidate,
-          targetKey,
-          incoming,
-          identity,
-          'k3a-sheet-hide',
-          undefined,
-          undefined,
-          'structure',
-        );
-        if (resolvedKey !== checkpoint.sheetKey) registerReplayKeyRedirect_ACU(identity, checkpoint.sheetKey, resolvedKey);
+        // 与严格回放 / 生命周期推导同口径：只隐藏已登记重定向对应的表键，
+        // 不再跨表键按表名匹配其他活跃表。
+        const resolvedKey = targetKey;
         syncIdentityRedirectsOnTrackers();
         if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
         delete activeHealthyState[resolvedKey];

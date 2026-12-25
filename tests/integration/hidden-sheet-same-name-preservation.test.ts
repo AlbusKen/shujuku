@@ -150,6 +150,11 @@ vi.mock('../../src/service/vector/summary-vector-mirror-fold', () => ({
 import * as stateManager from '../../src/service/runtime/state-manager';
 import { purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
 import {
+  captureCheckpointVaultForCurrentChat_ACU,
+  recoverLostCheckpointsAfterMessageDeletion_ACU,
+  resetCheckpointVault_ACU,
+} from '../../src/service/chat/checkpoint-delete-guard';
+import {
   clearLiveReplayCache_ACU,
   deriveSheetLifecycleFromFramesV2_ACU,
   loadTableStateFromFramesV2Detailed_ACU,
@@ -209,7 +214,7 @@ describe('K4（步骤 3B-4）端到端：同名隐藏表在压缩、正常操作
     resetIntegrationState();
   });
 
-  it('真实压缩流程 purgeOldLayerData_ACU：旧楼层删除后，边界楼层同时保留迁移来的隐藏表旧行与活跃表 checkpoint', async () => {
+  it('真实压缩流程 purgeOldLayerData_ACU（含连续两次压缩）：旧楼层删除后，隐藏表旧行仍可从边界楼层读出，在用的表内容不变', async () => {
     const oldRole = makeRoleSheet('sheet_old', '角色表', [['1', '旧勇者', '来自早期模板'], ['2', '独有隐藏行', '绝不能丢']]);
     const currentRole = makeRoleSheet('sheet_current', '角色表', [['1', '新勇者', '当前活跃数据']]);
 
@@ -254,7 +259,7 @@ describe('K4（步骤 3B-4）端到端：同名隐藏表在压缩、正常操作
       mocks.chat.push(makeAiMsg({}, `AI ${i}`));
     }
 
-    // ── 真实压缩 ──
+    // ── 第一次压缩 ──
     await purgeOldLayerData_ACU();
 
     expect(mocks.saveChatStrict).toHaveBeenCalled();
@@ -265,17 +270,42 @@ describe('K4（步骤 3B-4）端到端：同名隐藏表在压缩、正常操作
     expect(mocks.chat[22].TavernDB_ACU_IsolatedData).toBeUndefined();
     expect(mocks.chat[23].TavernDB_ACU_IsolatedData).toBeDefined();
 
-    // 边界楼层 23 的 full checkpoint 保留了活跃表 sheet_current，且同帧迁移了隐藏表 sheet_old
-    const boundaryFrame = mocks.chat[23].TavernDB_ACU_IsolatedData[''].storageFrame;
-    expect(boundaryFrame.checkpoint?.data?.sheet_current?.content).toEqual(currentRole.content);
-
     clearLiveReplayCache_ACU();
     const afterFirstLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
     expect(afterFirstLifecycle.activeSheetKeys).toEqual(['sheet_current']);
     expect(afterFirstLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
     expect(afterFirstLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
-    // 注：压缩后对边界楼层执行严格回放与二次压缩受 applySheetCheckpointsForReplay_ACU:2108
-    // 对 sheet_hide 跨表键按名删除活跃表阻断（超出本轮禁止改严格回放的范围，见 K4 报告阻断项 1）。
+
+    const afterFirstReplay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(Object.keys(afterFirstReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+    expect(afterFirstReplay!.data.sheet_current.content).toEqual(currentRole.content);
+
+    // ── 追加 25 层后执行第二次压缩 ──
+    for (let i = 25; i < 50; i += 1) {
+      mocks.chat.push(makeAiMsg({}, `AI ${i}`));
+    }
+    await purgeOldLayerData_ACU();
+
+    // 第一次边界楼层 23 也已清理，新边界在 48
+    expect(mocks.chat[23].TavernDB_ACU_IsolatedData).toBeUndefined();
+    expect(mocks.chat[47].TavernDB_ACU_IsolatedData).toBeUndefined();
+    expect(mocks.chat[48].TavernDB_ACU_IsolatedData).toBeDefined();
+
+    clearLiveReplayCache_ACU();
+    const afterSecondLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    expect(afterSecondLifecycle.activeSheetKeys).toEqual(['sheet_current']);
+    expect(afterSecondLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+    expect(afterSecondLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+
+    const afterSecondReplay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(Object.keys(afterSecondReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+    expect(afterSecondReplay!.data.sheet_current.content).toEqual(currentRole.content);
   });
 
   it('正常操作路径 a：换模板先隐藏“角色表”，再经 tableAliases 把活跃“人物表”改名为“角色表”，两张表各自保留', async () => {
@@ -615,5 +645,214 @@ describe('K4 其余使用处核对：活跃表与隐藏表同名并存时的行�
     );
     expect(activeRoleKey).toBeTruthy();
     expect(restoredReplay!.data[activeRoleKey!].content.length).toBeGreaterThan(1);
+  });
+
+  it('checkpoint-delete-guard.ts:375-388：删楼迁移隐藏表后，同名不同键的隐藏表不丢，活跃表不被删', async () => {
+    resetCheckpointVault_ACU();
+    const oldRole = makeRoleSheet('sheet_old', '角色表', [['1', '旧勇者', '隐藏旧行']]);
+    const currentRole = makeRoleSheet('sheet_current', '角色表', [['1', '新勇者', '当前活跃行']]);
+
+    // AI 0 承载 full checkpoint(sheet_current) 与同帧迁移的 sheet_hide(sheet_old)，AI 1 为幸存楼层
+    mocks.chat.push(
+      makeAiMsg({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 10,
+          reason: 'compaction',
+          data: { mate: { type: 'acu', version: 1 }, sheet_current: currentRole },
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'compaction',
+            sheetKey: 'sheet_old',
+            data: oldRole,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }, 'AI 0'),
+      makeAiMsg({}, 'AI 1'),
+    );
+
+    captureCheckpointVaultForCurrentChat_ACU(mocks.chat);
+    // 删除承载根与隐藏表的 AI 0
+    mocks.chat.splice(0, 1);
+
+    const recovery = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(recovery.recovered).toBe(true);
+    expect(recovery.graftedCount).toBeGreaterThan(0);
+
+    clearLiveReplayCache_ACU();
+    const afterReplay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(Object.keys(afterReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+    expect(afterReplay!.data.sheet_current.content).toEqual(currentRole.content);
+
+    const afterLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    expect(afterLifecycle.activeSheetKeys).toEqual(['sheet_current']);
+    expect(afterLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+    expect(afterLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+  });
+
+  it('只测量：两张同名不同键的表先后都被隐藏（同 row_id=1 内容不同），再切回含该表名模板后的实际恢复与隐藏残留', async () => {
+    const firstHidden = makeRoleSheet('sheet_a', '角色表', [['1', '早期勇者A', '来自第一次隐藏']]);
+    const secondHidden = makeRoleSheet('sheet_b', '角色表', [['1', '较晚勇者B', '来自第二次隐藏']]);
+    const otherSheet = makeRoleSheet('sheet_other', '背包', [['1', '铁剑', '保留表']], { orderNo: 1 });
+
+    mocks.chat.push(
+      makeAiMsg({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_a: firstHidden, sheet_other: otherSheet },
+        },
+      }, 'AI 0'),
+      makeAiMsg({
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_a',
+            data: firstHidden,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }, 'AI 1'),
+      makeAiMsg({
+        sheetTimelineEvents: [
+          {
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 3,
+              reason: 'schema_change',
+              sheetKey: 'sheet_b',
+              data: secondHidden,
+              timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+            },
+          },
+          {
+            ordinal: 1,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 4,
+              reason: 'schema_change',
+              sheetKey: 'sheet_b',
+              data: secondHidden,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 2, afterSeq: 0 },
+            },
+          },
+        ],
+      }, 'AI 2'),
+    );
+
+    const beforeLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    expect(beforeLifecycle.hiddenSheetKeys).toEqual(['sheet_a', 'sheet_b']);
+
+    const restoreRes = await applyChatTemplateSnapshotWithReconciliation_ACU({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_tpl_role: makeRoleSheet('sheet_tpl_role', '角色表', [], { orderNo: 0 }),
+      sheet_tpl_other: makeRoleSheet('sheet_tpl_other', '背包', [], { orderNo: 1 }),
+    }, {
+      source: 'ui',
+      presetName: '切回角色表',
+    });
+    expect(restoreRes.saved).toBe(true);
+
+    clearLiveReplayCache_ACU();
+    const afterReplay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    const afterLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    const activeRoleKey = Object.keys(afterReplay!.data).find(
+      k => k.startsWith('sheet_') && afterReplay!.data[k]?.name === '角色表',
+    )!;
+    // 测量记录（不修改 reconciler/persist）：
+    // 1. 恢复后的活跃表为 sheet_a，但同 row_id=1 的行被 mergeLegacySheetIdentities_ACU 覆盖为较晚的 sheet_b（较晚勇者B）
+    // 2. sheet_b 未被移除仍留在 hiddenSheetKeys 中（内容同样为较晚勇者B）；早期勇者A 已在同 row_id 合并时丢失
+    expect(activeRoleKey).toBe('sheet_a');
+    expect(afterReplay!.data.sheet_a.content).toEqual(secondHidden.content);
+    expect(afterLifecycle.activeSheetKeys).toEqual(['sheet_a', 'sheet_other']);
+    expect(afterLifecycle.hiddenSheetKeys).toEqual(['sheet_b']);
+    expect(afterLifecycle.statusBySheetKey.sheet_b?.restoreSourceData?.content).toEqual(secondHidden.content);
+  });
+
+  it('正常操作路径 c（导入 JSON data_replace + 压缩固化）：旧表隐藏后导入同名不同键表，压缩后两张表各自保留', async () => {
+    const oldRole = makeRoleSheet('sheet_old', '角色表', [['1', '旧角色', '已隐藏旧行']]);
+    const importedRole = makeRoleSheet('sheet_imported', '角色表', [['1', '导入角色', '来自JSON导入']]);
+
+    mocks.chat.push(
+      makeAiMsg({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_old: oldRole },
+        },
+      }, 'AI 0'),
+      makeAiMsg({
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_old',
+            data: oldRole,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }, 'AI 1'),
+    );
+    for (let i = 2; i < 25; i += 1) {
+      mocks.chat.push(makeAiMsg({}, `AI ${i}`));
+    }
+
+    // 模拟 table-import-service.ts:169：已有 full checkpoint 时以 data_replace(reason='import') 落盘同名不同键的表
+    const importData = { mate: { type: 'acu', version: 1 }, sheet_imported: importedRole };
+    const importRes = await persistTableMutationLogV2_ACU({
+      source: 'import',
+      afterData: importData,
+      operations: [{ kind: 'data_replace', data: JSON.parse(JSON.stringify(importData)), reason: 'import' }],
+      filledSheetKeys: ['sheet_imported'],
+      candidateChangedSheetKeys: ['sheet_imported'],
+      groupKeys: [],
+      targetMessageIndex: 2,
+      isolationKey: '',
+      transactionContext: {
+        baseRevision: null,
+        writeSet: [{ kind: 'all' }],
+        assertFresh: vi.fn(),
+        runCommit: vi.fn(async (task: () => any) => task()),
+      } as any,
+      strictSave: true,
+    });
+    expect(importRes.saved).toBe(true);
+
+    // 触发真实压缩：边界楼层 23 固化为 full checkpoint(sheet_imported) + 迁移 sheet_hide(sheet_old)
+    await purgeOldLayerData_ACU();
+    expect(mocks.chat[0].TavernDB_ACU_IsolatedData).toBeUndefined();
+    expect(mocks.chat[1].TavernDB_ACU_IsolatedData).toBeUndefined();
+
+    clearLiveReplayCache_ACU();
+    const afterLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    expect(afterLifecycle.activeSheetKeys).toEqual(['sheet_imported']);
+    expect(afterLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+    expect(afterLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+
+    const afterReplay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(Object.keys(afterReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_imported']);
+    expect(afterReplay!.data.sheet_imported.content).toEqual(importedRole.content);
   });
 });

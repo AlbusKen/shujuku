@@ -2134,12 +2134,12 @@ async function applySheetCheckpointsForReplay_ACU(
   const candidate = deepClone_ACU(state);
   for (const checkpoint of checkpoints) {
     if (checkpoint.timeline?.kind === 'sheet_hide') {
-      const key = supersedeSameNameSheetForReplay_ACU(
-        candidate, redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey), deepClone_ACU(checkpoint.data),
-        identity, 'sheet_hide', context, metrics, 'structure',
-      );
-      if (identity && key !== checkpoint.sheetKey) registerReplayKeyRedirect_ACU(identity, checkpoint.sheetKey, key);
-      delete candidate[key];
+      // hide 只删除已登记重定向后的表键，不再跨表键按表名匹配活跃表，
+      // 与 deriveSheetLifecycleFromFramesV2_ACU 保持同一口径。
+      const targetKey = redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey);
+      if (Object.prototype.hasOwnProperty.call(candidate, targetKey)) {
+        delete candidate[targetKey];
+      }
     } else {
       // 模板结构事件按名保留数据；普通单表快照仍保留显式数据替换语义。
       const sheet = deepClone_ACU(checkpoint.data);
