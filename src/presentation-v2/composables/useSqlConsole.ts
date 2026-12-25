@@ -148,7 +148,10 @@ export function useSqlConsole() {
     try {
       const provider = await ensureStorageProviderReady_ACU();
       if (isSqlConsoleQuery(sql)) {
-        const queryResult = provider.executeQuery(resolveCurrentRuntimeReadSql_ACU(sql).sql);
+        const resolvedSql = resolveCurrentRuntimeReadSql_ACU(sql).sql;
+        const queryResult = typeof provider.executeQueryRecoverable_ACU === 'function'
+          ? await provider.executeQueryRecoverable_ACU(resolvedSql)
+          : provider.executeQuery(resolvedSql);
         const elapsedMs = (performance.now() - startTime).toFixed(1);
         result.value = {
           ...emptyResult(),

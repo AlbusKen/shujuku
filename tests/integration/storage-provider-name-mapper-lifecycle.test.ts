@@ -24,6 +24,8 @@ let mockCurrentJsonTableData: any = null;
 vi.mock('../../src/service/runtime/state-manager', () => ({
   get currentJsonTableData_ACU() { return mockCurrentJsonTableData; },
   _set_currentJsonTableData_ACU: vi.fn((v: any) => { mockCurrentJsonTableData = v; }),
+  currentChatFileIdentifier_ACU: 'test-chat',
+  getCurrentIsolationKey_ACU: () => '',
 }));
 
 vi.mock('../../src/service/table/table-service', () => ({

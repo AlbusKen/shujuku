@@ -158,7 +158,10 @@ export async function executeSql(sql: string, $resultArea: any, $execStatus: any
 
         if (isSelect) {
             // SELECT 查询
-            const result = provider.executeQuery(resolveCurrentRuntimeReadSql_ACU(sql).sql);
+            const resolvedSql = resolveCurrentRuntimeReadSql_ACU(sql).sql;
+            const result = typeof provider.executeQueryRecoverable_ACU === 'function'
+                ? await provider.executeQueryRecoverable_ACU(resolvedSql)
+                : provider.executeQuery(resolvedSql);
             const elapsed = (performance.now() - startTime).toFixed(1);
 
             // 记录历史

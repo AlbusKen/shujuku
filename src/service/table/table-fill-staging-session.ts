@@ -6,7 +6,7 @@ import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers
 import { parseAndApplyTableEditsToData_ACU } from '../ai/prompt-builder';
 import { getCurrentStorageMode, isSqliteMode } from './storage-mode';
 import { createDetachedSqlTableService_ACU } from './table-storage-strategy';
-import type { SqlTableService } from './sql-table-service';
+import { SqliteWasmRecoveryAbortedError_ACU, type SqlTableService } from './sql-table-service';
 import {
   assembleBucketWorkingView_ACU,
   mergeTargetOverlayFromBucket_ACU,
@@ -112,11 +112,24 @@ export function createTableFillStagingSession_ACU(
           }
           const stale = assertScope('afterLoad');
           if (stale) { await releaseDetached(); return stale; }
-          const parseResult = detachedProvider.applyEditsWithSystemRowIds(
-            input.sqlTexts,
-            input.updateMode,
-            input.sqlApplyScope,
-          );
+          const parseResult = typeof detachedProvider.applyEditsWithSystemRowIdsRecoverable_ACU === 'function'
+            ? await detachedProvider.applyEditsWithSystemRowIdsRecoverable_ACU(
+              input.sqlTexts,
+              input.updateMode,
+              input.sqlApplyScope,
+              {
+                expectedChatKey: String(run.chatKey || ''),
+                expectedIsolationKey: String(run.isolationKey || ''),
+                fallbackData: workingView as TableDataObject_ACU,
+              },
+            )
+            : detachedProvider.applyEditsWithSystemRowIds(
+              input.sqlTexts,
+              input.updateMode,
+              input.sqlApplyScope,
+            );
+          const staleAfterApply = assertScope('afterApply');
+          if (staleAfterApply) { await releaseDetached(); return staleAfterApply; }
           if (!parseResult?.success || !parseResult.tableData) {
             await releaseDetached();
             return {
@@ -175,10 +188,11 @@ export function createTableFillStagingSession_ACU(
         return { ok: true, overlay: run.overlay, tableData: workingTableData };
       } catch (error: any) {
         await releaseDetached();
+        const isPreconditionAbort = error instanceof SqliteWasmRecoveryAbortedError_ACU;
         return {
           ok: false,
           error: error?.message || String(error),
-          errorCategory: 'infrastructure',
+          errorCategory: isPreconditionAbort ? 'precondition' : 'infrastructure',
         };
       }
     },
