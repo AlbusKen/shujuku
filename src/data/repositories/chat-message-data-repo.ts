@@ -5,7 +5,7 @@
  * 纯数据层：不包含业务逻辑（合并策略、优先级判断等在 service/ 层）。
  *
  * 设计决策：
- * 1. 纯函数导出（与 isolation-repo.ts、profile-repo.ts 风格一致）
+ * 1. 纯函数导出（与 profile-repo.ts 风格一致）
  * 2. 隔离配置作为参数传入（不引用 service 层的 state-manager）
  * 3. 不包含业务逻辑（不做合并策略、不做优先级判断，只做字段级 CRUD）
  * 4. 统一处理 string/object 格式（IsolatedData 可能是 JSON 字符串）
@@ -1844,6 +1844,22 @@ export function clearTableFieldsForIsolation_ACU(
 // 辅助类
 // ════════════════════════════════════════════════════════════════
 
+function hasV2StorageFrameTableData_ACU(tagData: any): boolean {
+    const frame = tagData?.storageFrame;
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return false;
+    if (frame.checkpoint && typeof frame.checkpoint === 'object') return true;
+    if (
+        frame.perSheetCheckpoints
+        && typeof frame.perSheetCheckpoints === 'object'
+        && Object.keys(frame.perSheetCheckpoints).some(k => k.startsWith('sheet_'))
+    ) {
+        return true;
+    }
+    if (Array.isArray(frame.sheetTimelineEvents) && frame.sheetTimelineEvents.length > 0) return true;
+    if (Array.isArray(frame.logEntries) && frame.logEntries.length > 0) return true;
+    return false;
+}
+
 /**
  * 检查消息是否包含任何表格数据（新版或旧版）。
  * 可选传入 isolationKey 和 isolationConfig 来限定检查范围。
@@ -1860,10 +1876,13 @@ export function hasAnyTableData_ACU(
 ): boolean {
     if (!msg) return false;
 
-    // 检查新版 IsolatedData
-    if (isolationKey) {
+    // 检查新版 IsolatedData（空串 '' 是合法默认槽位，不得按 falsy 跳过）
+    if (isUsableIsolationSlotKey_ACU(isolationKey)) {
         const tagData = readIsolatedTagData_ACU(msg, isolationKey);
         if (tagData?.independentData && Object.keys(tagData.independentData).some(k => k.startsWith('sheet_'))) {
+            return true;
+        }
+        if (hasV2StorageFrameTableData_ACU(tagData)) {
             return true;
         }
     } else {

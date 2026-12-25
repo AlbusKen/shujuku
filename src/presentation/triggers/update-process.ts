@@ -90,9 +90,9 @@ function buildLegacyCheckpointFloorsLabel_ACU(): string {
         const checkpoints = collectV2CheckpointFloorsFromChat_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
         return checkpoints.length > 0
             ? checkpoints.map(item => `AI 第 ${item.aiFloor} 层（${formatLegacyCheckpointReasonLabel_ACU(item.reason)}）`).join('、')
-            : '当前隔离标签暂无 full checkpoint';
+            : '当前聊天暂无 full checkpoint';
     } catch {
-        return '当前隔离标签暂无 full checkpoint';
+        return '当前聊天暂无 full checkpoint';
     }
 }
 

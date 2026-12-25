@@ -710,7 +710,7 @@ function findBlockingBackupRestoreArtifacts_ACU(
     }
     const tagData = readIsolatedTagData_ACU(message, isolationKey);
     if (isLegacyV1TagData_ACU(tagData)) {
-      record(messageIndex, '存在旧版 V1 隔离域表格数据');
+      record(messageIndex, '存在旧版 V1 表格数据');
     } else if (hasV2TableHistoryEvidence_ACU(tagData) && !isV2TagData_ACU(tagData)) {
       record(messageIndex, '存在 V2 历史痕迹但不是合法 V2 帧');
     } else if (isV2TagData_ACU(tagData)) {
@@ -1290,7 +1290,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
   const capturedScope = captureChatOperationScope_ACU(chat, isolationKey);
   const capturedChatKey = capturedScope.chatKey;
   const frames = getFrames_ACU(chat, isolationKey);
-  if (frames.length === 0) return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '当前隔离标识下不存在 V2 历史数据帧。' } };
+  if (frames.length === 0) return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '当前聊天不存在 V2 历史数据帧。' } };
   const latestFull = [...frames].reverse().find(item => item.frame.checkpoint?.kind === 'full');
   if (latestFull?.frame.checkpoint) {
     // 单根不变量：同一隔离键下同一时刻只能存在一个 full checkpoint。
@@ -1532,7 +1532,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
           isolationKey,
           sourceMessageIndex: blockingArtifacts[0].messageIndex,
           requiresConfirmation: false,
-          message: `当前隔离域存在未合并/异常的现存历史数据（${detail}），不能直接从旧恢复备份覆盖还原；请先到「数据管理」页导出原始数据帧备份后再排查。`,
+          message: `当前聊天存在未合并/异常的现存历史数据（${detail}），不能直接从旧恢复备份覆盖还原；请先到「数据管理」页导出原始数据帧备份后再排查。`,
         },
       };
     }
@@ -2450,7 +2450,7 @@ function scanArchiveUnreadableRecords_ACU(
         const record: CurrentTableArchiveUnreadableRecord_ACU = {
           messageIndex,
           aiFloor,
-          reason: '该楼层的隔离域槽位数据不是有效对象，无法解析',
+          reason: '该楼层的表格数据槽不是有效对象，无法解析',
           attributable: false,
         };
         unreadableOldRecords.push(record);
@@ -2794,7 +2794,7 @@ export async function prepareCurrentTableArchive_ACU(
         unreadableSheets: trailingScan.atOrAfterRootUnreadable,
       });
     }
-    return reject('no_v2_history', '当前隔离标识下没有带表格历史痕迹的 AI 回复，未生成新存档计划。');
+    return reject('no_v2_history', '当前聊天没有带表格历史痕迹的 AI 回复，未生成新存档计划。');
   }
 
   const targetAiFloor = countAiFloorInChat_ACU(chat, targetMessageIndex);
@@ -3358,7 +3358,7 @@ export async function commitPreparedCurrentTableArchive_ACU(
     return {
       status: 'commit_failed_rolled_back',
       planId,
-      error: '建立新存档前聊天或隔离标识已切换，已取消写入。',
+      error: '建立新存档前已切换聊天，已取消写入。',
       scopeChanged: true,
       scopeChangeKind: kind,
     };
@@ -3396,8 +3396,8 @@ export async function commitPreparedCurrentTableArchive_ACU(
     candidateChat: built.candidateChat,
     checkUnchanged: () => archivePlanChatUnchanged_ACU(plan),
     deletePlan: () => { currentTableArchivePlans_ACU.delete(planId); },
-    scopeChangedBeforeLockError: '建立新存档前聊天或隔离标识已切换，已取消写入。',
-    scopeChangedInLockError: '等待写入锁期间聊天或隔离标识已切换，已取消写入。',
+    scopeChangedBeforeLockError: '建立新存档前已切换聊天，已取消写入。',
+    scopeChangedInLockError: '等待写入锁期间已切换聊天，已取消写入。',
     postSaveScopeChangedError: kind => (kind === 'isolation'
       ? '原聊天新存档已保存，但期间隔离标识已切换，未改动当前视图。'
       : '原聊天新存档已保存，但期间聊天已切换，未改动当前聊天状态。'),

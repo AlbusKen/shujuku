@@ -155,6 +155,36 @@ describe('purgeCurrentChatDatabaseState_ACU', () => {
     expect(mocks.safeGc).toHaveBeenCalledWith({ scopeHints: [scope] });
   });
 
+  it('manifest.isolationKey 为空串（默认槽位）时规范化为 default 并登记清理范围；缺失 isolationKey 时仍不登记', async () => {
+    const defaultManifest = { indexId: 'v-default', chatKey: 'chat-1', isolationKey: '', sourceTableKey: 'sheet_summary' };
+    mocks.chat = [{ TavernDB_ACU_IsolatedData: { '': { summaryVectorIndexManifest: defaultManifest } } }];
+
+    const result = await purgeCurrentChatDatabaseState_ACU();
+
+    expect(result.saved).toBe(true);
+    const expectedScope = { chatKey: 'chat-1', isolationKey: 'default', sourceTableKey: 'sheet_summary' };
+    expect(mocks.clearHotCache).toHaveBeenCalledWith(expectedScope);
+    expect(mocks.clearFlushTasks).toHaveBeenCalledWith(expectedScope);
+    expect(mocks.safeGc).toHaveBeenCalledWith({ scopeHints: [expectedScope] });
+
+    // 未提供 isolationKey 的不完整 manifest 仍只删显式引用资源，不猜测 scope
+    vi.clearAllMocks();
+    mocks.saveStrict.mockResolvedValue(undefined);
+    mocks.transaction.mockImplementation((_options: any, task: any) => task());
+    mocks.deleteVector.mockResolvedValue(undefined);
+    mocks.safeGc.mockResolvedValue({ failedDeletes: [] });
+    mocks.loadOrCreate.mockResolvedValue({ loaded: true, source: 'initialized' });
+    const incompleteManifest = { indexId: 'v-missing', chatKey: 'chat-1', sourceTableKey: 'sheet_summary' };
+    mocks.chat = [{ TavernDB_ACU_IsolatedData: { '': { summaryVectorIndexManifest: incompleteManifest } } }];
+
+    const incompleteResult = await purgeCurrentChatDatabaseState_ACU();
+    expect(incompleteResult.saved).toBe(true);
+    expect(mocks.deleteVector).toHaveBeenCalledWith(incompleteManifest);
+    expect(mocks.clearHotCache).not.toHaveBeenCalled();
+    expect(mocks.clearFlushTasks).not.toHaveBeenCalled();
+    expect(mocks.safeGc).not.toHaveBeenCalled();
+  });
+
   it('purge 成功后回落全局模板：先清 runtime 再 loadOrCreate，native 模式不 reloadStorageProvider，并广播模板变更', async () => {
     mocks.chat = [{ TavernDB_ACU_Data: { sheet_0: {} } }];
     const result = await purgeCurrentChatDatabaseState_ACU();

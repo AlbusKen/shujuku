@@ -396,7 +396,7 @@ export async function commitSeedMigration_ACU(
     return {
       status: 'committed_postcondition_failed',
       planId,
-      error: '原聊天迁移已保存，但保存后聊天或隔离标识已切换，已跳过后续重载。',
+      error: '原聊天迁移已保存，但保存后聊天已切换，已跳过后续重载。',
       appliedActions,
     };
   }
@@ -409,7 +409,7 @@ export async function commitSeedMigration_ACU(
         return {
           status: 'committed_postcondition_failed',
           planId,
-          error: '原聊天迁移已保存，但 SQLite 重载期间聊天或隔离标识已切换。',
+          error: '原聊天迁移已保存，但 SQLite 重载期间聊天已切换。',
           appliedActions,
         };
       }
@@ -463,7 +463,7 @@ export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMig
     return {
       status: 'committed_postcondition_failed',
       planId,
-      error: '原聊天回滚已保存，但保存后聊天或隔离标识已切换，已跳过后续重载。',
+      error: '原聊天回滚已保存，但保存后聊天已切换，已跳过后续重载。',
     };
   }
 
@@ -474,7 +474,7 @@ export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMig
         return {
           status: 'committed_postcondition_failed',
           planId,
-          error: '原聊天回滚已保存，但 SQLite 重载期间聊天或隔离标识已切换。',
+          error: '原聊天回滚已保存，但 SQLite 重载期间聊天已切换。',
         };
       }
     }

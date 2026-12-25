@@ -2675,7 +2675,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
     }, async () => {
         if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
             logDebug_ACU(`[追平锚点预检] blocked：执行前聊天或隔离标识已切换（target=${targetMessageIndex}, isolationKey=[${isolationKey || '无标签'}]）。`);
-            return { status: 'blocked', error: '手动追平锚点预检执行前聊天或隔离标识已切换，已取消写入。' };
+            return { status: 'blocked', error: '手动追平锚点预检执行前聊天已切换，已取消写入。' };
         }
         const chat = getChatArray_ACU();
         if (!Array.isArray(chat) || chat.length === 0) {
@@ -2746,7 +2746,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         }
         if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
             logDebug_ACU(`[追平锚点预检] blocked：移动前 replay 校验期间聊天或隔离标识已切换（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: '手动追平锚点移动前校验期间聊天或隔离标识已切换，已取消写入。' };
+            return { status: 'blocked', error: '手动追平锚点移动前校验期间聊天已切换，已取消写入。' };
         }
         if (!replayBefore || replayBefore.requiresCheckpointConvergence || replayBefore.compatibilityRepairs?.length) {
             logDebug_ACU(`[追平锚点预检] blocked：移动前 replay 依赖兼容修复（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}, convergence=${replayBefore?.requiresCheckpointConvergence}, repairs=${replayBefore?.compatibilityRepairs?.length || 0}）。`);
@@ -2803,7 +2803,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         }
         if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
             logDebug_ACU(`[追平锚点预检] blocked：锚点前移写入前聊天或隔离标识已切换（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: '手动追平锚点前移写入前聊天或隔离标识已切换，已取消写入。' };
+            return { status: 'blocked', error: '手动追平锚点前移写入前聊天已切换，已取消写入。' };
         }
         if (!replayAfter || replayAfter.requiresCheckpointConvergence || replayAfter.compatibilityRepairs?.length
             || getTableDataFingerprint_ACU(replayBefore.data) !== getTableDataFingerprint_ACU(replayAfter.data)) {
@@ -2830,7 +2830,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         let rollbackSwipePatches: (() => void) | null = null;
         try {
             if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
-                return { status: 'blocked', error: '手动追平锚点前移保存前聊天或隔离标识已切换，已取消保存。' };
+                return { status: 'blocked', error: '手动追平锚点前移保存前聊天已切换，已取消保存。' };
             }
             for (const { messageIndex } of affectedMessages) {
                 chat[messageIndex].TavernDB_ACU_IsolatedData = candidateChat[messageIndex].TavernDB_ACU_IsolatedData;
@@ -3351,7 +3351,7 @@ async function clearTableDataAtFloorsCore_ACU(
     const isolationKey = getCurrentIsolationKey_ACU();
     const effectiveScope = operationScope ?? captureChatOperationScope_ACU(chat, isolationKey);
     if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
-        throw new Error('清空楼层执行前聊天或隔离标识已切换，已取消清理。');
+        throw new Error('清空楼层执行前聊天已切换，已取消清理。');
     }
     const isolationConfig = {
         enabled: settings_ACU.dataIsolationEnabled,
@@ -3380,7 +3380,7 @@ async function clearTableDataAtFloorsCore_ACU(
 
     for (const idx of targetMessageIndices) {
         if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
-            throw new Error('清空楼层期间聊天或隔离标识已切换，已取消清理。');
+            throw new Error('清空楼层期间聊天已切换，已取消清理。');
         }
         if (idx < 0 || idx >= candidateChat.length) continue;
         const msg = candidateChat[idx];
@@ -3397,7 +3397,7 @@ async function clearTableDataAtFloorsCore_ACU(
                 onManifest: manifest => vectorManifestsToDeleteAfterCommit.push(manifest),
             });
             if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
-                throw new Error('清空楼层收集外置向量引用期间聊天或隔离标识已切换，已取消清理。');
+                throw new Error('清空楼层收集外置向量引用期间聊天已切换，已取消清理。');
             }
             if (vectorCollected) {
                 logDebug_ACU(`[清空楼层] 已记录消息索引 ${idx} 上的交火向量索引外置文件引用，待保存成功后回收。`);
@@ -3411,7 +3411,7 @@ async function clearTableDataAtFloorsCore_ACU(
 
     if (clearedCount > 0) {
         if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
-            throw new Error('清空楼层保存前聊天或隔离标识已切换，已取消保存。');
+            throw new Error('清空楼层保存前聊天已切换，已取消保存。');
         }
         const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
             beforeChat: beforeSwipeChat,
@@ -3457,7 +3457,7 @@ export async function clearTableDataAtFloors_ACU(targetMessageIndices: number[],
         maintenanceMode: 'exclusive',
     }, () => {
         if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
-            throw new Error('清空楼层执行前聊天或隔离标识已切换，已取消清理。');
+            throw new Error('清空楼层执行前聊天已切换，已取消清理。');
         }
         return clearTableDataAtFloorsCore_ACU(targetMessageIndices, targetSheetKeys, operationScope);
     });
@@ -3479,7 +3479,7 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(
     const isolationKey = getCurrentIsolationKey_ACU();
     const effectiveScope = operationScope ?? captureChatOperationScope_ACU(chat, isolationKey);
     if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
-        throw new Error('手动重填预清理执行前聊天或隔离标识已切换，已取消清理。');
+        throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
     }
     const targetAliases = resolveSheetIdentityAliasesForClear_ACU(chat, isolationKey, targetSheetKeys, '手动重填预清理');
     const purgeSheetKeys = targetAliases.sheetKeys;
@@ -3499,7 +3499,7 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(
 
     for (const idx of targetMessageIndices) {
         if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
-            throw new Error('手动重填预清理期间聊天或隔离标识已切换，已取消清理。');
+            throw new Error('手动重填预清理期间聊天已切换，已取消清理。');
         }
         if (idx < 0 || idx >= candidateChat.length) continue;
         const msg = candidateChat[idx];
@@ -3516,7 +3516,7 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(
                 onManifest: manifest => vectorManifestsToDeleteAfterCommit.push(manifest),
             });
             if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
-                throw new Error('手动重填预清理收集外置向量引用期间聊天或隔离标识已切换，已取消清理。');
+                throw new Error('手动重填预清理收集外置向量引用期间聊天已切换，已取消清理。');
             }
             if (vectorCollected) {
                 logDebug_ACU(`[手动重填预清理] 已记录消息索引 ${idx} 上的交火向量索引外置文件引用，待保存成功后回收。`);
@@ -3529,7 +3529,7 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(
     }
 
     if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
-        throw new Error('手动重填预清理完成前聊天或隔离标识已切换，已取消保存。');
+        throw new Error('手动重填预清理完成前聊天已切换，已取消保存。');
     }
 
     const residueSummary = {
@@ -3578,7 +3578,7 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(
     }
     if (clearedCount > 0) {
         if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
-            throw new Error('手动重填预清理保存前聊天或隔离标识已切换，已取消保存。');
+            throw new Error('手动重填预清理保存前聊天已切换，已取消保存。');
         }
         const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
             beforeChat: beforeSwipeChat,
@@ -3625,7 +3625,7 @@ export async function clearManualRefillIncrementalDataInRange_ACU(targetMessageI
         maintenanceMode: 'exclusive',
     }, () => {
         if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
-            throw new Error('手动重填预清理执行前聊天或隔离标识已切换，已取消清理。');
+            throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
         }
         return clearManualRefillIncrementalDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope);
     });

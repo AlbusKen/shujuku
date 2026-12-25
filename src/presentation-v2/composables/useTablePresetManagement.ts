@@ -167,7 +167,7 @@ export function useTablePresetManagement() {
       if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
         return {
           saved: false,
-          error: '操作期间已切换聊天或隔离标识，已取消模板变更（未写入当前聊天）。',
+          error: '操作期间已切换聊天，已取消模板变更（未写入当前聊天）。',
         };
       }
       const buildOptions = () => ({
@@ -205,7 +205,7 @@ export function useTablePresetManagement() {
     if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
       return {
         saved: false,
-        error: '确认期间已切换聊天或隔离标识，已取消模板变更（未写入当前聊天）。',
+        error: '确认期间已切换聊天，已取消模板变更（未写入当前聊天）。',
       };
     }
     return applyWithSingleStaleRetry(true);
@@ -242,7 +242,7 @@ export function useTablePresetManagement() {
       const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(guideData, 'switch-template');
       if (!guard.success) return;
       if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-        toast.warning('操作期间已切换聊天或隔离标识，已取消切换预设（未写入当前聊天）。');
+        toast.warning('操作期间已切换聊天，已取消切换预设（未写入当前聊天）。');
         return;
       }
       const result = await applyPresetWithDestructiveConfirmAndRetry(normalized, {
@@ -258,7 +258,7 @@ export function useTablePresetManagement() {
         return;
       }
       if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-        toast.warning('预设已保存到原聊天，但期间已切换聊天或隔离标识，已跳过打开可视化编辑器。');
+        toast.warning('预设已保存到原聊天，但期间已切换聊天，已跳过打开可视化编辑器。');
         return;
       }
       const opened = await openVisualizerSurface_ACU({ source: 'v2-shell' });
@@ -283,7 +283,7 @@ export function useTablePresetManagement() {
         const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
         if (!guard.success) return;
         if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-          toast.warning('操作期间已切换聊天或隔离标识，已取消设为全局默认（未写入当前聊天）。');
+          toast.warning('操作期间已切换聊天，已取消设为全局默认（未写入当前聊天）。');
           return;
         }
       }

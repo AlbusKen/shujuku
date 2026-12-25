@@ -221,7 +221,7 @@ export   async function deleteImportedEntries_ACU() {
           if (deletedCount > 0) {
               showToastr_ACU('success', `成功删除了 ${deletedCount} 个外部导入注入的条目。`, { acuToastCategory: ACU_TOAST_CATEGORY_ACU.IMPORT });
           } else {
-              showToastr_ACU('info', `在世界书 "${targetLorebook}" 中没有找到符合当前标识的外部导入条目。`, { acuToastCategory: ACU_TOAST_CATEGORY_ACU.IMPORT });
+              showToastr_ACU('info', `在世界书 "${targetLorebook}" 中没有找到可清理的外部导入条目。`, { acuToastCategory: ACU_TOAST_CATEGORY_ACU.IMPORT });
           }
       } catch(error) {
           logError_ACU('Failed to delete imported entries:', error);

@@ -126,7 +126,7 @@ describe('runTableUpdateCommit_ACU migration gate', () => {
     expect(result).toMatchObject({
       success: false,
       errorCategory: 'precondition',
-      error: expect.stringContaining('聊天或隔离标识已切换'),
+      error: expect.stringContaining('聊天已切换'),
     });
     expect(mocks.transaction).not.toHaveBeenCalled();
     expect(apply).not.toHaveBeenCalled();
@@ -564,7 +564,7 @@ describe('runTableUpdateCommit_ACU stage_only 判别联合（计划 5.3）', () 
     expect(result).toMatchObject({
       success: false,
       errorCategory: 'precondition',
-      error: expect.stringContaining('聊天或隔离标识已切换'),
+      error: expect.stringContaining('聊天已切换'),
     });
     expect(mocks.persist).not.toHaveBeenCalled();
     expect(mocks.setCurrentData).not.toHaveBeenCalled();

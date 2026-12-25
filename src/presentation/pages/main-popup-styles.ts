@@ -990,13 +990,6 @@ export const MAIN_POPUP_CSS_ACU = `
                             min-width: 0;
                             justify-content: center;
                         }
-                        #${POPUP_ID_ACU} #acu-tab-datamgmt .acu-data-isolation-row {
-                            flex-direction: column;
-                            align-items: stretch !important;
-                        }
-                        #${POPUP_ID_ACU} #acu-tab-datamgmt .acu-data-isolation-row > button {
-                            width: 100%;
-                        }
                         #${POPUP_ID_ACU} .button-group.acu-data-mgmt-buttons button,
                         #${POPUP_ID_ACU} .button-group.acu-data-mgmt-buttons .button {
                             height: auto !important;

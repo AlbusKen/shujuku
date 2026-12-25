@@ -288,7 +288,7 @@ function assertExpectedCommitScope_ACU(options: RunTableUpdateCommitOptions_ACU,
   const expectedIsolationKey = String(options.isolationKey ?? currentIsolationKey);
   if (currentChatKey !== expectedChatKey || currentIsolationKey !== expectedIsolationKey) {
     throw new TableUpdateCommitError_ACU(
-      `[TableUpdateCommit] ${options.reason}: ${phase} 检测到聊天或隔离标识已切换，已拒绝提交。请在当前聊天重新执行填表。`,
+      `[TableUpdateCommit] ${options.reason}: ${phase} 检测到聊天已切换，已拒绝提交。请在当前聊天重新执行填表。`,
       'precondition',
     );
   }

@@ -58,7 +58,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
   const recoveryGuard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(guideData, 'switch-template');
   if (!recoveryGuard.success) return false;
   if (!isScopeCurrent()) {
-    toast.warning('操作期间已切换聊天或隔离标识，已取消跟随全局模板（未写入当前聊天）。');
+    toast.warning('操作期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。');
     return false;
   }
 
@@ -66,7 +66,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
     if (!isScopeCurrent()) {
       return {
         saved: false,
-        error: '操作期间已切换聊天或隔离标识，已取消跟随全局模板（未写入当前聊天）。',
+        error: '操作期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。',
       };
     }
     const firstAttempt = await followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal });
@@ -91,7 +91,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
       });
       if (!confirmed) return false;
       if (!isScopeCurrent()) {
-        toast.warning('确认期间已切换聊天或隔离标识，已取消跟随全局模板（未写入当前聊天）。');
+        toast.warning('确认期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。');
         return false;
       }
       result = await applyWithSingleStaleRetry(true);
@@ -140,7 +140,7 @@ export async function promptFollowGlobalAfterSetDefault_ACU({
   });
   if (!confirmed) return false;
   if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-    toast.warning('确认期间已切换聊天或隔离标识，已取消清除模板覆盖。');
+    toast.warning('确认期间已切换聊天，已取消清除模板覆盖。');
     return false;
   }
   return runFollowGlobalTemplateFlow_ACU({ dialogStore, toast, signal });

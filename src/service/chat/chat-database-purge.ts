@@ -245,12 +245,14 @@ async function cleanupVectorManifestsFromSnapshots_ACU(
                     if (!seen.has(key)) {
                         seen.add(key);
                         manifests.push(manifest);
-                        const isolationKey = String(manifest.isolationKey ?? '').trim();
+                        const hasExplicitIsolationKey = typeof manifest.isolationKey === 'string'
+                            && (manifest.isolationKey === '' || manifest.isolationKey.trim().length > 0);
                         const sourceTableKey = String(manifest.sourceTableKey ?? '').trim();
                         const chatKey = String(manifest.chatKey ?? '').trim() || resolvedOriginalChatKey;
-                        // Safe GC 要求 isolation/sourceTable 双方可证明；不完整 manifest 只删其
-                        // 明确引用的资源，不根据文件名猜测 scope。
-                        if (isolationKey && sourceTableKey) {
+                        // Safe GC 要求 isolation/sourceTable 双方可证明；空串是合法默认槽位，需规范化为 default
+                        // 与镜像路径、注册表一致；缺失 isolationKey 的不完整 manifest 仍不猜测 scope。
+                        if (hasExplicitIsolationKey && sourceTableKey) {
+                            const isolationKey = normalizeSummaryVectorIsolationKey_ACU(manifest.isolationKey);
                             const hint = { chatKey, isolationKey, sourceTableKey };
                             scopeHints.set(`${chatKey}\n${isolationKey}\n${sourceTableKey}`, hint);
                         }

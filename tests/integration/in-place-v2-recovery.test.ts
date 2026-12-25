@@ -405,7 +405,7 @@ describe('步骤 3（I）：换模板 / 保存模板守卫就地修复（真实 
     });
     await expect(ctx.ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template'))
       .resolves.toEqual({ success: false, dataWasReset: false });
-    expect(ctx.toast.items.at(-1)?.text).toContain('切换聊天或隔离标识');
+    expect(ctx.toast.items.at(-1)?.text).toContain('已切换聊天');
 
     // 2. prepare 期间切聊天 -> 零提交
     ctx.state.chatKey = 'chat-a';

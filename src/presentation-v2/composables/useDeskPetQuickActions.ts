@@ -672,7 +672,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     confirm.value = null;
     pending = null;
     if (!chatOperationScopeMatches_ACU(current.scope)) {
-      finishCatchUp('warning', '确认期间聊天或隔离标签已切换，请重新发起补填。');
+      finishCatchUp('warning', '确认期间已切换聊天，请重新发起补填。');
       return;
     }
     if (runningElsewhere()) {

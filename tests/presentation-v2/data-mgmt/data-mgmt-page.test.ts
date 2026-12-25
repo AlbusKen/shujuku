@@ -108,12 +108,6 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
     v2: { filename: 'TavernDB_mixed_v2_chat_alpha_decision.json', payload: { storage: 'storage-frame-v2' } },
   }));
   const commitMixedDecision = vi.fn(async () => ({ status: 'committed', decisionId: 'decision-test' }));
-  const prepareV2Recovery = vi.fn(async () => ({ planId: 'recovery-plan', status: 'recoverable_orphan_data_replace', isolationKey: 'alpha', requiresConfirmation: true, message: 'orphan candidate' }));
-  const scanV2IsolationDiagnostics = vi.fn(async () => [
-    { isolationKey: 'alpha', status: 'recoverable_orphan_data_replace', requiresConfirmation: true, message: 'alpha candidate', isCurrentIsolation: true },
-    { isolationKey: 'beta', status: 'unrecoverable_no_base', requiresConfirmation: false, message: 'beta has no base', isCurrentIsolation: false },
-  ]);
-  const commitV2Recovery = vi.fn(async () => ({ status: 'committed', planId: 'recovery-plan' }));
   const exportRawV2FramesBackup = vi.fn(() => ({
     format: 'acu-v2-raw-frames-backup',
     version: 1,
@@ -856,12 +850,16 @@ describe('DataMgmtPage', () => {
     await new Promise(r => setTimeout(r, 0));
 
     expect(parseCheckpoint).toHaveBeenCalledWith('{}');
-    expect(document.querySelector('.acu-dialog-layer')?.textContent).toContain('恢复当前聊天 Checkpoint');
-    expect(document.querySelector('.acu-dialog-layer')?.textContent).toContain('来源模式：原生 JSON；目标模式：原生 JSON');
-    expect(document.querySelector('.acu-dialog-layer')?.textContent).toContain('全部 AI 楼层、所有隔离标识');
-    expect(document.querySelector('.acu-dialog-layer')?.textContent).toContain('当前激活隔离键的最新 AI 楼层');
-    expect(document.querySelector('.acu-dialog-layer')?.textContent).toContain('后续更新将使用该模板');
-    expect(document.querySelector('.acu-dialog-layer')?.textContent).toContain('全局模板和聊天正文不变');
+    const dialogText = document.querySelector('.acu-dialog-layer')?.textContent || '';
+    expect(dialogText).toContain('恢复当前聊天 Checkpoint');
+    expect(dialogText).toContain('来源模式：原生 JSON；目标模式：原生 JSON');
+    expect(dialogText).toContain('全部 AI 楼层的本地表格数据（包括旧版本留下的表格数据）');
+    expect(dialogText).toContain('最新 AI 楼层重建文件中的表格数据');
+    expect(dialogText).toContain('后续更新将使用该模板');
+    expect(dialogText).toContain('全局模板和聊天正文不变');
+    expect(dialogText).not.toContain('隔离标识');
+    expect(dialogText).not.toContain('隔离域');
+    expect(dialogText).not.toContain('当前激活隔离键');
     expect(restoreCheckpoint).not.toHaveBeenCalled();
 
     mount.__resetAcuV2MountForTests();

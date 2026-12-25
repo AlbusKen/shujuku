@@ -119,7 +119,7 @@ export function buildInPlaceV2RecoveryConfirmDialogOptions_ACU(
   const detailLines = [
     `执行「${actionText}」前检测到当前聊天表格历史需要先修复。`,
     `修复操作：${impact.impactText}`,
-    `涉及表格：${tableLabels.length > 0 ? tableLabels.join('、') : '当前隔离域中的历史表格'}`,
+    `涉及表格：${tableLabels.length > 0 ? tableLabels.join('、') : '当前聊天中的历史表格'}`,
     ...(floorLabel ? [`定位楼层：${floorLabel}`] : []),
     `诊断说明：${summary.message || '需要确认后提交修复计划。'}`,
   ];
@@ -190,11 +190,11 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
   const notifyScopeSwitched = (committedToOriginalChat: boolean): TemplateRecoveryGuardResult_ACU => {
     if (committedToOriginalChat) {
       toast.warning(
-        `原聊天的历史修复已保存，但期间已切换聊天或隔离标识，已停止继续「${actionText}」（未写入当前聊天）。`,
+        `原聊天的历史修复已保存，但期间已切换聊天，已停止继续「${actionText}」（未写入当前聊天）。`,
         { muteable: false, durationMs: 6000 },
       );
     } else {
-      toast.warning(`操作期间已切换聊天或隔离标识，已停止「${actionText}」（未写入当前聊天）。`);
+      toast.warning(`操作期间已切换聊天，已停止「${actionText}」（未写入当前聊天）。`);
     }
     return { success: false, dataWasReset: false };
   };
