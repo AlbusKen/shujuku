@@ -1332,5 +1332,48 @@ describe('table-v2-recovery-service', () => {
     expect(exported.frames.find(f => f.messageIndex === 2)?.recoveryBackup?.spv79TransitionCheckpoint).toEqual(spv79OnSource);
   });
 
+  it('阻断 5：commitPreparedV2Recovery_ACU 公共提交链仅写回/回滚受影响楼层，不抹掉提交前或保存 await 期间新增的用户消息', async () => {
+    const dupSource = frame({
+      kind: 'full',
+      createdAt: 1,
+      reason: 'init',
+      data: data([['1', '铁剑'], ['1', '重复铁剑']]),
+    });
+
+    // (1) prepare 后、commit 前末尾新增用户消息 -> 提交成功且不抹掉该用户消息
+    h.chat = [
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: dupSource } } },
+    ];
+    const prepared1 = await prepareV2Recovery_ACU();
+    expect(prepared1.status).toBe('recoverable_repaired_checkpoint');
+    const userMsg1 = { is_user: true, mes: '等锁期间用户发言' };
+    h.chat.push(userMsg1);
+
+    const committed1 = await commitPreparedV2Recovery_ACU(prepared1.planId!);
+    expect(committed1.status).toBe('committed');
+    expect(h.chat).toHaveLength(2);
+    expect(h.chat[1]).toBe(userMsg1);
+
+    // (2) 保存 await 期间末尾新增用户消息且保存失败 -> 受影响楼层回滚，新增用户消息保留
+    h.chat = [
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: JSON.parse(JSON.stringify(dupSource)) } } },
+    ];
+    const beforeFloor0 = JSON.parse(JSON.stringify(h.chat[0]));
+    const prepared2 = await prepareV2Recovery_ACU();
+    expect(prepared2.status).toBe('recoverable_repaired_checkpoint');
+    const userMsg2 = { is_user: true, mes: '保存 await 期间用户发言' };
+    h.save.mockImplementationOnce(async () => {
+      h.chat.push(userMsg2);
+      throw new Error('保存失败');
+    });
+
+    const failed2 = await commitPreparedV2Recovery_ACU(prepared2.planId!);
+    expect(failed2.status).toBe('commit_failed_rolled_back');
+    expect(failed2.error).toContain('宿主保存失败，已恢复内存聊天');
+    expect(h.chat).toHaveLength(2);
+    expect(h.chat[0]).toEqual(beforeFloor0);
+    expect(h.chat[1]).toBe(userMsg2);
+  });
+
 });
 

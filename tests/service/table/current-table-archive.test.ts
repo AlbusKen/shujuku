@@ -19,6 +19,7 @@ const h = vi.hoisted(() => ({
   storageMode: 'native' as 'native' | 'sqlite',
   reload: vi.fn().mockResolvedValue(undefined),
   didFallback: vi.fn(() => false),
+  beforeRunCommit: null as null | (() => void),
   settings: {
     dataIsolationEnabled: false,
     dataIsolationCode: '',
@@ -73,7 +74,10 @@ vi.mock('../../../src/service/table/table-write-transaction', () => ({
   runTableWriteTransaction_ACU: async (_options: any, task: any) => task({
     baseRevision: 'rev-test',
     assertFresh: () => undefined,
-    runCommit: async (commit: any) => commit(),
+    runCommit: async (commit: any) => {
+      h.beforeRunCommit?.();
+      return commit();
+    },
   }),
 }));
 
@@ -165,6 +169,7 @@ function resetHarness() {
   h.reload.mockResolvedValue(undefined);
   h.didFallback.mockReset();
   h.didFallback.mockReturnValue(false);
+  h.beforeRunCommit = null;
 }
 
 describe('K1 自然复现与以当前表格建立新存档解除拦截', () => {
@@ -1405,6 +1410,54 @@ describe('K1 安全改写、保存失败回滚与切聊保护（seq-safe-rewrite
     expect(commit?.error).toContain('已恢复内存聊天');
     expect(commit?.error).not.toContain('终止');
     expect(h.chat).toEqual(snapshotBefore);
+  });
+
+  it('阻断 5：校验/等锁期间或保存 await 期间聊天末尾新增用户消息，成功写入与失败回滚均不得抹掉新增消息', async () => {
+    // (1) 候选构造后、等锁期间聊天末尾新增用户消息 -> 仅写回受影响楼层，新增用户消息不得被抹掉且原对象引用不变
+    h.chat = [
+      aiMsg({ version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) }, logEntries: [] }),
+      aiMsg({ version: 2, logEntries: { seq: 1, entryId: 's1', createdAt: 2, source: 'manual_fill', targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [], operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }] } }),
+    ];
+    const origAi0 = h.chat[0];
+    const origAi1 = h.chat[1];
+    const prepared = await prepareCurrentTableArchive_ACU();
+    expect(prepared.status).toBe('ready');
+
+    const appendedDuringLockWait = { is_user: true, mes: '等锁期间新发的用户消息' };
+    h.beforeRunCommit = () => {
+      h.chat.push(appendedDuringLockWait);
+      h.beforeRunCommit = null;
+    };
+
+    const committed = await commitPreparedCurrentTableArchive_ACU(prepared.planId!);
+    expect(committed.status).toBe('committed');
+    expect(h.chat).toHaveLength(3);
+    expect(h.chat[0]).toBe(origAi0);
+    expect(h.chat[1]).toBe(origAi1);
+    expect(h.chat[2]).toBe(appendedDuringLockWait);
+    expect(h.chat[2].mes).toBe('等锁期间新发的用户消息');
+
+    // (2) 保存 await 期间聊天末尾新增用户消息且宿主保存失败 -> 仅还原受影响楼层，不得抹掉保存期间新增的用户消息
+    resetHarness();
+    h.chat = [
+      aiMsg({ version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) }, logEntries: [] }),
+      aiMsg({ version: 2, logEntries: { seq: 1, entryId: 's1', createdAt: 2, source: 'manual_fill', targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [], operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }] } }),
+    ];
+    const beforeAi0 = JSON.parse(JSON.stringify(h.chat[0]));
+    const beforeAi1 = JSON.parse(JSON.stringify(h.chat[1]));
+    const appendedDuringSave = { is_user: true, mes: '保存 await 期间新发的用户消息' };
+    h.save.mockImplementationOnce(async () => {
+      h.chat.push(appendedDuringSave);
+      throw new Error('宿主保存超时');
+    });
+
+    const { commit: failedCommit } = await establishCurrentTableArchive_ACU();
+    expect(failedCommit?.status).toBe('commit_failed_rolled_back');
+    expect(h.chat).toHaveLength(3);
+    expect(h.chat[0]).toEqual(beforeAi0);
+    expect(h.chat[1]).toEqual(beforeAi1);
+    expect(h.chat[2]).toBe(appendedDuringSave);
+    expect(h.chat[2].mes).toBe('保存 await 期间新发的用户消息');
   });
 
   it('提交前切换聊天或隔离标识零写入；保存失败期间切聊不污染新聊天内存；保存后切聊不触发 SQLite 重载', async () => {

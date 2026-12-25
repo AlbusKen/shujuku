@@ -1,6 +1,6 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
-import { cloneIsolatedData_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
+import { cloneIsolatedData_ACU, NATIVE_SWIPE_TABLE_FIELD_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import {
   captureChatOperationScope_ACU,
@@ -1522,6 +1522,7 @@ interface SafeV2RewriteCommitConfig_ACU<TExtra extends Record<string, unknown>> 
   planId: string;
   plan: ScopedRewritePlan_ACU & { isolationKey: string };
   reason: string;
+  baselineMessageRefs: any[];
   candidateChat: any[];
   checkUnchanged: () => string | null;
   deletePlan: () => void;
@@ -1534,15 +1535,23 @@ interface SafeV2RewriteCommitConfig_ACU<TExtra extends Record<string, unknown>> 
   extraFields: TExtra;
 }
 
+const SAFE_V2_REWRITE_MUTABLE_FIELDS_ACU = ['TavernDB_ACU_IsolatedData', 'TavernDB_ACU_Identity'] as const;
+type SafeV2RewriteMutableField_ACU = (typeof SAFE_V2_REWRITE_MUTABLE_FIELDS_ACU)[number];
+
+function serializeOptionalFieldForCompare_ACU(value: unknown): string {
+  return value === undefined ? '__undefined__' : JSON.stringify(value);
+}
+
 /**
  * 恢复与「以当前表格建立新存档」共用的安全改写提交链（seq-safe-rewrite.mmd / rewrite-impl-1）：
- * 独占维护锁 -> 作用域与帧指纹复核 -> Swipe 归档作废 -> 严格保存 ->
- * 保存失败仅在原聊天内回滚内存 -> 保存后/重载前/重载后均复核作用域 -> SQLite 运行时重载校验。
+ * 独占维护锁 -> 作用域与帧指纹复核 -> 前缀消息对象身份核对 -> 按受影响楼层原地写回 ->
+ * Swipe 归档作废 -> 严格保存 -> 保存失败仅在原聊天内还原受影响楼层（不抹掉新增消息）->
+ * 保存后/重载前/重载后均复核作用域 -> SQLite 运行时重载校验。
  */
 async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unknown>>(
   config: SafeV2RewriteCommitConfig_ACU<TExtra>,
 ): Promise<V2RecoveryCommitResult_ACU & Partial<TExtra>> {
-  const { planId, plan, candidateChat, extraFields } = config;
+  const { planId, plan, baselineMessageRefs, candidateChat, extraFields } = config;
   const failure = (error: string): V2RecoveryCommitResult_ACU & Partial<TExtra> => ({
     status: 'commit_failed_rolled_back',
     planId,
@@ -1591,22 +1600,131 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
           config.deletePlan();
           return failure(changedInLock);
         }
+        // 核对候选构造时的前缀消息对象身份：允许聊天末尾新增用户消息，
+        // 但若原前缀楼层被删改或替换，拒绝写回以免覆盖错误楼层。
+        if (plan.chat.length < baselineMessageRefs.length) {
+          config.deletePlan();
+          return failure('提交期间聊天消息已变化，请重新发起当前操作。');
+        }
+        for (let i = 0; i < baselineMessageRefs.length; i += 1) {
+          if (plan.chat[i] !== baselineMessageRefs[i]) {
+            config.deletePlan();
+            return failure('提交期间聊天消息已变化，请重新发起当前操作。');
+          }
+        }
 
-        const beforeChat = clone_ACU(plan.chat);
+        const affectedFloorSnapshots: Array<{
+          messageIndex: number;
+          message: any;
+          fields: Array<{
+            field: SafeV2RewriteMutableField_ACU;
+            existed: boolean;
+            previous: unknown;
+            nextExisted: boolean;
+            next: unknown;
+          }>;
+        }> = [];
+        const patchLimit = Math.min(candidateChat.length, baselineMessageRefs.length);
+        for (let messageIndex = 0; messageIndex < patchLimit; messageIndex += 1) {
+          const liveMessage = plan.chat[messageIndex];
+          const candidateMessage = candidateChat[messageIndex];
+          if (!liveMessage || typeof liveMessage !== 'object' || !candidateMessage || typeof candidateMessage !== 'object') {
+            continue;
+          }
+          const changedFields: Array<{
+            field: SafeV2RewriteMutableField_ACU;
+            existed: boolean;
+            previous: unknown;
+            nextExisted: boolean;
+            next: unknown;
+          }> = [];
+          for (const field of SAFE_V2_REWRITE_MUTABLE_FIELDS_ACU) {
+            const existed = Object.prototype.hasOwnProperty.call(liveMessage, field);
+            const nextExisted = Object.prototype.hasOwnProperty.call(candidateMessage, field);
+            const liveVal = liveMessage[field];
+            const nextVal = candidateMessage[field];
+            if (existed === nextExisted
+              && serializeOptionalFieldForCompare_ACU(liveVal) === serializeOptionalFieldForCompare_ACU(nextVal)) {
+              continue;
+            }
+            changedFields.push({
+              field,
+              existed,
+              previous: liveVal === undefined ? undefined : clone_ACU(liveVal),
+              nextExisted,
+              next: nextVal === undefined ? undefined : clone_ACU(nextVal),
+            });
+          }
+          if (changedFields.length > 0) {
+            affectedFloorSnapshots.push({ messageIndex, message: liveMessage, fields: changedFields });
+          }
+        }
+
+        const swipeBeforeChat = plan.chat.map(message => (
+          message && typeof message === 'object'
+            ? {
+              ...message,
+              ...(message.TavernDB_ACU_IsolatedData !== undefined
+                ? { TavernDB_ACU_IsolatedData: clone_ACU(message.TavernDB_ACU_IsolatedData) }
+                : {}),
+            }
+            : message
+        ));
+        for (const floorSnap of affectedFloorSnapshots) {
+          for (const fieldChange of floorSnap.fields) {
+            if (fieldChange.nextExisted) floorSnap.message[fieldChange.field] = fieldChange.next;
+            else delete floorSnap.message[fieldChange.field];
+          }
+        }
         const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
-          beforeChat,
-          afterChat: candidateChat,
+          beforeChat: swipeBeforeChat,
+          afterChat: plan.chat,
           isolationKey: plan.isolationKey,
           policy: 'invalidate_only',
           source: 'system',
         });
-        plan.chat.splice(0, plan.chat.length, ...candidateChat);
+        const swipeSnapshots = swipePatches.map(patch => ({
+          messageIndex: patch.messageIndex,
+          message: plan.chat[patch.messageIndex],
+          existed: patch.existed,
+          previous: patch.previous,
+        }));
         if (swipePatches.length > 0) applyNativeSwipeStatePatches_ACU(plan.chat, swipePatches);
         try {
           await saveChatToHostStrict_ACU();
         } catch (error) {
           if (currentChatMatchesPlan_ACU(plan)) {
-            plan.chat.splice(0, plan.chat.length, ...beforeChat);
+            const restoreFieldOnTarget = (
+              target: any,
+              field: SafeV2RewriteMutableField_ACU,
+              existed: boolean,
+              previous: unknown,
+            ): void => {
+              if (!target || typeof target !== 'object') return;
+              if (existed) target[field] = previous === undefined ? undefined : clone_ACU(previous);
+              else delete target[field];
+            };
+            for (const floorSnap of affectedFloorSnapshots) {
+              for (const fieldChange of floorSnap.fields) {
+                restoreFieldOnTarget(floorSnap.message, fieldChange.field, fieldChange.existed, fieldChange.previous);
+                const liveAtSlot = plan.chat[floorSnap.messageIndex];
+                if (liveAtSlot && liveAtSlot !== floorSnap.message && Boolean(liveAtSlot.is_user) === Boolean(floorSnap.message?.is_user)) {
+                  restoreFieldOnTarget(liveAtSlot, fieldChange.field, fieldChange.existed, fieldChange.previous);
+                }
+              }
+            }
+            for (const swipeSnap of swipeSnapshots) {
+              const restoreSwipe = (target: any): void => {
+                if (!target || typeof target !== 'object') return;
+                if (swipeSnap.existed) target[NATIVE_SWIPE_TABLE_FIELD_ACU] = swipeSnap.previous;
+                else delete target[NATIVE_SWIPE_TABLE_FIELD_ACU];
+              };
+              restoreSwipe(swipeSnap.message);
+              const liveAtSlot = plan.chat[swipeSnap.messageIndex];
+              if (liveAtSlot && liveAtSlot !== swipeSnap.message && Boolean(liveAtSlot.is_user) === Boolean(swipeSnap.message?.is_user)) {
+                restoreSwipe(liveAtSlot);
+              }
+            }
             const message = `宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`;
             if (!currentScopeMatches_ACU(plan)) {
               config.deletePlan();
@@ -1711,6 +1829,7 @@ export async function commitPreparedV2Recovery_ACU(
     return failure(affectedChanged);
   }
 
+  const baselineMessageRefs = [...plan.chat];
   let candidateChat: any[];
   try {
     candidateChat = buildRecoveredCandidateChat_ACU(plan);
@@ -1727,6 +1846,7 @@ export async function commitPreparedV2Recovery_ACU(
     planId,
     plan,
     reason: 'v2_integrity_recovery',
+    baselineMessageRefs,
     candidateChat,
     checkUnchanged: () => planAffectedFramesUnchanged_ACU(plan),
     deletePlan: () => { plans_ACU.delete(planId); },
@@ -3086,6 +3206,7 @@ export async function commitPreparedCurrentTableArchive_ACU(
     return failure(changedBeforeBuild);
   }
 
+  const baselineMessageRefs = [...plan.chat];
   let built: ReturnType<typeof buildCurrentTableArchiveCandidateChat_ACU>;
   try {
     built = buildCurrentTableArchiveCandidateChat_ACU(plan);
@@ -3108,6 +3229,7 @@ export async function commitPreparedCurrentTableArchive_ACU(
     planId,
     plan,
     reason: 'v2_current_table_archive',
+    baselineMessageRefs,
     candidateChat: built.candidateChat,
     checkUnchanged: () => archivePlanChatUnchanged_ACU(plan),
     deletePlan: () => { currentTableArchivePlans_ACU.delete(planId); },
