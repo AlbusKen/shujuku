@@ -725,3 +725,20 @@ describe('sql mutation column rebind', () => {
     expect(collectSqlStatementTableReferences_ACU('CREATE TABLE new_tbl (row_id INTEGER PRIMARY KEY)')).toEqual(['new_tbl']);
   });
 
+  it('collectSqlStatementTableReferences_ACU 对括号表名、schema 前缀与与已知表重名的 CTE 保守返回 null', () => {
+    expect(collectSqlStatementTableReferences_ACU('INSERT INTO okt (row_id, name) SELECT row_id, name FROM (frozent)')).toBeNull();
+    expect(collectSqlStatementTableReferences_ACU('INSERT INTO okt (row_id, name) SELECT a.row_id, b.name FROM okt a, main.frozent b')).toBeNull();
+    expect(collectSqlStatementTableReferences_ACU(
+      'WITH frozent AS (SELECT 1 AS row_id, \'x\' AS name) INSERT INTO okt (row_id, name) SELECT row_id, name FROM main.frozent',
+    )).toBeNull();
+    expect(collectSqlStatementTableReferences_ACU(
+      'WITH frozent AS (SELECT 1 AS row_id, \'x\' AS name) INSERT INTO okt (row_id, name) SELECT row_id, name FROM frozent',
+      { knownTableNames: new Set(['frozent', 'okt']) },
+    )).toBeNull();
+    // 不与已知表重名、无括号表名、无 schema 前缀的普通 CTE 仍正常返回
+    expect(collectSqlStatementTableReferences_ACU(
+      'WITH tmp_cte AS (SELECT 1 AS row_id) INSERT INTO okt (row_id) SELECT row_id FROM tmp_cte',
+      { knownTableNames: new Set(['frozent', 'okt']) },
+    )).toEqual(['okt']);
+  });
+

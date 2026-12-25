@@ -4572,4 +4572,166 @@ describe('K3A 增量复核收敛：严格回放优先与 7 项阻断回归', () 
     expect(diag.sheetsByKey.sheet_0.lastUsableMessageIndex).toBe(2);
     expect(diag.sheetsByKey.sheet_0.lastUsableAiFloor).toBe(3);
   });
+
+  it('阻断 6（SQL 引用冻结表保守拦截）：FROM (frozent)、WITH frozent + main.frozent、逗号 main.frozent、ALTER RENAME TO frozent 均不得执行或归为单表', async () => {
+    const runVariant = async (sql: string) => {
+      resetHarness();
+      h.storageMode = 'sqlite';
+      h.settings.storageMode = 'sqlite';
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: makeTableData({
+              sheet_frozen: makeSqlSheet('frozent', 'frozent', [['1', '旧冻']], { uid: 'frozent', orderNo: 0 }),
+              sheet_ok: makeSqlSheet('okt', 'okt', [['1', '初始好']], { uid: 'okt', orderNo: 1 }),
+            }),
+          },
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [{
+            seq: 1,
+            entryId: 'b6-freeze-frozent',
+            createdAt: 2,
+            source: 'manual_fill',
+            targetMessageIndex: 1,
+            aiFloor: 2,
+            filledSheetKeys: ['sheet_frozen'],
+            changedSheetKeys: ['sheet_frozen'],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_frozen', rowId: '2', cells: 'BROKEN' as any }],
+          }],
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [{
+            seq: 1,
+            entryId: 'b6-suspect-sql',
+            createdAt: 3,
+            source: 'raw_sql_batch',
+            targetMessageIndex: 2,
+            aiFloor: 3,
+            filledSheetKeys: ['sheet_ok'],
+            changedSheetKeys: ['sheet_ok'],
+            operations: [{ kind: 'sql_batch', statements: [sql] }],
+          }],
+        }),
+      ];
+      return diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    };
+
+    // 1) FROM (frozent)：括号表名 → 无法归属，不试执行，不归为单表
+    const d1 = await runVariant('INSERT INTO okt (row_id, name) SELECT 2, name FROM (frozent)');
+    expect(d1.scan.unreadableRecordCount).toBe(2);
+    expect(d1.scan.records[1]).toMatchObject({ messageIndex: 2, attribution: 'unattributable' });
+    expect(d1.completeSheetKeys).toEqual([]);
+    expect(d1.sheetsByKey.sheet_ok.data?.content).toEqual([['row_id', 'name'], ['1', '初始好']]);
+
+    // 2) WITH frozent AS (...) INSERT INTO okt ... FROM main.frozent：CTE 重名 + schema 前缀 → 无法归属
+    const d2 = await runVariant("WITH frozent AS (SELECT 2 AS row_id, '假' AS name) INSERT INTO okt (row_id, name) SELECT 2, name FROM main.frozent");
+    expect(d2.scan.unreadableRecordCount).toBe(2);
+    expect(d2.scan.records[1]).toMatchObject({ messageIndex: 2, attribution: 'unattributable' });
+    expect(d2.completeSheetKeys).toEqual([]);
+    expect(d2.sheetsByKey.sheet_ok.data?.content).toEqual([['row_id', 'name'], ['1', '初始好']]);
+
+    // 3) FROM okt a, main.frozent b：逗号连接带 schema 前缀 → 无法归属
+    const d3 = await runVariant('INSERT INTO okt (row_id, name) SELECT 2, b.name FROM okt a, main.frozent b');
+    expect(d3.scan.unreadableRecordCount).toBe(2);
+    expect(d3.scan.records[1]).toMatchObject({ messageIndex: 2, attribution: 'unattributable' });
+    expect(d3.completeSheetKeys).toEqual([]);
+    expect(d3.sheetsByKey.sheet_ok.data?.content).toEqual([['row_id', 'name'], ['1', '初始好']]);
+
+    // 4) ALTER TABLE okt RENAME TO frozent：改名目标命中冻结表 → 拦截，不得执行也不得保留 okt complete
+    const d4 = await runVariant('ALTER TABLE okt RENAME TO frozent');
+    expect(d4.scan.unreadableRecordCount).toBe(2);
+    expect(d4.scan.records[1].messageIndex).toBe(2);
+    expect(d4.scan.records[1].attribution).not.toBe('single_sheet');
+    expect(d4.completeSheetKeys).toEqual([]);
+    expect(d4.sheetsByKey.sheet_ok.status).toBe('partial');
+  });
+
+  it('阻断 7（按单表推进下 SQL 之后的对象键序 DSL 护栏）：回退对象键序且起点后执行过 SQL 时，DSL 判不可信不写入任何完好表；getSortedSheetKeys 有稳定顺序时照常执行', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    // 1) 对象键序回退 + 起点后执行过 SQL + 另有坏表强制按单表推进 → 第 3 楼 DSL 不得写入任何完好表
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('表A', 'tblz', [['1', 'A1']], { uid: 'a', orderNo: 0 }),
+            sheet_1: makeSqlSheet('表B', 'tblm', [['1', 'B1']], { uid: 'b', orderNo: 1 }),
+            sheet_2: makeSqlSheet('表C', 'tbla', [['1', 'C1']], { uid: 'c', orderNo: 2 }),
+            sheet_bad: makeSqlSheet('坏表', 'tblbad', [['1', 'X1']], { uid: 'bad', orderNo: 3 }),
+          }),
+        },
+        logEntries: [],
+      }, {
+        // 触发 getSortedSheetKeys_ACU 返回空，使下标回退到对象键序
+        sheetGuide: {
+          sheet_unrelated_guide: { name: '无关指导表', orderNo: 0 },
+        },
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b7-sql-and-corrupt',
+          createdAt: 2,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0', 'sheet_1', 'sheet_bad'],
+          changedSheetKeys: ['sheet_0', 'sheet_1', 'sheet_bad'],
+          operations: [
+            { kind: 'sheet_replace', sheetKey: 'sheet_0', sheet: makeSqlSheet('表A', 'tblz', [], { uid: 'a', orderNo: 0 }) },
+            { kind: 'sql_sheet_batch', sheetKey: 'sheet_1', tableName: 'tblm', statements: ["INSERT INTO tblm (row_id, name) VALUES (2, 'B2')"] },
+            { kind: 'row_upsert', sheetKey: 'sheet_bad', rowId: '2', cells: 'BAD_CELLS' as any },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b7-dsl-after-sql',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_2'],
+          changedSheetKeys: ['sheet_2'],
+          operations: [
+            { kind: 'table_edit_dsl', text: 'updateRow(2, 0, {"0":"C1改"})' },
+          ],
+        }],
+      }),
+    ];
+
+    const diagFallback = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagFallback.scan.unreadableRecordCount).toBe(2);
+    expect(diagFallback.scan.records[1]).toMatchObject({
+      messageIndex: 2,
+      aiFloor: 3,
+      attribution: 'unattributable',
+      operationKind: 'table_edit_dsl',
+    });
+    // 不得误写 sheet_1 或 sheet_2
+    expect(diagFallback.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', 'name'], ['1', 'B1'], ['2', 'B2']]);
+    expect(diagFallback.sheetsByKey.sheet_2.data?.content).toEqual([['row_id', 'name'], ['1', 'C1']]);
+
+    // 2) getSortedSheetKeys_ACU 能给出稳定顺序时（去掉不匹配的 sheetGuide），SQL 后的 DSL 照常精准更新 sheet_2
+    delete (h.chat[0].TavernDB_ACU_IsolatedData[''] as any).sheetGuide;
+    const diagStable = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagStable.scan.unreadableRecordCount).toBe(1);
+    expect(diagStable.completeSheetKeys.sort()).toEqual(['sheet_0', 'sheet_1', 'sheet_2']);
+    expect(diagStable.sheetsByKey.sheet_2.data?.content).toEqual([['row_id', 'name'], ['1', 'C1改']]);
+  });
 });

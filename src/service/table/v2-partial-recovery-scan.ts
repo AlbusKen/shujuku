@@ -22,6 +22,7 @@ import { getPhysicalTableNameFromResolvedMap_ACU, resolvePhysicalTableNames_ACU 
 import { collectSqlStatementTableReferences_ACU, decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind';
 import { buildSheetTableAliasMap_ACU } from '../../shared/sql-read-resolver';
 import { getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { getSortedSheetKeys_ACU } from '../template/chat-scope/chat-scope-sheet';
 import {
   cloneSpv79TransitionData_ACU,
   isAfterSpv79TransitionCutoff_ACU,
@@ -505,11 +506,24 @@ function attributeSqlStatements_ACU(
     identity,
     extraAliases,
   );
+  const knownTableNames = new Set<string>([
+    ...aliasToSheetKey.keys(),
+    ...ambiguousAliases,
+  ]);
   const resolvedKeys = new Set<string>();
   for (const statement of statements) {
-    const tableNames = collectSqlStatementTableReferences_ACU(statement);
+    const tableNames = collectSqlStatementTableReferences_ACU(statement, { knownTableNames });
     if (tableNames === null) {
       return { attribution: 'unattributable', sheetKeys: [] };
+    }
+    // 改名或建表的目标名若命中已知表（尤其是已冻结表）或歧义名，必须纳入涉及表或按无法归属拦截。
+    const ddlInfo = extractDdlCreatedOrRenamedTableName_ACU(statement);
+    if (ddlInfo) {
+      if (!ddlInfo.newName || ambiguousAliases.has(ddlInfo.newName)) {
+        return { attribution: 'unattributable', sheetKeys: [] };
+      }
+      const ddlOwner = aliasToSheetKey.get(ddlInfo.newName);
+      if (ddlOwner) resolvedKeys.add(ddlOwner);
     }
     // 合法无表引用语句（如 DROP INDEX）不直接判坏，由同批其他语句或试执行决定归属。
     if (tableNames.length === 0) continue;
@@ -537,11 +551,11 @@ function extractDdlCreatedOrRenamedTableName_ACU(statement: string): {
   kind: 'create_table' | 'alter_rename';
   newName: string;
 } | null {
-  const createMatch = statement.match(/^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*)?("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)/i);
+  const createMatch = statement.match(/^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_$\u0080-\uFFFF]*)\s*\.\s*)?("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_$\u0080-\uFFFF]*)/i);
   if (createMatch) {
     return { kind: 'create_table', newName: decodeSqlIdentifier_ACU(createMatch[1]).normalize('NFKC').trim().toLocaleLowerCase('en-US') };
   }
-  const renameMatch = statement.match(/^\s*ALTER\s+TABLE\s+.+?\bRENAME\s+TO\s+(?:(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*)?("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)/i);
+  const renameMatch = statement.match(/^\s*ALTER\s+TABLE\s+.+?\bRENAME\s+TO\s+(?:(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_$\u0080-\uFFFF]*)\s*\.\s*)?("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_$\u0080-\uFFFF]*)/i);
   if (renameMatch) {
     return { kind: 'alter_rename', newName: decodeSqlIdentifier_ACU(renameMatch[1]).normalize('NFKC').trim().toLocaleLowerCase('en-US') };
   }
@@ -1092,6 +1106,8 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
   let hasUnattributableAtOrAfterRoot = false;
   let activeStateTaintedByUnattributable = false;
   let dslOrderUntrusted = false;
+  /** 按单表推进期间，起点及之后是否已执行过 SQL（用于判断回退对象键序的 DSL 下标是否可信）。 */
+  let executedSqlSinceRoot = false;
 
   const runtime: SqlReplayRuntime_ACU = {
     engine: new SqliteEngine(),
@@ -1178,10 +1194,15 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     }
 
     const lookup = buildKnownSheetAliasLookup_ACU(logicalActiveState, hiddenSheets, identity, extraAliases);
+    const knownTableNames = new Set<string>([
+      ...lookup.aliasToSheetKey.keys(),
+      ...lookup.ambiguousAliases,
+      ...frozenAliases,
+    ]);
     const batchCreatedNames = new Set<string>();
 
     for (const stmt of statements) {
-      const refs = collectSqlStatementTableReferences_ACU(stmt);
+      const refs = collectSqlStatementTableReferences_ACU(stmt, { knownTableNames });
       if (refs === null) return false;
       // 存在冻结表时，DROP INDEX 等不携带表名的语句无法证明与冻结表无关。
       if (refs.length === 0) return false;
@@ -2448,12 +2469,19 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
               continue;
             }
 
+            const isDslObjectKeyFallbackAfterSql = (() => {
+              if (opKind !== 'table_edit_dsl' || !executedSqlSinceRoot) return false;
+              const sortedKeys = getSortedSheetKeys_ACU(deepClone_ACU(logicalActiveState) as any);
+              return !Array.isArray(sortedKeys) || sortedKeys.length === 0;
+            })();
+            const effectiveDslOrderUntrusted = dslOrderUntrusted || isDslObjectKeyFallbackAfterSql;
+
             const attribution = attributeOperationForScan_ACU(
               operation,
               logicalActiveState,
               hiddenSheets,
               identity,
-              { dslOrderUntrusted },
+              { dslOrderUntrusted: effectiveDslOrderUntrusted },
             );
 
             if (attribution.attribution === 'unattributable') {
@@ -2468,7 +2496,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                     hiddenSheets,
                   )
                 ))
-                || (opKind === 'table_edit_dsl' && !anyActiveSheetBroken && !dslOrderUntrusted)
+                || (opKind === 'table_edit_dsl' && !anyActiveSheetBroken && !effectiveDslOrderUntrusted)
               );
               if (canTryExecute) {
                 const beforeSnapshot = isSqlTryOp ? deepClone_ACU(activeHealthyState) : undefined;
@@ -2484,6 +2512,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                     identity,
                   );
                   if (isSqlTryOp) {
+                    executedSqlSinceRoot = true;
                     syncAndCommitAfterSqlOp(messageIndex, aiFloor, [], beforeSnapshot);
                   } else {
                     syncIdentityRedirectsOnTrackers();
@@ -2526,8 +2555,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 operationKind: opKind,
                 reason: opKind === 'unknown'
                   ? 'operation 缺少有效 kind，无法判断归属表'
-                  : (opKind === 'table_edit_dsl' && dslOrderUntrusted
-                    ? '此前存在可能改变表增删或顺序的损坏记录，table_edit_dsl 表下标已不可信，不能保证其他表完好'
+                  : (opKind === 'table_edit_dsl' && effectiveDslOrderUntrusted
+                    ? (isDslObjectKeyFallbackAfterSql
+                      ? '起点后已执行 SQL 且 table_edit_dsl 下标依赖对象键序回退，无法证明表顺序一致，不能写入任何完好表'
+                      : '此前存在可能改变表增删或顺序的损坏记录，table_edit_dsl 表下标已不可信，不能保证其他表完好')
                     : `操作 ${opKind} 无法确定归属表，不能保证其他表完好`),
               });
               continue;
@@ -2692,6 +2723,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   identity,
                 );
                 if (isSqlOp) {
+                  executedSqlSinceRoot = true;
                   syncAndCommitAfterSqlOp(messageIndex, aiFloor, targetKeys);
                 } else {
                   syncIdentityRedirectsOnTrackers();
