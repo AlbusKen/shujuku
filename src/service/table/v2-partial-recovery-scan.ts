@@ -1085,9 +1085,14 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
   };
 
   const syncIdentityRedirectsOnTrackers = (): void => {
+    let removedHealthy = false;
     for (const [fromKey] of identity.keyRedirects) {
       const toKey = redirectReplaySheetKey_ACU(identity, fromKey);
       if (fromKey === toKey) continue;
+      if (Object.prototype.hasOwnProperty.call(activeHealthyState, fromKey)) {
+        delete activeHealthyState[fromKey];
+        removedHealthy = true;
+      }
       const fromTracker = trackers.get(fromKey);
       if (!fromTracker) continue;
       const targetTracker = ensureTracker(toKey, fromTracker.visibility);
@@ -1099,15 +1104,43 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       if (!targetTracker.logicalSheet && fromTracker.logicalSheet) {
         targetTracker.logicalSheet = fromTracker.logicalSheet;
       }
-      if (fromTracker.broken && !targetTracker.broken) {
-        targetTracker.broken = true;
-        targetTracker.missingFromMessageIndex = fromTracker.missingFromMessageIndex;
-        targetTracker.missingFromAiFloor = fromTracker.missingFromAiFloor;
+      if (fromTracker.broken) {
+        if (!targetTracker.broken) {
+          targetTracker.broken = true;
+          targetTracker.missingFromMessageIndex = fromTracker.missingFromMessageIndex;
+          targetTracker.missingFromAiFloor = fromTracker.missingFromAiFloor;
+        }
+        if (Object.prototype.hasOwnProperty.call(activeHealthyState, toKey)) {
+          delete activeHealthyState[toKey];
+          removedHealthy = true;
+        }
       }
       targetTracker.affectedByUnattributableRecord = targetTracker.affectedByUnattributableRecord
         || fromTracker.affectedByUnattributableRecord;
       targetTracker.unreadableRecords.push(...fromTracker.unreadableRecords);
       trackers.delete(fromKey);
+    }
+    if (removedHealthy && runtime.loaded) {
+      disposeSqlReplayRuntime_ACU(runtime);
+    }
+  };
+
+  /** 在统一逻辑活跃表视图上执行同名身份归并，确保冻结表参与归并且不回流到 activeHealthyState。 */
+  const mergeLogicalSameNameIdentities = (stage: string): void => {
+    const logicalCandidate = deepClone_ACU(buildLogicalActiveState());
+    mergeSameNameSheetIdentitiesForReplay_ACU(logicalCandidate, identity, stage);
+    syncIdentityRedirectsOnTrackers();
+    for (const [key, raw] of Object.entries(logicalCandidate)) {
+      if (!isSheetKey_ACU(key) || !isPlainObject_ACU(raw)) continue;
+      const tracker = trackers.get(key);
+      if (tracker?.broken) {
+        if (Object.prototype.hasOwnProperty.call(activeHealthyState, key)) {
+          delete activeHealthyState[key];
+          if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
+        }
+        continue;
+      }
+      activeHealthyState[key] = deepClone_ACU(raw as Sheet_ACU);
     }
   };
 
@@ -1443,8 +1476,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         tracker.lastUsableMessageIndex = baseMessageIndex;
         tracker.lastUsableAiFloor = baseAiFloor;
       }
-      mergeSameNameSheetIdentitiesForReplay_ACU(activeHealthyState, identity, 'k3a-base');
-      syncIdentityRedirectsOnTrackers();
+      mergeLogicalSameNameIdentities('k3a-base');
       syncTrackersFromState(activeHealthyState);
     };
 
@@ -1479,24 +1511,15 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       aiFloor: number,
     ): void => {
       const targetKey = redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey);
-      knownSheetDefinitions[targetKey] = deepClone_ACU(checkpoint.data);
-      const existingTracker = trackers.get(targetKey);
       const carriesCompleteRows = hasCompleteRowDataForRecovery_ACU(checkpoint.data);
-
-      // 已冻结的表（无论因单表坏记录还是无法归属坏记录）：只有自带完整行数据的可信快照才能恢复推进；
-      // 只有表头的结构变更不算完整内容，不得覆盖或解冻原最后可用数据。
-      if (existingTracker?.broken) {
-        if (!carriesCompleteRows) return;
-        unfreezeTrackerForCompleteRecovery(existingTracker);
-      }
-
-      if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
+      const logicalCandidate = deepClone_ACU(buildLogicalActiveState());
 
       if (checkpoint.timeline?.kind === 'sheet_hide') {
+        const incoming = deepClone_ACU(checkpoint.data);
         const resolvedKey = supersedeSameNameSheetForReplay_ACU(
-          activeHealthyState,
+          logicalCandidate,
           targetKey,
-          deepClone_ACU(checkpoint.data),
+          incoming,
           identity,
           'k3a-sheet-hide',
           undefined,
@@ -1505,6 +1528,13 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         );
         if (resolvedKey !== checkpoint.sheetKey) registerReplayKeyRedirect_ACU(identity, checkpoint.sheetKey, resolvedKey);
         syncIdentityRedirectsOnTrackers();
+        knownSheetDefinitions[resolvedKey] = deepClone_ACU(checkpoint.data);
+        const existingTracker = trackers.get(resolvedKey);
+        if (existingTracker?.broken) {
+          if (!carriesCompleteRows) return;
+          unfreezeTrackerForCompleteRecovery(existingTracker);
+        }
+        if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
         delete activeHealthyState[resolvedKey];
         const tracker = ensureTracker(resolvedKey, 'hidden');
         if (carriesCompleteRows) unfreezeTrackerForCompleteRecovery(tracker);
@@ -1527,17 +1557,19 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       }
 
       const incoming = deepClone_ACU(checkpoint.data);
+      // 严格沿用 storage-frame-v2-replay 的同名归并模式判定（在含冻结表的逻辑活跃视图上匹配）。
+      const mergeMode: 'structure' | 'merge' | 'replace' = checkpoint.timeline && checkpoint.reason === 'schema_change'
+        ? (incoming.content?.length > 1 ? 'merge' : 'structure')
+        : (logicalCandidate[targetKey] ? 'replace' : 'merge');
       const resolvedKey = supersedeSameNameSheetForReplay_ACU(
-        activeHealthyState,
+        logicalCandidate,
         targetKey,
         incoming,
         identity,
         `k3a-sheet-checkpoint@${checkpoint.sheetKey}`,
         undefined,
         undefined,
-        checkpoint.timeline && checkpoint.reason === 'schema_change'
-          ? (incoming.content?.length > 1 ? 'merge' : 'structure')
-          : (activeHealthyState[checkpoint.sheetKey] ? 'replace' : 'merge'),
+        mergeMode,
       );
       if (checkpoint.sheetKey !== resolvedKey) {
         incoming.sourceData = {
@@ -1545,8 +1577,26 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
           tableAliases: [...new Set([...(incoming.sourceData?.tableAliases || []), checkpoint.sheetKey])],
         };
       }
-      activeHealthyState[resolvedKey] = incoming;
       syncIdentityRedirectsOnTrackers();
+      knownSheetDefinitions[resolvedKey] = deepClone_ACU(incoming);
+      const existingTracker = trackers.get(resolvedKey);
+
+      // 已冻结的表（或归并时并入的同名冻结表）：
+      // - structure / merge 模式都会把冻结表的旧行（残缺）带入结果，绝不得解冻或标 complete；
+      // - 只有不继承旧行的 replace 模式且满足完整恢复条件时才可解冻推进。
+      if (existingTracker?.broken) {
+        if (mergeMode !== 'replace' || !carriesCompleteRows) {
+          if (Object.prototype.hasOwnProperty.call(activeHealthyState, resolvedKey)) {
+            delete activeHealthyState[resolvedKey];
+            if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
+          }
+          return;
+        }
+        unfreezeTrackerForCompleteRecovery(existingTracker);
+      }
+
+      if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
+      activeHealthyState[resolvedKey] = incoming;
       const tracker = ensureTracker(resolvedKey, 'active');
       if (carriesCompleteRows) unfreezeTrackerForCompleteRecovery(tracker);
       else if (!existingTracker && hasUnattributableAtOrAfterRoot) tracker.affectedByUnattributableRecord = true;
@@ -1793,8 +1843,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   trackers.delete(trackedKey);
                 }
               }
-              mergeSameNameSheetIdentitiesForReplay_ACU(activeHealthyState, identity, 'k3a-data-replace');
-              syncIdentityRedirectsOnTrackers();
+              mergeLogicalSameNameIdentities('k3a-data-replace');
               syncTrackersFromState(activeHealthyState);
               continue;
             }
@@ -1871,33 +1920,48 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
 
             const targetKeys = attribution.sheetKeys;
 
-            // sheet_replace：若目标表此前处于冻结态，且新表自带完整行数据，则先校验再解冻恢复。
+            // sheet_replace：在含冻结表的逻辑活跃视图上按严格回放默认 replace 模式同名接管（不继承残缺旧行）。
             if (opKind === 'sheet_replace' && targetKeys.length === 1) {
               const targetKey = redirectReplaySheetKey_ACU(identity, targetKeys[0]);
-              const existingTracker = trackers.get(targetKey);
+              const validated = validateSingleSheet_ACU(targetKey, (operation as any).sheet, `sheet_replace@${targetKey}`, 'historical');
+              if (validated.ok === false) {
+                recordBadEntry({
+                  messageIndex,
+                  aiFloor,
+                  scope: 'at_or_after_root',
+                  artifactKind: 'operation',
+                  attribution: 'single_sheet',
+                  sheetKeys: [targetKey],
+                  seq: entry.seq,
+                  operationIndex,
+                  operationKind: opKind,
+                  reason: validated.reason,
+                });
+                continue;
+              }
+              const logicalCandidate = deepClone_ACU(buildLogicalActiveState());
+              const replacedSheet = deepClone_ACU(validated.sheet);
+              const resolvedKey = supersedeSameNameSheetForReplay_ACU(
+                logicalCandidate,
+                targetKey,
+                replacedSheet,
+                identity,
+                `k3a-sheet-replace@${targetKey}`,
+              );
+              syncIdentityRedirectsOnTrackers();
+              const existingTracker = trackers.get(resolvedKey);
               if (existingTracker?.broken) {
-                const validated = validateSingleSheet_ACU(targetKey, (operation as any).sheet, `sheet_replace@${targetKey}`, 'historical');
-                if (validated.ok === false) {
-                  recordBadEntry({
-                    messageIndex,
-                    aiFloor,
-                    scope: 'at_or_after_root',
-                    artifactKind: 'operation',
-                    attribution: 'single_sheet',
-                    sheetKeys: [targetKey],
-                    seq: entry.seq,
-                    operationIndex,
-                    operationKind: opKind,
-                    reason: validated.reason,
-                  });
-                  continue;
-                }
-                if (!hasCompleteRowDataForRecovery_ACU(validated.sheet)) {
-                  // 只有表头的整表替换不算完整内容，保持原冻结态。
+                if (!hasCompleteRowDataForRecovery_ACU(replacedSheet)) {
+                  // 只有表头的整表替换暂不解冻（B3/B5 将统一调整判据）。
                   continue;
                 }
                 unfreezeTrackerForCompleteRecovery(existingTracker);
               }
+              if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
+              activeHealthyState[resolvedKey] = replacedSheet;
+              const updatedTargetSet = new Set([resolvedKey]);
+              syncTrackersFromState(activeHealthyState, { messageIndex, aiFloor, targetKeys: updatedTargetSet });
+              continue;
             }
 
             const brokenTargets = targetKeys.filter(key => trackers.get(redirectReplaySheetKey_ACU(identity, key))?.broken);
@@ -2138,8 +2202,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
 
     // ── Phase 4：最终身份归并同步（SQLite 每步已同步导出，直接清理运行时即可）──
     if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
-    mergeSameNameSheetIdentitiesForReplay_ACU(activeHealthyState, identity, 'k3a-final');
-    syncIdentityRedirectsOnTrackers();
+    mergeLogicalSameNameIdentities('k3a-final');
     syncTrackersFromState(activeHealthyState);
   } finally {
     disposeSqlReplayRuntime_ACU(runtime);

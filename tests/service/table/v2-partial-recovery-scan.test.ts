@@ -2404,3 +2404,248 @@ describe('K3A 复核阻断 B2：DSL 下标按含冻结表的逻辑顺序解析�
     expect(resTimeline.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
   });
 });
+
+describe('K3A 复核阻断 B4：同名归并识别冻结表且 merge 不得掩盖旧行残缺', () => {
+  beforeEach(resetHarness);
+
+  it('B4a：sheet_old 损坏后以仅表头 sheet_introduction 引入同名 sheet_new，应归并成一张表并保持 partial', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_old: makeSheet('背包', [['1', '旧剑']], { uid: 'inv_old', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b4a-corrupt-old',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_old'],
+          changedSheetKeys: ['sheet_old'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_old', rowId: '2', cells: 'corrupt' as any },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'schema_change',
+            sheetKey: 'sheet_new',
+            data: makeSheet('背包', [], { uid: 'inv_new', orderNo: 0 }),
+            timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+          },
+        }],
+      }),
+    ];
+
+    const result = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(result.allSheetKeys).toEqual(['sheet_old']);
+    expect(result.completeSheetKeys).toEqual([]);
+    expect(result.partialSheetKeys).toEqual(['sheet_old']);
+    expect(result.sheetsByKey.sheet_new).toBeUndefined();
+    expect(result.sheetsByKey.sheet_old).toMatchObject({
+      status: 'partial',
+      lastUsableMessageIndex: 0,
+      missingFromMessageIndex: 1,
+    });
+    expect(result.sheetsByKey.sheet_old.data?.content).toEqual([['row_id', '名称'], ['1', '旧剑']]);
+  });
+
+  it('B4b：sheet_old 损坏后以带行数据的 sheet_introduction（schema_change）引入同名 sheet_new，merge 依赖残缺旧行故归并后仍不得标 complete', async () => {
+    // 先验证无损坏时严格回放确实走 merge 并把 sheet_old 的旧行带进结果
+    const healthyChat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_old: makeSheet('背包', [['1', '旧剑']], { uid: 'inv_old', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'schema_change',
+            sheetKey: 'sheet_new',
+            data: makeSheet('背包', [['2', '新剑']], { uid: 'inv_new', orderNo: 0 }),
+            timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }),
+    ];
+    const strictMerged = await loadTableStateFromFramesV2Detailed_ACU(healthyChat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(Object.keys(strictMerged!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_old']);
+    expect(strictMerged!.data.sheet_old.content).toEqual([
+      ['row_id', '名称'],
+      ['1', '旧剑'],
+      ['2', '新剑'],
+    ]);
+
+    // 真实损坏场景：消息 1 损坏 sheet_old，消息 2 用 schema_change + 完整行数据引入同名 sheet_new，消息 3 对 sheet_new 写入
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_old: makeSheet('背包', [['1', '旧剑']], { uid: 'inv_old', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b4b-corrupt-old',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_old'],
+          changedSheetKeys: ['sheet_old'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_old', rowId: '2', cells: 'corrupt' as any },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'schema_change',
+            sheetKey: 'sheet_new',
+            data: makeSheet('背包', [['2', '新剑']], { uid: 'inv_new', orderNo: 0 }),
+            timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+          },
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b4b-after-intro-write',
+          createdAt: 4,
+          source: 'manual_fill',
+          targetMessageIndex: 3,
+          aiFloor: 4,
+          filledSheetKeys: ['sheet_new'],
+          changedSheetKeys: ['sheet_new'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_new', rowId: '3', cells: ['3', '后续药水'] },
+          ],
+        }],
+      }),
+    ];
+
+    const result = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(result.allSheetKeys).toEqual(['sheet_old']);
+    expect(result.completeSheetKeys).toEqual([]);
+    expect(result.partialSheetKeys).toEqual(['sheet_old']);
+    expect(result.sheetsByKey.sheet_new).toBeUndefined();
+    expect(result.sheetsByKey.sheet_old).toMatchObject({
+      status: 'partial',
+      lastUsableMessageIndex: 0,
+      missingFromMessageIndex: 1,
+    });
+    expect(result.sheetsByKey.sheet_old.data?.content).toEqual([['row_id', '名称'], ['1', '旧剑']]);
+  });
+
+  it('B4c：sheet_old 损坏后以 sheet_replace 引入同名 sheet_new，replace 模式不继承残缺旧行，归并成一张表并可解冻标 complete', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_old: makeSheet('背包', [['1', '旧剑']], { uid: 'inv_old', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b4c-corrupt-old',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_old'],
+          changedSheetKeys: ['sheet_old'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_old', rowId: '2', cells: 'corrupt' as any },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b4c-replace-new',
+          createdAt: 3,
+          source: 'manual_crud',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_new'],
+          changedSheetKeys: ['sheet_new'],
+          operations: [{
+            kind: 'sheet_replace',
+            sheetKey: 'sheet_new',
+            sheet: makeSheet('背包', [['1', '重铸剑']], { uid: 'inv_new', orderNo: 0 }),
+            reason: 'manual_crud',
+          }],
+        }],
+      }),
+    ];
+
+    const result = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(result.allSheetKeys).toEqual(['sheet_old']);
+    expect(result.completeSheetKeys).toEqual(['sheet_old']);
+    expect(result.partialSheetKeys).toEqual([]);
+    expect(result.sheetsByKey.sheet_new).toBeUndefined();
+    expect(result.sheetsByKey.sheet_old.data?.content).toEqual([['row_id', '名称'], ['1', '重铸剑']]);
+    expect(result.sheetsByKey.sheet_old.lastUsableMessageIndex).toBe(2);
+  });
+});
