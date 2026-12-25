@@ -1336,6 +1336,50 @@ export function pickLatestHiddenSheetKey_ACU(
   return ordered[ordered.length - 1];
 }
 
+/**
+ * 将更早历史阶段（例如剥离旧过渡根后推导出的过渡根前隐藏表）并入当前生命周期推导结果，
+ * 并统一重建连续的 `lastHideOrder`，避免把两次独立推导的顺序值直接混比。
+ * 对外 `hiddenSheetKeys` 仍保持字典序。
+ */
+export function mergeEarlierHiddenLifecycleEntries_ACU(
+  currentLifecycle: TableSheetLifecycleProjectionV2_ACU,
+  earlierLifecycle: TableSheetLifecycleProjectionV2_ACU,
+  activeData: Readonly<Record<string, unknown>>,
+): TableSheetLifecycleProjectionV2_ACU {
+  const extraHiddenKeys = earlierLifecycle.hiddenSheetKeys.filter(
+    key => !Object.prototype.hasOwnProperty.call(activeData, key)
+      && !currentLifecycle.hiddenSheetKeys.includes(key),
+  );
+  if (extraHiddenKeys.length === 0) return currentLifecycle;
+
+  const orderedEarlier = sortHiddenSheetKeysByHideOrder_ACU(extraHiddenKeys, earlierLifecycle.statusBySheetKey);
+  const orderedCurrent = sortHiddenSheetKeysByHideOrder_ACU(
+    currentLifecycle.hiddenSheetKeys,
+    currentLifecycle.statusBySheetKey,
+  );
+  const mergedStatusBySheetKey: Record<string, TableSheetLifecycleEntryV2_ACU> = {
+    ...currentLifecycle.statusBySheetKey,
+  };
+  let nextHideOrder = 0;
+  for (const key of orderedEarlier) {
+    const entry = earlierLifecycle.statusBySheetKey[key];
+    if (!entry) continue;
+    nextHideOrder += 1;
+    mergedStatusBySheetKey[key] = { ...entry, lastHideOrder: nextHideOrder };
+  }
+  for (const key of orderedCurrent) {
+    const entry = currentLifecycle.statusBySheetKey[key];
+    if (!entry) continue;
+    nextHideOrder += 1;
+    mergedStatusBySheetKey[key] = { ...entry, lastHideOrder: nextHideOrder };
+  }
+  return {
+    ...currentLifecycle,
+    hiddenSheetKeys: [...currentLifecycle.hiddenSheetKeys, ...extraHiddenKeys].sort(),
+    statusBySheetKey: mergedStatusBySheetKey,
+  };
+}
+
 
 /**
  * 判定 frameRefs 中是否存在「无锚点 replay artifacts」——服务于「回放能否开始」。

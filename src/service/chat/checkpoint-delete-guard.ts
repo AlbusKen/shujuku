@@ -359,6 +359,8 @@ function collectPreservedHiddenSheetCheckpoints_ACU(
         const sheetKey = checkpoint?.sheetKey || record.recordKey;
         if (!sheetKey || typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) continue;
         if (!checkpoint || typeof checkpoint !== 'object') continue;
+        // 先删后插，使 Map 迭代顺序反映每张表最后一次事件的先后，避免同帧重隐后顺序倒置。
+        latestBySheetKey.delete(sheetKey);
         latestBySheetKey.set(sheetKey, checkpoint);
     }
 

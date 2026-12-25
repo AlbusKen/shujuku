@@ -46,7 +46,7 @@ import type { ChatSummaryVectorIndexManifest_ACU, SummaryVectorIndexExternalFile
 import { finalizeFoldedSummaryVectorMirrorFiles_ACU, foldSummaryVectorMirrorAtBoundary_ACU } from '../vector/summary-vector-mirror-fold';
 import { runScopedRetentionGcAfterFlush_ACU } from '../vector/summary-vector-index-chat-deletion-gc';
 import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from '../table/storage-strategy-resolver';
-import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../table/storage-frame-v2-replay';
+import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, sortHiddenSheetKeysByHideOrder_ACU } from '../table/storage-frame-v2-replay';
 import { appendFrameSheetTimelineEvents_ACU, getLatestFrameSheetCheckpoint_ACU } from '../table/storage-frame-v2-sheet-events';
 import { assertSingleActiveFullCheckpointV2_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
 import {
@@ -1060,7 +1060,8 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
             maxMessageIndex: boundaryAnchorIndex,
         });
         const migratedHiddenCheckpoints: TableSheetCheckpointV2_ACU[] = [];
-        for (const hiddenSheetKey of lifecycle.hiddenSheetKeys) {
+        // 按隐藏先后写入（由事件的 ordinal 承载先后顺序），避免按表键字典序写回导致压缩后先后丢失。
+        for (const hiddenSheetKey of sortHiddenSheetKeysByHideOrder_ACU(lifecycle.hiddenSheetKeys, lifecycle.statusBySheetKey)) {
             const entry = lifecycle.statusBySheetKey[hiddenSheetKey];
             const restoreData = entry?.restoreSourceData;
             if (!restoreData) {
