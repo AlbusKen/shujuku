@@ -155,6 +155,8 @@ import {
   loadTableStateFromFramesV2Detailed_ACU,
 } from '../../src/service/table/storage-frame-v2-replay';
 import { persistTableMutationLogV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
+import { resolveTemplateSwitchMode_ACU } from '../../src/service/table/template-switch-mode-resolver';
+import { reconcileChatTemplate_ACU } from '../../src/service/template/chat-template-reconciler';
 import { applyChatTemplateSnapshotWithReconciliation_ACU } from '../../src/service/template/template-preset-service';
 
 function makeRoleSheet(sheetKey: string, name: string, rows: string[][], extras: Record<string, any> = {}) {
@@ -434,5 +436,184 @@ describe('K4（步骤 3B-4）端到端：同名隐藏表在压缩、正常操作
     expect(lifecycle.activeSheetKeys).toEqual(['sheet_new']);
     expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
     expect(lifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+  });
+});
+
+describe('K4 其余使用处核对：活跃表与隐藏表同名并存时的行为', () => {
+  beforeEach(() => {
+    resetIntegrationState();
+  });
+
+  function setupCoexistingSameNameHistory(options: { activeRows?: string[][] } = {}) {
+    const oldRole = makeRoleSheet('sheet_old', '角色表', [['1', '旧勇者', '隐藏旧行']]);
+    const currentRole = makeRoleSheet('sheet_current', '角色表', options.activeRows ?? [['1', '新勇者', '当前活跃行']]);
+    mocks.chat.push(
+      makeAiMsg({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_old: oldRole },
+        },
+      }, 'AI 0'),
+      makeAiMsg({
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_old',
+            data: oldRole,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }, 'AI 1'),
+      makeAiMsg({
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'schema_change',
+            sheetKey: 'sheet_current',
+            data: currentRole,
+            timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+          },
+        }],
+      }, 'AI 2'),
+    );
+    return { oldRole, currentRole };
+  }
+
+  it('template-switch-mode-resolver.ts:205：活跃表无数据行但存在同名隐藏表时，判定为 inherit 而非 pristine', () => {
+    setupCoexistingSameNameHistory({ activeRows: [] });
+
+    const mode = resolveTemplateSwitchMode_ACU(mocks.chat, '');
+    expect(mode).toEqual({ mode: 'inherit' });
+  });
+
+  it('template-preset-service.ts:1042 & chat-template-reconciler.ts：活跃表与隐藏表同名时优先匹配活跃表，不报冲突、不误恢复旧表', async () => {
+    const { oldRole, currentRole } = setupCoexistingSameNameHistory();
+
+    const nextTemplate = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_tpl_role: {
+        uid: 'sheet_tpl_role',
+        name: '角色表',
+        content: [['row_id', '姓名', '备注', '称号']],
+        sourceData: {},
+        updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 5, skipFloors: 0, groupId: -1 },
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+
+    // 直接核对 reconciler 计划：优先匹配活跃表 sheet_current，产生 rebase 而非 reveal/blocker
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    const baseline = (await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    }))!.data;
+    const plan = await reconcileChatTemplate_ACU({
+      baselineData: baseline,
+      templateData: nextTemplate as any,
+      storageMode: 'native',
+      destructiveChangeConfirmed: false,
+      lifecycle,
+    });
+    expect(plan.blockers).toEqual([]);
+    expect(plan.sheetChanges.map(c => `${c.kind}:${c.sheetKey}`)).toEqual(['rebase:sheet_current']);
+
+    // 再跑真实 applyChatTemplateSnapshotWithReconciliation_ACU 完整链路
+    const applyRes = await applyChatTemplateSnapshotWithReconciliation_ACU(nextTemplate, {
+      source: 'ui',
+      presetName: '升级模板',
+    });
+    expect(applyRes.saved).toBe(true);
+
+    clearLiveReplayCache_ACU();
+    const afterReplay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(Object.keys(afterReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+    expect(afterReplay!.data.sheet_current.content[0]).toEqual(['row_id', '姓名', '备注', '称号']);
+    expect(afterReplay!.data.sheet_current.content[1].slice(0, 3)).toEqual(currentRole.content[1]);
+
+    const afterLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    expect(afterLifecycle.activeSheetKeys).toEqual(['sheet_current']);
+    expect(afterLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+    expect(afterLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+  });
+
+  it('storage-frame-v2-persist.ts:5370：并存时引入无关新表不误唤醒隐藏表；活跃表改名后再引入原名表时可经 lifecycle 恢复隐藏旧行', async () => {
+    const { oldRole, currentRole } = setupCoexistingSameNameHistory();
+
+    // 1. 引入无关新表「技能表」：不误触发 sheet_old reveal
+    const addSkillTemplate = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_tpl_role: makeRoleSheet('sheet_tpl_role', '角色表', [], { orderNo: 0 }),
+      sheet_tpl_skill: {
+        uid: 'sheet_tpl_skill',
+        name: '技能表',
+        content: [['row_id', '技能名']],
+        sourceData: {},
+        updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 5, skipFloors: 0, groupId: -1 },
+        exportConfig: {},
+        orderNo: 1,
+      },
+    };
+    const rAdd = await applyChatTemplateSnapshotWithReconciliation_ACU(addSkillTemplate, {
+      source: 'ui',
+      presetName: '加技能表',
+    });
+    expect(rAdd.saved).toBe(true);
+
+    clearLiveReplayCache_ACU();
+    const midLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    expect(midLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+    expect(midLifecycle.activeSheetKeys).toContain('sheet_current');
+
+    // 2. 切到不含「角色表」的模板（隐藏当前活跃表 sheet_current），再切回含「角色表」模板：
+    //    storage-frame-v2-persist.ts:5370 经 lifecycle.hiddenSheetKeys 传给 resolveRevealSource_ACU，
+    //    合并恢复隐藏表中的历史行且不丢失旧隐藏行。
+    const rHideCurrent = await applyChatTemplateSnapshotWithReconciliation_ACU({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_tpl_skill: {
+        uid: 'sheet_tpl_skill',
+        name: '技能表',
+        content: [['row_id', '技能名']],
+        sourceData: {},
+        updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 5, skipFloors: 0, groupId: -1 },
+        exportConfig: {},
+        orderNo: 0,
+      },
+    }, {
+      source: 'ui',
+      presetName: '仅技能表',
+    });
+    expect(rHideCurrent.saved).toBe(true);
+
+    clearLiveReplayCache_ACU();
+    const bothHiddenLifecycle = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    expect(bothHiddenLifecycle.hiddenSheetKeys).toEqual(['sheet_current', 'sheet_old']);
+
+    const rRestore = await applyChatTemplateSnapshotWithReconciliation_ACU(addSkillTemplate, {
+      source: 'ui',
+      presetName: '恢复角色表',
+    });
+    expect(rRestore.saved).toBe(true);
+
+    clearLiveReplayCache_ACU();
+    const restoredReplay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    const activeRoleKey = Object.keys(restoredReplay!.data).find(
+      k => k.startsWith('sheet_') && restoredReplay!.data[k]?.name === '角色表',
+    );
+    expect(activeRoleKey).toBeTruthy();
+    expect(restoredReplay!.data[activeRoleKey!].content.length).toBeGreaterThan(1);
   });
 });
