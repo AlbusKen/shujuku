@@ -239,7 +239,11 @@ function findGraftTargetMessage_ACU(
         const message = chat[i];
         if (!message || message.is_user) continue;
         const tagData = readIsolatedTagData_ACU(message, isolationKey);
-        const hasEarlierFrame = isV2TagData_ACU(tagData) && tagData.storageFrame.logEntries.length > 0;
+        const hasEarlierFrame = isV2TagData_ACU(tagData) && (
+            tagData.storageFrame.logEntries.length > 0
+            || hasEntries_ACU(tagData.storageFrame.perSheetCheckpoints)
+            || (Array.isArray(tagData.storageFrame.sheetTimelineEvents) && tagData.storageFrame.sheetTimelineEvents.length > 0)
+        );
         return { message, absorbedEarlierFrame: hasEarlierFrame };
     }
     return null;
@@ -514,7 +518,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                             logDebug_ACU(`[删楼守卫] 被删末尾楼层的 ${sheetKey} per-sheet checkpoint（reason=${checkpoint.reason}, timeline=${checkpoint.timeline?.kind || 'legacy'}）属于被删楼层状态，跳过向更早楼层 #${targetIndex} 回退嫁接。`);
                             continue;
                         }
-                        if (!checkpoint.timeline && existingFrame && getLatestFrameSheetCheckpoint_ACU(existingFrame, sheetKey)) {
+                        if (!checkpoint.timeline && !(target.absorbedEarlierFrame && fullToGraft) && existingFrame && getLatestFrameSheetCheckpoint_ACU(existingFrame, sheetKey)) {
                             logDebug_ACU(`[删楼守卫] 楼层 #${targetIndex} 已有 ${sheetKey} 的 per-sheet checkpoint（幸存者优先），跳过嫁接。`);
                             continue;
                         }
@@ -572,9 +576,16 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 graftTargetByLostMessage.set(entry.messageRef, target.message);
                 const frame = ensureTargetFrame_ACU(target.message, isolationKey);
 
-                if (target.absorbedEarlierFrame && fullToGraft && frame.logEntries.length > 0) {
-                    logWarn_ACU(`[删楼守卫] 嫁接楼层 #${targetIndex} 携带更早的增量帧；其 logs 已被恢复的 full checkpoint 吸收，清空以保持回放顺序正确。`);
-                    frame.logEntries = [];
+                if (target.absorbedEarlierFrame && fullToGraft) {
+                    const hadLogs = frame.logEntries.length > 0;
+                    const hadPerSheet = hasEntries_ACU(frame.perSheetCheckpoints);
+                    const hadTimeline = Array.isArray(frame.sheetTimelineEvents) && frame.sheetTimelineEvents.length > 0;
+                    if (hadLogs || hadPerSheet || hadTimeline) {
+                        logWarn_ACU(`[删楼守卫] 嫁接楼层 #${targetIndex} 携带更早的增量帧；其 logs/perSheetCheckpoints/sheetTimelineEvents 已被恢复的 full checkpoint 吸收，清空以保持回放顺序正确。`);
+                        frame.logEntries = [];
+                        delete frame.perSheetCheckpoints;
+                        delete frame.sheetTimelineEvents;
+                    }
                 }
 
                 if (fullToGraft) {

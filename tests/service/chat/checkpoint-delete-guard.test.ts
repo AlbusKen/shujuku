@@ -1014,4 +1014,109 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
       expect(floor0.TavernDB_ACU_NativeSwipeState).toBe(origSwipe);
     });
   });
+
+  it('缺口 1：删末尾 full checkpoint 回退嫁接到更早楼层时，应清除更早楼层被吸收的旧 perSheetCheckpoints 与 sheetTimelineEvents', async () => {
+    const staleUntimed = {
+      kind: 'sheet_full' as const,
+      createdAt: 1000,
+      reason: 'manual' as const,
+      sheetKey: 'sheet_0',
+      data: { name: '物品表', content: [['row_id', '物品名'], ['1', '陈旧旧剑']] },
+    };
+    const staleTimeline = {
+      ordinal: 0,
+      checkpoint: {
+        kind: 'sheet_full' as const,
+        createdAt: 1100,
+        reason: 'schema_change' as const,
+        sheetKey: 'sheet_0',
+        data: { name: '物品表', content: [['row_id', '物品名'], ['1', '陈旧重设']] },
+        timeline: { kind: 'sheet_rebase' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+      },
+    };
+    const earlier = aiMsg('更早楼', {
+      version: 2,
+      logEntries: [{ seq: 1, operations: [] }],
+      perSheetCheckpoints: { sheet_0: staleUntimed },
+      sheetTimelineEvents: [staleTimeline],
+    });
+    const repairedRoot = {
+      kind: 'full' as const,
+      createdAt: 3000,
+      reason: 'integrity_repair' as const,
+      data: { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '新存档剑']] } },
+    };
+    const migratedHide = {
+      ordinal: 0,
+      checkpoint: hideCheckpoint('sheet_hidden', 1),
+    };
+    const tailArchive = aiMsg('末楼新存档', {
+      version: 2,
+      checkpoint: repairedRoot,
+      logEntries: [],
+      sheetTimelineEvents: [migratedHide],
+    });
+    const chat = [earlier, tailArchive];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+
+    chat.splice(1, 1);
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result.recovered).toBe(true);
+    const frame = earlier.TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame.checkpoint).toEqual(repairedRoot);
+    expect(frame.logEntries).toEqual([]);
+    expect(frame.perSheetCheckpoints).toBeUndefined();
+    expect(frame.sheetTimelineEvents).toHaveLength(1);
+    expect(frame.sheetTimelineEvents[0].checkpoint.sheetKey).toBe('sheet_hidden');
+    expect(frame.sheetTimelineEvents[0].checkpoint.timeline).toEqual({
+      kind: 'sheet_hide',
+      activateAtMessageIndex: 0,
+      afterSeq: 0,
+    });
+  });
+
+  it('缺口 1：更早楼层无 logEntries、仅含旧 perSheetCheckpoints 与 sheetTimelineEvents 时，回退嫁接 full 也一并清除', async () => {
+    const earlier = aiMsg('更早楼无日志', {
+      version: 2,
+      logEntries: [],
+      perSheetCheckpoints: {
+        sheet_0: {
+          kind: 'sheet_full' as const,
+          createdAt: 1000,
+          reason: 'manual' as const,
+          sheetKey: 'sheet_0',
+          data: { name: '物品表', content: [['row_id', '物品名'], ['1', '陈旧旧剑']] },
+        },
+      },
+      sheetTimelineEvents: [{
+        ordinal: 0,
+        checkpoint: hideCheckpoint('sheet_old_hidden', 0),
+      }],
+    });
+    const repairedRoot = {
+      kind: 'full' as const,
+      createdAt: 3000,
+      reason: 'integrity_repair' as const,
+      data: { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '新存档剑']] } },
+    };
+    const tailArchive = aiMsg('末楼新存档', {
+      version: 2,
+      checkpoint: repairedRoot,
+      logEntries: [],
+    });
+    const chat = [earlier, tailArchive];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+
+    chat.splice(1, 1);
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result.recovered).toBe(true);
+    const frame = earlier.TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame.checkpoint).toEqual(repairedRoot);
+    expect(frame.perSheetCheckpoints).toBeUndefined();
+    expect(frame.sheetTimelineEvents).toBeUndefined();
+  });
 });
