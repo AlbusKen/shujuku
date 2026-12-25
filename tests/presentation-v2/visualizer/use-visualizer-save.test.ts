@@ -2796,4 +2796,137 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
       expect(toastMock.warning).toHaveBeenCalled();
     });
   });
+
+  describe('K2F3 补充：saveTemplateToCurrentChat 提交后各等待点切聊保护', () => {
+    it('SQLite reloadStorageProvider 期间切聊：不得删除新聊天的摘要向量索引、不得刷新界面或标记已保存', async () => {
+      const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+      const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+      const store = useVisualizerStore();
+      store.loadSnapshot({
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_summary: {
+          ...sheet('总结表'),
+          uid: 'sheet_summary',
+        },
+        sheet_keep: {
+          ...sheet('角色状态'),
+          uid: 'sheet_keep',
+          orderNo: 1,
+        },
+      }, ['sheet_summary', 'sheet_keep']);
+      store.deleteSheet('sheet_summary');
+
+      serviceMock.isSqliteMode.mockReturnValue(true);
+      serviceMock.reloadStorageProvider.mockImplementationOnce(async () => {
+        runtimeMock.currentChatFileIdentifier_ACU = 'chat-new-after-reload';
+      });
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(false);
+      expect(serviceMock.deleteCurrentSummaryVectorIndexFromChat_ACU).not.toHaveBeenCalled();
+      expect(serviceMock.enqueueSummaryVectorIndexFlush_ACU).not.toHaveBeenCalled();
+      expect(serviceMock.refreshMergedDataAndNotify_ACU).not.toHaveBeenCalled();
+      expect(store.lastSavedTarget).toBeNull();
+      expect(toastMock.success).not.toHaveBeenCalled();
+      const warnMsg = String(toastMock.warning.mock.calls[0]?.[0] || '');
+      expect(warnMsg).toContain('原聊天的历史改写或模板变更已保存');
+      expect(warnMsg).toContain('已切换聊天');
+      expect(warnMsg).not.toContain('终止');
+    });
+
+    it('scope-only 删表 purge 期间与 mate-only 提交后重载/刷新期间切聊：均立即停止后续动作并提示原聊天已保存', async () => {
+      const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+      const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+
+      // 1) pristine scope-only purgeSheetKeysFromChatHistoryHard 期间切聊
+      {
+        const store = useVisualizerStore();
+        store.loadSnapshot({
+          mate: { type: 'chatSheets', version: 1 },
+          sheet_summary: { ...sheet('总结表'), uid: 'sheet_summary' },
+          sheet_keep: { ...sheet('角色状态'), uid: 'sheet_keep', orderNo: 1 },
+        }, ['sheet_summary', 'sheet_keep']);
+        store.deleteSheet('sheet_summary');
+
+        serviceMock.isSqliteMode.mockReturnValue(true);
+        serviceMock.resolveTemplateSwitchMode_ACU.mockReturnValueOnce({ mode: 'pristine' } as any);
+        serviceMock.purgeSheetKeysFromChatHistoryHard_ACU.mockImplementationOnce(async () => {
+          runtimeMock.currentChatFileIdentifier_ACU = 'chat-new-after-purge';
+          return { changed: true };
+        });
+
+        const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+        expect(saved).toBe(false);
+        expect(serviceMock.reloadStorageProvider).not.toHaveBeenCalled();
+        expect(serviceMock.applyTemplateScopeForCurrentChat_ACU).not.toHaveBeenCalled();
+        expect(serviceMock.deleteCurrentSummaryVectorIndexFromChat_ACU).not.toHaveBeenCalled();
+        expect(serviceMock.refreshMergedDataAndNotify_ACU).not.toHaveBeenCalled();
+        expect(store.lastSavedTarget).toBeNull();
+        expect(toastMock.success).not.toHaveBeenCalled();
+        expect(String(toastMock.warning.mock.calls[0]?.[0] || '')).toContain('原聊天的历史改写或模板变更已保存');
+      }
+
+      // 2) mate-only 提交后 reloadStorageProvider 期间切聊
+      vi.clearAllMocks();
+      {
+        setActivePinia(createPinia());
+        runtimeMock.currentChatFileIdentifier_ACU = 'chat-test';
+        const store = useVisualizerStore();
+        store.loadSnapshot({
+          mate: {
+            type: 'chatSheets',
+            version: 1,
+            globalInjectionConfig: {
+              readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+              wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+            },
+          },
+          sheet_test_vz2: sheet(),
+        }, ['sheet_test_vz2']);
+        store.tempData!.mate.globalInjectionConfig.readableEntryPlacement.depth = 9;
+        store.setDirty(true);
+
+        serviceMock.isSqliteMode.mockReturnValue(true);
+        serviceMock.reloadStorageProvider.mockImplementationOnce(async () => {
+          runtimeMock.currentChatFileIdentifier_ACU = 'chat-new-after-mate-reload';
+        });
+
+        const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+        expect(saved).toBe(false);
+        expect(serviceMock.refreshMergedDataAndNotify_ACU).not.toHaveBeenCalled();
+        expect(store.lastSavedTarget).toBeNull();
+        expect(toastMock.success).not.toHaveBeenCalled();
+        expect(String(toastMock.warning.mock.calls[0]?.[0] || '')).toContain('原聊天的历史改写或模板变更已保存');
+      }
+
+      // 3) 主路径 refreshMergedDataAndNotify 期间切聊：不得标记已保存或弹成功提示
+      vi.clearAllMocks();
+      {
+        setActivePinia(createPinia());
+        runtimeMock.currentChatFileIdentifier_ACU = 'chat-test';
+        const store = useVisualizerStore();
+        store.loadSnapshot({
+          mate: { type: 'chatSheets', version: 1 },
+          sheet_test_vz2: sheet(),
+        }, ['sheet_test_vz2']);
+        store.currentSheet.name = '改名后刷新切聊';
+        store.setDirty(true);
+
+        serviceMock.isSqliteMode.mockReturnValue(false);
+        serviceMock.refreshMergedDataAndNotify_ACU.mockImplementationOnce(async () => {
+          runtimeMock.currentChatFileIdentifier_ACU = 'chat-new-after-refresh';
+        });
+
+        const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+        expect(saved).toBe(false);
+        expect(store.lastSavedTarget).toBeNull();
+        expect(toastMock.success).not.toHaveBeenCalled();
+        expect(String(toastMock.warning.mock.calls[0]?.[0] || '')).toContain('原聊天的历史改写或模板变更已保存');
+      }
+    });
+  });
 });

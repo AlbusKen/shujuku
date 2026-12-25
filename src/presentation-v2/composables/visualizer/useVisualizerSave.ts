@@ -1094,16 +1094,20 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
           try {
             await reloadStorageProvider();
           } catch (error) {
+            if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
             logWarn_ACU('[ACU-V2 Visualizer] mate-only commit saved but reloadStorageProvider failed:', error);
             toastStore.error('全局配置已保存，但 SQLite 运行时刷新失败；请重新载入当前聊天后重试。', { muteable: false });
           }
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
         }
         try {
           await refreshMergedDataAndNotify_ACU();
         } catch (error) {
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
           logWarn_ACU('[ACU-V2 Visualizer] mate-only commit saved but refreshMergedDataAndNotify failed:', error);
           toastStore.error('全局配置已保存，但合并数据刷新失败；请重新载入当前聊天后重试。', { muteable: false });
         }
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
         try {
           (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
         } catch {}
@@ -1464,10 +1468,13 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
         if (deletedSheetKeys.length > 0) {
           try {
             const purgeResult = await purgeSheetKeysFromChatHistoryHard_ACU(deletedSheetKeys);
+            if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
             if (purgeResult?.changed && isSqliteMode()) {
               await reloadStorageProvider();
+              if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
             }
           } catch (error) {
+            if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
             logWarn_ACU('[ACU-V2 Visualizer] scope-only 模板保存后 deletedSheetKeys 痕迹清理失败:', error);
             toastStore.error('模板已保存，但已删除表的存储痕迹清理失败；请重新载入当前聊天后重试。', { muteable: false });
           }
@@ -1550,9 +1557,11 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
         try {
           await reloadStorageProvider();
         } catch (error) {
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
           logWarn_ACU('[ACU-V2 Visualizer] template commit saved but reloadStorageProvider failed:', error);
           toastStore.error('模板已保存，但 SQLite 运行时刷新失败；请重新载入当前聊天后重试。', { muteable: false });
         }
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
       }
       if (deletedSummarySheetKeys.length > 0) {
         try {
@@ -1566,16 +1575,20 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
             await deleteCurrentSummaryVectorIndexFromChat_ACU();
           }
         } catch (error) {
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
           logWarn_ACU('[ACU-V2 Visualizer] template commit saved but summary vector index cleanup failed:', error);
           toastStore.error('模板已保存，但摘要向量索引清理失败；请重新载入当前聊天后重试。', { muteable: false });
         }
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
       }
       try {
         await refreshMergedDataAndNotify_ACU();
       } catch (error) {
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
         logWarn_ACU('[ACU-V2 Visualizer] template commit saved but refreshMergedDataAndNotify failed:', error);
         toastStore.error('模板已保存，但合并数据刷新失败；请重新载入当前聊天后重试。', { muteable: false });
       }
+      if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
       try {
         (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
       } catch {}
