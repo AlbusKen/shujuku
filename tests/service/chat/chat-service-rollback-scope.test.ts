@@ -28,6 +28,7 @@ const state = vi.hoisted(() => ({
   emitMessageUpdatedCalls: [] as number[],
   deleteVectorExternalHook: null as null | ((manifest: any) => Promise<void>),
   deleteVectorExternalCalls: [] as any[],
+  onGetIsolationKey: null as null | (() => void),
   replayV2Hook: null as null | ((chat: any[], isolationKey: string, options?: any) => Promise<void>),
   foldVectorMirrorHook: null as null | (() => Promise<void>),
   cleanupUnreachableCount: 0,
@@ -79,7 +80,10 @@ vi.mock('../../../src/service/runtime/state-manager', async importOriginal => {
     ...actual,
     settings_ACU: state.settings,
     get currentChatFileIdentifier_ACU() { return state.chatKey; },
-    getCurrentIsolationKey_ACU: () => state.isolationKey,
+    getCurrentIsolationKey_ACU: () => {
+      state.onGetIsolationKey?.();
+      return state.isolationKey;
+    },
     get currentJsonTableData_ACU() { return state.currentJsonTableData; },
   };
 });
@@ -301,6 +305,7 @@ beforeEach(() => {
   state.emitMessageUpdatedCalls = [];
   state.deleteVectorExternalHook = null;
   state.deleteVectorExternalCalls = [];
+  state.onGetIsolationKey = null;
   state.replayV2Hook = null;
   state.foldVectorMirrorHook = null;
   state.cleanupUnreachableCount = 0;
@@ -931,25 +936,89 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
       expect(state.sharedChat).toEqual(snapshotB);
     });
 
-    it('等待 setChatMessages 期间仅切换隔离标识：不得继续写 swipes/归档或保存，且返回 false', async () => {
-      state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
-      const beforeChat = structuredClone(state.sharedChat);
+    it('等待 setChatMessages（返回 true 与降级 false）期间仅切换隔离标识：仍在原聊天时照常完成同步与保存，mes/swipes/extra 与全部隔离归档保持一致', async () => {
+      // 路径 A：setChatMessages 返回 true 期间只切隔离标识，验证多隔离槽归档一并同步且返回 true
+      const chatA = buildEditableChatA('iso-a');
+      const bodyA = chatA[1].mes;
+      chatA[1].TavernDB_ACU_IsolatedData['iso-other'] = {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          headRevision: 'rev-other-1',
+          logEntries: [{
+            seq: 1,
+            entryId: 'e-other-1',
+            createdAt: 1000,
+            source: 'auto',
+            targetMessageIndex: 1,
+            aiFloor: 1,
+            filledSheetKeys: ['sheet_other'],
+            changedSheetKeys: ['sheet_other'],
+            groupKeys: [],
+            operations: [],
+            writeSet: [{ kind: 'all' }],
+          }],
+        },
+      };
+      chatA[1][NATIVE_SWIPE_TABLE_FIELD_ACU]['iso-other'] = {
+        version: 2,
+        kind: 'single_candidate',
+        slot: 0,
+        bodyFingerprint: getTableDataFingerprint_ACU(bodyA),
+        head: 'rev-other-1',
+      };
+      state.sharedChat.splice(0, state.sharedChat.length, ...chatA);
 
+      state.setChatMessagesHook = async (updates: any[]) => {
+        for (const u of updates) {
+          const target = state.sharedChat[u.message_id];
+          if (target) {
+            target.mes = u.mes;
+            target.extra = u.extra;
+          }
+        }
+        state.isolationKey = 'iso-b';
+        state.settings.dataIsolationCode = 'iso-b';
+        return true;
+      };
+
+      const okTrue = await replaceChatMessage_ACU(1, '聊天 A 切隔离新稿-A', { mode: 'rewrite' });
+
+      expect(okTrue).toBe(true);
+      expect(state.saveCount).toBe(1);
+      expect(state.sharedChat[1].mes).toBe('聊天 A 切隔离新稿-A');
+      expect(state.sharedChat[1].swipes[0]).toBe('聊天 A 切隔离新稿-A');
+      expect(state.sharedChat[1].extra._acu_original_content).toBe(bodyA);
+      const expectedFpA = getTableDataFingerprint_ACU('聊天 A 切隔离新稿-A');
+      expect(state.sharedChat[1][NATIVE_SWIPE_TABLE_FIELD_ACU]['iso-a'].bodyFingerprint).toBe(expectedFpA);
+      expect(state.sharedChat[1][NATIVE_SWIPE_TABLE_FIELD_ACU]['iso-other'].bodyFingerprint).toBe(expectedFpA);
+
+      // 路径 B：降级路径（setChatMessages 返回 false）期间只切隔离标识，同样在原聊天一致写回并保存
+      state.isolationKey = 'iso-a';
+      state.settings.dataIsolationCode = 'iso-a';
+      state.saveCount = 0;
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
       state.setChatMessagesHook = async () => {
         state.isolationKey = 'iso-b';
         state.settings.dataIsolationCode = 'iso-b';
         return false;
       };
 
-      const ok = await replaceChatMessage_ACU(1, '聊天 A 切隔离新稿', { mode: 'rewrite' });
+      const okFalse = await replaceChatMessage_ACU(1, '聊天 A 切隔离降级新稿', { mode: 'rewrite' });
 
-      expect(ok).toBe(false);
-      expect(state.saveCount).toBe(0);
-      expect(state.sharedChat).toEqual(beforeChat);
+      expect(okFalse).toBe(true);
+      expect(state.saveCount).toBe(1);
+      expect(state.sharedChat[1].mes).toBe('聊天 A 切隔离降级新稿');
+      expect(state.sharedChat[1].swipes[0]).toBe('聊天 A 切隔离降级新稿');
+      expect(state.sharedChat[1].extra._acu_original_content).toBe(bodyA);
+      expect(state.sharedChat[1][NATIVE_SWIPE_TABLE_FIELD_ACU]['iso-a'].bodyFingerprint).toBe(
+        getTableDataFingerprint_ACU('聊天 A 切隔离降级新稿'),
+      );
     });
 
-    it('switchContentReplaceVersion_ACU 在 setChatMessages 返回 true 期间切隔离标识：不保存且返回未成功', async () => {
+    it('switchContentReplaceVersion_ACU 在 setChatMessages 返回 true 期间仅切隔离标识：仍在原聊天时照常同步 swipes 并返回成功', async () => {
       state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
+      const originalBody = state.sharedChat[1].mes;
       state.setChatMessagesHook = async (updates: any[]) => {
         for (const u of updates) {
           const target = state.sharedChat[u.message_id];
@@ -963,15 +1032,126 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
       expect(await replaceChatMessage_ACU(1, '聊天 A 重写版', { mode: 'rewrite' })).toBe(true);
       const saveCountBeforeSwitch = state.saveCount;
 
-      state.setChatMessagesHook = async () => {
+      state.setChatMessagesHook = async (updates: any[]) => {
+        for (const u of updates) {
+          const target = state.sharedChat[u.message_id];
+          if (target) {
+            target.mes = u.mes;
+            target.extra = u.extra;
+          }
+        }
         state.isolationKey = 'iso-b';
         state.settings.dataIsolationCode = 'iso-b';
         return true;
       };
 
       const switchRes = await switchContentReplaceVersion_ACU('original', 1);
-      expect(switchRes.success).toBe(false);
-      expect(state.saveCount).toBe(saveCountBeforeSwitch);
+      expect(switchRes.success).toBe(true);
+      expect(switchRes.activeVersion).toBe('original');
+      expect(state.saveCount).toBe(saveCountBeforeSwitch + 1);
+      expect(state.sharedChat[1].mes).toBe(originalBody);
+      expect(state.sharedChat[1].swipes[0]).toBe(originalBody);
+      expect(state.sharedChat[1][NATIVE_SWIPE_TABLE_FIELD_ACU]['iso-a'].bodyFingerprint).toBe(
+        getTableDataFingerprint_ACU(originalBody),
+      );
+    });
+
+    it('首楼（messageIndex = 0）无 chatId 宿主下：修改成功、保存失败回滚与等待期间切到聊天 B 均按预期处理', async () => {
+      const buildFirstFloorChat = (name: string, body: string, head: string) => ([{
+        message_id: 0,
+        is_user: false,
+        name,
+        send_date: '2026-12-25 10:00',
+        mes: body,
+        swipe_id: 0,
+        swipes: [body],
+        extra: { preserved: `keep-${name}` },
+        TavernDB_ACU_IsolatedData: {
+          'iso-a': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: head,
+              logEntries: [{
+                seq: 1,
+                entryId: `e-${head}`,
+                createdAt: 1000,
+                source: 'auto',
+                targetMessageIndex: 0,
+                aiFloor: 1,
+                filledSheetKeys: ['sheet_a'],
+                changedSheetKeys: ['sheet_a'],
+                groupKeys: [],
+                operations: [],
+                writeSet: [{ kind: 'all' }],
+              }],
+            },
+          },
+        },
+        [NATIVE_SWIPE_TABLE_FIELD_ACU]: {
+          'iso-a': {
+            version: 2,
+            kind: 'single_candidate',
+            slot: 0,
+            bodyFingerprint: getTableDataFingerprint_ACU(body),
+            head,
+          },
+        },
+      }]);
+
+      // 无 chatId 宿主（storageIdentity = '__host_without_chat_id__'，chatKey = ''）
+      setHostChatId(undefined);
+      state.chatKey = '';
+
+      // 情况 1：修改首楼成功（setChatMessages 返回 true + 降级返回 false 均应成功且字段一致）
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildFirstFloorChat('艾莉丝', '首楼初稿 A', 'rev-f0-a'));
+      state.setChatMessagesHook = async (updates: any[]) => {
+        const target = state.sharedChat[0];
+        target.mes = updates[0].mes;
+        target.extra = updates[0].extra;
+        return true;
+      };
+      expect(await replaceChatMessage_ACU(0, '首楼优化稿 A1', { mode: 'rewrite' })).toBe(true);
+      expect(state.sharedChat[0].mes).toBe('首楼优化稿 A1');
+      expect(state.sharedChat[0].swipes[0]).toBe('首楼优化稿 A1');
+      expect(state.saveCount).toBe(1);
+
+      state.setChatMessagesHook = async () => false;
+      expect(await replaceChatMessage_ACU(0, '首楼降级稿 A2', { mode: 'rewrite' })).toBe(true);
+      expect(state.sharedChat[0].mes).toBe('首楼降级稿 A2');
+      expect(state.sharedChat[0].swipes[0]).toBe('首楼降级稿 A2');
+      expect(state.saveCount).toBe(2);
+
+      // 情况 2：无 chatId 首楼保存失败回滚
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildFirstFloorChat('艾莉丝', '首楼初稿 A', 'rev-f0-a'));
+      const beforeFail = structuredClone(state.sharedChat);
+      state.setChatMessagesCalls = [];
+      state.setChatMessagesHook = async (updates: any[]) => {
+        const target = state.sharedChat[0];
+        target.mes = updates[0].mes;
+        target.extra = updates[0].extra;
+        return true;
+      };
+      state.saveHostHook = async () => {
+        throw new Error('first floor save failed');
+      };
+      expect(await replaceChatMessage_ACU(0, '首楼失败新稿', { mode: 'rewrite' })).toBe(false);
+      expect(state.setChatMessagesCalls).toHaveLength(2);
+      expect(state.sharedChat).toEqual(beforeFail);
+
+      // 情况 3：无 chatId 首楼等待期间原地切到聊天 B（仅靠首楼指纹区分）
+      state.saveHostHook = null;
+      state.saveCount = 0;
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildFirstFloorChat('艾莉丝', '首楼初稿 A', 'rev-f0-a'));
+      let snapshotB: any[] = [];
+      state.setChatMessagesHook = async () => {
+        state.sharedChat.splice(0, state.sharedChat.length, ...buildFirstFloorChat('鲍勃', '聊天 B 首楼专属正文', 'rev-f0-b'));
+        snapshotB = structuredClone(state.sharedChat);
+        return true;
+      };
+      expect(await replaceChatMessage_ACU(0, '首楼切走新稿', { mode: 'rewrite' })).toBe(false);
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(snapshotB);
     });
 
     it('降级路径 saveChatToHost 成功期间原地切到聊天 B：不得刷新或通知 B，且返回 false', async () => {
@@ -1122,6 +1302,49 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
       expect(state.sharedChat).toEqual(snapshotB);
     });
 
+    it('saveChatToHostStrict 成功返回期间仅切换隔离标识：返回 blocked + savedBeforeSwitch=true 且文案如实说明已保存到原聊天', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildRelocatableAnchorChatA('iso-a'));
+
+      state.saveStrictHook = async () => {
+        state.isolationKey = 'iso-b';
+        state.settings.dataIsolationCode = 'iso-b';
+      };
+
+      const res = await ensureManualCatchUpAnchorBeforeTarget_ACU(0, 'iso-a');
+
+      expect(res.status).toBe('blocked');
+      if (res.status === 'blocked') {
+        expect(res.savedBeforeSwitch).toBe(true);
+        expect(res.checkpointMessageIndex).toBe(0);
+        expect(res.error).toContain('已保存到原聊天');
+        expect(res.error).not.toContain('终止');
+      }
+      expect(state.saveCount).toBe(1);
+    });
+
+    it('saveChatToHostStrict 成功返回期间原地切到聊天 B：返回 blocked + savedBeforeSwitch=false 且不得断言原聊天一定已保存', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildRelocatableAnchorChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.saveStrictHook = async () => {
+        switchInPlaceToCustomChatB(buildChatB(3, 'iso-a'));
+        snapshotB = structuredClone(state.sharedChat);
+      };
+
+      const res = await ensureManualCatchUpAnchorBeforeTarget_ACU(0, 'iso-a');
+
+      expect(res.status).toBe('blocked');
+      if (res.status === 'blocked') {
+        expect(res.savedBeforeSwitch).toBe(false);
+        expect(res.checkpointMessageIndex).toBe(0);
+        expect(res.error).toContain('无法确认原聊天是否已完成落盘');
+        expect(res.error).not.toContain('已保存到原聊天');
+        expect(res.error).not.toContain('终止');
+      }
+      expect(state.saveCount).toBe(1);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
     it('仍在原聊天 A 时严格保存失败，受影响楼层数据、Identity 与 swipe 归档完整回滚', async () => {
       state.sharedChat.splice(0, state.sharedChat.length, ...buildRelocatableAnchorChatA('iso-a'));
       const beforeChat = structuredClone(state.sharedChat);
@@ -1139,23 +1362,51 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
   });
 
   describe('3. clearTableDataAtFloorsCore_ACU', () => {
-    it('循环内删除外置向量等待期间原地切到聊天 B：不得清理 B 后续楼层、不得保存 B，且抛错', async () => {
+    it('循环中途等待期间原地切到聊天 B：不得清理 B、不得提前删除外置向量、不得保存 B，且抛错', async () => {
       state.currentJsonTableData = {
         sheet_summary: { name: '总结表' },
         sheet_other: { name: '物品表' },
       };
       state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
 
+      let isoReads = 0;
       let snapshotB: any[] = [];
-      state.deleteVectorExternalHook = async () => {
-        switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
-        snapshotB = structuredClone(state.sharedChat);
+      state.onGetIsolationKey = () => {
+        isoReads += 1;
+        // 第 6 次对应循环首楼（idx=0）await 后的作用域核对
+        if (isoReads === 6) {
+          switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
+          snapshotB = structuredClone(state.sharedChat);
+        }
       };
 
       await expect(clearTableDataAtFloors_ACU([0, 2], ['sheet_summary'])).rejects.toThrow(/切换/);
       expect(state.saveCount).toBe(0);
-      expect(state.deleteVectorExternalCalls).toHaveLength(1);
+      expect(state.deleteVectorExternalCalls).toEqual([]);
       expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('循环中途仅切换隔离标识：完整保留原聊天消息与归档（无半清状态），且外置向量未被删除', async () => {
+      state.currentJsonTableData = {
+        sheet_summary: { name: '总结表' },
+        sheet_other: { name: '物品表' },
+      };
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+      const beforeChat = structuredClone(state.sharedChat);
+
+      let isoReads = 0;
+      state.onGetIsolationKey = () => {
+        isoReads += 1;
+        if (isoReads === 6) {
+          state.isolationKey = 'iso-b';
+          state.settings.dataIsolationCode = 'iso-b';
+        }
+      };
+
+      await expect(clearTableDataAtFloors_ACU([0, 2], ['sheet_summary'])).rejects.toThrow(/切换/);
+      expect(state.saveCount).toBe(0);
+      expect(state.deleteVectorExternalCalls).toEqual([]);
+      expect(state.sharedChat).toEqual(beforeChat);
     });
 
     it('等独占写锁期间仅切换隔离标识：获锁后不得清理也不得保存', async () => {
@@ -1188,10 +1439,12 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
 
       await expect(clearPromise).rejects.toThrow(/切换/);
       expect(state.saveCount).toBe(0);
+      expect(state.deleteVectorExternalCalls).toEqual([]);
       expect(state.sharedChat).toEqual(beforeChat);
     });
 
-    it('saveChatToHost 失败期间原地切到聊天 B：不得把 A 的 swipe 归档回滚进 B', async () => {
+    it('saveChatToHost 失败期间原地切到聊天 B：不得把 A 的字段或 swipe 归档回滚进 B', async () => {
+      state.currentJsonTableData = { sheet_summary: { name: '总结表' } };
       state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
 
       let snapshotB: any[] = [];
@@ -1203,6 +1456,7 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
 
       await expect(clearTableDataAtFloors_ACU([0], ['sheet_summary'])).rejects.toThrow('clear floors save failed');
       expect(state.saveCount).toBe(1);
+      expect(state.deleteVectorExternalCalls).toEqual([]);
       expect(state.sharedChat).toEqual(snapshotB);
     });
 
@@ -1237,37 +1491,87 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
       expect(state.sharedChat).toEqual(snapshotB);
     });
 
-    it('仍在原聊天 A 时保存失败，swipe 归档回滚行为保持不变', async () => {
+    it('仍在原聊天 A（含保存期间仅切隔离标识）保存失败：完整恢复全部消息字段与候选归档，且外置向量未被删除', async () => {
+      state.currentJsonTableData = { sheet_summary: { name: '总结表' } };
       state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
-      const beforeSwipe2 = structuredClone(state.sharedChat[2][NATIVE_SWIPE_TABLE_FIELD_ACU]);
+      const beforeChat = structuredClone(state.sharedChat);
 
       state.saveHostHook = async () => {
+        state.isolationKey = 'iso-b';
+        state.settings.dataIsolationCode = 'iso-b';
         throw new Error('clear floors local fail');
       };
 
-      await expect(clearTableDataAtFloors_ACU([0])).rejects.toThrow('clear floors local fail');
-      expect(state.sharedChat[2][NATIVE_SWIPE_TABLE_FIELD_ACU]).toEqual(beforeSwipe2);
+      await expect(clearTableDataAtFloors_ACU([0], ['sheet_summary'])).rejects.toThrow('clear floors local fail');
+      expect(state.deleteVectorExternalCalls).toEqual([]);
+      expect(state.sharedChat).toEqual(beforeChat);
+    });
+
+    it('保存成功后才回收外置向量，且向量回收失败只告警不把清理报成失败', async () => {
+      state.currentJsonTableData = { sheet_summary: { name: '总结表' } };
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+      const callOrder: string[] = [];
+
+      state.saveHostHook = async () => {
+        callOrder.push('save');
+      };
+      state.deleteVectorExternalHook = async (manifest: any) => {
+        callOrder.push(`delete:${manifest.path}`);
+        throw new Error('external delete failed');
+      };
+
+      const cleared = await clearTableDataAtFloors_ACU([0, 2], ['sheet_summary']);
+      expect(cleared).toBe(2);
+      expect(state.saveCount).toBe(1);
+      expect(callOrder).toEqual(['save', 'delete:vec/chat-a-0.json', 'delete:vec/chat-a-2.json']);
     });
   });
 
   describe('4. clearManualRefillIncrementalDataInRangeCore_ACU', () => {
-    it('循环内删除外置向量等待期间原地切到聊天 B：不得清理 B 后续楼层、不得保存 B，且抛错', async () => {
+    it('循环中途等待期间原地切到聊天 B：不得清理 B、不得提前删除外置向量、不得保存 B，且抛错', async () => {
       state.currentJsonTableData = {
         sheet_summary: { name: '总结表' },
         sheet_other: { name: '物品表' },
       };
       state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
 
+      let isoReads = 0;
       let snapshotB: any[] = [];
-      state.deleteVectorExternalHook = async () => {
-        switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
-        snapshotB = structuredClone(state.sharedChat);
+      state.onGetIsolationKey = () => {
+        isoReads += 1;
+        if (isoReads === 6) {
+          switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
+          snapshotB = structuredClone(state.sharedChat);
+        }
       };
 
       await expect(clearManualRefillIncrementalDataInRange_ACU([0, 2], ['sheet_summary'])).rejects.toThrow(/切换/);
       expect(state.saveCount).toBe(0);
-      expect(state.deleteVectorExternalCalls).toHaveLength(1);
+      expect(state.deleteVectorExternalCalls).toEqual([]);
       expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('循环中途仅切换隔离标识：完整保留原聊天消息与归档（无半清状态），且外置向量未被删除', async () => {
+      state.currentJsonTableData = {
+        sheet_summary: { name: '总结表' },
+        sheet_other: { name: '物品表' },
+      };
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+      const beforeChat = structuredClone(state.sharedChat);
+
+      let isoReads = 0;
+      state.onGetIsolationKey = () => {
+        isoReads += 1;
+        if (isoReads === 6) {
+          state.isolationKey = 'iso-b';
+          state.settings.dataIsolationCode = 'iso-b';
+        }
+      };
+
+      await expect(clearManualRefillIncrementalDataInRange_ACU([0, 2], ['sheet_summary'])).rejects.toThrow(/切换/);
+      expect(state.saveCount).toBe(0);
+      expect(state.deleteVectorExternalCalls).toEqual([]);
+      expect(state.sharedChat).toEqual(beforeChat);
     });
 
     it('等独占写锁期间仅切换隔离标识：获锁后不得清理也不得保存', async () => {
@@ -1300,10 +1604,12 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
 
       await expect(clearPromise).rejects.toThrow(/切换/);
       expect(state.saveCount).toBe(0);
+      expect(state.deleteVectorExternalCalls).toEqual([]);
       expect(state.sharedChat).toEqual(beforeChat);
     });
 
-    it('saveChatToHost 失败期间原地切到聊天 B：不得把 A 的 swipe 归档回滚进 B', async () => {
+    it('saveChatToHost 失败期间原地切到聊天 B：不得把 A 的字段或 swipe 归档回滚进 B', async () => {
+      state.currentJsonTableData = { sheet_summary: { name: '总结表' } };
       state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
 
       let snapshotB: any[] = [];
@@ -1315,6 +1621,7 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
 
       await expect(clearManualRefillIncrementalDataInRange_ACU([0], ['sheet_summary'])).rejects.toThrow('clear inc save failed');
       expect(state.saveCount).toBe(1);
+      expect(state.deleteVectorExternalCalls).toEqual([]);
       expect(state.sharedChat).toEqual(snapshotB);
     });
 
@@ -1349,16 +1656,39 @@ describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
       expect(state.sharedChat).toEqual(snapshotB);
     });
 
-    it('仍在原聊天 A 时保存失败，swipe 归档回滚行为保持不变', async () => {
+    it('仍在原聊天 A（含保存期间仅切隔离标识）保存失败：完整恢复全部消息字段与候选归档，且外置向量未被删除', async () => {
+      state.currentJsonTableData = { sheet_summary: { name: '总结表' } };
       state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
-      const beforeSwipe0 = structuredClone(state.sharedChat[0][NATIVE_SWIPE_TABLE_FIELD_ACU]);
+      const beforeChat = structuredClone(state.sharedChat);
 
       state.saveHostHook = async () => {
+        state.isolationKey = 'iso-b';
+        state.settings.dataIsolationCode = 'iso-b';
         throw new Error('clear inc local fail');
       };
 
       await expect(clearManualRefillIncrementalDataInRange_ACU([0], ['sheet_summary'])).rejects.toThrow('clear inc local fail');
-      expect(state.sharedChat[0][NATIVE_SWIPE_TABLE_FIELD_ACU]).toEqual(beforeSwipe0);
+      expect(state.deleteVectorExternalCalls).toEqual([]);
+      expect(state.sharedChat).toEqual(beforeChat);
+    });
+
+    it('保存成功后才回收外置向量，且向量回收失败只告警不把清理报成失败', async () => {
+      state.currentJsonTableData = { sheet_summary: { name: '总结表' } };
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+      const callOrder: string[] = [];
+
+      state.saveHostHook = async () => {
+        callOrder.push('save');
+      };
+      state.deleteVectorExternalHook = async (manifest: any) => {
+        callOrder.push(`delete:${manifest.path}`);
+        throw new Error('external inc delete failed');
+      };
+
+      const cleared = await clearManualRefillIncrementalDataInRange_ACU([0, 2], ['sheet_summary']);
+      expect(cleared).toBe(2);
+      expect(state.saveCount).toBe(1);
+      expect(callOrder).toEqual(['save', 'delete:vec/chat-a-0.json', 'delete:vec/chat-a-2.json']);
     });
   });
 });

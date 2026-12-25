@@ -9615,6 +9615,61 @@ describe('orchestrateManualCatchUp_ACU', () => {
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
   });
 
+  it('锚点前移保存成功期间仅切换隔离标识：orchestrateManualCatchUp 如实透传 savedBeforeSwitch=true 且不报成普通受阻', async () => {
+    mockGetChatArray_ACU.mockReturnValue(createCatchUpChat(1, 2) as any);
+    mockEnsureManualCatchUpAnchor.mockResolvedValueOnce({
+      status: 'blocked',
+      savedBeforeSwitch: true,
+      checkpointMessageIndex: 0,
+      error: '手动追平 reset checkpoint 前移（#2 → #0）已保存到原聊天，但保存期间仅切换了隔离标识，已停止后续追平。',
+    });
+
+    const refreshData = vi.fn().mockResolvedValue({ degraded: false });
+    const result = await orchestrateManualCatchUp_ACU(
+      ['sheet_a', 'sheet_b'],
+      refreshData,
+      { executionSnapshot: { sheetKeys: ['sheet_a', 'sheet_b'] } },
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.outcome).toBe('blocked');
+    expect(result.dataCommitted).toBe(false);
+    expect(result.diagnosticCode).toBe('catch_up_runtime_changed_after_confirmation');
+    expect((result as any).anchorPreflightSavedBeforeSwitch).toBe(true);
+    expect((result as any).anchorPreflightCheckpointMessageIndex).toBe(0);
+    expect(result.error).toContain('已保存到原聊天');
+    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+  });
+
+  it('锚点前移保存期间切换聊天：orchestrateManualCatchUp 如实透传 savedBeforeSwitch=false 且不得断言原聊天已保存', async () => {
+    mockGetChatArray_ACU.mockReturnValue(createCatchUpChat(1, 2) as any);
+    mockEnsureManualCatchUpAnchor.mockResolvedValueOnce({
+      status: 'blocked',
+      savedBeforeSwitch: false,
+      checkpointMessageIndex: 0,
+      error: '手动追平 reset checkpoint 前移保存期间聊天已切换，无法确认原聊天是否已完成落盘，已停止后续追平且未继续改动当前聊天。',
+    });
+
+    const refreshData = vi.fn().mockResolvedValue({ degraded: false });
+    const result = await orchestrateManualCatchUp_ACU(
+      ['sheet_a', 'sheet_b'],
+      refreshData,
+      { executionSnapshot: { sheetKeys: ['sheet_a', 'sheet_b'] } },
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.outcome).toBe('blocked');
+    expect(result.dataCommitted).toBe(false);
+    expect(result.diagnosticCode).toBe('catch_up_runtime_changed_after_confirmation');
+    expect((result as any).anchorPreflightSavedBeforeSwitch).toBe(false);
+    expect((result as any).anchorPreflightCheckpointMessageIndex).toBe(0);
+    expect(result.error).toContain('无法确认原聊天是否已完成落盘');
+    expect(result.error).not.toContain('已保存到原聊天');
+    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+  });
+
   it('staging scope 冻结期间 runtime 变化：二检阻断并丢弃 run 级 staging（零持久化改写）', async () => {
     mockGetChatArray_ACU.mockReturnValue(createCatchUpChat(1, 2) as any);
     mockEnsureManualCatchUpAnchor.mockResolvedValueOnce({ status: 'provisional_bridge_required', checkpointMessageIndex: 2 });
