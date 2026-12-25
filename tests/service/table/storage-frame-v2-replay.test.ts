@@ -2229,7 +2229,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     const diagnostic = mockLogWarn.mock.calls.map(([message]) => String(message)).find(message => message.includes('gate=audit_gate'));
     expect(diagnostic).toContain('upgrade_duplicate_row_id:1');
     expect(diagnostic).toContain('upgrade_overflow_cells:1');
-    expect(diagnostic).toContain('导出原始 frame 后在数据管理执行 V2 恢复');
+    expect(diagnostic).toContain('请先到「数据管理」页导出原始数据帧备份后再排查');
     expect(diagnostic).not.toContain('不会进入诊断的业务值');
     expect(diagnostic).not.toContain('不可确定的额外列');
     // 写路径校验探针（compatibilityMode:'disabled'）维持严格失败信号。

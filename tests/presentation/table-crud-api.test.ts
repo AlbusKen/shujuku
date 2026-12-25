@@ -109,12 +109,17 @@ vi.mock('../../src/service/table/table-storage-strategy', () => ({
   reloadStorageProvider: mockReloadStorageProvider,
 }));
 
-vi.mock('../../src/service/table/sql-table-service', () => ({
-  applyParameterizedSqlMutationToTableDataSnapshot_ACU: mockApplyParameterizedSqlMutation,
-  buildSqlSheetBatchOperations_ACU: mockBuildSqlSheetBatchOperations,
-  rebindSqlMutationIdentifiers_ACU: mockRebindSqlMutationIdentifiers,
-  rebindSqlMutationTableIdentifiers_ACU: mockRebindSqlMutationTableIdentifiers,
-}));
+vi.mock('../../src/service/table/sql-table-service', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../../src/service/table/sql-table-service')>();
+  return {
+    applyParameterizedSqlMutationToTableDataSnapshot_ACU: mockApplyParameterizedSqlMutation,
+    buildSqlSheetBatchOperations_ACU: mockBuildSqlSheetBatchOperations,
+    rebindSqlMutationIdentifiers_ACU: mockRebindSqlMutationIdentifiers,
+    rebindSqlMutationTableIdentifiers_ACU: mockRebindSqlMutationTableIdentifiers,
+    SqliteWasmRecoveryAbortedError_ACU: original.SqliteWasmRecoveryAbortedError_ACU,
+    SqliteWasmRecoveryBlockedError_ACU: original.SqliteWasmRecoveryBlockedError_ACU,
+  };
+});
 
 vi.mock('../../src/service/table/table-service', () => ({
   ensureLegacyStorageMigratedBeforeWrite_ACU: vi.fn().mockResolvedValue({ success: true, migrated: false }),

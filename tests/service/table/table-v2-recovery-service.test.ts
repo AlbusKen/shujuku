@@ -842,5 +842,246 @@ describe('table-v2-recovery-service', () => {
     expect(h.save).not.toHaveBeenCalled();
   });
 
+  it('步骤 4C：宿主保存等待期间切换聊天且保存成功时，返回 committed_postcondition_failed、保留落盘内容且不触发运行时重载', async () => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+    h.chat = chatWithFrame(source);
+    h.storageMode = 'sqlite';
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+
+    let savedSnapshot: any[] | null = null;
+    h.save.mockImplementationOnce(async () => {
+      savedSnapshot = JSON.parse(JSON.stringify(h.chat));
+      h.scope.chatKey = 'chat-switched-during-save';
+      h.chat.splice(0, h.chat.length, { is_user: false, mes: '新聊天首楼' });
+    });
+
+    const result = await commitPreparedV2Recovery_ACU(prepared.planId!);
+
+    expect(result.status).toBe('committed_postcondition_failed');
+    expect(result.planId).toBe(prepared.planId);
+    expect(result.error).toContain('切换');
+    expect(result.error).not.toContain('终止');
+    expect(savedSnapshot?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(savedSnapshot?.[0]?.TavernDB_ACU_IsolatedData?.['']?.recoveryBackup?.storageFrame).toEqual(source);
+    expect(h.reload).not.toHaveBeenCalled();
+  });
+
+  it('步骤 4C：宿主保存等待期间切换隔离标识且保存成功时，返回 committed_postcondition_failed、保留落盘内容且不触发运行时重载', async () => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+    h.chat = chatWithFrame(source);
+    h.storageMode = 'sqlite';
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+
+    let savedSnapshot: any[] | null = null;
+    h.save.mockImplementationOnce(async () => {
+      savedSnapshot = JSON.parse(JSON.stringify(h.chat));
+      h.scope.isolationKey = 'iso-switched-during-save';
+    });
+
+    const result = await commitPreparedV2Recovery_ACU(prepared.planId!);
+
+    expect(result.status).toBe('committed_postcondition_failed');
+    expect(result.planId).toBe(prepared.planId);
+    expect(result.error).toContain('切换');
+    expect(result.error).not.toContain('终止');
+    expect(savedSnapshot?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(h.chat[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(h.reload).not.toHaveBeenCalled();
+  });
+
+  it('步骤 4C：宿主保存成功后状态核对抛出异常时，外层 catch 也返回 committed_postcondition_failed 而非 commit_failed_rolled_back', async () => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+    h.chat = chatWithFrame(source);
+    h.storageMode = 'sqlite';
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+
+    const originalIsolationDesc = Object.getOwnPropertyDescriptor(h.scope, 'isolationKey');
+    h.save.mockImplementationOnce(async () => {
+      Object.defineProperty(h.scope, 'isolationKey', {
+        configurable: true,
+        get() { throw new Error('宿主隔离状态读取异常'); },
+      });
+    });
+
+    try {
+      const result = await commitPreparedV2Recovery_ACU(prepared.planId!);
+      expect(result.status).toBe('committed_postcondition_failed');
+      expect(result.error).toContain('宿主隔离状态读取异常');
+      expect(h.reload).not.toHaveBeenCalled();
+    } finally {
+      if (originalIsolationDesc) {
+        Object.defineProperty(h.scope, 'isolationKey', originalIsolationDesc);
+      } else {
+        h.scope.isolationKey = '';
+      }
+    }
+  });
+
+  it('步骤 4C-2：宿主保存失败且期间原地复用数组切换聊天时，不回滚污染新聊天内存并如实说明', async () => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+    h.chat = chatWithFrame(source);
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+
+    const switchedChatMessages = [{ is_user: false, mes: '新聊天 B 的首楼消息', send_date: '2026-12-25 12:00' }];
+    h.save.mockImplementationOnce(async () => {
+      // 模拟 SillyTavern 原地清空并复用同一 chat 数组加载新聊天
+      h.chat.splice(0, h.chat.length, ...JSON.parse(JSON.stringify(switchedChatMessages)));
+      h.scope.chatKey = 'chat-switched-on-save-error';
+      throw new Error('网络中断导致保存失败');
+    });
+
+    const result = await commitPreparedV2Recovery_ACU(prepared.planId!);
+
+    expect(result.status).toBe('commit_failed_rolled_back');
+    expect(result.error).toContain('宿主保存失败');
+    expect(result.error).toContain('聊天已切换');
+    expect(result.error).toContain('网络中断导致保存失败');
+    expect(h.chat).toEqual(switchedChatMessages);
+  });
+
+  it('步骤 4C-2：宿主保存失败且期间仅切换隔离标识（聊天未变）时，仍须回滚原聊天内存', async () => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+    h.chat = chatWithFrame(source);
+    const beforeSnapshot = JSON.parse(JSON.stringify(h.chat));
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+
+    h.save.mockImplementationOnce(async () => {
+      h.scope.isolationKey = 'iso-other-on-save-error';
+      throw new Error('磁盘已满');
+    });
+
+    const result = await commitPreparedV2Recovery_ACU(prepared.planId!);
+
+    expect(result.status).toBe('commit_failed_rolled_back');
+    expect(result.error).toContain('已恢复内存聊天');
+    expect(result.error).toContain('磁盘已满');
+    expect(h.chat).toEqual(beforeSnapshot);
+  });
+
+  it('步骤 4C 复核修复：提交前、保存后与重载期间作用域变化均返回结构化 scopeChanged 与 scopeChangeKind，重载普通错误不置位', async () => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+
+    // (1) 提交前切聊天
+    h.chat = chatWithFrame(source);
+    h.scope.chatKey = 'recovery-test';
+    h.scope.isolationKey = '';
+    const p1 = await prepareV2Recovery_ACU();
+    h.scope.chatKey = 'chat-other';
+    const r1 = await commitPreparedV2Recovery_ACU(p1.planId!);
+    expect(r1).toMatchObject({ status: 'commit_failed_rolled_back', scopeChanged: true, scopeChangeKind: 'chat' });
+
+    // (2) 提交前仅切隔离标识
+    h.chat = chatWithFrame(source);
+    h.scope.chatKey = 'recovery-test';
+    h.scope.isolationKey = '';
+    const p2 = await prepareV2Recovery_ACU();
+    h.scope.isolationKey = 'iso-2';
+    const r2 = await commitPreparedV2Recovery_ACU(p2.planId!);
+    expect(r2).toMatchObject({ status: 'commit_failed_rolled_back', scopeChanged: true, scopeChangeKind: 'isolation' });
+
+    // (3) 保存后切聊天
+    h.chat = chatWithFrame(source);
+    h.scope.chatKey = 'recovery-test';
+    h.scope.isolationKey = '';
+    const p3 = await prepareV2Recovery_ACU();
+    h.save.mockImplementationOnce(async () => {
+      h.scope.chatKey = 'chat-after-save';
+      h.chat.splice(0, h.chat.length, { is_user: false, mes: '新聊天首楼' });
+    });
+    const r3 = await commitPreparedV2Recovery_ACU(p3.planId!);
+    expect(r3).toMatchObject({ status: 'committed_postcondition_failed', scopeChanged: true, scopeChangeKind: 'chat' });
+
+    // (4) 保存后仅切隔离标识
+    h.chat = chatWithFrame(source);
+    h.scope.chatKey = 'recovery-test';
+    h.scope.isolationKey = '';
+    const p4 = await prepareV2Recovery_ACU();
+    h.save.mockImplementationOnce(async () => {
+      h.scope.isolationKey = 'iso-after-save';
+    });
+    const r4 = await commitPreparedV2Recovery_ACU(p4.planId!);
+    expect(r4).toMatchObject({ status: 'committed_postcondition_failed', scopeChanged: true, scopeChangeKind: 'isolation' });
+
+    // (5) SQLite 重载期间切聊天
+    h.storageMode = 'sqlite';
+    h.chat = chatWithFrame(source);
+    h.scope.chatKey = 'recovery-test';
+    h.scope.isolationKey = '';
+    const p5 = await prepareV2Recovery_ACU();
+    h.reload.mockImplementationOnce(async () => {
+      h.scope.chatKey = 'chat-during-reload';
+      h.chat.splice(0, h.chat.length, { is_user: false, mes: '重载期间切到的新聊天' });
+    });
+    const r5 = await commitPreparedV2Recovery_ACU(p5.planId!);
+    expect(r5).toMatchObject({ status: 'committed_postcondition_failed', scopeChanged: true, scopeChangeKind: 'chat' });
+
+    // (6) SQLite 重载期间仅切隔离标识
+    h.chat = chatWithFrame(source);
+    h.scope.chatKey = 'recovery-test';
+    h.scope.isolationKey = '';
+    const p6 = await prepareV2Recovery_ACU();
+    h.reload.mockImplementationOnce(async () => {
+      h.scope.isolationKey = 'iso-during-reload';
+    });
+    const r6 = await commitPreparedV2Recovery_ACU(p6.planId!);
+    expect(r6).toMatchObject({ status: 'committed_postcondition_failed', scopeChanged: true, scopeChangeKind: 'isolation' });
+
+    // (7) SQLite 重载抛出包含「已切换」字样的普通错误且作用域未变 -> 不置位 scopeChanged
+    h.chat = chatWithFrame(source);
+    h.scope.chatKey = 'recovery-test';
+    h.scope.isolationKey = '';
+    const p7 = await prepareV2Recovery_ACU();
+    h.reload.mockRejectedValueOnce(new Error('存储驱动已切换到降级状态'));
+    const r7 = await commitPreparedV2Recovery_ACU(p7.planId!);
+    expect(r7.status).toBe('committed_postcondition_failed');
+    expect(r7.scopeChanged).toBeUndefined();
+    expect(r7.scopeChangeKind).toBeUndefined();
+  });
+
+  it('步骤 4C 复核修复：无 chatId 宿主（__host_without_chat_id__）下 chatKey 未更新但原地复用数组切到不同首楼聊天且保存失败时，补比首楼指纹不回滚污染新聊天', async () => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+    h.chat = [{ is_user: false, name: '艾莉丝', send_date: '2026-12-25 10:00', mes: '原聊天首楼', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: source } } }];
+    h.scope.chatKey = 'recovery-test';
+    h.scope.isolationKey = '';
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+
+    const otherChat = [{ is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '另一个聊天的首楼' }];
+    h.save.mockImplementationOnce(async () => {
+      // 无 chatId 宿主且 chatKey 尚未更新（仍为 'recovery-test'），仅原地清空并加载新聊天首楼
+      h.chat.splice(0, h.chat.length, ...JSON.parse(JSON.stringify(otherChat)));
+      throw new Error('保存连接断开');
+    });
+
+    const result = await commitPreparedV2Recovery_ACU(prepared.planId!);
+
+    expect(result).toMatchObject({
+      status: 'commit_failed_rolled_back',
+      scopeChanged: true,
+      scopeChangeKind: 'chat',
+    });
+    expect(result.error).toContain('聊天已切换');
+    expect(h.chat).toEqual(otherChat);
+
+    // 同一聊天仅替换 chat[0] 对象引用（固有首楼指纹相同）且保存失败 -> 仍正常回滚，不误判切换
+    h.chat = [{ is_user: false, name: '艾莉丝', send_date: '2026-12-25 10:00', mes: '原聊天首楼', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: source } } }];
+    const beforeSame = JSON.parse(JSON.stringify(h.chat));
+    const preparedSame = await prepareV2Recovery_ACU();
+    h.save.mockImplementationOnce(async () => {
+      h.chat[0] = JSON.parse(JSON.stringify(h.chat[0]));
+      throw new Error('临时写入失败');
+    });
+    const sameResult = await commitPreparedV2Recovery_ACU(preparedSame.planId!);
+    expect(sameResult.status).toBe('commit_failed_rolled_back');
+    expect(sameResult.scopeChanged).toBeUndefined();
+    expect(sameResult.error).toContain('已恢复内存聊天');
+    expect(h.chat).toEqual(beforeSame);
+  });
+
 });
 

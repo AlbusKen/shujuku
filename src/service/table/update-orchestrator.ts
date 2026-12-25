@@ -6274,22 +6274,45 @@ async function ensureManualRefillAnchorHealth_ACU(
     isolationKey: string,
     options: { checkZeroRoot: boolean },
 ): Promise<{ blockedError: string | null; healed: boolean }> {
-    const formatFloorSuffix = (chat: any[], sourceMessageIndex: number | undefined, text: string): string => {
+    const initialScope = captureChatOperationScope_ACU(liveChat, isolationKey);
+    const initialAiFloorByIndex = new Map<number, number>();
+    if (Array.isArray(liveChat)) {
+        let floor = 0;
+        for (let i = 0; i < liveChat.length; i += 1) {
+            if (liveChat[i] && !liveChat[i].is_user) floor += 1;
+            initialAiFloorByIndex.set(i, floor);
+        }
+    }
+    const formatFloorSuffix = (sourceMessageIndex: number | undefined, text: string, scopePrefix = ''): string => {
         if (typeof sourceMessageIndex !== 'number' || !Number.isInteger(sourceMessageIndex) || sourceMessageIndex < 0) {
             return '';
         }
         if (new RegExp(`#${sourceMessageIndex}(?!\\d)`).test(text) || /第\s*\d+\s*AI楼层/.test(text)) {
             return '';
         }
-        let aiFloor = 0;
-        if (Array.isArray(chat) && sourceMessageIndex < chat.length) {
-            for (let i = 0; i <= sourceMessageIndex; i += 1) {
-                if (chat[i] && !chat[i].is_user) aiFloor += 1;
-            }
-        }
+        const aiFloor = initialAiFloorByIndex.get(sourceMessageIndex) ?? 0;
+        const label = scopePrefix ? `${scopePrefix}定位` : '定位';
         return aiFloor > 0
-            ? `（定位：第 ${aiFloor} AI楼层，消息 #${sourceMessageIndex}）`
-            : `（定位：消息 #${sourceMessageIndex}）`;
+            ? `（${label}：第 ${aiFloor} AI楼层，消息 #${sourceMessageIndex}）`
+            : `（${label}：消息 #${sourceMessageIndex}）`;
+    };
+    const resolveScopeChangeKind = (
+        commitResult?: Pick<Awaited<ReturnType<typeof commitPreparedV2Recovery_ACU>>, 'scopeChanged' | 'scopeChangeKind'>,
+    ): 'chat' | 'isolation' | null => {
+        if (commitResult?.scopeChanged) {
+            if (commitResult.scopeChangeKind === 'chat' || commitResult.scopeChangeKind === 'isolation') {
+                return commitResult.scopeChangeKind;
+            }
+            return chatOperationScopeMatches_ACU(initialScope, getChatArray_ACU(), initialScope.isolationKey)
+                ? 'isolation'
+                : 'chat';
+        }
+        if (!chatOperationScopeMatches_ACU(initialScope)) {
+            return chatOperationScopeMatches_ACU(initialScope, getChatArray_ACU(), initialScope.isolationKey)
+                ? 'isolation'
+                : 'chat';
+        }
+        return null;
     };
     const joinFloor = (text: string, suffix: string): string => {
         if (!suffix) return text;
@@ -6304,31 +6327,47 @@ async function ensureManualRefillAnchorHealth_ACU(
     const formatBlockedError = (kind:
         | { type: 'no_plan'; summary: V2RecoverySummary_ACU }
         | { type: 'requires_confirmation'; summary: V2RecoverySummary_ACU }
-        | { type: 'commit_failed'; summary: V2RecoverySummary_ACU; error?: string }
-        | { type: 'postcondition_failed'; summary: V2RecoverySummary_ACU; error?: string }
+        | { type: 'commit_failed'; summary: V2RecoverySummary_ACU; error?: string; scopeChangeKind?: 'chat' | 'isolation' | null }
+        | { type: 'postcondition_failed'; summary: V2RecoverySummary_ACU; error?: string; scopeChangeKind?: 'chat' | 'isolation' | null }
         | { type: 'exception'; error: unknown }
         | { type: 'post_violation'; violation: string },
     ): string => {
         if (kind.type === 'no_plan') {
             const detail = String(kind.summary.message || '当前历史无法自动生成安全修复计划').trim();
-            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            const withFloor = joinFloor(detail, formatFloorSuffix(kind.summary.sourceMessageIndex, detail));
             return appendExportBackupHint(`手动填表已停止，无法自动修复历史：${withFloor}`);
         }
         if (kind.type === 'requires_confirmation') {
             const detail = String(kind.summary.message || '当前历史修复需要人工确认').trim();
-            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            const withFloor = joinFloor(detail, formatFloorSuffix(kind.summary.sourceMessageIndex, detail));
             return appendExportBackupHint(`手动填表已停止，手动填表不会自动执行这项修复：${withFloor}`);
         }
         if (kind.type === 'commit_failed') {
             const detail = String(kind.error || '修复提交失败').trim();
-            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            const scopePrefix = kind.scopeChangeKind === 'chat' ? '原聊天' : '';
+            const withFloor = joinFloor(detail, formatFloorSuffix(kind.summary.sourceMessageIndex, detail, scopePrefix));
+            if (kind.scopeChangeKind === 'chat') {
+                const normalized = /[。！？]$/.test(withFloor) ? withFloor : `${withFloor}。`;
+                return `手动填表前自动修复提交失败，原聊天未保存更改：${normalized}当前聊天未被改动，请切回原聊天后再到「数据管理」页导出原始数据帧备份或重试。`;
+            }
+            if (kind.scopeChangeKind === 'isolation') {
+                const normalized = /[。！？]$/.test(withFloor) ? withFloor : `${withFloor}。`;
+                return `手动填表前自动修复提交失败，原隔离标识未保存更改：${normalized}当前隔离标识未被改动，请切回原隔离标识后再到「数据管理」页导出原始数据帧备份或重试。`;
+            }
             return appendExportBackupHint(`手动填表前自动修复提交失败，未保存更改：${withFloor}`);
         }
         if (kind.type === 'postcondition_failed') {
             const detail = String(kind.error || '重新加载或后置校验失败').trim();
-            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            const scopePrefix = kind.scopeChangeKind === 'chat' ? '原聊天' : '';
+            const withFloor = joinFloor(detail, formatFloorSuffix(kind.summary.sourceMessageIndex, detail, scopePrefix));
             const normalized = /[。！？]$/.test(withFloor) ? withFloor : `${withFloor}。`;
-            return `修复已保存，但重新加载失败：${normalized}请重新加载当前聊天核对数据后再试。`;
+            if (kind.scopeChangeKind === 'chat') {
+                return `原聊天的历史修复已保存，但后续检查或重新加载失败：${normalized}当前聊天未改动，请回到原聊天核对数据后再试。`;
+            }
+            if (kind.scopeChangeKind === 'isolation') {
+                return `原隔离标识的历史修复已保存，但后续检查或重新加载失败：${normalized}当前隔离标识未改动，请切回原隔离标识核对数据后再试。`;
+            }
+            return `修复已保存，但后续检查或重新加载失败：${normalized}请重新加载当前聊天核对数据后再试。`;
         }
         if (kind.type === 'exception') {
             const detail = kind.error instanceof Error ? kind.error.message : String(kind.error || '未知异常');
@@ -6369,13 +6408,14 @@ async function ensureManualRefillAnchorHealth_ACU(
             return { blockedError: formatBlockedError({ type: 'requires_confirmation', summary }), healed: false };
         }
         const commitResult = await commitPreparedV2Recovery_ACU(summary.planId);
+        const scopeChangeKind = resolveScopeChangeKind(commitResult);
         if (commitResult.status === 'committed_postcondition_failed') {
             logWarn_ACU('[ManualUpdate] 锚点自动收敛已保存但后置校验/重载失败：', commitResult.error || commitResult.status);
-            return { blockedError: formatBlockedError({ type: 'postcondition_failed', summary, error: commitResult.error }), healed: false };
+            return { blockedError: formatBlockedError({ type: 'postcondition_failed', summary, error: commitResult.error, scopeChangeKind }), healed: false };
         }
         if (commitResult.status !== 'committed') {
             logWarn_ACU('[ManualUpdate] 锚点自动收敛提交失败：', commitResult.error || commitResult.status);
-            return { blockedError: formatBlockedError({ type: 'commit_failed', summary, error: commitResult.error }), healed: false };
+            return { blockedError: formatBlockedError({ type: 'commit_failed', summary, error: commitResult.error, scopeChangeKind }), healed: false };
         }
         logWarn_ACU('[ManualUpdate] 锚点自动收敛完成：', summary.message);
     } catch (error) {
