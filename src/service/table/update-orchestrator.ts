@@ -6282,6 +6282,12 @@ async function ensureManualRefillAnchorHealth_ACU(
         if (!options.checkZeroRoot) return null;
         const hasFrames = chat.some(message => message && !message.is_user && isV2TagData_ACU(readIsolatedTagData_ACU(message, isolationKey)));
         if (hasFrames && !hasAnyV2Checkpoint_ACU(chat, isolationKey)) {
+            if (isDemotedTemplateOnlyEmptyShellChatV2_ACU(chat, isolationKey, {
+                enabled: Boolean(settings_ACU?.dataIsolationEnabled),
+                code: String(settings_ACU?.dataIsolationCode || ''),
+            })) {
+                return null;
+            }
             return 'V2 orchestrateManualUpdate:anchor_preflight 检测到零根状态：该隔离键存在 V2 storage frame 但没有任何 full checkpoint 锚点，persist 层将拒绝隐式 migration checkpoint。';
         }
         return null;

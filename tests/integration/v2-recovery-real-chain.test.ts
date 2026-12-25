@@ -717,9 +717,15 @@ describe('复核项 1（真实链路）：从旧备份还原的筛选、冲突�
     expect(restoredTag1.recoveryBackup).toEqual(originalBackup1);
   });
 
-  it('只有降级备份（demoted_template_only_root）时不生成还原计划，且增量手动重填不会复活旧模板表', async () => {
+  it('只有降级备份（demoted_template_only_root）时不生成还原计划，且普通手动填表成功、仅建唯一 init 存档点、不复活旧模板表', async () => {
     const { prepareV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
-    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    const { collectV2FullCheckpointIndices_ACU } = await import('../../src/service/table/storage-frame-v2-persist');
+    const { loadTableStateFromFramesV2Detailed_ACU } = await import('../../src/service/table/storage-frame-v2-replay');
+    const {
+      orchestrateManualUpdate_ACU,
+      processUpdatesBatch_ACU,
+      executeCardUpdateCore_ACU,
+    } = await import('../../src/service/table/update-orchestrator');
     const deprecatedTemplateData = {
       mate: { type: 'chatSheets', version: 1 },
       sheet_old_deprecated: makeSheet('已废弃旧表', [['row_id', '名称'], ['1', '示例行']]),
@@ -748,23 +754,46 @@ describe('复核项 1（真实链路）：从旧备份还原的筛选、冲突�
           },
         },
       },
-      { is_user: false, mes: 'AI 2' },
+      { is_user: true, mes: '玩家行动' },
+      { is_user: false, mes: 'AI 2（获得钢剑）' },
     ];
-    const chatBefore = JSON.stringify(h.state.chat);
 
     const summary = await prepareV2Recovery_ACU();
     expect(summary.planId).toBeUndefined();
     expect(summary.status).not.toBe('recoverable_from_recovery_backup');
 
-    // 增量手动重填（clearBeforeUpdate: false）不得把废弃旧表写回聊天
-    const processBatch = vi.fn(async () => ({ success: true }));
-    await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+    // 普通手动填表（clearBeforeUpdate: false）走完整真实入口：成功、建立唯一 init 存档点、重载保留新数据、不复活废弃旧表
+    const realProcessBatch = (indices: number[], mode: string, options: any) => processUpdatesBatch_ACU(
+      indices,
+      mode,
+      options,
+      (messagesToUse, saveTargetIndex, updateMode, isSilentMode, targetSheetKeys, requestOptions, progressContext, abortController) =>
+        executeCardUpdateCore_ACU(
+          messagesToUse,
+          saveTargetIndex,
+          false,
+          updateMode,
+          isSilentMode,
+          targetSheetKeys,
+          requestOptions,
+          abortController ?? new AbortController(),
+          progressContext,
+        ),
+    );
+    const manualRes = await orchestrateManualUpdate_ACU(['sheet_0'], realProcessBatch, vi.fn(async () => undefined), {
       clearBeforeUpdate: false,
     });
-    expect(h.saveChatStrict).not.toHaveBeenCalled();
-    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
-    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toBeUndefined();
-    expect(processBatch).not.toHaveBeenCalled();
+    expect(manualRes.success, `manualRes=${JSON.stringify(manualRes)}`).toBe(true);
+    const fullRoots = collectV2FullCheckpointIndices_ACU(h.state.chat, '');
+    expect(fullRoots).toHaveLength(1);
+    const cp = h.state.chat[fullRoots[0]].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint;
+    expect(cp.reason).toBe('init');
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data?.sheet_0?.content?.some((row: any[]) => row[1] === '钢剑')).toBe(true);
+    expect(replayed?.data?.sheet_old_deprecated).toBeUndefined();
   });
 
   it('两份内容不同的数据备份并存时停止，不按时间猜测，并列出各备份楼层与时间提示导出备份', async () => {
@@ -895,6 +924,370 @@ describe('复核项 1（真实链路）：从旧备份还原的筛选、冲突�
     const commitRes = await commitPreparedV2Recovery_ACU(summary.planId!);
     expect(commitRes.status).toBe('committed');
     expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].recoveryBackup).toEqual(originalBackup);
+  });
+
+  it('多份内容完全相同的干净完整备份并存时可正常还原并保留原备份', async () => {
+    const { prepareV2Recovery_ACU, commitPreparedV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const sameData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    const backup1 = {
+      version: 1,
+      createdAt: 1700000006000,
+      recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+      sourceMessageIndex: 1,
+      storageFrame: makeFullFrame(sameData, 'init', 2),
+    };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(sameData, 'init', 1),
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-1', logEntries: [] },
+            recoveryBackup: JSON.parse(JSON.stringify(backup1)),
+          },
+        },
+      },
+    ];
+
+    const summary = await prepareV2Recovery_ACU();
+    expect(summary.status).toBe('recoverable_from_recovery_backup');
+    expect(summary.requiresConfirmation).toBe(false);
+    expect(summary.planId).toBeTruthy();
+
+    const commitRes = await commitPreparedV2Recovery_ACU(summary.planId!);
+    expect(commitRes.status).toBe('committed');
+    expect(h.state.chat[1].TavernDB_ACU_IsolatedData[''].recoveryBackup).toEqual(backup1);
+  });
+
+  it('第三轮复核 1：备份帧自带 logEntries / perSheetCheckpoints / sheetTimelineEvents 或 discardedPrefixFrames 非空时不生成计划，返回 unrecoverable', async () => {
+    const { prepareV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+
+    const variants: Array<{ label: string; backup: Record<string, any> }> = [
+      {
+        label: '备份帧自带 logEntries',
+        backup: {
+          version: 1,
+          createdAt: 1700000001000,
+          recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+          sourceMessageIndex: 0,
+          storageFrame: {
+            ...makeFullFrame(dataA, 'init', 1),
+            logEntries: [{
+              seq: 1,
+              entryId: 'bk-log-1',
+              createdAt: 2,
+              source: 'group_fill',
+              targetMessageIndex: 0,
+              aiFloor: 1,
+              filledSheetKeys: ['sheet_0'],
+              changedSheetKeys: ['sheet_0'],
+              groupKeys: [],
+              operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '较新物品'] }],
+            }],
+          },
+        },
+      },
+      {
+        label: '备份帧自带 perSheetCheckpoints',
+        backup: {
+          version: 1,
+          createdAt: 1700000001000,
+          recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+          sourceMessageIndex: 0,
+          storageFrame: {
+            ...makeFullFrame(dataA, 'init', 1),
+            perSheetCheckpoints: { sheet_0: { createdAt: 2, sheetData: dataA.sheet_0 } },
+          },
+        },
+      },
+      {
+        label: '备份帧自带 sheetTimelineEvents',
+        backup: {
+          version: 1,
+          createdAt: 1700000001000,
+          recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+          sourceMessageIndex: 0,
+          storageFrame: {
+            ...makeFullFrame(dataA, 'init', 1),
+            sheetTimelineEvents: [{ kind: 'sheet_hidden', sheetKey: 'sheet_0', createdAt: 2 }],
+          },
+        },
+      },
+      {
+        label: 'backup.discardedPrefixFrames 非空',
+        backup: {
+          version: 1,
+          createdAt: 1700000001000,
+          recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+          sourceMessageIndex: 0,
+          storageFrame: makeFullFrame(dataA, 'init', 1),
+          discardedPrefixFrames: [{ messageIndex: 0, storageFrame: makeFullFrame(dataA, 'init', 0) }],
+        },
+      },
+    ];
+
+    for (const v of variants) {
+      h.state.chat = [
+        {
+          is_user: false,
+          mes: 'AI 1',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+              recoveryBackup: v.backup,
+            },
+          },
+        },
+      ];
+      const summary = await prepareV2Recovery_ACU();
+      expect(summary.status, v.label).toBe('unrecoverable');
+      expect(summary.planId, v.label).toBeUndefined();
+      expect(summary.message, v.label).toContain('#0');
+      expect(summary.message, v.label).toContain('导出原始数据帧备份');
+    }
+  });
+
+  it('第三轮复核 2：无完整存档点但带实质数据（或存档点结构不完整）的较新备份不被静默跳过，阻止误还原旧备份', async () => {
+    const { prepareV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const oldData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '旧铁剑']]) };
+
+    const badNewerBackups: Array<{ label: string; backup: Record<string, any> }> = [
+      {
+        label: '较新备份无 checkpoint 但带 logEntries',
+        backup: {
+          version: 1,
+          createdAt: 1700000009000,
+          recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+          sourceMessageIndex: 1,
+          storageFrame: {
+            version: 2,
+            logEntries: [{
+              seq: 1,
+              entryId: 'newer-log',
+              createdAt: 9,
+              source: 'group_fill',
+              targetMessageIndex: 1,
+              aiFloor: 2,
+              filledSheetKeys: ['sheet_0'],
+              changedSheetKeys: ['sheet_0'],
+              groupKeys: [],
+              operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '新神器'] }],
+            }],
+          },
+        },
+      },
+      {
+        label: '较新备份存档点结构不完整（kind=partial）',
+        backup: {
+          version: 1,
+          createdAt: 1700000009000,
+          recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+          sourceMessageIndex: 1,
+          storageFrame: {
+            version: 2,
+            checkpoint: { kind: 'partial', createdAt: 9, data: oldData },
+            logEntries: [],
+          },
+        },
+      },
+    ];
+
+    for (const item of badNewerBackups) {
+      h.state.chat = [
+        {
+          is_user: false,
+          mes: 'AI 1',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+              recoveryBackup: {
+                version: 1,
+                createdAt: 1700000001000,
+                recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+                sourceMessageIndex: 0,
+                storageFrame: makeFullFrame(oldData, 'init', 1),
+              },
+            },
+          },
+        },
+        {
+          is_user: false,
+          mes: 'AI 2',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: { version: 2, headRevision: 'rev-1', logEntries: [] },
+              recoveryBackup: item.backup,
+            },
+          },
+        },
+      ];
+      const summary = await prepareV2Recovery_ACU();
+      expect(summary.status, item.label).toBe('unrecoverable');
+      expect(summary.planId, item.label).toBeUndefined();
+      expect(summary.message, item.label).toContain('#1');
+      expect(summary.message, item.label).toContain('导出原始数据帧备份');
+    }
+  });
+
+  it('第三轮复核 3：旧备份还原前直接扫描原始 chat，命中过渡根 / 损坏容器或畸形 V2 / 旧版 V1 数据时返回 unrecoverable', async () => {
+    const { prepareV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const { isDemotedTemplateOnlyEmptyShellChatV2_ACU } = await import('../../src/service/table/storage-frame-v2-persist');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    const makeBackupMsg = () => ({
+      is_user: false,
+      mes: 'AI 1',
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+          recoveryBackup: {
+            version: 1,
+            createdAt: 1700000001000,
+            recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+            sourceMessageIndex: 0,
+            storageFrame: makeFullFrame(dataA, 'init', 1),
+          },
+        },
+      },
+    });
+
+    // (a) 存在过渡根（compatTransitionCheckpoint）
+    h.state.chat = [
+      makeBackupMsg(),
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            compatTransitionCheckpoint: {
+              version: 1,
+              kind: 'compat_replay_transition',
+              createdAt: 10,
+              tolerances: [],
+              cutoff: { messageIndex: 1, seq: 0, operationIndex: -1 },
+              data: dataA,
+            },
+          },
+        },
+      },
+    ];
+    let summary = await prepareV2Recovery_ACU();
+    expect(summary.status, '过渡根').toBe('unrecoverable');
+    expect(summary.planId, '过渡根').toBeUndefined();
+    expect(summary.message, '过渡根').toContain('#1');
+
+    // (b) 存在损坏 IsolatedData 容器
+    h.state.chat = [
+      makeBackupMsg(),
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: 'corrupted-not-an-object',
+      },
+    ];
+    summary = await prepareV2Recovery_ACU();
+    expect(summary.status, '损坏容器').toBe('unrecoverable');
+    expect(summary.planId, '损坏容器').toBeUndefined();
+    expect(summary.message, '损坏容器').toContain('#1');
+
+    // (c) 存在 V2 痕迹但不是合法 V2 帧
+    h.state.chat = [
+      makeBackupMsg(),
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: 'broken-not-array' },
+          },
+        },
+      },
+    ];
+    summary = await prepareV2Recovery_ACU();
+    expect(summary.status, '畸形 V2 帧').toBe('unrecoverable');
+    expect(summary.planId, '畸形 V2 帧').toBeUndefined();
+    expect(summary.message, '畸形 V2 帧').toContain('#1');
+
+    // (d) 存在旧版 V1 数据（顶层 & isolated independentData）
+    h.state.chat = [
+      makeBackupMsg(),
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IndependentData: { sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '旧版数据']]) },
+      },
+    ];
+    summary = await prepareV2Recovery_ACU();
+    expect(summary.status, '旧版 V1 顶层数据').toBe('unrecoverable');
+    expect(summary.planId, '旧版 V1 顶层数据').toBeUndefined();
+    expect(summary.message, '旧版 V1 顶层数据').toContain('#1');
+
+    h.state.chat = [
+      makeBackupMsg(),
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            independentData: { sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '旧版隔离数据']]) },
+          },
+        },
+      },
+    ];
+    summary = await prepareV2Recovery_ACU();
+    expect(summary.status, '旧版 V1 隔离数据').toBe('unrecoverable');
+    expect(summary.planId, '旧版 V1 隔离数据').toBeUndefined();
+    expect(summary.message, '旧版 V1 隔离数据').toContain('#1');
+
+    // (e) isDemotedTemplateOnlyEmptyShellChatV2_ACU 遇到损坏容器必须返回 false
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1,
+              recoveryKind: 'demoted_template_only_root',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(dataA, 'template_only', 1),
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: 'corrupted-container',
+      },
+    ];
+    expect(isDemotedTemplateOnlyEmptyShellChatV2_ACU(h.state.chat, '')).toBe(false);
   });
 });
 
