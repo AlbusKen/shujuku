@@ -5266,13 +5266,13 @@ export async function orchestrateManualCatchUp_ACU(
         String(currentChatFileIdentifier_ACU || '').trim() === initialScope.chatKey
         && getCurrentIsolationKey_ACU() === initialScope.isolationKey
     );
-    const buildScopeSwitchedBlockedResult = (currentPlan: ManualCatchUpPlan_ACU, committedToOriginalChat: boolean): ManualUpdateResult => ({
+    const buildScopeSwitchedBlockedResult = (currentPlan: ManualCatchUpPlan_ACU | undefined, committedToOriginalChat: boolean): ManualUpdateResult => ({
         success: false,
         outcome: 'blocked',
         error: committedToOriginalChat
             ? '原聊天的历史修复已保存，但期间已切换聊天或隔离标识，已停止本次追平（未写入当前聊天）。'
             : '追平期间聊天或隔离标识已切换，已取消历史修复与追平，原记录未改动。',
-        catchUpPlan: currentPlan,
+        ...(currentPlan ? { catchUpPlan: currentPlan } : {}),
         committedBucketCount: 0,
         dataCommitted: false,
         replayVerified: false,
@@ -5285,6 +5285,9 @@ export async function orchestrateManualCatchUp_ACU(
     // 新锚点，persist 会以 target < latestFullCheckpoint fail-fast 拒绝，用户已经白白
     // 支付了一次 AI 调用。迁移成功后必须重载存储运行时与聊天，再重新规划与重新预检。
     const migration = await ensureLegacyStorageMigratedBeforeWrite_ACU('orchestrateManualCatchUp:preplan', { pinPristineIdentity: true });
+    if (!isInitialScopeCurrent()) {
+        return buildScopeSwitchedBlockedResult(undefined, Boolean(migration?.migrated || migration?.identityPinned));
+    }
     if (!migration.success) {
         return {
             success: false,
@@ -5300,6 +5303,9 @@ export async function orchestrateManualCatchUp_ACU(
         // 迁移改写聊天持久化拓扑：内存 runtime、模板与聊天数组都必须基于新状态重建，
         // 否则规划会建立在迁移前的陈旧快照上。
         const reloadResult = await reloadStorageProvider();
+        if (!isInitialScopeCurrent()) {
+            return buildScopeSwitchedBlockedResult(undefined, true);
+        }
         if (!reloadResult?.ok) {
             return {
                 success: false,
@@ -5315,6 +5321,9 @@ export async function orchestrateManualCatchUp_ACU(
     }
 
     const planningResult = await prepareManualCatchUpPlan_ACU(targetKeys);
+    if (!isInitialScopeCurrent()) {
+        return buildScopeSwitchedBlockedResult(planningResult?.plan, false);
+    }
     if (!planningResult.success || !planningResult.plan) {
         return { success: false, error: planningResult.error || '无法生成手动追平计划。' };
     }
