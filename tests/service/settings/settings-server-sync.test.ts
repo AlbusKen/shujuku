@@ -68,6 +68,7 @@ import {
   _setServerSettingsFetcherForTests_ACU,
   evaluateFirstWriteServerGate_ACU,
   fetchServerAcuSettingsNamespace_ACU,
+  getCurrentSettingsLoadBaseline_ACU,
   hydrateLocalTavernNamespaceFromServer_ACU,
   inspectServerNamespaceConflict_ACU,
   recordSettingsLoadBaseline_ACU,
@@ -400,7 +401,49 @@ describe('inspectServerNamespaceConflict_ACU', () => {
     }, baseline)).toMatchObject({ conflict: true, reason: 'server_newer_settings' });
   });
 
-  it('基线任一键或键列表读取失败时不放行；存储恢复后重试自动重读基线并正常放行保存', async () => {
+  it('globalMeta 存在但缺默认设置时，其他设备改过模板预设（本地时间更晚或相同）均判冲突且不覆盖', () => {
+    const globalMetaKey = STORAGE_KEY_GLOBAL_META_ACU;
+    const presetsKey = STORAGE_KEY_TEMPLATE_PRESETS_ACU;
+    const metaRaw = '{"version":1,"activeIsolationCode":""}';
+    const localPresets = '{"version":1,"presets":{"A":{"v":1}}}';
+    const serverPresets = '{"version":1,"presets":{"A":{"v":2}}}';
+
+    mockGetLoadedWrittenAt.mockReturnValue(2000);
+    const store = makeMockStore({
+      [globalMetaKey]: metaRaw,
+      [presetsKey]: localPresets,
+    });
+    const baseline = recordSettingsLoadBaseline_ACU({
+      store,
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: false,
+      profileSettingsMissing: true,
+      profileTemplateMissing: true,
+    });
+
+    // 服务器时间更早（本地时间更晚）
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [globalMetaKey]: metaRaw,
+        [presetsKey]: serverPresets,
+        __acuSettingsWrittenAt: 1000,
+      },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_newer_settings' });
+
+    // 服务器时间与本地相同
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [globalMetaKey]: metaRaw,
+        [presetsKey]: serverPresets,
+        __acuSettingsWrittenAt: 2000,
+      },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_newer_settings' });
+  });
+
+  it('基线任一键或键列表读取失败时不放行；持续失败不死循环；重试通过完整重载更新代次且并发共用一次请求', async () => {
     const settingsKey = getProfileSettingsKey_ACU('');
     const templateKey = getProfileTemplateKey_ACU('');
     const presetsKey = STORAGE_KEY_TEMPLATE_PRESETS_ACU;
@@ -427,6 +470,17 @@ describe('inspectServerNamespaceConflict_ACU', () => {
       }),
     };
 
+    const reloadBaseline = vi.fn(() => {
+      recordSettingsLoadBaseline_ACU({
+        store: flakyStore,
+        backend: 'tavern',
+        activeCode: '',
+        globalMetaMissing: true,
+        profileSettingsMissing: false,
+        profileTemplateMissing: false,
+      });
+    });
+
     const baseline1 = recordSettingsLoadBaseline_ACU({
       store: flakyStore,
       backend: 'tavern',
@@ -441,27 +495,45 @@ describe('inspectServerNamespaceConflict_ACU', () => {
       [templateKey]: rawTemplate,
       [presetsKey]: rawPresets,
     };
-    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({ status: 'present' as const, namespace: serverNs })));
+    let resolveServerFetch: ((v: { status: 'present'; namespace: Record<string, unknown> }) => void) | null = null;
+    const fetcher = vi.fn(() => new Promise<{ status: 'present'; namespace: Record<string, unknown> }>((resolve) => {
+      resolveServerFetch = resolve;
+    }));
+    _setServerSettingsFetcherForTests_ACU(fetcher);
 
-    // 1) 单键读取失败：不放行
+    // 1) 单键读取失败：未提供重载回调时拦截；提供重载回调但持续失败时仅重载一次即返回 error、不发网络请求、不死循环
     expect(inspectServerNamespaceConflict_ACU({ status: 'present', namespace: serverNs }, baseline1)).toMatchObject({
       conflict: true,
     });
-    const blockedRes = await verifyServerSettingsBeforeFirstWrite_ACU();
+    expect((await verifyServerSettingsBeforeFirstWrite_ACU()).status).toBe('error');
+    const blockedRes = await verifyServerSettingsBeforeFirstWrite_ACU({ onBaselineReload: reloadBaseline });
     expect(blockedRes.status).toBe('error');
+    expect(reloadBaseline).toHaveBeenCalledTimes(1);
+    expect(fetcher).not.toHaveBeenCalled();
     expect(evaluateFirstWriteServerGate_ACU(flakyStore)).toMatchObject({
       allow: false,
       code: 'server_check_failed',
       shouldStartCheck: true,
     });
 
-    // 2) 存储恢复后重试：自动重新读取基线，核对通过并放行（不永久锁死）
+    // 2) 存储恢复后并发两次重试：只重载一次、只发一次服务器请求、使用新代次核对通过并放行
     failPresetsRead = false;
-    const recoveredRes = await verifyServerSettingsBeforeFirstWrite_ACU();
-    expect(recoveredRes).toEqual({ status: 'verified', serverEmpty: false });
+    reloadBaseline.mockClear();
+    const epochBefore = getCurrentSettingsLoadBaseline_ACU()!.loadEpoch;
+    const p1 = verifyServerSettingsBeforeFirstWrite_ACU({ onBaselineReload: reloadBaseline });
+    const p2 = verifyServerSettingsBeforeFirstWrite_ACU({ onBaselineReload: reloadBaseline });
+    expect(p1).toBe(p2);
+    expect(reloadBaseline).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(getCurrentSettingsLoadBaseline_ACU()!.loadEpoch).toBeGreaterThan(epochBefore);
+
+    resolveServerFetch!({ status: 'present', namespace: serverNs });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ status: 'verified', serverEmpty: false });
+    expect(r2).toEqual({ status: 'verified', serverEmpty: false });
     expect(evaluateFirstWriteServerGate_ACU(flakyStore)).toEqual({ allow: true });
 
-    // 3) 键列表读取失败：同样不放行；恢复后重试能放行
+    // 3) 键列表读取失败：同样不放行；不传回调即使底层恢复也不静默只重采基线；传回调完整重载后放行
     failKeysEnum = true;
     const baseline2 = recordSettingsLoadBaseline_ACU({
       store: flakyStore,
@@ -474,10 +546,17 @@ describe('inspectServerNamespaceConflict_ACU', () => {
     expect(inspectServerNamespaceConflict_ACU({ status: 'present', namespace: serverNs }, baseline2)).toMatchObject({
       conflict: true,
     });
+    failKeysEnum = false;
+    // 未提供完整重载回调时，不得通过旧的“仅重采基线”偷偷放行
     expect((await verifyServerSettingsBeforeFirstWrite_ACU()).status).toBe('error');
 
-    failKeysEnum = false;
-    expect(await verifyServerSettingsBeforeFirstWrite_ACU()).toEqual({ status: 'verified', serverEmpty: false });
+    fetcher.mockClear();
+    reloadBaseline.mockClear();
+    const p3 = verifyServerSettingsBeforeFirstWrite_ACU({ onBaselineReload: reloadBaseline });
+    expect(reloadBaseline).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    resolveServerFetch!({ status: 'present', namespace: serverNs });
+    expect(await p3).toEqual({ status: 'verified', serverEmpty: false });
     expect(evaluateFirstWriteServerGate_ACU(flakyStore)).toEqual({ allow: true });
   });
 });

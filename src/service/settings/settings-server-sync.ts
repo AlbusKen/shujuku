@@ -97,12 +97,13 @@ export type ServerSettingsFetcher_ACU = () => Promise<ServerNamespaceFetchResult
 
 let loadEpochCounter_ACU = 0;
 let currentBaseline_ACU: SettingsLoadBaseline_ACU | null = null;
-let currentBaselineStore_ACU: any = null;
 let verifiedLoadEpoch_ACU: number | null = null;
 let verifiedServerEmpty_ACU = true;
 let lastVerificationState_ACU: SettingsFirstWriteServerCheckState_ACU = 'not_required';
 let lastVerificationError_ACU: string | null = null;
 let inFlightVerification_ACU: { epoch: number; promise: Promise<ServerSettingsVerificationResult_ACU> } | null = null;
+let activeConflictHydratedWrittenAt_ACU: number | null = null;
+let isBaselineReloadInProgress_ACU = false;
 let customFetcherForTests_ACU: ServerSettingsFetcher_ACU | null = null;
 
 function readOptionalExport_ACU<T>(mod: Record<string, unknown>, key: string, fallback: T): T {
@@ -186,31 +187,13 @@ function readLoadedWrittenAtSafe_ACU(): number | null {
     'getLoadedTavernSettingsWrittenAt_ACU',
     null,
   );
-  let loaded: number | null = null;
-  if (typeof getter === 'function') {
-    try {
-      const value = getter();
-      loaded = typeof value === 'number' && Number.isFinite(value) ? value : null;
-    } catch {
-      loaded = null;
-    }
+  if (typeof getter !== 'function') return null;
+  try {
+    const value = getter();
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
   }
-  if (loaded === null) return null;
-  const nsGetter = readOptionalExport_ACU<(() => any) | null>(
-    tavernStorage_ACU as any,
-    'getTavernSettingsNamespace_ACU',
-    null,
-  );
-  if (typeof nsGetter === 'function') {
-    try {
-      const localNs = nsGetter();
-      const currentNsWrittenAt = readWrittenAtSafe_ACU(localNs);
-      if (currentNsWrittenAt > loaded) return currentNsWrittenAt;
-    } catch {
-      // ignore
-    }
-  }
-  return loaded;
 }
 
 function readBaselineKeyEntry_ACU(store: any, key: string, isTemplateKey = false): BaselineKeyEntry_ACU {
@@ -365,47 +348,6 @@ function cloneBaselineKeyEntries_ACU(entries: Record<string, BaselineKeyEntry_AC
   return cloned;
 }
 
-function resolveCurrentConfigStoreForRefresh_ACU(): any {
-  if (currentBaselineStore_ACU) return currentBaselineStore_ACU;
-  const getter = readOptionalExport_ACU<(() => any) | null>(
-    tavernStorage_ACU as any,
-    'getConfigStorage_ACU',
-    null,
-  );
-  if (typeof getter === 'function') {
-    try { return getter(); } catch { return null; }
-  }
-  return null;
-}
-
-/** 重试时重新读取本地基线：存储读取恢复后可解除读失败阻断，避免永久锁死。 */
-function refreshBaselineEntriesIfReadFailed_ACU(baseline: SettingsLoadBaseline_ACU): SettingsLoadBaseline_ACU {
-  if (!hasBaselineReadFailure_ACU(baseline)) return baseline;
-  const store = resolveCurrentConfigStoreForRefresh_ACU();
-  const { profileKeysSnapshot, keyEntries } = sampleBaselineEntries_ACU(store, baseline.activeCode, {
-    globalMetaMissing: baseline.globalMetaMissing,
-    profileSettingsMissing: baseline.profileSettingsMissing,
-    profileTemplateMissing: baseline.profileTemplateMissing,
-  });
-  const globalMetaKey = getGlobalMetaKey_ACU();
-  const settingsKey = getProfileSettingsKeySafe_ACU(baseline.activeCode);
-  const templateKey = getProfileTemplateKeySafe_ACU(baseline.activeCode);
-  const updated: SettingsLoadBaseline_ACU = {
-    ...baseline,
-    globalMetaRaw: extractRawStringProjection_ACU(keyEntries[globalMetaKey]),
-    profileSettingsRaw: extractRawStringProjection_ACU(keyEntries[settingsKey]),
-    profileTemplateRaw: extractRawStringProjection_ACU(keyEntries[templateKey]),
-    canEnumerateProfileKeys: profileKeysSnapshot.status === 'present',
-    knownProfileKeys: profileKeysSnapshot.status === 'present' ? [...profileKeysSnapshot.keys] : [],
-    keyEntries,
-    profileKeysSnapshot,
-  };
-  if (currentBaseline_ACU && currentBaseline_ACU.loadEpoch === baseline.loadEpoch) {
-    currentBaseline_ACU = updated;
-  }
-  return updated;
-}
-
 function hasOwnPresentValue_ACU(ns: Record<string, unknown>, key: string): boolean {
   if (!Object.prototype.hasOwnProperty.call(ns, key)) return false;
   const value = ns[key];
@@ -469,7 +411,11 @@ export function recordSettingsLoadBaseline_ACU(params: {
     profileSettingsMissing: params.profileSettingsMissing,
     profileTemplateMissing: params.profileTemplateMissing,
     loadedFromDefaults,
-    loadedWrittenAt: params.backend === 'tavern' ? readLoadedWrittenAtSafe_ACU() : null,
+    loadedWrittenAt: params.backend === 'tavern'
+      ? (activeConflictHydratedWrittenAt_ACU !== null
+          ? activeConflictHydratedWrittenAt_ACU
+          : readLoadedWrittenAtSafe_ACU())
+      : null,
     globalMetaRaw: extractRawStringProjection_ACU(keyEntries[globalMetaKey]),
     profileSettingsRaw: extractRawStringProjection_ACU(keyEntries[settingsKey]),
     profileTemplateRaw: extractRawStringProjection_ACU(keyEntries[templateKey]),
@@ -480,7 +426,6 @@ export function recordSettingsLoadBaseline_ACU(params: {
   };
 
   currentBaseline_ACU = baseline;
-  currentBaselineStore_ACU = params.store ?? null;
   verifiedLoadEpoch_ACU = null;
   verifiedServerEmpty_ACU = true;
   inFlightVerification_ACU = null;
@@ -798,10 +743,10 @@ export function inspectServerNamespaceConflict_ACU(
     [globalMetaKey, false],
     [settingsKey, false],
     [templateKey, true],
+    [templatePresetsKey, false],
   ];
   if (baseline.globalMetaMissing) {
     keysToCheck.push(
-      [templatePresetsKey, false],
       [allSettingsKey, false],
       [customTemplateKey, true],
     );
@@ -865,44 +810,97 @@ export function hydrateLocalTavernNamespaceFromServer_ACU(serverNs: Record<strin
  */
 export function verifyServerSettingsBeforeFirstWrite_ACU(options: {
   force?: boolean;
+  onBaselineReload?: () => void;
   onConflictReload?: () => void;
   onSettled?: () => void;
 } = {}): Promise<ServerSettingsVerificationResult_ACU> {
-  const baseline = currentBaseline_ACU;
-  if (!baseline || baseline.backend !== 'tavern') {
+  if (isBaselineReloadInProgress_ACU) {
+    return Promise.resolve({
+      status: 'error',
+      error: '配置正在重新加载中，已跳过重复核对。',
+    });
+  }
+  const initialBaseline = currentBaseline_ACU;
+  if (!initialBaseline || initialBaseline.backend !== 'tavern') {
     return Promise.resolve({ status: 'not_required' });
   }
-  if (!options.force && !baseline.loadedFromDefaults) {
+  if (!options.force && !initialBaseline.loadedFromDefaults) {
     return Promise.resolve({ status: 'not_required' });
   }
-  if (!options.force && verifiedLoadEpoch_ACU === baseline.loadEpoch) {
+  if (!options.force && verifiedLoadEpoch_ACU === initialBaseline.loadEpoch) {
     return Promise.resolve({ status: 'verified', serverEmpty: verifiedServerEmpty_ACU });
   }
-  if (inFlightVerification_ACU && inFlightVerification_ACU.epoch === baseline.loadEpoch) {
+  if (inFlightVerification_ACU && inFlightVerification_ACU.epoch === initialBaseline.loadEpoch) {
     return inFlightVerification_ACU.promise;
   }
 
-  const startEpoch = baseline.loadEpoch;
+  let activeBaseline = initialBaseline;
+  if (hasBaselineReadFailure_ACU(activeBaseline)) {
+    const readFailedMessage = '本地配置基线读取失败，无法确认是否会覆盖服务器配置，已阻止写入，请重试。';
+    if (typeof options.onBaselineReload !== 'function') {
+      lastVerificationState_ACU = 'error';
+      lastVerificationError_ACU = readFailedMessage;
+      setSettingsServerCheckState_ACU('error', readFailedMessage);
+      logError_ACU('[设置核对] 本地配置基线存在读取失败项且未提供完整重载回调，已保持写入阻止。');
+      return Promise.resolve({ status: 'error', error: readFailedMessage });
+    }
+
+    const previousEpoch = activeBaseline.loadEpoch;
+    isBaselineReloadInProgress_ACU = true;
+    try {
+      options.onBaselineReload();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : readFailedMessage;
+      if (currentBaseline_ACU && currentBaseline_ACU.loadEpoch === previousEpoch) {
+        lastVerificationState_ACU = 'error';
+        lastVerificationError_ACU = message;
+        setSettingsServerCheckState_ACU('error', message);
+      }
+      logError_ACU('[设置核对] 重试完整重载设置失败，已保持写入阻止:', message);
+      return Promise.resolve({ status: 'error', error: message });
+    } finally {
+      isBaselineReloadInProgress_ACU = false;
+    }
+
+    const reloadedBaseline = currentBaseline_ACU;
+    if (!reloadedBaseline) {
+      lastVerificationState_ACU = 'error';
+      lastVerificationError_ACU = readFailedMessage;
+      setSettingsServerCheckState_ACU('error', readFailedMessage);
+      return Promise.resolve({ status: 'error', error: readFailedMessage });
+    }
+    if (reloadedBaseline.backend !== 'tavern') {
+      return Promise.resolve({ status: 'not_required' });
+    }
+    if (reloadedBaseline.loadEpoch === previousEpoch || hasBaselineReadFailure_ACU(reloadedBaseline)) {
+      lastVerificationState_ACU = 'error';
+      lastVerificationError_ACU = readFailedMessage;
+      setSettingsServerCheckState_ACU('error', readFailedMessage);
+      logError_ACU('[设置核对] 完整重载后本地配置基线仍存在读取失败项，已保持写入阻止。');
+      return Promise.resolve({ status: 'error', error: readFailedMessage });
+    }
+    if (!options.force && !reloadedBaseline.loadedFromDefaults) {
+      try { options.onSettled?.(); } catch { /* ignore */ }
+      return Promise.resolve({ status: 'not_required' });
+    }
+    if (!options.force && verifiedLoadEpoch_ACU === reloadedBaseline.loadEpoch) {
+      return Promise.resolve({ status: 'verified', serverEmpty: verifiedServerEmpty_ACU });
+    }
+    if (inFlightVerification_ACU && inFlightVerification_ACU.epoch === reloadedBaseline.loadEpoch) {
+      return inFlightVerification_ACU.promise;
+    }
+    activeBaseline = reloadedBaseline;
+  }
+
+  const startEpoch = activeBaseline.loadEpoch;
   lastVerificationState_ACU = 'checking';
   lastVerificationError_ACU = null;
   setSettingsServerCheckState_ACU('checking', null);
-  logDebug_ACU(`[设置核对] 首次写入前向服务器核对权威设置（epoch=${startEpoch}, code=${baseline.activeCode || '(default)'}）...`);
+  logDebug_ACU(`[设置核对] 首次写入前向服务器核对权威设置（epoch=${startEpoch}, code=${activeBaseline.activeCode || '(default)'}）...`);
 
   let settled = false;
   const run = (async (): Promise<ServerSettingsVerificationResult_ACU> => {
     try {
-      const activeBaseline = refreshBaselineEntriesIfReadFailed_ACU(baseline);
-      if (hasBaselineReadFailure_ACU(activeBaseline)) {
-        const message = '本地配置基线读取失败，无法确认是否会覆盖服务器配置，已阻止写入，请重试。';
-        if (currentBaseline_ACU && currentBaseline_ACU.loadEpoch === startEpoch) {
-          lastVerificationState_ACU = 'error';
-          lastVerificationError_ACU = message;
-          setSettingsServerCheckState_ACU('error', message);
-        }
-        logError_ACU('[设置核对] 本地配置基线存在读取失败项，已保持写入阻止。');
-        return { status: 'error', error: message };
-      }
-
       const serverResult = await fetchServerAcuSettingsNamespace_ACU();
       if (!currentBaseline_ACU || currentBaseline_ACU.loadEpoch !== startEpoch) {
         return { status: 'stale' };
@@ -938,12 +936,17 @@ export function verifyServerSettingsBeforeFirstWrite_ACU(options: {
       let reloaded = false;
       let reloadError: string | undefined;
       if (hydrated && typeof options.onConflictReload === 'function') {
+        activeConflictHydratedWrittenAt_ACU = serverResult.namespace
+          ? readWrittenAtSafe_ACU(serverResult.namespace)
+          : null;
         try {
           options.onConflictReload();
           reloaded = true;
         } catch (error) {
           reloadError = error instanceof Error ? error.message : String(error);
           logError_ACU('[设置核对] 回填服务器配置后重载失败，保存门禁保持关闭:', error);
+        } finally {
+          activeConflictHydratedWrittenAt_ACU = null;
         }
       }
       return {
@@ -992,7 +995,6 @@ export function markSettingsFirstWriteCommitted_ACU(): void {
 /** 仅供测试/内部门禁重置：清空服务器核对基线状态。 */
 export function resetServerWriteVerificationState_ACU(): void {
   currentBaseline_ACU = null;
-  currentBaselineStore_ACU = null;
   verifiedLoadEpoch_ACU = null;
   verifiedServerEmpty_ACU = true;
   lastVerificationState_ACU = 'not_required';

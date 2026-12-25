@@ -59,6 +59,12 @@ let settingsStorageReadyForSave_ACU = false;
 let settingsReadFailure_ACU: ConfigStorageReadError_ACU | null = null;
 let isLoadingSettingsFromStorage_ACU = false;
 let settingsIdbRetryPromise_ACU: Promise<{ recovered: boolean; error?: ConfigStorageReadError_ACU }> | null = null;
+let pendingDeferredTemplatePersist_ACU: {
+    code: string;
+    templateStr: string;
+    source: 'normalize' | 'default_refresh';
+    previousRefreshVersion?: { had: boolean; value: unknown };
+} | null = null;
 
 export function isSettingsReadLocked_ACU(): boolean {
     return !!settingsReadFailure_ACU;
@@ -236,6 +242,14 @@ function reloadSettingsAfterServerConflict_ACU(): void {
   }
 }
 
+function reloadSettingsForBaselineRecovery_ACU(): void {
+  loadSettings_ACU();
+  if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
+      notifySettingsDeferredLoadSettled_ACU();
+      notifyChatConfigurationChanged_ACU('fill-mode');
+  }
+}
+
 /**
  * 首次写入前向服务器核对权威设置的异步入口。
  * 当加载期因配置缺失回落到默认值时，调用方也可显式 await 核对完成再执行保存。
@@ -245,6 +259,7 @@ export function verifySettingsWithServerBeforeFirstWrite_ACU(
 ): Promise<ServerSettingsVerificationResult_ACU> {
   return verifyServerSettingsBeforeFirstWrite_ACU({
       force: options.force,
+      onBaselineReload: reloadSettingsForBaselineRecovery_ACU,
       onConflictReload: reloadSettingsAfterServerConflict_ACU,
       onSettled: () => {
           if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
@@ -651,8 +666,37 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
     saveGlobalMeta_ACU({ bypassWriteGate: true });
   }
 
+  // 若加载期因缺默认配置档而暂缓了模板规格化/默认模板刷新，在通过首写核对后的首次保存一并落盘。
+  let deferredRefreshRollback: { had: boolean; value: unknown } | null = null;
+  if (pendingDeferredTemplatePersist_ACU) {
+      const pendingTemplate = pendingDeferredTemplatePersist_ACU;
+      if (TABLE_TEMPLATE_ACU !== pendingTemplate.templateStr) {
+          pendingDeferredTemplatePersist_ACU = null;
+      } else if (!isProfileTemplateReadFailed_ACU(pendingTemplate.code)) {
+          try {
+              writeProfileTemplateToStorage_ACU(pendingTemplate.code, pendingTemplate.templateStr);
+              pendingDeferredTemplatePersist_ACU = null;
+          } catch (error) {
+              logWarn_ACU('[设置保存] 加载期暂缓的模板规格化/刷新落盘失败，保留待下次加载补写:', error);
+              if (pendingTemplate.source === 'default_refresh' && pendingTemplate.previousRefreshVersion) {
+                  deferredRefreshRollback = pendingTemplate.previousRefreshVersion;
+              }
+          }
+      } else if (pendingTemplate.source === 'default_refresh' && pendingTemplate.previousRefreshVersion) {
+          deferredRefreshRollback = pendingTemplate.previousRefreshVersion;
+      }
+  }
+
   // 数据层：纯存储持久化（固定写入默认配置档 ''）
-  if (persistSettingsToStorage_ACU(settings_ACU, '') === false) {
+  const settingsToPersist = deferredRefreshRollback
+      ? (() => {
+          const clone = { ...settings_ACU };
+          if (deferredRefreshRollback.had) clone.tableTemplateDefaultsRefreshVersion = deferredRefreshRollback.value;
+          else delete clone.tableTemplateDefaultsRefreshVersion;
+          return clone;
+      })()
+      : settings_ACU;
+  if (persistSettingsToStorage_ACU(settingsToPersist, '') === false) {
       return { saved: false, storageType: 'memory', code: 'storage_error', error: '设置持久化失败。' };
   }
 
@@ -731,11 +775,13 @@ function probeProfileTemplateStatus_ACU(
 export function loadSettings_ACU(): void {
     settingsStorageReadyForSave_ACU = false;
     setSettingsStorageReadyForSave_ACU(false);
+    pendingDeferredTemplatePersist_ACU = null;
     const loadStageRef = { current: 'settings_load' };
     isLoadingSettingsFromStorage_ACU = true;
     try {
         loadSettingsFromStorage_ACU(loadStageRef);
     } catch (error) {
+        pendingDeferredTemplatePersist_ACU = null;
         settingsStorageReadyForSave_ACU = false;
         setSettingsStorageReadyForSave_ACU(false);
         settingsReadFailure_ACU = error instanceof ConfigStorageReadError_ACU
@@ -841,12 +887,15 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           typeof legacySettingsObj?.dataIsolationCode === 'string'
           && legacySettingsObj.dataIsolationCode.trim()
       );
+      const hasLegacyTemplateContent = typeof legacyTemplateRaw === 'string'
+          ? legacyTemplateRaw.trim().length > 0
+          : Boolean(legacyTemplateRaw && String(legacyTemplateRaw).trim().length > 0);
       let didLegacyMigration = false;
       if (
           !globalMeta_ACU.migratedLegacySingleStore
           && !legacySettingsUnreadable
           && !legacyHasIsolationCode
-          && (legacySettingsObj || legacyTemplateRaw)
+          && (legacySettingsObj || hasLegacyTemplateContent)
       ) {
           const targetCode = '';
           const hasProfileSettings = !!readProfileSettingsFromStorage_ACU(targetCode);
@@ -858,7 +907,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
                   toSave.dataIsolationCode = '';
                   writeProfileSettingsToStorage_ACU(targetCode, toSave);
               }
-              if (canWriteLegacyTemplate && legacyTemplateRaw && String(legacyTemplateRaw).trim()) {
+              if (canWriteLegacyTemplate && hasLegacyTemplateContent) {
                   writeProfileTemplateToStorage_ACU(targetCode, String(legacyTemplateRaw));
               }
               globalMeta_ACU.activeIsolationCode = '';
@@ -878,11 +927,14 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           }
       }
 
-      // ── 阶段 3：固定使用默认配置档（加载期不因缺失而无条件写回 globalMeta） ──
+      // ── 阶段 3：固定使用默认配置档（仅当全局元信息与默认配置档设置均真实存在时，才允许加载期写存储） ──
       loadStageRef.current = 'profile_recovery';
       globalMeta_ACU.activeIsolationCode = '';
+      const savedSettingsAtStage3 = readProfileSettingsFromStorage_ACU(activeCode);
       const hasPersistedGlobalMeta = !globalMetaMissingOnLoad || didLegacyMigration;
-      const canPersistGlobalMetaDuringLoad = hasPersistedGlobalMeta;
+      const hasPersistedProfileSettings = savedSettingsAtStage3 !== null;
+      const canPersistGlobalMetaDuringLoad = hasPersistedGlobalMeta && hasPersistedProfileSettings;
+      const canPersistProfileSettingsDuringLoad = canPersistGlobalMetaDuringLoad;
       let shouldPersistGlobalMetaAfterLoad_ACU = false;
 
       // ── 阶段 4：加载模板（缺失时仅内存默认不写回；损坏/本地副本不可读时隔离暂用默认不覆盖；其余存储读取失败直接抛错） ──
@@ -891,17 +943,22 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           allowPersistMigration: canPersistGlobalMetaDuringLoad,
           allowLocalCacheFallback: isLocalCacheDegraded,
       });
+      if (templateLoadResult.loaded === 'persisted' && templateLoadResult.changed && !canPersistGlobalMetaDuringLoad) {
+          pendingDeferredTemplatePersist_ACU = {
+              code: activeCode,
+              templateStr: TABLE_TEMPLATE_ACU,
+              source: 'normalize',
+          };
+      }
       const profileTemplateMissing = templateLoadResult.loaded === 'default';
 
       // ── 阶段 5：加载设置（缺失时仅内存补齐默认与版本标记，绝不写回存储） ──
       loadStageRef.current = 'settings_apply';
       const defaultSettings = buildDefaultSettings_ACU();
       let shouldPersistSettingsAfterLoad_ACU = false;
-      let hasPersistedProfileSettings = false;
 
       try {
-          const savedSettings = readProfileSettingsFromStorage_ACU(activeCode);
-          hasPersistedProfileSettings = savedSettings !== null;
+          const savedSettings = savedSettingsAtStage3;
           if (savedSettings) {
 
               // [迁移逻辑] 检查旧的顶层 worldbookConfig
@@ -1006,9 +1063,6 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           // 读取失败不是首次使用；外层关闭保存门禁并向调用方保留错误。
           throw error;
       }
-
-      // 仅当 globalMeta 与默认配置档设置均真实存在时，才允许在加载期持久化迁移。
-      const canPersistProfileSettingsDuringLoad = hasPersistedProfileSettings && hasPersistedGlobalMeta;
 
       // [剧情推进] 世界书选择以角色卡为单位：把当前角色卡的记录投影到运行时字段。
       // 必须在本函数内任何 saveSettings_ACU 调用之前完成，否则会把上一张卡的选择回写进当前卡槽位。
@@ -1532,9 +1586,20 @@ function refreshDefaultTableTemplateOnce_ACU(
               return;
           }
 
+          const previousRefreshVersion = {
+              had: Object.prototype.hasOwnProperty.call(settings_ACU, 'tableTemplateDefaultsRefreshVersion'),
+              value: settings_ACU.tableTemplateDefaultsRefreshVersion,
+          };
           _set_TABLE_TEMPLATE_ACU(defaultSnapshot.templateStr);
           if (options.allowPersistTemplate !== false) {
               writeProfileTemplateToStorage_ACU(code, defaultSnapshot.templateStr);
+          } else {
+              pendingDeferredTemplatePersist_ACU = {
+                  code,
+                  templateStr: defaultSnapshot.templateStr,
+                  source: 'default_refresh',
+                  previousRefreshVersion,
+              };
           }
           settings_ACU.tableTemplateDefaultsRefreshVersion = TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU;
           saveSettingsOrDefer_ACU();

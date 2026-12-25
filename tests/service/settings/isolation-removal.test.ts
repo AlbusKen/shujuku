@@ -55,7 +55,16 @@ import {
   getProfileSettingsKey_ACU,
   getProfileTemplateKey_ACU,
 } from '../../../src/shared/data-constants';
-import { TABLE_TEMPLATE_ACU } from '../../../src/shared/defaults-json.js';
+import {
+  DEFAULT_TABLE_TEMPLATE_ACU,
+  LEGACY_TABLE_TEMPLATE_SNAPSHOTS_V147_ACU,
+  TABLE_TEMPLATE_ACU,
+} from '../../../src/shared/defaults-json.js';
+import {
+  TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU,
+  VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU,
+  VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU,
+} from '../../../src/shared/defaults';
 import { __resetNoticeHubForTests_ACU } from '../../../src/shared/notice-hub';
 import {
   _resetSettingsLoadReadinessForTests_ACU,
@@ -64,6 +73,7 @@ import {
 import {
   TAVERN_BRIDGE_GLOBAL_KEY_ACU,
   TAVERN_SETTINGS_NAMESPACE_ACU,
+  TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU,
   _resetTavernStorageState_ACU,
   configIdbCache_ACU,
   configIdbDeletedKeys_ACU,
@@ -85,6 +95,7 @@ import { validateZeroLayerBridgeState_ACU } from '../../../src/service/zero-laye
 import { checkpointFingerprint_ACU } from '../../../src/service/zero-layer/checkpoint-payload';
 import {
   _setServerSettingsFetcherForTests_ACU,
+  getCurrentSettingsLoadBaseline_ACU,
   inspectServerNamespaceConflict_ACU,
   recordSettingsLoadBaseline_ACU,
   resetServerWriteVerificationState_ACU,
@@ -95,6 +106,7 @@ import {
   saveSettings_ACU,
   verifySettingsWithServerBeforeFirstWrite_ACU,
 } from '../../../src/service/settings/settings-service';
+import { getDefaultTemplateSnapshot_ACU } from '../../../src/service/template/template-preset-service';
 import { restoreSettingsRescue_ACU } from '../../../src/service/settings/settings-rescue-service';
 import { setTakeoverEnabled_ACU } from '../../../src/service/settings/takeover-control-service';
 import { saveFillModePreferences_ACU, readFillModePreferences_ACU } from '../../../src/service/fill-mode/fill-mode-preferences';
@@ -879,5 +891,430 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).vectorMemoryConfigGlobal.summaryIndexRollingDeltaEnabled).toBe(true);
 
     setTakeoverRuntimeEnabled_ACU(true);
+  });
+
+  // ═══ 终审阻断回归用例 ═══
+
+  function buildV147DefaultTemplateRaw(): string {
+    const base = JSON.parse(JSON.parse(DEFAULT_TABLE_TEMPLATE_ACU));
+    const v147Sheets = LEGACY_TABLE_TEMPLATE_SNAPSHOTS_V147_ACU[0];
+    for (const key of Object.keys(base).filter((k) => k.startsWith('sheet_'))) {
+      const legacy = v147Sheets.find((s: any) => s.name === base[key].name);
+      if (legacy) {
+        base[key].content = [legacy.headers];
+        base[key].sourceData = {
+          ...base[key].sourceData,
+          ...legacy.sourceData,
+        };
+      }
+    }
+    return JSON.stringify(base);
+  }
+
+  it('【1a】元信息存在、缺默认设置 + 需规格化的模板：加载期零写入，核对一次通过，首次保存落盘，重载稳定', async () => {
+    // 使用缺少 mate.updateConfigUiSentinel 的有效模板（normalizeLoadedTemplateObject_ACU 会补齐并改变字符串）
+    const unnormalizedTemplate = JSON.stringify({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: {
+        name: '需规格化表',
+        content: [['row_id', '字段']],
+        sourceData: { ddl: 'CREATE TABLE t_norm (row_id INTEGER PRIMARY KEY, f TEXT);' },
+      },
+    });
+    const initialEntries: Record<string, any> = {
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+        plotEnabledGlobal: true,
+        takeoverEnabledGlobal: true,
+        zeroTkOccupyModeGlobal: false,
+      }),
+      [getProfileTemplateKey_ACU('')]: unnormalizedTemplate,
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 500,
+    };
+    const { ns, saveFn } = setupTavernNamespace(initialEntries);
+    const serverSnapshot = { ...initialEntries };
+    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({
+      status: 'present' as const,
+      namespace: { ...serverSnapshot },
+    })));
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+
+    // 加载期必须零写入，不改写存储模板，不刷新 __acuSettingsWrittenAt
+    expect(saveFn).not.toHaveBeenCalled();
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(unnormalizedTemplate);
+    expect(ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]).toBe(500);
+    // 内存中模板已完成规格化
+    expect(TABLE_TEMPLATE_ACU).not.toBe(unnormalizedTemplate);
+    expect(JSON.parse(TABLE_TEMPLATE_ACU).mate.updateConfigUiSentinel).toBe(-1);
+
+    // 核对一次通过（不会因加载期提前写回产生冲突死循环）
+    const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verified).toEqual({ status: 'verified', serverEmpty: false });
+
+    // 首次保存把默认设置与内存中已规格化的模板一起落盘
+    settings_ACU.autoUpdateThreshold = 6;
+    const saved = saveSettings_ACU();
+    expect(saved.saved).toBe(true);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).autoUpdateThreshold).toBe(6);
+    expect(JSON.parse(ns[getProfileTemplateKey_ACU('')]).mate.updateConfigUiSentinel).toBe(-1);
+
+    // 重新加载后规格化模板与设置保持完整，且收敛稳定不再循环写入
+    loadSettings_ACU();
+    expect(settings_ACU.autoUpdateThreshold).toBe(6);
+    expect(JSON.parse(TABLE_TEMPLATE_ACU).mate.updateConfigUiSentinel).toBe(-1);
+    saveFn.mockClear();
+    loadSettings_ACU();
+    expect(saveFn).not.toHaveBeenCalled();
+    expect(settings_ACU.autoUpdateThreshold).toBe(6);
+    expect(JSON.parse(TABLE_TEMPLATE_ACU).mate.updateConfigUiSentinel).toBe(-1);
+  });
+
+  it('【1b】元信息存在、缺默认设置 + 需刷新的默认模板：加载期零写入，核对一次通过，首次保存一并落盘，重载不丢且稳定', async () => {
+    const v147Template = buildV147DefaultTemplateRaw();
+    const initialEntries: Record<string, any> = {
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+        plotEnabledGlobal: true,
+        takeoverEnabledGlobal: true,
+        zeroTkOccupyModeGlobal: false,
+      }),
+      [getProfileTemplateKey_ACU('')]: v147Template,
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 600,
+    };
+    const { ns, saveFn } = setupTavernNamespace(initialEntries);
+    const serverSnapshot = { ...initialEntries };
+    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({
+      status: 'present' as const,
+      namespace: { ...serverSnapshot },
+    })));
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+
+    // 加载期零写入，原模板原文未动
+    expect(saveFn).not.toHaveBeenCalled();
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(v147Template);
+    expect(ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]).toBe(600);
+    // 内存中已完成默认模板刷新
+    const expectedRefreshedTemplate = getDefaultTemplateSnapshot_ACU()!.templateStr;
+    expect(TABLE_TEMPLATE_ACU).toBe(expectedRefreshedTemplate);
+
+    // 核对一次通过
+    const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verified).toEqual({ status: 'verified', serverEmpty: false });
+
+    // 首次保存把刷新后的默认模板与版本标记一并落盘
+    const saved = saveSettings_ACU();
+    expect(saved.saved).toBe(true);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(expectedRefreshedTemplate);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).tableTemplateDefaultsRefreshVersion)
+      .toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
+
+    // 重新加载后刷新结果不丢，且收敛稳定不再循环写入
+    loadSettings_ACU();
+    expect(TABLE_TEMPLATE_ACU).toBe(expectedRefreshedTemplate);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(expectedRefreshedTemplate);
+    saveFn.mockClear();
+    loadSettings_ACU();
+    expect(saveFn).not.toHaveBeenCalled();
+    expect(TABLE_TEMPLATE_ACU).toBe(expectedRefreshedTemplate);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(expectedRefreshedTemplate);
+  });
+
+  it('【1c】元信息存在、缺默认设置 + 缺迁移标记的向量配置：加载期零写入，核对一次通过，首次保存落盘，重载稳定', async () => {
+    const legacyGlobalMetaRaw = JSON.stringify({
+      version: 1,
+      activeIsolationCode: '',
+      isolationCodeList: [],
+      migratedLegacySingleStore: true,
+      plotEnabledGlobal: true,
+      takeoverEnabledGlobal: true,
+      zeroTkOccupyModeGlobal: false,
+      vectorMemoryConfigGlobal: {
+        enabled: true,
+        apiUrl: 'https://example.invalid/v1',
+        topK: 100,
+      },
+    });
+    const initialEntries: Record<string, any> = {
+      [STORAGE_KEY_GLOBAL_META_ACU]: legacyGlobalMetaRaw,
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 700,
+    };
+    const { ns, saveFn } = setupTavernNamespace(initialEntries);
+    const serverSnapshot = { ...initialEntries };
+    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({
+      status: 'present' as const,
+      namespace: { ...serverSnapshot },
+    })));
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+
+    // 加载期零写入：globalMeta 原文和写入时间戳均未变
+    expect(saveFn).not.toHaveBeenCalled();
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBe(legacyGlobalMetaRaw);
+    expect(ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]).toBe(700);
+    // 内存中元信息迁移已完成
+    expect(globalMeta_ACU.vectorMemoryConfigGlobal.defaultsRefreshVersion)
+      .toBe(VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU);
+    expect(globalMeta_ACU.vectorMemoryConfigGlobal.keywordPromptRefactorVersion)
+      .toBe(VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU);
+
+    // 核对一次通过
+    const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verified).toEqual({ status: 'verified', serverEmpty: false });
+
+    // 首次保存把迁移后的 globalMeta 与默认设置一并落盘
+    const saved = saveSettings_ACU();
+    expect(saved.saved).toBe(true);
+    const persistedMeta = JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]);
+    expect(persistedMeta.vectorMemoryConfigGlobal.apiUrl).toBe('https://example.invalid/v1');
+    expect(persistedMeta.vectorMemoryConfigGlobal.defaultsRefreshVersion)
+      .toBe(VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU);
+    expect(persistedMeta.vectorMemoryConfigGlobal.keywordPromptRefactorVersion)
+      .toBe(VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU);
+
+    // 重新加载后迁移标记完整保留，且收敛稳定不再循环写入
+    loadSettings_ACU();
+    expect(globalMeta_ACU.vectorMemoryConfigGlobal.defaultsRefreshVersion)
+      .toBe(VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU);
+    saveFn.mockClear();
+    loadSettings_ACU();
+    expect(saveFn).not.toHaveBeenCalled();
+  });
+
+  it('【顺带】旧模板键仅含空白字符且无旧设置时：不进入旧版迁移，不写回全局元信息', async () => {
+    const { ns, saveFn } = setupTavernNamespace({
+      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: '   \n\t  ',
+    });
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+
+    expect(saveFn).not.toHaveBeenCalled();
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBeUndefined();
+    expect(ns[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBe('   \n\t  ');
+    expect(getCurrentSettingsLoadBaseline_ACU()?.globalMetaMissing).toBe(true);
+  });
+
+  it('【2b】空宿主对象只加载不写入时保持原样，不创建 __userscripts', async () => {
+    const extensionSettings: Record<string, any> = {};
+    const saveFn = vi.fn();
+    mockTopLevelWindow[TAVERN_BRIDGE_GLOBAL_KEY_ACU] = {
+      extension_settings: extensionSettings,
+      saveSettingsDebounced: saveFn,
+    };
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+
+    expect(saveFn).not.toHaveBeenCalled();
+    expect(Object.keys(extensionSettings)).toEqual([]);
+    expect('__userscripts' in extensionSettings).toBe(false);
+  });
+
+  it('【2c】本会话已写过、之后因缺默认设置再次加载：冲突回填更新基线时间为服务器时间，重载后核对一次通过且可保存', async () => {
+    const initialMeta = JSON.stringify({
+      version: 1,
+      activeIsolationCode: '',
+      isolationCodeList: [],
+      migratedLegacySingleStore: true,
+      plotEnabledGlobal: true,
+      takeoverEnabledGlobal: true,
+      zeroTkOccupyModeGlobal: false,
+    });
+    const initialSettings = JSON.stringify({
+      autoUpdateThreshold: 4,
+      dataIsolationEnabled: false,
+      dataIsolationCode: '',
+    });
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: initialMeta,
+      [getProfileSettingsKey_ACU('')]: initialSettings,
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 100,
+    });
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+    // 本会话先正常写一次：loadedSettingsWrittenAt_ACU 被捕获为 100，ns.__acuSettingsWrittenAt 变为 >100
+    settings_ACU.autoUpdateThreshold = 7;
+    expect(saveSettings_ACU().saved).toBe(true);
+    const writtenAtAfterFirstSave = ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU];
+    expect(writtenAtAfterFirstSave).toBeGreaterThan(100);
+
+    // 之后本地与服务器都处于缺默认设置态，且服务器时间戳等于 writtenAtAfterFirstSave（>100）
+    delete ns[getProfileSettingsKey_ACU('')];
+    configIdbCache_ACU.delete(getProfileSettingsKey_ACU(''));
+    const serverNs = {
+      [STORAGE_KEY_GLOBAL_META_ACU]: ns[STORAGE_KEY_GLOBAL_META_ACU],
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: writtenAtAfterFirstSave,
+    };
+    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({
+      status: 'present' as const,
+      namespace: { ...serverNs },
+    })));
+
+    loadSettings_ACU();
+    expect(getCurrentSettingsLoadBaseline_ACU()?.loadedWrittenAt).toBe(100);
+
+    // 第一次核对因 serverWrittenAt > 100 触发冲突并回填重载，重载后基线时间更新为所回填的服务器时间
+    const firstCheck = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(firstCheck.status).toBe('conflict');
+    expect(getCurrentSettingsLoadBaseline_ACU()?.loadedWrittenAt).toBe(writtenAtAfterFirstSave);
+
+    // 第二次核对一次通过，不再反复冲突死循环，且可正常保存
+    const secondCheck = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(secondCheck).toEqual({ status: 'verified', serverEmpty: false });
+    settings_ACU.autoUpdateThreshold = 9;
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).autoUpdateThreshold).toBe(9);
+  });
+
+  it('【2d】冲突回填并重载之后（服务器仍缺默认设置）：基线时间为回填服务器时间，未变化时一次通过，其他设备再更新仍判冲突', async () => {
+    const serverMeta = JSON.stringify({
+      version: 1,
+      activeIsolationCode: '',
+      isolationCodeList: [],
+      migratedLegacySingleStore: true,
+      plotEnabledGlobal: false,
+      takeoverEnabledGlobal: true,
+      zeroTkOccupyModeGlobal: false,
+    });
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+        plotEnabledGlobal: true,
+        takeoverEnabledGlobal: true,
+        zeroTkOccupyModeGlobal: false,
+      }),
+      [getProfileSettingsKey_ACU('')]: JSON.stringify({ autoUpdateThreshold: 3 }),
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 100,
+    });
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+    // 本会话先写一次，使 loadedSettingsWrittenAt_ACU 固定为 100
+    expect(saveSettings_ACU().saved).toBe(true);
+
+    // 随后加载到缺默认设置态，服务器内容为 serverMeta（缺默认设置，时间戳 5000000000000）
+    delete ns[getProfileSettingsKey_ACU('')];
+    configIdbCache_ACU.delete(getProfileSettingsKey_ACU(''));
+    let serverTime = 5000000000000;
+    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({
+      status: 'present' as const,
+      namespace: {
+        [STORAGE_KEY_GLOBAL_META_ACU]: serverMeta,
+        [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: serverTime,
+      },
+    })));
+
+    loadSettings_ACU();
+    const conflictRes = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(conflictRes.status).toBe('conflict');
+    expect(globalMeta_ACU.plotEnabledGlobal).toBe(false);
+    expect(getCurrentSettingsLoadBaseline_ACU()?.loadedWrittenAt).toBe(5000000000000);
+
+    // 若其他设备再次把服务器时间推进到 5000000000999，仍正确判冲突
+    serverTime = 5000000000999;
+    const secondConflict = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(secondConflict.status).toBe('conflict');
+    expect(getCurrentSettingsLoadBaseline_ACU()?.loadedWrittenAt).toBe(5000000000999);
+
+    // 服务器不再变化时一次通过并可正常保存
+    const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verified).toEqual({ status: 'verified', serverEmpty: false });
+    expect(saveSettings_ACU().saved).toBe(true);
+  });
+
+  it('【3a】基线采样读取失败期间宿主更新了全局元信息：重试核对完整重载后保存，新值完整保留不被旧内存覆盖', async () => {
+    const initialMeta = JSON.stringify({
+      version: 1,
+      activeIsolationCode: '',
+      isolationCodeList: [],
+      migratedLegacySingleStore: true,
+      plotEnabledGlobal: true,
+      takeoverEnabledGlobal: true,
+      zeroTkOccupyModeGlobal: false,
+    });
+    const updatedMeta = JSON.stringify({
+      version: 1,
+      activeIsolationCode: '',
+      isolationCodeList: [],
+      migratedLegacySingleStore: true,
+      plotEnabledGlobal: false,
+      takeoverEnabledGlobal: true,
+      zeroTkOccupyModeGlobal: false,
+    });
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: initialMeta,
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 200,
+    });
+
+    await initTavernSettingsBridge_ACU();
+    // 第一次加载期间，阶段 1-5 读到 initialMeta，但记录基线时模拟 STORAGE_KEY_TEMPLATE_PRESETS_ACU 读抛错
+    let failPresetsRead = true;
+    Object.defineProperty(ns, STORAGE_KEY_TEMPLATE_PRESETS_ACU, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (failPresetsRead) throw new Error('transient-presets-read-error');
+        return undefined;
+      },
+      set(val: any) {
+        Object.defineProperty(ns, STORAGE_KEY_TEMPLATE_PRESETS_ACU, {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: val,
+        });
+      },
+    });
+
+    loadSettings_ACU();
+    expect(globalMeta_ACU.plotEnabledGlobal).toBe(true);
+    const epochBeforeRetry = getCurrentSettingsLoadBaseline_ACU()!.loadEpoch;
+
+    // 首次核对：仍读失败，必须拦截且不放行
+    const fetcher = vi.fn(async () => ({
+      status: 'present' as const,
+      namespace: {
+        [STORAGE_KEY_GLOBAL_META_ACU]: updatedMeta,
+        [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 200,
+      },
+    }));
+    _setServerSettingsFetcherForTests_ACU(fetcher);
+
+    const stillFailed = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(stillFailed.status).toBe('error');
+    expect(fetcher).not.toHaveBeenCalled();
+
+    // 采样失败期间，宿主更新了 globalMeta（plotEnabledGlobal -> false），随后读取恢复
+    ns[STORAGE_KEY_GLOBAL_META_ACU] = updatedMeta;
+    failPresetsRead = false;
+
+    // 重试核对：必须完整重新加载设置，使内存和基线同步到 updatedMeta，再用新代次核对服务器通过
+    const recovered = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(recovered).toEqual({ status: 'verified', serverEmpty: false });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(getCurrentSettingsLoadBaseline_ACU()!.loadEpoch).toBeGreaterThan(epochBeforeRetry);
+    expect(globalMeta_ACU.plotEnabledGlobal).toBe(false);
+
+    // 随后保存默认设置：宿主中的 plotEnabledGlobal: false 完整保留，不会被旧内存 true 覆盖
+    settings_ACU.autoUpdateThreshold = 8;
+    const saved = saveSettings_ACU();
+    expect(saved.saved).toBe(true);
+    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).plotEnabledGlobal).toBe(false);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).autoUpdateThreshold).toBe(8);
   });
 });
