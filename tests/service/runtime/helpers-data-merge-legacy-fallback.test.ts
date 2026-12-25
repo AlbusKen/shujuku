@@ -201,4 +201,24 @@ describe('legacy-v1 迁移失败降级为直读（C4）', () => {
     expect(result).toEqual(repairedData);
     expect(showUiSurfaceToast_ACU).not.toHaveBeenCalled();
   });
+
+  it('B3：迁移已保存但期间切聊天（committedToOriginalChat:true + scopeChanged:true）时，不把原聊天数据返回给新聊天，也不误报迁移失败', async () => {
+    const sharedChat = makeLegacyChat('old-chat-saved-then-switched');
+    vi.mocked(getChatArray_ACU).mockReturnValue(sharedChat);
+    vi.mocked(migrateLegacyStorageToV2OnLoad_ACU).mockImplementationOnce(async () => {
+      sharedChat.splice(0, sharedChat.length, { is_user: false, mes: '新聊天首楼', send_date: 'new-chat' });
+      return {
+        migrated: false,
+        committedToOriginalChat: true,
+        scopeChanged: true,
+        error: 'legacy migration saved to original chat, but active chat or isolation changed after commit',
+      } as any;
+    });
+
+    const result = await mergeAllIndependentTables_ACU();
+
+    expect(result).toBeNull();
+    expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('原聊天旧存储迁移已保存'));
+    expect(logWarn_ACU).not.toHaveBeenCalledWith(expect.stringContaining('旧存储迁移失败'));
+  });
 });

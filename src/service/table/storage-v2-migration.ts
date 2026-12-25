@@ -33,6 +33,10 @@ export interface LegacyToV2MigrationOptions_ACU {
 
 export interface LegacyToV2MigrationResult_ACU {
   migrated: boolean;
+  /** 原聊天迁移是否已落盘保存（含保存成功后期间切换作用域或后置校验失败的场景）。 */
+  committedToOriginalChat?: boolean;
+  /** 迁移保存后是否检测到当前聊天或隔离标识已切换。 */
+  scopeChanged?: boolean;
   messageIndex?: number;
   data?: TableDataObject_ACU;
   error?: string;
@@ -711,8 +715,11 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
           if (getLegacyMigrationScopeChangeError_ACU(scopeSnapshot)) {
             return {
               migrated: false,
+              committedToOriginalChat: true,
+              scopeChanged: true,
+              messageIndex: anchorIndex!,
               mixedDecision,
-              error: 'mixed self-heal (keep_v2) saved, but active chat or isolation changed after commit',
+              error: 'mixed self-heal (keep_v2) saved to original chat, but active chat or isolation changed after commit',
             };
           }
           logWarn_ACU(
@@ -780,6 +787,17 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
         action: 'keep_v2',
         isolationConfig: options.isolationConfig,
       });
+      if (commit.status === 'committed_postcondition_failed') {
+        const scopeChanged = Boolean(getLegacyMigrationScopeChangeError_ACU(scopeSnapshot))
+          || /scope changed/i.test(commit.error || '');
+        return {
+          migrated: false,
+          committedToOriginalChat: true,
+          ...(scopeChanged ? { scopeChanged: true } : {}),
+          mixedDecision,
+          error: `mixed legacy-v1 and V2 verified cleanup saved to original chat, but post-commit check failed: ${commit.error || commit.status}`,
+        };
+      }
       if (commit.status !== 'committed') {
         return {
           migrated: false,
@@ -787,8 +805,17 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
           error: `mixed legacy-v1 and V2 verified cleanup failed: ${commit.error || commit.status}`,
         };
       }
+      if (getLegacyMigrationScopeChangeError_ACU(scopeSnapshot)) {
+        return {
+          migrated: false,
+          committedToOriginalChat: true,
+          scopeChanged: true,
+          mixedDecision,
+          error: 'mixed legacy-v1 and V2 verified cleanup saved to original chat, but active chat or isolation changed after commit',
+        };
+      }
       const data = mixedDecision.evidence.v2.replay.data || candidateData;
-      return { migrated: true, data, mixedDecision };
+      return { migrated: true, committedToOriginalChat: true, data, mixedDecision };
     }
   }
   const candidateChat = deepClone_ACU(chat);
@@ -893,8 +920,11 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
   if (getLegacyMigrationScopeChangeError_ACU(scopeSnapshot)) {
     return {
       migrated: false,
+      committedToOriginalChat: true,
+      scopeChanged: true,
+      messageIndex: target.index,
       ...(mixedDecision ? { mixedDecision } : {}),
-      error: 'legacy migration saved, but active chat or isolation changed after commit',
+      error: 'legacy migration saved to original chat, but active chat or isolation changed after commit',
     };
   }
 
@@ -904,14 +934,26 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
     const verifyReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, options.isolationKey, {
       updateRuntimeState: false,
     });
+    if (getLegacyMigrationScopeChangeError_ACU(scopeSnapshot)) {
+      return {
+        migrated: false,
+        committedToOriginalChat: true,
+        scopeChanged: true,
+        messageIndex: target.index,
+        ...(mixedDecision ? { mixedDecision } : {}),
+        error: 'legacy migration saved to original chat, but active chat or isolation changed during post-commit verify',
+      };
+    }
     if (!verifyReplay) {
       return {
         migrated: false,
+        committedToOriginalChat: true,
+        messageIndex: target.index,
         mixedDecision,
         error: 'legacy 重建已保存但后置 replay 校验失败：请重新加载当前聊天并核对数据（迁移备份已保留）',
       };
     }
   }
 
-  return { migrated: true, messageIndex: target.index, data: candidateData, ...(mixedDecision ? { mixedDecision } : {}) };
+  return { migrated: true, committedToOriginalChat: true, messageIndex: target.index, data: candidateData, ...(mixedDecision ? { mixedDecision } : {}) };
 }

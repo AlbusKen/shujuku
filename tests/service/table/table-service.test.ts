@@ -388,12 +388,39 @@ describe('ensureLegacyStorageMigratedBeforeWrite_ACU', () => {
       const result = await ensureLegacyStorageMigratedBeforeWrite_ACU('test');
 
       expect(result.success).toBe(false);
-      expect(result.error).toContain('切换');
+      expect(result.migrated).toBe(true);
+      expect(result.error).toContain('已保存');
+      expect(result.error).toContain('当前聊天未被改动');
       expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
       expect(mockCurrentJsonTableDataRef.value).toBe(newChatRuntimeData);
     } finally {
       _set_SillyTavern_API_ACU(undefined);
     }
+  });
+
+  it('B3：migrateLegacyStorageToV2OnLoad 返回 committedToOriginalChat:true + scopeChanged:true 时，ensureLegacyStorageMigratedBeforeWrite 返回 success:false, migrated:true 并说明原聊天已保存', async () => {
+    const legacyData = {
+      sheet_0: { name: '原聊天背包', content: [['row_id', '物品名'], ['1', '原聊天铁剑']] },
+    };
+    const runtimeBefore = mockCurrentJsonTableDataRef.value;
+    mockGetChatArray.mockReturnValue([{ is_user: false, mes: '原聊天首楼' }]);
+    mockMergeAllIndependentTables.mockResolvedValue(legacyData);
+    mockResolveTableStorageStrategy.mockReturnValue({ mode: 'legacy-v1', reason: 'legacy-data' });
+    mockMigrateLegacyStorage.mockResolvedValueOnce({
+      migrated: false,
+      committedToOriginalChat: true,
+      scopeChanged: true,
+      error: 'legacy migration saved to original chat, but active chat or isolation changed after commit',
+    });
+
+    const result = await ensureLegacyStorageMigratedBeforeWrite_ACU('test');
+
+    expect(result.success).toBe(false);
+    expect(result.migrated).toBe(true);
+    expect(result.error).toContain('原聊天的旧存储迁移已保存');
+    expect(result.error).toContain('当前聊天未被改动');
+    expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
+    expect(mockCurrentJsonTableDataRef.value).toBe(runtimeBefore);
   });
 });
 

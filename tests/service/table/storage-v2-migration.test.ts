@@ -1461,8 +1461,95 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
       });
 
       expect(result.migrated).toBe(false);
+      expect(result.committedToOriginalChat).toBe(true);
+      expect(result.scopeChanged).toBe(true);
+      expect(result.error).toContain('saved to original chat');
       expect(result.error).toContain('changed after commit');
       expect(sharedChat).toEqual(newChatSnapshot);
+    });
+
+    it('B3：keep_v2 静默自愈与 verified commitMixedStorageDecision 保存成功后切聊天，均返回 committedToOriginalChat:true 与 scopeChanged:true，且不报 cleanup failed', async () => {
+      // (1) keep_v2 静默自愈保存成功后切聊天
+      let hostChatId = 'chat-old';
+      _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+      const { legacyData, chat: keepChat } = buildKeepV2SelfHealChat();
+      mockChatRef.value = keepChat;
+      const newChatSnapshot = [{ is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' }];
+      mockSaveChatToHost.mockImplementationOnce(async () => {
+        hostChatId = 'chat-new';
+        keepChat.splice(0, keepChat.length, ...structuredClone(newChatSnapshot));
+      });
+
+      const keepRes = await migrateLegacyStorageToV2OnLoad_ACU({
+        data: legacyData,
+        isolationKey: '',
+        isolationConfig: { enabled: false, code: '' },
+      });
+      expect(keepRes.migrated).toBe(false);
+      expect(keepRes.committedToOriginalChat).toBe(true);
+      expect(keepRes.scopeChanged).toBe(true);
+      expect(keepRes.error).toContain('saved to original chat');
+
+      // (2) verified 等效场景走 commitMixedStorageDecision_ACU 保存成功后切聊天（committed_postcondition_failed）
+      hostChatId = 'chat-old-2';
+      const eqData = { sheet_0: sheet('背包', [['row_id', '名称'], ['1', '药水']]) } as any;
+      const eqChat = [
+        {
+          is_user: false,
+          name: '艾莉丝',
+          send_date: '2026-12-25 10:00',
+          mes: '原聊天首楼',
+          TavernDB_ACU_Data: eqData,
+          TavernDB_ACU_ModifiedKeys: ['sheet_0'],
+        },
+        {
+          is_user: false,
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                headRevision: 'anchor-eq',
+                checkpoint: {
+                  kind: 'full',
+                  createdAt: 1,
+                  reason: 'migration',
+                  data: structuredClone(eqData),
+                  scheduleSummary: { sheet_0: { lastChangedAiFloor: 1 } },
+                  migrationProvenance: {
+                    version: 1,
+                    legacyDataFingerprint: getTableDataFingerprint_ACU(eqData),
+                    legacySourceMessageIndices: [0],
+                    legacySourceAiFloors: [1],
+                    legacyLastChangedAiFloorBySheet: { sheet_0: 1 },
+                    targetMessageIndex: 1,
+                    targetAiFloor: 2,
+                    isolationKey: '',
+                    migratedAt: 1,
+                  },
+                },
+                logEntries: [],
+              },
+            },
+          },
+        },
+      ];
+      mockChatRef.value = eqChat;
+      mockSaveChatToHost.mockImplementationOnce(async () => {
+        hostChatId = 'chat-new-2';
+        eqChat.splice(0, eqChat.length, ...structuredClone(newChatSnapshot));
+      });
+
+      const eqRes = await migrateLegacyStorageToV2OnLoad_ACU({
+        data: eqData,
+        isolationKey: '',
+        isolationConfig: { enabled: false, code: '' },
+      });
+      expect(eqRes.migrated).toBe(false);
+      expect(eqRes.committedToOriginalChat).toBe(true);
+      expect(eqRes.scopeChanged).toBe(true);
+      expect(eqRes.error).toContain('saved to original chat');
+      expect(eqRes.error).not.toContain('cleanup failed');
     });
   });
 

@@ -169,13 +169,31 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
     sourceInventory,
   });
   if (!migrationResult.migrated) {
+    if (migrationResult.committedToOriginalChat) {
+      if (migrationResult.scopeChanged || !isScopeCurrent()) {
+        return {
+          success: false,
+          migrated: true,
+          error: '原聊天的旧存储迁移已保存，但期间当前聊天或隔离标识已切换，当前聊天未被改动。',
+        };
+      }
+      return {
+        success: false,
+        migrated: true,
+        error: `原聊天的旧存储迁移已保存，但后续校验未通过: ${migrationResult.error || '请重新加载当前聊天并核对数据'}`,
+      };
+    }
     return { success: false, error: `旧存储迁移到 V2 失败: ${migrationResult.error || '未执行迁移'}` };
+  }
+  if (!isScopeCurrent()) {
+    return {
+      success: false,
+      migrated: true,
+      error: '原聊天的旧存储迁移已保存，但期间当前聊天或隔离标识已切换，当前聊天未被改动。',
+    };
   }
   if (!migrationResult.data) {
     return { success: false, error: '旧存储迁移到 V2 失败: 迁移成功结果缺少修复后的表格数据。' };
-  }
-  if (!isScopeCurrent()) {
-    return { success: false, error: '旧存储迁移期间当前聊天或隔离标识已切换，已跳过覆盖当前聊天运行时状态。' };
   }
 
   const postStrategy = resolveTableStorageStrategy_ACU(chat, isolationKey, isolationConfig);

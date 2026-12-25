@@ -5,6 +5,7 @@
 import { deriveTemplatePresetNameForImport_ACU } from '../../shared/template-preset-utils';
 import { TABLE_ORDER_FIELD_ACU } from '../../shared/constants';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, independentTableStates_ACU, settings_ACU, suppressWorldbookInjectionInGreeting_ACU, _set_suppressWorldbookInjectionInGreeting_ACU, _set_currentJsonTableData_ACU } from './state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from './chat-operation-scope';
 import { isSqliteMode } from '../table/storage-mode';
 import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
 import { applyTemplateScopeForCurrentChat_ACU, saveSettings_ACU } from '../settings/settings-service';
@@ -662,8 +663,18 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
       }
 
       if (strategy.mode === 'legacy-v1') {
+          const initialScope = captureChatOperationScope_ACU(chat, currentIsolationKey);
+          const isScopeCurrent = (): boolean => {
+              const liveChat = getChatArray_ACU();
+              return liveChat === chat
+                  && chatOperationScopeMatches_ACU(initialScope, liveChat, getCurrentIsolationKey_ACU());
+          };
           const mergedLegacyData = await mergeAllIndependentTablesLegacyV1_ACU();
           const sourceInventory = consumeLastMergeSourceInventory_ACU();
+          if (!isScopeCurrent()) {
+              logWarn_ACU('[TableStorage] 旧存储合并期间当前聊天或隔离标识已切换，已放弃返回原聊天数据。');
+              return null;
+          }
           try {
               const migrationResult = await migrateLegacyStorageToV2OnLoad_ACU({
                   data: mergedLegacyData,
@@ -675,7 +686,20 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
                   skipUpdateFloors: settings_ACU.skipUpdateFloors,
                   sourceInventory,
               });
+              if (migrationResult.scopeChanged || !isScopeCurrent()) {
+                  const committed = Boolean(migrationResult.committedToOriginalChat || migrationResult.migrated);
+                  logWarn_ACU(
+                      committed
+                          ? '[TableStorage] 原聊天旧存储迁移已保存，但期间当前聊天或隔离标识已切换，已跳过将原聊天数据返回给当前聊天。'
+                          : '[TableStorage] 旧存储迁移期间当前聊天或隔离标识已切换，已跳过将原聊天数据返回给当前聊天。',
+                  );
+                  return null;
+              }
               if (!migrationResult.migrated) {
+                  if (migrationResult.committedToOriginalChat) {
+                      logWarn_ACU(`[TableStorage] 原聊天旧存储迁移已保存，但后置校验未通过，临时回退直读原数据：${migrationResult.error || '请重新加载当前聊天核对数据'}`);
+                      return migrateContentNullToRowId(mergedLegacyData);
+                  }
                   throw new Error(`旧存储迁移到 V2 失败: ${migrationResult.error || '未执行迁移'}`);
               }
               if (!migrationResult.data) {
@@ -690,6 +714,10 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
               }
               return migrateContentNullToRowId(migrationResult.data);
           } catch (migrationError) {
+              if (!isScopeCurrent()) {
+                  logWarn_ACU('[TableStorage] 旧存储迁移异常返回时当前聊天或隔离标识已切换，已放弃将原聊天数据返回给当前聊天。');
+                  return null;
+              }
               // C4 读取不阻塞：迁移失败（audit 不可修、mixed 阻断、provenance 非法等）
               // 时不再 throw——降级为 xing/7.9 之前的直读合并结果，数据照常可用。
               // 迁移待决已由 migrateLegacyStorageToV2OnLoad_ACU 内部登记（mixed 场景走
