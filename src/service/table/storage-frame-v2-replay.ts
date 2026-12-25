@@ -2820,7 +2820,18 @@ export function collectScheduleSummaryFromFramesV2_ACU(
       : {});
   if (!transitionRef && checkpointRef?.frame.checkpoint) {
     for (const sheetKey of Object.keys(checkpointRef.frame.checkpoint.data || {})) {
-      const baseline = getV2ImportBaselineAiFloor_ACU(checkpointRef.frame, sheetKey, checkpointRef.aiFloor);
+      let baseline = 0;
+      try {
+        baseline = getV2ImportBaselineAiFloor_ACU(checkpointRef.frame, sheetKey, checkpointRef.aiFloor);
+      } catch (error) {
+        logWarn_ACU(
+          `[V2 Replay] 收集导入起算基线遇到坏帧元数据，已回退读取 checkpoint.scheduleSummary：messageIndex=${checkpointRef.messageIndex}, sheetKey=${sheetKey}, error=${error instanceof Error ? error.message : String(error)}`,
+        );
+        const fallbackBaseline = summary[sheetKey]?.lastImportBaselineAiFloor;
+        baseline = typeof fallbackBaseline === 'number' && Number.isInteger(fallbackBaseline) && fallbackBaseline > 0 && fallbackBaseline <= checkpointRef.aiFloor
+          ? fallbackBaseline
+          : 0;
+      }
       if (baseline > 0 && isNonNegativeIntegerFloor_ACU(baseline)) {
         summary[sheetKey] = { ...(summary[sheetKey] || {}), lastImportBaselineAiFloor: baseline };
       }
@@ -2833,9 +2844,17 @@ export function collectScheduleSummaryFromFramesV2_ACU(
     const frameArtifactsAfterCutoff = !transitionRef
       || isFrameArtifactAfterSpv79TransitionCutoff_ACU(ref.messageIndex, transitionRef.checkpoint);
     // per-sheet artifact 没有 operationIndex；cutoff 消息及之前均由私有根的 summary 覆盖。
-    const checkpoints = frameArtifactsAfterCutoff
-      ? getValidatedSheetCheckpoints_ACU(ref.frame, ref.messageIndex)
-      : [];
+    let checkpoints: TableSheetCheckpointV2_ACU[] = [];
+    if (frameArtifactsAfterCutoff) {
+      try {
+        checkpoints = getValidatedSheetCheckpoints_ACU(ref.frame, ref.messageIndex);
+      } catch (error) {
+        logWarn_ACU(
+          `[V2 Replay] collectScheduleSummaryFromFramesV2 跳过损坏的 perSheetCheckpoints/sheetTimelineEvents：messageIndex=${ref.messageIndex}, error=${error instanceof Error ? error.message : String(error)}`,
+        );
+        checkpoints = [];
+      }
+    }
     const introductions = getValidatedTimelineCheckpointsForFrame_ACU(checkpoints);
     for (const sheetCheckpoint of checkpoints.filter(checkpoint => checkpoint.timeline === undefined)) {
       const sanitized = sanitizeSheetScheduleSummaryV2_ACU(sheetCheckpoint.scheduleSummary);
@@ -2850,7 +2869,23 @@ export function collectScheduleSummaryFromFramesV2_ACU(
         ref.aiFloor,
       );
     }
-    const entries = getReplayOrderedFrameLogEntries_ACU(ref.frame);
+    let entries: TableMutationLogEntryV2_ACU[] = [];
+    try {
+      entries = getReplayOrderedFrameLogEntries_ACU(ref.frame);
+    } catch (error) {
+      logWarn_ACU(
+        `[V2 Replay] collectScheduleSummaryFromFramesV2 跳过损坏的 logEntries 结构：messageIndex=${ref.messageIndex}, error=${error instanceof Error ? error.message : String(error)}`,
+      );
+      const rawEntries = (ref.frame as { logEntries?: unknown }).logEntries;
+      if (Array.isArray(rawEntries)) {
+        entries = rawEntries
+          .filter((entry): entry is TableMutationLogEntryV2_ACU => !!entry && typeof entry === 'object' && !Array.isArray(entry))
+          .map((entry, index) => ({
+            ...entry,
+            seq: Number.isInteger((entry as any).seq) && (entry as any).seq >= 0 ? (entry as any).seq : index,
+          }));
+      }
+    }
     const pendingIntroductions = [...introductions];
     const applyDueIntroductions = (nextSeq: number): void => {
       const due = pendingIntroductions.filter(checkpoint => checkpoint.timeline!.afterSeq < nextSeq);

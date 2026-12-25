@@ -6590,4 +6590,87 @@ describe('onEntryApplied', () => {
     expect(tolerant.data.sheet_hidden).toBeUndefined();
     expect(tolerant.cutoff).toEqual({ messageIndex: 1, seq: 1, operationIndex: 1 });
   });
+
+  it('缺口 3：collectScheduleSummaryFromFramesV2_ACU 遇到坏 perSheetCheckpoints、坏 sheetTimelineEvents 或含空元素的 logEntries 不中断并保留有效进度', () => {
+    const chat = [
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: {
+                kind: 'full',
+                createdAt: 1,
+                reason: 'import',
+                data: makeCheckpointData(),
+                scheduleSummary: { sheet_0: { lastImportBaselineAiFloor: 1 } },
+              },
+              // 即使根帧自身的 perSheetCheckpoints 畸形，也不应中断导入基线收集
+              perSheetCheckpoints: 'broken-root-map',
+              logEntries: [],
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              sheetTimelineEvents: [{ ordinal: -1, checkpoint: null }],
+              logEntries: [
+                null,
+                {
+                  seq: 1,
+                  entryId: 'valid-entry-beside-bad',
+                  createdAt: 2,
+                  source: 'manual_fill',
+                  targetMessageIndex: 1,
+                  aiFloor: 2,
+                  filledSheetKeys: ['sheet_0'],
+                  changedSheetKeys: [],
+                  groupKeys: [],
+                  operations: [],
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1,
+                entryId: 'later-good',
+                createdAt: 3,
+                source: 'auto_fill',
+                targetMessageIndex: 2,
+                aiFloor: 3,
+                filledSheetKeys: ['sheet_0'],
+                changedSheetKeys: ['sheet_0'],
+                groupKeys: [],
+                operations: [],
+              }],
+            },
+          },
+        },
+      },
+    ];
+
+    const summary = collectScheduleSummaryFromFramesV2_ACU(chat, '');
+    expect(summary.sheet_0).toEqual({
+      lastImportBaselineAiFloor: 1,
+      lastFilledAiFloor: 3,
+      lastChangedAiFloor: 3,
+    });
+  });
 });
