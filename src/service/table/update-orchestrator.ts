@@ -1668,7 +1668,7 @@ export async function buildBatchMergeBase_ACU(
         if (v2ReplayResult.failed) {
             return {
                 data: null,
-                error: `历史表格数据回放失败（已自动尝试全部兼容读取层仍失败），已中止填表以避免写出冲突增量。请在数据管理中导出原始数据后执行 V2 恢复：${v2ReplayResult.failed}`,
+                error: `历史表格数据回放失败（已自动尝试全部兼容读取层仍失败），已中止填表以避免写出冲突增量。请先到「数据管理」页导出原始数据帧备份后再排查：${v2ReplayResult.failed}`,
             };
         }
 

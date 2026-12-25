@@ -197,7 +197,7 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
           continue;
         }
         if (lifecycleEntry.status === 'indeterminate') {
-          blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」(${introducedKey}) 的历史生命周期无法判定（indeterminate），已阻止模板提交。请先在数据管理中检查并恢复 V2 历史。`);
+          blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」(${introducedKey}) 的历史生命周期无法判定（indeterminate），已阻止模板提交。请先到「数据管理」页导出原始数据帧备份后再排查。`);
           continue;
         }
         // status === 'active' 但基线不含该表：这里刻意不 fail-closed。
@@ -279,7 +279,7 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       // 不能静默隐藏（可能误伤 indeterminate 历史）。fail-closed 阻止提交。
       const lifecycleEntry = input.lifecycle?.statusBySheetKey?.[key];
       if (lifecycleEntry?.status === 'indeterminate') {
-        blockers.push(`表「${sheet.name || key}」(${key}) 的历史生命周期无法判定（indeterminate），已阻止隐藏操作。请先在数据管理中检查并恢复 V2 历史。`);
+        blockers.push(`表「${sheet.name || key}」(${key}) 的历史生命周期无法判定（indeterminate），已阻止隐藏操作。请先到「数据管理」页导出原始数据帧备份后再排查。`);
         continue;
       }
       hiddenSheetKeys.push(key);

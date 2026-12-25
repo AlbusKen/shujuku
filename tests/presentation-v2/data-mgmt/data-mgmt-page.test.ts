@@ -1039,7 +1039,7 @@ describe('DataMgmtPage', () => {
     const section = Array.from(document.querySelectorAll<HTMLElement>('.acu-v2-data-mgmt-page__checkpoint-section'))
       .find(item => item.textContent?.includes('混合存储决议'))!;
 
-    expect(section.textContent).toContain('V2 需要先完成恢复收敛');
+    expect(section.textContent).toContain('V2 历史需先修复');
     expect(section.textContent).toContain('V2 需要先执行检查点收敛');
     expect(section.textContent).not.toContain('blocked_checkpoint_convergence');
     expect(section.textContent).not.toContain('v2_requires_checkpoint_convergence');

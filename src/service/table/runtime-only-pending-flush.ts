@@ -131,8 +131,8 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
 
   const diverged = await resolveDivergedSheetKeys_ACU(chat, scope.isolationKey, targetMessageIndex, runtimeData, candidateSheetKeys);
   if (diverged === null) {
-    // 保留登记：恢复收敛完成后，下次提交或构建基底前的 flush 会重试。
-    return { flushed: false, sheetKeys: [], error: '聊天历史仅可经兼容宽容回放读出（严格回放失败），已跳过 runtime-only 落盘；请先完成 V2 恢复收敛。' };
+    // 保留登记：历史修复完成后，下次提交或构建基底前的 flush 会重试。
+    return { flushed: false, sheetKeys: [], error: '聊天历史仅可经兼容宽容回放读出（严格回放失败），已跳过 runtime-only 落盘；请通过手动追平或切换模板完成历史修复，或先到「数据管理」页导出原始数据帧备份。' };
   }
   const { divergedSheetKeys, replayedData } = diverged;
   if (divergedSheetKeys.length === 0) {

@@ -329,10 +329,10 @@ export async function applyVisualizerPendingDataOps_ACU(state: any): Promise<{ s
         // 模型——batch persist 的收敛分支依赖 repairs 定位锚点，不会收敛宽容态；提前
         // 拒绝是唯一正确路径。
         if (replay.baseKind === 'compat_tolerant_replay') {
-            return { success: false, changed: false, error: `当前 V2 历史仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）；请先在数据管理中完成 V2 恢复收敛，再使用可视化编辑器保存。` };
+            return { success: false, changed: false, error: `当前 V2 历史仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）；请先通过手动追平或切换模板完成历史修复，或到「数据管理」页导出原始数据帧备份后再保存。` };
         }
         if (hasStructuralReplayCompatibilityRepairs_ACU(replay.compatibilityRepairs)) {
-            return { success: false, changed: false, error: '当前 V2 回放存在结构性兼容修复，不能自动收敛；请先在数据管理中完成恢复，再使用可视化编辑器保存。' };
+            return { success: false, changed: false, error: '当前 V2 回放存在结构性兼容修复，不能自动收敛；请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
         // provisional temporary_sheet_anchor 由 batch persist 在同一候选提交中收敛；
         // 此处提前拒绝只会绕过该事务、backup 与 strict replay 路径。

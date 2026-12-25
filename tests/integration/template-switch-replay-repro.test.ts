@@ -1029,7 +1029,8 @@ describe('F2 兼容宽容回放结果契约（修正后）', () => {
     expect(result.committedBucketCount).toBe(0);
     expect(result.dataCommitted).toBe(false);
     expect(result.error).toContain('兼容宽容回放读出');
-    expect(result.error).toContain('诊断 V2 数据恢复');
+    expect(result.error).toContain('宿主保存失败');
+    expect(result.error).not.toContain('诊断 V2 数据恢复');
     expect(mocks.callCustomOpenAI.mock.calls.length).toBe(callsBefore);
     expect(countAppendedLogEntriesOutsideRoot()).toBe(0);
     expect(hasAnyCompatTransitionCheckpoint()).toBe(false);
@@ -1059,7 +1060,8 @@ describe('F2 兼容宽容回放结果契约（修正后）', () => {
     expect(result.outcome).toBe('blocked');
     expect(result.diagnosticCode).toBe('replay_requires_checkpoint_convergence');
     expect(result.error).toContain('兼容宽容回放读出');
-    expect(result.error).toContain('诊断 V2 数据恢复');
+    expect(result.error).toContain('宿主保存失败');
+    expect(result.error).not.toContain('诊断 V2 数据恢复');
     expect(result.replayVerified).toBeFalsy();
     expect(mocks.callCustomOpenAI.mock.calls.length).toBe(callsBefore);
     expect(countAppendedLogEntriesOutsideRoot()).toBe(0);

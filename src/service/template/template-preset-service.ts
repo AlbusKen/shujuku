@@ -839,11 +839,11 @@ async function loadConsistentTemplateBaseline_ACU(isolationKey: string, signal?:
         // F2：宽容回放结果不是严格可写历史；模板切换提交无法在该历史上收敛
         //（provisional 收敛依赖 temporary_sheet_anchor repairs 定位锚点，宽容态没有）。
         if (replay?.baseKind === 'compat_tolerant_replay') {
-            return { error: `当前 V2 历史仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）；请先在数据管理中完成 V2 恢复收敛，再切换模板。` };
+            return { error: `当前 V2 历史仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）；请重新发起切换模板以在当前操作处按提示修复历史，或先到「数据管理」页导出原始数据帧备份。` };
         }
         if (hasStructuralReplayCompatibilityRepairs_ACU(replay?.compatibilityRepairs)) {
             const affectedSheetKeys = [...new Set((replay.compatibilityRepairs || []).map(item => item.sheetKey))];
-            return { error: `当前 V2 历史存在结构性兼容修复（${affectedSheetKeys.join('、') || '未知 Sheet'}）；请先在数据管理中完成 V2 恢复，再切换模板。` };
+            return { error: `当前 V2 历史存在结构性兼容修复（${affectedSheetKeys.join('、') || '未知 Sheet'}），无法继续切换模板；请先到「数据管理」页导出原始数据帧备份后再排查。` };
         }
         // provisional temporary_sheet_anchor 将由 commitCurrentFloorTemplateChanges_ACU
         // 与本次模板变更在同一候选提交内收敛，不能在读取入口提前阻断。
@@ -942,7 +942,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         baselineData = { mate: JSON.parse(JSON.stringify(targetTemplateData.mate || { type: 'chatSheets', version: 1 })) };
     } else if (!baselineData || typeof baselineData !== 'object') {
         if (storageStrategy.mode === 'v2') {
-            return { saved: false, error: '当前聊天 V2 replay 基线不可用，已拒绝基于运行时缓存执行结构性模板切换。请先完成恢复诊断后重试。' };
+            return { saved: false, error: '当前聊天 V2 replay 基线不可用，已拒绝基于运行时缓存执行结构性模板切换。请先到「数据管理」页导出原始数据帧备份并刷新聊天后重试。' };
         }
         // legacy 迁移分支仍由提交层作最终 fail-closed 判定；此处只保留既有迁移入口，
         // 不允许 V2 聊天把非权威 runtime 缓存当作结构协调基线。

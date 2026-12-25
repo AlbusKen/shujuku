@@ -76,7 +76,8 @@ describe('error-enum-labels 集中式后端枚举中文映射', () => {
       expect(formatted).toContain(guide!.actionHint);
     }
 
-    expect(formatManualUpdateDiagnosticMessage('replay_requires_checkpoint_convergence')).toContain('「数据管理」→「诊断 V2 数据恢复」');
+    expect(formatManualUpdateDiagnosticMessage('replay_requires_checkpoint_convergence')).toContain('导出原始数据帧备份');
+    expect(formatManualUpdateDiagnosticMessage('replay_requires_checkpoint_convergence')).not.toContain('诊断 V2 数据恢复');
     expect(formatManualUpdateDiagnosticMessage('catch_up_runtime_changed_after_confirmation')).toContain('重新发起一键追平');
   });
 

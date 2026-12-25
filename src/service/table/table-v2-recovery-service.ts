@@ -760,7 +760,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
         const remapDetail = identityRemaps.length > 0
           ? identityRemaps.map(remap => `${remap.fromKey}→${remap.toKey}「${remap.canonicalName}」（覆盖 ${remap.overriddenRows} 行、并入 ${remap.appendedRows} 行）`).join('；')
           : '无';
-        const baseMessage = `V2 严格回放失败，当前数据经兼容宽容模式读出（严格错误：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）。兼容数据目前仅可读，写入、模板提交与追平会被阻止，直到恢复收敛完成。已启用兼容规则：${(replay.legacyToleranceDiagnosis?.tolerances || []).join('、') || '无'}；身份归并=${remapDetail}。${identityRemaps.length > 0 ? '含身份归并的兼容结果不会自动固化为过渡根，需要在此显式确认后固化（归并结果将成为持久历史的身份权威）。' : '无身份归并的兼容结果会在加载时后台固化为过渡根；也可在此立即固化。'}`;
+        const baseMessage = `V2 严格回放失败，当前数据经兼容宽容模式读出（严格错误：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）。兼容数据目前仅可读，写入、模板提交与追平会被阻止，直到历史修复完成。已启用兼容规则：${(replay.legacyToleranceDiagnosis?.tolerances || []).join('、') || '无'}；身份归并=${remapDetail}。${identityRemaps.length > 0 ? '含身份归并的兼容结果不会自动固化为过渡根，需要经人工显式确认后固化（归并结果将成为持久历史的身份权威）。' : '无身份归并的兼容结果会在加载时后台固化为过渡根；也可立即固化。'}`;
         const summaryBase: V2RecoverySummary_ACU = {
           status: 'recoverable_compat_tolerant_replay',
           isolationKey,

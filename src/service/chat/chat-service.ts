@@ -2549,14 +2549,14 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         }
         if (checkpoints.length !== 1) {
             logDebug_ACU(`[追平锚点预检] blocked：多 full checkpoint（${checkpoints.length} 个：${checkpoints.join('、')}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: '手动追平目标早于多个 V2 full checkpoint；无法安全自动重排历史，请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平目标早于多个 V2 full checkpoint；无法安全自动重排历史，请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
 
         const sourceMessage = chat[checkpointMessageIndex];
         const sourceTagData = readIsolatedTagData_ACU(sourceMessage, isolationKey) as any;
         if (!isV2TagData_ACU(sourceTagData)) {
             logDebug_ACU(`[追平锚点预检] blocked：checkpoint 帧不满足 canonical 契约（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: '手动追平目标早于不满足 canonical 契约的 V2 checkpoint；已在调用 AI 前阻止写入，请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平目标早于不满足 canonical 契约的 V2 checkpoint；已在调用 AI 前阻止写入，请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
         if (!isSafeHeaderOnlyResetCheckpoint_ACU(sourceTagData.storageFrame)) {
             // 含真实行数据 / migration / compaction / fallback provenance 的正式 full checkpoint
@@ -2567,7 +2567,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         }
         if (hasV2ReplayArtifact_ACU(sourceTagData.storageFrame)) {
             logDebug_ACU(`[追平锚点预检] blocked：checkpoint 帧携带后缀 artifact（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: '手动追平目标早于携带后缀 replay artifact 的 V2 checkpoint；请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平目标早于携带后缀 replay artifact 的 V2 checkpoint；请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
 
         const unsafeArtifactIndex = aiMessageIndices.find(index => {
@@ -2578,7 +2578,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         });
         if (unsafeArtifactIndex !== undefined) {
             logDebug_ACU(`[追平锚点预检] blocked：checkpoint 之后存在后缀 artifact（artifact=${unsafeArtifactIndex}, checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: `手动追平目标之后存在无法安全重排的 V2 增量 artifact（messageIndex=${unsafeArtifactIndex}）；请先执行 V2 恢复诊断。` };
+            return { status: 'blocked', error: `手动追平目标之后存在无法安全重排的 V2 增量 artifact（messageIndex=${unsafeArtifactIndex}）；请先到「数据管理」页导出原始数据帧备份后再排查。` };
         }
 
         let replayBefore;
@@ -2593,7 +2593,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         }
         if (!replayBefore || replayBefore.requiresCheckpointConvergence || replayBefore.compatibilityRepairs?.length) {
             logDebug_ACU(`[追平锚点预检] blocked：移动前 replay 依赖兼容修复（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}, convergence=${replayBefore?.requiresCheckpointConvergence}, repairs=${replayBefore?.compatibilityRepairs?.length || 0}）。`);
-            return { status: 'blocked', error: '手动追平锚点移动前 V2 replay 仍依赖兼容修复；请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平锚点移动前 V2 replay 仍依赖兼容修复；请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
 
         const anchorMessageIndex = aiMessageIndices[0];
@@ -2647,7 +2647,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         if (!replayAfter || replayAfter.requiresCheckpointConvergence || replayAfter.compatibilityRepairs?.length
             || getTableDataFingerprint_ACU(replayBefore.data) !== getTableDataFingerprint_ACU(replayAfter.data)) {
             logDebug_ACU(`[追平锚点预检] blocked：锚点移动会改变可见表格状态（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}, convergence=${replayAfter?.requiresCheckpointConvergence}, repairs=${replayAfter?.compatibilityRepairs?.length || 0}, fingerprintSame=${replayBefore && replayAfter ? getTableDataFingerprint_ACU(replayBefore.data) === getTableDataFingerprint_ACU(replayAfter.data) : 'n/a'}）。`);
-            return { status: 'blocked', error: '手动追平锚点移动会改变当前可见表格状态，已拒绝写入；请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平锚点移动会改变当前可见表格状态，已拒绝写入；请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
         logDebug_ACU(`[追平锚点预检] repaired：锚点前移 checkpoint=${checkpointMessageIndex} → ${anchorMessageIndex}（target=${targetMessageIndex}, discardedPrefix=${discardedPrefixFrames.length}）。`);
 
@@ -3661,7 +3661,7 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
             });
             if (!replayed || replayed.baseKind !== 'full_checkpoint') throw new Error('手动重填最终快照提交失败：候选聊天未能建立持久化 full checkpoint 回放基底。');
             if (replayed.requiresCheckpointConvergence || replayed.compatibilityRepairs?.length) {
-                throw new Error('手动重填最终快照提交失败：候选聊天仍依赖临时 Sheet 补锚，必须先完成恢复收敛。');
+                throw new Error('手动重填最终快照提交失败：候选聊天仍依赖临时 Sheet 补锚，历史仍需修复，请先到「数据管理」页导出原始数据帧备份后再排查。');
             }
             for (const sheetKey of options.targetSheetKeys) {
                 if (getTableDataFingerprint_ACU(replayed.data[sheetKey]) !== getTableDataFingerprint_ACU(options.snapshotData[sheetKey])) {

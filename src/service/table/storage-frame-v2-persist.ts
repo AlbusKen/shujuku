@@ -1639,7 +1639,7 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
       if (afterFingerprint !== expectedFingerprint) {
         const diffDetails = diffHeaderOnlyReplayStructures_ACU(rootCheckpoint.data as TableDataObject_ACU, replayAfter.data);
         const detailText = diffDetails.length > 0 ? `（${diffDetails.join('; ')}）` : '';
-        return { ok: false, demoted: false, reason: `template_only_root 降级后候选 replay 与原 checkpoint 表结构不一致，已拒绝写入；请先执行 V2 恢复诊断。${detailText}` };
+        return { ok: false, demoted: false, reason: `template_only_root 降级后候选 replay 与原 checkpoint 表结构不一致，已拒绝写入；请先到「数据管理」页导出原始数据帧备份后再排查。${detailText}` };
       }
 
       // 真实写回：直接应用候选的最终容器形态，避免在真实对象上重复判空造成双写不一致。
@@ -3285,7 +3285,7 @@ async function persistTableMutationLogV2Core_ACU(
     }
     if (replay?.requiresCheckpointConvergence || replay?.compatibilityRepairs?.length) {
       // F2：Tier-1 宽容回放结果不是严格可写历史，也没有可收敛的 temporary_sheet_anchor
-      // 模型（provisional 收敛依赖 repairs 定位锚点数据），必须拒绝写入并指向恢复收敛。
+      // 模型（provisional 收敛依赖 repairs 定位锚点数据），必须拒绝写入并交由受阻操作处的就地修复处理。
       if (replay?.baseKind === 'compat_tolerant_replay') {
         return { saved: false, error: buildCompatReadonlyWriteRejectionMessage_ACU('V2 写入前', replay) };
       }
@@ -5190,7 +5190,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     if (activeReplay.requiresCheckpointConvergence || activeReplay.compatibilityRepairs?.length) {
       // F2：同 persist 写前门——宽容回放结果不是严格可写历史，模板提交直接失败。
       if (activeReplay.baseKind === 'compat_tolerant_replay') {
-        throw new Error(`V2 当前楼层模板提交检测到聊天历史仅可经兼容宽容回放读出（严格回放失败：${activeReplay.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能继续写入；请先在数据管理中完成 V2 恢复收敛。`);
+        throw new Error(`V2 当前楼层模板提交检测到聊天历史仅可经兼容宽容回放读出（严格回放失败：${activeReplay.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能继续写入；请重新发起模板操作以在当前操作处修复历史，或先到「数据管理」页导出原始数据帧备份。`);
       }
       if (!activeReplay.compatibilityRepairs?.length
         || hasStructuralReplayCompatibilityRepairs_ACU(activeReplay.compatibilityRepairs)) {
