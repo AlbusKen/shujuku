@@ -841,26 +841,39 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
       let didLegacyMigration = false;
       if (!globalMeta_ACU.migratedLegacySingleStore && (legacySettingsObj || legacyTemplateRaw)) {
           const targetCode = '';
+          const legacyHasIsolationCode = !!(
+              typeof legacySettingsObj?.dataIsolationCode === 'string'
+              && legacySettingsObj.dataIsolationCode.trim()
+          );
           const hasProfileSettings = !!readProfileSettingsFromStorage_ACU(targetCode);
           const targetTemplateStatus = probeProfileTemplateStatus_ACU(targetCode, { allowLocalCacheFallback: isLocalCacheDegraded });
           const canWriteLegacyTemplate = targetTemplateStatus === 'missing';
+          let migratedLegacySettings = false;
+          let migratedLegacyTemplate = false;
           try {
               if (!hasProfileSettings && legacySettingsObj) {
                   const toSave = sanitizeSettingsForProfileSave_ACU(legacySettingsObj);
                   toSave.dataIsolationCode = '';
                   writeProfileSettingsToStorage_ACU(targetCode, toSave);
+                  migratedLegacySettings = true;
               }
               if (canWriteLegacyTemplate && legacyTemplateRaw && String(legacyTemplateRaw).trim()) {
                   writeProfileTemplateToStorage_ACU(targetCode, String(legacyTemplateRaw));
+                  migratedLegacyTemplate = true;
               }
               globalMeta_ACU.activeIsolationCode = '';
               if (!anyLegacyKeyUnreadable) {
                   globalMeta_ACU.migratedLegacySingleStore = true;
                   saveGlobalMeta_ACU();
                   didLegacyMigration = true;
-                  // 迁移完成后移除 legacy 键，避免后续反复读取造成混乱
-                  try { store?.removeItem?.(STORAGE_KEY_ALL_SETTINGS_ACU); } catch (e) {}
-                  try { store?.removeItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU); } catch (e) {}
+                  // 带旧标识且因默认配置档已有内容而未迁入的项保留对应旧键，不删除旧标识数据；
+                  // 不带标识或已迁入默认配置档的项照常移除旧键，避免后续反复读取造成混乱。
+                  if (!legacyHasIsolationCode || migratedLegacySettings) {
+                      try { store?.removeItem?.(STORAGE_KEY_ALL_SETTINGS_ACU); } catch (e) {}
+                  }
+                  if (!legacyHasIsolationCode || migratedLegacyTemplate) {
+                      try { store?.removeItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU); } catch (e) {}
+                  }
                   logDebug_ACU('[Profile] Migrated legacy single-store -> profile: (default)');
               } else {
                   saveGlobalMeta_ACU();

@@ -811,11 +811,11 @@ describe('persistCurrentTemplatePresetName_ACU', () => {
     expect(persistCurrentTemplatePresetName_ACU(null, '预设A')).toBe('');
   });
 
-  it('save=true 时触发持久化', () => {
+  it('save=true 时固定持久化到默认配置档', () => {
     const obj: any = { dataIsolationCode: 'code1' };
     persistCurrentTemplatePresetName_ACU(obj, '预设A', { save: true });
     expect(obj.currentTemplatePresetName).toBe('预设A');
-    expect(mockPersistSettingsToStorage).toHaveBeenCalledWith(obj, 'code1');
+    expect(mockPersistSettingsToStorage).toHaveBeenCalledWith(obj, '');
   });
 
   it('save=false 时不触发持久化', () => {
@@ -1232,12 +1232,12 @@ describe('loadSettings_ACU', () => {
     // 后续普通设置保存不覆盖原损坏模板，且保持模板读取失败隔离态
     expect(saveSettings_ACU().saved).toBe(true);
     expect(values.get('ACU_TEMPLATE_')).toBe(corruptRaw);
-    expect(isProfileTemplateReadFailed_ACU('saved')).toBe(true);
+    expect(isProfileTemplateReadFailed_ACU('')).toBe(true);
 
-    // 用户主动保存/导入模板后，解除该 profile 的模板读取失败隔离态
+    // 用户主动保存/导入模板后，解除默认 profile 的模板读取失败隔离态
     repo.saveCurrentProfileTemplate_ACU(DEFAULT_TEMPLATE_STR_ACU, { dataIsolationCode: 'saved' });
-    expect(values.get('ACU_TEMPLATE_saved')).toBe(DEFAULT_TEMPLATE_STR_ACU);
-    expect(isProfileTemplateReadFailed_ACU('saved')).toBe(false);
+    expect(values.get('ACU_TEMPLATE_')).toBe(DEFAULT_TEMPLATE_STR_ACU);
+    expect(isProfileTemplateReadFailed_ACU('')).toBe(false);
   });
 
   it('一次性默认模板刷新会覆盖旧默认模板', () => {

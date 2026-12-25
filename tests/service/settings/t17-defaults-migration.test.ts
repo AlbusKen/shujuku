@@ -66,21 +66,13 @@ vi.mock('../../../src/shared/defaults-json.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../../../src/data/repositories/isolation-repo', () => ({
-  addDataIsolationHistory_ACU: vi.fn(),
-  ensureProfileExists_ACU: vi.fn(),
-  normalizeDataIsolationHistory_ACU: vi.fn(),
-}));
-
 vi.mock('../../../src/data/repositories/profile-repo', () => ({
   globalMeta_ACU: mockGlobalMeta,
-  listStoredProfileCodes_ACU: vi.fn(() => []),
   loadGlobalMeta_ACU: vi.fn(),
   readProfileSettingsFromStorage_ACU: mockReadProfileSettings,
   readProfileTemplateFromStorage_ACU: mockReadProfileTemplate,
   sanitizeSettingsForProfileSave_ACU: vi.fn((obj: any) => ({ ...obj })),
   saveGlobalMeta_ACU: mockSaveGlobalMeta,
-  setGlobalMetaWriteSuspended_ACU: vi.fn(),
   wasGlobalMetaMissingOnLoad_ACU: vi.fn(() => false),
   writeProfileSettingsToStorage_ACU: vi.fn(),
   writeProfileTemplateToStorage_ACU: mockWriteProfileTemplate,

@@ -48,6 +48,8 @@ vi.mock('../../../src/shared/utils', () => ({
 import {
   STORAGE_KEY_GLOBAL_META_ACU,
   STORAGE_KEY_ALL_SETTINGS_ACU,
+  STORAGE_KEY_CUSTOM_TEMPLATE_ACU,
+  STORAGE_KEY_TEMPLATE_PRESETS_ACU,
   getProfileSettingsKey_ACU,
   getProfileTemplateKey_ACU,
 } from '../../../src/shared/data-constants';
@@ -254,6 +256,108 @@ describe('inspectServerNamespaceConflict_ACU', () => {
         __acuSettingsWrittenAt: 100,
       },
     }, baseline)).toMatchObject({ conflict: true, reason: 'server_newer_settings' });
+  });
+
+  it('globalMeta 缺失且 loadedWrittenAt 为 null 时：严格按各插件键加载原文比对，多出或内容不同均判冲突，完全一致才放行', () => {
+    const settingsKey = getProfileSettingsKey_ACU('');
+    const templateKey = getProfileTemplateKey_ACU('');
+    const legacyProfileKey = getProfileSettingsKey_ACU('old_tag');
+    const defaultSettingsRaw = '{"autoUpdateEnabled":true}';
+    const defaultTemplateRaw = '{"mate":{"type":"chatSheets"},"sheet_0":{}}';
+    const presetsRaw = '{"version":1,"presets":{"A":{}}}';
+    const legacyProfileRaw = '{"autoUpdateEnabled":false}';
+
+    mockGetLoadedWrittenAt.mockReturnValue(null);
+    const store = makeMockStore({
+      [settingsKey]: defaultSettingsRaw,
+      [templateKey]: defaultTemplateRaw,
+      [STORAGE_KEY_TEMPLATE_PRESETS_ACU]: presetsRaw,
+      [legacyProfileKey]: legacyProfileRaw,
+    });
+    const baseline = recordSettingsLoadBaseline_ACU({
+      store,
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: false,
+      profileTemplateMissing: false,
+    });
+
+    // 1) 内容完全一致 -> 放行
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [settingsKey]: defaultSettingsRaw,
+        [templateKey]: defaultTemplateRaw,
+        [STORAGE_KEY_TEMPLATE_PRESETS_ACU]: presetsRaw,
+        [legacyProfileKey]: legacyProfileRaw,
+      },
+    }, baseline)).toEqual({ conflict: false });
+
+    // 2) 模板预设内容不同 -> 判冲突
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [settingsKey]: defaultSettingsRaw,
+        [templateKey]: defaultTemplateRaw,
+        [STORAGE_KEY_TEMPLATE_PRESETS_ACU]: '{"version":1,"presets":{"B":{}}}',
+        [legacyProfileKey]: legacyProfileRaw,
+      },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_newer_settings' });
+
+    // 3) 服务器多出旧版 allSettings / customTemplate -> 判冲突
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [settingsKey]: defaultSettingsRaw,
+        [templateKey]: defaultTemplateRaw,
+        [STORAGE_KEY_TEMPLATE_PRESETS_ACU]: presetsRaw,
+        [STORAGE_KEY_ALL_SETTINGS_ACU]: '{"autoUpdateEnabled":false}',
+      },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_has_settings' });
+
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [settingsKey]: defaultSettingsRaw,
+        [templateKey]: defaultTemplateRaw,
+        [STORAGE_KEY_TEMPLATE_PRESETS_ACU]: presetsRaw,
+        [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: '{"mate":{"type":"chatSheets"},"sheet_1":{}}',
+      },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_has_settings' });
+
+    // 4) 已知旧标识配置档内容在服务器不同 -> 判冲突
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [settingsKey]: defaultSettingsRaw,
+        [templateKey]: defaultTemplateRaw,
+        [STORAGE_KEY_TEMPLATE_PRESETS_ACU]: presetsRaw,
+        [legacyProfileKey]: '{"autoUpdateEnabled":true}',
+      },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_newer_settings' });
+
+    // 5) 存储不支持枚举键时，服务器存在非默认未知配置档 -> 仍拦住
+    const noKeysStore = makeMockStore({
+      [settingsKey]: defaultSettingsRaw,
+      [templateKey]: defaultTemplateRaw,
+    }, { withKeys: false });
+    const noKeysBaseline = recordSettingsLoadBaseline_ACU({
+      store: noKeysStore,
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: false,
+      profileTemplateMissing: false,
+    });
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [settingsKey]: defaultSettingsRaw,
+        [templateKey]: defaultTemplateRaw,
+        [legacyProfileKey]: legacyProfileRaw,
+      },
+    }, noKeysBaseline)).toMatchObject({ conflict: true, reason: 'server_has_settings' });
   });
 });
 

@@ -38,9 +38,12 @@ export interface SettingsLoadBaseline_ACU {
   globalMetaRaw: string | null;
   profileSettingsRaw: string | null;
   profileTemplateRaw: string | null;
-  hasTemplatePresets: boolean;
+  templatePresetsRaw: string | null;
+  legacySettingsRaw: string | null;
+  legacyTemplateRaw: string | null;
   canEnumerateProfileKeys: boolean;
   knownProfileKeys: string[];
+  knownProfileRaws: Record<string, string | null>;
 }
 
 export type ServerNamespaceFetchResult_ACU =
@@ -251,6 +254,12 @@ export function recordSettingsLoadBaseline_ACU(params: {
 }): SettingsLoadBaseline_ACU {
   const loadEpoch = ++loadEpochCounter_ACU;
   const loadedFromDefaults = params.globalMetaMissing || params.profileSettingsMissing;
+  const canEnumerateProfileKeys = typeof params.store?.keys === 'function';
+  const knownProfileKeys = readKnownProfileKeys_ACU(params.store);
+  const knownProfileRaws: Record<string, string | null> = {};
+  for (const key of knownProfileKeys) {
+    knownProfileRaws[key] = readOptionalStoreRaw_ACU(params.store, key);
+  }
   const baseline: SettingsLoadBaseline_ACU = {
     loadEpoch,
     backend: params.backend,
@@ -267,9 +276,12 @@ export function recordSettingsLoadBaseline_ACU(params: {
     profileTemplateRaw: params.profileTemplateMissing
       ? null
       : readOptionalStoreRaw_ACU(params.store, getProfileTemplateKeySafe_ACU(params.activeCode)),
-    hasTemplatePresets: readOptionalStoreRaw_ACU(params.store, getTemplatePresetsKey_ACU()) !== null,
-    canEnumerateProfileKeys: typeof params.store?.keys === 'function',
-    knownProfileKeys: readKnownProfileKeys_ACU(params.store),
+    templatePresetsRaw: readOptionalStoreRaw_ACU(params.store, getTemplatePresetsKey_ACU()),
+    legacySettingsRaw: readOptionalStoreRaw_ACU(params.store, getAllSettingsKey_ACU()),
+    legacyTemplateRaw: readOptionalStoreRaw_ACU(params.store, getCustomTemplateKey_ACU()),
+    canEnumerateProfileKeys,
+    knownProfileKeys,
+    knownProfileRaws,
   };
 
   currentBaseline_ACU = baseline;
@@ -288,7 +300,11 @@ export function recordSettingsLoadBaseline_ACU(params: {
 /** 获取当前已登记的加载基线（只读快照）。 */
 export function getCurrentSettingsLoadBaseline_ACU(): SettingsLoadBaseline_ACU | null {
   return currentBaseline_ACU
-    ? { ...currentBaseline_ACU, knownProfileKeys: [...currentBaseline_ACU.knownProfileKeys] }
+    ? {
+        ...currentBaseline_ACU,
+        knownProfileKeys: [...currentBaseline_ACU.knownProfileKeys],
+        knownProfileRaws: { ...currentBaseline_ACU.knownProfileRaws },
+      }
     : null;
 }
 
@@ -535,32 +551,54 @@ export function inspectServerNamespaceConflict_ACU(
   const templateKey = getProfileTemplateKeySafe_ACU(baseline.activeCode);
 
   if (baseline.globalMetaMissing) {
-    if (hasOwnPresentValue_ACU(ns, globalMetaKey)) {
-      return {
-        conflict: true,
-        reason: 'server_has_settings',
-        message: '检测到服务器已存在数据库插件配置，已阻止默认配置覆盖并重新加载服务器配置。',
-      };
-    }
-    if (!baseline.hasTemplatePresets && hasOwnPresentValue_ACU(ns, getTemplatePresetsKey_ACU())) {
-      return {
-        conflict: true,
-        reason: 'server_has_settings',
-        message: '检测到服务器已存在数据库插件配置，已阻止默认配置覆盖并重新加载服务器配置。',
-      };
-    }
-    if (!baseline.canEnumerateProfileKeys) {
-      const knownDefaultKeys = new Set<string>();
-      if (!baseline.profileSettingsMissing) knownDefaultKeys.add(settingsKey);
-      if (!baseline.profileTemplateMissing) knownDefaultKeys.add(templateKey);
-      const serverProfileKeys = listProfileKeysInNamespace_ACU(ns);
-      if (serverProfileKeys.some((key) => !knownDefaultKeys.has(key))) {
+    const compareServerKeyAgainstLoaded_ACU = (
+      key: string,
+      loadedRaw: string | null,
+      isTemplateKey = false,
+    ): ServerConflictCheckResult_ACU | null => {
+      const presentOnServer = isTemplateKey
+        ? hasNonEmptyTemplateValue_ACU(ns, key)
+        : hasOwnPresentValue_ACU(ns, key);
+      if (!presentOnServer) return null;
+      if (loadedRaw === null) {
         return {
           conflict: true,
           reason: 'server_has_settings',
           message: '检测到服务器已存在数据库插件配置，已阻止默认配置覆盖并重新加载服务器配置。',
         };
       }
+      if (ns[key] !== loadedRaw) {
+        return {
+          conflict: true,
+          reason: 'server_newer_settings',
+          message: '检测到服务器数据库插件配置与当前页面加载时不一致，已阻止覆盖并重新加载服务器配置。',
+        };
+      }
+      return null;
+    };
+
+    const fixedKeyChecks: Array<[string, string | null, boolean]> = [
+      [globalMetaKey, null, false],
+      [settingsKey, baseline.profileSettingsRaw, false],
+      [templateKey, baseline.profileTemplateRaw, true],
+      [getTemplatePresetsKey_ACU(), baseline.templatePresetsRaw, false],
+      [getAllSettingsKey_ACU(), baseline.legacySettingsRaw, false],
+      [getCustomTemplateKey_ACU(), baseline.legacyTemplateRaw, true],
+    ];
+    for (const [key, loadedRaw, isTemplateKey] of fixedKeyChecks) {
+      const mismatch = compareServerKeyAgainstLoaded_ACU(key, loadedRaw, isTemplateKey);
+      if (mismatch) return mismatch;
+    }
+
+    const serverProfileKeys = listProfileKeysInNamespace_ACU(ns);
+    for (const key of serverProfileKeys) {
+      if (key === settingsKey || key === templateKey) continue;
+      const isTemplateKey = key.endsWith('__template');
+      const loadedRaw = baseline.canEnumerateProfileKeys && Object.prototype.hasOwnProperty.call(baseline.knownProfileRaws, key)
+        ? baseline.knownProfileRaws[key]
+        : null;
+      const mismatch = compareServerKeyAgainstLoaded_ACU(key, loadedRaw, isTemplateKey);
+      if (mismatch) return mismatch;
     }
   }
 
