@@ -224,6 +224,13 @@ export interface TableCheckpointV2_ACU {
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   migrationProvenance?: TableMigrationProvenanceV1_ACU;
   fallbackProvenance?: ManualRefillTemplateRootProvenanceV1_ACU;
+  /** 「以当前表格建立新存档」来源标记（可选字段，不含业务数据，旧版本自动忽略）。 */
+  archiveProvenance?: {
+    version: 1;
+    kind: 'current_table_archive';
+    /** 末楼重新生成回滚为上一楼基底时置为 true。 */
+    preTailRolled?: boolean;
+  };
 }
 
 /** 同一 V2 frame 内的单表恢复基底；不承担 mate 或其他根级元数据。 */
@@ -583,27 +590,6 @@ export interface TableV2RecoveryBackup_ACU {
     storageFrame: TableStorageFrameV2_ACU;
   }>;
 }
-
-/**
- * 由「以当前表格建立新存档」在目标楼层附带的上一楼基底快照（位于 storageFrame 之外）。
- * 用于末楼删除或重新生成（Swipe）时回到上一楼状态且维持单根与严格回放；
- * 可选字段，不参与普通 V2 回放，旧版本自动忽略，不提升存储版本。
- */
-export type TableCurrentTableArchivePreTailBaseV1_ACU =
-  | {
-    version: 1;
-    kind: 'current_table_archive_pre_tail_base';
-    sourceMessageIndex: number;
-    previousAiMessageIndex: number;
-    previousAiFloor: number;
-    storageFrame: TableStorageFrameV2_ACU;
-  }
-  | {
-    version: 1;
-    kind: 'current_table_archive_pre_tail_unavailable';
-    sourceMessageIndex: number;
-    reason: string;
-  };
 
 /** 混合 legacy/V2 决议提交前保留的 legacy 输入与决议证据，不参与 replay。 */
 export interface MixedStorageDecisionBackupV1_ACU {

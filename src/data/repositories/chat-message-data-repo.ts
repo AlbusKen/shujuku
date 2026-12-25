@@ -538,6 +538,16 @@ function purgeOperationV2_ACU(operation: any, sheetKeys: Set<string>, targetSqlT
     }
 
     if (operation.kind === 'data_replace') {
+        if (operation.reason === 'checkpoint_fallback') {
+            // 由 full checkpoint 降级而来的回退锚点，按与 full checkpoint 相同语义裁剪被硬删的表，
+            // 防止删末楼或重新生成回退到降级锚点时复活已删除的表；其余 data_replace 保持原样。
+            const nextData = isObjectRecord_ACU(operation.data) ? safeClone(operation.data) : operation.data;
+            if (deleteSheetKeysFromRecord_ACU(nextData, sheetKeys)) {
+                if (!hasSheetKeyInRecord_ACU(nextData)) return { operation: null, changed: true };
+                return { operation: { ...operation, data: nextData }, changed: true };
+            }
+            return { operation, changed: false };
+        }
         // data_replace 是整库替换：仅裁掉目标表 payload 会让回放状态缺失该表，
         // 也会伪造并不存在的历史。调用方若需要覆盖目标表，必须写入末端 rebase。
         return { operation, changed: false };
@@ -941,6 +951,12 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
                 entryChanged = true;
             }
             if (purgeManualRefillProgressV2_ACU(entry.manualRefillProgress, sheetKeys)) entryChanged = true;
+            if (deleteSheetKeysFromRecord_ACU(entry.checkpointScheduleSummary, sheetKeys)) {
+                if (isObjectRecord_ACU(entry.checkpointScheduleSummary) && Object.keys(entry.checkpointScheduleSummary).length === 0) {
+                    delete entry.checkpointScheduleSummary;
+                }
+                entryChanged = true;
+            }
             const baseRevision = purgeRuntimeRevisionSnapshotSheetKeysV2_ACU(entry.baseRevision, sheetKeys);
             if (baseRevision.changed) {
                 entry.baseRevision = baseRevision.value;
@@ -1024,6 +1040,12 @@ export function purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(fram
                 entryChanged = true;
             }
             if (purgeManualRefillProgressV2_ACU(entry.manualRefillProgress, sheetKeys)) entryChanged = true;
+            if (deleteSheetKeysFromRecord_ACU(entry.checkpointScheduleSummary, sheetKeys)) {
+                if (isObjectRecord_ACU(entry.checkpointScheduleSummary) && Object.keys(entry.checkpointScheduleSummary).length === 0) {
+                    delete entry.checkpointScheduleSummary;
+                }
+                entryChanged = true;
+            }
             const baseRevision = purgeRuntimeRevisionSnapshotSheetKeysV2_ACU(entry.baseRevision, sheetKeys);
             if (baseRevision.changed) {
                 entry.baseRevision = baseRevision.value;

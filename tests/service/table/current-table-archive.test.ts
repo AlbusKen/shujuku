@@ -116,6 +116,7 @@ import {
 } from '../../../src/service/table/native-swipe-table';
 import { rollTailTag_ACU } from '../../../src/service/table/native-swipe-archive';
 import { isWarnLogEnabled, setWarnLogEnabled } from '../../../src/shared/log-buffer';
+import { purgeSheetKeysFromChatHistoryHard_ACU } from '../../../src/service/worldbook/injection-engine-state';
 import { resolveTableStorageStrategy_ACU, isV2TagData_ACU } from '../../../src/service/table/storage-strategy-resolver';
 
 function makeSheet(name = '背包', rows: any[][] = [['1', '铁剑']], extras: Record<string, any> = {}) {
@@ -1498,6 +1499,186 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
       },
     } as any;
     expect(rollTailTag_ACU(migrationWithTimelineTag)).toBeUndefined();
+  });
+
+  it('复核阻断 1A（删中间楼后重生成末楼）：删掉 AI#1 后再对原末楼重新生成，木盾不得复活', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }, {}, { mes: '开场白' }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'f1-wood-shield',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }],
+        }],
+      }, {}, { mes: '第 2 楼回复' }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'f2-gem-singleton',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '3', cells: ['3', '宝石'] }],
+        },
+      }, {}, { mes: '第 3 楼回复A', swipes: ['第 3 楼回复A'], swipe_id: 0 }),
+    ];
+    const { commit } = await establishCurrentTableArchive_ACU();
+    expect(commit?.status).toBe('committed');
+
+    // 删除中间楼 AI#1（携带「木盾」）
+    captureCheckpointVaultForCurrentChat_ACU(h.chat);
+    h.chat.splice(1, 1);
+    await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    // 对现存末楼（原 AI#2，现下标 1）执行重新生成
+    const scope = { chatKey: h.scope.chatKey, isolationKey: '', isCurrent: () => true };
+    h.chat[1].swipe_id = 1;
+    const intent = captureNativeSwipeTableIntent_ACU(h.chat, 1);
+    expect(intent).not.toBeNull();
+    h.chat[1].swipes = ['第 3 楼回复A', '第 3 楼回复B'];
+    h.chat[1].mes = '第 3 楼回复B';
+
+    const regResult = await registerNativeSwipeTableCandidate_ACU(scope, intent!);
+    expect(['registered', 'updated']).toContain(regResult);
+
+    const replayB = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(replayB?.baseKind).toBe('full_checkpoint');
+    expect(replayB?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑']);
+  });
+
+  it('复核阻断 1B（硬删表后再删末楼 / 重生成）：purgeSheetKeysFromChatHistoryHard_ACU 硬删一张表后，已删表不得复活', async () => {
+    const buildTwoSheetChat = () => [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData([['1', '铁剑']], {
+            sheet_extra: makeSheet('装备', [['1', '皮甲']], { uid: 'equip', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }, {}, { mes: '开场白' }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'f1-fill',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0', 'sheet_extra'],
+          changedSheetKeys: ['sheet_0', 'sheet_extra'],
+          groupKeys: [],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] },
+            { kind: 'row_upsert', sheetKey: 'sheet_extra', rowId: '2', cells: ['2', '铁盔'] },
+          ],
+        }],
+      }, {}, { mes: '第 2 楼' }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'f2-singleton',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '3', cells: ['3', '宝石'] }],
+        },
+      }, {}, { mes: '第 3 楼回复A', swipes: ['第 3 楼回复A'], swipe_id: 0 }),
+    ];
+
+    // (1) 硬删 sheet_extra 后经删楼守卫删除末楼 -> sheet_extra 不得复活
+    h.chat = buildTwoSheetChat();
+    expect((await establishCurrentTableArchive_ACU()).commit?.status).toBe('committed');
+    await purgeSheetKeysFromChatHistoryHard_ACU(['sheet_extra']);
+    captureCheckpointVaultForCurrentChat_ACU(h.chat);
+    h.chat.pop();
+    expect((await recoverLostCheckpointsAfterMessageDeletion_ACU()).recovered).toBe(true);
+    const afterDelete = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(afterDelete?.data.sheet_extra).toBeUndefined();
+    expect(afterDelete?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾']);
+
+    // (2) 硬删 sheet_extra 后对末楼重新生成 -> sheet_extra 不得复活
+    resetHarness();
+    h.chat = buildTwoSheetChat();
+    expect((await establishCurrentTableArchive_ACU()).commit?.status).toBe('committed');
+    await purgeSheetKeysFromChatHistoryHard_ACU(['sheet_extra']);
+    const scope = { chatKey: h.scope.chatKey, isolationKey: '', isCurrent: () => true };
+    h.chat[2].swipe_id = 1;
+    const intent = captureNativeSwipeTableIntent_ACU(h.chat, 2);
+    h.chat[2].swipes = ['第 3 楼回复A', '第 3 楼回复B'];
+    h.chat[2].mes = '第 3 楼回复B';
+    expect(['registered', 'updated']).toContain(await registerNativeSwipeTableCandidate_ACU(scope, intent!));
+    const afterSwipe = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(afterSwipe?.data.sheet_extra).toBeUndefined();
+    expect(afterSwipe?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾']);
+  });
+
+  it('复核阻断 1C（修改更早楼层后再删末楼 / 重生成）：必须得到更早楼层的新内容，不得被旧快照覆盖', async () => {
+    const editFloor1ToNewShield = () => {
+      const frame1 = h.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame;
+      frame1.logEntries = [{
+        seq: 1,
+        entryId: 'floor-1-manual-refill-updated',
+        createdAt: 99,
+        source: 'manual_fill',
+        targetMessageIndex: 1,
+        aiFloor: 2,
+        filledSheetKeys: ['sheet_0'],
+        changedSheetKeys: ['sheet_0'],
+        groupKeys: [],
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '精钢盾'] }],
+      }];
+    };
+
+    // (1) 修改更早楼层 AI#1 后经删楼守卫删除末楼 -> 必须得到「精钢盾」
+    h.chat = buildThreeFloorHistoryWithHiddenAndEarlierStaleEvents();
+    expect((await establishCurrentTableArchive_ACU()).commit?.status).toBe('committed');
+    editFloor1ToNewShield();
+    captureCheckpointVaultForCurrentChat_ACU(h.chat);
+    h.chat.pop();
+    expect((await recoverLostCheckpointsAfterMessageDeletion_ACU()).recovered).toBe(true);
+    const afterDelete = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(afterDelete?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '精钢盾']);
+
+    // (2) 修改更早楼层 AI#1 后对末楼重新生成 -> 候选 B 必须得到「精钢盾」
+    resetHarness();
+    h.chat = buildThreeFloorHistoryWithHiddenAndEarlierStaleEvents();
+    expect((await establishCurrentTableArchive_ACU()).commit?.status).toBe('committed');
+    editFloor1ToNewShield();
+    const scope = { chatKey: h.scope.chatKey, isolationKey: '', isCurrent: () => true };
+    h.chat[2].swipe_id = 1;
+    const intent = captureNativeSwipeTableIntent_ACU(h.chat, 2);
+    h.chat[2].swipes = ['第 3 楼回复A', '第 3 楼回复B'];
+    h.chat[2].mes = '第 3 楼回复B';
+    expect(['registered', 'updated']).toContain(await registerNativeSwipeTableCandidate_ACU(scope, intent!));
+    const afterSwipe = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(afterSwipe?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '精钢盾']);
   });
 });
 

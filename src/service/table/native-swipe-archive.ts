@@ -2,7 +2,6 @@ import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { inspectTailSwipe_ACU, readTailSwipe_ACU } from '../../data/gateways/chat-message-snapshot';
 import { NATIVE_SWIPE_TABLE_FIELD_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { peekChatScopedConfigContainer_ACU } from '../../data/storage/chat-history';
-import { logWarn_ACU } from '../../shared/utils';
 import {
   captureChatOperationScope_ACU,
   chatOperationScopeMatches_ACU,
@@ -144,53 +143,16 @@ function isArchiveMigratedHiddenTimelineEvents_ACU(tag: SwipeTag_ACU): boolean {
   ));
 }
 
-function tryRollCurrentTableArchiveTailTag_ACU(tag: SwipeTag_ACU): { handled: true; result: SwipeTag_ACU | undefined } | { handled: false } {
-  const { checkpoint, perSheetCheckpoints, sheetTimelineEvents, logEntries } = tag.storageFrame;
-  if (checkpoint?.kind !== 'full' || checkpoint.reason !== 'integrity_repair') return { handled: false };
-  const preTailBase = (tag as Record<string, any>).archivePreTailBase;
-  const hasPreTailMarker = preTailBase && typeof preTailBase === 'object'
-    && (preTailBase.kind === 'current_table_archive_pre_tail_base' || preTailBase.kind === 'current_table_archive_pre_tail_unavailable');
-  const hasArchiveRecoveryKind = (tag as Record<string, any>).recoveryBackup?.recoveryKind === 'current_table_archive'
-    || (Array.isArray((tag as Record<string, any>).recoveryBackupHistory)
-      && (tag as Record<string, any>).recoveryBackupHistory.some((item: any) => item?.recoveryKind === 'current_table_archive'));
-  if (!hasPreTailMarker && !hasArchiveRecoveryKind) return { handled: false };
-  if (Object.keys(perSheetCheckpoints || {}).length > 0) return { handled: true, result: undefined };
-  if (!isArchiveMigratedHiddenTimelineEvents_ACU(tag)) return { handled: true, result: undefined };
-
-  const { archivePreTailBase: _stripped, ...restTag } = tag as Record<string, any>;
-  if (preTailBase?.kind === 'current_table_archive_pre_tail_base'
-    && preTailBase.storageFrame && typeof preTailBase.storageFrame === 'object'
-    && preTailBase.storageFrame.version === 2
-    && preTailBase.storageFrame.checkpoint?.kind === 'full') {
-    return {
-      handled: true,
-      result: {
-        ...restTag,
-        storageFrame: {
-          ...structuredClone(preTailBase.storageFrame),
-          logEntries: [],
-        },
-      } as SwipeTag_ACU,
-    };
-  }
-  if (preTailBase?.kind === 'current_table_archive_pre_tail_unavailable') {
-    logWarn_ACU('[Swipe] 新存档上一楼状态无法可信读出，重新生成将保留当前存档基底以免丢失数据。', {
-      reason: preTailBase.reason,
-    });
-  }
-  return {
-    handled: true,
-    result: {
-      ...restTag,
-      storageFrame: {
-        version: 2,
-        logEntries: [],
-        checkpoint,
-        ...(sheetTimelineEvents?.length ? { sheetTimelineEvents: structuredClone(sheetTimelineEvents) } : {}),
-        headRevision: logEntries[0] ? logEntries[0].parentRevision : tag.storageFrame.headRevision,
-      },
-    } as SwipeTag_ACU,
-  };
+/** 精确识别当前 storageFrame.checkpoint 本身是否由「以当前表格建立新存档」创建（不依赖 recoveryBackup 兜底）。 */
+export function isCurrentTableArchiveTag_ACU(tag: SwipeTag_ACU | null | undefined): boolean {
+  if (!tag || !isV2TagData_ACU(tag)) return false;
+  const { checkpoint, perSheetCheckpoints, manualRefillProgress } = tag.storageFrame;
+  if (manualRefillProgress || checkpoint?.manualRefillProgress
+    || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return false;
+  if (checkpoint?.kind !== 'full' || checkpoint.reason !== 'integrity_repair') return false;
+  if (checkpoint.archiveProvenance?.kind !== 'current_table_archive') return false;
+  if (Object.keys(perSheetCheckpoints || {}).length > 0) return false;
+  return isArchiveMigratedHiddenTimelineEvents_ACU(tag);
 }
 
 /** Remove reply-local edits while keeping storage anchors needed by the normal fill path. */
@@ -198,8 +160,19 @@ export function rollTailTag_ACU(tag: SwipeTag_ACU | null): SwipeTag_ACU | null |
   if (!tag) return null;
   if (!isV2TagData_ACU(tag) || tag.storageFrame.manualRefillProgress || tag.storageFrame.checkpoint?.manualRefillProgress
     || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return undefined;
-  const archiveRoll = tryRollCurrentTableArchiveTailTag_ACU(tag);
-  if (archiveRoll.handled) return archiveRoll.result;
+  if (isCurrentTableArchiveTag_ACU(tag)) {
+    const { checkpoint, sheetTimelineEvents, logEntries } = tag.storageFrame;
+    return {
+      ...tag,
+      storageFrame: {
+        version: 2,
+        logEntries: [],
+        checkpoint,
+        ...(sheetTimelineEvents?.length ? { sheetTimelineEvents: structuredClone(sheetTimelineEvents) } : {}),
+        headRevision: logEntries[0] ? logEntries[0].parentRevision : tag.storageFrame.headRevision,
+      },
+    };
+  }
   if (tag.storageFrame.sheetTimelineEvents?.length) return undefined;
   const { checkpoint, perSheetCheckpoints, summaryVectorIndexFrame, logEntries } = tag.storageFrame;
   if (checkpoint?.kind === 'full' && checkpoint.reason === 'compaction') return undefined;

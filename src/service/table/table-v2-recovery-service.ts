@@ -46,7 +46,7 @@ import { assertSingleActiveFullCheckpointV2_ACU } from './storage-frame-v2-persi
 import { resolveTemplateSwitchMode_ACU } from './template-switch-mode-resolver';
 import type {
   TableCheckpointScheduleSummaryV2_ACU,
-  TableCurrentTableArchivePreTailBaseV1_ACU,
+  TableCheckpointV2_ACU,
   TableMutationLogEntryV2_ACU,
   TableMutationOperationV2_ACU,
   TablePatchV2_ACU,
@@ -1980,7 +1980,6 @@ interface CurrentTableArchivePlan_ACU {
   activeScheduleSummary: Record<string, TableCheckpointScheduleSummaryV2_ACU>;
   expectedFullScheduleSummary: Record<string, TableCheckpointScheduleSummaryV2_ACU>;
   migratedHiddenSheets: MigratedHiddenSheetSpec_ACU[];
-  previousFloorBase: TableCurrentTableArchivePreTailBaseV1_ACU;
   unreadableOldRecords: CurrentTableArchiveUnreadableRecord_ACU[];
   chatTagFingerprints: Array<{ messageIndex: number; fingerprint: string }>;
 }
@@ -2375,63 +2374,38 @@ function isTemplateOnlyEmptyHistory_ACU(
   return !hasAnyLogs;
 }
 
-function findPreviousAiMessageIndex_ACU(chat: any[], beforeMessageIndex: number): number {
-  for (let i = Math.min(chat.length - 1, beforeMessageIndex - 1); i >= 0; i -= 1) {
+function findLatestAiMessageIndexUpTo_ACU(chat: any[], maxMessageIndex: number): number {
+  for (let i = Math.min(chat.length - 1, maxMessageIndex); i >= 0; i -= 1) {
     if (chat[i] && !chat[i].is_user) return i;
   }
   return -1;
 }
 
-function readReusablePreTailBaseOnTarget_ACU(
-  chat: any[],
-  isolationKey: string,
-  targetMessageIndex: number,
-  previousAiMessageIndex: number,
-): TableCurrentTableArchivePreTailBaseV1_ACU | null {
-  const targetTag = readIsolatedTagData_ACU(chat[targetMessageIndex], isolationKey) as Record<string, any> | null;
-  const existing = targetTag?.archivePreTailBase as TableCurrentTableArchivePreTailBaseV1_ACU | undefined;
-  if (
-    existing
-    && existing.version === 1
-    && existing.kind === 'current_table_archive_pre_tail_base'
-    && existing.sourceMessageIndex === targetMessageIndex
-    && existing.previousAiMessageIndex === previousAiMessageIndex
-    && existing.storageFrame
-    && typeof existing.storageFrame === 'object'
-    && existing.storageFrame.version === 2
-    && existing.storageFrame.checkpoint?.kind === 'full'
-  ) {
-    return clone_ACU(existing);
-  }
-  return null;
-}
-
 /**
- * 计算新存档目标楼层「上一楼」的完整基底快照（含活跃表、隐藏表、进度与起算基线），
- * 供末楼删除或重新生成（Swipe）时回到上一楼状态且维持单根与严格可回放。
- * 若上一楼状态无法可信读出，返回 unavailable 标记，由删除/重生成链路保留整份回退并记录告警。
+ * 根据当前聊天幸存前缀 [0 .. prefixMaxMessageIndex] 实时重放并构造上一楼的完整基底快照
+ * （含活跃表、隐藏表含 restoreSourceData/scheduleSummary/hideSourcePresetName、进度与起算基线）。
+ * 供删楼守卫（checkpoint-delete-guard）与末楼重新生成（native-swipe-table）共用；
+ * 不持久化任何预计算快照，从根源避免中间删楼、硬删表或修改更早楼层后旧快照覆盖新数据。
  */
-async function prepareCurrentTableArchivePreTailBase_ACU(
+export async function buildCurrentTableArchivePreTailBaseFrame_ACU(
   chat: any[],
   isolationKey: string,
-  targetMessageIndex: number,
-): Promise<TableCurrentTableArchivePreTailBaseV1_ACU> {
-  const unavailable = (reason: string): TableCurrentTableArchivePreTailBaseV1_ACU => ({
-    version: 1,
-    kind: 'current_table_archive_pre_tail_unavailable',
-    sourceMessageIndex: targetMessageIndex,
-    reason,
-  });
-  const previousAiMessageIndex = findPreviousAiMessageIndex_ACU(chat, targetMessageIndex);
-  if (previousAiMessageIndex < 0) {
-    return unavailable('目标楼层之前没有更早的 AI 楼层');
+  prefixMaxMessageIndex: number,
+  options: {
+    activateAtMessageIndex: number;
+    preTailRolled?: boolean;
+  },
+): Promise<
+  | { ok: true; fullCheckpoint: TableCheckpointV2_ACU; hiddenCheckpoints: TableSheetCheckpointV2_ACU[] }
+  | { ok: false; reason: string }
+> {
+  if (!Array.isArray(chat) || prefixMaxMessageIndex < 0) {
+    return { ok: false, reason: '目标楼层之前没有更早的 AI 楼层' };
   }
-  const reusableExisting = readReusablePreTailBaseOnTarget_ACU(
-    chat,
-    isolationKey,
-    targetMessageIndex,
-    previousAiMessageIndex,
-  );
+  const previousAiMessageIndex = findLatestAiMessageIndexUpTo_ACU(chat, prefixMaxMessageIndex);
+  if (previousAiMessageIndex < 0) {
+    return { ok: false, reason: '目标楼层之前没有更早的 AI 楼层' };
+  }
   const previousAiFloor = countAiFloorInChat_ACU(chat, previousAiMessageIndex);
   const prevRoot = resolveV2ReplayRoot_ACU(chat, isolationKey, previousAiMessageIndex);
   const { atOrAfterRootUnreadable } = scanArchiveUnreadableRecords_ACU(
@@ -2442,7 +2416,7 @@ async function prepareCurrentTableArchivePreTailBase_ACU(
     prevRoot.transitionRef,
   );
   if (atOrAfterRootUnreadable.length > 0) {
-    return reusableExisting ?? unavailable('上一楼回放根及之后存在无法读取的损坏记录');
+    return { ok: false, reason: '上一楼回放根及之后存在无法读取的损坏记录' };
   }
 
   let prevReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> = null;
@@ -2457,14 +2431,14 @@ async function prepareCurrentTableArchivePreTailBase_ACU(
     prevReplay = null;
   }
   if (!prevReplay || !prevReplay.data || prevReplay.baseKind === 'temporary_template_baseline') {
-    return reusableExisting ?? unavailable('目标楼层之前没有可独立回放的表格状态');
+    return { ok: false, reason: '目标楼层之前没有可独立回放的表格状态' };
   }
 
   const dedupedPrev = dedupeCompatTransitionRowIdentities_ACU(clone_ACU(prevReplay.data));
   padShortSheetRowsWithoutRenumbering_ACU(dedupedPrev.data);
   const prevData = dedupedPrev.data;
   if (detectUnmergeableIdentityConflicts_ACU(prevData).length > 0) {
-    return reusableExisting ?? unavailable('上一楼状态存在不可自动归并的表身份冲突');
+    return { ok: false, reason: '上一楼状态存在不可自动归并的表身份冲突' };
   }
 
   const rawPrevSchedule = sanitizeScheduleSummaryMapV2_ACU(
@@ -2505,7 +2479,7 @@ async function prepareCurrentTableArchivePreTailBase_ACU(
     }
   }
   if (prevLifecycle.indeterminateSheetKeys.length > 0) {
-    return reusableExisting ?? unavailable('上一楼存在不可判定的表生命周期状态');
+    return { ok: false, reason: '上一楼存在不可判定的表生命周期状态' };
   }
 
   const now = Date.now();
@@ -2524,6 +2498,11 @@ async function prepareCurrentTableArchivePreTailBase_ACU(
     reason: 'integrity_repair',
     data: prevData,
     ...(Object.keys(prevActiveScheduleSummary).length > 0 ? { scheduleSummary: prevActiveScheduleSummary } : {}),
+    archiveProvenance: {
+      version: 1,
+      kind: 'current_table_archive',
+      ...(options.preTailRolled ? { preTailRolled: true } : {}),
+    },
     context: {
       messageIndex: previousAiMessageIndex,
       aiFloor: previousAiFloor,
@@ -2532,7 +2511,7 @@ async function prepareCurrentTableArchivePreTailBase_ACU(
     },
   });
   if (!prevFullBuild.checkpoint) {
-    return reusableExisting ?? unavailable(`上一楼快照格式校验失败：${prevFullBuild.error}`);
+    return { ok: false, reason: `上一楼快照格式校验失败：${prevFullBuild.error}` };
   }
 
   const prevHiddenCheckpoints: TableSheetCheckpointV2_ACU[] = [];
@@ -2540,7 +2519,7 @@ async function prepareCurrentTableArchivePreTailBase_ACU(
     if (Object.prototype.hasOwnProperty.call(prevData, hiddenSheetKey)) continue;
     const entry = prevLifecycle.statusBySheetKey[hiddenSheetKey];
     if (!entry?.restoreSourceData) {
-      return reusableExisting ?? unavailable(`上一楼隐藏表 ${hiddenSheetKey} 缺少可信恢复数据`);
+      return { ok: false, reason: `上一楼隐藏表 ${hiddenSheetKey} 缺少可信恢复数据` };
     }
     const dedupedHidden = dedupeCompatTransitionRowIdentities_ACU({ [hiddenSheetKey]: clone_ACU(entry.restoreSourceData) } as TableDataObject_ACU);
     padShortSheetRowsWithoutRenumbering_ACU(dedupedHidden.data);
@@ -2561,40 +2540,30 @@ async function prepareCurrentTableArchivePreTailBase_ACU(
       data: hiddenSheetData,
       ...(hiddenScheduleSummary ? { scheduleSummary: hiddenScheduleSummary } : {}),
       context: {
-        messageIndex: targetMessageIndex,
+        messageIndex: options.activateAtMessageIndex,
         aiFloor: previousAiFloor,
         isolationKey,
         reason: 'integrity_repair',
       },
     });
     if (!hiddenBuild.checkpoint) {
-      return reusableExisting ?? unavailable(`上一楼隐藏表 ${hiddenSheetKey} 格式校验失败：${hiddenBuild.error}`);
+      return { ok: false, reason: `上一楼隐藏表 ${hiddenSheetKey} 格式校验失败：${hiddenBuild.error}` };
     }
     prevHiddenCheckpoints.push({
       ...hiddenBuild.checkpoint,
       ...(entry.hideSourcePresetName ? { hideSourcePresetName: entry.hideSourcePresetName } : {}),
       timeline: {
         kind: 'sheet_hide',
-        activateAtMessageIndex: targetMessageIndex,
+        activateAtMessageIndex: options.activateAtMessageIndex,
         afterSeq: 0,
       },
     });
   }
 
-  const storageFrame: TableStorageFrameV2_ACU = {
-    version: 2,
-    checkpoint: prevFullBuild.checkpoint,
-    logEntries: [],
-  };
-  appendFrameSheetTimelineEvents_ACU(storageFrame, prevHiddenCheckpoints);
-
   return {
-    version: 1,
-    kind: 'current_table_archive_pre_tail_base',
-    sourceMessageIndex: targetMessageIndex,
-    previousAiMessageIndex,
-    previousAiFloor,
-    storageFrame,
+    ok: true,
+    fullCheckpoint: prevFullBuild.checkpoint,
+    hiddenCheckpoints: prevHiddenCheckpoints,
   };
 }
 
@@ -2967,12 +2936,6 @@ export async function prepareCurrentTableArchive_ACU(
     message = `已准备好以当前表格建立新存档；同时检测到 ${unreadableOldRecords.length} 条旧记录读不出，将在备份原记录后继续。`;
   }
 
-  const previousFloorBase = await prepareCurrentTableArchivePreTailBase_ACU(
-    chat,
-    isolationKey,
-    targetMessageIndex,
-  );
-
   const planId = createCurrentTableArchivePlan_ACU({
     status,
     chat,
@@ -2986,7 +2949,6 @@ export async function prepareCurrentTableArchive_ACU(
     activeScheduleSummary,
     expectedFullScheduleSummary,
     migratedHiddenSheets,
-    previousFloorBase,
     unreadableOldRecords,
     chatTagFingerprints: captureAllAiTagFingerprints_ACU(chat, isolationKey),
   });
@@ -3061,6 +3023,7 @@ function buildCurrentTableArchiveCandidateChat_ACU(plan: CurrentTableArchivePlan
     reason: 'integrity_repair',
     data: plan.candidateData,
     ...(Object.keys(plan.activeScheduleSummary).length > 0 ? { scheduleSummary: plan.activeScheduleSummary } : {}),
+    archiveProvenance: { version: 1, kind: 'current_table_archive' },
     context: {
       messageIndex: targetMessageIndex,
       aiFloor: plan.targetAiFloor,
@@ -3123,7 +3086,6 @@ function buildCurrentTableArchiveCandidateChat_ACU(plan: CurrentTableArchivePlan
     ...existingTag,
     _acu_storage_version: 2 as const,
     storageFrame: targetFrame,
-    archivePreTailBase: clone_ACU(plan.previousFloorBase),
   };
   delete nextTagData.compatTransitionCheckpoint;
   delete nextTagData.spv79TransitionCheckpoint;
