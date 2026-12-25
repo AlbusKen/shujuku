@@ -251,7 +251,8 @@ function countAiFloorInChat_ACU(chat: any[], messageIndex: number): number {
   }
   return count;
 }
-function currentScopeMatches_ACU(plan: RecoveryPlan_ACU): boolean {
+type ScopedRewritePlan_ACU = { chat: any[]; scope: ChatOperationScopeSnapshot_ACU };
+function currentScopeMatches_ACU(plan: ScopedRewritePlan_ACU): boolean {
   const liveChat = getChatArray_ACU();
   return liveChat === plan.chat
     && chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
@@ -261,7 +262,7 @@ function currentScopeMatches_ACU(plan: RecoveryPlan_ACU): boolean {
  * 用于保存失败后的内存回滚判断：切换聊天且宿主原地复用数组时不得把原聊天内容写进新聊天；
  * 仅切换隔离标识而聊天未变时仍须回滚原聊天内存。
  */
-function currentChatMatchesPlan_ACU(plan: RecoveryPlan_ACU): boolean {
+function currentChatMatchesPlan_ACU(plan: ScopedRewritePlan_ACU): boolean {
   const liveChat = getChatArray_ACU();
   return liveChat === plan.chat
     && chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey);
@@ -646,17 +647,28 @@ function planAffectedFramesUnchanged_ACU(plan: RecoveryPlan_ACU): string | null 
   }
   return null;
 }
+/** 单条消息上 recoveryBackupHistory 保留的上限：不覆盖首份 recoveryBackup，同时防止重复建档导致历史无限增长。 */
+const MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU = 5;
+
 function attachRecoveryBackupPreservingExisting_ACU(
   tagData: Record<string, any>,
   newBackup: TableV2RecoveryBackup_ACU,
 ): void {
   const existing = tagData.recoveryBackup;
   if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
-    const history = Array.isArray(tagData.recoveryBackupHistory)
+    const newFrameFingerprint = JSON.stringify(newBackup.storageFrame ?? null);
+    if (JSON.stringify(existing.storageFrame ?? null) === newFrameFingerprint) {
+      return;
+    }
+    const history: TableV2RecoveryBackup_ACU[] = Array.isArray(tagData.recoveryBackupHistory)
       ? clone_ACU(tagData.recoveryBackupHistory)
       : [];
-    history.push(clone_ACU(newBackup));
-    tagData.recoveryBackupHistory = history;
+    const deduped = history.filter(item => JSON.stringify(item?.storageFrame ?? null) !== newFrameFingerprint);
+    deduped.push(clone_ACU(newBackup));
+    if (deduped.length > MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU) {
+      deduped.splice(0, deduped.length - MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU);
+    }
+    tagData.recoveryBackupHistory = deduped;
     return;
   }
   tagData.recoveryBackup = clone_ACU(newBackup);
@@ -709,19 +721,27 @@ function downgradeFullCheckpointToFallbackOnMessage_ACU(
       fallbackData[sheetKey] = clone_ACU(cp.data);
     }
   }
-  const sheetKeys = Object.keys(fallbackData).filter(key => key.startsWith('sheet_'));
+  const messageAiFloor = countAiFloorInChat_ACU(chat, messageIndex);
+  const preservedSchedule = sanitizeScheduleSummaryMapV2_ACU(originalCheckpoint.scheduleSummary, {
+    maxAiFloor: messageAiFloor,
+    dropEmptyEntries: true,
+  });
+  const originalEvent = originalCheckpoint.event && typeof originalCheckpoint.event === 'object' && !Array.isArray(originalCheckpoint.event)
+    ? originalCheckpoint.event as Record<string, unknown>
+    : undefined;
   const downgradeEntry: TableMutationLogEntryV2_ACU = {
     seq,
     entryId: `downgraded-checkpoint-${messageIndex}-${originalCheckpoint.createdAt || options.createdAt}`,
     createdAt: originalCheckpoint.createdAt || options.createdAt,
     source: 'system',
     targetMessageIndex: messageIndex,
-    aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
-    filledSheetKeys: sheetKeys,
-    changedSheetKeys: sheetKeys,
-    groupKeys: [],
+    aiFloor: messageAiFloor,
+    filledSheetKeys: extractValidEventSheetKeys_ACU(originalEvent?.filledSheetKeys),
+    changedSheetKeys: extractValidEventSheetKeys_ACU(originalEvent?.changedSheetKeys),
+    groupKeys: extractValidEventSheetKeys_ACU(originalEvent?.groupKeys),
     operations: [{ kind: 'data_replace', data: fallbackData as TableDataObject_ACU, reason: 'checkpoint_fallback' }],
     writeSet: [{ kind: 'all' }],
+    ...(Object.keys(preservedSchedule).length > 0 ? { checkpointScheduleSummary: preservedSchedule } : {}),
   };
   const downgradedFrame: TableStorageFrameV2_ACU = {
     version: 2,
@@ -1427,60 +1447,63 @@ export async function prepareV2Recovery_ACU(options: { chat?: any[]; isolationKe
   return diagnosis.plan ? createPlan_ACU(diagnosis.plan) : diagnosis.summary;
 }
 
-export async function commitPreparedV2Recovery_ACU(
-  planId: string,
-  options: CommitPreparedV2RecoveryOptions_ACU = {},
-): Promise<V2RecoveryCommitResult_ACU> {
-  const plan = plans_ACU.get(planId);
-  const failure = (error: string): V2RecoveryCommitResult_ACU => ({ status: 'commit_failed_rolled_back', planId, error });
-  if (!plan) return failure('恢复计划不存在或已失效，请重新发起当前操作。');
+interface SafeV2RewriteCommitConfig_ACU<TExtra extends Record<string, unknown>> {
+  planId: string;
+  plan: ScopedRewritePlan_ACU & { isolationKey: string };
+  reason: string;
+  candidateChat: any[];
+  checkUnchanged: () => string | null;
+  deletePlan: () => void;
+  scopeChangedBeforeLockError: string;
+  scopeChangedInLockError: string;
+  postSaveScopeChangedError: (kind: V2RecoveryScopeChangeKind_ACU) => string;
+  postSaveStateCheckErrorPrefix: string;
+  preReloadScopeChangedError: (kind: V2RecoveryScopeChangeKind_ACU) => string;
+  duringReloadScopeChangedError: (kind: V2RecoveryScopeChangeKind_ACU) => string;
+  extraFields: TExtra;
+}
+
+/**
+ * 恢复与「以当前表格建立新存档」共用的安全改写提交链（seq-safe-rewrite.mmd / rewrite-impl-1）：
+ * 独占维护锁 -> 作用域与帧指纹复核 -> Swipe 归档作废 -> 严格保存 ->
+ * 保存失败仅在原聊天内回滚内存 -> 保存后/重载前/重载后均复核作用域 -> SQLite 运行时重载校验。
+ */
+async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unknown>>(
+  config: SafeV2RewriteCommitConfig_ACU<TExtra>,
+): Promise<V2RecoveryCommitResult_ACU & Partial<TExtra>> {
+  const { planId, plan, candidateChat, extraFields } = config;
+  const failure = (error: string): V2RecoveryCommitResult_ACU & Partial<TExtra> => ({
+    status: 'commit_failed_rolled_back',
+    planId,
+    error,
+  } as V2RecoveryCommitResult_ACU & Partial<TExtra>);
   const classifyScopeChangeKind = (): V2RecoveryScopeChangeKind_ACU => (
     currentChatMatchesPlan_ACU(plan) ? 'isolation' : 'chat'
   );
   const scopeChangedFailure = (
     error: string,
     kind: V2RecoveryScopeChangeKind_ACU = classifyScopeChangeKind(),
-  ): V2RecoveryCommitResult_ACU => ({
+  ): V2RecoveryCommitResult_ACU & Partial<TExtra> => ({
     status: 'commit_failed_rolled_back',
     planId,
     error,
     scopeChanged: true,
     scopeChangeKind: kind,
-  });
-  if (plan.requiresConfirmation) {
-    if (plan.kind === 'compat_tolerant_replay_fixation') {
-      if (options.confirmCompatTolerantFixation !== true) {
-        return failure('含 sheetKey 身份归并的兼容回放固化必须显式确认。');
-      }
-    } else if (options.confirmOrphanDataReplace !== true) {
-      return failure('无锚点 data_replace 恢复必须显式确认。');
-    }
-  }
+  } as V2RecoveryCommitResult_ACU & Partial<TExtra>);
+
   if (!currentScopeMatches_ACU(plan)) {
-    plans_ACU.delete(planId);
-    return scopeChangedFailure('恢复计划作用域已变化，请重新发起当前操作。');
+    config.deletePlan();
+    return scopeChangedFailure(config.scopeChangedBeforeLockError);
   }
-  const affectedChanged = planAffectedFramesUnchanged_ACU(plan);
-  if (affectedChanged) {
-    plans_ACU.delete(planId);
-    return failure(affectedChanged);
-  }
-
-  let candidateChat: any[];
-  try {
-    candidateChat = buildRecoveredCandidateChat_ACU(plan);
-  } catch (error) {
-    return failure(`恢复候选构造失败：${getErrorMessage_ACU(error)}`);
-  }
-  try {
-    await validateRecoveredCandidateReplay_ACU(plan, candidateChat);
-  } catch (error) {
-    return failure(`恢复候选 replay 校验失败，未保存任何更改：${getErrorMessage_ACU(error)}`);
+  const changedBeforeLock = config.checkUnchanged();
+  if (changedBeforeLock) {
+    config.deletePlan();
+    return failure(changedBeforeLock);
   }
 
-  const commitResult = await runTableWriteTransaction_ACU<V2RecoveryCommitResult_ACU>({
+  const commitResult = await runTableWriteTransaction_ACU<V2RecoveryCommitResult_ACU & Partial<TExtra>>({
     source: 'system',
-    reason: 'v2_integrity_recovery',
+    reason: config.reason,
     isolationKey: plan.isolationKey,
     writeSet: [{ kind: 'all' }],
     maintenanceMode: 'exclusive',
@@ -1489,13 +1512,13 @@ export async function commitPreparedV2Recovery_ACU(
     try {
       return await ctx.runCommit(async () => {
         if (!currentScopeMatches_ACU(plan)) {
-          plans_ACU.delete(planId);
-          return scopeChangedFailure('恢复计划作用域已变化，请重新发起当前操作。');
+          config.deletePlan();
+          return scopeChangedFailure(config.scopeChangedInLockError);
         }
-        const affectedChanged = planAffectedFramesUnchanged_ACU(plan);
-        if (affectedChanged) {
-          plans_ACU.delete(planId);
-          return failure(affectedChanged);
+        const changedInLock = config.checkUnchanged();
+        if (changedInLock) {
+          config.deletePlan();
+          return failure(changedInLock);
         }
 
         const beforeChat = clone_ACU(plan.chat);
@@ -1515,37 +1538,40 @@ export async function commitPreparedV2Recovery_ACU(
             plan.chat.splice(0, plan.chat.length, ...beforeChat);
             const message = `宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`;
             if (!currentScopeMatches_ACU(plan)) {
-              plans_ACU.delete(planId);
+              config.deletePlan();
               return scopeChangedFailure(message, 'isolation');
             }
             return failure(message);
           }
-          plans_ACU.delete(planId);
-          return scopeChangedFailure(`宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`, 'chat');
+          config.deletePlan();
+          return scopeChangedFailure(
+            `宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`,
+            'chat',
+          );
         }
         hostSaved = true;
 
-        plans_ACU.delete(planId);
+        config.deletePlan();
         if (!currentScopeMatches_ACU(plan)) {
           const scopeChangeKind = classifyScopeChangeKind();
           return {
+            ...extraFields,
             status: 'committed_postcondition_failed',
             planId,
-            error: scopeChangeKind === 'isolation'
-              ? '宿主保存后隔离标识已切换。'
-              : '宿主保存后聊天已切换。',
+            error: config.postSaveScopeChangedError(scopeChangeKind),
             scopeChanged: true,
             scopeChangeKind,
           };
         }
-        return { status: 'committed', planId };
+        return { ...extraFields, status: 'committed', planId };
       });
     } catch (error) {
       if (hostSaved) {
         return {
+          ...extraFields,
           status: 'committed_postcondition_failed',
           planId,
-          error: `宿主保存后状态核对失败：${getErrorMessage_ACU(error)}`,
+          error: `${config.postSaveStateCheckErrorPrefix}${getErrorMessage_ACU(error)}`,
         };
       }
       return failure(getErrorMessage_ACU(error));
@@ -1556,6 +1582,16 @@ export async function commitPreparedV2Recovery_ACU(
   const expectedStorageMode = getCurrentStorageMode();
   try {
     if (expectedStorageMode === 'sqlite') {
+      if (!currentScopeMatches_ACU(plan)) {
+        const scopeChangeKind = classifyScopeChangeKind();
+        return {
+          ...commitResult,
+          status: 'committed_postcondition_failed',
+          error: config.preReloadScopeChangedError(scopeChangeKind),
+          scopeChanged: true,
+          scopeChangeKind,
+        };
+      }
       await reloadStorageProvider();
       if (didSqliteFallbackAfterReload_ACU(expectedStorageMode)) {
         throw new Error('SQLite 运行时重载后已静默回退到 native provider。');
@@ -1564,19 +1600,73 @@ export async function commitPreparedV2Recovery_ACU(
     if (!currentScopeMatches_ACU(plan)) {
       const scopeChangeKind = classifyScopeChangeKind();
       return {
+        ...commitResult,
         status: 'committed_postcondition_failed',
-        planId,
-        error: scopeChangeKind === 'isolation'
-          ? '宿主保存后运行时重载期间隔离标识已切换。'
-          : '宿主保存后运行时重载期间聊天已切换。',
+        error: config.duringReloadScopeChangedError(scopeChangeKind),
         scopeChanged: true,
         scopeChangeKind,
       };
     }
     return commitResult;
   } catch (error) {
-    return { status: 'committed_postcondition_failed', planId, error: getErrorMessage_ACU(error) };
+    return { ...commitResult, status: 'committed_postcondition_failed', error: getErrorMessage_ACU(error) };
   }
+}
+
+export async function commitPreparedV2Recovery_ACU(
+  planId: string,
+  options: CommitPreparedV2RecoveryOptions_ACU = {},
+): Promise<V2RecoveryCommitResult_ACU> {
+  const plan = plans_ACU.get(planId);
+  const failure = (error: string): V2RecoveryCommitResult_ACU => ({ status: 'commit_failed_rolled_back', planId, error });
+  if (!plan) return failure('恢复计划不存在或已失效，请重新发起当前操作。');
+  if (plan.requiresConfirmation) {
+    if (plan.kind === 'compat_tolerant_replay_fixation') {
+      if (options.confirmCompatTolerantFixation !== true) {
+        return failure('含 sheetKey 身份归并的兼容回放固化必须显式确认。');
+      }
+    } else if (options.confirmOrphanDataReplace !== true) {
+      return failure('无锚点 data_replace 恢复必须显式确认。');
+    }
+  }
+  if (!currentScopeMatches_ACU(plan)) {
+    plans_ACU.delete(planId);
+    const kind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesPlan_ACU(plan) ? 'isolation' : 'chat';
+    return { status: 'commit_failed_rolled_back', planId, error: '恢复计划作用域已变化，请重新发起当前操作。', scopeChanged: true, scopeChangeKind: kind };
+  }
+  const affectedChanged = planAffectedFramesUnchanged_ACU(plan);
+  if (affectedChanged) {
+    plans_ACU.delete(planId);
+    return failure(affectedChanged);
+  }
+
+  let candidateChat: any[];
+  try {
+    candidateChat = buildRecoveredCandidateChat_ACU(plan);
+  } catch (error) {
+    return failure(`恢复候选构造失败：${getErrorMessage_ACU(error)}`);
+  }
+  try {
+    await validateRecoveredCandidateReplay_ACU(plan, candidateChat);
+  } catch (error) {
+    return failure(`恢复候选 replay 校验失败，未保存任何更改：${getErrorMessage_ACU(error)}`);
+  }
+
+  return executeSafeV2RewriteCommit_ACU({
+    planId,
+    plan,
+    reason: 'v2_integrity_recovery',
+    candidateChat,
+    checkUnchanged: () => planAffectedFramesUnchanged_ACU(plan),
+    deletePlan: () => { plans_ACU.delete(planId); },
+    scopeChangedBeforeLockError: '恢复计划作用域已变化，请重新发起当前操作。',
+    scopeChangedInLockError: '恢复计划作用域已变化，请重新发起当前操作。',
+    postSaveScopeChangedError: kind => (kind === 'isolation' ? '宿主保存后隔离标识已切换。' : '宿主保存后聊天已切换。'),
+    postSaveStateCheckErrorPrefix: '宿主保存后状态核对失败：',
+    preReloadScopeChangedError: kind => (kind === 'isolation' ? '宿主保存后重载前隔离标识已切换。' : '宿主保存后重载前聊天已切换。'),
+    duringReloadScopeChangedError: kind => (kind === 'isolation' ? '宿主保存后运行时重载期间隔离标识已切换。' : '宿主保存后运行时重载期间聊天已切换。'),
+    extraFields: {},
+  });
 }
 
 // ─── K1：以当前表格建立新存档 ────────────────────────────────────────────────
@@ -1619,11 +1709,6 @@ export interface PrepareCurrentTableArchiveOptions_ACU {
   isolationKey?: string;
   /** 可选：界面当前展示的运行时表格，传入后会与回放结果逐表核对。 */
   runtimeTableData?: TableDataObject_ACU | null;
-  /**
-   * 可选：由上层确认流程（如部分表读不出时「仅让坏表从空表开始」）提供的最终表数据覆盖；
-   * 仅在聊天确有真实 V2 回放数据或显式部分恢复数据时生效，绝不把模板临时垫底空表写成存档。
-   */
-  overrideData?: TableDataObject_ACU | null;
 }
 
 export interface CurrentTableArchiveAssessment_ACU {
@@ -2054,16 +2139,21 @@ function createCurrentTableArchivePlan_ACU(
   return planId;
 }
 
-function currentScopeMatchesArchivePlan_ACU(plan: CurrentTableArchivePlan_ACU): boolean {
-  const liveChat = getChatArray_ACU();
-  return liveChat === plan.chat
-    && chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
-}
-
-function currentChatMatchesArchivePlan_ACU(plan: CurrentTableArchivePlan_ACU): boolean {
-  const liveChat = getChatArray_ACU();
-  return liveChat === plan.chat
-    && chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey);
+function makeArchiveAssessment_ACU(
+  base: Pick<CurrentTableArchiveAssessment_ACU, 'status' | 'isolationKey' | 'hasRestorableRecoveryBackup' | 'message'>,
+  overrides: Partial<CurrentTableArchiveAssessment_ACU> = {},
+): CurrentTableArchiveAssessment_ACU {
+  return {
+    requiresConfirmation: false,
+    migratedHiddenSheetKeys: [],
+    unreadableOldRecords: [],
+    unreadableSheets: [],
+    runtimeDiffs: [],
+    conflictingIdentityMerges: [],
+    rowIdRepairCount: 0,
+    ...base,
+    ...overrides,
+  };
 }
 
 /**
@@ -2073,8 +2163,8 @@ function currentChatMatchesArchivePlan_ACU(plan: CurrentTableArchivePlan_ACU): b
  * - 纯只读：不修改聊天消息、不触发保存、不调度后台过渡根固化；
  * - 模板临时垫底或纯模板空表不算「能读出」，直接返回 unreadable_or_empty 且不生成计划；
  * - 保留行数据、row_id（仅去重与补空，不重编号）、表键、别名、进度、导入起算基线与隐藏表；
- * - 传入 runtimeTableData 时逐表核对；不一致或存在内容不同的兼容归并覆盖时要求用户确认；
- * - 存在无法归属的根后坏帧或缺失可信数据的隐藏表时返回 partial_unreadable，绝不声称其他表完好。
+ * - 传入 runtimeTableData 时逐表核对；不一致或存在内容不同的兼容归并覆盖时返回 requires_confirmation；
+ * - 存在无法归属的根后坏帧或缺失可信数据的隐藏表时返回 partial_unreadable（不生成提交计划，零写入，由 K3 承接选择），绝不声称其他表完好。
  */
 export async function prepareCurrentTableArchive_ACU(
   options: PrepareCurrentTableArchiveOptions_ACU = {},
@@ -2083,38 +2173,19 @@ export async function prepareCurrentTableArchive_ACU(
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   const capturedScope = captureChatOperationScope_ACU(chat, isolationKey);
   const hasRestorableRecoveryBackup = hasAnyRestorableRecoveryBackup_ACU(chat, isolationKey);
+  const reject = (
+    status: CurrentTableArchiveStatus_ACU,
+    message: string,
+    extra: Partial<CurrentTableArchiveAssessment_ACU> = {},
+  ) => makeArchiveAssessment_ACU({ status, isolationKey, hasRestorableRecoveryBackup, message }, extra);
 
   if (!Array.isArray(chat) || chat.length === 0) {
-    return {
-      status: 'no_v2_history',
-      isolationKey,
-      requiresConfirmation: false,
-      migratedHiddenSheetKeys: [],
-      unreadableOldRecords: [],
-      unreadableSheets: [],
-      runtimeDiffs: [],
-      conflictingIdentityMerges: [],
-      rowIdRepairCount: 0,
-      hasRestorableRecoveryBackup,
-      message: '当前聊天没有可用的表格历史记录。',
-    };
+    return reject('no_v2_history', '当前聊天没有可用的表格历史记录。');
   }
 
   const targetMessageIndex = findLatestAiMessageIndexWithV2History_ACU(chat, isolationKey);
   if (targetMessageIndex < 0) {
-    return {
-      status: 'no_v2_history',
-      isolationKey,
-      requiresConfirmation: false,
-      migratedHiddenSheetKeys: [],
-      unreadableOldRecords: [],
-      unreadableSheets: [],
-      runtimeDiffs: [],
-      conflictingIdentityMerges: [],
-      rowIdRepairCount: 0,
-      hasRestorableRecoveryBackup,
-      message: '当前隔离标识下没有带表格历史痕迹的 AI 回复，未生成新存档计划。',
-    };
+    return reject('no_v2_history', '当前隔离标识下没有带表格历史痕迹的 AI 回复，未生成新存档计划。');
   }
 
   const targetAiFloor = countAiFloorInChat_ACU(chat, targetMessageIndex);
@@ -2146,28 +2217,16 @@ export async function prepareCurrentTableArchive_ACU(
     const baseReason = replayError
       ? `无法从聊天记录读出当前表格（${replayError}）`
       : '聊天记录中没有可独立回放的表格数据（模板临时垫底或空表不会写成完整存档）';
-    return {
-      status: 'unreadable_or_empty',
-      isolationKey,
+    return reject('unreadable_or_empty', `${baseReason}。`, {
       targetMessageIndex,
       targetAiFloor,
       ...(replay?.baseKind ? { replayBaseKind: replay.baseKind } : {}),
-      requiresConfirmation: false,
-      migratedHiddenSheetKeys: [],
       unreadableOldRecords,
       unreadableSheets: atOrAfterRootUnreadable,
-      runtimeDiffs: [],
-      conflictingIdentityMerges: [],
-      rowIdRepairCount: 0,
-      hasRestorableRecoveryBackup,
-      message: `${baseReason}。`,
-    };
+    });
   }
 
-  const rawCandidateSource = options.overrideData && typeof options.overrideData === 'object' && !Array.isArray(options.overrideData)
-    ? clone_ACU(options.overrideData)
-    : clone_ACU(replay.data);
-  const deduped = dedupeCompatTransitionRowIdentities_ACU(rawCandidateSource);
+  const deduped = dedupeCompatTransitionRowIdentities_ACU(clone_ACU(replay.data));
   padShortSheetRowsWithoutRenumbering_ACU(deduped.data);
   const candidateData = deduped.data;
 
@@ -2178,42 +2237,26 @@ export async function prepareCurrentTableArchive_ACU(
     data: candidateData,
   });
   if (!candidateValidation.checkpoint) {
-    return {
-      status: 'unreadable_or_empty',
-      isolationKey,
+    return reject('unreadable_or_empty', `当前读出的表格无法满足存档格式校验：${candidateValidation.error}`, {
       targetMessageIndex,
       targetAiFloor,
       replayBaseKind: replay.baseKind,
-      requiresConfirmation: false,
-      migratedHiddenSheetKeys: [],
       unreadableOldRecords,
       unreadableSheets: atOrAfterRootUnreadable,
-      runtimeDiffs: [],
-      conflictingIdentityMerges: [],
       rowIdRepairCount: deduped.repairs.length,
-      hasRestorableRecoveryBackup,
-      message: `当前读出的表格无法满足存档格式校验：${candidateValidation.error}`,
-    };
+    });
   }
   const unmergeableConflicts = detectUnmergeableIdentityConflicts_ACU(candidateData);
   if (unmergeableConflicts.length > 0) {
     const conflictSummary = buildIdentityConflictSummary_ACU(isolationKey, targetMessageIndex, unmergeableConflicts, candidateData);
-    return {
-      status: 'unreadable_or_empty',
-      isolationKey,
+    return reject('unreadable_or_empty', conflictSummary.message, {
       targetMessageIndex,
       targetAiFloor,
       replayBaseKind: replay.baseKind,
-      requiresConfirmation: false,
-      migratedHiddenSheetKeys: [],
       unreadableOldRecords,
       unreadableSheets: atOrAfterRootUnreadable,
-      runtimeDiffs: [],
-      conflictingIdentityMerges: [],
       rowIdRepairCount: deduped.repairs.length,
-      hasRestorableRecoveryBackup,
-      message: conflictSummary.message,
-    };
+    });
   }
 
   // 收集进度（含导入起算基线）与隐藏表
@@ -2325,7 +2368,7 @@ export async function prepareCurrentTableArchive_ACU(
   }
 
   // 模板临时垫底 / 仅模板空表（无真实数据行、无日志、无含数据隐藏表）不得写成完整存档
-  if (!options.overrideData && isTemplateOnlyEmptyHistory_ACU(
+  if (isTemplateOnlyEmptyHistory_ACU(
     chat,
     isolationKey,
     targetMessageIndex,
@@ -2333,22 +2376,15 @@ export async function prepareCurrentTableArchive_ACU(
     candidateData,
     migratedHiddenSheets,
   )) {
-    return {
-      status: 'unreadable_or_empty',
-      isolationKey,
+    return reject('unreadable_or_empty', '当前仅为模板临时垫底或空表起点，不写入完整存档。', {
       targetMessageIndex,
       targetAiFloor,
       replayBaseKind: replay.baseKind,
-      requiresConfirmation: false,
       migratedHiddenSheetKeys: migratedHiddenSheets.map(item => item.sheetKey),
       unreadableOldRecords,
       unreadableSheets,
-      runtimeDiffs: [],
-      conflictingIdentityMerges: [],
       rowIdRepairCount: deduped.repairs.length,
-      hasRestorableRecoveryBackup,
-      message: '当前仅为模板临时垫底或空表起点，不写入完整存档。',
-    };
+    });
   }
 
   // 逐表比对界面运行时表格与重新回放结果
@@ -2391,21 +2427,40 @@ export async function prepareCurrentTableArchive_ACU(
     }
   }
 
-  let status: CurrentTableArchiveStatus_ACU = 'ready';
-  let requiresConfirmation = false;
-  let message = `已准备好在第 ${targetAiFloor} AI楼层（消息 #${targetMessageIndex}）以当前表格建立新的完整存档。`;
-
   if (unreadableSheets.length > 0) {
-    status = 'partial_unreadable';
-    requiresConfirmation = true;
     const hasUnattributable = unreadableSheets.some(item => !item.attributable);
     const detail = unreadableSheets
       .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}）${item.sheetName || item.sheetKey ? `「${item.sheetName || item.sheetKey}」` : '（无法判断归属表）'}：${item.reason}`)
       .join('；');
-    message = hasUnattributable
-      ? `检测到无法判断归属表的损坏记录，不能假定受影响范围仅限单表：${detail}。请确认处理方式后再继续。`
-      : `部分表或隐藏表存在读不出的记录：${detail}。请确认处理方式后再继续。`;
-  } else if (runtimeDiffs.length > 0 || conflictingIdentityMerges.length > 0) {
+    const partialMessage = hasUnattributable
+      ? `检测到无法判断归属表的损坏记录，不能假定受影响范围仅限单表：${detail}。`
+      : `部分表或隐藏表存在读不出的记录：${detail}。`;
+    // K1 仅识别并报告 partial_unreadable（零写入，不生成可提交计划；选择流程由 K3 承接）。
+    return makeArchiveAssessment_ACU({
+      status: 'partial_unreadable',
+      isolationKey,
+      hasRestorableRecoveryBackup,
+      message: partialMessage,
+    }, {
+      targetMessageIndex,
+      targetAiFloor,
+      replayBaseKind: replay.baseKind,
+      requiresConfirmation: true,
+      candidateData: clone_ACU(candidateData),
+      migratedHiddenSheetKeys: migratedHiddenSheets.map(item => item.sheetKey),
+      unreadableOldRecords,
+      unreadableSheets,
+      runtimeDiffs,
+      conflictingIdentityMerges,
+      rowIdRepairCount: deduped.repairs.length,
+    });
+  }
+
+  let status: CurrentTableArchiveStatus_ACU = 'ready';
+  let requiresConfirmation = false;
+  let message = `已准备好在第 ${targetAiFloor} AI楼层（消息 #${targetMessageIndex}）以当前表格建立新的完整存档。`;
+
+  if (runtimeDiffs.length > 0 || conflictingIdentityMerges.length > 0) {
     status = 'requires_confirmation';
     requiresConfirmation = true;
     const reasons: string[] = [];
@@ -2437,10 +2492,13 @@ export async function prepareCurrentTableArchive_ACU(
     chatTagFingerprints: captureAllAiTagFingerprints_ACU(chat, isolationKey),
   });
 
-  return {
+  return makeArchiveAssessment_ACU({
     status,
-    planId,
     isolationKey,
+    hasRestorableRecoveryBackup,
+    message,
+  }, {
+    planId,
     targetMessageIndex,
     targetAiFloor,
     replayBaseKind: replay.baseKind,
@@ -2452,9 +2510,7 @@ export async function prepareCurrentTableArchive_ACU(
     runtimeDiffs,
     conflictingIdentityMerges,
     rowIdRepairCount: deduped.repairs.length,
-    hasRestorableRecoveryBackup,
-    message,
-  };
+  });
 }
 
 function buildCurrentTableArchiveCandidateChat_ACU(plan: CurrentTableArchivePlan_ACU): {
@@ -2669,32 +2725,24 @@ export async function commitPreparedCurrentTableArchive_ACU(
     error,
   });
   if (!plan) return failure('新存档计划不存在或已失效，请重新发起当前操作。');
-
-  const classifyScopeChangeKind = (): V2RecoveryScopeChangeKind_ACU => (
-    currentChatMatchesArchivePlan_ACU(plan) ? 'isolation' : 'chat'
-  );
-  const scopeChangedFailure = (
-    error: string,
-    kind: V2RecoveryScopeChangeKind_ACU = classifyScopeChangeKind(),
-  ): CurrentTableArchiveCommitResult_ACU => ({
-    status: 'commit_failed_rolled_back',
-    planId,
-    error,
-    scopeChanged: true,
-    scopeChangeKind: kind,
-  });
-
   if (plan.requiresConfirmation && options.confirmProceed !== true) {
     return failure('当前新存档计划包含差异或待确认项，必须显式确认后才能提交。');
   }
-  if (!currentScopeMatchesArchivePlan_ACU(plan)) {
+  if (!currentScopeMatches_ACU(plan)) {
     currentTableArchivePlans_ACU.delete(planId);
-    return scopeChangedFailure('建立新存档前聊天或隔离标识已切换，已取消写入。');
+    const kind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesPlan_ACU(plan) ? 'isolation' : 'chat';
+    return {
+      status: 'commit_failed_rolled_back',
+      planId,
+      error: '建立新存档前聊天或隔离标识已切换，已取消写入。',
+      scopeChanged: true,
+      scopeChangeKind: kind,
+    };
   }
-  const changedBeforeLock = archivePlanChatUnchanged_ACU(plan);
-  if (changedBeforeLock) {
+  const changedBeforeBuild = archivePlanChatUnchanged_ACU(plan);
+  if (changedBeforeBuild) {
     currentTableArchivePlans_ACU.delete(planId);
-    return failure(changedBeforeLock);
+    return failure(changedBeforeBuild);
   }
 
   let built: ReturnType<typeof buildCurrentTableArchiveCandidateChat_ACU>;
@@ -2715,142 +2763,34 @@ export async function commitPreparedCurrentTableArchive_ACU(
     : undefined;
   const migratedHiddenSheetKeys = plan.migratedHiddenSheets.map(item => item.sheetKey);
 
-  const commitResult = await runTableWriteTransaction_ACU<CurrentTableArchiveCommitResult_ACU>({
-    source: 'system',
+  return executeSafeV2RewriteCommit_ACU({
+    planId,
+    plan,
     reason: 'v2_current_table_archive',
-    isolationKey: plan.isolationKey,
-    writeSet: [{ kind: 'all' }],
-    maintenanceMode: 'exclusive',
-  }, async (ctx) => {
-    let hostSaved = false;
-    try {
-      return await ctx.runCommit(async () => {
-        if (!currentScopeMatchesArchivePlan_ACU(plan)) {
-          currentTableArchivePlans_ACU.delete(planId);
-          return scopeChangedFailure('等待写入锁期间聊天或隔离标识已切换，已取消写入。');
-        }
-        const changedInLock = archivePlanChatUnchanged_ACU(plan);
-        if (changedInLock) {
-          currentTableArchivePlans_ACU.delete(planId);
-          return failure(changedInLock);
-        }
-
-        const beforeChat = clone_ACU(plan.chat);
-        const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
-          beforeChat,
-          afterChat: built.candidateChat,
-          isolationKey: plan.isolationKey,
-          policy: 'invalidate_only',
-          source: 'system',
-        });
-        plan.chat.splice(0, plan.chat.length, ...built.candidateChat);
-        if (swipePatches.length > 0) applyNativeSwipeStatePatches_ACU(plan.chat, swipePatches);
-
-        try {
-          await saveChatToHostStrict_ACU();
-        } catch (error) {
-          if (currentChatMatchesArchivePlan_ACU(plan)) {
-            plan.chat.splice(0, plan.chat.length, ...beforeChat);
-            const message = `宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`;
-            if (!currentScopeMatchesArchivePlan_ACU(plan)) {
-              currentTableArchivePlans_ACU.delete(planId);
-              return scopeChangedFailure(message, 'isolation');
-            }
-            return failure(message);
-          }
-          currentTableArchivePlans_ACU.delete(planId);
-          return scopeChangedFailure(
-            `宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`,
-            'chat',
-          );
-        }
-        hostSaved = true;
-
-        currentTableArchivePlans_ACU.delete(planId);
-        if (!currentScopeMatchesArchivePlan_ACU(plan)) {
-          const scopeChangeKind = classifyScopeChangeKind();
-          return {
-            status: 'committed_postcondition_failed',
-            planId,
-            targetMessageIndex: plan.targetMessageIndex,
-            downgradedFullCheckpointIndices: built.downgradedFullCheckpointIndices,
-            removedTransitionCheckpointIndices: built.removedTransitionCheckpointIndices,
-            migratedHiddenSheetKeys,
-            unreadableOldRecordCount,
-            ...(notice ? { notice } : {}),
-            error: scopeChangeKind === 'isolation'
-              ? '原聊天新存档已保存，但期间隔离标识已切换，未改动当前视图。'
-              : '原聊天新存档已保存，但期间聊天已切换，未改动当前聊天状态。',
-            scopeChanged: true,
-            scopeChangeKind,
-          };
-        }
-        return {
-          status: 'committed',
-          planId,
-          targetMessageIndex: plan.targetMessageIndex,
-          downgradedFullCheckpointIndices: built.downgradedFullCheckpointIndices,
-          removedTransitionCheckpointIndices: built.removedTransitionCheckpointIndices,
-          migratedHiddenSheetKeys,
-          unreadableOldRecordCount,
-          ...(notice ? { notice } : {}),
-        };
-      });
-    } catch (error) {
-      if (hostSaved) {
-        return {
-          status: 'committed_postcondition_failed',
-          planId,
-          targetMessageIndex: plan.targetMessageIndex,
-          error: `原聊天新存档已保存，但保存后状态核对失败：${getErrorMessage_ACU(error)}`,
-        };
-      }
-      return failure(getErrorMessage_ACU(error));
-    }
+    candidateChat: built.candidateChat,
+    checkUnchanged: () => archivePlanChatUnchanged_ACU(plan),
+    deletePlan: () => { currentTableArchivePlans_ACU.delete(planId); },
+    scopeChangedBeforeLockError: '建立新存档前聊天或隔离标识已切换，已取消写入。',
+    scopeChangedInLockError: '等待写入锁期间聊天或隔离标识已切换，已取消写入。',
+    postSaveScopeChangedError: kind => (kind === 'isolation'
+      ? '原聊天新存档已保存，但期间隔离标识已切换，未改动当前视图。'
+      : '原聊天新存档已保存，但期间聊天已切换，未改动当前聊天状态。'),
+    postSaveStateCheckErrorPrefix: '原聊天新存档已保存，但保存后状态核对失败：',
+    preReloadScopeChangedError: kind => (kind === 'isolation'
+      ? '原聊天新存档已保存，但重载前隔离标识已切换，未执行运行时重载。'
+      : '原聊天新存档已保存，但重载前聊天已切换，未执行运行时重载。'),
+    duringReloadScopeChangedError: kind => (kind === 'isolation'
+      ? '原聊天新存档已保存，但运行时重载期间隔离标识已切换。'
+      : '原聊天新存档已保存，但运行时重载期间聊天已切换。'),
+    extraFields: {
+      targetMessageIndex: plan.targetMessageIndex,
+      downgradedFullCheckpointIndices: built.downgradedFullCheckpointIndices,
+      removedTransitionCheckpointIndices: built.removedTransitionCheckpointIndices,
+      migratedHiddenSheetKeys,
+      unreadableOldRecordCount,
+      ...(notice ? { notice } : {}),
+    },
   });
-
-  if (commitResult.status !== 'committed') return commitResult;
-
-  const expectedStorageMode = getCurrentStorageMode();
-  try {
-    if (expectedStorageMode === 'sqlite') {
-      if (!currentScopeMatchesArchivePlan_ACU(plan)) {
-        const scopeChangeKind = classifyScopeChangeKind();
-        return {
-          ...commitResult,
-          status: 'committed_postcondition_failed',
-          error: scopeChangeKind === 'isolation'
-            ? '原聊天新存档已保存，但重载前隔离标识已切换，未执行运行时重载。'
-            : '原聊天新存档已保存，但重载前聊天已切换，未执行运行时重载。',
-          scopeChanged: true,
-          scopeChangeKind,
-        };
-      }
-      await reloadStorageProvider();
-      if (didSqliteFallbackAfterReload_ACU(expectedStorageMode)) {
-        throw new Error('SQLite 运行时重载后已静默回退到 native provider。');
-      }
-    }
-    if (!currentScopeMatchesArchivePlan_ACU(plan)) {
-      const scopeChangeKind = classifyScopeChangeKind();
-      return {
-        ...commitResult,
-        status: 'committed_postcondition_failed',
-        error: scopeChangeKind === 'isolation'
-          ? '原聊天新存档已保存，但运行时重载期间隔离标识已切换。'
-          : '原聊天新存档已保存，但运行时重载期间聊天已切换。',
-        scopeChanged: true,
-        scopeChangeKind,
-      };
-    }
-    return commitResult;
-  } catch (error) {
-    return {
-      ...commitResult,
-      status: 'committed_postcondition_failed',
-      error: getErrorMessage_ACU(error),
-    };
-  }
 }
 
 /**

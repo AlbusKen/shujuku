@@ -616,8 +616,22 @@ describe('K1 存档语义、数据守恒、备份策略与边界守卫', () => {
     expect(h.save).not.toHaveBeenCalled();
   });
 
-  it('界面运行时表格与重新回放不一致、或兼容归并覆盖过内容不同的行时零写入并要求确认', async () => {
-    // (1) 界面与回放不一致
+  it('界面运行时表格与重新回放一致时直接建档；不一致或兼容归并覆盖不同行时零写入并要求确认', async () => {
+    // (0) 界面与回放一致 -> 直接建档
+    h.chat = [aiMsg({
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+      logEntries: [],
+    })];
+    const matchedAttempt = await establishCurrentTableArchive_ACU({
+      runtimeTableData: makeTableData([['1', '铁剑']]),
+    });
+    expect(matchedAttempt.assessment.status).toBe('ready');
+    expect(matchedAttempt.assessment.runtimeDiffs).toEqual([]);
+    expect(matchedAttempt.commit?.status).toBe('committed');
+
+    // (1) 界面与回放不一致 -> 零写入并返回需确认
+    resetHarness();
     h.chat = [aiMsg({
       version: 2,
       checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
@@ -683,11 +697,115 @@ describe('K1 存档语义、数据守恒、备份策略与边界守卫', () => {
     ];
     const postRootResult = await establishCurrentTableArchive_ACU();
     expect(postRootResult.assessment.status).toBe('partial_unreadable');
+    expect(postRootResult.assessment.planId).toBeUndefined();
     expect(postRootResult.assessment.requiresConfirmation).toBe(true);
     expect(postRootResult.assessment.unreadableSheets[0].attributable).toBe(false);
     expect(postRootResult.assessment.message).not.toContain('其他表完好');
     expect(postRootResult.assessment.message).not.toContain('终止');
     expect(postRootResult.commit).toBeNull();
+  });
+
+  it('建档后再填表、再换模板、再次建档（含多次反复建档），仍只有一个完整存档点且备份不丢失、不无限增长', async () => {
+    const initialBackup = {
+      version: 1 as const,
+      createdAt: 1,
+      recoveryKind: 'repaired_full_checkpoint' as const,
+      sourceMessageIndex: 0,
+      storageFrame: { version: 2 as const, checkpoint: { kind: 'full' as const, createdAt: 1, reason: 'init' as const, data: makeTableData([['1', '初始备份剑']]) }, logEntries: [] },
+    };
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }, { recoveryBackup: initialBackup }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'legacy-1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }],
+        },
+      }),
+    ];
+
+    // 第 1 次建档（落在楼 1）
+    const first = await establishCurrentTableArchive_ACU();
+    expect(first.commit?.status).toBe('committed');
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'round-1')).toBeNull();
+
+    // 建档后再填表（楼 2 新增一行）
+    h.chat.push(aiMsg({
+      version: 2,
+      logEntries: [{
+        seq: 1,
+        entryId: 'fill-after-archive-1',
+        createdAt: 10,
+        source: 'auto_fill',
+        targetMessageIndex: 2,
+        aiFloor: 3,
+        filledSheetKeys: ['sheet_0'],
+        changedSheetKeys: ['sheet_0'],
+        groupKeys: [],
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '3', cells: ['3', '秘银剑'] }],
+      }],
+    }));
+
+    // 建档后再换模板（楼 2 引入新表 sheet_quest）
+    const questSheet = makeSheet('任务', [['1', '主线']], { uid: 'quest', orderNo: 1 });
+    const guideData = { mate: { type: 'acu', version: 1 }, sheet_0: makeSheet('背包', []), sheet_quest: questSheet } as any;
+    const switchResult = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      guideData,
+      templateSource: guideData,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_quest', sheetData: questSheet }],
+    });
+    expect(switchResult.saved).toBe(true);
+
+    // 第 2 次建档（落在楼 2）
+    const second = await establishCurrentTableArchive_ACU();
+    expect(second.commit?.status).toBe('committed');
+    expect(second.commit?.targetMessageIndex).toBe(2);
+    expect(second.commit?.downgradedFullCheckpointIndices).toEqual([1]);
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'round-2')).toBeNull();
+
+    // 在楼 2 上连续再触发 8 次不同内容的建档：原首份 recoveryBackup 不丢失，recoveryBackupHistory 有界（<= 5）
+    const firstBackupOn2 = JSON.parse(JSON.stringify(h.chat[2].TavernDB_ACU_IsolatedData[''].recoveryBackup));
+    for (let round = 1; round <= 8; round += 1) {
+      const frame = h.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame;
+      frame.logEntries.push({
+        seq: 1,
+        entryId: `repeat-${round}`,
+        createdAt: 100 + round,
+        source: 'manual_fill',
+        targetMessageIndex: 2,
+        aiFloor: 3,
+        filledSheetKeys: ['sheet_0'],
+        changedSheetKeys: ['sheet_0'],
+        groupKeys: [],
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: String(10 + round), cells: [String(10 + round), `循环道具${round}`] }],
+      });
+      const again = await establishCurrentTableArchive_ACU();
+      expect(again.commit?.status).toBe('committed');
+      expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', `repeat-${round}`)).toBeNull();
+    }
+
+    // 楼 0 的原始 recoveryBackup 未被覆盖；楼 2 的首份 recoveryBackup 未丢失，且 history 不超过上限 5
+    expect(h.chat[0].TavernDB_ACU_IsolatedData[''].recoveryBackup).toEqual(initialBackup);
+    expect(h.chat[2].TavernDB_ACU_IsolatedData[''].recoveryBackup).toEqual(firstBackupOn2);
+    expect(h.chat[2].TavernDB_ACU_IsolatedData[''].recoveryBackupHistory.length).toBeLessThanOrEqual(5);
+    expect(h.chat[2].TavernDB_ACU_IsolatedData[''].recoveryBackupHistory.length).toBeGreaterThan(0);
+
+    const finalReplay = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(finalReplay?.data.sheet_quest.content).toEqual([['row_id', '名称'], ['1', '主线']]);
+    expect(finalReplay?.data.sheet_0.content[finalReplay!.data.sheet_0.content.length - 1]).toEqual(['18', '循环道具8']);
   });
 });
 
@@ -699,7 +817,16 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
     return [
       aiMsg({
         version: 2,
-        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']], { sheet_note: hiddenSheet }) },
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'import',
+          data: makeTableData([['1', '铁剑']], { sheet_note: hiddenSheet }),
+          scheduleSummary: {
+            sheet_0: { lastImportBaselineAiFloor: 1 },
+            sheet_note: { lastImportBaselineAiFloor: 1, lastFilledAiFloor: 1 },
+          },
+        },
         logEntries: [],
         sheetTimelineEvents: [{
           ordinal: 0,
@@ -709,7 +836,7 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
             reason: 'schema_change',
             sheetKey: 'sheet_note',
             data: hiddenSheet,
-            scheduleSummary: { lastFilledAiFloor: 1 },
+            scheduleSummary: { lastImportBaselineAiFloor: 1, lastFilledAiFloor: 1 },
             hideSourcePresetName: '测试预设',
             timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
           },
@@ -736,6 +863,7 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
             reason: 'manual',
             sheetKey: 'sheet_0',
             data: makeSheet('背包', [['1', '铁剑']]),
+            scheduleSummary: { lastImportBaselineAiFloor: 1 },
           },
         },
       }, {}, { mes: '第 2 楼回复' }),
@@ -778,8 +906,11 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
     expect(lifecycle.statusBySheetKey.sheet_note.hideSourcePresetName).toBe('测试预设');
   });
 
-  it('证明 2（直接移除末楼）：单根成立；不经删楼守卫直接 pop 末楼后，之前的表格与隐藏表仍可读出', async () => {
+  it('证明 2（直接移除末楼）：单根成立；不经删楼守卫直接 pop 末楼后，行数据、隐藏表、进度与起算基线均与建档前一致', async () => {
     h.chat = buildThreeFloorHistoryWithHiddenAndEarlierStaleEvents();
+    const beforePrefixSchedule = collectScheduleSummaryFromFramesV2_ACU(h.chat, '', { maxMessageIndex: 1 });
+    const beforePrefixLifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '', { maxMessageIndex: 1 });
+
     const { commit } = await establishCurrentTableArchive_ACU();
     expect(commit?.status).toBe('committed');
     expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'before-raw-pop')).toBeNull();
@@ -790,8 +921,30 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
     expect(afterPop?.baseKind).toBe('replacement_anchor');
     expect(afterPop?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '木盾']]);
     expect(afterPop?.data.sheet_note).toBeUndefined();
+
+    // 隐藏表（含数据与 hideSourcePresetName）、进度与起算基线均与建档前一致
     const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
-    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_note']);
+    expect(lifecycle.hiddenSheetKeys).toEqual(beforePrefixLifecycle.hiddenSheetKeys);
+    expect(lifecycle.statusBySheetKey.sheet_note).toMatchObject({
+      status: 'hidden',
+      hideSourcePresetName: '测试预设',
+      restoreSourceData: expect.objectContaining({
+        name: '隐藏笔记',
+        content: [['row_id', '名称'], ['1', '秘密']],
+      }),
+    });
+    const afterPopSchedule = collectScheduleSummaryFromFramesV2_ACU(h.chat, '');
+    expect(afterPopSchedule.sheet_0).toEqual(beforePrefixSchedule.sheet_0);
+    expect(afterPopSchedule.sheet_0).toEqual({
+      lastImportBaselineAiFloor: 1,
+      lastFilledAiFloor: 2,
+      lastChangedAiFloor: 2,
+    });
+    expect(afterPopSchedule.sheet_note).toEqual(beforePrefixSchedule.sheet_note);
+    expect(afterPopSchedule.sheet_note).toEqual({
+      lastImportBaselineAiFloor: 1,
+      lastFilledAiFloor: 1,
+    });
   });
 
   it('证明 3 & 4（重新生成与切换候选回复）：单根成立；生成新候选回复并来回切换候选后，表格仍可严格读出', async () => {
