@@ -1442,4 +1442,37 @@ describe('K2 自然复现与换模板 / 可视化保存 / 手动填表 / 手动�
       archiveSpy.mockRestore();
     }
   });
+
+  it('手动追平建档后在 ensureManualCatchUpAnchorBeforeTarget 期间切聊时，必须如实说明原聊天历史已保存而非误报未写入', async () => {
+    const chatServiceMod = await import('../../src/service/chat/chat-service');
+    // 构造 9 层兼容聊天：追平预检触发以当前表格建档（rewriteState.rewriteUsed = true）
+    const origChat = buildNineLayerCompatChat(false);
+    // 再追加 1 条未填的 AI 回复，让追平计划非空从而进入 ensureManualCatchUpAnchorBeforeTarget_ACU
+    origChat.push({ is_user: false, mes: 'AI 未填楼层' });
+    h.state.chat = origChat;
+    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+
+    const otherChat = [{ is_user: false, mes: '聊天 B 首条消息' }];
+    const otherChatBefore = JSON.stringify(otherChat);
+    const anchorSpy = vi.spyOn(chatServiceMod, 'ensureManualCatchUpAnchorBeforeTarget_ACU').mockImplementationOnce(async () => {
+      // 模拟 anchor preflight 异步期间用户切换到另一个聊天，且自身返回 ready（非 repaired）
+      h.state.chatKey = 'k2-chat-b';
+      h.state.hostChatId = 'k2-chat-b';
+      h.state.chat = otherChat;
+      return { status: 'ready', checkpointMessageIndex: 9 } as any;
+    });
+
+    try {
+      const res = await orchestrateManualCatchUp_ACU(['sheet_0'], async () => {
+        await h.refreshMergedDataAndNotify();
+      });
+      expect(res.success).toBe(false);
+      expect(res.error).toContain('已保存');
+      expect(res.error).not.toContain('终止');
+      expect(JSON.stringify(otherChat)).toBe(otherChatBefore);
+    } finally {
+      anchorSpy.mockRestore();
+    }
+  });
 });

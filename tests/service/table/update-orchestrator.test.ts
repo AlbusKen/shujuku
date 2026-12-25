@@ -3605,6 +3605,11 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockSettings.manualUpdateContextDepth = 2;
     mockSettings.manualUpdateBatchSize = 1;
     mockSettings = { ...mockSettings, summaryVectorIndexModeEnabled: true };
+    mockEnsureSummaryVectorMirrorAfterTableFill.mockResolvedValue({
+      attempted: true,
+      skipped: false,
+      reason: 'mirror_synced',
+    });
     mockEnqueueSummaryVectorIndexFlush.mockClear();
     mockArchiveSummaryVectorIndexNow.mockClear();
     mockRebuildCurrentSummaryVectorIndexNow.mockClear();

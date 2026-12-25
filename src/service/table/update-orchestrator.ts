@@ -5717,7 +5717,7 @@ export async function orchestrateManualCatchUp_ACU(
             };
         }
         if (!isInitialScopeCurrent()) {
-            return buildScopeSwitchedBlockedResult(plan, anchorPreflight.status === 'repaired');
+            return buildScopeSwitchedBlockedResult(plan, rewriteState.rewriteUsed || anchorPreflight.status === 'repaired');
         }
         if (anchorPreflight.status === 'provisional_bridge_required') {
             // 追平目标早于含真实数据的正式 full checkpoint：不能移动原根，也不建立临时根。
@@ -7927,7 +7927,6 @@ export async function orchestrateManualUpdate_ACU(
                         skipWriteTargetAdmission: manualRefillEnabled,
                         // 范围内旧增量已在预清理中删除，提交时无需再做增量替换。
                         replaceExistingIncremental: false,
-                        ...(manualRefillEnabled ? { syncAfterCommit: false } : {}),
                         ...(manualRefillSession ? {
                             buildManualRefillSession: (bucket) => buildNextManualRefillSessionSnapshot_ACU(manualRefillSession!, bucket),
                             onManualRefillSessionPersisted: (persistedSession) => {
