@@ -26,7 +26,8 @@ import { buildCanonicalFullCheckpoint_ACU, buildCanonicalSheetCheckpoint_ACU } f
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { parseDDLColumnInfos_ACU } from '../../shared/ddl-utils';
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
-import { findLatestTransitionCheckpoint_ACU } from './compat-transition-checkpoint';
+import { findLatestTransitionCheckpoint_ACU, isAfterSpv79TransitionCutoff_ACU, isFrameArtifactAfterSpv79TransitionCutoff_ACU } from './compat-transition-checkpoint';
+import { resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
 import { reconcileRevealedSheetWithTemplate_ACU } from '../template/chat-template-reconciler';
 import { assertSummaryVectorMirrorFrameInvariantsV2_ACU } from '../vector/summary-vector-mirror-resolver';
 import { scheduleSummaryVectorMirrorFlushAfterPersist_ACU } from '../vector/summary-vector-index-flush-queue';
@@ -171,6 +172,26 @@ export interface CommitCurrentFloorTemplateChangesOptions_ACU {
   storageMode?: StorageMode;
 }
 
+export interface V2HistoryBlockDetail_ACU {
+  code: 'history_indeterminate' | 'reveal_source_missing' | 'reveal_source_indeterminate';
+  sheetKey: string;
+  sheetName?: string;
+  messageIndex?: number;
+  aiFloor?: number;
+  artifactKind?: 'frame' | 'checkpoint' | 'per_sheet_checkpoint' | 'operation' | 'patch';
+  reason: string;
+}
+
+class V2HistoryBlockError_ACU extends Error {
+  readonly historyBlock: V2HistoryBlockDetail_ACU;
+
+  constructor(message: string, historyBlock: V2HistoryBlockDetail_ACU) {
+    super(message);
+    this.name = 'V2HistoryBlockError_ACU';
+    this.historyBlock = historyBlock;
+  }
+}
+
 export interface CommitCurrentFloorTemplateChangesResult_ACU {
   saved: boolean;
   mode?: 'template_only' | 'scope_only' | 'v2_commit';
@@ -183,6 +204,7 @@ export interface CommitCurrentFloorTemplateChangesResult_ACU {
   purgedMessageCount?: number;
   hardDeleteCheckpointCreated?: boolean;
   error?: string;
+  historyBlock?: V2HistoryBlockDetail_ACU;
 }
 
 export interface CommitCurrentFloorTemplateScopeOnlyOptions_ACU {
@@ -1871,33 +1893,62 @@ function logEntryIsValidForIntroductionHistory_ACU(value: unknown): value is Rec
     && (value.patches === undefined || Array.isArray(value.patches));
 }
 
-function checkpointIsValidForIntroductionHistory_ACU(value: unknown): value is TableCheckpointV2_ACU {
+function checkpointCoreIsValidForIntroductionHistory_ACU(value: unknown): value is TableCheckpointV2_ACU {
+  // 表是否存在过只看表数据与表键；scheduleSummary / event / manualRefillProgress / createdAt / reason
+  // 属于附属元数据，损坏时仅记录诊断日志，不得作为存在性判定的阻断条件。
   return isObjectRecord_ACU(value)
     && value.kind === 'full'
-    && isFiniteNonNegativeNumber_ACU(value.createdAt)
-    && typeof value.reason === 'string' && CHECKPOINT_REASONS_FOR_INTRODUCTION_HISTORY_ACU.has(value.reason)
-    && isObjectRecord_ACU(value.data)
-    && scheduleSummaryIsValidForIntroductionHistory_ACU(value.scheduleSummary)
-    && eventIsValidForIntroductionHistory_ACU(value.event)
-    && manualRefillProgressIsValidForIntroductionHistory_ACU(value.manualRefillProgress);
+    && isObjectRecord_ACU(value.data);
 }
 
-function sheetCheckpointMapIsValidForIntroductionHistory_ACU(value: unknown): value is Record<string, TableSheetCheckpointV2_ACU> {
-  return isObjectRecord_ACU(value)
-    && Object.entries(value).every(([sheetKey, checkpoint]) => (
-      sheetKey.startsWith('sheet_')
-      && isObjectRecord_ACU(checkpoint)
-      && checkpoint.kind === 'sheet_full'
-      && checkpoint.sheetKey === sheetKey
-      && isFiniteNonNegativeNumber_ACU(checkpoint.createdAt)
-      && typeof checkpoint.reason === 'string' && CHECKPOINT_REASONS_FOR_INTRODUCTION_HISTORY_ACU.has(checkpoint.reason)
-      && isObjectRecord_ACU(checkpoint.data)
-      && sheetScheduleSummaryIsValidForIntroductionHistory_ACU(checkpoint.scheduleSummary)
-      && eventIsValidForIntroductionHistory_ACU(checkpoint.event)
-      && manualRefillProgressIsValidForIntroductionHistory_ACU(checkpoint.manualRefillProgress)
-      && (checkpoint.baseRevision === undefined || checkpoint.baseRevision === null || typeof checkpoint.baseRevision === 'string')
-      && timelineIsValidForIntroductionHistory_ACU(checkpoint.timeline)
-    ));
+function warnInvalidCheckpointAuxiliaryFields_ACU(value: Record<string, any>, messageIndex: number): void {
+  const invalidFields: string[] = [];
+  if (!isFiniteNonNegativeNumber_ACU(value.createdAt)) invalidFields.push('createdAt');
+  if (typeof value.reason !== 'string' || !CHECKPOINT_REASONS_FOR_INTRODUCTION_HISTORY_ACU.has(value.reason)) invalidFields.push('reason');
+  if (!scheduleSummaryIsValidForIntroductionHistory_ACU(value.scheduleSummary)) invalidFields.push('scheduleSummary');
+  if (!eventIsValidForIntroductionHistory_ACU(value.event)) invalidFields.push('event');
+  if (!manualRefillProgressIsValidForIntroductionHistory_ACU(value.manualRefillProgress)) invalidFields.push('manualRefillProgress');
+  if (invalidFields.length > 0) {
+    logWarn_ACU(
+      `[V2 Persist] introduction_history_checkpoint_auxiliary_invalid: messageIndex=${messageIndex}, fields=${invalidFields.join(',')}`,
+    );
+  }
+}
+
+function sheetCheckpointCoreIsValidForIntroductionHistory_ACU(sheetKey: string, checkpoint: unknown): checkpoint is TableSheetCheckpointV2_ACU {
+  return sheetKey.startsWith('sheet_')
+    && isObjectRecord_ACU(checkpoint)
+    && checkpoint.kind === 'sheet_full'
+    && checkpoint.sheetKey === sheetKey
+    && isObjectRecord_ACU(checkpoint.data)
+    && timelineIsValidForIntroductionHistory_ACU(checkpoint.timeline);
+}
+
+function warnInvalidSheetCheckpointAuxiliaryFields_ACU(
+  sheetKey: string,
+  checkpoint: Record<string, any>,
+  messageIndex: number,
+): void {
+  const invalidFields: string[] = [];
+  if (!isFiniteNonNegativeNumber_ACU(checkpoint.createdAt)) invalidFields.push('createdAt');
+  if (typeof checkpoint.reason !== 'string' || !CHECKPOINT_REASONS_FOR_INTRODUCTION_HISTORY_ACU.has(checkpoint.reason)) invalidFields.push('reason');
+  if (!sheetScheduleSummaryIsValidForIntroductionHistory_ACU(checkpoint.scheduleSummary)) invalidFields.push('scheduleSummary');
+  if (!eventIsValidForIntroductionHistory_ACU(checkpoint.event)) invalidFields.push('event');
+  if (!manualRefillProgressIsValidForIntroductionHistory_ACU(checkpoint.manualRefillProgress)) invalidFields.push('manualRefillProgress');
+  if (checkpoint.baseRevision !== undefined && checkpoint.baseRevision !== null && typeof checkpoint.baseRevision !== 'string') invalidFields.push('baseRevision');
+  if (invalidFields.length > 0) {
+    logWarn_ACU(
+      `[V2 Persist] introduction_history_sheet_checkpoint_auxiliary_invalid: messageIndex=${messageIndex}, sheetKey=${sheetKey}, fields=${invalidFields.join(',')}`,
+    );
+  }
+}
+
+function warnInvalidFrameAuxiliaryFields_ACU(frame: Record<string, any>, messageIndex: number): void {
+  if (frame.manualRefillProgress !== undefined && !manualRefillProgressIsValidForIntroductionHistory_ACU(frame.manualRefillProgress)) {
+    logWarn_ACU(
+      `[V2 Persist] introduction_history_frame_auxiliary_invalid: messageIndex=${messageIndex}, fields=manualRefillProgress`,
+    );
+  }
 }
 
 function operationContainsOrCannotDisproveSheet_ACU(operation: unknown, sheetKey: string): boolean {
@@ -1978,15 +2029,116 @@ type IntroductionHistoryEvidence_ACU = {
    * - absent：历史可完整证伪，目标表从未存在。
    * - may_exist：仅存在归属未知的全局 artifact（sql_batch / table_edit_dsl），
    *   既不能证明也不能证伪。调用方须按"可能存在过"处理，不得直接当作全新表。
-   * - indeterminate：归属指向目标表但结构畸形，或未知 kind / 容器不可遍历，
-   *   仍保持 fail-closed。
+   * - indeterminate：
+   *   - indeterminateScope='at_or_after_root'：当前回放根及之后存在结构损坏，必须拦截；
+   *   - indeterminateScope='before_root_target_corrupt'：当前回放根之前存在明确指向目标表的坏记录，
+   *     换模板引入时若无其他可信恢复来源则拦截；填表补建表直接拦截。
    */
   status: 'absent' | 'present' | 'indeterminate' | 'may_exist';
   sheetKey: string;
   messageIndex?: number;
   artifactKind?: 'frame' | 'checkpoint' | 'per_sheet_checkpoint' | 'operation' | 'patch';
   reason?: string;
+  indeterminateScope?: 'at_or_after_root' | 'before_root_target_corrupt';
+  preRootTargetCorruption?: {
+    messageIndex: number;
+    artifactKind: NonNullable<IntroductionHistoryEvidence_ACU['artifactKind']>;
+    reason: string;
+  };
 };
+
+function resolveSheetDisplayNameForError_ACU(
+  sheetKey: string,
+  sheetData?: unknown,
+  guideData?: Record<string, any> | null,
+): string | undefined {
+  const fromSheet = isObjectRecord_ACU(sheetData) && typeof sheetData.name === 'string' ? sheetData.name.trim() : '';
+  if (fromSheet) return fromSheet;
+  const guideSheet = isObjectRecord_ACU(guideData) ? guideData[sheetKey] : undefined;
+  const fromGuide = isObjectRecord_ACU(guideSheet) && typeof guideSheet.name === 'string' ? guideSheet.name.trim() : '';
+  return fromGuide || undefined;
+}
+
+function buildV2HistoryBlockDetail_ACU(
+  chat: any[],
+  params: {
+    code: V2HistoryBlockDetail_ACU['code'];
+    sheetKey: string;
+    sheetName?: string;
+    messageIndex?: number;
+    artifactKind?: V2HistoryBlockDetail_ACU['artifactKind'];
+    reason: string;
+  },
+): V2HistoryBlockDetail_ACU {
+  const messageIndex = typeof params.messageIndex === 'number' && Number.isInteger(params.messageIndex) && params.messageIndex >= 0
+    ? params.messageIndex
+    : undefined;
+  const aiFloor = messageIndex !== undefined ? countAiFloor_ACU(chat, messageIndex) : undefined;
+  return {
+    code: params.code,
+    sheetKey: params.sheetKey,
+    ...(params.sheetName ? { sheetName: params.sheetName } : {}),
+    ...(messageIndex !== undefined ? { messageIndex } : {}),
+    ...(aiFloor !== undefined ? { aiFloor } : {}),
+    ...(params.artifactKind ? { artifactKind: params.artifactKind } : {}),
+    reason: params.reason,
+  };
+}
+
+function formatV2HistoryBlockErrorMessage_ACU(detail: V2HistoryBlockDetail_ACU, prefix?: string): string {
+  const head = prefix || `V2 ${detail.code}`;
+  const parts: string[] = [`sheetKey=${detail.sheetKey}`];
+  if (detail.sheetName) parts.push(`sheetName=${detail.sheetName}`);
+  parts.push(`messageIndex=${detail.messageIndex ?? 'unknown'}`);
+  if (detail.aiFloor !== undefined) parts.push(`aiFloor=${detail.aiFloor}`);
+  if (detail.artifactKind) parts.push(`artifact=${detail.artifactKind}`);
+  parts.push(`reason=${detail.reason}`);
+  return `${head}: ${parts.join(', ')}.`;
+}
+
+function findFallbackScheduleSummaryForReveal_ACU(
+  chat: any[],
+  isolationKey: string,
+  maxMessageIndex: number,
+  relatedKeys: ReadonlySet<string>,
+  preferredHideCheckpoint?: unknown,
+  currentSheetCheckpoint?: unknown,
+): Record<string, any> | undefined {
+  const pickValid = (checkpoint: unknown): Record<string, any> | undefined => {
+    if (!isObjectRecord_ACU(checkpoint) || checkpoint.scheduleSummary === undefined) return undefined;
+    return sheetScheduleSummaryIsValidForIntroductionHistory_ACU(checkpoint.scheduleSummary)
+      ? deepClone_ACU(checkpoint.scheduleSummary)
+      : undefined;
+  };
+  const fromPreferred = pickValid(preferredHideCheckpoint);
+  if (fromPreferred) return fromPreferred;
+  const fromCurrent = pickValid(currentSheetCheckpoint);
+  if (fromCurrent) return fromCurrent;
+
+  for (let messageIndex = maxMessageIndex; messageIndex >= 0; messageIndex -= 1) {
+    const tagData = readIsolatedTagData_ACU(chat[messageIndex], isolationKey);
+    const frame = (tagData as any)?.storageFrame;
+    if (!isObjectRecord_ACU(frame)) continue;
+    try {
+      const records = getFrameSheetCheckpointRecords_ACU(frame as unknown as TableStorageFrameV2_ACU);
+      for (let i = records.length - 1; i >= 0; i -= 1) {
+        const cp = records[i]?.checkpoint;
+        if (!isObjectRecord_ACU(cp) || typeof cp.sheetKey !== 'string' || !relatedKeys.has(cp.sheetKey)) continue;
+        const summary = pickValid(cp);
+        if (summary) return summary;
+      }
+    } catch {
+      // 忽略无法解析的 timeline 集合，继续向前查找。
+    }
+    if (isObjectRecord_ACU(frame.perSheetCheckpoints)) {
+      for (const key of relatedKeys) {
+        const summary = pickValid((frame.perSheetCheckpoints as Record<string, unknown>)[key]);
+        if (summary) return summary;
+      }
+    }
+  }
+  return undefined;
+}
 
 function findLogicalHistorySheetKeys_ACU(
   data: unknown,
@@ -2045,25 +2197,129 @@ function introductionHistoryEvidence_ACU(
   relatedKeys: ReadonlySet<string> = new Set([sheetKey]),
 ): IntroductionHistoryEvidence_ACU {
   const absent = (): IntroductionHistoryEvidence_ACU => ({ status: 'absent', sheetKey });
-  const present = (messageIndex: number, artifactKind: IntroductionHistoryEvidence_ACU['artifactKind']): IntroductionHistoryEvidence_ACU => (
-    { status: 'present', sheetKey, messageIndex, artifactKind }
-  );
   const indeterminate = (
     messageIndex: number,
     artifactKind: IntroductionHistoryEvidence_ACU['artifactKind'],
     reason: string,
-  ): IntroductionHistoryEvidence_ACU => ({ status: 'indeterminate', sheetKey, messageIndex, artifactKind, reason });
-  // 归属未知的全局 artifact 不再让扫描立即失败：记录首次出现位置后继续向后扫描，
-  // 因为更晚的楼层仍可能给出确定结论（present / absent）。
-  let firstUnattributableGlobal: { messageIndex: number; artifactKind: IntroductionHistoryEvidence_ACU['artifactKind'] } | null = null;
+    indeterminateScope: 'at_or_after_root' | 'before_root_target_corrupt',
+  ): IntroductionHistoryEvidence_ACU => ({
+    status: 'indeterminate',
+    sheetKey,
+    messageIndex,
+    artifactKind,
+    reason,
+    indeterminateScope,
+  });
+
+  // 回放起点与 deriveSheetLifecycleFromFramesV2_ACU / loadTableStateFromFramesV2DetailedCore_ACU
+  // 共用同一套 resolveV2ReplayRoot_ACU，确保根前与根后边界完全一致。
+  const { transitionRef, rootMessageIndex } = resolveV2ReplayRoot_ACU(chat, isolationKey, maxMessageIndex);
+  const clampedMax = Math.min(chat.length - 1, maxMessageIndex);
+
+  let firstPresent: { messageIndex: number; artifactKind: NonNullable<IntroductionHistoryEvidence_ACU['artifactKind']> } | null = null;
+  const notePresent = (
+    messageIndex: number,
+    artifactKind: NonNullable<IntroductionHistoryEvidence_ACU['artifactKind']>,
+  ): void => {
+    if (firstPresent === null) firstPresent = { messageIndex, artifactKind };
+  };
+
+  let firstUnattributableGlobal: { messageIndex: number; artifactKind: NonNullable<IntroductionHistoryEvidence_ACU['artifactKind']> } | null = null;
   const noteUnattributableGlobal = (
     messageIndex: number,
-    artifactKind: IntroductionHistoryEvidence_ACU['artifactKind'],
+    artifactKind: NonNullable<IntroductionHistoryEvidence_ACU['artifactKind']>,
   ): void => {
     if (firstUnattributableGlobal === null) firstUnattributableGlobal = { messageIndex, artifactKind };
   };
 
-  for (let messageIndex = 0; messageIndex <= maxMessageIndex; messageIndex += 1) {
+  let firstPreRootTargetCorruption: {
+    messageIndex: number;
+    artifactKind: NonNullable<IntroductionHistoryEvidence_ACU['artifactKind']>;
+    reason: string;
+  } | null = null;
+  const notePreRootTargetCorruption = (
+    messageIndex: number,
+    artifactKind: NonNullable<IntroductionHistoryEvidence_ACU['artifactKind']>,
+    reason: string,
+  ): void => {
+    if (firstPreRootTargetCorruption === null) {
+      firstPreRootTargetCorruption = { messageIndex, artifactKind, reason };
+    }
+    logWarn_ACU(
+      `[V2 Persist] introduction_history_pre_root_target_corrupt: sheetKey=${sheetKey}, messageIndex=${messageIndex}, artifact=${artifactKind}, reason=${reason}`,
+    );
+  };
+
+  const warnPreRootDiagnostic = (messageIndex: number, artifactKind: string, detail: string): void => {
+    logWarn_ACU(
+      `[V2 Persist] introduction_history_pre_root_diagnostic: sheetKey=${sheetKey}, messageIndex=${messageIndex}, artifact=${artifactKind}, detail=${detail}`,
+    );
+  };
+
+  const inspectPreRootArtifact = (
+    artifact: unknown,
+    messageIndex: number,
+    artifactKind: 'operation' | 'patch',
+    containsOrCannotDisprove: (artifact: unknown, targetKey: string) => boolean,
+  ): void => {
+    if (!isObjectRecord_ACU(artifact)) {
+      warnPreRootDiagnostic(messageIndex, artifactKind, '记录非对象，无法判断归属');
+      return;
+    }
+    if (artifact.kind === 'data_replace') {
+      if (!isObjectRecord_ACU(artifact.data)) {
+        warnPreRootDiagnostic(messageIndex, artifactKind, 'data_replace 缺少对象 data，无法判断归属');
+        return;
+      }
+      if ([...relatedKeys].some(key => recordContainsSheet_ACU(artifact.data, key))) {
+        notePresent(messageIndex, artifactKind);
+      }
+      return;
+    }
+    if (HISTORY_GLOBAL_ARTIFACT_KINDS_ACU.has(artifact.kind as string)) {
+      if ('sheetKey' in artifact) {
+        if (typeof artifact.sheetKey === 'string' && relatedKeys.has(artifact.sheetKey)) {
+          notePreRootTargetCorruption(messageIndex, artifactKind, '回放起点之前存在指向目标表的异常全局操作');
+        } else {
+          warnPreRootDiagnostic(messageIndex, artifactKind, `全局操作携带非目标 sheetKey=${String(artifact.sheetKey)}`);
+        }
+        return;
+      }
+      noteUnattributableGlobal(messageIndex, artifactKind);
+      return;
+    }
+    if (typeof artifact.sheetKey !== 'string') {
+      warnPreRootDiagnostic(messageIndex, artifactKind, `缺少字符串 sheetKey（kind=${String(artifact.kind)}），无法判断归属`);
+      return;
+    }
+    if (!relatedKeys.has(artifact.sheetKey)) {
+      // 明确归属其他表：即便结构损坏也属无关坏记录，仅记诊断继续扫描。
+      const evidence = scopedHistoryArtifactEvidence_ACU(artifact, sheetKey, containsOrCannotDisprove);
+      if (evidence === 'indeterminate') {
+        warnPreRootDiagnostic(messageIndex, artifactKind, `无关表 ${artifact.sheetKey} 的 ${String(artifact.kind)} 记录损坏`);
+      }
+      return;
+    }
+    const evidence = scopedHistoryArtifactEvidence_ACU(artifact, artifact.sheetKey, containsOrCannotDisprove);
+    if (evidence === 'present') {
+      notePresent(messageIndex, artifactKind);
+    } else if (evidence === 'indeterminate') {
+      notePreRootTargetCorruption(
+        messageIndex,
+        artifactKind,
+        artifactKind === 'operation' ? '回放起点之前存在指向目标表的损坏 operation' : '回放起点之前存在指向目标表的损坏 patch',
+      );
+    }
+  };
+
+  // 若过渡根生效，过渡根数据本身就是回放起点的权威状态。
+  if (transitionRef && [...relatedKeys].some(key => recordContainsSheet_ACU(transitionRef.checkpoint.data, key))) {
+    notePresent(transitionRef.messageIndex, 'checkpoint');
+  }
+
+  // ── 阶段 1（ROOT）：先完整检查当前回放起点及之后的所有帧 ──
+  // 起点及之后任何表数据或归属的结构损坏都必须立即拦截，不得因更早命中 present 而漏检。
+  for (let messageIndex = Math.max(0, rootMessageIndex); messageIndex <= clampedMax; messageIndex += 1) {
     const rawIsolatedData = chat[messageIndex]?.TavernDB_ACU_IsolatedData;
     const isolatedDataFieldType = rawIsolatedData === undefined || rawIsolatedData === null
       ? 'absent'
@@ -2080,85 +2336,247 @@ function introductionHistoryEvidence_ACU(
     if (!hasV2HistoryMarker_ACU(tagData)) continue;
 
     const frame = tagData.storageFrame as unknown;
+    const isTransitionCutoffMessage = Boolean(
+      transitionRef && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(messageIndex, transitionRef.checkpoint),
+    );
+
     if (!isObjectRecord_ACU(frame) || frame.version !== 2 || !Array.isArray(frame.logEntries)) {
-      return indeterminate(messageIndex, 'frame', 'V2 storage frame 无法解析');
+      if (isTransitionCutoffMessage) {
+        // 过渡根所在楼层的旧 frame 已被过渡根截断吸收；只记诊断不拦截。
+        warnPreRootDiagnostic(messageIndex, 'frame', '过渡根截断楼层的 storage frame 无法解析');
+        continue;
+      }
+      return indeterminate(messageIndex, 'frame', 'V2 storage frame 无法解析', 'at_or_after_root');
     }
-    if (frame.checkpoint !== undefined && !checkpointIsValidForIntroductionHistory_ACU(frame.checkpoint)) {
-      return indeterminate(messageIndex, 'checkpoint', 'full checkpoint 无法验证');
-    }
-    if (checkpointDataContainsSheet_ACU(frame.checkpoint, sheetKey)) return present(messageIndex, 'checkpoint');
-    if (frame.perSheetCheckpoints !== undefined && !isObjectRecord_ACU(frame.perSheetCheckpoints)) {
-      return indeterminate(messageIndex, 'per_sheet_checkpoint', 'per-sheet checkpoint map 无法解析');
-    }
-    if (frame.sheetTimelineEvents !== undefined) {
-      try {
-        const records = getFrameSheetCheckpointRecords_ACU(frame as unknown as TableStorageFrameV2_ACU);
-        for (const record of records.filter(record => record.ordinal !== undefined)) {
-          const checkpoint = record.checkpoint;
-          if (!isObjectRecord_ACU(checkpoint) || typeof checkpoint.sheetKey !== 'string') {
-            return indeterminate(messageIndex, 'per_sheet_checkpoint', 'timeline event 归属无法解析');
-          }
-          if (!relatedKeys.has(checkpoint.sheetKey)) continue;
-          if (!checkpoint.timeline || !sheetCheckpointMapIsValidForIntroductionHistory_ACU({ [checkpoint.sheetKey]: checkpoint })) {
-            return indeterminate(messageIndex, 'per_sheet_checkpoint', '目标 timeline checkpoint 无法验证');
-          }
-          return present(messageIndex, 'per_sheet_checkpoint');
+    warnInvalidFrameAuxiliaryFields_ACU(frame, messageIndex);
+
+    if (!isTransitionCutoffMessage) {
+      if (frame.checkpoint !== undefined) {
+        if (!checkpointCoreIsValidForIntroductionHistory_ACU(frame.checkpoint)) {
+          return indeterminate(messageIndex, 'checkpoint', 'full checkpoint 表数据无法验证', 'at_or_after_root');
         }
-      } catch {
-        return indeterminate(messageIndex, 'per_sheet_checkpoint', 'timeline event 集合无法解析');
+        warnInvalidCheckpointAuxiliaryFields_ACU(frame.checkpoint as Record<string, any>, messageIndex);
+        if ([...relatedKeys].some(key => checkpointDataContainsSheet_ACU(frame.checkpoint as TableCheckpointV2_ACU, key))) {
+          notePresent(messageIndex, 'checkpoint');
+        }
+      }
+      if (frame.perSheetCheckpoints !== undefined && !isObjectRecord_ACU(frame.perSheetCheckpoints)) {
+        return indeterminate(messageIndex, 'per_sheet_checkpoint', 'per-sheet checkpoint map 无法解析', 'at_or_after_root');
+      }
+      if (frame.sheetTimelineEvents !== undefined) {
+        try {
+          const records = getFrameSheetCheckpointRecords_ACU(frame as unknown as TableStorageFrameV2_ACU);
+          for (const record of records.filter(record => record.ordinal !== undefined)) {
+            const checkpoint = record.checkpoint;
+            if (!isObjectRecord_ACU(checkpoint) || typeof checkpoint.sheetKey !== 'string') {
+              return indeterminate(messageIndex, 'per_sheet_checkpoint', 'timeline event 归属无法解析', 'at_or_after_root');
+            }
+            if (!relatedKeys.has(checkpoint.sheetKey)) continue;
+            if (!checkpoint.timeline || !sheetCheckpointCoreIsValidForIntroductionHistory_ACU(checkpoint.sheetKey, checkpoint)) {
+              return indeterminate(messageIndex, 'per_sheet_checkpoint', '目标 timeline checkpoint 无法验证', 'at_or_after_root');
+            }
+            warnInvalidSheetCheckpointAuxiliaryFields_ACU(checkpoint.sheetKey, checkpoint as Record<string, any>, messageIndex);
+            notePresent(messageIndex, 'per_sheet_checkpoint');
+          }
+        } catch {
+          return indeterminate(messageIndex, 'per_sheet_checkpoint', 'timeline event 集合无法解析', 'at_or_after_root');
+        }
+      }
+      for (const relatedCheckpointKey of relatedKeys) {
+        if (!recordContainsSheet_ACU(frame.perSheetCheckpoints, relatedCheckpointKey)) continue;
+        const checkpoint = (frame.perSheetCheckpoints as Record<string, unknown>)[relatedCheckpointKey];
+        if (!sheetCheckpointCoreIsValidForIntroductionHistory_ACU(relatedCheckpointKey, checkpoint)) {
+          return indeterminate(messageIndex, 'per_sheet_checkpoint', '目标 sheet checkpoint 无法验证', 'at_or_after_root');
+        }
+        warnInvalidSheetCheckpointAuxiliaryFields_ACU(relatedCheckpointKey, checkpoint as Record<string, any>, messageIndex);
+        notePresent(messageIndex, 'per_sheet_checkpoint');
       }
     }
-    const relatedCheckpointKey = [...relatedKeys].find(key => recordContainsSheet_ACU(frame.perSheetCheckpoints, key));
-    if (relatedCheckpointKey) {
-      const checkpoint = (frame.perSheetCheckpoints as Record<string, unknown>)[relatedCheckpointKey];
-      if (!sheetCheckpointMapIsValidForIntroductionHistory_ACU({ [relatedCheckpointKey]: checkpoint })) {
-        return indeterminate(messageIndex, 'per_sheet_checkpoint', '目标 sheet checkpoint 无法验证');
-      }
-      return present(messageIndex, 'per_sheet_checkpoint');
-    }
-    if ([...relatedKeys].some(key => checkpointDataContainsSheet_ACU(frame.checkpoint, key))) return present(messageIndex, 'checkpoint');
 
     for (const entry of frame.logEntries) {
       if (!logEntryIsValidForIntroductionHistory_ACU(entry)) {
+        if (isTransitionCutoffMessage) {
+          warnPreRootDiagnostic(messageIndex, 'operation', '过渡根截断楼层的 mutation log entry 无法验证');
+          continue;
+        }
         logWarn_ACU(`[V2 Persist] introduction_history_entry_invalid: messageIndex=${messageIndex}, entrySeq=${String((entry as any)?.seq)}`);
-        return indeterminate(messageIndex, 'operation', 'mutation log entry 无法验证');
+        return indeterminate(messageIndex, 'operation', 'mutation log entry 无法验证', 'at_or_after_root');
       }
 
+      const entrySeq = Number((entry as any)?.seq);
       for (const [operationIndex, operation] of entry.operations.entries()) {
+        const afterCutoff = !transitionRef
+          || (Number.isInteger(entrySeq) && isAfterSpv79TransitionCutoff_ACU(messageIndex, entrySeq, operationIndex, transitionRef.checkpoint));
+        if (!afterCutoff) {
+          inspectPreRootArtifact(operation, messageIndex, 'operation', operationContainsOrCannotDisproveSheet_ACU);
+          continue;
+        }
         const operationKey = operation?.kind === 'data_replace'
           ? [...relatedKeys].find(key => recordContainsSheet_ACU(operation.data, key)) ?? sheetKey
           : typeof operation?.sheetKey === 'string' && relatedKeys.has(operation.sheetKey) ? operation.sheetKey : sheetKey;
         const operationEvidence = scopedHistoryArtifactEvidence_ACU(operation, operationKey, operationContainsOrCannotDisproveSheet_ACU);
-        if (operationEvidence === 'present') return present(messageIndex, 'operation');
-        if (operationEvidence === 'unattributable_global') {
-          noteUnattributableGlobal(messageIndex, 'operation');
-          continue;
-        }
-        if (operationEvidence === 'indeterminate') {
+        if (operationEvidence === 'present') notePresent(messageIndex, 'operation');
+        else if (operationEvidence === 'unattributable_global') noteUnattributableGlobal(messageIndex, 'operation');
+        else if (operationEvidence === 'indeterminate') {
           logWarn_ACU(`[V2 Persist] introduction_history_operation_indeterminate: messageIndex=${messageIndex}, entrySeq=${String(entry.seq)}, operationIndex=${operationIndex}`);
-          return indeterminate(messageIndex, 'operation', '目标相关 operation 无法验证');
+          return indeterminate(messageIndex, 'operation', '目标相关 operation 无法验证', 'at_or_after_root');
         }
       }
 
       if (entry.patches === undefined) continue;
-      if (!Array.isArray(entry.patches)) return indeterminate(messageIndex, 'patch', 'patch 列表无法解析');
-      for (const [patchIndex, patch] of entry.patches.entries()) {
-        const patchKey = typeof patch?.sheetKey === 'string' && relatedKeys.has(patch.sheetKey) ? patch.sheetKey : sheetKey;
-        const patchEvidence = scopedHistoryArtifactEvidence_ACU(patch, patchKey, patchContainsOrCannotDisproveSheet_ACU);
-        if (patchEvidence === 'present') return present(messageIndex, 'patch');
-        if (patchEvidence === 'unattributable_global') {
-          noteUnattributableGlobal(messageIndex, 'patch');
+      if (!Array.isArray(entry.patches)) {
+        if (isTransitionCutoffMessage) {
+          warnPreRootDiagnostic(messageIndex, 'patch', '过渡根截断楼层的 patch 列表无法解析');
           continue;
         }
-        if (patchEvidence === 'indeterminate') {
+        return indeterminate(messageIndex, 'patch', 'patch 列表无法解析', 'at_or_after_root');
+      }
+      for (const [patchIndex, patch] of entry.patches.entries()) {
+        const afterCutoff = !transitionRef
+          || (Number.isInteger(entrySeq) && isAfterSpv79TransitionCutoff_ACU(messageIndex, entrySeq, patchIndex, transitionRef.checkpoint));
+        if (!afterCutoff) {
+          inspectPreRootArtifact(patch, messageIndex, 'patch', patchContainsOrCannotDisproveSheet_ACU);
+          continue;
+        }
+        const patchKey = typeof patch?.sheetKey === 'string' && relatedKeys.has(patch.sheetKey) ? patch.sheetKey : sheetKey;
+        const patchEvidence = scopedHistoryArtifactEvidence_ACU(patch, patchKey, patchContainsOrCannotDisproveSheet_ACU);
+        if (patchEvidence === 'present') notePresent(messageIndex, 'patch');
+        else if (patchEvidence === 'unattributable_global') noteUnattributableGlobal(messageIndex, 'patch');
+        else if (patchEvidence === 'indeterminate') {
           logWarn_ACU(`[V2 Persist] introduction_history_patch_indeterminate: messageIndex=${messageIndex}, entrySeq=${String(entry.seq)}, patchIndex=${patchIndex}`);
-          return indeterminate(messageIndex, 'patch', '目标相关 patch 无法验证');
+          return indeterminate(messageIndex, 'patch', '目标相关 patch 无法验证', 'at_or_after_root');
         }
       }
     }
   }
+
+  // ── 阶段 2（Pre-root）：扫描当前回放起点之前的历史记录 ──
+  // 无关坏记录、或损坏到无法判断归属的记录只记诊断并继续查找；
+  // 完好记录证明目标表曾存在时记录 present；明确指向目标表的坏记录记入 preRootTargetCorruption。
+  const preRootUpperBound = Math.min(clampedMax, rootMessageIndex - 1);
+  for (let messageIndex = 0; messageIndex <= preRootUpperBound; messageIndex += 1) {
+    const rawIsolatedData = chat[messageIndex]?.TavernDB_ACU_IsolatedData;
+    const isolatedDataFieldType = rawIsolatedData === undefined || rawIsolatedData === null
+      ? 'absent'
+      : typeof rawIsolatedData === 'string'
+        ? 'string'
+        : isObjectRecord_ACU(rawIsolatedData)
+          ? 'object'
+          : 'invalid';
+    logDebug_ACU(`[V2 Persist] introduction_history_evidence_field_type: messageIndex=${messageIndex},isolatedDataFieldType=${isolatedDataFieldType}`);
+    if (isolatedDataFieldType !== 'object') {
+      logWarn_ACU(`[V2 Persist] introduction_history_evidence_field_type_unusual: messageIndex=${messageIndex}, isolatedDataFieldType=${isolatedDataFieldType}`);
+    }
+    const tagData = readIsolatedTagData_ACU(chat[messageIndex], isolationKey);
+    if (!hasV2HistoryMarker_ACU(tagData)) continue;
+
+    const frame = tagData.storageFrame as unknown;
+    if (!isObjectRecord_ACU(frame)) {
+      warnPreRootDiagnostic(messageIndex, 'frame', 'storageFrame 非对象，无法判断归属');
+      continue;
+    }
+    if (frame.version !== 2) {
+      warnPreRootDiagnostic(messageIndex, 'frame', `storageFrame.version=${String(frame.version)} 与 V2 标记不一致，无法判断归属`);
+    }
+    warnInvalidFrameAuxiliaryFields_ACU(frame, messageIndex);
+
+    if (frame.checkpoint !== undefined) {
+      if (checkpointCoreIsValidForIntroductionHistory_ACU(frame.checkpoint)) {
+        warnInvalidCheckpointAuxiliaryFields_ACU(frame.checkpoint as Record<string, any>, messageIndex);
+        if ([...relatedKeys].some(key => checkpointDataContainsSheet_ACU(frame.checkpoint as TableCheckpointV2_ACU, key))) {
+          notePresent(messageIndex, 'checkpoint');
+        }
+      } else {
+        warnPreRootDiagnostic(messageIndex, 'checkpoint', '根前 full checkpoint 缺少对象 data，无法判断归属');
+      }
+    }
+
+    if (frame.perSheetCheckpoints !== undefined) {
+      if (!isObjectRecord_ACU(frame.perSheetCheckpoints)) {
+        warnPreRootDiagnostic(messageIndex, 'per_sheet_checkpoint', '根前 perSheetCheckpoints 非对象，无法判断归属');
+      } else {
+        for (const relatedCheckpointKey of relatedKeys) {
+          if (!recordContainsSheet_ACU(frame.perSheetCheckpoints, relatedCheckpointKey)) continue;
+          const checkpoint = (frame.perSheetCheckpoints as Record<string, unknown>)[relatedCheckpointKey];
+          if (sheetCheckpointCoreIsValidForIntroductionHistory_ACU(relatedCheckpointKey, checkpoint)) {
+            warnInvalidSheetCheckpointAuxiliaryFields_ACU(relatedCheckpointKey, checkpoint as Record<string, any>, messageIndex);
+            notePresent(messageIndex, 'per_sheet_checkpoint');
+          } else {
+            notePreRootTargetCorruption(messageIndex, 'per_sheet_checkpoint', '回放起点之前存在指向目标表的损坏 sheet checkpoint');
+          }
+        }
+      }
+    }
+
+    if (frame.sheetTimelineEvents !== undefined) {
+      if (!Array.isArray(frame.sheetTimelineEvents)) {
+        warnPreRootDiagnostic(messageIndex, 'per_sheet_checkpoint', '根前 sheetTimelineEvents 非数组，无法判断归属');
+      } else {
+        for (const event of frame.sheetTimelineEvents) {
+          const checkpoint = isObjectRecord_ACU(event) ? event.checkpoint : undefined;
+          if (!isObjectRecord_ACU(checkpoint) || typeof checkpoint.sheetKey !== 'string') {
+            warnPreRootDiagnostic(messageIndex, 'per_sheet_checkpoint', '根前 timeline event 缺少归属 sheetKey');
+            continue;
+          }
+          if (!relatedKeys.has(checkpoint.sheetKey)) continue;
+          if (checkpoint.timeline && sheetCheckpointCoreIsValidForIntroductionHistory_ACU(checkpoint.sheetKey, checkpoint)) {
+            warnInvalidSheetCheckpointAuxiliaryFields_ACU(checkpoint.sheetKey, checkpoint as Record<string, any>, messageIndex);
+            notePresent(messageIndex, 'per_sheet_checkpoint');
+          } else {
+            notePreRootTargetCorruption(messageIndex, 'per_sheet_checkpoint', '回放起点之前存在指向目标表的损坏 timeline checkpoint');
+          }
+        }
+      }
+    }
+
+    if (!Array.isArray(frame.logEntries)) {
+      warnPreRootDiagnostic(messageIndex, 'frame', '根前 logEntries 非数组，无法遍历日志');
+      continue;
+    }
+
+    for (const entry of frame.logEntries) {
+      if (!isObjectRecord_ACU(entry)) {
+        warnPreRootDiagnostic(messageIndex, 'operation', '根前 mutation log entry 非对象，无法判断归属');
+        continue;
+      }
+      if (Array.isArray(entry.operations)) {
+        for (const operation of entry.operations) {
+          inspectPreRootArtifact(operation, messageIndex, 'operation', operationContainsOrCannotDisproveSheet_ACU);
+        }
+      } else {
+        warnPreRootDiagnostic(messageIndex, 'operation', '根前 mutation log entry.operations 非数组，无法判断归属');
+      }
+      if (entry.patches !== undefined) {
+        if (Array.isArray(entry.patches)) {
+          for (const patch of entry.patches) {
+            inspectPreRootArtifact(patch, messageIndex, 'patch', patchContainsOrCannotDisproveSheet_ACU);
+          }
+        } else {
+          warnPreRootDiagnostic(messageIndex, 'patch', '根前 mutation log entry.patches 非数组，无法判断归属');
+        }
+      }
+    }
+  }
+
+  if (firstPresent !== null) {
+    return {
+      status: 'present',
+      sheetKey,
+      messageIndex: firstPresent.messageIndex,
+      artifactKind: firstPresent.artifactKind,
+      ...(firstPreRootTargetCorruption ? { preRootTargetCorruption: firstPreRootTargetCorruption } : {}),
+    };
+  }
+  if (firstPreRootTargetCorruption !== null) {
+    return indeterminate(
+      firstPreRootTargetCorruption.messageIndex,
+      firstPreRootTargetCorruption.artifactKind,
+      firstPreRootTargetCorruption.reason,
+      'before_root_target_corrupt',
+    );
+  }
   if (firstUnattributableGlobal !== null) {
-    const note = firstUnattributableGlobal as { messageIndex: number; artifactKind: IntroductionHistoryEvidence_ACU['artifactKind'] };
+    const note = firstUnattributableGlobal as { messageIndex: number; artifactKind: NonNullable<IntroductionHistoryEvidence_ACU['artifactKind']> };
     logDebug_ACU(`[V2 Persist] introduction_history_may_exist: sheetKey=${sheetKey}, messageIndex=${note.messageIndex}, artifact=${note.artifactKind || 'unknown'}。`);
     return {
       status: 'may_exist',
@@ -2451,7 +2869,7 @@ function validateSheetCheckpointInput_ACU(
 
 async function persistTableMutationLogV2Core_ACU(
   options: PersistTableMutationV2Options_ACU,
-): Promise<{ saved: boolean; messageIndex?: number; entry?: TableMutationLogEntryV2_ACU; error?: string }> {
+): Promise<{ saved: boolean; messageIndex?: number; entry?: TableMutationLogEntryV2_ACU; error?: string; historyBlock?: V2HistoryBlockDetail_ACU }> {
   let materialCheckpointAnchor: number | null = null;
   const chat = options.chatView?.chat ?? getChatArray_ACU();
   if (!chat || chat.length === 0) {
@@ -2897,9 +3315,18 @@ async function persistTableMutationLogV2Core_ACU(
           }
           const historyEvidence = introductionHistoryEvidence_ACU(chat, isolationKey, target.index, sheetKey);
           if (historyEvidence.status === 'indeterminate') {
+            const historyBlock = buildV2HistoryBlockDetail_ACU(chat, {
+              code: 'history_indeterminate',
+              sheetKey,
+              sheetName: resolveSheetDisplayNameForError_ACU(sheetKey, anchorSheet),
+              messageIndex: historyEvidence.messageIndex,
+              artifactKind: historyEvidence.artifactKind,
+              reason: historyEvidence.reason || '历史记录无法验证',
+            });
             return {
               saved: false,
-              error: `V2 sheet introduction history is indeterminate: sheetKey=${sheetKey}, messageIndex=${historyEvidence.messageIndex ?? 'unknown'}, reason=${historyEvidence.reason || 'unknown'}.`,
+              error: formatV2HistoryBlockErrorMessage_ACU(historyBlock, 'V2 sheet introduction history is indeterminate'),
+              historyBlock,
             };
           }
           // 本路径两条分支写的是同一个 header-only 锚点，replay 对
@@ -3190,7 +3617,7 @@ async function persistTableMutationLogV2Core_ACU(
 
 export async function persistTableMutationLogV2_ACU(
   options: PersistTableMutationV2Options_ACU,
-): Promise<{ saved: boolean; messageIndex?: number; entry?: TableMutationLogEntryV2_ACU; error?: string }> {
+): Promise<{ saved: boolean; messageIndex?: number; entry?: TableMutationLogEntryV2_ACU; error?: string; historyBlock?: V2HistoryBlockDetail_ACU }> {
   const performanceSpan = startRuntimePerformanceSpan_ACU('v2-persist-mutation-log', {
     runId: options.performanceRunId,
     parentSpanId: options.performanceParentSpanId,
@@ -4552,6 +4979,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     // reveal 目标集合：包括显式 reveal change，以及"introduction 但历史存在(active 无)"自动转 reveal 的 sheetKey。
     const revealDataBySheet = new Map<string, Sheet_ACU>();
     const revealKeyBySheet = new Map<string, string>();
+    const revealFallbackScheduleBySheet = new Map<string, Record<string, any>>();
     for (const change of requestedChanges.filter(item => item.kind === 'introduction')) {
       // 是否“仍活跃”只由 replay 后的 active state 判定。
       //
@@ -4560,10 +4988,12 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // 把这种痕迹当作“仍活跃”，会让重新切回带该表的模板时走不到下面的唤醒分支，
       // 被误判成“重复引入”直接拒绝。历史里存在过的表由 history evidence 分支负责唤醒。
       const activeHas = Object.prototype.hasOwnProperty.call(activeReplayState, change.sheetKey);
+      const relatedKeys = relatedKeysBySheet.get(change.sheetKey) ?? new Set([change.sheetKey]);
+      const sheetName = resolveSheetDisplayNameForError_ACU(change.sheetKey, change.sheetData, options.guideData);
       const historyEvidence = introductionHistoryEvidence_ACU(
-        chat, isolationKey, target.index, change.sheetKey, relatedKeysBySheet.get(change.sheetKey),
+        chat, isolationKey, target.index, change.sheetKey, relatedKeys,
       );
-      logDebug_ACU(`[V2 Persist] introduction_lifecycle_decision: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, activeHas=${activeHas}, history=${historyEvidence.status}, historyMessageIndex=${historyEvidence.messageIndex ?? 'none'}, historyArtifact=${historyEvidence.artifactKind || 'none'}。`);
+      logDebug_ACU(`[V2 Persist] introduction_lifecycle_decision: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, activeHas=${activeHas}, history=${historyEvidence.status}, indeterminateScope=${historyEvidence.indeterminateScope || 'none'}, historyMessageIndex=${historyEvidence.messageIndex ?? 'none'}, historyArtifact=${historyEvidence.artifactKind || 'none'}。`);
       if (activeHas) {
         // 仍活跃：既非全新，也非可恢复的隐藏表。绝不能让模板 introduction 覆盖活数据。
         // 正常的 stale plan 应先被 baseRevision 拦截；保留这里作为跨入口/异常状态的最终保险。
@@ -4572,21 +5002,28 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           `V2 active_introduction_conflict: 当前模板计划尝试将仍在使用的表作为新表引入，已拒绝覆盖已有数据：sheetKey=${change.sheetKey}，requestId=${options.requestId || 'unknown'}。请重新读取当前表格后重试。`,
         );
       }
-      if (historyEvidence.status === 'indeterminate') {
-        logDebug_ACU(`[V2 Persist] history_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, messageIndex=${historyEvidence.messageIndex ?? 'unknown'}, artifact=${historyEvidence.artifactKind || 'unknown'}, reason=${historyEvidence.reason || 'unknown'}。`);
-        throw new Error(
-          `V2 history_indeterminate: sheetKey=${change.sheetKey}, messageIndex=${historyEvidence.messageIndex ?? 'unknown'}, `
-          + `artifact=${historyEvidence.artifactKind || 'unknown'}, reason=${historyEvidence.reason || 'unknown'}.`,
-        );
+      // ROOT 节点：当前回放起点及之后的结构损坏必须立即停止且零写入。
+      if (historyEvidence.status === 'indeterminate' && historyEvidence.indeterminateScope !== 'before_root_target_corrupt') {
+        const detail = buildV2HistoryBlockDetail_ACU(chat, {
+          code: 'history_indeterminate',
+          sheetKey: change.sheetKey,
+          sheetName,
+          messageIndex: historyEvidence.messageIndex,
+          artifactKind: historyEvidence.artifactKind,
+          reason: historyEvidence.reason || '当前回放起点及之后存在损坏的历史记录',
+        });
+        logDebug_ACU(`[V2 Persist] history_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${detail.sheetKey}, sheetName=${detail.sheetName || ''}, messageIndex=${detail.messageIndex ?? 'unknown'}, artifact=${detail.artifactKind || 'unknown'}, reason=${detail.reason}。`);
+        throw new V2HistoryBlockError_ACU(formatV2HistoryBlockErrorMessage_ACU(detail), detail);
       }
-      if (historyEvidence.status === 'present' || historyEvidence.status === 'may_exist') {
+      const isPreRootTargetCorrupt = historyEvidence.status === 'indeterminate'
+        && historyEvidence.indeterminateScope === 'before_root_target_corrupt';
+      if (historyEvidence.status === 'present' || historyEvidence.status === 'may_exist' || isPreRootTargetCorrupt) {
         // present：历史确实曾有该表（可恢复的隐藏表）。
+        // before_root_target_corrupt：回放起点之前存在明确指向目标表的坏记录，先检查是否已有
+        //   其他可信恢复来源（如隐藏快照）；找不到可信恢复来源时必须拦截，不得当作新空表。
         // may_exist：只有归属未知的全局 artifact（sql_batch / table_edit_dsl），
-        //   无法证明也无法证伪。此时不能直接当作全新表引入（可能覆盖真实历史数据），
-        //   必须先尝试定位可信恢复来源；只有 bounded replay 在全部历史边界都找不到
-        //   该表可见数据时，才可安全回落 introduction。
-        // 优先使用生命周期派生的最后 hide checkpoint（含完整退出数据），仅在缺少可信
-        // hide checkpoint 时才退回逐边界 bounded replay（兼容旧历史）。
+        //   无法证明也无法证伪。只有 bounded replay 在全部历史边界都找不到该表可见数据时，
+        //   才可安全回落 introduction。
         const preferredHideCheckpoint = getLatestFrameSheetCheckpoint_ACU(frame, change.sheetKey);
         const revealSource = await resolveRevealSource_ACU(
           chat,
@@ -4599,21 +5036,58 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         );
         assertTemplateCommitChatContext_ACU(chat, options);
         if (revealSource.status === 'resolved') {
-          // 能定位到可信历史可见数据 → 曾被隐藏的表，reveal 恢复"离开时最新状态"（语义1）。
+          // 能定位到可信历史可见数据 → 恢复旧表及其进度。
           logDebug_ACU(`[V2 Persist] reveal_source_resolved: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, sourceKind=${revealSource.sourceKind}, sourceMessageIndex=${revealSource.messageIndex}。`);
           revealDataBySheet.set(change.sheetKey, revealSource.sheetData);
-          revealKeyBySheet.set(change.sheetKey, revealSource.sheetKey ?? change.sheetKey);
+          const resolvedSheetKey = revealSource.sheetKey ?? change.sheetKey;
+          revealKeyBySheet.set(change.sheetKey, resolvedSheetKey);
+          const fallbackSchedule = findFallbackScheduleSummaryForReveal_ACU(
+            chat,
+            isolationKey,
+            target.index,
+            new Set([...relatedKeys, resolvedSheetKey]),
+            preferredHideCheckpoint,
+            revealCheckpointSources.get(change.sheetKey),
+          );
+          if (fallbackSchedule) revealFallbackScheduleBySheet.set(resolvedSheetKey, fallbackSchedule);
           continue;
         }
+        if (isPreRootTargetCorrupt) {
+          const detail = buildV2HistoryBlockDetail_ACU(chat, {
+            code: 'history_indeterminate',
+            sheetKey: change.sheetKey,
+            sheetName,
+            messageIndex: historyEvidence.messageIndex,
+            artifactKind: historyEvidence.artifactKind,
+            reason: historyEvidence.reason || '回放起点之前存在指向目标表的损坏记录且无可信恢复来源',
+          });
+          logDebug_ACU(`[V2 Persist] history_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${detail.sheetKey}, sheetName=${detail.sheetName || ''}, messageIndex=${detail.messageIndex ?? 'unknown'}, artifact=${detail.artifactKind || 'unknown'}, reason=${detail.reason}。`);
+          throw new V2HistoryBlockError_ACU(formatV2HistoryBlockErrorMessage_ACU(detail), detail);
+        }
         if (revealSource.status === 'indeterminate') {
-          logDebug_ACU(`[V2 Persist] reveal_source_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, historyMessageIndex=${historyEvidence.messageIndex ?? 'unknown'}, reason=${revealSource.reason}。`);
-          throw new Error(`V2 reveal_source_indeterminate: sheetKey=${change.sheetKey}, reason=${revealSource.reason}。`);
+          const detail = buildV2HistoryBlockDetail_ACU(chat, {
+            code: 'reveal_source_indeterminate',
+            sheetKey: change.sheetKey,
+            sheetName,
+            messageIndex: historyEvidence.messageIndex,
+            reason: revealSource.reason,
+          });
+          logDebug_ACU(`[V2 Persist] reveal_source_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${detail.sheetKey}, historyMessageIndex=${detail.messageIndex ?? 'unknown'}, reason=${detail.reason}。`);
+          throw new V2HistoryBlockError_ACU(formatV2HistoryBlockErrorMessage_ACU(detail), detail);
         }
         // revealSource.status === 'not_found'
         if (historyEvidence.status === 'present') {
-          // 有确定的历史存在证据却找不到恢复来源：状态不一致，保持 fail-closed。
-          logDebug_ACU(`[V2 Persist] reveal_source_missing: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, historyMessageIndex=${historyEvidence.messageIndex ?? 'unknown'}。`);
-          throw new Error(`V2 reveal_source_missing: sheetKey=${change.sheetKey} 有历史存在证据但无法定位可信恢复来源，已拒绝写入。`);
+          // 完好记录证明目标表曾存在，但找不到可信数据：必须拦截，不得当成新空表。
+          const detail = buildV2HistoryBlockDetail_ACU(chat, {
+            code: 'reveal_source_missing',
+            sheetKey: change.sheetKey,
+            sheetName,
+            messageIndex: historyEvidence.messageIndex,
+            artifactKind: historyEvidence.artifactKind,
+            reason: '历史记录表明该表曾存在，但无法定位可信恢复来源，已拒绝当作新空表写入',
+          });
+          logDebug_ACU(`[V2 Persist] reveal_source_missing: requestId=${options.requestId || 'unknown'}, sheetKey=${detail.sheetKey}, historyMessageIndex=${detail.messageIndex ?? 'unknown'}。`);
+          throw new V2HistoryBlockError_ACU(formatV2HistoryBlockErrorMessage_ACU(detail), detail);
         }
         // may_exist + not_found：bounded replay 已扫过全部历史边界且该表从未可见，
         // 说明那条全局 artifact 并未真的建立过该表。此时按全新表 introduction 处理
@@ -4625,7 +5099,10 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       if (existingCheckpoint && Number(existingCheckpoint.createdAt) > createdAt) {
         throw new Error(`V2 sheet checkpoint cannot replace a newer checkpoint: sheetKey=${change.sheetKey}, existingCreatedAt=${existingCheckpoint.createdAt}, requestedCreatedAt=${createdAt}.`);
       }
-      const scheduleSummary = scheduleSummaryBySheet[change.sheetKey];
+      const rawScheduleSummary = scheduleSummaryBySheet[change.sheetKey];
+      const scheduleSummary = rawScheduleSummary !== undefined && sheetScheduleSummaryIsValidForIntroductionHistory_ACU(rawScheduleSummary)
+        ? rawScheduleSummary
+        : undefined;
       checkpoints.push({
         kind: 'sheet_full',
         createdAt,
@@ -4649,6 +5126,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     // 缺失时退回逐边界 bounded replay（兼容旧历史）；两者都不可信才 fail-closed；
     // 仅当历史上完全不存在该表（not_found）时才回退 caller 的模板结构（语义同 introduction）。
     for (const change of requestedChanges.filter(item => item.kind === 'reveal')) {
+      const sheetName = resolveSheetDisplayNameForError_ACU(change.sheetKey, change.sheetData, options.guideData);
       const preferredHideCheckpoint = getLatestFrameSheetCheckpoint_ACU(frame, change.sheetKey);
       const revealSource = await resolveRevealSource_ACU(
         chat,
@@ -4663,12 +5141,29 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       if (revealSource.status === 'resolved') {
         logDebug_ACU(`[V2 Persist] reveal_source_resolved: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, sourceKind=${revealSource.sourceKind}, sourceMessageIndex=${revealSource.messageIndex}。`);
         revealDataBySheet.set(change.sheetKey, revealSource.sheetData);
-        revealKeyBySheet.set(change.sheetKey, revealSource.sheetKey ?? change.sheetKey);
+        const resolvedSheetKey = revealSource.sheetKey ?? change.sheetKey;
+        revealKeyBySheet.set(change.sheetKey, resolvedSheetKey);
+        const relatedKeys = relatedKeysBySheet.get(change.sheetKey) ?? new Set([change.sheetKey]);
+        const fallbackSchedule = findFallbackScheduleSummaryForReveal_ACU(
+          chat,
+          isolationKey,
+          target.index,
+          new Set([...relatedKeys, resolvedSheetKey]),
+          preferredHideCheckpoint,
+          revealCheckpointSources.get(change.sheetKey),
+        );
+        if (fallbackSchedule) revealFallbackScheduleBySheet.set(resolvedSheetKey, fallbackSchedule);
         continue;
       }
       if (revealSource.status === 'indeterminate') {
-        logDebug_ACU(`[V2 Persist] reveal_source_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, reason=${revealSource.reason}。`);
-        throw new Error(`V2 reveal_source_indeterminate: sheetKey=${change.sheetKey}, reason=${revealSource.reason}。`);
+        const detail = buildV2HistoryBlockDetail_ACU(chat, {
+          code: 'reveal_source_indeterminate',
+          sheetKey: change.sheetKey,
+          sheetName,
+          reason: revealSource.reason,
+        });
+        logDebug_ACU(`[V2 Persist] reveal_source_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${detail.sheetKey}, reason=${detail.reason}。`);
+        throw new V2HistoryBlockError_ACU(formatV2HistoryBlockErrorMessage_ACU(detail), detail);
       }
       // not_found：历史上从未见过该表。显式 reveal 通常由协调器在 hidden 生命周期下生成，
       // 理论上不应走到这里；但为兼容异常/旧历史，回退 caller 模板结构（等价 introduction）。
@@ -4704,7 +5199,10 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           tableAliases: [...new Set([...(effectiveRevealData.sourceData?.tableAliases || []), requestedKey])],
         };
       }
-      const scheduleSummary = scheduleSummaryBySheet[sheetKey];
+      const rawScheduleSummary = scheduleSummaryBySheet[sheetKey];
+      const scheduleSummary = (rawScheduleSummary !== undefined && sheetScheduleSummaryIsValidForIntroductionHistory_ACU(rawScheduleSummary))
+        ? rawScheduleSummary
+        : revealFallbackScheduleBySheet.get(sheetKey);
       checkpoints.push({
         kind: 'sheet_full',
         createdAt,
@@ -4970,6 +5468,9 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     }
   }, writeSet));
   } catch (error: any) {
+    if (error instanceof V2HistoryBlockError_ACU) {
+      return { saved: false, error: error.message, historyBlock: error.historyBlock };
+    }
     const message = error?.message || String(error);
     if (/runtime revision conflict/i.test(message)) {
       logDebug_ACU(`[V2 Persist] stale_revision_conflict: requestId=${options.requestId || 'unknown'}, baseRevision=${options.baseRevision ?? 'unknown'}。`);
