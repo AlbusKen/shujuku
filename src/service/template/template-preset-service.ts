@@ -590,6 +590,36 @@ async function flipCurrentChatScopeToInheritGlobal_ACU(reason: string): Promise<
     }
 }
 
+/**
+ * 判断全局模板切换是否会影响当前聊天生效模板：
+ * 仅当当前聊天非空且不存在聊天级模板状态（chat_override / preset_link）时受影响。
+ */
+export function doesGlobalTemplateSwitchAffectCurrentChat_ACU(
+    chat: any[] | null | undefined = getChatArray_ACU(),
+): boolean {
+    return Array.isArray(chat)
+        && chat.length > 0
+        && !getCurrentChatTemplateScopeState_ACU();
+}
+
+/**
+ * 写前门禁：检查当前配置档的全局模板是否可写入。
+ * 供 service 与 UI 在触发恢复守卫或修改当前聊天前先做只读拦截。
+ */
+export function canWriteCurrentProfileTemplate_ACU(
+    isolationKey: string = settings_ACU?.dataIsolationCode || '',
+): { writable: true } | { writable: false; error: string } {
+    try {
+        assertProfileTemplateWritable_ACU(isolationKey);
+        return { writable: true };
+    } catch (error) {
+        return {
+            writable: false,
+            error: error instanceof Error ? error.message : '全局模板当前不可写入。',
+        };
+    }
+}
+
 export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { scope = 'global', source = 'ui', presetName = '', save = true, persistChatScope = null as boolean | null, registerChatPresetEntry = null as boolean | null, destructiveChangeConfirmed = false, signal = undefined as AbortSignal | undefined } = {}) {
     const normalizedScope = normalizeTemplateOperationScope_ACU(scope);
     const snapshot = sanitizeTemplateSnapshotForChat_ACU(templateSource);
@@ -617,22 +647,16 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
     // 空聊天或存在 chat_override/preset_link 的聊天不受全局切换影响，走轻路径。
     // 写前门禁：若全局模板当前不可写入，必须在协调修改当前聊天与改写 TABLE_TEMPLATE 前立即阻止。
     if (updateGlobal) {
-        try {
-            assertProfileTemplateWritable_ACU(settings_ACU?.dataIsolationCode || '');
-        } catch (error) {
-            const errMsg = error instanceof Error ? error.message : '全局模板当前不可写入。';
-            logError_ACU(`[TemplateScope] 全局模板写入被阻止（未修改当前聊天）：${errMsg}`);
-            return { saved: false as const, error: errMsg };
+        const writeCheck = canWriteCurrentProfileTemplate_ACU(settings_ACU?.dataIsolationCode || '');
+        if (!writeCheck.writable) {
+            logError_ACU(`[TemplateScope] 全局模板写入被阻止（未修改当前聊天）：${writeCheck.error}`);
+            return { saved: false as const, error: writeCheck.error };
         }
     }
 
     let reconciledForGlobalSwitch: any = null;
     if (updateGlobal) {
-        const chatForGlobalSwitch = getChatArray_ACU();
-        const globalAffectsCurrentChat = Array.isArray(chatForGlobalSwitch)
-            && chatForGlobalSwitch.length > 0
-            && !getCurrentChatTemplateScopeState_ACU();
-        if (globalAffectsCurrentChat) {
+        if (doesGlobalTemplateSwitchAffectCurrentChat_ACU()) {
             reconciledForGlobalSwitch = await applyChatTemplateSnapshotWithReconciliation_ACU(snapshot.templateObj, {
                 source,
                 presetName: normalizedPresetName,

@@ -14,6 +14,8 @@ async function importManagement() {
   const openVisualizerSurface = vi.fn(async () => true);
   const ensureTemplateRecoveryOrDeleteCurrentIsolationData = vi.fn(async () => ({ success: true, dataWasReset: false }));
   let activeTemplateMode = 'inherit_global';
+  let chatHasMessages = true;
+  let globalTemplateWritable = true;
   const promptFollowGlobalAfterSetDefault = vi.fn(async () => true);
   const runFollowGlobalTemplateFlow = vi.fn(async () => true);
   let runtimeSnapshot: any = { templateStr: '{"sheet_a":{"name":"运行时"}}', templateObj: { sheet_a: { name: '运行时' } } };
@@ -24,7 +26,13 @@ async function importManagement() {
 
   vi.doMock('../../../src/service/template/template-preset-service', () => ({
     applyTemplatePresetToCurrent_ACU: applyTemplatePresetToCurrent,
+    canWriteCurrentProfileTemplate_ACU: () => (
+      globalTemplateWritable
+        ? { writable: true as const }
+        : { writable: false as const, error: '全局模板当前只读（配置读取未就绪）。' }
+    ),
     deleteTemplatePreset_ACU: deleteTemplatePreset,
+    doesGlobalTemplateSwitchAffectCurrentChat_ACU: () => chatHasMessages && activeTemplateMode === 'inherit_global',
     ensureUniqueTemplatePresetName_ACU: (name: string) => name,
     getActiveTemplatePresetMeta_ACU: () => ({ presetName: 'global-A', scope: activeTemplateMode === 'chat_override' ? 'chat' : 'global', mode: activeTemplateMode }),
     getDefaultTemplateSnapshot_ACU: () => ({ templateStr: '{"mate":{"type":"chatSheets"},"sheet_a":{"name":"A","content":[],"sourceData":{}}}' }),
@@ -81,6 +89,8 @@ async function importManagement() {
     runFollowGlobalTemplateFlow,
     setRuntimeSnapshot: (value: any) => { runtimeSnapshot = value; },
     setActiveTemplateMode: (mode: string) => { activeTemplateMode = mode; },
+    setChatHasMessages: (value: boolean) => { chatHasMessages = value; },
+    setGlobalTemplateWritable: (value: boolean) => { globalTemplateWritable = value; },
     setCurrentChatKey: (value: string) => { currentChatKey = value; },
     setCurrentIsolationKey: (value: string) => { currentIsolationKey = value; },
   };
@@ -338,5 +348,58 @@ describe('useTablePresetManagement', () => {
 
     expect(applyTemplatePresetToCurrent).toHaveBeenCalledTimes(1);
     expect(openVisualizerSurface).not.toHaveBeenCalled();
+  });
+
+  it('复核项 4：setAsDefault 按共用条件仅在非空且跟随全局时触发守卫（preset_link / chat_override / 空聊天不触发）', async () => {
+    const {
+      management,
+      ensureTemplateRecoveryOrDeleteCurrentIsolationData,
+      applyTemplatePresetToCurrent,
+      setActiveTemplateMode,
+      setChatHasMessages,
+    } = await importManagement();
+
+    // 1. preset_link -> 不触发守卫
+    setActiveTemplateMode('preset_link');
+    setChatHasMessages(true);
+    await management.setAsDefault('global-B');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).not.toHaveBeenCalled();
+    expect(applyTemplatePresetToCurrent).toHaveBeenCalledTimes(1);
+
+    // 2. chat_override -> 不触发守卫
+    setActiveTemplateMode('chat_override');
+    await management.setAsDefault('global-B');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).not.toHaveBeenCalled();
+
+    // 3. 空聊天 + 跟随全局 -> 不触发守卫
+    setActiveTemplateMode('inherit_global');
+    setChatHasMessages(false);
+    await management.setAsDefault('global-B');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).not.toHaveBeenCalled();
+
+    // 4. 非空聊天 + 跟随全局 -> 触发守卫
+    setChatHasMessages(true);
+    await management.setAsDefault('global-B');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).toHaveBeenCalledTimes(1);
+  });
+
+  it('复核项 4：全局模板不可写时 setAsDefault 先拦截，不调用恢复守卫也不改写当前聊天', async () => {
+    const {
+      management,
+      ensureTemplateRecoveryOrDeleteCurrentIsolationData,
+      applyTemplatePresetToCurrent,
+      setGlobalTemplateWritable,
+    } = await importManagement();
+    setGlobalTemplateWritable(false);
+
+    await management.setAsDefault('global-B');
+
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).not.toHaveBeenCalled();
+    expect(applyTemplatePresetToCurrent).not.toHaveBeenCalled();
+    const { useToastStore } = await import('../../../src/presentation-v2/stores/toast-store');
+    expect(useToastStore().items.at(-1)).toMatchObject({
+      kind: 'error',
+      text: '全局模板当前只读（配置读取未就绪）。',
+    });
   });
 });

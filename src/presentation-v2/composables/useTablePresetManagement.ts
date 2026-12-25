@@ -12,7 +12,9 @@
 import { computed, getCurrentScope, onScopeDispose, ref } from 'vue';
 import {
   applyTemplatePresetToCurrent_ACU,
+  canWriteCurrentProfileTemplate_ACU,
   deleteTemplatePreset_ACU,
+  doesGlobalTemplateSwitchAffectCurrentChat_ACU,
   ensureUniqueTemplatePresetName_ACU,
   getActiveTemplatePresetMeta_ACU,
   getDefaultTemplateSnapshot_ACU,
@@ -267,7 +269,11 @@ export function useTablePresetManagement() {
     const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
     await run(async () => {
       const scopeBefore = captureCurrentRecoveryScope_ACU();
-      if (getActiveTemplatePresetMeta_ACU().mode !== 'chat_override') {
+      const globalWriteCheck = canWriteCurrentProfileTemplate_ACU();
+      if (!globalWriteCheck.writable) {
+        throw new Error(globalWriteCheck.error);
+      }
+      if (doesGlobalTemplateSwitchAffectCurrentChat_ACU()) {
         const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
         if (!guard.success) return;
         if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {

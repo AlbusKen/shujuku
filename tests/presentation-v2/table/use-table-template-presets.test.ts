@@ -13,6 +13,8 @@ async function importComposable() {
   let selectedChat = 'global-A';
   let activeScope: 'global' | 'chat' = 'global';
   let activeMode = 'inherit_global';
+  let chatHasMessages = true;
+  let globalTemplateWritable = true;
   let archiveEntries: any[] = [];
   let runtimeSnapshot: any = { templateStr: '{"sheet_1":{"name":"运行时"}}', templateObj: { sheet_1: { name: '运行时' } } };
   // S3-8：聊天快照串与库预设串默认一致（无偏离标记），各用例可通过 setter 制造偏离。
@@ -74,7 +76,13 @@ async function importComposable() {
   vi.doMock('../../../src/service/template/template-preset-service', () => ({
     applyTemplateSnapshotToScope_ACU,
     applyTemplatePresetToCurrent_ACU,
+    canWriteCurrentProfileTemplate_ACU: () => (
+      globalTemplateWritable
+        ? { writable: true as const }
+        : { writable: false as const, error: '全局模板当前只读（配置读取未就绪）。' }
+    ),
     deleteTemplatePreset_ACU: vi.fn(() => true),
+    doesGlobalTemplateSwitchAffectCurrentChat_ACU: () => chatHasMessages && activeMode === 'inherit_global',
     getActiveTemplatePresetMeta_ACU: () => ({ presetName: selectedChat, scope: activeScope, mode: activeMode }),
     ensureUniqueTemplatePresetName_ACU: (name: string) => name,
     getDefaultTemplateSnapshot_ACU: () => ({ templateObj: { sheet_1: {} }, templateStr: '{"sheet_1":{}}' }),
@@ -109,6 +117,8 @@ async function importComposable() {
     setSelectedChat: (value: string) => { selectedChat = value; },
     setActiveScope: (value: 'global' | 'chat') => { activeScope = value; activeMode = value === 'chat' ? 'chat_override' : 'inherit_global'; },
     setActiveMode: (value: string) => { activeMode = value; activeScope = value === 'inherit_global' ? 'global' : 'chat'; },
+    setChatHasMessages: (value: boolean) => { chatHasMessages = value; },
+    setGlobalTemplateWritable: (value: boolean) => { globalTemplateWritable = value; },
     setChatEntries: (value: any[]) => { archiveEntries = value; },
     setRuntimeSnapshot: (value: any) => { runtimeSnapshot = value; },
     setRuntimeAvailable: (available: boolean) => { runtimeSnapshot = available ? { templateStr: '{"sheet_1":{"name":"运行时"}}', templateObj: { sheet_1: { name: '运行时' } } } : null; },
@@ -714,5 +724,60 @@ describe('useTableTemplatePresets · runtime 视图', () => {
 
     expect(applyTemplatePresetToCurrent_ACU).toHaveBeenCalledTimes(1);
     expect(presets.message.value?.text).toContain('切换聊天');
+  });
+
+  it('复核项 4：selectGlobalPreset 覆盖 preset_link / chat_override / 空聊天 / 跟随全局四种情形', async () => {
+    const {
+      useTableTemplatePresets,
+      ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+      applyTemplatePresetToCurrent_ACU,
+      setActiveMode,
+      setChatHasMessages,
+    } = await importComposable();
+    const presets = useTableTemplatePresets();
+
+    // 1. preset_link -> 不触发恢复守卫
+    setActiveMode('preset_link');
+    setChatHasMessages(true);
+    await presets.selectGlobalPreset('global:global-A');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU).not.toHaveBeenCalled();
+
+    // 2. chat_override -> 不触发恢复守卫
+    setActiveMode('chat_override');
+    await presets.selectGlobalPreset('global:global-A');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU).not.toHaveBeenCalled();
+
+    // 3. 空聊天 + 跟随全局 -> 不触发恢复守卫
+    setActiveMode('inherit_global');
+    setChatHasMessages(false);
+    await presets.selectGlobalPreset('global:global-A');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU).not.toHaveBeenCalled();
+
+    // 4. 非空聊天 + 跟随全局 -> 触发恢复守卫
+    setChatHasMessages(true);
+    await presets.selectGlobalPreset('global:global-A');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU).toHaveBeenCalledTimes(1);
+    expect(applyTemplatePresetToCurrent_ACU).toHaveBeenCalledTimes(4);
+  });
+
+  it('复核项 4：全局模板不可写时 selectGlobalPreset 先拦截，不调用恢复守卫也不改写当前聊天', async () => {
+    const {
+      useTableTemplatePresets,
+      toast,
+      ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+      applyTemplatePresetToCurrent_ACU,
+      setGlobalTemplateWritable,
+    } = await importComposable();
+    setGlobalTemplateWritable(false);
+    const presets = useTableTemplatePresets();
+
+    await presets.selectGlobalPreset('global:global-A');
+
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU).not.toHaveBeenCalled();
+    expect(applyTemplatePresetToCurrent_ACU).not.toHaveBeenCalled();
+    expect(toast.items.at(-1)).toMatchObject({
+      kind: 'error',
+      text: '全局模板当前只读（配置读取未就绪）。',
+    });
   });
 });
