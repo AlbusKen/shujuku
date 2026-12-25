@@ -7,7 +7,7 @@ import {
   chatOperationScopeMatches_ACU,
   type ChatOperationScopeSnapshot_ACU,
 } from '../runtime/chat-operation-scope';
-import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { buildCanonicalFullCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { auditTableDataForUpgrade_ACU, getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { repairTableDataFromAudit_ACU, type UpgradeIdRemap_ACU } from './table-data-repair';
@@ -499,8 +499,8 @@ function findBlockingBackupRestoreArtifacts_ACU(
   }
 
   const isolationConfig = {
-    enabled: Boolean(settings_ACU?.dataIsolationEnabled),
-    code: String(settings_ACU?.dataIsolationCode || ''),
+    enabled: Boolean(isolationKey),
+    code: isolationKey,
   };
 
   for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {

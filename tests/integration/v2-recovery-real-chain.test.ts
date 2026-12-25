@@ -1289,6 +1289,89 @@ describe('复核项 1（真实链路）：从旧备份还原的筛选、冲突�
     ];
     expect(isDemotedTemplateOnlyEmptyShellChatV2_ACU(h.state.chat, '')).toBe(false);
   });
+
+  it('第四轮复核 2：旧版 V1 顶层检查按入参 isolationKey 匹配，不受全局 settings 隔离配置干扰', async () => {
+    const { prepareV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const dataBeta = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '冰剑']]) };
+    const dataDefault = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '木剑']]) };
+
+    // 全局隔离停留在 alpha
+    h.state.settings.dataIsolationEnabled = true;
+    h.state.settings.dataIsolationCode = 'alpha';
+    h.state.isolationKey = 'alpha';
+
+    // 1. 对 beta 诊断：alpha 的顶层 V1 数据不得误拦 beta 的唯一干净备份
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          beta: {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-beta', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(dataBeta, 'init', 1),
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_Identity: 'alpha',
+        TavernDB_ACU_IndependentData: { sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', 'alpha旧数据']]) },
+      },
+    ];
+    let summary = await prepareV2Recovery_ACU({ chat: h.state.chat, isolationKey: 'beta' });
+    expect(summary.status, 'alpha V1 不应误拦 beta 备份').toBe('recoverable_from_recovery_backup');
+    expect(summary.planId, 'alpha V1 不应误拦 beta 备份').toBeTruthy();
+
+    // 2. beta 自己的顶层 V1 数据必须拦住 beta 的还原
+    h.state.chat[1].TavernDB_ACU_Identity = 'beta';
+    summary = await prepareV2Recovery_ACU({ chat: h.state.chat, isolationKey: 'beta' });
+    expect(summary.status, 'beta 自身 V1 必须拦住 beta 备份').toBe('unrecoverable');
+    expect(summary.planId, 'beta 自身 V1 必须拦住 beta 备份').toBeUndefined();
+    expect(summary.message, 'beta 自身 V1 必须注明楼层').toContain('#1');
+
+    // 3. 空标识 '' 下（即使全局在 alpha），没有 Identity 的顶层 V1 数据必须拦住空标识的还原
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-default', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(dataDefault, 'init', 1),
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IndependentData: { sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '无标识旧数据']]) },
+      },
+    ];
+    summary = await prepareV2Recovery_ACU({ chat: h.state.chat, isolationKey: '' });
+    expect(summary.status, '空标识无 Identity V1 必须拦住').toBe('unrecoverable');
+    expect(summary.planId, '空标识无 Identity V1 必须拦住').toBeUndefined();
+    expect(summary.message, '空标识无 Identity V1 必须注明楼层').toContain('#1');
+
+    // 复位 settings
+    h.state.settings.dataIsolationEnabled = false;
+    h.state.settings.dataIsolationCode = '';
+    h.state.isolationKey = '';
+  });
 });
 
 describe('复核项 2（1.2s 窗口与存储标识）：storageIdentity 立即生效、克隆重载不误停、新聊天首获标识区分', () => {
