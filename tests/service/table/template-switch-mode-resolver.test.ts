@@ -191,4 +191,60 @@ describe('resolveTemplateSwitchMode_ACU', () => {
     expect(first.keys[1]).toMatch(/^sheet_ji_lu_biao_/);
     expect(new Set(first.keys).size).toBe(2);
   });
+
+  it('缺口 4：从当前回放根起扫描损坏——忽略根前旧坏帧，保留根后损坏拦截', () => {
+    const preRootCorrupt = {
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: 'not-array' } },
+      },
+    };
+    const healthyRoot = makeV2Message({
+      checkpoint: {
+        kind: 'full',
+        createdAt: 2,
+        reason: 'integrity_repair',
+        data: { mate: { type: 'acu' }, sheet_a: makeSheet('表A', [['row_id', 'value'], ['1', '数据']]) },
+      },
+    });
+    expect(resolveTemplateSwitchMode_ACU(chatOf(preRootCorrupt, healthyRoot), isolationKey)).toEqual({ mode: 'inherit' });
+
+    // 根及之后的坏帧仍然必须 blocked
+    const postRootCorrupt = {
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: null } },
+      },
+    };
+    expect(resolveTemplateSwitchMode_ACU(chatOf(healthyRoot, postRootCorrupt), isolationKey).mode).toBe('blocked');
+  });
+
+  it('缺口 4：过渡根截断楼层及之前的坏帧不阻断，且过渡根内含数据行判 inherit', () => {
+    const chat = chatOf(
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: 'bad-before' } },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: 'bad-at-cutoff' },
+            compatTransitionCheckpoint: {
+              version: 1,
+              kind: 'compat_replay_transition',
+              createdAt: 10,
+              data: { mate: { type: 'acu' }, sheet_a: makeSheet('表A', [['row_id', 'value'], ['1', '数据']]) },
+              cutoff: { messageIndex: 1, seq: 1, operationIndex: 0 },
+              tolerances: ['legacy_meta_update_ddl:1'],
+            },
+          },
+        },
+      },
+    );
+    expect(resolveTemplateSwitchMode_ACU(chat, isolationKey)).toEqual({ mode: 'inherit' });
+  });
 });
