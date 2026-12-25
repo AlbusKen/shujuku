@@ -1673,6 +1673,9 @@ export class SqlTableService implements ITableStorageProvider {
     }
     const pending = this._getPendingWasmCrashInfo_ACU();
     if (!pending) return false;
+    // 在 _resetRuntimeForLoad_ACU 替换旧 SqliteEngine 之前先持久化待恢复态，
+    // 防止本次恢复在数据载入阶段失败后丢失跨实例推导出的崩溃信息。
+    this.pendingWasmCrash_ACU = pending;
     this._initialized = false;
     this._existingTableSet = undefined;
     this._releaseNameMapperIfShared_ACU();
@@ -2250,12 +2253,24 @@ export class SqlTableService implements ITableStorageProvider {
 
     this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'recoverFromWasmCrash:start', cause);
 
+    // 统一在开始恢复前持久化待恢复态：即便随后 _resetRuntimeForLoad_ACU 替换了旧 engine
+    // 且本次数据载入失败，下一次操作仍能识别待恢复态，直到恢复成功才清空。
+    if (!this.pendingWasmCrash_ACU) {
+      this.pendingWasmCrash_ACU = {
+        cause,
+        generation: failedGeneration,
+        scope: expectedScope,
+        lifecycleEpoch: expectedLifecycleEpoch,
+      };
+    }
+
     // 若并发操作已完成同代重建且聊天未切换，直接复用结果，不再二次重建。
     if (
       this.isReady()
       && failedGeneration > 0
       && this.engine.getRuntimeGeneration_ACU() > failedGeneration
     ) {
+      this.pendingWasmCrash_ACU = null;
       return;
     }
 
@@ -2405,7 +2420,9 @@ export class SqlTableService implements ITableStorageProvider {
       return await operation();
     } catch (firstError: any) {
       if (firstError instanceof SqliteWasmRecoveryAbortedError_ACU) throw firstError;
-      const crash = this._extractWasmCrash_ACU(firstError, engineBefore);
+      const pendingCrash = !this.isReady() ? this._getPendingWasmCrashInfo_ACU() : null;
+      const crash = this._extractWasmCrash_ACU(firstError, engineBefore)
+        ?? (pendingCrash ? { cause: pendingCrash.cause, generation: pendingCrash.generation } : null);
       if (!crash) {
         throw firstError;
       }

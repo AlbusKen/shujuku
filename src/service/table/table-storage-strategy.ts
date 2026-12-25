@@ -244,6 +244,13 @@ export async function ensureStorageProviderReady_ACU(
           );
         }
       } catch (recoveryError) {
+        // 取消或等待超时必须原样抛出：既不得落入冷加载覆盖未落盘改动，也不得误报为重建失败。
+        if (
+          (recoveryError as any)?.name === 'AbortError'
+          || (recoveryError instanceof Error && recoveryError.message === 'Storage runtime readiness wait timed out.')
+        ) {
+          throw recoveryError;
+        }
         if (recoveryError instanceof SqliteWasmRecoveryBlockedError_ACU) {
           throw recoveryError;
         }

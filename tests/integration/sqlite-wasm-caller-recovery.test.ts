@@ -941,4 +941,172 @@ describe('2C 真实调用方 wasm 崩溃恢复', () => {
     );
     engine.dispose();
   });
+
+  it('第三轮必改 1：有 skipChatSave 改动且 staging 实例崩溃，共享实例首次恢复运行时重建成功但数据载入失败，第二次操作恢复成功并带回改动且全程无冷加载', async () => {
+    let crashStaging = false;
+    let failFirstSharedHydrate = false;
+    const rt1 = await createWrappedRealRuntime({
+      onRun: (sql) => {
+        if (crashStaging && sql.includes('跨实例触发崩')) {
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        }
+      },
+    });
+    const rt2 = await createWrappedRealRuntime({
+      onRun: (sql) => {
+        // 运行时 rt2 已成功重建，但共享实例首次用健康快照载入数据时触发一次短暂失败
+        if (failFirstSharedHydrate && sql.includes('二次恢复带回的物品')) {
+          failFirstSharedHydrate = false;
+          throw new Error('transient hydrate failure on first shared recovery');
+        }
+      },
+    });
+    h.initSqlJs.mockResolvedValueOnce(rt1).mockResolvedValueOnce(rt2);
+
+    await ensureStorageProviderReady_ACU();
+    expect(h.loadOrCreate).toHaveBeenCalledTimes(1);
+
+    // 1. 共享实例写入 skipChatSave 未落盘改动
+    const skipWrite = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'skip_save_before_retry_recovery',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: -1,
+      targetSheetKeys: ['sheet_items'],
+      skipChatSave: true,
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (2, '二次恢复带回的物品')",
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+    expect(skipWrite.success).toBe(true);
+    expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: 'chat-alpha', isolationKey: 'iso-alpha' })).toBe(true);
+
+    // 2. staging 隔离实例在同一共用运行时上崩溃，废弃所有旧 engine（含共享 provider 的 engine）
+    const historicalBase = createTableData([['1', '历史基底']]);
+    const run = createTableFillStagingRunContext_ACU({
+      runId: 'run-retry-recovery',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      storageMode: 'sqlite',
+      targetSheetKeys: ['sheet_items'],
+      originalFullIndex: 10,
+      templateFingerprint: 'tpl-retry',
+    });
+    const session = createTableFillStagingSession_ACU(run);
+    crashStaging = true;
+    const stagingRes = await session.applyBucket({
+      historicalBase,
+      saveTargetIndex: 1,
+      updateMode: 'standard',
+      sqlTexts: ["INSERT INTO wupinbiao (name) VALUES ('跨实例触发崩');"],
+    });
+    expect(stagingRes.ok).toBe(true);
+    await session.discard();
+    expect(h.initSqlJs).toHaveBeenCalledTimes(2);
+
+    // 3. 共享实例第一次恢复：运行时已重建，但数据载入失败 → 应返回 Blocked，不冷加载
+    failFirstSharedHydrate = true;
+    const firstAttempt = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'first_shared_recovery_hydrate_fail',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: -1,
+      targetSheetKeys: ['sheet_items'],
+      skipChatSave: true,
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (3, '第二次才成功的新物品')",
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+    expect(firstAttempt.success).toBe(false);
+    expect(firstAttempt.errorCategory).toBe('precondition');
+    expect(h.loadOrCreate).toHaveBeenCalledTimes(1);
+    expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: 'chat-alpha', isolationKey: 'iso-alpha' })).toBe(true);
+
+    // 4. 第二次操作：pendingWasmCrash_ACU 仍保留，再次恢复成功并带回 '二次恢复带回的物品'，全程无冷加载
+    const secondAttempt = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'second_shared_recovery_succeeds',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: -1,
+      targetSheetKeys: ['sheet_items'],
+      skipChatSave: true,
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (3, '第二次才成功的新物品')",
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+    expect(secondAttempt.success).toBe(true);
+    expect(h.loadOrCreate).toHaveBeenCalledTimes(1);
+    expect(secondAttempt.tableData!.sheet_items.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      '初始铁剑',
+      '二次恢复带回的物品',
+      '第二次才成功的新物品',
+    ]);
+    expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: 'chat-alpha', isolationKey: 'iso-alpha' })).toBe(true);
+  });
+
+  it('第三轮必改 2：有 skipChatSave 改动且等待恢复时取消，原样抛出 AbortError，无冷加载，登记仍在', async () => {
+    let crashSyncQuery = false;
+    const rt1 = await createWrappedRealRuntime({
+      onExec: (sql) => {
+        if (crashSyncQuery && sql.includes('CRASH_BEFORE_ABORT')) {
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        }
+      },
+    });
+    const rt2Deferred = createDeferred<any>();
+    const rt2 = await createWrappedRealRuntime();
+    h.initSqlJs.mockResolvedValueOnce(rt1).mockImplementationOnce(() => rt2Deferred.promise);
+
+    const provider1 = await ensureStorageProviderReady_ACU();
+    expect(h.loadOrCreate).toHaveBeenCalledTimes(1);
+
+    const skipWrite = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'skip_save_before_abort',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: -1,
+      targetSheetKeys: ['sheet_items'],
+      skipChatSave: true,
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (2, '取消时不可丢失的物品')",
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+    expect(skipWrite.success).toBe(true);
+
+    crashSyncQuery = true;
+    expect(() => provider1.executeQuery("SELECT * FROM wupinbiao WHERE name = 'CRASH_BEFORE_ABORT'")).toThrow(
+      'memory access out of bounds',
+    );
+    expect(provider1.isReady()).toBe(false);
+
+    const controller = new AbortController();
+    const waitPromise = ensureStorageProviderReady_ACU({ signal: controller.signal });
+
+    await new Promise(resolve => setTimeout(resolve, 10));
+    controller.abort();
+
+    let caught: any = null;
+    try {
+      await waitPromise;
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught.name).toBe('AbortError');
+    expect(h.loadOrCreate).toHaveBeenCalledTimes(1);
+    expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: 'chat-alpha', isolationKey: 'iso-alpha' })).toBe(true);
+    expect(h.currentJsonTableData.sheet_items.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      '初始铁剑',
+      '取消时不可丢失的物品',
+    ]);
+
+    // 释放挂起的 rt2，避免测试收尾残留未 settle promise
+    rt2Deferred.resolve(rt2);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  });
 });
