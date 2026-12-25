@@ -143,6 +143,15 @@ import {
   clearLiveReplayCache_ACU,
   loadTableStateFromFramesV2Detailed_ACU,
 } from '../../src/service/table/storage-frame-v2-replay';
+import {
+  consumeLastMergeQuarantinedSheetKeys_ACU,
+  consumeLastMergeWarnings_ACU,
+  mergeAllIndependentTablesDetailed_ACU,
+} from '../../src/service/runtime/helpers-data-merge';
+import {
+  getSortedSheetKeys_ACU,
+  setChatSheetGuideDataForIsolationKey_ACU,
+} from '../../src/service/template/chat-scope';
 import { assertSingleActiveFullCheckpointV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
 import { deleteTemplatePreset_ACU, getTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
 import { useVisualizerStore } from '../../src/presentation-v2/stores/visualizer-store';
@@ -655,5 +664,509 @@ describe('K2F3 可视化编辑器保存安全（集成）', () => {
     expect(warnToast?.text || '').toContain('草稿');
     expect(warnToast?.text || '').toContain('建立新存档并留有备份');
     expect(warnToast?.text || '').not.toContain('终止');
+  });
+});
+
+describe('独立复核阻断 2：经真实 mergeAllIndependentTablesDetailed_ACU + loadSnapshot 载入后的基线核对', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearLiveReplayCache_ACU();
+    __resetToastStoreForTests();
+    setActivePinia(createPinia());
+    h.state.chatKey = 'k2f3-chat-a';
+    h.state.hostChatId = 'k2f3-chat-a';
+    h.state.isolationKey = '';
+    h.state.storageMode = 'native';
+    h.state.chat = [];
+    h.state.currentJsonTableData = null;
+  });
+
+  async function loadVisualizerFromRealMerge() {
+    const merged = await mergeAllIndependentTablesDetailed_ACU();
+    expect(merged.scopeChanged).toBe(false);
+    expect(merged.data).toBeTruthy();
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(merged.data));
+    const orderedKeys = getSortedSheetKeys_ACU(merged.data!);
+    const store = useVisualizerStore();
+    store.loadSnapshot(JSON.parse(JSON.stringify(merged.data)), orderedKeys);
+    return { store, mergedData: merged.data! };
+  }
+
+  function buildLegacyChatWithGuideOverlay() {
+    // 旧存档：无 ddl、缺 updateConfig 数值项（留空对象）、旧 note、空 exportConfig、旧顺序 sheet_0=0, sheet_1=1
+    const oldSheet0: Record<string, any> = {
+      uid: 'sheet_0',
+      name: '背包',
+      content: [['row_id', '名称'], ['1', '铁剑']],
+      sourceData: { note: '旧背包说明' },
+      updateConfig: {},
+      exportConfig: {},
+      orderNo: 0,
+    };
+    const oldSheet1: Record<string, any> = {
+      uid: 'sheet_1',
+      name: '装备',
+      content: [['row_id', '名称'], ['1', '皮甲']],
+      sourceData: { note: '旧装备说明' },
+      updateConfig: {},
+      exportConfig: {},
+      orderNo: 1,
+    };
+    h.state.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: {
+            mate: { type: 'chatSheets', version: 1 },
+            sheet_0: oldSheet0,
+            sheet_1: oldSheet1,
+          },
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'legacy-singleton-guide-overlay',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '钢盾'] }],
+        },
+      }),
+    ];
+
+    // 聊天指导表：补齐 ddl、设置 updateConfig 数值项为 -1、更新 note 与 exportConfig、调换顺序（sheet_1 在前）
+    const guideData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_1: {
+        uid: 'sheet_1',
+        name: '装备',
+        content: [['row_id', '名称']],
+        sourceData: {
+          note: '指导表最新装备说明',
+          ddl: 'CREATE TABLE sheet_1 (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT\n);',
+        },
+        updateConfig: {
+          uiSentinel: -1,
+          contextDepth: -1,
+          updateFrequency: -1,
+          batchSize: -1,
+          skipFloors: -1,
+          sendLatestRows: -1,
+          groupId: -1,
+        },
+        exportConfig: { enabled: true, entryName: '装备-自定义世界书' },
+        orderNo: 0,
+      },
+      sheet_0: {
+        uid: 'sheet_0',
+        name: '背包',
+        content: [['row_id', '名称']],
+        sourceData: {
+          note: '指导表最新背包说明',
+          ddl: 'CREATE TABLE sheet_0 (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT\n);',
+        },
+        updateConfig: {
+          uiSentinel: -1,
+          contextDepth: -1,
+          updateFrequency: -1,
+          batchSize: -1,
+          skipFloors: -1,
+          sendLatestRows: -1,
+          groupId: -1,
+        },
+        exportConfig: { enabled: true, entryName: '背包-自定义世界书' },
+        orderNo: 1,
+      },
+    };
+    setChatSheetGuideDataForIsolationKey_ACU('', guideData, { reason: 'test_guide_overlay', syncTemplateScope: true });
+  }
+
+  it('原生模式：旧存档无 ddl / 缺 updateConfig，指导表有 ddl / -1 / 新 note / 新 exportConfig / 新顺序，建档后正常保存通过且不污染合并诊断状态', async () => {
+    h.state.storageMode = 'native';
+    buildLegacyChatWithGuideOverlay();
+
+    const { store } = await loadVisualizerFromRealMerge();
+    // 消费载入阶段产生的诊断，验证核对阶段不会改写 lastMergeQuarantinedSheetKeys / lastMergeWarnings
+    consumeLastMergeQuarantinedSheetKeys_ACU();
+    consumeLastMergeWarnings_ACU();
+
+    expect(store.templateBaseData?.sheet_0?.sourceData?.ddl).toContain('CREATE TABLE sheet_0');
+    expect(store.templateBaseData?.sheet_0?.sourceData?.note).toBe('指导表最新背包说明');
+    expect(store.sheetOrder).toEqual(['sheet_1', 'sheet_0']);
+
+    store.tempData!.sheet_quest = makeSheet('任务', [], { uid: 'sheet_quest', orderNo: 2 });
+    store.sheetOrder.push('sheet_quest');
+    store.setDirty(true);
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(true);
+    expect(consumeLastMergeQuarantinedSheetKeys_ACU()).toEqual([]);
+    expect(consumeLastMergeWarnings_ACU()).toEqual([]);
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data.sheet_quest?.name).toBe('任务');
+    expect(replayed?.data.sheet_0?.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '钢盾']]);
+  });
+
+  it('SQLite 模式：经真实 mergeAllIndependentTablesDetailed_ACU 载入叠加指导表后，建档并正常保存通过', async () => {
+    h.state.storageMode = 'sqlite';
+    buildLegacyChatWithGuideOverlay();
+
+    const { store } = await loadVisualizerFromRealMerge();
+    store.tempData!.sheet_quest = makeSheet('任务', [], { uid: 'sheet_quest', orderNo: 2 });
+    store.sheetOrder.push('sheet_quest');
+    store.setDirty(true);
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(true);
+    expect(h.reloadStorageProvider).toHaveBeenCalled();
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data.sheet_quest?.name).toBe('任务');
+  });
+
+  it('只存在于指导表的表：路径 A（走建档评估）在 missing_in_replay 阶段即零写入拦截；路径 B（走冗余完整存档点恢复计划）进入基线核对时经同一投影口径放行不误拦', async () => {
+    // ── 路径 A：无旧恢复计划 -> 走建档评估（prepareCurrentTableArchive_ACU）──
+    {
+      h.state.storageMode = 'native';
+      h.state.chat = buildLegacySingletonLogChat(false);
+      setChatSheetGuideDataForIsolationKey_ACU('', {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '背包',
+          content: [['row_id', '名称']],
+          sourceData: { note: '指导表背包', ddl: 'CREATE TABLE sheet_0 (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT\n);' },
+          updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
+          exportConfig: {},
+          orderNo: 0,
+        },
+        sheet_guide_only: {
+          uid: 'sheet_guide_only',
+          name: '仅指导表新表',
+          content: [['row_id', '标题']],
+          sourceData: { note: '只在指导表里', ddl: 'CREATE TABLE sheet_guide_only (\n  row_id INTEGER PRIMARY KEY,\n  title TEXT\n);' },
+          updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
+          exportConfig: {},
+          orderNo: 1,
+        },
+      }, { reason: 'test_guide_only_path_a', syncTemplateScope: true });
+
+      const { store } = await loadVisualizerFromRealMerge();
+      expect(store.templateBaseData?.sheet_guide_only?.name).toBe('仅指导表新表');
+
+      store.tempData!.sheet_draft = makeSheet('待保存新表', [], { uid: 'sheet_draft', orderNo: 2 });
+      store.sheetOrder.push('sheet_draft');
+      store.setDirty(true);
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(false);
+      // 建档评估已在 missing_in_replay 拦截，未写入新存档
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(store.tempData?.sheet_draft?.name).toBe('待保存新表');
+    }
+
+    // ── 路径 B：既有免确认 V2 恢复计划（recoverable_compat_tolerant_replay）-> 提交恢复后直接进入基线核对 ──
+    vi.clearAllMocks();
+    clearLiveReplayCache_ACU();
+    __resetToastStoreForTests();
+    setActivePinia(createPinia());
+    {
+      h.state.storageMode = 'native';
+      const baseData = makeTableData([['1', '铁剑']]);
+      h.state.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: baseData },
+          logEntries: [{
+            seq: 1,
+            entryId: 'dup-rowid-compat-fixation',
+            createdAt: 2,
+            source: 'manual_fill',
+            targetMessageIndex: 0,
+            aiFloor: 1,
+            filledSheetKeys: ['sheet_0'],
+            changedSheetKeys: ['sheet_0'],
+            groupKeys: [],
+            operations: [{
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_0',
+              sheet: {
+                ...makeSheet('背包', [['1', '铁剑'], ['1', '钢盾']]),
+              },
+            }],
+          }],
+        }),
+        { is_user: false, mes: 'AI reply 2' },
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '背包',
+          content: [['row_id', '名称']],
+          sourceData: { note: '指导表背包', ddl: 'CREATE TABLE sheet_0 (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT\n);' },
+          updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
+          exportConfig: {},
+          orderNo: 0,
+        },
+        sheet_guide_only: {
+          uid: 'sheet_guide_only',
+          name: '仅指导表新表',
+          content: [['row_id', '标题']],
+          sourceData: { note: '只在指导表里', ddl: 'CREATE TABLE sheet_guide_only (\n  row_id INTEGER PRIMARY KEY,\n  title TEXT\n);' },
+          updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
+          exportConfig: {},
+          orderNo: 1,
+        },
+      }, { reason: 'test_guide_only_path_b', syncTemplateScope: true });
+
+      const { store } = await loadVisualizerFromRealMerge();
+      expect(store.templateBaseData?.sheet_guide_only?.name).toBe('仅指导表新表');
+
+      store.tempData!.sheet_quest = makeSheet('任务', [], { uid: 'sheet_quest', orderNo: 2 });
+      store.sheetOrder.push('sheet_quest');
+      store.setDirty(true);
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(true);
+      // 确认确实经历了免确认恢复写入（过渡根）并继续完成了模板提交
+      expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].compatTransitionCheckpoint).toBeTruthy();
+      const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(replayed?.data.sheet_quest?.name).toBe('任务');
+    }
+  });
+
+  it('旧数据修复（auto_merged 越界尾列 + null row_id）与按表名映射历史键到指导表键：经恢复后进入基线核对不误拦', async () => {
+    h.state.storageMode = 'native';
+    // 1) 纯投影函数直测：auto_merged 越界尾列 + null row_id + 按表名映射 + 叠加指导表元数据，且零副作用
+    {
+      const { projectV2ReplayDataForDisplay_ACU } = await import('../../src/service/runtime/v2-display-projection');
+      const { materializeDataFromSheetGuide_ACU } = await import('../../src/service/template/chat-scope');
+      const rawReplay = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_hist_bag: {
+          uid: 'sheet_hist_bag',
+          name: '背包',
+          content: [['row_id', '名称'], [null, '铁剑', 'auto_merged']],
+          sourceData: { note: '历史旧表' },
+          updateConfig: {},
+          exportConfig: {},
+          orderNo: 0,
+        },
+      };
+      const guide = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_guide_bag: {
+          uid: 'sheet_guide_bag',
+          name: '背包',
+          content: [['row_id', '名称']],
+          sourceData: { note: '指导表背包', ddl: 'CREATE TABLE sheet_guide_bag (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT\n);' },
+          updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
+          exportConfig: {},
+          orderNo: 0,
+        },
+      };
+      const projected = projectV2ReplayDataForDisplay_ACU(rawReplay, {
+        sheetGuideData: guide,
+        materializeGuide: materializeDataFromSheetGuide_ACU,
+        getSortedKeys: getSortedSheetKeys_ACU,
+        logWarnings: false,
+      });
+      // 入参未被原地篡改
+      expect(rawReplay.sheet_hist_bag.content[1]).toEqual([null, '铁剑', 'auto_merged']);
+      // 投影结果已完成尾列修复、row_id 恢复、表名键映射与 ddl 继承
+      expect(projected.data?.sheet_guide_bag?.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
+      expect(projected.data?.sheet_guide_bag?.sourceData?.ddl).toContain('CREATE TABLE sheet_guide_bag');
+    }
+
+    // 2) 按表名将历史表键 sheet_hist_bag 映射到指导表键 sheet_guide_bag：经免确认恢复后进入基线核对不误拦
+    vi.clearAllMocks();
+    clearLiveReplayCache_ACU();
+    __resetToastStoreForTests();
+    setActivePinia(createPinia());
+    {
+      const histSheet = makeSheet('背包', [['1', '铁剑']], { uid: 'sheet_hist_bag' });
+      h.state.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: { mate: { type: 'chatSheets', version: 1 }, sheet_hist_bag: histSheet },
+          },
+          logEntries: [{
+            seq: 1,
+            entryId: 'dup-rowid-name-map',
+            createdAt: 2,
+            source: 'manual_fill',
+            targetMessageIndex: 0,
+            aiFloor: 1,
+            filledSheetKeys: ['sheet_hist_bag'],
+            changedSheetKeys: ['sheet_hist_bag'],
+            groupKeys: [],
+            operations: [{
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_hist_bag',
+              sheet: makeSheet('背包', [['1', '铁剑'], ['1', '钢盾']], { uid: 'sheet_hist_bag' }),
+            }],
+          }],
+        }),
+        { is_user: false, mes: 'AI reply 2' },
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_guide_bag: {
+          uid: 'sheet_guide_bag',
+          name: '背包',
+          content: [['row_id', '名称']],
+          sourceData: { note: '指导表背包', ddl: 'CREATE TABLE sheet_guide_bag (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT\n);' },
+          updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
+          exportConfig: {},
+          orderNo: 0,
+        },
+      }, { reason: 'test_name_mapped_key', syncTemplateScope: true });
+
+      const { store } = await loadVisualizerFromRealMerge();
+      expect(store.templateBaseData?.sheet_guide_bag?.content?.[1]).toEqual(['1', '钢盾']);
+
+      store.tempData!.sheet_quest = makeSheet('任务', [], { uid: 'sheet_quest', orderNo: 1 });
+      store.sheetOrder.push('sheet_quest');
+      store.setDirty(true);
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(true);
+      expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].compatTransitionCheckpoint).toBeTruthy();
+      const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(replayed?.data.sheet_quest?.name).toBe('任务');
+    }
+  });
+
+  it('真实不一致仍须拦截且保留草稿：草稿打开后指导表被改过、行内容不同、或历史真实表多出/缺失', async () => {
+    // 1) 草稿打开后指导表被改过（note 变化）-> 建档后基线核对拦截并保留草稿
+    {
+      h.state.storageMode = 'native';
+      buildLegacyChatWithGuideOverlay();
+      const { store } = await loadVisualizerFromRealMerge();
+      store.tempData!.sheet_draft = makeSheet('保留草稿1', [], { uid: 'sheet_draft', orderNo: 2 });
+      store.sheetOrder.push('sheet_draft');
+      store.setDirty(true);
+
+      // 模拟编辑器打开后，指导表被外部修改了 note
+      setChatSheetGuideDataForIsolationKey_ACU('', {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_1: {
+          uid: 'sheet_1',
+          name: '装备',
+          content: [['row_id', '名称']],
+          sourceData: {
+            note: '指导表最新装备说明',
+            ddl: 'CREATE TABLE sheet_1 (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT\n);',
+          },
+          updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
+          exportConfig: { enabled: true, entryName: '装备-自定义世界书' },
+          orderNo: 0,
+        },
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '背包',
+          content: [['row_id', '名称']],
+          sourceData: {
+            note: '打开编辑器后外部刚改过的说明',
+            ddl: 'CREATE TABLE sheet_0 (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT\n);',
+          },
+          updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
+          exportConfig: { enabled: true, entryName: '背包-自定义世界书' },
+          orderNo: 1,
+        },
+      }, { reason: 'external_guide_edit_after_open', syncTemplateScope: true });
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(false);
+      expect(store.tempData?.sheet_draft?.name).toBe('保留草稿1');
+      const errMsg = useToastStore().items.find(item => item.kind === 'error')?.text || '';
+      expect(errMsg).toContain('基线不一致');
+      expect(errMsg).toContain('背包');
+    }
+
+    // 2) 草稿打开后行内容变化 -> 拦截并保留草稿
+    vi.clearAllMocks();
+    clearLiveReplayCache_ACU();
+    __resetToastStoreForTests();
+    setActivePinia(createPinia());
+    {
+      h.state.storageMode = 'native';
+      buildLegacyChatWithGuideOverlay();
+      const { store } = await loadVisualizerFromRealMerge();
+      store.tempData!.sheet_draft = makeSheet('保留草稿2', [], { uid: 'sheet_draft', orderNo: 2 });
+      store.sheetOrder.push('sheet_draft');
+      store.setDirty(true);
+
+      // 外部改动聊天中第 2 楼的行数据，使其与编辑器基线不一致
+      h.state.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries.operations[0].cells[1] = '外部改为秘银剑';
+      clearLiveReplayCache_ACU();
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(false);
+      expect(store.tempData?.sheet_draft?.name).toBe('保留草稿2');
+      // 建档前即被 runtimeDiffs 拦截或基线核对拦截，均不得提交草稿
+      const errOrWarn = useToastStore().items.find(item => item.kind === 'error')?.text || '';
+      expect(errOrWarn).toContain('不一致');
+      expect(errOrWarn).toContain('背包');
+    }
+
+    // 3) 历史中真实存在的表多出（外部新增真实历史表）-> 拦截并保留草稿
+    vi.clearAllMocks();
+    clearLiveReplayCache_ACU();
+    __resetToastStoreForTests();
+    setActivePinia(createPinia());
+    {
+      h.state.storageMode = 'native';
+      buildLegacyChatWithGuideOverlay();
+      const { store } = await loadVisualizerFromRealMerge();
+      store.tempData!.sheet_draft = makeSheet('保留草稿3', [], { uid: 'sheet_draft', orderNo: 2 });
+      store.sheetOrder.push('sheet_draft');
+      store.setDirty(true);
+
+      // 外部在历史 checkpoint 新增了一张真实历史表
+      h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_extra = makeSheet('外部新增历史表', [['1', '记录']], { uid: 'sheet_extra', orderNo: 2 });
+      clearLiveReplayCache_ACU();
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(false);
+      expect(store.tempData?.sheet_draft?.name).toBe('保留草稿3');
+      const errOrWarn = useToastStore().items.find(item => item.kind === 'error')?.text || '';
+      expect(errOrWarn).toContain('不一致');
+      expect(errOrWarn).toContain('外部新增历史表');
+    }
   });
 });

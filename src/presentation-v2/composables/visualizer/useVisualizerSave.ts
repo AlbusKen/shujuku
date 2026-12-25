@@ -57,8 +57,10 @@ import {
   buildChatSheetGuideDataFromData_ACU,
   getChatSheetGuideDataForIsolationKey_ACU,
   getSortedSheetKeys_ACU,
+  materializeDataFromSheetGuide_ACU,
   sanitizeTemplateSnapshotForChat_ACU,
 } from '../../../service/template/chat-scope';
+import { projectV2ReplayDataForDisplay_ACU } from '../../../service/runtime/v2-display-projection';
 import { generateDDL, validateDDLTextAgainstHeaders_ACU } from '../../../data/sqlite/schema-mapper';
 import {
   applyTemplatePresetToCurrent_ACU,
@@ -693,6 +695,14 @@ function normalizeDdlForBaselineComparison_ACU(sheet: unknown): string {
 }
 
 const EMPTY_PROMPT_SOURCE_DATA_KEYS_ACU = ['note', 'initNode', 'insertNode', 'updateNode', 'deleteNode'] as const;
+const UPDATE_CONFIG_UI_SENTINEL_FIELDS_ACU = [
+  'contextDepth',
+  'updateFrequency',
+  'batchSize',
+  'skipFloors',
+  'sendLatestRows',
+  'groupId',
+] as const;
 
 function normalizeSheetMetadataForBaselineComparison_ACU(sheet: any): Record<string, any> {
   const sheetName = String(sheet?.name || '').trim();
@@ -714,6 +724,11 @@ function normalizeSheetMetadataForBaselineComparison_ACU(sheet: any): Record<str
     ? cloneData(sheet.updateConfig)
     : {};
   delete updateConfig.uiSentinel;
+  for (const field of UPDATE_CONFIG_UI_SENTINEL_FIELDS_ACU) {
+    if (updateConfig[field] === undefined || updateConfig[field] === null || updateConfig[field] === -1) {
+      delete updateConfig[field];
+    }
+  }
   if (updateConfig.sendRowsSqlTemplate === '') delete updateConfig.sendRowsSqlTemplate;
 
   const normalizedExport = ensureExportConfigDefaults_ACU(sheet?.exportConfig, sheetName);
@@ -872,10 +887,40 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
           notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
           return 'switched';
         }
-        const mismatches = compareVisualizerDraftBaselineWithReplay_ACU(
+        const sheetGuideData = getChatSheetGuideDataForIsolationKey_ACU(isolationKey);
+        const projectedReplayData = replayed?.data
+          ? projectV2ReplayDataForDisplay_ACU(replayed.data as Record<string, any>, {
+            sheetGuideData,
+            materializeGuide: materializeDataFromSheetGuide_ACU,
+            getSortedKeys: getSortedSheetKeys_ACU,
+            logWarnings: false,
+          }).data
+          : null;
+        let mismatches = compareVisualizerDraftBaselineWithReplay_ACU(
           visualizer.templateBaseData as Record<string, any> | null,
-          replayed?.data as Record<string, any> | null,
+          projectedReplayData,
         );
+        if (mismatches.length > 0 && replayed?.data && sheetGuideData && typeof sheetGuideData === 'object') {
+          const baseObj = visualizer.templateBaseData as Record<string, any> | null;
+          const replayRecord = replayed.data as Record<string, any>;
+          const guideHasSheetAbsentFromBase = Object.keys(sheetGuideData).some(
+            key => key.startsWith('sheet_') && !(baseObj && key in baseObj),
+          );
+          const replayHasSheetAbsentFromGuide = Object.keys(replayRecord).some(
+            key => key.startsWith('sheet_') && !(key in sheetGuideData),
+          );
+          if (guideHasSheetAbsentFromBase || replayHasSheetAbsentFromGuide) {
+            const projectedWithoutGuide = projectV2ReplayDataForDisplay_ACU(replayRecord, {
+              sheetGuideData: null,
+              materializeGuide: materializeDataFromSheetGuide_ACU,
+              getSortedKeys: getSortedSheetKeys_ACU,
+              logWarnings: false,
+            }).data;
+            if (compareVisualizerDraftBaselineWithReplay_ACU(baseObj, projectedWithoutGuide).length === 0) {
+              mismatches = [];
+            }
+          }
+        }
         if (mismatches.length > 0) {
           toastStore.error(
             decoratePostRewriteFailureError_ACU(
