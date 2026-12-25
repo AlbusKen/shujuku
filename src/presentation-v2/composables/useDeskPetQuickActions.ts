@@ -29,6 +29,11 @@ import {
 import { getSortedSheetKeys_ACU } from '../../service/template/chat-scope';
 import { refreshMergedDataAndNotify_ACU } from '../../service/worldbook/pipeline';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../../service/runtime/state-manager';
+import {
+  captureChatOperationScope_ACU,
+  chatOperationScopeMatches_ACU,
+  type ChatOperationScopeSnapshot_ACU,
+} from '../../service/runtime/chat-operation-scope';
 import { resolveCurrentChatFillMode_ACU } from '../../service/fill-mode/fill-mode-chat-record';
 import {
   getLastHybridAlgoRecallDiagnostic_ACU,
@@ -103,7 +108,7 @@ function progressLabel(event: CardUpdateProgressEvent): string {
 
 interface PendingCatchUp {
   snapshotKeys: string[];
-  scopeKey: string;
+  scope: ChatOperationScopeSnapshot_ACU;
   plan: ManualCatchUpPlan_ACU;
 }
 
@@ -421,11 +426,11 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   const unsubscribeVectorRecall = subscribeVectorTableRecallDiagnostic_ACU(() => {
     recallVersion.value += 1;
   });
-  const scopeKey = () => JSON.stringify([currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU()]);
+  const captureScope = () => captureChatOperationScope_ACU();
   let pending: PendingCatchUp | null = null;
   let pendingRecoveryConfirm: {
     resolve: (confirmed: boolean) => void;
-    scopeKey: string;
+    scope: ChatOperationScopeSnapshot_ACU;
     cleanupAbort?: () => void;
   } | null = null;
   let abortController: AbortController | null = null;
@@ -442,12 +447,11 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   }
 
   function cancelPendingIfScopeChanged(): void {
-    const currentScope = scopeKey();
-    if (pending && pending.scopeKey !== currentScope) {
+    if (pending && !chatOperationScopeMatches_ACU(pending.scope)) {
       pending = null;
       confirm.value = null;
     }
-    if (pendingRecoveryConfirm && pendingRecoveryConfirm.scopeKey !== currentScope) {
+    if (pendingRecoveryConfirm && !chatOperationScopeMatches_ACU(pendingRecoveryConfirm.scope)) {
       settlePendingRecoveryConfirm(false);
     }
   }
@@ -586,11 +590,11 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     }
     planningBusy.value = true;
     const generation = ++planningGeneration;
-    const planningScope = scopeKey();
+    const planningScope = captureScope();
     try {
       const planning = await prepareManualCatchUpPlan_ACU(targetKeys);
       if (disposed || generation !== planningGeneration) return;
-      if (scopeKey() !== planningScope || !sameKeySet(runtimeSheetKeys(), targetKeys)) {
+      if (!chatOperationScopeMatches_ACU(planningScope) || !sameKeySet(runtimeSheetKeys(), targetKeys)) {
         finishCatchUp('warning', '规划期间聊天或表格有变化，请重新发起补填。');
         return;
       }
@@ -609,7 +613,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
       ).join('\n') + (plan.waves.length > 3 ? `\n…共 ${plan.waves.length} 批` : '');
       const skipFloors = Number(settings_ACU.skipUpdateFloors) || 0;
       const skipLine = skipFloors > 0 ? `· 跳过最新 ${skipFloors} 条 AI 回复（最新的先不补）\n` : '';
-      pending = { snapshotKeys: targetKeys.slice(), scopeKey: planningScope, plan };
+      pending = { snapshotKeys: targetKeys.slice(), scope: planningScope, plan };
       confirm.value = {
         title: '补齐还没填的内容',
         message: `准备补齐 ${targetKeys.length} 张表还没填的内容。\n· 范围：${formatReplyRange(plan.waves[0].startAiFloor, plan.waves[plan.waves.length - 1].endAiFloor)}，分 ${plan.waves.length} 批处理\n${skipLine}· 只补上次填完之后的新内容，已经填好的部分不会重填\n\n${waveSummary}\n\n开始前会再核对一次表格状态；如果发现表格有变化、可能影响已填内容，会在开始前停下，不会改动任何数据。`,
@@ -639,7 +643,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
       return Promise.resolve(false);
     }
     const dialogOptions = buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, 'manual-catch-up');
-    const confirmScope = scopeKey();
+    const confirmScope = captureScope();
     return new Promise<boolean>((resolve) => {
       const onAbort = () => settlePendingRecoveryConfirm(false);
       let cleanupAbort: (() => void) | undefined;
@@ -647,7 +651,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         signal.addEventListener('abort', onAbort, { once: true });
         cleanupAbort = () => signal.removeEventListener('abort', onAbort);
       }
-      pendingRecoveryConfirm = { resolve, scopeKey: confirmScope, cleanupAbort };
+      pendingRecoveryConfirm = { resolve, scope: confirmScope, cleanupAbort };
       confirm.value = {
         title: dialogOptions.title,
         message: `${dialogOptions.message}\n\n${dialogOptions.dangerMessage}`,
@@ -659,7 +663,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
 
   function acceptCatchUp(): void {
     if (pendingRecoveryConfirm) {
-      const canConfirm = !disposed && scopeKey() === pendingRecoveryConfirm.scopeKey;
+      const canConfirm = !disposed && chatOperationScopeMatches_ACU(pendingRecoveryConfirm.scope);
       settlePendingRecoveryConfirm(canConfirm);
       return;
     }
@@ -667,7 +671,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     if (disposed || !current || catchUpBusy.value) return;
     confirm.value = null;
     pending = null;
-    if (scopeKey() !== current.scopeKey) {
+    if (!chatOperationScopeMatches_ACU(current.scope)) {
       finishCatchUp('warning', '确认期间聊天或隔离标签已切换，请重新发起补填。');
       return;
     }

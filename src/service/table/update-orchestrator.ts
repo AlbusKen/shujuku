@@ -11,6 +11,7 @@ import { callCustomOpenAI_ACU, RetryableAiResponseError_ACU } from '../ai/prompt
 import type { TableFillRetryTurn_ACU } from '../ai/prompt-builder/table-fill-retry';
 import { clearManualRefillSheetDataInRange_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU, ensureManualCatchUpAnchorBeforeTarget_ACU, ensureV2BoundaryCheckpointForRetainedBuffer_ACU, establishManualRefillTemplateRoot_ACU, getChatArray_ACU, readManualRefillSession_ACU, shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU } from '../chat/chat-service';
 import { coreApisAreReady_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { resolveManualUpdateBatchSize_ACU, resolveManualUpdateContextDepth_ACU } from './manual-update-settings';
 import { checkAutoMergeTrigger_ACU, prepareAutoMergeBatches_ACU, executeAutoMergeBatch_ACU, finalizeAutoMerge_ACU } from '../summary/merge-logic';
 import { ensureStableRowIdsForSheetContent_ACU, filterSheetKeysByTemplateScope_ACU, getChatSheetGuideDataForIsolationKey_ACU, getCurrentChatTemplateScopeState_ACU, getEffectiveSeedRowsForSheet_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, resolveTemplateScope_ACU, sanitizeTemplateSnapshotForChat_ACU, shouldUseInitialSeedRows_ACU } from '../template/chat-scope';
@@ -5258,14 +5259,8 @@ export async function orchestrateManualCatchUp_ACU(
     if (!coreApisAreReady_ACU) {
         return { success: false, error: 'API未就绪。' };
     }
-    const initialScope = {
-        chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
-        isolationKey: getCurrentIsolationKey_ACU(),
-    };
-    const isInitialScopeCurrent = (): boolean => (
-        String(currentChatFileIdentifier_ACU || '').trim() === initialScope.chatKey
-        && getCurrentIsolationKey_ACU() === initialScope.isolationKey
-    );
+    const initialScope = captureChatOperationScope_ACU();
+    const isInitialScopeCurrent = (): boolean => chatOperationScopeMatches_ACU(initialScope);
     const buildScopeSwitchedBlockedResult = (currentPlan: ManualCatchUpPlan_ACU | undefined, committedToOriginalChat: boolean): ManualUpdateResult => ({
         success: false,
         outcome: 'blocked',

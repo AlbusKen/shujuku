@@ -63,6 +63,12 @@ export async function runFollowGlobalTemplateFlow_ACU({
   }
 
   const applyWithSingleStaleRetry = async (destructiveChangeConfirmed: boolean): Promise<any> => {
+    if (!isScopeCurrent()) {
+      return {
+        saved: false,
+        error: '操作期间已切换聊天或隔离标识，已取消跟随全局模板（未写入当前聊天）。',
+      };
+    }
     const firstAttempt = await followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal });
     if (!isStaleRevisionConflict(firstAttempt)) return firstAttempt;
     if (signal?.aborted || !isScopeCurrent()) return firstAttempt;

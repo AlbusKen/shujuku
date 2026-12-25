@@ -13,6 +13,7 @@ import { createPinia, setActivePinia } from 'pinia';
 const h = vi.hoisted(() => {
   const state = {
     chatKey: 'chat-real-a',
+    hostChatId: 'chat-real-a',
     isolationKey: '',
     chat: [] as any[],
     currentJsonTableData: null as Record<string, any> | null,
@@ -89,6 +90,17 @@ vi.mock('../../src/service/runtime/state-manager', async (importOriginal) => {
   };
 });
 
+vi.mock('../../src/shared/host-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/shared/host-api')>();
+  return {
+    ...actual,
+    SillyTavern_API_ACU: {
+      getCurrentChatId: () => h.state.hostChatId,
+      get chatId() { return h.state.hostChatId; },
+    },
+  };
+});
+
 vi.mock('../../src/data/gateways/chat-gateway', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/data/gateways/chat-gateway')>();
   return {
@@ -142,6 +154,7 @@ vi.mock('../../src/data/repositories/profile-repo', async (importOriginal) => {
 beforeEach(() => {
   vi.clearAllMocks();
   h.state.chatKey = 'chat-real-a';
+  h.state.hostChatId = 'chat-real-a';
   h.state.isolationKey = '';
   h.state.chatTemplateScopeState = null;
   h.state.globalTemplateWritable = true;
@@ -724,5 +737,149 @@ describe('复核项 1（真实链路）：从旧备份还原的筛选、冲突�
     const commitRes = await commitPreparedV2Recovery_ACU(summary.planId!);
     expect(commitRes.status).toBe('committed');
     expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].recoveryBackup).toEqual(originalBackup);
+  });
+});
+
+describe('复核项 2（1.2s 窗口与存储标识）：storageIdentity 立即生效、克隆重载不误停、新聊天首获标识区分', () => {
+  it('1.2s 窗口：旧 chatKey 未更新但宿主 storageIdentity 已切换时，换模板守卫、追平、恢复提交均不写入', async () => {
+    const { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } = await import('../../src/presentation-v2/composables/useTemplateRecoveryGuard');
+    const { prepareV2Recovery_ACU, commitPreparedV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const { orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
+    const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
+
+    const backupData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    const makeBrokenChat = () => [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-orphaned', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(backupData, 'init', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+
+    // (a) 恢复提交：旧 chatKey 仍是 chat-real-a，同一数组引用，但宿主 storageIdentity 已切到 chat-real-b
+    h.state.chat = makeBrokenChat();
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+    h.state.hostChatId = 'chat-real-b'; // chatKey 故意保持 'chat-real-a' 模拟 1200ms 延迟
+    const commitRes = await commitPreparedV2Recovery_ACU(prepared.planId!);
+    expect(commitRes.status).toBe('commit_failed_rolled_back');
+    expect(commitRes.error).toContain('作用域已变化');
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+
+    // (b) 换模板守卫：弹窗期间 chatKey 未更新但 hostChatId 切到 chat-real-b -> 零写入
+    h.state.hostChatId = 'chat-real-a';
+    h.state.chat = makeBrokenChat();
+    const dialog = useDialogStore();
+    const guardTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
+    h.state.hostChatId = 'chat-real-b'; // chatKey 仍为 'chat-real-a'
+    dialog.submitActive();
+    await expect(guardTask).resolves.toEqual({ success: false, dataWasReset: false });
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+
+    // (c) 手动追平：弹窗期间 chatKey 未更新但 hostChatId 切到 chat-real-b -> 停止、零写入、零 AI
+    h.state.hostChatId = 'chat-real-a';
+    h.state.chat = makeBrokenChat();
+    const catchUpRes = await orchestrateManualCatchUp_ACU(['sheet_0'], vi.fn(async () => ({ degraded: false })), {
+      executionSnapshot: { sheetKeys: ['sheet_0'] },
+      confirmV2Recovery: async () => {
+        h.state.hostChatId = 'chat-real-b'; // chatKey 仍为 'chat-real-a'
+        return true;
+      },
+    });
+    expect(catchUpRes.success).toBe(false);
+    expect(catchUpRes.outcome).toBe('blocked');
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+  });
+
+  it('同一聊天修复提交（克隆替换 chat 元素）并重载更换 chat 对象后，操作能继续不误停', async () => {
+    const { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } = await import('../../src/presentation-v2/composables/useTemplateRecoveryGuard');
+    const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
+    const backupData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        send_date: '2026-12-25 10:00',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-orphaned', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(backupData, 'init', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const originalMsg0Ref = h.state.chat[0];
+    // 模拟重载把整个 chat 数组换成深拷贝的新数组和新对象引用
+    h.reloadStorageProvider.mockImplementationOnce(async () => {
+      h.state.chat = JSON.parse(JSON.stringify(h.state.chat));
+      return { ok: true, degraded: false };
+    });
+
+    const dialog = useDialogStore();
+    const task = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
+    dialog.submitActive();
+    await expect(task).resolves.toEqual({ success: true, dataWasReset: false });
+    expect(h.state.chat[0]).not.toBe(originalMsg0Ref);
+    expect(h.saveChatStrict).toHaveBeenCalledTimes(1);
+  });
+
+  it('新聊天存储标识从空变为首个有效值时不误停，但真正切换到其他聊天时仍拦截', async () => {
+    const scopeMod = await import('../../src/service/runtime/chat-operation-scope');
+    h.state.chatKey = '';
+    h.state.hostChatId = '';
+    h.state.chat = [{ is_user: false, name: '艾莉丝', send_date: '2026-12-25 10:00', mes: '欢迎来到新冒险' }];
+
+    const scopeBefore = scopeMod.captureChatOperationScope_ACU();
+    expect(scopeBefore.storageIdentity).toBe('');
+
+    // 1. 同一新聊天首次落盘获得首个有效标识（即使 chat[0] 已被克隆替换并写入 TavernDB_ACU_IsolatedData）-> 放行
+    h.state.hostChatId = 'Alice - 2026-12-25';
+    h.state.chatKey = 'Alice - 2026-12-25';
+    h.state.chat = [{
+      is_user: false,
+      name: '艾莉丝',
+      send_date: '2026-12-25 10:00',
+      mes: '欢迎来到新冒险',
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2 } },
+    }];
+    expect(scopeMod.chatOperationScopeMatches_ACU(scopeBefore)).toBe(true);
+
+    // 2. 真正切换到另一个不同首楼的聊天（即使之前 storageIdentity 为空）-> 拦截
+    h.state.hostChatId = 'Bob - 2026-12-24';
+    h.state.chat = [{ is_user: false, name: '鲍勃', send_date: '2026-12-24 09:00', mes: '另一个聊天的开场白' }];
+    expect(scopeMod.chatOperationScopeMatches_ACU(scopeBefore)).toBe(false);
+
+    // 3. 空聊天（无首楼、标识为空）切到另一个已有消息的聊天 -> 拦截
+    h.state.chatKey = '';
+    h.state.hostChatId = '';
+    h.state.chat = [];
+    const emptyScope = scopeMod.captureChatOperationScope_ACU();
+    h.state.hostChatId = 'ExistingChat - 1';
+    h.state.chat = [{ is_user: false, name: '老角色', send_date: '2026-12-20 08:00', mes: '旧聊天' }];
+    expect(scopeMod.chatOperationScopeMatches_ACU(emptyScope)).toBe(false);
   });
 });

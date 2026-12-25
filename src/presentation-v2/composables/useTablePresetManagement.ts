@@ -164,6 +164,12 @@ export function useTablePresetManagement() {
   ): Promise<any> {
     const scopeSnapshot = scopeBefore || captureCurrentRecoveryScope_ACU();
     const applyWithSingleStaleRetry = async (destructiveChangeConfirmed: boolean): Promise<any> => {
+      if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
+        return {
+          saved: false,
+          error: '操作期间已切换聊天或隔离标识，已取消模板变更（未写入当前聊天）。',
+        };
+      }
       const buildOptions = () => ({
         source: options.source,
         updateGlobal: options.updateGlobal,

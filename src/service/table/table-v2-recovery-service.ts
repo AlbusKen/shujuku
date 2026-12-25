@@ -2,7 +2,12 @@ import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/
 import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
 import { cloneIsolatedData_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
-import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import {
+  captureChatOperationScope_ACU,
+  chatOperationScopeMatches_ACU,
+  type ChatOperationScopeSnapshot_ACU,
+} from '../runtime/chat-operation-scope';
+import { getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { buildCanonicalFullCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { auditTableDataForUpgrade_ACU, getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { repairTableDataFromAudit_ACU, type UpgradeIdRemap_ACU } from './table-data-repair';
@@ -149,6 +154,7 @@ interface RecoveryPlan_ACU extends V2RecoverySummary_ACU {
   kind: RecoveryKind_ACU;
   chat: any[];
   chatKey: string;
+  scope: ChatOperationScopeSnapshot_ACU;
   sourceFrameFingerprint: string;
   redundantFullIndices?: number[];
   redundantFrameFingerprints?: Array<{ messageIndex: number; fingerprint: string }>;
@@ -183,9 +189,9 @@ function countAiFloorInChat_ACU(chat: any[], messageIndex: number): number {
   return count;
 }
 function currentScopeMatches_ACU(plan: RecoveryPlan_ACU): boolean {
-  return getChatArray_ACU() === plan.chat
-    && String(currentChatFileIdentifier_ACU || '').trim() === plan.chatKey
-    && getCurrentIsolationKey_ACU() === plan.isolationKey;
+  const liveChat = getChatArray_ACU();
+  return liveChat === plan.chat
+    && chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
 }
 function getFrames_ACU(chat: any[], isolationKey: string): Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> {
   const frames: Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> = [];
@@ -368,6 +374,7 @@ function findAmbiguousRowIdReference_ACU(
 function hasSamePlanScope_ACU(left: RecoveryPlan_ACU, right: RecoveryPlan_ACU): boolean {
   return left.chat === right.chat
     && left.chatKey === right.chatKey
+    && left.scope.storageIdentity === right.scope.storageIdentity
     && left.isolationKey === right.isolationKey;
 }
 
@@ -736,9 +743,10 @@ function buildIdentityConflictSummary_ACU(
   };
 }
 async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promise<V2RecoveryDiagnosis_ACU> {
-  // 在首次 await 前捕获当前聊天标识：酒馆可能原地复用同一聊天数组引用，
-  // 若诊断 await 期间切换了聊天，不能把新聊天的 chatKey 写进旧聊天的计划。
-  const capturedChatKey = String(currentChatFileIdentifier_ACU || '').trim();
+  // 在首次 await 前捕获当前聊天作用域（含同步宿主 storageIdentity、chatKey、isolationKey）：
+  // 酒馆切换聊天后 currentChatFileIdentifier_ACU 延迟 ~1200ms 才更新，且可能复用同数组引用。
+  const capturedScope = captureChatOperationScope_ACU(chat, isolationKey);
+  const capturedChatKey = capturedScope.chatKey;
   const frames = getFrames_ACU(chat, isolationKey);
   if (frames.length === 0) return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '当前隔离标识下不存在 V2 历史数据帧。' } };
   const latestFull = [...frames].reverse().find(item => item.frame.checkpoint?.kind === 'full');
@@ -774,7 +782,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
         ...summary,
         kind: 'redundant_full_checkpoint_convergence',
         chat,
-        chatKey: capturedChatKey,
+        chatKey: capturedChatKey, scope: capturedScope,
         sourceFrameFingerprint: getFrameFingerprint_ACU(latestFull.frame),
         redundantFullIndices: redundantIndices,
         redundantFrameFingerprints: fullCheckpoints.slice(0, -1).map(item => ({
@@ -853,7 +861,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
           ...summary,
           kind: 'compat_tolerant_replay_fixation',
           chat,
-          chatKey: capturedChatKey,
+          chatKey: capturedChatKey, scope: capturedScope,
           sourceFrameFingerprint: getFrameFingerprint_ACU(latestFull.frame),
           compatTransitionPlacements: fixation.placements,
           affectedTagDataFingerprints: affectedIndices.map(messageIndex => ({
@@ -882,7 +890,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
         };
         return { summary, plan: {
           ...summary, kind: 'temporary_sheet_anchor_convergence', chat,
-          chatKey: capturedChatKey,
+          chatKey: capturedChatKey, scope: capturedScope,
           sourceFrameFingerprint: getFrameFingerprint_ACU(source.frame), candidateData: replay.data,
         } };
       }
@@ -932,7 +940,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     const suffixCount = frames.filter(item => item.messageIndex > latestFull.messageIndex && hasAnyReplayArtifacts_ACU(item.frame)).length
       + (hasReplayArtifactsAfterCheckpoint_ACU(latestFull.frame) ? 1 : 0);
     const summary: V2RecoverySummary_ACU = { status: 'recoverable_repaired_checkpoint', isolationKey, sourceMessageIndex: latestFull.messageIndex, requiresConfirmation: false, message: suffixCount > 0 ? '已生成全量快照修复候选；将保留并严格回放后续历史变更记录。' : '已生成全量快照修复候选。' };
-    return { summary, plan: { ...summary, kind: 'repaired_full_checkpoint', chat, chatKey: capturedChatKey, sourceFrameFingerprint: getFrameFingerprint_ACU(latestFull.frame), candidateData: repair.candidateData } };
+    return { summary, plan: { ...summary, kind: 'repaired_full_checkpoint', chat, chatKey: capturedChatKey, scope: capturedScope, sourceFrameFingerprint: getFrameFingerprint_ACU(latestFull.frame), candidateData: repair.candidateData } };
   }
   for (const item of [...frames].reverse()) {
     if (!isIsolatedDataReplaceFrame_ACU(item.frame)) continue;
@@ -942,7 +950,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     const repair = repairCandidate_ACU(candidateData);
     if (repair.status !== 'clean' && !repair.candidateData) return { summary: { status: 'unrecoverable', isolationKey, sourceMessageIndex: item.messageIndex, requiresConfirmation: false, message: '无锚点全量替换记录不满足无损自动修复条件。' } };
     const summary: V2RecoverySummary_ACU = { status: 'recoverable_orphan_data_replace', isolationKey, sourceMessageIndex: item.messageIndex, requiresConfirmation: true, message: '检测到无锚点全量替换记录；必须明确确认后才会提升为正式全量快照。' };
-    return { summary, plan: { ...summary, kind: 'confirmed_orphan_data_replace', chat, chatKey: capturedChatKey, sourceFrameFingerprint: getFrameFingerprint_ACU(item.frame), candidateData: repair.candidateData || candidateData } };
+    return { summary, plan: { ...summary, kind: 'confirmed_orphan_data_replace', chat, chatKey: capturedChatKey, scope: capturedScope, sourceFrameFingerprint: getFrameFingerprint_ACU(item.frame), candidateData: repair.candidateData || candidateData } };
   }
   // 空信封无锚点状态（手动重填全范围清理删除唯一 full checkpoint 后遗留）：
   // 收集当前隔离域下全部恢复备份后再统一判断，绝不按楼层正序盲取第一份：
@@ -1052,7 +1060,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
         ...summary,
         kind: 'restored_from_recovery_backup',
         chat,
-        chatKey: capturedChatKey,
+        chatKey: capturedChatKey, scope: capturedScope,
         sourceFrameFingerprint: getFrameFingerprint_ACU(chosen.backup.storageFrame),
         affectedTagDataFingerprints: validDataBackups.map(item => ({
           messageIndex: item.messageIndex,

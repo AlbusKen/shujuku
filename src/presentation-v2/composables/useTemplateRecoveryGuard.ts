@@ -1,8 +1,11 @@
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import {
-  currentChatFileIdentifier_ACU,
+  captureChatOperationScope_ACU,
+  chatOperationScopeMatches_ACU,
+  type ChatOperationScopeSnapshot_ACU,
+} from '../../service/runtime/chat-operation-scope';
+import {
   currentJsonTableData_ACU,
-  getCurrentIsolationKey_ACU,
 } from '../../service/runtime/state-manager';
 import { validateCurrentChatTableRecovery_ACU } from '../../service/table/storage-frame-v2-replay';
 import {
@@ -165,21 +168,14 @@ export function formatV2RecoveryNoPlanStopMessage_ACU(options: {
   return lines.join('\n');
 }
 
-export interface TemplateRecoveryScopeSnapshot_ACU {
-  chatKey: string;
-  isolationKey: string;
-}
+export type TemplateRecoveryScopeSnapshot_ACU = ChatOperationScopeSnapshot_ACU;
 
 export function captureCurrentRecoveryScope_ACU(): TemplateRecoveryScopeSnapshot_ACU {
-  return {
-    chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
-    isolationKey: getCurrentIsolationKey_ACU(),
-  };
+  return captureChatOperationScope_ACU();
 }
 
 export function currentRecoveryScopeMatches_ACU(scopeBefore: TemplateRecoveryScopeSnapshot_ACU): boolean {
-  return String(currentChatFileIdentifier_ACU || '').trim() === scopeBefore.chatKey
-    && getCurrentIsolationKey_ACU() === scopeBefore.isolationKey;
+  return chatOperationScopeMatches_ACU(scopeBefore);
 }
 
 export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
