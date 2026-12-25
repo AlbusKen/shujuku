@@ -45,6 +45,7 @@ import {
     getActiveChatStorageIdentity_ACU,
 } from '../../data/storage/chat-history';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import {
     cleanupUnreachableSummaryVectorIndexFiles_ACU,
@@ -166,8 +167,21 @@ function captureChatIdentity_ACU(): string {
     return getActiveChatStorageIdentity_ACU(getChatArray_ACU());
 }
 
+/**
+ * 仅核对当前活跃聊天是否仍是硬清空开始时捕获的原聊天（忽略隔离标识变化）。
+ * 用于保存失败回滚与保存后收尾判断：切聊天时绝不把原聊天 metadata/字段写进新聊天，也不对新聊天执行补偿保存或清空运行时。
+ */
+function isPurgeChatCurrent_ACU(
+    expectedChat: unknown[],
+    operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+    const liveChat = getChatArray_ACU();
+    return liveChat === expectedChat
+        && chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey);
+}
+
 function describeChatIdentityChange_ACU(before: string, after: string): string {
-    return `当前聊天标识在硬清空期间发生变化（before=${before || '<空>'}，after=${after || '<空>'}），已中止并回滚。`;
+    return `当前聊天标识在硬清空期间发生变化（before=${before || '<空>'}，after=${after || '<空>'}），已取消操作并保护当前聊天。`;
 }
 
 /**
@@ -407,8 +421,8 @@ async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(): Promise<st
 }
 
 export async function purgeCurrentChatDatabaseState_ACU(): Promise<ChatDatabasePurgeResult_ACU> {
-    const result = await purgeCurrentChatDatabaseStateCore_ACU();
-    if (!result.saved) return result;
+    const { result, skipRuntimeRebuild } = await purgeCurrentChatDatabaseStateCore_ACU();
+    if (!result.saved || skipRuntimeRebuild) return result;
     const rebuildWarnings = await rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU();
     if (rebuildWarnings.length === 0) return result;
     return {
@@ -417,14 +431,18 @@ export async function purgeCurrentChatDatabaseState_ACU(): Promise<ChatDatabaseP
     };
 }
 
-async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurgeResult_ACU> {
+async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<{
+    result: ChatDatabasePurgeResult_ACU;
+    skipRuntimeRebuild?: boolean;
+}> {
     const emptyResult: ChatDatabasePurgeResult_ACU = { saved: false, clearedMessageCount: 0, removedMetadata: [], error: '当前聊天记录为空。' };
     const chat = getChatArray_ACU();
     if (!Array.isArray(chat) || chat.length === 0) {
-        return emptyResult;
+        return { result: emptyResult };
     }
 
     const identityBefore = captureChatIdentity_ACU();
+    const operationScope = captureChatOperationScope_ACU(chat);
 
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
@@ -432,10 +450,13 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
         isolationKey: '',
         writeSet: [{ kind: 'all' }],
         maintenanceMode: 'exclusive',
-    }, async (): Promise<ChatDatabasePurgeResult_ACU> => {
+    }, async (): Promise<{ result: ChatDatabasePurgeResult_ACU; skipRuntimeRebuild?: boolean }> => {
         const liveChat = getChatArray_ACU();
         if (!Array.isArray(liveChat) || liveChat.length === 0) {
-            return { ...emptyResult, error: '硬清空期间聊天记录变为空，已中止。' };
+            return { result: { ...emptyResult, error: '硬清空期间聊天记录变为空，已取消操作。' } };
+        }
+        if (!isPurgeChatCurrent_ACU(chat, operationScope)) {
+            return { result: { ...emptyResult, error: describeChatIdentityChange_ACU(identityBefore, captureChatIdentity_ACU()) } };
         }
 
         // ── 快照 ──
@@ -476,11 +497,8 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
 
         // ── 身份复核（事务内自证归属） ──
         const identityAfter = captureChatIdentity_ACU();
-        if (identityBefore !== identityAfter) {
-            restoreMessages_ACU(messageSnapshots);
-            restoreFirstMessageScope_ACU(scopeSnapshot);
-            restoreChatMetadataFields_ACU(metadataSnapshot);
-            return { ...emptyResult, error: describeChatIdentityChange_ACU(identityBefore, identityAfter) };
+        if (identityBefore !== identityAfter || !isPurgeChatCurrent_ACU(chat, operationScope)) {
+            return { result: { ...emptyResult, error: describeChatIdentityChange_ACU(identityBefore, identityAfter) } };
         }
 
         // ── 残留扫描（fail-closed：任一残留都拒绝严格保存） ──
@@ -491,12 +509,16 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
         }
         const residualScopeFields = scanResidualFirstMessageScopeFields_ACU(liveChat);
         if (residualMessages.length > 0 || residualScopeFields.length > 0) {
-            restoreMessages_ACU(messageSnapshots);
-            restoreFirstMessageScope_ACU(scopeSnapshot);
-            restoreChatMetadataFields_ACU(metadataSnapshot);
+            if (isPurgeChatCurrent_ACU(chat, operationScope)) {
+                restoreMessages_ACU(messageSnapshots);
+                restoreFirstMessageScope_ACU(scopeSnapshot);
+                restoreChatMetadataFields_ACU(metadataSnapshot);
+            }
             return {
-                ...emptyResult,
-                error: `硬清空残留扫描未通过（消息残留=${residualMessages.map(item => `#${item.index}:${item.fields.join(',')}`).join('；') || '无'}；首条镜像残留=${residualScopeFields.join(',') || '无'}），已回滚。`,
+                result: {
+                    ...emptyResult,
+                    error: `硬清空残留扫描未通过（消息残留=${residualMessages.map(item => `#${item.index}:${item.fields.join(',')}`).join('；') || '无'}；首条镜像残留=${residualScopeFields.join(',') || '无'}），已回滚。`,
+                },
             };
         }
 
@@ -504,13 +526,36 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
         try {
             await saveChatToHostStrict_ACU();
         } catch (error: any) {
-            const rollbackError = await restoreAndPersistRollback_ACU(messageSnapshots, scopeSnapshot, metadataSnapshot);
             const saveError = error?.message || String(error || '未知错误');
+            if (!isPurgeChatCurrent_ACU(chat, operationScope)) {
+                return {
+                    result: {
+                        ...emptyResult,
+                        error: `硬清空严格保存失败（${saveError}），且期间聊天已切换，未改动当前聊天内存且未执行补偿保存。`,
+                    },
+                };
+            }
+            const rollbackError = await restoreAndPersistRollback_ACU(messageSnapshots, scopeSnapshot, metadataSnapshot);
             return {
-                ...emptyResult,
-                error: rollbackError
-                    ? `硬清空严格保存失败（${saveError}）；内存已回滚，但回滚严格保存也失败（${rollbackError}）。`
-                    : `硬清空严格保存失败，已回滚并严格保存恢复状态：${saveError}`,
+                result: {
+                    ...emptyResult,
+                    error: rollbackError
+                        ? `硬清空严格保存失败（${saveError}）；内存已回滚，但回滚严格保存也失败（${rollbackError}）。`
+                        : `硬清空严格保存失败，已回滚并严格保存恢复状态：${saveError}`,
+                },
+            };
+        }
+
+        // ── 保存后聊天作用域复核 ──
+        if (!isPurgeChatCurrent_ACU(chat, operationScope)) {
+            return {
+                skipRuntimeRebuild: true,
+                result: {
+                    saved: true,
+                    clearedMessageCount,
+                    removedMetadata,
+                    cleanupWarnings: ['硬清空已保存，但期间聊天已切换，已跳过清空当前聊天运行时与派生资源清理。'],
+                },
             };
         }
 
@@ -525,10 +570,12 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
         const postSheetGuide = peekChatSheetGuideContainer_ACU(liveChat);
         if (postResidualMessages.length > 0 || postResidualScopeFields.length > 0 || postScopedConfig !== null || postSheetGuide !== null) {
             return {
-                saved: true,
-                clearedMessageCount,
-                removedMetadata,
-                cleanupWarnings: [`硬清空已保存，但保存后残留扫描发现未清空状态（消息残留=${postResidualMessages.map(item => `#${item.index}:${item.fields.join(',')}`).join('；') || '无'}；首条镜像残留=${postResidualScopeFields.join(',') || '无'}；ScopedConfig=${postScopedConfig === null ? '无' : '存在'}；SheetGuide=${postSheetGuide === null ? '无' : '存在'}），请人工检查。`],
+                result: {
+                    saved: true,
+                    clearedMessageCount,
+                    removedMetadata,
+                    cleanupWarnings: [`硬清空已保存，但保存后残留扫描发现未清空状态（消息残留=${postResidualMessages.map(item => `#${item.index}:${item.fields.join(',')}`).join('；') || '无'}；首条镜像残留=${postResidualScopeFields.join(',') || '无'}；ScopedConfig=${postScopedConfig === null ? '无' : '存在'}；SheetGuide=${postSheetGuide === null ? '无' : '存在'}），请人工检查。`],
+                },
             };
         }
 
@@ -545,10 +592,12 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
 
         logDebug_ACU(`[硬清空] 已完成当前聊天数据库状态硬清空：清空 ${clearedMessageCount} 条消息，移除 ${removedMetadata.join(', ') || '无'}。`);
         return {
-            saved: true,
-            clearedMessageCount,
-            removedMetadata,
-            ...(cleanupWarnings.length > 0 ? { cleanupWarnings } : {}),
+            result: {
+                saved: true,
+                clearedMessageCount,
+                removedMetadata,
+                ...(cleanupWarnings.length > 0 ? { cleanupWarnings } : {}),
+            },
         };
     });
 }

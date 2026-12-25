@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   chat: [] as any[],
+  chatIdentity: 'chat-1',
+  chatKey: 'purge-chat-key',
+  isolationKey: '',
   saveStrict: vi.fn(), transaction: vi.fn(), setScope: vi.fn(), setGuide: vi.fn(),
   restoreMetadata: vi.fn(), clearRuntime: vi.fn(), deleteVector: vi.fn(), deleteEntries: vi.fn(),
   clearHotCache: vi.fn(), clearFlushTasks: vi.fn(), safeGc: vi.fn(),
@@ -24,7 +27,7 @@ vi.mock('../../../src/data/repositories/chat-message-data-repo', () => ({
 }));
 vi.mock('../../../src/data/storage/chat-history', () => ({
   CHAT_SCOPED_CONFIG_FIELD_ACU: 'TavernDB_ACU_ScopedConfig', CHAT_SHEET_GUIDE_FIELD_ACU: 'TavernDB_ACU_InternalSheetGuide',
-  getActiveChatStorageIdentity_ACU: () => 'chat-1',
+  getActiveChatStorageIdentity_ACU: () => mocks.chatIdentity,
   peekChatScopedConfigContainer_ACU: () => null, peekChatSheetGuideContainer_ACU: () => null,
   snapshotChatMetadataFields_ACU: () => ({ fields: [] }), restoreChatMetadataFields_ACU: mocks.restoreMetadata,
   setChatScopedConfigContainer_ACU: (chat: any[], value: any) => {
@@ -37,6 +40,10 @@ vi.mock('../../../src/data/storage/chat-history', () => ({
     if (value) chat[0].TavernDB_ACU_InternalSheetGuide = value;
     else delete chat[0].TavernDB_ACU_InternalSheetGuide;
   },
+}));
+vi.mock('../../../src/service/runtime/state-manager', () => ({
+  get currentChatFileIdentifier_ACU() { return mocks.chatKey; },
+  getCurrentIsolationKey_ACU: () => mocks.isolationKey,
 }));
 vi.mock('../../../src/service/table/table-write-transaction', () => ({
   runTableWriteTransaction_ACU: (options: any, task: any) => mocks.transaction(options, task),
@@ -67,6 +74,9 @@ import { purgeCurrentChatDatabaseState_ACU } from '../../../src/service/chat/cha
 
 beforeEach(() => {
   vi.clearAllMocks(); mocks.saveStrict.mockResolvedValue(undefined);
+  mocks.chatIdentity = 'chat-1';
+  mocks.chatKey = 'purge-chat-key';
+  mocks.isolationKey = '';
   mocks.transaction.mockImplementation((_options: any, task: any) => task());
   mocks.deleteVector.mockResolvedValue(undefined); mocks.worldbookAvailable.mockReturnValue(false);
   mocks.getTarget.mockResolvedValue(null); mocks.getEntries.mockResolvedValue([]);
@@ -201,5 +211,75 @@ describe('purgeCurrentChatDatabaseState_ACU', () => {
     expect(result.saved).toBe(false);
     expect(mocks.loadOrCreate).not.toHaveBeenCalled();
     expect(mocks.reloadProvider).not.toHaveBeenCalled();
+  });
+
+  describe('步骤 4D 跨聊天回滚与禁止对新聊天补偿保存', () => {
+    it('保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并保存失败时，不恢复 metadata 污染新聊天且不做补偿保存', async () => {
+      const sharedChat: any[] = [
+        { is_user: false, name: '艾莉丝', mes: '原聊天首楼', TavernDB_ACU_Data: { sheet_0: {} }, TavernDB_ACU_ScopedConfig: { version: 1 } },
+      ];
+      mocks.chat = sharedChat;
+      const newChatSnapshot = [
+        { is_user: false, name: '鲍勃', mes: '新聊天首楼', TavernDB_ACU_Data: { sheet_new: {} } },
+      ];
+
+      mocks.saveStrict.mockImplementationOnce(async () => {
+        mocks.chatIdentity = 'chat-2';
+        sharedChat.splice(0, sharedChat.length, ...structuredClone(newChatSnapshot));
+        throw new Error('purge host down');
+      });
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(false);
+      expect(result.error).toContain('purge host down');
+      expect(result.error).toContain('聊天已切换');
+      expect(mocks.saveStrict).toHaveBeenCalledTimes(1);
+      expect(mocks.restoreMetadata).not.toHaveBeenCalled();
+      expect(sharedChat).toEqual(newChatSnapshot);
+      expect(mocks.clearRuntime).not.toHaveBeenCalled();
+      expect(mocks.loadOrCreate).not.toHaveBeenCalled();
+    });
+
+    it('仍在原聊天（含仅切换隔离标识）保存失败时，仍照常回滚内存与 metadata 并执行补偿保存', async () => {
+      mocks.chat = [{ is_user: false, name: '艾莉丝', mes: '原聊天正文', TavernDB_ACU_Data: { sheet_0: {} } }];
+      mocks.saveStrict.mockImplementationOnce(async () => {
+        mocks.isolationKey = 'iso-switched';
+        throw new Error('purge disk full');
+      }).mockResolvedValueOnce(undefined);
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(false);
+      expect(result.error).toContain('已回滚并严格保存恢复状态');
+      expect(result.error).toContain('purge disk full');
+      expect(mocks.chat[0].TavernDB_ACU_Data).toEqual({ sheet_0: {} });
+      expect(mocks.restoreMetadata).toHaveBeenCalledTimes(1);
+      expect(mocks.saveStrict).toHaveBeenCalledTimes(2);
+    });
+
+    it('保存成功后期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）时，不清空也不重建新聊天运行时', async () => {
+      const sharedChat: any[] = [
+        { is_user: false, name: '艾莉丝', mes: '原聊天首楼', TavernDB_ACU_Data: { sheet_0: {} } },
+      ];
+      mocks.chat = sharedChat;
+      const newChatSnapshot = [
+        { is_user: false, name: '鲍勃', mes: '新聊天首楼', TavernDB_ACU_Data: { sheet_new: {} } },
+      ];
+
+      mocks.saveStrict.mockImplementationOnce(async () => {
+        mocks.chatIdentity = 'chat-2';
+        sharedChat.splice(0, sharedChat.length, ...structuredClone(newChatSnapshot));
+      });
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(true);
+      expect(result.cleanupWarnings?.join(' ')).toContain('聊天已切换');
+      expect(mocks.clearRuntime).not.toHaveBeenCalled();
+      expect(mocks.loadOrCreate).not.toHaveBeenCalled();
+      expect(mocks.reloadProvider).not.toHaveBeenCalled();
+      expect(sharedChat).toEqual(newChatSnapshot);
+    });
   });
 });
