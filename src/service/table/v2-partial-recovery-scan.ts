@@ -2046,6 +2046,9 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
           }
 
           const resolveFinalKey = (rawKey: string): string => redirectReplaySheetKey_ACU(identity, rawKey);
+          const finalMergePairs = new Set(
+            (strictResult.identityMerges || []).map(remap => `${remap.fromKey}->${remap.toKey}`),
+          );
           const hiddenByKey = new Map<string, PreRootHiddenEvidence_ACU>();
           for (const [hiddenKey, hidden] of preRootHiddenBySheet) {
             const rk = resolveFinalKey(hiddenKey);
@@ -2103,8 +2106,16 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
               }
             }
 
-            const snapData = captureSink.get(m)?.data;
+            const snapResult = captureSink.get(m);
+            const snapData = snapResult?.data;
             if (snapData && isPlainObject_ACU(snapData)) {
+              const tempMergedKeys = new Set<string>();
+              for (const remap of snapResult?.identityMerges || []) {
+                if (!finalMergePairs.has(`${remap.fromKey}->${remap.toKey}`)) {
+                  tempMergedKeys.add(resolveFinalKey(remap.fromKey));
+                  tempMergedKeys.add(resolveFinalKey(remap.toKey));
+                }
+              }
               const presentKeys = new Set<string>();
               for (const rawKey of Object.keys(snapData).filter(isSheetKey_ACU)) {
                 const rawSheet = snapData[rawKey];
@@ -2113,6 +2124,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 presentKeys.add(rk);
                 trustedSeenAtOrAfterRootKeys.add(rk);
                 hiddenByKey.delete(rk);
+                if (tempMergedKeys.has(rk)) continue;
                 const fp = sheetChangeFingerprint_ACU(rawSheet as Sheet_ACU);
                 if (prevFingerprintByKey.get(rk) !== fp) {
                   prevFingerprintByKey.set(rk, fp);
@@ -2120,7 +2132,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 }
               }
               for (const prevKey of [...prevFingerprintByKey.keys()]) {
-                if (!presentKeys.has(prevKey)) prevFingerprintByKey.delete(prevKey);
+                if (!presentKeys.has(prevKey) && !tempMergedKeys.has(prevKey)) prevFingerprintByKey.delete(prevKey);
               }
             }
           }

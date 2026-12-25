@@ -6013,3 +6013,65 @@ describe('K3A 收口阻断 3：起点存档移除表的合法跳过与必要拦�
     expect(diagCorruptAtRoot.sheetsByKey.sheet_0.status).toBe('complete');
   });
 });
+
+describe('K3A 顺带修正：中间楼层短暂同名后改回，从未改过的表最后可用楼层不被误推后', () => {
+  beforeEach(resetHarness);
+
+  it('sheet_a 与 sheet_b 各自独立，第 1 楼 sheet_b 短暂改成与 sheet_a 同名、第 2 楼改回时，sheet_a 最后可用楼层仍为第 0 楼', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_a: makeSheet('角色表', [['1', '主角']], { uid: 'role_a', orderNo: 0 }),
+            sheet_b: makeSheet('背包', [['1', '木剑']], { uid: 'bag_b', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'temp-rename-floor1',
+          createdAt: 2,
+          source: 'manual_crud',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_b'],
+          changedSheetKeys: ['sheet_b'],
+          operations: [
+            { kind: 'meta_update', sheetKey: 'sheet_b', meta: { name: '角色表' } },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'rename-back-floor2',
+          createdAt: 3,
+          source: 'manual_crud',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_b'],
+          changedSheetKeys: ['sheet_b'],
+          operations: [
+            { kind: 'meta_update', sheetKey: 'sheet_b', meta: { name: '背包' } },
+          ],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).toBe('all_complete');
+    expect(diag.sheetsByKey.sheet_a.lastUsableMessageIndex).toBe(0);
+    expect(diag.sheetsByKey.sheet_a.lastUsableAiFloor).toBe(1);
+    expect(diag.sheetsByKey.sheet_a.data?.content).toEqual([['row_id', '名称'], ['1', '主角']]);
+    expect(diag.sheetsByKey.sheet_b.data?.name).toBe('背包');
+    expect(diag.sheetsByKey.sheet_b.data?.content).toEqual([['row_id', '名称'], ['1', '木剑']]);
+  });
+});
