@@ -2649,3 +2649,370 @@ describe('K3A 复核阻断 B4：同名归并识别冻结表且 merge 不得掩�
     expect(result.sheetsByKey.sheet_old.lastUsableMessageIndex).toBe(2);
   });
 });
+
+describe('K3A 复核阻断 B3/B5：统一内容完整性判据（解冻、隐藏与无法归属后新表）', () => {
+  beforeEach(resetHarness);
+
+  it('B3a：坏表遇到仅表头的 sheet_replace / legacy sheet_replace / data_replace 均应解冻并继续推进', async () => {
+    // 1) operation sheet_replace (manual_crud, 仅表头) -> row_upsert
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSheet('任务', [['1', '旧任务']], { uid: 'quest', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3a-corrupt-sheet1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'corrupt' as any }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3a-header-only-replace',
+          createdAt: 3,
+          source: 'manual_crud',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{
+            kind: 'sheet_replace',
+            sheetKey: 'sheet_1',
+            sheet: makeSheet('任务', [], { uid: 'quest', orderNo: 1 }),
+            reason: 'manual_crud',
+          }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3a-after-replace-upsert',
+          createdAt: 4,
+          source: 'manual_fill',
+          targetMessageIndex: 3,
+          aiFloor: 4,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '1', cells: ['1', '新任务'] }],
+        }],
+      }),
+    ];
+
+    const resOp = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(resOp.scan.unreadableRecordCount).toBe(1);
+    expect(resOp.completeSheetKeys).toEqual(['sheet_0', 'sheet_1']);
+    expect(resOp.sheetsByKey.sheet_1).toMatchObject({
+      status: 'complete',
+      hasTrustedData: true,
+      lastUsableMessageIndex: 3,
+      lastUsableAiFloor: 4,
+    });
+    expect(resOp.sheetsByKey.sheet_1.missingFromMessageIndex).toBeUndefined();
+    expect(resOp.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '新任务']]);
+
+    // 2) legacy patch sheet_replace (仅表头) -> row_upsert
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_1: makeSheet('任务', [['1', '旧任务']], { uid: 'quest', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3a-legacy-bad',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          patches: [{ kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'corrupt' as any }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3a-legacy-replace',
+          createdAt: 3,
+          source: 'manual_crud',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          patches: [{ kind: 'sheet_replace', sheetKey: 'sheet_1', sheet: makeSheet('任务', [], { uid: 'quest', orderNo: 0 }) }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3a-legacy-after',
+          createdAt: 4,
+          source: 'manual_fill',
+          targetMessageIndex: 3,
+          aiFloor: 4,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          patches: [{ kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '1', cells: ['1', '补丁新任务'] }],
+        }],
+      }),
+    ];
+
+    const resLegacy = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(resLegacy.completeSheetKeys).toEqual(['sheet_1']);
+    expect(resLegacy.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '补丁新任务']]);
+
+    // 3) data_replace (0 行) 解冻坏表
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_1: makeSheet('任务', [['1', '旧任务']], { uid: 'quest', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3a-dr-bad',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'corrupt' as any }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3a-dr-empty',
+          createdAt: 3,
+          source: 'import',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{
+            kind: 'data_replace',
+            reason: 'import',
+            data: makeTableData({
+              sheet_1: makeSheet('任务', [], { uid: 'quest', orderNo: 0 }),
+            }),
+          }],
+        }],
+      }),
+    ];
+
+    const resDr = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(resDr.completeSheetKeys).toEqual(['sheet_1']);
+    expect(resDr.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称']]);
+    expect(resDr.sheetsByKey.sheet_1.lastUsableMessageIndex).toBe(2);
+  });
+
+  it('B3b：坏表遇到仅表头的 schema_change sheet_hide 时，转 hidden 且移出 usableActiveTableData，同时保留原最后可用内容与冻结状态', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSheet('任务', [['1', '旧任务']], { uid: 'quest', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3b-corrupt-sheet1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'corrupt' as any }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'schema_change',
+            sheetKey: 'sheet_1',
+            data: makeSheet('任务', [], { uid: 'quest', orderNo: 1 }),
+            hideSourcePresetName: '切模板A',
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 2, afterSeq: 0 },
+          },
+        }],
+      }),
+    ];
+
+    const result = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(result.hiddenSheetKeys).toEqual(['sheet_1']);
+    expect(result.sheetsByKey.sheet_1).toMatchObject({
+      visibility: 'hidden',
+      isHidden: true,
+      status: 'partial',
+      hasTrustedData: true,
+      lastUsableMessageIndex: 0,
+      lastUsableAiFloor: 1,
+      missingFromMessageIndex: 1,
+      missingFromAiFloor: 2,
+      hideSourcePresetName: '切模板A',
+    });
+    expect(result.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '旧任务']]);
+    expect(Object.keys(result.usableActiveTableData || {}).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_0']);
+  });
+
+  it('B5：无法归属坏记录后，仅表头 sheet_replace 引入的新表可标 complete 并继续推进；仅表头 sheet_introduction 引入的新表标 partial 并冻结、补齐 missingFrom 与 unreadableRecords 且后续增量不推进', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      // 消息 1：logEntries 为 'corrupt'（无法归属坏记录）
+      aiMsg({ version: 2, logEntries: 'corrupt' }),
+      // 消息 2：分别用仅表头的 sheet_replace 和仅表头的 sheet_introduction 引入两张新表
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b5-replace-new',
+          createdAt: 3,
+          source: 'manual_crud',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_new_replace'],
+          changedSheetKeys: ['sheet_new_replace'],
+          operations: [{
+            kind: 'sheet_replace',
+            sheetKey: 'sheet_new_replace',
+            sheet: makeSheet('新替换表', [], { uid: 'new_rep', orderNo: 1 }),
+            reason: 'manual_crud',
+          }],
+        }],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 4,
+            reason: 'schema_change',
+            sheetKey: 'sheet_new_intro',
+            data: makeSheet('新引入表', [], { uid: 'new_intro', orderNo: 2 }),
+            timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 1 },
+          },
+        }],
+      }),
+      // 消息 3：对两张新表都做 row_upsert
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b5-after-upsert',
+          createdAt: 5,
+          source: 'manual_fill',
+          targetMessageIndex: 3,
+          aiFloor: 4,
+          filledSheetKeys: ['sheet_new_replace', 'sheet_new_intro'],
+          changedSheetKeys: ['sheet_new_replace', 'sheet_new_intro'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_new_replace', rowId: '1', cells: ['1', '替换后写入'] },
+            { kind: 'row_upsert', sheetKey: 'sheet_new_intro', rowId: '1', cells: ['1', '不应推进的写入'] },
+          ],
+        }],
+      }),
+    ];
+
+    const result = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(result.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+    expect(result.scan.canGuaranteeOtherSheetsIntact).toBe(false);
+
+    // 仅表头 sheet_replace 完整决定了内容 -> 可标 complete 并应用消息 3 增量
+    expect(result.completeSheetKeys).toEqual(['sheet_new_replace']);
+    expect(result.sheetsByKey.sheet_new_replace).toMatchObject({
+      status: 'complete',
+      affectedByUnattributableRecord: false,
+      lastUsableMessageIndex: 3,
+      lastUsableAiFloor: 4,
+    });
+    expect(result.sheetsByKey.sheet_new_replace.missingFromMessageIndex).toBeUndefined();
+    expect(result.sheetsByKey.sheet_new_replace.data?.content).toEqual([
+      ['row_id', '名称'],
+      ['1', '替换后写入'],
+    ]);
+
+    // 仅表头 sheet_introduction 不能完整决定内容 -> partial + 冻结 + 补齐 missingFrom 与 unreadableRecords + 消息 3 不推进
+    expect(result.partialSheetKeys).toEqual(['sheet_0', 'sheet_new_intro']);
+    expect(result.sheetsByKey.sheet_new_intro).toMatchObject({
+      status: 'partial',
+      affectedByUnattributableRecord: true,
+      lastUsableMessageIndex: 2,
+      lastUsableAiFloor: 3,
+      missingFromMessageIndex: 1,
+      missingFromAiFloor: 2,
+    });
+    expect(result.sheetsByKey.sheet_new_intro.unreadableRecords).toHaveLength(1);
+    expect(result.sheetsByKey.sheet_new_intro.unreadableRecords[0].messageIndex).toBe(1);
+    expect(result.sheetsByKey.sheet_new_intro.data?.content).toEqual([['row_id', '名称']]);
+  });
+});
