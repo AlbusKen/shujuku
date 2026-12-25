@@ -585,7 +585,6 @@ export async function configIdbSetCached_ACU(key: string, value: any): Promise<v
         if (!db) return;
         const tx = db.transaction(CONFIG_IDB_STORE_NAME_ACU, 'readwrite');
         await idbWriteRequest_ACU(tx, t => t.objectStore(CONFIG_IDB_STORE_NAME_ACU).put(value, key));
-        if (!configIdbCacheLoadFailed_ACU) notifyConfigIdbRecovered_ACU();
     } catch (e) {
         const causeName = extractSafeErrorName_ACU(e) || 'Error';
         logError_ACU(`[TavernStorage] IndexedDB 配置 set 失败 (cause=${causeName})`);
@@ -606,7 +605,6 @@ export async function configIdbRemoveCached_ACU(key: string): Promise<void> {
         if (!db) return;
         const tx = db.transaction(CONFIG_IDB_STORE_NAME_ACU, 'readwrite');
         await idbWriteRequest_ACU(tx, t => t.objectStore(CONFIG_IDB_STORE_NAME_ACU).delete(key));
-        if (!configIdbCacheLoadFailed_ACU) notifyConfigIdbRecovered_ACU();
     } catch (e) {
         const causeName = extractSafeErrorName_ACU(e) || 'Error';
         logError_ACU(`[TavernStorage] IndexedDB 配置 delete 失败 (cause=${causeName})`);

@@ -52,6 +52,9 @@ vi.mock('../../src/shared/idb-import-temp', () => ({
   isIndexedDbAvailable_ACU: mockIsIndexedDbAvailable,
   idbWriteRequest_ACU: vi.fn(async (_tx: any, fn: (tx: any) => any) => {
     const req = fn(_tx);
+    if (req && req.__delayPromise) {
+      await req.__delayPromise;
+    }
     if (req && req.__rejectError) {
       throw req.__rejectError;
     }
@@ -117,6 +120,7 @@ import {
   _resetTavernStorageState_ACU,
   configIdbCache_ACU,
   configIdbDeletedKeys_ACU,
+  configIdbRemoveCached_ACU,
   ensureConfigIdbCacheLoaded_ACU,
   initTavernSettingsBridge_ACU,
   retryConfigIdbCacheLoad_ACU,
@@ -150,6 +154,8 @@ interface FakeIdbController {
   data: Map<string, string>;
   errorName: string;
   secretMessage: string;
+  failPutKeys: Set<string>;
+  delayPutKeys: Map<string, Promise<void>>;
   install: () => void;
 }
 
@@ -159,6 +165,8 @@ function createFakeIdbController(initialEntries: Array<[string, string]> = []): 
     data: new Map(initialEntries),
     errorName: 'QuotaExceededError',
     secretMessage: 'sk-idb-secret-leak-99999',
+    failPutKeys: new Set<string>(),
+    delayPutKeys: new Map<string, Promise<void>>(),
     install() {
       mockTopLevelWindow.indexedDB = {
         open: () => {
@@ -197,13 +205,14 @@ function createFakeIdbController(initialEntries: Array<[string, string]> = []): 
                   return cursorReq;
                 },
                 put: (value: any, key: string) => {
-                  if (controller.mode === 'put-error') {
+                  const delayPromise = controller.delayPutKeys.get(key);
+                  if (controller.mode === 'put-error' || controller.failPutKeys.has(key)) {
                     const err = new Error(controller.secretMessage);
                     err.name = controller.errorName;
-                    return { __rejectError: err };
+                    return { __rejectError: err, ...(delayPromise ? { __delayPromise: delayPromise } : {}) };
                   }
                   controller.data.set(key, String(value));
-                  return { result: key };
+                  return { result: key, ...(delayPromise ? { __delayPromise: delayPromise } : {}) };
                 },
                 delete: (key: string) => {
                   if (controller.mode === 'put-error') {
@@ -487,5 +496,138 @@ describe('K3D：本地副本（IndexedDB）不可用但设置仍可保存到酒�
     // 即使随后保存普通设置成功，也不应把模板提示换成或叠加上较轻的本地副本提醒
     expect(saveSettings_ACU().saved).toBe(true);
     expect(getLocalCacheNotices()).toHaveLength(0);
+  });
+
+  it('同一次 saveSettings_ACU 中配置档写入失败、全局信息稍后写入成功，提醒仍在；之后删除其他键成功，提醒也仍在', async () => {
+    setupCompleteTavernNamespace();
+    const idb = createFakeIdbController();
+    idb.mode = 'ok';
+    idb.install();
+
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+    loadSettings_ACU();
+    expect(getLocalCacheNotices()).toHaveLength(0);
+
+    // 模拟同一次保存中配置档大键写入失败，而全局信息小键稍后写入成功
+    let releaseGlobalMetaPut!: () => void;
+    const globalMetaDelay = new Promise<void>((resolve) => { releaseGlobalMetaPut = resolve; });
+    idb.failPutKeys.add(getProfileSettingsKey_ACU(''));
+    idb.delayPutKeys.set(STORAGE_KEY_GLOBAL_META_ACU, globalMetaDelay);
+
+    settings_ACU.apiPresets.push({ name: '部分键写入失败预设' });
+    expect(saveSettings_ACU().saved).toBe(true);
+
+    // 等待配置档写入失败触发提醒，再放行全局信息写入成功
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(getLocalCacheNotices()).toHaveLength(1);
+    releaseGlobalMetaPut();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(getLocalCacheNotices()).toHaveLength(1);
+
+    // 之后删除其他键成功，尚未弹出的提醒仍保留
+    await configIdbRemoveCached_ACU('some_other_unrelated_key');
+    expect(getLocalCacheNotices()).toHaveLength(1);
+  });
+
+  it('浏览器无 IndexedDB（window.indexedDB 为空）但酒馆设置可用时，加载/保存提醒一次且重试不误撤回，未连接酒馆与缺少当前模板不误弹', async () => {
+    // 1. 酒馆配置完整且无 IndexedDB：加载后提醒一次，重试不撤回，重复加载和保存不再弹
+    setupCompleteTavernNamespace();
+    delete mockTopLevelWindow.indexedDB;
+    mockIsIndexedDbAvailable.mockReturnValue(false);
+
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+    loadSettings_ACU();
+    expect(getLocalCacheNotices()).toHaveLength(1);
+
+    // IndexedDB 仍不存在时，锁定态经 retrySettingsLoadAfterIdbFailure_ACU 重载成功后，
+    // 不得因为“无加载失败标记”把刚发出的提醒撤回
+    setSettingsStorageReadyForSave_ACU(false);
+    (settingsServiceModule as any)._set_settingsStorageReadyForSave_ACU(false);
+    await expect(retrySettingsLoadAfterIdbFailure_ACU('no_idb_retry_from_locked')).resolves.toEqual({ recovered: true });
+    expect(getLocalCacheNotices()).toHaveLength(1);
+
+    // 界面消费显示一次后，重复加载与保存均不再弹
+    expect(shiftNotice_ACU()?.text).toBe(LOCAL_CONFIG_CACHE_UNAVAILABLE_NOTICE_TEXT_ACU);
+    loadSettings_ACU();
+    const saveRes = saveSettings_ACU();
+    expect(saveRes.saved).toBe(true);
+    expect(saveRes.storageType).toBe('tavern');
+    expect(getLocalCacheNotices()).toHaveLength(0);
+
+    // 2. 启动期 IndexedDB 正常、保存前变为不可用：saveSettings_ACU 提醒一次且不触发 retrySettingsLoadAfterIdbFailure_ACU
+    resetAll();
+    setupCompleteTavernNamespace();
+    const idb = createFakeIdbController();
+    idb.mode = 'ok';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+    loadSettings_ACU();
+    expect(getLocalCacheNotices()).toHaveLength(0);
+
+    delete mockTopLevelWindow.indexedDB;
+    mockIsIndexedDbAvailable.mockReturnValue(false);
+    const saveWhenIdbGone = saveSettings_ACU();
+    expect(saveWhenIdbGone.saved).toBe(true);
+    expect(saveWhenIdbGone.storageType).toBe('tavern');
+    expect(getLocalCacheNotices()).toHaveLength(1);
+
+    // 3. 未连接酒馆且无 IndexedDB：不发这条提醒（保持原有 tavern_unavailable 保存警告）
+    resetAll();
+    delete mockTopLevelWindow.indexedDB;
+    mockIsIndexedDbAvailable.mockReturnValue(false);
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+    loadSettings_ACU();
+    expect(getLocalCacheNotices()).toHaveLength(0);
+    const disconnectedSave = saveSettings_ACU();
+    expect(disconnectedSave.saved).toBe(true);
+    expect(disconnectedSave.storageType).toBe('memory');
+    expect(disconnectedSave.code).toBe('tavern_unavailable');
+    expect(getLocalCacheNotices()).toHaveLength(0);
+
+    // 4. 缺少当前模板且无 IndexedDB（无法写入模板或缺少模板回退）：
+    //    当模板处于 read_failed 隔离态时仍只显示原有模板提示，不发本提醒
+    resetAll();
+    setupCompleteTavernNamespace({ includeTemplate: false });
+    const idbMissingTpl = createFakeIdbController();
+    idbMissingTpl.mode = 'open-error';
+    idbMissingTpl.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+    loadSettings_ACU();
+    expect(getNoticeHubSnapshot_ACU().notices.some((n) => n.text === TEMPLATE_READ_FAILED_NOTICE_TEXT_ACU)).toBe(true);
+    expect(getLocalCacheNotices()).toHaveLength(0);
+    mockIsIndexedDbAvailable.mockReturnValue(false);
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(getLocalCacheNotices()).toHaveLength(0);
+  });
+
+  it('尚未弹出的提醒被重试恢复撤回后，1.2 秒内回补同步写入再次失败时不被短期去重吞掉', async () => {
+    setupCompleteTavernNamespace();
+    const idb = createFakeIdbController();
+    idb.mode = 'open-error';
+    idb.install();
+
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+    loadSettings_ACU();
+    expect(getLocalCacheNotices()).toHaveLength(1);
+
+    // 降级期间保存一次，使配置键进入待回补队列 configIdbPendingSyncKeys_ACU
+    settings_ACU.apiPresets.push({ name: '待回补预设' });
+    expect(saveSettings_ACU().saved).toBe(true);
+    // 等待上述保存触发的后台重试（此时仍为 open-error）结束
+    await retrySettingsLoadAfterIdbFailure_ACU('settle_before_flush_fail');
+
+    // 紧接着（< 1.2 秒内）IndexedDB 可打开并读完游标（触发 onRecovered 撤回原提醒），
+    // 但紧随其后的回补写入 flushPendingConfigIdbWrites_ACU 失败（触发 onWriteFailure）
+    idb.mode = 'put-error';
+    await expect(retryConfigIdbCacheLoad_ACU()).resolves.toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    expect(getLocalCacheNotices()).toHaveLength(1);
   });
 });

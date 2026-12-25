@@ -72,7 +72,7 @@ function canShowLocalConfigCacheUnavailableNotice_ACU(): boolean {
     return getConfigStorage_ACU()?._isTavern === true;
 }
 
-function enqueueLocalConfigCacheUnavailableNotice_ACU(options: { bypassDedupe?: boolean } = {}): boolean {
+function enqueueLocalConfigCacheUnavailableNotice_ACU(): boolean {
     if (localConfigCacheNoticeState_ACU === 'shown') return false;
     if (pendingLocalConfigCacheNoticeId_ACU && hasQueuedNotice_ACU(pendingLocalConfigCacheNoticeId_ACU)) {
         return false;
@@ -81,7 +81,7 @@ function enqueueLocalConfigCacheUnavailableNotice_ACU(options: { bypassDedupe?: 
     const noticeId = notify_ACU('warning', LOCAL_CONFIG_CACHE_UNAVAILABLE_NOTICE_TEXT_ACU, {
         title: '本地配置副本',
         alwaysShowContent: true,
-        bypassDedupe: options.bypassDedupe === true,
+        bypassDedupe: true,
         onDisplayed: () => {
             localConfigCacheNoticeState_ACU = 'shown';
             pendingLocalConfigCacheNoticeId_ACU = null;
@@ -122,7 +122,7 @@ function cancelPendingLocalConfigCacheUnavailableNotice_ACU(): void {
 export function flushPendingLocalConfigCacheUnavailableNotice_ACU(): boolean {
     if (localConfigCacheNoticeState_ACU !== 'pending') return false;
     if (!canShowLocalConfigCacheUnavailableNotice_ACU()) return false;
-    return enqueueLocalConfigCacheUnavailableNotice_ACU({ bypassDedupe: true });
+    return enqueueLocalConfigCacheUnavailableNotice_ACU();
 }
 
 setConfigIdbStatusHandlers_ACU({
@@ -130,7 +130,7 @@ setConfigIdbStatusHandlers_ACU({
         scheduleLocalConfigCacheUnavailableNotice_ACU('idb_write_error');
     },
     onRecovered: () => {
-        if (!isConfigIdbCacheLoadFailed_ACU()) {
+        if (isIndexedDbAvailable_ACU() && !isConfigIdbCacheLoadFailed_ACU()) {
             cancelPendingLocalConfigCacheUnavailableNotice_ACU();
         }
     },
@@ -222,7 +222,7 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
             const recovered = !isConfigIdbCacheLoadFailed_ACU()
                 && settingsStorageReadyForSave_ACU
                 && !isProfileTemplateReadUnreadable_ACU(activeCode);
-            if (recovered) {
+            if (recovered && isIndexedDbAvailable_ACU()) {
                 cancelPendingLocalConfigCacheUnavailableNotice_ACU();
             }
             return { recovered };
@@ -235,7 +235,7 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
                 notifyChatConfigurationChanged_ACU('fill-mode');
             }
             const recovered = !isConfigIdbCacheLoadFailed_ACU() && settingsStorageReadyForSave_ACU;
-            if (recovered) {
+            if (recovered && isIndexedDbAvailable_ACU()) {
                 cancelPendingLocalConfigCacheUnavailableNotice_ACU();
             }
             return { recovered };
@@ -781,9 +781,14 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
           };
       }
       markSettingsFirstWriteCommitted_ACU();
-      if (!isLoadingSettingsFromStorage_ACU && isConfigIdbCacheLoadFailed_ACU()) {
-          scheduleLocalConfigCacheUnavailableNotice_ACU('save');
-          void retrySettingsLoadAfterIdbFailure_ACU('save_while_idb_degraded');
+      if (!isLoadingSettingsFromStorage_ACU) {
+          const idbLoadFailed = isConfigIdbCacheLoadFailed_ACU();
+          if (idbLoadFailed || !isIndexedDbAvailable_ACU()) {
+              scheduleLocalConfigCacheUnavailableNotice_ACU('save');
+          }
+          if (idbLoadFailed) {
+              void retrySettingsLoadAfterIdbFailure_ACU('save_while_idb_degraded');
+          }
       }
       return { saved: true, storageType: 'tavern', persistence: persistence.state, writeSeq: persistence.latestWriteSeq };
   } catch (error) {
@@ -1452,7 +1457,8 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
       });
       setSettingsStorageReadyForSave_ACU(true);
 
-      if (isLocalCacheDegraded && templateLoadResult.loaded !== 'read_failed_fallback') {
+      const isLocalCacheUnavailableForNotice = loadBackend === 'tavern' && (localIdbFailed || !isIndexedDbAvailable_ACU());
+      if (isLocalCacheUnavailableForNotice && templateLoadResult.loaded !== 'read_failed_fallback') {
           scheduleLocalConfigCacheUnavailableNotice_ACU('load');
       }
 

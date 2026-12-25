@@ -50,8 +50,6 @@ export interface NoticeTask_ACU {
   actions?: NoticeAction_ACU[];
   /** 业务错误码（如 CONTINUATION_PERSIST_FAILED）；调用方提供时才有该字段。 */
   code?: string;
-  /** 为 true 时即使桌宠未开启「显示真实工作内容」也直接展示正文，仅用于必须直出的提醒。 */
-  alwaysShowContent?: boolean;
 }
 
 export interface NoticeTaskOptions_ACU {
