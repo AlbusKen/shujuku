@@ -3016,3 +3016,542 @@ describe('K3A 复核阻断 B3/B5：统一内容完整性判据（解冻、隐藏
     expect(result.sheetsByKey.sheet_new_intro.data?.content).toEqual([['row_id', '名称']]);
   });
 });
+
+describe('K3A 复核阻断 B1：合法历史不得被误报', () => {
+  beforeEach(resetHarness);
+
+  it('B1a：data_replace 移除旧表换新表（同名同 DDL）且存在同名隐藏表时，活跃表别名不歧义，与严格回放一致', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_old: makeSqlSheet('背包', 'inv_tbl', [['1', '旧铁剑']], { uid: 'inv_old', orderNo: 0 }),
+            sheet_hid_old: makeSqlSheet('任务', 'quest_tbl', [['1', '旧任务']], { uid: 'quest_old', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1a-data-replace',
+          createdAt: 2,
+          source: 'import',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_new', 'sheet_quest_active'],
+          changedSheetKeys: ['sheet_new', 'sheet_quest_active'],
+          operations: [{
+            kind: 'data_replace',
+            reason: 'import',
+            data: makeTableData({
+              sheet_new: makeSqlSheet('背包', 'inv_tbl', [['1', '新铁剑']], { uid: 'inv_new', orderNo: 0 }),
+              sheet_quest_active: makeSqlSheet('任务', 'quest_tbl', [['1', '新任务']], { uid: 'quest_active', orderNo: 1 }),
+            }),
+          }],
+        }],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 1.5,
+            reason: 'schema_change',
+            sheetKey: 'sheet_hid_old',
+            data: makeSqlSheet('任务', 'quest_tbl', [['1', '旧任务']], { uid: 'quest_old', orderNo: 1 }),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1a-sql-insert',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_new', 'sheet_quest_active'],
+          changedSheetKeys: ['sheet_new', 'sheet_quest_active'],
+          operations: [
+            {
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_new',
+              tableName: 'inv_tbl',
+              statements: ["INSERT INTO inv_tbl (row_id, name) VALUES (2, '银剑')"],
+            },
+            {
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_quest_active',
+              tableName: 'quest_tbl',
+              statements: ["INSERT INTO quest_tbl (row_id, name) VALUES (2, '主线2')"],
+            },
+          ],
+        }],
+      }),
+    ];
+
+    const strict = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(strict).not.toBeNull();
+    expect(strict!.data.sheet_new.content).toEqual([['row_id', 'name'], ['1', '新铁剑'], ['2', '银剑']]);
+    expect(strict!.data.sheet_quest_active.content).toEqual([['row_id', 'name'], ['1', '新任务'], ['2', '主线2']]);
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.scan.unreadableRecordCount).toBe(0);
+    expect(diag.overallStatus).toBe('all_complete');
+    expect(diag.sheetsByKey.sheet_new.data?.content).toEqual(strict!.data.sheet_new.content);
+    expect(diag.sheetsByKey.sheet_quest_active.data?.content).toEqual(strict!.data.sheet_quest_active.content);
+  });
+
+  it('B1b：休眠表 sql_sheet_batch 在归属判断之前跳过，与严格回放一致不误报', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    const dormantSheet = {
+      uid: 'dormant',
+      name: '休眠表',
+      content: [['row_id', '']],
+      sourceData: {},
+      updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 5, skipFloors: 0, groupId: -1 },
+      exportConfig: {},
+      orderNo: 1,
+    };
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('背包', 'inv_tbl', [['1', '铁剑']], { orderNo: 0 }),
+            sheet_dormant: dormantSheet,
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1b-dormant-sql',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_dormant'],
+          changedSheetKeys: ['sheet_dormant'],
+          operations: [{
+            kind: 'sql_sheet_batch',
+            sheetKey: 'sheet_dormant',
+            tableName: 'dormant_tbl',
+            statements: ["INSERT INTO totally_unknown_dormant_tbl (row_id) VALUES (1)"],
+          }],
+        }],
+      }),
+    ];
+
+    const strict = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(strict).not.toBeNull();
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.scan.unreadableRecordCount).toBe(0);
+    expect(diag.overallStatus).toBe('all_complete');
+  });
+
+  it('B1c：ALTER TABLE RENAME TO、CREATE TABLE、CREATE/DROP INDEX、WITH AS MATERIALIZED 严格回放通过且扫描不误报', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('invtbl', 'invtbl', [['1', '铁剑']], { orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1c-legal-sql-variants',
+          createdAt: 2,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [
+            {
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_0',
+              tableName: 'invtbl',
+              statements: [
+                'CREATE INDEX IF NOT EXISTS idx_inv_name ON invtbl (name)',
+                'DROP INDEX IF EXISTS idx_inv_name',
+                "WITH cte AS MATERIALIZED (SELECT 2 AS id, '钢剑' AS nm) INSERT INTO invtbl (row_id, name) SELECT id, nm FROM cte",
+              ],
+            },
+            {
+              kind: 'sql_batch',
+              statements: [
+                'ALTER TABLE invtbl RENAME TO invtbl_bak',
+                'CREATE TABLE invtbl (row_id INTEGER PRIMARY KEY, name TEXT)',
+                'INSERT INTO invtbl (row_id, name) SELECT row_id, name FROM invtbl_bak',
+                'DROP TABLE invtbl_bak',
+              ],
+            },
+          ],
+        }],
+      }),
+    ];
+
+    const strict = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(strict).not.toBeNull();
+    expect(strict!.data.sheet_0.content).toEqual([['row_id', 'name'], ['1', '铁剑'], ['2', '钢剑']]);
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.scan.unreadableRecordCount).toBe(0);
+    expect(diag.overallStatus).toBe('all_complete');
+    expect(diag.sheetsByKey.sheet_0.data?.content).toEqual(strict!.data.sheet_0.content);
+  });
+
+  it('B1d：空文本 table_edit_dsl 与严格回放一致不记坏（含存在冻结表时）', async () => {
+    // 1) 无损坏：严格回放通过且扫描 0 坏记录
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1d-empty-dsl',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: [],
+          changedSheetKeys: [],
+          operations: [
+            { kind: 'table_edit_dsl', text: '' },
+            { kind: 'table_edit_dsl', text: '   \n\t  ' },
+          ],
+        }],
+      }),
+    ];
+
+    const strict = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(strict).not.toBeNull();
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.scan.unreadableRecordCount).toBe(0);
+    expect(diag.overallStatus).toBe('all_complete');
+
+    // 2) 存在冻结表时，空文本 table_edit_dsl 仍不得记坏或连带冻结完好表
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSheet('任务', [['1', '主线1']], { uid: 'quest', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1d-corrupt-sheet1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'corrupt' as any }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1d-empty-dsl-with-frozen',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: [],
+          changedSheetKeys: [],
+          operations: [{ kind: 'table_edit_dsl', text: '   ' }],
+        }],
+      }),
+    ];
+
+    const diagWithFrozen = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagWithFrozen.scan.unreadableRecordCount).toBe(1);
+    expect(diagWithFrozen.scan.canGuaranteeOtherSheetsIntact).toBe(true);
+    expect(diagWithFrozen.completeSheetKeys).toEqual(['sheet_0']);
+  });
+
+  it('B1e：已移除或已隐藏表的 row_upsert/row_delete/meta_update 按严格回放规则跳过，严格抛错或无基底缺表仍记坏', async () => {
+    // 1) 已被 data_replace 移除或 sheet_hide 隐藏的表：普通 row_upsert/row_delete/meta_update 跳过，严格回放通过
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_removed: makeSheet('待移除', [['1', '旧']], { uid: 'rem', orderNo: 1 }),
+            sheet_hidden: makeSheet('待隐藏', [['1', '藏']], { uid: 'hid', orderNo: 2 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1e-remove-and-hide',
+          createdAt: 2,
+          source: 'import',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [{
+            kind: 'data_replace',
+            reason: 'import',
+            data: makeTableData({
+              sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            }),
+          }],
+        }],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 1.5,
+            reason: 'schema_change',
+            sheetKey: 'sheet_hidden',
+            data: makeSheet('待隐藏', [['1', '藏']], { uid: 'hid', orderNo: 2 }),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1e-skip-removed-and-hidden',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_removed', 'sheet_hidden'],
+          changedSheetKeys: ['sheet_removed', 'sheet_hidden'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_removed', rowId: '2', cells: ['2', '跳过'] },
+            { kind: 'row_delete', sheetKey: 'sheet_removed', rowId: '1' },
+            { kind: 'meta_update', sheetKey: 'sheet_removed', meta: { name: '新名' } },
+            { kind: 'row_upsert', sheetKey: 'sheet_hidden', rowId: '2', cells: ['2', '跳过隐藏'] },
+          ],
+        }],
+      }),
+    ];
+
+    const strictSkip = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(strictSkip).not.toBeNull();
+
+    const diagSkip = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagSkip.scan.unreadableRecordCount).toBe(0);
+    expect(diagSkip.overallStatus).toBe('all_complete');
+
+    // 2) 严格回放会抛错的情形：对已移除表做空 row_id 的 row_upsert 删除 -> 严格回放抛错，扫描仍记坏
+    h.chat.push(aiMsg({
+      version: 2,
+      logEntries: [{
+        seq: 1,
+        entryId: 'b1e-empty-rowid-delete-throw',
+        createdAt: 4,
+        source: 'manual_fill',
+        targetMessageIndex: 3,
+        aiFloor: 4,
+        filledSheetKeys: ['sheet_removed'],
+        changedSheetKeys: ['sheet_removed'],
+        operations: [
+          { kind: 'row_upsert', sheetKey: 'sheet_removed', rowId: '1', cells: ['', '触发删除抛错'] },
+        ],
+      }],
+    }));
+    await expect(loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    })).rejects.toThrow(/row_upsert/);
+
+    const diagThrow = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagThrow.scan.unreadableRecordCount).toBe(1);
+    expect(diagThrow.scan.records[0]).toMatchObject({
+      messageIndex: 3,
+      attribution: 'single_sheet',
+      sheetKeys: ['sheet_removed'],
+      operationKind: 'row_upsert',
+    });
+
+    // 3) 从未有可信基底的幽灵表（非可信移除/隐藏）：必须记坏，不得放过
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1e-missing-base-ghost',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_ghost'],
+          changedSheetKeys: ['sheet_ghost'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_ghost', rowId: '1', cells: ['1', '无基底写入'] },
+          ],
+        }],
+      }),
+    ];
+    const diagGhost = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagGhost.scan.unreadableRecordCount).toBe(1);
+    expect(diagGhost.scan.records[0]).toMatchObject({
+      messageIndex: 1,
+      attribution: 'single_sheet',
+      sheetKeys: ['sheet_ghost'],
+    });
+  });
+
+  it('B1f：存在冻结表时，sql_sheet_batch 无法静态归属但能证明不涉及冻结表时可试执行并按导出差异更新，涉及冻结表时不得试执行', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('背包', 'inv_tbl', [['1', '铁剑']], { orderNo: 0 }),
+            sheet_1: makeSqlSheet('任务', 'quest_tbl', [['1', '初探']], { orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      // 消息 1：损坏 sheet_1
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1f-corrupt-sheet1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{
+            kind: 'sql_sheet_batch',
+            sheetKey: 'sheet_1',
+            tableName: 'quest_tbl',
+            statements: ["INSERT INTO quest_tbl (row_id, missing_col) VALUES (2, '坏')"],
+          }],
+        }],
+      }),
+      // 消息 2：对完好表 sheet_0 执行含 CREATE TABLE 的 sql_sheet_batch（不涉及冻结的 quest_tbl）
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1f-disjoint-try-exec',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [{
+            kind: 'sql_sheet_batch',
+            sheetKey: 'sheet_0',
+            tableName: 'inv_tbl',
+            statements: [
+              'CREATE TEMP TABLE temp_extra_tbl (row_id INTEGER PRIMARY KEY, name TEXT)',
+              "INSERT INTO temp_extra_tbl (row_id, name) VALUES (2, '试执行银剑')",
+              'INSERT INTO inv_tbl (row_id, name) SELECT row_id, name FROM temp_extra_tbl',
+              'DROP TABLE temp_extra_tbl',
+            ],
+          }],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.scan.unreadableRecordCount).toBe(1);
+    expect(diag.scan.canGuaranteeOtherSheetsIntact).toBe(true);
+    expect(diag.sheetsByKey.sheet_0.status).toBe('complete');
+    expect(diag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', 'name'], ['1', '铁剑'], ['2', '试执行银剑']]);
+    expect(diag.sheetsByKey.sheet_1.status).toBe('partial');
+  });
+});

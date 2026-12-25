@@ -148,10 +148,11 @@ export function decodeSqlIdentifier_ACU(value: unknown): string {
 }
 
 /**
- * 只读收集单条 SQL 语句引用的全部表名（去重，排除 CTE 临时名）。
- * 复用本模块的 tokens / mutationTarget / cteScopes / references 词法与范围规则，
- * 同时支持 CREATE / ALTER / DROP TABLE 等 DDL 语句。
- * 语句词法非法或未提取到任何表名时返回 null。
+ * 只读收集单条 SQL 语句引用的全部表名（去重，排除 CTE 临时名，支持 AS [NOT] MATERIALIZED）。
+ * 复用本模块的词法与范围规则，同时支持 CREATE / ALTER / DROP TABLE 与 CREATE / DROP INDEX。
+ * - `ALTER TABLE old RENAME TO new` 仅返回原表 `old`，不要求新名事先存在；
+ * - `DROP INDEX` 返回 `[]`（合法 DDL 但不引用具体表名）；
+ * - 语句词法非法或无法识别时返回 `null`。
  */
 export function collectSqlStatementTableReferences_ACU(statement: string): string[] | null {
   let values: Token_ACU[];
@@ -162,11 +163,85 @@ export function collectSqlStatementTableReferences_ACU(statement: string): strin
   }
   if (values.length === 0) return null;
 
+  const collectScanCteScopes = (vals: Token_ACU[]): CteScope_ACU[] => {
+    const result: CteScope_ACU[] = [];
+    for (let withIndex = 0; withIndex < vals.length; withIndex += 1) {
+      const withToken = vals[withIndex];
+      if (!keyword(withToken, 'WITH')) continue;
+      const depth = withToken.depth;
+      let index = withIndex + 1;
+      if (keyword(vals[index], 'RECURSIVE')) index += 1;
+      const names: string[] = [];
+      let valid = false;
+      while (vals[index]) {
+        const name = vals[index];
+        if (!name || name.depth !== depth) break;
+        index += 1;
+        if (vals[index]?.depth === depth + 1) {
+          const columnDepth = vals[index].depth;
+          while (vals[index] && vals[index].depth >= columnDepth) index += 1;
+        }
+        if (!keyword(vals[index], 'AS')) break;
+        names.push(name.value.toLowerCase());
+        index += 1;
+        if (keyword(vals[index], 'NOT') && keyword(vals[index + 1], 'MATERIALIZED')) index += 2;
+        else if (keyword(vals[index], 'MATERIALIZED')) index += 1;
+        if (!vals[index] || vals[index].depth !== depth + 1) break;
+        const definitionDepth = vals[index].depth;
+        while (vals[index] && vals[index].depth >= definitionDepth) index += 1;
+        valid = true;
+        if (!vals[index]?.commaBefore || vals[index].depth !== depth) break;
+      }
+      if (!valid) continue;
+      const end = vals.findIndex((token, tokenIndex) => tokenIndex > index && token.depth < depth);
+      for (const name of names) result.push({ name, depth, start: withIndex, end: end < 0 ? vals.length : end });
+    }
+    return result;
+  };
+
+  const collectRefsWithMaterializedCte = (sql: string, vals: Token_ACU[], target: Token_ACU): Token_ACU[] => {
+    const result = new Map<number, Token_ACU>([[target.start, target]]);
+    const scopes = collectScanCteScopes(vals);
+    const terminators = new Set(['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'UNION', 'EXCEPT', 'INTERSECT', 'WINDOW', 'RETURNING', 'VALUES', 'SET']);
+    const fromDepths = new Set<number>();
+    for (let index = 0; index < vals.length; index += 1) {
+      const token = vals[index];
+      const value = token.quote === null ? token.value.toUpperCase() : '';
+      if (terminators.has(value)) fromDepths.delete(token.depth);
+      if (value === 'FROM') fromDepths.add(token.depth);
+      if (value === 'FROM' || value === 'JOIN') {
+        const reference = qualifiedTail(sql, vals, index + 1);
+        if (reference && reference.depth === token.depth && !isCteReference(vals, reference, scopes)) result.set(reference.start, reference);
+      } else if (token.commaBefore && fromDepths.has(token.depth) && !isCteReference(vals, token, scopes)) {
+        result.set(token.start, token);
+      }
+    }
+    return [...result.values()];
+  };
+
   const first = values[0];
   if (keyword(first, 'CREATE') || keyword(first, 'ALTER') || keyword(first, 'DROP')) {
     let idx = 1;
-    if (keyword(first, 'CREATE') && (keyword(values[idx], 'TEMP') || keyword(values[idx], 'TEMPORARY'))) {
-      idx += 1;
+    if (keyword(first, 'CREATE')) {
+      if (keyword(values[idx], 'TEMP') || keyword(values[idx], 'TEMPORARY')) idx += 1;
+      if (keyword(values[idx], 'UNIQUE')) idx += 1;
+    }
+    if (keyword(values[idx], 'INDEX')) {
+      if (keyword(first, 'DROP')) {
+        // DROP INDEX [IF EXISTS] idx_name：不直接携带表名，返回空数组表示合法无表引用语句。
+        let dropIdx = idx + 1;
+        if (keyword(values[dropIdx], 'IF') && keyword(values[dropIdx + 1], 'EXISTS')) dropIdx += 2;
+        return qualifiedTail(statement, values, dropIdx) ? [] : null;
+      }
+      if (keyword(first, 'CREATE')) {
+        for (let i = idx + 1; i < values.length; i += 1) {
+          if (values[i].depth === 0 && keyword(values[i], 'ON')) {
+            const onTarget = qualifiedTail(statement, values, i + 1);
+            return onTarget ? [onTarget.value] : null;
+          }
+        }
+      }
+      return null;
     }
     if (!keyword(values[idx], 'TABLE')) return null;
     idx += 1;
@@ -177,22 +252,14 @@ export function collectSqlStatementTableReferences_ACU(statement: string): strin
     }
     const ddlTarget = qualifiedTail(statement, values, idx);
     if (!ddlTarget) return null;
-    const refs = references(statement, values, ddlTarget);
+    const refs = collectRefsWithMaterializedCte(statement, values, ddlTarget);
     const names = new Set<string>(refs.map(token => token.value));
-    if (keyword(first, 'ALTER')) {
-      for (let i = idx + 1; i < values.length - 1; i += 1) {
-        if (keyword(values[i], 'RENAME') && keyword(values[i + 1], 'TO')) {
-          const renamed = qualifiedTail(statement, values, i + 2);
-          if (renamed) names.add(renamed.value);
-        }
-      }
-    }
     return names.size > 0 ? [...names] : null;
   }
 
   const target = mutationTarget(statement, values);
   if (!target) return null;
-  const tableReferences = references(statement, values, target);
+  const tableReferences = collectRefsWithMaterializedCte(statement, values, target);
   if (tableReferences.length === 0) return null;
   return [...new Set(tableReferences.map(token => token.value))];
 }
