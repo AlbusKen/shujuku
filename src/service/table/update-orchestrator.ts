@@ -225,7 +225,8 @@ function collectManualRefillSummaryVectorCleanup_ACU(targetMessageIndices: numbe
                     if (!sourceTableKeySet.has(sheetKey)) continue;
                     const extracted = extractRowIdsFromSqlSheetBatch_ACU(operation);
                     if (!extracted.ok) {
-                        markReplaceAll([sheetKey], `纪要表 ${sheetKey} 的 sql_sheet_batch 无法精确提取历史 row_id（${extracted.error}），降级为使旧索引失效并整表重建。`);
+                        const extractedError = 'error' in extracted ? extracted.error : '无法提取 row_id';
+                        markReplaceAll([sheetKey], `纪要表 ${sheetKey} 的 sql_sheet_batch 无法精确提取历史 row_id（${extractedError}），降级为使旧索引失效并整表重建。`);
                         continue;
                     }
                     extracted.rowIds.forEach((rowId) => removedRowIdsBySourceTable.get(sheetKey)!.add(rowId));
@@ -5894,7 +5895,7 @@ function restoreManualRefillPreCleanupBackup_ACU(
             delete tagData.storageFrame.summaryVectorIndexFrame;
             continue;
         }
-        tagData.storageFrame.summaryVectorIndexFrame = cloneJsonValue_ACU(item.summaryVectorIndexFrame);
+        tagData.storageFrame.summaryVectorIndexFrame = cloneJsonValue_ACU(item.summaryVectorIndexFrame) as any;
     }
 }
 
@@ -6562,8 +6563,9 @@ export async function orchestrateManualUpdate_ACU(
                 currentIsolationKey,
             );
             if (!vectorPublishResult.ok) {
-                logError_ACU('[Manual Refill] 清理后无法使旧交火索引失效:', vectorPublishResult.error);
-                return await failManualRefillSession(vectorPublishResult.error);
+                const publishError = 'error' in vectorPublishResult ? vectorPublishResult.error : '手动重填清理后无法使旧纪要向量索引失效。';
+                logError_ACU('[Manual Refill] 清理后无法使旧交火索引失效:', publishError);
+                return await failManualRefillSession(publishError);
             }
             if (vectorPublishResult.warning) {
                 postCommitWarnings.push(vectorPublishResult.warning);
