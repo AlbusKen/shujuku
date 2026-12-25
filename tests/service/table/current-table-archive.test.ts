@@ -1748,6 +1748,93 @@ describe('K1 安全改写、保存失败回滚与切聊保护（seq-safe-rewrite
     expect(h.chat[2].mes).toBe('保存 await 期间新发的用户消息');
   });
 
+  it('复核阻断 2：无真实 chatId 且首楼相同的两个聊天在保存期间或重载期间切换时，须返回 scopeChanged=true 且不在新聊天上重载', async () => {
+    const sharedGreeting = { is_user: false, name: '艾莉丝', send_date: '2026-12-25 10:00', mes: '完全相同的开场白' };
+    const buildChatA = () => [
+      {
+        ...sharedGreeting,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) }, logEntries: [] },
+          },
+        },
+      },
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 's1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }],
+        },
+      }),
+    ];
+    const buildChatB = () => [
+      { ...sharedGreeting },
+      { is_user: false, mes: '聊天B的第二楼（无新存档）' },
+    ];
+
+    // (1) 保存期间切换到无 chatId 且首楼相同的聊天 B -> 返回 scopeChanged=true、scopeChangeKind='chat'，且不调用 reloadStorageProvider
+    h.storageMode = 'sqlite';
+    h.scope.chatKey = '';
+    h.scope.hostChatId = '';
+    h.chat = buildChatA();
+    const p1 = await prepareCurrentTableArchive_ACU();
+    expect(p1.status).toBe('ready');
+    h.save.mockImplementationOnce(async () => {
+      h.chat = buildChatB();
+    });
+    const r1 = await commitPreparedCurrentTableArchive_ACU(p1.planId!);
+    expect(r1).toMatchObject({
+      status: 'committed_postcondition_failed',
+      scopeChanged: true,
+      scopeChangeKind: 'chat',
+    });
+    expect(h.reload).not.toHaveBeenCalled();
+
+    // (2) 重载期间切换到无 chatId（'__host_without_chat_id__' 场景）且首楼相同的聊天 B -> 返回 scopeChanged=true、scopeChangeKind='chat'
+    resetHarness();
+    h.storageMode = 'sqlite';
+    h.scope.chatKey = '';
+    h.scope.hostChatId = '';
+    h.chat = buildChatA();
+    const p2 = await prepareCurrentTableArchive_ACU();
+    expect(p2.status).toBe('ready');
+    h.reload.mockImplementationOnce(async () => {
+      h.chat = buildChatB();
+    });
+    const r2 = await commitPreparedCurrentTableArchive_ACU(p2.planId!);
+    expect(r2).toMatchObject({
+      status: 'committed_postcondition_failed',
+      scopeChanged: true,
+      scopeChangeKind: 'chat',
+    });
+    expect(h.reload).toHaveBeenCalledTimes(1);
+
+    // (3) 对照：无真实 chatId 时，同一聊天重载后深拷贝替换数组（含刚写入的目标楼层）仍须判为同一聊天并 committed
+    resetHarness();
+    h.storageMode = 'sqlite';
+    h.scope.chatKey = '';
+    h.scope.hostChatId = '';
+    h.chat = buildChatA();
+    const p3 = await prepareCurrentTableArchive_ACU();
+    expect(p3.status).toBe('ready');
+    h.reload.mockImplementationOnce(async () => {
+      h.chat = JSON.parse(JSON.stringify(h.chat));
+    });
+    const r3 = await commitPreparedCurrentTableArchive_ACU(p3.planId!);
+    expect(r3.status).toBe('committed');
+    expect(r3.scopeChanged).toBeUndefined();
+    expect(h.reload).toHaveBeenCalledTimes(1);
+  });
+
   it('提交前切换聊天或隔离标识零写入；保存失败期间切聊不污染新聊天内存；保存后切聊不触发 SQLite 重载', async () => {
     const buildChat = () => [
       aiMsg({ version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) }, logEntries: [] }, {}, { name: '艾莉丝', send_date: '2026-12-25 10:00', mes: '原聊天首楼' }),

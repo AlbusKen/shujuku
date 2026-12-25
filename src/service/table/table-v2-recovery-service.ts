@@ -259,14 +259,54 @@ function currentScopeMatches_ACU(plan: ScopedRewritePlan_ACU): boolean {
   return liveChat === plan.chat
     && chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
 }
+interface PostSaveChatAnchor_ACU {
+  expectedChatLength: number;
+  writtenFloors: Array<{
+    messageIndex: number;
+    isUser: boolean;
+    isolatedDataSerialized: string;
+  }>;
+}
+
+function hasRealChatIdentity_ACU(scope: ChatOperationScopeSnapshot_ACU): boolean {
+  const id = String(scope.storageIdentity || '').trim();
+  return id.length > 0 && id !== '__host_without_chat_id__';
+}
+
+function liveChatMatchesPostSaveAnchor_ACU(
+  plan: ScopedRewritePlan_ACU,
+  liveChat: any[],
+  anchor?: PostSaveChatAnchor_ACU,
+): boolean {
+  if (liveChat === plan.chat) return true;
+  if (hasRealChatIdentity_ACU(plan.scope)) return true;
+  if (!anchor || liveChat.length !== anchor.expectedChatLength || anchor.writtenFloors.length === 0) {
+    return false;
+  }
+  for (const floor of anchor.writtenFloors) {
+    const liveMsg = liveChat[floor.messageIndex];
+    if (!liveMsg || typeof liveMsg !== 'object') return false;
+    if (Boolean(liveMsg.is_user) !== floor.isUser) return false;
+    if (serializeOptionalFieldForCompare_ACU(liveMsg.TavernDB_ACU_IsolatedData) !== floor.isolatedDataSerialized) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * 宿主保存后 / 运行时重载前后的作用域核对：不再强求数组对象引用 === plan.chat，
- * 避免同一聊天重载后更换 chat 数组或克隆消息对象时被误判为「已切换聊天」；
- * 真正切换聊天或隔离标识仍由 chatOperationScopeMatches_ACU 严格拦截。
+ * 宿主保存后 / 运行时重载前后的作用域核对：
+ * - 有真实 chatId 时允许同一聊天重载更换数组引用，由 chatOperationScopeMatches_ACU 判别是否切聊；
+ * - 无真实 chatId（storageIdentity 为空或 '__host_without_chat_id__'）且 liveChat !== plan.chat 时，
+ *   除首楼指纹外还须核对聊天长度与刚写入目标楼层内容在 liveChat 对应位置一致，防止首楼相同的两聊天切换漏判。
  */
-function currentScopeMatchesAfterSave_ACU(plan: ScopedRewritePlan_ACU): boolean {
+function currentScopeMatchesAfterSave_ACU(
+  plan: ScopedRewritePlan_ACU,
+  anchor?: PostSaveChatAnchor_ACU,
+): boolean {
   const liveChat = getChatArray_ACU();
-  return chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
+  return chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU())
+    && liveChatMatchesPostSaveAnchor_ACU(plan, liveChat, anchor);
 }
 /**
  * 仅核对当前活跃聊天是否仍是计划捕获的原聊天（忽略隔离标识变化）。
@@ -278,9 +318,13 @@ function currentChatMatchesPlan_ACU(plan: ScopedRewritePlan_ACU): boolean {
   return liveChat === plan.chat
     && chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey);
 }
-function currentChatMatchesAfterSave_ACU(plan: ScopedRewritePlan_ACU): boolean {
+function currentChatMatchesAfterSave_ACU(
+  plan: ScopedRewritePlan_ACU,
+  anchor?: PostSaveChatAnchor_ACU,
+): boolean {
   const liveChat = getChatArray_ACU();
-  return chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey);
+  return chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey)
+    && liveChatMatchesPostSaveAnchor_ACU(plan, liveChat, anchor);
 }
 function getFrames_ACU(chat: any[], isolationKey: string): Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> {
   const frames: Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> = [];
@@ -1599,6 +1643,8 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
     return failure(changedBeforeLock);
   }
 
+  let postSaveAnchor: PostSaveChatAnchor_ACU | undefined;
+
   const commitResult = await runTableWriteTransaction_ACU<V2RecoveryCommitResult_ACU & Partial<TExtra>>({
     source: 'system',
     reason: config.reason,
@@ -1694,6 +1740,14 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
             else delete floorSnap.message[fieldChange.field];
           }
         }
+        postSaveAnchor = {
+          expectedChatLength: plan.chat.length,
+          writtenFloors: affectedFloorSnapshots.map(floorSnap => ({
+            messageIndex: floorSnap.messageIndex,
+            isUser: Boolean(floorSnap.message?.is_user),
+            isolatedDataSerialized: serializeOptionalFieldForCompare_ACU(floorSnap.message?.TavernDB_ACU_IsolatedData),
+          })),
+        };
         const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
           beforeChat: swipeBeforeChat,
           afterChat: plan.chat,
@@ -1759,8 +1813,8 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
         hostSaved = true;
 
         config.deletePlan();
-        if (!currentScopeMatchesAfterSave_ACU(plan)) {
-          const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan) ? 'isolation' : 'chat';
+        if (!currentScopeMatchesAfterSave_ACU(plan, postSaveAnchor)) {
+          const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan, postSaveAnchor) ? 'isolation' : 'chat';
           return {
             ...extraFields,
             status: 'committed_postcondition_failed',
@@ -1789,8 +1843,8 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
   const expectedStorageMode = getCurrentStorageMode();
   try {
     if (expectedStorageMode === 'sqlite') {
-      if (!currentScopeMatchesAfterSave_ACU(plan)) {
-        const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan) ? 'isolation' : 'chat';
+      if (!currentScopeMatchesAfterSave_ACU(plan, postSaveAnchor)) {
+        const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan, postSaveAnchor) ? 'isolation' : 'chat';
         return {
           ...commitResult,
           status: 'committed_postcondition_failed',
@@ -1804,8 +1858,8 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
         throw new Error('SQLite 运行时重载后已静默回退到 native provider。');
       }
     }
-    if (!currentScopeMatchesAfterSave_ACU(plan)) {
-      const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan) ? 'isolation' : 'chat';
+    if (!currentScopeMatchesAfterSave_ACU(plan, postSaveAnchor)) {
+      const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan, postSaveAnchor) ? 'isolation' : 'chat';
       return {
         ...commitResult,
         status: 'committed_postcondition_failed',
