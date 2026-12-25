@@ -1129,5 +1129,99 @@ describe('table-v2-recovery-service', () => {
     });
   });
 
+  it('缺口 6：temporary_sheet_anchor_convergence 在多帧聊天收敛时会把更早 full checkpoint 降级为 seq<=0 的 checkpoint_fallback，避免造成双根且不覆盖已有非空 recoveryBackup', async () => {
+    const template = {
+      mate: { type: 'acu', version: 1 },
+      sheet_global: {
+        uid: 'global_state',
+        name: '全局数据表',
+        content: [['row_id', 'cur_time']],
+        sourceData: { ddl: 'CREATE TABLE global_state (row_id INTEGER PRIMARY KEY, cur_time TEXT);' },
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    } as any;
+    const preExistingBackup = {
+      version: 1 as const,
+      createdAt: 50,
+      recoveryKind: 'repaired_full_checkpoint' as const,
+      sourceMessageIndex: 0,
+      storageFrame: frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '更早备份']]) }),
+    };
+    const rootFrame = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑']]) });
+    const laterFrame = frame(undefined, [{
+      seq: 1,
+      entryId: 'temp-anchor-floor-1',
+      createdAt: 2,
+      source: 'manual_crud',
+      targetMessageIndex: 1,
+      aiFloor: 2,
+      filledSheetKeys: ['sheet_global'],
+      changedSheetKeys: ['sheet_global'],
+      groupKeys: [],
+      operations: [{
+        kind: 'sql_sheet_batch',
+        sheetKey: 'sheet_global',
+        tableName: 'quanjushujubiao',
+        statements: ["INSERT INTO quanjushujubiao (row_id, cur_time) VALUES (1, '2026-08-07 00:20')"],
+        reason: 'system',
+      }],
+    }]);
+    h.chat = [
+      {
+        is_user: false,
+        TavernDB_ACU_ScopedConfig: {
+          version: 1,
+          template: { '': { mode: 'chat_override', isolationKey: '', templateStr: JSON.stringify(template) } },
+        },
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: rootFrame,
+            recoveryBackup: preExistingBackup,
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: laterFrame,
+          },
+        },
+      },
+    ];
+
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.status).toBe('recoverable_temporary_sheet_anchor');
+    expect(prepared.sourceMessageIndex).toBe(1);
+
+    const committed = await commitPreparedV2Recovery_ACU(prepared.planId!);
+    expect(committed.status).toBe('committed');
+
+    // 只有一个 full checkpoint，位于楼层 1
+    const tag0 = h.chat[0].TavernDB_ACU_IsolatedData[''];
+    const tag1 = h.chat[1].TavernDB_ACU_IsolatedData[''];
+    expect(tag0.storageFrame.checkpoint).toBeUndefined();
+    expect(tag0.storageFrame.logEntries[0].seq).toBeLessThanOrEqual(0);
+    expect(tag0.storageFrame.logEntries[0].operations[0]).toMatchObject({
+      kind: 'data_replace',
+      reason: 'checkpoint_fallback',
+    });
+    // 原有非空 recoveryBackup 不被覆盖，新备份追加到 recoveryBackupHistory
+    expect(tag0.recoveryBackup).toEqual(preExistingBackup);
+    expect(tag0.recoveryBackupHistory).toHaveLength(1);
+    expect(tag0.recoveryBackupHistory[0].storageFrame).toEqual(rootFrame);
+
+    expect(tag1.storageFrame.checkpoint).toMatchObject({ kind: 'full', reason: 'integrity_repair' });
+    expect(tag1.recoveryBackup.storageFrame).toEqual(laterFrame);
+
+    // 再次诊断必须健康（非 redundant_full_checkpoint）
+    const afterDiagnosis = await prepareV2Recovery_ACU();
+    expect(afterDiagnosis.status).toBe('healthy');
+  });
+
 });
 

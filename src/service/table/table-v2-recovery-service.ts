@@ -22,12 +22,14 @@ import {
   applyCompatTransitionPlacementsToChat_ACU,
   buildCompatTransitionFixationPlan_ACU,
   collectCompatTransitionAffectedIndices_ACU,
+  collectScheduleSummaryFromFramesV2_ACU,
   flushPendingCompatTransitionFixations_ACU,
   loadTableStateFromFramesV2Detailed_ACU,
   type CompatTransitionPlacement_ACU,
   type TableReplayCompatibilityRepairV2_ACU,
 } from './storage-frame-v2-replay';
-import type { TableMutationOperationV2_ACU, TablePatchV2_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
+import { assertSingleActiveFullCheckpointV2_ACU } from './storage-frame-v2-persist';
+import type { TableMutationLogEntryV2_ACU, TableMutationOperationV2_ACU, TablePatchV2_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { frameHasSheetTimelineArtifacts_ACU } from './storage-frame-v2-sheet-events';
 
@@ -618,6 +620,135 @@ function planAffectedFramesUnchanged_ACU(plan: RecoveryPlan_ACU): string | null 
   }
   return null;
 }
+function attachRecoveryBackupPreservingExisting_ACU(
+  tagData: Record<string, any>,
+  newBackup: TableV2RecoveryBackup_ACU,
+): void {
+  const existing = tagData.recoveryBackup;
+  if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+    const history = Array.isArray(tagData.recoveryBackupHistory)
+      ? clone_ACU(tagData.recoveryBackupHistory)
+      : [];
+    history.push(clone_ACU(newBackup));
+    tagData.recoveryBackupHistory = history;
+    return;
+  }
+  tagData.recoveryBackup = clone_ACU(newBackup);
+}
+
+function downgradeFullCheckpointToFallbackOnMessage_ACU(
+  chat: any[],
+  isolationKey: string,
+  messageIndex: number,
+  options: {
+    createdAt: number;
+    recoveryKind: TableV2RecoveryBackup_ACU['recoveryKind'];
+    sourceMessageIndex: number;
+  },
+): boolean {
+  const message = chat[messageIndex];
+  if (!message || message.is_user) return false;
+  const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+  if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) return false;
+  const rawFrame = tagData.storageFrame as Record<string, any> | undefined;
+  if (!rawFrame || typeof rawFrame !== 'object' || Array.isArray(rawFrame)) return false;
+  const originalCheckpoint = rawFrame.checkpoint;
+  if (!originalCheckpoint || typeof originalCheckpoint !== 'object' || originalCheckpoint.kind !== 'full') {
+    return false;
+  }
+
+  const originalFrame = clone_ACU(rawFrame) as TableStorageFrameV2_ACU;
+  const rawEntries = rawFrame.logEntries;
+  const existingEntries: TableMutationLogEntryV2_ACU[] = Array.isArray(rawEntries)
+    ? clone_ACU(rawEntries)
+    : (rawEntries && typeof rawEntries === 'object' ? [clone_ACU(rawEntries)] : []);
+  const finiteSeqs = existingEntries.map(entry => Number(entry?.seq)).filter(Number.isFinite);
+  const minSeq = finiteSeqs.length > 0 ? Math.min(...finiteSeqs) : 1;
+  const seq = Math.min(0, minSeq - 1);
+  const fallbackData = clone_ACU(originalCheckpoint.data || {}) as Record<string, any>;
+  const sheetCheckpoints = rawFrame.perSheetCheckpoints;
+  if (sheetCheckpoints && typeof sheetCheckpoints === 'object' && !Array.isArray(sheetCheckpoints)) {
+    for (const [sheetKey, sheetCheckpoint] of Object.entries(sheetCheckpoints)) {
+      const cp = sheetCheckpoint as Record<string, any> | null | undefined;
+      if (
+        !sheetKey.startsWith('sheet_')
+        || !cp
+        || cp.kind !== 'sheet_full'
+        || cp.sheetKey !== sheetKey
+        || !cp.data
+        || typeof cp.data !== 'object'
+        || Array.isArray(cp.data)
+      ) continue;
+      if (cp.timeline !== undefined) continue;
+      fallbackData[sheetKey] = clone_ACU(cp.data);
+    }
+  }
+  const sheetKeys = Object.keys(fallbackData).filter(key => key.startsWith('sheet_'));
+  const downgradeEntry: TableMutationLogEntryV2_ACU = {
+    seq,
+    entryId: `downgraded-checkpoint-${messageIndex}-${originalCheckpoint.createdAt || options.createdAt}`,
+    createdAt: originalCheckpoint.createdAt || options.createdAt,
+    source: 'system',
+    targetMessageIndex: messageIndex,
+    aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
+    filledSheetKeys: sheetKeys,
+    changedSheetKeys: sheetKeys,
+    groupKeys: [],
+    operations: [{ kind: 'data_replace', data: fallbackData as TableDataObject_ACU, reason: 'checkpoint_fallback' }],
+    writeSet: [{ kind: 'all' }],
+  };
+  const downgradedFrame: TableStorageFrameV2_ACU = {
+    version: 2,
+    ...(rawFrame.headRevision !== undefined ? { headRevision: rawFrame.headRevision } : {}),
+    logEntries: [downgradeEntry, ...existingEntries],
+    ...(rawFrame.perSheetCheckpoints ? { perSheetCheckpoints: clone_ACU(rawFrame.perSheetCheckpoints) } : {}),
+    ...(rawFrame.sheetTimelineEvents !== undefined ? { sheetTimelineEvents: clone_ACU(rawFrame.sheetTimelineEvents) } : {}),
+    ...(rawFrame.manualRefillProgress ? { manualRefillProgress: clone_ACU(rawFrame.manualRefillProgress) } : {}),
+  };
+  const isolatedData = cloneIsolatedData_ACU(message);
+  const nextTagData: Record<string, any> = {
+    ...isolatedData[isolationKey],
+    _acu_storage_version: 2 as const,
+    storageFrame: downgradedFrame,
+  };
+  attachRecoveryBackupPreservingExisting_ACU(nextTagData, {
+    version: 1,
+    createdAt: options.createdAt,
+    recoveryKind: options.recoveryKind,
+    sourceMessageIndex: options.sourceMessageIndex,
+    failedMessageIndex: messageIndex,
+    storageFrame: originalFrame,
+  });
+  isolatedData[isolationKey] = nextTagData;
+  message.TavernDB_ACU_IsolatedData = isolatedData;
+  return true;
+}
+
+function removeTransitionCheckpointsUpToIndex_ACU(
+  chat: any[],
+  isolationKey: string,
+  maxMessageIndex: number,
+): number[] {
+  const removedIndices: number[] = [];
+  const upperBound = Math.min(chat.length - 1, maxMessageIndex);
+  for (let messageIndex = 0; messageIndex <= upperBound; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) continue;
+    if (!('compatTransitionCheckpoint' in tagData) && !('spv79TransitionCheckpoint' in tagData)) continue;
+    const isolatedData = cloneIsolatedData_ACU(message);
+    const nextTag = isolatedData[isolationKey];
+    if (nextTag && typeof nextTag === 'object' && !Array.isArray(nextTag)) {
+      delete nextTag.compatTransitionCheckpoint;
+      delete nextTag.spv79TransitionCheckpoint;
+      message.TavernDB_ACU_IsolatedData = isolatedData;
+      removedIndices.push(messageIndex);
+    }
+  }
+  return removedIndices;
+}
+
 function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
   const sourceMessageIndex = plan.sourceMessageIndex;
   if (!Number.isInteger(sourceMessageIndex)) throw new Error('恢复计划缺少 sourceMessageIndex。');
@@ -692,35 +823,53 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
   const sourceTagData = readIsolatedTagData_ACU(sourceMessage, plan.isolationKey);
   if (!isV2TagData_ACU(sourceTagData)) throw new Error('恢复源消息不再包含 V2 storage frame。');
 
+  const now = Date.now();
+  const scheduleSummary = plan.kind === 'temporary_sheet_anchor_convergence'
+    ? collectScheduleSummaryFromFramesV2_ACU(plan.chat, plan.isolationKey, { maxMessageIndex: sourceMessageIndex })
+    : undefined;
   const checkpointBuild = buildCanonicalFullCheckpoint_ACU({
-    createdAt: Date.now(),
+    createdAt: now,
     reason: 'integrity_repair',
     data: plan.candidateData,
+    ...(scheduleSummary && Object.keys(scheduleSummary).length > 0 ? { scheduleSummary } : {}),
   });
   if (!checkpointBuild.checkpoint) throw new Error(checkpointBuild.error);
 
-  const recoveryBackup: TableV2RecoveryBackup_ACU = plan.kind === 'restored_from_recovery_backup' && sourceTagData.recoveryBackup
-    ? clone_ACU(sourceTagData.recoveryBackup)
-    : {
-        version: 1,
-        createdAt: Date.now(),
+  if (plan.kind === 'temporary_sheet_anchor_convergence') {
+    for (const redundantIndex of plan.redundantFullIndices || []) {
+      if (redundantIndex === sourceMessageIndex) continue;
+      downgradeFullCheckpointToFallbackOnMessage_ACU(candidateChat, plan.isolationKey, redundantIndex, {
+        createdAt: now,
         recoveryKind: plan.kind,
         sourceMessageIndex,
-        failedMessageIndex: sourceMessageIndex,
-        storageFrame: clone_ACU(sourceTagData.storageFrame),
-      };
+      });
+    }
+    removeTransitionCheckpointsUpToIndex_ACU(candidateChat, plan.isolationKey, sourceMessageIndex);
+  }
+
   const isolatedData = cloneIsolatedData_ACU(sourceMessage);
   // 修复的是已验证的 checkpoint 基底，不是把其后 artifact 一并抹掉。
   // 只有已被诊断为完整可替换的孤立 frame/临时补锚才收敛为纯 checkpoint。
   const recoveredFrame: TableStorageFrameV2_ACU = plan.kind === 'repaired_full_checkpoint'
     ? { ...clone_ACU(sourceTagData.storageFrame), checkpoint: checkpointBuild.checkpoint }
     : { version: 2, checkpoint: checkpointBuild.checkpoint, logEntries: [] };
-  const nextTagData = {
+  const nextTagData: Record<string, any> = {
     ...isolatedData[plan.isolationKey],
     _acu_storage_version: 2 as const,
     storageFrame: recoveredFrame,
-    recoveryBackup,
   };
+  if (plan.kind === 'restored_from_recovery_backup' && sourceTagData.recoveryBackup) {
+    nextTagData.recoveryBackup = clone_ACU(sourceTagData.recoveryBackup);
+  } else {
+    attachRecoveryBackupPreservingExisting_ACU(nextTagData, {
+      version: 1,
+      createdAt: now,
+      recoveryKind: plan.kind,
+      sourceMessageIndex,
+      failedMessageIndex: sourceMessageIndex,
+      storageFrame: clone_ACU(sourceTagData.storageFrame),
+    });
+  }
   isolatedData[plan.isolationKey] = nextTagData;
   sourceMessage.TavernDB_ACU_IsolatedData = isolatedData;
   return candidateChat;
@@ -765,6 +914,14 @@ async function validateRecoveredCandidateReplay_ACU(plan: RecoveryPlan_ACU, cand
     if (getTableDataFingerprint_ACU(baselineReplay.data) !== getTableDataFingerprint_ACU(replay.data)) {
       throw new Error('单 full 收敛前后 replay 结果不一致，拒绝提交。');
     }
+  }
+  if (plan.kind === 'temporary_sheet_anchor_convergence' || plan.kind === 'redundant_full_checkpoint_convergence') {
+    const singleRootViolation = assertSingleActiveFullCheckpointV2_ACU(
+      candidateChat,
+      plan.isolationKey,
+      `v2_recovery_${plan.kind}`,
+    );
+    if (singleRootViolation) throw new Error(singleRootViolation);
   }
   // 基底修复后的 suffix 必须被严格回放；其结果不应再与修复时的基底本身相等。
   if (plan.kind !== 'repaired_full_checkpoint'
@@ -1022,6 +1179,9 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
       }
       if (replay?.requiresCheckpointConvergence && replay.compatibilityRepairs?.length) {
         const source = frames[frames.length - 1];
+        const earlierFullFrames = frames.filter(
+          item => item.messageIndex !== source.messageIndex && item.frame.checkpoint?.kind === 'full',
+        );
         const repairedSheetKeys = [...new Set(replay.compatibilityRepairs.map(item => item.sheetKey))];
         const repairPositions = replay.compatibilityRepairs.map(item => `#${item.messageIndex}/seq=${item.seq}/op=${item.operationIndex}`).join('、');
         const summary: V2RecoverySummary_ACU = {
@@ -1034,7 +1194,15 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
         return { summary, plan: {
           ...summary, kind: 'temporary_sheet_anchor_convergence', chat,
           chatKey: capturedChatKey, scope: capturedScope,
-          sourceFrameFingerprint: getFrameFingerprint_ACU(source.frame), candidateData: replay.data,
+          sourceFrameFingerprint: getFrameFingerprint_ACU(source.frame),
+          ...(earlierFullFrames.length > 0 ? {
+            redundantFullIndices: earlierFullFrames.map(item => item.messageIndex),
+            redundantFrameFingerprints: earlierFullFrames.map(item => ({
+              messageIndex: item.messageIndex,
+              fingerprint: getFrameFingerprint_ACU(item.frame),
+            })),
+          } : {}),
+          candidateData: replay.data,
         } };
       }
       const lateCheckpoint = findLateCheckpointWithSuffixArtifacts_ACU(frames);
