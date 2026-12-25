@@ -228,8 +228,8 @@ export interface TableCheckpointV2_ACU {
   archiveProvenance?: {
     version: 1;
     kind: 'current_table_archive';
-    /** 末楼重新生成回滚为上一楼基底时置为 true。 */
-    preTailRolled?: boolean;
+    /** 仅当前缀无法可信读出、被迫保留整份存档兜底时置为 true，避免本楼重复处理；前缀可读时不写入，嫁接或旧候选归档时不得传播。 */
+    preTailFallbackRetained?: boolean;
   };
 }
 

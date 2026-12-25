@@ -121,7 +121,6 @@ function entryHasArtifacts_ACU(entry: CheckpointVaultFrameEntry_ACU): boolean {
 function captureFrameEntry_ACU(
     message: any,
     tagData: unknown,
-    options: { fromTailRollback?: boolean } = {},
 ): CheckpointVaultFrameEntry_ACU | null {
     if (!tagData || typeof tagData !== 'object') return null;
     const frame = isV2TagData_ACU(tagData) ? tagData.storageFrame : null;
@@ -130,11 +129,10 @@ function captureFrameEntry_ACU(
     const spv79TransitionCheckpoint = spv79?.kind === 'spv79_duplicate_row_id_transition' ? deepClone_ACU(spv79) : null;
     const compatTransitionCheckpoint = compat?.kind === 'compat_replay_transition' ? deepClone_ACU(compat) : null;
     if (!frame && !spv79TransitionCheckpoint && !compatTransitionCheckpoint) return null;
-    const isCurrentTableArchive = !options.fromTailRollback
-        && frame?.checkpoint?.kind === 'full'
+    const isCurrentTableArchive = frame?.checkpoint?.kind === 'full'
         && frame.checkpoint.reason === 'integrity_repair'
         && frame.checkpoint.archiveProvenance?.kind === 'current_table_archive'
-        && frame.checkpoint.archiveProvenance.preTailRolled !== true;
+        && frame.checkpoint.archiveProvenance.preTailFallbackRetained !== true;
     return {
         messageRef: message,
         fullCheckpoint: frame?.checkpoint?.kind === 'full' ? deepClone_ACU(frame.checkpoint) : null,
@@ -436,7 +434,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         });
     }
     if (hasTailRollback) {
-        const tailAnchors = captureFrameEntry_ACU(deletedTail, replyRollback!.tailTag, { fromTailRollback: true });
+        const tailAnchors = captureFrameEntry_ACU(deletedTail, replyRollback!.tailTag);
         if (tailAnchors && entryHasArtifacts_ACU(tailAnchors)) {
             lostItems.push({ entry: tailAnchors, isolationKey: rolledIsolationKey,
                 vaultIndex: capturedVault.entriesByIsolationKey.get(rolledIsolationKey)?.length ?? 0 });
@@ -655,6 +653,18 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                             `[删楼守卫] 新存档上一楼状态无法可信读出（${preTailReason}），保留完整存档回退到楼层 #${targetIndex} 以免静默丢失数据。`,
                         );
                     }
+                }
+
+                // 独立兜底标记 preTailFallbackRetained 只针对原楼层当前不可读前缀生效，
+                // 嫁接到别的楼层前必须剥离，防止带到目标楼层误导后续删楼或重新生成。
+                if (fullToGraft?.archiveProvenance?.preTailFallbackRetained !== undefined) {
+                    fullToGraft = {
+                        ...fullToGraft,
+                        archiveProvenance: {
+                            version: 1,
+                            kind: 'current_table_archive',
+                        },
+                    };
                 }
 
                 const spv79ToGraft = entry.spv79TransitionCheckpoint && !(existingTagData as any)?.spv79TransitionCheckpoint

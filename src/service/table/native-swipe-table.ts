@@ -559,21 +559,22 @@ async function resolveFlightBaseHiddenRowIds(
 }
 
 /**
- * 对「以当前表格建立新存档」产生的末楼存档，首次重新生成时根据当前幸存前缀 [0 .. index-1]
- * 实时重放构造上一楼基底帧；前缀无法可信读出时保留整份回退并记录告警，绝不静默丢数据。
+ * 对「以当前表格建立新存档」产生的末楼存档，每次重新生成时根据当前幸存前缀 [0 .. index-1]
+ * 实时重放构造上一楼基底帧；前缀可读时不写入任何“已回滚”标记，后续仍按实时前缀重放。
+ * 只有前缀无法可信读出、被迫保留整份存档兜底时才写入独立标记 preTailFallbackRetained，
+ * 避免本楼在同一不可读前缀上重复处理（且不污染旧候选，不写入其他楼层）。
  */
 async function resolveRollViewWithLiveArchivePrefix_ACU(
   chat: any[], index: number, isolationKey: string, swipes: string[], solePreviousCandidate?: string,
 ) {
   const view = resolveRollView(chat, index, isolationKey, swipes, solePreviousCandidate);
   if (typeof view === 'string') return view;
-  if (view.archive || !isCurrentTableArchiveTag_ACU(view.tag)) return view;
-  const tag = view.tag!;
-  if (tag.storageFrame.checkpoint?.archiveProvenance?.preTailRolled === true) return view;
+  const baseCandidateTag = view.archive ? view.archive.base[index] : view.tag;
+  if (!isCurrentTableArchiveTag_ACU(baseCandidateTag)) return view;
+  if (baseCandidateTag.storageFrame.checkpoint?.archiveProvenance?.preTailFallbackRetained === true) return view;
 
   const preTail = await buildCurrentTableArchivePreTailBaseFrame_ACU(chat, isolationKey, index - 1, {
     activateAtMessageIndex: index,
-    preTailRolled: true,
   });
   let rollBaseTag: Tag;
   if (preTail.ok) {
@@ -584,7 +585,7 @@ async function resolveRollViewWithLiveArchivePrefix_ACU(
     };
     appendFrameSheetTimelineEvents_ACU(rollBaseFrame, preTail.hiddenCheckpoints);
     rollBaseTag = {
-      ...tag,
+      ...baseCandidateTag,
       storageFrame: rollBaseFrame,
     };
   } else {
@@ -595,8 +596,9 @@ async function resolveRollViewWithLiveArchivePrefix_ACU(
     const fallbackTag = structuredClone(view.base[index]!) as Tag;
     if (fallbackTag.storageFrame?.checkpoint?.archiveProvenance) {
       fallbackTag.storageFrame.checkpoint.archiveProvenance = {
-        ...fallbackTag.storageFrame.checkpoint.archiveProvenance,
-        preTailRolled: true,
+        version: 1,
+        kind: 'current_table_archive',
+        preTailFallbackRetained: true,
       };
     }
     rollBaseTag = fallbackTag;
