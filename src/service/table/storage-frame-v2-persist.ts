@@ -188,6 +188,24 @@ export interface V2HistoryBlockDetail_ACU {
   aiFloor?: number;
   artifactKind?: 'frame' | 'checkpoint' | 'per_sheet_checkpoint' | 'operation' | 'patch';
   reason: string;
+  /** 可选结构化作用域：区分「回放起点及之后的结构损坏」与「回放起点之前明确指向目标表的损坏」。 */
+  indeterminateScope?: 'at_or_after_root' | 'before_root_target_corrupt';
+}
+
+/**
+ * 判断提交时的历史拦截是否证明属于「回放起点及之后的结构损坏」（可按 4.8 以当前表格建立新存档）。
+ * 严格依赖结构化字段，不按错误文字判断：
+ * - `before_root_target_corrupt`（根前指向目标表的坏记录）与 `reveal_source_missing`/`reveal_source_indeterminate`
+ *   必须保持拦截，防止建立新存档抹掉旧表证据、把旧表当成新空表。
+ */
+export function isHistoryBlockEligibleForCurrentTableArchive_ACU(
+  detail: V2HistoryBlockDetail_ACU | null | undefined,
+): boolean {
+  return Boolean(
+    detail
+    && detail.code === 'history_indeterminate'
+    && detail.indeterminateScope === 'at_or_after_root',
+  );
 }
 
 class V2HistoryBlockError_ACU extends Error {
@@ -213,6 +231,8 @@ export interface CommitCurrentFloorTemplateChangesResult_ACU {
   hardDeleteCheckpointCreated?: boolean;
   error?: string;
   historyBlock?: V2HistoryBlockDetail_ACU;
+  /** 可选结构化标记：提交因兼容宽容只读态或结构性兼容修复被拒，可按 4.8 尝试以当前表格建立新存档。 */
+  archiveEligible?: boolean;
 }
 
 export interface CommitCurrentFloorTemplateScopeOnlyOptions_ACU {
@@ -2164,6 +2184,7 @@ function buildV2HistoryBlockDetail_ACU(
     messageIndex?: number;
     artifactKind?: V2HistoryBlockDetail_ACU['artifactKind'];
     reason: string;
+    indeterminateScope?: V2HistoryBlockDetail_ACU['indeterminateScope'];
   },
 ): V2HistoryBlockDetail_ACU {
   const messageIndex = typeof params.messageIndex === 'number' && Number.isInteger(params.messageIndex) && params.messageIndex >= 0
@@ -2177,6 +2198,7 @@ function buildV2HistoryBlockDetail_ACU(
     ...(messageIndex !== undefined ? { messageIndex } : {}),
     ...(aiFloor !== undefined ? { aiFloor } : {}),
     ...(params.artifactKind ? { artifactKind: params.artifactKind } : {}),
+    ...(params.indeterminateScope ? { indeterminateScope: params.indeterminateScope } : {}),
     reason: params.reason,
   };
 }
@@ -2285,6 +2307,21 @@ function readExplicitSheetKeyAliases_ACU(definition?: Sheet_ACU): string[] {
     .filter(value => value.startsWith('sheet_'));
 }
 
+function collectCurrentTableArchiveBackups_ACU(tagData: unknown): TableV2RecoveryBackup_ACU[] {
+  if (!isObjectRecord_ACU(tagData)) return [];
+  const results: TableV2RecoveryBackup_ACU[] = [];
+  const pushIfArchive = (candidate: unknown): void => {
+    if (isObjectRecord_ACU(candidate) && candidate.recoveryKind === 'current_table_archive') {
+      results.push(candidate as TableV2RecoveryBackup_ACU);
+    }
+  };
+  pushIfArchive(tagData.recoveryBackup);
+  if (Array.isArray(tagData.recoveryBackupHistory)) {
+    for (const item of tagData.recoveryBackupHistory) pushIfArchive(item);
+  }
+  return results;
+}
+
 function collectAggregatedHistorySheets_ACU(
   chat: any[],
   isolationKey: string,
@@ -2324,11 +2361,8 @@ function collectAggregatedHistorySheets_ACU(
     if (!isObjectRecord_ACU(data)) return;
     for (const [key, sheet] of Object.entries(data)) recordSheet(key, sheet);
   };
-
-  const upperBound = Math.min(chat.length - 1, maxMessageIndex);
-  for (let index = 0; index <= upperBound; index += 1) {
-    const frame = readIsolatedTagData_ACU(chat[index], isolationKey)?.storageFrame;
-    if (!isObjectRecord_ACU(frame)) continue;
+  const recordFrame = (frame: unknown): void => {
+    if (!isObjectRecord_ACU(frame)) return;
     recordDataMap((frame.checkpoint as any)?.data);
     if (isObjectRecord_ACU(frame.perSheetCheckpoints)) {
       for (const [key, checkpoint] of Object.entries(frame.perSheetCheckpoints)) {
@@ -2351,6 +2385,17 @@ function collectAggregatedHistorySheets_ACU(
         if (artifact.kind === 'data_replace') recordDataMap(artifact.data);
         else if (artifact.kind === 'sheet_replace') recordSheet(artifact.sheetKey, artifact.sheet);
       }
+    }
+  };
+
+  const upperBound = Math.min(chat.length - 1, maxMessageIndex);
+  for (let index = 0; index <= upperBound; index += 1) {
+    const tagData = readIsolatedTagData_ACU(chat[index], isolationKey);
+    recordFrame(tagData?.storageFrame);
+    for (const backup of collectCurrentTableArchiveBackups_ACU(tagData)) {
+      recordFrame(backup.storageFrame);
+      recordDataMap((backup.compatTransitionCheckpoint as any)?.data);
+      recordDataMap((backup.spv79TransitionCheckpoint as any)?.data);
     }
   }
   return aggregated;
@@ -2792,35 +2837,10 @@ function introductionHistoryEvidence_ACU(
     }
   }
 
-  // ── 阶段 2（Pre-root）：扫描当前回放起点之前的历史记录 ──
-  // 无关坏记录、或损坏到无法判断归属的记录只记诊断并继续查找；
-  // 完好记录证明目标表曾存在时记录 present；明确指向目标表的坏记录记入 preRootTargetCorruption。
-  const preRootUpperBound = Math.min(clampedMax, rootMessageIndex - 1);
-  for (let messageIndex = 0; messageIndex <= preRootUpperBound; messageIndex += 1) {
-    const rawIsolatedData = chat[messageIndex]?.TavernDB_ACU_IsolatedData;
-    const isolatedDataFieldType = rawIsolatedData === undefined || rawIsolatedData === null
-      ? 'absent'
-      : typeof rawIsolatedData === 'string'
-        ? 'string'
-        : isObjectRecord_ACU(rawIsolatedData)
-          ? 'object'
-          : 'invalid';
-    logDebug_ACU(`[V2 Persist] introduction_history_evidence_field_type: messageIndex=${messageIndex},isolatedDataFieldType=${isolatedDataFieldType}`);
-    if (isolatedDataFieldType !== 'object') {
-      logWarn_ACU(`[V2 Persist] introduction_history_evidence_field_type_unusual: messageIndex=${messageIndex}, isolatedDataFieldType=${isolatedDataFieldType}`);
-    }
-    const containerInspection = inspectIsolatedDataContainer_ACU(chat[messageIndex]);
-    if (containerInspection.status === 'corrupt') {
-      warnPreRootDiagnostic(messageIndex, 'frame', containerInspection.reason);
-      continue;
-    }
-    const tagData = readIsolatedTagData_ACU(chat[messageIndex], isolationKey);
-    if (!hasV2HistoryMarker_ACU(tagData)) continue;
-
-    const frame = tagData.storageFrame as unknown;
+  const scanPreRootFrameEvidence = (frame: unknown, messageIndex: number): void => {
     if (!isObjectRecord_ACU(frame)) {
       warnPreRootDiagnostic(messageIndex, 'frame', 'storageFrame 非对象，无法判断归属');
-      continue;
+      return;
     }
     if (frame.version !== 2) {
       warnPreRootDiagnostic(messageIndex, 'frame', `storageFrame.version=${String(frame.version)} 与 V2 标记不一致，无法判断归属`);
@@ -2886,7 +2906,7 @@ function introductionHistoryEvidence_ACU(
     const preRootEntries = extractLogEntriesForPreRootScan_ACU(frame.logEntries);
     if (preRootEntries.isMalformed) {
       warnPreRootDiagnostic(messageIndex, 'frame', '根前 logEntries 非数组且非旧版单对象日志，无法遍历日志');
-      continue;
+      return;
     }
 
     for (const entry of preRootEntries.entries) {
@@ -2909,6 +2929,56 @@ function introductionHistoryEvidence_ACU(
         } else {
           warnPreRootDiagnostic(messageIndex, 'patch', '根前 mutation log entry.patches 非数组，无法判断归属');
         }
+      }
+    }
+  };
+
+  // ── 阶段 2（Pre-root）：扫描当前回放起点之前的历史记录 ──
+  // 无关坏记录、或损坏到无法判断归属的记录只记诊断并继续查找；
+  // 完好记录证明目标表曾存在时记录 present；明确指向目标表的坏记录记入 preRootTargetCorruption。
+  const preRootUpperBound = Math.min(clampedMax, rootMessageIndex - 1);
+  for (let messageIndex = 0; messageIndex <= preRootUpperBound; messageIndex += 1) {
+    const rawIsolatedData = chat[messageIndex]?.TavernDB_ACU_IsolatedData;
+    const isolatedDataFieldType = rawIsolatedData === undefined || rawIsolatedData === null
+      ? 'absent'
+      : typeof rawIsolatedData === 'string'
+        ? 'string'
+        : isObjectRecord_ACU(rawIsolatedData)
+          ? 'object'
+          : 'invalid';
+    logDebug_ACU(`[V2 Persist] introduction_history_evidence_field_type: messageIndex=${messageIndex},isolatedDataFieldType=${isolatedDataFieldType}`);
+    if (isolatedDataFieldType !== 'object') {
+      logWarn_ACU(`[V2 Persist] introduction_history_evidence_field_type_unusual: messageIndex=${messageIndex}, isolatedDataFieldType=${isolatedDataFieldType}`);
+    }
+    const containerInspection = inspectIsolatedDataContainer_ACU(chat[messageIndex]);
+    if (containerInspection.status === 'corrupt') {
+      warnPreRootDiagnostic(messageIndex, 'frame', containerInspection.reason);
+      continue;
+    }
+    const tagData = readIsolatedTagData_ACU(chat[messageIndex], isolationKey);
+    if (!hasV2HistoryMarker_ACU(tagData)) continue;
+
+    scanPreRootFrameEvidence(tagData.storageFrame, messageIndex);
+  }
+
+  // ── 阶段 2B（已建档备份证据保留）：扫描 current_table_archive 留存的原帧与过渡根备份 ──
+  // 防止以当前表格建立新存档替换目标楼层 storageFrame 或移除过渡根后，把旧表存在证据或
+  // 明确指向旧表的损坏记录移出视野，导致后续换模板把旧表误当成新空表。按根前规则扫描，
+  // 因此无关表的旧坏帧与非目标表记录仅记诊断，不会误拦真正的新表引入。
+  for (let messageIndex = 0; messageIndex <= clampedMax; messageIndex += 1) {
+    const tagData = readIsolatedTagData_ACU(chat[messageIndex], isolationKey);
+    const archiveBackups = collectCurrentTableArchiveBackups_ACU(tagData);
+    for (const backup of archiveBackups) {
+      if (backup.storageFrame !== undefined) {
+        scanPreRootFrameEvidence(backup.storageFrame, messageIndex);
+      }
+      const compatData = (backup.compatTransitionCheckpoint as any)?.data;
+      if (isObjectRecord_ACU(compatData) && [...relatedKeys].some(key => recordContainsSheet_ACU(compatData, key))) {
+        notePresent(messageIndex, 'checkpoint');
+      }
+      const spv79Data = (backup.spv79TransitionCheckpoint as any)?.data;
+      if (isObjectRecord_ACU(spv79Data) && [...relatedKeys].some(key => recordContainsSheet_ACU(spv79Data, key))) {
+        notePresent(messageIndex, 'checkpoint');
       }
     }
   }
@@ -3694,6 +3764,7 @@ async function persistTableMutationLogV2Core_ACU(
               sheetName: resolveSheetDisplayNameForError_ACU(sheetKey, anchorSheet),
               messageIndex: historyEvidence.messageIndex,
               artifactKind: historyEvidence.artifactKind,
+              indeterminateScope: historyEvidence.indeterminateScope,
               reason: historyEvidence.reason || '历史记录无法验证',
             });
             return {
@@ -5317,14 +5388,18 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     if (activeReplay.requiresCheckpointConvergence || activeReplay.compatibilityRepairs?.length) {
       // F2：同 persist 写前门——宽容回放结果不是严格可写历史，模板提交直接失败。
       if (activeReplay.baseKind === 'compat_tolerant_replay') {
-        throw new Error(`V2 当前楼层模板提交检测到聊天历史仅可经兼容宽容回放读出（严格回放失败：${activeReplay.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能继续写入；请重新发起模板操作以在当前操作处修复历史，或先到「数据管理」页导出原始数据帧备份。`);
+        const compatError = new Error(`V2 当前楼层模板提交检测到聊天历史仅可经兼容宽容回放读出（严格回放失败：${activeReplay.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能继续写入；请重新发起模板操作以在当前操作处修复历史，或先到「数据管理」页导出原始数据帧备份。`) as Error & { archiveEligible?: boolean };
+        compatError.archiveEligible = true;
+        throw compatError;
       }
       if (!activeReplay.compatibilityRepairs?.length
         || hasStructuralReplayCompatibilityRepairs_ACU(activeReplay.compatibilityRepairs)) {
         const affectedSheetKeys = [...new Set((activeReplay.compatibilityRepairs || []).map(repair => repair.sheetKey))];
-        throw new Error(
+        const repairError = new Error(
           `V2 当前楼层模板提交检测到结构性 replay repair，不能自动收敛或继续写入：${affectedSheetKeys.join('、') || '未知 Sheet'}。`,
-        );
+        ) as Error & { archiveEligible?: boolean };
+        repairError.archiveEligible = true;
+        throw repairError;
       }
       const invariantViolation = assertSingleActiveFullCheckpointV2_ACU(
         chat,
@@ -5428,6 +5503,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           sheetName,
           messageIndex: historyEvidence.messageIndex,
           artifactKind: historyEvidence.artifactKind,
+          indeterminateScope: 'at_or_after_root',
           reason: historyEvidence.reason || '当前回放起点及之后存在损坏的历史记录',
         });
         logDebug_ACU(`[V2 Persist] history_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${detail.sheetKey}, sheetName=${detail.sheetName || ''}, messageIndex=${detail.messageIndex ?? 'unknown'}, artifact=${detail.artifactKind || 'unknown'}, reason=${detail.reason}。`);
@@ -5478,6 +5554,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
             sheetName,
             messageIndex: historyEvidence.messageIndex,
             artifactKind: historyEvidence.artifactKind,
+            indeterminateScope: 'before_root_target_corrupt',
             reason: historyEvidence.reason || '回放起点之前存在指向目标表的损坏记录且无可信恢复来源',
           });
           logDebug_ACU(`[V2 Persist] history_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${detail.sheetKey}, sheetName=${detail.sheetName || ''}, messageIndex=${detail.messageIndex ?? 'unknown'}, artifact=${detail.artifactKind || 'unknown'}, reason=${detail.reason}。`);
@@ -5904,7 +5981,13 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       logDebug_ACU(`[V2 Persist] stale_revision_conflict: requestId=${options.requestId || 'unknown'}, baseRevision=${options.baseRevision ?? 'unknown'}。`);
       return { saved: false, error: `V2 stale_revision_conflict: ${message}` };
     }
-    return { saved: false, error: message };
+    return {
+      saved: false,
+      error: message,
+      ...(error && typeof error === 'object' && (error as { archiveEligible?: unknown }).archiveEligible === true
+        ? { archiveEligible: true }
+        : {}),
+    };
   }
 }
 
