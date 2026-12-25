@@ -670,7 +670,11 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     if (!batchResult.success) {
                         return { success: false, error: batchResult.error || 'executeSqlBatch failed' };
                     }
-                    const tableData = provider.getCurrentData();
+                    // 优先消费可恢复批量写入原子导出的最新 tableData，避免用旧 canonical 视图冒充写入结果。
+                    const tableData = batchResult.tableData
+                        ?? (typeof provider.getCurrentDataStrict_ACU === 'function'
+                            ? provider.getCurrentDataStrict_ACU()
+                            : provider.getCurrentData());
                     if (!tableData) {
                         return { success: false, error: 'SQLite runtime data export failed' };
                     }

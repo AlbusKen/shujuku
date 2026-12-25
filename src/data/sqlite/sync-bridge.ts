@@ -8,7 +8,7 @@
  *          saveIndependentTableToChatHistory_ACU，不重新实现持久化逻辑
  */
 
-import { SqliteEngine } from './sqlite-engine';
+import { isSqliteWasmCrashError_ACU, SqliteEngine } from './sqlite-engine';
 import { buildRuntimeFallbackDDL_ACU, createSheetInsertPlan, generateInserts, generateParameterizedInserts, resultToContent, parseDDLTableName, parseDDLColumnNames, buildColumnNameMap, resolveEffectiveDDL } from './schema-mapper';
 import type { TableDataObject_ACU, Sheet_ACU, Mate_ACU } from '../../shared/models/table-data';
 import { hashUserInput_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
@@ -248,6 +248,10 @@ export class SyncBridge {
         const sheet = this._exportSheet(tableName, meta);
         result[meta.sheetKey] = sheet;
       } catch (e: any) {
+        // wasm 运行时崩溃在非 strict 模式下也不得被吞掉，避免返回缺失崩溃表及后续表的残缺快照。
+        if (isSqliteWasmCrashError_ACU(e) || this.engine.getLastWasmCrashInfo_ACU()) {
+          throw e;
+        }
         if (options.strict) {
           throw new Error(`[SyncBridge] 导出表 ${tableName} 失败: ${e?.message || String(e)}`);
         }

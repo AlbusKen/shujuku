@@ -38,6 +38,8 @@ export interface SqlMutationResult {
   changes: number;
   /** 错误信息列表（如果有） */
   errors: string[];
+  /** 可恢复写入入口原子导出的最新运行时快照（避免调用方再回读旧视图）。 */
+  tableData?: TableDataObject_ACU;
 }
 
 /** AI 编辑应用结果 */
@@ -50,6 +52,8 @@ export interface ApplyEditsResult {
   appliedEdits: number;
   /** 错误信息（失败时） */
   error?: string;
+  /** 可恢复批量写入入口原子导出的最新运行时快照（避免调用方再回读旧视图）。 */
+  tableData?: TableDataObject_ACU;
 }
 
 /** SQLite 原子行身份分配与批量执行结果。 */

@@ -533,7 +533,12 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
     if (mutationResult.errors?.length) {
       return { success: false, error: mutationResult.errors.join(', '), mutationResult };
     }
-    const tableData = provider.getCurrentData();
+    // 优先使用本次可恢复写入原子导出的最新 tableData；缺省时在支持严格导出的 provider 上
+    // 使用 getCurrentDataStrict_ACU，绝不拿 getCurrentData() 的旧 canonical 视图冒充写入结果。
+    const tableData = mutationResult.tableData
+      ?? (typeof provider.getCurrentDataStrict_ACU === 'function'
+        ? provider.getCurrentDataStrict_ACU()
+        : provider.getCurrentData());
     if (!tableData) {
       return { success: false, error: 'SQLite runtime data export failed', mutationResult };
     }
