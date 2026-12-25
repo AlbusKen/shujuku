@@ -24,9 +24,6 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   const loadOrCreate = vi.fn(async () => undefined);
   const refreshMerged = vi.fn(async () => undefined);
   const cleanupWorldbook = vi.fn(async () => 1);
-  const scan = vi.fn(async () => [{ isolationKey: 'alpha', status: 'ok', requiresConfirmation: false, message: 'ok', isCurrentIsolation: true }]);
-  const prepare = vi.fn(async () => ({ planId: 'plan-1', status: 'recoverable_orphan_data_replace', isolationKey: 'alpha', requiresConfirmation: true, message: 'recover' }));
-  const commit = vi.fn(async () => ({ status: 'committed', planId: 'plan-1' }));
   const exportRawFrames = vi.fn(() => ({
     format: 'acu-v2-raw-frames-backup',
     version: 1,
@@ -54,7 +51,7 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   vi.doMock('../../../src/service/worldbook/pipeline', () => ({ deleteAllGeneratedEntries_ACU: deleteGenerated, refreshMergedDataAndNotify_ACU: refreshMerged }));
   vi.doMock('../../../src/service/table/storage-mode', () => ({ getCurrentStorageMode: () => (options.sqliteMode ? 'sqlite' : 'native'), isSqliteMode: () => options.sqliteMode === true }));
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({ reloadStorageProvider: reloadProvider }));
-  vi.doMock('../../../src/service/table/table-v2-recovery-service', () => ({ scanV2IsolationDiagnostics_ACU: scan, prepareV2Recovery_ACU: prepare, commitPreparedV2Recovery_ACU: commit, exportCurrentChatRawV2FramesBackup_ACU: exportRawFrames }));
+  vi.doMock('../../../src/service/table/table-v2-recovery-service', () => ({ exportCurrentChatRawV2FramesBackup_ACU: exportRawFrames }));
   vi.doMock('../../../src/service/template/template-preset-service', () => ({ applyTemplateSnapshotToScope_ACU: vi.fn(), getDefaultTemplateSnapshot_ACU: vi.fn() }));
 
   const { createPinia, setActivePinia } = await import('pinia');
@@ -67,7 +64,7 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   const toastSuccess = vi.spyOn(toast, 'success').mockImplementation(() => {});
   const toastError = vi.spyOn(toast, 'error').mockImplementation(() => {});
   const toastWarning = vi.spyOn(toast, 'warning').mockImplementation(() => {});
-  return { flow: useDataManagement(), settings, history, switchIsolation, removeHistory, cleanupLegacyIsolation, deleteGenerated, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, scan, prepare, commit, exportRawFrames, toast, toastSuccess, toastError, toastWarning };
+  return { flow: useDataManagement(), settings, history, switchIsolation, removeHistory, cleanupLegacyIsolation, deleteGenerated, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, exportRawFrames, toast, toastSuccess, toastError, toastWarning };
 }
 
 beforeEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -130,26 +127,16 @@ describe('useDataManagement', () => {
     expect(d.flow.legacyIsolationCount.value).toBe(1);
     expect(d.toastWarning).toHaveBeenCalledWith('已清理 1 个旧隔离标签；1 个删除失败，已保留登记，可重试。');
   });
-  it('V2 诊断与恢复只透传服务端冻结的 planId 和确认值', async () => {
+  it('已移除 V2 恢复页诊断/提交方法，保留原始数据帧备份导出', async () => {
     const d = await loadFlow();
-    await d.flow.scanV2IsolationDiagnostics();
-    expect(d.scan).toHaveBeenCalledOnce();
-    expect(d.prepare).not.toHaveBeenCalled();
-    expect(d.flow.v2IsolationDiagnostics.value).toHaveLength(1);
-
-    await d.flow.prepareV2Recovery();
-    await d.flow.commitV2Recovery({ confirmOrphanDataReplace: true });
-    expect(d.prepare).toHaveBeenCalledOnce();
-    expect(d.commit).toHaveBeenCalledWith('plan-1', { confirmOrphanDataReplace: true });
-
-    // 兼容回放固化 plan：确认位按原样透传，不由 UI 层推断。
-    d.prepare.mockResolvedValueOnce({
-      planId: 'plan-compat', status: 'recoverable_compat_tolerant_replay', isolationKey: 'alpha',
-      requiresConfirmation: true, message: '身份归并=sheet_a→sheet_b',
-    });
-    await d.flow.prepareV2Recovery();
-    await d.flow.commitV2Recovery({ confirmOrphanDataReplace: false, confirmCompatTolerantFixation: true });
-    expect(d.commit).toHaveBeenLastCalledWith('plan-compat', { confirmOrphanDataReplace: false, confirmCompatTolerantFixation: true });
+    const flowAny = d.flow as Record<string, unknown>;
+    expect(flowAny.scanV2IsolationDiagnostics).toBeUndefined();
+    expect(flowAny.prepareV2Recovery).toBeUndefined();
+    expect(flowAny.commitV2Recovery).toBeUndefined();
+    expect(flowAny.switchIsolationAndPrepareV2Recovery).toBeUndefined();
+    expect(flowAny.v2RecoverySummary).toBeUndefined();
+    expect(flowAny.v2IsolationDiagnostics).toBeUndefined();
+    expect(typeof d.flow.exportV2RecoveryBackups).toBe('function');
   });
 
   it('purge 成功时不在 UI 层 reload（回落由 purge 服务内部完成），只刷新合并视图与 toast', async () => {
@@ -260,21 +247,6 @@ describe('useDataManagement', () => {
     expect(d.exportRawFrames).toHaveBeenCalledOnce();
     expect(clickSpy).toHaveBeenCalledOnce();
     expect(d.toastSuccess).toHaveBeenCalledWith(expect.stringContaining('2 帧原始 V2 数据备份'));
-    expect(d.toastWarning).not.toHaveBeenCalled();
-  });
-
-  it('V2 诊断返回 healthy 时弹 success 而非 warning', async () => {
-    const d = await loadFlow();
-    d.prepare.mockResolvedValueOnce({
-      status: 'healthy',
-      isolationKey: 'alpha',
-      requiresConfirmation: false,
-      message: '当前 V2 数据健康，无需恢复。',
-    });
-
-    await d.flow.prepareV2Recovery();
-
-    expect(d.toastSuccess).toHaveBeenCalledWith('当前 V2 数据健康，无需恢复。');
     expect(d.toastWarning).not.toHaveBeenCalled();
   });
 

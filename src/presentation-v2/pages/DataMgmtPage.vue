@@ -175,6 +175,17 @@
               </AcuFileButton>
             </div>
           </section>
+          <section class="acu-v2-data-mgmt-page__checkpoint-section" aria-labelledby="acu-raw-frames-backup-title">
+            <h3 id="acu-raw-frames-backup-title" class="acu-v2-data-mgmt-page__section-title">原始数据备份</h3>
+            <p class="acu-v2-data-mgmt-page__section-description">
+              无损导出当前聊天保存的原始 V2 表格数据帧（含恢复备份），只读不修改聊天记录，便于排查或留档。
+            </p>
+            <div class="acu-v2-data-mgmt-page__checkpoint-actions" data-testid="v2-raw-backup-actions">
+              <AcuButton block :disabled="!!flow.busyAction.value || runtimeDiagnostic.busy.value" @click="flow.exportV2RecoveryBackups">
+                导出原始数据帧备份
+              </AcuButton>
+            </div>
+          </section>
           <section
             v-if="flow.mixedStorageDecision.value"
             class="acu-v2-data-mgmt-page__checkpoint-section"
@@ -217,79 +228,6 @@
             </div>
           </section>
           <section
-            v-if="flow.v2RecoverySummary.value"
-            class="acu-v2-data-mgmt-page__checkpoint-section"
-            aria-labelledby="acu-v2-recovery-title"
-          >
-            <h3 id="acu-v2-recovery-title" class="acu-v2-data-mgmt-page__section-title">V2 数据恢复诊断</h3>
-            <p class="acu-v2-data-mgmt-page__section-description">
-              {{ flow.v2RecoverySummary.value.message }}
-              恢复仅使用系统校验锁定的候选，不会从页面读取或提交可编辑表格数据。
-            </p>
-            <div class="acu-v2-data-mgmt-page__checkpoint-actions">
-              <AcuButton block :disabled="!!flow.busyAction.value || runtimeDiagnostic.busy.value" @click="flow.exportV2RecoveryBackups">
-                导出原始数据帧备份
-              </AcuButton>
-              <AcuButton
-                v-if="flow.v2RecoverySummary.value.status === 'recoverable_repaired_checkpoint' || flow.v2RecoverySummary.value.status === 'recoverable_temporary_sheet_anchor' || flow.v2RecoverySummary.value.status === 'recoverable_redundant_full_checkpoint' || flow.v2RecoverySummary.value.status === 'recoverable_from_recovery_backup'"
-                block
-                variant="danger"
-                :disabled="runtimeDiagnostic.busy.value"
-                :loading="flow.busyAction.value === 'commit-v2-recovery'"
-                @click="onCommitV2Recovery('checkpoint')"
-              >
-                应用 Checkpoint 修复/收敛
-              </AcuButton>
-              <AcuButton
-                v-if="flow.v2RecoverySummary.value.status === 'recoverable_orphan_data_replace'"
-                block
-                variant="danger"
-                :disabled="runtimeDiagnostic.busy.value"
-                :loading="flow.busyAction.value === 'commit-v2-recovery'"
-                @click="onCommitV2Recovery('orphan-data-replace')"
-              >
-                确认无锚点 data_replace 恢复
-              </AcuButton>
-              <AcuButton
-                v-if="flow.v2RecoverySummary.value.status === 'recoverable_compat_tolerant_replay' && flow.v2RecoverySummary.value.planId"
-                block
-                variant="danger"
-                :disabled="runtimeDiagnostic.busy.value"
-                :loading="flow.busyAction.value === 'commit-v2-recovery'"
-                @click="onCommitV2Recovery('compat-fixation')"
-              >
-                {{ flow.v2RecoverySummary.value.requiresConfirmation ? '确认身份归并并固化兼容回放为过渡根' : '固化兼容回放为过渡根' }}
-              </AcuButton>
-            </div>
-          </section>
-          <section
-            v-if="flow.v2IsolationDiagnostics.value.length"
-            class="acu-v2-data-mgmt-page__checkpoint-section"
-            aria-labelledby="acu-v2-isolation-diagnostics-title"
-          >
-            <h3 id="acu-v2-isolation-diagnostics-title" class="acu-v2-data-mgmt-page__section-title">V2 隔离域恢复诊断</h3>
-            <div class="acu-v2-data-mgmt-page__form-stack">
-              <div v-for="diagnostic in flow.v2IsolationDiagnostics.value" :key="diagnostic.isolationKey" class="acu-v2-data-mgmt-page__history-item">
-                <strong>{{ diagnostic.isolationKey || '默认隔离域' }}</strong>
-                <p>{{ diagnostic.message }}</p>
-                <template v-if="!diagnostic.isCurrentIsolation">
-                  <p>当前恢复提交不会跨隔离域执行；可先切换到该隔离域并重新诊断。</p>
-                  <AcuButton
-                    size="sm"
-                    variant="primary"
-                    data-testid="switch-isolation-diagnose-btn"
-                    :disabled="!!flow.busyAction.value || runtimeDiagnostic.busy.value"
-                    :loading="flow.busyAction.value === 'switch-and-prepare-v2-recovery'"
-                    @click="onSwitchIsolationAndDiagnose(diagnostic.isolationKey)"
-                  >
-                    切换到该隔离域并诊断
-                  </AcuButton>
-                </template>
-                <p v-else-if="diagnostic.status.startsWith('recoverable_')">当前隔离域存在可恢复候选，请点击下方「诊断 V2 数据恢复」生成可提交计划。</p>
-              </div>
-            </div>
-          </section>
-          <section
             v-if="SHOW_LEGACY_DATA_MGMT_UI"
             class="acu-v2-data-mgmt-page__checkpoint-section acu-v2-data-mgmt-page__sqlite-runtime-section"
             aria-labelledby="acu-sqlite-runtime-title"
@@ -318,15 +256,6 @@
               </AcuButton>
             </div>
           </section>
-          <!-- 恢复入口不受 legacy UI 开关控制：写入门闸的错误提示会把用户引导到这里。 -->
-          <div class="acu-v2-data-mgmt-page__checkpoint-actions" data-testid="v2-recovery-actions">
-            <AcuButton block :disabled="runtimeDiagnostic.busy.value" :loading="flow.busyAction.value === 'scan-v2-isolation-diagnostics'" @click="flow.scanV2IsolationDiagnostics">
-              扫描全部 V2 隔离域
-            </AcuButton>
-            <AcuButton block :disabled="runtimeDiagnostic.busy.value" :loading="flow.busyAction.value === 'prepare-v2-recovery'" @click="flow.prepareV2Recovery">
-              诊断 V2 数据恢复
-            </AcuButton>
-          </div>
         </AcuPanel>
       </div>
 
@@ -533,11 +462,9 @@ import type { MixedStorageCommitAction_ACU } from "../../shared/models/mixed-sto
  *
  * 本次仅隐藏 UI，不改变业务逻辑：useDataManagement、SQLite 运行时诊断、
  * busy 联动和全部 service 链路仍会初始化并随聊天切换刷新。改为 true 即可
- * 恢复以下区块：数据隔离、备份四按钮、当前标识本地数据删除、SQLite 诊断和
- * V2 隔离域/恢复诊断触发按钮。
+ * 恢复以下区块：数据隔离、备份四按钮、当前标识本地数据删除与 SQLite 诊断。
  *
- * 隐藏这些入口意味着隔离标识切换及手工 V2 恢复诊断不再能从页面触达；已持久化
- * 的隔离逻辑不受影响。
+ * 隐藏这些入口意味着隔离标识切换不再能从页面触达；已持久化的隔离逻辑不受影响。
  */
 const SHOW_LEGACY_DATA_MGMT_UI = false;
 
@@ -604,11 +531,6 @@ async function onApplyIsolation(): Promise<void> {
 async function onRecoverProfileCode(code: string): Promise<void> {
   if (runtimeDiagnostic.busy.value) return;
   await flow.recoverProfileCode(code);
-}
-
-async function onSwitchIsolationAndDiagnose(isolationKey: string): Promise<void> {
-  if (runtimeDiagnostic.busy.value) return;
-  await flow.switchIsolationAndPrepareV2Recovery(isolationKey);
 }
 
 async function onRemoveHistory(code: string): Promise<void> {
@@ -776,53 +698,6 @@ async function onCommitMixedStorageDecision(action: MixedStorageCommitAction_ACU
   }
   if (runtimeDiagnostic.busy.value) return;
   void flow.commitMixedStorageDecision(action);
-}
-
-type V2RecoveryCommitMode = 'checkpoint' | 'orphan-data-replace' | 'compat-fixation';
-
-async function onCommitV2Recovery(mode: V2RecoveryCommitMode): Promise<void> {
-  if (runtimeDiagnostic.busy.value) return;
-  const isOrphan = mode === 'orphan-data-replace';
-  const isCompatFixation = mode === 'compat-fixation';
-  const compatRequiresIdentityConfirmation = isCompatFixation && !!flow.v2RecoverySummary.value?.requiresConfirmation;
-  const confirmed = await dialogStore.confirm({
-    title: isOrphan
-      ? '确认无锚点 data_replace 恢复'
-      : isCompatFixation
-        ? '固化兼容回放为过渡根'
-        : '应用 V2 Checkpoint 修复',
-    message: isOrphan
-      ? '将只提交系统校验锁定的无锚点 data_replace 候选。原始 frame 会保留为隔离备份，页面不会提交任何可编辑表格数据。确认继续？'
-      : isCompatFixation
-        ? '将把当前兼容宽容回放的读取结果写成严格可回放的过渡根（写在消息 tagData，不改写任何 storage frame）。固化后写入与追平恢复正常；原始历史仍完整保留。确认继续？'
-        : '将只提交系统校验锁定且已审计通过的 Checkpoint 修复候选。原始 frame 会保留为隔离备份。确认继续？',
-    confirmLabel: isOrphan ? '继续恢复' : isCompatFixation ? '固化' : '应用修复',
-    confirmVariant: 'danger',
-  });
-  if (!confirmed) return;
-  if (isOrphan) {
-    const secondConfirmed = await dialogStore.confirm({
-      title: '再次确认无锚点恢复',
-      message: '无锚点 data_replace 会被提升为新的 full checkpoint。恢复内容完全以系统校验锁定的候选为准。确认提交？',
-      confirmLabel: '确认提交恢复',
-      confirmVariant: 'danger',
-    });
-    if (!secondConfirmed) return;
-  }
-  if (compatRequiresIdentityConfirmation) {
-    const secondConfirmed = await dialogStore.confirm({
-      title: '再次确认 sheetKey 身份归并',
-      message: '合并旧数据时有重名表格，冲突行会按优先级覆盖且无法恢复。确认提交？',
-      confirmLabel: '确认归并并固化',
-      confirmVariant: 'danger',
-    });
-    if (!secondConfirmed) return;
-  }
-  if (runtimeDiagnostic.busy.value) return;
-  void flow.commitV2Recovery({
-    confirmOrphanDataReplace: isOrphan,
-    confirmCompatTolerantFixation: compatRequiresIdentityConfirmation,
-  });
 }
 
 async function onReloadSqliteRuntime(): Promise<void> {

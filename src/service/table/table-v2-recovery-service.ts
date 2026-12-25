@@ -1,6 +1,6 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
-import { cloneIsolatedData_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
+import { cloneIsolatedData_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { buildCanonicalFullCheckpoint_ACU } from './canonical-checkpoint-builder';
@@ -140,9 +140,6 @@ export interface V2RecoverySummary_ACU {
   compatibilityRepairs?: TableReplayCompatibilityRepairV2_ACU[];
   requiresConfirmation: boolean;
   message: string;
-}
-export interface V2IsolationDiagnostic_ACU extends V2RecoverySummary_ACU {
-  isCurrentIsolation: boolean;
 }
 interface V2RecoveryDiagnosis_ACU {
   summary: V2RecoverySummary_ACU;
@@ -915,25 +912,6 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     return { summary, plan: { ...summary, kind: 'restored_from_recovery_backup', chat, chatKey: String(currentChatFileIdentifier_ACU || '').trim(), sourceFrameFingerprint: getFrameFingerprint_ACU(backup.storageFrame), candidateData: repair.candidateData || candidateData } };
   }
   return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '仅检测到无基线快照的 V2 历史日志；无法编造恢复数据。' } };
-}
-export async function scanV2IsolationDiagnostics_ACU(chat: any[] = getChatArray_ACU()): Promise<V2IsolationDiagnostic_ACU[]> {
-  const isolationKeys = new Set<string>();
-  for (const message of chat) {
-    if (message?.is_user) continue;
-    const isolatedData = readIsolatedDataContainer_ACU(message);
-    if (!isolatedData || typeof isolatedData !== 'object' || Array.isArray(isolatedData)) continue;
-    for (const isolationKey of Object.keys(isolatedData)) {
-      if (isV2TagData_ACU(isolatedData[isolationKey]) || hasV2TableHistoryEvidence_ACU(isolatedData[isolationKey])) {
-        isolationKeys.add(isolationKey);
-      }
-    }
-  }
-  const currentIsolationKey = getCurrentIsolationKey_ACU();
-  const diagnostics = await Promise.all([...isolationKeys].map(async isolationKey => ({
-    ...(await diagnoseV2Recovery_ACU(chat, isolationKey)).summary,
-    isCurrentIsolation: isolationKey === currentIsolationKey,
-  })));
-  return diagnostics;
 }
 export async function prepareV2Recovery_ACU(options: { chat?: any[]; isolationKey?: string } = {}): Promise<V2RecoverySummary_ACU> {
   const chat = options.chat || getChatArray_ACU();

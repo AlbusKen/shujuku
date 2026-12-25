@@ -8,7 +8,7 @@ export const dataMgmtCopy = {
     backup: {
       title: "备份与恢复",
       description:
-        "用于当前聊天的 Checkpoint 备份与恢复，以及 V2 表格数据恢复诊断。同一 AI 楼层的不同 Swipe 分支共用同一份表格数据。",
+        "用于当前聊天的 Checkpoint 备份与恢复，以及原始 V2 数据帧备份导出。同一 AI 楼层的不同 Swipe 分支共用同一份表格数据。",
       sqliteRuntime: {
         title: "SQLite 运行时诊断",
         description:

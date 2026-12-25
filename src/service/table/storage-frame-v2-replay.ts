@@ -4499,22 +4499,18 @@ export async function validateCurrentChatTableRecovery_ACU(
   if (!Array.isArray(chat) || chat.length === 0) return { success: true };
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   let hasV2Frames = false;
-  let hasAnyCheckpoint = false;
+  let hasAnyCheckpoint = findLatestTransitionCheckpoint_ACU(chat, isolationKey) !== null;
   const fullCheckpointIndices: number[] = [];
   for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
     const message = chat[messageIndex];
     if (!message || message.is_user) continue;
     const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
-    if (tagData?.compatTransitionCheckpoint) hasAnyCheckpoint = true;
     if (!isV2TagData_ACU(tagData)) continue;
     hasV2Frames = true;
     const frame = tagData.storageFrame as TableStorageFrameV2_ACU;
     if (frame.checkpoint?.kind === 'full') {
       hasAnyCheckpoint = true;
       fullCheckpointIndices.push(messageIndex);
-    }
-    if (frame.sheetCheckpoints && typeof frame.sheetCheckpoints === 'object' && Object.keys(frame.sheetCheckpoints).length > 0) {
-      hasAnyCheckpoint = true;
     }
   }
   if (fullCheckpointIndices.length >= 2) {
