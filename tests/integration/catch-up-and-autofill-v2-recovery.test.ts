@@ -560,14 +560,16 @@ describe('步骤 3（I）：手动追平就地修复与安全边界', () => {
     expect(h.callCustomOpenAI).not.toHaveBeenCalled();
   });
 
-  it('无恢复计划时停止并给出表名、楼层、原因与导出备份提示，零写入零 AI 调用', async () => {
+  it('无恢复计划且当前表格不可读时停止并给出表名、楼层、原因与导出备份提示，零写入零 AI 调用', async () => {
     const { orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
     const baseData = JSON.parse(JSON.stringify(h.state.currentJsonTableData));
-    h.loadTableStateFromFramesV2Detailed.mockResolvedValueOnce({
-      baseKind: 'compat_tolerant_replay',
-      data: baseData,
-      legacyToleranceDiagnosis: { strictError: 'hard_corruption', tolerances: [], identityRemaps: [] },
-    });
+    h.loadTableStateFromFramesV2Detailed
+      .mockResolvedValueOnce({
+        baseKind: 'compat_tolerant_replay',
+        data: baseData,
+        legacyToleranceDiagnosis: { strictError: 'hard_corruption', tolerances: [], identityRemaps: [] },
+      })
+      .mockResolvedValueOnce(null);
     h.prepareV2Recovery.mockResolvedValueOnce({
       status: 'unrecoverable',
       isolationKey: '',

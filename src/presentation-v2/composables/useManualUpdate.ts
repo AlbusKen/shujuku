@@ -581,6 +581,9 @@ export function useManualUpdate(): ManualUpdateState {
                   : (result.error || '手动填表失败。'))),
         result.success || abortRequested ? undefined : result.diagnosticCode,
       );
+      if (result.success && result.currentTableArchiveNotice) {
+        toast.info(result.currentTableArchiveNotice, { muteable: false, durationMs: 6000 });
+      }
     } catch (error: any) {
       logError_ACU('[ACU-V2] runManualUpdate failed', error);
       finishToast('error', `手动填表执行异常：${formatErrorDetail(error)}`);
@@ -755,6 +758,9 @@ export function useManualUpdate(): ManualUpdateState {
           ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '追平没有完成')
           : (result.error ? `追平没有完成：${result.error}` : '追平没有完成，请稍后再试。');
         finishToast('error', msg, result.diagnosticCode);
+      }
+      if (result.success && result.currentTableArchiveNotice) {
+        toast.info(result.currentTableArchiveNotice, { muteable: false, durationMs: 6000 });
       }
     } catch (error) {
       logError_ACU('[ACU-V2] runManualCatchUp failed', error);
