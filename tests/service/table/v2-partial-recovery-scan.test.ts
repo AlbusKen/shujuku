@@ -5402,3 +5402,344 @@ describe('K3A 收口阻断 1：严格回放失败兜底与单表快照重复 row
     expect(diag.sheetsByKey.sheet_2.affectedByUnattributableRecord).toBe(true);
   });
 });
+
+describe('K3A 收口阻断 2：坏内容预检与按单表逐条记坏', () => {
+  beforeEach(resetHarness);
+
+  it('2.1：sql_batch 的 statements 为 null 或空字符串时，不得被静默跳过标 all_complete', async () => {
+    for (const badStatements of [null, '']) {
+      resetHarness();
+      h.storageMode = 'sqlite';
+      h.settings.storageMode = 'sqlite';
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: makeTableData({
+              sheet_0: makeSqlSheet('背包', 'inv_tbl', [['1', '铁剑']], { orderNo: 0 }),
+            }),
+          },
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [{
+            seq: 1,
+            entryId: 'b2-sql-bad',
+            createdAt: 2,
+            source: 'raw_sql_batch',
+            targetMessageIndex: 1,
+            aiFloor: 2,
+            filledSheetKeys: [],
+            changedSheetKeys: [],
+            operations: [
+              { kind: 'sql_batch', statements: badStatements as any },
+            ],
+          }],
+        }),
+      ];
+
+      const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+      expect(diag.overallStatus).toBe('partial_readable');
+      expect(diag.scan.atOrAfterRootUnreadableCount).toBe(1);
+      expect(diag.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+      expect(diag.scan.records[0]).toMatchObject({
+        messageIndex: 1,
+        aiFloor: 2,
+        artifactKind: 'operation',
+        operationKind: 'sql_batch',
+        attribution: 'unattributable',
+      });
+      expect(diag.sheetsByKey.sheet_0.status).toBe('partial');
+      expect(diag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', 'name'], ['1', '铁剑']]);
+    }
+  });
+
+  it('2.2：data_replace 为空对象时保留之前可读表为最后可用内容；某张表缺少 content 时仅影响该表；合法 0 行表仍有效', async () => {
+    // (a) data_replace 为空对象 {}
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_1: makeSheet('背包', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2-empty-replace',
+          createdAt: 2,
+          source: 'import',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: [],
+          changedSheetKeys: [],
+          operations: [{ kind: 'data_replace', data: {} as any, reason: 'import' }],
+        }],
+      }),
+    ];
+
+    const emptyDiag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(emptyDiag.overallStatus).toBe('partial_readable');
+    expect(emptyDiag.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(emptyDiag.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+    expect(emptyDiag.sheetsByKey.sheet_0.status).toBe('partial');
+    expect(emptyDiag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称'], ['1', '主角']]);
+    expect(emptyDiag.sheetsByKey.sheet_1.status).toBe('partial');
+    expect(emptyDiag.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '木剑']]);
+
+    // (b) data_replace 中 sheet_1 缺少 content，sheet_0 有效（含合法 0 行表）
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_1: makeSheet('背包', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2-partial-replace',
+          createdAt: 2,
+          source: 'import',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0', 'sheet_1'],
+          changedSheetKeys: ['sheet_0', 'sheet_1'],
+          operations: [{
+            kind: 'data_replace',
+            reason: 'import',
+            data: makeTableData({
+              sheet_0: makeSheet('角色表', [], { uid: 'role_0', orderNo: 0 }),
+              sheet_1: { uid: 'bag_0', name: '背包' },
+            }),
+          }],
+        }],
+      }),
+    ];
+
+    const missingContentDiag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(missingContentDiag.overallStatus).toBe('partial_readable');
+    expect(missingContentDiag.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(missingContentDiag.scan.records[0]).toMatchObject({
+      messageIndex: 1,
+      aiFloor: 2,
+      operationKind: 'data_replace',
+      attribution: 'single_sheet',
+      sheetKeys: ['sheet_1'],
+    });
+    expect(missingContentDiag.sheetsByKey.sheet_0.status).toBe('complete');
+    expect(missingContentDiag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称']]);
+    expect(missingContentDiag.sheetsByKey.sheet_1.status).toBe('partial');
+    expect(missingContentDiag.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '木剑']]);
+  });
+
+  it('2.3：sheet_replace（operation 与 legacy patch）缺少 content 或 sheetKey 不合法时必须检出', async () => {
+    // (a) operation sheet_replace 缺少 content（仅影响该表）
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_1: makeSheet('背包', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2-sr-op-nocontent',
+          createdAt: 2,
+          source: 'manual_crud',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            { kind: 'sheet_replace', sheetKey: 'sheet_1', sheet: { uid: 'bag_0', name: '背包' } as any, reason: 'manual_crud' },
+            { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '同伴'] },
+          ],
+        }],
+      }),
+    ];
+
+    const opDiag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(opDiag.overallStatus).toBe('partial_readable');
+    expect(opDiag.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(opDiag.scan.records[0]).toMatchObject({
+      messageIndex: 1,
+      operationKind: 'sheet_replace',
+      attribution: 'single_sheet',
+      sheetKeys: ['sheet_1'],
+    });
+    expect(opDiag.sheetsByKey.sheet_0.status).toBe('complete');
+    expect(opDiag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称'], ['1', '主角'], ['2', '同伴']]);
+    expect(opDiag.sheetsByKey.sheet_1.status).toBe('partial');
+    expect(opDiag.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '木剑']]);
+
+    // (b) operation sheet_replace sheetKey 不合法（无法归属）
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2-sr-op-badkey',
+          createdAt: 2,
+          source: 'manual_crud',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: [],
+          changedSheetKeys: [],
+          operations: [
+            { kind: 'sheet_replace', sheetKey: 'bad_key', sheet: makeSheet('角色表', [['1', '主角']]) as any, reason: 'manual_crud' },
+          ],
+        }],
+      }),
+    ];
+
+    const badKeyDiag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(badKeyDiag.overallStatus).toBe('partial_readable');
+    expect(badKeyDiag.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+    expect(badKeyDiag.sheetsByKey.sheet_0.status).toBe('partial');
+
+    // (c) legacy patch sheet_replace 缺少 content（仅影响该表）
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_1: makeSheet('背包', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2-sr-patch-nocontent',
+          createdAt: 2,
+          source: 'manual_crud',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [],
+          patches: [
+            { kind: 'sheet_replace', sheetKey: 'sheet_1', sheet: { uid: 'bag_0', name: '背包' } as any, reason: 'fallback' },
+            { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '同伴'] },
+          ],
+        }],
+      }),
+    ];
+
+    const patchDiag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(patchDiag.overallStatus).toBe('partial_readable');
+    expect(patchDiag.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(patchDiag.scan.records[0]).toMatchObject({
+      messageIndex: 1,
+      artifactKind: 'patch',
+      operationKind: 'sheet_replace',
+      attribution: 'single_sheet',
+      sheetKeys: ['sheet_1'],
+    });
+    expect(patchDiag.sheetsByKey.sheet_0.status).toBe('complete');
+    expect(patchDiag.sheetsByKey.sheet_1.status).toBe('partial');
+  });
+
+  it('2.4：legacy patch 的 kind 未知时必须检出且仅影响归属表（缺少有效 sheetKey 时标无法归属）', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_1: makeSheet('背包', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2-unknown-patch-kind',
+          createdAt: 2,
+          source: 'manual_crud',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [],
+          patches: [
+            { kind: 'mystery_patch_kind', sheetKey: 'sheet_1' } as any,
+            { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '同伴'] },
+          ],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).toBe('partial_readable');
+    expect(diag.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(diag.scan.records[0]).toMatchObject({
+      messageIndex: 1,
+      aiFloor: 2,
+      artifactKind: 'patch',
+      operationKind: 'mystery_patch_kind',
+      attribution: 'single_sheet',
+      sheetKeys: ['sheet_1'],
+    });
+    expect(diag.sheetsByKey.sheet_0.status).toBe('complete');
+    expect(diag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称'], ['1', '主角'], ['2', '同伴']]);
+    expect(diag.sheetsByKey.sheet_1.status).toBe('partial');
+    expect(diag.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '木剑']]);
+  });
+});

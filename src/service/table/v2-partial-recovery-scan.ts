@@ -300,6 +300,14 @@ function isSheetKey_ACU(value: unknown): value is string {
   return typeof value === 'string' && value.startsWith('sheet_');
 }
 
+/** 严格回放 applyTablePatchV2_ACU 实际支持且在 TablePatchV2_ACU 定义的全部 legacy patch kind。 */
+const KNOWN_LEGACY_PATCH_KINDS_ACU = new Set<string>([
+  'sheet_replace',
+  'row_upsert',
+  'row_delete',
+  'meta_update',
+]);
+
 function getErrorReason_ACU(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error || '未知错误');
   return redactReplaySqlFailureMessage_ACU(raw);
@@ -1770,7 +1778,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 hasAtOrAfterRootStructuralIssue = true;
                 break;
               }
-              if (op.kind === 'sql_sheet_batch' && !Array.isArray(op.statements)) {
+              if ((op.kind === 'sql_sheet_batch' || op.kind === 'sql_batch') && !Array.isArray(op.statements)) {
                 hasAtOrAfterRootStructuralIssue = true;
                 break;
               }
@@ -1778,9 +1786,34 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 hasAtOrAfterRootStructuralIssue = true;
                 break;
               }
-              if (op.kind === 'data_replace' && isPlainObject_ACU(op.data)) {
+              if (op.kind === 'data_replace') {
+                if (!isPlainObject_ACU(op.data)) {
+                  hasAtOrAfterRootStructuralIssue = true;
+                  break;
+                }
+                const replaceSheetKeys = Object.keys(op.data).filter(isSheetKey_ACU);
+                if (replaceSheetKeys.length === 0) {
+                  hasAtOrAfterRootStructuralIssue = true;
+                  break;
+                }
+                let hasBadSheetInReplace = false;
+                for (const rk of replaceSheetKeys) {
+                  if (!validateSingleSheet_ACU(rk, op.data[rk], `data_replace ${rk}`, 'historical').ok) {
+                    hasBadSheetInReplace = true;
+                    break;
+                  }
+                }
+                if (hasBadSheetInReplace) {
+                  hasAtOrAfterRootStructuralIssue = true;
+                  break;
+                }
                 seedPreCheckBaseKeys(op.data);
-              } else if (op.kind === 'sheet_replace' && isSheetKey_ACU(op.sheetKey)) {
+              } else if (op.kind === 'sheet_replace') {
+                if (!isSheetKey_ACU(op.sheetKey)
+                  || !validateSingleSheet_ACU(op.sheetKey, op.sheet, `sheet_replace@${op.sheetKey}`, 'historical').ok) {
+                  hasAtOrAfterRootStructuralIssue = true;
+                  break;
+                }
                 seenSheetKeysInPreCheck.add(op.sheetKey);
               } else if ((op.kind === 'sql_batch' || op.kind === 'sql_sheet_batch')
                 && Array.isArray(op.statements)
@@ -1800,11 +1833,18 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             )) continue;
             if (isAnchorFrame && entry.seq === replacementAnchorCursor!.seq) continue;
             for (const patch of rawPatches) {
-              if (!isPlainObject_ACU(patch) || typeof patch.kind !== 'string' || !isSheetKey_ACU(patch.sheetKey)) {
+              if (!isPlainObject_ACU(patch)
+                || typeof patch.kind !== 'string'
+                || !KNOWN_LEGACY_PATCH_KINDS_ACU.has(patch.kind)
+                || !isSheetKey_ACU(patch.sheetKey)) {
                 hasAtOrAfterRootStructuralIssue = true;
                 break;
               }
               if (patch.kind === 'sheet_replace') {
+                if (!validateSingleSheet_ACU(patch.sheetKey, patch.sheet, `legacy sheet_replace@${patch.sheetKey}`, 'historical').ok) {
+                  hasAtOrAfterRootStructuralIssue = true;
+                  break;
+                }
                 seenSheetKeysInPreCheck.add(patch.sheetKey);
               } else if ((patch.kind === 'row_upsert' || patch.kind === 'row_delete' || patch.kind === 'meta_update')
                 && !sawDynamicSqlCreateTable
@@ -2560,8 +2600,9 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             if (attribution.attribution === 'unattributable') {
               const anyActiveSheetBroken = [...trackers.values()].some(t => t.visibility !== 'hidden' && t.broken);
               const isSqlTryOp = opKind === 'sql_batch' || opKind === 'sql_sheet_batch';
+              const hasValidSqlStatementsArray = isSqlTryOp && Array.isArray((operation as any).statements);
               const canTryExecute = !activeStateTaintedByUnattributable && (
-                (isSqlTryOp && (
+                (hasValidSqlStatementsArray && (
                   !anyActiveSheetBroken
                   || canProveSqlDisjointFromFrozenSheets(
                     operation as Extract<TableMutationOperationV2_ACU, { kind: 'sql_batch' | 'sql_sheet_batch' }>,
@@ -2863,6 +2904,21 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   reason: `legacy patch 缺少有效 sheetKey（kind=${patchKind}）`,
                 });
                 break;
+              }
+              if (!KNOWN_LEGACY_PATCH_KINDS_ACU.has(patchKind)) {
+                recordBadEntry({
+                  messageIndex,
+                  aiFloor,
+                  scope: 'at_or_after_root',
+                  artifactKind: 'patch',
+                  attribution: 'single_sheet',
+                  sheetKeys: [patchKey],
+                  seq: entry.seq,
+                  operationIndex: patchIndex,
+                  operationKind: patchKind,
+                  reason: `不支持的 legacy patch kind: ${patchKind}`,
+                });
+                continue;
               }
               if (patchKind === 'sheet_replace') {
                 const validated = validateSingleSheet_ACU(patchKey, (patch as any).sheet, `legacy sheet_replace@${patchKey}`, 'historical');
