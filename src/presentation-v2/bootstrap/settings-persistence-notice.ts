@@ -3,6 +3,7 @@
  * 宿主重新确认落盘后结束任务。设置加载后检查一次保全副本，有可恢复副本时登记提示。
  */
 import { watch } from 'vue';
+import * as settingsPersistenceStatus_ACU from '../../service/settings/settings-persistence-status';
 import {
   getSettingsPersistenceState_ACU,
   subscribeSettingsPersistence_ACU,
@@ -73,6 +74,10 @@ export function installSettingsPersistenceNotice_ACU(options: SettingsPersistenc
   cleanups.push(stopHub);
   sync_ACU(getSettingsPersistenceState_ACU());
   syncRescue_ACU(settingsRescueCandidate_ACU.value, options.openShell);
+  const flushLocalCacheNotice = (settingsPersistenceStatus_ACU as any).flushPendingLocalConfigCacheUnavailableNotice_ACU;
+  if (typeof flushLocalCacheNotice === 'function') {
+    flushLocalCacheNotice();
+  }
   void refreshSettingsRescueCandidate_ACU();
 }
 

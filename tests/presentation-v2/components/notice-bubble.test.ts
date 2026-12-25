@@ -17,6 +17,7 @@ const mountedApps: Array<{ app: App<Element>; el: HTMLElement }> = [];
 
 function mountBubble(initialSlide: NoticeSlide, opts: {
   task?: Record<string, unknown> | null;
+  showRealWork?: boolean;
   onPause?: () => void;
   onResume?: () => void;
 } = {}) {
@@ -34,7 +35,7 @@ function mountBubble(initialSlide: NoticeSlide, opts: {
       viewportWidth: 1024,
       viewportHeight: 768,
       actionBusy: false,
-      showRealWork: true,
+      showRealWork: opts.showRealWork ?? true,
       appearance: defaultNoticeBubbleAppearance_ACU(),
       onPause,
       onResume,
@@ -242,5 +243,30 @@ describe('NoticeBubble 错误诊断与交互', () => {
 
     dispatchPointerLeave(bubble, 'mouse');
     expect(onResume).toHaveBeenCalledTimes(2);
+  });
+
+  it('showRealWork 默认关闭时，warning 级别提醒仍直接展示真实标题和正文，不被桌宠状态词遮住', () => {
+    const warningText = '本地配置副本（IndexedDB）暂不可用，设置仍会正常保存到酒馆。';
+    const { el } = mountBubble(
+      {
+        type: 'notice',
+        key: 'warn-local-cache',
+        word: '整理',
+        notice: {
+          id: 'n-warn-1',
+          kind: 'warning',
+          title: '本地配置副本',
+          text: warningText,
+          createdAt: 0,
+          actions: [],
+        },
+      },
+      { showRealWork: false },
+    );
+
+    expect(el.querySelector('.acu-notice-bubble__heading')?.textContent?.trim()).toBe('本地配置副本');
+    expect(el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe(warningText);
+    expect(el.querySelector('.acu-notice-bubble__detail')).toBeNull();
+    expect(el.querySelector('.acu-notice-bubble__hint')).toBeNull();
   });
 });

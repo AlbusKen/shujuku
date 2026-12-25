@@ -92,6 +92,8 @@ export interface NotifyOptions_ACU {
   actions?: NoticeAction_ACU[];
   /** 业务错误码，原样随通知传给气泡展示。 */
   code?: string;
+  /** 通知实际被界面取出展示（shiftNotice_ACU）时触发；被溢出丢弃或提前撤回时不触发。 */
+  onDisplayed?: () => void;
 }
 
 export interface NoticeHubSnapshot_ACU {
@@ -121,6 +123,7 @@ let settingsVersion_ACU = 0;
 let nextId_ACU = 1;
 let snapshot_ACU: NoticeHubSnapshot_ACU | null = null;
 const dedupe_ACU = new Map<string, number>();
+const noticeMeta_ACU = new Map<string, { dedupeKey: string; onDisplayed?: () => void }>();
 const listeners_ACU = new Set<() => void>();
 
 function emit_ACU(): void {
@@ -234,11 +237,20 @@ export function notify_ACU(kind: NoticeKind_ACU, rawText: unknown, options: Noti
     actions: Array.isArray(options.actions) ? options.actions.filter(action => action && action.label) : [],
   };
   if (code) notice.code = code;
+  noticeMeta_ACU.set(notice.id, {
+    dedupeKey: key,
+    ...(typeof options.onDisplayed === 'function' ? { onDisplayed: options.onDisplayed } : {}),
+  });
   notices_ACU = [...notices_ACU, notice];
   if (notices_ACU.length > NOTICE_QUEUE_LIMIT_ACU) {
     const dropped = notices_ACU.slice(0, notices_ACU.length - NOTICE_QUEUE_LIMIT_ACU);
     notices_ACU = notices_ACU.slice(-NOTICE_QUEUE_LIMIT_ACU);
     for (const item of dropped) {
+      const meta = noticeMeta_ACU.get(item.id);
+      if (meta) {
+        noticeMeta_ACU.delete(item.id);
+        dedupe_ACU.delete(meta.dedupeKey);
+      }
       if (item.kind === 'error') {
         logError_ACU(`[通知] 待播队列已满，丢弃最旧错误通知：${item.title ? `${item.title} · ` : ''}${item.code ? `[${item.code}] ` : ''}${item.rawText ?? item.text}`);
       } else {
@@ -250,11 +262,37 @@ export function notify_ACU(kind: NoticeKind_ACU, rawText: unknown, options: Noti
   return notice.id;
 }
 
+/** 查询指定 id 的通知是否仍在待播队列中（尚未被界面取出展示）。 */
+export function hasQueuedNotice_ACU(id: string): boolean {
+  if (!id) return false;
+  return notices_ACU.some(item => item.id === id);
+}
+
+/** 从待播队列中撤回尚未弹出的通知；已弹出或不存在时返回 false。 */
+export function removeQueuedNotice_ACU(id: string): boolean {
+  if (!id) return false;
+  const before = notices_ACU.length;
+  notices_ACU = notices_ACU.filter(item => item.id !== id);
+  if (notices_ACU.length === before) return false;
+  const meta = noticeMeta_ACU.get(id);
+  if (meta) {
+    noticeMeta_ACU.delete(id);
+    dedupe_ACU.delete(meta.dedupeKey);
+  }
+  emit_ACU();
+  return true;
+}
+
 /** 气泡取出下一条待播消息（出队）。 */
 export function shiftNotice_ACU(): Notice_ACU | null {
   if (!notices_ACU.length) return null;
   const [head, ...rest] = notices_ACU;
   notices_ACU = rest;
+  const meta = noticeMeta_ACU.get(head.id);
+  noticeMeta_ACU.delete(head.id);
+  if (meta?.onDisplayed) {
+    try { meta.onDisplayed(); } catch { /* 回调异常不允许影响气泡出队。 */ }
+  }
   emit_ACU();
   return head;
 }
@@ -262,6 +300,13 @@ export function shiftNotice_ACU(): Notice_ACU | null {
 /** 丢弃全部待播消息（静默模式开启时由气泡调用）。 */
 export function clearNotices_ACU(): void {
   if (!notices_ACU.length) return;
+  for (const item of notices_ACU) {
+    const meta = noticeMeta_ACU.get(item.id);
+    if (meta) {
+      noticeMeta_ACU.delete(item.id);
+      dedupe_ACU.delete(meta.dedupeKey);
+    }
+  }
   notices_ACU = [];
   emit_ACU();
 }
@@ -409,5 +454,6 @@ export function __resetNoticeHubForTests_ACU(): void {
   nextId_ACU = 1;
   snapshot_ACU = null;
   dedupe_ACU.clear();
+  noticeMeta_ACU.clear();
   listeners_ACU.clear();
 }

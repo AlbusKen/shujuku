@@ -122,8 +122,8 @@ const tone = computed(() => {
   return props.task?.kind || "info";
 });
 
-/** 错误始终显示真实内容，不受桌宠工作内容开关影响。 */
-const showRealContent = computed(() => props.showRealWork || tone.value === "error");
+/** 错误与警告始终显示真实内容，不受桌宠工作内容开关影响。 */
+const showRealContent = computed(() => props.showRealWork || tone.value === "error" || tone.value === "warning");
 
 /** 调用方随通知或任务传入的业务错误码（如续写的 CONTINUATION_*），只在错误气泡展示。 */
 const noticeCode = computed(() => {
