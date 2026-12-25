@@ -6033,29 +6033,48 @@ export async function orchestrateManualUpdate_ACU(
                     `${failureError} 检测到聊天已切换，已停止写回原聊天恢复数据，未改动当前聊天；原聊天本次已清理的数据未能自动恢复。`,
                 );
             }
-            const preRestoreBackup = snapshotManualRefillPreCleanupBackup_ACU(
-                liveChatBeforeRestore,
-                refillCleanupBackup.inRangeIsolatedData.map((item) => item.index),
-                refillCleanupBackup.isolationKey,
-            );
-            try {
-                restoreManualRefillPreCleanupBackup_ACU(liveChatBeforeRestore, refillCleanupBackup);
-                await saveChatToHostStrict_ACU();
-            } catch (restoreError: any) {
-                logError_ACU('[Manual Refill] 零提交失败后恢复清理前数据与索引失败:', restoreError);
-                const liveChatOnError = getChatArray_ACU();
-                if (isManualRefillBackupTargetChatCurrent_ACU(liveChatOnError, preRestoreBackup)) {
-                    restoreManualRefillPreCleanupBackup_ACU(liveChatOnError, preRestoreBackup);
+            const MAX_RESTORE_SAVE_ATTEMPTS = 2;
+            restoreManualRefillPreCleanupBackup_ACU(liveChatBeforeRestore, refillCleanupBackup);
+            let restoreSaved = false;
+            let restoreSaveError: any = null;
+            let switchedDuringRetry = false;
+            for (let attempt = 1; attempt <= MAX_RESTORE_SAVE_ATTEMPTS; attempt += 1) {
+                if (attempt > 1 && !isManualRefillBackupTargetChatCurrent_ACU(getChatArray_ACU(), refillCleanupBackup)) {
+                    switchedDuringRetry = true;
+                    break;
+                }
+                try {
+                    await saveChatToHostStrict_ACU();
+                    restoreSaved = true;
+                    restoreSaveError = null;
+                    break;
+                } catch (restoreError: any) {
+                    restoreSaveError = restoreError;
+                    logError_ACU(
+                        `[Manual Refill] 零提交失败后恢复清理前数据与索引保存失败（第 ${attempt}/${MAX_RESTORE_SAVE_ATTEMPTS} 次）:`,
+                        restoreError,
+                    );
+                }
+            }
+            if (switchedDuringRetry) {
+                logWarn_ACU('[Manual Refill] 恢复保存重试期间检测到聊天已切换，已停止重试，未改动当前聊天。');
+                return buildManualRefillFailureResult(
+                    `${failureError} 恢复保存重试期间检测到聊天已切换，已停止保存，未改动当前聊天。`,
+                );
+            }
+            if (!restoreSaved) {
+                // 保留内存中已还原的原数据与原索引，不回退到已清理态，也不调用 loadAllChatMessages_ACU 覆盖内存；
+                // 后续任意一次聊天保存成功即可把这份原数据落盘。
+                if (isManualRefillBackupTargetChatCurrent_ACU(getChatArray_ACU(), refillCleanupBackup)) {
                     try {
-                        await loadAllChatMessages_ACU();
                         await refreshData();
                     } catch (refreshError) {
-                        logWarn_ACU('[Manual Refill] 恢复失败后刷新运行时数据失败:', refreshError);
+                        logWarn_ACU('[Manual Refill] 恢复保存失败后刷新运行时数据失败:', refreshError);
                     }
                 }
-                const restoreReason = restoreError?.message || String(restoreError || '保存失败');
+                const restoreReason = restoreSaveError?.message || String(restoreSaveError || '保存失败');
                 return buildManualRefillFailureResult(
-                    `${failureError} 尝试恢复清理前的数据与索引时保存失败，已清理的数据不可恢复（${restoreReason}）。`,
+                    `${failureError} 原数据已在当前页面还原，但保存失败，请先不要刷新或切换聊天，重新保存成功后才算恢复（失败原因：${restoreReason}）。`,
                 );
             }
             let reloadFailed = false;
@@ -6073,15 +6092,22 @@ export async function orchestrateManualUpdate_ACU(
                 );
             }
             const verified = !reloadFailed && verifyManualRefillPreCleanupBackupApplied_ACU(postReloadChat, refillCleanupBackup);
+            if (!verified) {
+                // 若宿主读回仍不一致，把内存重新还原为清理前原数据与原索引并保留在当前页面，防止丢失最后一份副本。
+                restoreManualRefillPreCleanupBackup_ACU(postReloadChat, refillCleanupBackup);
+                try {
+                    await refreshData();
+                } catch (refreshError) {
+                    logWarn_ACU('[Manual Refill] 恢复校验不一致后刷新运行时数据失败:', refreshError);
+                }
+                return buildManualRefillFailureResult(
+                    `${failureError} 原数据已在当前页面还原，但保存失败（保存后校验发现聊天存储与内存不一致），请先不要刷新或切换聊天，重新保存成功后才算恢复。`,
+                );
+            }
             try {
                 await refreshData();
             } catch (refreshError) {
                 logWarn_ACU('[Manual Refill] 恢复后刷新运行时数据失败:', refreshError);
-            }
-            if (!verified) {
-                return buildManualRefillFailureResult(
-                    `${failureError} 恢复保存后校验发现聊天存储与内存不一致，已清理的数据未能确认恢复（不可恢复）。`,
-                );
             }
             return buildManualRefillFailureResult(`${failureError} 已恢复清理前的表格数据与索引。`);
         }
