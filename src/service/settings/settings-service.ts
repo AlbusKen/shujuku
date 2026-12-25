@@ -219,13 +219,11 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
                     return { recovered: false, error: readErr };
                 }
             }
-            const recovered = !isConfigIdbCacheLoadFailed_ACU()
-                && settingsStorageReadyForSave_ACU
-                && !isProfileTemplateReadUnreadable_ACU(activeCode);
-            if (recovered && isIndexedDbAvailable_ACU()) {
-                cancelPendingLocalConfigCacheUnavailableNotice_ACU();
-            }
-            return { recovered };
+            return {
+                recovered: !isConfigIdbCacheLoadFailed_ACU()
+                    && settingsStorageReadyForSave_ACU
+                    && !isProfileTemplateReadUnreadable_ACU(activeCode),
+            };
         }
 
         try {
@@ -234,11 +232,7 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
                 notifySettingsDeferredLoadSettled_ACU();
                 notifyChatConfigurationChanged_ACU('fill-mode');
             }
-            const recovered = !isConfigIdbCacheLoadFailed_ACU() && settingsStorageReadyForSave_ACU;
-            if (recovered && isIndexedDbAvailable_ACU()) {
-                cancelPendingLocalConfigCacheUnavailableNotice_ACU();
-            }
-            return { recovered };
+            return { recovered: !isConfigIdbCacheLoadFailed_ACU() && settingsStorageReadyForSave_ACU };
         } catch (error) {
             const readErr = error instanceof ConfigStorageReadError_ACU
                 ? error

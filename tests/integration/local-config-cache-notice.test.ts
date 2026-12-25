@@ -112,6 +112,8 @@ import {
 } from '../../src/shared/notice-hub';
 import {
   clearProfileTemplateReadFailed_ACU,
+  isProfileTemplateReadUnreadable_ACU,
+  markProfileTemplateReadFailed_ACU,
   setSettingsStorageReadyForSave_ACU,
 } from '../../src/shared/settings-load-readiness';
 import {
@@ -123,6 +125,7 @@ import {
   configIdbRemoveCached_ACU,
   ensureConfigIdbCacheLoaded_ACU,
   initTavernSettingsBridge_ACU,
+  isConfigIdbCacheLoadFailed_ACU,
   retryConfigIdbCacheLoad_ACU,
 } from '../../src/data/storage/tavern-storage';
 import { _resetSettingsSaveConfirm_ACU } from '../../src/data/storage/settings-save-confirm';
@@ -152,6 +155,7 @@ const VALID_TEMPLATE_A = JSON.stringify({
 interface FakeIdbController {
   mode: 'ok' | 'open-error' | 'put-error';
   data: Map<string, string>;
+  openCalls: number;
   errorName: string;
   secretMessage: string;
   failPutKeys: Set<string>;
@@ -163,6 +167,7 @@ function createFakeIdbController(initialEntries: Array<[string, string]> = []): 
   const controller: FakeIdbController = {
     mode: 'ok',
     data: new Map(initialEntries),
+    openCalls: 0,
     errorName: 'QuotaExceededError',
     secretMessage: 'sk-idb-secret-leak-99999',
     failPutKeys: new Set<string>(),
@@ -170,6 +175,7 @@ function createFakeIdbController(initialEntries: Array<[string, string]> = []): 
     install() {
       mockTopLevelWindow.indexedDB = {
         open: () => {
+          controller.openCalls += 1;
           const openReq: any = {};
           if (controller.mode === 'open-error') {
             queueMicrotask(() => {
@@ -413,7 +419,7 @@ describe('K3D：本地副本（IndexedDB）不可用但设置仍可保存到酒�
     expect(getLocalCacheNotices()).toHaveLength(0);
   });
 
-  it('重试成功后不再显示尚未弹出的提醒（同时覆盖 retrySettingsLoadAfterIdbFailure 与 retryConfigIdbCacheLoad）', async () => {
+  it('重试成功后不再显示尚未弹出的提醒（同时覆盖回补写入成功与 retrySettingsLoadAfterIdbFailure / retryConfigIdbCacheLoad）', async () => {
     setupCompleteTavernNamespace();
     const idb = createFakeIdbController();
     idb.mode = 'open-error';
@@ -424,10 +430,18 @@ describe('K3D：本地副本（IndexedDB）不可用但设置仍可保存到酒�
     loadSettings_ACU();
     expect(getLocalCacheNotices()).toHaveLength(1);
 
-    // 界面尚未展示前，IndexedDB 恢复且重试成功
+    // 降级期间保存一次，使待回补键进入队列，并在稍后经生产重试入口一起回补成功
+    settings_ACU.apiPresets.push({ name: '回补成功预设' });
+    expect(saveSettings_ACU().saved).toBe(true);
+    await retrySettingsLoadAfterIdbFailure_ACU('settle_failed_save_retry');
+    expect(getLocalCacheNotices()).toHaveLength(1);
+
+    // 界面尚未展示前，IndexedDB 恢复且重试与回补写入均成功 -> 撤回旧提醒
     idb.mode = 'ok';
     const retryRes = await retrySettingsLoadAfterIdbFailure_ACU('test_recover_before_display');
     expect(retryRes.recovered).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(idb.data.get(getProfileSettingsKey_ACU(''))).toContain('回补成功预设');
     expect(getLocalCacheNotices()).toHaveLength(0);
 
     // 随后界面就绪时也不应再补发已取消的提醒
@@ -567,12 +581,23 @@ describe('K3D：本地副本（IndexedDB）不可用但设置仍可保存到酒�
     loadSettings_ACU();
     expect(getLocalCacheNotices()).toHaveLength(0);
 
+    const openCallsBeforeSave = idb.openCalls;
     delete mockTopLevelWindow.indexedDB;
     mockIsIndexedDbAvailable.mockReturnValue(false);
     const saveWhenIdbGone = saveSettings_ACU();
     expect(saveWhenIdbGone.saved).toBe(true);
     expect(saveWhenIdbGone.storageType).toBe('tavern');
     expect(getLocalCacheNotices()).toHaveLength(1);
+    expect(isConfigIdbCacheLoadFailed_ACU()).toBe(false);
+    expect(idb.openCalls).toBe(openCallsBeforeSave);
+
+    // 若 saveSettings_ACU 在无 IndexedDB 时误触发了 retrySettingsLoadAfterIdbFailure_ACU，
+    // 处于 read_failed 隔离态的模板会被重试重新读取并解除隔离；不触发重试则隔离态应保持不变
+    markProfileTemplateReadFailed_ACU('', 'read_failed');
+    expect(saveSettings_ACU().saved).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(isProfileTemplateReadUnreadable_ACU('')).toBe(true);
+    clearProfileTemplateReadFailed_ACU('');
 
     // 3. 未连接酒馆且无 IndexedDB：不发这条提醒（保持原有 tavern_unavailable 保存警告）
     resetAll();
@@ -605,7 +630,7 @@ describe('K3D：本地副本（IndexedDB）不可用但设置仍可保存到酒�
     expect(getLocalCacheNotices()).toHaveLength(0);
   });
 
-  it('尚未弹出的提醒被重试恢复撤回后，1.2 秒内回补同步写入再次失败时不被短期去重吞掉', async () => {
+  it('降级期间保存后走 retrySettingsLoadAfterIdbFailure_ACU：重读成功撤回旧提醒但回补写入失败时，新提醒应保留', async () => {
     setupCompleteTavernNamespace();
     const idb = createFakeIdbController();
     idb.mode = 'open-error';
@@ -625,7 +650,7 @@ describe('K3D：本地副本（IndexedDB）不可用但设置仍可保存到酒�
     // 紧接着（< 1.2 秒内）IndexedDB 可打开并读完游标（触发 onRecovered 撤回原提醒），
     // 但紧随其后的回补写入 flushPendingConfigIdbWrites_ACU 失败（触发 onWriteFailure）
     idb.mode = 'put-error';
-    await expect(retryConfigIdbCacheLoad_ACU()).resolves.toBe(true);
+    await expect(retrySettingsLoadAfterIdbFailure_ACU('flush_fail_after_recovery')).resolves.toEqual({ recovered: true });
     await new Promise((resolve) => setTimeout(resolve, 15));
 
     expect(getLocalCacheNotices()).toHaveLength(1);
