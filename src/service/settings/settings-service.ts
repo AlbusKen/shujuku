@@ -19,7 +19,7 @@ import { applyContentSafetyProfileDefaults_ACU, CONTENT_SAFETY_PROFILE_PROMPT_KE
 import { upgradeTimeRecallPrefill_ACU } from '../plot/time-recall-prefill';
 import { globalMeta_ACU, listStoredProfileCodes_ACU, loadGlobalMeta_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, setGlobalMetaWriteSuspended_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
-import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
+import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
 import { getProfileRecoveryCodes_ACU, setProfileRecoveryCodes_ACU } from './profile-recovery-state';
 import { buildInMemoryDefaultTemplate_ACU, isDefaultTableTemplateCandidate_ACU, normalizeLoadedTemplateObject_ACU, readAndValidateProfileTemplate_ACU } from './settings-template-loader';
 import { SERVER_CONFLICT_NOTICE_TEXT_ACU, evaluateFirstWriteServerGate_ACU, getCurrentSettingsLoadBaseline_ACU, isCurrentSettingsLoadedFromDefaults_ACU, markSettingsFirstWriteCommitted_ACU, recordSettingsLoadBaseline_ACU, resetServerWriteVerificationState_ACU, verifyServerSettingsBeforeFirstWrite_ACU, type ServerSettingsVerificationResult_ACU } from './settings-server-sync';
@@ -81,8 +81,11 @@ export const _set_settingsStorageReadyForSave_ACU = (val: boolean) => {
 };
 
 /**
- * 显式重试加载 IndexedDB 本地副本并在恢复后自动重载设置；
- * 同一时间只执行一次，不进行后台无限轮询。
+ * 显式重试配置读取（含 IndexedDB 本地副本失败、非 IDB 临时读取失败、内容损坏后的重新读取）：
+ * - 同一时间只执行一次，不进行后台无限轮询；
+ * - 锁定状态下执行完整只读重载，若仍损坏或不可读则保持锁定且零写入；
+ * - 降级运行态（设置已正常加载）绝不整份重载 `settings_ACU` 以免覆盖用户未保存的内存修改，
+ *   仅当模板处于 `read_failed` 隔离态时重新读取模板以解除隔离并换回原模板。
  */
 export function retrySettingsLoadAfterIdbFailure_ACU(
     reason = 'manual_retry',
@@ -91,15 +94,56 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
     const pending = (async () => {
         const hadIdbFailure = isConfigIdbCacheLoadFailed_ACU();
         const hadSettingsFailure = !!settingsReadFailure_ACU;
-        if (!hadIdbFailure && !hadSettingsFailure && settingsStorageReadyForSave_ACU) {
+        const isLocked = hadSettingsFailure || !settingsStorageReadyForSave_ACU;
+        const activeCode = normalizeIsolationCode_ACU(
+            settings_ACU?.dataIsolationCode || globalMeta_ACU?.activeIsolationCode || '',
+        );
+        const templateReadUnreadable = isProfileTemplateReadUnreadable_ACU(activeCode);
+
+        if (!isLocked && !hadIdbFailure && !templateReadUnreadable) {
             return { recovered: true };
         }
-        const idbReady = isIndexedDbAvailable_ACU()
-            ? await retryConfigIdbCacheLoad_ACU()
-            : true;
-        if (!idbReady && isConfigIdbCacheLoadFailed_ACU() && !hadSettingsFailure && settingsStorageReadyForSave_ACU) {
-            return { recovered: false };
+
+        let yieldedAsync = false;
+        if (hadIdbFailure && isIndexedDbAvailable_ACU()) {
+            yieldedAsync = true;
+            const idbReady = await retryConfigIdbCacheLoad_ACU();
+            if (!idbReady && !isLocked) {
+                return { recovered: false };
+            }
         }
+        if (!yieldedAsync) {
+            await Promise.resolve();
+        }
+
+        if (!isLocked) {
+            if (isProfileTemplateReadUnreadable_ACU(activeCode)) {
+                try {
+                    const tplResult = loadTemplateFromStorage_ACU(activeCode, {
+                        allowPersistMigration: false,
+                        allowLocalCacheFallback: false,
+                    });
+                    if (tplResult.loaded === 'persisted' || tplResult.loaded === 'default') {
+                        applyTemplateScopeForCurrentChat_ACU({ isolationKey: activeCode });
+                    }
+                } catch (error) {
+                    const readErr = error instanceof ConfigStorageReadError_ACU
+                        ? error
+                        : new ConfigStorageReadError_ACU('template', 'read_failed', {
+                            stage: 'retry_template_reload',
+                            causeName: extractSafeErrorName_ACU(error),
+                        });
+                    logError_ACU(`[设置重试:${reason}] 重新读取模板仍失败：${readErr.message}`);
+                    return { recovered: false, error: readErr };
+                }
+            }
+            return {
+                recovered: !isConfigIdbCacheLoadFailed_ACU()
+                    && settingsStorageReadyForSave_ACU
+                    && !isProfileTemplateReadUnreadable_ACU(activeCode),
+            };
+        }
+
         try {
             loadSettings_ACU();
             if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
@@ -517,8 +561,8 @@ export const _reset_projectedPlotWorldbookScopeKey_ACU = () => { projectedPlotWo
 function checkSettingsWriteGate_ACU(options: { triggerRetry?: boolean } = {}): SaveSettingsResult_ACU | null {
   const shouldTriggerRetry = options.triggerRetry !== false && !isLoadingSettingsFromStorage_ACU;
   if (settingsReadFailure_ACU) {
-      if (shouldTriggerRetry && settingsReadFailure_ACU.reason === 'read_failed' && isConfigIdbCacheLoadFailed_ACU()) {
-          void retrySettingsLoadAfterIdbFailure_ACU('save_after_read_failed');
+      if (shouldTriggerRetry) {
+          void retrySettingsLoadAfterIdbFailure_ACU('save_after_read_locked');
       }
       return { saved: false, storageType: 'memory', code: 'storage_error', error: settingsReadFailure_ACU.message };
   }

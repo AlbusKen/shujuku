@@ -210,15 +210,24 @@ interface FakeIdbController {
   data: Map<string, string>;
   openCalls: number;
   errorName: string;
+  deferOpen: boolean;
+  releaseDeferredOpen: () => void;
   install: () => void;
 }
 
 function createFakeIdbController(initialEntries: Array<[string, string]> = []): FakeIdbController {
+  let pendingOpenCallbacks: Array<() => void> = [];
   const controller: FakeIdbController = {
     mode: 'ok',
     data: new Map(initialEntries),
     openCalls: 0,
     errorName: 'InvalidStateError',
+    deferOpen: false,
+    releaseDeferredOpen() {
+      const callbacks = pendingOpenCallbacks;
+      pendingOpenCallbacks = [];
+      for (const cb of callbacks) cb();
+    },
     install() {
       mockTopLevelWindow.indexedDB = {
         open: () => {
@@ -229,8 +238,15 @@ function createFakeIdbController(initialEntries: Array<[string, string]> = []): 
             throw err;
           }
           const openReq: any = {};
+          const schedule = (fn: () => void) => {
+            if (controller.deferOpen) {
+              pendingOpenCallbacks.push(fn);
+            } else {
+              queueMicrotask(fn);
+            }
+          };
           if (controller.mode === 'open-error') {
-            queueMicrotask(() => {
+            schedule(() => {
               const err = new Error('open-failed-secret-raw');
               err.name = controller.errorName;
               openReq.error = err;
@@ -292,7 +308,7 @@ function createFakeIdbController(initialEntries: Array<[string, string]> = []): 
             }),
           };
           openReq.result = db;
-          queueMicrotask(() => openReq.onsuccess?.());
+          schedule(() => openReq.onsuccess?.());
           return openReq;
         },
       };
@@ -756,6 +772,169 @@ describe('步骤 1（J）配置读取可靠性：真实 tavern-storage + 真实�
 
     settings_ACU.apiPresets.push({ name: '重试恢复后新预设' });
     expect(saveSettings_ACU().saved).toBe(true);
+  });
+
+  it('场景 4d：非 IndexedDB 的一次性读取失败被锁定后，再次保存可触发重试并在恢复后正常保存', async () => {
+    const profileKey = getProfileSettingsKey_ACU('');
+    let failOnce = true;
+    const ns: Record<string, any> = {
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+      }),
+      [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+    };
+    let storedProfile = JSON.stringify({ dataIsolationCode: '', apiPresets: [{ name: '原预设' }] });
+    Object.defineProperty(ns, profileKey, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('transient-host-getter-failure');
+        }
+        return storedProfile;
+      },
+      set(val: string) {
+        storedProfile = val;
+      },
+    });
+    const saveFn = vi.fn();
+    mockTopLevelWindow[TAVERN_BRIDGE_GLOBAL_KEY_ACU] = {
+      extension_settings: { __userscripts: { [TAVERN_SETTINGS_NAMESPACE_ACU]: ns } },
+      saveSettingsDebounced: saveFn,
+    };
+
+    const idb = createFakeIdbController();
+    idb.mode = 'ok';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    // 首次加载触发一次性非 IDB 读取异常 -> 锁定，IDB 本身未失败
+    expect(() => loadSettings_ACU()).toThrow(expect.objectContaining({ reason: 'read_failed' }));
+    expect(tavernStorageModule.isConfigIdbCacheLoadFailed_ACU()).toBe(false);
+
+    // 再次保存：本次被门禁阻止，同时触发异步重试重载（此时一次性异常已消失）
+    expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'storage_error' });
+    expect(saveFn).not.toHaveBeenCalled();
+
+    const retryResult = await settingsServiceModule.retrySettingsLoadAfterIdbFailure_ACU('await_non_idb_retry');
+    expect(retryResult.recovered).toBe(true);
+    expect(settingsServiceModule.isSettingsReadLocked_ACU()).toBe(false);
+
+    settings_ACU.apiPresets.push({ name: '恢复后保存的预设' });
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(storedProfile).toContain('恢复后保存的预设');
+  });
+
+  it('场景 4e：内容损坏锁定时重试只重新读取且仍保持锁定与原文不变，原文修好后重试可恢复', async () => {
+    const profileKey = getProfileSettingsKey_ACU('');
+    const corruptRaw = '{"apiPresets": [broken';
+    const { ns, saveFn } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+      }),
+      [profileKey]: corruptRaw,
+      [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+    });
+
+    const idb = createFakeIdbController();
+    idb.mode = 'ok';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    expect(() => loadSettings_ACU()).toThrow(expect.objectContaining({ reason: 'corrupt' }));
+
+    // 原文仍损坏时点击保存触发重试：保持锁定、零写入、损坏原文不被改写
+    expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'storage_error' });
+    const stillCorrupt = await settingsServiceModule.retrySettingsLoadAfterIdbFailure_ACU('retry_while_still_corrupt');
+    expect(stillCorrupt.recovered).toBe(false);
+    expect(stillCorrupt.error?.reason).toBe('corrupt');
+    expect(settingsServiceModule.isSettingsReadLocked_ACU()).toBe(true);
+    expect(ns[profileKey]).toBe(corruptRaw);
+    expect(saveFn).not.toHaveBeenCalled();
+
+    // 外部修好原文后，再次保存触发重试即可自动解锁并恢复保存
+    ns[profileKey] = JSON.stringify({ dataIsolationCode: '', apiPresets: [{ name: '修复后的预设' }] });
+    expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'storage_error' });
+    const recovered = await settingsServiceModule.retrySettingsLoadAfterIdbFailure_ACU('retry_after_repair');
+    expect(recovered.recovered).toBe(true);
+    expect(settingsServiceModule.isSettingsReadLocked_ACU()).toBe(false);
+    expect(settings_ACU.apiPresets.map((p: any) => p.name)).toContain('修复后的预设');
+
+    settings_ACU.apiPresets.push({ name: '修复后新增预设' });
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(ns[profileKey]).toContain('修复后新增预设');
+  });
+
+  it('场景 4f：降级保存触发后台重试期间，用户未保存的内存设置修改不被副本恢复覆盖，再次保存后落盘；且模板隔离在恢复后解除并换回原模板', async () => {
+    const profileKey = getProfileSettingsKey_ACU('');
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+      }),
+      [profileKey]: JSON.stringify({
+        dataIsolationCode: '',
+        autoUpdateThreshold: 3,
+        apiPresets: [{ name: '初始预设' }],
+      }),
+      // 酒馆缺当前模板，使模板进入 read_failed 隔离态
+    });
+
+    const idb = createFakeIdbController([
+      [getProfileTemplateKey_ACU(''), VALID_TEMPLATE_A],
+    ]);
+    idb.mode = 'open-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    // 降级加载：设置可保存，模板处于 read_failed 隔离态
+    expect(() => loadSettings_ACU()).not.toThrow();
+    expect(isProfileTemplateReadFailed_ACU('')).toBe(true);
+    expect(TABLE_TEMPLATE_ACU).not.toContain('用户真实模板A');
+
+    // 准备让 IDB 恢复，但挂起 open 请求以模拟“重试未完成”窗口
+    idb.mode = 'ok';
+    idb.deferOpen = true;
+
+    // 用户先做一次降级保存（触发后台 save_while_idb_degraded 重试）
+    settings_ACU.apiPresets.push({ name: '第一次降级保存' });
+    expect(saveSettings_ACU().saved).toBe(true);
+
+    // 重试尚未完成时，用户在内存中继续修改未保存的设置
+    settings_ACU.autoUpdateThreshold = 77;
+    settings_ACU.apiPresets.push({ name: '重试期间未保存的内存修改' });
+
+    // 放行 IDB 恢复并等待后台重试结束
+    const inFlightRetry = settingsServiceModule.retrySettingsLoadAfterIdbFailure_ACU('join_in_flight_degraded_retry');
+    idb.releaseDeferredOpen();
+    const retryRes = await inFlightRetry;
+    expect(retryRes.recovered).toBe(true);
+
+    // 验证 1：重试恢复后，内存中未保存的设置修改完整保留，没有被整份重载覆盖
+    expect(settings_ACU.autoUpdateThreshold).toBe(77);
+    expect(settings_ACU.apiPresets.map((p: any) => p.name)).toContain('重试期间未保存的内存修改');
+
+    // 验证 2：模板 read_failed 隔离态已解除，且换回 IDB 中的用户原模板
+    expect(isProfileTemplateReadFailed_ACU('')).toBe(false);
+    expect(TABLE_TEMPLATE_ACU).toContain('用户真实模板A');
+
+    // 验证 3：再次保存后，上述未保存的内存修改正确落盘
+    expect(saveSettings_ACU().saved).toBe(true);
+    const persisted = JSON.parse(ns[profileKey]);
+    expect(persisted.autoUpdateThreshold).toBe(77);
+    expect(persisted.apiPresets.map((p: any) => p.name)).toContain('重试期间未保存的内存修改');
   });
 
   it('场景 4b：重试期间的本地写入不会被 IDB 中的旧值覆盖', async () => {
