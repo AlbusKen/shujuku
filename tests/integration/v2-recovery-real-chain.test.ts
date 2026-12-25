@@ -1953,4 +1953,54 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     expect(h.callCustomOpenAI).not.toHaveBeenCalled();
     expect(h.reloadStorageProvider).not.toHaveBeenCalled();
   });
+
+  it('步骤 4C-2：保存等待期间原地复用数组切聊天（含 1.2s chatKey 未更新窗口）且保存失败时，不把原聊天回滚进新聊天；仅切隔离标识时仍回滚', async () => {
+    const { prepareV2Recovery_ACU, commitPreparedV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+
+    // 场景 A：SillyTavern 原地清空复用同一数组切到 chat-real-b，且 chatKey 仍在 1.2s 延迟未更新，随后 save 抛错
+    h.state.chatKey = 'chat-real-a';
+    h.state.hostChatId = 'chat-real-a';
+    h.state.isolationKey = '';
+    h.state.settings.dataIsolationEnabled = false;
+    h.state.settings.dataIsolationCode = '';
+    h.state.chat = makeRecoverableBackupChat();
+    const preparedA = await prepareV2Recovery_ACU();
+    expect(preparedA.planId).toBeTruthy();
+
+    const chatBMessages = [{ is_user: false, mes: '新聊天 B 真实内容', send_date: '2026-12-25 13:00' }];
+    h.saveChatStrict.mockImplementationOnce(async () => {
+      h.state.chat.splice(0, h.state.chat.length, ...JSON.parse(JSON.stringify(chatBMessages)));
+      h.state.hostChatId = 'chat-real-b'; // chatKey 故意仍为 chat-real-a，模拟 1.2s 窗口
+      throw new Error('保存超时');
+    });
+
+    const resA = await commitPreparedV2Recovery_ACU(preparedA.planId!);
+    expect(resA.status).toBe('commit_failed_rolled_back');
+    expect(resA.error).toContain('宿主保存失败');
+    expect(resA.error).toContain('聊天已切换');
+    expect(h.state.chat).toEqual(chatBMessages);
+
+    // 场景 B：仅切换隔离标识（聊天未变），随后 save 抛错 -> 必须回滚原聊天内存
+    h.state.chatKey = 'chat-real-a';
+    h.state.hostChatId = 'chat-real-a';
+    h.state.isolationKey = '';
+    h.state.settings.dataIsolationEnabled = false;
+    h.state.settings.dataIsolationCode = '';
+    h.state.chat = makeRecoverableBackupChat();
+    const beforeSnapshot = JSON.parse(JSON.stringify(h.state.chat));
+    const preparedB = await prepareV2Recovery_ACU();
+    expect(preparedB.planId).toBeTruthy();
+
+    h.saveChatStrict.mockImplementationOnce(async () => {
+      h.state.isolationKey = 'iso-beta';
+      h.state.settings.dataIsolationEnabled = true;
+      h.state.settings.dataIsolationCode = 'iso-beta';
+      throw new Error('保存被拒绝');
+    });
+
+    const resB = await commitPreparedV2Recovery_ACU(preparedB.planId!);
+    expect(resB.status).toBe('commit_failed_rolled_back');
+    expect(resB.error).toContain('已恢复内存聊天');
+    expect(h.state.chat).toEqual(beforeSnapshot);
+  });
 });

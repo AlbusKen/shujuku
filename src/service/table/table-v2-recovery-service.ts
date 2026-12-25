@@ -193,6 +193,16 @@ function currentScopeMatches_ACU(plan: RecoveryPlan_ACU): boolean {
   return liveChat === plan.chat
     && chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
 }
+/**
+ * 仅核对当前活跃聊天是否仍是计划捕获的原聊天（忽略隔离标识变化）。
+ * 用于保存失败后的内存回滚判断：切换聊天且宿主原地复用数组时不得把原聊天内容写进新聊天；
+ * 仅切换隔离标识而聊天未变时仍须回滚原聊天内存。
+ */
+function currentChatMatchesPlan_ACU(plan: RecoveryPlan_ACU): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === plan.chat
+    && chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey);
+}
 function getFrames_ACU(chat: any[], isolationKey: string): Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> {
   const frames: Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> = [];
   for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
@@ -1258,8 +1268,12 @@ export async function commitPreparedV2Recovery_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (error) {
-          plan.chat.splice(0, plan.chat.length, ...beforeChat);
-          return failure(`宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`);
+          if (currentChatMatchesPlan_ACU(plan)) {
+            plan.chat.splice(0, plan.chat.length, ...beforeChat);
+            return failure(`宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`);
+          }
+          plans_ACU.delete(planId);
+          return failure(`宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`);
         }
         hostSaved = true;
 

@@ -920,5 +920,48 @@ describe('table-v2-recovery-service', () => {
     }
   });
 
+  it('步骤 4C-2：宿主保存失败且期间原地复用数组切换聊天时，不回滚污染新聊天内存并如实说明', async () => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+    h.chat = chatWithFrame(source);
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+
+    const switchedChatMessages = [{ is_user: false, mes: '新聊天 B 的首楼消息', send_date: '2026-12-25 12:00' }];
+    h.save.mockImplementationOnce(async () => {
+      // 模拟 SillyTavern 原地清空并复用同一 chat 数组加载新聊天
+      h.chat.splice(0, h.chat.length, ...JSON.parse(JSON.stringify(switchedChatMessages)));
+      h.scope.chatKey = 'chat-switched-on-save-error';
+      throw new Error('网络中断导致保存失败');
+    });
+
+    const result = await commitPreparedV2Recovery_ACU(prepared.planId!);
+
+    expect(result.status).toBe('commit_failed_rolled_back');
+    expect(result.error).toContain('宿主保存失败');
+    expect(result.error).toContain('聊天已切换');
+    expect(result.error).toContain('网络中断导致保存失败');
+    expect(h.chat).toEqual(switchedChatMessages);
+  });
+
+  it('步骤 4C-2：宿主保存失败且期间仅切换隔离标识（聊天未变）时，仍须回滚原聊天内存', async () => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+    h.chat = chatWithFrame(source);
+    const beforeSnapshot = JSON.parse(JSON.stringify(h.chat));
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+
+    h.save.mockImplementationOnce(async () => {
+      h.scope.isolationKey = 'iso-other-on-save-error';
+      throw new Error('磁盘已满');
+    });
+
+    const result = await commitPreparedV2Recovery_ACU(prepared.planId!);
+
+    expect(result.status).toBe('commit_failed_rolled_back');
+    expect(result.error).toContain('已恢复内存聊天');
+    expect(result.error).toContain('磁盘已满');
+    expect(h.chat).toEqual(beforeSnapshot);
+  });
+
 });
 
