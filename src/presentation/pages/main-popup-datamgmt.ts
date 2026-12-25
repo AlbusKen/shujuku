@@ -49,7 +49,7 @@ export function generateDataMgmtTabHTML(): string {
                         </div>
 
                         <div class="button-group acu-data-mgmt-buttons">
-                            <button id="${SCRIPT_ID_PREFIX_ACU}-delete-current-local-data" class="btn-warning">删除当前标识本地数据</button>
+                            <button id="${SCRIPT_ID_PREFIX_ACU}-delete-current-local-data" class="btn-warning">删除当前默认表格数据</button>
                             <button id="${SCRIPT_ID_PREFIX_ACU}-delete-all-local-data" class="btn-danger">删除所有本地数据 (慎用)</button>
                         </div>
                     </div>

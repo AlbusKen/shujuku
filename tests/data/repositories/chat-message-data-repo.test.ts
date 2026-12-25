@@ -2202,6 +2202,77 @@ describe('hasAnyTableData_ACU', () => {
     expect(hasAnyTableData_ACU(legacyOldTagField, '', defaultConfig)).toBe(false);
   });
 
+  it('isolationKey 为空串（默认槽位）时正确识别纯 V2 storageFrame 楼层，同时排除纯向量帧和空 V2 壳', () => {
+    const defaultConfig = { enabled: false, code: '' };
+    const v2FullCheckpoint = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { sheet_0: { name: '表' } } },
+            logEntries: [],
+          },
+        },
+      },
+    };
+    const v2PerSheetCheckpoint = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            perSheetCheckpoints: {
+              sheet_0: { kind: 'sheet_full', createdAt: 1, reason: 'manual', sheetKey: 'sheet_0', data: {} },
+            },
+            logEntries: [],
+          },
+        },
+      },
+    };
+    const v2LogEntries = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            logEntries: [{ seq: 1, operations: [] }],
+          },
+        },
+      },
+    };
+    const v2VectorOnlyFrame = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            logEntries: [],
+            summaryVectorIndexFrame: { version: 3, sourceTableKey: 'sheet_summary', logEntries: [] },
+          },
+        },
+      },
+    };
+    const v2OtherTagOnly = {
+      TavernDB_ACU_IsolatedData: {
+        old_tag: {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { sheet_0: { name: '旧表' } } },
+            logEntries: [],
+          },
+        },
+      },
+    };
+
+    expect(hasAnyTableData_ACU(v2FullCheckpoint, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(v2PerSheetCheckpoint, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(v2LogEntries, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(v2VectorOnlyFrame, '', defaultConfig)).toBe(false);
+    expect(hasAnyTableData_ACU(v2OtherTagOnly, '', defaultConfig)).toBe(false);
+  });
+
   it('不指定 isolationKey 检查容器是否有内容', () => {
     const msg = { TavernDB_ACU_IsolatedData: { tag1: {} } };
     expect(hasAnyTableData_ACU(msg)).toBe(true);

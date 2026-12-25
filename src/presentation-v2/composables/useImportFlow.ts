@@ -276,7 +276,7 @@ export function useImportFlow(): UseImportFlow {
       if (deletedCount > 0) {
         notify('success', `成功删除了 ${deletedCount} 个外部导入注入的条目。`);
       } else {
-        notify('info', `在世界书 "${target}" 中没有找到符合当前标识的外部导入条目。`);
+        notify('info', `在世界书 "${target}" 中没有找到可清理的外部导入条目。`);
       }
     } catch (e: any) {
       logError_ACU('[ACU-V2] deleteImportedEntries failed', e);

@@ -5108,7 +5108,7 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         } else if (hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey)) {
             return {
                 ok: false,
-                error: '追平前检测到当前隔离域存在无锚点的实质 V2 历史记录且缺少检查点锚点，无法直接写入。',
+                error: '追平前检测到当前聊天存在无锚点的实质 V2 历史记录且缺少检查点锚点，无法直接写入。',
             };
         } else {
             return {
@@ -5276,8 +5276,8 @@ export async function orchestrateManualCatchUp_ACU(
         success: false,
         outcome: 'blocked',
         error: committedToOriginalChat
-            ? '原聊天的历史修复已保存，但期间已切换聊天或隔离标识，已停止本次追平（未写入当前聊天）。'
-            : '追平期间聊天或隔离标识已切换，已取消历史修复与追平，原记录未改动。',
+            ? '原聊天的历史修复已保存，但期间已切换聊天，已停止本次追平（未写入当前聊天）。'
+            : '追平期间已切换聊天，已取消历史修复与追平，原记录未改动。',
         ...(currentPlan ? { catchUpPlan: currentPlan } : {}),
         committedBucketCount: 0,
         dataCommitted: false,

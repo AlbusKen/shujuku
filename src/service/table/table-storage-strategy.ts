@@ -350,7 +350,7 @@ async function initializeStorageProvider_ACU(mode: StorageMode, epoch: number): 
         activeMode: currentProvider?.mode ?? null,
         source: result.source,
         failureCode: 'stale_load_discarded',
-        error: '聊天或隔离标识在加载期间发生变化，已放弃旧候选运行时。',
+        error: '当前聊天在加载期间发生变化，已放弃旧候选运行时。',
       });
       return {
         ok: false,
@@ -450,7 +450,7 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
           continue;
         }
         const activeMode = currentProvider?.mode ?? null;
-        const message = '切换期间聊天或隔离标识连续变化，未能完成当前聊天的模式切换。';
+        const message = '切换期间当前聊天连续变化，未能完成当前聊天的模式切换。';
         setRuntimeHealth_ACU({
           status: 'idle',
           expectedMode: getCurrentStorageMode(),
@@ -600,7 +600,7 @@ export async function reloadStorageProvider(options: {
         expectedMode: getCurrentStorageMode(),
         activeMode: currentProvider?.mode ?? null,
         failureCode: 'stale_load_discarded',
-        error: '聊天或隔离标识在重载等待期间发生变化，已放弃旧重载航班。',
+        error: '当前聊天在重载等待期间发生变化，已放弃旧重载航班。',
       });
     }
   };

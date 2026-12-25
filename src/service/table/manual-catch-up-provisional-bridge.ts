@@ -612,7 +612,7 @@ export async function establishProvisionalBridge_ACU(
 
     // 6. strict save，失败仅在仍在原聊天时回滚。
     if (!isBridgeOperationScopeCurrent_ACU(chat, operationScope)) {
-      return { ok: false, error: 'provisional bridge 建立提交前聊天或隔离标识已切换，已取消写入。' };
+      return { ok: false, error: 'provisional bridge 建立提交前聊天已切换，已取消写入。' };
     }
     const before = JSON.parse(JSON.stringify(chat));
     notifyMaterialCheckpointFloor_ACU(candidateChat, rangeStartMessageIndex);
@@ -835,7 +835,7 @@ export async function finalizeProvisionalBridge_ACU(
 
     // 6. strict save，失败仅在仍在原聊天时原位回滚。
     if (!isBridgeOperationScopeCurrent_ACU(chat, operationScope)) {
-      return { ok: false, error: 'bridge finalize 提交前聊天或隔离标识已切换，已取消写入。', diagnosticCode: 'bridge_finalize_failed' };
+      return { ok: false, error: 'bridge finalize 提交前聊天已切换，已取消写入。', diagnosticCode: 'bridge_finalize_failed' };
     }
     const before = JSON.parse(JSON.stringify(chat));
     notifyMaterialCheckpointFloor_ACU(candidateChat, bridge.originalFullCheckpointIndex);
@@ -945,7 +945,7 @@ export async function rollbackProvisionalBridge_ACU(
     }
 
     if (!isBridgeOperationScopeCurrent_ACU(chat, operationScope)) {
-      return { ok: false, error: 'provisional bridge rollback 提交前聊天或隔离标识已切换，已取消写入。' };
+      return { ok: false, error: 'provisional bridge rollback 提交前聊天已切换，已取消写入。' };
     }
     const before = JSON.parse(JSON.stringify(chat));
     notifyMaterialCheckpointFloor_ACU(candidateChat, bridge.originalFullCheckpointIndex);

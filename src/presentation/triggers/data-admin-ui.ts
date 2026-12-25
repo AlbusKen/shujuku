@@ -164,7 +164,7 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
               updateCardUpdateStatusDisplay_ACU();
           }
 
-          showToastr_ACU('success', `已成功删除 ${deletedCount} 条消息中的本地数据 (${mode === 'all' ? '所有标识' : '当前标识'})。`);
+          showToastr_ACU('success', `已成功删除 ${deletedCount} 条消息中的本地数据${mode === 'all' ? '（全部本地表格数据）' : '（当前默认表格数据）'}。`);
       } else {
           showToastr_ACU('info', '没有发现符合删除条件的数据。');
       }

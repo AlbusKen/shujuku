@@ -238,12 +238,17 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
             if (!tagData) continue;
             const manifest = tagData.summaryVectorIndexManifest || tagData.summaryVectorIndexState?.manifest || null;
             if (manifest) {
-                const hint = {
-                    chatKey: manifest.chatKey || currentChatFileIdentifier_ACU,
-                    isolationKey: normalizeSummaryVectorIsolationKey_ACU(manifest.isolationKey || layer.isolationKey),
-                    sourceTableKey: manifest.sourceTableKey || getCurrentSummaryVectorIndexSourceTableKey_ACU(),
-                };
-                scopeHints.set(`${hint.chatKey || ''}\n${hint.isolationKey}\n${hint.sourceTableKey}`, hint);
+                const rawIsolationKey = typeof manifest.isolationKey === 'string'
+                    ? manifest.isolationKey
+                    : (typeof layer.isolationKey === 'string' ? layer.isolationKey : null);
+                if (rawIsolationKey !== null && (rawIsolationKey === '' || rawIsolationKey.trim().length > 0)) {
+                    const hint = {
+                        chatKey: manifest.chatKey || currentChatFileIdentifier_ACU,
+                        isolationKey: normalizeSummaryVectorIsolationKey_ACU(rawIsolationKey),
+                        sourceTableKey: manifest.sourceTableKey || getCurrentSummaryVectorIndexSourceTableKey_ACU(),
+                    };
+                    scopeHints.set(`${hint.chatKey || ''}\n${hint.isolationKey}\n${hint.sourceTableKey}`, hint);
+                }
             }
             pushEntry_ACU(message, layer.isolationKey, manifest?.indexId);
         }
@@ -254,16 +259,18 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
         if (!frame) continue;
         const message = chat[ref.messageIndex];
         if (!message || message.is_user) continue;
-        const hint = {
-            chatKey: currentChatFileIdentifier_ACU,
-            isolationKey: normalizeSummaryVectorIsolationKey_ACU(isolationKey),
-            sourceTableKey: String(
-                frame.sourceTableKey
-                || frame.checkpoint?.sourceTableKey
-                || getCurrentSummaryVectorIndexSourceTableKey_ACU(),
-            ).trim() || getCurrentSummaryVectorIndexSourceTableKey_ACU(),
-        };
-        scopeHints.set(`${hint.chatKey || ''}\n${hint.isolationKey}\n${hint.sourceTableKey}`, hint);
+        if (typeof isolationKey === 'string' && (isolationKey === '' || isolationKey.trim().length > 0)) {
+            const hint = {
+                chatKey: currentChatFileIdentifier_ACU,
+                isolationKey: normalizeSummaryVectorIsolationKey_ACU(isolationKey),
+                sourceTableKey: String(
+                    frame.sourceTableKey
+                    || frame.checkpoint?.sourceTableKey
+                    || getCurrentSummaryVectorIndexSourceTableKey_ACU(),
+                ).trim() || getCurrentSummaryVectorIndexSourceTableKey_ACU(),
+            };
+            scopeHints.set(`${hint.chatKey || ''}\n${hint.isolationKey}\n${hint.sourceTableKey}`, hint);
+        }
         pushEntry_ACU(message, isolationKey);
     }
 

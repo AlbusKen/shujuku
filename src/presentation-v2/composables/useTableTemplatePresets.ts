@@ -357,7 +357,7 @@ export function useTableTemplatePresets() {
         const canProceed = await ensureTemplateSwitchCanProceed(null);
         if (!canProceed) return;
         if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-          toast.warning('操作期间已切换聊天或隔离标识，已取消全局模板预设切换（未写入当前聊天）。');
+          toast.warning('操作期间已切换聊天，已取消全局模板预设切换（未写入当前聊天）。');
           return;
         }
       }
@@ -417,7 +417,7 @@ export function useTableTemplatePresets() {
       if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
         return {
           saved: false,
-          error: '操作期间已切换聊天或隔离标识，已取消模板变更（未写入当前聊天）。',
+          error: '操作期间已切换聊天，已取消模板变更（未写入当前聊天）。',
         };
       }
       const firstAttempt = await apply(destructiveChangeConfirmed);
@@ -450,7 +450,7 @@ export function useTableTemplatePresets() {
     if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
       return {
         saved: false,
-        error: '确认期间已切换聊天或隔离标识，已取消模板变更（未写入当前聊天）。',
+        error: '确认期间已切换聊天，已取消模板变更（未写入当前聊天）。',
       };
     }
     return applyWithSingleStaleRetry(true);
@@ -466,7 +466,7 @@ export function useTableTemplatePresets() {
       const canProceed = await ensureTemplateSwitchCanProceed(guideData);
       if (!canProceed) return;
       if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-        toast.warning('操作期间已切换聊天或隔离标识，已取消当前聊天模板切换（未写入当前聊天）。');
+        toast.warning('操作期间已切换聊天，已取消当前聊天模板切换（未写入当前聊天）。');
         return;
       }
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(normalized, {
@@ -507,7 +507,7 @@ export function useTableTemplatePresets() {
       });
       if (!selectedArchiveKey) return;
       if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-        toast.warning('选择期间已切换聊天或隔离标识，已取消恢复历史模板归档（未写入当前聊天）。');
+        toast.warning('选择期间已切换聊天，已取消恢复历史模板归档（未写入当前聊天）。');
         return;
       }
       const archive = archives.find((entry: TemplateArchiveEntry) => String(entry.archiveKey || '').trim() === selectedArchiveKey);
@@ -521,7 +521,7 @@ export function useTableTemplatePresets() {
       const canProceed = await ensureTemplateSwitchCanProceed(guideData);
       if (!canProceed) return;
       if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-        toast.warning('操作期间已切换聊天或隔离标识，已取消恢复历史模板归档（未写入当前聊天）。');
+        toast.warning('操作期间已切换聊天，已取消恢复历史模板归档（未写入当前聊天）。');
         return;
       }
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplateSnapshotToScope_ACU(archive.templateStr, {
@@ -651,7 +651,7 @@ export function useTableTemplatePresets() {
       const scopeBefore = captureCurrentRecoveryScope_ACU();
       const content = await readFileText(file);
       if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-        toast.warning('读取模板文件期间已切换聊天或隔离标识，已取消导入到当前聊天（未写入当前聊天）。');
+        toast.warning('读取模板文件期间已切换聊天，已取消导入到当前聊天（未写入当前聊天）。');
         return;
       }
       const prepared = parseImportedTemplateData_ACU(content);
@@ -666,7 +666,7 @@ export function useTableTemplatePresets() {
       );
       if (!canProceed) return;
       if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-        toast.warning('操作期间已切换聊天或隔离标识，已取消导入到当前聊天（未写入当前聊天）。');
+        toast.warning('操作期间已切换聊天，已取消导入到当前聊天（未写入当前聊天）。');
         return;
       }
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplateSnapshotToScope_ACU(prepared.templateStr, {

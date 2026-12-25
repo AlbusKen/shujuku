@@ -54,7 +54,7 @@ export function createTableFillStagingSession_ACU(
     }
     if (String(currentChatFileIdentifier_ACU || '') !== String(run.chatKey || '')
       || String(getCurrentIsolationKey_ACU() || '') !== String(run.isolationKey || '')) {
-      return { ok: false, error: `staging session ${phase} 检测到聊天或隔离标识已切换。`, errorCategory: 'precondition' };
+      return { ok: false, error: `staging session ${phase} 检测到聊天已切换。`, errorCategory: 'precondition' };
     }
     return null;
   };

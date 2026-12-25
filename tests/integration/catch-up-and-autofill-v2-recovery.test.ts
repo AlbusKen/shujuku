@@ -605,7 +605,7 @@ describe('步骤 3（I）：手动追平就地修复与安全边界', () => {
 
     expect(result.success).toBe(false);
     expect(result.outcome).toBe('blocked');
-    expect(result.error).toContain('聊天或隔离标识已切换');
+    expect(result.error).toContain('已切换聊天');
     expect(result.error).toContain('原记录未改动');
     expect(h.prepareV2Recovery).not.toHaveBeenCalled();
     expect(h.commitPreparedV2Recovery).not.toHaveBeenCalled();

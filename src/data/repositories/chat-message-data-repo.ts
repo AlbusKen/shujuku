@@ -1844,6 +1844,21 @@ export function clearTableFieldsForIsolation_ACU(
 // 辅助类
 // ════════════════════════════════════════════════════════════════
 
+function hasV2StorageFrameTableData_ACU(tagData: any): boolean {
+    const frame = tagData?.storageFrame;
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return false;
+    if (frame.checkpoint && typeof frame.checkpoint === 'object') return true;
+    if (
+        frame.perSheetCheckpoints
+        && typeof frame.perSheetCheckpoints === 'object'
+        && Object.keys(frame.perSheetCheckpoints).some(k => k.startsWith('sheet_'))
+    ) {
+        return true;
+    }
+    if (Array.isArray(frame.logEntries) && frame.logEntries.length > 0) return true;
+    return false;
+}
+
 /**
  * 检查消息是否包含任何表格数据（新版或旧版）。
  * 可选传入 isolationKey 和 isolationConfig 来限定检查范围。
@@ -1864,6 +1879,9 @@ export function hasAnyTableData_ACU(
     if (isUsableIsolationSlotKey_ACU(isolationKey)) {
         const tagData = readIsolatedTagData_ACU(msg, isolationKey);
         if (tagData?.independentData && Object.keys(tagData.independentData).some(k => k.startsWith('sheet_'))) {
+            return true;
+        }
+        if (hasV2StorageFrameTableData_ACU(tagData)) {
             return true;
         }
     } else {

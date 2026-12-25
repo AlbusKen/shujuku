@@ -35,7 +35,7 @@ export const MIXED_STORAGE_DIAGNOSTIC_CODE_LABELS: Record<string, string> = {
   v2_slot_malformed: 'V2 存储槽格式损坏',
   v2_requires_checkpoint_convergence: 'V2 需要先执行检查点收敛',
   legacy_requires_confirmation: '旧版数据存在异常需确认',
-  scope_isolation_mismatch: '当前聊天或隔离域已发生变化',
+  scope_isolation_mismatch: '当前聊天上下文已发生变化',
   provenance_missing_or_invalid: '缺少有效的迁移溯源记录',
   provenance_claim_mismatch: '迁移溯源声明与当前记录不匹配',
   v2_coverage_insufficient: 'V2 覆盖楼层落后于旧版数据',
@@ -183,7 +183,7 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
     actionHint: RETRY_CATCH_UP_HINT,
   },
   multiple_full_checkpoints: {
-    label: '当前隔离域存在多个完整检查点',
+    label: '当前聊天存在多个完整检查点',
     actionHint: GOTO_V2_RECOVERY_HINT,
   },
   full_checkpoint_root_mismatch: {
@@ -195,7 +195,7 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
     actionHint: RETRY_CATCH_UP_HINT,
   },
   staging_scope_changed: {
-    label: '执行期间聊天或隔离域已切换',
+    label: '执行期间聊天已切换',
     actionHint: '请确认当前聊天后重新发起操作。',
   },
   staging_target_snapshot_missing: {
@@ -390,7 +390,7 @@ export const VECTOR_INDEX_REASON_LABELS: Record<string, string> = {
   legacy_manifest_missing_rows_or_chunks: '旧索引缺少完整行状态，已拒绝半迁移',
   target_message_invalid: '目标楼层无效或不是 AI 楼层',
   target_message_not_found: '未找到可写入向量索引的 AI 楼层',
-  archive_scope_not_active: '只能归档当前激活的隔离域',
+  archive_scope_not_active: '当前归档范围已失效，请重新发起',
   summary_table_not_found: '当前聊天未找到纪要表',
   legacy_manifest_migrated_non_destructive: '旧索引已非破坏迁移完成',
   runtime_stale_intersection: '索引与当前纪要行存在过期交集',

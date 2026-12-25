@@ -282,6 +282,147 @@ describe('deleteCurrentSummaryVectorIndexFromChat_ACU', () => {
     expect(cleanupUnreachable).toHaveBeenCalledWith({ scopeHints: [expectedScope] });
   });
 
+  it('manifest.isolationKey 显式为空串时不回退到旧层标识；两者均未提供时不登记 default scopeHint', async () => {
+    const manifestWithEmptyKey = {
+      status: 'ready',
+      indexId: 'idx-empty-manifest',
+      chatKey: 'chat-data',
+      isolationKey: '',
+      sourceTableKey: 'sheet_summary',
+    } as any;
+    const manifestMissingKey = {
+      status: 'ready',
+      indexId: 'idx-missing-key',
+      chatKey: 'chat-data',
+      sourceTableKey: 'sheet_summary',
+    } as any;
+    const chat = [
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          old_tag: {
+            summaryVectorIndexManifest: manifestWithEmptyKey,
+            summaryVectorIndexState: { manifest: manifestWithEmptyKey, rows: [{ rowKey: 'r1', status: 'active' }] },
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            summaryVectorIndexManifest: manifestMissingKey,
+            summaryVectorIndexState: { manifest: manifestMissingKey, rows: [{ rowKey: 'r2', status: 'active' }] },
+          },
+        },
+      },
+    ];
+    const saveStrict = vi.fn(async () => undefined);
+    const deleteHotByScope = vi.fn(async () => undefined);
+    const clearFlushByScope = vi.fn(async () => undefined);
+    const cleanupUnreachable = vi.fn(async () => ({
+      scannedRegisteredFileCount: 0,
+      reachableFileCount: 0,
+      deletedPaths: [],
+      retainedPaths: [],
+      blockedByReachability: [],
+      failedDeletes: [],
+    }));
+
+    vi.doMock('../../../src/service/chat/chat-service', () => ({
+      getChatArray_ACU: () => chat,
+      saveChatToHost_ACU: vi.fn(),
+    }));
+    vi.doMock('../../../src/data/gateways/chat-gateway', () => ({
+      getChatArray_ACU: () => chat,
+      saveChatToHost_ACU: vi.fn(),
+      saveChatToHostStrict_ACU: saveStrict,
+    }));
+    vi.doMock('../../../src/service/runtime/state-manager', () => ({
+      currentChatFileIdentifier_ACU: 'chat-data',
+      currentJsonTableData_ACU: { sheet_summary: { name: '纪要表' } },
+      getCurrentIsolationKey_ACU: () => '',
+    }));
+    vi.doMock('../../../src/service/vector/summary-vector-index-state-service', () => ({
+      getAggregatedSummaryVectorIndexSnapshot_ACU: () => ({
+        summaryVectorIndexState: { manifest: manifestWithEmptyKey, rows: [] },
+        layers: [
+          {
+            messageIndex: 0,
+            isolationKey: 'old_tag',
+            summaryVectorIndexState: { manifest: manifestWithEmptyKey, rows: [] },
+            tagData: chat[0].TavernDB_ACU_IsolatedData.old_tag,
+          },
+          {
+            messageIndex: 1,
+            isolationKey: undefined as any,
+            summaryVectorIndexState: { manifest: manifestMissingKey, rows: [] },
+            tagData: chat[1].TavernDB_ACU_IsolatedData[''],
+          },
+        ],
+        rowOwners: new Map(),
+      }),
+      assignSummaryVectorIndexStateToTagData_ACU: vi.fn(),
+    }));
+    vi.doMock('../../../src/data/storage/vector-index-hot-cache', () => ({
+      deleteSummaryVectorHotCacheByScope_ACU: deleteHotByScope,
+      clearSummaryVectorFlushTasksByScope_ACU: clearFlushByScope,
+    }));
+    vi.doMock('../../../src/service/vector/summary-vector-index-storage-service', () => ({
+      cleanupUnreachableSummaryVectorIndexFiles_ACU: cleanupUnreachable,
+    }));
+
+    const { deleteCurrentSummaryVectorIndexFromChat_ACU } = await import('../../../src/service/vector/summary-vector-index-chat-service');
+    await deleteCurrentSummaryVectorIndexFromChat_ACU();
+
+    // 第 0 层 manifest.isolationKey='' 必须映射为 default（不能因 || 回退到 old_tag）
+    // 第 1 层 manifest.isolationKey 与 layer.isolationKey 均缺失，不得伪造 default scopeHint（本例仅收到第 0 层 1 条 default）
+    expect(cleanupUnreachable).toHaveBeenCalledWith({
+      scopeHints: [{ chatKey: 'chat-data', isolationKey: 'default', sourceTableKey: 'sheet_summary' }],
+    });
+
+    // 单独验证：仅存在两者均未提供 isolationKey 的层时，scopeHints 必须为空数组，绝不扩大到 default
+    vi.resetModules();
+    const cleanupMissingOnly = vi.fn(async () => ({
+      scannedRegisteredFileCount: 0,
+      reachableFileCount: 0,
+      deletedPaths: [],
+      retainedPaths: [],
+      blockedByReachability: [],
+      failedDeletes: [],
+    }));
+    const chatMissingOnly = [{
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          summaryVectorIndexManifest: manifestMissingKey,
+          summaryVectorIndexState: { manifest: manifestMissingKey, rows: [] },
+        },
+      },
+    }];
+    vi.doMock('../../../src/service/chat/chat-service', () => ({ getChatArray_ACU: () => chatMissingOnly, saveChatToHost_ACU: vi.fn() }));
+    vi.doMock('../../../src/data/gateways/chat-gateway', () => ({ getChatArray_ACU: () => chatMissingOnly, saveChatToHost_ACU: vi.fn(), saveChatToHostStrict_ACU: vi.fn(async () => undefined) }));
+    vi.doMock('../../../src/service/runtime/state-manager', () => ({ currentChatFileIdentifier_ACU: 'chat-data', currentJsonTableData_ACU: { sheet_summary: { name: '纪要表' } }, getCurrentIsolationKey_ACU: () => '' }));
+    vi.doMock('../../../src/service/vector/summary-vector-index-state-service', () => ({
+      getAggregatedSummaryVectorIndexSnapshot_ACU: () => ({
+        summaryVectorIndexState: { manifest: manifestMissingKey, rows: [] },
+        layers: [{
+          messageIndex: 0,
+          isolationKey: undefined as any,
+          summaryVectorIndexState: { manifest: manifestMissingKey, rows: [] },
+          tagData: chatMissingOnly[0].TavernDB_ACU_IsolatedData[''],
+        }],
+        rowOwners: new Map(),
+      }),
+      assignSummaryVectorIndexStateToTagData_ACU: vi.fn(),
+    }));
+    vi.doMock('../../../src/data/storage/vector-index-hot-cache', () => ({ deleteSummaryVectorHotCacheByScope_ACU: vi.fn(), clearSummaryVectorFlushTasksByScope_ACU: vi.fn() }));
+    vi.doMock('../../../src/service/vector/summary-vector-index-storage-service', () => ({ cleanupUnreachableSummaryVectorIndexFiles_ACU: cleanupMissingOnly }));
+
+    const mod2 = await import('../../../src/service/vector/summary-vector-index-chat-service');
+    await mod2.deleteCurrentSummaryVectorIndexFromChat_ACU();
+    expect(cleanupMissingOnly).toHaveBeenCalledWith({ scopeHints: [] });
+  });
+
   it('没有任何 legacy 层或 V2 镜像时返回 false', async () => {
     const chat = [{
       is_user: false,

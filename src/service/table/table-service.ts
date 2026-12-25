@@ -154,8 +154,8 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
         migrated: false,
         ...(identityPinned ? { identityPinned: true } : {}),
         error: identityPinned
-          ? '原聊天已写入稳定表身份，但期间当前聊天或隔离标识已切换，已跳过触发当前聊天重载。'
-          : '分配稳定表身份期间当前聊天或隔离标识已切换，已跳过触发当前聊天重载。',
+          ? '原聊天已写入稳定表身份，但期间已切换聊天，已跳过触发当前聊天重载。'
+          : '分配稳定表身份期间已切换聊天，已跳过触发当前聊天重载。',
       };
     }
     return { success: true, migrated: false, ...(identityPinned ? { identityPinned: true } : {}) };
@@ -166,7 +166,7 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
   const mergedLegacyData = await mergeAllIndependentTablesLegacyV1_ACU();
   const sourceInventory = consumeLastMergeSourceInventory_ACU();
   if (!isScopeCurrent()) {
-    return { success: false, error: '旧存储迁移准备期间当前聊天或隔离标识已切换，已取消迁移。' };
+    return { success: false, error: '旧存储迁移准备期间已切换聊天，已取消迁移。' };
   }
   if (!mergedLegacyData || !Object.keys(mergedLegacyData).some(k => k.startsWith('sheet_'))) {
     return { success: false, error: '旧存储迁移失败：无法从 legacy-v1 合并出有效表格数据。' };
@@ -185,7 +185,7 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
         return {
           success: false,
           migrated: true,
-          error: '原聊天的旧存储迁移已保存，但期间当前聊天或隔离标识已切换，当前聊天未被改动。',
+          error: '原聊天的旧存储迁移已保存，但期间已切换聊天，当前聊天未被改动。',
         };
       }
       return {
@@ -200,7 +200,7 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
     return {
       success: false,
       migrated: true,
-      error: '原聊天的旧存储迁移已保存，但期间当前聊天或隔离标识已切换，当前聊天未被改动。',
+      error: '原聊天的旧存储迁移已保存，但期间已切换聊天，当前聊天未被改动。',
     };
   }
   if (!migrationResult.data) {

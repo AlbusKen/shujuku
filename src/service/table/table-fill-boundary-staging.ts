@@ -911,7 +911,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     if (options.signal?.aborted) throw new DOMException('填表任务已取消。', 'AbortError');
     options.chatView?.assertCurrent();
     if (operationScope && !isBoundaryOperationScopeCurrent_ACU(initialChat, operationScope)) {
-      return failBoundary_ACU('staging_scope_changed', 'boundary commit 写入前聊天或隔离标识已切换，已取消写入。');
+      return failBoundary_ACU('staging_scope_changed', 'boundary commit 写入前聊天已切换，已取消写入。');
     }
     const beforeRefs = chat.slice();
     const beforeSnapshot = JSON.parse(JSON.stringify(chat));
