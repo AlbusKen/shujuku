@@ -6274,6 +6274,69 @@ async function ensureManualRefillAnchorHealth_ACU(
     isolationKey: string,
     options: { checkZeroRoot: boolean },
 ): Promise<{ blockedError: string | null; healed: boolean }> {
+    const formatFloorSuffix = (chat: any[], sourceMessageIndex: number | undefined, text: string): string => {
+        if (typeof sourceMessageIndex !== 'number' || !Number.isInteger(sourceMessageIndex) || sourceMessageIndex < 0) {
+            return '';
+        }
+        if (new RegExp(`#${sourceMessageIndex}(?!\\d)`).test(text) || /第\s*\d+\s*AI楼层/.test(text)) {
+            return '';
+        }
+        let aiFloor = 0;
+        if (Array.isArray(chat) && sourceMessageIndex < chat.length) {
+            for (let i = 0; i <= sourceMessageIndex; i += 1) {
+                if (chat[i] && !chat[i].is_user) aiFloor += 1;
+            }
+        }
+        return aiFloor > 0
+            ? `（定位：第 ${aiFloor} AI楼层，消息 #${sourceMessageIndex}）`
+            : `（定位：消息 #${sourceMessageIndex}）`;
+    };
+    const joinFloor = (text: string, suffix: string): string => {
+        if (!suffix) return text;
+        const trimmed = text.replace(/[。！？]+$/, '');
+        return `${trimmed}${suffix}。`;
+    };
+    const appendExportBackupHint = (text: string): string => {
+        if (text.includes('导出原始数据帧备份')) return text;
+        const normalized = /[。！？]$/.test(text) ? text : `${text}。`;
+        return `${normalized}请先到「数据管理」页导出原始数据帧备份。`;
+    };
+    const formatBlockedError = (kind:
+        | { type: 'no_plan'; summary: V2RecoverySummary_ACU }
+        | { type: 'requires_confirmation'; summary: V2RecoverySummary_ACU }
+        | { type: 'commit_failed'; summary: V2RecoverySummary_ACU; error?: string }
+        | { type: 'postcondition_failed'; summary: V2RecoverySummary_ACU; error?: string }
+        | { type: 'exception'; error: unknown }
+        | { type: 'post_violation'; violation: string },
+    ): string => {
+        if (kind.type === 'no_plan') {
+            const detail = String(kind.summary.message || '当前历史无法自动生成安全修复计划').trim();
+            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            return appendExportBackupHint(`手动填表已停止，无法自动修复历史：${withFloor}`);
+        }
+        if (kind.type === 'requires_confirmation') {
+            const detail = String(kind.summary.message || '当前历史修复需要人工确认').trim();
+            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            return appendExportBackupHint(`手动填表已停止，手动填表不会自动执行这项修复：${withFloor}`);
+        }
+        if (kind.type === 'commit_failed') {
+            const detail = String(kind.error || '修复提交失败').trim();
+            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            return appendExportBackupHint(`手动填表前自动修复提交失败，未保存更改：${withFloor}`);
+        }
+        if (kind.type === 'postcondition_failed') {
+            const detail = String(kind.error || '重新加载或后置校验失败').trim();
+            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            const normalized = /[。！？]$/.test(withFloor) ? withFloor : `${withFloor}。`;
+            return `修复已保存，但重新加载失败：${normalized}请重新加载当前聊天核对数据后再试。`;
+        }
+        if (kind.type === 'exception') {
+            const detail = kind.error instanceof Error ? kind.error.message : String(kind.error || '未知异常');
+            return appendExportBackupHint(`手动填表前自动修复发生异常，未继续填表：${detail.trim()}`);
+        }
+        return appendExportBackupHint(`手动填表前已完成自动修复，但修复后重新检查仍未通过：${kind.violation}`);
+    };
+
     const healthViolation = (chat: any[]): string | null => {
         const multiRoot = assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, 'orchestrateManualUpdate:anchor_preflight');
         if (multiRoot) return multiRoot;
@@ -6297,22 +6360,30 @@ async function ensureManualRefillAnchorHealth_ACU(
     logWarn_ACU('[ManualUpdate] 锚点预检发现异常，尝试自动收敛：', initialViolation);
     try {
         const summary = await prepareV2Recovery_ACU({ chat: liveChat, isolationKey });
-        if (!summary.planId || summary.requiresConfirmation) {
-            logWarn_ACU('[ManualUpdate] 锚点自动收敛不可行（无恢复计划或需人工确认）：', summary.status, summary.message);
-            return { blockedError: `手动重填被锚点预检阻断：${initialViolation}`, healed: false };
+        if (!summary.planId) {
+            logWarn_ACU('[ManualUpdate] 锚点自动收敛不可行（无恢复计划）：', summary.status, summary.message);
+            return { blockedError: formatBlockedError({ type: 'no_plan', summary }), healed: false };
+        }
+        if (summary.requiresConfirmation) {
+            logWarn_ACU('[ManualUpdate] 锚点自动收敛不可行（需人工确认）：', summary.status, summary.message);
+            return { blockedError: formatBlockedError({ type: 'requires_confirmation', summary }), healed: false };
         }
         const commitResult = await commitPreparedV2Recovery_ACU(summary.planId);
+        if (commitResult.status === 'committed_postcondition_failed') {
+            logWarn_ACU('[ManualUpdate] 锚点自动收敛已保存但后置校验/重载失败：', commitResult.error || commitResult.status);
+            return { blockedError: formatBlockedError({ type: 'postcondition_failed', summary, error: commitResult.error }), healed: false };
+        }
         if (commitResult.status !== 'committed') {
             logWarn_ACU('[ManualUpdate] 锚点自动收敛提交失败：', commitResult.error || commitResult.status);
-            return { blockedError: `手动重填被锚点预检阻断：${initialViolation}`, healed: false };
+            return { blockedError: formatBlockedError({ type: 'commit_failed', summary, error: commitResult.error }), healed: false };
         }
         logWarn_ACU('[ManualUpdate] 锚点自动收敛完成：', summary.message);
     } catch (error) {
         logWarn_ACU('[ManualUpdate] 锚点自动收敛异常：', error);
-        return { blockedError: `手动重填被锚点预检阻断：${initialViolation}`, healed: false };
+        return { blockedError: formatBlockedError({ type: 'exception', error }), healed: false };
     }
     const postViolation = healthViolation(getChatArray_ACU());
-    if (postViolation) return { blockedError: `手动重填被锚点预检阻断（自动收敛后仍未通过）：${postViolation}`, healed: false };
+    if (postViolation) return { blockedError: formatBlockedError({ type: 'post_violation', violation: postViolation }), healed: false };
     return { blockedError: null, healed: true };
 }
 

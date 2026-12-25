@@ -2836,7 +2836,8 @@ describe('orchestrateManualUpdate_ACU', () => {
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData);
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('锚点预检');
+    expect(result.error).toContain('无法编造恢复数据');
+    expect(result.error).toContain('导出原始数据帧备份');
     // 阻断前必须先尝试自动收敛（默认 mock 无恢复计划）
     expect(mockPrepareV2Recovery).toHaveBeenCalledTimes(1);
     expect(mockCommitPreparedV2Recovery).not.toHaveBeenCalled();
@@ -2917,7 +2918,8 @@ describe('orchestrateManualUpdate_ACU', () => {
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData);
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('锚点预检');
+    expect(result.error).toContain('无法编造恢复数据');
+    expect(result.error).toContain('导出原始数据帧备份');
     expect(mockPrepareV2Recovery).toHaveBeenCalledTimes(1);
     expect(processBatch).not.toHaveBeenCalled();
   });
@@ -2954,7 +2956,9 @@ describe('orchestrateManualUpdate_ACU', () => {
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData);
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('锚点预检');
+    expect(result.error).toContain('手动填表不会自动执行这项修复');
+    expect(result.error).toContain('无锚点 data_replace');
+    expect(result.error).toContain('导出原始数据帧备份');
     expect(mockCommitPreparedV2Recovery).not.toHaveBeenCalled();
     expect(processBatch).not.toHaveBeenCalled();
   });

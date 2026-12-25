@@ -1374,6 +1374,249 @@ describe('复核项 1（真实链路）：从旧备份还原的筛选、冲突�
   });
 });
 
+describe('第四轮复核 1：手动填表被锚点预检阻断时向用户透出清晰原因、楼层与导出提示', () => {
+  it('备份带增量内容而无计划：透出 summary.message 与导出提示，不含技术前缀与「终止」，零 AI 零写入', async () => {
+    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: {
+                ...makeFullFrame(dataA, 'init', 1),
+                logEntries: [{
+                  seq: 1,
+                  entryId: 'bk-1',
+                  createdAt: 2,
+                  source: 'group_fill',
+                  targetMessageIndex: 0,
+                  aiFloor: 1,
+                  filledSheetKeys: ['sheet_0'],
+                  changedSheetKeys: ['sheet_0'],
+                  groupKeys: [],
+                  operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '较新物品'] }],
+                }],
+              },
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const chatBefore = JSON.stringify(h.state.chat);
+    const processBatch = vi.fn(async () => ({ success: true }));
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+      clearBeforeUpdate: false,
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('#0');
+    expect(result.error).toContain('logEntries');
+    expect(result.error).toContain('导出原始数据帧备份');
+    expect((result.error?.match(/导出原始数据帧备份/g) || []).length).toBe(1);
+    expect(result.error).not.toContain('V2 orchestrateManualUpdate:anchor_preflight');
+    expect(result.error).not.toContain('终止');
+    expect(processBatch).not.toHaveBeenCalled();
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+  });
+
+  it('需要确认（孤立 data_replace）：透出 summary.message、说明不会自动执行、补齐楼层与导出提示，零 AI 零写入', async () => {
+    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'rev-orphan',
+              logEntries: [{
+                seq: 1,
+                entryId: 'orphan-1',
+                createdAt: 2,
+                source: 'system',
+                targetMessageIndex: 0,
+                aiFloor: 1,
+                filledSheetKeys: ['sheet_0'],
+                changedSheetKeys: ['sheet_0'],
+                groupKeys: [],
+                operations: [{ kind: 'data_replace', data: dataA, reason: 'checkpoint_fallback' }],
+              }],
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const chatBefore = JSON.stringify(h.state.chat);
+    const processBatch = vi.fn(async () => ({ success: true }));
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+      clearBeforeUpdate: false,
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('无锚点全量替换记录');
+    expect(result.error).toContain('手动填表不会自动执行这项修复');
+    expect(result.error).toContain('第 1 AI楼层');
+    expect(result.error).toContain('#0');
+    expect(result.error).toContain('导出原始数据帧备份');
+    expect((result.error?.match(/导出原始数据帧备份/g) || []).length).toBe(1);
+    expect(result.error).not.toContain('V2 orchestrateManualUpdate:anchor_preflight');
+    expect(result.error).not.toContain('终止');
+    expect(processBatch).not.toHaveBeenCalled();
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+  });
+
+  it('提交失败（commit_failed_rolled_back）：透出 commitResult.error、说明未保存更改、补齐楼层与导出提示，零 AI 且聊天未变', async () => {
+    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(dataA, 'init', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const chatBefore = JSON.stringify(h.state.chat);
+    h.saveChatStrict.mockRejectedValueOnce(new Error('磁盘已满无法保存'));
+    const processBatch = vi.fn(async () => ({ success: true }));
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+      clearBeforeUpdate: false,
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('磁盘已满无法保存');
+    expect(result.error).toContain('未保存');
+    expect(result.error).toContain('第 1 AI楼层');
+    expect(result.error).toContain('#0');
+    expect(result.error).toContain('导出原始数据帧备份');
+    expect((result.error?.match(/导出原始数据帧备份/g) || []).length).toBe(1);
+    expect(result.error).not.toContain('V2 orchestrateManualUpdate:anchor_preflight');
+    expect(result.error).not.toContain('终止');
+    expect(processBatch).not.toHaveBeenCalled();
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+  });
+
+  it('已保存但重新加载失败（committed_postcondition_failed）：明确提示「修复已保存，但重新加载失败」并引导重载聊天，不说成未保存或已回滚', async () => {
+    const recoveryMod = await import('../../src/service/table/table-v2-recovery-service');
+    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(dataA, 'init', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const spy = vi.spyOn(recoveryMod, 'commitPreparedV2Recovery_ACU').mockResolvedValueOnce({
+      status: 'committed_postcondition_failed',
+      planId: 'plan-postcond',
+      error: 'SQLite 运行时重载失败',
+    });
+    const processBatch = vi.fn(async () => ({ success: true }));
+    try {
+      const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+        clearBeforeUpdate: false,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('修复已保存，但重新加载失败');
+      expect(result.error).toContain('SQLite 运行时重载失败');
+      expect(result.error).toContain('重新加载当前聊天');
+      expect(result.error).not.toContain('未保存');
+      expect(result.error).not.toContain('已回滚');
+      expect(result.error).not.toContain('导出原始数据帧备份');
+      expect(result.error).not.toContain('终止');
+      expect(processBatch).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('异常情形：透出具体异常原因与导出提示，不含技术前缀与「终止」', async () => {
+    const recoveryMod = await import('../../src/service/table/table-v2-recovery-service');
+    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(dataA, 'init', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const spy = vi.spyOn(recoveryMod, 'prepareV2Recovery_ACU').mockRejectedValueOnce(new Error('存储读取超时'));
+    const processBatch = vi.fn(async () => ({ success: true }));
+    try {
+      const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+        clearBeforeUpdate: false,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('存储读取超时');
+      expect(result.error).toContain('导出原始数据帧备份');
+      expect(result.error).not.toContain('V2 orchestrateManualUpdate:anchor_preflight');
+      expect(result.error).not.toContain('终止');
+      expect(processBatch).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 describe('复核项 2（1.2s 窗口与存储标识）：storageIdentity 立即生效、克隆重载不误停、新聊天首获标识区分', () => {
   it('1.2s 窗口：旧 chatKey 未更新但宿主 storageIdentity 已切换时，换模板守卫、追平、恢复提交均不写入', async () => {
     const { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } = await import('../../src/presentation-v2/composables/useTemplateRecoveryGuard');
