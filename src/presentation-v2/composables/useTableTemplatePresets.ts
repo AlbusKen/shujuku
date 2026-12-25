@@ -2,7 +2,9 @@ import { computed, getCurrentScope, onScopeDispose, ref } from 'vue';
 import {
   applyTemplateSnapshotToScope_ACU,
   applyTemplatePresetToCurrent_ACU,
+  canWriteCurrentProfileTemplate_ACU,
   deleteTemplatePreset_ACU,
+  doesGlobalTemplateSwitchAffectCurrentChat_ACU,
   getActiveTemplatePresetMeta_ACU,
   ensureUniqueTemplatePresetName_ACU,
   getDefaultTemplateSnapshot_ACU,
@@ -29,7 +31,12 @@ import { getCurrentTemplatePresetName_ACU, normalizeTemplatePresetSelectionValue
 import { deriveTemplatePresetNameForImport_ACU } from '../../shared/template-preset-utils';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
-import { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } from './useTemplateRecoveryGuard';
+import {
+  captureCurrentRecoveryScope_ACU,
+  currentRecoveryScopeMatches_ACU,
+  ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+  type TemplateRecoveryScopeSnapshot_ACU,
+} from './useTemplateRecoveryGuard';
 import { promptFollowGlobalAfterSetDefault_ACU, runFollowGlobalTemplateFlow_ACU } from './templateFollowGlobalFlow';
 
 export type TemplateScope = 'global' | 'chat' | 'runtime';
@@ -341,6 +348,19 @@ export function useTableTemplatePresets() {
     const decoded = decodeChatPresetValue(name);
     const normalized = normalizeTemplatePresetSelectionValue_ACU(decoded.name);
     await run(async () => {
+      const scopeBefore = captureCurrentRecoveryScope_ACU();
+      const globalWriteCheck = canWriteCurrentProfileTemplate_ACU();
+      if (!globalWriteCheck.writable) {
+        throw new Error(globalWriteCheck.error);
+      }
+      if (doesGlobalTemplateSwitchAffectCurrentChat_ACU()) {
+        const canProceed = await ensureTemplateSwitchCanProceed(null);
+        if (!canProceed) return;
+        if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+          toast.warning('操作期间已切换聊天或隔离标识，已取消全局模板预设切换（未写入当前聊天）。');
+          return;
+        }
+      }
       // S1-3：当前聊天 inherit_global 时全局切换会经协调器提交，可能返回破坏性
       // blockers（需确认重试）或 saved:false（fail-closed，全局未变）。
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(normalized, {
@@ -350,7 +370,7 @@ export function useTableTemplatePresets() {
         persistChatScope: false,
         destructiveChangeConfirmed,
         signal: templateOperationController.signal,
-      }));
+      }), scopeBefore);
       if (!result) throw new Error('全局模板预设切换失败。');
       if (typeof result === 'object' && result.saved === false) {
         throw createTemplateOperationError_ACU(result, '全局模板预设切换失败。');
@@ -360,7 +380,7 @@ export function useTableTemplatePresets() {
       }
       message.value = null;
       // S1-2：当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
-      if (getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
+      if (currentRecoveryScopeMatches_ACU(scopeBefore) && getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
         await promptFollowGlobalAfterSetDefault_ACU({
           dialogStore,
           toast,
@@ -390,13 +410,23 @@ export function useTableTemplatePresets() {
 
   async function applyChatTemplateWithDestructiveConfirmation(
     apply: (destructiveChangeConfirmed: boolean) => Promise<any>,
+    scopeBefore?: TemplateRecoveryScopeSnapshot_ACU,
   ): Promise<any> {
+    const scopeSnapshot = scopeBefore || captureCurrentRecoveryScope_ACU();
     const applyWithSingleStaleRetry = async (destructiveChangeConfirmed: boolean): Promise<any> => {
+      if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
+        return {
+          saved: false,
+          error: '操作期间已切换聊天或隔离标识，已取消模板变更（未写入当前聊天）。',
+        };
+      }
       const firstAttempt = await apply(destructiveChangeConfirmed);
       // stale revision 表示本次计划的 read-plan-commit 窗口已失效。重新进入 service
       // 才会读取新基线；其它 V2 历史错误绝不能通过重试伪装成可恢复状态。
       if (!isStaleRevisionConflict(firstAttempt)) return firstAttempt;
-      if (templateOperationController.signal.aborted) return firstAttempt;
+      if (templateOperationController.signal.aborted || !currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
+        return firstAttempt;
+      }
       return apply(destructiveChangeConfirmed);
     };
 
@@ -416,7 +446,14 @@ export function useTableTemplatePresets() {
       cancelLabel: '取消',
       confirmVariant: 'danger',
     });
-    return confirmed ? applyWithSingleStaleRetry(true) : firstResult;
+    if (!confirmed) return firstResult;
+    if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
+      return {
+        saved: false,
+        error: '确认期间已切换聊天或隔离标识，已取消模板变更（未写入当前聊天）。',
+      };
+    }
+    return applyWithSingleStaleRetry(true);
   }
 
   async function selectChatPreset(name: string): Promise<void> {
@@ -424,9 +461,14 @@ export function useTableTemplatePresets() {
     const normalized = normalizeTemplatePresetSelectionValue_ACU(selection.name);
     if (selection.kind === 'runtime') return;
     await run(async () => {
+      const scopeBefore = captureCurrentRecoveryScope_ACU();
       const guideData = resolveGuideDataForPresetSelection(selection);
       const canProceed = await ensureTemplateSwitchCanProceed(guideData);
       if (!canProceed) return;
+      if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+        toast.warning('操作期间已切换聊天或隔离标识，已取消当前聊天模板切换（未写入当前聊天）。');
+        return;
+      }
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(normalized, {
         source: selection.kind === 'snapshot' ? 'v2_table_chat_select_snapshot' : 'v2_table_chat_select_global',
         updateGlobal: false,
@@ -435,7 +477,7 @@ export function useTableTemplatePresets() {
         chatSelectionSource: selection.kind === 'snapshot' ? 'snapshot' : 'global',
         destructiveChangeConfirmed,
         signal: templateOperationController.signal,
-      }));
+      }), scopeBefore);
       if (!result) throw new Error('当前聊天模板预设切换失败。');
       if (result.saved === false) throw createTemplateOperationError_ACU(result, '当前聊天模板预设切换失败。');
       if (result.postCommitWarning) {
@@ -447,6 +489,7 @@ export function useTableTemplatePresets() {
 
   async function restoreArchivedChatTemplate(): Promise<void> {
     await run(async () => {
+      const scopeBefore = captureCurrentRecoveryScope_ACU();
       const archives = listChatTemplateArchiveEntries_ACU();
       if (archives.length === 0) {
         message.value = { kind: 'info', text: '当前聊天没有可恢复的历史模板归档。' };
@@ -463,6 +506,10 @@ export function useTableTemplatePresets() {
         cancelLabel: '取消',
       });
       if (!selectedArchiveKey) return;
+      if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+        toast.warning('选择期间已切换聊天或隔离标识，已取消恢复历史模板归档（未写入当前聊天）。');
+        return;
+      }
       const archive = archives.find((entry: TemplateArchiveEntry) => String(entry.archiveKey || '').trim() === selectedArchiveKey);
       if (!archive) throw new Error('找不到选择的历史模板归档。');
       const guideData = archive.guideData && typeof archive.guideData === 'object'
@@ -473,6 +520,10 @@ export function useTableTemplatePresets() {
         );
       const canProceed = await ensureTemplateSwitchCanProceed(guideData);
       if (!canProceed) return;
+      if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+        toast.warning('操作期间已切换聊天或隔离标识，已取消恢复历史模板归档（未写入当前聊天）。');
+        return;
+      }
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplateSnapshotToScope_ACU(archive.templateStr, {
         scope: 'chat',
         source: 'v2_table_chat_archive_restore',
@@ -482,7 +533,7 @@ export function useTableTemplatePresets() {
         registerChatPresetEntry: false,
         destructiveChangeConfirmed,
         signal: templateOperationController.signal,
-      }));
+      }), scopeBefore);
       if (!result) throw new Error('历史模板归档恢复失败。');
       if ('saved' in result && result.saved === false) {
         throw createTemplateOperationError_ACU(result, '历史模板归档恢复失败。');
@@ -597,7 +648,12 @@ export function useTableTemplatePresets() {
 
   async function importPresetForCurrentChat(file: File): Promise<void> {
     await run(async () => {
+      const scopeBefore = captureCurrentRecoveryScope_ACU();
       const content = await readFileText(file);
+      if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+        toast.warning('读取模板文件期间已切换聊天或隔离标识，已取消导入到当前聊天（未写入当前聊天）。');
+        return;
+      }
       const prepared = parseImportedTemplateData_ACU(content);
       const baseName = deriveTemplatePresetNameForImport_ACU({
         filename: file.name,
@@ -609,6 +665,10 @@ export function useTableTemplatePresets() {
         buildChatSheetGuideDataFromTemplateObj_ACU(prepared.templateObj, { stripSeedRows: false }),
       );
       if (!canProceed) return;
+      if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+        toast.warning('操作期间已切换聊天或隔离标识，已取消导入到当前聊天（未写入当前聊天）。');
+        return;
+      }
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplateSnapshotToScope_ACU(prepared.templateStr, {
         scope: 'chat',
         source: 'v2_table_import_current',
@@ -618,7 +678,7 @@ export function useTableTemplatePresets() {
         registerChatPresetEntry: false,
         destructiveChangeConfirmed,
         signal: templateOperationController.signal,
-      }));
+      }), scopeBefore);
       if (!result) throw new Error('导入模板切换到当前聊天失败。');
       if (result.saved === false) throw createTemplateOperationError_ACU(result, '导入模板切换到当前聊天失败。');
       if (!upsertTemplatePreset_ACU(finalName, prepared.templateStr)) throw new Error('模板已应用，但保存到预设库失败。');

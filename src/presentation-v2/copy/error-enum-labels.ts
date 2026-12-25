@@ -18,7 +18,7 @@ export function formatStorageModeLabel(mode?: string | null): string {
 
 export const MIXED_STORAGE_DECISION_KIND_LABELS: Record<string, string> = {
   blocked_replay_unavailable: 'V2 回放不可用，已阻止自动切换',
-  blocked_checkpoint_convergence: 'V2 需要先完成恢复收敛，已阻止自动切换',
+  blocked_checkpoint_convergence: 'V2 历史需先修复，已阻止自动切换',
   blocked_legacy_requires_confirmation: '旧版数据需要人工确认，已阻止自动切换',
   equivalent_provenance_verified: '旧版与 V2 数据一致（迁移来源已校验）',
   equivalent_projection_verified: '旧版与 V2 数据投影一致',
@@ -94,7 +94,7 @@ export interface ManualUpdateDiagnosticGuide {
   actionHint: string;
 }
 
-const GOTO_V2_RECOVERY_HINT = '请到「数据管理」→「诊断 V2 数据恢复」检查并完成修复。';
+const GOTO_V2_RECOVERY_HINT = '请先到「数据管理」页导出原始数据帧备份，再重试当前操作或查看「高级工具 → 运行日志」。';
 const RETRY_CATCH_UP_HINT = '请刷新确认后重新发起操作。';
 const CHECK_LOGS_AND_RETRY_HINT = '可查看「高级工具 → 运行日志」定位原因后重试。';
 
@@ -110,10 +110,10 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
   },
   replay_missing_selected_sheet: {
     label: '回放结果缺少所选表格',
-    actionHint: '请确认当前模板与所选表一致，或到「数据管理」→「诊断 V2 数据恢复」检查。',
+    actionHint: '请确认当前模板与所选表一致；必要时先到「数据管理」页导出原始数据帧备份后重试。',
   },
   replay_requires_checkpoint_convergence: {
-    label: '当前 V2 历史需要先完成恢复收敛',
+    label: '当前 V2 历史需要先完成修复',
     actionHint: GOTO_V2_RECOVERY_HINT,
   },
   replay_data_mismatch: {
@@ -246,7 +246,7 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
   },
   staging_runner_unavailable: {
     label: '当前环境不支持跨基线边界暂存写入',
-    actionHint: '请使用手动追平，或到「数据管理」→「诊断 V2 数据恢复」处理。',
+    actionHint: '请使用手动追平重试；若仍受阻，请先到「数据管理」页导出原始数据帧备份并查看「高级工具 → 运行日志」。',
   },
 };
 

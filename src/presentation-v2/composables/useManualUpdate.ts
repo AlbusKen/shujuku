@@ -37,6 +37,7 @@ import { logError_ACU } from '../../shared/utils';
 import { formatErrorDetail, formatManualUpdateDiagnosticMessage } from '../copy/error-enum-labels';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
+import { buildInPlaceV2RecoveryConfirmDialogOptions_ACU } from './useTemplateRecoveryGuard';
 import { useTableDataUpdatedSubscription } from './useTableDataUpdatedListener';
 
 type MessageKind = 'info' | 'success' | 'warning' | 'error';
@@ -706,6 +707,10 @@ export function useManualUpdate(): ManualUpdateState {
           // 把确认前快照传给 service 层：orchestrator 内部会再次校验 runtime 一致性，
           // 使 TOCTOU 防护延伸到 UI 复检之后的异步窗口。
           executionSnapshot: { sheetKeys: snapshotRuntimeKeys },
+          confirmedPlan: plan,
+          confirmV2Recovery: summary => dialogStore.confirm(
+            buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, 'manual-catch-up'),
+          ),
         },
       );
       if (result.dataCommitted === true) {
@@ -724,15 +729,15 @@ export function useManualUpdate(): ManualUpdateState {
         const msg = result.diagnosticCode
           ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '写入后校验未通过')
           : (result.error
-              ? `写入后发现数据不一致（${result.error}），已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。`
-              : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。详细信息可在「高级工具 → 运行日志」查看。');
+              ? `写入后发现数据不一致（${result.error}），已经恢复成聊天里上次保存的内容。请先到「数据管理」页导出原始数据帧备份后再排查。`
+              : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。请先到「数据管理」页导出原始数据帧备份，详细信息可在「高级工具 → 运行日志」查看。');
         finishToast('error', msg, result.diagnosticCode);
       } else if (result.outcome === 'blocked') {
         const msg = result.diagnosticCode
           ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '这次追平在开始前停下了')
           : (result.error
-              ? `为了不覆盖已有内容，这次追平在开始前停下了：${result.error}。可以先到「数据管理」→「诊断 V2 数据恢复」检查。`
-              : '为了不覆盖已有内容，这次追平在开始前停下了。可以先到「数据管理」→「诊断 V2 数据恢复」检查。');
+              ? `为了不覆盖已有内容，这次追平在开始前停下了：${result.error}`
+              : '为了不覆盖已有内容，这次追平在开始前停下了。请先到「数据管理」页导出原始数据帧备份后再排查。');
         finishToast('error', msg, result.diagnosticCode);
       } else if (result.outcome === 'stopped' || catchUpAbortController.signal.aborted) {
         finishToast('warning', `追平已停止；已经写好的 ${result.committedBucketCount || 0} 段保留了。`);

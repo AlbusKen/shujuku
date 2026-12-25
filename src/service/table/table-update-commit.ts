@@ -144,7 +144,7 @@ function cloneTableData_ACU(data: TableDataObject_ACU): TableDataObject_ACU {
  * - 其余写时严格探针拒绝（典型是 AI 重复插行撞 UNIQUE）→ 'model'：是这份 AI 结果的问题，
  *   历史没被写坏，chunk 级重试会把错误反馈给模型重新生成。
  * - 兼容只读门闸拒绝（聊天历史本身只能宽容回放）→ 'precondition'：重试 AI 修不好历史，
- *   必须在数据管理中显式恢复；不重试，避免浪费 AI 调用。
+ *   必须在手动操作处就地修复；不重试，避免浪费 AI 调用。
  * - 其余 → 'infrastructure'。
  */
 const WRITE_GUARD_NON_RETRYABLE_PATTERN_ACU = /\bhas no column named\b|\bno such table\b|\bno such column\b|导致后续楼层\s*#\d+\s*无法严格回放/i;

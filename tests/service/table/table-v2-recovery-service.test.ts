@@ -27,7 +27,7 @@ vi.mock('../../../src/service/table/table-write-transaction', () => ({
   runTableWriteTransaction_ACU: async (_options: any, task: any) => task({ runCommit: async (commit: any) => commit() }),
 }));
 
-import { commitPreparedV2Recovery_ACU, exportCurrentChatRawV2FramesBackup_ACU, prepareV2Recovery_ACU, scanV2IsolationDiagnostics_ACU } from '../../../src/service/table/table-v2-recovery-service';
+import { commitPreparedV2Recovery_ACU, exportCurrentChatRawV2FramesBackup_ACU, prepareV2Recovery_ACU } from '../../../src/service/table/table-v2-recovery-service';
 import { loadTableStateFromFramesV2_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 import * as storageFrameV2Replay from '../../../src/service/table/storage-frame-v2-replay';
 import { getTableDataFingerprint_ACU } from '../../../src/service/table/table-data-upgrade-audit';
@@ -55,31 +55,6 @@ describe('table-v2-recovery-service', () => {
     h.reload.mockResolvedValue(undefined);
     h.didFallback.mockReset();
     h.didFallback.mockReturnValue(false);
-  });
-
-  it('扫描全部 V2 isolationKey 只返回诊断，不创建恢复计划或触发持久化副作用', async () => {
-    h.scope.isolationKey = 'beta';
-    h.chat = [{
-      is_user: false,
-      TavernDB_ACU_IsolatedData: {
-        alpha: { _acu_storage_version: 2, storageFrame: frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) }) },
-        beta: { _acu_storage_version: 2, storageFrame: frame(undefined, [{ seq: 1, entryId: 'log-only', createdAt: 1, source: 'system', targetMessageIndex: 0, aiFloor: 1, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [], operations: [{ kind: 'row_delete', sheetKey: 'sheet_0', rowId: '1' }] }]) },
-      },
-    }];
-    const before = structuredClone(h.chat);
-
-    const diagnostics = await scanV2IsolationDiagnostics_ACU();
-
-    expect(diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ isolationKey: 'alpha', status: 'recoverable_repaired_checkpoint', isCurrentIsolation: false }),
-      expect.objectContaining({ isolationKey: 'beta', status: 'unrecoverable_no_base', isCurrentIsolation: true }),
-    ]));
-    expect(h.chat).toEqual(before);
-    expect(h.save).not.toHaveBeenCalled();
-    expect(h.reload).not.toHaveBeenCalled();
-    await expect(commitPreparedV2Recovery_ACU('not-created-by-scan')).resolves.toMatchObject({
-      status: 'commit_failed_rolled_back', error: expect.stringContaining('不存在或已失效'),
-    });
   });
 
   it('修复重复 row_id checkpoint，持久化原 frame 备份并生成 integrity_repair anchor', async () => {
@@ -865,25 +840,6 @@ describe('table-v2-recovery-service', () => {
     expect(summary.status).toBe('healthy');
     expect(summary.sourceMessageIndex).toBe(1);
     expect(h.save).not.toHaveBeenCalled();
-  });
-
-  it('步骤 2A：扫描全部 V2 隔离域时支持字符串形式保存的 TavernDB_ACU_IsolatedData', async () => {
-    h.scope.isolationKey = '';
-    h.chat = [{
-      is_user: false,
-      TavernDB_ACU_IsolatedData: JSON.stringify({
-        str_iso: {
-          _acu_storage_version: 2,
-          storageFrame: frame({ kind: 'full', createdAt: 1, reason: 'init', data: data() }),
-        },
-      }),
-    }];
-
-    const diagnostics = await scanV2IsolationDiagnostics_ACU();
-
-    expect(diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ isolationKey: 'str_iso', status: 'healthy', isCurrentIsolation: false }),
-    ]));
   });
 
 });

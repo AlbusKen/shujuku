@@ -17,6 +17,7 @@ import { getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manag
 import { normalizeGuideData_ACU, setChatSheetGuideDataForIsolationKey_ACU } from '../template/chat-scope';
 import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-engine';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
+import type { IsolationConfig_ACU } from '../../data/models/chat-message-data';
 import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
 import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
@@ -1504,6 +1505,56 @@ function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(
  * 「降级没做成」等同于「保存不允许」——那会让最正常的 pristine 会话
  * 永久无法保存模板（历史缺陷即此）。
  */
+/**
+ * 判断当前隔离域是否严格属于「demoteTemplateOnlyRootToScopeOnly 正常降级留下的空壳聊天」，
+ * 仅同时满足以下全部 4 个条件才返回 true（其余任何情况返回 false，继续拒绝隐式建根）：
+ * 1. 整个聊天没有任何存档点（full checkpoint）或过渡根；
+ * 2. 存在 V2 帧，且全部 V2 帧都是干净空壳（无 checkpoint、无 headRevision、无 logEntries、
+ *    无 perSheetCheckpoints、无 sheetTimelineEvents、无 manualRefillProgress、无 manualRefillSessionV1）；
+ * 3. 当前隔离域没有任何旧版 V1 表格数据；
+ * 4. 全部 V2 空壳帧均来自 demoted_template_only_root 降级。
+ */
+export function isDemotedTemplateOnlyEmptyShellChatV2_ACU(
+  chat: any[] | null | undefined,
+  isolationKey: string,
+  isolationConfig: IsolationConfig_ACU = {
+    enabled: Boolean(settings_ACU?.dataIsolationEnabled),
+    code: String(settings_ACU?.dataIsolationCode || ''),
+  },
+): boolean {
+  if (!Array.isArray(chat) || chat.length === 0) return false;
+  if (hasAnyV2Checkpoint_ACU(chat, isolationKey)) return false;
+  if (findLatestTransitionCheckpoint_ACU(chat, isolationKey) !== null) return false;
+  if (hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey)) return false;
+
+  let v2FrameCount = 0;
+  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    if (inspectIsolatedDataContainer_ACU(message).status === 'corrupt') return false;
+    if (hasLegacyTopLevelTableData_ACU(message, isolationConfig)) return false;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
+    if (!tagData || typeof tagData !== 'object') continue;
+    if (isLegacyV1TagData_ACU(tagData)) return false;
+    if (!isV2TagData_ACU(tagData)) {
+      if (hasV2TableHistoryEvidence_ACU(tagData)) return false;
+      continue;
+    }
+    const frame = tagData.storageFrame as Record<string, any>;
+    if (frame.checkpoint !== undefined) return false;
+    if (frame.headRevision !== undefined) return false;
+    if (!Array.isArray(frame.logEntries) || frame.logEntries.length > 0) return false;
+    if (frame.perSheetCheckpoints !== undefined) return false;
+    if (frame.sheetTimelineEvents !== undefined || frameHasSheetTimelineArtifacts_ACU(frame as TableStorageFrameV2_ACU)) return false;
+    if (frame.manualRefillProgress !== undefined) return false;
+    if (frame.manualRefillSessionV1 !== undefined) return false;
+    if (tagData.recoveryBackup?.recoveryKind !== 'demoted_template_only_root') return false;
+    v2FrameCount += 1;
+  }
+
+  return v2FrameCount > 0;
+}
+
 export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
   isolationKey?: string;
   requestId?: string;
@@ -1639,7 +1690,7 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
       if (afterFingerprint !== expectedFingerprint) {
         const diffDetails = diffHeaderOnlyReplayStructures_ACU(rootCheckpoint.data as TableDataObject_ACU, replayAfter.data);
         const detailText = diffDetails.length > 0 ? `（${diffDetails.join('; ')}）` : '';
-        return { ok: false, demoted: false, reason: `template_only_root 降级后候选 replay 与原 checkpoint 表结构不一致，已拒绝写入；请先执行 V2 恢复诊断。${detailText}` };
+        return { ok: false, demoted: false, reason: `template_only_root 降级后候选 replay 与原 checkpoint 表结构不一致，已拒绝写入；请先到「数据管理」页导出原始数据帧备份后再排查。${detailText}` };
       }
 
       // 真实写回：直接应用候选的最终容器形态，避免在真实对象上重复判空造成双写不一致。
@@ -3285,7 +3336,7 @@ async function persistTableMutationLogV2Core_ACU(
     }
     if (replay?.requiresCheckpointConvergence || replay?.compatibilityRepairs?.length) {
       // F2：Tier-1 宽容回放结果不是严格可写历史，也没有可收敛的 temporary_sheet_anchor
-      // 模型（provisional 收敛依赖 repairs 定位锚点数据），必须拒绝写入并指向恢复收敛。
+      // 模型（provisional 收敛依赖 repairs 定位锚点数据），必须拒绝写入并交由受阻操作处的就地修复处理。
       if (replay?.baseKind === 'compat_tolerant_replay') {
         return { saved: false, error: buildCompatReadonlyWriteRejectionMessage_ACU('V2 写入前', replay) };
       }
@@ -3318,17 +3369,22 @@ async function persistTableMutationLogV2Core_ACU(
   // Import keeps its established data_replace bootstrap path. A genuine
   // legacy-to-V2 migration never reaches this function: it writes a checkpoint
   // together with migrationProvenance in storage-v2-migration.ts.
+  const isDemotedTemplateShell = isDemotedTemplateOnlyEmptyShellChatV2_ACU(chat, isolationKey, {
+    enabled: Boolean(settings_ACU?.dataIsolationEnabled),
+    code: String(settings_ACU?.dataIsolationCode || ''),
+  });
   const usesImplicitMigrationCheckpoint = !hasCheckpointAnywhere
     && !temporaryBaselineUpgrade
     && options.checkpointReason === undefined
     && options.source !== 'import'
-    && hasExistingV2Frame;
+    && hasExistingV2Frame
+    && !isDemotedTemplateShell;
   if (usesImplicitMigrationCheckpoint) {
-    return { saved: false, error: 'V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Please run V2 recovery diagnostics first.' };
+    return { saved: false, error: 'V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Retry from manual catch-up or template switch to run in-place recovery, or export raw data frames backup first.' };
   }
   const initialCheckpointReason: TableCheckpointV2_ACU['reason'] = temporaryBaselineUpgrade
     ? 'integrity_repair'
-    : (options.checkpointReason || (hasExistingV2Frame ? 'migration' : 'init'));
+    : (options.checkpointReason || (hasExistingV2Frame && !isDemotedTemplateShell ? 'migration' : 'init'));
   // 同一隔离键下同一时刻只能存在一个 full checkpoint。
   //
   // 只要整个聊天已经有 full checkpoint，本次写入就只能追加增量，
@@ -5190,7 +5246,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     if (activeReplay.requiresCheckpointConvergence || activeReplay.compatibilityRepairs?.length) {
       // F2：同 persist 写前门——宽容回放结果不是严格可写历史，模板提交直接失败。
       if (activeReplay.baseKind === 'compat_tolerant_replay') {
-        throw new Error(`V2 当前楼层模板提交检测到聊天历史仅可经兼容宽容回放读出（严格回放失败：${activeReplay.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能继续写入；请先在数据管理中完成 V2 恢复收敛。`);
+        throw new Error(`V2 当前楼层模板提交检测到聊天历史仅可经兼容宽容回放读出（严格回放失败：${activeReplay.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能继续写入；请重新发起模板操作以在当前操作处修复历史，或先到「数据管理」页导出原始数据帧备份。`);
       }
       if (!activeReplay.compatibilityRepairs?.length
         || hasStructuralReplayCompatibilityRepairs_ACU(activeReplay.compatibilityRepairs)) {

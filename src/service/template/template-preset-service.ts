@@ -590,6 +590,36 @@ async function flipCurrentChatScopeToInheritGlobal_ACU(reason: string): Promise<
     }
 }
 
+/**
+ * 判断全局模板切换是否会影响当前聊天生效模板：
+ * 仅当当前聊天非空且不存在聊天级模板状态（chat_override / preset_link）时受影响。
+ */
+export function doesGlobalTemplateSwitchAffectCurrentChat_ACU(
+    chat: any[] | null | undefined = getChatArray_ACU(),
+): boolean {
+    return Array.isArray(chat)
+        && chat.length > 0
+        && !getCurrentChatTemplateScopeState_ACU({ chat });
+}
+
+/**
+ * 写前门禁：检查当前配置档的全局模板是否可写入。
+ * 供 service 与 UI 在触发恢复守卫或修改当前聊天前先做只读拦截。
+ */
+export function canWriteCurrentProfileTemplate_ACU(
+    isolationKey: string = settings_ACU?.dataIsolationCode || '',
+): { writable: true; error?: undefined } | { writable: false; error: string } {
+    try {
+        assertProfileTemplateWritable_ACU(isolationKey);
+        return { writable: true };
+    } catch (error) {
+        return {
+            writable: false,
+            error: error instanceof Error ? error.message : '全局模板当前不可写入。',
+        };
+    }
+}
+
 export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { scope = 'global', source = 'ui', presetName = '', save = true, persistChatScope = null as boolean | null, registerChatPresetEntry = null as boolean | null, destructiveChangeConfirmed = false, signal = undefined as AbortSignal | undefined } = {}) {
     const normalizedScope = normalizeTemplateOperationScope_ACU(scope);
     const snapshot = sanitizeTemplateSnapshotForChat_ACU(templateSource);
@@ -617,22 +647,16 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
     // 空聊天或存在 chat_override/preset_link 的聊天不受全局切换影响，走轻路径。
     // 写前门禁：若全局模板当前不可写入，必须在协调修改当前聊天与改写 TABLE_TEMPLATE 前立即阻止。
     if (updateGlobal) {
-        try {
-            assertProfileTemplateWritable_ACU(settings_ACU?.dataIsolationCode || '');
-        } catch (error) {
-            const errMsg = error instanceof Error ? error.message : '全局模板当前不可写入。';
-            logError_ACU(`[TemplateScope] 全局模板写入被阻止（未修改当前聊天）：${errMsg}`);
-            return { saved: false as const, error: errMsg };
+        const writeCheck = canWriteCurrentProfileTemplate_ACU(settings_ACU?.dataIsolationCode || '');
+        if (!writeCheck.writable) {
+            logError_ACU(`[TemplateScope] 全局模板写入被阻止（未修改当前聊天）：${writeCheck.error}`);
+            return { saved: false as const, error: writeCheck.error };
         }
     }
 
     let reconciledForGlobalSwitch: any = null;
     if (updateGlobal) {
-        const chatForGlobalSwitch = getChatArray_ACU();
-        const globalAffectsCurrentChat = Array.isArray(chatForGlobalSwitch)
-            && chatForGlobalSwitch.length > 0
-            && !getCurrentChatTemplateScopeState_ACU();
-        if (globalAffectsCurrentChat) {
+        if (doesGlobalTemplateSwitchAffectCurrentChat_ACU()) {
             reconciledForGlobalSwitch = await applyChatTemplateSnapshotWithReconciliation_ACU(snapshot.templateObj, {
                 source,
                 presetName: normalizedPresetName,
@@ -839,11 +863,11 @@ async function loadConsistentTemplateBaseline_ACU(isolationKey: string, signal?:
         // F2：宽容回放结果不是严格可写历史；模板切换提交无法在该历史上收敛
         //（provisional 收敛依赖 temporary_sheet_anchor repairs 定位锚点，宽容态没有）。
         if (replay?.baseKind === 'compat_tolerant_replay') {
-            return { error: `当前 V2 历史仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）；请先在数据管理中完成 V2 恢复收敛，再切换模板。` };
+            return { error: `当前 V2 历史仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）；请重新发起切换模板以在当前操作处按提示修复历史，或先到「数据管理」页导出原始数据帧备份。` };
         }
         if (hasStructuralReplayCompatibilityRepairs_ACU(replay?.compatibilityRepairs)) {
             const affectedSheetKeys = [...new Set((replay.compatibilityRepairs || []).map(item => item.sheetKey))];
-            return { error: `当前 V2 历史存在结构性兼容修复（${affectedSheetKeys.join('、') || '未知 Sheet'}）；请先在数据管理中完成 V2 恢复，再切换模板。` };
+            return { error: `当前 V2 历史存在结构性兼容修复（${affectedSheetKeys.join('、') || '未知 Sheet'}），无法继续切换模板；请先到「数据管理」页导出原始数据帧备份后再排查。` };
         }
         // provisional temporary_sheet_anchor 将由 commitCurrentFloorTemplateChanges_ACU
         // 与本次模板变更在同一候选提交内收敛，不能在读取入口提前阻断。
@@ -942,7 +966,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         baselineData = { mate: JSON.parse(JSON.stringify(targetTemplateData.mate || { type: 'chatSheets', version: 1 })) };
     } else if (!baselineData || typeof baselineData !== 'object') {
         if (storageStrategy.mode === 'v2') {
-            return { saved: false, error: '当前聊天 V2 replay 基线不可用，已拒绝基于运行时缓存执行结构性模板切换。请先完成恢复诊断后重试。' };
+            return { saved: false, error: '当前聊天 V2 replay 基线不可用，已拒绝基于运行时缓存执行结构性模板切换。请先到「数据管理」页导出原始数据帧备份并刷新聊天后重试。' };
         }
         // legacy 迁移分支仍由提交层作最终 fail-closed 判定；此处只保留既有迁移入口，
         // 不允许 V2 聊天把非权威 runtime 缓存当作结构协调基线。

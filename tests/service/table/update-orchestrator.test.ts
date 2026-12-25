@@ -338,6 +338,15 @@ const mockCommitPreparedV2Recovery = vi.fn(async (planId: string) => ({ status: 
 vi.mock('../../../src/service/table/table-v2-recovery-service', () => ({
   prepareV2Recovery_ACU: (...args: any[]) => mockPrepareV2Recovery(...args),
   commitPreparedV2Recovery_ACU: (...args: any[]) => mockCommitPreparedV2Recovery(...args),
+  requiresUserConfirmationForInPlaceV2Recovery_ACU: (summary: any) => (
+    Boolean(summary && (summary.requiresConfirmation === true || summary.status === 'recoverable_from_recovery_backup'))
+  ),
+  buildV2RecoveryCommitOptions_ACU: (summary: any, confirmed: boolean) => {
+    if (!confirmed || !summary?.requiresConfirmation) return {};
+    if (summary.status === 'recoverable_compat_tolerant_replay') return { confirmCompatTolerantFixation: true };
+    if (summary.status === 'recoverable_orphan_data_replace') return { confirmOrphanDataReplace: true };
+    return {};
+  },
 }));
 
 // provisional bridge 模块 mock：orchestrator 的 catch-up 测试默认不走 bridge 路径，
@@ -2827,7 +2836,8 @@ describe('orchestrateManualUpdate_ACU', () => {
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData);
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('锚点预检');
+    expect(result.error).toContain('无法编造恢复数据');
+    expect(result.error).toContain('导出原始数据帧备份');
     // 阻断前必须先尝试自动收敛（默认 mock 无恢复计划）
     expect(mockPrepareV2Recovery).toHaveBeenCalledTimes(1);
     expect(mockCommitPreparedV2Recovery).not.toHaveBeenCalled();
@@ -2908,7 +2918,8 @@ describe('orchestrateManualUpdate_ACU', () => {
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData);
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('锚点预检');
+    expect(result.error).toContain('无法编造恢复数据');
+    expect(result.error).toContain('导出原始数据帧备份');
     expect(mockPrepareV2Recovery).toHaveBeenCalledTimes(1);
     expect(processBatch).not.toHaveBeenCalled();
   });
@@ -2945,7 +2956,9 @@ describe('orchestrateManualUpdate_ACU', () => {
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData);
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('锚点预检');
+    expect(result.error).toContain('手动填表不会自动执行这项修复');
+    expect(result.error).toContain('无锚点 data_replace');
+    expect(result.error).toContain('导出原始数据帧备份');
     expect(mockCommitPreparedV2Recovery).not.toHaveBeenCalled();
     expect(processBatch).not.toHaveBeenCalled();
   });

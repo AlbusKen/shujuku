@@ -33,13 +33,7 @@ import { buildCurrentTableCheckpoint_ACU, parseTableCheckpointFile_ACU, restoreT
 import { buildRegisteredMixedStorageSnapshotTransfer_ACU, commitRegisteredMixedStorageDecision_ACU, getActiveMixedStorageDecisionSummary_ACU, type MixedStorageDecisionSummary_ACU } from '../../service/table/mixed-storage-decision-registry';
 import type { MixedStorageCommitAction_ACU } from '../../shared/models/mixed-storage-commit-action';
 import {
-  commitPreparedV2Recovery_ACU,
   exportCurrentChatRawV2FramesBackup_ACU,
-  prepareV2Recovery_ACU,
-  scanV2IsolationDiagnostics_ACU,
-  type CommitPreparedV2RecoveryOptions_ACU,
-  type V2IsolationDiagnostic_ACU,
-  type V2RecoverySummary_ACU,
 } from '../../service/table/table-v2-recovery-service';
 import {
   formatErrorDetail,
@@ -149,8 +143,6 @@ export function useDataManagement() {
   const isolationCode = ref('');
   const activeIsolationCode = ref('');
   const mixedStorageDecision = ref<MixedStorageDecisionSummary_ACU | null>(null);
-  const v2RecoverySummary = ref<V2RecoverySummary_ACU | null>(null);
-  const v2IsolationDiagnostics = ref<V2IsolationDiagnostic_ACU[]>([]);
   const isolationHistory = ref<string[]>([]);
   const profileRecoveryCodes = ref<string[]>(getProfileRecoveryCodes_ACU() || []);
   const unsubscribeProfileRecovery = subscribeProfileRecovery_ACU(codes => {
@@ -296,28 +288,6 @@ export function useDataManagement() {
     } finally {
       busyAction.value = '';
     }
-  }
-
-  async function switchIsolationAndPrepareV2Recovery(targetIsolationKey: string): Promise<void> {
-    if (busyAction.value) return;
-    const targetCode = normalizeIsolationCode_ACU(targetIsolationKey);
-    busyAction.value = 'switch-and-prepare-v2-recovery';
-    try {
-      await switchIsolationProfile_ACU(targetCode);
-      refresh();
-      activeIsolationCode.value = targetCode;
-      isolationCode.value = targetCode;
-      v2RecoverySummary.value = null;
-      v2IsolationDiagnostics.value = await scanV2IsolationDiagnostics_ACU();
-    } catch (e: any) {
-      logError_ACU('[ACU-V2] switchIsolationAndPrepareV2Recovery failed', e);
-      message.value = null;
-      toast.error(`切换隔离域失败：${formatErrorDetail(e)}`, { muteable: false });
-      busyAction.value = '';
-      return;
-    }
-    busyAction.value = '';
-    await prepareV2Recovery();
   }
 
   async function removeHistory(code: string): Promise<void> {
@@ -513,66 +483,6 @@ export function useDataManagement() {
     }
   }
 
-  async function scanV2IsolationDiagnostics(): Promise<void> {
-    busyAction.value = 'scan-v2-isolation-diagnostics';
-    try {
-      v2IsolationDiagnostics.value = await scanV2IsolationDiagnostics_ACU();
-      if (v2IsolationDiagnostics.value.length === 0) {
-        toast.warning('当前聊天不存在 V2 storage frame，无法生成隔离域恢复诊断。');
-      } else {
-        toast.info(`已完成 ${v2IsolationDiagnostics.value.length} 个 V2 隔离域的只读诊断。`);
-      }
-    } catch (e: any) {
-      logError_ACU('[ACU-V2] scanV2IsolationDiagnostics failed', e);
-      v2IsolationDiagnostics.value = [];
-      toast.error(`V2 隔离域诊断失败：${e?.message || '未知错误'}`);
-    } finally {
-      busyAction.value = '';
-    }
-  }
-
-  async function prepareV2Recovery(): Promise<void> {
-    busyAction.value = 'prepare-v2-recovery';
-    try {
-      v2RecoverySummary.value = await prepareV2Recovery_ACU();
-      const summary = v2RecoverySummary.value;
-      if (summary.status === 'healthy') {
-        toast.success(summary.message || '当前聊天 V2 数据状态健康，无需恢复。');
-      } else if (summary.status === 'recoverable_repaired_checkpoint') {
-        toast.warning('检测到可修复的 V2 完整检查点。建议先导出原始数据帧备份，再确认提交。', { muteable: false, durationMs: 6000 });
-      } else if (summary.status === 'recoverable_orphan_data_replace') {
-        toast.warning('检测到无锚点整表替换记录。该恢复必须经过两次明确确认。', { muteable: false, durationMs: 6000 });
-      } else if (summary.status === 'recoverable_temporary_sheet_anchor') {
-        toast.warning('检测到历史回放依赖临时表格补锚。请提交恢复，将兼容状态固化为完整检查点。', { muteable: false, durationMs: 6000 });
-      } else if (summary.status === 'recoverable_redundant_full_checkpoint') {
-        toast.warning('检测到同一隔离键下存在多个完整检查点（回放只认最后一个，之前增量已失效）。建议先导出原始数据帧备份，再提交收敛。', { muteable: false, durationMs: 6000 });
-      } else if (summary.status === 'recoverable_from_recovery_backup') {
-        toast.warning('检测到可从历史恢复备份还原的 V2 数据。建议先导出原始数据帧备份，再确认提交。', { muteable: false, durationMs: 6000 });
-      } else if (summary.status === 'recoverable_compat_tolerant_replay') {
-        if (summary.planId) {
-          toast.warning(
-            summary.requiresConfirmation
-              ? '检测到聊天历史仅可经兼容宽容回放读出，且兼容结果含表格身份归并。确认后可固化为过渡根，恢复写入与追平。'
-              : '检测到聊天历史仅可经兼容宽容回放读出（写入/追平被拒绝）。请提交固化，把兼容回放结果写成严格可回放的过渡根。',
-            { muteable: false, durationMs: 6000 },
-          );
-        } else {
-          toast.warning(summary.message, { muteable: false, durationMs: 8000 });
-        }
-      } else if (summary.status === 'unrecoverable_late_checkpoint_artifacts') {
-        toast.warning('检测到较晚检查点两侧均有 V2 数据记录。自动前移会改变后缀回放语义；请先导出原始数据帧备份，再人工核对。', { muteable: false, durationMs: 6000 });
-      } else {
-        toast.warning(summary.message, { muteable: false, durationMs: 6000 });
-      }
-    } catch (e: any) {
-      logError_ACU('[ACU-V2] prepareV2Recovery failed', e);
-      v2RecoverySummary.value = null;
-      toast.error(`V2 恢复诊断失败：${e?.message || '未知错误'}`);
-    } finally {
-      busyAction.value = '';
-    }
-  }
-
   function exportV2RecoveryBackups(): void {
     const isolationKey = getCurrentIsolationKey_ACU();
     try {
@@ -605,35 +515,6 @@ export function useDataManagement() {
     } catch (e: any) {
       logError_ACU('[ACU-V2] exportV2RecoveryBackups failed', e);
       toast.error(`导出 V2 原始数据帧备份失败：${formatErrorDetail(e)}`);
-    }
-  }
-
-  async function commitV2Recovery(options: CommitPreparedV2RecoveryOptions_ACU = {}): Promise<void> {
-    const summary = v2RecoverySummary.value;
-    if (!summary?.planId || !summary.status.startsWith('recoverable_')) {
-      toast.warning('V2 恢复计划已失效，请重新诊断。');
-      return;
-    }
-    const isCompatFixation = summary.status === 'recoverable_compat_tolerant_replay';
-    busyAction.value = 'commit-v2-recovery';
-    try {
-      const result = await commitPreparedV2Recovery_ACU(summary.planId, options);
-      if (result.status === 'committed') {
-        v2RecoverySummary.value = null;
-        toast.success(isCompatFixation
-          ? '兼容回放结果已固化为过渡根；原始 storage frame 未改写，写入与追平已恢复。'
-          : 'V2 恢复已保存；原始 frame 已写入隔离备份。');
-      } else if (result.status === 'committed_postcondition_failed') {
-        v2RecoverySummary.value = null;
-        toast.warning(`V2 恢复已保存，但后置校验失败：${result.error || '未知错误'}。请重新加载当前聊天核对数据。`, { muteable: false, durationMs: 6000 });
-      } else {
-        toast.error(`V2 恢复提交失败：${result.error || '未知错误'}`);
-      }
-    } catch (e: any) {
-      logError_ACU('[ACU-V2] commitV2Recovery failed', e);
-      toast.error(`V2 恢复提交异常：${e?.message || '未知错误'}`);
-    } finally {
-      busyAction.value = '';
     }
   }
 
@@ -897,8 +778,6 @@ export function useDataManagement() {
     isolationHistory,
     profileRecoveryCodes,
     mixedStorageDecision,
-    v2RecoverySummary,
-    v2IsolationDiagnostics,
     isolationHistoryOptions,
     legacyIsolationCodes,
     legacyIsolationCount,
@@ -920,7 +799,6 @@ export function useDataManagement() {
     getCheckpointTargetStorageMode,
     applyIsolation,
     recoverProfileCode,
-    switchIsolationAndPrepareV2Recovery,
     removeHistory,
     cleanupLegacyIsolationProfiles,
     deleteCurrentIsolationEntries,
@@ -930,10 +808,7 @@ export function useDataManagement() {
     exportTableCheckpoint,
     exportMixedStorageSnapshots,
     commitMixedStorageDecision,
-    scanV2IsolationDiagnostics,
-    prepareV2Recovery,
     exportV2RecoveryBackups,
-    commitV2Recovery,
     parseTableCheckpoint,
     restoreTableCheckpoint,
     resetAllDefaults,

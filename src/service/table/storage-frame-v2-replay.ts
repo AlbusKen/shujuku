@@ -778,7 +778,7 @@ export function buildCompatReadonlyWriteRejectionMessage_ACU(
 ): string {
   const strictError = replay?.legacyToleranceDiagnosis?.strictError || '未知错误';
   const suffix = extra ? `；${extra}` : '';
-  return `${scope}检测到聊天历史${V2_COMPAT_READONLY_MARKER_ACU}（严格回放失败：${strictError}），不能继续写入${suffix}；请在数据管理 → 「诊断 V2 数据恢复」中把兼容回放结果固化为过渡根后重试。`;
+  return `${scope}检测到聊天历史${V2_COMPAT_READONLY_MARKER_ACU}（严格回放失败：${strictError}），不能继续写入${suffix}；请通过手动追平或切换模板在当前操作处完成修复（自动填表不会自动改写历史），或先到「数据管理」页导出原始数据帧备份。`;
 }
 
 export function isCompatReadonlyWriteRejection_ACU(error: unknown): boolean {
@@ -1795,7 +1795,7 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
       auditLocations: summarizeUpgradeIssueLocations_ACU(audit.issues),
     });
     logWarn_ACU(`[V2 Replay] 旧 full checkpoint 重复 row_id 兼容修复未执行：${diagnostics}。`
-      + '该 checkpoint 不可无损自动修复，请先导出原始 frame 后在数据管理执行 V2 恢复。');
+      + '该 checkpoint 不可无损自动修复，请先到「数据管理」页导出原始数据帧备份后再排查。');
     normalizeHistoricalReplayState_ACU(state, `full checkpoint（${diagnostics}）`);
     return;
   }
@@ -3459,8 +3459,8 @@ async function recoverWithLegacyTolerantReplay_ACU(
   return {
     data: resultData,
     baseKind: 'compat_tolerant_replay',
-    // F2 结果契约：宽容回放结果显式标记「非严格可写」，写路径门闸据此拒绝或指向
-    // 恢复收敛，不再把兼容只读态误判为严格可写历史。toleranceSummary 已在上方
+    // F2 结果契约：宽容回放结果显式标记「非严格可写」，写路径门闸据此拒绝或交由
+    // 受阻操作处就地修复，不再把兼容只读态误判为严格可写历史。toleranceSummary 已在上方
     // summarizeLegacyToleranceReport_ACU 计算完毕；strictError 保留原始失败原因。
     requiresCheckpointConvergence: true,
     legacyToleranceDiagnosis: {
@@ -4300,7 +4300,7 @@ export async function buildCompatTransitionFixationPlan_ACU(
       return {
         ok: false,
         code: 'identity_remaps',
-        reason: `兼容结果含 sheetKey 身份归并（${describeIdentityRemaps_ACU(tolerant.toleranceReport.identityRemaps)}），按 key 优先级的归并不能作为持久权威根；请在数据管理中执行 V2 恢复（身份归一化）。`,
+        reason: `兼容结果含 sheetKey 身份归并（${describeIdentityRemaps_ACU(tolerant.toleranceReport.identityRemaps)}），按 key 优先级的归并不能作为持久权威根；需在手动追平或换模板时经人工确认后固化（身份归一化），或先到「数据管理」页导出原始数据帧备份。`,
       };
     }
     for (const remap of tolerant.toleranceReport.identityRemaps) {
@@ -4383,7 +4383,7 @@ export async function buildCompatTransitionFixationPlan_ACU(
   return {
     ok: false,
     code: 'placement_limit',
-    reason: `严格失败点超过 ${MAX_COMPAT_TRANSITION_PLACEMENTS_ACU} 处，放弃自动固化；请在数据管理中导出原始数据后人工处理。`,
+    reason: `严格失败点超过 ${MAX_COMPAT_TRANSITION_PLACEMENTS_ACU} 处，放弃自动固化；请先到「数据管理」页导出原始数据帧备份后人工处理。`,
   };
 }
 
@@ -4417,7 +4417,7 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
     // 稳定 key / 字典序选赢家，同 row_id 直接丢弃 loser 行，不做列身份转换。把这样的
     // 结果写成过渡根，等于让后续加载走严格快路径、写路径全部放行，用「读兼容」悄悄
     // 替换掉持久历史的身份权威（前序计划不变量：同名不是历史可合并的充分条件）。
-    // 这类历史必须经数据管理的显式恢复（身份归一化）处理；这里只放弃固化，数据仍可读。
+    // 这类历史必须经受阻操作处的显式确认修复（身份归一化）处理；这里只放弃固化，数据仍可读。
     logWarn_ACU(
       `[V2 Compat Replay] 放弃固化兼容过渡根：${plan.reason}数据仍按兼容读取结果可用`
       + `${plan.code === 'canonical_violation' ? '，下次加载将继续走兼容回放' : ''}。`,
@@ -4498,17 +4498,42 @@ export async function validateCurrentChatTableRecovery_ACU(
   const chat = options.chat || getChatArray_ACU();
   if (!Array.isArray(chat) || chat.length === 0) return { success: true };
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
+  let hasV2Frames = false;
+  let hasAnyCheckpoint = findLatestTransitionCheckpoint_ACU(chat, isolationKey) !== null;
+  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (!isV2TagData_ACU(tagData)) continue;
+    hasV2Frames = true;
+    const frame = tagData.storageFrame as TableStorageFrameV2_ACU;
+    if (frame.checkpoint?.kind === 'full') {
+      hasAnyCheckpoint = true;
+    }
+  }
+  // 复核项 3：demoteTemplateOnlyRootToScopeOnly_ACU 正常降级后仅留 { version: 2, logEntries: [] }
+  // 空壳帧，不是损坏；只有存在无锚点的实质回放内容时才判失败。
+  // 复核项 6：commitCurrentFloorTemplateChanges_ACU 仅在 requiresCheckpointConvergence / compatibilityRepairs
+  // 时要求单根，健康多根在换模板路径中不会被下游拒绝，故不在此处无条件拒绝多根。
+  if (hasV2Frames && !hasAnyCheckpoint && hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey)) {
+    return {
+      success: false,
+      diagnosticCode: 'replay_requires_checkpoint_convergence',
+      error: '当前 V2 历史存在无锚点的实质回放记录且缺少可用的检查点锚点，无法直接写入。',
+    };
+  }
   try {
-    const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, { updateRuntimeState: false });
-    // 回放宽容、写入严格：Tier-1 宽容回放结果可读但不是严格可写历史。它的容忍项不属于
-    // temporary_sheet_anchor 模型，不能沿用下方「临时 Sheet 补锚」消息误导用户；
-    // 这里只诊断不修复，修复走数据管理的显式恢复。
+    // 验证必须是纯读取：不调度后台固化，避免用户未确认前隐式改写历史。
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+      updateRuntimeState: false,
+      backgroundFixation: 'skip',
+    });
+    // 回放宽容、写入严格：Tier-1 宽容回放结果可读但不是严格可写历史。
     if (replay?.baseKind === 'compat_tolerant_replay') {
       return {
         success: false,
         diagnosticCode: 'replay_requires_checkpoint_convergence',
-        error: `当前 V2 历史${V2_COMPAT_READONLY_MARKER_ACU}（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）。`
-          + '在数据管理 → 「诊断 V2 数据恢复」中把兼容回放结果固化为过渡根前，写入与追平会被拒绝。',
+        error: `当前 V2 历史${V2_COMPAT_READONLY_MARKER_ACU}（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}），需先修复历史才能继续写入。`,
       };
     }
     if (replay?.requiresCheckpointConvergence || replay?.compatibilityRepairs?.length) {
@@ -4517,7 +4542,7 @@ export async function validateCurrentChatTableRecovery_ACU(
         success: false,
         diagnosticCode: 'replay_requires_checkpoint_convergence',
         affectedSheetKeys,
-        error: `当前 V2 历史仍依赖临时 Sheet 补锚：${affectedSheetKeys.join('、') || '未知 Sheet'}。请先在数据管理中完成恢复收敛。`,
+        error: `当前 V2 历史仍依赖临时 Sheet 补锚：${affectedSheetKeys.join('、') || '未知 Sheet'}，需先完成修复才能继续写入。`,
       };
     }
     return { success: true };
