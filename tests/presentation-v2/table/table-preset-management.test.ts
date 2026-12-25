@@ -7,6 +7,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 async function importManagement() {
   vi.resetModules();
+  let currentChatKey = 'chat-a';
+  let currentIsolationKey = '';
   const deleteTemplatePreset = vi.fn(() => true);
   const applyTemplatePresetToCurrent = vi.fn(async () => ({ presetName: '', isDefault: true }));
   const openVisualizerSurface = vi.fn(async () => true);
@@ -43,9 +45,15 @@ async function importManagement() {
   }));
   vi.doMock('../../../src/service/runtime/state-manager', () => ({
     settings_ACU: { currentTemplatePresetName: 'global-A' },
+    get currentChatFileIdentifier_ACU() { return currentChatKey; },
+    getCurrentIsolationKey_ACU: () => currentIsolationKey,
   }));
   vi.doMock('../../../src/presentation-v2/composables/useTemplateRecoveryGuard', () => ({
     ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU: ensureTemplateRecoveryOrDeleteCurrentIsolationData,
+    captureCurrentRecoveryScope_ACU: () => ({ chatKey: currentChatKey, isolationKey: currentIsolationKey }),
+    currentRecoveryScopeMatches_ACU: (scope: { chatKey: string; isolationKey: string }) => (
+      scope.chatKey === currentChatKey && scope.isolationKey === currentIsolationKey
+    ),
   }));
   vi.doMock('../../../src/service/template/chat-scope', () => ({
     sanitizeChatSheetsObject_ACU: (value: any) => value,
@@ -73,6 +81,8 @@ async function importManagement() {
     runFollowGlobalTemplateFlow,
     setRuntimeSnapshot: (value: any) => { runtimeSnapshot = value; },
     setActiveTemplateMode: (mode: string) => { activeTemplateMode = mode; },
+    setCurrentChatKey: (value: string) => { currentChatKey = value; },
+    setCurrentIsolationKey: (value: string) => { currentIsolationKey = value; },
   };
 }
 
@@ -292,5 +302,41 @@ describe('useTablePresetManagement', () => {
       text: '配置读取失败，已停止覆盖写入（stage=template_write_blocked）',
     });
     expect(useToastStore().items.some(item => item.kind === 'success')).toBe(false);
+  });
+
+  it('复核项 2：editPreset 在守卫等待或破坏性确认期间切换聊天时取消写入，不写入新聊天', async () => {
+    const {
+      management,
+      ensureTemplateRecoveryOrDeleteCurrentIsolationData,
+      applyTemplatePresetToCurrent,
+      openVisualizerSurface,
+      setCurrentChatKey,
+    } = await importManagement();
+    ensureTemplateRecoveryOrDeleteCurrentIsolationData.mockImplementationOnce(async () => {
+      setCurrentChatKey('chat-b');
+      return { success: true, dataWasReset: false };
+    });
+
+    await management.editPreset('global-B');
+    expect(applyTemplatePresetToCurrent).not.toHaveBeenCalled();
+    expect(openVisualizerSurface).not.toHaveBeenCalled();
+
+    // 破坏性确认期间切换聊天也不得发起第二次提交
+    setCurrentChatKey('chat-a');
+    applyTemplatePresetToCurrent.mockResolvedValueOnce({
+      saved: false,
+      blockers: ['删除表「旧表」需要显式确认。'],
+      error: '删除表「旧表」需要显式确认。',
+    });
+    const { useDialogStore } = await import('../../../src/presentation-v2/stores/dialog-store');
+    const dialog = useDialogStore();
+    const pending = management.editPreset('global-B');
+    await vi.waitFor(() => expect(dialog.active?.title).toBe('确认破坏性模板变更'));
+    setCurrentChatKey('chat-b');
+    dialog.submitActive();
+    await pending;
+
+    expect(applyTemplatePresetToCurrent).toHaveBeenCalledTimes(1);
+    expect(openVisualizerSurface).not.toHaveBeenCalled();
   });
 });

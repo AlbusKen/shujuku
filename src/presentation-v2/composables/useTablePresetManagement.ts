@@ -34,7 +34,12 @@ import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
 import { safeJsonParse_ACU } from '../../shared/json-helpers';
 import { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualizer-surface';
-import { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } from './useTemplateRecoveryGuard';
+import {
+  captureCurrentRecoveryScope_ACU,
+  currentRecoveryScopeMatches_ACU,
+  ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+  type TemplateRecoveryScopeSnapshot_ACU,
+} from './useTemplateRecoveryGuard';
 import { buildChatSheetGuideDataFromTemplateObj_ACU } from '../../service/template/chat-scope';
 import { promptFollowGlobalAfterSetDefault_ACU } from './templateFollowGlobalFlow';
 
@@ -153,7 +158,9 @@ export function useTablePresetManagement() {
   async function applyPresetWithDestructiveConfirmAndRetry(
     presetName: string,
     options: { source: string; updateGlobal: boolean; persistChatScope: boolean },
+    scopeBefore?: TemplateRecoveryScopeSnapshot_ACU,
   ): Promise<any> {
+    const scopeSnapshot = scopeBefore || captureCurrentRecoveryScope_ACU();
     const applyWithSingleStaleRetry = async (destructiveChangeConfirmed: boolean): Promise<any> => {
       const buildOptions = () => ({
         source: options.source,
@@ -165,7 +172,9 @@ export function useTablePresetManagement() {
       });
       const firstAttempt = await applyTemplatePresetToCurrent_ACU(presetName, buildOptions());
       if (!isStaleRevisionConflict(firstAttempt)) return firstAttempt;
-      if (templateOperationController.signal.aborted) return firstAttempt;
+      if (templateOperationController.signal.aborted || !currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
+        return firstAttempt;
+      }
       return applyTemplatePresetToCurrent_ACU(presetName, buildOptions());
     };
     const firstResult = await applyWithSingleStaleRetry(false);
@@ -184,7 +193,14 @@ export function useTablePresetManagement() {
       cancelLabel: '取消',
       confirmVariant: 'danger',
     });
-    return confirmed ? applyWithSingleStaleRetry(true) : firstResult;
+    if (!confirmed) return firstResult;
+    if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
+      return {
+        saved: false,
+        error: '确认期间已切换聊天或隔离标识，已取消模板变更（未写入当前聊天）。',
+      };
+    }
+    return applyWithSingleStaleRetry(true);
   }
 
   /** 打开可视化表格编辑器；编辑当前生效的模板。 */
@@ -208,6 +224,7 @@ export function useTablePresetManagement() {
       return;
     }
     await run(async () => {
+      const scopeBefore = captureCurrentRecoveryScope_ACU();
       const preset = getTemplatePreset_ACU(normalized);
       if (!preset?.templateStr) throw new Error('找不到目标预设。');
       const guideData = buildChatSheetGuideDataFromTemplateObj_ACU(
@@ -216,16 +233,24 @@ export function useTablePresetManagement() {
       );
       const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(guideData, 'switch-template');
       if (!guard.success) return;
+      if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+        toast.warning('操作期间已切换聊天或隔离标识，已取消切换预设（未写入当前聊天）。');
+        return;
+      }
       const result = await applyPresetWithDestructiveConfirmAndRetry(normalized, {
         source: 'v2_table_drawer_edit',
         updateGlobal: false,
         persistChatScope: true,
-      });
+      }, scopeBefore);
       const applyError = getTemplateApplyError_ACU(result, '切换到目标预设失败。');
       if (applyError) throw new Error(applyError);
       const warning = getTemplateApplyWarning_ACU(result);
       if (warning) {
         toast.warning(warning, { muteable: false, durationMs: 6000 });
+        return;
+      }
+      if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+        toast.warning('预设已保存到原聊天，但期间已切换聊天或隔离标识，已跳过打开可视化编辑器。');
         return;
       }
       const opened = await openVisualizerSurface_ACU({ source: 'v2-shell' });
@@ -241,9 +266,14 @@ export function useTablePresetManagement() {
     }
     const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
     await run(async () => {
+      const scopeBefore = captureCurrentRecoveryScope_ACU();
       if (getActiveTemplatePresetMeta_ACU().mode !== 'chat_override') {
         const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
         if (!guard.success) return;
+        if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+          toast.warning('操作期间已切换聊天或隔离标识，已取消设为全局默认（未写入当前聊天）。');
+          return;
+        }
       }
       // S1-3：当前聊天 inherit_global 时设默认会经协调器切换生效模板，
       // 破坏性 blockers 需确认重试；失败则全局默认不变（fail-closed）。
@@ -251,14 +281,14 @@ export function useTablePresetManagement() {
         source: 'v2_table_drawer_set_default',
         updateGlobal: true,
         persistChatScope: false,
-      });
+      }, scopeBefore);
       const applyError = getTemplateApplyError_ACU(result, '设为全局默认失败。');
       if (applyError) throw new Error(applyError);
       const applyWarning = getTemplateApplyWarning_ACU(result);
       if (applyWarning) toast.warning(applyWarning, { muteable: false, durationMs: 6000 });
       toast.success(`「${normalized || '默认预设'}」已设为全局默认。`);
       // S1-2：当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
-      if (getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
+      if (currentRecoveryScopeMatches_ACU(scopeBefore) && getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
         await promptFollowGlobalAfterSetDefault_ACU({
           dialogStore,
           toast,

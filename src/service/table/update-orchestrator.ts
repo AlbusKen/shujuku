@@ -5243,6 +5243,27 @@ export async function orchestrateManualCatchUp_ACU(
     if (!coreApisAreReady_ACU) {
         return { success: false, error: 'API未就绪。' };
     }
+    const initialScope = {
+        chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
+        isolationKey: getCurrentIsolationKey_ACU(),
+    };
+    const isInitialScopeCurrent = (): boolean => (
+        String(currentChatFileIdentifier_ACU || '').trim() === initialScope.chatKey
+        && getCurrentIsolationKey_ACU() === initialScope.isolationKey
+    );
+    const buildScopeSwitchedBlockedResult = (currentPlan: ManualCatchUpPlan_ACU, committedToOriginalChat: boolean): ManualUpdateResult => ({
+        success: false,
+        outcome: 'blocked',
+        error: committedToOriginalChat
+            ? '原聊天的历史修复已保存，但期间已切换聊天或隔离标识，已停止本次追平（未写入当前聊天）。'
+            : '追平期间聊天或隔离标识已切换，已取消历史修复与追平，原记录未改动。',
+        catchUpPlan: currentPlan,
+        committedBucketCount: 0,
+        dataCommitted: false,
+        replayVerified: false,
+        terminalProgressSaved: false,
+        diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
+    });
 
     // 追平规划前必须先完成 legacy→V2 迁移：迁移会按 skipUpdateFloors 在后方楼层创建
     // migration full checkpoint。若等到 chunk 执行时才迁移，第一 bucket 的目标楼层早于
@@ -5342,16 +5363,18 @@ export async function orchestrateManualCatchUp_ACU(
         // 免确认计划自动修复；需确认或从旧备份还原由调用方传入的 confirmV2Recovery 弹窗确认；
         // 修复后重载运行时、重新规划并核对 executionSnapshot 与已确认范围，再复检一次。
         const strictHistory = await ensureStrictlyReplayableHistoryForCatchUp_ACU(plan, getCurrentIsolationKey_ACU());
+        if (!isInitialScopeCurrent()) {
+            return buildScopeSwitchedBlockedResult(plan, false);
+        }
         if (strictHistory.ok === false) {
-            const recoveryIsolationKey = getCurrentIsolationKey_ACU();
-            const scopeBefore = {
-                chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
-                isolationKey: recoveryIsolationKey,
-            };
+            const recoveryIsolationKey = initialScope.isolationKey;
             let summary: V2RecoverySummary_ACU;
             try {
                 summary = await prepareV2Recovery_ACU({ chat: getChatArray_ACU(), isolationKey: recoveryIsolationKey });
             } catch (error) {
+                if (!isInitialScopeCurrent()) {
+                    return buildScopeSwitchedBlockedResult(plan, false);
+                }
                 return {
                     success: false,
                     outcome: 'blocked',
@@ -5363,6 +5386,9 @@ export async function orchestrateManualCatchUp_ACU(
                     terminalProgressSaved: false,
                     diagnosticCode: 'replay_requires_checkpoint_convergence',
                 };
+            }
+            if (!isInitialScopeCurrent()) {
+                return buildScopeSwitchedBlockedResult(plan, false);
             }
             if (!summary.planId || !summary.status.startsWith('recoverable_')) {
                 return {
@@ -5393,6 +5419,9 @@ export async function orchestrateManualCatchUp_ACU(
                     };
                 }
                 const confirmed = await options.confirmV2Recovery(summary);
+                if (!isInitialScopeCurrent()) {
+                    return buildScopeSwitchedBlockedResult(plan, false);
+                }
                 if (!confirmed || options.abortController?.signal?.aborted) {
                     return {
                         success: false,
@@ -5406,23 +5435,17 @@ export async function orchestrateManualCatchUp_ACU(
                         diagnosticCode: 'replay_requires_checkpoint_convergence',
                     };
                 }
-                if (String(currentChatFileIdentifier_ACU || '').trim() !== scopeBefore.chatKey
-                    || getCurrentIsolationKey_ACU() !== scopeBefore.isolationKey) {
-                    return {
-                        success: false,
-                        outcome: 'blocked',
-                        error: '确认期间聊天或隔离标识已切换，已取消历史修复与追平，原记录未改动。',
-                        catchUpPlan: plan,
-                        committedBucketCount: 0,
-                        dataCommitted: false,
-                        replayVerified: false,
-                        terminalProgressSaved: false,
-                        diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
-                    };
-                }
+            }
+            if (!isInitialScopeCurrent()) {
+                return buildScopeSwitchedBlockedResult(plan, false);
             }
             const commitOptions = buildV2RecoveryCommitOptions_ACU(summary, needsConfirmation);
             const commitResult = await commitPreparedV2Recovery_ACU(summary.planId, commitOptions);
+            if (!isInitialScopeCurrent()) {
+                const savedToOriginal = commitResult.status === 'committed'
+                    || commitResult.status === 'committed_postcondition_failed';
+                return buildScopeSwitchedBlockedResult(plan, savedToOriginal);
+            }
             if (commitResult.status === 'committed_postcondition_failed') {
                 return {
                     success: false,
@@ -5450,6 +5473,9 @@ export async function orchestrateManualCatchUp_ACU(
                 };
             }
             const reloadResult = await reloadStorageProvider();
+            if (!isInitialScopeCurrent()) {
+                return buildScopeSwitchedBlockedResult(plan, true);
+            }
             if (reloadResult && reloadResult.ok === false) {
                 return {
                     success: false,
@@ -5464,6 +5490,9 @@ export async function orchestrateManualCatchUp_ACU(
                 };
             }
             await refreshData();
+            if (!isInitialScopeCurrent()) {
+                return buildScopeSwitchedBlockedResult(plan, true);
+            }
             if (options.executionSnapshot !== undefined && !runtimeSheetKeysMatchSnapshot_ACU(options.executionSnapshot.sheetKeys)) {
                 return {
                     success: false,
@@ -5478,6 +5507,9 @@ export async function orchestrateManualCatchUp_ACU(
                 };
             }
             const replannedResult = await prepareManualCatchUpPlan_ACU(targetKeys);
+            if (!isInitialScopeCurrent()) {
+                return buildScopeSwitchedBlockedResult(plan, true);
+            }
             if (!replannedResult.success || !replannedResult.plan) {
                 return {
                     success: false,
@@ -5507,7 +5539,10 @@ export async function orchestrateManualCatchUp_ACU(
                 };
             }
             preflightTargetIndex = plan.waves[0]?.messageIndices[0] ?? plan.targetMessageIndex;
-            const recheckHistory = await ensureStrictlyReplayableHistoryForCatchUp_ACU(plan, getCurrentIsolationKey_ACU());
+            const recheckHistory = await ensureStrictlyReplayableHistoryForCatchUp_ACU(plan, initialScope.isolationKey);
+            if (!isInitialScopeCurrent()) {
+                return buildScopeSwitchedBlockedResult(plan, true);
+            }
             if (recheckHistory.ok === false) {
                 return {
                     success: false,

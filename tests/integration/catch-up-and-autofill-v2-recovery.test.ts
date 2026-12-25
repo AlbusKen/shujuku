@@ -591,6 +591,59 @@ describe('步骤 3（I）：手动追平就地修复与安全边界', () => {
     expect(h.commitPreparedV2Recovery).not.toHaveBeenCalled();
     expect(h.callCustomOpenAI).not.toHaveBeenCalled();
   });
+
+  it('复核项 2：追平入口首个 await（ensureStrictlyReplayableHistory）期间切换聊天时停止，不调用修复也不调用 AI', async () => {
+    const { orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
+    h.loadTableStateFromFramesV2Detailed.mockImplementationOnce(async () => {
+      h.state.chatKey = 'chat-switched-during-precheck';
+      return { baseKind: 'compat_tolerant_replay', data: h.state.currentJsonTableData, legacyToleranceDiagnosis: { strictError: 'dup', tolerances: [], identityRemaps: [] } };
+    });
+
+    const result = await orchestrateManualCatchUp_ACU(['sheet_0'], vi.fn(async () => ({ degraded: false })), {
+      executionSnapshot: { sheetKeys: ['sheet_0'] },
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.outcome).toBe('blocked');
+    expect(result.error).toContain('聊天或隔离标识已切换');
+    expect(result.error).toContain('原记录未改动');
+    expect(h.prepareV2Recovery).not.toHaveBeenCalled();
+    expect(h.commitPreparedV2Recovery).not.toHaveBeenCalled();
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+  });
+
+  it('复核项 2：追平修复提交后在 reload 期间切换聊天时如实说明原聊天修复已保存且不写入当前聊天', async () => {
+    const { orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
+    h.loadTableStateFromFramesV2Detailed.mockResolvedValueOnce({
+      baseKind: 'compat_tolerant_replay',
+      data: h.state.currentJsonTableData,
+      legacyToleranceDiagnosis: { strictError: 'dup', tolerances: [], identityRemaps: [] },
+    });
+    h.prepareV2Recovery.mockResolvedValueOnce({
+      planId: 'plan-switch-after-commit',
+      status: 'recoverable_compat_tolerant_replay',
+      isolationKey: '',
+      sourceMessageIndex: 0,
+      requiresConfirmation: false,
+      message: '可自动固化。',
+    });
+    h.commitPreparedV2Recovery.mockResolvedValueOnce({ status: 'committed', planId: 'plan-switch-after-commit' });
+    h.reloadStorageProvider.mockImplementationOnce(async () => {
+      h.state.chatKey = 'chat-switched-after-commit';
+      return { ok: true, degraded: false };
+    });
+
+    const result = await orchestrateManualCatchUp_ACU(['sheet_0'], vi.fn(async () => ({ degraded: false })), {
+      executionSnapshot: { sheetKeys: ['sheet_0'] },
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.outcome).toBe('blocked');
+    expect(result.error).toContain('原聊天的历史修复已保存');
+    expect(result.error).toContain('未写入当前聊天');
+    expect(result.error).not.toContain('原记录未改动');
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+  });
 });
 
 describe('步骤 3（I）：手动重填与自动填表边界', () => {

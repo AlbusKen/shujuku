@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   follow: vi.fn(),
   guard: vi.fn(),
   globalSnapshot: vi.fn(),
+  chatKey: 'chat-a',
+  isolationKey: '',
 }));
 
 vi.mock('../../../src/service/template/template-preset-service', () => ({
@@ -20,6 +22,10 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
 }));
 vi.mock('../../../src/presentation-v2/composables/useTemplateRecoveryGuard', () => ({
   ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU: mocks.guard,
+  captureCurrentRecoveryScope_ACU: () => ({ chatKey: mocks.chatKey, isolationKey: mocks.isolationKey }),
+  currentRecoveryScopeMatches_ACU: (scope: { chatKey: string; isolationKey: string }) => (
+    scope.chatKey === mocks.chatKey && scope.isolationKey === mocks.isolationKey
+  ),
 }));
 
 import {
@@ -36,6 +42,8 @@ function makeUi() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.chatKey = 'chat-a';
+  mocks.isolationKey = '';
   mocks.globalSnapshot.mockReturnValue({ templateObj: { sheet_1: {} }, templateStr: '{"sheet_1":{}}' });
   mocks.guard.mockResolvedValue({ success: true, dataWasReset: false });
   mocks.follow.mockResolvedValue({ saved: true, mode: 'inherit_global', presetName: '全局A' });
@@ -139,5 +147,17 @@ describe('promptFollowGlobalAfterSetDefault_ACU', () => {
     mocks.follow.mockClear();
     expect(await promptFollowGlobalAfterSetDefault_ACU({ ...ui2, newDefaultName: '新默认' })).toBe(false);
     expect(mocks.follow).not.toHaveBeenCalled();
+  });
+
+  it('复核项 2：确认期间切换聊天时不执行跟随全局写入', async () => {
+    const ui = makeUi();
+    ui.dialogStore.confirm.mockImplementationOnce(async () => {
+      mocks.chatKey = 'chat-b';
+      return true;
+    });
+    expect(await promptFollowGlobalAfterSetDefault_ACU({ ...ui, newDefaultName: '新默认' })).toBe(false);
+    expect(mocks.guard).not.toHaveBeenCalled();
+    expect(mocks.follow).not.toHaveBeenCalled();
+    expect(ui.toast.warning).toHaveBeenCalledWith(expect.stringContaining('切换聊天'));
   });
 });

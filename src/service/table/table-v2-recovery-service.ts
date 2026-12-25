@@ -682,6 +682,9 @@ function buildIdentityConflictSummary_ACU(
   };
 }
 async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promise<V2RecoveryDiagnosis_ACU> {
+  // 在首次 await 前捕获当前聊天标识：酒馆可能原地复用同一聊天数组引用，
+  // 若诊断 await 期间切换了聊天，不能把新聊天的 chatKey 写进旧聊天的计划。
+  const capturedChatKey = String(currentChatFileIdentifier_ACU || '').trim();
   const frames = getFrames_ACU(chat, isolationKey);
   if (frames.length === 0) return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '当前隔离标识下不存在 V2 历史数据帧。' } };
   const latestFull = [...frames].reverse().find(item => item.frame.checkpoint?.kind === 'full');
@@ -696,7 +699,10 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
       const redundantIndices = fullCheckpoints.slice(0, -1).map(item => item.messageIndex);
       // 末位 full 是回放根；其 data 已含之前全部累计状态（convergence full 由该根之上的 replay 构造）。
       // 降级多余 full 在数学上不可能改变回放输出 —— 降级前后指纹必须一致，由 P4-6 强校验。
-      const rootReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, { updateRuntimeState: false });
+      const rootReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+        updateRuntimeState: false,
+        backgroundFixation: 'skip',
+      });
       const rootData = rootReplay?.data || latestFull.frame.checkpoint.data;
       const rootIdentityConflicts = detectUnmergeableIdentityConflicts_ACU(rootData);
       if (rootIdentityConflicts.length > 0) {
@@ -714,7 +720,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
         ...summary,
         kind: 'redundant_full_checkpoint_convergence',
         chat,
-        chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
+        chatKey: capturedChatKey,
         sourceFrameFingerprint: getFrameFingerprint_ACU(latestFull.frame),
         redundantFullIndices: redundantIndices,
         redundantFrameFingerprints: fullCheckpoints.slice(0, -1).map(item => ({
@@ -793,7 +799,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
           ...summary,
           kind: 'compat_tolerant_replay_fixation',
           chat,
-          chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
+          chatKey: capturedChatKey,
           sourceFrameFingerprint: getFrameFingerprint_ACU(latestFull.frame),
           compatTransitionPlacements: fixation.placements,
           affectedTagDataFingerprints: affectedIndices.map(messageIndex => ({
@@ -822,7 +828,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
         };
         return { summary, plan: {
           ...summary, kind: 'temporary_sheet_anchor_convergence', chat,
-          chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
+          chatKey: capturedChatKey,
           sourceFrameFingerprint: getFrameFingerprint_ACU(source.frame), candidateData: replay.data,
         } };
       }
@@ -872,7 +878,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     const suffixCount = frames.filter(item => item.messageIndex > latestFull.messageIndex && hasAnyReplayArtifacts_ACU(item.frame)).length
       + (hasReplayArtifactsAfterCheckpoint_ACU(latestFull.frame) ? 1 : 0);
     const summary: V2RecoverySummary_ACU = { status: 'recoverable_repaired_checkpoint', isolationKey, sourceMessageIndex: latestFull.messageIndex, requiresConfirmation: false, message: suffixCount > 0 ? '已生成全量快照修复候选；将保留并严格回放后续历史变更记录。' : '已生成全量快照修复候选。' };
-    return { summary, plan: { ...summary, kind: 'repaired_full_checkpoint', chat, chatKey: String(currentChatFileIdentifier_ACU || '').trim(), sourceFrameFingerprint: getFrameFingerprint_ACU(latestFull.frame), candidateData: repair.candidateData } };
+    return { summary, plan: { ...summary, kind: 'repaired_full_checkpoint', chat, chatKey: capturedChatKey, sourceFrameFingerprint: getFrameFingerprint_ACU(latestFull.frame), candidateData: repair.candidateData } };
   }
   for (const item of [...frames].reverse()) {
     if (!isIsolatedDataReplaceFrame_ACU(item.frame)) continue;
@@ -882,7 +888,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     const repair = repairCandidate_ACU(candidateData);
     if (repair.status !== 'clean' && !repair.candidateData) return { summary: { status: 'unrecoverable', isolationKey, sourceMessageIndex: item.messageIndex, requiresConfirmation: false, message: '无锚点全量替换记录不满足无损自动修复条件。' } };
     const summary: V2RecoverySummary_ACU = { status: 'recoverable_orphan_data_replace', isolationKey, sourceMessageIndex: item.messageIndex, requiresConfirmation: true, message: '检测到无锚点全量替换记录；必须明确确认后才会提升为正式全量快照。' };
-    return { summary, plan: { ...summary, kind: 'confirmed_orphan_data_replace', chat, chatKey: String(currentChatFileIdentifier_ACU || '').trim(), sourceFrameFingerprint: getFrameFingerprint_ACU(item.frame), candidateData: repair.candidateData || candidateData } };
+    return { summary, plan: { ...summary, kind: 'confirmed_orphan_data_replace', chat, chatKey: capturedChatKey, sourceFrameFingerprint: getFrameFingerprint_ACU(item.frame), candidateData: repair.candidateData || candidateData } };
   }
   // 空信封无锚点状态（手动重填全范围清理删除唯一 full checkpoint 后遗留）：
   // 无任何 full checkpoint、无 artifact，但 tagData 上可能保留 recoveryBackup
@@ -909,7 +915,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
       requiresConfirmation: false,
       message: `检测到无锚点空历史记录，但保留有恢复备份（来源：${formatRecoveryBackupKindLabel_ACU(backup.recoveryKind)}）；可用备份中的全量快照数据重建修复根。应用修复时原始数据帧会保留为隔离备份。`,
     };
-    return { summary, plan: { ...summary, kind: 'restored_from_recovery_backup', chat, chatKey: String(currentChatFileIdentifier_ACU || '').trim(), sourceFrameFingerprint: getFrameFingerprint_ACU(backup.storageFrame), candidateData: repair.candidateData || candidateData } };
+    return { summary, plan: { ...summary, kind: 'restored_from_recovery_backup', chat, chatKey: capturedChatKey, sourceFrameFingerprint: getFrameFingerprint_ACU(backup.storageFrame), candidateData: repair.candidateData || candidateData } };
   }
   return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '仅检测到无基线快照的 V2 历史日志；无法编造恢复数据。' } };
 }

@@ -7,6 +7,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 async function importComposable() {
   vi.resetModules();
+  let currentChatKey = 'chat-a';
+  let currentIsolationKey = '';
   let selectedGlobal = 'global-A';
   let selectedChat = 'global-A';
   let activeScope: 'global' | 'chat' = 'global';
@@ -25,6 +27,8 @@ async function importComposable() {
 
   vi.doMock('../../../src/service/runtime/state-manager', () => ({
     settings_ACU: {},
+    get currentChatFileIdentifier_ACU() { return currentChatKey; },
+    getCurrentIsolationKey_ACU: () => currentIsolationKey,
   }));
   vi.doMock('../../../src/service/table/storage-mode', () => ({
     isSqliteMode: () => false,
@@ -34,6 +38,10 @@ async function importComposable() {
   }));
   vi.doMock('../../../src/presentation-v2/composables/useTemplateRecoveryGuard', () => ({
     ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+    captureCurrentRecoveryScope_ACU: () => ({ chatKey: currentChatKey, isolationKey: currentIsolationKey }),
+    currentRecoveryScopeMatches_ACU: (scope: { chatKey: string; isolationKey: string }) => (
+      scope.chatKey === currentChatKey && scope.isolationKey === currentIsolationKey
+    ),
   }));
   vi.doMock('../../../src/presentation-v2/composables/templateFollowGlobalFlow', () => ({
     promptFollowGlobalAfterSetDefault_ACU,
@@ -106,6 +114,8 @@ async function importComposable() {
     setRuntimeAvailable: (available: boolean) => { runtimeSnapshot = available ? { templateStr: '{"sheet_1":{"name":"运行时"}}', templateObj: { sheet_1: { name: '运行时' } } } : null; },
     setChatSnapshotStr: (value: string) => { chatSnapshotStr = value; },
     setLibraryPresetStr: (value: string | null) => { libraryPresetStr = value; },
+    setCurrentChatKey: (value: string) => { currentChatKey = value; },
+    setCurrentIsolationKey: (value: string) => { currentIsolationKey = value; },
   };
 }
 
@@ -658,5 +668,51 @@ describe('useTableTemplatePresets · runtime 视图', () => {
     expect(text).toContain('无法定位可信恢复来源');
     expect(text).not.toContain('数据管理');
     expect(toast.items.at(-1)).toMatchObject({ kind: 'error', text });
+  });
+
+  it('复核项 2：restoreArchivedChatTemplate 在选择归档期间切换聊天时不调用守卫也不写入新聊天', async () => {
+    const {
+      useTableTemplatePresets,
+      dialog,
+      setChatEntries,
+      ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+      applyTemplateSnapshotToScope_ACU,
+      setCurrentChatKey,
+    } = await importComposable();
+    setChatEntries([{ archiveKey: 'arc-1', label: '历史快照 1', presetName: 'chat-A', templateStr: '{"sheet_1":{}}' }]);
+    const presets = useTableTemplatePresets();
+
+    const pending = presets.restoreArchivedChatTemplate();
+    await vi.waitFor(() => expect(dialog.active?.kind).toBe('choice'));
+    setCurrentChatKey('chat-b');
+    dialog.submitActive('arc-1');
+    await pending;
+
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU).not.toHaveBeenCalled();
+    expect(applyTemplateSnapshotToScope_ACU).not.toHaveBeenCalled();
+  });
+
+  it('复核项 2：selectChatPreset 在破坏性确认期间切换聊天时中止且不发起第二次写入', async () => {
+    const {
+      useTableTemplatePresets,
+      dialog,
+      applyTemplatePresetToCurrent_ACU,
+      setCurrentChatKey,
+    } = await importComposable();
+    const presets = useTableTemplatePresets();
+    applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({
+      saved: false,
+      blockers: ['删除列「旧列」需要显式确认。'],
+      error: '删除列「旧列」需要显式确认。',
+    });
+
+    const pending = presets.selectChatPreset('chat-A');
+    await vi.waitFor(() => expect(dialog.active?.title).toBe('确认破坏性模板变更'));
+    setCurrentChatKey('chat-b');
+    dialog.submitActive();
+    await pending;
+
+    expect(applyTemplatePresetToCurrent_ACU).toHaveBeenCalledTimes(1);
+    expect(presets.message.value?.text).toContain('切换聊天');
   });
 });

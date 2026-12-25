@@ -13,6 +13,7 @@ import {
   type V2RecoverySummary_ACU,
 } from '../../service/table/table-v2-recovery-service';
 import { useDialogStore } from '../stores/dialog-store';
+import { useToastStore } from '../stores/toast-store';
 
 export type TemplateRecoveryGuardAction_ACU = 'save-template' | 'switch-template' | 'manual-catch-up';
 
@@ -164,7 +165,19 @@ export function formatV2RecoveryNoPlanStopMessage_ACU(options: {
   return lines.join('\n');
 }
 
-function currentRecoveryScopeMatches_ACU(scopeBefore: { chatKey: string; isolationKey: string }): boolean {
+export interface TemplateRecoveryScopeSnapshot_ACU {
+  chatKey: string;
+  isolationKey: string;
+}
+
+export function captureCurrentRecoveryScope_ACU(): TemplateRecoveryScopeSnapshot_ACU {
+  return {
+    chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
+    isolationKey: getCurrentIsolationKey_ACU(),
+  };
+}
+
+export function currentRecoveryScopeMatches_ACU(scopeBefore: TemplateRecoveryScopeSnapshot_ACU): boolean {
   return String(currentChatFileIdentifier_ACU || '').trim() === scopeBefore.chatKey
     && getCurrentIsolationKey_ACU() === scopeBefore.isolationKey;
 }
@@ -173,20 +186,36 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
   guideData: Record<string, any> | null,
   action: TemplateRecoveryGuardAction_ACU,
 ): Promise<TemplateRecoveryGuardResult_ACU> {
-  const validation = await validateCurrentChatTableRecovery_ACU();
-  if (validation.success) return { success: true, dataWasReset: false };
-
+  const scopeBefore = captureCurrentRecoveryScope_ACU();
   const dialogStore = useDialogStore();
+  const toast = useToastStore();
   const actionText = getActionDisplayName_ACU(action);
-  const scopeBefore = {
-    chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
-    isolationKey: getCurrentIsolationKey_ACU(),
+
+  const notifyScopeSwitched = (committedToOriginalChat: boolean): TemplateRecoveryGuardResult_ACU => {
+    if (committedToOriginalChat) {
+      toast.warning(
+        `原聊天的历史修复已保存，但期间已切换聊天或隔离标识，已停止继续「${actionText}」（未写入当前聊天）。`,
+        { muteable: false, durationMs: 6000 },
+      );
+    } else {
+      toast.warning(`操作期间已切换聊天或隔离标识，已停止「${actionText}」（未写入当前聊天）。`);
+    }
+    return { success: false, dataWasReset: false };
   };
+
+  const validation = await validateCurrentChatTableRecovery_ACU();
+  if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+    return notifyScopeSwitched(false);
+  }
+  if (validation.success) return { success: true, dataWasReset: false };
 
   let summary: V2RecoverySummary_ACU;
   try {
     summary = await prepareV2Recovery_ACU();
   } catch (error) {
+    if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+      return notifyScopeSwitched(false);
+    }
     const errText = error instanceof Error ? error.message : String(error || '未知错误');
     await dialogStore.confirm({
       title: `无法安全执行${actionText}`,
@@ -204,8 +233,15 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
     return { success: false, dataWasReset: false };
   }
 
+  if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+    return notifyScopeSwitched(false);
+  }
+
   if (summary.status === 'healthy') {
     const recheck = await validateCurrentChatTableRecovery_ACU();
+    if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+      return notifyScopeSwitched(false);
+    }
     if (recheck.success) return { success: true, dataWasReset: false };
     await dialogStore.confirm({
       title: `无法安全执行${actionText}`,
@@ -246,16 +282,22 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
   if (needsConfirmation) {
     const confirmOptions = buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, action, guideData);
     const confirmed = await dialogStore.confirm(confirmOptions);
-    if (!confirmed) {
-      return { success: false, dataWasReset: false };
-    }
     if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+      return notifyScopeSwitched(false);
+    }
+    if (!confirmed) {
       return { success: false, dataWasReset: false };
     }
   }
 
   const commitOptions = buildV2RecoveryCommitOptions_ACU(summary, needsConfirmation);
   const commitResult = await commitPreparedV2Recovery_ACU(summary.planId, commitOptions);
+
+  if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+    const savedToOriginal = commitResult.status === 'committed'
+      || commitResult.status === 'committed_postcondition_failed';
+    return notifyScopeSwitched(savedToOriginal);
+  }
 
   if (commitResult.status === 'committed_postcondition_failed') {
     await dialogStore.confirm({
@@ -283,6 +325,9 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
 
   // 每个操作最多修复一次：修复后重新检查，仍不通过就停止，不循环。
   const recheck = await validateCurrentChatTableRecovery_ACU();
+  if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+    return notifyScopeSwitched(true);
+  }
   if (recheck.success) {
     return { success: true, dataWasReset: false };
   }

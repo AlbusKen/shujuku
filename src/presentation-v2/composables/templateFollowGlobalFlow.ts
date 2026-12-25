@@ -17,7 +17,11 @@ import {
   buildChatSheetGuideDataFromTemplateObj_ACU,
   getGlobalTemplateSnapshotForCurrentProfile_ACU,
 } from '../../service/template/chat-scope';
-import { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } from './useTemplateRecoveryGuard';
+import {
+  captureCurrentRecoveryScope_ACU,
+  currentRecoveryScopeMatches_ACU,
+  ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+} from './useTemplateRecoveryGuard';
 import { formatTemplateOperationError_ACU } from './template-operation-error';
 import type { useDialogStore } from '../stores/dialog-store';
 import type { useToastStore } from '../stores/toast-store';
@@ -45,17 +49,23 @@ export async function runFollowGlobalTemplateFlow_ACU({
   toast: ToastStore;
   signal?: AbortSignal;
 }): Promise<boolean> {
+  const scopeBefore = captureCurrentRecoveryScope_ACU();
+  const isScopeCurrent = (): boolean => currentRecoveryScopeMatches_ACU(scopeBefore);
   const globalSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
   const guideData = globalSnapshot?.templateObj
     ? buildChatSheetGuideDataFromTemplateObj_ACU(globalSnapshot.templateObj, { stripSeedRows: false })
     : null;
   const recoveryGuard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(guideData, 'switch-template');
   if (!recoveryGuard.success) return false;
+  if (!isScopeCurrent()) {
+    toast.warning('操作期间已切换聊天或隔离标识，已取消跟随全局模板（未写入当前聊天）。');
+    return false;
+  }
 
   const applyWithSingleStaleRetry = async (destructiveChangeConfirmed: boolean): Promise<any> => {
     const firstAttempt = await followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal });
     if (!isStaleRevisionConflict(firstAttempt)) return firstAttempt;
-    if (signal?.aborted) return firstAttempt;
+    if (signal?.aborted || !isScopeCurrent()) return firstAttempt;
     return followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal });
   };
 
@@ -74,6 +84,10 @@ export async function runFollowGlobalTemplateFlow_ACU({
         confirmVariant: 'danger',
       });
       if (!confirmed) return false;
+      if (!isScopeCurrent()) {
+        toast.warning('确认期间已切换聊天或隔离标识，已取消跟随全局模板（未写入当前聊天）。');
+        return false;
+      }
       result = await applyWithSingleStaleRetry(true);
     }
   }
@@ -111,6 +125,7 @@ export async function promptFollowGlobalAfterSetDefault_ACU({
   signal?: AbortSignal;
   newDefaultName: string;
 }): Promise<boolean> {
+  const scopeBefore = captureCurrentRecoveryScope_ACU();
   const confirmed = await dialogStore.confirm({
     title: '清除当前聊天的模板覆盖？',
     message: `「${newDefaultName || '默认预设'}」已设为全局默认，但当前聊天正在使用聊天级模板覆盖，新的全局默认不会在本聊天生效。\n是否清除覆盖，让当前聊天跟随全局模板？`,
@@ -118,5 +133,9 @@ export async function promptFollowGlobalAfterSetDefault_ACU({
     cancelLabel: '保留聊天覆盖',
   });
   if (!confirmed) return false;
+  if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+    toast.warning('确认期间已切换聊天或隔离标识，已取消清除模板覆盖。');
+    return false;
+  }
   return runFollowGlobalTemplateFlow_ACU({ dialogStore, toast, signal });
 }
