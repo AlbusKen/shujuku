@@ -359,4 +359,209 @@ describe('K2F3 可视化编辑器保存安全（集成）', () => {
     expect(store.lastSavedTarget).toBeNull();
     expect(useToastStore().items.some(item => item.kind === 'info' && item.text.includes('旧记录读不出'))).toBe(false);
   });
+
+  it('第 2 项：compareVisualizerDraftBaselineWithReplay 拦截 ddl / 表元数据 / 全局注入配置不一致并保留草稿', async () => {
+    const runMismatchCase = async (label: string, mutateBase: (base: any) => void, expectedToken: string) => {
+      resetHarness();
+      h.state.chat = buildLegacySingletonLogChat(false);
+      const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+        updateRuntimeState: false,
+        backgroundFixation: 'skip',
+      });
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+
+      const staleBase = JSON.parse(JSON.stringify(displayed!.data));
+      mutateBase(staleBase);
+
+      const store = useVisualizerStore();
+      store.loadSnapshot(staleBase, Object.keys(staleBase).filter(k => k.startsWith('sheet_')));
+      store.tempData!.sheet_draft = makeSheet(`草稿_${label}`, [], { uid: `draft_${label}`, orderNo: 9 });
+      store.sheetOrder.push('sheet_draft');
+      store.setDirty(true);
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+      expect(saved, label).toBe(false);
+      // 草稿必须完整保留
+      expect(store.tempData?.sheet_draft?.name, label).toBe(`草稿_${label}`);
+      expect(store.dirty, label).toBe(true);
+      expect(store.lastSavedTarget, label).toBeNull();
+      // 新表绝不能写入聊天
+      const afterReplay = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(afterReplay?.data.sheet_draft, label).toBeUndefined();
+      const errToast = useToastStore().items.find(item => item.kind === 'error' && item.text.includes('基线不一致'));
+      expect(errToast?.text || '', label).toContain(expectedToken);
+    };
+
+    // 1) ddl 不一致
+    await runMismatchCase('ddl', (base) => {
+      base.sheet_0.sourceData.ddl = 'CREATE TABLE inv (\n  row_id INTEGER PRIMARY KEY,\n  alt_name TEXT -- 名称\n);';
+    }, '背包');
+
+    // 2) sourceData.note 不一致
+    await runMismatchCase('sourceData.note', (base) => {
+      base.sheet_0.sourceData.note = '编辑器打开时的旧说明';
+    }, '背包');
+
+    // 3) updateConfig 不一致
+    await runMismatchCase('updateConfig', (base) => {
+      base.sheet_0.updateConfig.updateFrequency = 9;
+    }, '背包');
+
+    // 4) exportConfig 不一致
+    await runMismatchCase('exportConfig', (base) => {
+      base.sheet_0.exportConfig = { enabled: true, entryName: '自定义背包条目' };
+    }, '背包');
+
+    // 5) mate.globalInjectionConfig 不一致
+    await runMismatchCase('globalInjectionConfig', (base) => {
+      base.mate.globalInjectionConfig = {
+        readableEntryPlacement: { position: 'before_character_definition', depth: 8, order: 99981 },
+        wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+      };
+    }, '全局注入配置');
+  });
+
+  it('第 2 项：正常保存不误拦（稀疏 orderNo、uid 差异、默认 exportConfig/globalInjectionConfig、uiSentinel、CRLF ddl 等规范化差异）', async () => {
+    // 构造含稀疏 orderNo（0 和 5）、旧 uid、省略 exportConfig / globalInjectionConfig 的两张表
+    const sheetA = makeSheet('背包', [['1', '铁剑']], { uid: 'inv_raw', orderNo: 0 });
+    const sheetB = makeSheet('装备', [['1', '皮甲']], { uid: 'equip_raw', orderNo: 5 });
+    sheetA.exportConfig = {};
+    sheetB.exportConfig = {};
+    h.state.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: sheetA, sheet_2: sheetB },
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'legacy-singleton-norm',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '钢盾'] }],
+        },
+      }),
+    ];
+    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      backgroundFixation: 'skip',
+    });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+
+    // 模拟真实加载链的规范化差异：
+    // - mergeSheetGuideStructureIntoData 覆盖 uid 为 sheetKey
+    // - loadSnapshot 稠密重编 orderNo 为 0, 1
+    // - ensureExportConfigDefaults / ensureGlobalInjectionConfigDefaults 填默认字段
+    // - updateConfig 带 uiSentinel: -1、sourceData 带空字符串提示词、ddl 用 CRLF
+    const loadedForVisualizer = JSON.parse(JSON.stringify(displayed!.data));
+    loadedForVisualizer.sheet_0.uid = 'sheet_0';
+    loadedForVisualizer.sheet_2.uid = 'sheet_2';
+    loadedForVisualizer.sheet_0.sourceData.ddl = loadedForVisualizer.sheet_0.sourceData.ddl.replace(/\n/g, '\r\n');
+    loadedForVisualizer.sheet_0.sourceData.initNode = '';
+    loadedForVisualizer.sheet_0.updateConfig.uiSentinel = -1;
+    loadedForVisualizer.sheet_0.exportConfig = {
+      enabled: false,
+      injectIntoWorldbook: true,
+      splitByRow: false,
+      entryName: '背包',
+      entryType: 'constant',
+      keywords: '',
+      preventRecursion: true,
+      injectionTemplate: '',
+      extraIndexEnabled: false,
+      extraIndexEntryName: '背包-索引',
+      extraIndexColumns: [],
+      extraIndexColumnModes: {},
+      extraIndexInjectionTemplate: '',
+      sqlInjectionTemplate: '',
+      entryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+      extraIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 10010 },
+      fixedEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 99990 },
+      fixedIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 99991 },
+    };
+    loadedForVisualizer.mate.globalInjectionConfig = {
+      readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+      wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+    };
+
+    const store = useVisualizerStore();
+    store.loadSnapshot(loadedForVisualizer, ['sheet_0', 'sheet_2']);
+    store.tempData!.sheet_quest = makeSheet('任务', [], { uid: 'quest', orderNo: 2 });
+    store.sheetOrder.push('sheet_quest');
+    store.setDirty(true);
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(true);
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data.sheet_quest?.name).toBe('任务');
+  });
+
+  it('第 2 项：草稿基线顺序与回放顺序发生反转时拦截并保留草稿', async () => {
+    const sheetA = makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 });
+    const sheetB = makeSheet('装备', [['1', '皮甲']], { uid: 'equip', orderNo: 1 });
+    h.state.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: sheetA, sheet_1: sheetB },
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'legacy-singleton-order',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '钢盾'] }],
+        },
+      }),
+    ];
+    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      backgroundFixation: 'skip',
+    });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+
+    const store = useVisualizerStore();
+    // 编辑器基线按反序 ['sheet_1', 'sheet_0'] 载入（sheet_1.orderNo=0, sheet_0.orderNo=1）
+    store.loadSnapshot(JSON.parse(JSON.stringify(displayed!.data)), ['sheet_1', 'sheet_0']);
+    store.tempData!.sheet_draft = makeSheet('顺序冲突草稿', [], { uid: 'draft_ord', orderNo: 2 });
+    store.sheetOrder.push('sheet_draft');
+    store.setDirty(true);
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(false);
+    expect(store.tempData?.sheet_draft?.name).toBe('顺序冲突草稿');
+    expect(useToastStore().items.some(item => item.kind === 'error' && item.text.includes('基线不一致'))).toBe(true);
+  });
 });
