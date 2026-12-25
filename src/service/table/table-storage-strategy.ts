@@ -15,7 +15,13 @@ import {
 } from './sql-table-service';
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { loadOrCreateJsonTableFromChatHistory_ACU } from './table-service';
+import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import {
+  captureChatOperationScope_ACU,
+  chatOperationScopeMatches_ACU,
+  type ChatOperationScopeSnapshot_ACU,
+} from '../runtime/chat-operation-scope';
 import { invalidateTableRuntimeRevision_ACU, runTableWriteTransaction_ACU } from './table-write-transaction';
 import { type CanonicalSnapshotEnvelope_ACU, isCanonicalSnapshotEnvelope_ACU } from './canonical-snapshot-envelope';
 import { hasRuntimeOnlyPendingSheets_ACU } from './runtime-only-pending-state';
@@ -63,7 +69,7 @@ let runtimeHealth: StorageRuntimeHealth_ACU = {
 };
 let activeInitialization: { mode: StorageMode; promise: Promise<StorageRuntimeLoadResult_ACU> } | null = null;
 let initializationEpoch_ACU = 0;
-let activeReload_ACU: Promise<StorageRuntimeLoadResult_ACU> | null = null;
+let activeReload_ACU: { scope: ChatOperationScopeSnapshot_ACU; promise: Promise<StorageRuntimeLoadResult_ACU> } | null = null;
 let runtimeLifecycleEpoch_ACU = 0;
 
 /**
@@ -205,8 +211,11 @@ export async function ensureStorageProviderReady_ACU(
   // materially different from polling or starting a competing initialization:
   // only the reload may publish the post-transition runtime.
   let loadResult: StorageRuntimeLoadResult_ACU;
-  if (activeReload_ACU) {
-    loadResult = await awaitStorageFlight_ACU(activeReload_ACU, options);
+  if (
+    activeReload_ACU
+    && chatOperationScopeMatches_ACU(activeReload_ACU.scope, getChatArray_ACU(), getCurrentIsolationKey_ACU())
+  ) {
+    loadResult = await awaitStorageFlight_ACU(activeReload_ACU.promise, options);
     activeProvider = getActiveStorageProvider();
     if (activeProvider?.mode === expectedMode && activeProvider.isReady() && runtimeHealth.status === 'ready') return activeProvider;
   } else {
@@ -553,8 +562,16 @@ export async function reloadStorageProvider(options: {
   /** 调用方已在同一变更链路通过事务按精确 writeSet 推进过 runtime revision，重载仅做视图同步时跳过全表 allRevision 失效。 */
   skipRuntimeRevisionInvalidation?: boolean;
 } = {}): Promise<StorageRuntimeLoadResult_ACU> {
-  // 多个重载请求描述同一个当前 chat/isolation 的目标状态；合并它们，不能让后到请求废弃已持锁航班。
-  if (activeReload_ACU) return activeReload_ACU;
+  const liveChat = getChatArray_ACU();
+  const currentIsolationKey = getCurrentIsolationKey_ACU();
+  // 仅当在途重载对应同一个当前 chat/isolation 时合并航班；切换标识或聊天后必须为新作用域发起重载。
+  if (
+    activeReload_ACU
+    && chatOperationScopeMatches_ACU(activeReload_ACU.scope, liveChat, currentIsolationKey)
+  ) {
+    return activeReload_ACU.promise;
+  }
+  const reloadScope = captureChatOperationScope_ACU(liveChat, currentIsolationKey);
   const lifecycleEpoch = runtimeLifecycleEpoch_ACU;
 
   // 排他锁可能需要等待已有写事务。先废弃锁外航班，禁止它在等待窗口发布并置换活跃 provider。
@@ -562,11 +579,15 @@ export async function reloadStorageProvider(options: {
   const promise = runTableWriteTransaction_ACU({
     source: 'system_reload',
     reason: 'reloadStorageProvider',
+    isolationKey: reloadScope.isolationKey,
     writeSet: [{ kind: 'all' }],
     maintenanceMode: 'exclusive',
   }, async () => {
     if (lifecycleEpoch !== runtimeLifecycleEpoch_ACU) {
       return { ok: false, degraded: false, failureCode: 'stale_load_discarded' as const };
+    }
+    if (!chatOperationScopeMatches_ACU(reloadScope, getChatArray_ACU(), getCurrentIsolationKey_ACU())) {
+      return { ok: false, degraded: false, scopeChanged: true, failureCode: 'stale_load_discarded' as const };
     }
     const beforeIdentity = captureRuntimeIdentity_ACU(currentProvider);
     const mode = getCurrentStorageMode();
@@ -584,11 +605,11 @@ export async function reloadStorageProvider(options: {
     }
     return result;
   });
-  activeReload_ACU = promise;
+  activeReload_ACU = { scope: reloadScope, promise };
   try {
     return await promise;
   } finally {
-    if (activeReload_ACU === promise) activeReload_ACU = null;
+    if (activeReload_ACU?.promise === promise) activeReload_ACU = null;
   }
 }
 

@@ -114,7 +114,7 @@ import {
   hydrateStorageProviderFromSnapshot_ACU,
 } from '../../../src/service/table/table-storage-strategy';
 import { createCanonicalSnapshotEnvelope_ACU } from '../../../src/service/table/canonical-snapshot-envelope';
-import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../../../src/service/runtime/state-manager';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../../../src/service/runtime/state-manager';
 
 function deferred_ACU<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -1234,6 +1234,54 @@ describe('table-storage-strategy', () => {
       });
       expect(getCurrentProviderMode()).toBe('native');
       expect(getStorageRuntimeHealth_ACU().status).not.toBe('loading');
+    });
+
+    it('R2B 低频项3：旧隔离标识重载在途时切换标识并调用 reloadStorageProvider，不得搭上旧航班而漏载新标识', async () => {
+      mockStorageMode = 'sqlite';
+      const prevEnabled = settings_ACU.dataIsolationEnabled;
+      const prevCode = settings_ACU.dataIsolationCode;
+      try {
+        settings_ACU.dataIsolationEnabled = true;
+        settings_ACU.dataIsolationCode = 'iso-alpha';
+        await initStorageProvider({ forceNewFlight: true });
+        mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+        const alphaGate = deferred_ACU<any>();
+        const alphaEntered = deferred_ACU<void>();
+        const betaData = { mate: {}, sheet_beta: { name: '新标识表', content: [['row_id', '值'], ['1', 'beta']] } };
+        mockLoadOrCreateJsonTableFromChatHistory
+          .mockImplementationOnce(async () => {
+            alphaEntered.resolve();
+            return alphaGate.promise;
+          })
+          .mockResolvedValueOnce({ loaded: true, source: 'merged', data: betaData });
+
+        // 1. 旧标识 iso-alpha 开始重载并在回放中挂起
+        const alphaReloadPromise = reloadStorageProvider();
+        await alphaEntered.promise;
+
+        // 2. 同聊天切换隔离标识到 iso-beta 并发起新重载
+        settings_ACU.dataIsolationCode = 'iso-beta';
+        const betaReloadPromise = reloadStorageProvider();
+
+        // 3. 放行旧航班（旧航班因隔离标识变化返回 scopeChanged: true）
+        alphaGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+
+        const [alphaResult, betaResult] = await Promise.all([alphaReloadPromise, betaReloadPromise]);
+
+        expect(alphaResult.ok).toBe(false);
+        expect(betaResult).toMatchObject({ ok: true, degraded: false, source: 'merged' });
+        expect(mockLoadOrCreateJsonTableFromChatHistory).toHaveBeenCalledTimes(2);
+        expect(getActiveStorageProvider()?.getCurrentData()).toEqual(betaData);
+        expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+          status: 'ready',
+          expectedMode: 'sqlite',
+          activeMode: 'sqlite',
+        });
+      } finally {
+        settings_ACU.dataIsolationEnabled = prevEnabled;
+        settings_ACU.dataIsolationCode = prevCode;
+      }
     });
   });
 
