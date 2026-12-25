@@ -7,16 +7,16 @@ import {
   chatOperationScopeMatches_ACU,
   type ChatOperationScopeSnapshot_ACU,
 } from '../runtime/chat-operation-scope';
-import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { buildCanonicalFullCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { auditTableDataForUpgrade_ACU, getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { repairTableDataFromAudit_ACU, type UpgradeIdRemap_ACU } from './table-data-repair';
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
 import { detectPhysicalTableNameCollisions_ACU, type PhysicalTableNameCollision_ACU } from '../../shared/sheet-identity';
 import { getCurrentStorageMode } from './storage-mode';
-import { hasV2TableHistoryEvidence_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
+import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
 import { inspectIsolatedDataContainer_ACU, resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
-import { isFrameArtifactAfterSpv79TransitionCutoff_ACU } from './compat-transition-checkpoint';
+import { findLatestTransitionCheckpoint_ACU, isFrameArtifactAfterSpv79TransitionCutoff_ACU } from './compat-transition-checkpoint';
 import { didSqliteFallbackAfterReload_ACU, reloadStorageProvider } from './table-storage-strategy';
 import {
   applyCompatTransitionPlacementsToChat_ACU,
@@ -476,20 +476,61 @@ function inspectRecoveryBackupEntry_ACU(backup: TableV2RecoveryBackup_ACU): Reco
 
 function findBlockingBackupRestoreArtifacts_ACU(
   chat: any[],
-  frames: Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }>,
+  isolationKey: string,
 ): Array<{ messageIndex: number; aiFloor: number; reasons: string[] }> {
-  const blocking: Array<{ messageIndex: number; aiFloor: number; reasons: string[] }> = [];
-  for (const { messageIndex, frame } of frames) {
-    const reasons = getFrameSubstantiveContentReasons_ACU(frame as unknown as Record<string, unknown>);
-    if (reasons.length > 0) {
-      blocking.push({
-        messageIndex,
-        aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
-        reasons,
-      });
+  const byMessageIndex = new Map<number, Set<string>>();
+  const record = (messageIndex: number, reason: string) => {
+    let set = byMessageIndex.get(messageIndex);
+    if (!set) {
+      set = new Set<string>();
+      byMessageIndex.set(messageIndex, set);
+    }
+    set.add(reason);
+  };
+
+  const transition = findLatestTransitionCheckpoint_ACU(chat, isolationKey);
+  if (transition) {
+    record(transition.messageIndex, `存在过渡根（${transition.source}_transition_checkpoint）`);
+  }
+
+  const malformed = findMalformedV2FrameAtOrAfterRoot_ACU(chat, isolationKey);
+  if (malformed) {
+    record(malformed.messageIndex, malformed.reason);
+  }
+
+  const isolationConfig = {
+    enabled: Boolean(settings_ACU?.dataIsolationEnabled),
+    code: String(settings_ACU?.dataIsolationCode || ''),
+  };
+
+  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const containerInspection = inspectIsolatedDataContainer_ACU(message);
+    if (containerInspection.status === 'corrupt') {
+      record(messageIndex, containerInspection.reason);
+    }
+    if (hasLegacyTopLevelTableData_ACU(message, isolationConfig)) {
+      record(messageIndex, '存在旧版 V1 顶层表格数据');
+    }
+    const tagData = readIsolatedTagData_ACU(message, isolationKey);
+    if (isLegacyV1TagData_ACU(tagData)) {
+      record(messageIndex, '存在旧版 V1 隔离域表格数据');
+    } else if (hasV2TableHistoryEvidence_ACU(tagData) && !isV2TagData_ACU(tagData)) {
+      record(messageIndex, '存在 V2 历史痕迹但不是合法 V2 帧');
+    } else if (isV2TagData_ACU(tagData)) {
+      const reasons = getFrameSubstantiveContentReasons_ACU(tagData.storageFrame as unknown as Record<string, unknown>);
+      for (const reason of reasons) record(messageIndex, reason);
     }
   }
-  return blocking;
+
+  return [...byMessageIndex.entries()]
+    .sort((left, right) => left[0] - right[0])
+    .map(([messageIndex, reasons]) => ({
+      messageIndex,
+      aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
+      reasons: [...reasons],
+    }));
 }
 
 function formatBackupTimestamp_ACU(createdAt: unknown): string {
@@ -1025,7 +1066,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     rawBackups.push({ messageIndex, backup });
   }
   if (rawBackups.length > 0) {
-    const blockingArtifacts = findBlockingBackupRestoreArtifacts_ACU(chat, frames);
+    const blockingArtifacts = findBlockingBackupRestoreArtifacts_ACU(chat, isolationKey);
     if (blockingArtifacts.length > 0) {
       const detail = blockingArtifacts
         .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}）：${item.reasons.join('、')}`)
@@ -1036,7 +1077,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
           isolationKey,
           sourceMessageIndex: blockingArtifacts[0].messageIndex,
           requiresConfirmation: false,
-          message: `当前隔离域存在未锚定的历史增量记录（${detail}），不能直接从旧恢复备份覆盖还原；请先到「数据管理」页导出原始数据帧备份后再排查。`,
+          message: `当前隔离域存在未合并/异常的现存历史数据（${detail}），不能直接从旧恢复备份覆盖还原；请先到「数据管理」页导出原始数据帧备份后再排查。`,
         },
       };
     }

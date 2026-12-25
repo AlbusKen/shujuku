@@ -1531,6 +1531,7 @@ export function isDemotedTemplateOnlyEmptyShellChatV2_ACU(
   for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
     const message = chat[messageIndex];
     if (!message || message.is_user) continue;
+    if (inspectIsolatedDataContainer_ACU(message).status === 'corrupt') return false;
     if (hasLegacyTopLevelTableData_ACU(message, isolationConfig)) return false;
     const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
     if (!tagData || typeof tagData !== 'object') continue;
