@@ -682,11 +682,12 @@ async function settleStagedBoundaryAndPublish_ACU(
     });
     await session?.discard();
     if (!published.ok) {
+        const publishErr = published as { ok: false; error: string; diagnosticCode: 'runtime_publish_failed' };
         return {
             ok: false,
             persistedToChat: true,
-            error: published.error,
-            diagnosticCode: published.diagnosticCode,
+            error: publishErr.error,
+            diagnosticCode: publishErr.diagnosticCode,
         };
     }
     notifyTableDataUpdated_ACU({ reason: 'boundary_staging_published', persisted: true });
@@ -3811,7 +3812,7 @@ export async function executeAutoFillStagingGroups_ACU(
     });
     stagingSession = createTableFillStagingSession_ACU(stagingRun, chatView?.assertCurrent);
 
-    const settleStagingBoundary = async (): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: string }> => {
+    const settleStagingBoundary = async (): Promise<SettleStagedBoundaryResult_ACU> => {
         if (!boundaryPlan || boundaryCommitted) return { ok: true };
         if (!stagingRun || stagingRun.overlay.stagedBucketCount === 0) {
             boundaryCommitted = true;
@@ -3826,7 +3827,7 @@ export async function executeAutoFillStagingGroups_ACU(
         }
         const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession, options.abortController?.signal, chatView);
         if (!settleResult.ok) {
-            if (settleResult.persistedToChat) {
+            if ('persistedToChat' in settleResult && settleResult.persistedToChat) {
                 boundaryCommitted = true;
                 stagingSession = null;
             }
@@ -3890,7 +3891,7 @@ export async function executeAutoFillStagingGroups_ACU(
     }
     const settleResult = await settleStagingBoundary();
     if (settleResult.ok === false) {
-        if (settleResult.persistedToChat) {
+        if ('persistedToChat' in settleResult && settleResult.persistedToChat) {
             committedBucketCount += stagedBucketCount;
         }
         return {
@@ -5432,7 +5433,7 @@ export async function orchestrateManualCatchUp_ACU(
         }
         const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, originalFullIndex, stagingSession);
         if (!settleResult.ok) {
-            if (settleResult.persistedToChat) {
+            if ('persistedToChat' in settleResult && settleResult.persistedToChat) {
                 boundaryCommitted = true;
                 stagingSession = null;
             }
@@ -6342,7 +6343,7 @@ export async function orchestrateManualUpdate_ACU(
         const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession);
         if (!settleResult.ok) {
             stagingSession = null;
-            if (settleResult.persistedToChat) {
+            if ('persistedToChat' in settleResult && settleResult.persistedToChat) {
                 // 汇合已严格写入聊天，仅运行时发布失败：暂存批次计入已提交并标记 boundaryCommitted，
                 // 严禁按零提交恢复覆盖已落盘的新数据。
                 boundaryCommitted = true;
