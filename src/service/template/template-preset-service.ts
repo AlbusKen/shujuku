@@ -608,7 +608,7 @@ export function doesGlobalTemplateSwitchAffectCurrentChat_ACU(
  */
 export function canWriteCurrentProfileTemplate_ACU(
     isolationKey: string = settings_ACU?.dataIsolationCode || '',
-): { writable: true } | { writable: false; error: string } {
+): { writable: true; error?: undefined } | { writable: false; error: string } {
     try {
         assertProfileTemplateWritable_ACU(isolationKey);
         return { writable: true };
