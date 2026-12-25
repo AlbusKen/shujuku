@@ -53,6 +53,7 @@ import {
   resolveHeaderOnlyTemplateSnapshot_ACU,
   shouldSkipDormantSqlSheetBatchForReplay_ACU,
   supersedeSameNameSheetForReplay_ACU,
+  V2ReplayOperationError_ACU,
   type ReplayIdentityMergeContext_ACU,
   type ReplacementAnchor_ACU,
   type SqlReplayRuntime_ACU,
@@ -726,7 +727,7 @@ function parseFrameSheetCheckpointsPerRecord_ACU(
       }
     }
 
-    const sheetValidation = validateSingleSheet_ACU(candidateKey, cpObj.data, `sheet checkpoint ${candidateKey}`, 'checkpoint');
+    const sheetValidation = validateSingleSheet_ACU(candidateKey, cpObj.data, `sheet checkpoint ${candidateKey}`, 'historical');
     if (sheetValidation.ok === false) {
       pushBad(sheetValidation.reason);
       return null;
@@ -1426,8 +1427,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             tracker.logicalSheet = deepClone_ACU(snapshot);
           }
           tracker.broken = true;
-          tracker.missingFromMessageIndex = entry.messageIndex;
-          tracker.missingFromAiFloor = entry.aiFloor;
+          if (entry.messageIndex >= 0) {
+            tracker.missingFromMessageIndex = entry.messageIndex;
+            tracker.missingFromAiFloor = entry.aiFloor;
+          }
         }
         tracker.unreadableRecords.push(entry);
       }
@@ -1626,6 +1629,19 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     // ── Phase 1.5：起点及之后的结构预检 + 严格回放优先快路径 ──
     // 先检查起点及之后的容器、数据槽、存储帧、完整存档、单表快照与日志容器结构；
     // 严格回放收集帧时会跳过损坏帧，因此必须在结构预检通过后才能采用严格回放结果。
+    interface StrictReplayFailureInfo_ACU {
+      reason: string;
+      /** 仅在可确证失败楼层时 >= 0；拿不到准确楼层时为 -1，绝不编造成别的楼层。 */
+      messageIndex: number;
+      aiFloor: number;
+      isOperationError: boolean;
+      seq?: number;
+      operationIndex?: number;
+      operationKind?: string;
+      lastAppliedSeqInFrame?: number;
+      expectedEntrySeqInFrame?: number;
+    }
+    let strictReplayFailure: StrictReplayFailureInfo_ACU | null = null;
     let usedStrictReplayFastPath = false;
     if (baseKind !== 'none') {
       let hasAtOrAfterRootStructuralIssue = false;
@@ -1810,6 +1826,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
           .filter(ref => ref.messageIndex >= strictStartMessageIndex && ref.messageIndex <= maxMessageIndex)
           .map(ref => ref.messageIndex);
         const captureSink = new Map<number, TableReplayResultV2_ACU>();
+        let lastStrictAppliedPoint: { messageIndex: number; seq: number } | null = null;
         let strictResult: TableReplayResultV2_ACU | null = null;
         try {
           strictResult = await loadTableStateFromFramesV2Detailed_ACU(strictChatClone, isolationKey, {
@@ -1820,10 +1837,66 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             maxMessageIndex,
             captureBoundaries: replayFrameIndices,
             captureSink,
-            onEntryApplied: () => undefined,
+            onEntryApplied: ({ messageIndex: appliedMsgIdx, entry: appliedEntry }) => {
+              lastStrictAppliedPoint = { messageIndex: appliedMsgIdx, seq: appliedEntry.seq };
+            },
           });
-        } catch {
+        } catch (strictError) {
           strictResult = null;
+          const sanitizedReason = getErrorReason_ACU(strictError);
+          if (strictError instanceof V2ReplayOperationError_ACU) {
+            strictReplayFailure = {
+              reason: sanitizedReason,
+              messageIndex: strictError.messageIndex,
+              aiFloor: aiFloorByMessageIndex.get(strictError.messageIndex) ?? 0,
+              isOperationError: true,
+              seq: strictError.seq,
+              operationIndex: strictError.operationIndex,
+              operationKind: strictError.kind,
+            };
+          } else {
+            const firstUncapturedIdx = replayFrameIndices.findIndex(m => !captureSink.has(m));
+            let failingMessageIndex = -1;
+            if (firstUncapturedIdx > 0) {
+              // 前一帧边界已在 captureSink 中捕获，故异常必定发生于该帧处理阶段。
+              failingMessageIndex = replayFrameIndices[firstUncapturedIdx];
+            } else if (firstUncapturedIdx === 0) {
+              const firstFrameMsgIdx = replayFrameIndices[0];
+              if (firstFrameMsgIdx === strictStartMessageIndex
+                || lastStrictAppliedPoint?.messageIndex === firstFrameMsgIdx) {
+                failingMessageIndex = firstFrameMsgIdx;
+              }
+            }
+            let lastAppliedSeqInFrame: number | undefined;
+            let expectedEntrySeqInFrame: number | undefined;
+            if (failingMessageIndex >= 0) {
+              if (lastStrictAppliedPoint?.messageIndex === failingMessageIndex) {
+                lastAppliedSeqInFrame = lastStrictAppliedPoint.seq;
+              }
+              const failingRef = frameRefs.find(ref => ref.messageIndex === failingMessageIndex);
+              if (failingRef) {
+                try {
+                  const orderedEntries = getReplayOrderedFrameLogEntries_ACU(failingRef.frame, { warnOnRepair: false });
+                  const isAnchor = replacementAnchorCursor?.messageIndex === failingMessageIndex;
+                  const nextEntry = orderedEntries.find(e => (
+                    (!isAnchor || e.seq >= replacementAnchorCursor!.seq)
+                    && (lastAppliedSeqInFrame === undefined || e.seq > lastAppliedSeqInFrame)
+                  ));
+                  if (nextEntry) expectedEntrySeqInFrame = nextEntry.seq;
+                } catch {
+                  // 忽略，保留 expectedEntrySeqInFrame 为 undefined
+                }
+              }
+            }
+            strictReplayFailure = {
+              reason: sanitizedReason,
+              messageIndex: failingMessageIndex,
+              aiFloor: failingMessageIndex >= 0 ? (aiFloorByMessageIndex.get(failingMessageIndex) ?? 0) : 0,
+              isOperationError: false,
+              ...(lastAppliedSeqInFrame !== undefined ? { lastAppliedSeqInFrame } : {}),
+              ...(expectedEntrySeqInFrame !== undefined ? { expectedEntrySeqInFrame } : {}),
+            };
+          }
         }
 
         if (strictResult
@@ -2923,6 +2996,63 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
     mergeLogicalSameNameIdentities('k3a-final');
     syncTrackersFromState(activeHealthyState);
+
+    // 严格回放兜底：若严格回放曾报错，核对按单表推进是否已精确捕获同一失败点；
+    // 若未捕获（包括 0 条根后坏记录，或已捕获的坏记录明显不是严格回放失败的那一条），
+    // 补记一条无法归属坏记录，将所有活跃表标为不完好，禁止返回 all_complete。
+    if (strictReplayFailure) {
+      const atOrAfterRootRecords = records.filter(item => item.scope === 'at_or_after_root');
+      const matchedByPerSheetScan = (() => {
+        if (atOrAfterRootRecords.length === 0) return false;
+        if (strictReplayFailure!.isOperationError) {
+          return atOrAfterRootRecords.some(rec => (
+            rec.messageIndex === strictReplayFailure!.messageIndex
+            && rec.seq === strictReplayFailure!.seq
+            && rec.operationIndex === strictReplayFailure!.operationIndex
+            && (!rec.operationKind || rec.operationKind === strictReplayFailure!.operationKind)
+          ));
+        }
+        if (strictReplayFailure!.messageIndex < 0) return false;
+        return atOrAfterRootRecords.some(rec => {
+          if (rec.messageIndex !== strictReplayFailure!.messageIndex) return false;
+          // 严格回放在帧末 materialize/captureBoundaries 时才导出 SQLite，而按单表推进在每条 SQL 操作后即时导出；
+          // 若同帧内已执行的 SQL 操作在单表回放中抛出了完全相同的导出错误，视为已精确捕获该失败点。
+          if (rec.artifactKind === 'operation') {
+            return (rec.operationKind === 'sql_sheet_batch' || rec.operationKind === 'sql_batch')
+              && strictReplayFailure!.lastAppliedSeqInFrame !== undefined
+              && rec.seq !== undefined
+              && rec.seq <= strictReplayFailure!.lastAppliedSeqInFrame
+              && rec.reason === strictReplayFailure!.reason;
+          }
+          if (strictReplayFailure!.lastAppliedSeqInFrame !== undefined
+            && rec.seq !== undefined
+            && rec.seq <= strictReplayFailure!.lastAppliedSeqInFrame) {
+            return false;
+          }
+          if (strictReplayFailure!.expectedEntrySeqInFrame !== undefined) {
+            return rec.seq === undefined || rec.seq === strictReplayFailure!.expectedEntrySeqInFrame;
+          }
+          return rec.seq === undefined;
+        });
+      })();
+
+      if (!matchedByPerSheetScan) {
+        recordBadEntry({
+          messageIndex: strictReplayFailure.messageIndex,
+          aiFloor: strictReplayFailure.aiFloor,
+          scope: 'at_or_after_root',
+          artifactKind: strictReplayFailure.isOperationError ? 'operation' : 'storage_frame',
+          attribution: 'unattributable',
+          sheetKeys: [],
+          ...(strictReplayFailure.seq !== undefined ? { seq: strictReplayFailure.seq } : {}),
+          ...(strictReplayFailure.operationIndex !== undefined ? { operationIndex: strictReplayFailure.operationIndex } : {}),
+          ...(strictReplayFailure.operationKind ? { operationKind: strictReplayFailure.operationKind } : {}),
+          reason: strictReplayFailure.messageIndex >= 0
+            ? `严格回放失败，单表回放未能隔离该故障：${strictReplayFailure.reason}`
+            : `严格回放失败（未能定位准确楼层），单表回放未能隔离该故障：${strictReplayFailure.reason}`,
+        });
+      }
+    }
     }
   } finally {
     disposeSqlReplayRuntime_ACU(runtime);

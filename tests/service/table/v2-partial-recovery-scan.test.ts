@@ -5179,3 +5179,226 @@ describe('K3A 总体对照用例：三段混合历史全字段对照、单表插
     });
   });
 });
+
+describe('K3A 收口阻断 1：严格回放失败兜底与单表快照重复 row_id 校验', () => {
+  beforeEach(resetHarness);
+
+  it('复现 1A：perSheetCheckpoints 含重复 row_id 时，严格回放报错且扫描不得静默改写行号后标 all_complete', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_1: makeSheet('背包', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        perSheetCheckpoints: {
+          sheet_0: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'manual',
+            sheetKey: 'sheet_0',
+            data: makeSheet('角色表', [['1', '主角A'], ['1', '主角B']], { uid: 'role_0', orderNo: 0 }),
+          },
+        },
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1a-floor1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: ['2', '铁盾'] },
+          ],
+        }],
+      }),
+    ];
+
+    await expect(
+      loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      }),
+    ).rejects.toThrow(/duplicate_row_id|重复/);
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).toBe('partial_readable');
+    expect(diag.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(diag.scan.records[0]).toMatchObject({
+      messageIndex: 1,
+      aiFloor: 2,
+      artifactKind: 'per_sheet_checkpoint',
+      attribution: 'single_sheet',
+      sheetKeys: ['sheet_0'],
+    });
+    expect(diag.sheetsByKey.sheet_0.status).toBe('partial');
+    expect(diag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称'], ['1', '主角']]);
+    expect(diag.sheetsByKey.sheet_0.lastUsableMessageIndex).toBe(0);
+    expect(diag.sheetsByKey.sheet_0.missingFromMessageIndex).toBe(1);
+    expect(diag.sheetsByKey.sheet_1.status).toBe('complete');
+    expect(diag.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '木剑'], ['2', '铁盾']]);
+  });
+
+  it('复现 1B：严格回放失败而按单表推进未检出坏记录时，必须补记无法归属坏记录并令活跃表不标完好', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1b-floor1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [],
+          patches: [
+            {
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_new',
+              sheet: makeSheet('角色表', [['2', '同伴']], { uid: 'role_new', orderNo: 0 }),
+              reason: 'fallback',
+            },
+            {
+              kind: 'row_upsert',
+              sheetKey: 'sheet_0',
+              rowId: '2',
+              cells: ['', ''],
+            },
+          ],
+        }],
+      }),
+    ];
+
+    await expect(
+      loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      }),
+    ).rejects.toThrow(/不存在|row_id/);
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).not.toBe('all_complete');
+    expect(diag.scan.atOrAfterRootUnreadableCount).toBeGreaterThanOrEqual(1);
+    expect(diag.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+    expect(diag.scan.canGuaranteeOtherSheetsIntact).toBe(false);
+    expect(diag.scan.unattributableRecords[0]).toMatchObject({
+      messageIndex: 1,
+      aiFloor: 2,
+      scope: 'at_or_after_root',
+      attribution: 'unattributable',
+    });
+    expect(diag.completeSheetKeys).toEqual([]);
+    expect(diag.sheetsByKey.sheet_0.status).toBe('partial');
+    expect(diag.sheetsByKey.sheet_0.affectedByUnattributableRecord).toBe(true);
+  });
+
+  it('复现 1C：按单表推进抓到的坏记录明显不是严格回放失败的那一条时，仍补记无法归属坏记录且其他表不得标完好', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_1: makeSheet('背包', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }),
+            sheet_2: makeSheet('任务', [['1', '出发']], { uid: 'quest_0', orderNo: 2 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      // 第 1 楼：严格回放会在此处 legacy patches 失败，按单表推进未检出该条
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1c-floor1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [],
+          patches: [
+            {
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_new',
+              sheet: makeSheet('角色表', [['2', '同伴']], { uid: 'role_new', orderNo: 0 }),
+              reason: 'fallback',
+            },
+            {
+              kind: 'row_upsert',
+              sheetKey: 'sheet_0',
+              rowId: '2',
+              cells: ['', ''],
+            },
+          ],
+        }],
+      }),
+      // 第 2 楼：对 sheet_1 有一条单表坏记录，对 sheet_2 有正常更新；严格回放从未执行到第 2 楼
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1c-floor2',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1', 'sheet_2'],
+          changedSheetKeys: ['sheet_1', 'sheet_2'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'BROKEN_CELLS' as any },
+            { kind: 'row_upsert', sheetKey: 'sheet_2', rowId: '2', cells: ['2', '抵达'] },
+          ],
+        }],
+      }),
+    ];
+
+    await expect(
+      loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      }),
+    ).rejects.toThrow();
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).not.toBe('all_complete');
+    expect(diag.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+    expect(diag.scan.canGuaranteeOtherSheetsIntact).toBe(false);
+    // 既保留第 2 楼单表坏记录，又补记第 1 楼严格回放失败的无法归属记录
+    expect(diag.scan.records.some(r => r.messageIndex === 1 && r.attribution === 'unattributable')).toBe(true);
+    expect(diag.scan.records.some(r => r.messageIndex === 2 && r.sheetKeys.includes('sheet_1'))).toBe(true);
+    // sheet_2 不得标 complete
+    expect(diag.completeSheetKeys).toEqual([]);
+    expect(diag.sheetsByKey.sheet_2.status).toBe('partial');
+    expect(diag.sheetsByKey.sheet_2.affectedByUnattributableRecord).toBe(true);
+  });
+});
