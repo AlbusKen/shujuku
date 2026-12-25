@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
   chat: [] as any[],
+  chatId: 'refill-invalid-chat',
   table: null as any,
   isolationKey: '',
   saveStrict: vi.fn(),
@@ -13,7 +14,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({
-  currentChatFileIdentifier_ACU: 'refill-invalid-chat',
+  get currentChatFileIdentifier_ACU() { return h.chatId; },
   getCurrentIsolationKey_ACU: () => h.isolationKey,
   get currentJsonTableData_ACU() { return { sheet_summary: h.table }; },
 }));
@@ -160,6 +161,7 @@ function makeValidMirrorChat() {
 describe('手动重填降级整表重建时的旧向量索引失效', () => {
   beforeEach(() => {
     _resetTableWriteTransactionLocksForTest_ACU();
+    h.chatId = 'refill-invalid-chat';
     h.isolationKey = '';
     h.chat.length = 0;
     h.chat.push(...makeValidMirrorChat());
@@ -198,7 +200,7 @@ describe('手动重填降级整表重建时的旧向量索引失效', () => {
       sourceTableKey: 'sheet_summary',
       excludeAllCurrentRows: true,
     });
-    expect(snapshot).toEqual({ kind: 'invalidate', sourceTableKey: 'sheet_summary' });
+    expect(snapshot).toMatchObject({ kind: 'invalidate', sourceTableKey: 'sheet_summary' });
 
     const published = await publishSummaryVectorMirrorRowRemovalSnapshot_ACU(snapshot);
     expect(published.success).toBe(true);
@@ -232,5 +234,56 @@ describe('手动重填降级整表重建时的旧向量索引失效', () => {
     expect(published.success).toBe(false);
     expect(h.chat[1].TavernDB_ACU_IsolatedData).toEqual(beforeFloor1);
     expect(h.chat[3].TavernDB_ACU_IsolatedData).toEqual(beforeFloor3);
+  });
+
+  it('审查5：invalidate 发布前已切换聊天时，不删改新聊天索引帧也不保存', async () => {
+    const snapshot = await snapshotSummaryVectorMirrorExcludingRows_ACU({
+      excludedRowIds: [],
+      sourceTableKey: 'sheet_summary',
+      excludeAllCurrentRows: true,
+    });
+    expect(snapshot).toMatchObject({ kind: 'invalidate', sourceTableKey: 'sheet_summary' });
+
+    // 切换到新聊天 B（同样带有自己的镜像帧）
+    const chatB = makeValidMirrorChat();
+    const chatBOriginal = JSON.parse(JSON.stringify(chatB));
+    h.chatId = 'other-chat-B';
+    h.chat.length = 0;
+    h.chat.push(...chatB);
+
+    const published = await publishSummaryVectorMirrorRowRemovalSnapshot_ACU(snapshot);
+
+    expect(published.success).toBe(false);
+    expect(published.reason).toBe('chat_switched');
+    expect(h.saveStrict).not.toHaveBeenCalled();
+    expect(h.chat).toEqual(chatBOriginal);
+  });
+
+  it('审查5：ready 发布在 manifest 异步上传期间切换聊天时，不向新聊天写入索引帧也不保存', async () => {
+    const snapshot = await snapshotSummaryVectorMirrorExcludingRows_ACU({
+      excludedRowIds: ['3'],
+      sourceTableKey: 'sheet_summary',
+    });
+    expect(snapshot).toMatchObject({ kind: 'ready', sourceTableKey: 'sheet_summary' });
+
+    const chatB = makeValidMirrorChat();
+    const chatBOriginal = JSON.parse(JSON.stringify(chatB));
+    h.persistManifest.mockImplementationOnce(async () => {
+      // 模拟 manifest 上传异步边界期间用户切换到聊天 B
+      h.chatId = 'other-chat-B';
+      h.chat.length = 0;
+      h.chat.push(...chatB);
+      return {
+        ref: { manifestHash: 'm-new', path: '/m-new.json', byteLength: 12 },
+        file: { path: '/m-new.json', byteSize: 12 },
+      };
+    });
+
+    const published = await publishSummaryVectorMirrorRowRemovalSnapshot_ACU(snapshot);
+
+    expect(published.success).toBe(false);
+    expect(published.reason).toBe('chat_switched');
+    expect(h.saveStrict).not.toHaveBeenCalled();
+    expect(h.chat).toEqual(chatBOriginal);
   });
 });
