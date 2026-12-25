@@ -7,6 +7,7 @@ import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-g
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { applyTemplateScopeForCurrentChat_ACU } from '../settings/settings-service';
 import {
   attachSeedRowsToCurrentDataFromGuide_ACU,
@@ -133,6 +134,12 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
   if (!Array.isArray(chat) || chat.length === 0) return { success: true, migrated: false };
 
   const isolationKey = getCurrentIsolationKey_ACU();
+  const initialScope = captureChatOperationScope_ACU(chat, isolationKey);
+  const isScopeCurrent = (): boolean => {
+    const liveChat = getChatArray_ACU();
+    return liveChat === chat
+      && chatOperationScopeMatches_ACU(initialScope, liveChat, getCurrentIsolationKey_ACU());
+  };
   const isolationConfig = {
     enabled: settings_ACU.dataIsolationEnabled,
     code: settings_ACU.dataIsolationCode,
@@ -147,6 +154,9 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
   logWarn_ACU(`[LegacyMigrationGate] ${reason}: detected legacy-v1 before write, migrating first. reason=${strategy.reason}${strategy.warning ? `; warning=${strategy.warning}` : ''}`);
   const mergedLegacyData = await mergeAllIndependentTablesLegacyV1_ACU();
   const sourceInventory = consumeLastMergeSourceInventory_ACU();
+  if (!isScopeCurrent()) {
+    return { success: false, error: '旧存储迁移准备期间当前聊天或隔离标识已切换，已取消迁移。' };
+  }
   if (!mergedLegacyData || !Object.keys(mergedLegacyData).some(k => k.startsWith('sheet_'))) {
     return { success: false, error: '旧存储迁移失败：无法从 legacy-v1 合并出有效表格数据。' };
   }
@@ -163,6 +173,9 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
   }
   if (!migrationResult.data) {
     return { success: false, error: '旧存储迁移到 V2 失败: 迁移成功结果缺少修复后的表格数据。' };
+  }
+  if (!isScopeCurrent()) {
+    return { success: false, error: '旧存储迁移期间当前聊天或隔离标识已切换，已跳过覆盖当前聊天运行时状态。' };
   }
 
   const postStrategy = resolveTableStorageStrategy_ACU(chat, isolationKey, isolationConfig);

@@ -1,7 +1,8 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import type { IsolationConfig_ACU } from '../../data/models/chat-message-data';
 import { cloneIsolatedData_ACU, isLegacyMatchForIsolation_ACU, readIsolatedTagData_ACU, readLegacyIndependentData_ACU, readLegacyStandardData_ACU, readLegacySummaryData_ACU, readModifiedKeys_ACU, readUpdateGroupKeys_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
-import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { validateMigrationProvenanceV1_ACU } from '../../shared/canonical-checkpoint-validator';
 import { resolveHistoricalSheetKeyMigrations_ACU } from '../../shared/sql-read-resolver';
@@ -510,26 +511,35 @@ function buildMigrationRevision_ACU(): string {
 
 interface LegacyMigrationScopeSnapshot_ACU {
   chat: any[];
-  chatKey: string;
-  activeIsolationKey: string;
+  scope: ChatOperationScopeSnapshot_ACU;
 }
 
 function captureLegacyMigrationScope_ACU(chat: any[]): LegacyMigrationScopeSnapshot_ACU {
   return {
     chat,
-    chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
-    activeIsolationKey: getCurrentIsolationKey_ACU(),
+    scope: captureChatOperationScope_ACU(chat),
   };
 }
 
+/**
+ * 仅核对当前活跃聊天是否仍是迁移开始时捕获的原聊天（忽略隔离标识变化）。
+ * 保存失败后仅在仍在原聊天时执行内存回滚，避免原地复用数组切聊天时污染新聊天。
+ */
+function isLegacyMigrationChatCurrent_ACU(snapshot: LegacyMigrationScopeSnapshot_ACU): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === snapshot.chat
+    && chatOperationScopeMatches_ACU(snapshot.scope, liveChat, snapshot.scope.isolationKey);
+}
+
 function getLegacyMigrationScopeChangeError_ACU(snapshot: LegacyMigrationScopeSnapshot_ACU): string | null {
-  if (getChatArray_ACU() !== snapshot.chat) {
+  const liveChat = getChatArray_ACU();
+  if (liveChat !== snapshot.chat) {
     return 'legacy migration aborted: active chat changed before commit';
   }
-  if (String(currentChatFileIdentifier_ACU || '').trim() !== snapshot.chatKey) {
+  if (!chatOperationScopeMatches_ACU(snapshot.scope, liveChat, snapshot.scope.isolationKey)) {
     return 'legacy migration aborted: active chat identifier changed before commit';
   }
-  if (getCurrentIsolationKey_ACU() !== snapshot.activeIsolationKey) {
+  if (getCurrentIsolationKey_ACU() !== snapshot.scope.isolationKey) {
     return 'legacy migration aborted: active isolation changed before commit';
   }
   return null;
@@ -687,8 +697,23 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
           try {
             await saveChatToHostStrict_ACU();
           } catch (error) {
-            chat.splice(0, chat.length, ...chatBeforeKeepV2);
-            return { migrated: false, mixedDecision, error: `mixed self-heal (keep_v2) save failed: ${error instanceof Error ? error.message : String(error)}` };
+            const errMsg = error instanceof Error ? error.message : String(error);
+            if (isLegacyMigrationChatCurrent_ACU(scopeSnapshot)) {
+              chat.splice(0, chat.length, ...chatBeforeKeepV2);
+              return { migrated: false, mixedDecision, error: `mixed self-heal (keep_v2) save failed: ${errMsg}` };
+            }
+            return {
+              migrated: false,
+              mixedDecision,
+              error: `mixed self-heal (keep_v2) save failed after chat switched (skipped rollback to protect current chat): ${errMsg}`,
+            };
+          }
+          if (getLegacyMigrationScopeChangeError_ACU(scopeSnapshot)) {
+            return {
+              migrated: false,
+              mixedDecision,
+              error: 'mixed self-heal (keep_v2) saved, but active chat or isolation changed after commit',
+            };
           }
           logWarn_ACU(
             `[V2 Migration] 混合存储（${mixedDecision.kind}）静默自愈：V2 anchor（#${anchorIndex}）`
@@ -853,10 +878,25 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
     // 迁移写入新的 full checkpoint 并清理 legacy 字段，落盘后回读目标楼确认。
     await saveChatToHostStrict_ACU({ verifyFields: [{ messageIndex: target.index, field: 'TavernDB_ACU_IsolatedData' }] });
   } catch (error) {
-    chat.splice(0, chat.length, ...originalChat);
-    return { migrated: false, error: `legacy migration save failed: ${error instanceof Error ? error.message : String(error)}` };
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (isLegacyMigrationChatCurrent_ACU(scopeSnapshot)) {
+      chat.splice(0, chat.length, ...originalChat);
+      return { migrated: false, error: `legacy migration save failed: ${errMsg}` };
+    }
+    return {
+      migrated: false,
+      error: `legacy migration save failed after chat switched (skipped rollback to protect current chat): ${errMsg}`,
+    };
   }
   logDebug_ACU(`[V2 Migration] legacy-v1 migrated to V2 checkpoint: messageIndex=${target.index}, skipUpdateFloors=${skipUpdateFloors}, isolationKey=[${options.isolationKey || '无标签'}], sheets=${sheetKeys.length}`);
+
+  if (getLegacyMigrationScopeChangeError_ACU(scopeSnapshot)) {
+    return {
+      migrated: false,
+      ...(mixedDecision ? { mixedDecision } : {}),
+      error: 'legacy migration saved, but active chat or isolation changed after commit',
+    };
+  }
 
   // T6 收口后置校验：重建/静默自愈路径成功且宿主已持久化后，验证新 checkpoint 可被正常
   // replay。失败时宿主已落盘、backup 已保留，不得谎称已回滚（committed-postcondition 语义）。

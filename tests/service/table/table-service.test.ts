@@ -3,6 +3,7 @@
  * 表格数据操作 service 层 单元测试
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 import { logWarn_ACU } from '../../../src/shared/utils';
 import { buildDefaultTableTemplateObject_ACU } from '../../../src/shared/table-defaults/index.js';
 
@@ -357,6 +358,42 @@ describe('ensureLegacyStorageMigratedBeforeWrite_ACU', () => {
     expect(result).toEqual({ success: false, error: '旧存储迁移到 V2 失败: 迁移成功结果缺少修复后的表格数据。' });
     expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
     expect(mockCurrentJsonTableDataRef.value).toBe(runtimeBefore);
+  });
+
+  it('步骤 4D：迁移成功后期间原地复用数组切换到新聊天（chatId 已变而 chatKey 未变），不得用原聊天数据覆盖新聊天运行时', async () => {
+    let hostChatId = 'chat-old';
+    _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+    try {
+      const legacyData = {
+        sheet_0: { name: '原聊天背包', content: [['row_id', '物品名'], ['1', '原聊天铁剑']] },
+      };
+      const repairedData = {
+        sheet_0: { name: '原聊天背包', content: [['row_id', '物品名'], ['1', '原聊天修复数据']] },
+      };
+      const newChatRuntimeData = {
+        sheet_0: { name: '新聊天背包', content: [['row_id', '物品名'], ['1', '新聊天圣剑']] },
+      };
+      const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '原聊天 AI 回复' }];
+      mockGetChatArray.mockReturnValue(sharedChat);
+      mockMergeAllIndependentTables.mockResolvedValue(legacyData);
+      mockResolveTableStorageStrategy.mockReturnValue({ mode: 'legacy-v1', reason: 'legacy-data' });
+      mockMigrateLegacyStorage.mockImplementationOnce(async () => {
+        hostChatId = 'chat-new';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', send_date: '2', mes: '新聊天首楼' });
+        mockCurrentJsonTableDataRef.value = newChatRuntimeData;
+        mockResolveTableStorageStrategy.mockReturnValue({ mode: 'v2' });
+        return { migrated: true, data: repairedData };
+      });
+
+      const result = await ensureLegacyStorageMigratedBeforeWrite_ACU('test');
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('切换');
+      expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
+      expect(mockCurrentJsonTableDataRef.value).toBe(newChatRuntimeData);
+    } finally {
+      _set_SillyTavern_API_ACU(undefined);
+    }
   });
 });
 
