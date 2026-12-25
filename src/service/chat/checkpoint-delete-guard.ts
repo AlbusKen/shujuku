@@ -325,6 +325,66 @@ function shouldGraftSheetCheckpoint_ACU(
 }
 
 /**
+ * 从将被 full checkpoint 吸收的更早楼层帧中，筛选仍有效、未被 fullToGraft.data 吸收、
+ * 且未被 lostRecords / untimedPerSheetToGraft 携带的 sheet_hide 事件（涵盖 perSheetCheckpoints
+ * 与 sheetTimelineEvents 两种存储形式），并把 timeline 归一到目标楼层 afterSeq=0 保持顺序合法。
+ */
+function collectPreservedHiddenSheetCheckpoints_ACU(
+    frame: TableStorageFrameV2_ACU,
+    targetIndex: number,
+    fullToGraft: TableCheckpointV2_ACU,
+    lostRecords: readonly { checkpoint?: TableSheetCheckpointV2_ACU }[],
+    untimedPerSheetToGraft: readonly [string, TableSheetCheckpointV2_ACU][],
+): TableSheetCheckpointV2_ACU[] {
+    let orderedRecords;
+    try {
+        orderedRecords = getOrderedFrameSheetCheckpointRecords_ACU(frame);
+    } catch {
+        return [];
+    }
+    if (orderedRecords.length === 0) return [];
+
+    const latestBySheetKey = new Map<string, TableSheetCheckpointV2_ACU>();
+    for (const record of orderedRecords) {
+        const checkpoint = record.checkpoint;
+        const sheetKey = checkpoint?.sheetKey || record.recordKey;
+        if (!sheetKey || typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) continue;
+        if (!checkpoint || typeof checkpoint !== 'object') continue;
+        latestBySheetKey.set(sheetKey, checkpoint);
+    }
+
+    const fullData = fullToGraft.data as Record<string, unknown> | undefined;
+    const carriedSheetKeys = new Set<string>();
+    for (const record of lostRecords) {
+        if (record.checkpoint?.sheetKey) carriedSheetKeys.add(record.checkpoint.sheetKey);
+    }
+    for (const [sheetKey] of untimedPerSheetToGraft) {
+        carriedSheetKeys.add(sheetKey);
+    }
+
+    const preserved: TableSheetCheckpointV2_ACU[] = [];
+    for (const [sheetKey, checkpoint] of latestBySheetKey) {
+        if (checkpoint.timeline?.kind !== 'sheet_hide') continue;
+        const absorbedByFull = Boolean(
+            fullData
+            && Object.prototype.hasOwnProperty.call(fullData, sheetKey)
+            && fullData[sheetKey] !== undefined
+            && fullData[sheetKey] !== null,
+        );
+        if (absorbedByFull) continue;
+        if (carriedSheetKeys.has(sheetKey)) continue;
+        const cloned = deepClone_ACU(checkpoint);
+        cloned.timeline = {
+            kind: 'sheet_hide',
+            activateAtMessageIndex: targetIndex,
+            afterSeq: 0,
+        };
+        preserved.push(cloned);
+    }
+    return preserved;
+}
+
+/**
  * MESSAGE_DELETED 后的前移恢复：把被删楼层携带的不可替代产物嫁接到最近的幸存楼层。
  * 在冷回放之前调用；无丢失时零写入零保存。
  */
@@ -581,10 +641,22 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                     const hadPerSheet = hasEntries_ACU(frame.perSheetCheckpoints);
                     const hadTimeline = Array.isArray(frame.sheetTimelineEvents) && frame.sheetTimelineEvents.length > 0;
                     if (hadLogs || hadPerSheet || hadTimeline) {
-                        logWarn_ACU(`[删楼守卫] 嫁接楼层 #${targetIndex} 携带更早的增量帧；其 logs/perSheetCheckpoints/sheetTimelineEvents 已被恢复的 full checkpoint 吸收，清空以保持回放顺序正确。`);
+                        const preservedHidden = collectPreservedHiddenSheetCheckpoints_ACU(
+                            frame,
+                            targetIndex,
+                            fullToGraft,
+                            lostRecords,
+                            untimedPerSheetToGraft,
+                        );
+                        logWarn_ACU(
+                            `[删楼守卫] 嫁接楼层 #${targetIndex} 携带更早的增量帧；其已被 full checkpoint 吸收的 logs/perSheetCheckpoints/sheetTimelineEvents 已清理${preservedHidden.length > 0 ? `，并保留 ${preservedHidden.length} 条仍有效的隐藏表事件（${preservedHidden.map(item => item.sheetKey).join('、')}）` : ''}。`,
+                        );
                         frame.logEntries = [];
                         delete frame.perSheetCheckpoints;
                         delete frame.sheetTimelineEvents;
+                        if (preservedHidden.length > 0) {
+                            appendFrameSheetTimelineEvents_ACU(frame, preservedHidden);
+                        }
                     }
                 }
 

@@ -1077,8 +1077,125 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     });
   });
 
-  it('缺口 1：更早楼层无 logEntries、仅含旧 perSheetCheckpoints 与 sheetTimelineEvents 时，回退嫁接 full 也一并清除', async () => {
-    const earlier = aiMsg('更早楼无日志', {
+  it('缺口 1：更早楼层回退嫁接 full 时，清除被吸收的旧快照但保留仍有效的隐藏表（含 perSheetCheckpoints 与 sheetTimelineEvents，保留数据/进度/来源预设且顺序合法）', async () => {
+    const legacyHidden = {
+      ...hideCheckpoint('sheet_legacy_hidden', 0),
+      data: { name: '旧格式隐藏表', content: [['row_id', '备注'], ['1', '旧隐藏内容']] },
+      scheduleSummary: { lastFilledAiFloor: 1, lastImportBaselineAiFloor: 1 },
+      hideSourcePresetName: '旧预设',
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 2 },
+    };
+    const timelineHidden = {
+      ...hideCheckpoint('sheet_old_hidden', 0),
+      data: { name: '时间线隐藏表', content: [['row_id', '备注'], ['1', '秘密内容']] },
+      scheduleSummary: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+      hideSourcePresetName: '测试预设',
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 1 },
+    };
+    const absorbedHide = {
+      ...hideCheckpoint('sheet_0', 0),
+      data: { name: '物品表', content: [['row_id', '物品名'], ['1', '已被吸收的隐藏']] },
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+    };
+    const supersededHide = {
+      ...hideCheckpoint('sheet_revealed', 0),
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+    };
+    const revealAfterHide = {
+      kind: 'sheet_full' as const,
+      createdAt: 1500,
+      reason: 'schema_change' as const,
+      sheetKey: 'sheet_revealed',
+      data: { name: '已恢复表', content: [['row_id', '内容']] },
+      timeline: { kind: 'sheet_reveal' as const, activateAtMessageIndex: 0, afterSeq: 1 },
+    };
+    const earlierCarriedHide = {
+      ...hideCheckpoint('sheet_carried', 0),
+      data: { name: '已迁移隐藏表', content: [['row_id', '备注'], ['1', '旧版隐藏']] },
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+    };
+    const earlier = aiMsg('更早楼含旧隐藏表与被吸收快照', {
+      version: 2,
+      logEntries: [],
+      perSheetCheckpoints: {
+        sheet_0: {
+          kind: 'sheet_full' as const,
+          createdAt: 1000,
+          reason: 'manual' as const,
+          sheetKey: 'sheet_0',
+          data: { name: '物品表', content: [['row_id', '物品名'], ['1', '陈旧旧剑']] },
+        },
+        sheet_legacy_hidden: legacyHidden,
+      },
+      sheetTimelineEvents: [
+        { ordinal: 0, checkpoint: absorbedHide },
+        { ordinal: 1, checkpoint: supersededHide },
+        { ordinal: 2, checkpoint: revealAfterHide },
+        { ordinal: 3, checkpoint: earlierCarriedHide },
+        { ordinal: 4, checkpoint: timelineHidden },
+      ],
+    });
+    const compactedRoot = {
+      kind: 'full' as const,
+      createdAt: 3000,
+      reason: 'compaction' as const,
+      data: { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '新存档剑']] } },
+    };
+    const tailCarriedHide = {
+      ...hideCheckpoint('sheet_carried', 1),
+      createdAt: 2900,
+      data: { name: '已迁移隐藏表', content: [['row_id', '备注'], ['1', '新版隐藏']] },
+      hideSourcePresetName: '末楼预设',
+    };
+    const tailArchive = aiMsg('末楼压缩存档', {
+      version: 2,
+      checkpoint: compactedRoot,
+      logEntries: [],
+      sheetTimelineEvents: [{ ordinal: 0, checkpoint: tailCarriedHide }],
+    });
+    const chat = [earlier, tailArchive];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+
+    chat.splice(1, 1);
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result.recovered).toBe(true);
+    const frame = earlier.TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame.checkpoint).toEqual(compactedRoot);
+    expect(frame.logEntries).toEqual([]);
+    expect(frame.perSheetCheckpoints).toBeUndefined();
+    expect(frame.sheetTimelineEvents).toHaveLength(3);
+    expect(frame.sheetTimelineEvents.map((e: any) => e.ordinal)).toEqual([0, 1, 2]);
+
+    const byKey = new Map<string, any>(
+      frame.sheetTimelineEvents.map((e: any) => [e.checkpoint.sheetKey, e.checkpoint]),
+    );
+    expect([...byKey.keys()].sort()).toEqual(['sheet_carried', 'sheet_legacy_hidden', 'sheet_old_hidden']);
+    expect(byKey.get('sheet_old_hidden')).toMatchObject({
+      sheetKey: 'sheet_old_hidden',
+      data: { name: '时间线隐藏表', content: [['row_id', '备注'], ['1', '秘密内容']] },
+      scheduleSummary: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+      hideSourcePresetName: '测试预设',
+      timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+    });
+    expect(byKey.get('sheet_legacy_hidden')).toMatchObject({
+      sheetKey: 'sheet_legacy_hidden',
+      data: { name: '旧格式隐藏表', content: [['row_id', '备注'], ['1', '旧隐藏内容']] },
+      scheduleSummary: { lastFilledAiFloor: 1, lastImportBaselineAiFloor: 1 },
+      hideSourcePresetName: '旧预设',
+      timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+    });
+    expect(byKey.get('sheet_carried')).toMatchObject({
+      sheetKey: 'sheet_carried',
+      data: { name: '已迁移隐藏表', content: [['row_id', '备注'], ['1', '新版隐藏']] },
+      hideSourcePresetName: '末楼预设',
+      timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+    });
+  });
+
+  it('缺口 1：更早楼层仅有已被吸收的旧 perSheetCheckpoints 且无有效隐藏表时，回退嫁接后清空残留', async () => {
+    const earlier = aiMsg('更早楼无隐藏表', {
       version: 2,
       logEntries: [],
       perSheetCheckpoints: {
@@ -1090,20 +1207,16 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
           data: { name: '物品表', content: [['row_id', '物品名'], ['1', '陈旧旧剑']] },
         },
       },
-      sheetTimelineEvents: [{
-        ordinal: 0,
-        checkpoint: hideCheckpoint('sheet_old_hidden', 0),
-      }],
     });
-    const repairedRoot = {
+    const compactedRoot = {
       kind: 'full' as const,
       createdAt: 3000,
-      reason: 'integrity_repair' as const,
+      reason: 'compaction' as const,
       data: { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '新存档剑']] } },
     };
-    const tailArchive = aiMsg('末楼新存档', {
+    const tailArchive = aiMsg('末楼压缩存档', {
       version: 2,
-      checkpoint: repairedRoot,
+      checkpoint: compactedRoot,
       logEntries: [],
     });
     const chat = [earlier, tailArchive];
@@ -1115,7 +1228,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
 
     expect(result.recovered).toBe(true);
     const frame = earlier.TavernDB_ACU_IsolatedData[''].storageFrame;
-    expect(frame.checkpoint).toEqual(repairedRoot);
+    expect(frame.checkpoint).toEqual(compactedRoot);
     expect(frame.perSheetCheckpoints).toBeUndefined();
     expect(frame.sheetTimelineEvents).toBeUndefined();
   });
