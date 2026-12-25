@@ -1,10 +1,5 @@
 export const dataMgmtCopy = {
   panels: {
-    isolation: {
-      title: "数据隔离（已退役）",
-      description:
-        "标签隔离已停用，留空即可。旧隔离码仅保留用于读取历史数据。",
-    },
     backup: {
       title: "备份与恢复",
       description:

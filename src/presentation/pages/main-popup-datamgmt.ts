@@ -11,29 +11,6 @@ import { SCRIPT_ID_PREFIX_ACU } from '../../shared/constants';
 export function generateDataMgmtTabHTML(): string {
     return `
                 <div id="acu-tab-datamgmt" class="acu-tab-content">
-                    <!-- A. 数据隔离（已退役：留空即默认槽 ''，新功能禁止再按 isolationKey 真值做门禁） -->
-                    <div class="acu-card">
-                        <h3>数据隔离 <span style="font-size: 0.75em; font-weight: 400; color: var(--acu-text-3);">（已退役）</span></h3>
-                        <p class="notes">标签隔离已停用。留空使用默认数据槽。请勿再为新功能依赖隔离码；空标识是合法默认槽，不是“没有数据”。</p>
-                        <div class="setting-item" style="margin-bottom: 15px; border-bottom: 1px dashed var(--acu-border-2); padding-bottom: 15px;">
-                            <div id="${SCRIPT_ID_PREFIX_ACU}-data-isolation-input-area" style="margin-top: 10px;">
-                                <label for="${SCRIPT_ID_PREFIX_ACU}-data-isolation-code">标识代码:</label>
-                                <div class="acu-data-isolation-row" style="display: flex; gap: 10px; margin-top: 5px; align-items: flex-start;">
-                                    <div id="${SCRIPT_ID_PREFIX_ACU}-data-isolation-combo" style="position: relative; flex-grow: 1; display: flex; align-items: center;">
-                                        <input type="text" id="${SCRIPT_ID_PREFIX_ACU}-data-isolation-code" placeholder="输入标识代码 (留空则不隔离)" style="flex-grow: 1; padding-right: 36px;">
-                                        <button type="button" id="${SCRIPT_ID_PREFIX_ACU}-data-isolation-history-toggle" title="历史标识代码" style="position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 1px solid var(--acu-border-2); background: var(--acu-bg-1); color: var(--acu-text-1); padding: 4px 6px; border-radius: 4px; cursor: pointer; font-size: 12px; line-height: 1;">▼</button>
-                                        <ul id="${SCRIPT_ID_PREFIX_ACU}-data-isolation-history-list" style="display: none; position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: var(--acu-bg-0); border: 1px solid var(--acu-border-2); border-radius: 6px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18); list-style: none; margin: 0; padding: 6px 0; max-height: 220px; overflow-y: auto; z-index: 9999;"></ul>
-                                    </div>
-                                    <button id="${SCRIPT_ID_PREFIX_ACU}-data-isolation-save" class="primary" style="white-space: nowrap;">保存并应用</button>
-                                </div>
-                                <p class="notes" style="margin-top: 5px;">输入代码并点击保存后，将重新载入对应的本地数据。</p>
-                            </div>
-                            <div style="margin-top: 10px; text-align: right;">
-                        <button id="${SCRIPT_ID_PREFIX_ACU}-data-isolation-delete-entries" class="btn-danger" style="padding: 5px 10px; border-radius: 4px; font-size: 0.9em;">删除当前标识的注入条目</button>
-                            </div>
-                        </div>
-                    </div>
-
                     <!-- B. 备份与恢复 -->
                     <div class="acu-card">
                         <h3>备份与恢复</h3>

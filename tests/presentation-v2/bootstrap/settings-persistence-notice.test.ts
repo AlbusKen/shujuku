@@ -31,7 +31,6 @@ vi.mock('../../../src/presentation-v2/composables/useSettingsRescue', async () =
 
 import { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU, notifyNoticeSettingsChanged_ACU, runNoticeTaskAction_ACU } from '../../../src/shared/notice-hub';
 import { settingsRescueCandidate_ACU } from '../../../src/presentation-v2/composables/useSettingsRescue';
-import { _resetProfileRecoveryState_ACU, setProfileRecoveryCodes_ACU } from '../../../src/service/settings/profile-recovery-state';
 import {
   installSettingsPersistenceNotice_ACU,
   _resetSettingsPersistenceNotice_ACU,
@@ -52,7 +51,6 @@ beforeEach(() => {
 
 afterEach(() => {
   _resetSettingsPersistenceNotice_ACU();
-  _resetProfileRecoveryState_ACU();
   harness.listeners.clear();
   (settingsRescueCandidate_ACU as any).value = null;
 });
@@ -127,25 +125,5 @@ describe('settings-persistence-notice', () => {
     notifyNoticeSettingsChanged_ACU();
     notifyNoticeSettingsChanged_ACU();
     expect(harness.refreshRescue).toHaveBeenCalledTimes(2);
-  });
-
-  it('配置档待选择时登记不可关闭的 error 提示并带结构化码，查看按钮导航至 data-mgmt，选择后结束', async () => {
-    const openShell = vi.fn();
-    installSettingsPersistenceNotice_ACU({ openShell });
-    setProfileRecoveryCodes_ACU(['alpha']);
-    const tasks = getNoticeHubSnapshot_ACU().tasks;
-    expect(tasks).toHaveLength(1);
-    expect(tasks[0]).toMatchObject({
-      feature: '配置档',
-      kind: 'error',
-      code: 'CONFIG_PROFILE_RECOVERY_REQUIRED',
-      busy: false,
-      dismissible: false,
-    });
-    await runNoticeTaskAction_ACU(tasks[0].id);
-    expect(openShell).toHaveBeenCalledOnce();
-    expect(openShell).toHaveBeenCalledWith('data-mgmt');
-    setProfileRecoveryCodes_ACU(null);
-    expect(getNoticeHubSnapshot_ACU().tasks).toHaveLength(0);
   });
 });

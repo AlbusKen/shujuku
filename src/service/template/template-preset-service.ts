@@ -607,10 +607,10 @@ export function doesGlobalTemplateSwitchAffectCurrentChat_ACU(
  * 供 service 与 UI 在触发恢复守卫或修改当前聊天前先做只读拦截。
  */
 export function canWriteCurrentProfileTemplate_ACU(
-    isolationKey: string = settings_ACU?.dataIsolationCode || '',
+    _isolationKey: string = '',
 ): { writable: true; error?: undefined } | { writable: false; error: string } {
     try {
-        assertProfileTemplateWritable_ACU(isolationKey);
+        assertProfileTemplateWritable_ACU('');
         return { writable: true };
     } catch (error) {
         return {
@@ -647,7 +647,7 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
     // 空聊天或存在 chat_override/preset_link 的聊天不受全局切换影响，走轻路径。
     // 写前门禁：若全局模板当前不可写入，必须在协调修改当前聊天与改写 TABLE_TEMPLATE 前立即阻止。
     if (updateGlobal) {
-        const writeCheck = canWriteCurrentProfileTemplate_ACU(settings_ACU?.dataIsolationCode || '');
+        const writeCheck = canWriteCurrentProfileTemplate_ACU('');
         if (!writeCheck.writable) {
             logError_ACU(`[TemplateScope] 全局模板写入被阻止（未修改当前聊天）：${writeCheck.error}`);
             return { saved: false as const, error: writeCheck.error };

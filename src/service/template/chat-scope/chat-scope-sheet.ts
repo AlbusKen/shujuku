@@ -205,8 +205,8 @@ export function getTemplateSheetKeys_ACU() {
                     });
                 }
                 logDebug_ACU('[OrderNo] Chat template order numbers initialized and persisted to current chat scope.');
-            } else if (canPersistProfileTemplateNow_ACU(settings_ACU?.dataIsolationCode || '')) {
-                saveCurrentProfileTemplate_ACU(TABLE_TEMPLATE_ACU, settings_ACU);
+            } else if (canPersistProfileTemplateNow_ACU('')) {
+                saveCurrentProfileTemplate_ACU(TABLE_TEMPLATE_ACU);
                 logDebug_ACU('[OrderNo] Global template order numbers initialized and persisted.');
             } else {
                 logDebug_ACU('[OrderNo] Global template order numbers initialized in memory only (settings not ready, unverified default state, or template read failed).');

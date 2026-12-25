@@ -22,8 +22,8 @@ export function captureBridgeConfig_ACU(chat: any[]): ZeroLayerBridgeConfig_ACU 
   validateZeroLayerTableData_ACU(templateData);
   if (storageMode === 'sqlite') templateData = captureSqlTableApplyScope_ACU({ chat: [], isolationKey, templateData }).templateDataWithRows;
   const settings = {
-    dataIsolationEnabled: settings_ACU.dataIsolationEnabled === true,
-    dataIsolationCode: String(settings_ACU.dataIsolationCode ?? ''),
+    dataIsolationEnabled: false,
+    dataIsolationCode: '',
     autoUpdateEnabled: settings_ACU.autoUpdateEnabled === true,
     autoUpdateFrequency: settings_ACU.autoUpdateFrequency ?? 1,
     skipUpdateFloors: settings_ACU.skipUpdateFloors ?? 0,

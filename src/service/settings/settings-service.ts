@@ -6,10 +6,9 @@
 // 属于 service 层（业务编排），不是纯 data 层。
 // ═══════════════════════════════════════════════════════════════
 
-import { STORAGE_KEY_ALL_SETTINGS_ACU, STORAGE_KEY_CUSTOM_TEMPLATE_ACU, normalizeIsolationCode_ACU } from '../../shared/data-constants';
+import { STORAGE_KEY_ALL_SETTINGS_ACU, STORAGE_KEY_CUSTOM_TEMPLATE_ACU } from '../../shared/data-constants';
 import { CREATIVE_IDENTITY_LEGACY_PROMPTS_ACU, DEFAULT_BUILTIN_PLOT_PRESETS_ACU, DEFAULT_CHAR_CARD_PROMPT_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_PLOT_SETTINGS_ACU, DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_TABLE_TEMPLATE_ACU, DEFAULT_TIME_RECALL_PLOT_PRESET_ACU, LEGACY_DEFAULT_PROMPTS_V147_ACU, LEGACY_TABLE_TEMPLATE_SNAPSHOTS_V147_ACU, ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, DEFAULT_PROMPTS_REFACTOR_UPGRADE_VERSION_ACU, LEGACY_VECTOR_KEYWORD_PROMPT_GROUPS_V147_ACU, SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION_ACU, TABLE_FILL_PROMPT_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_PROFILE_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU, TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU, TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU, VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU, VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU, VECTOR_MEMORY_LEGACY_MIN_SCORE_DEFAULTS_ACU, VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU, VECTOR_MEMORY_RECALL_PARAMS_FORCE_OVERRIDE_VERSION_ACU, VECTOR_MEMORY_SOURCE_TEXT_UPGRADE_VERSION_ACU, buildDefaultAgentWorldbookControl_ACU, buildDefaultAgentWorldbookPromptTemplates_ACU, buildDefaultPlotWorldbookConfig_ACU, buildDefaultContentOptimizationPromptGroup_ACU, buildDefaultContentRewritePromptGroup_ACU, defaultWorldbookConfig_ACU, defaultVectorMemoryConfig_ACU, type CharacterWorldbookAutoSelectStore_ACU } from '../../shared/defaults';
-import { addDataIsolationHistory_ACU, ensureProfileExists_ACU, normalizeDataIsolationHistory_ACU } from '../../data/repositories/isolation-repo';
 import { TABLE_FILL_MAIN_PROMPT_HISTORY_ACU } from '../../shared/defaults-json.js';
 import { STREAMING_FORCE_DISABLE_VERSION_ACU, TABLE_FILL_TOOL_PROMPT_UPGRADE_VERSION_ACU, TABLE_FILL_TOOL_DEFAULT_OFF_VERSION_ACU, API_PRESET_CONTEXT_TOOL_BACKFILL_VERSION_ACU } from '../../shared/defaults';
 import { adaptTableFillPromptSegmentsToToolMode_ACU, buildTableFillDefaultPromptSegments_ACU } from '../ai/prompt-builder/table-fill-tools';
@@ -17,10 +16,9 @@ import { CREATIVE_IDENTITY_PROMPT_UPGRADE_VERSION_ACU, CONTENT_SAFETY_PROMPT_FOR
 import { applyCreativeIdentityProfileUpgrade_ACU, applyCreativeIdentityVectorUpgrade_ACU } from './creative-identity-upgrade';
 import { applyContentSafetyProfileDefaults_ACU, CONTENT_SAFETY_PROFILE_PROMPT_KEYS_ACU, restoreCustomPlotPromptGroups_ACU } from './content-safety-upgrade';
 import { upgradeTimeRecallPrefill_ACU } from '../plot/time-recall-prefill';
-import { globalMeta_ACU, listStoredProfileCodes_ACU, loadGlobalMeta_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, setGlobalMetaWriteSuspended_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
+import { globalMeta_ACU, loadGlobalMeta_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
-import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
-import { getProfileRecoveryCodes_ACU, setProfileRecoveryCodes_ACU } from './profile-recovery-state';
+import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setGlobalMetaWriteGateHandler_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
 import { buildInMemoryDefaultTemplate_ACU, isDefaultTableTemplateCandidate_ACU, normalizeLoadedTemplateObject_ACU, readAndValidateProfileTemplate_ACU } from './settings-template-loader';
 import { SERVER_CONFLICT_NOTICE_TEXT_ACU, evaluateFirstWriteServerGate_ACU, getCurrentSettingsLoadBaseline_ACU, isCurrentSettingsLoadedFromDefaults_ACU, markSettingsFirstWriteCommitted_ACU, recordSettingsLoadBaseline_ACU, resetServerWriteVerificationState_ACU, verifyServerSettingsBeforeFirstWrite_ACU, type ServerSettingsVerificationResult_ACU } from './settings-server-sync';
 import { getCurrentTemplatePresetName_ACU, normalizeTemplatePresetSelectionValue_ACU } from '../../shared/template-preset-utils';
@@ -95,9 +93,7 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
         const hadIdbFailure = isConfigIdbCacheLoadFailed_ACU();
         const hadSettingsFailure = !!settingsReadFailure_ACU;
         const isLocked = hadSettingsFailure || !settingsStorageReadyForSave_ACU;
-        const activeCode = normalizeIsolationCode_ACU(
-            settings_ACU?.dataIsolationCode || globalMeta_ACU?.activeIsolationCode || '',
-        );
+        const activeCode = '';
         const templateReadUnreadable = isProfileTemplateReadUnreadable_ACU(activeCode);
 
         if (!isLocked && !hadIdbFailure && !templateReadUnreadable) {
@@ -240,6 +236,14 @@ function reloadSettingsAfterServerConflict_ACU(): void {
   }
 }
 
+function reloadSettingsForBaselineRecovery_ACU(): void {
+  loadSettings_ACU();
+  if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
+      notifySettingsDeferredLoadSettled_ACU();
+      notifyChatConfigurationChanged_ACU('fill-mode');
+  }
+}
+
 /**
  * 首次写入前向服务器核对权威设置的异步入口。
  * 当加载期因配置缺失回落到默认值时，调用方也可显式 await 核对完成再执行保存。
@@ -249,6 +253,7 @@ export function verifySettingsWithServerBeforeFirstWrite_ACU(
 ): Promise<ServerSettingsVerificationResult_ACU> {
   return verifyServerSettingsBeforeFirstWrite_ACU({
       force: options.force,
+      onBaselineReload: reloadSettingsForBaselineRecovery_ACU,
       onConflictReload: reloadSettingsAfterServerConflict_ACU,
       onSettled: () => {
           if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
@@ -644,18 +649,19 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
   // [剧情推进] 运行时世界书选择回写到当前角色卡槽位
   syncPlotWorldbookSelectionToCharacterStore_ACU();
 
-  // 业务编排：同步隔离码到 globalMeta + 持久化
+  // 业务编排：固定默认配置档并持久化
   const writeSeqBefore = getSettingsPersistenceSnapshot_ACU().latestWriteSeq;
-  const code = normalizeIsolationCode_ACU(settings_ACU?.dataIsolationCode || globalMeta_ACU?.activeIsolationCode || '');
+  if (settings_ACU && typeof settings_ACU === 'object') {
+    settings_ACU.dataIsolationEnabled = false;
+    settings_ACU.dataIsolationCode = '';
+  }
   if (globalMeta_ACU && typeof globalMeta_ACU === 'object') {
-    globalMeta_ACU.activeIsolationCode = code;
-    if (code) addDataIsolationHistory_ACU(code, { save: false });
-    normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
-    saveGlobalMeta_ACU();
+    globalMeta_ACU.activeIsolationCode = '';
+    saveGlobalMeta_ACU({ bypassWriteGate: true });
   }
 
-  // 数据层：纯存储持久化
-  if (persistSettingsToStorage_ACU(settings_ACU, code) === false) {
+  // 数据层：纯存储持久化（固定写入默认配置档 ''）
+  if (persistSettingsToStorage_ACU(settings_ACU, '') === false) {
       return { saved: false, storageType: 'memory', code: 'storage_error', error: '设置持久化失败。' };
   }
 
@@ -704,30 +710,6 @@ function saveSettingsOrDefer_ACU(): Pick<SaveSettingsResult_ACU, 'saved' | 'erro
     if (!loadSaveDeferral_ACU) return saveSettings_ACU();
     loadSaveDeferral_ACU.requested = true;
     return { saved: true };
-}
-
-/**
- * GlobalMeta 缺失且本次将回落到默认槽时，核对存储中是否仍有任意配置档（含默认槽 ''）。
- * 只要存在任意配置档即暂停写入 GlobalMeta，避免把缺失状态固化；
- * 仅将非空标识放入隔离历史供用户选回，不把默认槽 '' 写入历史列表。
- */
-function syncProfileRecovery_ACU(activeCode: string): boolean {
-    const codes = wasGlobalMetaMissingOnLoad_ACU() && !activeCode ? listStoredProfileCodes_ACU() : [];
-    if (codes === null) logWarn_ACU('[Profile] 配置存储不支持枚举，无法核对已有配置档。');
-    const storedCodes = Array.isArray(codes) ? codes : [];
-    const hasAnyStoredProfile = storedCodes.length > 0;
-    const orphaned = storedCodes.filter(code => code);
-    setGlobalMetaWriteSuspended_ACU(hasAnyStoredProfile);
-    setProfileRecoveryCodes_ACU(orphaned.length ? orphaned : null);
-    if (!hasAnyStoredProfile) return false;
-    if (!orphaned.length) {
-        logWarn_ACU('[Profile] 未找到全局元信息，但存储中已存在默认配置档，已暂停写入全局元信息。');
-        return true;
-    }
-    const history = Array.isArray(globalMeta_ACU.isolationCodeList) ? globalMeta_ACU.isolationCodeList : [];
-    globalMeta_ACU.isolationCodeList = [...orphaned, ...history.filter((code: string) => !orphaned.includes(code))];
-    logWarn_ACU(`[Profile] 未找到全局元信息，但存储中仍有配置档（${orphaned.join('、')}），已暂停写入全局元信息，等待选择配置档。`);
-    return true;
 }
 
 /**
@@ -812,18 +794,18 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
       }
 
       // ── 阶段 1：纯读取与结构校验（本阶段禁止任何持久化写回） ──
-      // 1) 读取全局元信息（跨标识共享：标识列表/当前标识）
+      // 1) 读取全局元信息
       loadStageRef.current = 'global_meta';
       loadGlobalMeta_ACU();
       const globalMetaMissingOnLoad = wasGlobalMetaMissingOnLoad_ACU();
 
       const store = getConfigStorage_ACU();
-      const initialCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || '');
-      // 先验证当前槽位的设置与模板，不能在确认读取可靠前迁移、改标识或写回任何键。
+      const activeCode = '';
+      // 先验证默认配置档的设置与模板，不能在确认读取可靠前迁移或写回任何键。
       loadStageRef.current = 'profile_settings';
-      readProfileSettingsFromStorage_ACU(initialCode);
+      readProfileSettingsFromStorage_ACU(activeCode);
       loadStageRef.current = 'profile_template';
-      probeProfileTemplateStatus_ACU(initialCode, { allowLocalCacheFallback: isLocalCacheDegraded });
+      probeProfileTemplateStatus_ACU(activeCode, { allowLocalCacheFallback: isLocalCacheDegraded });
 
       // 旧版单份配置键：当酒馆全局记录与当前配置档设置均完好但本地副本不可用时，
       // 只跳过读不到的旧版键（绝不放宽内容损坏拦截，不删除旧键，也不误标已迁移）。
@@ -862,53 +844,45 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           }
       }
 
-      const legacyCode = normalizeIsolationCode_ACU(legacySettingsObj?.dataIsolationCode || '');
-      const candidateCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || legacyCode || '');
-      if (candidateCode !== initialCode) {
-          loadStageRef.current = 'candidate_profile_settings';
-          readProfileSettingsFromStorage_ACU(candidateCode);
-          loadStageRef.current = 'candidate_profile_template';
-          probeProfileTemplateStatus_ACU(candidateCode, { allowLocalCacheFallback: isLocalCacheDegraded });
-      }
-
-      // ── 阶段 2：一次性迁移（仅在旧版单份设置/模板真实存在时执行） ──
+      // ── 阶段 2：一次性迁移（仅处理不带旧标识的旧版单份数据；带旧标识或旧设置读不到时整份跳过） ──
       loadStageRef.current = 'legacy_migration';
-      const anyLegacyKeyUnreadable = legacySettingsUnreadable || legacyTemplateUnreadable;
+      const legacyHasIsolationCode = !!(
+          typeof legacySettingsObj?.dataIsolationCode === 'string'
+          && legacySettingsObj.dataIsolationCode.trim()
+      );
+      const hasLegacyTemplateContent = typeof legacyTemplateRaw === 'string'
+          ? legacyTemplateRaw.trim().length > 0
+          : Boolean(legacyTemplateRaw && String(legacyTemplateRaw).trim().length > 0);
       let didLegacyMigration = false;
-      if (!globalMeta_ACU.migratedLegacySingleStore && (legacySettingsObj || legacyTemplateRaw)) {
-          const targetCode = legacyCode; // 旧版 code 就是当时的隔离标识
+      if (
+          !globalMeta_ACU.migratedLegacySingleStore
+          && !legacySettingsUnreadable
+          && !legacyHasIsolationCode
+          && (legacySettingsObj || hasLegacyTemplateContent)
+      ) {
+          const targetCode = '';
           const hasProfileSettings = !!readProfileSettingsFromStorage_ACU(targetCode);
           const targetTemplateStatus = probeProfileTemplateStatus_ACU(targetCode, { allowLocalCacheFallback: isLocalCacheDegraded });
           const canWriteLegacyTemplate = targetTemplateStatus === 'missing';
           try {
               if (!hasProfileSettings && legacySettingsObj) {
                   const toSave = sanitizeSettingsForProfileSave_ACU(legacySettingsObj);
-                  toSave.dataIsolationCode = targetCode;
+                  toSave.dataIsolationCode = '';
                   writeProfileSettingsToStorage_ACU(targetCode, toSave);
               }
-              if (canWriteLegacyTemplate && legacyTemplateRaw && String(legacyTemplateRaw).trim()) {
+              if (canWriteLegacyTemplate && hasLegacyTemplateContent) {
                   writeProfileTemplateToStorage_ACU(targetCode, String(legacyTemplateRaw));
               }
-              // 同步迁移"标识列表"到 globalMeta（跨标识共享）
-              if (Array.isArray(legacySettingsObj?.dataIsolationHistory)) {
-                  globalMeta_ACU.isolationCodeList = legacySettingsObj.dataIsolationHistory;
-              }
-              if (targetCode) {
-                  globalMeta_ACU.activeIsolationCode = targetCode;
-                  // 确保 active 在列表里
-                  globalMeta_ACU.isolationCodeList = [targetCode, ...(globalMeta_ACU.isolationCodeList || [])];
-              }
-              normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
-              if (!anyLegacyKeyUnreadable) {
+              globalMeta_ACU.activeIsolationCode = '';
+              if (!legacyTemplateUnreadable) {
                   globalMeta_ACU.migratedLegacySingleStore = true;
-                  saveGlobalMeta_ACU();
+                  saveGlobalMeta_ACU({ bypassWriteGate: true });
                   didLegacyMigration = true;
-                  // 迁移完成后移除 legacy 键，避免后续反复读取造成混乱
                   try { store?.removeItem?.(STORAGE_KEY_ALL_SETTINGS_ACU); } catch (e) {}
                   try { store?.removeItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU); } catch (e) {}
-                  logDebug_ACU(`[Profile] Migrated legacy single-store -> profile: ${targetCode || '(default)'}`);
+                  logDebug_ACU('[Profile] Migrated legacy single-store -> profile: (default)');
               } else {
-                  saveGlobalMeta_ACU();
+                  saveGlobalMeta_ACU({ bypassWriteGate: true });
                   logWarn_ACU('[Profile] 本地配置副本不可用，存在未读取的旧版键，保留旧键且暂不标记 migratedLegacySingleStore。');
               }
           } catch (e) {
@@ -916,23 +890,15 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           }
       }
 
-      // ── 阶段 3：决定活动配置档与恢复边界（不再无条件写回 globalMeta） ──
+      // ── 阶段 3：固定使用默认配置档（仅当全局元信息与默认配置档设置均真实存在时，才允许加载期写存储） ──
       loadStageRef.current = 'profile_recovery';
-      const previousActiveCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || '');
-      const previousHistoryJson = JSON.stringify(Array.isArray(globalMeta_ACU.isolationCodeList) ? globalMeta_ACU.isolationCodeList : []);
-      const activeCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || legacyCode || '');
-      globalMeta_ACU.activeIsolationCode = activeCode;
-      if (activeCode) addDataIsolationHistory_ACU(activeCode, { save: false });
-      const globalMetaSuspendedOnLoad = syncProfileRecovery_ACU(activeCode);
-      normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
-
-      const profileRecoveryPending = globalMetaSuspendedOnLoad || !!(getProfileRecoveryCodes_ACU()?.length);
+      globalMeta_ACU.activeIsolationCode = '';
+      const savedSettingsAtStage3 = readProfileSettingsFromStorage_ACU(activeCode);
       const hasPersistedGlobalMeta = !globalMetaMissingOnLoad || didLegacyMigration;
-      const canPersistGlobalMetaDuringLoad = hasPersistedGlobalMeta && !profileRecoveryPending;
-      let shouldPersistGlobalMetaAfterLoad_ACU = canPersistGlobalMetaDuringLoad && (
-          activeCode !== previousActiveCode
-          || JSON.stringify(globalMeta_ACU.isolationCodeList) !== previousHistoryJson
-      );
+      const hasPersistedProfileSettings = savedSettingsAtStage3 !== null;
+      const canPersistGlobalMetaDuringLoad = hasPersistedGlobalMeta && hasPersistedProfileSettings;
+      const canPersistProfileSettingsDuringLoad = canPersistGlobalMetaDuringLoad;
+      let shouldPersistGlobalMetaAfterLoad_ACU = false;
 
       // ── 阶段 4：加载模板（缺失时仅内存默认不写回；损坏/本地副本不可读时隔离暂用默认不覆盖；其余存储读取失败直接抛错） ──
       loadStageRef.current = 'template_load';
@@ -946,11 +912,9 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
       loadStageRef.current = 'settings_apply';
       const defaultSettings = buildDefaultSettings_ACU();
       let shouldPersistSettingsAfterLoad_ACU = false;
-      let hasPersistedProfileSettings = false;
 
       try {
-          const savedSettings = readProfileSettingsFromStorage_ACU(activeCode);
-          hasPersistedProfileSettings = savedSettings !== null;
+          const savedSettings = savedSettingsAtStage3;
           if (savedSettings) {
 
               // [迁移逻辑] 检查旧的顶层 worldbookConfig
@@ -1004,9 +968,9 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
                   settings_ACU.plotSettings.lastUsedPresetName = '';
               }
 
-              // [Profile] 强制以 globalMeta.activeIsolationCode 作为当前标识
-              settings_ACU.dataIsolationCode = activeCode;
-              settings_ACU.dataIsolationEnabled = (activeCode !== '');
+              // 固定默认配置档：忽略历史配置中残留的隔离字段
+              settings_ACU.dataIsolationCode = '';
+              settings_ACU.dataIsolationEnabled = false;
 
               // 0TK 全局偏好；向量管线由当前对话的填表模式决定，不再读取旧交火全局开关。
               if (typeof globalMeta_ACU.zeroTkOccupyModeGlobal === 'boolean') {
@@ -1044,9 +1008,9 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
                   settings_ACU.plotSettings.plotWorldbookConfig = buildDefaultPlotWorldbookConfig_ACU();
               }
               applyGlobalPlotEnabledSetting_ACU({ mutateGlobalMeta: false });
-              // [Profile] 强制以 globalMeta.activeIsolationCode 作为当前标识
-              settings_ACU.dataIsolationCode = activeCode;
-              settings_ACU.dataIsolationEnabled = (activeCode !== '');
+              // 固定默认配置档
+              settings_ACU.dataIsolationCode = '';
+              settings_ACU.dataIsolationEnabled = false;
               if (typeof globalMeta_ACU.zeroTkOccupyModeGlobal === 'boolean') {
                   settings_ACU.zeroTkOccupyModeDefault = (globalMeta_ACU.zeroTkOccupyModeGlobal === true);
               }
@@ -1055,9 +1019,6 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           // 读取失败不是首次使用；外层关闭保存门禁并向调用方保留错误。
           throw error;
       }
-
-      // 仅当 globalMeta 与当前配置档设置均真实存在且不处于配置档找回态时，才允许在加载期持久化迁移。
-      const canPersistProfileSettingsDuringLoad = hasPersistedProfileSettings && hasPersistedGlobalMeta && !profileRecoveryPending;
 
       // [剧情推进] 世界书选择以角色卡为单位：把当前角色卡的记录投影到运行时字段。
       // 必须在本函数内任何 saveSettings_ACU 调用之前完成，否则会把上一张卡的选择回写进当前卡槽位。
@@ -1268,7 +1229,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
               try {
                   vectorConfig.keywordPromptGroup = cloneDefaultValue_ACU(defaultVectorMemoryConfig_ACU.keywordPromptGroup);
                   vectorConfig.keywordPromptForceDefaultVersion = USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU;
-                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU()) throw new Error('全局元数据保存失败');
+                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU({ bypassWriteGate: true })) throw new Error('全局元数据保存失败');
               } catch (error) {
                   vectorConfig.keywordPromptGroup = previousGroup;
                   vectorConfig.keywordPromptForceDefaultVersion = previousVersion;
@@ -1283,7 +1244,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
               try {
                   applyCreativeIdentityVectorUpgrade_ACU(vectorConfig);
                   vectorConfig.creativeIdentityPromptUpgradeVersion = CREATIVE_IDENTITY_PROMPT_UPGRADE_VERSION_ACU;
-                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU()) throw new Error('全局元数据保存失败');
+                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU({ bypassWriteGate: true })) throw new Error('全局元数据保存失败');
               } catch (error) {
                   vectorConfig.keywordPromptGroup = previousKeywordGroup;
                   vectorConfig.summaryPromptGroup = previousSummaryGroup;
@@ -1302,7 +1263,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
                   vectorConfig.keywordPromptGroup = cloneDefaultValue_ACU(defaultVectorMemoryConfig_ACU.keywordPromptGroup);
                   vectorConfig.summaryPromptGroup = cloneDefaultValue_ACU(defaultVectorMemoryConfig_ACU.summaryPromptGroup);
                   vectorConfig.contentSafetyPromptForceDefaultVersion = CONTENT_SAFETY_PROMPT_FORCE_DEFAULT_VERSION_ACU;
-                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU()) throw new Error('全局元数据保存失败');
+                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU({ bypassWriteGate: true })) throw new Error('全局元数据保存失败');
               } catch (error) {
                   for (const item of previous) {
                       if (item.had) vectorConfig[item.key] = item.value;
@@ -1322,7 +1283,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
                       logDebug_ACU(`[交火关键词提示词] 已平滑升级未改动的旧默认提示词: ${VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU}`);
                   }
                   vectorConfig.keywordPromptRefactorVersion = VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU;
-                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU()) throw new Error('全局元数据保存失败');
+                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU({ bypassWriteGate: true })) throw new Error('全局元数据保存失败');
               } catch (error) {
                   vectorConfig.keywordPromptGroup = previousGroup;
                   if (hadVersion) vectorConfig.keywordPromptRefactorVersion = previousVersion;
@@ -1381,7 +1342,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           if (saved.saved) logDebug_ACU(`[设置加载] 已统一保存加载期补齐与一次性升级，交火配置版本: ${VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU}`);
           else logWarn_ACU('[设置加载] 加载期补齐与一次性升级未保存，下一次加载重试:', saved.error || saved.warning);
       } else if (canPersistGlobalMetaDuringLoad && shouldPersistGlobalMetaAfterLoad_ACU) {
-          if (!saveGlobalMeta_ACU()) {
+          if (!saveGlobalMeta_ACU({ bypassWriteGate: true })) {
               logWarn_ACU('[设置加载] 加载期全局元数据迁移未保存，下一次加载重试。');
           }
       }
@@ -1411,14 +1372,10 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
 
 
 export   function loadTemplateFromStorage_ACU(
-      codeOverride: any = null,
+      _codeOverride: any = null,
       options: { allowPersistMigration?: boolean; allowLocalCacheFallback?: boolean } = {},
   ): { loaded: 'persisted' | 'default' | 'corrupt_fallback' | 'read_failed_fallback'; changed: boolean } {
-      const code = normalizeIsolationCode_ACU(
-          (codeOverride !== null && typeof codeOverride !== 'undefined')
-              ? codeOverride
-              : (settings_ACU?.dataIsolationCode || globalMeta_ACU?.activeIsolationCode || ''),
-      );
+      const code = '';
 
       // 严格只读读取与校验：
       // - 模板内容损坏（corrupt）记录读取失败状态并暂用内存默认模板，禁止写回覆盖原模板；
@@ -1558,7 +1515,7 @@ function refreshDefaultTableTemplateOnce_ACU(
               return;
           }
 
-          const code = normalizeIsolationCode_ACU(activeCode || settings_ACU.dataIsolationCode || globalMeta_ACU?.activeIsolationCode || '');
+          const code = '';
           if (isProfileTemplateReadFailed_ACU(code)) {
               logWarn_ACU(`[模板默认值] 当前 profile (${code || '(default)'}) 模板读取失败，已跳过默认模板刷新并保留原模板。`);
               return;
@@ -1585,10 +1542,13 @@ function refreshDefaultTableTemplateOnce_ACU(
               return;
           }
 
-          _set_TABLE_TEMPLATE_ACU(defaultSnapshot.templateStr);
-          if (options.allowPersistTemplate !== false) {
-              writeProfileTemplateToStorage_ACU(code, defaultSnapshot.templateStr);
+          if (options.allowPersistTemplate === false) {
+              logDebug_ACU('[模板默认值] 当前加载期不允许写回存储，跳过默认模板刷新待下次加载执行。');
+              return;
           }
+
+          _set_TABLE_TEMPLATE_ACU(defaultSnapshot.templateStr);
+          writeProfileTemplateToStorage_ACU(code, defaultSnapshot.templateStr);
           settings_ACU.tableTemplateDefaultsRefreshVersion = TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU;
           saveSettingsOrDefer_ACU();
           logDebug_ACU(`[模板默认值] 已平滑刷新未改动的默认表格模板: ${TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU}`);
@@ -2267,55 +2227,6 @@ export   function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurre
       };
   }
 
-// [从 data/repositories/isolation-repo.ts 移入] 切换隔离 Profile（业务编排，不属于 data 层）
-export async function switchIsolationProfile_ACU(newCodeRaw: string): Promise<void> {
-    const newCode = normalizeIsolationCode_ACU(newCodeRaw);
-    const oldCode = normalizeIsolationCode_ACU(settings_ACU?.dataIsolationCode || '');
-    const recoveredCodes = getProfileRecoveryCodes_ACU() || [];
-    const oldLoadedFromDefaults = isCurrentSettingsLoadedFromDefaults_ACU();
-
-    loadGlobalMeta_ACU();
-    // 先读并校验目标设置与模板，损坏不能被当作新 Profile，也不能先切换 activeIsolationCode。
-    readProfileSettingsFromStorage_ACU(newCode);
-    readAndValidateProfileTemplate_ACU(newCode);
-    if (!settingsStorageReadyForSave_ACU || settingsReadFailure_ACU) {
-        throw settingsReadFailure_ACU || new ConfigStorageReadError_ACU('settings', 'read_failed');
-    }
-    // 若当前处于无配置回落默认态且并非配置档找回流程，首次写入前先向服务器核对。
-    if (recoveredCodes.length === 0 && oldLoadedFromDefaults) {
-        const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
-        if (verified.status === 'conflict') {
-            throw new Error(verified.message);
-        }
-        if (verified.status === 'error') {
-            throw new Error(verified.error);
-        }
-        if (verified.status === 'stale') {
-            throw new Error('设置已在核对期间重新加载，已取消本次配置档切换，请确认当前配置后重试。');
-        }
-    }
-    // 旧槽位若仅在内存中回落了默认值（例如配置档找回态），切换时不把默认值写回旧槽位。
-    if (!oldLoadedFromDefaults) {
-        if (!persistSettingsToStorage_ACU(settings_ACU, oldCode)) {
-            throw new Error('当前配置保存失败，未切换 Profile。');
-        }
-    }
-    for (const code of recoveredCodes) addDataIsolationHistory_ACU(code, { save: false });
-    if (oldCode) addDataIsolationHistory_ACU(oldCode, { save: false });
-    if (newCode) addDataIsolationHistory_ACU(newCode, { save: false });
-    globalMeta_ACU.activeIsolationCode = newCode;
-    normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
-    // 用户已明确选择配置档，恢复写入全局元信息。
-    setGlobalMetaWriteSuspended_ACU(false);
-    setProfileRecoveryCodes_ACU(null);
-    saveGlobalMeta_ACU();
-
-    ensureProfileExists_ACU(newCode, { seedFromCurrent: !oldLoadedFromDefaults, settings: settings_ACU });
-
-    loadSettings_ACU();
-    applyTemplateScopeForCurrentChat_ACU({ isolationKey: newCode });
-}
-
 // [从 data/repositories/template-preset-repo.ts 移入] 修改当前模板预设名 + 可选持久化
 export function persistCurrentTemplatePresetName_ACU(settingsObj: any, presetName: any, { save = true } = {}): string {
     if (!settingsObj || typeof settingsObj !== 'object') return '';
@@ -2327,8 +2238,7 @@ export function persistCurrentTemplatePresetName_ACU(settingsObj: any, presetNam
             logWarn_ACU('[设置保存] 模板预设名保存已被写入门禁阻止:', blocked.error || blocked.warning || blocked.code);
             return normalizedPresetName;
         }
-        const code = normalizeIsolationCode_ACU(settingsObj?.dataIsolationCode || globalMeta_ACU?.activeIsolationCode || '');
-        persistSettingsToStorage_ACU(settingsObj, code);
+        persistSettingsToStorage_ACU(settingsObj, '');
     }
     return normalizedPresetName;
 }
@@ -2347,7 +2257,7 @@ export function setGlobalPlotEnabled_ACU(modeEnabled: boolean): boolean {
 
     settings_ACU.plotSettings.enabled = enabled;
     globalMeta_ACU.plotEnabledGlobal = enabled;
-    saveGlobalMeta_ACU();
+    saveGlobalMeta_ACU({ bypassWriteGate: true });
     return enabled;
 }
 
@@ -2366,7 +2276,7 @@ export function setZeroTkOccupyMode_ACU(modeEnabled: boolean) {
     const cfg = getCurrentWorldbookConfig_ACU();
     cfg.zeroTkOccupyMode = enabled;
     cfg.outlineEntryEnabled = !enabled;
-    saveGlobalMeta_ACU();
+    saveGlobalMeta_ACU({ bypassWriteGate: true });
     saveSettings_ACU();
 }
 
@@ -2495,9 +2405,20 @@ export function applyCombinedSettingsImport_ACU(combinedData: any): string[] {
     return modifiedFields;
 }
 
+// 单向注册全局元信息写入门禁（所有直接调用 saveGlobalMeta_ACU 的服务共享同一首写核对与读锁定守卫）
+if (typeof setGlobalMetaWriteGateHandler_ACU === 'function') {
+    setGlobalMetaWriteGateHandler_ACU(() => {
+        const blocked = checkSettingsWriteGate_ACU();
+        if (blocked) {
+            logWarn_ACU('[GlobalMeta] 全局元信息保存已被写入门禁阻止:', blocked.error || blocked.warning || blocked.code);
+            return false;
+        }
+        return true;
+    });
+}
+
 // re-export data 层基础设施（供 presentation 层通过 service 层访问，避免 presentation→data 直接依赖）
 export { getConfigStorage_ACU, persistTavernSettings_ACU } from '../../data/storage/tavern-storage';
 export { saveCurrentProfileTemplate_ACU } from '../../data/repositories/profile-repo';
-export { getDataIsolationHistory_ACU, removeDataIsolationHistory_ACU } from '../../data/repositories/isolation-repo';
 export { getCurrentSettingsLoadBaseline_ACU } from './settings-server-sync';
 export { getSettingsLoadReadinessSnapshot_ACU } from '../../shared/settings-load-readiness';

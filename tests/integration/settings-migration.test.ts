@@ -72,14 +72,15 @@ import {
 } from '../../src/data/repositories/profile-repo';
 
 import {
-  normalizeDataIsolationHistory_ACU,
-  addDataIsolationHistory_ACU,
-  ensureProfileExists_ACU,
-} from '../../src/data/repositories/isolation-repo';
+  _resetSettingsLoadReadinessForTests_ACU,
+  setSettingsStorageReadyForSave_ACU,
+} from '../../src/shared/settings-load-readiness';
 
 beforeEach(() => {
   vi.clearAllMocks();
   mockStore._clear();
+  _resetSettingsLoadReadinessForTests_ACU();
+  setSettingsStorageReadyForSave_ACU(true);
   // 重置 globalMeta
   globalMeta_ACU.version = 1;
   globalMeta_ACU.activeIsolationCode = '';
@@ -89,7 +90,7 @@ beforeEach(() => {
 
 describe('I6: 设置加载与迁移', () => {
   describe('旧版设置 → Profile 迁移', () => {
-    it('旧版设置写入存储 → loadGlobalMeta → 读取正确', () => {
+    it('旧版 globalMeta 残留旧标识 → loadGlobalMeta 时忽略旧 activeIsolationCode', () => {
       const legacyMeta = {
         version: 1,
         activeIsolationCode: 'code_1',
@@ -100,7 +101,7 @@ describe('I6: 设置加载与迁移', () => {
 
       loadGlobalMeta_ACU();
 
-      expect(globalMeta_ACU.activeIsolationCode).toBe('code_1');
+      expect(globalMeta_ACU.activeIsolationCode).toBe('');
       expect(globalMeta_ACU.isolationCodeList).toEqual(['code_1', 'code_2']);
     });
 
@@ -136,57 +137,8 @@ describe('I6: 设置加载与迁移', () => {
     });
   });
 
-  describe('隔离历史管理', () => {
-    it('添加 → 规范化 → 保存 → 重新加载 → 一致', () => {
-      addDataIsolationHistory_ACU('code_1');
-      addDataIsolationHistory_ACU('code_2');
-      addDataIsolationHistory_ACU('code_1'); // 重复添加，应移到头部
-
-      expect(globalMeta_ACU.isolationCodeList[0]).toBe('code_1');
-      expect(globalMeta_ACU.isolationCodeList.filter((x: string) => x === 'code_1').length).toBe(1);
-
-      // 保存
-      saveGlobalMeta_ACU();
-
-      // 重新加载
-      loadGlobalMeta_ACU();
-      expect(globalMeta_ACU.isolationCodeList).toContain('code_1');
-      expect(globalMeta_ACU.isolationCodeList).toContain('code_2');
-    });
-
-    it('规范化去重和截断', () => {
-      globalMeta_ACU.isolationCodeList = ['a', 'b', 'a', 'c', '', '  ', 'd'];
-      const result = normalizeDataIsolationHistory_ACU();
-      expect(result).toEqual(['a', 'b', 'c', 'd']);
-    });
-  });
-
-  describe('ensureProfileExists — Profile 创建', () => {
-    it('无 Profile 时自动创建', () => {
-      ensureProfileExists_ACU('new_code');
-
-      const settings = readProfileSettingsFromStorage_ACU('new_code');
-      expect(settings).not.toBeNull();
-      expect(settings.dataIsolationCode).toBe('new_code');
-
-      const template = readProfileTemplateFromStorage_ACU('new_code');
-      expect(template).not.toBeNull();
-    });
-
-    it('已有 Profile 时不覆盖', () => {
-      writeProfileSettingsToStorage_ACU('existing', { theme: 'light', dataIsolationCode: 'existing' });
-      writeProfileTemplateToStorage_ACU('existing', '{"custom":true}');
-
-      ensureProfileExists_ACU('existing');
-
-      const settings = readProfileSettingsFromStorage_ACU('existing');
-      expect(settings.theme).toBe('light'); // 未被覆盖
-    });
-  });
-
-  describe('完整迁移链路', () => {
-    it('旧版设置 → 创建 Profile → 添加历史 → 保存 → 重新加载 → 一致', () => {
-      // 1. 模拟旧版设置
+  describe('完整迁移链路（固定迁入默认配置档）', () => {
+    it('旧版设置清洗后写入默认 Profile → 保存 globalMeta → 重新加载 → 一致', () => {
       const legacySettings = {
         theme: 'dark',
         dataIsolationCode: 'legacy_code',
@@ -194,27 +146,22 @@ describe('I6: 设置加载与迁移', () => {
         dataIsolationEnabled: true,
       };
 
-      // 2. 清洗并写入 Profile
       const sanitized = sanitizeSettingsForProfileSave_ACU(legacySettings);
-      sanitized.dataIsolationCode = 'legacy_code';
-      writeProfileSettingsToStorage_ACU('legacy_code', sanitized);
+      sanitized.dataIsolationCode = '';
+      writeProfileSettingsToStorage_ACU('', sanitized);
 
-      // 3. 迁移隔离历史
-      globalMeta_ACU.isolationCodeList = legacySettings.dataIsolationHistory;
-      globalMeta_ACU.activeIsolationCode = 'legacy_code';
-      normalizeDataIsolationHistory_ACU();
+      globalMeta_ACU.activeIsolationCode = '';
       globalMeta_ACU.migratedLegacySingleStore = true;
       saveGlobalMeta_ACU();
 
-      // 4. 重新加载验证
       loadGlobalMeta_ACU();
-      expect(globalMeta_ACU.activeIsolationCode).toBe('legacy_code');
-      expect(globalMeta_ACU.isolationCodeList).toContain('legacy_code');
+      expect(globalMeta_ACU.activeIsolationCode).toBe('');
       expect(globalMeta_ACU.migratedLegacySingleStore).toBe(true);
 
-      const profileSettings = readProfileSettingsFromStorage_ACU('legacy_code');
+      const profileSettings = readProfileSettingsFromStorage_ACU('');
       expect(profileSettings.theme).toBe('dark');
-      expect(profileSettings.dataIsolationHistory).toBeUndefined(); // 已清洗
+      expect(profileSettings.dataIsolationCode).toBe('');
+      expect(profileSettings.dataIsolationHistory).toBeUndefined();
     });
   });
 });

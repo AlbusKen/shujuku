@@ -79,7 +79,6 @@ import {
   _reset_projectedPlotWorldbookScopeKey_ACU,
   loadSettings_ACU,
 } from '../../../src/service/settings/settings-service';
-import { _resetProfileRecoveryState_ACU } from '../../../src/service/settings/profile-recovery-state';
 
 describe('#88 空宿主根对象加载期零污染验证', () => {
   beforeEach(() => {
@@ -88,7 +87,6 @@ describe('#88 空宿主根对象加载期零污染验证', () => {
     _resetTavernStorageState_ACU();
     _resetSettingsSaveConfirm_ACU();
     _resetSettingsLoadReadinessForTests_ACU();
-    _resetProfileRecoveryState_ACU();
     _reset_projectedPlotWorldbookScopeKey_ACU();
   });
 
@@ -97,7 +95,6 @@ describe('#88 空宿主根对象加载期零污染验证', () => {
     _resetTavernStorageState_ACU();
     _resetSettingsSaveConfirm_ACU();
     _resetSettingsLoadReadinessForTests_ACU();
-    _resetProfileRecoveryState_ACU();
   });
 
   it('宿主 extension_settings 无 __userscripts 时，loadSettings_ACU 后不挂 __userscripts 且宿主保存调用 0 次', async () => {

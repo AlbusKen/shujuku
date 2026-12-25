@@ -80,30 +80,12 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
   localStorage.setItem(STORAGE_KEY, JSON.stringify({ uiTierV2: { tier: 'high' }, router: { activePageId: 'data-mgmt' } }));
 
   const settings = createSettings();
-  const isolationHistory = ['alpha', 'beta'];
   const saveSettings = vi.fn(() => ({ saved: true, storageType: 'memory' }));
   const applyTemplateScope = vi.fn(() => ({
     mode: 'chat_override',
-    isolationKey: settings.dataIsolationCode,
+    isolationKey: '',
     presetName: 'chat-template',
   }));
-  const switchIsolation = vi.fn(async (code: string) => {
-    settings.dataIsolationCode = code;
-    settings.dataIsolationEnabled = !!code;
-    if (code && !isolationHistory.includes(code)) isolationHistory.unshift(code);
-  });
-  const removeHistory = vi.fn((code: string) => {
-    const index = isolationHistory.indexOf(code);
-    if (index >= 0) isolationHistory.splice(index, 1);
-  });
-  const cleanupLegacyIsolation = vi.fn(async () => {
-    const removedCodes = [...isolationHistory];
-    isolationHistory.splice(0, isolationHistory.length);
-    settings.dataIsolationCode = '';
-    settings.dataIsolationEnabled = false;
-    return { removedCodes, failedCodes: [], switchedToDefault: true };
-  });
-  const deleteGenerated = vi.fn(async () => undefined);
   const deleteLocalDataWithScope = vi.fn(async (_mode: string, _start: number | null, _end: number | null, expectedPath?: 'purge' | 'range') => {
     if (expectedPath === 'purge') {
       return { path: 'purge' as const, result: { saved: true, clearedMessageCount: 2, removedMetadata: ['TavernDB_ACU_InternalSheetGuide'] } };
@@ -239,14 +221,8 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
   vi.doMock('../../../src/service/settings/settings-service', () => ({
     applyTemplateScopeForCurrentChat_ACU: applyTemplateScope,
     checkSettingsWritableForOperation_ACU: vi.fn(() => null),
-    getDataIsolationHistory_ACU: () => [...isolationHistory],
-    removeDataIsolationHistory_ACU: removeHistory,
     saveSettings_ACU: saveSettings,
-    switchIsolationProfile_ACU: switchIsolation,
     applyCombinedSettingsImport_ACU: vi.fn(() => ['charCardPrompt']),
-  }));
-  vi.doMock('../../../src/service/settings/legacy-isolation-cleanup-service', () => ({
-    cleanupLegacyIsolationProfiles_ACU: cleanupLegacyIsolation,
   }));
   vi.doMock('../../../src/service/chat/chat-service', async () => {
     const actual = await vi.importActual<any>('../../../src/service/chat/chat-service');
@@ -265,7 +241,6 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
     cleanupWorldbookEntriesAfterDataDeletion_ACU: cleanupWorldbook,
   }));
   vi.doMock('../../../src/service/worldbook/pipeline', () => ({
-    deleteAllGeneratedEntries_ACU: deleteGenerated,
     refreshMergedDataAndNotify_ACU: refreshMerged,
   }));
   vi.doMock('../../../src/service/template/template-preset-service', () => ({
@@ -313,10 +288,6 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
     settings,
     applyTemplateScope,
     saveSettings,
-    switchIsolation,
-    removeHistory,
-    cleanupLegacyIsolation,
-    deleteGenerated,
     deleteLocalDataWithScope,
     cleanupWorldbook,
     overrideLatest,
@@ -396,7 +367,8 @@ describe('DataMgmtPage', () => {
     expect(text).not.toContain('交火模式索引管理');
     expect(text).not.toContain('删除当前交火索引');
     expect(text).not.toContain('清空临时缓存');
-    expect(text).toContain('全局旧隔离标签清理');
+    expect(text).not.toContain('全局旧隔离标签清理');
+    expect(text).not.toContain('配置档找回');
 
     mount.__resetAcuV2MountForTests();
   });
@@ -449,41 +421,7 @@ describe('DataMgmtPage', () => {
     expect(cleanupPanel.textContent || '').toContain('保留数据层数');
     expect(cleanupPanel.textContent || '').not.toContain('删除当前标识本地数据');
     expect(cleanupPanel.textContent || '').toContain('恢复默认配置');
-    expect(cleanupPanel.textContent || '').toContain('全局旧隔离标签清理');
-
-    mount.__resetAcuV2MountForTests();
-  });
-
-  it('全局旧隔离标签清理确认前取消不会执行删除', async () => {
-    const { mount, cleanupLegacyIsolation } = await mountDataMgmtPage();
-
-    const button = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
-      .find(item => item.textContent?.includes('全局旧隔离标签清理'));
-    expect(button).not.toBeUndefined();
-    button!.click();
-    await new Promise(r => setTimeout(r, 0));
-    expect(document.querySelector('.acu-dialog-layer')?.textContent).toContain('alpha、beta');
-    expect(document.querySelector('.acu-dialog-layer')?.textContent).toContain('不会删除聊天正文');
-
-    await clickDialogButton('取消');
-    expect(cleanupLegacyIsolation).not.toHaveBeenCalled();
-
-    mount.__resetAcuV2MountForTests();
-  });
-
-  it('全局旧隔离标签清理确认后删除全部 Profile 并切换到默认数据', async () => {
-    const { mount, cleanupLegacyIsolation, settings } = await mountDataMgmtPage();
-
-    const button = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
-      .find(item => item.textContent?.includes('全局旧隔离标签清理'));
-    button!.click();
-    await clickDialogButton('清理旧隔离标签');
-    await new Promise(r => setTimeout(r, 0));
-
-    expect(cleanupLegacyIsolation).toHaveBeenCalledOnce();
-    expect(settings.dataIsolationCode).toBe('');
-    expect(settings.dataIsolationEnabled).toBe(false);
-    expect(toastText('success')).toContain('已清理 2 个旧隔离标签');
+    expect(cleanupPanel.textContent || '').not.toContain('全局旧隔离标签清理');
 
     mount.__resetAcuV2MountForTests();
   });
@@ -1128,36 +1066,13 @@ describe('DataMgmtPage', () => {
 
 
 
-  it('全页危险按钮仅包含删除所有本地数据和全局旧隔离标签清理', async () => {
+  it('全页危险按钮仅包含删除所有本地数据，不渲染配置档找回或旧隔离清理入口', async () => {
     const { mount } = await mountDataMgmtPage();
 
     const dangerButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-data-mgmt-page button.acu-btn--danger'));
-    expect(dangerButtons.map(button => button.textContent?.trim())).toEqual(['删除所有本地数据', '全局旧隔离标签清理']);
-
-    mount.__resetAcuV2MountForTests();
-  });
-
-  it('在 SHOW_LEGACY_DATA_MGMT_UI=false 下，存在待恢复配置档时条件性展示配置档找回卡片并可一键恢复', async () => {
-    const { mount, switchIsolation } = await mountDataMgmtPage();
-    const { setProfileRecoveryCodes_ACU, _resetProfileRecoveryState_ACU } = await import('../../../src/service/settings/profile-recovery-state');
-
+    expect(dangerButtons.map(button => button.textContent?.trim())).toEqual(['删除所有本地数据']);
     expect(document.querySelector('[data-testid="profile-recovery-panel"]')).toBeNull();
-    setProfileRecoveryCodes_ACU(['legacy-slot']);
-    await new Promise(r => setTimeout(r, 0));
 
-    const panel = document.querySelector('[data-testid="profile-recovery-panel"]') as HTMLElement | null;
-    expect(panel).not.toBeNull();
-    expect(panel!.textContent).toContain('配置档找回');
-    expect(panel!.textContent).toContain('legacy-slot');
-
-    const recoverButton = Array.from(panel!.querySelectorAll<HTMLButtonElement>('button'))
-      .find(button => button.textContent?.includes('切换并恢复'));
-    expect(recoverButton).toBeDefined();
-    recoverButton!.click();
-    await new Promise(r => setTimeout(r, 0));
-
-    expect(switchIsolation).toHaveBeenCalledWith('legacy-slot');
-    _resetProfileRecoveryState_ACU();
     mount.__resetAcuV2MountForTests();
   });
 });

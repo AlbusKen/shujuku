@@ -676,17 +676,13 @@ describe('shouldProcessPlotForGeneration_ACU', () => {
 
 // ═══ getCurrentIsolationKey_ACU ═══
 describe('getCurrentIsolationKey_ACU', () => {
-  it('隔离未启用时返回空字符串', () => {
+  it('无论设置中是否残留隔离标识字段，均恒返回空字符串', () => {
     _set_settings_ACU({ dataIsolationEnabled: false, dataIsolationCode: 'abc' });
     expect(getCurrentIsolationKey_ACU()).toBe('');
-  });
 
-  it('隔离启用时返回隔离码', () => {
     _set_settings_ACU({ dataIsolationEnabled: true, dataIsolationCode: 'test_code' });
-    expect(getCurrentIsolationKey_ACU()).toBe('test_code');
-  });
+    expect(getCurrentIsolationKey_ACU()).toBe('');
 
-  it('隔离启用但隔离码为空时返回空字符串', () => {
     _set_settings_ACU({ dataIsolationEnabled: true, dataIsolationCode: '' });
     expect(getCurrentIsolationKey_ACU()).toBe('');
   });

@@ -729,9 +729,8 @@ import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
   }
 
   export function getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly = false } = {}) {
-      const code = normalizeIsolationCode_ACU(settings_ACU?.dataIsolationCode || '');
       const previousTemplate = TABLE_TEMPLATE_ACU;
-      const savedTemplate = readProfileTemplateFromStorage_ACU(code);
+      const savedTemplate = readProfileTemplateFromStorage_ACU('');
       const source = savedTemplate || DEFAULT_TABLE_TEMPLATE_ACU;
       let snapshot = sanitizeTemplateSnapshotForChat_ACU(readOnly
           ? parseReadableSheetSource_ACU(source)

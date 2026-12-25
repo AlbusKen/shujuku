@@ -158,13 +158,11 @@ import {
 import * as tavernStorageModule from '../../src/data/storage/tavern-storage';
 import { _resetSettingsSaveConfirm_ACU } from '../../src/data/storage/settings-save-confirm';
 import { globalMeta_ACU } from '../../src/data/repositories/profile-repo';
-import { ensureProfileExists_ACU } from '../../src/data/repositories/isolation-repo';
 import { settings_ACU } from '../../src/service/runtime/state-manager';
 import * as settingsServiceModule from '../../src/service/settings/settings-service';
 import {
   loadSettings_ACU,
   saveSettings_ACU,
-  switchIsolationProfile_ACU,
 } from '../../src/service/settings/settings-service';
 import {
   applyTemplateSnapshotToScope_ACU,
@@ -536,12 +534,7 @@ describe('步骤 1（J）配置读取可靠性：真实 tavern-storage + 真实�
     expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
     expect(isProfileTemplateReadFailed_ACU('')).toBe(true);
 
-    // 4. 路径三：ensureProfileExists_ACU 不写入且明确报错
-    expect(() => ensureProfileExists_ACU('', { seedFromCurrent: true, settings: settings_ACU })).toThrow();
-    expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
-    await expect(switchIsolationProfile_ACU('other_profile')).rejects.toThrow();
-
-    // 5. 路径四：应用全局模板被阻止，且不先修改当前聊天
+    // 4. 路径三：应用全局模板被阻止，且不先修改当前聊天
     mockChatState.chat = [{ is_user: false, mes: 'hello', TavernDB_ACU_ScopedConfig: { version: 1 } }];
     const chatBeforeApply = JSON.stringify(mockChatState.chat);
     const applyRes = await applyTemplateSnapshotToScope_ACU(VALID_TEMPLATE_B, {
@@ -675,10 +668,44 @@ describe('步骤 1（J）配置读取可靠性：真实 tavern-storage + 真实�
     await ensureConfigIdbCacheLoaded_ACU();
 
     expect(() => loadSettings_ACU()).not.toThrow();
-    // 已有旧键中的历史标识被照常迁移，但因另一旧键读不到，绝不标为已迁移也不删除旧键
-    expect(globalMeta_ACU.isolationCodeList).toContain('legacy_hist_code');
+    // 另一旧键因本地副本不可用而读不到时，绝不标为已迁移也不删除旧键，也不再导入旧隔离历史
+    expect(globalMeta_ACU.isolationCodeList).toEqual([]);
     expect(globalMeta_ACU.migratedLegacySingleStore).toBe(false);
     expect(ns[STORAGE_KEY_ALL_SETTINGS_ACU]).toBeDefined();
+    expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_ALL_SETTINGS_ACU)).toBe(false);
+    expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_CUSTOM_TEMPLATE_ACU)).toBe(false);
+  });
+
+  it('场景 1d：旧版设置键因 IDB 失败读不到时，即使酒馆已有旧版模板且默认模板空白也不迁模板、不删旧键、不标已迁移', async () => {
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: false,
+      }),
+      [getProfileSettingsKey_ACU('')]: JSON.stringify({
+        dataIsolationCode: '',
+        apiPresets: [{ name: '现有预设' }],
+      }),
+      // 酒馆中默认模板为纯空白字符串（视为缺失，不会在阶段 1 触发 IDB 读失败），
+      // 旧版模板在酒馆中可见，而旧版设置键缺失且 IDB 失败导致 legacySettingsUnreadable=true
+      [getProfileTemplateKey_ACU('')]: '   ',
+      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: VALID_TEMPLATE_B,
+    });
+
+    const idb = createFakeIdbController([
+      [STORAGE_KEY_ALL_SETTINGS_ACU, JSON.stringify({ dataIsolationCode: 'old_tag', autoUpdateFrequency: 9 })],
+    ]);
+    idb.mode = 'open-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    expect(() => loadSettings_ACU()).not.toThrow();
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe('   ');
+    expect(ns[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBe(VALID_TEMPLATE_B);
+    expect(globalMeta_ACU.migratedLegacySingleStore).toBe(false);
     expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_ALL_SETTINGS_ACU)).toBe(false);
     expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_CUSTOM_TEMPLATE_ACU)).toBe(false);
   });

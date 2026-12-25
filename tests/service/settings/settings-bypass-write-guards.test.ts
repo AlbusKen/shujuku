@@ -184,7 +184,7 @@ describe('#88 旁路写入门禁', () => {
 
     it('当前配置档处于模板读取失败隔离态时，不调用 saveCurrentProfileTemplate_ACU', () => {
       setSettingsStorageReadyForSave_ACU(true);
-      markProfileTemplateReadFailed_ACU('slot-a');
+      markProfileTemplateReadFailed_ACU('');
 
       expect(getTemplateSheetKeys_ACU()).toEqual(['sheet_b', 'sheet_a']);
       expect(mockSaveCurrentProfileTemplate).not.toHaveBeenCalled();

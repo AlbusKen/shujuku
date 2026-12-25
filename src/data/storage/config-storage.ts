@@ -19,14 +19,13 @@ import { readConfigObject_ACU, writeConfigItem_ACU } from './config-read';
 
 /**
  * 纯数据层的 settings 持久化（只做写存储，不做业务编排）
- * @param settingsObj 要持久化的 settings 对象（由调用方传入）
- * @param isolationCode 已规范化的隔离码（由 service 层传入）
+ * 固定写入默认配置档（''），忽略任何旧隔离标识参数。
  */
-export function persistSettingsToStorage_ACU(settingsObj?: any, isolationCode?: string): boolean {
+export function persistSettingsToStorage_ACU(settingsObj?: any, _isolationCode?: string): boolean {
     try {
         if (!settingsObj) return false;
         const store = getConfigStorage_ACU();
-        const code = isolationCode ?? '';
+        const code = '';
         readConfigObject_ACU(store, getProfileSettingsKey_ACU(code));
         const payloadObj = sanitizeSettingsForProfileSave_ACU(settingsObj);
         payloadObj.dataIsolationCode = code;
