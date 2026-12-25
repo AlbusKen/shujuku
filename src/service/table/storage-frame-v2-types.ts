@@ -745,6 +745,12 @@ export interface TableSheetLifecycleEntryV2_ACU {
   /** 最后一条可见性 timeline 事件的 afterSeq（frame 内排序）。 */
   lastTimelineAfterSeq?: number;
   /**
+   * 只读内存派生序号（不落盘）：表示本次生命周期推导按实际回放遍历顺序处理到最近一次
+   * sheet_hide 事件时的严格单调序号（越大表示越晚隐藏）。
+   * 仅在同一份 lifecycle 推导结果内可直接比较；跨两次推导合并时须先归一化基准。
+   */
+  lastHideOrder?: number;
+  /**
    * 最后一条 hide timeline checkpoint 的 createdAt（毫秒时间戳；S3-4 休眠时间展示）。
    * 仅 hide 归并时从 checkpoint.createdAt 附带；历史 checkpoint 缺失时不填充。
    */

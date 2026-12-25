@@ -1036,11 +1036,12 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
     ? frameRefs.findIndex(ref => ref.messageIndex === transitionRef.messageIndex)
     : -1;
   const baseFrameIndex = transitionBaseIndex >= 0 ? transitionBaseIndex : fullCheckpointBaseIndex;
+  const hideOrderCounter = { value: 0 };
   if (!transitionRef && baseFrameIndex > 0) {
     // full 快照对 active 集合权威，对 hidden 集合不权威：hide 的数据按设计只存在于
     // hide checkpoint，不进 full checkpoint.data。基底之前因此只回收 hide 证据
     // （含 restoreSourceData，compaction 迁移隐藏表依赖它），不参与活跃表同名归并。
-    collectHiddenLifecycleEntriesBeforeBase_ACU(frameRefs, baseFrameIndex, statusBySheetKey);
+    collectHiddenLifecycleEntriesBeforeBase_ACU(frameRefs, baseFrameIndex, statusBySheetKey, hideOrderCounter);
   }
 
   for (let frameIndex = Math.max(0, baseFrameIndex); frameIndex < frameRefs.length; frameIndex += 1) {
@@ -1146,6 +1147,8 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
         lastTimelineAfterSeq: timeline.afterSeq,
       };
       if (kind === 'sheet_hide') {
+        hideOrderCounter.value += 1;
+        entry.lastHideOrder = hideOrderCounter.value;
         if (checkpoint.data && typeof checkpoint.data === 'object' && !Array.isArray(checkpoint.data)) {
           entry.restoreSourceData = deepClone_ACU(checkpoint.data);
           attachHideProvenance_ACU(entry, checkpoint);
@@ -1226,6 +1229,7 @@ function collectHiddenLifecycleEntriesBeforeBase_ACU(
   frameRefs: V2FrameRef_ACU[],
   baseFrameIndex: number,
   statusBySheetKey: Record<string, TableSheetLifecycleEntryV2_ACU>,
+  hideOrderCounter: { value: number },
 ): void {
   for (let index = 0; index < baseFrameIndex; index += 1) {
     const ref = frameRefs[index];
@@ -1248,11 +1252,13 @@ function collectHiddenLifecycleEntriesBeforeBase_ACU(
         continue;
       }
       if (timeline.afterSeq === undefined || !Number.isInteger(timeline.afterSeq) || timeline.afterSeq < 0) continue;
+      hideOrderCounter.value += 1;
       const entry: TableSheetLifecycleEntryV2_ACU = {
         status: 'hidden',
         lastTimelineKind: 'sheet_hide',
         lastTimelineMessageIndex: ref.messageIndex,
         lastTimelineAfterSeq: timeline.afterSeq,
+        lastHideOrder: hideOrderCounter.value,
       };
       if (checkpoint.data && typeof checkpoint.data === 'object' && !Array.isArray(checkpoint.data)) {
         entry.restoreSourceData = deepClone_ACU(checkpoint.data);
@@ -1261,6 +1267,73 @@ function collectHiddenLifecycleEntriesBeforeBase_ACU(
       statusBySheetKey[sheetKey] = entry;
     }
   }
+}
+
+/**
+ * 隐藏表先后顺序的唯一共用比较规则（返回负数表示 left 更早隐藏，正数表示 left 更晚隐藏）。
+ * 协调层、提交层与各迁移处均通过本函数或其薄封装判断顺序，避免各自实现分叉。
+ *
+ * 优先级：
+ * 1. 同一份生命周期推导按实际回放遍历顺序生成的 `lastHideOrder`（可区分同楼、同 afterSeq、同毫秒）；
+ * 2. 若缺 `lastHideOrder`（如手工构造或仅含时间线元数据的条目），依次按 `lastTimelineMessageIndex`、
+ *    `lastTimelineAfterSeq`、`lastTimelineCreatedAt` 升序兜底；
+ * 3. 仍无法区分时按表键字典序升序确定性兜底（旧聊天已压缩且先后丢失时，经 ordinal/表键稳定选一张，其余保持隐藏）。
+ */
+export function compareHiddenSheetLifecycleOrder_ACU(
+  leftKey: string,
+  leftEntry: TableSheetLifecycleEntryV2_ACU | undefined,
+  rightKey: string,
+  rightEntry: TableSheetLifecycleEntryV2_ACU | undefined,
+): number {
+  const leftOrder = leftEntry?.lastHideOrder;
+  const rightOrder = rightEntry?.lastHideOrder;
+  const hasLeftOrder = typeof leftOrder === 'number' && Number.isFinite(leftOrder);
+  const hasRightOrder = typeof rightOrder === 'number' && Number.isFinite(rightOrder);
+  if (hasLeftOrder && hasRightOrder && leftOrder !== rightOrder) {
+    return leftOrder - rightOrder;
+  }
+
+  const compareOptionalFinite = (left: number | undefined, right: number | undefined): number => {
+    const hasLeft = typeof left === 'number' && Number.isFinite(left);
+    const hasRight = typeof right === 'number' && Number.isFinite(right);
+    if (hasLeft && hasRight && left !== right) return left - right;
+    if (hasLeft !== hasRight) return hasLeft ? 1 : -1;
+    return 0;
+  };
+
+  const byMsg = compareOptionalFinite(leftEntry?.lastTimelineMessageIndex, rightEntry?.lastTimelineMessageIndex);
+  if (byMsg !== 0) return byMsg;
+
+  const bySeq = compareOptionalFinite(leftEntry?.lastTimelineAfterSeq, rightEntry?.lastTimelineAfterSeq);
+  if (bySeq !== 0) return bySeq;
+
+  const byCreatedAt = compareOptionalFinite(leftEntry?.lastTimelineCreatedAt, rightEntry?.lastTimelineCreatedAt);
+  if (byCreatedAt !== 0) return byCreatedAt;
+
+  return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+}
+
+/** 按隐藏先后（从最早到最近）排序隐藏表键；不修改输入数组。 */
+export function sortHiddenSheetKeysByHideOrder_ACU(
+  sheetKeys: readonly string[],
+  statusBySheetKey: Readonly<Record<string, TableSheetLifecycleEntryV2_ACU | undefined>>,
+): string[] {
+  return [...sheetKeys].sort((leftKey, rightKey) => compareHiddenSheetLifecycleOrder_ACU(
+    leftKey,
+    statusBySheetKey[leftKey],
+    rightKey,
+    statusBySheetKey[rightKey],
+  ));
+}
+
+/** 从候选隐藏表键中选出最近一次隐藏的表键（使用唯一共用比较规则）。 */
+export function pickLatestHiddenSheetKey_ACU(
+  sheetKeys: readonly string[],
+  statusBySheetKey: Readonly<Record<string, TableSheetLifecycleEntryV2_ACU | undefined>>,
+): string | undefined {
+  if (sheetKeys.length === 0) return undefined;
+  const ordered = sortHiddenSheetKeysByHideOrder_ACU(sheetKeys, statusBySheetKey);
+  return ordered[ordered.length - 1];
 }
 
 

@@ -10,6 +10,7 @@ import { hydrateTableDataStrict_ACU } from '../table/sqlite-template-validation'
 import { normalizeTemplateRowIds_ACU } from './template-row-id-normalizer';
 import type { StorageMode } from '../../shared/table-storage-provider';
 import type { TableSheetLifecycleProjectionV2_ACU } from '../table/storage-frame-v2-types';
+import { pickLatestHiddenSheetKey_ACU } from '../table/storage-frame-v2-replay';
 
 export interface ChatTemplateReconcileInput_ACU {
   baselineData: TableDataObject_ACU;
@@ -126,12 +127,28 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
   }
   // 休眠来源与基线同一契约：SQLite 下补齐缺失 DDL。无法生成时不新增阻断，由实际被认领的恢复路径报告具体错误。
   if (input.storageMode !== 'native') applyMissingDdlFallback_ACU(hiddenData, '休眠表');
-  mergeLegacySheetIdentities_ACU(hiddenData, undefined, {
-    distinctCurrentNames: new Set(templateByName.keys()),
-  });
-  const hiddenByName = new Map(listSheets_ACU(hiddenData).map(([key, sheet]) => [canonicalizeDisplayName_ACU(sheet.name), { key, sheet }]));
-  const claimedHiddenKeys = new Set([...templateByName.keys()]
-    .map(name => hiddenByName.get(name)?.key).filter((key): key is string => !!key));
+  // K5：同名隐藏表不再合并，按表键各自保留；命中多张时仅恢复最近一次隐藏的那张，其余保持隐藏。
+  const hiddenStatusByKey = input.lifecycle?.statusBySheetKey || {};
+  const hiddenEntriesByName = new Map<string, SheetEntry_ACU[]>();
+  for (const [key, sheet] of listSheets_ACU(hiddenData)) {
+    const canonical = canonicalizeDisplayName_ACU(sheet.name);
+    if (!canonical) continue;
+    const list = hiddenEntriesByName.get(canonical) || [];
+    list.push({ key, sheet });
+    hiddenEntriesByName.set(canonical, list);
+  }
+  const pickLatestHiddenEntry = (entries: readonly SheetEntry_ACU[] | undefined): SheetEntry_ACU | undefined => {
+    if (!entries || entries.length === 0) return undefined;
+    if (entries.length === 1) return entries[0];
+    const latestKey = pickLatestHiddenSheetKey_ACU(entries.map(item => item.key), hiddenStatusByKey);
+    return entries.find(item => item.key === latestKey) ?? entries[entries.length - 1];
+  };
+  // 任一模板表按当前名覆盖的全部同名隐藏表（包括未被选中的较早同名隐藏表）均记为已占用，
+  // 防止未选中的同名隐藏表被同一模板里的另一张表借历史别名误认领。
+  const claimedHiddenKeys = new Set<string>();
+  for (const name of templateByName.keys()) {
+    for (const item of hiddenEntriesByName.get(name) || []) claimedHiddenKeys.add(item.key);
+  }
 
   const matchedKeys = new Set<string>();
   const rebaseKeys = new Set<string>();
@@ -161,8 +178,10 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       previous = aliasMatches[0];
     }
     if (!previous) {
-      const hidden = hiddenByName.get(canonicalName)
-        ?? findExplicitTableAliasMatches_ACU(templateEntry.sheet, hiddenData, claimedHiddenKeys)[0];
+      const exactHiddenMatches = hiddenEntriesByName.get(canonicalName);
+      const hidden = exactHiddenMatches?.length
+        ? pickLatestHiddenEntry(exactHiddenMatches)
+        : pickLatestHiddenEntry(findExplicitTableAliasMatches_ACU(templateEntry.sheet, hiddenData, claimedHiddenKeys));
       if (hidden) {
         try {
           const restored = reconcileMatchedSheet_ACU(
@@ -172,6 +191,11 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
           candidateData[hidden.key] = restored.sheet;
           revealKeys.add(hidden.key);
           claimedHiddenKeys.add(hidden.key);
+          // 选中的隐藏表若存在其他同名隐藏表，全部标为已占用，避免被同模板其他表误认领。
+          const hiddenCanonicalName = canonicalizeDisplayName_ACU(hidden.sheet.name);
+          for (const sibling of hiddenEntriesByName.get(hiddenCanonicalName) || []) {
+            claimedHiddenKeys.add(sibling.key);
+          }
           audit.push(restored.audit);
         } catch (error: any) {
           blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」无法恢复：${error?.message || String(error)}`);

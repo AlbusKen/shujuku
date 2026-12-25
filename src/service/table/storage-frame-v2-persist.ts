@@ -20,7 +20,7 @@ import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
 import type { IsolationConfig_ACU } from '../../data/models/chat-message-data';
 import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
-import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
+import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, pickLatestHiddenSheetKey_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
 import { formatCanonicalRowIssues_ACU, normalizeCanonicalTableRows_ACU } from '../../shared/canonical-row-normalizer';
 import { createSheetInsertPlan, generateDDL, validateDDLTextAgainstHeaders_ACU } from '../../data/sqlite/schema-mapper';
@@ -3122,15 +3122,26 @@ async function resolveRevealSource_ACU(
       const entry = logical.lifecycle.statusBySheetKey[key];
       if (entry?.status === 'hidden' && entry.restoreSourceData) hiddenData[key] = entry.restoreSourceData;
     }
+    if (Object.prototype.hasOwnProperty.call(hiddenData, sheetKey)) {
+      return {
+        status: 'resolved',
+        sheetKey,
+        sourceSheetKeys: [sheetKey],
+        sheetData: deepClone_ACU(hiddenData[sheetKey]) as Sheet_ACU,
+        sourceKind: 'current_sheet_checkpoint',
+        messageIndex: logical.lifecycle.statusBySheetKey[sheetKey]?.lastTimelineMessageIndex ?? maxMessageIndex,
+      };
+    }
     const keys = findLogicalHistorySheetKeys_ACU(hiddenData, sheetKey, logical.definition);
     if (keys.length) {
-      const restored = Object.fromEntries(keys.map(key => [key, deepClone_ACU(hiddenData[key])])) as TableDataObject_ACU;
-      mergeLegacySheetIdentities_ACU(restored, [sheetKey]);
-      const key = Object.keys(restored)[0];
+      const chosenKey = pickLatestHiddenSheetKey_ACU(keys, logical.lifecycle.statusBySheetKey)!;
       return {
-        status: 'resolved', sheetKey: key, sourceSheetKeys: keys, sheetData: restored[key] as Sheet_ACU,
+        status: 'resolved',
+        sheetKey: chosenKey,
+        sourceSheetKeys: [chosenKey],
+        sheetData: deepClone_ACU(hiddenData[chosenKey]) as Sheet_ACU,
         sourceKind: 'current_sheet_checkpoint',
-        messageIndex: logical.lifecycle.statusBySheetKey[key]?.lastTimelineMessageIndex ?? maxMessageIndex,
+        messageIndex: logical.lifecycle.statusBySheetKey[chosenKey]?.lastTimelineMessageIndex ?? maxMessageIndex,
       };
     }
   }

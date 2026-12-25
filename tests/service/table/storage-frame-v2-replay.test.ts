@@ -13,7 +13,7 @@ vi.mock('../../../src/shared/utils', async () => {
   return { ...actual, logWarn_ACU: mockLogWarn };
 });
 
-import { applyTableOperationV2_ACU, applyTablePatchV2_ACU, clearLiveReplayCache_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, flushPendingCompatTransitionFixations_ACU, loadTableStateFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, loadTableStatesAtBoundariesFromFramesV2Detailed_ACU, replayWithLegacyTolerances_ACU, V2ReplayAbortedError_ACU } from '../../../src/service/table/storage-frame-v2-replay';
+import { applyTableOperationV2_ACU, applyTablePatchV2_ACU, clearLiveReplayCache_ACU, collectScheduleSummaryFromFramesV2_ACU, compareHiddenSheetLifecycleOrder_ACU, deriveSheetLifecycleFromFramesV2_ACU, flushPendingCompatTransitionFixations_ACU, loadTableStateFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, loadTableStatesAtBoundariesFromFramesV2Detailed_ACU, pickLatestHiddenSheetKey_ACU, replayWithLegacyTolerances_ACU, sortHiddenSheetKeysByHideOrder_ACU, V2ReplayAbortedError_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 import { buildSheetSchemaMigrationOperation_ACU, buildSheetSchemaMigrationOperationV2_ACU } from '../../../src/service/table/table-schema-migration';
 import { applySqlEditsToTableDataSnapshot_ACU } from '../../../src/service/table/sql-table-service';
 import { _set_independentTableStates_ACU, independentTableStates_ACU } from '../../../src/service/runtime/state-manager';
@@ -6996,5 +6996,109 @@ describe('deriveSheetLifecycleFromFramesV2_ACU：同名隐藏表与活跃表并�
     });
     expect(Object.keys(isolatedReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_a']);
     expect(isolatedReplay!.data.sheet_a.content).toEqual(activeA.content);
+  });
+
+  it('K5：deriveSheetLifecycleFromFramesV2_ACU 按实际回放遍历顺序产出 lastHideOrder（覆盖基底前与同楼同 afterSeq 同毫秒），且 hiddenSheetKeys 仍按字典序', () => {
+    const hPre = makeRoleSheet('sheet_z_pre', [['1', '基底前隐藏']]);
+    const hSame1 = makeRoleSheet('sheet_m_same1', [['1', '同毫秒1']]);
+    const hSame2 = makeRoleSheet('sheet_a_same2', [['1', '同毫秒2']]);
+    const bag = {
+      uid: 'sheet_bag',
+      name: '背包',
+      content: [['row_id', '物品'], ['1', '木剑']],
+      sourceData: {},
+      updateConfig: {},
+      exportConfig: {},
+      orderNo: 1,
+    } as any;
+
+    const chat = [
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_z_pre: hPre, sheet_bag: bag },
+        },
+      }),
+      makeAiFrame({
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 500,
+            reason: 'schema_change',
+            sheetKey: 'sheet_z_pre',
+            data: hPre,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }),
+      // 新的 full checkpoint 成为回放基底；基底之前的 sheet_z_pre 仍需回收并排在基底之后隐藏的表前面
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 600,
+          reason: 'compaction',
+          data: { mate: { type: 'acu', version: 1 }, sheet_bag: bag },
+        },
+      }),
+      // 同楼、同 afterSeq=0、同 createdAt=700 的两次隐藏
+      makeAiFrame({
+        sheetTimelineEvents: [
+          {
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 700,
+              reason: 'schema_change',
+              sheetKey: 'sheet_m_same1',
+              data: hSame1,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 3, afterSeq: 0 },
+            },
+          },
+          {
+            ordinal: 1,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 700,
+              reason: 'schema_change',
+              sheetKey: 'sheet_a_same2',
+              data: hSame2,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 3, afterSeq: 0 },
+            },
+          },
+        ],
+      }),
+    ];
+
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, '');
+    // hiddenSheetKeys 对外保持字典序
+    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_a_same2', 'sheet_m_same1', 'sheet_z_pre']);
+    // lastHideOrder 按实际回放遍历严格递增
+    expect(lifecycle.statusBySheetKey.sheet_z_pre?.lastHideOrder).toBe(1);
+    expect(lifecycle.statusBySheetKey.sheet_m_same1?.lastHideOrder).toBe(2);
+    expect(lifecycle.statusBySheetKey.sheet_a_same2?.lastHideOrder).toBe(3);
+
+    expect(sortHiddenSheetKeysByHideOrder_ACU(lifecycle.hiddenSheetKeys, lifecycle.statusBySheetKey)).toEqual([
+      'sheet_z_pre',
+      'sheet_m_same1',
+      'sheet_a_same2',
+    ]);
+    expect(pickLatestHiddenSheetKey_ACU(lifecycle.hiddenSheetKeys, lifecycle.statusBySheetKey)).toBe('sheet_a_same2');
+
+    // 无 lastHideOrder 时的兜底顺序：messageIndex -> afterSeq -> createdAt -> 表键字典序
+    expect(compareHiddenSheetLifecycleOrder_ACU(
+      'sheet_z',
+      { status: 'hidden', lastTimelineMessageIndex: 1, lastTimelineAfterSeq: 0, lastTimelineCreatedAt: 10 },
+      'sheet_a',
+      { status: 'hidden', lastTimelineMessageIndex: 2, lastTimelineAfterSeq: 0, lastTimelineCreatedAt: 5 },
+    )).toBeLessThan(0);
+    expect(compareHiddenSheetLifecycleOrder_ACU(
+      'sheet_a',
+      { status: 'hidden' },
+      'sheet_z',
+      { status: 'hidden' },
+    )).toBeLessThan(0);
   });
 });
