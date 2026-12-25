@@ -37,7 +37,7 @@ import { getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFrom
 import { planManualCatchUpWaves_ACU, type ManualCatchUpPlan_ACU } from './manual-fill-planner';
 import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/message-handler';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU } from './storage-frame-v2-types';
-import type { ITableStorageProvider, SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
+import type { ITableStorageProvider, SqlTableApplyScope_ACU, SqlWasmRecoveryOptions_ACU } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { rebindSheetKeysThroughTableAliasesDetailed_ACU, SheetTableAliasResolutionError_ACU } from '../../shared/sql-read-resolver';
 import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
@@ -101,7 +101,8 @@ import {
 import { buildGuidedBaseDataFromSheetGuide_ACU, getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
-import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
+import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
+import { isSqliteWasmCrashError_ACU } from '../../data/sqlite/sqlite-engine';
 import { hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
 import { createDetachedSqlTableService_ACU, ensureStorageProviderReady_ACU, getStorageProvider, reloadStorageProvider } from './table-storage-strategy';
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
@@ -712,6 +713,8 @@ export interface GroupFillJob_ACU {
     isImportMode?: boolean;
     /** AI 请求发起前锁定的提交作用域；后续不得重新读取全局当前聊天。 */
     chatKey?: string;
+    /** 与 SqlTableService._captureChatScope_ACU 同口径的原始聊天标识（空串不兜底为 'current-chat'）。 */
+    sqlChatKey?: string;
     isolationKey?: string;
     /** detached Swipe 候选视图的聊天数组，用于隔离飞行模式 hiddenRowIds 投影。 */
     chatOverride?: any[];
@@ -744,10 +747,40 @@ export interface UnifiedApplyAttempt_ACU {
 
 interface FillExecutionScope_ACU {
     chatKey: string;
+    sqlChatKey: string;
     isolationKey: string;
     promptMessages: any[];
     templateScope: TemplateScope_ACU;
     sqlApplyScope?: SqlTableApplyScope_ACU;
+}
+
+/** 与 SqlTableService.captureCurrentSqlTableChatScope_ACU 保持完全一致的原始 chatKey 口径。 */
+function captureRawSqlChatKey_ACU(): string {
+    return typeof currentChatFileIdentifier_ACU === 'string'
+        ? currentChatFileIdentifier_ACU
+        : String(currentChatFileIdentifier_ACU ?? '');
+}
+
+function isCapturedSqlScopeCurrent_ACU(expectedChatKey: string, expectedIsolationKey: string): boolean {
+    const currentChatKey = captureRawSqlChatKey_ACU();
+    const currentIsolationKey = typeof getCurrentIsolationKey_ACU === 'function'
+        ? String(getCurrentIsolationKey_ACU() ?? '')
+        : '';
+    return currentChatKey === expectedChatKey && currentIsolationKey === expectedIsolationKey;
+}
+
+function classifySqlApplyCatchError_ACU(error: unknown): TableUpdateCommitErrorCategory_ACU {
+    if (error instanceof SqliteWasmRecoveryAbortedError_ACU || error instanceof SqliteWasmRecoveryBlockedError_ACU) {
+        return 'precondition';
+    }
+    if (
+        error instanceof SqlRuntimeSnapshotError_ACU
+        || error instanceof SqlRuntimeSchemaInvalidError_ACU
+        || isSqliteWasmCrashError_ACU(error)
+    ) {
+        return 'infrastructure';
+    }
+    return 'model';
 }
 
 function buildTemplateScopeFromData_ACU(data: Record<string, any> | null | undefined): TemplateScope_ACU {
@@ -806,7 +839,8 @@ async function captureFillExecutionScope_ACU(
         settings: settings_ACU,
         metrics: { sqlite: isSqliteMode() },
     });
-    const chatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
+    const sqlChatKey = captureRawSqlChatKey_ACU();
+    const chatKey = sqlChatKey || 'current-chat';
     const isolationKey = getCurrentIsolationKey_ACU();
     const liveChat = chatView?.chat ?? getChatArray_ACU();
     const promptMessages = capturePromptMessageSnapshot_ACU(liveChat);
@@ -841,7 +875,7 @@ async function captureFillExecutionScope_ACU(
     const templateScope = sqlApplyScope
         ? buildTemplateScopeFromData_ACU(sqlApplyScope.templateData)
         : resolveTemplateScope_ACU(isolationKey);
-    const result = { chatKey, isolationKey, promptMessages, templateScope, sqlApplyScope };
+    const result = { chatKey, sqlChatKey, isolationKey, promptMessages, templateScope, sqlApplyScope };
     performanceSpan.end({ messageCount: liveChat.length });
     return result;
 }
@@ -2093,6 +2127,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         updateMode: string;
         isImportMode: boolean;
         chatKey?: string;
+        sqlChatKey?: string;
         isolationKey?: string;
         templateScope?: TemplateScope_ACU;
         sqlApplyScope?: SqlTableApplyScope_ACU;
@@ -2138,6 +2173,9 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
     const firstJob = sortedResponses[0]?.job;
     const capturedChatKey = options.chatKey ?? firstJob?.chatKey;
     const capturedIsolationKey = options.isolationKey ?? firstJob?.isolationKey ?? getCurrentIsolationKey_ACU();
+    const capturedSqlChatKey = options.sqlChatKey ?? firstJob?.sqlChatKey ?? capturedChatKey ?? captureRawSqlChatKey_ACU();
+    const capturedSqlIsolationKey = String(capturedIsolationKey ?? '');
+    const capturedCommitChatKey = capturedChatKey ?? (capturedSqlChatKey || 'current-chat');
     const capturedSqlApplyScope = options.sqlApplyScope ?? firstJob?.sqlApplyScope;
     const capturedTemplateScope = options.templateScope !== undefined
         ? options.templateScope
@@ -2331,13 +2369,17 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             return { success: true, modifiedKeys: [...options.stagingSession.getTargetOverlay().targetSheetKeys], tableData: staged.tableData as any };
         }
 
-        const commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
-            source: 'group_fill',
-            reason: 'applyUnifiedGroupFillResponses:runtime_sql',
+        let preserveCurrentJsonOnFailure = false;
+        const requestGuard = {
             signal: options.signal,
             ...(options.chatView ? { chatView: options.chatView } : {}),
             ...(options.swipeBody ? { swipeBody: options.swipeBody } : {}),
-            chatKey: capturedChatKey,
+        };
+        const commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
+            source: 'group_fill',
+            reason: 'applyUnifiedGroupFillResponses:runtime_sql',
+            ...requestGuard,
+            chatKey: capturedCommitChatKey,
             isolationKey: capturedIsolationKey,
             writeSet: buildWriteSetForSheetKeys_ACU([...allTargetSheetKeySet].filter(sheetKey => sqlScopedKeys([sheetKey]).length > 0), baseSnapshot),
             workingDataMode: 'none',
@@ -2354,22 +2396,46 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             commitMode: options.commitMode,
             skipChatSave: options.isImportMode,
         }, () => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<{ modifiedKeys: string[] }>>(options.chatView, async provider => {
-            assertTableFillRequestCurrent_ACU({ signal: options.signal });
-            if (typeof provider.applyEditsWithSystemRowIds !== 'function') {
+            assertTableFillRequestCurrent_ACU(requestGuard, options.saveTargetIndex, options.chatView?.chat);
+            const hasRecoverable = typeof provider.applyEditsWithSystemRowIdsRecoverable_ACU === 'function';
+            const hasSync = typeof provider.applyEditsWithSystemRowIds === 'function';
+            if (!hasRecoverable && !hasSync) {
                 return {
                     success: false,
                     error: '统一提交失败：SQLite provider 不支持原子 row_id 分配。',
                     errorCategory: 'infrastructure' as const,
                 };
             }
+            const recoveryOptions: SqlWasmRecoveryOptions_ACU = {
+                expectedChatKey: capturedSqlChatKey,
+                expectedIsolationKey: capturedSqlIsolationKey,
+                ...((options.useHistoricalBoundedSql || options.chatView)
+                    ? { fallbackData: baseSnapshot as TableDataObject_ACU }
+                    : {}),
+            };
             let parseResult: any;
             try {
-                parseResult = provider.applyEditsWithSystemRowIds(sqlTexts, options.updateMode, capturedSqlApplyScope);
-                sqlTexts.splice(0, sqlTexts.length, ...parseResult.materializedSqlTexts);
+                parseResult = hasRecoverable
+                    ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU!(
+                        sqlTexts,
+                        options.updateMode,
+                        capturedSqlApplyScope,
+                        recoveryOptions,
+                    )
+                    : provider.applyEditsWithSystemRowIds!(sqlTexts, options.updateMode, capturedSqlApplyScope);
             } catch (error: any) {
+                if (error?.name === 'AbortError' || error instanceof TableFillTargetStaleError_ACU) {
+                    throw error;
+                }
+                if (error instanceof SqliteWasmRecoveryAbortedError_ACU || error instanceof SqliteWasmRecoveryBlockedError_ACU) {
+                    preserveCurrentJsonOnFailure = true;
+                    throw error;
+                }
+                const errorCategory = classifySqlApplyCatchError_ACU(error);
+                if (isSqliteWasmCrashError_ACU(error)) {
+                    preserveCurrentJsonOnFailure = true;
+                }
                 const rawErrorMessage = error?.message || String(error);
-                const isInfrastructureError = error instanceof SqlRuntimeSnapshotError_ACU
-                    || error instanceof SqlRuntimeSchemaInvalidError_ACU;
                 const failedGroupKey = findSqlFailureGroupKey_ACU(sqlTexts, sortedResponses, rawErrorMessage);
                 return {
                     success: false,
@@ -2378,15 +2444,19 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                         : failedGroupKey
                         ? `统一提交失败：${formatResponseGroupReference_ACU(sortedResponses.find(response => response.job.groupKey === failedGroupKey) || sortedResponses[0])} SQL 执行失败。${sanitizeRetryFeedback_ACU(rawErrorMessage)}`
                         : `统一提交失败：SQL 执行失败。${sanitizeRetryFeedback_ACU(rawErrorMessage)}`,
-                    errorCategory: isInfrastructureError ? 'infrastructure' as const : 'model' as const,
+                    errorCategory,
                 };
             }
+            assertTableFillRequestCurrent_ACU(requestGuard, options.saveTargetIndex, options.chatView?.chat);
             if (!parseResult?.success) {
                 return {
                     success: false,
                     error: parseResult?.error ? `统一提交失败：SQL 执行失败。${sanitizeRetryFeedback_ACU(parseResult.error)}` : '统一提交失败：SQL 执行失败。',
                     errorCategory: 'model',
                 };
+            }
+            if (Array.isArray(parseResult.materializedSqlTexts)) {
+                sqlTexts.splice(0, sqlTexts.length, ...parseResult.materializedSqlTexts);
             }
 
             const runtimeData = parseResult.tableData;
@@ -2481,7 +2551,12 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         }, options.useHistoricalBoundedSql ? (baseSnapshot as TableDataObject_ACU) : undefined));
 
         if (!commitResult.success || !commitResult.value) {
-            if (!options.chatView && !options.useHistoricalBoundedSql) {
+            const shouldRestoreBaseSnapshot = !options.chatView
+                && !options.useHistoricalBoundedSql
+                && !preserveCurrentJsonOnFailure
+                && commitResult.errorCategory !== 'precondition'
+                && isCapturedSqlScopeCurrent_ACU(capturedSqlChatKey, capturedSqlIsolationKey);
+            if (shouldRestoreBaseSnapshot) {
                 _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(baseSnapshot || {})) as any);
             }
             return {
@@ -3406,6 +3481,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                     baseRevision,
                     isImportMode: options.isImportMode === true,
                     chatKey: executionScope.chatKey,
+                    sqlChatKey: executionScope.sqlChatKey,
                     isolationKey: executionScope.isolationKey,
                     ...(chatView ? { chatOverride: chatView.chat } : {}),
                     templateScope: bucketTemplateScope,
@@ -3586,6 +3662,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                 syncAfterCommit: options.syncAfterCommit,
                 baseRevision,
                 chatKey: executionScope.chatKey,
+                sqlChatKey: executionScope.sqlChatKey,
                 isolationKey: executionScope.isolationKey,
                 templateScope: bucketTemplateScope,
                 sqlApplyScope: bucketSqlApplyScope,
@@ -4102,6 +4179,7 @@ export async function executeCardUpdateCore_ACU(
                     baseRevision,
                     isImportMode,
                     chatKey: executionScope.chatKey,
+                    sqlChatKey: executionScope.sqlChatKey,
                     isolationKey: executionScope.isolationKey,
                     ...(chatView ? { chatOverride: chatView.chat } : {}),
                     templateScope: attemptTemplateScope,
@@ -4152,26 +4230,49 @@ export async function executeCardUpdateCore_ACU(
                         skipChatSave: isImportMode,
                     }, () => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<CardUpdateResult>>(chatView, async provider => {
                         assertTableFillRequestCurrent_ACU(requestGuard, saveTargetIndex, readChat());
-                        if (typeof provider.applyEditsWithSystemRowIds !== 'function') {
+                        const hasRecoverable = typeof provider.applyEditsWithSystemRowIdsRecoverable_ACU === 'function';
+                        const hasSync = typeof provider.applyEditsWithSystemRowIds === 'function';
+                        if (!hasRecoverable && !hasSync) {
                             return {
                                 success: false,
                                 error: 'SQLite provider 不支持原子 row_id 分配。',
                                 errorCategory: 'infrastructure' as const,
                             };
                         }
+                        const recoveryOptions: SqlWasmRecoveryOptions_ACU = {
+                            expectedChatKey: executionScope.sqlChatKey,
+                            expectedIsolationKey: String(executionScope.isolationKey ?? ''),
+                            ...((useHistoricalBoundedSql || chatView)
+                                ? { fallbackData: rawBaseSnapshot as TableDataObject_ACU }
+                                : {}),
+                        };
                         let parseResult: any;
                         try {
-                            parseResult = provider.applyEditsWithSystemRowIds(
-                                [collectResult.tableEditText || ''],
-                                updateMode,
-                                attemptSqlApplyScope,
-                            );
+                            parseResult = hasRecoverable
+                                ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU!(
+                                    [collectResult.tableEditText || ''],
+                                    updateMode,
+                                    attemptSqlApplyScope,
+                                    recoveryOptions,
+                                )
+                                : provider.applyEditsWithSystemRowIds!(
+                                    [collectResult.tableEditText || ''],
+                                    updateMode,
+                                    attemptSqlApplyScope,
+                                );
                         } catch (error: any) {
-                            const isRuntimeSchemaError = error instanceof SqlRuntimeSnapshotError_ACU
-                                || error instanceof SqlRuntimeSchemaInvalidError_ACU;
-                            const errorCategory = isRuntimeSchemaError ? 'infrastructure' as const : 'model' as const;
+                            if (
+                                error?.name === 'AbortError'
+                                || error instanceof TableFillTargetStaleError_ACU
+                                || error instanceof SqliteWasmRecoveryAbortedError_ACU
+                                || error instanceof SqliteWasmRecoveryBlockedError_ACU
+                            ) {
+                                throw error;
+                            }
+                            const errorCategory = classifySqlApplyCatchError_ACU(error);
                             return { success: false, error: sanitizeRetryFeedback_ACU(error?.message || String(error)), errorCategory };
                         }
+                        assertTableFillRequestCurrent_ACU(requestGuard, saveTargetIndex, readChat());
                         const parseSuccess = !!parseResult?.success;
                         const parsedKeys: string[] = Array.isArray(parseResult?.modifiedKeys) ? parseResult.modifiedKeys : [];
                         if (!parseSuccess) {
@@ -4467,12 +4568,25 @@ export async function executeCardUpdateCore_ACU(
                 if (error instanceof TableFillTargetStaleError_ACU) {
                     return { success: false, modifiedKeys: [], error: safeError, errorCategory: 'precondition', diagnosticCode: error.code };
                 }
-                if (error?.name === 'AbortError' || String(error?.message || '').toLowerCase().includes('aborted') || wasStoppedByUser_ACU) {
+                if (error instanceof SqliteWasmRecoveryAbortedError_ACU || error instanceof SqliteWasmRecoveryBlockedError_ACU) {
+                    logError_ACU(`[TableUpdate] 填表失败（第 ${attempt} 次，不可重试）: ${safeError}`);
+                    return { success: false, modifiedKeys: [], error: safeError, errorCategory: 'precondition' };
+                }
+                const isExplicitAbortError = error?.name === 'AbortError'
+                    || wasStoppedByUser_ACU
+                    || (
+                        !(error instanceof UpdateAttemptError_ACU)
+                        && !isSqliteWasmCrashError_ACU(error)
+                        && String(error?.message || '').toLowerCase().includes('aborted')
+                    );
+                if (isExplicitAbortError) {
                     return { success: false, modifiedKeys: [], aborted: true };
                 }
 
                 const errorCategory: TableUpdateCommitErrorCategory_ACU = error instanceof UpdateAttemptError_ACU
                     ? error.category
+                    : isSqliteWasmCrashError_ACU(error)
+                    ? 'infrastructure'
                     : 'infrastructure';
                 if (errorCategory !== 'model') {
                     logError_ACU(`[TableUpdate] 填表失败（第 ${attempt} 次，不可重试）: ${safeError}`);
@@ -4544,12 +4658,20 @@ export async function executeCardUpdateCore_ACU(
         if (error instanceof TableFillTargetStaleError_ACU) {
             return { success: false, modifiedKeys: [], error: error.message, errorCategory: 'precondition', diagnosticCode: error.code };
         }
+        if (error instanceof SqliteWasmRecoveryAbortedError_ACU || error instanceof SqliteWasmRecoveryBlockedError_ACU) {
+            return { success: false, modifiedKeys: [], error: error.message, errorCategory: 'precondition' };
+        }
         if (error.name === 'AbortError') {
             logDebug_ACU('Fetch request was aborted by the user.');
             return { success: false, modifiedKeys: [], aborted: true };
         } else {
             logError_ACU(`数据库增量更新流程失败: ${error.message}`);
-            return { success: false, modifiedKeys: [], error: error.message };
+            return {
+                success: false,
+                modifiedKeys: [],
+                error: error.message,
+                ...(isSqliteWasmCrashError_ACU(error) ? { errorCategory: 'infrastructure' as const } : {}),
+            };
         }
     }
 }
