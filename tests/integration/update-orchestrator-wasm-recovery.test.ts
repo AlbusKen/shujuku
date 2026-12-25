@@ -289,6 +289,7 @@ vi.mock('../../src/service/table/storage-frame-v2-replay', async (importOriginal
 import { resetSqliteRuntimeCacheForTests_ACU } from '../../src/data/sqlite/sqlite-engine';
 import {
   clearRuntimeOnlyPendingSheets_ACU,
+  hasRuntimeOnlyPendingSheets_ACU,
   markRuntimeOnlyPendingSheets_ACU,
   registerRuntimeOnlyPendingFlusher_ACU,
 } from '../../src/service/table/runtime-only-pending-state';
@@ -296,7 +297,9 @@ import * as storageStrategy from '../../src/service/table/table-storage-strategy
 import {
   disposeStorageProvider,
   ensureStorageProviderReady_ACU,
+  getActiveStorageProvider,
 } from '../../src/service/table/table-storage-strategy';
+import { runSqliteRuntimeMutationCommit_ACU } from '../../src/service/table/table-update-commit';
 import { captureSqlTableApplyScope_ACU, SqlTableService } from '../../src/service/table/sql-table-service';
 import {
   applyUnifiedGroupFillResponses_ACU,
@@ -1266,6 +1269,237 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
       } finally {
         recoverableSpy.mockRestore();
       }
+    });
+  });
+
+  describe('未落盘改动 + 连续两次越界后的冷加载保护与后续恢复', () => {
+    it('存在 skipChatSave 登记且提交前写回失败时，填表连续两次越界跳过冷加载、保留未落盘改动，且下一次操作可从健康快照恢复', async () => {
+      let crashOnFill = false;
+      let fillInsertAttempts = 0;
+      const rt1 = await createWrappedRealRuntime({
+        onRun: (sql) => {
+          if (crashOnFill && sql.includes('双越界填表物品')) {
+            fillInsertAttempts += 1;
+            throw new WebAssembly.RuntimeError('memory access out of bounds');
+          }
+        },
+      });
+      const rt2 = await createWrappedRealRuntime({
+        onRun: (sql) => {
+          if (crashOnFill && sql.includes('双越界填表物品')) {
+            fillInsertAttempts += 1;
+            throw new WebAssembly.RuntimeError('memory access out of bounds');
+          }
+        },
+      });
+      const rt3 = await createWrappedRealRuntime();
+      h.initSqlJs
+        .mockResolvedValueOnce(rt1)
+        .mockResolvedValueOnce(rt2)
+        .mockResolvedValueOnce(rt3);
+
+      await ensureStorageProviderReady_ACU();
+
+      // 1. 外部 skipChatSave 写入并自动登记未落盘改动（聊天持久数据仍只有“初始铁剑”）
+      const skipSaveResult = await runSqliteRuntimeMutationCommit_ACU({
+        source: 'manual_crud',
+        reason: 'external_skip_save_write',
+        chatKey: h.chatFileIdentifier,
+        isolationKey: h.isolationKey,
+        writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+        targetMessageIndex: 1,
+        targetSheetKeys: ['sheet_items'],
+        skipChatSave: true,
+        sql: "INSERT INTO wupinbiao (row_id, name) VALUES (2, '未落盘神剑')",
+        mapValue: ({ mutationResult }) => mutationResult.changes,
+      });
+      expect(skipSaveResult.success).toBe(true);
+      expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: h.chatFileIdentifier, isolationKey: h.isolationKey })).toBe(true);
+      expect(h.persistCalls).toHaveLength(0);
+
+      // 2. 模拟提交前写回聊天失败，登记保留
+      registerRuntimeOnlyPendingFlusher_ACU(async () => {
+        throw new Error('flush_to_chat_failed');
+      });
+
+      const loadOrCreateBefore = h.loadOrCreate.mock.calls.length;
+      const mergeAllBefore = h.mergeAll.mock.calls.length;
+      const providerBefore = getActiveStorageProvider();
+
+      // 3. 触发填表主流程：第 1 次越界从健康快照重建成功，单次重试第 2 次再次越界
+      crashOnFill = true;
+      h.callCustomOpenAI.mockResolvedValue("<tableEdit>\n<!--\nINSERT INTO wupinbiao (name) VALUES ('双越界填表物品');\n-->\n</tableEdit>");
+
+      const fillResult = await executeCardUpdateCore_ACU(
+        h.chat,
+        1,
+        false,
+        'auto_standard',
+        false,
+        ['sheet_items'],
+        null,
+        new AbortController(),
+      );
+
+      expect(fillResult.success).toBe(false);
+      expect(fillResult.aborted).not.toBe(true);
+      expect(fillResult.errorCategory).toBe('infrastructure');
+      expect(fillResult.error).toContain('存在未写入聊天的改动，已停止重新载入以免覆盖');
+      expect(fillInsertAttempts).toBe(2);
+      expect(h.callCustomOpenAI).toHaveBeenCalledTimes(1); // 不再调用模型
+      expect(h.persistCalls).toHaveLength(0); // 聊天零写入
+      // 未落盘改动与登记仍在，且没有调用冷加载
+      expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: h.chatFileIdentifier, isolationKey: h.isolationKey })).toBe(true);
+      expect(h.currentJsonTableData.sheet_items.content.slice(1).map((r: string[]) => r[1])).toEqual(['初始铁剑', '未落盘神剑']);
+      expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBefore);
+      expect(h.mergeAll.mock.calls.length).toBe(mergeAllBefore);
+      expect(getActiveStorageProvider()).toBe(providerBefore);
+      expect(getActiveStorageProvider()?.hasPendingWasmCrashRecovery_ACU?.()).toBe(true);
+
+      // 4. 下一次操作经 ensureStorageProviderReady_ACU 从健康快照恢复，未落盘改动仍在
+      crashOnFill = false;
+      const recoveredProvider = await ensureStorageProviderReady_ACU();
+      expect(recoveredProvider).toBe(providerBefore);
+      expect(recoveredProvider.isReady()).toBe(true);
+      expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBefore);
+      expect(h.mergeAll.mock.calls.length).toBe(mergeAllBefore);
+      const queried = recoveredProvider.executeQuery('SELECT name FROM wupinbiao ORDER BY row_id');
+      expect(queried.values.map(row => row[0])).toEqual(['初始铁剑', '未落盘神剑']);
+    });
+
+    it('聊天标识为空串（提交层传 current-chat）且存在未落盘登记时，连续两次越界同样跳过冷加载并可在后续操作恢复', async () => {
+      h.chatFileIdentifier = '';
+      let crashOnFill = false;
+      const rt1 = await createWrappedRealRuntime({
+        onRun: (sql) => {
+          if (crashOnFill && sql.includes('空标识双越界物品')) {
+            throw new WebAssembly.RuntimeError('memory access out of bounds');
+          }
+        },
+      });
+      const rt2 = await createWrappedRealRuntime({
+        onRun: (sql) => {
+          if (crashOnFill && sql.includes('空标识双越界物品')) {
+            throw new WebAssembly.RuntimeError('memory access out of bounds');
+          }
+        },
+      });
+      const rt3 = await createWrappedRealRuntime();
+      h.initSqlJs
+        .mockResolvedValueOnce(rt1)
+        .mockResolvedValueOnce(rt2)
+        .mockResolvedValueOnce(rt3);
+
+      await ensureStorageProviderReady_ACU();
+
+      const skipSaveResult = await runSqliteRuntimeMutationCommit_ACU({
+        source: 'manual_crud',
+        reason: 'external_skip_save_empty_chat',
+        chatKey: 'current-chat',
+        isolationKey: h.isolationKey,
+        writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+        targetMessageIndex: 1,
+        targetSheetKeys: ['sheet_items'],
+        skipChatSave: true,
+        sql: "INSERT INTO wupinbiao (row_id, name) VALUES (2, '空标识未落盘神剑')",
+        mapValue: ({ mutationResult }) => mutationResult.changes,
+      });
+      expect(skipSaveResult.success).toBe(true);
+      registerRuntimeOnlyPendingFlusher_ACU(async () => {
+        throw new Error('flush_failed_empty_chat');
+      });
+
+      const loadOrCreateBefore = h.loadOrCreate.mock.calls.length;
+      const mergeAllBefore = h.mergeAll.mock.calls.length;
+      crashOnFill = true;
+      h.callCustomOpenAI.mockResolvedValue("<tableEdit>\n<!--\nINSERT INTO wupinbiao (name) VALUES ('空标识双越界物品');\n-->\n</tableEdit>");
+
+      const fillResult = await executeCardUpdateCore_ACU(
+        h.chat,
+        1,
+        false,
+        'auto_standard',
+        false,
+        ['sheet_items'],
+        null,
+        new AbortController(),
+      );
+
+      expect(fillResult.success).toBe(false);
+      expect(fillResult.errorCategory).toBe('infrastructure');
+      expect(fillResult.error).toContain('存在未写入聊天的改动，已停止重新载入以免覆盖');
+      expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBefore);
+      expect(h.mergeAll.mock.calls.length).toBe(mergeAllBefore);
+      expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: '', isolationKey: h.isolationKey })).toBe(true);
+
+      // 后续操作从健康快照恢复
+      crashOnFill = false;
+      const recoveredProvider = await ensureStorageProviderReady_ACU();
+      const queried = recoveredProvider.executeQuery('SELECT name FROM wupinbiao ORDER BY row_id');
+      expect(queried.values.map(row => row[0])).toEqual(['初始铁剑', '空标识未落盘神剑']);
+      expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBefore);
+    });
+
+    it('无未落盘登记时持续越界仍触发原有重载，有未落盘登记但非越界失败（persist 拒绝）也仍触发原有重载', async () => {
+      // 1. 无未落盘登记 + 持续越界：现有重载行为不变（loadOrCreate 被重载触发一次）
+      const rt1 = await createWrappedRealRuntime({
+        onRun: (sql) => {
+          if (sql.includes('无登记双越界')) throw new WebAssembly.RuntimeError('memory access out of bounds');
+        },
+      });
+      const rt2 = await createWrappedRealRuntime({
+        onRun: (sql) => {
+          if (sql.includes('无登记双越界')) throw new WebAssembly.RuntimeError('memory access out of bounds');
+        },
+      });
+      const rt3 = await createWrappedRealRuntime();
+      h.initSqlJs.mockResolvedValueOnce(rt1).mockResolvedValueOnce(rt2).mockResolvedValueOnce(rt3);
+
+      await ensureStorageProviderReady_ACU();
+      const loadOrCreateBeforeNoPending = h.loadOrCreate.mock.calls.length;
+      h.callCustomOpenAI.mockResolvedValue("<tableEdit>\n<!--\nINSERT INTO wupinbiao (name) VALUES ('无登记双越界');\n-->\n</tableEdit>");
+      const noPendingRes = await executeCardUpdateCore_ACU(
+        h.chat,
+        1,
+        false,
+        'auto_standard',
+        false,
+        ['sheet_items'],
+        null,
+        new AbortController(),
+      );
+      expect(noPendingRes.success).toBe(false);
+      expect(noPendingRes.errorCategory).toBe('infrastructure');
+      expect(noPendingRes.error).not.toContain('已停止重新载入以免覆盖');
+      expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBeforeNoPending + 1);
+
+      // 2. 有未落盘登记，但失败与越界无关（persist 保存失败）：现有重载行为不变
+      markRuntimeOnlyPendingSheets_ACU(
+        { chatKey: h.chatFileIdentifier, isolationKey: h.isolationKey },
+        { all: false, sheetKeys: ['sheet_items'] },
+      );
+      registerRuntimeOnlyPendingFlusher_ACU(async () => {
+        throw new Error('flush_failed_before_persist_error');
+      });
+      h.persistTables.mockResolvedValueOnce({ saved: false, error: 'host save failed' });
+      const rt4 = await createWrappedRealRuntime();
+      h.initSqlJs.mockResolvedValueOnce(rt4);
+      const loadOrCreateBeforePersistFail = h.loadOrCreate.mock.calls.length;
+      h.callCustomOpenAI.mockResolvedValue("<tableEdit>\n<!--\nINSERT INTO wupinbiao (name) VALUES ('持久化失败物品');\n-->\n</tableEdit>");
+
+      const persistFailRes = await executeCardUpdateCore_ACU(
+        h.chat,
+        1,
+        false,
+        'auto_standard',
+        false,
+        ['sheet_items'],
+        null,
+        new AbortController(),
+      );
+      expect(persistFailRes.success).toBe(false);
+      expect(persistFailRes.error).not.toContain('已停止重新载入以免覆盖');
+      expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBeforePersistFail + 1);
     });
   });
 });

@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   transaction: vi.fn(),
   persist: vi.fn(),
   ensureProvider: vi.fn(),
+  getActiveProvider: vi.fn(),
   setCurrentData: vi.fn(),
   currentChatKey: 'chat-a',
   currentIsolationKey: 'scope-a',
@@ -30,6 +31,7 @@ vi.mock('../../../src/service/table/table-service', () => ({
 }));
 vi.mock('../../../src/service/table/table-storage-strategy', () => ({
   ensureStorageProviderReady_ACU: mocks.ensureProvider,
+  getActiveStorageProvider: mocks.getActiveProvider,
   reloadStorageProvider: mocks.reload,
 }));
 vi.mock('../../../src/service/table/table-write-transaction', () => ({
@@ -43,6 +45,7 @@ import { classifyPersistRejection_ACU, runSqliteRuntimeMutationCommit_ACU, runTa
 import { captureAiMessageSnapshot_ACU } from '../../../src/data/gateways/chat-message-snapshot';
 import {
   clearRuntimeOnlyPendingSheets_ACU,
+  markRuntimeOnlyPendingSheets_ACU,
   readRuntimeOnlyPendingSheets_ACU,
   registerRuntimeOnlyPendingFlusher_ACU,
 } from '../../../src/service/table/runtime-only-pending-state';
@@ -66,7 +69,10 @@ describe('runTableUpdateCommit_ACU migration gate', () => {
     mocks.transaction.mockReset();
     mocks.persist.mockReset();
     mocks.ensureProvider.mockReset();
+    mocks.getActiveProvider.mockReset().mockReturnValue(null);
     mocks.setCurrentData.mockReset();
+    clearRuntimeOnlyPendingSheets_ACU();
+    registerRuntimeOnlyPendingFlusher_ACU(null);
   });
 
   it('mixed/legacy 迁移失败时不执行 apply、事务或持久化', async () => {
@@ -511,7 +517,10 @@ describe('runTableUpdateCommit_ACU stage_only 判别联合（计划 5.3）', () 
     mocks.transaction.mockReset();
     mocks.persist.mockReset();
     mocks.ensureProvider.mockReset();
+    mocks.getActiveProvider.mockReset().mockReturnValue(null);
     mocks.setCurrentData.mockReset();
+    clearRuntimeOnlyPendingSheets_ACU();
+    registerRuntimeOnlyPendingFlusher_ACU(null);
   });
 
   it('stage_only 不调用 migration、bridge gate、persist，只更新运行时快照', async () => {
@@ -672,5 +681,88 @@ describe('填表请求提交边界', () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain('host save failed');
     expect(result.error).toContain('reload degraded reason');
+  });
+
+  it('当前域有未落盘登记且活跃 SQLite provider 处于 wasm 崩溃待恢复态时跳过冷重载并归 infrastructure', async () => {
+    mocks.currentChatKey = '';
+    mocks.currentIsolationKey = 'scope-a';
+    mocks.migration.mockResolvedValueOnce({ success: true, migrated: false });
+    mocks.transaction.mockImplementationOnce(async (_opts, task) => task({ runCommit: async (commit: any) => commit() }, null));
+    mocks.getActiveProvider.mockReturnValue({
+      mode: 'sqlite',
+      hasPendingWasmCrashRecovery_ACU: () => true,
+    });
+    markRuntimeOnlyPendingSheets_ACU(
+      { chatKey: 'current-chat', isolationKey: 'scope-a' },
+      { all: false, sheetKeys: ['sheet_0'] },
+    );
+
+    const result = await runTableUpdateCommit_ACU({
+      ...options('pending_wasm_crash_skip_reload'),
+      chatKey: 'current-chat',
+      isolationKey: 'scope-a',
+      signal: new AbortController().signal,
+    }, async () => ({
+      success: false,
+      error: 'SQLite wasm runtime crash',
+      errorCategory: 'infrastructure',
+    }));
+
+    expect(result.success).toBe(false);
+    expect(result.errorCategory).toBe('infrastructure');
+    expect(result.error).toContain('存在未写入聊天的改动，已停止重新载入以免覆盖');
+    expect(mocks.reload).not.toHaveBeenCalled();
+    expect(readRuntimeOnlyPendingSheets_ACU({ chatKey: '', isolationKey: 'scope-a' })).toEqual({
+      all: false,
+      sheetKeys: ['sheet_0'],
+    });
+  });
+
+  it('无未落盘登记或活跃 provider 非 wasm 崩溃待恢复态时仍调用 reloadStorageProvider', async () => {
+    // 1. 无未落盘登记
+    mocks.migration.mockResolvedValueOnce({ success: true, migrated: false });
+    mocks.transaction.mockImplementationOnce(async (_opts, task) => task({ runCommit: async (commit: any) => commit() }, null));
+    mocks.getActiveProvider.mockReturnValue({
+      mode: 'sqlite',
+      hasPendingWasmCrashRecovery_ACU: () => true,
+    });
+    mocks.reload.mockResolvedValueOnce({ ok: true, degraded: false });
+
+    const resNoPending = await runTableUpdateCommit_ACU({
+      ...options('no_pending_still_reload'),
+      signal: new AbortController().signal,
+    }, async () => ({
+      success: false,
+      error: 'SQLite wasm runtime crash',
+      errorCategory: 'infrastructure',
+    }));
+    expect(resNoPending.success).toBe(false);
+    expect(mocks.reload).toHaveBeenCalledTimes(1);
+
+    // 2. 有未落盘登记但非 wasm 崩溃待恢复态
+    mocks.reload.mockClear();
+    mocks.migration.mockResolvedValueOnce({ success: true, migrated: false });
+    mocks.transaction.mockImplementationOnce(async (_opts, task) => task({ runCommit: async (commit: any) => commit() }, null));
+    mocks.getActiveProvider.mockReturnValue({
+      mode: 'sqlite',
+      hasPendingWasmCrashRecovery_ACU: () => false,
+    });
+    mocks.reload.mockResolvedValueOnce({ ok: true, degraded: false });
+    markRuntimeOnlyPendingSheets_ACU(
+      { chatKey: 'chat-a', isolationKey: 'scope-a' },
+      { all: false, sheetKeys: ['sheet_0'] },
+    );
+
+    const resNonWasmFail = await runTableUpdateCommit_ACU({
+      ...options('non_wasm_fail_still_reload'),
+      signal: new AbortController().signal,
+    }, async () => ({
+      success: false,
+      error: 'regular sql failure',
+      errorCategory: 'model',
+    }));
+    expect(resNonWasmFail.success).toBe(false);
+    expect(resNonWasmFail.error).not.toContain('已停止重新载入以免覆盖');
+    expect(mocks.reload).toHaveBeenCalledTimes(1);
   });
 });

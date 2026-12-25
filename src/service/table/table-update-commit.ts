@@ -6,7 +6,7 @@ import { logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { ensureLegacyStorageMigratedBeforeWrite_ACU, persistTablesToChatMessage_ACU } from './table-service';
-import { ensureStorageProviderReady_ACU, reloadStorageProvider } from './table-storage-strategy';
+import { ensureStorageProviderReady_ACU, getActiveStorageProvider, reloadStorageProvider } from './table-storage-strategy';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
 import { ensureNoActiveProvisionalBridgeForCurrentScope_ACU } from './manual-catch-up-provisional-bridge';
 import { isAppendedOperationsWriteRejection_ACU, isCompatReadonlyWriteRejection_ACU } from './storage-frame-v2-replay';
@@ -20,6 +20,7 @@ import {
 } from './sql-table-service';
 import {
   extractPendingSheetKeysFromWriteSet_ACU,
+  hasRuntimeOnlyPendingSheets_ACU,
   markRuntimeOnlyPendingSheets_ACU,
   runRegisteredRuntimeOnlyPendingFlush_ACU,
 } from './runtime-only-pending-state';
@@ -256,6 +257,28 @@ async function flushRuntimeOnlyPendingBeforeCommit_ACU(options: RunTableUpdateCo
   }
 }
 
+/**
+ * 当前聊天与隔离域仍有未落盘登记，且活跃 SQLite provider 处于 wasm 崩溃待恢复态时，
+ * 跳过失败后的冷加载，保留待恢复态，由下一次操作经 ensureStorageProviderReady_ACU 恢复。
+ * hasRuntimeOnlyPendingSheets_ACU 会将空 chatKey 与 'current-chat' 统一归一化，
+ * 与 resolvePendingScope_ACU 及 SqlTableService 保持同一口径。
+ */
+function shouldSkipReloadForUnpersistedWasmCrash_ACU(options: RunTableUpdateCommitOptions_ACU): boolean {
+  if (options.chatView) return false;
+  const currentScope = {
+    chatKey: String(currentChatFileIdentifier_ACU ?? ''),
+    isolationKey: String(getCurrentIsolationKey_ACU() ?? ''),
+  };
+  if (!hasRuntimeOnlyPendingSheets_ACU(currentScope)) return false;
+  const activeProvider = getActiveStorageProvider();
+  return Boolean(
+    activeProvider
+    && activeProvider.mode === 'sqlite'
+    && typeof activeProvider.hasPendingWasmCrashRecovery_ACU === 'function'
+    && activeProvider.hasPendingWasmCrashRecovery_ACU(),
+  );
+}
+
 function assertExpectedCommitScope_ACU(options: RunTableUpdateCommitOptions_ACU, phase: string): void {
   assertTableFillRequestCurrent_ACU(options, options.targetMessageIndex);
   if (options.chatKey === undefined && options.isolationKey === undefined) return;
@@ -470,8 +493,16 @@ export async function runTableUpdateCommit_ACU<T>(
   } catch (error: any) {
     const isWasmRecoveryPreconditionStop = error instanceof SqliteWasmRecoveryAbortedError_ACU
       || error instanceof SqliteWasmRecoveryBlockedError_ACU;
+    const skipReloadForUnpersistedWasmCrash = requiresRuntimeReload
+      && !isWasmRecoveryPreconditionStop
+      && shouldSkipReloadForUnpersistedWasmCrash_ACU(options);
     let reloadFailureDetail = '';
-    if (requiresRuntimeReload && !isWasmRecoveryPreconditionStop) {
+    if (skipReloadForUnpersistedWasmCrash) {
+      reloadFailureDetail = '（存在未写入聊天的改动，已停止重新载入以免覆盖）';
+      logWarn_ACU(
+        `[TableUpdateCommit] ${options.reason} skipped runtime reload after wasm crash because unpersisted runtime-only changes remain pending.`,
+      );
+    } else if (requiresRuntimeReload && !isWasmRecoveryPreconditionStop) {
       try {
         const reloadResult = await reloadStorageProvider();
         if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
