@@ -650,8 +650,9 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                             position: idx,
                         }));
                     } else {
+                        const preTailReason = 'reason' in preTail ? preTail.reason : 'unknown';
                         logWarn_ACU(
-                            `[删楼守卫] 新存档上一楼状态无法可信读出（${preTail.reason}），保留完整存档回退到楼层 #${targetIndex} 以免静默丢失数据。`,
+                            `[删楼守卫] 新存档上一楼状态无法可信读出（${preTailReason}），保留完整存档回退到楼层 #${targetIndex} 以免静默丢失数据。`,
                         );
                     }
                 }

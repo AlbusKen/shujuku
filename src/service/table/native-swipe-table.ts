@@ -588,8 +588,9 @@ async function resolveRollViewWithLiveArchivePrefix_ACU(
       storageFrame: rollBaseFrame,
     };
   } else {
+    const preTailReason = 'reason' in preTail ? preTail.reason : 'unknown';
     logWarn_ACU('[Swipe] 新存档上一楼状态无法可信读出，重新生成将保留当前存档基底以免丢失数据。', {
-      reason: preTail.reason,
+      reason: preTailReason,
     });
     const fallbackTag = structuredClone(view.base[index]!) as Tag;
     if (fallbackTag.storageFrame?.checkpoint?.archiveProvenance) {
