@@ -1604,6 +1604,23 @@ function serializeOptionalFieldForCompare_ACU(value: unknown): string {
   return value === undefined ? '__undefined__' : JSON.stringify(value);
 }
 
+function isClonedSameMessageSlot_ACU(liveAtSlot: any, originalMessage: any): boolean {
+  if (!liveAtSlot || typeof liveAtSlot !== 'object' || !originalMessage || typeof originalMessage !== 'object') {
+    return false;
+  }
+  if (Boolean(liveAtSlot.is_user) !== Boolean(originalMessage.is_user)) return false;
+  const origMes = typeof originalMessage.mes === 'string'
+    ? originalMessage.mes
+    : (typeof originalMessage.message === 'string' ? originalMessage.message : '');
+  const liveMes = typeof liveAtSlot.mes === 'string'
+    ? liveAtSlot.mes
+    : (typeof liveAtSlot.message === 'string' ? liveAtSlot.message : '');
+  if (origMes !== liveMes) return false;
+  if (String(originalMessage.name ?? '') !== String(liveAtSlot.name ?? '')) return false;
+  if (String(originalMessage.send_date ?? '') !== String(liveAtSlot.send_date ?? '')) return false;
+  return true;
+}
+
 /**
  * 恢复与「以当前表格建立新存档」共用的安全改写提交链（seq-safe-rewrite.mmd / rewrite-impl-1）：
  * 独占维护锁 -> 作用域与帧指纹复核 -> 前缀消息对象身份核对 -> 按受影响楼层原地写回 ->
@@ -1760,6 +1777,7 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
           message: plan.chat[patch.messageIndex],
           existed: patch.existed,
           previous: patch.previous,
+          next: patch.next,
         }));
         if (swipePatches.length > 0) applyNativeSwipeStatePatches_ACU(plan.chat, swipePatches);
         try {
@@ -1777,10 +1795,17 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
               else delete target[field];
             };
             for (const floorSnap of affectedFloorSnapshots) {
+              const liveAtSlot = plan.chat[floorSnap.messageIndex];
+              const liveMatchesClone = Boolean(
+                liveAtSlot
+                && liveAtSlot !== floorSnap.message
+                && isClonedSameMessageSlot_ACU(liveAtSlot, floorSnap.message),
+              );
               for (const fieldChange of floorSnap.fields) {
                 restoreFieldOnTarget(floorSnap.message, fieldChange.field, fieldChange.existed, fieldChange.previous);
-                const liveAtSlot = plan.chat[floorSnap.messageIndex];
-                if (liveAtSlot && liveAtSlot !== floorSnap.message && Boolean(liveAtSlot.is_user) === Boolean(floorSnap.message?.is_user)) {
+                if (liveMatchesClone
+                  && serializeOptionalFieldForCompare_ACU(liveAtSlot[fieldChange.field])
+                    === serializeOptionalFieldForCompare_ACU(fieldChange.next)) {
                   restoreFieldOnTarget(liveAtSlot, fieldChange.field, fieldChange.existed, fieldChange.previous);
                 }
               }
@@ -1793,7 +1818,11 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
               };
               restoreSwipe(swipeSnap.message);
               const liveAtSlot = plan.chat[swipeSnap.messageIndex];
-              if (liveAtSlot && liveAtSlot !== swipeSnap.message && Boolean(liveAtSlot.is_user) === Boolean(swipeSnap.message?.is_user)) {
+              if (liveAtSlot
+                && liveAtSlot !== swipeSnap.message
+                && isClonedSameMessageSlot_ACU(liveAtSlot, swipeSnap.message)
+                && serializeOptionalFieldForCompare_ACU(liveAtSlot[NATIVE_SWIPE_TABLE_FIELD_ACU])
+                  === serializeOptionalFieldForCompare_ACU(swipeSnap.next)) {
                 restoreSwipe(liveAtSlot);
               }
             }

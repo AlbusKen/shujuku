@@ -1746,6 +1746,25 @@ describe('K1 安全改写、保存失败回滚与切聊保护（seq-safe-rewrite
     expect(h.chat[1]).toEqual(beforeAi1);
     expect(h.chat[2]).toBe(appendedDuringSave);
     expect(h.chat[2].mes).toBe('保存 await 期间新发的用户消息');
+    // (3) 保存 await 期间同聊天删除中间楼导致相邻楼移位后保存失败 -> 失败回滚不得把旧楼层数据覆写到移位后的相邻楼层
+    resetHarness();
+    h.chat = [
+      aiMsg({ version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) }, logEntries: [] }, {}, { mes: '第 1 楼' }),
+      aiMsg({ version: 2, logEntries: { seq: 1, entryId: 's1', createdAt: 2, source: 'manual_fill', targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [], operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }] } }, {}, { mes: '第 2 楼（待删）' }),
+      { is_user: false, mes: '第 3 楼（无表格数据的相邻AI楼）' },
+    ];
+    const neighborFloor2 = h.chat[2];
+    const beforeNeighborSnapshot = JSON.parse(JSON.stringify(neighborFloor2));
+    h.save.mockImplementationOnce(async () => {
+      // 删除下标 1，使原本下标 2 的相邻 AI 楼层移位到下标 1
+      h.chat.splice(1, 1);
+      throw new Error('保存期间删楼并失败');
+    });
+    const { commit: shiftedFail } = await establishCurrentTableArchive_ACU();
+    expect(shiftedFail?.status).toBe('commit_failed_rolled_back');
+    expect(h.chat).toHaveLength(2);
+    expect(h.chat[1]).toBe(neighborFloor2);
+    expect(h.chat[1]).toEqual(beforeNeighborSnapshot);
   });
 
   it('复核阻断 2：无真实 chatId 且首楼相同的两个聊天在保存期间或重载期间切换时，须返回 scopeChanged=true 且不在新聊天上重载', async () => {
