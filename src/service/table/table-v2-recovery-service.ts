@@ -7,7 +7,7 @@ import {
   chatOperationScopeMatches_ACU,
   type ChatOperationScopeSnapshot_ACU,
 } from '../runtime/chat-operation-scope';
-import { getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { buildCanonicalFullCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { auditTableDataForUpgrade_ACU, getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { repairTableDataFromAudit_ACU, type UpgradeIdRemap_ACU } from './table-data-repair';
