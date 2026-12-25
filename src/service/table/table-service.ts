@@ -6,6 +6,7 @@
 import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
+import { getUiSurface_ACU, showUiSurfaceToast_ACU } from '../../shared/ui-surface-registry';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, isSameChatWithChangedIsolation_ACU } from '../runtime/chat-operation-scope';
 import { applyTemplateScopeForCurrentChat_ACU } from '../settings/settings-service';
@@ -588,7 +589,39 @@ async function loadOrCreateJsonTableFromChatHistoryCore_ACU(
       && isSameChatWithChangedIsolation_ACU(initialScope, liveChat, getCurrentIsolationKey_ACU())
     ) {
       logDebug_ACU('[TableService] 同聊天仅切换隔离标识，已为新隔离标识派发单次后续加载。');
-      void launchJsonTableLoadFlight_ACU(false);
+      const followupScope = captureChatOperationScope_ACU(liveChat, getCurrentIsolationKey_ACU());
+      const notifyFollowupFailureIfBlank = (message: string) => {
+        const currentLiveChat = getChatArray_ACU();
+        if (
+          currentLiveChat !== chat
+          || !chatOperationScopeMatches_ACU(followupScope, currentLiveChat, getCurrentIsolationKey_ACU())
+          || isJsonTableLoadInFlight_ACU()
+          || currentJsonTableData_ACU
+        ) {
+          return;
+        }
+        showUiSurfaceToast_ACU({
+          kind: 'error',
+          text: `表格数据加载失败：${message}`,
+          action: {
+            label: '打开数据管理',
+            onClick: async () => { await getUiSurface_ACU()?.openSettings?.('data-mgmt'); },
+          },
+        });
+      };
+      void launchJsonTableLoadFlight_ACU(false).then(
+        (followupResult) => {
+          if (!followupResult.loaded && !followupResult.scopeChanged && followupResult.error) {
+            logError_ACU('[TableService] 同聊天切换隔离标识后的自动补载失败:', followupResult.error);
+            notifyFollowupFailureIfBlank(followupResult.error);
+          }
+        },
+        (followupError) => {
+          const message = followupError instanceof Error ? followupError.message : String(followupError || '未知错误');
+          logError_ACU('[TableService] 同聊天切换隔离标识后的自动补载异常:', followupError);
+          notifyFollowupFailureIfBlank(message);
+        },
+      );
     }
     return { loaded: false, source: 'empty', scopeChanged: true };
   };
