@@ -147,6 +147,13 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
   const strategy = resolveTableStorageStrategy_ACU(chat, isolationKey, isolationConfig);
   if (strategy.mode === 'empty') {
     const identityPinned = pinPristineIdentity && await pinStableSheetIdentitiesForPristineChat_ACU(reason, isolationKey);
+    if (pinPristineIdentity && !isScopeCurrent()) {
+      return {
+        success: false,
+        migrated: false,
+        error: '分配稳定表身份期间当前聊天或隔离标识已切换，已跳过触发当前聊天重载。',
+      };
+    }
     return { success: true, migrated: false, ...(identityPinned ? { identityPinned: true } : {}) };
   }
   if (strategy.mode !== 'legacy-v1') return { success: true, migrated: false };

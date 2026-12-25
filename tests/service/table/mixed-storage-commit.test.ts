@@ -351,6 +351,7 @@ describe('mixed-storage-commit', () => {
       expect(result.status).toBe('commit_failed_rolled_back');
       expect(result.error).toContain('host save broken');
       expect(result.error).toContain('chat switched');
+      expect(saveStrict).toHaveBeenCalledTimes(1);
       expect(sharedChat).toEqual(newChatSnapshot);
     });
 
@@ -375,6 +376,7 @@ describe('mixed-storage-commit', () => {
 
       expect(result.status).toBe('commit_failed_rolled_back');
       expect(result.error).toContain('disk write failed');
+      expect(saveStrict).toHaveBeenCalledTimes(1);
       expect(chatRef.value).toEqual(before);
     });
 

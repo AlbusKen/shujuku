@@ -1092,6 +1092,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
         expect(result.error).toContain('establish save broken');
         expect(result.error).toContain('聊天已切换');
       }
+      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
       expect(mocks.chat).toEqual(newChatSnapshot);
     });
 
@@ -1126,6 +1127,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
         expect(result.error).toContain('finalize save broken');
         expect(result.error).toContain('聊天已切换');
       }
+      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
       expect(mocks.chat).toEqual(newChatSnapshot);
     });
 
@@ -1159,6 +1161,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
         expect(result.error).toContain('rollback save broken');
         expect(result.error).toContain('聊天已切换');
       }
+      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
       expect(mocks.chat).toEqual(newChatSnapshot);
     });
 

@@ -520,6 +520,33 @@ describe('ensureLegacyStorageMigratedBeforeWrite_ACU pristine identity', () => {
     expect(mockSetChatSheetGuideData).not.toHaveBeenCalled();
     expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('沿用模板 key'));
   });
+
+  it('补充项：pinStableSheetIdentitiesForPristineChat 期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变），不得返回 identityPinned:true 触发新聊天重载', async () => {
+    let hostChatId = 'chat-old';
+    _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+    try {
+      const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '原聊天开场白' }];
+      mockGetChatArray.mockReturnValue(sharedChat);
+      mockResolveTableStorageStrategy.mockReturnValue({ mode: 'empty' });
+      mockParseTableTemplateJson.mockImplementation(() => ({
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_legacy_0: { name: '背包物品表', content: [['row_id', '物品名']], orderNo: 0 },
+      }));
+      mockSetChatSheetGuideData.mockReturnValue(true);
+      mockSaveChatToHost.mockImplementationOnce(async () => {
+        hostChatId = 'chat-new';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', send_date: '2', mes: '新聊天开场白' });
+      });
+
+      const result = await ensureLegacyStorageMigratedBeforeWrite_ACU('processUpdatesBatch', { pinPristineIdentity: true });
+
+      expect(result.success).toBe(false);
+      expect(result.identityPinned).not.toBe(true);
+      expect(result.error).toContain('切换');
+    } finally {
+      _set_SillyTavern_API_ACU(undefined);
+    }
+  });
 });
 
 // ═══ persistTablesToChatMessage_ACU under commit model ═══
