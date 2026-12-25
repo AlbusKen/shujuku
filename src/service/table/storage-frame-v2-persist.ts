@@ -298,6 +298,11 @@ export type TemplateSheetChange_ACU =
     kind: 'introduction';
     sheetKey: string;
     sheetData: Sheet_ACU;
+    /**
+     * 仅存在于内存的协调层排除表键：提交层查历史证据、查隐藏表、逐楼回放时跳过这些表键，
+     * 绝不写入聊天消息、checkpoint 或任何持久化存储。
+     */
+    excludedHiddenSheetKeys?: readonly string[];
   }
   | {
     kind: 'rebase';
@@ -2279,13 +2284,25 @@ function findFallbackScheduleSummaryForReveal_ACU(
   return undefined;
 }
 
+function normalizeExcludedHiddenSheetKeys_ACU(keys?: readonly string[]): ReadonlySet<string> | undefined {
+  if (!Array.isArray(keys) || keys.length === 0) return undefined;
+  const set = new Set<string>();
+  for (const key of keys) {
+    if (typeof key === 'string' && key.startsWith('sheet_')) set.add(key);
+  }
+  return set.size > 0 ? set : undefined;
+}
+
 function findLogicalHistorySheetKeys_ACU(
   data: unknown,
   sheetKey: string,
   definition?: Sheet_ACU,
+  excludedSheetKeys?: ReadonlySet<string>,
 ): string[] {
   if (!isObjectRecord_ACU(data)) return [];
-  const entries = Object.entries(data).filter(([key, sheet]) => key.startsWith('sheet_') && isObjectRecord_ACU(sheet));
+  const entries = Object.entries(data).filter(
+    ([key, sheet]) => key.startsWith('sheet_') && isObjectRecord_ACU(sheet) && !excludedSheetKeys?.has(key),
+  );
   if (!definition) return entries.filter(([key]) => key === sheetKey).map(([key]) => key);
   const name = canonicalizeDisplayName_ACU(definition.name);
   const exact = entries.filter(([, sheet]) => name && canonicalizeDisplayName_ACU((sheet as Sheet_ACU).name) === name);
@@ -2294,7 +2311,7 @@ function findLogicalHistorySheetKeys_ACU(
   const related = entries.filter(([, sheet]) => collectSheetIdentityCanonicals_ACU(sheet as Sheet_ACU).some(value => identities.has(value)));
   // 别名只作改名兼容证据：命中多个不同当前名时不能据此认领任一历史表。
   if (new Set(related.map(([, sheet]) => canonicalizeDisplayName_ACU((sheet as Sheet_ACU).name))).size > 1) {
-    return entries.filter(([key]) => key === sheetKey).map(([key]) => key);
+    return related.filter(([key]) => key === sheetKey).map(([key]) => key);
   }
   return related.map(([key]) => key);
 }
@@ -2408,14 +2425,17 @@ function collectLogicalHistorySheetKeys_ACU(
   sheetKey: string,
   definition?: Sheet_ACU,
   precomputedAggregatedSheets?: Record<string, Sheet_ACU>,
+  excludedSheetKeys?: ReadonlySet<string>,
 ): Set<string> {
   const keys = new Set([sheetKey]);
-  for (const explicitKey of readExplicitSheetKeyAliases_ACU(definition)) keys.add(explicitKey);
+  for (const explicitKey of readExplicitSheetKeyAliases_ACU(definition)) {
+    if (!excludedSheetKeys?.has(explicitKey)) keys.add(explicitKey);
+  }
   if (!definition) return keys;
   // 先聚合全历史各表再一次性匹配，确保 findLogicalHistorySheetKeys_ACU 的
   // 精确名优先与多现名歧义去重生效，避免逐条单表 absorb 混入别表 key。
   const aggregated = precomputedAggregatedSheets ?? collectAggregatedHistorySheets_ACU(chat, isolationKey, maxMessageIndex);
-  findLogicalHistorySheetKeys_ACU(aggregated, sheetKey, definition).forEach(key => keys.add(key));
+  findLogicalHistorySheetKeys_ACU(aggregated, sheetKey, definition, excludedSheetKeys).forEach(key => keys.add(key));
   return keys;
 }
 
@@ -2560,6 +2580,7 @@ function introductionHistoryEvidence_ACU(
   sheetKey: string,
   relatedKeys: ReadonlySet<string> = new Set([sheetKey]),
   targetPhysicalTableNames?: ReadonlySet<string>,
+  excludedSheetKeys?: ReadonlySet<string>,
 ): IntroductionHistoryEvidence_ACU {
   const absent = (): IntroductionHistoryEvidence_ACU => ({ status: 'absent', sheetKey });
   const indeterminate = (
@@ -2653,6 +2674,11 @@ function introductionHistoryEvidence_ACU(
         return;
       }
       noteUnattributableGlobal(messageIndex, artifactKind);
+      return;
+    }
+    if (typeof artifact.sheetKey === 'string' && excludedSheetKeys?.has(artifact.sheetKey)) {
+      // 明确归属协调层已排除的隐藏表（如 SQLite 同音表名任务表与人物表共用物理名 renwubiao）：
+      // 不得凭物理表名相同将其历史记录算到新表头上。
       return;
     }
     const matchesByPhysicalName = artifactMatchesTargetPhysicalTableName_ACU(artifact, targetPhysicalTableNames);
@@ -3114,52 +3140,91 @@ async function resolveRevealSource_ACU(
   sheetKey: string,
   preferredHideCheckpoint?: unknown,
   currentSheetCheckpoint?: unknown,
-  logical?: { definition: Sheet_ACU; lifecycle: TableSheetLifecycleProjectionV2_ACU },
+  logical?: {
+    definition: Sheet_ACU;
+    lifecycle: TableSheetLifecycleProjectionV2_ACU;
+    mode?: 'reveal' | 'introduction';
+    excludedSheetKeys?: ReadonlySet<string>;
+  },
 ): Promise<RevealSourceResolution_ACU> {
+  const excludedSheetKeys = logical?.excludedSheetKeys;
+  const isIntroductionMode = logical?.mode === 'introduction';
+  const hasDefinitionIdentity = Boolean(logical?.definition && collectSheetIdentityCanonicals_ACU(logical.definition).length > 0);
+  const matchesIntroductionIdentity = (candidateKey: string, candidateData: unknown): boolean => {
+    if (!isIntroductionMode || !hasDefinitionIdentity || !logical?.definition) return true;
+    return findLogicalHistorySheetKeys_ACU({ [candidateKey]: candidateData }, candidateKey, logical.definition, excludedSheetKeys).length > 0;
+  };
+
   if (logical) {
     const hiddenData = {} as TableDataObject_ACU;
     for (const key of logical.lifecycle.hiddenSheetKeys) {
+      if (excludedSheetKeys?.has(key)) continue;
       const entry = logical.lifecycle.statusBySheetKey[key];
       if (entry?.status === 'hidden' && entry.restoreSourceData) hiddenData[key] = entry.restoreSourceData;
     }
-    if (Object.prototype.hasOwnProperty.call(hiddenData, sheetKey)) {
-      return {
-        status: 'resolved',
-        sheetKey,
-        sourceSheetKeys: [sheetKey],
-        sheetData: deepClone_ACU(hiddenData[sheetKey]) as Sheet_ACU,
-        sourceKind: 'current_sheet_checkpoint',
-        messageIndex: logical.lifecycle.statusBySheetKey[sheetKey]?.lastTimelineMessageIndex ?? maxMessageIndex,
-      };
-    }
-    const keys = findLogicalHistorySheetKeys_ACU(hiddenData, sheetKey, logical.definition);
-    if (keys.length) {
-      const chosenKey = pickLatestHiddenSheetKey_ACU(keys, logical.lifecycle.statusBySheetKey)!;
-      return {
-        status: 'resolved',
-        sheetKey: chosenKey,
-        sourceSheetKeys: [chosenKey],
-        sheetData: deepClone_ACU(hiddenData[chosenKey]) as Sheet_ACU,
-        sourceKind: 'current_sheet_checkpoint',
-        messageIndex: logical.lifecycle.statusBySheetKey[chosenKey]?.lastTimelineMessageIndex ?? maxMessageIndex,
-      };
+    if (!isIntroductionMode) {
+      // 显式 reveal：协调层已认领目标表键，优先按该表键直接恢复。
+      if (Object.prototype.hasOwnProperty.call(hiddenData, sheetKey)) {
+        return {
+          status: 'resolved',
+          sheetKey,
+          sourceSheetKeys: [sheetKey],
+          sheetData: deepClone_ACU(hiddenData[sheetKey]) as Sheet_ACU,
+          sourceKind: 'current_sheet_checkpoint',
+          messageIndex: logical.lifecycle.statusBySheetKey[sheetKey]?.lastTimelineMessageIndex ?? maxMessageIndex,
+        };
+      }
+      // 若目标表键本身在 lifecycle 中处于 hidden（例如缺 restoreSourceData），不改匹配其他同名隐藏表，
+      // 交由下方按该精确表键回退查找；仅当调用方传入未在 lifecycle 中登记的模板键时才按名查找。
+      const exactLifecycleEntry = logical.lifecycle.statusBySheetKey[sheetKey];
+      if (exactLifecycleEntry?.status !== 'hidden') {
+        const keys = findLogicalHistorySheetKeys_ACU(hiddenData, sheetKey, logical.definition, excludedSheetKeys);
+        if (keys.length) {
+          const chosenKey = pickLatestHiddenSheetKey_ACU(keys, logical.lifecycle.statusBySheetKey)!;
+          return {
+            status: 'resolved',
+            sheetKey: chosenKey,
+            sourceSheetKeys: [chosenKey],
+            sheetData: deepClone_ACU(hiddenData[chosenKey]) as Sheet_ACU,
+            sourceKind: 'current_sheet_checkpoint',
+            messageIndex: logical.lifecycle.statusBySheetKey[chosenKey]?.lastTimelineMessageIndex ?? maxMessageIndex,
+          };
+        }
+      }
+    } else {
+      // introduction（含未经过协调层的直接提交）：先按名称和别名匹配未排除的隐藏表，
+      // 多张时选最近隐藏的那张；名称和别名都对不上时，不得仅凭表键相同就恢复。
+      const keys = findLogicalHistorySheetKeys_ACU(hiddenData, sheetKey, logical.definition, excludedSheetKeys);
+      if (keys.length) {
+        const chosenKey = pickLatestHiddenSheetKey_ACU(keys, logical.lifecycle.statusBySheetKey)!;
+        return {
+          status: 'resolved',
+          sheetKey: chosenKey,
+          sourceSheetKeys: [chosenKey],
+          sheetData: deepClone_ACU(hiddenData[chosenKey]) as Sheet_ACU,
+          sourceKind: 'current_sheet_checkpoint',
+          messageIndex: logical.lifecycle.statusBySheetKey[chosenKey]?.lastTimelineMessageIndex ?? maxMessageIndex,
+        };
+      }
     }
   }
   // 优先使用生命周期派生指向的最后 hide checkpoint：hide 语义保证 checkpoint.data 保留
   // 离开 active 状态前的完整数据，且当前 frame 的精确同 key checkpoint 已通过 created/seq
   // 校验。仅在缺少可信 hide checkpoint 时才退回逐边界 bounded replay（兼容旧历史）。
-  if (isObjectRecord_ACU(preferredHideCheckpoint) && (preferredHideCheckpoint as any).sheetKey === sheetKey) {
+  if (!excludedSheetKeys?.has(sheetKey) && isObjectRecord_ACU(preferredHideCheckpoint) && (preferredHideCheckpoint as any).sheetKey === sheetKey) {
     const timeline = (preferredHideCheckpoint as any).timeline;
     const data = (preferredHideCheckpoint as any).data;
     if (isObjectRecord_ACU(timeline) && timeline.kind === 'sheet_hide' && isObjectRecord_ACU(data)) {
-      return {
-        status: 'resolved',
-        sheetKey,
-        sourceSheetKeys: [sheetKey],
-        sheetData: deepClone_ACU(data) as Sheet_ACU,
-        sourceKind: 'current_sheet_checkpoint',
-        messageIndex: maxMessageIndex,
-      };
+      if (matchesIntroductionIdentity(sheetKey, data)) {
+        return {
+          status: 'resolved',
+          sheetKey,
+          sourceSheetKeys: [sheetKey],
+          sheetData: deepClone_ACU(data) as Sheet_ACU,
+          sourceKind: 'current_sheet_checkpoint',
+          messageIndex: maxMessageIndex,
+        };
+      }
     }
     // 候选 hide checkpoint 结构非法：不得静默降级，继续走 bounded replay 验证，若仍找不到则 indeterminate。
   }
@@ -3181,7 +3246,7 @@ async function resolveRevealSource_ACU(
       if (firstFailedBoundary === undefined) firstFailedBoundary = boundary;
       continue;
     }
-    const keys = replayed ? findLogicalHistorySheetKeys_ACU(replayed.data, sheetKey, logical?.definition) : [];
+    const keys = replayed ? findLogicalHistorySheetKeys_ACU(replayed.data, sheetKey, logical?.definition, excludedSheetKeys) : [];
     if (keys.length && replayed) {
       const restored = Object.fromEntries(keys.map(key => [key, deepClone_ACU(replayed.data[key])])) as TableDataObject_ACU;
       mergeLegacySheetIdentities_ACU(restored, [sheetKey]);
@@ -3200,20 +3265,24 @@ async function resolveRevealSource_ACU(
       return { status: 'indeterminate', reason: `bounded replay 返回了非对象 sheet：messageIndex=${boundary}`, messageIndex: boundary };
     }
   }
-  if (isObjectRecord_ACU(currentSheetCheckpoint)
+  if (!excludedSheetKeys?.has(sheetKey)
+    && isObjectRecord_ACU(currentSheetCheckpoint)
     && (currentSheetCheckpoint.sheetKey === undefined || currentSheetCheckpoint.sheetKey === sheetKey)) {
     const checkpointData = currentSheetCheckpoint.data;
     if (isObjectRecord_ACU(checkpointData)) {
-      return {
-        status: 'resolved',
-        sheetKey,
-        sourceSheetKeys: [sheetKey],
-        sheetData: deepClone_ACU(checkpointData) as Sheet_ACU,
-        sourceKind: 'current_sheet_checkpoint',
-        messageIndex: maxMessageIndex,
-      };
+      if (matchesIntroductionIdentity(sheetKey, checkpointData)) {
+        return {
+          status: 'resolved',
+          sheetKey,
+          sourceSheetKeys: [sheetKey],
+          sheetData: deepClone_ACU(checkpointData) as Sheet_ACU,
+          sourceKind: 'current_sheet_checkpoint',
+          messageIndex: maxMessageIndex,
+        };
+      }
+    } else {
+      return { status: 'indeterminate', reason: '当前目标 sheet checkpoint 缺少对象 data', messageIndex: maxMessageIndex };
     }
-    return { status: 'indeterminate', reason: '当前目标 sheet checkpoint 缺少对象 data', messageIndex: maxMessageIndex };
   }
   if (replayFailureCount > 0) {
     return { status: 'indeterminate', reason: `无法完成 ${replayFailureCount} 个 bounded replay 边界`, messageIndex: firstFailedBoundary };
@@ -5381,12 +5450,17 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: target.index });
     const aggregatedHistorySheets = collectAggregatedHistorySheets_ACU(chat, isolationKey, target.index);
     const relatedKeysBySheet = new Map<string, Set<string>>();
+    const excludedHiddenKeysBySheet = new Map<string, ReadonlySet<string>>();
     const targetPhysicalNamesBySheet = new Map<string, Set<string>>();
     const revealCheckpointSources = new Map<string, unknown>();
     for (const change of requestedChanges.filter(item => item.kind === 'introduction' || item.kind === 'reveal')) {
       if (change.kind !== 'introduction' && change.kind !== 'reveal') continue;
+      const excludedHiddenKeys = change.kind === 'introduction'
+        ? normalizeExcludedHiddenSheetKeys_ACU(change.excludedHiddenSheetKeys)
+        : undefined;
+      if (excludedHiddenKeys) excludedHiddenKeysBySheet.set(change.sheetKey, excludedHiddenKeys);
       const relatedKeys = collectLogicalHistorySheetKeys_ACU(
-        chat, isolationKey, target.index, change.sheetKey, change.sheetData, aggregatedHistorySheets,
+        chat, isolationKey, target.index, change.sheetKey, change.sheetData, aggregatedHistorySheets, excludedHiddenKeys,
       );
       relatedKeysBySheet.set(change.sheetKey, relatedKeys);
       targetPhysicalNamesBySheet.set(
@@ -5492,10 +5566,11 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // 被误判成“重复引入”直接拒绝。历史里存在过的表由 history evidence 分支负责唤醒。
       const activeHas = Object.prototype.hasOwnProperty.call(activeReplayState, change.sheetKey);
       const relatedKeys = relatedKeysBySheet.get(change.sheetKey) ?? new Set([change.sheetKey]);
+      const excludedHiddenKeys = excludedHiddenKeysBySheet.get(change.sheetKey);
       const targetPhysicalNames = targetPhysicalNamesBySheet.get(change.sheetKey);
       const sheetName = resolveSheetDisplayNameForError_ACU(change.sheetKey, change.sheetData, options.guideData);
       const historyEvidence = introductionHistoryEvidence_ACU(
-        chat, isolationKey, target.index, change.sheetKey, relatedKeys, targetPhysicalNames,
+        chat, isolationKey, target.index, change.sheetKey, relatedKeys, targetPhysicalNames, excludedHiddenKeys,
       );
       logDebug_ACU(`[V2 Persist] introduction_lifecycle_decision: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, activeHas=${activeHas}, history=${historyEvidence.status}, indeterminateScope=${historyEvidence.indeterminateScope || 'none'}, historyMessageIndex=${historyEvidence.messageIndex ?? 'none'}, historyArtifact=${historyEvidence.artifactKind || 'none'}。`);
       if (activeHas) {
@@ -5537,7 +5612,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           change.sheetKey,
           preferredHideCheckpoint,
           revealCheckpointSources.get(change.sheetKey),
-          { definition: change.sheetData, lifecycle },
+          { definition: change.sheetData, lifecycle, mode: 'introduction', excludedSheetKeys: excludedHiddenKeys },
         );
         assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
         if (revealSource.status === 'resolved') {
@@ -5642,7 +5717,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         change.sheetKey,
         preferredHideCheckpoint,
         revealCheckpointSources.get(change.sheetKey),
-        { definition: change.sheetData, lifecycle },
+        { definition: change.sheetData, lifecycle, mode: 'reveal' },
       );
       assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       if (revealSource.status === 'resolved') {
