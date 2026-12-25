@@ -466,6 +466,12 @@ describe('K2F3 可视化编辑器保存安全（集成）', () => {
         },
       }),
     ];
+    // 补齐与夹具一致的聊天指导表（否则会回退读取 beforeEach 里的单表全局模板）
+    setChatSheetGuideDataForIsolationKey_ACU('', {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: { ...sheetA, content: [sheetA.content[0]] },
+      sheet_2: { ...sheetB, content: [sheetB.content[0]] },
+    }, { reason: 'test_norm_guide', syncTemplateScope: true });
     const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
       updateRuntimeState: false,
       backgroundFixation: 'skip',
@@ -604,14 +610,17 @@ describe('K2F3 可视化编辑器保存安全（集成）', () => {
         },
       }),
     ];
-    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
-      updateRuntimeState: false,
-      backgroundFixation: 'skip',
-    });
-    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+    // 补齐与夹具一致的聊天指导表并经真实 mergeAllIndependentTablesDetailed_ACU 载入
+    setChatSheetGuideDataForIsolationKey_ACU('', {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: { ...sheetA, content: [sheetA.content[0]] },
+      sheet_1: { ...sheetB, content: [sheetB.content[0]] },
+    }, { reason: 'test_reorder_guide', syncTemplateScope: true });
+    const merged = await mergeAllIndependentTablesDetailed_ACU();
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(merged.data));
 
     const store = useVisualizerStore();
-    store.loadSnapshot(JSON.parse(JSON.stringify(displayed!.data)), ['sheet_0', 'sheet_1']);
+    store.loadSnapshot(JSON.parse(JSON.stringify(merged.data)), ['sheet_0', 'sheet_1']);
     // 用户正常把 sheet_1 上移到 sheet_0 前面：tempData 的 orderNo 反转，但 templateBaseData 仍与回放一致
     store.moveSheet('sheet_1', 'up');
 
@@ -1050,7 +1059,7 @@ describe('独立复核阻断 2：经真实 mergeAllIndependentTablesDetailed_ACU
       }, { reason: 'test_name_mapped_key', syncTemplateScope: true });
 
       const { store } = await loadVisualizerFromRealMerge();
-      expect(store.templateBaseData?.sheet_guide_bag?.content?.[1]).toEqual(['1', '钢盾']);
+      expect(store.templateBaseData?.sheet_guide_bag?.content?.[1]).toEqual(['1', '铁剑']);
 
       store.tempData!.sheet_quest = makeSheet('任务', [], { uid: 'sheet_quest', orderNo: 1 });
       store.sheetOrder.push('sheet_quest');
@@ -1168,5 +1177,78 @@ describe('独立复核阻断 2：经真实 mergeAllIndependentTablesDetailed_ACU
       expect(errOrWarn).toContain('不一致');
       expect(errOrWarn).toContain('外部新增历史表');
     }
+  });
+
+  it('草稿打开后指导表新增一张表且原有表元数据与回放相同：保存必须被拦截且草稿保留', async () => {
+    h.state.storageMode = 'native';
+    const baseSheet0 = makeSheet('背包', [['1', '铁剑']], { uid: 'sheet_0', orderNo: 0 });
+    h.state.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: baseSheet0 },
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'legacy-singleton-guide-add-sheet',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '钢盾'] }],
+        },
+      }),
+    ];
+    const initialGuideSheet0 = {
+      uid: 'sheet_0',
+      name: '背包',
+      content: [['row_id', '名称']],
+      sourceData: JSON.parse(JSON.stringify(baseSheet0.sourceData)),
+      updateConfig: JSON.parse(JSON.stringify(baseSheet0.updateConfig)),
+      exportConfig: JSON.parse(JSON.stringify(baseSheet0.exportConfig)),
+      orderNo: 0,
+    };
+    setChatSheetGuideDataForIsolationKey_ACU('', {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: initialGuideSheet0,
+    }, { reason: 'initial_guide_same_as_replay', syncTemplateScope: true });
+
+    const { store } = await loadVisualizerFromRealMerge();
+    store.tempData!.sheet_draft = makeSheet('用户草稿新表', [], { uid: 'sheet_draft', orderNo: 1 });
+    store.sheetOrder.push('sheet_draft');
+    store.setDirty(true);
+
+    // 编辑器打开后，指导表外部新增了一张表 sheet_new_guide，其余原有表元数据与回放完全相同
+    setChatSheetGuideDataForIsolationKey_ACU('', {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: initialGuideSheet0,
+      sheet_new_guide: {
+        uid: 'sheet_new_guide',
+        name: '外部新增指导表',
+        content: [['row_id', '标题']],
+        sourceData: { note: '打开后新增', ddl: 'CREATE TABLE sheet_new_guide (\n  row_id INTEGER PRIMARY KEY,\n  title TEXT\n);' },
+        updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
+        exportConfig: {},
+        orderNo: 1,
+      },
+    }, { reason: 'external_guide_added_sheet_after_open', syncTemplateScope: true });
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(false);
+    expect(store.tempData?.sheet_draft?.name).toBe('用户草稿新表');
+    const errMsg = useToastStore().items.find(item => item.kind === 'error')?.text || '';
+    expect(errMsg).toContain('基线不一致');
+    expect(errMsg).toContain('外部新增指导表');
   });
 });

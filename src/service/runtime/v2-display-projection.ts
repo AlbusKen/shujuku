@@ -115,6 +115,8 @@ export function mergeSheetGuideStructureIntoData_ACU(
     const consumedHistoricalKeys = new Set<string>();
     guideKeys.forEach(k => {
         if (!k || !k.startsWith('sheet_')) return;
+        // 本轮消费的历史 key：catch 兜底需要把它释放回"未消费"集合，
+        // 让末尾的兼容携带循环按原 key 保留历史数据（隔离只丢 guide 表壳，不丢数据）。
         let consumedKeyThisGuide: string | null = null;
         try {
             const guideSheet = guided[k];
@@ -143,6 +145,7 @@ export function mergeSheetGuideStructureIntoData_ACU(
 
                 if (options.structuralAuthority === 'data') {
                     // ── V2：checkpoint 持结构权 ──
+                    // content 原样保留：不覆盖表头、不 padding、不截断。
                     if (!Array.isArray(next.content) || next.content.length === 0) {
                         next.content = [histHeader || ['row_id']];
                     }
@@ -159,6 +162,9 @@ export function mergeSheetGuideStructureIntoData_ACU(
                     guided[k] = next;
                 } else {
                     // ── legacy-v1：guide 持结构权（含 padding），结构冲突时降级为历史结构权 ──
+                    // 全版本兼容读取契约：guide 表头非法（缺 row_id 首列）或历史行比 guide 表头宽
+                    // （旧模板列更多，截断丢格、padding 无意义）时，不 throw、不隔离——该表退回与
+                    // V2 分支一致的"保留历史结构 + 叠加 guide 非结构元数据"处理，数据行原样保留。
                     const guideHeaderValid = !guideHeader || String(guideHeader[0] ?? '') === 'row_id';
                     const hasOverwideRow = !!guideHeader && Array.isArray(next.content)
                         && next.content.slice(1).some((row: unknown) => Array.isArray(row) && row.length > guideHeader.length);
@@ -199,6 +205,7 @@ export function mergeSheetGuideStructureIntoData_ACU(
             } else {
                 // guide-only 表（checkpoint 中不存在）：guide 是唯一结构来源。
                 if (options.structuralAuthority === 'data') {
+                    // V2：校验 row_id 首列后完整物化 guide（含 sourceData.ddl）。
                     const guideHeader = (guideSheet && Array.isArray(guideSheet.content) && Array.isArray(guideSheet.content[0]))
                         ? guideSheet.content[0]
                         : null;
@@ -211,6 +218,8 @@ export function mergeSheetGuideStructureIntoData_ACU(
                 }
             }
         } catch (e) {
+            // 读宽容契约：guide 合并失败只隔离 guide 表壳，不允许连带丢历史数据。
+            // 释放本轮已消费的历史 key，末尾的兼容携带循环会按原 key 原样保留该表。
             if (consumedKeyThisGuide) consumedHistoricalKeys.delete(consumedKeyThisGuide);
             if (shouldLog) {
                 logError_ACU(`[Merge] 表「${k}」合并失败，已隔离 guide 表壳（历史数据按全版本兼容模式原样保留）：`, e);
@@ -221,12 +230,15 @@ export function mergeSheetGuideStructureIntoData_ACU(
     });
 
     // ── 全版本兼容携带：未被任何 guide 表消费的历史表不允许静默丢弃 ──
+    // structuralAuthority='data'（V2 checkpoint 权威）：checkpoint 中存在即有效，全部携带；
+    // structuralAuthority='guide'（legacy-v1）：仅携带含真实数据行的表——无行的旧模板
+    // 占位表继续按"切换模板后不复活"的既有语义丢弃。
     Object.keys(mergedData).forEach(historicalKey => {
         if (!historicalKey.startsWith('sheet_')) return;
         const sheet = mergedData[historicalKey];
         if (!sheet || typeof sheet !== 'object') return;
         if (consumedHistoricalKeys.has(historicalKey)) return;
-        if (guided[historicalKey]) return;
+        if (guided[historicalKey]) return; // key 已被消费或被 guide 占用（direct key match 已优先消费，此分支仅防御）
         const shouldCarry = options.structuralAuthority === 'data' || sheetHasRealRows_ACU(sheet);
         if (!shouldCarry) return;
         guided[historicalKey] = JSON.parse(JSON.stringify(sheet));
@@ -275,7 +287,11 @@ export function projectV2ReplayDataForDisplay_ACU(
     }
 
     const working = JSON.parse(JSON.stringify(replayData)) as Record<string, any>;
+    // [修复顺序] 历史 auto_merged 越界尾列（行宽 = 表头 + 1 且尾格为 'auto_merged'）
+    // 必须在 guide 结构比较之前剥离，否则 +1 宽度差会被误判为结构不一致。
     const autoMergedRepairedKeys = repairLegacyAutoMergedRowTails_ACU(working);
+    // 孤儿身份列错位（表头 ["row_id", 空占位, …]）同样必须在 guide 结构比较之前
+    // 复位：已固化进 checkpoint 的错位形态在此无损归位，宽度差不再误导 padding。
     const orphanRepair = repairLegacyOrphanIdentityColumn_ACU(working);
 
     if (hasUsableSheetGuide_ACU(options.sheetGuideData)) {

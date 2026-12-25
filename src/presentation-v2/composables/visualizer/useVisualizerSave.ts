@@ -896,31 +896,10 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
             logWarnings: false,
           }).data
           : null;
-        let mismatches = compareVisualizerDraftBaselineWithReplay_ACU(
+        const mismatches = compareVisualizerDraftBaselineWithReplay_ACU(
           visualizer.templateBaseData as Record<string, any> | null,
           projectedReplayData,
         );
-        if (mismatches.length > 0 && replayed?.data && sheetGuideData && typeof sheetGuideData === 'object') {
-          const baseObj = visualizer.templateBaseData as Record<string, any> | null;
-          const replayRecord = replayed.data as Record<string, any>;
-          const guideHasSheetAbsentFromBase = Object.keys(sheetGuideData).some(
-            key => key.startsWith('sheet_') && !(baseObj && key in baseObj),
-          );
-          const replayHasSheetAbsentFromGuide = Object.keys(replayRecord).some(
-            key => key.startsWith('sheet_') && !(key in sheetGuideData),
-          );
-          if (guideHasSheetAbsentFromBase || replayHasSheetAbsentFromGuide) {
-            const projectedWithoutGuide = projectV2ReplayDataForDisplay_ACU(replayRecord, {
-              sheetGuideData: null,
-              materializeGuide: materializeDataFromSheetGuide_ACU,
-              getSortedKeys: getSortedSheetKeys_ACU,
-              logWarnings: false,
-            }).data;
-            if (compareVisualizerDraftBaselineWithReplay_ACU(baseObj, projectedWithoutGuide).length === 0) {
-              mismatches = [];
-            }
-          }
-        }
         if (mismatches.length > 0) {
           toastStore.error(
             decoratePostRewriteFailureError_ACU(
