@@ -377,13 +377,18 @@ async function saveGlobalTemplateSnapshot(
     });
   } catch (error) {
     const rawError = error instanceof Error ? error.message : String(error || '模板快照应用失败。');
-    if (!context.isScopeCurrent()) {
+    const errObj = error && typeof error === 'object' ? (error as Record<string, any>) : null;
+    if (!context.isScopeCurrent() || errObj?.scopeSwitched === true) {
       return {
         status: 'scope_switched',
         presetWritten: true,
         presetName: finalGlobalPresetName,
-        applied: false,
-        originalChatChanged: context.rewriteState.rewriteUsed || rawError.includes('原聊天的模板变更已保存'),
+        applied: errObj?.globalTemplateSaved === true,
+        originalChatChanged: Boolean(
+          errObj?.committedToOriginalChat === true
+          || context.rewriteState.rewriteUsed
+          || rawError.includes('原聊天的模板变更已保存'),
+        ),
       };
     }
     throw new Error(
@@ -394,30 +399,58 @@ async function saveGlobalTemplateSnapshot(
       ),
     );
   }
+  const appliedObj = applied && typeof applied === 'object' ? (applied as Record<string, any>) : null;
   const applySucceeded = Boolean(applied)
-    && !(typeof applied === 'object' && 'saved' in applied && applied.saved === false);
-  if (!context.isScopeCurrent()) {
-    const rawError = typeof applied === 'object' && applied && 'error' in applied && typeof (applied as any).error === 'string'
-      ? (applied as any).error
-      : '';
+    && !(appliedObj && 'saved' in appliedObj && appliedObj.saved === false);
+  const globalTemplateSaved = appliedObj && typeof appliedObj.globalTemplateSaved === 'boolean'
+    ? appliedObj.globalTemplateSaved
+    : applySucceeded;
+  const rawError = appliedObj && typeof appliedObj.error === 'string'
+    ? appliedObj.error
+    : '';
+  const committedToOriginalChat = Boolean(
+    appliedObj?.committedToOriginalChat === true
+    || appliedObj?.reconciledCurrentChat === true
+    || rawError.includes('原聊天的模板变更已保存'),
+  );
+  const hasExplicitScopeMeta = Boolean(
+    appliedObj
+    && ('committedToOriginalChat' in appliedObj
+      || 'reconciledCurrentChat' in appliedObj
+      || 'globalTemplateSaved' in appliedObj
+      || 'scopeSwitched' in appliedObj),
+  );
+  if (!context.isScopeCurrent() || appliedObj?.scopeSwitched === true) {
     return {
       status: 'scope_switched',
       presetWritten: true,
       presetName: finalGlobalPresetName,
-      applied: applySucceeded,
-      originalChatChanged: applySucceeded || context.rewriteState.rewriteUsed || rawError.includes('原聊天的模板变更已保存'),
+      applied: globalTemplateSaved,
+      originalChatChanged: hasExplicitScopeMeta
+        ? (committedToOriginalChat || context.rewriteState.rewriteUsed)
+        : (globalTemplateSaved || context.rewriteState.rewriteUsed || committedToOriginalChat),
     };
   }
   // S1-3：inherit_global 聊天下全局切换经协调器，失败（含破坏性 blockers）时
   // 全局预设名/生效模板未变，抛错让保存流程按失败收尾，并如实说明预设已写入预设库。
   if (!applySucceeded) {
-    const rawError = typeof applied === 'object' && applied && 'error' in applied && typeof (applied as any).error === 'string' && (applied as any).error
-      ? (applied as any).error
-      : '模板快照应用失败。';
+    const errorDetail = rawError || '模板快照应用失败。';
+    if (committedToOriginalChat && !globalTemplateSaved) {
+      const mergedMessage = errorDetail.includes('原聊天的模板变更已保存')
+        ? `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用为全局模板；${errorDetail}`
+        : `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用为全局模板；原聊天的模板变更已保存（保留为原聊天独立覆盖），失败原因：${errorDetail}`;
+      throw new Error(
+        decoratePostRewriteFailureError_ACU(
+          context.rewriteState,
+          mergedMessage,
+          '全局模板应用',
+        ),
+      );
+    }
     throw new Error(
       decoratePostRewriteFailureError_ACU(
         context.rewriteState,
-        `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用到当前生效模板：${rawError}`,
+        `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用到当前生效模板：${errorDetail}`,
         '全局模板应用',
       ),
     );

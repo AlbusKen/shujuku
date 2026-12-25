@@ -2568,6 +2568,155 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
         expect(toastMock.info).not.toHaveBeenCalled();
       }
     });
+
+    it('跨线配合：saveTemplateToGlobal 按 committedToOriginalChat 与 globalTemplateSaved 准确提示三种全局切换结果', async () => {
+      const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+      const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+
+      // 情况 1：原聊天已提交、全局模板未保存时切聊
+      {
+        const store = useVisualizerStore();
+        runtimeMock.currentChatFileIdentifier_ACU = 'chat-a';
+        serviceMock.sanitizeTemplateSnapshotForChat_ACU.mockImplementationOnce((value: any) => ({
+          templateStr: JSON.stringify(value),
+          templateObj: value,
+        }));
+        serviceMock.applyTemplatePresetToCurrent_ACU.mockImplementationOnce(async () => {
+          runtimeMock.currentChatFileIdentifier_ACU = 'chat-b';
+          return {
+            saved: false,
+            scope: 'global',
+            presetName: '现有预设',
+            reconciledCurrentChat: true,
+            committedToOriginalChat: true,
+            globalTemplateSaved: false,
+            scopeSwitched: true,
+            error: '原聊天的模板变更已保存（保留为原聊天独立覆盖），但期间已切换聊天，未保存全局模板，也未改动当前聊天状态。',
+          };
+        });
+        store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('跨线1') }, ['sheet_test_vz2']);
+        store.setDirty(true);
+
+        const saved = await useVisualizerSave({
+          confirmOverwriteGlobalPreset: vi.fn(async () => true),
+        }).saveTemplateToGlobal();
+
+        expect(saved).toBe(false);
+        expect(store.lastSavedTarget).toBeNull();
+        expect(serviceMock.saveTableLocksForSheet_ACU).not.toHaveBeenCalled();
+        const warnMsg = String(toastMock.warning.mock.calls[0]?.[0] || '');
+        expect(warnMsg).toBe('全局预设「现有预设」已写入预设库，原聊天的历史改写或模板变更已保存，但期间已切换聊天且应用未完成（未改动当前聊天）。');
+        expect(warnMsg).not.toContain('终止');
+      }
+
+      // 情况 2a：全局模板与原聊天均已保存后切聊
+      vi.clearAllMocks();
+      {
+        setActivePinia(createPinia());
+        const store = useVisualizerStore();
+        runtimeMock.currentChatFileIdentifier_ACU = 'chat-a';
+        serviceMock.sanitizeTemplateSnapshotForChat_ACU.mockImplementationOnce((value: any) => ({
+          templateStr: JSON.stringify(value),
+          templateObj: value,
+        }));
+        serviceMock.applyTemplatePresetToCurrent_ACU.mockImplementationOnce(async () => {
+          runtimeMock.currentChatFileIdentifier_ACU = 'chat-b';
+          return {
+            saved: true,
+            scope: 'global',
+            presetName: '现有预设',
+            reconciledCurrentChat: true,
+            committedToOriginalChat: true,
+            globalTemplateSaved: true,
+            scopeSwitched: true,
+            runtimeReady: false,
+            postCommitWarning: '全局模板与原聊天变更已保存，但期间已切换聊天，未改动当前聊天的模板范围与运行时状态。',
+          };
+        });
+        store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('跨线2a') }, ['sheet_test_vz2']);
+        store.setDirty(true);
+
+        const saved = await useVisualizerSave({
+          confirmOverwriteGlobalPreset: vi.fn(async () => true),
+        }).saveTemplateToGlobal();
+
+        expect(saved).toBe(false);
+        expect(store.lastSavedTarget).toBeNull();
+        expect(serviceMock.saveTableLocksForSheet_ACU).not.toHaveBeenCalled();
+        const warnMsg = String(toastMock.warning.mock.calls[0]?.[0] || '');
+        expect(warnMsg).toBe('全局预设「现有预设」已写入并应用，原聊天相关历史或配置已保存，但期间已切换聊天，已停止更新当前聊天锁定设置与界面（未改动当前聊天）。');
+        expect(warnMsg).not.toContain('终止');
+      }
+
+      // 情况 2b：仅全局模板已保存（未改动原聊天）后切聊
+      vi.clearAllMocks();
+      {
+        setActivePinia(createPinia());
+        const store = useVisualizerStore();
+        runtimeMock.currentChatFileIdentifier_ACU = 'chat-a';
+        serviceMock.sanitizeTemplateSnapshotForChat_ACU.mockImplementationOnce((value: any) => ({
+          templateStr: JSON.stringify(value),
+          templateObj: value,
+        }));
+        serviceMock.applyTemplatePresetToCurrent_ACU.mockImplementationOnce(async () => {
+          runtimeMock.currentChatFileIdentifier_ACU = 'chat-b';
+          return {
+            saved: true,
+            scope: 'global',
+            presetName: '现有预设',
+            globalTemplateSaved: true,
+            scopeSwitched: true,
+            runtimeReady: false,
+            postCommitWarning: '全局模板已保存，但期间已切换聊天，未改动当前聊天的模板范围与运行时状态。',
+          };
+        });
+        store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('跨线2b') }, ['sheet_test_vz2']);
+        store.setDirty(true);
+
+        const saved = await useVisualizerSave({
+          confirmOverwriteGlobalPreset: vi.fn(async () => true),
+        }).saveTemplateToGlobal();
+
+        expect(saved).toBe(false);
+        expect(store.lastSavedTarget).toBeNull();
+        const warnMsg = String(toastMock.warning.mock.calls[0]?.[0] || '');
+        expect(warnMsg).toBe('全局预设「现有预设」已写入并应用，但期间已切换聊天，已停止更新当前聊天锁定设置与界面（未改动当前聊天）。');
+        expect(warnMsg).not.toContain('原聊天相关历史或配置已保存');
+        expect(warnMsg).not.toContain('终止');
+      }
+
+      // 情况 3：原聊天已提交，但写入全局模板失败（未切聊）
+      vi.clearAllMocks();
+      {
+        setActivePinia(createPinia());
+        const store = useVisualizerStore();
+        runtimeMock.currentChatFileIdentifier_ACU = 'chat-a';
+        serviceMock.sanitizeTemplateSnapshotForChat_ACU.mockImplementationOnce((value: any) => ({
+          templateStr: JSON.stringify(value),
+          templateObj: value,
+        }));
+        serviceMock.applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({
+          saved: false,
+          reconciledCurrentChat: true,
+          committedToOriginalChat: true,
+          globalTemplateSaved: false,
+          error: '原聊天的模板变更已保存（保留为原聊天独立覆盖），但写入全局模板失败：磁盘已满',
+        });
+        store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('跨线3') }, ['sheet_test_vz2']);
+        store.setDirty(true);
+
+        const saved = await useVisualizerSave({
+          confirmOverwriteGlobalPreset: vi.fn(async () => true),
+        }).saveTemplateToGlobal();
+
+        expect(saved).toBe(false);
+        expect(store.lastSavedTarget).toBeNull();
+        const errMsg = String(toastMock.error.mock.calls[0]?.[0] || '');
+        expect(errMsg).toBe('全局预设「现有预设」已写入预设库，但尚未应用为全局模板；原聊天的模板变更已保存（保留为原聊天独立覆盖），但写入全局模板失败：磁盘已满');
+        expect(errMsg).not.toContain('尚未应用到当前生效模板');
+        expect(errMsg).not.toContain('终止');
+      }
+    });
   });
 
   describe('K2F3 第 2 项：saveTemplateToCurrentChat 基线核对与切聊提示参数', () => {
