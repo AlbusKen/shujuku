@@ -1,37 +1,63 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
 import { cloneIsolatedData_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
-import type { TableDataObject_ACU } from '../../shared/models/table-data';
+import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import {
   captureChatOperationScope_ACU,
   chatOperationScopeMatches_ACU,
   type ChatOperationScopeSnapshot_ACU,
 } from '../runtime/chat-operation-scope';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
-import { buildCanonicalFullCheckpoint_ACU } from './canonical-checkpoint-builder';
+import { buildCanonicalFullCheckpoint_ACU, buildCanonicalSheetCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { auditTableDataForUpgrade_ACU, getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { repairTableDataFromAudit_ACU, type UpgradeIdRemap_ACU } from './table-data-repair';
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
 import { detectPhysicalTableNameCollisions_ACU, type PhysicalTableNameCollision_ACU } from '../../shared/sheet-identity';
 import { getCurrentStorageMode } from './storage-mode';
 import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
-import { inspectIsolatedDataContainer_ACU, resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
-import { findLatestTransitionCheckpoint_ACU, isFrameArtifactAfterSpv79TransitionCutoff_ACU } from './compat-transition-checkpoint';
+import {
+  extractValidEventSheetKeys_ACU,
+  inspectIsolatedDataContainer_ACU,
+  isReplayableV2TagData_ACU,
+  resolveV2ReplayRoot_ACU,
+  sanitizeScheduleSummaryMapV2_ACU,
+  sanitizeSheetScheduleSummaryV2_ACU,
+} from './storage-frame-v2-root';
+import {
+  dedupeCompatTransitionRowIdentities_ACU,
+  findLatestTransitionCheckpoint_ACU,
+  isFrameArtifactAfterSpv79TransitionCutoff_ACU,
+} from './compat-transition-checkpoint';
 import { didSqliteFallbackAfterReload_ACU, reloadStorageProvider } from './table-storage-strategy';
 import {
   applyCompatTransitionPlacementsToChat_ACU,
   buildCompatTransitionFixationPlan_ACU,
   collectCompatTransitionAffectedIndices_ACU,
   collectScheduleSummaryFromFramesV2_ACU,
+  deriveSheetLifecycleFromFramesV2_ACU,
   flushPendingCompatTransitionFixations_ACU,
   loadTableStateFromFramesV2Detailed_ACU,
   type CompatTransitionPlacement_ACU,
+  type TableReplayBaseKindV2_ACU,
   type TableReplayCompatibilityRepairV2_ACU,
 } from './storage-frame-v2-replay';
 import { assertSingleActiveFullCheckpointV2_ACU } from './storage-frame-v2-persist';
-import type { TableMutationLogEntryV2_ACU, TableMutationOperationV2_ACU, TablePatchV2_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
+import { resolveTemplateSwitchMode_ACU } from './template-switch-mode-resolver';
+import type {
+  TableCheckpointScheduleSummaryV2_ACU,
+  TableMutationLogEntryV2_ACU,
+  TableMutationOperationV2_ACU,
+  TablePatchV2_ACU,
+  TableSheetCheckpointV2_ACU,
+  TableStorageFrameV2_ACU,
+  TableV2RecoveryBackup_ACU,
+} from './storage-frame-v2-types';
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
-import { frameHasSheetTimelineArtifacts_ACU } from './storage-frame-v2-sheet-events';
+import {
+  appendFrameSheetTimelineEvents_ACU,
+  frameHasSheetTimelineArtifacts_ACU,
+  getFrameSheetCheckpointRecords_ACU,
+} from './storage-frame-v2-sheet-events';
 
 type RecoveryKind_ACU = 'repaired_full_checkpoint' | 'confirmed_orphan_data_replace' | 'temporary_sheet_anchor_convergence' | 'redundant_full_checkpoint_convergence' | 'restored_from_recovery_backup' | 'compat_tolerant_replay_fixation';
 export type V2RecoveryStatus_ACU = 'healthy' | 'recoverable_repaired_checkpoint' | 'recoverable_orphan_data_replace' | 'recoverable_temporary_sheet_anchor' | 'recoverable_compat_tolerant_replay' | 'recoverable_redundant_full_checkpoint' | 'recoverable_from_recovery_backup' | 'unrecoverable_late_checkpoint_artifacts' | 'unrecoverable_no_base' | 'unrecoverable_identity_conflict' | 'unrecoverable';
@@ -705,7 +731,7 @@ function downgradeFullCheckpointToFallbackOnMessage_ACU(
     ...(rawFrame.sheetTimelineEvents !== undefined ? { sheetTimelineEvents: clone_ACU(rawFrame.sheetTimelineEvents) } : {}),
     ...(rawFrame.manualRefillProgress ? { manualRefillProgress: clone_ACU(rawFrame.manualRefillProgress) } : {}),
   };
-  const isolatedData = cloneIsolatedData_ACU(message);
+  const isolatedData = cloneIsolatedData_ACU(message) as Record<string, any>;
   const nextTagData: Record<string, any> = {
     ...isolatedData[isolationKey],
     _acu_storage_version: 2 as const,
@@ -799,21 +825,21 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
         ...(originalFrame.sheetTimelineEvents !== undefined ? { sheetTimelineEvents: clone_ACU(originalFrame.sheetTimelineEvents) } : {}),
         ...(originalFrame.manualRefillProgress ? { manualRefillProgress: clone_ACU(originalFrame.manualRefillProgress) } : {}),
       };
-      const isolatedData = cloneIsolatedData_ACU(message);
-      const recoveryBackup: TableV2RecoveryBackup_ACU = {
+      const isolatedData = cloneIsolatedData_ACU(message) as Record<string, any>;
+      const nextTagData: Record<string, any> = {
+        ...isolatedData[plan.isolationKey],
+        _acu_storage_version: 2 as const,
+        storageFrame: downgradedFrame,
+      };
+      attachRecoveryBackupPreservingExisting_ACU(nextTagData, {
         version: 1,
         createdAt: Date.now(),
         recoveryKind: plan.kind,
         sourceMessageIndex,
         failedMessageIndex: messageIndex,
         storageFrame: originalFrame,
-      };
-      isolatedData[plan.isolationKey] = {
-        ...isolatedData[plan.isolationKey],
-        _acu_storage_version: 2 as const,
-        storageFrame: downgradedFrame,
-        recoveryBackup,
-      };
+      });
+      isolatedData[plan.isolationKey] = nextTagData;
       message.TavernDB_ACU_IsolatedData = isolatedData;
     }
     return candidateChat;
@@ -847,7 +873,7 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
     removeTransitionCheckpointsUpToIndex_ACU(candidateChat, plan.isolationKey, sourceMessageIndex);
   }
 
-  const isolatedData = cloneIsolatedData_ACU(sourceMessage);
+  const isolatedData = cloneIsolatedData_ACU(sourceMessage) as Record<string, any>;
   // 修复的是已验证的 checkpoint 基底，不是把其后 artifact 一并抹掉。
   // 只有已被诊断为完整可替换的孤立 frame/临时补锚才收敛为纯 checkpoint。
   const recoveredFrame: TableStorageFrameV2_ACU = plan.kind === 'repaired_full_checkpoint'
@@ -1008,6 +1034,7 @@ function formatRecoveryBackupKindLabel_ACU(kind: string | undefined): string {
     case 'redundant_full_checkpoint_convergence': return '多余全量快照降级前备份';
     case 'restored_from_recovery_backup': return '备份恢复前留存';
     case 'compat_tolerant_replay_fixation': return '兼容回放固化前备份';
+    case 'current_table_archive': return '以当前表格建新存档前备份';
     default: return '历史备份';
   }
 }
@@ -1550,4 +1577,1302 @@ export async function commitPreparedV2Recovery_ACU(
   } catch (error) {
     return { status: 'committed_postcondition_failed', planId, error: getErrorMessage_ACU(error) };
   }
+}
+
+// ─── K1：以当前表格建立新存档 ────────────────────────────────────────────────
+
+export type CurrentTableArchiveStatus_ACU =
+  | 'ready'
+  | 'requires_confirmation'
+  | 'partial_unreadable'
+  | 'unreadable_or_empty'
+  | 'no_v2_history';
+
+export interface CurrentTableArchiveRuntimeDiff_ACU {
+  sheetKey: string;
+  sheetName: string;
+  reason: 'missing_in_replay' | 'missing_in_runtime' | 'content_mismatch';
+  replayRowCount: number;
+  runtimeRowCount: number;
+}
+
+export interface CurrentTableArchiveUnreadableRecord_ACU {
+  messageIndex: number;
+  aiFloor: number;
+  reason: string;
+  sheetKey?: string;
+  sheetName?: string;
+  attributable: boolean;
+}
+
+export interface CurrentTableArchiveConflictMerge_ACU {
+  fromKey: string;
+  toKey: string;
+  canonicalName: string;
+  conflictingRowIds: string[];
+  overriddenRows: number;
+  appendedRows: number;
+}
+
+export interface PrepareCurrentTableArchiveOptions_ACU {
+  chat?: any[];
+  isolationKey?: string;
+  /** 可选：界面当前展示的运行时表格，传入后会与回放结果逐表核对。 */
+  runtimeTableData?: TableDataObject_ACU | null;
+  /**
+   * 可选：由上层确认流程（如部分表读不出时「仅让坏表从空表开始」）提供的最终表数据覆盖；
+   * 仅在聊天确有真实 V2 回放数据或显式部分恢复数据时生效，绝不把模板临时垫底空表写成存档。
+   */
+  overrideData?: TableDataObject_ACU | null;
+}
+
+export interface CurrentTableArchiveAssessment_ACU {
+  status: CurrentTableArchiveStatus_ACU;
+  planId?: string;
+  isolationKey: string;
+  targetMessageIndex?: number;
+  targetAiFloor?: number;
+  replayBaseKind?: TableReplayBaseKindV2_ACU;
+  requiresConfirmation: boolean;
+  candidateData?: TableDataObject_ACU;
+  migratedHiddenSheetKeys: string[];
+  unreadableOldRecords: CurrentTableArchiveUnreadableRecord_ACU[];
+  unreadableSheets: CurrentTableArchiveUnreadableRecord_ACU[];
+  runtimeDiffs: CurrentTableArchiveRuntimeDiff_ACU[];
+  conflictingIdentityMerges: CurrentTableArchiveConflictMerge_ACU[];
+  rowIdRepairCount: number;
+  hasRestorableRecoveryBackup: boolean;
+  message: string;
+}
+
+export interface CommitCurrentTableArchiveOptions_ACU {
+  /** 当 assessment.requiresConfirmation 为 true 时必须显式传入 true。 */
+  confirmProceed?: boolean;
+}
+
+export interface CurrentTableArchiveCommitResult_ACU {
+  status: V2RecoveryCommitStatus_ACU;
+  planId: string;
+  targetMessageIndex?: number;
+  downgradedFullCheckpointIndices?: number[];
+  removedTransitionCheckpointIndices?: number[];
+  migratedHiddenSheetKeys?: string[];
+  unreadableOldRecordCount?: number;
+  notice?: string;
+  error?: string;
+  scopeChanged?: boolean;
+  scopeChangeKind?: V2RecoveryScopeChangeKind_ACU;
+}
+
+interface MigratedHiddenSheetSpec_ACU {
+  sheetKey: string;
+  data: Sheet_ACU;
+  scheduleSummary?: TableCheckpointScheduleSummaryV2_ACU;
+  hideSourcePresetName?: string;
+  createdAt?: number;
+}
+
+interface CurrentTableArchivePlan_ACU {
+  planId: string;
+  status: CurrentTableArchiveStatus_ACU;
+  chat: any[];
+  chatKey: string;
+  scope: ChatOperationScopeSnapshot_ACU;
+  isolationKey: string;
+  targetMessageIndex: number;
+  targetAiFloor: number;
+  requiresConfirmation: boolean;
+  candidateData: TableDataObject_ACU;
+  activeScheduleSummary: Record<string, TableCheckpointScheduleSummaryV2_ACU>;
+  expectedFullScheduleSummary: Record<string, TableCheckpointScheduleSummaryV2_ACU>;
+  migratedHiddenSheets: MigratedHiddenSheetSpec_ACU[];
+  unreadableOldRecords: CurrentTableArchiveUnreadableRecord_ACU[];
+  chatTagFingerprints: Array<{ messageIndex: number; fingerprint: string }>;
+}
+
+const currentTableArchivePlans_ACU = new Map<string, CurrentTableArchivePlan_ACU>();
+
+function buildArchivePlanId_ACU(): string {
+  return `v2_archive_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function hasAnyV2HistoryEvidenceOnTag_ACU(tagData: unknown): boolean {
+  if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) return false;
+  const record = tagData as Record<string, unknown>;
+  return hasV2TableHistoryEvidence_ACU(record)
+    || isReplayableV2TagData_ACU(record)
+    || record.storageFrame !== undefined
+    || (record.compatTransitionCheckpoint !== undefined && record.compatTransitionCheckpoint !== null)
+    || (record.spv79TransitionCheckpoint !== undefined && record.spv79TransitionCheckpoint !== null);
+}
+
+function findLatestAiMessageIndexWithV2History_ACU(chat: any[], isolationKey: string): number {
+  for (let messageIndex = chat.length - 1; messageIndex >= 0; messageIndex -= 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    if (inspectIsolatedDataContainer_ACU(message).status !== 'valid') continue;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey);
+    if (hasAnyV2HistoryEvidenceOnTag_ACU(tagData)) return messageIndex;
+  }
+  return -1;
+}
+
+function captureAllAiTagFingerprints_ACU(
+  chat: any[],
+  isolationKey: string,
+): Array<{ messageIndex: number; fingerprint: string }> {
+  const fingerprints: Array<{ messageIndex: number; fingerprint: string }> = [];
+  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const containerInspection = inspectIsolatedDataContainer_ACU(message);
+    const fingerprint = containerInspection.status === 'corrupt'
+      ? `corrupt:${JSON.stringify(message.TavernDB_ACU_IsolatedData)}`
+      : getTagDataFingerprint_ACU(chat, isolationKey, messageIndex);
+    fingerprints.push({ messageIndex, fingerprint });
+  }
+  return fingerprints;
+}
+
+function archivePlanChatUnchanged_ACU(plan: CurrentTableArchivePlan_ACU): string | null {
+  const current = captureAllAiTagFingerprints_ACU(plan.chat, plan.isolationKey);
+  if (current.length !== plan.chatTagFingerprints.length) {
+    return '聊天 AI 楼层数量在建立存档期间已变化，请重新发起当前操作。';
+  }
+  for (let index = 0; index < current.length; index += 1) {
+    if (current[index].messageIndex !== plan.chatTagFingerprints[index].messageIndex
+      || current[index].fingerprint !== plan.chatTagFingerprints[index].fingerprint) {
+      return `楼层 #${plan.chatTagFingerprints[index].messageIndex} 的表格历史已变化，请重新发起当前操作。`;
+    }
+  }
+  return null;
+}
+
+function padShortSheetRowsWithoutRenumbering_ACU(data: TableDataObject_ACU): void {
+  for (const [sheetKey, value] of Object.entries(data)) {
+    if (!sheetKey.startsWith('sheet_') || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const sheet = value as Sheet_ACU;
+    if (!Array.isArray(sheet.content) || !Array.isArray(sheet.content[0])) continue;
+    const headerLength = sheet.content[0].length;
+    for (let rowIndex = 1; rowIndex < sheet.content.length; rowIndex += 1) {
+      const row = sheet.content[rowIndex];
+      if (!Array.isArray(row)) continue;
+      while (row.length < headerLength) row.push(null);
+    }
+  }
+}
+
+function mergeScheduleSummaryEntryMax_ACU(
+  left: TableCheckpointScheduleSummaryV2_ACU | undefined,
+  right: TableCheckpointScheduleSummaryV2_ACU | undefined,
+  maxAiFloor: number,
+): TableCheckpointScheduleSummaryV2_ACU | undefined {
+  const cleanLeft = sanitizeSheetScheduleSummaryV2_ACU(left, { maxAiFloor, dropEmpty: true });
+  const cleanRight = sanitizeSheetScheduleSummaryV2_ACU(right, { maxAiFloor, dropEmpty: true });
+  if (!cleanLeft && !cleanRight) return undefined;
+  const merged: TableCheckpointScheduleSummaryV2_ACU = {};
+  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+    const a = cleanLeft?.[field];
+    const b = cleanRight?.[field];
+    if (a !== undefined && b !== undefined) merged[field] = Math.max(a, b);
+    else if (a !== undefined) merged[field] = a;
+    else if (b !== undefined) merged[field] = b;
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function collectHiddenSheetScheduleSummary_ACU(
+  chat: any[],
+  isolationKey: string,
+  targetMessageIndex: number,
+  targetAiFloor: number,
+  hiddenSheetKey: string,
+  collectedSummary: Record<string, TableCheckpointScheduleSummaryV2_ACU>,
+  hideMessageIndex?: number,
+): TableCheckpointScheduleSummaryV2_ACU | undefined {
+  let merged = sanitizeSheetScheduleSummaryV2_ACU(collectedSummary[hiddenSheetKey], {
+    maxAiFloor: targetAiFloor,
+    dropEmpty: true,
+  });
+
+  const absorbCheckpointSummary = (checkpoint: unknown): void => {
+    if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) return;
+    const cp = checkpoint as Record<string, unknown>;
+    if (cp.sheetKey !== undefined && cp.sheetKey !== hiddenSheetKey) return;
+    merged = mergeScheduleSummaryEntryMax_ACU(merged, cp.scheduleSummary as TableCheckpointScheduleSummaryV2_ACU | undefined, targetAiFloor);
+  };
+
+  if (hideMessageIndex !== undefined && hideMessageIndex >= 0 && hideMessageIndex < chat.length) {
+    const hideTag = readIsolatedTagData_ACU(chat[hideMessageIndex], isolationKey) as Record<string, any> | null;
+    const hideFrame = hideTag?.storageFrame;
+    if (hideFrame && typeof hideFrame === 'object' && !Array.isArray(hideFrame)) {
+      try {
+        const records = getFrameSheetCheckpointRecords_ACU(hideFrame as TableStorageFrameV2_ACU);
+        for (let idx = records.length - 1; idx >= 0; idx -= 1) {
+          const cp = records[idx]?.checkpoint;
+          if (cp?.sheetKey === hiddenSheetKey && cp?.timeline?.kind === 'sheet_hide') {
+            absorbCheckpointSummary(cp);
+            break;
+          }
+        }
+      } catch {
+        // 忽略结构损坏的 timeline 集合，继续从全历史兜底提取
+      }
+      if (hideFrame.perSheetCheckpoints && typeof hideFrame.perSheetCheckpoints === 'object' && !Array.isArray(hideFrame.perSheetCheckpoints)) {
+        absorbCheckpointSummary(hideFrame.perSheetCheckpoints[hiddenSheetKey]);
+      }
+    }
+  }
+
+  const upperBound = Math.min(chat.length - 1, targetMessageIndex);
+  let aiFloor = 0;
+  for (let messageIndex = 0; messageIndex <= upperBound; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    aiFloor += 1;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    const frame = tagData?.storageFrame;
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) continue;
+
+    if (frame.checkpoint && typeof frame.checkpoint === 'object' && !Array.isArray(frame.checkpoint)) {
+      const cpSummary = (frame.checkpoint as Record<string, any>).scheduleSummary;
+      if (cpSummary && typeof cpSummary === 'object' && !Array.isArray(cpSummary)) {
+        merged = mergeScheduleSummaryEntryMax_ACU(merged, cpSummary[hiddenSheetKey], targetAiFloor);
+      }
+      const cpEvent = (frame.checkpoint as Record<string, any>).event;
+      if (cpEvent && typeof cpEvent === 'object') {
+        const filled = [...extractValidEventSheetKeys_ACU(cpEvent.filledSheetKeys), ...extractValidEventSheetKeys_ACU(cpEvent.groupKeys)];
+        const changed = extractValidEventSheetKeys_ACU(cpEvent.changedSheetKeys);
+        if (filled.includes(hiddenSheetKey)) merged = mergeScheduleSummaryEntryMax_ACU(merged, { lastFilledAiFloor: aiFloor }, targetAiFloor);
+        if (changed.includes(hiddenSheetKey)) merged = mergeScheduleSummaryEntryMax_ACU(merged, { lastChangedAiFloor: aiFloor }, targetAiFloor);
+      }
+    }
+
+    try {
+      const records = getFrameSheetCheckpointRecords_ACU(frame as TableStorageFrameV2_ACU);
+      for (const record of records) {
+        const cp = record.checkpoint;
+        if (!cp || cp.sheetKey !== hiddenSheetKey) continue;
+        absorbCheckpointSummary(cp);
+        if (cp.event && typeof cp.event === 'object') {
+          const filled = [...extractValidEventSheetKeys_ACU(cp.event.filledSheetKeys), ...extractValidEventSheetKeys_ACU(cp.event.groupKeys)];
+          const changed = extractValidEventSheetKeys_ACU(cp.event.changedSheetKeys);
+          if (filled.includes(hiddenSheetKey)) merged = mergeScheduleSummaryEntryMax_ACU(merged, { lastFilledAiFloor: aiFloor }, targetAiFloor);
+          if (changed.includes(hiddenSheetKey)) merged = mergeScheduleSummaryEntryMax_ACU(merged, { lastChangedAiFloor: aiFloor }, targetAiFloor);
+        }
+      }
+    } catch {
+      if (frame.perSheetCheckpoints && typeof frame.perSheetCheckpoints === 'object' && !Array.isArray(frame.perSheetCheckpoints)) {
+        absorbCheckpointSummary(frame.perSheetCheckpoints[hiddenSheetKey]);
+      }
+    }
+
+    const rawEntries = frame.logEntries;
+    const entries = Array.isArray(rawEntries)
+      ? rawEntries
+      : (rawEntries && typeof rawEntries === 'object' ? [rawEntries] : []);
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const filled = [...extractValidEventSheetKeys_ACU(entry.filledSheetKeys), ...extractValidEventSheetKeys_ACU(entry.groupKeys)];
+      const changed = extractValidEventSheetKeys_ACU(entry.changedSheetKeys);
+      if (filled.includes(hiddenSheetKey)) merged = mergeScheduleSummaryEntryMax_ACU(merged, { lastFilledAiFloor: aiFloor }, targetAiFloor);
+      if (changed.includes(hiddenSheetKey)) merged = mergeScheduleSummaryEntryMax_ACU(merged, { lastChangedAiFloor: aiFloor }, targetAiFloor);
+    }
+  }
+
+  return merged;
+}
+
+function normalizeSheetContentForRuntimeDiff_ACU(sheet: unknown): unknown[][] {
+  if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) return [];
+  const content = (sheet as { content?: unknown }).content;
+  if (!Array.isArray(content)) return [];
+  return content.map((row, rowIndex) => {
+    if (!Array.isArray(row)) return [];
+    return row.map((cell, colIndex) => {
+      if (rowIndex > 0 && colIndex === 0 && cell !== null && cell !== undefined) {
+        return String(cell).trim();
+      }
+      return cell ?? null;
+    });
+  });
+}
+
+function compareRuntimeWithReplayData_ACU(
+  replayData: TableDataObject_ACU,
+  runtimeData: TableDataObject_ACU,
+): CurrentTableArchiveRuntimeDiff_ACU[] {
+  const diffs: CurrentTableArchiveRuntimeDiff_ACU[] = [];
+  const replayRecord = replayData as Record<string, any>;
+  const runtimeRecord = runtimeData as Record<string, any>;
+  const allKeys = [...new Set([
+    ...Object.keys(replayRecord).filter(key => key.startsWith('sheet_')),
+    ...Object.keys(runtimeRecord).filter(key => key.startsWith('sheet_')),
+  ])].sort();
+
+  for (const sheetKey of allKeys) {
+    const replaySheet = replayRecord[sheetKey];
+    const runtimeSheet = runtimeRecord[sheetKey];
+    const replayRows = normalizeSheetContentForRuntimeDiff_ACU(replaySheet);
+    const runtimeRows = normalizeSheetContentForRuntimeDiff_ACU(runtimeSheet);
+    const sheetName = String(replaySheet?.name || runtimeSheet?.name || sheetKey);
+    const replayRowCount = Math.max(0, replayRows.length - 1);
+    const runtimeRowCount = Math.max(0, runtimeRows.length - 1);
+
+    if (!replaySheet) {
+      diffs.push({ sheetKey, sheetName, reason: 'missing_in_replay', replayRowCount: 0, runtimeRowCount });
+      continue;
+    }
+    if (!runtimeSheet) {
+      diffs.push({ sheetKey, sheetName, reason: 'missing_in_runtime', replayRowCount, runtimeRowCount: 0 });
+      continue;
+    }
+    if (JSON.stringify(replayRows) !== JSON.stringify(runtimeRows)) {
+      diffs.push({ sheetKey, sheetName, reason: 'content_mismatch', replayRowCount, runtimeRowCount });
+    }
+  }
+  return diffs;
+}
+
+function hasAnyRestorableRecoveryBackup_ACU(chat: any[], isolationKey: string): boolean {
+  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (!tagData || typeof tagData !== 'object') continue;
+    const candidates: TableV2RecoveryBackup_ACU[] = [];
+    if (tagData.recoveryBackup && typeof tagData.recoveryBackup === 'object') {
+      candidates.push(tagData.recoveryBackup);
+    }
+    if (Array.isArray(tagData.recoveryBackupHistory)) {
+      for (const item of tagData.recoveryBackupHistory) {
+        if (item && typeof item === 'object') candidates.push(item);
+      }
+    }
+    for (const backup of candidates) {
+      if (inspectRecoveryBackupEntry_ACU(backup).kind === 'valid_full_data') return true;
+    }
+  }
+  return false;
+}
+
+function scanArchiveUnreadableRecords_ACU(
+  chat: any[],
+  isolationKey: string,
+  targetMessageIndex: number,
+  rootMessageIndex: number,
+  transitionRef: ReturnType<typeof findLatestTransitionCheckpoint_ACU>,
+): {
+  unreadableOldRecords: CurrentTableArchiveUnreadableRecord_ACU[];
+  atOrAfterRootUnreadable: CurrentTableArchiveUnreadableRecord_ACU[];
+} {
+  const unreadableOldRecords: CurrentTableArchiveUnreadableRecord_ACU[] = [];
+  const atOrAfterRootUnreadable: CurrentTableArchiveUnreadableRecord_ACU[] = [];
+  const upperBound = Math.min(chat.length - 1, targetMessageIndex);
+
+  for (let messageIndex = 0; messageIndex <= upperBound; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const aiFloor = countAiFloorInChat_ACU(chat, messageIndex);
+    const containerInspection = inspectIsolatedDataContainer_ACU(message);
+    if (containerInspection.status === 'corrupt') {
+      const record: CurrentTableArchiveUnreadableRecord_ACU = {
+        messageIndex,
+        aiFloor,
+        reason: containerInspection.reason,
+        attributable: false,
+      };
+      unreadableOldRecords.push(record);
+      if (messageIndex >= rootMessageIndex) atOrAfterRootUnreadable.push(record);
+      continue;
+    }
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) continue;
+    const hasV2Trace = hasV2TableHistoryEvidence_ACU(tagData) || tagData.storageFrame !== undefined;
+    if (!hasV2Trace) continue;
+    if (isReplayableV2TagData_ACU(tagData)) continue;
+
+    const absorbedByTransition = Boolean(
+      transitionRef && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(messageIndex, transitionRef.checkpoint),
+    );
+    const record: CurrentTableArchiveUnreadableRecord_ACU = {
+      messageIndex,
+      aiFloor,
+      reason: '该楼层的 V2 存储帧结构损坏，无法解析',
+      attributable: false,
+    };
+    unreadableOldRecords.push(record);
+    if (!absorbedByTransition && messageIndex >= rootMessageIndex) {
+      atOrAfterRootUnreadable.push(record);
+    }
+  }
+
+  return { unreadableOldRecords, atOrAfterRootUnreadable };
+}
+
+function isTemplateOnlyEmptyHistory_ACU(
+  chat: any[],
+  isolationKey: string,
+  targetMessageIndex: number,
+  replayBaseKind: TableReplayBaseKindV2_ACU,
+  replayData: TableDataObject_ACU,
+  migratedHiddenSheets: MigratedHiddenSheetSpec_ACU[],
+): boolean {
+  if (replayBaseKind === 'temporary_template_baseline') return true;
+  if (hasAnySheetDataRows_ACU(replayData)) return false;
+  if (migratedHiddenSheets.some(item => hasAnySheetDataRows_ACU({ [item.sheetKey]: item.data }))) return false;
+  if (replayBaseKind === 'replacement_anchor') return false;
+
+  const { frameRefs, checkpointRef, transitionRef } = resolveV2ReplayRoot_ACU(chat, isolationKey, targetMessageIndex);
+  if (checkpointRef?.frame.checkpoint?.fallbackProvenance?.kind === 'manual_refill_template_root') {
+    return true;
+  }
+  if (transitionRef) return false;
+  if (!checkpointRef?.frame.checkpoint) return true;
+  const hasAnyLogsAtOrAfterRoot = frameRefs.some(ref => {
+    if (ref.messageIndex < checkpointRef.messageIndex) return false;
+    const rawLogs = (ref.frame as { logEntries?: unknown }).logEntries;
+    if (Array.isArray(rawLogs)) return rawLogs.length > 0;
+    return rawLogs !== undefined && rawLogs !== null && typeof rawLogs === 'object';
+  });
+  return !hasAnyLogsAtOrAfterRoot;
+}
+
+function createCurrentTableArchivePlan_ACU(
+  plan: Omit<CurrentTableArchivePlan_ACU, 'planId'>,
+): string {
+  for (const [existingId, existingPlan] of currentTableArchivePlans_ACU) {
+    if (existingPlan.chat === plan.chat
+      && existingPlan.chatKey === plan.chatKey
+      && existingPlan.scope.storageIdentity === plan.scope.storageIdentity
+      && existingPlan.isolationKey === plan.isolationKey) {
+      currentTableArchivePlans_ACU.delete(existingId);
+    }
+  }
+  const planId = buildArchivePlanId_ACU();
+  currentTableArchivePlans_ACU.set(planId, { ...plan, planId });
+  return planId;
+}
+
+function currentScopeMatchesArchivePlan_ACU(plan: CurrentTableArchivePlan_ACU): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === plan.chat
+    && chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
+}
+
+function currentChatMatchesArchivePlan_ACU(plan: CurrentTableArchivePlan_ACU): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === plan.chat
+    && chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey);
+}
+
+/**
+ * 步骤 3B-1（K1）：重新读取聊天记录并评估是否可以「以当前表格建立新存档」。
+ *
+ * 严格约束：
+ * - 纯只读：不修改聊天消息、不触发保存、不调度后台过渡根固化；
+ * - 模板临时垫底或纯模板空表不算「能读出」，直接返回 unreadable_or_empty 且不生成计划；
+ * - 保留行数据、row_id（仅去重与补空，不重编号）、表键、别名、进度、导入起算基线与隐藏表；
+ * - 传入 runtimeTableData 时逐表核对；不一致或存在内容不同的兼容归并覆盖时要求用户确认；
+ * - 存在无法归属的根后坏帧或缺失可信数据的隐藏表时返回 partial_unreadable，绝不声称其他表完好。
+ */
+export async function prepareCurrentTableArchive_ACU(
+  options: PrepareCurrentTableArchiveOptions_ACU = {},
+): Promise<CurrentTableArchiveAssessment_ACU> {
+  const chat = options.chat || getChatArray_ACU();
+  const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
+  const capturedScope = captureChatOperationScope_ACU(chat, isolationKey);
+  const hasRestorableRecoveryBackup = hasAnyRestorableRecoveryBackup_ACU(chat, isolationKey);
+
+  if (!Array.isArray(chat) || chat.length === 0) {
+    return {
+      status: 'no_v2_history',
+      isolationKey,
+      requiresConfirmation: false,
+      migratedHiddenSheetKeys: [],
+      unreadableOldRecords: [],
+      unreadableSheets: [],
+      runtimeDiffs: [],
+      conflictingIdentityMerges: [],
+      rowIdRepairCount: 0,
+      hasRestorableRecoveryBackup,
+      message: '当前聊天没有可用的表格历史记录。',
+    };
+  }
+
+  const targetMessageIndex = findLatestAiMessageIndexWithV2History_ACU(chat, isolationKey);
+  if (targetMessageIndex < 0) {
+    return {
+      status: 'no_v2_history',
+      isolationKey,
+      requiresConfirmation: false,
+      migratedHiddenSheetKeys: [],
+      unreadableOldRecords: [],
+      unreadableSheets: [],
+      runtimeDiffs: [],
+      conflictingIdentityMerges: [],
+      rowIdRepairCount: 0,
+      hasRestorableRecoveryBackup,
+      message: '当前隔离标识下没有带表格历史痕迹的 AI 回复，未生成新存档计划。',
+    };
+  }
+
+  const targetAiFloor = countAiFloorInChat_ACU(chat, targetMessageIndex);
+  const { transitionRef, rootMessageIndex } = resolveV2ReplayRoot_ACU(chat, isolationKey, targetMessageIndex);
+  const { unreadableOldRecords, atOrAfterRootUnreadable } = scanArchiveUnreadableRecords_ACU(
+    chat,
+    isolationKey,
+    targetMessageIndex,
+    rootMessageIndex,
+    transitionRef,
+  );
+
+  // 必须重新从聊天记录回放，且禁用模板临时垫底与后台隐式固化。
+  let replay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> = null;
+  let replayError: string | null = null;
+  try {
+    replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+      maxMessageIndex: targetMessageIndex,
+      updateRuntimeState: false,
+      allowTemporaryTemplateBaseline: false,
+      backgroundFixation: 'skip',
+    });
+  } catch (error) {
+    replayError = getErrorMessage_ACU(error);
+    replay = null;
+  }
+
+  if (!replay || !replay.data || replay.baseKind === 'temporary_template_baseline') {
+    const baseReason = replayError
+      ? `无法从聊天记录读出当前表格（${replayError}）`
+      : '聊天记录中没有可独立回放的表格数据（模板临时垫底或空表不会写成完整存档）';
+    return {
+      status: 'unreadable_or_empty',
+      isolationKey,
+      targetMessageIndex,
+      targetAiFloor,
+      ...(replay?.baseKind ? { replayBaseKind: replay.baseKind } : {}),
+      requiresConfirmation: false,
+      migratedHiddenSheetKeys: [],
+      unreadableOldRecords,
+      unreadableSheets: atOrAfterRootUnreadable,
+      runtimeDiffs: [],
+      conflictingIdentityMerges: [],
+      rowIdRepairCount: 0,
+      hasRestorableRecoveryBackup,
+      message: `${baseReason}。`,
+    };
+  }
+
+  const rawCandidateSource = options.overrideData && typeof options.overrideData === 'object' && !Array.isArray(options.overrideData)
+    ? clone_ACU(options.overrideData)
+    : clone_ACU(replay.data);
+  const deduped = dedupeCompatTransitionRowIdentities_ACU(rawCandidateSource);
+  padShortSheetRowsWithoutRenumbering_ACU(deduped.data);
+  const candidateData = deduped.data;
+
+  // 校验规范表结构与非可归并同音表名冲突
+  const candidateValidation = buildCanonicalFullCheckpoint_ACU({
+    createdAt: Date.now(),
+    reason: 'integrity_repair',
+    data: candidateData,
+  });
+  if (!candidateValidation.checkpoint) {
+    return {
+      status: 'unreadable_or_empty',
+      isolationKey,
+      targetMessageIndex,
+      targetAiFloor,
+      replayBaseKind: replay.baseKind,
+      requiresConfirmation: false,
+      migratedHiddenSheetKeys: [],
+      unreadableOldRecords,
+      unreadableSheets: atOrAfterRootUnreadable,
+      runtimeDiffs: [],
+      conflictingIdentityMerges: [],
+      rowIdRepairCount: deduped.repairs.length,
+      hasRestorableRecoveryBackup,
+      message: `当前读出的表格无法满足存档格式校验：${candidateValidation.error}`,
+    };
+  }
+  const unmergeableConflicts = detectUnmergeableIdentityConflicts_ACU(candidateData);
+  if (unmergeableConflicts.length > 0) {
+    const conflictSummary = buildIdentityConflictSummary_ACU(isolationKey, targetMessageIndex, unmergeableConflicts, candidateData);
+    return {
+      status: 'unreadable_or_empty',
+      isolationKey,
+      targetMessageIndex,
+      targetAiFloor,
+      replayBaseKind: replay.baseKind,
+      requiresConfirmation: false,
+      migratedHiddenSheetKeys: [],
+      unreadableOldRecords,
+      unreadableSheets: atOrAfterRootUnreadable,
+      runtimeDiffs: [],
+      conflictingIdentityMerges: [],
+      rowIdRepairCount: deduped.repairs.length,
+      hasRestorableRecoveryBackup,
+      message: conflictSummary.message,
+    };
+  }
+
+  // 收集进度（含导入起算基线）与隐藏表
+  const rawCollectedSchedule = sanitizeScheduleSummaryMapV2_ACU(
+    collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: targetMessageIndex }),
+    { maxAiFloor: targetAiFloor, dropEmptyEntries: true },
+  );
+  const identityRemaps = [
+    ...(replay.identityMerges || []),
+    ...(replay.legacyToleranceDiagnosis?.identityRemaps || []),
+  ];
+  for (const remap of identityRemaps) {
+    if (!remap?.fromKey || !remap?.toKey || remap.fromKey === remap.toKey) continue;
+    const mergedEntry = mergeScheduleSummaryEntryMax_ACU(
+      rawCollectedSchedule[remap.toKey],
+      rawCollectedSchedule[remap.fromKey],
+      targetAiFloor,
+    );
+    if (mergedEntry) rawCollectedSchedule[remap.toKey] = mergedEntry;
+  }
+
+  // 建立新存档会移除目标层及之前的旧过渡根，因此派生命周期时若存在旧过渡根，
+  // 须同时在剥离旧过渡根的只读副本上识别早于过渡根的隐藏表，防止移除过渡根后隐藏表
+  // 未迁移到新存档或与写后生命周期核对口径不一致。
+  let lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: targetMessageIndex });
+  if (transitionRef) {
+    const withoutTransitions = clone_ACU(chat.slice(0, targetMessageIndex + 1));
+    removeTransitionCheckpointsUpToIndex_ACU(withoutTransitions, isolationKey, targetMessageIndex);
+    const unmaskedLifecycle = deriveSheetLifecycleFromFramesV2_ACU(withoutTransitions, isolationKey, { maxMessageIndex: targetMessageIndex });
+    for (const hiddenKey of unmaskedLifecycle.hiddenSheetKeys) {
+      if (Object.prototype.hasOwnProperty.call(candidateData, hiddenKey)) continue;
+      if (!lifecycle.hiddenSheetKeys.includes(hiddenKey)) {
+        lifecycle = {
+          ...lifecycle,
+          hiddenSheetKeys: [...lifecycle.hiddenSheetKeys, hiddenKey].sort(),
+          statusBySheetKey: {
+            ...lifecycle.statusBySheetKey,
+            [hiddenKey]: unmaskedLifecycle.statusBySheetKey[hiddenKey],
+          },
+        };
+      }
+    }
+  }
+  const unreadableSheets: CurrentTableArchiveUnreadableRecord_ACU[] = [...atOrAfterRootUnreadable];
+  for (const indKey of lifecycle.indeterminateSheetKeys) {
+    unreadableSheets.push({
+      messageIndex: lifecycle.statusBySheetKey[indKey]?.lastTimelineMessageIndex ?? targetMessageIndex,
+      aiFloor: countAiFloorInChat_ACU(chat, lifecycle.statusBySheetKey[indKey]?.lastTimelineMessageIndex ?? targetMessageIndex),
+      sheetKey: indKey,
+      reason: `表 ${indKey} 的历史可见性或单表快照结构损坏，无法判定状态`,
+      attributable: true,
+    });
+  }
+
+  const migratedHiddenSheets: MigratedHiddenSheetSpec_ACU[] = [];
+  for (const hiddenSheetKey of lifecycle.hiddenSheetKeys) {
+    if (Object.prototype.hasOwnProperty.call(candidateData, hiddenSheetKey)) continue;
+    const entry = lifecycle.statusBySheetKey[hiddenSheetKey];
+    if (!entry?.restoreSourceData) {
+      const msgIdx = entry?.lastTimelineMessageIndex ?? targetMessageIndex;
+      unreadableSheets.push({
+        messageIndex: msgIdx,
+        aiFloor: countAiFloorInChat_ACU(chat, msgIdx),
+        sheetKey: hiddenSheetKey,
+        reason: `隐藏表 ${hiddenSheetKey} 缺少可信恢复数据，无法迁移到新存档`,
+        attributable: true,
+      });
+      continue;
+    }
+    const dedupedHidden = dedupeCompatTransitionRowIdentities_ACU({ [hiddenSheetKey]: clone_ACU(entry.restoreSourceData) } as TableDataObject_ACU);
+    padShortSheetRowsWithoutRenumbering_ACU(dedupedHidden.data);
+    const hiddenSheetData = dedupedHidden.data[hiddenSheetKey] as Sheet_ACU;
+    const hiddenCheck = buildCanonicalSheetCheckpoint_ACU({
+      createdAt: entry.lastTimelineCreatedAt ?? Date.now(),
+      reason: 'integrity_repair',
+      sheetKey: hiddenSheetKey,
+      data: hiddenSheetData,
+    });
+    if (!hiddenCheck.checkpoint) {
+      const msgIdx = entry.lastTimelineMessageIndex ?? targetMessageIndex;
+      unreadableSheets.push({
+        messageIndex: msgIdx,
+        aiFloor: countAiFloorInChat_ACU(chat, msgIdx),
+        sheetKey: hiddenSheetKey,
+        sheetName: hiddenSheetData?.name,
+        reason: `隐藏表 ${hiddenSheetData?.name || hiddenSheetKey} 数据不合法：${hiddenCheck.error}`,
+        attributable: true,
+      });
+      continue;
+    }
+    const hiddenScheduleSummary = collectHiddenSheetScheduleSummary_ACU(
+      chat,
+      isolationKey,
+      targetMessageIndex,
+      targetAiFloor,
+      hiddenSheetKey,
+      rawCollectedSchedule,
+      entry.lastTimelineMessageIndex,
+    );
+    migratedHiddenSheets.push({
+      sheetKey: hiddenSheetKey,
+      data: hiddenSheetData,
+      ...(hiddenScheduleSummary ? { scheduleSummary: hiddenScheduleSummary } : {}),
+      ...(entry.hideSourcePresetName ? { hideSourcePresetName: entry.hideSourcePresetName } : {}),
+      ...(typeof entry.lastTimelineCreatedAt === 'number' && Number.isFinite(entry.lastTimelineCreatedAt) && entry.lastTimelineCreatedAt >= 0
+        ? { createdAt: entry.lastTimelineCreatedAt }
+        : {}),
+    });
+  }
+
+  // 模板临时垫底 / 仅模板空表（无真实数据行、无日志、无含数据隐藏表）不得写成完整存档
+  if (!options.overrideData && isTemplateOnlyEmptyHistory_ACU(
+    chat,
+    isolationKey,
+    targetMessageIndex,
+    replay.baseKind,
+    candidateData,
+    migratedHiddenSheets,
+  )) {
+    return {
+      status: 'unreadable_or_empty',
+      isolationKey,
+      targetMessageIndex,
+      targetAiFloor,
+      replayBaseKind: replay.baseKind,
+      requiresConfirmation: false,
+      migratedHiddenSheetKeys: migratedHiddenSheets.map(item => item.sheetKey),
+      unreadableOldRecords,
+      unreadableSheets,
+      runtimeDiffs: [],
+      conflictingIdentityMerges: [],
+      rowIdRepairCount: deduped.repairs.length,
+      hasRestorableRecoveryBackup,
+      message: '当前仅为模板临时垫底或空表起点，不写入完整存档。',
+    };
+  }
+
+  // 逐表比对界面运行时表格与重新回放结果
+  const runtimeDiffs = options.runtimeTableData && typeof options.runtimeTableData === 'object' && !Array.isArray(options.runtimeTableData)
+    ? compareRuntimeWithReplayData_ACU(candidateData, options.runtimeTableData)
+    : [];
+
+  // 检查兼容归并是否覆盖过内容不同的行
+  const conflictingIdentityMerges: CurrentTableArchiveConflictMerge_ACU[] = [];
+  const seenMergeKey = new Set<string>();
+  for (const remap of identityRemaps) {
+    if (!remap || !Array.isArray(remap.conflictingRowIds) || remap.conflictingRowIds.length === 0) continue;
+    const mergeId = `${remap.fromKey}->${remap.toKey}`;
+    if (seenMergeKey.has(mergeId)) continue;
+    seenMergeKey.add(mergeId);
+    conflictingIdentityMerges.push({
+      fromKey: remap.fromKey,
+      toKey: remap.toKey,
+      canonicalName: remap.canonicalName,
+      conflictingRowIds: [...remap.conflictingRowIds],
+      overriddenRows: remap.overriddenRows,
+      appendedRows: remap.appendedRows,
+    });
+  }
+
+  // 构建写入后的期望 scheduleSummary（活跃表写入 full checkpoint，隐藏表写入各自 sheet_hide 事件）
+  const activeScheduleSummary: Record<string, TableCheckpointScheduleSummaryV2_ACU> = {};
+  for (const sheetKey of Object.keys(candidateData)) {
+    if (!sheetKey.startsWith('sheet_')) continue;
+    const entry = sanitizeSheetScheduleSummaryV2_ACU(rawCollectedSchedule[sheetKey], {
+      maxAiFloor: targetAiFloor,
+      dropEmpty: true,
+    });
+    if (entry) activeScheduleSummary[sheetKey] = entry;
+  }
+  const expectedFullScheduleSummary: Record<string, TableCheckpointScheduleSummaryV2_ACU> = clone_ACU(activeScheduleSummary);
+  for (const hidden of migratedHiddenSheets) {
+    if (hidden.scheduleSummary) {
+      expectedFullScheduleSummary[hidden.sheetKey] = clone_ACU(hidden.scheduleSummary);
+    }
+  }
+
+  let status: CurrentTableArchiveStatus_ACU = 'ready';
+  let requiresConfirmation = false;
+  let message = `已准备好在第 ${targetAiFloor} AI楼层（消息 #${targetMessageIndex}）以当前表格建立新的完整存档。`;
+
+  if (unreadableSheets.length > 0) {
+    status = 'partial_unreadable';
+    requiresConfirmation = true;
+    const hasUnattributable = unreadableSheets.some(item => !item.attributable);
+    const detail = unreadableSheets
+      .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}）${item.sheetName || item.sheetKey ? `「${item.sheetName || item.sheetKey}」` : '（无法判断归属表）'}：${item.reason}`)
+      .join('；');
+    message = hasUnattributable
+      ? `检测到无法判断归属表的损坏记录，不能假定受影响范围仅限单表：${detail}。请确认处理方式后再继续。`
+      : `部分表或隐藏表存在读不出的记录：${detail}。请确认处理方式后再继续。`;
+  } else if (runtimeDiffs.length > 0 || conflictingIdentityMerges.length > 0) {
+    status = 'requires_confirmation';
+    requiresConfirmation = true;
+    const reasons: string[] = [];
+    if (runtimeDiffs.length > 0) {
+      reasons.push(`重新读取的表格与界面显示存在差异（${runtimeDiffs.map(diff => `「${diff.sheetName}」`).join('、')}）`);
+    }
+    if (conflictingIdentityMerges.length > 0) {
+      reasons.push(`兼容归并曾覆盖过内容不同的行（${conflictingIdentityMerges.map(item => `「${item.canonicalName}」${item.conflictingRowIds.length} 行`).join('、')}）`);
+    }
+    message = `${reasons.join('；')}，需确认后再建立新存档。`;
+  } else if (unreadableOldRecords.length > 0) {
+    message = `已准备好以当前表格建立新存档；同时检测到 ${unreadableOldRecords.length} 条旧记录读不出，将在备份原记录后继续。`;
+  }
+
+  const planId = createCurrentTableArchivePlan_ACU({
+    status,
+    chat,
+    chatKey: capturedScope.chatKey,
+    scope: capturedScope,
+    isolationKey,
+    targetMessageIndex,
+    targetAiFloor,
+    requiresConfirmation,
+    candidateData,
+    activeScheduleSummary,
+    expectedFullScheduleSummary,
+    migratedHiddenSheets,
+    unreadableOldRecords,
+    chatTagFingerprints: captureAllAiTagFingerprints_ACU(chat, isolationKey),
+  });
+
+  return {
+    status,
+    planId,
+    isolationKey,
+    targetMessageIndex,
+    targetAiFloor,
+    replayBaseKind: replay.baseKind,
+    requiresConfirmation,
+    candidateData: clone_ACU(candidateData),
+    migratedHiddenSheetKeys: migratedHiddenSheets.map(item => item.sheetKey),
+    unreadableOldRecords,
+    unreadableSheets,
+    runtimeDiffs,
+    conflictingIdentityMerges,
+    rowIdRepairCount: deduped.repairs.length,
+    hasRestorableRecoveryBackup,
+    message,
+  };
+}
+
+function buildCurrentTableArchiveCandidateChat_ACU(plan: CurrentTableArchivePlan_ACU): {
+  candidateChat: any[];
+  downgradedFullCheckpointIndices: number[];
+  removedTransitionCheckpointIndices: number[];
+} {
+  const candidateChat = clone_ACU(plan.chat);
+  const now = Date.now();
+  const targetMessageIndex = plan.targetMessageIndex;
+  const targetMessage = candidateChat[targetMessageIndex];
+  if (!targetMessage || targetMessage.is_user) {
+    throw new Error(`新存档目标 AI 楼层不存在或已变化：messageIndex=${targetMessageIndex}。`);
+  }
+
+  // 1. 更早的 full checkpoint 全部降级为 seq<=0 的 data_replace(checkpoint_fallback)，
+  //    原帧留备份，且绝不覆盖已有非空 recoveryBackup。
+  const downgradedFullCheckpointIndices: number[] = [];
+  for (let messageIndex = 0; messageIndex < targetMessageIndex; messageIndex += 1) {
+    const downgraded = downgradeFullCheckpointToFallbackOnMessage_ACU(
+      candidateChat,
+      plan.isolationKey,
+      messageIndex,
+      {
+        createdAt: now,
+        recoveryKind: 'current_table_archive',
+        sourceMessageIndex: targetMessageIndex,
+      },
+    );
+    if (downgraded) downgradedFullCheckpointIndices.push(messageIndex);
+  }
+
+  // 2. 移除目标层及之前的旧过渡根（spv79TransitionCheckpoint / compatTransitionCheckpoint）。
+  const removedTransitionCheckpointIndices = removeTransitionCheckpointsUpToIndex_ACU(
+    candidateChat,
+    plan.isolationKey,
+    targetMessageIndex,
+  );
+
+  // 3. 在目标层写入新的 full checkpoint（reason=integrity_repair）与迁移的 sheet_hide 事件。
+  const fullBuild = buildCanonicalFullCheckpoint_ACU({
+    createdAt: now,
+    reason: 'integrity_repair',
+    data: plan.candidateData,
+    ...(Object.keys(plan.activeScheduleSummary).length > 0 ? { scheduleSummary: plan.activeScheduleSummary } : {}),
+    context: {
+      messageIndex: targetMessageIndex,
+      aiFloor: plan.targetAiFloor,
+      isolationKey: plan.isolationKey,
+      reason: 'integrity_repair',
+    },
+  });
+  if (!fullBuild.checkpoint) {
+    throw new Error(`新存档 full checkpoint 校验失败：${fullBuild.error}`);
+  }
+
+  const migratedHiddenCheckpoints: TableSheetCheckpointV2_ACU[] = [];
+  for (const hidden of plan.migratedHiddenSheets) {
+    const hiddenBuild = buildCanonicalSheetCheckpoint_ACU({
+      createdAt: hidden.createdAt ?? now,
+      reason: 'integrity_repair',
+      sheetKey: hidden.sheetKey,
+      data: hidden.data,
+      ...(hidden.scheduleSummary ? { scheduleSummary: hidden.scheduleSummary } : {}),
+      context: {
+        messageIndex: targetMessageIndex,
+        aiFloor: plan.targetAiFloor,
+        isolationKey: plan.isolationKey,
+        reason: 'integrity_repair',
+      },
+    });
+    if (!hiddenBuild.checkpoint) {
+      throw new Error(`隐藏表 ${hidden.sheetKey} 迁移 checkpoint 校验失败：${hiddenBuild.error}`);
+    }
+    migratedHiddenCheckpoints.push({
+      ...hiddenBuild.checkpoint,
+      ...(hidden.hideSourcePresetName ? { hideSourcePresetName: hidden.hideSourcePresetName } : {}),
+      timeline: {
+        kind: 'sheet_hide',
+        activateAtMessageIndex: targetMessageIndex,
+        afterSeq: 0,
+      },
+    });
+  }
+
+  const targetFrame: TableStorageFrameV2_ACU = {
+    version: 2,
+    checkpoint: fullBuild.checkpoint,
+    logEntries: [],
+  };
+  appendFrameSheetTimelineEvents_ACU(targetFrame, migratedHiddenCheckpoints);
+
+  const isolatedData = cloneIsolatedData_ACU(targetMessage) as Record<string, any>;
+  const existingTag: Record<string, any> = isolatedData[plan.isolationKey] && typeof isolatedData[plan.isolationKey] === 'object' && !Array.isArray(isolatedData[plan.isolationKey])
+    ? clone_ACU(isolatedData[plan.isolationKey])
+    : {};
+  const previousRawFrame = existingTag.storageFrame;
+  const nextTagData: Record<string, any> = {
+    ...existingTag,
+    _acu_storage_version: 2 as const,
+    storageFrame: targetFrame,
+  };
+  delete nextTagData.compatTransitionCheckpoint;
+  delete nextTagData.spv79TransitionCheckpoint;
+  if (previousRawFrame !== undefined) {
+    attachRecoveryBackupPreservingExisting_ACU(nextTagData, {
+      version: 1,
+      createdAt: now,
+      recoveryKind: 'current_table_archive',
+      sourceMessageIndex: targetMessageIndex,
+      failedMessageIndex: targetMessageIndex,
+      storageFrame: clone_ACU(previousRawFrame) as TableStorageFrameV2_ACU,
+    });
+  }
+  isolatedData[plan.isolationKey] = nextTagData;
+  targetMessage.TavernDB_ACU_IsolatedData = isolatedData;
+
+  return {
+    candidateChat,
+    downgradedFullCheckpointIndices,
+    removedTransitionCheckpointIndices,
+  };
+}
+
+async function validateCurrentTableArchiveCandidate_ACU(
+  plan: CurrentTableArchivePlan_ACU,
+  candidateChat: any[],
+): Promise<void> {
+  // 1. 单根不变量校验
+  const singleRootViolation = assertSingleActiveFullCheckpointV2_ACU(
+    candidateChat,
+    plan.isolationKey,
+    'current_table_archive',
+  );
+  if (singleRootViolation) {
+    throw new Error(singleRootViolation);
+  }
+
+  // 2. 严格回放校验：必须从新 full checkpoint 起算，无兼容修补、无过渡根，数据指纹逐字一致
+  const strictReplay = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, plan.isolationKey, {
+    updateRuntimeState: false,
+    compatibilityMode: 'disabled',
+    allowTemporaryTemplateBaseline: false,
+    backgroundFixation: 'skip',
+  });
+  if (!strictReplay || strictReplay.baseKind !== 'full_checkpoint') {
+    throw new Error(`新存档候选严格回放未以完整存档点为基底（baseKind=${strictReplay?.baseKind || 'none'}）。`);
+  }
+  if (strictReplay.requiresCheckpointConvergence || strictReplay.compatibilityRepairs?.length) {
+    throw new Error('新存档候选严格回放仍依赖兼容补锚，拒绝提交。');
+  }
+  if (getTableDataFingerprint_ACU(strictReplay.data) !== getTableDataFingerprint_ACU(plan.candidateData)) {
+    throw new Error('新存档候选严格回放得到的表格数据与写入前不一致，拒绝提交。');
+  }
+
+  // 3. 隐藏表一致性校验（数量、键、数据与来源模板名）
+  const postLifecycle = deriveSheetLifecycleFromFramesV2_ACU(candidateChat, plan.isolationKey);
+  if (postLifecycle.indeterminateSheetKeys.length > 0) {
+    throw new Error(`新存档候选存在不可判定的表生命周期状态：${postLifecycle.indeterminateSheetKeys.join('、')}。`);
+  }
+  const expectedHiddenKeys = plan.migratedHiddenSheets.map(item => item.sheetKey).sort();
+  if (JSON.stringify(postLifecycle.hiddenSheetKeys) !== JSON.stringify(expectedHiddenKeys)) {
+    throw new Error(`新存档候选隐藏表列表不一致：期望 ${expectedHiddenKeys.join('、') || '无'}，实际 ${postLifecycle.hiddenSheetKeys.join('、') || '无'}。`);
+  }
+  for (const hidden of plan.migratedHiddenSheets) {
+    const entry = postLifecycle.statusBySheetKey[hidden.sheetKey];
+    if (!entry?.restoreSourceData) {
+      throw new Error(`新存档候选缺少隐藏表 ${hidden.sheetKey} 的恢复数据。`);
+    }
+    if (getTableDataFingerprint_ACU({ [hidden.sheetKey]: entry.restoreSourceData })
+      !== getTableDataFingerprint_ACU({ [hidden.sheetKey]: hidden.data })) {
+      throw new Error(`新存档候选隐藏表 ${hidden.sheetKey} 的数据与写入前不一致。`);
+    }
+    if ((entry.hideSourcePresetName || undefined) !== (hidden.hideSourcePresetName || undefined)) {
+      throw new Error(`新存档候选隐藏表 ${hidden.sheetKey} 的来源模板名与写入前不一致。`);
+    }
+  }
+
+  // 4. 进度与起算基线一致性校验
+  const postSchedule = sanitizeScheduleSummaryMapV2_ACU(
+    collectScheduleSummaryFromFramesV2_ACU(candidateChat, plan.isolationKey),
+    { maxAiFloor: plan.targetAiFloor, dropEmptyEntries: true },
+  );
+  for (const [sheetKey, expectedEntry] of Object.entries(plan.expectedFullScheduleSummary)) {
+    const actualEntry = postSchedule[sheetKey];
+    if (JSON.stringify(actualEntry || {}) !== JSON.stringify(expectedEntry)) {
+      throw new Error(`新存档候选的表进度与起算基线不一致：sheetKey=${sheetKey}。`);
+    }
+  }
+
+  // 5. 模板切换模式判定校验：新存档后不得再被判 blocked
+  const switchMode = resolveTemplateSwitchMode_ACU(candidateChat, plan.isolationKey);
+  if (switchMode.mode === 'blocked') {
+    throw new Error(`新存档候选仍被模板切换模式判定拦截：${switchMode.reason}`);
+  }
+}
+
+/**
+ * 步骤 3B-1（K1）：提交由 prepareCurrentTableArchive_ACU 生成的新存档计划。
+ *
+ * 复用现有独占写事务、Swipe 归档作废、严格保存、失败回滚与 SQLite 重载链；
+ * 写入前、保存失败回滚前、保存后与重载后均核对仍在原聊天（seq-safe-rewrite.mmd / rewrite-impl-1）。
+ */
+export async function commitPreparedCurrentTableArchive_ACU(
+  planId: string,
+  options: CommitCurrentTableArchiveOptions_ACU = {},
+): Promise<CurrentTableArchiveCommitResult_ACU> {
+  const plan = currentTableArchivePlans_ACU.get(planId);
+  const failure = (error: string): CurrentTableArchiveCommitResult_ACU => ({
+    status: 'commit_failed_rolled_back',
+    planId,
+    error,
+  });
+  if (!plan) return failure('新存档计划不存在或已失效，请重新发起当前操作。');
+
+  const classifyScopeChangeKind = (): V2RecoveryScopeChangeKind_ACU => (
+    currentChatMatchesArchivePlan_ACU(plan) ? 'isolation' : 'chat'
+  );
+  const scopeChangedFailure = (
+    error: string,
+    kind: V2RecoveryScopeChangeKind_ACU = classifyScopeChangeKind(),
+  ): CurrentTableArchiveCommitResult_ACU => ({
+    status: 'commit_failed_rolled_back',
+    planId,
+    error,
+    scopeChanged: true,
+    scopeChangeKind: kind,
+  });
+
+  if (plan.requiresConfirmation && options.confirmProceed !== true) {
+    return failure('当前新存档计划包含差异或待确认项，必须显式确认后才能提交。');
+  }
+  if (!currentScopeMatchesArchivePlan_ACU(plan)) {
+    currentTableArchivePlans_ACU.delete(planId);
+    return scopeChangedFailure('建立新存档前聊天或隔离标识已切换，已取消写入。');
+  }
+  const changedBeforeLock = archivePlanChatUnchanged_ACU(plan);
+  if (changedBeforeLock) {
+    currentTableArchivePlans_ACU.delete(planId);
+    return failure(changedBeforeLock);
+  }
+
+  let built: ReturnType<typeof buildCurrentTableArchiveCandidateChat_ACU>;
+  try {
+    built = buildCurrentTableArchiveCandidateChat_ACU(plan);
+  } catch (error) {
+    return failure(`新存档候选构造失败：${getErrorMessage_ACU(error)}`);
+  }
+  try {
+    await validateCurrentTableArchiveCandidate_ACU(plan, built.candidateChat);
+  } catch (error) {
+    return failure(`新存档候选核对失败，未保存任何更改：${getErrorMessage_ACU(error)}`);
+  }
+
+  const unreadableOldRecordCount = plan.unreadableOldRecords.length;
+  const notice = unreadableOldRecordCount > 0
+    ? `有 ${unreadableOldRecordCount} 条旧记录读不出，已留备份。`
+    : undefined;
+  const migratedHiddenSheetKeys = plan.migratedHiddenSheets.map(item => item.sheetKey);
+
+  const commitResult = await runTableWriteTransaction_ACU<CurrentTableArchiveCommitResult_ACU>({
+    source: 'system',
+    reason: 'v2_current_table_archive',
+    isolationKey: plan.isolationKey,
+    writeSet: [{ kind: 'all' }],
+    maintenanceMode: 'exclusive',
+  }, async (ctx) => {
+    let hostSaved = false;
+    try {
+      return await ctx.runCommit(async () => {
+        if (!currentScopeMatchesArchivePlan_ACU(plan)) {
+          currentTableArchivePlans_ACU.delete(planId);
+          return scopeChangedFailure('等待写入锁期间聊天或隔离标识已切换，已取消写入。');
+        }
+        const changedInLock = archivePlanChatUnchanged_ACU(plan);
+        if (changedInLock) {
+          currentTableArchivePlans_ACU.delete(planId);
+          return failure(changedInLock);
+        }
+
+        const beforeChat = clone_ACU(plan.chat);
+        const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
+          beforeChat,
+          afterChat: built.candidateChat,
+          isolationKey: plan.isolationKey,
+          policy: 'invalidate_only',
+          source: 'system',
+        });
+        plan.chat.splice(0, plan.chat.length, ...built.candidateChat);
+        if (swipePatches.length > 0) applyNativeSwipeStatePatches_ACU(plan.chat, swipePatches);
+
+        try {
+          await saveChatToHostStrict_ACU();
+        } catch (error) {
+          if (currentChatMatchesArchivePlan_ACU(plan)) {
+            plan.chat.splice(0, plan.chat.length, ...beforeChat);
+            const message = `宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`;
+            if (!currentScopeMatchesArchivePlan_ACU(plan)) {
+              currentTableArchivePlans_ACU.delete(planId);
+              return scopeChangedFailure(message, 'isolation');
+            }
+            return failure(message);
+          }
+          currentTableArchivePlans_ACU.delete(planId);
+          return scopeChangedFailure(
+            `宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`,
+            'chat',
+          );
+        }
+        hostSaved = true;
+
+        currentTableArchivePlans_ACU.delete(planId);
+        if (!currentScopeMatchesArchivePlan_ACU(plan)) {
+          const scopeChangeKind = classifyScopeChangeKind();
+          return {
+            status: 'committed_postcondition_failed',
+            planId,
+            targetMessageIndex: plan.targetMessageIndex,
+            downgradedFullCheckpointIndices: built.downgradedFullCheckpointIndices,
+            removedTransitionCheckpointIndices: built.removedTransitionCheckpointIndices,
+            migratedHiddenSheetKeys,
+            unreadableOldRecordCount,
+            ...(notice ? { notice } : {}),
+            error: scopeChangeKind === 'isolation'
+              ? '原聊天新存档已保存，但期间隔离标识已切换，未改动当前视图。'
+              : '原聊天新存档已保存，但期间聊天已切换，未改动当前聊天状态。',
+            scopeChanged: true,
+            scopeChangeKind,
+          };
+        }
+        return {
+          status: 'committed',
+          planId,
+          targetMessageIndex: plan.targetMessageIndex,
+          downgradedFullCheckpointIndices: built.downgradedFullCheckpointIndices,
+          removedTransitionCheckpointIndices: built.removedTransitionCheckpointIndices,
+          migratedHiddenSheetKeys,
+          unreadableOldRecordCount,
+          ...(notice ? { notice } : {}),
+        };
+      });
+    } catch (error) {
+      if (hostSaved) {
+        return {
+          status: 'committed_postcondition_failed',
+          planId,
+          targetMessageIndex: plan.targetMessageIndex,
+          error: `原聊天新存档已保存，但保存后状态核对失败：${getErrorMessage_ACU(error)}`,
+        };
+      }
+      return failure(getErrorMessage_ACU(error));
+    }
+  });
+
+  if (commitResult.status !== 'committed') return commitResult;
+
+  const expectedStorageMode = getCurrentStorageMode();
+  try {
+    if (expectedStorageMode === 'sqlite') {
+      if (!currentScopeMatchesArchivePlan_ACU(plan)) {
+        const scopeChangeKind = classifyScopeChangeKind();
+        return {
+          ...commitResult,
+          status: 'committed_postcondition_failed',
+          error: scopeChangeKind === 'isolation'
+            ? '原聊天新存档已保存，但重载前隔离标识已切换，未执行运行时重载。'
+            : '原聊天新存档已保存，但重载前聊天已切换，未执行运行时重载。',
+          scopeChanged: true,
+          scopeChangeKind,
+        };
+      }
+      await reloadStorageProvider();
+      if (didSqliteFallbackAfterReload_ACU(expectedStorageMode)) {
+        throw new Error('SQLite 运行时重载后已静默回退到 native provider。');
+      }
+    }
+    if (!currentScopeMatchesArchivePlan_ACU(plan)) {
+      const scopeChangeKind = classifyScopeChangeKind();
+      return {
+        ...commitResult,
+        status: 'committed_postcondition_failed',
+        error: scopeChangeKind === 'isolation'
+          ? '原聊天新存档已保存，但运行时重载期间隔离标识已切换。'
+          : '原聊天新存档已保存，但运行时重载期间聊天已切换。',
+        scopeChanged: true,
+        scopeChangeKind,
+      };
+    }
+    return commitResult;
+  } catch (error) {
+    return {
+      ...commitResult,
+      status: 'committed_postcondition_failed',
+      error: getErrorMessage_ACU(error),
+    };
+  }
+}
+
+/**
+ * 便捷入口：供 K2 免确认直通路径使用。
+ * - 当评估结果为 `ready`（或需确认且显式传入 `confirmProceed: true`）时立即提交；
+ * - 否则零写入并返回评估结果供上层处理（如弹窗确认或进入 K3 选择流程）。
+ */
+export async function establishCurrentTableArchive_ACU(
+  options: PrepareCurrentTableArchiveOptions_ACU & CommitCurrentTableArchiveOptions_ACU = {},
+): Promise<{
+  assessment: CurrentTableArchiveAssessment_ACU;
+  commit: CurrentTableArchiveCommitResult_ACU | null;
+}> {
+  const assessment = await prepareCurrentTableArchive_ACU(options);
+  if (!assessment.planId) {
+    return { assessment, commit: null };
+  }
+  if (assessment.requiresConfirmation && options.confirmProceed !== true) {
+    return { assessment, commit: null };
+  }
+  const commit = await commitPreparedCurrentTableArchive_ACU(assessment.planId, {
+    confirmProceed: options.confirmProceed,
+  });
+  return { assessment, commit };
 }

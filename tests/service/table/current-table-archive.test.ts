@@ -1,0 +1,959 @@
+/**
+ * K1「以当前表格建立新存档」完整测试套件
+ *
+ * 覆盖：
+ * 1. 「平时显示正常，换模板/严格检查被拦」的 4 类自然复现场景及建新存档后解除拦截验证
+ * 2. 数据守恒：行数据、row_id（只去重/补空不重编号）、表键、别名、进度、导入起算基线、隐藏表（含 scheduleSummary 与 hideSourcePresetName）
+ * 3. 存档落位、单根不变量、旧 full 降级为 seq<=0 checkpoint_fallback、移除旧过渡根、不覆盖已有非空 recoveryBackup（recoveryBackupHistory + 导出 + 旧读兼容）
+ * 4. 模板临时垫底 / 内存空表 / 模板临时根空表不得写成完整存档
+ * 5. 双不变量同时成立证明：唯一完整存档点 + 经删楼处理、直接移除末楼、重新生成、切换候选回复后之前的表格仍可读出
+ * 6. 差异确认、兼容归并冲突确认、根前坏记录轻提示、无法归属坏帧/坏隐藏表拦截
+ * 7. 保存失败回滚、切换聊天/隔离标识零误写（含 SQLite 重载前/中切聊）
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const h = vi.hoisted(() => ({
+  chat: [] as any[],
+  save: vi.fn().mockResolvedValue(undefined),
+  scope: { chatKey: 'k1-archive-test', hostChatId: 'k1-archive-test', isolationKey: '' },
+  storageMode: 'native' as 'native' | 'sqlite',
+  reload: vi.fn().mockResolvedValue(undefined),
+  didFallback: vi.fn(() => false),
+  settings: {
+    dataIsolationEnabled: false,
+    dataIsolationCode: '',
+    storageMode: 'native',
+  } as Record<string, any>,
+}));
+
+vi.mock('../../../src/shared/host-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/shared/host-api')>();
+  return {
+    ...actual,
+    SillyTavern_API_ACU: {
+      getCurrentChatId: () => h.scope.hostChatId,
+      get chatId() { return h.scope.hostChatId; },
+    },
+  };
+});
+
+vi.mock('../../../src/data/gateways/chat-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/data/gateways/chat-gateway')>();
+  return {
+    ...actual,
+    getChatArray_ACU: () => h.chat,
+    saveChatToHostStrict_ACU: h.save,
+    saveChatToHost_ACU: h.save,
+    getCurrentChatId_ACU: () => h.scope.chatKey,
+  };
+});
+
+vi.mock('../../../src/service/runtime/state-manager', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/runtime/state-manager')>();
+  return {
+    ...actual,
+    get settings_ACU() { return h.settings; },
+    get currentChatFileIdentifier_ACU() { return h.scope.chatKey; },
+    getCurrentIsolationKey_ACU: () => h.scope.isolationKey,
+    get allChatMessages_ACU() { return h.chat; },
+  };
+});
+
+vi.mock('../../../src/service/table/storage-mode', () => ({
+  getCurrentStorageMode: () => h.storageMode,
+  isSqliteMode: () => h.storageMode === 'sqlite',
+}));
+
+vi.mock('../../../src/service/table/table-storage-strategy', () => ({
+  reloadStorageProvider: h.reload,
+  didSqliteFallbackAfterReload_ACU: h.didFallback,
+}));
+
+vi.mock('../../../src/service/table/table-write-transaction', () => ({
+  runTableWriteTransaction_ACU: async (_options: any, task: any) => task({
+    baseRevision: 'rev-test',
+    assertFresh: () => undefined,
+    runCommit: async (commit: any) => commit(),
+  }),
+}));
+
+import {
+  clearLiveReplayCache_ACU,
+  collectScheduleSummaryFromFramesV2_ACU,
+  deriveSheetLifecycleFromFramesV2_ACU,
+  loadTableStateFromFramesV2Detailed_ACU,
+  replayWithLegacyTolerances_ACU,
+  validateCurrentChatTableRecovery_ACU,
+} from '../../../src/service/table/storage-frame-v2-replay';
+import {
+  assertSingleActiveFullCheckpointV2_ACU,
+  commitCurrentFloorTemplateChanges_ACU,
+} from '../../../src/service/table/storage-frame-v2-persist';
+import {
+  commitPreparedCurrentTableArchive_ACU,
+  commitPreparedV2Recovery_ACU,
+  establishCurrentTableArchive_ACU,
+  exportCurrentChatRawV2FramesBackup_ACU,
+  prepareCurrentTableArchive_ACU,
+  prepareV2Recovery_ACU,
+} from '../../../src/service/table/table-v2-recovery-service';
+import { resolveTemplateSwitchMode_ACU } from '../../../src/service/table/template-switch-mode-resolver';
+import {
+  captureCheckpointVaultForCurrentChat_ACU,
+  recoverLostCheckpointsAfterMessageDeletion_ACU,
+  resetCheckpointVault_ACU,
+} from '../../../src/service/chat/checkpoint-delete-guard';
+import {
+  captureNativeSwipeTableIntent_ACU,
+  refillNativeSwipeTableCandidate_ACU,
+  registerNativeSwipeTableCandidate_ACU,
+  restoreNativeSwipeTableCandidate_ACU,
+} from '../../../src/service/table/native-swipe-table';
+import { resolveTableStorageStrategy_ACU, isV2TagData_ACU } from '../../../src/service/table/storage-strategy-resolver';
+
+function makeSheet(name = '背包', rows: any[][] = [['1', '铁剑']], extras: Record<string, any> = {}) {
+  return {
+    uid: 'inv',
+    name,
+    content: [['row_id', '名称'], ...rows],
+    sourceData: { ...(extras.sourceData || {}) },
+    updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 5, skipFloors: 0, groupId: -1 },
+    exportConfig: {},
+    orderNo: 0,
+    ...extras,
+    ...(extras.sourceData ? { sourceData: { ...extras.sourceData } } : {}),
+  };
+}
+
+function makeTableData(rows: any[][] = [['1', '铁剑']], extraSheets: Record<string, any> = {}) {
+  return {
+    mate: { type: 'acu', version: 1 },
+    sheet_0: makeSheet('背包', rows),
+    ...extraSheets,
+  } as any;
+}
+
+function aiMsg(storageFrame: any, tagExtras: Record<string, any> = {}, msgExtras: Record<string, any> = {}) {
+  return {
+    is_user: false,
+    mes: 'AI reply',
+    TavernDB_ACU_IsolatedData: {
+      '': {
+        _acu_storage_version: 2,
+        ...(storageFrame !== undefined ? { storageFrame } : {}),
+        ...tagExtras,
+      },
+    },
+    ...msgExtras,
+  };
+}
+
+function resetHarness() {
+  clearLiveReplayCache_ACU();
+  resetCheckpointVault_ACU();
+  h.chat = [];
+  h.save.mockReset();
+  h.save.mockResolvedValue(undefined);
+  h.scope.chatKey = 'k1-archive-test';
+  h.scope.hostChatId = 'k1-archive-test';
+  h.scope.isolationKey = '';
+  h.storageMode = 'native';
+  h.reload.mockReset();
+  h.reload.mockResolvedValue(undefined);
+  h.didFallback.mockReset();
+  h.didFallback.mockReturnValue(false);
+}
+
+describe('K1 自然复现与以当前表格建立新存档解除拦截', () => {
+  beforeEach(resetHarness);
+
+  it('场景 1（旧版单对象日志）：修复前换模板被拦，建立新存档后严格通过且换模板引入新表成功', async () => {
+    const newSheet = makeSheet('任务', [['1', '主线']], { uid: 'quest', orderNo: 1 });
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'legacy-singleton-log',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '钢盾'] }],
+        },
+      }),
+    ];
+
+    // 建新存档前：日常能读，但模板模式被拦且旧恢复无计划
+    const normalRead = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    expect(normalRead?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '钢盾']]);
+    expect(resolveTemplateSwitchMode_ACU(h.chat, '')).toMatchObject({ mode: 'blocked' });
+    expect((await prepareV2Recovery_ACU()).planId).toBeUndefined();
+
+    // 以当前表格建立新存档
+    const { assessment, commit } = await establishCurrentTableArchive_ACU();
+    expect(assessment.status).toBe('ready');
+    expect(commit?.status).toBe('committed');
+    expect(commit?.targetMessageIndex).toBe(1);
+    expect(commit?.downgradedFullCheckpointIndices).toEqual([0]);
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'after-singleton')).toBeNull();
+    expect(resolveTemplateSwitchMode_ACU(h.chat, '')).toEqual({ mode: 'inherit' });
+    expect(await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' })).toEqual({ success: true });
+
+    // 随后换模板引入新表成功
+    const guideData = { mate: { type: 'acu', version: 1 }, sheet_0: makeSheet('背包', []), sheet_quest: newSheet } as any;
+    const switchResult = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      guideData,
+      templateSource: guideData,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_quest', sheetData: newSheet }],
+    });
+    expect(switchResult.saved).toBe(true);
+    const afterSwitch = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(afterSwitch?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '钢盾']]);
+    expect(afterSwitch?.data.sheet_quest.content).toEqual([['row_id', '名称'], ['1', '主线']]);
+  });
+
+  it('场景 2（缺 operations 的旧补丁）：修复前换模板报 history_indeterminate，建立新存档后换模板成功', async () => {
+    const newSheet = makeSheet('任务', [['1', '初始任务']], { uid: 'quest', orderNo: 1 });
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'legacy-patches-only',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          patches: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '银盾'] }],
+        }],
+      }),
+    ];
+
+    const guideData = { mate: { type: 'acu', version: 1 }, sheet_0: makeSheet('背包', []), sheet_quest: newSheet } as any;
+    const blocked = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      guideData,
+      templateSource: guideData,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_quest', sheetData: newSheet }],
+    });
+    expect(blocked.saved).toBe(false);
+    expect(blocked.error).toContain('history_indeterminate');
+
+    // 建立新存档后再次换模板成功
+    const { commit } = await establishCurrentTableArchive_ACU();
+    expect(commit?.status).toBe('committed');
+    const switched = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      guideData,
+      templateSource: guideData,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_quest', sheetData: newSheet }],
+    });
+    expect(switched.saved).toBe(true);
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(replayed?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '银盾']]);
+    expect(replayed?.data.sheet_quest.content).toEqual([['row_id', '名称'], ['1', '初始任务']]);
+  });
+
+  it('场景 3（兼容回放能读出但无法固化）：9 层旧 meta_update 含 ddl，建立新存档后严格通过且移除末楼仍可读出', async () => {
+    const messages: any[] = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }),
+    ];
+    for (let i = 1; i <= 9; i += 1) {
+      messages.push(aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: `legacy-meta-ddl-${i}`,
+          createdAt: i + 1,
+          source: 'manual_fill',
+          targetMessageIndex: i,
+          aiFloor: i + 1,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [
+            { kind: 'meta_update', sheetKey: 'sheet_0', meta: { sourceData: { ddl: 'CREATE TABLE inv (row_id INTEGER PRIMARY KEY, name TEXT);' } } },
+            { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: String(i + 1), cells: [String(i + 1), `道具${i}`] },
+          ],
+        }],
+      }));
+    }
+    h.chat = messages;
+
+    expect((await prepareV2Recovery_ACU()).planId).toBeUndefined();
+    expect((await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' })).success).toBe(false);
+
+    const { commit } = await establishCurrentTableArchive_ACU();
+    expect(commit?.status).toBe('committed');
+    expect(commit?.targetMessageIndex).toBe(9);
+    expect(commit?.downgradedFullCheckpointIndices).toEqual([0]);
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'after-compat')).toBeNull();
+    expect(await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' })).toEqual({ success: true });
+
+    // 直接移除末楼（第 9 楼）后，凭借楼 0 降级出的 checkpoint_fallback + 缺口 2 兼容替换锚点，前 8 层全部数据仍可读出
+    h.chat.pop();
+    const afterPop = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    expect(afterPop?.data.sheet_0.content).toHaveLength(10); // 表头 + 铁剑 + 道具1..8
+    expect(afterPop?.data.sheet_0.content[9]).toEqual(['9', '道具8']);
+  });
+
+  it('场景 4（替换锚点之后仍有日志）：无 full 根但有 data_replace + 后续日志，建立新存档后严格通过且删末楼仍可读出', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 0,
+          entryId: 'fallback-anchor',
+          createdAt: 1,
+          source: 'system',
+          targetMessageIndex: 0,
+          aiFloor: 1,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'data_replace', data: makeTableData([['1', '铁剑']]), reason: 'checkpoint_fallback' }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'after-anchor-upsert',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '秘银甲'] }],
+        }],
+      }),
+    ];
+
+    expect((await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' })).success).toBe(false);
+    expect((await prepareV2Recovery_ACU()).planId).toBeUndefined();
+
+    const { commit } = await establishCurrentTableArchive_ACU();
+    expect(commit?.status).toBe('committed');
+    expect(commit?.targetMessageIndex).toBe(1);
+    expect(commit?.downgradedFullCheckpointIndices).toEqual([]);
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'after-anchor')).toBeNull();
+    expect(await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' })).toEqual({ success: true });
+
+    // 直接移除末楼后仍可读出楼 0 的替换锚点数据
+    h.chat.pop();
+    const afterPop = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    expect(afterPop?.baseKind).toBe('replacement_anchor');
+    expect(afterPop?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
+  });
+});
+
+describe('K1 存档语义、数据守恒、备份策略与边界守卫', () => {
+  beforeEach(resetHarness);
+
+  it('行数据、row_id（只去重和补空，不重编号）、表键、别名、进度、起算基线与隐藏表（含 scheduleSummary 与 hideSourcePresetName）写入前后一致，并放在带 V2 历史的最晚 AI 楼层、移除旧过渡根且不覆盖已有非空 recoveryBackup', async () => {
+    const activeSheet = makeSheet('行囊', [['3', '长弓'], ['7', '箭矢'], [' 7 ', '重复箭'], ['', '无编号匕首']], {
+      uid: 'bag_custom',
+      sourceData: { tableAliases: ['旧背包', '储物袋'], columnAliases: { 名称: ['物品名'] } },
+    });
+    const hiddenSheet = makeSheet('秘密情报', [['5', '暗道坐标']], {
+      uid: 'secret_intel',
+      orderNo: 1,
+      sourceData: { tableAliases: ['情报旧名'] },
+    });
+    const existingBackupOn0 = {
+      version: 1 as const,
+      createdAt: 10,
+      recoveryKind: 'repaired_full_checkpoint' as const,
+      sourceMessageIndex: 0,
+      storageFrame: { version: 2 as const, logEntries: [] },
+    };
+    const existingBackupOn2 = {
+      version: 1 as const,
+      createdAt: 20,
+      recoveryKind: 'repaired_full_checkpoint' as const,
+      sourceMessageIndex: 2,
+      storageFrame: { version: 2 as const, logEntries: [] },
+    };
+
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 100,
+          reason: 'import',
+          data: { mate: { type: 'acu', version: 1 }, sheet_bag: activeSheet, sheet_secret: hiddenSheet },
+          scheduleSummary: {
+            sheet_bag: { lastImportBaselineAiFloor: 1, lastFilledAiFloor: 1 },
+            sheet_secret: { lastImportBaselineAiFloor: 1, lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+          },
+        },
+        logEntries: [],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 150,
+            reason: 'schema_change',
+            sheetKey: 'sheet_secret',
+            data: hiddenSheet,
+            scheduleSummary: { lastImportBaselineAiFloor: 1, lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+            hideSourcePresetName: '奇幻预设A',
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }, {
+        recoveryBackup: existingBackupOn0,
+        spv79TransitionCheckpoint: {
+          version: 1,
+          kind: 'spv79_duplicate_row_id_transition',
+          createdAt: 120,
+          data: { mate: { type: 'acu', version: 1 }, sheet_bag: makeSheet('行囊', [['3', '旧过渡']]) },
+          cutoff: { messageIndex: 0, seq: 0, operationIndex: -1 },
+        },
+      }),
+      { is_user: true, mes: '用户提问' },
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'update-bag',
+          createdAt: 200,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_bag'],
+          changedSheetKeys: ['sheet_bag'],
+          groupKeys: [],
+          operations: [
+            { kind: 'meta_update', sheetKey: 'sheet_bag', meta: { sourceData: { ddl: 'CREATE TABLE bag (row_id INTEGER PRIMARY KEY, name TEXT);' } } },
+            { kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '12', cells: ['12', '火把'] },
+          ],
+        }],
+      }, {
+        recoveryBackup: existingBackupOn2,
+        compatTransitionCheckpoint: {
+          version: 1,
+          kind: 'compat_replay_transition',
+          createdAt: 210,
+          data: { mate: { type: 'acu', version: 1 }, sheet_bag: makeSheet('行囊', [['3', '长弓'], ['7', '箭矢'], ['8', '重复箭'], ['9', '无编号匕首'], ['12', '火把']], { uid: 'bag_custom', sourceData: { tableAliases: ['旧背包', '储物袋'], columnAliases: { 名称: ['物品名'] } } }) },
+          cutoff: { messageIndex: 2, seq: 1, operationIndex: 1 },
+          scheduleSummary: { sheet_bag: { lastImportBaselineAiFloor: 1, lastFilledAiFloor: 2, lastChangedAiFloor: 2 } },
+          tolerances: ['legacy_meta_update_ddl:1'],
+        },
+      }),
+      // 楼层 3 是更晚的普通 AI 回复，没有 V2 历史痕迹 -> 新存档不得落到楼层 3，必须落在楼层 2
+      { is_user: false, mes: '后续普通 AI 闲聊回复（无 V2 历史）' },
+    ];
+
+    const { assessment, commit } = await establishCurrentTableArchive_ACU();
+    expect(assessment.status).toBe('ready');
+    expect(commit?.status).toBe('committed');
+    expect(commit?.targetMessageIndex).toBe(2);
+    expect(commit?.downgradedFullCheckpointIndices).toEqual([0]);
+    expect(commit?.removedTransitionCheckpointIndices).toEqual([0, 2]);
+    expect(h.chat[3].TavernDB_ACU_IsolatedData).toBeUndefined();
+
+    // 1. 单根不变量 & 新存档落在楼层 2
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'k1-check')).toBeNull();
+    const tag0 = h.chat[0].TavernDB_ACU_IsolatedData[''];
+    const tag2 = h.chat[2].TavernDB_ACU_IsolatedData[''];
+    expect(tag0.storageFrame.checkpoint).toBeUndefined();
+    expect(tag0.storageFrame.logEntries[0].seq).toBeLessThanOrEqual(0);
+    expect(tag0.storageFrame.logEntries[0].operations[0]).toMatchObject({ kind: 'data_replace', reason: 'checkpoint_fallback' });
+    expect(tag0.spv79TransitionCheckpoint).toBeUndefined();
+    expect(tag2.compatTransitionCheckpoint).toBeUndefined();
+    expect(tag2.storageFrame.checkpoint).toMatchObject({ kind: 'full', reason: 'integrity_repair' });
+
+    // 2. 已有非空 recoveryBackup 不被覆盖，新备份追加进 recoveryBackupHistory，且导出包含两者，旧版本读取不受影响
+    expect(tag0.recoveryBackup).toEqual(existingBackupOn0);
+    expect(tag0.recoveryBackupHistory).toHaveLength(1);
+    expect(tag0.recoveryBackupHistory[0].recoveryKind).toBe('current_table_archive');
+    expect(tag2.recoveryBackup).toEqual(existingBackupOn2);
+    expect(tag2.recoveryBackupHistory).toHaveLength(1);
+    expect(tag2.recoveryBackupHistory[0].recoveryKind).toBe('current_table_archive');
+    expect(isV2TagData_ACU(tag2)).toBe(true);
+    expect(resolveTableStorageStrategy_ACU(h.chat, '')).toEqual({ mode: 'v2' });
+    const exported = exportCurrentChatRawV2FramesBackup_ACU('', h.chat);
+    expect(exported.frames.find(f => f.messageIndex === 0)?.recoveryBackupHistory).toHaveLength(1);
+    expect(exported.frames.find(f => f.messageIndex === 2)?.recoveryBackupHistory).toHaveLength(1);
+
+    // 3. 严格回放验证：行数据、row_id（保留 3、7、12，不重编号！）、表键、别名、进度、起算基线一致
+    const strictReplay = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(strictReplay?.baseKind).toBe('full_checkpoint');
+    expect(strictReplay?.data.sheet_bag.content).toEqual([
+      ['row_id', '名称'],
+      ['3', '长弓'],
+      ['7', '箭矢'],
+      ['8', '重复箭'],
+      ['9', '无编号匕首'],
+      ['12', '火把'],
+    ]);
+    expect(strictReplay?.data.sheet_bag.sourceData).toMatchObject({
+      tableAliases: ['旧背包', '储物袋'],
+      columnAliases: { 名称: ['物品名'] },
+    });
+
+    // 4. 进度与起算基线一致
+    const schedule = collectScheduleSummaryFromFramesV2_ACU(h.chat, '');
+    expect(schedule.sheet_bag).toEqual({
+      lastImportBaselineAiFloor: 1,
+      lastFilledAiFloor: 2,
+      lastChangedAiFloor: 2,
+    });
+    expect(schedule.sheet_secret).toEqual({
+      lastImportBaselineAiFloor: 1,
+      lastFilledAiFloor: 1,
+      lastChangedAiFloor: 1,
+    });
+
+    // 5. 隐藏表以 sheet_hide 迁移，保留数据、scheduleSummary 与 hideSourcePresetName
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_secret']);
+    expect(lifecycle.statusBySheetKey.sheet_secret).toMatchObject({
+      status: 'hidden',
+      hideSourcePresetName: '奇幻预设A',
+      lastTimelineMessageIndex: 2,
+      restoreSourceData: expect.objectContaining({
+        name: '秘密情报',
+        content: [['row_id', '名称'], ['5', '暗道坐标']],
+      }),
+    });
+  });
+
+  it('模板临时垫底、内存初始化空表、模板临时根空表与纯表头空表均不得写成完整存档', async () => {
+    // (1) 无 V2 历史（仅内存空表）
+    h.chat = [{ is_user: false, mes: '普通开场白' }];
+    const noHistory = await establishCurrentTableArchive_ACU();
+    expect(noHistory.assessment.status).toBe('no_v2_history');
+    expect(noHistory.commit).toBeNull();
+    expect(h.save).not.toHaveBeenCalled();
+
+    // (2) 无 full checkpoint 仅靠模板临时垫底的无锚点日志
+    const tpl = makeTableData([]);
+    h.chat = [{
+      is_user: false,
+      mes: 'AI 1',
+      TavernDB_ACU_ScopedConfig: { version: 1, template: { '': { mode: 'chat_override', isolationKey: '', templateStr: JSON.stringify(tpl) } } },
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            logEntries: [{ seq: 1, entryId: 'unanchored', createdAt: 1, source: 'auto_fill', targetMessageIndex: 0, aiFloor: 1, filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [], operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '临时'] }] }],
+          },
+        },
+      },
+    }];
+    // 平时 allowTemporaryTemplateBaseline=true 能垫出表格，但建存档必须拒绝
+    const tempRead = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, allowTemporaryTemplateBaseline: true });
+    expect(tempRead?.baseKind).toBe('temporary_template_baseline');
+    const tempAttempt = await establishCurrentTableArchive_ACU();
+    expect(tempAttempt.assessment.status).toBe('unreadable_or_empty');
+    expect(tempAttempt.commit).toBeNull();
+    expect(h.save).not.toHaveBeenCalled();
+
+    // (3) manual_refill_template_root 空表
+    h.chat = [aiMsg({
+      version: 2,
+      checkpoint: {
+        kind: 'full',
+        createdAt: 1,
+        reason: 'manual',
+        data: makeTableData([]),
+        fallbackProvenance: {
+          version: 1,
+          kind: 'manual_refill_template_root',
+          runId: 'run-1',
+          isolationKey: '',
+          targetSheetKeys: ['sheet_0'],
+          rangeStartMessageIndex: 0,
+          rangeEndMessageIndex: 0,
+          templateFingerprint: 'fp',
+          createdAt: 1,
+        },
+      },
+      logEntries: [],
+    })];
+    const manualRootAttempt = await establishCurrentTableArchive_ACU();
+    expect(manualRootAttempt.assessment.status).toBe('unreadable_or_empty');
+    expect(manualRootAttempt.commit).toBeNull();
+    expect(h.save).not.toHaveBeenCalled();
+
+    // (4) 纯表头 init 空表（无数据行、无日志、无隐藏表）
+    h.chat = [aiMsg({
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([]) },
+      logEntries: [],
+    })];
+    const emptyInitAttempt = await establishCurrentTableArchive_ACU();
+    expect(emptyInitAttempt.assessment.status).toBe('unreadable_or_empty');
+    expect(emptyInitAttempt.commit).toBeNull();
+    expect(h.save).not.toHaveBeenCalled();
+  });
+
+  it('界面运行时表格与重新回放不一致、或兼容归并覆盖过内容不同的行时零写入并要求确认', async () => {
+    // (1) 界面与回放不一致
+    h.chat = [aiMsg({
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+      logEntries: [],
+    })];
+    const diffAttempt = await establishCurrentTableArchive_ACU({
+      runtimeTableData: makeTableData([['1', '界面改过的剑']]),
+    });
+    expect(diffAttempt.assessment.status).toBe('requires_confirmation');
+    expect(diffAttempt.assessment.requiresConfirmation).toBe(true);
+    expect(diffAttempt.assessment.runtimeDiffs).toHaveLength(1);
+    expect(diffAttempt.assessment.runtimeDiffs[0]).toMatchObject({ sheetKey: 'sheet_0', reason: 'content_mismatch' });
+    expect(diffAttempt.commit).toBeNull();
+    expect(h.save).not.toHaveBeenCalled();
+
+    // (2) 兼容归并覆盖过内容不同的行
+    const conflictData = {
+      mate: { type: 'acu', version: 1 },
+      sheet_legacy: makeSheet('背包', [['1', '旧剑']], { uid: 'bag1', orderNo: 0 }),
+      sheet_beibao: makeSheet('背包', [['1', '新剑']], { uid: 'bag2', orderNo: 1 }),
+    } as any;
+    h.chat = [aiMsg({
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: conflictData },
+      logEntries: [],
+    })];
+    const mergeAttempt = await establishCurrentTableArchive_ACU();
+    expect(mergeAttempt.assessment.status).toBe('requires_confirmation');
+    expect(mergeAttempt.assessment.conflictingIdentityMerges).toHaveLength(1);
+    expect(mergeAttempt.assessment.conflictingIdentityMerges[0].conflictingRowIds).toEqual(['1']);
+    expect(mergeAttempt.commit).toBeNull();
+    expect(h.save).not.toHaveBeenCalled();
+
+    // 用户显式确认后可提交
+    const confirmed = await commitPreparedCurrentTableArchive_ACU(mergeAttempt.assessment.planId!, { confirmProceed: true });
+    expect(confirmed.status).toBe('committed');
+  });
+
+  it('根前旧坏帧不阻断建新存档且完成后给出轻提示；根后无法归属坏帧返回 partial_unreadable 且不声称其他表完好', async () => {
+    // (1) 根前坏帧：允许建档并轻提示
+    h.chat = [
+      aiMsg({ version: 2, logEntries: 'corrupt-pre-root' }),
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 2, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }),
+    ];
+    const preRootResult = await establishCurrentTableArchive_ACU();
+    expect(preRootResult.assessment.status).toBe('ready');
+    expect(preRootResult.commit?.status).toBe('committed');
+    expect(preRootResult.commit?.unreadableOldRecordCount).toBe(1);
+    expect(preRootResult.commit?.notice).toContain('有 1 条旧记录读不出，已留备份');
+
+    // (2) 根后无法归属坏帧：返回 partial_unreadable，不自动写入，且文案绝不声称其他表完好
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }),
+      aiMsg({ version: 2, logEntries: null }),
+    ];
+    const postRootResult = await establishCurrentTableArchive_ACU();
+    expect(postRootResult.assessment.status).toBe('partial_unreadable');
+    expect(postRootResult.assessment.requiresConfirmation).toBe(true);
+    expect(postRootResult.assessment.unreadableSheets[0].attributable).toBe(false);
+    expect(postRootResult.assessment.message).not.toContain('其他表完好');
+    expect(postRootResult.assessment.message).not.toContain('终止');
+    expect(postRootResult.commit).toBeNull();
+  });
+});
+
+describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末楼/重新生成/切换候选回复后之前的表格仍可读出', () => {
+  beforeEach(resetHarness);
+
+  function buildThreeFloorHistoryWithHiddenAndEarlierStaleEvents() {
+    const hiddenSheet = makeSheet('隐藏笔记', [['1', '秘密']], { uid: 'hidden_note', orderNo: 1 });
+    return [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']], { sheet_note: hiddenSheet }) },
+        logEntries: [],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_note',
+            data: hiddenSheet,
+            scheduleSummary: { lastFilledAiFloor: 1 },
+            hideSourcePresetName: '测试预设',
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }, {}, { mes: '开场白' }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'floor-1-fill',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }],
+        }],
+        perSheetCheckpoints: {
+          sheet_0: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'manual',
+            sheetKey: 'sheet_0',
+            data: makeSheet('背包', [['1', '铁剑']]),
+          },
+        },
+      }, {}, { mes: '第 2 楼回复' }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'floor-2-legacy-singleton',
+          createdAt: 4,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '3', cells: ['3', '宝石'] }],
+        },
+      }, {}, { mes: '第 3 楼回复A', swipes: ['第 3 楼回复A'], swipe_id: 0 }),
+    ];
+  }
+
+  it('证明 1（经删楼处理）：单根成立；经 checkpoint-delete-guard 删除新存档末楼后，旧残留被清空且表格与隐藏表仍可严格读出', async () => {
+    h.chat = buildThreeFloorHistoryWithHiddenAndEarlierStaleEvents();
+    const { commit } = await establishCurrentTableArchive_ACU();
+    expect(commit?.status).toBe('committed');
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'before-delete-guard')).toBeNull();
+
+    // 模拟保存后同步删楼保管库，然后宿主删除末楼
+    captureCheckpointVaultForCurrentChat_ACU(h.chat);
+    h.chat.pop();
+    const guardResult = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(guardResult.recovered).toBe(true);
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'after-delete-guard')).toBeNull();
+
+    const afterDelete = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(afterDelete?.baseKind).toBe('full_checkpoint');
+    expect(afterDelete?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '木盾'], ['3', '宝石']]);
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_note']);
+    expect(lifecycle.statusBySheetKey.sheet_note.hideSourcePresetName).toBe('测试预设');
+  });
+
+  it('证明 2（直接移除末楼）：单根成立；不经删楼守卫直接 pop 末楼后，之前的表格与隐藏表仍可读出', async () => {
+    h.chat = buildThreeFloorHistoryWithHiddenAndEarlierStaleEvents();
+    const { commit } = await establishCurrentTableArchive_ACU();
+    expect(commit?.status).toBe('committed');
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'before-raw-pop')).toBeNull();
+
+    // 直接移除末楼（不触发删楼守卫）
+    h.chat.pop();
+    const afterPop = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    expect(afterPop?.baseKind).toBe('replacement_anchor');
+    expect(afterPop?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '木盾']]);
+    expect(afterPop?.data.sheet_note).toBeUndefined();
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_note']);
+  });
+
+  it('证明 3 & 4（重新生成与切换候选回复）：单根成立；生成新候选回复并来回切换候选后，表格仍可严格读出', async () => {
+    // 构造无隐藏表但末楼有旧单对象日志的三楼历史，建新存档后在末楼执行原生 Swipe 重新生成与候选切换
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }, {}, { mes: '开场白' }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'floor-1-fill',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }],
+        }],
+      }, {}, { mes: '第 2 楼' }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'floor-2-singleton',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '3', cells: ['3', '宝石'] }],
+        },
+      }, {}, { mes: '回复A', swipes: ['回复A'], swipe_id: 0 }),
+    ];
+
+    const { commit } = await establishCurrentTableArchive_ACU();
+    expect(commit?.status).toBe('committed');
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'before-swipe')).toBeNull();
+
+    const scope = { chatKey: h.scope.chatKey, isolationKey: '', isCurrent: () => true };
+
+    // 模拟宿主点击重新生成（Swipe 新候选 B）
+    h.chat[2].swipe_id = 1;
+    const intent = captureNativeSwipeTableIntent_ACU(h.chat, 2);
+    expect(intent).not.toBeNull();
+    h.chat[2].swipes = ['回复A', '回复B'];
+    h.chat[2].mes = '回复B';
+
+    const regResult = await registerNativeSwipeTableCandidate_ACU(scope, intent!);
+    expect(['registered', 'updated']).toContain(regResult);
+
+    // 在候选 B 上写入新的表格增量（按真实 persist 不可变替换 isolatedData）
+    const refillResult = await refillNativeSwipeTableCandidate_ACU(scope, intent!, async (view) => {
+      const nextIsolated = JSON.parse(JSON.stringify(view.chat[2].TavernDB_ACU_IsolatedData));
+      nextIsolated[''].storageFrame.logEntries.push({
+        seq: 1,
+        entryId: 'candidate-b-fill',
+        createdAt: 10,
+        source: 'auto_fill',
+        targetMessageIndex: 2,
+        aiFloor: 3,
+        filledSheetKeys: ['sheet_0'],
+        changedSheetKeys: ['sheet_0'],
+        groupKeys: [],
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '4', cells: ['4', '候选B专属圣剑'] }],
+      });
+      view.chat[2].TavernDB_ACU_IsolatedData = nextIsolated;
+      return true;
+    });
+    expect(refillResult).toBe('updated');
+
+    const replayB = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(replayB?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', '宝石', '候选B专属圣剑']);
+
+    // 切换回候选 A
+    h.chat[2].swipe_id = 0;
+    h.chat[2].mes = '回复A';
+    const switchToA = await restoreNativeSwipeTableCandidate_ACU(scope, 2);
+    expect(switchToA).toBe('updated');
+    const replayA = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(replayA?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', '宝石']);
+
+    // 再切换回候选 B
+    h.chat[2].swipe_id = 1;
+    h.chat[2].mes = '回复B';
+    const switchToB = await restoreNativeSwipeTableCandidate_ACU(scope, 2);
+    expect(switchToB).toBe('updated');
+    const replayBAgain = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(replayBAgain?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', '宝石', '候选B专属圣剑']);
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'after-swipe')).toBeNull();
+  });
+});
+
+describe('K1 安全改写、保存失败回滚与切聊保护（seq-safe-rewrite / rewrite-impl-1）', () => {
+  beforeEach(resetHarness);
+
+  it('宿主保存失败时恢复原样（内存聊天与备份均未残留改动）', async () => {
+    h.chat = [
+      aiMsg({ version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) }, logEntries: [] }),
+      aiMsg({ version: 2, logEntries: { seq: 1, entryId: 's1', createdAt: 2, source: 'manual_fill', targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [], operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }] } }),
+    ];
+    const snapshotBefore = JSON.parse(JSON.stringify(h.chat));
+    h.save.mockRejectedValueOnce(new Error('磁盘写入异常'));
+
+    const { commit } = await establishCurrentTableArchive_ACU();
+    expect(commit?.status).toBe('commit_failed_rolled_back');
+    expect(commit?.error).toContain('已恢复内存聊天');
+    expect(commit?.error).not.toContain('终止');
+    expect(h.chat).toEqual(snapshotBefore);
+  });
+
+  it('提交前切换聊天或隔离标识零写入；保存失败期间切聊不污染新聊天内存；保存后切聊不触发 SQLite 重载', async () => {
+    const buildChat = () => [
+      aiMsg({ version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) }, logEntries: [] }, {}, { name: '艾莉丝', send_date: '2026-12-25 10:00', mes: '原聊天首楼' }),
+      aiMsg({ version: 2, logEntries: { seq: 1, entryId: 's1', createdAt: 2, source: 'manual_fill', targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [], operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }] } }),
+    ];
+
+    // (1) 提交前切聊天 -> 零写入
+    h.chat = buildChat();
+    const p1 = await prepareCurrentTableArchive_ACU();
+    h.scope.chatKey = 'chat-other';
+    h.scope.hostChatId = 'chat-other';
+    const r1 = await commitPreparedCurrentTableArchive_ACU(p1.planId!);
+    expect(r1).toMatchObject({ status: 'commit_failed_rolled_back', scopeChanged: true, scopeChangeKind: 'chat' });
+    expect(h.save).not.toHaveBeenCalled();
+
+    // (2) 保存失败期间原地复用数组切聊天 -> 不回滚污染新聊天内存
+    resetHarness();
+    h.chat = buildChat();
+    const p2 = await prepareCurrentTableArchive_ACU();
+    const newChatMsgs = [{ is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' }];
+    h.save.mockImplementationOnce(async () => {
+      h.chat.splice(0, h.chat.length, ...JSON.parse(JSON.stringify(newChatMsgs)));
+      h.scope.chatKey = 'chat-switched-err';
+      h.scope.hostChatId = 'chat-switched-err';
+      throw new Error('网络中断');
+    });
+    const r2 = await commitPreparedCurrentTableArchive_ACU(p2.planId!);
+    expect(r2).toMatchObject({ status: 'commit_failed_rolled_back', scopeChanged: true, scopeChangeKind: 'chat' });
+    expect(h.chat).toEqual(newChatMsgs);
+
+    // (3) 保存成功期间切聊天（SQLite 模式）-> 报告已保存且已切换，不触发新聊天重载
+    resetHarness();
+    h.storageMode = 'sqlite';
+    h.chat = buildChat();
+    const p3 = await prepareCurrentTableArchive_ACU();
+    h.save.mockImplementationOnce(async () => {
+      h.chat.splice(0, h.chat.length, { is_user: false, mes: '新聊天' });
+      h.scope.chatKey = 'chat-after-save';
+      h.scope.hostChatId = 'chat-after-save';
+    });
+    const r3 = await commitPreparedCurrentTableArchive_ACU(p3.planId!);
+    expect(r3).toMatchObject({ status: 'committed_postcondition_failed', scopeChanged: true, scopeChangeKind: 'chat' });
+    expect(r3.error).toContain('已保存');
+    expect(r3.error).not.toContain('终止');
+    expect(h.reload).not.toHaveBeenCalled();
+  });
+});
