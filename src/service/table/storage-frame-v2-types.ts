@@ -531,6 +531,8 @@ export interface TableMutationLogEntryV2_ACU extends TableMutationEventV2_ACU {
   parentRevision?: string | null;
   commitRevision?: string;
   writeSet?: TableMutationWriteSetV2_ACU;
+  /** full checkpoint 降级为 checkpoint_fallback 时附带保留的原进度与导入起算基线（可选字段，旧版自动忽略）。 */
+  checkpointScheduleSummary?: Record<string, TableCheckpointScheduleSummaryV2_ACU>;
 }
 
 /**

@@ -3925,7 +3925,9 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     }];
 
     await expect(loadTableStateFromFramesV2_ACU(chat, '')).rejects.toThrow('非法 timeline');
-    expect(() => collectScheduleSummaryFromFramesV2_ACU(chat, '')).toThrow('非法 timeline');
+    // 缺口 3：进度收集遇坏帧不中断，跳过损坏的 perSheetCheckpoints 并记录告警（严格回放仍 fail-closed）
+    expect(() => collectScheduleSummaryFromFramesV2_ACU(chat, '')).not.toThrow();
+    expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('collectScheduleSummaryFromFramesV2 跳过损坏'));
   });
 
   it('per-sheet checkpoint 的合法 map key 覆盖冲突 sheetKey，state 与 schedule 使用同一物理归属', async () => {
@@ -4030,9 +4032,9 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     await expect(loadTableStateFromFramesV2_ACU(chat, '')).rejects.toThrow(
       'sheetKey=sheet_legacy, messageIndex=0',
     );
-    expect(() => collectScheduleSummaryFromFramesV2_ACU(chat, '')).toThrow(
-      'sheetKey=sheet_legacy, messageIndex=0',
-    );
+    // 缺口 3：进度收集遇坏帧不中断，跳过损坏的 perSheetCheckpoints 并记录告警（严格回放仍 fail-closed）
+    expect(() => collectScheduleSummaryFromFramesV2_ACU(chat, '')).not.toThrow();
+    expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('collectScheduleSummaryFromFramesV2 跳过损坏'));
   });
 
 

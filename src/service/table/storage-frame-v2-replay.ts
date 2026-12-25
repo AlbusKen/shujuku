@@ -2906,6 +2906,19 @@ export function collectScheduleSummaryFromFramesV2_ACU(
         ref.messageIndex, entry.seq, transitionRef.checkpoint,
       )) continue;
       applyDueIntroductions(entry.seq);
+      const downgradedSchedule = sanitizeScheduleSummaryMapV2_ACU(
+        (entry as { checkpointScheduleSummary?: unknown }).checkpointScheduleSummary,
+        { maxAiFloor: ref.aiFloor, dropEmptyEntries: true },
+      );
+      for (const [sheetKey, state] of Object.entries(downgradedSchedule)) {
+        const existing = summary[sheetKey] || {};
+        summary[sheetKey] = {
+          ...existing,
+          ...(state.lastFilledAiFloor !== undefined ? { lastFilledAiFloor: Math.max(existing.lastFilledAiFloor ?? 0, state.lastFilledAiFloor) } : {}),
+          ...(state.lastChangedAiFloor !== undefined ? { lastChangedAiFloor: Math.max(existing.lastChangedAiFloor ?? 0, state.lastChangedAiFloor) } : {}),
+          ...(state.lastImportBaselineAiFloor !== undefined ? { lastImportBaselineAiFloor: Math.max(existing.lastImportBaselineAiFloor ?? 0, state.lastImportBaselineAiFloor) } : {}),
+        };
+      }
       applyEventToScheduleSummary_ACU(summary, entry, ref.aiFloor);
     }
     applyDueIntroductions(Number.POSITIVE_INFINITY);
