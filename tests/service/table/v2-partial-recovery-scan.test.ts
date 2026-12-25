@@ -4727,8 +4727,25 @@ describe('K3A 增量复核收敛：严格回放优先与 7 项阻断回归', () 
     expect(diagFallback.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', 'name'], ['1', 'B1'], ['2', 'B2']]);
     expect(diagFallback.sheetsByKey.sheet_2.data?.content).toEqual([['row_id', 'name'], ['1', 'C1']]);
 
-    // 2) getSortedSheetKeys_ACU 能给出稳定顺序时（去掉不匹配的 sheetGuide），SQL 后的 DSL 照常精准更新 sheet_2
+    // 2) getSortedSheetKeys_ACU 能给出稳定顺序时（聊天级模板/指导表包含全部活跃表键），SQL 后的 DSL 照常精准更新 sheet_2
     delete (h.chat[0].TavernDB_ACU_IsolatedData[''] as any).sheetGuide;
+    const stableGuide = makeTableData({
+      sheet_0: makeSqlSheet('表A', 'tblz', [], { uid: 'a', orderNo: 0 }),
+      sheet_1: makeSqlSheet('表B', 'tblm', [], { uid: 'b', orderNo: 1 }),
+      sheet_2: makeSqlSheet('表C', 'tbla', [], { uid: 'c', orderNo: 2 }),
+      sheet_bad: makeSqlSheet('坏表', 'tblbad', [], { uid: 'bad', orderNo: 3 }),
+    });
+    (h.chat[0] as any).TavernDB_ACU_ScopedConfig = {
+      version: 1,
+      template: {
+        '': {
+          mode: 'chat_override',
+          isolationKey: '',
+          templateStr: JSON.stringify(stableGuide),
+          guideData: stableGuide,
+        },
+      },
+    };
     const diagStable = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
     expect(diagStable.scan.unreadableRecordCount).toBe(1);
     expect(diagStable.completeSheetKeys.sort()).toEqual(['sheet_0', 'sheet_1', 'sheet_2']);
