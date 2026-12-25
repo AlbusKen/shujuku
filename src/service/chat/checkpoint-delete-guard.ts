@@ -131,8 +131,7 @@ function captureFrameEntry_ACU(
     if (!frame && !spv79TransitionCheckpoint && !compatTransitionCheckpoint) return null;
     const isCurrentTableArchive = frame?.checkpoint?.kind === 'full'
         && frame.checkpoint.reason === 'integrity_repair'
-        && frame.checkpoint.archiveProvenance?.kind === 'current_table_archive'
-        && frame.checkpoint.archiveProvenance.preTailFallbackRetained !== true;
+        && frame.checkpoint.archiveProvenance?.kind === 'current_table_archive';
     return {
         messageRef: message,
         fullCheckpoint: frame?.checkpoint?.kind === 'full' ? deepClone_ACU(frame.checkpoint) : null,
@@ -653,18 +652,6 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                             `[删楼守卫] 新存档上一楼状态无法可信读出（${preTailReason}），保留完整存档回退到楼层 #${targetIndex} 以免静默丢失数据。`,
                         );
                     }
-                }
-
-                // 独立兜底标记 preTailFallbackRetained 只针对原楼层当前不可读前缀生效，
-                // 嫁接到别的楼层前必须剥离，防止带到目标楼层误导后续删楼或重新生成。
-                if (fullToGraft?.archiveProvenance?.preTailFallbackRetained !== undefined) {
-                    fullToGraft = {
-                        ...fullToGraft,
-                        archiveProvenance: {
-                            version: 1,
-                            kind: 'current_table_archive',
-                        },
-                    };
                 }
 
                 const spv79ToGraft = entry.spv79TransitionCheckpoint && !(existingTagData as any)?.spv79TransitionCheckpoint

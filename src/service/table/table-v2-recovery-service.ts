@@ -259,16 +259,18 @@ function currentScopeMatches_ACU(plan: ScopedRewritePlan_ACU): boolean {
   return liveChat === plan.chat
     && chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
 }
-interface WrittenMessageSlotAnchor_ACU {
+interface WrittenCloneSignature_ACU {
   messageIndex: number;
-  originalMessage: any;
-  /** 本次写入后该消息上的非空 TavernDB_ACU_IsolatedData 序列化值；若为 undefined 或空对象则为 null（不作为克隆相等依据）。 */
-  writtenIsolatedDataSerialized: string | null;
+  isUser: boolean;
+  /** 本次写入后该消息上非空 TavernDB_ACU_IsolatedData 的序列化值（仅非空值参与克隆匹配）。 */
+  writtenIsolatedDataSerialized: string;
 }
 
-interface PostSaveChatAnchor_ACU {
-  expectedChatLength: number;
-  writtenFloors: WrittenMessageSlotAnchor_ACU[];
+interface PostSaveChatTracker_ACU {
+  /** 写入前记录的全部原消息对象集合（来自 baselineMessageRefs）。 */
+  baselineMessages: Set<any>;
+  /** 本次写入了非空 TavernDB_ACU_IsolatedData 的楼层克隆匹配签名。 */
+  writtenCloneSignatures: WrittenCloneSignature_ACU[];
 }
 
 function hasRealChatIdentity_ACU(scope: ChatOperationScopeSnapshot_ACU): boolean {
@@ -284,72 +286,94 @@ function isNonEmptyIsolatedDataForAnchor_ACU(value: unknown): boolean {
   return true;
 }
 
-function captureWrittenMessageSlotAnchor_ACU(messageIndex: number, message: any): WrittenMessageSlotAnchor_ACU {
-  const isolated = message && typeof message === 'object' ? message.TavernDB_ACU_IsolatedData : undefined;
+function captureWrittenCloneSignature_ACU(messageIndex: number, message: any): WrittenCloneSignature_ACU | undefined {
+  if (!message || typeof message !== 'object') return undefined;
+  const isolated = message.TavernDB_ACU_IsolatedData;
+  if (!isNonEmptyIsolatedDataForAnchor_ACU(isolated)) return undefined;
   return {
     messageIndex,
-    originalMessage: message,
-    writtenIsolatedDataSerialized: isNonEmptyIsolatedDataForAnchor_ACU(isolated)
-      ? serializeOptionalFieldForCompare_ACU(isolated)
-      : null,
+    isUser: Boolean(message.is_user),
+    writtenIsolatedDataSerialized: serializeOptionalFieldForCompare_ACU(isolated),
   };
 }
 
 /**
- * 保存后核对与保存失败回滚共用的消息槽位同一性判断：
- * - 同一消息对象引用，视为同一条；
- * - 引用不同时，须消息身份（is_user、正文、name、send_date）一致，
- *   且该消息上本次写入的非空 TavernDB_ACU_IsolatedData 与写入值一致，才视为宿主克隆；
- *   写入值为 undefined（或空）时的相等不算依据。
+ * 克隆消息匹配判断（保存后原聊天判定与保存失败回滚共用）：
+ * 仅当 is_user 一致且当前非空 TavernDB_ACU_IsolatedData 与本次写入值完全一致时视为宿主克隆；
+ * 不要求正文、name、send_date、下标或聊天长度不变，写入值为 undefined/空对象时不作为依据。
  */
-function isSameWrittenMessageSlot_ACU(
+function messageMatchesWrittenCloneSignature_ACU(
   liveMessage: any,
-  slotAnchor: WrittenMessageSlotAnchor_ACU,
+  signature: WrittenCloneSignature_ACU,
 ): boolean {
   if (!liveMessage || typeof liveMessage !== 'object') return false;
-  if (liveMessage === slotAnchor.originalMessage) return true;
-  if (!isClonedSameMessageSlot_ACU(liveMessage, slotAnchor.originalMessage)) return false;
-  if (slotAnchor.writtenIsolatedDataSerialized === null) return false;
+  if (Boolean(liveMessage.is_user) !== signature.isUser) return false;
   if (!isNonEmptyIsolatedDataForAnchor_ACU(liveMessage.TavernDB_ACU_IsolatedData)) return false;
   return serializeOptionalFieldForCompare_ACU(liveMessage.TavernDB_ACU_IsolatedData)
-    === slotAnchor.writtenIsolatedDataSerialized;
-}
-
-function liveChatMatchesPostSaveAnchor_ACU(
-  plan: ScopedRewritePlan_ACU,
-  liveChat: any[],
-  anchor?: PostSaveChatAnchor_ACU,
-): boolean {
-  if (hasRealChatIdentity_ACU(plan.scope)) return true;
-  if (!anchor || liveChat.length < anchor.expectedChatLength || anchor.writtenFloors.length === 0) {
-    return false;
-  }
-  for (const floor of anchor.writtenFloors) {
-    if (!isSameWrittenMessageSlot_ACU(liveChat[floor.messageIndex], floor)) {
-      return false;
-    }
-  }
-  return true;
+    === signature.writtenIsolatedDataSerialized;
 }
 
 /**
- * 宿主保存后 / 运行时重载前后的作用域核对：
- * - 有真实 chatId 时维持现状，由 chatOperationScopeMatches_ACU 判别是否切聊；
- * - 无真实 chatId（storageIdentity 为空或 '__host_without_chat_id__'）时，无论数组是否原地复用，
- *   均核对聊天长度不少于写入时且每个写入楼层通过共用槽位同一性判断，防止首楼相同的两聊天切换漏判。
+ * 在当前聊天中查找与原消息对应的宿主克隆对象：
+ * - 若原消息对象仍在当前聊天中，由原对象直接还原，不额外写克隆目标；
+ * - 优先核对原下标；移位后须在当前聊天中唯一匹配，不唯一就不写。
  */
+function findClonedTargetMessageInLiveChat_ACU(
+  liveChat: any[],
+  originalMessage: any,
+  signature: WrittenCloneSignature_ACU | undefined,
+): any | null {
+  if (!signature || !Array.isArray(liveChat)) return null;
+  const preferred = liveChat[signature.messageIndex];
+  if (preferred === originalMessage) return null;
+  if (messageMatchesWrittenCloneSignature_ACU(preferred, signature)) {
+    return preferred;
+  }
+  let uniqueMatch: any | null = null;
+  for (const msg of liveChat) {
+    if (msg === originalMessage) return null;
+    if (!messageMatchesWrittenCloneSignature_ACU(msg, signature)) continue;
+    if (uniqueMatch !== null) return null;
+    uniqueMatch = msg;
+  }
+  return uniqueMatch;
+}
+
+/**
+ * 没有真实 chatId 时判断是否仍在原聊天（保存后核对与回滚结果共用）：
+ * 1. 当前聊天里还有任意一个写入前的原消息对象，就是原聊天；
+ * 2. 一个都没有时，再看是否有消息带着本次写入的非空数据（同克隆判断）；
+ * 3. 两者都没有才算已切换。有真实 chatId 时维持现状。
+ */
+function liveChatMatchesPostSaveTracker_ACU(
+  plan: ScopedRewritePlan_ACU,
+  liveChat: any[],
+  tracker?: PostSaveChatTracker_ACU,
+): boolean {
+  if (hasRealChatIdentity_ACU(plan.scope)) return true;
+  if (!tracker || !Array.isArray(liveChat) || liveChat.length === 0) return false;
+  for (const msg of liveChat) {
+    if (tracker.baselineMessages.has(msg)) return true;
+  }
+  for (const sig of tracker.writtenCloneSignatures) {
+    for (const msg of liveChat) {
+      if (messageMatchesWrittenCloneSignature_ACU(msg, sig)) return true;
+    }
+  }
+  return false;
+}
+
 function currentScopeMatchesAfterSave_ACU(
   plan: ScopedRewritePlan_ACU,
-  anchor?: PostSaveChatAnchor_ACU,
+  tracker?: PostSaveChatTracker_ACU,
 ): boolean {
   const liveChat = getChatArray_ACU();
   return chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU())
-    && liveChatMatchesPostSaveAnchor_ACU(plan, liveChat, anchor);
+    && liveChatMatchesPostSaveTracker_ACU(plan, liveChat, tracker);
 }
 /**
  * 仅核对当前活跃聊天是否仍是计划捕获的原聊天（忽略隔离标识变化）。
- * 用于保存失败后的内存回滚判断：切换聊天且宿主原地复用数组时不得把原聊天内容写进新聊天；
- * 仅切换隔离标识而聊天未变时仍须回滚原聊天内存。
+ * 用于提交前区分隔离切换与聊天切换。
  */
 function currentChatMatchesPlan_ACU(plan: ScopedRewritePlan_ACU): boolean {
   const liveChat = getChatArray_ACU();
@@ -358,11 +382,11 @@ function currentChatMatchesPlan_ACU(plan: ScopedRewritePlan_ACU): boolean {
 }
 function currentChatMatchesAfterSave_ACU(
   plan: ScopedRewritePlan_ACU,
-  anchor?: PostSaveChatAnchor_ACU,
+  tracker?: PostSaveChatTracker_ACU,
 ): boolean {
   const liveChat = getChatArray_ACU();
   return chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey)
-    && liveChatMatchesPostSaveAnchor_ACU(plan, liveChat, anchor);
+    && liveChatMatchesPostSaveTracker_ACU(plan, liveChat, tracker);
 }
 function getFrames_ACU(chat: any[], isolationKey: string): Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> {
   const frames: Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> = [];
@@ -1642,23 +1666,6 @@ function serializeOptionalFieldForCompare_ACU(value: unknown): string {
   return value === undefined ? '__undefined__' : JSON.stringify(value);
 }
 
-function isClonedSameMessageSlot_ACU(liveAtSlot: any, originalMessage: any): boolean {
-  if (!liveAtSlot || typeof liveAtSlot !== 'object' || !originalMessage || typeof originalMessage !== 'object') {
-    return false;
-  }
-  if (Boolean(liveAtSlot.is_user) !== Boolean(originalMessage.is_user)) return false;
-  const origMes = typeof originalMessage.mes === 'string'
-    ? originalMessage.mes
-    : (typeof originalMessage.message === 'string' ? originalMessage.message : '');
-  const liveMes = typeof liveAtSlot.mes === 'string'
-    ? liveAtSlot.mes
-    : (typeof liveAtSlot.message === 'string' ? liveAtSlot.message : '');
-  if (origMes !== liveMes) return false;
-  if (String(originalMessage.name ?? '') !== String(liveAtSlot.name ?? '')) return false;
-  if (String(originalMessage.send_date ?? '') !== String(liveAtSlot.send_date ?? '')) return false;
-  return true;
-}
-
 /**
  * 恢复与「以当前表格建立新存档」共用的安全改写提交链（seq-safe-rewrite.mmd / rewrite-impl-1）：
  * 独占维护锁 -> 作用域与帧指纹复核 -> 前缀消息对象身份核对 -> 按受影响楼层原地写回 ->
@@ -1698,7 +1705,7 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
     return failure(changedBeforeLock);
   }
 
-  let postSaveAnchor: PostSaveChatAnchor_ACU | undefined;
+  let postSaveTracker: PostSaveChatTracker_ACU | undefined;
 
   const commitResult = await runTableWriteTransaction_ACU<V2RecoveryCommitResult_ACU & Partial<TExtra>>({
     source: 'system',
@@ -1811,87 +1818,99 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
         }));
         if (swipePatches.length > 0) applyNativeSwipeStatePatches_ACU(plan.chat, swipePatches);
 
-        const slotAnchorByIndex = new Map<number, WrittenMessageSlotAnchor_ACU>();
+        const writtenCloneSigByIndex = new Map<number, WrittenCloneSignature_ACU>();
         for (const floorSnap of affectedFloorSnapshots) {
-          slotAnchorByIndex.set(
-            floorSnap.messageIndex,
-            captureWrittenMessageSlotAnchor_ACU(floorSnap.messageIndex, floorSnap.message),
-          );
+          const sig = captureWrittenCloneSignature_ACU(floorSnap.messageIndex, floorSnap.message);
+          if (sig) writtenCloneSigByIndex.set(floorSnap.messageIndex, sig);
         }
         for (const swipeSnap of swipeSnapshots) {
-          if (!slotAnchorByIndex.has(swipeSnap.messageIndex)) {
-            slotAnchorByIndex.set(
-              swipeSnap.messageIndex,
-              captureWrittenMessageSlotAnchor_ACU(swipeSnap.messageIndex, swipeSnap.message),
-            );
+          if (!writtenCloneSigByIndex.has(swipeSnap.messageIndex)) {
+            const sig = captureWrittenCloneSignature_ACU(swipeSnap.messageIndex, swipeSnap.message);
+            if (sig) writtenCloneSigByIndex.set(swipeSnap.messageIndex, sig);
           }
         }
-        postSaveAnchor = {
-          expectedChatLength: plan.chat.length,
-          writtenFloors: [...slotAnchorByIndex.values()],
+        postSaveTracker = {
+          baselineMessages: new Set(baselineMessageRefs.filter(msg => msg && typeof msg === 'object')),
+          writtenCloneSignatures: [...writtenCloneSigByIndex.values()],
         };
         try {
           await saveChatToHostStrict_ACU();
         } catch (error) {
-          if (currentChatMatchesAfterSave_ACU(plan, postSaveAnchor)) {
-            const liveChat = getChatArray_ACU();
-            const restoreFieldOnTarget = (
-              target: any,
-              field: SafeV2RewriteMutableField_ACU,
-              existed: boolean,
-              previous: unknown,
-            ): void => {
-              if (!target || typeof target !== 'object') return;
-              if (existed) target[field] = previous === undefined ? undefined : clone_ACU(previous);
-              else delete target[field];
-            };
-            for (const floorSnap of affectedFloorSnapshots) {
-              const slotAnchor = slotAnchorByIndex.get(floorSnap.messageIndex)!;
-              const liveAtSlot = liveChat[floorSnap.messageIndex];
-              const liveMatchesSlot = isSameWrittenMessageSlot_ACU(liveAtSlot, slotAnchor);
-              for (const fieldChange of floorSnap.fields) {
-                if (liveMatchesSlot) {
-                  restoreFieldOnTarget(liveAtSlot, fieldChange.field, fieldChange.existed, fieldChange.previous);
-                }
-                if (!liveMatchesSlot || liveAtSlot !== floorSnap.message) {
-                  restoreFieldOnTarget(floorSnap.message, fieldChange.field, fieldChange.existed, fieldChange.previous);
-                }
-              }
-            }
-            for (const swipeSnap of swipeSnapshots) {
-              const slotAnchor = slotAnchorByIndex.get(swipeSnap.messageIndex)!;
-              const liveAtSlot = liveChat[swipeSnap.messageIndex];
-              const liveMatchesSlot = isSameWrittenMessageSlot_ACU(liveAtSlot, slotAnchor);
-              const restoreSwipe = (target: any): void => {
-                if (!target || typeof target !== 'object') return;
-                if (swipeSnap.existed) target[NATIVE_SWIPE_TABLE_FIELD_ACU] = swipeSnap.previous;
-                else delete target[NATIVE_SWIPE_TABLE_FIELD_ACU];
-              };
-              if (liveMatchesSlot) {
-                restoreSwipe(liveAtSlot);
-              }
-              if (!liveMatchesSlot || liveAtSlot !== swipeSnap.message) {
-                restoreSwipe(swipeSnap.message);
-              }
-            }
-            const message = `宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`;
-            if (getCurrentIsolationKey_ACU() !== plan.scope.isolationKey) {
-              config.deletePlan();
-              return scopeChangedFailure(message, 'isolation');
-            }
-            return failure(message);
+          const liveChat = getChatArray_ACU();
+          // 必须在还原字段前基于写入值完成原聊天与克隆目标判定
+          const stillInOriginalChat = currentChatMatchesAfterSave_ACU(plan, postSaveTracker);
+          const clonedFloorTargets = new Map<number, any>();
+          for (const floorSnap of affectedFloorSnapshots) {
+            const clonedTarget = findClonedTargetMessageInLiveChat_ACU(
+              liveChat,
+              floorSnap.message,
+              writtenCloneSigByIndex.get(floorSnap.messageIndex),
+            );
+            if (clonedTarget) clonedFloorTargets.set(floorSnap.messageIndex, clonedTarget);
           }
-          config.deletePlan();
-          return scopeChangedFailure(
-            `宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`,
-            'chat',
-          );
+          const clonedSwipeTargets = new Map<number, any>();
+          for (const swipeSnap of swipeSnapshots) {
+            const clonedTarget = findClonedTargetMessageInLiveChat_ACU(
+              liveChat,
+              swipeSnap.message,
+              writtenCloneSigByIndex.get(swipeSnap.messageIndex),
+            );
+            if (clonedTarget) clonedSwipeTargets.set(swipeSnap.messageIndex, clonedTarget);
+          }
+
+          const restoreFieldOnTarget = (
+            target: any,
+            field: SafeV2RewriteMutableField_ACU,
+            existed: boolean,
+            previous: unknown,
+          ): void => {
+            if (!target || typeof target !== 'object') return;
+            if (existed) target[field] = previous === undefined ? undefined : clone_ACU(previous);
+            else delete target[field];
+          };
+          // 被本次写入改动过的原消息对象一律还原其字段（切换聊天会载入新对象，还原旧对象不影响新聊天）；
+          // 当前聊天中命中唯一克隆签名的新对象同步还原。
+          for (const floorSnap of affectedFloorSnapshots) {
+            const clonedTarget = clonedFloorTargets.get(floorSnap.messageIndex);
+            for (const fieldChange of floorSnap.fields) {
+              restoreFieldOnTarget(floorSnap.message, fieldChange.field, fieldChange.existed, fieldChange.previous);
+              if (clonedTarget) {
+                restoreFieldOnTarget(clonedTarget, fieldChange.field, fieldChange.existed, fieldChange.previous);
+              }
+            }
+          }
+          for (const swipeSnap of swipeSnapshots) {
+            const clonedTarget = clonedSwipeTargets.get(swipeSnap.messageIndex);
+            const restoreSwipe = (target: any): void => {
+              if (!target || typeof target !== 'object') return;
+              if (swipeSnap.existed) target[NATIVE_SWIPE_TABLE_FIELD_ACU] = swipeSnap.previous;
+              else delete target[NATIVE_SWIPE_TABLE_FIELD_ACU];
+            };
+            restoreSwipe(swipeSnap.message);
+            if (clonedTarget) {
+              restoreSwipe(clonedTarget);
+            }
+          }
+
+          if (!stillInOriginalChat) {
+            config.deletePlan();
+            return scopeChangedFailure(
+              `宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`,
+              'chat',
+            );
+          }
+          const message = `宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`;
+          if (getCurrentIsolationKey_ACU() !== plan.scope.isolationKey) {
+            config.deletePlan();
+            return scopeChangedFailure(message, 'isolation');
+          }
+          return failure(message);
         }
         hostSaved = true;
 
         config.deletePlan();
-        if (!currentScopeMatchesAfterSave_ACU(plan, postSaveAnchor)) {
-          const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan, postSaveAnchor) ? 'isolation' : 'chat';
+        if (!currentScopeMatchesAfterSave_ACU(plan, postSaveTracker)) {
+          const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan, postSaveTracker) ? 'isolation' : 'chat';
           return {
             ...extraFields,
             status: 'committed_postcondition_failed',
@@ -1920,8 +1939,8 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
   const expectedStorageMode = getCurrentStorageMode();
   try {
     if (expectedStorageMode === 'sqlite') {
-      if (!currentScopeMatchesAfterSave_ACU(plan, postSaveAnchor)) {
-        const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan, postSaveAnchor) ? 'isolation' : 'chat';
+      if (!currentScopeMatchesAfterSave_ACU(plan, postSaveTracker)) {
+        const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan, postSaveTracker) ? 'isolation' : 'chat';
         return {
           ...commitResult,
           status: 'committed_postcondition_failed',
@@ -1935,8 +1954,8 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
         throw new Error('SQLite 运行时重载后已静默回退到 native provider。');
       }
     }
-    if (!currentScopeMatchesAfterSave_ACU(plan, postSaveAnchor)) {
-      const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan, postSaveAnchor) ? 'isolation' : 'chat';
+    if (!currentScopeMatchesAfterSave_ACU(plan, postSaveTracker)) {
+      const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan, postSaveTracker) ? 'isolation' : 'chat';
       return {
         ...commitResult,
         status: 'committed_postcondition_failed',

@@ -559,10 +559,9 @@ async function resolveFlightBaseHiddenRowIds(
 }
 
 /**
- * 对「以当前表格建立新存档」产生的末楼存档，每次重新生成时根据当前幸存前缀 [0 .. index-1]
- * 实时重放构造上一楼基底帧；前缀可读时不写入任何“已回滚”标记，后续仍按实时前缀重放。
- * 只有前缀无法可信读出、被迫保留整份存档兜底时才写入独立标记 preTailFallbackRetained，
- * 避免本楼在同一不可读前缀上重复处理（且不污染旧候选，不写入其他楼层）。
+ * 对「以当前表格建立新存档」产生的末楼存档，每次重新生成时基于已回退早楼改动的 view.detached
+ * 实时重放幸存前缀 [0 .. index-1] 构造上一楼基底帧；
+ * 前缀无法可信读出时保留整份存档并告警，不写额外兜底标记，下次照样再试。
  */
 async function resolveRollViewWithLiveArchivePrefix_ACU(
   chat: any[], index: number, isolationKey: string, swipes: string[], solePreviousCandidate?: string,
@@ -571,9 +570,8 @@ async function resolveRollViewWithLiveArchivePrefix_ACU(
   if (typeof view === 'string') return view;
   const baseCandidateTag = view.archive ? view.archive.base[index] : view.tag;
   if (!isCurrentTableArchiveTag_ACU(baseCandidateTag)) return view;
-  if (baseCandidateTag.storageFrame.checkpoint?.archiveProvenance?.preTailFallbackRetained === true) return view;
 
-  const preTail = await buildCurrentTableArchivePreTailBaseFrame_ACU(chat, isolationKey, index - 1, {
+  const preTail = await buildCurrentTableArchivePreTailBaseFrame_ACU(view.detached, isolationKey, index - 1, {
     activateAtMessageIndex: index,
   });
   let rollBaseTag: Tag;
@@ -593,15 +591,7 @@ async function resolveRollViewWithLiveArchivePrefix_ACU(
     logWarn_ACU('[Swipe] 新存档上一楼状态无法可信读出，重新生成将保留当前存档基底以免丢失数据。', {
       reason: preTailReason,
     });
-    const fallbackTag = structuredClone(view.base[index]!) as Tag;
-    if (fallbackTag.storageFrame?.checkpoint?.archiveProvenance) {
-      fallbackTag.storageFrame.checkpoint.archiveProvenance = {
-        version: 1,
-        kind: 'current_table_archive',
-        preTailFallbackRetained: true,
-      };
-    }
-    rollBaseTag = fallbackTag;
+    rollBaseTag = structuredClone(view.base[index]!) as Tag;
   }
   const base = { ...view.base, [index]: rollBaseTag };
   const detached = withFrames(chat, isolationKey, base);

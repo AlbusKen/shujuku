@@ -1893,19 +1893,24 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
       expect(afterDelFilledB?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾']);
     });
 
-    it('B1-f（独立兜底标记不传播）：前缀读不出时仅打独立兜底标记，不污染旧候选且删楼嫁接不带到目标楼层', async () => {
-      resetHarness();
+    it('二次终审-1（删除 preTailFallbackRetained）：前缀损坏重生成兜底后再删/修坏楼，删末楼与再次重生成均只回旧剑，前缀持续读不出仍保整份', async () => {
       const prevWarnEnabled = isWarnLogEnabled();
       setWarnLogEnabled(true);
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-      try {
+      const buildCorruptMidAndRegenerateOnce = async () => {
+        resetHarness();
+        warnSpy.mockClear();
         h.chat = [
-          aiMsg({ version: 2, logEntries: [] }, {}, { mes: '第 1 楼无根' }),
+          aiMsg({
+            version: 2,
+            checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '旧剑']]) },
+            logEntries: [],
+          }, {}, { mes: '第 1 楼', swipes: ['第 1 楼'], swipe_id: 0 }),
           aiMsg({
             version: 2,
             logEntries: [{
               seq: 1,
-              entryId: 'orphan-replace-f',
+              entryId: 'f1-corrupt-gear',
               createdAt: 2,
               source: 'manual_fill',
               targetMessageIndex: 1,
@@ -1913,29 +1918,177 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
               filledSheetKeys: ['sheet_0'],
               changedSheetKeys: ['sheet_0'],
               groupKeys: [],
-              operations: [{ kind: 'data_replace', reason: 'manual_crud', data: makeTableData([['1', '孤立剑']]) }],
+              operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '坏楼装备'] }],
             }],
-          }, {}, { mes: '第 2 楼回复A', swipes: ['第 2 楼回复A'], swipe_id: 0 }),
+          }, {}, { mes: '第 2 楼', swipes: ['第 2 楼'], swipe_id: 0 }),
+          aiMsg({
+            version: 2,
+            logEntries: {
+              seq: 1,
+              entryId: 'f2-tail-shield',
+              createdAt: 3,
+              source: 'manual_fill',
+              targetMessageIndex: 2,
+              aiFloor: 3,
+              filledSheetKeys: ['sheet_0'],
+              changedSheetKeys: ['sheet_0'],
+              groupKeys: [],
+              operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '3', cells: ['3', '末楼盾'] }],
+            },
+          }, {}, { mes: '第 3 楼回复A', swipes: ['第 3 楼回复A'], swipe_id: 0 }),
         ];
         expect((await establishCurrentTableArchive_ACU()).commit?.status).toBe('committed');
-        const scopeF = { chatKey: h.scope.chatKey, isolationKey: '', isCurrent: () => true };
-        h.chat[1].swipe_id = 1;
-        const intentF = captureNativeSwipeTableIntent_ACU(h.chat, 1);
-        h.chat[1].swipes = ['第 2 楼回复A', '第 2 楼回复B'];
-        h.chat[1].mes = '第 2 楼回复B';
-        expect(['registered', 'updated']).toContain(await registerNativeSwipeTableCandidate_ACU(scopeF, intentF!));
-        expect(h.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.archiveProvenance?.preTailFallbackRetained).toBe(true);
-        const entryA = h.chat[1][NATIVE_SWIPE_TABLE_FIELD_ACU][''].entries.find((e: any) => e.body === '第 2 楼回复A');
-        expect(entryA?.frames?.[1]?.storageFrame?.checkpoint?.archiveProvenance?.preTailFallbackRetained).toBeUndefined();
+        // #1 变为损坏帧（#0 仍是降级基底含旧剑，#2 是新存档含旧剑/坏楼装备/末楼盾）
+        h.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame = { version: 2, logEntries: 'corrupt-mid' };
 
+        const scope = { chatKey: h.scope.chatKey, isolationKey: '', isCurrent: () => true };
+        h.chat[2].swipe_id = 1;
+        const intent = captureNativeSwipeTableIntent_ACU(h.chat, 2);
+        h.chat[2].swipes = ['第 3 楼回复A', '第 3 楼回复B'];
+        h.chat[2].mes = '第 3 楼回复B';
+        expect(['registered', 'updated']).toContain(await registerNativeSwipeTableCandidate_ACU(scope, intent!));
+        // 前缀读不出时保留整份存档不丢数据，且不写任何 preTailFallbackRetained 标记
+        const afterFirstFallback = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+        expect(afterFirstFallback?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '旧剑', '坏楼装备', '末楼盾']);
+        expect((h.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.archiveProvenance as any)?.preTailFallbackRetained).toBeUndefined();
+        return scope;
+      };
+
+      try {
+        // (1) 前缀一直读不出时，再次重新生成仍保留整份存档，不丢数据
+        const scopeKeep = await buildCorruptMidAndRegenerateOnce();
+        h.chat[2].swipe_id = 2;
+        const intentKeep = captureNativeSwipeTableIntent_ACU(h.chat, 2);
+        h.chat[2].swipes = ['第 3 楼回复A', '第 3 楼回复B', '第 3 楼回复C'];
+        h.chat[2].mes = '第 3 楼回复C';
+        expect(['registered', 'updated']).toContain(await registerNativeSwipeTableCandidate_ACU(scopeKeep, intentKeep!));
+        const stillFull = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+        expect(stillFull?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '旧剑', '坏楼装备', '末楼盾']);
+
+        // (2) 删除坏楼 #1 后：删末楼 -> 只剩旧剑（坏楼装备和末楼盾都不得回来）
+        await buildCorruptMidAndRegenerateOnce();
+        captureCheckpointVaultForCurrentChat_ACU(h.chat);
+        h.chat.splice(1, 1);
+        await recoverLostCheckpointsAfterMessageDeletion_ACU();
         captureCheckpointVaultForCurrentChat_ACU(h.chat);
         h.chat.pop();
         expect((await recoverLostCheckpointsAfterMessageDeletion_ACU()).recovered).toBe(true);
-        expect(h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.archiveProvenance?.preTailFallbackRetained).toBeUndefined();
+        const delMidThenDelTail = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+        expect(delMidThenDelTail?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '旧剑']);
+
+        // (3) 删除坏楼 #1 后：再次重新生成末楼 -> 只剩旧剑
+        const scopeDelMid = await buildCorruptMidAndRegenerateOnce();
+        captureCheckpointVaultForCurrentChat_ACU(h.chat);
+        h.chat.splice(1, 1);
+        await recoverLostCheckpointsAfterMessageDeletion_ACU();
+        delete h.chat[1][NATIVE_SWIPE_TABLE_FIELD_ACU];
+        h.chat[1].swipes = ['第 3 楼回复B'];
+        h.chat[1].swipe_id = 1;
+        const intentAfterDelMid = captureNativeSwipeTableIntent_ACU(h.chat, 1);
+        h.chat[1].swipes = ['第 3 楼回复B', '第 3 楼回复C'];
+        h.chat[1].mes = '第 3 楼回复C';
+        expect(['registered', 'updated']).toContain(await registerNativeSwipeTableCandidate_ACU(scopeDelMid, intentAfterDelMid!));
+        const delMidThenRegen = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+        expect(delMidThenRegen?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '旧剑']);
+
+        // (4) 修复坏楼 #1（改为空日志正常帧）后：删末楼 -> 只剩旧剑
+        await buildCorruptMidAndRegenerateOnce();
+        h.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame = { version: 2, logEntries: [] };
+        captureCheckpointVaultForCurrentChat_ACU(h.chat);
+        h.chat.pop();
+        expect((await recoverLostCheckpointsAfterMessageDeletion_ACU()).recovered).toBe(true);
+        const fixMidThenDelTail = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+        expect(fixMidThenDelTail?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '旧剑']);
+
+        // (5) 修复坏楼 #1 后（归档指纹同步保持有效）：再次重新生成末楼 -> 只剩旧剑
+        const scopeFixMid = await buildCorruptMidAndRegenerateOnce();
+        h.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame = { version: 2, logEntries: [] };
+        h.chat[2][NATIVE_SWIPE_TABLE_FIELD_ACU][''].activeFingerprint = computeSwipeFingerprint_ACU(h.chat, '');
+        h.chat[2].swipe_id = 2;
+        const intentAfterFixMid = captureNativeSwipeTableIntent_ACU(h.chat, 2);
+        h.chat[2].swipes = ['第 3 楼回复A', '第 3 楼回复B', '第 3 楼回复C'];
+        h.chat[2].mes = '第 3 楼回复C';
+        expect(['registered', 'updated']).toContain(await registerNativeSwipeTableCandidate_ACU(scopeFixMid, intentAfterFixMid!));
+        const fixMidThenRegen = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+        expect(fixMidThenRegen?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '旧剑']);
       } finally {
         warnSpy.mockRestore();
         setWarnLogEnabled(prevWarnEnabled);
       }
+    });
+
+    it('二次终审-2（候选 B 改写更早楼层 #0 后重新生成候选 C / 删末楼）：C 与删末楼均不含 B 写入 #0 的内容，切回 B 仍恢复 B 内容', async () => {
+      const setupCandidateBEditedFloor0 = async () => {
+        const scope = await buildRegeneratedBase();
+        const fillIntentB = { index: 2, message: h.chat[2], slot: 1, previousBody: '第 3 楼回复A' };
+        const refillRes = await refillNativeSwipeTableCandidate_ACU(scope, fillIntentB, async (view) => {
+          // 候选 B 填表改写更早楼层 #0（在降级基底后追加一条日志写入「B写入早楼长矛」）
+          const cloned0 = JSON.parse(JSON.stringify(view.chat[0].TavernDB_ACU_IsolatedData));
+          cloned0[''].storageFrame.logEntries.push({
+            seq: 1,
+            entryId: 'b-edit-floor0-spear',
+            createdAt: 105,
+            source: 'auto_fill',
+            targetMessageIndex: 0,
+            aiFloor: 1,
+            filledSheetKeys: ['sheet_0'],
+            changedSheetKeys: ['sheet_0'],
+            groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '9', cells: ['9', 'B写入早楼长矛'] }],
+          });
+          view.chat[0].TavernDB_ACU_IsolatedData = cloned0;
+
+          const cloned2 = JSON.parse(JSON.stringify(view.chat[2].TavernDB_ACU_IsolatedData));
+          cloned2[''].storageFrame.logEntries.push({
+            seq: 1,
+            entryId: 'b-tail-spear',
+            createdAt: 106,
+            source: 'auto_fill',
+            targetMessageIndex: 2,
+            aiFloor: 3,
+            filledSheetKeys: ['sheet_0'],
+            changedSheetKeys: ['sheet_0'],
+            groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '9', cells: ['9', 'B写入早楼长矛'] }],
+          });
+          view.chat[2].TavernDB_ACU_IsolatedData = cloned2;
+          return true;
+        });
+        expect(refillRes).toBe('updated');
+        // 确认此时候选 B 确实含「B写入早楼长矛」，且 archive.base[0] 记录了改写前的 #0
+        expect(h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries.some((e: any) => e.entryId === 'b-edit-floor0-spear')).toBe(true);
+        const replayB = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+        expect(replayB?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', 'B写入早楼长矛']);
+        return scope;
+      };
+
+      // (a) 直接重新生成候选 C -> C 不含 B 写入 #0 的内容；切回 B 仍恢复 B 的内容
+      const scope = await setupCandidateBEditedFloor0();
+      h.chat[2].swipe_id = 2;
+      const intentC = captureNativeSwipeTableIntent_ACU(h.chat, 2);
+      h.chat[2].swipes = ['第 3 楼回复A', '第 3 楼回复B', '第 3 楼回复C'];
+      h.chat[2].mes = '第 3 楼回复C';
+      expect(['registered', 'updated']).toContain(await registerNativeSwipeTableCandidate_ACU(scope, intentC!));
+      const replayC = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      expect(replayC?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾']);
+      expect(h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries.some((e: any) => e.entryId === 'b-edit-floor0-spear')).toBe(false);
+
+      // 切回候选 B -> 仍恢复 B 的内容（含 #0 改写与末楼增量）
+      h.chat[2].swipe_id = 1;
+      h.chat[2].mes = '第 3 楼回复B';
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+      const replayBRestored = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      expect(replayBRestored?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', 'B写入早楼长矛']);
+      expect(h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries.some((e: any) => e.entryId === 'b-edit-floor0-spear')).toBe(true);
+
+      // (b) 删楼一侧核对：候选 B 改写更早楼层 #0 后直接删除末楼 -> 先还原 #0 再重放前缀，B 写入 #0 的内容不残留
+      await setupCandidateBEditedFloor0();
+      captureCheckpointVaultForCurrentChat_ACU(h.chat);
+      h.chat.pop();
+      expect((await recoverLostCheckpointsAfterMessageDeletion_ACU()).recovered).toBe(true);
+      expect(h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries.some((e: any) => e.entryId === 'b-edit-floor0-spear')).toBe(false);
+      const afterDelTail = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      expect(afterDelTail?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾']);
     });
   });
 });
@@ -2367,6 +2520,147 @@ describe('K1 安全改写、保存失败回滚与切聊保护（seq-safe-rewrite
       expect(rClone?.status).toBe('commit_failed_rolled_back');
       expect(rClone?.scopeChanged).toBeUndefined();
       expect(h.chat).toEqual(beforeCloneRollback);
+    });
+
+    const buildFourFloorChat = () => [
+      aiMsg({ version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) }, logEntries: [] }, {}, { name: '艾莉丝', send_date: '2026-12-25 10:00', mes: '开场白' }),
+      { is_user: true, name: '玩家', send_date: '2026-12-25 10:01', mes: '中间用户楼' },
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 's1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }],
+        },
+      }, {}, { name: '艾莉丝', send_date: '2026-12-25 10:02', mes: '被写末楼回复A', swipes: ['被写末楼回复A', '被写末楼回复B'], swipe_id: 0 }),
+      { is_user: true, name: '玩家', send_date: '2026-12-25 10:03', mes: '末尾无关用户楼' },
+    ];
+
+    it('二次终审-3-1（无真实 chatId，保存期间删中间用户楼/末尾无关楼/被写末楼后保存失败）：留存楼层全部还原，仍有唯一完整存档点，不报已切换', async () => {
+      const cases: Array<{ label: string; mutate: () => void; survivingIndices: number[] }> = [
+        { label: '删中间用户楼', mutate: () => { h.chat.splice(1, 1); }, survivingIndices: [0, 2, 3] },
+        { label: '删末尾无关楼', mutate: () => { h.chat.splice(3, 1); }, survivingIndices: [0, 1, 2] },
+        { label: '删被写入的末楼', mutate: () => { h.chat.splice(2, 1); }, survivingIndices: [0, 1, 3] },
+      ];
+      for (const c of cases) {
+        resetHarness();
+        h.storageMode = 'sqlite';
+        h.scope.chatKey = '';
+        h.scope.hostChatId = '';
+        h.chat = buildFourFloorChat();
+        const beforeSnap = JSON.parse(JSON.stringify(h.chat));
+        const p = await prepareCurrentTableArchive_ACU();
+        expect(p.status).toBe('ready');
+        h.save.mockImplementationOnce(async () => {
+          c.mutate();
+          throw new Error(`保存失败（${c.label}）`);
+        });
+        const res = await commitPreparedCurrentTableArchive_ACU(p.planId!);
+        expect(res.status, c.label).toBe('commit_failed_rolled_back');
+        expect(res.scopeChanged, c.label).toBeUndefined();
+        expect(h.chat, c.label).toEqual(c.survivingIndices.map(i => beforeSnap[i]));
+        expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, ''), c.label).toBeNull();
+      }
+    });
+
+    it('二次终审-3-2（无真实 chatId，保存期间删中间用户楼/末尾无关楼/被写末楼后保存成功）：不误判，SQLite 正常重载一次', async () => {
+      const cases: Array<{ label: string; mutate: () => void }> = [
+        { label: '删中间用户楼', mutate: () => { h.chat.splice(1, 1); } },
+        { label: '删末尾无关楼', mutate: () => { h.chat.splice(3, 1); } },
+        { label: '删被写入的末楼', mutate: () => { h.chat.splice(2, 1); } },
+      ];
+      for (const c of cases) {
+        resetHarness();
+        h.storageMode = 'sqlite';
+        h.scope.chatKey = '';
+        h.scope.hostChatId = '';
+        h.chat = buildFourFloorChat();
+        const p = await prepareCurrentTableArchive_ACU();
+        expect(p.status).toBe('ready');
+        h.save.mockImplementationOnce(async () => {
+          c.mutate();
+        });
+        const res = await commitPreparedCurrentTableArchive_ACU(p.planId!);
+        expect(res.status, c.label).toBe('committed');
+        expect(res.scopeChanged, c.label).toBeUndefined();
+        expect(h.reload, c.label).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('二次终审-3-3（无真实 chatId，宿主克隆并改动被写楼层 name/send_date/正文/切换候选）：保存成功不误判，保存失败时克隆内容也还原', async () => {
+      // (a) 保存成功：重载时克隆整组消息，且改了被写楼层的 name、send_date、正文与 swipe_id
+      h.storageMode = 'sqlite';
+      h.scope.chatKey = '';
+      h.scope.hostChatId = '';
+      h.chat = buildFourFloorChat();
+      const pOk = await prepareCurrentTableArchive_ACU();
+      expect(pOk.status).toBe('ready');
+      h.reload.mockImplementationOnce(async () => {
+        const cloned = JSON.parse(JSON.stringify(h.chat));
+        cloned[2].name = '艾莉丝（改名）';
+        cloned[2].send_date = '2026-12-25 12:00';
+        cloned[2].mes = '被写末楼回复B';
+        cloned[2].swipe_id = 1;
+        h.chat = cloned;
+      });
+      const rOk = await commitPreparedCurrentTableArchive_ACU(pOk.planId!);
+      expect(rOk.status).toBe('committed');
+      expect(rOk.scopeChanged).toBeUndefined();
+      expect(h.reload).toHaveBeenCalledTimes(1);
+
+      // (b) 保存失败：保存前宿主克隆替换数组，并改了被写楼层的 name、send_date、正文、切换候选，甚至删了中间用户楼导致移位
+      resetHarness();
+      h.storageMode = 'sqlite';
+      h.scope.chatKey = '';
+      h.scope.hostChatId = '';
+      h.chat = buildFourFloorChat();
+      const origFloor0Data = JSON.parse(JSON.stringify(h.chat[0].TavernDB_ACU_IsolatedData));
+      const origFloor2Data = JSON.parse(JSON.stringify(h.chat[2].TavernDB_ACU_IsolatedData));
+      const pFail = await prepareCurrentTableArchive_ACU();
+      expect(pFail.status).toBe('ready');
+      h.save.mockImplementationOnce(async () => {
+        const cloned = JSON.parse(JSON.stringify(h.chat));
+        cloned[2].name = '艾莉丝（改名）';
+        cloned[2].send_date = '2026-12-25 12:00';
+        cloned[2].mes = '被写末楼回复B';
+        cloned[2].swipe_id = 1;
+        cloned.splice(1, 1); // 移位后原 index 2 移到 index 1
+        h.chat = cloned;
+        throw new Error('克隆改字段并移位后保存失败');
+      });
+      const rFail = await commitPreparedCurrentTableArchive_ACU(pFail.planId!);
+      expect(rFail.status).toBe('commit_failed_rolled_back');
+      expect(rFail.scopeChanged).toBeUndefined();
+      // 克隆对象上的表格数据应被完整还原，且保留宿主改动后的新正文/name/send_date
+      expect(h.chat[0].TavernDB_ACU_IsolatedData).toEqual(origFloor0Data);
+      expect(h.chat[1].TavernDB_ACU_IsolatedData).toEqual(origFloor2Data);
+      expect(h.chat[1].name).toBe('艾莉丝（改名）');
+      expect(h.chat[1].mes).toBe('被写末楼回复B');
+      expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '')).toBeNull();
+    });
+
+    it('二次终审-3-4（有真实 chatId，保存期间删楼后保存失败）：留存楼层全部完整还原，仍有唯一完整存档点', async () => {
+      h.chat = buildFourFloorChat();
+      const beforeSnap = JSON.parse(JSON.stringify(h.chat));
+      const p = await prepareCurrentTableArchive_ACU();
+      expect(p.status).toBe('ready');
+      h.save.mockImplementationOnce(async () => {
+        // 删中间用户楼，使原下标 2 移到下标 1
+        h.chat.splice(1, 1);
+        throw new Error('有真实 chatId 删楼后保存失败');
+      });
+      const res = await commitPreparedCurrentTableArchive_ACU(p.planId!);
+      expect(res.status).toBe('commit_failed_rolled_back');
+      expect(res.scopeChanged).toBeUndefined();
+      expect(h.chat).toEqual([beforeSnap[0], beforeSnap[2], beforeSnap[3]]);
+      expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '')).toBeNull();
     });
   });
 });
