@@ -387,6 +387,7 @@ export function useTableTemplatePresets() {
         throw createTemplateOperationError_ACU(
           { ...result, error: decoratePostRewriteFailureError_ACU(rewriteState, result.error || '全局模板预设切换失败。', '全局模板预设切换') },
           '全局模板预设切换失败。',
+          { rewriteState, actionLabel: '全局模板预设切换' },
         );
       }
       if (typeof result === 'object' && typeof result.postCommitWarning === 'string' && result.postCommitWarning) {
@@ -518,6 +519,7 @@ export function useTableTemplatePresets() {
         throw createTemplateOperationError_ACU(
           { ...result, error: decoratePostRewriteFailureError_ACU(rewriteState, result.error || '当前聊天模板预设切换失败。', '当前聊天模板切换') },
           '当前聊天模板预设切换失败。',
+          { rewriteState, actionLabel: '当前聊天模板切换' },
         );
       }
       if (result.postCommitWarning) {
@@ -588,6 +590,7 @@ export function useTableTemplatePresets() {
         throw createTemplateOperationError_ACU(
           { ...result, error: decoratePostRewriteFailureError_ACU(rewriteState, result.error || '历史模板归档恢复失败。', '恢复历史模板归档') },
           '历史模板归档恢复失败。',
+          { rewriteState, actionLabel: '恢复历史模板归档' },
         );
       }
       message.value = null;
@@ -639,6 +642,7 @@ export function useTableTemplatePresets() {
         throw createTemplateOperationError_ACU(
           { ...result, error: decoratePostRewriteFailureError_ACU(rewriteState, result.error || '另存后切换全局模板预设失败。', '保存全局模板预设') },
           '另存后切换全局模板预设失败。',
+          { rewriteState, actionLabel: '保存全局模板预设' },
         );
       }
       message.value = null;
@@ -688,6 +692,7 @@ export function useTableTemplatePresets() {
           throw createTemplateOperationError_ACU(
             { ...result, error: decoratePostRewriteFailureError_ACU(rewriteState, result.error || '重命名后切换全局模板预设失败。', '重命名全局模板预设') },
             '重命名后切换全局模板预设失败。',
+            { rewriteState, actionLabel: '重命名全局模板预设' },
           );
         }
         flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
@@ -762,6 +767,7 @@ export function useTableTemplatePresets() {
         throw createTemplateOperationError_ACU(
           { ...result, error: decoratePostRewriteFailureError_ACU(rewriteState, result.error || '导入模板切换到当前聊天失败。', '导入模板到当前聊天') },
           '导入模板切换到当前聊天失败。',
+          { rewriteState, actionLabel: '导入模板到当前聊天' },
         );
       }
       if (!upsertTemplatePreset_ACU(finalName, prepared.templateStr)) throw new Error('模板已应用，但保存到预设库失败。');
