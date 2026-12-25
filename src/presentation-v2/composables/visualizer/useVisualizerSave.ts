@@ -1536,7 +1536,10 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
         if (!commitResult.saved && commitEligibleForArchive) {
           const archiveOk = await tryArchiveInVisualizer(
             guideIsolationKey,
-            formatTemplateOperationError_ACU(commitResult, '模板/结构保存失败。'),
+            formatTemplateOperationError_ACU(
+              { ...commitResult, rewriteState, actionLabel: '模板保存' },
+              '模板/结构保存失败。',
+            ),
           );
           if (!archiveOk) return false;
           switchMode = archiveOk.switchMode;
@@ -1546,7 +1549,10 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
           if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || commitResult.saved === true);
         }
         if (!commitResult.saved) {
-          const formatted = formatTemplateOperationError_ACU(commitResult, '模板/结构保存失败。');
+          const formatted = formatTemplateOperationError_ACU(
+            { ...commitResult, rewriteState, actionLabel: '模板保存' },
+            '模板/结构保存失败。',
+          );
           toastStore.error(
             decoratePostRewriteFailureError_ACU(rewriteState, formatted, '模板保存'),
             { muteable: false },

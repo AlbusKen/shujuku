@@ -3078,4 +3078,149 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
       }
     });
   });
+
+  describe('独立复核阻断 1：saveTemplateToCurrentChat 已改写历史后命中 historyBlock 的报错文案', () => {
+    const sampleHistoryBlock = {
+      code: 'reveal_source_missing' as const,
+      sheetKey: 'sheet_quest',
+      sheetName: '任务追踪表',
+      messageIndex: 2,
+      aiFloor: 2,
+      reason: '历史记录表明该表曾存在，但无法定位可信恢复来源',
+    };
+
+    it('建档重试后结构提交再次命中 historyBlock（1549 出口）：如实说明已建立新存档并留有备份，保留表名/楼层/原因，不含“未写入”且不重复加前缀', async () => {
+      const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+      const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+      const recoveryGuardMod = await import('../../../src/presentation-v2/composables/useTemplateRecoveryGuard');
+      const guardSpy = vi.spyOn(recoveryGuardMod, 'ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU')
+        .mockImplementationOnce(async (_guide, _action, opts) => {
+          if (opts?.rewriteState) {
+            opts.rewriteState.rewriteUsed = true;
+            opts.rewriteState.rewriteKind = 'current_table_archive';
+          }
+          return { success: true, dataWasReset: false };
+        });
+
+      const store = useVisualizerStore();
+      store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('角色状态') }, ['sheet_test_vz2']);
+      store.addSheet('sheet_quest', sheet('任务追踪表'));
+      serviceMock.replayData = { mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('角色状态') };
+      serviceMock.resolveTemplateSwitchMode_ACU.mockReturnValue({ mode: 'inherit' } as any);
+      serviceMock.validateCurrentChatTableRecovery_ACU
+        .mockResolvedValueOnce({ success: false })
+        .mockResolvedValueOnce({ success: true });
+      serviceMock.commitCurrentFloorTemplateChanges_ACU
+        .mockResolvedValueOnce({
+          saved: false,
+          archiveEligible: true,
+          error: 'V2 history_indeterminate',
+          historyBlock: {
+            code: 'history_indeterminate',
+            indeterminateScope: 'at_or_after_root',
+            sheetKey: 'sheet_quest',
+            sheetName: '任务追踪表',
+            messageIndex: 2,
+            aiFloor: 2,
+            reason: '回放起点后帧损坏',
+          },
+        } as any)
+        .mockResolvedValueOnce({
+          saved: false,
+          error: 'V2 reveal_source_missing: sheet_quest',
+          historyBlock: sampleHistoryBlock,
+        } as any);
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(false);
+      const errMsg = String(toastMock.error.mock.calls[0]?.[0] || '');
+      expect(errMsg).toContain('历史已以当前表格建立新存档并留有备份');
+      expect(errMsg).toContain('表「任务追踪表」（sheet_quest）');
+      expect(errMsg).toContain('第 2 AI楼层（消息 #2）');
+      expect(errMsg).toContain('无法定位可信恢复来源');
+      expect(errMsg).not.toContain('未写入');
+      expect(errMsg).not.toContain('终止');
+      // 不得重复加两次已建立新存档前缀
+      expect(errMsg.match(/历史已以当前表格建立新存档并留有备份/g)?.length).toBe(1);
+      guardSpy.mockRestore();
+    });
+
+    it('前置建档已改写历史，结构提交命中可建档 historyBlock 进入 tryArchiveInVisualizer（1539 出口）：不含“未写入”且不重复加前缀', async () => {
+      const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+      const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+      const recoveryGuardMod = await import('../../../src/presentation-v2/composables/useTemplateRecoveryGuard');
+      const guardSpy = vi.spyOn(recoveryGuardMod, 'ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU')
+        .mockImplementationOnce(async (_guide, _action, opts) => {
+          if (opts?.rewriteState) {
+            opts.rewriteState.rewriteUsed = true;
+            opts.rewriteState.rewriteKind = 'current_table_archive';
+          }
+          return { success: true, dataWasReset: false };
+        });
+
+      const store = useVisualizerStore();
+      store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('角色状态') }, ['sheet_test_vz2']);
+      store.addSheet('sheet_quest', sheet('任务追踪表'));
+      serviceMock.replayData = { mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('角色状态') };
+      // 第一次 switchMode=blocked 触发前置建档（消费唯一一次改写机会），复检后变为 inherit
+      serviceMock.resolveTemplateSwitchMode_ACU
+        .mockReturnValueOnce({ mode: 'blocked', reason: '需要前置建档' } as any)
+        .mockReturnValueOnce({ mode: 'inherit' } as any);
+      serviceMock.validateCurrentChatTableRecovery_ACU
+        .mockResolvedValueOnce({ success: false })
+        .mockResolvedValueOnce({ success: true });
+      // 结构提交再次返回 archiveEligible historyBlock -> 走 1539 行传给 tryArchiveInVisualizer
+      serviceMock.commitCurrentFloorTemplateChanges_ACU.mockResolvedValueOnce({
+        saved: false,
+        archiveEligible: true,
+        error: 'V2 history_indeterminate: sheet_quest',
+        historyBlock: {
+          code: 'history_indeterminate',
+          indeterminateScope: 'at_or_after_root',
+          sheetKey: 'sheet_quest',
+          sheetName: '任务追踪表',
+          messageIndex: 2,
+          aiFloor: 2,
+          reason: '回放起点后仍检测到坏记录',
+        },
+      } as any);
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(false);
+      const errMsg = String(toastMock.error.mock.calls[0]?.[0] || '');
+      expect(errMsg).toContain('历史已以当前表格建立新存档并留有备份');
+      expect(errMsg).toContain('表「任务追踪表」（sheet_quest）');
+      expect(errMsg).toContain('第 2 AI楼层（消息 #2）');
+      expect(errMsg).toContain('回放起点后仍检测到坏记录');
+      expect(errMsg).not.toContain('未写入');
+      expect(errMsg).not.toContain('终止');
+      expect(errMsg.match(/历史已以当前表格建立新存档并留有备份/g)?.length).toBe(1);
+      guardSpy.mockRestore();
+    });
+
+    it('未改写历史时结构提交命中 historyBlock：保持既有“切换模板受阻，已停止且未写入”文案一字不变', async () => {
+      const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+      const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+
+      const store = useVisualizerStore();
+      store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('角色状态') }, ['sheet_test_vz2']);
+      store.addSheet('sheet_quest', sheet('任务追踪表'));
+      serviceMock.resolveTemplateSwitchMode_ACU.mockReturnValue({ mode: 'inherit' } as any);
+      serviceMock.commitCurrentFloorTemplateChanges_ACU.mockResolvedValueOnce({
+        saved: false,
+        error: 'V2 reveal_source_missing: sheet_quest',
+        historyBlock: sampleHistoryBlock,
+      } as any);
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(false);
+      expect(toastMock.error).toHaveBeenCalledWith(
+        '切换模板受阻，已停止且未写入：表「任务追踪表」（sheet_quest），第 2 AI楼层（消息 #2），原因：历史记录表明该表曾存在，但无法定位可信恢复来源。',
+        { muteable: false },
+      );
+    });
+  });
 });
