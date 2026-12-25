@@ -4300,7 +4300,7 @@ export async function buildCompatTransitionFixationPlan_ACU(
       return {
         ok: false,
         code: 'identity_remaps',
-        reason: `兼容结果含 sheetKey 身份归并（${describeIdentityRemaps_ACU(tolerant.toleranceReport.identityRemaps)}），按 key 优先级的归并不能作为持久权威根；需在手动追平或换模板时经人工确认后固化，或先到「数据管理」页导出原始数据帧备份。`,
+        reason: `兼容结果含 sheetKey 身份归并（${describeIdentityRemaps_ACU(tolerant.toleranceReport.identityRemaps)}），按 key 优先级的归并不能作为持久权威根；需在手动追平或换模板时经人工确认后固化（身份归一化），或先到「数据管理」页导出原始数据帧备份。`,
       };
     }
     for (const remap of tolerant.toleranceReport.identityRemaps) {
