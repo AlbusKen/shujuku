@@ -1900,7 +1900,7 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
       return () => persistedSnapshot;
     };
 
-    // (1) 手动填表入口
+    // (1) 手动填表入口（仅切换隔离标识，与切换聊天措辞区分）
     resetToOriginalScope();
     const getManualPersisted = installSwitchIsolationOnSave();
     const processBatch = vi.fn(async () => ({ success: true }));
@@ -1908,9 +1908,11 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
       clearBeforeUpdate: false,
     });
     expect(manualRes.success).toBe(false);
-    expect(manualRes.error).toContain('原聊天的历史修复已保存');
+    expect(manualRes.error).toContain('原隔离标识的历史修复已保存');
     expect(manualRes.error).toContain('后续检查或重新加载失败');
-    expect(manualRes.error).toContain('当前聊天未改动');
+    expect(manualRes.error).toContain('当前隔离标识未改动');
+    expect(manualRes.error).toContain('请切回原隔离标识核对数据后再试');
+    expect(manualRes.error).not.toContain('当前聊天未改动');
     expect(manualRes.error).not.toContain('未保存');
     expect(manualRes.error).not.toContain('已回滚');
     expect(manualRes.error).not.toContain('终止');
@@ -2002,5 +2004,102 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     expect(resB.status).toBe('commit_failed_rolled_back');
     expect(resB.error).toContain('已恢复内存聊天');
     expect(h.state.chat).toEqual(beforeSnapshot);
+  });
+
+  it('步骤 4C 复核修复：手动填表保存失败且期间切换聊天时，提示原聊天未保存、当前聊天未被改动并要求切回原聊天后再导出', async () => {
+    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    h.state.chatKey = 'chat-real-a';
+    h.state.hostChatId = 'chat-real-a';
+    h.state.isolationKey = '';
+    h.state.settings.dataIsolationEnabled = false;
+    h.state.settings.dataIsolationCode = '';
+    h.state.chat = makeRecoverableBackupChat();
+
+    const chatBMessages = [{ is_user: false, mes: '新聊天 B 首楼', send_date: '2026-12-25 14:00' }];
+    h.saveChatStrict.mockImplementationOnce(async () => {
+      h.state.chat.splice(0, h.state.chat.length, ...JSON.parse(JSON.stringify(chatBMessages)));
+      h.state.hostChatId = 'chat-real-b'; // chatKey 保持不变模拟 1.2s 延迟
+      throw new Error('宿主写入中断');
+    });
+
+    const processBatch = vi.fn(async () => ({ success: true }));
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+      clearBeforeUpdate: false,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('原聊天未保存更改');
+    expect(result.error).toContain('当前聊天未被改动');
+    expect(result.error).toContain('请切回原聊天后再');
+    expect(result.error).not.toContain('请先到「数据管理」页导出');
+    expect(result.error).not.toContain('终止');
+    expect(h.state.chat).toEqual(chatBMessages);
+    expect(processBatch).not.toHaveBeenCalled();
+  });
+
+  it('步骤 4C 复核修复：手动填表保存失败且仅切换隔离标识（聊天未变）时，回滚原聊天内存并区分提示切回原隔离标识', async () => {
+    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    h.state.chatKey = 'chat-real-a';
+    h.state.hostChatId = 'chat-real-a';
+    h.state.isolationKey = '';
+    h.state.settings.dataIsolationEnabled = false;
+    h.state.settings.dataIsolationCode = '';
+    h.state.chat = makeRecoverableBackupChat();
+    const beforeSnapshot = JSON.parse(JSON.stringify(h.state.chat));
+
+    h.saveChatStrict.mockImplementationOnce(async () => {
+      h.state.isolationKey = 'iso-beta';
+      h.state.settings.dataIsolationEnabled = true;
+      h.state.settings.dataIsolationCode = 'iso-beta';
+      throw new Error('磁盘空间不足');
+    });
+
+    const processBatch = vi.fn(async () => ({ success: true }));
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+      clearBeforeUpdate: false,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('原隔离标识未保存更改');
+    expect(result.error).toContain('当前隔离标识未被改动');
+    expect(result.error).toContain('请切回原隔离标识后再');
+    expect(result.error).not.toContain('当前聊天未被改动');
+    expect(result.error).not.toContain('终止');
+    expect(h.state.chat).toEqual(beforeSnapshot);
+    expect(processBatch).not.toHaveBeenCalled();
+  });
+
+  it('步骤 4C 复核修复：未切换聊天或隔离标识但重载报错包含「已切换」字样时，不得被误判为作用域切换', async () => {
+    const recoveryMod = await import('../../src/service/table/table-v2-recovery-service');
+    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    h.state.chatKey = 'chat-real-a';
+    h.state.hostChatId = 'chat-real-a';
+    h.state.isolationKey = '';
+    h.state.settings.dataIsolationEnabled = false;
+    h.state.settings.dataIsolationCode = '';
+    h.state.chat = makeRecoverableBackupChat();
+
+    const spy = vi.spyOn(recoveryMod, 'commitPreparedV2Recovery_ACU').mockResolvedValueOnce({
+      status: 'committed_postcondition_failed',
+      planId: 'plan-reload-wording',
+      error: '存储运行时已切换到 native 模式，重载失败',
+    });
+    const processBatch = vi.fn(async () => ({ success: true }));
+    try {
+      const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+        clearBeforeUpdate: false,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('修复已保存，但后续检查或重新加载失败');
+      expect(result.error).toContain('存储运行时已切换到 native 模式，重载失败');
+      expect(result.error).toContain('请重新加载当前聊天核对数据后再试');
+      expect(result.error).not.toContain('原聊天的历史修复已保存');
+      expect(result.error).not.toContain('当前聊天未改动');
+      expect(result.error).not.toContain('回到原聊天');
+      expect(result.error).not.toContain('终止');
+      expect(processBatch).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

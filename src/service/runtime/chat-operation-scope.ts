@@ -67,6 +67,14 @@ export function chatOperationScopeMatches_ACU(
   if (expected.storageIdentity) {
     // 原先已有有效存储标识：任何变化（含变为空）都视为已切换聊天。
     if (current.storageIdentity !== expected.storageIdentity) return false;
+    // 无 chatId 宿主（'__host_without_chat_id__'）下仅靠 storageIdentity 无法区分不同聊天，
+    // 补比首楼固有指纹（不比较 chat[0] 对象引用），防止 chatKey 延迟窗口内原地复用数组切聊天被漏判。
+    if (expected.storageIdentity === '__host_without_chat_id__') {
+      if (expected.hadFirstMessage !== current.hadFirstMessage) return false;
+      if (expected.hadFirstMessage && current.firstMessageFingerprint !== expected.firstMessageFingerprint) {
+        return false;
+      }
+    }
   } else if (current.storageIdentity) {
     // 原先存储标识为空，当前首次出现有效存储标识（'' -> firstValidId）：
     // 只有原先已存在首楼且首楼固有指纹完全一致，才认定为同一新聊天首次获得有效标识；

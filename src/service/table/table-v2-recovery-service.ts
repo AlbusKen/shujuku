@@ -89,10 +89,16 @@ export function exportCurrentChatRawV2FramesBackup_ACU(
   };
 }
 
+export type V2RecoveryScopeChangeKind_ACU = 'chat' | 'isolation';
+
 export interface V2RecoveryCommitResult_ACU {
   status: V2RecoveryCommitStatus_ACU;
   planId: string;
   error?: string;
+  /** 恢复提交前、保存期间或保存后后置核对/重载期间检测到聊天或隔离标识切换时为 true。 */
+  scopeChanged?: boolean;
+  /** 作用域变化类型：'chat' 表示聊天已切换，'isolation' 表示仅隔离标识已切换（仍在原聊天）。 */
+  scopeChangeKind?: V2RecoveryScopeChangeKind_ACU;
 }
 
 export interface CommitPreparedV2RecoveryOptions_ACU {
@@ -1204,6 +1210,19 @@ export async function commitPreparedV2Recovery_ACU(
   const plan = plans_ACU.get(planId);
   const failure = (error: string): V2RecoveryCommitResult_ACU => ({ status: 'commit_failed_rolled_back', planId, error });
   if (!plan) return failure('恢复计划不存在或已失效，请重新发起当前操作。');
+  const classifyScopeChangeKind = (): V2RecoveryScopeChangeKind_ACU => (
+    currentChatMatchesPlan_ACU(plan) ? 'isolation' : 'chat'
+  );
+  const scopeChangedFailure = (
+    error: string,
+    kind: V2RecoveryScopeChangeKind_ACU = classifyScopeChangeKind(),
+  ): V2RecoveryCommitResult_ACU => ({
+    status: 'commit_failed_rolled_back',
+    planId,
+    error,
+    scopeChanged: true,
+    scopeChangeKind: kind,
+  });
   if (plan.requiresConfirmation) {
     if (plan.kind === 'compat_tolerant_replay_fixation') {
       if (options.confirmCompatTolerantFixation !== true) {
@@ -1215,7 +1234,7 @@ export async function commitPreparedV2Recovery_ACU(
   }
   if (!currentScopeMatches_ACU(plan)) {
     plans_ACU.delete(planId);
-    return failure('恢复计划作用域已变化，请重新发起当前操作。');
+    return scopeChangedFailure('恢复计划作用域已变化，请重新发起当前操作。');
   }
   const affectedChanged = planAffectedFramesUnchanged_ACU(plan);
   if (affectedChanged) {
@@ -1247,7 +1266,7 @@ export async function commitPreparedV2Recovery_ACU(
       return await ctx.runCommit(async () => {
         if (!currentScopeMatches_ACU(plan)) {
           plans_ACU.delete(planId);
-          return failure('恢复计划作用域已变化，请重新发起当前操作。');
+          return scopeChangedFailure('恢复计划作用域已变化，请重新发起当前操作。');
         }
         const affectedChanged = planAffectedFramesUnchanged_ACU(plan);
         if (affectedChanged) {
@@ -1270,19 +1289,29 @@ export async function commitPreparedV2Recovery_ACU(
         } catch (error) {
           if (currentChatMatchesPlan_ACU(plan)) {
             plan.chat.splice(0, plan.chat.length, ...beforeChat);
-            return failure(`宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`);
+            const message = `宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`;
+            if (!currentScopeMatches_ACU(plan)) {
+              plans_ACU.delete(planId);
+              return scopeChangedFailure(message, 'isolation');
+            }
+            return failure(message);
           }
           plans_ACU.delete(planId);
-          return failure(`宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`);
+          return scopeChangedFailure(`宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`, 'chat');
         }
         hostSaved = true;
 
         plans_ACU.delete(planId);
         if (!currentScopeMatches_ACU(plan)) {
+          const scopeChangeKind = classifyScopeChangeKind();
           return {
             status: 'committed_postcondition_failed',
             planId,
-            error: '宿主保存后聊天或隔离标识已切换。',
+            error: scopeChangeKind === 'isolation'
+              ? '宿主保存后隔离标识已切换。'
+              : '宿主保存后聊天已切换。',
+            scopeChanged: true,
+            scopeChangeKind,
           };
         }
         return { status: 'committed', planId };
@@ -1308,7 +1337,18 @@ export async function commitPreparedV2Recovery_ACU(
         throw new Error('SQLite 运行时重载后已静默回退到 native provider。');
       }
     }
-    if (!currentScopeMatches_ACU(plan)) throw new Error('宿主保存后运行时重载期间恢复计划作用域已变化。');
+    if (!currentScopeMatches_ACU(plan)) {
+      const scopeChangeKind = classifyScopeChangeKind();
+      return {
+        status: 'committed_postcondition_failed',
+        planId,
+        error: scopeChangeKind === 'isolation'
+          ? '宿主保存后运行时重载期间隔离标识已切换。'
+          : '宿主保存后运行时重载期间聊天已切换。',
+        scopeChanged: true,
+        scopeChangeKind,
+      };
+    }
     return commitResult;
   } catch (error) {
     return { status: 'committed_postcondition_failed', planId, error: getErrorMessage_ACU(error) };
