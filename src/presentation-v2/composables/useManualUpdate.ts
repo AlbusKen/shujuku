@@ -602,7 +602,11 @@ export function useManualUpdate(): ManualUpdateState {
         });
       }
       const result = await refreshMergedDataAndNotify_ACU();
-      if ((result as { scopeChanged?: boolean } | null)?.scopeChanged) {
+      if (result?.scopeChanged) {
+        if (progressToastId) {
+          toast.dismiss(progressToastId);
+          progressToastId = null;
+        }
         return;
       }
       refresh();

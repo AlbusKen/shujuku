@@ -305,7 +305,10 @@ export async function bindDataEvents_ACU(): Promise<void> {
                 if ($dataIsolationCodeInput.length) $dataIsolationCodeInput.val(settings_ACU.dataIsolationCode || '');
                 
                 // 强制重载
-                await loadOrCreateJsonTableFromChatHistory_ACU();
+                const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+                if (loadResult?.scopeChanged) {
+                    return;
+                }
                 
                 // 触发UI刷新
                 // 1. 刷新可视化编辑器（如果打开）

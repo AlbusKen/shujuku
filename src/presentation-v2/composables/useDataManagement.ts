@@ -247,17 +247,29 @@ export function useDataManagement() {
     return getCurrentStorageMode();
   }
 
+  async function reloadCurrentChatAfterIsolationSwitch(): Promise<boolean> {
+    const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+    if (loadResult?.scopeChanged) return false;
+    if (isSqliteMode()) {
+      const reloadResult = await reloadStorageProvider();
+      if (reloadResult?.scopeChanged) return false;
+    }
+    return true;
+  }
+
   async function applyIsolation(): Promise<void> {
     const targetCode = normalizeIsolationCode_ACU(isolationCode.value);
     busyAction.value = 'apply-isolation';
     try {
       await switchIsolationProfile_ACU(targetCode);
+      const reloaded = await reloadCurrentChatAfterIsolationSwitch();
       refresh();
       activeIsolationCode.value = targetCode;
       isolationCode.value = targetCode;
       isolationHistory.value = getDataIsolationHistory_ACU();
     profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
       message.value = null;
+      if (!reloaded) return;
       toast.success(`已切换到 ${targetCode || '默认数据（未隔离）'}。`);
     } catch (e: any) {
       logError_ACU('[ACU-V2] applyIsolation failed', e);
@@ -274,10 +286,12 @@ export function useDataManagement() {
     busyAction.value = 'recover-profile';
     try {
       await switchIsolationProfile_ACU(targetCode);
+      const reloaded = await reloadCurrentChatAfterIsolationSwitch();
       refresh();
       activeIsolationCode.value = targetCode;
       isolationCode.value = targetCode;
       message.value = null;
+      if (!reloaded) return false;
       toast.success(`已恢复配置档「${targetCode || '默认配置档'}」，设置写入保护已解除。`);
       return true;
     } catch (e: any) {
@@ -296,8 +310,10 @@ export function useDataManagement() {
     busyAction.value = 'remove-history';
     try {
       const wasActive = target === activeIsolationCode.value;
+      let reloaded = true;
       if (wasActive) {
         await switchIsolationProfile_ACU('');
+        reloaded = await reloadCurrentChatAfterIsolationSwitch();
       }
       removeDataIsolationHistory_ACU(target);
       refresh();
@@ -307,6 +323,7 @@ export function useDataManagement() {
         isolationHistory.value = getDataIsolationHistory_ACU();
     profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
         message.value = null;
+        if (!reloaded) return;
         toast.success(`已从历史记录移除标识：${target}；当前已切换到默认数据（未隔离）。`);
       } else {
         message.value = null;
@@ -326,6 +343,9 @@ export function useDataManagement() {
     busyAction.value = 'cleanup-legacy-isolation';
     try {
       const result = await cleanupLegacyIsolationProfiles_ACU();
+      if (result.switchedToDefault) {
+        await reloadCurrentChatAfterIsolationSwitch();
+      }
       refresh();
       message.value = null;
       if (result.failedCodes.length > 0) {
@@ -632,8 +652,16 @@ export function useDataManagement() {
       if (!templateData) throw new Error('无法解析当前生效模板。');
       const modifiedCount = await overrideLatestLayerWithTemplateCore_ACU(templateData);
       if (modifiedCount > 0) {
-        await loadOrCreateJsonTableFromChatHistory_ACU();
-        await refreshMergedDataAndNotify_ACU();
+        const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+        if (loadResult?.scopeChanged) {
+          message.value = null;
+          return;
+        }
+        const refreshResult = await refreshMergedDataAndNotify_ACU();
+        if (refreshResult?.scopeChanged) {
+          message.value = null;
+          return;
+        }
         message.value = null;
         toast.success(`已使用当前生效模板覆盖最新 AI 楼层的 ${modifiedCount} 个表格。`, { muteable: false });
       } else {
@@ -701,17 +729,29 @@ export function useDataManagement() {
 
   async function applyRangeDeletionOutcome(deletedCount: number, sheetNames: string[] | null = null): Promise<void> {
     if (deletedCount > 0) {
-      await loadOrCreateJsonTableFromChatHistory_ACU();
+      const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+      if (loadResult?.scopeChanged) {
+        message.value = null;
+        return;
+      }
       let sqliteReloadWarning = '';
       if (isSqliteMode()) {
         const reloadResult = await reloadStorageProvider();
+        if (reloadResult?.scopeChanged) {
+          message.value = null;
+          return;
+        }
         if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
           sqliteReloadWarning = reloadResult.degraded
             ? '但 SQLite 运行时重载后已降级为原生 JSON'
             : '但 SQLite 运行时重载失败';
         }
       }
-      await refreshMergedDataAndNotify_ACU();
+      const refreshResult = await refreshMergedDataAndNotify_ACU();
+      if (refreshResult?.scopeChanged) {
+        message.value = null;
+        return;
+      }
       const worldbookDeleted = await cleanupWorldbookEntriesAfterDataDeletion_ACU();
       refresh();
       const scopeText = sheetNames && sheetNames.length > 0
