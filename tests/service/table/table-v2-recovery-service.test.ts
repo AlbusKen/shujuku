@@ -840,5 +840,51 @@ describe('table-v2-recovery-service', () => {
     expect(summary.message).toContain('导出当前聊天的原始数据帧备份');
   });
 
+  it('步骤 2A：当前回放根之后存在畸形 V2 帧时，诊断不得误报为无需恢复', async () => {
+    h.chat = [
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: frame({ kind: 'full', createdAt: 1, reason: 'init', data: data() }) } } },
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: null } } } },
+    ];
+
+    const summary = await prepareV2Recovery_ACU();
+
+    expect(summary.status).toBe('unrecoverable');
+    expect(summary.sourceMessageIndex).toBe(1);
+    expect(summary.message).toContain('#1');
+    expect(h.save).not.toHaveBeenCalled();
+  });
+
+  it('步骤 2A：当前回放根之前的畸形 V2 帧不影响健康回放根的诊断结果', async () => {
+    h.chat = [
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: null } } } },
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: frame({ kind: 'full', createdAt: 2, reason: 'init', data: data() }) } } },
+    ];
+
+    const summary = await prepareV2Recovery_ACU();
+
+    expect(summary.status).toBe('healthy');
+    expect(summary.sourceMessageIndex).toBe(1);
+    expect(h.save).not.toHaveBeenCalled();
+  });
+
+  it('步骤 2A：扫描全部 V2 隔离域时支持字符串形式保存的 TavernDB_ACU_IsolatedData', async () => {
+    h.scope.isolationKey = '';
+    h.chat = [{
+      is_user: false,
+      TavernDB_ACU_IsolatedData: JSON.stringify({
+        str_iso: {
+          _acu_storage_version: 2,
+          storageFrame: frame({ kind: 'full', createdAt: 1, reason: 'init', data: data() }),
+        },
+      }),
+    }];
+
+    const diagnostics = await scanV2IsolationDiagnostics_ACU();
+
+    expect(diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ isolationKey: 'str_iso', status: 'healthy', isCurrentIsolation: false }),
+    ]));
+  });
+
 });
 
