@@ -5360,7 +5360,11 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     if (!isV2TagData_ACU(isolatedData[isolationKey])) {
       throw new Error('目标 V2 storage frame 在模板提交准备期间发生变化。');
     }
-    const activeReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, { maxMessageIndex: target.index, updateRuntimeState: false });
+    const activeReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+      maxMessageIndex: target.index,
+      updateRuntimeState: false,
+      backgroundFixation: 'skip',
+    });
     assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
     if (!activeReplay) {
       throw new Error('V2 当前楼层模板提交无法解析 active full checkpoint replay state。');

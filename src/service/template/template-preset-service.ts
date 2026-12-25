@@ -30,7 +30,7 @@ import {
 import { prepareStableSheetIdentities_ACU } from '../../shared/sheet-identity';
 import { redirectSheetKeysInData_ACU } from '../../shared/sheet-identity-merge';
 import { reconcileChatTemplate_ACU } from './chat-template-reconciler';
-import { commitCurrentFloorTemplateChanges_ACU, commitCurrentFloorTemplateScopeOnly_ACU, type V2HistoryBlockDetail_ACU } from '../table/storage-frame-v2-persist';
+import { commitCurrentFloorTemplateChanges_ACU, commitCurrentFloorTemplateScopeOnly_ACU, isHistoryBlockEligibleForCurrentTableArchive_ACU, type V2HistoryBlockDetail_ACU } from '../table/storage-frame-v2-persist';
 import { deriveSheetLifecycleFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU, V2ReplayAbortedError_ACU } from '../table/storage-frame-v2-replay';
 import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import {
@@ -39,23 +39,6 @@ import {
     type V2HistoryRewriteState_ACU,
 } from '../table/table-v2-recovery-service';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
-
-function safeReadOptionalFn_ACU<T extends (...args: any[]) => any>(getter: () => T): T | undefined {
-    try {
-        const fn = getter();
-        return typeof fn === 'function' ? fn : undefined;
-    } catch {
-        return undefined;
-    }
-}
-
-function isAtOrAfterRootHistoryBlock_ACU(detail: V2HistoryBlockDetail_ACU | null | undefined): boolean {
-    return Boolean(
-        detail
-        && detail.code === 'history_indeterminate'
-        && detail.indeterminateScope === 'at_or_after_root',
-    );
-}
 
 function decorateTemplatePostRewriteError_ACU(
     rewriteState: V2HistoryRewriteState_ACU | null | undefined,
@@ -992,23 +975,11 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     }
 
     const isolationKey = getCurrentIsolationKey_ACU();
-    let operationScope: ReturnType<typeof captureChatOperationScope_ACU> | null = null;
-    try {
-        operationScope = captureChatOperationScope_ACU(readyContext.chat, isolationKey);
-    } catch {
-        operationScope = null;
-    }
-    const isScopeCurrent = (): boolean => {
-        if (!chatContextMatches_ACU(targetChatIdentity, entryContext.firstMessage)) return false;
-        if (operationScope) {
-            try {
-                return chatOperationScopeMatches_ACU(operationScope);
-            } catch {
-                return true;
-            }
-        }
-        return true;
-    };
+    const operationScope = captureChatOperationScope_ACU(readyContext.chat, isolationKey);
+    const isScopeCurrent = (): boolean => (
+        chatContextMatches_ACU(targetChatIdentity, entryContext.firstMessage)
+        && chatOperationScopeMatches_ACU(operationScope)
+    );
     const resolveRuntimeDataForArchive = (): TableDataObject_ACU | undefined => {
         if (runtimeTableData !== undefined) return runtimeTableData ?? undefined;
         if (currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object' && !Array.isArray(currentJsonTableData_ACU)) {
@@ -1037,22 +1008,11 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                 },
             };
         }
-        const tryAutoArchive = safeReadOptionalFn_ACU(() => tryAutoEstablishCurrentTableArchive_ACU);
-        if (!tryAutoArchive) {
-            return {
-                retry: false,
-                failure: {
-                    saved: false,
-                    error: triggerReason,
-                    ...(historyBlock ? { historyBlock } : {}),
-                },
-            };
-        }
-        const archiveAttempt = await tryAutoArchive({
+        const archiveAttempt = await tryAutoEstablishCurrentTableArchive_ACU({
             chat: getChatArray_ACU(),
             isolationKey,
             runtimeTableData: resolveRuntimeDataForArchive(),
-            ...(operationScope ? { scopeBefore: operationScope } : {}),
+            scopeBefore: operationScope,
             rewriteState: effectiveRewriteState,
         });
         if (archiveAttempt.outcome === 'scope_switched') {
@@ -1077,17 +1037,14 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             };
         }
         if (archiveAttempt.outcome === 'blocked') {
-            const formatBlocked = safeReadOptionalFn_ACU(() => formatCurrentTableArchiveBlockedMessage_ACU);
             return {
                 retry: false,
                 failure: {
                     saved: false,
-                    error: formatBlocked
-                        ? formatBlocked(archiveAttempt.assessment, {
-                            actionText: '切换当前聊天模板',
-                            fallbackError: triggerReason,
-                        })
-                        : (archiveAttempt.assessment.message || triggerReason),
+                    error: formatCurrentTableArchiveBlockedMessage_ACU(archiveAttempt.assessment, {
+                        actionText: '切换当前聊天模板',
+                        fallbackError: triggerReason,
+                    }),
                     ...(historyBlock ? { historyBlock } : {}),
                     currentTableArchiveAssessment: archiveAttempt.assessment,
                 },
@@ -1113,27 +1070,24 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             };
         }
         // 建档成功：写后重新检查；仍不通过就停止并说明原因，不循环重试。
-        const validateRecovery = safeReadOptionalFn_ACU(() => validateCurrentChatTableRecovery_ACU);
-        if (validateRecovery) {
-            const recheck = await validateRecovery({ chat: getChatArray_ACU(), isolationKey });
-            if (!isScopeCurrent()) {
-                return {
-                    retry: false,
-                    failure: {
-                        saved: false,
-                        error: '原聊天的新存档已保存，但期间已切换聊天，已停止模板切换（未写入当前聊天）。',
-                    },
-                };
-            }
-            if (!recheck.success) {
-                return {
-                    retry: false,
-                    failure: {
-                        saved: false,
-                        error: `历史已以当前表格建立新存档并留有备份，但重新检查仍未通过，已停止模板切换（不再重复改写）：${'error' in recheck ? recheck.error : '未知错误'}`,
-                    },
-                };
-            }
+        const recheck = await validateCurrentChatTableRecovery_ACU({ chat: getChatArray_ACU(), isolationKey });
+        if (!isScopeCurrent()) {
+            return {
+                retry: false,
+                failure: {
+                    saved: false,
+                    error: '原聊天的新存档已保存，但期间已切换聊天，已停止模板切换（未写入当前聊天）。',
+                },
+            };
+        }
+        if (!recheck.success) {
+            return {
+                retry: false,
+                failure: {
+                    saved: false,
+                    error: `历史已以当前表格建立新存档并留有备份，但重新检查仍未通过，已停止模板切换（不再重复改写）：${'error' in recheck ? recheck.error : '未知错误'}`,
+                },
+            };
         }
         const recheckedSwitchMode = resolveTemplateSwitchMode_ACU(getChatArray_ACU(), isolationKey);
         if (recheckedSwitchMode.mode === 'blocked') {
@@ -1427,7 +1381,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         // reveal_source_indeterminate 必须继续拦截，避免抹掉旧表证据。
         const commitHistoryBlock = (committed as { historyBlock?: V2HistoryBlockDetail_ACU }).historyBlock;
         const commitArchiveEligible = Boolean(
-            isAtOrAfterRootHistoryBlock_ACU(commitHistoryBlock)
+            isHistoryBlockEligibleForCurrentTableArchive_ACU(commitHistoryBlock)
             || (committed as { archiveEligible?: unknown }).archiveEligible === true,
         );
         if (commitArchiveEligible) {

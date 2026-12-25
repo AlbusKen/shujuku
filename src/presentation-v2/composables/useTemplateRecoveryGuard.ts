@@ -55,15 +55,6 @@ export function decoratePostRewriteFailureError_ACU(
   return `${kindText}，但${actionLabel}未完成：${clean}`;
 }
 
-function safeReadOptionalFn_ACU<T extends (...args: any[]) => any>(getter: () => T): T | undefined {
-  try {
-    const fn = getter();
-    return typeof fn === 'function' ? fn : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export type TemplateRecoveryGuardAction_ACU = 'save-template' | 'switch-template' | 'manual-catch-up';
 
 export interface TemplateRecoveryGuardResult_ACU {
@@ -296,26 +287,7 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
     fallbackError?: string;
     affectedSheetKeys?: readonly string[];
   }): Promise<TemplateRecoveryGuardResult_ACU> => {
-    const tryAutoArchive = safeReadOptionalFn_ACU(() => tryAutoEstablishCurrentTableArchive_ACU);
-    if (!tryAutoArchive) {
-      await dialogStore.confirm({
-        title: `无法安全执行${actionText}`,
-        message: formatV2RecoveryNoPlanStopMessage_ACU({
-          action,
-          summary: fallbackContext.priorSummary,
-          validationError: fallbackContext.fallbackError || validationError,
-          affectedSheetKeys: fallbackContext.affectedSheetKeys || validationAffectedKeys,
-          extraTableData: guideData,
-        }),
-        dangerMessage: '原记录已完整保留，未执行写入。',
-        confirmLabel: '知道了',
-        cancelLabel: '关闭',
-        confirmVariant: 'primary',
-      });
-      return { success: false, dataWasReset: false };
-    }
-
-    const archiveAttempt = await tryAutoArchive({
+    const archiveAttempt = await tryAutoEstablishCurrentTableArchive_ACU({
       chat: getChatArray_ACU(),
       isolationKey: scopeBefore.isolationKey,
       runtimeTableData: resolveRuntimeTableDataForArchiveGuard_ACU(options?.runtimeTableData),
@@ -345,23 +317,14 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
       return { success: false, dataWasReset: false };
     }
     if (archiveAttempt.outcome === 'blocked') {
-      const formatBlocked = safeReadOptionalFn_ACU(() => formatCurrentTableArchiveBlockedMessage_ACU);
       await dialogStore.confirm({
         title: `无法安全执行${actionText}`,
-        message: formatBlocked
-          ? formatBlocked(archiveAttempt.assessment, {
-            actionText,
-            priorSummary: fallbackContext.priorSummary,
-            fallbackError: fallbackContext.fallbackError || validationError,
-            extraTableData: guideData,
-          })
-          : formatV2RecoveryNoPlanStopMessage_ACU({
-            action,
-            summary: fallbackContext.priorSummary,
-            validationError: archiveAttempt.assessment.message || fallbackContext.fallbackError || validationError,
-            affectedSheetKeys: fallbackContext.affectedSheetKeys || validationAffectedKeys,
-            extraTableData: guideData,
-          }),
+        message: formatCurrentTableArchiveBlockedMessage_ACU(archiveAttempt.assessment, {
+          actionText,
+          priorSummary: fallbackContext.priorSummary,
+          fallbackError: fallbackContext.fallbackError || validationError,
+          extraTableData: guideData,
+        }),
         dangerMessage: '原记录已完整保留，未执行写入。',
         confirmLabel: '知道了',
         cancelLabel: '关闭',

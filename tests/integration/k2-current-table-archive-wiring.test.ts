@@ -146,6 +146,14 @@ vi.mock('../../src/service/vector/summary-vector-index-rebuild-service', () => (
   publishSummaryVectorMirrorRowRemovalSnapshotNow_ACU: vi.fn(async () => ({ ok: true, skipped: true })),
 }));
 
+vi.mock('../../src/data/repositories/profile-repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/repositories/profile-repo')>();
+  return {
+    ...actual,
+    readProfileTemplateFromStorage_ACU: () => h.state.tableTemplate || null,
+  };
+});
+
 vi.mock('../../src/service/settings/settings-service', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/service/settings/settings-service')>();
   return {
@@ -368,6 +376,8 @@ function resetHarness() {
   h.state.chat = [];
   h.state.currentJsonTableData = null;
   h.state.tableTemplate = JSON.stringify(makeTableData([]));
+  h.state.settings.manualUpdateContextDepth = 5;
+  h.state.settings.manualUpdateBatchSize = 5;
   h.saveChatToHostStrict.mockReset();
   h.saveChatToHostStrict.mockResolvedValue(undefined);
   h.reloadStorageProvider.mockReset();
@@ -866,39 +876,224 @@ describe('K2 自然复现与换模板 / 可视化保存 / 手动填表 / 手动�
     expect(catchUpResult.currentTableArchiveNotice).toContain('有 1 条旧记录读不出，已留备份');
     expect(assertSingleActiveFullCheckpointV2_ACU(h.state.chat, '', 'catchup-after')).toBeNull();
 
-    // 手动填表 A：9 层兼容宽容回放 + 1 条根前坏记录（无旧恢复计划）-> 自动建档继续，成功后返回轻提示
+    // 手动填表 A（增量填表 clearBeforeUpdate=false）：9 层兼容宽容回放 + 1 条根前坏记录 + 末尾新 AI 回复（无旧恢复计划）-> 自动建档继续，成功后返回轻提示
     resetHarness();
-    h.state.chat = buildNineLayerCompatChat(true);
+    const manualCompatMessages = buildNineLayerCompatChat(true);
+    manualCompatMessages.push({ is_user: false, mes: '最新未填 AI 回复' });
+    h.state.chat = manualCompatMessages;
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
     const displayedManualCompat = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
     h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayedManualCompat!.data));
 
     const processBatchCompat = vi.fn(async () => ({ success: true }));
     const manualCompatResult = await orchestrateManualUpdate_ACU(['sheet_0'], processBatchCompat, async () => {
       await h.refreshMergedDataAndNotify();
-    });
+    }, { clearBeforeUpdate: false });
 
     expect(manualCompatResult.error).toBeUndefined();
     expect(manualCompatResult.success).toBe(true);
     expect(manualCompatResult.unreadableOldRecordCount).toBe(1);
     expect(manualCompatResult.currentTableArchiveNotice).toContain('有 1 条旧记录读不出，已留备份');
-    expect(processBatchCompat).toHaveBeenCalled();
+    expect(h.callCustomOpenAI).toHaveBeenCalled();
     expect(assertSingleActiveFullCheckpointV2_ACU(h.state.chat, '', 'manual-compat-after')).toBeNull();
 
-    // 手动填表 B：替换锚点后有日志（无 full checkpoint 且无旧恢复计划）-> 自动建档继续
+    // 手动填表 B1（增量填表 clearBeforeUpdate=false）：无完整存档但表格能正常显示（替换锚点 + 增量日志 + 末尾新 AI 回复）-> 自动建档后继续增量填表
     resetHarness();
-    h.state.chat = buildReplacementAnchorChat();
-    const displayedManual = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
-    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayedManual!.data));
+    const incrementalAnchorChat = buildReplacementAnchorChat();
+    incrementalAnchorChat.push({ is_user: false, mes: '最新未填 AI 回复' });
+    h.state.chat = incrementalAnchorChat;
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const displayedManualInc = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayedManualInc!.data));
 
-    const processBatch = vi.fn(async () => ({ success: true }));
-    const manualResult = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, async () => {
+    const processBatchInc = vi.fn(async () => ({ success: true }));
+    const manualIncResult = await orchestrateManualUpdate_ACU(['sheet_0'], processBatchInc, async () => {
       await h.refreshMergedDataAndNotify();
-    });
+    }, { clearBeforeUpdate: false });
 
-    expect(manualResult.error).toBeUndefined();
-    expect(manualResult.success).toBe(true);
-    expect(processBatch).toHaveBeenCalled();
-    expect(assertSingleActiveFullCheckpointV2_ACU(h.state.chat, '', 'manual-after')).toBeNull();
+    expect(manualIncResult.error).toBeUndefined();
+    expect(manualIncResult.success).toBe(true);
+    expect(h.callCustomOpenAI).toHaveBeenCalled();
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.state.chat, '', 'manual-inc-after')).toBeNull();
+
+    // 手动填表 B2（部分表重填 clearBeforeUpdate=true）：无完整存档但表格能正常显示（替换锚点含两张表），仅重填 sheet_0 -> 先建档保留未选表 sheet_1 与备份，再重填成功
+    resetHarness();
+    h.state.settings.manualUpdateContextDepth = 5;
+    h.state.settings.manualUpdateBatchSize = 5;
+    const twoSheetData = makeTableData([['1', '铁剑']], {
+      sheet_1: makeSheet('同伴', [['1', '艾莉丝']], { uid: 'ally', orderNo: 1 }),
+    });
+    h.state.tableTemplate = JSON.stringify(makeTableData([], {
+      sheet_1: makeSheet('同伴', [], { uid: 'ally', orderNo: 1 }),
+    }));
+    h.state.chat = [
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 0,
+          entryId: 'fallback-anchor-2sheets',
+          createdAt: 1,
+          source: 'system',
+          targetMessageIndex: 0,
+          aiFloor: 1,
+          filledSheetKeys: ['sheet_0', 'sheet_1'],
+          changedSheetKeys: ['sheet_0', 'sheet_1'],
+          groupKeys: [],
+          operations: [{ kind: 'data_replace', data: twoSheetData, reason: 'checkpoint_fallback' }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'after-anchor-upsert-2sheets',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '秘银甲'] }],
+        }],
+      }),
+    ];
+    const displayedTwoSheet = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayedTwoSheet!.data));
+
+    const processBatchRefill = vi.fn(async () => ({ success: true }));
+    const manualRefillResult = await orchestrateManualUpdate_ACU(['sheet_0'], processBatchRefill, async () => {
+      await h.refreshMergedDataAndNotify();
+    }, { clearBeforeUpdate: true });
+
+    expect(manualRefillResult.error).toBeUndefined();
+    expect(manualRefillResult.success).toBe(true);
+    expect(h.callCustomOpenAI).toHaveBeenCalled();
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.state.chat, '', 'manual-refill-after')).toBeNull();
+    const replayedAfterRefill = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    // 未选中的 sheet_1 必须因先建档而被完整保留，不被模板空根抹掉
+    expect(replayedAfterRefill?.data.sheet_1?.content).toEqual([['row_id', '名称'], ['1', '艾莉丝']]);
+  });
+
+  it('手动重填零根边界：合法清理后零根中间态不被误拦；表格为空且只剩旧备份或零根帧结构损坏时保持拦截且零写入', async () => {
+    // 1) 手动重填清理后的合法零根中间态（空壳帧 + headRevision: null，无旧备份、无可读基底）-> 放行并成功
+    h.state.settings.manualUpdateContextDepth = 5;
+    h.state.settings.manualUpdateBatchSize = 5;
+    h.state.chat = [
+      aiMsg({ version: 2, headRevision: null, logEntries: [] }),
+      { is_user: false, mes: 'AI 回复 2' },
+    ];
+    h.state.currentJsonTableData = makeTableData([]);
+    const processBatchClean = vi.fn(async () => ({ success: true }));
+    const cleanZeroRootResult = await orchestrateManualUpdate_ACU(['sheet_0'], processBatchClean, async () => {
+      await h.refreshMergedDataAndNotify();
+    }, { clearBeforeUpdate: true });
+    expect(cleanZeroRootResult.error).toBeUndefined();
+    expect(cleanZeroRootResult.success).toBe(true);
+    expect(h.callCustomOpenAI).toHaveBeenCalled();
+
+    // 2) 表格为空、只剩带数据的旧备份时手动重填（clearBeforeUpdate=true，K3 场景）-> 保持拦截且零写入
+    resetHarness();
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: '空壳帧但留有带数据的旧备份',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 10,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: {
+                version: 2,
+                checkpoint: { kind: 'full', createdAt: 10, reason: 'init', data: makeTableData([['1', '旧备份剑']]) },
+                logEntries: [],
+              },
+            },
+          },
+        },
+      },
+    ];
+    h.state.currentJsonTableData = makeTableData([]);
+    const chatBeforeBackup = JSON.stringify(h.state.chat);
+    const processBatchBackup = vi.fn(async () => ({ success: true }));
+    const onlyBackupRefill = await orchestrateManualUpdate_ACU(['sheet_0'], processBatchBackup, async () => {
+      await h.refreshMergedDataAndNotify();
+    }, { clearBeforeUpdate: true });
+    expect(onlyBackupRefill.success).toBe(false);
+    expect(onlyBackupRefill.error).not.toContain('终止');
+    expect(processBatchBackup).not.toHaveBeenCalled();
+    expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBeforeBackup);
+
+    // 3) 零根且帧结构损坏（logEntries 非数组，K3 场景）-> 手动重填保持拦截且零写入
+    resetHarness();
+    h.state.chat = [
+      aiMsg({ version: 2, logEntries: 'corrupt-zero-root' }),
+    ];
+    h.state.currentJsonTableData = makeTableData([]);
+    const chatBeforeCorrupt = JSON.stringify(h.state.chat);
+    const processBatchCorrupt = vi.fn(async () => ({ success: true }));
+    const corruptRefill = await orchestrateManualUpdate_ACU(['sheet_0'], processBatchCorrupt, async () => {
+      await h.refreshMergedDataAndNotify();
+    }, { clearBeforeUpdate: true });
+    expect(corruptRefill.success).toBe(false);
+    expect(corruptRefill.error).not.toContain('终止');
+    expect(processBatchCorrupt).not.toHaveBeenCalled();
+    expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBeforeCorrupt);
+  });
+
+  it('可视化保存优先保留已有恢复计划：1 层可固化兼容历史走既有免确认恢复计划，不跳过恢复计划直接建档', async () => {
+    h.state.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [{
+          seq: 1,
+          entryId: 'single-layer-dup-row',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 0,
+          aiFloor: 1,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{
+            kind: 'sheet_replace',
+            sheetKey: 'sheet_0',
+            reason: 'manual_crud',
+            sheet: makeSheet('背包', [['1', '铁剑'], ['1', '重复行']]),
+          }],
+        }],
+      }),
+      { is_user: false, mes: 'AI 回复 2（供模板变更落盘于过渡根之后）' },
+    ];
+    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+    // 确认该聊天存在免确认恢复计划（compatTransitionCheckpoint）
+    const planSummary = await prepareV2Recovery_ACU({ chat: h.state.chat, isolationKey: '' });
+    expect(planSummary.status).toBe('recoverable_compat_tolerant_replay');
+    expect(planSummary.requiresConfirmation).toBe(false);
+
+    const store = useVisualizerStore();
+    store.loadSnapshot(JSON.parse(JSON.stringify(displayed!.data)), ['sheet_0']);
+    store.tempData.sheet_quest = makeSheet('任务', [['1', '新任务']], { uid: 'quest', orderNo: 1 });
+    store.sheetOrder.push('sheet_quest');
+    store.setDirty(true);
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+    expect(saved).toBe(true);
+    // 应通过现有恢复计划（过渡根）修复，而不是绕过恢复计划写入 current_table_archive
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].compatTransitionCheckpoint).toBeDefined();
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint?.archiveProvenance?.kind).not.toBe('current_table_archive');
+    const after = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(after?.data.sheet_quest?.name).toBe('任务');
   });
 
   it('自动填表：遇到场景 3（9 层兼容回放）不改写历史、不弹窗', async () => {

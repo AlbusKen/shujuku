@@ -115,21 +115,13 @@ import {
     buildV2RecoveryCommitOptions_ACU,
     commitPreparedV2Recovery_ACU,
     formatCurrentTableArchiveBlockedMessage_ACU,
+    hasAnyBlockingRecoveryBackup_ACU,
     prepareV2Recovery_ACU,
     requiresUserConfirmationForInPlaceV2Recovery_ACU,
     tryAutoEstablishCurrentTableArchive_ACU,
     type V2HistoryRewriteState_ACU,
     type V2RecoverySummary_ACU,
 } from './table-v2-recovery-service';
-
-function safeReadOrchestratorOptionalFn_ACU<T extends (...args: any[]) => any>(getter: () => T): T | undefined {
-    try {
-        const fn = getter();
-        return typeof fn === 'function' ? fn : undefined;
-    } catch {
-        return undefined;
-    }
-}
 
 function decorateOrchestratorPostRewriteError_ACU(
     rewriteState: V2HistoryRewriteState_ACU | null | undefined,
@@ -5550,21 +5542,7 @@ export async function orchestrateManualCatchUp_ACU(
                 }
             } else {
                 // K2：无恢复计划、计划生成抛错或诊断为健康但严格检查未通过时，尝试以当前表格建立新存档。
-                const tryAutoArchive = safeReadOrchestratorOptionalFn_ACU(() => tryAutoEstablishCurrentTableArchive_ACU);
-                if (!tryAutoArchive) {
-                    return {
-                        success: false,
-                        outcome: 'blocked',
-                        error: formatCatchUpRecoveryNoPlanError_ACU(summary, prepareErrorText || strictHistory.error),
-                        catchUpPlan: plan,
-                        committedBucketCount: 0,
-                        dataCommitted: false,
-                        replayVerified: false,
-                        terminalProgressSaved: false,
-                        diagnosticCode: 'replay_requires_checkpoint_convergence',
-                    };
-                }
-                const archiveAttempt = await tryAutoArchive({
+                const archiveAttempt = await tryAutoEstablishCurrentTableArchive_ACU({
                     chat: getChatArray_ACU(),
                     isolationKey: recoveryIsolationKey,
                     runtimeTableData: resolveArchiveRuntimeTableData(),
@@ -5575,15 +5553,14 @@ export async function orchestrateManualCatchUp_ACU(
                     return buildScopeSwitchedBlockedResult(plan, archiveAttempt.committedToOriginalChat);
                 }
                 if (archiveAttempt.outcome === 'blocked' || archiveAttempt.outcome === 'rewrite_budget_exhausted') {
-                    const formatBlocked = safeReadOrchestratorOptionalFn_ACU(() => formatCurrentTableArchiveBlockedMessage_ACU);
-                    const blockedError = archiveAttempt.outcome === 'blocked' && formatBlocked
-                        ? formatBlocked(archiveAttempt.assessment, {
+                    const blockedError = archiveAttempt.outcome === 'blocked'
+                        ? formatCurrentTableArchiveBlockedMessage_ACU(archiveAttempt.assessment, {
                             actionText: '手动追平',
                             priorSummary: summary,
                             fallbackError: prepareErrorText || strictHistory.error,
                             extraTableData: currentJsonTableData_ACU as Record<string, any> | null,
                         })
-                        : formatCatchUpRecoveryNoPlanError_ACU(summary, prepareErrorText || strictHistory.error, archiveAttempt.outcome === 'rewrite_budget_exhausted');
+                        : formatCatchUpRecoveryNoPlanError_ACU(summary, prepareErrorText || strictHistory.error, true);
                     return {
                         success: false,
                         outcome: 'blocked',
@@ -6539,32 +6516,104 @@ async function ensureManualRefillAnchorHealth_ACU(
         return appendExportBackupHint(`手动填表前已完成自动修复，但修复后重新检查仍未通过：${kind.violation}`);
     };
 
+    const hasMalformedZeroRootV2Frame = (chat: any[]): boolean => {
+        if (!Array.isArray(chat)) return false;
+        for (let i = 0; i < chat.length; i += 1) {
+            const message = chat[i];
+            if (!message || message.is_user) continue;
+            const rawContainer = message.TavernDB_ACU_IsolatedData;
+            if (rawContainer !== undefined && rawContainer !== null) {
+                if (typeof rawContainer === 'string') {
+                    try {
+                        const parsed = JSON.parse(rawContainer);
+                        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
+                    } catch {
+                        return true;
+                    }
+                } else if (typeof rawContainer !== 'object' || Array.isArray(rawContainer)) {
+                    return true;
+                }
+            }
+            const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+            if (!tagData || typeof tagData !== 'object') continue;
+            if (tagData._acu_storage_version === 2 || tagData.storageFrame !== undefined) {
+                const frame = tagData.storageFrame;
+                if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return true;
+                if (frame.version !== 2) return true;
+                if (!Array.isArray(frame.logEntries)) return true;
+                if (frame.checkpoint !== undefined && frame.checkpoint?.kind !== 'full') return true;
+            }
+        }
+        return false;
+    };
+
     const healthViolation = async (chat: any[]): Promise<string | null> => {
         const multiRoot = assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, 'orchestrateManualUpdate:anchor_preflight');
         if (multiRoot) return multiRoot;
+        const hasCheckpointAnchor = hasAnyV2Checkpoint_ACU(chat, isolationKey);
         const hasFrames = Array.isArray(chat) && chat.some(message => message && !message.is_user && isV2TagData_ACU(readIsolatedTagData_ACU(message, isolationKey)));
-        // 零根检测只针对增量重填：clearBeforeUpdate 路径清理后会自行补写单表快照/模板
-        // 临时根（零根是其合法中间态），增量路径则会在 persist 层撞隐式 migration 拒绝。
-        if (options.checkZeroRoot && hasFrames && !hasAnyV2Checkpoint_ACU(chat, isolationKey)) {
-            if (isDemotedTemplateOnlyEmptyShellChatV2_ACU(chat, isolationKey, {
-                enabled: Boolean(settings_ACU?.dataIsolationEnabled),
-                code: String(settings_ACU?.dataIsolationCode || ''),
-            })) {
+        const hasMalformedV2 = hasMalformedZeroRootV2Frame(chat);
+        const hasBlockingBackup = !hasCheckpointAnchor && hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey);
+
+        if (!hasCheckpointAnchor) {
+            if (!hasFrames && !hasMalformedV2 && !hasBlockingBackup) {
                 return null;
             }
-            return 'V2 orchestrateManualUpdate:anchor_preflight 检测到零根状态：该隔离键存在 V2 storage frame 但没有任何 full checkpoint 锚点，persist 层将拒绝隐式 migration checkpoint。';
-        }
-        // K2：检测兼容宽容只读、临时补锚或无锚点实质记录（平时正常显示但严格写入会被拦）。
-        const validateRecovery = safeReadOrchestratorOptionalFn_ACU(() => validateCurrentChatTableRecovery_ACU);
-        if (hasFrames && validateRecovery) {
-            const skipEmptyZeroRoot = !options.checkZeroRoot
-                && !hasAnyV2Checkpoint_ACU(chat, isolationKey)
-                && !hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey);
-            if (!skipEmptyZeroRoot) {
-                const validation = await validateRecovery({ chat, isolationKey });
-                if (!validation.success) {
-                    return 'error' in validation && validation.error ? validation.error : '当前 V2 历史无法通过严格回放检查。';
+            // 零根检测：
+            // - 增量填表与手动重填续跑（checkZeroRoot=true）：除 demoted_template_only_root 正常空壳外，
+            //   任何零根有帧/损坏帧/旧备份都必须进入恢复或以当前表格建档流程。
+            if (options.checkZeroRoot) {
+                if (!hasMalformedV2 && !hasBlockingBackup && isDemotedTemplateOnlyEmptyShellChatV2_ACU(chat, isolationKey, {
+                    enabled: Boolean(settings_ACU?.dataIsolationEnabled),
+                    code: String(settings_ACU?.dataIsolationCode || ''),
+                })) {
+                    return null;
                 }
+                return 'V2 orchestrateManualUpdate:anchor_preflight 检测到零根状态：该隔离键存在 V2 storage frame 但没有任何 full checkpoint 锚点，persist 层将拒绝隐式 migration checkpoint。';
+            }
+            // - 手动重填（clearBeforeUpdate=true 且非续跑，checkZeroRoot=false）：
+            //   1) 表格为空、只剩带数据或不可还原旧备份（K3）时必须拦截，不得静默用模板空根覆盖；
+            if (hasBlockingBackup) {
+                return 'V2 orchestrateManualUpdate:anchor_preflight 检测到零根状态且留有带数据的旧备份，需由用户选择处理方式。';
+            }
+            //   2) 存在无完整存档但可独立回放的表格历史（如 replacement anchor + 增量日志，平时能正常显示）时，
+            //      须先以当前表格建立唯一完整存档（保留未选表、范围外数据与原记录备份），再执行清理与重填；
+            if (hasFrames || hasMalformedV2) {
+                if (hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey) || hasMalformedV2) {
+                    let readableWithoutTemplate = false;
+                    try {
+                        const probe = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+                            updateRuntimeState: false,
+                            allowTemporaryTemplateBaseline: false,
+                            backgroundFixation: 'skip',
+                        });
+                        readableWithoutTemplate = Boolean(
+                            probe?.data
+                            && probe.baseKind !== 'temporary_template_baseline'
+                            && Object.keys(probe.data).some(key => key.startsWith('sheet_')),
+                        );
+                    } catch {
+                        readableWithoutTemplate = false;
+                    }
+                    if (readableWithoutTemplate) {
+                        return 'V2 orchestrateManualUpdate:anchor_preflight 检测到无完整存档但存在可读表格历史，需先建立完整存档再执行手动重填。';
+                    }
+                    //   3) 结构损坏的零根帧（容器/logEntries/checkpoint 损坏）属于 K3，不得静默覆盖；
+                    if (hasMalformedV2) {
+                        return 'V2 orchestrateManualUpdate:anchor_preflight 检测到结构损坏的零根 V2 历史记录，无法直接重填。';
+                    }
+                }
+            }
+            //   4) 其余无完整存档、无旧备份、无独立可读基底、结构正常的零根状态属于手动重填清理后的
+            //      合法零根中间态，放行由 clearBeforeUpdate 建立模板临时根并重填。
+            return null;
+        }
+
+        // 已有 checkpoint 锚点：执行严格回放校验，检出兼容宽容只读、临时补锚等平时正常显示但严格写入会被拦的状态。
+        if (hasFrames || hasMalformedV2) {
+            const validation = await validateCurrentChatTableRecovery_ACU({ chat, isolationKey });
+            if (!validation.success) {
+                return 'error' in validation && validation.error ? validation.error : '当前 V2 历史无法通过严格回放检查。';
             }
         }
         return null;
@@ -6580,17 +6629,10 @@ async function ensureManualRefillAnchorHealth_ACU(
         priorSummary: V2RecoverySummary_ACU | null,
         fallbackError?: string,
     ): Promise<{ blockedError: string | null; healed: boolean; rewriteState: V2HistoryRewriteState_ACU }> => {
-        const tryAutoArchive = safeReadOrchestratorOptionalFn_ACU(() => tryAutoEstablishCurrentTableArchive_ACU);
-        if (!tryAutoArchive) {
-            if (priorSummary) {
-                return { blockedError: formatBlockedError({ type: 'no_plan', summary: priorSummary }), healed: false, rewriteState };
-            }
-            return { blockedError: formatBlockedError({ type: 'exception', error: fallbackError || initialViolation }), healed: false, rewriteState };
-        }
         const runtimeDataForArchive = currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object' && !Array.isArray(currentJsonTableData_ACU)
             ? (currentJsonTableData_ACU as any)
             : ({ mate: { type: 'chatSheets', version: 1 } } as any);
-        const archiveAttempt = await tryAutoArchive({
+        const archiveAttempt = await tryAutoEstablishCurrentTableArchive_ACU({
             chat: getChatArray_ACU(),
             isolationKey,
             runtimeTableData: runtimeDataForArchive,
@@ -6604,15 +6646,15 @@ async function ensureManualRefillAnchorHealth_ACU(
             return { blockedError: err, healed: false, rewriteState };
         }
         if (archiveAttempt.outcome === 'blocked' || archiveAttempt.outcome === 'rewrite_budget_exhausted') {
-            const formatBlocked = safeReadOrchestratorOptionalFn_ACU(() => formatCurrentTableArchiveBlockedMessage_ACU);
-            const detail = archiveAttempt.outcome === 'blocked' && formatBlocked
-                ? formatBlocked(archiveAttempt.assessment, {
+            const cleanedInitialViolation = initialViolation.replace(/^V2\s+\S+\s*/, '').trim();
+            const detail = archiveAttempt.outcome === 'blocked'
+                ? formatCurrentTableArchiveBlockedMessage_ACU(archiveAttempt.assessment, {
                     actionText: '手动填表',
                     priorSummary,
-                    fallbackError: fallbackError || initialViolation,
+                    fallbackError: fallbackError || (priorSummary?.message ? undefined : cleanedInitialViolation),
                     extraTableData: currentJsonTableData_ACU as Record<string, any> | null,
                 })
-                : formatBlockedError({ type: 'post_violation', violation: fallbackError || initialViolation });
+                : formatBlockedError({ type: 'post_violation', violation: fallbackError || cleanedInitialViolation });
             return { blockedError: detail, healed: false, rewriteState };
         }
         if (archiveAttempt.outcome === 'committed_postcondition_failed') {
@@ -6669,7 +6711,7 @@ async function ensureManualRefillAnchorHealth_ACU(
                 prepareErr instanceof Error ? prepareErr.message : (prepareErr ? String(prepareErr) : undefined),
             );
         }
-        if (summary.requiresConfirmation) {
+        if (summary.requiresConfirmation || (!options.checkZeroRoot && summary.status === 'recoverable_from_recovery_backup')) {
             logWarn_ACU('[ManualUpdate] 锚点自动收敛不可行（需人工确认）：', summary.status, summary.message);
             return { blockedError: formatBlockedError({ type: 'requires_confirmation', summary }), healed: false, rewriteState };
         }

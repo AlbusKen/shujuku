@@ -17,6 +17,7 @@ const runtimeMock = vi.hoisted(() => {
     _set_currentJsonTableData_ACU: vi.fn((next: Record<string, any>) => {
       currentData = next;
     }),
+    currentChatFileIdentifier_ACU: 'chat-test',
     getCurrentIsolationKey_ACU: vi.fn(() => 'iso-test'),
     settings_ACU: {},
   };
@@ -167,6 +168,7 @@ vi.mock('../../../src/service/table/storage-mode', () => ({
   isSqliteMode: serviceMock.isSqliteMode,
 }));
 vi.mock('../../../src/service/table/storage-frame-v2-replay', () => ({
+  validateCurrentChatTableRecovery_ACU: vi.fn(async () => ({ success: true })),
   validateCurrentChatTableRecoveryWithGuide_ACU: serviceMock.validateCurrentChatTableRecoveryWithGuide_ACU || vi.fn(async () => ({ success: true })),
   hasStructuralReplayCompatibilityRepairs_ACU: vi.fn(() => false),
   loadTableStateFromFramesV2Detailed_ACU: vi.fn(async () => {
@@ -187,6 +189,9 @@ vi.mock('../../../src/service/table/storage-frame-v2-persist', () => ({
   commitCurrentFloorTemplateScopeOnly_ACU: serviceMock.commitCurrentFloorTemplateScopeOnly_ACU,
   demoteTemplateOnlyRootToScopeOnly_ACU: serviceMock.demoteTemplateOnlyRootToScopeOnly_ACU,
   persistTableMutationLogBatchV2_ACU: serviceMock.persistTableMutationLogBatchV2_ACU,
+  isHistoryBlockEligibleForCurrentTableArchive_ACU: (detail: any) => Boolean(
+    detail && detail.code === 'history_indeterminate' && detail.indeterminateScope === 'at_or_after_root',
+  ),
 }));
 vi.mock('../../../src/service/table/table-write-transaction', () => ({
   runTableWriteTransaction_ACU: serviceMock.runTableWriteTransaction_ACU,

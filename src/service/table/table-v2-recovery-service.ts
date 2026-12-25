@@ -2414,6 +2414,37 @@ function hasAnyRestorableRecoveryBackup_ACU(chat: any[], isolationKey: string): 
   return false;
 }
 
+/**
+ * 判断当前隔离域是否存在带有效表格数据或不可安全还原的旧恢复备份
+ * （跳过 `demoted_template_only_root` 与无数据行空备份）。
+ * 用于零根/空表场景拦截（如手动重填遇到「只剩旧备份」时保持拦截、留给 K3 选择）。
+ */
+export function hasAnyBlockingRecoveryBackup_ACU(chat: any[] | null | undefined, isolationKey: string): boolean {
+  if (!Array.isArray(chat) || chat.length === 0) return false;
+  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (!tagData || typeof tagData !== 'object') continue;
+    const candidates: TableV2RecoveryBackup_ACU[] = [];
+    if (tagData.recoveryBackup && typeof tagData.recoveryBackup === 'object') {
+      candidates.push(tagData.recoveryBackup);
+    }
+    if (Array.isArray(tagData.recoveryBackupHistory)) {
+      for (const item of tagData.recoveryBackupHistory) {
+        if (item && typeof item === 'object') candidates.push(item);
+      }
+    }
+    for (const backup of candidates) {
+      const inspection = inspectRecoveryBackupEntry_ACU(backup);
+      if (inspection.kind === 'valid_full_data' || inspection.kind === 'block_non_restorable') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function scanArchiveUnreadableRecords_ACU(
   chat: any[],
   isolationKey: string,
@@ -3515,22 +3546,24 @@ export function formatCurrentTableArchiveBlockedMessage_ACU(
   for (const item of assessment.unreadableSheets) addSheetLabel(item.sheetKey, item.sheetName);
   for (const key of options.priorSummary?.affectedSheetKeys || []) addSheetLabel(key);
 
-  const floorLabels = new Set<string>();
+  const floorLabelByIndex = new Map<number, string>();
   const addFloor = (messageIndex?: number, aiFloor?: number): void => {
     if (typeof messageIndex !== 'number' || !Number.isInteger(messageIndex) || messageIndex < 0) return;
-    if (typeof aiFloor === 'number' && Number.isInteger(aiFloor) && aiFloor > 0) {
-      floorLabels.add(`第 ${aiFloor} AI楼层（消息 #${messageIndex}）`);
-    } else {
-      floorLabels.add(`消息 #${messageIndex}`);
+    const hasAiFloor = typeof aiFloor === 'number' && Number.isInteger(aiFloor) && aiFloor > 0;
+    if (hasAiFloor) {
+      floorLabelByIndex.set(messageIndex, `第 ${aiFloor} AI楼层（消息 #${messageIndex}）`);
+    } else if (!floorLabelByIndex.has(messageIndex)) {
+      floorLabelByIndex.set(messageIndex, `消息 #${messageIndex}`);
     }
   };
   for (const item of assessment.unreadableSheets) addFloor(item.messageIndex, item.aiFloor);
-  if (floorLabels.size === 0 && typeof assessment.targetMessageIndex === 'number') {
+  if (floorLabelByIndex.size === 0 && typeof assessment.targetMessageIndex === 'number') {
     addFloor(assessment.targetMessageIndex, assessment.targetAiFloor);
   }
   if (typeof options.priorSummary?.sourceMessageIndex === 'number') {
     addFloor(options.priorSummary.sourceMessageIndex);
   }
+  const floorLabels = [...floorLabelByIndex.values()];
 
   const reasons: string[] = [];
   if (assessment.runtimeDiffs.length > 0) {
@@ -3570,12 +3603,15 @@ export function formatCurrentTableArchiveBlockedMessage_ACU(
     reasons.push(options.fallbackError);
   }
 
+  const reasonText = reasons.join('；') || '当前聊天历史需要人工核对处理。';
   const lines = [
     `无法自动以当前表格继续，已停止「${options.actionText}」且未写入任何数据。`,
     `涉及表格：${tableLabels.size > 0 ? [...tableLabels].join('、') : '未定位到具体单表（全历史检查受阻）'}`,
-    ...(floorLabels.size > 0 ? [`定位楼层：${[...floorLabels].join('、')}`] : []),
-    `原因：${reasons.join('；') || '当前聊天历史需要人工核对处理。'}`,
-    '建议：请先到「数据管理」页点击「导出原始数据帧备份」保留现场，再排查或处理问题。',
+    ...(floorLabels.length > 0 ? [`定位楼层：${floorLabels.join('、')}`] : []),
+    `原因：${reasonText}`,
+    ...(reasonText.includes('导出原始数据帧备份')
+      ? []
+      : ['建议：请先到「数据管理」页点击「导出原始数据帧备份」保留现场，再排查或处理问题。']),
   ];
   return lines.join('\n');
 }
