@@ -6614,4 +6614,127 @@ describe('步骤 4D 跨聊天回滚与禁止对新聊天补偿保存', () => {
     expect(mocks.scopeContainer).toEqual(prevScope);
     expect(mocks.guideContainer).toEqual(prevGuide);
   });
+
+  it('B4：persistNullRowCleanupShards 等锁期间原地复用数组切到新聊天时，零写入且不保存新聊天', async () => {
+    seedFrame({ logEntries: [] });
+    const newChatFrame = {
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: sheetA } },
+      headRevision: 'new-chat-rev',
+      logEntries: [],
+    };
+    const newChatSnapshot = [{
+      is_user: false,
+      name: '鲍勃',
+      mes: '新聊天首楼',
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: newChatFrame } },
+    }];
+    mocks.runTransaction.mockImplementationOnce(async (_options: any, task: any) => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      return task({
+        baseRevision: 'runtime-v1:test',
+        assertFresh: vi.fn(),
+        runCommit: mocks.runCommit,
+      });
+    });
+
+    const result = await persistNullRowCleanupShards_ACU({
+      sheetDataByKey: { sheet_a: sheetA },
+      createdAt: 30,
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('B4：commitCurrentFloorTemplateScopeOnly 等锁期间切到新聊天（未传 expectedChatIdentity）时，拒绝写入且不覆盖新聊天', async () => {
+    const scopeOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_a: sheetA, sheet_b: sheetB } as any;
+    mocks.chat.push({ is_user: false, name: '艾莉丝', mes: '原聊天首楼' });
+    const newChatSnapshot = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼' }];
+    mocks.runTransaction.mockImplementationOnce(async (_options: any, task: any) => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      return task({
+        baseRevision: 'runtime-v1:test',
+        assertFresh: vi.fn(),
+        runCommit: mocks.runCommit,
+      });
+    });
+
+    const result = await commitCurrentFloorTemplateScopeOnly_ACU({
+      baselineData: scopeOnlyData,
+      candidateData: structuredClone(scopeOnlyData),
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' } },
+      templateSource: scopeOnlyData,
+      createdAt: 30,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('目标聊天已切换');
+    expect(mocks.setGuide).not.toHaveBeenCalled();
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('B4：commitCurrentFloorTemplateChanges 等锁期间与异步准备（replay await）期间切到新聊天（未传 expectedChatIdentity）时，均在写入前拦截', async () => {
+    const newSheet = { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] };
+    const newChatFrame = {
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB } },
+      headRevision: 'new-chat-rev',
+      logEntries: [],
+    };
+    const newChatSnapshot = [{
+      is_user: false,
+      name: '鲍勃',
+      mes: '新聊天首楼',
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: newChatFrame } },
+    }];
+
+    // (1) 等锁期间切换聊天
+    seedFrame({ logEntries: [] });
+    mocks.runTransaction.mockImplementationOnce(async (_options: any, task: any) => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      return task({
+        baseRevision: 'runtime-v1:test',
+        assertFresh: vi.fn(),
+        runCommit: mocks.runCommit,
+      });
+    });
+    const r1 = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: newSheet }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+    expect(r1.saved).toBe(false);
+    expect(r1.error).toContain('目标聊天已切换');
+    expect(mocks.setGuide).not.toHaveBeenCalled();
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.chat).toEqual(newChatSnapshot);
+
+    // (2) 异步准备（loadReplayDetailed await）期间切换聊天
+    mocks.chatIdentity = 'chat-old';
+    seedFrame({ logEntries: [] });
+    mocks.loadReplayDetailed.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new-after-replay';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      return { baseKind: 'full_checkpoint', data: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB } };
+    });
+    const r2 = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: newSheet }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+    expect(r2.saved).toBe(false);
+    expect(r2.error).toContain('目标聊天已切换');
+    expect(mocks.setGuide).not.toHaveBeenCalled();
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
 });

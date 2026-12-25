@@ -424,6 +424,8 @@ export async function establishProvisionalBridge_ACU(
 > {
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   const chatKey = options.chatKey ?? currentChatFileIdentifier_ACU;
+  const initialChat = getChatArray_ACU();
+  const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
 
   return runTableWriteTransaction_ACU({
     source: 'manual_fill',
@@ -436,13 +438,15 @@ export async function establishProvisionalBridge_ACU(
     if (!Array.isArray(chat) || chat.length === 0) {
       return { ok: false, error: '聊天记录为空，无法建立 provisional bridge。' };
     }
+    if (!isBridgeOperationChatCurrent_ACU(initialChat, operationScope)) {
+      return { ok: false, error: 'provisional bridge 建立等锁期间聊天已切换，已取消写入。' };
+    }
     if (getActiveChatStorageIdentity_ACU(chat) !== chatKey) {
       return { ok: false, error: '当前聊天与请求 chatKey 不匹配，拒绝建立 provisional bridge。' };
     }
     if (getCurrentIsolationKey_ACU() !== isolationKey) {
       return { ok: false, error: '当前隔离键与请求不匹配，拒绝建立 provisional bridge。' };
     }
-    const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
     if (hasActiveProvisionalBridgeAnywhere_ACU(chat)) {
       return { ok: false, error: '已存在 active provisional bridge session，拒绝建立第二个临时根。', diagnosticCode: 'provisional_bridge_conflict' };
     }
@@ -670,6 +674,8 @@ export async function finalizeProvisionalBridge_ACU(
 > {
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   const chatKey = options.chatKey ?? currentChatFileIdentifier_ACU;
+  const initialChat = getChatArray_ACU();
+  const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
 
   return runTableWriteTransaction_ACU({
     source: 'manual_fill',
@@ -679,6 +685,9 @@ export async function finalizeProvisionalBridge_ACU(
     maintenanceMode: 'exclusive',
   }, async () => {
     const chat = getChatArray_ACU();
+    if (!isBridgeOperationChatCurrent_ACU(initialChat, operationScope)) {
+      return { ok: false, error: 'bridge finalize 等锁期间聊天已切换，已取消写入。', diagnosticCode: 'bridge_finalize_failed' };
+    }
     const bridge = readActiveProvisionalBridge_ACU(chat, isolationKey);
     if (!bridge) {
       return { ok: false, error: '未找到 active provisional bridge session，无法 finalize。' };
@@ -691,7 +700,6 @@ export async function finalizeProvisionalBridge_ACU(
       const error = (scopeCheck as { ok: false; error: string }).error;
       return { ok: false, error, diagnosticCode: 'provisional_recovery_required' };
     }
-    const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
     if (bridge.phase !== 'provisional_active') {
       return { ok: false, error: `provisional bridge phase=${bridge.phase} 不允许 finalize。`, diagnosticCode: 'provisional_bridge_conflict' };
     }
@@ -884,6 +892,8 @@ export async function rollbackProvisionalBridge_ACU(
   } = {},
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
+  const initialChat = getChatArray_ACU();
+  const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
 
   return runTableWriteTransaction_ACU({
     source: 'manual_fill',
@@ -893,6 +903,9 @@ export async function rollbackProvisionalBridge_ACU(
     maintenanceMode: 'exclusive',
   }, async () => {
     const chat = getChatArray_ACU();
+    if (!isBridgeOperationChatCurrent_ACU(initialChat, operationScope)) {
+      return { ok: false, error: 'provisional bridge rollback 等锁期间聊天已切换，已取消写入。' };
+    }
     const bridge = readActiveProvisionalBridge_ACU(chat, isolationKey);
     if (!bridge) return { ok: true };
     if (bridge.runId !== runId) {
@@ -905,7 +918,6 @@ export async function rollbackProvisionalBridge_ACU(
     if (!scopeCheck.ok) {
       return { ok: false, error: (scopeCheck as { ok: false; error: string }).error };
     }
-    const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
 
     const candidateChat = JSON.parse(JSON.stringify(chat)) as any[];
     // 恢复原 full frame。
