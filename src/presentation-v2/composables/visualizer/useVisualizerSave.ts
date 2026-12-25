@@ -115,7 +115,14 @@ export interface VisualizerDestructiveSchemaChangeSummary {
 type GlobalTemplateSaveResult =
   | { status: 'saved'; presetName: string }
   | { status: 'unchanged' }
-  | { status: 'cancelled' };
+  | { status: 'cancelled' }
+  | {
+    status: 'scope_switched';
+    presetWritten: boolean;
+    presetName?: string;
+    applied: boolean;
+    originalChatChanged?: boolean;
+  };
 
 function cloneData<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
@@ -279,6 +286,10 @@ function prepareTemplateSheetsForCommit_ACU(
 async function saveGlobalTemplateSnapshot(
   orderedData: Record<string, any>,
   interactions: VisualizerSaveInteractions,
+  context: {
+    isScopeCurrent: () => boolean;
+    rewriteState: V2HistoryRewriteState_ACU;
+  },
 ): Promise<GlobalTemplateSaveResult> {
   const templateObj: Record<string, any> = {};
   Object.keys(orderedData || {}).forEach(key => {
@@ -319,15 +330,24 @@ async function saveGlobalTemplateSnapshot(
     const promptedName = interactions.requestGlobalPresetName
       ? await interactions.requestGlobalPresetName('新模板预设')
       : null;
+    if (!context.isScopeCurrent()) {
+      return { status: 'scope_switched', presetWritten: false, applied: false };
+    }
     if (!promptedName) return { status: 'cancelled' };
     finalGlobalPresetName = normalizeTemplatePresetSelectionValue_ACU(String(promptedName).trim());
   } else {
     const confirmed = interactions.confirmOverwriteGlobalPreset
       ? await interactions.confirmOverwriteGlobalPreset(finalGlobalPresetName)
       : false;
+    if (!context.isScopeCurrent()) {
+      return { status: 'scope_switched', presetWritten: false, applied: false };
+    }
     if (!confirmed) return { status: 'cancelled' };
   }
   if (!finalGlobalPresetName) return { status: 'cancelled' };
+  if (!context.isScopeCurrent()) {
+    return { status: 'scope_switched', presetWritten: false, applied: false };
+  }
 
   const preparedSnapshot = sanitizeTemplateSnapshotForChat_ACU(templateObj);
   // 比较对象是「目标预设自身」的 templateStr，而不是全局 profile 串：
@@ -340,17 +360,61 @@ async function saveGlobalTemplateSnapshot(
   const presetSaved = upsertTemplatePreset_ACU(finalGlobalPresetName, preparedSnapshot.templateStr);
   if (!presetSaved) throw new Error('无法写入全局预设库。');
 
-  const applied = await applyTemplatePresetToCurrent_ACU(finalGlobalPresetName, {
-    source: 'visualizer_v2_save_to_global',
-    updateGlobal: true,
-    save: true,
-    persistChatScope: false,
-  });
-  if (!applied) throw new Error('模板快照应用失败。');
+  let applied: Awaited<ReturnType<typeof applyTemplatePresetToCurrent_ACU>>;
+  try {
+    applied = await applyTemplatePresetToCurrent_ACU(finalGlobalPresetName, {
+      source: 'visualizer_v2_save_to_global',
+      updateGlobal: true,
+      save: true,
+      persistChatScope: false,
+      rewriteState: context.rewriteState,
+    });
+  } catch (error) {
+    const rawError = error instanceof Error ? error.message : String(error || '模板快照应用失败。');
+    if (!context.isScopeCurrent()) {
+      return {
+        status: 'scope_switched',
+        presetWritten: true,
+        presetName: finalGlobalPresetName,
+        applied: false,
+        originalChatChanged: context.rewriteState.rewriteUsed || rawError.includes('原聊天的模板变更已保存'),
+      };
+    }
+    throw new Error(
+      decoratePostRewriteFailureError_ACU(
+        context.rewriteState,
+        `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用到当前生效模板：${rawError}`,
+        '全局模板应用',
+      ),
+    );
+  }
+  const applySucceeded = Boolean(applied)
+    && !(typeof applied === 'object' && 'saved' in applied && applied.saved === false);
+  if (!context.isScopeCurrent()) {
+    const rawError = typeof applied === 'object' && applied && 'error' in applied && typeof (applied as any).error === 'string'
+      ? (applied as any).error
+      : '';
+    return {
+      status: 'scope_switched',
+      presetWritten: true,
+      presetName: finalGlobalPresetName,
+      applied: applySucceeded,
+      originalChatChanged: applySucceeded || context.rewriteState.rewriteUsed || rawError.includes('原聊天的模板变更已保存'),
+    };
+  }
   // S1-3：inherit_global 聊天下全局切换经协调器，失败（含破坏性 blockers）时
-  // 全局预设名/生效模板未变，抛错让保存流程按失败收尾。
-  if (typeof applied === 'object' && 'saved' in applied && applied.saved === false) {
-    throw new Error(typeof (applied as any).error === 'string' && (applied as any).error ? (applied as any).error : '模板快照应用失败。');
+  // 全局预设名/生效模板未变，抛错让保存流程按失败收尾，并如实说明预设已写入预设库。
+  if (!applySucceeded) {
+    const rawError = typeof applied === 'object' && applied && 'error' in applied && typeof (applied as any).error === 'string' && (applied as any).error
+      ? (applied as any).error
+      : '模板快照应用失败。';
+    throw new Error(
+      decoratePostRewriteFailureError_ACU(
+        context.rewriteState,
+        `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用到当前生效模板：${rawError}`,
+        '全局模板应用',
+      ),
+    );
   }
   return { status: 'saved', presetName: finalGlobalPresetName };
 }
@@ -1409,18 +1473,116 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
         toastStore.error('存在未保存的数据增量；本次是模板保存，已阻止混合提交。', { muteable: false });
         return false;
       }
+      const scopeBefore = captureCurrentRecoveryScope_ACU();
+      const rewriteState = createV2HistoryRewriteState_ACU();
+      const isScopeCurrent = (): boolean => currentRecoveryScopeMatches_ACU(scopeBefore);
+      const notifyGlobalScopeSwitched = (detail: {
+        presetWritten: boolean;
+        presetName?: string;
+        applied: boolean;
+        originalChatChanged?: boolean;
+      }): false => {
+        const presetLabel = detail.presetName ? `「${detail.presetName}」` : '';
+        let message: string;
+        if (detail.presetWritten && detail.applied) {
+          message = detail.originalChatChanged
+            ? `全局预设${presetLabel}已写入并应用，原聊天相关历史或配置已保存，但期间已切换聊天，已停止更新当前聊天锁定设置与界面（未改动当前聊天）。`
+            : `全局预设${presetLabel}已写入并应用，但期间已切换聊天，已停止更新当前聊天锁定设置与界面（未改动当前聊天）。`;
+        } else if (detail.presetWritten) {
+          message = detail.originalChatChanged
+            ? `全局预设${presetLabel}已写入预设库，原聊天的历史改写或模板变更已保存，但期间已切换聊天且应用未完成（未改动当前聊天）。`
+            : `全局预设${presetLabel}已写入预设库，但期间已切换聊天且尚未应用到当前生效模板（未改动当前聊天）。`;
+        } else {
+          message = detail.originalChatChanged
+            ? '原聊天的相关设置已保存，但期间已切换聊天，已停止继续保存（未改动当前聊天）。'
+            : '保存期间已切换聊天，已取消全局模板保存（未写入预设库，未改动当前聊天）。';
+        }
+        toastStore.warning(message, { muteable: false, durationMs: 6000 });
+        return false;
+      };
+
       const orderedData = buildOrderedData(visualizer.tempData, visualizer.sheetOrder, visualizer.tableLockDrafts, {
         renumberOrder: false,
         applySpecialIndex: false,
       });
-      const globalTemplateResult = await saveGlobalTemplateSnapshot(orderedData, interactions);
+      const globalTemplateResult = await saveGlobalTemplateSnapshot(orderedData, interactions, {
+        isScopeCurrent,
+        rewriteState,
+      });
       if (globalTemplateResult.status === 'cancelled') return false;
+      if (globalTemplateResult.status === 'scope_switched') {
+        return notifyGlobalScopeSwitched(globalTemplateResult);
+      }
+      if (!isScopeCurrent()) {
+        return notifyGlobalScopeSwitched({
+          presetWritten: globalTemplateResult.status === 'saved',
+          presetName: globalTemplateResult.status === 'saved' ? globalTemplateResult.presetName : undefined,
+          applied: globalTemplateResult.status === 'saved',
+          originalChatChanged: rewriteState.rewriteUsed,
+        });
+      }
+
+      const presetWritten = globalTemplateResult.status === 'saved';
+      const presetName = globalTemplateResult.status === 'saved' ? globalTemplateResult.presetName : undefined;
       saveLockDrafts(visualizer.tableLockDrafts, visualizer.tempData);
-      if (isSqliteMode()) await reloadStorageProvider();
-      await refreshMergedDataAndNotify_ACU();
+      if (isSqliteMode()) {
+        try {
+          await reloadStorageProvider();
+        } catch (error) {
+          if (!isScopeCurrent()) {
+            return notifyGlobalScopeSwitched({
+              presetWritten,
+              presetName,
+              applied: presetWritten,
+              originalChatChanged: true,
+            });
+          }
+          const rawError = error instanceof Error ? error.message : String(error || 'SQLite 运行时重载失败。');
+          const baseMessage = presetWritten
+            ? `全局预设「${presetName}」已写入并应用，但 SQLite 运行时重载失败：${rawError}`
+            : rawError;
+          throw new Error(decoratePostRewriteFailureError_ACU(rewriteState, baseMessage, '全局模板保存'));
+        }
+        if (!isScopeCurrent()) {
+          return notifyGlobalScopeSwitched({
+            presetWritten,
+            presetName,
+            applied: presetWritten,
+            originalChatChanged: true,
+          });
+        }
+      }
+      try {
+        await refreshMergedDataAndNotify_ACU();
+      } catch (error) {
+        if (!isScopeCurrent()) {
+          return notifyGlobalScopeSwitched({
+            presetWritten,
+            presetName,
+            applied: presetWritten,
+            originalChatChanged: true,
+          });
+        }
+        const rawError = error instanceof Error ? error.message : String(error || '合并数据刷新失败。');
+        const baseMessage = presetWritten
+          ? `全局预设「${presetName}」已写入并应用，但界面合并数据刷新失败：${rawError}`
+          : rawError;
+        throw new Error(decoratePostRewriteFailureError_ACU(rewriteState, baseMessage, '全局模板保存'));
+      }
+      if (!isScopeCurrent()) {
+        return notifyGlobalScopeSwitched({
+          presetWritten,
+          presetName,
+          applied: presetWritten,
+          originalChatChanged: true,
+        });
+      }
       visualizer.recordGlobalTemplateSaved();
       if (globalTemplateResult.status === 'saved') {
         toastStore.success(`模板/结构已保存到全局预设：${globalTemplateResult.presetName}。`, { muteable: false });
+        flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+          toastStore.info(notice, { muteable: false, durationMs: 6000 });
+        });
       } else {
         toastStore.info('全局模板无变化。', { muteable: false });
       }
