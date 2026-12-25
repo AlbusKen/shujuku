@@ -1975,4 +1975,63 @@ describe('K5（步骤 3B-5）同名隐藏表恢复选择与未选中保护', () 
     expect(plan.candidateData.sheet_z_early).toBeUndefined();
     expect(plan.sheetChanges.filter(c => c.kind === 'introduction').map(c => c.sheetData.name)).toEqual(['最初人物']);
   });
+
+  it('重复导入同一模板时，仅在模板键占用者已被同模板另一张表按当前名精确认领时放行，且不把占用者表键写成别名', async () => {
+    const role = sheet('sheet_ren_wu_biao', '角色表', ['row_id', '名称'], '', [['1', '勇者']]);
+    const person = sheet('sheet_ren_wu_biao_alt', '人物表', ['row_id', '名称'], '', [['1', '路人']]);
+    delete role.sourceData.ddl;
+    delete person.sourceData.ddl;
+
+    const tplRole = sheet('sheet_jiao_se_biao', '角色表', ['row_id', '名称'], '', []);
+    const tplPerson = sheet('sheet_ren_wu_biao', '人物表', ['row_id', '名称'], '', []);
+    delete tplRole.sourceData.ddl;
+    delete tplPerson.sourceData.ddl;
+
+    // 占用者「角色表」(sheet_ren_wu_biao) 已被同模板另一张表按当前名精确认领 -> 放行
+    const allowed = await reconcileChatTemplate_ACU({
+      baselineData: state({ sheet_ren_wu_biao: role, sheet_ren_wu_biao_alt: person }),
+      templateData: state({ sheet_jiao_se_biao: tplRole, sheet_ren_wu_biao: tplPerson }),
+      destructiveChangeConfirmed: false,
+      storageMode: 'native',
+    });
+    expect(allowed.blockers).toEqual([]);
+    expect(allowed.candidateData.sheet_ren_wu_biao?.name).toBe('角色表');
+    expect(allowed.candidateData.sheet_ren_wu_biao_alt?.name).toBe('人物表');
+    expect(allowed.candidateData.sheet_ren_wu_biao_alt?.sourceData?.tableAliases || []).not.toContain('sheet_ren_wu_biao');
+
+    // 占用者「角色表」未被同模板其他表按当前名认领（只导入人物表）-> 仍阻断
+    const blocked = await reconcileChatTemplate_ACU({
+      baselineData: state({ sheet_ren_wu_biao: role, sheet_ren_wu_biao_alt: person }),
+      templateData: state({ sheet_ren_wu_biao: tplPerson }),
+      destructiveChangeConfirmed: false,
+      storageMode: 'native',
+    });
+    expect(blocked.blockers.join('\n')).toContain('无法唯一协调');
+  });
+
+  it('活跃表带有旧别名且新模板同时引入该别名同名的新表时，在本次新候选中去掉冲突别名并产出 rebase', async () => {
+    const role = sheet('sheet_ren_wu_biao', '角色表', ['row_id', '名称'], '', [['1', '勇者']]);
+    role.sourceData.tableAliases = ['人物表'];
+    delete role.sourceData.ddl;
+
+    const tplRole = sheet('sheet_jiao_se_biao', '角色表', ['row_id', '名称'], '', []);
+    const tplPerson = sheet('sheet_ren_wu_biao', '人物表', ['row_id', '名称'], '', []);
+    delete tplRole.sourceData.ddl;
+    delete tplPerson.sourceData.ddl;
+
+    const plan = await reconcileChatTemplate_ACU({
+      baselineData: state({ sheet_ren_wu_biao: role }),
+      templateData: state({ sheet_jiao_se_biao: tplRole, sheet_ren_wu_biao: tplPerson }),
+      destructiveChangeConfirmed: false,
+      storageMode: 'native',
+    });
+
+    expect(plan.blockers).toEqual([]);
+    expect(plan.candidateData.sheet_ren_wu_biao?.sourceData?.tableAliases || []).not.toContain('人物表');
+    expect(plan.sheetChanges.some(c => c.kind === 'rebase' && c.sheetKey === 'sheet_ren_wu_biao')).toBe(true);
+    const intro = plan.sheetChanges.find(c => c.kind === 'introduction');
+    expect(intro).toBeDefined();
+    expect(intro!.sheetKey).not.toBe('sheet_ren_wu_biao');
+    expect(intro!.sheetData.name).toBe('人物表');
+  });
 });

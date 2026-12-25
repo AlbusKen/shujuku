@@ -36,7 +36,7 @@ import {
   sanitizeScheduleSummaryMapV2_ACU,
   sanitizeSheetScheduleSummaryV2_ACU,
 } from './storage-frame-v2-root';
-import { reconcileRevealedSheetWithTemplate_ACU } from '../template/chat-template-reconciler';
+import { reconcileRevealedSheetWithTemplate_ACU, stripConflictingTableAliasesForTemplate_ACU } from '../template/chat-template-reconciler';
 import { assertSummaryVectorMirrorFrameInvariantsV2_ACU } from '../vector/summary-vector-mirror-resolver';
 import { scheduleSummaryVectorMirrorFlushAfterPersist_ACU } from '../vector/summary-vector-index-flush-queue';
 import { absorbOwnTableSave_ACU, getTableReplayGeneration_ACU } from '../../shared/table-replay-generation';
@@ -5891,6 +5891,40 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       });
     }
 
+
+    // 统一清理本次新写入 checkpoint 中与同模板其他活跃表当前名、表键或 uid 冲突的旧别名，
+    // 防止同模板两张表在回放时被 supersedeSameNameSheetForReplay_ACU 误合并；绝不修改旧记录。
+    const postCommitActiveSheets = {} as TableDataObject_ACU;
+    for (const [key, sheet] of Object.entries(activeReplayState)) {
+      if (!key.startsWith('sheet_') || !isObjectRecord_ACU(sheet)) continue;
+      if (hideSheetKeys.has(key) || deletedSheetKeys.includes(key)) continue;
+      postCommitActiveSheets[key] = deepClone_ACU(sheet) as Sheet_ACU;
+    }
+    for (const cp of checkpoints) {
+      if (cp.timeline?.kind === 'sheet_hide') continue;
+      if (cp.sheetKey.startsWith('sheet_') && isObjectRecord_ACU(cp.data)) {
+        postCommitActiveSheets[cp.sheetKey] = cp.data;
+      }
+    }
+    for (const change of requestedChanges) {
+      if (change.kind === 'operations' && change.sheetKey.startsWith('sheet_') && isObjectRecord_ACU(change.targetSheetData)) {
+        postCommitActiveSheets[change.sheetKey] = change.targetSheetData;
+      }
+    }
+    stripConflictingTableAliasesForTemplate_ACU(postCommitActiveSheets);
+
+    // 同一楼层上 hide / rebase 先于 reveal / introduction 落入事件流：
+    // 离开或已清理冲突别名的表先更新，避免后续 reveal/introduction 回放时撞上过时别名。
+    const timelineOrderRank = (cp: TableSheetCheckpointV2_ACU): number => {
+      switch (cp.timeline?.kind) {
+        case 'sheet_hide': return 0;
+        case 'sheet_rebase': return 1;
+        case 'sheet_reveal': return 2;
+        case 'sheet_introduction': return 3;
+        default: return 4;
+      }
+    };
+    checkpoints.sort((left, right) => timelineOrderRank(left) - timelineOrderRank(right));
 
     const operationChanges = requestedChanges.filter((change): change is Extract<TemplateSheetChange_ACU, { kind: 'operations' }> => change.kind === 'operations');
     const operations = operationChanges.flatMap(change => change.operations.map(operation => deepClone_ACU(operation)));

@@ -177,8 +177,17 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
     const matchedByName = baselineByName.get(canonicalName);
     const occupiedByKey = baselineData[templateEntry.key] as Sheet_ACU | undefined;
     if (matchedByName && occupiedByKey && matchedByName.key !== templateEntry.key) {
-      blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」的名称匹配当前聊天 key「${matchedByName.key}」，但模板 key「${templateEntry.key}」已被表「${occupiedByKey.name || templateEntry.key}」占用，无法唯一协调。`);
-      continue;
+      const occupiedCanonicalName = canonicalizeDisplayName_ACU(occupiedByKey.name);
+      const occupiedClaimedByAnotherTemplateSheet = Boolean(
+        occupiedCanonicalName
+        && occupiedCanonicalName !== canonicalName
+        && templateByName.has(occupiedCanonicalName)
+        && baselineByName.get(occupiedCanonicalName)?.key === templateEntry.key,
+      );
+      if (!occupiedClaimedByAnotherTemplateSheet) {
+        blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」的名称匹配当前聊天 key「${matchedByName.key}」，但模板 key「${templateEntry.key}」已被表「${occupiedByKey.name || templateEntry.key}」占用，无法唯一协调。`);
+        continue;
+      }
     }
     let previous = matchedByName;
     if (!previous) {
@@ -348,6 +357,20 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
     blockers.push(new PhysicalTableNameCollisionError_ACU(physicalCollisions).message);
   }
   if (blockers.length > 0) return emptyPlan_ACU(baselineData, audit, blockers);
+
+  // 同一模板里的两张表不得因旧别名/表键/uid 重叠而被回放合并为一张：
+  // 清理本次写入候选数据中与同模板其他表当前名、表键或 uid 冲突的旧别名（不改旧历史）。
+  const sanitizedAliasKeys = stripConflictingTableAliasesForTemplate_ACU(candidateData);
+  for (const key of matchedKeys) {
+    if (!sanitizedAliasKeys.has(key)) continue;
+    const beforeProjection = clone_ACU(baselineData[key]);
+    delete (beforeProjection as any)?.seedRows;
+    const afterProjection = clone_ACU(candidateData[key]);
+    delete (afterProjection as any)?.seedRows;
+    const changed = JSON.stringify(beforeProjection) !== JSON.stringify(afterProjection);
+    if (changed || mergedKeys.has(key)) rebaseKeys.add(key);
+    else rebaseKeys.delete(key);
+  }
 
   // 协调层已检查并排除的隐藏表（含本次切走隐藏的基线表）：仅通过内存字段传给提交层，
   // 防止提交层在 introduction 路径再把已被排除/不匹配的隐藏表按旧别名或物理表名唤醒。
@@ -653,6 +676,37 @@ function accumulateTableAliases_ACU(sheet: Sheet_ACU, before: Sheet_ACU, templat
   });
   if (normalized.length > 0) sheet.sourceData.tableAliases = normalized;
   else delete sheet.sourceData.tableAliases;
+}
+
+/**
+ * 清理同一模板内某张表携带的与另一张活跃表当前名、表键或 uid 冲突的旧别名。
+ * 仅修改传入的新候选/新 checkpoint 副本，绝不改写旧历史记录。
+ */
+export function stripConflictingTableAliasesForTemplate_ACU(data: TableDataObject_ACU): Set<string> {
+  const sheets = listSheets_ACU(data);
+  const changedKeys = new Set<string>();
+  if (sheets.length <= 1) return changedKeys;
+  for (const [sheetKey, sheet] of sheets) {
+    const existingAliases = getExplicitTableAliases_ACU(sheet);
+    if (existingAliases.length === 0) continue;
+    const otherIdentities = new Set<string>();
+    for (const [otherKey, otherSheet] of sheets) {
+      if (otherKey === sheetKey) continue;
+      for (const identity of [otherSheet.name, otherKey, otherSheet.uid]) {
+        const canonical = canonicalizeDisplayName_ACU(identity);
+        if (canonical) otherIdentities.add(canonical);
+      }
+    }
+    const filtered = existingAliases.filter(alias => !otherIdentities.has(canonicalizeDisplayName_ACU(alias)));
+    if (filtered.length === existingAliases.length) continue;
+    if (!sheet.sourceData || typeof sheet.sourceData !== 'object') {
+      sheet.sourceData = {} as Sheet_ACU['sourceData'];
+    }
+    if (filtered.length > 0) sheet.sourceData.tableAliases = filtered;
+    else delete sheet.sourceData.tableAliases;
+    changedKeys.add(sheetKey);
+  }
+  return changedKeys;
 }
 
 /**
