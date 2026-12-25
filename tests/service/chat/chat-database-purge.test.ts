@@ -281,5 +281,87 @@ describe('purgeCurrentChatDatabaseState_ACU', () => {
       expect(mocks.reloadProvider).not.toHaveBeenCalled();
       expect(sharedChat).toEqual(newChatSnapshot);
     });
+
+    it('B1：保存成功后在向量外置清理期间切到新聊天时，停止安全 GC、不删除新聊天世界书条目且不重建新聊天运行时', async () => {
+      const sharedChat: any[] = [{
+        is_user: false,
+        name: '艾莉丝',
+        mes: '原聊天首楼',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            summaryVectorIndexManifest: { indexId: 'v1', chatKey: 'chat-1', isolationKey: 'default', sourceTableKey: 'sheet_summary' },
+            storageFrame: { version: 2, summaryVectorIndexFrame: { sourceTableKey: 'sheet_mirror' } },
+          },
+        },
+      }];
+      mocks.chat = sharedChat;
+      mocks.worldbookAvailable.mockReturnValue(true);
+      mocks.getTarget.mockResolvedValue('new-chat-lorebook');
+      mocks.getEntries.mockResolvedValue([{ uid: 101, comment: 'TavernDB-ACU-WrapperStart' }]);
+      mocks.deleteVector.mockImplementationOnce(async () => {
+        mocks.chatIdentity = 'chat-2';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', mes: '新聊天首楼' });
+      });
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(true);
+      expect(result.cleanupWarnings?.join(' ')).toContain('聊天已切换');
+      expect(mocks.clearHotCache).toHaveBeenCalledWith({ chatKey: 'chat-1', isolationKey: 'default', sourceTableKey: 'sheet_mirror' });
+      expect(mocks.safeGc).not.toHaveBeenCalled();
+      expect(mocks.getTarget).not.toHaveBeenCalled();
+      expect(mocks.deleteEntries).not.toHaveBeenCalled();
+      expect(mocks.loadOrCreate).not.toHaveBeenCalled();
+      expect(mocks.reloadProvider).not.toHaveBeenCalled();
+    });
+
+    it('B1：保存成功后在读取世界书条目期间切到新聊天时，不删除新聊天绑定世界书条目且不重建新聊天运行时', async () => {
+      const sharedChat: any[] = [{
+        is_user: false,
+        name: '艾莉丝',
+        mes: '原聊天首楼',
+        TavernDB_ACU_Data: { sheet_0: {} },
+      }];
+      mocks.chat = sharedChat;
+      mocks.worldbookAvailable.mockReturnValue(true);
+      mocks.getTarget.mockResolvedValue('shared-lorebook');
+      mocks.getEntries.mockImplementationOnce(async () => {
+        mocks.chatIdentity = 'chat-2';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', mes: '新聊天首楼' });
+        return [{ uid: 202, comment: 'TavernDB-ACU-WrapperStart' }];
+      });
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(true);
+      expect(result.cleanupWarnings?.join(' ')).toContain('聊天已切换');
+      expect(mocks.deleteEntries).not.toHaveBeenCalled();
+      expect(mocks.loadOrCreate).not.toHaveBeenCalled();
+      expect(mocks.reloadProvider).not.toHaveBeenCalled();
+    });
+
+    it('B1：保存成功后在删除世界书条目返回期间切到新聊天时，外层不重建新聊天运行时', async () => {
+      const sharedChat: any[] = [{
+        is_user: false,
+        name: '艾莉丝',
+        mes: '原聊天首楼',
+        TavernDB_ACU_Data: { sheet_0: {} },
+      }];
+      mocks.chat = sharedChat;
+      mocks.worldbookAvailable.mockReturnValue(true);
+      mocks.getTarget.mockResolvedValue('old-lorebook');
+      mocks.getEntries.mockResolvedValue([{ uid: 303, comment: 'TavernDB-ACU-WrapperStart' }]);
+      mocks.deleteEntries.mockImplementationOnce(async () => {
+        mocks.chatIdentity = 'chat-2';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', mes: '新聊天首楼' });
+      });
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(true);
+      expect(result.cleanupWarnings?.join(' ')).toContain('聊天已切换');
+      expect(mocks.loadOrCreate).not.toHaveBeenCalled();
+      expect(mocks.reloadProvider).not.toHaveBeenCalled();
+    });
   });
 });
