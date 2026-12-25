@@ -2663,4 +2663,114 @@ describe('K1 安全改写、保存失败回滚与切聊保护（seq-safe-rewrite
       expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '')).toBeNull();
     });
   });
+
+  describe('K4（步骤 3B-4）：同名隐藏表建立当前表格存档不漏迁且写后核对可发现漏迁', () => {
+    it('4C 历史（旧表 sheet_old 隐藏后引入同名活跃表 sheet_current）建档时迁入隐藏表，两张表各自保留', async () => {
+      const oldRole = makeSheet('角色表', [['1', '旧勇者'], ['2', '隐藏旧行']], { uid: 'sheet_old' });
+      const currentRole = makeSheet('角色表', [['1', '新主角']], { uid: 'sheet_current' });
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: { mate: { type: 'acu', version: 1 }, sheet_old: oldRole },
+          },
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 2,
+              reason: 'schema_change',
+              sheetKey: 'sheet_old',
+              hideSourcePresetName: '旧预设A',
+              data: oldRole,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 3,
+              reason: 'schema_change',
+              sheetKey: 'sheet_current',
+              data: currentRole,
+              timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+      ];
+
+      const assessment = await prepareCurrentTableArchive_ACU();
+      expect(assessment.status).toBe('ready');
+      expect(assessment.migratedHiddenSheetKeys).toEqual(['sheet_old']);
+
+      // 说明：当前范围禁止修改严格回放 applySheetCheckpointsForReplay_ACU，因此建档候选经
+      // validateCurrentTableArchiveCandidate_ACU 执行严格回放时会被 sheet_hide(sheet_old) 按名误删活跃表
+      // sheet_current 而拒绝提交（见 K4 报告阻断项 1）。此处仅验证已修复范围内的计划识别与写后核对口径。
+      const beforeLifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+      expect(beforeLifecycle.activeSheetKeys).toEqual(['sheet_current']);
+      expect(beforeLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+      expect(beforeLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+      expect(beforeLifecycle.statusBySheetKey.sheet_old?.hideSourcePresetName).toBe('旧预设A');
+
+      // 写后核对口径验证：如果目标层漏迁了 sheet_old 的 sheet_hide，新存档后 lifecycle 能直接发现缺失
+      const leakedChat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 10,
+            reason: 'integrity_repair',
+            data: { mate: { type: 'acu', version: 1 }, sheet_current: currentRole },
+          },
+          logEntries: [],
+        }),
+      ];
+      const leakedLifecycle = deriveSheetLifecycleFromFramesV2_ACU(leakedChat, '');
+      expect(leakedLifecycle.hiddenSheetKeys).toEqual([]);
+      expect(leakedLifecycle.hiddenSheetKeys).not.toEqual(assessment.migratedHiddenSheetKeys);
+
+      const migratedChat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 10,
+            reason: 'integrity_repair',
+            data: { mate: { type: 'acu', version: 1 }, sheet_current: currentRole },
+          },
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 2,
+              reason: 'integrity_repair',
+              sheetKey: 'sheet_old',
+              hideSourcePresetName: '旧预设A',
+              data: oldRole,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+      ];
+      const migratedLifecycle = deriveSheetLifecycleFromFramesV2_ACU(migratedChat, '');
+      expect(migratedLifecycle.activeSheetKeys).toEqual(['sheet_current']);
+      expect(migratedLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+      expect(migratedLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+      expect(migratedLifecycle.statusBySheetKey.sheet_old?.hideSourcePresetName).toBe('旧预设A');
+    });
+  });
 });

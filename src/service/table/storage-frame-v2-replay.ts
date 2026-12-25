@@ -987,18 +987,27 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   const chat = Array.isArray(chatArg) ? chatArg : [];
   const { frameRefs, transitionRef } = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
   const statusBySheetKey: Record<string, TableSheetLifecycleEntryV2_ACU> = {};
-  const lifecycleSheets = {} as TableDataObject_ACU;
+  // 同名归并池只存放当前处于 active 状态的表：已隐藏表或被 full 快照淘汰的表立即移出，
+  // 防止不同表键的同名活跃表覆盖隐藏条目，也防止迁移来的同名隐藏事件反杀活跃表。
+  const activeLifecycleSheets = {} as TableDataObject_ACU;
   const identity = createReplayIdentityMergeContext_ACU(null);
-  const resolveLifecycleKey = (sheetKey: string, sheet: Sheet_ACU): string => {
+  const resolveActiveLifecycleKey = (sheetKey: string, sheet: Sheet_ACU): string => {
     const definition = deepClone_ACU(sheet);
+    const redirectedKey = redirectReplaySheetKey_ACU(identity, sheetKey);
     const key = supersedeSameNameSheetForReplay_ACU(
-      lifecycleSheets, redirectReplaySheetKey_ACU(identity, sheetKey), definition,
+      activeLifecycleSheets, redirectedKey, definition,
       identity, 'lifecycle', undefined, undefined, 'structure',
     );
-    lifecycleSheets[key] = definition;
+    activeLifecycleSheets[key] = definition;
     if (sheetKey !== key) registerReplayKeyRedirect_ACU(identity, sheetKey, key);
     for (const alias of identity.keyRedirects.keys()) {
-      if (alias !== key) delete statusBySheetKey[alias];
+      if (alias !== key && statusBySheetKey[alias]?.status !== 'hidden') {
+        delete statusBySheetKey[alias];
+      }
+    }
+    // 被激活的 sheetKey 本身若此前为 hidden 且此次并入既有活跃表，撤销其自身旧 hidden 条目。
+    if (sheetKey !== key && statusBySheetKey[sheetKey]?.status === 'hidden') {
+      delete statusBySheetKey[sheetKey];
     }
     return key;
   };
@@ -1009,7 +1018,7 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   if (transitionRef) {
     for (const sheetKey of Object.keys(transitionRef.checkpoint.data)) {
       if (!sheetKey.startsWith('sheet_')) continue;
-      const key = resolveLifecycleKey(sheetKey, transitionRef.checkpoint.data[sheetKey] as Sheet_ACU);
+      const key = resolveActiveLifecycleKey(sheetKey, transitionRef.checkpoint.data[sheetKey] as Sheet_ACU);
       statusBySheetKey[key] = {
         status: 'active',
         lastTimelineKind: 'sheet_introduction',
@@ -1030,8 +1039,8 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   if (!transitionRef && baseFrameIndex > 0) {
     // full 快照对 active 集合权威，对 hidden 集合不权威：hide 的数据按设计只存在于
     // hide checkpoint，不进 full checkpoint.data。基底之前因此只回收 hide 证据
-    // （含 restoreSourceData，compaction 迁移隐藏表依赖它），其余历史痕迹一律丢弃。
-    collectHiddenLifecycleEntriesBeforeBase_ACU(frameRefs, baseFrameIndex, statusBySheetKey, resolveLifecycleKey);
+    // （含 restoreSourceData，compaction 迁移隐藏表依赖它），不参与活跃表同名归并。
+    collectHiddenLifecycleEntriesBeforeBase_ACU(frameRefs, baseFrameIndex, statusBySheetKey);
   }
 
   for (let frameIndex = Math.max(0, baseFrameIndex); frameIndex < frameRefs.length; frameIndex += 1) {
@@ -1052,13 +1061,14 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
     if (checkpointData && typeof checkpointData === 'object' && !Array.isArray(checkpointData)) {
       const keys = new Map(Object.keys(checkpointData)
         .filter(key => key.startsWith('sheet_') && checkpointData[key] && typeof checkpointData[key] === 'object')
-        .map(key => [key, resolveLifecycleKey(key, checkpointData[key])]));
+        .map(key => [key, resolveActiveLifecycleKey(key, checkpointData[key])]));
       const presentKeys = new Set(keys.values());
       if (frameCheckpoint.kind === 'full') {
         for (const [sheetKey, entry] of Object.entries(statusBySheetKey)) {
           if (entry.status !== 'active') continue;
           if (presentKeys.has(sheetKey)) continue;
           delete statusBySheetKey[sheetKey];
+          delete activeLifecycleSheets[sheetKey];
         }
       }
       for (const sheetKey of presentKeys) {
@@ -1081,14 +1091,20 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
         && typeof perSheetCheckpoints === 'object' && !Array.isArray(perSheetCheckpoints)) {
         for (const sheetKey of Object.keys(perSheetCheckpoints)) {
           if (sheetKey.startsWith('sheet_')) {
-            statusBySheetKey[redirectReplaySheetKey_ACU(identity, sheetKey)] = { status: 'indeterminate' };
+            const targetKey = redirectReplaySheetKey_ACU(identity, sheetKey);
+            delete activeLifecycleSheets[targetKey];
+            statusBySheetKey[targetKey] = { status: 'indeterminate' };
           }
         }
       }
       if (Array.isArray(frame.sheetTimelineEvents)) {
         for (const event of frame.sheetTimelineEvents) {
           const key = event?.checkpoint?.sheetKey;
-          if (typeof key === 'string' && key.startsWith('sheet_')) statusBySheetKey[redirectReplaySheetKey_ACU(identity, key)] = { status: 'indeterminate' };
+          if (typeof key === 'string' && key.startsWith('sheet_')) {
+            const targetKey = redirectReplaySheetKey_ACU(identity, key);
+            delete activeLifecycleSheets[targetKey];
+            statusBySheetKey[targetKey] = { status: 'indeterminate' };
+          }
         }
       }
       sawIndeterminateFrame = true;
@@ -1101,7 +1117,7 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
       const { sheetKey } = checkpoint;
       if (!sheetKey.startsWith('sheet_')) continue;
       if (checkpoint.timeline !== undefined) continue;
-      statusBySheetKey[resolveLifecycleKey(sheetKey, checkpoint.data)] = {
+      statusBySheetKey[resolveActiveLifecycleKey(sheetKey, checkpoint.data)] = {
         status: 'active',
         lastTimelineKind: 'sheet_introduction',
         lastTimelineMessageIndex: ref.messageIndex,
@@ -1117,6 +1133,7 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
       if (!sheetKey.startsWith('sheet_')) continue;
       const timeline = checkpoint.timeline!;
       if (timeline.afterSeq === undefined || !Number.isInteger(timeline.afterSeq) || timeline.afterSeq < 0) {
+        delete activeLifecycleSheets[redirectReplaySheetKey_ACU(identity, sheetKey)];
         statusBySheetKey[sheetKey] = { status: 'indeterminate' };
         sawIndeterminateFrame = true;
         continue;
@@ -1128,11 +1145,23 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
         lastTimelineMessageIndex: ref.messageIndex,
         lastTimelineAfterSeq: timeline.afterSeq,
       };
-      if (kind === 'sheet_hide' && checkpoint.data && typeof checkpoint.data === 'object' && !Array.isArray(checkpoint.data)) {
-        entry.restoreSourceData = deepClone_ACU(checkpoint.data);
-        attachHideProvenance_ACU(entry, checkpoint);
+      if (kind === 'sheet_hide') {
+        if (checkpoint.data && typeof checkpoint.data === 'object' && !Array.isArray(checkpoint.data)) {
+          entry.restoreSourceData = deepClone_ACU(checkpoint.data);
+          attachHideProvenance_ACU(entry, checkpoint);
+        }
+        // hide 只隐藏当前活跃表中对应表键（含已登记重定向）的表；若不对应任何当前活跃表
+        // （如压缩/建档迁移来的同名旧表 hide），按自身表键单独记为 hidden，不并入同名活跃表。
+        const redirectedKey = redirectReplaySheetKey_ACU(identity, sheetKey);
+        const targetKey = Object.prototype.hasOwnProperty.call(activeLifecycleSheets, redirectedKey)
+          || statusBySheetKey[redirectedKey]?.status === 'hidden'
+          ? redirectedKey
+          : sheetKey;
+        delete activeLifecycleSheets[targetKey];
+        statusBySheetKey[targetKey] = entry;
+      } else {
+        statusBySheetKey[resolveActiveLifecycleKey(sheetKey, checkpoint.data)] = entry;
       }
-      statusBySheetKey[resolveLifecycleKey(sheetKey, checkpoint.data)] = entry;
     }
   }
 
@@ -1152,6 +1181,7 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   neverSeenSheetKeys.sort();
 
   for (const [alias] of identity.keyRedirects) {
+    if (statusBySheetKey[alias]?.status === 'hidden') continue;
     const entry = statusBySheetKey[redirectReplaySheetKey_ACU(identity, alias)];
     if (entry) statusBySheetKey[alias] = entry;
   }
@@ -1196,7 +1226,6 @@ function collectHiddenLifecycleEntriesBeforeBase_ACU(
   frameRefs: V2FrameRef_ACU[],
   baseFrameIndex: number,
   statusBySheetKey: Record<string, TableSheetLifecycleEntryV2_ACU>,
-  resolveKey: (sheetKey: string, sheet: Sheet_ACU) => string,
 ): void {
   for (let index = 0; index < baseFrameIndex; index += 1) {
     const ref = frameRefs[index];
@@ -1212,7 +1241,7 @@ function collectHiddenLifecycleEntriesBeforeBase_ACU(
     }
     for (const checkpoint of getValidatedTimelineCheckpointsForFrame_ACU(validatedCheckpoints)) {
       if (!checkpoint.sheetKey.startsWith('sheet_')) continue;
-      const sheetKey = resolveKey(checkpoint.sheetKey, checkpoint.data);
+      const sheetKey = checkpoint.sheetKey;
       const timeline = checkpoint.timeline!;
       if (timeline.kind !== 'sheet_hide') {
         delete statusBySheetKey[sheetKey];

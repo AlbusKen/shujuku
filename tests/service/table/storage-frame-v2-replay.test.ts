@@ -6676,3 +6676,243 @@ describe('onEntryApplied', () => {
     });
   });
 });
+
+describe('deriveSheetLifecycleFromFramesV2_ACU：同名隐藏表与活跃表并存（K4 / 步骤 3B-4）', () => {
+  const makeRoleSheet = (sheetKey: string, rows: string[][], extras: Record<string, any> = {}) => ({
+    uid: sheetKey,
+    name: '角色表',
+    content: [['row_id', '姓名'], ...rows],
+    sourceData: {},
+    updateConfig: {},
+    exportConfig: {},
+    orderNo: 0,
+    ...extras,
+  });
+
+  const makeAiFrame = (storageFrame: any) => ({
+    is_user: false,
+    TavernDB_ACU_IsolatedData: {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: { version: 2, logEntries: [], ...storageFrame },
+      },
+    },
+  });
+
+  it('4B：第 0 楼 sheet_old 隐藏后，第 1 楼 full checkpoint 仅含同名 sheet_current，两张表按各自表键保留', () => {
+    const oldSheet = makeRoleSheet('sheet_old', [['1', '旧勇者'], ['2', '隐藏独有行']]);
+    const currentSheet = makeRoleSheet('sheet_current', [['1', '新勇者']]);
+    const chat = [
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_old: oldSheet },
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_old',
+            hideSourcePresetName: '旧预设',
+            data: oldSheet,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }),
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 10,
+          reason: 'compaction',
+          data: { mate: { type: 'acu', version: 1 }, sheet_current: currentSheet },
+        },
+      }),
+    ];
+
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, '');
+    expect(lifecycle.activeSheetKeys).toEqual(['sheet_current']);
+    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+    expect(lifecycle.indeterminateSheetKeys).toEqual([]);
+    expect(lifecycle.statusBySheetKey.sheet_current?.status).toBe('active');
+    expect(lifecycle.statusBySheetKey.sheet_old?.status).toBe('hidden');
+    expect(lifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldSheet.content);
+    expect(lifecycle.statusBySheetKey.sheet_old?.hideSourcePresetName).toBe('旧预设');
+  });
+
+  it('4C：第 0 楼 sheet_old，第 1 楼隐藏，第 2 楼 sheet_introduction 引入同名 sheet_current，两张表按各自表键保留', () => {
+    const oldSheet = makeRoleSheet('sheet_old', [['1', '旧勇者'], ['2', '旧支线']]);
+    const currentSheet = makeRoleSheet('sheet_current', [['1', '新主角']]);
+    const chat = [
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_old: oldSheet },
+        },
+      }),
+      makeAiFrame({
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_old',
+            data: oldSheet,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }),
+      makeAiFrame({
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'schema_change',
+            sheetKey: 'sheet_current',
+            data: currentSheet,
+            timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+          },
+        }],
+      }),
+    ];
+
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, '');
+    expect(lifecycle.activeSheetKeys).toEqual(['sheet_current']);
+    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+    expect(lifecycle.statusBySheetKey.sheet_current?.status).toBe('active');
+    expect(lifecycle.statusBySheetKey.sheet_old?.status).toBe('hidden');
+    expect(lifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldSheet.content);
+  });
+
+  it('反方向同帧：同一帧 full checkpoint 含活跃 sheet_current 且同帧含迁移来的 sheet_hide(sheet_old)，活跃表不被反标为隐藏', () => {
+    const oldSheet = makeRoleSheet('sheet_old', [['1', '旧勇者']]);
+    const currentSheet = makeRoleSheet('sheet_current', [['1', '当前活跃勇者']]);
+    const chat = [
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 10,
+          reason: 'compaction',
+          data: { mate: { type: 'acu', version: 1 }, sheet_current: currentSheet },
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'compaction',
+            sheetKey: 'sheet_old',
+            data: oldSheet,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }),
+    ];
+
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, '');
+    expect(lifecycle.activeSheetKeys).toEqual(['sheet_current']);
+    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+    expect(lifecycle.statusBySheetKey.sheet_current?.status).toBe('active');
+    expect(lifecycle.statusBySheetKey.sheet_old?.status).toBe('hidden');
+    expect(lifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldSheet.content);
+  });
+
+  it('同一表键隐藏后经 sheet_reveal 或 full checkpoint 重新启用仍变回 active，不残留 hidden', () => {
+    const oldSheet = makeRoleSheet('sheet_old', [['1', '离开数据']]);
+    const chat = [
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_old: oldSheet },
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_old',
+            data: oldSheet,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }),
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 5,
+          reason: 'compaction',
+          data: { mate: { type: 'acu', version: 1 }, sheet_old: oldSheet },
+        },
+      }),
+    ];
+
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, '');
+    expect(lifecycle.activeSheetKeys).toEqual(['sheet_old']);
+    expect(lifecycle.hiddenSheetKeys).toEqual([]);
+    expect(lifecycle.statusBySheetKey.sheet_old?.status).toBe('active');
+  });
+
+  it('活跃表间同名归并时，收尾别名回填不覆盖独立存在的隐藏表条目', () => {
+    const oldHidden = makeRoleSheet('sheet_old', [['1', '旧隐藏行']]);
+    const activeA = makeRoleSheet('sheet_a', [['1', '活跃A']]);
+    const activeB = makeRoleSheet('sheet_b', [['1', '活跃B']]);
+    const chat = [
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_old: oldHidden },
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_old',
+            data: oldHidden,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }),
+      makeAiFrame({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 3,
+          reason: 'init',
+          data: { mate: { type: 'acu', version: 1 }, sheet_a: activeA },
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 4,
+            reason: 'schema_change',
+            sheetKey: 'sheet_b',
+            data: activeB,
+            timeline: { kind: 'sheet_rebase', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }),
+    ];
+
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, '');
+    expect(lifecycle.activeSheetKeys).toEqual(['sheet_a']);
+    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+    expect(lifecycle.statusBySheetKey.sheet_a?.status).toBe('active');
+    expect(lifecycle.statusBySheetKey.sheet_b?.status).toBe('active');
+    expect(lifecycle.statusBySheetKey.sheet_old?.status).toBe('hidden');
+    expect(lifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldHidden.content);
+  });
+});
