@@ -4752,3 +4752,430 @@ describe('K3A 增量复核收敛：严格回放优先与 7 项阻断回归', () 
     expect(diagStable.sheetsByKey.sheet_2.data?.content).toEqual([['row_id', 'name'], ['1', 'C1改']]);
   });
 });
+
+describe('K3A 总体对照用例：三段混合历史全字段对照、单表插坏对照与坏帧拦截', () => {
+  beforeEach(() => {
+    resetHarness();
+  });
+
+  const extractFullTable = (data: Record<string, any> | null | undefined, keys?: readonly string[]) => {
+    const out: Record<string, any> = { mate: data?.mate };
+    const targetKeys = keys
+      ? [...keys].filter(k => k.startsWith('sheet_')).sort()
+      : Object.keys(data || {}).filter(k => k.startsWith('sheet_')).sort();
+    for (const key of targetKeys) {
+      if (!data?.[key]) continue;
+      out[key] = {
+        uid: data[key].uid,
+        name: data[key].name,
+        content: data[key].content,
+        orderNo: data[key].orderNo,
+        sourceData: data[key].sourceData,
+        updateConfig: data[key].updateConfig,
+        exportConfig: data[key].exportConfig,
+      };
+    }
+    return out;
+  };
+
+  it('混合历史 A（换表 data_replace + 隐藏 + 0 行清空 + row_upsert/meta_update）：全字段与严格回放一致；单表插坏后完好表与去坏严格回放一致', async () => {
+    const buildHistoryA = (withSingleTableBad: boolean) => [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: {
+            mate: { type: 'acu', version: 1, customTag: 'history-a' },
+            sheet_bag: makeSheet('背包', [['1', '木剑']], {
+              uid: 'bag_uid',
+              orderNo: 0,
+              sourceData: { note: 'bag-init' },
+              updateConfig: { contextDepth: 4, updateFrequency: 2, batchSize: 3, skipFloors: 0, groupId: 1 },
+              exportConfig: { format: 'md' },
+            }),
+            sheet_old_quest: makeSheet('旧任务', [['1', '旧线']], { uid: 'old_q', orderNo: 1 }),
+            sheet_secret: makeSheet('秘境', [['1', '禁地']], { uid: 'sec_uid', orderNo: 2 }),
+          } as any,
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 1.5,
+            reason: 'schema_change',
+            sheetKey: 'sheet_secret',
+            hideSourcePresetName: '预设A',
+            data: makeSheet('秘境', [['1', '禁地']], { uid: 'sec_uid', orderNo: 2 }),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+        logEntries: [{
+          seq: 1,
+          entryId: 'mix-a-replace',
+          createdAt: 2,
+          source: 'import',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_bag', 'sheet_quest_v2'],
+          changedSheetKeys: ['sheet_bag', 'sheet_quest_v2'],
+          operations: [{
+            kind: 'data_replace',
+            reason: 'import',
+            data: {
+              mate: { type: 'acu', version: 1, customTag: 'history-a-v2' },
+              sheet_bag: makeSheet('背包', [['1', '精铁剑']], {
+                uid: 'bag_uid_v2',
+                orderNo: 0,
+                sourceData: { note: 'bag-v2' },
+                updateConfig: { contextDepth: 6, updateFrequency: 1, batchSize: 4, skipFloors: 1, groupId: 2 },
+                exportConfig: { format: 'json', enabled: true },
+              }),
+              sheet_quest_v2: makeSheet('新任务', [['1', '主线A']], {
+                uid: 'quest_v2_uid',
+                orderNo: 1,
+                sourceData: { note: 'quest-v2' },
+                exportConfig: { format: 'csv' },
+              }),
+            } as any,
+          }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'mix-a-floor2',
+          createdAt: 3,
+          source: 'manual_edit',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_bag', 'sheet_quest_v2'],
+          changedSheetKeys: ['sheet_bag', 'sheet_quest_v2'],
+          operations: [
+            {
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_quest_v2',
+              sheet: makeSheet('新任务', [], {
+                uid: 'quest_v2_uid',
+                orderNo: 1,
+                sourceData: { note: 'quest-cleared' },
+                exportConfig: { format: 'csv' },
+              }),
+            },
+            ...(withSingleTableBad
+              ? [{ kind: 'row_upsert' as const, sheetKey: 'sheet_quest_v2', rowId: '2', cells: 'BAD_QUEST_ROW' as any }]
+              : []),
+            { kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '治疗药水'] },
+            { kind: 'meta_update', sheetKey: 'sheet_bag', meta: { exportConfig: { format: 'yaml', enabled: true } } },
+          ],
+        }],
+      }),
+    ];
+
+    // 1) 无坏记录：与严格回放全字段一致
+    h.chat = buildHistoryA(false);
+    const strictClean = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    const diagClean = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(strictClean).not.toBeNull();
+    expect(diagClean.overallStatus).toBe('all_complete');
+    expect(diagClean.scan.atOrAfterRootUnreadableCount).toBe(0);
+    expect(extractFullTable(diagClean.usableActiveTableData)).toEqual(extractFullTable(strictClean!.data));
+    expect(diagClean.hiddenSheetKeys).toEqual(['sheet_secret']);
+
+    // 2) 插入仅影响 sheet_quest_v2 的单表坏记录：complete 表（sheet_bag）与去掉坏记录后的严格回放全字段一致
+    resetHarness();
+    h.chat = buildHistoryA(true);
+    const diagBroken = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagBroken.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(diagBroken.completeSheetKeys.sort()).toEqual(['sheet_bag', 'sheet_secret']);
+    expect(diagBroken.partialSheetKeys).toEqual(['sheet_quest_v2']);
+    expect(extractFullTable(diagBroken.usableActiveTableData, ['sheet_bag'])).toEqual(
+      extractFullTable(strictClean!.data, ['sheet_bag']),
+    );
+  });
+
+  it('混合历史 B（同名改名归并 + perSheetCheckpoints + SQL ALTER/CREATE/DROP/MATERIALIZED + legacy patch）：全字段与严格回放一致；单表插坏后完好表与去坏严格回放一致', async () => {
+    const buildHistoryB = (withSingleTableBad: boolean) => [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_hero: makeSheet('角色表', [['1', '剑士']], {
+              uid: 'hero_0',
+              orderNo: 0,
+              sourceData: { note: 'hero-init' },
+              exportConfig: { format: 'md' },
+            }),
+            sheet_inv: makeSqlSheet('invtbl', 'invtbl', [['1', '旧剑']], {
+              uid: 'inv_0',
+              orderNo: 1,
+              exportConfig: { format: 'json' },
+            }),
+            sheet_log: makeSheet('战报', [['1', '开局']], {
+              uid: 'log_0',
+              orderNo: 2,
+              updateConfig: { contextDepth: 2, updateFrequency: 1, batchSize: 2, skipFloors: 0, groupId: 3 },
+            }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'mix-b-floor1',
+          createdAt: 2,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_hero_old', 'sheet_inv'],
+          changedSheetKeys: ['sheet_hero_old', 'sheet_inv'],
+          operations: [
+            {
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_hero_old',
+              sheet: makeSheet('角色表', [['1', '剑士']], { uid: 'hero_old', orderNo: 0, sourceData: { note: 'hero-init' }, exportConfig: { format: 'md' } }),
+            },
+            {
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_inv',
+              tableName: 'invtbl',
+              statements: [
+                "WITH src AS MATERIALIZED (SELECT 2 AS id, '秘银剑' AS nm) INSERT INTO invtbl (row_id, name) SELECT id, nm FROM src",
+              ],
+            },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        perSheetCheckpoints: {
+          sheet_hero_old: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'manual',
+            sheetKey: 'sheet_hero_old',
+            data: makeSheet('角色表', [['2', '弓手']], { uid: 'hero_old', orderNo: 0, sourceData: { note: 'hero-init' }, exportConfig: { format: 'md' } }),
+          },
+        },
+        logEntries: [{
+          seq: 1,
+          entryId: 'mix-b-floor2-sql',
+          createdAt: 3.5,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_inv'],
+          changedSheetKeys: ['sheet_inv'],
+          operations: [{
+            kind: 'sql_batch',
+            statements: [
+              'ALTER TABLE invtbl RENAME TO invtbl_tmp',
+              'CREATE TABLE invtbl (row_id INTEGER PRIMARY KEY, name TEXT)',
+              'INSERT INTO invtbl (row_id, name) SELECT row_id, name FROM invtbl_tmp',
+              'DROP TABLE invtbl_tmp',
+            ],
+          }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'mix-b-floor3-legacy',
+          createdAt: 4,
+          source: 'manual_edit',
+          targetMessageIndex: 3,
+          aiFloor: 4,
+          filledSheetKeys: ['sheet_log'],
+          changedSheetKeys: ['sheet_log'],
+          patches: withSingleTableBad
+            ? [{ kind: 'row_upsert', sheetKey: 'sheet_log', rowId: '2', cells: 'BAD_LOG_PATCH' as any }]
+            : [{ kind: 'row_upsert', sheetKey: 'sheet_log', rowId: '2', cells: ['2', '首胜'] }],
+        }],
+      }),
+    ];
+
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = buildHistoryB(false);
+    const strictClean = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    const diagClean = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(strictClean).not.toBeNull();
+    expect(diagClean.overallStatus).toBe('all_complete');
+    expect(diagClean.scan.atOrAfterRootUnreadableCount).toBe(0);
+    expect(extractFullTable(diagClean.usableActiveTableData)).toEqual(extractFullTable(strictClean!.data));
+
+    resetHarness();
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = buildHistoryB(true);
+    const diagBroken = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagBroken.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(diagBroken.completeSheetKeys.sort()).toEqual(['sheet_hero', 'sheet_inv']);
+    expect(diagBroken.partialSheetKeys).toEqual(['sheet_log']);
+    expect(extractFullTable(diagBroken.usableActiveTableData, ['sheet_hero', 'sheet_inv'])).toEqual(
+      extractFullTable(strictClean!.data, ['sheet_hero', 'sheet_inv']),
+    );
+  });
+
+  it('混合历史 C（DSL + SQL + 隐藏 + 0 行清空 + 坏存储帧拦截）：全字段与严格回放一致；单表插坏后完好表一致；附加坏存储帧时严格回放不报错但扫描仍报坏', async () => {
+    const stableGuide = makeTableData({
+      sheet_0: makeSheet('装备', [], { uid: 'eq_0', orderNo: 0 }),
+      sheet_1: makeSheet('技能', [], { uid: 'sk_0', orderNo: 1 }),
+      sheet_2: makeSqlSheet('achvtbl', 'achvtbl', [], { uid: 'ac_0', orderNo: 2 }),
+    });
+    const buildHistoryC = (opts: { corruptSheet1?: boolean; appendCorruptFrame?: boolean } = {}) => {
+      const msgs: any[] = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: makeTableData({
+              sheet_0: makeSheet('装备', [['1', '皮甲']], { uid: 'eq_0', orderNo: 0, exportConfig: { format: 'md' } }),
+              sheet_1: makeSheet('技能', [['1', '火球']], { uid: 'sk_0', orderNo: 1, exportConfig: { format: 'txt' } }),
+              sheet_2: makeSqlSheet('achvtbl', 'achvtbl', [['1', '初出茅庐']], { uid: 'ac_0', orderNo: 2 }),
+            }),
+          },
+          logEntries: [],
+        }, {}, {
+          TavernDB_ACU_ScopedConfig: {
+            version: 1,
+            template: {
+              '': {
+                mode: 'chat_override',
+                isolationKey: '',
+                templateStr: JSON.stringify(stableGuide),
+                guideData: stableGuide,
+              },
+            },
+          },
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [{
+            seq: 1,
+            entryId: 'mix-c-floor1',
+            createdAt: 2,
+            source: 'manual_fill',
+            targetMessageIndex: 1,
+            aiFloor: 2,
+            filledSheetKeys: ['sheet_0', 'sheet_1', 'sheet_2'],
+            changedSheetKeys: ['sheet_0', 'sheet_1', 'sheet_2'],
+            operations: [
+              { kind: 'table_edit_dsl', text: 'insertRow(0, {"0":"锁甲"})\nupdateRow(1, 0, {"0":"大火球"})' },
+              {
+                kind: 'sql_sheet_batch',
+                sheetKey: 'sheet_2',
+                tableName: 'achvtbl',
+                statements: ["INSERT INTO achvtbl (row_id, name) VALUES (2, '屠龙者')"],
+              },
+              ...(opts.corruptSheet1
+                ? [{ kind: 'row_upsert' as const, sheetKey: 'sheet_1', rowId: '2', cells: 'BAD_SKILL' as any }]
+                : []),
+            ],
+          }],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 2.5,
+              reason: 'schema_change',
+              sheetKey: 'sheet_2',
+              hideSourcePresetName: '预设C',
+              data: makeSqlSheet('achvtbl', 'achvtbl', [['1', '初出茅庐'], ['2', '屠龙者']], { uid: 'ac_0', orderNo: 2 }),
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 2, afterSeq: 0 },
+            },
+          }],
+          logEntries: [{
+            seq: 1,
+            entryId: 'mix-c-floor2',
+            createdAt: 3,
+            source: 'manual_fill',
+            targetMessageIndex: 2,
+            aiFloor: 3,
+            filledSheetKeys: ['sheet_0'],
+            changedSheetKeys: ['sheet_0'],
+            operations: [
+              { kind: 'sheet_replace', sheetKey: 'sheet_0', sheet: makeSheet('装备', [], { uid: 'eq_0', orderNo: 0, exportConfig: { format: 'md' } }) },
+              { kind: 'table_edit_dsl', text: 'insertRow(0, {"0":"龙鳞甲"})' },
+            ],
+          }],
+        }),
+      ];
+      if (opts.appendCorruptFrame) {
+        msgs.push(aiMsg('SILENT_CORRUPT_FRAME' as any));
+      }
+      return msgs;
+    };
+
+    // 1) 无坏记录：与严格回放全字段一致
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = buildHistoryC();
+    const strictClean = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    const diagClean = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(strictClean).not.toBeNull();
+    expect(diagClean.overallStatus).toBe('all_complete');
+    expect(diagClean.scan.atOrAfterRootUnreadableCount).toBe(0);
+    expect(extractFullTable(diagClean.usableActiveTableData)).toEqual(extractFullTable(strictClean!.data));
+    expect(diagClean.hiddenSheetKeys).toEqual(['sheet_2']);
+
+    // 2) 插入仅影响 sheet_1 的单表坏记录：complete 表（sheet_0）与去坏严格回放一致
+    resetHarness();
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = buildHistoryC({ corruptSheet1: true });
+    const diagBroken = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagBroken.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(diagBroken.completeSheetKeys.sort()).toEqual(['sheet_0', 'sheet_2']);
+    expect(diagBroken.partialSheetKeys).toEqual(['sheet_1']);
+    expect(extractFullTable(diagBroken.usableActiveTableData, ['sheet_0'])).toEqual(
+      extractFullTable(strictClean!.data, ['sheet_0']),
+    );
+
+    // 3) 起点之后附加坏存储帧：严格回放跳过坏帧不报错，但扫描仍必须报坏且不得返回 all_complete
+    resetHarness();
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = buildHistoryC({ appendCorruptFrame: true });
+    const strictWithCorruptFrame = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(strictWithCorruptFrame).not.toBeNull();
+    const diagWithCorruptFrame = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagWithCorruptFrame.overallStatus).not.toBe('all_complete');
+    expect(diagWithCorruptFrame.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(diagWithCorruptFrame.scan.records[0]).toMatchObject({
+      messageIndex: 3,
+      aiFloor: 4,
+      artifactKind: 'storage_frame',
+      attribution: 'unattributable',
+    });
+  });
+});
