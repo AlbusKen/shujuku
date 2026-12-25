@@ -105,6 +105,12 @@ vi.mock('../../src/service/runtime/template-vars/name-mapper', () => ({
   publishGlobalNameMapperForDDLs_ACU: h.publishNameMapper,
   publishGlobalNameMapperEmptySchema_ACU: h.publishEmptySchema,
   releaseGlobalNameMapperForOwner_ACU: h.releaseNameMapper,
+  getGlobalNameMapperState_ACU: vi.fn(() => ({ status: 'bound', mapper: null })),
+  translateSqlIdentifiers_ACU: vi.fn((sql: string) => sql),
+}));
+
+vi.mock('../../src/presentation/triggers/update-process', () => ({
+  refreshMergedDataAndNotifyWithUI_ACU: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('../../src/service/template/chat-scope', () => ({
@@ -141,6 +147,9 @@ import {
 import { runSqliteRuntimeMutationCommit_ACU } from '../../src/service/table/table-update-commit';
 import { createTableFillStagingSession_ACU } from '../../src/service/table/table-fill-staging-session';
 import { createTableFillStagingRunContext_ACU } from '../../src/service/table/table-fill-boundary-staging';
+import { createSqlApi } from '../../src/presentation/bootstrap/api-groups/sql-api';
+import { SyncBridge } from '../../src/data/sqlite/sync-bridge';
+import { SqliteEngine } from '../../src/data/sqlite/sqlite-engine';
 
 let realSqlJsPromise: Promise<any> | null = null;
 async function getRealSqlJs() {
@@ -630,5 +639,306 @@ describe('2C 真实调用方 wasm 崩溃恢复', () => {
     expect(h.publishNameMapper).not.toHaveBeenCalled();
     expect(h.persistCalls).toHaveLength(0);
     await session.discard();
+  });
+
+  it('必改 1a：有 skipChatSave 改动时 staging 隔离实例崩溃，随后共享 provider 的下一次操作仍带回该改动', async () => {
+    let crashStaging = false;
+    const rt1 = await createWrappedRealRuntime({
+      onRun: (sql) => {
+        if (crashStaging && sql.includes('触发隔离崩溃')) {
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        }
+      },
+    });
+    const rt2 = await createWrappedRealRuntime();
+    h.initSqlJs.mockResolvedValueOnce(rt1).mockResolvedValueOnce(rt2);
+
+    await ensureStorageProviderReady_ACU();
+    // 1. 共享实例先做一次 skipChatSave=true 写入（聊天里仍只有 '初始铁剑'）
+    const skipWrite = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'skip_save_before_staging_crash',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: -1,
+      targetSheetKeys: ['sheet_items'],
+      skipChatSave: true,
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (2, '跨实例未落盘宝石')",
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+    expect(skipWrite.success).toBe(true);
+    expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: 'chat-alpha', isolationKey: 'iso-alpha' })).toBe(true);
+
+    // 2. staging 隔离实例在同一共用运行时上触发 wasm 崩溃（废弃全部 engine，包括共享 provider 的 engine）
+    const historicalBase = createTableData([['1', '历史基底']]);
+    const run = createTableFillStagingRunContext_ACU({
+      runId: 'run-cross-instance',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      storageMode: 'sqlite',
+      targetSheetKeys: ['sheet_items'],
+      originalFullIndex: 10,
+      templateFingerprint: 'tpl-cross',
+    });
+    const session = createTableFillStagingSession_ACU(run);
+    crashStaging = true;
+    const stagingRes = await session.applyBucket({
+      historicalBase,
+      saveTargetIndex: 1,
+      updateMode: 'standard',
+      sqlTexts: ["INSERT INTO wupinbiao (name) VALUES ('触发隔离崩溃');"],
+    });
+    expect(stagingRes.ok).toBe(true);
+    await session.discard();
+
+    // 此时共享 provider 的旧 engine 已被隔离实例的崩溃废弃（未经过共享 provider 自己的 catch）
+    const sharedProvider = getActiveStorageProvider()!;
+    expect(sharedProvider.isReady()).toBe(false);
+
+    // 3. 共享 provider 下一次操作经 ensureStorageProviderReady_ACU 自动恢复，必须带回 '跨实例未落盘宝石'
+    const nextWrite = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'shared_write_after_staging_crash',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: -1,
+      targetSheetKeys: ['sheet_items'],
+      skipChatSave: true,
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (3, '恢复后追加物品')",
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+
+    expect(nextWrite.success).toBe(true);
+    const rows = nextWrite.tableData!.sheet_items.content.slice(1);
+    expect(rows.map((r: any[]) => r[1])).toEqual(['初始铁剑', '跨实例未落盘宝石', '恢复后追加物品']);
+    expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: 'chat-alpha', isolationKey: 'iso-alpha' })).toBe(true);
+  });
+
+  it('必改 1b：有 skipChatSave 改动且运行时重建失败一次，下一次操作不得用聊天旧数据覆盖，登记仍在且提示用户可执行动作', async () => {
+    let crashSyncQuery = false;
+    const rt1 = await createWrappedRealRuntime({
+      onExec: (sql) => {
+        if (crashSyncQuery && sql.includes('CRASH_BEFORE_FAIL_REBUILD')) {
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        }
+      },
+    });
+    const rt3 = await createWrappedRealRuntime();
+    // 第 1 次成功，第 2 次重建失败（模拟短暂引擎初始化失败），第 3 次成功
+    h.initSqlJs
+      .mockResolvedValueOnce(rt1)
+      .mockRejectedValueOnce(new Error('wasm rebuild transient failure'))
+      .mockResolvedValueOnce(rt3);
+
+    const provider1 = await ensureStorageProviderReady_ACU();
+    const skipWrite = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'skip_save_before_failed_rebuild',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: -1,
+      targetSheetKeys: ['sheet_items'],
+      skipChatSave: true,
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (2, '不可被冷加载冲掉的物品')",
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+    expect(skipWrite.success).toBe(true);
+
+    crashSyncQuery = true;
+    expect(() => provider1.executeQuery("SELECT * FROM wupinbiao WHERE name = 'CRASH_BEFORE_FAIL_REBUILD'")).toThrow(
+      'memory access out of bounds',
+    );
+    expect(provider1.isReady()).toBe(false);
+
+    // 下一次操作遇到重建失败：绝对不能落到 initStorageProvider 冷加载覆盖未落盘改动！
+    const failedOp = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'op_during_failed_rebuild',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: -1,
+      targetSheetKeys: ['sheet_items'],
+      skipChatSave: true,
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (3, '第三行')",
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+
+    expect(failedOp.success).toBe(false);
+    expect(failedOp.errorCategory).toBe('precondition');
+    expect(failedOp.error).toMatch(/未落盘|尚未写入聊天/);
+    expect(failedOp.error).toMatch(/重试|刷新页面/);
+    // 绝没有调用 loadOrCreate 冷加载把聊天旧数据覆写进 currentJsonTableData
+    expect(h.loadOrCreate).toHaveBeenCalledTimes(1);
+    expect(h.currentJsonTableData.sheet_items.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      '初始铁剑',
+      '不可被冷加载冲掉的物品',
+    ]);
+    expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: 'chat-alpha', isolationKey: 'iso-alpha' })).toBe(true);
+  });
+
+  it('必改 2a：executeMutation（runSqliteRuntimeMutationCommit_ACU）SQL 已执行、导出阶段崩溃：重建重试一次，只写一次且提交的 tableData 含新行', async () => {
+    let insertedSeenOnRt1 = false;
+    let exportCrashCount = 0;
+    const rt1 = await createWrappedRealRuntime({
+      onRun: (sql, params) => {
+        if (sql.includes('导出崩溃新刀') || (Array.isArray(params) && params.includes('导出崩溃新刀'))) {
+          insertedSeenOnRt1 = true;
+        }
+      },
+      onExec: (sql) => {
+        // SQL 已执行，紧随其后的导出（SELECT * FROM wupinbiao）触发 wasm 崩溃
+        if (insertedSeenOnRt1 && /SELECT\s+\*\s+FROM\s+wupinbiao/i.test(sql)) {
+          exportCrashCount += 1;
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        }
+      },
+    });
+    const rt2 = await createWrappedRealRuntime();
+    h.initSqlJs.mockResolvedValueOnce(rt1).mockResolvedValueOnce(rt2);
+
+    await ensureStorageProviderReady_ACU();
+    const res = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'mutation_export_crash',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: 1,
+      targetSheetKeys: ['sheet_items'],
+      sql: 'INSERT INTO wupinbiao (row_id, name) VALUES (?, ?)',
+      params: [2, '导出崩溃新刀'],
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+
+    expect(exportCrashCount).toBe(1);
+    expect(res.success).toBe(true);
+    expect(res.saved).toBe(true);
+    expect(h.initSqlJs).toHaveBeenCalledTimes(2);
+    expect(h.persistCalls).toHaveLength(1);
+    expect(h.persistCalls[0].tableData.sheet_items.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      '初始铁剑',
+      '导出崩溃新刀',
+    ]);
+  });
+
+  it('必改 2b：applyEditsBatch（sql-api executeSqlBatch）SQL 已执行、导出阶段崩溃：重建重试一次，只写一次且提交的 tableData 含新行', async () => {
+    let insertedSeenOnRt1 = false;
+    let exportCrashCount = 0;
+    const rt1 = await createWrappedRealRuntime({
+      onRun: (sql) => {
+        if (sql.includes('批导出崩溃披风')) {
+          insertedSeenOnRt1 = true;
+        }
+      },
+      onExec: (sql) => {
+        if (insertedSeenOnRt1 && /SELECT\s+\*\s+FROM\s+wupinbiao/i.test(sql)) {
+          exportCrashCount += 1;
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        }
+      },
+    });
+    const rt2 = await createWrappedRealRuntime();
+    h.initSqlJs.mockResolvedValueOnce(rt1).mockResolvedValueOnce(rt2);
+
+    await ensureStorageProviderReady_ACU();
+    const sqlApi = createSqlApi({} as any);
+    const res = await sqlApi.executeSqlBatch({
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (2, '批导出崩溃披风');",
+      targetSheetKeys: ['sheet_items'],
+      skipNotify: true,
+    });
+
+    expect(exportCrashCount).toBe(1);
+    expect(res.success).toBe(true);
+    expect(res.saved).toBe(true);
+    expect(h.initSqlJs).toHaveBeenCalledTimes(2);
+    expect(h.persistCalls).toHaveLength(1);
+    expect(h.persistCalls[0].tableData.sheet_items.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      '初始铁剑',
+      '批导出崩溃披风',
+    ]);
+  });
+
+  it('必改 2c：导出阶段崩溃重试后仍崩溃：executeMutation 与 applyEditsBatch 均返回失败，聊天零写入', async () => {
+    const makeAlwaysCrashOnExportRt = () => {
+      let sawInsert = false;
+      return createWrappedRealRuntime({
+        onRun: (sql, params) => {
+          if (sql.includes('必败导出') || (Array.isArray(params) && params.includes('必败导出'))) {
+            sawInsert = true;
+          }
+        },
+        onExec: (sql) => {
+          if (sawInsert && /SELECT\s+\*\s+FROM\s+wupinbiao/i.test(sql)) {
+            throw new WebAssembly.RuntimeError('memory access out of bounds');
+          }
+        },
+      });
+    };
+
+    // 1. executeMutation 二次导出仍崩溃
+    h.initSqlJs
+      .mockResolvedValueOnce(await makeAlwaysCrashOnExportRt())
+      .mockResolvedValueOnce(await makeAlwaysCrashOnExportRt());
+    await ensureStorageProviderReady_ACU();
+    const mutRes = await runSqliteRuntimeMutationCommit_ACU({
+      source: 'raw_sql_mutation',
+      reason: 'mutation_export_crash_twice',
+      chatKey: 'chat-alpha',
+      isolationKey: 'iso-alpha',
+      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_items' }],
+      targetMessageIndex: 1,
+      targetSheetKeys: ['sheet_items'],
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (2, '必败导出1')",
+      mapValue: ({ mutationResult }) => mutationResult.changes,
+    });
+    expect(mutRes.success).toBe(false);
+    expect(h.initSqlJs).toHaveBeenCalledTimes(2);
+    expect(h.persistCalls).toHaveLength(0);
+
+    // 2. applyEditsBatch 二次导出仍崩溃
+    disposeStorageProvider();
+    resetSqliteRuntimeCacheForTests_ACU();
+    h.initSqlJs.mockReset();
+    h.initSqlJs
+      .mockResolvedValueOnce(await makeAlwaysCrashOnExportRt())
+      .mockResolvedValueOnce(await makeAlwaysCrashOnExportRt());
+    await ensureStorageProviderReady_ACU();
+    const sqlApi = createSqlApi({} as any);
+    const batchRes = await sqlApi.executeSqlBatch({
+      sql: "INSERT INTO wupinbiao (row_id, name) VALUES (2, '必败导出2');",
+      targetSheetKeys: ['sheet_items'],
+      skipNotify: true,
+    });
+    expect(batchRes.success).toBe(false);
+    expect(h.initSqlJs).toHaveBeenCalledTimes(2);
+    expect(h.persistCalls).toHaveLength(0);
+  });
+
+  it('SyncBridge.exportToTableData 非 strict 模式遇单表 wasm 崩溃不得吞错返回残缺数据', async () => {
+    let crashSheetExport = false;
+    const rt = await createWrappedRealRuntime({
+      onExec: (sql) => {
+        if (crashSheetExport && /SELECT\s+\*\s+FROM\s+wupinbiao/i.test(sql)) {
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        }
+      },
+    });
+    h.initSqlJs.mockResolvedValueOnce(rt);
+
+    const engine = new SqliteEngine();
+    await engine.init();
+    const bridge = new SyncBridge(engine);
+    bridge.loadFromTableData(createTableData([['1', '铁剑']]) as any, { strict: true });
+
+    crashSheetExport = true;
+    expect(() => bridge.exportToTableData({ type: 'acu', version: 1 } as any, { strict: false })).toThrow(
+      'memory access out of bounds',
+    );
+    engine.dispose();
   });
 });

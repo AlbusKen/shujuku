@@ -1588,23 +1588,24 @@ export class SqlTableService implements ITableStorageProvider {
     expectedLifecycleEpoch: number,
     crashCause: unknown,
   ): TableDataObject_ACU {
+    const userActionHint = '请先备份当前未保存改动后刷新页面（刷新后将从聊天持久数据重新载入，未写入聊天的临时改动需重新执行）。';
     const record = this.lastHealthyRuntimeState_ACU;
     if (!record) {
       throw new SqliteWasmRecoveryBlockedError_ACU(
-        '[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动（如 skipChatSave 写入），但缺少崩溃前完整运行时基底，已停止从聊天持久数据重建以防止静默丢失未落盘改动。',
+        `[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动（如 skipChatSave 写入），但缺少崩溃前完整运行时基底，已停止从聊天持久数据重建以防止静默丢失未落盘改动。${userActionHint}`,
         crashCause,
       );
     }
     if (record.lifecycleEpoch !== expectedLifecycleEpoch) {
       throw new SqliteWasmRecoveryBlockedError_ACU(
-        '[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动，但崩溃前快照的实例生命周期已变化，已停止重建以防止静默丢失未落盘改动。',
+        `[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动，但崩溃前快照的实例生命周期已变化，已停止重建以防止静默丢失未落盘改动。${userActionHint}`,
         crashCause,
       );
     }
     if (expectedScope !== null) {
       if (!record.scope || !isSameSqlTableChatScope_ACU(record.scope, expectedScope)) {
         throw new SqliteWasmRecoveryBlockedError_ACU(
-          '[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动，但崩溃前快照所属聊天作用域不匹配，已停止重建以防止静默丢失未落盘改动。',
+          `[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动，但崩溃前快照所属聊天作用域不匹配，已停止重建以防止静默丢失未落盘改动。${userActionHint}`,
           crashCause,
         );
       }
@@ -1614,12 +1615,31 @@ export class SqlTableService implements ITableStorageProvider {
       const currentFingerprint = computeTableDataContentFingerprint_ACU(currentView);
       if (currentFingerprint !== record.contentFingerprint) {
         throw new SqliteWasmRecoveryBlockedError_ACU(
-          '[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动，且内存视图与 SqlTableService 最近健康快照不一致（存在未受控外部修改），无法可靠验证崩溃前基底，已停止重建以防止静默丢失未落盘改动。',
+          `[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动，且内存视图与 SqlTableService 最近健康快照不一致（存在未受控外部修改），无法可靠验证崩溃前基底，已停止重建以防止静默丢失未落盘改动。${userActionHint}`,
           crashCause,
         );
       }
     }
     return JSON.parse(JSON.stringify(record.snapshot)) as TableDataObject_ACU;
+  }
+
+  private _getPendingWasmCrashInfo_ACU(): {
+    readonly cause: unknown;
+    readonly generation: number;
+    readonly scope: SqlTableChatScope_ACU | null;
+    readonly lifecycleEpoch: number;
+  } | null {
+    if (this.pendingWasmCrash_ACU) return this.pendingWasmCrash_ACU;
+    // 别的实例（如 detached staging）触发 wasm 崩溃会经 invalidateSharedSqliteRuntime_ACU
+    // 废弃同一共用运行时上的全部 engine，此时本实例未经过自己的 catch，需从 engine 推导待恢复态。
+    const engineCrash = this.engine.getLastWasmCrashInfo_ACU();
+    if (!engineCrash) return null;
+    return {
+      cause: engineCrash.cause,
+      generation: engineCrash.generation,
+      scope: this.lastHealthyRuntimeState_ACU?.scope ?? this._captureChatScope_ACU(),
+      lifecycleEpoch: this.lifecycleEpoch_ACU,
+    };
   }
 
   private _markInvalidatedAfterWasmCrash_ACU(
@@ -1643,7 +1663,7 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
   hasPendingWasmCrashRecovery_ACU(): boolean {
-    return !this.isReady() && this.pendingWasmCrash_ACU !== null;
+    return !this.isReady() && this._getPendingWasmCrashInfo_ACU() !== null;
   }
 
   async recoverFromPendingWasmCrash_ACU(options?: SqlWasmRecoveryOptions_ACU): Promise<boolean> {
@@ -1651,8 +1671,11 @@ export class SqlTableService implements ITableStorageProvider {
       this.pendingWasmCrash_ACU = null;
       return true;
     }
-    const pending = this.pendingWasmCrash_ACU;
+    const pending = this._getPendingWasmCrashInfo_ACU();
     if (!pending) return false;
+    this._initialized = false;
+    this._existingTableSet = undefined;
+    this._releaseNameMapperIfShared_ACU();
     await this.recoverFromWasmCrash_ACU(pending.cause, {
       failedGeneration: pending.generation,
       expectedChatKey: options?.expectedChatKey ?? pending.scope?.chatKey,
@@ -1724,7 +1747,7 @@ export class SqlTableService implements ITableStorageProvider {
       // 导出失败时残留的旧 JSON 与新 engine 不同源，绝不能拿它发布映射。
       // ownView 只能取自本次真实写入的返回值：读取全局值会把其他实例在
       // loadFromBinary 等待期间发布的视图误认成本实例的写入。
-      const restoredView = this._syncToJson();
+      const restoredView = this._syncToJson({ rethrowWasmCrash: true });
       if (!restoredView) {
         this._initialized = false;
         throw new Error('sqlite_snapshot_restore_failed: 快照恢复后无法导出 canonical 视图。');
@@ -2299,7 +2322,7 @@ export class SqlTableService implements ITableStorageProvider {
         this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'recoverFromWasmCrash:after_unpersisted_hydrate', cause);
         if (hydrated.result.error || !this.isReady()) {
           throw new SqliteWasmRecoveryBlockedError_ACU(
-            `[SqlTableService] 存在尚未写入聊天的运行时改动，且从崩溃前运行时快照重建失败（${hydrated.result.error || 'runtime_not_ready'}），已停止回退聊天持久数据以防止静默丢失未落盘改动。`,
+            `[SqlTableService] 存在尚未写入聊天的运行时改动，且从崩溃前运行时快照重建失败（${hydrated.result.error || 'runtime_not_ready'}），已停止回退聊天持久数据以防止静默丢失未落盘改动。请稍后重试当前操作；若仍失败，请刷新页面从聊天持久数据重新载入（未写入聊天的临时改动需重新执行）。`,
             cause,
           );
         }
@@ -2449,7 +2472,7 @@ export class SqlTableService implements ITableStorageProvider {
     );
   }
 
-  /** 带 wasm 崩溃重建与单次重试的 applyEditsBatch 异步入口。 */
+  /** 带 wasm 崩溃重建与单次重试的 applyEditsBatch 异步入口（含原子导出最新 tableData）。 */
   async applyEditsBatchRecoverable_ACU(
     sqlTexts: string[],
     updateMode?: string,
@@ -2458,7 +2481,11 @@ export class SqlTableService implements ITableStorageProvider {
   ): Promise<ApplyEditsResult> {
     return this.runWithWasmCrashRecovery_ACU(
       'applyEditsBatch',
-      () => this.applyEditsBatch(sqlTexts, updateMode, paramsList),
+      () => {
+        const executed = this._applyEditsBatchCore_ACU(sqlTexts, updateMode, paramsList);
+        const tableData = executed.exportedView ?? this._exportCurrentDataStrict();
+        return { ...executed.result, tableData };
+      },
       recoveryOptions,
     );
   }
@@ -2477,7 +2504,7 @@ export class SqlTableService implements ITableStorageProvider {
     );
   }
 
-  /** 带 wasm 崩溃重建与单次重试的 executeMutation 异步入口。 */
+  /** 带 wasm 崩溃重建与单次重试的 executeMutation 异步入口（含原子导出最新 tableData）。 */
   async executeMutationRecoverable_ACU(
     sql: string,
     params?: (string | number | null)[],
@@ -2485,7 +2512,12 @@ export class SqlTableService implements ITableStorageProvider {
   ): Promise<SqlMutationResult> {
     return this.runWithWasmCrashRecovery_ACU(
       'executeMutation',
-      () => this.executeMutation(sql, params),
+      () => {
+        const executed = this._executeMutationCore_ACU(sql, params);
+        if (executed.result.errors.length > 0) return executed.result;
+        const tableData = executed.exportedView ?? this._exportCurrentDataStrict();
+        return { ...executed.result, tableData };
+      },
       recoveryOptions,
     );
   }
@@ -2504,6 +2536,14 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
   applyEditsBatch(sqlTexts: string[], _updateMode?: string, paramsList?: (string | number | null)[][]): ApplyEditsResult {
+    return this._applyEditsBatchCore_ACU(sqlTexts, _updateMode, paramsList).result;
+  }
+
+  private _applyEditsBatchCore_ACU(
+    sqlTexts: string[],
+    _updateMode?: string,
+    paramsList?: (string | number | null)[][],
+  ): { result: ApplyEditsResult; exportedView: TableDataObject_ACU | null } {
     this._ensureInitialized();
     const engineBefore = this.engine;
     try {
@@ -2523,7 +2563,10 @@ export class SqlTableService implements ITableStorageProvider {
         });
       });
       if (userStatements.length === 0) {
-        return { success: true, modifiedKeys: [], appliedEdits: 0 };
+        return {
+          result: { success: true, modifiedKeys: [], appliedEdits: 0 },
+          exportedView: null,
+        };
       }
 
       // [阶段 E] 不再在 AI 写路径前置 reseed：seed 数据已在 loadFromData →
@@ -2532,7 +2575,7 @@ export class SqlTableService implements ITableStorageProvider {
       const statementParams = userParams;
 
       const result = this.engine.runBatch(statements, statementParams);
-      const syncedView = this._syncToJson();
+      const syncedView = this._syncToJson({ rethrowWasmCrash: true });
       if (syncedView) this._recordHealthyRuntimeSnapshot_ACU(syncedView);
 
       const modifiedTables = extractTableNamesFromStatements(statements);
@@ -2541,9 +2584,12 @@ export class SqlTableService implements ITableStorageProvider {
       logDebug_ACU(`[SqlTableService] SQL 批量执行成功: ${statements.length} 条语句, ${result.totalChanges} 行受影响`);
 
       return {
-        success: true,
-        modifiedKeys,
-        appliedEdits: userStatements.length,
+        result: {
+          success: true,
+          modifiedKeys,
+          appliedEdits: userStatements.length,
+        },
+        exportedView: syncedView,
       };
     } catch (e: any) {
       const crash = this._extractWasmCrash_ACU(e, engineBefore);
@@ -2683,6 +2729,13 @@ export class SqlTableService implements ITableStorageProvider {
    * 执行后自动同步到 JSON 视图
    */
   executeMutation(sql: string, params?: (string | number | null)[]): SqlMutationResult {
+    return this._executeMutationCore_ACU(sql, params).result;
+  }
+
+  private _executeMutationCore_ACU(
+    sql: string,
+    params?: (string | number | null)[],
+  ): { result: SqlMutationResult; exportedView: TableDataObject_ACU | null } {
     this._ensureInitialized();
     const engineBefore = this.engine;
     try {
@@ -2694,9 +2747,12 @@ export class SqlTableService implements ITableStorageProvider {
         (this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU,
       )[0];
       const result = this.engine.run(runtimeSql, params);
-      const syncedView = this._syncToJson();
+      const syncedView = this._syncToJson({ rethrowWasmCrash: true });
       if (syncedView) this._recordHealthyRuntimeSnapshot_ACU(syncedView);
-      return { changes: result.changes, errors: [] };
+      return {
+        result: { changes: result.changes, errors: [] },
+        exportedView: syncedView,
+      };
     } catch (e: any) {
       const crash = this._extractWasmCrash_ACU(e, engineBefore);
       if (crash) {
@@ -2708,7 +2764,10 @@ export class SqlTableService implements ITableStorageProvider {
       }
       // 同步 JSON 视图避免 SQLite/JSON 状态分裂
       this._syncToJson();
-      return { changes: 0, errors: [e?.message || String(e)] };
+      return {
+        result: { changes: 0, errors: [e?.message || String(e)] },
+        exportedView: null,
+      };
     }
   }
 
@@ -2964,13 +3023,25 @@ export class SqlTableService implements ITableStorageProvider {
    * 并据此确认「共享视图是否由本次调用写入」。不能改为读取全局值反推所有权：
    * 等待期间其他实例可能已经发布了自己的视图。
    */
-  private _syncToJson(): TableDataObject_ACU | null {
+  private _syncToJson(options?: { rethrowWasmCrash?: boolean }): TableDataObject_ACU | null {
+    const engineBefore = this.engine;
     try {
       const mate = (this._readCanonicalView_ACU()?.mate as Mate_ACU) || { type: 'acu', version: 1, updateConfigUiSentinel: 0, globalInjectionConfig: { readableEntryPlacement: { position: '', depth: 0, order: 0 }, wrapperPlacement: { position: '', depth: 0, order: 0 } } };
       const exportedData = this.syncBridge.exportToTableData(mate);
       this._publishCanonicalView_ACU(exportedData);
       return exportedData;
     } catch (e: any) {
+      const crash = this._extractWasmCrash_ACU(e, engineBefore);
+      if (crash) {
+        this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+        logError_ACU(
+          `[SqlTableService] syncToJson 触发 wasm 运行时崩溃 (reason=${formatSqliteWasmCrashReasonForLog_ACU(crash.cause)})`,
+        );
+        if (options?.rethrowWasmCrash === true) {
+          throw e;
+        }
+        return null;
+      }
       logError_ACU(`[SqlTableService] syncToJson 失败: ${e?.message}`);
       return null;
     }
