@@ -59,12 +59,6 @@ let settingsStorageReadyForSave_ACU = false;
 let settingsReadFailure_ACU: ConfigStorageReadError_ACU | null = null;
 let isLoadingSettingsFromStorage_ACU = false;
 let settingsIdbRetryPromise_ACU: Promise<{ recovered: boolean; error?: ConfigStorageReadError_ACU }> | null = null;
-let pendingDeferredTemplatePersist_ACU: {
-    code: string;
-    templateStr: string;
-    source: 'normalize' | 'default_refresh';
-    previousRefreshVersion?: { had: boolean; value: unknown };
-} | null = null;
 
 export function isSettingsReadLocked_ACU(): boolean {
     return !!settingsReadFailure_ACU;
@@ -666,37 +660,8 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
     saveGlobalMeta_ACU({ bypassWriteGate: true });
   }
 
-  // 若加载期因缺默认配置档而暂缓了模板规格化/默认模板刷新，在通过首写核对后的首次保存一并落盘。
-  let deferredRefreshRollback: { had: boolean; value: unknown } | null = null;
-  if (pendingDeferredTemplatePersist_ACU) {
-      const pendingTemplate = pendingDeferredTemplatePersist_ACU;
-      if (TABLE_TEMPLATE_ACU !== pendingTemplate.templateStr) {
-          pendingDeferredTemplatePersist_ACU = null;
-      } else if (!isProfileTemplateReadFailed_ACU(pendingTemplate.code)) {
-          try {
-              writeProfileTemplateToStorage_ACU(pendingTemplate.code, pendingTemplate.templateStr);
-              pendingDeferredTemplatePersist_ACU = null;
-          } catch (error) {
-              logWarn_ACU('[设置保存] 加载期暂缓的模板规格化/刷新落盘失败，保留待下次加载补写:', error);
-              if (pendingTemplate.source === 'default_refresh' && pendingTemplate.previousRefreshVersion) {
-                  deferredRefreshRollback = pendingTemplate.previousRefreshVersion;
-              }
-          }
-      } else if (pendingTemplate.source === 'default_refresh' && pendingTemplate.previousRefreshVersion) {
-          deferredRefreshRollback = pendingTemplate.previousRefreshVersion;
-      }
-  }
-
   // 数据层：纯存储持久化（固定写入默认配置档 ''）
-  const settingsToPersist = deferredRefreshRollback
-      ? (() => {
-          const clone = { ...settings_ACU };
-          if (deferredRefreshRollback.had) clone.tableTemplateDefaultsRefreshVersion = deferredRefreshRollback.value;
-          else delete clone.tableTemplateDefaultsRefreshVersion;
-          return clone;
-      })()
-      : settings_ACU;
-  if (persistSettingsToStorage_ACU(settingsToPersist, '') === false) {
+  if (persistSettingsToStorage_ACU(settings_ACU, '') === false) {
       return { saved: false, storageType: 'memory', code: 'storage_error', error: '设置持久化失败。' };
   }
 
@@ -775,13 +740,11 @@ function probeProfileTemplateStatus_ACU(
 export function loadSettings_ACU(): void {
     settingsStorageReadyForSave_ACU = false;
     setSettingsStorageReadyForSave_ACU(false);
-    pendingDeferredTemplatePersist_ACU = null;
     const loadStageRef = { current: 'settings_load' };
     isLoadingSettingsFromStorage_ACU = true;
     try {
         loadSettingsFromStorage_ACU(loadStageRef);
     } catch (error) {
-        pendingDeferredTemplatePersist_ACU = null;
         settingsStorageReadyForSave_ACU = false;
         setSettingsStorageReadyForSave_ACU(false);
         settingsReadFailure_ACU = error instanceof ConfigStorageReadError_ACU
@@ -943,13 +906,6 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           allowPersistMigration: canPersistGlobalMetaDuringLoad,
           allowLocalCacheFallback: isLocalCacheDegraded,
       });
-      if (templateLoadResult.loaded === 'persisted' && templateLoadResult.changed && !canPersistGlobalMetaDuringLoad) {
-          pendingDeferredTemplatePersist_ACU = {
-              code: activeCode,
-              templateStr: TABLE_TEMPLATE_ACU,
-              source: 'normalize',
-          };
-      }
       const profileTemplateMissing = templateLoadResult.loaded === 'default';
 
       // ── 阶段 5：加载设置（缺失时仅内存补齐默认与版本标记，绝不写回存储） ──
@@ -1586,21 +1542,13 @@ function refreshDefaultTableTemplateOnce_ACU(
               return;
           }
 
-          const previousRefreshVersion = {
-              had: Object.prototype.hasOwnProperty.call(settings_ACU, 'tableTemplateDefaultsRefreshVersion'),
-              value: settings_ACU.tableTemplateDefaultsRefreshVersion,
-          };
-          _set_TABLE_TEMPLATE_ACU(defaultSnapshot.templateStr);
-          if (options.allowPersistTemplate !== false) {
-              writeProfileTemplateToStorage_ACU(code, defaultSnapshot.templateStr);
-          } else {
-              pendingDeferredTemplatePersist_ACU = {
-                  code,
-                  templateStr: defaultSnapshot.templateStr,
-                  source: 'default_refresh',
-                  previousRefreshVersion,
-              };
+          if (options.allowPersistTemplate === false) {
+              logDebug_ACU('[模板默认值] 当前加载期不允许写回存储，跳过默认模板刷新待下次加载执行。');
+              return;
           }
+
+          _set_TABLE_TEMPLATE_ACU(defaultSnapshot.templateStr);
+          writeProfileTemplateToStorage_ACU(code, defaultSnapshot.templateStr);
           settings_ACU.tableTemplateDefaultsRefreshVersion = TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU;
           saveSettingsOrDefer_ACU();
           logDebug_ACU(`[模板默认值] 已平滑刷新未改动的默认表格模板: ${TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU}`);

@@ -9,9 +9,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const {
   mockTopLevelWindow,
   mockIsIndexedDbAvailable,
+  mockChatArray,
 } = vi.hoisted(() => ({
   mockTopLevelWindow: {} as Record<string, any>,
   mockIsIndexedDbAvailable: vi.fn(() => false),
+  mockChatArray: [] as any[],
 }));
 
 vi.mock('../../../src/shared/env', () => ({
@@ -33,7 +35,7 @@ vi.mock('../../../src/shared/idb-import-temp', () => ({
 }));
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
-  getChatArray_ACU: () => [],
+  getChatArray_ACU: () => mockChatArray,
   saveChatToHost_ACU: vi.fn(async () => undefined),
 }));
 
@@ -100,8 +102,10 @@ import {
   recordSettingsLoadBaseline_ACU,
   resetServerWriteVerificationState_ACU,
 } from '../../../src/service/settings/settings-server-sync';
+import { CHAT_SCOPED_CONFIG_FIELD_ACU } from '../../../src/data/storage/chat-history';
 import {
   applyCombinedSettingsImport_ACU,
+  applyTemplateScopeForCurrentChat_ACU,
   loadSettings_ACU,
   saveSettings_ACU,
   verifySettingsWithServerBeforeFirstWrite_ACU,
@@ -157,6 +161,7 @@ function setupTavernNamespace(entries: Record<string, string>) {
 
 function resetState() {
   vi.clearAllMocks();
+  mockChatArray.length = 0;
   Object.keys(mockTopLevelWindow).forEach((k) => delete mockTopLevelWindow[k]);
   configIdbCache_ACU.clear();
   configIdbDeletedKeys_ACU.clear();
@@ -911,7 +916,7 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     return JSON.stringify(base);
   }
 
-  it('【1a】元信息存在、缺默认设置 + 需规格化的模板：加载期零写入，核对一次通过，首次保存落盘，重载稳定', async () => {
+  it('【1a】元信息存在、缺默认设置 + 需规格化的模板：加载期零写入，首次保存后模板仍原文，下次加载规格化落盘且再加载稳定', async () => {
     // 使用缺少 mate.updateConfigUiSentinel 的有效模板（normalizeLoadedTemplateObject_ACU 会补齐并改变字符串）
     const unnormalizedTemplate = JSON.stringify({
       mate: { type: 'chatSheets', version: 1 },
@@ -956,20 +961,23 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
     expect(verified).toEqual({ status: 'verified', serverEmpty: false });
 
-    // 首次保存把默认设置与内存中已规格化的模板一起落盘
+    // 首次保存只落盘设置，不借暂缓状态回写模板（存储中仍是原文）
     settings_ACU.autoUpdateThreshold = 6;
     const saved = saveSettings_ACU();
     expect(saved.saved).toBe(true);
     expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).autoUpdateThreshold).toBe(6);
-    expect(JSON.parse(ns[getProfileTemplateKey_ACU('')]).mate.updateConfigUiSentinel).toBe(-1);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(unnormalizedTemplate);
 
-    // 重新加载后规格化模板与设置保持完整，不再进入默认态核对，内容稳定不来回抖动且可继续保存
+    // 下一次加载条件满足，阶段 4 规格化并落盘，且不再进入默认态核对
     loadSettings_ACU();
     expect(getCurrentSettingsLoadBaseline_ACU()?.loadedFromDefaults).toBe(false);
     expect(await verifySettingsWithServerBeforeFirstWrite_ACU()).toEqual({ status: 'not_required' });
     expect(settings_ACU.autoUpdateThreshold).toBe(6);
     expect(JSON.parse(TABLE_TEMPLATE_ACU).mate.updateConfigUiSentinel).toBe(-1);
+    expect(JSON.parse(ns[getProfileTemplateKey_ACU('')]).mate.updateConfigUiSentinel).toBe(-1);
 
+    // 再次加载收敛后稳定不来回抖动且可继续保存
+    loadSettings_ACU();
     const stableMeta = ns[STORAGE_KEY_GLOBAL_META_ACU];
     const stableSettings = ns[getProfileSettingsKey_ACU('')];
     const stableTemplate = ns[getProfileTemplateKey_ACU('')];
@@ -980,7 +988,7 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     expect(saveSettings_ACU().saved).toBe(true);
   });
 
-  it('【1b】元信息存在、缺默认设置 + 需刷新的默认模板：加载期零写入，核对一次通过，首次保存一并落盘，重载不丢且稳定', async () => {
+  it('【1b】元信息存在、缺默认设置 + 需刷新的默认模板：加载期零写入，首次保存模板仍原文且不打标记，下次加载刷新落盘且再加载稳定', async () => {
     const v147Template = buildV147DefaultTemplateRaw();
     const initialEntries: Record<string, any> = {
       [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
@@ -1005,32 +1013,35 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     await initTavernSettingsBridge_ACU();
     loadSettings_ACU();
 
-    // 加载期零写入，原模板原文未动
+    // 加载期零写入，原模板原文未动，且不提前改 TABLE_TEMPLATE_ACU 或打刷新版本标记
     expect(saveFn).not.toHaveBeenCalled();
     expect(ns[getProfileTemplateKey_ACU('')]).toBe(v147Template);
     expect(ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]).toBe(600);
-    // 内存中已完成默认模板刷新
     const expectedRefreshedTemplate = getDefaultTemplateSnapshot_ACU()!.templateStr;
-    expect(TABLE_TEMPLATE_ACU).toBe(expectedRefreshedTemplate);
+    expect(TABLE_TEMPLATE_ACU).not.toBe(expectedRefreshedTemplate);
+    expect(settings_ACU.tableTemplateDefaultsRefreshVersion).not.toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
 
     // 核对一次通过
     const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
     expect(verified).toEqual({ status: 'verified', serverEmpty: false });
 
-    // 首次保存把刷新后的默认模板与版本标记一并落盘
+    // 首次保存只落盘默认设置，模板仍是原文，版本标记不得提前设为最新
     const saved = saveSettings_ACU();
     expect(saved.saved).toBe(true);
-    expect(ns[getProfileTemplateKey_ACU('')]).toBe(expectedRefreshedTemplate);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(v147Template);
     expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).tableTemplateDefaultsRefreshVersion)
-      .toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
+      .not.toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
 
-    // 重新加载后刷新结果不丢、不再判冲突，存储内容稳定且可继续保存
+    // 下一次加载默认设置已存在，正常刷新默认模板并写入最新标记，不再判冲突
     loadSettings_ACU();
     expect(getCurrentSettingsLoadBaseline_ACU()?.loadedFromDefaults).toBe(false);
     expect(await verifySettingsWithServerBeforeFirstWrite_ACU()).toEqual({ status: 'not_required' });
     expect(TABLE_TEMPLATE_ACU).toBe(expectedRefreshedTemplate);
     expect(ns[getProfileTemplateKey_ACU('')]).toBe(expectedRefreshedTemplate);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).tableTemplateDefaultsRefreshVersion)
+      .toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
 
+    // 再下一次加载存储内容稳定且可继续保存
     const stableMeta = ns[STORAGE_KEY_GLOBAL_META_ACU];
     const stableSettings = ns[getProfileSettingsKey_ACU('')];
     const stableTemplate = ns[getProfileTemplateKey_ACU('')];
@@ -1039,6 +1050,184 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     expect(ns[getProfileSettingsKey_ACU('')]).toBe(stableSettings);
     expect(ns[getProfileTemplateKey_ACU('')]).toBe(stableTemplate);
     expect(saveSettings_ACU().saved).toBe(true);
+  });
+
+  it('【a】普通 inherit_global 聊天：加载 -> applyTemplateScopeForCurrentChat_ACU -> 核对通过 -> 首次保存不打刷新标记，下次加载刷新全局模板并写标记', async () => {
+    const v147Template = buildV147DefaultTemplateRaw();
+    const initialEntries: Record<string, any> = {
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+        plotEnabledGlobal: true,
+        takeoverEnabledGlobal: true,
+        zeroTkOccupyModeGlobal: false,
+      }),
+      [getProfileTemplateKey_ACU('')]: v147Template,
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 610,
+    };
+    const { ns, saveFn } = setupTavernNamespace(initialEntries);
+    const serverSnapshot = { ...initialEntries };
+    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({
+      status: 'present' as const,
+      namespace: { ...serverSnapshot },
+    })));
+    mockChatArray.push({ is_user: true, mes: '普通聊天首楼' });
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+    expect(saveFn).not.toHaveBeenCalled();
+
+    // 启动期真实调用 applyTemplateScopeForCurrentChat_ACU（普通 inherit_global 聊天从存储读回旧模板）
+    const applied = applyTemplateScopeForCurrentChat_ACU();
+    expect(applied?.mode).toBe('inherit_global');
+
+    const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verified).toEqual({ status: 'verified', serverEmpty: false });
+
+    const saved = saveSettings_ACU();
+    expect(saved.saved).toBe(true);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(v147Template);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).tableTemplateDefaultsRefreshVersion)
+      .not.toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
+
+    // 再次 loadSettings_ACU 后，存储中的全局模板已刷新，版本标记为最新
+    const expectedRefreshedTemplate = getDefaultTemplateSnapshot_ACU()!.templateStr;
+    loadSettings_ACU();
+    expect(getCurrentSettingsLoadBaseline_ACU()?.loadedFromDefaults).toBe(false);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(expectedRefreshedTemplate);
+    expect(TABLE_TEMPLATE_ACU).toBe(expectedRefreshedTemplate);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).tableTemplateDefaultsRefreshVersion)
+      .toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
+  });
+
+  it('【b】chat_override 聊天：加载 -> applyTemplateScopeForCurrentChat_ACU -> 核对通过 -> 首次保存不打标记，下次加载刷新全局模板且聊天独立模板不变', async () => {
+    const v147Template = buildV147DefaultTemplateRaw();
+    const chatOverrideTemplate = JSON.stringify({
+      mate: { type: 'chatSheets', version: 1, updateConfigUiSentinel: -1 },
+      sheet_0: {
+        name: '聊天独立覆盖表',
+        content: [['row_id', '独立列']],
+        sourceData: { ddl: 'CREATE TABLE t_chat_override (row_id INTEGER PRIMARY KEY, col TEXT);' },
+      },
+    });
+    const initialEntries: Record<string, any> = {
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+        plotEnabledGlobal: true,
+        takeoverEnabledGlobal: true,
+        zeroTkOccupyModeGlobal: false,
+      }),
+      [getProfileTemplateKey_ACU('')]: v147Template,
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 620,
+    };
+    const { ns, saveFn } = setupTavernNamespace(initialEntries);
+    const serverSnapshot = { ...initialEntries };
+    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({
+      status: 'present' as const,
+      namespace: { ...serverSnapshot },
+    })));
+    mockChatArray.push({
+      is_user: true,
+      mes: '独立模板聊天首楼',
+      [CHAT_SCOPED_CONFIG_FIELD_ACU]: {
+        version: 1,
+        template: {
+          '': {
+            mode: 'chat_override',
+            isolationKey: '',
+            templateStr: chatOverrideTemplate,
+          },
+        },
+      },
+    });
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+    expect(saveFn).not.toHaveBeenCalled();
+
+    const applied = applyTemplateScopeForCurrentChat_ACU();
+    expect(applied?.mode).toBe('chat_override');
+    expect(JSON.parse(TABLE_TEMPLATE_ACU).sheet_0.name).toBe('聊天独立覆盖表');
+
+    const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verified).toEqual({ status: 'verified', serverEmpty: false });
+
+    const saved = saveSettings_ACU();
+    expect(saved.saved).toBe(true);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(v147Template);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).tableTemplateDefaultsRefreshVersion)
+      .not.toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
+
+    // 再次 loadSettings_ACU 后，存储中的全局模板已刷新且标记为最新
+    const expectedRefreshedTemplate = getDefaultTemplateSnapshot_ACU()!.templateStr;
+    loadSettings_ACU();
+    expect(getCurrentSettingsLoadBaseline_ACU()?.loadedFromDefaults).toBe(false);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(expectedRefreshedTemplate);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).tableTemplateDefaultsRefreshVersion)
+      .toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
+
+    // 聊天自己的独立模板保持不变
+    expect(mockChatArray[0][CHAT_SCOPED_CONFIG_FIELD_ACU].template[''].templateStr).toBe(chatOverrideTemplate);
+    const reapplied = applyTemplateScopeForCurrentChat_ACU();
+    expect(reapplied?.mode).toBe('chat_override');
+    expect(JSON.parse(TABLE_TEMPLATE_ACU).sheet_0.name).toBe('聊天独立覆盖表');
+  });
+
+  it('【c】首次保存后、下次加载前用户把全局模板换成自定义模板：再次加载不覆盖用户模板并记录最新标记', async () => {
+    const v147Template = buildV147DefaultTemplateRaw();
+    const userCustomTemplate = JSON.stringify({
+      mate: { type: 'chatSheets', version: 1, updateConfigUiSentinel: -1 },
+      sheet_0: {
+        name: '用户自定义全局表',
+        content: [['row_id', '自定义字段']],
+        sourceData: { ddl: 'CREATE TABLE t_user_custom (row_id INTEGER PRIMARY KEY, f TEXT);' },
+      },
+    });
+    const initialEntries: Record<string, any> = {
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+        plotEnabledGlobal: true,
+        takeoverEnabledGlobal: true,
+        zeroTkOccupyModeGlobal: false,
+      }),
+      [getProfileTemplateKey_ACU('')]: v147Template,
+      [TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]: 630,
+    };
+    const { ns, saveFn } = setupTavernNamespace(initialEntries);
+    const serverSnapshot = { ...initialEntries };
+    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({
+      status: 'present' as const,
+      namespace: { ...serverSnapshot },
+    })));
+    mockChatArray.push({ is_user: true, mes: '普通聊天首楼' });
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+    expect(saveFn).not.toHaveBeenCalled();
+
+    applyTemplateScopeForCurrentChat_ACU();
+    const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verified).toEqual({ status: 'verified', serverEmpty: false });
+    expect(saveSettings_ACU().saved).toBe(true);
+
+    // 首次保存后、下次加载前，用户把全局模板换成自定义模板
+    saveCurrentProfileTemplate_ACU(userCustomTemplate);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(userCustomTemplate);
+
+    // 再次加载不得覆盖用户自定义全局模板，且版本标记更新为最新
+    loadSettings_ACU();
+    expect(JSON.parse(ns[getProfileTemplateKey_ACU('')]).sheet_0.name).toBe('用户自定义全局表');
+    expect(JSON.parse(TABLE_TEMPLATE_ACU).sheet_0.name).toBe('用户自定义全局表');
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).tableTemplateDefaultsRefreshVersion)
+      .toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
   });
 
   it('【1c】元信息存在、缺默认设置 + 缺迁移标记的向量配置：加载期零写入，核对一次通过，首次保存落盘，重载稳定', async () => {
