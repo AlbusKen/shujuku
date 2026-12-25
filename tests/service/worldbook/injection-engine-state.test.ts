@@ -223,19 +223,15 @@ beforeEach(() => {
 
 // ═══ getIsolationPrefix_ACU ═══
 describe('getIsolationPrefix_ACU', () => {
-  it('隔离启用且有 code 时返回前缀', () => {
+  it('隔离标识已退役，无论设置残留什么值均恒返回空字符串', () => {
     mockSettings.dataIsolationEnabled = true;
     mockSettings.dataIsolationCode = 'test123';
-    expect(getIsolationPrefix_ACU()).toBe('ACU-[test123]-');
-  });
+    expect(getIsolationPrefix_ACU()).toBe('');
 
-  it('隔离未启用时返回空字符串', () => {
     mockSettings.dataIsolationEnabled = false;
     mockSettings.dataIsolationCode = 'test123';
     expect(getIsolationPrefix_ACU()).toBe('');
-  });
 
-  it('隔离启用但无 code 时返回空字符串', () => {
     mockSettings.dataIsolationEnabled = true;
     mockSettings.dataIsolationCode = '';
     expect(getIsolationPrefix_ACU()).toBe('');

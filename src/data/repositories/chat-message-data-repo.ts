@@ -5,7 +5,7 @@
  * 纯数据层：不包含业务逻辑（合并策略、优先级判断等在 service/ 层）。
  *
  * 设计决策：
- * 1. 纯函数导出（与 isolation-repo.ts、profile-repo.ts 风格一致）
+ * 1. 纯函数导出（与 profile-repo.ts 风格一致）
  * 2. 隔离配置作为参数传入（不引用 service 层的 state-manager）
  * 3. 不包含业务逻辑（不做合并策略、不做优先级判断，只做字段级 CRUD）
  * 4. 统一处理 string/object 格式（IsolatedData 可能是 JSON 字符串）

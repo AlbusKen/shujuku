@@ -1187,31 +1187,17 @@ describe('deleteAllGeneratedEntries_ACU', () => {
     expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [2]);
   });
 
-  it('隔离模式下只删除匹配前缀的条目', async () => {
+  it('即使设置残留旧隔离字段，仍只清理默认生成的条目且保留历史 ACU-[ 前缀与外部导入条目', async () => {
     mockSettings.dataIsolationEnabled = true;
     mockSettings.dataIsolationCode = 'test';
-    mockGetIsolationPrefix.mockReturnValue('ACU-[test]-');
     mockGwGetLorebookEntries.mockResolvedValue([
       { uid: 1, comment: 'ACU-[test]-TavernDB-ACU-ReadableDataTable' },
       { uid: 2, comment: 'ACU-[other]-TavernDB-ACU-ReadableDataTable' },
-      { uid: 3, comment: 'TavernDB-ACU-ReadableDataTable' },
+      { uid: 3, comment: '外部导入-TavernDB-ACU-ReadableDataTable' },
+      { uid: 4, comment: 'TavernDB-ACU-ReadableDataTable' },
     ]);
     await deleteAllGeneratedEntries_ACU();
-    expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [1]);
-  });
-
-  it('隔离模式下不删除当前隔离前缀内的外部导入条目', async () => {
-    mockSettings.dataIsolationEnabled = true;
-    mockSettings.dataIsolationCode = 'test';
-    mockGetIsolationPrefix.mockReturnValue('ACU-[test]-');
-    mockGwGetLorebookEntries.mockResolvedValue([
-      { uid: 1, comment: 'ACU-[test]-外部导入-TavernDB-ACU-ReadableDataTable' },
-      { uid: 2, comment: 'ACU-[test]-外部导入-TavernDB-ACU-WrapperStart' },
-      { uid: 3, comment: 'ACU-[test]-TavernDB-ACU-ReadableDataTable' },
-      { uid: 4, comment: 'ACU-[other]-TavernDB-ACU-ReadableDataTable' },
-    ]);
-    await deleteAllGeneratedEntries_ACU();
-    expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [3]);
+    expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [4]);
   });
 
   it('使用稳定导入前缀保护非默认前缀的已知自定义条目', async () => {

@@ -273,7 +273,7 @@
               variant="danger"
               :disabled="runtimeDiagnostic.busy.value"
               :loading="flow.busyAction.value === 'purge-all-local' || flow.busyAction.value === 'delete-all-local'"
-              @click="onDeleteLocalData('all')"
+              @click="onDeleteLocalData"
             >
               {{ flow.hasDeleteSheetSelection.value ? `删除所选 ${flow.deleteSheetKeys.value.length} 张表的数据` : '删除所有本地数据' }}
             </AcuButton>
@@ -347,7 +347,7 @@ const resetDefaultsCleanupOptions: Array<{
   {
     value: "clear-template-snapshots",
     label: "当前聊天表格模板快照",
-    description: "清理当前标识下由前端或角色卡导入的临时表格模板、预设快照和指导表。",
+    description: "清理当前聊天中由前端或角色卡导入的临时表格模板、预设快照和指导表。",
     defaultChecked: true,
   },
   {
@@ -359,7 +359,7 @@ const resetDefaultsCleanupOptions: Array<{
   {
     value: "clear-table-locks",
     label: "当前聊天表格锁",
-    description: "清理当前聊天和当前标识下的表格行、列、单元格锁定状态。",
+    description: "清理当前聊天的表格行、列、单元格锁定状态。",
     defaultChecked: true,
   },
   {
@@ -397,8 +397,8 @@ async function onImportTableCheckpoint(file: File): Promise<void> {
   const targetStorageMode = formatStorageModeLabel(flow.getCheckpointTargetStorageMode());
   const confirmed = await dialogStore.confirm({
     title: "恢复当前聊天 Checkpoint",
-    message: `导入将清空当前聊天全部 AI 楼层、所有隔离标识的本地表格数据。
-仅在当前激活隔离键的最新 AI 楼层重建文件中的表格数据。
+    message: `导入将清空当前聊天全部 AI 楼层的本地表格数据（含历史旧版存储槽）。
+随后在最新 AI 楼层按默认位置重建文件中的表格数据。
 当前聊天表格模板会切换为文件模板，后续更新将使用该模板。
 全局模板和聊天正文不变。来源模式：${sourceStorageMode}；目标模式：${targetStorageMode}。确认继续？`,
     confirmLabel: "恢复 Checkpoint",
@@ -409,9 +409,9 @@ async function onImportTableCheckpoint(file: File): Promise<void> {
   void flow.restoreTableCheckpoint(checkpoint);
 }
 
-async function onDeleteLocalData(mode: "current" | "all"): Promise<void> {
+async function onDeleteLocalData(): Promise<void> {
   if (runtimeDiagnostic.busy.value) return;
-  const path = flow.resolveDeletionPath(mode);
+  const path = flow.resolveDeletionPath("all");
 
   if (flow.hasDeleteSheetSelection.value) {
     const names = flow.selectedDeleteSheetNames.value;
@@ -421,22 +421,21 @@ async function onDeleteLocalData(mode: "current" | "all"): Promise<void> {
         `删除当前聊天中 ${flow.rangeLabel.value} 内表「${names.join("」「")}」的数据？\n` +
         "包括该范围内 full checkpoint、单表 checkpoint 与填表日志里属于这些表的部分；\n" +
         "其它表格的数据、聊天级模板 scope 与 guide 容器一律保留，不会执行硬清空。\n" +
-        "仅作用于当前隔离标识。此操作不可恢复。",
+        "仅清除当前聊天的默认表格数据。此操作不可恢复。",
       confirmLabel: "删除所选表格数据",
       confirmVariant: "danger",
     });
     if (!confirmed) return;
     if (runtimeDiagnostic.busy.value) return;
-    void flow.deleteLocalData(mode);
+    void flow.deleteLocalData("all");
     return;
   }
 
   if (path === "range") {
-    const scopeText = mode === "current" ? "属于当前标识的" : "所有标识的";
     const confirmed = await dialogStore.confirm({
-      title: mode === "current" ? "删除当前标识本地数据" : "删除指定楼层本地数据",
+      title: "删除指定楼层本地数据",
       message:
-        `删除当前聊天中 ${flow.rangeLabel.value} ${scopeText}数据库数据？\n` +
+        `删除当前聊天中 ${flow.rangeLabel.value} 的全部本地表格数据？\n` +
         "仅清除该范围内楼层的填表数据；聊天级模板 scope 与 guide 容器保留，\n" +
         "未覆盖的楼层数据不受影响。此操作不可恢复。",
       confirmLabel: "删除数据",
@@ -444,7 +443,7 @@ async function onDeleteLocalData(mode: "current" | "all"): Promise<void> {
     });
     if (!confirmed) return;
     if (runtimeDiagnostic.busy.value) return;
-    void flow.deleteLocalData(mode);
+    void flow.deleteLocalData("all");
     return;
   }
 
@@ -453,7 +452,7 @@ async function onDeleteLocalData(mode: "current" | "all"): Promise<void> {
     title: "删除所有本地数据",
     message:
       "当前删除范围覆盖全部 AI 楼层，将硬清空当前聊天的全部本地数据库状态：\n" +
-      "· 清除所有隔离标识的本地数据（不只当前标识）；\n" +
+      "· 清除当前聊天全部本地表格数据（含历史旧版存储槽）；\n" +
       "· 含用户首条消息上的字段；\n" +
       "· 清除聊天级模板 scope 与 guide 容器（模板选择回到继承全局）；\n" +
       "· 不保留 init 锚点，重新填表时 sheetKey 会重新分配；\n" +

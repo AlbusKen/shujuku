@@ -349,7 +349,7 @@ export function useDataManagement() {
           `TavernDB_v2_raw_frames_backup_${chatName}_${formatCheckpointExportTimestamp()}.json`,
           rawFramesBackup,
         );
-        toast.success(`已导出当前隔离域 ${rawFramesBackup.frameCount} 帧原始 V2 数据备份。`);
+        toast.success(`已导出当前聊天 ${rawFramesBackup.frameCount} 帧原始 V2 数据备份。`);
         return;
       }
 
@@ -359,7 +359,7 @@ export function useDataManagement() {
         return backup ? [{ messageIndex, backup: JSON.parse(JSON.stringify(backup)) }] : [];
       });
       if (legacyRecoveryBackups.length === 0) {
-        toast.warning('当前隔离域没有可导出的 V2 原始数据帧或恢复备份。');
+        toast.warning('当前聊天没有可导出的 V2 原始数据帧或恢复备份。');
         return;
       }
       downloadJson(

@@ -219,11 +219,8 @@ import { clearLastVectorTableRecallDiagnostic_ACU } from '../vector/summary-vect
   }
 
 
-  // [新增] 辅助函数：生成带隔离标识的条目前缀/注释
+  // 隔离标识已退役，条目前缀固定为空串（保留导出兼容既有调用方）
   export function getIsolationPrefix_ACU() {
-      if (settings_ACU.dataIsolationEnabled && settings_ACU.dataIsolationCode) {
-          return `ACU-[${settings_ACU.dataIsolationCode}]-`;
-      }
       return '';
   }
 
@@ -244,9 +241,6 @@ import { clearLastVectorTableRecallDiagnostic_ACU } from '../vector/summary-vect
             logDebug_ACU('[Worldbook] 读取待清理绑定世界书条目期间聊天或隔离标识已切换，跳过删除。');
             return;
         }
-        
-        // [修改] 根据隔离状态构建删除逻辑
-        const isolationPrefix = getIsolationPrefix_ACU();
         
         const basePrefixes = [
             'TavernDB-ACU-ReadableDataTable',
@@ -289,46 +283,23 @@ import { clearLastVectorTableRecallDiagnostic_ACU } from '../vector/summary-vect
                 // [严重问题修复] 外部导入生成的条目一律不参与"自动清理"
                 // 说明：切回脚本/读不到聊天表格数据时，可能会触发 deleteAllGeneratedEntries_ACU 清理旧条目；
                 // 但外部导入条目应被视为第三方条目，只允许用户手动清理/删除。
-                if (settings_ACU.dataIsolationEnabled) {
-                    if (isolationPrefix && entry.comment.startsWith(isolationPrefix + importPrefix)) return false;
-                } else {
-                    if (entry.comment.startsWith(importPrefix)) return false;
+                if (entry.comment.startsWith(importPrefix)) return false;
+
+                // 避开历史隔离数据条目，不自动删除
+                if (entry.comment.startsWith('ACU-[')) return false;
+
+                // 1. 基础前缀
+                if (basePrefixes.some(prefix => entry.comment.startsWith(prefix))) return true;
+
+                // 2. 已知自定义条目 (Known List) - 仅清理不带历史隔离前缀的条目
+                if (knownNames.includes(entry.comment) && !entry.comment.startsWith('ACU-[')) return true;
+
+                // 3. 当前配置前缀 (Fallback)
+                for (const customPrefix of currentConfigPrefixes) {
+                    if (entry.comment.startsWith(customPrefix)) return true;
                 }
-                
-                if (settings_ACU.dataIsolationEnabled) {
-                    // 隔离模式：只删除匹配当前标识前缀的
-                    if (!isolationPrefix) return false;
-                    
-                    // 1. 基础前缀
-                    if (basePrefixes.some(prefix => entry.comment.startsWith(isolationPrefix + prefix))) return true;
 
-                    // 2. 已知自定义条目 (Known List) - 必须匹配隔离前缀
-                    if (knownNames.includes(entry.comment) && entry.comment.startsWith(isolationPrefix)) return true;
-
-                    // 3. 当前配置前缀 (Fallback)
-                    for (const customPrefix of currentConfigPrefixes) {
-                        if (entry.comment.startsWith(isolationPrefix + customPrefix)) return true;
-                    }
-
-                    return false;
-                } else {
-                    // 非隔离模式
-                    if (entry.comment.startsWith('ACU-[')) return false; // 避开隔离数据
-                    
-                    // 1. 基础前缀
-                    if (basePrefixes.some(prefix => entry.comment.startsWith(prefix))) return true;
-
-                    // 2. 已知自定义条目 (Known List) - 必须不带隔离前缀(或者说我们假设knownNames存了完整名，这里只需检查它是否不以ACU-[开头)
-                    // 其实 knownNames 可能包含带隔离前缀的（如果是切模式过来的）。我们只删非隔离的。
-                    if (knownNames.includes(entry.comment) && !entry.comment.startsWith('ACU-[')) return true;
-
-                    // 3. 当前配置前缀 (Fallback)
-                    for (const customPrefix of currentConfigPrefixes) {
-                        if (entry.comment.startsWith(customPrefix)) return true;
-                    }
-
-                    return false;
-                }
+                return false;
             })
             .map(entry => entry.uid);
 
@@ -348,11 +319,7 @@ import { clearLastVectorTableRecallDiagnostic_ACU } from '../vector/summary-vect
             // 因为我们已经把它们删了。
             // 注意：如果是"新聊天"，我们其实是重置。
             if (settings_ACU.knownCustomEntryNames) {
-                if (settings_ACU.dataIsolationEnabled) {
-                    settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n: string) => !n.startsWith(isolationPrefix));
-                } else {
-                    settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n: string) => n.startsWith('ACU-[')); // 只保留隔离的
-                }
+                settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n: string) => n.startsWith('ACU-[')); // 保留历史隔离前缀记录
                 saveSettings_ACU();
             }
         }
