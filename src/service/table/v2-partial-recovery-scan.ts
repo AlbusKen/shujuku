@@ -4,10 +4,12 @@
  *
  * 设计约束：
  * - 纯只读：不写聊天、不触发保存、不修改 independentTableStates_ACU、不写回放缓存、不调度后台固化；
- * - 复用 storage-frame-v2-replay 的既有帧解析、操作应用、行身份归一化与 SQLite 引擎，不另写一套回放规则；
+ * - 复用 storage-frame-v2-replay、storage-frame-v2-sheet-events、sql-mutation-table-rebind
+ *   与 table-v2-recovery-service 的既有函数，不另写一套回放/词法/排序/模板垫底规则；
  * - 严格返回结构化数据，不拼接面向用户的 UI 提示文案（供 K3B 界面消费）；
  * - 模板临时垫底的空表不算读出；
  * - 无法判断归属的根后坏记录单独标记，结果明确表达“不能保证其他表完好”；
+ * - 坏记录之后若某张表重新出现自带完整行数据的可信快照，则从该处重新推进，坏记录仍保留在明细；
  * - 一次操作涉及多张表（如 sql_batch）且无法拆分归属时按涉及的全部表处理，不猜测。
  */
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
@@ -17,7 +19,7 @@ import { SyncBridge } from '../../data/sqlite/sync-bridge';
 import { parseDDLTableName } from '../../shared/ddl-utils';
 import type { Mate_ACU, Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { getPhysicalTableNameFromResolvedMap_ACU, resolvePhysicalTableNames_ACU } from '../../shared/sheet-identity';
-import { decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind';
+import { collectSqlStatementTableReferences_ACU, decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind';
 import { buildSheetTableAliasMap_ACU } from '../../shared/sql-read-resolver';
 import { getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import {
@@ -36,7 +38,6 @@ import {
   findLastUsableReplacementAnchor_ACU,
   getExportedSqlReplayRuntimeState_ACU,
   getReplayOrderedFrameLogEntries_ACU,
-  materializeSqlRuntimeToState_ACU,
   mergeSameNameSheetIdentitiesForReplay_ACU,
   normalizeHistoricalReplayState_ACU,
   normalizeLegacyDuplicateCheckpointState_ACU,
@@ -56,13 +57,13 @@ import {
   type TableReplayBaseKindV2_ACU,
 } from './storage-frame-v2-replay';
 import {
-  extractValidEventSheetKeys_ACU,
   inspectIsolatedDataContainer_ACU,
   isReplayableV2TagData_ACU,
   resolveV2ReplayRoot_ACU,
   sanitizeScheduleSummaryMapV2_ACU,
   sanitizeSheetScheduleSummaryV2_ACU,
 } from './storage-frame-v2-root';
+import { getOrderedFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import { hasV2TableHistoryEvidence_ACU } from './storage-strategy-resolver';
 import type {
   TableCheckpointScheduleSummaryV2_ACU,
@@ -70,10 +71,12 @@ import type {
   TableMutationOperationV2_ACU,
   TablePatchV2_ACU,
   TableSheetCheckpointV2_ACU,
+  TableSheetTimelineEventV2_ACU,
   TableStorageFrameV2_ACU,
 } from './storage-frame-v2-types';
 import {
   evaluateRecoveryBackupsForIsolation_ACU,
+  isTemplateOnlyEmptyHistory_ACU,
   type RecoveryBackupBlockedReasonCode_ACU,
   type RecoveryBackupEvaluation_ACU,
 } from './table-v2-recovery-service';
@@ -247,12 +250,6 @@ interface PreRootHiddenEvidence_ACU {
   createdAt?: number;
 }
 
-interface ParsedSheetCheckpointRecord_ACU {
-  checkpoint: TableSheetCheckpointV2_ACU;
-  ordinal?: number;
-  position: number;
-}
-
 function deepClone_ACU<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
 }
@@ -268,6 +265,15 @@ function isSheetKey_ACU(value: unknown): value is string {
 function getErrorReason_ACU(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error || '未知错误');
   return redactReplaySqlFailureMessage_ACU(raw);
+}
+
+function createDefaultMate_ACU(): Mate_ACU {
+  return { type: 'acu', version: 1 } as Mate_ACU;
+}
+
+/** 只有表头的结构变更不算自带完整行数据的可信恢复内容。 */
+function hasCompleteRowDataForRecovery_ACU(sheet: Sheet_ACU | null | undefined): boolean {
+  return Boolean(sheet && Array.isArray(sheet.content) && sheet.content.length > 1);
 }
 
 function toRecoveryBackupDiagnostic_ACU(evaluation: RecoveryBackupEvaluation_ACU): V2RecoveryBackupDiagnostic_ACU {
@@ -296,14 +302,6 @@ function toRecoveryBackupDiagnostic_ACU(evaluation: RecoveryBackupEvaluation_ACU
     hasRestorableBackup: false,
     hasAnyBackupEvidence: evaluation.hasAnyBackupEvidence,
   };
-}
-
-function hasAnySheetRows_ACU(sheet: Sheet_ACU | null | undefined): boolean {
-  return Boolean(sheet && Array.isArray(sheet.content) && sheet.content.length > 1);
-}
-
-function createDefaultMate_ACU(): Mate_ACU {
-  return { type: 'acu', version: 1 } as Mate_ACU;
 }
 
 function validateSingleSheet_ACU(
@@ -338,206 +336,13 @@ function validateSingleSheet_ACU(
   }
 }
 
-// ─── SQL 语句表引用解析（用于 sql_batch / 缺 sheetKey 操作的多表归属判定）─────────
-
-type SqlQuote_ACU = '"' | '`' | '[' | null;
-interface SqlToken_ACU {
-  start: number;
-  end: number;
-  value: string;
-  quote: SqlQuote_ACU;
-  depth: number;
-  commaBefore: boolean;
-}
-
-function isSqlWordStart_ACU(char: string): boolean {
-  return /^[A-Za-z_\u0080-\uFFFF]$/.test(char);
-}
-
-function isSqlWordPart_ACU(char: string): boolean {
-  return /^[A-Za-z0-9_$\u0080-\uFFFF]$/.test(char);
-}
-
-function isSqlKeyword_ACU(token: SqlToken_ACU | undefined, keyword: string): boolean {
-  return Boolean(token && token.quote === null && token.value.toUpperCase() === keyword);
-}
-
-function tokenizeSqlForScan_ACU(sql: string): SqlToken_ACU[] | null {
-  const result: SqlToken_ACU[] = [];
-  let index = 0;
-  let depth = 0;
-  const commaDepths = new Set<number>();
-  while (index < sql.length) {
-    const char = sql[index];
-    const next = sql[index + 1];
-    if (char === '-' && next === '-') {
-      index += 2;
-      while (index < sql.length && sql[index] !== '\n' && sql[index] !== '\r') index += 1;
-      continue;
-    }
-    if (char === '/' && next === '*') {
-      const end = sql.indexOf('*/', index + 2);
-      if (end < 0) return null;
-      index = end + 2;
-      continue;
-    }
-    if (char === "'") {
-      index += 1;
-      while (index < sql.length) {
-        if (sql[index] !== "'") index += 1;
-        else if (sql[index + 1] === "'") index += 2;
-        else { index += 1; break; }
-      }
-      if (sql[index - 1] !== "'") return null;
-      continue;
-    }
-    if (char === ',') { commaDepths.add(depth); index += 1; continue; }
-    if (char === '(') { commaDepths.delete(depth); depth += 1; index += 1; continue; }
-    if (char === ')') { depth = Math.max(0, depth - 1); index += 1; continue; }
-    if (char === '"' || char === '`' || char === '[') {
-      const quote = char as Exclude<SqlQuote_ACU, null>;
-      const close = quote === '[' ? ']' : quote;
-      const start = index;
-      let value = '';
-      index += 1;
-      let closed = false;
-      while (index < sql.length) {
-        if (sql[index] !== close) value += sql[index++];
-        else if (sql[index + 1] === close) { value += close; index += 2; }
-        else { index += 1; closed = true; break; }
-      }
-      if (!closed) return null;
-      result.push({ start, end: index, value, quote, depth, commaBefore: commaDepths.delete(depth) });
-      continue;
-    }
-    if (isSqlWordStart_ACU(char)) {
-      const start = index;
-      index += 1;
-      while (index < sql.length && isSqlWordPart_ACU(sql[index])) index += 1;
-      result.push({ start, end: index, value: sql.slice(start, index), quote: null, depth, commaBefore: commaDepths.delete(depth) });
-      continue;
-    }
-    index += 1;
-  }
-  return result;
-}
-
-function readQualifiedTail_ACU(sql: string, tokens: SqlToken_ACU[], start: number): SqlToken_ACU | undefined {
-  let token = tokens[start];
-  if (!token) return undefined;
-  let index = start;
-  while (tokens[index + 1]
-    && tokens[index + 1].depth === token.depth
-    && /^\s*\.\s*$/.test(sql.slice(token.end, tokens[index + 1].start))) {
-    token = tokens[++index];
-  }
-  return token;
-}
-
-function collectCteNames_ACU(tokens: SqlToken_ACU[]): Set<string> {
-  const names = new Set<string>();
-  for (let withIndex = 0; withIndex < tokens.length; withIndex += 1) {
-    const withToken = tokens[withIndex];
-    if (!isSqlKeyword_ACU(withToken, 'WITH')) continue;
-    const depth = withToken.depth;
-    let index = withIndex + 1;
-    if (isSqlKeyword_ACU(tokens[index], 'RECURSIVE')) index += 1;
-    while (tokens[index] && tokens[index].depth === depth) {
-      const nameToken = tokens[index];
-      index += 1;
-      if (tokens[index]?.depth === depth + 1) {
-        const colDepth = tokens[index].depth;
-        while (tokens[index] && tokens[index].depth >= colDepth) index += 1;
-      }
-      if (!isSqlKeyword_ACU(tokens[index], 'AS')) break;
-      names.add(nameToken.value.toLowerCase());
-      index += 1;
-      if (!tokens[index] || tokens[index].depth !== depth + 1) break;
-      const defDepth = tokens[index].depth;
-      while (tokens[index] && tokens[index].depth >= defDepth) index += 1;
-      if (!tokens[index]?.commaBefore || tokens[index].depth !== depth) break;
-    }
-  }
-  return names;
-}
-
-function extractSqlStatementTableNames_ACU(statement: string): string[] | null {
-  const tokens = tokenizeSqlForScan_ACU(statement);
-  if (!tokens || tokens.length === 0) return null;
-
-  const cteNames = collectCteNames_ACU(tokens);
-  const found: string[] = [];
-  const addRef = (token: SqlToken_ACU | undefined): void => {
-    if (!token) return;
-    if (cteNames.has(token.value.toLowerCase())) return;
-    found.push(token.value);
-  };
-
-  // DDL: CREATE/ALTER/DROP TABLE
-  const first = tokens[0];
-  if (isSqlKeyword_ACU(first, 'CREATE') || isSqlKeyword_ACU(first, 'ALTER') || isSqlKeyword_ACU(first, 'DROP')) {
-    const ddlTable = parseDDLTableName(statement);
-    if (ddlTable) found.push(ddlTable);
-    let idx = 1;
-    if (isSqlKeyword_ACU(first, 'CREATE') && (isSqlKeyword_ACU(tokens[idx], 'TEMP') || isSqlKeyword_ACU(tokens[idx], 'TEMPORARY'))) {
-      idx += 1;
-    }
-    if (isSqlKeyword_ACU(tokens[idx], 'TABLE')) {
-      idx += 1;
-      if (isSqlKeyword_ACU(tokens[idx], 'IF')) {
-        idx += 1;
-        if (isSqlKeyword_ACU(tokens[idx], 'NOT')) idx += 1;
-        if (isSqlKeyword_ACU(tokens[idx], 'EXISTS')) idx += 1;
-      }
-      addRef(readQualifiedTail_ACU(statement, tokens, idx));
-    }
-  } else {
-    // DML: INSERT / REPLACE / UPDATE / DELETE (含 WITH ... 前缀)
-    const actionIndex = isSqlKeyword_ACU(first, 'WITH')
-      ? tokens.findIndex((token, index) => index > 0 && token.depth === 0
-        && token.quote === null
-        && ['INSERT', 'REPLACE', 'UPDATE', 'DELETE'].includes(token.value.toUpperCase()))
-      : 0;
-    const action = actionIndex >= 0 ? tokens[actionIndex] : undefined;
-    if (action) {
-      if (isSqlKeyword_ACU(action, 'INSERT') || isSqlKeyword_ACU(action, 'REPLACE')) {
-        let idx = actionIndex + 1;
-        if (isSqlKeyword_ACU(action, 'INSERT') && isSqlKeyword_ACU(tokens[idx], 'OR')) idx += 2;
-        if (isSqlKeyword_ACU(tokens[idx], 'INTO')) addRef(readQualifiedTail_ACU(statement, tokens, idx + 1));
-      } else if (isSqlKeyword_ACU(action, 'UPDATE')) {
-        let idx = actionIndex + 1;
-        if (isSqlKeyword_ACU(tokens[idx], 'OR')) idx += 2;
-        addRef(readQualifiedTail_ACU(statement, tokens, idx));
-      } else if (isSqlKeyword_ACU(action, 'DELETE') && isSqlKeyword_ACU(tokens[actionIndex + 1], 'FROM')) {
-        addRef(readQualifiedTail_ACU(statement, tokens, actionIndex + 2));
-      }
-    }
-  }
-
-  // FROM / JOIN / 逗号连接表
-  const terminators = new Set(['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'UNION', 'EXCEPT', 'INTERSECT', 'WINDOW', 'RETURNING', 'VALUES', 'SET']);
-  const fromDepths = new Set<number>();
-  for (let i = 0; i < tokens.length; i += 1) {
-    const token = tokens[i];
-    const upper = token.quote === null ? token.value.toUpperCase() : '';
-    if (terminators.has(upper)) fromDepths.delete(token.depth);
-    if (upper === 'FROM') fromDepths.add(token.depth);
-    if (upper === 'FROM' || upper === 'JOIN') {
-      const ref = readQualifiedTail_ACU(statement, tokens, i + 1);
-      if (ref && ref.depth === token.depth) addRef(ref);
-    } else if (token.commaBefore && fromDepths.has(token.depth)) {
-      addRef(token);
-    }
-  }
-
-  if (found.length === 0) return null;
-  return [...new Set(found)];
-}
+// ─── 表别名映射与操作归属判定（复用 sql-mutation-table-rebind 的表引用解析）─────────
 
 function buildKnownSheetAliasLookup_ACU(
   activeState: TableDataObject_ACU,
   knownSheetDefinitions: Record<string, Sheet_ACU>,
   identity: ReplayIdentityMergeContext_ACU,
+  extraAliases?: ReadonlyArray<{ alias: string; sheetKey: string }>,
 ): { aliasToSheetKey: Map<string, string>; ambiguousAliases: Set<string> } {
   const combined: TableDataObject_ACU = { mate: createDefaultMate_ACU() };
   for (const [key, sheet] of Object.entries(knownSheetDefinitions)) {
@@ -563,46 +368,50 @@ function buildKnownSheetAliasLookup_ACU(
   };
 
   const sheetEntries = Object.entries(combined).filter(([key, value]) => isSheetKey_ACU(key) && isPlainObject_ACU(value));
-  if (sheetEntries.length === 0) return { aliasToSheetKey, ambiguousAliases };
+  if (sheetEntries.length > 0) {
+    try {
+      const resolvedPhysical = resolvePhysicalTableNames_ACU(combined);
+      const physicalToKey = new Map<string, string>();
+      for (const [sheetKey] of sheetEntries) {
+        const physical = getPhysicalTableNameFromResolvedMap_ACU(resolvedPhysical, sheetKey);
+        if (physical) {
+          physicalToKey.set(physical.toLowerCase(), redirectReplaySheetKey_ACU(identity, sheetKey));
+          register(physical, sheetKey);
+        }
+        register(sheetKey, sheetKey);
+        const shortKey = sheetKey.slice('sheet_'.length);
+        if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(shortKey)) register(shortKey, sheetKey);
+      }
+      const tableAliases = buildSheetTableAliasMap_ACU([combined], {
+        includeExtendedAliases: true,
+        preResolvedPhysicalNames: [resolvedPhysical],
+      });
+      for (const conflict of tableAliases.conflicts) {
+        const normalizedConflict = decodeSqlIdentifier_ACU(conflict).normalize('NFKC').trim().toLocaleLowerCase('en-US');
+        ambiguousAliases.add(normalizedConflict);
+        aliasToSheetKey.delete(normalizedConflict);
+      }
+      for (const [alias, physical] of tableAliases.aliases) {
+        const owner = physicalToKey.get(physical.toLowerCase());
+        if (owner) register(alias, owner);
+      }
+    } catch {
+      for (const [sheetKey, raw] of sheetEntries) {
+        const sheet = raw as Sheet_ACU;
+        register(sheetKey, sheetKey);
+        if (sheet.name) register(sheet.name, sheetKey);
+        if (sheet.uid) register(sheet.uid, sheetKey);
+        const ddlName = sheet.sourceData?.ddl ? parseDDLTableName(sheet.sourceData.ddl) : null;
+        if (ddlName) register(ddlName, sheetKey);
+        if (Array.isArray(sheet.sourceData?.tableAliases)) {
+          for (const alias of sheet.sourceData.tableAliases) register(alias, sheetKey);
+        }
+      }
+    }
+  }
 
-  try {
-    const resolvedPhysical = resolvePhysicalTableNames_ACU(combined);
-    const physicalToKey = new Map<string, string>();
-    for (const [sheetKey] of sheetEntries) {
-      const physical = getPhysicalTableNameFromResolvedMap_ACU(resolvedPhysical, sheetKey);
-      if (physical) {
-        physicalToKey.set(physical.toLowerCase(), redirectReplaySheetKey_ACU(identity, sheetKey));
-        register(physical, sheetKey);
-      }
-      register(sheetKey, sheetKey);
-      const shortKey = sheetKey.slice('sheet_'.length);
-      if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(shortKey)) register(shortKey, sheetKey);
-    }
-    const tableAliases = buildSheetTableAliasMap_ACU([combined], {
-      includeExtendedAliases: true,
-      preResolvedPhysicalNames: [resolvedPhysical],
-    });
-    for (const conflict of tableAliases.conflicts) {
-      ambiguousAliases.add(decodeSqlIdentifier_ACU(conflict).normalize('NFKC').trim().toLocaleLowerCase('en-US'));
-      aliasToSheetKey.delete(decodeSqlIdentifier_ACU(conflict).normalize('NFKC').trim().toLocaleLowerCase('en-US'));
-    }
-    for (const [alias, physical] of tableAliases.aliases) {
-      const owner = physicalToKey.get(physical.toLowerCase());
-      if (owner) register(alias, owner);
-    }
-  } catch {
-    // 物理名冲突等异常情况下，回退按单表名/DDL表名/别名逐表登记，冲突自动进入 ambiguousAliases。
-    for (const [sheetKey, raw] of sheetEntries) {
-      const sheet = raw as Sheet_ACU;
-      register(sheetKey, sheetKey);
-      if (sheet.name) register(sheet.name, sheetKey);
-      if (sheet.uid) register(sheet.uid, sheetKey);
-      const ddlName = sheet.sourceData?.ddl ? parseDDLTableName(sheet.sourceData.ddl) : null;
-      if (ddlName) register(ddlName, sheetKey);
-      if (Array.isArray(sheet.sourceData?.tableAliases)) {
-        for (const alias of sheet.sourceData.tableAliases) register(alias, sheetKey);
-      }
-    }
+  for (const item of extraAliases || []) {
+    register(item.alias, item.sheetKey);
   }
   return { aliasToSheetKey, ambiguousAliases };
 }
@@ -612,6 +421,7 @@ function attributeSqlStatements_ACU(
   activeState: TableDataObject_ACU,
   knownSheetDefinitions: Record<string, Sheet_ACU>,
   identity: ReplayIdentityMergeContext_ACU,
+  extraAliases?: ReadonlyArray<{ alias: string; sheetKey: string }>,
 ): { attribution: V2UnreadableRecordAttribution_ACU; sheetKeys: string[] } {
   if (!Array.isArray(rawStatements)) {
     return { attribution: 'unattributable', sheetKeys: [] };
@@ -624,10 +434,11 @@ function attributeSqlStatements_ACU(
     activeState,
     knownSheetDefinitions,
     identity,
+    extraAliases,
   );
   const resolvedKeys = new Set<string>();
   for (const statement of statements) {
-    const tableNames = extractSqlStatementTableNames_ACU(statement);
+    const tableNames = collectSqlStatementTableReferences_ACU(statement);
     if (!tableNames || tableNames.length === 0) {
       return { attribution: 'unattributable', sheetKeys: [] };
     }
@@ -672,16 +483,32 @@ function attributeOperationForScan_ACU(
     };
   }
   if (kind === 'sql_sheet_batch') {
+    if (!Array.isArray(operation.statements)) {
+      return { attribution: 'unattributable', sheetKeys: [] };
+    }
     if (isSheetKey_ACU(operation.sheetKey)) {
       const primaryKey = redirectReplaySheetKey_ACU(identity, operation.sheetKey);
-      const involved = new Set<string>([primaryKey]);
-      // 检查是否额外引用了其他已知表（防御跨表语句藏在 sql_sheet_batch 中）
-      if (Array.isArray(operation.statements)) {
-        const sqlAttr = attributeSqlStatements_ACU(operation.statements, activeState, knownSheetDefinitions, identity);
-        if (sqlAttr.attribution !== 'unattributable') {
-          for (const key of sqlAttr.sheetKeys) involved.add(key);
-        }
+      const normalizedStatements = normalizeSqlStatementsForReplay_ACU(operation.statements.map((item: unknown) => String(item ?? '')));
+      if (normalizedStatements.length === 0) {
+        return { attribution: 'single_sheet', sheetKeys: [primaryKey] };
       }
+      const extraAliases: Array<{ alias: string; sheetKey: string }> = [];
+      if (typeof operation.tableName === 'string' && operation.tableName.trim()) {
+        extraAliases.push({ alias: operation.tableName, sheetKey: primaryKey });
+      }
+      const sqlAttr = attributeSqlStatements_ACU(
+        operation.statements,
+        activeState,
+        knownSheetDefinitions,
+        identity,
+        extraAliases,
+      );
+      // 若 sql_sheet_batch 语句引用了无法识别或存在歧义的表名（或词法损坏无法解析目标表），
+      // 不得忽略 unattributable 结论而声称只影响单一 sheetKey。
+      if (sqlAttr.attribution === 'unattributable') {
+        return { attribution: 'unattributable', sheetKeys: [] };
+      }
+      const involved = new Set<string>([primaryKey, ...sqlAttr.sheetKeys]);
       const keys = [...involved].sort();
       return {
         attribution: keys.length === 1 ? 'single_sheet' : 'multi_sheet',
@@ -721,22 +548,7 @@ function attributeOperationForScan_ACU(
   if (kind === 'data_replace') {
     return { attribution: 'unattributable', sheetKeys: [] };
   }
-  // 未知 operation kind：即使携带字段也无法保证不跨表产生副作用，统一标记无法归属。
   return { attribution: 'unattributable', sheetKeys: [] };
-}
-
-function legacyBarrierForScan_ACU(frame: TableStorageFrameV2_ACU, checkpoint: TableSheetCheckpointV2_ACU): number {
-  const barrier = checkpoint.timeline!.afterSeq;
-  if (!Number.isInteger(barrier) || barrier < 1 || !Number.isFinite(checkpoint.createdAt)) return barrier;
-  const raw = frame.logEntries;
-  const entries = Array.isArray(raw) ? raw : isPlainObject_ACU(raw) ? [raw] : [];
-  const target = entries.find((entry: any) => entry?.seq === barrier);
-  if (target && !(Number.isFinite(target.createdAt) && target.createdAt > checkpoint.createdAt)) return barrier;
-  const preceding = entries.filter((entry: any) => Number.isInteger(entry?.seq) && entry.seq < barrier);
-  if (!preceding.length || preceding.some((entry: any) => !Number.isFinite(entry.createdAt))) return barrier;
-  const committed = preceding.filter((entry: any) => entry.createdAt <= checkpoint.createdAt);
-  if (!committed.length) return barrier;
-  return Math.max(...committed.map((entry: any) => entry.seq));
 }
 
 function parseFrameSheetCheckpointsPerRecord_ACU(
@@ -750,17 +562,16 @@ function parseFrameSheetCheckpointsPerRecord_ACU(
   validTimeline: TableSheetCheckpointV2_ACU[];
   badRecords: V2UnreadableRecordEntry_ACU[];
 } {
-  const validRecords: ParsedSheetCheckpointRecord_ACU[] = [];
+  const validatedLegacyEntries: Array<{ recordKey: string; checkpoint: TableSheetCheckpointV2_ACU }> = [];
+  const validatedTimelineEvents: TableSheetTimelineEventV2_ACU[] = [];
   const badRecords: V2UnreadableRecordEntry_ACU[] = [];
-  let position = 0;
 
-  const validateAndAccept = (
+  const validateSingleCheckpoint = (
     recordKey: string,
     rawCheckpoint: unknown,
     artifactKind: 'per_sheet_checkpoint' | 'sheet_timeline_event',
     ordinal: number | undefined,
-  ): void => {
-    const pos = position++;
+  ): TableSheetCheckpointV2_ACU | null => {
     const cpObj = isPlainObject_ACU(rawCheckpoint) ? rawCheckpoint : null;
     const declaredKey = cpObj?.sheetKey;
     const candidateKey = isSheetKey_ACU(recordKey)
@@ -782,20 +593,20 @@ function parseFrameSheetCheckpointsPerRecord_ACU(
     };
 
     if (!cpObj || cpObj.kind !== 'sheet_full') {
-      pushBad(`${artifactKind === 'sheet_timeline_event' ? `sheetTimelineEvents` : `perSheetCheckpoints.${recordKey}`} 缺少有效的 sheet_full checkpoint`);
-      return;
+      pushBad(`${artifactKind === 'sheet_timeline_event' ? 'sheetTimelineEvents' : `perSheetCheckpoints.${recordKey}`} 缺少有效的 sheet_full checkpoint`);
+      return null;
     }
     if (!candidateKey) {
       pushBad(`perSheetCheckpoints 包含非法键: ${recordKey}`);
-      return;
+      return null;
     }
     if (!isPlainObject_ACU(cpObj.data)) {
       pushBad(`${artifactKind === 'sheet_timeline_event' ? 'sheetTimelineEvents' : `perSheetCheckpoints.${recordKey}`} 缺少有效的单表 data`);
-      return;
+      return null;
     }
     if (ordinal !== undefined && cpObj.timeline === undefined) {
       pushBad(`sheetTimelineEvents.${ordinal} 缺少有效的 timeline`);
-      return;
+      return null;
     }
 
     let normalizedTimeline: TableSheetCheckpointV2_ACU['timeline'];
@@ -807,24 +618,23 @@ function parseFrameSheetCheckpointsPerRecord_ACU(
         );
       } catch (error) {
         pushBad(getErrorReason_ACU(error));
-        return;
+        return null;
       }
     }
 
     const sheetValidation = validateSingleSheet_ACU(candidateKey, cpObj.data, `sheet checkpoint ${candidateKey}`, 'checkpoint');
     if (sheetValidation.ok === false) {
       pushBad(sheetValidation.reason);
-      return;
+      return null;
     }
 
-    const normalizedCheckpoint: TableSheetCheckpointV2_ACU = {
+    return {
       ...(deepClone_ACU(cpObj) as TableSheetCheckpointV2_ACU),
       kind: 'sheet_full',
       sheetKey: candidateKey,
       data: sheetValidation.sheet,
       ...(normalizedTimeline === undefined ? {} : { timeline: normalizedTimeline }),
     };
-    validRecords.push({ checkpoint: normalizedCheckpoint, ordinal, position: pos });
   };
 
   const legacy = (frame as any).perSheetCheckpoints;
@@ -841,7 +651,8 @@ function parseFrameSheetCheckpointsPerRecord_ACU(
       });
     } else {
       for (const [recordKey, checkpoint] of Object.entries(legacy)) {
-        validateAndAccept(recordKey, checkpoint, 'per_sheet_checkpoint', undefined);
+        const validated = validateSingleCheckpoint(recordKey, checkpoint, 'per_sheet_checkpoint', undefined);
+        if (validated) validatedLegacyEntries.push({ recordKey, checkpoint: validated });
       }
     }
   }
@@ -879,17 +690,18 @@ function parseFrameSheetCheckpointsPerRecord_ACU(
           continue;
         }
         seenOrdinals.add(event.ordinal);
-        validateAndAccept(sheetKey || String(index), cp, 'sheet_timeline_event', event.ordinal);
+        const validated = validateSingleCheckpoint(sheetKey || String(index), cp, 'sheet_timeline_event', event.ordinal);
+        if (validated) {
+          validatedTimelineEvents.push({ ordinal: event.ordinal, checkpoint: validated });
+        }
       }
     }
   }
 
   // 检查 legacy perSheetCheckpoints 归一化后是否重复 sheetKey（与 getValidatedSheetCheckpoints_ACU 一致）
   const legacyCounts = new Map<string, number>();
-  for (const rec of validRecords) {
-    if (rec.ordinal === undefined) {
-      legacyCounts.set(rec.checkpoint.sheetKey, (legacyCounts.get(rec.checkpoint.sheetKey) || 0) + 1);
-    }
+  for (const item of validatedLegacyEntries) {
+    legacyCounts.set(item.checkpoint.sheetKey, (legacyCounts.get(item.checkpoint.sheetKey) || 0) + 1);
   }
   const duplicateLegacyKeys = new Set<string>(
     [...legacyCounts.entries()].filter(([, count]) => count > 1).map(([key]) => key),
@@ -906,38 +718,25 @@ function parseFrameSheetCheckpointsPerRecord_ACU(
     });
   }
 
-  const keptRecords = validRecords
-    .filter(rec => !(rec.ordinal === undefined && duplicateLegacyKeys.has(rec.checkpoint.sheetKey)))
-    .map(rec => {
-      if (rec.ordinal !== undefined || !rec.checkpoint.timeline) return rec;
-      const afterSeq = legacyBarrierForScan_ACU(frame, rec.checkpoint);
-      if (afterSeq === rec.checkpoint.timeline.afterSeq) return rec;
-      return {
-        ...rec,
-        checkpoint: {
-          ...rec.checkpoint,
-          timeline: { ...rec.checkpoint.timeline, afterSeq },
-        },
-      };
-    })
-    .sort((left, right) => {
-      const a = left.checkpoint.timeline;
-      const b = right.checkpoint.timeline;
-      if (!a || !b) return a ? 1 : b ? -1 : left.position - right.position;
-      const barrier = a.afterSeq - b.afterSeq;
-      if (barrier) return barrier;
-      if (left.ordinal !== undefined || right.ordinal !== undefined) {
-        if (left.ordinal === undefined) return -1;
-        if (right.ordinal === undefined) return 1;
-        return left.ordinal - right.ordinal;
-      }
-      const time = left.checkpoint.createdAt - right.checkpoint.createdAt;
-      return Number.isFinite(time) && time !== 0 ? time : left.position - right.position;
-    });
+  const keptLegacyMap: Record<string, TableSheetCheckpointV2_ACU> = {};
+  for (const item of validatedLegacyEntries) {
+    if (duplicateLegacyKeys.has(item.checkpoint.sheetKey)) continue;
+    keptLegacyMap[item.checkpoint.sheetKey] = item.checkpoint;
+  }
+
+  // 直接复用 storage-frame-v2-sheet-events.ts 的 getOrderedFrameSheetCheckpointRecords_ACU
+  // （含 legacyBarrier_ACU 与规范排序比较器），不重复实现 barrier 与排序逻辑。
+  const syntheticFrame: TableStorageFrameV2_ACU = {
+    version: 2,
+    logEntries: frame.logEntries,
+    ...(Object.keys(keptLegacyMap).length > 0 ? { perSheetCheckpoints: keptLegacyMap } : {}),
+    ...(validatedTimelineEvents.length > 0 ? { sheetTimelineEvents: validatedTimelineEvents } : {}),
+  };
+  const ordered = getOrderedFrameSheetCheckpointRecords_ACU(syntheticFrame);
 
   return {
-    validUntimed: keptRecords.filter(rec => rec.checkpoint.timeline === undefined).map(rec => rec.checkpoint),
-    validTimeline: keptRecords.filter(rec => rec.checkpoint.timeline !== undefined).map(rec => rec.checkpoint),
+    validUntimed: ordered.filter(rec => rec.checkpoint.timeline === undefined).map(rec => rec.checkpoint),
+    validTimeline: ordered.filter(rec => rec.checkpoint.timeline !== undefined).map(rec => rec.checkpoint),
     badRecords,
   };
 }
@@ -1195,7 +994,6 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
   const records: V2UnreadableRecordEntry_ACU[] = [];
   let hasAnyV2Trace = false;
   let hasUnattributableAtOrAfterRoot = false;
-  let hasUnsyncedSqliteWrites = false;
 
   const runtime: SqlReplayRuntime_ACU = {
     engine: new SqliteEngine(),
@@ -1226,7 +1024,18 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     return tracker;
   };
 
-  const syncTrackersFromState = (sourceState: TableDataObject_ACU, updateFloor?: { messageIndex: number; aiFloor: number }): void => {
+  /** 坏表或受无法归属记录波及的表在重新获得自带完整行数据的可信快照后，从该处恢复推进（坏记录仍留存明细）。 */
+  const unfreezeTrackerForCompleteRecovery = (tracker: InternalSheetTracker_ACU): void => {
+    tracker.broken = false;
+    tracker.affectedByUnattributableRecord = false;
+    tracker.missingFromMessageIndex = undefined;
+    tracker.missingFromAiFloor = undefined;
+  };
+
+  const syncTrackersFromState = (
+    sourceState: TableDataObject_ACU,
+    updateFloor?: { messageIndex: number; aiFloor: number; targetKeys?: ReadonlySet<string> },
+  ): void => {
     for (const [key, raw] of Object.entries(sourceState)) {
       if (!isSheetKey_ACU(key) || !isPlainObject_ACU(raw)) continue;
       const sheet = raw as Sheet_ACU;
@@ -1236,30 +1045,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       tracker.sheetName = String(sheet.name || tracker.sheetName || key);
       tracker.lastUsableData = deepClone_ACU(sheet);
       knownSheetDefinitions[key] = deepClone_ACU(sheet);
-      if (updateFloor) {
+      if (updateFloor && (!updateFloor.targetKeys || updateFloor.targetKeys.has(key))) {
         tracker.lastUsableMessageIndex = updateFloor.messageIndex;
         tracker.lastUsableAiFloor = updateFloor.aiFloor;
       }
-    }
-  };
-
-  const syncHealthyFromSqliteIfNeeded = (): void => {
-    if (!runtime.loaded || !hasUnsyncedSqliteWrites) return;
-    try {
-      const exported = getExportedSqlReplayRuntimeState_ACU(runtime, activeHealthyState);
-      for (const [key, raw] of Object.entries(exported)) {
-        if (!isSheetKey_ACU(key) || !isPlainObject_ACU(raw)) continue;
-        const tracker = trackers.get(key);
-        if (tracker && !tracker.broken) {
-          tracker.lastUsableData = deepClone_ACU(raw as Sheet_ACU);
-          tracker.sheetName = String((raw as Sheet_ACU).name || tracker.sheetName || key);
-          knownSheetDefinitions[key] = deepClone_ACU(raw as Sheet_ACU);
-          activeHealthyState[key] = deepClone_ACU(raw as Sheet_ACU);
-        }
-      }
-      hasUnsyncedSqliteWrites = false;
-    } catch {
-      // 若 SQLite 导出异常，保留之前已冻结的 lastUsableData 快照。
     }
   };
 
@@ -1300,7 +1089,6 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     }
 
     if (entry.attribution === 'unattributable') {
-      syncHealthyFromSqliteIfNeeded();
       if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
       hasUnattributableAtOrAfterRoot = true;
       for (const tracker of trackers.values()) {
@@ -1318,8 +1106,8 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       return;
     }
 
-    // single_sheet / multi_sheet 根后损坏：先同步 SQLite 写回再冻结受影响表，其他表保持推进。
-    syncHealthyFromSqliteIfNeeded();
+    // single_sheet / multi_sheet 根后损坏：仅冻结受影响表，其他表保持推进。
+    // activeHealthyState 与各表 lastUsableData 均已在最近一次成功操作/导出后同步，无需二次导出。
     let removedAnyActive = false;
     for (const rawKey of entry.sheetKeys) {
       const sheetKey = redirectReplaySheetKey_ACU(identity, rawKey);
@@ -1344,6 +1132,48 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     }
     if (removedAnyActive && runtime.loaded) {
       disposeSqlReplayRuntime_ACU(runtime);
+    }
+  };
+
+  /**
+   * 同步 SQLite 执行后的导出结果到 activeHealthyState 与对应 tracker。
+   * 仅当严格导出成功时才推进 lastUsableData 与 lastUsableMessageIndex/AiFloor；
+   * 导出异常时直接抛出交由调用方 dispose 运行时并记录坏记录，绝不吞错。
+   */
+  const syncAndCommitAfterSqlOp = (
+    messageIndex: number,
+    aiFloor: number,
+    targetKeys: readonly string[],
+  ): void => {
+    const exported = getExportedSqlReplayRuntimeState_ACU(runtime, activeHealthyState);
+    const targetSet = new Set(targetKeys.map(key => redirectReplaySheetKey_ACU(identity, key)));
+
+    // 若 SQL（如 DROP TABLE）移除了某活跃表，同步从 activeHealthyState 与 trackers 移除，避免复活。
+    for (const existingKey of Object.keys(activeHealthyState)) {
+      if (!isSheetKey_ACU(existingKey)) continue;
+      if (!Object.prototype.hasOwnProperty.call(exported, existingKey)) {
+        delete activeHealthyState[existingKey];
+        const removedTracker = trackers.get(existingKey);
+        if (removedTracker && removedTracker.visibility === 'active') {
+          trackers.delete(existingKey);
+        }
+      }
+    }
+
+    for (const [key, raw] of Object.entries(exported)) {
+      if (!isSheetKey_ACU(key) || !isPlainObject_ACU(raw)) continue;
+      const sheet = raw as Sheet_ACU;
+      activeHealthyState[key] = deepClone_ACU(sheet);
+      const tracker = ensureTracker(key, 'active');
+      if (tracker.broken) continue;
+      tracker.visibility = 'active';
+      tracker.sheetName = String(sheet.name || tracker.sheetName || key);
+      tracker.lastUsableData = deepClone_ACU(sheet);
+      knownSheetDefinitions[key] = deepClone_ACU(sheet);
+      if (targetSet.size === 0 || targetSet.has(key)) {
+        tracker.lastUsableMessageIndex = messageIndex;
+        tracker.lastUsableAiFloor = aiFloor;
+      }
     }
   };
 
@@ -1561,19 +1391,24 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     }
 
     // ── Phase 3：从回放起点到 maxMessageIndex 逐楼层、按单表推进 ──
-    const applySingleSheetCheckpoint = async (
+    const applySingleSheetCheckpoint = (
       checkpoint: TableSheetCheckpointV2_ACU,
       messageIndex: number,
       aiFloor: number,
-    ): Promise<void> => {
+    ): void => {
       const targetKey = redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey);
       knownSheetDefinitions[targetKey] = deepClone_ACU(checkpoint.data);
-      if (hasUnattributableAtOrAfterRoot) return;
       const existingTracker = trackers.get(targetKey);
-      if (existingTracker?.broken) return;
+      const carriesCompleteRows = hasCompleteRowDataForRecovery_ACU(checkpoint.data);
 
-      await materializeSqlRuntimeToState_ACU(runtime, activeHealthyState);
-      hasUnsyncedSqliteWrites = false;
+      // 已冻结的表（无论因单表坏记录还是无法归属坏记录）：只有自带完整行数据的可信快照才能恢复推进；
+      // 只有表头的结构变更不算完整内容，不得覆盖或解冻原最后可用数据。
+      if (existingTracker?.broken) {
+        if (!carriesCompleteRows) return;
+        unfreezeTrackerForCompleteRecovery(existingTracker);
+      }
+
+      if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
 
       if (checkpoint.timeline?.kind === 'sheet_hide') {
         const resolvedKey = supersedeSameNameSheetForReplay_ACU(
@@ -1590,6 +1425,8 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         syncIdentityRedirectsOnTrackers();
         delete activeHealthyState[resolvedKey];
         const tracker = ensureTracker(resolvedKey, 'hidden');
+        if (carriesCompleteRows) unfreezeTrackerForCompleteRecovery(tracker);
+        else if (!existingTracker && hasUnattributableAtOrAfterRoot) tracker.affectedByUnattributableRecord = true;
         tracker.visibility = 'hidden';
         tracker.sheetName = String(checkpoint.data.name || tracker.sheetName || resolvedKey);
         tracker.lastUsableData = deepClone_ACU(checkpoint.data);
@@ -1628,6 +1465,8 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       activeHealthyState[resolvedKey] = incoming;
       syncIdentityRedirectsOnTrackers();
       const tracker = ensureTracker(resolvedKey, 'active');
+      if (carriesCompleteRows) unfreezeTrackerForCompleteRecovery(tracker);
+      else if (!existingTracker && hasUnattributableAtOrAfterRoot) tracker.affectedByUnattributableRecord = true;
       tracker.visibility = 'active';
       tracker.sheetName = String(incoming.name || tracker.sheetName || resolvedKey);
       tracker.lastUsableData = deepClone_ACU(incoming);
@@ -1725,7 +1564,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
 
       if (!isAnchorFrame) {
         for (const cp of parsedCps.validUntimed) {
-          await applySingleSheetCheckpoint(cp, messageIndex, aiFloor);
+          applySingleSheetCheckpoint(cp, messageIndex, aiFloor);
         }
       }
 
@@ -1749,10 +1588,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         ? parsedCps.validTimeline.filter(cp => cp.timeline!.afterSeq >= replacementAnchorCursor!.seq)
         : [...parsedCps.validTimeline];
 
-      const applyDueTimeline = async (nextSeq: number): Promise<void> => {
+      const applyDueTimeline = (nextSeq: number): void => {
         const due = pendingTimeline.filter(cp => cp.timeline!.afterSeq < nextSeq);
         for (const cp of due) {
-          await applySingleSheetCheckpoint(cp, messageIndex, aiFloor);
+          applySingleSheetCheckpoint(cp, messageIndex, aiFloor);
           const idx = pendingTimeline.indexOf(cp);
           if (idx >= 0) pendingTimeline.splice(idx, 1);
         }
@@ -1760,7 +1599,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
 
       for (const entry of entries) {
         if (isAnchorFrame && entry.seq < replacementAnchorCursor!.seq) continue;
-        await applyDueTimeline(entry.seq);
+        applyDueTimeline(entry.seq);
 
         const rawOps = (entry as any).operations;
         const rawPatches = (entry as any).patches;
@@ -1795,7 +1634,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
               ? operation.kind
               : 'unknown';
 
-            // data_replace 按单表逐一校验，避免单表坏数据牵连其他完好表。
+            // data_replace：按单表逐一校验；带完整行数据的可信表可从冻结态恢复；被移除的活跃表同步移除不复活。
             if (opKind === 'data_replace') {
               const replaceData = (operation as any).data;
               if (!isPlainObject_ACU(replaceData) || !Object.keys(replaceData).some(isSheetKey_ACU)) {
@@ -1813,13 +1652,15 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 });
                 continue;
               }
-              if (hasUnattributableAtOrAfterRoot) continue;
-              await materializeSqlRuntimeToState_ACU(runtime, activeHealthyState);
-              hasUnsyncedSqliteWrites = false;
-              const nextKeys = new Set<string>();
-              for (const sheetKey of Object.keys(replaceData).filter(isSheetKey_ACU)) {
-                nextKeys.add(sheetKey);
-                const validated = validateSingleSheet_ACU(sheetKey, replaceData[sheetKey], `data_replace ${sheetKey}`, 'historical');
+              if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
+              if (isPlainObject_ACU(replaceData.mate)) {
+                activeHealthyState.mate = deepClone_ACU(replaceData.mate) as Mate_ACU;
+              }
+              const nextCanonicalKeys = new Set<string>();
+              for (const rawKey of Object.keys(replaceData).filter(isSheetKey_ACU)) {
+                const resolvedKey = redirectReplaySheetKey_ACU(identity, rawKey);
+                nextCanonicalKeys.add(resolvedKey);
+                const validated = validateSingleSheet_ACU(rawKey, replaceData[rawKey], `data_replace ${rawKey}`, 'historical');
                 if (validated.ok === false) {
                   recordBadEntry({
                     messageIndex,
@@ -1827,7 +1668,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                     scope: 'at_or_after_root',
                     artifactKind: 'operation',
                     attribution: 'single_sheet',
-                    sheetKeys: [sheetKey],
+                    sheetKeys: [resolvedKey],
                     seq: entry.seq,
                     operationIndex,
                     operationKind: opKind,
@@ -1835,22 +1676,41 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   });
                   continue;
                 }
-                const tracker = ensureTracker(sheetKey, 'active');
-                if (!tracker.broken) {
-                  activeHealthyState[sheetKey] = validated.sheet;
-                  tracker.visibility = 'active';
-                  tracker.sheetName = String(validated.sheet.name || sheetKey);
-                  tracker.lastUsableData = deepClone_ACU(validated.sheet);
-                  tracker.lastUsableMessageIndex = messageIndex;
-                  tracker.lastUsableAiFloor = aiFloor;
-                  knownSheetDefinitions[sheetKey] = deepClone_ACU(validated.sheet);
+                const existingTracker = trackers.get(resolvedKey);
+                const carriesCompleteRows = hasCompleteRowDataForRecovery_ACU(validated.sheet);
+                if (existingTracker?.broken) {
+                  if (!carriesCompleteRows) {
+                    // 仅表头不能解冻已坏表，保留其损坏前最后可用内容。
+                    continue;
+                  }
+                  unfreezeTrackerForCompleteRecovery(existingTracker);
                 }
+                const tracker = ensureTracker(resolvedKey, 'active');
+                if (!existingTracker && hasUnattributableAtOrAfterRoot && !carriesCompleteRows) {
+                  tracker.affectedByUnattributableRecord = true;
+                }
+                activeHealthyState[resolvedKey] = validated.sheet;
+                tracker.visibility = 'active';
+                tracker.sheetName = String(validated.sheet.name || resolvedKey);
+                tracker.lastUsableData = deepClone_ACU(validated.sheet);
+                tracker.lastUsableMessageIndex = messageIndex;
+                tracker.lastUsableAiFloor = aiFloor;
+                knownSheetDefinitions[resolvedKey] = deepClone_ACU(validated.sheet);
               }
+              // 移除未出现在 data_replace 中的活跃表（与严格回放 replaceState_ACU 一致，防止已移除表复活）
               for (const existingKey of Object.keys(activeHealthyState)) {
-                if (isSheetKey_ACU(existingKey) && !nextKeys.has(existingKey)) {
+                if (isSheetKey_ACU(existingKey) && !nextCanonicalKeys.has(existingKey)) {
                   delete activeHealthyState[existingKey];
                 }
               }
+              for (const [trackedKey, tracker] of [...trackers.entries()]) {
+                if (tracker.visibility === 'active' && !nextCanonicalKeys.has(trackedKey)) {
+                  trackers.delete(trackedKey);
+                }
+              }
+              mergeSameNameSheetIdentitiesForReplay_ACU(activeHealthyState, identity, 'k3a-data-replace');
+              syncIdentityRedirectsOnTrackers();
+              syncTrackersFromState(activeHealthyState);
               continue;
             }
 
@@ -1862,13 +1722,12 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             );
 
             if (attribution.attribution === 'unattributable') {
-              // 无法归属的操作：若当前全部表仍完好且是合法全局操作（sql_batch / table_edit_dsl），
-              // 先试执行以确认它是否是坏记录；若执行失败或已有表损坏导致无法安全验证，则标记为无法归属坏记录。
               const anySheetBroken = [...trackers.values()].some(t => t.broken);
               if (!hasUnattributableAtOrAfterRoot
                 && !anySheetBroken
                 && (opKind === 'sql_batch' || opKind === 'table_edit_dsl')) {
                 try {
+                  if (opKind !== 'sql_batch' && runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
                   await applyTableOperationV2_ACU(
                     activeHealthyState,
                     operation,
@@ -1879,21 +1738,14 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                     identity,
                   );
                   if (opKind === 'sql_batch') {
-                    hasUnsyncedSqliteWrites = true;
-                    for (const key of Object.keys(activeHealthyState)) {
-                      if (!isSheetKey_ACU(key)) continue;
-                      const tracker = ensureTracker(key, 'active');
-                      if (!tracker.broken) {
-                        tracker.lastUsableMessageIndex = messageIndex;
-                        tracker.lastUsableAiFloor = aiFloor;
-                      }
-                    }
+                    syncAndCommitAfterSqlOp(messageIndex, aiFloor, []);
                   } else {
                     syncIdentityRedirectsOnTrackers();
                     syncTrackersFromState(activeHealthyState, { messageIndex, aiFloor });
                   }
                   continue;
                 } catch (error) {
+                  if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
                   recordBadEntry({
                     messageIndex,
                     aiFloor,
@@ -1909,6 +1761,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   continue;
                 }
               }
+              if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
               recordBadEntry({
                 messageIndex,
                 aiFloor,
@@ -1926,12 +1779,40 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
               continue;
             }
 
-            if (hasUnattributableAtOrAfterRoot) continue;
-
             const targetKeys = attribution.sheetKeys;
+
+            // sheet_replace：若目标表此前处于冻结态，且新表自带完整行数据，则先校验再解冻恢复。
+            if (opKind === 'sheet_replace' && targetKeys.length === 1) {
+              const targetKey = redirectReplaySheetKey_ACU(identity, targetKeys[0]);
+              const existingTracker = trackers.get(targetKey);
+              if (existingTracker?.broken) {
+                const validated = validateSingleSheet_ACU(targetKey, (operation as any).sheet, `sheet_replace@${targetKey}`, 'historical');
+                if (validated.ok === false) {
+                  recordBadEntry({
+                    messageIndex,
+                    aiFloor,
+                    scope: 'at_or_after_root',
+                    artifactKind: 'operation',
+                    attribution: 'single_sheet',
+                    sheetKeys: [targetKey],
+                    seq: entry.seq,
+                    operationIndex,
+                    operationKind: opKind,
+                    reason: validated.reason,
+                  });
+                  continue;
+                }
+                if (!hasCompleteRowDataForRecovery_ACU(validated.sheet)) {
+                  // 只有表头的整表替换不算完整内容，保持原冻结态。
+                  continue;
+                }
+                unfreezeTrackerForCompleteRecovery(existingTracker);
+              }
+            }
+
             const brokenTargets = targetKeys.filter(key => trackers.get(redirectReplaySheetKey_ACU(identity, key))?.broken);
             if (brokenTargets.length === targetKeys.length) {
-              // 涉及的全部表均已在更早楼层冻结，不继续在坏表上叠加后续增量。
+              // 涉及的全部表均处于冻结态且本操作不是带完整行数据的整表替换，跳过增量。
               continue;
             }
             if (brokenTargets.length > 0) {
@@ -1955,8 +1836,6 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
               continue;
             }
 
-            // 模板临时补锚被禁用：增量操作（sql_sheet_batch / row_upsert / row_delete / meta_update / sheet_schema_migrate）
-            // 的目标表不在当前状态中时，不从模板临时垫底，也不静默跳过，直接标为缺少可信基底。
             const isSqlOp = opKind === 'sql_sheet_batch' || opKind === 'sql_batch';
             const requiresExistingSheet = opKind === 'sql_sheet_batch'
               || opKind === 'row_upsert'
@@ -1983,8 +1862,8 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
               }
             }
 
-            if (!isSqlOp && hasUnsyncedSqliteWrites) {
-              syncHealthyFromSqliteIfNeeded();
+            if (!isSqlOp && runtime.loaded) {
+              disposeSqlReplayRuntime_ACU(runtime);
             }
 
             try {
@@ -1998,33 +1877,14 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 identity,
               );
               if (isSqlOp) {
-                hasUnsyncedSqliteWrites = true;
-                for (const key of targetKeys) {
-                  const resolved = redirectReplaySheetKey_ACU(identity, key);
-                  const tracker = ensureTracker(resolved, 'active');
-                  if (!tracker.broken) {
-                    tracker.lastUsableMessageIndex = messageIndex;
-                    tracker.lastUsableAiFloor = aiFloor;
-                  }
-                }
+                syncAndCommitAfterSqlOp(messageIndex, aiFloor, targetKeys);
               } else {
-                hasUnsyncedSqliteWrites = false;
                 syncIdentityRedirectsOnTrackers();
-                for (const key of targetKeys) {
-                  const resolved = redirectReplaySheetKey_ACU(identity, key);
-                  const updatedSheet = activeHealthyState[resolved];
-                  if (isPlainObject_ACU(updatedSheet)) {
-                    const tracker = ensureTracker(resolved, 'active');
-                    tracker.visibility = 'active';
-                    tracker.sheetName = String((updatedSheet as Sheet_ACU).name || tracker.sheetName || resolved);
-                    tracker.lastUsableData = deepClone_ACU(updatedSheet as Sheet_ACU);
-                    tracker.lastUsableMessageIndex = messageIndex;
-                    tracker.lastUsableAiFloor = aiFloor;
-                    knownSheetDefinitions[resolved] = deepClone_ACU(updatedSheet as Sheet_ACU);
-                  }
-                }
+                const updatedTargetSet = new Set(targetKeys.map(k => redirectReplaySheetKey_ACU(identity, k)));
+                syncTrackersFromState(activeHealthyState, { messageIndex, aiFloor, targetKeys: updatedTargetSet });
               }
             } catch (error) {
+              if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
               recordBadEntry({
                 messageIndex,
                 aiFloor,
@@ -2057,9 +1917,8 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             });
             continue;
           }
-          if (rawPatches.length > 0 && !hasUnattributableAtOrAfterRoot) {
-            await materializeSqlRuntimeToState_ACU(runtime, activeHealthyState);
-            hasUnsyncedSqliteWrites = false;
+          if (rawPatches.length > 0) {
+            if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
             for (let patchIndex = 0; patchIndex < rawPatches.length; patchIndex += 1) {
               const patch = rawPatches[patchIndex] as TablePatchV2_ACU;
               const patchKind = isPlainObject_ACU(patch) && typeof patch.kind === 'string' ? patch.kind : 'unknown';
@@ -2082,7 +1941,27 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 break;
               }
               const tracker = trackers.get(patchKey);
-              if (tracker?.broken) continue;
+              if (tracker?.broken) {
+                if (patchKind !== 'sheet_replace') continue;
+                const validated = validateSingleSheet_ACU(patchKey, (patch as any).sheet, `legacy sheet_replace@${patchKey}`, 'historical');
+                if (validated.ok === false) {
+                  recordBadEntry({
+                    messageIndex,
+                    aiFloor,
+                    scope: 'at_or_after_root',
+                    artifactKind: 'patch',
+                    attribution: 'single_sheet',
+                    sheetKeys: [patchKey],
+                    seq: entry.seq,
+                    operationIndex: patchIndex,
+                    operationKind: patchKind,
+                    reason: validated.reason,
+                  });
+                  continue;
+                }
+                if (!hasCompleteRowDataForRecovery_ACU(validated.sheet)) continue;
+                unfreezeTrackerForCompleteRecovery(tracker);
+              }
               if (patchKind !== 'sheet_replace'
                 && !Object.prototype.hasOwnProperty.call(activeHealthyState, patchKey)
                 && !identity.loserKeys.has((patch as any).sheetKey)) {
@@ -2134,14 +2013,11 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         }
       }
 
-      await applyDueTimeline(Number.POSITIVE_INFINITY);
+      applyDueTimeline(Number.POSITIVE_INFINITY);
     }
 
-    // ── Phase 4：最终物化同步与结果汇总 ──
-    if (runtime.loaded) {
-      await materializeSqlRuntimeToState_ACU(runtime, activeHealthyState);
-      hasUnsyncedSqliteWrites = false;
-    }
+    // ── Phase 4：最终身份归并同步（SQLite 每步已同步导出，直接清理运行时即可）──
+    if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
     mergeSameNameSheetIdentitiesForReplay_ACU(activeHealthyState, identity, 'k3a-final');
     syncIdentityRedirectsOnTrackers();
     syncTrackersFromState(activeHealthyState);
@@ -2187,35 +2063,26 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     scheduleSummaryBySheet = {};
   }
 
-  // 判断是否为“仅模板临时垫底空表”（不算读出）。
-  const anyTrackerHasDataRows = [...trackers.values()].some(t => hasAnySheetRows_ACU(t.lastUsableData));
-  const isTemplateBaselineOnly = (() => {
-    if (baseKind === 'none') return false;
-    if (anyTrackerHasDataRows) return false;
-    if (baseKind === 'replacement_anchor' || baseKind === 'compat_transition_checkpoint' || baseKind === 'spv79_transition_checkpoint') {
-      return false;
+  // 复用 table-v2-recovery-service.ts 的 isTemplateOnlyEmptyHistory_ACU 判定模板临时垫底空表（不算读出）。
+  const activeSnapshotForTemplateCheck: TableDataObject_ACU = { mate: createDefaultMate_ACU() };
+  const hiddenForTemplateCheck: Array<{ sheetKey: string; data: Sheet_ACU }> = [];
+  for (const tracker of trackers.values()) {
+    if (!tracker.lastUsableData) continue;
+    if (tracker.visibility === 'hidden') {
+      hiddenForTemplateCheck.push({ sheetKey: tracker.sheetKey, data: tracker.lastUsableData });
+    } else {
+      activeSnapshotForTemplateCheck[tracker.sheetKey] = tracker.lastUsableData;
     }
-    const checkpoint = checkpointRef?.frame.checkpoint;
-    if (!checkpoint) return false;
-    if (checkpoint.fallbackProvenance?.kind === 'manual_refill_template_root') return true;
-    if (checkpoint.reason !== 'init' && checkpoint.reason !== 'migration') return false;
-    const hasReadableHidden = [...trackers.values()].some(t => t.visibility === 'hidden' && t.lastUsableData !== null);
-    if (hasReadableHidden) return false;
-    if (Object.keys(sanitizeScheduleSummaryMapV2_ACU(checkpoint.scheduleSummary, { dropEmptyEntries: true })).length > 0) {
-      return false;
-    }
-    const cpEvent = isPlainObject_ACU(checkpoint.event) ? checkpoint.event : undefined;
-    if (extractValidEventSheetKeys_ACU(cpEvent?.filledSheetKeys).length > 0
-      || extractValidEventSheetKeys_ACU(cpEvent?.groupKeys).length > 0) {
-      return false;
-    }
-    const hasAnyLogs = frameRefs.some(ref => {
-      const rawLogs = (ref.frame as { logEntries?: unknown }).logEntries;
-      if (Array.isArray(rawLogs)) return rawLogs.length > 0;
-      return isPlainObject_ACU(rawLogs);
-    });
-    return !hasAnyLogs;
-  })();
+  }
+  const isTemplateBaselineOnly = baseKind !== 'none'
+    && isTemplateOnlyEmptyHistory_ACU(
+      chat,
+      isolationKey,
+      maxMessageIndex,
+      baseKind,
+      activeSnapshotForTemplateCheck,
+      hiddenForTemplateCheck,
+    );
 
   // 构建每张表的最终结构化结果
   const sheetsByKey: Record<string, V2PerSheetReadResult_ACU> = {};
@@ -2237,7 +2104,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     if (!hasTrustedData) {
       status = 'no_trusted_data';
       noTrustedDataSheetKeys.push(sheetKey);
-    } else if (tracker.broken || tracker.affectedByUnattributableRecord || hasUnattributableAtOrAfterRoot) {
+    } else if (tracker.broken || tracker.affectedByUnattributableRecord) {
       status = 'partial';
       partialSheetKeys.push(sheetKey);
       readableSheetKeys.push(sheetKey);
@@ -2271,7 +2138,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       ...(tracker.missingFromMessageIndex !== undefined
         ? { missingFromMessageIndex: tracker.missingFromMessageIndex, missingFromAiFloor: tracker.missingFromAiFloor }
         : {}),
-      affectedByUnattributableRecord: tracker.affectedByUnattributableRecord || hasUnattributableAtOrAfterRoot,
+      affectedByUnattributableRecord: tracker.affectedByUnattributableRecord,
       unreadableRecords: tracker.unreadableRecords.map(item => ({ ...item, sheetKeys: [...item.sheetKeys] })),
       ...(tracker.hideSourcePresetName ? { hideSourcePresetName: tracker.hideSourcePresetName } : {}),
       ...(tracker.lastTimelineCreatedAt !== undefined ? { lastTimelineCreatedAt: tracker.lastTimelineCreatedAt } : {}),
