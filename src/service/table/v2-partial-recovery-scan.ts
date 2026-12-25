@@ -1084,9 +1084,13 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
   const preRootHiddenBySheet = new Map<string, PreRootHiddenEvidence_ACU>();
   const preRootBadRecordsBySheet = new Map<string, V2UnreadableRecordEntry_ACU[]>();
   const records: V2UnreadableRecordEntry_ACU[] = [];
+  /** 历史上在起点及之后出现过的全部无法归属坏记录（仅供报告与隐藏表保底，永不清空）。 */
   const unattributableAtOrAfterRootEntries: V2UnreadableRecordEntry_ACU[] = [];
+  /** 当前活跃表状态仍受无法归属坏记录影响的明细（全有效 data_replace 后清空）。 */
+  const activeUnattributableEntries: V2UnreadableRecordEntry_ACU[] = [];
   let hasAnyV2Trace = false;
   let hasUnattributableAtOrAfterRoot = false;
+  let activeStateTaintedByUnattributable = false;
   let dslOrderUntrusted = false;
 
   const runtime: SqlReplayRuntime_ACU = {
@@ -1236,16 +1240,19 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
   };
 
   /** 无法归属坏记录之后以不完整记录（如仅表头 schema_change）引入的新表：标 partial 并冻结，补齐 missingFrom 与关联坏记录。 */
-  const freezeNewTrackerFromUnattributable = (tracker: InternalSheetTracker_ACU): void => {
-    if (unattributableAtOrAfterRootEntries.length === 0) return;
-    const first = unattributableAtOrAfterRootEntries[0];
+  const freezeNewTrackerFromUnattributable = (
+    tracker: InternalSheetTracker_ACU,
+    sourceEntries: readonly V2UnreadableRecordEntry_ACU[] = activeUnattributableEntries,
+  ): void => {
+    if (sourceEntries.length === 0) return;
+    const first = sourceEntries[0];
     tracker.affectedByUnattributableRecord = true;
     tracker.broken = true;
     if (tracker.missingFromMessageIndex === undefined) {
       tracker.missingFromMessageIndex = first.messageIndex;
       tracker.missingFromAiFloor = first.aiFloor;
     }
-    for (const bad of unattributableAtOrAfterRootEntries) {
+    for (const bad of sourceEntries) {
       if (!tracker.unreadableRecords.includes(bad)) {
         tracker.unreadableRecords.push(bad);
       }
@@ -1385,7 +1392,9 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     if (entry.attribution === 'unattributable') {
       if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
       hasUnattributableAtOrAfterRoot = true;
+      activeStateTaintedByUnattributable = true;
       unattributableAtOrAfterRootEntries.push(entry);
+      activeUnattributableEntries.push(entry);
       trustedRemovedSheetKeys.clear();
       for (const tracker of trackers.values()) {
         tracker.affectedByUnattributableRecord = true;
@@ -2096,7 +2105,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         if (!isHeaderOnlySchemaChange) {
           unfreezeTrackerForCompleteRecovery(tracker);
         } else if (!existingTracker && hasUnattributableAtOrAfterRoot) {
-          freezeNewTrackerFromUnattributable(tracker);
+          freezeNewTrackerFromUnattributable(tracker, unattributableAtOrAfterRootEntries);
         }
         tracker.sheetName = String(checkpoint.data.name || tracker.sheetName || resolvedKey);
         tracker.lastUsableData = deepClone_ACU(checkpoint.data);
@@ -2145,7 +2154,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
           return;
         }
         unfreezeTrackerForCompleteRecovery(existingTracker);
-      } else if (!existingTracker && hasUnattributableAtOrAfterRoot && isHeaderOnlySchemaChange) {
+      } else if (!existingTracker && activeStateTaintedByUnattributable && isHeaderOnlySchemaChange) {
         // 无法归属坏记录之后用仅表头 schema_change（含 sheet_introduction）引入的新表：
         // 标 partial 并冻结，补齐 missingFrom 与关联坏记录，后续增量不再推进其 lastUsable。
         if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
@@ -2156,7 +2165,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         tracker.logicalSheet = deepClone_ACU(incoming);
         tracker.lastUsableMessageIndex = messageIndex;
         tracker.lastUsableAiFloor = aiFloor;
-        freezeNewTrackerFromUnattributable(tracker);
+        freezeNewTrackerFromUnattributable(tracker, activeUnattributableEntries);
         return;
       }
 
@@ -2407,6 +2416,8 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
               }
               if (!hadAnySheetFailureInReplace) {
                 dslOrderUntrusted = false;
+                activeStateTaintedByUnattributable = false;
+                activeUnattributableEntries.length = 0;
               }
               mergeLogicalSameNameIdentities('k3a-data-replace');
               syncTrackersFromState(activeHealthyState);
@@ -2437,18 +2448,18 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             );
 
             if (attribution.attribution === 'unattributable') {
-              const anySheetBroken = [...trackers.values()].some(t => t.broken);
+              const anyActiveSheetBroken = [...trackers.values()].some(t => t.visibility !== 'hidden' && t.broken);
               const isSqlTryOp = opKind === 'sql_batch' || opKind === 'sql_sheet_batch';
-              const canTryExecute = !hasUnattributableAtOrAfterRoot && (
+              const canTryExecute = !activeStateTaintedByUnattributable && (
                 (isSqlTryOp && (
-                  !anySheetBroken
+                  !anyActiveSheetBroken
                   || canProveSqlDisjointFromFrozenSheets(
                     operation as Extract<TableMutationOperationV2_ACU, { kind: 'sql_batch' | 'sql_sheet_batch' }>,
                     logicalActiveState,
                     hiddenSheets,
                   )
                 ))
-                || (opKind === 'table_edit_dsl' && !anySheetBroken && !dslOrderUntrusted)
+                || (opKind === 'table_edit_dsl' && !anyActiveSheetBroken && !dslOrderUntrusted)
               );
               if (canTryExecute) {
                 const beforeSnapshot = isSqlTryOp ? deepClone_ACU(activeHealthyState) : undefined;
@@ -2611,7 +2622,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   && targetTracker.visibility === 'hidden'
                   && !targetTracker.broken
                   && targetTracker.lastUsableData !== null
-                  && !hasUnattributableAtOrAfterRoot,
+                  && !activeStateTaintedByUnattributable,
                 );
                 const isTrustedAbsentForPatch = isPatchLikeOp && (isTrustedHidden || trustedRemovedSheetKeys.has(targetKey));
                 if (!isTrustedAbsentForPatch) {
@@ -2739,9 +2750,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 });
                 break;
               }
-              const tracker = trackers.get(patchKey);
-              if (tracker?.broken) {
-                if (patchKind !== 'sheet_replace') continue;
+              if (patchKind === 'sheet_replace') {
                 const validated = validateSingleSheet_ACU(patchKey, (patch as any).sheet, `legacy sheet_replace@${patchKey}`, 'historical');
                 if (validated.ok === false) {
                   recordBadEntry({
@@ -2758,18 +2767,59 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   });
                   continue;
                 }
-                // legacy sheet_replace patch（含 0 行）自身完整决定内容，直接解冻。
-                unfreezeTrackerForCompleteRecovery(tracker);
+                // 立即在含冻结表的逻辑活跃视图上归并，任何时刻都不残留两张同名表。
+                const logicalCandidate = deepClone_ACU(buildLogicalActiveState());
+                const mergeMode: 'replace' | 'merge' = logicalCandidate[patchKey] ? 'replace' : 'merge';
+                const incomingSheet = deepClone_ACU(validated.sheet);
+                const resolvedKey = supersedeSameNameSheetForReplay_ACU(
+                  logicalCandidate,
+                  patchKey,
+                  incomingSheet,
+                  identity,
+                  `k3a-legacy-sheet-replace@${patchKey}`,
+                  undefined,
+                  undefined,
+                  mergeMode,
+                );
+                syncIdentityRedirectsOnTrackers();
+                const resolvedTracker = trackers.get(resolvedKey);
+                if (resolvedTracker?.broken && mergeMode === 'merge') {
+                  // 并入了冻结表的残缺旧行：新内容与楼层进入最后可用内容，但状态维持 partial 且不回流 activeHealthyState。
+                  delete activeHealthyState[resolvedKey];
+                  resolvedTracker.visibility = 'active';
+                  resolvedTracker.sheetName = String(incomingSheet.name || resolvedTracker.sheetName || resolvedKey);
+                  resolvedTracker.lastUsableData = deepClone_ACU(incomingSheet);
+                  resolvedTracker.logicalSheet = deepClone_ACU(incomingSheet);
+                  resolvedTracker.lastUsableMessageIndex = messageIndex;
+                  resolvedTracker.lastUsableAiFloor = aiFloor;
+                  knownSheetDefinitions[resolvedKey] = deepClone_ACU(incomingSheet);
+                  continue;
+                }
+                const nextTracker = ensureTracker(resolvedKey, 'active');
+                unfreezeTrackerForCompleteRecovery(nextTracker);
+                trustedRemovedSheetKeys.delete(resolvedKey);
+                activeHealthyState[resolvedKey] = deepClone_ACU(incomingSheet);
+                nextTracker.visibility = 'active';
+                nextTracker.sheetName = String(incomingSheet.name || nextTracker.sheetName || resolvedKey);
+                nextTracker.lastUsableData = deepClone_ACU(incomingSheet);
+                nextTracker.logicalSheet = deepClone_ACU(incomingSheet);
+                nextTracker.lastUsableMessageIndex = messageIndex;
+                nextTracker.lastUsableAiFloor = aiFloor;
+                knownSheetDefinitions[resolvedKey] = deepClone_ACU(incomingSheet);
+                continue;
               }
-              if (patchKind !== 'sheet_replace'
-                && !Object.prototype.hasOwnProperty.call(activeHealthyState, patchKey)
+              const tracker = trackers.get(patchKey);
+              if (tracker?.broken) {
+                continue;
+              }
+              if (!Object.prototype.hasOwnProperty.call(activeHealthyState, patchKey)
                 && !identity.loserKeys.has((patch as any).sheetKey)) {
                 const isTrustedHidden = Boolean(
                   tracker
                   && tracker.visibility === 'hidden'
                   && !tracker.broken
                   && tracker.lastUsableData !== null
-                  && !hasUnattributableAtOrAfterRoot,
+                  && !activeStateTaintedByUnattributable,
                 );
                 const isTrustedAbsentForPatch = (patchKind === 'row_upsert' || patchKind === 'row_delete' || patchKind === 'meta_update')
                   && (isTrustedHidden || trustedRemovedSheetKeys.has(patchKey));

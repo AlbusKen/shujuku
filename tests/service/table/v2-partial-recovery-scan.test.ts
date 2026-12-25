@@ -4075,4 +4075,219 @@ describe('K3A 增量复核收敛：严格回放优先与 7 项阻断回归', () 
     });
     expect(Object.keys(diag.usableActiveTableData || {}).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_0']);
   });
+
+  it('阻断 1（legacy sheet_replace）：损坏同名表后由 legacy patches 引入同名新 key，立即归并保留新内容与第 3 楼、维持 partial，第 4 楼 SQL 不误冻无关表', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = [
+      // 第 1 楼（messageIndex=0）
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('角色表', 'role_tbl', [['1', '旧勇者']], { uid: 'role_0', orderNo: 0 }),
+            sheet_other: makeSqlSheet('物品表', 'item_tbl', [['1', '铁剑']], { uid: 'item_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      // 第 2 楼（messageIndex=1）：损坏 sheet_0
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1-corrupt-role',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [{
+            kind: 'row_upsert',
+            sheetKey: 'sheet_0',
+            rowId: '2',
+            cells: 'CORRUPT_CELLS' as any,
+          }],
+        }],
+      }),
+      // 第 3 楼（messageIndex=2）：legacy patches 的 sheet_replace 引入同名 sheet_new（新勇者、法师）
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1-legacy-sheet-replace',
+          createdAt: 3,
+          source: 'manual_edit',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_new'],
+          changedSheetKeys: ['sheet_new'],
+          patches: [{
+            kind: 'sheet_replace',
+            sheetKey: 'sheet_new',
+            sheet: makeSqlSheet('角色表', 'role_tbl', [['1', '新勇者'], ['2', '法师']], { uid: 'role_new', orderNo: 0 }),
+          }],
+        }],
+      }),
+      // 第 4 楼（messageIndex=3）：对「角色表」做 sql_sheet_batch
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b1-sql-role-floor4',
+          createdAt: 4,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 3,
+          aiFloor: 4,
+          filledSheetKeys: ['sheet_new'],
+          changedSheetKeys: ['sheet_new'],
+          operations: [{
+            kind: 'sql_sheet_batch',
+            sheetKey: 'sheet_new',
+            tableName: '角色表',
+            statements: ["INSERT INTO role_tbl (row_id, name) VALUES (3, '牧师')"],
+          }],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    // 任何时刻都不应残留两张同名表
+    expect(diag.sheetsByKey.sheet_new).toBeUndefined();
+    expect(diag.allSheetKeys.sort()).toEqual(['sheet_0', 'sheet_other']);
+    // sheet_0 合并了新内容且楼层推进到第 3 楼（messageIndex=2, aiFloor=3），但因并入残缺旧行仍保持 partial
+    expect(diag.sheetsByKey.sheet_0).toMatchObject({
+      status: 'partial',
+      hasTrustedData: true,
+      lastUsableMessageIndex: 2,
+      lastUsableAiFloor: 3,
+      missingFromMessageIndex: 1,
+      missingFromAiFloor: 2,
+    });
+    expect(diag.sheetsByKey.sheet_0.data?.content).toEqual([
+      ['row_id', 'name'],
+      ['1', '新勇者'],
+      ['2', '法师'],
+    ]);
+    // 第 4 楼对「角色表」的 SQL 仅命中已冻结的 sheet_0，不误冻无关的 sheet_other
+    expect(diag.scan.unreadableRecordCount).toBe(1);
+    expect(diag.scan.canGuaranteeOtherSheetsIntact).toBe(true);
+    expect(diag.completeSheetKeys).toEqual(['sheet_other']);
+    expect(diag.partialSheetKeys).toEqual(['sheet_0']);
+  });
+
+  it('阻断 2（无法归属历史报告 vs 当前受影响态）：全有效 data_replace 后清除当前受影响态，后续 DROP INDEX 不误报；隐藏表不得因 data_replace 变为完好', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = [
+      // 第 1 楼（messageIndex=0）：活跃表 sheet_0 + 隐藏表 sheet_hid
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('背包', 'inv_tbl', [['1', '木剑']], { uid: 'inv', orderNo: 0 }),
+          }),
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 1.5,
+            reason: 'schema_change',
+            sheetKey: 'sheet_hid',
+            hideSourcePresetName: '旧预设',
+            data: makeSheet('隐藏日志', [['1', '旧密令']], { uid: 'hid', orderNo: 1 }),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+        logEntries: [],
+      }),
+      // 第 2 楼（messageIndex=1）：未知操作（无法归属）
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2-unknown-op',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: [],
+          changedSheetKeys: [],
+          operations: [{ kind: 'mystery_unknown_op' } as any],
+        }],
+      }),
+      // 第 3 楼（messageIndex=2）：全部有效的 data_replace
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2-valid-data-replace',
+          createdAt: 3,
+          source: 'import',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [{
+            kind: 'data_replace',
+            reason: 'import',
+            data: makeTableData({
+              sheet_0: makeSqlSheet('背包', 'inv_tbl', [['1', '精钢剑']], { uid: 'inv', orderNo: 0 }),
+            }),
+          }],
+        }],
+      }),
+      // 第 4 楼（messageIndex=3）：DROP INDEX IF EXISTS idx_nonexistent
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2-drop-index',
+          createdAt: 4,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 3,
+          aiFloor: 4,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [{
+            kind: 'sql_batch',
+            statements: ['DROP INDEX IF EXISTS idx_nonexistent'],
+          }],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    // 仅报告第 2 楼的无法归属坏记录，第 4 楼 DROP INDEX 不误报
+    expect(diag.scan.unreadableRecordCount).toBe(1);
+    expect(diag.scan.records[0]).toMatchObject({
+      messageIndex: 1,
+      aiFloor: 2,
+      attribution: 'unattributable',
+      operationKind: 'mystery_unknown_op',
+    });
+    // 历史上出现过根后无法归属坏记录仍如实报告
+    expect(diag.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+    expect(diag.scan.canGuaranteeOtherSheetsIntact).toBe(false);
+    // 活跃表 sheet_0 由全有效 data_replace 完整确立且未被第 4 楼误冻
+    expect(diag.completeSheetKeys).toEqual(['sheet_0']);
+    expect(diag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', 'name'], ['1', '精钢剑']]);
+    // 隐藏表不受 data_replace 决定，必须仍保持 partial
+    expect(diag.sheetsByKey.sheet_hid).toMatchObject({
+      isHidden: true,
+      status: 'partial',
+      affectedByUnattributableRecord: true,
+    });
+    expect(diag.partialSheetKeys).toEqual(['sheet_hid']);
+  });
 });
