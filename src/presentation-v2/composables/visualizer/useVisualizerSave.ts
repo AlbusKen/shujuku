@@ -71,6 +71,7 @@ import {
   replaceVisualizerTemporaryRowIds_ACU,
 } from '../../../service/visualizer/visualizer-data-ops';
 import { useToastStore } from '../../stores/toast-store';
+import { formatTemplateOperationError_ACU } from '../template-operation-error';
 import { useVisualizerStore, type VisualizerLockDraft, type VisualizerSaveTarget } from '../../stores/visualizer-store';
 
 export interface VisualizerSaveInteractions {
@@ -1006,7 +1007,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           baseRevision,
         });
         if (!commitResult.saved) {
-          toastStore.error(commitResult.error || '模板/结构保存失败。', { muteable: false });
+          toastStore.error(formatTemplateOperationError_ACU(commitResult, '模板/结构保存失败。'), { muteable: false });
           return false;
         }
       }

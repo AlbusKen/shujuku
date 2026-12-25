@@ -406,12 +406,20 @@ describe('useTableTemplatePresets', () => {
   });
 
   it.each([
-    ['V2 history_indeterminate: sheetKey=sheet_a', '切换模板受阻，已停止且未写入：表 sheet_a，原因：历史记录状态不完整或无法验证。'],
-    ['V2 reveal_source_missing: sheetKey=sheet_a', '切换模板受阻，已停止且未写入：表 sheet_a，原因：历史记录表明该表曾存在，但无法定位可信恢复来源。'],
-  ])('历史恢复错误不自动重试，并展示可操作提示', async (error, expected) => {
+    [
+      'V2 history_indeterminate: sheetKey=sheet_a',
+      { code: 'history_indeterminate', sheetKey: 'sheet_a', reason: '' },
+      '切换模板受阻，已停止且未写入：表 sheet_a，原因：历史记录状态不完整或无法验证。',
+    ],
+    [
+      'V2 reveal_source_missing: sheetKey=sheet_a',
+      { code: 'reveal_source_missing', sheetKey: 'sheet_a', reason: '' },
+      '切换模板受阻，已停止且未写入：表 sheet_a，原因：历史记录表明该表曾存在，但无法定位可信恢复来源。',
+    ],
+  ])('历史恢复错误不自动重试，并展示可操作提示', async (error, historyBlock, expected) => {
     const { useTableTemplatePresets, toast, applyTemplatePresetToCurrent_ACU } = await importComposable();
     const presets = useTableTemplatePresets();
-    applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({ saved: false, error });
+    applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({ saved: false, error, historyBlock } as any);
 
     await presets.selectChatPreset('chat-A');
 
@@ -624,12 +632,20 @@ describe('useTableTemplatePresets · runtime 视图', () => {
     expect(toast.items.at(-1)).toMatchObject({ kind: 'error', text });
   });
 
-  it('步骤 2A：仅返回带字段的 reveal_source_missing 错误串时也解析并显示表名、楼层与原因', async () => {
+  it('步骤 2A：返回结构化 reveal_source_missing historyBlock 时显示表名、楼层与原因', async () => {
     const { useTableTemplatePresets, toast, applyTemplatePresetToCurrent_ACU } = await importComposable();
     const presets = useTableTemplatePresets();
     applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({
       saved: false,
       error: 'V2 reveal_source_missing: sheetKey=sheet_clue, sheetName=线索表, messageIndex=2, aiFloor=2, reason=历史记录表明该表曾存在，但无法定位可信恢复来源',
+      historyBlock: {
+        code: 'reveal_source_missing',
+        sheetKey: 'sheet_clue',
+        sheetName: '线索表',
+        messageIndex: 2,
+        aiFloor: 2,
+        reason: '历史记录表明该表曾存在，但无法定位可信恢复来源',
+      },
     } as any);
 
     await presets.selectChatPreset('chat-A');

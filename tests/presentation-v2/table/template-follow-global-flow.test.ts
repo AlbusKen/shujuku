@@ -102,6 +102,29 @@ describe('runFollowGlobalTemplateFlow_ACU', () => {
     expect(await runFollowGlobalTemplateFlow_ACU(ui)).toBe(false);
     expect(ui.toast.error).toHaveBeenCalledWith('目标聊天已切换，已取消模板提交。');
   });
+
+  it('步骤 2A：提交返回结构化 historyBlock 时格式化为中文表名/楼层/原因，不直接吐出英文 history_indeterminate', async () => {
+    const ui = makeUi();
+    mocks.follow.mockResolvedValueOnce({
+      saved: false,
+      error: 'V2 history_indeterminate: sheetKey=sheet_task, sheetName=任务追踪表, messageIndex=2, aiFloor=2, reason=目标相关 operation 无法验证.',
+      historyBlock: {
+        code: 'history_indeterminate',
+        sheetKey: 'sheet_task',
+        sheetName: '任务追踪表',
+        messageIndex: 2,
+        aiFloor: 2,
+        reason: '目标相关 operation 无法验证',
+      },
+    });
+    expect(await runFollowGlobalTemplateFlow_ACU(ui)).toBe(false);
+    const toastMsg = String(ui.toast.error.mock.calls[0]?.[0] || '');
+    expect(toastMsg).toContain('任务追踪表');
+    expect(toastMsg).toContain('第 2 AI楼层');
+    expect(toastMsg).toContain('#2');
+    expect(toastMsg).toContain('目标相关 operation 无法验证');
+    expect(toastMsg).not.toContain('history_indeterminate');
+  });
 });
 
 describe('promptFollowGlobalAfterSetDefault_ACU', () => {

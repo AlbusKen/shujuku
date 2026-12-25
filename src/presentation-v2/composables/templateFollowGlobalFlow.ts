@@ -18,6 +18,7 @@ import {
   getGlobalTemplateSnapshotForCurrentProfile_ACU,
 } from '../../service/template/chat-scope';
 import { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } from './useTemplateRecoveryGuard';
+import { formatTemplateOperationError_ACU } from './template-operation-error';
 import type { useDialogStore } from '../stores/dialog-store';
 import type { useToastStore } from '../stores/toast-store';
 
@@ -78,7 +79,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
   }
 
   if (!result || result.saved !== true) {
-    toast.error((result && typeof result.error === 'string' && result.error) || '跟随全局模板失败。');
+    toast.error(formatTemplateOperationError_ACU(result, '跟随全局模板失败。'));
     return false;
   }
   if (result.alreadyFollowing) {
