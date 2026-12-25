@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decodeSqlIdentifier_ACU, rebindSqlMutationColumnReferences_ACU, rebindSqlMutationColumnsByTarget_ACU, rebindSqlMutationTableReferences_ACU, rebindSqlReadIdentifiers_ACU } from '../../src/shared/sql-mutation-table-rebind';
+import { collectSqlStatementTableReferences_ACU, decodeSqlIdentifier_ACU, rebindSqlMutationColumnReferences_ACU, rebindSqlMutationColumnsByTarget_ACU, rebindSqlMutationTableReferences_ACU, rebindSqlReadIdentifiers_ACU } from '../../src/shared/sql-mutation-table-rebind';
 
 describe('sql mutation table rebind', () => {
   it('只重绑定表引用，保持字符串和注释原样', () => {
@@ -709,5 +709,19 @@ describe('sql mutation column rebind', () => {
       { requireKnownInsertColumns: true },
     );
     expect(result).toBe("UPDATE beibaowupinbiao SET xi_xiang_guan_wu_pin = 'x' WHERE row_id = 1");
+  });
+
+  it('collectSqlStatementTableReferences_ACU 支持 ALTER RENAME TO、CREATE/DROP INDEX 与 WITH AS [NOT] MATERIALIZED', () => {
+    expect(collectSqlStatementTableReferences_ACU('ALTER TABLE inv_tbl RENAME TO inv_tbl_v2')).toEqual(['inv_tbl']);
+    expect(collectSqlStatementTableReferences_ACU('CREATE INDEX IF NOT EXISTS idx_name ON inv_tbl (name)')).toEqual(['inv_tbl']);
+    expect(collectSqlStatementTableReferences_ACU('CREATE UNIQUE INDEX idx_u ON inv_tbl (name)')).toEqual(['inv_tbl']);
+    expect(collectSqlStatementTableReferences_ACU('DROP INDEX IF EXISTS idx_name')).toEqual([]);
+    expect(collectSqlStatementTableReferences_ACU(
+      "WITH cte AS MATERIALIZED (SELECT 1 AS row_id FROM src_tbl) INSERT INTO dst_tbl (row_id) SELECT row_id FROM cte",
+    )).toEqual(['dst_tbl', 'src_tbl']);
+    expect(collectSqlStatementTableReferences_ACU(
+      "WITH cte AS NOT MATERIALIZED (SELECT 1 AS row_id) UPDATE dst_tbl SET name = 'a' WHERE row_id IN (SELECT row_id FROM cte)",
+    )).toEqual(['dst_tbl']);
+    expect(collectSqlStatementTableReferences_ACU('CREATE TABLE new_tbl (row_id INTEGER PRIMARY KEY)')).toEqual(['new_tbl']);
   });
 
