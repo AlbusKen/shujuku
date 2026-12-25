@@ -665,6 +665,8 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
         }
     }
 
+    const operationScope = captureChatOperationScope_ACU();
+
     let reconciledForGlobalSwitch: any = null;
     if (updateGlobal) {
         if (doesGlobalTemplateSwitchAffectCurrentChat_ACU()) {
@@ -677,7 +679,32 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
                 runtimeTableData,
             });
             if (!reconciledForGlobalSwitch || reconciledForGlobalSwitch.saved !== true) {
+                if (reconciledForGlobalSwitch && typeof reconciledForGlobalSwitch === 'object' && (reconciledForGlobalSwitch as { committedToOriginalChat?: unknown }).committedToOriginalChat === true) {
+                    return {
+                        ...reconciledForGlobalSwitch,
+                        saved: false as const,
+                        scope: normalizedScope,
+                        presetName: normalizedPresetName,
+                        reconciledCurrentChat: true,
+                        committedToOriginalChat: true,
+                        globalTemplateSaved: false,
+                        scopeSwitched: true,
+                        error: '原聊天的模板变更已保存（保留为原聊天独立覆盖），但期间已切换聊天，未保存全局模板，也未改动当前聊天状态。',
+                    };
+                }
                 return reconciledForGlobalSwitch || false;
+            }
+            if (!chatOperationScopeMatches_ACU(operationScope)) {
+                return {
+                    saved: false as const,
+                    scope: normalizedScope,
+                    presetName: normalizedPresetName,
+                    reconciledCurrentChat: true,
+                    committedToOriginalChat: true,
+                    globalTemplateSaved: false,
+                    scopeSwitched: true,
+                    error: '原聊天的模板变更已保存（保留为原聊天独立覆盖），但期间已切换聊天，未保存全局模板，也未改动当前聊天状态。',
+                };
             }
         }
     }
@@ -691,12 +718,59 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
             _set_TABLE_TEMPLATE_ACU(previousGlobalTemplate);
             const errMsg = error instanceof Error ? error.message : '全局模板保存失败。';
             logError_ACU(`[TemplateScope] 写入全局模板失败：${errMsg}`);
-            return { saved: false as const, error: errMsg };
+            return {
+                saved: false as const,
+                ...(reconciledForGlobalSwitch ? {
+                    reconciledCurrentChat: true,
+                    committedToOriginalChat: true,
+                    globalTemplateSaved: false,
+                    error: `原聊天的模板变更已保存（保留为原聊天独立覆盖），但写入全局模板失败：${errMsg}`,
+                } : {
+                    error: errMsg,
+                }),
+            };
         }
     }
     if (reconciledForGlobalSwitch) {
         // 协调提交写了 chat_override；全局切换语义下当前聊天仍应跟随全局。
         await flipCurrentChatScopeToInheritGlobal_ACU('template_scope_global_switch_reconcile');
+        if (!chatOperationScopeMatches_ACU(operationScope)) {
+            // 全局模板已在切聊前落盘，同步全局预设名以保持全局配置一致（不改动新聊天任何状态）。
+            const persistedAfterSwitch = await persistTemplateScopeSelectionState_ACU(normalizedPresetName, {
+                source,
+                updateGlobal: true,
+                save,
+                persistChatScope: false,
+                templateSource: snapshot.templateStr,
+                guideData: null,
+                scopeMode: 'inherit_global',
+                registerChatPresetEntry: false,
+            });
+            const switchedWarning = [
+                typeof reconciledForGlobalSwitch?.postCommitWarning === 'string' ? reconciledForGlobalSwitch.postCommitWarning : '',
+                persistedAfterSwitch.saveWarning,
+                '全局模板与原聊天变更已保存，但期间已切换聊天，未改动当前聊天的模板范围与运行时状态。',
+            ].filter(Boolean).join('\n');
+            return {
+                saved: true as const,
+                scope: normalizedScope,
+                presetName: normalizedPresetName,
+                templateStr: snapshot.templateStr,
+                templateObj: snapshot.templateObj,
+                reconciledCurrentChat: true,
+                committedToOriginalChat: true,
+                globalTemplateSaved: true,
+                scopeSwitched: true,
+                runtimeReady: false,
+                ...(typeof reconciledForGlobalSwitch.currentTableArchiveNotice === 'string'
+                    ? {
+                        currentTableArchiveNotice: reconciledForGlobalSwitch.currentTableArchiveNotice,
+                        unreadableOldRecordCount: reconciledForGlobalSwitch.unreadableOldRecordCount,
+                    }
+                    : {}),
+                postCommitWarning: switchedWarning,
+            };
+        }
     }
 
     const guideData = buildChatSheetGuideDataFromTemplateObj_ACU(snapshot.templateObj, { stripSeedRows: false });
@@ -710,6 +784,36 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
         scopeMode: effectivePersistChatScope ? 'chat_override' : 'inherit_global',
         registerChatPresetEntry: false,
     });
+    if (!chatOperationScopeMatches_ACU(operationScope)) {
+        const switchedWarning = [
+            typeof reconciledForGlobalSwitch?.postCommitWarning === 'string' ? reconciledForGlobalSwitch.postCommitWarning : '',
+            persisted.saveWarning,
+            reconciledForGlobalSwitch
+                ? '全局模板与原聊天变更已保存，但期间已切换聊天，未改动当前聊天的模板范围与运行时状态。'
+                : '全局模板已保存，但期间已切换聊天，未改动当前聊天的模板范围与运行时状态。',
+        ].filter(Boolean).join('\n');
+        return {
+            saved: true as const,
+            scope: normalizedScope,
+            presetName: normalizedPresetName,
+            templateStr: snapshot.templateStr,
+            templateObj: snapshot.templateObj,
+            globalTemplateSaved: updateGlobal,
+            scopeSwitched: true,
+            runtimeReady: false,
+            ...(reconciledForGlobalSwitch ? {
+                reconciledCurrentChat: true,
+                committedToOriginalChat: true,
+                ...(typeof reconciledForGlobalSwitch.currentTableArchiveNotice === 'string'
+                    ? {
+                        currentTableArchiveNotice: reconciledForGlobalSwitch.currentTableArchiveNotice,
+                        unreadableOldRecordCount: reconciledForGlobalSwitch.unreadableOldRecordCount,
+                    }
+                    : {}),
+            } : {}),
+            postCommitWarning: switchedWarning,
+        };
+    }
     applyTemplateScopeForCurrentChat_ACU();
 
     let refreshWarning = '';
@@ -718,6 +822,37 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
     } catch (e) {
         logError_ACU('[TemplateScope] 模板应用后刷新合并数据与世界书失败:', e);
         refreshWarning = `模板已保存，但运行时数据刷新失败：${e instanceof Error ? e.message : String(e)}`;
+    }
+    if (!chatOperationScopeMatches_ACU(operationScope)) {
+        const switchedWarning = [
+            typeof reconciledForGlobalSwitch?.postCommitWarning === 'string' ? reconciledForGlobalSwitch.postCommitWarning : '',
+            persisted.saveWarning,
+            refreshWarning,
+            reconciledForGlobalSwitch
+                ? '全局模板与原聊天变更已保存，但运行时刷新期间已切换聊天，未改动当前聊天状态。'
+                : '全局模板已保存，但运行时刷新期间已切换聊天，未改动当前聊天状态。',
+        ].filter(Boolean).join('\n');
+        return {
+            saved: true as const,
+            scope: normalizedScope,
+            presetName: normalizedPresetName,
+            templateStr: snapshot.templateStr,
+            templateObj: snapshot.templateObj,
+            globalTemplateSaved: updateGlobal,
+            scopeSwitched: true,
+            runtimeReady: false,
+            ...(reconciledForGlobalSwitch ? {
+                reconciledCurrentChat: true,
+                committedToOriginalChat: true,
+                ...(typeof reconciledForGlobalSwitch.currentTableArchiveNotice === 'string'
+                    ? {
+                        currentTableArchiveNotice: reconciledForGlobalSwitch.currentTableArchiveNotice,
+                        unreadableOldRecordCount: reconciledForGlobalSwitch.unreadableOldRecordCount,
+                    }
+                    : {}),
+            } : {}),
+            postCommitWarning: switchedWarning,
+        };
     }
     notifyTemplateRuntimeCommitted_ACU();
     const postCommitWarning = [
@@ -1140,6 +1275,14 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         }
         try {
             const baselineSnapshot = await loadConsistentTemplateBaseline_ACU(isolationKey, signal);
+            if (!isScopeCurrent()) {
+                return {
+                    saved: false,
+                    error: effectiveRewriteState.rewriteUsed
+                        ? '原聊天的新存档已保存，但期间已切换聊天，已停止模板切换（未写入当前聊天）。'
+                        : '目标聊天已切换，已取消模板提交。',
+                };
+            }
             if ('error' in baselineSnapshot) {
                 if (baselineSnapshot.archiveEligible === true && !signal?.aborted) {
                     const archiveOutcome = await attemptCurrentTableArchiveAndRecheck(baselineSnapshot.error);
@@ -1223,6 +1366,14 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                     `模板协调失败：${error instanceof Error ? error.message : String(error)}`,
                     '模板切换',
                 ),
+            };
+        }
+        if (!isScopeCurrent()) {
+            return {
+                saved: false,
+                error: effectiveRewriteState.rewriteUsed
+                    ? '原聊天的新存档已保存，但期间已切换聊天，已停止模板切换（未写入当前聊天）。'
+                    : '目标聊天已切换，已取消模板提交。',
             };
         }
         if (plan.blockers.length > 0) {
@@ -1407,6 +1558,8 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     if (!isScopeCurrent()) {
         return {
             saved: false,
+            committedToOriginalChat: true,
+            scopeSwitched: true,
             error: '原聊天的模板变更已保存，但期间已切换聊天，未改动当前聊天状态。',
         };
     }
@@ -1426,10 +1579,26 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             await reloadStorageProvider(
                 committed.mode === 'v2_commit' ? { skipRuntimeRevisionInvalidation: true } : undefined,
             );
+            if (!isScopeCurrent()) {
+                return {
+                    saved: false,
+                    committedToOriginalChat: true,
+                    scopeSwitched: true,
+                    error: '原聊天的模板变更已保存，但 SQLite 运行时重建期间已切换聊天，未改动当前聊天状态。',
+                };
+            }
             if (didSqliteFallbackAfterReload_ACU('sqlite')) {
                 throw new Error('SQLite 运行时重载后已回退到原生模式。');
             }
         } catch (error) {
+            if (!isScopeCurrent()) {
+                return {
+                    saved: false,
+                    committedToOriginalChat: true,
+                    scopeSwitched: true,
+                    error: '原聊天的模板变更已保存，但 SQLite 运行时重建期间已切换聊天，未改动当前聊天状态。',
+                };
+            }
             postCommitWarnings.push(`模板已保存，但 SQLite 运行时重建失败：${error instanceof Error ? error.message : String(error)}`);
             logError_ACU('[TemplateScope] 聊天模板提交成功，但 SQLite 运行时重建失败:', error);
         }
@@ -1437,8 +1606,24 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     try {
         await refreshMergedDataAndNotify_ACU();
     } catch (error) {
+        if (!isScopeCurrent()) {
+            return {
+                saved: false,
+                committedToOriginalChat: true,
+                scopeSwitched: true,
+                error: '原聊天的模板变更已保存，但运行时刷新期间已切换聊天，未改动当前聊天状态。',
+            };
+        }
         postCommitWarnings.push(`模板已保存，但运行时数据刷新失败：${error instanceof Error ? error.message : String(error)}`);
         logError_ACU('[TemplateScope] 聊天模板提交成功，但运行时刷新失败:', error);
+    }
+    if (!isScopeCurrent()) {
+        return {
+            saved: false,
+            committedToOriginalChat: true,
+            scopeSwitched: true,
+            error: '原聊天的模板变更已保存，但运行时刷新期间已切换聊天，未改动当前聊天状态。',
+        };
     }
     const postCommitWarning = postCommitWarnings.join('；');
     return {
@@ -1587,6 +1772,7 @@ export async function followGlobalTemplateForCurrentChat_ACU({
     if (!globalSnapshot?.templateStr || !globalSnapshot?.templateObj) {
         return { saved: false, error: '无法解析当前全局模板，已取消跟随全局。' };
     }
+    const operationScope = captureChatOperationScope_ACU();
     const result = await applyChatTemplateSnapshotWithReconciliation_ACU(globalSnapshot.templateObj, {
         source,
         presetName: globalPresetName,
@@ -1596,8 +1782,24 @@ export async function followGlobalTemplateForCurrentChat_ACU({
         runtimeTableData,
     });
     if (!result || result.saved !== true) return result;
+    if (!chatOperationScopeMatches_ACU(operationScope)) {
+        return {
+            saved: false,
+            committedToOriginalChat: true,
+            scopeSwitched: true,
+            error: '原聊天的模板变更已保存，但期间已切换聊天，未改动当前聊天的模板范围与运行时状态。',
+        };
+    }
 
     await flipCurrentChatScopeToInheritGlobal_ACU('template_scope_follow_global');
+    if (!chatOperationScopeMatches_ACU(operationScope)) {
+        return {
+            saved: false,
+            committedToOriginalChat: true,
+            scopeSwitched: true,
+            error: '原聊天的模板变更与跟随全局范围已保存，但期间已切换聊天，未改动当前聊天的运行时状态。',
+        };
+    }
     applyTemplateScopeForCurrentChat_ACU();
     notifyTemplateRuntimeCommitted_ACU();
     return { ...result, mode: 'inherit_global' as const, presetName: globalPresetName };
