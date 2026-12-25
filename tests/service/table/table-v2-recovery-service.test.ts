@@ -1083,5 +1083,51 @@ describe('table-v2-recovery-service', () => {
     expect(h.chat).toEqual(beforeSame);
   });
 
+  it('缺口 5：exportCurrentChatRawV2FramesBackup_ACU 导出畸形帧、损坏隔离容器、仅含 recoveryBackup 的槽位及 recoveryBackupHistory', () => {
+    const existingBackup = {
+      version: 1 as const,
+      createdAt: 100,
+      recoveryKind: 'repaired_full_checkpoint' as const,
+      sourceMessageIndex: 1,
+      storageFrame: frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '旧剑']]) }),
+    };
+    const historyBackup = {
+      version: 1 as const,
+      createdAt: 200,
+      recoveryKind: 'current_table_archive' as const,
+      sourceMessageIndex: 1,
+      storageFrame: frame({ kind: 'full', createdAt: 2, reason: 'manual', data: data([['1', '次旧剑']]) }),
+    };
+    h.chat = [
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: { seq: 1, operations: [] } } } } },
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { recoveryBackup: existingBackup, recoveryBackupHistory: [historyBackup] } } },
+      { is_user: false, TavernDB_ACU_IsolatedData: '{corrupt-json' },
+    ];
+
+    const exported = exportCurrentChatRawV2FramesBackup_ACU('', h.chat);
+
+    expect(exported.frameCount).toBe(3);
+    expect(exported.frames[0]).toMatchObject({
+      messageIndex: 0,
+      aiFloor: 1,
+      malformed: true,
+      storageVersionMarker: 2,
+      storageFrame: { version: 2, logEntries: { seq: 1, operations: [] } },
+    });
+    expect(exported.frames[1]).toMatchObject({
+      messageIndex: 1,
+      aiFloor: 2,
+      recoveryBackup: existingBackup,
+      recoveryBackupHistory: [historyBackup],
+    });
+    expect(exported.frames[1].storageFrame).toBeUndefined();
+    expect(exported.frames[2]).toMatchObject({
+      messageIndex: 2,
+      aiFloor: 3,
+      malformed: true,
+      rawIsolatedData: '{corrupt-json',
+    });
+  });
+
 });
 

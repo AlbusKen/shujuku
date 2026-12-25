@@ -23,6 +23,8 @@ export interface IsolationTagData_ACU {
     storageFrame?: TableStorageFrameV2_ACU;
     /** 显式 V2 恢复替换当前 frame 前保留的原始帧，用于导出与事故复盘。 */
     recoveryBackup?: TableV2RecoveryBackup_ACU;
+    /** 已有非空 recoveryBackup 时追加保存的后续恢复前备份列表（可选字段，旧版本自动忽略）。 */
+    recoveryBackupHistory?: TableV2RecoveryBackup_ACU[];
     /** Legacy-V1 自动迁移的审计与原始输入备份，不参与 V2 replay。 */
     migrationAuditBackup?: TableMigrationAuditBackupV1_ACU;
     /** Mixed legacy/V2 自动决议提交前保留的输入与证据，不参与 V2 replay。 */

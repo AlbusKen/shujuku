@@ -38,9 +38,14 @@ export type V2RecoveryCommitStatus_ACU = 'committed' | 'committed_postcondition_
 export interface CurrentChatRawV2FrameEntry_ACU {
   messageIndex: number;
   aiFloor: number;
-  storageFrame: TableStorageFrameV2_ACU;
+  storageFrame?: TableStorageFrameV2_ACU | unknown;
+  malformed?: boolean;
+  storageVersionMarker?: unknown;
   recoveryBackup?: TableV2RecoveryBackup_ACU;
+  recoveryBackupHistory?: TableV2RecoveryBackup_ACU[];
   compatTransitionCheckpoint?: unknown;
+  spv79TransitionCheckpoint?: unknown;
+  rawIsolatedData?: unknown;
 }
 
 export interface CurrentChatRawV2FramesBackup_ACU {
@@ -54,7 +59,8 @@ export interface CurrentChatRawV2FramesBackup_ACU {
 }
 
 /**
- * 提交前无损导出当前聊天指定隔离域的全部原始 V2 数据帧，供用户在执行恢复或人工核对前先行备份。
+ * 提交前无损导出当前聊天指定隔离域的全部原始 V2 数据帧（含畸形帧、仅含 recoveryBackup /
+ * recoveryBackupHistory 或过渡根的槽位、以及损坏的隔离容器），供用户在执行恢复或人工核对前先行备份。
  * 纯只读操作：不修改聊天消息，不触发保存，也不依赖提交后才生成的 recoveryBackup。
  */
 export function exportCurrentChatRawV2FramesBackup_ACU(
@@ -67,14 +73,37 @@ export function exportCurrentChatRawV2FramesBackup_ACU(
     for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
       const message = chat[messageIndex];
       if (!message || message.is_user) continue;
+      const containerInspection = inspectIsolatedDataContainer_ACU(message);
+      if (containerInspection.status === 'corrupt') {
+        frames.push({
+          messageIndex,
+          aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
+          malformed: true,
+          rawIsolatedData: clone_ACU(message.TavernDB_ACU_IsolatedData),
+        });
+        continue;
+      }
       const tagData = readIsolatedTagData_ACU(message, resolvedIsolationKey) as Record<string, any> | null;
-      if (!isV2TagData_ACU(tagData)) continue;
+      if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) continue;
+      const hasValidFrame = isV2TagData_ACU(tagData);
+      const hasMalformedV2 = !hasValidFrame && (hasV2TableHistoryEvidence_ACU(tagData) || tagData.storageFrame !== undefined);
+      const hasRecoveryBackup = tagData.recoveryBackup !== undefined && tagData.recoveryBackup !== null;
+      const hasRecoveryBackupHistory = Array.isArray(tagData.recoveryBackupHistory) && tagData.recoveryBackupHistory.length > 0;
+      const hasCompatTransition = tagData.compatTransitionCheckpoint !== undefined && tagData.compatTransitionCheckpoint !== null;
+      const hasSpv79Transition = tagData.spv79TransitionCheckpoint !== undefined && tagData.spv79TransitionCheckpoint !== null;
+      if (!hasValidFrame && !hasMalformedV2 && !hasRecoveryBackup && !hasRecoveryBackupHistory && !hasCompatTransition && !hasSpv79Transition) {
+        continue;
+      }
       frames.push({
         messageIndex,
         aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
-        storageFrame: clone_ACU(tagData.storageFrame),
-        ...(tagData.recoveryBackup ? { recoveryBackup: clone_ACU(tagData.recoveryBackup) } : {}),
-        ...(tagData.compatTransitionCheckpoint ? { compatTransitionCheckpoint: clone_ACU(tagData.compatTransitionCheckpoint) } : {}),
+        ...(tagData.storageFrame !== undefined ? { storageFrame: clone_ACU(tagData.storageFrame) } : {}),
+        ...(hasMalformedV2 ? { malformed: true } : {}),
+        ...(hasMalformedV2 && tagData._acu_storage_version !== undefined ? { storageVersionMarker: clone_ACU(tagData._acu_storage_version) } : {}),
+        ...(hasRecoveryBackup ? { recoveryBackup: clone_ACU(tagData.recoveryBackup) } : {}),
+        ...(hasRecoveryBackupHistory ? { recoveryBackupHistory: clone_ACU(tagData.recoveryBackupHistory) } : {}),
+        ...(hasCompatTransition ? { compatTransitionCheckpoint: clone_ACU(tagData.compatTransitionCheckpoint) } : {}),
+        ...(hasSpv79Transition ? { spv79TransitionCheckpoint: clone_ACU(tagData.spv79TransitionCheckpoint) } : {}),
       });
     }
   }
