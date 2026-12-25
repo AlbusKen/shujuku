@@ -76,8 +76,8 @@ vi.mock('../../src/service/template/chat-scope', () => ({
 vi.mock('../../src/service/worldbook/pipeline', () => ({
   deleteAllGeneratedEntries_ACU: vi.fn().mockResolvedValue(undefined),
 }));
-vi.mock('../../src/service/runtime/helpers-remaining', () => ({
-  mergeAllIndependentTables_ACU: vi.fn(async () => {
+vi.mock('../../src/service/runtime/helpers-remaining', () => {
+  const mergeAllIndependentTables_ACU = vi.fn(async () => {
     const applyPatch = (state: any, patch: any) => {
       if (patch.kind === 'sheet_replace') {
         state[patch.sheetKey] = JSON.parse(JSON.stringify(patch.sheet));
@@ -131,8 +131,15 @@ vi.mock('../../src/service/runtime/helpers-remaining', () => ({
       if (tagData?.independentData) return JSON.parse(JSON.stringify(tagData.independentData));
     }
     return null;
-  }),
-}));
+  });
+  return {
+    mergeAllIndependentTables_ACU,
+    mergeAllIndependentTablesDetailed_ACU: async () => ({
+      data: await mergeAllIndependentTables_ACU(),
+      scopeChanged: false,
+    }),
+  };
+});
 vi.mock('../../src/shared/json-helpers', () => ({
   safeJsonParse_ACU: (j: string, f: any) => { try { return JSON.parse(j); } catch { return f; } },
   safeJsonStringify_ACU: (o: any, f: string) => { try { return JSON.stringify(o); } catch { return f; } },

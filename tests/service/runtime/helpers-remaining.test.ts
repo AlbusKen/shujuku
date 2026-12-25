@@ -127,6 +127,7 @@ vi.mock('../../../src/service/runtime/helpers-table-lock', () => ({
 
 vi.mock('../../../src/service/runtime/helpers-data-merge', () => ({
   mergeAllIndependentTables_ACU: vi.fn(),
+  mergeAllIndependentTablesDetailed_ACU: vi.fn(),
   formatJsonToReadable_ACU: vi.fn(),
   shouldSuppressWorldbookInjection_ACU: vi.fn(),
   maybeLiftWorldbookSuppression_ACU: vi.fn(),
