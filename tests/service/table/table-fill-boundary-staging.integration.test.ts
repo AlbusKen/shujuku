@@ -445,4 +445,31 @@ describe('跨根汇合取消边界', () => {
     expect(JSON.stringify(mocks.chat)).toBe(before);
     expect(mocks.saveChatStrict).not.toHaveBeenCalled();
   });
+
+  it('严格保存失败回滚后，chat 中每个元素与汇合前是同一个对象引用，内容完全不变', async () => {
+    mocks.chat.splice(0, mocks.chat.length, ...buildV2ChatWithFormalFull());
+    mocks.chatIdentifier = 'boundary-staging-test-chat';
+    mocks.isolationKey = '';
+    const originalRefs = mocks.chat.slice();
+    const beforeDeepClone = JSON.parse(JSON.stringify(mocks.chat));
+    mocks.saveChatStrict.mockReset().mockRejectedValueOnce(new Error('strict save boom'));
+
+    const result = await commitStagedSheetsAtFullBoundaryAtomic_ACU('strict-save-rollback-refs', {
+      originalFullIndex: 6,
+      stagedSnapshot: { sheet_a: sheet('表A', [['row_id', '值'], ['1', 'staged-a1'], ['2', 'staged-a2']]) },
+      targetSheetKeys: ['sheet_a'],
+      chatKey: mocks.chatIdentifier,
+      isolationKey: mocks.isolationKey,
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.diagnosticCode).toBe('boundary_strict_save_failed');
+    }
+    expect(mocks.chat).toHaveLength(originalRefs.length);
+    for (let i = 0; i < originalRefs.length; i += 1) {
+      expect(mocks.chat[i]).toBe(originalRefs[i]);
+    }
+    expect(mocks.chat).toEqual(beforeDeepClone);
+  });
 });
