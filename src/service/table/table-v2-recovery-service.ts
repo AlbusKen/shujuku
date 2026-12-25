@@ -10,7 +10,7 @@ import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoi
 import { detectPhysicalTableNameCollisions_ACU, type PhysicalTableNameCollision_ACU } from '../../shared/sheet-identity';
 import { getCurrentStorageMode } from './storage-mode';
 import { hasV2TableHistoryEvidence_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
-import { resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
+import { inspectIsolatedDataContainer_ACU, resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
 import { isFrameArtifactAfterSpv79TransitionCutoff_ACU } from './compat-transition-checkpoint';
 import { didSqliteFallbackAfterReload_ACU, reloadStorageProvider } from './table-storage-strategy';
 import {
@@ -182,6 +182,14 @@ function findMalformedV2FrameAtOrAfterRoot_ACU(
   for (let messageIndex = Math.max(0, rootMessageIndex); messageIndex < chat.length; messageIndex += 1) {
     const message = chat[messageIndex];
     if (!message || message.is_user) continue;
+    const containerInspection = inspectIsolatedDataContainer_ACU(message);
+    if (containerInspection.status === 'corrupt') {
+      return {
+        messageIndex,
+        aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
+        reason: containerInspection.reason,
+      };
+    }
     const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
     if (!hasV2TableHistoryEvidence_ACU(tagData)) continue;
     if (transitionRef && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(messageIndex, transitionRef.checkpoint)) continue;

@@ -3352,8 +3352,8 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
   it.each([
     ['省略摘要', undefined],
     ['空摘要', {}],
-    ['填表楼层', { lastFilledAiFloor: 7.5 }],
-    ['变化楼层', { lastChangedAiFloor: 6.5 }],
+    ['填表楼层', { lastFilledAiFloor: 7 }],
+    ['变化楼层', { lastChangedAiFloor: 6 }],
     ['导入基线', { lastImportBaselineAiFloor: 4 }],
     ['完整摘要', { lastFilledAiFloor: 7, lastChangedAiFloor: 6, lastImportBaselineAiFloor: 4 }],
   ])('单表摘要契约：真实 writer 的%s经历史扫描恢复为 reveal', async (_label, summary) => {
@@ -6175,7 +6175,7 @@ describe('步骤 2A：换模板与填表补建的历史证据规则', () => {
           reason: 'schema_change',
           sheetKey: 'sheet_new',
           data: hiddenSheet,
-          scheduleSummary: { lastFilledAiFloor: 4, lastChangedAiFloor: 3 },
+          scheduleSummary: { lastFilledAiFloor: 2, lastChangedAiFloor: 2 },
           timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
         },
       },
@@ -6197,7 +6197,7 @@ describe('步骤 2A：换模板与填表补建的历史证据规则', () => {
     const revived = latestTimelineCheckpoint(root.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_new');
     expect(revived?.timeline?.kind).toBe('sheet_reveal');
     expect(revived?.data?.content).toEqual([['row_id', 'value'], ['1', '历史任务']]);
-    expect(revived?.scheduleSummary).toEqual({ lastFilledAiFloor: 4, lastChangedAiFloor: 3 });
+    expect(revived?.scheduleSummary).toEqual({ lastFilledAiFloor: 2, lastChangedAiFloor: 2 });
   });
 
   it('当前回放根之后存在结构损坏帧时仍拦截、零写入，并携带表名、楼层与原因', async () => {

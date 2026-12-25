@@ -28,7 +28,15 @@ import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { buildReplayOptionsFingerprint_ACU, computeReplayHeadRevisionDigest_ACU, validateV2ReplayEvidenceFresh_ACU } from './v2-replay-session';
 import { getV2ImportBaselineAiFloor_ACU } from './table-import-baseline';
 import { frameHasSheetTimelineArtifacts_ACU, frameHasTableStateMutationsV2_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
-import { getV2FrameRefs_ACU, resolveV2ReplayRoot_ACU, type V2FrameRef_ACU } from './storage-frame-v2-root';
+import {
+  extractValidEventSheetKeys_ACU,
+  getV2FrameRefs_ACU,
+  isNonNegativeIntegerFloor_ACU,
+  resolveV2ReplayRoot_ACU,
+  sanitizeScheduleSummaryMapV2_ACU,
+  sanitizeSheetScheduleSummaryV2_ACU,
+  type V2FrameRef_ACU,
+} from './storage-frame-v2-root';
 import { getTableReplayGeneration_ACU, registerOwnTableSaveListener_ACU } from '../../shared/table-replay-generation';
 
 
@@ -1350,16 +1358,24 @@ function applyEventToScheduleSummary_ACU(
   event: Pick<TableMutationLogEntryV2_ACU, 'filledSheetKeys' | 'changedSheetKeys' | 'groupKeys'> | undefined,
   aiFloor: number,
 ): void {
-  if (!event) return;
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+  if (!isNonNegativeIntegerFloor_ACU(aiFloor)) return;
 
-  const filledKeys = [...new Set([...(event.filledSheetKeys || []), ...(event.groupKeys || [])])];
+  const filledKeys = [...new Set([
+    ...extractValidEventSheetKeys_ACU((event as Record<string, unknown>).filledSheetKeys),
+    ...extractValidEventSheetKeys_ACU((event as Record<string, unknown>).groupKeys),
+  ])];
   for (const sheetKey of filledKeys) {
-    if (!summary[sheetKey]) summary[sheetKey] = {};
+    if (!summary[sheetKey] || typeof summary[sheetKey] !== 'object' || Array.isArray(summary[sheetKey])) {
+      summary[sheetKey] = {};
+    }
     summary[sheetKey].lastFilledAiFloor = aiFloor;
   }
 
-  for (const sheetKey of event.changedSheetKeys || []) {
-    if (!summary[sheetKey]) summary[sheetKey] = {};
+  for (const sheetKey of extractValidEventSheetKeys_ACU((event as Record<string, unknown>).changedSheetKeys)) {
+    if (!summary[sheetKey] || typeof summary[sheetKey] !== 'object' || Array.isArray(summary[sheetKey])) {
+      summary[sheetKey] = {};
+    }
     summary[sheetKey].lastChangedAiFloor = aiFloor;
   }
 }
@@ -1375,8 +1391,12 @@ function recordEventScheduleWrites_ACU(
   event: Pick<TableMutationLogEntryV2_ACU, 'filledSheetKeys' | 'changedSheetKeys' | 'groupKeys'> | undefined,
   aiFloor: number,
 ): void {
-  if (!event) return;
-  const filledKeys = [...new Set([...(event.filledSheetKeys || []), ...(event.groupKeys || [])])];
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+  if (!isNonNegativeIntegerFloor_ACU(aiFloor)) return;
+  const filledKeys = [...new Set([
+    ...extractValidEventSheetKeys_ACU((event as Record<string, unknown>).filledSheetKeys),
+    ...extractValidEventSheetKeys_ACU((event as Record<string, unknown>).groupKeys),
+  ])];
   for (const sheetKey of filledKeys) writes.set(sheetKey, aiFloor);
 }
 
@@ -1385,7 +1405,8 @@ function recordCheckpointScheduleWrites_ACU(
   checkpoint: TableCheckpointV2_ACU,
   fallbackAiFloor: number,
 ): void {
-  const summary = checkpoint.scheduleSummary || {};
+  if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) return;
+  const summary = sanitizeScheduleSummaryMapV2_ACU(checkpoint.scheduleSummary);
   for (const [sheetKey, state] of Object.entries(summary)) {
     if (state.lastFilledAiFloor === undefined) continue;
     writes.set(sheetKey, state.lastFilledAiFloor);
@@ -2793,15 +2814,15 @@ export function collectScheduleSummaryFromFramesV2_ACU(
   const { frameRefs, checkpointRef, transitionRef } = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
 
   const summary: TableScheduleSummaryV2_ACU = transitionRef
-    ? deepClone_ACU(transitionRef.checkpoint.scheduleSummary || {})
+    ? sanitizeScheduleSummaryMapV2_ACU(transitionRef.checkpoint.scheduleSummary)
     : (checkpointRef?.frame.checkpoint
-      ? deepClone_ACU(checkpointRef.frame.checkpoint.scheduleSummary || {})
+      ? sanitizeScheduleSummaryMapV2_ACU(checkpointRef.frame.checkpoint.scheduleSummary)
       : {});
   if (!transitionRef && checkpointRef?.frame.checkpoint) {
     for (const sheetKey of Object.keys(checkpointRef.frame.checkpoint.data || {})) {
       const baseline = getV2ImportBaselineAiFloor_ACU(checkpointRef.frame, sheetKey, checkpointRef.aiFloor);
-      if (baseline > 0) {
-        summary[sheetKey] = { ...summary[sheetKey], lastImportBaselineAiFloor: baseline };
+      if (baseline > 0 && isNonNegativeIntegerFloor_ACU(baseline)) {
+        summary[sheetKey] = { ...(summary[sheetKey] || {}), lastImportBaselineAiFloor: baseline };
       }
     }
     applyEventToScheduleSummary_ACU(summary, checkpointRef.frame.checkpoint.event, checkpointRef.aiFloor);
@@ -2817,7 +2838,12 @@ export function collectScheduleSummaryFromFramesV2_ACU(
       : [];
     const introductions = getValidatedTimelineCheckpointsForFrame_ACU(checkpoints);
     for (const sheetCheckpoint of checkpoints.filter(checkpoint => checkpoint.timeline === undefined)) {
-      summary[sheetCheckpoint.sheetKey] = deepClone_ACU(sheetCheckpoint.scheduleSummary || {});
+      const sanitized = sanitizeSheetScheduleSummaryV2_ACU(sheetCheckpoint.scheduleSummary);
+      if (sanitized !== undefined) {
+        summary[sheetCheckpoint.sheetKey] = sanitized;
+      } else if (sheetCheckpoint.scheduleSummary === undefined) {
+        summary[sheetCheckpoint.sheetKey] = {};
+      }
       applyEventToScheduleSummary_ACU(
         summary,
         sheetCheckpoint.event,
@@ -2829,7 +2855,12 @@ export function collectScheduleSummaryFromFramesV2_ACU(
     const applyDueIntroductions = (nextSeq: number): void => {
       const due = pendingIntroductions.filter(checkpoint => checkpoint.timeline!.afterSeq < nextSeq);
       for (const checkpoint of due) {
-        summary[checkpoint.sheetKey] = deepClone_ACU(checkpoint.scheduleSummary || {});
+        const sanitized = sanitizeSheetScheduleSummaryV2_ACU(checkpoint.scheduleSummary);
+        if (sanitized !== undefined) {
+          summary[checkpoint.sheetKey] = sanitized;
+        } else if (checkpoint.scheduleSummary === undefined) {
+          summary[checkpoint.sheetKey] = {};
+        }
         applyEventToScheduleSummary_ACU(summary, checkpoint.event, ref.aiFloor);
         pendingIntroductions.splice(pendingIntroductions.indexOf(checkpoint), 1);
       }
