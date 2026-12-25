@@ -394,6 +394,56 @@ describe('步骤 3（I）：换模板 / 保存模板守卫就地修复（真实 
     await expect(pending).resolves.toEqual({ success: false, dataWasReset: false });
     expect(ctx.commitPreparedV2Recovery).not.toHaveBeenCalled();
   });
+
+  it('首检、prepare、提交后与复检任一 await 期间切换聊天，均返回 false；提交后切换如实说明已保存', async () => {
+    const ctx = await setupGuardTest();
+
+    // 1. 首检返回 success:true 但期间已切聊天
+    ctx.validateCurrentChatTableRecovery.mockImplementationOnce(async () => {
+      ctx.state.chatKey = 'chat-b';
+      return { success: true };
+    });
+    await expect(ctx.ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template'))
+      .resolves.toEqual({ success: false, dataWasReset: false });
+    expect(ctx.toast.items.at(-1)?.text).toContain('切换聊天或隔离标识');
+
+    // 2. prepare 期间切聊天 -> 零提交
+    ctx.state.chatKey = 'chat-a';
+    ctx.validateCurrentChatTableRecovery.mockResolvedValueOnce({ success: false, error: '需要修复' });
+    ctx.prepareV2Recovery.mockImplementationOnce(async () => {
+      ctx.state.chatKey = 'chat-b';
+      return {
+        planId: 'plan-during-prepare',
+        status: 'recoverable_repaired_checkpoint',
+        isolationKey: 'iso-a',
+        requiresConfirmation: false,
+        message: '可修复',
+      };
+    });
+    await expect(ctx.ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template'))
+      .resolves.toEqual({ success: false, dataWasReset: false });
+    expect(ctx.commitPreparedV2Recovery).not.toHaveBeenCalled();
+
+    // 3. 提交后才切聊天 -> 如实说明原聊天修复已保存，不得说成未改动
+    ctx.state.chatKey = 'chat-a';
+    ctx.validateCurrentChatTableRecovery.mockResolvedValueOnce({ success: false, error: '需要修复' });
+    ctx.prepareV2Recovery.mockResolvedValueOnce({
+      planId: 'plan-post-commit-switch',
+      status: 'recoverable_repaired_checkpoint',
+      isolationKey: 'iso-a',
+      requiresConfirmation: false,
+      message: '可修复',
+    });
+    ctx.commitPreparedV2Recovery.mockImplementationOnce(async (planId: string) => {
+      ctx.state.chatKey = 'chat-b';
+      return { status: 'committed', planId };
+    });
+    await expect(ctx.ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template'))
+      .resolves.toEqual({ success: false, dataWasReset: false });
+    const postCommitMsg = ctx.toast.items.at(-1)?.text || '';
+    expect(postCommitMsg).toContain('已保存');
+    expect(postCommitMsg).not.toContain('未改动');
+  });
 });
 
 describe('步骤 3（I）：源码不得残留指向恢复页的入口或文案', () => {
@@ -424,6 +474,8 @@ describe('步骤 3（I）：源码不得残留指向恢复页的入口或文案'
       /请先执行 V2 恢复诊断/,
       /请先完成恢复诊断/,
       /固化兼容回放为过渡根/,
+      /Please run V2 recovery/i,
+      /请重新诊断/,
     ];
     const violations: string[] = [];
     for (const file of files) {

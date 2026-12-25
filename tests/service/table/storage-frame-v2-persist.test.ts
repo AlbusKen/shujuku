@@ -2615,7 +2615,7 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
 
     expect(result).toEqual({
       saved: false,
-      error: 'V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Please run V2 recovery diagnostics first.',
+      error: 'V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Retry from manual catch-up or template switch to run in-place recovery, or export raw data frames backup first.',
     });
     expect(message).toEqual(before);
     expect(mocks.saveChat).not.toHaveBeenCalled();

@@ -87,6 +87,8 @@ describe('resolveLogErrorHint', () => {
     ['存储模式切换失败: Error: busy', 'storage-mode-switch'],
     ['[SQLite] CHAT_CHANGED: snapshot hydrate 失败: unknown', 'checkpoint-replay'],
     ['[V2 Replay] 应用日志失败: messageIndex=3, seq=2', 'checkpoint-replay'],
+    ['V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Retry from manual catch-up or template switch to run in-place recovery, or export raw data frames backup first.', 'checkpoint-replay'],
+    ['恢复计划作用域已变化，请重新发起当前操作。', 'checkpoint-replay'],
     ['Failed to persist settings to storage: QuotaExceededError', 'storage-quota'],
     ['Failed to load or parse settings, using defaults: SyntaxError', 'settings-persist'],
     // 世界书

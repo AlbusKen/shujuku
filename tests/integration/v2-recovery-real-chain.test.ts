@@ -1,0 +1,482 @@
+/**
+ * 步骤 3（I）复核项 2、3、4、6 真实链路集成测试
+ *
+ * 严格约束：
+ * - 第 3、6 条与旧备份还原用例不 mock validateCurrentChatTableRecovery_ACU、
+ *   prepareV2Recovery_ACU、commitPreparedV2Recovery_ACU 与回放函数，全部走真实引擎链路。
+ *
+ * @vitest-environment jsdom
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+
+const h = vi.hoisted(() => {
+  const state = {
+    chatKey: 'chat-real-a',
+    isolationKey: '',
+    chat: [] as any[],
+    currentJsonTableData: null as Record<string, any> | null,
+    tableTemplate: '',
+    settings: {
+      storageMode: 'native',
+      dataIsolationEnabled: false,
+      dataIsolationCode: '',
+      skipUpdateFloors: 0,
+      manualUpdateContextDepth: 5,
+      manualUpdateBatchSize: 5,
+      vectorMemoryEnabled: false,
+      apiMode: 'custom',
+      apiConfig: { useMainApi: false, url: 'http://localhost', apiKey: 'test', model: 'test' },
+      charCardPrompt: [{ role: 'system', content: 'prompt' }],
+    } as Record<string, any>,
+    chatTemplateScopeState: null as any,
+    globalTemplateWritable: true,
+    globalTemplateWriteError: '全局模板当前只读（配置读取未就绪）。',
+  };
+  const saveChatStrict = vi.fn(async () => undefined);
+  const reloadStorageProvider = vi.fn(async () => ({ ok: true, degraded: false }));
+  const callCustomOpenAI = vi.fn(async () => '<tableEdit>\ninsertRow(0, {"0": "钢剑"})\n</tableEdit>');
+  return { state, saveChatStrict, reloadStorageProvider, callCustomOpenAI };
+});
+
+function makeSheet(name = '背包', rows: any[][] = [['row_id', '名称'], ['1', '铁剑']]) {
+  return {
+    uid: 'inv',
+    name,
+    content: rows,
+    sourceData: {},
+    updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 5, skipFloors: 0, groupId: -1 },
+    exportConfig: {},
+    orderNo: 0,
+  };
+}
+
+function makeFullFrame(data: Record<string, any>, reason = 'init', createdAt = 1) {
+  return {
+    version: 2,
+    headRevision: `rev-${createdAt}`,
+    checkpoint: { kind: 'full', createdAt, reason, data },
+    logEntries: [],
+  };
+}
+
+vi.mock('../../src/shared/utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/shared/utils')>();
+  return {
+    ...actual,
+    logDebug_ACU: vi.fn(),
+    logWarn_ACU: vi.fn(),
+    logError_ACU: vi.fn(),
+    parseTableTemplateJson_ACU: vi.fn(() => JSON.parse(h.state.tableTemplate || '{}')),
+  };
+});
+
+vi.mock('../../src/service/runtime/state-manager', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/runtime/state-manager')>();
+  return {
+    ...actual,
+    get settings_ACU() { return h.state.settings; },
+    get currentJsonTableData_ACU() { return h.state.currentJsonTableData; },
+    _set_currentJsonTableData_ACU: vi.fn((next: any) => { h.state.currentJsonTableData = next; }),
+    get currentChatFileIdentifier_ACU() { return h.state.chatKey; },
+    getCurrentIsolationKey_ACU: () => h.state.isolationKey,
+    get isAutoUpdatingCard_ACU() { return false; },
+    _set_isAutoUpdatingCard_ACU: vi.fn(),
+    get coreApisAreReady_ACU() { return true; },
+    get TABLE_TEMPLATE_ACU() { return h.state.tableTemplate; },
+    _set_TABLE_TEMPLATE_ACU: vi.fn((next: string) => { h.state.tableTemplate = next; }),
+    get allChatMessages_ACU() { return h.state.chat; },
+  };
+});
+
+vi.mock('../../src/data/gateways/chat-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/gateways/chat-gateway')>();
+  return {
+    ...actual,
+    getChatArray_ACU: () => h.state.chat,
+    saveChatToHost_ACU: h.saveChatStrict,
+    saveChatToHostStrict_ACU: h.saveChatStrict,
+    getCurrentChatId_ACU: () => h.state.chatKey,
+  };
+});
+
+vi.mock('../../src/service/table/storage-mode', () => ({
+  getCurrentStorageMode: () => 'native',
+  isSqliteMode: () => false,
+}));
+
+vi.mock('../../src/service/table/table-storage-strategy', () => ({
+  reloadStorageProvider: (...args: any[]) => h.reloadStorageProvider(...args),
+  didSqliteFallbackAfterReload_ACU: () => false,
+  getActiveStorageProvider: () => null,
+}));
+
+vi.mock('../../src/service/worldbook/pipeline', () => ({
+  loadAllChatMessages_ACU: vi.fn(async () => h.state.chat),
+  updateReadableLorebookEntry_ACU: vi.fn(async () => undefined),
+  refreshMergedDataAndNotify_ACU: vi.fn(async () => ({ degraded: false })),
+}));
+
+vi.mock('../../src/service/ai/prompt-builder', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/ai/prompt-builder')>();
+  return {
+    ...actual,
+    callCustomOpenAI_ACU: (...args: any[]) => h.callCustomOpenAI(...args),
+    prepareAIInput_ACU: vi.fn(async () => ({ messages: [{ role: 'user', content: 'test' }] })),
+  };
+});
+
+vi.mock('../../src/data/repositories/profile-repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/repositories/profile-repo')>();
+  return {
+    ...actual,
+    assertProfileTemplateWritable_ACU: vi.fn(() => {
+      if (!h.state.globalTemplateWritable) {
+        throw new Error(h.state.globalTemplateWriteError);
+      }
+    }),
+    saveCurrentProfileTemplate_ACU: vi.fn(),
+  };
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  h.state.chatKey = 'chat-real-a';
+  h.state.isolationKey = '';
+  h.state.chatTemplateScopeState = null;
+  h.state.globalTemplateWritable = true;
+  const baseData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet() };
+  h.state.tableTemplate = JSON.stringify(baseData);
+  h.state.currentJsonTableData = JSON.parse(JSON.stringify(baseData));
+  h.state.chat = [
+    {
+      is_user: false,
+      mes: 'AI 1',
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: makeFullFrame(baseData) } },
+    },
+    { is_user: false, mes: 'AI 2' },
+  ];
+  setActivePinia(createPinia());
+});
+
+describe('复核项 3（真实链路）：demoteTemplateOnlyRootToScopeOnly 空壳帧不被误判损坏', () => {
+  it('空壳帧 { version: 2, logEntries: [] } + demoted_template_only_root：换模板验证直接通过，不弹旧备份还原', async () => {
+    const { validateCurrentChatTableRecovery_ACU } = await import('../../src/service/table/storage-frame-v2-replay');
+    const { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } = await import('../../src/presentation-v2/composables/useTemplateRecoveryGuard');
+    const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
+
+    const headerOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1,
+              recoveryKind: 'demoted_template_only_root',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(headerOnlyData, 'template_only', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const chatBefore = JSON.stringify(h.state.chat);
+
+    const validation = await validateCurrentChatTableRecovery_ACU();
+    expect(validation).toEqual({ success: true });
+
+    const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+    expect(guard).toEqual({ success: true, dataWasReset: false });
+    expect(useDialogStore().active).toBeNull();
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+  });
+
+  it('空壳帧实测写入路径：persistTableMutationLogV2 拒绝隐式迁移存档点，追平在调用 AI 前停止且不弹旧备份还原', async () => {
+    const { persistTableMutationLogV2_ACU } = await import('../../src/service/table/storage-frame-v2-persist');
+    const { orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
+
+    const headerOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称']]) };
+    h.state.tableTemplate = JSON.stringify(headerOnlyData);
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(headerOnlyData));
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1,
+              recoveryKind: 'demoted_template_only_root',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(headerOnlyData, 'template_only', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const chatBefore = JSON.stringify(h.state.chat);
+
+    // 1. 实测真实 persist 写入路径：确认 persist 3321 行确实拒绝隐式迁移存档点
+    const persistProbe = await persistTableMutationLogV2_ACU({
+      targetMessageIndex: 1,
+      source: 'group_fill',
+      afterData: headerOnlyData,
+      operations: [],
+      filledSheetKeys: ['sheet_0'],
+      candidateChangedSheetKeys: ['sheet_0'],
+      isolationKey: '',
+      strictSave: true,
+      assumeCommitLock: true,
+      transactionContext: {
+        transactionId: 'tx-probe',
+        chatKey: h.state.chatKey,
+        isolationKey: '',
+        source: 'group_fill',
+        baseRevision: null,
+        writeSet: [{ kind: 'all' }],
+        runCommit: async (fn: any) => fn(),
+        assertFresh: vi.fn(),
+      } as any,
+    });
+    expect(persistProbe.saved).toBe(false);
+    expect(persistProbe.error).toContain('refusing to create an implicit migration checkpoint');
+    expect(persistProbe.error).not.toContain('Please run V2 recovery diagnostics');
+
+    // 2. 追平在调用 AI 前停止、说明原因，且绝不弹旧备份还原、零写入
+    const confirmV2Recovery = vi.fn(async () => true);
+    const result = await orchestrateManualCatchUp_ACU(['sheet_0'], vi.fn(async () => ({ degraded: false })), {
+      executionSnapshot: { sheetKeys: ['sheet_0'] },
+      confirmV2Recovery,
+    });
+    expect(result.success).toBe(false);
+    expect(result.outcome).toBe('blocked');
+    expect(confirmV2Recovery).not.toHaveBeenCalled();
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+  });
+
+  it('真实链路：有实质无锚点内容且含旧恢复备份（recoverable_from_recovery_backup），取消零写入，确认后重建并通过真实复检', async () => {
+    const { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } = await import('../../src/presentation-v2/composables/useTemplateRecoveryGuard');
+    const { validateCurrentChatTableRecovery_ACU } = await import('../../src/service/table/storage-frame-v2-replay');
+    const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
+
+    const backupData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-orphaned', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(backupData, 'init', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const chatBefore = JSON.stringify(h.state.chat);
+    const dialog = useDialogStore();
+
+    // 取消：零写入，chat 与 save 次数完全不变
+    const cancelTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
+    dialog.cancelActive();
+    await expect(cancelTask).resolves.toEqual({ success: false, dataWasReset: false });
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+
+    // 确认：走真实 commitPreparedV2Recovery_ACU 写入，并通过真实 validateCurrentChatTableRecovery_ACU 复检
+    const confirmTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
+    dialog.submitActive();
+    await expect(confirmTask).resolves.toEqual({ success: true, dataWasReset: false });
+    expect(h.saveChatStrict).toHaveBeenCalledTimes(1);
+    await expect(validateCurrentChatTableRecovery_ACU()).resolves.toEqual({ success: true });
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.kind).toBe('full');
+  });
+});
+
+describe('复核项 6（真实链路）：多完整存档点未受阻时不改写历史', () => {
+  it('双健康 full checkpoint（#0、#2）：真实换模板路径（validate + commitCurrentFloorTemplateChanges）不拒绝、不改写原双根', async () => {
+    const { validateCurrentChatTableRecovery_ACU } = await import('../../src/service/table/storage-frame-v2-replay');
+    const { commitCurrentFloorTemplateChanges_ACU } = await import('../../src/service/table/storage-frame-v2-persist');
+    const dataV1 = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    const dataV2 = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑'], ['2', '盾牌']]) };
+    const newSheet = makeSheet('任务表', [['row_id', '任务名']]);
+    newSheet.uid = 'quest';
+    newSheet.orderNo = 1;
+
+    h.state.chat = [
+      { is_user: false, mes: 'AI 1', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: makeFullFrame(dataV1, 'init', 1) } } },
+      { is_user: false, mes: 'AI 2' },
+      { is_user: false, mes: 'AI 3', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: makeFullFrame(dataV2, 'compaction', 2) } } },
+      { is_user: false, mes: 'AI 4' },
+    ];
+
+    // 1. validateCurrentChatTableRecovery_ACU 对健康双根放行，不触发收敛改写
+    await expect(validateCurrentChatTableRecovery_ACU()).resolves.toEqual({ success: true });
+
+    // 2. 真实 commitCurrentFloorTemplateChanges_ACU 在末楼引入新表成功且保留原有双根
+    const commitRes = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_quest', sheetData: newSheet }],
+      deletedSheetKeys: [],
+      guideData: { mate: { type: 'chatSheets', version: 1 }, sheet_0: dataV2.sheet_0, sheet_quest: newSheet },
+      syncTemplateScope: false,
+      source: 'test_multi_root',
+      reason: 'test_multi_root',
+    });
+    expect(commitRes.saved).toBe(true);
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.kind).toBe('full');
+    expect(h.state.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.kind).toBe('full');
+  });
+
+  it('双健康 full checkpoint（#0、#2）：追平目标在末根之后（#3 > #2）时不改写历史', async () => {
+    const { orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
+    const dataV1 = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    const dataV2 = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑'], ['2', '盾牌']]) };
+    const frame2 = makeFullFrame(dataV2, 'compaction', 2) as any;
+    frame2.checkpoint.scheduleSummary = { sheet_0: { lastFilledAiFloor: 3 } };
+
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(dataV2));
+    h.state.chat = [
+      { is_user: false, mes: 'AI 1', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: makeFullFrame(dataV1, 'init', 1) } } },
+      { is_user: false, mes: 'AI 2' },
+      { is_user: false, mes: 'AI 3', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: frame2 } } },
+      { is_user: false, mes: 'AI 4' },
+    ];
+    const frame0Before = JSON.stringify(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame);
+
+    await orchestrateManualCatchUp_ACU(['sheet_0'], vi.fn(async () => ({ degraded: false })), {
+      executionSnapshot: { sheetKeys: ['sheet_0'] },
+    });
+
+    // 目标在末根 #2 之后（仅追平 #3），未触发多余根降级，#0 full checkpoint 原样保留
+    expect(JSON.stringify(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame)).toBe(frame0Before);
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.kind).toBe('full');
+    expect(h.state.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.kind).toBe('full');
+  });
+
+  it('双健康 full checkpoint（#0、#2）：追平目标早于末根（#1 < #2）时受阻并就地收敛为单根', async () => {
+    const { orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
+    const dataV1 = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    const dataV2 = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑'], ['2', '盾牌']]) };
+    const frame0 = makeFullFrame(dataV1, 'init', 1) as any;
+    frame0.checkpoint.scheduleSummary = { sheet_0: { lastFilledAiFloor: 1 } };
+    const frame2 = makeFullFrame(dataV2, 'compaction', 2) as any;
+    frame2.checkpoint.scheduleSummary = { sheet_0: { lastFilledAiFloor: 1 } };
+
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(dataV2));
+    h.state.chat = [
+      { is_user: false, mes: 'AI 1', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: frame0 } } },
+      { is_user: false, mes: 'AI 2' },
+      { is_user: false, mes: 'AI 3', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: frame2 } } },
+      { is_user: false, mes: 'AI 4' },
+    ];
+
+    await orchestrateManualCatchUp_ACU(['sheet_0'], vi.fn(async () => ({ degraded: false })), {
+      executionSnapshot: { sheetKeys: ['sheet_0'] },
+    });
+
+    // 目标 #1 早于末根 #2：触发了冗余多根收敛，#0 降级（无 checkpoint），仅保留 #2 唯一 full checkpoint
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toBeUndefined();
+    expect(h.state.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.kind).toBe('full');
+  });
+});
+
+describe('复核项 2（真实链路）：diagnoseV2Recovery 入口捕获 chatKey，复用同数组引用切换聊天时拒绝提交', () => {
+  it('diagnoseV2Recovery_ACU 内部 await 期间同一数组对象原地切换 chatKey 后，commit 拒绝提交且零保存', async () => {
+    const replayMod = await import('../../src/service/table/storage-frame-v2-replay');
+    const { prepareV2Recovery_ACU, commitPreparedV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+
+    const dataV1 = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    const dataV2 = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑'], ['2', '盾牌']]) };
+    // 双 full checkpoint 路径内部有 await loadTableStateFromFramesV2Detailed_ACU
+    h.state.chat = [
+      { is_user: false, mes: 'AI 1', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: makeFullFrame(dataV1, 'init', 1) } } },
+      { is_user: false, mes: 'AI 2', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: makeFullFrame(dataV2, 'compaction', 2) } } },
+    ];
+    const origLoad = replayMod.loadTableStateFromFramesV2Detailed_ACU;
+    let switchedDuringAwait = false;
+    const spy = vi.spyOn(replayMod, 'loadTableStateFromFramesV2Detailed_ACU').mockImplementation(async (...args: any[]) => {
+      const res = await (origLoad as any)(...args);
+      if (!switchedDuringAwait) {
+        switchedDuringAwait = true;
+        // 模拟酒馆复用同一数组引用，但当前聊天标识已经切换为 chat-real-b
+        h.state.chatKey = 'chat-real-b';
+      }
+      return res;
+    });
+    try {
+      const summary = await prepareV2Recovery_ACU();
+      expect(summary.planId).toBeTruthy();
+      const commitRes = await commitPreparedV2Recovery_ACU(summary.planId!);
+      expect(commitRes.status).toBe('commit_failed_rolled_back');
+      expect(commitRes.error).toContain('作用域已变化');
+      expect(commitRes.error).not.toContain('请重新诊断');
+      expect(h.saveChatStrict).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('复核项 4：全局预设切换共用判断与可写性前置门禁', () => {
+  it('doesGlobalTemplateSwitchAffectCurrentChat_ACU 准确区分 preset_link / chat_override / 空聊天 / 跟随全局', async () => {
+    const mod = await import('../../src/service/template/template-preset-service') as any;
+    const chatScope = await import('../../src/service/template/chat-scope');
+    expect(typeof mod.doesGlobalTemplateSwitchAffectCurrentChat_ACU).toBe('function');
+    expect(typeof mod.canWriteCurrentProfileTemplate_ACU).toBe('function');
+
+    // 1. 跟随全局 + 非空聊天 -> true
+    expect(mod.doesGlobalTemplateSwitchAffectCurrentChat_ACU(h.state.chat)).toBe(true);
+
+    // 2. 空聊天 -> false
+    expect(mod.doesGlobalTemplateSwitchAffectCurrentChat_ACU([])).toBe(false);
+
+    // 3. chat_override -> false
+    chatScope.setCurrentChatTemplateScopeState_ACU({
+      mode: 'chat_override',
+      presetName: 'P1',
+      templateStr: h.state.tableTemplate,
+      isolationKey: '',
+    }, { chat: h.state.chat, isolationKey: '' });
+    expect(mod.doesGlobalTemplateSwitchAffectCurrentChat_ACU(h.state.chat)).toBe(false);
+
+    // 4. preset_link -> false
+    chatScope.setCurrentChatTemplateScopeState_ACU({
+      mode: 'preset_link',
+      presetName: 'P1',
+      isolationKey: '',
+    }, { chat: h.state.chat, isolationKey: '' });
+    expect(mod.doesGlobalTemplateSwitchAffectCurrentChat_ACU(h.state.chat)).toBe(false);
+
+    // 5. 全局模板不可写检查
+    h.state.globalTemplateWritable = false;
+    expect(mod.canWriteCurrentProfileTemplate_ACU()).toMatchObject({
+      writable: false,
+      error: h.state.globalTemplateWriteError,
+    });
+    h.state.globalTemplateWritable = true;
+    expect(mod.canWriteCurrentProfileTemplate_ACU()).toEqual({ writable: true });
+  });
+});

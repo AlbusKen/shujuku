@@ -412,12 +412,12 @@ function planAffectedFramesUnchanged_ACU(plan: RecoveryPlan_ACU): string | null 
   }
   for (const item of plan.affectedTagDataFingerprints || []) {
     if (getTagDataFingerprint_ACU(plan.chat, plan.isolationKey, item.messageIndex) !== item.fingerprint) {
-      return `过渡根放置目标楼层已变化：messageIndex=${item.messageIndex}，请重新诊断。`;
+      return `过渡根放置目标楼层已变化：messageIndex=${item.messageIndex}，请重新发起当前操作。`;
     }
   }
   const sourceFrame = getPlanSourceFrame_ACU(plan);
   if (!sourceFrame || getFrameFingerprint_ACU(sourceFrame) !== plan.sourceFrameFingerprint) {
-    return '恢复源 frame 已变化，请重新诊断。';
+    return '恢复源 frame 已变化，请重新发起当前操作。';
   }
   return null;
 }
@@ -950,7 +950,7 @@ export async function commitPreparedV2Recovery_ACU(
 ): Promise<V2RecoveryCommitResult_ACU> {
   const plan = plans_ACU.get(planId);
   const failure = (error: string): V2RecoveryCommitResult_ACU => ({ status: 'commit_failed_rolled_back', planId, error });
-  if (!plan) return failure('恢复计划不存在或已失效，请重新诊断。');
+  if (!plan) return failure('恢复计划不存在或已失效，请重新发起当前操作。');
   if (plan.requiresConfirmation) {
     if (plan.kind === 'compat_tolerant_replay_fixation') {
       if (options.confirmCompatTolerantFixation !== true) {
@@ -962,7 +962,7 @@ export async function commitPreparedV2Recovery_ACU(
   }
   if (!currentScopeMatches_ACU(plan)) {
     plans_ACU.delete(planId);
-    return failure('恢复计划作用域已变化，请重新诊断。');
+    return failure('恢复计划作用域已变化，请重新发起当前操作。');
   }
   const affectedChanged = planAffectedFramesUnchanged_ACU(plan);
   if (affectedChanged) {
@@ -993,7 +993,7 @@ export async function commitPreparedV2Recovery_ACU(
       return await ctx.runCommit(async () => {
         if (!currentScopeMatches_ACU(plan)) {
           plans_ACU.delete(planId);
-          return failure('恢复计划作用域已变化，请重新诊断。');
+          return failure('恢复计划作用域已变化，请重新发起当前操作。');
         }
         const affectedChanged = planAffectedFramesUnchanged_ACU(plan);
         if (affectedChanged) {

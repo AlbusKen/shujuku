@@ -3324,7 +3324,7 @@ async function persistTableMutationLogV2Core_ACU(
     && options.source !== 'import'
     && hasExistingV2Frame;
   if (usesImplicitMigrationCheckpoint) {
-    return { saved: false, error: 'V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Please run V2 recovery diagnostics first.' };
+    return { saved: false, error: 'V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Retry from manual catch-up or template switch to run in-place recovery, or export raw data frames backup first.' };
   }
   const initialCheckpointReason: TableCheckpointV2_ACU['reason'] = temporaryBaselineUpgrade
     ? 'integrity_repair'

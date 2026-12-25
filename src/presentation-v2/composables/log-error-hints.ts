@@ -112,7 +112,7 @@ const RULES: HintRule[] = [
   {
     id: 'storage-quota',
     test: ({ status, text }) => status === null
-      && /quotaexceeded|(?:storage|browser|indexeddb|localstorage|cache|disk)[^\n.]{0,40}exceeded the quota|exceeded the quota[^\n.]{0,30}(?:storage|indexeddb|localstorage|browser)|storage[^\n.]{0,30}full|out of storage|存储空间不足|localstorage[^\n.]{0,40}(?:full|quota|已满|空间不足)/.test(text),
+      && /quotaexceeded|(?:storage|browser|indexeddb|localstorage|cache|disk)[^\n.]{0,40}exceeded the quota|exceeded the quota[^\n.]{0,30}(?:storage|indexeddb|localstorage|browser)|storage[^\n.]{0,30}full(?!\s+checkpoint)|out of storage|存储空间不足|localstorage[^\n.]{0,40}(?:full|quota|已满|空间不足)/.test(text),
     summary: '浏览器本地存储空间不足，设置或缓存写不进去。',
     steps: [
       '如需清理外部导入缓存，请在顶栏切换至「进阶模式」后，到「外部导入」页点击「清空缓存」。',
@@ -641,7 +641,7 @@ const RULES: HintRule[] = [
   },
   {
     id: 'checkpoint-replay',
-    test: /\[v2 replay\]|v2replayoperationerror|v2 replay|checkpoint|snapshot hydrate|数据库重建|回放|增量更新流程失败|merge base|compaction|staging|provisional|临时根/,
+    test: /\[v2 replay\]|v2replayoperationerror|v2 replay|checkpoint|snapshot hydrate|数据库重建|回放|增量更新流程失败|merge base|compaction|staging|provisional|临时根|恢复计划|恢复源 frame|过渡根放置/,
     summary: '表格历史回放 / 检查点处理失败，当前显示的数据可能不是最新。',
     steps: [
       '先刷新页面，或切出去再切回这个聊天，让插件重新加载。',
