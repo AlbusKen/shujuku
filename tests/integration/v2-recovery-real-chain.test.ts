@@ -480,3 +480,249 @@ describe('复核项 4：全局预设切换共用判断与可写性前置门禁',
     expect(mod.canWriteCurrentProfileTemplate_ACU()).toEqual({ writable: true });
   });
 });
+
+describe('复核项 1（真实链路）：从旧备份还原的筛选、冲突阻断、备份保留与增量重填防复活', () => {
+  it('空表头备份（#0）与含 2 行数据备份（#1）并存：排除空备份，还原 #1 的 2 行数据并保留原 recoveryBackup', async () => {
+    const { prepareV2Recovery_ACU, commitPreparedV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const headerOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称']]) };
+    const realData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑'], ['2', '玄铁盾']]),
+    };
+    const originalBackup1 = {
+      version: 1,
+      createdAt: 1700000002000,
+      recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+      sourceMessageIndex: 1,
+      storageFrame: makeFullFrame(realData, 'init', 2),
+    };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(headerOnlyData, 'init', 1),
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-1', logEntries: [] },
+            recoveryBackup: JSON.parse(JSON.stringify(originalBackup1)),
+          },
+        },
+      },
+    ];
+
+    const summary = await prepareV2Recovery_ACU();
+    expect(summary.status).toBe('recoverable_from_recovery_backup');
+    expect(summary.requiresConfirmation).toBe(false);
+    expect(summary.sourceMessageIndex).toBe(1);
+    expect(summary.planId).toBeTruthy();
+
+    const commitRes = await commitPreparedV2Recovery_ACU(summary.planId!);
+    expect(commitRes.status).toBe('committed');
+    const restoredTag1 = h.state.chat[1].TavernDB_ACU_IsolatedData[''];
+    expect(restoredTag1.storageFrame.checkpoint.kind).toBe('full');
+    expect(restoredTag1.storageFrame.checkpoint.data.sheet_0.content).toEqual([
+      ['row_id', '名称'],
+      ['1', '龙牙剑'],
+      ['2', '玄铁盾'],
+    ]);
+    // 关键：原 recoveryBackup 必须完整保留，不能被空壳帧覆盖
+    expect(restoredTag1.recoveryBackup).toEqual(originalBackup1);
+  });
+
+  it('只有降级备份（demoted_template_only_root）时不生成还原计划，且增量手动重填不会复活旧模板表', async () => {
+    const { prepareV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    const deprecatedTemplateData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_old_deprecated: makeSheet('已废弃旧表', [['row_id', '名称'], ['1', '示例行']]),
+    };
+    const currentTemplateData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: makeSheet('新背包', [['row_id', '名称']]),
+    };
+    h.state.tableTemplate = JSON.stringify(currentTemplateData);
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(currentTemplateData));
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'demoted_template_only_root',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(deprecatedTemplateData, 'template_only', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+    const chatBefore = JSON.stringify(h.state.chat);
+
+    const summary = await prepareV2Recovery_ACU();
+    expect(summary.planId).toBeUndefined();
+    expect(summary.status).not.toBe('recoverable_from_recovery_backup');
+
+    // 增量手动重填（clearBeforeUpdate: false）不得把废弃旧表写回聊天
+    const processBatch = vi.fn(async () => ({ success: true }));
+    await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+      clearBeforeUpdate: false,
+    });
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toBeUndefined();
+    expect(processBatch).not.toHaveBeenCalled();
+  });
+
+  it('两份内容不同的数据备份并存时停止，不按时间猜测，并列出各备份楼层与时间提示导出备份', async () => {
+    const { prepareV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    const dataB = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '金剑']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(dataA, 'init', 1),
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-1', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000009000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 1,
+              storageFrame: makeFullFrame(dataB, 'init', 2),
+            },
+          },
+        },
+      },
+    ];
+
+    const summary = await prepareV2Recovery_ACU();
+    expect(summary.status).toBe('unrecoverable');
+    expect(summary.planId).toBeUndefined();
+    expect(summary.message).toContain('#0');
+    expect(summary.message).toContain('#1');
+    expect(summary.message).toContain('导出');
+    expect(summary.message).toMatch(/2023|1700000001000/);
+    expect(summary.message).toMatch(/2023|1700000009000/);
+  });
+
+  it('同楼层或隔离域内存在 logEntries / perSheetCheckpoints / sheetTimelineEvents 时不生成还原计划，说明楼层与原因', async () => {
+    const { prepareV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'rev-0',
+              logEntries: [{
+                seq: 1,
+                entryId: 'e-1',
+                createdAt: 10,
+                source: 'group_fill',
+                targetMessageIndex: 0,
+                aiFloor: 1,
+                filledSheetKeys: ['sheet_0'],
+                changedSheetKeys: ['sheet_0'],
+                groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', row: ['2', '盾牌'] }],
+              }],
+            },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(dataA, 'init', 1),
+            },
+          },
+        },
+      },
+    ];
+
+    const summary = await prepareV2Recovery_ACU();
+    expect(summary.planId).toBeUndefined();
+    expect(summary.status).toBe('unrecoverable');
+    expect(summary.message).toContain('#0');
+    expect(summary.message).toMatch(/logEntries|增量/);
+  });
+
+  it('唯一有效数据备份（仅剩 headRevision）可还原且原 recoveryBackup 完整保留', async () => {
+    const { prepareV2Recovery_ACU, commitPreparedV2Recovery_ACU } = await import('../../src/service/table/table-v2-recovery-service');
+    const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    const originalBackup = {
+      version: 1,
+      createdAt: 1700000005000,
+      recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+      sourceMessageIndex: 0,
+      storageFrame: makeFullFrame(dataA, 'init', 1),
+    };
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-only', logEntries: [] },
+            recoveryBackup: JSON.parse(JSON.stringify(originalBackup)),
+          },
+        },
+      },
+    ];
+
+    const summary = await prepareV2Recovery_ACU();
+    expect(summary.status).toBe('recoverable_from_recovery_backup');
+    expect(summary.requiresConfirmation).toBe(false);
+    expect(summary.planId).toBeTruthy();
+
+    const commitRes = await commitPreparedV2Recovery_ACU(summary.planId!);
+    expect(commitRes.status).toBe('committed');
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].recoveryBackup).toEqual(originalBackup);
+  });
+});

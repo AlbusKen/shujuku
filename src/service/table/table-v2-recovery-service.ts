@@ -388,6 +388,53 @@ function createPlan_ACU(plan: Omit<RecoveryPlan_ACU, 'planId'>): V2RecoverySumma
     message: plan.message,
   };
 }
+function hasAnySheetDataRows_ACU(data: unknown): boolean {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const record = data as Record<string, any>;
+  return Object.keys(record)
+    .filter(key => key.startsWith('sheet_'))
+    .some(key => Array.isArray(record[key]?.content) && record[key].content.length > 1);
+}
+
+function findBlockingBackupRestoreArtifacts_ACU(
+  chat: any[],
+  frames: Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }>,
+): Array<{ messageIndex: number; aiFloor: number; reasons: string[] }> {
+  const blocking: Array<{ messageIndex: number; aiFloor: number; reasons: string[] }> = [];
+  for (const { messageIndex, frame } of frames) {
+    const reasons: string[] = [];
+    const persisted = frame as unknown as Record<string, unknown>;
+    const rawLogEntries = persisted.logEntries;
+    const hasLogEntries = Array.isArray(rawLogEntries)
+      ? rawLogEntries.length > 0
+      : rawLogEntries !== undefined && rawLogEntries !== null;
+    if (hasLogEntries) reasons.push('logEntries');
+    const perSheet = persisted.perSheetCheckpoints;
+    const hasPerSheetCheckpoints = perSheet !== undefined
+      && (perSheet === null
+        || typeof perSheet !== 'object'
+        || Array.isArray(perSheet)
+        || Object.keys(perSheet).length > 0);
+    if (hasPerSheetCheckpoints) reasons.push('perSheetCheckpoints');
+    if (frameHasSheetTimelineArtifacts_ACU(frame)) reasons.push('sheetTimelineEvents');
+    if (reasons.length > 0) {
+      blocking.push({
+        messageIndex,
+        aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
+        reasons,
+      });
+    }
+  }
+  return blocking;
+}
+
+function formatBackupTimestamp_ACU(createdAt: unknown): string {
+  if (typeof createdAt === 'number' && Number.isFinite(createdAt) && createdAt > 0) {
+    return new Date(createdAt).toISOString();
+  }
+  return '未知时间';
+}
+
 function getPlanSourceFrame_ACU(plan: RecoveryPlan_ACU): TableStorageFrameV2_ACU | null {
   if (!Number.isInteger(plan.sourceMessageIndex)) return null;
   const message = plan.chat[plan.sourceMessageIndex as number];
@@ -502,14 +549,16 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
   });
   if (!checkpointBuild.checkpoint) throw new Error(checkpointBuild.error);
 
-  const recoveryBackup: TableV2RecoveryBackup_ACU = {
-    version: 1,
-    createdAt: Date.now(),
-    recoveryKind: plan.kind,
-    sourceMessageIndex,
-    failedMessageIndex: sourceMessageIndex,
-    storageFrame: clone_ACU(sourceTagData.storageFrame),
-  };
+  const recoveryBackup: TableV2RecoveryBackup_ACU = plan.kind === 'restored_from_recovery_backup' && sourceTagData.recoveryBackup
+    ? clone_ACU(sourceTagData.recoveryBackup)
+    : {
+        version: 1,
+        createdAt: Date.now(),
+        recoveryKind: plan.kind,
+        sourceMessageIndex,
+        failedMessageIndex: sourceMessageIndex,
+        storageFrame: clone_ACU(sourceTagData.storageFrame),
+      };
   const isolatedData = cloneIsolatedData_ACU(sourceMessage);
   // 修复的是已验证的 checkpoint 基底，不是把其后 artifact 一并抹掉。
   // 只有已被诊断为完整可替换的孤立 frame/临时补锚才收敛为纯 checkpoint。
@@ -896,31 +945,106 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     return { summary, plan: { ...summary, kind: 'confirmed_orphan_data_replace', chat, chatKey: capturedChatKey, sourceFrameFingerprint: getFrameFingerprint_ACU(item.frame), candidateData: repair.candidateData || candidateData } };
   }
   // 空信封无锚点状态（手动重填全范围清理删除唯一 full checkpoint 后遗留）：
-  // 无任何 full checkpoint、无 artifact，但 tagData 上可能保留 recoveryBackup
-  // （demote/清理/恢复动作写入的原帧证据）。若 backup 内 frame 携带合法 full
-  // checkpoint，可用其 data 作为 integrity_repair 根的无损重建基底。
+  // 收集当前隔离域下全部恢复备份后再统一判断，绝不按楼层正序盲取第一份：
+  // 1) 当前隔离域任一楼层存在 logEntries / perSheetCheckpoints / sheetTimelineEvents 时拒绝覆盖还原（仅剩 headRevision 可还原）；
+  // 2) 排除 demoted_template_only_root（主动降级的旧模板）以及不含任何数据行的空表头备份；
+  // 3) 剩余候选必须表数据完全相同才生成计划；内容不同则停止并列出各备份楼层与时间，不按时间猜测。
+  const rawBackups: Array<{ messageIndex: number; backup: TableV2RecoveryBackup_ACU }> = [];
   for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
     const message = chat[messageIndex];
     if (!message || message.is_user) continue;
     const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
     if (!tagData || typeof tagData !== 'object') continue;
     const backup = tagData.recoveryBackup as TableV2RecoveryBackup_ACU | undefined;
-    if (!backup || typeof backup !== 'object' || !backup.storageFrame || typeof backup.storageFrame !== 'object') continue;
-    const backupCheckpoint = backup.storageFrame.checkpoint;
-    if (!backupCheckpoint || backupCheckpoint.kind !== 'full' || !backupCheckpoint.data) continue;
-    const candidateData = backupCheckpoint.data as TableDataObject_ACU;
-    const repair = repairCandidate_ACU(candidateData);
-    if (repair.status !== 'clean' && !repair.candidateData) {
-      return { summary: { status: 'unrecoverable', isolationKey, sourceMessageIndex: messageIndex, requiresConfirmation: false, message: '恢复备份内的全量快照数据不满足无损自动修复条件。' } };
+    if (!backup || typeof backup !== 'object') continue;
+    rawBackups.push({ messageIndex, backup });
+  }
+  if (rawBackups.length > 0) {
+    const blockingArtifacts = findBlockingBackupRestoreArtifacts_ACU(chat, frames);
+    if (blockingArtifacts.length > 0) {
+      const detail = blockingArtifacts
+        .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}）：${item.reasons.join('、')}`)
+        .join('；');
+      return {
+        summary: {
+          status: 'unrecoverable',
+          isolationKey,
+          sourceMessageIndex: blockingArtifacts[0].messageIndex,
+          requiresConfirmation: false,
+          message: `当前隔离域存在未锚定的历史增量记录（${detail}），不能直接从旧恢复备份覆盖还原；请先到「数据管理」页导出原始数据帧备份后再排查。`,
+        },
+      };
     }
-    const resolvedCandidateData = repair.candidateData || candidateData;
+
+    const validDataBackups: Array<{
+      messageIndex: number;
+      backup: TableV2RecoveryBackup_ACU;
+      resolvedCandidateData: TableDataObject_ACU;
+      fingerprint: string;
+    }> = [];
+    for (const { messageIndex, backup } of rawBackups) {
+      if (backup.recoveryKind === 'demoted_template_only_root') continue;
+      if (!backup.storageFrame || typeof backup.storageFrame !== 'object') continue;
+      const backupCheckpoint = backup.storageFrame.checkpoint;
+      if (!backupCheckpoint || backupCheckpoint.kind !== 'full' || !backupCheckpoint.data) continue;
+      const candidateData = backupCheckpoint.data as TableDataObject_ACU;
+      if (!hasAnySheetDataRows_ACU(candidateData)) continue;
+      const repair = repairCandidate_ACU(candidateData);
+      if (repair.status !== 'clean' && !repair.candidateData) {
+        return {
+          summary: {
+            status: 'unrecoverable',
+            isolationKey,
+            sourceMessageIndex: messageIndex,
+            requiresConfirmation: false,
+            message: `恢复备份（消息 #${messageIndex}）内的全量快照数据不满足无损自动修复条件；请先导出原始数据帧备份。`,
+          },
+        };
+      }
+      const resolvedCandidateData = repair.candidateData || candidateData;
+      validDataBackups.push({
+        messageIndex,
+        backup,
+        resolvedCandidateData,
+        fingerprint: getTableDataFingerprint_ACU(resolvedCandidateData),
+      });
+    }
+
+    if (validDataBackups.length === 0) {
+      return {
+        summary: {
+          status: 'unrecoverable_no_base',
+          isolationKey,
+          requiresConfirmation: false,
+          message: '未找到含有效数据行的可还原恢复备份（已排除降级模板备份与空表头备份）；无法自动还原，请先到「数据管理」页导出原始数据帧备份。',
+        },
+      };
+    }
+
+    const distinctFingerprints = new Set(validDataBackups.map(item => item.fingerprint));
+    if (distinctFingerprints.size > 1) {
+      const detail = validDataBackups
+        .map(item => `第 ${countAiFloorInChat_ACU(chat, item.messageIndex)} AI楼层（消息 #${item.messageIndex}，时间 ${formatBackupTimestamp_ACU(item.backup.createdAt)}）`)
+        .join('；');
+      return {
+        summary: {
+          status: 'unrecoverable',
+          isolationKey,
+          sourceMessageIndex: validDataBackups[0].messageIndex,
+          requiresConfirmation: false,
+          message: `检测到 ${validDataBackups.length} 份内容不同的有效恢复备份（${detail}），拒绝按时间猜测哪份正确；请先到「数据管理」页导出原始数据帧备份核对后再决定。`,
+        },
+      };
+    }
+
+    const chosen = validDataBackups[validDataBackups.length - 1];
     const summary: V2RecoverySummary_ACU = {
       status: 'recoverable_from_recovery_backup',
       isolationKey,
-      sourceMessageIndex: messageIndex,
-      affectedSheetKeys: Object.keys(resolvedCandidateData).filter(key => key.startsWith('sheet_')),
+      sourceMessageIndex: chosen.messageIndex,
+      affectedSheetKeys: Object.keys(chosen.resolvedCandidateData).filter(key => key.startsWith('sheet_')),
       requiresConfirmation: false,
-      message: `检测到无锚点空历史记录，但保留有恢复备份（来源：${formatRecoveryBackupKindLabel_ACU(backup.recoveryKind)}）；可用备份中的全量快照数据重建修复根。应用修复时原始数据帧会保留为隔离备份。`,
+      message: `检测到无锚点空历史记录，且仅存在一致的有效恢复备份（消息 #${chosen.messageIndex}，来源：${formatRecoveryBackupKindLabel_ACU(chosen.backup.recoveryKind)}）；可用备份中的全量快照数据重建修复根，原恢复备份将完整保留。`,
     };
     return {
       summary,
@@ -929,9 +1053,12 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
         kind: 'restored_from_recovery_backup',
         chat,
         chatKey: capturedChatKey,
-        sourceFrameFingerprint: getFrameFingerprint_ACU(backup.storageFrame),
-        affectedTagDataFingerprints: [{ messageIndex, fingerprint: getTagDataFingerprint_ACU(chat, isolationKey, messageIndex) }],
-        candidateData: resolvedCandidateData,
+        sourceFrameFingerprint: getFrameFingerprint_ACU(chosen.backup.storageFrame),
+        affectedTagDataFingerprints: validDataBackups.map(item => ({
+          messageIndex: item.messageIndex,
+          fingerprint: getTagDataFingerprint_ACU(chat, isolationKey, item.messageIndex),
+        })),
+        candidateData: chosen.resolvedCandidateData,
       },
     };
   }
