@@ -143,6 +143,10 @@ vi.mock('../../../src/service/worldbook/pipeline', () => ({
 
 vi.mock('../../../src/service/runtime/helpers-remaining', () => ({
   mergeAllIndependentTables_ACU: mockMergeAllIndependentTables,
+  mergeAllIndependentTablesDetailed_ACU: async () => ({
+    data: await mockMergeAllIndependentTables(),
+    scopeChanged: false,
+  }),
   mergeAllIndependentTablesLegacyV1_ACU: mockMergeAllIndependentTables,
   consumeLastMergeSourceInventory_ACU: vi.fn(() => new Map<string, string>()),
 }));

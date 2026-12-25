@@ -165,6 +165,7 @@ vi.mock('../../src/shared/utils', async importOriginal => {
 });
 
 import { loadOrCreateJsonTableFromChatHistory_ACU } from '../../src/service/table/table-service';
+import { mergeAllIndependentTables_ACU } from '../../src/service/runtime/helpers-data-merge';
 import { refreshMergedDataAndNotify_ACU, updateReadableLorebookEntry_ACU } from '../../src/service/worldbook/pipeline';
 import { buildCanonicalFullCheckpoint_ACU } from '../../src/service/table/canonical-checkpoint-builder';
 
@@ -400,5 +401,112 @@ describe('B3 第二轮复核：聊天 A 晚于聊天 B 加载/刷新完成时不
 
     expect(state.currentJsonTableData).toEqual(bRuntimeBefore);
     expect(state.lorebookEntriesByBook['book-B']).toEqual(bLorebookBefore);
+  });
+
+  it('R2A 问题1：A 与 B 加载交错，且 A 来自不取走标记的直接合并调用方时，B 数据正常载入不被误伤', async () => {
+    const legacyA = buildLegacyChatA();
+    const legacyB = [
+      {
+        is_user: false,
+        name: '鲍勃',
+        send_date: '2026-12-25 11:00',
+        mes: '聊天 B 旧格式首楼',
+        TavernDB_ACU_IndependentData: {
+          sheet_b: makeSheet('sheet_b', 'B聊天背包', [['1', 'B聊天圣剑']]),
+        },
+        TavernDB_ACU_ModifiedKeys: ['sheet_b'],
+      },
+    ];
+    state.sharedChat.push(...structuredClone(legacyA));
+
+    const gateA = createDeferred();
+    const enteredA = createDeferred();
+    const gateB = createDeferred();
+    const enteredB = createDeferred();
+    let callIdx = 0;
+    state.saveStrictHook = async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        enteredA.resolve();
+        await gateA.promise;
+      } else {
+        enteredB.resolve();
+        await gateB.promise;
+      }
+    };
+
+    // 1. A 来自不消费全局标记的直接调用方（mergeAllIndependentTables_ACU）
+    const mergeAPromise = mergeAllIndependentTables_ACU();
+    await enteredA.promise;
+
+    // 2. 切换到聊天 B，B 进入 loadOrCreateJsonTableFromChatHistory_ACU 并在自己的迁移保存上挂起
+    state.hostChatId = 'chat-B';
+    state.sharedChat.splice(0, state.sharedChat.length, ...structuredClone(legacyB));
+    const loadBPromise = loadOrCreateJsonTableFromChatHistory_ACU();
+    await enteredB.promise;
+
+    // 3. A 先于 B 恢复并发现已切聊天（全局标记方案下 A 会把全局标记置 true，且无人消费）
+    gateA.resolve();
+    const mergeAResult = await mergeAPromise;
+    expect(mergeAResult).toBeNull();
+
+    // 4. B 自己的迁移保存完成，B 必须正常载入自身数据，不得被 A 误伤为 scopeChanged
+    gateB.resolve();
+    const loadBResult = await loadBPromise;
+    expect(loadBResult.loaded).toBe(true);
+    expect(loadBResult.source).toBe('merged');
+    expect(loadBResult.scopeChanged).toBeUndefined();
+    expect(state.currentJsonTableData?.sheet_b?.content).toEqual([['row_id', '物品名'], ['1', 'B聊天圣剑']]);
+  });
+
+  it('R2A 问题1：A→B→A 快速切回时，A 的旧加载不被误判为无表格、不清空 A 世界书，重新加载后 A 最终有数据', async () => {
+    const legacyA = buildLegacyChatA();
+    const { chat: chatB } = buildV2ChatB();
+    state.sharedChat.push(...structuredClone(legacyA));
+    state.lorebookEntriesByBook['book-A'] = [
+      { uid: 1, comment: 'TavernDB-ACU-WrapperStart', content: 'A原有世界书头', enabled: true },
+      { uid: 2, comment: 'TavernDB-ACU-ReadableDataTable', content: 'A原有表格数据', enabled: true },
+    ];
+    const bookABefore = structuredClone(state.lorebookEntriesByBook['book-A']);
+
+    const gateA1 = createDeferred();
+    const enteredA1 = createDeferred();
+    let strictCalls = 0;
+    state.saveStrictHook = async () => {
+      strictCalls += 1;
+      if (strictCalls === 1) {
+        enteredA1.resolve();
+        await gateA1.promise;
+      }
+    };
+
+    // 1. A1 发起加载并在迁移保存挂起
+    const loadA1Promise = loadOrCreateJsonTableFromChatHistory_ACU();
+    await enteredA1.promise;
+
+    // 2. 切到 B：在 B 态下放行 A1 的慢迁移保存，让迁移阶段在 B 态检测到切走；
+    //    在 A1 回到 loadOrCreate 之前再发起另一次合并并快速切回 A（旧全局标记方案会被覆写为 false）
+    state.hostChatId = 'chat-B';
+    state.sharedChat.splice(0, state.sharedChat.length, ...structuredClone(chatB));
+    gateA1.resolve();
+    for (let i = 0; i < 4; i += 1) {
+      await Promise.resolve();
+    }
+    state.hostChatId = 'chat-A';
+    state.sharedChat.splice(0, state.sharedChat.length, ...structuredClone(legacyA));
+    const bMergePromise = mergeAllIndependentTables_ACU();
+
+    const loadA1Result = await loadA1Promise;
+    await bMergePromise;
+    expect(loadA1Result.scopeChanged).toBe(true);
+    expect(loadA1Result.loaded).toBe(false);
+    // A1 不得误判为无表格而清空 A 的世界书
+    expect(state.lorebookEntriesByBook['book-A']).toEqual(bookABefore);
+
+    // 3. 切回 A 后的后续加载正常为 A 填充数据
+    const loadA2Result = await loadOrCreateJsonTableFromChatHistory_ACU();
+    expect(loadA2Result.loaded).toBe(true);
+    expect(loadA2Result.source).toBe('merged');
+    expect(state.currentJsonTableData?.sheet_a?.content).toEqual([['row_id', '物品名'], ['1', '旧聊天铁剑']]);
   });
 });

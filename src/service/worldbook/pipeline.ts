@@ -6,7 +6,7 @@ import { allChatMessages_ACU, coreApisAreReady_ACU, currentChatFileIdentifier_AC
 import { getLorebookEntriesRequired_ACU as gwGetLorebookEntriesRequired_ACU, getLorebookEntries_ACU as gwGetLorebookEntries_ACU, deleteLorebookEntries_ACU as gwDeleteLorebookEntries_ACU, listLorebooks_ACU, getWorldBooks_ACU as gwGetWorldBooks_ACU, isWorldbookApiAvailable_ACU, normalizeLorebookEntriesForRead_ACU, resolveLorebookNameFromList_ACU, WorldbookHostApiUnavailableError_ACU } from '../../data/gateways/worldbook-gateway';
 import { getCharLorebooks_ACU, getChatMessages_ACU } from '../../data/gateways/character-gateway';
 import { getChatArray_ACU, getChatLength_ACU } from '../../data/gateways/chat-gateway';
-import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, consumeLastMergeScopeChanged_ACU } from '../runtime/chat-operation-scope';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { saveSettings_ACU } from '../settings/settings-service';
 import { getChatSheetGuideDataForIsolationKey_ACU, getSortedSheetKeys_ACU, materializeDataFromSheetGuide_ACU, reorderDataBySheetKeys_ACU } from '../template/chat-scope';
 import { getImportBatchPrefix_ACU, getImportStablePrefix_ACU } from '../../shared/constants';
@@ -16,7 +16,7 @@ import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signa
 import { classifyLorebookReadError_ACU, summarizeStrictLorebookReadError_ACU as sharedSummarizeStrictLorebookReadError_ACU } from '../../shared/lorebook-read-error';
 import { WorldbookReadError_ACU } from '../../shared/host-compat/fresh-worldbook-reader';
 import { resolveLorebookReadTargets_ACU } from './read-scope';
-import { consumeLastMergeQuarantinedSheetKeys_ACU, consumeLastMergeWarnings_ACU, formatJsonToReadable_ACU, maybeLiftWorldbookSuppression_ACU, mergeAllIndependentTables_ACU, shouldSuppressWorldbookInjection_ACU } from '../runtime/helpers-remaining';
+import { consumeLastMergeQuarantinedSheetKeys_ACU, consumeLastMergeWarnings_ACU, formatJsonToReadable_ACU, maybeLiftWorldbookSuppression_ACU, mergeAllIndependentTablesDetailed_ACU, shouldSuppressWorldbookInjection_ACU } from '../runtime/helpers-remaining';
 import { normalizeCanonicalTableRows_ACU, repairLegacyAutoMergedRowTails_ACU } from '../../shared/canonical-row-normalizer';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { persistNullRowCleanupShards_ACU, type NullRowCleanupPersistStatus_ACU } from '../table/storage-frame-v2-persist';
@@ -84,14 +84,12 @@ export   async function updateReadableLorebookEntry_ACU(
             logDebug_ACU('[Worldbook] 加载消息期间聊天或隔离标识已切换，跳过同步世界书。');
             return;
         }
-        const mergedFromHistory = await mergeAllIndependentTables_ACU();
-        const mergeScopeChanged = typeof consumeLastMergeScopeChanged_ACU === 'function'
-            ? consumeLastMergeScopeChanged_ACU()
-            : false;
-        if (mergeScopeChanged || !isScopeCurrent()) {
+        const mergeResult = await mergeAllIndependentTablesDetailed_ACU();
+        if (mergeResult.scopeChanged || !isScopeCurrent()) {
             logDebug_ACU('[Worldbook] 合并数据期间聊天或隔离标识已切换，跳过覆盖运行时与同步世界书。');
             return;
         }
+        const mergedFromHistory = mergeResult.data;
         if (mergedFromHistory) {
             mergedData = mergedFromHistory;
             // 同步内存中的全局数据，确保后续调用保持一致
@@ -777,14 +775,12 @@ export async function refreshMergedDataAndNotify_ACU(
         if (options.canonicalData && typeof options.canonicalData === 'object') {
             mergedData = JSON.parse(JSON.stringify(options.canonicalData));
         } else {
-            mergedData = await mergeAllIndependentTables_ACU();
-            const mergeScopeChanged = typeof consumeLastMergeScopeChanged_ACU === 'function'
-                ? consumeLastMergeScopeChanged_ACU()
-                : false;
-            if (mergeScopeChanged || !isScopeCurrent()) {
+            const mergeResult = await mergeAllIndependentTablesDetailed_ACU();
+            if (mergeResult.scopeChanged || !isScopeCurrent()) {
                 logDebug_ACU('[数据加载] 合并等待期间聊天或隔离标识已切换，停止刷新当前聊天运行时、世界书与通知。');
                 return buildScopeChangedResult();
             }
+            mergedData = mergeResult.data;
         }
         // 单表隔离信息在合并函数内已做逐表 try/catch，正常路径下不会整体抛错。
         // 这里仅用于捕获非预期异常并补充诊断上下文，不吞掉异常。

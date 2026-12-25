@@ -7,7 +7,7 @@ import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-g
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
-import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, consumeLastMergeScopeChanged_ACU } from '../runtime/chat-operation-scope';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { applyTemplateScopeForCurrentChat_ACU } from '../settings/settings-service';
 import {
   attachSeedRowsToCurrentDataFromGuide_ACU,
@@ -21,7 +21,7 @@ import {
 } from '../template/chat-scope';
 import { prepareStableSheetIdentities_ACU } from '../../shared/sheet-identity';
 import { deleteAllGeneratedEntries_ACU } from '../worldbook/pipeline';
-import { consumeLastMergeSourceInventory_ACU, mergeAllIndependentTables_ACU, mergeAllIndependentTablesLegacyV1_ACU } from '../runtime/helpers-remaining';
+import { consumeLastMergeSourceInventory_ACU, mergeAllIndependentTablesDetailed_ACU, mergeAllIndependentTablesLegacyV1_ACU } from '../runtime/helpers-remaining';
 import { readIsolatedTagData_ACU, readLegacyIndependentData_ACU, isLegacyMatchForIsolation_ACU } from '../../data/repositories/chat-message-data-repo';
 import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
 import { isDemotedTemplateOnlyEmptyShellChatV2_ACU, persistTableMutationLogV2_ACU, type ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-persist';
@@ -526,7 +526,7 @@ async function initializeJsonTableInChatHistory_ACU(
  * 注意：不再内部调用 refreshMergedDataAndNotify，调用方按需自行刷新。
  * 加载期间内存表被置空；写入方经 waitForJsonTableLoadIdle_ACU 等待加载结束后再解析目标表。
  */
-type JsonTableLoadResult_ACU = {
+export type JsonTableLoadResult_ACU = {
   loaded: boolean;
   source: 'merged' | 'initialized' | 'empty';
   /** 加载或初始化等待期间聊天/隔离标识已切换，已提前停止且未改写当前聊天状态。 */
@@ -587,14 +587,12 @@ async function loadOrCreateJsonTableFromChatHistoryCore_ACU(): Promise<JsonTable
     };
   }
 
-  const mergedData = await mergeAllIndependentTables_ACU();
-  const mergeScopeChanged = typeof consumeLastMergeScopeChanged_ACU === 'function'
-    ? consumeLastMergeScopeChanged_ACU()
-    : false;
-  if (mergeScopeChanged || !isScopeCurrent()) {
+  const mergeResult = await mergeAllIndependentTablesDetailed_ACU();
+  if (mergeResult.scopeChanged || !isScopeCurrent()) {
     logDebug_ACU('[TableService] 合并加载等待期间聊天或隔离标识已切换，停止覆盖当前聊天运行时与初始化。');
     return { loaded: false, source: 'empty', scopeChanged: true };
   }
+  const mergedData = mergeResult.data;
 
   if (mergedData) {
     const canonicalData = JSON.parse(JSON.stringify(mergedData)) as TableDataObject_ACU;

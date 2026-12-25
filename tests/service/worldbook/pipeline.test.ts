@@ -216,6 +216,10 @@ vi.mock('../../../src/service/runtime/helpers-remaining', () => ({
   formatJsonToReadable_ACU: mockFormatJsonToReadable,
   maybeLiftWorldbookSuppression_ACU: mockMaybeLiftWorldbookSuppression,
   mergeAllIndependentTables_ACU: mockMergeAllIndependentTables,
+  mergeAllIndependentTablesDetailed_ACU: async () => ({
+    data: await mockMergeAllIndependentTables(),
+    scopeChanged: false,
+  }),
   consumeLastMergeQuarantinedSheetKeys_ACU: mockConsumeLastMergeQuarantinedSheetKeys,
   consumeLastMergeWarnings_ACU: mockConsumeLastMergeWarnings,
   shouldSuppressWorldbookInjection_ACU: mockShouldSuppressWorldbookInjection,
