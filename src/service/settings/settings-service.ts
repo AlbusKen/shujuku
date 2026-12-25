@@ -28,8 +28,7 @@ import { persistSettingsToStorage_ACU } from '../../data/storage/config-storage'
 import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU } from '../../data/storage/config-read';
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
 import { isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
-import * as tavernStorage_ACU from '../../data/storage/tavern-storage';
-import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, setConfigBackendStaleHandler_ACU, _set_pendingSettingsReloadFromIdb_ACU} from '../../data/storage/tavern-storage';
+import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigIdbCacheLoadFailed_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, retryConfigIdbCacheLoad_ACU, setConfigBackendStaleHandler_ACU, _set_pendingSettingsReloadFromIdb_ACU } from '../../data/storage/tavern-storage';
 import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU } from '../../data/storage/settings-save-confirm';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
 import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
@@ -63,25 +62,6 @@ let settingsReadFailure_ACU: ConfigStorageReadError_ACU | null = null;
 let isLoadingSettingsFromStorage_ACU = false;
 let settingsIdbRetryPromise_ACU: Promise<{ recovered: boolean; error?: ConfigStorageReadError_ACU }> | null = null;
 
-function isLocalIdbCacheFailed_ACU(): boolean {
-    try {
-        const fn = (tavernStorage_ACU as any).isConfigIdbCacheLoadFailed_ACU;
-        return typeof fn === 'function' ? !!fn() : false;
-    } catch {
-        return false;
-    }
-}
-
-async function retryLocalIdbCacheLoadSafe_ACU(): Promise<boolean> {
-    try {
-        const fn = (tavernStorage_ACU as any).retryConfigIdbCacheLoad_ACU;
-        if (typeof fn === 'function') return !!(await fn());
-    } catch {
-        // 测试 partial mock 未提供该函数时按未启用重试处理。
-    }
-    return true;
-}
-
 export function isSettingsReadLocked_ACU(): boolean {
     return !!settingsReadFailure_ACU;
 }
@@ -109,15 +89,15 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
 ): Promise<{ recovered: boolean; error?: ConfigStorageReadError_ACU }> {
     if (settingsIdbRetryPromise_ACU) return settingsIdbRetryPromise_ACU;
     const pending = (async () => {
-        const hadIdbFailure = isLocalIdbCacheFailed_ACU();
+        const hadIdbFailure = isConfigIdbCacheLoadFailed_ACU();
         const hadSettingsFailure = !!settingsReadFailure_ACU;
         if (!hadIdbFailure && !hadSettingsFailure && settingsStorageReadyForSave_ACU) {
             return { recovered: true };
         }
         const idbReady = isIndexedDbAvailable_ACU()
-            ? await retryLocalIdbCacheLoadSafe_ACU()
+            ? await retryConfigIdbCacheLoad_ACU()
             : true;
-        if (!idbReady && isLocalIdbCacheFailed_ACU() && !hadSettingsFailure && settingsStorageReadyForSave_ACU) {
+        if (!idbReady && isConfigIdbCacheLoadFailed_ACU() && !hadSettingsFailure && settingsStorageReadyForSave_ACU) {
             return { recovered: false };
         }
         try {
@@ -126,7 +106,7 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
                 notifySettingsDeferredLoadSettled_ACU();
                 notifyChatConfigurationChanged_ACU('fill-mode');
             }
-            return { recovered: !isLocalIdbCacheFailed_ACU() && settingsStorageReadyForSave_ACU };
+            return { recovered: !isConfigIdbCacheLoadFailed_ACU() && settingsStorageReadyForSave_ACU };
         } catch (error) {
             const readErr = error instanceof ConfigStorageReadError_ACU
                 ? error
@@ -537,15 +517,15 @@ export const _reset_projectedPlotWorldbookScopeKey_ACU = () => { projectedPlotWo
 function checkSettingsWriteGate_ACU(options: { triggerRetry?: boolean } = {}): SaveSettingsResult_ACU | null {
   const shouldTriggerRetry = options.triggerRetry !== false && !isLoadingSettingsFromStorage_ACU;
   if (settingsReadFailure_ACU) {
-      if (shouldTriggerRetry && settingsReadFailure_ACU.reason === 'read_failed' && isLocalIdbCacheFailed_ACU()) {
+      if (shouldTriggerRetry && settingsReadFailure_ACU.reason === 'read_failed' && isConfigIdbCacheLoadFailed_ACU()) {
           void retrySettingsLoadAfterIdbFailure_ACU('save_after_read_failed');
       }
       return { saved: false, storageType: 'memory', code: 'storage_error', error: settingsReadFailure_ACU.message };
   }
   if (!settingsStorageReadyForSave_ACU) {
-      if (isIndexedDbAvailable_ACU() && !configIdbCacheLoaded_ACU && !isLocalIdbCacheFailed_ACU()) {
+      if (isIndexedDbAvailable_ACU() && !configIdbCacheLoaded_ACU && !isConfigIdbCacheLoadFailed_ACU()) {
           scheduleSettingsReloadAfterIdbReady_ACU('save_before_config_cache_ready');
-      } else if (shouldTriggerRetry && isIndexedDbAvailable_ACU() && isLocalIdbCacheFailed_ACU()) {
+      } else if (shouldTriggerRetry && isIndexedDbAvailable_ACU() && isConfigIdbCacheLoadFailed_ACU()) {
           void retrySettingsLoadAfterIdbFailure_ACU('save_while_idb_failed');
       } else {
           void initTavernSettingsBridge_ACU();
@@ -659,7 +639,7 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
           };
       }
       markSettingsFirstWriteCommitted_ACU();
-      if (!isLoadingSettingsFromStorage_ACU && isLocalIdbCacheFailed_ACU()) {
+      if (!isLoadingSettingsFromStorage_ACU && isConfigIdbCacheLoadFailed_ACU()) {
           void retrySettingsLoadAfterIdbFailure_ACU('save_while_idb_degraded');
       }
       return { saved: true, storageType: 'tavern', persistence: persistence.state, writeSeq: persistence.latestWriteSeq };
@@ -759,7 +739,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
       // 确保酒馆设置桥接已就绪（best-effort，不阻塞）
       loadStageRef.current = 'idb_cache_check';
       void initTavernSettingsBridge_ACU();
-      const localIdbFailed = isLocalIdbCacheFailed_ACU();
+      const localIdbFailed = isConfigIdbCacheLoadFailed_ACU();
       if (!configIdbCacheLoaded_ACU && !localIdbFailed && isIndexedDbAvailable_ACU()) {
           scheduleSettingsReloadAfterIdbReady_ACU('load_before_config_cache_ready');
           return;
@@ -1435,7 +1415,7 @@ export   function loadTemplateFromStorage_ACU(
       }
 
       // 存储中无模板：仅在内存构建默认模板，加载期绝不写回默认值；本地副本失败时不得清除读失败标记。
-      if (!isLocalIdbCacheFailed_ACU()) {
+      if (!isConfigIdbCacheLoadFailed_ACU()) {
           clearProfileTemplateReadFailed_ACU(code);
       }
       _set_TABLE_TEMPLATE_ACU(buildInMemoryDefaultTemplate_ACU());

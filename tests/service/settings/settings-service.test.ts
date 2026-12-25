@@ -278,9 +278,11 @@ vi.mock('../../../src/data/storage/tavern-storage', () => ({
     return Number.isFinite(val) && val > 0 ? val : 0;
   },
   initTavernSettingsBridge_ACU: mockInitTavernSettingsBridge,
+  isConfigIdbCacheLoadFailed_ACU: vi.fn(() => false),
   isTavernBridgeInitSettled_ACU: vi.fn(() => true),
   isConfigLoadBackendStale_ACU: vi.fn(() => false),
   markConfigLoadBackend_ACU: vi.fn(),
+  retryConfigIdbCacheLoad_ACU: vi.fn().mockResolvedValue(true),
   setConfigBackendStaleHandler_ACU: vi.fn(),
   migrateKeyToTavernStorageIfNeeded_ACU: mockMigrateKeyToTavernStorage,
   pendingSettingsReloadFromIdb_ACU: false,

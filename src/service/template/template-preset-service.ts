@@ -10,10 +10,8 @@ import { DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU
 import { DEFAULT_TEMPLATE_PRESET_OPTION_VALUE_ACU, getCurrentTemplatePresetName_ACU, isDefaultTemplatePresetSelection_ACU, normalizeTemplatePresetSelectionValue_ACU } from '../../shared/template-preset-utils';
 import { getConfigStorage_ACU } from '../../data/storage/tavern-storage';
 import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU } from '../../data/storage/config-read';
-import * as profileRepo_ACU from '../../data/repositories/profile-repo';
-import { saveCurrentProfileTemplate_ACU } from '../../data/repositories/profile-repo';
-import * as settingsService_ACU from '../settings/settings-service';
-import { persistCurrentTemplatePresetName_ACU, saveSettings_ACU } from '../settings/settings-service';
+import { assertProfileTemplateWritable_ACU, saveCurrentProfileTemplate_ACU } from '../../data/repositories/profile-repo';
+import { isSettingsReadLocked_ACU, persistCurrentTemplatePresetName_ACU, saveSettings_ACU } from '../settings/settings-service';
 import { applyTemplateScopeForCurrentChat_ACU } from '../settings/settings-service';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
@@ -55,26 +53,6 @@ import { preflightTemplateDataImport_ACU } from './template-data-preflight';
 // ═══ 预设存储 CRUD（内部辅助） ═══
 
 let lastTemplatePresetsError_ACU: ConfigStorageReadError_ACU | null = null;
-
-function isSettingsReadLockedSafe_ACU(): boolean {
-    try {
-        const fn = (settingsService_ACU as any).isSettingsReadLocked_ACU;
-        return typeof fn === 'function' ? !!fn() : false;
-    } catch {
-        return false;
-    }
-}
-
-function assertProfileTemplateWritableSafe_ACU(code: string): void {
-    let fn: ((c: string) => void) | undefined;
-    try {
-        const candidate = (profileRepo_ACU as any).assertProfileTemplateWritable_ACU;
-        if (typeof candidate === 'function') fn = candidate;
-    } catch {
-        fn = undefined;
-    }
-    if (fn) fn(code);
-}
 
 export function getLastTemplatePresetsError_ACU(): ConfigStorageReadError_ACU | null {
     return lastTemplatePresetsError_ACU;
@@ -132,7 +110,7 @@ function loadTemplatePresetsStoreForRead_ACU() {
 }
 
 function saveTemplatePresetsStore_ACU(obj: any) {
-    if (isSettingsReadLockedSafe_ACU()) {
+    if (isSettingsReadLocked_ACU()) {
         const readError = recordTemplatePresetsError_ACU(
             new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'read_failed', { stage: 'template_presets_write_locked' }),
             'template_presets_write_locked',
@@ -175,7 +153,7 @@ export function getTemplatePreset_ACU(name: string) {
 export function upsertTemplatePreset_ACU(nameRaw: string, templateStr: string) {
     const name = String(nameRaw || '').trim();
     if (!name) return false;
-    if (isSettingsReadLockedSafe_ACU()) {
+    if (isSettingsReadLocked_ACU()) {
         const readError = recordTemplatePresetsError_ACU(
             new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'read_failed', { stage: 'template_presets_upsert_locked' }),
             'template_presets_upsert_locked',
@@ -199,7 +177,7 @@ export function upsertTemplatePreset_ACU(nameRaw: string, templateStr: string) {
 export function deleteTemplatePreset_ACU(nameRaw: string) {
     const name = String(nameRaw || '').trim();
     if (!name) return false;
-    if (isSettingsReadLockedSafe_ACU()) {
+    if (isSettingsReadLocked_ACU()) {
         const readError = recordTemplatePresetsError_ACU(
             new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'read_failed', { stage: 'template_presets_delete_locked' }),
             'template_presets_delete_locked',
@@ -640,7 +618,7 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
     // 写前门禁：若全局模板当前不可写入，必须在协调修改当前聊天与改写 TABLE_TEMPLATE 前立即阻止。
     if (updateGlobal) {
         try {
-            assertProfileTemplateWritableSafe_ACU(settings_ACU?.dataIsolationCode || '');
+            assertProfileTemplateWritable_ACU(settings_ACU?.dataIsolationCode || '');
         } catch (error) {
             const errMsg = error instanceof Error ? error.message : '全局模板当前不可写入。';
             logError_ACU(`[TemplateScope] 全局模板写入被阻止（未修改当前聊天）：${errMsg}`);

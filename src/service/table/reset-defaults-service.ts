@@ -3,18 +3,16 @@
  * UI 只负责选项、等待与结果展示；候选准备、保存顺序、补偿和部分失败分类在这里收敛。
  */
 import { settings_ACU } from '../runtime/state-manager';
-import * as settingsService_ACU from '../settings/settings-service';
-import { applyTemplateScopeForCurrentChat_ACU, saveSettings_ACU } from '../settings/settings-service';
+import { applyTemplateScopeForCurrentChat_ACU, checkSettingsWritableForOperation_ACU, saveSettings_ACU } from '../settings/settings-service';
 import { resetAllPromptsToDefault_ACU, restoreSettingsFields_ACU, snapshotSettingsFields_ACU } from '../settings/settings-write-service';
 import { applyTemplateSnapshotToScope_ACU, getDefaultTemplateSnapshot_ACU } from '../template/template-preset-service';
-import * as profileRepo_ACU from '../../data/repositories/profile-repo';
+import { assertProfileTemplateWritable_ACU } from '../../data/repositories/profile-repo';
 import { clearCurrentChatTemplateSnapshots_ACU } from '../template/chat-scope';
 import { clearCurrentTableLocks_ACU } from '../runtime/helpers-table-lock';
 import { clearCurrentChatPlotPresetOverride_ACU } from '../plot/plot-logic';
 import { loadOrCreateJsonTableFromChatHistory_ACU } from './table-service';
 import { refreshMergedDataAndNotify_ACU } from '../worldbook/pipeline';
-import * as chatGateway_ACU from '../../data/gateways/chat-gateway';
-import { saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
+import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
 import { logWarn_ACU } from '../../shared/utils';
 
 export type ResetDefaultsCleanupKey =
@@ -81,35 +79,8 @@ interface ChatFirstMessageSnapshot_ACU {
   snapshot: Record<string, any>;
 }
 
-function checkSettingsWritableSafe_ACU() {
-  try {
-    const fn = (settingsService_ACU as any).checkSettingsWritableForOperation_ACU;
-    return typeof fn === 'function' ? fn() : null;
-  } catch {
-    return null;
-  }
-}
-
-function assertProfileTemplateWritableSafe_ACU(code: string): void {
-  let fn: ((c: string) => void) | undefined;
-  try {
-    const candidate = (profileRepo_ACU as any).assertProfileTemplateWritable_ACU;
-    if (typeof candidate === 'function') fn = candidate;
-  } catch {
-    fn = undefined;
-  }
-  if (fn) fn(code);
-}
-
 function snapshotChatFirstMessage_ACU(): ChatFirstMessageSnapshot_ACU | null {
-  let chat: unknown;
-  try {
-    const fn = (chatGateway_ACU as any).getChatArray_ACU;
-    if (typeof fn !== 'function') return null;
-    chat = fn();
-  } catch {
-    return null;
-  }
+  const chat = getChatArray_ACU();
   const first = Array.isArray(chat) && chat.length > 0 && chat[0] && typeof chat[0] === 'object'
     ? chat[0] as Record<string, any>
     : null;
@@ -165,7 +136,7 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
 
   // 前置写入门禁：在任何内存设置或聊天清理前确认设置与模板可写入。
   if (settingsChanged) {
-    const blocked = checkSettingsWritableSafe_ACU();
+    const blocked = checkSettingsWritableForOperation_ACU();
     if (blocked) {
       return {
         success: false,
@@ -182,7 +153,7 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
   }
   if (cleanup.restoreTemplateAndPrompts) {
     try {
-      assertProfileTemplateWritableSafe_ACU(settings_ACU?.dataIsolationCode || '');
+      assertProfileTemplateWritable_ACU(settings_ACU?.dataIsolationCode || '');
     } catch (error) {
       return {
         success: false,

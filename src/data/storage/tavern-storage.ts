@@ -585,9 +585,7 @@ export function getConfigStorage_ACU(): any {
     const storage: any = {
         getItem: (key: string) => {
             const ns = hasTavern ? readTavernSettingsNamespace_ACU() : null;
-            if (ns && Object.prototype.hasOwnProperty.call(ns, key) && ns[key] !== undefined && ns[key] !== null) {
-                return ns[key];
-            }
+            if (ns && Object.prototype.hasOwnProperty.call(ns, key)) return ns[key];
             // 缓存加载失败或仍未就绪不能作为键不存在的证据（也不能使用部分读取结果）。
             if (configIdbCacheLoadFailed_ACU || (!configIdbCacheLoaded_ACU && isIndexedDbAvailable_ACU())) {
                 throwIdbReadError(key);
