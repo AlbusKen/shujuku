@@ -12,7 +12,12 @@ import { ensureNoActiveProvisionalBridgeForCurrentScope_ACU } from './manual-cat
 import { isAppendedOperationsWriteRejection_ACU, isCompatReadonlyWriteRejection_ACU } from './storage-frame-v2-replay';
 import type { ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-persist';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableCheckpointV2_ACU, TableMutationOperationV2_ACU, TableMutationSourceV2_ACU, TableWriteConflictUnitV2_ACU } from './storage-frame-v2-types';
-import { buildSqlSheetBatchOperations_ACU, rebindSqlMutationIdentifiers_ACU } from './sql-table-service';
+import {
+  buildSqlSheetBatchOperations_ACU,
+  rebindSqlMutationIdentifiers_ACU,
+  SqliteWasmRecoveryAbortedError_ACU,
+  SqliteWasmRecoveryBlockedError_ACU,
+} from './sql-table-service';
 import {
   extractPendingSheetKeysFromWriteSet_ACU,
   markRuntimeOnlyPendingSheets_ACU,
@@ -463,8 +468,10 @@ export async function runTableUpdateCommit_ACU<T>(
       }, () => options.chatView ? [] : commitRevisionWriteSet);
     });
   } catch (error: any) {
+    const isWasmRecoveryPreconditionStop = error instanceof SqliteWasmRecoveryAbortedError_ACU
+      || error instanceof SqliteWasmRecoveryBlockedError_ACU;
     let reloadFailureDetail = '';
-    if (requiresRuntimeReload) {
+    if (requiresRuntimeReload && !isWasmRecoveryPreconditionStop) {
       try {
         const reloadResult = await reloadStorageProvider();
         if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
@@ -483,6 +490,9 @@ export async function runTableUpdateCommit_ACU<T>(
     }
     if (error instanceof TableFillTargetStaleError_ACU) {
       return { success: false, error: message, errorCategory: 'precondition', diagnosticCode: error.code };
+    }
+    if (isWasmRecoveryPreconditionStop) {
+      return { success: false, error: message, errorCategory: 'precondition' };
     }
     const errorCategory: TableUpdateCommitErrorCategory_ACU = error instanceof TableUpdateCommitError_ACU
       ? error.category
@@ -513,7 +523,13 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
     const runtimeSql = runtimeData
       ? rebindSqlMutationIdentifiers_ACU([options.sql], runtimeData)[0]
       : options.sql;
-    const mutationResult = provider.executeMutation(runtimeSql, options.params);
+    const mutationResult = typeof provider.executeMutationRecoverable_ACU === 'function'
+      ? await provider.executeMutationRecoverable_ACU(runtimeSql, options.params, {
+        expectedChatKey: options.chatKey,
+        expectedIsolationKey: options.isolationKey,
+      })
+      : provider.executeMutation(runtimeSql, options.params);
+    assertExpectedCommitScope_ACU(options, 'SQL 应用后');
     if (mutationResult.errors?.length) {
       return { success: false, error: mutationResult.errors.join(', '), mutationResult };
     }

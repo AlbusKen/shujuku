@@ -659,10 +659,14 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                         splitSqlStatements(String(args.sql || '').replace(/<!--|-->/g, '').trim()),
                         runtimeData,
                     );
-                    const batchResult = typeof provider.applyEditsBatch === 'function'
-                        ? provider.applyEditsBatch(runtimeStatements, 'raw_sql_api')
-                        // 保留语句边界，避免可选 batch 能力缺失时将多条 SQL 拼成非法单句。
-                        : provider.applyEdits(runtimeStatements.join(';\n'), 'raw_sql_api');
+                    const batchResult = typeof provider.applyEditsBatchRecoverable_ACU === 'function'
+                        ? await provider.applyEditsBatchRecoverable_ACU(runtimeStatements, 'raw_sql_api', undefined, {
+                            expectedIsolationKey: getCurrentIsolationKey_ACU(),
+                        })
+                        : typeof provider.applyEditsBatch === 'function'
+                            ? provider.applyEditsBatch(runtimeStatements, 'raw_sql_api')
+                            // 保留语句边界，避免可选 batch 能力缺失时将多条 SQL 拼成非法单句。
+                            : provider.applyEdits(runtimeStatements.join(';\n'), 'raw_sql_api');
                     if (!batchResult.success) {
                         return { success: false, error: batchResult.error || 'executeSqlBatch failed' };
                     }
