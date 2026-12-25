@@ -201,6 +201,87 @@ describe('deleteCurrentSummaryVectorIndexFromChat_ACU', () => {
     });
   });
 
+  it('默认槽位（空串）删除 V2 镜像索引时将 scopeHint.isolationKey 规范为 default 且保留旧标识槽位', async () => {
+    const chat = [{
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            checkpoint: { kind: 'full' },
+            logEntries: [],
+            summaryVectorIndexFrame: {
+              version: 3,
+              sourceTableKey: 'sheet_summary',
+              checkpoint: { kind: 'vector_full', sourceTableKey: 'sheet_summary', createdAt: 1 },
+              logEntries: [],
+            },
+          },
+        },
+        legacy_tag: {
+          summaryVectorIndexState: { indexId: 'idx-legacy', rows: [{ rowKey: 'r-legacy' }] },
+        },
+      },
+    }];
+    const saveStrict = vi.fn(async () => undefined);
+    const deleteHotByScope = vi.fn(async () => undefined);
+    const clearFlushByScope = vi.fn(async () => undefined);
+    const cleanupUnreachable = vi.fn(async () => ({
+      scannedRegisteredFileCount: 1,
+      reachableFileCount: 0,
+      deletedPaths: ['vector-v2-default.json'],
+      retainedPaths: [],
+      blockedByReachability: [],
+      failedDeletes: [],
+    }));
+
+    vi.doMock('../../../src/service/chat/chat-service', () => ({
+      getChatArray_ACU: () => chat,
+      saveChatToHost_ACU: vi.fn(),
+    }));
+    vi.doMock('../../../src/data/gateways/chat-gateway', () => ({
+      getChatArray_ACU: () => chat,
+      saveChatToHost_ACU: vi.fn(),
+      saveChatToHostStrict_ACU: saveStrict,
+    }));
+    vi.doMock('../../../src/service/runtime/state-manager', () => ({
+      currentChatFileIdentifier_ACU: 'chat-data',
+      currentJsonTableData_ACU: { sheet_summary: { name: '纪要表' } },
+      getCurrentIsolationKey_ACU: () => '',
+    }));
+    vi.doMock('../../../src/service/vector/summary-vector-index-state-service', () => ({
+      getAggregatedSummaryVectorIndexSnapshot_ACU: () => ({
+        summaryVectorIndexState: null,
+        layers: [],
+        rowOwners: new Map(),
+      }),
+      assignSummaryVectorIndexStateToTagData_ACU: vi.fn(),
+    }));
+    vi.doMock('../../../src/data/storage/vector-index-hot-cache', () => ({
+      deleteSummaryVectorHotCacheByScope_ACU: deleteHotByScope,
+      clearSummaryVectorFlushTasksByScope_ACU: clearFlushByScope,
+    }));
+    vi.doMock('../../../src/service/vector/summary-vector-index-storage-service', () => ({
+      cleanupUnreachableSummaryVectorIndexFiles_ACU: cleanupUnreachable,
+    }));
+
+    const { deleteCurrentSummaryVectorIndexFromChat_ACU } = await import('../../../src/service/vector/summary-vector-index-chat-service');
+    const changed = await deleteCurrentSummaryVectorIndexFromChat_ACU();
+
+    const expectedScope = {
+      chatKey: 'chat-data',
+      isolationKey: 'default',
+      sourceTableKey: 'sheet_summary',
+    };
+    expect(changed).toBe(true);
+    expect(chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toBeUndefined();
+    expect(chat[0].TavernDB_ACU_IsolatedData.legacy_tag.summaryVectorIndexState.indexId).toBe('idx-legacy');
+    expect(deleteHotByScope).toHaveBeenCalledWith(expectedScope);
+    expect(clearFlushByScope).toHaveBeenCalledWith(expectedScope);
+    expect(cleanupUnreachable).toHaveBeenCalledWith({ scopeHints: [expectedScope] });
+  });
+
   it('没有任何 legacy 层或 V2 镜像时返回 false', async () => {
     const chat = [{
       is_user: false,

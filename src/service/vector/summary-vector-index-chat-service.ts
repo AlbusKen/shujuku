@@ -13,6 +13,7 @@ import {
     readVectorIndexJsonFile_ACU,
 } from '../../data/storage/vector-index-st-files-storage';
 import { getCurrentCharacterCardName_ACU } from '../../shared/template-preset-utils';
+import { normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { isSummaryOrOutlineTable_ACU, logWarn_ACU } from '../../shared/utils';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
@@ -239,7 +240,7 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
             if (manifest) {
                 const hint = {
                     chatKey: manifest.chatKey || currentChatFileIdentifier_ACU,
-                    isolationKey: manifest.isolationKey || layer.isolationKey,
+                    isolationKey: normalizeSummaryVectorIsolationKey_ACU(manifest.isolationKey || layer.isolationKey),
                     sourceTableKey: manifest.sourceTableKey || getCurrentSummaryVectorIndexSourceTableKey_ACU(),
                 };
                 scopeHints.set(`${hint.chatKey || ''}\n${hint.isolationKey}\n${hint.sourceTableKey}`, hint);
@@ -255,7 +256,7 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
         if (!message || message.is_user) continue;
         const hint = {
             chatKey: currentChatFileIdentifier_ACU,
-            isolationKey,
+            isolationKey: normalizeSummaryVectorIsolationKey_ACU(isolationKey),
             sourceTableKey: String(
                 frame.sourceTableKey
                 || frame.checkpoint?.sourceTableKey

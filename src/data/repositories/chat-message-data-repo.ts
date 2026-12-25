@@ -1860,8 +1860,8 @@ export function hasAnyTableData_ACU(
 ): boolean {
     if (!msg) return false;
 
-    // 检查新版 IsolatedData
-    if (isolationKey) {
+    // 检查新版 IsolatedData（空串 '' 是合法默认槽位，不得按 falsy 跳过）
+    if (isUsableIsolationSlotKey_ACU(isolationKey)) {
         const tagData = readIsolatedTagData_ACU(msg, isolationKey);
         if (tagData?.independentData && Object.keys(tagData.independentData).some(k => k.startsWith('sheet_'))) {
             return true;

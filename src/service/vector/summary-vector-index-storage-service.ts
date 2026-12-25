@@ -1083,11 +1083,18 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
         }
     }
     const scopeHints = Array.isArray(options.scopeHints) ? options.scopeHints : [];
-    const eligibleScopes = scopeHints.map((hint) => ({
-        chatKey: String(hint.chatKey || reachability.chatKey),
-        isolationKey: String(hint.isolationKey || ''),
-        sourceTableKey: String(hint.sourceTableKey || ''),
-    })).filter((scope) => scope.isolationKey && scope.sourceTableKey);
+    const eligibleScopes = scopeHints
+        .filter((hint) => (
+            hint != null
+            && typeof hint.isolationKey === 'string'
+            && (hint.isolationKey === '' || hint.isolationKey.trim().length > 0)
+            && Boolean(String(hint.sourceTableKey || '').trim())
+        ))
+        .map((hint) => ({
+            chatKey: String(hint.chatKey || reachability.chatKey),
+            isolationKey: normalizeSummaryVectorIsolationKey_ACU(hint.isolationKey),
+            sourceTableKey: String(hint.sourceTableKey || ''),
+        }));
     const deletedPaths: string[] = [];
     const retainedPaths: string[] = [];
     const blockedByReachability: string[] = [];

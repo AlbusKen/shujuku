@@ -422,6 +422,32 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
     expect(getLatestTableAppendMessageIndexFromChat_ACU(chat, '', settings)).toBe(3);
   });
 
+  it('默认槽位（空串）定位追加楼层时跳过仅含旧标识槽位或空默认槽位的后续消息', () => {
+    const chat = [
+      { is_user: true },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': { independentData: { sheet_0: { name: '默认表', content: [['row_id'], ['1']] } } },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          old_tag: { independentData: { sheet_0: { name: '旧标识表', content: [['row_id'], ['2']] } } },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': { modifiedKeys: [] },
+        },
+      },
+    ];
+
+    expect(getLatestTableAppendMessageIndexFromChat_ACU(chat, '', settings)).toBe(1);
+  });
+
 
   it('识别 perSheet checkpoint 的单表数据与压缩填表楼层', () => {
     const chat = [

@@ -634,6 +634,92 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
     expect(h.unregister).toHaveBeenCalledWith([path]);
   });
 
+  it('scopeHints.isolationKey 为空串（默认槽位）时仅清理默认槽位不可达对象，不误删仍被引用文件、其他聊天文件与旧标识文件', async () => {
+    const makeV2Manifest = (chatKey: string, isolationKey: string, indexId: string, writeGeneration: string) => {
+      const scopeFingerprint = `scope:${chatKey}|${isolationKey}|summary`;
+      const path = `TavernDB_ACU_vector_v2_${scopeFingerprint}_${indexId}_${writeGeneration}_snapshot`;
+      return {
+        ...manifest_ACU(),
+        chatKey,
+        isolationKey,
+        indexId,
+        manifestFile: path,
+        rowsFile: path,
+        tombstoneFile: path,
+        storageIdentity: { layoutVersion: 2, scopeFingerprint, writeGeneration, revision: 3 },
+      };
+    };
+
+    const defaultOrphan = makeV2Manifest('chat-a', 'default', 'orphan-default', 'write-orphan');
+    const defaultReachable = makeV2Manifest('chat-a', 'default', 'live-default', 'write-live');
+    const otherChatOrphan = makeV2Manifest('chat-other', 'default', 'orphan-other-chat', 'write-other');
+    const legacyIsoOrphan = makeV2Manifest('chat-a', 'iso-legacy', 'orphan-legacy-iso', 'write-legacy');
+
+    const blobsByPath = new Map<string, any>([
+      [defaultOrphan.manifestFile, blob_ACU(defaultOrphan)],
+      [defaultReachable.manifestFile, blob_ACU(defaultReachable)],
+      [otherChatOrphan.manifestFile, blob_ACU(otherChatOrphan)],
+      [legacyIsoOrphan.manifestFile, blob_ACU(legacyIsoOrphan)],
+    ]);
+
+    h.snapshot.value = {
+      layers: [{
+        messageIndex: 0,
+        isolationKey: '',
+        summaryVectorIndexState: { manifest: defaultReachable },
+        tagData: {},
+      }],
+    };
+    h.registry.mockResolvedValue({
+      files: [
+        { path: defaultOrphan.manifestFile, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' },
+        { path: defaultReachable.manifestFile, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' },
+        { path: otherChatOrphan.manifestFile, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' },
+        { path: legacyIsoOrphan.manifestFile, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' },
+      ],
+    });
+    h.read.mockImplementation(async (path: string) => ({ ok: true, data: blobsByPath.get(path) }));
+
+    const result = await cleanupUnreachableSummaryVectorIndexFiles_ACU({
+      scopeHints: [{ chatKey: 'chat-a', isolationKey: '', sourceTableKey: 'summary' }],
+    });
+
+    expect(result.deletedPaths).toEqual([defaultOrphan.manifestFile]);
+    expect(result.blockedByReachability).toEqual(expect.arrayContaining([
+      defaultReachable.manifestFile,
+      otherChatOrphan.manifestFile,
+      legacyIsoOrphan.manifestFile,
+    ]));
+    expect(h.remove).toHaveBeenCalledTimes(1);
+    expect(h.remove).toHaveBeenCalledWith(defaultOrphan.manifestFile);
+  });
+
+  it('scopeHints.isolationKey 未提供（undefined / null / 空白）时不清理任何文件，绝不扩大删除范围', async () => {
+    const scopeFingerprint = 'scope:chat-a|default|summary';
+    const path = `TavernDB_ACU_vector_v2_${scopeFingerprint}_orphan-default_write-orphan_snapshot`;
+    const defaultOrphan = {
+      ...manifest_ACU(),
+      chatKey: 'chat-a',
+      isolationKey: 'default',
+      indexId: 'orphan-default',
+      manifestFile: path,
+      rowsFile: path,
+      tombstoneFile: path,
+      storageIdentity: { layoutVersion: 2, scopeFingerprint, writeGeneration: 'write-orphan', revision: 3 },
+    };
+    h.registry.mockResolvedValue({ files: [{ path, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' }] });
+    h.read.mockResolvedValue({ ok: true, data: blob_ACU(defaultOrphan) });
+
+    for (const missingIsolationKey of [undefined, null, '   '] as any[]) {
+      const result = await cleanupUnreachableSummaryVectorIndexFiles_ACU({
+        scopeHints: [{ chatKey: 'chat-a', isolationKey: missingIsolationKey, sourceTableKey: 'summary' }],
+      });
+      expect(result.deletedPaths).toEqual([]);
+      expect(result.blockedByReachability).toContain(path);
+    }
+    expect(h.remove).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['scope fingerprint', (blob: any) => { blob.storageIdentity.scopeFingerprint = 'scope:wrong'; }],
     ['canonical path generation', (blob: any) => { blob.storageIdentity.writeGeneration = 'other-write'; }],

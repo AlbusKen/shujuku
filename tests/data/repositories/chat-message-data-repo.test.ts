@@ -2170,6 +2170,38 @@ describe('hasAnyTableData_ACU', () => {
     expect(hasAnyTableData_ACU(msg, 'tag2')).toBe(false);
   });
 
+  it('isolationKey 为空串（默认槽位）时不误把旧标识槽位或空默认槽位当成有表数据', () => {
+    const defaultConfig = { enabled: false, code: '' };
+    const onlyLegacyTagSlot = {
+      TavernDB_ACU_IsolatedData: {
+        old_tag: { independentData: { sheet_0: { name: '旧标识表' } } },
+      },
+    };
+    const emptyDefaultSlot = {
+      TavernDB_ACU_IsolatedData: {
+        '': { modifiedKeys: [] },
+      },
+    };
+    const validDefaultSlot = {
+      TavernDB_ACU_IsolatedData: {
+        '': { independentData: { sheet_0: { name: '默认槽表' } } },
+      },
+    };
+    const legacyDefaultField = {
+      TavernDB_ACU_IndependentData: { sheet_0: { name: '旧版无标识表' } },
+    };
+    const legacyOldTagField = {
+      TavernDB_ACU_Identity: 'old_tag',
+      TavernDB_ACU_IndependentData: { sheet_0: { name: '旧版带标识表' } },
+    };
+
+    expect(hasAnyTableData_ACU(onlyLegacyTagSlot, '', defaultConfig)).toBe(false);
+    expect(hasAnyTableData_ACU(emptyDefaultSlot, '', defaultConfig)).toBe(false);
+    expect(hasAnyTableData_ACU(validDefaultSlot, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(legacyDefaultField, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(legacyOldTagField, '', defaultConfig)).toBe(false);
+  });
+
   it('不指定 isolationKey 检查容器是否有内容', () => {
     const msg = { TavernDB_ACU_IsolatedData: { tag1: {} } };
     expect(hasAnyTableData_ACU(msg)).toBe(true);
