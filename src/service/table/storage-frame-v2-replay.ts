@@ -28,13 +28,16 @@ import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { buildReplayOptionsFingerprint_ACU, computeReplayHeadRevisionDigest_ACU, validateV2ReplayEvidenceFresh_ACU } from './v2-replay-session';
 import { getV2ImportBaselineAiFloor_ACU } from './table-import-baseline';
 import { frameHasSheetTimelineArtifacts_ACU, frameHasTableStateMutationsV2_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
+import {
+  extractValidEventSheetKeys_ACU,
+  getV2FrameRefs_ACU,
+  isNonNegativeIntegerFloor_ACU,
+  resolveV2ReplayRoot_ACU,
+  sanitizeScheduleSummaryMapV2_ACU,
+  sanitizeSheetScheduleSummaryV2_ACU,
+  type V2FrameRef_ACU,
+} from './storage-frame-v2-root';
 import { getTableReplayGeneration_ACU, registerOwnTableSaveListener_ACU } from '../../shared/table-replay-generation';
-
-interface V2FrameRef_ACU {
-  messageIndex: number;
-  aiFloor: number;
-  frame: TableStorageFrameV2_ACU;
-}
 
 
 /**
@@ -963,41 +966,6 @@ function deepClone_ACU<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
 }
 
-function isReplayableV2TagData_ACU(tagData: unknown): tagData is { storageFrame: TableStorageFrameV2_ACU } {
-  if (isV2TagData_ACU(tagData)) return true;
-  if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) return false;
-  const frame = (tagData as { storageFrame?: unknown }).storageFrame;
-  if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return false;
-  const rawFrame = frame as Record<string, unknown>;
-  // Only the old singleton log encoding is admitted here. Persist/write paths
-  // deliberately keep the canonical-array type guard and will reserialize only
-  // after their own validation succeeds.
-  return rawFrame.version === 2
-    && rawFrame.logEntries !== null
-    && typeof rawFrame.logEntries === 'object'
-    && !Array.isArray(rawFrame.logEntries);
-}
-
-function getV2FrameRefs_ACU(chat: any[], isolationKey: string): V2FrameRef_ACU[] {
-  const refs: V2FrameRef_ACU[] = [];
-  let aiFloor = 0;
-
-  for (let i = 0; i < chat.length; i += 1) {
-    const message = chat[i];
-    if (!message || message.is_user) continue;
-    aiFloor += 1;
-
-    const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
-    if (isReplayableV2TagData_ACU(tagData)) {
-      refs.push({ messageIndex: i, aiFloor, frame: tagData.storageFrame });
-    }
-  }
-
-  return refs;
-}
-
-
-
 /**
  * 只读派生：表级可见性生命周期（统一事实来源，不落盘）。
  *
@@ -1017,8 +985,7 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   options: { maxMessageIndex?: number } = {},
 ): TableSheetLifecycleProjectionV2_ACU {
   const chat = Array.isArray(chatArg) ? chatArg : [];
-  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey)
-    .filter(ref => options.maxMessageIndex === undefined || ref.messageIndex <= options.maxMessageIndex);
+  const { frameRefs, transitionRef } = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
   const statusBySheetKey: Record<string, TableSheetLifecycleEntryV2_ACU> = {};
   const lifecycleSheets = {} as TableDataObject_ACU;
   const identity = createReplayIdentityMergeContext_ACU(null);
@@ -1036,10 +1003,6 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
     return key;
   };
   let sawIndeterminateFrame = false;
-  const lifecycleFullCheckpoint = [...frameRefs].reverse().find(ref => ref.frame.checkpoint?.kind === 'full');
-  const lifecycleTransitionCandidate = findLatestTransitionCheckpoint_ACU(chat, isolationKey, options.maxMessageIndex);
-  const transitionRef = lifecycleTransitionCandidate && (!lifecycleFullCheckpoint || lifecycleFullCheckpoint.messageIndex <= lifecycleTransitionCandidate.checkpoint.cutoff.messageIndex)
-    ? lifecycleTransitionCandidate : null;
 
   // 私有过渡根的语义是硬截断，而不是又一种可与旧 full checkpoint 合并的补丁。
   // 因此根之前的所有 lifecycle 证据（包括 hide checkpoint）都必须被忽略。
@@ -1395,16 +1358,24 @@ function applyEventToScheduleSummary_ACU(
   event: Pick<TableMutationLogEntryV2_ACU, 'filledSheetKeys' | 'changedSheetKeys' | 'groupKeys'> | undefined,
   aiFloor: number,
 ): void {
-  if (!event) return;
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+  if (!isNonNegativeIntegerFloor_ACU(aiFloor)) return;
 
-  const filledKeys = [...new Set([...(event.filledSheetKeys || []), ...(event.groupKeys || [])])];
+  const filledKeys = [...new Set([
+    ...extractValidEventSheetKeys_ACU((event as Record<string, unknown>).filledSheetKeys),
+    ...extractValidEventSheetKeys_ACU((event as Record<string, unknown>).groupKeys),
+  ])];
   for (const sheetKey of filledKeys) {
-    if (!summary[sheetKey]) summary[sheetKey] = {};
+    if (!summary[sheetKey] || typeof summary[sheetKey] !== 'object' || Array.isArray(summary[sheetKey])) {
+      summary[sheetKey] = {};
+    }
     summary[sheetKey].lastFilledAiFloor = aiFloor;
   }
 
-  for (const sheetKey of event.changedSheetKeys || []) {
-    if (!summary[sheetKey]) summary[sheetKey] = {};
+  for (const sheetKey of extractValidEventSheetKeys_ACU((event as Record<string, unknown>).changedSheetKeys)) {
+    if (!summary[sheetKey] || typeof summary[sheetKey] !== 'object' || Array.isArray(summary[sheetKey])) {
+      summary[sheetKey] = {};
+    }
     summary[sheetKey].lastChangedAiFloor = aiFloor;
   }
 }
@@ -1420,8 +1391,12 @@ function recordEventScheduleWrites_ACU(
   event: Pick<TableMutationLogEntryV2_ACU, 'filledSheetKeys' | 'changedSheetKeys' | 'groupKeys'> | undefined,
   aiFloor: number,
 ): void {
-  if (!event) return;
-  const filledKeys = [...new Set([...(event.filledSheetKeys || []), ...(event.groupKeys || [])])];
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+  if (!isNonNegativeIntegerFloor_ACU(aiFloor)) return;
+  const filledKeys = [...new Set([
+    ...extractValidEventSheetKeys_ACU((event as Record<string, unknown>).filledSheetKeys),
+    ...extractValidEventSheetKeys_ACU((event as Record<string, unknown>).groupKeys),
+  ])];
   for (const sheetKey of filledKeys) writes.set(sheetKey, aiFloor);
 }
 
@@ -1430,7 +1405,8 @@ function recordCheckpointScheduleWrites_ACU(
   checkpoint: TableCheckpointV2_ACU,
   fallbackAiFloor: number,
 ): void {
-  const summary = checkpoint.scheduleSummary || {};
+  if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) return;
+  const summary = sanitizeScheduleSummaryMapV2_ACU(checkpoint.scheduleSummary);
   for (const [sheetKey, state] of Object.entries(summary)) {
     if (state.lastFilledAiFloor === undefined) continue;
     writes.set(sheetKey, state.lastFilledAiFloor);
@@ -2835,23 +2811,18 @@ export function collectScheduleSummaryFromFramesV2_ACU(
   const chat = chatArg || [];
   if (!Array.isArray(chat) || chat.length === 0) return {};
 
-  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey)
-    .filter(ref => options.maxMessageIndex === undefined || ref.messageIndex <= options.maxMessageIndex);
-  const checkpointRef = [...frameRefs].reverse().find(ref => ref.frame.checkpoint?.kind === 'full');
-  const transitionCandidate = findLatestTransitionCheckpoint_ACU(chat, isolationKey, options.maxMessageIndex);
-  const transitionRef = transitionCandidate && (!checkpointRef || checkpointRef.messageIndex <= transitionCandidate.checkpoint.cutoff.messageIndex)
-    ? transitionCandidate : null;
+  const { frameRefs, checkpointRef, transitionRef } = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
 
   const summary: TableScheduleSummaryV2_ACU = transitionRef
-    ? deepClone_ACU(transitionRef.checkpoint.scheduleSummary || {})
+    ? sanitizeScheduleSummaryMapV2_ACU(transitionRef.checkpoint.scheduleSummary)
     : (checkpointRef?.frame.checkpoint
-      ? deepClone_ACU(checkpointRef.frame.checkpoint.scheduleSummary || {})
+      ? sanitizeScheduleSummaryMapV2_ACU(checkpointRef.frame.checkpoint.scheduleSummary)
       : {});
   if (!transitionRef && checkpointRef?.frame.checkpoint) {
     for (const sheetKey of Object.keys(checkpointRef.frame.checkpoint.data || {})) {
       const baseline = getV2ImportBaselineAiFloor_ACU(checkpointRef.frame, sheetKey, checkpointRef.aiFloor);
-      if (baseline > 0) {
-        summary[sheetKey] = { ...summary[sheetKey], lastImportBaselineAiFloor: baseline };
+      if (baseline > 0 && isNonNegativeIntegerFloor_ACU(baseline)) {
+        summary[sheetKey] = { ...(summary[sheetKey] || {}), lastImportBaselineAiFloor: baseline };
       }
     }
     applyEventToScheduleSummary_ACU(summary, checkpointRef.frame.checkpoint.event, checkpointRef.aiFloor);
@@ -2867,7 +2838,12 @@ export function collectScheduleSummaryFromFramesV2_ACU(
       : [];
     const introductions = getValidatedTimelineCheckpointsForFrame_ACU(checkpoints);
     for (const sheetCheckpoint of checkpoints.filter(checkpoint => checkpoint.timeline === undefined)) {
-      summary[sheetCheckpoint.sheetKey] = deepClone_ACU(sheetCheckpoint.scheduleSummary || {});
+      const sanitized = sanitizeSheetScheduleSummaryV2_ACU(sheetCheckpoint.scheduleSummary);
+      if (sanitized !== undefined) {
+        summary[sheetCheckpoint.sheetKey] = sanitized;
+      } else if (sheetCheckpoint.scheduleSummary === undefined) {
+        summary[sheetCheckpoint.sheetKey] = {};
+      }
       applyEventToScheduleSummary_ACU(
         summary,
         sheetCheckpoint.event,
@@ -2879,7 +2855,12 @@ export function collectScheduleSummaryFromFramesV2_ACU(
     const applyDueIntroductions = (nextSeq: number): void => {
       const due = pendingIntroductions.filter(checkpoint => checkpoint.timeline!.afterSeq < nextSeq);
       for (const checkpoint of due) {
-        summary[checkpoint.sheetKey] = deepClone_ACU(checkpoint.scheduleSummary || {});
+        const sanitized = sanitizeSheetScheduleSummaryV2_ACU(checkpoint.scheduleSummary);
+        if (sanitized !== undefined) {
+          summary[checkpoint.sheetKey] = sanitized;
+        } else if (checkpoint.scheduleSummary === undefined) {
+          summary[checkpoint.sheetKey] = {};
+        }
         applyEventToScheduleSummary_ACU(summary, checkpoint.event, ref.aiFloor);
         pendingIntroductions.splice(pendingIntroductions.indexOf(checkpoint), 1);
       }
@@ -2920,12 +2901,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   if (!Array.isArray(chat) || chat.length === 0) return null;
 
   const isolationKey = isolationKeyArg ?? getCurrentIsolationKey_ACU();
-  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey)
-    .filter(ref => options.maxMessageIndex === undefined || ref.messageIndex <= options.maxMessageIndex);
-  const checkpointRef = [...frameRefs].reverse().find(ref => ref.frame.checkpoint?.kind === 'full');
-  const transitionCandidate = findLatestTransitionCheckpoint_ACU(chat, isolationKey, options.maxMessageIndex);
-  const transitionRef = transitionCandidate && (!checkpointRef || checkpointRef.messageIndex <= transitionCandidate.checkpoint.cutoff.messageIndex)
-    ? transitionCandidate : null;
+  const { frameRefs, checkpointRef, transitionRef } = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
   const hasUnanchoredArtifacts = hasUnanchoredReplayArtifacts_ACU(frameRefs);
   let baseKind: TableReplayBaseKindV2_ACU = 'full_checkpoint';
   let state: TableDataObject_ACU;

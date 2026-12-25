@@ -406,12 +406,20 @@ describe('useTableTemplatePresets', () => {
   });
 
   it.each([
-    ['V2 history_indeterminate: sheetKey=sheet_a', '表格历史状态不完整或顺序异常，已拒绝覆盖数据。请先在数据管理中检查并恢复 V2 历史后重试。'],
-    ['V2 reveal_source_missing: sheetKey=sheet_a', '历史表的可信恢复来源不可用，已拒绝写入。请先在数据管理中检查并恢复 V2 历史后重试。'],
-  ])('历史恢复错误不自动重试，并展示可操作提示', async (error, expected) => {
+    [
+      'V2 history_indeterminate: sheetKey=sheet_a',
+      { code: 'history_indeterminate', sheetKey: 'sheet_a', reason: '' },
+      '切换模板受阻，已停止且未写入：表 sheet_a，原因：历史记录状态不完整或无法验证。',
+    ],
+    [
+      'V2 reveal_source_missing: sheetKey=sheet_a',
+      { code: 'reveal_source_missing', sheetKey: 'sheet_a', reason: '' },
+      '切换模板受阻，已停止且未写入：表 sheet_a，原因：历史记录表明该表曾存在，但无法定位可信恢复来源。',
+    ],
+  ])('历史恢复错误不自动重试，并展示可操作提示', async (error, historyBlock, expected) => {
     const { useTableTemplatePresets, toast, applyTemplatePresetToCurrent_ACU } = await importComposable();
     const presets = useTableTemplatePresets();
-    applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({ saved: false, error });
+    applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({ saved: false, error, historyBlock } as any);
 
     await presets.selectChatPreset('chat-A');
 
@@ -590,5 +598,65 @@ describe('useTableTemplatePresets · runtime 视图', () => {
     await presets.selectGlobalPreset('global:global-B');
 
     expect(toast.items.some(item => item.kind === 'warning' && item.text === '模板已保存，但 SQLite 运行时重建失败。')).toBe(true);
+  });
+
+  it('步骤 2A：换模板历史受阻时在界面显示表名、楼层与原因，且不引导前往恢复页', async () => {
+    const { useTableTemplatePresets, toast, applyTemplatePresetToCurrent_ACU } = await importComposable();
+    const presets = useTableTemplatePresets();
+    applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({
+      saved: false,
+      error: 'V2 history_indeterminate: sheetKey=sheet_task, sheetName=任务追踪表, messageIndex=4, aiFloor=3, artifact=operation, reason=目标相关 operation 无法验证',
+      historyBlock: {
+        code: 'history_indeterminate',
+        sheetKey: 'sheet_task',
+        sheetName: '任务追踪表',
+        messageIndex: 4,
+        aiFloor: 3,
+        artifactKind: 'operation',
+        reason: '目标相关 operation 无法验证',
+      },
+    } as any);
+
+    await presets.selectChatPreset('chat-A');
+
+    expect(applyTemplatePresetToCurrent_ACU).toHaveBeenCalledOnce();
+    const text = presets.message.value?.text || '';
+    expect(presets.message.value?.kind).toBe('error');
+    expect(text).toContain('任务追踪表');
+    expect(text).toContain('sheet_task');
+    expect(text).toContain('第 3 AI楼层');
+    expect(text).toContain('#4');
+    expect(text).toContain('目标相关 operation 无法验证');
+    expect(text).not.toContain('数据管理');
+    expect(text).not.toContain('恢复页');
+    expect(toast.items.at(-1)).toMatchObject({ kind: 'error', text });
+  });
+
+  it('步骤 2A：返回结构化 reveal_source_missing historyBlock 时显示表名、楼层与原因', async () => {
+    const { useTableTemplatePresets, toast, applyTemplatePresetToCurrent_ACU } = await importComposable();
+    const presets = useTableTemplatePresets();
+    applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({
+      saved: false,
+      error: 'V2 reveal_source_missing: sheetKey=sheet_clue, sheetName=线索表, messageIndex=2, aiFloor=2, reason=历史记录表明该表曾存在，但无法定位可信恢复来源',
+      historyBlock: {
+        code: 'reveal_source_missing',
+        sheetKey: 'sheet_clue',
+        sheetName: '线索表',
+        messageIndex: 2,
+        aiFloor: 2,
+        reason: '历史记录表明该表曾存在，但无法定位可信恢复来源',
+      },
+    } as any);
+
+    await presets.selectChatPreset('chat-A');
+
+    const text = presets.message.value?.text || '';
+    expect(presets.message.value?.kind).toBe('error');
+    expect(text).toContain('线索表');
+    expect(text).toContain('sheet_clue');
+    expect(text).toContain('#2');
+    expect(text).toContain('无法定位可信恢复来源');
+    expect(text).not.toContain('数据管理');
+    expect(toast.items.at(-1)).toMatchObject({ kind: 'error', text });
   });
 });

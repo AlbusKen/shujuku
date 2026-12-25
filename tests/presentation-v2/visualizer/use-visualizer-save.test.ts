@@ -2238,4 +2238,39 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
     expect(serviceMock.persistTableMutationLogBatchV2_ACU).not.toHaveBeenCalled();
     expect(serviceMock.runTableWriteTransaction_ACU).not.toHaveBeenCalled();
   });
+
+  it('步骤 2A：保存模板遇到结构化 historyBlock 时展示中文表名/楼层/原因，不直接吐出英文 history_indeterminate', async () => {
+    const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+    const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+    const store = useVisualizerStore();
+    const base = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_test_vz2: sheet(),
+    };
+    store.loadSnapshot(base, ['sheet_test_vz2']);
+    store.currentSheet.name = '新角色状态';
+    store.setDirty(true);
+    serviceMock.commitCurrentFloorTemplateChanges_ACU.mockResolvedValueOnce({
+      saved: false,
+      error: 'V2 history_indeterminate: sheetKey=sheet_test_vz2, sheetName=新角色状态, messageIndex=3, aiFloor=2, reason=目标相关 operation 无法验证.',
+      historyBlock: {
+        code: 'history_indeterminate',
+        sheetKey: 'sheet_test_vz2',
+        sheetName: '新角色状态',
+        messageIndex: 3,
+        aiFloor: 2,
+        reason: '目标相关 operation 无法验证',
+      },
+    });
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(false);
+    const toastMsg = String(toastMock.error.mock.calls[0]?.[0] || '');
+    expect(toastMsg).toContain('新角色状态');
+    expect(toastMsg).toContain('第 2 AI楼层');
+    expect(toastMsg).toContain('#3');
+    expect(toastMsg).toContain('目标相关 operation 无法验证');
+    expect(toastMsg).not.toContain('history_indeterminate');
+  });
 });

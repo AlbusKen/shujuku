@@ -1,6 +1,6 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
-import { cloneIsolatedData_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
+import { cloneIsolatedData_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { buildCanonicalFullCheckpoint_ACU } from './canonical-checkpoint-builder';
@@ -9,7 +9,9 @@ import { repairTableDataFromAudit_ACU, type UpgradeIdRemap_ACU } from './table-d
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
 import { detectPhysicalTableNameCollisions_ACU, type PhysicalTableNameCollision_ACU } from '../../shared/sheet-identity';
 import { getCurrentStorageMode } from './storage-mode';
-import { isV2TagData_ACU } from './storage-strategy-resolver';
+import { hasV2TableHistoryEvidence_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
+import { inspectIsolatedDataContainer_ACU, resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
+import { isFrameArtifactAfterSpv79TransitionCutoff_ACU } from './compat-transition-checkpoint';
 import { didSqliteFallbackAfterReload_ACU, reloadStorageProvider } from './table-storage-strategy';
 import {
   applyCompatTransitionPlacementsToChat_ACU,
@@ -165,6 +167,61 @@ function getFrames_ACU(chat: any[], isolationKey: string): Array<{ messageIndex:
     if (isV2TagData_ACU(tagData)) frames.push({ messageIndex, frame: tagData.storageFrame });
   }
   return frames;
+}
+
+/**
+ * 与回放、生命周期派生和历史证据扫描共用同一套回放起点判定：
+ * 仅检查当前回放根及之后是否存在带 V2 标记但结构损坏的帧，
+ * 避免恢复诊断跳过坏帧而误报「无需恢复」，同时不被根前无关旧坏记录干扰。
+ */
+function findMalformedV2FrameAtOrAfterRoot_ACU(
+  chat: any[],
+  isolationKey: string,
+): { messageIndex: number; aiFloor: number; reason: string } | null {
+  const { transitionRef, rootMessageIndex } = resolveV2ReplayRoot_ACU(chat, isolationKey);
+  for (let messageIndex = Math.max(0, rootMessageIndex); messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const containerInspection = inspectIsolatedDataContainer_ACU(message);
+    if (containerInspection.status === 'corrupt') {
+      return {
+        messageIndex,
+        aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
+        reason: containerInspection.reason,
+      };
+    }
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (!hasV2TableHistoryEvidence_ACU(tagData)) continue;
+    if (transitionRef && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(messageIndex, transitionRef.checkpoint)) continue;
+
+    const frame = tagData?.storageFrame as Record<string, any> | undefined;
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame) || frame.version !== 2 || !Array.isArray(frame.logEntries)) {
+      return {
+        messageIndex,
+        aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
+        reason: 'V2 storage frame 无法解析',
+      };
+    }
+    if (frame.checkpoint !== undefined) {
+      const cp = frame.checkpoint;
+      if (!cp || typeof cp !== 'object' || Array.isArray(cp) || cp.kind !== 'full' || !cp.data || typeof cp.data !== 'object' || Array.isArray(cp.data)) {
+        return {
+          messageIndex,
+          aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
+          reason: 'full checkpoint 表数据无法验证',
+        };
+      }
+    }
+    if (frame.perSheetCheckpoints !== undefined
+      && (!frame.perSheetCheckpoints || typeof frame.perSheetCheckpoints !== 'object' || Array.isArray(frame.perSheetCheckpoints))) {
+      return {
+        messageIndex,
+        aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
+        reason: 'per-sheet checkpoint map 无法解析',
+      };
+    }
+  }
+  return null;
 }
 function hasReplayArtifactsAfterCheckpoint_ACU(frame: TableStorageFrameV2_ACU): boolean {
   return (frame.logEntries?.length || 0) > 0
@@ -752,6 +809,18 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
           },
         };
       }
+      const malformedAtOrAfterRoot = findMalformedV2FrameAtOrAfterRoot_ACU(chat, isolationKey);
+      if (malformedAtOrAfterRoot) {
+        return {
+          summary: {
+            status: 'unrecoverable',
+            isolationKey,
+            sourceMessageIndex: malformedAtOrAfterRoot.messageIndex,
+            requiresConfirmation: false,
+            message: `检测到当前回放起点及之后（第 ${malformedAtOrAfterRoot.aiFloor} AI楼层，消息 #${malformedAtOrAfterRoot.messageIndex}）存在结构损坏的 V2 历史记录：${malformedAtOrAfterRoot.reason}。无法自动修复，请先导出当前聊天的原始数据帧备份。`,
+          },
+        };
+      }
       const isTemplateFallbackRoot = latestFull.frame.checkpoint.fallbackProvenance?.kind === 'manual_refill_template_root';
       return {
         summary: {
@@ -819,10 +888,12 @@ export async function scanV2IsolationDiagnostics_ACU(chat: any[] = getChatArray_
   const isolationKeys = new Set<string>();
   for (const message of chat) {
     if (message?.is_user) continue;
-    const isolatedData = message?.TavernDB_ACU_IsolatedData;
+    const isolatedData = readIsolatedDataContainer_ACU(message);
     if (!isolatedData || typeof isolatedData !== 'object' || Array.isArray(isolatedData)) continue;
     for (const isolationKey of Object.keys(isolatedData)) {
-      if (isV2TagData_ACU(isolatedData[isolationKey])) isolationKeys.add(isolationKey);
+      if (isV2TagData_ACU(isolatedData[isolationKey]) || hasV2TableHistoryEvidence_ACU(isolatedData[isolationKey])) {
+        isolationKeys.add(isolationKey);
+      }
     }
   }
   const currentIsolationKey = getCurrentIsolationKey_ACU();

@@ -131,19 +131,10 @@ function isStaleRevisionConflict(result: unknown): boolean {
     && /^V2 stale_revision_conflict(?:\b|:)/.test(String((result as { error?: unknown }).error || ''));
 }
 
-function formatTemplateOperationError(error: unknown): string {
-  const text = error instanceof Error ? error.message : String(error || '操作失败。');
-  if (/^V2 stale_revision_conflict(?:\b|:)/.test(text)) {
-    return '表格状态在提交时已更新；系统重新读取后仍无法完成切换。请刷新当前聊天后重试。';
-  }
-  if (/^V2 history_indeterminate(?:\b|:)/.test(text)) {
-    return '表格历史状态不完整或顺序异常，已拒绝覆盖数据。请先在数据管理中检查并恢复 V2 历史后重试。';
-  }
-  if (/^V2 reveal_source_(?:missing|indeterminate)(?:\b|:)/.test(text)) {
-    return '历史表的可信恢复来源不可用，已拒绝写入。请先在数据管理中检查并恢复 V2 历史后重试。';
-  }
-  return text;
-}
+import {
+  createTemplateOperationError_ACU,
+  formatTemplateOperationError_ACU,
+} from './template-operation-error';
 
 /**
  * S3-8 名称/内容指纹：判断当前聊天快照内容是否偏离库中同名预设。
@@ -336,7 +327,7 @@ export function useTableTemplatePresets() {
     try {
       return await action();
     } catch (error: any) {
-      const text = formatTemplateOperationError(error);
+      const text = formatTemplateOperationError_ACU(error);
       message.value = { kind: 'error', text };
       toast.error(text);
       return null;
@@ -362,7 +353,7 @@ export function useTableTemplatePresets() {
       }));
       if (!result) throw new Error('全局模板预设切换失败。');
       if (typeof result === 'object' && result.saved === false) {
-        throw new Error(typeof result.error === 'string' && result.error ? result.error : '全局模板预设切换失败。');
+        throw createTemplateOperationError_ACU(result, '全局模板预设切换失败。');
       }
       if (typeof result === 'object' && typeof result.postCommitWarning === 'string' && result.postCommitWarning) {
         toast.warning(result.postCommitWarning, { muteable: false, durationMs: 6000 });
@@ -446,7 +437,7 @@ export function useTableTemplatePresets() {
         signal: templateOperationController.signal,
       }));
       if (!result) throw new Error('当前聊天模板预设切换失败。');
-      if (result.saved === false) throw new Error(result.error || '当前聊天模板预设切换失败。');
+      if (result.saved === false) throw createTemplateOperationError_ACU(result, '当前聊天模板预设切换失败。');
       if (result.postCommitWarning) {
         toast.warning(result.postCommitWarning, { muteable: false, durationMs: 6000 });
       }
@@ -494,7 +485,7 @@ export function useTableTemplatePresets() {
       }));
       if (!result) throw new Error('历史模板归档恢复失败。');
       if ('saved' in result && result.saved === false) {
-        throw new Error('error' in result && typeof result.error === 'string' ? result.error : '历史模板归档恢复失败。');
+        throw createTemplateOperationError_ACU(result, '历史模板归档恢复失败。');
       }
       message.value = null;
       const warning = 'postCommitWarning' in result && typeof result.postCommitWarning === 'string' ? result.postCommitWarning : '';
@@ -537,7 +528,7 @@ export function useTableTemplatePresets() {
       });
       if (!result) throw new Error('另存后切换全局模板预设失败。');
       if (typeof result === 'object' && result.saved === false) {
-        throw new Error(typeof result.error === 'string' && result.error ? result.error : '另存后切换全局模板预设失败。');
+        throw createTemplateOperationError_ACU(result, '另存后切换全局模板预设失败。');
       }
       message.value = null;
       toast.success(`已另存为全局模板预设「${finalName}」。`);
@@ -578,7 +569,7 @@ export function useTableTemplatePresets() {
         });
         if (!result) throw new Error('重命名后切换全局模板预设失败。');
         if (typeof result === 'object' && result.saved === false) {
-          throw new Error(typeof result.error === 'string' && result.error ? result.error : '重命名后切换全局模板预设失败。');
+          throw createTemplateOperationError_ACU(result, '重命名后切换全局模板预设失败。');
         }
       }
       message.value = null;
@@ -629,7 +620,7 @@ export function useTableTemplatePresets() {
         signal: templateOperationController.signal,
       }));
       if (!result) throw new Error('导入模板切换到当前聊天失败。');
-      if (result.saved === false) throw new Error(result.error || '导入模板切换到当前聊天失败。');
+      if (result.saved === false) throw createTemplateOperationError_ACU(result, '导入模板切换到当前聊天失败。');
       if (!upsertTemplatePreset_ACU(finalName, prepared.templateStr)) throw new Error('模板已应用，但保存到预设库失败。');
       message.value = null;
       if (result.postCommitWarning) {
