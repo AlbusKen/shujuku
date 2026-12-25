@@ -4498,17 +4498,51 @@ export async function validateCurrentChatTableRecovery_ACU(
   const chat = options.chat || getChatArray_ACU();
   if (!Array.isArray(chat) || chat.length === 0) return { success: true };
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
+  let hasV2Frames = false;
+  let hasAnyCheckpoint = false;
+  const fullCheckpointIndices: number[] = [];
+  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (tagData?.compatTransitionCheckpoint) hasAnyCheckpoint = true;
+    if (!isV2TagData_ACU(tagData)) continue;
+    hasV2Frames = true;
+    const frame = tagData.storageFrame as TableStorageFrameV2_ACU;
+    if (frame.checkpoint?.kind === 'full') {
+      hasAnyCheckpoint = true;
+      fullCheckpointIndices.push(messageIndex);
+    }
+    if (frame.sheetCheckpoints && typeof frame.sheetCheckpoints === 'object' && Object.keys(frame.sheetCheckpoints).length > 0) {
+      hasAnyCheckpoint = true;
+    }
+  }
+  if (fullCheckpointIndices.length >= 2) {
+    return {
+      success: false,
+      diagnosticCode: 'replay_requires_checkpoint_convergence',
+      error: `当前 V2 历史存在 ${fullCheckpointIndices.length} 个全量快照（消息 #${fullCheckpointIndices.join('、#')}），需要先收敛为唯一回放根。`,
+    };
+  }
+  if (hasV2Frames && !hasAnyCheckpoint) {
+    return {
+      success: false,
+      diagnosticCode: 'replay_requires_checkpoint_convergence',
+      error: '当前 V2 历史存在数据帧但缺少可用的检查点锚点，无法直接写入。',
+    };
+  }
   try {
-    const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, { updateRuntimeState: false });
-    // 回放宽容、写入严格：Tier-1 宽容回放结果可读但不是严格可写历史。它的容忍项不属于
-    // temporary_sheet_anchor 模型，不能沿用下方「临时 Sheet 补锚」消息误导用户；
-    // 这里只诊断不修复，修复走数据管理的显式恢复。
+    // 验证必须是纯读取：不调度后台固化，避免用户未确认前隐式改写历史。
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+      updateRuntimeState: false,
+      backgroundFixation: 'skip',
+    });
+    // 回放宽容、写入严格：Tier-1 宽容回放结果可读但不是严格可写历史。
     if (replay?.baseKind === 'compat_tolerant_replay') {
       return {
         success: false,
         diagnosticCode: 'replay_requires_checkpoint_convergence',
-        error: `当前 V2 历史${V2_COMPAT_READONLY_MARKER_ACU}（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）。`
-          + '在数据管理 → 「诊断 V2 数据恢复」中把兼容回放结果固化为过渡根前，写入与追平会被拒绝。',
+        error: `当前 V2 历史${V2_COMPAT_READONLY_MARKER_ACU}（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}），需先修复历史才能继续写入。`,
       };
     }
     if (replay?.requiresCheckpointConvergence || replay?.compatibilityRepairs?.length) {
@@ -4517,7 +4551,7 @@ export async function validateCurrentChatTableRecovery_ACU(
         success: false,
         diagnosticCode: 'replay_requires_checkpoint_convergence',
         affectedSheetKeys,
-        error: `当前 V2 历史仍依赖临时 Sheet 补锚：${affectedSheetKeys.join('、') || '未知 Sheet'}。请先在数据管理中完成恢复收敛。`,
+        error: `当前 V2 历史仍依赖临时 Sheet 补锚：${affectedSheetKeys.join('、') || '未知 Sheet'}，需先完成修复才能继续写入。`,
       };
     }
     return { success: true };

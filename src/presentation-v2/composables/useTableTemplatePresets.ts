@@ -341,6 +341,10 @@ export function useTableTemplatePresets() {
     const decoded = decodeChatPresetValue(name);
     const normalized = normalizeTemplatePresetSelectionValue_ACU(decoded.name);
     await run(async () => {
+      if (getActiveTemplatePresetMeta_ACU().mode !== 'chat_override') {
+        const canProceed = await ensureTemplateSwitchCanProceed(null);
+        if (!canProceed) return;
+      }
       // S1-3：当前聊天 inherit_global 时全局切换会经协调器提交，可能返回破坏性
       // blockers（需确认重试）或 saved:false（fail-closed，全局未变）。
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(normalized, {

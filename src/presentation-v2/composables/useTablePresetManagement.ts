@@ -241,6 +241,10 @@ export function useTablePresetManagement() {
     }
     const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
     await run(async () => {
+      if (getActiveTemplatePresetMeta_ACU().mode !== 'chat_override') {
+        const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+        if (!guard.success) return;
+      }
       // S1-3：当前聊天 inherit_global 时设默认会经协调器切换生效模板，
       // 破坏性 blockers 需确认重试；失败则全局默认不变（fail-closed）。
       const result = await applyPresetWithDestructiveConfirmAndRetry(normalized, {

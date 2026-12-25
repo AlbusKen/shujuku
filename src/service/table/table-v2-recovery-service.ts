@@ -99,6 +99,38 @@ export interface CommitPreparedV2RecoveryOptions_ACU {
   confirmCompatTolerantFixation?: boolean;
 }
 
+/**
+ * 换模板、保存模板、跟随全局与手动追平等受阻操作处共用的弹窗确认判定：
+ * - requiresConfirmation 为 true（无锚点整表替换、含身份归并的兼容固化）
+ * - 或 status 为 recoverable_from_recovery_backup（从旧备份还原）
+ *
+ * 注意：不改变 diagnoseV2Recovery_ACU 对 restored_from_recovery_backup 返回的
+ * requiresConfirmation=false，确保手动重填的自动重建路径不受影响。
+ */
+export function requiresUserConfirmationForInPlaceV2Recovery_ACU(
+  summary: Pick<V2RecoverySummary_ACU, 'requiresConfirmation' | 'status'> | null | undefined,
+): boolean {
+  if (!summary) return false;
+  return summary.requiresConfirmation === true || summary.status === 'recoverable_from_recovery_backup';
+}
+
+/**
+ * 按恢复计划类型构造 commitPreparedV2Recovery_ACU 所需的显式确认项。
+ */
+export function buildV2RecoveryCommitOptions_ACU(
+  summary: Pick<V2RecoverySummary_ACU, 'status' | 'requiresConfirmation'> | null | undefined,
+  confirmed: boolean,
+): CommitPreparedV2RecoveryOptions_ACU {
+  if (!confirmed || !summary?.requiresConfirmation) return {};
+  if (summary.status === 'recoverable_compat_tolerant_replay') {
+    return { confirmCompatTolerantFixation: true };
+  }
+  if (summary.status === 'recoverable_orphan_data_replace') {
+    return { confirmOrphanDataReplace: true };
+  }
+  return {};
+}
+
 export interface V2RecoverySummary_ACU {
   planId?: string;
   status: V2RecoveryStatus_ACU;
