@@ -813,11 +813,22 @@ export async function bindDataEvents_ACU(): Promise<void> {
                 settings_ACU.deleteEndFloor = endFloor;
                 saveSettingsAndNotify_ACU();
 
+                const chat = getChatArray_ACU();
+                const aiMessageCount = Array.isArray(chat) ? chat.filter((msg: any) => !msg?.is_user).length : 0;
+                const isFullRange = isFullRangeDeletionRequest_ACU(startFloor, endFloor, aiMessageCount);
                 const rangeText = startFloor && endFloor ? `第${startFloor}到${endFloor}AI楼层` :
                                 startFloor ? `从第${startFloor}AI楼层开始` :
                                 endFloor ? `到第${endFloor}AI楼层结束` : "全部AI楼层";
 
-                if (confirm(`警告：这将永久删除当前聊天记录中${rangeText}的默认本地表格数据。\n\n仅清除范围内 AI 楼层的默认填表数据，不会执行整聊硬清空（保留聊天正文、用户首条消息字段以及旧版本留下的历史标签数据；局部范围删除时同时保留聊天级模板设置）。\n\n此操作不可恢复！\n\n确定要继续吗？`)) {
+                const confirmMessage = isFullRange
+                    ? '警告：这将永久删除当前聊天记录中全部 AI 楼层当前使用的表格数据，并同时清除当前聊天的模板设置与指导表（模板选择回到继承全局）。\n\n'
+                        + '不会执行整聊硬清空：聊天正文、用户首条消息字段以及旧版本留下的带标识数据会保留。\n\n'
+                        + '此操作不可恢复！\n\n确定要继续吗？'
+                    : `警告：这将永久删除当前聊天记录中${rangeText}当前使用的表格数据。\n\n`
+                        + '仅清除该范围内 AI 楼层的表格数据；聊天级模板设置、指导表、未覆盖楼层、聊天正文以及旧版本留下的带标识数据均会保留。\n\n'
+                        + '此操作不可恢复！\n\n确定要继续吗？';
+
+                if (confirm(confirmMessage)) {
                     deleteLocalDataInChat_ACU('current', startFloor, endFloor);
                 }
             });

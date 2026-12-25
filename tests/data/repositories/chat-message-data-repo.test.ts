@@ -2241,6 +2241,18 @@ describe('hasAnyTableData_ACU', () => {
         },
       },
     };
+    const v2TimelineOnly = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            sheetTimelineEvents: [{ kind: 'sheet_hide', sheetKey: 'sheet_0', afterSequence: 0 }],
+            logEntries: [],
+          },
+        },
+      },
+    };
     const v2VectorOnlyFrame = {
       TavernDB_ACU_IsolatedData: {
         '': {
@@ -2269,6 +2281,7 @@ describe('hasAnyTableData_ACU', () => {
     expect(hasAnyTableData_ACU(v2FullCheckpoint, '', defaultConfig)).toBe(true);
     expect(hasAnyTableData_ACU(v2PerSheetCheckpoint, '', defaultConfig)).toBe(true);
     expect(hasAnyTableData_ACU(v2LogEntries, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(v2TimelineOnly, '', defaultConfig)).toBe(true);
     expect(hasAnyTableData_ACU(v2VectorOnlyFrame, '', defaultConfig)).toBe(false);
     expect(hasAnyTableData_ACU(v2OtherTagOnly, '', defaultConfig)).toBe(false);
   });

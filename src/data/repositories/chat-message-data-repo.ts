@@ -1855,6 +1855,7 @@ function hasV2StorageFrameTableData_ACU(tagData: any): boolean {
     ) {
         return true;
     }
+    if (Array.isArray(frame.sheetTimelineEvents) && frame.sheetTimelineEvents.length > 0) return true;
     if (Array.isArray(frame.logEntries) && frame.logEntries.length > 0) return true;
     return false;
 }
