@@ -211,8 +211,76 @@ describe('复核项 3（真实链路）：demoteTemplateOnlyRootToScopeOnly 空�
     expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
   });
 
-  it('空壳帧实测写入路径：persistTableMutationLogV2 拒绝隐式迁移存档点，追平在调用 AI 前停止且不弹旧备份还原', async () => {
-    const { persistTableMutationLogV2_ACU } = await import('../../src/service/table/storage-frame-v2-persist');
+  it('完整入口实测（自动填表）：真实 demoteTemplateOnlyRootToScopeOnly 后走自动填表可写入、重载保留且仅有一个完整存档点', async () => {
+    const {
+      demoteTemplateOnlyRootToScopeOnly_ACU,
+      collectV2FullCheckpointIndices_ACU,
+    } = await import('../../src/service/table/storage-frame-v2-persist');
+    const { loadTableStateFromFramesV2Detailed_ACU } = await import('../../src/service/table/storage-frame-v2-replay');
+    const { processUpdatesBatch_ACU, executeCardUpdateCore_ACU } = await import('../../src/service/table/update-orchestrator');
+
+    const headerOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称']]) };
+    h.state.tableTemplate = JSON.stringify(headerOnlyData);
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(headerOnlyData));
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1（开场白）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: makeFullFrame(headerOnlyData, 'init', 1),
+          },
+        },
+      },
+      { is_user: true, mes: '玩家行动' },
+      { is_user: false, mes: 'AI 2（获得钢剑）' },
+    ];
+
+    // 1. 走真实 demoteTemplateOnlyRootToScopeOnly_ACU 降级生成空壳聊天
+    const demoted = await demoteTemplateOnlyRootToScopeOnly_ACU({ isolationKey: '' });
+    expect(demoted.ok).toBe(true);
+    expect(demoted.demoted).toBe(true);
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame).toEqual({ version: 2, logEntries: [] });
+    expect(h.state.chat[0].TavernDB_ACU_IsolatedData[''].recoveryBackup.recoveryKind).toBe('demoted_template_only_root');
+
+    // 2. 走真实自动填表入口（仅模拟模型返回 insertRow）
+    h.saveChatStrict.mockClear();
+    const fillRes = await processUpdatesBatch_ACU(
+      [2],
+      'auto',
+      { targetSheetKeys: ['sheet_0'] },
+      (messagesToUse, saveTargetIndex, updateMode, isSilentMode, targetSheetKeys, requestOptions, progressContext, abortController) =>
+        executeCardUpdateCore_ACU(
+          messagesToUse,
+          saveTargetIndex,
+          false,
+          updateMode,
+          isSilentMode,
+          targetSheetKeys,
+          requestOptions,
+          abortController ?? new AbortController(),
+          progressContext,
+        ),
+    );
+    expect(fillRes.success, `fillRes=${JSON.stringify(fillRes)}`).toBe(true);
+
+    // 3. 刷新重载后数据仍在，且全聊天只有一个完整存档点
+    const fullRoots = collectV2FullCheckpointIndices_ACU(h.state.chat, '');
+    expect(fullRoots).toHaveLength(1);
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data?.sheet_0?.content?.some((row: any[]) => row[1] === '钢剑')).toBe(true);
+  });
+
+  it('完整入口实测（手动追平）：真实 demoteTemplateOnlyRootToScopeOnly 后走手动追平可写入且不弹旧备份还原，重载后仅有一个完整存档点', async () => {
+    const {
+      demoteTemplateOnlyRootToScopeOnly_ACU,
+      collectV2FullCheckpointIndices_ACU,
+    } = await import('../../src/service/table/storage-frame-v2-persist');
+    const { loadTableStateFromFramesV2Detailed_ACU } = await import('../../src/service/table/storage-frame-v2-replay');
     const { orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
 
     const headerOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称']]) };
@@ -221,63 +289,153 @@ describe('复核项 3（真实链路）：demoteTemplateOnlyRootToScopeOnly 空�
     h.state.chat = [
       {
         is_user: false,
-        mes: 'AI 1',
+        mes: 'AI 1（开场白）',
         TavernDB_ACU_IsolatedData: {
           '': {
             _acu_storage_version: 2,
-            storageFrame: { version: 2, logEntries: [] },
-            recoveryBackup: {
-              version: 1,
-              createdAt: 1,
-              recoveryKind: 'demoted_template_only_root',
-              sourceMessageIndex: 0,
-              storageFrame: makeFullFrame(headerOnlyData, 'template_only', 1),
-            },
+            storageFrame: makeFullFrame(headerOnlyData, 'init', 1),
           },
         },
       },
-      { is_user: false, mes: 'AI 2' },
+      { is_user: true, mes: '玩家行动' },
+      { is_user: false, mes: 'AI 2（获得钢剑）' },
     ];
-    const chatBefore = JSON.stringify(h.state.chat);
 
-    // 1. 实测真实 persist 写入路径：确认 persist 3321 行确实拒绝隐式迁移存档点
-    const persistProbe = await persistTableMutationLogV2_ACU({
-      targetMessageIndex: 1,
-      source: 'group_fill',
-      afterData: headerOnlyData,
-      operations: [],
-      filledSheetKeys: ['sheet_0'],
-      candidateChangedSheetKeys: ['sheet_0'],
-      isolationKey: '',
-      strictSave: true,
-      assumeCommitLock: true,
-      transactionContext: {
-        transactionId: 'tx-probe',
-        chatKey: h.state.chatKey,
-        isolationKey: '',
-        source: 'group_fill',
-        baseRevision: null,
-        writeSet: [{ kind: 'all' }],
-        runCommit: async (fn: any) => fn(),
-        assertFresh: vi.fn(),
-      } as any,
-    });
-    expect(persistProbe.saved).toBe(false);
-    expect(persistProbe.error).toContain('refusing to create an implicit migration checkpoint');
-    expect(persistProbe.error).not.toContain('Please run V2 recovery diagnostics');
+    const demoted = await demoteTemplateOnlyRootToScopeOnly_ACU({ isolationKey: '' });
+    expect(demoted.ok).toBe(true);
+    expect(demoted.demoted).toBe(true);
 
-    // 2. 追平在调用 AI 前停止、说明原因，且绝不弹旧备份还原、零写入
     const confirmV2Recovery = vi.fn(async () => true);
     const result = await orchestrateManualCatchUp_ACU(['sheet_0'], vi.fn(async () => ({ degraded: false })), {
       executionSnapshot: { sheetKeys: ['sheet_0'] },
       confirmV2Recovery,
     });
-    expect(result.success).toBe(false);
-    expect(result.outcome).toBe('blocked');
     expect(confirmV2Recovery).not.toHaveBeenCalled();
-    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
-    expect(h.saveChatStrict).not.toHaveBeenCalled();
-    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+    expect(result.success).toBe(true);
+
+    const fullRoots = collectV2FullCheckpointIndices_ACU(h.state.chat, '');
+    expect(fullRoots).toHaveLength(1);
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data?.sheet_0?.content?.some((row: any[]) => row[1] === '钢剑')).toBe(true);
+  });
+
+  it('非 demoted_template_only_root 空壳（手动重填清理遗留、带 headRevision、带日志、混有旧版数据）仍被拒绝建立隐式存档点', async () => {
+    const {
+      isDemotedTemplateOnlyEmptyShellChatV2_ACU,
+      persistTableMutationLogV2_ACU,
+    } = await import('../../src/service/table/storage-frame-v2-persist');
+    const headerOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称']]) };
+    const makeTx = () => ({
+      transactionId: 'tx-neg-probe',
+      chatKey: h.state.chatKey,
+      isolationKey: '',
+      source: 'group_fill',
+      baseRevision: null,
+      writeSet: [{ kind: 'all' }],
+      runCommit: async (fn: any) => fn(),
+      assertFresh: vi.fn(),
+    } as any);
+
+    const cases: Array<{ label: string; tagData: Record<string, any>; extraMsgFields?: Record<string, any> }> = [
+      {
+        label: '手动重填清理留下的空壳（非 demoted_template_only_root）',
+        tagData: {
+          _acu_storage_version: 2,
+          storageFrame: { version: 2, logEntries: [] },
+          recoveryBackup: {
+            version: 1,
+            createdAt: 1,
+            recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+            sourceMessageIndex: 0,
+            storageFrame: makeFullFrame(headerOnlyData, 'init', 1),
+          },
+        },
+      },
+      {
+        label: '带 headRevision 的空壳帧',
+        tagData: {
+          _acu_storage_version: 2,
+          storageFrame: { version: 2, headRevision: 'rev-leftover', logEntries: [] },
+          recoveryBackup: {
+            version: 1,
+            createdAt: 1,
+            recoveryKind: 'demoted_template_only_root',
+            sourceMessageIndex: 0,
+            storageFrame: makeFullFrame(headerOnlyData, 'init', 1),
+          },
+        },
+      },
+      {
+        label: '带 logEntries 的帧',
+        tagData: {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            logEntries: [{
+              seq: 1,
+              entryId: 'e-1',
+              createdAt: 1,
+              source: 'group_fill',
+              targetMessageIndex: 0,
+              aiFloor: 1,
+              filledSheetKeys: ['sheet_0'],
+              changedSheetKeys: ['sheet_0'],
+              groupKeys: [],
+              operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '木剑'] }],
+            }],
+          },
+          recoveryBackup: {
+            version: 1,
+            createdAt: 1,
+            recoveryKind: 'demoted_template_only_root',
+            sourceMessageIndex: 0,
+            storageFrame: makeFullFrame(headerOnlyData, 'init', 1),
+          },
+        },
+      },
+      {
+        label: '混有旧版 V1 顶层表格数据的空壳帧',
+        tagData: {
+          _acu_storage_version: 2,
+          storageFrame: { version: 2, logEntries: [] },
+          recoveryBackup: {
+            version: 1,
+            createdAt: 1,
+            recoveryKind: 'demoted_template_only_root',
+            sourceMessageIndex: 0,
+            storageFrame: makeFullFrame(headerOnlyData, 'init', 1),
+          },
+        },
+        extraMsgFields: {
+          TavernDB_ACU_IndependentData: { sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '旧版木剑']]) },
+        },
+      },
+    ];
+
+    for (const item of cases) {
+      h.state.chat = [
+        { is_user: false, mes: 'AI 1', ...(item.extraMsgFields || {}), TavernDB_ACU_IsolatedData: { '': item.tagData } },
+        { is_user: false, mes: 'AI 2' },
+      ];
+      expect(isDemotedTemplateOnlyEmptyShellChatV2_ACU(h.state.chat, ''), item.label).toBe(false);
+      const probe = await persistTableMutationLogV2_ACU({
+        targetMessageIndex: 1,
+        source: 'group_fill',
+        afterData: headerOnlyData,
+        operations: [],
+        filledSheetKeys: ['sheet_0'],
+        candidateChangedSheetKeys: ['sheet_0'],
+        isolationKey: '',
+        strictSave: true,
+        assumeCommitLock: true,
+        transactionContext: makeTx(),
+      });
+      expect(probe.saved, item.label).toBe(false);
+      expect(probe.error, item.label).not.toContain('Please run V2 recovery diagnostics');
+    }
   });
 
   it('真实链路：有实质无锚点内容且含旧恢复备份（recoverable_from_recovery_backup），取消零写入，确认后重建并通过真实复检', async () => {

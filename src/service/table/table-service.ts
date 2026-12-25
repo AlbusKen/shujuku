@@ -23,7 +23,7 @@ import { deleteAllGeneratedEntries_ACU } from '../worldbook/pipeline';
 import { consumeLastMergeSourceInventory_ACU, mergeAllIndependentTables_ACU, mergeAllIndependentTablesLegacyV1_ACU } from '../runtime/helpers-remaining';
 import { readIsolatedTagData_ACU, readLegacyIndependentData_ACU, isLegacyMatchForIsolation_ACU } from '../../data/repositories/chat-message-data-repo';
 import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
-import { persistTableMutationLogV2_ACU, type ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-persist';
+import { isDemotedTemplateOnlyEmptyShellChatV2_ACU, persistTableMutationLogV2_ACU, type ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-persist';
 import { migrateLegacyStorageToV2OnLoad_ACU } from './storage-v2-migration';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableCheckpointV2_ACU, TableMutationOperationV2_ACU, TableMutationSourceV2_ACU, TableWriteConflictUnitV2_ACU } from './storage-frame-v2-types';
 import type { TableWriteTransactionContext_ACU } from './table-write-transaction';
@@ -293,7 +293,11 @@ async function persistTablesToChatMessageWithLockOption_ACU(
     // empty 只表示聊天里还没有 V2 帧。首次真实填表才剥 operations、写 init 快照。
     // Checkpoint 恢复/导入同样会在 clear 之后走到 empty，但必须保留 data_replace，
     // 否则落盘只剩 reason=init、logEntries=[]，F5 一旦剥空 checkpoint.data 就无法回放。
-    const treatAsEmptyBootstrap = strategy.mode === 'empty' && persistSource !== 'import';
+    const isDemotedTemplateEmptyShell = strategy.mode === 'v2' && isDemotedTemplateOnlyEmptyShellChatV2_ACU(chat, currentIsolationKey, {
+      enabled: settings_ACU.dataIsolationEnabled,
+      code: settings_ACU.dataIsolationCode,
+    });
+    const treatAsEmptyBootstrap = (strategy.mode === 'empty' || isDemotedTemplateEmptyShell) && persistSource !== 'import';
     const persistedOperations = treatAsEmptyBootstrap ? [] : operations;
     const persistV2InTransaction = async (transactionContext: TableWriteTransactionContext_ACU) => {
       const result = await persistTableMutationLogV2_ACU({

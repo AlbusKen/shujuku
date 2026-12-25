@@ -91,7 +91,7 @@ export function resolveTableApiPresetOverride_ACU(tableName: any): string {
     return (typeof preset === 'string' && preset.trim()) ? preset.trim() : '';
 }
 import { checkIfFirstTimeInit_ACU, ensureLegacyStorageMigratedBeforeWrite_ACU } from './table-service';
-import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, buildReplacementPurgedCandidateChat_ACU, collectV2FullCheckpointIndices_ACU, hasAnyV2Checkpoint_ACU } from './storage-frame-v2-persist';
+import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, buildReplacementPurgedCandidateChat_ACU, collectV2FullCheckpointIndices_ACU, hasAnyV2Checkpoint_ACU, isDemotedTemplateOnlyEmptyShellChatV2_ACU } from './storage-frame-v2-persist';
 import { parseAndApplyTableEditsToData_ACU, prepareAIInput_ACU } from '../ai/prompt-builder';
 import {
     extractTableEditTagContent_ACU,
@@ -5090,22 +5090,29 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
             return { ok: false, error: multiRootError };
         }
     }
-    // 复核项 3：空壳帧 { version: 2, logEntries: [] } 不算损坏、不得弹出「从旧备份还原」；
-    // 但 persistTableMutationLogV2_ACU 会拒绝在无锚点既有 V2 帧上隐式创建迁移存档点，
-    // 故对空壳帧在调用 AI 前停止并明确说明原因（skipRecovery: true）。
+    // 复核项 3：与 persist / table-service 共用唯一判定 isDemotedTemplateOnlyEmptyShellChatV2_ACU：
+    // - 严格来自 demoted_template_only_root 的干净空壳聊天：按新聊天建立 init 存档点，放行追平；
+    // - 存在无锚点实质回放内容：走就地恢复流程（从旧备份还原等会按规则弹窗）；
+    // - 其他来源空壳（如手动重填清理遗留）：落盘会被拒绝，调用 AI 前停止且不弹旧备份还原。
     const hasFrames = chat.some(message => message && !message.is_user && isV2TagData_ACU(readIsolatedTagData_ACU(message, isolationKey)));
     if (hasFrames && !hasAnyV2Checkpoint_ACU(chat, isolationKey)) {
-        if (hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey)) {
+        if (isDemotedTemplateOnlyEmptyShellChatV2_ACU(chat, isolationKey, {
+            enabled: Boolean(settings_ACU?.dataIsolationEnabled),
+            code: String(settings_ACU?.dataIsolationCode || ''),
+        })) {
+            // 放行：首次追平写入将经 table-service + persist 建立唯一 init 完整存档点。
+        } else if (hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey)) {
             return {
                 ok: false,
                 error: '追平前检测到当前隔离域存在无锚点的实质 V2 历史记录且缺少检查点锚点，无法直接写入。',
             };
+        } else {
+            return {
+                ok: false,
+                skipRecovery: true,
+                error: '当前聊天仅保留无锚点的空 V2 历史帧（非正常模板降级空壳），直接追平在落盘阶段会被拒绝隐式建立基线；已停止本次追平且未调用 AI、未改动原记录。请先执行手动重填或先到「数据管理」页导出原始数据帧备份后再排查。',
+            };
         }
-        return {
-            ok: false,
-            skipRecovery: true,
-            error: '当前聊天仅保留已降级的空 V2 历史帧（尚无正式检查点锚点），直接追平在落盘阶段会被拒绝隐式建立基线；已停止本次追平且未调用 AI、未改动原记录。请先执行手动重填或重新初始化表格基线后再追平。',
-        };
     }
 
     const candidate = buildReplacementPurgedCandidateChat_ACU(chat, isolationKey, plannedIndices, selectedSheetKeys);
