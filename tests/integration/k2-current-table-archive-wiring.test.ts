@@ -985,6 +985,11 @@ describe('K2 自然复现与换模板 / 可视化保存 / 手动填表 / 手动�
       aiMsg({ version: 2, headRevision: null, logEntries: [] }),
       { is_user: false, mes: 'AI 回复 2' },
     ];
+    setCurrentChatTemplateScopeState_ACU({
+      mode: 'chat_override',
+      presetName: '当前聊天模板',
+      templateStr: JSON.stringify(makeTableData([])),
+    }, { isolationKey: '' });
     h.state.currentJsonTableData = makeTableData([]);
     const processBatchClean = vi.fn(async () => ({ success: true }));
     const cleanZeroRootResult = await orchestrateManualUpdate_ACU(['sheet_0'], processBatchClean, async () => {
@@ -1047,6 +1052,82 @@ describe('K2 自然复现与换模板 / 可视化保存 / 手动填表 / 手动�
     expect(processBatchCorrupt).not.toHaveBeenCalled();
     expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
     expect(JSON.stringify(h.state.chat)).toBe(chatBeforeCorrupt);
+  });
+
+  it('手动重填遇到零根但存在无法读出的表格历史痕迹时，保持拦截且零写入（K3）', async () => {
+    h.state.chat = [
+      aiMsg({
+        version: 2,
+        headRevision: 'rev-orphan-log',
+        logEntries: [{
+          seq: 1,
+          entryId: 'orphan-inc-1',
+          createdAt: 2,
+          source: 'ai_update',
+          operations: [{
+            kind: 'row_insert',
+            sheetKey: 'sheet_0',
+            rowId: '99',
+            row: ['99', '无法脱离基底回放的孤儿增量'],
+          }],
+        }],
+      }),
+    ];
+    setCurrentChatTemplateScopeState_ACU({
+      mode: 'chat_override',
+      presetName: '当前聊天模板',
+      templateStr: JSON.stringify(makeTableData([])),
+    }, { isolationKey: '' });
+    h.state.currentJsonTableData = makeTableData([]);
+    const chatBeforeOrphanLog = JSON.stringify(h.state.chat);
+    const processBatchOrphanLog = vi.fn(async () => ({ success: true }));
+    const orphanLogRefill = await orchestrateManualUpdate_ACU(['sheet_0'], processBatchOrphanLog, async () => {
+      await h.refreshMergedDataAndNotify();
+    }, { clearBeforeUpdate: true });
+    expect(orphanLogRefill.success).toBe(false);
+    expect(orphanLogRefill.error).not.toContain('终止');
+    expect(processBatchOrphanLog).not.toHaveBeenCalled();
+    expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBeforeOrphanLog);
+  });
+
+  it('只剩带数据旧备份时：增量手动填表与手动重填两条路径都保持拦截且零写入（留给 K3）', async () => {
+    h.state.chat = [
+      {
+        is_user: false,
+        mes: '空壳帧但留有带数据的旧备份',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 10,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: {
+                version: 2,
+                checkpoint: { kind: 'full', createdAt: 10, reason: 'init', data: makeTableData([['1', '旧备份剑']]) },
+                logEntries: [],
+              },
+            },
+          },
+        },
+      },
+    ];
+    h.state.currentJsonTableData = makeTableData([]);
+    const chatBefore = JSON.stringify(h.state.chat);
+    const processBatchIncremental = vi.fn(async () => ({ success: true }));
+
+    // 增量手动填表（非 clearBeforeUpdate）：不得自动从旧备份还原，必须拦截且零写入
+    const incrementalResult = await orchestrateManualUpdate_ACU(['sheet_0'], processBatchIncremental, async () => {
+      await h.refreshMergedDataAndNotify();
+    });
+    expect(incrementalResult.success).toBe(false);
+    expect(incrementalResult.error).not.toContain('终止');
+    expect(processBatchIncremental).not.toHaveBeenCalled();
+    expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
   });
 
   it('可视化保存优先保留已有恢复计划：1 层可固化兼容历史走既有免确认恢复计划，不跳过恢复计划直接建档', async () => {

@@ -6576,35 +6576,40 @@ async function ensureManualRefillAnchorHealth_ACU(
             if (hasBlockingBackup) {
                 return 'V2 orchestrateManualUpdate:anchor_preflight 检测到零根状态且留有带数据的旧备份，需由用户选择处理方式。';
             }
-            //   2) 存在无完整存档但可独立回放的表格历史（如 replacement anchor + 增量日志，平时能正常显示）时，
-            //      须先以当前表格建立唯一完整存档（保留未选表、范围外数据与原记录备份），再执行清理与重填；
-            if (hasFrames || hasMalformedV2) {
-                if (hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey) || hasMalformedV2) {
-                    let readableWithoutTemplate = false;
-                    try {
-                        const probe = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
-                            updateRuntimeState: false,
-                            allowTemporaryTemplateBaseline: false,
-                            backgroundFixation: 'skip',
-                        });
-                        readableWithoutTemplate = Boolean(
-                            probe?.data
-                            && probe.baseKind !== 'temporary_template_baseline'
-                            && Object.keys(probe.data).some(key => key.startsWith('sheet_')),
-                        );
-                    } catch {
-                        readableWithoutTemplate = false;
-                    }
-                    if (readableWithoutTemplate) {
-                        return 'V2 orchestrateManualUpdate:anchor_preflight 检测到无完整存档但存在可读表格历史，需先建立完整存档再执行手动重填。';
-                    }
-                    //   3) 结构损坏的零根帧（容器/logEntries/checkpoint 损坏）属于 K3，不得静默覆盖；
-                    if (hasMalformedV2) {
-                        return 'V2 orchestrateManualUpdate:anchor_preflight 检测到结构损坏的零根 V2 历史记录，无法直接重填。';
-                    }
-                }
+            //   2) 结构损坏的零根帧（容器/logEntries/checkpoint 损坏）属于 K3，不得静默覆盖；
+            if (hasMalformedV2) {
+                return 'V2 orchestrateManualUpdate:anchor_preflight 检测到结构损坏的零根 V2 历史记录，无法直接重填。';
             }
-            //   4) 其余无完整存档、无旧备份、无独立可读基底、结构正常的零根状态属于手动重填清理后的
+            //   3) 存在无完整存档的表格历史痕迹（logEntries/perSheetCheckpoints/sheetTimelineEvents/
+            //      manualRefillProgress/headRevision）：
+            //      - 若能脱离模板独立回放，须先以当前表格建立唯一完整存档（保留未选表、范围外数据与原记录备份）；
+            //      - 若存在历史痕迹却无法读出或试读回放抛错，属于 K3，必须保持拦截且零写入，不得清理覆盖为空根；
+            if (hasFrames && hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey)) {
+                let readableWithoutTemplate = false;
+                let probeErrorText = '';
+                try {
+                    const probe = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+                        updateRuntimeState: false,
+                        allowTemporaryTemplateBaseline: false,
+                        backgroundFixation: 'skip',
+                    });
+                    readableWithoutTemplate = Boolean(
+                        probe?.data
+                        && probe.baseKind !== 'temporary_template_baseline'
+                        && Object.keys(probe.data).some(key => key.startsWith('sheet_')),
+                    );
+                } catch (error) {
+                    readableWithoutTemplate = false;
+                    probeErrorText = error instanceof Error ? error.message : String(error || '');
+                }
+                if (readableWithoutTemplate) {
+                    return 'V2 orchestrateManualUpdate:anchor_preflight 检测到无完整存档但存在可读表格历史，需先建立完整存档再执行手动重填。';
+                }
+                return probeErrorText
+                    ? `V2 orchestrateManualUpdate:anchor_preflight 检测到存在表格历史痕迹但无法读出（${probeErrorText}），无法直接重填。`
+                    : 'V2 orchestrateManualUpdate:anchor_preflight 检测到存在表格历史痕迹但无法读出有效表格，无法直接重填。';
+            }
+            //   4) 其余无完整存档、无旧备份、无未锚定历史痕迹、结构正常的空壳帧属于手动重填清理后的
             //      合法零根中间态，放行由 clearBeforeUpdate 建立模板临时根并重填。
             return null;
         }
@@ -6711,7 +6716,7 @@ async function ensureManualRefillAnchorHealth_ACU(
                 prepareErr instanceof Error ? prepareErr.message : (prepareErr ? String(prepareErr) : undefined),
             );
         }
-        if (summary.requiresConfirmation || (!options.checkZeroRoot && summary.status === 'recoverable_from_recovery_backup')) {
+        if (requiresUserConfirmationForInPlaceV2Recovery_ACU(summary)) {
             logWarn_ACU('[ManualUpdate] 锚点自动收敛不可行（需人工确认）：', summary.status, summary.message);
             return { blockedError: formatBlockedError({ type: 'requires_confirmation', summary }), healed: false, rewriteState };
         }
@@ -7934,6 +7939,7 @@ export async function orchestrateManualUpdate_ACU(
                         skipWriteTargetAdmission: manualRefillEnabled,
                         // 范围内旧增量已在预清理中删除，提交时无需再做增量替换。
                         replaceExistingIncremental: false,
+                        ...(manualRefillEnabled ? { syncAfterCommit: false } : {}),
                         ...(manualRefillSession ? {
                             buildManualRefillSession: (bucket) => buildNextManualRefillSessionSnapshot_ACU(manualRefillSession!, bucket),
                             onManualRefillSessionPersisted: (persistedSession) => {
