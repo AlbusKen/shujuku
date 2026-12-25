@@ -229,6 +229,11 @@ interface InternalSheetTracker_ACU {
   sheetName: string;
   visibility: V2PerSheetVisibility_ACU;
   lastUsableData: Sheet_ACU | null;
+  /**
+   * 逻辑表占位快照：完好活跃表与 activeHealthyState 同步，冻结活跃表保留冻结前的
+   * orderNo/别名/表结构以维持统一逻辑表视图占位，隐藏表保留隐藏快照。
+   */
+  logicalSheet: Sheet_ACU | null;
   lastUsableMessageIndex?: number;
   lastUsableAiFloor?: number;
   broken: boolean;
@@ -464,9 +469,10 @@ function attributeSqlStatements_ACU(
 
 function attributeOperationForScan_ACU(
   operation: unknown,
-  activeState: TableDataObject_ACU,
+  logicalActiveState: TableDataObject_ACU,
   knownSheetDefinitions: Record<string, Sheet_ACU>,
   identity: ReplayIdentityMergeContext_ACU,
+  options: { dslOrderUntrusted?: boolean } = {},
 ): { attribution: V2UnreadableRecordAttribution_ACU; sheetKeys: string[] } {
   if (!isPlainObject_ACU(operation) || typeof operation.kind !== 'string') {
     return { attribution: 'unattributable', sheetKeys: [] };
@@ -498,7 +504,7 @@ function attributeOperationForScan_ACU(
       }
       const sqlAttr = attributeSqlStatements_ACU(
         operation.statements,
-        activeState,
+        logicalActiveState,
         knownSheetDefinitions,
         identity,
         extraAliases,
@@ -515,10 +521,10 @@ function attributeOperationForScan_ACU(
         sheetKeys: keys,
       };
     }
-    return attributeSqlStatements_ACU(operation.statements, activeState, knownSheetDefinitions, identity);
+    return attributeSqlStatements_ACU(operation.statements, logicalActiveState, knownSheetDefinitions, identity);
   }
   if (kind === 'sql_batch') {
-    return attributeSqlStatements_ACU(operation.statements, activeState, knownSheetDefinitions, identity);
+    return attributeSqlStatements_ACU(operation.statements, logicalActiveState, knownSheetDefinitions, identity);
   }
   if (kind === 'table_edit_dsl') {
     if (typeof operation.text !== 'string') {
@@ -526,7 +532,10 @@ function attributeOperationForScan_ACU(
     }
     const commands = extractTableEditDslCommands_ACU(operation.text);
     if (commands.length === 0) return { attribution: 'unattributable', sheetKeys: [] };
-    const sheetKeysOrder = resolveDslReplaySheetKeys_ACU(activeState);
+    if (options.dslOrderUntrusted) {
+      return { attribution: 'unattributable', sheetKeys: [] };
+    }
+    const sheetKeysOrder = resolveDslReplaySheetKeys_ACU(logicalActiveState);
     const involved = new Set<string>();
     for (const commandLine of commands) {
       const match = commandLine.match(/^(insertRow|deleteRow|updateRow)\s*\((.*)\)$/);
@@ -994,6 +1003,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
   const records: V2UnreadableRecordEntry_ACU[] = [];
   let hasAnyV2Trace = false;
   let hasUnattributableAtOrAfterRoot = false;
+  let dslOrderUntrusted = false;
 
   const runtime: SqlReplayRuntime_ACU = {
     engine: new SqliteEngine(),
@@ -1002,6 +1012,25 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     mode: 'js_materialized',
   };
   runtime.syncBridge = new SyncBridge(runtime.engine);
+
+  /** 构建统一逻辑活跃表视图：完好活跃表 + 已冻结但仍占位的活跃表（不含隐藏表与已移除表）。 */
+  const buildLogicalActiveState = (): TableDataObject_ACU => {
+    const view: TableDataObject_ACU = {
+      mate: deepClone_ACU(activeHealthyState.mate || createDefaultMate_ACU()),
+    };
+    for (const [key, tracker] of trackers) {
+      if (tracker.visibility !== 'active') continue;
+      const healthy = activeHealthyState[key];
+      if (!tracker.broken && isPlainObject_ACU(healthy)) {
+        view[key] = healthy as Sheet_ACU;
+      } else if (tracker.logicalSheet) {
+        view[key] = tracker.logicalSheet;
+      } else if (tracker.lastUsableData) {
+        view[key] = tracker.lastUsableData;
+      }
+    }
+    return view;
+  };
 
   const ensureTracker = (sheetKey: string, initialVisibility: V2PerSheetVisibility_ACU = 'unknown'): InternalSheetTracker_ACU => {
     const resolved = redirectReplaySheetKey_ACU(identity, sheetKey);
@@ -1013,6 +1042,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         sheetName: String(known?.name || resolved),
         visibility: initialVisibility,
         lastUsableData: null,
+        logicalSheet: null,
         broken: false,
         affectedByUnattributableRecord: false,
         unreadableRecords: [],
@@ -1024,7 +1054,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     return tracker;
   };
 
-  /** 坏表或受无法归属记录波及的表在重新获得自带完整行数据的可信快照后，从该处恢复推进（坏记录仍留存明细）。 */
+  /** 坏表或受无法归属记录波及的表在重新获得完整定义的可信快照后，从该处恢复推进（坏记录仍留存明细）。 */
   const unfreezeTrackerForCompleteRecovery = (tracker: InternalSheetTracker_ACU): void => {
     tracker.broken = false;
     tracker.affectedByUnattributableRecord = false;
@@ -1043,8 +1073,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       if (tracker.broken) continue;
       tracker.visibility = 'active';
       tracker.sheetName = String(sheet.name || tracker.sheetName || key);
-      tracker.lastUsableData = deepClone_ACU(sheet);
-      knownSheetDefinitions[key] = deepClone_ACU(sheet);
+      const cloned = deepClone_ACU(sheet);
+      tracker.lastUsableData = cloned;
+      tracker.logicalSheet = deepClone_ACU(cloned);
+      knownSheetDefinitions[key] = deepClone_ACU(cloned);
       if (updateFloor && (!updateFloor.targetKeys || updateFloor.targetKeys.has(key))) {
         tracker.lastUsableMessageIndex = updateFloor.messageIndex;
         tracker.lastUsableAiFloor = updateFloor.aiFloor;
@@ -1064,6 +1096,9 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         targetTracker.lastUsableMessageIndex = fromTracker.lastUsableMessageIndex;
         targetTracker.lastUsableAiFloor = fromTracker.lastUsableAiFloor;
       }
+      if (!targetTracker.logicalSheet && fromTracker.logicalSheet) {
+        targetTracker.logicalSheet = fromTracker.logicalSheet;
+      }
       if (fromTracker.broken && !targetTracker.broken) {
         targetTracker.broken = true;
         targetTracker.missingFromMessageIndex = fromTracker.missingFromMessageIndex;
@@ -1076,7 +1111,39 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     }
   };
 
-  const recordBadEntry = (entry: V2UnreadableRecordEntry_ACU): void => {
+  const doesBadEntryInvalidateDslOrder = (
+    entry: V2UnreadableRecordEntry_ACU,
+    invalidatesDslOrder?: boolean,
+  ): boolean => {
+    if (entry.scope !== 'at_or_after_root') return false;
+    if (invalidatesDslOrder) return true;
+    if (entry.attribution === 'unattributable') return true;
+    if (
+      entry.artifactKind === 'isolated_container'
+      || entry.artifactKind === 'isolation_slot'
+      || entry.artifactKind === 'storage_frame'
+      || entry.artifactKind === 'full_checkpoint'
+      || entry.artifactKind === 'per_sheet_checkpoint'
+      || entry.artifactKind === 'sheet_timeline_event'
+      || entry.artifactKind === 'log_entry'
+    ) {
+      return true;
+    }
+    if (
+      entry.operationKind === 'data_replace'
+      || entry.operationKind === 'sheet_replace'
+      || entry.operationKind === 'sheet_schema_migrate'
+      || entry.operationKind === 'meta_update'
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const recordBadEntry = (
+    entry: V2UnreadableRecordEntry_ACU,
+    options?: { invalidatesDslOrder?: boolean },
+  ): void => {
     records.push(entry);
     if (entry.scope === 'before_root') {
       for (const rawKey of entry.sheetKeys) {
@@ -1088,12 +1155,21 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       return;
     }
 
+    if (doesBadEntryInvalidateDslOrder(entry, options?.invalidatesDslOrder)) {
+      dslOrderUntrusted = true;
+    }
+
     if (entry.attribution === 'unattributable') {
       if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
       hasUnattributableAtOrAfterRoot = true;
       for (const tracker of trackers.values()) {
         tracker.affectedByUnattributableRecord = true;
         if (!tracker.broken) {
+          if (isPlainObject_ACU(activeHealthyState[tracker.sheetKey])) {
+            const snapshot = deepClone_ACU(activeHealthyState[tracker.sheetKey] as Sheet_ACU);
+            tracker.lastUsableData = snapshot;
+            tracker.logicalSheet = deepClone_ACU(snapshot);
+          }
           tracker.broken = true;
           tracker.missingFromMessageIndex = entry.messageIndex;
           tracker.missingFromAiFloor = entry.aiFloor;
@@ -1106,8 +1182,8 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       return;
     }
 
-    // single_sheet / multi_sheet 根后损坏：仅冻结受影响表，其他表保持推进。
-    // activeHealthyState 与各表 lastUsableData 均已在最近一次成功操作/导出后同步，无需二次导出。
+    // single_sheet / multi_sheet 根后损坏：仅冻结受影响表，其他表保持推进；
+    // 冻结表从 activeHealthyState 移除，但保留在 trackers.logicalSheet 中继续占位。
     let removedAnyActive = false;
     for (const rawKey of entry.sheetKeys) {
       const sheetKey = redirectReplaySheetKey_ACU(identity, rawKey);
@@ -1117,8 +1193,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       }
       if (!tracker.broken) {
         if (isPlainObject_ACU(activeHealthyState[sheetKey])) {
-          tracker.lastUsableData = deepClone_ACU(activeHealthyState[sheetKey] as Sheet_ACU);
-          tracker.sheetName = String((activeHealthyState[sheetKey] as Sheet_ACU).name || tracker.sheetName || sheetKey);
+          const snapshot = deepClone_ACU(activeHealthyState[sheetKey] as Sheet_ACU);
+          tracker.lastUsableData = snapshot;
+          tracker.logicalSheet = deepClone_ACU(snapshot);
+          tracker.sheetName = String(snapshot.name || tracker.sheetName || sheetKey);
         }
         tracker.broken = true;
         tracker.missingFromMessageIndex = entry.messageIndex;
@@ -1168,8 +1246,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       if (tracker.broken) continue;
       tracker.visibility = 'active';
       tracker.sheetName = String(sheet.name || tracker.sheetName || key);
-      tracker.lastUsableData = deepClone_ACU(sheet);
-      knownSheetDefinitions[key] = deepClone_ACU(sheet);
+      const cloned = deepClone_ACU(sheet);
+      tracker.lastUsableData = cloned;
+      tracker.logicalSheet = deepClone_ACU(cloned);
+      knownSheetDefinitions[key] = deepClone_ACU(cloned);
       if (targetSet.size === 0 || targetSet.has(key)) {
         tracker.lastUsableMessageIndex = messageIndex;
         tracker.lastUsableAiFloor = aiFloor;
@@ -1286,6 +1366,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       tracker.visibility = 'hidden';
       tracker.sheetName = String(hidden.data.name || hiddenKey);
       tracker.lastUsableData = deepClone_ACU(hidden.data);
+      tracker.logicalSheet = deepClone_ACU(hidden.data);
       tracker.lastUsableMessageIndex = hidden.messageIndex;
       tracker.lastUsableAiFloor = hidden.aiFloor;
       tracker.hideSourcePresetName = hidden.hideSourcePresetName;
@@ -1358,6 +1439,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         tracker.visibility = 'active';
         tracker.sheetName = String(validated.sheet.name || sheetKey);
         tracker.lastUsableData = deepClone_ACU(validated.sheet);
+        tracker.logicalSheet = deepClone_ACU(validated.sheet);
         tracker.lastUsableMessageIndex = baseMessageIndex;
         tracker.lastUsableAiFloor = baseAiFloor;
       }
@@ -1430,6 +1512,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         tracker.visibility = 'hidden';
         tracker.sheetName = String(checkpoint.data.name || tracker.sheetName || resolvedKey);
         tracker.lastUsableData = deepClone_ACU(checkpoint.data);
+        tracker.logicalSheet = deepClone_ACU(checkpoint.data);
         tracker.lastUsableMessageIndex = messageIndex;
         tracker.lastUsableAiFloor = aiFloor;
         tracker.lastTimelineMessageIndex = messageIndex;
@@ -1470,6 +1553,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       tracker.visibility = 'active';
       tracker.sheetName = String(incoming.name || tracker.sheetName || resolvedKey);
       tracker.lastUsableData = deepClone_ACU(incoming);
+      tracker.logicalSheet = deepClone_ACU(incoming);
       tracker.lastUsableMessageIndex = messageIndex;
       tracker.lastUsableAiFloor = aiFloor;
       knownSheetDefinitions[resolvedKey] = deepClone_ACU(incoming);
@@ -1693,6 +1777,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 tracker.visibility = 'active';
                 tracker.sheetName = String(validated.sheet.name || resolvedKey);
                 tracker.lastUsableData = deepClone_ACU(validated.sheet);
+                tracker.logicalSheet = deepClone_ACU(validated.sheet);
                 tracker.lastUsableMessageIndex = messageIndex;
                 tracker.lastUsableAiFloor = aiFloor;
                 knownSheetDefinitions[resolvedKey] = deepClone_ACU(validated.sheet);
@@ -1714,17 +1799,20 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
               continue;
             }
 
+            const logicalActiveState = buildLogicalActiveState();
             const attribution = attributeOperationForScan_ACU(
               operation,
-              activeHealthyState,
+              logicalActiveState,
               knownSheetDefinitions,
               identity,
+              { dslOrderUntrusted },
             );
 
             if (attribution.attribution === 'unattributable') {
               const anySheetBroken = [...trackers.values()].some(t => t.broken);
               if (!hasUnattributableAtOrAfterRoot
                 && !anySheetBroken
+                && !dslOrderUntrusted
                 && (opKind === 'sql_batch' || opKind === 'table_edit_dsl')) {
                 try {
                   if (opKind !== 'sql_batch' && runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
@@ -1774,7 +1862,9 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 operationKind: opKind,
                 reason: opKind === 'unknown'
                   ? 'operation 缺少有效 kind，无法判断归属表'
-                  : `操作 ${opKind} 无法确定归属表，不能保证其他表完好`,
+                  : (opKind === 'table_edit_dsl' && dslOrderUntrusted
+                    ? '此前存在可能改变表增删或顺序的损坏记录，table_edit_dsl 表下标已不可信，不能保证其他表完好'
+                    : `操作 ${opKind} 无法确定归属表，不能保证其他表完好`),
               });
               continue;
             }
@@ -1867,24 +1957,53 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             }
 
             try {
-              await applyTableOperationV2_ACU(
-                activeHealthyState,
-                operation,
-                runtime,
-                headerOnlyTemplate,
-                undefined,
-                undefined,
-                identity,
-              );
-              if (isSqlOp) {
-                syncAndCommitAfterSqlOp(messageIndex, aiFloor, targetKeys);
-              } else {
-                syncIdentityRedirectsOnTrackers();
+              if (opKind === 'table_edit_dsl') {
+                // 按含冻结表的逻辑活跃表视图执行 DSL，确保表下标与原始顺序一致，
+                // 仅回写完好目标表，绝不将冻结表放回 activeHealthyState。
+                const dslCandidate = deepClone_ACU(buildLogicalActiveState());
+                await applyTableOperationV2_ACU(
+                  dslCandidate,
+                  operation,
+                  runtime,
+                  headerOnlyTemplate,
+                  undefined,
+                  undefined,
+                  identity,
+                );
                 const updatedTargetSet = new Set(targetKeys.map(k => redirectReplaySheetKey_ACU(identity, k)));
+                for (const key of updatedTargetSet) {
+                  const tracker = trackers.get(key);
+                  if (tracker?.broken) continue;
+                  const updatedSheet = dslCandidate[key];
+                  if (isPlainObject_ACU(updatedSheet)) {
+                    activeHealthyState[key] = deepClone_ACU(updatedSheet as Sheet_ACU);
+                  }
+                }
+                syncIdentityRedirectsOnTrackers();
                 syncTrackersFromState(activeHealthyState, { messageIndex, aiFloor, targetKeys: updatedTargetSet });
+              } else {
+                await applyTableOperationV2_ACU(
+                  activeHealthyState,
+                  operation,
+                  runtime,
+                  headerOnlyTemplate,
+                  undefined,
+                  undefined,
+                  identity,
+                );
+                if (isSqlOp) {
+                  syncAndCommitAfterSqlOp(messageIndex, aiFloor, targetKeys);
+                } else {
+                  syncIdentityRedirectsOnTrackers();
+                  const updatedTargetSet = new Set(targetKeys.map(k => redirectReplaySheetKey_ACU(identity, k)));
+                  syncTrackersFromState(activeHealthyState, { messageIndex, aiFloor, targetKeys: updatedTargetSet });
+                }
               }
             } catch (error) {
               if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
+              const isStructuralSqlFailure = isSqlOp
+                && Array.isArray((operation as any).statements)
+                && (operation as any).statements.some((stmt: unknown) => /^\s*(CREATE|ALTER|DROP|RENAME)\b/i.test(String(stmt ?? '')));
               recordBadEntry({
                 messageIndex,
                 aiFloor,
@@ -1896,7 +2015,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 operationIndex,
                 operationKind: opKind,
                 reason: getErrorReason_ACU(error),
-              });
+              }, { invalidatesDslOrder: isStructuralSqlFailure });
             }
           }
         } else if (rawPatches !== undefined) {
@@ -1990,6 +2109,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   nextTracker.visibility = 'active';
                   nextTracker.sheetName = String((updated as Sheet_ACU).name || nextTracker.sheetName || patchKey);
                   nextTracker.lastUsableData = deepClone_ACU(updated as Sheet_ACU);
+                  nextTracker.logicalSheet = deepClone_ACU(updated as Sheet_ACU);
                   nextTracker.lastUsableMessageIndex = messageIndex;
                   nextTracker.lastUsableAiFloor = aiFloor;
                   knownSheetDefinitions[patchKey] = deepClone_ACU(updated as Sheet_ACU);
@@ -2038,6 +2158,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       sheetName: String(knownSheetDefinitions[resolved]?.name || resolved),
       visibility: isHidden ? 'hidden' as const : 'unknown' as const,
       lastUsableData: null,
+      logicalSheet: null,
       broken: true,
       missingFromMessageIndex: preRootBads[0].messageIndex,
       missingFromAiFloor: preRootBads[0].aiFloor,

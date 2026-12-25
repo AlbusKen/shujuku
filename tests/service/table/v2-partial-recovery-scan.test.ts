@@ -2090,3 +2090,317 @@ describe('K3A 四：无坏记录对照用例（与 loadTableStateFromFramesV2Det
     expect(diag.sheetsByKey.sheet_tmp).toBeUndefined();
   });
 });
+
+describe('K3A 复核阻断 B2：DSL 下标按含冻结表的逻辑顺序解析且结构损坏后不信任下标', () => {
+  beforeEach(resetHarness);
+
+  it('B2a：冻结表之后的 DSL 命令命中冻结表下标时，绝不串写进后续完好表', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSheet('任务', [['1', '主线1']], { uid: 'quest', orderNo: 1 }),
+            sheet_2: makeSheet('角色', [['1', '勇者']], { uid: 'hero', orderNo: 2 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2a-corrupt-sheet1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'corrupt' as any },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2a-dsl-hit-frozen',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            { kind: 'table_edit_dsl', text: 'insertRow(1, {"0":"脏任务写入"})' },
+          ],
+        }],
+      }),
+    ];
+
+    const result = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(result.scan.unreadableRecordCount).toBe(1);
+    expect(result.scan.canGuaranteeOtherSheetsIntact).toBe(true);
+    expect(result.completeSheetKeys).toEqual(['sheet_0', 'sheet_2']);
+    expect(result.partialSheetKeys).toEqual(['sheet_1']);
+    expect(result.sheetsByKey.sheet_2.data?.content).toEqual([['row_id', '名称'], ['1', '勇者']]);
+    expect(result.sheetsByKey.sheet_2.lastUsableMessageIndex).toBe(0);
+    expect(result.sheetsByKey.sheet_1).toMatchObject({
+      status: 'partial',
+      lastUsableMessageIndex: 0,
+      missingFromMessageIndex: 1,
+    });
+  });
+
+  it('B2b：冻结表占位后，DSL 只命中完好表（包括冻结表之后的下标）时写到正确的表', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSheet('任务', [['1', '主线1']], { uid: 'quest', orderNo: 1 }),
+            sheet_2: makeSheet('角色', [['1', '勇者']], { uid: 'hero', orderNo: 2 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2b-corrupt-sheet1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'corrupt' as any },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2b-dsl-hit-healthy',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0', 'sheet_2'],
+          changedSheetKeys: ['sheet_0', 'sheet_2'],
+          operations: [
+            { kind: 'table_edit_dsl', text: 'insertRow(0, {"0":"银剑"})\ninsertRow(2, {"0":"法师"})' },
+          ],
+        }],
+      }),
+    ];
+
+    const result = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(result.scan.unreadableRecordCount).toBe(1);
+    expect(result.completeSheetKeys).toEqual(['sheet_0', 'sheet_2']);
+    expect(result.partialSheetKeys).toEqual(['sheet_1']);
+    expect(result.sheetsByKey.sheet_0.data?.content.map(r => r[1])).toEqual(['名称', '铁剑', '银剑']);
+    expect(result.sheetsByKey.sheet_0.lastUsableMessageIndex).toBe(2);
+    expect(result.sheetsByKey.sheet_2.data?.content.map(r => r[1])).toEqual(['名称', '勇者', '法师']);
+    expect(result.sheetsByKey.sheet_2.lastUsableMessageIndex).toBe(2);
+    expect(result.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '主线1']]);
+  });
+
+  it('B2c：DSL 同时命中冻结表与完好表时，按多表规则同时冻结且不写入完好表', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSheet('任务', [['1', '主线1']], { uid: 'quest', orderNo: 1 }),
+            sheet_2: makeSheet('角色', [['1', '勇者']], { uid: 'hero', orderNo: 2 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2c-corrupt-sheet1',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'corrupt' as any },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2c-dsl-mixed',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1', 'sheet_2'],
+          changedSheetKeys: ['sheet_1', 'sheet_2'],
+          operations: [
+            { kind: 'table_edit_dsl', text: 'insertRow(1, {"0":"坏表任务"})\ninsertRow(2, {"0":"不应写入角色"})' },
+          ],
+        }],
+      }),
+    ];
+
+    const result = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(result.scan.unreadableRecordCount).toBe(2);
+    expect(result.scan.records[1]).toMatchObject({
+      messageIndex: 2,
+      aiFloor: 3,
+      attribution: 'multi_sheet',
+      sheetKeys: ['sheet_1', 'sheet_2'],
+      operationKind: 'table_edit_dsl',
+    });
+    expect(result.completeSheetKeys).toEqual(['sheet_0']);
+    expect(result.partialSheetKeys).toEqual(['sheet_1', 'sheet_2']);
+    expect(result.sheetsByKey.sheet_2).toMatchObject({
+      status: 'partial',
+      lastUsableMessageIndex: 0,
+      missingFromMessageIndex: 2,
+    });
+    expect(result.sheetsByKey.sheet_2.data?.content).toEqual([['row_id', '名称'], ['1', '勇者']]);
+  });
+
+  it('B2d：坏的整表替换或坏的结构事件导致表增删/顺序不可信后，DSL 不得据此写入任何完好表', async () => {
+    // 场景 1：坏的 sheet_replace 之后
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSheet('任务', [['1', '主线1']], { uid: 'quest', orderNo: 1 }),
+            sheet_2: makeSheet('角色', [['1', '勇者']], { uid: 'hero', orderNo: 2 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2d-bad-sheet-replace',
+          createdAt: 2,
+          source: 'manual_crud',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            { kind: 'sheet_replace', sheetKey: 'sheet_1', sheet: null as any, reason: 'manual_crud' },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2d-dsl-after-bad-replace',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [
+            { kind: 'table_edit_dsl', text: 'insertRow(0, {"0":"不可信下标写入"})' },
+          ],
+        }],
+      }),
+    ];
+
+    const resReplace = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(resReplace.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+    expect(resReplace.scan.canGuaranteeOtherSheetsIntact).toBe(false);
+    expect(resReplace.completeSheetKeys).toEqual([]);
+    expect(resReplace.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
+
+    // 场景 2：坏的 sheetTimelineEvents（结构事件）之后
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSheet('任务', [['1', '主线1']], { uid: 'quest', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_1',
+            data: null,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b2d-dsl-after-bad-timeline',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [
+            { kind: 'table_edit_dsl', text: 'insertRow(0, {"0":"结构损坏后写入"})' },
+          ],
+        }],
+      }),
+    ];
+
+    const resTimeline = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(resTimeline.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+    expect(resTimeline.scan.canGuaranteeOtherSheetsIntact).toBe(false);
+    expect(resTimeline.completeSheetKeys).toEqual([]);
+    expect(resTimeline.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
+  });
+});
