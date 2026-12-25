@@ -1437,13 +1437,13 @@ describe('K3A 复核问题复现与回归（一.1-5、二）', () => {
     ];
 
     const originalExport = SyncBridge.prototype.exportToTableData;
-    let exportCalls = 0;
     const exportSpy = vi.spyOn(SyncBridge.prototype, 'exportToTableData').mockImplementation(function (this: SyncBridge, ...args: any[]) {
-      exportCalls += 1;
-      if (exportCalls === 2) {
+      const exported = (originalExport as any).apply(this, args);
+      const questRows = exported?.sheet_1?.content;
+      if (Array.isArray(questRows) && questRows.some((row: any) => Array.isArray(row) && String(row[0]) === '3')) {
         throw new Error('模拟 SQLite 导出损坏');
       }
-      return (originalExport as any).apply(this, args);
+      return exported;
     });
 
     try {
@@ -3779,5 +3779,300 @@ describe('K3A 一并处理：DROP 冻结表移除与合法场景全字段严格�
       return out;
     };
     expect(extractFull(diag.usableActiveTableData)).toEqual(extractFull(strict!.data));
+  });
+});
+
+describe('K3A 增量复核收敛：严格回放优先与 7 项阻断回归', () => {
+  beforeEach(() => {
+    resetHarness();
+  });
+
+  it('阶段 1（严格回放优先）：阻断 5 合法历史与阻断 7 合法历史直接与严格回放完全一致，且不写回放缓存/保留隐藏表与准确楼层', async () => {
+    // 1) 阻断 5 合法历史：第 1 楼 sheet_0（1行），第 2 楼 sheet_replace 引入同名 sheet_old，第 3 楼 perSheetCheckpoints.sheet_old (manual, 1行新行)
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '勇者']], { uid: 'role_0', orderNo: 0 }),
+            sheet_keep: makeSheet('背包表', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b5-replace',
+          createdAt: 2,
+          source: 'manual_edit',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_old'],
+          changedSheetKeys: ['sheet_old'],
+          operations: [{
+            kind: 'sheet_replace',
+            sheetKey: 'sheet_old',
+            sheet: makeSheet('角色表', [['1', '勇者']], { uid: 'role_old', orderNo: 0 }),
+          }],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        perSheetCheckpoints: {
+          sheet_old: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'manual',
+            sheetKey: 'sheet_old',
+            data: makeSheet('角色表', [['2', '法师']], { uid: 'role_old', orderNo: 0 }),
+          },
+        },
+        logEntries: [],
+      }),
+    ];
+
+    const chatBefore = JSON.parse(JSON.stringify(h.chat));
+    const runtimeBefore = JSON.parse(JSON.stringify(independentTableStates_ACU));
+
+    const diagB5 = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    // 只读证明：随后在宿主聊天上跑严格回放不得命中 liveReplayCache（replayReuseCount 必须为 0）
+    const strictB5 = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+
+    expect(strictB5).not.toBeNull();
+    expect(strictB5!.metrics.replayReuseCount).toBe(0);
+    expect(h.chat).toEqual(chatBefore);
+    expect(independentTableStates_ACU).toEqual(runtimeBefore);
+    expect(h.save).not.toHaveBeenCalled();
+
+    expect(diagB5.overallStatus).toBe('all_complete');
+    expect(diagB5.scan.atOrAfterRootUnreadableCount).toBe(0);
+    expect(diagB5.sheetsByKey.sheet_0.data?.content).toEqual(strictB5!.data.sheet_0.content);
+    expect(diagB5.sheetsByKey.sheet_0.data?.content).toEqual([
+      ['row_id', '名称'],
+      ['1', '勇者'],
+      ['2', '法师'],
+    ]);
+    expect(diagB5.sheetsByKey.sheet_0.lastUsableMessageIndex).toBe(2);
+    expect(diagB5.sheetsByKey.sheet_0.lastUsableAiFloor).toBe(3);
+    // sheet_keep 仅在第 0 条消息建立，未被后续楼层修改，楼层应保持 0 (aiFloor 1)
+    expect(diagB5.sheetsByKey.sheet_keep.lastUsableMessageIndex).toBe(0);
+    expect(diagB5.sheetsByKey.sheet_keep.lastUsableAiFloor).toBe(1);
+
+    // 2) 阻断 7 合法历史：三张表且 getSortedSheetKeys_ACU 返回空（通过不匹配的 chatSheetGuide 触发对象键序回退）
+    resetHarness();
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('表A', 'tbl_z', [['1', 'A1']], { uid: 'a', orderNo: 0 }),
+            sheet_1: makeSqlSheet('表B', 'tbl_m', [['1', 'B1']], { uid: 'b', orderNo: 1 }),
+            sheet_2: makeSqlSheet('表C', 'tbl_a', [['1', 'C1']], { uid: 'c', orderNo: 2 }),
+          }),
+        },
+        logEntries: [],
+      }, {
+        // 仅含不匹配键的指导表，使 getSortedSheetKeys_ACU 返回空数组并回退 Object.keys
+        sheetGuide: {
+          sheet_unrelated_guide: { name: '无关指导表', orderNo: 0 },
+        },
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b7-op',
+          createdAt: 2,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0', 'sheet_1'],
+          changedSheetKeys: ['sheet_0', 'sheet_1'],
+          operations: [
+            {
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_0',
+              sheet: makeSqlSheet('表A', 'tbl_z', [], { uid: 'a', orderNo: 0 }),
+            },
+            {
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_1',
+              tableName: 'tbl_m',
+              statements: ["INSERT INTO tbl_m (row_id, name) VALUES (2, 'B2')"],
+            },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b7-dsl',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            { kind: 'table_edit_dsl', text: 'updateRow(2, 0, {"0":"C1改"})' },
+          ],
+        }],
+      }),
+    ];
+
+    const strictB7 = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    const diagB7 = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(strictB7).not.toBeNull();
+    expect(diagB7.overallStatus).toBe('all_complete');
+    expect(diagB7.scan.atOrAfterRootUnreadableCount).toBe(0);
+    expect(diagB7.sheetsByKey.sheet_0.data?.content).toEqual(strictB7!.data.sheet_0.content);
+    expect(diagB7.sheetsByKey.sheet_1.data?.content).toEqual(strictB7!.data.sheet_1.content);
+    expect(diagB7.sheetsByKey.sheet_2.data?.content).toEqual(strictB7!.data.sheet_2.content);
+  });
+
+  it('阶段 1（严格回放优先）：起点后有坏 storageFrame 且严格回放不报错时仍报告坏记录，不得返回 all_complete', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '木剑']], { uid: 'bag', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg('CORRUPT_STORAGE_FRAME' as any),
+    ];
+
+    // 严格回放收集帧时跳过坏帧，本身不报错
+    const strict = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(strict).not.toBeNull();
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).not.toBe('all_complete');
+    expect(diag.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(diag.scan.records[0]).toMatchObject({
+      messageIndex: 1,
+      aiFloor: 2,
+      scope: 'at_or_after_root',
+      artifactKind: 'storage_frame',
+      attribution: 'unattributable',
+    });
+  });
+
+  it('阶段 1（严格回放优先）：起点前坏记录照常列出不影响完好态，隐藏表从根前与根后 sheet_hide 保留且不与活跃表重复', async () => {
+    h.chat = [
+      // 第 0 楼（起点前）：根前隐藏表事件
+      aiMsg({
+        version: 2,
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 1,
+            reason: 'schema_change',
+            sheetKey: 'sheet_hid_pre',
+            hideSourcePresetName: '旧预设A',
+            data: makeSheet('根前隐藏表', [['1', '秘籍']], { uid: 'hid_pre', orderNo: 2 }),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+        logEntries: [],
+      }),
+      // 第 1 楼（起点前）：损坏帧
+      aiMsg('BAD_PRE_ROOT_FRAME' as any),
+      // 第 2 楼（起点）：full checkpoint
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 2,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('背包', [['1', '铁剑']], { uid: 'bag', orderNo: 0 }),
+            sheet_hid_post: makeSheet('根后隐藏表', [['1', '旧任务']], { uid: 'hid_post', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      // 第 3 楼：隐藏 sheet_hid_post 并更新 sheet_0
+      aiMsg({
+        version: 2,
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'schema_change',
+            sheetKey: 'sheet_hid_post',
+            hideSourcePresetName: '旧预设B',
+            data: makeSheet('根后隐藏表', [['1', '旧任务']], { uid: 'hid_post', orderNo: 1 }),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 3, afterSeq: 0 },
+          },
+        }],
+        logEntries: [{
+          seq: 1,
+          entryId: 'upd-bag',
+          createdAt: 3,
+          source: 'manual_edit',
+          targetMessageIndex: 3,
+          aiFloor: 4,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [{
+            kind: 'row_upsert',
+            sheetKey: 'sheet_0',
+            rowId: '2',
+            cells: ['2', '银剑'],
+          }],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).toBe('all_complete');
+    expect(diag.scan.beforeRootUnreadableCount).toBe(1);
+    expect(diag.scan.atOrAfterRootUnreadableCount).toBe(0);
+    expect(diag.completeSheetKeys.sort()).toEqual(['sheet_0', 'sheet_hid_post', 'sheet_hid_pre']);
+    expect(diag.hiddenSheetKeys.sort()).toEqual(['sheet_hid_post', 'sheet_hid_pre']);
+    expect(diag.sheetsByKey.sheet_hid_pre).toMatchObject({
+      isHidden: true,
+      status: 'complete',
+      hideSourcePresetName: '旧预设A',
+      lastUsableMessageIndex: 0,
+      lastUsableAiFloor: 1,
+    });
+    expect(diag.sheetsByKey.sheet_hid_post).toMatchObject({
+      isHidden: true,
+      status: 'complete',
+      hideSourcePresetName: '旧预设B',
+      lastUsableMessageIndex: 3,
+      lastUsableAiFloor: 4,
+    });
+    expect(Object.keys(diag.usableActiveTableData || {}).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_0']);
   });
 });

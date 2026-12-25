@@ -38,6 +38,7 @@ import {
   findLastUsableReplacementAnchor_ACU,
   getExportedSqlReplayRuntimeState_ACU,
   getReplayOrderedFrameLogEntries_ACU,
+  loadTableStateFromFramesV2Detailed_ACU,
   mergeSameNameSheetIdentitiesForReplay_ACU,
   normalizeHistoricalReplayState_ACU,
   normalizeLegacyDuplicateCheckpointState_ACU,
@@ -55,6 +56,7 @@ import {
   type ReplacementAnchor_ACU,
   type SqlReplayRuntime_ACU,
   type TableReplayBaseKindV2_ACU,
+  type TableReplayResultV2_ACU,
 } from './storage-frame-v2-replay';
 import {
   inspectIsolatedDataContainer_ACU,
@@ -257,6 +259,35 @@ interface PreRootHiddenEvidence_ACU {
 
 function deepClone_ACU<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
+}
+
+function stableSortValue_ACU(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stableSortValue_ACU);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const child = (value as Record<string, unknown>)[key];
+      if (child !== undefined) {
+        out[key] = stableSortValue_ACU(child);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function sheetChangeFingerprint_ACU(sheet: Sheet_ACU): string {
+  return JSON.stringify(stableSortValue_ACU({
+    uid: sheet.uid ?? '',
+    name: sheet.name ?? '',
+    orderNo: Number.isFinite(sheet.orderNo) ? sheet.orderNo : 0,
+    content: Array.isArray(sheet.content) ? sheet.content : [],
+    sourceData: isPlainObject_ACU(sheet.sourceData) ? sheet.sourceData : {},
+    updateConfig: isPlainObject_ACU(sheet.updateConfig) ? sheet.updateConfig : {},
+    exportConfig: isPlainObject_ACU(sheet.exportConfig) ? sheet.exportConfig : {},
+  }));
 }
 
 function isPlainObject_ACU(value: unknown): value is Record<string, any> {
@@ -1562,7 +1593,348 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       }
     }
 
-    // ── Phase 2：装载根前隐藏表 + 建立当前回放起点基底 ──
+    // ── Phase 1.5：起点及之后的结构预检 + 严格回放优先快路径 ──
+    // 先检查起点及之后的容器、数据槽、存储帧、完整存档、单表快照与日志容器结构；
+    // 严格回放收集帧时会跳过损坏帧，因此必须在结构预检通过后才能采用严格回放结果。
+    let usedStrictReplayFastPath = false;
+    if (baseKind !== 'none') {
+      let hasAtOrAfterRootStructuralIssue = false;
+      const absorbedBeforeRootBadRecords: V2UnreadableRecordEntry_ACU[] = [];
+      const timelineByMessageIndex = new Map<number, TableSheetCheckpointV2_ACU[]>();
+      const probeIdentity = createReplayIdentityMergeContext_ACU(headerOnlyTemplate);
+      const seenSheetKeysInPreCheck = new Set<string>(preRootHiddenBySheet.keys());
+      let sawDynamicSqlCreateTable = false;
+      const seedPreCheckBaseKeys = (baseObj: unknown): void => {
+        if (!isPlainObject_ACU(baseObj)) return;
+        for (const k of Object.keys(baseObj)) {
+          if (isSheetKey_ACU(k)) seenSheetKeysInPreCheck.add(k);
+        }
+      };
+      if (transitionRef) seedPreCheckBaseKeys(transitionRef.checkpoint.data);
+      else if (baseKind === 'full_checkpoint' && checkpointRef?.frame.checkpoint) seedPreCheckBaseKeys(checkpointRef.frame.checkpoint.data);
+      else if (baseKind === 'replacement_anchor' && replacementAnchorCursor) seedPreCheckBaseKeys(replacementAnchorCursor.data);
+
+      for (let messageIndex = Math.max(0, effectiveRootMessageIndex); messageIndex <= maxMessageIndex; messageIndex += 1) {
+        const message = chat[messageIndex];
+        if (!message || message.is_user) continue;
+        const aiFloor = aiFloorByMessageIndex.get(messageIndex) ?? 0;
+
+        const containerInspection = inspectIsolatedDataContainer_ACU(message);
+        if (containerInspection.status === 'corrupt') {
+          hasAnyV2Trace = true;
+          hasAtOrAfterRootStructuralIssue = true;
+          break;
+        }
+        if (containerInspection.status === 'valid') {
+          const rawTag = containerInspection.container[isolationKey];
+          if (rawTag !== undefined && rawTag !== null && !isPlainObject_ACU(rawTag)) {
+            hasAnyV2Trace = true;
+            hasAtOrAfterRootStructuralIssue = true;
+            break;
+          }
+        }
+
+        const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+        if (!isPlainObject_ACU(tagData)) continue;
+        const hasTrace = hasV2TableHistoryEvidence_ACU(tagData)
+          || tagData.storageFrame !== undefined
+          || tagData.compatTransitionCheckpoint !== undefined
+          || tagData.spv79TransitionCheckpoint !== undefined;
+        if (!hasTrace) continue;
+        hasAnyV2Trace = true;
+
+        const absorbedByTransition = Boolean(
+          transitionRef && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(messageIndex, transitionRef.checkpoint),
+        );
+        if (!isReplayableV2TagData_ACU(tagData)) {
+          if (hasV2TableHistoryEvidence_ACU(tagData) || tagData.storageFrame !== undefined) {
+            if (absorbedByTransition) {
+              absorbedBeforeRootBadRecords.push({
+                messageIndex,
+                aiFloor,
+                scope: 'before_root',
+                artifactKind: 'storage_frame',
+                attribution: 'unattributable',
+                sheetKeys: [],
+                reason: '该楼层的 V2 存储帧结构损坏，无法解析',
+              });
+              continue;
+            }
+            hasAtOrAfterRootStructuralIssue = true;
+            break;
+          }
+          continue;
+        }
+
+        const frame = tagData.storageFrame;
+        if (absorbedByTransition) continue;
+
+        if (frame.checkpoint !== undefined) {
+          const cp = frame.checkpoint as any;
+          if (!isPlainObject_ACU(cp) || cp.kind !== 'full' || !isPlainObject_ACU(cp.data)) {
+            hasAtOrAfterRootStructuralIssue = true;
+            break;
+          }
+        }
+
+        const parsedCps = parseFrameSheetCheckpointsPerRecord_ACU(frame, messageIndex, aiFloor, 'at_or_after_root', probeIdentity);
+        if (parsedCps.badRecords.length > 0) {
+          hasAtOrAfterRootStructuralIssue = true;
+          break;
+        }
+        for (const cp of parsedCps.validUntimed) seenSheetKeysInPreCheck.add(cp.sheetKey);
+        for (const cp of parsedCps.validTimeline) seenSheetKeysInPreCheck.add(cp.sheetKey);
+        if (parsedCps.validTimeline.length > 0) {
+          timelineByMessageIndex.set(messageIndex, parsedCps.validTimeline);
+        }
+
+        let entries: TableMutationLogEntryV2_ACU[] = [];
+        try {
+          entries = getReplayOrderedFrameLogEntries_ACU(frame, { warnOnRepair: false });
+        } catch {
+          hasAtOrAfterRootStructuralIssue = true;
+          break;
+        }
+
+        const isAnchorFrame = replacementAnchorCursor?.messageIndex === messageIndex;
+        for (const entry of entries) {
+          if (isAnchorFrame && entry.seq < replacementAnchorCursor!.seq) continue;
+          const rawOps = (entry as any).operations;
+          const rawPatches = (entry as any).patches;
+          if (rawOps !== undefined && !Array.isArray(rawOps)) {
+            hasAtOrAfterRootStructuralIssue = true;
+            break;
+          }
+          if (rawPatches !== undefined && !Array.isArray(rawPatches)) {
+            hasAtOrAfterRootStructuralIssue = true;
+            break;
+          }
+          if (Array.isArray(rawOps) && rawOps.length > 0) {
+            for (let opIndex = 0; opIndex < rawOps.length; opIndex += 1) {
+              if (transitionRef && !isAfterSpv79TransitionCutoff_ACU(
+                messageIndex, entry.seq, opIndex, transitionRef.checkpoint,
+              )) continue;
+              if (isAnchorFrame
+                && entry.seq === replacementAnchorCursor!.seq
+                && opIndex <= replacementAnchorCursor!.operationIndex) {
+                continue;
+              }
+              const op = rawOps[opIndex];
+              if (!isPlainObject_ACU(op) || typeof op.kind !== 'string') {
+                hasAtOrAfterRootStructuralIssue = true;
+                break;
+              }
+              if (op.kind === 'sql_sheet_batch' && !Array.isArray(op.statements)) {
+                hasAtOrAfterRootStructuralIssue = true;
+                break;
+              }
+              if (op.kind === 'table_edit_dsl' && typeof op.text !== 'string') {
+                hasAtOrAfterRootStructuralIssue = true;
+                break;
+              }
+              if (op.kind === 'data_replace' && isPlainObject_ACU(op.data)) {
+                seedPreCheckBaseKeys(op.data);
+              } else if (op.kind === 'sheet_replace' && isSheetKey_ACU(op.sheetKey)) {
+                seenSheetKeysInPreCheck.add(op.sheetKey);
+              } else if ((op.kind === 'sql_batch' || op.kind === 'sql_sheet_batch')
+                && Array.isArray(op.statements)
+                && op.statements.some((s: unknown) => /^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\b/i.test(String(s ?? '')))) {
+                sawDynamicSqlCreateTable = true;
+              } else if (op.kind === 'row_upsert' || op.kind === 'row_delete' || op.kind === 'meta_update' || op.kind === 'sheet_schema_migrate') {
+                if (!isSheetKey_ACU(op.sheetKey) || (!sawDynamicSqlCreateTable && !seenSheetKeysInPreCheck.has(op.sheetKey))) {
+                  hasAtOrAfterRootStructuralIssue = true;
+                  break;
+                }
+              }
+            }
+            if (hasAtOrAfterRootStructuralIssue) break;
+          } else if (Array.isArray(rawPatches) && rawPatches.length > 0) {
+            if (transitionRef && !isEntryAfterSpv79TransitionCutoff_ACU(
+              messageIndex, entry.seq, transitionRef.checkpoint,
+            )) continue;
+            if (isAnchorFrame && entry.seq === replacementAnchorCursor!.seq) continue;
+            for (const patch of rawPatches) {
+              if (!isPlainObject_ACU(patch) || typeof patch.kind !== 'string' || !isSheetKey_ACU(patch.sheetKey)) {
+                hasAtOrAfterRootStructuralIssue = true;
+                break;
+              }
+              if (patch.kind === 'sheet_replace') {
+                seenSheetKeysInPreCheck.add(patch.sheetKey);
+              } else if ((patch.kind === 'row_upsert' || patch.kind === 'row_delete' || patch.kind === 'meta_update')
+                && !sawDynamicSqlCreateTable
+                && !seenSheetKeysInPreCheck.has(patch.sheetKey)) {
+                hasAtOrAfterRootStructuralIssue = true;
+                break;
+              }
+            }
+            if (hasAtOrAfterRootStructuralIssue) break;
+          }
+        }
+        if (hasAtOrAfterRootStructuralIssue) break;
+      }
+
+      if (!hasAtOrAfterRootStructuralIssue) {
+        const strictChatClone = deepClone_ACU(chat);
+        const strictStartMessageIndex = transitionRef ? transitionRef.messageIndex : effectiveRootMessageIndex;
+        const replayFrameIndices = frameRefs
+          .filter(ref => ref.messageIndex >= strictStartMessageIndex && ref.messageIndex <= maxMessageIndex)
+          .map(ref => ref.messageIndex);
+        const captureSink = new Map<number, TableReplayResultV2_ACU>();
+        let strictResult: TableReplayResultV2_ACU | null = null;
+        try {
+          strictResult = await loadTableStateFromFramesV2Detailed_ACU(strictChatClone, isolationKey, {
+            updateRuntimeState: false,
+            compatibilityMode: 'disabled',
+            allowTemporaryTemplateBaseline: false,
+            backgroundFixation: 'skip',
+            maxMessageIndex,
+            captureBoundaries: replayFrameIndices,
+            captureSink,
+            onEntryApplied: () => undefined,
+          });
+        } catch {
+          strictResult = null;
+        }
+
+        if (strictResult
+          && !strictResult.compatibilityRepairs?.length
+          && !strictResult.requiresCheckpointConvergence) {
+          for (const bad of absorbedBeforeRootBadRecords) recordBadEntry(bad);
+          for (const remap of strictResult.identityMerges || []) {
+            registerReplayKeyRedirect_ACU(identity, remap.fromKey, remap.toKey);
+          }
+
+          const resolveFinalKey = (rawKey: string): string => redirectReplaySheetKey_ACU(identity, rawKey);
+          const hiddenByKey = new Map<string, PreRootHiddenEvidence_ACU>();
+          for (const [hiddenKey, hidden] of preRootHiddenBySheet) {
+            const rk = resolveFinalKey(hiddenKey);
+            hiddenByKey.set(rk, { ...hidden, sheetKey: rk, data: deepClone_ACU(hidden.data) });
+          }
+
+          const prevFingerprintByKey = new Map<string, string>();
+          const lastChangedByKey = new Map<string, { messageIndex: number; aiFloor: number }>();
+          const trustedSeenAtOrAfterRootKeys = new Set<string>();
+
+          const recordInitialBase = (baseObj: unknown, baseMsgIdx: number): void => {
+            if (!isPlainObject_ACU(baseObj)) return;
+            const baseFloor = aiFloorByMessageIndex.get(baseMsgIdx) ?? 0;
+            for (const rawKey of Object.keys(baseObj).filter(isSheetKey_ACU)) {
+              const rawSheet = baseObj[rawKey];
+              if (!isPlainObject_ACU(rawSheet)) continue;
+              const rk = resolveFinalKey(rawKey);
+              trustedSeenAtOrAfterRootKeys.add(rk);
+              hiddenByKey.delete(rk);
+              prevFingerprintByKey.set(rk, sheetChangeFingerprint_ACU(rawSheet as Sheet_ACU));
+              lastChangedByKey.set(rk, { messageIndex: baseMsgIdx, aiFloor: baseFloor });
+            }
+          };
+
+          if (transitionRef) {
+            recordInitialBase(cloneSpv79TransitionData_ACU(transitionRef.checkpoint), transitionRef.messageIndex);
+          } else if (baseKind === 'full_checkpoint' && checkpointRef?.frame.checkpoint) {
+            recordInitialBase(checkpointRef.frame.checkpoint.data, checkpointRef.messageIndex);
+          } else if (baseKind === 'replacement_anchor' && replacementAnchorCursor) {
+            recordInitialBase(replacementAnchorCursor.data, replacementAnchorCursor.messageIndex);
+          }
+
+          for (const m of replayFrameIndices) {
+            const mFloor = aiFloorByMessageIndex.get(m) ?? 0;
+            const isAnchorFrame = replacementAnchorCursor?.messageIndex === m;
+            const frameTimeline = timelineByMessageIndex.get(m) || [];
+            for (const cp of frameTimeline) {
+              if (isAnchorFrame && cp.timeline!.afterSeq < replacementAnchorCursor!.seq) continue;
+              const rk = resolveFinalKey(cp.sheetKey);
+              if (cp.timeline!.kind === 'sheet_hide') {
+                hiddenByKey.set(rk, {
+                  sheetKey: rk,
+                  data: deepClone_ACU(cp.data),
+                  messageIndex: m,
+                  aiFloor: mFloor,
+                  ...(typeof cp.hideSourcePresetName === 'string' && cp.hideSourcePresetName.trim()
+                    ? { hideSourcePresetName: cp.hideSourcePresetName }
+                    : {}),
+                  ...(typeof cp.createdAt === 'number' && Number.isFinite(cp.createdAt)
+                    ? { createdAt: cp.createdAt }
+                    : {}),
+                });
+              } else {
+                hiddenByKey.delete(rk);
+              }
+            }
+
+            const snapData = captureSink.get(m)?.data;
+            if (snapData && isPlainObject_ACU(snapData)) {
+              const presentKeys = new Set<string>();
+              for (const rawKey of Object.keys(snapData).filter(isSheetKey_ACU)) {
+                const rawSheet = snapData[rawKey];
+                if (!isPlainObject_ACU(rawSheet)) continue;
+                const rk = resolveFinalKey(rawKey);
+                presentKeys.add(rk);
+                trustedSeenAtOrAfterRootKeys.add(rk);
+                hiddenByKey.delete(rk);
+                const fp = sheetChangeFingerprint_ACU(rawSheet as Sheet_ACU);
+                if (prevFingerprintByKey.get(rk) !== fp) {
+                  prevFingerprintByKey.set(rk, fp);
+                  lastChangedByKey.set(rk, { messageIndex: m, aiFloor: mFloor });
+                }
+              }
+              for (const prevKey of [...prevFingerprintByKey.keys()]) {
+                if (!presentKeys.has(prevKey)) prevFingerprintByKey.delete(prevKey);
+              }
+            }
+          }
+
+          if (isPlainObject_ACU(strictResult.data.mate)) {
+            activeHealthyState.mate = deepClone_ACU(strictResult.data.mate) as Mate_ACU;
+          }
+          const finalActiveKeys = new Set<string>();
+          for (const [key, raw] of Object.entries(strictResult.data)) {
+            if (!isSheetKey_ACU(key) || !isPlainObject_ACU(raw)) continue;
+            finalActiveKeys.add(key);
+            hiddenByKey.delete(key);
+            const sheet = deepClone_ACU(raw as Sheet_ACU);
+            const floorInfo = lastChangedByKey.get(key) ?? {
+              messageIndex: strictStartMessageIndex,
+              aiFloor: aiFloorByMessageIndex.get(strictStartMessageIndex) ?? 0,
+            };
+            const tracker = ensureTracker(key, 'active');
+            tracker.visibility = 'active';
+            tracker.sheetName = String(sheet.name || key);
+            tracker.lastUsableData = sheet;
+            tracker.logicalSheet = deepClone_ACU(sheet);
+            tracker.lastUsableMessageIndex = floorInfo.messageIndex;
+            tracker.lastUsableAiFloor = floorInfo.aiFloor;
+            knownSheetDefinitions[key] = deepClone_ACU(sheet);
+          }
+
+          for (const [hiddenKey, hidden] of hiddenByKey) {
+            if (finalActiveKeys.has(hiddenKey)) continue;
+            const tracker = ensureTracker(hiddenKey, 'hidden');
+            tracker.visibility = 'hidden';
+            tracker.sheetName = String(hidden.data.name || hiddenKey);
+            tracker.lastUsableData = deepClone_ACU(hidden.data);
+            tracker.logicalSheet = deepClone_ACU(hidden.data);
+            tracker.lastUsableMessageIndex = hidden.messageIndex;
+            tracker.lastUsableAiFloor = hidden.aiFloor;
+            tracker.hideSourcePresetName = hidden.hideSourcePresetName;
+            tracker.lastTimelineCreatedAt = hidden.createdAt;
+            tracker.lastTimelineMessageIndex = hidden.messageIndex;
+            knownSheetDefinitions[hiddenKey] = deepClone_ACU(hidden.data);
+          }
+
+          for (const seenKey of trustedSeenAtOrAfterRootKeys) {
+            if (!finalActiveKeys.has(seenKey) && !hiddenByKey.has(seenKey)) {
+              trustedRemovedSheetKeys.add(seenKey);
+            }
+          }
+
+          usedStrictReplayFastPath = true;
+        }
+      }
+    }
+
+    // ── Phase 2：装载根前隐藏表 + 建立当前回放起点基底（仅严格回放不可直接采用时走按单表推进） ──
+    if (!usedStrictReplayFastPath) {
     for (const [hiddenKey, hidden] of preRootHiddenBySheet) {
       const tracker = ensureTracker(hiddenKey, 'hidden');
       tracker.visibility = 'hidden';
@@ -2460,6 +2832,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
     mergeLogicalSameNameIdentities('k3a-final');
     syncTrackersFromState(activeHealthyState);
+    }
   } finally {
     disposeSqlReplayRuntime_ACU(runtime);
   }
