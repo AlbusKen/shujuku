@@ -421,13 +421,46 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   const unsubscribeVectorRecall = subscribeVectorTableRecallDiagnostic_ACU(() => {
     recallVersion.value += 1;
   });
+  const scopeKey = () => JSON.stringify([currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU()]);
+  let pending: PendingCatchUp | null = null;
+  let pendingRecoveryConfirm: {
+    resolve: (confirmed: boolean) => void;
+    scopeKey: string;
+    cleanupAbort?: () => void;
+  } | null = null;
+  let abortController: AbortController | null = null;
+  let planningGeneration = 0;
+  let disposed = false;
+
+  function settlePendingRecoveryConfirm(confirmed: boolean): void {
+    if (!pendingRecoveryConfirm) return;
+    const currentRecovery = pendingRecoveryConfirm;
+    pendingRecoveryConfirm = null;
+    currentRecovery.cleanupAbort?.();
+    confirm.value = null;
+    currentRecovery.resolve(confirmed);
+  }
+
+  function cancelPendingIfScopeChanged(): void {
+    const currentScope = scopeKey();
+    if (pending && pending.scopeKey !== currentScope) {
+      pending = null;
+      confirm.value = null;
+    }
+    if (pendingRecoveryConfirm && pendingRecoveryConfirm.scopeKey !== currentScope) {
+      settlePendingRecoveryConfirm(false);
+    }
+  }
+
   const unsubscribeChatConfig = subscribeChatConfigurationChanges_ACU(() => {
     recallVersion.value += 1;
     detectVersion.value += 1;
+    cancelPendingIfScopeChanged();
   });
   const unsubscribeChatReload = subscribeChatRuntimeReloaded_ACU(() => {
     recallVersion.value += 1;
     detectVersion.value += 1;
+    cancelPendingIfScopeChanged();
   });
   const unsubscribeTableDataUpdated = subscribeTableDataUpdated_ACU(() => {
     recallVersion.value += 1;
@@ -445,12 +478,6 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
       detectVersion.value += 1;
     }
   });
-  let pending: PendingCatchUp | null = null;
-  let pendingRecoveryConfirm: { resolve: (confirmed: boolean) => void; scopeKey: string } | null = null;
-  let abortController: AbortController | null = null;
-  let planningGeneration = 0;
-  let disposed = false;
-  const scopeKey = () => JSON.stringify([currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU()]);
   const runningElsewhere = () => getNoticeHubSnapshot_ACU().tasks.some(
     task => task.busy && task.feature === MANUAL_CATCH_UP_FEATURE,
   );
@@ -537,11 +564,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     planningBusy.value = false;
     pending = null;
     confirm.value = null;
-    if (pendingRecoveryConfirm) {
-      const currentRecovery = pendingRecoveryConfirm;
-      pendingRecoveryConfirm = null;
-      currentRecovery.resolve(false);
-    }
+    settlePendingRecoveryConfirm(false);
   }
 
   async function requestCatchUp(): Promise<void> {
@@ -600,12 +623,23 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     notify_ACU(kind, text, code ? { title: CATCH_UP_TITLE, code } : { title: CATCH_UP_TITLE });
   }
 
-  function requestInlineV2RecoveryConfirm(summary: V2RecoverySummary_ACU): Promise<boolean> {
-    if (disposed) return Promise.resolve(false);
+  function requestInlineV2RecoveryConfirm(
+    summary: V2RecoverySummary_ACU,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    // 新的确认请求到来前，先将旧的等待确认结算为 false，避免悬挂。
+    settlePendingRecoveryConfirm(false);
+    if (disposed || signal?.aborted) return Promise.resolve(false);
     const dialogOptions = buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, 'manual-catch-up');
     const confirmScope = scopeKey();
     return new Promise<boolean>((resolve) => {
-      pendingRecoveryConfirm = { resolve, scopeKey: confirmScope };
+      const onAbort = () => settlePendingRecoveryConfirm(false);
+      let cleanupAbort: (() => void) | undefined;
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+        cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+      }
+      pendingRecoveryConfirm = { resolve, scopeKey: confirmScope, cleanupAbort };
       confirm.value = {
         title: dialogOptions.title,
         message: `${dialogOptions.message}\n\n${dialogOptions.dangerMessage}`,
@@ -617,14 +651,8 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
 
   function acceptCatchUp(): void {
     if (pendingRecoveryConfirm) {
-      const currentRecovery = pendingRecoveryConfirm;
-      pendingRecoveryConfirm = null;
-      confirm.value = null;
-      if (disposed || scopeKey() !== currentRecovery.scopeKey) {
-        currentRecovery.resolve(false);
-        return;
-      }
-      currentRecovery.resolve(true);
+      const canConfirm = !disposed && scopeKey() === pendingRecoveryConfirm.scopeKey;
+      settlePendingRecoveryConfirm(canConfirm);
       return;
     }
     const current = pending;
@@ -656,6 +684,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         label: '终止',
         variant: 'danger',
         run: () => {
+          settlePendingRecoveryConfirm(false);
           if (!controller.signal.aborted) controller.abort();
         },
       },
@@ -670,7 +699,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
             onProgress: event => task.update(progressLabel(event)),
             executionSnapshot: { sheetKeys: current.snapshotKeys },
             confirmedPlan: current.plan,
-            confirmV2Recovery: requestInlineV2RecoveryConfirm,
+            confirmV2Recovery: summary => requestInlineV2RecoveryConfirm(summary, controller.signal),
           },
         );
         if (result.dataCommitted === true) {
@@ -714,6 +743,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         logError_ACU('[ACU-V2] deskPet acceptCatchUp failed', error);
         finishCatchUp('error', `补填过程中出错了：${formatErrorDetail(error)}`);
       } finally {
+        settlePendingRecoveryConfirm(false);
         task.end();
         abortController = null;
         catchUpBusy.value = false;

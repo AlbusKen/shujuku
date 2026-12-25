@@ -106,6 +106,7 @@ function runAndClose(action: () => void): void {
 }
 
 function openDashboard(): void {
+  quickActions.cancelCatchUp();
   menuOpen.value = false;
   emit("openDashboard");
 }
@@ -122,6 +123,13 @@ function startCatchUp(): void {
   quickActions.acceptCatchUp();
   menuOpen.value = false;
 }
+
+watch(() => quickActions.confirm.value, nextConfirm => {
+  // 追平开始后菜单会被收起；若追平预检触发就地 V2 恢复确认，自动重新打开菜单以免用户看不到确认卡。
+  if (nextConfirm && hubState.petEnabled.value) {
+    menuOpen.value = true;
+  }
+});
 
 watch(() => hubState.petEnabled.value, enabled => {
   if (!enabled) closeMenu();
@@ -162,6 +170,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  quickActions.cancelCatchUp();
   getAcuHostWindow().removeEventListener("resize", readViewport);
   if (trackedVisualViewport) {
     trackedVisualViewport.removeEventListener("resize", readViewport);
