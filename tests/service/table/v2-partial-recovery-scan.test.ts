@@ -5743,3 +5743,273 @@ describe('K3A 收口阻断 2：坏内容预检与按单表逐条记坏', () => {
     expect(diag.sheetsByKey.sheet_1.data?.content).toEqual([['row_id', '名称'], ['1', '木剑']]);
   });
 });
+
+describe('K3A 收口阻断 3：起点存档移除表的合法跳过与必要拦截', () => {
+  beforeEach(resetHarness);
+
+  it('3A/3B：起点前有可信内容且不在起点存档的 sheet_removed，后续 patch 类修改在严格回放优先与按单表推进两条路径均合法跳过', async () => {
+    const buildRemovedHistory = (withUnrelatedBadSheet: boolean) => [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_removed: makeSheet('旧活动表', [['1', '旧活动']], { uid: 'rem_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 2,
+          reason: 'manual',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            ...(withUnrelatedBadSheet
+              ? { sheet_other: makeSheet('背包', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }) }
+              : {}),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [
+          {
+            seq: 1,
+            entryId: 'b3-ops-on-removed',
+            createdAt: 3,
+            source: 'manual_crud',
+            targetMessageIndex: 2,
+            aiFloor: 3,
+            filledSheetKeys: ['sheet_0'],
+            changedSheetKeys: ['sheet_0'],
+            operations: [
+              { kind: 'row_upsert', sheetKey: 'sheet_removed', rowId: '2', cells: ['2', '新活动'] },
+              { kind: 'row_delete', sheetKey: 'sheet_removed', rowId: '1' },
+              { kind: 'meta_update', sheetKey: 'sheet_removed', meta: { name: '改名旧表' } },
+              { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '同伴'] },
+              ...(withUnrelatedBadSheet
+                ? [{ kind: 'row_upsert' as const, sheetKey: 'sheet_other', rowId: '2', cells: 'BROKEN' as any }]
+                : []),
+            ],
+          },
+          {
+            seq: 2,
+            entryId: 'b3-patches-on-removed',
+            createdAt: 4,
+            source: 'manual_crud',
+            targetMessageIndex: 2,
+            aiFloor: 3,
+            filledSheetKeys: [],
+            changedSheetKeys: [],
+            operations: [],
+            patches: [
+              { kind: 'row_upsert', sheetKey: 'sheet_removed', rowId: '3', cells: ['3', '旧补丁'] },
+              { kind: 'row_delete', sheetKey: 'sheet_removed', rowId: '3' },
+              { kind: 'meta_update', sheetKey: 'sheet_removed', meta: { orderNo: 9 } },
+            ],
+          },
+        ],
+      }),
+    ];
+
+    // 3A：严格回放优先路径
+    h.chat = buildRemovedHistory(false);
+    const strictRes = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(strictRes).not.toBeNull();
+    expect(strictRes!.data.sheet_removed).toBeUndefined();
+
+    const diagStrict = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagStrict.overallStatus).toBe('all_complete');
+    expect(diagStrict.scan.atOrAfterRootUnreadableCount).toBe(0);
+    expect(diagStrict.sheetsByKey.sheet_removed).toBeUndefined();
+    expect(diagStrict.sheetsByKey.sheet_0.status).toBe('complete');
+    expect(diagStrict.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称'], ['1', '主角'], ['2', '同伴']]);
+
+    // 3B：按单表推进路径（另有一条无关坏记录）
+    resetHarness();
+    h.chat = buildRemovedHistory(true);
+    const diagPerSheet = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagPerSheet.overallStatus).toBe('partial_readable');
+    expect(diagPerSheet.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(diagPerSheet.scan.records[0].sheetKeys).toEqual(['sheet_other']);
+    expect(diagPerSheet.sheetsByKey.sheet_removed).toBeUndefined();
+    expect(diagPerSheet.sheetsByKey.sheet_0.status).toBe('complete');
+    expect(diagPerSheet.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', '名称'], ['1', '主角'], ['2', '同伴']]);
+    expect(diagPerSheet.sheetsByKey.sheet_other.status).toBe('partial');
+  });
+
+  it('3C：必须保留的拦截——从未存在表、根前仅坏记录表、空 row_id 删行、以及起点存档本身损坏的表', async () => {
+    // (1) 从未有过可信内容的表 + (2) 起点前只有坏记录的表
+    h.chat = [
+      aiMsg({
+        version: 2,
+        perSheetCheckpoints: {
+          sheet_only_bad: { kind: 'sheet_full', createdAt: 1, reason: 'manual', sheetKey: 'sheet_only_bad', data: null as any },
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 2,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3c-missing-sheets',
+          createdAt: 3,
+          source: 'manual_crud',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: [],
+          changedSheetKeys: [],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_never', rowId: '1', cells: ['1', '幽灵'] },
+            { kind: 'row_upsert', sheetKey: 'sheet_only_bad', rowId: '1', cells: ['1', '无基底'] },
+          ],
+        }],
+      }),
+    ];
+    const diagNever = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagNever.overallStatus).toBe('partial_readable');
+    expect(diagNever.scan.atOrAfterRootUnreadableCount).toBe(2);
+    expect(diagNever.scan.records.filter(r => r.scope === 'at_or_after_root').map(r => r.sheetKeys)).toEqual([
+      ['sheet_never'],
+      ['sheet_only_bad'],
+    ]);
+
+    // (3) 严格回放本身会报错的修改：对已移除表做空 row_id 删行
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_removed: makeSheet('旧活动表', [['1', '旧活动']], { uid: 'rem_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 2,
+          reason: 'manual',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3c-legacy-empty-rowid-delete',
+          createdAt: 3,
+          source: 'manual_crud',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: [],
+          changedSheetKeys: [],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_removed', rowId: '1', cells: ['', ''] },
+          ],
+        }],
+      }),
+    ];
+    await expect(
+      loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      }),
+    ).rejects.toThrow();
+    const diagEmptyDelete = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagEmptyDelete.overallStatus).toBe('partial_readable');
+    expect(diagEmptyDelete.scan.atOrAfterRootUnreadableCount).toBe(1);
+    expect(diagEmptyDelete.scan.records[0]).toMatchObject({
+      messageIndex: 2,
+      sheetKeys: ['sheet_removed'],
+      operationKind: 'row_upsert',
+    });
+
+    // (4) 起点存档里该表本身损坏时，不算被移除
+    resetHarness();
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_corrupt_at_root: makeSheet('受损表', [['1', '旧数据']], { uid: 'cor_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 2,
+          reason: 'manual',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+            sheet_corrupt_at_root: { uid: 'cor_0', name: '受损表' }, // 缺少 content，在起点本身损坏
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3c-after-corrupt-root',
+          createdAt: 3,
+          source: 'manual_crud',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_corrupt_at_root'],
+          changedSheetKeys: ['sheet_corrupt_at_root'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_corrupt_at_root', rowId: '2', cells: ['2', '追加'] },
+          ],
+        }],
+      }),
+    ];
+    const diagCorruptAtRoot = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagCorruptAtRoot.overallStatus).toBe('partial_readable');
+    expect(diagCorruptAtRoot.scan.atOrAfterRootUnreadableCount).toBeGreaterThanOrEqual(1);
+    expect(diagCorruptAtRoot.sheetsByKey.sheet_corrupt_at_root).toMatchObject({
+      status: 'no_trusted_data',
+      hasTrustedData: false,
+      missingFromMessageIndex: 1,
+    });
+    expect(diagCorruptAtRoot.sheetsByKey.sheet_0.status).toBe('complete');
+  });
+});

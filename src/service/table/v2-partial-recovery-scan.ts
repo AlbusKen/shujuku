@@ -1104,6 +1104,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
   const activeHealthyState: TableDataObject_ACU = { mate: createDefaultMate_ACU() };
   /** 已被可信记录（data_replace / DROP TABLE）显式移除的活跃表键集合；遇到根后无法归属坏记录时清空。 */
   const trustedRemovedSheetKeys = new Set<string>();
+  /** 起点之前曾有可信内容证明存在过的表键集合（不含仅坏记录或从未出现的表）。 */
+  const preRootTrustedSeenSheetKeys = new Set<string>();
+  /** 起点前存在过可信内容、且不在起点存档与隐藏表中的已移除表键集合；起点存档内本身损坏的表不在此列。 */
+  const rootRemovedSheetKeys = new Set<string>();
   const preRootHiddenBySheet = new Map<string, PreRootHiddenEvidence_ACU>();
   const preRootBadRecordsBySheet = new Map<string, V2UnreadableRecordEntry_ACU[]>();
   const records: V2UnreadableRecordEntry_ACU[] = [];
@@ -1426,6 +1430,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       unattributableAtOrAfterRootEntries.push(entry);
       activeUnattributableEntries.push(entry);
       trustedRemovedSheetKeys.clear();
+      rootRemovedSheetKeys.clear();
       for (const tracker of trackers.values()) {
         tracker.affectedByUnattributableRecord = true;
         if (!tracker.broken) {
@@ -1603,12 +1608,22 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             sheetKeys: [],
             reason: 'full checkpoint 表数据无法验证',
           });
+        } else {
+          for (const cpKey of Object.keys(cp.data).filter(isSheetKey_ACU)) {
+            if (validateSingleSheet_ACU(cpKey, cp.data[cpKey], `pre-root base ${cpKey}`, 'checkpoint').ok) {
+              preRootTrustedSeenSheetKeys.add(cpKey);
+            }
+          }
         }
       }
 
       const parsedCps = parseFrameSheetCheckpointsPerRecord_ACU(frame, messageIndex, aiFloor, 'before_root', identity);
       for (const bad of parsedCps.badRecords) recordBadEntry(bad);
+      for (const cp of parsedCps.validUntimed) {
+        preRootTrustedSeenSheetKeys.add(cp.sheetKey);
+      }
       for (const cp of parsedCps.validTimeline) {
+        preRootTrustedSeenSheetKeys.add(cp.sheetKey);
         const key = redirectReplaySheetKey_ACU(identity, cp.sheetKey);
         knownSheetDefinitions[key] = deepClone_ACU(cp.data);
         if (cp.timeline!.kind === 'sheet_hide') {
@@ -1629,8 +1644,60 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         }
       }
 
+      // 收集起点前日志中具备可信内容的 data_replace / sheet_replace 作为“曾经存在过”的证据
+      const rawPreRootEntries = (frame as any).logEntries;
+      const preRootEntries = Array.isArray(rawPreRootEntries)
+        ? rawPreRootEntries
+        : (isPlainObject_ACU(rawPreRootEntries) ? [rawPreRootEntries] : []);
+      for (const preEntry of preRootEntries) {
+        if (!isPlainObject_ACU(preEntry)) continue;
+        if (Array.isArray(preEntry.operations)) {
+          for (const preOp of preEntry.operations) {
+            if (!isPlainObject_ACU(preOp)) continue;
+            if (preOp.kind === 'data_replace' && isPlainObject_ACU(preOp.data)) {
+              for (const k of Object.keys(preOp.data).filter(isSheetKey_ACU)) {
+                if (validateSingleSheet_ACU(k, preOp.data[k], `pre-root data_replace ${k}`, 'historical').ok) {
+                  preRootTrustedSeenSheetKeys.add(k);
+                }
+              }
+            } else if (preOp.kind === 'sheet_replace' && isSheetKey_ACU(preOp.sheetKey)) {
+              if (validateSingleSheet_ACU(preOp.sheetKey, preOp.sheet, `pre-root sheet_replace ${preOp.sheetKey}`, 'historical').ok) {
+                preRootTrustedSeenSheetKeys.add(preOp.sheetKey);
+              }
+            }
+          }
+        } else if (Array.isArray(preEntry.patches)) {
+          for (const prePatch of preEntry.patches) {
+            if (!isPlainObject_ACU(prePatch)) continue;
+            if (prePatch.kind === 'sheet_replace' && isSheetKey_ACU(prePatch.sheetKey)) {
+              if (validateSingleSheet_ACU(prePatch.sheetKey, prePatch.sheet, `pre-root legacy sheet_replace ${prePatch.sheetKey}`, 'historical').ok) {
+                preRootTrustedSeenSheetKeys.add(prePatch.sheetKey);
+              }
+            }
+          }
+        }
+      }
+
       for (const badLog of inspectPreRootLogsStructurally_ACU(frame, messageIndex, aiFloor, identity)) {
         recordBadEntry(badLog);
+      }
+    }
+
+    // 计算“起点存档明确移除”的表集合：
+    // 起点之前有可信内容证明存在过、既不在起点存档键集中（含起点存档中损坏的键）也不在根前隐藏表集合中的表。
+    const rootBaseDataForRemovalCheck: Record<string, any> | null = transitionRef
+      ? cloneSpv79TransitionData_ACU(transitionRef.checkpoint)
+      : (baseKind === 'full_checkpoint' && isPlainObject_ACU(checkpointRef?.frame.checkpoint?.data)
+        ? checkpointRef!.frame.checkpoint!.data
+        : (baseKind === 'replacement_anchor' && isPlainObject_ACU(replacementAnchorCursor?.data)
+          ? replacementAnchorCursor!.data
+          : null));
+    if (isPlainObject_ACU(rootBaseDataForRemovalCheck) && Object.keys(rootBaseDataForRemovalCheck).some(isSheetKey_ACU)) {
+      const rootBaseKeySet = new Set(Object.keys(rootBaseDataForRemovalCheck).filter(isSheetKey_ACU));
+      for (const preKey of preRootTrustedSeenSheetKeys) {
+        if (rootBaseKeySet.has(preKey)) continue;
+        if (preRootHiddenBySheet.has(preKey)) continue;
+        rootRemovedSheetKeys.add(preKey);
       }
     }
 
@@ -1664,11 +1731,38 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
           if (isSheetKey_ACU(k)) seenSheetKeysInPreCheck.add(k);
         }
       };
-      if (transitionRef) seedPreCheckBaseKeys(transitionRef.checkpoint.data);
-      else if (baseKind === 'full_checkpoint' && checkpointRef?.frame.checkpoint) seedPreCheckBaseKeys(checkpointRef.frame.checkpoint.data);
-      else if (baseKind === 'replacement_anchor' && replacementAnchorCursor) seedPreCheckBaseKeys(replacementAnchorCursor.data);
+      const validateCheckpointBaseInPreCheck = (baseObj: unknown, mode: 'checkpoint' | 'historical'): boolean => {
+        if (!isPlainObject_ACU(baseObj)) return false;
+        const keys = Object.keys(baseObj).filter(isSheetKey_ACU);
+        if (keys.length === 0) return false;
+        for (const k of keys) {
+          if (!validateSingleSheet_ACU(k, baseObj[k], `precheck base ${k}`, mode).ok) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (transitionRef) {
+        if (!validateCheckpointBaseInPreCheck(transitionRef.checkpoint.data, 'checkpoint')) {
+          hasAtOrAfterRootStructuralIssue = true;
+        } else {
+          seedPreCheckBaseKeys(transitionRef.checkpoint.data);
+        }
+      } else if (baseKind === 'full_checkpoint' && checkpointRef?.frame.checkpoint) {
+        if (!validateCheckpointBaseInPreCheck(checkpointRef.frame.checkpoint.data, 'checkpoint')) {
+          hasAtOrAfterRootStructuralIssue = true;
+        } else {
+          seedPreCheckBaseKeys(checkpointRef.frame.checkpoint.data);
+        }
+      } else if (baseKind === 'replacement_anchor' && replacementAnchorCursor) {
+        if (!validateCheckpointBaseInPreCheck(replacementAnchorCursor.data, 'checkpoint')) {
+          hasAtOrAfterRootStructuralIssue = true;
+        } else {
+          seedPreCheckBaseKeys(replacementAnchorCursor.data);
+        }
+      }
 
-      for (let messageIndex = Math.max(0, effectiveRootMessageIndex); messageIndex <= maxMessageIndex; messageIndex += 1) {
+      for (let messageIndex = Math.max(0, effectiveRootMessageIndex); !hasAtOrAfterRootStructuralIssue && messageIndex <= maxMessageIndex; messageIndex += 1) {
         const message = chat[messageIndex];
         if (!message || message.is_user) continue;
         const aiFloor = aiFloorByMessageIndex.get(messageIndex) ?? 0;
@@ -1725,7 +1819,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
 
         if (frame.checkpoint !== undefined) {
           const cp = frame.checkpoint as any;
-          if (!isPlainObject_ACU(cp) || cp.kind !== 'full' || !isPlainObject_ACU(cp.data)) {
+          if (!isPlainObject_ACU(cp) || cp.kind !== 'full' || !validateCheckpointBaseInPreCheck(cp.data, 'checkpoint')) {
             hasAtOrAfterRootStructuralIssue = true;
             break;
           }
@@ -1820,7 +1914,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 && op.statements.some((s: unknown) => /^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\b/i.test(String(s ?? '')))) {
                 sawDynamicSqlCreateTable = true;
               } else if (op.kind === 'row_upsert' || op.kind === 'row_delete' || op.kind === 'meta_update' || op.kind === 'sheet_schema_migrate') {
-                if (!isSheetKey_ACU(op.sheetKey) || (!sawDynamicSqlCreateTable && !seenSheetKeysInPreCheck.has(op.sheetKey))) {
+                const isPatchOnRootRemovedSheet = (op.kind === 'row_upsert' || op.kind === 'row_delete' || op.kind === 'meta_update')
+                  && isSheetKey_ACU(op.sheetKey)
+                  && rootRemovedSheetKeys.has(op.sheetKey);
+                if (!isSheetKey_ACU(op.sheetKey) || (!sawDynamicSqlCreateTable && !seenSheetKeysInPreCheck.has(op.sheetKey) && !isPatchOnRootRemovedSheet)) {
                   hasAtOrAfterRootStructuralIssue = true;
                   break;
                 }
@@ -1848,7 +1945,8 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                 seenSheetKeysInPreCheck.add(patch.sheetKey);
               } else if ((patch.kind === 'row_upsert' || patch.kind === 'row_delete' || patch.kind === 'meta_update')
                 && !sawDynamicSqlCreateTable
-                && !seenSheetKeysInPreCheck.has(patch.sheetKey)) {
+                && !seenSheetKeysInPreCheck.has(patch.sheetKey)
+                && !rootRemovedSheetKeys.has(patch.sheetKey)) {
                 hasAtOrAfterRootStructuralIssue = true;
                 break;
               }
@@ -2778,7 +2876,10 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   && targetTracker.lastUsableData !== null
                   && !activeStateTaintedByUnattributable,
                 );
-                const isTrustedAbsentForPatch = isPatchLikeOp && (isTrustedHidden || trustedRemovedSheetKeys.has(targetKey));
+                const isTrustedAbsentForPatch = isPatchLikeOp
+                  && (isTrustedHidden
+                    || trustedRemovedSheetKeys.has(targetKey)
+                    || (!activeStateTaintedByUnattributable && rootRemovedSheetKeys.has(targetKey)));
                 if (!isTrustedAbsentForPatch) {
                   recordBadEntry({
                     messageIndex,
@@ -2992,7 +3093,9 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
                   && !activeStateTaintedByUnattributable,
                 );
                 const isTrustedAbsentForPatch = (patchKind === 'row_upsert' || patchKind === 'row_delete' || patchKind === 'meta_update')
-                  && (isTrustedHidden || trustedRemovedSheetKeys.has(patchKey));
+                  && (isTrustedHidden
+                    || trustedRemovedSheetKeys.has(patchKey)
+                    || (!activeStateTaintedByUnattributable && rootRemovedSheetKeys.has(patchKey)));
                 if (!isTrustedAbsentForPatch) {
                   recordBadEntry({
                     messageIndex,
