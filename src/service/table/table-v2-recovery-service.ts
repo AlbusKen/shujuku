@@ -889,72 +889,88 @@ export function evaluateRecoveryBackupsForIsolation_ACU(
     };
   }
 
-  const validDataBackups: ValidatedRecoveryBackupCandidate_ACU[] = [];
-  for (const entry of rawBackups) {
-    const inspection = inspectRecoveryBackupEntry_ACU(entry.backup);
-    if (inspection.kind === 'skip_demoted_template' || inspection.kind === 'skip_empty_backup') continue;
-    if (inspection.kind === 'block_non_restorable') {
-      const kindLabel = formatRecoveryBackupKindLabel_ACU(entry.backup.recoveryKind);
+  const evaluateBackupTier = (
+    tierEntries: CollectedRecoveryBackupEntry_ACU[],
+  ): RecoveryBackupEvaluation_ACU => {
+    const validDataBackups: ValidatedRecoveryBackupCandidate_ACU[] = [];
+    for (const entry of tierEntries) {
+      const inspection = inspectRecoveryBackupEntry_ACU(entry.backup);
+      if (inspection.kind === 'skip_demoted_template' || inspection.kind === 'skip_empty_backup') continue;
+      if (inspection.kind === 'block_non_restorable') {
+        const kindLabel = formatRecoveryBackupKindLabel_ACU(entry.backup.recoveryKind);
+        return {
+          status: 'blocked',
+          hasAnyBackupEvidence: true,
+          rawBackupCount: rawBackups.length,
+          blockedReasonCode: 'non_restorable_entry',
+          sourceMessageIndex: entry.messageIndex,
+          reason: `恢复备份（第 ${entry.aiFloor} AI楼层，消息 #${entry.messageIndex}，备份类型：${kindLabel}）不可直接还原：${inspection.reason}；已停止自动还原以免丢失较新数据，请先到「数据管理」页导出原始数据帧备份后再排查。`,
+        };
+      }
+      const candidateData = inspection.candidateData;
+      const repair = repairCandidate_ACU(candidateData);
+      if (repair.status !== 'clean' && !repair.candidateData) {
+        return {
+          status: 'blocked',
+          hasAnyBackupEvidence: true,
+          rawBackupCount: rawBackups.length,
+          blockedReasonCode: 'unrepairable_entry',
+          sourceMessageIndex: entry.messageIndex,
+          reason: `恢复备份（消息 #${entry.messageIndex}）内的全量快照数据不满足无损自动修复条件；请先到「数据管理」页导出原始数据帧备份。`,
+        };
+      }
+      const resolvedCandidateData = repair.candidateData || candidateData;
+      validDataBackups.push({
+        ...entry,
+        resolvedCandidateData,
+        fingerprint: getTableDataFingerprint_ACU(resolvedCandidateData),
+      });
+    }
+
+    if (validDataBackups.length === 0) {
+      return {
+        status: 'none',
+        hasAnyBackupEvidence: false,
+        rawBackupCount: rawBackups.length,
+        message: '未找到含有效数据行的可还原恢复备份（已排除降级模板备份与空表头备份）；无法自动还原，请先到「数据管理」页导出原始数据帧备份。',
+      };
+    }
+
+    const distinctFingerprints = new Set(validDataBackups.map(item => item.fingerprint));
+    if (distinctFingerprints.size > 1) {
+      const detail = validDataBackups
+        .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}，时间 ${formatBackupTimestamp_ACU(item.backup.createdAt)}）`)
+        .join('；');
       return {
         status: 'blocked',
         hasAnyBackupEvidence: true,
         rawBackupCount: rawBackups.length,
-        blockedReasonCode: 'non_restorable_entry',
-        sourceMessageIndex: entry.messageIndex,
-        reason: `恢复备份（第 ${entry.aiFloor} AI楼层，消息 #${entry.messageIndex}，备份类型：${kindLabel}）不可直接还原：${inspection.reason}；已停止自动还原以免丢失较新数据，请先到「数据管理」页导出原始数据帧备份后再排查。`,
+        blockedReasonCode: 'multiple_distinct_backups',
+        sourceMessageIndex: validDataBackups[0].messageIndex,
+        reason: `检测到 ${validDataBackups.length} 份内容不同的有效恢复备份（${detail}），拒绝按时间猜测哪份正确；请先到「数据管理」页导出原始数据帧备份核对后再决定。`,
       };
     }
-    const candidateData = inspection.candidateData;
-    const repair = repairCandidate_ACU(candidateData);
-    if (repair.status !== 'clean' && !repair.candidateData) {
-      return {
-        status: 'blocked',
-        hasAnyBackupEvidence: true,
-        rawBackupCount: rawBackups.length,
-        blockedReasonCode: 'unrepairable_entry',
-        sourceMessageIndex: entry.messageIndex,
-        reason: `恢复备份（消息 #${entry.messageIndex}）内的全量快照数据不满足无损自动修复条件；请先到「数据管理」页导出原始数据帧备份。`,
-      };
-    }
-    const resolvedCandidateData = repair.candidateData || candidateData;
-    validDataBackups.push({
-      ...entry,
-      resolvedCandidateData,
-      fingerprint: getTableDataFingerprint_ACU(resolvedCandidateData),
-    });
-  }
 
-  if (validDataBackups.length === 0) {
     return {
-      status: 'none',
-      hasAnyBackupEvidence: false,
-      rawBackupCount: rawBackups.length,
-      message: '未找到含有效数据行的可还原恢复备份（已排除降级模板备份与空表头备份）；无法自动还原，请先到「数据管理」页导出原始数据帧备份。',
-    };
-  }
-
-  const distinctFingerprints = new Set(validDataBackups.map(item => item.fingerprint));
-  if (distinctFingerprints.size > 1) {
-    const detail = validDataBackups
-      .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}，时间 ${formatBackupTimestamp_ACU(item.backup.createdAt)}）`)
-      .join('；');
-    return {
-      status: 'blocked',
+      status: 'restorable',
       hasAnyBackupEvidence: true,
       rawBackupCount: rawBackups.length,
-      blockedReasonCode: 'multiple_distinct_backups',
-      sourceMessageIndex: validDataBackups[0].messageIndex,
-      reason: `检测到 ${validDataBackups.length} 份内容不同的有效恢复备份（${detail}），拒绝按时间猜测哪份正确；请先到「数据管理」页导出原始数据帧备份核对后再决定。`,
+      chosen: validDataBackups[validDataBackups.length - 1],
+      validDataBackups,
     };
+  };
+
+  // 分层优先级：主备份（recoveryBackup）有可用数据时以主备份为准（同楼层 recoveryBackupHistory
+  // 留存的是更早/多次备份，与主备份内容不同属正常现象，不应使主备份不可还原）；
+  // 仅当主备份无可用数据时才退而检查 recoveryBackupHistory。多楼层主备份冲突仍保持拦截。
+  const primaryEntries = rawBackups.filter(item => item.slot === 'recoveryBackup');
+  const primaryResult = evaluateBackupTier(primaryEntries);
+  if (primaryResult.status === 'restorable' || primaryResult.status === 'blocked') {
+    return primaryResult;
   }
 
-  return {
-    status: 'restorable',
-    hasAnyBackupEvidence: true,
-    rawBackupCount: rawBackups.length,
-    chosen: validDataBackups[validDataBackups.length - 1],
-    validDataBackups,
-  };
+  const historyEntries = rawBackups.filter(item => item.slot === 'recoveryBackupHistory');
+  return evaluateBackupTier(historyEntries);
 }
 
 function getPlanSourceFrame_ACU(plan: RecoveryPlan_ACU): TableStorageFrameV2_ACU | null {
@@ -2697,13 +2713,13 @@ function scanArchiveUnreadableRecords_ACU(
   return { unreadableOldRecords, atOrAfterRootUnreadable };
 }
 
-function isTemplateOnlyEmptyHistory_ACU(
+export function isTemplateOnlyEmptyHistory_ACU(
   chat: any[],
   isolationKey: string,
   targetMessageIndex: number,
   replayBaseKind: TableReplayBaseKindV2_ACU,
   replayData: TableDataObject_ACU,
-  migratedHiddenSheets: MigratedHiddenSheetSpec_ACU[],
+  migratedHiddenSheets: ReadonlyArray<{ sheetKey: string; data: Sheet_ACU }>,
 ): boolean {
   if (replayBaseKind === 'temporary_template_baseline') return true;
   if (hasAnySheetDataRows_ACU(replayData)) return false;

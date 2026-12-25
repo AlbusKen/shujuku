@@ -147,6 +147,56 @@ export function decodeSqlIdentifier_ACU(value: unknown): string {
   return text;
 }
 
+/**
+ * 只读收集单条 SQL 语句引用的全部表名（去重，排除 CTE 临时名）。
+ * 复用本模块的 tokens / mutationTarget / cteScopes / references 词法与范围规则，
+ * 同时支持 CREATE / ALTER / DROP TABLE 等 DDL 语句。
+ * 语句词法非法或未提取到任何表名时返回 null。
+ */
+export function collectSqlStatementTableReferences_ACU(statement: string): string[] | null {
+  let values: Token_ACU[];
+  try {
+    values = tokens(statement);
+  } catch {
+    return null;
+  }
+  if (values.length === 0) return null;
+
+  const first = values[0];
+  if (keyword(first, 'CREATE') || keyword(first, 'ALTER') || keyword(first, 'DROP')) {
+    let idx = 1;
+    if (keyword(first, 'CREATE') && (keyword(values[idx], 'TEMP') || keyword(values[idx], 'TEMPORARY'))) {
+      idx += 1;
+    }
+    if (!keyword(values[idx], 'TABLE')) return null;
+    idx += 1;
+    if (keyword(values[idx], 'IF')) {
+      idx += 1;
+      if (keyword(values[idx], 'NOT')) idx += 1;
+      if (keyword(values[idx], 'EXISTS')) idx += 1;
+    }
+    const ddlTarget = qualifiedTail(statement, values, idx);
+    if (!ddlTarget) return null;
+    const refs = references(statement, values, ddlTarget);
+    const names = new Set<string>(refs.map(token => token.value));
+    if (keyword(first, 'ALTER')) {
+      for (let i = idx + 1; i < values.length - 1; i += 1) {
+        if (keyword(values[i], 'RENAME') && keyword(values[i + 1], 'TO')) {
+          const renamed = qualifiedTail(statement, values, i + 2);
+          if (renamed) names.add(renamed.value);
+        }
+      }
+    }
+    return names.size > 0 ? [...names] : null;
+  }
+
+  const target = mutationTarget(statement, values);
+  if (!target) return null;
+  const tableReferences = references(statement, values, target);
+  if (tableReferences.length === 0) return null;
+  return [...new Set(tableReferences.map(token => token.value))];
+}
+
 export function rebindSqlMutationTableReferences_ACU(
   statements: string[],
   aliases: SqlTableAliasMap_ACU,
