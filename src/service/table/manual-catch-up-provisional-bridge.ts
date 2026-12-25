@@ -20,6 +20,7 @@ import { notifyMaterialCheckpointFloor_ACU } from '../chat/material-checkpoint-s
 import { readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import { logDebug_ACU, logWarn_ACU, logError_ACU } from '../../shared/utils';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { loadTableStateFromFramesV2Detailed_ACU, loadTableStatesAtBoundariesFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
@@ -36,6 +37,24 @@ import { appendFrameSheetTimelineEvents_ACU } from './storage-frame-v2-sheet-eve
 
 /** bridge 元数据所在 isolation tag 上的非 replay 字段名。 */
 export const MANUAL_CATCH_UP_BRIDGE_FIELD_ACU = 'manualCatchUpProvisionalBridge';
+
+function isBridgeOperationChatCurrent_ACU(
+  chat: any[],
+  operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === chat
+    && chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey);
+}
+
+function isBridgeOperationScopeCurrent_ACU(
+  chat: any[],
+  operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === chat
+    && chatOperationScopeMatches_ACU(operationScope, liveChat, getCurrentIsolationKey_ACU());
+}
 
 /**
  * 读取指定 isolation tag 上的 active bridge session。
@@ -423,6 +442,7 @@ export async function establishProvisionalBridge_ACU(
     if (getCurrentIsolationKey_ACU() !== isolationKey) {
       return { ok: false, error: '当前隔离键与请求不匹配，拒绝建立 provisional bridge。' };
     }
+    const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
     if (hasActiveProvisionalBridgeAnywhere_ACU(chat)) {
       return { ok: false, error: '已存在 active provisional bridge session，拒绝建立第二个临时根。', diagnosticCode: 'provisional_bridge_conflict' };
     }
@@ -586,7 +606,10 @@ export async function establishProvisionalBridge_ACU(
       return { ok: false, error: `provisional bridge 候选 replay 验证异常：${error?.message || String(error)}`, diagnosticCode: 'bridge_replay_mismatch' };
     }
 
-    // 6. strict save，失败完整回滚。
+    // 6. strict save，失败仅在仍在原聊天时回滚。
+    if (!isBridgeOperationScopeCurrent_ACU(chat, operationScope)) {
+      return { ok: false, error: 'provisional bridge 建立提交前聊天或隔离标识已切换，已取消写入。' };
+    }
     const before = JSON.parse(JSON.stringify(chat));
     notifyMaterialCheckpointFloor_ACU(candidateChat, rangeStartMessageIndex);
     try {
@@ -598,9 +621,13 @@ export async function establishProvisionalBridge_ACU(
       });
       await saveChatToHostStrict_ACU();
     } catch (error: any) {
-      chat.length = 0;
-      chat.push(...before);
-      return { ok: false, error: `provisional bridge 建立严格保存失败：${error?.message || String(error)}` };
+      const errMsg = error?.message || String(error);
+      if (isBridgeOperationChatCurrent_ACU(chat, operationScope)) {
+        chat.length = 0;
+        chat.push(...before);
+        return { ok: false, error: `provisional bridge 建立严格保存失败：${errMsg}` };
+      }
+      return { ok: false, error: `provisional bridge 建立严格保存失败，且期间聊天已切换，未改动当前聊天内存：${errMsg}` };
     }
     logDebug_ACU(`[ManualCatchUpBridge] 已建立 provisional full checkpoint：runId=${runId}, root=${rangeStartMessageIndex}, originalFull=${originalFullCheckpointIndex}, sheets=${selectedSheetKeys.join('、')}。`);
     return {
@@ -664,6 +691,7 @@ export async function finalizeProvisionalBridge_ACU(
       const error = (scopeCheck as { ok: false; error: string }).error;
       return { ok: false, error, diagnosticCode: 'provisional_recovery_required' };
     }
+    const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
     if (bridge.phase !== 'provisional_active') {
       return { ok: false, error: `provisional bridge phase=${bridge.phase} 不允许 finalize。`, diagnosticCode: 'provisional_bridge_conflict' };
     }
@@ -797,7 +825,10 @@ export async function finalizeProvisionalBridge_ACU(
       return { ok: false, error: `bridge finalize 候选 replay 验证异常：${error?.message || String(error)}`, diagnosticCode: 'bridge_replay_mismatch' };
     }
 
-    // 6. strict save，失败原位回滚。
+    // 6. strict save，失败仅在仍在原聊天时原位回滚。
+    if (!isBridgeOperationScopeCurrent_ACU(chat, operationScope)) {
+      return { ok: false, error: 'bridge finalize 提交前聊天或隔离标识已切换，已取消写入。', diagnosticCode: 'bridge_finalize_failed' };
+    }
     const before = JSON.parse(JSON.stringify(chat));
     notifyMaterialCheckpointFloor_ACU(candidateChat, bridge.originalFullCheckpointIndex);
     try {
@@ -809,15 +840,25 @@ export async function finalizeProvisionalBridge_ACU(
       });
       await saveChatToHostStrict_ACU();
     } catch (error: any) {
-      chat.length = 0;
-      chat.push(...before);
-      return { ok: false, error: `bridge finalize 严格保存失败：${error?.message ||String(error)}`, diagnosticCode: 'bridge_finalize_failed' };
+      const errMsg = error?.message || String(error);
+      if (isBridgeOperationChatCurrent_ACU(chat, operationScope)) {
+        chat.length = 0;
+        chat.push(...before);
+        return { ok: false, error: `bridge finalize 严格保存失败：${errMsg}`, diagnosticCode: 'bridge_finalize_failed' };
+      }
+      return {
+        ok: false,
+        error: `bridge finalize 严格保存失败，且期间聊天已切换，未改动当前聊天内存：${errMsg}`,
+        diagnosticCode: 'bridge_finalize_failed',
+      };
     }
     logDebug_ACU(`[ManualCatchUpBridge] 已原子汇合：runId=${runId}, originalFull=${bridge.originalFullCheckpointIndex}, sheets=${bridge.selectedSheetKeys.join('、')}, cleanup=${cleanupEvidence.length}。`);
-    scheduleSummaryVectorMirrorFlushAfterPersist_ACU({
-      changedSheetKeys: [...bridge.selectedSheetKeys],
-      reason: 'provisional_bridge_finalize',
-    });
+    if (isBridgeOperationScopeCurrent_ACU(chat, operationScope)) {
+      scheduleSummaryVectorMirrorFlushAfterPersist_ACU({
+        changedSheetKeys: [...bridge.selectedSheetKeys],
+        reason: 'provisional_bridge_finalize',
+      });
+    }
     return {
       ok: true,
       finalizeSummary: {
@@ -864,6 +905,7 @@ export async function rollbackProvisionalBridge_ACU(
     if (!scopeCheck.ok) {
       return { ok: false, error: (scopeCheck as { ok: false; error: string }).error };
     }
+    const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
 
     const candidateChat = JSON.parse(JSON.stringify(chat)) as any[];
     // 恢复原 full frame。
@@ -890,16 +932,23 @@ export async function rollbackProvisionalBridge_ACU(
       }
     }
 
+    if (!isBridgeOperationScopeCurrent_ACU(chat, operationScope)) {
+      return { ok: false, error: 'provisional bridge rollback 提交前聊天或隔离标识已切换，已取消写入。' };
+    }
     const before = JSON.parse(JSON.stringify(chat));
     notifyMaterialCheckpointFloor_ACU(candidateChat, bridge.originalFullCheckpointIndex);
     try {
-      chat.length =0;
+      chat.length = 0;
       chat.push(...candidateChat);
       await saveChatToHostStrict_ACU();
     } catch (error: any) {
-      chat.length = 0;
-      chat.push(...before);
-      return { ok: false, error: `provisional bridge rollback 严格保存失败：${error?.message || String(error)}` };
+      const errMsg = error?.message || String(error);
+      if (isBridgeOperationChatCurrent_ACU(chat, operationScope)) {
+        chat.length = 0;
+        chat.push(...before);
+        return { ok: false, error: `provisional bridge rollback 严格保存失败：${errMsg}` };
+      }
+      return { ok: false, error: `provisional bridge rollback 严格保存失败，且期间聊天已切换，未改动当前聊天内存：${errMsg}` };
     }
     logDebug_ACU(`[ManualCatchUpBridge] 已回滚 provisional bridge：runId=${runId}。`);
     return { ok: true };
