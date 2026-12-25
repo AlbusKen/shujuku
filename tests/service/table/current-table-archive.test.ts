@@ -708,6 +708,145 @@ describe('K1 存档语义、数据守恒、备份策略与边界守卫', () => {
     expect(postRootResult.commit).toBeNull();
   });
 
+  it('阻断 3：移除 spv79TransitionCheckpoint 与 compatTransitionCheckpoint 前写入对应楼层恢复备份（含无 storageFrame 楼层）且可无损导出，旧备份格式仍可读', async () => {
+    const existingBackup = {
+      version: 1 as const,
+      createdAt: 10,
+      recoveryKind: 'repaired_full_checkpoint' as const,
+      sourceMessageIndex: 0,
+      storageFrame: {
+        version: 2 as const,
+        checkpoint: { kind: 'full' as const, createdAt: 10, reason: 'init' as const, data: makeTableData([['1', '旧备份剑']]) },
+        logEntries: [],
+      },
+    };
+    const spv79OnFloor0 = {
+      version: 1 as const,
+      kind: 'spv79_duplicate_row_id_transition' as const,
+      createdAt: 20,
+      data: makeTableData([['1', '铁剑']]),
+      cutoff: { messageIndex: 0, seq: 0, operationIndex: 0 },
+    };
+    const compatOnFloor1NoFrame = {
+      version: 1 as const,
+      kind: 'compat_replay_transition' as const,
+      createdAt: 30,
+      data: makeTableData([['1', '铁剑'], ['2', '木盾']]),
+      cutoff: { messageIndex: 1, seq: 0, operationIndex: 0 },
+      tolerances: ['legacy_meta_update_ddl'],
+    };
+    const compatOnTarget = {
+      version: 1 as const,
+      kind: 'compat_replay_transition' as const,
+      createdAt: 40,
+      data: makeTableData([['1', '铁剑'], ['2', '木盾'], ['3', '目标过渡剑']]),
+      cutoff: { messageIndex: 2, seq: 1, operationIndex: 0 },
+      tolerances: ['lenient_row_upsert'],
+    };
+    const spv79OnTarget = {
+      version: 1 as const,
+      kind: 'spv79_duplicate_row_id_transition' as const,
+      createdAt: 35,
+      data: makeTableData([['1', '铁剑'], ['2', '木盾']]),
+      cutoff: { messageIndex: 2, seq: 0, operationIndex: 0 },
+    };
+
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
+        logEntries: [],
+      }, { recoveryBackup: existingBackup, spv79TransitionCheckpoint: spv79OnFloor0 }),
+      // 楼 1：没有 storageFrame，仅有 compatTransitionCheckpoint
+      {
+        is_user: false,
+        mes: '仅有过渡根的楼层',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            compatTransitionCheckpoint: compatOnFloor1NoFrame,
+          },
+        },
+      },
+      // 楼 2（目标楼层）：同时携带 storageFrame 与两种旧过渡根
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'floor-2-log',
+          createdAt: 41,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '4', cells: ['4', '终剑'] }],
+        }],
+      }, { compatTransitionCheckpoint: compatOnTarget, spv79TransitionCheckpoint: spv79OnTarget }),
+    ];
+
+    const { commit } = await establishCurrentTableArchive_ACU();
+    expect(commit?.status).toBe('committed');
+    expect(commit?.removedTransitionCheckpointIndices).toEqual([0, 1, 2]);
+
+    // 全部旧过渡根已从主槽位移除
+    const tag0 = h.chat[0].TavernDB_ACU_IsolatedData[''];
+    const tag1 = h.chat[1].TavernDB_ACU_IsolatedData[''];
+    const tag2 = h.chat[2].TavernDB_ACU_IsolatedData[''];
+    expect(tag0.spv79TransitionCheckpoint).toBeUndefined();
+    expect(tag1.compatTransitionCheckpoint).toBeUndefined();
+    expect(tag2.compatTransitionCheckpoint).toBeUndefined();
+    expect(tag2.spv79TransitionCheckpoint).toBeUndefined();
+
+    // 楼 0：保留原 recoveryBackup，旧 full 与 spv79TransitionCheckpoint 均进入 recoveryBackupHistory
+    expect(tag0.recoveryBackup).toEqual(existingBackup);
+    expect(tag0.recoveryBackupHistory?.some((b: any) => JSON.stringify(b.spv79TransitionCheckpoint) === JSON.stringify(spv79OnFloor0))).toBe(true);
+
+    // 楼 1（无 storageFrame）：写入 recoveryBackup 且带 compatTransitionCheckpoint
+    expect(tag1.storageFrame).toBeUndefined();
+    expect(tag1.recoveryBackup).toMatchObject({
+      version: 1,
+      recoveryKind: 'current_table_archive',
+      failedMessageIndex: 1,
+      compatTransitionCheckpoint: compatOnFloor1NoFrame,
+    });
+    expect(tag1.recoveryBackup.storageFrame).toBeUndefined();
+
+    // 楼 2（目标楼层）：storageFrame 与两种过渡根均在 recoveryBackup 中保留
+    expect(tag2.recoveryBackup).toMatchObject({
+      version: 1,
+      recoveryKind: 'current_table_archive',
+      failedMessageIndex: 2,
+      compatTransitionCheckpoint: compatOnTarget,
+      spv79TransitionCheckpoint: spv79OnTarget,
+    });
+    expect(tag2.recoveryBackup.storageFrame).toBeDefined();
+
+    // 原始数据备份导出包含所有 3 层的过渡根备份（含无 storageFrame 的楼 1）
+    const exported = exportCurrentChatRawV2FramesBackup_ACU('', h.chat);
+    const exp0 = exported.frames.find(f => f.messageIndex === 0);
+    const exp1 = exported.frames.find(f => f.messageIndex === 1);
+    const exp2 = exported.frames.find(f => f.messageIndex === 2);
+    expect(exp0?.recoveryBackupHistory?.some((b: any) => JSON.stringify(b.spv79TransitionCheckpoint) === JSON.stringify(spv79OnFloor0))).toBe(true);
+    expect(exp1?.recoveryBackup?.compatTransitionCheckpoint).toEqual(compatOnFloor1NoFrame);
+    expect(exp2?.recoveryBackup?.compatTransitionCheckpoint).toEqual(compatOnTarget);
+    expect(exp2?.recoveryBackup?.spv79TransitionCheckpoint).toEqual(spv79OnTarget);
+
+    // 旧备份格式（仅含 storageFrame、不含过渡根字段）仍可正常读取恢复
+    h.chat = [{
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: { version: 2, logEntries: [] },
+          recoveryBackup: existingBackup,
+        },
+      },
+    }];
+    const oldBackupDiag = await prepareV2Recovery_ACU();
+    expect(oldBackupDiag.status).toBe('recoverable_from_recovery_backup');
+  });
+
   it('建档后再填表、再换模板、再次建档（含多次反复建档），仍只有一个完整存档点且备份不丢失、不无限增长', async () => {
     const initialBackup = {
       version: 1 as const,

@@ -571,7 +571,12 @@ export interface TableV2RecoveryBackup_ACU {
   failedMessageIndex?: number;
   failedSeq?: number;
   failure?: string;
-  storageFrame: TableStorageFrameV2_ACU;
+  /** 原始 V2 storageFrame；若该楼层仅携带旧过渡根（无 storageFrame），可省略此字段。 */
+  storageFrame?: TableStorageFrameV2_ACU;
+  /** 移除旧过渡根前保留的 SPv7.9 过渡根备份（可选字段，旧版本自动忽略）。 */
+  spv79TransitionCheckpoint?: Spv79TransitionCheckpointV1_ACU;
+  /** 移除旧过渡根前保留的兼容过渡根备份（可选字段，旧版本自动忽略）。 */
+  compatTransitionCheckpoint?: CompatTransitionCheckpointV1_ACU;
   /** 将错误落在较晚楼层的 full checkpoint 前移时，被 replay 忽略的前缀证据。 */
   discardedPrefixFrames?: Array<{
     messageIndex: number;

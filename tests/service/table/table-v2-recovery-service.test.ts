@@ -1223,5 +1223,114 @@ describe('table-v2-recovery-service', () => {
     expect(afterDiagnosis.status).toBe('healthy');
   });
 
+  it('阻断 3：temporary_sheet_anchor_convergence 移除旧过渡根前备份到对应楼层 recoveryBackup（含无 storageFrame 楼层）且可导出', async () => {
+    const template = {
+      mate: { type: 'acu', version: 1 },
+      sheet_global: {
+        uid: 'global_state',
+        name: '全局数据表',
+        content: [['row_id', 'cur_time']],
+        sourceData: { ddl: 'CREATE TABLE global_state (row_id INTEGER PRIMARY KEY, cur_time TEXT);' },
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    } as any;
+    const rootFrame = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '旧铁剑']]) });
+    const compatOnFloor1NoFrame = {
+      version: 1 as const,
+      kind: 'compat_replay_transition' as const,
+      createdAt: 10,
+      data: data([['1', '旧铁剑']]),
+      cutoff: { messageIndex: 1, seq: 0, operationIndex: 0 },
+      tolerances: ['legacy_meta_update_ddl'],
+    };
+    const spv79OnSource = {
+      version: 1 as const,
+      kind: 'spv79_duplicate_row_id_transition' as const,
+      createdAt: 15,
+      data: data([['1', '旧铁剑']]),
+      cutoff: { messageIndex: 2, seq: 0, operationIndex: 0 },
+    };
+    const laterFrame = frame(undefined, [{
+      seq: 1,
+      entryId: 'temp-anchor-floor-2-transition',
+      createdAt: 20,
+      source: 'manual_crud',
+      targetMessageIndex: 2,
+      aiFloor: 3,
+      filledSheetKeys: ['sheet_global'],
+      changedSheetKeys: ['sheet_global'],
+      groupKeys: [],
+      operations: [{
+        kind: 'sql_sheet_batch',
+        sheetKey: 'sheet_global',
+        tableName: 'quanjushujubiao',
+        statements: ["INSERT INTO quanjushujubiao (row_id, cur_time) VALUES (1, '2026-08-07 00:20')"],
+        reason: 'system',
+      }],
+    }]);
+    h.chat = [
+      {
+        is_user: false,
+        TavernDB_ACU_ScopedConfig: {
+          version: 1,
+          template: { '': { mode: 'chat_override', isolationKey: '', templateStr: JSON.stringify(template) } },
+        },
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: rootFrame,
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            compatTransitionCheckpoint: compatOnFloor1NoFrame,
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: laterFrame,
+            spv79TransitionCheckpoint: spv79OnSource,
+          },
+        },
+      },
+    ];
+
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.status).toBe('recoverable_temporary_sheet_anchor');
+    const committed = await commitPreparedV2Recovery_ACU(prepared.planId!);
+    expect(committed.status).toBe('committed');
+
+    const tag1 = h.chat[1].TavernDB_ACU_IsolatedData[''];
+    const tag2 = h.chat[2].TavernDB_ACU_IsolatedData[''];
+    expect(tag1.compatTransitionCheckpoint).toBeUndefined();
+    expect(tag2.spv79TransitionCheckpoint).toBeUndefined();
+    expect(tag1.recoveryBackup).toMatchObject({
+      version: 1,
+      recoveryKind: 'temporary_sheet_anchor_convergence',
+      failedMessageIndex: 1,
+      compatTransitionCheckpoint: compatOnFloor1NoFrame,
+    });
+    expect(tag2.recoveryBackup).toMatchObject({
+      version: 1,
+      recoveryKind: 'temporary_sheet_anchor_convergence',
+      failedMessageIndex: 2,
+      storageFrame: JSON.parse(JSON.stringify(laterFrame)),
+      spv79TransitionCheckpoint: spv79OnSource,
+    });
+
+    const exported = exportCurrentChatRawV2FramesBackup_ACU('', h.chat);
+    expect(exported.frames.find(f => f.messageIndex === 1)?.recoveryBackup?.compatTransitionCheckpoint).toEqual(compatOnFloor1NoFrame);
+    expect(exported.frames.find(f => f.messageIndex === 2)?.recoveryBackup?.spv79TransitionCheckpoint).toEqual(spv79OnSource);
+  });
+
 });
 

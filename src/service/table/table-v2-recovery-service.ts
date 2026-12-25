@@ -651,20 +651,30 @@ function planAffectedFramesUnchanged_ACU(plan: RecoveryPlan_ACU): string | null 
 /** 单条消息上 recoveryBackupHistory 保留的上限：不覆盖首份 recoveryBackup，同时防止重复建档导致历史无限增长。 */
 const MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU = 5;
 
+function getRecoveryBackupContentFingerprint_ACU(
+  backup: Partial<TableV2RecoveryBackup_ACU> | null | undefined,
+): string {
+  return JSON.stringify({
+    storageFrame: backup?.storageFrame ?? null,
+    spv79TransitionCheckpoint: backup?.spv79TransitionCheckpoint ?? null,
+    compatTransitionCheckpoint: backup?.compatTransitionCheckpoint ?? null,
+  });
+}
+
 function attachRecoveryBackupPreservingExisting_ACU(
   tagData: Record<string, any>,
   newBackup: TableV2RecoveryBackup_ACU,
 ): void {
   const existing = tagData.recoveryBackup;
   if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
-    const newFrameFingerprint = JSON.stringify(newBackup.storageFrame ?? null);
-    if (JSON.stringify(existing.storageFrame ?? null) === newFrameFingerprint) {
+    const newBackupFingerprint = getRecoveryBackupContentFingerprint_ACU(newBackup);
+    if (getRecoveryBackupContentFingerprint_ACU(existing) === newBackupFingerprint) {
       return;
     }
     const history: TableV2RecoveryBackup_ACU[] = Array.isArray(tagData.recoveryBackupHistory)
       ? clone_ACU(tagData.recoveryBackupHistory)
       : [];
-    const deduped = history.filter(item => JSON.stringify(item?.storageFrame ?? null) !== newFrameFingerprint);
+    const deduped = history.filter(item => getRecoveryBackupContentFingerprint_ACU(item) !== newBackupFingerprint);
     deduped.push(clone_ACU(newBackup));
     if (deduped.length > MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU) {
       deduped.splice(0, deduped.length - MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU);
@@ -775,6 +785,11 @@ function removeTransitionCheckpointsUpToIndex_ACU(
   chat: any[],
   isolationKey: string,
   maxMessageIndex: number,
+  backupOptions?: {
+    createdAt: number;
+    recoveryKind: TableV2RecoveryBackup_ACU['recoveryKind'];
+    sourceMessageIndex: number;
+  },
 ): number[] {
   const removedIndices: number[] = [];
   const upperBound = Math.min(chat.length - 1, maxMessageIndex);
@@ -785,8 +800,44 @@ function removeTransitionCheckpointsUpToIndex_ACU(
     if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) continue;
     if (!('compatTransitionCheckpoint' in tagData) && !('spv79TransitionCheckpoint' in tagData)) continue;
     const isolatedData = cloneIsolatedData_ACU(message);
-    const nextTag = isolatedData[isolationKey];
+    const nextTag = isolatedData[isolationKey] as Record<string, any> | undefined;
     if (nextTag && typeof nextTag === 'object' && !Array.isArray(nextTag)) {
+      const prevCompat = nextTag.compatTransitionCheckpoint;
+      const prevSpv79 = nextTag.spv79TransitionCheckpoint;
+      if (backupOptions && (prevCompat !== undefined || prevSpv79 !== undefined)) {
+        const isSameOpBackup = (entry: any): boolean => (
+          Boolean(entry && typeof entry === 'object' && !Array.isArray(entry))
+          && entry.createdAt === backupOptions.createdAt
+          && entry.recoveryKind === backupOptions.recoveryKind
+          && entry.sourceMessageIndex === backupOptions.sourceMessageIndex
+          && entry.failedMessageIndex === messageIndex
+        );
+        const mergeTransitionsInto = (entry: Record<string, any>): void => {
+          if (prevCompat !== undefined && entry.compatTransitionCheckpoint === undefined) {
+            entry.compatTransitionCheckpoint = clone_ACU(prevCompat);
+          }
+          if (prevSpv79 !== undefined && entry.spv79TransitionCheckpoint === undefined) {
+            entry.spv79TransitionCheckpoint = clone_ACU(prevSpv79);
+          }
+        };
+        const historyList = Array.isArray(nextTag.recoveryBackupHistory) ? nextTag.recoveryBackupHistory : null;
+        const lastHistory = historyList && historyList.length > 0 ? historyList[historyList.length - 1] : null;
+        if (isSameOpBackup(nextTag.recoveryBackup)) {
+          mergeTransitionsInto(nextTag.recoveryBackup);
+        } else if (isSameOpBackup(lastHistory)) {
+          mergeTransitionsInto(lastHistory);
+        } else {
+          attachRecoveryBackupPreservingExisting_ACU(nextTag, {
+            version: 1,
+            createdAt: backupOptions.createdAt,
+            recoveryKind: backupOptions.recoveryKind,
+            sourceMessageIndex: backupOptions.sourceMessageIndex,
+            failedMessageIndex: messageIndex,
+            ...(prevCompat !== undefined ? { compatTransitionCheckpoint: clone_ACU(prevCompat) } : {}),
+            ...(prevSpv79 !== undefined ? { spv79TransitionCheckpoint: clone_ACU(prevSpv79) } : {}),
+          });
+        }
+      }
       delete nextTag.compatTransitionCheckpoint;
       delete nextTag.spv79TransitionCheckpoint;
       message.TavernDB_ACU_IsolatedData = isolatedData;
@@ -891,10 +942,23 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
         sourceMessageIndex,
       });
     }
-    removeTransitionCheckpointsUpToIndex_ACU(candidateChat, plan.isolationKey, sourceMessageIndex);
+    removeTransitionCheckpointsUpToIndex_ACU(candidateChat, plan.isolationKey, sourceMessageIndex - 1, {
+      createdAt: now,
+      recoveryKind: plan.kind,
+      sourceMessageIndex,
+    });
   }
 
   const isolatedData = cloneIsolatedData_ACU(sourceMessage) as Record<string, any>;
+  const existingSourceTag = isolatedData[plan.isolationKey] && typeof isolatedData[plan.isolationKey] === 'object' && !Array.isArray(isolatedData[plan.isolationKey])
+    ? isolatedData[plan.isolationKey] as Record<string, any>
+    : {};
+  const previousSourceCompatTransition = plan.kind === 'temporary_sheet_anchor_convergence'
+    ? existingSourceTag.compatTransitionCheckpoint
+    : undefined;
+  const previousSourceSpv79Transition = plan.kind === 'temporary_sheet_anchor_convergence'
+    ? existingSourceTag.spv79TransitionCheckpoint
+    : undefined;
   // 修复的是已验证的 checkpoint 基底，不是把其后 artifact 一并抹掉。
   // 只有已被诊断为完整可替换的孤立 frame/临时补锚才收敛为纯 checkpoint。
   const recoveredFrame: TableStorageFrameV2_ACU = plan.kind === 'repaired_full_checkpoint'
@@ -905,6 +969,10 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
     _acu_storage_version: 2 as const,
     storageFrame: recoveredFrame,
   };
+  if (plan.kind === 'temporary_sheet_anchor_convergence') {
+    delete nextTagData.compatTransitionCheckpoint;
+    delete nextTagData.spv79TransitionCheckpoint;
+  }
   if (plan.kind === 'restored_from_recovery_backup' && sourceTagData.recoveryBackup) {
     nextTagData.recoveryBackup = clone_ACU(sourceTagData.recoveryBackup);
   } else {
@@ -915,6 +983,8 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
       sourceMessageIndex,
       failedMessageIndex: sourceMessageIndex,
       storageFrame: clone_ACU(sourceTagData.storageFrame),
+      ...(previousSourceCompatTransition !== undefined ? { compatTransitionCheckpoint: clone_ACU(previousSourceCompatTransition) } : {}),
+      ...(previousSourceSpv79Transition !== undefined ? { spv79TransitionCheckpoint: clone_ACU(previousSourceSpv79Transition) } : {}),
     });
   }
   isolatedData[plan.isolationKey] = nextTagData;
@@ -2775,11 +2845,17 @@ function buildCurrentTableArchiveCandidateChat_ACU(plan: CurrentTableArchivePlan
     if (downgraded) downgradedFullCheckpointIndices.push(messageIndex);
   }
 
-  // 2. 移除目标层及之前的旧过渡根（spv79TransitionCheckpoint / compatTransitionCheckpoint）。
+  // 2. 移除目标层之前的旧过渡根（spv79TransitionCheckpoint / compatTransitionCheckpoint），移除前写入对应楼层恢复备份；
+  //    目标层自身的旧过渡根与原 storageFrame 在步骤 3 中合并入同一份恢复备份。
   const removedTransitionCheckpointIndices = removeTransitionCheckpointsUpToIndex_ACU(
     candidateChat,
     plan.isolationKey,
-    targetMessageIndex,
+    targetMessageIndex - 1,
+    {
+      createdAt: now,
+      recoveryKind: 'current_table_archive',
+      sourceMessageIndex: targetMessageIndex,
+    },
   );
 
   // 3. 在目标层写入新的 full checkpoint（reason=integrity_repair）与迁移的 sheet_hide 事件。
@@ -2840,6 +2916,12 @@ function buildCurrentTableArchiveCandidateChat_ACU(plan: CurrentTableArchivePlan
     ? clone_ACU(isolatedData[plan.isolationKey])
     : {};
   const previousRawFrame = existingTag.storageFrame;
+  const previousCompatTransition = existingTag.compatTransitionCheckpoint;
+  const previousSpv79Transition = existingTag.spv79TransitionCheckpoint;
+  const targetHadTransition = ('compatTransitionCheckpoint' in existingTag) || ('spv79TransitionCheckpoint' in existingTag);
+  if (targetHadTransition) {
+    removedTransitionCheckpointIndices.push(targetMessageIndex);
+  }
   const nextTagData: Record<string, any> = {
     ...existingTag,
     _acu_storage_version: 2 as const,
@@ -2848,14 +2930,16 @@ function buildCurrentTableArchiveCandidateChat_ACU(plan: CurrentTableArchivePlan
   };
   delete nextTagData.compatTransitionCheckpoint;
   delete nextTagData.spv79TransitionCheckpoint;
-  if (previousRawFrame !== undefined) {
+  if (previousRawFrame !== undefined || previousCompatTransition !== undefined || previousSpv79Transition !== undefined) {
     attachRecoveryBackupPreservingExisting_ACU(nextTagData, {
       version: 1,
       createdAt: now,
       recoveryKind: 'current_table_archive',
       sourceMessageIndex: targetMessageIndex,
       failedMessageIndex: targetMessageIndex,
-      storageFrame: clone_ACU(previousRawFrame) as TableStorageFrameV2_ACU,
+      ...(previousRawFrame !== undefined ? { storageFrame: clone_ACU(previousRawFrame) as TableStorageFrameV2_ACU } : {}),
+      ...(previousCompatTransition !== undefined ? { compatTransitionCheckpoint: clone_ACU(previousCompatTransition) } : {}),
+      ...(previousSpv79Transition !== undefined ? { spv79TransitionCheckpoint: clone_ACU(previousSpv79Transition) } : {}),
     });
   }
   isolatedData[plan.isolationKey] = nextTagData;
