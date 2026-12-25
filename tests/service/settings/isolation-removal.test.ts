@@ -963,15 +963,21 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).autoUpdateThreshold).toBe(6);
     expect(JSON.parse(ns[getProfileTemplateKey_ACU('')]).mate.updateConfigUiSentinel).toBe(-1);
 
-    // 重新加载后规格化模板与设置保持完整，且收敛稳定不再循环写入
+    // 重新加载后规格化模板与设置保持完整，不再进入默认态核对，内容稳定不来回抖动且可继续保存
     loadSettings_ACU();
+    expect(getCurrentSettingsLoadBaseline_ACU()?.loadedFromDefaults).toBe(false);
+    expect(await verifySettingsWithServerBeforeFirstWrite_ACU()).toEqual({ status: 'not_required' });
     expect(settings_ACU.autoUpdateThreshold).toBe(6);
     expect(JSON.parse(TABLE_TEMPLATE_ACU).mate.updateConfigUiSentinel).toBe(-1);
-    saveFn.mockClear();
+
+    const stableMeta = ns[STORAGE_KEY_GLOBAL_META_ACU];
+    const stableSettings = ns[getProfileSettingsKey_ACU('')];
+    const stableTemplate = ns[getProfileTemplateKey_ACU('')];
     loadSettings_ACU();
-    expect(saveFn).not.toHaveBeenCalled();
-    expect(settings_ACU.autoUpdateThreshold).toBe(6);
-    expect(JSON.parse(TABLE_TEMPLATE_ACU).mate.updateConfigUiSentinel).toBe(-1);
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBe(stableMeta);
+    expect(ns[getProfileSettingsKey_ACU('')]).toBe(stableSettings);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(stableTemplate);
+    expect(saveSettings_ACU().saved).toBe(true);
   });
 
   it('【1b】元信息存在、缺默认设置 + 需刷新的默认模板：加载期零写入，核对一次通过，首次保存一并落盘，重载不丢且稳定', async () => {
@@ -1018,15 +1024,21 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).tableTemplateDefaultsRefreshVersion)
       .toBe(TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU);
 
-    // 重新加载后刷新结果不丢，且收敛稳定不再循环写入
+    // 重新加载后刷新结果不丢、不再判冲突，存储内容稳定且可继续保存
     loadSettings_ACU();
+    expect(getCurrentSettingsLoadBaseline_ACU()?.loadedFromDefaults).toBe(false);
+    expect(await verifySettingsWithServerBeforeFirstWrite_ACU()).toEqual({ status: 'not_required' });
     expect(TABLE_TEMPLATE_ACU).toBe(expectedRefreshedTemplate);
     expect(ns[getProfileTemplateKey_ACU('')]).toBe(expectedRefreshedTemplate);
-    saveFn.mockClear();
+
+    const stableMeta = ns[STORAGE_KEY_GLOBAL_META_ACU];
+    const stableSettings = ns[getProfileSettingsKey_ACU('')];
+    const stableTemplate = ns[getProfileTemplateKey_ACU('')];
     loadSettings_ACU();
-    expect(saveFn).not.toHaveBeenCalled();
-    expect(TABLE_TEMPLATE_ACU).toBe(expectedRefreshedTemplate);
-    expect(ns[getProfileTemplateKey_ACU('')]).toBe(expectedRefreshedTemplate);
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBe(stableMeta);
+    expect(ns[getProfileSettingsKey_ACU('')]).toBe(stableSettings);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe(stableTemplate);
+    expect(saveSettings_ACU().saved).toBe(true);
   });
 
   it('【1c】元信息存在、缺默认设置 + 缺迁移标记的向量配置：加载期零写入，核对一次通过，首次保存落盘，重载稳定', async () => {
@@ -1082,13 +1094,21 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     expect(persistedMeta.vectorMemoryConfigGlobal.keywordPromptRefactorVersion)
       .toBe(VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU);
 
-    // 重新加载后迁移标记完整保留，且收敛稳定不再循环写入
+    // 重新加载后迁移标记完整保留、不再判冲突，存储内容稳定且可继续保存
     loadSettings_ACU();
+    expect(getCurrentSettingsLoadBaseline_ACU()?.loadedFromDefaults).toBe(false);
+    expect(await verifySettingsWithServerBeforeFirstWrite_ACU()).toEqual({ status: 'not_required' });
     expect(globalMeta_ACU.vectorMemoryConfigGlobal.defaultsRefreshVersion)
       .toBe(VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU);
-    saveFn.mockClear();
+    expect(globalMeta_ACU.vectorMemoryConfigGlobal.keywordPromptRefactorVersion)
+      .toBe(VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU);
+
+    const stableMeta = ns[STORAGE_KEY_GLOBAL_META_ACU];
+    const stableSettings = ns[getProfileSettingsKey_ACU('')];
     loadSettings_ACU();
-    expect(saveFn).not.toHaveBeenCalled();
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBe(stableMeta);
+    expect(ns[getProfileSettingsKey_ACU('')]).toBe(stableSettings);
+    expect(saveSettings_ACU().saved).toBe(true);
   });
 
   it('【顺带】旧模板键仅含空白字符且无旧设置时：不进入旧版迁移，不写回全局元信息', async () => {

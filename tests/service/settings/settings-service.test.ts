@@ -970,6 +970,7 @@ describe('loadSettings_ACU', () => {
   });
 
   it('补齐缺失的 V2 rollout 开关与 allowlist，且持久化全局配置', () => {
+    mockReadProfileSettings.mockReturnValue({});
     mockGlobalMeta.vectorMemoryConfigGlobal = {
       defaultsRefreshVersion: 'old-vector-defaults',
     };
@@ -982,6 +983,7 @@ describe('loadSettings_ACU', () => {
   });
 
   it('当前 defaults marker 下仍补齐缺失的 V2 rollout 字段并持久化，不触发关键词默认值覆盖', () => {
+    mockReadProfileSettings.mockReturnValue({});
     mockGlobalMeta.vectorMemoryConfigGlobal = {
       defaultsRefreshVersion: 'spv3.6.3-keyword-prompt-content-based-refresh',
       contentSafetyPromptForceDefaultVersion: 'test-content-safety-default-prompts',
@@ -997,6 +999,7 @@ describe('loadSettings_ACU', () => {
   });
 
   it('spv9.2 源文本升级：minScore 仍是旧默认 0.45 时迁到新默认，并写入 marker', () => {
+    mockReadProfileSettings.mockReturnValue({});
     mockGlobalMeta.vectorMemoryConfigGlobal = {
       defaultsRefreshVersion: 'spv3.6.3-keyword-prompt-content-based-refresh',
       minScore: 0.45,
@@ -1041,6 +1044,7 @@ describe('loadSettings_ACU', () => {
   });
 
   it('spv9.2 召回参数一次性强制覆盖：只刷召回参数，不动 API/密钥/模型/提示词/命名空间', () => {
+    mockReadProfileSettings.mockReturnValue({});
     mockGlobalMeta.vectorMemoryConfigGlobal = {
       defaultsRefreshVersion: 'spv3.6.3-keyword-prompt-content-based-refresh',
       sourceTextUpgradeVersion: 'spv9.2-chronicle-source-text',
@@ -1104,6 +1108,7 @@ describe('loadSettings_ACU', () => {
   });
 
   it('一次性强制开启 V2 writer：未标记 marker 的显式 false 会被反转为 true 并写入 marker', () => {
+    mockReadProfileSettings.mockReturnValue({});
     mockGlobalMeta.vectorMemoryConfigGlobal = {
       defaultsRefreshVersion: 'spv3.6.3-keyword-prompt-content-based-refresh',
       summaryIndexV2WriteEnabled: false,
@@ -1241,6 +1246,7 @@ describe('loadSettings_ACU', () => {
   });
 
   it('一次性默认模板刷新会覆盖旧默认模板', () => {
+    mockReadProfileSettings.mockReturnValue({});
     mockReadProfileTemplate.mockReturnValue(DEFAULT_TEMPLATE_STR_ACU);
     mockGetDefaultTemplateSnapshot.mockReturnValue({ templateStr: NEW_DEFAULT_TEMPLATE_STR_ACU });
 
@@ -1442,7 +1448,7 @@ describe('#88 设置防覆盖保护', () => {
     });
   });
 
-  it('globalMeta.vectorMemoryConfigGlobal 迁移但配置档设置缺失时，仅写回 globalMeta，绝不写入默认配置档设置', () => {
+  it('globalMeta.vectorMemoryConfigGlobal 迁移但配置档设置缺失时，加载期仅在内存完成迁移、绝不写回 globalMeta 或默认配置档设置', () => {
     mockGlobalMeta.vectorMemoryConfigGlobal = {
       defaultsRefreshVersion: 'old-vector-defaults',
     };
@@ -1450,9 +1456,15 @@ describe('#88 设置防覆盖保护', () => {
 
     loadSettings_ACU();
 
-    expect(mockSaveGlobalMeta).toHaveBeenCalled();
+    expect(mockGlobalMeta.vectorMemoryConfigGlobal.defaultsRefreshVersion)
+      .toBe('spv3.6.3-keyword-prompt-content-based-refresh');
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
     expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
     expect(mockWriteProfileSettings).not.toHaveBeenCalled();
+    expect(getSettingsLoadReadinessSnapshot_ACU()).toMatchObject({
+      loadedFromDefaults: true,
+      serverCheckState: 'required',
+    });
   });
 
   it('globalMeta 缺失但默认槽位存在旧设置时，加载期仍禁止自动写回以免固化空隔离码', () => {
