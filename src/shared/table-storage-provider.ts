@@ -177,6 +177,7 @@ export interface ITableStorageProvider {
   loadFromChat(): Promise<{
     loaded: boolean;
     source: 'merged' | 'initialized' | 'empty';
+    scopeChanged?: boolean;
     error?: string;
   }>;
 

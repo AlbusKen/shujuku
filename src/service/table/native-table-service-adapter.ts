@@ -31,6 +31,7 @@ export class NativeTableServiceAdapter implements ITableStorageProvider {
   async loadFromChat(): Promise<{
     loaded: boolean;
     source: 'merged' | 'initialized' | 'empty';
+    scopeChanged?: boolean;
     error?: string;
   }> {
     logDebug_ACU('[原生适配器] loadFromChat: 开始加载表格数据');

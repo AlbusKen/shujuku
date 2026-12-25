@@ -13,7 +13,7 @@ import { setStorageMode_ACU, setAutoUpdateEnabled_ACU } from '../../service/sett
 import { handleManualUpdate_ACU } from '../triggers/update-process';
 import { handleManualSelectAll_ACU, handleManualSelectNone_ACU } from '../components/table-selector';
 import { renderPromptSegments_ACU, getCharCardPromptFromUI_ACU } from '../components/plot-editors';
-import { switchStorageMode } from '../../service/table/table-storage-strategy';
+import { getCurrentProviderMode, switchStorageMode } from '../../service/table/table-storage-strategy';
 import { getCurrentStorageMode } from '../../service/table/storage-mode';
 
 /**
@@ -199,13 +199,31 @@ export async function bindStatusEvents_ACU(): Promise<void> {
                   }
 
                   // 执行模式切换（包含数据重载和 fallback）
-                  await switchStorageMode(selectedMode);
+                  const switchResult = await switchStorageMode(selectedMode);
+                  if (switchResult && !switchResult.switched) {
+                      const alignedMode = switchResult.activeMode ?? previousMode;
+                      const rollbackResult = setStorageMode_ACU(alignedMode);
+                      if (!rollbackResult.ok) {
+                          logError_ACU('存储模式回滚失败:', rollbackResult.message);
+                      }
+                      $storageModeRadios.filter(`[value="${alignedMode}"]`).prop('checked', true);
+                      showToastr_ACU(
+                          'warning',
+                          switchResult.error || `切换期间聊天已变化，未能完成切换，已保持${alignedMode === 'sqlite' ? 'SQLite' : '原生'}模式。`,
+                      );
+                      return;
+                  }
 
-                  showToastr_ACU('success', `已切换到 ${targetModeLabel} 模式，数据已重新加载。`);
+                  showToastr_ACU(
+                      'success',
+                      switchResult?.reloadedForCurrentChat
+                          ? `已切换到 ${targetModeLabel} 模式，并已按当前聊天重新加载数据。`
+                          : `已切换到 ${targetModeLabel} 模式，数据已重新加载。`,
+                  );
                   logDebug_ACU(`存储模式已切换: ${previousMode} → ${selectedMode}`);
               } catch (e: any) {
-                  // 切换失败：回滚 settings 到切换前的模式，避免 storageMode 与运行时 provider 分叉。
-                  const fallbackMode = getCurrentStorageMode(); // switchStorageMode 内部可能已 fallback
+                  // 切换失败：回滚 settings 到与运行时一致的模式，避免 storageMode 与运行时 provider 分叉。
+                  const fallbackMode = getCurrentProviderMode() ?? previousMode;
                   const rollbackResult = setStorageMode_ACU(fallbackMode);
                   if (!rollbackResult.ok) {
                       logError_ACU('存储模式回滚失败:', rollbackResult.message);
