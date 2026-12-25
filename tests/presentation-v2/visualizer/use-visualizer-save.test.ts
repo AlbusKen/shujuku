@@ -2735,4 +2735,65 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
       }
     });
   });
+
+  describe('K2F3 第 3 项：保存等待期间草稿被重载替换时的前后核对保护', () => {
+    it('saveTemplateToCurrentChat 建档/恢复等待期间草稿被 loadSnapshot 替换时停止提交、保留新草稿且不标记已保存', async () => {
+      const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+      const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+      const recoveryGuardMod = await import('../../../src/presentation-v2/composables/useTemplateRecoveryGuard');
+
+      const store = useVisualizerStore();
+      store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('原表') }, ['sheet_test_vz2']);
+      store.currentSheet.name = '旧草稿改名';
+      store.setDirty(true);
+
+      const guardSpy = vi.spyOn(recoveryGuardMod, 'ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU')
+        .mockImplementationOnce(async () => {
+          // 模拟 isSaving 期间用户点击“重新载入外部数据”（forceReloadFromCurrentContext -> loadSnapshot）
+          store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('新载入表') }, ['sheet_test_vz2']);
+          return { success: true, dataWasReset: false };
+        });
+
+      serviceMock.resolveTemplateSwitchMode_ACU
+        .mockReturnValueOnce({ mode: 'blocked', reason: '需要预检' } as any)
+        .mockReturnValueOnce({ mode: 'inherit' } as any);
+      serviceMock.validateCurrentChatTableRecovery_ACU
+        .mockResolvedValueOnce({ success: false })
+        .mockResolvedValueOnce({ success: true });
+      serviceMock.replayData = { mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('新载入表') };
+
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+      expect(saved).toBe(false);
+      expect(serviceMock.commitCurrentFloorTemplateChanges_ACU).not.toHaveBeenCalled();
+      expect(store.tempData?.sheet_test_vz2?.name).toBe('新载入表');
+      expect(store.lastSavedTarget).toBeNull();
+      expect(toastMock.warning).toHaveBeenCalled();
+      expect(String(toastMock.warning.mock.calls[0]?.[0] || '')).not.toContain('终止');
+      guardSpy.mockRestore();
+    });
+
+    it('saveTemplateToGlobal 确认等待期间草稿被 loadSnapshot 替换时停止写预设并保留新草稿', async () => {
+      const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+      const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+
+      const store = useVisualizerStore();
+      store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('旧全局草稿') }, ['sheet_test_vz2']);
+      store.setDirty(true);
+
+      const saved = await useVisualizerSave({
+        confirmOverwriteGlobalPreset: vi.fn(async () => {
+          store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('等待期间重载的新表') }, ['sheet_test_vz2']);
+          return true;
+        }),
+      }).saveTemplateToGlobal();
+
+      expect(saved).toBe(false);
+      expect(serviceMock.upsertTemplatePreset_ACU).not.toHaveBeenCalled();
+      expect(serviceMock.applyTemplatePresetToCurrent_ACU).not.toHaveBeenCalled();
+      expect(store.tempData?.sheet_test_vz2?.name).toBe('等待期间重载的新表');
+      expect(store.lastSavedTarget).toBeNull();
+      expect(toastMock.warning).toHaveBeenCalled();
+    });
+  });
 });

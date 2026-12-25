@@ -616,4 +616,44 @@ describe('K2F3 可视化编辑器保存安全（集成）', () => {
     expect(replayed?.data.sheet_1?.orderNo).toBe(0);
     expect(replayed?.data.sheet_0?.orderNo).toBe(1);
   });
+
+  it('第 3 项：建档等待期间草稿被重载替换时停止提交、保留新草稿且不标记已保存，并如实说明历史已改写', async () => {
+    h.state.chat = buildLegacySingletonLogChat(false);
+    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      backgroundFixation: 'skip',
+    });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+
+    const store = useVisualizerStore();
+    store.loadSnapshot(JSON.parse(JSON.stringify(displayed!.data)), ['sheet_0']);
+    store.tempData!.sheet_stale = makeSheet('旧待提交表', [], { uid: 'stale', orderNo: 1 });
+    store.sheetOrder.push('sheet_stale');
+    store.setDirty(true);
+
+    // 模拟建档落盘等待期间，外部刷新/重载按钮调用 loadSnapshot 替换编辑器草稿
+    h.saveChatToHostStrict.mockImplementationOnce(async () => {
+      const reloaded = JSON.parse(JSON.stringify(displayed!.data));
+      reloaded.sheet_0.sourceData.note = '等待期间新载入的说明';
+      store.loadSnapshot(reloaded, ['sheet_0']);
+    });
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(false);
+    expect(store.lastSavedTarget).toBeNull();
+    // 新草稿完整保留，未被旧变更集覆盖
+    expect(store.tempData?.sheet_0?.sourceData?.note).toBe('等待期间新载入的说明');
+    expect(store.tempData?.sheet_stale).toBeUndefined();
+    // 旧草稿中的 sheet_stale 绝未写入聊天
+    const afterReplay = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(afterReplay?.data.sheet_stale).toBeUndefined();
+    const warnToast = useToastStore().items.find(item => item.kind === 'warning');
+    expect(warnToast?.text || '').toContain('草稿');
+    expect(warnToast?.text || '').toContain('建立新存档并留有备份');
+    expect(warnToast?.text || '').not.toContain('终止');
+  });
 });

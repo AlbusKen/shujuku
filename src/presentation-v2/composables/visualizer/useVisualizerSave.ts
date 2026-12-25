@@ -117,6 +117,7 @@ type GlobalTemplateSaveResult =
   | { status: 'saved'; presetName: string }
   | { status: 'unchanged' }
   | { status: 'cancelled' }
+  | { status: 'draft_changed' }
   | {
     status: 'scope_switched';
     presetWritten: boolean;
@@ -289,6 +290,7 @@ async function saveGlobalTemplateSnapshot(
   interactions: VisualizerSaveInteractions,
   context: {
     isScopeCurrent: () => boolean;
+    isDraftUnchanged: () => boolean;
     rewriteState: V2HistoryRewriteState_ACU;
   },
 ): Promise<GlobalTemplateSaveResult> {
@@ -335,6 +337,7 @@ async function saveGlobalTemplateSnapshot(
       return { status: 'scope_switched', presetWritten: false, applied: false };
     }
     if (!promptedName) return { status: 'cancelled' };
+    if (!context.isDraftUnchanged()) return { status: 'draft_changed' };
     finalGlobalPresetName = normalizeTemplatePresetSelectionValue_ACU(String(promptedName).trim());
   } else {
     const confirmed = interactions.confirmOverwriteGlobalPreset
@@ -344,11 +347,13 @@ async function saveGlobalTemplateSnapshot(
       return { status: 'scope_switched', presetWritten: false, applied: false };
     }
     if (!confirmed) return { status: 'cancelled' };
+    if (!context.isDraftUnchanged()) return { status: 'draft_changed' };
   }
   if (!finalGlobalPresetName) return { status: 'cancelled' };
   if (!context.isScopeCurrent()) {
     return { status: 'scope_switched', presetWritten: false, applied: false };
   }
+  if (!context.isDraftUnchanged()) return { status: 'draft_changed' };
 
   const preparedSnapshot = sanitizeTemplateSnapshotForChat_ACU(templateObj);
   // 比较对象是「目标预设自身」的 templateStr，而不是全局 profile 串：
@@ -523,6 +528,19 @@ async function saveCurrentDataToChat(
 export function useVisualizerSave(interactions: VisualizerSaveInteractions = {}) {
   const visualizer = useVisualizerStore();
   const toastStore = useToastStore();
+
+  function captureVisualizerDraftSnapshot() {
+    return {
+      tempData: cloneData(visualizer.tempData),
+      sheetOrder: [...visualizer.sheetOrder],
+      templateBaseData: cloneData(visualizer.templateBaseData),
+      templateBaseSheetOrder: [...visualizer.templateBaseSheetOrder],
+      deletedSheetKeys: [...visualizer.deletedSheetKeys],
+      tableLockDrafts: cloneData(visualizer.tableLockDrafts),
+      pendingLockChanges: cloneData(visualizer.pendingLockChanges),
+      lockDirty: visualizer.lockDirty,
+    };
+  }
 
   async function runSaving(task: () => Promise<boolean>): Promise<boolean> {
     if (visualizer.isSaving) return false;
@@ -767,7 +785,22 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
     return runSaving(async () => {
       const scopeBefore = captureCurrentRecoveryScope_ACU();
       const rewriteState = createV2HistoryRewriteState_ACU();
+      const initialDraftSnapshot = captureVisualizerDraftSnapshot();
       const isScopeCurrent = (): boolean => currentRecoveryScopeMatches_ACU(scopeBefore);
+      const ensureDraftUnchangedBeforeCommit = (): boolean => {
+        if (sameTemplateValue_ACU(initialDraftSnapshot, captureVisualizerDraftSnapshot())) {
+          return true;
+        }
+        toastStore.warning(
+          decoratePostRewriteFailureError_ACU(
+            rewriteState,
+            '编辑器草稿在保存等待期间已变化，已保留最新草稿并停止提交，请核对后重新保存。',
+            '模板保存',
+          ),
+          { muteable: false, durationMs: 6000 },
+        );
+        return false;
+      };
       const notifyVisualizerScopeSwitched = (savedToOriginal: boolean): false => {
         toastStore.warning(
           savedToOriginal
@@ -933,8 +966,10 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
           );
           return null;
         }
+        if (!ensureDraftUnchangedBeforeCommit()) return null;
         const baselineCheck = await verifyVisualizerDraftBaselineAfterRewrite(isolationKey);
         if (baselineCheck !== 'ok') return null;
+        if (!ensureDraftUnchangedBeforeCommit()) return null;
         return { switchMode: recheckedSwitchMode };
       };
 
@@ -975,6 +1010,7 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
             requestId: `visualizer_v2_save:${guideIsolationKey}`,
           });
           if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || Boolean(demotion?.demoted));
+          if (!ensureDraftUnchangedBeforeCommit()) return false;
           if (!demotion.ok && demotion.noReplayRoot === true) {
             logDebug_ACU(`[ACU-V2 Visualizer] 聊天无回放根，跳过降级直接 scope-only：${demotion.reason}`);
           } else if (!demotion.ok) {
@@ -1390,6 +1426,7 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
           requestId: `visualizer_v2_save:${guideIsolationKey}`,
         });
         if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || Boolean(demotion?.demoted));
+        if (!ensureDraftUnchangedBeforeCommit()) return false;
         if (!demotion.ok && demotion.noReplayRoot === true) {
           logDebug_ACU(`[ACU-V2 Visualizer] 聊天无回放根，跳过降级直接 scope-only：${demotion.reason}`);
         } else if (!demotion.ok) {
@@ -1574,7 +1611,9 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
       }
       const scopeBefore = captureCurrentRecoveryScope_ACU();
       const rewriteState = createV2HistoryRewriteState_ACU();
+      const initialDraftSnapshot = captureVisualizerDraftSnapshot();
       const isScopeCurrent = (): boolean => currentRecoveryScopeMatches_ACU(scopeBefore);
+      const isDraftUnchanged = (): boolean => sameTemplateValue_ACU(initialDraftSnapshot, captureVisualizerDraftSnapshot());
       const notifyGlobalScopeSwitched = (detail: {
         presetWritten: boolean;
         presetName?: string;
@@ -1606,9 +1645,14 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
       });
       const globalTemplateResult = await saveGlobalTemplateSnapshot(orderedData, interactions, {
         isScopeCurrent,
+        isDraftUnchanged,
         rewriteState,
       });
       if (globalTemplateResult.status === 'cancelled') return false;
+      if (globalTemplateResult.status === 'draft_changed') {
+        toastStore.warning('编辑器草稿在确认等待期间已变化，已保留最新草稿并取消全局模板保存。', { muteable: false, durationMs: 6000 });
+        return false;
+      }
       if (globalTemplateResult.status === 'scope_switched') {
         return notifyGlobalScopeSwitched(globalTemplateResult);
       }
