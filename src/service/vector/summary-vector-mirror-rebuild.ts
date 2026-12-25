@@ -138,12 +138,25 @@ export function selectRebuildSourceRowIds_ACU(options: {
 export type SummaryVectorMirrorRowRemovalSnapshot_ACU =
     | { kind: 'none' }
     | {
+        kind: 'invalidate';
+        sourceTableKey: string;
+    }
+    | {
         kind: 'ready';
         sourceTableKey: string;
         embedding: SummaryVectorEmbeddingIdentity_ACU;
         rows: Array<{ rowId: string; chunks: SummaryVectorChunkRef_ACU[] }>;
         packRefs: SummaryVectorPackRef_ACU[];
     };
+
+function chatHasAnySummaryVectorMirrorFrame_ACU(
+    chat: any[] | null | undefined,
+    isolationKey: string,
+): boolean {
+    return collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey).some(
+        (ref) => ref.frame.summaryVectorIndexFrame !== undefined,
+    );
+}
 
 /** 从当前 head 去掉清理范围内的 rowId，保留仍有 chunk 的行。 */
 export function selectRetainedVectorMirrorRows_ACU(
@@ -174,20 +187,23 @@ export async function snapshotSummaryVectorMirrorExcludingRows_ACU(options: {
     const sourceTableKey = String(options.sourceTableKey || findSummaryTable_ACU()?.summaryKey || '').trim();
     if (!Array.isArray(chat) || !sourceTableKey) return { kind: 'none' };
 
+    const isolationKey = getCurrentIsolationKey_ACU();
+    const hasMirrorFrames = chatHasAnySummaryVectorMirrorFrame_ACU(chat, isolationKey);
+    if (options.excludeAllCurrentRows === true) {
+        return hasMirrorFrames ? { kind: 'invalidate', sourceTableKey } : { kind: 'none' };
+    }
+
     const head = await resolveSummaryVectorMirrorHead_ACU({
         chat,
-        isolationKey: getCurrentIsolationKey_ACU(),
+        isolationKey,
         sourceTableKey,
         loadManifest: (ref) => loadSummaryVectorMirrorManifest_ACU(ref),
     });
     if (head.status !== 'ok' || !head.checkpoint || !isSummaryVectorEmbeddingIdentity_ACU(head.checkpoint.embedding)) {
-        return { kind: 'none' };
+        return hasMirrorFrames ? { kind: 'invalidate', sourceTableKey } : { kind: 'none' };
     }
 
-    const excludedRowIds = options.excludeAllCurrentRows === true
-        ? [...head.head.keys()]
-        : options.excludedRowIds;
-    const rows = selectRetainedVectorMirrorRows_ACU(head.head, excludedRowIds);
+    const rows = selectRetainedVectorMirrorRows_ACU(head.head, options.excludedRowIds);
     const usedPackHashes = new Set(rows.flatMap((row) => row.chunks.map((chunk) => chunk.packHash)));
     return {
         kind: 'ready',
@@ -203,27 +219,43 @@ async function stripSummaryVectorMirrorFrames_ACU(
     isolationKey: string,
     sourceTableKey: string,
 ): Promise<void> {
-    await runTableWriteTransaction_ACU({
-        source: 'vector_mirror',
-        reason: 'summary_vector_mirror_strip',
-        revisionImpact: 'derived_metadata',
-        isolationKey,
-        writeSet: [{ kind: 'sheet', sheetKey: sourceTableKey }],
-        workingDataMode: 'none',
-    }, async (ctx) => {
-        ctx.assertFresh?.('vector_mirror_strip:before_write');
-        await ctx.runCommit(async () => {
-            for (const ref of collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey)) {
-                if (ref.frame.summaryVectorIndexFrame) {
-                    delete ref.frame.summaryVectorIndexFrame;
+    const snapshots = chat.map((message) => ({
+        message,
+        existed: !!message && Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData'),
+        value: message && Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData')
+            ? JSON.parse(JSON.stringify(message.TavernDB_ACU_IsolatedData))
+            : undefined,
+    }));
+    try {
+        await runTableWriteTransaction_ACU({
+            source: 'vector_mirror',
+            reason: 'summary_vector_mirror_strip',
+            revisionImpact: 'derived_metadata',
+            isolationKey,
+            writeSet: [{ kind: 'sheet', sheetKey: sourceTableKey }],
+            workingDataMode: 'none',
+        }, async (ctx) => {
+            ctx.assertFresh?.('vector_mirror_strip:before_write');
+            await ctx.runCommit(async () => {
+                for (const ref of collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey)) {
+                    if (ref.frame.summaryVectorIndexFrame) {
+                        delete ref.frame.summaryVectorIndexFrame;
+                    }
                 }
-            }
-            // 只删除镜像帧：表格回放快照按帧内容指纹（排除镜像）校验，吸收本次保存的代次。
-            const generationBeforeSave = getTableReplayGeneration_ACU();
-            await saveChatToHostStrict_ACU();
-            absorbOwnTableSave_ACU(generationBeforeSave);
+                // 只删除镜像帧：表格回放快照按帧内容指纹（排除镜像）校验，吸收本次保存的代次。
+                const generationBeforeSave = getTableReplayGeneration_ACU();
+                await saveChatToHostStrict_ACU();
+                absorbOwnTableSave_ACU(generationBeforeSave);
+            });
         });
-    });
+    } catch (error) {
+        for (const item of snapshots) {
+            if (!item.message) continue;
+            if (item.existed) item.message.TavernDB_ACU_IsolatedData = item.value;
+            else delete item.message.TavernDB_ACU_IsolatedData;
+        }
+        throw error;
+    }
 }
 
 /**
@@ -242,6 +274,21 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
         return emptyResult_ACU({ success: true, skipped: true, reason: 'chat_empty' });
     }
     const isolationKey = getCurrentIsolationKey_ACU();
+    if (snapshot.kind === 'invalidate') {
+        if (!chatHasAnySummaryVectorMirrorFrame_ACU(chat, isolationKey)) {
+            return emptyResult_ACU({ success: true, skipped: true, reason: 'no_mirror' });
+        }
+        try {
+            await stripSummaryVectorMirrorFrames_ACU(chat, isolationKey, snapshot.sourceTableKey);
+            return emptyResult_ACU({ success: true, skipped: false, reason: 'invalidated_for_full_rebuild' });
+        } catch (error: any) {
+            return emptyResult_ACU({
+                reason: 'invalidate_commit_failed',
+                errors: [error?.message || String(error || '使旧交火索引失效失败')],
+            });
+        }
+    }
+
     const base = locateSummaryVectorMirrorBase_ACU(chat, isolationKey);
     if (!base || base.frame.checkpoint?.kind !== 'full') {
         return emptyResult_ACU({ reason: 'unsupported_replay_base', errors: ['表格基底不是 full checkpoint。'] });
