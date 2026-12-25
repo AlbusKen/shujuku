@@ -15,6 +15,7 @@ vi.mock('../../src/shared/utils', () => ({ hashUserInput_ACU: () => 'hash', logD
 vi.mock('../../src/service/runtime/state-manager', () => ({
   get currentJsonTableData_ACU() { return h.data; },
   _set_currentJsonTableData_ACU: (value: any) => { h.data = value; },
+  currentChatFileIdentifier_ACU: 'test-chat',
   getCurrentIsolationKey_ACU: () => '',
   settings_ACU: { storageMode: 'native' },
 }));
