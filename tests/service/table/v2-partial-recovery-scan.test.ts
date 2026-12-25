@@ -1815,11 +1815,18 @@ describe('K3A 四：无坏记录对照用例（与 loadTableStateFromFramesV2Det
   beforeEach(resetHarness);
 
   function extractVisibleSheets(data: Record<string, any> | null | undefined): Record<string, any> {
-    const out: Record<string, any> = {};
+    const out: Record<string, any> = {
+      mate: data?.mate,
+    };
     for (const key of Object.keys(data || {}).filter(k => k.startsWith('sheet_')).sort()) {
       out[key] = {
+        uid: data![key].uid,
         name: data![key].name,
         content: data![key].content,
+        orderNo: data![key].orderNo,
+        sourceData: data![key].sourceData,
+        updateConfig: data![key].updateConfig,
+        exportConfig: data![key].exportConfig,
       };
     }
     return out;
@@ -3553,5 +3560,224 @@ describe('K3A 复核阻断 B1：合法历史不得被误报', () => {
     expect(diag.sheetsByKey.sheet_0.status).toBe('complete');
     expect(diag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', 'name'], ['1', '铁剑'], ['2', '试执行银剑']]);
     expect(diag.sheetsByKey.sheet_1.status).toBe('partial');
+  });
+});
+
+describe('K3A 一并处理：DROP 冻结表移除与合法场景全字段严格回放对照', () => {
+  beforeEach(resetHarness);
+
+  it('单条操作只 DROP 一张已冻结的表时，该表应移除不再以 partial 残留，坏记录明细保留在 scan.records', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('背包', 'inv_tbl', [['1', '铁剑']], { orderNo: 0 }),
+            sheet_1: makeSqlSheet('任务', 'quest_tbl', [['1', '旧任务']], { orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      // 消息 1：损坏 sheet_1
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'drop-frozen-corrupt',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{
+            kind: 'sql_sheet_batch',
+            sheetKey: 'sheet_1',
+            tableName: 'quest_tbl',
+            statements: ["INSERT INTO quest_tbl (row_id, bad_col) VALUES (2, '坏')"],
+          }],
+        }],
+      }),
+      // 消息 2：单条操作只 DROP 已冻结的 quest_tbl
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'drop-frozen-table',
+          createdAt: 3,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{
+            kind: 'sql_batch',
+            statements: ['DROP TABLE IF EXISTS quest_tbl'],
+          }],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    // 坏记录明细仍保留在 scan.records
+    expect(diag.scan.unreadableRecordCount).toBe(1);
+    expect(diag.scan.records[0]).toMatchObject({
+      messageIndex: 1,
+      aiFloor: 2,
+      attribution: 'single_sheet',
+      sheetKeys: ['sheet_1'],
+    });
+    // sheet_1 已被 DROP 移除，不再以 partial 残留
+    expect(diag.allSheetKeys).toEqual(['sheet_0']);
+    expect(diag.partialSheetKeys).toEqual([]);
+    expect(diag.completeSheetKeys).toEqual(['sheet_0']);
+    expect(diag.sheetsByKey.sheet_1).toBeUndefined();
+  });
+
+  it('严格回放全字段对照（含 uid/orderNo/sourceData/updateConfig/exportConfig/mate 及 B1 合法场景）：内容一致且根后坏记录为 0', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    const dormantSheet = {
+      uid: 'dormant',
+      name: '休眠表',
+      content: [['row_id', '']],
+      sourceData: { note: 'dormant-meta' },
+      updateConfig: { contextDepth: 3, updateFrequency: 2, batchSize: 4, skipFloors: 1, groupId: 7 },
+      exportConfig: { enabled: true },
+      orderNo: 2,
+    };
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_old: makeSqlSheet('invtbl', 'invtbl', [['1', '旧铁剑']], {
+              uid: 'inv_old',
+              orderNo: 0,
+              exportConfig: { format: 'md' },
+            }),
+            sheet_removed: makeSheet('旧临时表', [['1', '临时']], { uid: 'rem', orderNo: 1 }),
+            sheet_hid: makeSqlSheet('隐藏任务', 'hid_tbl', [['1', '密令']], { uid: 'hid', orderNo: 3 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'parity-replace',
+          createdAt: 2,
+          source: 'import',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_new', 'sheet_dormant'],
+          changedSheetKeys: ['sheet_new', 'sheet_dormant'],
+          operations: [{
+            kind: 'data_replace',
+            reason: 'import',
+            data: makeTableData({
+              sheet_new: makeSqlSheet('invtbl', 'invtbl', [['1', '新铁剑']], {
+                uid: 'inv_new',
+                orderNo: 0,
+                exportConfig: { format: 'json' },
+              }),
+              sheet_dormant: dormantSheet,
+            }),
+          }],
+        }],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 1.5,
+            reason: 'schema_change',
+            sheetKey: 'sheet_hid',
+            data: makeSqlSheet('隐藏任务', 'hid_tbl', [['1', '密令']], { uid: 'hid', orderNo: 3 }),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+          },
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'parity-legal-ops',
+          createdAt: 3,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_new'],
+          changedSheetKeys: ['sheet_new'],
+          operations: [
+            { kind: 'table_edit_dsl', text: '   ' },
+            { kind: 'row_upsert', sheetKey: 'sheet_removed', rowId: '2', cells: ['2', '跳过已移除'] },
+            { kind: 'row_delete', sheetKey: 'sheet_hid', rowId: '1' },
+            { kind: 'meta_update', sheetKey: 'sheet_removed', meta: { name: '跳过元更新' } },
+            {
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_dormant',
+              tableName: 'dormant_tbl',
+              statements: ['INSERT INTO nonexistent_dormant_tbl (row_id) VALUES (1)'],
+            },
+            {
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_new',
+              tableName: 'invtbl',
+              statements: [
+                'CREATE INDEX IF NOT EXISTS idx_parity_name ON invtbl (name)',
+                'DROP INDEX IF EXISTS idx_parity_name',
+                "WITH cte AS MATERIALIZED (SELECT 2 AS id, '圣剑' AS nm) INSERT INTO invtbl (row_id, name) SELECT id, nm FROM cte",
+              ],
+            },
+            {
+              kind: 'sql_batch',
+              statements: [
+                'ALTER TABLE invtbl RENAME TO invtbl_mig',
+                'CREATE TABLE invtbl (row_id INTEGER PRIMARY KEY, name TEXT)',
+                'INSERT INTO invtbl (row_id, name) SELECT row_id, name FROM invtbl_mig',
+                'DROP TABLE invtbl_mig',
+              ],
+            },
+          ],
+        }],
+      }),
+    ];
+
+    const strict = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    expect(strict).not.toBeNull();
+    expect(diag.overallStatus).toBe('all_complete');
+    expect(diag.scan.atOrAfterRootUnreadableCount).toBe(0);
+    expect(diag.scan.unreadableRecordCount).toBe(0);
+    const extractFull = (data: Record<string, any> | null | undefined) => {
+      const out: Record<string, any> = { mate: data?.mate };
+      for (const key of Object.keys(data || {}).filter(k => k.startsWith('sheet_')).sort()) {
+        out[key] = {
+          uid: data![key].uid,
+          name: data![key].name,
+          content: data![key].content,
+          orderNo: data![key].orderNo,
+          sourceData: data![key].sourceData,
+          updateConfig: data![key].updateConfig,
+          exportConfig: data![key].exportConfig,
+        };
+      }
+      return out;
+    };
+    expect(extractFull(diag.usableActiveTableData)).toEqual(extractFull(strict!.data));
   });
 });

@@ -2185,7 +2185,25 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
 
             const brokenTargets = targetKeys.filter(key => trackers.get(redirectReplaySheetKey_ACU(identity, key))?.broken);
             if (brokenTargets.length === targetKeys.length) {
-              // 涉及的全部表均处于冻结态且本操作不是带完整行数据的整表替换，跳过增量。
+              // 单条操作只 DROP 一张已冻结的表时，移除该表不再以 partial 残留，原坏记录明细仍保留在 scan.records。
+              if ((opKind === 'sql_batch' || opKind === 'sql_sheet_batch')
+                && targetKeys.length === 1
+                && Array.isArray((operation as any).statements)) {
+                const stmts = normalizeSqlStatementsForReplay_ACU(
+                  (operation as any).statements.map((item: unknown) => String(item ?? '')),
+                );
+                const isOnlyDropSingleTable = stmts.length > 0 && stmts.every(stmt => (
+                  /^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*)?(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)\s*;?\s*$/i.test(stmt)
+                ));
+                if (isOnlyDropSingleTable) {
+                  const droppedKey = redirectReplaySheetKey_ACU(identity, targetKeys[0]);
+                  delete activeHealthyState[droppedKey];
+                  trackers.delete(droppedKey);
+                  trustedRemovedSheetKeys.add(droppedKey);
+                  continue;
+                }
+              }
+              // 涉及的全部表均处于冻结态且本操作不是带完整内容的整表替换或单表 DROP，跳过增量。
               continue;
             }
             if (brokenTargets.length > 0) {
