@@ -317,6 +317,7 @@ export async function initStorageProvider(options: { forceNewFlight?: boolean } 
 }
 
 async function initializeStorageProvider_ACU(mode: StorageMode, epoch: number): Promise<StorageRuntimeLoadResult_ACU> {
+  const initScope = captureChatOperationScope_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
   setRuntimeHealth_ACU({ status: 'loading', expectedMode: mode, activeMode: currentProvider?.mode ?? null });
   logDebug_ACU(`[StorageStrategy] 初始化 Provider: ${mode}`);
 
@@ -327,12 +328,21 @@ async function initializeStorageProvider_ACU(mode: StorageMode, epoch: number): 
     result = await loadProviderForCurrentChat_ACU(nextProvider, mode);
     logDebug_ACU(`[StorageStrategy] 数据加载完成: loaded=${result.loaded}, source=${result.source}`);
 
+    const scopeChanged = result.scopeChanged === true
+      || !chatOperationScopeMatches_ACU(initScope, getChatArray_ACU(), getCurrentIsolationKey_ACU());
+
     if (epoch !== initializationEpoch_ACU) {
       nextProvider.dispose();
-      return { ok: false, degraded: false, source: result.source, failureCode: 'stale_load_discarded' };
+      return {
+        ok: false,
+        degraded: false,
+        source: result.source,
+        ...(scopeChanged ? { scopeChanged: true } : {}),
+        failureCode: 'stale_load_discarded',
+      };
     }
 
-    if (result.scopeChanged) {
+    if (scopeChanged) {
       nextProvider.dispose();
       setRuntimeHealth_ACU({
         status: 'idle',
@@ -381,7 +391,13 @@ async function initializeStorageProvider_ACU(mode: StorageMode, epoch: number): 
     const error = e?.message || String(e);
     if (epoch !== initializationEpoch_ACU) {
       nextProvider?.dispose();
-      return { ok: false, degraded: false, failureCode: 'stale_load_discarded' };
+      const scopeChanged = !chatOperationScopeMatches_ACU(initScope, getChatArray_ACU(), getCurrentIsolationKey_ACU());
+      return {
+        ok: false,
+        degraded: false,
+        ...(scopeChanged ? { scopeChanged: true } : {}),
+        failureCode: 'stale_load_discarded',
+      };
     }
     logError_ACU(`[StorageStrategy] 初始化失败: ${error}`);
     if (mode === 'sqlite') {
@@ -576,6 +592,18 @@ export async function reloadStorageProvider(options: {
 
   // 排他锁可能需要等待已有写事务。先废弃锁外航班，禁止它在等待窗口发布并置换活跃 provider。
   invalidateInFlightInitialization_ACU();
+  const invalidatedEpoch = initializationEpoch_ACU;
+  const resetLoadingIfUnclaimed_ACU = (): void => {
+    if (runtimeHealth.status === 'loading' && initializationEpoch_ACU === invalidatedEpoch) {
+      setRuntimeHealth_ACU({
+        status: 'idle',
+        expectedMode: getCurrentStorageMode(),
+        activeMode: currentProvider?.mode ?? null,
+        failureCode: 'stale_load_discarded',
+        error: '聊天或隔离标识在重载等待期间发生变化，已放弃旧重载航班。',
+      });
+    }
+  };
   const promise = runTableWriteTransaction_ACU({
     source: 'system_reload',
     reason: 'reloadStorageProvider',
@@ -584,23 +612,40 @@ export async function reloadStorageProvider(options: {
     maintenanceMode: 'exclusive',
   }, async () => {
     if (lifecycleEpoch !== runtimeLifecycleEpoch_ACU) {
-      return { ok: false, degraded: false, failureCode: 'stale_load_discarded' as const };
+      resetLoadingIfUnclaimed_ACU();
+      const scopeChanged = !chatOperationScopeMatches_ACU(reloadScope, getChatArray_ACU(), getCurrentIsolationKey_ACU());
+      return {
+        ok: false,
+        degraded: false,
+        ...(scopeChanged ? { scopeChanged: true } : {}),
+        failureCode: 'stale_load_discarded' as const,
+      };
     }
     if (!chatOperationScopeMatches_ACU(reloadScope, getChatArray_ACU(), getCurrentIsolationKey_ACU())) {
+      resetLoadingIfUnclaimed_ACU();
       return { ok: false, degraded: false, scopeChanged: true, failureCode: 'stale_load_discarded' as const };
     }
     const beforeIdentity = captureRuntimeIdentity_ACU(currentProvider);
     const mode = getCurrentStorageMode();
     logDebug_ACU(`[StorageStrategy] 重新加载数据: ${mode}`);
     const result = await initStorageProvider({ forceNewFlight: true });
+    const scopeStillMatches = chatOperationScopeMatches_ACU(reloadScope, getChatArray_ACU(), getCurrentIsolationKey_ACU());
+    if (!result.ok) {
+      return !result.scopeChanged && !scopeStillMatches
+        ? { ...result, scopeChanged: true }
+        : result;
+    }
     const afterIdentity = captureRuntimeIdentity_ACU(currentProvider);
-    if (runtimeIdentityChanged_ACU(beforeIdentity, afterIdentity)) {
+    if (scopeStillMatches && runtimeIdentityChanged_ACU(beforeIdentity, afterIdentity)) {
       if (options.skipRuntimeRevisionInvalidation) {
         logDebug_ACU('[StorageStrategy] 重载由精确 writeSet 提交触发，跳过全表 RuntimeRevision 失效。');
       } else {
-        invalidateTableRuntimeRevision_ACU({ reason: 'reloadStorageProvider:data_changed' });
+        invalidateTableRuntimeRevision_ACU({
+          isolationKey: reloadScope.isolationKey,
+          reason: 'reloadStorageProvider:data_changed',
+        });
       }
-    } else {
+    } else if (scopeStillMatches) {
       logDebug_ACU('[StorageStrategy] 重载前后运行时数据一致，不推进 RuntimeRevision。');
     }
     return result;
