@@ -26,8 +26,7 @@ import { persistSettingsToStorage_ACU } from '../../data/storage/config-storage'
 import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU } from '../../data/storage/config-read';
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
 import { isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
-import * as tavernStorageModule_ACU from '../../data/storage/tavern-storage';
-import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigIdbCacheLoadFailed_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, retryConfigIdbCacheLoad_ACU, setConfigBackendStaleHandler_ACU, _set_pendingSettingsReloadFromIdb_ACU } from '../../data/storage/tavern-storage';
+import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigIdbCacheLoadFailed_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, retryConfigIdbCacheLoad_ACU, setConfigBackendStaleHandler_ACU, setConfigIdbStatusHandlers_ACU, _set_pendingSettingsReloadFromIdb_ACU } from '../../data/storage/tavern-storage';
 import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU } from '../../data/storage/settings-save-confirm';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
 import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
@@ -37,8 +36,7 @@ import { getCurrentCharacterScopeKey_ACU, resolveCurrentCharacterScope_ACU } fro
 import { API_PROMPT_POST_PROCESSING_DEFAULT_ACU, API_REASONING_EFFORT_DEFAULT_ACU, reconcileApiBindingForCurrentChat_ACU } from './api-preset-service';
 import { getCurrentChatTemplateScopeState_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, migrateLegacyTemplateScopeForCurrentChat_ACU, normalizeTemplateScopeIsolationKey_ACU, sanitizeTemplateSnapshotForChat_ACU } from '../template/chat-scope';
 import { deepMerge_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
-import * as noticeHubModule_ACU from '../../shared/notice-hub';
-import { notifyNoticeSettingsChanged_ACU, notify_ACU } from '../../shared/notice-hub';
+import { hasQueuedNotice_ACU, notifyNoticeSettingsChanged_ACU, notify_ACU, removeQueuedNotice_ACU } from '../../shared/notice-hub';
 import { normalizeEditablePromptSegments_ACU } from '../agent/agent-prompt-template';
 
 export type SaveSettingsResult_ACU = {
@@ -67,43 +65,23 @@ let localConfigCacheNoticeState_ACU: LocalConfigCacheNoticeState_ACU = 'idle';
 let pendingLocalConfigCacheNoticeId_ACU: string | null = null;
 let localConfigCacheUnavailableLogged_ACU = false;
 
-function hasQueuedNoticeSafe_ACU(id: string): boolean {
-    try {
-        const fn = (noticeHubModule_ACU as any).hasQueuedNotice_ACU;
-        if (typeof fn === 'function') return Boolean(fn(id));
-    } catch { /* ignore */ }
-    return false;
-}
-
-function removeQueuedNoticeSafe_ACU(id: string): boolean {
-    try {
-        const fn = (noticeHubModule_ACU as any).removeQueuedNotice_ACU;
-        if (typeof fn === 'function') return Boolean(fn(id));
-    } catch { /* ignore */ }
-    return false;
-}
-
 function canShowLocalConfigCacheUnavailableNotice_ACU(): boolean {
     if (!settingsStorageReadyForSave_ACU || settingsReadFailure_ACU) return false;
     if (isProfileTemplateReadUnreadable_ACU('')) return false;
-    try {
-        if (getSettingsPersistenceSnapshot_ACU().state === 'unsaved') return false;
-    } catch { /* ignore */ }
-    try {
-        return getConfigStorage_ACU()?._isTavern === true;
-    } catch {
-        return false;
-    }
+    if (getSettingsPersistenceSnapshot_ACU().state === 'unsaved') return false;
+    return getConfigStorage_ACU()?._isTavern === true;
 }
 
-function enqueueLocalConfigCacheUnavailableNotice_ACU(): boolean {
+function enqueueLocalConfigCacheUnavailableNotice_ACU(options: { bypassDedupe?: boolean } = {}): boolean {
     if (localConfigCacheNoticeState_ACU === 'shown') return false;
-    if (pendingLocalConfigCacheNoticeId_ACU && hasQueuedNoticeSafe_ACU(pendingLocalConfigCacheNoticeId_ACU)) {
+    if (pendingLocalConfigCacheNoticeId_ACU && hasQueuedNotice_ACU(pendingLocalConfigCacheNoticeId_ACU)) {
         return false;
     }
     pendingLocalConfigCacheNoticeId_ACU = null;
     const noticeId = notify_ACU('warning', LOCAL_CONFIG_CACHE_UNAVAILABLE_NOTICE_TEXT_ACU, {
         title: '本地配置副本',
+        alwaysShowContent: true,
+        bypassDedupe: options.bypassDedupe === true,
         onDisplayed: () => {
             localConfigCacheNoticeState_ACU = 'shown';
             pendingLocalConfigCacheNoticeId_ACU = null;
@@ -134,7 +112,7 @@ function scheduleLocalConfigCacheUnavailableNotice_ACU(source: 'load' | 'save' |
 function cancelPendingLocalConfigCacheUnavailableNotice_ACU(): void {
     if (localConfigCacheNoticeState_ACU !== 'pending') return;
     if (pendingLocalConfigCacheNoticeId_ACU) {
-        removeQueuedNoticeSafe_ACU(pendingLocalConfigCacheNoticeId_ACU);
+        removeQueuedNotice_ACU(pendingLocalConfigCacheNoticeId_ACU);
         pendingLocalConfigCacheNoticeId_ACU = null;
     }
     localConfigCacheNoticeState_ACU = 'idle';
@@ -144,32 +122,24 @@ function cancelPendingLocalConfigCacheUnavailableNotice_ACU(): void {
 export function flushPendingLocalConfigCacheUnavailableNotice_ACU(): boolean {
     if (localConfigCacheNoticeState_ACU !== 'pending') return false;
     if (!canShowLocalConfigCacheUnavailableNotice_ACU()) return false;
-    return enqueueLocalConfigCacheUnavailableNotice_ACU();
+    return enqueueLocalConfigCacheUnavailableNotice_ACU({ bypassDedupe: true });
 }
 
-function bindConfigIdbStatusHandlers_ACU(): void {
-    try {
-        const setter = (tavernStorageModule_ACU as any).setConfigIdbStatusHandlers_ACU;
-        if (typeof setter !== 'function') return;
-        setter({
-            onWriteFailure: () => {
-                scheduleLocalConfigCacheUnavailableNotice_ACU('idb_write_error');
-            },
-            onRecovered: () => {
-                if (!isConfigIdbCacheLoadFailed_ACU()) {
-                    cancelPendingLocalConfigCacheUnavailableNotice_ACU();
-                }
-            },
-        });
-    } catch { /* ignore */ }
-}
-
-bindConfigIdbStatusHandlers_ACU();
+setConfigIdbStatusHandlers_ACU({
+    onWriteFailure: () => {
+        scheduleLocalConfigCacheUnavailableNotice_ACU('idb_write_error');
+    },
+    onRecovered: () => {
+        if (!isConfigIdbCacheLoadFailed_ACU()) {
+            cancelPendingLocalConfigCacheUnavailableNotice_ACU();
+        }
+    },
+});
 
 /** 仅供测试重置页面会话级本地副本提醒状态。 */
 export function _resetLocalConfigCacheNoticeStateForTests_ACU(): void {
     if (pendingLocalConfigCacheNoticeId_ACU) {
-        removeQueuedNoticeSafe_ACU(pendingLocalConfigCacheNoticeId_ACU);
+        removeQueuedNotice_ACU(pendingLocalConfigCacheNoticeId_ACU);
         pendingLocalConfigCacheNoticeId_ACU = null;
     }
     localConfigCacheNoticeState_ACU = 'idle';
@@ -765,7 +735,6 @@ export function checkSettingsWritableForOperation_ACU(): SaveSettingsResult_ACU 
 }
 
 export function saveSettings_ACU(): SaveSettingsResult_ACU {
-  bindConfigIdbStatusHandlers_ACU();
   const blocked = checkSettingsWriteGate_ACU();
   if (blocked) return blocked;
 
@@ -887,7 +856,6 @@ export function loadSettings_ACU(): void {
 }
 
 function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { current: 'settings_load' }): void {
-      bindConfigIdbStatusHandlers_ACU();
       // 确保酒馆设置桥接已就绪（best-effort，不阻塞）
       loadStageRef.current = 'idb_cache_check';
       void initTavernSettingsBridge_ACU();

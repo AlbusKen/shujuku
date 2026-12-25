@@ -31,6 +31,8 @@ export interface Notice_ACU {
   actions: NoticeAction_ACU[];
   /** 业务错误码（如 CONTINUATION_PERSIST_FAILED）；调用方提供时才有该字段。 */
   code?: string;
+  /** 为 true 时即使桌宠未开启「显示真实工作内容」也直接展示正文，仅用于必须直出的提醒。 */
+  alwaysShowContent?: boolean;
 }
 
 export interface NoticeTask_ACU {
@@ -48,6 +50,8 @@ export interface NoticeTask_ACU {
   actions?: NoticeAction_ACU[];
   /** 业务错误码（如 CONTINUATION_PERSIST_FAILED）；调用方提供时才有该字段。 */
   code?: string;
+  /** 为 true 时即使桌宠未开启「显示真实工作内容」也直接展示正文，仅用于必须直出的提醒。 */
+  alwaysShowContent?: boolean;
 }
 
 export interface NoticeTaskOptions_ACU {
@@ -92,6 +96,10 @@ export interface NotifyOptions_ACU {
   actions?: NoticeAction_ACU[];
   /** 业务错误码，原样随通知传给气泡展示。 */
   code?: string;
+  /** 为 true 时即使桌宠未开启「显示真实工作内容」也直接展示正文。 */
+  alwaysShowContent?: boolean;
+  /** 为 true 时跳过短期重复文案窗口（仅用于明确由调用方去重的未展示补发）。 */
+  bypassDedupe?: boolean;
   /** 通知实际被界面取出展示（shiftNotice_ACU）时触发；被溢出丢弃或提前撤回时不触发。 */
   onDisplayed?: () => void;
 }
@@ -123,7 +131,7 @@ let settingsVersion_ACU = 0;
 let nextId_ACU = 1;
 let snapshot_ACU: NoticeHubSnapshot_ACU | null = null;
 const dedupe_ACU = new Map<string, number>();
-const noticeMeta_ACU = new Map<string, { dedupeKey: string; onDisplayed?: () => void }>();
+const onDisplayedById_ACU = new Map<string, () => void>();
 const listeners_ACU = new Set<() => void>();
 
 function emit_ACU(): void {
@@ -219,7 +227,7 @@ export function notify_ACU(kind: NoticeKind_ACU, rawText: unknown, options: Noti
   const now = Date.now();
   const key = `${kind}|${code}|${title}|${fullRawText ?? text}`;
   const last = dedupe_ACU.get(key) || 0;
-  if (now - last < DEDUPE_WINDOW_MS_ACU) return null;
+  if (!options.bypassDedupe && now - last < DEDUPE_WINDOW_MS_ACU) return null;
   dedupe_ACU.set(key, now);
   if (dedupe_ACU.size > 200) {
     for (const [entryKey, at] of dedupe_ACU) {
@@ -237,20 +245,16 @@ export function notify_ACU(kind: NoticeKind_ACU, rawText: unknown, options: Noti
     actions: Array.isArray(options.actions) ? options.actions.filter(action => action && action.label) : [],
   };
   if (code) notice.code = code;
-  noticeMeta_ACU.set(notice.id, {
-    dedupeKey: key,
-    ...(typeof options.onDisplayed === 'function' ? { onDisplayed: options.onDisplayed } : {}),
-  });
+  if (options.alwaysShowContent === true) notice.alwaysShowContent = true;
+  if (typeof options.onDisplayed === 'function') {
+    onDisplayedById_ACU.set(notice.id, options.onDisplayed);
+  }
   notices_ACU = [...notices_ACU, notice];
   if (notices_ACU.length > NOTICE_QUEUE_LIMIT_ACU) {
     const dropped = notices_ACU.slice(0, notices_ACU.length - NOTICE_QUEUE_LIMIT_ACU);
     notices_ACU = notices_ACU.slice(-NOTICE_QUEUE_LIMIT_ACU);
     for (const item of dropped) {
-      const meta = noticeMeta_ACU.get(item.id);
-      if (meta) {
-        noticeMeta_ACU.delete(item.id);
-        dedupe_ACU.delete(meta.dedupeKey);
-      }
+      onDisplayedById_ACU.delete(item.id);
       if (item.kind === 'error') {
         logError_ACU(`[通知] 待播队列已满，丢弃最旧错误通知：${item.title ? `${item.title} · ` : ''}${item.code ? `[${item.code}] ` : ''}${item.rawText ?? item.text}`);
       } else {
@@ -274,11 +278,7 @@ export function removeQueuedNotice_ACU(id: string): boolean {
   const before = notices_ACU.length;
   notices_ACU = notices_ACU.filter(item => item.id !== id);
   if (notices_ACU.length === before) return false;
-  const meta = noticeMeta_ACU.get(id);
-  if (meta) {
-    noticeMeta_ACU.delete(id);
-    dedupe_ACU.delete(meta.dedupeKey);
-  }
+  onDisplayedById_ACU.delete(id);
   emit_ACU();
   return true;
 }
@@ -288,10 +288,10 @@ export function shiftNotice_ACU(): Notice_ACU | null {
   if (!notices_ACU.length) return null;
   const [head, ...rest] = notices_ACU;
   notices_ACU = rest;
-  const meta = noticeMeta_ACU.get(head.id);
-  noticeMeta_ACU.delete(head.id);
-  if (meta?.onDisplayed) {
-    try { meta.onDisplayed(); } catch { /* 回调异常不允许影响气泡出队。 */ }
+  const onDisplayed = onDisplayedById_ACU.get(head.id);
+  onDisplayedById_ACU.delete(head.id);
+  if (onDisplayed) {
+    try { onDisplayed(); } catch { /* 回调异常不允许影响气泡出队。 */ }
   }
   emit_ACU();
   return head;
@@ -301,11 +301,7 @@ export function shiftNotice_ACU(): Notice_ACU | null {
 export function clearNotices_ACU(): void {
   if (!notices_ACU.length) return;
   for (const item of notices_ACU) {
-    const meta = noticeMeta_ACU.get(item.id);
-    if (meta) {
-      noticeMeta_ACU.delete(item.id);
-      dedupe_ACU.delete(meta.dedupeKey);
-    }
+    onDisplayedById_ACU.delete(item.id);
   }
   notices_ACU = [];
   emit_ACU();
@@ -454,6 +450,6 @@ export function __resetNoticeHubForTests_ACU(): void {
   nextId_ACU = 1;
   snapshot_ACU = null;
   dedupe_ACU.clear();
-  noticeMeta_ACU.clear();
+  onDisplayedById_ACU.clear();
   listeners_ACU.clear();
 }

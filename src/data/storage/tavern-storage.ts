@@ -739,5 +739,4 @@ export function _resetTavernStorageState_ACU(): void {
     configIdbCacheLastError_ACU = null;
     pendingSettingsReloadFromIdb_ACU = false;
     configIdbPendingSyncKeys_ACU.clear();
-    _configIdbStatusHandlers_ACU = null;
 }

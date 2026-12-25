@@ -6,9 +6,11 @@ const harness = vi.hoisted(() => ({
   exportBackup: vi.fn(() => true),
   rescueChecked: false,
   refreshRescue: vi.fn(async () => undefined),
+  flushLocalCacheNotice: vi.fn(() => false),
 }));
 
 vi.mock('../../../src/service/settings/settings-persistence-status', () => ({
+  flushPendingLocalConfigCacheUnavailableNotice_ACU: () => harness.flushLocalCacheNotice(),
   getSettingsPersistenceState_ACU: () => harness.state,
   subscribeSettingsPersistence_ACU: (listener: (state: string) => void) => {
     harness.listeners.add(listener);
@@ -47,6 +49,7 @@ beforeEach(() => {
   harness.exportBackup.mockClear();
   harness.rescueChecked = false;
   harness.refreshRescue.mockClear();
+  harness.flushLocalCacheNotice.mockClear();
 });
 
 afterEach(() => {
@@ -125,5 +128,10 @@ describe('settings-persistence-notice', () => {
     notifyNoticeSettingsChanged_ACU();
     notifyNoticeSettingsChanged_ACU();
     expect(harness.refreshRescue).toHaveBeenCalledTimes(2);
+  });
+
+  it('安装时补发尚未显示的本地副本不可用提醒', () => {
+    installSettingsPersistenceNotice_ACU();
+    expect(harness.flushLocalCacheNotice).toHaveBeenCalledTimes(1);
   });
 });

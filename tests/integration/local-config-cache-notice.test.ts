@@ -313,6 +313,7 @@ describe('K3D：本地副本（IndexedDB）不可用但设置仍可保存到酒�
 
     const noticesAfterFirst = getLocalCacheNotices();
     expect(noticesAfterFirst).toHaveLength(1);
+    expect(noticesAfterFirst[0].alwaysShowContent).toBe(true);
     const noticeText = noticesAfterFirst[0].text;
     expect(noticeText).toContain('酒馆');
     expect(noticeText).toContain('本地');

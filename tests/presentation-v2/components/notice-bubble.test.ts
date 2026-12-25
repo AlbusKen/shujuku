@@ -245,7 +245,7 @@ describe('NoticeBubble 错误诊断与交互', () => {
     expect(onResume).toHaveBeenCalledTimes(2);
   });
 
-  it('showRealWork 默认关闭时，warning 级别提醒仍直接展示真实标题和正文，不被桌宠状态词遮住', () => {
+  it('showRealWork 默认关闭时，带 alwaysShowContent 的本地副本提醒直接展示真实标题和正文', () => {
     const warningText = '本地配置副本（IndexedDB）暂不可用，设置仍会正常保存到酒馆。';
     const { el } = mountBubble(
       {
@@ -257,6 +257,7 @@ describe('NoticeBubble 错误诊断与交互', () => {
           kind: 'warning',
           title: '本地配置副本',
           text: warningText,
+          alwaysShowContent: true,
           createdAt: 0,
           actions: [],
         },
@@ -268,5 +269,32 @@ describe('NoticeBubble 错误诊断与交互', () => {
     expect(el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe(warningText);
     expect(el.querySelector('.acu-notice-bubble__detail')).toBeNull();
     expect(el.querySelector('.acu-notice-bubble__hint')).toBeNull();
+  });
+
+  it('showRealWork 默认关闭时，其他普通 warning 仍按原样用桌宠状态词隐藏正文', () => {
+    const otherWarningText = '当前聊天缺少部分辅助信息，已按默认规则继续。';
+    const { el } = mountBubble(
+      {
+        type: 'notice',
+        key: 'warn-ordinary',
+        word: '整理',
+        notice: {
+          id: 'n-warn-ordinary',
+          kind: 'warning',
+          title: '普通警告',
+          text: otherWarningText,
+          createdAt: 0,
+          actions: [],
+        },
+      },
+      { showRealWork: false },
+    );
+
+    expect(el.querySelector('.acu-notice-bubble__heading')).toBeNull();
+    expect(el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe('正在整理…');
+    const detail = el.querySelector<HTMLElement>('.acu-notice-bubble__detail');
+    expect(detail).not.toBeNull();
+    expect(detail!.style.display).toBe('none');
+    expect(detail!.textContent).toContain(otherWarningText);
   });
 });
