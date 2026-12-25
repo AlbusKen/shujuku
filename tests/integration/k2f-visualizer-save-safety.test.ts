@@ -564,4 +564,56 @@ describe('K2F3 可视化编辑器保存安全（集成）', () => {
     expect(store.tempData?.sheet_draft?.name).toBe('顺序冲突草稿');
     expect(useToastStore().items.some(item => item.kind === 'error' && item.text.includes('基线不一致'))).toBe(true);
   });
+
+  it('第 2 项：用户在编辑器里正常调整表格顺序（moveSheet）后保存，经建档基线核对仍能通过', async () => {
+    const sheetA = makeSheet('背包', [['1', '铁剑']], { uid: 'inv', orderNo: 0 });
+    const sheetB = makeSheet('装备', [['1', '皮甲']], { uid: 'equip', orderNo: 1 });
+    h.state.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: sheetA, sheet_1: sheetB },
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: {
+          seq: 1,
+          entryId: 'legacy-singleton-reorder-ok',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '钢盾'] }],
+        },
+      }),
+    ];
+    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      backgroundFixation: 'skip',
+    });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+
+    const store = useVisualizerStore();
+    store.loadSnapshot(JSON.parse(JSON.stringify(displayed!.data)), ['sheet_0', 'sheet_1']);
+    // 用户正常把 sheet_1 上移到 sheet_0 前面：tempData 的 orderNo 反转，但 templateBaseData 仍与回放一致
+    store.moveSheet('sheet_1', 'up');
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(true);
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data.sheet_1?.orderNo).toBe(0);
+    expect(replayed?.data.sheet_0?.orderNo).toBe(1);
+  });
 });

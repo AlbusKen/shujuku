@@ -67,6 +67,7 @@ import {
   upsertTemplatePreset_ACU,
 } from '../../../service/template/template-preset-service';
 import {
+  ensureExportConfigDefaults_ACU,
   ensureGlobalInjectionConfigDefaults_ACU,
   getGlobalInjectionConfigFromData_ACU,
   purgeSheetKeysFromChatHistoryHard_ACU,
@@ -634,33 +635,130 @@ function normalizeSheetContentForBaselineComparison_ACU(sheet: unknown): unknown
   });
 }
 
+function normalizeDdlForBaselineComparison_ACU(sheet: unknown): string {
+  if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) return '';
+  const ddl = (sheet as { sourceData?: { ddl?: unknown } }).sourceData?.ddl;
+  return typeof ddl === 'string' ? ddl.replace(/\r\n/g, '\n').trim() : '';
+}
+
+const EMPTY_PROMPT_SOURCE_DATA_KEYS_ACU = ['note', 'initNode', 'insertNode', 'updateNode', 'deleteNode'] as const;
+
+function normalizeSheetMetadataForBaselineComparison_ACU(sheet: any): Record<string, any> {
+  const sheetName = String(sheet?.name || '').trim();
+  const sourceData: Record<string, any> = sheet?.sourceData && typeof sheet.sourceData === 'object' && !Array.isArray(sheet.sourceData)
+    ? cloneData(sheet.sourceData)
+    : {};
+  delete sourceData.ddl;
+  for (const promptKey of EMPTY_PROMPT_SOURCE_DATA_KEYS_ACU) {
+    if (sourceData[promptKey] === '') delete sourceData[promptKey];
+  }
+  if (Array.isArray(sourceData.tableAliases) && sourceData.tableAliases.length === 0) {
+    delete sourceData.tableAliases;
+  }
+  if (Array.isArray(sourceData.hiddenPhysicalColumns) && sourceData.hiddenPhysicalColumns.length === 0) {
+    delete sourceData.hiddenPhysicalColumns;
+  }
+
+  const updateConfig: Record<string, any> = sheet?.updateConfig && typeof sheet.updateConfig === 'object' && !Array.isArray(sheet.updateConfig)
+    ? cloneData(sheet.updateConfig)
+    : {};
+  delete updateConfig.uiSentinel;
+  if (updateConfig.sendRowsSqlTemplate === '') delete updateConfig.sendRowsSqlTemplate;
+
+  const normalizedExport = ensureExportConfigDefaults_ACU(sheet?.exportConfig, sheetName);
+  const exportConfig = {
+    ...normalizedExport,
+    injectIntoWorldbook: (normalizedExport as any).injectIntoWorldbook !== false,
+  };
+
+  return { sourceData, updateConfig, exportConfig };
+}
+
 function compareVisualizerDraftBaselineWithReplay_ACU(
   templateBaseData: Record<string, any> | null | undefined,
   currentReplayData: Record<string, any> | null | undefined,
 ): string[] {
-  if (!templateBaseData || typeof templateBaseData !== 'object') return [];
-  if (!currentReplayData || typeof currentReplayData !== 'object') return ['当前表格'];
-  const baseKeys = Object.keys(templateBaseData).filter(key => key.startsWith('sheet_')).sort();
-  const replayKeys = Object.keys(currentReplayData).filter(key => key.startsWith('sheet_')).sort();
+  const baseObj = templateBaseData && typeof templateBaseData === 'object' && !Array.isArray(templateBaseData)
+    ? templateBaseData
+    : null;
+  const replayObj = currentReplayData && typeof currentReplayData === 'object' && !Array.isArray(currentReplayData)
+    ? currentReplayData
+    : null;
+  const baseKeys = baseObj ? Object.keys(baseObj).filter(key => key.startsWith('sheet_')).sort() : [];
+  const replayKeys = replayObj ? Object.keys(replayObj).filter(key => key.startsWith('sheet_')).sort() : [];
+  // 两边都没有表时视为一致
+  if (baseKeys.length === 0 && replayKeys.length === 0) return [];
+  if (baseKeys.length > 0 && !replayObj) return ['当前表格'];
+
   const allKeys = [...new Set([...baseKeys, ...replayKeys])].sort();
+  const mismatchedKeys = new Set<string>();
   const mismatches: string[] = [];
-  for (const key of allKeys) {
-    const baseSheet = templateBaseData[key];
-    const replaySheet = currentReplayData[key];
+  const addSheetMismatch = (key: string): void => {
+    if (mismatchedKeys.has(key)) return;
+    mismatchedKeys.add(key);
+    const baseSheet = baseObj?.[key];
+    const replaySheet = replayObj?.[key];
     const label = String(baseSheet?.name || replaySheet?.name || key).trim() || key;
+    mismatches.push(`「${label}」（${key}）`);
+  };
+
+  const sharedKeys: string[] = [];
+  for (const key of allKeys) {
+    const baseSheet = baseObj?.[key];
+    const replaySheet = replayObj?.[key];
     if (!baseSheet || !replaySheet) {
-      mismatches.push(`「${label}」（${key}）`);
+      addSheetMismatch(key);
       continue;
     }
+    sharedKeys.push(key);
     if (String(baseSheet.name || '').trim() !== String(replaySheet.name || '').trim()) {
-      mismatches.push(`「${label}」（${key}）`);
+      addSheetMismatch(key);
       continue;
     }
     const baseRows = normalizeSheetContentForBaselineComparison_ACU(baseSheet);
     const replayRows = normalizeSheetContentForBaselineComparison_ACU(replaySheet);
     if (JSON.stringify(baseRows) !== JSON.stringify(replayRows)) {
-      mismatches.push(`「${label}」（${key}）`);
+      addSheetMismatch(key);
+      continue;
     }
+    if (normalizeDdlForBaselineComparison_ACU(baseSheet) !== normalizeDdlForBaselineComparison_ACU(replaySheet)) {
+      addSheetMismatch(key);
+      continue;
+    }
+    if (!sameTemplateValue_ACU(
+      normalizeSheetMetadataForBaselineComparison_ACU(baseSheet),
+      normalizeSheetMetadataForBaselineComparison_ACU(replaySheet),
+    )) {
+      addSheetMismatch(key);
+    }
+  }
+
+  // 顺序比较仅检查严格相对顺序反转：loadSnapshot 会将稀疏/缺失的 orderNo 稠密重编为 0..N-1，
+  // 仅比较双方均有有限 orderNo 时的相对顺序，避免稀疏/缺失/相等 orderNo 误拦正常保存。
+  for (let i = 0; i < sharedKeys.length; i += 1) {
+    const keyA = sharedKeys[i];
+    const baseOrderA = Number(baseObj?.[keyA]?.[TABLE_ORDER_FIELD_ACU]);
+    const replayOrderA = Number(replayObj?.[keyA]?.[TABLE_ORDER_FIELD_ACU]);
+    if (!Number.isFinite(baseOrderA) || !Number.isFinite(replayOrderA)) continue;
+    for (let j = i + 1; j < sharedKeys.length; j += 1) {
+      const keyB = sharedKeys[j];
+      const baseOrderB = Number(baseObj?.[keyB]?.[TABLE_ORDER_FIELD_ACU]);
+      const replayOrderB = Number(replayObj?.[keyB]?.[TABLE_ORDER_FIELD_ACU]);
+      if (!Number.isFinite(baseOrderB) || !Number.isFinite(replayOrderB)) continue;
+      const inverted = (replayOrderA < replayOrderB && baseOrderA > baseOrderB)
+        || (replayOrderA > replayOrderB && baseOrderA < baseOrderB);
+      if (inverted) {
+        addSheetMismatch(keyA);
+        addSheetMismatch(keyB);
+      }
+    }
+  }
+
+  if (baseKeys.length > 0 && replayKeys.length > 0 && !sameTemplateValue_ACU(
+    projectTemplateMateProjection_ACU(baseObj),
+    projectTemplateMateProjection_ACU(replayObj),
+  )) {
+    mismatches.push('全局注入配置');
   }
   return mismatches;
 }
@@ -693,9 +791,6 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
         return { mate: { type: 'chatSheets', version: 1 } } as TableDataObject_ACU;
       };
       const verifyVisualizerDraftBaselineAfterRewrite = async (isolationKey: string): Promise<'ok' | 'mismatch' | 'switched'> => {
-        if (!visualizer.templateBaseData || !Object.keys(visualizer.templateBaseData).some(key => key.startsWith('sheet_'))) {
-          return 'ok';
-        }
         let replayed: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> = null;
         try {
           replayed = await loadTableStateFromFramesV2Detailed_ACU(getChatArray_ACU(), isolationKey, {
@@ -708,16 +803,20 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
           replayed = null;
         }
         if (!isScopeCurrent()) {
-          notifyVisualizerScopeSwitched(true);
+          notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
           return 'switched';
         }
         const mismatches = compareVisualizerDraftBaselineWithReplay_ACU(
-          visualizer.templateBaseData as Record<string, any>,
+          visualizer.templateBaseData as Record<string, any> | null,
           replayed?.data as Record<string, any> | null,
         );
         if (mismatches.length > 0) {
           toastStore.error(
-            `历史已改写并留有备份，但当前表格与编辑器草稿所依据的基线不一致（${mismatches.join('、')}），已保留您的草稿并停止保存，请重新载入核对后再试。`,
+            decoratePostRewriteFailureError_ACU(
+              rewriteState,
+              `当前表格与编辑器草稿所依据的基线不一致（${mismatches.join('、')}），已保留您的草稿并停止保存，请重新载入核对后再试。`,
+              '模板保存',
+            ),
             { muteable: false },
           );
           return 'mismatch';
@@ -816,7 +915,7 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
         // 写后重新检查：仍不通过就停止并说明，不循环重试。
         const recheck = await validateCurrentChatTableRecovery_ACU({ chat: getChatArray_ACU(), isolationKey });
         if (!isScopeCurrent()) {
-          notifyVisualizerScopeSwitched(true);
+          notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
           return null;
         }
         if (!recheck.success) {
@@ -1365,9 +1464,9 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
           if (!archiveOk) return false;
           switchMode = archiveOk.switchMode;
           baseRevision = captureTemplateBaseRevision();
-          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
           commitResult = await executeStructuralCommit();
-          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || commitResult.saved === true);
         }
         if (!commitResult.saved) {
           const formatted = formatTemplateOperationError_ACU(commitResult, '模板/结构保存失败。');
