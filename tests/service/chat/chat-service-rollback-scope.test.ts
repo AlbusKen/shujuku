@@ -21,6 +21,7 @@ const state = vi.hoisted(() => ({
   isolationKey: 'iso-a',
   saveCount: 0,
   saveStrictHook: null as null | (() => Promise<void>),
+  foldVectorMirrorHook: null as null | (() => Promise<void>),
   cleanupUnreachableCount: 0,
   settings: {
     retainRecentLayers: 1,
@@ -76,6 +77,20 @@ vi.mock('../../../src/service/vector/summary-vector-index-storage-service', asyn
   };
 });
 
+vi.mock('../../../src/service/vector/summary-vector-mirror-fold', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/service/vector/summary-vector-mirror-fold')>();
+  return {
+    ...actual,
+    foldSummaryVectorMirrorAtBoundary_ACU: vi.fn(async (...args: Parameters<typeof actual.foldSummaryVectorMirrorAtBoundary_ACU>) => {
+      if (state.foldVectorMirrorHook) {
+        await state.foldVectorMirrorHook();
+        return { folded: false, files: [] };
+      }
+      return actual.foldSummaryVectorMirrorAtBoundary_ACU(...args);
+    }),
+  };
+});
+
 import {
   RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS_ACU,
   ensureV2BoundaryCheckpointForRetainedBuffer_ACU,
@@ -87,6 +102,7 @@ import {
   replaceManualRefillSheetBaselineInRangeAtomic_ACU,
   clearManualRefillSheetDataInRange_ACU,
 } from '../../../src/service/chat/chat-service';
+import { registerMaterialCheckpointFloorSync_ACU } from '../../../src/service/chat/material-checkpoint-sync';
 import { buildCanonicalFullCheckpoint_ACU } from '../../../src/service/table/canonical-checkpoint-builder';
 import {
   _resetTableWriteTransactionLocksForTest_ACU,
@@ -236,6 +252,7 @@ beforeEach(() => {
   state.isolationKey = 'iso-a';
   state.saveCount = 0;
   state.saveStrictHook = null;
+  state.foldVectorMirrorHook = null;
   state.cleanupUnreachableCount = 0;
   state.settings.retainRecentLayers = 1;
   state.settings.dataIsolationEnabled = true;
@@ -483,5 +500,34 @@ describe('chat-service.ts 8 处跨聊天回滚与写入前核对', () => {
     const resFirstId = await clearManualRefillSessionAtomic_ACU('iso-a', { expectedRunId: 'run-a' });
     expect(resFirstId.success).toBe(false);
     expect(state.sharedChat).toEqual(beforeFirstId);
+  });
+
+  it('R2B 复核顺手项4：边界 checkpoint 折叠镜像等待期间原地切到聊天 B 时，不调用 notifyMaterialCheckpointFloor_ACU 通知 B', async () => {
+    const chatA = buildCompactableChatA('iso-a');
+    state.sharedChat.splice(0, state.sharedChat.length, ...chatA);
+
+    const notifiedChats: any[] = [];
+    let listening = true;
+    registerMaterialCheckpointFloorSync_ACU((chatArg, anchorIdx) => {
+      if (!listening) return;
+      notifiedChats.push({ firstMes: (chatArg as any[])[0]?.mes, anchorIdx });
+    });
+
+    let snapshotB: any[] = [];
+    state.foldVectorMirrorHook = async () => {
+      // 模拟折叠镜像异步等待期间原地复用数组切到聊天 B
+      switchInPlaceToChatB(chatA.length);
+      snapshotB = structuredClone(state.sharedChat);
+    };
+
+    try {
+      const res = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'auto_update', save: true });
+      expect(res.success).toBe(false);
+      expect(state.saveCount).toBe(0);
+      expect(notifiedChats).toEqual([]);
+      expect(state.sharedChat).toEqual(snapshotB);
+    } finally {
+      listening = false;
+    }
   });
 });

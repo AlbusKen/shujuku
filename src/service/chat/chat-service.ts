@@ -1149,7 +1149,9 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
         await foldVectorMirrorAfterBoundaryWrite_ACU(chat, isolationKey, boundaryAnchorIndex, foldFiles);
     }
 
-    if (changed) notifyMaterialCheckpointFloor_ACU(chat, boundaryAnchorIndex);
+    if (changed && (!operationScope || isChatServiceOperationChatCurrent_ACU(chat, operationScope))) {
+        notifyMaterialCheckpointFloor_ACU(chat, boundaryAnchorIndex);
+    }
     return { changed, foldFiles };
 }
 
