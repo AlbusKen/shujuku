@@ -3860,11 +3860,11 @@ describe('K3A 增量复核收敛：严格回放优先与 7 项阻断回归', () 
       ['1', '勇者'],
       ['2', '法师'],
     ]);
-    expect(diagB5.sheetsByKey.sheet_0.lastUsableMessageIndex).toBe(2);
-    expect(diagB5.sheetsByKey.sheet_0.lastUsableAiFloor).toBe(3);
-    // sheet_keep 仅在第 0 条消息建立，未被后续楼层修改，楼层应保持 0 (aiFloor 1)
-    expect(diagB5.sheetsByKey.sheet_keep.lastUsableMessageIndex).toBe(0);
-    expect(diagB5.sheetsByKey.sheet_keep.lastUsableAiFloor).toBe(1);
+    expect(diagB5.sheetsByKey.sheet_0.lastUsableMessageIndex).toBeUndefined();
+    expect(diagB5.sheetsByKey.sheet_0.lastUsableAiFloor).toBeUndefined();
+    // 严格回放优先路径下完好的活跃表不再推算并输出 lastUsable* 字段
+    expect(diagB5.sheetsByKey.sheet_keep.lastUsableMessageIndex).toBeUndefined();
+    expect(diagB5.sheetsByKey.sheet_keep.lastUsableAiFloor).toBeUndefined();
 
     // 2) 阻断 7 合法历史：三张表且 getSortedSheetKeys_ACU 返回空（通过不匹配的 chatSheetGuide 触发对象键序回退）
     resetHarness();
@@ -6014,10 +6014,10 @@ describe('K3A 收口阻断 3：起点存档移除表的合法跳过与必要拦�
   });
 });
 
-describe('K3A 顺带修正：中间楼层短暂同名后改回，从未改过的表最后可用楼层不被误推后', () => {
+describe('K3A 严格回放路径活跃表不输出楼层与未知楼层处理', () => {
   beforeEach(resetHarness);
 
-  it('sheet_a 与 sheet_b 各自独立，第 1 楼 sheet_b 短暂改成与 sheet_a 同名、第 2 楼改回时，sheet_a 最后可用楼层仍为第 0 楼', async () => {
+  it('中间楼层短暂同名后改回：严格回放路径两张活跃表内容正确、状态完好，且不输出 lastUsable*', async () => {
     h.chat = [
       aiMsg({
         version: 2,
@@ -6068,10 +6068,230 @@ describe('K3A 顺带修正：中间楼层短暂同名后改回，从未改过的
 
     const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
     expect(diag.overallStatus).toBe('all_complete');
-    expect(diag.sheetsByKey.sheet_a.lastUsableMessageIndex).toBe(0);
-    expect(diag.sheetsByKey.sheet_a.lastUsableAiFloor).toBe(1);
+    expect(diag.sheetsByKey.sheet_a.status).toBe('complete');
+    expect(diag.sheetsByKey.sheet_a.lastUsableMessageIndex).toBeUndefined();
+    expect(diag.sheetsByKey.sheet_a.lastUsableAiFloor).toBeUndefined();
     expect(diag.sheetsByKey.sheet_a.data?.content).toEqual([['row_id', '名称'], ['1', '主角']]);
+    expect(diag.sheetsByKey.sheet_b.status).toBe('complete');
+    expect(diag.sheetsByKey.sheet_b.lastUsableMessageIndex).toBeUndefined();
+    expect(diag.sheetsByKey.sheet_b.lastUsableAiFloor).toBeUndefined();
     expect(diag.sheetsByKey.sheet_b.data?.name).toBe('背包');
     expect(diag.sheetsByKey.sheet_b.data?.content).toEqual([['row_id', '名称'], ['1', '木剑']]);
+  });
+
+  it('短暂同名期间 sheet_a 自身新增一行、第 2 楼 sheet_b 改回：严格回放路径两张表内容正确、状态完好，且不输出 lastUsable*', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_a: makeSheet('角色表', [['1', '主角']], { uid: 'role_a', orderNo: 0 }),
+            sheet_b: makeSheet('背包', [['1', '木剑']], { uid: 'bag_b', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'temp-rename-and-add-row-floor1',
+          createdAt: 2,
+          source: 'manual_crud',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_a', 'sheet_b'],
+          changedSheetKeys: ['sheet_a', 'sheet_b'],
+          operations: [
+            { kind: 'meta_update', sheetKey: 'sheet_b', meta: { name: '角色表' } },
+            { kind: 'row_upsert', sheetKey: 'sheet_a', rowId: '2', cells: ['2', '同伴'] },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'rename-back-floor2',
+          createdAt: 3,
+          source: 'manual_crud',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_b'],
+          changedSheetKeys: ['sheet_b'],
+          operations: [
+            { kind: 'meta_update', sheetKey: 'sheet_b', meta: { name: '背包' } },
+          ],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).toBe('all_complete');
+    expect(diag.sheetsByKey.sheet_a.status).toBe('complete');
+    expect(diag.sheetsByKey.sheet_a.lastUsableMessageIndex).toBeUndefined();
+    expect(diag.sheetsByKey.sheet_a.lastUsableAiFloor).toBeUndefined();
+    expect(diag.sheetsByKey.sheet_a.data?.content).toEqual([['row_id', '名称'], ['1', '主角'], ['2', '同伴']]);
+    expect(diag.sheetsByKey.sheet_b.status).toBe('complete');
+    expect(diag.sheetsByKey.sheet_b.lastUsableMessageIndex).toBeUndefined();
+    expect(diag.sheetsByKey.sheet_b.lastUsableAiFloor).toBeUndefined();
+    expect(diag.sheetsByKey.sheet_b.data?.name).toBe('背包');
+    expect(diag.sheetsByKey.sheet_b.data?.content).toEqual([['row_id', '名称'], ['1', '木剑']]);
+  });
+
+  it('改动 2a：未知楼层（messageIndex < 0）的无法归属坏记录不得把 -1/0 写入表的 missingFrom*', async () => {
+    // 第 0 楼仅有 spv79TransitionCheckpoint（无 storageFrame），第 1 楼为首个存储帧且 legacy patch 严格回放失败，
+    // 使 strictStartMessageIndex (0) !== replayFrameIndices[0] (1) 且无 onEntryApplied，触发未知楼层 (-1) 兜底。
+    h.chat = [
+      {
+        is_user: false,
+        mes: 'AI reply',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            spv79TransitionCheckpoint: {
+              version: 1,
+              kind: 'spv79_duplicate_row_id_transition',
+              createdAt: 1,
+              data: makeTableData({
+                sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+              }),
+              cutoff: { messageIndex: 0, seq: 0, operationIndex: 0 },
+            },
+          },
+        },
+      },
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'unknown-floor-fallback',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [],
+          patches: [
+            {
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_new',
+              sheet: makeSheet('角色表', [['2', '同伴']], { uid: 'role_new', orderNo: 0 }),
+              reason: 'fallback',
+            },
+            {
+              kind: 'row_upsert',
+              sheetKey: 'sheet_0',
+              rowId: '2',
+              cells: ['', ''],
+            },
+          ],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).toBe('partial_readable');
+    expect(diag.scan.hasUnattributableAtOrAfterRoot).toBe(true);
+    expect(diag.scan.unattributableRecords).toHaveLength(1);
+    expect(diag.scan.unattributableRecords[0]).toMatchObject({
+      messageIndex: -1,
+      aiFloor: 0,
+      attribution: 'unattributable',
+    });
+    expect(diag.sheetsByKey.sheet_0.status).toBe('partial');
+    expect(diag.sheetsByKey.sheet_0.affectedByUnattributableRecord).toBe(true);
+    expect(diag.sheetsByKey.sheet_0.missingFromMessageIndex).toBeUndefined();
+    expect(diag.sheetsByKey.sheet_0.missingFromAiFloor).toBeUndefined();
+  });
+
+  it('改动 2b：记录排序将未知楼层（messageIndex < 0）的坏记录排在真实楼层坏记录之后', async () => {
+    h.chat = [
+      {
+        is_user: false,
+        mes: 'AI reply',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            spv79TransitionCheckpoint: {
+              version: 1,
+              kind: 'spv79_duplicate_row_id_transition',
+              createdAt: 1,
+              data: makeTableData({
+                sheet_0: makeSheet('角色表', [['1', '主角']], { uid: 'role_0', orderNo: 0 }),
+                sheet_1: makeSheet('背包', [['1', '木剑']], { uid: 'bag_0', orderNo: 1 }),
+              }),
+              cutoff: { messageIndex: 0, seq: 0, operationIndex: 0 },
+            },
+          },
+        },
+      },
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'unknown-floor-legacy-patch',
+          createdAt: 2,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [],
+          patches: [
+            {
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_new',
+              sheet: makeSheet('角色表', [['2', '同伴']], { uid: 'role_new', orderNo: 0 }),
+              reason: 'fallback',
+            },
+            {
+              kind: 'row_upsert',
+              sheetKey: 'sheet_0',
+              rowId: '2',
+              cells: ['', ''],
+            },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'real-floor-bad-op',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: 'BROKEN_CELLS' as any },
+          ],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diag.overallStatus).toBe('partial_readable');
+    expect(diag.scan.records.map(r => r.messageIndex)).toEqual([2, -1]);
+    expect(diag.scan.records[0]).toMatchObject({
+      messageIndex: 2,
+      aiFloor: 3,
+      attribution: 'single_sheet',
+      sheetKeys: ['sheet_1'],
+    });
+    expect(diag.scan.records[1]).toMatchObject({
+      messageIndex: -1,
+      aiFloor: 0,
+      attribution: 'unattributable',
+    });
+    // sheet_0 仅受未知楼层记录波及，不写入 -1/0；sheet_1 在第 2 楼已有真实缺失起点
+    expect(diag.sheetsByKey.sheet_0.missingFromMessageIndex).toBeUndefined();
+    expect(diag.sheetsByKey.sheet_0.missingFromAiFloor).toBeUndefined();
+    expect(diag.sheetsByKey.sheet_1.missingFromMessageIndex).toBe(2);
+    expect(diag.sheetsByKey.sheet_1.missingFromAiFloor).toBe(3);
   });
 });

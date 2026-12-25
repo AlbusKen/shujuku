@@ -145,9 +145,9 @@ export interface V2PerSheetReadResult_ACU {
   hasTrustedData: boolean;
   /** 完好表为最新内容；坏表为最后可用内容；无任何可信数据时为 null。 */
   data: Sheet_ACU | null;
-  /** 最后可用内容实际所在的消息下标。 */
+  /** 最后可用内容实际所在的消息下标（严格回放优先路径下完好的活跃表可能不提供；坏表与隐藏表始终提供）。 */
   lastUsableMessageIndex?: number;
-  /** 最后可用内容实际所在的 1-based AI 楼层号。 */
+  /** 最后可用内容实际所在的 1-based AI 楼层号（严格回放优先路径下完好的活跃表可能不提供；坏表与隐藏表始终提供）。 */
   lastUsableAiFloor?: number;
   /** 坏表从哪条消息下标起缺内容。 */
   missingFromMessageIndex?: number;
@@ -261,35 +261,6 @@ interface PreRootHiddenEvidence_ACU {
 
 function deepClone_ACU<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
-}
-
-function stableSortValue_ACU(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(stableSortValue_ACU);
-  }
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const child = (value as Record<string, unknown>)[key];
-      if (child !== undefined) {
-        out[key] = stableSortValue_ACU(child);
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-function sheetChangeFingerprint_ACU(sheet: Sheet_ACU): string {
-  return JSON.stringify(stableSortValue_ACU({
-    uid: sheet.uid ?? '',
-    name: sheet.name ?? '',
-    orderNo: Number.isFinite(sheet.orderNo) ? sheet.orderNo : 0,
-    content: Array.isArray(sheet.content) ? sheet.content : [],
-    sourceData: isPlainObject_ACU(sheet.sourceData) ? sheet.sourceData : {},
-    updateConfig: isPlainObject_ACU(sheet.updateConfig) ? sheet.updateConfig : {},
-    exportConfig: isPlainObject_ACU(sheet.exportConfig) ? sheet.exportConfig : {},
-  }));
 }
 
 function isPlainObject_ACU(value: unknown): value is Record<string, any> {
@@ -1279,12 +1250,14 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     sourceEntries: readonly V2UnreadableRecordEntry_ACU[] = activeUnattributableEntries,
   ): void => {
     if (sourceEntries.length === 0) return;
-    const first = sourceEntries[0];
     tracker.affectedByUnattributableRecord = true;
     tracker.broken = true;
     if (tracker.missingFromMessageIndex === undefined) {
-      tracker.missingFromMessageIndex = first.messageIndex;
-      tracker.missingFromAiFloor = first.aiFloor;
+      const firstKnownFloorEntry = sourceEntries.find(item => item.messageIndex >= 0);
+      if (firstKnownFloorEntry) {
+        tracker.missingFromMessageIndex = firstKnownFloorEntry.messageIndex;
+        tracker.missingFromAiFloor = firstKnownFloorEntry.aiFloor;
+      }
     }
     for (const bad of sourceEntries) {
       if (!tracker.unreadableRecords.includes(bad)) {
@@ -2046,39 +2019,31 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
           }
 
           const resolveFinalKey = (rawKey: string): string => redirectReplaySheetKey_ACU(identity, rawKey);
-          const finalMergePairs = new Set(
-            (strictResult.identityMerges || []).map(remap => `${remap.fromKey}->${remap.toKey}`),
-          );
           const hiddenByKey = new Map<string, PreRootHiddenEvidence_ACU>();
           for (const [hiddenKey, hidden] of preRootHiddenBySheet) {
             const rk = resolveFinalKey(hiddenKey);
             hiddenByKey.set(rk, { ...hidden, sheetKey: rk, data: deepClone_ACU(hidden.data) });
           }
 
-          const prevFingerprintByKey = new Map<string, string>();
-          const lastChangedByKey = new Map<string, { messageIndex: number; aiFloor: number }>();
           const trustedSeenAtOrAfterRootKeys = new Set<string>();
 
-          const recordInitialBase = (baseObj: unknown, baseMsgIdx: number): void => {
+          const recordInitialBase = (baseObj: unknown): void => {
             if (!isPlainObject_ACU(baseObj)) return;
-            const baseFloor = aiFloorByMessageIndex.get(baseMsgIdx) ?? 0;
             for (const rawKey of Object.keys(baseObj).filter(isSheetKey_ACU)) {
               const rawSheet = baseObj[rawKey];
               if (!isPlainObject_ACU(rawSheet)) continue;
               const rk = resolveFinalKey(rawKey);
               trustedSeenAtOrAfterRootKeys.add(rk);
               hiddenByKey.delete(rk);
-              prevFingerprintByKey.set(rk, sheetChangeFingerprint_ACU(rawSheet as Sheet_ACU));
-              lastChangedByKey.set(rk, { messageIndex: baseMsgIdx, aiFloor: baseFloor });
             }
           };
 
           if (transitionRef) {
-            recordInitialBase(cloneSpv79TransitionData_ACU(transitionRef.checkpoint), transitionRef.messageIndex);
+            recordInitialBase(cloneSpv79TransitionData_ACU(transitionRef.checkpoint));
           } else if (baseKind === 'full_checkpoint' && checkpointRef?.frame.checkpoint) {
-            recordInitialBase(checkpointRef.frame.checkpoint.data, checkpointRef.messageIndex);
+            recordInitialBase(checkpointRef.frame.checkpoint.data);
           } else if (baseKind === 'replacement_anchor' && replacementAnchorCursor) {
-            recordInitialBase(replacementAnchorCursor.data, replacementAnchorCursor.messageIndex);
+            recordInitialBase(replacementAnchorCursor.data);
           }
 
           for (const m of replayFrameIndices) {
@@ -2106,33 +2071,14 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
               }
             }
 
-            const snapResult = captureSink.get(m);
-            const snapData = snapResult?.data;
+            const snapData = captureSink.get(m)?.data;
             if (snapData && isPlainObject_ACU(snapData)) {
-              const tempMergedKeys = new Set<string>();
-              for (const remap of snapResult?.identityMerges || []) {
-                if (!finalMergePairs.has(`${remap.fromKey}->${remap.toKey}`)) {
-                  tempMergedKeys.add(resolveFinalKey(remap.fromKey));
-                  tempMergedKeys.add(resolveFinalKey(remap.toKey));
-                }
-              }
-              const presentKeys = new Set<string>();
               for (const rawKey of Object.keys(snapData).filter(isSheetKey_ACU)) {
                 const rawSheet = snapData[rawKey];
                 if (!isPlainObject_ACU(rawSheet)) continue;
                 const rk = resolveFinalKey(rawKey);
-                presentKeys.add(rk);
                 trustedSeenAtOrAfterRootKeys.add(rk);
                 hiddenByKey.delete(rk);
-                if (tempMergedKeys.has(rk)) continue;
-                const fp = sheetChangeFingerprint_ACU(rawSheet as Sheet_ACU);
-                if (prevFingerprintByKey.get(rk) !== fp) {
-                  prevFingerprintByKey.set(rk, fp);
-                  lastChangedByKey.set(rk, { messageIndex: m, aiFloor: mFloor });
-                }
-              }
-              for (const prevKey of [...prevFingerprintByKey.keys()]) {
-                if (!presentKeys.has(prevKey) && !tempMergedKeys.has(prevKey)) prevFingerprintByKey.delete(prevKey);
               }
             }
           }
@@ -2146,17 +2092,11 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             finalActiveKeys.add(key);
             hiddenByKey.delete(key);
             const sheet = deepClone_ACU(raw as Sheet_ACU);
-            const floorInfo = lastChangedByKey.get(key) ?? {
-              messageIndex: strictStartMessageIndex,
-              aiFloor: aiFloorByMessageIndex.get(strictStartMessageIndex) ?? 0,
-            };
             const tracker = ensureTracker(key, 'active');
             tracker.visibility = 'active';
             tracker.sheetName = String(sheet.name || key);
             tracker.lastUsableData = sheet;
             tracker.logicalSheet = deepClone_ACU(sheet);
-            tracker.lastUsableMessageIndex = floorInfo.messageIndex;
-            tracker.lastUsableAiFloor = floorInfo.aiFloor;
             knownSheetDefinitions[key] = deepClone_ACU(sheet);
           }
 
@@ -3356,11 +3296,16 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
     };
   }
 
-  const sortedRecords = [...records].sort((left, right) => (
-    left.messageIndex - right.messageIndex
-    || (left.seq ?? -1) - (right.seq ?? -1)
-    || (left.operationIndex ?? -1) - (right.operationIndex ?? -1)
-  ));
+  const sortedRecords = [...records].sort((left, right) => {
+    const leftUnknown = left.messageIndex < 0 ? 1 : 0;
+    const rightUnknown = right.messageIndex < 0 ? 1 : 0;
+    return (
+      leftUnknown - rightUnknown
+      || left.messageIndex - right.messageIndex
+      || (left.seq ?? -1) - (right.seq ?? -1)
+      || (left.operationIndex ?? -1) - (right.operationIndex ?? -1)
+    );
+  });
   const unattributableRecords = sortedRecords.filter(item => item.attribution === 'unattributable');
   const beforeRootUnreadableCount = sortedRecords.filter(item => item.scope === 'before_root').length;
   const atOrAfterRootUnreadableCount = sortedRecords.filter(item => item.scope === 'at_or_after_root').length;
