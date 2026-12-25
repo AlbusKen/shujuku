@@ -634,6 +634,10 @@ export interface ManualUpdateResult {
     manualRefillSessionRunId?: string;
     /** 本次执行是否从已落盘的 manualRefillSessionV1 断点续跑。 */
     resumedFromSession?: boolean;
+    /** 锚点前移保存返回后检测到切换时的落盘确认态：true=仅切隔离标识且已保存到原聊天；false=保存期间已切聊天无法确认。 */
+    anchorPreflightSavedBeforeSwitch?: boolean;
+    /** 锚点前移目标消息索引（与 anchorPreflightSavedBeforeSwitch 配对透传）。 */
+    anchorPreflightCheckpointMessageIndex?: number;
 }
 
 export interface ManualCatchUpPlanningResult_ACU {
@@ -5598,6 +5602,7 @@ export async function orchestrateManualCatchUp_ACU(
         }
         const anchorPreflight = await ensureManualCatchUpAnchorBeforeTarget_ACU(preflightTargetIndex, getCurrentIsolationKey_ACU());
         if (anchorPreflight.status === 'blocked') {
+            const switchedDuringSave = anchorPreflight.savedBeforeSwitch !== undefined;
             return {
                 success: false,
                 outcome: 'blocked',
@@ -5605,8 +5610,21 @@ export async function orchestrateManualCatchUp_ACU(
                 catchUpPlan: plan,
                 committedBucketCount: 0,
                 dataCommitted: false,
-                diagnosticCode: 'anchor_preflight_blocked',
+                ...(switchedDuringSave ? {
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    anchorPreflightSavedBeforeSwitch: anchorPreflight.savedBeforeSwitch,
+                    ...(anchorPreflight.checkpointMessageIndex !== undefined
+                        ? { anchorPreflightCheckpointMessageIndex: anchorPreflight.checkpointMessageIndex }
+                        : {}),
+                } : {}),
+                diagnosticCode: switchedDuringSave || !isInitialScopeCurrent()
+                    ? 'catch_up_runtime_changed_after_confirmation'
+                    : 'anchor_preflight_blocked',
             };
+        }
+        if (!isInitialScopeCurrent()) {
+            return buildScopeSwitchedBlockedResult(plan, anchorPreflight.status === 'repaired');
         }
         if (anchorPreflight.status === 'provisional_bridge_required') {
             // 追平目标早于含真实数据的正式 full checkpoint：不能移动原根，也不建立临时根。
