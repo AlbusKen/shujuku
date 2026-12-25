@@ -715,7 +715,7 @@ export interface V2ReplayOperationFailurePoint_ACU {
  * 回放 SQL 来自历史聊天，INSERT/UPDATE 的 VALUES 是用户剧情数据，不得进入错误文本（日志 / UI）。
  * 保留「第 N 条语句失败: <语句摘要> → <SQLite 错误>」结构，下游按该格式解析序号与错误的逻辑不受影响。
  */
-function redactReplaySqlFailureMessage_ACU(message: string): string {
+export function redactReplaySqlFailureMessage_ACU(message: string): string {
   const failure = /^([\s\S]*?第 \d+ 条语句失败:\s*)([\s\S]*)\s→\s([\s\S]+)$/.exec(message);
   if (!failure) return message;
   const [, prefix, statement, sqliteError] = failure;
@@ -1316,7 +1316,7 @@ export function hasUnanchoredReplayArtifactsForChatV2_ACU(
   return hasUnanchoredReplayArtifacts_ACU(frameRefs);
 }
 
-interface ReplacementAnchor_ACU {
+export interface ReplacementAnchor_ACU {
   messageIndex: number;
   seq: number;
   operationIndex: number;
@@ -1334,7 +1334,7 @@ interface ReplacementAnchor_ACU {
  * sheet it fails to carry — so such entries are skipped and an earlier
  * replacement is used instead.
  */
-function findLastUsableReplacementAnchor_ACU(frameRefs: V2FrameRef_ACU[]): ReplacementAnchor_ACU | null {
+export function findLastUsableReplacementAnchor_ACU(frameRefs: V2FrameRef_ACU[]): ReplacementAnchor_ACU | null {
   let anchor: ReplacementAnchor_ACU | null = null;
   for (const { messageIndex, frame } of frameRefs) {
     // Anchor discovery must observe the same ordering the replay loop will use,
@@ -1478,7 +1478,7 @@ function replaceState_ACU(state: TableDataObject_ACU, next: TableDataObject_ACU)
  * those operations performed. The checkpoint map does not record a position
  * relative to log entries, so that ordering remains fail-closed.
  */
-function normalizeSheetCheckpointTimelineForReplay_ACU(
+export function normalizeSheetCheckpointTimelineForReplay_ACU(
   timeline: NonNullable<TableSheetCheckpointV2_ACU['timeline']>,
   context: { recordKey: string; frameMessageIndex: number; sheetKey: string },
 ): NonNullable<TableSheetCheckpointV2_ACU['timeline']> {
@@ -1591,7 +1591,7 @@ function getValidatedSheetCheckpoints_ACU(
  * ephemeral sequence for this replay. Both state replay and schedule summary
  * consume this function, so they cannot diverge on the same history.
  */
-function getReplayOrderedFrameLogEntries_ACU(
+export function getReplayOrderedFrameLogEntries_ACU(
   frame: TableStorageFrameV2_ACU,
   options: { warnOnRepair?: boolean } = {},
 ): TableMutationLogEntryV2_ACU[] {
@@ -1666,14 +1666,14 @@ function splitSqlStatementsForReplay_ACU(sql: string): string[] {
   return statements;
 }
 
-function normalizeSqlStatementsForReplay_ACU(statements: string[]): string[] {
+export function normalizeSqlStatementsForReplay_ACU(statements: string[]): string[] {
   return statements
     .flatMap(statement => splitSqlStatementsForReplay_ACU(String(statement || '').replace(/<!--|-->/g, '').trim()))
     .map(statement => normalizeStatementValues(normalizeSqlStructure(statement)))
     .filter(Boolean);
 }
 
-interface SqlReplayRuntime_ACU {
+export interface SqlReplayRuntime_ACU {
   engine: SqliteEngine;
   syncBridge: SyncBridge;
   loaded: boolean;
@@ -1713,7 +1713,7 @@ function normalizeReplayState_ACU(state: TableDataObject_ACU, context: string): 
  * Newly constructed candidates (template baselines, freshly built checkpoints)
  * must keep using normalizeReplayState_ACU so new writes stay strict.
  */
-function normalizeHistoricalReplayState_ACU(state: TableDataObject_ACU, context: string): void {
+export function normalizeHistoricalReplayState_ACU(state: TableDataObject_ACU, context: string): void {
   const candidate = deepClone_ACU(state);
   const identity = restoreLegacyRowIdentity_ACU(candidate);
 
@@ -1782,7 +1782,7 @@ function summarizeUpgradeIssueLocations_ACU(issues: Array<{ code: string; sheetK
   });
 }
 
-function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU): void {
+export function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU): void {
   // Restore legacy identity on the live state first: an empty or absent row_id
   // is a legacy format trait, not a duplicate, and leaving it here would send
   // the whole checkpoint down the strict reject path below.
@@ -1854,7 +1854,7 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
  * 任何路径（materialize 成功后、operation 失败 finally、ownedRuntime 收尾）
  * 都经此收敛，避免底层 dispose 非幂等时出现双释放；loaded/mode 状态同步。
  */
-function disposeSqlReplayRuntime_ACU(runtime: SqlReplayRuntime_ACU): void {
+export function disposeSqlReplayRuntime_ACU(runtime: SqlReplayRuntime_ACU): void {
   if (!runtime) return;
   try {
     runtime.engine.dispose();
@@ -1870,7 +1870,7 @@ function disposeSqlReplayRuntime_ACU(runtime: SqlReplayRuntime_ACU): void {
  * - merges：本次回放实际发生的归并记录（随结果 identityMerges 带出）。
  * - loserKeys：已被归并掉的 key，用于阻止后续「目标表缺失 → 从模板临时补锚」把同名表再补回来。
  */
-interface ReplayIdentityMergeContext_ACU {
+export interface ReplayIdentityMergeContext_ACU {
   preferredKeys: readonly string[] | null;
   /** 当前模板中互不相同的表名：共享历史别名不得把它们并成一张表。 */
   distinctCurrentNames?: ReadonlySet<string>;
@@ -1880,7 +1880,7 @@ interface ReplayIdentityMergeContext_ACU {
   keyRedirects: Map<string, string>;
 }
 
-function createReplayIdentityMergeContext_ACU(headerOnlyTemplate: TableDataObject_ACU | null | undefined): ReplayIdentityMergeContext_ACU {
+export function createReplayIdentityMergeContext_ACU(headerOnlyTemplate: TableDataObject_ACU | null | undefined): ReplayIdentityMergeContext_ACU {
   const templateSheets = headerOnlyTemplate
     ? Object.entries(headerOnlyTemplate).filter(([key, sheet]) => key.startsWith('sheet_') && !!sheet && typeof sheet === 'object')
     : [];
@@ -1895,7 +1895,7 @@ function createReplayIdentityMergeContext_ACU(headerOnlyTemplate: TableDataObjec
   };
 }
 
-function registerReplayKeyRedirect_ACU(identity: ReplayIdentityMergeContext_ACU, fromKey: string, toKey: string): void {
+export function registerReplayKeyRedirect_ACU(identity: ReplayIdentityMergeContext_ACU, fromKey: string, toKey: string): void {
   if (fromKey === toKey) return;
   identity.loserKeys.add(fromKey);
   identity.keyRedirects.set(fromKey, toKey);
@@ -1906,7 +1906,7 @@ function registerReplayKeyRedirect_ACU(identity: ReplayIdentityMergeContext_ACU,
 }
 
 /** 解析规范 key：沿重定向链到底（链在登记时已压平，最多再跳一次）。 */
-function redirectReplaySheetKey_ACU(identity: ReplayIdentityMergeContext_ACU | null | undefined, sheetKey: string): string {
+export function redirectReplaySheetKey_ACU(identity: ReplayIdentityMergeContext_ACU | null | undefined, sheetKey: string): string {
   if (!identity) return sheetKey;
   let current = sheetKey;
   for (let hop = 0; hop < 8; hop += 1) {
@@ -1917,7 +1917,7 @@ function redirectReplaySheetKey_ACU(identity: ReplayIdentityMergeContext_ACU | n
   return current;
 }
 
-function supersedeSameNameSheetForReplay_ACU(
+export function supersedeSameNameSheetForReplay_ACU(
   candidate: TableDataObject_ACU,
   incomingKey: string,
   incomingSheet: Sheet_ACU,
@@ -1999,7 +1999,7 @@ function supersedeSameNameSheetForReplay_ACU(
  * 调用点：基底建立后、sheet checkpoint 应用后、进入 SQL 段 hydrate 前、回放结束时。
  * 幂等：无同名冲突时零改动。发生归并后 alias registry 必须失效（表身份证据已变化）。
  */
-function mergeSameNameSheetIdentitiesForReplay_ACU(
+export function mergeSameNameSheetIdentitiesForReplay_ACU(
   state: TableDataObject_ACU,
   identity: ReplayIdentityMergeContext_ACU | null | undefined,
   stage: string,
@@ -2065,7 +2065,7 @@ async function ensureSqlReplayRuntime_ACU(
   runtime.mode = 'sqlite_loaded';
 }
 
-function getExportedSqlReplayRuntimeState_ACU(
+export function getExportedSqlReplayRuntimeState_ACU(
   runtime: SqlReplayRuntime_ACU,
   state: TableDataObject_ACU,
   options: { legacyDuplicateRowIds?: boolean } = {},
@@ -2093,7 +2093,7 @@ function exportSqlReplayRuntime_ACU(
  * 并将 runtime 标记为未加载。任何离开 SQL 段的路径（JS-native operation、sheet
  * checkpoint、replay 结束）都必须先经过这里，确保不再出现新旧双 Database 同时存活。
  */
-async function materializeSqlRuntimeToState_ACU(
+export async function materializeSqlRuntimeToState_ACU(
   runtime: SqlReplayRuntime_ACU,
   state: TableDataObject_ACU,
   options: { legacyDuplicateRowIds?: boolean; metrics?: TableReplayMetricsV2_ACU } = {},
@@ -2169,7 +2169,7 @@ async function applySheetCheckpointsForReplay_ACU(
  * 目标表在当前 replay state 中处于休眠，或缺失且当前模板同 key 表处于休眠时跳过（也不补锚）。
  * 含结构 SQL 的 operation、以及缺失且模板中也无法确认休眠的目标表，仍按原语义执行（fail-closed）。
  */
-function shouldSkipDormantSqlSheetBatchForReplay_ACU(
+export function shouldSkipDormantSqlSheetBatchForReplay_ACU(
   state: TableDataObject_ACU,
   operation: TableMutationOperationV2_ACU,
   identity: ReplayIdentityMergeContext_ACU,
@@ -2544,7 +2544,7 @@ export function applyTablePatchV2_ACU(state: TableDataObject_ACU, patch: TablePa
   }
 }
 
-function parseDslArgs_ACU(argsString: string): any[] | null {
+export function parseDslArgs_ACU(argsString: string): any[] | null {
   try {
     const firstBracket = argsString.indexOf('{');
     if (firstBracket === -1) return JSON.parse(`[${argsString}]`);
@@ -2557,7 +2557,7 @@ function parseDslArgs_ACU(argsString: string): any[] | null {
   }
 }
 
-function extractTableEditDslCommands_ACU(text: string): string[] {
+export function extractTableEditDslCommands_ACU(text: string): string[] {
   const cleaned = String(text || '').replace(/<!--|-->/g, '');
   const commands: string[] = [];
   const commandPattern = /(?:insertRow|updateRow|deleteRow)\s*\(/g;
@@ -2616,7 +2616,7 @@ function extractTableEditDslCommands_ACU(text: string): string[] {
   return commands;
 }
 
-function resolveDslReplaySheetKeys_ACU(state: TableDataObject_ACU): string[] {
+export function resolveDslReplaySheetKeys_ACU(state: TableDataObject_ACU): string[] {
   const sortedKeys = getSortedSheetKeys_ACU(state as any);
   if (Array.isArray(sortedKeys) && sortedKeys.length > 0) return sortedKeys;
   return Object.keys(state).filter(k => k.startsWith('sheet_'));
