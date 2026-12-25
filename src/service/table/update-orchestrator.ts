@@ -634,13 +634,23 @@ export interface ManualCatchUpPlanningResult_ACU {
     plan?: ManualCatchUpPlan_ACU;
 }
 
+type SettleStagedBoundaryResult_ACU =
+    | { ok: true }
+    | {
+        ok: false;
+        /** 汇合是否已原子写入并严格保存到聊天；为 true 时表示仅运行时发布失败，聊天已落盘。 */
+        persistedToChat: boolean;
+        error: string;
+        diagnosticCode?: ManualUpdateResult['diagnosticCode'];
+    };
+
 async function settleStagedBoundaryAndPublish_ACU(
     stagingRun: TableFillStagingRunContext_ACU,
     originalFullIndex: number,
     session: TableFillStagingSession_ACU | null,
     signal?: AbortSignal,
     chatView?: TableFillChatView_ACU,
-): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: ManualUpdateResult['diagnosticCode'] }> {
+): Promise<SettleStagedBoundaryResult_ACU> {
     const commitResult = await commitStagedSheetsAtFullBoundaryAtomic_ACU(stagingRun.runId, {
         chatKey: stagingRun.chatKey,
         isolationKey: stagingRun.isolationKey,
@@ -656,6 +666,7 @@ async function settleStagedBoundaryAndPublish_ACU(
         await session?.discard();
         return {
             ok: false,
+            persistedToChat: false,
             error: commitResult.error,
             diagnosticCode: commitResult.diagnosticCode ?? 'boundary_commit_failed',
         };
@@ -670,7 +681,14 @@ async function settleStagedBoundaryAndPublish_ACU(
         isolationKey: stagingRun.isolationKey,
     });
     await session?.discard();
-    if (!published.ok) return published;
+    if (!published.ok) {
+        return {
+            ok: false,
+            persistedToChat: true,
+            error: published.error,
+            diagnosticCode: published.diagnosticCode,
+        };
+    }
     notifyTableDataUpdated_ACU({ reason: 'boundary_staging_published', persisted: true });
     return { ok: true };
 }
@@ -3807,7 +3825,13 @@ export async function executeAutoFillStagingGroups_ACU(
             return { ok: true };
         }
         const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession, options.abortController?.signal, chatView);
-        if (!settleResult.ok) return settleResult;
+        if (!settleResult.ok) {
+            if (settleResult.persistedToChat) {
+                boundaryCommitted = true;
+                stagingSession = null;
+            }
+            return settleResult;
+        }
         boundaryCommitted = true;
         stagingSession = null;
         return { ok: true };
@@ -3866,6 +3890,9 @@ export async function executeAutoFillStagingGroups_ACU(
     }
     const settleResult = await settleStagingBoundary();
     if (settleResult.ok === false) {
+        if (settleResult.persistedToChat) {
+            committedBucketCount += stagedBucketCount;
+        }
         return {
             success: false, failedGroups: allGroupKeys,
             error: `跨根 staging 汇合失败：${settleResult.error}`, committedBucketCount,
@@ -5404,7 +5431,13 @@ export async function orchestrateManualCatchUp_ACU(
             return { ok: true };
         }
         const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, originalFullIndex, stagingSession);
-        if (!settleResult.ok) return settleResult;
+        if (!settleResult.ok) {
+            if (settleResult.persistedToChat) {
+                boundaryCommitted = true;
+                stagingSession = null;
+            }
+            return settleResult;
+        }
         boundaryCommitted = true;
         stagingSession = null;
         return { ok: true };
@@ -6137,6 +6170,7 @@ export async function orchestrateManualUpdate_ACU(
     let stagingRun: TableFillStagingRunContext_ACU | null = null;
     let stagingSession: TableFillStagingSession_ACU | null = null;
     let boundaryCommitted = false;
+    let boundaryPublishFailed = false;
     // 破坏性清理是否已开始。零提交失败会恢复清理前范围内数据与范围外索引帧；
     // 一旦已有 bucket 计入完成，就不再回滚清理，只按已提交事实对齐运行时（#18 问题四）。
     let refillCleanupStarted = false;
@@ -6146,6 +6180,7 @@ export async function orchestrateManualUpdate_ACU(
     const buildManualRefillFailureResult = (errorMessage: string): ManualUpdateResult => ({
         success: false,
         error: errorMessage,
+        ...(committedBucketCount > 0 ? { committedBucketCount, dataCommitted: true } : {}),
         ...(manualRefillSession ? { manualRefillSessionRunId: manualRefillSession.runId } : {}),
         ...(resumedFromSession ? { resumedFromSession: true } : {}),
         ...(postCommitWarnings.length ? { postCommitWarnings } : {}),
@@ -6269,6 +6304,9 @@ export async function orchestrateManualUpdate_ACU(
         if (shouldRefreshCurrentChat) {
             try {
                 await loadAllChatMessages_ACU();
+                if (boundaryPublishFailed && isSqliteMode()) {
+                    await reloadStorageProvider();
+                }
                 await refreshData();
             } catch (refreshError) {
                 logWarn_ACU('[Manual Refill] 失败后刷新运行时数据失败:', refreshError);
@@ -6284,7 +6322,7 @@ export async function orchestrateManualUpdate_ACU(
     // 跨根 staging 汇合：边界前 bucket 只进入 run 级 staging（不写聊天 V2 frame），
     // 到达原 full 边界时把累计目标表快照原子折叠为原根的 sheet_rebase（正式根），
     // 边界后段恢复普通逐 bucket 持久化。零 staging 则直接丢弃（不写任何聊天帧）。
-    const settleStagingBoundary = async (): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: string }> => {
+    const settleStagingBoundary = async (): Promise<SettleStagedBoundaryResult_ACU> => {
         if (!boundaryPlan || boundaryCommitted) return { ok: true };
         if (!stagingRun || stagingRun.overlay.stagedBucketCount === 0) {
             boundaryCommitted = true;
@@ -6304,7 +6342,16 @@ export async function orchestrateManualUpdate_ACU(
         const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession);
         if (!settleResult.ok) {
             stagingSession = null;
-            stagedBucketCount = 0;
+            if (settleResult.persistedToChat) {
+                // 汇合已严格写入聊天，仅运行时发布失败：暂存批次计入已提交并标记 boundaryCommitted，
+                // 严禁按零提交恢复覆盖已落盘的新数据。
+                boundaryCommitted = true;
+                boundaryPublishFailed = true;
+                committedBucketCount += stagedBucketCount;
+                stagedBucketCount = 0;
+            } else {
+                stagedBucketCount = 0;
+            }
             return settleResult;
         }
         boundaryCommitted = true;
@@ -7011,7 +7058,11 @@ export async function orchestrateManualUpdate_ACU(
                         if (!groupFailed && postSegments.length > 0) {
                             const settleResult = await settleStagingBoundary();
                             if (!settleResult.ok) {
-                                failedGroups.push({ key: group.key, error: `跨根 staging 汇合失败：${(settleResult as { ok: false; error: string }).error}` });
+                                const settleErr = settleResult as Extract<SettleStagedBoundaryResult_ACU, { ok: false }>;
+                                const errMsg = settleErr.persistedToChat
+                                    ? `跨根暂存数据已保存到聊天，但运行时刷新失败：${settleErr.error}`
+                                    : `跨根 staging 汇合失败：${settleErr.error}`;
+                                failedGroups.push({ key: group.key, error: errMsg });
                                 groupFailed = true;
                                 break;
                             }
@@ -7085,8 +7136,12 @@ export async function orchestrateManualUpdate_ACU(
             } else {
                 const settleResult = await settleStagingBoundary();
                 if (!settleResult.ok) {
-                    logError_ACU(`[Manual Refill] 跨根 staging 收尾汇合失败: ${(settleResult as { ok: false; error: string }).error}`);
-                    failedGroups.push({ key: 'manual_refill_staging_settle', error: `跨根 staging 汇合失败：${(settleResult as { ok: false; error: string }).error}` });
+                    const settleErr = settleResult as Extract<SettleStagedBoundaryResult_ACU, { ok: false }>;
+                    const errMsg = settleErr.persistedToChat
+                        ? `跨根暂存数据已保存到聊天，但运行时刷新失败：${settleErr.error}`
+                        : `跨根 staging 汇合失败：${settleErr.error}`;
+                    logError_ACU(`[Manual Refill] 跨根 staging 收尾失败: ${errMsg}`);
+                    failedGroups.push({ key: 'manual_refill_staging_settle', error: errMsg });
                 } else {
                     logDebug_ACU(`[Manual Refill] 跨根 staging 收尾${boundaryCommitted ? '汇合' : '丢弃'}完成：originalFull=${boundaryPlan.scope.originalFullIndex}。`);
                 }
