@@ -338,6 +338,15 @@ const mockCommitPreparedV2Recovery = vi.fn(async (planId: string) => ({ status: 
 vi.mock('../../../src/service/table/table-v2-recovery-service', () => ({
   prepareV2Recovery_ACU: (...args: any[]) => mockPrepareV2Recovery(...args),
   commitPreparedV2Recovery_ACU: (...args: any[]) => mockCommitPreparedV2Recovery(...args),
+  requiresUserConfirmationForInPlaceV2Recovery_ACU: (summary: any) => (
+    Boolean(summary && (summary.requiresConfirmation === true || summary.status === 'recoverable_from_recovery_backup'))
+  ),
+  buildV2RecoveryCommitOptions_ACU: (summary: any, confirmed: boolean) => {
+    if (!confirmed || !summary?.requiresConfirmation) return {};
+    if (summary.status === 'recoverable_compat_tolerant_replay') return { confirmCompatTolerantFixation: true };
+    if (summary.status === 'recoverable_orphan_data_replace') return { confirmOrphanDataReplace: true };
+    return {};
+  },
 }));
 
 // provisional bridge 模块 mock：orchestrator 的 catch-up 测试默认不走 bridge 路径，

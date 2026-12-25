@@ -110,7 +110,13 @@ import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { captureTableRuntimeRevisionForWriteSet_ACU } from './table-write-transaction';
 import { runTableUpdateCommit_ACU, type TableUpdateCommitApplyResult_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
 import { flushRuntimeOnlyPendingChanges_ACU } from './runtime-only-pending-flush';
-import { commitPreparedV2Recovery_ACU, prepareV2Recovery_ACU } from './table-v2-recovery-service';
+import {
+    buildV2RecoveryCommitOptions_ACU,
+    commitPreparedV2Recovery_ACU,
+    prepareV2Recovery_ACU,
+    requiresUserConfirmationForInPlaceV2Recovery_ACU,
+    type V2RecoverySummary_ACU,
+} from './table-v2-recovery-service';
 import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
 import { getHiddenChronicleRowIdsAfterBigSummaryInsert_ACU } from '../flight-mode/flight-mode-hidden-rows';
 import { getCurrentFlightModeState_ACU, stageFlightModeHiddenRowIds_ACU } from '../flight-mode/flight-mode-state';
@@ -1471,21 +1477,23 @@ async function loadV2ReplayMergeBase_ACU(
             updateRuntimeState: false,
             allowTemporaryTemplateBaseline: true,
             throwOnRecoveryRequired: true,
+            // 自动填表与 merge-base 预读不得在后台隐式改写历史
+            backgroundFixation: 'skip',
             ...(replayEvidence ? { replayEvidence } : {}),
         });
         // 回放宽容、写入严格：Tier-1 宽容回放结果可读，但不是严格可写历史，不能作为
         // 填表 merge base 喂给 AI（否则本轮生成基于兼容态数据，提交时才被 persist 写前门
         // 拒绝，浪费 AI 调用）。在 AI 调用前中止本批（catch 会转为 failed 并阻止本批继续）；
-        // 历史修复走数据管理的显式恢复，不在写路径里隐式改历史。
+        // 自动填表不弹窗也不改写历史，由手动操作在当前操作处处理。
         if (replayResult?.baseKind === 'compat_tolerant_replay') {
             throw new Error(
                 `V2 replay 仅可经兼容宽容回放读出（严格回放失败：${replayResult.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能作为填表基底；`
-                + '请在数据管理 → 「诊断 V2 数据恢复」中把兼容回放结果固化为过渡根后重试。',
+                + '自动填表不会改写历史，请使用手动追平或切换模板在当前操作处修复，或先到「数据管理」页导出原始数据帧备份。',
             );
         }
         if (hasStructuralReplayCompatibilityRepairs_ACU(replayResult?.compatibilityRepairs)) {
             const affectedSheetKeys = [...new Set((replayResult.compatibilityRepairs || []).map(item => item.sheetKey))];
-            throw new Error(`V2 replay 存在结构性兼容修复（${affectedSheetKeys.join('、') || '未知 Sheet'}）；请先执行 V2 恢复或边界 compaction，再继续生成新表格增量。`);
+            throw new Error(`V2 replay 存在结构性兼容修复（${affectedSheetKeys.join('、') || '未知 Sheet'}），不能继续生成新表格增量；请先到「数据管理」页导出原始数据帧备份，再通过手动操作处理。`);
         }
         const cloned = cloneTableDataSnapshot_ACU(replayResult?.data as any);
         if (!hasUsableRuntimeTableData_ACU(cloned)) return { data: null, attempted: true };
@@ -1636,7 +1644,7 @@ export async function buildBatchMergeBase_ACU(
                 // 与真实基底的同 row_id 冲突，把损坏继续放大。
                 return {
                     data: null,
-                    error: `历史表格数据回放失败（已自动尝试全部兼容读取层仍失败），已中止填表以避免写出冲突增量。请在数据管理中导出原始数据后执行 V2 恢复：${v2ReplayResult.failed}`,
+                    error: `历史表格数据回放失败（已自动尝试全部兼容读取层仍失败），已中止填表以避免写出冲突增量。请先到「数据管理」页导出原始数据帧备份后再排查：${v2ReplayResult.failed}`,
                 };
             }
             // 有历史边界时不能让 SQLite latest runtime 越过 maxMessageIndex；
@@ -5055,12 +5063,10 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
 }
 
 /**
- * 追平预检（回放宽容、写入严格）：首目标楼层的 bounded 回放与无界回放都必须严格可回放。
+ * 追平预检（回放宽容、写入严格）：检测多根、零根有帧、兼容宽容只读、临时补锚与回放异常。
  *
- * bucket 提交写到首目标楼层帧、终态校验做无界回放，两条边界任一只能兼容读出，
- * 后续提交就必然被 persist 写前门闸拒绝——那时 AI 调用已经消耗。这里只检测不修复：
- * 兼容态历史在任何 AI 调用前阻断，并把用户指向数据管理的显式恢复。
- * chat 非 V2 或无帧时回放为 null，直接放行。
+ * 这里只检测不修复；若未通过，由 orchestrateManualCatchUp_ACU 在任何 AI 调用前执行最多一次就地修复。
+ * chat 非 V2 或无帧时直接放行。
  */
 async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
     plan: ManualCatchUpPlan_ACU,
@@ -5073,6 +5079,18 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         .sort((left, right) => left - right);
     const selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
     if (plannedIndices.length === 0 || selectedSheetKeys.length === 0) return { ok: true };
+
+    const multiRootError = assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, 'orchestrateManualCatchUp:strict_history');
+    if (multiRootError) {
+        return { ok: false, error: multiRootError };
+    }
+    const hasFrames = chat.some(message => message && !message.is_user && isV2TagData_ACU(readIsolatedTagData_ACU(message, isolationKey)));
+    if (hasFrames && !hasAnyV2Checkpoint_ACU(chat, isolationKey)) {
+        return {
+            ok: false,
+            error: '追平前检测到当前隔离域存在 V2 历史数据帧但缺少检查点锚点，无法直接写入。',
+        };
+    }
 
     const candidate = buildReplacementPurgedCandidateChat_ACU(chat, isolationKey, plannedIndices, selectedSheetKeys);
     const roots = collectV2FullCheckpointIndices_ACU(candidate, isolationKey);
@@ -5092,6 +5110,7 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         try {
             replay = await loadTableStateFromFramesV2Detailed_ACU(candidate, isolationKey, {
                 updateRuntimeState: false,
+                backgroundFixation: 'skip',
                 ...(Number.isInteger(maxMessageIndex) ? { maxMessageIndex } : {}),
             });
         } catch (error) {
@@ -5103,12 +5122,91 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         if (replay?.baseKind === 'compat_tolerant_replay') {
             return {
                 ok: false,
-                error: `追平前检测到聊天历史（${label}）仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}），`
-                    + '不能继续写入；请在数据管理 → 「诊断 V2 数据恢复」中把兼容回放结果固化为过渡根后重试。',
+                error: `追平前检测到聊天历史（${label}）仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能继续写入。`,
+            };
+        }
+        if (replay?.requiresCheckpointConvergence || replay?.compatibilityRepairs?.length) {
+            const affected = [...new Set((replay.compatibilityRepairs || []).map(item => item.sheetKey))];
+            return {
+                ok: false,
+                error: `追平前检测到聊天历史（${label}）仍依赖兼容补锚（${affected.join('、') || '未知 Sheet'}），不能继续写入。`,
             };
         }
     }
     return { ok: true };
+}
+
+function catchUpPlanMatchesConfirmedScope_ACU(
+    expectedPlan: Pick<ManualCatchUpPlan_ACU, 'targetMessageIndex' | 'targetAiFloor' | 'waves'>,
+    actualPlan: Pick<ManualCatchUpPlan_ACU, 'targetMessageIndex' | 'targetAiFloor' | 'waves'>,
+): boolean {
+    if (expectedPlan.targetMessageIndex !== actualPlan.targetMessageIndex) return false;
+    if (expectedPlan.targetAiFloor !== actualPlan.targetAiFloor) return false;
+    const buildSheetFloorMap = (waves: ManualCatchUpPlan_ACU['waves']) => {
+        const map = new Map<string, Set<number>>();
+        for (const wave of waves) {
+            for (const sheetKey of wave.sheetKeys) {
+                let set = map.get(sheetKey);
+                if (!set) {
+                    set = new Set<number>();
+                    map.set(sheetKey, set);
+                }
+                for (const idx of wave.messageIndices) set.add(idx);
+            }
+        }
+        return map;
+    };
+    const expectedMap = buildSheetFloorMap(expectedPlan.waves);
+    const actualMap = buildSheetFloorMap(actualPlan.waves);
+    if (expectedMap.size !== actualMap.size) return false;
+    for (const [sheetKey, expectedIndices] of expectedMap) {
+        const actualIndices = actualMap.get(sheetKey);
+        if (!actualIndices || actualIndices.size !== expectedIndices.size) return false;
+        for (const idx of expectedIndices) {
+            if (!actualIndices.has(idx)) return false;
+        }
+    }
+    return true;
+}
+
+function formatCatchUpRecoveryNoPlanError_ACU(
+    summary: V2RecoverySummary_ACU | null,
+    fallbackError: string,
+    recheckFailed = false,
+): string {
+    const runtimeData = currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object'
+        ? (currentJsonTableData_ACU as Record<string, any>)
+        : null;
+    const sheetKeys = [...new Set((summary?.affectedSheetKeys || []).filter(Boolean))];
+    const tableLabels = sheetKeys.map(key => {
+        const name = String(runtimeData?.[key]?.name || '').trim();
+        return name ? `「${name}」（${key}）` : key;
+    });
+    const chat = getChatArray_ACU();
+    let floorLabel = '';
+    if (typeof summary?.sourceMessageIndex === 'number' && Number.isInteger(summary.sourceMessageIndex) && summary.sourceMessageIndex >= 0) {
+        let aiFloor = 0;
+        if (Array.isArray(chat) && summary.sourceMessageIndex < chat.length) {
+            for (let i = 0; i <= summary.sourceMessageIndex; i += 1) {
+                if (chat[i] && !chat[i].is_user) aiFloor += 1;
+            }
+        }
+        floorLabel = aiFloor > 0
+            ? `第 ${aiFloor} AI楼层（消息 #${summary.sourceMessageIndex}）`
+            : `消息 #${summary.sourceMessageIndex}`;
+    }
+    const reason = recheckFailed
+        ? fallbackError
+        : (summary?.message || fallbackError || '历史记录结构异常，无法生成安全修复计划');
+    const prefix = recheckFailed
+        ? '已完成一次历史修复，但追平前重新检查仍未通过（不再重复修复）'
+        : '追平前检测到历史无法安全写入且无可用修复计划，已停止且未改动原记录';
+    const segments = [
+        tableLabels.length > 0 ? `表：${tableLabels.join('、')}` : '',
+        floorLabel ? `楼层：${floorLabel}` : '',
+        `原因：${reason}`,
+    ].filter(Boolean);
+    return `${prefix}：${segments.join('；')}。请先到「数据管理」页点击「导出原始数据帧备份」保留现场后再排查。`;
 }
 
 /**
@@ -5128,6 +5226,15 @@ export async function orchestrateManualCatchUp_ACU(
          * 或表集合变化，直接 fail-closed 阻断，防止展示回退/陈旧目标继续执行。
          */
         executionSnapshot?: { sheetKeys: string[] };
+        /**
+         * 用户确认过的追平计划快照（可选）。就地修复重新规划后与该快照核对，
+         * 表集合或追平范围变化时停止并请用户重新确认，不得静默扩大范围。
+         */
+        confirmedPlan?: Pick<ManualCatchUpPlan_ACU, 'targetMessageIndex' | 'targetAiFloor' | 'waves'>;
+        /**
+         * 需确认或从旧备份还原时的就地确认回调（由 UI 层注入，service 层不直接依赖弹窗）。
+         */
+        confirmV2Recovery?: (summary: V2RecoverySummary_ACU) => Promise<boolean>;
     } = {},
 ): Promise<ManualUpdateResult> {
     if (isAutoUpdatingCard_ACU) {
@@ -5175,8 +5282,9 @@ export async function orchestrateManualCatchUp_ACU(
     if (!planningResult.success || !planningResult.plan) {
         return { success: false, error: planningResult.error || '无法生成手动追平计划。' };
     }
-    const plan = planningResult.plan;
-    const selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
+    let plan = planningResult.plan;
+    let selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
+    const confirmedBaselinePlan = options.confirmedPlan ?? plan;
 
     // 确认后 TOCTOU 复检（service 层最终准入）：
     // UI 层在调用前已复检一次，但 orchestrator 内部跨越了 loadAllChatMessages/reloadStorage
@@ -5228,21 +5336,191 @@ export async function orchestrateManualCatchUp_ACU(
     // 旧版“删除全部数据”会将 header-only reset checkpoint 留在原先较晚楼层。
     // 在任何 AI 调用之前修复可证明安全的布局；无法证明安全则阻断，而不是让 bucket
     // 伪提交后由 terminal progress-only 写入兜底报错。
-    const preflightTargetIndex = plan.waves[0]?.messageIndices[0] ?? plan.targetMessageIndex;
+    let preflightTargetIndex = plan.waves[0]?.messageIndices[0] ?? plan.targetMessageIndex;
     if (preflightTargetIndex !== null && preflightTargetIndex !== undefined) {
-        // 历史处于兼容只读态（严格回放失败、只能宽容回放）时，所有 bucket 提交都会被
-        // persist 写前门闸拒绝——这时还去调用 AI 只是浪费，在任何 AI 调用前阻断。
+        // 历史不可严格回放或存在多根/零根异常时，在任何 AI 调用之前尝试最多一次就地修复：
+        // 免确认计划自动修复；需确认或从旧备份还原由调用方传入的 confirmV2Recovery 弹窗确认；
+        // 修复后重载运行时、重新规划并核对 executionSnapshot 与已确认范围，再复检一次。
         const strictHistory = await ensureStrictlyReplayableHistoryForCatchUp_ACU(plan, getCurrentIsolationKey_ACU());
         if (strictHistory.ok === false) {
-            return {
-                success: false,
-                outcome: 'blocked',
-                error: strictHistory.error,
-                catchUpPlan: plan,
-                committedBucketCount: 0,
-                dataCommitted: false,
-                diagnosticCode: 'replay_requires_checkpoint_convergence',
+            const recoveryIsolationKey = getCurrentIsolationKey_ACU();
+            const scopeBefore = {
+                chatKey: String(currentChatFileIdentifier_ACU || '').trim(),
+                isolationKey: recoveryIsolationKey,
             };
+            let summary: V2RecoverySummary_ACU;
+            try {
+                summary = await prepareV2Recovery_ACU({ chat: getChatArray_ACU(), isolationKey: recoveryIsolationKey });
+            } catch (error) {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: formatCatchUpRecoveryNoPlanError_ACU(null, error instanceof Error ? error.message : String(error || strictHistory.error)),
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'replay_requires_checkpoint_convergence',
+                };
+            }
+            if (!summary.planId || !summary.status.startsWith('recoverable_')) {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: formatCatchUpRecoveryNoPlanError_ACU(summary, strictHistory.error),
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'replay_requires_checkpoint_convergence',
+                };
+            }
+            const needsConfirmation = requiresUserConfirmationForInPlaceV2Recovery_ACU(summary);
+            if (needsConfirmation) {
+                if (!options.confirmV2Recovery) {
+                    return {
+                        success: false,
+                        outcome: 'blocked',
+                        error: `追平前历史需要人工确认后才能修复（${summary.message}），当前未获得确认，已停止且未改动原记录。`,
+                        catchUpPlan: plan,
+                        committedBucketCount: 0,
+                        dataCommitted: false,
+                        replayVerified: false,
+                        terminalProgressSaved: false,
+                        diagnosticCode: 'replay_requires_checkpoint_convergence',
+                    };
+                }
+                const confirmed = await options.confirmV2Recovery(summary);
+                if (!confirmed || options.abortController?.signal?.aborted) {
+                    return {
+                        success: false,
+                        outcome: 'blocked',
+                        error: '已取消历史修复，原聊天记录未改动，本次追平已停止。',
+                        catchUpPlan: plan,
+                        committedBucketCount: 0,
+                        dataCommitted: false,
+                        replayVerified: false,
+                        terminalProgressSaved: false,
+                        diagnosticCode: 'replay_requires_checkpoint_convergence',
+                    };
+                }
+                if (String(currentChatFileIdentifier_ACU || '').trim() !== scopeBefore.chatKey
+                    || getCurrentIsolationKey_ACU() !== scopeBefore.isolationKey) {
+                    return {
+                        success: false,
+                        outcome: 'blocked',
+                        error: '确认期间聊天或隔离标识已切换，已取消历史修复与追平，原记录未改动。',
+                        catchUpPlan: plan,
+                        committedBucketCount: 0,
+                        dataCommitted: false,
+                        replayVerified: false,
+                        terminalProgressSaved: false,
+                        diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
+                    };
+                }
+            }
+            const commitOptions = buildV2RecoveryCommitOptions_ACU(summary, needsConfirmation);
+            const commitResult = await commitPreparedV2Recovery_ACU(summary.planId, commitOptions);
+            if (commitResult.status === 'committed_postcondition_failed') {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: `历史修复已保存到聊天记录，但运行时重载失败（${commitResult.error || '未知错误'}）。本次追平已停止，请重新加载当前聊天核对数据后再试。`,
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'replay_requires_checkpoint_convergence',
+                };
+            }
+            if (commitResult.status !== 'committed') {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: `历史修复保存失败，原记录已完整保留（${strictHistory.error}）：${commitResult.error || '未知错误'}`,
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'replay_requires_checkpoint_convergence',
+                };
+            }
+            const reloadResult = await reloadStorageProvider();
+            if (reloadResult && reloadResult.ok === false) {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: `历史修复已保存到聊天记录，但存储运行时重载失败（${reloadResult.error || reloadResult.failureCode || '未知错误'}）。本次追平已停止，请重新加载当前聊天后再试。`,
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'catch_up_migration_reload_failed',
+                };
+            }
+            await refreshData();
+            if (options.executionSnapshot !== undefined && !runtimeSheetKeysMatchSnapshot_ACU(options.executionSnapshot.sheetKeys)) {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: '历史修复后表格运行时集合已变化，已停止本次追平，请重新确认目标后再试。',
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
+                };
+            }
+            const replannedResult = await prepareManualCatchUpPlan_ACU(targetKeys);
+            if (!replannedResult.success || !replannedResult.plan) {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: `历史修复已保存，但重新规划追平失败：${replannedResult.error || '无法生成追平计划'}。请重新发起追平。`,
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
+                };
+            }
+            plan = replannedResult.plan;
+            selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
+            if (!catchUpPlanMatchesConfirmedScope_ACU(confirmedBaselinePlan, plan)) {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: '历史修复后表格集合或追平范围与已确认目标不一致，已停止本次追平，请重新确认后再试。',
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
+                };
+            }
+            preflightTargetIndex = plan.waves[0]?.messageIndices[0] ?? plan.targetMessageIndex;
+            const recheckHistory = await ensureStrictlyReplayableHistoryForCatchUp_ACU(plan, getCurrentIsolationKey_ACU());
+            if (recheckHistory.ok === false) {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: formatCatchUpRecoveryNoPlanError_ACU(summary, recheckHistory.error, true),
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'replay_requires_checkpoint_convergence',
+                };
+            }
         }
         const anchorPreflight = await ensureManualCatchUpAnchorBeforeTarget_ACU(preflightTargetIndex, getCurrentIsolationKey_ACU());
         if (anchorPreflight.status === 'blocked') {
@@ -5422,14 +5700,14 @@ export async function orchestrateManualCatchUp_ACU(
             // 不得把兼容数据当作验证通过并回写运行时视图。
             if (replay?.baseKind === 'compat_tolerant_replay') {
                 return {
-                    error: `V2 replay 仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）。请先执行恢复收敛。`,
+                    error: `V2 replay 仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}），请重新发起手动追平以尝试修复，或先到「数据管理」页导出原始数据帧备份。`,
                     diagnosticCode: 'replay_requires_checkpoint_convergence',
                 };
             }
             if (hasStructuralReplayCompatibilityRepairs_ACU(replay?.compatibilityRepairs)) {
                 const affectedSheetKeys = [...new Set((replay.compatibilityRepairs || []).map(item => item.sheetKey))];
                 return {
-                    error: `V2 replay 存在结构性兼容修复：${affectedSheetKeys.join('、') || '未知 Sheet'}。请先执行恢复收敛。`,
+                    error: `V2 replay 存在结构性兼容修复（${affectedSheetKeys.join('、') || '未知 Sheet'}），无法自动继续；请先到「数据管理」页导出原始数据帧备份后再排查。`,
                     diagnosticCode: 'replay_requires_checkpoint_convergence',
                 };
             }
@@ -5452,14 +5730,14 @@ export async function orchestrateManualCatchUp_ACU(
                 });
                 if (headReplay?.baseKind === 'compat_tolerant_replay') {
                     return {
-                        error: `V2 head replay 仅可经兼容宽容回放读出（严格回放失败：${headReplay.legacyToleranceDiagnosis?.strictError || '未知错误'}）。请先执行恢复收敛。`,
+                        error: `V2 head replay 仅可经兼容宽容回放读出（严格回放失败：${headReplay.legacyToleranceDiagnosis?.strictError || '未知错误'}），请重新发起手动追平以尝试修复，或先到「数据管理」页导出原始数据帧备份。`,
                         diagnosticCode: 'replay_requires_checkpoint_convergence',
                     };
                 }
                 if (hasStructuralReplayCompatibilityRepairs_ACU(headReplay?.compatibilityRepairs)) {
                     const affectedSheetKeys = [...new Set((headReplay.compatibilityRepairs || []).map(item => item.sheetKey))];
                     return {
-                        error: `V2 head replay 存在结构性兼容修复：${affectedSheetKeys.join('、') || '未知 Sheet'}。请先执行恢复收敛。`,
+                        error: `V2 head replay 存在结构性兼容修复（${affectedSheetKeys.join('、') || '未知 Sheet'}），无法自动继续；请先到「数据管理」页导出原始数据帧备份后再排查。`,
                         diagnosticCode: 'replay_requires_checkpoint_convergence',
                     };
                 }

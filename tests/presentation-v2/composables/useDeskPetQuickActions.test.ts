@@ -105,7 +105,12 @@ async function importQuickActions() {
   }));
   vi.doMock('../../../src/service/worldbook/pipeline', () => ({ refreshMergedDataAndNotify_ACU }));
   vi.doMock('../../../src/service/template/template-preset-service', () => ({ getActiveTemplatePresetMeta_ACU }));
-  const runtime = { settings_ACU: settings, currentChatFileIdentifier_ACU: 'chat-a', getCurrentIsolationKey_ACU: () => '' };
+  const runtime = {
+    settings_ACU: settings,
+    currentChatFileIdentifier_ACU: 'chat-a',
+    currentJsonTableData_ACU: { sheet_0: { name: '背包' }, sheet_1: { name: '角色' } },
+    getCurrentIsolationKey_ACU: () => '',
+  };
   vi.doMock('../../../src/service/runtime/state-manager', () => runtime);
   vi.doMock('../../../src/service/fill-mode/fill-mode-chat-record', () => ({
     resolveCurrentChatFillMode_ACU: () => ({ mode: currentFillMode, source: 'chat', recordStatus: 'recorded' }),
@@ -251,8 +256,36 @@ describe('useDeskPetQuickActions', () => {
     const call = orchestrateManualCatchUp_ACU.mock.calls[0] as any[];
     expect(call[0]).toEqual(['sheet_0', 'sheet_1']);
     expect(call[2].executionSnapshot).toEqual({ sheetKeys: ['sheet_0', 'sheet_1'] });
+    expect(call[2].confirmedPlan).toBeTruthy();
+    expect(typeof call[2].confirmV2Recovery).toBe('function');
     expect(getNoticeHubSnapshot_ACU().notices[0].text).toContain('共写入 2 段');
     expect(getNoticeHubSnapshot_ACU().tasks).toHaveLength(0);
+    scope.stop();
+  });
+
+  it('桌宠追平遇到需确认的 V2 恢复时展示内联确认卡，确认与取消均正确返回布尔值', async () => {
+    const { actions, scope, orchestrateManualCatchUp_ACU } = await importQuickActions();
+    let capturedConfirmResult: boolean | null = null;
+    orchestrateManualCatchUp_ACU.mockImplementationOnce(async (_keys: any, _refresh: any, opts: any) => {
+      capturedConfirmResult = await opts.confirmV2Recovery({
+        planId: 'plan-backup',
+        status: 'recoverable_from_recovery_backup',
+        isolationKey: '',
+        sourceMessageIndex: 0,
+        affectedSheetKeys: ['sheet_0'],
+        requiresConfirmation: false,
+        message: '从旧备份重建修复根。',
+      });
+      return { success: false, outcome: 'blocked', committedBucketCount: 0, dataCommitted: false, error: '已取消' };
+    });
+
+    await actions.requestCatchUp();
+    await waitForCondition(() => actions.confirm.value !== null, '追平确认卡');
+    actions.acceptCatchUp();
+    await waitForCondition(() => actions.confirm.value?.title === '确认从旧备份还原表格历史', '内联恢复确认卡');
+    actions.cancelCatchUp();
+    await waitForCondition(() => capturedConfirmResult !== null, '取消回调结果');
+    expect(capturedConfirmResult).toBe(false);
     scope.stop();
   });
 

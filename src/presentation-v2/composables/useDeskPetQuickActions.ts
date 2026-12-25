@@ -48,6 +48,8 @@ import {
   buildDeskPetConfigInspection,
   formatDeskPetConfigReport,
 } from './desk-pet-config-inspector';
+import { buildInPlaceV2RecoveryConfirmDialogOptions_ACU } from './useTemplateRecoveryGuard';
+import type { V2RecoverySummary_ACU } from '../../service/table/table-v2-recovery-service';
 import type {
   DeskPetMenuConfigView,
   DeskPetMenuConfirm,
@@ -444,6 +446,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     }
   });
   let pending: PendingCatchUp | null = null;
+  let pendingRecoveryConfirm: { resolve: (confirmed: boolean) => void; scopeKey: string } | null = null;
   let abortController: AbortController | null = null;
   let planningGeneration = 0;
   let disposed = false;
@@ -534,6 +537,11 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     planningBusy.value = false;
     pending = null;
     confirm.value = null;
+    if (pendingRecoveryConfirm) {
+      const currentRecovery = pendingRecoveryConfirm;
+      pendingRecoveryConfirm = null;
+      currentRecovery.resolve(false);
+    }
   }
 
   async function requestCatchUp(): Promise<void> {
@@ -592,7 +600,33 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     notify_ACU(kind, text, code ? { title: CATCH_UP_TITLE, code } : { title: CATCH_UP_TITLE });
   }
 
+  function requestInlineV2RecoveryConfirm(summary: V2RecoverySummary_ACU): Promise<boolean> {
+    if (disposed) return Promise.resolve(false);
+    const dialogOptions = buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, 'manual-catch-up');
+    const confirmScope = scopeKey();
+    return new Promise<boolean>((resolve) => {
+      pendingRecoveryConfirm = { resolve, scopeKey: confirmScope };
+      confirm.value = {
+        title: dialogOptions.title,
+        message: `${dialogOptions.message}\n\n${dialogOptions.dangerMessage}`,
+        confirmLabel: dialogOptions.confirmLabel,
+        cancelLabel: dialogOptions.cancelLabel,
+      };
+    });
+  }
+
   function acceptCatchUp(): void {
+    if (pendingRecoveryConfirm) {
+      const currentRecovery = pendingRecoveryConfirm;
+      pendingRecoveryConfirm = null;
+      confirm.value = null;
+      if (disposed || scopeKey() !== currentRecovery.scopeKey) {
+        currentRecovery.resolve(false);
+        return;
+      }
+      currentRecovery.resolve(true);
+      return;
+    }
     const current = pending;
     if (disposed || !current || catchUpBusy.value) return;
     confirm.value = null;
@@ -635,6 +669,8 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
             abortController: controller,
             onProgress: event => task.update(progressLabel(event)),
             executionSnapshot: { sheetKeys: current.snapshotKeys },
+            confirmedPlan: current.plan,
+            confirmV2Recovery: requestInlineV2RecoveryConfirm,
           },
         );
         if (result.dataCommitted === true) {
@@ -654,15 +690,15 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
           const msg = result.diagnosticCode
             ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '写入后校验未通过')
             : (result.error
-                ? `写入后发现数据不一致（${result.error}），已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。`
-                : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。');
+                ? `写入后发现数据不一致（${result.error}），已经恢复成聊天里上次保存的内容。请先到「数据管理」页导出原始数据帧备份后再排查。`
+                : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。请先到「数据管理」页导出原始数据帧备份后再排查。');
           finishCatchUp('error', msg, result.diagnosticCode);
         } else if (result.outcome === 'blocked') {
           const msg = result.diagnosticCode
             ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '这次补填在开始前停下了')
             : (result.error
-                ? `为了不覆盖已有内容，这次补填在开始前停下了：${result.error}。可以先到「数据管理」→「诊断 V2 数据恢复」检查。`
-                : '为了不覆盖已有内容，这次补填在开始前停下了。可以先到「数据管理」→「诊断 V2 数据恢复」检查。');
+                ? `为了不覆盖已有内容，这次补填在开始前停下了：${result.error}`
+                : '为了不覆盖已有内容，这次补填在开始前停下了。请先到「数据管理」页导出原始数据帧备份后再排查。');
           finishCatchUp('error', msg, result.diagnosticCode);
         } else if (result.outcome === 'stopped' || controller.signal.aborted) {
           finishCatchUp('warning', `已停止；已经写好的 ${result.committedBucketCount || 0} 段保留了。`);
