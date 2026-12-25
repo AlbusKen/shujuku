@@ -15,6 +15,7 @@ import { createPinia, setActivePinia } from 'pinia';
 const h = vi.hoisted(() => {
   const runtime = {
     settings_ACU: {
+      desktopPetEnabled: true,
       skipUpdateFloors: 0,
       autoUpdateEnabled: true,
       autoUpdateFrequency: 1,
@@ -90,7 +91,7 @@ vi.mock('../../../src/presentation-v2/composables/useTaskActivity', async (impor
 });
 
 import DeskPetLayer from '../../../src/presentation-v2/components/DeskPetLayer.vue';
-import { getNoticeHubSnapshot_ACU, __resetNoticeHubForTests_ACU } from '../../../src/shared/notice-hub';
+import { getNoticeHubSnapshot_ACU, notifyNoticeSettingsChanged_ACU, __resetNoticeHubForTests_ACU } from '../../../src/shared/notice-hub';
 import { notifyChatRuntimeReloaded_ACU } from '../../../src/shared/chat-runtime-reload-signal';
 
 async function flushTicks(times = 6): Promise<void> {
@@ -140,7 +141,9 @@ async function mountDeskPetLayer() {
   document.body.innerHTML = '';
   __resetNoticeHubForTests_ACU();
   petEnabledRef.value = true;
+  h.runtime.settings_ACU.desktopPetEnabled = true;
   h.runtime.currentChatFileIdentifier_ACU = 'chat-deskpet-a';
+  h.runtime.getCurrentIsolationKey_ACU = () => '';
   h.prepareManualCatchUpPlan_ACU.mockReset();
   h.prepareManualCatchUpPlan_ACU.mockResolvedValue({ success: true, plan: makePlan() });
   h.orchestrateManualCatchUp_ACU.mockReset();
@@ -395,5 +398,52 @@ describe('DeskPetLayer 恢复确认卡可见性与全生命周期结算', () => 
     await waitForCondition(() => getNoticeHubSnapshot_ACU().tasks.length === 0, 'openDashboard 后任务复位');
     expect(ctx.onOpenDashboard).toHaveBeenCalledTimes(2);
     expect(document.querySelector('.acu-desk-pet-menu')).toBeNull();
+  });
+
+  it('复核项 4a：通过设置切换隔离标识并触发 noticeHub 设置变更时，结算等待中的恢复确认并复位任务', async () => {
+    const ctx = await mountDeskPetLayer();
+    let confirmResult: boolean | null = null;
+    h.orchestrateManualCatchUp_ACU.mockImplementationOnce(async (_keys: any, _refresh: any, opts: any) => {
+      confirmResult = await opts.confirmV2Recovery(makeRecoverySummary());
+      return { success: false, outcome: 'blocked', committedBucketCount: 0, dataCommitted: false };
+    });
+
+    await ctx.openMenuAndTriggerCatchUp();
+    await waitForCondition(
+      () => document.querySelector('.acu-desk-pet-menu__confirm-title')?.textContent?.includes('确认从旧备份还原') === true,
+      '恢复确认卡可见',
+    );
+
+    // 模拟通过设置切换隔离标识（只发 notifyNoticeSettingsChanged_ACU，不发 chat-reload）
+    h.runtime.getCurrentIsolationKey_ACU = () => 'iso-from-settings';
+    notifyNoticeSettingsChanged_ACU();
+
+    await waitForCondition(() => confirmResult === false, '设置切换隔离标识应结算确认返回 false');
+    await waitForCondition(() => getNoticeHubSnapshot_ACU().tasks.length === 0, '任务复位');
+  });
+
+  it('复核项 4b：确认请求到达时桌宠已关闭，直接返回 false 且不留下看不见的等待', async () => {
+    const ctx = await mountDeskPetLayer();
+    let confirmResult: boolean | null = null;
+    let triggerConfirm!: () => void;
+    const readyToConfirm = new Promise<void>(resolve => { triggerConfirm = resolve; });
+    h.orchestrateManualCatchUp_ACU.mockImplementationOnce(async (_keys: any, _refresh: any, opts: any) => {
+      await readyToConfirm;
+      confirmResult = await opts.confirmV2Recovery(makeRecoverySummary());
+      return { success: false, outcome: 'blocked', committedBucketCount: 0, dataCommitted: false };
+    });
+
+    await ctx.openMenuAndTriggerCatchUp();
+    // 在恢复确认请求到达前关闭桌宠
+    h.runtime.settings_ACU.desktopPetEnabled = false;
+    petEnabledRef.value = false;
+    notifyNoticeSettingsChanged_ACU();
+    await flushTicks();
+
+    // 现在确认请求到达：必须立即返回 false，且不渲染确认卡、不悬挂任务
+    triggerConfirm();
+    await waitForCondition(() => confirmResult === false, '桌宠已关闭时确认请求直接返回 false');
+    await waitForCondition(() => getNoticeHubSnapshot_ACU().tasks.length === 0, '任务复位');
+    expect(document.querySelector('.acu-desk-pet-menu__confirm-title')).toBeNull();
   });
 });

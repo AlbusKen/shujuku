@@ -476,6 +476,12 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
       lastSettingsVersion = nextSettingsVersion;
       recallVersion.value += 1;
       detectVersion.value += 1;
+      cancelPendingIfScopeChanged();
+      if (settings_ACU?.desktopPetEnabled === false) {
+        pending = null;
+        confirm.value = null;
+        settlePendingRecoveryConfirm(false);
+      }
     }
   });
   const runningElsewhere = () => getNoticeHubSnapshot_ACU().tasks.some(
@@ -629,7 +635,9 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   ): Promise<boolean> {
     // 新的确认请求到来前，先将旧的等待确认结算为 false，避免悬挂。
     settlePendingRecoveryConfirm(false);
-    if (disposed || signal?.aborted) return Promise.resolve(false);
+    if (disposed || signal?.aborted || settings_ACU?.desktopPetEnabled === false) {
+      return Promise.resolve(false);
+    }
     const dialogOptions = buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, 'manual-catch-up');
     const confirmScope = scopeKey();
     return new Promise<boolean>((resolve) => {
