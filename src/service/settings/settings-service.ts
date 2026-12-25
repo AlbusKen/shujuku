@@ -26,7 +26,7 @@ import { persistSettingsToStorage_ACU } from '../../data/storage/config-storage'
 import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU } from '../../data/storage/config-read';
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
 import { isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
-import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigIdbCacheLoadFailed_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, retryConfigIdbCacheLoad_ACU, setConfigBackendStaleHandler_ACU, _set_pendingSettingsReloadFromIdb_ACU } from '../../data/storage/tavern-storage';
+import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigIdbCacheLoadFailed_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, retryConfigIdbCacheLoad_ACU, setConfigBackendStaleHandler_ACU, setConfigIdbStatusHandlers_ACU, _set_pendingSettingsReloadFromIdb_ACU } from '../../data/storage/tavern-storage';
 import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU } from '../../data/storage/settings-save-confirm';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
 import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
@@ -36,7 +36,7 @@ import { getCurrentCharacterScopeKey_ACU, resolveCurrentCharacterScope_ACU } fro
 import { API_PROMPT_POST_PROCESSING_DEFAULT_ACU, API_REASONING_EFFORT_DEFAULT_ACU, reconcileApiBindingForCurrentChat_ACU } from './api-preset-service';
 import { getCurrentChatTemplateScopeState_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, migrateLegacyTemplateScopeForCurrentChat_ACU, normalizeTemplateScopeIsolationKey_ACU, sanitizeTemplateSnapshotForChat_ACU } from '../template/chat-scope';
 import { deepMerge_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
-import { notifyNoticeSettingsChanged_ACU, notify_ACU } from '../../shared/notice-hub';
+import { hasQueuedNotice_ACU, notifyNoticeSettingsChanged_ACU, notify_ACU, removeQueuedNotice_ACU } from '../../shared/notice-hub';
 import { normalizeEditablePromptSegments_ACU } from '../agent/agent-prompt-template';
 
 export type SaveSettingsResult_ACU = {
@@ -53,12 +53,98 @@ export type SaveSettingsResult_ACU = {
 
 export const TEMPLATE_CORRUPT_NOTICE_TEXT_ACU = '表格模板内容损坏，已暂用默认模板，原模板未被修改';
 export const TEMPLATE_READ_FAILED_NOTICE_TEXT_ACU = '本地配置副本不可用且酒馆中未找到当前模板，已暂用默认模板；重试成功前已禁止写入全局模板，原模板未被修改';
-export const LOCAL_CONFIG_CACHE_UNAVAILABLE_NOTICE_TEXT_ACU = '本地配置副本（IndexedDB）不可用，当前已从酒馆设置加载并可正常保存。';
+export const LOCAL_CONFIG_CACHE_UNAVAILABLE_NOTICE_TEXT_ACU = '本地配置副本（IndexedDB）暂不可用，设置仍会正常保存到酒馆。';
 
 let settingsStorageReadyForSave_ACU = false;
 let settingsReadFailure_ACU: ConfigStorageReadError_ACU | null = null;
 let isLoadingSettingsFromStorage_ACU = false;
 let settingsIdbRetryPromise_ACU: Promise<{ recovered: boolean; error?: ConfigStorageReadError_ACU }> | null = null;
+
+type LocalConfigCacheNoticeState_ACU = 'idle' | 'pending' | 'shown';
+let localConfigCacheNoticeState_ACU: LocalConfigCacheNoticeState_ACU = 'idle';
+let pendingLocalConfigCacheNoticeId_ACU: string | null = null;
+let localConfigCacheUnavailableLogged_ACU = false;
+
+function canShowLocalConfigCacheUnavailableNotice_ACU(): boolean {
+    if (!settingsStorageReadyForSave_ACU || settingsReadFailure_ACU) return false;
+    if (isProfileTemplateReadUnreadable_ACU('')) return false;
+    if (getSettingsPersistenceSnapshot_ACU().state === 'unsaved') return false;
+    return getConfigStorage_ACU()?._isTavern === true;
+}
+
+function enqueueLocalConfigCacheUnavailableNotice_ACU(): boolean {
+    if (localConfigCacheNoticeState_ACU === 'shown') return false;
+    if (pendingLocalConfigCacheNoticeId_ACU && hasQueuedNotice_ACU(pendingLocalConfigCacheNoticeId_ACU)) {
+        return false;
+    }
+    pendingLocalConfigCacheNoticeId_ACU = null;
+    const noticeId = notify_ACU('warning', LOCAL_CONFIG_CACHE_UNAVAILABLE_NOTICE_TEXT_ACU, {
+        title: '本地配置副本',
+        alwaysShowContent: true,
+        bypassDedupe: true,
+        onDisplayed: () => {
+            localConfigCacheNoticeState_ACU = 'shown';
+            pendingLocalConfigCacheNoticeId_ACU = null;
+        },
+    });
+    if (noticeId) {
+        pendingLocalConfigCacheNoticeId_ACU = noticeId;
+        return true;
+    }
+    return false;
+}
+
+function scheduleLocalConfigCacheUnavailableNotice_ACU(source: 'load' | 'save' | 'idb_write_error'): void {
+    if (localConfigCacheNoticeState_ACU === 'shown') return;
+    if (!canShowLocalConfigCacheUnavailableNotice_ACU()) return;
+    if (!localConfigCacheUnavailableLogged_ACU) {
+        localConfigCacheUnavailableLogged_ACU = true;
+        if (source === 'idb_write_error') {
+            logWarn_ACU('[设置保存] 本地配置副本（IndexedDB）写入失败，设置已正常保存到酒馆。');
+        } else {
+            logWarn_ACU('[设置加载] 本地配置副本（IndexedDB）不可用，已从酒馆设置正常加载并允许保存。');
+        }
+    }
+    localConfigCacheNoticeState_ACU = 'pending';
+    enqueueLocalConfigCacheUnavailableNotice_ACU();
+}
+
+function cancelPendingLocalConfigCacheUnavailableNotice_ACU(): void {
+    if (localConfigCacheNoticeState_ACU !== 'pending') return;
+    if (pendingLocalConfigCacheNoticeId_ACU) {
+        removeQueuedNotice_ACU(pendingLocalConfigCacheNoticeId_ACU);
+        pendingLocalConfigCacheNoticeId_ACU = null;
+    }
+    localConfigCacheNoticeState_ACU = 'idle';
+}
+
+/** 界面就绪后补发尚未显示的本地副本不可用提醒；若已显示、已恢复或不再满足条件则不发。 */
+export function flushPendingLocalConfigCacheUnavailableNotice_ACU(): boolean {
+    if (localConfigCacheNoticeState_ACU !== 'pending') return false;
+    if (!canShowLocalConfigCacheUnavailableNotice_ACU()) return false;
+    return enqueueLocalConfigCacheUnavailableNotice_ACU();
+}
+
+setConfigIdbStatusHandlers_ACU({
+    onWriteFailure: () => {
+        scheduleLocalConfigCacheUnavailableNotice_ACU('idb_write_error');
+    },
+    onRecovered: () => {
+        if (isIndexedDbAvailable_ACU() && !isConfigIdbCacheLoadFailed_ACU()) {
+            cancelPendingLocalConfigCacheUnavailableNotice_ACU();
+        }
+    },
+});
+
+/** 仅供测试重置页面会话级本地副本提醒状态。 */
+export function _resetLocalConfigCacheNoticeStateForTests_ACU(): void {
+    if (pendingLocalConfigCacheNoticeId_ACU) {
+        removeQueuedNotice_ACU(pendingLocalConfigCacheNoticeId_ACU);
+        pendingLocalConfigCacheNoticeId_ACU = null;
+    }
+    localConfigCacheNoticeState_ACU = 'idle';
+    localConfigCacheUnavailableLogged_ACU = false;
+}
 
 export function isSettingsReadLocked_ACU(): boolean {
     return !!settingsReadFailure_ACU;
@@ -689,8 +775,14 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
           };
       }
       markSettingsFirstWriteCommitted_ACU();
-      if (!isLoadingSettingsFromStorage_ACU && isConfigIdbCacheLoadFailed_ACU()) {
-          void retrySettingsLoadAfterIdbFailure_ACU('save_while_idb_degraded');
+      if (!isLoadingSettingsFromStorage_ACU) {
+          const idbLoadFailed = isConfigIdbCacheLoadFailed_ACU();
+          if (idbLoadFailed || !isIndexedDbAvailable_ACU()) {
+              scheduleLocalConfigCacheUnavailableNotice_ACU('save');
+          }
+          if (idbLoadFailed) {
+              void retrySettingsLoadAfterIdbFailure_ACU('save_while_idb_degraded');
+          }
       }
       return { saved: true, storageType: 'tavern', persistence: persistence.state, writeSeq: persistence.latestWriteSeq };
   } catch (error) {
@@ -754,6 +846,7 @@ export function loadSettings_ACU(): void {
                 causeName: extractSafeErrorName_ACU(error),
             });
         resetServerWriteVerificationState_ACU();
+        cancelPendingLocalConfigCacheUnavailableNotice_ACU();
         logError_ACU(`[设置加载] 已停止加载与自动写回。${settingsReadFailure_ACU.message}`);
         throw settingsReadFailure_ACU;
     } finally {
@@ -1358,9 +1451,9 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
       });
       setSettingsStorageReadyForSave_ACU(true);
 
-      if (isLocalCacheDegraded && templateLoadResult.loaded !== 'read_failed_fallback') {
-          logWarn_ACU('[设置加载] 本地配置副本（IndexedDB）不可用，已从酒馆设置正常加载并允许保存。');
-          notify_ACU('warning', LOCAL_CONFIG_CACHE_UNAVAILABLE_NOTICE_TEXT_ACU, { title: '本地配置副本' });
+      const isLocalCacheUnavailableForNotice = loadBackend === 'tavern' && (localIdbFailed || !isIndexedDbAvailable_ACU());
+      if (isLocalCacheUnavailableForNotice && templateLoadResult.loaded !== 'read_failed_fallback') {
+          scheduleLocalConfigCacheUnavailableNotice_ACU('load');
       }
 
       logDebug_ACU('Settings loaded:', settings_ACU);

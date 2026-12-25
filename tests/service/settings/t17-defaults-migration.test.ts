@@ -103,6 +103,7 @@ vi.mock('../../../src/data/storage/tavern-storage', () => ({
   markConfigLoadBackend_ACU: vi.fn(),
   retryConfigIdbCacheLoad_ACU: vi.fn().mockResolvedValue(true),
   setConfigBackendStaleHandler_ACU: vi.fn(),
+  setConfigIdbStatusHandlers_ACU: vi.fn(),
   migrateKeyToTavernStorageIfNeeded_ACU: vi.fn(),
   pendingSettingsReloadFromIdb_ACU: false,
   _set_pendingSettingsReloadFromIdb_ACU: vi.fn(),

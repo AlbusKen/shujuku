@@ -4,6 +4,7 @@
  */
 import { watch } from 'vue';
 import {
+  flushPendingLocalConfigCacheUnavailableNotice_ACU,
   getSettingsPersistenceState_ACU,
   subscribeSettingsPersistence_ACU,
   type SettingsPersistenceState_ACU,
@@ -73,6 +74,7 @@ export function installSettingsPersistenceNotice_ACU(options: SettingsPersistenc
   cleanups.push(stopHub);
   sync_ACU(getSettingsPersistenceState_ACU());
   syncRescue_ACU(settingsRescueCandidate_ACU.value, options.openShell);
+  flushPendingLocalConfigCacheUnavailableNotice_ACU();
   void refreshSettingsRescueCandidate_ACU();
 }
 

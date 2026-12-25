@@ -377,6 +377,43 @@ export let configIdbCacheLoadFailed_ACU = false;
 export let configIdbCacheLastError_ACU: { stage: 'idb_open' | 'idb_cursor'; causeName?: string } | null = null;
 export let pendingSettingsReloadFromIdb_ACU = false;
 
+export type ConfigIdbWriteFailureEvent_ACU = {
+    operation: 'set' | 'delete' | 'flush';
+    causeName: string;
+};
+
+export type ConfigIdbStatusHandlers_ACU = {
+    onWriteFailure?: (event: ConfigIdbWriteFailureEvent_ACU) => void;
+    onRecovered?: () => void;
+};
+
+let _configIdbStatusHandlers_ACU: ConfigIdbStatusHandlers_ACU | null = null;
+
+/** 由 service 层注册本地副本状态回调（data 层不直接依赖界面或通知汇流口）。 */
+export function setConfigIdbStatusHandlers_ACU(handlers: ConfigIdbStatusHandlers_ACU | null): void {
+    _configIdbStatusHandlers_ACU = handlers;
+}
+
+function notifyConfigIdbWriteFailure_ACU(operation: 'set' | 'delete' | 'flush', causeName: string): void {
+    const handler = _configIdbStatusHandlers_ACU?.onWriteFailure;
+    if (typeof handler !== 'function') return;
+    try {
+        handler({ operation, causeName });
+    } catch (e) {
+        logWarn_ACU(`[TavernStorage] 本地副本写入失败回调异常 (cause=${extractSafeErrorName_ACU(e) || 'Error'})`);
+    }
+}
+
+function notifyConfigIdbRecovered_ACU(): void {
+    const handler = _configIdbStatusHandlers_ACU?.onRecovered;
+    if (typeof handler !== 'function') return;
+    try {
+        handler();
+    } catch (e) {
+        logWarn_ACU(`[TavernStorage] 本地副本恢复回调异常 (cause=${extractSafeErrorName_ACU(e) || 'Error'})`);
+    }
+}
+
 export function isConfigIdbCacheLoadFailed_ACU(): boolean {
     return configIdbCacheLoadFailed_ACU;
 }
@@ -428,6 +465,7 @@ async function flushPendingConfigIdbWrites_ACU(db: any): Promise<void> {
         } catch (e) {
             const causeName = extractSafeErrorName_ACU(e) || 'Error';
             logError_ACU(`[TavernStorage] IndexedDB 配置回补同步失败 (cause=${causeName})`);
+            notifyConfigIdbWriteFailure_ACU('flush', causeName);
         }
     }
 }
@@ -485,6 +523,7 @@ export function loadConfigIdbCache_ACU(options: { retry?: boolean } = {}): Promi
                     cursor.continue();
                 } else {
                     settleOnce(() => {
+                        const wasFailed = configIdbCacheLoadFailed_ACU;
                         // 仅在游标完整读完后合并；跳过已被删除或本地写入更新过的键，防止旧值覆盖新值。
                         for (const [key, value] of staged.entries()) {
                             if (!configIdbDeletedKeys_ACU.has(key) && !configIdbCache_ACU.has(key)) {
@@ -494,6 +533,7 @@ export function loadConfigIdbCache_ACU(options: { retry?: boolean } = {}): Promi
                         configIdbCacheLoadFailed_ACU = false;
                         configIdbCacheLastError_ACU = null;
                         configIdbCacheLoaded_ACU = true;
+                        if (wasFailed) notifyConfigIdbRecovered_ACU();
                         void flushPendingConfigIdbWrites_ACU(db);
                         resolve();
                     });
@@ -548,6 +588,7 @@ export async function configIdbSetCached_ACU(key: string, value: any): Promise<v
     } catch (e) {
         const causeName = extractSafeErrorName_ACU(e) || 'Error';
         logError_ACU(`[TavernStorage] IndexedDB 配置 set 失败 (cause=${causeName})`);
+        notifyConfigIdbWriteFailure_ACU('set', causeName);
     }
 }
 
@@ -567,6 +608,7 @@ export async function configIdbRemoveCached_ACU(key: string): Promise<void> {
     } catch (e) {
         const causeName = extractSafeErrorName_ACU(e) || 'Error';
         logError_ACU(`[TavernStorage] IndexedDB 配置 delete 失败 (cause=${causeName})`);
+        notifyConfigIdbWriteFailure_ACU('delete', causeName);
     }
 }
 
