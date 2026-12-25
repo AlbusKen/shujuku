@@ -226,6 +226,7 @@ async function mountDashboardPage(
     switchStorageMode: vi.fn(async (mode: string) => {
       if (options.failStorageSwitch) throw new Error("switch failed");
       settings.storageMode = mode;
+      return { switched: true, mode, activeMode: mode };
     }),
   }));
   vi.doMock("../../../src/service/vector/vector-memory-config", () => ({
@@ -1410,5 +1411,61 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
     mount.__resetAcuV2MountForTests();
     lastMountedApp = null;
     expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(0);
+  });
+
+  it('R2A 问题4：useDashboardPage.setStorageMode 在 switchStorageMode 返回未切换时不得提示成功，且设置与运行时保持一致', async () => {
+    vi.resetModules();
+    const settings = createSettings();
+    settings.storageMode = 'native';
+    const setStorageModeCalls: string[] = [];
+
+    vi.doMock('../../../src/service/runtime/state-manager', () => ({
+      settings_ACU: settings,
+      currentChatFileIdentifier_ACU: 'chat-dashboard',
+      currentJsonTableData_ACU: createTableData(),
+      coreApisAreReady_ACU: true,
+      getCurrentIsolationKey_ACU: () => '',
+    }));
+    vi.doMock('../../../src/service/settings/settings-write-service', () => ({
+      setStorageMode_ACU: vi.fn((mode: string) => {
+        setStorageModeCalls.push(mode);
+        settings.storageMode = mode;
+        return { ok: true, code: 'ok', changed: true };
+      }),
+      setAutoUpdateEnabled_ACU: vi.fn(() => ({ ok: true, code: 'ok', changed: true })),
+    }));
+    vi.doMock('../../../src/service/table/storage-mode', () => ({
+      getCurrentStorageMode: () => settings.storageMode,
+      isSqliteMode: () => settings.storageMode === 'sqlite',
+    }));
+    vi.doMock('../../../src/service/table/table-storage-strategy', () => ({
+      switchStorageMode: vi.fn(async () => ({
+        switched: false,
+        mode: 'sqlite',
+        activeMode: 'native',
+        scopeChanged: true,
+        reloadedForCurrentChat: true,
+        failureCode: 'stale_load_discarded',
+        error: '切换期间聊天连续变化，未能完成模式切换。',
+      })),
+    }));
+
+    const { createPinia, setActivePinia } = await import('pinia');
+    setActivePinia(createPinia());
+    const [{ useDashboardPage }, { useToastStore }] = await Promise.all([
+      import('../../../src/presentation-v2/composables/useDashboardPage'),
+      import('../../../src/presentation-v2/stores/toast-store'),
+    ]);
+    const toast = useToastStore();
+    const page = useDashboardPage();
+
+    await page.setStorageMode('sqlite');
+
+    expect(settings.storageMode).toBe('native');
+    expect(page.storageMode.value).toBe('native');
+    expect(setStorageModeCalls).toEqual(['sqlite', 'native']);
+    expect(toast.items.some(item => item.kind === 'success')).toBe(false);
+    expect(toast.items.some(item => item.kind === 'warning')).toBe(true);
+    expect(toast.items.every(item => !item.text.includes('终止'))).toBe(true);
   });
 });

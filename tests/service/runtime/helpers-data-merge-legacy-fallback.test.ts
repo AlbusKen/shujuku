@@ -121,7 +121,7 @@ vi.mock('../../../src/shared/ui-surface-registry', () => ({
   resetUiSurfaceRegistryForTests_ACU: vi.fn(),
 }));
 
-import { mergeAllIndependentTables_ACU } from '../../../src/service/runtime/helpers-data-merge';
+import { mergeAllIndependentTables_ACU, mergeAllIndependentTablesDetailed_ACU } from '../../../src/service/runtime/helpers-data-merge';
 import { getChatArray_ACU } from '../../../src/data/gateways/chat-gateway';
 import { readLegacyIndependentData_ACU, isLegacyMatchForIsolation_ACU } from '../../../src/data/repositories/chat-message-data-repo';
 import { migrateLegacyStorageToV2OnLoad_ACU } from '../../../src/service/table/storage-v2-migration';
@@ -200,5 +200,61 @@ describe('legacy-v1 迁移失败降级为直读（C4）', () => {
 
     expect(result).toEqual(repairedData);
     expect(showUiSurfaceToast_ACU).not.toHaveBeenCalled();
+  });
+
+  it('B3：迁移已保存但期间切聊天（committedToOriginalChat:true + scopeChanged:true）时，不把原聊天数据返回给新聊天，也不误报迁移失败', async () => {
+    const sharedChat = makeLegacyChat('old-chat-saved-then-switched');
+    vi.mocked(getChatArray_ACU).mockReturnValue(sharedChat);
+    vi.mocked(migrateLegacyStorageToV2OnLoad_ACU).mockImplementationOnce(async () => {
+      sharedChat.splice(0, sharedChat.length, { is_user: false, mes: '新聊天首楼', send_date: 'new-chat' });
+      return {
+        migrated: false,
+        committedToOriginalChat: true,
+        scopeChanged: true,
+        error: 'legacy migration saved to original chat, but active chat or isolation changed after commit',
+      } as any;
+    });
+
+    const result = await mergeAllIndependentTables_ACU();
+
+    expect(result).toBeNull();
+    expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('原聊天旧存储迁移已保存'));
+    expect(logWarn_ACU).not.toHaveBeenCalledWith(expect.stringContaining('旧存储迁移失败'));
+  });
+
+  it('R2A 问题1：v2 分支等待 loadTableStateFromFramesV2_ACU 期间切聊天时放弃返回原聊天数据', async () => {
+    const sharedChat = makeLegacyChat('v2-chat-a');
+    vi.mocked(getChatArray_ACU).mockReturnValue(sharedChat);
+    const { resolveTableStorageStrategy_ACU } = await import('../../../src/service/table/storage-strategy-resolver');
+    const { loadTableStateFromFramesV2_ACU } = await import('../../../src/service/table/storage-frame-v2-replay');
+    vi.mocked(resolveTableStorageStrategy_ACU).mockReturnValueOnce({ mode: 'v2' } as any);
+    vi.mocked(loadTableStateFromFramesV2_ACU).mockImplementationOnce(async () => {
+      sharedChat.splice(0, sharedChat.length, { is_user: false, mes: '新聊天 B', send_date: 'v2-chat-b' });
+      return {
+        sheet_0: { name: 'A聊天V2表', content: [['row_id', '物品'], ['1', 'A专属物品']] },
+      } as any;
+    });
+
+    const result = await mergeAllIndependentTablesDetailed_ACU();
+
+    expect(result).toEqual({ data: null, scopeChanged: true });
+  });
+
+  it('R2A 问题1：末尾 legacy 兜底分支等待期间切聊天时放弃返回原聊天数据', async () => {
+    const sharedChat = makeLegacyChat('fallback-chat-a');
+    vi.mocked(getChatArray_ACU).mockReturnValue(sharedChat);
+    const { resolveTableStorageStrategy_ACU } = await import('../../../src/service/table/storage-strategy-resolver');
+    vi.mocked(resolveTableStorageStrategy_ACU).mockReturnValueOnce({ mode: 'empty' } as any);
+    vi.mocked(readLegacyIndependentData_ACU).mockImplementationOnce(() => {
+      // 模拟合并期间聊天被切走（同一数组被清空并换入新聊天）
+      sharedChat.splice(0, sharedChat.length, { is_user: false, mes: '新聊天 B', send_date: 'fallback-chat-b' });
+      return {
+        sheet_0: { name: 'A兜底旧表', content: [['row_id', '物品'], ['1', 'A兜底物品']] },
+      } as any;
+    });
+
+    const result = await mergeAllIndependentTablesDetailed_ACU();
+
+    expect(result).toEqual({ data: null, scopeChanged: true });
   });
 });

@@ -14,6 +14,7 @@ import { decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind'
 import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU, redirectSheetKeysInData_ACU as redirectSheetKeys_ACU, type SheetKeyRedirect_ACU } from '../../shared/sheet-identity-merge';
 import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performance';
 import { getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import { normalizeGuideData_ACU, setChatSheetGuideDataForIsolationKey_ACU } from '../template/chat-scope';
 import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-engine';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
@@ -236,7 +237,11 @@ export interface CommitCurrentFloorTemplateScopeOnlyOptions_ACU {
   pristineOverride?: boolean;
 }
 
-function assertTemplateCommitChatContext_ACU(expectedChat: unknown[], options: { expectedChatIdentity?: string; expectedFirstMessage?: unknown; signal?: AbortSignal }): void {
+function assertTemplateCommitChatContext_ACU(
+  expectedChat: unknown[],
+  options: { expectedChatIdentity?: string; expectedFirstMessage?: unknown; signal?: AbortSignal },
+  operationScope?: ChatOperationScopeSnapshot_ACU,
+): void {
   if (options.signal?.aborted) throw new Error('模板提交已取消。');
   const activeChat = getChatArray_ACU();
   if (!Array.isArray(activeChat) || activeChat.length === 0) throw new Error('目标聊天已切换，已取消模板提交。');
@@ -246,6 +251,22 @@ function assertTemplateCommitChatContext_ACU(expectedChat: unknown[], options: {
   if (options.expectedChatIdentity && getActiveChatStorageIdentity_ACU(activeChat) !== options.expectedChatIdentity) {
     throw new Error('目标聊天已切换，已取消模板提交。');
   }
+  if (operationScope && !isPersistOperationChatCurrent_ACU(expectedChat, operationScope)) {
+    throw new Error('目标聊天已切换，已取消模板提交。');
+  }
+}
+
+/**
+ * 仅核对当前活跃聊天是否仍是持久化操作开始时捕获的原聊天（忽略隔离标识变化）。
+ * 保存失败后仅在仍在原聊天时执行内存回滚与补偿保存，避免原地复用数组切聊天时污染新聊天或二次落盘。
+ */
+function isPersistOperationChatCurrent_ACU(
+  chat: unknown[],
+  operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === chat
+    && chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey);
 }
 
 type TemplatePersistOperation_ACU = Extract<TableMutationOperationV2_ACU, {
@@ -1560,6 +1581,8 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
   requestId?: string;
 } = {}): Promise<{ ok: boolean; reason?: string; demoted?: boolean; noReplayRoot?: boolean }> {
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
+  const initialChat = getChatArray_ACU();
+  const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
   try {
     return await runTableWriteTransaction_ACU({
       source: 'system_cleanup',
@@ -1576,6 +1599,13 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
           demoted: false,
           noReplayRoot: true,
           reason: '聊天记录为空，不存在任何回放根，无需降级。',
+        };
+      }
+      if (!isPersistOperationChatCurrent_ACU(initialChat, operationScope)) {
+        return {
+          ok: false,
+          demoted: false,
+          reason: 'template_only_root 降级等锁期间聊天已切换，已取消写入。',
         };
       }
       const storageState = classifyTemplateCommitStorageState_ACU(chat, isolationKey);
@@ -1696,6 +1726,13 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
       // 真实写回：直接应用候选的最终容器形态，避免在真实对象上重复判空造成双写不一致。
       // 正常路径（frame 降级为 {version:2, logEntries:[]} 标准空帧）保留 tagData，
       // recoveryBackup 随 tagData 一起落盘；仅畸形空壳才整条移除 tagData。
+      if (!isPersistOperationChatCurrent_ACU(initialChat, operationScope)) {
+        return {
+          ok: false,
+          demoted: false,
+          reason: 'template_only_root 降级写入前聊天已切换，已取消写入。',
+        };
+      }
       const hadRootIsolated = Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_IsolatedData');
       const previousRootIsolated = rootMessage.TavernDB_ACU_IsolatedData;
       const hadRootIdentity = Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_Identity');
@@ -1721,11 +1758,13 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
         await saveChatToHostStrict_ACU();
         return { ok: true, demoted: true };
       } catch (saveError) {
-        rollbackSwipePatches();
-        if (hadRootIsolated) rootMessage.TavernDB_ACU_IsolatedData = previousRootIsolated;
-        else delete rootMessage.TavernDB_ACU_IsolatedData;
-        if (hadRootIdentity) rootMessage.TavernDB_ACU_Identity = previousRootIdentity;
-        else delete rootMessage.TavernDB_ACU_Identity;
+        if (isPersistOperationChatCurrent_ACU(initialChat, operationScope)) {
+          rollbackSwipePatches();
+          if (hadRootIsolated) rootMessage.TavernDB_ACU_IsolatedData = previousRootIsolated;
+          else delete rootMessage.TavernDB_ACU_IsolatedData;
+          if (hadRootIdentity) rootMessage.TavernDB_ACU_Identity = previousRootIdentity;
+          else delete rootMessage.TavernDB_ACU_Identity;
+        }
         throw saveError;
       }
     });
@@ -4268,6 +4307,7 @@ async function persistTableMutationLogBatchV2Core_ACU(
     hadIdentity: Object.prototype.hasOwnProperty.call(chat[index], 'TavernDB_ACU_Identity'),
     identity: chat[index].TavernDB_ACU_Identity,
   }));
+  const operationScopeBeforeSave = captureChatOperationScope_ACU(chat, isolationKey);
   const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
     beforeChat: chat,
     afterChat: candidateChat,
@@ -4290,7 +4330,9 @@ async function persistTableMutationLogBatchV2Core_ACU(
     await saveChatToHostStrict_ACU();
     absorbOwnTableSave_ACU(generationBeforeSave);
   } catch (error) {
-    rollbackSwipePatches?.();
+    if (isPersistOperationChatCurrent_ACU(chat, operationScopeBeforeSave)) {
+      rollbackSwipePatches?.();
+    }
     for (const snapshot of snapshots) {
       if (snapshot.hadIsolatedData) snapshot.message.TavernDB_ACU_IsolatedData = snapshot.isolatedData;
       else delete snapshot.message.TavernDB_ACU_IsolatedData;
@@ -4409,6 +4451,7 @@ async function persistTableSheetCheckpointV2Core_ACU(
     ...(frame.perSheetCheckpoints || {}),
     [options.sheetKey]: checkpoint,
   };
+  const operationScopeBeforeSave = captureChatOperationScope_ACU(chat, isolationKey);
   const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
     beforeChat: chat,
     afterChat: buildCandidateChatWithIsolatedDataOverrides_ACU(chat, new Map([[target.index, isolatedData]])),
@@ -4426,7 +4469,9 @@ async function persistTableSheetCheckpointV2Core_ACU(
     });
     await saveChatToHost_ACU();
   } catch (error) {
-    rollbackSwipePatches?.();
+    if (isPersistOperationChatCurrent_ACU(chat, operationScopeBeforeSave)) {
+      rollbackSwipePatches?.();
+    }
     if (hadIsolatedData) {
       target.message.TavernDB_ACU_IsolatedData = previousIsolatedData;
     } else {
@@ -4466,6 +4511,8 @@ export async function persistNullRowCleanupShards_ACU(
   }
 
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
+  const initialChat = getChatArray_ACU();
+  const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
   try {
     return await runTableWriteTransaction_ACU({
       source: 'system_cleanup',
@@ -4475,6 +4522,9 @@ export async function persistNullRowCleanupShards_ACU(
       maintenanceMode: 'exclusive',
     }, async (transactionContext) => transactionContext.runCommit(async () => {
       const chat = getChatArray_ACU();
+      if (!isPersistOperationChatCurrent_ACU(initialChat, operationScope)) {
+        return { status: 'failed', error: '空 row_id 清理等锁期间聊天已切换，已取消写入。' };
+      }
       const target = findTargetAiMessage_ACU(chat, undefined);
       if (!target) return { status: 'skipped_no_target' };
 
@@ -4548,6 +4598,9 @@ export async function persistNullRowCleanupShards_ACU(
       const hadIdentity = Object.prototype.hasOwnProperty.call(target.message, 'TavernDB_ACU_Identity');
       const previousIdentity = target.message.TavernDB_ACU_Identity;
       let rollbackSwipePatches: (() => void) | null = null;
+      if (!isPersistOperationChatCurrent_ACU(initialChat, operationScope)) {
+        return { status: 'failed', error: '空 row_id 清理写入前聊天已切换，已取消写入。' };
+      }
       try {
         frame.perSheetCheckpoints = {
           ...(frame.perSheetCheckpoints || {}),
@@ -4570,6 +4623,10 @@ export async function persistNullRowCleanupShards_ACU(
         logDebug_ACU(`[V2 Persist] 空 row_id 自愈 shard 已保存: messageIndex=${target.index}, checkpoints=${checkpoints.length}, isolationKey=${isolationKey}`);
         return { status: 'persisted', messageIndex: target.index, checkpoints };
       } catch (error: any) {
+        const primaryError = error?.message || String(error);
+        if (!isPersistOperationChatCurrent_ACU(initialChat, operationScope)) {
+          return { status: 'failed', error: `${primaryError}；期间聊天已切换，未改动当前聊天内存且未执行补偿保存` };
+        }
         rollbackSwipePatches?.();
         if (hadIsolatedData) target.message.TavernDB_ACU_IsolatedData = previousIsolatedData;
         else delete target.message.TavernDB_ACU_IsolatedData;
@@ -4578,9 +4635,9 @@ export async function persistNullRowCleanupShards_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (rollbackError: any) {
-          return { status: 'failed', error: `${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}` };
+          return { status: 'failed', error: `${primaryError}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}` };
         }
-        return { status: 'failed', error: error?.message || String(error) };
+        return { status: 'failed', error: primaryError };
       }
     }, result => result.status === 'persisted'
       ? sheetKeys.map(sheetKey => ({ kind: 'schema' as const, sheetKey }))
@@ -4645,6 +4702,8 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
     return { saved: false, error: 'scope-only 模板提交 requires a finite non-negative createdAt.' };
   }
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
+  const initialChat = getChatArray_ACU();
+  const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
   try {
     return await runTableWriteTransaction_ACU({
       source: 'template_assistant',
@@ -4655,9 +4714,9 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
     }, async transactionContext => transactionContext.runCommit(async () => {
       const chat = getChatArray_ACU();
       if (!Array.isArray(chat) || chat.length === 0) throw new Error('chat history is empty');
-      assertTemplateCommitChatContext_ACU(chat, options);
+      assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       transactionContext.assertFresh?.('commitCurrentFloorTemplateScopeOnly:before_commit');
-      assertTemplateCommitChatContext_ACU(chat, options);
+      assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       const previousScopeContainer = cloneOptionalJson_ACU(peekChatScopedConfigContainer_ACU(chat));
       const previousGuideContainer = cloneOptionalJson_ACU(peekChatSheetGuideContainer_ACU(chat));
       let refreshedRootSnapshot: {
@@ -4734,9 +4793,14 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
           updatedAt: createdAt,
         });
         if (!guideUpdated) throw new Error('scope-only 模板提交无法写入 guideData 与 template scope。');
+        assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
         await saveChatToHostStrict_ACU();
         return { saved: true, mode: 'scope_only' as const };
       } catch (error: any) {
+        const primaryError = error?.message || String(error);
+        if (!isPersistOperationChatCurrent_ACU(initialChat, operationScope)) {
+          throw new Error(`${primaryError}；期间聊天已切换，未改动当前聊天内存且未执行补偿保存`);
+        }
         if (refreshedRootSnapshot) {
           if (refreshedRootSnapshot.hadIsolatedData) refreshedRootSnapshot.message.TavernDB_ACU_IsolatedData = refreshedRootSnapshot.isolatedData;
           else delete refreshedRootSnapshot.message.TavernDB_ACU_IsolatedData;
@@ -4748,7 +4812,7 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (rollbackError: any) {
-          throw new Error(`${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
+          throw new Error(`${primaryError}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
         }
         throw error;
       }
@@ -4977,6 +5041,8 @@ export async function commitCurrentFloorTemplateChanges_ACU(
 
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   const writeSet = sheetKeys.map(sheetKey => ({ kind: 'schema' as const, sheetKey }));
+  const initialChat = getChatArray_ACU();
+  const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
   try {
     return await runTableWriteTransaction_ACU({
     source: 'template_assistant',
@@ -4990,7 +5056,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     if (!Array.isArray(chat) || chat.length === 0) {
       throw new Error('chat history is empty');
     }
-    assertTemplateCommitChatContext_ACU(chat, options);
+    assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
 
     const latestAiTarget = findTargetAiMessage_ACU(chat, undefined);
     const target = findTargetAiMessage_ACU(chat, options.targetMessageIndex);
@@ -5020,7 +5086,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     }
 
     transactionContext.assertFresh?.('commitCurrentFloorTemplateChanges:before_commit');
-    assertTemplateCommitChatContext_ACU(chat, options);
+    assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
     if (chat[target.index] !== target.message || target.message.is_user) {
       throw new Error('target AI message changed before template commit; abort stale table write.');
     }
@@ -5038,7 +5104,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         throw new Error(`预填表模板提交的 templateSource 仍包含已删除 Sheet：${staleDeletedSheetKeys.join(', ')}。`);
       }
       await assertValidInitialTemplateSnapshot_ACU(templateSnapshot, options.guideData, storageMode);
-      assertTemplateCommitChatContext_ACU(chat, options);
+      assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       for (const change of requestedChanges) {
         // hide 的语义就是把该表从活跃模板中移除，因此它不会出现在新的 templateSource
         // 快照里；这里要求快照包含它会让「隐藏表 + 无 checkpoint」的切换直接失败。
@@ -5113,6 +5179,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           source: 'template_assistant',
           targetIndex: target.index,
         });
+        assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
         target.message.TavernDB_ACU_IsolatedData = isolatedData;
         rollbackSwipePatchesPreFill = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
         writeMessageIdentity_ACU(target.message, {
@@ -5128,11 +5195,15 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           updatedAt: createdAt,
         });
         if (!guideUpdated) throw new Error('预填表模板提交无法原子写入 guideData 与 template scope。');
-        assertTemplateCommitChatContext_ACU(chat, options);
+        assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
         rollbackMaterialCheckpoint = beginMaterialCheckpointSync_ACU(chat, target.index);
         await saveChatToHostStrict_ACU();
         return { saved: true, mode: 'v2_commit', messageIndex: target.index, checkpoints: initialSheetCheckpoints, removedNullRowCount: 0 };
       } catch (error: any) {
+        const primaryError = error?.message || String(error);
+        if (!isPersistOperationChatCurrent_ACU(initialChat, operationScope)) {
+          throw new Error(`${primaryError}；期间聊天已切换，未改动当前聊天内存且未执行补偿保存`);
+        }
         rollbackMaterialCheckpoint?.();
         rollbackSwipePatchesPreFill?.();
         restoreTemplateDeleteMessageSnapshots_ACU(messageSnapshots);
@@ -5141,7 +5212,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (rollbackError: any) {
-          throw new Error(`${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
+          throw new Error(`${primaryError}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
         }
         throw error;
       }
@@ -5219,7 +5290,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       throw new Error('目标 V2 storage frame 在模板提交准备期间发生变化。');
     }
     const activeReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, { maxMessageIndex: target.index, updateRuntimeState: false });
-    assertTemplateCommitChatContext_ACU(chat, options);
+    assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
     if (!activeReplay) {
       throw new Error('V2 当前楼层模板提交无法解析 active full checkpoint replay state。');
     }
@@ -5381,7 +5452,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           revealCheckpointSources.get(change.sheetKey),
           { definition: change.sheetData, lifecycle },
         );
-        assertTemplateCommitChatContext_ACU(chat, options);
+        assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
         if (revealSource.status === 'resolved') {
           // 能定位到可信历史可见数据 → 恢复旧表及其进度。
           logDebug_ACU(`[V2 Persist] reveal_source_resolved: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, sourceKind=${revealSource.sourceKind}, sourceMessageIndex=${revealSource.messageIndex}。`);
@@ -5485,7 +5556,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         revealCheckpointSources.get(change.sheetKey),
         { definition: change.sheetData, lifecycle },
       );
-      assertTemplateCommitChatContext_ACU(chat, options);
+      assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       if (revealSource.status === 'resolved') {
         logDebug_ACU(`[V2 Persist] reveal_source_resolved: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, sourceKind=${revealSource.sourceKind}, sourceMessageIndex=${revealSource.messageIndex}。`);
         revealDataBySheet.set(change.sheetKey, revealSource.sheetData);
@@ -5621,7 +5692,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       } else {
         hideSource = await resolveRevealSource_ACU(chat, isolationKey, target.index, sheetKey);
       }
-      assertTemplateCommitChatContext_ACU(chat, options);
+      assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       if (hideSource.status === 'indeterminate') {
         throw new Error(`V2 sheet hide 数据来源无法确认：sheetKey=${sheetKey}，reason=${hideSource.reason}。`);
       }
@@ -5727,6 +5798,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         const candidateValidationError = await validateHardDeleteCandidate_ACU(
           candidateChat, isolationKey, target.index, deletedSheetKeys, terminalData,
         );
+        assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
         if (candidateValidationError) throw new Error(candidateValidationError);
       } else {
         appendFrameSheetTimelineEvents_ACU(frame, checkpoints);
@@ -5745,7 +5817,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         if (candidateValidationError) throw new Error(candidateValidationError);
         transactionContext.assertFresh?.('commitCurrentFloorTemplateChanges:before_convergence_save');
       }
-      assertTemplateCommitChatContext_ACU(chat, options);
+      assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       const swipeBeforeChat = chat.map(message => (message && typeof message === 'object'
         ? { ...message, TavernDB_ACU_IsolatedData: cloneOptionalJson_ACU(message.TavernDB_ACU_IsolatedData) }
         : message));
@@ -5773,7 +5845,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       const sheetKeyRedirects: SheetKeyRedirect_ACU[] = [...revealKeyBySheet]
         .filter(([requestedKey, sheetKey]) => requestedKey !== sheetKey)
         .map(([requestedKey, sheetKey]) => ({ requestedKey, sheetKey, uid: revealDataBySheet.get(requestedKey)?.uid }));
-      assertTemplateCommitChatContext_ACU(chat, options);
+      assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       const guideUpdated = setChatSheetGuideDataForIsolationKey_ACU(isolationKey, redirectSheetKeys_ACU(options.guideData, sheetKeyRedirects), {
         reason: options.reason || 'visualizer_v2_schema_change',
         syncTemplateScope: options.syncTemplateScope === true,
@@ -5783,7 +5855,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         updatedAt: createdAt,
       });
       if (!guideUpdated) throw new Error('当前楼层模板提交无法写入 guideData。');
-      assertTemplateCommitChatContext_ACU(chat, options);
+      assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       if (hardDeleteCheckpointCreated) rollbackMaterialCheckpoint = beginMaterialCheckpointSync_ACU(chat, target.index);
       primarySaveAttempted = true;
       await saveChatToHostStrict_ACU();
@@ -5798,6 +5870,10 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         ...(deletedSheetKeys.length > 0 ? { deletedSheetKeys, purgedMessageCount, hardDeleteCheckpointCreated } : {}),
       };
     } catch (error: any) {
+      const primaryError = error?.message || String(error);
+      if (!isPersistOperationChatCurrent_ACU(initialChat, operationScope)) {
+        throw new Error(`${primaryError}；期间聊天已切换，未改动当前聊天内存且未执行补偿保存`);
+      }
       rollbackMaterialCheckpoint?.();
       rollbackSwipePatchesMain?.();
       if (sharedStateMutated) {
@@ -5813,7 +5889,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (rollbackError: any) {
-          throw new Error(`${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
+          throw new Error(`${primaryError}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
         }
       }
       throw error;

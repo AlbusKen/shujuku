@@ -504,7 +504,7 @@ export   function mainInitialize_ACU() {
            // C5 加载失败可见化：三层兼容读取全部失败的真损坏数据才会走到这里的
            // catch——不再静默空表，弹可操作的错误提示。
            try {
-             if (scheduledChatIdentifier_ACU && currentChatFileIdentifier_ACU !== scheduledChatIdentifier_ACU) {
+             if (chatEpoch !== autoFillChatEpoch || (scheduledChatIdentifier_ACU && currentChatFileIdentifier_ACU !== scheduledChatIdentifier_ACU)) {
                  logDebug_ACU(`ACU: Skip delayed chat refresh because active chat already changed to "${currentChatFileIdentifier_ACU || '未知'}".`);
                  return;
              }
@@ -530,6 +530,10 @@ export   function mainInitialize_ACU() {
             // reloadStorageProvider（保持既有两轮链路的完整语义与 fallback 状态机）。
             // UI 通知由 refreshMergedDataAndNotifyWithUI_ACU 内部完成。
             const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
+            if (refreshResult?.scopeChanged || chatEpoch !== autoFillChatEpoch) {
+                logDebug_ACU('ACU: CHAT_CHANGED 延迟刷新期间聊天或隔离标识已切换，跳过冷 reload、填表模式协调与向量预热。');
+                return;
+            }
             if (isSqliteMode()) {
                 const envelope = refreshResult
                     && !refreshResult.degraded
@@ -670,6 +674,7 @@ export   function mainInitialize_ACU() {
                   let tableLoaded = hasTableData;
                   if (!hasTableData) {
                     const refreshed = await refreshMergedDataAndNotifyWithUI_ACU();
+                    if (refreshed?.scopeChanged) return;
                     tableLoaded = !!refreshed && !refreshed.degraded;
                   }
                   await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded });
@@ -1599,7 +1604,8 @@ export   function mainInitialize_ACU() {
           // 老卡（有聊天历史）从聊天记录合并数据建表；新卡（无数据）由 refresh
           // 走 guide/模板基底，hydrate 失败或 degraded 时回退冷 reload。
           const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
-          if (isSqliteMode()) {
+          const refreshScopeChanged = Boolean(refreshResult?.scopeChanged);
+          if (!refreshScopeChanged && isSqliteMode()) {
               const envelope = refreshResult
                   && !refreshResult.degraded
                   && refreshResult.mergedData
@@ -1639,8 +1645,9 @@ export   function mainInitialize_ACU() {
           }
 
           // 初始加载（未走 CHAT_CHANGED）同样须执行填表模式对账，避免新对话首轮写表后被误判为旧会话。
+          // 遇到 scopeChanged 时跳过本次加载依赖的对账，但继续执行下方与本次加载结果无关的收尾初始化。
           const expectedInitChatId = cleanChatName_ACU(chatId);
-          if (hasActiveChatMessages_ACU() && (!expectedInitChatId || currentChatFileIdentifier_ACU === expectedInitChatId)) {
+          if (!refreshScopeChanged && hasActiveChatMessages_ACU() && (!expectedInitChatId || currentChatFileIdentifier_ACU === expectedInitChatId)) {
               try {
                   const reconciled = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: !!refreshResult && !refreshResult.degraded });
                   if (reconciled.record && 'reason' in reconciled.record && reconciled.record.reason === 'save_failed') {
@@ -1649,7 +1656,7 @@ export   function mainInitialize_ACU() {
               } catch (reconcileError) {
                   logWarn_ACU('[填表模式] 初始加载的填表模式协调异常:', reconcileError);
               }
-          } else if (!hasActiveChatMessages_ACU() && expectedInitChatId) {
+          } else if (!refreshScopeChanged && !hasActiveChatMessages_ACU() && expectedInitChatId) {
               pendingEmptyChatFillModeReconcileId = expectedInitChatId;
           }
 

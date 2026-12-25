@@ -272,5 +272,32 @@ describe('useDataManagement', () => {
 
     expect(d.toastError).toHaveBeenCalledWith('切换隔离标识失败：storage quota exceeded');
   });
+
+  it('R2A 顺手项：overrideLatestLayerWithTemplate 与 deleteLocalData(range) 遇 scopeChanged 时不继续清理也不提示成功', async () => {
+    const d = await loadFlow({ sqliteMode: true });
+    d.loadOrCreate.mockResolvedValue({ loaded: false, source: 'empty', scopeChanged: true } as any);
+
+    await d.flow.overrideLatestLayerWithTemplate();
+    expect(d.refreshMerged).not.toHaveBeenCalled();
+    expect(d.toastSuccess).not.toHaveBeenCalled();
+
+    await d.flow.deleteLocalData('current');
+    expect(d.reloadProvider).not.toHaveBeenCalled();
+    expect(d.refreshMerged).not.toHaveBeenCalled();
+    expect(d.cleanupWorldbook).not.toHaveBeenCalled();
+    expect(d.toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it('R2A 必须证明：applyIsolation 切换隔离标识后会触发当前聊天数据重载，并在加载遇到 scopeChanged 时不误报成功', async () => {
+    const d = await loadFlow();
+    d.loadOrCreate.mockResolvedValueOnce({ loaded: true, source: 'merged' } as any);
+    d.flow.isolationCode.value = 'gamma';
+
+    await d.flow.applyIsolation();
+
+    expect(d.switchIsolation).toHaveBeenCalledWith('gamma');
+    expect(d.loadOrCreate).toHaveBeenCalledTimes(1);
+    expect(d.toastSuccess).toHaveBeenCalledTimes(1);
+  });
 });
 

@@ -5,6 +5,7 @@ import { validateMigrationProvenanceV1_ACU } from '../../shared/canonical-checkp
 import type { MixedStorageDecisionBackupV1_ACU } from './storage-frame-v2-types';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { buildCanonicalFullCheckpoint_ACU } from './canonical-checkpoint-builder';
 import type { MixedStorageDecision_ACU } from './mixed-storage-decision';
@@ -20,11 +21,27 @@ export interface MixedStorageCommitOptions_ACU { decision: MixedStorageDecision_
 export interface MixedStorageCommitResult_ACU { status: MixedStorageCommitStatus_ACU; decisionId: string; error?: string; }
 
 function clone_ACU<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
-function scopeError_ACU(decision: MixedStorageDecision_ACU): string | null {
-  if (getChatArray_ACU() !== decision.scopeSnapshot.chatReference) return 'active chat reference changed';
+function scopeError_ACU(
+  decision: MixedStorageDecision_ACU,
+  operationScope?: ChatOperationScopeSnapshot_ACU,
+): string | null {
+  const liveChat = getChatArray_ACU();
+  if (liveChat !== decision.scopeSnapshot.chatReference) return 'active chat reference changed';
   if (String(currentChatFileIdentifier_ACU || '').trim() !== decision.scopeSnapshot.chatIdentifier) return 'active chat identifier changed';
+  if (operationScope && !chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey)) {
+    return 'active chat identifier changed';
+  }
   if (getCurrentIsolationKey_ACU() !== decision.scopeSnapshot.activeIsolationKey) return 'active isolation changed';
   return null;
+}
+function isMixedCommitChatCurrent_ACU(
+  decision: MixedStorageDecision_ACU,
+  operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === decision.scopeSnapshot.chatReference
+    && String(currentChatFileIdentifier_ACU || '').trim() === decision.scopeSnapshot.chatIdentifier
+    && chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey);
 }
 function removeLegacy_ACU(chat: any[], isolationKey: string, isolationConfig: Readonly<IsolationConfig_ACU>): void {
   for (const message of chat) {
@@ -187,6 +204,7 @@ export async function commitMixedStorageDecision_ACU(options: MixedStorageCommit
   const scopeError = scopeError_ACU(decision);
   if (scopeError) return commitFailure_ACU(decision, scopeError);
   const chat = getChatArray_ACU();
+  const operationScope = captureChatOperationScope_ACU(chat);
   try {
     if (!await currentEvidenceMatchesDecision_ACU(chat, decision, isolationConfig)) {
       return commitFailure_ACU(decision, 'mixed storage evidence changed after decision creation');
@@ -259,7 +277,7 @@ export async function commitMixedStorageDecision_ACU(options: MixedStorageCommit
   if (action === 'keep_v2' && stableJson_ACU(originalV2) !== stableJson_ACU(v2Projection_ACU(candidateChat, isolationKey))) {
     return commitFailure_ACU(decision, 'legacy cleanup unexpectedly changed a V2 frame');
   }
-  const finalScopeError = scopeError_ACU(decision);
+  const finalScopeError = scopeError_ACU(decision, operationScope);
   if (finalScopeError) return commitFailure_ACU(decision, finalScopeError);
 
   const originalChat = clone_ACU(chat);
@@ -267,12 +285,19 @@ export async function commitMixedStorageDecision_ACU(options: MixedStorageCommit
   try {
     await saveChatToHostStrict_ACU();
   } catch (error) {
-    chat.splice(0, chat.length, ...originalChat);
-    return commitFailure_ACU(decision, `host save failed: ${error instanceof Error ? error.message : String(error)}`);
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (isMixedCommitChatCurrent_ACU(decision, operationScope)) {
+      chat.splice(0, chat.length, ...originalChat);
+      return commitFailure_ACU(decision, `host save failed: ${errMsg}`);
+    }
+    return commitFailure_ACU(
+      decision,
+      `host save failed after chat switched (skipped rollback to protect current chat): ${errMsg}`,
+    );
   }
   const expectedStorageMode = getCurrentStorageMode();
   try {
-    const postSaveScopeError = scopeError_ACU(decision);
+    const postSaveScopeError = scopeError_ACU(decision, operationScope);
     if (postSaveScopeError) throw new Error(`scope changed after host save: ${postSaveScopeError}`);
     if (expectedStorageMode === 'sqlite') {
       await reloadStorageProvider();
@@ -280,7 +305,7 @@ export async function commitMixedStorageDecision_ACU(options: MixedStorageCommit
         throw new Error('SQLite 运行时重载后已静默回退到 native provider。');
       }
     }
-    const postReloadScopeError = scopeError_ACU(decision);
+    const postReloadScopeError = scopeError_ACU(decision, operationScope);
     if (postReloadScopeError) throw new Error(`scope changed during post-commit reload: ${postReloadScopeError}`);
   } catch (error) {
     return { status: 'committed_postcondition_failed', decisionId: decision.decisionId, error: error instanceof Error ? error.message : String(error) };

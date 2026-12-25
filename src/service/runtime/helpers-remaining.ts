@@ -51,6 +51,8 @@ export {
 // ═══ 数据合并/格式化/首楼初始化/阈值 ═══
 export {
     mergeAllIndependentTables_ACU,
+    mergeAllIndependentTablesDetailed_ACU,
+    type MergeAllIndependentTablesResult_ACU,
     mergeAllIndependentTablesLegacyV1_ACU,
     consumeLastMergeQuarantinedSheetKeys_ACU,
     consumeLastMergeWarnings_ACU,

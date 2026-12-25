@@ -74,7 +74,7 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
         // 删除注入条目
         deleteInjectedEntries: async function() {
             try {
-                await deleteAllGeneratedEntries_ACU();
+                await deleteAllGeneratedEntries_ACU(null, { skipScopeCheck: true });
                 return true;
             } catch (e) {
                 logError_ACU('deleteInjectedEntries failed:', e);

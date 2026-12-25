@@ -5,7 +5,8 @@ import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { allChatMessages_ACU, coreApisAreReady_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU, _set_allChatMessages_ACU} from '../runtime/state-manager';
 import { getLorebookEntriesRequired_ACU as gwGetLorebookEntriesRequired_ACU, getLorebookEntries_ACU as gwGetLorebookEntries_ACU, deleteLorebookEntries_ACU as gwDeleteLorebookEntries_ACU, listLorebooks_ACU, getWorldBooks_ACU as gwGetWorldBooks_ACU, isWorldbookApiAvailable_ACU, normalizeLorebookEntriesForRead_ACU, resolveLorebookNameFromList_ACU, WorldbookHostApiUnavailableError_ACU } from '../../data/gateways/worldbook-gateway';
 import { getCharLorebooks_ACU, getChatMessages_ACU } from '../../data/gateways/character-gateway';
-import { getChatLength_ACU } from '../../data/gateways/chat-gateway';
+import { getChatArray_ACU, getChatLength_ACU } from '../../data/gateways/chat-gateway';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { saveSettings_ACU } from '../settings/settings-service';
 import { getChatSheetGuideDataForIsolationKey_ACU, getSortedSheetKeys_ACU, materializeDataFromSheetGuide_ACU, reorderDataBySheetKeys_ACU } from '../template/chat-scope';
 import { getImportBatchPrefix_ACU, getImportStablePrefix_ACU } from '../../shared/constants';
@@ -15,7 +16,7 @@ import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signa
 import { classifyLorebookReadError_ACU, summarizeStrictLorebookReadError_ACU as sharedSummarizeStrictLorebookReadError_ACU } from '../../shared/lorebook-read-error';
 import { WorldbookReadError_ACU } from '../../shared/host-compat/fresh-worldbook-reader';
 import { resolveLorebookReadTargets_ACU } from './read-scope';
-import { consumeLastMergeQuarantinedSheetKeys_ACU, consumeLastMergeWarnings_ACU, formatJsonToReadable_ACU, maybeLiftWorldbookSuppression_ACU, mergeAllIndependentTables_ACU, shouldSuppressWorldbookInjection_ACU } from '../runtime/helpers-remaining';
+import { consumeLastMergeQuarantinedSheetKeys_ACU, consumeLastMergeWarnings_ACU, formatJsonToReadable_ACU, maybeLiftWorldbookSuppression_ACU, mergeAllIndependentTablesDetailed_ACU, shouldSuppressWorldbookInjection_ACU } from '../runtime/helpers-remaining';
 import { normalizeCanonicalTableRows_ACU, repairLegacyAutoMergedRowTails_ACU } from '../../shared/canonical-row-normalizer';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { persistNullRowCleanupShards_ACU, type NullRowCleanupPersistStatus_ACU } from '../table/storage-frame-v2-persist';
@@ -24,6 +25,21 @@ import { buildExistingEntryUpdatePatch_ACU, isLorebookEntryFieldsMatched_ACU } f
 // pipeline.ts
 // 从 05_core_tail.js 迁入
 
+function capturePipelineChatScope_ACU(): { isScopeCurrent: () => boolean } {
+    if (typeof getChatArray_ACU !== 'function') {
+        return { isScopeCurrent: () => true };
+    }
+    const initialChat = getChatArray_ACU();
+    const initialScope = captureChatOperationScope_ACU(initialChat, getCurrentIsolationKey_ACU());
+    return {
+        isScopeCurrent: () => {
+            const liveChat = getChatArray_ACU();
+            return liveChat === initialChat
+                && chatOperationScopeMatches_ACU(initialScope, liveChat, getCurrentIsolationKey_ACU());
+        },
+    };
+}
+
 export   async function updateReadableLorebookEntry_ACU(
     createIfNeeded = false,
     isImport = false,
@@ -31,6 +47,7 @@ export   async function updateReadableLorebookEntry_ACU(
     dataOverride: Record<string, any> | null = null,
     options: { throwOnFailure?: boolean } = {},
 ) { // [外部导入] 添加 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
+    const { isScopeCurrent } = capturePipelineChatScope_ACU();
     // [健全性] 新对话开场白阶段：禁止自动创建/更新世界书条目
     // - 仅影响非导入流程（isImport=false）
     // - 仅在“无任何用户消息”的开场白阶段生效
@@ -41,7 +58,7 @@ export   async function updateReadableLorebookEntry_ACU(
             // 注意：这里必须“只抑制注入/创建”，但不能抑制“清理旧条目/回退导致的删除”。
             // 因此在抑制期间，我们仍然执行一次清理，以确保新开对话会清除旧世界书条目。
             try {
-                await deleteAllGeneratedEntries_ACU();
+                await deleteAllGeneratedEntries_ACU(null, { isScopeCurrent });
                 logDebug_ACU('[Worldbook] Greeting-stage suppression: cleanup-only (no create/update).');
             } catch (e) {
                 logWarn_ACU('[Worldbook] Greeting-stage cleanup-only failed:', e);
@@ -63,7 +80,16 @@ export   async function updateReadableLorebookEntry_ACU(
     } else {
         // 冷启动/切换聊天/显式刷新时，才使用全表合并逻辑从整段聊天记录恢复最新版本。
         await loadAllChatMessages_ACU();
-        const mergedFromHistory = await mergeAllIndependentTables_ACU();
+        if (!isScopeCurrent()) {
+            logDebug_ACU('[Worldbook] 加载消息期间聊天或隔离标识已切换，跳过同步世界书。');
+            return;
+        }
+        const mergeResult = await mergeAllIndependentTablesDetailed_ACU();
+        if (mergeResult.scopeChanged || !isScopeCurrent()) {
+            logDebug_ACU('[Worldbook] 合并数据期间聊天或隔离标识已切换，跳过覆盖运行时与同步世界书。');
+            return;
+        }
+        const mergedFromHistory = mergeResult.data;
         if (mergedFromHistory) {
             mergedData = mergedFromHistory;
             // 同步内存中的全局数据，确保后续调用保持一致
@@ -72,6 +98,11 @@ export   async function updateReadableLorebookEntry_ACU(
             // 如果合并失败，退回到当前内存数据避免中断
             mergedData = currentJsonTableData_ACU;
         }
+    }
+
+    if (!isImport && !isScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 同步世界书前聊天或隔离标识已切换，已取消写入。');
+        return;
     }
 
     const effectiveThrowOnFailure = options.throwOnFailure ?? isImport;
@@ -84,7 +115,16 @@ export   async function updateReadableLorebookEntry_ACU(
         return;
     }
     
-    await syncReadableTableWorldbookEntries_ACU(mergedData, createIfNeeded, isImport, targetLorebookOverride, undefined, undefined, effectiveThrowOnFailure);
+    await syncReadableTableWorldbookEntries_ACU(
+        mergedData,
+        createIfNeeded,
+        isImport,
+        targetLorebookOverride,
+        undefined,
+        undefined,
+        effectiveThrowOnFailure,
+        !isImport ? isScopeCurrent : undefined,
+    );
 }
 
 export function renderTableWorldbookEntriesForRequest_ACU(
@@ -99,9 +139,14 @@ async function syncReadableTableWorldbookEntries_ACU(
   targetLorebookOverride: string | null, entryStore?: TableWorldbookEntryStore_ACU,
   flightModeOverride?: FlightModeState_ACU,
   throwOnFailure = false,
+  scopeCheckOverride?: () => boolean,
 ): Promise<void> {
     const store = entryStore ?? liveTableWorldbookEntryStore_ACU;
     const options: [TableWorldbookEntryStore_ACU?] = entryStore ? [entryStore] : [];
+    const shouldCheckScope = !isImport && !entryStore;
+    const isLiveScopeCurrent = shouldCheckScope
+        ? (scopeCheckOverride ?? capturePipelineChatScope_ACU().isScopeCurrent)
+        : () => true;
     const { readableText, importantPersonsTable, summaryTable, outlineTable } = formatJsonToReadable_ACU(mergedData);
     const hasNonEmptyVisibleCell_ACU = (table: any) => {
         const content = table?.content;
@@ -160,14 +205,25 @@ async function syncReadableTableWorldbookEntries_ACU(
     }
 
     const failures: Array<{ stage: string; error: unknown }> = [];
+    let abortedByScopeChange = false;
     const runSubWriter = async (stage: string, task: () => Promise<void>) => {
+        if (abortedByScopeChange || !isLiveScopeCurrent()) {
+            abortedByScopeChange = true;
+            return;
+        }
         if (!throwOnFailure || entryStore) {
             await task();
+            if (!isLiveScopeCurrent()) abortedByScopeChange = true;
             return;
         }
         try {
             await task();
+            if (!isLiveScopeCurrent()) abortedByScopeChange = true;
         } catch (error) {
+            if (!isLiveScopeCurrent()) {
+                abortedByScopeChange = true;
+                return;
+            }
             failures.push({ stage, error });
         }
     };
@@ -187,6 +243,11 @@ async function syncReadableTableWorldbookEntries_ACU(
         await runSubWriter('outline', () => updateOutlineTableEntry_ACU(outlineTable, isImport, targetLorebookOverride, ...options));
     }
 
+    if (abortedByScopeChange || !isLiveScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 同步世界书子写入器等待期间聊天或隔离标识已切换，停止后续写入。');
+        return;
+    }
+
     // [修复] 自定义导出/按行拆分条目是否需要注入，应以 mergedData 中是否存在真实单元格数据为准，
     // 不能再依赖 readableText 判空。
     // 否则当所有表格都开启“按行拆分”后，readableText 会为空，进而误判为“数据库为空”，
@@ -201,8 +262,17 @@ async function syncReadableTableWorldbookEntries_ACU(
         await runSubWriter('custom_exports', () => updateCustomTableExports_ACU(customExportData, isImport, targetLorebookOverride, ...customExportOptions));
     }
 
+    if (abortedByScopeChange || !isLiveScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 自定义导出等待期间聊天或隔离标识已切换，停止全局世界书条目同步。');
+        return;
+    }
+
     // [修复] 外部导入时优先使用 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
+    if (!isLiveScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 获取目标世界书期间聊天或隔离标识已切换，停止同步世界书条目。');
+        return;
+    }
     if (primaryLorebookName) {
         try {
             if (!entryStore && throwOnFailure && !isWorldbookApiAvailable_ACU()) {
@@ -218,6 +288,10 @@ async function syncReadableTableWorldbookEntries_ACU(
             const WRAPPER_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperEnd` : 'TavernDB-ACU-WrapperEnd');
             
             const entries = await store.get(primaryLorebookName);
+            if (!isLiveScopeCurrent()) {
+                logDebug_ACU('[Worldbook] 读取世界书条目期间聊天或隔离标识已切换，停止写入世界书条目。');
+                return;
+            }
             const usedOrders = buildUsedOrderSet_ACU(entries);
             const db2Entry = entries.find(e => e.comment === READABLE_LOREBOOK_COMMENT);
             const templateObjForGlobalCfg = parseTableTemplateJson_ACU({ stripSeedRows: false });
@@ -256,6 +330,7 @@ async function syncReadableTableWorldbookEntries_ACU(
                 if (memoryEndOld) toDelete.push(memoryEndOld.uid);
 
                 if (toDelete.length > 0) {
+                    if (!isLiveScopeCurrent()) return;
                     await store.remove(primaryLorebookName, toDelete);
                     logDebug_ACU(`Deleted ${toDelete.length} lorebook entries because database is empty/reset (readable + wrappers).`);
                 }
@@ -507,14 +582,17 @@ async function syncReadableTableWorldbookEntries_ACU(
             }
 
             if (pendingDeletes.length > 0) {
+                if (!isLiveScopeCurrent()) return;
                 await store.remove(primaryLorebookName, pendingDeletes);
                 logDebug_ACU(`Deleted ${pendingDeletes.length} obsolete global/memory lorebook entries.`);
             }
             if (pendingUpdates.length > 0) {
+                if (!isLiveScopeCurrent()) return;
                 await store.set(primaryLorebookName, pendingUpdates);
                 logDebug_ACU(`Updated ${pendingUpdates.length} global/memory lorebook entries.`);
             }
             if (pendingCreates.length > 0) {
+                if (!isLiveScopeCurrent()) return;
                 await store.create(primaryLorebookName, pendingCreates);
                 logDebug_ACU(`Created ${pendingCreates.length} global/memory lorebook entries.`);
             }
@@ -545,12 +623,40 @@ async function syncReadableTableWorldbookEntries_ACU(
   }
 
 
-export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | null = null) {
+export interface DeleteAllGeneratedEntriesOptions_ACU {
+    /**
+     * 跳过聊天/隔离作用域切换校验。
+     * - 显式传入 targetLorebook（如切换注入目标清理旧世界书）默认跳过；
+     * - 用户手动清理按钮显式传 true；
+     * - 自动清理路径默认 false，启用作用域核对。
+     */
+    skipScopeCheck?: boolean;
+    /** 可选：复用调用方提前捕获的作用域核对器。 */
+    isScopeCurrent?: () => boolean;
+}
+
+export   async function deleteAllGeneratedEntries_ACU(
+    targetLorebook: string | null = null,
+    options?: DeleteAllGeneratedEntriesOptions_ACU,
+) {
+    const shouldCheckScope = !targetLorebook && options?.skipScopeCheck !== true;
+    const isScopeCurrent = shouldCheckScope
+        ? (options?.isScopeCurrent ?? capturePipelineChatScope_ACU().isScopeCurrent)
+        : () => true;
+
     const primaryLorebookName = targetLorebook || (await getInjectionTargetLorebook_ACU());
     if (!primaryLorebookName) return;
+    if (!isScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 获取待清理目标世界书期间聊天或隔离标识已切换，跳过清理。');
+        return;
+    }
 
     try {
         const allEntries = await gwGetLorebookEntries_ACU(primaryLorebookName);
+        if (!isScopeCurrent()) {
+            logDebug_ACU('[Worldbook] 读取待清理世界书条目期间聊天或隔离标识已切换，跳过删除与配置更新。');
+            return;
+        }
         
         // [修改] 根据隔离状态构建删除逻辑
         const isolationPrefix = getIsolationPrefix_ACU();
@@ -640,9 +746,17 @@ export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | n
             .map(entry => entry.uid);
 
         if (uidsToDelete.length > 0) {
+            if (!isScopeCurrent()) {
+                logDebug_ACU('[Worldbook] 执行删除前聊天或隔离标识已切换，跳过删除世界书条目。');
+                return;
+            }
             await gwDeleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
             logDebug_ACU(`Successfully deleted ${uidsToDelete.length} generated database entries for new chat.`);
             
+            if (!isScopeCurrent()) {
+                logDebug_ACU('[Worldbook] 删除世界书条目期间聊天或隔离标识已切换，跳过改写 knownCustomEntryNames。');
+                return;
+            }
             // [新增] 清理 knownCustomEntryNames 中属于当前隔离环境的记录
             // 因为我们已经把它们删了。
             // 注意：如果是“新聊天”，我们其实是重置。
@@ -695,9 +809,41 @@ function migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(data: Record<string, a
  *
  * 不提供时保持原行为（冷路径全量回放），兼容全部既有调用方。
  */
-export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: Record<string, any> | null } = {}) {
-      // 重新加载聊天记录（canonical 快照路径也保留：世界书派生刷新依赖最新聊天数组）
+export interface RefreshMergedDataResult_ACU {
+    mergedData: Record<string, any> | null;
+    fromTemplateFallback: boolean;
+    integrityFixed: boolean;
+    removedNullRowCount: number;
+    canonicalIssues: Array<{ sheetKey: string; rowIndex: number; reason: string }>;
+    degraded: boolean;
+    nullRowCleanupPersisted: NullRowCleanupPersistStatus_ACU;
+    nullRowCleanupError?: string;
+    nullRowCleanupMessageIndex?: number;
+    worldbookRefreshFailed?: boolean;
+    scopeChanged?: boolean;
+}
+
+export async function refreshMergedDataAndNotify_ACU(
+    options: { canonicalData?: Record<string, any> | null } = {},
+): Promise<RefreshMergedDataResult_ACU> {
+    const { isScopeCurrent } = capturePipelineChatScope_ACU();
+    const buildScopeChangedResult = (): RefreshMergedDataResult_ACU => ({
+        mergedData: null,
+        fromTemplateFallback: false,
+        integrityFixed: false,
+        removedNullRowCount: 0,
+        canonicalIssues: [],
+        degraded: false,
+        nullRowCleanupPersisted: 'skipped_no_changes',
+        scopeChanged: true,
+    });
+
+    // 重新加载聊天记录（canonical 快照路径也保留：世界书派生刷新依赖最新聊天数组）
     await loadAllChatMessages_ACU();
+    if (!isScopeCurrent()) {
+        logDebug_ACU('[数据加载] 加载聊天消息期间聊天或隔离标识已切换，停止刷新当前聊天运行时与世界书。');
+        return buildScopeChangedResult();
+    }
     let removedNullRowCount = 0;
     let canonicalIssues: Array<{ sheetKey: string; rowIndex: number; reason: string }> = [];
     let integrityFixed = false;
@@ -712,7 +858,12 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         if (options.canonicalData && typeof options.canonicalData === 'object') {
             mergedData = JSON.parse(JSON.stringify(options.canonicalData));
         } else {
-            mergedData = await mergeAllIndependentTables_ACU();
+            const mergeResult = await mergeAllIndependentTablesDetailed_ACU();
+            if (mergeResult.scopeChanged || !isScopeCurrent()) {
+                logDebug_ACU('[数据加载] 合并等待期间聊天或隔离标识已切换，停止刷新当前聊天运行时、世界书与通知。');
+                return buildScopeChangedResult();
+            }
+            mergedData = mergeResult.data;
         }
         // 单表隔离信息在合并函数内已做逐表 try/catch，正常路径下不会整体抛错。
         // 这里仅用于捕获非预期异常并补充诊断上下文，不吞掉异常。
@@ -724,10 +875,18 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         const mergeWarnings = consumeLastMergeWarnings_ACU();
         mergeWarnings.forEach(w => logWarn_ACU(w));
     } catch (error) {
+        if (!isScopeCurrent()) {
+            logDebug_ACU('[数据加载] 合并异常返回时聊天或隔离标识已切换，已丢弃过期刷新结果。');
+            return buildScopeChangedResult();
+        }
         degraded = true;
         logError_ACU('[数据加载] 表格合并失败，已保留可用数据并降级。', error);
         // 不吞掉异常：吞掉会让 _set_currentJsonTableData_ACU 停留在旧状态，产生更隐蔽的不一致。
         throw error;
+    }
+
+    if (!isScopeCurrent()) {
+        return buildScopeChangedResult();
     }
 
     // 当回溯找不到任何表格数据时（mergedData 为 null），
@@ -740,10 +899,12 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         if (guide && typeof guide === 'object' && Object.keys(guide).some(k => k.startsWith('sheet_'))) {
             logDebug_ACU('[回溯空数据] 无历史表格数据：使用已保存指导表物化结构（不展开 seedRows）作为基底。');
             mergedData = materializeDataFromSheetGuide_ACU(guide, { includeSeedRows: false });
+            if (!isScopeCurrent()) return buildScopeChangedResult();
             _set_currentJsonTableData_ACU(mergedData);
         } else {
             logDebug_ACU('[回溯空数据] 无历史表格数据且无指导表：使用模板结构（不展开预置数据）。');
             const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true }); // 仅结构，不携带模板预置数据行
+            if (!isScopeCurrent()) return buildScopeChangedResult();
             if (templateData) {
                 mergedData = templateData;
                 _set_currentJsonTableData_ACU(templateData);
@@ -759,6 +920,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         // 旧版本把自动合并状态错误地追加为无表头的业务单元格；只修复精确的
         // 历史尾标记形态，其他行宽错误仍由后续 canonical/V2 校验拒绝。
         if (migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(mergedData)) {
+            if (!isScopeCurrent()) return buildScopeChangedResult();
             // 先迁移状态再剥离尾标记，避免下一轮自动合并重复处理历史纪要。
             saveSettings_ACU();
             integrityFixed = true;
@@ -793,6 +955,10 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
                     sheetDataByKey: cleanupSheetDataByKey,
                     isolationKey: getCurrentIsolationKey_ACU(),
                 });
+                if (!isScopeCurrent()) {
+                    logDebug_ACU('[数据修复] 空 row_id 清理返回时聊天或隔离标识已切换，停止覆盖当前聊天运行时与世界书。');
+                    return buildScopeChangedResult();
+                }
                 nullRowCleanupPersisted = cleanupResult.status;
                 nullRowCleanupError = cleanupResult.error;
                 nullRowCleanupMessageIndex = cleanupResult.messageIndex;
@@ -809,6 +975,9 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
             logDebug_ACU('数据完整性已完成受控修复。');
         }
 
+        if (!isScopeCurrent()) {
+            return buildScopeChangedResult();
+        }
         // [修复] 强制稳定顺序（用户手动顺序优先，否则模板顺序）
         const stableKeys = getSortedSheetKeys_ACU(mergedData);
         mergedData = reorderDataBySheetKeys_ACU(mergedData, stableKeys);
@@ -816,16 +985,31 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         logDebug_ACU('Updated currentJsonTableData_ACU with independently merged data.');
         // UI 选择器刷新由 presentation 层调用方负责
     }
+
+    if (!isScopeCurrent()) {
+        return buildScopeChangedResult();
+    }
           
     // 更新世界书
     let worldbookRefreshFailed = false;
     try {
         await updateReadableLorebookEntry_ACU(true, false, null, mergedData, { throwOnFailure: true });
+        if (!isScopeCurrent()) {
+            logDebug_ACU('[数据恢复] 世界书刷新完成时聊天或隔离标识已切换，跳过发送数据更新通知。');
+            return buildScopeChangedResult();
+        }
         logDebug_ACU('Updated worldbook entries with merged data.');
     } catch (error) {
+        if (!isScopeCurrent()) {
+            return buildScopeChangedResult();
+        }
         degraded = true;
         worldbookRefreshFailed = true;
         logError_ACU('[数据恢复] 表格数据已加载到内存，但世界书刷新失败；保留可读和可导出数据。', error);
+    }
+
+    if (!isScopeCurrent()) {
+        return buildScopeChangedResult();
     }
 
     // 通知订阅表格数据的 V2 页面自动重读最新运行时与楼层进度状态（订阅方异常已隔离）

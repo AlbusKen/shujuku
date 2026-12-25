@@ -1080,9 +1080,24 @@ export function useDashboardPage(): DashboardPageState {
     }
     storageMode.value = mode;
     try {
-      await switchStorageMode(mode);
+      const switchResult = await switchStorageMode(mode);
+      if (switchResult && !switchResult.switched) {
+        const alignedMode = normalizeStorageMode(switchResult.activeMode ?? previousMode);
+        const rollbackResult = setStorageMode_ACU(alignedMode);
+        if (!rollbackResult.ok) {
+          logError_ACU("[ACU-V2] storage mode align rollback failed", rollbackResult.message);
+        }
+        storageMode.value = alignedMode;
+        storageMessage.value = null;
+        toast.warning(switchResult.error || "切换期间聊天已变化，未能完成存储模式切换，已保持原模式。");
+        return;
+      }
       storageMessage.value = null;
-      toast.success(dashboardCopy.storage.switched(mode));
+      toast.success(
+        switchResult?.reloadedForCurrentChat
+          ? `${dashboardCopy.storage.switched(mode)}已按当前聊天重新加载。`
+          : dashboardCopy.storage.switched(mode),
+      );
     } catch (error: any) {
       logError_ACU("[ACU-V2] storage mode switch failed", error);
       // provider 切换失败：回滚 settings 到切换前的模式，避免 storageMode 与运行时 provider 分叉。

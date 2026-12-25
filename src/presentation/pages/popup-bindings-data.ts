@@ -282,7 +282,7 @@ export async function bindDataEvents_ACU(): Promise<void> {
         if ($dataIsolationDeleteButton.length) {
             $dataIsolationDeleteButton.on('click', async function() {
                 if (confirm('确定要删除当前标识下的所有注入世界书条目吗？\n(这不会删除聊天记录中的数据)')) {
-                    await deleteAllGeneratedEntries_ACU(); // 此函数已修改为支持隔离逻辑
+                    await deleteAllGeneratedEntries_ACU(null, { skipScopeCheck: true }); // 用户手动清理：不受聊天切换拦截
                     showToastr_ACU('success', '已删除相关世界书条目。');
                 }
             });
@@ -305,7 +305,10 @@ export async function bindDataEvents_ACU(): Promise<void> {
                 if ($dataIsolationCodeInput.length) $dataIsolationCodeInput.val(settings_ACU.dataIsolationCode || '');
                 
                 // 强制重载
-                await loadOrCreateJsonTableFromChatHistory_ACU();
+                const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+                if (loadResult?.scopeChanged) {
+                    return;
+                }
                 
                 // 触发UI刷新
                 // 1. 刷新可视化编辑器（如果打开）

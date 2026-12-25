@@ -602,6 +602,13 @@ export function useManualUpdate(): ManualUpdateState {
         });
       }
       const result = await refreshMergedDataAndNotify_ACU();
+      if (result?.scopeChanged) {
+        if (progressToastId) {
+          toast.dismiss(progressToastId);
+          progressToastId = null;
+        }
+        return;
+      }
       refresh();
       notifyTableDataUpdated_ACU({ reason: 'catch_up_sync_retry', persisted: true });
       if (result.degraded) {

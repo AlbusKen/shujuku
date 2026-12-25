@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
     updateBatchSize: 1,
   },
   chatIdentifier: 'catch-up-bridge-test-chat',
+  hostChatId: null as string | null,
   isolationKey: '',
 }));
 
@@ -78,7 +79,7 @@ vi.mock('../../../src/data/storage/chat-history', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../src/data/storage/chat-history')>();
   return {
     ...actual,
-    getActiveChatStorageIdentity_ACU: vi.fn(() => mocks.chatIdentifier),
+    getActiveChatStorageIdentity_ACU: vi.fn(() => mocks.hostChatId ?? mocks.chatIdentifier),
   };
 });
 
@@ -138,6 +139,7 @@ describe('manual catch-up provisional bridge 真实失败基线（t1）', () => 
     mocks.settings.skipUpdateFloors = 2;
     mocks.settings.updateBatchSize = 1;
     mocks.chatIdentifier = 'catch-up-bridge-test-chat';
+    mocks.hostChatId = null;
     mocks.isolationKey = '';
   });
 
@@ -299,6 +301,7 @@ describe('manual catch-up provisional bridge 状态机（t4）', () => {
     mocks.settings.dataIsolationEnabled = false;
     mocks.settings.dataIsolationCode = '';
     mocks.chatIdentifier = 'catch-up-bridge-test-chat';
+    mocks.hostChatId = null;
     mocks.isolationKey = '';
   });
 
@@ -539,6 +542,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     mocks.settings.dataIsolationEnabled = false;
     mocks.settings.dataIsolationCode = '';
     mocks.chatIdentifier = 'catch-up-bridge-test-chat';
+    mocks.hostChatId = null;
     mocks.isolationKey = '';
   });
 
@@ -1055,6 +1059,166 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
       expect(recovery.recoveryRequired).toBe(true);
       expect(recovery.error).toContain('临时根拓扑不匹配');
     }
+  });
+
+  describe('步骤 4D 跨聊天回滚保护', () => {
+    beforeEach(() => {
+      mocks.hostChatId = null;
+      mocks.saveChatStrict.mockReset();
+      mocks.saveChatStrict.mockResolvedValue(undefined);
+    });
+
+    it('establishProvisionalBridge 保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并保存失败时，不回滚污染新聊天', async () => {
+      mocks.hostChatId = 'chat-old';
+      mocks.chat.push(...buildV2ChatWithFormalFull());
+      const newChatSnapshot = [
+        { is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' },
+      ];
+      mocks.saveChatStrict.mockImplementationOnce(async () => {
+        mocks.hostChatId = 'chat-new';
+        mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+        throw new Error('establish save broken');
+      });
+
+      const result = await establishProvisionalBridge_ACU('run-4d-establish', ['sheet_a'], 0, 6, {
+        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
+        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
+        chatKey: 'chat-old',
+        isolationKey: '',
+      });
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toContain('establish save broken');
+        expect(result.error).toContain('聊天已切换');
+      }
+      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+      expect(mocks.chat).toEqual(newChatSnapshot);
+    });
+
+    it('finalizeProvisionalBridge 保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并保存失败时，不回滚污染新聊天', async () => {
+      mocks.hostChatId = 'chat-old';
+      mocks.chat.push(...buildV2ChatWithFormalFull());
+      const establish = await establishProvisionalBridge_ACU('run-4d-finalize', ['sheet_a'], 0, 6, {
+        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
+        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
+        chatKey: 'chat-old',
+        isolationKey: '',
+      });
+      expect(establish.ok).toBe(true);
+
+      const newChatSnapshot = [
+        { is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' },
+      ];
+      mocks.saveChatStrict.mockImplementationOnce(async () => {
+        mocks.hostChatId = 'chat-new';
+        mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+        throw new Error('finalize save broken');
+      });
+
+      const result = await finalizeProvisionalBridge_ACU('run-4d-finalize', {
+        chatKey: 'chat-old',
+        isolationKey: '',
+        nextSaveTargetIndex: 6,
+      });
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toContain('finalize save broken');
+        expect(result.error).toContain('聊天已切换');
+      }
+      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+      expect(mocks.chat).toEqual(newChatSnapshot);
+    });
+
+    it('rollbackProvisionalBridge 保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并保存失败时，不回滚污染新聊天', async () => {
+      mocks.hostChatId = 'chat-old';
+      mocks.chat.push(...buildV2ChatWithFormalFull());
+      const establish = await establishProvisionalBridge_ACU('run-4d-rollback', ['sheet_a'], 0, 6, {
+        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
+        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
+        chatKey: 'chat-old',
+        isolationKey: '',
+      });
+      expect(establish.ok).toBe(true);
+
+      const newChatSnapshot = [
+        { is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' },
+      ];
+      mocks.saveChatStrict.mockImplementationOnce(async () => {
+        mocks.hostChatId = 'chat-new';
+        mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+        throw new Error('rollback save broken');
+      });
+
+      const result = await rollbackProvisionalBridge_ACU('run-4d-rollback', {
+        chatKey: 'chat-old',
+        isolationKey: '',
+      });
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toContain('rollback save broken');
+        expect(result.error).toContain('聊天已切换');
+      }
+      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+      expect(mocks.chat).toEqual(newChatSnapshot);
+    });
+
+    it('establish / finalize / rollback 在原聊天内（含仅切换隔离标识）保存失败时，仍照常回滚原聊天', async () => {
+      // (1) establish：仅切换隔离标识
+      mocks.hostChatId = 'chat-old';
+      mocks.chat.push(...buildV2ChatWithFormalFull());
+      const establishBefore = structuredClone(mocks.chat);
+      mocks.saveChatStrict.mockImplementationOnce(async () => {
+        mocks.isolationKey = 'iso-switched';
+        throw new Error('establish disk full');
+      });
+      const estRes = await establishProvisionalBridge_ACU('run-4d-keep-est', ['sheet_a'], 0, 6, {
+        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
+        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
+        chatKey: 'chat-old',
+        isolationKey: '',
+      });
+      expect(estRes.ok).toBe(false);
+      expect(mocks.chat).toEqual(establishBefore);
+
+      // (2) finalize：先正常建立，保存失败且仅切换隔离标识
+      mocks.isolationKey = '';
+      const estOk = await establishProvisionalBridge_ACU('run-4d-keep-fin', ['sheet_a'], 0, 6, {
+        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
+        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
+        chatKey: 'chat-old',
+        isolationKey: '',
+      });
+      expect(estOk.ok).toBe(true);
+      const finalizeBefore = structuredClone(mocks.chat);
+      mocks.saveChatStrict.mockImplementationOnce(async () => {
+        mocks.isolationKey = 'iso-switched-2';
+        throw new Error('finalize disk full');
+      });
+      const finRes = await finalizeProvisionalBridge_ACU('run-4d-keep-fin', {
+        chatKey: 'chat-old',
+        isolationKey: '',
+        nextSaveTargetIndex: 6,
+      });
+      expect(finRes.ok).toBe(false);
+      expect(mocks.chat).toEqual(finalizeBefore);
+
+      // (3) rollback：保存失败且仅切换隔离标识
+      mocks.isolationKey = '';
+      const rollbackBefore = structuredClone(mocks.chat);
+      mocks.saveChatStrict.mockImplementationOnce(async () => {
+        mocks.isolationKey = 'iso-switched-3';
+        throw new Error('rollback disk full');
+      });
+      const rbRes = await rollbackProvisionalBridge_ACU('run-4d-keep-fin', {
+        chatKey: 'chat-old',
+        isolationKey: '',
+      });
+      expect(rbRes.ok).toBe(false);
+      expect(mocks.chat).toEqual(rollbackBefore);
+    });
   });
 
 });

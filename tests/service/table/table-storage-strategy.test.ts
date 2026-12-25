@@ -428,7 +428,9 @@ describe('table-storage-strategy', () => {
       await initStorageProvider();
       sqliteLoadResult = { loaded: false, source: 'empty' };
 
-      await expect(switchStorageMode('sqlite')).resolves.toBeUndefined();
+      await expect(switchStorageMode('sqlite')).resolves.toMatchObject({
+        switched: true, mode: 'sqlite', activeMode: 'sqlite', source: 'empty',
+      });
 
       expect(getCurrentProviderMode()).toBe('sqlite');
       expect(getActiveStorageProvider()!.isReady()).toBe(true);
@@ -484,7 +486,9 @@ describe('table-storage-strategy', () => {
       sqliteLoadResult = { loaded: false, source: 'empty' };
 
       mockStorageMode = 'sqlite';
-      await expect(switchStorageMode('sqlite')).resolves.toBeUndefined();
+      await expect(switchStorageMode('sqlite')).resolves.toMatchObject({
+        switched: true, mode: 'sqlite', activeMode: 'sqlite', source: 'empty',
+      });
 
       expect(getStorageRuntimeHealth_ACU()).toMatchObject({
         status: 'ready', expectedMode: 'sqlite', activeMode: 'sqlite', source: 'empty',
@@ -1105,6 +1109,131 @@ describe('table-storage-strategy', () => {
       expect(sqliteCandidates[sqliteCandidates.length - 1].dispose).toHaveBeenCalled();
       expect(getActiveStorageProvider()).not.toBe(activeBefore);
       expect(getActiveStorageProvider()?.mode).not.toBe('sqlite');
+    });
+  });
+
+  describe('R2A 问题3与问题4：健康状态退出 loading 与模式切换明确结果', () => {
+    it('R2A 问题3：initStorageProvider 遇到 scopeChanged 且 epoch 未变时退出 loading 并登记 stale_load_discarded', async () => {
+      mockStorageMode = 'sqlite';
+      mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValueOnce({
+        loaded: false,
+        source: 'empty',
+        scopeChanged: true,
+      });
+
+      const result = await initStorageProvider({ forceNewFlight: true });
+
+      expect(result).toMatchObject({
+        ok: false,
+        degraded: false,
+        failureCode: 'stale_load_discarded',
+        scopeChanged: true,
+      });
+      const health = getStorageRuntimeHealth_ACU();
+      expect(health.status).not.toBe('loading');
+      expect(health.failureCode).toBe('stale_load_discarded');
+    });
+
+    it('R2A 问题3：initStorageProvider 遇到 epoch 过期时不得覆盖新一轮加载的 ready 状态', async () => {
+      mockStorageMode = 'sqlite';
+      const firstGate = deferred_ACU<{ loaded: boolean; source: 'merged' | 'initialized' | 'empty'; scopeChanged?: boolean }>();
+      mockLoadOrCreateJsonTableFromChatHistory
+        .mockImplementationOnce(() => firstGate.promise)
+        .mockResolvedValueOnce({ loaded: true, source: 'merged', data: { mate: {} } });
+
+      const firstFlight = initStorageProvider({ forceNewFlight: true });
+      disposeStorageProvider();
+      const secondResult = await initStorageProvider({ forceNewFlight: true });
+      expect(secondResult).toMatchObject({ ok: true, degraded: false, source: 'merged' });
+      expect(getStorageRuntimeHealth_ACU().status).toBe('ready');
+
+      firstGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+      const firstResult = await firstFlight;
+
+      expect(firstResult).toMatchObject({ ok: false, degraded: false, failureCode: 'stale_load_discarded' });
+      expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+        status: 'ready',
+        expectedMode: 'sqlite',
+        activeMode: 'sqlite',
+      });
+    });
+
+    it('R2A 问题3：reloadStorageProvider 遇到 scopeChanged 且 epoch 未变时退出 loading 并登记 stale_load_discarded', async () => {
+      mockStorageMode = 'sqlite';
+      await initStorageProvider({ forceNewFlight: true });
+      mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValueOnce({
+        loaded: false,
+        source: 'empty',
+        scopeChanged: true,
+      });
+
+      const result = await reloadStorageProvider();
+
+      expect(result).toMatchObject({
+        ok: false,
+        degraded: false,
+        failureCode: 'stale_load_discarded',
+        scopeChanged: true,
+      });
+      const health = getStorageRuntimeHealth_ACU();
+      expect(health.status).not.toBe('loading');
+      expect(health.failureCode).toBe('stale_load_discarded');
+    });
+
+    it('R2A 问题4：switchStorageMode 首次加载遇到 scopeChanged 时为当前聊天补做一次重新加载，成功后返回明确 switched:true', async () => {
+      mockStorageMode = 'native';
+      await initStorageProvider({ forceNewFlight: true });
+      mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+      mockStorageMode = 'sqlite';
+      mockLoadOrCreateJsonTableFromChatHistory
+        .mockResolvedValueOnce({ loaded: false, source: 'empty', scopeChanged: true })
+        .mockResolvedValueOnce({ loaded: true, source: 'merged', data: { mate: {} } });
+
+      const result = await switchStorageMode('sqlite');
+
+      expect(mockLoadOrCreateJsonTableFromChatHistory).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({
+        switched: true,
+        mode: 'sqlite',
+        activeMode: 'sqlite',
+        source: 'merged',
+        scopeChanged: true,
+        reloadedForCurrentChat: true,
+      });
+      expect(getCurrentProviderMode()).toBe('sqlite');
+      expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+        status: 'ready',
+        expectedMode: 'sqlite',
+        activeMode: 'sqlite',
+      });
+    });
+
+    it('R2A 问题4：switchStorageMode 连续两次遇到 scopeChanged 时最多补载一次不循环，返回明确 switched:false', async () => {
+      mockStorageMode = 'native';
+      await initStorageProvider({ forceNewFlight: true });
+      mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+      mockStorageMode = 'sqlite';
+      mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValue({
+        loaded: false,
+        source: 'empty',
+        scopeChanged: true,
+      });
+
+      const result = await switchStorageMode('sqlite');
+
+      expect(mockLoadOrCreateJsonTableFromChatHistory).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({
+        switched: false,
+        mode: 'sqlite',
+        activeMode: 'native',
+        scopeChanged: true,
+        reloadedForCurrentChat: true,
+        failureCode: 'stale_load_discarded',
+      });
+      expect(getCurrentProviderMode()).toBe('native');
+      expect(getStorageRuntimeHealth_ACU().status).not.toBe('loading');
     });
   });
 

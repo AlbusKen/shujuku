@@ -39,6 +39,18 @@ export interface StorageRuntimeLoadResult_ACU {
   ok: boolean;
   degraded: boolean;
   source?: 'merged' | 'initialized' | 'empty';
+  scopeChanged?: boolean;
+  failureCode?: StorageRuntimeHealth_ACU['failureCode'];
+  error?: string;
+}
+
+export interface SwitchStorageModeResult_ACU {
+  switched: boolean;
+  mode: StorageMode;
+  activeMode: StorageMode | null;
+  source?: 'merged' | 'initialized' | 'empty';
+  scopeChanged?: boolean;
+  reloadedForCurrentChat?: boolean;
   failureCode?: StorageRuntimeHealth_ACU['failureCode'];
   error?: string;
 }
@@ -299,7 +311,7 @@ async function initializeStorageProvider_ACU(mode: StorageMode, epoch: number): 
   setRuntimeHealth_ACU({ status: 'loading', expectedMode: mode, activeMode: currentProvider?.mode ?? null });
   logDebug_ACU(`[StorageStrategy] 初始化 Provider: ${mode}`);
 
-  let result: { loaded: boolean; source: 'merged' | 'initialized' | 'empty'; error?: string };
+  let result: { loaded: boolean; source: 'merged' | 'initialized' | 'empty'; scopeChanged?: boolean; error?: string };
   let nextProvider: ITableStorageProvider | null = null;
   try {
     nextProvider = createProvider(mode);
@@ -309,6 +321,25 @@ async function initializeStorageProvider_ACU(mode: StorageMode, epoch: number): 
     if (epoch !== initializationEpoch_ACU) {
       nextProvider.dispose();
       return { ok: false, degraded: false, source: result.source, failureCode: 'stale_load_discarded' };
+    }
+
+    if (result.scopeChanged) {
+      nextProvider.dispose();
+      setRuntimeHealth_ACU({
+        status: 'idle',
+        expectedMode: getCurrentStorageMode(),
+        activeMode: currentProvider?.mode ?? null,
+        source: result.source,
+        failureCode: 'stale_load_discarded',
+        error: '聊天或隔离标识在加载期间发生变化，已放弃旧候选运行时。',
+      });
+      return {
+        ok: false,
+        degraded: false,
+        source: result.source,
+        scopeChanged: true,
+        failureCode: 'stale_load_discarded',
+      };
     }
 
     // 设置在 hydrate 期间被切换时，旧候选不得覆盖新的运行时。
@@ -366,38 +397,90 @@ async function initializeStorageProvider_ACU(mode: StorageMode, epoch: number): 
  *
  * @param mode 目标模式
  */
-export async function switchStorageMode(mode: StorageMode): Promise<void> {
+export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorageModeResult_ACU> {
   const currentMode = currentProvider?.mode;
   if (currentMode === mode) {
     logDebug_ACU(`[StorageStrategy] 已经是 ${mode} 模式，无需切换`);
-    return;
+    return { switched: true, mode, activeMode: mode };
   }
 
   logDebug_ACU(`[StorageStrategy] 切换模式: ${currentMode || 'none'} → ${mode}`);
 
+  let sawScopeChange = false;
+  let reloadedForCurrentChat = false;
   let nextProvider: ITableStorageProvider | null = null;
   try {
-    nextProvider = createProvider(mode);
-    const result = await loadProviderForCurrentChat_ACU(nextProvider, mode);
-    logDebug_ACU(`[StorageStrategy] 切换完成: loaded=${result.loaded}, source=${result.source}`);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      nextProvider = createProvider(mode);
+      const result = await loadProviderForCurrentChat_ACU(nextProvider, mode);
+      logDebug_ACU(`[StorageStrategy] 切换完成(attempt=${attempt + 1}): loaded=${result.loaded}, source=${result.source}, scopeChanged=${result.scopeChanged === true}`);
 
-    if (mode === 'sqlite') {
-      const failure = evaluateProviderPublishFailure_ACU(result, nextProvider, 'provider_not_ready_after_switch');
-      if (failure) {
-        logError_ACU(`[StorageStrategy] SQLite 切换失败，fallback 到原生模式: ${failure}`);
+      if (result.scopeChanged) {
+        sawScopeChange = true;
         nextProvider.dispose();
         nextProvider = null;
-        replaceActiveProvider_ACU(createProvider('native'));
+        if (attempt === 0) {
+          reloadedForCurrentChat = true;
+          logDebug_ACU('[StorageStrategy] 切换模式期间聊天或隔离标识发生变化，为当前聊天补做一次重新加载。');
+          continue;
+        }
+        const activeMode = currentProvider?.mode ?? null;
+        const message = '切换期间聊天或隔离标识连续变化，未能完成当前聊天的模式切换。';
         setRuntimeHealth_ACU({
-          status: 'degraded', expectedMode: mode, activeMode: 'native', source: result.source,
-          failureCode: 'provider_fallback', error: failure,
+          status: 'idle',
+          expectedMode: getCurrentStorageMode(),
+          activeMode,
+          source: result.source,
+          failureCode: 'stale_load_discarded',
+          error: message,
         });
-        throw new Error(`SQLite 模式切换失败: ${failure}。已自动回退到原生模式。`);
+        return {
+          switched: false,
+          mode,
+          activeMode,
+          source: result.source,
+          scopeChanged: true,
+          reloadedForCurrentChat: true,
+          failureCode: 'stale_load_discarded',
+          error: message,
+        };
       }
+
+      if (mode === 'sqlite') {
+        const failure = evaluateProviderPublishFailure_ACU(result, nextProvider, 'provider_not_ready_after_switch');
+        if (failure) {
+          logError_ACU(`[StorageStrategy] SQLite 切换失败，fallback 到原生模式: ${failure}`);
+          nextProvider.dispose();
+          nextProvider = null;
+          replaceActiveProvider_ACU(createProvider('native'));
+          setRuntimeHealth_ACU({
+            status: 'degraded', expectedMode: mode, activeMode: 'native', source: result.source,
+            failureCode: 'provider_fallback', error: failure,
+          });
+          throw new Error(`SQLite 模式切换失败: ${failure}。已自动回退到原生模式。`);
+        }
+      }
+      replaceActiveProvider_ACU(nextProvider);
+      nextProvider = null;
+      setRuntimeHealth_ACU({ status: 'ready', expectedMode: mode, activeMode: mode, source: result.source });
+      return {
+        switched: true,
+        mode,
+        activeMode: mode,
+        source: result.source,
+        ...(sawScopeChange ? { scopeChanged: true } : {}),
+        ...(reloadedForCurrentChat ? { reloadedForCurrentChat: true } : {}),
+      };
     }
-    replaceActiveProvider_ACU(nextProvider);
-    nextProvider = null;
-    setRuntimeHealth_ACU({ status: 'ready', expectedMode: mode, activeMode: mode, source: result.source });
+
+    return {
+      switched: false,
+      mode,
+      activeMode: currentProvider?.mode ?? null,
+      scopeChanged: sawScopeChange,
+      reloadedForCurrentChat,
+      failureCode: 'stale_load_discarded',
+    };
   } catch (e: any) {
     if (e.message?.includes('已自动回退')) throw e;
 
@@ -638,10 +721,13 @@ function createProvider(mode: StorageMode): ITableStorageProvider {
 async function loadProviderForCurrentChat_ACU(
   provider: ITableStorageProvider,
   mode: StorageMode,
-): Promise<{ loaded: boolean; source: 'merged' | 'initialized' | 'empty'; error?: string }> {
+): Promise<{ loaded: boolean; source: 'merged' | 'initialized' | 'empty'; scopeChanged?: boolean; error?: string }> {
   if (mode !== 'sqlite') return provider.loadFromChat();
 
   const replay = await loadOrCreateJsonTableFromChatHistory_ACU();
+  if (replay.scopeChanged) {
+    return { loaded: false, source: 'empty', scopeChanged: true };
+  }
   if (typeof provider.loadFromData !== 'function') {
     throw new Error('[StorageStrategy] SQLite provider 未实现 canonical snapshot hydrate。');
   }

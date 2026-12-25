@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 
 const { chatRef, saveStrict, scope, reload, storageMode, didFallback } = vi.hoisted(() => ({
   chatRef: { value: [] as any[] },
@@ -315,5 +316,97 @@ describe('mixed-storage-commit', () => {
     expect(reload).toHaveBeenCalledTimes(1);
     expect(didFallback).toHaveBeenCalledWith('sqlite');
     expect(storageMode.current).toBe('native');
+  });
+
+  describe('步骤 4D 跨聊天回滚保护', () => {
+    afterEach(() => {
+      _set_SillyTavern_API_ACU(undefined);
+    });
+
+    it('保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并保存失败时，不回滚污染新聊天', async () => {
+      let hostChatId = 'chat-old';
+      _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+      const legacy = { sheet_0: sheet([['1', '药水']]) } as any;
+      const sharedChat = buildChat(legacy, structuredClone(legacy));
+      sharedChat[0].name = '艾莉丝';
+      sharedChat[0].mes = '原聊天首楼';
+      chatRef.value = sharedChat;
+      const decision = await decisionFor(sharedChat, legacy);
+      const newChatSnapshot = [
+        { is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' },
+      ];
+
+      saveStrict.mockImplementationOnce(async () => {
+        hostChatId = 'chat-new';
+        sharedChat.splice(0, sharedChat.length, ...structuredClone(newChatSnapshot));
+        throw new Error('host save broken');
+      });
+
+      const result = await commitMixedStorageDecision_ACU({
+        decision,
+        action: 'keep_v2',
+        isolationConfig: { enabled: false, code: '' },
+      });
+
+      expect(result.status).toBe('commit_failed_rolled_back');
+      expect(result.error).toContain('host save broken');
+      expect(result.error).toContain('chat switched');
+      expect(saveStrict).toHaveBeenCalledTimes(1);
+      expect(sharedChat).toEqual(newChatSnapshot);
+    });
+
+    it('保存等待期间仅切换隔离标识（聊天未变）并保存失败时，仍照常回滚原聊天', async () => {
+      let hostChatId = 'chat-old';
+      _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+      const legacy = { sheet_0: sheet([['1', '药水']]) } as any;
+      chatRef.value = buildChat(legacy, structuredClone(legacy));
+      const decision = await decisionFor(chatRef.value, legacy);
+      const before = structuredClone(chatRef.value);
+
+      saveStrict.mockImplementationOnce(async () => {
+        scope.isolationKey = 'iso-switched';
+        throw new Error('disk write failed');
+      });
+
+      const result = await commitMixedStorageDecision_ACU({
+        decision,
+        action: 'keep_v2',
+        isolationConfig: { enabled: false, code: '' },
+      });
+
+      expect(result.status).toBe('commit_failed_rolled_back');
+      expect(result.error).toContain('disk write failed');
+      expect(saveStrict).toHaveBeenCalledTimes(1);
+      expect(chatRef.value).toEqual(before);
+    });
+
+    it('保存成功后期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）时，报告 postcondition failure 且不在新聊天上重载 SQLite', async () => {
+      let hostChatId = 'chat-old';
+      _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+      storageMode.current = 'sqlite';
+      const legacy = { sheet_0: sheet([['1', '药水']]) } as any;
+      const sharedChat = buildChat(legacy, structuredClone(legacy));
+      chatRef.value = sharedChat;
+      const decision = await decisionFor(sharedChat, legacy);
+      const newChatSnapshot = [
+        { is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' },
+      ];
+
+      saveStrict.mockImplementationOnce(async () => {
+        hostChatId = 'chat-new';
+        sharedChat.splice(0, sharedChat.length, ...structuredClone(newChatSnapshot));
+      });
+
+      const result = await commitMixedStorageDecision_ACU({
+        decision,
+        action: 'keep_v2',
+        isolationConfig: { enabled: false, code: '' },
+      });
+
+      expect(result.status).toBe('committed_postcondition_failed');
+      expect(result.error).toContain('scope changed after host save');
+      expect(reload).not.toHaveBeenCalled();
+      expect(sharedChat).toEqual(newChatSnapshot);
+    });
   });
 });

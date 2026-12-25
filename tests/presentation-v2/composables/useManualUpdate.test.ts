@@ -741,4 +741,64 @@ describe('useManualUpdate 手动追平表更新通知', () => {
     expect(notifyTableUpdate).toHaveBeenCalledTimes(1);
     __resetToastStoreForTests();
   });
+
+  it('R2A 顺手项：retryCatchUpSyncOnly 遇到 scopeChanged 提前返回前关闭常驻的进度提示', async () => {
+    const {
+      useManualUpdate,
+      dialog,
+      toast,
+      prepareManualCatchUpPlan_ACU,
+      orchestrateManualCatchUp_ACU,
+      refreshMergedDataAndNotify_ACU,
+      __resetToastStoreForTests,
+    } = await importManualUpdate();
+    prepareManualCatchUpPlan_ACU.mockResolvedValue({
+      success: true,
+      plan: {
+        targetAiFloor: 1,
+        targetMessageIndex: 0,
+        planSignature: 'sig',
+        waves: [{
+          startAiFloor: 1,
+          endAiFloor: 1,
+          messageIndices: [0],
+          sheetKeys: ['sheet_0'],
+          groups: [{ batchSize: 2, messageIndices: [0] }],
+        }],
+      },
+    });
+    orchestrateManualCatchUp_ACU.mockResolvedValue({
+      outcome: 'sync_pending',
+      success: true,
+      dataCommitted: true,
+      committedBucketCount: 1,
+    });
+    refreshMergedDataAndNotify_ACU.mockResolvedValue({
+      mergedData: null,
+      fromTemplateFallback: false,
+      integrityFixed: false,
+      removedNullRowCount: 0,
+      canonicalIssues: [],
+      degraded: false,
+      nullRowCleanupPersisted: 'skipped_no_changes',
+      scopeChanged: true,
+    });
+
+    const manual = useManualUpdate();
+    const pending = manual.runManualCatchUp();
+    await waitForCondition(() => dialog.active?.title === '一键追平还没填的内容', '追平确认弹窗出现');
+    dialog.submitActive();
+    await pending;
+
+    const retryToast = toast.items.find(item => item.action?.label === '仅同步重试');
+    expect(retryToast).toBeDefined();
+    expect(retryToast!.durationMs).toBe(0);
+
+    // 触发“仅同步重试”，遇到 scopeChanged 提前返回
+    await retryToast!.action!.onClick();
+
+    // 提前返回前必须关闭常驻的进度提示，不能留下一条 durationMs=0 且不可关闭的提示
+    expect(toast.items.some(item => item.durationMs === 0)).toBe(false);
+    __resetToastStoreForTests();
+  });
 });
