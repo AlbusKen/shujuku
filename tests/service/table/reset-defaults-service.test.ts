@@ -69,6 +69,8 @@ vi.mock('../../../src/shared/utils', () => ({
 }));
 
 import { resetAllDefaults_ACU } from '../../../src/service/table/reset-defaults-service';
+import { SillyTavern_API_ACU, _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
+import { CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU } from '../../../src/data/storage/chat-history';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -209,34 +211,60 @@ describe('reset-defaults-service', () => {
     expect(h.chatArray[0]).toEqual({ mes: 'keep', TavernDB_ACU_ScopedConfig: { version: 1 } });
   });
 
-  it('前置检查通过但最终 saveSettings 失败时，不保存聊天清理结果并还原内存中的聊天改动', async () => {
-    h.chatArray.push({ mes: 'keep', TavernDB_ACU_ScopedConfig: { version: 1, template: { '': { mode: 'chat_override' } } } });
-    h.clearTemplate.mockImplementation(async () => {
-      delete h.chatArray[0].TavernDB_ACU_ScopedConfig;
-      return { changed: true };
-    });
-    h.saveSettings.mockReturnValue({
-      saved: false,
-      storageType: 'tavern',
-      code: 'storage_error',
-      error: '酒馆设置保存调用失败，本次修改未写入磁盘。',
-    });
+  it('前置检查通过但最终 saveSettings 失败时，不保存聊天清理结果并还原内存中的聊天首条消息与 chatMetadata 改动', async () => {
+    const prevHostApi = SillyTavern_API_ACU;
+    const chatMetadata: Record<string, any> = {
+      [CHAT_SCOPED_CONFIG_FIELD_ACU]: { version: 1, template: { '': { mode: 'chat_override' } } },
+      [`${CHAT_SCOPED_CONFIG_FIELD_ACU}__chatId`]: 'chat-1',
+      [CHAT_SHEET_GUIDE_FIELD_ACU]: { version: 2, tags: { '': { sheet_0: { name: '原表' } } } },
+      [`${CHAT_SHEET_GUIDE_FIELD_ACU}__chatId`]: 'chat-1',
+    };
+    const updateChatMetadata = vi.fn();
+    _set_SillyTavern_API_ACU({
+      chatMetadata,
+      updateChatMetadata,
+      getCurrentChatId: () => 'chat-1',
+    } as any);
+    try {
+      h.chatArray.push({ mes: 'keep', [CHAT_SCOPED_CONFIG_FIELD_ACU]: { version: 1, template: { '': { mode: 'chat_override' } } } });
+      h.clearTemplate.mockImplementation(async () => {
+        delete h.chatArray[0][CHAT_SCOPED_CONFIG_FIELD_ACU];
+        delete chatMetadata[CHAT_SCOPED_CONFIG_FIELD_ACU];
+        delete chatMetadata[`${CHAT_SCOPED_CONFIG_FIELD_ACU}__chatId`];
+        delete chatMetadata[CHAT_SHEET_GUIDE_FIELD_ACU];
+        delete chatMetadata[`${CHAT_SHEET_GUIDE_FIELD_ACU}__chatId`];
+        return { changed: true };
+      });
+      h.saveSettings.mockReturnValue({
+        saved: false,
+        storageType: 'tavern',
+        code: 'storage_error',
+        error: '酒馆设置保存调用失败，本次修改未写入磁盘。',
+      });
 
-    const result = await resetAllDefaults_ACU({
-      restoreTemplateAndPrompts: false,
-      clearTemplateSnapshots: true,
-      clearPlotSnapshots: false,
-      clearTableLocks: false,
-      clearTableOrder: true,
-    });
+      const result = await resetAllDefaults_ACU({
+        restoreTemplateAndPrompts: false,
+        clearTemplateSnapshots: true,
+        clearPlotSnapshots: false,
+        clearTableLocks: false,
+        clearTableOrder: true,
+      });
 
-    expect(result.success).toBe(false);
-    expect(h.saveChat).not.toHaveBeenCalled();
-    expect(h.restore).toHaveBeenCalled();
-    expect(h.chatArray[0]).toEqual({
-      mes: 'keep',
-      TavernDB_ACU_ScopedConfig: { version: 1, template: { '': { mode: 'chat_override' } } },
-    });
-    expect(result.failures.find(f => f.step === 'settings_persist')?.compensated).toBe(true);
+      expect(result.success).toBe(false);
+      expect(h.saveChat).not.toHaveBeenCalled();
+      expect(h.restore).toHaveBeenCalled();
+      expect(h.chatArray[0]).toEqual({
+        mes: 'keep',
+        [CHAT_SCOPED_CONFIG_FIELD_ACU]: { version: 1, template: { '': { mode: 'chat_override' } } },
+      });
+      expect(chatMetadata[CHAT_SCOPED_CONFIG_FIELD_ACU]).toEqual({ version: 1, template: { '': { mode: 'chat_override' } } });
+      expect(chatMetadata[`${CHAT_SCOPED_CONFIG_FIELD_ACU}__chatId`]).toBe('chat-1');
+      expect(chatMetadata[CHAT_SHEET_GUIDE_FIELD_ACU]).toEqual({ version: 2, tags: { '': { sheet_0: { name: '原表' } } } });
+      expect(chatMetadata[`${CHAT_SHEET_GUIDE_FIELD_ACU}__chatId`]).toBe('chat-1');
+      expect(updateChatMetadata).toHaveBeenCalled();
+      expect(result.failures.find(f => f.step === 'settings_persist')?.compensated).toBe(true);
+    } finally {
+      _set_SillyTavern_API_ACU(prevHostApi);
+    }
   });
 });

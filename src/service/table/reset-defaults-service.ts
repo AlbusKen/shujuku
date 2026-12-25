@@ -13,6 +13,14 @@ import { clearCurrentChatPlotPresetOverride_ACU } from '../plot/plot-logic';
 import { loadOrCreateJsonTableFromChatHistory_ACU } from './table-service';
 import { refreshMergedDataAndNotify_ACU } from '../worldbook/pipeline';
 import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
+import {
+  CHAT_SCOPED_CONFIG_FIELD_ACU,
+  CHAT_SHEET_GUIDE_FIELD_ACU,
+  restoreChatMetadataFields_ACU,
+  snapshotChatMetadataFields_ACU,
+  type ChatMetadataFieldsSnapshot_ACU,
+} from '../../data/storage/chat-history';
+import { TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 import { logWarn_ACU } from '../../shared/utils';
 
 export type ResetDefaultsCleanupKey =
@@ -74,35 +82,67 @@ const SETTINGS_SNAPSHOT_FIELDS = [
   'plotPresetBindings',
 ] as const;
 
-interface ChatFirstMessageSnapshot_ACU {
-  target: Record<string, any>;
-  snapshot: Record<string, any>;
+const RESET_CHAT_METADATA_FIELDS = [
+  CHAT_SCOPED_CONFIG_FIELD_ACU,
+  CHAT_SHEET_GUIDE_FIELD_ACU,
+] as const;
+
+interface ChatResetSnapshot_ACU {
+  firstMessage: {
+    target: Record<string, any>;
+    snapshot: Record<string, any>;
+  } | null;
+  metadata: ChatMetadataFieldsSnapshot_ACU;
 }
 
-function snapshotChatFirstMessage_ACU(): ChatFirstMessageSnapshot_ACU | null {
+function cloneSnapshotValue_ACU(value: unknown): unknown {
+  if (value === undefined || value === null || typeof value !== 'object') return value;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return value;
+  }
+}
+
+function snapshotChatResetState_ACU(): ChatResetSnapshot_ACU | null {
   const chat = getChatArray_ACU();
   const first = Array.isArray(chat) && chat.length > 0 && chat[0] && typeof chat[0] === 'object'
     ? chat[0] as Record<string, any>
     : null;
-  if (!first) return null;
-  try {
-    return { target: first, snapshot: JSON.parse(JSON.stringify(first)) };
-  } catch {
-    return null;
-  }
-}
-
-function restoreChatFirstMessage_ACU(entry: ChatFirstMessageSnapshot_ACU | null): boolean {
-  if (!entry) return false;
-  const { target, snapshot } = entry;
-  for (const key of Object.keys(target)) {
-    if (!Object.prototype.hasOwnProperty.call(snapshot, key)) {
-      delete target[key];
+  let firstMessage: ChatResetSnapshot_ACU['firstMessage'] = null;
+  if (first) {
+    try {
+      firstMessage = { target: first, snapshot: JSON.parse(JSON.stringify(first)) };
+    } catch {
+      return null;
     }
   }
-  for (const [key, value] of Object.entries(snapshot)) {
-    target[key] = value;
+  const rawMetadata = snapshotChatMetadataFields_ACU(RESET_CHAT_METADATA_FIELDS);
+  const metadata: ChatMetadataFieldsSnapshot_ACU = {
+    metadata: rawMetadata.metadata,
+    fields: rawMetadata.fields.map(entry => ({
+      ...entry,
+      fieldValue: entry.fieldExisted ? cloneSnapshotValue_ACU(entry.fieldValue) : entry.fieldValue,
+      ownerValue: entry.ownerExisted ? cloneSnapshotValue_ACU(entry.ownerValue) : entry.ownerValue,
+    })),
+  };
+  return { firstMessage, metadata };
+}
+
+function restoreChatResetState_ACU(entry: ChatResetSnapshot_ACU | null): boolean {
+  if (!entry) return false;
+  if (entry.firstMessage) {
+    const { target, snapshot } = entry.firstMessage;
+    for (const key of Object.keys(target)) {
+      if (!Object.prototype.hasOwnProperty.call(snapshot, key)) {
+        delete target[key];
+      }
+    }
+    for (const [key, value] of Object.entries(snapshot)) {
+      target[key] = value;
+    }
   }
+  restoreChatMetadataFields_ACU(entry.metadata);
   return true;
 }
 
@@ -173,7 +213,8 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
     ? snapshotSettingsFields_ACU([...SETTINGS_SNAPSHOT_FIELDS])
     : null;
   const chatDirty = cleanup.clearPlotSnapshots || cleanup.clearTemplateSnapshots;
-  const chatFirstSnapshot = chatDirty ? snapshotChatFirstMessage_ACU() : null;
+  const chatResetSnapshot = chatDirty ? snapshotChatResetState_ACU() : null;
+  const previousTableTemplate = TABLE_TEMPLATE_ACU;
   const shouldRefreshTableData = cleanup.restoreTemplateAndPrompts
     || cleanup.clearTemplateSnapshots
     || cleanup.clearTableOrder
@@ -244,7 +285,8 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
         let compensated = false;
         if (!persistedOutsideSettings) {
           if (settingsSnapshot) restoreSettingsFields_ACU(settingsSnapshot);
-          const chatRestored = !chatDirty || restoreChatFirstMessage_ACU(chatFirstSnapshot);
+          _set_TABLE_TEMPLATE_ACU(previousTableTemplate);
+          const chatRestored = !chatDirty || restoreChatResetState_ACU(chatResetSnapshot);
           compensated = settingsSnapshot !== null && chatRestored;
           if (chatDirty && !chatRestored) {
             warnings.push('设置保存失败，已停止保存聊天清理结果；但未能完整还原内存中的聊天改动。');
@@ -308,8 +350,11 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
       warnings,
     };
   } catch (error) {
-    if (settingsSnapshot && !persistedOutsideSettings) restoreSettingsFields_ACU(settingsSnapshot);
-    const chatRestored = !chatDirty || (!persistedOutsideSettings && restoreChatFirstMessage_ACU(chatFirstSnapshot));
+    if (settingsSnapshot && !persistedOutsideSettings) {
+      restoreSettingsFields_ACU(settingsSnapshot);
+      _set_TABLE_TEMPLATE_ACU(previousTableTemplate);
+    }
+    const chatRestored = !chatDirty || (!persistedOutsideSettings && restoreChatResetState_ACU(chatResetSnapshot));
     const compensated = settingsSnapshot !== null && !persistedOutsideSettings && chatRestored;
     if (chatDirty && !persistedOutsideSettings && !chatRestored && !warnings.some(w => w.includes('聊天保存失败'))) {
       warnings.push('恢复失败时聊天清理变更尚未保存，可能随下一次聊天保存落盘。');
