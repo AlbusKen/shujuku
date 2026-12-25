@@ -25,6 +25,13 @@ export interface SqlQueryExecutionOptions_ACU {
   suppressErrorLog?: boolean;
 }
 
+/** SQLite wasm 运行时崩溃恢复选项 */
+export interface SqlWasmRecoveryOptions_ACU {
+  expectedChatKey?: string;
+  expectedIsolationKey?: string;
+  fallbackData?: TableDataObject_ACU | null;
+}
+
 /** SQL 变更结果（INSERT/UPDATE/DELETE） */
 export interface SqlMutationResult {
   /** 受影响的行数 */
@@ -248,6 +255,14 @@ export interface ITableStorageProvider {
    */
   applyEditsBatch?(editsList: string[], updateMode?: string, paramsList?: (string | number | null)[][]): ApplyEditsResult;
 
+  /** 带 wasm 运行时崩溃重建与单次重试的 applyEditsBatch 异步入口（仅 SQLite provider 实现）。 */
+  applyEditsBatchRecoverable_ACU?(
+    editsList: string[],
+    updateMode?: string,
+    paramsList?: (string | number | null)[][],
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<ApplyEditsResult>;
+
   /**
    * 在 provider 内原子完成模板建表、空表补种、系统 row_id 分配和批量执行。
    * 仅 SQLite provider 实现；调用方不得在 provider 外预分配 row_id。
@@ -257,6 +272,14 @@ export interface ITableStorageProvider {
     updateMode?: string,
     scope?: SqlTableApplyScope_ACU,
   ): ApplyEditsWithRowIdMaterializationResult_ACU;
+
+  /** 带 wasm 运行时崩溃重建与单次重试的 applyEditsWithSystemRowIds 异步入口（仅 SQLite provider 实现）。 */
+  applyEditsWithSystemRowIdsRecoverable_ACU?(
+    editsList: string[],
+    updateMode?: string,
+    scope?: SqlTableApplyScope_ACU,
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<ApplyEditsWithRowIdMaterializationResult_ACU>;
 
   /** 创建运行时快照，用于提交失败或重试前回滚。sqlite 返回二进制 DB 快照；native 可不实现。 */
   createRuntimeSnapshot?(): unknown;
@@ -289,11 +312,32 @@ export interface ITableStorageProvider {
     options?: SqlQueryExecutionOptions_ACU,
   ): SqlQueryResult;
 
+  /** 带 wasm 运行时崩溃重建与单次重试的 executeQuery 异步入口（仅 SQLite provider 实现）。 */
+  executeQueryRecoverable_ACU?(
+    sql: string,
+    params?: (string | number | null)[],
+    options?: SqlQueryExecutionOptions_ACU,
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<SqlQueryResult>;
+
   /**
    * 执行 SQL 变更语句（仅 sqlite 模式支持）
    * native 模式调用时抛出 Error
    */
   executeMutation(sql: string, params?: (string | number | null)[]): SqlMutationResult;
+
+  /** 带 wasm 运行时崩溃重建与单次重试的 executeMutation 异步入口（仅 SQLite provider 实现）。 */
+  executeMutationRecoverable_ACU?(
+    sql: string,
+    params?: (string | number | null)[],
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<SqlMutationResult>;
+
+  /** 当前实例是否因同步/异步路径的 wasm 运行时崩溃处于待自动恢复态。 */
+  hasPendingWasmCrashRecovery_ACU?(): boolean;
+
+  /** 触发待恢复的 wasm 崩溃自动重建（用于同步路径崩溃后的下一次操作自动恢复）。 */
+  recoverFromPendingWasmCrash_ACU?(options?: SqlWasmRecoveryOptions_ACU): Promise<boolean>;
 
   /**
    * 销毁/清理资源

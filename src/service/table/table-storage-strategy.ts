@@ -8,7 +8,11 @@
 import type { ITableStorageProvider, StorageMode } from '../../shared/table-storage-provider';
 import { getCurrentStorageMode } from './storage-mode';
 import { NativeTableServiceAdapter } from './native-table-service-adapter';
-import { SqlTableService } from './sql-table-service';
+import {
+  SqlTableService,
+  SqliteWasmRecoveryAbortedError_ACU,
+  SqliteWasmRecoveryBlockedError_ACU,
+} from './sql-table-service';
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { loadOrCreateJsonTableFromChatHistory_ACU } from './table-service';
 import { _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
@@ -194,6 +198,53 @@ export async function ensureStorageProviderReady_ACU(
     if (activeProvider?.mode === expectedMode && activeProvider.isReady() && runtimeHealth.status === 'ready') return activeProvider;
   } else {
     if (activeProvider?.mode === expectedMode && activeProvider.isReady() && runtimeHealth.status === 'ready') return activeProvider;
+    // 同步路径遭遇 wasm 运行时崩溃后，活跃 SQLite provider 会标记待恢复态。
+    // 下一次操作优先触发实例级自动恢复（包含未落盘 skipChatSave 改动校验），
+    // 无需刷新页面即可恢复为 ready，且绝不用聊天旧数据静默覆盖未落盘改动。
+    if (
+      expectedMode === 'sqlite'
+      && activeProvider?.mode === 'sqlite'
+      && !activeProvider.isReady()
+      && typeof activeProvider.hasPendingWasmCrashRecovery_ACU === 'function'
+      && activeProvider.hasPendingWasmCrashRecovery_ACU()
+      && typeof activeProvider.recoverFromPendingWasmCrash_ACU === 'function'
+    ) {
+      const lifecycleEpochBefore = runtimeLifecycleEpoch_ACU;
+      const chatBefore = String(currentChatFileIdentifier_ACU || '');
+      const isoBefore = getCurrentIsolationKey_ACU();
+      try {
+        const recovered = await awaitStorageFlight_ACU(
+          activeProvider.recoverFromPendingWasmCrash_ACU({
+            expectedChatKey: chatBefore,
+            expectedIsolationKey: isoBefore,
+          }),
+          options,
+        );
+        if (
+          recovered
+          && lifecycleEpochBefore === runtimeLifecycleEpoch_ACU
+          && getActiveStorageProvider() === activeProvider
+          && getCurrentStorageMode() === expectedMode
+          && activeProvider.isReady()
+        ) {
+          setRuntimeHealth_ACU({ status: 'ready', expectedMode, activeMode: expectedMode, source: runtimeHealth.source ?? 'merged' });
+          return activeProvider;
+        }
+      } catch (recoveryError) {
+        if (recoveryError instanceof SqliteWasmRecoveryBlockedError_ACU) {
+          throw recoveryError;
+        }
+        if (
+          recoveryError instanceof SqliteWasmRecoveryAbortedError_ACU
+          && lifecycleEpochBefore === runtimeLifecycleEpoch_ACU
+          && String(currentChatFileIdentifier_ACU || '') === chatBefore
+          && getCurrentIsolationKey_ACU() === isoBefore
+        ) {
+          throw recoveryError;
+        }
+        // 其他崩溃恢复失败或已切新聊天：退回标准冷初始化路径。
+      }
+    }
     loadResult = await awaitStorageFlight_ACU(initStorageProvider(), options);
   }
   const initializedProvider = getActiveStorageProvider();
