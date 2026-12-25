@@ -7,7 +7,7 @@ import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-g
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
-import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, isSameChatWithChangedIsolation_ACU } from '../runtime/chat-operation-scope';
 import { applyTemplateScopeForCurrentChat_ACU } from '../settings/settings-service';
 import {
   attachSeedRowsToCurrentDataFromGuide_ACU,
@@ -538,12 +538,18 @@ export type JsonTableLoadResult_ACU = {
 
 let jsonTableLoadFlight_ACU: Promise<JsonTableLoadResult_ACU> | null = null;
 
-export function loadOrCreateJsonTableFromChatHistory_ACU(): Promise<JsonTableLoadResult_ACU> {
-  const flight: Promise<JsonTableLoadResult_ACU> = loadOrCreateJsonTableFromChatHistoryCore_ACU().finally(() => {
-    if (jsonTableLoadFlight_ACU === flight) jsonTableLoadFlight_ACU = null;
-  });
+function launchJsonTableLoadFlight_ACU(allowIsolationFollowup: boolean): Promise<JsonTableLoadResult_ACU> {
+  let flight!: Promise<JsonTableLoadResult_ACU>;
+  flight = loadOrCreateJsonTableFromChatHistoryCore_ACU(allowIsolationFollowup, () => jsonTableLoadFlight_ACU === flight)
+    .finally(() => {
+      if (jsonTableLoadFlight_ACU === flight) jsonTableLoadFlight_ACU = null;
+    });
   jsonTableLoadFlight_ACU = flight;
   return flight;
+}
+
+export function loadOrCreateJsonTableFromChatHistory_ACU(): Promise<JsonTableLoadResult_ACU> {
+  return launchJsonTableLoadFlight_ACU(true);
 }
 
 /** 同步检查当前是否有聊天表格加载在途。 */
@@ -560,13 +566,31 @@ export async function waitForJsonTableLoadIdle_ACU(): Promise<void> {
   }
 }
 
-async function loadOrCreateJsonTableFromChatHistoryCore_ACU(): Promise<JsonTableLoadResult_ACU> {
+async function loadOrCreateJsonTableFromChatHistoryCore_ACU(
+  allowIsolationFollowup = true,
+  isLatestFlight: () => boolean = () => true,
+): Promise<JsonTableLoadResult_ACU> {
   const chat = getChatArray_ACU();
   const initialScope = captureChatOperationScope_ACU(chat, getCurrentIsolationKey_ACU());
   const isScopeCurrent = (): boolean => {
     const liveChat = getChatArray_ACU();
     return liveChat === chat
       && chatOperationScopeMatches_ACU(initialScope, liveChat, getCurrentIsolationKey_ACU());
+  };
+  const finishScopeChanged = (): JsonTableLoadResult_ACU => {
+    // 仍在同一聊天中、仅切换了隔离标识时，宿主不会触发 CHAT_CHANGED；
+    // 若尚无更新的加载航班接管，最多自动补做一次面向新隔离标识的加载，避免开头置空后停在空表。
+    const liveChat = getChatArray_ACU();
+    if (
+      allowIsolationFollowup
+      && isLatestFlight()
+      && liveChat === chat
+      && isSameChatWithChangedIsolation_ACU(initialScope, liveChat, getCurrentIsolationKey_ACU())
+    ) {
+      logDebug_ACU('[TableService] 同聊天仅切换隔离标识，已为新隔离标识派发单次后续加载。');
+      void launchJsonTableLoadFlight_ACU(false);
+    }
+    return { loaded: false, source: 'empty', scopeChanged: true };
   };
 
   _set_currentJsonTableData_ACU(null);
@@ -577,7 +601,7 @@ async function loadOrCreateJsonTableFromChatHistoryCore_ACU(): Promise<JsonTable
     logDebug_ACU('Chat history is empty. Initializing new database.');
     const initResult = await initializeJsonTableInChatHistory_ACU(isScopeCurrent);
     if (initResult.scopeChanged || !isScopeCurrent()) {
-      return { loaded: false, source: 'empty', scopeChanged: true };
+      return finishScopeChanged();
     }
     return {
       loaded: initResult.initialized,
@@ -590,7 +614,7 @@ async function loadOrCreateJsonTableFromChatHistoryCore_ACU(): Promise<JsonTable
   const mergeResult = await mergeAllIndependentTablesDetailed_ACU();
   if (mergeResult.scopeChanged || !isScopeCurrent()) {
     logDebug_ACU('[TableService] 合并加载等待期间聊天或隔离标识已切换，停止覆盖当前聊天运行时与初始化。');
-    return { loaded: false, source: 'empty', scopeChanged: true };
+    return finishScopeChanged();
   }
   const mergedData = mergeResult.data;
 
@@ -604,7 +628,7 @@ async function loadOrCreateJsonTableFromChatHistoryCore_ACU(): Promise<JsonTable
   logDebug_ACU('No database found for current tag in chat history. Initializing a new one.');
   const initResult = await initializeJsonTableInChatHistory_ACU(isScopeCurrent);
   if (initResult.scopeChanged || !isScopeCurrent()) {
-    return { loaded: false, source: 'empty', scopeChanged: true };
+    return finishScopeChanged();
   }
   return {
     loaded: initResult.initialized,

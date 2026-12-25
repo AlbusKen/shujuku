@@ -164,7 +164,7 @@ vi.mock('../../src/shared/utils', async importOriginal => {
   };
 });
 
-import { loadOrCreateJsonTableFromChatHistory_ACU } from '../../src/service/table/table-service';
+import { loadOrCreateJsonTableFromChatHistory_ACU, waitForJsonTableLoadIdle_ACU } from '../../src/service/table/table-service';
 import { mergeAllIndependentTables_ACU } from '../../src/service/runtime/helpers-data-merge';
 import { refreshMergedDataAndNotify_ACU, updateReadableLorebookEntry_ACU } from '../../src/service/worldbook/pipeline';
 import { buildCanonicalFullCheckpoint_ACU } from '../../src/service/table/canonical-checkpoint-builder';
@@ -244,6 +244,8 @@ describe('B3 第二轮复核：聊天 A 晚于聊天 B 加载/刷新完成时不
     state.hostChatId = 'chat-A';
     state.chatKey = 'shared-chat-key';
     state.isolationKey = '';
+    state.settings.dataIsolationEnabled = false;
+    state.settings.dataIsolationCode = '';
     state.currentJsonTableData = null;
     state.allChatMessages = [];
     state.saveCount = 0;
@@ -508,5 +510,81 @@ describe('B3 第二轮复核：聊天 A 晚于聊天 B 加载/刷新完成时不
     expect(loadA2Result.loaded).toBe(true);
     expect(loadA2Result.source).toBe('merged');
     expect(state.currentJsonTableData?.sheet_a?.content).toEqual([['row_id', '物品名'], ['1', '旧聊天铁剑']]);
+  });
+
+  it('R2A 必须证明：同一聊天加载期间只切换隔离标识时，原加载返回 scopeChanged 且不覆盖新标识，后续自动补载并最终载入新标识数据', async () => {
+    const sheetIsoB = makeSheet('sheet_b', 'B聊天背包', [['1', '新标识圣盾']]);
+    const dataIsoB = { mate: { type: 'chatSheets', version: 1 }, sheet_b: sheetIsoB } as any;
+    const cpIsoB = buildCanonicalFullCheckpoint_ACU({
+      createdAt: 200,
+      reason: 'init',
+      data: structuredClone(dataIsoB),
+      context: { messageIndex: 2, aiFloor: 2, isolationKey: 'isoB' },
+    });
+    if (!cpIsoB.checkpoint) throw new Error(cpIsoB.error);
+
+    // 同一聊天 chat-A：默认隔离标识 '' 为旧格式数据，隔离标识 'isoB' 为 V2 数据
+    state.hostChatId = 'chat-A';
+    state.isolationKey = '';
+    state.settings.dataIsolationEnabled = false;
+    state.settings.dataIsolationCode = '';
+    state.sharedChat.push(
+      {
+        is_user: false,
+        name: '艾莉丝',
+        send_date: '2026-12-25 10:00',
+        mes: '聊天 A 首楼',
+        TavernDB_ACU_IndependentData: {
+          sheet_a: makeSheet('sheet_a', '默认标识旧表', [['1', '旧标识木剑']]),
+        },
+        TavernDB_ACU_ModifiedKeys: ['sheet_a'],
+      },
+      { is_user: true, name: '玩家', send_date: '2026-12-25 10:01', mes: '查看装备' },
+      {
+        is_user: false,
+        name: '艾莉丝',
+        send_date: '2026-12-25 10:02',
+        mes: '聊天 A 回复',
+        TavernDB_ACU_IsolatedData: {
+          isoB: {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'checkpoint:isoB',
+              checkpoint: cpIsoB.checkpoint,
+              logEntries: [],
+            },
+          },
+        },
+      },
+    );
+
+    const gate = createDeferred();
+    const entered = createDeferred();
+    state.saveStrictHook = async () => {
+      entered.resolve();
+      await gate.promise;
+    };
+
+    // 1. 默认隔离标识 '' 开始加载（开头已把 currentJsonTableData 置为 null）并在旧格式迁移保存挂起
+    const loadOldIsoPromise = loadOrCreateJsonTableFromChatHistory_ACU();
+    await entered.promise;
+
+    // 2. 仍在同一聊天 chat-A，只切换隔离标识到 'isoB'（宿主不触发 CHAT_CHANGED，也无外部再手动发起加载）
+    state.isolationKey = 'isoB';
+    state.settings.dataIsolationEnabled = true;
+    state.settings.dataIsolationCode = 'isoB';
+
+    // 3. 放行旧隔离标识的加载
+    gate.resolve();
+    const loadOldIsoResult = await loadOldIsoPromise;
+    expect(loadOldIsoResult.loaded).toBe(false);
+    expect(loadOldIsoResult.scopeChanged).toBe(true);
+
+    // 4. 等待自动补载完成：当前运行时绝不停在 null/空表，而是准确载入 'isoB' 的真实数据
+    await waitForJsonTableLoadIdle_ACU();
+    expect(state.currentJsonTableData).toMatchObject({
+      sheet_b: { content: [['row_id', '物品名'], ['1', '新标识圣盾']] },
+    });
   });
 });
