@@ -394,7 +394,8 @@ export function useTablePresetManagement() {
           save: true,
           persistChatScope: false,
         });
-        if (!result) throw new Error('重命名后切换全局模板预设失败。');
+        const applyError = getTemplateApplyError_ACU(result, '重命名后切换全局模板预设失败。');
+        if (applyError) throw new Error(applyError);
       }
       toast.success(`预设已重命名为「${newName}」。`);
     });

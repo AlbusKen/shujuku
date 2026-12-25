@@ -9,8 +9,9 @@ import { STORAGE_KEY_TEMPLATE_PRESETS_ACU } from '../../shared/data-constants';
 import { DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 import { DEFAULT_TEMPLATE_PRESET_OPTION_VALUE_ACU, getCurrentTemplatePresetName_ACU, isDefaultTemplatePresetSelection_ACU, normalizeTemplatePresetSelectionValue_ACU } from '../../shared/template-preset-utils';
 import { getConfigStorage_ACU } from '../../data/storage/tavern-storage';
-import { saveCurrentProfileTemplate_ACU } from '../../data/repositories/profile-repo';
-import { persistCurrentTemplatePresetName_ACU, saveSettings_ACU } from '../settings/settings-service';
+import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU } from '../../data/storage/config-read';
+import { assertProfileTemplateWritable_ACU, saveCurrentProfileTemplate_ACU } from '../../data/repositories/profile-repo';
+import { isSettingsReadLocked_ACU, persistCurrentTemplatePresetName_ACU, saveSettings_ACU } from '../settings/settings-service';
 import { applyTemplateScopeForCurrentChat_ACU } from '../settings/settings-service';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
@@ -51,28 +52,87 @@ import { preflightTemplateDataImport_ACU } from './template-data-preflight';
 
 // ═══ 预设存储 CRUD（内部辅助） ═══
 
-function buildDefaultTemplatePresetsStore_ACU() {
-    return { version: 1, presets: {} };
+let lastTemplatePresetsError_ACU: ConfigStorageReadError_ACU | null = null;
+
+export function getLastTemplatePresetsError_ACU(): ConfigStorageReadError_ACU | null {
+    return lastTemplatePresetsError_ACU;
 }
 
-function loadTemplatePresetsStore_ACU() {
+function buildDefaultTemplatePresetsStore_ACU() {
+    return { version: 1, presets: {} as Record<string, any> };
+}
+
+/**
+ * 严格读取模板预设库：
+ * - 存储不可读（read_failed）或内容损坏（corrupt）抛结构化错误，绝不伪装为空库；
+ * - 仅当键确认不存在时返回默认空结构。
+ */
+function readTemplatePresetsStoreStrict_ACU() {
     const store = getConfigStorage_ACU();
-    const raw = store?.getItem?.(STORAGE_KEY_TEMPLATE_PRESETS_ACU);
-    const parsed = raw ? safeJsonParse_ACU(raw, null) : null;
+    const parsed = readConfigObject_ACU(store, STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'template_presets_read');
     const base = buildDefaultTemplatePresetsStore_ACU();
-    if (!parsed || typeof parsed !== 'object') return base;
-    const out = { ...base, ...parsed };
-    if (!out.presets || typeof out.presets !== 'object') out.presets = {};
-    return out;
+    if (parsed === null) {
+        lastTemplatePresetsError_ACU = null;
+        return base;
+    }
+    if ('presets' in parsed && (!parsed.presets || typeof parsed.presets !== 'object' || Array.isArray(parsed.presets))) {
+        throw new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'corrupt', {
+            stage: 'template_presets_schema',
+        });
+    }
+    lastTemplatePresetsError_ACU = null;
+    return {
+        ...base,
+        ...parsed,
+        presets: parsed.presets ? { ...parsed.presets } : {},
+    };
+}
+
+function recordTemplatePresetsError_ACU(error: unknown, stage: string): ConfigStorageReadError_ACU {
+    const readError = error instanceof ConfigStorageReadError_ACU
+        ? error
+        : new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'read_failed', {
+            stage,
+            causeName: extractSafeErrorName_ACU(error),
+        });
+    lastTemplatePresetsError_ACU = readError;
+    return readError;
+}
+
+function loadTemplatePresetsStoreForRead_ACU() {
+    try {
+        return readTemplatePresetsStoreStrict_ACU();
+    } catch (error) {
+        const readError = recordTemplatePresetsError_ACU(error, 'template_presets_read');
+        logWarn_ACU(`[TemplatePresets] 模板预设库读取受阻，仅返回空只读视图：${readError.message}`);
+        return buildDefaultTemplatePresetsStore_ACU();
+    }
 }
 
 function saveTemplatePresetsStore_ACU(obj: any) {
+    if (isSettingsReadLocked_ACU()) {
+        const readError = recordTemplatePresetsError_ACU(
+            new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'read_failed', { stage: 'template_presets_write_locked' }),
+            'template_presets_write_locked',
+        );
+        logError_ACU(`[TemplatePresets] 设置处于读取保护锁定态，已阻止写入预设库：${readError.message}`);
+        return false;
+    }
     try {
+        // 最终写入前严格复读校验：读不到或损坏时绝不覆写。
+        readTemplatePresetsStoreStrict_ACU();
         const store = getConfigStorage_ACU();
-        store?.setItem?.(STORAGE_KEY_TEMPLATE_PRESETS_ACU, safeJsonStringify_ACU(obj, '{}'));
+        if (!store || typeof store.setItem !== 'function') {
+            throw new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'read_failed', {
+                stage: 'template_presets_write',
+            });
+        }
+        store.setItem(STORAGE_KEY_TEMPLATE_PRESETS_ACU, safeJsonStringify_ACU(obj, '{}'));
+        lastTemplatePresetsError_ACU = null;
         return true;
     } catch (e) {
-        logError_ACU('[TemplatePresets] Failed to save:', e);
+        const readError = recordTemplatePresetsError_ACU(e, 'template_presets_write');
+        logError_ACU(`[TemplatePresets] 写入模板预设库失败：${readError.message}`);
         return false;
     }
 }
@@ -80,12 +140,12 @@ function saveTemplatePresetsStore_ACU(obj: any) {
 // ═══ 预设 CRUD 导出函数 ═══
 
 export function listTemplatePresetNames_ACU() {
-    const s = loadTemplatePresetsStore_ACU();
+    const s = loadTemplatePresetsStoreForRead_ACU();
     return Object.keys(s.presets || {}).sort((a, b) => String(a).localeCompare(String(b)));
 }
 
 export function getTemplatePreset_ACU(name: string) {
-    const s = loadTemplatePresetsStore_ACU();
+    const s = loadTemplatePresetsStoreForRead_ACU();
     const p = s?.presets?.[String(name || '')];
     return p && typeof p === 'object' ? p : null;
 }
@@ -93,7 +153,22 @@ export function getTemplatePreset_ACU(name: string) {
 export function upsertTemplatePreset_ACU(nameRaw: string, templateStr: string) {
     const name = String(nameRaw || '').trim();
     if (!name) return false;
-    const s = loadTemplatePresetsStore_ACU();
+    if (isSettingsReadLocked_ACU()) {
+        const readError = recordTemplatePresetsError_ACU(
+            new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'read_failed', { stage: 'template_presets_upsert_locked' }),
+            'template_presets_upsert_locked',
+        );
+        logError_ACU(`[TemplatePresets] 已阻止更新模板预设：${readError.message}`);
+        return false;
+    }
+    let s: { version: number; presets: Record<string, any> };
+    try {
+        s = readTemplatePresetsStoreStrict_ACU();
+    } catch (e) {
+        const readError = recordTemplatePresetsError_ACU(e, 'template_presets_upsert');
+        logError_ACU(`[TemplatePresets] 预设库不可读或损坏，已阻止写入：${readError.message}`);
+        return false;
+    }
     s.presets = s.presets && typeof s.presets === 'object' ? s.presets : {};
     s.presets[name] = { templateStr: String(templateStr || ''), updatedAt: Date.now() };
     return saveTemplatePresetsStore_ACU(s);
@@ -102,7 +177,22 @@ export function upsertTemplatePreset_ACU(nameRaw: string, templateStr: string) {
 export function deleteTemplatePreset_ACU(nameRaw: string) {
     const name = String(nameRaw || '').trim();
     if (!name) return false;
-    const s = loadTemplatePresetsStore_ACU();
+    if (isSettingsReadLocked_ACU()) {
+        const readError = recordTemplatePresetsError_ACU(
+            new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'read_failed', { stage: 'template_presets_delete_locked' }),
+            'template_presets_delete_locked',
+        );
+        logError_ACU(`[TemplatePresets] 已阻止删除模板预设：${readError.message}`);
+        return false;
+    }
+    let s: { version: number; presets: Record<string, any> };
+    try {
+        s = readTemplatePresetsStoreStrict_ACU();
+    } catch (e) {
+        const readError = recordTemplatePresetsError_ACU(e, 'template_presets_delete');
+        logError_ACU(`[TemplatePresets] 预设库不可读或损坏，已阻止删除：${readError.message}`);
+        return false;
+    }
     if (!s.presets || typeof s.presets !== 'object') return false;
     if (!Object.prototype.hasOwnProperty.call(s.presets, name)) return false;
     delete s.presets[name];
@@ -525,6 +615,17 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
     // 列级隐藏与破坏性确认，导致运行时结构与 V2 历史脱节。此处先经协调器提交
     // 当前聊天，失败（含 blockers）则原样返回且不碰任何全局状态（fail-closed）；
     // 空聊天或存在 chat_override/preset_link 的聊天不受全局切换影响，走轻路径。
+    // 写前门禁：若全局模板当前不可写入，必须在协调修改当前聊天与改写 TABLE_TEMPLATE 前立即阻止。
+    if (updateGlobal) {
+        try {
+            assertProfileTemplateWritable_ACU(settings_ACU?.dataIsolationCode || '');
+        } catch (error) {
+            const errMsg = error instanceof Error ? error.message : '全局模板当前不可写入。';
+            logError_ACU(`[TemplateScope] 全局模板写入被阻止（未修改当前聊天）：${errMsg}`);
+            return { saved: false as const, error: errMsg };
+        }
+    }
+
     let reconciledForGlobalSwitch: any = null;
     if (updateGlobal) {
         const chatForGlobalSwitch = getChatArray_ACU();
@@ -544,9 +645,17 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
         }
     }
 
+    const previousGlobalTemplate = TABLE_TEMPLATE_ACU;
     _set_TABLE_TEMPLATE_ACU(snapshot.templateStr);
     if (updateGlobal) {
-        saveCurrentProfileTemplate_ACU(TABLE_TEMPLATE_ACU, settings_ACU);
+        try {
+            saveCurrentProfileTemplate_ACU(TABLE_TEMPLATE_ACU, settings_ACU);
+        } catch (error) {
+            _set_TABLE_TEMPLATE_ACU(previousGlobalTemplate);
+            const errMsg = error instanceof Error ? error.message : '全局模板保存失败。';
+            logError_ACU(`[TemplateScope] 写入全局模板失败：${errMsg}`);
+            return { saved: false as const, error: errMsg };
+        }
     }
     if (reconciledForGlobalSwitch) {
         // 协调提交写了 chat_override；全局切换语义下当前聊天仍应跟随全局。

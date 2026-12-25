@@ -273,4 +273,24 @@ describe('useTablePresetManagement', () => {
     expect(useToastStore().items.some(item => item.kind === 'success')).toBe(false);
     expect(promptFollowGlobalAfterSetDefault).not.toHaveBeenCalled();
   });
+
+  it('renamePreset 在全局模板写入返回 saved:false 时按失败处理并透传真实 error', async () => {
+    const { management, applyTemplatePresetToCurrent } = await importManagement();
+    const { useDialogStore } = await import('../../../src/presentation-v2/stores/dialog-store');
+    const { useToastStore } = await import('../../../src/presentation-v2/stores/toast-store');
+    applyTemplatePresetToCurrent.mockResolvedValueOnce({ saved: false, error: '配置读取失败，已停止覆盖写入（stage=template_write_blocked）' });
+
+    const pending = management.renamePreset('global-A');
+    const dialog = useDialogStore();
+    expect(dialog.active?.kind).toBe('prompt');
+    dialog.inputValue = 'global-A-renamed';
+    dialog.submitActive();
+    await pending;
+
+    expect(useToastStore().items.at(-1)).toMatchObject({
+      kind: 'error',
+      text: '配置读取失败，已停止覆盖写入（stage=template_write_blocked）',
+    });
+    expect(useToastStore().items.some(item => item.kind === 'success')).toBe(false);
+  });
 });

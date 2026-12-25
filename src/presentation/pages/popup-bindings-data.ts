@@ -694,7 +694,10 @@ export async function bindDataEvents_ACU(): Promise<void> {
                         showToastr_ACU('success', `当前聊天已切换到引用预设：${displayName}；当前聊天尚未生成本地快照。`, { acuToastCategory: ACU_TOAST_CATEGORY_ACU.IMPORT });
                     }
                 } else {
-                    showToastr_ACU('error', `当前聊天模板预设切换失败：${displayName}`, { acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR });
+                    const error = result && typeof result === 'object' && 'error' in result && typeof result.error === 'string' && result.error
+                        ? result.error
+                        : `当前聊天模板预设切换失败：${displayName}`;
+                    showToastr_ACU('error', error, { acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR });
                     refreshPresetUIAfterSwitch_ACU({ keepTemplateGlobalValue: true });
                 }
             });

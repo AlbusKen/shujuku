@@ -40,10 +40,12 @@ vi.mock('../../../src/data/storage/tavern-storage', () => ({
 }));
 
 vi.mock('../../../src/data/repositories/profile-repo', () => ({
+  assertProfileTemplateWritable_ACU: vi.fn(),
   saveCurrentProfileTemplate_ACU: vi.fn(),
 }));
 
 vi.mock('../../../src/service/settings/settings-service', () => ({
+  isSettingsReadLocked_ACU: vi.fn(() => false),
   persistCurrentTemplatePresetName_ACU: vi.fn(),
   saveSettings_ACU: vi.fn(),
   applyTemplateScopeForCurrentChat_ACU: vi.fn(),

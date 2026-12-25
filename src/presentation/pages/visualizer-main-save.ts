@@ -15,7 +15,8 @@ import { SCRIPT_ID_PREFIX_ACU, TABLE_ORDER_FIELD_ACU } from '../../shared/consta
 import { topLevelWindow_ACU } from '../../shared/env';
 import { safeJsonStringify_ACU } from '../../shared/json-helpers';
 import { applySheetOrderNumbers_ACU, ensureSheetOrderNumbers_ACU, isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
-import { applyTemplatePresetToCurrent_ACU, resolveActiveTemplatePresetName_ACU, upsertTemplatePreset_ACU } from '../../service/template/template-preset-service';
+import { applyTemplatePresetToCurrent_ACU, getLastTemplatePresetsError_ACU, resolveActiveTemplatePresetName_ACU, upsertTemplatePreset_ACU } from '../../service/template/template-preset-service';
+import { assertProfileTemplateWritable_ACU } from '../../data/repositories/profile-repo';
 import { loadTemplatePresetSelect_ACU } from '../components/template-preset-ui';
 import { updateCardUpdateStatusDisplay_ACU } from '../components/update-status-display';
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../../service/runtime/helpers-remaining';
@@ -355,9 +356,16 @@ export async function saveVisualizerTemplateChanges_ACU(scope: 'chat' | 'global'
         showToastr_ACU('error', '保存全局模板失败：无法生成模板快照。');
         return;
     }
+    try {
+        assertProfileTemplateWritable_ACU(settings_ACU?.dataIsolationCode || '');
+    } catch (error) {
+        showToastr_ACU('error', `保存全局模板失败：${error instanceof Error ? error.message : '全局模板当前不可写入。'}`);
+        return;
+    }
     const presetSaved = upsertTemplatePreset_ACU(finalGlobalPresetName, preparedSnapshot.templateStr);
     if (!presetSaved) {
-        showToastr_ACU('error', '保存全局模板失败：无法写入全局预设库。');
+        const presetErr = getLastTemplatePresetsError_ACU()?.message;
+        showToastr_ACU('error', `保存全局模板失败：${presetErr || '无法写入全局预设库。'}`);
         return;
     }
 
@@ -367,8 +375,11 @@ export async function saveVisualizerTemplateChanges_ACU(scope: 'chat' | 'global'
         save: true,
         persistChatScope: false,
     });
-    if (!appliedGlobalTemplate) {
-        showToastr_ACU('error', '保存全局模板失败：模板快照应用失败。');
+    if (!appliedGlobalTemplate || (typeof appliedGlobalTemplate === 'object' && 'saved' in appliedGlobalTemplate && appliedGlobalTemplate.saved === false)) {
+        const errMsg = appliedGlobalTemplate && typeof appliedGlobalTemplate === 'object' && 'error' in appliedGlobalTemplate && typeof (appliedGlobalTemplate as any).error === 'string' && (appliedGlobalTemplate as any).error
+            ? (appliedGlobalTemplate as any).error
+            : '模板快照应用失败。';
+        showToastr_ACU('error', `保存全局模板失败：${errMsg}`);
         return;
     }
     if (isSqliteMode()) await reloadStorageProvider();

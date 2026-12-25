@@ -390,7 +390,10 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
             persistChatScope: normalizedScope === 'chat',
         });
         if (!result || (typeof result === 'object' && 'saved' in result && result.saved === false)) {
-            throw new Error('应用默认模板快照失败。');
+            const errMsg = result && typeof result === 'object' && 'error' in result && typeof (result as any).error === 'string' && (result as any).error
+                ? (result as any).error
+                : '应用默认模板快照失败。';
+            throw new Error(errMsg);
         }
 
         if (showToast) {
@@ -409,7 +412,8 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
     } catch (error) {
         logError_ACU('恢复默认模板失败:', error);
         if (showToast) {
-            showToastr_ACU('error', '恢复默认模板失败，请检查控制台获取详情。');
+            const detail = error instanceof Error && error.message ? error.message : '请检查控制台获取详情。';
+            showToastr_ACU('error', `恢复默认模板失败：${detail}`);
         }
         return false;
     }

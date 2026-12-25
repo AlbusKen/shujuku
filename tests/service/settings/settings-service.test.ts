@@ -221,6 +221,7 @@ vi.mock('../../../src/shared/defaults', () => ({
     maxEntriesPerChannel: { plot: 20, tableFill: 20, finalGeneration: 20 },
   }),
   buildDefaultContentOptimizationPromptGroup_ACU: () => [],
+  buildDefaultContentRewritePromptGroup_ACU: () => [],
 }));
 
 vi.mock('../../../src/data/repositories/isolation-repo', () => ({
@@ -277,9 +278,11 @@ vi.mock('../../../src/data/storage/tavern-storage', () => ({
     return Number.isFinite(val) && val > 0 ? val : 0;
   },
   initTavernSettingsBridge_ACU: mockInitTavernSettingsBridge,
+  isConfigIdbCacheLoadFailed_ACU: vi.fn(() => false),
   isTavernBridgeInitSettled_ACU: vi.fn(() => true),
   isConfigLoadBackendStale_ACU: vi.fn(() => false),
   markConfigLoadBackend_ACU: vi.fn(),
+  retryConfigIdbCacheLoad_ACU: vi.fn().mockResolvedValue(true),
   setConfigBackendStaleHandler_ACU: vi.fn(),
   migrateKeyToTavernStorageIfNeeded_ACU: mockMigrateKeyToTavernStorage,
   pendingSettingsReloadFromIdb_ACU: false,
@@ -1809,5 +1812,28 @@ describe('#88 设置防覆盖保护', () => {
 
     expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
     expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+  });
+
+  it('加载期非 ConfigStorageReadError_ACU 异常保留阶段与底层错误名，绝不泄露配置原文或密钥', () => {
+    mockReadProfileSettings.mockImplementation(() => {
+      throw new TypeError('sk-live-secret-api-key-123456 {"apiKey":"top-secret"}');
+    });
+
+    let caught: any;
+    try {
+      loadSettings_ACU();
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(ConfigStorageReadError_ACU);
+    expect(caught).toMatchObject({
+      code: 'CONFIG_STORAGE_READ_FAILED',
+      reason: 'read_failed',
+      stage: 'profile_settings',
+      causeName: 'TypeError',
+    });
+    expect(String(caught)).not.toContain('sk-live-secret-api-key-123456');
+    expect(String(caught)).not.toContain('top-secret');
   });
 });

@@ -254,6 +254,9 @@ describe('真实生产日志误判防护矩阵', () => {
     expect(withCode.id).toBe('config-storage');
 
     expect(hintIdFor('ConfigStorageReadError_ACU: 配置读取发现损坏，已停止覆盖写入，请恢复原始配置后重新加载。')).toBe('config-storage');
+    expect(hintIdFor('ConfigStorageReadError_ACU: 配置读取失败，已停止覆盖写入，请重试或重新加载。（stage=idb_open, cause=InvalidStateError）')).toBe('config-storage-read-failed');
+    expect(resolveErrorTextHint('配置读取失败（stage=idb_cursor）', 'CONFIG_STORAGE_READ_FAILED').id).toBe('config-storage-read-failed');
+    expect(resolveErrorTextHint('配置读取发现损坏（stage=config_parse）', 'CONFIG_STORAGE_READ_FAILED').id).toBe('config-storage');
     expect(hintIdFor('ConfigStorageWriteBlockedError_ACU: 已连接酒馆设置，但当前配置来自本浏览器的本地副本，已阻止写入以免覆盖酒馆中的配置')).toBe('config-storage');
     expect(resolveErrorTextHint('未找到全局配置记录，存储中仍有配置档：alpha。', 'CONFIG_PROFILE_RECOVERY_REQUIRED').id).toBe('config-storage');
   });
