@@ -71,9 +71,16 @@ import {
   sanitizeSettingsForProfileSave_ACU,
 } from '../../src/data/repositories/profile-repo';
 
+import {
+  _resetSettingsLoadReadinessForTests_ACU,
+  setSettingsStorageReadyForSave_ACU,
+} from '../../src/shared/settings-load-readiness';
+
 beforeEach(() => {
   vi.clearAllMocks();
   mockStore._clear();
+  _resetSettingsLoadReadinessForTests_ACU();
+  setSettingsStorageReadyForSave_ACU(true);
   // 重置 globalMeta
   globalMeta_ACU.version = 1;
   globalMeta_ACU.activeIsolationCode = '';

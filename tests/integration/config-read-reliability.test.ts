@@ -676,6 +676,40 @@ describe('步骤 1（J）配置读取可靠性：真实 tavern-storage + 真实�
     expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_CUSTOM_TEMPLATE_ACU)).toBe(false);
   });
 
+  it('场景 1d：旧版设置键因 IDB 失败读不到时，即使酒馆已有旧版模板且默认模板空白也不迁模板、不删旧键、不标已迁移', async () => {
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: false,
+      }),
+      [getProfileSettingsKey_ACU('')]: JSON.stringify({
+        dataIsolationCode: '',
+        apiPresets: [{ name: '现有预设' }],
+      }),
+      // 酒馆中默认模板为纯空白字符串（视为缺失，不会在阶段 1 触发 IDB 读失败），
+      // 旧版模板在酒馆中可见，而旧版设置键缺失且 IDB 失败导致 legacySettingsUnreadable=true
+      [getProfileTemplateKey_ACU('')]: '   ',
+      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: VALID_TEMPLATE_B,
+    });
+
+    const idb = createFakeIdbController([
+      [STORAGE_KEY_ALL_SETTINGS_ACU, JSON.stringify({ dataIsolationCode: 'old_tag', autoUpdateFrequency: 9 })],
+    ]);
+    idb.mode = 'open-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    expect(() => loadSettings_ACU()).not.toThrow();
+    expect(ns[getProfileTemplateKey_ACU('')]).toBe('   ');
+    expect(ns[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBe(VALID_TEMPLATE_B);
+    expect(globalMeta_ACU.migratedLegacySingleStore).toBe(false);
+    expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_ALL_SETTINGS_ACU)).toBe(false);
+    expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_CUSTOM_TEMPLATE_ACU)).toBe(false);
+  });
+
   it('场景 3c：预设库内容损坏时，upsert/delete 均阻止写入且保留损坏原文不被空库覆盖', async () => {
     const corruptPresetsRaw = '{"version":1,"presets":"not-an-object"';
     const { ns } = setupTavernNamespace({

@@ -2,6 +2,7 @@ import { defaultVectorMemoryConfig_ACU } from '../../shared/defaults';
 import { cleanChatName_ACU, normalizePositiveInteger_ACU } from '../../shared/utils';
 import { normalizeRerankBatchSize_ACU, VECTOR_RERANK_DEFAULT_BATCH_SIZE_ACU } from '../../data/gateways/vector-rerank-gateway';
 import { globalMeta_ACU, saveGlobalMeta_ACU } from '../../data/repositories/profile-repo';
+import { canPersistSettingsNow_ACU } from '../../shared/settings-load-readiness';
 import { currentChatFileIdentifier_ACU, settings_ACU } from '../runtime/state-manager';
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { saveSettings_ACU } from '../settings/settings-service';
@@ -282,7 +283,7 @@ export function getCurrentVectorMemoryConfig_ACU(): VectorMemoryConfig_ACU {
         const migrated = normalizeVectorMemoryConfig_ACU(profileConfig);
         globalMeta_ACU.vectorMemoryConfigGlobal = migrated;
         settings_ACU.vectorMemoryConfig = globalMeta_ACU.vectorMemoryConfigGlobal;
-        saveGlobalMeta_ACU();
+        if (canPersistSettingsNow_ACU()) saveGlobalMeta_ACU();
         return globalMeta_ACU.vectorMemoryConfigGlobal as VectorMemoryConfig_ACU;
     }
 
@@ -297,7 +298,7 @@ export function getCurrentVectorMemoryConfig_ACU(): VectorMemoryConfig_ACU {
     const migrated = normalizeVectorMemoryConfig_ACU(source);
     globalMeta_ACU.vectorMemoryConfigGlobal = migrated;
     settings_ACU.vectorMemoryConfig = globalMeta_ACU.vectorMemoryConfigGlobal;
-    saveGlobalMeta_ACU();
+    if (canPersistSettingsNow_ACU()) saveGlobalMeta_ACU();
     return globalMeta_ACU.vectorMemoryConfigGlobal as VectorMemoryConfig_ACU;
 }
 
@@ -533,18 +534,24 @@ export function isVectorMemoryEnabled_ACU(configInput?: any): boolean {
 export function setSummaryVectorIndexRollingDeltaEnabled_ACU(
     enabled: boolean,
     foldThreshold?: number,
-): { enabled: boolean; foldThreshold: number } {
+): { saved: boolean; enabled: boolean; foldThreshold: number } {
     const config = getCurrentVectorMemoryConfig_ACU();
+    const previousEnabled = config.summaryIndexRollingDeltaEnabled;
+    const previousFoldThreshold = config.summaryIndexRollingDeltaFoldThreshold;
     config.summaryIndexRollingDeltaEnabled = enabled === true;
     if (foldThreshold != null && Number.isFinite(Number(foldThreshold)) && Number(foldThreshold) >= 1) {
         config.summaryIndexRollingDeltaFoldThreshold = Math.floor(Number(foldThreshold));
     }
-    saveGlobalMeta_ACU();
-    const status = {
+    const saved = saveGlobalMeta_ACU();
+    if (!saved) {
+        config.summaryIndexRollingDeltaEnabled = previousEnabled;
+        config.summaryIndexRollingDeltaFoldThreshold = previousFoldThreshold;
+    }
+    return {
+        saved,
         enabled: config.summaryIndexRollingDeltaEnabled === true,
         foldThreshold: Math.max(1, Math.floor(Number(config.summaryIndexRollingDeltaFoldThreshold) || 15)),
     };
-    return status;
 }
 
 try {

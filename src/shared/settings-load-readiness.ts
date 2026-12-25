@@ -36,6 +36,18 @@ const templateReadFailedCodes_ACU = new Map<string, ProfileTemplateReadFailureRe
 const settledSubscribers_ACU = new Set<() => void>();
 const readinessSubscribers_ACU = new Set<(snapshot: SettingsLoadReadinessSnapshot_ACU) => void>();
 
+export type GlobalMetaWriteGateHandler_ACU = () => boolean;
+let globalMetaWriteGateHandler_ACU: GlobalMetaWriteGateHandler_ACU | null = null;
+
+/** 由 service 层单向注册全局元信息写入门禁（避免 data 层反向依赖 service 层）。 */
+export function setGlobalMetaWriteGateHandler_ACU(handler: GlobalMetaWriteGateHandler_ACU | null): void {
+  globalMetaWriteGateHandler_ACU = handler;
+}
+
+export function getGlobalMetaWriteGateHandler_ACU(): GlobalMetaWriteGateHandler_ACU | null {
+  return globalMetaWriteGateHandler_ACU;
+}
+
 function normalizeTemplateCode_ACU(code?: string): string {
   return typeof code === 'string' ? code.trim() : '';
 }

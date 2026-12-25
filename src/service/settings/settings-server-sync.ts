@@ -25,6 +25,16 @@ import * as tavernStorage_ACU from '../../data/storage/tavern-storage';
 /** 服务器核对发现冲突时给用户的可见提醒文案。 */
 export const SERVER_CONFLICT_NOTICE_TEXT_ACU = '服务器上已有数据库配置，当前页面可能未加载完整，已阻止默认配置覆盖，请确认或刷新页面';
 
+export type BaselineKeyEntry_ACU =
+  | { status: 'missing' }
+  | { status: 'present'; raw: unknown }
+  | { status: 'read_failed'; error?: string };
+
+export type BaselineKeysSnapshot_ACU =
+  | { status: 'unsupported' }
+  | { status: 'present'; keys: string[] }
+  | { status: 'read_failed'; error?: string };
+
 export interface SettingsLoadBaseline_ACU {
   loadEpoch: number;
   backend: 'tavern' | 'local';
@@ -38,12 +48,12 @@ export interface SettingsLoadBaseline_ACU {
   globalMetaRaw: string | null;
   profileSettingsRaw: string | null;
   profileTemplateRaw: string | null;
-  templatePresetsRaw: string | null;
-  legacySettingsRaw: string | null;
-  legacyTemplateRaw: string | null;
   canEnumerateProfileKeys: boolean;
   knownProfileKeys: string[];
-  knownProfileRaws: Record<string, string | null>;
+  /** 统一三态基线表：记录所有已关注插件键在加载时的缺失/存在/读取失败状态。 */
+  keyEntries: Record<string, BaselineKeyEntry_ACU>;
+  /** 配置档键列表枚举三态：unsupported / present / read_failed。 */
+  profileKeysSnapshot: BaselineKeysSnapshot_ACU;
 }
 
 export type ServerNamespaceFetchResult_ACU =
@@ -54,7 +64,7 @@ export type ServerConflictCheckResult_ACU =
   | { conflict: false }
   | {
       conflict: true;
-      reason: 'server_has_settings' | 'server_newer_settings';
+      reason: 'server_has_settings' | 'server_newer_settings' | 'baseline_read_failed';
       message: string;
     };
 
@@ -87,6 +97,7 @@ export type ServerSettingsFetcher_ACU = () => Promise<ServerNamespaceFetchResult
 
 let loadEpochCounter_ACU = 0;
 let currentBaseline_ACU: SettingsLoadBaseline_ACU | null = null;
+let currentBaselineStore_ACU: any = null;
 let verifiedLoadEpoch_ACU: number | null = null;
 let verifiedServerEmpty_ACU = true;
 let lastVerificationState_ACU: SettingsFirstWriteServerCheckState_ACU = 'not_required';
@@ -175,36 +186,224 @@ function readLoadedWrittenAtSafe_ACU(): number | null {
     'getLoadedTavernSettingsWrittenAt_ACU',
     null,
   );
+  let loaded: number | null = null;
   if (typeof getter === 'function') {
     try {
       const value = getter();
-      return typeof value === 'number' && Number.isFinite(value) ? value : null;
+      loaded = typeof value === 'number' && Number.isFinite(value) ? value : null;
     } catch {
-      return null;
+      loaded = null;
     }
+  }
+  if (loaded === null) return null;
+  const nsGetter = readOptionalExport_ACU<(() => any) | null>(
+    tavernStorage_ACU as any,
+    'getTavernSettingsNamespace_ACU',
+    null,
+  );
+  if (typeof nsGetter === 'function') {
+    try {
+      const localNs = nsGetter();
+      const currentNsWrittenAt = readWrittenAtSafe_ACU(localNs);
+      if (currentNsWrittenAt > loaded) return currentNsWrittenAt;
+    } catch {
+      // ignore
+    }
+  }
+  return loaded;
+}
+
+function readBaselineKeyEntry_ACU(store: any, key: string, isTemplateKey = false): BaselineKeyEntry_ACU {
+  if (!store || typeof store.getItem !== 'function') {
+    return { status: 'missing' };
+  }
+  try {
+    const raw = store.getItem(key);
+    if (raw === null || raw === undefined) return { status: 'missing' };
+    if (isTemplateKey && typeof raw === 'string' && raw.trim().length === 0) {
+      return { status: 'missing' };
+    }
+    return { status: 'present', raw };
+  } catch (error) {
+    return {
+      status: 'read_failed',
+      error: error instanceof Error ? error.name : 'Error',
+    };
+  }
+}
+
+function readServerKeyEntry_ACU(
+  ns: Record<string, unknown>,
+  key: string,
+  isTemplateKey = false,
+): { status: 'missing' } | { status: 'present'; raw: unknown } {
+  if (!Object.prototype.hasOwnProperty.call(ns, key)) return { status: 'missing' };
+  const raw = ns[key];
+  if (raw === null || raw === undefined) return { status: 'missing' };
+  if (isTemplateKey && typeof raw === 'string' && raw.trim().length === 0) {
+    return { status: 'missing' };
+  }
+  return { status: 'present', raw };
+}
+
+function readBaselineProfileKeys_ACU(store: any): BaselineKeysSnapshot_ACU {
+  if (typeof store?.keys !== 'function') {
+    return { status: 'unsupported' };
+  }
+  const profilePrefix = getProfilePrefix_ACU();
+  try {
+    const keys = (store.keys() as unknown[])
+      .filter((key): key is string => typeof key === 'string' && key.startsWith(profilePrefix))
+      .sort();
+    return { status: 'present', keys };
+  } catch (error) {
+    return {
+      status: 'read_failed',
+      error: error instanceof Error ? error.name : 'Error',
+    };
+  }
+}
+
+function parseComparableValue_ACU(raw: unknown): { ok: true; value: unknown } | { ok: false } {
+  if (typeof raw === 'string') {
+    try {
+      return { ok: true, value: JSON.parse(raw) };
+    } catch {
+      return { ok: false };
+    }
+  }
+  return { ok: true, value: raw };
+}
+
+function deepEqualCanonical_ACU(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
+    return false;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!deepEqualCanonical_ACU(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  const leftObj = left as Record<string, unknown>;
+  const rightObj = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftObj).filter((k) => leftObj[k] !== undefined);
+  const rightKeys = Object.keys(rightObj).filter((k) => rightObj[k] !== undefined);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(rightObj, key)) return false;
+    if (!deepEqualCanonical_ACU(leftObj[key], rightObj[key])) return false;
+  }
+  return true;
+}
+
+/** 本地与服务器两侧统一的持久化值等价比较：字符串与等价对象视为相同。 */
+function arePersistedValuesEquivalent_ACU(localRaw: unknown, serverRaw: unknown): boolean {
+  if (localRaw === serverRaw) return true;
+  const parsedLocal = parseComparableValue_ACU(localRaw);
+  const parsedServer = parseComparableValue_ACU(serverRaw);
+  if (!parsedLocal.ok || !parsedServer.ok) return false;
+  return deepEqualCanonical_ACU(parsedLocal.value, parsedServer.value);
+}
+
+function extractRawStringProjection_ACU(entry: BaselineKeyEntry_ACU | undefined): string | null {
+  if (!entry || entry.status !== 'present') return null;
+  return typeof entry.raw === 'string' ? entry.raw : null;
+}
+
+function hasBaselineReadFailure_ACU(baseline: SettingsLoadBaseline_ACU): boolean {
+  if (baseline.profileKeysSnapshot.status === 'read_failed') return true;
+  return Object.values(baseline.keyEntries).some((entry) => entry.status === 'read_failed');
+}
+
+function sampleBaselineEntries_ACU(
+  store: any,
+  activeCode: string,
+  missingFlags: {
+    globalMetaMissing: boolean;
+    profileSettingsMissing: boolean;
+    profileTemplateMissing: boolean;
+  },
+): {
+  profileKeysSnapshot: BaselineKeysSnapshot_ACU;
+  keyEntries: Record<string, BaselineKeyEntry_ACU>;
+} {
+  const globalMetaKey = getGlobalMetaKey_ACU();
+  const settingsKey = getProfileSettingsKeySafe_ACU(activeCode);
+  const templateKey = getProfileTemplateKeySafe_ACU(activeCode);
+  const profileKeysSnapshot = readBaselineProfileKeys_ACU(store);
+  const keyEntries: Record<string, BaselineKeyEntry_ACU> = {
+    [globalMetaKey]: missingFlags.globalMetaMissing
+      ? { status: 'missing' }
+      : readBaselineKeyEntry_ACU(store, globalMetaKey, false),
+    [settingsKey]: missingFlags.profileSettingsMissing
+      ? { status: 'missing' }
+      : readBaselineKeyEntry_ACU(store, settingsKey, false),
+    [templateKey]: missingFlags.profileTemplateMissing
+      ? { status: 'missing' }
+      : readBaselineKeyEntry_ACU(store, templateKey, true),
+    [getTemplatePresetsKey_ACU()]: readBaselineKeyEntry_ACU(store, getTemplatePresetsKey_ACU(), false),
+    [getAllSettingsKey_ACU()]: readBaselineKeyEntry_ACU(store, getAllSettingsKey_ACU(), false),
+    [getCustomTemplateKey_ACU()]: readBaselineKeyEntry_ACU(store, getCustomTemplateKey_ACU(), true),
+  };
+  if (profileKeysSnapshot.status === 'present') {
+    for (const key of profileKeysSnapshot.keys) {
+      if (Object.prototype.hasOwnProperty.call(keyEntries, key)) continue;
+      keyEntries[key] = readBaselineKeyEntry_ACU(store, key, key.endsWith('__template'));
+    }
+  }
+  return { profileKeysSnapshot, keyEntries };
+}
+
+function cloneBaselineKeyEntries_ACU(entries: Record<string, BaselineKeyEntry_ACU>): Record<string, BaselineKeyEntry_ACU> {
+  const cloned: Record<string, BaselineKeyEntry_ACU> = {};
+  for (const [key, entry] of Object.entries(entries)) {
+    cloned[key] = { ...entry };
+  }
+  return cloned;
+}
+
+function resolveCurrentConfigStoreForRefresh_ACU(): any {
+  if (currentBaselineStore_ACU) return currentBaselineStore_ACU;
+  const getter = readOptionalExport_ACU<(() => any) | null>(
+    tavernStorage_ACU as any,
+    'getConfigStorage_ACU',
+    null,
+  );
+  if (typeof getter === 'function') {
+    try { return getter(); } catch { return null; }
   }
   return null;
 }
 
-function readOptionalStoreRaw_ACU(store: any, key: string): string | null {
-  try {
-    const raw = store?.getItem?.(key);
-    return typeof raw === 'string' ? raw : null;
-  } catch {
-    return null;
+/** 重试时重新读取本地基线：存储读取恢复后可解除读失败阻断，避免永久锁死。 */
+function refreshBaselineEntriesIfReadFailed_ACU(baseline: SettingsLoadBaseline_ACU): SettingsLoadBaseline_ACU {
+  if (!hasBaselineReadFailure_ACU(baseline)) return baseline;
+  const store = resolveCurrentConfigStoreForRefresh_ACU();
+  const { profileKeysSnapshot, keyEntries } = sampleBaselineEntries_ACU(store, baseline.activeCode, {
+    globalMetaMissing: baseline.globalMetaMissing,
+    profileSettingsMissing: baseline.profileSettingsMissing,
+    profileTemplateMissing: baseline.profileTemplateMissing,
+  });
+  const globalMetaKey = getGlobalMetaKey_ACU();
+  const settingsKey = getProfileSettingsKeySafe_ACU(baseline.activeCode);
+  const templateKey = getProfileTemplateKeySafe_ACU(baseline.activeCode);
+  const updated: SettingsLoadBaseline_ACU = {
+    ...baseline,
+    globalMetaRaw: extractRawStringProjection_ACU(keyEntries[globalMetaKey]),
+    profileSettingsRaw: extractRawStringProjection_ACU(keyEntries[settingsKey]),
+    profileTemplateRaw: extractRawStringProjection_ACU(keyEntries[templateKey]),
+    canEnumerateProfileKeys: profileKeysSnapshot.status === 'present',
+    knownProfileKeys: profileKeysSnapshot.status === 'present' ? [...profileKeysSnapshot.keys] : [],
+    keyEntries,
+    profileKeysSnapshot,
+  };
+  if (currentBaseline_ACU && currentBaseline_ACU.loadEpoch === baseline.loadEpoch) {
+    currentBaseline_ACU = updated;
   }
-}
-
-function readKnownProfileKeys_ACU(store: any): string[] {
-  if (typeof store?.keys !== 'function') return [];
-  const profilePrefix = getProfilePrefix_ACU();
-  try {
-    return (store.keys() as unknown[])
-      .filter((key): key is string => typeof key === 'string' && key.startsWith(profilePrefix))
-      .sort();
-  } catch {
-    return [];
-  }
+  return updated;
 }
 
 function hasOwnPresentValue_ACU(ns: Record<string, unknown>, key: string): boolean {
@@ -254,12 +453,14 @@ export function recordSettingsLoadBaseline_ACU(params: {
 }): SettingsLoadBaseline_ACU {
   const loadEpoch = ++loadEpochCounter_ACU;
   const loadedFromDefaults = params.globalMetaMissing || params.profileSettingsMissing;
-  const canEnumerateProfileKeys = typeof params.store?.keys === 'function';
-  const knownProfileKeys = readKnownProfileKeys_ACU(params.store);
-  const knownProfileRaws: Record<string, string | null> = {};
-  for (const key of knownProfileKeys) {
-    knownProfileRaws[key] = readOptionalStoreRaw_ACU(params.store, key);
-  }
+  const { profileKeysSnapshot, keyEntries } = sampleBaselineEntries_ACU(params.store, params.activeCode, {
+    globalMetaMissing: params.globalMetaMissing,
+    profileSettingsMissing: params.profileSettingsMissing,
+    profileTemplateMissing: params.profileTemplateMissing,
+  });
+  const globalMetaKey = getGlobalMetaKey_ACU();
+  const settingsKey = getProfileSettingsKeySafe_ACU(params.activeCode);
+  const templateKey = getProfileTemplateKeySafe_ACU(params.activeCode);
   const baseline: SettingsLoadBaseline_ACU = {
     loadEpoch,
     backend: params.backend,
@@ -269,22 +470,17 @@ export function recordSettingsLoadBaseline_ACU(params: {
     profileTemplateMissing: params.profileTemplateMissing,
     loadedFromDefaults,
     loadedWrittenAt: params.backend === 'tavern' ? readLoadedWrittenAtSafe_ACU() : null,
-    globalMetaRaw: params.globalMetaMissing ? null : readOptionalStoreRaw_ACU(params.store, getGlobalMetaKey_ACU()),
-    profileSettingsRaw: params.profileSettingsMissing
-      ? null
-      : readOptionalStoreRaw_ACU(params.store, getProfileSettingsKeySafe_ACU(params.activeCode)),
-    profileTemplateRaw: params.profileTemplateMissing
-      ? null
-      : readOptionalStoreRaw_ACU(params.store, getProfileTemplateKeySafe_ACU(params.activeCode)),
-    templatePresetsRaw: readOptionalStoreRaw_ACU(params.store, getTemplatePresetsKey_ACU()),
-    legacySettingsRaw: readOptionalStoreRaw_ACU(params.store, getAllSettingsKey_ACU()),
-    legacyTemplateRaw: readOptionalStoreRaw_ACU(params.store, getCustomTemplateKey_ACU()),
-    canEnumerateProfileKeys,
-    knownProfileKeys,
-    knownProfileRaws,
+    globalMetaRaw: extractRawStringProjection_ACU(keyEntries[globalMetaKey]),
+    profileSettingsRaw: extractRawStringProjection_ACU(keyEntries[settingsKey]),
+    profileTemplateRaw: extractRawStringProjection_ACU(keyEntries[templateKey]),
+    canEnumerateProfileKeys: profileKeysSnapshot.status === 'present',
+    knownProfileKeys: profileKeysSnapshot.status === 'present' ? [...profileKeysSnapshot.keys] : [],
+    keyEntries,
+    profileKeysSnapshot,
   };
 
   currentBaseline_ACU = baseline;
+  currentBaselineStore_ACU = params.store ?? null;
   verifiedLoadEpoch_ACU = null;
   verifiedServerEmpty_ACU = true;
   inFlightVerification_ACU = null;
@@ -303,7 +499,10 @@ export function getCurrentSettingsLoadBaseline_ACU(): SettingsLoadBaseline_ACU |
     ? {
         ...currentBaseline_ACU,
         knownProfileKeys: [...currentBaseline_ACU.knownProfileKeys],
-        knownProfileRaws: { ...currentBaseline_ACU.knownProfileRaws },
+        keyEntries: cloneBaselineKeyEntries_ACU(currentBaseline_ACU.keyEntries),
+        profileKeysSnapshot: currentBaseline_ACU.profileKeysSnapshot.status === 'present'
+          ? { status: 'present', keys: [...currentBaseline_ACU.profileKeysSnapshot.keys] }
+          : { ...currentBaseline_ACU.profileKeysSnapshot },
       }
     : null;
 }
@@ -541,6 +740,13 @@ export function inspectServerNamespaceConflict_ACU(
   serverResult: ServerNamespaceFetchResult_ACU,
   baseline: SettingsLoadBaseline_ACU,
 ): ServerConflictCheckResult_ACU {
+  if (hasBaselineReadFailure_ACU(baseline)) {
+    return {
+      conflict: true,
+      reason: 'baseline_read_failed',
+      message: '本地配置基线读取失败，无法确认是否会覆盖服务器配置，已阻止写入。',
+    };
+  }
   if (serverResult.status === 'empty' || !serverResult.namespace) {
     return { conflict: false };
   }
@@ -549,91 +755,70 @@ export function inspectServerNamespaceConflict_ACU(
   const globalMetaKey = getGlobalMetaKey_ACU();
   const settingsKey = getProfileSettingsKeySafe_ACU(baseline.activeCode);
   const templateKey = getProfileTemplateKeySafe_ACU(baseline.activeCode);
+  const templatePresetsKey = getTemplatePresetsKey_ACU();
+  const allSettingsKey = getAllSettingsKey_ACU();
+  const customTemplateKey = getCustomTemplateKey_ACU();
 
-  if (baseline.globalMetaMissing) {
-    const compareServerKeyAgainstLoaded_ACU = (
-      key: string,
-      loadedRaw: string | null,
-      isTemplateKey = false,
-    ): ServerConflictCheckResult_ACU | null => {
-      const presentOnServer = isTemplateKey
-        ? hasNonEmptyTemplateValue_ACU(ns, key)
-        : hasOwnPresentValue_ACU(ns, key);
-      if (!presentOnServer) return null;
-      if (loadedRaw === null) {
-        return {
-          conflict: true,
-          reason: 'server_has_settings',
-          message: '检测到服务器已存在数据库插件配置，已阻止默认配置覆盖并重新加载服务器配置。',
-        };
-      }
-      if (ns[key] !== loadedRaw) {
-        return {
-          conflict: true,
-          reason: 'server_newer_settings',
-          message: '检测到服务器数据库插件配置与当前页面加载时不一致，已阻止覆盖并重新加载服务器配置。',
-        };
-      }
-      return null;
-    };
+  const compareServerKey_ACU = (
+    key: string,
+    isTemplateKey = false,
+  ): ServerConflictCheckResult_ACU | null => {
+    const serverEntry = readServerKeyEntry_ACU(ns, key, isTemplateKey);
+    if (serverEntry.status === 'missing') return null;
 
-    const fixedKeyChecks: Array<[string, string | null, boolean]> = [
-      [globalMetaKey, null, false],
-      [settingsKey, baseline.profileSettingsRaw, false],
-      [templateKey, baseline.profileTemplateRaw, true],
-      [getTemplatePresetsKey_ACU(), baseline.templatePresetsRaw, false],
-      [getAllSettingsKey_ACU(), baseline.legacySettingsRaw, false],
-      [getCustomTemplateKey_ACU(), baseline.legacyTemplateRaw, true],
-    ];
-    for (const [key, loadedRaw, isTemplateKey] of fixedKeyChecks) {
-      const mismatch = compareServerKeyAgainstLoaded_ACU(key, loadedRaw, isTemplateKey);
-      if (mismatch) return mismatch;
+    const localEntry: BaselineKeyEntry_ACU = Object.prototype.hasOwnProperty.call(baseline.keyEntries, key)
+      ? baseline.keyEntries[key]
+      : { status: 'missing' };
+
+    if (localEntry.status === 'read_failed') {
+      return {
+        conflict: true,
+        reason: 'baseline_read_failed',
+        message: '本地配置基线读取失败，无法确认是否会覆盖服务器配置，已阻止写入。',
+      };
     }
-
-    const serverProfileKeys = listProfileKeysInNamespace_ACU(ns);
-    for (const key of serverProfileKeys) {
-      if (key === settingsKey || key === templateKey) continue;
-      const isTemplateKey = key.endsWith('__template');
-      const loadedRaw = baseline.canEnumerateProfileKeys && Object.prototype.hasOwnProperty.call(baseline.knownProfileRaws, key)
-        ? baseline.knownProfileRaws[key]
-        : null;
-      const mismatch = compareServerKeyAgainstLoaded_ACU(key, loadedRaw, isTemplateKey);
-      if (mismatch) return mismatch;
-    }
-  }
-
-  if (
-    baseline.profileSettingsMissing
-    && (hasOwnPresentValue_ACU(ns, settingsKey) || hasOwnPresentValue_ACU(ns, getAllSettingsKey_ACU()))
-  ) {
-    return {
-      conflict: true,
-      reason: 'server_has_settings',
-      message: '检测到服务器已存在当前配置档设置，已阻止默认配置覆盖并重新加载服务器配置。',
-    };
-  }
-
-  if (
-    baseline.profileTemplateMissing
-    && (hasNonEmptyTemplateValue_ACU(ns, templateKey) || hasNonEmptyTemplateValue_ACU(ns, getCustomTemplateKey_ACU()))
-  ) {
-    return {
-      conflict: true,
-      reason: 'server_has_settings',
-      message: '检测到服务器已存在当前配置档表格模板，已阻止默认配置覆盖并重新加载服务器配置。',
-    };
-  }
-
-  if (baseline.loadedFromDefaults && baseline.canEnumerateProfileKeys) {
-    const knownSet = new Set(baseline.knownProfileKeys);
-    const serverProfileKeys = listProfileKeysInNamespace_ACU(ns);
-    if (serverProfileKeys.some((key) => !knownSet.has(key))) {
+    if (localEntry.status === 'missing') {
       return {
         conflict: true,
         reason: 'server_has_settings',
-        message: '检测到服务器已存在其他设备的配置档，已阻止默认配置覆盖并重新加载服务器配置。',
+        message: '检测到服务器已存在数据库插件配置，已阻止默认配置覆盖并重新加载服务器配置。',
       };
     }
+    if (!arePersistedValuesEquivalent_ACU(localEntry.raw, serverEntry.raw)) {
+      return {
+        conflict: true,
+        reason: 'server_newer_settings',
+        message: '检测到服务器数据库插件配置与当前页面加载时不一致，已阻止覆盖并重新加载服务器配置。',
+      };
+    }
+    return null;
+  };
+
+  const keysToCheck: Array<[string, boolean]> = [
+    [globalMetaKey, false],
+    [settingsKey, false],
+    [templateKey, true],
+  ];
+  if (baseline.globalMetaMissing) {
+    keysToCheck.push(
+      [templatePresetsKey, false],
+      [allSettingsKey, false],
+      [customTemplateKey, true],
+    );
+  } else {
+    if (baseline.profileSettingsMissing) keysToCheck.push([allSettingsKey, false]);
+    if (baseline.profileTemplateMissing) keysToCheck.push([customTemplateKey, true]);
+  }
+  if (baseline.globalMetaMissing || baseline.loadedFromDefaults) {
+    for (const key of listProfileKeysInNamespace_ACU(ns)) {
+      if (key === settingsKey || key === templateKey) continue;
+      keysToCheck.push([key, key.endsWith('__template')]);
+    }
+  }
+
+  for (const [key, isTemplateKey] of keysToCheck) {
+    const mismatch = compareServerKey_ACU(key, isTemplateKey);
+    if (mismatch) return mismatch;
   }
 
   const serverWrittenAt = readWrittenAtSafe_ACU(ns);
@@ -646,30 +831,6 @@ export function inspectServerNamespaceConflict_ACU(
       conflict: true,
       reason: 'server_newer_settings',
       message: '检测到服务器设置已被其他设备更新，已阻止旧状态覆盖并重新加载服务器配置。',
-    };
-  }
-
-  if (baseline.globalMetaRaw !== null && ns[globalMetaKey] !== baseline.globalMetaRaw) {
-    return {
-      conflict: true,
-      reason: 'server_newer_settings',
-      message: '检测到服务器全局配置已被其他设备修改，已阻止覆盖并重新加载服务器配置。',
-    };
-  }
-
-  if (baseline.profileSettingsRaw !== null && ns[settingsKey] !== baseline.profileSettingsRaw) {
-    return {
-      conflict: true,
-      reason: 'server_newer_settings',
-      message: '检测到服务器当前配置档已被其他设备修改，已阻止覆盖并重新加载服务器配置。',
-    };
-  }
-
-  if (baseline.profileTemplateRaw !== null && ns[templateKey] !== baseline.profileTemplateRaw) {
-    return {
-      conflict: true,
-      reason: 'server_newer_settings',
-      message: '检测到服务器表格模板已被其他设备修改，已阻止覆盖并重新加载服务器配置。',
     };
   }
 
@@ -727,14 +888,27 @@ export function verifyServerSettingsBeforeFirstWrite_ACU(options: {
   setSettingsServerCheckState_ACU('checking', null);
   logDebug_ACU(`[设置核对] 首次写入前向服务器核对权威设置（epoch=${startEpoch}, code=${baseline.activeCode || '(default)'}）...`);
 
+  let settled = false;
   const run = (async (): Promise<ServerSettingsVerificationResult_ACU> => {
     try {
+      const activeBaseline = refreshBaselineEntriesIfReadFailed_ACU(baseline);
+      if (hasBaselineReadFailure_ACU(activeBaseline)) {
+        const message = '本地配置基线读取失败，无法确认是否会覆盖服务器配置，已阻止写入，请重试。';
+        if (currentBaseline_ACU && currentBaseline_ACU.loadEpoch === startEpoch) {
+          lastVerificationState_ACU = 'error';
+          lastVerificationError_ACU = message;
+          setSettingsServerCheckState_ACU('error', message);
+        }
+        logError_ACU('[设置核对] 本地配置基线存在读取失败项，已保持写入阻止。');
+        return { status: 'error', error: message };
+      }
+
       const serverResult = await fetchServerAcuSettingsNamespace_ACU();
       if (!currentBaseline_ACU || currentBaseline_ACU.loadEpoch !== startEpoch) {
         return { status: 'stale' };
       }
 
-      const check = inspectServerNamespaceConflict_ACU(serverResult, baseline);
+      const check = inspectServerNamespaceConflict_ACU(serverResult, activeBaseline);
       if (!check.conflict) {
         verifiedLoadEpoch_ACU = startEpoch;
         verifiedServerEmpty_ACU = serverResult.status === 'empty';
@@ -744,6 +918,12 @@ export function verifyServerSettingsBeforeFirstWrite_ACU(options: {
         logDebug_ACU(`[设置核对] 服务器核对通过（empty=${verifiedServerEmpty_ACU}），允许写入。`);
         try { options.onSettled?.(); } catch { /* ignore */ }
         return { status: 'verified', serverEmpty: verifiedServerEmpty_ACU };
+      }
+      if (check.reason === 'baseline_read_failed') {
+        lastVerificationState_ACU = 'error';
+        lastVerificationError_ACU = check.message;
+        setSettingsServerCheckState_ACU('error', check.message);
+        return { status: 'error', error: check.message };
       }
 
       const hydrated = serverResult.namespace
@@ -784,13 +964,16 @@ export function verifyServerSettingsBeforeFirstWrite_ACU(options: {
       logError_ACU('[设置核对] 向服务器核对现有设置失败，已保持写入阻止:', message);
       return { status: 'error', error: message };
     } finally {
+      settled = true;
       if (inFlightVerification_ACU?.epoch === startEpoch) {
         inFlightVerification_ACU = null;
       }
     }
   })();
 
-  inFlightVerification_ACU = { epoch: startEpoch, promise: run };
+  if (!settled) {
+    inFlightVerification_ACU = { epoch: startEpoch, promise: run };
+  }
   return run;
 }
 
@@ -809,6 +992,7 @@ export function markSettingsFirstWriteCommitted_ACU(): void {
 /** 仅供测试/内部门禁重置：清空服务器核对基线状态。 */
 export function resetServerWriteVerificationState_ACU(): void {
   currentBaseline_ACU = null;
+  currentBaselineStore_ACU = null;
   verifiedLoadEpoch_ACU = null;
   verifiedServerEmpty_ACU = true;
   lastVerificationState_ACU = 'not_required';

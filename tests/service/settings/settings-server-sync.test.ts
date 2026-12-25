@@ -359,6 +359,127 @@ describe('inspectServerNamespaceConflict_ACU', () => {
       },
     }, noKeysBaseline)).toMatchObject({ conflict: true, reason: 'server_has_settings' });
   });
+
+  it('本地与服务器两侧采用统一等价比较：字符串与等价对象视为相同，不等对象判冲突', () => {
+    const settingsKey = getProfileSettingsKey_ACU('');
+    const templateKey = getProfileTemplateKey_ACU('');
+    const presetsKey = STORAGE_KEY_TEMPLATE_PRESETS_ACU;
+    mockGetLoadedWrittenAt.mockReturnValue(null);
+    const store = makeMockStore({
+      [settingsKey]: '{"b":2,"a":1}',
+      [templateKey]: '{"mate":{"version":1,"type":"chatSheets"},"sheet_0":{"name":"表"}}',
+      [presetsKey]: '{"presets":{"P":{"updatedAt":1}},"version":1}',
+    });
+    const baseline = recordSettingsLoadBaseline_ACU({
+      store,
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: false,
+      profileTemplateMissing: false,
+    });
+
+    // 等价对象（键顺序不同、类型为 object 而非 string）视为相同，不误报冲突
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [settingsKey]: { a: 1, b: 2 },
+        [templateKey]: { sheet_0: { name: '表' }, mate: { type: 'chatSheets', version: 1 } },
+        [presetsKey]: { version: 1, presets: { P: { updatedAt: 1 } } },
+      },
+    }, baseline)).toEqual({ conflict: false });
+
+    // 内容不同对象立即判冲突
+    expect(inspectServerNamespaceConflict_ACU({
+      status: 'present',
+      namespace: {
+        [settingsKey]: { a: 1, b: 99 },
+        [templateKey]: { sheet_0: { name: '表' }, mate: { type: 'chatSheets', version: 1 } },
+        [presetsKey]: { version: 1, presets: { P: { updatedAt: 1 } } },
+      },
+    }, baseline)).toMatchObject({ conflict: true, reason: 'server_newer_settings' });
+  });
+
+  it('基线任一键或键列表读取失败时不放行；存储恢复后重试自动重读基线并正常放行保存', async () => {
+    const settingsKey = getProfileSettingsKey_ACU('');
+    const templateKey = getProfileTemplateKey_ACU('');
+    const presetsKey = STORAGE_KEY_TEMPLATE_PRESETS_ACU;
+    const rawSettings = '{"autoUpdateEnabled":true}';
+    const rawTemplate = '{"mate":{"type":"chatSheets"},"sheet_0":{}}';
+    const rawPresets = '{"version":1,"presets":{"A":{}}}';
+
+    let failPresetsRead = true;
+    let failKeysEnum = false;
+    const map = new Map<string, string>([
+      [settingsKey, rawSettings],
+      [templateKey, rawTemplate],
+      [presetsKey, rawPresets],
+    ]);
+    const flakyStore: any = {
+      _isTavern: true,
+      getItem: vi.fn((key: string) => {
+        if (failPresetsRead && key === presetsKey) throw new Error('idb-read-error');
+        return map.has(key) ? map.get(key)! : null;
+      }),
+      keys: vi.fn(() => {
+        if (failKeysEnum) throw new Error('keys-enum-error');
+        return [...map.keys()];
+      }),
+    };
+
+    const baseline1 = recordSettingsLoadBaseline_ACU({
+      store: flakyStore,
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: false,
+      profileTemplateMissing: false,
+    });
+
+    const serverNs = {
+      [settingsKey]: rawSettings,
+      [templateKey]: rawTemplate,
+      [presetsKey]: rawPresets,
+    };
+    _setServerSettingsFetcherForTests_ACU(vi.fn(async () => ({ status: 'present' as const, namespace: serverNs })));
+
+    // 1) 单键读取失败：不放行
+    expect(inspectServerNamespaceConflict_ACU({ status: 'present', namespace: serverNs }, baseline1)).toMatchObject({
+      conflict: true,
+    });
+    const blockedRes = await verifyServerSettingsBeforeFirstWrite_ACU();
+    expect(blockedRes.status).toBe('error');
+    expect(evaluateFirstWriteServerGate_ACU(flakyStore)).toMatchObject({
+      allow: false,
+      code: 'server_check_failed',
+      shouldStartCheck: true,
+    });
+
+    // 2) 存储恢复后重试：自动重新读取基线，核对通过并放行（不永久锁死）
+    failPresetsRead = false;
+    const recoveredRes = await verifyServerSettingsBeforeFirstWrite_ACU();
+    expect(recoveredRes).toEqual({ status: 'verified', serverEmpty: false });
+    expect(evaluateFirstWriteServerGate_ACU(flakyStore)).toEqual({ allow: true });
+
+    // 3) 键列表读取失败：同样不放行；恢复后重试能放行
+    failKeysEnum = true;
+    const baseline2 = recordSettingsLoadBaseline_ACU({
+      store: flakyStore,
+      backend: 'tavern',
+      activeCode: '',
+      globalMetaMissing: true,
+      profileSettingsMissing: false,
+      profileTemplateMissing: false,
+    });
+    expect(inspectServerNamespaceConflict_ACU({ status: 'present', namespace: serverNs }, baseline2)).toMatchObject({
+      conflict: true,
+    });
+    expect((await verifyServerSettingsBeforeFirstWrite_ACU()).status).toBe('error');
+
+    failKeysEnum = false;
+    expect(await verifyServerSettingsBeforeFirstWrite_ACU()).toEqual({ status: 'verified', serverEmpty: false });
+    expect(evaluateFirstWriteServerGate_ACU(flakyStore)).toEqual({ allow: true });
+  });
 });
 
 describe('verifyServerSettingsBeforeFirstWrite_ACU 与就绪状态机', () => {

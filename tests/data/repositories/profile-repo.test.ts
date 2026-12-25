@@ -62,9 +62,18 @@ import {
   wasGlobalMetaMissingOnLoad_ACU,
 } from '../../../src/data/repositories/profile-repo';
 
+import {
+  _resetSettingsLoadReadinessForTests_ACU,
+  setSettingsLoadedFromDefaults_ACU,
+  setSettingsServerCheckState_ACU,
+  setSettingsStorageReadyForSave_ACU,
+} from '../../../src/shared/settings-load-readiness';
+
 beforeEach(() => {
   vi.clearAllMocks();
   mockStore._clear();
+  _resetSettingsLoadReadinessForTests_ACU();
+  setSettingsStorageReadyForSave_ACU(true);
 });
 
 describe('格林推演总开关的 profile 保存兼容', () => {
@@ -139,6 +148,22 @@ describe('saveGlobalMeta_ACU', () => {
   it('正常保存返回 true', () => {
     const result = saveGlobalMeta_ACU();
     expect(result).toBe(true);
+    expect(mockStore.setItem).toHaveBeenCalledWith('acu_global_meta', expect.any(String));
+  });
+
+  it('未就绪或默认态未通过首写核对时阻止写入并返回 false，bypassWriteGate 仅用于内部受控写入', () => {
+    setSettingsStorageReadyForSave_ACU(false);
+    expect(saveGlobalMeta_ACU()).toBe(false);
+    expect(mockStore.setItem).not.toHaveBeenCalled();
+
+    setSettingsStorageReadyForSave_ACU(true);
+    setSettingsLoadedFromDefaults_ACU(true);
+    setSettingsServerCheckState_ACU('required');
+    expect(saveGlobalMeta_ACU()).toBe(false);
+    expect(mockStore.setItem).not.toHaveBeenCalled();
+
+    setSettingsServerCheckState_ACU('verified');
+    expect(saveGlobalMeta_ACU()).toBe(true);
     expect(mockStore.setItem).toHaveBeenCalledWith('acu_global_meta', expect.any(String));
   });
 

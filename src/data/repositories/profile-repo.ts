@@ -11,7 +11,7 @@ import { getConfigStorage_ACU } from '../storage/tavern-storage';
 import { TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU, writeConfigItem_ACU } from '../storage/config-read';
 import { setTakeoverRuntimeEnabled_ACU } from '../../shared/takeover-control';
-import { clearProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU } from '../../shared/settings-load-readiness';
+import { canPersistSettingsNow_ACU, clearProfileTemplateReadFailed_ACU, getGlobalMetaWriteGateHandler_ACU, isProfileTemplateReadUnreadable_ACU } from '../../shared/settings-load-readiness';
 
 function readStoredObject_ACU(key: string, stage?: string): Record<string, any> | null {
     try {
@@ -83,11 +83,26 @@ export function loadGlobalMeta_ACU(): any {
     return globalMeta_ACU;
 }
 
-export function saveGlobalMeta_ACU(): boolean {
+export function saveGlobalMeta_ACU(options: { bypassWriteGate?: boolean } = {}): boolean {
+    if (!options.bypassWriteGate) {
+        const writeGateHandler = getGlobalMetaWriteGateHandler_ACU();
+        if (writeGateHandler) {
+            if (!writeGateHandler()) {
+                return false;
+            }
+        } else if (!canPersistSettingsNow_ACU()) {
+            logWarn_ACU('[GlobalMeta] 设置尚未就绪或未通过首次写入服务器核对，已阻止写入全局元信息。');
+            return false;
+        }
+    }
     try {
+        const store = getConfigStorage_ACU();
+        if (!options.bypassWriteGate && store?._isTavern && !canPersistSettingsNow_ACU()) {
+            logWarn_ACU('[GlobalMeta] 酒馆设置尚未通过写入就绪/服务器核对门禁，已阻止写入全局元信息。');
+            return false;
+        }
         // 每次写入前重读，保护启动之外的直接保存路径和外部发生的损坏。
         readGlobalMetaObject_ACU();
-        const store = getConfigStorage_ACU();
         const payload = safeJsonStringify_ACU(globalMeta_ACU, '{}');
         writeConfigItem_ACU(store, STORAGE_KEY_GLOBAL_META_ACU, payload);
         return true;

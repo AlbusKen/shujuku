@@ -96,6 +96,11 @@ import {
   verifySettingsWithServerBeforeFirstWrite_ACU,
 } from '../../../src/service/settings/settings-service';
 import { restoreSettingsRescue_ACU } from '../../../src/service/settings/settings-rescue-service';
+import { setTakeoverEnabled_ACU } from '../../../src/service/settings/takeover-control-service';
+import { saveFillModePreferences_ACU, readFillModePreferences_ACU } from '../../../src/service/fill-mode/fill-mode-preferences';
+import { saveHybridAlgoDecisionScoringConfig_ACU, readHybridAlgoDecisionScoringConfig_ACU } from '../../../src/service/hybrid-algo-recall/decision-model-config';
+import { getCurrentVectorMemoryConfig_ACU, setSummaryVectorIndexRollingDeltaEnabled_ACU } from '../../../src/service/vector/vector-memory-config';
+import { isTakeoverEnabled_ACU, setTakeoverRuntimeEnabled_ACU } from '../../../src/shared/takeover-control';
 
 const TEMPLATE_DEFAULT = JSON.stringify({
   mate: { type: 'chatSheets', version: 1, updateConfigUiSentinel: -1 },
@@ -375,40 +380,20 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).autoUpdateFrequency).toBe(3);
   });
 
-  it('旧版单份设置带标识时迁移到默认配置档，不创建旧标识配置档', async () => {
-    const { ns } = setupTavernNamespace({
-      [STORAGE_KEY_ALL_SETTINGS_ACU]: JSON.stringify({
-        dataIsolationEnabled: true,
-        dataIsolationCode: 'legacy_single',
-        dataIsolationHistory: ['legacy_single', 'other'],
-        autoUpdateFrequency: 12,
-      }),
-      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: TEMPLATE_SINGLE_STORE,
-    });
-
-    await initTavernSettingsBridge_ACU();
-    loadSettings_ACU();
-
-    expect(getCurrentIsolationKey_ACU()).toBe('');
-    expect(settings_ACU.dataIsolationEnabled).toBe(false);
-    expect(settings_ACU.dataIsolationCode).toBe('');
-    expect(settings_ACU.autoUpdateFrequency).toBe(12);
-    expect(TABLE_TEMPLATE_ACU).toContain('旧单份模板');
-    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU])).toMatchObject({
-      activeIsolationCode: '',
-      migratedLegacySingleStore: true,
-    });
-    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')])).toMatchObject({
-      autoUpdateFrequency: 12,
-      dataIsolationCode: '',
-    });
-    expect(ns[getProfileSettingsKey_ACU('legacy_single')]).toBeUndefined();
-    expect(ns[getProfileTemplateKey_ACU('legacy_single')]).toBeUndefined();
-    expect(ns[STORAGE_KEY_ALL_SETTINGS_ACU]).toBeUndefined();
-    expect(ns[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBeUndefined();
-  });
-
-  it('旧版单份设置带标识迁移时，默认配置档已有内容则不覆盖且保留对应旧键，后续启动不误用且服务器核对不误冲突', async () => {
+  it.each([
+    { hasGlobalMeta: true, hasDefaultSettings: true, hasDefaultTemplate: true, label: '有globalMeta + 默认齐全' },
+    { hasGlobalMeta: true, hasDefaultSettings: false, hasDefaultTemplate: true, label: '有globalMeta + 缺默认设置' },
+    { hasGlobalMeta: true, hasDefaultSettings: true, hasDefaultTemplate: false, label: '有globalMeta + 缺默认模板' },
+    { hasGlobalMeta: true, hasDefaultSettings: false, hasDefaultTemplate: false, label: '有globalMeta + 默认都缺' },
+    { hasGlobalMeta: false, hasDefaultSettings: true, hasDefaultTemplate: true, label: '缺globalMeta + 默认齐全' },
+    { hasGlobalMeta: false, hasDefaultSettings: false, hasDefaultTemplate: true, label: '缺globalMeta + 缺默认设置' },
+    { hasGlobalMeta: false, hasDefaultSettings: true, hasDefaultTemplate: false, label: '缺globalMeta + 缺默认模板' },
+    { hasGlobalMeta: false, hasDefaultSettings: false, hasDefaultTemplate: false, label: '缺globalMeta + 默认都缺' },
+  ])('带旧标识的旧版单份数据整份不碰（$label）：不迁入默认槽、不删旧键、不写globalMeta，核对后可保存且不反复重载', async ({
+    hasGlobalMeta,
+    hasDefaultSettings,
+    hasDefaultTemplate,
+  }) => {
     const existingDefaultRaw = JSON.stringify({
       dataIsolationCode: '',
       autoUpdateFrequency: 2,
@@ -416,103 +401,104 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     const legacySingleSettingsRaw = JSON.stringify({
       dataIsolationEnabled: true,
       dataIsolationCode: 'legacy_single',
+      dataIsolationHistory: ['legacy_single', 'other'],
       autoUpdateFrequency: 12,
     });
-    const { ns } = setupTavernNamespace({
-      [getProfileSettingsKey_ACU('')]: existingDefaultRaw,
-      [getProfileTemplateKey_ACU('')]: TEMPLATE_DEFAULT,
-      [STORAGE_KEY_ALL_SETTINGS_ACU]: legacySingleSettingsRaw,
-      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: TEMPLATE_SINGLE_STORE,
+    const initialMetaRaw = JSON.stringify({
+      version: 1,
+      activeIsolationCode: '',
+      isolationCodeList: [],
+      migratedLegacySingleStore: false,
+      plotEnabledGlobal: true,
+      zeroTkOccupyModeGlobal: false,
+      takeoverEnabledGlobal: true,
     });
 
+    const entries: Record<string, string> = {
+      [STORAGE_KEY_ALL_SETTINGS_ACU]: legacySingleSettingsRaw,
+      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: TEMPLATE_SINGLE_STORE,
+    };
+    if (hasGlobalMeta) entries[STORAGE_KEY_GLOBAL_META_ACU] = initialMetaRaw;
+    if (hasDefaultSettings) entries[getProfileSettingsKey_ACU('')] = existingDefaultRaw;
+    if (hasDefaultTemplate) entries[getProfileTemplateKey_ACU('')] = TEMPLATE_DEFAULT;
+
+    const { ns } = setupTavernNamespace(entries);
     await initTavernSettingsBridge_ACU();
     loadSettings_ACU();
 
     expect(getCurrentIsolationKey_ACU()).toBe('');
-    expect(settings_ACU.autoUpdateFrequency).toBe(2);
-    expect(TABLE_TEMPLATE_ACU).toContain('默认配置档模板');
+    expect(settings_ACU.dataIsolationEnabled).toBe(false);
+    expect(settings_ACU.dataIsolationCode).toBe('');
+    expect(settings_ACU.autoUpdateFrequency).not.toBe(12);
     expect(TABLE_TEMPLATE_ACU).not.toContain('旧单份模板');
-    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).autoUpdateFrequency).toBe(2);
-    expect(JSON.parse(ns[getProfileTemplateKey_ACU('')]).sheet_0.name).toBe('默认配置档模板');
+    expect(ns[STORAGE_KEY_ALL_SETTINGS_ACU]).toBe(legacySingleSettingsRaw);
+    expect(ns[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBe(TEMPLATE_SINGLE_STORE);
     expect(ns[getProfileSettingsKey_ACU('legacy_single')]).toBeUndefined();
-    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU])).toMatchObject({
-      activeIsolationCode: '',
-      migratedLegacySingleStore: true,
-    });
-    // 带旧标识且因默认配置档已有内容未迁入：对应旧键必须保留原文，不能丢失旧标识数据
-    expect(ns[STORAGE_KEY_ALL_SETTINGS_ACU]).toBe(legacySingleSettingsRaw);
-    expect(ns[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBe(TEMPLATE_SINGLE_STORE);
+    expect(ns[getProfileTemplateKey_ACU('legacy_single')]).toBeUndefined();
+    if (!hasDefaultSettings) {
+      expect(ns[getProfileSettingsKey_ACU('')]).toBeUndefined();
+    } else {
+      expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).autoUpdateFrequency).toBe(2);
+    }
+    if (!hasDefaultTemplate) {
+      expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
+    } else {
+      expect(JSON.parse(ns[getProfileTemplateKey_ACU('')]).sheet_0.name).toBe('默认配置档模板');
+    }
+    if (!hasGlobalMeta) {
+      expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBeUndefined();
+    } else {
+      expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).migratedLegacySingleStore).toBe(false);
+    }
 
-    // 再次启动不会误用保留的旧键
+    // 再次启动同样整份跳过，不误用保留旧键
     loadSettings_ACU();
-    expect(getCurrentIsolationKey_ACU()).toBe('');
-    expect(settings_ACU.autoUpdateFrequency).toBe(2);
-    expect(TABLE_TEMPLATE_ACU).toContain('默认配置档模板');
+    expect(settings_ACU.autoUpdateFrequency).not.toBe(12);
+    expect(TABLE_TEMPLATE_ACU).not.toContain('旧单份模板');
     expect(ns[STORAGE_KEY_ALL_SETTINGS_ACU]).toBe(legacySingleSettingsRaw);
     expect(ns[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBe(TEMPLATE_SINGLE_STORE);
 
-    // 即使此后冷启动出现 globalMeta 缺失，只要服务器与本机保留的旧键一致，服务器核对也不会把保留旧键反复判为冲突
-    const nsWithoutMeta: Record<string, string> = {
-      [getProfileSettingsKey_ACU('')]: ns[getProfileSettingsKey_ACU('')],
-      [getProfileTemplateKey_ACU('')]: ns[getProfileTemplateKey_ACU('')],
-      [STORAGE_KEY_ALL_SETTINGS_ACU]: legacySingleSettingsRaw,
-      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: TEMPLATE_SINGLE_STORE,
-    };
-    const baselineWithRetainedLegacy = recordSettingsLoadBaseline_ACU({
-      store: {
-        _isTavern: true,
-        getItem: (key: string) => nsWithoutMeta[key] ?? null,
-        keys: () => Object.keys(nsWithoutMeta),
-      },
-      backend: 'tavern',
-      activeCode: '',
-      globalMetaMissing: true,
-      profileSettingsMissing: false,
-      profileTemplateMissing: false,
-    });
-    expect(inspectServerNamespaceConflict_ACU({
-      status: 'present',
-      namespace: { ...nsWithoutMeta },
-    }, baselineWithRetainedLegacy)).toEqual({ conflict: false });
+    // 需要首写核对的场景（缺 globalMeta 或缺默认设置），服务器与本机保留旧键一致时核对通过并可正常保存，且不反复重载
+    if (!hasGlobalMeta || !hasDefaultSettings) {
+      const serverSnapshot = { ...ns };
+      const fetcher = vi.fn(async () => ({ status: 'present' as const, namespace: { ...serverSnapshot } }));
+      _setServerSettingsFetcherForTests_ACU(fetcher);
+      const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+      expect(verified).toEqual({ status: 'verified', serverEmpty: false });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+    settings_ACU.autoUpdateFrequency = 6;
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).autoUpdateFrequency).toBe(6);
     expect(ns[STORAGE_KEY_ALL_SETTINGS_ACU]).toBe(legacySingleSettingsRaw);
     expect(ns[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBe(TEMPLATE_SINGLE_STORE);
   });
 
-  it('旧版单份设置带标识迁移时，设置与模板分别判断：迁入项删除旧键，未迁入项保留旧键；不带标识时维持原行为删除旧键', async () => {
-    // 场景 A：带旧标识，默认槽位已有设置但无模板 -> 保留旧设置键，迁入并删除旧模板键
-    const legacySingleSettingsRaw = JSON.stringify({
-      dataIsolationCode: 'legacy_partial',
-      autoUpdateFrequency: 19,
-    });
+  it('不带标识的旧版单份设置与模板维持原行为：默认缺失时迁入默认配置档并删旧键，默认已有时不覆盖且删旧键', async () => {
+    // 场景 A：默认缺失 -> 迁入默认配置档并移除旧键
     const { ns: nsA } = setupTavernNamespace({
-      [getProfileSettingsKey_ACU('')]: JSON.stringify({ dataIsolationCode: '', autoUpdateFrequency: 3 }),
-      [STORAGE_KEY_ALL_SETTINGS_ACU]: legacySingleSettingsRaw,
+      [STORAGE_KEY_ALL_SETTINGS_ACU]: JSON.stringify({
+        dataIsolationCode: '',
+        autoUpdateFrequency: 14,
+      }),
       [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: TEMPLATE_SINGLE_STORE,
     });
     await initTavernSettingsBridge_ACU();
     loadSettings_ACU();
-    expect(nsA[STORAGE_KEY_ALL_SETTINGS_ACU]).toBe(legacySingleSettingsRaw);
+    expect(getCurrentIsolationKey_ACU()).toBe('');
+    expect(settings_ACU.autoUpdateFrequency).toBe(14);
+    expect(TABLE_TEMPLATE_ACU).toContain('旧单份模板');
+    expect(JSON.parse(nsA[getProfileSettingsKey_ACU('')]).autoUpdateFrequency).toBe(14);
+    expect(JSON.parse(nsA[STORAGE_KEY_GLOBAL_META_ACU])).toMatchObject({
+      activeIsolationCode: '',
+      migratedLegacySingleStore: true,
+    });
+    expect(nsA[STORAGE_KEY_ALL_SETTINGS_ACU]).toBeUndefined();
     expect(nsA[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBeUndefined();
-    expect(JSON.parse(nsA[getProfileTemplateKey_ACU('')]).sheet_0.name).toBe('旧单份模板');
-    expect(nsA[getProfileSettingsKey_ACU('legacy_partial')]).toBeUndefined();
 
-    // 场景 B：带旧标识，默认槽位已有模板但无设置 -> 迁入并删除旧设置键，保留旧模板键
+    // 场景 B：不带旧标识且默认槽位已有内容 -> 不覆盖默认槽位并移除旧键
     resetState();
     const { ns: nsB } = setupTavernNamespace({
-      [getProfileTemplateKey_ACU('')]: TEMPLATE_DEFAULT,
-      [STORAGE_KEY_ALL_SETTINGS_ACU]: legacySingleSettingsRaw,
-      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU]: TEMPLATE_SINGLE_STORE,
-    });
-    await initTavernSettingsBridge_ACU();
-    loadSettings_ACU();
-    expect(nsB[STORAGE_KEY_ALL_SETTINGS_ACU]).toBeUndefined();
-    expect(nsB[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBe(TEMPLATE_SINGLE_STORE);
-    expect(JSON.parse(nsB[getProfileSettingsKey_ACU('')]).autoUpdateFrequency).toBe(19);
-    expect(JSON.parse(nsB[getProfileTemplateKey_ACU('')]).sheet_0.name).toBe('默认配置档模板');
-
-    // 场景 C：不带旧标识且默认槽位已有内容 -> 维持原行为不覆盖默认槽位并删除旧键
-    resetState();
-    const { ns: nsC } = setupTavernNamespace({
       [getProfileSettingsKey_ACU('')]: JSON.stringify({ dataIsolationCode: '', autoUpdateFrequency: 4 }),
       [getProfileTemplateKey_ACU('')]: TEMPLATE_DEFAULT,
       [STORAGE_KEY_ALL_SETTINGS_ACU]: JSON.stringify({ dataIsolationCode: '', autoUpdateFrequency: 99 }),
@@ -520,10 +506,10 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
     });
     await initTavernSettingsBridge_ACU();
     loadSettings_ACU();
-    expect(JSON.parse(nsC[getProfileSettingsKey_ACU('')]).autoUpdateFrequency).toBe(4);
-    expect(JSON.parse(nsC[getProfileTemplateKey_ACU('')]).sheet_0.name).toBe('默认配置档模板');
-    expect(nsC[STORAGE_KEY_ALL_SETTINGS_ACU]).toBeUndefined();
-    expect(nsC[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBeUndefined();
+    expect(JSON.parse(nsB[getProfileSettingsKey_ACU('')]).autoUpdateFrequency).toBe(4);
+    expect(JSON.parse(nsB[getProfileTemplateKey_ACU('')]).sheet_0.name).toBe('默认配置档模板');
+    expect(nsB[STORAGE_KEY_ALL_SETTINGS_ACU]).toBeUndefined();
+    expect(nsB[STORAGE_KEY_CUSTOM_TEMPLATE_ACU]).toBeUndefined();
   });
 
   it('导入带标识的合并设置或恢复带标识的配置保全副本都不会启用标识', async () => {
@@ -818,5 +804,80 @@ describe('ISO1 隔离标识移除：堵住启用入口并固定使用默认位�
       },
     };
     expect(() => validateZeroLayerBridgeState_ACU(source, branch)).not.toThrow();
+  });
+
+  it('直接写全局元信息的四个入口在全局元信息缺失且未核对服务器时被统一拦截并触发核对，核对通过后重试可正常保存', async () => {
+    const { ns } = setupTavernNamespace({});
+    let resolveServerCheck!: (value: { status: 'empty'; namespace: null }) => void;
+    const fetcher = vi.fn(() => new Promise<{ status: 'empty'; namespace: null }>((resolve) => {
+      resolveServerCheck = resolve;
+    }));
+    _setServerSettingsFetcherForTests_ACU(fetcher);
+
+    await initTavernSettingsBridge_ACU();
+    loadSettings_ACU();
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBeUndefined();
+
+    // 1) takeover-control-service：被拦抛错且回滚，触发服务器核对，零写入存储
+    expect(() => setTakeoverEnabled_ACU(false)).toThrow();
+    expect(isTakeoverEnabled_ACU()).toBe(true);
+    expect(globalMeta_ACU.takeoverEnabledGlobal).toBe(true);
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBeUndefined();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // 2) fill-mode-preferences：被拦返回 ok:false 且回滚
+    const fillBefore = readFillModePreferences_ACU().preferences.selectedMode;
+    const fillBlocked = saveFillModePreferences_ACU({
+      schemaVersion: 1,
+      selectedMode: fillBefore === 'classic' ? 'vector' : 'classic',
+    });
+    expect(fillBlocked.ok).toBe(false);
+    expect(readFillModePreferences_ACU().preferences.selectedMode).toBe(fillBefore);
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBeUndefined();
+
+    // 3) decision-model-config：被拦返回 ok:false 且回滚
+    const decisionBefore = readHybridAlgoDecisionScoringConfig_ACU().config.enabled;
+    const decisionBlocked = saveHybridAlgoDecisionScoringConfig_ACU({ enabled: !decisionBefore });
+    expect(decisionBlocked.ok).toBe(false);
+    expect(readHybridAlgoDecisionScoringConfig_ACU().config.enabled).toBe(decisionBefore);
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBeUndefined();
+
+    // 4) vector-memory-config：读兜底不写存储，显式写被拦回滚并返回 saved:false
+    delete globalMeta_ACU.vectorMemoryConfigGlobal;
+    getCurrentVectorMemoryConfig_ACU();
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBeUndefined();
+    const deltaBefore = getCurrentVectorMemoryConfig_ACU().summaryIndexRollingDeltaEnabled === true;
+    const deltaBlocked = setSummaryVectorIndexRollingDeltaEnabled_ACU(!deltaBefore, 20) as any;
+    expect(deltaBlocked.saved).toBe(false);
+    expect(getCurrentVectorMemoryConfig_ACU().summaryIndexRollingDeltaEnabled).toBe(deltaBefore);
+    expect(ns[STORAGE_KEY_GLOBAL_META_ACU]).toBeUndefined();
+
+    // 服务器核对返回 empty 通过后，4 个入口重试均正常保存
+    resolveServerCheck({ status: 'empty', namespace: null });
+    const verified = await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(verified).toEqual({ status: 'verified', serverEmpty: true });
+
+    expect(() => setTakeoverEnabled_ACU(false)).not.toThrow();
+    expect(isTakeoverEnabled_ACU()).toBe(false);
+    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).takeoverEnabledGlobal).toBe(false);
+
+    const fillSaved = saveFillModePreferences_ACU({
+      schemaVersion: 1,
+      selectedMode: 'classic',
+    });
+    expect(fillSaved.ok).toBe(true);
+    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).formFillPreferencesGlobal.selectedMode).toBe('classic');
+
+    const decisionSaved = saveHybridAlgoDecisionScoringConfig_ACU({ enabled: true });
+    expect(decisionSaved.ok).toBe(true);
+    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).hybridAlgoDecisionScoringGlobal.enabled).toBe(true);
+
+    const deltaSaved = setSummaryVectorIndexRollingDeltaEnabled_ACU(true, 25) as any;
+    expect(deltaSaved.saved).toBe(true);
+    expect(deltaSaved.enabled).toBe(true);
+    expect(deltaSaved.foldThreshold).toBe(25);
+    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).vectorMemoryConfigGlobal.summaryIndexRollingDeltaEnabled).toBe(true);
+
+    setTakeoverRuntimeEnabled_ACU(true);
   });
 });

@@ -18,7 +18,7 @@ import { applyContentSafetyProfileDefaults_ACU, CONTENT_SAFETY_PROFILE_PROMPT_KE
 import { upgradeTimeRecallPrefill_ACU } from '../plot/time-recall-prefill';
 import { globalMeta_ACU, loadGlobalMeta_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
-import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
+import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setGlobalMetaWriteGateHandler_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
 import { buildInMemoryDefaultTemplate_ACU, isDefaultTableTemplateCandidate_ACU, normalizeLoadedTemplateObject_ACU, readAndValidateProfileTemplate_ACU } from './settings-template-loader';
 import { SERVER_CONFLICT_NOTICE_TEXT_ACU, evaluateFirstWriteServerGate_ACU, getCurrentSettingsLoadBaseline_ACU, isCurrentSettingsLoadedFromDefaults_ACU, markSettingsFirstWriteCommitted_ACU, recordSettingsLoadBaseline_ACU, resetServerWriteVerificationState_ACU, verifyServerSettingsBeforeFirstWrite_ACU, type ServerSettingsVerificationResult_ACU } from './settings-server-sync';
 import { getCurrentTemplatePresetName_ACU, normalizeTemplatePresetSelectionValue_ACU } from '../../shared/template-preset-utils';
@@ -648,7 +648,7 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
   }
   if (globalMeta_ACU && typeof globalMeta_ACU === 'object') {
     globalMeta_ACU.activeIsolationCode = '';
-    saveGlobalMeta_ACU();
+    saveGlobalMeta_ACU({ bypassWriteGate: true });
   }
 
   // 数据层：纯存储持久化（固定写入默认配置档 ''）
@@ -835,48 +835,42 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           }
       }
 
-      // ── 阶段 2：一次性迁移（仅在旧版单份设置/模板真实存在时执行，固定迁入默认配置档 ''） ──
+      // ── 阶段 2：一次性迁移（仅处理不带旧标识的旧版单份数据；带旧标识或旧设置读不到时整份跳过） ──
       loadStageRef.current = 'legacy_migration';
-      const anyLegacyKeyUnreadable = legacySettingsUnreadable || legacyTemplateUnreadable;
+      const legacyHasIsolationCode = !!(
+          typeof legacySettingsObj?.dataIsolationCode === 'string'
+          && legacySettingsObj.dataIsolationCode.trim()
+      );
       let didLegacyMigration = false;
-      if (!globalMeta_ACU.migratedLegacySingleStore && (legacySettingsObj || legacyTemplateRaw)) {
+      if (
+          !globalMeta_ACU.migratedLegacySingleStore
+          && !legacySettingsUnreadable
+          && !legacyHasIsolationCode
+          && (legacySettingsObj || legacyTemplateRaw)
+      ) {
           const targetCode = '';
-          const legacyHasIsolationCode = !!(
-              typeof legacySettingsObj?.dataIsolationCode === 'string'
-              && legacySettingsObj.dataIsolationCode.trim()
-          );
           const hasProfileSettings = !!readProfileSettingsFromStorage_ACU(targetCode);
           const targetTemplateStatus = probeProfileTemplateStatus_ACU(targetCode, { allowLocalCacheFallback: isLocalCacheDegraded });
           const canWriteLegacyTemplate = targetTemplateStatus === 'missing';
-          let migratedLegacySettings = false;
-          let migratedLegacyTemplate = false;
           try {
               if (!hasProfileSettings && legacySettingsObj) {
                   const toSave = sanitizeSettingsForProfileSave_ACU(legacySettingsObj);
                   toSave.dataIsolationCode = '';
                   writeProfileSettingsToStorage_ACU(targetCode, toSave);
-                  migratedLegacySettings = true;
               }
               if (canWriteLegacyTemplate && legacyTemplateRaw && String(legacyTemplateRaw).trim()) {
                   writeProfileTemplateToStorage_ACU(targetCode, String(legacyTemplateRaw));
-                  migratedLegacyTemplate = true;
               }
               globalMeta_ACU.activeIsolationCode = '';
-              if (!anyLegacyKeyUnreadable) {
+              if (!legacyTemplateUnreadable) {
                   globalMeta_ACU.migratedLegacySingleStore = true;
-                  saveGlobalMeta_ACU();
+                  saveGlobalMeta_ACU({ bypassWriteGate: true });
                   didLegacyMigration = true;
-                  // 带旧标识且因默认配置档已有内容而未迁入的项保留对应旧键，不删除旧标识数据；
-                  // 不带标识或已迁入默认配置档的项照常移除旧键，避免后续反复读取造成混乱。
-                  if (!legacyHasIsolationCode || migratedLegacySettings) {
-                      try { store?.removeItem?.(STORAGE_KEY_ALL_SETTINGS_ACU); } catch (e) {}
-                  }
-                  if (!legacyHasIsolationCode || migratedLegacyTemplate) {
-                      try { store?.removeItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU); } catch (e) {}
-                  }
+                  try { store?.removeItem?.(STORAGE_KEY_ALL_SETTINGS_ACU); } catch (e) {}
+                  try { store?.removeItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU); } catch (e) {}
                   logDebug_ACU('[Profile] Migrated legacy single-store -> profile: (default)');
               } else {
-                  saveGlobalMeta_ACU();
+                  saveGlobalMeta_ACU({ bypassWriteGate: true });
                   logWarn_ACU('[Profile] 本地配置副本不可用，存在未读取的旧版键，保留旧键且暂不标记 migratedLegacySingleStore。');
               }
           } catch (e) {
@@ -1225,7 +1219,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
               try {
                   vectorConfig.keywordPromptGroup = cloneDefaultValue_ACU(defaultVectorMemoryConfig_ACU.keywordPromptGroup);
                   vectorConfig.keywordPromptForceDefaultVersion = USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU;
-                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU()) throw new Error('全局元数据保存失败');
+                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU({ bypassWriteGate: true })) throw new Error('全局元数据保存失败');
               } catch (error) {
                   vectorConfig.keywordPromptGroup = previousGroup;
                   vectorConfig.keywordPromptForceDefaultVersion = previousVersion;
@@ -1240,7 +1234,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
               try {
                   applyCreativeIdentityVectorUpgrade_ACU(vectorConfig);
                   vectorConfig.creativeIdentityPromptUpgradeVersion = CREATIVE_IDENTITY_PROMPT_UPGRADE_VERSION_ACU;
-                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU()) throw new Error('全局元数据保存失败');
+                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU({ bypassWriteGate: true })) throw new Error('全局元数据保存失败');
               } catch (error) {
                   vectorConfig.keywordPromptGroup = previousKeywordGroup;
                   vectorConfig.summaryPromptGroup = previousSummaryGroup;
@@ -1259,7 +1253,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
                   vectorConfig.keywordPromptGroup = cloneDefaultValue_ACU(defaultVectorMemoryConfig_ACU.keywordPromptGroup);
                   vectorConfig.summaryPromptGroup = cloneDefaultValue_ACU(defaultVectorMemoryConfig_ACU.summaryPromptGroup);
                   vectorConfig.contentSafetyPromptForceDefaultVersion = CONTENT_SAFETY_PROMPT_FORCE_DEFAULT_VERSION_ACU;
-                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU()) throw new Error('全局元数据保存失败');
+                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU({ bypassWriteGate: true })) throw new Error('全局元数据保存失败');
               } catch (error) {
                   for (const item of previous) {
                       if (item.had) vectorConfig[item.key] = item.value;
@@ -1279,7 +1273,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
                       logDebug_ACU(`[交火关键词提示词] 已平滑升级未改动的旧默认提示词: ${VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU}`);
                   }
                   vectorConfig.keywordPromptRefactorVersion = VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU;
-                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU()) throw new Error('全局元数据保存失败');
+                  if (canPersistVectorConfigDuringLoad && !saveGlobalMeta_ACU({ bypassWriteGate: true })) throw new Error('全局元数据保存失败');
               } catch (error) {
                   vectorConfig.keywordPromptGroup = previousGroup;
                   if (hadVersion) vectorConfig.keywordPromptRefactorVersion = previousVersion;
@@ -1338,7 +1332,7 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           if (saved.saved) logDebug_ACU(`[设置加载] 已统一保存加载期补齐与一次性升级，交火配置版本: ${VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU}`);
           else logWarn_ACU('[设置加载] 加载期补齐与一次性升级未保存，下一次加载重试:', saved.error || saved.warning);
       } else if (canPersistGlobalMetaDuringLoad && shouldPersistGlobalMetaAfterLoad_ACU) {
-          if (!saveGlobalMeta_ACU()) {
+          if (!saveGlobalMeta_ACU({ bypassWriteGate: true })) {
               logWarn_ACU('[设置加载] 加载期全局元数据迁移未保存，下一次加载重试。');
           }
       }
@@ -2250,7 +2244,7 @@ export function setGlobalPlotEnabled_ACU(modeEnabled: boolean): boolean {
 
     settings_ACU.plotSettings.enabled = enabled;
     globalMeta_ACU.plotEnabledGlobal = enabled;
-    saveGlobalMeta_ACU();
+    saveGlobalMeta_ACU({ bypassWriteGate: true });
     return enabled;
 }
 
@@ -2269,7 +2263,7 @@ export function setZeroTkOccupyMode_ACU(modeEnabled: boolean) {
     const cfg = getCurrentWorldbookConfig_ACU();
     cfg.zeroTkOccupyMode = enabled;
     cfg.outlineEntryEnabled = !enabled;
-    saveGlobalMeta_ACU();
+    saveGlobalMeta_ACU({ bypassWriteGate: true });
     saveSettings_ACU();
 }
 
@@ -2396,6 +2390,18 @@ export function applyCombinedSettingsImport_ACU(combinedData: any): string[] {
         throw new Error(saveResult.warning || saveResult.error || '合并配置保存失败，已回滚。');
     }
     return modifiedFields;
+}
+
+// 单向注册全局元信息写入门禁（所有直接调用 saveGlobalMeta_ACU 的服务共享同一首写核对与读锁定守卫）
+if (typeof setGlobalMetaWriteGateHandler_ACU === 'function') {
+    setGlobalMetaWriteGateHandler_ACU(() => {
+        const blocked = checkSettingsWriteGate_ACU();
+        if (blocked) {
+            logWarn_ACU('[GlobalMeta] 全局元信息保存已被写入门禁阻止:', blocked.error || blocked.warning || blocked.code);
+            return false;
+        }
+        return true;
+    });
 }
 
 // re-export data 层基础设施（供 presentation 层通过 service 层访问，避免 presentation→data 直接依赖）
