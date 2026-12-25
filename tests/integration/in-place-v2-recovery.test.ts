@@ -108,19 +108,38 @@ describe('步骤 3（I）：换模板 / 保存模板守卫就地修复（真实 
     vi.doMock('../../src/service/table/storage-frame-v2-replay', () => ({
       validateCurrentChatTableRecovery_ACU: validateCurrentChatTableRecovery,
     }));
-    vi.doMock('../../src/service/table/table-v2-recovery-service', () => ({
-      prepareV2Recovery_ACU: prepareV2Recovery,
-      commitPreparedV2Recovery_ACU: commitPreparedV2Recovery,
-      requiresUserConfirmationForInPlaceV2Recovery_ACU: (summary: any) => (
-        Boolean(summary && (summary.requiresConfirmation === true || summary.status === 'recoverable_from_recovery_backup'))
-      ),
-      buildV2RecoveryCommitOptions_ACU: (summary: any, confirmed: boolean) => {
-        if (!confirmed || !summary?.requiresConfirmation) return {};
-        if (summary.status === 'recoverable_compat_tolerant_replay') return { confirmCompatTolerantFixation: true };
-        if (summary.status === 'recoverable_orphan_data_replace') return { confirmOrphanDataReplace: true };
-        return {};
-      },
-    }));
+    vi.doMock('../../src/service/table/table-v2-recovery-service', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../../src/service/table/table-v2-recovery-service')>();
+      return {
+        ...actual,
+        prepareV2Recovery_ACU: prepareV2Recovery,
+        commitPreparedV2Recovery_ACU: commitPreparedV2Recovery,
+        tryAutoEstablishCurrentTableArchive_ACU: vi.fn(async () => ({
+          outcome: 'blocked' as const,
+          assessment: {
+            status: 'unreadable_or_empty' as const,
+            isolationKey: state.isolationKey,
+            requiresConfirmation: false,
+            hasRestorableRecoveryBackup: false,
+            unreadableOldRecords: [],
+            unreadableSheets: [],
+            runtimeDiffs: [],
+            conflictingIdentityMerges: [],
+            rowIdRepairCount: 0,
+            message: '当前聊天没有可独立回放的表格数据。',
+          },
+        })),
+        requiresUserConfirmationForInPlaceV2Recovery_ACU: (summary: any) => (
+          Boolean(summary && (summary.requiresConfirmation === true || summary.status === 'recoverable_from_recovery_backup'))
+        ),
+        buildV2RecoveryCommitOptions_ACU: (summary: any, confirmed: boolean) => {
+          if (!confirmed || !summary?.requiresConfirmation) return {};
+          if (summary.status === 'recoverable_compat_tolerant_replay') return { confirmCompatTolerantFixation: true };
+          if (summary.status === 'recoverable_orphan_data_replace') return { confirmOrphanDataReplace: true };
+          return {};
+        },
+      };
+    });
 
     setActivePinia(createPinia());
     const [{ ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU }, { useDialogStore }, { useToastStore }] = await Promise.all([

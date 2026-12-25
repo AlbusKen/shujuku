@@ -1044,6 +1044,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                     error: formatCurrentTableArchiveBlockedMessage_ACU(archiveAttempt.assessment, {
                         actionText: '切换当前聊天模板',
                         fallbackError: triggerReason,
+                        extraTableData: resolveRuntimeDataForArchive() as Record<string, any> | null,
                     }),
                     ...(historyBlock ? { historyBlock } : {}),
                     currentTableArchiveAssessment: archiveAttempt.assessment,

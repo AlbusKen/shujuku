@@ -1151,4 +1151,91 @@ describe('K2 自然复现与换模板 / 可视化保存 / 手动填表 / 手动�
     expect(JSON.stringify(newChat)).toBe(newChatSnapshot);
     expect(h.state.currentJsonTableData).toEqual(newChatRuntime);
   });
+
+  it('建档后写后重新检查仍不通过时立即停止并说明，不循环重试也不二次改写', async () => {
+    const replayMod = await import('../../src/service/table/storage-frame-v2-replay');
+    h.state.chat = buildNineLayerCompatChat(false);
+    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+
+    // 模拟建档后的严格复检仍失败（且不再循环重试）
+    const origLoad = replayMod.loadTableStateFromFramesV2Detailed_ACU;
+    let strictCheckAfterCommit = false;
+    const saveCallsBefore = h.saveChatToHostStrict.mock.calls.length;
+    h.saveChatToHostStrict.mockImplementationOnce(async () => {
+      strictCheckAfterCommit = true;
+    });
+    const spy = vi.spyOn(replayMod, 'validateCurrentChatTableRecovery_ACU').mockImplementation(async (opts?: any) => {
+      if (strictCheckAfterCommit) {
+        return { success: false, error: '写后复检仍检测到未收敛异常' };
+      }
+      return { success: false, error: '操作前严格回放失败' };
+    });
+    try {
+      const dialog = useDialogStore();
+      const rewriteState = createV2HistoryRewriteState_ACU();
+      const pending = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template', { rewriteState });
+      await vi.waitFor(() => expect(dialog.active).not.toBeNull());
+      expect(dialog.active!.title).toContain('重新检查未通过');
+      expect(dialog.active!.dangerMessage).toContain('已停止重试');
+      expect(dialog.active!.message).not.toContain('终止');
+      dialog.submitActive();
+      const guardResult = await pending;
+      expect(guardResult).toEqual({ success: false, dataWasReset: false });
+      expect(rewriteState.rewriteUsed).toBe(true);
+      // 最多改写一次（只触发一次建档保存，绝不二次改写）
+      expect(h.saveChatToHostStrict.mock.calls.length - saveCallsBefore).toBe(1);
+    } finally {
+      spy.mockRestore();
+      void origLoad;
+    }
+  });
+
+  it('跟随全局经过破坏性确认再次提交时仍共用同一 rewriteState，取消确认时如实说明已改写且不弹成功轻提示', async () => {
+    const reconcilerMod = await import('../../src/service/template/chat-template-reconciler');
+    // 构造 9 层兼容 + 1 条根前坏记录，首次协调返回破坏性删列 blocker 触发确认框
+    h.state.chat = buildNineLayerCompatChat(true);
+    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+    h.state.tableTemplate = JSON.stringify(makeTableData([], {
+      sheet_quest: makeSheet('任务', [['1', '全局任务']], { uid: 'quest', orderNo: 1 }),
+    }));
+    setCurrentChatTemplateScopeState_ACU({
+      mode: 'chat_override',
+      presetName: '旧聊天预设',
+      templateStr: JSON.stringify(makeTableData([])),
+    }, { isolationKey: '' });
+
+    const origReconcile = reconcilerMod.reconcileChatTemplate_ACU;
+    const reconcileSpy = vi.spyOn(reconcilerMod, 'reconcileChatTemplate_ACU').mockImplementation(async (input: any) => {
+      if (!input?.destructiveChangeConfirmed) {
+        return {
+          candidateData: input.baselineData,
+          sheetChanges: [],
+          deletedSheetKeys: [],
+          blockers: ['删除列「名称」需要显式确认。'],
+          audit: [],
+        } as any;
+      }
+      return origReconcile(input);
+    });
+    try {
+      const dialogStore = useDialogStore();
+      const toast = useToastStore();
+      const pending = runFollowGlobalTemplateFlow_ACU({ dialogStore, toast });
+      // 应弹出破坏性模板变更确认框，而非损坏修复弹窗
+      await vi.waitFor(() => expect(dialogStore.active?.title).toBe('确认破坏性模板变更'));
+      const saveCallsAfterArchive = h.saveChatToHostStrict.mock.calls.length;
+      expect(saveCallsAfterArchive).toBe(1);
+      // 用户取消破坏性确认：不弹成功轻提示，如实提示历史已改写并留有备份
+      dialogStore.cancelActive();
+      const ok = await pending;
+      expect(ok).toBe(false);
+      expect(toast.items.some(item => item.kind === 'info' && item.text.includes('有 1 条旧记录读不出'))).toBe(false);
+      expect(toast.items.some(item => item.kind === 'warning' && item.text.includes('历史已改写并留有备份'))).toBe(true);
+      expect(h.saveChatToHostStrict.mock.calls.length).toBe(saveCallsAfterArchive);
+    } finally {
+      reconcileSpy.mockRestore();
+    }
+  });
 });

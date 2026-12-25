@@ -317,13 +317,17 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
       return { success: false, dataWasReset: false };
     }
     if (archiveAttempt.outcome === 'blocked') {
+      const runtimeForLabel = resolveRuntimeTableDataForArchiveGuard_ACU(options?.runtimeTableData);
       await dialogStore.confirm({
         title: `无法安全执行${actionText}`,
         message: formatCurrentTableArchiveBlockedMessage_ACU(archiveAttempt.assessment, {
           actionText,
           priorSummary: fallbackContext.priorSummary,
           fallbackError: fallbackContext.fallbackError || validationError,
-          extraTableData: guideData,
+          extraTableData: {
+            ...runtimeForLabel,
+            ...(guideData && typeof guideData === 'object' ? guideData : {}),
+          },
         }),
         dangerMessage: '原记录已完整保留，未执行写入。',
         confirmLabel: '知道了',
