@@ -536,10 +536,17 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<{
         if (hadGuide) removedMetadata.push('TavernDB_ACU_InternalSheetGuide');
         if (hadLegacyGuide) removedMetadata.push('TavernDB_ACU_TableHeaderGuide');
 
-        // ── 身份复核（事务内自证归属） ──
-        const identityAfter = captureChatIdentity_ACU();
-        if (identityBefore !== identityAfter || !isPurgeChatCurrent_ACU(chat, operationScope)) {
-            return { result: { ...emptyResult, error: describeChatIdentityChange_ACU(identityBefore, identityAfter) } };
+        const restoreInMemoryIfStillOriginalChat = (): boolean => {
+            if (!isStillOriginalChat()) return false;
+            restoreMessages_ACU(messageSnapshots);
+            restoreFirstMessageScope_ACU(scopeSnapshot);
+            restoreChatMetadataFields_ACU(metadataSnapshot);
+            return true;
+        };
+
+        // ── 身份复核（事务内自证归属，与前检统一使用同一套原聊天判断） ──
+        if (!isStillOriginalChat()) {
+            return { result: { ...emptyResult, error: describeChatIdentityChange_ACU(identityBefore, captureChatIdentity_ACU()) } };
         }
 
         // ── 残留扫描（fail-closed：任一残留都拒绝严格保存） ──
@@ -550,15 +557,13 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<{
         }
         const residualScopeFields = scanResidualFirstMessageScopeFields_ACU(liveChat);
         if (residualMessages.length > 0 || residualScopeFields.length > 0) {
-            if (isPurgeChatCurrent_ACU(chat, operationScope)) {
-                restoreMessages_ACU(messageSnapshots);
-                restoreFirstMessageScope_ACU(scopeSnapshot);
-                restoreChatMetadataFields_ACU(metadataSnapshot);
-            }
+            const rolledBack = restoreInMemoryIfStillOriginalChat();
             return {
                 result: {
                     ...emptyResult,
-                    error: `硬清空残留扫描未通过（消息残留=${residualMessages.map(item => `#${item.index}:${item.fields.join(',')}`).join('；') || '无'}；首条镜像残留=${residualScopeFields.join(',') || '无'}），已回滚。`,
+                    error: rolledBack
+                        ? `硬清空残留扫描未通过（消息残留=${residualMessages.map(item => `#${item.index}:${item.fields.join(',')}`).join('；') || '无'}；首条镜像残留=${residualScopeFields.join(',') || '无'}），已回滚。`
+                        : `硬清空残留扫描未通过（消息残留=${residualMessages.map(item => `#${item.index}:${item.fields.join(',')}`).join('；') || '无'}；首条镜像残留=${residualScopeFields.join(',') || '无'}），且期间聊天已切换，未改动当前聊天内存。`,
                 },
             };
         }

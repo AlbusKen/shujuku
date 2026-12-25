@@ -363,5 +363,55 @@ describe('purgeCurrentChatDatabaseState_ACU', () => {
       expect(mocks.loadOrCreate).not.toHaveBeenCalled();
       expect(mocks.reloadProvider).not.toHaveBeenCalled();
     });
+
+    it('B2：原聊天首次获得 chatId（空字符串变为有效值且首楼指纹一致）时前后判定统一，不再误判失败并丢空内存', async () => {
+      mocks.chatIdentity = '';
+      mocks.chatKey = '';
+      mocks.chat = [{
+        is_user: false,
+        name: '艾莉丝',
+        send_date: '2026-12-25 10:00',
+        mes: '新聊天首楼正文',
+        TavernDB_ACU_Data: { sheet_0: { name: '背包' } },
+      }];
+      mocks.setScope.mockImplementationOnce(() => {
+        mocks.chatIdentity = 'chat-first-assigned-id';
+      });
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(true);
+      expect(mocks.saveStrict).toHaveBeenCalledTimes(1);
+      expect(mocks.chat[0].TavernDB_ACU_Data).toBeUndefined();
+    });
+
+    it('B2：排队等锁期间原地复用数组切到新聊天时，零清空且不触碰新聊天 metadata 与保存', async () => {
+      const sharedChat: any[] = [{
+        is_user: false,
+        name: '艾莉丝',
+        mes: '原聊天首楼',
+        TavernDB_ACU_Data: { sheet_0: { name: '原表' } },
+      }];
+      mocks.chat = sharedChat;
+      const newChatSnapshot = [{
+        is_user: false,
+        name: '鲍勃',
+        mes: '新聊天首楼',
+        TavernDB_ACU_Data: { sheet_new: { name: '新表' } },
+      }];
+      mocks.transaction.mockImplementationOnce(async (_options: any, task: any) => {
+        mocks.chatIdentity = 'chat-2';
+        sharedChat.splice(0, sharedChat.length, ...structuredClone(newChatSnapshot));
+        return task();
+      });
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(false);
+      expect(result.error).toContain('发生变化');
+      expect(mocks.saveStrict).not.toHaveBeenCalled();
+      expect(mocks.restoreMetadata).not.toHaveBeenCalled();
+      expect(sharedChat).toEqual(newChatSnapshot);
+    });
   });
 });
