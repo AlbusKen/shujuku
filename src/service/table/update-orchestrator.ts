@@ -5,6 +5,7 @@
  */
 
 import { currentChatFileIdentifier_ACU, isAutoUpdatingCard_ACU, pendingFinalGenerationGreenlights_ACU, wasStoppedByUser_ACU, _set_isAutoUpdatingCard_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../runtime/state-manager';
+import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { callCustomOpenAI_ACU, RetryableAiResponseError_ACU } from '../ai/prompt-builder';
 import type { TableFillRetryTurn_ACU } from '../ai/prompt-builder/table-fill-retry';
@@ -151,21 +152,60 @@ function collectCurrentIndexedSummaryRowIds_ACU(sourceTableKey: string): string[
     return Array.from(ids);
 }
 
-function collectManualRefillSummaryVectorCleanup_ACU(targetMessageIndices: number[], targetSheetKeys: string[]): ManualRefillSummaryVectorCleanup_ACU[] {
+function isManualRefillSummaryVectorEnabled_ACU(): boolean {
+    if (!isVectorPipelineEnabledForCurrentChat_ACU()) return false;
+    const worldbook = getCurrentWorldbookConfig_ACU();
+    if (worldbook.summaryVectorMirrorEnabled === false) return false;
+    return true;
+}
+
+function collectManualRefillSummarySourceTableKeys_ACU(targetSheetKeys: string[]): string[] {
     const tableData = currentJsonTableData_ACU || {};
-    const summarySourceTableKeys = [...new Set(targetSheetKeys)].filter((sheetKey) => {
+    return [...new Set(targetSheetKeys)].filter((sheetKey) => {
         const table = (tableData as any)[sheetKey];
         return !!table?.name && isSummaryOrOutlineTable_ACU(String(table.name));
     });
+}
+
+function chatHasSummaryVectorMirrorFrameInIsolation_ACU(
+    chat: any[] | null | undefined,
+    isolationKey: string,
+    sourceTableKey?: string,
+): boolean {
+    if (!Array.isArray(chat)) return false;
+    for (const message of chat) {
+        if (!message || message.is_user) continue;
+        const tagData = readIsolatedTagData_ACU(message, isolationKey);
+        if (!isV2TagData_ACU(tagData)) continue;
+        const mirror = tagData.storageFrame?.summaryVectorIndexFrame;
+        if (!mirror || typeof mirror !== 'object') continue;
+        if (!sourceTableKey || !mirror.sourceTableKey || mirror.sourceTableKey === sourceTableKey) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function collectManualRefillSummaryVectorCleanup_ACU(targetMessageIndices: number[], targetSheetKeys: string[]): ManualRefillSummaryVectorCleanup_ACU[] {
+    const summarySourceTableKeys = collectManualRefillSummarySourceTableKeys_ACU(targetSheetKeys);
     if (summarySourceTableKeys.length === 0) return [];
 
     const sourceTableKeySet = new Set(summarySourceTableKeys);
     const removedRowIdsBySourceTable = new Map(summarySourceTableKeys.map((sheetKey) => [sheetKey, new Set<string>()]));
     const replaceAllBySourceTable = new Set<string>();
+    const markReplaceAll = (sheetKeys: Iterable<string>, reason: string): void => {
+        for (const key of sheetKeys) {
+            if (!replaceAllBySourceTable.has(key)) {
+                replaceAllBySourceTable.add(key);
+                logWarn_ACU(`[Manual Refill] ${reason}`);
+            }
+        }
+    };
     const chat = getChatArray_ACU();
+    const isolationKey = getCurrentIsolationKey_ACU();
     for (const messageIndex of targetMessageIndices) {
         const message = chat?.[messageIndex];
-        const frame = readIsolatedTagData_ACU(message, getCurrentIsolationKey_ACU())?.storageFrame;
+        const frame = readIsolatedTagData_ACU(message, isolationKey)?.storageFrame;
         for (const entry of Array.isArray(frame?.logEntries) ? frame.logEntries : []) {
             for (const operation of Array.isArray(entry?.operations) ? entry.operations : []) {
                 const rowOperation = operation as { kind?: string; sheetKey?: string; rowId?: string };
@@ -175,7 +215,8 @@ function collectManualRefillSummaryVectorCleanup_ACU(targetMessageIndices: numbe
                     if (!sourceTableKeySet.has(sheetKey)) continue;
                     const rowId = String(rowOperation.rowId || '').trim();
                     if (!rowId) {
-                        throw new Error(`手动重填清理前无法确认纪要表 ${sheetKey} 的历史 row_id。`);
+                        markReplaceAll([sheetKey], `纪要表 ${sheetKey} 的 ${kind} 缺少历史 row_id，降级为使旧索引失效并整表重建。`);
+                        continue;
                     }
                     removedRowIdsBySourceTable.get(sheetKey)!.add(rowId);
                     continue;
@@ -185,7 +226,9 @@ function collectManualRefillSummaryVectorCleanup_ACU(targetMessageIndices: numbe
                     if (!sourceTableKeySet.has(sheetKey)) continue;
                     const extracted = extractRowIdsFromSqlSheetBatch_ACU(operation);
                     if (!extracted.ok) {
-                        throw new Error(`手动重填清理前无法精确识别纪要表 ${sheetKey} 的 sql_sheet_batch 操作历史 row_id。`);
+                        const extractedError = 'error' in extracted ? extracted.error : '无法提取 row_id';
+                        markReplaceAll([sheetKey], `纪要表 ${sheetKey} 的 sql_sheet_batch 无法精确提取历史 row_id（${extractedError}），降级为使旧索引失效并整表重建。`);
+                        continue;
                     }
                     extracted.rowIds.forEach((rowId) => removedRowIdsBySourceTable.get(sheetKey)!.add(rowId));
                     continue;
@@ -199,34 +242,40 @@ function collectManualRefillSummaryVectorCleanup_ACU(targetMessageIndices: numbe
                     continue;
                 }
                 if (kind === 'data_replace' || kind === 'sql_batch' || kind === 'table_edit_dsl') {
-                    throw new Error(`手动重填清理前无法精确识别操作 ${kind} 影响的纪要表历史 row_id。`);
+                    markReplaceAll(summarySourceTableKeys, `重填范围内存在 ${kind} 操作，无法按行归属纪要表历史 row_id，降级为使旧索引失效并整表重建。`);
+                    continue;
                 }
                 if (sourceTableKeySet.has(sheetKey)) {
-                    throw new Error(`手动重填清理前无法精确识别纪要表 ${sheetKey} 的 ${kind || 'unknown'} 操作历史 row_id。`);
+                    markReplaceAll([sheetKey], `纪要表 ${sheetKey} 包含 ${kind || 'unknown'} 操作，无法精确提取历史 row_id，降级为使旧索引失效并整表重建。`);
+                    continue;
                 }
                 if (!kind || !sheetKey) {
-                    throw new Error(`手动重填清理前无法确认目标范围内操作 ${kind || 'unknown'} 是否影响纪要表。`);
+                    markReplaceAll(summarySourceTableKeys, `重填范围内存在缺少类型或表键的操作（${kind || 'unknown'}），降级为使旧索引失效并整表重建。`);
+                    continue;
                 }
             }
         }
     }
 
-
     const currentIndex = getAggregatedSummaryVectorIndexSnapshot_ACU()?.summaryVectorIndexState || null;
     return summarySourceTableKeys.flatMap((sourceTableKey) => {
-        const replaceAll = replaceAllBySourceTable.has(sourceTableKey);
+        let replaceAll = replaceAllBySourceTable.has(sourceTableKey);
+        const hasLegacyIndex = currentIndex?.sourceTableKey === sourceTableKey
+            && Array.isArray(currentIndex.rows)
+            && currentIndex.rows.some((row) => row.status !== 'removed');
+        const hasV2Mirror = chatHasSummaryVectorMirrorFrameInIsolation_ACU(chat, isolationKey, sourceTableKey);
+        const hasCurrentIndex = hasLegacyIndex || hasV2Mirror;
+        const extractedBeforeReplaceAll = removedRowIdsBySourceTable.get(sourceTableKey)?.size || 0;
+        if (hasCurrentIndex && extractedBeforeReplaceAll === 0 && !replaceAll) {
+            replaceAll = true;
+            logWarn_ACU(`[Manual Refill] 纪要表 ${sourceTableKey} 存在旧向量索引但重填范围内未提取到纪要行变更，降级为使旧索引失效并整表重建。`);
+        }
         if (replaceAll) {
             collectCurrentIndexedSummaryRowIds_ACU(sourceTableKey).forEach((rowId) => {
                 removedRowIdsBySourceTable.get(sourceTableKey)!.add(rowId);
             });
         }
         const removedRowIds = Array.from(removedRowIdsBySourceTable.get(sourceTableKey) || []).sort();
-        const hasCurrentIndex = currentIndex?.sourceTableKey === sourceTableKey
-            && Array.isArray(currentIndex.rows)
-            && currentIndex.rows.some((row) => row.status !== 'removed');
-        if (hasCurrentIndex && removedRowIds.length === 0 && !replaceAll) {
-            throw new Error(`手动重填清理前无法从目标范围识别纪要表 ${sourceTableKey} 的历史 row_id。`);
-        }
         return [{ sourceTableKey, removedRowIds, replaceAll }];
     });
 }
@@ -237,28 +286,142 @@ function collectManualRefillExcludedSummaryRowIds_ACU(cleanups: ManualRefillSumm
 
 async function snapshotManualRefillSummaryVectors_ACU(
     cleanups: ManualRefillSummaryVectorCleanup_ACU[],
-): Promise<SummaryVectorMirrorRowRemovalSnapshot_ACU | null> {
+    chatIdentity?: ManualRefillChatIdentity_ACU,
+): Promise<{ snapshot: SummaryVectorMirrorRowRemovalSnapshot_ACU | null; warning?: TableUpdatePostCommitWarning_ACU }> {
+    if (!isManualRefillSummaryVectorEnabled_ACU()) return { snapshot: null };
     const excludedRowIds = collectManualRefillExcludedSummaryRowIds_ACU(cleanups);
     const replaceAll = cleanups.some((cleanup) => cleanup.replaceAll === true);
-    if (excludedRowIds.length === 0 && !replaceAll) return null;
-    const worldbook = getCurrentWorldbookConfig_ACU();
-    if (!isVectorPipelineEnabledForCurrentChat_ACU()) return null;
-    if (worldbook.summaryVectorMirrorEnabled === false) return null;
-    return snapshotSummaryVectorMirrorExcludingRowsNow_ACU({
-        excludedRowIds,
-        sourceTableKey: cleanups[0]?.sourceTableKey,
-        ...(replaceAll ? { excludeAllCurrentRows: true } : {}),
-    });
+    if (excludedRowIds.length === 0 && !replaceAll) return { snapshot: null };
+    const sourceTableKey = cleanups[0]?.sourceTableKey;
+    const identityFields = chatIdentity
+        ? { chatIdentity: chatIdentity.storageIdentity, chatFileIdentifier: chatIdentity.chatFileIdentifier }
+        : {};
+    try {
+        const snapshot = await snapshotSummaryVectorMirrorExcludingRowsNow_ACU({
+            excludedRowIds,
+            sourceTableKey,
+            ...(replaceAll ? { excludeAllCurrentRows: true } : {}),
+        });
+        if (
+            replaceAll
+            && snapshot.kind === 'none'
+            && sourceTableKey
+            && chatHasSummaryVectorMirrorFrameInIsolation_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU(), sourceTableKey)
+        ) {
+            return { snapshot: { kind: 'invalidate', sourceTableKey, ...identityFields } };
+        }
+        if (snapshot.kind !== 'none' && chatIdentity) {
+            return {
+                snapshot: {
+                    ...snapshot,
+                    chatIdentity: snapshot.chatIdentity || chatIdentity.storageIdentity,
+                    chatFileIdentifier: snapshot.chatFileIdentifier || chatIdentity.chatFileIdentifier,
+                },
+            };
+        }
+        return { snapshot };
+    } catch (error: any) {
+        const reason = sanitizeRetryFeedback_ACU(error?.message || String(error || 'unknown'), MAX_WARN_ERROR_LENGTH_ACU);
+        const message = `纪要向量索引清理前拍摄快照失败（${reason}），已降级为使旧索引失效并在重填完成后整表重建。`;
+        logWarn_ACU(`[Manual Refill] ${message}`);
+        return {
+            snapshot: sourceTableKey ? { kind: 'invalidate', sourceTableKey, ...identityFields } : null,
+            warning: { code: 'summary_vector_index_failed', message },
+        };
+    }
 }
 
 async function publishManualRefillSummaryVectors_ACU(
     snapshot: SummaryVectorMirrorRowRemovalSnapshot_ACU | null,
-): Promise<void> {
-    if (!snapshot) return;
-    const result = await publishSummaryVectorMirrorRowRemovalSnapshotNow_ACU(snapshot);
-    if (!result.success) {
-        throw new Error(result.errors.join('; ') || result.reason || '纪要表清理后交火索引发布失败。');
+    isolationKey: string,
+    expectedChatIdentity?: ManualRefillChatIdentity_ACU,
+): Promise<{ ok: true; warning?: TableUpdatePostCommitWarning_ACU } | { ok: false; error: string }> {
+    if (!snapshot) return { ok: true };
+    if (expectedChatIdentity && !checkManualRefillChatIdentity_ACU(getChatArray_ACU(), expectedChatIdentity).sameChat) {
+        return {
+            ok: false,
+            error: '手动重填清理后检测到聊天已切换，已停止发布纪要向量索引。',
+        };
     }
+    let firstFailureReason = '';
+    let firstFailureCode = '';
+    try {
+        const result = await publishSummaryVectorMirrorRowRemovalSnapshotNow_ACU(snapshot);
+        if (result.success) return { ok: true };
+        firstFailureCode = String(result.reason || '');
+        firstFailureReason = result.errors.join('; ') || result.reason || '纪要表清理后交火索引发布失败。';
+    } catch (error: any) {
+        firstFailureReason = error?.message || String(error || '纪要表清理后交火索引发布异常。');
+    }
+
+    if (
+        firstFailureCode === 'chat_switched'
+        || (expectedChatIdentity && !checkManualRefillChatIdentity_ACU(getChatArray_ACU(), expectedChatIdentity).sameChat)
+    ) {
+        return {
+            ok: false,
+            error: '发布纪要向量索引期间检测到聊天已切换，已停止索引操作。',
+        };
+    }
+
+    if (snapshot.kind === 'none') {
+        const reason = sanitizeRetryFeedback_ACU(firstFailureReason, MAX_WARN_ERROR_LENGTH_ACU);
+        const message = `纪要向量索引清理未完成（${reason}），将在重填完成后重试重建。`;
+        logWarn_ACU(`[Manual Refill] ${message}`);
+        return { ok: true, warning: { code: 'summary_vector_index_failed', message } };
+    }
+
+    let invalidateFailureReason = firstFailureReason;
+    let invalidateFailureCode = firstFailureCode;
+    if (snapshot.kind === 'ready') {
+        try {
+            const fallbackResult = await publishSummaryVectorMirrorRowRemovalSnapshotNow_ACU({
+                kind: 'invalidate',
+                sourceTableKey: snapshot.sourceTableKey,
+                ...(expectedChatIdentity ? {
+                    chatIdentity: expectedChatIdentity.storageIdentity,
+                    chatFileIdentifier: expectedChatIdentity.chatFileIdentifier,
+                } : {}),
+            });
+            if (fallbackResult.success) {
+                const reason = sanitizeRetryFeedback_ACU(firstFailureReason, MAX_WARN_ERROR_LENGTH_ACU);
+                const message = `纪要向量索引按行清理失败（${reason}），已使旧索引失效，将在重填完成后整表重建。`;
+                logWarn_ACU(`[Manual Refill] ${message}`);
+                return { ok: true, warning: { code: 'summary_vector_index_failed', message } };
+            }
+            invalidateFailureCode = String(fallbackResult.reason || '');
+            invalidateFailureReason = fallbackResult.errors.join('; ') || fallbackResult.reason || '使旧交火索引失效失败。';
+        } catch (fallbackError: any) {
+            invalidateFailureReason = fallbackError?.message || String(fallbackError || '使旧交火索引失效异常。');
+        }
+    }
+
+    if (
+        invalidateFailureCode === 'chat_switched'
+        || (expectedChatIdentity && !checkManualRefillChatIdentity_ACU(getChatArray_ACU(), expectedChatIdentity).sameChat)
+    ) {
+        return {
+            ok: false,
+            error: '使旧纪要向量索引失效期间检测到聊天已切换，已停止索引操作。',
+        };
+    }
+
+    const hasRemainingOldMirror = chatHasSummaryVectorMirrorFrameInIsolation_ACU(
+        getChatArray_ACU(),
+        isolationKey,
+        snapshot.sourceTableKey,
+    );
+    if (!hasRemainingOldMirror) {
+        const reason = sanitizeRetryFeedback_ACU(invalidateFailureReason, MAX_WARN_ERROR_LENGTH_ACU);
+        const message = `纪要向量索引清理未完成（${reason}），当前聊天无残留旧索引帧，将在重填完成后重试重建。`;
+        logWarn_ACU(`[Manual Refill] ${message}`);
+        return { ok: true, warning: { code: 'summary_vector_index_failed', message } };
+    }
+
+    return {
+        ok: false,
+        error: `手动重填清理后无法使旧纪要向量索引失效（${invalidateFailureReason}），为防止召回已清理的旧行，已停止本次重填。`,
+    };
 }
 
 function findModifiedSummaryTableKey_ACU(tableData: Record<string, any>, modifiedKeys: string[]): string | undefined {
@@ -280,25 +443,34 @@ export async function runSummaryVectorFollowupAfterTableFill_ACU(options: {
     sourceTableKeys?: string[];
     targetMessageIndex?: number;
     reason: string;
-}): Promise<void> {
+}): Promise<TableUpdatePostCommitWarning_ACU[]> {
     if (options.reason === 'manual_refill_complete') {
         const worldbook = getCurrentWorldbookConfig_ACU();
-        if (!isVectorPipelineEnabledForCurrentChat_ACU()) return;
-        if (worldbook.summaryVectorMirrorEnabled === false) return;
+        if (!isVectorPipelineEnabledForCurrentChat_ACU()) return [];
+        if (worldbook.summaryVectorMirrorEnabled === false) return [];
         try {
             const result = await rebuildCurrentSummaryVectorIndexNow_ACU({ reason: 'rebuild_repair' });
             if (!result.success) {
-                logWarn_ACU(`[交火模式纪要索引] 手动重填完成后交火索引重建失败：${result.errors.join('; ') || result.reason || 'unknown'}`);
+                const reason = sanitizeRetryFeedback_ACU(
+                    result.errors.join('; ') || result.reason || 'unknown',
+                    MAX_WARN_ERROR_LENGTH_ACU,
+                );
+                const message = `手动重填已完成，但纪要向量索引重建失败：${reason}。请稍后手动重建向量索引，无需重新填表。`;
+                logWarn_ACU(`[交火模式纪要索引] ${message}`);
+                return [{ code: 'summary_vector_index_failed', message }];
             }
         } catch (error: any) {
+            const reason = sanitizeRetryFeedback_ACU(error?.message || String(error || 'unknown'), MAX_WARN_ERROR_LENGTH_ACU);
+            const message = `手动重填已完成，但纪要向量索引重建异常：${reason}。请稍后手动重建向量索引，无需重新填表。`;
             logWarn_ACU('[交火模式纪要索引] 手动重填完成后交火索引重建异常:', error?.message || error);
+            return [{ code: 'summary_vector_index_failed', message }];
         }
-        return;
+        return [];
     }
 
     const ensured = await ensureSummaryVectorMirrorAfterTableFill_ACU();
-    if (ensured.attempted) return;
-    if (!isVectorPipelineEnabledForCurrentChat_ACU()) return;
+    if (ensured.attempted) return [];
+    if (!isVectorPipelineEnabledForCurrentChat_ACU()) return [];
 
     const sourceTableKeys = options.sourceTableKeys?.length
         ? [...new Set(options.sourceTableKeys.filter(Boolean))]
@@ -317,6 +489,7 @@ export async function runSummaryVectorFollowupAfterTableFill_ACU(options: {
             logDebug_ACU(`[交火模式纪要索引] 填表完成后已入队防抖归档, scopeKey=${result.scopeKey}, debounceUntil=${result.debounceUntil}`);
         }
     }
+    return [];
 }
 
 // ============================================================
@@ -358,7 +531,7 @@ export interface BatchUpdateProgressContext {
 
 /** 表格提交后的派生刷新告警；不得作为重新执行表格变更的依据。 */
 export interface TableUpdatePostCommitWarning_ACU {
-    code: 'worldbook_sync_failed';
+    code: 'worldbook_sync_failed' | 'summary_vector_index_failed';
     message: string;
 }
 
@@ -461,13 +634,23 @@ export interface ManualCatchUpPlanningResult_ACU {
     plan?: ManualCatchUpPlan_ACU;
 }
 
+type SettleStagedBoundaryResult_ACU =
+    | { ok: true }
+    | {
+        ok: false;
+        /** 汇合是否已原子写入并严格保存到聊天；为 true 时表示仅运行时发布失败，聊天已落盘。 */
+        persistedToChat: boolean;
+        error: string;
+        diagnosticCode?: ManualUpdateResult['diagnosticCode'];
+    };
+
 async function settleStagedBoundaryAndPublish_ACU(
     stagingRun: TableFillStagingRunContext_ACU,
     originalFullIndex: number,
     session: TableFillStagingSession_ACU | null,
     signal?: AbortSignal,
     chatView?: TableFillChatView_ACU,
-): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: ManualUpdateResult['diagnosticCode'] }> {
+): Promise<SettleStagedBoundaryResult_ACU> {
     const commitResult = await commitStagedSheetsAtFullBoundaryAtomic_ACU(stagingRun.runId, {
         chatKey: stagingRun.chatKey,
         isolationKey: stagingRun.isolationKey,
@@ -483,6 +666,7 @@ async function settleStagedBoundaryAndPublish_ACU(
         await session?.discard();
         return {
             ok: false,
+            persistedToChat: false,
             error: commitResult.error,
             diagnosticCode: commitResult.diagnosticCode ?? 'boundary_commit_failed',
         };
@@ -497,7 +681,15 @@ async function settleStagedBoundaryAndPublish_ACU(
         isolationKey: stagingRun.isolationKey,
     });
     await session?.discard();
-    if (!published.ok) return published;
+    if (!published.ok) {
+        const publishErr = published as { ok: false; error: string; diagnosticCode: 'runtime_publish_failed' };
+        return {
+            ok: false,
+            persistedToChat: true,
+            error: publishErr.error,
+            diagnosticCode: publishErr.diagnosticCode,
+        };
+    }
     notifyTableDataUpdated_ACU({ reason: 'boundary_staging_published', persisted: true });
     return { ok: true };
 }
@@ -3620,7 +3812,7 @@ export async function executeAutoFillStagingGroups_ACU(
     });
     stagingSession = createTableFillStagingSession_ACU(stagingRun, chatView?.assertCurrent);
 
-    const settleStagingBoundary = async (): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: string }> => {
+    const settleStagingBoundary = async (): Promise<SettleStagedBoundaryResult_ACU> => {
         if (!boundaryPlan || boundaryCommitted) return { ok: true };
         if (!stagingRun || stagingRun.overlay.stagedBucketCount === 0) {
             boundaryCommitted = true;
@@ -3634,7 +3826,13 @@ export async function executeAutoFillStagingGroups_ACU(
             return { ok: true };
         }
         const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession, options.abortController?.signal, chatView);
-        if (!settleResult.ok) return settleResult;
+        if (!settleResult.ok) {
+            if ('persistedToChat' in settleResult && settleResult.persistedToChat) {
+                boundaryCommitted = true;
+                stagingSession = null;
+            }
+            return settleResult;
+        }
         boundaryCommitted = true;
         stagingSession = null;
         return { ok: true };
@@ -3693,6 +3891,9 @@ export async function executeAutoFillStagingGroups_ACU(
     }
     const settleResult = await settleStagingBoundary();
     if (settleResult.ok === false) {
+        if ('persistedToChat' in settleResult && settleResult.persistedToChat) {
+            committedBucketCount += stagedBucketCount;
+        }
         return {
             success: false, failedGroups: allGroupKeys,
             error: `跨根 staging 汇合失败：${settleResult.error}`, committedBucketCount,
@@ -5231,7 +5432,13 @@ export async function orchestrateManualCatchUp_ACU(
             return { ok: true };
         }
         const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, originalFullIndex, stagingSession);
-        if (!settleResult.ok) return settleResult;
+        if (!settleResult.ok) {
+            if ('persistedToChat' in settleResult && settleResult.persistedToChat) {
+                boundaryCommitted = true;
+                stagingSession = null;
+            }
+            return settleResult;
+        }
         boundaryCommitted = true;
         stagingSession = null;
         return { ok: true };
@@ -5631,12 +5838,81 @@ async function ensureManualRefillAnchorHealth_ACU(
 
 type ManualRefillIsolatedDataBackup_ACU = {
     index: number;
+    messageRef: any;
+    isUser: boolean;
     present: boolean;
     isolatedData: unknown;
 };
 
+type ManualRefillOutOfRangeVectorBackup_ACU = {
+    index: number;
+    messageRef: any;
+    isUser: boolean;
+    isolationKey: string;
+    present: boolean;
+    summaryVectorIndexFrame: unknown;
+};
+
+type ManualRefillChatIdentity_ACU = {
+    storageIdentity: string;
+    chatFileIdentifier: string;
+    isolationKey: string;
+};
+
+type ManualRefillPreCleanupBackup_ACU = {
+    chatIdentity: ManualRefillChatIdentity_ACU;
+    chatRef: any[];
+    chatLength: number;
+    inRangeIsolatedData: ManualRefillIsolatedDataBackup_ACU[];
+    outOfRangeVectorFrames: ManualRefillOutOfRangeVectorBackup_ACU[];
+};
+
+type ResolvedManualRefillBackupTargets_ACU =
+    | {
+        ok: true;
+        inRangeTargets: Array<{ targetIndex: number; item: ManualRefillIsolatedDataBackup_ACU }>;
+        outOfRangeTargets: Array<{ targetIndex: number; item: ManualRefillOutOfRangeVectorBackup_ACU }>;
+    }
+    | { ok: false; reason: string };
+
 function cloneJsonValue_ACU<T>(value: T): T {
     return value === undefined ? value : JSON.parse(JSON.stringify(value));
+}
+
+function captureManualRefillChatIdentity_ACU(
+    chat: any[] | null | undefined,
+    isolationKey: string,
+): ManualRefillChatIdentity_ACU {
+    return {
+        storageIdentity: getActiveChatStorageIdentity_ACU(Array.isArray(chat) ? chat : []),
+        chatFileIdentifier: String(currentChatFileIdentifier_ACU || '').trim(),
+        isolationKey,
+    };
+}
+
+function checkManualRefillChatIdentity_ACU(
+    chat: any[] | null | undefined,
+    expected: ManualRefillChatIdentity_ACU,
+): { sameChat: true } | { sameChat: false; reason: 'chat_switched' | 'isolation_changed' } {
+    if (!Array.isArray(chat) || chat.length === 0) {
+        return { sameChat: false, reason: 'chat_switched' };
+    }
+    const currentStorageIdentity = getActiveChatStorageIdentity_ACU(chat);
+    if (
+        expected.storageIdentity
+        && currentStorageIdentity
+        && currentStorageIdentity !== expected.storageIdentity
+    ) {
+        return { sameChat: false, reason: 'chat_switched' };
+    }
+    const currentFileId = String(currentChatFileIdentifier_ACU || '').trim();
+    if (expected.chatFileIdentifier !== currentFileId) {
+        return { sameChat: false, reason: 'chat_switched' };
+    }
+    if (getCurrentIsolationKey_ACU() !== expected.isolationKey) {
+        return { sameChat: false, reason: 'isolation_changed' };
+    }
+    return { sameChat: true };
 }
 
 function snapshotMessageIsolatedData_ACU(
@@ -5645,23 +5921,132 @@ function snapshotMessageIsolatedData_ACU(
 ): ManualRefillIsolatedDataBackup_ACU[] {
     return messageIndices.map((index) => {
         const message = Array.isArray(chat) ? chat[index] : null;
-        const present = Boolean(message && typeof message === 'object'
-            && Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData'));
+        const present = Boolean(
+            message && typeof message === 'object'
+            && Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData')
+            && message.TavernDB_ACU_IsolatedData !== undefined,
+        );
         return {
             index,
+            messageRef: message && typeof message === 'object' ? message : null,
+            isUser: Boolean(message?.is_user),
             present,
             isolatedData: present ? cloneJsonValue_ACU(message.TavernDB_ACU_IsolatedData) : undefined,
         };
     });
 }
 
-function restoreMessageIsolatedData_ACU(
+function snapshotManualRefillPreCleanupBackup_ACU(
     chat: any[],
-    backup: ManualRefillIsolatedDataBackup_ACU[],
+    refillCleanupIndices: number[],
+    isolationKey: string,
+): ManualRefillPreCleanupBackup_ACU {
+    const safeChat = Array.isArray(chat) ? chat : [];
+    const inRangeSet = new Set(refillCleanupIndices);
+    const inRangeIsolatedData = snapshotMessageIsolatedData_ACU(safeChat, refillCleanupIndices);
+    const outOfRangeVectorFrames: ManualRefillOutOfRangeVectorBackup_ACU[] = [];
+    for (let index = 0; index < safeChat.length; index += 1) {
+        if (inRangeSet.has(index)) continue;
+        const message = safeChat[index];
+        if (!message || message.is_user) continue;
+        const tagData = readIsolatedTagData_ACU(message, isolationKey);
+        if (!isV2TagData_ACU(tagData)) continue;
+        const present = Object.prototype.hasOwnProperty.call(tagData.storageFrame, 'summaryVectorIndexFrame')
+            && tagData.storageFrame.summaryVectorIndexFrame !== undefined;
+        outOfRangeVectorFrames.push({
+            index,
+            messageRef: message,
+            isUser: false,
+            isolationKey,
+            present,
+            summaryVectorIndexFrame: present ? cloneJsonValue_ACU(tagData.storageFrame.summaryVectorIndexFrame) : undefined,
+        });
+    }
+    return {
+        chatIdentity: captureManualRefillChatIdentity_ACU(safeChat, isolationKey),
+        chatRef: safeChat,
+        chatLength: safeChat.length,
+        inRangeIsolatedData,
+        outOfRangeVectorFrames,
+    };
+}
+
+function resolveSingleBackupMessageIndex_ACU(
+    chat: any[],
+    backup: ManualRefillPreCleanupBackup_ACU,
+    item: { index: number; messageRef: any; isUser: boolean },
+    allowIndexFallbackForFreshArray: boolean,
+): number {
+    if (item.messageRef && typeof item.messageRef === 'object') {
+        if (chat[item.index] === item.messageRef) {
+            return item.index;
+        }
+        const movedIndex = chat.indexOf(item.messageRef);
+        if (movedIndex >= 0 && Boolean(chat[movedIndex]?.is_user) === item.isUser) {
+            return movedIndex;
+        }
+        // 同一聊天数组实例里找不到原消息对象引用：该楼层已被删除或替换，严禁按旧下标覆盖其他楼层。
+        if (chat === backup.chatRef) {
+            return -1;
+        }
+    }
+    if (
+        allowIndexFallbackForFreshArray
+        && chat.length === backup.chatLength
+        && item.index >= 0
+        && item.index < chat.length
+        && chat[item.index]
+        && typeof chat[item.index] === 'object'
+        && Boolean(chat[item.index].is_user) === item.isUser
+    ) {
+        return item.index;
+    }
+    return -1;
+}
+
+function resolveManualRefillBackupTargets_ACU(
+    chat: any[] | null | undefined,
+    backup: ManualRefillPreCleanupBackup_ACU,
+    allowIndexFallbackForFreshArray = true,
+): ResolvedManualRefillBackupTargets_ACU {
+    if (!Array.isArray(chat) || chat.length === 0) {
+        return { ok: false, reason: '聊天记录为空' };
+    }
+    const usedIndices = new Set<number>();
+    const inRangeTargets: Array<{ targetIndex: number; item: ManualRefillIsolatedDataBackup_ACU }> = [];
+    for (const item of backup.inRangeIsolatedData) {
+        const targetIndex = resolveSingleBackupMessageIndex_ACU(chat, backup, item, allowIndexFallbackForFreshArray);
+        if (targetIndex < 0 || usedIndices.has(targetIndex)) {
+            return { ok: false, reason: `原重填楼层 #${item.index} 已被删除或无法可靠对应` };
+        }
+        usedIndices.add(targetIndex);
+        inRangeTargets.push({ targetIndex, item });
+    }
+    const outOfRangeTargets: Array<{ targetIndex: number; item: ManualRefillOutOfRangeVectorBackup_ACU }> = [];
+    for (const item of backup.outOfRangeVectorFrames) {
+        const targetIndex = resolveSingleBackupMessageIndex_ACU(chat, backup, item, allowIndexFallbackForFreshArray);
+        if (targetIndex < 0 || usedIndices.has(targetIndex)) {
+            return { ok: false, reason: `原范围外索引楼层 #${item.index} 已被删除或无法可靠对应` };
+        }
+        const tagData = readIsolatedTagData_ACU(chat[targetIndex], item.isolationKey);
+        if (!isV2TagData_ACU(tagData)) {
+            return { ok: false, reason: `原范围外索引楼层 #${item.index} 不再包含有效的 V2 存储帧` };
+        }
+        usedIndices.add(targetIndex);
+        outOfRangeTargets.push({ targetIndex, item });
+    }
+    return { ok: true, inRangeTargets, outOfRangeTargets };
+}
+
+function restoreManualRefillBackupTargets_ACU(
+    chat: any[],
+    targets: {
+        inRangeTargets: Array<{ targetIndex: number; item: ManualRefillIsolatedDataBackup_ACU }>;
+        outOfRangeTargets: Array<{ targetIndex: number; item: ManualRefillOutOfRangeVectorBackup_ACU }>;
+    },
 ): void {
-    if (!Array.isArray(chat) || backup.length === 0) return;
-    for (const item of backup) {
-        const message = chat[item.index];
+    for (const { targetIndex, item } of targets.inRangeTargets) {
+        const message = chat[targetIndex];
         if (!message || typeof message !== 'object') continue;
         if (!item.present) {
             delete message.TavernDB_ACU_IsolatedData;
@@ -5669,6 +6054,50 @@ function restoreMessageIsolatedData_ACU(
         }
         message.TavernDB_ACU_IsolatedData = cloneJsonValue_ACU(item.isolatedData);
     }
+    for (const { targetIndex, item } of targets.outOfRangeTargets) {
+        const message = chat[targetIndex];
+        const tagData = readIsolatedTagData_ACU(message, item.isolationKey);
+        if (!isV2TagData_ACU(tagData)) continue;
+        if (!item.present) {
+            delete tagData.storageFrame.summaryVectorIndexFrame;
+            continue;
+        }
+        tagData.storageFrame.summaryVectorIndexFrame = cloneJsonValue_ACU(item.summaryVectorIndexFrame) as any;
+    }
+}
+
+function verifyManualRefillBackupTargetsApplied_ACU(
+    chat: any[],
+    targets: {
+        inRangeTargets: Array<{ targetIndex: number; item: ManualRefillIsolatedDataBackup_ACU }>;
+        outOfRangeTargets: Array<{ targetIndex: number; item: ManualRefillOutOfRangeVectorBackup_ACU }>;
+    },
+): boolean {
+    for (const { targetIndex, item } of targets.inRangeTargets) {
+        const message = chat[targetIndex];
+        if (!message || typeof message !== 'object') return false;
+        const actualPresent = Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData')
+            && message.TavernDB_ACU_IsolatedData !== undefined;
+        if (actualPresent !== item.present) return false;
+        if (item.present && JSON.stringify(message.TavernDB_ACU_IsolatedData) !== JSON.stringify(item.isolatedData)) {
+            return false;
+        }
+    }
+    for (const { targetIndex, item } of targets.outOfRangeTargets) {
+        const message = chat[targetIndex];
+        const tagData = readIsolatedTagData_ACU(message, item.isolationKey);
+        if (!isV2TagData_ACU(tagData)) return false;
+        const actualPresent = Object.prototype.hasOwnProperty.call(tagData.storageFrame, 'summaryVectorIndexFrame')
+            && tagData.storageFrame.summaryVectorIndexFrame !== undefined;
+        if (actualPresent !== item.present) return false;
+        if (
+            item.present
+            && JSON.stringify(tagData.storageFrame.summaryVectorIndexFrame) !== JSON.stringify(item.summaryVectorIndexFrame)
+        ) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function buildNextManualRefillSessionSnapshot_ACU(
@@ -5731,6 +6160,7 @@ export async function orchestrateManualUpdate_ACU(
     } = {},
 ): Promise<ManualUpdateResult> {
     let committedBucketCount = 0;
+    let stagedBucketCount = 0;
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
     let manualRefillSession: ManualRefillSessionStateV1_ACU | null = null;
     let resumedFromSession = false;
@@ -5741,66 +6171,195 @@ export async function orchestrateManualUpdate_ACU(
     let stagingRun: TableFillStagingRunContext_ACU | null = null;
     let stagingSession: TableFillStagingSession_ACU | null = null;
     let boundaryCommitted = false;
-    // 破坏性清理是否已开始。零提交失败会恢复清理前 IsolatedData；一旦已有 bucket
-    // 落盘，就不再回滚清理，只按已提交事实对齐运行时（#18 问题四）。
+    let boundaryPublishFailed = false;
+    // 破坏性清理是否已开始。零提交失败会恢复清理前范围内数据与范围外索引帧；
+    // 一旦已有 bucket 计入完成，就不再回滚清理，只按已提交事实对齐运行时（#18 问题四）。
     let refillCleanupStarted = false;
-    let refillCleanupBackup: ManualRefillIsolatedDataBackup_ACU[] | null = null;
+    let refillCleanupBackup: ManualRefillPreCleanupBackup_ACU | null = null;
+    let manualRefillStartChatIdentity: ManualRefillChatIdentity_ACU | null = null;
     let manualRefillSummarySourceTableKeys: string[] = [];
+    const buildManualRefillFailureResult = (errorMessage: string): ManualUpdateResult => ({
+        success: false,
+        error: errorMessage,
+        ...(committedBucketCount > 0 ? { committedBucketCount, dataCommitted: true } : {}),
+        ...(manualRefillSession ? { manualRefillSessionRunId: manualRefillSession.runId } : {}),
+        ...(resumedFromSession ? { resumedFromSession: true } : {}),
+        ...(postCommitWarnings.length ? { postCommitWarnings } : {}),
+    });
     const failManualRefillSession = async (failureError: string): Promise<ManualUpdateResult> => {
-        if (committedBucketCount === 0 && refillCleanupBackup) {
+        if (stagingSession && !boundaryCommitted) {
             try {
-                restoreMessageIsolatedData_ACU(getChatArray_ACU(), refillCleanupBackup);
-                await saveChatToHostStrict_ACU();
-            } catch (restoreError) {
-                logError_ACU('[Manual Refill] 零提交失败后恢复清理前数据失败:', restoreError);
+                await stagingSession.discard();
+            } catch (discardError) {
+                logWarn_ACU('[Manual Refill] 失败后丢弃未汇合的跨根 staging 异常:', discardError);
+            }
+            stagingSession = null;
+        }
+        stagedBucketCount = 0;
+        if (refillCleanupStarted && committedBucketCount === 0 && refillCleanupBackup) {
+            const liveChatBeforeRestore = getChatArray_ACU();
+            const identityBeforeRestore = checkManualRefillChatIdentity_ACU(liveChatBeforeRestore, refillCleanupBackup.chatIdentity);
+            if (!identityBeforeRestore.sameChat) {
+                const switchReason = 'reason' in identityBeforeRestore ? identityBeforeRestore.reason : 'chat_switched';
+                logWarn_ACU('[Manual Refill] 零提交失败时检测到聊天或隔离域已切换，跳过恢复写回，避免污染其他聊天。');
+                return buildManualRefillFailureResult(
+                    switchReason === 'isolation_changed'
+                        ? `${failureError} 检测到隔离标签已切换，已停止写回原隔离域恢复数据，未改动当前数据。`
+                        : `${failureError} 检测到聊天已切换，已停止写回原聊天恢复数据，未改动当前聊天；原聊天本次已清理的数据未能自动恢复。`,
+                );
+            }
+            const resolvedTargets = resolveManualRefillBackupTargets_ACU(liveChatBeforeRestore, refillCleanupBackup, true);
+            if (!resolvedTargets.ok) {
+                const mapReason = 'reason' in resolvedTargets ? resolvedTargets.reason : '无法对应原楼层';
+                logWarn_ACU('[Manual Refill] 零提交失败时检测到楼层结构变化，无法可靠对应原楼层，停止写回:', mapReason);
+                return buildManualRefillFailureResult(
+                    `${failureError} 当前聊天楼层结构已发生变化（${mapReason}），已停止写回恢复数据以避免覆盖错误楼层；原数据未能自动恢复。`,
+                );
+            }
+            const MAX_RESTORE_SAVE_ATTEMPTS = 2;
+            restoreManualRefillBackupTargets_ACU(liveChatBeforeRestore, resolvedTargets);
+            let restoreSaved = false;
+            let restoreSaveError: any = null;
+            let switchedDuringRetry = false;
+            for (let attempt = 1; attempt <= MAX_RESTORE_SAVE_ATTEMPTS; attempt += 1) {
+                if (attempt > 1 && !checkManualRefillChatIdentity_ACU(getChatArray_ACU(), refillCleanupBackup.chatIdentity).sameChat) {
+                    switchedDuringRetry = true;
+                    break;
+                }
+                try {
+                    await saveChatToHostStrict_ACU();
+                    restoreSaved = true;
+                    restoreSaveError = null;
+                    break;
+                } catch (restoreError: any) {
+                    restoreSaveError = restoreError;
+                    logError_ACU(
+                        `[Manual Refill] 零提交失败后恢复清理前数据与索引保存失败（第 ${attempt}/${MAX_RESTORE_SAVE_ATTEMPTS} 次）:`,
+                        restoreError,
+                    );
+                }
+            }
+            if (switchedDuringRetry) {
+                logWarn_ACU('[Manual Refill] 恢复保存重试期间检测到聊天已切换，已停止重试，未改动当前聊天。');
+                return buildManualRefillFailureResult(
+                    `${failureError} 恢复保存重试期间检测到聊天已切换，已停止保存，未改动当前聊天。`,
+                );
+            }
+            if (!restoreSaved) {
+                // 保留内存中已还原的原数据与原索引，不回退到已清理态，也不调用 loadAllChatMessages_ACU 覆盖内存；
+                // 后续任意一次聊天保存成功即可把这份原数据落盘。
+                if (checkManualRefillChatIdentity_ACU(getChatArray_ACU(), refillCleanupBackup.chatIdentity).sameChat) {
+                    try {
+                        await refreshData();
+                    } catch (refreshError) {
+                        logWarn_ACU('[Manual Refill] 恢复保存失败后刷新运行时数据失败:', refreshError);
+                    }
+                }
+                const restoreReason = restoreSaveError?.message || String(restoreSaveError || '保存失败');
+                return buildManualRefillFailureResult(
+                    `${failureError} 原数据已在当前页面还原，但保存失败，请先不要刷新或切换聊天，重新保存成功后才算恢复（失败原因：${restoreReason}）。`,
+                );
+            }
+            let reloadFailed = false;
+            try {
+                await loadAllChatMessages_ACU();
+            } catch (reloadError) {
+                reloadFailed = true;
+                logWarn_ACU('[Manual Refill] 恢复保存后重新同步聊天消息失败:', reloadError);
+            }
+            const postReloadChat = getChatArray_ACU();
+            if (!checkManualRefillChatIdentity_ACU(postReloadChat, refillCleanupBackup.chatIdentity).sameChat) {
+                logWarn_ACU('[Manual Refill] 恢复保存后检测到聊天已切换，跳过后续刷新。');
+                return buildManualRefillFailureResult(
+                    `${failureError} 恢复保存后检测到聊天已切换，未能校验原聊天恢复状态，未改动当前聊天。`,
+                );
+            }
+            const postReloadTargets = resolveManualRefillBackupTargets_ACU(postReloadChat, refillCleanupBackup, true);
+            const verified = !reloadFailed
+                && postReloadTargets.ok
+                && verifyManualRefillBackupTargetsApplied_ACU(postReloadChat, postReloadTargets);
+            if (!verified) {
+                // 若宿主读回仍不一致且仍可可靠对应原楼层，把内存重新还原为清理前原数据与原索引并保留在当前页面，防止丢失最后一份副本。
+                if (postReloadTargets.ok) {
+                    restoreManualRefillBackupTargets_ACU(postReloadChat, postReloadTargets);
+                }
                 try {
                     await refreshData();
                 } catch (refreshError) {
-                    logWarn_ACU('[Manual Refill] 恢复失败后刷新运行时数据失败:', refreshError);
+                    logWarn_ACU('[Manual Refill] 恢复校验不一致后刷新运行时数据失败:', refreshError);
                 }
-                return {
-                    success: false,
-                    error: failureError,
-                    ...(manualRefillSession ? { manualRefillSessionRunId: manualRefillSession.runId } : {}),
-                    ...(resumedFromSession ? { resumedFromSession: true } : {}),
-                    ...(postCommitWarnings.length ? { postCommitWarnings } : {}),
-                };
+                return buildManualRefillFailureResult(
+                    `${failureError} 原数据已在当前页面还原，但保存失败（保存后校验发现聊天存储与内存不一致），请先不要刷新或切换聊天，重新保存成功后才算恢复。`,
+                );
+            }
+            try {
+                await refreshData();
+            } catch (refreshError) {
+                logWarn_ACU('[Manual Refill] 恢复后刷新运行时数据失败:', refreshError);
+            }
+            return buildManualRefillFailureResult(`${failureError} 已恢复清理前的表格数据与索引。`);
+        }
+
+        const shouldRefreshCurrentChat = !refillCleanupBackup
+            || checkManualRefillChatIdentity_ACU(getChatArray_ACU(), refillCleanupBackup.chatIdentity).sameChat;
+        if (shouldRefreshCurrentChat) {
+            try {
+                await loadAllChatMessages_ACU();
+                if (boundaryPublishFailed && isSqliteMode()) {
+                    await reloadStorageProvider();
+                }
+                await refreshData();
+            } catch (refreshError) {
+                logWarn_ACU('[Manual Refill] 失败后刷新运行时数据失败:', refreshError);
             }
         }
-        try {
-            await loadAllChatMessages_ACU();
-            await refreshData();
-        } catch (refreshError) {
-            logWarn_ACU('[Manual Refill] 失败后刷新运行时数据失败:', refreshError);
+        if (refillCleanupStarted && committedBucketCount > 0) {
+            return buildManualRefillFailureResult(
+                `${failureError} 已有 ${committedBucketCount} 个批次计入完成，已保留已完成批次，未自动恢复已清理的旧数据（已清理的数据不可恢复）。`,
+            );
         }
-        return {
-            success: false,
-            error: failureError,
-            ...(manualRefillSession ? { manualRefillSessionRunId: manualRefillSession.runId } : {}),
-            ...(resumedFromSession ? { resumedFromSession: true } : {}),
-            ...(postCommitWarnings.length ? { postCommitWarnings } : {}),
-        };
+        return buildManualRefillFailureResult(failureError);
     };
     // 跨根 staging 汇合：边界前 bucket 只进入 run 级 staging（不写聊天 V2 frame），
     // 到达原 full 边界时把累计目标表快照原子折叠为原根的 sheet_rebase（正式根），
     // 边界后段恢复普通逐 bucket 持久化。零 staging 则直接丢弃（不写任何聊天帧）。
-    const settleStagingBoundary = async (): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: string }> => {
+    const settleStagingBoundary = async (): Promise<SettleStagedBoundaryResult_ACU> => {
         if (!boundaryPlan || boundaryCommitted) return { ok: true };
         if (!stagingRun || stagingRun.overlay.stagedBucketCount === 0) {
             boundaryCommitted = true;
+            stagedBucketCount = 0;
             await stagingSession?.discard();
+            stagingSession = null;
             return { ok: true };
         }
         const fullIndex = boundaryPlan.scope.originalFullIndex;
         if (fullIndex === null) {
             boundaryCommitted = true;
+            stagedBucketCount = 0;
             await stagingSession?.discard();
+            stagingSession = null;
             return { ok: true };
         }
         const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession);
-        if (!settleResult.ok) return settleResult;
+        if (!settleResult.ok) {
+            stagingSession = null;
+            if ('persistedToChat' in settleResult && settleResult.persistedToChat) {
+                // 汇合已严格写入聊天，仅运行时发布失败：暂存批次计入已提交并标记 boundaryCommitted，
+                // 严禁按零提交恢复覆盖已落盘的新数据。
+                boundaryCommitted = true;
+                boundaryPublishFailed = true;
+                committedBucketCount += stagedBucketCount;
+                stagedBucketCount = 0;
+            } else {
+                stagedBucketCount = 0;
+            }
+            return settleResult;
+        }
         boundaryCommitted = true;
         stagingSession = null;
+        // 只有边界前暂存成功原子汇合写入聊天后，才把暂存批次计入已提交。
+        committedBucketCount += stagedBucketCount;
+        stagedBucketCount = 0;
         return { ok: true };
     };
 
@@ -6033,6 +6592,11 @@ export async function orchestrateManualUpdate_ACU(
         // 手动填表先无条件清空本次范围内选中表的 checkpoint 与增量，再完全沿用自动填表语义
         // （逐 bucket 取 bucketFirstMessageIndex - 1）解析基底。初始基线保持原位，不做前移。
         // 断点续跑路径保留已提交的 bucket，不重新执行破坏性清理与建根。
+        if (manualRefillEnabled) {
+            // 无论向量功能是否开启或是否跳过行号收集，都预先收集纪要表清单与起始聊天身份，供重填完成后索引重建与切聊防护使用。
+            manualRefillStartChatIdentity = captureManualRefillChatIdentity_ACU(liveChat, getCurrentIsolationKey_ACU());
+            manualRefillSummarySourceTableKeys = collectManualRefillSummarySourceTableKeys_ACU(targetKeys);
+        }
         if (manualRefillEnabled && resumedFromSession) {
             const currentIsolationKey = getCurrentIsolationKey_ACU();
             const remainingScopeIndices = [...new Set(Object.values(updateGroups).flatMap(group => group.indices))].sort((a, b) => a - b);
@@ -6182,12 +6746,39 @@ export async function orchestrateManualUpdate_ACU(
 
             let summaryVectorCleanups: ManualRefillSummaryVectorCleanup_ACU[] = [];
             let summaryVectorRemovalSnapshot: SummaryVectorMirrorRowRemovalSnapshot_ACU | null = null;
-            try {
+            const cleanupChatIdentity = captureManualRefillChatIdentity_ACU(getChatArray_ACU(), currentIsolationKey);
+            if (isManualRefillSummaryVectorEnabled_ACU()) {
                 summaryVectorCleanups = collectManualRefillSummaryVectorCleanup_ACU(refillCleanupIndices, targetKeys);
-                manualRefillSummarySourceTableKeys = summaryVectorCleanups.map((cleanup) => cleanup.sourceTableKey);
                 // 必须在 clear 之前拍摄 head：范围内 purge 会删掉镜像，模板根会改 C 指纹。
-                summaryVectorRemovalSnapshot = await snapshotManualRefillSummaryVectors_ACU(summaryVectorCleanups);
-                refillCleanupBackup = snapshotMessageIsolatedData_ACU(getChatArray_ACU(), refillCleanupIndices);
+                const snapshotOutcome = await snapshotManualRefillSummaryVectors_ACU(
+                    summaryVectorCleanups,
+                    cleanupChatIdentity,
+                );
+                summaryVectorRemovalSnapshot = snapshotOutcome.snapshot;
+                if (snapshotOutcome.warning) {
+                    postCommitWarnings.push(snapshotOutcome.warning);
+                }
+            } else if (manualRefillSummarySourceTableKeys.length > 0) {
+                // 向量关闭时不收集历史行号、不拍 head，但若聊天留有旧的 summaryVectorIndexFrame，
+                // 仍须在清理后将其失效，防止之后重新开启向量时召回重填前的旧行。
+                const leftoverSourceTableKey = manualRefillSummarySourceTableKeys.find((sheetKey) => (
+                    chatHasSummaryVectorMirrorFrameInIsolation_ACU(getChatArray_ACU(), currentIsolationKey, sheetKey)
+                ));
+                if (leftoverSourceTableKey) {
+                    summaryVectorRemovalSnapshot = {
+                        kind: 'invalidate',
+                        sourceTableKey: leftoverSourceTableKey,
+                        chatIdentity: cleanupChatIdentity.storageIdentity,
+                        chatFileIdentifier: cleanupChatIdentity.chatFileIdentifier,
+                    };
+                }
+            }
+            try {
+                refillCleanupBackup = snapshotManualRefillPreCleanupBackup_ACU(
+                    getChatArray_ACU(),
+                    refillCleanupIndices,
+                    currentIsolationKey,
+                );
                 refillCleanupStarted = true;
                 await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys);
             } catch (error: any) {
@@ -6231,30 +6822,37 @@ export async function orchestrateManualUpdate_ACU(
                 return await failManualRefillSession(failureError);
             }
 
-            // 按清表前拍下的 head 发布剩余行。禁止按 reload 后的空模板表重建，
+            // 按清表前拍下的 head 发布剩余行或使旧索引失效。禁止按 reload 后的空模板表重建，
             // 否则会写出 dimension=0 的非法 vector_full，后续 persist 在 #0 失败。
-            try {
-                await publishManualRefillSummaryVectors_ACU(summaryVectorRemovalSnapshot);
-            } catch (error: any) {
-                logError_ACU('[Manual Refill] 清理后发布交火索引失败:', error);
-                return await failManualRefillSession(error?.message || '手动重填清理后发布交火索引失败。');
+            const vectorPublishResult = await publishManualRefillSummaryVectors_ACU(
+                summaryVectorRemovalSnapshot,
+                currentIsolationKey,
+                refillCleanupBackup?.chatIdentity || cleanupChatIdentity,
+            );
+            if (!vectorPublishResult.ok) {
+                const publishError = 'error' in vectorPublishResult ? vectorPublishResult.error : '手动重填清理后无法使旧纪要向量索引失效。';
+                logError_ACU('[Manual Refill] 清理后无法使旧交火索引失效:', publishError);
+                return await failManualRefillSession(publishError);
+            }
+            if (vectorPublishResult.warning) {
+                postCommitWarnings.push(vectorPublishResult.warning);
             }
 
             // 跨根 staging 的 run 上下文在本任务全部前置改写（清理、模板临时根、reload）
             // 之后建立：此时冻结的原 full 根指纹才等于边界汇合时 live frame 应有的指纹，
             // 后续任何不匹配都只能来自外部改写。清理后原 full 根若已消失或位移，
-            // 边界汇合必然失败，必须在任何 AI 调用前 fail-closed（清理已发生，按已提交事实对齐运行时）。
+            // 边界汇合必然失败，必须在任何 AI 调用前 fail-closed（零提交时恢复清理前数据与索引）。
             if (boundaryPlan) {
                 const liveChatAfterCleanup = getChatArray_ACU();
                 const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(liveChatAfterCleanup, currentIsolationKey);
                 if (fullIndexAfterCleanup !== originalFullIndex) {
                     logError_ACU(`[Manual Refill] 清理后原 full checkpoint 位置变化：清理前 #${originalFullIndex}，清理后 #${fullIndexAfterCleanup}；跨根 staging 失去汇合目标。`);
-                    return await failManualRefillSession(`手动重填清理后原 full checkpoint 位置发生变化（清理前 #${originalFullIndex}，清理后 #${fullIndexAfterCleanup}），无法建立跨根 staging 汇合目标；已在 AI 调用前停止。已清理的数据不可恢复，请检查该聊天的 checkpoint 布局后重试。`);
+                    return await failManualRefillSession(`手动重填清理后原 full checkpoint 位置发生变化（清理前 #${originalFullIndex}，清理后 #${fullIndexAfterCleanup}），无法建立跨根 staging 汇合目标；已在 AI 调用前停止，请检查该聊天的 checkpoint 布局后重试。`);
                 }
                 const fingerprintAfterCleanup = readOriginalFullFrameFingerprint_ACU(liveChatAfterCleanup, currentIsolationKey, originalFullIndex);
                 if (!fingerprintAfterCleanup) {
                     logError_ACU(`[Manual Refill] 清理后原 full checkpoint #${originalFullIndex} 不再是正式 full 根，无法读取指纹。`);
-                    return await failManualRefillSession(`手动重填清理后原 full checkpoint（#${originalFullIndex}）已不存在或不再是正式 full 根，无法建立跨根 staging；已在 AI 调用前停止。已清理的数据不可恢复，请检查该聊天的 checkpoint 布局后重试。`);
+                    return await failManualRefillSession(`手动重填清理后原 full checkpoint（#${originalFullIndex}）已不存在或不再是正式 full 根，无法建立跨根 staging；已在 AI 调用前停止，请检查该聊天的 checkpoint 布局后重试。`);
                 }
                 stagingRun = createTableFillStagingRunContext_ACU({
                     runId: boundaryPlan.scope.runId,
@@ -6282,7 +6880,7 @@ export async function orchestrateManualUpdate_ACU(
             if (!runtimeSheetKeysMatchSnapshot_ACU(manualUpdateSnapshotKeys)) {
                 logWarn_ACU('[Manual Update] runtime 在 AI 调用前一刻变化，已阻止手动更新（快照未匹配）。');
                 if (manualRefillEnabled) {
-                    return await failManualRefillSession('表格运行时在确认期间发生变化，已取消本次手动填表；已清理的数据不可恢复，请确认后重试。');
+                    return await failManualRefillSession('表格运行时在确认期间发生变化，已取消本次手动填表，请确认后重试。');
                 }
                 return { success: false, error: '表格运行时在确认期间发生变化，已取消本次手动填表，请确认后重试。' };
             }
@@ -6383,7 +6981,7 @@ export async function orchestrateManualUpdate_ACU(
                 if (!runtimeSheetKeysMatchSnapshot_ACU(manualUpdateSnapshotKeys)) {
                     logWarn_ACU(`[Manual Update] runtime 在第 ${chunkIndex} 批 AI 调用前一刻变化，已阻止该批执行（快照未匹配）。`);
                     if (manualRefillEnabled) {
-                        return await failManualRefillSession('表格运行时在确认期间发生变化，已取消本次手动填表；已清理的数据不可恢复，请确认后重试。');
+                        return await failManualRefillSession('表格运行时在确认期间发生变化，已取消本次手动填表，请确认后重试。');
                     }
                     return { success: false, error: '表格运行时在确认期间发生变化，已取消本次手动填表，请确认后重试。' };
                 }
@@ -6444,10 +7042,13 @@ export async function orchestrateManualUpdate_ACU(
                                 stagingSession: stagingSession || undefined,
                                 syncAfterCommit: false,
                             });
-                            committedBucketCount += preResult.committedBucketCount;
+                            stagedBucketCount += preResult.committedBucketCount;
                             postCommitWarnings.push(...(preResult.postCommitWarnings || []));
-                            if (!preResult.success) {
-                                failedGroups.push({ key: group.key, error: preResult.error || '边界前 staging 提交失败。' });
+                            if (!preResult.success || preResult.aborted || wasStoppedByUser_ACU) {
+                                failedGroups.push({
+                                    key: group.key,
+                                    error: preResult.error || (wasStoppedByUser_ACU ? '手动更新已终止。' : '边界前 staging 提交失败。'),
+                                });
                                 groupFailed = true;
                                 break;
                             }
@@ -6458,7 +7059,11 @@ export async function orchestrateManualUpdate_ACU(
                         if (!groupFailed && postSegments.length > 0) {
                             const settleResult = await settleStagingBoundary();
                             if (!settleResult.ok) {
-                                failedGroups.push({ key: group.key, error: `跨根 staging 汇合失败：${(settleResult as { ok: false; error: string }).error}` });
+                                const settleErr = settleResult as Extract<SettleStagedBoundaryResult_ACU, { ok: false }>;
+                                const errMsg = settleErr.persistedToChat
+                                    ? `跨根暂存数据已保存到聊天，但运行时刷新失败：${settleErr.error}`
+                                    : `跨根 staging 汇合失败：${settleErr.error}`;
+                                failedGroups.push({ key: group.key, error: errMsg });
                                 groupFailed = true;
                                 break;
                             }
@@ -6500,7 +7105,7 @@ export async function orchestrateManualUpdate_ACU(
                     if (rebaselined.ok === false) {
                         logWarn_ACU(`[Manual Update] ${rebaselined.error}`);
                         if (manualRefillEnabled) {
-                            return await failManualRefillSession(`${rebaselined.error}已清理的数据不可恢复，已提交的批次已保留。`);
+                            return await failManualRefillSession(rebaselined.error);
                         }
                         return { success: false, error: rebaselined.error };
                     }
@@ -6522,15 +7127,25 @@ export async function orchestrateManualUpdate_ACU(
         }
 
         // 跨根 staging 收尾：若所有目标都早于原 full 边界（未触发循环内汇合），
-        // 正常完成时仍须把已提交 staging 成果原子汇合回原根；零 staging 则丢弃。
-        // 这是 run 的正常终态，staging 只是内存状态，不会遗留持久化改写。
+        // 仅在无失败且未被用户终止时才把已暂存成果原子汇合回原根；否则直接丢弃暂存，
+        // 交由 failManualRefillSession 按零提交恢复清理前数据与索引。
         if (manualRefillEnabled && boundaryPlan && stagingRun && !boundaryCommitted) {
-            const settleResult = await settleStagingBoundary();
-            if (!settleResult.ok) {
-                logError_ACU(`[Manual Refill] 跨根 staging 收尾汇合失败: ${(settleResult as { ok: false; error: string }).error}`);
-                failedGroups.push({ key: 'manual_refill_staging_settle', error: `跨根 staging 汇合失败：${(settleResult as { ok: false; error: string }).error}` });
+            if (failedGroups.length > 0 || wasStoppedByUser_ACU) {
+                await stagingSession?.discard();
+                stagingSession = null;
+                stagedBucketCount = 0;
             } else {
-                logDebug_ACU(`[Manual Refill] 跨根 staging 收尾${boundaryCommitted ? '汇合' : '丢弃'}完成：originalFull=${boundaryPlan.scope.originalFullIndex}。`);
+                const settleResult = await settleStagingBoundary();
+                if (!settleResult.ok) {
+                    const settleErr = settleResult as Extract<SettleStagedBoundaryResult_ACU, { ok: false }>;
+                    const errMsg = settleErr.persistedToChat
+                        ? `跨根暂存数据已保存到聊天，但运行时刷新失败：${settleErr.error}`
+                        : `跨根 staging 汇合失败：${settleErr.error}`;
+                    logError_ACU(`[Manual Refill] 跨根 staging 收尾失败: ${errMsg}`);
+                    failedGroups.push({ key: 'manual_refill_staging_settle', error: errMsg });
+                } else {
+                    logDebug_ACU(`[Manual Refill] 跨根 staging 收尾${boundaryCommitted ? '汇合' : '丢弃'}完成：originalFull=${boundaryPlan.scope.originalFullIndex}。`);
+                }
             }
         }
 
@@ -6566,18 +7181,38 @@ export async function orchestrateManualUpdate_ACU(
                     return await failManualRefillSession(snapshotResult.error || '手动重填完成后提交完整单表 checkpoint 失败。');
                 }
                 notifyTableDataUpdated_ACU({ reason: 'manual_refill_snapshot_committed', persisted: true });
-                if (isVectorPipelineEnabledForCurrentChat_ACU()) {
-                    await runSummaryVectorFollowupAfterTableFill_ACU({
-                        tableData: completedData as Record<string, any>,
-                        modifiedKeys: manualRefillSummarySourceTableKeys,
-                        sourceTableKeys: manualRefillSummarySourceTableKeys,
-                        reason: 'manual_refill_complete',
-                    });
-                }
             } catch (error: any) {
                 const failureError = error?.message || String(error || '手动重填完成后提交完整单表 checkpoint 异常。');
                 logError_ACU('[Manual Refill] 重填完成后提交完整单表 checkpoint 异常:', error);
                 return await failManualRefillSession(failureError);
+            }
+            try {
+                if (isVectorPipelineEnabledForCurrentChat_ACU()) {
+                    const expectedIdentityForRebuild = refillCleanupBackup?.chatIdentity || manualRefillStartChatIdentity;
+                    if (
+                        expectedIdentityForRebuild
+                        && !checkManualRefillChatIdentity_ACU(getChatArray_ACU(), expectedIdentityForRebuild).sameChat
+                    ) {
+                        const message = '手动重填已完成，但检测到聊天已切换，已跳过纪要向量索引重建，避免写入其他聊天。';
+                        logWarn_ACU(`[Manual Refill] ${message}`);
+                        postCommitWarnings.push({ code: 'summary_vector_index_failed', message });
+                    } else {
+                        const vectorWarnings = await runSummaryVectorFollowupAfterTableFill_ACU({
+                            tableData: completedData as Record<string, any>,
+                            modifiedKeys: manualRefillSummarySourceTableKeys,
+                            sourceTableKeys: manualRefillSummarySourceTableKeys,
+                            reason: 'manual_refill_complete',
+                        });
+                        if (vectorWarnings.length > 0) {
+                            postCommitWarnings.push(...vectorWarnings);
+                        }
+                    }
+                }
+            } catch (error: any) {
+                const reason = sanitizeRetryFeedback_ACU(error?.message || String(error || 'unknown'), MAX_WARN_ERROR_LENGTH_ACU);
+                const message = `手动重填已完成，但纪要向量索引重建异常：${reason}。请稍后手动重建向量索引，无需重新填表。`;
+                logWarn_ACU(`[Manual Refill] ${message}`);
+                postCommitWarnings.push({ code: 'summary_vector_index_failed', message });
             }
         }
 

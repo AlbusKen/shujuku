@@ -882,10 +882,11 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
 
     if (options.signal?.aborted) throw new DOMException('填表任务已取消。', 'AbortError');
     options.chatView?.assertCurrent();
-    const before = JSON.parse(JSON.stringify(chat));
+    const beforeRefs = chat.slice();
+    const beforeSnapshot = JSON.parse(JSON.stringify(chat));
     const swipePatches = !options.chatView
       ? planNativeSwipeStateReconcileForWrite_ACU({
-        beforeChat: before,
+        beforeChat: beforeSnapshot,
         afterChat: candidateChat,
         isolationKey,
         policy: 'invalidate_only',
@@ -903,7 +904,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
       if (!options.chatView) await saveChatToHostStrict_ACU();
     } catch (error: any) {
       chat.length = 0;
-      chat.push(...before);
+      chat.push(...beforeRefs);
       return failBoundary_ACU('boundary_strict_save_failed', `boundary commit 严格保存失败：${error?.message || String(error)}`);
     }
     options.chatView?.onFramesPersisted?.(options.originalFullIndex, [options.originalFullIndex]);
