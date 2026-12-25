@@ -5,6 +5,7 @@
  */
 
 import { currentChatFileIdentifier_ACU, isAutoUpdatingCard_ACU, pendingFinalGenerationGreenlights_ACU, wasStoppedByUser_ACU, _set_isAutoUpdatingCard_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../runtime/state-manager';
+import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { callCustomOpenAI_ACU, RetryableAiResponseError_ACU } from '../ai/prompt-builder';
 import type { TableFillRetryTurn_ACU } from '../ai/prompt-builder/table-fill-retry';
@@ -5755,35 +5756,81 @@ async function ensureManualRefillAnchorHealth_ACU(
 
 type ManualRefillIsolatedDataBackup_ACU = {
     index: number;
+    messageRef: any;
+    isUser: boolean;
     present: boolean;
     isolatedData: unknown;
 };
 
 type ManualRefillOutOfRangeVectorBackup_ACU = {
     index: number;
+    messageRef: any;
+    isUser: boolean;
     isolationKey: string;
     present: boolean;
     summaryVectorIndexFrame: unknown;
 };
 
-type ManualRefillMessageIdentity_ACU = {
-    index: number;
-    isUser: boolean;
-    mes: unknown;
-    sendDate: unknown;
+type ManualRefillChatIdentity_ACU = {
+    storageIdentity: string;
+    chatFileIdentifier: string;
+    isolationKey: string;
 };
 
 type ManualRefillPreCleanupBackup_ACU = {
-    chatId: string;
-    isolationKey: string;
+    chatIdentity: ManualRefillChatIdentity_ACU;
+    chatRef: any[];
     chatLength: number;
-    anchorMessages: ManualRefillMessageIdentity_ACU[];
     inRangeIsolatedData: ManualRefillIsolatedDataBackup_ACU[];
     outOfRangeVectorFrames: ManualRefillOutOfRangeVectorBackup_ACU[];
 };
 
+type ResolvedManualRefillBackupTargets_ACU =
+    | {
+        ok: true;
+        inRangeTargets: Array<{ targetIndex: number; item: ManualRefillIsolatedDataBackup_ACU }>;
+        outOfRangeTargets: Array<{ targetIndex: number; item: ManualRefillOutOfRangeVectorBackup_ACU }>;
+    }
+    | { ok: false; reason: string };
+
 function cloneJsonValue_ACU<T>(value: T): T {
     return value === undefined ? value : JSON.parse(JSON.stringify(value));
+}
+
+function captureManualRefillChatIdentity_ACU(
+    chat: any[] | null | undefined,
+    isolationKey: string,
+): ManualRefillChatIdentity_ACU {
+    return {
+        storageIdentity: getActiveChatStorageIdentity_ACU(Array.isArray(chat) ? chat : []),
+        chatFileIdentifier: String(currentChatFileIdentifier_ACU || '').trim(),
+        isolationKey,
+    };
+}
+
+function checkManualRefillChatIdentity_ACU(
+    chat: any[] | null | undefined,
+    expected: ManualRefillChatIdentity_ACU,
+): { sameChat: true } | { sameChat: false; reason: 'chat_switched' | 'isolation_changed' } {
+    if (!Array.isArray(chat) || chat.length === 0) {
+        return { sameChat: false, reason: 'chat_switched' };
+    }
+    const currentStorageIdentity = getActiveChatStorageIdentity_ACU(chat);
+    if (
+        expected.storageIdentity
+        && currentStorageIdentity
+        && currentStorageIdentity !== expected.storageIdentity
+    ) {
+        return { sameChat: false, reason: 'chat_switched' };
+    }
+    const currentFileId = String(currentChatFileIdentifier_ACU || '').trim();
+    if (expected.chatFileIdentifier !== currentFileId) {
+        return { sameChat: false, reason: 'chat_switched' };
+    }
+    if (getCurrentIsolationKey_ACU() !== expected.isolationKey) {
+        return { sameChat: false, reason: 'isolation_changed' };
+    }
+    return { sameChat: true };
 }
 
 function snapshotMessageIsolatedData_ACU(
@@ -5799,26 +5846,12 @@ function snapshotMessageIsolatedData_ACU(
         );
         return {
             index,
+            messageRef: message && typeof message === 'object' ? message : null,
+            isUser: Boolean(message?.is_user),
             present,
             isolatedData: present ? cloneJsonValue_ACU(message.TavernDB_ACU_IsolatedData) : undefined,
         };
     });
-}
-
-function restoreMessageIsolatedData_ACU(
-    chat: any[],
-    backup: ManualRefillIsolatedDataBackup_ACU[],
-): void {
-    if (!Array.isArray(chat) || backup.length === 0) return;
-    for (const item of backup) {
-        const message = chat[item.index];
-        if (!message || typeof message !== 'object') continue;
-        if (!item.present) {
-            delete message.TavernDB_ACU_IsolatedData;
-            continue;
-        }
-        message.TavernDB_ACU_IsolatedData = cloneJsonValue_ACU(item.isolatedData);
-    }
 }
 
 function snapshotManualRefillPreCleanupBackup_ACU(
@@ -5840,55 +5873,107 @@ function snapshotManualRefillPreCleanupBackup_ACU(
             && tagData.storageFrame.summaryVectorIndexFrame !== undefined;
         outOfRangeVectorFrames.push({
             index,
+            messageRef: message,
+            isUser: false,
             isolationKey,
             present,
             summaryVectorIndexFrame: present ? cloneJsonValue_ACU(tagData.storageFrame.summaryVectorIndexFrame) : undefined,
         });
     }
-    const anchorIndices = [...new Set([
-        0,
-        ...refillCleanupIndices,
-        ...outOfRangeVectorFrames.map((item) => item.index),
-    ].filter((index) => Number.isInteger(index) && index >= 0 && index < safeChat.length))].sort((a, b) => a - b);
-    const anchorMessages: ManualRefillMessageIdentity_ACU[] = anchorIndices.map((index) => ({
-        index,
-        isUser: Boolean(safeChat[index]?.is_user),
-        mes: safeChat[index]?.mes,
-        sendDate: safeChat[index]?.send_date,
-    }));
     return {
-        chatId: String(currentChatFileIdentifier_ACU || ''),
-        isolationKey,
+        chatIdentity: captureManualRefillChatIdentity_ACU(safeChat, isolationKey),
+        chatRef: safeChat,
         chatLength: safeChat.length,
-        anchorMessages,
         inRangeIsolatedData,
         outOfRangeVectorFrames,
     };
 }
 
-function isManualRefillBackupTargetChatCurrent_ACU(
-    chat: any[] | null | undefined,
-    backup: ManualRefillPreCleanupBackup_ACU,
-): boolean {
-    if (String(currentChatFileIdentifier_ACU || '') !== backup.chatId) return false;
-    if (!Array.isArray(chat) || chat.length < backup.chatLength) return false;
-    for (const anchor of backup.anchorMessages) {
-        const message = chat[anchor.index];
-        if (!message || typeof message !== 'object') return false;
-        if (Boolean(message.is_user) !== anchor.isUser) return false;
-        if (message.mes !== anchor.mes || message.send_date !== anchor.sendDate) return false;
-    }
-    return true;
-}
-
-function restoreManualRefillPreCleanupBackup_ACU(
+function resolveSingleBackupMessageIndex_ACU(
     chat: any[],
     backup: ManualRefillPreCleanupBackup_ACU,
-): void {
-    if (!Array.isArray(chat)) return;
-    restoreMessageIsolatedData_ACU(chat, backup.inRangeIsolatedData);
+    item: { index: number; messageRef: any; isUser: boolean },
+    allowIndexFallbackForFreshArray: boolean,
+): number {
+    if (item.messageRef && typeof item.messageRef === 'object') {
+        if (chat[item.index] === item.messageRef) {
+            return item.index;
+        }
+        const movedIndex = chat.indexOf(item.messageRef);
+        if (movedIndex >= 0 && Boolean(chat[movedIndex]?.is_user) === item.isUser) {
+            return movedIndex;
+        }
+        // 同一聊天数组实例里找不到原消息对象引用：该楼层已被删除或替换，严禁按旧下标覆盖其他楼层。
+        if (chat === backup.chatRef) {
+            return -1;
+        }
+    }
+    if (
+        allowIndexFallbackForFreshArray
+        && chat.length === backup.chatLength
+        && item.index >= 0
+        && item.index < chat.length
+        && chat[item.index]
+        && typeof chat[item.index] === 'object'
+        && Boolean(chat[item.index].is_user) === item.isUser
+    ) {
+        return item.index;
+    }
+    return -1;
+}
+
+function resolveManualRefillBackupTargets_ACU(
+    chat: any[] | null | undefined,
+    backup: ManualRefillPreCleanupBackup_ACU,
+    allowIndexFallbackForFreshArray = true,
+): ResolvedManualRefillBackupTargets_ACU {
+    if (!Array.isArray(chat) || chat.length === 0) {
+        return { ok: false, reason: '聊天记录为空' };
+    }
+    const usedIndices = new Set<number>();
+    const inRangeTargets: Array<{ targetIndex: number; item: ManualRefillIsolatedDataBackup_ACU }> = [];
+    for (const item of backup.inRangeIsolatedData) {
+        const targetIndex = resolveSingleBackupMessageIndex_ACU(chat, backup, item, allowIndexFallbackForFreshArray);
+        if (targetIndex < 0 || usedIndices.has(targetIndex)) {
+            return { ok: false, reason: `原重填楼层 #${item.index} 已被删除或无法可靠对应` };
+        }
+        usedIndices.add(targetIndex);
+        inRangeTargets.push({ targetIndex, item });
+    }
+    const outOfRangeTargets: Array<{ targetIndex: number; item: ManualRefillOutOfRangeVectorBackup_ACU }> = [];
     for (const item of backup.outOfRangeVectorFrames) {
-        const message = chat[item.index];
+        const targetIndex = resolveSingleBackupMessageIndex_ACU(chat, backup, item, allowIndexFallbackForFreshArray);
+        if (targetIndex < 0 || usedIndices.has(targetIndex)) {
+            return { ok: false, reason: `原范围外索引楼层 #${item.index} 已被删除或无法可靠对应` };
+        }
+        const tagData = readIsolatedTagData_ACU(chat[targetIndex], item.isolationKey);
+        if (!isV2TagData_ACU(tagData)) {
+            return { ok: false, reason: `原范围外索引楼层 #${item.index} 不再包含有效的 V2 存储帧` };
+        }
+        usedIndices.add(targetIndex);
+        outOfRangeTargets.push({ targetIndex, item });
+    }
+    return { ok: true, inRangeTargets, outOfRangeTargets };
+}
+
+function restoreManualRefillBackupTargets_ACU(
+    chat: any[],
+    targets: {
+        inRangeTargets: Array<{ targetIndex: number; item: ManualRefillIsolatedDataBackup_ACU }>;
+        outOfRangeTargets: Array<{ targetIndex: number; item: ManualRefillOutOfRangeVectorBackup_ACU }>;
+    },
+): void {
+    for (const { targetIndex, item } of targets.inRangeTargets) {
+        const message = chat[targetIndex];
+        if (!message || typeof message !== 'object') continue;
+        if (!item.present) {
+            delete message.TavernDB_ACU_IsolatedData;
+            continue;
+        }
+        message.TavernDB_ACU_IsolatedData = cloneJsonValue_ACU(item.isolatedData);
+    }
+    for (const { targetIndex, item } of targets.outOfRangeTargets) {
+        const message = chat[targetIndex];
         const tagData = readIsolatedTagData_ACU(message, item.isolationKey);
         if (!isV2TagData_ACU(tagData)) continue;
         if (!item.present) {
@@ -5899,14 +5984,15 @@ function restoreManualRefillPreCleanupBackup_ACU(
     }
 }
 
-function verifyManualRefillPreCleanupBackupApplied_ACU(
-    chat: any[] | null | undefined,
-    backup: ManualRefillPreCleanupBackup_ACU,
+function verifyManualRefillBackupTargetsApplied_ACU(
+    chat: any[],
+    targets: {
+        inRangeTargets: Array<{ targetIndex: number; item: ManualRefillIsolatedDataBackup_ACU }>;
+        outOfRangeTargets: Array<{ targetIndex: number; item: ManualRefillOutOfRangeVectorBackup_ACU }>;
+    },
 ): boolean {
-    if (!isManualRefillBackupTargetChatCurrent_ACU(chat, backup)) return false;
-    const safeChat = chat!;
-    for (const item of backup.inRangeIsolatedData) {
-        const message = safeChat[item.index];
+    for (const { targetIndex, item } of targets.inRangeTargets) {
+        const message = chat[targetIndex];
         if (!message || typeof message !== 'object') return false;
         const actualPresent = Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData')
             && message.TavernDB_ACU_IsolatedData !== undefined;
@@ -5915,8 +6001,8 @@ function verifyManualRefillPreCleanupBackupApplied_ACU(
             return false;
         }
     }
-    for (const item of backup.outOfRangeVectorFrames) {
-        const message = safeChat[item.index];
+    for (const { targetIndex, item } of targets.outOfRangeTargets) {
+        const message = chat[targetIndex];
         const tagData = readIsolatedTagData_ACU(message, item.isolationKey);
         if (!isV2TagData_ACU(tagData)) return false;
         const actualPresent = Object.prototype.hasOwnProperty.call(tagData.storageFrame, 'summaryVectorIndexFrame')
@@ -6027,19 +6113,31 @@ export async function orchestrateManualUpdate_ACU(
         stagedBucketCount = 0;
         if (refillCleanupStarted && committedBucketCount === 0 && refillCleanupBackup) {
             const liveChatBeforeRestore = getChatArray_ACU();
-            if (!isManualRefillBackupTargetChatCurrent_ACU(liveChatBeforeRestore, refillCleanupBackup)) {
-                logWarn_ACU('[Manual Refill] 零提交失败时检测到聊天已切换，跳过恢复写回，避免污染其他聊天。');
+            const identityBeforeRestore = checkManualRefillChatIdentity_ACU(liveChatBeforeRestore, refillCleanupBackup.chatIdentity);
+            if (!identityBeforeRestore.sameChat) {
+                const switchReason = 'reason' in identityBeforeRestore ? identityBeforeRestore.reason : 'chat_switched';
+                logWarn_ACU('[Manual Refill] 零提交失败时检测到聊天或隔离域已切换，跳过恢复写回，避免污染其他聊天。');
                 return buildManualRefillFailureResult(
-                    `${failureError} 检测到聊天已切换，已停止写回原聊天恢复数据，未改动当前聊天；原聊天本次已清理的数据未能自动恢复。`,
+                    switchReason === 'isolation_changed'
+                        ? `${failureError} 检测到隔离标签已切换，已停止写回原隔离域恢复数据，未改动当前数据。`
+                        : `${failureError} 检测到聊天已切换，已停止写回原聊天恢复数据，未改动当前聊天；原聊天本次已清理的数据未能自动恢复。`,
+                );
+            }
+            const resolvedTargets = resolveManualRefillBackupTargets_ACU(liveChatBeforeRestore, refillCleanupBackup, true);
+            if (!resolvedTargets.ok) {
+                const mapReason = 'reason' in resolvedTargets ? resolvedTargets.reason : '无法对应原楼层';
+                logWarn_ACU('[Manual Refill] 零提交失败时检测到楼层结构变化，无法可靠对应原楼层，停止写回:', mapReason);
+                return buildManualRefillFailureResult(
+                    `${failureError} 当前聊天楼层结构已发生变化（${mapReason}），已停止写回恢复数据以避免覆盖错误楼层；原数据未能自动恢复。`,
                 );
             }
             const MAX_RESTORE_SAVE_ATTEMPTS = 2;
-            restoreManualRefillPreCleanupBackup_ACU(liveChatBeforeRestore, refillCleanupBackup);
+            restoreManualRefillBackupTargets_ACU(liveChatBeforeRestore, resolvedTargets);
             let restoreSaved = false;
             let restoreSaveError: any = null;
             let switchedDuringRetry = false;
             for (let attempt = 1; attempt <= MAX_RESTORE_SAVE_ATTEMPTS; attempt += 1) {
-                if (attempt > 1 && !isManualRefillBackupTargetChatCurrent_ACU(getChatArray_ACU(), refillCleanupBackup)) {
+                if (attempt > 1 && !checkManualRefillChatIdentity_ACU(getChatArray_ACU(), refillCleanupBackup.chatIdentity).sameChat) {
                     switchedDuringRetry = true;
                     break;
                 }
@@ -6065,7 +6163,7 @@ export async function orchestrateManualUpdate_ACU(
             if (!restoreSaved) {
                 // 保留内存中已还原的原数据与原索引，不回退到已清理态，也不调用 loadAllChatMessages_ACU 覆盖内存；
                 // 后续任意一次聊天保存成功即可把这份原数据落盘。
-                if (isManualRefillBackupTargetChatCurrent_ACU(getChatArray_ACU(), refillCleanupBackup)) {
+                if (checkManualRefillChatIdentity_ACU(getChatArray_ACU(), refillCleanupBackup.chatIdentity).sameChat) {
                     try {
                         await refreshData();
                     } catch (refreshError) {
@@ -6085,16 +6183,21 @@ export async function orchestrateManualUpdate_ACU(
                 logWarn_ACU('[Manual Refill] 恢复保存后重新同步聊天消息失败:', reloadError);
             }
             const postReloadChat = getChatArray_ACU();
-            if (!isManualRefillBackupTargetChatCurrent_ACU(postReloadChat, refillCleanupBackup)) {
+            if (!checkManualRefillChatIdentity_ACU(postReloadChat, refillCleanupBackup.chatIdentity).sameChat) {
                 logWarn_ACU('[Manual Refill] 恢复保存后检测到聊天已切换，跳过后续刷新。');
                 return buildManualRefillFailureResult(
                     `${failureError} 恢复保存后检测到聊天已切换，未能校验原聊天恢复状态，未改动当前聊天。`,
                 );
             }
-            const verified = !reloadFailed && verifyManualRefillPreCleanupBackupApplied_ACU(postReloadChat, refillCleanupBackup);
+            const postReloadTargets = resolveManualRefillBackupTargets_ACU(postReloadChat, refillCleanupBackup, true);
+            const verified = !reloadFailed
+                && postReloadTargets.ok
+                && verifyManualRefillBackupTargetsApplied_ACU(postReloadChat, postReloadTargets);
             if (!verified) {
-                // 若宿主读回仍不一致，把内存重新还原为清理前原数据与原索引并保留在当前页面，防止丢失最后一份副本。
-                restoreManualRefillPreCleanupBackup_ACU(postReloadChat, refillCleanupBackup);
+                // 若宿主读回仍不一致且仍可可靠对应原楼层，把内存重新还原为清理前原数据与原索引并保留在当前页面，防止丢失最后一份副本。
+                if (postReloadTargets.ok) {
+                    restoreManualRefillBackupTargets_ACU(postReloadChat, postReloadTargets);
+                }
                 try {
                     await refreshData();
                 } catch (refreshError) {
@@ -6113,7 +6216,7 @@ export async function orchestrateManualUpdate_ACU(
         }
 
         const shouldRefreshCurrentChat = !refillCleanupBackup
-            || isManualRefillBackupTargetChatCurrent_ACU(getChatArray_ACU(), refillCleanupBackup);
+            || checkManualRefillChatIdentity_ACU(getChatArray_ACU(), refillCleanupBackup.chatIdentity).sameChat;
         if (shouldRefreshCurrentChat) {
             try {
                 await loadAllChatMessages_ACU();
