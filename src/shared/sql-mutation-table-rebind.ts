@@ -147,6 +147,182 @@ export function decodeSqlIdentifier_ACU(value: unknown): string {
   return text;
 }
 
+/**
+ * 只读收集单条 SQL 语句引用的全部表名（去重，排除 CTE 临时名，支持 AS [NOT] MATERIALIZED）。
+ * 复用本模块的词法与范围规则，同时支持 CREATE / ALTER / DROP TABLE 与 CREATE / DROP INDEX。
+ * - `ALTER TABLE old RENAME TO new` 仅返回原表 `old`，不要求新名事先存在；
+ * - `DROP INDEX` 返回 `[]`（合法 DDL 但不引用具体表名）；
+ * - 遇到括号表名（如 `FROM (t)`）、带 schema 前缀的表引用（如 `main.t`）、
+ *   与 `options.knownTableNames` 重名的 CTE，或语句词法非法/无法识别时保守返回 `null`。
+ */
+export function collectSqlStatementTableReferences_ACU(
+  statement: string,
+  options?: { knownTableNames?: ReadonlySet<string> },
+): string[] | null {
+  let values: Token_ACU[];
+  try {
+    values = tokens(statement);
+  } catch {
+    return null;
+  }
+  if (values.length === 0) return null;
+
+  const isSchemaQualifiedToken = (sql: string, vals: Token_ACU[], token: Token_ACU): boolean => {
+    const tokenIndex = vals.indexOf(token);
+    return tokenIndex > 0
+      && vals[tokenIndex - 1].depth === token.depth
+      && /^\s*\.\s*$/.test(sql.slice(vals[tokenIndex - 1].end, token.start));
+  };
+
+  const isAllowedSubqueryStart = (vals: Token_ACU[], startIndex: number, parentDepth: number): boolean => {
+    const next = vals[startIndex];
+    return !!next
+      && next.depth === parentDepth + 1
+      && (keyword(next, 'SELECT') || keyword(next, 'WITH') || keyword(next, 'VALUES'));
+  };
+
+  const stripGapComments = (text: string): string => text
+    .replace(/--[^\r\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+
+  const collectScanCteScopes = (vals: Token_ACU[]): CteScope_ACU[] => {
+    const result: CteScope_ACU[] = [];
+    for (let withIndex = 0; withIndex < vals.length; withIndex += 1) {
+      const withToken = vals[withIndex];
+      if (!keyword(withToken, 'WITH')) continue;
+      const depth = withToken.depth;
+      let index = withIndex + 1;
+      if (keyword(vals[index], 'RECURSIVE')) index += 1;
+      const names: string[] = [];
+      let valid = false;
+      while (vals[index]) {
+        const name = vals[index];
+        if (!name || name.depth !== depth) break;
+        index += 1;
+        if (vals[index]?.depth === depth + 1) {
+          const columnDepth = vals[index].depth;
+          while (vals[index] && vals[index].depth >= columnDepth) index += 1;
+        }
+        if (!keyword(vals[index], 'AS')) break;
+        names.push(name.value.toLowerCase());
+        index += 1;
+        if (keyword(vals[index], 'NOT') && keyword(vals[index + 1], 'MATERIALIZED')) index += 2;
+        else if (keyword(vals[index], 'MATERIALIZED')) index += 1;
+        if (!vals[index] || vals[index].depth !== depth + 1) break;
+        const definitionDepth = vals[index].depth;
+        while (vals[index] && vals[index].depth >= definitionDepth) index += 1;
+        valid = true;
+        if (!vals[index]?.commaBefore || vals[index].depth !== depth) break;
+      }
+      if (!valid) continue;
+      const end = vals.findIndex((token, tokenIndex) => tokenIndex > index && token.depth < depth);
+      for (const name of names) result.push({ name, depth, start: withIndex, end: end < 0 ? vals.length : end });
+    }
+    return result;
+  };
+
+  const collectRefsWithMaterializedCte = (sql: string, vals: Token_ACU[], target: Token_ACU): Token_ACU[] | null => {
+    if (isSchemaQualifiedToken(sql, vals, target)) return null;
+    const result = new Map<number, Token_ACU>([[target.start, target]]);
+    const scopes = collectScanCteScopes(vals);
+    if (options?.knownTableNames && options.knownTableNames.size > 0) {
+      for (const scope of scopes) {
+        const normalizedCte = decodeSqlIdentifier_ACU(scope.name).normalize('NFKC').trim().toLocaleLowerCase('en-US');
+        if (options.knownTableNames.has(normalizedCte) || options.knownTableNames.has(scope.name)) {
+          return null;
+        }
+      }
+    }
+    const terminators = new Set(['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'UNION', 'EXCEPT', 'INTERSECT', 'WINDOW', 'RETURNING', 'VALUES', 'SET']);
+    const fromDepths = new Set<number>();
+    for (let index = 0; index < vals.length; index += 1) {
+      const token = vals[index];
+      const value = token.quote === null ? token.value.toUpperCase() : '';
+      if (terminators.has(value)) fromDepths.delete(token.depth);
+      if (value === 'FROM') fromDepths.add(token.depth);
+      if (value === 'FROM' || value === 'JOIN') {
+        const next = vals[index + 1];
+        if (!next) return null;
+        if (next.depth > token.depth) {
+          if (!isAllowedSubqueryStart(vals, index + 1, token.depth)) return null;
+        } else {
+          const reference = qualifiedTail(sql, vals, index + 1);
+          if (!reference || reference.depth !== token.depth) return null;
+          if (isSchemaQualifiedToken(sql, vals, reference)) return null;
+          if (!isCteReference(vals, reference, scopes)) result.set(reference.start, reference);
+        }
+      } else if (token.commaBefore && fromDepths.has(token.depth)) {
+        const reference = qualifiedTail(sql, vals, index);
+        if (!reference) return null;
+        if (isSchemaQualifiedToken(sql, vals, reference)) return null;
+        if (!isCteReference(vals, reference, scopes)) result.set(reference.start, reference);
+      }
+      if (fromDepths.has(token.depth) && vals[index + 1] && vals[index + 1].depth > token.depth) {
+        const gap = stripGapComments(sql.slice(token.end, vals[index + 1].start));
+        if (/,\s*\(/.test(gap) && !isAllowedSubqueryStart(vals, index + 1, token.depth)) return null;
+      }
+    }
+    return [...result.values()];
+  };
+
+  const first = values[0];
+  if (keyword(first, 'CREATE') || keyword(first, 'ALTER') || keyword(first, 'DROP')) {
+    let idx = 1;
+    if (keyword(first, 'CREATE')) {
+      if (keyword(values[idx], 'TEMP') || keyword(values[idx], 'TEMPORARY')) idx += 1;
+      if (keyword(values[idx], 'UNIQUE')) idx += 1;
+    }
+    if (keyword(values[idx], 'INDEX')) {
+      if (keyword(first, 'DROP')) {
+        // DROP INDEX [IF EXISTS] idx_name：不直接携带表名，返回空数组表示合法无表引用语句。
+        let dropIdx = idx + 1;
+        if (keyword(values[dropIdx], 'IF') && keyword(values[dropIdx + 1], 'EXISTS')) dropIdx += 2;
+        const idxTarget = qualifiedTail(statement, values, dropIdx);
+        if (!idxTarget || isSchemaQualifiedToken(statement, values, idxTarget)) return null;
+        return [];
+      }
+      if (keyword(first, 'CREATE')) {
+        for (let i = idx + 1; i < values.length; i += 1) {
+          if (values[i].depth === 0 && keyword(values[i], 'ON')) {
+            const onTarget = qualifiedTail(statement, values, i + 1);
+            if (!onTarget || isSchemaQualifiedToken(statement, values, onTarget)) return null;
+            return [onTarget.value];
+          }
+        }
+      }
+      return null;
+    }
+    if (!keyword(values[idx], 'TABLE')) return null;
+    idx += 1;
+    if (keyword(values[idx], 'IF')) {
+      idx += 1;
+      if (keyword(values[idx], 'NOT')) idx += 1;
+      if (keyword(values[idx], 'EXISTS')) idx += 1;
+    }
+    const ddlTarget = qualifiedTail(statement, values, idx);
+    if (!ddlTarget) return null;
+    if (keyword(first, 'ALTER')) {
+      for (let i = idx + 1; i < values.length; i += 1) {
+        if (values[i].depth === 0 && keyword(values[i], 'RENAME') && keyword(values[i + 1], 'TO')) {
+          const renameTarget = qualifiedTail(statement, values, i + 2);
+          if (!renameTarget || isSchemaQualifiedToken(statement, values, renameTarget)) return null;
+          break;
+        }
+      }
+    }
+    const refs = collectRefsWithMaterializedCte(statement, values, ddlTarget);
+    if (refs === null) return null;
+    const names = new Set<string>(refs.map(token => token.value));
+    return names.size > 0 ? [...names] : null;
+  }
+
+  const target = mutationTarget(statement, values);
+  if (!target) return null;
+  const tableReferences = collectRefsWithMaterializedCte(statement, values, target);
+  if (!tableReferences || tableReferences.length === 0) return null;
+  return [...new Set(tableReferences.map(token => token.value))];
+}
+
 export function rebindSqlMutationTableReferences_ACU(
   statements: string[],
   aliases: SqlTableAliasMap_ACU,
