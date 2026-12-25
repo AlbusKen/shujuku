@@ -4500,7 +4500,6 @@ export async function validateCurrentChatTableRecovery_ACU(
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   let hasV2Frames = false;
   let hasAnyCheckpoint = findLatestTransitionCheckpoint_ACU(chat, isolationKey) !== null;
-  const fullCheckpointIndices: number[] = [];
   for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
     const message = chat[messageIndex];
     if (!message || message.is_user) continue;
@@ -4510,21 +4509,17 @@ export async function validateCurrentChatTableRecovery_ACU(
     const frame = tagData.storageFrame as TableStorageFrameV2_ACU;
     if (frame.checkpoint?.kind === 'full') {
       hasAnyCheckpoint = true;
-      fullCheckpointIndices.push(messageIndex);
     }
   }
-  if (fullCheckpointIndices.length >= 2) {
+  // 复核项 3：demoteTemplateOnlyRootToScopeOnly_ACU 正常降级后仅留 { version: 2, logEntries: [] }
+  // 空壳帧，不是损坏；只有存在无锚点的实质回放内容时才判失败。
+  // 复核项 6：commitCurrentFloorTemplateChanges_ACU 仅在 requiresCheckpointConvergence / compatibilityRepairs
+  // 时要求单根，健康多根在换模板路径中不会被下游拒绝，故不在此处无条件拒绝多根。
+  if (hasV2Frames && !hasAnyCheckpoint && hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey)) {
     return {
       success: false,
       diagnosticCode: 'replay_requires_checkpoint_convergence',
-      error: `当前 V2 历史存在 ${fullCheckpointIndices.length} 个全量快照（消息 #${fullCheckpointIndices.join('、#')}），需要先收敛为唯一回放根。`,
-    };
-  }
-  if (hasV2Frames && !hasAnyCheckpoint) {
-    return {
-      success: false,
-      diagnosticCode: 'replay_requires_checkpoint_convergence',
-      error: '当前 V2 历史存在数据帧但缺少可用的检查点锚点，无法直接写入。',
+      error: '当前 V2 历史存在无锚点的实质回放记录且缺少可用的检查点锚点，无法直接写入。',
     };
   }
   try {

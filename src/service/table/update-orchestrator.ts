@@ -5071,7 +5071,7 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
 async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
     plan: ManualCatchUpPlan_ACU,
     isolationKey: string,
-): Promise<{ ok: true } | { ok: false; error: string }> {
+): Promise<{ ok: true } | { ok: false; error: string; skipRecovery?: boolean }> {
     const chat = getChatArray_ACU();
     if (!Array.isArray(chat) || chat.length === 0) return { ok: true };
     const plannedIndices = [...new Set(plan.waves.flatMap(wave => wave.messageIndices))]
@@ -5080,15 +5080,30 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
     const selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
     if (plannedIndices.length === 0 || selectedSheetKeys.length === 0) return { ok: true };
 
-    const multiRootError = assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, 'orchestrateManualCatchUp:strict_history');
-    if (multiRootError) {
-        return { ok: false, error: multiRootError };
+    // 复核项 6：多完整存档点时，只有追平目标早于最后一个完整存档点才受阻需要收敛；
+    // 目标在最后一个完整存档点之后时保留原有分段回放检查，不改写历史。
+    const chatFullRoots = collectV2FullCheckpointIndices_ACU(chat, isolationKey);
+    if (chatFullRoots.length >= 2 && plannedIndices[0] < chatFullRoots[chatFullRoots.length - 1]) {
+        const multiRootError = assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, 'orchestrateManualCatchUp:strict_history');
+        if (multiRootError) {
+            return { ok: false, error: multiRootError };
+        }
     }
+    // 复核项 3：空壳帧 { version: 2, logEntries: [] } 不算损坏、不得弹出「从旧备份还原」；
+    // 但 persistTableMutationLogV2_ACU 会拒绝在无锚点既有 V2 帧上隐式创建迁移存档点，
+    // 故对空壳帧在调用 AI 前停止并明确说明原因（skipRecovery: true）。
     const hasFrames = chat.some(message => message && !message.is_user && isV2TagData_ACU(readIsolatedTagData_ACU(message, isolationKey)));
     if (hasFrames && !hasAnyV2Checkpoint_ACU(chat, isolationKey)) {
+        if (hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey)) {
+            return {
+                ok: false,
+                error: '追平前检测到当前隔离域存在无锚点的实质 V2 历史记录且缺少检查点锚点，无法直接写入。',
+            };
+        }
         return {
             ok: false,
-            error: '追平前检测到当前隔离域存在 V2 历史数据帧但缺少检查点锚点，无法直接写入。',
+            skipRecovery: true,
+            error: '当前聊天仅保留已降级的空 V2 历史帧（尚无正式检查点锚点），直接追平在落盘阶段会被拒绝隐式建立基线；已停止本次追平且未调用 AI、未改动原记录。请先执行手动重填或重新初始化表格基线后再追平。',
         };
     }
 
@@ -5367,6 +5382,19 @@ export async function orchestrateManualCatchUp_ACU(
             return buildScopeSwitchedBlockedResult(plan, false);
         }
         if (strictHistory.ok === false) {
+            if (strictHistory.skipRecovery) {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: strictHistory.error,
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: false,
+                    terminalProgressSaved: false,
+                    diagnosticCode: 'anchor_preflight_blocked',
+                };
+            }
             const recoveryIsolationKey = initialScope.isolationKey;
             let summary: V2RecoverySummary_ACU;
             try {

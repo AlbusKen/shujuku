@@ -599,7 +599,7 @@ export function doesGlobalTemplateSwitchAffectCurrentChat_ACU(
 ): boolean {
     return Array.isArray(chat)
         && chat.length > 0
-        && !getCurrentChatTemplateScopeState_ACU();
+        && !getCurrentChatTemplateScopeState_ACU({ chat });
 }
 
 /**

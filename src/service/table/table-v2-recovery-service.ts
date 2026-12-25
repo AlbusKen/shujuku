@@ -392,7 +392,12 @@ function getPlanSourceFrame_ACU(plan: RecoveryPlan_ACU): TableStorageFrameV2_ACU
   if (!Number.isInteger(plan.sourceMessageIndex)) return null;
   const message = plan.chat[plan.sourceMessageIndex as number];
   const tagData = readIsolatedTagData_ACU(message, plan.isolationKey);
-  return isV2TagData_ACU(tagData) ? tagData.storageFrame : null;
+  if (!isV2TagData_ACU(tagData)) return null;
+  if (plan.kind === 'restored_from_recovery_backup') {
+    const backupFrame = (tagData as Record<string, any>).recoveryBackup?.storageFrame;
+    return backupFrame && typeof backupFrame === 'object' ? (backupFrame as TableStorageFrameV2_ACU) : null;
+  }
+  return tagData.storageFrame;
 }
 function planAffectedFramesUnchanged_ACU(plan: RecoveryPlan_ACU): string | null {
   // 单根收敛会改写多个 full 帧：任一受影响帧在计划创建后变化，计划即失效。
@@ -908,14 +913,27 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     if (repair.status !== 'clean' && !repair.candidateData) {
       return { summary: { status: 'unrecoverable', isolationKey, sourceMessageIndex: messageIndex, requiresConfirmation: false, message: '恢复备份内的全量快照数据不满足无损自动修复条件。' } };
     }
+    const resolvedCandidateData = repair.candidateData || candidateData;
     const summary: V2RecoverySummary_ACU = {
       status: 'recoverable_from_recovery_backup',
       isolationKey,
       sourceMessageIndex: messageIndex,
+      affectedSheetKeys: Object.keys(resolvedCandidateData).filter(key => key.startsWith('sheet_')),
       requiresConfirmation: false,
       message: `检测到无锚点空历史记录，但保留有恢复备份（来源：${formatRecoveryBackupKindLabel_ACU(backup.recoveryKind)}）；可用备份中的全量快照数据重建修复根。应用修复时原始数据帧会保留为隔离备份。`,
     };
-    return { summary, plan: { ...summary, kind: 'restored_from_recovery_backup', chat, chatKey: capturedChatKey, sourceFrameFingerprint: getFrameFingerprint_ACU(backup.storageFrame), candidateData: repair.candidateData || candidateData } };
+    return {
+      summary,
+      plan: {
+        ...summary,
+        kind: 'restored_from_recovery_backup',
+        chat,
+        chatKey: capturedChatKey,
+        sourceFrameFingerprint: getFrameFingerprint_ACU(backup.storageFrame),
+        affectedTagDataFingerprints: [{ messageIndex, fingerprint: getTagDataFingerprint_ACU(chat, isolationKey, messageIndex) }],
+        candidateData: resolvedCandidateData,
+      },
+    };
   }
   return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '仅检测到无基线快照的 V2 历史日志；无法编造恢复数据。' } };
 }
