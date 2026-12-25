@@ -88,6 +88,7 @@ import {
 import {
   assertSingleActiveFullCheckpointV2_ACU,
   commitCurrentFloorTemplateChanges_ACU,
+  persistTableMutationLogV2_ACU,
 } from '../../../src/service/table/storage-frame-v2-persist';
 import {
   commitPreparedCurrentTableArchive_ACU,
@@ -109,6 +110,8 @@ import {
   registerNativeSwipeTableCandidate_ACU,
   restoreNativeSwipeTableCandidate_ACU,
 } from '../../../src/service/table/native-swipe-table';
+import { rollTailTag_ACU } from '../../../src/service/table/native-swipe-archive';
+import { isWarnLogEnabled, setWarnLogEnabled } from '../../../src/shared/log-buffer';
 import { resolveTableStorageStrategy_ACU, isV2TagData_ACU } from '../../../src/service/table/storage-strategy-resolver';
 
 function makeSheet(name = '背包', rows: any[][] = [['1', '铁剑']], extras: Record<string, any> = {}) {
@@ -885,8 +888,11 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
     ];
   }
 
-  it('证明 1（经删楼处理）：单根成立；经 checkpoint-delete-guard 删除新存档末楼后，旧残留被清空且表格与隐藏表仍可严格读出', async () => {
+  it('证明 1（经删楼处理）：单根成立；经 checkpoint-delete-guard 删除新存档末楼后，回到上一楼状态（无末楼增量），且后续自动填表可正常继续写入', async () => {
     h.chat = buildThreeFloorHistoryWithHiddenAndEarlierStaleEvents();
+    const beforePrefixSchedule = collectScheduleSummaryFromFramesV2_ACU(h.chat, '', { maxMessageIndex: 1 });
+    const beforePrefixLifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '', { maxMessageIndex: 1 });
+
     const { commit } = await establishCurrentTableArchive_ACU();
     expect(commit?.status).toBe('committed');
     expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'before-delete-guard')).toBeNull();
@@ -898,12 +904,57 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
     expect(guardResult.recovered).toBe(true);
     expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'after-delete-guard')).toBeNull();
 
+    // 表格、隐藏表、进度与起算基线回到上一楼（楼 1）状态，不得残留末楼自身的「宝石」增量
     const afterDelete = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
     expect(afterDelete?.baseKind).toBe('full_checkpoint');
-    expect(afterDelete?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '木盾'], ['3', '宝石']]);
+    expect(afterDelete?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '木盾']]);
+    expect(afterDelete?.data.sheet_note).toBeUndefined();
+
     const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
-    expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_note']);
-    expect(lifecycle.statusBySheetKey.sheet_note.hideSourcePresetName).toBe('测试预设');
+    expect(lifecycle.hiddenSheetKeys).toEqual(beforePrefixLifecycle.hiddenSheetKeys);
+    expect(lifecycle.statusBySheetKey.sheet_note).toMatchObject({
+      status: 'hidden',
+      hideSourcePresetName: '测试预设',
+      restoreSourceData: expect.objectContaining({
+        name: '隐藏笔记',
+        content: [['row_id', '名称'], ['1', '秘密']],
+      }),
+    });
+    const afterDeleteSchedule = collectScheduleSummaryFromFramesV2_ACU(h.chat, '');
+    expect(afterDeleteSchedule.sheet_0).toEqual(beforePrefixSchedule.sheet_0);
+    expect(afterDeleteSchedule.sheet_0).toEqual({
+      lastImportBaselineAiFloor: 1,
+      lastFilledAiFloor: 2,
+      lastChangedAiFloor: 2,
+    });
+    expect(afterDeleteSchedule.sheet_note).toEqual(beforePrefixSchedule.sheet_note);
+    expect(afterDeleteSchedule.sheet_note).toEqual({
+      lastImportBaselineAiFloor: 1,
+      lastFilledAiFloor: 1,
+    });
+
+    // 删楼后新增 AI 回复并执行真实自动填表，应可正常继续写入
+    h.chat.push({ is_user: false, mes: '删楼后的新第 3 楼回复' });
+    const afterAutoFillData = makeTableData([['1', '铁剑'], ['2', '木盾'], ['3', '删楼后自动填表剑']]);
+    const autoFillResult = await persistTableMutationLogV2_ACU({
+      targetMessageIndex: 2,
+      source: 'auto_fill',
+      afterData: afterAutoFillData,
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '3', cells: ['3', '删楼后自动填表剑'] }],
+      filledSheetKeys: ['sheet_0'],
+      candidateChangedSheetKeys: ['sheet_0'],
+      isolationKey: '',
+      transactionContext: {
+        baseRevision: 'rev-after-delete',
+        assertFresh: () => undefined,
+        runCommit: async (fn: any) => fn(),
+      } as any,
+    });
+    expect(autoFillResult.saved).toBe(true);
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'after-delete-autofill')).toBeNull();
+    const afterAutoFill = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(afterAutoFill?.baseKind).toBe('full_checkpoint');
+    expect(afterAutoFill?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '木盾'], ['3', '删楼后自动填表剑']]);
   });
 
   it('证明 2（直接移除末楼）：单根成立；不经删楼守卫直接 pop 末楼后，行数据、隐藏表、进度与起算基线均与建档前一致', async () => {
@@ -947,45 +998,9 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
     });
   });
 
-  it('证明 3 & 4（重新生成与切换候选回复）：单根成立；生成新候选回复并来回切换候选后，表格仍可严格读出', async () => {
-    // 构造无隐藏表但末楼有旧单对象日志的三楼历史，建新存档后在末楼执行原生 Swipe 重新生成与候选切换
-    h.chat = [
-      aiMsg({
-        version: 2,
-        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '铁剑']]) },
-        logEntries: [],
-      }, {}, { mes: '开场白' }),
-      aiMsg({
-        version: 2,
-        logEntries: [{
-          seq: 1,
-          entryId: 'floor-1-fill',
-          createdAt: 2,
-          source: 'manual_fill',
-          targetMessageIndex: 1,
-          aiFloor: 2,
-          filledSheetKeys: ['sheet_0'],
-          changedSheetKeys: ['sheet_0'],
-          groupKeys: [],
-          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '木盾'] }],
-        }],
-      }, {}, { mes: '第 2 楼' }),
-      aiMsg({
-        version: 2,
-        logEntries: {
-          seq: 1,
-          entryId: 'floor-2-singleton',
-          createdAt: 3,
-          source: 'manual_fill',
-          targetMessageIndex: 2,
-          aiFloor: 3,
-          filledSheetKeys: ['sheet_0'],
-          changedSheetKeys: ['sheet_0'],
-          groupKeys: [],
-          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '3', cells: ['3', '宝石'] }],
-        },
-      }, {}, { mes: '回复A', swipes: ['回复A'], swipe_id: 0 }),
-    ];
+  it('证明 3 & 4（含隐藏表的重新生成与切换候选回复）：新候选从上一楼状态开始（无旧候选增量）、切回旧候选恢复原内容，且自动填表正常写入', async () => {
+    h.chat = buildThreeFloorHistoryWithHiddenAndEarlierStaleEvents();
+    const beforePrefixSchedule = collectScheduleSummaryFromFramesV2_ACU(h.chat, '', { maxMessageIndex: 1 });
 
     const { commit } = await establishCurrentTableArchive_ACU();
     expect(commit?.status).toBe('committed');
@@ -993,55 +1008,186 @@ describe('K1 双不变量证明：唯一完整存档点 + 删楼/直接移除末
 
     const scope = { chatKey: h.scope.chatKey, isolationKey: '', isCurrent: () => true };
 
-    // 模拟宿主点击重新生成（Swipe 新候选 B）
+    // 模拟宿主点击重新生成（Swipe 新候选 B），含隐藏表时不得被 unsupported_checkpoint_unrollable 拦下
     h.chat[2].swipe_id = 1;
     const intent = captureNativeSwipeTableIntent_ACU(h.chat, 2);
     expect(intent).not.toBeNull();
-    h.chat[2].swipes = ['回复A', '回复B'];
-    h.chat[2].mes = '回复B';
+    h.chat[2].swipes = ['第 3 楼回复A', '第 3 楼回复B'];
+    h.chat[2].mes = '第 3 楼回复B';
 
     const regResult = await registerNativeSwipeTableCandidate_ACU(scope, intent!);
     expect(['registered', 'updated']).toContain(regResult);
+    expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'after-swipe-register')).toBeNull();
 
-    // 在候选 B 上写入新的表格增量（按真实 persist 不可变替换 isolatedData）
+    // 登记后未填表前：候选 B 必须回到上一楼（楼 1）状态，不得继承候选 A 的「宝石」
+    const replayBUnfilled = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(replayBUnfilled?.baseKind).toBe('full_checkpoint');
+    expect(replayBUnfilled?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾']);
+    const lifecycleBUnfilled = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+    expect(lifecycleBUnfilled.hiddenSheetKeys).toEqual(['sheet_note']);
+    expect(lifecycleBUnfilled.statusBySheetKey.sheet_note).toMatchObject({
+      status: 'hidden',
+      hideSourcePresetName: '测试预设',
+      restoreSourceData: expect.objectContaining({
+        name: '隐藏笔记',
+        content: [['row_id', '名称'], ['1', '秘密']],
+      }),
+    });
+    const scheduleBUnfilled = collectScheduleSummaryFromFramesV2_ACU(h.chat, '');
+    expect(scheduleBUnfilled.sheet_0).toEqual(beforePrefixSchedule.sheet_0);
+    expect(scheduleBUnfilled.sheet_note).toEqual(beforePrefixSchedule.sheet_note);
+
+    // 在候选 B 上通过真实自动填表链路（persistTableMutationLogV2_ACU）写入新增量
     const refillResult = await refillNativeSwipeTableCandidate_ACU(scope, intent!, async (view) => {
-      const nextIsolated = JSON.parse(JSON.stringify(view.chat[2].TavernDB_ACU_IsolatedData));
-      nextIsolated[''].storageFrame.logEntries.push({
-        seq: 1,
-        entryId: 'candidate-b-fill',
-        createdAt: 10,
-        source: 'auto_fill',
+      const writeResult = await persistTableMutationLogV2_ACU({
+        chatView: view,
         targetMessageIndex: 2,
-        aiFloor: 3,
+        source: 'auto_fill',
+        afterData: makeTableData([['1', '铁剑'], ['2', '木盾'], ['3', '候选B专属圣剑']]),
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '3', cells: ['3', '候选B专属圣剑'] }],
         filledSheetKeys: ['sheet_0'],
-        changedSheetKeys: ['sheet_0'],
-        groupKeys: [],
-        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '4', cells: ['4', '候选B专属圣剑'] }],
+        candidateChangedSheetKeys: ['sheet_0'],
+        isolationKey: '',
+        transactionContext: {
+          baseRevision: 'rev-swipe-b',
+          assertFresh: () => undefined,
+          runCommit: async (fn: any) => fn(),
+        } as any,
       });
-      view.chat[2].TavernDB_ACU_IsolatedData = nextIsolated;
-      return true;
+      return writeResult.saved;
     });
     expect(refillResult).toBe('updated');
 
     const replayB = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
-    expect(replayB?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', '宝石', '候选B专属圣剑']);
+    expect(replayB?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', '候选B专属圣剑']);
+    expect(deriveSheetLifecycleFromFramesV2_ACU(h.chat, '').hiddenSheetKeys).toEqual(['sheet_note']);
 
-    // 切换回候选 A
+    // 切换回候选 A：恢复候选 A 原来的内容（含「宝石」与隐藏表）
     h.chat[2].swipe_id = 0;
-    h.chat[2].mes = '回复A';
+    h.chat[2].mes = '第 3 楼回复A';
     const switchToA = await restoreNativeSwipeTableCandidate_ACU(scope, 2);
     expect(switchToA).toBe('updated');
     const replayA = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
     expect(replayA?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', '宝石']);
+    expect(deriveSheetLifecycleFromFramesV2_ACU(h.chat, '').hiddenSheetKeys).toEqual(['sheet_note']);
 
-    // 再切换回候选 B
+    // 再切换回候选 B：恢复候选 B 的内容（不含「宝石」，含「候选B专属圣剑」与隐藏表）
     h.chat[2].swipe_id = 1;
-    h.chat[2].mes = '回复B';
+    h.chat[2].mes = '第 3 楼回复B';
     const switchToB = await restoreNativeSwipeTableCandidate_ACU(scope, 2);
     expect(switchToB).toBe('updated');
     const replayBAgain = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
-    expect(replayBAgain?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', '宝石', '候选B专属圣剑']);
+    expect(replayBAgain?.data.sheet_0.content.map((r: any[]) => r[1])).toEqual(['名称', '铁剑', '木盾', '候选B专属圣剑']);
+    expect(deriveSheetLifecycleFromFramesV2_ACU(h.chat, '').hiddenSheetKeys).toEqual(['sheet_note']);
     expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'after-swipe')).toBeNull();
+  });
+
+  it('证明 5（上一楼无法可信读出时的降级保护 & 不影响现有存档）：保留整份回退并告警，不静默丢数据，且 compaction/migration/manual 行为不变', async () => {
+    // (1) 楼 0 为根前损坏旧帧（无可用基底），楼 1 为 full checkpoint + 隐藏表 -> 上一楼状态无法可信读出
+    const hiddenSheet = makeSheet('隐藏笔记', [['1', '重要线索']], { uid: 'note', orderNo: 1 });
+    const buildUnreadablePrefixChat = () => [
+      aiMsg({ version: 2, logEntries: 'corrupt-floor-0' }, {}, { mes: '第 1 楼损坏' }),
+      aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 2, reason: 'init', data: makeTableData([['1', '孤立数据剑']]) },
+        logEntries: {
+          seq: 1,
+          entryId: 'floor-1-singleton',
+          createdAt: 3,
+          source: 'manual_fill',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '孤立数据剑'] }],
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 2,
+            reason: 'schema_change',
+            sheetKey: 'sheet_note',
+            data: hiddenSheet,
+            hideSourcePresetName: '孤立预设',
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 1 },
+          },
+        }],
+      }, {}, { mes: '第 2 楼回复A', swipes: ['第 2 楼回复A'], swipe_id: 0 }),
+    ];
+
+    // 1a. 经删楼守卫删除末楼：上一楼不可读 -> 保留整份回退不丢数据，且单根成立并记录告警
+    const prevWarnEnabled = isWarnLogEnabled();
+    setWarnLogEnabled(true);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      h.chat = buildUnreadablePrefixChat();
+      const { commit } = await establishCurrentTableArchive_ACU();
+      expect(commit?.status).toBe('committed');
+      captureCheckpointVaultForCurrentChat_ACU(h.chat);
+      h.chat.pop();
+      const guardResult = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+      expect(guardResult.recovered).toBe(true);
+      expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '', 'fallback-after-delete')).toBeNull();
+      const afterFallbackDelete = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      expect(afterFallbackDelete?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '孤立数据剑']]);
+      expect(deriveSheetLifecycleFromFramesV2_ACU(h.chat, '').hiddenSheetKeys).toEqual(['sheet_note']);
+      expect(warnSpy.mock.calls.some(args => args.some(arg => String(arg).includes('上一楼状态无法可信读出')))).toBe(true);
+
+      // 1b. 重新生成末楼：同样不因隐藏表被拦，保留整份回退且记录告警
+      resetHarness();
+      warnSpy.mockClear();
+      h.chat = buildUnreadablePrefixChat();
+      const { commit: commit2 } = await establishCurrentTableArchive_ACU();
+      expect(commit2?.status).toBe('committed');
+      const scope = { chatKey: h.scope.chatKey, isolationKey: '', isCurrent: () => true };
+      h.chat[1].swipe_id = 1;
+      const intent = captureNativeSwipeTableIntent_ACU(h.chat, 1);
+      h.chat[1].swipes = ['第 2 楼回复A', '第 2 楼回复B'];
+      h.chat[1].mes = '第 2 楼回复B';
+      const regResult = await registerNativeSwipeTableCandidate_ACU(scope, intent!);
+      expect(['registered', 'updated']).toContain(regResult);
+      const afterFallbackSwipe = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      expect(afterFallbackSwipe?.data.sheet_0.content).toEqual([['row_id', '名称'], ['1', '孤立数据剑']]);
+      expect(deriveSheetLifecycleFromFramesV2_ACU(h.chat, '').hiddenSheetKeys).toEqual(['sheet_note']);
+      expect(warnSpy.mock.calls.some(args => args.some(arg => String(arg).includes('上一楼状态无法可信读出')))).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+      setWarnLogEnabled(prevWarnEnabled);
+    }
+
+    // (2) 不改变 compaction / migration / manual 既有存档的 rollTailTag_ACU 行为
+    const compactionTag = {
+      _acu_storage_version: 2,
+      storageFrame: {
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'compaction', data: makeTableData([['1', '压缩剑']]) },
+        logEntries: [],
+      },
+    } as any;
+    expect(rollTailTag_ACU(compactionTag)).toBeUndefined();
+
+    const migrationWithTimelineTag = {
+      _acu_storage_version: 2,
+      storageFrame: {
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'migration', data: makeTableData([['1', '迁移剑']]) },
+        logEntries: [],
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 1,
+            reason: 'schema_change',
+            sheetKey: 'sheet_note',
+            data: hiddenSheet,
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      },
+    } as any;
+    expect(rollTailTag_ACU(migrationWithTimelineTag)).toBeUndefined();
   });
 });
 

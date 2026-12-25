@@ -30,6 +30,14 @@ import { readIsolatedDataContainer_ACU, readIsolatedTagData_ACU } from '../../da
 import { readDeletedReplyRollback_ACU, type DeletedReplySkippedEarlierFloor_ACU } from '../table/native-swipe-table';
 import { isV2TagData_ACU } from '../table/storage-strategy-resolver';
 import { assertSingleActiveFullCheckpointV2_ACU } from '../table/storage-frame-v2-persist';
+import { buildCanonicalFullCheckpoint_ACU, buildCanonicalSheetCheckpoint_ACU } from '../table/canonical-checkpoint-builder';
+import { dedupeCompatTransitionRowIdentities_ACU } from '../table/compat-transition-checkpoint';
+import {
+    collectScheduleSummaryFromFramesV2_ACU,
+    deriveSheetLifecycleFromFramesV2_ACU,
+    loadTableStateFromFramesV2Detailed_ACU,
+} from '../table/storage-frame-v2-replay';
+import { sanitizeScheduleSummaryMapV2_ACU, sanitizeSheetScheduleSummaryV2_ACU } from '../table/storage-frame-v2-root';
 import {
   assertMaterialContinuationCheckpoint_ACU,
   assertMaterialSimulationCheckpoint_ACU,
@@ -46,6 +54,7 @@ import { appendFrameSheetTimelineEvents_ACU, getLatestFrameSheetCheckpoint_ACU, 
 import type {
     TableCheckpointScheduleSummaryV2_ACU,
     TableCheckpointV2_ACU,
+    TableCurrentTableArchivePreTailBaseV1_ACU,
     TableSheetTimelineEventV2_ACU,
     TableSheetCheckpointV2_ACU,
     TableStorageFrameV2_ACU,
@@ -63,6 +72,8 @@ interface CheckpointVaultFrameEntry_ACU {
     } | null;
     spv79TransitionCheckpoint: any | null;
     compatTransitionCheckpoint: any | null;
+    archivePreTailBase: TableCurrentTableArchivePreTailBaseV1_ACU | null;
+    isCurrentTableArchive: boolean;
 }
 
 interface MaterialCheckpointVaultEntry_ACU {
@@ -116,7 +127,11 @@ function entryHasArtifacts_ACU(entry: CheckpointVaultFrameEntry_ACU): boolean {
         || !!entry.compatTransitionCheckpoint;
 }
 
-function captureFrameEntry_ACU(message: any, tagData: unknown): CheckpointVaultFrameEntry_ACU | null {
+function captureFrameEntry_ACU(
+    message: any,
+    tagData: unknown,
+    options: { fromTailRollback?: boolean } = {},
+): CheckpointVaultFrameEntry_ACU | null {
     if (!tagData || typeof tagData !== 'object') return null;
     const frame = isV2TagData_ACU(tagData) ? tagData.storageFrame : null;
     const spv79 = (tagData as any).spv79TransitionCheckpoint;
@@ -124,6 +139,22 @@ function captureFrameEntry_ACU(message: any, tagData: unknown): CheckpointVaultF
     const spv79TransitionCheckpoint = spv79?.kind === 'spv79_duplicate_row_id_transition' ? deepClone_ACU(spv79) : null;
     const compatTransitionCheckpoint = compat?.kind === 'compat_replay_transition' ? deepClone_ACU(compat) : null;
     if (!frame && !spv79TransitionCheckpoint && !compatTransitionCheckpoint) return null;
+    const rawPreTailBase = (tagData as any).archivePreTailBase;
+    const archivePreTailBase: TableCurrentTableArchivePreTailBaseV1_ACU | null = (
+        !options.fromTailRollback
+        && rawPreTailBase
+        && typeof rawPreTailBase === 'object'
+        && rawPreTailBase.version === 1
+        && (rawPreTailBase.kind === 'current_table_archive_pre_tail_base'
+            || rawPreTailBase.kind === 'current_table_archive_pre_tail_unavailable')
+    ) ? deepClone_ACU(rawPreTailBase) : null;
+    const hasArchiveRecoveryKind = (tagData as any).recoveryBackup?.recoveryKind === 'current_table_archive'
+        || (Array.isArray((tagData as any).recoveryBackupHistory)
+            && (tagData as any).recoveryBackupHistory.some((item: any) => item?.recoveryKind === 'current_table_archive'));
+    const isCurrentTableArchive = !options.fromTailRollback
+        && frame?.checkpoint?.kind === 'full'
+        && frame.checkpoint.reason === 'integrity_repair'
+        && (archivePreTailBase !== null || hasArchiveRecoveryKind);
     return {
         messageRef: message,
         fullCheckpoint: frame?.checkpoint?.kind === 'full' ? deepClone_ACU(frame.checkpoint) : null,
@@ -135,6 +166,8 @@ function captureFrameEntry_ACU(message: any, tagData: unknown): CheckpointVaultF
             : null,
         spv79TransitionCheckpoint,
         compatTransitionCheckpoint,
+        archivePreTailBase,
+        isCurrentTableArchive,
     };
 }
 
@@ -384,6 +417,72 @@ function collectPreservedHiddenSheetCheckpoints_ACU(
     return preserved;
 }
 
+async function buildSurvivingFloorPreTailBase_ACU(
+    chat: any[],
+    isolationKey: string,
+    targetIndex: number,
+    targetAiFloor: number,
+): Promise<{ fullCheckpoint: TableCheckpointV2_ACU; hiddenCheckpoints: TableSheetCheckpointV2_ACU[] } | null> {
+    let replay;
+    try {
+        replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+            maxMessageIndex: targetIndex,
+            updateRuntimeState: false,
+            allowTemporaryTemplateBaseline: false,
+            backgroundFixation: 'skip',
+        });
+    } catch {
+        return null;
+    }
+    if (!replay || !replay.data || replay.baseKind === 'temporary_template_baseline') return null;
+    const deduped = dedupeCompatTransitionRowIdentities_ACU(deepClone_ACU(replay.data));
+    const schedule = sanitizeScheduleSummaryMapV2_ACU(
+        collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: targetIndex }),
+        { maxAiFloor: targetAiFloor, dropEmptyEntries: true },
+    );
+    const activeSchedule: Record<string, TableCheckpointScheduleSummaryV2_ACU> = {};
+    for (const sheetKey of Object.keys(deduped.data)) {
+        if (!sheetKey.startsWith('sheet_')) continue;
+        const entry = sanitizeSheetScheduleSummaryV2_ACU(schedule[sheetKey], { maxAiFloor: targetAiFloor, dropEmpty: true });
+        if (entry) activeSchedule[sheetKey] = entry;
+    }
+    const now = Date.now();
+    const fullBuild = buildCanonicalFullCheckpoint_ACU({
+        createdAt: now,
+        reason: 'integrity_repair',
+        data: deduped.data,
+        ...(Object.keys(activeSchedule).length > 0 ? { scheduleSummary: activeSchedule } : {}),
+        context: { messageIndex: targetIndex, aiFloor: targetAiFloor, isolationKey, reason: 'integrity_repair' },
+    });
+    if (!fullBuild.checkpoint) return null;
+
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: targetIndex });
+    if (lifecycle.indeterminateSheetKeys.length > 0) return null;
+    const hiddenCheckpoints: TableSheetCheckpointV2_ACU[] = [];
+    for (const hiddenSheetKey of lifecycle.hiddenSheetKeys) {
+        if (Object.prototype.hasOwnProperty.call(deduped.data, hiddenSheetKey)) continue;
+        const entry = lifecycle.statusBySheetKey[hiddenSheetKey];
+        if (!entry?.restoreSourceData) return null;
+        const dedupedHidden = dedupeCompatTransitionRowIdentities_ACU({ [hiddenSheetKey]: deepClone_ACU(entry.restoreSourceData) } as any);
+        const hiddenSchedule = sanitizeSheetScheduleSummaryV2_ACU(schedule[hiddenSheetKey], { maxAiFloor: targetAiFloor, dropEmpty: true });
+        const hiddenBuild = buildCanonicalSheetCheckpoint_ACU({
+            createdAt: entry.lastTimelineCreatedAt ?? now,
+            reason: 'integrity_repair',
+            sheetKey: hiddenSheetKey,
+            data: dedupedHidden.data[hiddenSheetKey] as any,
+            ...(hiddenSchedule ? { scheduleSummary: hiddenSchedule } : {}),
+            context: { messageIndex: targetIndex, aiFloor: targetAiFloor, isolationKey, reason: 'integrity_repair' },
+        });
+        if (!hiddenBuild.checkpoint) return null;
+        hiddenCheckpoints.push({
+            ...hiddenBuild.checkpoint,
+            ...(entry.hideSourcePresetName ? { hideSourcePresetName: entry.hideSourcePresetName } : {}),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: targetIndex, afterSeq: 0 },
+        });
+    }
+    return { fullCheckpoint: fullBuild.checkpoint, hiddenCheckpoints };
+}
+
 /**
  * MESSAGE_DELETED 后的前移恢复：把被删楼层携带的不可替代产物嫁接到最近的幸存楼层。
  * 在冷回放之前调用；无丢失时零写入零保存。
@@ -424,7 +523,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         });
     }
     if (hasTailRollback) {
-        const tailAnchors = captureFrameEntry_ACU(deletedTail, replyRollback!.tailTag);
+        const tailAnchors = captureFrameEntry_ACU(deletedTail, replyRollback!.tailTag, { fromTailRollback: true });
         if (tailAnchors && entryHasArtifacts_ACU(tailAnchors)) {
             lostItems.push({ entry: tailAnchors, isolationKey: rolledIsolationKey,
                 vaultIndex: capturedVault.entriesByIsolationKey.get(rolledIsolationKey)?.length ?? 0 });
@@ -610,11 +709,66 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                     filteredTimelineEvents.push(cloned);
                 }
 
-                const lostRecords = getOrderedFrameSheetCheckpointRecords_ACU({
+                let lostRecords = getOrderedFrameSheetCheckpointRecords_ACU({
                     version: 2, logEntries: [],
                     perSheetCheckpoints: Object.fromEntries(lostTimelineCheckpoints.map(checkpoint => [checkpoint.sheetKey, checkpoint])),
                     sheetTimelineEvents: filteredTimelineEvents,
                 });
+
+                // 仅针对「以当前表格建立新存档」建立的末楼存档：回退嫁接到更早楼层时，
+                // 优先恢复上一楼状态作为唯一完整存档（不得残留被删末楼自身增量）；
+                // 上一楼状态无法可信读出时保留整份回退并记录告警，绝不静默丢数据。
+                if (isBackwardGraft && fullToGraft && entry.isCurrentTableArchive) {
+                    let resolvedPreTail: { fullCheckpoint: TableCheckpointV2_ACU; hiddenCheckpoints: TableSheetCheckpointV2_ACU[] } | null = null;
+                    let unavailableReason = '';
+                    const preTail = entry.archivePreTailBase;
+                    if (preTail?.kind === 'current_table_archive_pre_tail_base'
+                        && originalTargetIndex === preTail.previousAiMessageIndex
+                        && preTail.storageFrame?.checkpoint?.kind === 'full') {
+                        const baseFrame = deepClone_ACU(preTail.storageFrame);
+                        const hiddenCps = (baseFrame.sheetTimelineEvents || [])
+                            .map(ev => ev.checkpoint)
+                            .filter((cp): cp is TableSheetCheckpointV2_ACU => Boolean(cp && cp.timeline?.kind === 'sheet_hide'))
+                            .map(cp => ({
+                                ...cp,
+                                timeline: {
+                                    kind: 'sheet_hide' as const,
+                                    activateAtMessageIndex: targetIndex,
+                                    afterSeq: 0,
+                                },
+                            }));
+                        resolvedPreTail = {
+                            fullCheckpoint: clampFullCheckpointScheduleSummary_ACU(baseFrame.checkpoint!, targetAiFloor),
+                            hiddenCheckpoints: hiddenCps,
+                        };
+                    } else if (preTail?.kind === 'current_table_archive_pre_tail_base'
+                        && originalTargetIndex !== undefined
+                        && originalTargetIndex < preTail.previousAiMessageIndex) {
+                        resolvedPreTail = await buildSurvivingFloorPreTailBase_ACU(chat, isolationKey, targetIndex, targetAiFloor);
+                        if (!resolvedPreTail) unavailableReason = '中间楼层已删除且幸存前缀回放失败';
+                    } else {
+                        unavailableReason = preTail?.kind === 'current_table_archive_pre_tail_unavailable'
+                            ? preTail.reason
+                            : '未记录可用的上一楼基底快照';
+                        resolvedPreTail = await buildSurvivingFloorPreTailBase_ACU(chat, isolationKey, targetIndex, targetAiFloor);
+                    }
+
+                    if (resolvedPreTail) {
+                        fullToGraft = resolvedPreTail.fullCheckpoint;
+                        vectorToGraft = null;
+                        untimedPerSheetToGraft.length = 0;
+                        lostRecords = resolvedPreTail.hiddenCheckpoints.map((checkpoint, idx) => ({
+                            recordKey: checkpoint.sheetKey,
+                            checkpoint,
+                            ordinal: idx,
+                            position: idx,
+                        }));
+                    } else {
+                        logWarn_ACU(
+                            `[删楼守卫] 新存档上一楼状态无法可信读出（${unavailableReason || '未知原因'}），保留完整存档回退到楼层 #${targetIndex} 以免静默丢失数据。`,
+                        );
+                    }
+                }
 
                 const spv79ToGraft = entry.spv79TransitionCheckpoint && !(existingTagData as any)?.spv79TransitionCheckpoint
                     ? deepClone_ACU(entry.spv79TransitionCheckpoint)

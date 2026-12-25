@@ -6,7 +6,7 @@
  */
 
 import type { Sheet_ACU } from '../../shared/models/table-data';
-import type { CompatTransitionCheckpointV1_ACU, ManualRefillSessionStateV1_ACU, MixedStorageDecisionBackupV1_ACU, Spv79TransitionCheckpointV1_ACU, TableMigrationAuditBackupV1_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from '../../service/table/storage-frame-v2-types';
+import type { CompatTransitionCheckpointV1_ACU, ManualRefillSessionStateV1_ACU, MixedStorageDecisionBackupV1_ACU, Spv79TransitionCheckpointV1_ACU, TableCurrentTableArchivePreTailBaseV1_ACU, TableMigrationAuditBackupV1_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from '../../service/table/storage-frame-v2-types';
 import type {
     ChatSummaryVectorIndexManifest_ACU,
     ChatSummaryVectorIndexState_ACU,
@@ -25,6 +25,8 @@ export interface IsolationTagData_ACU {
     recoveryBackup?: TableV2RecoveryBackup_ACU;
     /** 已有非空 recoveryBackup 时追加保存的后续恢复前备份列表（可选字段，旧版本自动忽略）。 */
     recoveryBackupHistory?: TableV2RecoveryBackup_ACU[];
+    /** 「以当前表格建立新存档」附带的上一楼基底快照，仅用于末楼删除/重生成回退（可选字段，旧版本自动忽略）。 */
+    archivePreTailBase?: TableCurrentTableArchivePreTailBaseV1_ACU;
     /** Legacy-V1 自动迁移的审计与原始输入备份，不参与 V2 replay。 */
     migrationAuditBackup?: TableMigrationAuditBackupV1_ACU;
     /** Mixed legacy/V2 自动决议提交前保留的输入与证据，不参与 V2 replay。 */
