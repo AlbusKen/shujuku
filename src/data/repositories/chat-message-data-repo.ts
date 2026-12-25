@@ -522,7 +522,12 @@ function purgeSqlSheetBatchOperationV2_ACU(operation: any, targetSqlTableNames: 
     return purgeSqlBatchOperationV2_ACU(operation, targetSqlTableNames);
 }
 
-function purgeOperationV2_ACU(operation: any, sheetKeys: Set<string>, targetSqlTableNames: Set<string>): { operation: any | null; changed: boolean } {
+function purgeOperationV2_ACU(
+    operation: any,
+    sheetKeys: Set<string>,
+    targetSqlTableNames: Set<string>,
+    options: { purgeCheckpointFallbackBase?: boolean } = {},
+): { operation: any | null; changed: boolean } {
     if (!isObjectRecord_ACU(operation)) return { operation, changed: false };
 
     if (
@@ -538,9 +543,10 @@ function purgeOperationV2_ACU(operation: any, sheetKeys: Set<string>, targetSqlT
     }
 
     if (operation.kind === 'data_replace') {
-        if (operation.reason === 'checkpoint_fallback') {
-            // 由 full checkpoint 降级而来的回退锚点，按与 full checkpoint 相同语义裁剪被硬删的表，
-            // 防止删末楼或重新生成回退到降级锚点时复活已删除的表；其余 data_replace 保持原样。
+        if (options.purgeCheckpointFallbackBase && operation.reason === 'checkpoint_fallback') {
+            // 仅在「硬删表」流程中，按与 full checkpoint 相同语义裁剪由 full checkpoint 降级而来的回退锚点，
+            // 防止删末楼或重新生成回退到降级锚点时复活已硬删的表；
+            // 手动重填增量预清除不传此标记，绝不改写或删除降级基底；其余 data_replace 保持原样。
             const nextData = isObjectRecord_ACU(operation.data) ? safeClone(operation.data) : operation.data;
             if (deleteSheetKeysFromRecord_ACU(nextData, sheetKeys)) {
                 if (!hasSheetKeyInRecord_ACU(nextData)) return { operation: null, changed: true };
@@ -603,12 +609,17 @@ function purgeWriteSetV2_ACU(writeSet: any, sheetKeys: Set<string>): { writeSet:
     return { writeSet: next, changed: next.length !== writeSet.length };
 }
 
-function purgeOperationArrayV2_ACU(operations: any, sheetKeys: Set<string>, targetSqlTableNames: Set<string>): { value: any; changed: boolean } {
+function purgeOperationArrayV2_ACU(
+    operations: any,
+    sheetKeys: Set<string>,
+    targetSqlTableNames: Set<string>,
+    options: { purgeCheckpointFallbackBase?: boolean } = {},
+): { value: any; changed: boolean } {
     if (!Array.isArray(operations)) return { value: operations, changed: false };
     let changed = false;
     const next: any[] = [];
     operations.forEach(operation => {
-        const result = purgeOperationV2_ACU(operation, sheetKeys, targetSqlTableNames);
+        const result = purgeOperationV2_ACU(operation, sheetKeys, targetSqlTableNames, options);
         if (result.changed) changed = true;
         if (result.operation) next.push(result.operation);
     });
@@ -935,7 +946,9 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
             }
             let entryChanged = false;
             if (purgeEventSheetKeysV2_ACU(entry, sheetKeys)) entryChanged = true;
-            const operations = purgeOperationArrayV2_ACU(entry.operations, sheetKeys, targetSqlTableNames);
+            const operations = purgeOperationArrayV2_ACU(entry.operations, sheetKeys, targetSqlTableNames, {
+                purgeCheckpointFallbackBase: true,
+            });
             if (operations.changed) {
                 entry.operations = operations.value;
                 entryChanged = true;
@@ -1021,10 +1034,21 @@ export function purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(fram
                 nextEntries.push(entry);
                 return;
             }
+            // 由 full checkpoint 降级而来的 checkpoint_fallback 条目属于回放基底，不是普通增量日志；
+            // 增量预清除不得改写或删除该基底及其 checkpointScheduleSummary。
+            const hasCheckpointFallbackBase = Array.isArray(entry.operations)
+                && entry.operations.some((op: any) => isObjectRecord_ACU(op) && op.kind === 'data_replace' && op.reason === 'checkpoint_fallback');
+            if (hasCheckpointFallbackBase
+                && entry.operations.every((op: any) => isObjectRecord_ACU(op) && op.kind === 'data_replace' && op.reason === 'checkpoint_fallback')) {
+                nextEntries.push(entry);
+                return;
+            }
             let entryChanged = false;
             if (purgeEventSheetKeysV2_ACU(entry, sheetKeys)) entryChanged = true;
             if (purgeEventSheetKeysV2_ACU(entry.event, sheetKeys)) entryChanged = true;
-            const operations = purgeOperationArrayV2_ACU(entry.operations, sheetKeys, targetSqlTableNames);
+            const operations = purgeOperationArrayV2_ACU(entry.operations, sheetKeys, targetSqlTableNames, {
+                purgeCheckpointFallbackBase: false,
+            });
             if (operations.changed) {
                 entry.operations = operations.value;
                 entryChanged = true;
@@ -1040,7 +1064,7 @@ export function purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(fram
                 entryChanged = true;
             }
             if (purgeManualRefillProgressV2_ACU(entry.manualRefillProgress, sheetKeys)) entryChanged = true;
-            if (deleteSheetKeysFromRecord_ACU(entry.checkpointScheduleSummary, sheetKeys)) {
+            if (!hasCheckpointFallbackBase && deleteSheetKeysFromRecord_ACU(entry.checkpointScheduleSummary, sheetKeys)) {
                 if (isObjectRecord_ACU(entry.checkpointScheduleSummary) && Object.keys(entry.checkpointScheduleSummary).length === 0) {
                     delete entry.checkpointScheduleSummary;
                 }
