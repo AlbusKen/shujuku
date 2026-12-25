@@ -1232,6 +1232,7 @@ export async function commitPreparedV2Recovery_ACU(
     writeSet: [{ kind: 'all' }],
     maintenanceMode: 'exclusive',
   }, async (ctx) => {
+    let hostSaved = false;
     try {
       return await ctx.runCommit(async () => {
         if (!currentScopeMatches_ACU(plan)) {
@@ -1260,14 +1261,26 @@ export async function commitPreparedV2Recovery_ACU(
           plan.chat.splice(0, plan.chat.length, ...beforeChat);
           return failure(`宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`);
         }
+        hostSaved = true;
 
         plans_ACU.delete(planId);
         if (!currentScopeMatches_ACU(plan)) {
-          return failure('宿主保存后恢复计划作用域已变化。');
+          return {
+            status: 'committed_postcondition_failed',
+            planId,
+            error: '宿主保存后聊天或隔离标识已切换。',
+          };
         }
         return { status: 'committed', planId };
       });
     } catch (error) {
+      if (hostSaved) {
+        return {
+          status: 'committed_postcondition_failed',
+          planId,
+          error: `宿主保存后状态核对失败：${getErrorMessage_ACU(error)}`,
+        };
+      }
       return failure(getErrorMessage_ACU(error));
     }
   });

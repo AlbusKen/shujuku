@@ -6274,19 +6274,23 @@ async function ensureManualRefillAnchorHealth_ACU(
     isolationKey: string,
     options: { checkZeroRoot: boolean },
 ): Promise<{ blockedError: string | null; healed: boolean }> {
-    const formatFloorSuffix = (chat: any[], sourceMessageIndex: number | undefined, text: string): string => {
+    const initialScope = captureChatOperationScope_ACU(liveChat, isolationKey);
+    const initialAiFloorByIndex = new Map<number, number>();
+    if (Array.isArray(liveChat)) {
+        let floor = 0;
+        for (let i = 0; i < liveChat.length; i += 1) {
+            if (liveChat[i] && !liveChat[i].is_user) floor += 1;
+            initialAiFloorByIndex.set(i, floor);
+        }
+    }
+    const formatFloorSuffix = (sourceMessageIndex: number | undefined, text: string): string => {
         if (typeof sourceMessageIndex !== 'number' || !Number.isInteger(sourceMessageIndex) || sourceMessageIndex < 0) {
             return '';
         }
         if (new RegExp(`#${sourceMessageIndex}(?!\\d)`).test(text) || /第\s*\d+\s*AI楼层/.test(text)) {
             return '';
         }
-        let aiFloor = 0;
-        if (Array.isArray(chat) && sourceMessageIndex < chat.length) {
-            for (let i = 0; i <= sourceMessageIndex; i += 1) {
-                if (chat[i] && !chat[i].is_user) aiFloor += 1;
-            }
-        }
+        const aiFloor = initialAiFloorByIndex.get(sourceMessageIndex) ?? 0;
         return aiFloor > 0
             ? `（定位：第 ${aiFloor} AI楼层，消息 #${sourceMessageIndex}）`
             : `（定位：消息 #${sourceMessageIndex}）`;
@@ -6311,24 +6315,28 @@ async function ensureManualRefillAnchorHealth_ACU(
     ): string => {
         if (kind.type === 'no_plan') {
             const detail = String(kind.summary.message || '当前历史无法自动生成安全修复计划').trim();
-            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            const withFloor = joinFloor(detail, formatFloorSuffix(kind.summary.sourceMessageIndex, detail));
             return appendExportBackupHint(`手动填表已停止，无法自动修复历史：${withFloor}`);
         }
         if (kind.type === 'requires_confirmation') {
             const detail = String(kind.summary.message || '当前历史修复需要人工确认').trim();
-            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            const withFloor = joinFloor(detail, formatFloorSuffix(kind.summary.sourceMessageIndex, detail));
             return appendExportBackupHint(`手动填表已停止，手动填表不会自动执行这项修复：${withFloor}`);
         }
         if (kind.type === 'commit_failed') {
             const detail = String(kind.error || '修复提交失败').trim();
-            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            const withFloor = joinFloor(detail, formatFloorSuffix(kind.summary.sourceMessageIndex, detail));
             return appendExportBackupHint(`手动填表前自动修复提交失败，未保存更改：${withFloor}`);
         }
         if (kind.type === 'postcondition_failed') {
             const detail = String(kind.error || '重新加载或后置校验失败').trim();
-            const withFloor = joinFloor(detail, formatFloorSuffix(liveChat, kind.summary.sourceMessageIndex, detail));
+            const withFloor = joinFloor(detail, formatFloorSuffix(kind.summary.sourceMessageIndex, detail));
             const normalized = /[。！？]$/.test(withFloor) ? withFloor : `${withFloor}。`;
-            return `修复已保存，但重新加载失败：${normalized}请重新加载当前聊天核对数据后再试。`;
+            const scopeSwitched = !chatOperationScopeMatches_ACU(initialScope) || /已切换|作用域已变化/.test(detail);
+            if (scopeSwitched) {
+                return `原聊天的历史修复已保存，但后续检查或重新加载失败：${normalized}当前聊天未改动，请回到原聊天核对数据后再试。`;
+            }
+            return `修复已保存，但后续检查或重新加载失败：${normalized}请重新加载当前聊天核对数据后再试。`;
         }
         if (kind.type === 'exception') {
             const detail = kind.error instanceof Error ? kind.error.message : String(kind.error || '未知异常');

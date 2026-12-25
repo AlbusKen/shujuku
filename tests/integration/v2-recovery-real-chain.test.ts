@@ -1527,7 +1527,7 @@ describe('第四轮复核 1：手动填表被锚点预检阻断时向用户透�
     expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
   });
 
-  it('已保存但重新加载失败（committed_postcondition_failed）：明确提示「修复已保存，但重新加载失败」并引导重载聊天，不说成未保存或已回滚', async () => {
+  it('已保存但重新加载失败（committed_postcondition_failed）：明确提示「修复已保存，但后续检查或重新加载失败」并引导重载聊天，不说成未保存或已回滚', async () => {
     const recoveryMod = await import('../../src/service/table/table-v2-recovery-service');
     const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
     const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
@@ -1562,7 +1562,7 @@ describe('第四轮复核 1：手动填表被锚点预检阻断时向用户透�
         clearBeforeUpdate: false,
       });
       expect(result.success).toBe(false);
-      expect(result.error).toContain('修复已保存，但重新加载失败');
+      expect(result.error).toContain('修复已保存，但后续检查或重新加载失败');
       expect(result.error).toContain('SQLite 运行时重载失败');
       expect(result.error).toContain('重新加载当前聊天');
       expect(result.error).not.toContain('未保存');
@@ -1758,5 +1758,199 @@ describe('复核项 2（1.2s 窗口与存储标识）：storageIdentity 立即�
     h.state.hostChatId = 'ExistingChat - 1';
     h.state.chat = [{ is_user: false, name: '老角色', send_date: '2026-12-20 08:00', mes: '旧聊天' }];
     expect(scopeMod.chatOperationScopeMatches_ACU(emptyScope)).toBe(false);
+  });
+});
+
+describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成功（真实提交流程）', () => {
+  const makeRecoverableBackupChat = () => {
+    const backupData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    return [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        send_date: '2026-12-25 10:00',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'rev-orphaned', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: makeFullFrame(backupData, 'init', 1),
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI 2' },
+    ];
+  };
+
+  it('保存等待期间切换聊天且保存成功：落盘已写入修复根，手动填表、换模板、手动追平均不再提示未保存', async () => {
+    const { orchestrateManualUpdate_ACU, orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
+    const { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } = await import('../../src/presentation-v2/composables/useTemplateRecoveryGuard');
+    const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
+    const { useToastStore } = await import('../../src/presentation-v2/stores/toast-store');
+
+    const resetToOriginalChat = () => {
+      h.state.chatKey = 'chat-real-a';
+      h.state.hostChatId = 'chat-real-a';
+      h.state.isolationKey = '';
+      h.state.settings.dataIsolationEnabled = false;
+      h.state.settings.dataIsolationCode = '';
+      h.state.chat = makeRecoverableBackupChat();
+      h.reloadStorageProvider.mockClear();
+      h.callCustomOpenAI.mockClear();
+    };
+
+    const installSwitchChatOnSave = () => {
+      let persistedSnapshot: any[] | null = null;
+      h.saveChatStrict.mockImplementationOnce(async () => {
+        persistedSnapshot = JSON.parse(JSON.stringify(h.state.chat));
+        // 模拟 SillyTavern 原地清空并加载新聊天
+        h.state.chat.splice(0, h.state.chat.length, { is_user: false, mes: '新聊天 B 开场白', send_date: '2026-12-25 11:00' });
+        h.state.hostChatId = 'chat-real-b';
+        h.state.chatKey = 'chat-real-b';
+      });
+      return () => persistedSnapshot;
+    };
+
+    // (1) 手动填表入口
+    resetToOriginalChat();
+    const getManualPersisted = installSwitchChatOnSave();
+    const processBatch = vi.fn(async () => ({ success: true }));
+    const manualRes = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+      clearBeforeUpdate: false,
+    });
+    expect(manualRes.success).toBe(false);
+    expect(manualRes.error).toContain('原聊天的历史修复已保存');
+    expect(manualRes.error).toContain('后续检查或重新加载失败');
+    expect(manualRes.error).toContain('当前聊天未改动');
+    expect(manualRes.error).not.toContain('未保存');
+    expect(manualRes.error).not.toContain('已回滚');
+    expect(manualRes.error).not.toContain('终止');
+    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.data?.sheet_0?.content?.[1]?.[1]).toBe('龙牙剑');
+    expect(h.state.chat).toEqual([{ is_user: false, mes: '新聊天 B 开场白', send_date: '2026-12-25 11:00' }]);
+    expect(processBatch).not.toHaveBeenCalled();
+    expect(h.reloadStorageProvider).not.toHaveBeenCalled();
+
+    // (2) 换模板入口
+    resetToOriginalChat();
+    const getTemplatePersisted = installSwitchChatOnSave();
+    const dialog = useDialogStore();
+    const toast = useToastStore();
+    toast.clear();
+    const guardTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
+    dialog.submitActive();
+    await expect(guardTask).resolves.toEqual({ success: false, dataWasReset: false });
+    const templateToast = toast.items[toast.items.length - 1];
+    expect(templateToast?.kind).toBe('warning');
+    expect(templateToast?.text).toContain('原聊天的历史修复已保存');
+    expect(templateToast?.text).toContain('未写入当前聊天');
+    expect(templateToast?.text).not.toContain('未保存');
+    expect(getTemplatePersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(h.reloadStorageProvider).not.toHaveBeenCalled();
+
+    // (3) 手动追平入口
+    resetToOriginalChat();
+    const getCatchUpPersisted = installSwitchChatOnSave();
+    const catchUpRes = await orchestrateManualCatchUp_ACU(['sheet_0'], vi.fn(async () => ({ degraded: false })), {
+      executionSnapshot: { sheetKeys: ['sheet_0'] },
+      confirmV2Recovery: async () => true,
+    });
+    expect(catchUpRes.success).toBe(false);
+    expect(catchUpRes.outcome).toBe('blocked');
+    expect(catchUpRes.error).toContain('原聊天的历史修复已保存');
+    expect(catchUpRes.error).toContain('未写入当前聊天');
+    expect(catchUpRes.error).not.toContain('未保存');
+    expect(catchUpRes.error).not.toContain('原记录未改动');
+    expect(getCatchUpPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+    expect(h.reloadStorageProvider).not.toHaveBeenCalled();
+  });
+
+  it('保存等待期间切换隔离标识且保存成功：落盘已写入修复根，手动填表、换模板、手动追平均不再提示未保存', async () => {
+    const { orchestrateManualUpdate_ACU, orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
+    const { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } = await import('../../src/presentation-v2/composables/useTemplateRecoveryGuard');
+    const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
+    const { useToastStore } = await import('../../src/presentation-v2/stores/toast-store');
+
+    const resetToOriginalScope = () => {
+      h.state.chatKey = 'chat-real-a';
+      h.state.hostChatId = 'chat-real-a';
+      h.state.isolationKey = '';
+      h.state.settings.dataIsolationEnabled = false;
+      h.state.settings.dataIsolationCode = '';
+      h.state.chat = makeRecoverableBackupChat();
+      h.reloadStorageProvider.mockClear();
+      h.callCustomOpenAI.mockClear();
+    };
+
+    const installSwitchIsolationOnSave = () => {
+      let persistedSnapshot: any[] | null = null;
+      h.saveChatStrict.mockImplementationOnce(async () => {
+        persistedSnapshot = JSON.parse(JSON.stringify(h.state.chat));
+        h.state.isolationKey = 'iso-beta';
+        h.state.settings.dataIsolationEnabled = true;
+        h.state.settings.dataIsolationCode = 'iso-beta';
+      });
+      return () => persistedSnapshot;
+    };
+
+    // (1) 手动填表入口
+    resetToOriginalScope();
+    const getManualPersisted = installSwitchIsolationOnSave();
+    const processBatch = vi.fn(async () => ({ success: true }));
+    const manualRes = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
+      clearBeforeUpdate: false,
+    });
+    expect(manualRes.success).toBe(false);
+    expect(manualRes.error).toContain('原聊天的历史修复已保存');
+    expect(manualRes.error).toContain('后续检查或重新加载失败');
+    expect(manualRes.error).toContain('当前聊天未改动');
+    expect(manualRes.error).not.toContain('未保存');
+    expect(manualRes.error).not.toContain('已回滚');
+    expect(manualRes.error).not.toContain('终止');
+    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(processBatch).not.toHaveBeenCalled();
+    expect(h.reloadStorageProvider).not.toHaveBeenCalled();
+
+    // (2) 换模板入口
+    resetToOriginalScope();
+    const getTemplatePersisted = installSwitchIsolationOnSave();
+    const dialog = useDialogStore();
+    const toast = useToastStore();
+    toast.clear();
+    const guardTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
+    dialog.submitActive();
+    await expect(guardTask).resolves.toEqual({ success: false, dataWasReset: false });
+    const templateToast = toast.items[toast.items.length - 1];
+    expect(templateToast?.kind).toBe('warning');
+    expect(templateToast?.text).toContain('原聊天的历史修复已保存');
+    expect(templateToast?.text).toContain('未写入当前聊天');
+    expect(templateToast?.text).not.toContain('未保存');
+    expect(getTemplatePersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(h.reloadStorageProvider).not.toHaveBeenCalled();
+
+    // (3) 手动追平入口
+    resetToOriginalScope();
+    const getCatchUpPersisted = installSwitchIsolationOnSave();
+    const catchUpRes = await orchestrateManualCatchUp_ACU(['sheet_0'], vi.fn(async () => ({ degraded: false })), {
+      executionSnapshot: { sheetKeys: ['sheet_0'] },
+      confirmV2Recovery: async () => true,
+    });
+    expect(catchUpRes.success).toBe(false);
+    expect(catchUpRes.outcome).toBe('blocked');
+    expect(catchUpRes.error).toContain('原聊天的历史修复已保存');
+    expect(catchUpRes.error).toContain('未写入当前聊天');
+    expect(catchUpRes.error).not.toContain('未保存');
+    expect(catchUpRes.error).not.toContain('原记录未改动');
+    expect(getCatchUpPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+    expect(h.reloadStorageProvider).not.toHaveBeenCalled();
   });
 });
