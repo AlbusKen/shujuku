@@ -403,27 +403,84 @@ function hasAnySheetDataRows_ACU(data: unknown): boolean {
     .some(key => Array.isArray(record[key]?.content) && record[key].content.length > 1);
 }
 
+function getFrameSubstantiveContentReasons_ACU(frame: Record<string, unknown>): string[] {
+  const reasons: string[] = [];
+  const rawLogEntries = frame.logEntries;
+  const hasLogEntries = Array.isArray(rawLogEntries)
+    ? rawLogEntries.length > 0
+    : rawLogEntries !== undefined && rawLogEntries !== null;
+  if (hasLogEntries) reasons.push('logEntries');
+  const perSheet = frame.perSheetCheckpoints;
+  const hasPerSheetCheckpoints = perSheet !== undefined
+    && (perSheet === null
+      || typeof perSheet !== 'object'
+      || Array.isArray(perSheet)
+      || Object.keys(perSheet).length > 0);
+  if (hasPerSheetCheckpoints) reasons.push('perSheetCheckpoints');
+  if (frameHasSheetTimelineArtifacts_ACU(frame as unknown as TableStorageFrameV2_ACU)) {
+    reasons.push('sheetTimelineEvents');
+  }
+  return reasons;
+}
+
+type RecoveryBackupInspection_ACU =
+  | { kind: 'skip_demoted_template' }
+  | { kind: 'skip_empty_backup' }
+  | { kind: 'block_non_restorable'; reason: string }
+  | { kind: 'valid_full_data'; candidateData: TableDataObject_ACU };
+
+/**
+ * 统一判定单份 recoveryBackup 是否可安全跳过、必须阻断，或作为干净全量数据备份参与还原：
+ * - demoted_template_only_root：主动降级留下的旧模板，排除；
+ * - 含 discardedPrefixFrames、或 backup.storageFrame 自带 logEntries/perSheetCheckpoints/sheetTimelineEvents、
+ *   或存档点结构不完整（非合法 full checkpoint）：一律阻断，绝不丢弃较新数据，也不静默跳过；
+ * - 只有既无上述实质内容、又无数据行（无 checkpoint 或空表头 full checkpoint）的空备份才跳过。
+ */
+function inspectRecoveryBackupEntry_ACU(backup: TableV2RecoveryBackup_ACU): RecoveryBackupInspection_ACU {
+  if (backup.recoveryKind === 'demoted_template_only_root') {
+    return { kind: 'skip_demoted_template' };
+  }
+  const discardedPrefixFrames = (backup as unknown as Record<string, unknown>).discardedPrefixFrames;
+  const hasDiscardedPrefix = Array.isArray(discardedPrefixFrames)
+    ? discardedPrefixFrames.length > 0
+    : discardedPrefixFrames !== undefined && discardedPrefixFrames !== null;
+  if (hasDiscardedPrefix) {
+    return { kind: 'block_non_restorable', reason: '备份包含未合并的 discardedPrefixFrames 丢弃前缀帧' };
+  }
+  if (!backup.storageFrame || typeof backup.storageFrame !== 'object' || Array.isArray(backup.storageFrame)) {
+    return { kind: 'block_non_restorable', reason: '备份 storageFrame 缺失或结构损坏' };
+  }
+  const frameRecord = backup.storageFrame as unknown as Record<string, unknown>;
+  const substantiveReasons = getFrameSubstantiveContentReasons_ACU(frameRecord);
+  if (substantiveReasons.length > 0) {
+    return {
+      kind: 'block_non_restorable',
+      reason: `备份帧自带未合并的实质内容（${substantiveReasons.join('、')}）`,
+    };
+  }
+  const checkpoint = frameRecord.checkpoint as Record<string, unknown> | undefined;
+  if (checkpoint === undefined) {
+    return { kind: 'skip_empty_backup' };
+  }
+  if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)
+    || checkpoint.kind !== 'full'
+    || !checkpoint.data || typeof checkpoint.data !== 'object' || Array.isArray(checkpoint.data)) {
+    return { kind: 'block_non_restorable', reason: '备份存档点结构不完整（非合法 full checkpoint）' };
+  }
+  const candidateData = checkpoint.data as TableDataObject_ACU;
+  if (!hasAnySheetDataRows_ACU(candidateData)) {
+    return { kind: 'skip_empty_backup' };
+  }
+  return { kind: 'valid_full_data', candidateData };
+}
+
 function findBlockingBackupRestoreArtifacts_ACU(
   chat: any[],
   frames: Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }>,
 ): Array<{ messageIndex: number; aiFloor: number; reasons: string[] }> {
   const blocking: Array<{ messageIndex: number; aiFloor: number; reasons: string[] }> = [];
   for (const { messageIndex, frame } of frames) {
-    const reasons: string[] = [];
-    const persisted = frame as unknown as Record<string, unknown>;
-    const rawLogEntries = persisted.logEntries;
-    const hasLogEntries = Array.isArray(rawLogEntries)
-      ? rawLogEntries.length > 0
-      : rawLogEntries !== undefined && rawLogEntries !== null;
-    if (hasLogEntries) reasons.push('logEntries');
-    const perSheet = persisted.perSheetCheckpoints;
-    const hasPerSheetCheckpoints = perSheet !== undefined
-      && (perSheet === null
-        || typeof perSheet !== 'object'
-        || Array.isArray(perSheet)
-        || Object.keys(perSheet).length > 0);
-    if (hasPerSheetCheckpoints) reasons.push('perSheetCheckpoints');
-    if (frameHasSheetTimelineArtifacts_ACU(frame)) reasons.push('sheetTimelineEvents');
+    const reasons = getFrameSubstantiveContentReasons_ACU(frame as unknown as Record<string, unknown>);
     if (reasons.length > 0) {
       blocking.push({
         messageIndex,
@@ -991,12 +1048,22 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
       fingerprint: string;
     }> = [];
     for (const { messageIndex, backup } of rawBackups) {
-      if (backup.recoveryKind === 'demoted_template_only_root') continue;
-      if (!backup.storageFrame || typeof backup.storageFrame !== 'object') continue;
-      const backupCheckpoint = backup.storageFrame.checkpoint;
-      if (!backupCheckpoint || backupCheckpoint.kind !== 'full' || !backupCheckpoint.data) continue;
-      const candidateData = backupCheckpoint.data as TableDataObject_ACU;
-      if (!hasAnySheetDataRows_ACU(candidateData)) continue;
+      const inspection = inspectRecoveryBackupEntry_ACU(backup);
+      if (inspection.kind === 'skip_demoted_template' || inspection.kind === 'skip_empty_backup') continue;
+      if (inspection.kind === 'block_non_restorable') {
+        const aiFloor = countAiFloorInChat_ACU(chat, messageIndex);
+        const kindLabel = formatRecoveryBackupKindLabel_ACU(backup.recoveryKind);
+        return {
+          summary: {
+            status: 'unrecoverable',
+            isolationKey,
+            sourceMessageIndex: messageIndex,
+            requiresConfirmation: false,
+            message: `恢复备份（第 ${aiFloor} AI楼层，消息 #${messageIndex}，备份类型：${kindLabel}）不可直接还原：${inspection.reason}；已停止自动还原以免丢失较新数据，请先到「数据管理」页导出原始数据帧备份后再排查。`,
+          },
+        };
+      }
+      const candidateData = inspection.candidateData;
       const repair = repairCandidate_ACU(candidateData);
       if (repair.status !== 'clean' && !repair.candidateData) {
         return {
@@ -1005,7 +1072,7 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
             isolationKey,
             sourceMessageIndex: messageIndex,
             requiresConfirmation: false,
-            message: `恢复备份（消息 #${messageIndex}）内的全量快照数据不满足无损自动修复条件；请先导出原始数据帧备份。`,
+            message: `恢复备份（消息 #${messageIndex}）内的全量快照数据不满足无损自动修复条件；请先到「数据管理」页导出原始数据帧备份。`,
           },
         };
       }
