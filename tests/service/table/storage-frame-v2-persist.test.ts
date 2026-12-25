@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
   runTransaction: vi.fn(),
   runCommit: vi.fn(),
   chatIdentity: 'chat-a',
+  chatKey: '',
+  isolationKey: '',
   templateObj: null as any,
   logWarn_ACU: vi.fn(),
 }));
@@ -55,7 +57,8 @@ vi.mock('../../../src/shared/utils', async importOriginal => ({
   hashUserInput_ACU: vi.fn((text: string) => text ? 'mock-ddl-digest' : ''),
 }));
 vi.mock('../../../src/service/runtime/state-manager', () => ({
-  getCurrentIsolationKey_ACU: vi.fn(() => ''),
+  get currentChatFileIdentifier_ACU() { return mocks.chatKey; },
+  getCurrentIsolationKey_ACU: vi.fn(() => mocks.isolationKey),
   settings_ACU: mocks.settings,
 }));
 vi.mock('../../../src/service/table/storage-strategy-resolver', () => ({
@@ -6356,5 +6359,259 @@ describe('步骤 2A：换模板与填表补建的历史证据规则', () => {
     });
     expect(mocks.saveChatStrict).not.toHaveBeenCalled();
     expect(root).toEqual(beforeRoot);
+  });
+});
+
+describe('步骤 4D 跨聊天回滚与禁止对新聊天补偿保存', () => {
+  beforeEach(() => {
+    mocks.chat.length = 0;
+    mocks.saveChat.mockReset().mockResolvedValue(undefined);
+    mocks.saveChatStrict.mockReset().mockResolvedValue(undefined);
+    mocks.setGuide.mockReset().mockReturnValue(true);
+    mocks.scopeContainer = { version: 1, tag: 'old-chat-scope' };
+    mocks.guideContainer = { version: 2, tag: 'old-chat-guide' };
+    mocks.chatIdentity = 'chat-old';
+    mocks.chatKey = 'persist-shared-chat-key';
+    mocks.isolationKey = '';
+    mocks.settings.dataIsolationEnabled = false;
+    mocks.settings.dataIsolationCode = '';
+    mocks.runCommit.mockReset().mockImplementation(async (task: () => any) => task());
+    mocks.runTransaction.mockReset().mockImplementation(async (_options: any, task: any) => task({
+      baseRevision: 'runtime-v1:test',
+      assertFresh: vi.fn(),
+      runCommit: mocks.runCommit,
+    }));
+  });
+
+  it('persistNullRowCleanupShards：保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并失败时，不改新聊天且不做补偿保存', async () => {
+    const oldMessage = seedFrame({ logEntries: [] });
+    oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU] = { version: 1, byTag: { '': { swipe_0: { sheet_a: sheetA } } } };
+    const newChatMessage = { is_user: false, name: '鲍勃', mes: '新聊天首楼' };
+    const newChatSnapshot = [structuredClone(newChatMessage)];
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, structuredClone(newChatMessage));
+      throw new Error('null-row save broken');
+    });
+
+    const result = await persistNullRowCleanupShards_ACU({
+      sheetDataByKey: { sheet_a: sheetA },
+      createdAt: 30,
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('null-row save broken');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('persistNullRowCleanupShards：仍在原聊天（含仅切换隔离标识）保存失败时，照常回滚并执行补偿保存', async () => {
+    const oldMessage = seedFrame({ logEntries: [] });
+    const beforeIsolated = structuredClone(oldMessage.TavernDB_ACU_IsolatedData);
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.isolationKey = 'iso-switched';
+      throw new Error('null-row disk full');
+    });
+
+    const result = await persistNullRowCleanupShards_ACU({
+      sheetDataByKey: { sheet_a: sheetA },
+      createdAt: 30,
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('null-row disk full');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+    expect(oldMessage.TavernDB_ACU_IsolatedData).toEqual(beforeIsolated);
+  });
+
+  it('commitCurrentFloorTemplateScopeOnly：保存等待期间原地复用数组切到新聊天并失败时，不覆盖新聊天 guide/scope 且不做补偿保存', async () => {
+    const scopeOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_a: sheetA, sheet_b: sheetB } as any;
+    mocks.chat.push({ is_user: false, name: '艾莉丝', mes: '原聊天首楼' });
+    const newChatScope = { version: 1, tag: 'new-chat-scope' };
+    const newChatGuide = { version: 2, tag: 'new-chat-guide' };
+    const newChatSnapshot = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼' }];
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      mocks.scopeContainer = newChatScope;
+      mocks.guideContainer = newChatGuide;
+      throw new Error('scope-only save broken');
+    });
+
+    const result = await commitCurrentFloorTemplateScopeOnly_ACU({
+      baselineData: scopeOnlyData,
+      candidateData: structuredClone(scopeOnlyData),
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' } },
+      templateSource: scopeOnlyData,
+      createdAt: 30,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('scope-only save broken');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.scopeContainer).toBe(newChatScope);
+    expect(mocks.guideContainer).toBe(newChatGuide);
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('commitCurrentFloorTemplateScopeOnly：仍在原聊天（含仅切换隔离标识）保存失败时，照常回滚 guide/scope 并执行补偿保存', async () => {
+    const scopeOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_a: sheetA, sheet_b: sheetB } as any;
+    const prevScope = structuredClone(mocks.scopeContainer);
+    const prevGuide = structuredClone(mocks.guideContainer);
+    mocks.chat.push({ is_user: false, name: '艾莉丝', mes: '原聊天首楼' });
+    mocks.setGuide.mockImplementationOnce(() => {
+      mocks.scopeContainer = { version: 1, tag: 'mutated-scope' };
+      mocks.guideContainer = { version: 2, tag: 'mutated-guide' };
+      return true;
+    });
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.isolationKey = 'iso-switched';
+      throw new Error('scope-only disk full');
+    });
+
+    const result = await commitCurrentFloorTemplateScopeOnly_ACU({
+      baselineData: scopeOnlyData,
+      candidateData: structuredClone(scopeOnlyData),
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' } },
+      templateSource: scopeOnlyData,
+      createdAt: 30,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('scope-only disk full');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+    expect(mocks.scopeContainer).toEqual(prevScope);
+    expect(mocks.guideContainer).toEqual(prevGuide);
+  });
+
+  it('commitCurrentFloorTemplateChanges（主分支）：保存等待期间原地复用数组切到新聊天并失败时，不污染新聊天且不做补偿保存', async () => {
+    seedFrame({ logEntries: [] });
+    const newChatScope = { version: 1, tag: 'new-chat-scope' };
+    const newChatGuide = { version: 2, tag: 'new-chat-guide' };
+    const newChatSnapshot = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼' }];
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      mocks.scopeContainer = newChatScope;
+      mocks.guideContainer = newChatGuide;
+      throw new Error('template-main save broken');
+    });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('template-main save broken');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.scopeContainer).toBe(newChatScope);
+    expect(mocks.guideContainer).toBe(newChatGuide);
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('commitCurrentFloorTemplateChanges（主分支）：仍在原聊天（含仅切换隔离标识）保存失败时，照常回滚并执行补偿保存', async () => {
+    const oldMessage = seedFrame({ logEntries: [] });
+    const beforeIsolated = structuredClone(oldMessage.TavernDB_ACU_IsolatedData);
+    const prevScope = structuredClone(mocks.scopeContainer);
+    const prevGuide = structuredClone(mocks.guideContainer);
+    mocks.setGuide.mockImplementationOnce(() => {
+      mocks.scopeContainer = { version: 1, tag: 'mutated-scope' };
+      mocks.guideContainer = { version: 2, tag: 'mutated-guide' };
+      return true;
+    });
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.isolationKey = 'iso-switched';
+      throw new Error('template-main disk full');
+    });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('template-main disk full');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+    expect(oldMessage.TavernDB_ACU_IsolatedData).toEqual(beforeIsolated);
+    expect(mocks.scopeContainer).toEqual(prevScope);
+    expect(mocks.guideContainer).toEqual(prevGuide);
+  });
+
+  it('commitCurrentFloorTemplateChanges（pristine_without_checkpoint 分支）：保存等待期间切到新聊天并失败时，不污染新聊天且不做补偿保存', async () => {
+    mocks.chat.push({ is_user: false, name: '艾莉丝', mes: '原聊天空壳首楼' });
+    const newSheet = { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] };
+    const templateSnapshot = { mate: { type: 'chatSheets', version: 1 }, sheet_new: newSheet };
+    const newChatScope = { version: 1, tag: 'new-chat-scope' };
+    const newChatGuide = { version: 2, tag: 'new-chat-guide' };
+    const newChatSnapshot = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼' }];
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      mocks.scopeContainer = newChatScope;
+      mocks.guideContainer = newChatGuide;
+      throw new Error('template-pristine save broken');
+    });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: newSheet }],
+      guideData: { mate: { type: 'chatSheets', version: 1 }, sheet_new: newSheet },
+      templateSource: templateSnapshot,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('template-pristine save broken');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.scopeContainer).toBe(newChatScope);
+    expect(mocks.guideContainer).toBe(newChatGuide);
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('commitCurrentFloorTemplateChanges（pristine_without_checkpoint 分支）：仍在原聊天（含仅切换隔离标识）保存失败时，照常回滚并执行补偿保存', async () => {
+    const oldMessage: any = { is_user: false, name: '艾莉丝', mes: '原聊天空壳首楼' };
+    mocks.chat.push(oldMessage);
+    const prevScope = structuredClone(mocks.scopeContainer);
+    const prevGuide = structuredClone(mocks.guideContainer);
+    const newSheet = { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] };
+    const templateSnapshot = { mate: { type: 'chatSheets', version: 1 }, sheet_new: newSheet };
+    mocks.setGuide.mockImplementationOnce(() => {
+      mocks.scopeContainer = { version: 1, tag: 'mutated-scope' };
+      mocks.guideContainer = { version: 2, tag: 'mutated-guide' };
+      return true;
+    });
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.isolationKey = 'iso-switched';
+      throw new Error('template-pristine disk full');
+    });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: newSheet }],
+      guideData: { mate: { type: 'chatSheets', version: 1 }, sheet_new: newSheet },
+      templateSource: templateSnapshot,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('template-pristine disk full');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+    expect(oldMessage.TavernDB_ACU_IsolatedData).toBeUndefined();
+    expect(mocks.scopeContainer).toEqual(prevScope);
+    expect(mocks.guideContainer).toEqual(prevGuide);
   });
 });

@@ -14,6 +14,7 @@ import { decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind'
 import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU, redirectSheetKeysInData_ACU as redirectSheetKeys_ACU, type SheetKeyRedirect_ACU } from '../../shared/sheet-identity-merge';
 import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performance';
 import { getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import { normalizeGuideData_ACU, setChatSheetGuideDataForIsolationKey_ACU } from '../template/chat-scope';
 import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-engine';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
@@ -246,6 +247,19 @@ function assertTemplateCommitChatContext_ACU(expectedChat: unknown[], options: {
   if (options.expectedChatIdentity && getActiveChatStorageIdentity_ACU(activeChat) !== options.expectedChatIdentity) {
     throw new Error('目标聊天已切换，已取消模板提交。');
   }
+}
+
+/**
+ * 仅核对当前活跃聊天是否仍是持久化操作开始时捕获的原聊天（忽略隔离标识变化）。
+ * 保存失败后仅在仍在原聊天时执行内存回滚与补偿保存，避免原地复用数组切聊天时污染新聊天或二次落盘。
+ */
+function isPersistOperationChatCurrent_ACU(
+  chat: unknown[],
+  operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === chat
+    && chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey);
 }
 
 type TemplatePersistOperation_ACU = Extract<TableMutationOperationV2_ACU, {
@@ -4477,6 +4491,7 @@ export async function persistNullRowCleanupShards_ACU(
       const chat = getChatArray_ACU();
       const target = findTargetAiMessage_ACU(chat, undefined);
       if (!target) return { status: 'skipped_no_target' };
+      const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
 
       const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey);
       const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
@@ -4570,6 +4585,10 @@ export async function persistNullRowCleanupShards_ACU(
         logDebug_ACU(`[V2 Persist] 空 row_id 自愈 shard 已保存: messageIndex=${target.index}, checkpoints=${checkpoints.length}, isolationKey=${isolationKey}`);
         return { status: 'persisted', messageIndex: target.index, checkpoints };
       } catch (error: any) {
+        const primaryError = error?.message || String(error);
+        if (!isPersistOperationChatCurrent_ACU(chat, operationScope)) {
+          return { status: 'failed', error: `${primaryError}；期间聊天已切换，未改动当前聊天内存且未执行补偿保存` };
+        }
         rollbackSwipePatches?.();
         if (hadIsolatedData) target.message.TavernDB_ACU_IsolatedData = previousIsolatedData;
         else delete target.message.TavernDB_ACU_IsolatedData;
@@ -4578,9 +4597,9 @@ export async function persistNullRowCleanupShards_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (rollbackError: any) {
-          return { status: 'failed', error: `${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}` };
+          return { status: 'failed', error: `${primaryError}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}` };
         }
-        return { status: 'failed', error: error?.message || String(error) };
+        return { status: 'failed', error: primaryError };
       }
     }, result => result.status === 'persisted'
       ? sheetKeys.map(sheetKey => ({ kind: 'schema' as const, sheetKey }))
@@ -4656,6 +4675,7 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
       const chat = getChatArray_ACU();
       if (!Array.isArray(chat) || chat.length === 0) throw new Error('chat history is empty');
       assertTemplateCommitChatContext_ACU(chat, options);
+      const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
       transactionContext.assertFresh?.('commitCurrentFloorTemplateScopeOnly:before_commit');
       assertTemplateCommitChatContext_ACU(chat, options);
       const previousScopeContainer = cloneOptionalJson_ACU(peekChatScopedConfigContainer_ACU(chat));
@@ -4737,6 +4757,10 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
         await saveChatToHostStrict_ACU();
         return { saved: true, mode: 'scope_only' as const };
       } catch (error: any) {
+        const primaryError = error?.message || String(error);
+        if (!isPersistOperationChatCurrent_ACU(chat, operationScope)) {
+          throw new Error(`${primaryError}；期间聊天已切换，未改动当前聊天内存且未执行补偿保存`);
+        }
         if (refreshedRootSnapshot) {
           if (refreshedRootSnapshot.hadIsolatedData) refreshedRootSnapshot.message.TavernDB_ACU_IsolatedData = refreshedRootSnapshot.isolatedData;
           else delete refreshedRootSnapshot.message.TavernDB_ACU_IsolatedData;
@@ -4748,7 +4772,7 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (rollbackError: any) {
-          throw new Error(`${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
+          throw new Error(`${primaryError}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
         }
         throw error;
       }
@@ -4991,6 +5015,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       throw new Error('chat history is empty');
     }
     assertTemplateCommitChatContext_ACU(chat, options);
+    const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
 
     const latestAiTarget = findTargetAiMessage_ACU(chat, undefined);
     const target = findTargetAiMessage_ACU(chat, options.targetMessageIndex);
@@ -5133,6 +5158,10 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         await saveChatToHostStrict_ACU();
         return { saved: true, mode: 'v2_commit', messageIndex: target.index, checkpoints: initialSheetCheckpoints, removedNullRowCount: 0 };
       } catch (error: any) {
+        const primaryError = error?.message || String(error);
+        if (!isPersistOperationChatCurrent_ACU(chat, operationScope)) {
+          throw new Error(`${primaryError}；期间聊天已切换，未改动当前聊天内存且未执行补偿保存`);
+        }
         rollbackMaterialCheckpoint?.();
         rollbackSwipePatchesPreFill?.();
         restoreTemplateDeleteMessageSnapshots_ACU(messageSnapshots);
@@ -5141,7 +5170,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (rollbackError: any) {
-          throw new Error(`${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
+          throw new Error(`${primaryError}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
         }
         throw error;
       }
@@ -5798,6 +5827,10 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         ...(deletedSheetKeys.length > 0 ? { deletedSheetKeys, purgedMessageCount, hardDeleteCheckpointCreated } : {}),
       };
     } catch (error: any) {
+      const primaryError = error?.message || String(error);
+      if (!isPersistOperationChatCurrent_ACU(chat, operationScope)) {
+        throw new Error(`${primaryError}；期间聊天已切换，未改动当前聊天内存且未执行补偿保存`);
+      }
       rollbackMaterialCheckpoint?.();
       rollbackSwipePatchesMain?.();
       if (sharedStateMutated) {
@@ -5813,7 +5846,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (rollbackError: any) {
-          throw new Error(`${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
+          throw new Error(`${primaryError}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`);
         }
       }
       throw error;
