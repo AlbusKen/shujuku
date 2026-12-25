@@ -38,6 +38,7 @@ import {
   deriveSheetLifecycleFromFramesV2_ACU,
   flushPendingCompatTransitionFixations_ACU,
   loadTableStateFromFramesV2Detailed_ACU,
+  V2ReplayOperationError_ACU,
   type CompatTransitionPlacement_ACU,
   type TableReplayBaseKindV2_ACU,
   type TableReplayCompatibilityRepairV2_ACU,
@@ -230,6 +231,8 @@ interface RecoveryPlan_ACU extends V2RecoverySummary_ACU {
    * 过渡根不在 storageFrame 内，帧指纹校验覆盖不到，需要单独按 tagData 校验。
    */
   affectedTagDataFingerprints?: Array<{ messageIndex: number; fingerprint: string }>;
+  /** restored_from_recovery_backup：选中的旧备份来自 recoveryBackup 还是 recoveryBackupHistory。 */
+  recoveryBackupSourceSlot?: { slot: 'recoveryBackup' | 'recoveryBackupHistory'; historyIndex?: number };
   candidateData: TableDataObject_ACU;
 }
 const plans_ACU = new Map<string, RecoveryPlan_ACU>();
@@ -735,15 +738,239 @@ function formatBackupTimestamp_ACU(createdAt: unknown): string {
   return '未知时间';
 }
 
+export interface CollectedRecoveryBackupEntry_ACU {
+  messageIndex: number;
+  aiFloor: number;
+  slot: 'recoveryBackup' | 'recoveryBackupHistory';
+  historyIndex?: number;
+  backup: TableV2RecoveryBackup_ACU;
+}
+
+export interface ValidatedRecoveryBackupCandidate_ACU {
+  messageIndex: number;
+  aiFloor: number;
+  slot: 'recoveryBackup' | 'recoveryBackupHistory';
+  historyIndex?: number;
+  backup: TableV2RecoveryBackup_ACU;
+  resolvedCandidateData: TableDataObject_ACU;
+  fingerprint: string;
+}
+
+export type RecoveryBackupBlockedReasonCode_ACU =
+  | 'existing_active_base'
+  | 'blocking_artifacts'
+  | 'non_restorable_entry'
+  | 'unrepairable_entry'
+  | 'multiple_distinct_backups';
+
+export type RecoveryBackupEvaluation_ACU =
+  | {
+    status: 'none';
+    hasAnyBackupEvidence: boolean;
+    rawBackupCount: number;
+    message: string;
+  }
+  | {
+    status: 'blocked';
+    hasAnyBackupEvidence: boolean;
+    rawBackupCount: number;
+    blockedReasonCode: RecoveryBackupBlockedReasonCode_ACU;
+    sourceMessageIndex?: number;
+    reason: string;
+  }
+  | {
+    status: 'restorable';
+    hasAnyBackupEvidence: true;
+    rawBackupCount: number;
+    chosen: ValidatedRecoveryBackupCandidate_ACU;
+    validDataBackups: ValidatedRecoveryBackupCandidate_ACU[];
+  };
+
+function collectRecoveryBackupEntries_ACU(
+  chat: any[] | null | undefined,
+  isolationKey: string,
+): CollectedRecoveryBackupEntry_ACU[] {
+  if (!Array.isArray(chat) || chat.length === 0) return [];
+  const entries: CollectedRecoveryBackupEntry_ACU[] = [];
+  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) continue;
+    const aiFloor = countAiFloorInChat_ACU(chat, messageIndex);
+    if (tagData.recoveryBackup && typeof tagData.recoveryBackup === 'object' && !Array.isArray(tagData.recoveryBackup)) {
+      entries.push({
+        messageIndex,
+        aiFloor,
+        slot: 'recoveryBackup',
+        backup: tagData.recoveryBackup as TableV2RecoveryBackup_ACU,
+      });
+    }
+    if (Array.isArray(tagData.recoveryBackupHistory)) {
+      for (let historyIndex = 0; historyIndex < tagData.recoveryBackupHistory.length; historyIndex += 1) {
+        const item = tagData.recoveryBackupHistory[historyIndex];
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          entries.push({
+            messageIndex,
+            aiFloor,
+            slot: 'recoveryBackupHistory',
+            historyIndex,
+            backup: item as TableV2RecoveryBackup_ACU,
+          });
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+/**
+ * 统一评估当前隔离域下的 recoveryBackup 与 recoveryBackupHistory：
+ * diagnoseV2Recovery_ACU、hasAnyRestorableRecoveryBackup_ACU 与只读扫描共用此唯一口径，
+ * 保证同一聊天上“是否有可安全还原的旧备份”的结论完全一致。
+ */
+export function evaluateRecoveryBackupsForIsolation_ACU(
+  chat: any[] | null | undefined,
+  isolationKey: string,
+): RecoveryBackupEvaluation_ACU {
+  const safeChat = Array.isArray(chat) ? chat : [];
+  const rawBackups = collectRecoveryBackupEntries_ACU(safeChat, isolationKey);
+  if (rawBackups.length === 0) {
+    return {
+      status: 'none',
+      hasAnyBackupEvidence: false,
+      rawBackupCount: 0,
+      message: '未找到可用的旧恢复备份。',
+    };
+  }
+
+  const hasAnyBackupEvidence = rawBackups.some(({ backup }) => {
+    const inspection = inspectRecoveryBackupEntry_ACU(backup);
+    return inspection.kind === 'valid_full_data' || inspection.kind === 'block_non_restorable';
+  });
+
+  // 已有 full checkpoint 或孤立 data_replace 时，diagnoseV2Recovery_ACU 走现存基底分支而不从旧备份覆盖还原。
+  const frames = getFrames_ACU(safeChat, isolationKey);
+  const existingFull = [...frames].reverse().find(item => item.frame.checkpoint?.kind === 'full');
+  if (existingFull) {
+    return {
+      status: 'blocked',
+      hasAnyBackupEvidence,
+      rawBackupCount: rawBackups.length,
+      blockedReasonCode: 'existing_active_base',
+      sourceMessageIndex: existingFull.messageIndex,
+      reason: `当前聊天仍存在全量存档点（消息 #${existingFull.messageIndex}），不能直接以旧恢复备份覆盖还原。`,
+    };
+  }
+  const existingIsolatedReplace = [...frames].reverse().find(item => isIsolatedDataReplaceFrame_ACU(item.frame));
+  if (existingIsolatedReplace) {
+    return {
+      status: 'blocked',
+      hasAnyBackupEvidence,
+      rawBackupCount: rawBackups.length,
+      blockedReasonCode: 'existing_active_base',
+      sourceMessageIndex: existingIsolatedReplace.messageIndex,
+      reason: `当前聊天仍存在全量替换记录（消息 #${existingIsolatedReplace.messageIndex}），不能直接以旧恢复备份覆盖还原。`,
+    };
+  }
+
+  const blockingArtifacts = findBlockingBackupRestoreArtifacts_ACU(safeChat, isolationKey);
+  if (blockingArtifacts.length > 0) {
+    const detail = blockingArtifacts
+      .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}）：${item.reasons.join('、')}`)
+      .join('；');
+    return {
+      status: 'blocked',
+      hasAnyBackupEvidence,
+      rawBackupCount: rawBackups.length,
+      blockedReasonCode: 'blocking_artifacts',
+      sourceMessageIndex: blockingArtifacts[0].messageIndex,
+      reason: `当前聊天存在未合并/异常的现存历史数据（${detail}），不能直接从旧恢复备份覆盖还原；请先到「数据管理」页导出原始数据帧备份后再排查。`,
+    };
+  }
+
+  const validDataBackups: ValidatedRecoveryBackupCandidate_ACU[] = [];
+  for (const entry of rawBackups) {
+    const inspection = inspectRecoveryBackupEntry_ACU(entry.backup);
+    if (inspection.kind === 'skip_demoted_template' || inspection.kind === 'skip_empty_backup') continue;
+    if (inspection.kind === 'block_non_restorable') {
+      const kindLabel = formatRecoveryBackupKindLabel_ACU(entry.backup.recoveryKind);
+      return {
+        status: 'blocked',
+        hasAnyBackupEvidence: true,
+        rawBackupCount: rawBackups.length,
+        blockedReasonCode: 'non_restorable_entry',
+        sourceMessageIndex: entry.messageIndex,
+        reason: `恢复备份（第 ${entry.aiFloor} AI楼层，消息 #${entry.messageIndex}，备份类型：${kindLabel}）不可直接还原：${inspection.reason}；已停止自动还原以免丢失较新数据，请先到「数据管理」页导出原始数据帧备份后再排查。`,
+      };
+    }
+    const candidateData = inspection.candidateData;
+    const repair = repairCandidate_ACU(candidateData);
+    if (repair.status !== 'clean' && !repair.candidateData) {
+      return {
+        status: 'blocked',
+        hasAnyBackupEvidence: true,
+        rawBackupCount: rawBackups.length,
+        blockedReasonCode: 'unrepairable_entry',
+        sourceMessageIndex: entry.messageIndex,
+        reason: `恢复备份（消息 #${entry.messageIndex}）内的全量快照数据不满足无损自动修复条件；请先到「数据管理」页导出原始数据帧备份。`,
+      };
+    }
+    const resolvedCandidateData = repair.candidateData || candidateData;
+    validDataBackups.push({
+      ...entry,
+      resolvedCandidateData,
+      fingerprint: getTableDataFingerprint_ACU(resolvedCandidateData),
+    });
+  }
+
+  if (validDataBackups.length === 0) {
+    return {
+      status: 'none',
+      hasAnyBackupEvidence: false,
+      rawBackupCount: rawBackups.length,
+      message: '未找到含有效数据行的可还原恢复备份（已排除降级模板备份与空表头备份）；无法自动还原，请先到「数据管理」页导出原始数据帧备份。',
+    };
+  }
+
+  const distinctFingerprints = new Set(validDataBackups.map(item => item.fingerprint));
+  if (distinctFingerprints.size > 1) {
+    const detail = validDataBackups
+      .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}，时间 ${formatBackupTimestamp_ACU(item.backup.createdAt)}）`)
+      .join('；');
+    return {
+      status: 'blocked',
+      hasAnyBackupEvidence: true,
+      rawBackupCount: rawBackups.length,
+      blockedReasonCode: 'multiple_distinct_backups',
+      sourceMessageIndex: validDataBackups[0].messageIndex,
+      reason: `检测到 ${validDataBackups.length} 份内容不同的有效恢复备份（${detail}），拒绝按时间猜测哪份正确；请先到「数据管理」页导出原始数据帧备份核对后再决定。`,
+    };
+  }
+
+  return {
+    status: 'restorable',
+    hasAnyBackupEvidence: true,
+    rawBackupCount: rawBackups.length,
+    chosen: validDataBackups[validDataBackups.length - 1],
+    validDataBackups,
+  };
+}
+
 function getPlanSourceFrame_ACU(plan: RecoveryPlan_ACU): TableStorageFrameV2_ACU | null {
   if (!Number.isInteger(plan.sourceMessageIndex)) return null;
   const message = plan.chat[plan.sourceMessageIndex as number];
-  const tagData = readIsolatedTagData_ACU(message, plan.isolationKey);
-  if (!isV2TagData_ACU(tagData)) return null;
+  const tagData = readIsolatedTagData_ACU(message, plan.isolationKey) as Record<string, any> | null;
+  if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) return null;
   if (plan.kind === 'restored_from_recovery_backup') {
-    const backupFrame = (tagData as Record<string, any>).recoveryBackup?.storageFrame;
+    const slot = plan.recoveryBackupSourceSlot;
+    const backup = slot?.slot === 'recoveryBackupHistory' && Number.isInteger(slot.historyIndex)
+      ? (Array.isArray(tagData.recoveryBackupHistory) ? tagData.recoveryBackupHistory[slot.historyIndex as number] : undefined)
+      : tagData.recoveryBackup;
+    const backupFrame = backup?.storageFrame;
     return backupFrame && typeof backupFrame === 'object' ? (backupFrame as TableStorageFrameV2_ACU) : null;
   }
+  if (!isV2TagData_ACU(tagData)) return null;
   return tagData.storageFrame;
 }
 function planAffectedFramesUnchanged_ACU(plan: RecoveryPlan_ACU): string | null {
@@ -1042,8 +1269,13 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
   }
 
   const sourceMessage = candidateChat[sourceMessageIndex as number];
-  const sourceTagData = readIsolatedTagData_ACU(sourceMessage, plan.isolationKey);
-  if (!isV2TagData_ACU(sourceTagData)) throw new Error('恢复源消息不再包含 V2 storage frame。');
+  const sourceTagData = readIsolatedTagData_ACU(sourceMessage, plan.isolationKey) as Record<string, any> | null;
+  if (plan.kind !== 'restored_from_recovery_backup' && !isV2TagData_ACU(sourceTagData)) {
+    throw new Error('恢复源消息不再包含 V2 storage frame。');
+  }
+  if (plan.kind === 'restored_from_recovery_backup' && (!sourceTagData || typeof sourceTagData !== 'object' || Array.isArray(sourceTagData))) {
+    throw new Error('恢复源消息不再包含有效的隔离数据槽。');
+  }
 
   const now = Date.now();
   const scheduleSummary = plan.kind === 'temporary_sheet_anchor_convergence'
@@ -1086,7 +1318,7 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
   // 修复的是已验证的 checkpoint 基底，不是把其后 artifact 一并抹掉。
   // 只有已被诊断为完整可替换的孤立 frame/临时补锚才收敛为纯 checkpoint。
   const recoveredFrame: TableStorageFrameV2_ACU = plan.kind === 'repaired_full_checkpoint'
-    ? { ...clone_ACU(sourceTagData.storageFrame), checkpoint: checkpointBuild.checkpoint }
+    ? { ...clone_ACU((sourceTagData as { storageFrame: TableStorageFrameV2_ACU }).storageFrame), checkpoint: checkpointBuild.checkpoint }
     : { version: 2, checkpoint: checkpointBuild.checkpoint, logEntries: [] };
   const nextTagData: Record<string, any> = {
     ...isolatedData[plan.isolationKey],
@@ -1097,8 +1329,13 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
     delete nextTagData.compatTransitionCheckpoint;
     delete nextTagData.spv79TransitionCheckpoint;
   }
-  if (plan.kind === 'restored_from_recovery_backup' && sourceTagData.recoveryBackup) {
-    nextTagData.recoveryBackup = clone_ACU(sourceTagData.recoveryBackup);
+  if (plan.kind === 'restored_from_recovery_backup') {
+    if (sourceTagData?.recoveryBackup) {
+      nextTagData.recoveryBackup = clone_ACU(sourceTagData.recoveryBackup);
+    }
+    if (Array.isArray(sourceTagData?.recoveryBackupHistory)) {
+      nextTagData.recoveryBackupHistory = clone_ACU(sourceTagData.recoveryBackupHistory);
+    }
   } else {
     attachRecoveryBackupPreservingExisting_ACU(nextTagData, {
       version: 1,
@@ -1106,7 +1343,7 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
       recoveryKind: plan.kind,
       sourceMessageIndex,
       failedMessageIndex: sourceMessageIndex,
-      storageFrame: clone_ACU(sourceTagData.storageFrame),
+      storageFrame: clone_ACU((sourceTagData as { storageFrame: TableStorageFrameV2_ACU }).storageFrame),
       ...(previousSourceCompatTransition !== undefined ? { compatTransitionCheckpoint: clone_ACU(previousSourceCompatTransition) } : {}),
       ...(previousSourceSpv79Transition !== undefined ? { spv79TransitionCheckpoint: clone_ACU(previousSourceSpv79Transition) } : {}),
     });
@@ -1290,7 +1527,55 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
   const capturedScope = captureChatOperationScope_ACU(chat, isolationKey);
   const capturedChatKey = capturedScope.chatKey;
   const frames = getFrames_ACU(chat, isolationKey);
-  if (frames.length === 0) return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '当前聊天不存在 V2 历史数据帧。' } };
+  if (frames.length === 0) {
+    const backupEval = evaluateRecoveryBackupsForIsolation_ACU(chat, isolationKey);
+    if (backupEval.rawBackupCount === 0) {
+      return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '当前聊天不存在 V2 历史数据帧。' } };
+    }
+    if (backupEval.status === 'blocked') {
+      return {
+        summary: {
+          status: 'unrecoverable',
+          isolationKey,
+          ...(backupEval.sourceMessageIndex !== undefined ? { sourceMessageIndex: backupEval.sourceMessageIndex } : {}),
+          requiresConfirmation: false,
+          message: backupEval.reason,
+        },
+      };
+    }
+    if (backupEval.status === 'none') {
+      return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: backupEval.message } };
+    }
+    const { chosen, validDataBackups } = backupEval;
+    const uniqueBackupIndices = [...new Set(validDataBackups.map(item => item.messageIndex))];
+    const summary: V2RecoverySummary_ACU = {
+      status: 'recoverable_from_recovery_backup',
+      isolationKey,
+      sourceMessageIndex: chosen.messageIndex,
+      affectedSheetKeys: Object.keys(chosen.resolvedCandidateData).filter(key => key.startsWith('sheet_')),
+      requiresConfirmation: false,
+      message: `检测到无锚点空历史记录，且仅存在一致的有效恢复备份（消息 #${chosen.messageIndex}，来源：${formatRecoveryBackupKindLabel_ACU(chosen.backup.recoveryKind)}）；可用备份中的全量快照数据重建修复根，原恢复备份将完整保留。`,
+    };
+    return {
+      summary,
+      plan: {
+        ...summary,
+        kind: 'restored_from_recovery_backup',
+        chat,
+        chatKey: capturedChatKey, scope: capturedScope,
+        sourceFrameFingerprint: getFrameFingerprint_ACU(chosen.backup.storageFrame),
+        recoveryBackupSourceSlot: {
+          slot: chosen.slot,
+          ...(chosen.historyIndex !== undefined ? { historyIndex: chosen.historyIndex } : {}),
+        },
+        affectedTagDataFingerprints: uniqueBackupIndices.map(messageIndex => ({
+          messageIndex,
+          fingerprint: getTagDataFingerprint_ACU(chat, isolationKey, messageIndex),
+        })),
+        candidateData: chosen.resolvedCandidateData,
+      },
+    };
+  }
   const latestFull = [...frames].reverse().find(item => item.frame.checkpoint?.kind === 'full');
   if (latestFull?.frame.checkpoint) {
     // 单根不变量：同一隔离键下同一时刻只能存在一个 full checkpoint。
@@ -1348,7 +1633,10 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
       try {
         replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, { updateRuntimeState: false, backgroundFixation: 'skip' });
       } catch (error) {
-        return { summary: { status: 'unrecoverable', isolationKey, sourceMessageIndex: latestFull.messageIndex, requiresConfirmation: false, message: `最新全量快照虽通过静态审计，但完整回放失败：${getErrorMessage_ACU(error)}` } };
+        const failedMessageIndex = error instanceof V2ReplayOperationError_ACU
+          ? error.messageIndex
+          : latestFull.messageIndex;
+        return { summary: { status: 'unrecoverable', isolationKey, sourceMessageIndex: failedMessageIndex, requiresConfirmation: false, message: `最新全量快照虽通过静态审计，但完整回放失败：${getErrorMessage_ACU(error)}` } };
       }
       // F2：Tier-1 宽容回放结果是「兼容只读」诊断，不是 temporary_sheet_anchor 模型
       //（无 compatibilityRepairs，下方 AND 门不会命中，历史会被「已通过完整性审计，
@@ -1506,109 +1794,33 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     return { summary, plan: { ...summary, kind: 'confirmed_orphan_data_replace', chat, chatKey: capturedChatKey, scope: capturedScope, sourceFrameFingerprint: getFrameFingerprint_ACU(item.frame), candidateData: repair.candidateData || candidateData } };
   }
   // 空信封无锚点状态（手动重填全范围清理删除唯一 full checkpoint 后遗留）：
-  // 收集当前隔离域下全部恢复备份后再统一判断，绝不按楼层正序盲取第一份：
-  // 1) 当前隔离域任一楼层存在 logEntries / perSheetCheckpoints / sheetTimelineEvents 时拒绝覆盖还原（仅剩 headRevision 可还原）；
-  // 2) 排除 demoted_template_only_root（主动降级的旧模板）以及不含任何数据行的空表头备份；
-  // 3) 剩余候选必须表数据完全相同才生成计划；内容不同则停止并列出各备份楼层与时间，不按时间猜测。
-  const rawBackups: Array<{ messageIndex: number; backup: TableV2RecoveryBackup_ACU }> = [];
-  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
-    const message = chat[messageIndex];
-    if (!message || message.is_user) continue;
-    const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
-    if (!tagData || typeof tagData !== 'object') continue;
-    const backup = tagData.recoveryBackup as TableV2RecoveryBackup_ACU | undefined;
-    if (!backup || typeof backup !== 'object') continue;
-    rawBackups.push({ messageIndex, backup });
-  }
-  if (rawBackups.length > 0) {
-    const blockingArtifacts = findBlockingBackupRestoreArtifacts_ACU(chat, isolationKey);
-    if (blockingArtifacts.length > 0) {
-      const detail = blockingArtifacts
-        .map(item => `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}）：${item.reasons.join('、')}`)
-        .join('；');
+  // 复用 evaluateRecoveryBackupsForIsolation_ACU 统一收集 recoveryBackup 与 recoveryBackupHistory，
+  // 确保与 hasAnyRestorableRecoveryBackup_ACU 对同一聊天给出完全一致的结论。
+  const backupEval = evaluateRecoveryBackupsForIsolation_ACU(chat, isolationKey);
+  if (backupEval.rawBackupCount > 0) {
+    if (backupEval.status === 'blocked') {
       return {
         summary: {
           status: 'unrecoverable',
           isolationKey,
-          sourceMessageIndex: blockingArtifacts[0].messageIndex,
+          ...(backupEval.sourceMessageIndex !== undefined ? { sourceMessageIndex: backupEval.sourceMessageIndex } : {}),
           requiresConfirmation: false,
-          message: `当前聊天存在未合并/异常的现存历史数据（${detail}），不能直接从旧恢复备份覆盖还原；请先到「数据管理」页导出原始数据帧备份后再排查。`,
+          message: backupEval.reason,
         },
       };
     }
-
-    const validDataBackups: Array<{
-      messageIndex: number;
-      backup: TableV2RecoveryBackup_ACU;
-      resolvedCandidateData: TableDataObject_ACU;
-      fingerprint: string;
-    }> = [];
-    for (const { messageIndex, backup } of rawBackups) {
-      const inspection = inspectRecoveryBackupEntry_ACU(backup);
-      if (inspection.kind === 'skip_demoted_template' || inspection.kind === 'skip_empty_backup') continue;
-      if (inspection.kind === 'block_non_restorable') {
-        const aiFloor = countAiFloorInChat_ACU(chat, messageIndex);
-        const kindLabel = formatRecoveryBackupKindLabel_ACU(backup.recoveryKind);
-        return {
-          summary: {
-            status: 'unrecoverable',
-            isolationKey,
-            sourceMessageIndex: messageIndex,
-            requiresConfirmation: false,
-            message: `恢复备份（第 ${aiFloor} AI楼层，消息 #${messageIndex}，备份类型：${kindLabel}）不可直接还原：${inspection.reason}；已停止自动还原以免丢失较新数据，请先到「数据管理」页导出原始数据帧备份后再排查。`,
-          },
-        };
-      }
-      const candidateData = inspection.candidateData;
-      const repair = repairCandidate_ACU(candidateData);
-      if (repair.status !== 'clean' && !repair.candidateData) {
-        return {
-          summary: {
-            status: 'unrecoverable',
-            isolationKey,
-            sourceMessageIndex: messageIndex,
-            requiresConfirmation: false,
-            message: `恢复备份（消息 #${messageIndex}）内的全量快照数据不满足无损自动修复条件；请先到「数据管理」页导出原始数据帧备份。`,
-          },
-        };
-      }
-      const resolvedCandidateData = repair.candidateData || candidateData;
-      validDataBackups.push({
-        messageIndex,
-        backup,
-        resolvedCandidateData,
-        fingerprint: getTableDataFingerprint_ACU(resolvedCandidateData),
-      });
-    }
-
-    if (validDataBackups.length === 0) {
+    if (backupEval.status === 'none') {
       return {
         summary: {
           status: 'unrecoverable_no_base',
           isolationKey,
           requiresConfirmation: false,
-          message: '未找到含有效数据行的可还原恢复备份（已排除降级模板备份与空表头备份）；无法自动还原，请先到「数据管理」页导出原始数据帧备份。',
+          message: backupEval.message,
         },
       };
     }
-
-    const distinctFingerprints = new Set(validDataBackups.map(item => item.fingerprint));
-    if (distinctFingerprints.size > 1) {
-      const detail = validDataBackups
-        .map(item => `第 ${countAiFloorInChat_ACU(chat, item.messageIndex)} AI楼层（消息 #${item.messageIndex}，时间 ${formatBackupTimestamp_ACU(item.backup.createdAt)}）`)
-        .join('；');
-      return {
-        summary: {
-          status: 'unrecoverable',
-          isolationKey,
-          sourceMessageIndex: validDataBackups[0].messageIndex,
-          requiresConfirmation: false,
-          message: `检测到 ${validDataBackups.length} 份内容不同的有效恢复备份（${detail}），拒绝按时间猜测哪份正确；请先到「数据管理」页导出原始数据帧备份核对后再决定。`,
-        },
-      };
-    }
-
-    const chosen = validDataBackups[validDataBackups.length - 1];
+    const { chosen, validDataBackups } = backupEval;
+    const uniqueBackupIndices = [...new Set(validDataBackups.map(item => item.messageIndex))];
     const summary: V2RecoverySummary_ACU = {
       status: 'recoverable_from_recovery_backup',
       isolationKey,
@@ -1625,9 +1837,13 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
         chat,
         chatKey: capturedChatKey, scope: capturedScope,
         sourceFrameFingerprint: getFrameFingerprint_ACU(chosen.backup.storageFrame),
-        affectedTagDataFingerprints: validDataBackups.map(item => ({
-          messageIndex: item.messageIndex,
-          fingerprint: getTagDataFingerprint_ACU(chat, isolationKey, item.messageIndex),
+        recoveryBackupSourceSlot: {
+          slot: chosen.slot,
+          ...(chosen.historyIndex !== undefined ? { historyIndex: chosen.historyIndex } : {}),
+        },
+        affectedTagDataFingerprints: uniqueBackupIndices.map(messageIndex => ({
+          messageIndex,
+          fingerprint: getTagDataFingerprint_ACU(chat, isolationKey, messageIndex),
         })),
         candidateData: chosen.resolvedCandidateData,
       },
@@ -2086,6 +2302,8 @@ export interface CurrentTableArchiveAssessment_ACU {
   conflictingIdentityMerges: CurrentTableArchiveConflictMerge_ACU[];
   rowIdRepairCount: number;
   hasRestorableRecoveryBackup: boolean;
+  /** 存在旧备份但不能安全自动还原时的原因说明（供受阻提示和 K3 选择流使用）。 */
+  recoveryBackupBlockedReason?: string;
   message: string;
 }
 
@@ -2392,26 +2610,8 @@ function compareRuntimeWithReplayData_ACU(
   return diffs;
 }
 
-function hasAnyRestorableRecoveryBackup_ACU(chat: any[], isolationKey: string): boolean {
-  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
-    const message = chat[messageIndex];
-    if (!message || message.is_user) continue;
-    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
-    if (!tagData || typeof tagData !== 'object') continue;
-    const candidates: TableV2RecoveryBackup_ACU[] = [];
-    if (tagData.recoveryBackup && typeof tagData.recoveryBackup === 'object') {
-      candidates.push(tagData.recoveryBackup);
-    }
-    if (Array.isArray(tagData.recoveryBackupHistory)) {
-      for (const item of tagData.recoveryBackupHistory) {
-        if (item && typeof item === 'object') candidates.push(item);
-      }
-    }
-    for (const backup of candidates) {
-      if (inspectRecoveryBackupEntry_ACU(backup).kind === 'valid_full_data') return true;
-    }
-  }
-  return false;
+export function hasAnyRestorableRecoveryBackup_ACU(chat: any[], isolationKey: string): boolean {
+  return evaluateRecoveryBackupsForIsolation_ACU(chat, isolationKey).status === 'restorable';
 }
 
 /**
@@ -2420,26 +2620,10 @@ function hasAnyRestorableRecoveryBackup_ACU(chat: any[], isolationKey: string): 
  * 用于零根/空表场景拦截（如手动重填遇到「只剩旧备份」时保持拦截、留给 K3 选择）。
  */
 export function hasAnyBlockingRecoveryBackup_ACU(chat: any[] | null | undefined, isolationKey: string): boolean {
-  if (!Array.isArray(chat) || chat.length === 0) return false;
-  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
-    const message = chat[messageIndex];
-    if (!message || message.is_user) continue;
-    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
-    if (!tagData || typeof tagData !== 'object') continue;
-    const candidates: TableV2RecoveryBackup_ACU[] = [];
-    if (tagData.recoveryBackup && typeof tagData.recoveryBackup === 'object') {
-      candidates.push(tagData.recoveryBackup);
-    }
-    if (Array.isArray(tagData.recoveryBackupHistory)) {
-      for (const item of tagData.recoveryBackupHistory) {
-        if (item && typeof item === 'object') candidates.push(item);
-      }
-    }
-    for (const backup of candidates) {
-      const inspection = inspectRecoveryBackupEntry_ACU(backup);
-      if (inspection.kind === 'valid_full_data' || inspection.kind === 'block_non_restorable') {
-        return true;
-      }
+  for (const { backup } of collectRecoveryBackupEntries_ACU(chat, isolationKey)) {
+    const inspection = inspectRecoveryBackupEntry_ACU(backup);
+    if (inspection.kind === 'valid_full_data' || inspection.kind === 'block_non_restorable') {
+      return true;
     }
   }
   return false;
@@ -2802,12 +2986,22 @@ export async function prepareCurrentTableArchive_ACU(
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   const capturedScope = captureChatOperationScope_ACU(chat, isolationKey);
   pruneStaleCurrentTableArchivePlans_ACU(chat, capturedScope);
-  const hasRestorableRecoveryBackup = hasAnyRestorableRecoveryBackup_ACU(chat, isolationKey);
+  const backupEval = evaluateRecoveryBackupsForIsolation_ACU(chat, isolationKey);
+  const hasRestorableRecoveryBackup = backupEval.status === 'restorable';
+  const recoveryBackupBlockedReason = backupEval.status === 'blocked' && backupEval.hasAnyBackupEvidence
+    ? backupEval.reason
+    : undefined;
   const reject = (
     status: CurrentTableArchiveStatus_ACU,
     message: string,
     extra: Partial<CurrentTableArchiveAssessment_ACU> = {},
-  ) => makeArchiveAssessment_ACU({ status, isolationKey, hasRestorableRecoveryBackup, message }, extra);
+  ) => makeArchiveAssessment_ACU(
+    { status, isolationKey, hasRestorableRecoveryBackup, message },
+    {
+      ...(recoveryBackupBlockedReason ? { recoveryBackupBlockedReason } : {}),
+      ...extra,
+    },
+  );
 
   if (!Array.isArray(chat) || chat.length === 0) {
     return reject('no_v2_history', '当前聊天没有可用的表格历史记录。');
@@ -3605,6 +3799,8 @@ export function formatCurrentTableArchiveBlockedMessage_ACU(
   }
   if (assessment.status === 'unreadable_or_empty' && assessment.hasRestorableRecoveryBackup) {
     reasons.push('当前表格不可读出或为空，但检测到聊天中保留了可还原的旧备份（需用户选择处理方式，当前未自动写入）');
+  } else if (assessment.status === 'unreadable_or_empty' && assessment.recoveryBackupBlockedReason) {
+    reasons.push(`当前表格不可读出或为空；检测到聊天中留有旧备份但不能安全自动还原：${assessment.recoveryBackupBlockedReason}`);
   }
   if (reasons.length === 0 && assessment.message) {
     reasons.push(assessment.message);
