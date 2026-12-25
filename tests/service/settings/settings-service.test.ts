@@ -221,6 +221,7 @@ vi.mock('../../../src/shared/defaults', () => ({
     maxEntriesPerChannel: { plot: 20, tableFill: 20, finalGeneration: 20 },
   }),
   buildDefaultContentOptimizationPromptGroup_ACU: () => [],
+  buildDefaultContentRewritePromptGroup_ACU: () => [],
 }));
 
 vi.mock('../../../src/data/repositories/isolation-repo', () => ({
@@ -1809,5 +1810,28 @@ describe('#88 设置防覆盖保护', () => {
 
     expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
     expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+  });
+
+  it('加载期非 ConfigStorageReadError_ACU 异常保留阶段与底层错误名，绝不泄露配置原文或密钥', () => {
+    mockReadProfileSettings.mockImplementation(() => {
+      throw new TypeError('sk-live-secret-api-key-123456 {"apiKey":"top-secret"}');
+    });
+
+    let caught: any;
+    try {
+      loadSettings_ACU();
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(ConfigStorageReadError_ACU);
+    expect(caught).toMatchObject({
+      code: 'CONFIG_STORAGE_READ_FAILED',
+      reason: 'read_failed',
+      stage: 'profile_settings',
+      causeName: 'TypeError',
+    });
+    expect(String(caught)).not.toContain('sk-live-secret-api-key-123456');
+    expect(String(caught)).not.toContain('top-secret');
   });
 });

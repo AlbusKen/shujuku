@@ -1,0 +1,838 @@
+/**
+ * tests/integration/config-read-reliability.test.ts
+ * 步骤 1（J）配置读取可靠性端到端集成测试：
+ * 使用真实 tavern-storage + profile-repo + isolation-repo + settings-load-readiness +
+ * settings-service + template-preset-service + reset-defaults-service + chat-scope-sheet +
+ * log-error-hints，仅在宿主边界模拟 indexedDB / SillyTavern extension_settings / chat-gateway。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const {
+  mockTopLevelWindow,
+  mockIsIndexedDbAvailable,
+  mockChatState,
+  mockSaveChatToHost,
+  mockToastr,
+  mockLoadOrCreateTable,
+  mockRefreshMerged,
+  mockVisState,
+} = vi.hoisted(() => ({
+  mockTopLevelWindow: {} as any,
+  mockIsIndexedDbAvailable: vi.fn(() => true),
+  mockChatState: {
+    chat: [] as any[],
+  },
+  mockSaveChatToHost: vi.fn(async () => undefined),
+  mockToastr: vi.fn(),
+  mockLoadOrCreateTable: vi.fn(async () => ({ ok: true })),
+  mockRefreshMerged: vi.fn(async () => ({ ok: true })),
+  mockVisState: {
+    tempData: null as any,
+    pendingDataOps: [],
+    currentSheetKey: 'sheet_0',
+  } as any,
+}));
+
+vi.mock('../../src/shared/env', () => ({
+  topLevelWindow_ACU: mockTopLevelWindow,
+  FORBID_BROWSER_LOCAL_STORAGE_FOR_CONFIG_ACU: true,
+  ALLOW_LEGACY_LOCALSTORAGE_MIGRATION_ACU: false,
+  legacyLocalStorage_ACU: null,
+  storage_ACU: null,
+}));
+
+vi.mock('../../src/shared/runtime-env', () => ({
+  isExtensionMode: () => false,
+}));
+
+vi.mock('../../src/shared/idb-import-temp', () => ({
+  isIndexedDbAvailable_ACU: mockIsIndexedDbAvailable,
+  idbWriteRequest_ACU: vi.fn(async (_tx: any, fn: (tx: any) => any) => {
+    const req = fn(_tx);
+    return req?.result;
+  }),
+  idbRequestToPromise_ACU: vi.fn(async () => undefined),
+}));
+
+vi.mock('../../src/data/gateways/chat-gateway', () => ({
+  getChatArray_ACU: () => mockChatState.chat,
+  saveChatToHost_ACU: mockSaveChatToHost,
+}));
+
+vi.mock('../../src/service/chat/chat-service', () => ({
+  getChatArray_ACU: () => mockChatState.chat,
+  saveChatToHost_ACU: mockSaveChatToHost,
+}));
+
+vi.mock('../../src/data/storage/chat-history', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/data/storage/chat-history')>(),
+  getActiveChatStorageIdentity_ACU: () => 'chat-reliability-1',
+}));
+
+vi.mock('../../src/service/table/table-service', () => ({
+  loadOrCreateJsonTableFromChatHistory_ACU: mockLoadOrCreateTable,
+}));
+
+vi.mock('../../src/service/worldbook/pipeline', () => ({
+  refreshMergedDataAndNotify_ACU: mockRefreshMerged,
+  updateReadableLorebookEntry_ACU: vi.fn(async () => undefined),
+}));
+
+vi.mock('../../src/presentation/components/pipeline-ui-helpers', () => ({
+  refreshMergedDataAndNotifyWithUI_ACU: vi.fn(async () => undefined),
+}));
+
+vi.mock('../../src/presentation/theme/toast', () => ({
+  showToastr_ACU: mockToastr,
+}));
+
+vi.mock('../../src/presentation/pages/visualizer', () => ({
+  _acuVisState: mockVisState,
+}));
+
+vi.mock('../../src/presentation/pages/visualizer-sidebar', () => ({
+  getOrderedSheetKeys_ACU: () => Object.keys(mockVisState.tempData || {}).filter((k: string) => k.startsWith('sheet_')),
+}));
+
+vi.mock('../../src/presentation/state/ui-refs', () => ({
+  $popupInstance_ACU: null,
+}));
+
+vi.mock('../../src/presentation/window/window-system', () => ({
+  closeACUWindow: vi.fn(),
+}));
+
+vi.mock('../../src/presentation/components/template-preset-ui', () => ({
+  loadTemplatePresetSelect_ACU: vi.fn(),
+}));
+
+vi.mock('../../src/presentation/components/update-status-display', () => ({
+  updateCardUpdateStatusDisplay_ACU: vi.fn(),
+}));
+
+vi.mock('../../src/service/table/storage-mode', () => ({
+  isSqliteMode: () => false,
+  getCurrentStorageMode: () => 'native',
+}));
+
+vi.mock('../../src/service/table/table-storage-strategy', () => ({
+  reloadStorageProvider: vi.fn(async () => undefined),
+  didSqliteFallbackAfterReload_ACU: () => false,
+}));
+
+vi.mock('../../src/service/fill-mode/fill-mode-gate', () => ({
+  isVectorPipelineEnabledForCurrentChat_ACU: () => false,
+}));
+
+vi.mock('../../src/service/settings/character-scope', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/service/settings/character-scope')>(),
+  getCurrentCharacterScopeKey_ACU: () => 'char_default',
+  resolveCurrentCharacterScope_ACU: () => ({ key: 'char_default', reliable: true }),
+}));
+
+import {
+  STORAGE_KEY_ALL_SETTINGS_ACU,
+  STORAGE_KEY_CUSTOM_TEMPLATE_ACU,
+  STORAGE_KEY_GLOBAL_META_ACU,
+  STORAGE_KEY_TEMPLATE_PRESETS_ACU,
+  getProfileSettingsKey_ACU,
+  getProfileTemplateKey_ACU,
+} from '../../src/shared/data-constants';
+import { TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
+import { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU } from '../../src/shared/notice-hub';
+import {
+  clearProfileTemplateReadFailed_ACU,
+  isProfileTemplateReadFailed_ACU,
+  setSettingsStorageReadyForSave_ACU,
+} from '../../src/shared/settings-load-readiness';
+import {
+  TAVERN_BRIDGE_GLOBAL_KEY_ACU,
+  TAVERN_SETTINGS_NAMESPACE_ACU,
+  _resetTavernStorageState_ACU,
+  configIdbCache_ACU,
+  configIdbDeletedKeys_ACU,
+  ensureConfigIdbCacheLoaded_ACU,
+  getConfigStorage_ACU,
+  initTavernSettingsBridge_ACU,
+} from '../../src/data/storage/tavern-storage';
+import * as tavernStorageModule from '../../src/data/storage/tavern-storage';
+import { _resetSettingsSaveConfirm_ACU } from '../../src/data/storage/settings-save-confirm';
+import { globalMeta_ACU } from '../../src/data/repositories/profile-repo';
+import { ensureProfileExists_ACU } from '../../src/data/repositories/isolation-repo';
+import { settings_ACU } from '../../src/service/runtime/state-manager';
+import * as settingsServiceModule from '../../src/service/settings/settings-service';
+import {
+  loadSettings_ACU,
+  saveSettings_ACU,
+  switchIsolationProfile_ACU,
+} from '../../src/service/settings/settings-service';
+import {
+  applyTemplateSnapshotToScope_ACU,
+  deleteTemplatePreset_ACU,
+  getTemplatePreset_ACU,
+  listTemplatePresetNames_ACU,
+  upsertTemplatePreset_ACU,
+} from '../../src/service/template/template-preset-service';
+import { getTemplateSheetKeys_ACU } from '../../src/service/template/chat-scope/chat-scope-sheet';
+import { resetAllDefaults_ACU } from '../../src/service/table/reset-defaults-service';
+import { saveVisualizerTemplateChanges_ACU } from '../../src/presentation/pages/visualizer-main-save';
+import { resolveErrorTextHint } from '../../src/presentation-v2/composables/log-error-hints';
+
+const VALID_TEMPLATE_A = JSON.stringify({
+  mate: { type: 'chatSheets', version: 1, updateConfigUiSentinel: -1 },
+  sheet_0: {
+    name: '用户真实模板A',
+    content: [['row_id', '字段1']],
+    sourceData: { ddl: 'CREATE TABLE t_a (row_id INTEGER PRIMARY KEY, f1 TEXT);' },
+  },
+});
+
+const VALID_TEMPLATE_B = JSON.stringify({
+  mate: { type: 'chatSheets', version: 1, updateConfigUiSentinel: -1 },
+  sheet_0: {
+    name: '目标新模板B',
+    content: [['row_id', '新列']],
+    sourceData: { ddl: 'CREATE TABLE t_b (row_id INTEGER PRIMARY KEY, f2 TEXT);' },
+  },
+});
+
+const VALID_TEMPLATE_NO_ORDER = JSON.stringify({
+  mate: { type: 'chatSheets', version: 1, updateConfigUiSentinel: -1 },
+  sheet_0: {
+    name: '缺少排序编号表',
+    content: [['row_id', '字段']],
+    sourceData: { ddl: 'CREATE TABLE t_no (row_id INTEGER PRIMARY KEY, f TEXT);' },
+  },
+});
+
+interface FakeIdbController {
+  mode: 'open-throw' | 'open-error' | 'cursor-error' | 'cursor-partial-error' | 'ok';
+  data: Map<string, string>;
+  openCalls: number;
+  errorName: string;
+  install: () => void;
+}
+
+function createFakeIdbController(initialEntries: Array<[string, string]> = []): FakeIdbController {
+  const controller: FakeIdbController = {
+    mode: 'ok',
+    data: new Map(initialEntries),
+    openCalls: 0,
+    errorName: 'InvalidStateError',
+    install() {
+      mockTopLevelWindow.indexedDB = {
+        open: () => {
+          controller.openCalls += 1;
+          if (controller.mode === 'open-throw') {
+            const err = new Error('sensitive-token-should-not-leak');
+            err.name = controller.errorName;
+            throw err;
+          }
+          const openReq: any = {};
+          if (controller.mode === 'open-error') {
+            queueMicrotask(() => {
+              const err = new Error('open-failed-secret-raw');
+              err.name = controller.errorName;
+              openReq.error = err;
+              openReq.onerror?.();
+            });
+            return openReq;
+          }
+          const db = {
+            objectStoreNames: { contains: () => true },
+            createObjectStore: vi.fn(),
+            transaction: () => ({
+              objectStore: () => ({
+                openCursor: () => {
+                  const cursorReq: any = {};
+                  const entries = [...controller.data.entries()];
+                  let index = 0;
+                  const emitNext = () => {
+                    queueMicrotask(() => {
+                      if (controller.mode === 'cursor-error') {
+                        const err = new Error('cursor-secret-raw');
+                        err.name = controller.errorName;
+                        cursorReq.error = err;
+                        cursorReq.onerror?.();
+                        return;
+                      }
+                      if (controller.mode === 'cursor-partial-error' && index === 1) {
+                        const err = new Error('cursor-mid-secret-raw');
+                        err.name = controller.errorName;
+                        cursorReq.error = err;
+                        cursorReq.onerror?.();
+                        return;
+                      }
+                      if (index < entries.length) {
+                        const [key, value] = entries[index++];
+                        cursorReq.result = {
+                          key,
+                          value,
+                          continue: emitNext,
+                        };
+                        cursorReq.onsuccess?.();
+                      } else {
+                        cursorReq.result = null;
+                        cursorReq.onsuccess?.();
+                      }
+                    });
+                  };
+                  emitNext();
+                  return cursorReq;
+                },
+                put: (value: any, key: string) => {
+                  controller.data.set(key, String(value));
+                  return { result: key };
+                },
+                delete: (key: string) => {
+                  controller.data.delete(key);
+                  return { result: undefined };
+                },
+              }),
+            }),
+          };
+          openReq.result = db;
+          queueMicrotask(() => openReq.onsuccess?.());
+          return openReq;
+        },
+      };
+    },
+  };
+  return controller;
+}
+
+function setupTavernNamespace(entries: Record<string, string>) {
+  const ns: Record<string, any> = { ...entries };
+  const saveFn = vi.fn();
+  mockTopLevelWindow[TAVERN_BRIDGE_GLOBAL_KEY_ACU] = {
+    extension_settings: {
+      __userscripts: {
+        [TAVERN_SETTINGS_NAMESPACE_ACU]: ns,
+      },
+    },
+    saveSettingsDebounced: saveFn,
+  };
+  return { ns, saveFn };
+}
+
+function resetAllRuntimeState() {
+  vi.clearAllMocks();
+  Object.keys(mockTopLevelWindow).forEach((k) => delete mockTopLevelWindow[k]);
+  configIdbCache_ACU.clear();
+  configIdbDeletedKeys_ACU.clear();
+  _resetTavernStorageState_ACU();
+  _resetSettingsSaveConfirm_ACU();
+  __resetNoticeHubForTests_ACU();
+  clearProfileTemplateReadFailed_ACU();
+  setSettingsStorageReadyForSave_ACU(false);
+  mockIsIndexedDbAvailable.mockReturnValue(true);
+  mockChatState.chat = [];
+  mockVisState.tempData = null;
+  mockVisState.pendingDataOps = [];
+}
+
+beforeEach(() => {
+  resetAllRuntimeState();
+});
+
+afterEach(async () => {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  resetAllRuntimeState();
+});
+
+describe('步骤 1（J）配置读取可靠性：真实 tavern-storage + 真实仓储集成', () => {
+  it.each(['open-error', 'cursor-error'] as const)(
+    '场景 1：酒馆配置完整，IndexedDB %s 时设置正常加载、提示本地副本不可用、API 预设可保存且重载后仍在',
+    async (idbMode) => {
+      const { ns, saveFn } = setupTavernNamespace({
+        [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+          version: 1,
+          activeIsolationCode: '',
+          isolationCodeList: [],
+          migratedLegacySingleStore: true,
+        }),
+        [getProfileSettingsKey_ACU('')]: JSON.stringify({
+          dataIsolationCode: '',
+          apiPresets: [{ name: '旧预设', apiMode: 'custom', apiConfig: { model: 'gpt-old' } }],
+        }),
+        [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+      });
+
+      const idb = createFakeIdbController();
+      idb.mode = idbMode;
+      idb.install();
+      await initTavernSettingsBridge_ACU();
+      await ensureConfigIdbCacheLoaded_ACU();
+
+      expect(() => loadSettings_ACU()).not.toThrow();
+      expect(settings_ACU.apiPresets).toEqual([
+        expect.objectContaining({ name: '旧预设' }),
+      ]);
+      expect(getNoticeHubSnapshot_ACU().notices.some((n) => n.text.includes('本地') && n.text.includes('不可用'))).toBe(true);
+
+      // 新增并保存 API 预设
+      settings_ACU.apiPresets.push({ name: '新预设', apiMode: 'custom', apiConfig: { model: 'gpt-new' } });
+      const saveResult = saveSettings_ACU();
+      expect(saveResult.saved).toBe(true);
+      expect(saveResult.storageType).toBe('tavern');
+      expect(saveFn).toHaveBeenCalled();
+
+      // 重新载入后新保存的预设仍在
+      expect(() => loadSettings_ACU()).not.toThrow();
+      expect(settings_ACU.apiPresets.map((p: any) => p.name)).toContain('新预设');
+      expect(JSON.parse(ns[getProfileSettingsKey_ACU('')]).apiPresets.map((p: any) => p.name)).toContain('新预设');
+    },
+  );
+
+  it('场景 1b：migratedLegacySingleStore 为 false 且酒馆无旧版键（IDB 失败）时，不误标已迁移且不删旧键', async () => {
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: false,
+      }),
+      [getProfileSettingsKey_ACU('')]: JSON.stringify({
+        dataIsolationCode: '',
+        apiPresets: [{ name: '现有预设' }],
+      }),
+      [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+    });
+
+    const idb = createFakeIdbController([
+      [STORAGE_KEY_ALL_SETTINGS_ACU, JSON.stringify({ dataIsolationCode: '', legacyOnly: true })],
+      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU, VALID_TEMPLATE_B],
+    ]);
+    idb.mode = 'open-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    expect(() => loadSettings_ACU()).not.toThrow();
+    expect(globalMeta_ACU.migratedLegacySingleStore).toBe(false);
+    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).migratedLegacySingleStore).toBe(false);
+    expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_ALL_SETTINGS_ACU)).toBe(false);
+    expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_CUSTOM_TEMPLATE_ACU)).toBe(false);
+  });
+
+  it.each(['missing-global-meta', 'missing-profile-settings', 'tavern-disconnected'] as const)(
+    '场景 2：%s 且 IndexedDB 失败时继续禁止写入、零写入且不产生默认配置',
+    async (scenario) => {
+      let ns: Record<string, any> | null = null;
+      let saveFn = vi.fn();
+      if (scenario === 'missing-global-meta') {
+        ({ ns, saveFn } = setupTavernNamespace({
+          [getProfileSettingsKey_ACU('')]: JSON.stringify({ dataIsolationCode: '', apiPresets: [{ name: 'P1' }] }),
+          [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+        }));
+      } else if (scenario === 'missing-profile-settings') {
+        ({ ns, saveFn } = setupTavernNamespace({
+          [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+            version: 1,
+            activeIsolationCode: '',
+            isolationCodeList: [],
+            migratedLegacySingleStore: true,
+          }),
+          [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+        }));
+      }
+      const beforeNs = ns ? { ...ns } : null;
+
+      const idb = createFakeIdbController([
+        [STORAGE_KEY_GLOBAL_META_ACU, JSON.stringify({ version: 1, activeIsolationCode: '', migratedLegacySingleStore: true })],
+        [getProfileSettingsKey_ACU(''), JSON.stringify({ dataIsolationCode: '', apiPresets: [{ name: 'IDB真实配置' }] })],
+      ]);
+      idb.mode = 'open-error';
+      idb.errorName = 'UnknownError';
+      idb.install();
+      await initTavernSettingsBridge_ACU();
+      await ensureConfigIdbCacheLoaded_ACU();
+
+      let caught: any;
+      try {
+        loadSettings_ACU();
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toMatchObject({
+        code: 'CONFIG_STORAGE_READ_FAILED',
+        reason: 'read_failed',
+        causeName: 'UnknownError',
+      });
+      expect(caught.stage).toBeTruthy();
+      expect(String(caught)).not.toContain('open-failed-secret-raw');
+
+      const saveRes = saveSettings_ACU();
+      expect(saveRes.saved).toBe(false);
+      expect(saveFn).not.toHaveBeenCalled();
+      if (ns) expect(ns).toEqual(beforeNs);
+    },
+  );
+
+  it('场景 3a：酒馆缺当前模板且 IndexedDB 失败时，设置可保存，但六条全局模板写入路径全部阻止且不改当前聊天，恢复读取后原模板仍在', async () => {
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+      }),
+      [getProfileSettingsKey_ACU('')]: JSON.stringify({
+        dataIsolationCode: '',
+        apiPresets: [{ name: '原API预设' }],
+      }),
+      // 酒馆有预设库，便于单独验证模板写入保护（即使预设库在酒馆中存在，可视化编辑器也不应报告全局模板保存成功）
+      [STORAGE_KEY_TEMPLATE_PRESETS_ACU]: JSON.stringify({
+        version: 1,
+        presets: {
+          已有预设: { templateStr: VALID_TEMPLATE_B, updatedAt: 100 },
+        },
+      }),
+    });
+
+    const idb = createFakeIdbController([
+      [getProfileTemplateKey_ACU(''), VALID_TEMPLATE_A],
+    ]);
+    idb.mode = 'cursor-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    // 1. 加载成功，暂用默认模板并标记模板读取失败，但普通设置可保存
+    expect(() => loadSettings_ACU()).not.toThrow();
+    expect(isProfileTemplateReadFailed_ACU('')).toBe(true);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
+
+    settings_ACU.apiPresets.push({ name: '降级期保存的API预设' });
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
+    // 等待上述保存触发的降级期重试结束（此时 IDB 仍不可用），再验证各写入路径与后续恢复
+    await (settingsServiceModule as any).retrySettingsLoadAfterIdbFailure_ACU('settle_degraded_save_retry');
+
+    // 2. 路径一：排序自动补写不写回模板
+    _set_TABLE_TEMPLATE_ACU(VALID_TEMPLATE_NO_ORDER);
+    getTemplateSheetKeys_ACU();
+    expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
+    expect(idb.data.get(getProfileTemplateKey_ACU(''))).toBe(VALID_TEMPLATE_A);
+
+    // 3. 路径二：默认模板刷新（重新 loadSettings 不会覆盖模板）
+    loadSettings_ACU();
+    expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
+    expect(isProfileTemplateReadFailed_ACU('')).toBe(true);
+
+    // 4. 路径三：ensureProfileExists_ACU 不写入且明确报错
+    expect(() => ensureProfileExists_ACU('', { seedFromCurrent: true, settings: settings_ACU })).toThrow();
+    expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
+    await expect(switchIsolationProfile_ACU('other_profile')).rejects.toThrow();
+
+    // 5. 路径四：应用全局模板被阻止，且不先修改当前聊天
+    mockChatState.chat = [{ is_user: false, mes: 'hello', TavernDB_ACU_ScopedConfig: { version: 1 } }];
+    const chatBeforeApply = JSON.stringify(mockChatState.chat);
+    const applyRes = await applyTemplateSnapshotToScope_ACU(VALID_TEMPLATE_B, {
+      scope: 'global',
+      source: 'test_global_apply',
+      presetName: '已有预设',
+      save: true,
+    });
+    expect(applyRes && typeof applyRes === 'object' && 'saved' in applyRes ? applyRes.saved : applyRes).toBe(false);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
+    expect(JSON.stringify(mockChatState.chat)).toBe(chatBeforeApply);
+    expect(mockSaveChatToHost).not.toHaveBeenCalled();
+
+    // 6. 路径五：恢复默认被阻止，设置与聊天均不变
+    const settingsBeforeReset = JSON.stringify(settings_ACU.tableKeyOrder);
+    const resetRes = await resetAllDefaults_ACU({
+      restoreTemplateAndPrompts: true,
+      clearTemplateSnapshots: true,
+      clearPlotSnapshots: true,
+      clearTableLocks: true,
+      clearTableOrder: true,
+    });
+    expect(resetRes.success).toBe(false);
+    expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
+    expect(JSON.stringify(mockChatState.chat)).toBe(chatBeforeApply);
+    expect(JSON.stringify(settings_ACU.tableKeyOrder)).toBe(settingsBeforeReset);
+    expect(mockSaveChatToHost).not.toHaveBeenCalled();
+
+    // 7. 路径六：可视化编辑器保存全局模板被阻止且不报成功
+    const origPrompt = (globalThis as any).prompt;
+    const origConfirm = (globalThis as any).confirm;
+    (globalThis as any).prompt = () => '编辑器新预设';
+    (globalThis as any).confirm = () => true;
+    try {
+      mockVisState.tempData = JSON.parse(VALID_TEMPLATE_B);
+      mockToastr.mockClear();
+      await saveVisualizerTemplateChanges_ACU('global');
+      expect(mockToastr).toHaveBeenCalledWith('error', expect.any(String));
+      expect(mockToastr).not.toHaveBeenCalledWith('success', expect.any(String));
+      expect(ns[getProfileTemplateKey_ACU('')]).toBeUndefined();
+    } finally {
+      (globalThis as any).prompt = origPrompt;
+      (globalThis as any).confirm = origConfirm;
+    }
+
+    // 8. IndexedDB 恢复并重试后，原模板完整读回且降级期保存的 API 预设仍在
+    idb.mode = 'ok';
+    const retryFn = (settingsServiceModule as any).retrySettingsLoadAfterIdbFailure_ACU;
+    expect(typeof retryFn).toBe('function');
+    const retryRes = await retryFn('test_recover_template');
+    expect(retryRes.recovered).toBe(true);
+    expect(isProfileTemplateReadFailed_ACU('')).toBe(false);
+    expect(TABLE_TEMPLATE_ACU).toContain('用户真实模板A');
+    expect(settings_ACU.apiPresets.map((p: any) => p.name)).toContain('降级期保存的API预设');
+  });
+
+  it('场景 3b：酒馆有当前模板但缺模板预设库且 IndexedDB 失败时，禁止写入预设库；恢复读取后原预设仍在', async () => {
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+      }),
+      [getProfileSettingsKey_ACU('')]: JSON.stringify({
+        dataIsolationCode: '',
+      }),
+      [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+      // 刻意不含 STORAGE_KEY_TEMPLATE_PRESETS_ACU
+    });
+
+    const originalPresetsJson = JSON.stringify({
+      version: 1,
+      presets: {
+        老预设: { templateStr: VALID_TEMPLATE_A, updatedAt: 1 },
+      },
+    });
+    const idb = createFakeIdbController([
+      [STORAGE_KEY_TEMPLATE_PRESETS_ACU, originalPresetsJson],
+    ]);
+    idb.mode = 'open-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    expect(() => loadSettings_ACU()).not.toThrow();
+
+    // 预设库写入路径均应阻止，不得当成空库覆写
+    expect(upsertTemplatePreset_ACU('新预设', VALID_TEMPLATE_B)).toBe(false);
+    expect(deleteTemplatePreset_ACU('老预设')).toBe(false);
+    expect(ns[STORAGE_KEY_TEMPLATE_PRESETS_ACU]).toBeUndefined();
+    expect(idb.data.get(STORAGE_KEY_TEMPLATE_PRESETS_ACU)).toBe(originalPresetsJson);
+
+    // 恢复读取后原预设仍在且可正常读写
+    idb.mode = 'ok';
+    const retryFn = (settingsServiceModule as any).retrySettingsLoadAfterIdbFailure_ACU;
+    expect(typeof retryFn).toBe('function');
+    await retryFn('test_recover_presets');
+    expect(listTemplatePresetNames_ACU()).toEqual(['老预设']);
+    expect(getTemplatePreset_ACU('老预设')?.templateStr).toBe(VALID_TEMPLATE_A);
+    expect(upsertTemplatePreset_ACU('恢复后新预设', VALID_TEMPLATE_B)).toBe(true);
+    expect(listTemplatePresetNames_ACU()).toEqual(['恢复后新预设', '老预设']);
+  });
+
+  it('场景 1c：酒馆已有部分旧版键而另一旧键因 IDB 失败读不到时，照常处理已有旧键，但不误标已迁移也不删旧键', async () => {
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: false,
+      }),
+      [getProfileSettingsKey_ACU('')]: JSON.stringify({
+        dataIsolationCode: '',
+        apiPresets: [{ name: '现有预设' }],
+      }),
+      [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+      // 酒馆已有旧版单份设置键，但没有旧版自定义模板键（留在 IDB 中）
+      [STORAGE_KEY_ALL_SETTINGS_ACU]: JSON.stringify({
+        dataIsolationCode: '',
+        dataIsolationHistory: ['legacy_hist_code'],
+      }),
+    });
+
+    const idb = createFakeIdbController([
+      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU, VALID_TEMPLATE_B],
+    ]);
+    idb.mode = 'open-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    expect(() => loadSettings_ACU()).not.toThrow();
+    // 已有旧键中的历史标识被照常迁移，但因另一旧键读不到，绝不标为已迁移也不删除旧键
+    expect(globalMeta_ACU.isolationCodeList).toContain('legacy_hist_code');
+    expect(globalMeta_ACU.migratedLegacySingleStore).toBe(false);
+    expect(ns[STORAGE_KEY_ALL_SETTINGS_ACU]).toBeDefined();
+    expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_ALL_SETTINGS_ACU)).toBe(false);
+    expect(configIdbDeletedKeys_ACU.has(STORAGE_KEY_CUSTOM_TEMPLATE_ACU)).toBe(false);
+  });
+
+  it('场景 3c：预设库内容损坏时，upsert/delete 均阻止写入且保留损坏原文不被空库覆盖', async () => {
+    const corruptPresetsRaw = '{"version":1,"presets":"not-an-object"';
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+      }),
+      [getProfileSettingsKey_ACU('')]: JSON.stringify({ dataIsolationCode: '' }),
+      [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+      [STORAGE_KEY_TEMPLATE_PRESETS_ACU]: corruptPresetsRaw,
+    });
+
+    const idb = createFakeIdbController();
+    idb.mode = 'ok';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+    loadSettings_ACU();
+
+    expect(upsertTemplatePreset_ACU('试图覆盖', VALID_TEMPLATE_B)).toBe(false);
+    expect(deleteTemplatePreset_ACU('任意预设')).toBe(false);
+    expect(ns[STORAGE_KEY_TEMPLATE_PRESETS_ACU]).toBe(corruptPresetsRaw);
+  });
+
+  it('场景 4：IndexedDB 先失败（含游标部分读取失败）后恢复，不刷新即可恢复保存、并发重试只打开一次、不覆盖重试期本地写入', async () => {
+    const idb = createFakeIdbController([
+      [STORAGE_KEY_GLOBAL_META_ACU, JSON.stringify({ version: 1, activeIsolationCode: '', migratedLegacySingleStore: true })],
+      [getProfileSettingsKey_ACU(''), JSON.stringify({ dataIsolationCode: '', apiPresets: [{ name: 'IDB旧预设' }] })],
+      [getProfileTemplateKey_ACU(''), VALID_TEMPLATE_A],
+    ]);
+    idb.mode = 'cursor-partial-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    // 游标中途失败后，部分读取的内容不得进入缓存
+    expect(configIdbCache_ACU.size).toBe(0);
+    expect(() => loadSettings_ACU()).toThrow();
+    expect(saveSettings_ACU().saved).toBe(false);
+    // 等待上述失败保存触发的那一次重试彻底结束（期间 IDB 仍失败，不产生无限轮询）
+    const retrySettingsFn = (settingsServiceModule as any).retrySettingsLoadAfterIdbFailure_ACU;
+    const retryIdbFn = (tavernStorageModule as any).retryConfigIdbCacheLoad_ACU;
+    expect(typeof retryIdbFn).toBe('function');
+    expect(typeof retrySettingsFn).toBe('function');
+    const stillFailed = await retrySettingsFn('wait_failed_retry');
+    expect(stillFailed.recovered).toBe(false);
+
+    // 恢复 IDB，并并发发起多次重试：只应打开一次
+    idb.mode = 'ok';
+    const openCallsBeforeRetry = idb.openCalls;
+
+    const [r1, r2, r3] = await Promise.all([
+      retrySettingsFn('concurrent_1'),
+      retrySettingsFn('concurrent_2'),
+      retryIdbFn(),
+    ]);
+    expect(r1.recovered).toBe(true);
+    expect(r2.recovered).toBe(true);
+    expect(r3).toBe(true);
+    expect(idb.openCalls - openCallsBeforeRetry).toBe(1);
+
+    // 不刷新即可恢复保存
+    settings_ACU.apiPresets.push({ name: '恢复后保存的预设' });
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(getConfigStorage_ACU().getItem(getProfileSettingsKey_ACU(''))).toContain('恢复后保存的预设');
+  });
+
+  it('场景 4c：锁定状态下 IDB 恢复后，用户再次保存即可触发重试并在完成后恢复保存（无需刷新页面）', async () => {
+    const idb = createFakeIdbController([
+      [STORAGE_KEY_GLOBAL_META_ACU, JSON.stringify({ version: 1, activeIsolationCode: '', migratedLegacySingleStore: true })],
+      [getProfileSettingsKey_ACU(''), JSON.stringify({ dataIsolationCode: '', apiPresets: [{ name: '原预设' }] })],
+      [getProfileTemplateKey_ACU(''), VALID_TEMPLATE_A],
+    ]);
+    idb.mode = 'open-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+    expect(() => loadSettings_ACU()).toThrow();
+
+    // 模拟 IDB 此时已恢复，用户点击保存触发单次重试并自动重载设置
+    idb.mode = 'ok';
+    expect(saveSettings_ACU().saved).toBe(false);
+    // 等待由保存触发的单飞重试完成
+    await (settingsServiceModule as any).retrySettingsLoadAfterIdbFailure_ACU('await_save_triggered_retry');
+
+    settings_ACU.apiPresets.push({ name: '重试恢复后新预设' });
+    expect(saveSettings_ACU().saved).toBe(true);
+  });
+
+  it('场景 4b：重试期间的本地写入不会被 IDB 中的旧值覆盖', async () => {
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        migratedLegacySingleStore: true,
+      }),
+      [getProfileSettingsKey_ACU('')]: JSON.stringify({
+        dataIsolationCode: '',
+        apiPresets: [{ name: '酒馆较新预设' }],
+      }),
+      [getProfileTemplateKey_ACU('')]: VALID_TEMPLATE_A,
+    });
+
+    const idb = createFakeIdbController([
+      [getProfileSettingsKey_ACU(''), JSON.stringify({ dataIsolationCode: '', apiPresets: [{ name: 'IDB过时旧值' }] })],
+      [getProfileTemplateKey_ACU(''), VALID_TEMPLATE_A],
+    ]);
+    idb.mode = 'open-error';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    loadSettings_ACU();
+    settings_ACU.apiPresets = [{ name: '最新本地写入' }];
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(ns[getProfileSettingsKey_ACU('')]).toContain('最新本地写入');
+
+    idb.mode = 'ok';
+    const retryIdbFn = (tavernStorageModule as any).retryConfigIdbCacheLoad_ACU;
+    expect(typeof retryIdbFn).toBe('function');
+    await retryIdbFn();
+
+    expect(configIdbCache_ACU.get(getProfileSettingsKey_ACU(''))).toContain('最新本地写入');
+    expect(configIdbCache_ACU.get(getProfileSettingsKey_ACU(''))).not.toContain('IDB过时旧值');
+  });
+
+  it('场景 5：设置不能写入时点恢复默认，设置和聊天（含内存）均不变且返回真实原因', async () => {
+    const idb = createFakeIdbController();
+    idb.mode = 'open-error';
+    idb.errorName = 'UnknownError';
+    idb.install();
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+
+    expect(() => loadSettings_ACU()).toThrow();
+
+    settings_ACU.tableKeyOrder = ['sheet_keep'];
+    mockChatState.chat = [{
+      is_user: false,
+      mes: 'keep me',
+      TavernDB_ACU_ScopedConfig: { version: 1, template: { '': { mode: 'chat_override' } } },
+    }];
+    const chatSnapshotBefore = JSON.stringify(mockChatState.chat);
+
+    const outcome = await resetAllDefaults_ACU();
+    expect(outcome.success).toBe(false);
+    expect(settings_ACU.tableKeyOrder).toEqual(['sheet_keep']);
+    expect(JSON.stringify(mockChatState.chat)).toBe(chatSnapshotBefore);
+    expect(mockSaveChatToHost).not.toHaveBeenCalled();
+    expect(outcome.failures[0]?.error).toContain('配置读取失败');
+  });
+
+  it('场景 6：用户提示区分「读取失败」与「内容损坏」，且错误不含配置原文或密钥', () => {
+    const readFailedHint = resolveErrorTextHint(
+      'ConfigStorageReadError_ACU: 配置读取失败，已停止覆盖写入，请重试或重新加载。（stage=idb_open, cause=InvalidStateError）',
+      'CONFIG_STORAGE_READ_FAILED',
+    );
+    const corruptHint = resolveErrorTextHint(
+      'ConfigStorageReadError_ACU: 配置读取发现损坏，已停止覆盖写入，请恢复原始配置后重新加载。（stage=config_parse, cause=SyntaxError）',
+      'CONFIG_STORAGE_READ_FAILED',
+    );
+    expect(readFailedHint.id).toBe('config-storage-read-failed');
+    expect(corruptHint.id).toBe('config-storage');
+    expect(readFailedHint.summary).not.toBe(corruptHint.summary);
+  });
+});

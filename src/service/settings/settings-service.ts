@@ -25,9 +25,10 @@ import { buildInMemoryDefaultTemplate_ACU, isDefaultTableTemplateCandidate_ACU, 
 import { SERVER_CONFLICT_NOTICE_TEXT_ACU, evaluateFirstWriteServerGate_ACU, getCurrentSettingsLoadBaseline_ACU, isCurrentSettingsLoadedFromDefaults_ACU, markSettingsFirstWriteCommitted_ACU, recordSettingsLoadBaseline_ACU, resetServerWriteVerificationState_ACU, verifyServerSettingsBeforeFirstWrite_ACU, type ServerSettingsVerificationResult_ACU } from './settings-server-sync';
 import { getCurrentTemplatePresetName_ACU, normalizeTemplatePresetSelectionValue_ACU } from '../../shared/template-preset-utils';
 import { persistSettingsToStorage_ACU } from '../../data/storage/config-storage';
-import { ConfigStorageReadError_ACU, readConfigObject_ACU } from '../../data/storage/config-read';
+import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU } from '../../data/storage/config-read';
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
 import { isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
+import * as tavernStorage_ACU from '../../data/storage/tavern-storage';
 import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, setConfigBackendStaleHandler_ACU, _set_pendingSettingsReloadFromIdb_ACU} from '../../data/storage/tavern-storage';
 import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU } from '../../data/storage/settings-save-confirm';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
@@ -53,10 +54,42 @@ export type SaveSettingsResult_ACU = {
   writeSeq?: number;
 };
 
-export const TEMPLATE_CORRUPT_NOTICE_TEXT_ACU = '表格模板读取失败，已暂用默认模板，原模板未被修改';
+export const TEMPLATE_CORRUPT_NOTICE_TEXT_ACU = '表格模板内容损坏，已暂用默认模板，原模板未被修改';
+export const TEMPLATE_READ_FAILED_NOTICE_TEXT_ACU = '本地配置副本不可用且酒馆中未找到当前模板，已暂用默认模板；重试成功前已禁止写入全局模板，原模板未被修改';
+export const LOCAL_CONFIG_CACHE_UNAVAILABLE_NOTICE_TEXT_ACU = '本地配置副本（IndexedDB）不可用，当前已从酒馆设置加载并可正常保存。';
 
 let settingsStorageReadyForSave_ACU = false;
 let settingsReadFailure_ACU: ConfigStorageReadError_ACU | null = null;
+let isLoadingSettingsFromStorage_ACU = false;
+let settingsIdbRetryPromise_ACU: Promise<{ recovered: boolean; error?: ConfigStorageReadError_ACU }> | null = null;
+
+function isLocalIdbCacheFailed_ACU(): boolean {
+    try {
+        const fn = (tavernStorage_ACU as any).isConfigIdbCacheLoadFailed_ACU;
+        return typeof fn === 'function' ? !!fn() : false;
+    } catch {
+        return false;
+    }
+}
+
+async function retryLocalIdbCacheLoadSafe_ACU(): Promise<boolean> {
+    try {
+        const fn = (tavernStorage_ACU as any).retryConfigIdbCacheLoad_ACU;
+        if (typeof fn === 'function') return !!(await fn());
+    } catch {
+        // 测试 partial mock 未提供该函数时按未启用重试处理。
+    }
+    return true;
+}
+
+export function isSettingsReadLocked_ACU(): boolean {
+    return !!settingsReadFailure_ACU;
+}
+
+export function getSettingsReadFailure_ACU(): ConfigStorageReadError_ACU | null {
+    return settingsReadFailure_ACU;
+}
+
 export const _set_settingsStorageReadyForSave_ACU = (val: boolean) => {
     settingsStorageReadyForSave_ACU = val;
     setSettingsStorageReadyForSave_ACU(val);
@@ -66,6 +99,52 @@ export const _set_settingsStorageReadyForSave_ACU = (val: boolean) => {
         resetServerWriteVerificationState_ACU();
     }
 };
+
+/**
+ * 显式重试加载 IndexedDB 本地副本并在恢复后自动重载设置；
+ * 同一时间只执行一次，不进行后台无限轮询。
+ */
+export function retrySettingsLoadAfterIdbFailure_ACU(
+    reason = 'manual_retry',
+): Promise<{ recovered: boolean; error?: ConfigStorageReadError_ACU }> {
+    if (settingsIdbRetryPromise_ACU) return settingsIdbRetryPromise_ACU;
+    const pending = (async () => {
+        const hadIdbFailure = isLocalIdbCacheFailed_ACU();
+        const hadSettingsFailure = !!settingsReadFailure_ACU;
+        if (!hadIdbFailure && !hadSettingsFailure && settingsStorageReadyForSave_ACU) {
+            return { recovered: true };
+        }
+        const idbReady = isIndexedDbAvailable_ACU()
+            ? await retryLocalIdbCacheLoadSafe_ACU()
+            : true;
+        if (!idbReady && isLocalIdbCacheFailed_ACU() && !hadSettingsFailure && settingsStorageReadyForSave_ACU) {
+            return { recovered: false };
+        }
+        try {
+            loadSettings_ACU();
+            if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
+                notifySettingsDeferredLoadSettled_ACU();
+                notifyChatConfigurationChanged_ACU('fill-mode');
+            }
+            return { recovered: !isLocalIdbCacheFailed_ACU() && settingsStorageReadyForSave_ACU };
+        } catch (error) {
+            const readErr = error instanceof ConfigStorageReadError_ACU
+                ? error
+                : new ConfigStorageReadError_ACU('settings', 'read_failed', {
+                    stage: 'retry_reload',
+                    causeName: extractSafeErrorName_ACU(error),
+                });
+            logError_ACU(`[设置重试:${reason}] 重新加载设置仍失败：${readErr.message}`);
+            return { recovered: false, error: readErr };
+        }
+    })().finally(() => {
+        if (settingsIdbRetryPromise_ACU === pending) {
+            settingsIdbRetryPromise_ACU = null;
+        }
+    });
+    settingsIdbRetryPromise_ACU = pending;
+    return pending;
+}
 let settingsReloadAfterIdbScheduled_ACU = false;
 
 function scheduleSettingsReloadAfterIdbReady_ACU(reason: string): void {
@@ -455,13 +534,19 @@ export const _reset_projectedPlotWorldbookScopeKey_ACU = () => { projectedPlotWo
  * 统一写入前置门禁：校验读取失败、延迟加载、后端陈旧及默认态首写服务器核对。
  * 返回 null 表示允许写入；否则返回阻断结果（不执行任何持久化写回）。
  */
-function checkSettingsWriteGate_ACU(): SaveSettingsResult_ACU | null {
+function checkSettingsWriteGate_ACU(options: { triggerRetry?: boolean } = {}): SaveSettingsResult_ACU | null {
+  const shouldTriggerRetry = options.triggerRetry !== false && !isLoadingSettingsFromStorage_ACU;
   if (settingsReadFailure_ACU) {
+      if (shouldTriggerRetry && settingsReadFailure_ACU.reason === 'read_failed' && isLocalIdbCacheFailed_ACU()) {
+          void retrySettingsLoadAfterIdbFailure_ACU('save_after_read_failed');
+      }
       return { saved: false, storageType: 'memory', code: 'storage_error', error: settingsReadFailure_ACU.message };
   }
   if (!settingsStorageReadyForSave_ACU) {
-      if (isIndexedDbAvailable_ACU() && !configIdbCacheLoaded_ACU) {
+      if (isIndexedDbAvailable_ACU() && !configIdbCacheLoaded_ACU && !isLocalIdbCacheFailed_ACU()) {
           scheduleSettingsReloadAfterIdbReady_ACU('save_before_config_cache_ready');
+      } else if (shouldTriggerRetry && isIndexedDbAvailable_ACU() && isLocalIdbCacheFailed_ACU()) {
+          void retrySettingsLoadAfterIdbFailure_ACU('save_while_idb_failed');
       } else {
           void initTavernSettingsBridge_ACU();
       }
@@ -523,6 +608,11 @@ function checkSettingsWriteGate_ACU(): SaveSettingsResult_ACU | null {
   return null;
 }
 
+/** 供恢复默认等高影响操作在改动内存或聊天前预检设置是否可写入（不触发后台重试副作用）。 */
+export function checkSettingsWritableForOperation_ACU(): SaveSettingsResult_ACU | null {
+  return checkSettingsWriteGate_ACU({ triggerRetry: false });
+}
+
 export function saveSettings_ACU(): SaveSettingsResult_ACU {
   const blocked = checkSettingsWriteGate_ACU();
   if (blocked) return blocked;
@@ -569,6 +659,9 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
           };
       }
       markSettingsFirstWriteCommitted_ACU();
+      if (!isLoadingSettingsFromStorage_ACU && isLocalIdbCacheFailed_ACU()) {
+          void retrySettingsLoadAfterIdbFailure_ACU('save_while_idb_degraded');
+      }
       return { saved: true, storageType: 'tavern', persistence: persistence.state, writeSeq: persistence.latestWriteSeq };
   } catch (error) {
       logError_ACU('Failed to save settings:', error);
@@ -615,15 +708,23 @@ function syncProfileRecovery_ACU(activeCode: string): boolean {
 
 /**
  * 探查目标配置档模板状态：
- * - 存储读取失败（read_failed）保留结构化错误向上抛出，阻断加载与后续自动写回；
- * - 模板内容损坏（corrupt）在阶段 4 走隔离回退并保留原存储文本，不中断设置加载。
+ * - 模板内容损坏（corrupt）在阶段 4 走隔离回退并保留原存储文本，不中断设置加载；
+ * - 本地副本不可用且酒馆配置完整（allowLocalCacheFallback=true）时，模板 read_failed 返回 'read_failed'，
+ *   由阶段 4 暂用默认模板并禁止写入全局模板；
+ * - 其余存储读取失败保留结构化错误向上抛出，阻断加载与后续自动写回。
  */
-function probeProfileTemplateStatus_ACU(code: string): 'present' | 'missing' | 'corrupt' {
+function probeProfileTemplateStatus_ACU(
+    code: string,
+    options: { allowLocalCacheFallback?: boolean } = {},
+): 'present' | 'missing' | 'corrupt' | 'read_failed' {
     try {
         return readAndValidateProfileTemplate_ACU(code).status;
     } catch (error) {
         if (error instanceof ConfigStorageReadError_ACU && error.reason === 'corrupt') {
             return 'corrupt';
+        }
+        if (options.allowLocalCacheFallback && error instanceof ConfigStorageReadError_ACU && error.reason === 'read_failed') {
+            return 'read_failed';
         }
         throw error;
     }
@@ -633,35 +734,47 @@ function probeProfileTemplateStatus_ACU(code: string): 'present' | 'missing' | '
 export function loadSettings_ACU(): void {
     settingsStorageReadyForSave_ACU = false;
     setSettingsStorageReadyForSave_ACU(false);
+    const loadStageRef = { current: 'settings_load' };
+    isLoadingSettingsFromStorage_ACU = true;
     try {
-        loadSettingsFromStorage_ACU();
+        loadSettingsFromStorage_ACU(loadStageRef);
     } catch (error) {
         settingsStorageReadyForSave_ACU = false;
         setSettingsStorageReadyForSave_ACU(false);
         settingsReadFailure_ACU = error instanceof ConfigStorageReadError_ACU
-            ? error : new ConfigStorageReadError_ACU('settings', 'read_failed');
+            ? error
+            : new ConfigStorageReadError_ACU('settings', 'read_failed', {
+                stage: loadStageRef.current,
+                causeName: extractSafeErrorName_ACU(error),
+            });
         resetServerWriteVerificationState_ACU();
-        logError_ACU('[设置加载] 已停止加载与自动写回。', settingsReadFailure_ACU);
+        logError_ACU(`[设置加载] 已停止加载与自动写回。${settingsReadFailure_ACU.message}`);
         throw settingsReadFailure_ACU;
+    } finally {
+        isLoadingSettingsFromStorage_ACU = false;
     }
 }
 
-function loadSettingsFromStorage_ACU(): void {
+function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { current: 'settings_load' }): void {
       // 确保酒馆设置桥接已就绪（best-effort，不阻塞）
+      loadStageRef.current = 'idb_cache_check';
       void initTavernSettingsBridge_ACU();
-      if (!configIdbCacheLoaded_ACU && isIndexedDbAvailable_ACU()) {
+      const localIdbFailed = isLocalIdbCacheFailed_ACU();
+      if (!configIdbCacheLoaded_ACU && !localIdbFailed && isIndexedDbAvailable_ACU()) {
           scheduleSettingsReloadAfterIdbReady_ACU('load_before_config_cache_ready');
           return;
       }
       _set_pendingSettingsReloadFromIdb_ACU(false);
 
       // 桥接未结束前读不到酒馆设置，不能当作“没有配置”而回落到本地副本或默认值。
+      loadStageRef.current = 'bridge_check';
       const backendProbe = getConfigStorage_ACU();
       if (!backendProbe?._isTavern && !isTavernBridgeInitSettled_ACU()) {
           scheduleSettingsReloadAfterBridgeReady_ACU('load_before_tavern_bridge_ready');
           return;
       }
       const loadBackend: 'tavern' | 'local' = backendProbe?._isTavern ? 'tavern' : 'local';
+      const isLocalCacheDegraded = loadBackend === 'tavern' && localIdbFailed;
       if (loadBackend === 'tavern') {
           markConfigLoadBackend_ACU('tavern');
       } else {
@@ -676,46 +789,81 @@ function loadSettingsFromStorage_ACU(): void {
 
       // ── 阶段 1：纯读取与结构校验（本阶段禁止任何持久化写回） ──
       // 1) 读取全局元信息（跨标识共享：标识列表/当前标识）
+      loadStageRef.current = 'global_meta';
       loadGlobalMeta_ACU();
       const globalMetaMissingOnLoad = wasGlobalMetaMissingOnLoad_ACU();
 
       const store = getConfigStorage_ACU();
       const initialCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || '');
       // 先验证当前槽位的设置与模板，不能在确认读取可靠前迁移、改标识或写回任何键。
+      loadStageRef.current = 'profile_settings';
       readProfileSettingsFromStorage_ACU(initialCode);
-      probeProfileTemplateStatus_ACU(initialCode);
-      migrateKeyToTavernStorageIfNeeded_ACU(STORAGE_KEY_ALL_SETTINGS_ACU);
-      migrateKeyToTavernStorageIfNeeded_ACU(STORAGE_KEY_CUSTOM_TEMPLATE_ACU);
-      const legacySettingsObj = readConfigObject_ACU(store, STORAGE_KEY_ALL_SETTINGS_ACU);
-      let legacyTemplateRaw: unknown = null;
+      loadStageRef.current = 'profile_template';
+      probeProfileTemplateStatus_ACU(initialCode, { allowLocalCacheFallback: isLocalCacheDegraded });
+
+      // 旧版单份配置键：当酒馆全局记录与当前配置档设置均完好但本地副本不可用时，
+      // 只跳过读不到的旧版键（绝不放宽内容损坏拦截，不删除旧键，也不误标已迁移）。
+      let legacySettingsObj: Record<string, any> | null = null;
+      let legacySettingsUnreadable = false;
+      loadStageRef.current = 'legacy_settings';
       try {
-          legacyTemplateRaw = store?.getItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU) ?? null;
-      } catch {
-          throw new ConfigStorageReadError_ACU(STORAGE_KEY_CUSTOM_TEMPLATE_ACU, 'read_failed');
+          migrateKeyToTavernStorageIfNeeded_ACU(STORAGE_KEY_ALL_SETTINGS_ACU);
+          legacySettingsObj = readConfigObject_ACU(store, STORAGE_KEY_ALL_SETTINGS_ACU, 'legacy_settings');
+      } catch (error) {
+          if (isLocalCacheDegraded && error instanceof ConfigStorageReadError_ACU && error.reason === 'read_failed') {
+              legacySettingsObj = null;
+              legacySettingsUnreadable = true;
+          } else {
+              throw error;
+          }
       }
+
+      let legacyTemplateRaw: unknown = null;
+      let legacyTemplateUnreadable = false;
+      loadStageRef.current = 'legacy_template';
+      try {
+          migrateKeyToTavernStorageIfNeeded_ACU(STORAGE_KEY_CUSTOM_TEMPLATE_ACU);
+          legacyTemplateRaw = store?.getItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU) ?? null;
+      } catch (error) {
+          if (isLocalCacheDegraded && error instanceof ConfigStorageReadError_ACU && error.reason === 'read_failed') {
+              legacyTemplateRaw = null;
+              legacyTemplateUnreadable = true;
+          } else if (error instanceof ConfigStorageReadError_ACU) {
+              throw error;
+          } else {
+              throw new ConfigStorageReadError_ACU(STORAGE_KEY_CUSTOM_TEMPLATE_ACU, 'read_failed', {
+                  stage: 'legacy_template',
+                  causeName: extractSafeErrorName_ACU(error),
+              });
+          }
+      }
+
       const legacyCode = normalizeIsolationCode_ACU(legacySettingsObj?.dataIsolationCode || '');
       const candidateCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || legacyCode || '');
       if (candidateCode !== initialCode) {
+          loadStageRef.current = 'candidate_profile_settings';
           readProfileSettingsFromStorage_ACU(candidateCode);
-          probeProfileTemplateStatus_ACU(candidateCode);
+          loadStageRef.current = 'candidate_profile_template';
+          probeProfileTemplateStatus_ACU(candidateCode, { allowLocalCacheFallback: isLocalCacheDegraded });
       }
 
       // ── 阶段 2：一次性迁移（仅在旧版单份设置/模板真实存在时执行） ──
+      loadStageRef.current = 'legacy_migration';
+      const anyLegacyKeyUnreadable = legacySettingsUnreadable || legacyTemplateUnreadable;
       let didLegacyMigration = false;
       if (!globalMeta_ACU.migratedLegacySingleStore && (legacySettingsObj || legacyTemplateRaw)) {
           const targetCode = legacyCode; // 旧版 code 就是当时的隔离标识
           const hasProfileSettings = !!readProfileSettingsFromStorage_ACU(targetCode);
-          const hasProfileTemplate = probeProfileTemplateStatus_ACU(targetCode) !== 'missing';
+          const targetTemplateStatus = probeProfileTemplateStatus_ACU(targetCode, { allowLocalCacheFallback: isLocalCacheDegraded });
+          const canWriteLegacyTemplate = targetTemplateStatus === 'missing';
           try {
               if (!hasProfileSettings && legacySettingsObj) {
                   const toSave = sanitizeSettingsForProfileSave_ACU(legacySettingsObj);
                   toSave.dataIsolationCode = targetCode;
                   writeProfileSettingsToStorage_ACU(targetCode, toSave);
               }
-              if (!hasProfileTemplate) {
-                  if (legacyTemplateRaw && String(legacyTemplateRaw).trim()) {
-                      writeProfileTemplateToStorage_ACU(targetCode, String(legacyTemplateRaw));
-                  }
+              if (canWriteLegacyTemplate && legacyTemplateRaw && String(legacyTemplateRaw).trim()) {
+                  writeProfileTemplateToStorage_ACU(targetCode, String(legacyTemplateRaw));
               }
               // 同步迁移"标识列表"到 globalMeta（跨标识共享）
               if (Array.isArray(legacySettingsObj?.dataIsolationHistory)) {
@@ -727,19 +875,25 @@ function loadSettingsFromStorage_ACU(): void {
                   globalMeta_ACU.isolationCodeList = [targetCode, ...(globalMeta_ACU.isolationCodeList || [])];
               }
               normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
-              globalMeta_ACU.migratedLegacySingleStore = true;
-              saveGlobalMeta_ACU();
-              didLegacyMigration = true;
-              // 迁移完成后移除 legacy 键，避免后续反复读取造成混乱
-              try { store?.removeItem?.(STORAGE_KEY_ALL_SETTINGS_ACU); } catch (e) {}
-              try { store?.removeItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU); } catch (e) {}
-              logDebug_ACU(`[Profile] Migrated legacy single-store -> profile: ${targetCode || '(default)'}`);
+              if (!anyLegacyKeyUnreadable) {
+                  globalMeta_ACU.migratedLegacySingleStore = true;
+                  saveGlobalMeta_ACU();
+                  didLegacyMigration = true;
+                  // 迁移完成后移除 legacy 键，避免后续反复读取造成混乱
+                  try { store?.removeItem?.(STORAGE_KEY_ALL_SETTINGS_ACU); } catch (e) {}
+                  try { store?.removeItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU); } catch (e) {}
+                  logDebug_ACU(`[Profile] Migrated legacy single-store -> profile: ${targetCode || '(default)'}`);
+              } else {
+                  saveGlobalMeta_ACU();
+                  logWarn_ACU('[Profile] 本地配置副本不可用，存在未读取的旧版键，保留旧键且暂不标记 migratedLegacySingleStore。');
+              }
           } catch (e) {
               logWarn_ACU('[Profile] Legacy migration failed (will keep legacy keys):', e);
           }
       }
 
       // ── 阶段 3：决定活动配置档与恢复边界（不再无条件写回 globalMeta） ──
+      loadStageRef.current = 'profile_recovery';
       const previousActiveCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || '');
       const previousHistoryJson = JSON.stringify(Array.isArray(globalMeta_ACU.isolationCodeList) ? globalMeta_ACU.isolationCodeList : []);
       const activeCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || legacyCode || '');
@@ -756,13 +910,16 @@ function loadSettingsFromStorage_ACU(): void {
           || JSON.stringify(globalMeta_ACU.isolationCodeList) !== previousHistoryJson
       );
 
-      // ── 阶段 4：加载模板（缺失时仅内存默认不写回；损坏时隔离暂用默认不覆盖；存储读取失败直接抛错） ──
+      // ── 阶段 4：加载模板（缺失时仅内存默认不写回；损坏/本地副本不可读时隔离暂用默认不覆盖；其余存储读取失败直接抛错） ──
+      loadStageRef.current = 'template_load';
       const templateLoadResult = loadTemplateFromStorage_ACU(activeCode, {
           allowPersistMigration: canPersistGlobalMetaDuringLoad,
+          allowLocalCacheFallback: isLocalCacheDegraded,
       });
       const profileTemplateMissing = templateLoadResult.loaded === 'default';
 
       // ── 阶段 5：加载设置（缺失时仅内存补齐默认与版本标记，绝不写回存储） ──
+      loadStageRef.current = 'settings_apply';
       const defaultSettings = buildDefaultSettings_ACU();
       let shouldPersistSettingsAfterLoad_ACU = false;
       let hasPersistedProfileSettings = false;
@@ -1216,6 +1373,11 @@ function loadSettingsFromStorage_ACU(): void {
       });
       setSettingsStorageReadyForSave_ACU(true);
 
+      if (isLocalCacheDegraded && templateLoadResult.loaded !== 'read_failed_fallback') {
+          logWarn_ACU('[设置加载] 本地配置副本（IndexedDB）不可用，已从酒馆设置正常加载并允许保存。');
+          notify_ACU('warning', LOCAL_CONFIG_CACHE_UNAVAILABLE_NOTICE_TEXT_ACU, { title: '本地配置副本' });
+      }
+
       logDebug_ACU('Settings loaded:', settings_ACU);
       // 静默模式与桌宠开关/位置随设置加载而变，通知气泡与桌宠重读。
       notifyNoticeSettingsChanged_ACU();
@@ -1226,8 +1388,8 @@ function loadSettingsFromStorage_ACU(): void {
 
 export   function loadTemplateFromStorage_ACU(
       codeOverride: any = null,
-      options: { allowPersistMigration?: boolean } = {},
-  ): { loaded: 'persisted' | 'default' | 'corrupt_fallback'; changed: boolean } {
+      options: { allowPersistMigration?: boolean; allowLocalCacheFallback?: boolean } = {},
+  ): { loaded: 'persisted' | 'default' | 'corrupt_fallback' | 'read_failed_fallback'; changed: boolean } {
       const code = normalizeIsolationCode_ACU(
           (codeOverride !== null && typeof codeOverride !== 'undefined')
               ? codeOverride
@@ -1235,18 +1397,27 @@ export   function loadTemplateFromStorage_ACU(
       );
 
       // 严格只读读取与校验：
-      // - 存储层读取失败（read_failed）保留结构化错误向上抛出；
-      // - 模板内容损坏（corrupt）记录读取失败状态并暂用内存默认模板，禁止写回覆盖原模板。
+      // - 模板内容损坏（corrupt）记录读取失败状态并暂用内存默认模板，禁止写回覆盖原模板；
+      // - 酒馆配置完整但本地副本不可用导致模板读不到（allowLocalCacheFallback=true）时，
+      //   标记为 read_failed 并暂用内存默认模板，重试成功前禁止一切全局模板写入；
+      // - 其余存储层读取失败保留结构化错误向上抛出。
       let readResult: ReturnType<typeof readAndValidateProfileTemplate_ACU>;
       try {
           readResult = readAndValidateProfileTemplate_ACU(code);
       } catch (error) {
           if (error instanceof ConfigStorageReadError_ACU && error.reason === 'corrupt') {
-              markProfileTemplateReadFailed_ACU(code);
-              logError_ACU(`[Profile] 模板内容损坏（code=${code || '(default)'}），已暂用默认模板且保留原模板不写回:`, error);
+              markProfileTemplateReadFailed_ACU(code, 'corrupt');
+              logError_ACU(`[Profile] 模板内容损坏（code=${code || '(default)'}），已暂用默认模板且保留原模板不写回：${error.message}`);
               notify_ACU('warning', TEMPLATE_CORRUPT_NOTICE_TEXT_ACU, { title: '表格模板' });
               _set_TABLE_TEMPLATE_ACU(buildInMemoryDefaultTemplate_ACU());
               return { loaded: 'corrupt_fallback', changed: false };
+          }
+          if (options.allowLocalCacheFallback && error instanceof ConfigStorageReadError_ACU && error.reason === 'read_failed') {
+              markProfileTemplateReadFailed_ACU(code, 'read_failed');
+              logWarn_ACU(`[Profile] 模板在本地副本不可用时读不到（code=${code || '(default)'}），已暂用默认模板并禁止写入全局模板：${error.message}`);
+              notify_ACU('warning', TEMPLATE_READ_FAILED_NOTICE_TEXT_ACU, { title: '表格模板' });
+              _set_TABLE_TEMPLATE_ACU(buildInMemoryDefaultTemplate_ACU());
+              return { loaded: 'read_failed_fallback', changed: false };
           }
           throw error;
       }
@@ -1263,8 +1434,10 @@ export   function loadTemplateFromStorage_ACU(
           return { loaded: 'persisted', changed };
       }
 
-      // 存储中无模板：仅在内存构建默认模板，加载期绝不写回默认值。
-      clearProfileTemplateReadFailed_ACU(code);
+      // 存储中无模板：仅在内存构建默认模板，加载期绝不写回默认值；本地副本失败时不得清除读失败标记。
+      if (!isLocalIdbCacheFailed_ACU()) {
+          clearProfileTemplateReadFailed_ACU(code);
+      }
       _set_TABLE_TEMPLATE_ACU(buildInMemoryDefaultTemplate_ACU());
       logDebug_ACU(`[Profile] No stored template found, using in-memory default without persisting for code: ${code || '(default)'}`);
       return { loaded: 'default', changed: false };

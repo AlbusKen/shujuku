@@ -3,14 +3,17 @@
  * UI 只负责选项、等待与结果展示；候选准备、保存顺序、补偿和部分失败分类在这里收敛。
  */
 import { settings_ACU } from '../runtime/state-manager';
+import * as settingsService_ACU from '../settings/settings-service';
 import { applyTemplateScopeForCurrentChat_ACU, saveSettings_ACU } from '../settings/settings-service';
 import { resetAllPromptsToDefault_ACU, restoreSettingsFields_ACU, snapshotSettingsFields_ACU } from '../settings/settings-write-service';
 import { applyTemplateSnapshotToScope_ACU, getDefaultTemplateSnapshot_ACU } from '../template/template-preset-service';
+import * as profileRepo_ACU from '../../data/repositories/profile-repo';
 import { clearCurrentChatTemplateSnapshots_ACU } from '../template/chat-scope';
 import { clearCurrentTableLocks_ACU } from '../runtime/helpers-table-lock';
 import { clearCurrentChatPlotPresetOverride_ACU } from '../plot/plot-logic';
 import { loadOrCreateJsonTableFromChatHistory_ACU } from './table-service';
 import { refreshMergedDataAndNotify_ACU } from '../worldbook/pipeline';
+import * as chatGateway_ACU from '../../data/gateways/chat-gateway';
 import { saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
 import { logWarn_ACU } from '../../shared/utils';
 
@@ -73,10 +76,70 @@ const SETTINGS_SNAPSHOT_FIELDS = [
   'plotPresetBindings',
 ] as const;
 
+interface ChatFirstMessageSnapshot_ACU {
+  target: Record<string, any>;
+  snapshot: Record<string, any>;
+}
+
+function checkSettingsWritableSafe_ACU() {
+  try {
+    const fn = (settingsService_ACU as any).checkSettingsWritableForOperation_ACU;
+    return typeof fn === 'function' ? fn() : null;
+  } catch {
+    return null;
+  }
+}
+
+function assertProfileTemplateWritableSafe_ACU(code: string): void {
+  let fn: ((c: string) => void) | undefined;
+  try {
+    const candidate = (profileRepo_ACU as any).assertProfileTemplateWritable_ACU;
+    if (typeof candidate === 'function') fn = candidate;
+  } catch {
+    fn = undefined;
+  }
+  if (fn) fn(code);
+}
+
+function snapshotChatFirstMessage_ACU(): ChatFirstMessageSnapshot_ACU | null {
+  let chat: unknown;
+  try {
+    const fn = (chatGateway_ACU as any).getChatArray_ACU;
+    if (typeof fn !== 'function') return null;
+    chat = fn();
+  } catch {
+    return null;
+  }
+  const first = Array.isArray(chat) && chat.length > 0 && chat[0] && typeof chat[0] === 'object'
+    ? chat[0] as Record<string, any>
+    : null;
+  if (!first) return null;
+  try {
+    return { target: first, snapshot: JSON.parse(JSON.stringify(first)) };
+  } catch {
+    return null;
+  }
+}
+
+function restoreChatFirstMessage_ACU(entry: ChatFirstMessageSnapshot_ACU | null): boolean {
+  if (!entry) return false;
+  const { target, snapshot } = entry;
+  for (const key of Object.keys(target)) {
+    if (!Object.prototype.hasOwnProperty.call(snapshot, key)) {
+      delete target[key];
+    }
+  }
+  for (const [key, value] of Object.entries(snapshot)) {
+    target[key] = value;
+  }
+  return true;
+}
+
 /**
  * 恢复默认配置的单一业务入口。
+ * - 先检查设置和模板能否写入；不能写入时设置与聊天（含内存）均不改；
  * - 候选与快照在任何清理前准备；
- * - 设置字段在最终 saveSettings 失败时回滚；
+ * - 设置字段与内存聊天改动在最终 saveSettings 失败时回滚，且不再保存聊天清理结果；
  * - 聊天清理统一在最后一次 saveChatToHost 提交；
  * - 派生刷新失败返回警告，不把成功步骤降级。
  */
@@ -99,10 +162,47 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
     || cleanup.clearTableOrder
     || cleanup.clearTableLocks
     || cleanup.clearPlotSnapshots;
+
+  // 前置写入门禁：在任何内存设置或聊天清理前确认设置与模板可写入。
+  if (settingsChanged) {
+    const blocked = checkSettingsWritableSafe_ACU();
+    if (blocked) {
+      return {
+        success: false,
+        skipped: false,
+        completedSteps: [],
+        failures: [{
+          step: 'settings_persist',
+          error: blocked.error || blocked.warning || '设置当前不可写入。',
+          compensated: true,
+        }],
+        warnings: [],
+      };
+    }
+  }
+  if (cleanup.restoreTemplateAndPrompts) {
+    try {
+      assertProfileTemplateWritableSafe_ACU(settings_ACU?.dataIsolationCode || '');
+    } catch (error) {
+      return {
+        success: false,
+        skipped: false,
+        completedSteps: [],
+        failures: [{
+          step: 'template',
+          error: errorMessage(error),
+          compensated: true,
+        }],
+        warnings: [],
+      };
+    }
+  }
+
   const settingsSnapshot = settingsChanged
     ? snapshotSettingsFields_ACU([...SETTINGS_SNAPSHOT_FIELDS])
     : null;
   const chatDirty = cleanup.clearPlotSnapshots || cleanup.clearTemplateSnapshots;
+  const chatFirstSnapshot = chatDirty ? snapshotChatFirstMessage_ACU() : null;
   const shouldRefreshTableData = cleanup.restoreTemplateAndPrompts
     || cleanup.clearTemplateSnapshots
     || cleanup.clearTableOrder
@@ -170,15 +270,31 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
     if (settingsChanged) {
       const saveResult = saveSettings_ACU();
       if (!saveResult.saved) {
-        if (settingsSnapshot && !persistedOutsideSettings) restoreSettingsFields_ACU(settingsSnapshot);
+        let compensated = false;
+        if (!persistedOutsideSettings) {
+          if (settingsSnapshot) restoreSettingsFields_ACU(settingsSnapshot);
+          const chatRestored = !chatDirty || restoreChatFirstMessage_ACU(chatFirstSnapshot);
+          compensated = settingsSnapshot !== null && chatRestored;
+          if (chatDirty && !chatRestored) {
+            warnings.push('设置保存失败，已停止保存聊天清理结果；但未能完整还原内存中的聊天改动。');
+          }
+        } else if (chatDirty) {
+          warnings.push('设置保存失败，已停止保存聊天清理结果；因模板已提交，内存中的聊天改动未能自动回滚。');
+        }
         failures.push({
           step: 'settings_persist',
           error: saveResult.warning || saveResult.error || '设置保存失败。',
-          compensated: !persistedOutsideSettings,
+          compensated,
         });
-      } else {
-        completedSteps.push('settings_persist');
+        return {
+          success: false,
+          skipped: false,
+          completedSteps,
+          failures,
+          warnings,
+        };
       }
+      completedSteps.push('settings_persist');
     }
 
     if (chatDirty) {
@@ -221,9 +337,10 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
       warnings,
     };
   } catch (error) {
-    if (settingsSnapshot) restoreSettingsFields_ACU(settingsSnapshot);
-    const compensated = settingsSnapshot !== null && !persistedOutsideSettings;
-    if (chatDirty && !persistedOutsideSettings && !warnings.some(w => w.includes('聊天保存失败'))) {
+    if (settingsSnapshot && !persistedOutsideSettings) restoreSettingsFields_ACU(settingsSnapshot);
+    const chatRestored = !chatDirty || (!persistedOutsideSettings && restoreChatFirstMessage_ACU(chatFirstSnapshot));
+    const compensated = settingsSnapshot !== null && !persistedOutsideSettings && chatRestored;
+    if (chatDirty && !persistedOutsideSettings && !chatRestored && !warnings.some(w => w.includes('聊天保存失败'))) {
       warnings.push('恢复失败时聊天清理变更尚未保存，可能随下一次聊天保存落盘。');
     }
     return {

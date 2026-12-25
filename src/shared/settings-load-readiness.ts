@@ -24,12 +24,14 @@ export interface SettingsLoadReadinessSnapshot_ACU {
   templateReadFailedCodes: string[];
 }
 
+export type ProfileTemplateReadFailureReason_ACU = 'corrupt' | 'read_failed';
+
 let settingsStorageReadyForSaveState_ACU = false;
 let settingsDeferredLoadPending_ACU = false;
 let settingsLoadedFromDefaults_ACU = false;
 let settingsServerCheckState_ACU: SettingsFirstWriteServerCheckState_ACU = 'not_required';
 let settingsServerCheckError_ACU: string | null = null;
-const templateReadFailedCodes_ACU = new Set<string>();
+const templateReadFailedCodes_ACU = new Map<string, ProfileTemplateReadFailureReason_ACU>();
 
 const settledSubscribers_ACU = new Set<() => void>();
 const readinessSubscribers_ACU = new Set<(snapshot: SettingsLoadReadinessSnapshot_ACU) => void>();
@@ -52,7 +54,7 @@ export function getSettingsLoadReadinessSnapshot_ACU(): SettingsLoadReadinessSna
     loadedFromDefaults: settingsLoadedFromDefaults_ACU,
     serverCheckState: settingsServerCheckState_ACU,
     serverCheckError: settingsServerCheckError_ACU,
-    templateReadFailedCodes: [...templateReadFailedCodes_ACU].sort(),
+    templateReadFailedCodes: [...templateReadFailedCodes_ACU.keys()].sort(),
   };
 }
 
@@ -67,10 +69,13 @@ export function isSettingsStorageReadyForSave_ACU(): boolean {
   return settingsStorageReadyForSaveState_ACU;
 }
 
-export function markProfileTemplateReadFailed_ACU(code: string = ''): void {
+export function markProfileTemplateReadFailed_ACU(
+  code: string = '',
+  reason: ProfileTemplateReadFailureReason_ACU = 'corrupt',
+): void {
   const normalized = normalizeTemplateCode_ACU(code);
-  if (templateReadFailedCodes_ACU.has(normalized)) return;
-  templateReadFailedCodes_ACU.add(normalized);
+  if (templateReadFailedCodes_ACU.get(normalized) === reason) return;
+  templateReadFailedCodes_ACU.set(normalized, reason);
   emitReadinessSnapshot_ACU();
 }
 
@@ -89,6 +94,17 @@ export function clearProfileTemplateReadFailed_ACU(code?: string): void {
 export function isProfileTemplateReadFailed_ACU(code?: string): boolean {
   if (code === undefined) return templateReadFailedCodes_ACU.size > 0;
   return templateReadFailedCodes_ACU.has(normalizeTemplateCode_ACU(code));
+}
+
+export function getProfileTemplateReadFailureReason_ACU(
+  code: string = '',
+): ProfileTemplateReadFailureReason_ACU | null {
+  return templateReadFailedCodes_ACU.get(normalizeTemplateCode_ACU(code)) ?? null;
+}
+
+/** 仅当配置档因存储读取失败（无法证明模板不存在）被隔离时返回 true，重试成功前禁止一切写入。 */
+export function isProfileTemplateReadUnreadable_ACU(code: string = ''): boolean {
+  return getProfileTemplateReadFailureReason_ACU(code) === 'read_failed';
 }
 
 /**

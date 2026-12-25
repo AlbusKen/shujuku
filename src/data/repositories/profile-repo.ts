@@ -9,28 +9,31 @@ import { logWarn_ACU } from '../../shared/utils';
 import { STORAGE_KEY_GLOBAL_META_ACU, STORAGE_KEY_PROFILE_PREFIX_ACU, DEFAULT_ISOLATION_SLOT_ACU, normalizeIsolationCode_ACU, getProfileSettingsKey_ACU, getProfileTemplateKey_ACU } from '../../shared/data-constants';
 import { getConfigStorage_ACU } from '../storage/tavern-storage';
 import { TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
-import { ConfigStorageReadError_ACU, readConfigObject_ACU, writeConfigItem_ACU } from '../storage/config-read';
+import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU, writeConfigItem_ACU } from '../storage/config-read';
 import { setTakeoverRuntimeEnabled_ACU } from '../../shared/takeover-control';
-import { clearProfileTemplateReadFailed_ACU } from '../../shared/settings-load-readiness';
+import { clearProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU } from '../../shared/settings-load-readiness';
 
-function readStoredObject_ACU(key: string): Record<string, any> | null {
+function readStoredObject_ACU(key: string, stage?: string): Record<string, any> | null {
     try {
-        return readConfigObject_ACU(getConfigStorage_ACU(), key);
+        return readConfigObject_ACU(getConfigStorage_ACU(), key, stage);
     } catch (error) {
         if (error instanceof ConfigStorageReadError_ACU) throw error;
-        throw new ConfigStorageReadError_ACU(key, 'read_failed');
+        throw new ConfigStorageReadError_ACU(key, 'read_failed', {
+            stage: stage || 'storage_read',
+            causeName: extractSafeErrorName_ACU(error),
+        });
     }
 }
 
 function readGlobalMetaObject_ACU(): Record<string, any> | null {
-    const value = readStoredObject_ACU(STORAGE_KEY_GLOBAL_META_ACU);
+    const value = readStoredObject_ACU(STORAGE_KEY_GLOBAL_META_ACU, 'global_meta');
     if (value && (
         ('takeoverEnabledGlobal' in value && typeof value.takeoverEnabledGlobal !== 'boolean') ||
         ('activeIsolationCode' in value && typeof value.activeIsolationCode !== 'string') ||
         ('isolationCodeList' in value && (!Array.isArray(value.isolationCodeList) || value.isolationCodeList.some((code: unknown) => typeof code !== 'string'))) ||
         ('vectorMemoryConfigGlobal' in value && value.vectorMemoryConfigGlobal !== null &&
             (typeof value.vectorMemoryConfigGlobal !== 'object' || Array.isArray(value.vectorMemoryConfigGlobal)))
-    )) throw new ConfigStorageReadError_ACU(STORAGE_KEY_GLOBAL_META_ACU, 'corrupt');
+    )) throw new ConfigStorageReadError_ACU(STORAGE_KEY_GLOBAL_META_ACU, 'corrupt', { stage: 'global_meta_schema' });
     return value;
 }
 
@@ -133,7 +136,7 @@ export function saveGlobalMeta_ACU(): boolean {
 }
 
 export function readProfileSettingsFromStorage_ACU(code: string): any {
-    return readStoredObject_ACU(getProfileSettingsKey_ACU(code));
+    return readStoredObject_ACU(getProfileSettingsKey_ACU(code), 'profile_settings');
 }
 
 export function writeProfileSettingsToStorage_ACU(code: string, settingsObj: any): void {
@@ -143,12 +146,33 @@ export function writeProfileSettingsToStorage_ACU(code: string, settingsObj: any
 }
 
 export function readProfileTemplateFromStorage_ACU(code: string): string | null {
-    const store = getConfigStorage_ACU();
-    const raw = store?.getItem?.(getProfileTemplateKey_ACU(code));
+    const templateKey = getProfileTemplateKey_ACU(code);
+    let raw: unknown;
+    try {
+        const store = getConfigStorage_ACU();
+        raw = store?.getItem?.(templateKey);
+    } catch (error) {
+        if (error instanceof ConfigStorageReadError_ACU) throw error;
+        throw new ConfigStorageReadError_ACU(templateKey, 'read_failed', {
+            stage: 'template_read',
+            causeName: extractSafeErrorName_ACU(error),
+        });
+    }
     return (typeof raw === 'string' && raw.trim()) ? raw : null;
 }
 
+/** 模板最终写入前统一校验：若模板处于读失败隔离态或目标槽位当前不可读，则阻止写入并抛结构化错误。 */
+export function assertProfileTemplateWritable_ACU(code: string): void {
+    const normalizedCode = normalizeIsolationCode_ACU(code);
+    const templateKey = getProfileTemplateKey_ACU(normalizedCode);
+    if (isProfileTemplateReadUnreadable_ACU(normalizedCode)) {
+        throw new ConfigStorageReadError_ACU(templateKey, 'read_failed', { stage: 'template_write_blocked' });
+    }
+    readProfileTemplateFromStorage_ACU(normalizedCode);
+}
+
 export function writeProfileTemplateToStorage_ACU(code: string, templateStr: string): void {
+    assertProfileTemplateWritable_ACU(code);
     const store = getConfigStorage_ACU();
     writeConfigItem_ACU(store, getProfileTemplateKey_ACU(code), String(templateStr || ''));
 }

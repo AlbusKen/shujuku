@@ -72,14 +72,26 @@ const TIMEOUT_OR_NETWORK_RE = new RegExp(
 const EMBEDDED_STRUCTURED_CODE_RE = /\b((?:CONFIG_STORAGE|CONFIG_PROFILE|WORLD_SIMULATION|CONTINUATION|MANUAL_UPDATE|TABLE_UPDATE|API_PRESET|SCHEMA_MISSING|WORLDBOOK|VECTOR)_[A-Z0-9_]+)\b/;
 
 const RULES: HintRule[] = [
-  // ─── 配置读取 / 写保护 / 未落盘（排在 aborted、storage-quota、export 之前）───
+  // ─── 配置读取失败（区别于内容损坏：常见于浏览器本地副本 IndexedDB 暂不可用）───
+  {
+    id: 'config-storage-read-failed',
+    test: ({ text }) => !/发现损坏|内容损坏|\bcorrupt\b/.test(text)
+      && /(?:配置读取失败|本地配置副本[^\n]{0,20}不可用|indexeddb[^\n]{0,20}配置缓存加载失败|模板预设库读取受阻|禁止写入全局模板)/.test(text),
+    summary: '配置存储暂时读取失败（不代表配置内容已损坏）；为避免默认值覆盖原配置，插件已暂停相关覆盖写入。',
+    steps: [
+      '这通常是浏览器本地副本（IndexedDB）暂时不可用或存储读取异常所致，不要因此清空或重置原配置。',
+      '请先再次点击保存或触发重试以重新打开本地副本；若酒馆设置本身完整，普通设置可直接保存到酒馆。',
+      '若反复出现，检查浏览器隐私/无痕模式、存储权限或磁盘空间，必要时导出日志排查具体阶段（stage）与原因（cause）。',
+    ],
+  },
+  // ─── 配置损坏 / 写保护 / 未落盘（排在 aborted、storage-quota、export 之前）───
   {
     id: 'config-storage',
     test: /configstoragereaderror|configstoragewriteblockederror|config_storage_(?:read_failed|write_blocked|unsaved)|config_profile_recovery_required|配置读取发现损坏|配置读取失败|已阻止写入|配置未写入磁盘|未落盘|配置保存(?:失败|异常|未写入)|未找到全局配置记录[^\n]{0,40}配置档/,
-    summary: '配置读取异常、写保护拦截或尚未写入磁盘；为防止覆盖丢失，插件已暂停自动覆盖写入。',
+    summary: '检测到配置内容损坏、写保护拦截或尚未写入磁盘；为防止覆盖丢失，插件已暂停自动覆盖写入。',
     steps: [
       '切勿在未备份前直接刷新页面：先点击气泡上的「导出当前配置」保留当前内存配置。',
-      '若提示「配置读取发现损坏」或「已阻止写入」，说明检测到配置损坏或本地副本与酒馆设置不一致，请先确认酒馆设置正常并等待重新加载，或用先前导出的配置备份恢复。',
+      '若提示「配置读取发现损坏」或「已阻止写入」，说明检测到配置内容损坏或本地副本与酒馆设置不一致，请先确认酒馆设置正常并等待重新加载，或用先前导出的配置备份恢复。',
       '若提示「未找到全局配置记录，存储中仍有配置档」，请到「数据管理」页选择要恢复的配置档（选择前不会覆盖全局配置）。',
       '确认酒馆服务端运行正常且具备配置文件写入权限；待磁盘写入确认后再刷新页面。',
     ],
@@ -1036,11 +1048,16 @@ export function extractLogHttpStatus(text: string): number | null {
 }
 
 /** 强约束业务码：直接对应精确根因规则，防止被其他宽泛词劫持。 */
-function resolveBusinessCodeOverride(businessCode: string): HintRule | null {
+function resolveBusinessCodeOverride(businessCode: string, text = ''): HintRule | null {
   if (!businessCode) return null;
+  if (businessCode === 'CONFIG_STORAGE_READ_FAILED') {
+    if (/发现损坏|内容损坏|\bcorrupt\b/.test(text)) {
+      return RULE_BY_ID.get('config-storage') ?? null;
+    }
+    return RULE_BY_ID.get('config-storage-read-failed') ?? null;
+  }
   if (
     businessCode === 'CONFIG_STORAGE_UNSAVED'
-    || businessCode === 'CONFIG_STORAGE_READ_FAILED'
     || businessCode === 'CONFIG_STORAGE_WRITE_BLOCKED'
     || businessCode === 'CONFIG_PROFILE_RECOVERY_REQUIRED'
     || businessCode.startsWith('CONFIG_STORAGE_')
@@ -1107,7 +1124,7 @@ export function resolveErrorTextHint(text: string, businessCode?: string): LogEr
   const embeddedMatch = explicitCode ? null : stripped.match(EMBEDDED_STRUCTURED_CODE_RE);
   const resolvedBusinessCode = explicitCode || (embeddedMatch ? embeddedMatch[1].toUpperCase() : '');
 
-  const overrideRule = resolveBusinessCodeOverride(resolvedBusinessCode);
+  const overrideRule = resolveBusinessCodeOverride(resolvedBusinessCode, haystack);
   if (overrideRule) return toHint(overrideRule, status);
 
   const context: HintContext = { text: haystack, status, businessCode: resolvedBusinessCode };

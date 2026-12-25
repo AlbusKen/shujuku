@@ -7,6 +7,7 @@
 
 import { logWarn_ACU } from '../../shared/utils';
 import { normalizeIsolationCode_ACU } from '../../shared/data-constants';
+import { ConfigStorageReadError_ACU, ConfigStorageWriteBlockedError_ACU } from '../storage/config-read';
 import { globalMeta_ACU, saveGlobalMeta_ACU, readProfileSettingsFromStorage_ACU, writeProfileSettingsToStorage_ACU, readProfileTemplateFromStorage_ACU, writeProfileTemplateToStorage_ACU, sanitizeSettingsForProfileSave_ACU } from './profile-repo';
 import { TABLE_TEMPLATE_ACU, DEFAULT_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 
@@ -61,11 +62,21 @@ export function ensureProfileExists_ACU(code: string, { seedFromCurrent = true, 
     if (!hasSettings) {
         const seed = seedFromCurrent ? sanitizeSettingsForProfileSave_ACU(settings) : {};
         seed.dataIsolationCode = c;
-        try { writeProfileSettingsToStorage_ACU(c, seed); } catch (e) { logWarn_ACU('[Profile] seed settings failed:', e); }
+        try {
+            writeProfileSettingsToStorage_ACU(c, seed);
+        } catch (e) {
+            if (e instanceof ConfigStorageReadError_ACU || e instanceof ConfigStorageWriteBlockedError_ACU) throw e;
+            logWarn_ACU('[Profile] seed settings failed:', e);
+        }
     }
     if (!hasTemplate) {
         const seedTemplate = seedFromCurrent ? (TABLE_TEMPLATE_ACU || DEFAULT_TABLE_TEMPLATE_ACU) : DEFAULT_TABLE_TEMPLATE_ACU;
-        try { writeProfileTemplateToStorage_ACU(c, seedTemplate); } catch (e) { logWarn_ACU('[Profile] seed template failed:', e); }
+        try {
+            writeProfileTemplateToStorage_ACU(c, seedTemplate);
+        } catch (e) {
+            if (e instanceof ConfigStorageReadError_ACU || e instanceof ConfigStorageWriteBlockedError_ACU) throw e;
+            logWarn_ACU('[Profile] seed template failed:', e);
+        }
     }
 }
 

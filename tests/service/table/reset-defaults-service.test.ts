@@ -11,6 +11,8 @@ const h = vi.hoisted(() => ({
     plotPresetBindings: {},
   } as any,
   saveSettings: vi.fn(() => ({ saved: true, storageType: 'memory' })),
+  checkWritable: vi.fn(() => null as any),
+  chatArray: [] as any[],
   applyTemplateScope: vi.fn(),
   snapshot: vi.fn(),
   restore: vi.fn(),
@@ -31,6 +33,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
 }));
 vi.mock('../../../src/service/settings/settings-service', () => ({
   applyTemplateScopeForCurrentChat_ACU: h.applyTemplateScope,
+  checkSettingsWritableForOperation_ACU: h.checkWritable,
   saveSettings_ACU: h.saveSettings,
 }));
 vi.mock('../../../src/service/settings/settings-write-service', () => ({
@@ -58,6 +61,7 @@ vi.mock('../../../src/service/worldbook/pipeline', () => ({
   refreshMergedDataAndNotify_ACU: h.refresh,
 }));
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
+  getChatArray_ACU: () => h.chatArray,
   saveChatToHost_ACU: h.saveChat,
 }));
 vi.mock('../../../src/shared/utils', () => ({
@@ -78,6 +82,8 @@ beforeEach(() => {
     plotPresetBindings: {},
   });
   h.saveSettings.mockReturnValue({ saved: true, storageType: 'memory' });
+  h.checkWritable.mockReturnValue(null);
+  h.chatArray.length = 0;
   h.resetPrompts.mockReturnValue({ ok: true, code: 'ok', changed: true });
   h.getDefault.mockReturnValue({ templateStr: '{}', templateObj: {} });
   h.applyTemplate.mockResolvedValue({ saved: true });
@@ -178,5 +184,59 @@ describe('reset-defaults-service', () => {
     expect(result.success).toBe(false);
     expect(result.completedSteps).toContain('settings_persist');
     expect(result.failures.find(f => f.step === 'derived_refresh')?.compensated).toBe(false);
+  });
+
+  it('前置写入检查未通过时，设置与聊天（含内存）均不修改且不触发保存', async () => {
+    h.checkWritable.mockReturnValue({
+      saved: false,
+      storageType: 'memory',
+      code: 'storage_error',
+      error: '配置读取失败，已停止覆盖写入，请重试或重新加载。（stage=idb_open, cause=UnknownError）',
+    });
+    h.chatArray.push({ mes: 'keep', TavernDB_ACU_ScopedConfig: { version: 1 } });
+
+    const result = await resetAllDefaults_ACU();
+
+    expect(result.success).toBe(false);
+    expect(result.completedSteps).toEqual([]);
+    expect(h.resetPrompts).not.toHaveBeenCalled();
+    expect(h.clearPlot).not.toHaveBeenCalled();
+    expect(h.clearTemplate).not.toHaveBeenCalled();
+    expect(h.applyTemplate).not.toHaveBeenCalled();
+    expect(h.saveSettings).not.toHaveBeenCalled();
+    expect(h.saveChat).not.toHaveBeenCalled();
+    expect(h.settings.tableKeyOrder).toEqual(['a']);
+    expect(h.chatArray[0]).toEqual({ mes: 'keep', TavernDB_ACU_ScopedConfig: { version: 1 } });
+  });
+
+  it('前置检查通过但最终 saveSettings 失败时，不保存聊天清理结果并还原内存中的聊天改动', async () => {
+    h.chatArray.push({ mes: 'keep', TavernDB_ACU_ScopedConfig: { version: 1, template: { '': { mode: 'chat_override' } } } });
+    h.clearTemplate.mockImplementation(async () => {
+      delete h.chatArray[0].TavernDB_ACU_ScopedConfig;
+      return { changed: true };
+    });
+    h.saveSettings.mockReturnValue({
+      saved: false,
+      storageType: 'tavern',
+      code: 'storage_error',
+      error: '酒馆设置保存调用失败，本次修改未写入磁盘。',
+    });
+
+    const result = await resetAllDefaults_ACU({
+      restoreTemplateAndPrompts: false,
+      clearTemplateSnapshots: true,
+      clearPlotSnapshots: false,
+      clearTableLocks: false,
+      clearTableOrder: true,
+    });
+
+    expect(result.success).toBe(false);
+    expect(h.saveChat).not.toHaveBeenCalled();
+    expect(h.restore).toHaveBeenCalled();
+    expect(h.chatArray[0]).toEqual({
+      mes: 'keep',
+      TavernDB_ACU_ScopedConfig: { version: 1, template: { '': { mode: 'chat_override' } } },
+    });
+    expect(result.failures.find(f => f.step === 'settings_persist')?.compensated).toBe(true);
   });
 });
