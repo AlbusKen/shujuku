@@ -3099,7 +3099,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       const entries = getReplayOrderedFrameLogEntries_ACU(ref.frame);
       metrics.logEntryCount += entries.length;
       const pendingIntroductions = isAnchorFrame
-        ? introductions.filter(checkpoint => checkpoint.timeline!.afterSeq > replacementAnchorCursor!.seq)
+        ? introductions.filter(checkpoint => checkpoint.timeline!.afterSeq >= replacementAnchorCursor!.seq)
         : [...introductions];
       const applyDueIntroductions = async (nextSeq: number): Promise<void> => {
         const due = pendingIntroductions.filter(checkpoint => checkpoint.timeline!.afterSeq < nextSeq);
@@ -3924,7 +3924,7 @@ export interface LegacyTolerantReplayResult_ACU {
  */
 function getLegacyTolerantOrderedEntries_ACU(
   frame: TableStorageFrameV2_ACU,
-  report: LegacyToleranceReport_ACU,
+  report?: LegacyToleranceReport_ACU,
 ): TableMutationLogEntryV2_ACU[] {
   const rawEntries = frame.logEntries;
   if (rawEntries === undefined) return [];
@@ -3935,11 +3935,37 @@ function getLegacyTolerantOrderedEntries_ACU(
   const allHaveSeq = list.every(entry => Number.isInteger((entry as any)?.seq) && (entry as any).seq >= 0);
   if (!allHaveSeq) return getReplayOrderedFrameLogEntries_ACU(frame, { warnOnRepair: false });
   const sorted = [...list].sort((left, right) => (left as any).seq - (right as any).seq);
-  if (sorted.some((entry, index) => entry !== list[index])) {
+  if (report && sorted.some((entry, index) => entry !== list[index])) {
     report.outOfOrderSeqSorted += 1;
     logWarn_ACU(`[V2 Compat Replay] 帧内 logEntries seq 乱序，已按 spv7.9 语义排序回放：entries=${list.length}。`);
   }
   return sorted as TableMutationLogEntryV2_ACU[];
+}
+
+function findLastUsableReplacementAnchorForLegacyTolerant_ACU(
+  frameRefs: V2FrameRef_ACU[],
+): ReplacementAnchor_ACU | null {
+  let anchor: ReplacementAnchor_ACU | null = null;
+  for (const { messageIndex, frame } of frameRefs) {
+    let entries: TableMutationLogEntryV2_ACU[];
+    try {
+      entries = getLegacyTolerantOrderedEntries_ACU(frame);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!Array.isArray(entry.operations)) continue;
+      for (const [operationIndex, operation] of entry.operations.entries()) {
+        if (operation?.kind !== 'data_replace') continue;
+        const data = (operation as { data?: unknown }).data;
+        if (!data || typeof data !== 'object' || Array.isArray(data)) continue;
+        const sheetKeys = Object.keys(data as Record<string, unknown>).filter(key => key.startsWith('sheet_'));
+        if (sheetKeys.length === 0) continue;
+        anchor = { messageIndex, seq: entry.seq, operationIndex, data: data as TableDataObject_ACU };
+      }
+    }
+  }
+  return anchor;
 }
 
 /**
@@ -3961,19 +3987,47 @@ export async function replayWithLegacyTolerances_ACU(
     .filter(ref => options.maxMessageIndex === undefined || ref.messageIndex <= options.maxMessageIndex);
   if (frameRefs.length === 0) throw new Error('SPv7.9 兼容回放缺少 V2 storage frame。');
 
-  const baseIndex = findLastFullCheckpointFrameIndex_ACU(frameRefs);
-  if (baseIndex < 0) throw new Error('SPv7.9 兼容回放缺少 full checkpoint 基底。');
-  const baseRef = frameRefs[baseIndex];
-  const checkpoint = baseRef.frame.checkpoint;
-  if (!checkpoint || checkpoint.kind !== 'full') throw new Error('SPv7.9 兼容回放基底不是有效 full checkpoint。');
+  const fullBaseIndex = findLastFullCheckpointFrameIndex_ACU(frameRefs);
+  let startFrameIndex = fullBaseIndex;
+  let replacementAnchor: ReplacementAnchor_ACU | null = null;
+  let baseData: unknown;
+  let cutoff: { messageIndex: number; seq: number; operationIndex: number };
+
+  if (fullBaseIndex >= 0) {
+    const baseRef = frameRefs[fullBaseIndex];
+    const checkpoint = baseRef.frame.checkpoint;
+    if (!checkpoint || checkpoint.kind !== 'full') throw new Error('SPv7.9 兼容回放基底不是有效 full checkpoint。');
+    baseData = checkpoint.data;
+    cutoff = { messageIndex: baseRef.messageIndex, seq: 0, operationIndex: -1 };
+  } else {
+    replacementAnchor = findLastUsableReplacementAnchorForLegacyTolerant_ACU(frameRefs);
+    if (!replacementAnchor) {
+      throw new Error('SPv7.9 兼容回放缺少 full checkpoint 或可用的替换锚点基底。');
+    }
+    startFrameIndex = frameRefs.findIndex(ref => ref.messageIndex === replacementAnchor!.messageIndex);
+    if (startFrameIndex < 0) {
+      throw new Error('SPv7.9 兼容回放替换锚点所在帧不存在。');
+    }
+    baseData = replacementAnchor.data;
+    cutoff = {
+      messageIndex: replacementAnchor.messageIndex,
+      seq: replacementAnchor.seq,
+      operationIndex: replacementAnchor.operationIndex,
+    };
+    logWarn_ACU(
+      `[V2 Compat Replay] 未找到 full checkpoint，已采用最后一个完整 data_replace 作为兼容回放替换基底：`
+      + `messageIndex=${replacementAnchor.messageIndex}, seq=${replacementAnchor.seq}, `
+      + `operationIndex=${replacementAnchor.operationIndex}。`,
+    );
+  }
+
   // 基底结构校验：data 必须是承载表数据的 plain object（含 sheet_* 或 mate）。
   // 垃圾基底（字符串/数组/空对象等）若不拦截，后续 merge/normalize 对非对象
   // state 全部静默 no-op，会让 Tier-1"成功"返回不可用状态，绕过上游阻塞防线。
-  const baseData = checkpoint.data as unknown;
   const baseDataIsPlainObject = !!baseData && typeof baseData === 'object' && !Array.isArray(baseData);
   const baseDataHasTableShape = baseDataIsPlainObject
     && Object.keys(baseData as Record<string, unknown>).some(key => key.startsWith('sheet_') || key === 'mate');
-  if (!baseDataHasTableShape) throw new Error('SPv7.9 兼容回放基底 full checkpoint data 结构非法（非表数据对象）。');
+  if (!baseDataHasTableShape) throw new Error('SPv7.9 兼容回放基底表数据对象结构非法。');
 
   // 身份归并 hint：当前模板/指导表侧的 key 优先保留。
   let headerOnlyTemplate: TableDataObject_ACU | null = null;
@@ -3985,7 +4039,7 @@ export async function replayWithLegacyTolerances_ACU(
   const preferredKeys = headerOnlyTemplate
     ? Object.keys(headerOnlyTemplate).filter(key => key.startsWith('sheet_'))
     : null;
-  const state = deepClone_ACU(checkpoint.data);
+  const state = deepClone_ACU(baseData as TableDataObject_ACU);
   const identity = createReplayIdentityMergeContext_ACU(headerOnlyTemplate);
   const mergeIdentities = (stage: string): void => {
     const merge = mergeLegacySheetIdentities_ACU(state, preferredKeys, { distinctCurrentNames: identity.distinctCurrentNames });
@@ -4000,15 +4054,24 @@ export async function replayWithLegacyTolerances_ACU(
   };
   mergeIdentities('base');
 
-  let cutoff = { messageIndex: baseRef.messageIndex, seq: 0, operationIndex: -1 };
-  for (let frameIndex = baseIndex; frameIndex < frameRefs.length; frameIndex += 1) {
+  for (let frameIndex = startFrameIndex; frameIndex < frameRefs.length; frameIndex += 1) {
     const ref = frameRefs[frameIndex];
+    const isAnchorFrame = replacementAnchor !== null && ref.messageIndex === replacementAnchor.messageIndex;
     const checkpoints = getValidatedSheetCheckpoints_ACU(ref.frame, ref.messageIndex);
-    // 根帧自身的 checkpoint 已作为 base；其余未排序单表快照遵循现有 replay 的帧首语义。
-    await applySheetCheckpointsForReplay_ACU(state, checkpoints.filter(item => item.timeline === undefined), null, undefined, undefined, identity);
+    // 根帧自身的 checkpoint 已作为 base；替换锚点同帧的无时间快照不早于锚点不可证明，跳过。
+    await applySheetCheckpointsForReplay_ACU(
+      state,
+      checkpoints.filter(item => item.timeline === undefined && !isAnchorFrame),
+      null,
+      undefined,
+      undefined,
+      identity,
+    );
     mergeIdentities(`sheet checkpoints@${ref.messageIndex}`);
     const entries = getLegacyTolerantOrderedEntries_ACU(ref.frame, toleranceReport);
-    const pendingTimelineCheckpoints = checkpoints.filter(item => item.timeline !== undefined);
+    const pendingTimelineCheckpoints = isAnchorFrame
+      ? checkpoints.filter(item => item.timeline !== undefined && item.timeline.afterSeq >= replacementAnchor!.seq)
+      : checkpoints.filter(item => item.timeline !== undefined);
     const applyDueTimelineCheckpoints = async (nextSeq: number): Promise<void> => {
       const due = pendingTimelineCheckpoints.filter(item => item.timeline!.afterSeq < nextSeq);
       await applySheetCheckpointsForReplay_ACU(state, due, null, undefined, undefined, identity);
@@ -4018,9 +4081,15 @@ export async function replayWithLegacyTolerances_ACU(
       if (due.length > 0) mergeIdentities(`timeline checkpoints@${nextSeq}`);
     };
     for (const entry of entries) {
+      if (isAnchorFrame && entry.seq < replacementAnchor!.seq) continue;
       await applyDueTimelineCheckpoints(entry.seq);
       if (Array.isArray(entry.operations) && entry.operations.length > 0) {
         for (const [operationIndex, operation] of entry.operations.entries()) {
+          if (isAnchorFrame
+            && entry.seq === replacementAnchor!.seq
+            && operationIndex <= replacementAnchor!.operationIndex) {
+            continue;
+          }
           // SQL 段物化前必须先归并身份，否则物理表名解析会因两代 key 同名冲突抛错。
           mergeIdentities(`operation@${ref.messageIndex}/${entry.seq}/${operationIndex}`);
           await applyTableOperationV2Core_ACU(state, operation, undefined, headerOnlyTemplate ?? undefined, {
@@ -4031,6 +4100,7 @@ export async function replayWithLegacyTolerances_ACU(
           cutoff = { messageIndex: ref.messageIndex, seq: entry.seq, operationIndex };
         }
       } else {
+        if (isAnchorFrame && entry.seq === replacementAnchor!.seq) continue;
         for (const [operationIndex, patch] of (entry.patches || []).entries()) {
           applyTablePatchLegacyDuplicateRowIds_ACU(state, patch, toleranceReport);
           cutoff = { messageIndex: ref.messageIndex, seq: entry.seq, operationIndex };

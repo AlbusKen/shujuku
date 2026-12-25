@@ -13,7 +13,7 @@ vi.mock('../../../src/shared/utils', async () => {
   return { ...actual, logWarn_ACU: mockLogWarn };
 });
 
-import { applyTableOperationV2_ACU, applyTablePatchV2_ACU, clearLiveReplayCache_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, flushPendingCompatTransitionFixations_ACU, loadTableStateFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, loadTableStatesAtBoundariesFromFramesV2Detailed_ACU, V2ReplayAbortedError_ACU } from '../../../src/service/table/storage-frame-v2-replay';
+import { applyTableOperationV2_ACU, applyTablePatchV2_ACU, clearLiveReplayCache_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, flushPendingCompatTransitionFixations_ACU, loadTableStateFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, loadTableStatesAtBoundariesFromFramesV2Detailed_ACU, replayWithLegacyTolerances_ACU, V2ReplayAbortedError_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 import { buildSheetSchemaMigrationOperation_ACU, buildSheetSchemaMigrationOperationV2_ACU } from '../../../src/service/table/table-schema-migration';
 import { applySqlEditsToTableDataSnapshot_ACU } from '../../../src/service/table/sql-table-service';
 import { _set_independentTableStates_ACU, independentTableStates_ACU } from '../../../src/service/runtime/state-manager';
@@ -6507,5 +6507,87 @@ describe('onEntryApplied', () => {
     });
     expect(result?.data.sheet_0.content.map((row: any[]) => row[1])).toEqual(['name', '铁剑', '木盾']);
     expect(observed).toEqual([{ entryId: 'add-row', names: ['铁剑', '木盾'] }]);
+  });
+
+  it('缺口 2：replayWithLegacyTolerances_ACU 支持无 full checkpoint 时以 data_replace 替换锚点作为基底并保留同帧 afterSeq>=anchorSeq 事件', async () => {
+    const baseData = makeCheckpointData();
+    baseData.sheet_hidden = {
+      uid: 'hidden',
+      name: '休眠表',
+      content: [['row_id', 'val'], ['1', '封存']],
+      sourceData: {},
+      updateConfig: {},
+      exportConfig: {},
+      orderNo: 1,
+    };
+    const chat = [
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [
+                {
+                  seq: 0,
+                  entryId: 'downgraded-anchor',
+                  createdAt: 1,
+                  source: 'system',
+                  targetMessageIndex: 0,
+                  aiFloor: 1,
+                  filledSheetKeys: ['sheet_0'],
+                  changedSheetKeys: ['sheet_0'],
+                  groupKeys: [],
+                  operations: [{ kind: 'data_replace', data: baseData, reason: 'checkpoint_fallback' }],
+                },
+              ],
+              sheetTimelineEvents: [{
+                ordinal: 0,
+                checkpoint: {
+                  kind: 'sheet_full',
+                  createdAt: 2,
+                  reason: 'schema_change',
+                  sheetKey: 'sheet_hidden',
+                  data: baseData.sheet_hidden,
+                  timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+                },
+              }],
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1,
+                entryId: 'legacy-op-after-anchor',
+                createdAt: 3,
+                source: 'manual_fill',
+                targetMessageIndex: 1,
+                aiFloor: 2,
+                filledSheetKeys: ['sheet_0'],
+                changedSheetKeys: ['sheet_0'],
+                groupKeys: [],
+                operations: [
+                  { kind: 'meta_update', sheetKey: 'sheet_0', meta: { sourceData: { ddl: 'CREATE TABLE inv (row_id INTEGER PRIMARY KEY, name TEXT);' } } },
+                  { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '兼容新增'] },
+                ],
+              }],
+            },
+          },
+        },
+      },
+    ];
+
+    const tolerant = await replayWithLegacyTolerances_ACU(chat, '');
+    expect(tolerant.data.sheet_0.content).toEqual([['row_id', 'name'], ['1', '铁剑'], ['2', '兼容新增']]);
+    expect(tolerant.data.sheet_hidden).toBeUndefined();
+    expect(tolerant.cutoff).toEqual({ messageIndex: 1, seq: 1, operationIndex: 1 });
   });
 });
