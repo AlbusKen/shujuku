@@ -99,9 +99,13 @@ vi.mock('../../../src/service/settings/settings-readers', () => ({
   getCurrentWorldbookConfig_ACU: mockGetCurrentWorldbookConfig,
 }));
 
-vi.mock('../../../src/data/storage/chat-history', () => ({
-  CHAT_SHEET_GUIDE_FIELD_ACU: mockCHAT_SHEET_GUIDE_FIELD,
-}));
+vi.mock('../../../src/data/storage/chat-history', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/data/storage/chat-history')>();
+  return {
+    ...actual,
+    CHAT_SHEET_GUIDE_FIELD_ACU: mockCHAT_SHEET_GUIDE_FIELD,
+  };
+});
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   get settings_ACU() { return mockSettings; },
@@ -399,6 +403,52 @@ describe('resetScriptStateForNewChat_ACU', () => {
     await resetScriptStateForNewChat_ACU('   ');
     expect(mockSetCurrentChatFileIdentifier).toHaveBeenCalledWith('');
     expect(mockSetCurrentJsonTableData).toHaveBeenCalledWith(null);
+  });
+
+  it('R2A 问题2：resetScriptStateForNewChat_ACU 的延迟绑定世界书清理在等待期间切到聊天 B 时，不得删掉 B 的世界书条目也不得改写 knownCustomEntryNames', async () => {
+    vi.useFakeTimers();
+    try {
+      const sharedChat = [{ is_user: false, name: 'A', send_date: '1', mes: 'A首楼' }];
+      const entriesByBook: Record<string, any[]> = {
+        'book-B': [{ uid: 101, comment: 'TavernDB-ACU-ReadableDataTable', content: 'B的数据条目' }],
+      };
+      mockGetChatArray.mockReturnValue(sharedChat);
+      mockSetCurrentChatFileIdentifier.mockImplementation((v: string) => {
+        mockCurrentChatFileIdentifier.value = v;
+      });
+      mockGetCurrentWorldbookConfig.mockReturnValue({ injectionTarget: 'custom-book-A' });
+      mockSettings.knownCustomEntryNames = ['TavernDB-ACU-CustomExport-B表'];
+
+      let resolvePrimaryBook!: (value: string) => void;
+      mockGwGetCurrentCharPrimaryLorebook.mockImplementationOnce(() => new Promise<string>(res => {
+        resolvePrimaryBook = res;
+      }));
+      mockGetLorebookEntries.mockImplementation(async (book: string) => structuredClone(entriesByBook[book] ?? []));
+      mockDeleteLorebookEntries.mockImplementation(async (book: string, uids: number[]) => {
+        entriesByBook[book] = (entriesByBook[book] ?? []).filter(e => !uids.includes(e.uid));
+      });
+
+      await resetScriptStateForNewChat_ACU('chat-A');
+      await vi.advanceTimersByTimeAsync(1500);
+
+      // 此时 enforceCleanupOfCharacterWorldbook_ACU 正在等待 gwGetCurrentCharPrimaryLorebook_ACU
+      // 切换到聊天 B（B 的注入目标为 character，绑定世界书为 book-B）
+      mockCurrentChatFileIdentifier.value = 'chat-B';
+      sharedChat.splice(0, sharedChat.length, { is_user: false, name: 'B', send_date: '2', mes: 'B首楼' });
+      mockGetCurrentWorldbookConfig.mockReturnValue({ injectionTarget: 'character' });
+
+      resolvePrimaryBook('book-B');
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(entriesByBook['book-B']).toHaveLength(1);
+      expect(mockSettings.knownCustomEntryNames).toEqual(['TavernDB-ACU-CustomExport-B表']);
+      expect(mockSaveSettings).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

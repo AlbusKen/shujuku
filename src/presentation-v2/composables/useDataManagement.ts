@@ -347,7 +347,7 @@ export function useDataManagement() {
   async function deleteCurrentIsolationEntries(): Promise<void> {
     busyAction.value = 'delete-isolation-entries';
     try {
-      await deleteAllGeneratedEntries_ACU();
+      await deleteAllGeneratedEntries_ACU(null, { skipScopeCheck: true });
       message.value = null;
       toast.success('已删除当前标识对应的数据库注入条目。');
     } catch (e: any) {

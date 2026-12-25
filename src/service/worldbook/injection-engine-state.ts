@@ -5,6 +5,7 @@
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { CHAT_SHEET_GUIDE_FIELD_ACU } from '../../data/storage/chat-history';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentChatFileIdentifier_ACU, _set_allChatMessages_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { getLorebookEntries_ACU, deleteLorebookEntries_ACU, getCurrentCharacterWorldbookBinding_ACU, getCurrentCharPrimaryLorebook_ACU as gwGetCurrentCharPrimaryLorebook_ACU, listLorebooks_ACU, resolveLorebookNameFromList_ACU } from '../../data/gateways/worldbook-gateway';
 import { notify_ACU } from '../../shared/notice-hub';
 import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
@@ -21,8 +22,20 @@ import { clearLastHybridAlgoRecallDiagnostic_ACU } from '../hybrid-algo-recall/r
 import { clearLastVectorTableRecallDiagnostic_ACU } from '../vector/summary-vector-index-recall-status';
 
   async function enforceCleanupOfCharacterWorldbook_ACU() {
+      const initialChat = getChatArray_ACU();
+      const initialScope = captureChatOperationScope_ACU(initialChat, getCurrentIsolationKey_ACU());
+      const isScopeCurrent = (): boolean => {
+          const liveChat = getChatArray_ACU();
+          return liveChat === initialChat
+              && chatOperationScopeMatches_ACU(initialScope, liveChat, getCurrentIsolationKey_ACU());
+      };
+
       // 延迟一段时间，确保其他操作完成
       await new Promise(resolve => setTimeout(resolve, 1500));
+      if (!isScopeCurrent()) {
+          logDebug_ACU('[Worldbook] 延迟清理绑定世界书等待期间聊天或隔离标识已切换，跳过清理。');
+          return;
+      }
 
       const worldbookConfig = getCurrentWorldbookConfig_ACU();
       // 如果当前设置明确指定了注入目标不是 'character'（即不是绑定世界书）
@@ -31,12 +44,16 @@ import { clearLastVectorTableRecallDiagnostic_ACU } from '../vector/summary-vect
           try {
               // 获取当前角色绑定的主世界书
               const charLorebook = await gwGetCurrentCharPrimaryLorebook_ACU();
+              if (!isScopeCurrent()) {
+                  logDebug_ACU('[Worldbook] 获取角色绑定世界书期间聊天或隔离标识已切换，跳过清理。');
+                  return;
+              }
               if (charLorebook) {
                   // 只有当绑定的世界书与当前配置的目标不同时才清理
                   // (虽然 injectionTarget !== 'character' 已经暗示了这点，但如果用户手动把 injectionTarget 填成了绑定世界书的名字，就要小心了)
                   if (charLorebook !== worldbookConfig.injectionTarget) {
                       logDebug_ACU(`Cleaning up bound worldbook "${charLorebook}" as target is "${worldbookConfig.injectionTarget}"`);
-                      await deleteAllGeneratedEntries_ACU(charLorebook);
+                      await deleteAllGeneratedEntries_ACU(charLorebook, isScopeCurrent);
                   }
               }
           } catch (e) {
@@ -210,12 +227,23 @@ import { clearLastVectorTableRecallDiagnostic_ACU } from '../vector/summary-vect
       return '';
   }
 
-  async function deleteAllGeneratedEntries_ACU(targetLorebook: string | null = null) {
+  async function deleteAllGeneratedEntries_ACU(
+    targetLorebook: string | null = null,
+    isScopeCurrent: () => boolean = () => true,
+  ) {
     const primaryLorebookName = targetLorebook || (await getInjectionTargetLorebook_ACU());
     if (!primaryLorebookName) return;
+    if (!isScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 获取待清理绑定世界书期间聊天或隔离标识已切换，跳过清理。');
+        return;
+    }
 
     try {
         const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
+        if (!isScopeCurrent()) {
+            logDebug_ACU('[Worldbook] 读取待清理绑定世界书条目期间聊天或隔离标识已切换，跳过删除。');
+            return;
+        }
         
         // [修改] 根据隔离状态构建删除逻辑
         const isolationPrefix = getIsolationPrefix_ACU();
@@ -305,9 +333,17 @@ import { clearLastVectorTableRecallDiagnostic_ACU } from '../vector/summary-vect
             .map(entry => entry.uid);
 
         if (uidsToDelete.length > 0) {
+            if (!isScopeCurrent()) {
+                logDebug_ACU('[Worldbook] 删除绑定世界书条目前聊天或隔离标识已切换，跳过删除。');
+                return;
+            }
             await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
             logDebug_ACU(`Successfully deleted ${uidsToDelete.length} generated database entries for new chat.`);
             
+            if (!isScopeCurrent()) {
+                logDebug_ACU('[Worldbook] 删除绑定世界书条目期间聊天或隔离标识已切换，跳过改写 knownCustomEntryNames。');
+                return;
+            }
             // [新增] 清理 knownCustomEntryNames 中属于当前隔离环境的记录
             // 因为我们已经把它们删了。
             // 注意：如果是"新聊天"，我们其实是重置。

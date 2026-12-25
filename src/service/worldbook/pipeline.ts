@@ -58,7 +58,7 @@ export   async function updateReadableLorebookEntry_ACU(
             // 注意：这里必须“只抑制注入/创建”，但不能抑制“清理旧条目/回退导致的删除”。
             // 因此在抑制期间，我们仍然执行一次清理，以确保新开对话会清除旧世界书条目。
             try {
-                await deleteAllGeneratedEntries_ACU();
+                await deleteAllGeneratedEntries_ACU(null, { isScopeCurrent });
                 logDebug_ACU('[Worldbook] Greeting-stage suppression: cleanup-only (no create/update).');
             } catch (e) {
                 logWarn_ACU('[Worldbook] Greeting-stage cleanup-only failed:', e);
@@ -100,7 +100,7 @@ export   async function updateReadableLorebookEntry_ACU(
         }
     }
 
-    if (!isScopeCurrent()) {
+    if (!isImport && !isScopeCurrent()) {
         logDebug_ACU('[Worldbook] 同步世界书前聊天或隔离标识已切换，已取消写入。');
         return;
     }
@@ -115,7 +115,16 @@ export   async function updateReadableLorebookEntry_ACU(
         return;
     }
     
-    await syncReadableTableWorldbookEntries_ACU(mergedData, createIfNeeded, isImport, targetLorebookOverride, undefined, undefined, effectiveThrowOnFailure);
+    await syncReadableTableWorldbookEntries_ACU(
+        mergedData,
+        createIfNeeded,
+        isImport,
+        targetLorebookOverride,
+        undefined,
+        undefined,
+        effectiveThrowOnFailure,
+        !isImport ? isScopeCurrent : undefined,
+    );
 }
 
 export function renderTableWorldbookEntriesForRequest_ACU(
@@ -130,9 +139,14 @@ async function syncReadableTableWorldbookEntries_ACU(
   targetLorebookOverride: string | null, entryStore?: TableWorldbookEntryStore_ACU,
   flightModeOverride?: FlightModeState_ACU,
   throwOnFailure = false,
+  scopeCheckOverride?: () => boolean,
 ): Promise<void> {
     const store = entryStore ?? liveTableWorldbookEntryStore_ACU;
     const options: [TableWorldbookEntryStore_ACU?] = entryStore ? [entryStore] : [];
+    const shouldCheckScope = !isImport && !entryStore;
+    const isLiveScopeCurrent = shouldCheckScope
+        ? (scopeCheckOverride ?? capturePipelineChatScope_ACU().isScopeCurrent)
+        : () => true;
     const { readableText, importantPersonsTable, summaryTable, outlineTable } = formatJsonToReadable_ACU(mergedData);
     const hasNonEmptyVisibleCell_ACU = (table: any) => {
         const content = table?.content;
@@ -191,14 +205,25 @@ async function syncReadableTableWorldbookEntries_ACU(
     }
 
     const failures: Array<{ stage: string; error: unknown }> = [];
+    let abortedByScopeChange = false;
     const runSubWriter = async (stage: string, task: () => Promise<void>) => {
+        if (abortedByScopeChange || !isLiveScopeCurrent()) {
+            abortedByScopeChange = true;
+            return;
+        }
         if (!throwOnFailure || entryStore) {
             await task();
+            if (!isLiveScopeCurrent()) abortedByScopeChange = true;
             return;
         }
         try {
             await task();
+            if (!isLiveScopeCurrent()) abortedByScopeChange = true;
         } catch (error) {
+            if (!isLiveScopeCurrent()) {
+                abortedByScopeChange = true;
+                return;
+            }
             failures.push({ stage, error });
         }
     };
@@ -218,6 +243,11 @@ async function syncReadableTableWorldbookEntries_ACU(
         await runSubWriter('outline', () => updateOutlineTableEntry_ACU(outlineTable, isImport, targetLorebookOverride, ...options));
     }
 
+    if (abortedByScopeChange || !isLiveScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 同步世界书子写入器等待期间聊天或隔离标识已切换，停止后续写入。');
+        return;
+    }
+
     // [修复] 自定义导出/按行拆分条目是否需要注入，应以 mergedData 中是否存在真实单元格数据为准，
     // 不能再依赖 readableText 判空。
     // 否则当所有表格都开启“按行拆分”后，readableText 会为空，进而误判为“数据库为空”，
@@ -232,8 +262,17 @@ async function syncReadableTableWorldbookEntries_ACU(
         await runSubWriter('custom_exports', () => updateCustomTableExports_ACU(customExportData, isImport, targetLorebookOverride, ...customExportOptions));
     }
 
+    if (abortedByScopeChange || !isLiveScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 自定义导出等待期间聊天或隔离标识已切换，停止全局世界书条目同步。');
+        return;
+    }
+
     // [修复] 外部导入时优先使用 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
+    if (!isLiveScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 获取目标世界书期间聊天或隔离标识已切换，停止同步世界书条目。');
+        return;
+    }
     if (primaryLorebookName) {
         try {
             if (!entryStore && throwOnFailure && !isWorldbookApiAvailable_ACU()) {
@@ -249,6 +288,10 @@ async function syncReadableTableWorldbookEntries_ACU(
             const WRAPPER_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperEnd` : 'TavernDB-ACU-WrapperEnd');
             
             const entries = await store.get(primaryLorebookName);
+            if (!isLiveScopeCurrent()) {
+                logDebug_ACU('[Worldbook] 读取世界书条目期间聊天或隔离标识已切换，停止写入世界书条目。');
+                return;
+            }
             const usedOrders = buildUsedOrderSet_ACU(entries);
             const db2Entry = entries.find(e => e.comment === READABLE_LOREBOOK_COMMENT);
             const templateObjForGlobalCfg = parseTableTemplateJson_ACU({ stripSeedRows: false });
@@ -287,6 +330,7 @@ async function syncReadableTableWorldbookEntries_ACU(
                 if (memoryEndOld) toDelete.push(memoryEndOld.uid);
 
                 if (toDelete.length > 0) {
+                    if (!isLiveScopeCurrent()) return;
                     await store.remove(primaryLorebookName, toDelete);
                     logDebug_ACU(`Deleted ${toDelete.length} lorebook entries because database is empty/reset (readable + wrappers).`);
                 }
@@ -538,14 +582,17 @@ async function syncReadableTableWorldbookEntries_ACU(
             }
 
             if (pendingDeletes.length > 0) {
+                if (!isLiveScopeCurrent()) return;
                 await store.remove(primaryLorebookName, pendingDeletes);
                 logDebug_ACU(`Deleted ${pendingDeletes.length} obsolete global/memory lorebook entries.`);
             }
             if (pendingUpdates.length > 0) {
+                if (!isLiveScopeCurrent()) return;
                 await store.set(primaryLorebookName, pendingUpdates);
                 logDebug_ACU(`Updated ${pendingUpdates.length} global/memory lorebook entries.`);
             }
             if (pendingCreates.length > 0) {
+                if (!isLiveScopeCurrent()) return;
                 await store.create(primaryLorebookName, pendingCreates);
                 logDebug_ACU(`Created ${pendingCreates.length} global/memory lorebook entries.`);
             }
@@ -576,12 +623,40 @@ async function syncReadableTableWorldbookEntries_ACU(
   }
 
 
-export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | null = null) {
+export interface DeleteAllGeneratedEntriesOptions_ACU {
+    /**
+     * 跳过聊天/隔离作用域切换校验。
+     * - 显式传入 targetLorebook（如切换注入目标清理旧世界书）默认跳过；
+     * - 用户手动清理按钮显式传 true；
+     * - 自动清理路径默认 false，启用作用域核对。
+     */
+    skipScopeCheck?: boolean;
+    /** 可选：复用调用方提前捕获的作用域核对器。 */
+    isScopeCurrent?: () => boolean;
+}
+
+export   async function deleteAllGeneratedEntries_ACU(
+    targetLorebook: string | null = null,
+    options?: DeleteAllGeneratedEntriesOptions_ACU,
+) {
+    const shouldCheckScope = !targetLorebook && options?.skipScopeCheck !== true;
+    const isScopeCurrent = shouldCheckScope
+        ? (options?.isScopeCurrent ?? capturePipelineChatScope_ACU().isScopeCurrent)
+        : () => true;
+
     const primaryLorebookName = targetLorebook || (await getInjectionTargetLorebook_ACU());
     if (!primaryLorebookName) return;
+    if (!isScopeCurrent()) {
+        logDebug_ACU('[Worldbook] 获取待清理目标世界书期间聊天或隔离标识已切换，跳过清理。');
+        return;
+    }
 
     try {
         const allEntries = await gwGetLorebookEntries_ACU(primaryLorebookName);
+        if (!isScopeCurrent()) {
+            logDebug_ACU('[Worldbook] 读取待清理世界书条目期间聊天或隔离标识已切换，跳过删除与配置更新。');
+            return;
+        }
         
         // [修改] 根据隔离状态构建删除逻辑
         const isolationPrefix = getIsolationPrefix_ACU();
@@ -671,9 +746,17 @@ export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | n
             .map(entry => entry.uid);
 
         if (uidsToDelete.length > 0) {
+            if (!isScopeCurrent()) {
+                logDebug_ACU('[Worldbook] 执行删除前聊天或隔离标识已切换，跳过删除世界书条目。');
+                return;
+            }
             await gwDeleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
             logDebug_ACU(`Successfully deleted ${uidsToDelete.length} generated database entries for new chat.`);
             
+            if (!isScopeCurrent()) {
+                logDebug_ACU('[Worldbook] 删除世界书条目期间聊天或隔离标识已切换，跳过改写 knownCustomEntryNames。');
+                return;
+            }
             // [新增] 清理 knownCustomEntryNames 中属于当前隔离环境的记录
             // 因为我们已经把它们删了。
             // 注意：如果是“新聊天”，我们其实是重置。
