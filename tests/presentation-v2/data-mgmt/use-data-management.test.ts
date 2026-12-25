@@ -64,7 +64,8 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   const toastSuccess = vi.spyOn(toast, 'success').mockImplementation(() => {});
   const toastError = vi.spyOn(toast, 'error').mockImplementation(() => {});
   const toastWarning = vi.spyOn(toast, 'warning').mockImplementation(() => {});
-  return { flow: useDataManagement(), settings, history, switchIsolation, removeHistory, cleanupLegacyIsolation, deleteGenerated, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, exportRawFrames, toast, toastSuccess, toastError, toastWarning };
+  const toastInfo = vi.spyOn(toast, 'info').mockImplementation(() => {});
+  return { flow: useDataManagement(), settings, history, switchIsolation, removeHistory, cleanupLegacyIsolation, deleteGenerated, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, exportRawFrames, toast, toastSuccess, toastError, toastWarning, toastInfo };
 }
 
 beforeEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -298,6 +299,55 @@ describe('useDataManagement', () => {
     expect(d.switchIsolation).toHaveBeenCalledWith('gamma');
     expect(d.loadOrCreate).toHaveBeenCalledTimes(1);
     expect(d.toastSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('R2B 低频项2：SQLite 模式切换隔离标识只走 reloadStorageProvider 不重复调用 loadOrCreate', async () => {
+    const d = await loadFlow({ sqliteMode: true });
+    d.flow.isolationCode.value = 'gamma';
+
+    await d.flow.applyIsolation();
+
+    expect(d.switchIsolation).toHaveBeenCalledWith('gamma');
+    expect(d.reloadProvider).toHaveBeenCalledTimes(1);
+    expect(d.loadOrCreate).not.toHaveBeenCalled();
+    expect(d.toastSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('R2B 低频项2：SQLite 模式切换隔离标识遇到 reloadResult 降级或失败时提示警告，不提示成功', async () => {
+    const d1 = await loadFlow({ sqliteMode: true });
+    d1.reloadProvider.mockResolvedValueOnce({ ok: false, degraded: true });
+    d1.flow.isolationCode.value = 'gamma';
+
+    await d1.flow.applyIsolation();
+
+    expect(d1.toastWarning).toHaveBeenCalledWith(expect.stringContaining('降级'), expect.anything());
+    expect(d1.toastSuccess).not.toHaveBeenCalled();
+
+    const d2 = await loadFlow({ sqliteMode: true });
+    d2.reloadProvider.mockResolvedValueOnce({ ok: false, degraded: false, error: 'sqlite init failed' } as any);
+    d2.flow.isolationCode.value = 'delta';
+
+    await d2.flow.applyIsolation();
+
+    expect(d2.toastWarning).toHaveBeenCalledWith(expect.stringContaining('重载失败'), expect.anything());
+    expect(d2.toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it('R2B 低频项2：隔离标识已切换但加载因 scopeChanged 中断时，给出温和提示说明标识已切换且表格未载入完成', async () => {
+    const d = await loadFlow({ sqliteMode: true });
+    d.reloadProvider.mockResolvedValueOnce({ ok: false, degraded: false, scopeChanged: true } as any);
+    d.flow.isolationCode.value = 'gamma';
+
+    await d.flow.applyIsolation();
+
+    expect(d.switchIsolation).toHaveBeenCalledWith('gamma');
+    expect(d.toastSuccess).not.toHaveBeenCalled();
+    expect(d.toastError).not.toHaveBeenCalled();
+    expect(d.toastInfo).toHaveBeenCalledTimes(1);
+    const noticeText = String(d.toastInfo.mock.calls[0]?.[0] || '');
+    expect(noticeText).toContain('已切换');
+    expect(noticeText).toContain('未载入完成');
+    expect(noticeText).not.toContain('终止');
   });
 });
 
