@@ -114,6 +114,8 @@ import { flushRuntimeOnlyPendingChanges_ACU } from './runtime-only-pending-flush
 import {
     buildV2RecoveryCommitOptions_ACU,
     commitPreparedV2Recovery_ACU,
+    createV2HistoryRewriteState_ACU,
+    decoratePostRewriteFailureError_ACU,
     formatCurrentTableArchiveBlockedMessage_ACU,
     hasAnyBlockingRecoveryBackup_ACU,
     prepareV2Recovery_ACU,
@@ -122,20 +124,6 @@ import {
     type V2HistoryRewriteState_ACU,
     type V2RecoverySummary_ACU,
 } from './table-v2-recovery-service';
-
-function decorateOrchestratorPostRewriteError_ACU(
-    rewriteState: V2HistoryRewriteState_ACU | null | undefined,
-    errorText: string,
-    actionLabel: string,
-): string {
-    const clean = String(errorText || '操作未完成。').trim();
-    if (!rewriteState?.rewriteUsed) return clean;
-    if (clean.includes('历史已改写') || clean.includes('新存档已保存') || clean.includes('历史修复已保存')) return clean;
-    const kindText = rewriteState.rewriteKind === 'current_table_archive'
-        ? '历史已以当前表格建立新存档并留有备份'
-        : '历史已改写并留有备份';
-    return `${kindText}，但${actionLabel}未完成：${clean}`;
-}
 import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
 import { getHiddenChronicleRowIdsAfterBigSummaryInsert_ACU } from '../flight-mode/flight-mode-hidden-rows';
 import { getCurrentFlightModeState_ACU, stageFlightModeHiddenRowIds_ACU } from '../flight-mode/flight-mode-state';
@@ -5293,7 +5281,7 @@ export async function orchestrateManualCatchUp_ACU(
         return { success: false, error: 'API未就绪。' };
     }
     const initialScope = captureChatOperationScope_ACU();
-    const rewriteState: V2HistoryRewriteState_ACU = { rewriteUsed: false };
+    const rewriteState: V2HistoryRewriteState_ACU = createV2HistoryRewriteState_ACU();
     const isInitialScopeCurrent = (): boolean => chatOperationScopeMatches_ACU(initialScope);
     const resolveArchiveRuntimeTableData = () => (
         currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object' && !Array.isArray(currentJsonTableData_ACU)
@@ -5608,7 +5596,7 @@ export async function orchestrateManualCatchUp_ACU(
                 return {
                     success: false,
                     outcome: 'blocked',
-                    error: decorateOrchestratorPostRewriteError_ACU(
+                    error: decoratePostRewriteFailureError_ACU(
                         rewriteState,
                         `存储运行时重载失败（${reloadResult.error || reloadResult.failureCode || '未知错误'}）。本次追平已停止，请重新加载当前聊天后再试。`,
                         '手动追平',
@@ -5629,7 +5617,7 @@ export async function orchestrateManualCatchUp_ACU(
                 return {
                     success: false,
                     outcome: 'blocked',
-                    error: decorateOrchestratorPostRewriteError_ACU(
+                    error: decoratePostRewriteFailureError_ACU(
                         rewriteState,
                         '历史修复后表格运行时集合已变化，已停止本次追平，请重新确认目标后再试。',
                         '手动追平',
@@ -5650,7 +5638,7 @@ export async function orchestrateManualCatchUp_ACU(
                 return {
                     success: false,
                     outcome: 'blocked',
-                    error: decorateOrchestratorPostRewriteError_ACU(
+                    error: decoratePostRewriteFailureError_ACU(
                         rewriteState,
                         `重新规划追平失败：${replannedResult.error || '无法生成追平计划'}。请重新发起追平。`,
                         '手动追平',
@@ -5669,7 +5657,7 @@ export async function orchestrateManualCatchUp_ACU(
                 return {
                     success: false,
                     outcome: 'blocked',
-                    error: decorateOrchestratorPostRewriteError_ACU(
+                    error: decoratePostRewriteFailureError_ACU(
                         rewriteState,
                         '历史修复后表格集合或追平范围与已确认目标不一致，已停止本次追平，请重新确认后再试。',
                         '手动追平',
@@ -5691,7 +5679,7 @@ export async function orchestrateManualCatchUp_ACU(
                 return {
                     success: false,
                     outcome: 'blocked',
-                    error: decorateOrchestratorPostRewriteError_ACU(
+                    error: decoratePostRewriteFailureError_ACU(
                         rewriteState,
                         formatCatchUpRecoveryNoPlanError_ACU(summary, recheckHistory.error, true),
                         '手动追平',
@@ -6355,7 +6343,7 @@ export async function orchestrateManualCatchUp_ACU(
             ...archiveSuccessFields(),
         };
     } catch (error: any) {
-        const primaryError = decorateOrchestratorPostRewriteError_ACU(
+        const primaryError = decoratePostRewriteFailureError_ACU(
             rewriteState,
             error?.message || String(error || '手动追平执行异常。'),
             '手动追平',
@@ -6414,7 +6402,7 @@ async function ensureManualRefillAnchorHealth_ACU(
     options: { checkZeroRoot: boolean; rewriteState?: V2HistoryRewriteState_ACU },
 ): Promise<{ blockedError: string | null; healed: boolean; rewriteState: V2HistoryRewriteState_ACU }> {
     const initialScope = captureChatOperationScope_ACU(liveChat, isolationKey);
-    const rewriteState: V2HistoryRewriteState_ACU = options.rewriteState ?? { rewriteUsed: false };
+    const rewriteState: V2HistoryRewriteState_ACU = options.rewriteState ?? createV2HistoryRewriteState_ACU();
     const initialAiFloorByIndex = new Map<number, number>();
     if (Array.isArray(liveChat)) {
         let floor = 0;
@@ -6686,7 +6674,7 @@ async function ensureManualRefillAnchorHealth_ACU(
         }
         if (postViolation) {
             return {
-                blockedError: decorateOrchestratorPostRewriteError_ACU(
+                blockedError: decoratePostRewriteFailureError_ACU(
                     rewriteState,
                     formatBlockedError({ type: 'post_violation', violation: postViolation }),
                     '手动填表',
@@ -7102,10 +7090,10 @@ export async function orchestrateManualUpdate_ACU(
     let refillCleanupBackup: ManualRefillPreCleanupBackup_ACU | null = null;
     let manualRefillStartChatIdentity: ManualRefillChatIdentity_ACU | null = null;
     let manualRefillSummarySourceTableKeys: string[] = [];
-    const manualRewriteState: V2HistoryRewriteState_ACU = { rewriteUsed: false };
+    const manualRewriteState: V2HistoryRewriteState_ACU = createV2HistoryRewriteState_ACU();
     const buildManualRefillFailureResult = (errorMessage: string): ManualUpdateResult => ({
         success: false,
-        error: decorateOrchestratorPostRewriteError_ACU(manualRewriteState, errorMessage, '手动填表'),
+        error: decoratePostRewriteFailureError_ACU(manualRewriteState, errorMessage, '手动填表'),
         ...(committedBucketCount > 0 ? { committedBucketCount, dataCommitted: true } : {}),
         ...(manualRefillSession ? { manualRefillSessionRunId: manualRefillSession.runId } : {}),
         ...(resumedFromSession ? { resumedFromSession: true } : {}),
@@ -7362,7 +7350,7 @@ export async function orchestrateManualUpdate_ACU(
             if (!currentJsonTableData_ACU) {
                 return {
                     success: false,
-                    error: decorateOrchestratorPostRewriteError_ACU(manualRewriteState, '锚点自动收敛后数据库未能重新加载。', '手动填表'),
+                    error: decoratePostRewriteFailureError_ACU(manualRewriteState, '锚点自动收敛后数据库未能重新加载。', '手动填表'),
                 };
             }
         }

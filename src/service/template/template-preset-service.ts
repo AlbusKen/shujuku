@@ -34,27 +34,13 @@ import { commitCurrentFloorTemplateChanges_ACU, commitCurrentFloorTemplateScopeO
 import { deriveSheetLifecycleFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU, V2ReplayAbortedError_ACU } from '../table/storage-frame-v2-replay';
 import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import {
+    createV2HistoryRewriteState_ACU,
+    decoratePostRewriteFailureError_ACU,
     formatCurrentTableArchiveBlockedMessage_ACU,
     tryAutoEstablishCurrentTableArchive_ACU,
     type V2HistoryRewriteState_ACU,
 } from '../table/table-v2-recovery-service';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
-
-function decorateTemplatePostRewriteError_ACU(
-    rewriteState: V2HistoryRewriteState_ACU | null | undefined,
-    errorText: string,
-    actionLabel = '模板切换',
-): string {
-    const clean = String(errorText || '操作未完成。').trim();
-    if (!rewriteState?.rewriteUsed) return clean;
-    if (clean.includes('历史已改写') || clean.includes('新存档已保存') || clean.includes('历史修复已保存')) {
-        return clean;
-    }
-    const kindText = rewriteState.rewriteKind === 'current_table_archive'
-        ? '历史已以当前表格建立新存档并留有备份'
-        : '历史已改写并留有备份';
-    return `${kindText}，但${actionLabel}未完成：${clean}`;
-}
 import type { TableSheetLifecycleProjectionV2_ACU } from '../table/storage-frame-v2-types';
 import { resolveTableStorageStrategy_ACU } from '../table/storage-strategy-resolver';
 import { resolveTemplateSwitchMode_ACU } from '../table/template-switch-mode-resolver';
@@ -958,7 +944,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     const snapshot = sanitizeTemplateSnapshotForChat_ACU(templateData);
     if (!snapshot?.templateObj) return { saved: false, error: '模板结构无效，无法生成聊天模板提交。' };
 
-    const effectiveRewriteState: V2HistoryRewriteState_ACU = rewriteState ?? { rewriteUsed: false };
+    const effectiveRewriteState: V2HistoryRewriteState_ACU = rewriteState ?? createV2HistoryRewriteState_ACU();
 
     const entryContext = getChatContextSnapshot_ACU();
     if (!entryContext.firstMessage) {
@@ -1003,7 +989,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                 retry: false,
                 failure: {
                     saved: false,
-                    error: decorateTemplatePostRewriteError_ACU(effectiveRewriteState, triggerReason, '模板切换'),
+                    error: decoratePostRewriteFailureError_ACU(effectiveRewriteState, triggerReason, '模板切换'),
                     ...(historyBlock ? { historyBlock } : {}),
                 },
             };
@@ -1031,7 +1017,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                 retry: false,
                 failure: {
                     saved: false,
-                    error: decorateTemplatePostRewriteError_ACU(effectiveRewriteState, triggerReason, '模板切换'),
+                    error: decoratePostRewriteFailureError_ACU(effectiveRewriteState, triggerReason, '模板切换'),
                     ...(historyBlock ? { historyBlock } : {}),
                 },
             };
@@ -1162,7 +1148,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                 }
                 return {
                     saved: false,
-                    error: decorateTemplatePostRewriteError_ACU(effectiveRewriteState, baselineSnapshot.error, '模板切换'),
+                    error: decoratePostRewriteFailureError_ACU(effectiveRewriteState, baselineSnapshot.error, '模板切换'),
                 };
             }
             baselineData = baselineSnapshot.baselineData;
@@ -1172,7 +1158,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         } catch (error) {
             return {
                 saved: false,
-                error: decorateTemplatePostRewriteError_ACU(
+                error: decoratePostRewriteFailureError_ACU(
                     effectiveRewriteState,
                     `无法读取当前聊天 V2 replay 基线：${error instanceof Error ? error.message : String(error)}`,
                     '模板切换',
@@ -1185,7 +1171,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             if (storageStrategy.mode === 'v2') {
                 return {
                     saved: false,
-                    error: decorateTemplatePostRewriteError_ACU(
+                    error: decoratePostRewriteFailureError_ACU(
                         effectiveRewriteState,
                         '当前聊天 V2 replay 基线不可用，已拒绝基于运行时缓存执行结构性模板切换。请先到「数据管理」页导出原始数据帧备份并刷新聊天后重试。',
                         '模板切换',
@@ -1232,7 +1218,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         } catch (error) {
             return {
                 saved: false,
-                error: decorateTemplatePostRewriteError_ACU(
+                error: decoratePostRewriteFailureError_ACU(
                     effectiveRewriteState,
                     `模板协调失败：${error instanceof Error ? error.message : String(error)}`,
                     '模板切换',
@@ -1240,7 +1226,11 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             };
         }
         if (plan.blockers.length > 0) {
-            return { saved: false, blockers: plan.blockers, error: plan.blockers.join('；') };
+            return {
+                saved: false,
+                blockers: plan.blockers,
+                error: decoratePostRewriteFailureError_ACU(effectiveRewriteState, plan.blockers.join('；'), '模板切换'),
+            };
         }
         // ═══ 阶段 D：merge 模式显式合并（计划 D2）═══
         // 使用 replay 基线生成候选后，按 DDL UNIQUE 业务键把模板行合并进 candidateData：
@@ -1254,10 +1244,11 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                 conflictPolicy,
             });
             if (!preflight.ok) {
+                const blockerMessages = preflight.blockers.map(item => item.message);
                 return {
                     saved: false,
-                    blockers: preflight.blockers.map(item => item.message),
-                    error: preflight.blockers.map(item => item.message).join('；'),
+                    blockers: blockerMessages,
+                    error: decoratePostRewriteFailureError_ACU(effectiveRewriteState, blockerMessages.join('；'), '模板切换'),
                     importAudit: preflight.audits,
                 };
             }
@@ -1298,7 +1289,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         if (!guideData) {
             return {
                 saved: false,
-                error: decorateTemplatePostRewriteError_ACU(effectiveRewriteState, '无法为协调后的模板生成聊天指导表。', '模板切换'),
+                error: decoratePostRewriteFailureError_ACU(effectiveRewriteState, '无法为协调后的模板生成聊天指导表。', '模板切换'),
             };
         }
 
@@ -1400,7 +1391,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             ...committed,
             error: isStaleConflict
                 ? rawCommitError
-                : decorateTemplatePostRewriteError_ACU(effectiveRewriteState, rawCommitError || '模板提交失败。', '模板切换'),
+                : decoratePostRewriteFailureError_ACU(effectiveRewriteState, rawCommitError || '模板提交失败。', '模板切换'),
             blockers: plan.blockers,
             audit: plan.audit,
         };
@@ -1409,7 +1400,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     if (!plan || !committed?.saved) {
         return {
             saved: false,
-            error: decorateTemplatePostRewriteError_ACU(effectiveRewriteState, committed?.error || '模板提交失败。', '模板切换'),
+            error: decoratePostRewriteFailureError_ACU(effectiveRewriteState, committed?.error || '模板提交失败。', '模板切换'),
         };
     }
 

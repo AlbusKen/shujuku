@@ -1319,4 +1319,127 @@ describe('K2 自然复现与换模板 / 可视化保存 / 手动填表 / 手动�
       reconcileSpy.mockRestore();
     }
   });
+
+  it('已改写历史后再返回 blockers 时：保留 blockers 原文供界面识别破坏性确认，且 error 说明已改写并留有备份', async () => {
+    const reconcilerMod = await import('../../src/service/template/chat-template-reconciler');
+    h.state.chat = buildLegacySingletonLogChat(false);
+    const displayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, backgroundFixation: 'skip' });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(displayed!.data));
+
+    const origReconcile = reconcilerMod.reconcileChatTemplate_ACU;
+    let mode: 'destructive' | 'non_confirmable' = 'destructive';
+    const reconcileSpy = vi.spyOn(reconcilerMod, 'reconcileChatTemplate_ACU').mockImplementation(async (input: any) => {
+      if (mode === 'destructive') {
+        return {
+          candidateData: input.baselineData,
+          sheetChanges: [],
+          deletedSheetKeys: [],
+          blockers: ['删除列「名称」需要显式确认。'],
+          audit: [],
+        } as any;
+      }
+      if (mode === 'non_confirmable') {
+        return {
+          candidateData: input.baselineData,
+          sheetChanges: [],
+          deletedSheetKeys: [],
+          blockers: ['多张模板表无法唯一区分对应原表。'],
+          audit: [],
+        } as any;
+      }
+      return origReconcile(input);
+    });
+    try {
+      const rewriteState = createV2HistoryRewriteState_ACU();
+      const targetTemplate = makeTableData([], {
+        sheet_new: makeSheet('新表', [], { uid: 'new_tbl', orderNo: 1 }),
+      });
+
+      // 1) 破坏性 blocker：blockers 原文必须保持不变（界面靠正则识别），error 必须说明历史已改写并留有备份
+      const destructiveRes = await applyChatTemplateSnapshotWithReconciliation_ACU(targetTemplate, {
+        source: 'test_destructive_blocker_after_rewrite',
+        presetName: '测试预设',
+        rewriteState,
+      });
+      expect(rewriteState.rewriteUsed).toBe(true);
+      expect(destructiveRes.saved).toBe(false);
+      expect(destructiveRes.blockers).toEqual(['删除列「名称」需要显式确认。']);
+      expect(destructiveRes.blockers?.some((b: string) => /删除(?:表|列).+需要显式确认/.test(b))).toBe(true);
+      expect(destructiveRes.error).toContain('留有备份');
+      expect(destructiveRes.error).toContain('未完成');
+      expect(destructiveRes.error).not.toContain('终止');
+
+      // 2) 不可确认 blocker（沿用已消耗的 rewriteState）：error 同样说明历史已改写并留有备份
+      mode = 'non_confirmable';
+      const nonConfirmableRes = await applyChatTemplateSnapshotWithReconciliation_ACU(targetTemplate, {
+        source: 'test_non_confirmable_blocker_after_rewrite',
+        presetName: '测试预设',
+        rewriteState,
+      });
+      expect(nonConfirmableRes.saved).toBe(false);
+      expect(nonConfirmableRes.blockers).toEqual(['多张模板表无法唯一区分对应原表。']);
+      expect(nonConfirmableRes.error).toContain('留有备份');
+      expect(nonConfirmableRes.error).toContain('未完成');
+      expect(nonConfirmableRes.error).not.toContain('终止');
+    } finally {
+      reconcileSpy.mockRestore();
+    }
+  });
+
+  it('受阻提示表名格式：useTemplateRecoveryGuard 与 template-preset-service 在受阻时显示表名而非只有原始键', async () => {
+    const recoveryMod = await import('../../src/service/table/table-v2-recovery-service');
+    // 构造界面表格含 sheet_0（「背包」），但 assessment 仅带 sheetKey 不带 sheetName
+    h.state.chat = buildLegacySingletonLogChat(false);
+    h.state.currentJsonTableData = makeTableData([['1', '铁剑']]);
+
+    const blockedAssessment = {
+      status: 'partial_unreadable' as const,
+      isolationKey: '',
+      requiresConfirmation: false,
+      hasRestorableRecoveryBackup: false,
+      unreadableOldRecords: [],
+      unreadableSheets: [{
+        sheetKey: 'sheet_0',
+        messageIndex: 1,
+        aiFloor: 2,
+        attributable: true,
+        reason: '该楼层增量无法回放',
+      }],
+      runtimeDiffs: [],
+      conflictingIdentityMerges: [],
+      rowIdRepairCount: 0,
+      message: '部分表读不出。',
+    };
+    const archiveSpy = vi.spyOn(recoveryMod, 'tryAutoEstablishCurrentTableArchive_ACU').mockResolvedValue({
+      outcome: 'blocked',
+      assessment: blockedAssessment,
+    });
+    try {
+      // 1) template-preset-service 受阻返回
+      const serviceRes = await applyChatTemplateSnapshotWithReconciliation_ACU(makeTableData([]), {
+        source: 'test_table_label_service',
+        presetName: '测试预设',
+        rewriteState: createV2HistoryRewriteState_ACU(),
+      });
+      expect(serviceRes.saved).toBe(false);
+      expect(serviceRes.error).toContain('涉及表格：「背包」（sheet_0）');
+      expect(serviceRes.error).toContain('「背包」（sheet_0）：该楼层增量无法回放');
+
+      // 2) useTemplateRecoveryGuard 操作前受阻弹窗
+      h.state.chat = buildNineLayerCompatChat(false);
+      const dialogStore = useDialogStore();
+      const guardPending = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template', {
+        rewriteState: createV2HistoryRewriteState_ACU(),
+      });
+      await vi.waitFor(() => expect(dialogStore.active?.title).toBe('无法安全执行切换当前聊天模板'));
+      const dialogMessage = dialogStore.active?.message || '';
+      expect(dialogMessage).toContain('涉及表格：「背包」（sheet_0）');
+      expect(dialogMessage).toContain('「背包」（sheet_0）：该楼层增量无法回放');
+      dialogStore.cancelActive();
+      const guardRes = await guardPending;
+      expect(guardRes.success).toBe(false);
+    } finally {
+      archiveSpy.mockRestore();
+    }
+  });
 });

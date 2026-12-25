@@ -11,6 +11,9 @@ import { validateCurrentChatTableRecovery_ACU } from '../../service/table/storag
 import {
   buildV2RecoveryCommitOptions_ACU,
   commitPreparedV2Recovery_ACU,
+  createV2HistoryRewriteState_ACU,
+  decoratePostRewriteFailureError_ACU,
+  flushCurrentTableArchiveSuccessNotice_ACU,
   formatCurrentTableArchiveBlockedMessage_ACU,
   prepareV2Recovery_ACU,
   requiresUserConfirmationForInPlaceV2Recovery_ACU,
@@ -22,38 +25,12 @@ import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
 
-export type { V2HistoryRewriteState_ACU };
-
-export function createV2HistoryRewriteState_ACU(): V2HistoryRewriteState_ACU {
-  return { rewriteUsed: false };
-}
-
-export function flushCurrentTableArchiveSuccessNotice_ACU(
-  rewriteState: V2HistoryRewriteState_ACU | null | undefined,
-  showNotice: (notice: string) => void,
-): boolean {
-  if (!rewriteState || rewriteState.rewriteKind !== 'current_table_archive') return false;
-  if (!rewriteState.unreadableNotice || rewriteState.noticeShown) return false;
-  rewriteState.noticeShown = true;
-  showNotice(rewriteState.unreadableNotice);
-  return true;
-}
-
-export function decoratePostRewriteFailureError_ACU(
-  rewriteState: V2HistoryRewriteState_ACU | null | undefined,
-  errorText: string,
-  actionLabel = '本次操作',
-): string {
-  const clean = String(errorText || '操作未完成。').trim();
-  if (!rewriteState?.rewriteUsed) return clean;
-  if (clean.includes('历史已改写') || clean.includes('新存档已保存') || clean.includes('历史修复已保存')) {
-    return clean;
-  }
-  const kindText = rewriteState.rewriteKind === 'current_table_archive'
-    ? '历史已以当前表格建立新存档并留有备份'
-    : '历史已改写并留有备份';
-  return `${kindText}，但${actionLabel}未完成：${clean}`;
-}
+export {
+  createV2HistoryRewriteState_ACU,
+  decoratePostRewriteFailureError_ACU,
+  flushCurrentTableArchiveSuccessNotice_ACU,
+  type V2HistoryRewriteState_ACU,
+};
 
 export type TemplateRecoveryGuardAction_ACU = 'save-template' | 'switch-template' | 'manual-catch-up';
 

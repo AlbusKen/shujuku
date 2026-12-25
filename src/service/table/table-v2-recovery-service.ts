@@ -3511,7 +3511,12 @@ export function decoratePostRewriteFailureError_ACU(
 ): string {
   const clean = String(errorText || '操作未完成。').trim();
   if (!rewriteState?.rewriteUsed) return clean;
-  if (clean.includes('历史已改写') || clean.includes('新存档已保存') || clean.includes('历史修复已保存')) {
+  if (
+    clean.includes('历史已改写')
+    || clean.includes('新存档已保存')
+    || clean.includes('历史修复已保存')
+    || clean.includes('历史已以当前表格建立新存档')
+  ) {
     return clean;
   }
   const kindText = rewriteState.rewriteKind === 'current_table_archive'
@@ -3582,7 +3587,15 @@ export function formatCurrentTableArchiveBlockedMessage_ACU(
   }
   if (assessment.unreadableSheets.length > 0) {
     const sheetDetails = assessment.unreadableSheets.map(item => {
-      const target = item.sheetName || item.sheetKey ? `「${item.sheetName || item.sheetKey}」` : '（无法判断归属表）';
+      const cleanKey = typeof item.sheetKey === 'string' ? item.sheetKey.trim() : '';
+      const cleanName = typeof item.sheetName === 'string' ? item.sheetName.trim() : '';
+      const extraName = !cleanName && cleanKey && options.extraTableData?.[cleanKey]?.name
+        ? String(options.extraTableData[cleanKey].name).trim()
+        : '';
+      const resolvedName = cleanName || extraName;
+      const target = resolvedName && cleanKey
+        ? `「${resolvedName}」（${cleanKey}）`
+        : (resolvedName || cleanKey ? `「${resolvedName || cleanKey}」` : '（无法判断归属表）');
       return `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}）${target}：${item.reason}`;
     });
     const hasUnattributable = assessment.unreadableSheets.some(item => !item.attributable);

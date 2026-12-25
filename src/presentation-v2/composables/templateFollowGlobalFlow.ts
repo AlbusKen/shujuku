@@ -18,31 +18,15 @@ import {
   getGlobalTemplateSnapshotForCurrentProfile_ACU,
 } from '../../service/template/chat-scope';
 import {
+  createV2HistoryRewriteState_ACU,
+  decoratePostRewriteFailureError_ACU,
+  flushCurrentTableArchiveSuccessNotice_ACU,
+} from '../../service/table/table-v2-recovery-service';
+import {
   captureCurrentRecoveryScope_ACU,
   currentRecoveryScopeMatches_ACU,
   ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
-  type V2HistoryRewriteState_ACU,
 } from './useTemplateRecoveryGuard';
-
-function createLocalRewriteState(): V2HistoryRewriteState_ACU {
-  return { rewriteUsed: false };
-}
-
-function flushArchiveNoticeIfReady(rewriteState: V2HistoryRewriteState_ACU, show: (notice: string) => void): void {
-  if (rewriteState.rewriteKind !== 'current_table_archive' || !rewriteState.unreadableNotice || rewriteState.noticeShown) return;
-  rewriteState.noticeShown = true;
-  show(rewriteState.unreadableNotice);
-}
-
-function decorateRewriteFailure(rewriteState: V2HistoryRewriteState_ACU, errorText: string, actionLabel: string): string {
-  const clean = String(errorText || '操作未完成。').trim();
-  if (!rewriteState.rewriteUsed) return clean;
-  if (clean.includes('历史已改写') || clean.includes('新存档已保存') || clean.includes('历史修复已保存')) return clean;
-  const kindText = rewriteState.rewriteKind === 'current_table_archive'
-    ? '历史已以当前表格建立新存档并留有备份'
-    : '历史已改写并留有备份';
-  return `${kindText}，但${actionLabel}未完成：${clean}`;
-}
 import { formatTemplateOperationError_ACU } from './template-operation-error';
 import type { useDialogStore } from '../stores/dialog-store';
 import type { useToastStore } from '../stores/toast-store';
@@ -71,7 +55,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
   signal?: AbortSignal;
 }): Promise<boolean> {
   const scopeBefore = captureCurrentRecoveryScope_ACU();
-  const rewriteState = createLocalRewriteState();
+  const rewriteState = createV2HistoryRewriteState_ACU();
   const isScopeCurrent = (): boolean => currentRecoveryScopeMatches_ACU(scopeBefore);
   const globalSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
   const guideData = globalSnapshot?.templateObj
@@ -141,12 +125,12 @@ export async function runFollowGlobalTemplateFlow_ACU({
 
   if (!result || result.saved !== true) {
     const formatted = formatTemplateOperationError_ACU(result, '跟随全局模板失败。');
-    toast.error(decorateRewriteFailure(rewriteState, formatted, '跟随全局模板'));
+    toast.error(decoratePostRewriteFailureError_ACU(rewriteState, formatted, '跟随全局模板'));
     return false;
   }
   if (result.alreadyFollowing) {
     toast.info('当前聊天已跟随全局模板，无需清除覆盖。');
-    flushArchiveNoticeIfReady(rewriteState, notice => {
+    flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
       toast.info(notice, { muteable: false, durationMs: 6000 });
     });
     return true;
@@ -157,7 +141,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
   } else {
     toast.success('已清除聊天模板覆盖，当前聊天跟随全局模板。', { muteable: false });
   }
-  flushArchiveNoticeIfReady(rewriteState, notice => {
+  flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
     toast.info(notice, { muteable: false, durationMs: 6000 });
   });
   return true;
