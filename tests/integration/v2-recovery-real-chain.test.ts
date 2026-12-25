@@ -113,8 +113,8 @@ vi.mock('../../src/data/gateways/chat-gateway', async (importOriginal) => {
 });
 
 vi.mock('../../src/service/table/storage-mode', () => ({
-  getCurrentStorageMode: () => 'native',
-  isSqliteMode: () => false,
+  getCurrentStorageMode: () => h.state.settings.storageMode,
+  isSqliteMode: () => h.state.settings.storageMode === 'sqlite',
 }));
 
 vi.mock('../../src/service/table/table-storage-strategy', () => ({
@@ -1709,19 +1709,26 @@ describe('复核项 2（1.2s 窗口与存储标识）：storageIdentity 立即�
       { is_user: false, mes: 'AI 2' },
     ];
     const originalMsg0Ref = h.state.chat[0];
+    const prevStorageMode = h.state.settings.storageMode;
+    h.state.settings.storageMode = 'sqlite';
     // 模拟重载把整个 chat 数组换成深拷贝的新数组和新对象引用
     h.reloadStorageProvider.mockImplementationOnce(async () => {
       h.state.chat = JSON.parse(JSON.stringify(h.state.chat));
       return { ok: true, degraded: false };
     });
 
-    const dialog = useDialogStore();
-    const task = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
-    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
-    dialog.submitActive();
-    await expect(task).resolves.toEqual({ success: true, dataWasReset: false });
-    expect(h.state.chat[0]).not.toBe(originalMsg0Ref);
-    expect(h.saveChatStrict).toHaveBeenCalledTimes(1);
+    try {
+      const dialog = useDialogStore();
+      const task = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+      await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
+      dialog.submitActive();
+      await expect(task).resolves.toEqual({ success: true, dataWasReset: false });
+      expect(h.reloadStorageProvider).toHaveBeenCalledTimes(1);
+      expect(h.state.chat[0]).not.toBe(originalMsg0Ref);
+      expect(h.saveChatStrict).toHaveBeenCalledTimes(1);
+    } finally {
+      h.state.settings.storageMode = prevStorageMode;
+    }
   });
 
   it('新聊天存储标识从空变为首个有效值时不误停，但真正切换到其他聊天时仍拦截', async () => {

@@ -1083,5 +1083,297 @@ describe('table-v2-recovery-service', () => {
     expect(h.chat).toEqual(beforeSame);
   });
 
+  it('缺口 5：exportCurrentChatRawV2FramesBackup_ACU 导出畸形帧、损坏隔离容器、仅含 recoveryBackup 的槽位及 recoveryBackupHistory', () => {
+    const existingBackup = {
+      version: 1 as const,
+      createdAt: 100,
+      recoveryKind: 'repaired_full_checkpoint' as const,
+      sourceMessageIndex: 1,
+      storageFrame: frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '旧剑']]) }),
+    };
+    const historyBackup = {
+      version: 1 as const,
+      createdAt: 200,
+      recoveryKind: 'current_table_archive' as const,
+      sourceMessageIndex: 1,
+      storageFrame: frame({ kind: 'full', createdAt: 2, reason: 'manual', data: data([['1', '次旧剑']]) }),
+    };
+    h.chat = [
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: { seq: 1, operations: [] } } } } },
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { recoveryBackup: existingBackup, recoveryBackupHistory: [historyBackup] } } },
+      { is_user: false, TavernDB_ACU_IsolatedData: '{corrupt-json' },
+    ];
+
+    const exported = exportCurrentChatRawV2FramesBackup_ACU('', h.chat);
+
+    expect(exported.frameCount).toBe(3);
+    expect(exported.frames[0]).toMatchObject({
+      messageIndex: 0,
+      aiFloor: 1,
+      malformed: true,
+      storageVersionMarker: 2,
+      storageFrame: { version: 2, logEntries: { seq: 1, operations: [] } },
+    });
+    expect(exported.frames[1]).toMatchObject({
+      messageIndex: 1,
+      aiFloor: 2,
+      recoveryBackup: existingBackup,
+      recoveryBackupHistory: [historyBackup],
+    });
+    expect(exported.frames[1].storageFrame).toBeUndefined();
+    expect(exported.frames[2]).toMatchObject({
+      messageIndex: 2,
+      aiFloor: 3,
+      malformed: true,
+      rawIsolatedData: '{corrupt-json',
+    });
+  });
+
+  it('缺口 6：temporary_sheet_anchor_convergence 在多帧聊天收敛时会把更早 full checkpoint 降级为 seq<=0 的 checkpoint_fallback，避免造成双根且不覆盖已有非空 recoveryBackup', async () => {
+    const template = {
+      mate: { type: 'acu', version: 1 },
+      sheet_global: {
+        uid: 'global_state',
+        name: '全局数据表',
+        content: [['row_id', 'cur_time']],
+        sourceData: { ddl: 'CREATE TABLE global_state (row_id INTEGER PRIMARY KEY, cur_time TEXT);' },
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    } as any;
+    const preExistingBackup = {
+      version: 1 as const,
+      createdAt: 50,
+      recoveryKind: 'repaired_full_checkpoint' as const,
+      sourceMessageIndex: 0,
+      storageFrame: frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '更早备份']]) }),
+    };
+    const rootFrame = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑']]) });
+    const laterFrame = frame(undefined, [{
+      seq: 1,
+      entryId: 'temp-anchor-floor-1',
+      createdAt: 2,
+      source: 'manual_crud',
+      targetMessageIndex: 1,
+      aiFloor: 2,
+      filledSheetKeys: ['sheet_global'],
+      changedSheetKeys: ['sheet_global'],
+      groupKeys: [],
+      operations: [{
+        kind: 'sql_sheet_batch',
+        sheetKey: 'sheet_global',
+        tableName: 'quanjushujubiao',
+        statements: ["INSERT INTO quanjushujubiao (row_id, cur_time) VALUES (1, '2026-08-07 00:20')"],
+        reason: 'system',
+      }],
+    }]);
+    h.chat = [
+      {
+        is_user: false,
+        TavernDB_ACU_ScopedConfig: {
+          version: 1,
+          template: { '': { mode: 'chat_override', isolationKey: '', templateStr: JSON.stringify(template) } },
+        },
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: rootFrame,
+            recoveryBackup: preExistingBackup,
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: laterFrame,
+          },
+        },
+      },
+    ];
+
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.status).toBe('recoverable_temporary_sheet_anchor');
+    expect(prepared.sourceMessageIndex).toBe(1);
+
+    const committed = await commitPreparedV2Recovery_ACU(prepared.planId!);
+    expect(committed.status).toBe('committed');
+
+    // 只有一个 full checkpoint，位于楼层 1
+    const tag0 = h.chat[0].TavernDB_ACU_IsolatedData[''];
+    const tag1 = h.chat[1].TavernDB_ACU_IsolatedData[''];
+    expect(tag0.storageFrame.checkpoint).toBeUndefined();
+    expect(tag0.storageFrame.logEntries[0].seq).toBeLessThanOrEqual(0);
+    expect(tag0.storageFrame.logEntries[0].operations[0]).toMatchObject({
+      kind: 'data_replace',
+      reason: 'checkpoint_fallback',
+    });
+    // 原有非空 recoveryBackup 不被覆盖，新备份追加到 recoveryBackupHistory
+    expect(tag0.recoveryBackup).toEqual(preExistingBackup);
+    expect(tag0.recoveryBackupHistory).toHaveLength(1);
+    expect(tag0.recoveryBackupHistory[0].storageFrame).toEqual(rootFrame);
+
+    expect(tag1.storageFrame.checkpoint).toMatchObject({ kind: 'full', reason: 'integrity_repair' });
+    expect(tag1.recoveryBackup.storageFrame).toEqual(laterFrame);
+
+    // 再次诊断必须健康（非 redundant_full_checkpoint）
+    const afterDiagnosis = await prepareV2Recovery_ACU();
+    expect(afterDiagnosis.status).toBe('healthy');
+  });
+
+  it('阻断 3：temporary_sheet_anchor_convergence 移除旧过渡根前备份到对应楼层 recoveryBackup（含无 storageFrame 楼层）且可导出', async () => {
+    const template = {
+      mate: { type: 'acu', version: 1 },
+      sheet_global: {
+        uid: 'global_state',
+        name: '全局数据表',
+        content: [['row_id', 'cur_time']],
+        sourceData: { ddl: 'CREATE TABLE global_state (row_id INTEGER PRIMARY KEY, cur_time TEXT);' },
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    } as any;
+    const rootFrame = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '旧铁剑']]) });
+    const compatOnFloor1NoFrame = {
+      version: 1 as const,
+      kind: 'compat_replay_transition' as const,
+      createdAt: 10,
+      data: data([['1', '旧铁剑']]),
+      cutoff: { messageIndex: 1, seq: 0, operationIndex: 0 },
+      tolerances: ['legacy_meta_update_ddl'],
+    };
+    const spv79OnSource = {
+      version: 1 as const,
+      kind: 'spv79_duplicate_row_id_transition' as const,
+      createdAt: 15,
+      data: data([['1', '旧铁剑']]),
+      cutoff: { messageIndex: 2, seq: 0, operationIndex: 0 },
+    };
+    const laterFrame = frame(undefined, [{
+      seq: 1,
+      entryId: 'temp-anchor-floor-2-transition',
+      createdAt: 20,
+      source: 'manual_crud',
+      targetMessageIndex: 2,
+      aiFloor: 3,
+      filledSheetKeys: ['sheet_global'],
+      changedSheetKeys: ['sheet_global'],
+      groupKeys: [],
+      operations: [{
+        kind: 'sql_sheet_batch',
+        sheetKey: 'sheet_global',
+        tableName: 'quanjushujubiao',
+        statements: ["INSERT INTO quanjushujubiao (row_id, cur_time) VALUES (1, '2026-08-07 00:20')"],
+        reason: 'system',
+      }],
+    }]);
+    h.chat = [
+      {
+        is_user: false,
+        TavernDB_ACU_ScopedConfig: {
+          version: 1,
+          template: { '': { mode: 'chat_override', isolationKey: '', templateStr: JSON.stringify(template) } },
+        },
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: rootFrame,
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            compatTransitionCheckpoint: compatOnFloor1NoFrame,
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: laterFrame,
+            spv79TransitionCheckpoint: spv79OnSource,
+          },
+        },
+      },
+    ];
+
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.status).toBe('recoverable_temporary_sheet_anchor');
+    const committed = await commitPreparedV2Recovery_ACU(prepared.planId!);
+    expect(committed.status).toBe('committed');
+
+    const tag1 = h.chat[1].TavernDB_ACU_IsolatedData[''];
+    const tag2 = h.chat[2].TavernDB_ACU_IsolatedData[''];
+    expect(tag1.compatTransitionCheckpoint).toBeUndefined();
+    expect(tag2.spv79TransitionCheckpoint).toBeUndefined();
+    expect(tag1.recoveryBackup).toMatchObject({
+      version: 1,
+      recoveryKind: 'temporary_sheet_anchor_convergence',
+      failedMessageIndex: 1,
+      compatTransitionCheckpoint: compatOnFloor1NoFrame,
+    });
+    expect(tag2.recoveryBackup).toMatchObject({
+      version: 1,
+      recoveryKind: 'temporary_sheet_anchor_convergence',
+      failedMessageIndex: 2,
+      storageFrame: JSON.parse(JSON.stringify(laterFrame)),
+      spv79TransitionCheckpoint: spv79OnSource,
+    });
+
+    const exported = exportCurrentChatRawV2FramesBackup_ACU('', h.chat);
+    expect(exported.frames.find(f => f.messageIndex === 1)?.recoveryBackup?.compatTransitionCheckpoint).toEqual(compatOnFloor1NoFrame);
+    expect(exported.frames.find(f => f.messageIndex === 2)?.recoveryBackup?.spv79TransitionCheckpoint).toEqual(spv79OnSource);
+  });
+
+  it('阻断 5：commitPreparedV2Recovery_ACU 公共提交链仅写回/回滚受影响楼层，不抹掉提交前或保存 await 期间新增的用户消息', async () => {
+    const dupSource = frame({
+      kind: 'full',
+      createdAt: 1,
+      reason: 'init',
+      data: data([['1', '铁剑'], ['1', '重复铁剑']]),
+    });
+
+    // (1) prepare 后、commit 前末尾新增用户消息 -> 提交成功且不抹掉该用户消息
+    h.chat = [
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: dupSource } } },
+    ];
+    const prepared1 = await prepareV2Recovery_ACU();
+    expect(prepared1.status).toBe('recoverable_repaired_checkpoint');
+    const userMsg1 = { is_user: true, mes: '等锁期间用户发言' };
+    h.chat.push(userMsg1);
+
+    const committed1 = await commitPreparedV2Recovery_ACU(prepared1.planId!);
+    expect(committed1.status).toBe('committed');
+    expect(h.chat).toHaveLength(2);
+    expect(h.chat[1]).toBe(userMsg1);
+
+    // (2) 保存 await 期间末尾新增用户消息且保存失败 -> 受影响楼层回滚，新增用户消息保留
+    h.chat = [
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: JSON.parse(JSON.stringify(dupSource)) } } },
+    ];
+    const beforeFloor0 = JSON.parse(JSON.stringify(h.chat[0]));
+    const prepared2 = await prepareV2Recovery_ACU();
+    expect(prepared2.status).toBe('recoverable_repaired_checkpoint');
+    const userMsg2 = { is_user: true, mes: '保存 await 期间用户发言' };
+    h.save.mockImplementationOnce(async () => {
+      h.chat.push(userMsg2);
+      throw new Error('保存失败');
+    });
+
+    const failed2 = await commitPreparedV2Recovery_ACU(prepared2.planId!);
+    expect(failed2.status).toBe('commit_failed_rolled_back');
+    expect(failed2.error).toContain('宿主保存失败，已恢复内存聊天');
+    expect(h.chat).toHaveLength(2);
+    expect(h.chat[0]).toEqual(beforeFloor0);
+    expect(h.chat[1]).toBe(userMsg2);
+  });
+
 });
 

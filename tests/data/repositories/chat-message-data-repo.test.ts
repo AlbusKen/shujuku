@@ -2495,3 +2495,80 @@ describe('Issue #83B manualRefillSessionV1 按表清理与空壳回收保护', (
     expect(msg.TavernDB_ACU_IsolatedData).toBeUndefined();
   });
 });
+
+describe('手动重填增量预清除不破坏降级基底（checkpoint_fallback）', () => {
+  it('存在降级基底 data_replace(checkpoint_fallback) 时，增量预清除仅裁剪增量日志，保留降级基底及其进度摘要', () => {
+    const fallbackSheet0 = {
+      uid: 'sheet_0',
+      name: '物品表',
+      content: [['row_id', '名称'], ['1', '范围前铁剑']],
+    };
+    const fallbackSheet1 = {
+      uid: 'sheet_1',
+      name: '角色表',
+      content: [['row_id', '姓名'], ['1', '主角']],
+    };
+    const frame: any = {
+      version: 2,
+      logEntries: [
+        {
+          seq: 0,
+          entryId: 'downgraded-checkpoint-fallback',
+          createdAt: 10,
+          source: 'system',
+          targetMessageIndex: 0,
+          aiFloor: 1,
+          filledSheetKeys: [],
+          changedSheetKeys: ['sheet_0', 'sheet_1'],
+          groupKeys: [],
+          checkpointScheduleSummary: {
+            sheet_0: { lastFilledAiFloor: 1 },
+            sheet_1: { lastFilledAiFloor: 1 },
+          },
+          operations: [{
+            kind: 'data_replace',
+            reason: 'checkpoint_fallback',
+            data: {
+              sheet_0: JSON.parse(JSON.stringify(fallbackSheet0)),
+              sheet_1: JSON.parse(JSON.stringify(fallbackSheet1)),
+            },
+          }],
+        },
+        {
+          seq: 1,
+          entryId: 'inc-fill-sheet0',
+          createdAt: 20,
+          source: 'auto_fill',
+          targetMessageIndex: 0,
+          aiFloor: 1,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{
+            kind: 'row_upsert',
+            sheetKey: 'sheet_0',
+            rowId: '2',
+            cells: ['2', '待重填增量木盾'],
+          }],
+        },
+      ],
+    };
+
+    const changed = purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(frame, new Set(['sheet_0']));
+    expect(changed).toBe(true);
+    // 增量日志应被裁剪
+    expect(frame.logEntries.find((e: any) => e.entryId === 'inc-fill-sheet0')).toBeUndefined();
+    // 降级基底及其进度摘要必须完整保留，确保范围前内容与重填失败后的恢复不受损
+    const fallbackEntry = frame.logEntries.find((e: any) => e.entryId === 'downgraded-checkpoint-fallback');
+    expect(fallbackEntry).toBeDefined();
+    expect(fallbackEntry.operations).toHaveLength(1);
+    expect(fallbackEntry.operations[0].kind).toBe('data_replace');
+    expect(fallbackEntry.operations[0].reason).toBe('checkpoint_fallback');
+    expect(fallbackEntry.operations[0].data.sheet_0).toEqual(fallbackSheet0);
+    expect(fallbackEntry.operations[0].data.sheet_1).toEqual(fallbackSheet1);
+    expect(fallbackEntry.checkpointScheduleSummary).toEqual({
+      sheet_0: { lastFilledAiFloor: 1 },
+      sheet_1: { lastFilledAiFloor: 1 },
+    });
+  });
+});

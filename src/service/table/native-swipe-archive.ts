@@ -133,11 +133,47 @@ export function computeSwipeFingerprint_ACU(chat: any[], isolationKey: string): 
   return getTableDataFingerprint_ACU(readSwipeFrames_ACU(chat, isolationKey).map(tag => stripSwipeVectorMirror_ACU(tag)));
 }
 
+function isArchiveMigratedHiddenTimelineEvents_ACU(tag: SwipeTag_ACU): boolean {
+  const events = tag.storageFrame?.sheetTimelineEvents;
+  if (!events || events.length === 0) return true;
+  return events.every(event => (
+    event?.checkpoint?.reason === 'integrity_repair'
+    && event?.checkpoint?.timeline?.kind === 'sheet_hide'
+    && event?.checkpoint?.timeline?.afterSeq === 0
+  ));
+}
+
+/** 精确识别当前 storageFrame.checkpoint 本身是否由「以当前表格建立新存档」创建（不依赖 recoveryBackup 兜底）。 */
+export function isCurrentTableArchiveTag_ACU(tag: SwipeTag_ACU | null | undefined): boolean {
+  if (!tag || !isV2TagData_ACU(tag)) return false;
+  const { checkpoint, perSheetCheckpoints, manualRefillProgress } = tag.storageFrame;
+  if (manualRefillProgress || checkpoint?.manualRefillProgress
+    || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return false;
+  if (checkpoint?.kind !== 'full' || checkpoint.reason !== 'integrity_repair') return false;
+  if (checkpoint.archiveProvenance?.kind !== 'current_table_archive') return false;
+  if (Object.keys(perSheetCheckpoints || {}).length > 0) return false;
+  return isArchiveMigratedHiddenTimelineEvents_ACU(tag);
+}
+
 /** Remove reply-local edits while keeping storage anchors needed by the normal fill path. */
 export function rollTailTag_ACU(tag: SwipeTag_ACU | null): SwipeTag_ACU | null | undefined {
   if (!tag) return null;
   if (!isV2TagData_ACU(tag) || tag.storageFrame.manualRefillProgress || tag.storageFrame.checkpoint?.manualRefillProgress
-    || tag.storageFrame.sheetTimelineEvents?.length || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return undefined;
+    || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return undefined;
+  if (isCurrentTableArchiveTag_ACU(tag)) {
+    const { checkpoint, sheetTimelineEvents, logEntries } = tag.storageFrame;
+    return {
+      ...tag,
+      storageFrame: {
+        version: 2,
+        logEntries: [],
+        checkpoint,
+        ...(sheetTimelineEvents?.length ? { sheetTimelineEvents: structuredClone(sheetTimelineEvents) } : {}),
+        headRevision: logEntries[0] ? logEntries[0].parentRevision : tag.storageFrame.headRevision,
+      },
+    };
+  }
+  if (tag.storageFrame.sheetTimelineEvents?.length) return undefined;
   const { checkpoint, perSheetCheckpoints, summaryVectorIndexFrame, logEntries } = tag.storageFrame;
   if (checkpoint?.kind === 'full' && checkpoint.reason === 'compaction') return undefined;
   const initialFill = checkpoint?.kind === 'full' && checkpoint.reason === 'init'

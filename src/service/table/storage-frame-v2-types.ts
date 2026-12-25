@@ -224,6 +224,11 @@ export interface TableCheckpointV2_ACU {
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   migrationProvenance?: TableMigrationProvenanceV1_ACU;
   fallbackProvenance?: ManualRefillTemplateRootProvenanceV1_ACU;
+  /** 「以当前表格建立新存档」来源标记（可选字段，不含业务数据，旧版本自动忽略）。 */
+  archiveProvenance?: {
+    version: 1;
+    kind: 'current_table_archive';
+  };
 }
 
 /** 同一 V2 frame 内的单表恢复基底；不承担 mate 或其他根级元数据。 */
@@ -531,6 +536,8 @@ export interface TableMutationLogEntryV2_ACU extends TableMutationEventV2_ACU {
   parentRevision?: string | null;
   commitRevision?: string;
   writeSet?: TableMutationWriteSetV2_ACU;
+  /** full checkpoint 降级为 checkpoint_fallback 时附带保留的原进度与导入起算基线（可选字段，旧版自动忽略）。 */
+  checkpointScheduleSummary?: Record<string, TableCheckpointScheduleSummaryV2_ACU>;
 }
 
 /**
@@ -564,12 +571,17 @@ export interface TableMigrationAuditBackupV1_ACU {
 export interface TableV2RecoveryBackup_ACU {
   version: 1;
   createdAt: number;
-  recoveryKind: 'repaired_full_checkpoint' | 'confirmed_orphan_data_replace' | 'temporary_template_baseline_upgrade' | 'temporary_sheet_anchor_convergence' | 'relocated_checkpoint_discarded_prefix' | 'manual_catch_up_provisional_bridge' | 'redundant_full_checkpoint_convergence' | 'demoted_template_only_root' | 'restored_from_recovery_backup' | 'compat_tolerant_replay_fixation' | 'rebuilt_full_checkpoint_from_manual_refill';
+  recoveryKind: 'repaired_full_checkpoint' | 'confirmed_orphan_data_replace' | 'temporary_template_baseline_upgrade' | 'temporary_sheet_anchor_convergence' | 'relocated_checkpoint_discarded_prefix' | 'manual_catch_up_provisional_bridge' | 'redundant_full_checkpoint_convergence' | 'demoted_template_only_root' | 'restored_from_recovery_backup' | 'compat_tolerant_replay_fixation' | 'rebuilt_full_checkpoint_from_manual_refill' | 'current_table_archive';
   sourceMessageIndex: number | null;
   failedMessageIndex?: number;
   failedSeq?: number;
   failure?: string;
-  storageFrame: TableStorageFrameV2_ACU;
+  /** 原始 V2 storageFrame；若该楼层仅携带旧过渡根（无 storageFrame），可省略此字段。 */
+  storageFrame?: TableStorageFrameV2_ACU;
+  /** 移除旧过渡根前保留的 SPv7.9 过渡根备份（可选字段，旧版本自动忽略）。 */
+  spv79TransitionCheckpoint?: Spv79TransitionCheckpointV1_ACU;
+  /** 移除旧过渡根前保留的兼容过渡根备份（可选字段，旧版本自动忽略）。 */
+  compatTransitionCheckpoint?: CompatTransitionCheckpointV1_ACU;
   /** 将错误落在较晚楼层的 full checkpoint 前移时，被 replay 忽略的前缀证据。 */
   discardedPrefixFrames?: Array<{
     messageIndex: number;

@@ -1,6 +1,8 @@
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
-import { hasLegacyTopLevelTableData_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
+import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
 import { deriveSheetLifecycleFromFramesV2_ACU } from './storage-frame-v2-replay';
+import { inspectIsolatedDataContainer_ACU, resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
+import { isEntryAfterSpv79TransitionCutoff_ACU, isFrameArtifactAfterSpv79TransitionCutoff_ACU } from './compat-transition-checkpoint';
 import type { TableStorageFrameV2_ACU } from './storage-frame-v2-types';
 import { settings_ACU } from '../runtime/state-manager';
 
@@ -83,31 +85,55 @@ function sheetIsMalformed_ACU(sheet: unknown): boolean {
 }
 
 /**
- * 遍历 chat 中该 isolationKey 的全部 V2 frame，返回是否含有任何实质表格内容。
- * 任一帧结构无法解析（logEntries 非数组 / checkpoint 结构损坏）时返回 blocked 信号。
+ * 从当前回放根（resolveV2ReplayRoot_ACU）起遍历 chat 中该 isolationKey 的 V2 frame，
+ * 返回是否含有任何实质表格内容，或根及之后是否存在结构损坏。
+ * 回放根之前早已被覆盖的坏记录不再直接阻断模板切换（与回放/生命周期派生/历史证据扫描保持同一边界）。
  */
 function scanFramesForSubstantialContent_ACU(
   chat: any[],
   isolationKey: string,
 ): { substantial: boolean; corrupt: boolean } {
+  const { transitionRef, rootMessageIndex } = resolveV2ReplayRoot_ACU(chat, isolationKey);
   let substantial = false;
-  for (const message of chat) {
+  if (transitionRef && checkpointDataHasDataRows_ACU(transitionRef.checkpoint.data)) {
+    substantial = true;
+  }
+  const startIndex = Math.max(0, rootMessageIndex);
+  for (let messageIndex = startIndex; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
     if (!message || message.is_user) continue;
+    const containerInspection = inspectIsolatedDataContainer_ACU(message);
+    if (containerInspection.status === 'corrupt') {
+      return { substantial: false, corrupt: true };
+    }
     const tagData = readIsolatedTagData_ACU(message, isolationKey);
     if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) continue;
+    const isTransitionCutoffMessage = Boolean(
+      transitionRef && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(messageIndex, transitionRef.checkpoint),
+    );
     // V2 痕迹但结构无法解析：携带 _acu_storage_version:2 或 storageFrame 却非合法 V2 frame
     // 属于损坏的存储痕迹，绝不能当作 pristine（否则会在删除/切换时覆盖真实数据）。
     if (!isV2TagData_ACU(tagData)) {
-      const hasV2Trace = (tagData as any)._acu_storage_version === 2
+      if (isTransitionCutoffMessage) continue;
+      const hasV2Trace = hasV2TableHistoryEvidence_ACU(tagData)
         || (tagData as any).storageFrame !== undefined;
       if (hasV2Trace) return { substantial: false, corrupt: true };
       continue;
     }
     const frame = tagData.storageFrame as TableStorageFrameV2_ACU;
-    if (!Array.isArray(frame.logEntries)) return { substantial: false, corrupt: true };
+    if (!Array.isArray(frame.logEntries)) {
+      if (isTransitionCutoffMessage) continue;
+      return { substantial: false, corrupt: true };
+    }
+    if (isTransitionCutoffMessage) {
+      if (frame.logEntries.some(entry => Number.isInteger((entry as any)?.seq)
+        && isEntryAfterSpv79TransitionCutoff_ACU(messageIndex, (entry as any).seq, transitionRef!.checkpoint))) {
+        substantial = true;
+      }
+      continue;
+    }
     if (frame.logEntries.length > 0) {
       substantial = true;
-      continue;
     }
     if (frame.checkpoint !== undefined && frame.checkpoint !== null) {
       if (!isObjectRecord_ACU(frame.checkpoint)) return { substantial: false, corrupt: true };

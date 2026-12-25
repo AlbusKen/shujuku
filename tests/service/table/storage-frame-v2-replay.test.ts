@@ -13,7 +13,7 @@ vi.mock('../../../src/shared/utils', async () => {
   return { ...actual, logWarn_ACU: mockLogWarn };
 });
 
-import { applyTableOperationV2_ACU, applyTablePatchV2_ACU, clearLiveReplayCache_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, flushPendingCompatTransitionFixations_ACU, loadTableStateFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, loadTableStatesAtBoundariesFromFramesV2Detailed_ACU, V2ReplayAbortedError_ACU } from '../../../src/service/table/storage-frame-v2-replay';
+import { applyTableOperationV2_ACU, applyTablePatchV2_ACU, clearLiveReplayCache_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, flushPendingCompatTransitionFixations_ACU, loadTableStateFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, loadTableStatesAtBoundariesFromFramesV2Detailed_ACU, replayWithLegacyTolerances_ACU, V2ReplayAbortedError_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 import { buildSheetSchemaMigrationOperation_ACU, buildSheetSchemaMigrationOperationV2_ACU } from '../../../src/service/table/table-schema-migration';
 import { applySqlEditsToTableDataSnapshot_ACU } from '../../../src/service/table/sql-table-service';
 import { _set_independentTableStates_ACU, independentTableStates_ACU } from '../../../src/service/runtime/state-manager';
@@ -3925,7 +3925,9 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     }];
 
     await expect(loadTableStateFromFramesV2_ACU(chat, '')).rejects.toThrow('非法 timeline');
-    expect(() => collectScheduleSummaryFromFramesV2_ACU(chat, '')).toThrow('非法 timeline');
+    // 缺口 3：进度收集遇坏帧不中断，跳过损坏的 perSheetCheckpoints 并记录告警（严格回放仍 fail-closed）
+    expect(() => collectScheduleSummaryFromFramesV2_ACU(chat, '')).not.toThrow();
+    expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('collectScheduleSummaryFromFramesV2 跳过损坏'));
   });
 
   it('per-sheet checkpoint 的合法 map key 覆盖冲突 sheetKey，state 与 schedule 使用同一物理归属', async () => {
@@ -4030,9 +4032,9 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     await expect(loadTableStateFromFramesV2_ACU(chat, '')).rejects.toThrow(
       'sheetKey=sheet_legacy, messageIndex=0',
     );
-    expect(() => collectScheduleSummaryFromFramesV2_ACU(chat, '')).toThrow(
-      'sheetKey=sheet_legacy, messageIndex=0',
-    );
+    // 缺口 3：进度收集遇坏帧不中断，跳过损坏的 perSheetCheckpoints 并记录告警（严格回放仍 fail-closed）
+    expect(() => collectScheduleSummaryFromFramesV2_ACU(chat, '')).not.toThrow();
+    expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('collectScheduleSummaryFromFramesV2 跳过损坏'));
   });
 
 
@@ -6507,5 +6509,170 @@ describe('onEntryApplied', () => {
     });
     expect(result?.data.sheet_0.content.map((row: any[]) => row[1])).toEqual(['name', '铁剑', '木盾']);
     expect(observed).toEqual([{ entryId: 'add-row', names: ['铁剑', '木盾'] }]);
+  });
+
+  it('缺口 2：replayWithLegacyTolerances_ACU 支持无 full checkpoint 时以 data_replace 替换锚点作为基底并保留同帧 afterSeq>=anchorSeq 事件', async () => {
+    const baseData = makeCheckpointData();
+    baseData.sheet_hidden = {
+      uid: 'hidden',
+      name: '休眠表',
+      content: [['row_id', 'val'], ['1', '封存']],
+      sourceData: {},
+      updateConfig: {},
+      exportConfig: {},
+      orderNo: 1,
+    };
+    const chat = [
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [
+                {
+                  seq: 0,
+                  entryId: 'downgraded-anchor',
+                  createdAt: 1,
+                  source: 'system',
+                  targetMessageIndex: 0,
+                  aiFloor: 1,
+                  filledSheetKeys: ['sheet_0'],
+                  changedSheetKeys: ['sheet_0'],
+                  groupKeys: [],
+                  operations: [{ kind: 'data_replace', data: baseData, reason: 'checkpoint_fallback' }],
+                },
+              ],
+              sheetTimelineEvents: [{
+                ordinal: 0,
+                checkpoint: {
+                  kind: 'sheet_full',
+                  createdAt: 2,
+                  reason: 'schema_change',
+                  sheetKey: 'sheet_hidden',
+                  data: baseData.sheet_hidden,
+                  timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+                },
+              }],
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1,
+                entryId: 'legacy-op-after-anchor',
+                createdAt: 3,
+                source: 'manual_fill',
+                targetMessageIndex: 1,
+                aiFloor: 2,
+                filledSheetKeys: ['sheet_0'],
+                changedSheetKeys: ['sheet_0'],
+                groupKeys: [],
+                operations: [
+                  { kind: 'meta_update', sheetKey: 'sheet_0', meta: { sourceData: { ddl: 'CREATE TABLE inv (row_id INTEGER PRIMARY KEY, name TEXT);' } } },
+                  { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '兼容新增'] },
+                ],
+              }],
+            },
+          },
+        },
+      },
+    ];
+
+    const tolerant = await replayWithLegacyTolerances_ACU(chat, '');
+    expect(tolerant.data.sheet_0.content).toEqual([['row_id', 'name'], ['1', '铁剑'], ['2', '兼容新增']]);
+    expect(tolerant.data.sheet_hidden).toBeUndefined();
+    expect(tolerant.cutoff).toEqual({ messageIndex: 1, seq: 1, operationIndex: 1 });
+  });
+
+  it('缺口 3：collectScheduleSummaryFromFramesV2_ACU 遇到坏 perSheetCheckpoints、坏 sheetTimelineEvents 或含空元素的 logEntries 不中断并保留有效进度', () => {
+    const chat = [
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: {
+                kind: 'full',
+                createdAt: 1,
+                reason: 'import',
+                data: makeCheckpointData(),
+                scheduleSummary: { sheet_0: { lastImportBaselineAiFloor: 1 } },
+              },
+              // 即使根帧自身的 perSheetCheckpoints 畸形，也不应中断导入基线收集
+              perSheetCheckpoints: 'broken-root-map',
+              logEntries: [],
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              sheetTimelineEvents: [{ ordinal: -1, checkpoint: null }],
+              logEntries: [
+                null,
+                {
+                  seq: 1,
+                  entryId: 'valid-entry-beside-bad',
+                  createdAt: 2,
+                  source: 'manual_fill',
+                  targetMessageIndex: 1,
+                  aiFloor: 2,
+                  filledSheetKeys: ['sheet_0'],
+                  changedSheetKeys: [],
+                  groupKeys: [],
+                  operations: [],
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        is_user: false,
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1,
+                entryId: 'later-good',
+                createdAt: 3,
+                source: 'auto_fill',
+                targetMessageIndex: 2,
+                aiFloor: 3,
+                filledSheetKeys: ['sheet_0'],
+                changedSheetKeys: ['sheet_0'],
+                groupKeys: [],
+                operations: [],
+              }],
+            },
+          },
+        },
+      },
+    ];
+
+    const summary = collectScheduleSummaryFromFramesV2_ACU(chat, '');
+    expect(summary.sheet_0).toEqual({
+      lastImportBaselineAiFloor: 1,
+      lastFilledAiFloor: 3,
+      lastChangedAiFloor: 3,
+    });
   });
 });

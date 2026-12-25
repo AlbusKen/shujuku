@@ -3,7 +3,7 @@ import { inspectTailSwipe_ACU, readTailSwipe_ACU, type TailSwipeIssue_ACU } from
 import { cloneIsolatedData_ACU, NATIVE_SWIPE_TABLE_FIELD_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { FlightModeState_ACU } from '../../shared/models/flight-mode-model';
 import { bumpTableReplayGeneration_ACU } from '../../shared/table-replay-generation';
-import { logDebug_ACU } from '../../shared/utils';
+import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { getActiveChatStorageIdentity_ACU } from '../chat/chat-service';
 import {
   getCurrentFlightModeState_ACU,
@@ -16,6 +16,7 @@ import {
   applyNativeSwipeStatePatches_ACU,
   computeSwipeFingerprint_ACU,
   hasSwipeFrame_ACU,
+  isCurrentTableArchiveTag_ACU,
   normalizeSwipeHiddenRowIds_ACU,
   planNativeSwipeStateReconcileForBodyEdit_ACU,
   readSwipeArchive_ACU,
@@ -34,6 +35,9 @@ import {
 import { hasRuntimeOnlyPendingSheets_ACU } from './runtime-only-pending-state';
 import { getCurrentStorageMode } from './storage-mode';
 import { loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
+import { appendFrameSheetTimelineEvents_ACU } from './storage-frame-v2-sheet-events';
+import type { TableStorageFrameV2_ACU } from './storage-frame-v2-types';
+import { buildCurrentTableArchivePreTailBaseFrame_ACU } from './table-v2-recovery-service';
 import { resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
 import type { TableFillChatView_ACU } from './table-fill-request-guard';
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
@@ -380,6 +384,9 @@ export function readDeletedReplyRollback_ACU(
 
   // 非多候选归档（如单候选绑定）或 activeBody 不匹配时，沿用严格回滚视图判定。
   if (!archive || !activeEntry) {
+    // 未切换过的「以当前表格建立新存档」末楼交由 checkpoint-delete-guard 实时重放幸存前缀，
+    // 避免同步回滚路径保留末楼自身增量。
+    if (isCurrentTableArchiveTag_ACU(readIsolatedTagData_ACU(deleted, isolationKey))) return null;
     const view = resolveRollView(before, index, isolationKey, selected.swipes);
     if (typeof view === 'string' || view.activeBody !== selected.body) return null;
     if (view.flightMode.enabled && (
@@ -551,6 +558,48 @@ async function resolveFlightBaseHiddenRowIds(
   return { ok: true, baseHiddenRowIds: [...(view.liveHiddenRowIds ?? [])] };
 }
 
+/**
+ * 对「以当前表格建立新存档」产生的末楼存档，每次重新生成时基于已回退早楼改动的 view.detached
+ * 实时重放幸存前缀 [0 .. index-1] 构造上一楼基底帧；
+ * 前缀无法可信读出时保留整份存档并告警，不写额外兜底标记，下次照样再试。
+ */
+async function resolveRollViewWithLiveArchivePrefix_ACU(
+  chat: any[], index: number, isolationKey: string, swipes: string[], solePreviousCandidate?: string,
+) {
+  const view = resolveRollView(chat, index, isolationKey, swipes, solePreviousCandidate);
+  if (typeof view === 'string') return view;
+  const baseCandidateTag = view.archive ? view.archive.base[index] : view.tag;
+  if (!isCurrentTableArchiveTag_ACU(baseCandidateTag)) return view;
+
+  const preTail = await buildCurrentTableArchivePreTailBaseFrame_ACU(view.detached, isolationKey, index - 1, {
+    activateAtMessageIndex: index,
+  });
+  let rollBaseTag: Tag;
+  if (preTail.ok) {
+    const rollBaseFrame: TableStorageFrameV2_ACU = {
+      version: 2,
+      checkpoint: preTail.fullCheckpoint,
+      logEntries: [],
+    };
+    appendFrameSheetTimelineEvents_ACU(rollBaseFrame, preTail.hiddenCheckpoints);
+    rollBaseTag = {
+      ...baseCandidateTag,
+      storageFrame: rollBaseFrame,
+    };
+  } else {
+    const preTailReason = 'reason' in preTail ? preTail.reason : 'unknown';
+    logWarn_ACU('[Swipe] 新存档上一楼状态无法可信读出，重新生成将保留当前存档基底以免丢失数据。', {
+      reason: preTailReason,
+    });
+    rollBaseTag = structuredClone(view.base[index]!) as Tag;
+  }
+  const base = { ...view.base, [index]: rollBaseTag };
+  const detached = withFrames(chat, isolationKey, base);
+  const mode = storageMode(detached, isolationKey);
+  if (mode === 'legacy-v1') return 'unsupported_checkpoint_legacy' as const;
+  return { ...view, base, detached, mode };
+}
+
 /** Read the same roll view before the new candidate body exists, including flight-mode hidden rows if enabled. */
 export async function readNativeSwipeWorldbookProjection_ACU(
   intent: NativeSwipeTableIntent_ACU, chatKey: string, isolationKey: string, assertCurrent: () => void,
@@ -561,7 +610,8 @@ export async function readNativeSwipeWorldbookProjection_ACU(
   if (!selection || selection.message !== intent.message || selection.slot !== intent.slot
     || selection.slot !== selection.swipes.length) throw new DOMException('Swipe 候选已变更。', 'AbortError');
   if (hasRuntimeOnlyPendingSheets_ACU({ chatKey, isolationKey })) throw new Error('当前表格有未保存的改动。');
-  const view = resolveRollView(chat, intent.index, isolationKey, selection.swipes, intent.slot === 1 ? intent.previousBody : undefined);
+  const view = await resolveRollViewWithLiveArchivePrefix_ACU(chat, intent.index, isolationKey, selection.swipes, intent.slot === 1 ? intent.previousBody : undefined);
+  assertCurrent();
   if (typeof view === 'string') throw new Error(`无法确认 Swipe 前的表格基底：${describeNativeSwipeUnsupported_ACU(view)}`);
   let baseData: Record<string, any> = {};
   if (view.mode !== 'empty') {
@@ -718,15 +768,15 @@ export async function registerNativeSwipeTableCandidate_ACU(
   if (!target || target.message !== intent.message) return 'unchanged';
   const { body, swipes } = target;
   const { isolationKey } = scope;
-  const view = resolveRollView(target.chat, index, isolationKey, swipes, intent.slot === 1 ? intent.previousBody : undefined);
+  const view = await resolveRollViewWithLiveArchivePrefix_ACU(target.chat, index, isolationKey, swipes, intent.slot === 1 ? intent.previousBody : undefined);
   if (typeof view === 'string') return view;
   const {
     previousArchive, archive, liveFingerprint, tag, activeBody, base, detached,
     flightMode, liveHiddenRowIds,
   } = view;
   if (activeBody === body) return 'unsupported_candidate_already_registered';
-
   const assertBase = () => assertUnchanged(target, isolationKey, previousArchive, liveFingerprint, liveHiddenRowIds);
+  assertBase();
   let baseHiddenRowIds: string[] | undefined;
   if (flightMode.enabled) {
     let baseData: Record<string, any> | null = {};

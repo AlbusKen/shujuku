@@ -63,6 +63,7 @@ export interface BuildCanonicalFullCheckpointOptions_ACU {
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   migrationProvenance?: TableMigrationProvenanceV1_ACU;
   fallbackProvenance?: ManualRefillTemplateRootProvenanceV1_ACU;
+  archiveProvenance?: TableCheckpointV2_ACU['archiveProvenance'];
   context?: CanonicalCheckpointValidationContext_ACU;
 }
 
@@ -79,6 +80,7 @@ export function buildCanonicalFullCheckpoint_ACU(
     ...(options.manualRefillProgress ? { manualRefillProgress: deepClone_ACU(options.manualRefillProgress) } : {}),
     ...(options.migrationProvenance ? { migrationProvenance: deepClone_ACU(options.migrationProvenance) } : {}),
     ...(options.fallbackProvenance ? { fallbackProvenance: deepClone_ACU(options.fallbackProvenance) } : {}),
+    ...(options.archiveProvenance ? { archiveProvenance: deepClone_ACU(options.archiveProvenance) } : {}),
   };
   return validateCandidate_ACU(checkpoint, { ...options.context, reason: options.reason });
 }
