@@ -101,3 +101,17 @@ export function chatOperationScopeMatches_ACU(
 
   return true;
 }
+
+let lastMergeScopeChanged_ACU = false;
+
+/** 记录最近一次表格合并是否因聊天/隔离作用域切换而提前停止（用于区分“已切换聊天”与“没有表格”）。 */
+export function markLastMergeScopeChanged_ACU(changed: boolean): void {
+  lastMergeScopeChanged_ACU = changed;
+}
+
+/** 读取并清空最近一次表格合并因作用域切换而提前停止的结构化标记。 */
+export function consumeLastMergeScopeChanged_ACU(): boolean {
+  const changed = lastMergeScopeChanged_ACU;
+  lastMergeScopeChanged_ACU = false;
+  return changed;
+}

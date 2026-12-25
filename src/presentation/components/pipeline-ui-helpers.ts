@@ -28,6 +28,10 @@ export async function refreshMergedDataAndNotifyWithUI_ACU(
     { skipNotify = false, notifyMeta, awaitFrontendReadback = true }: { skipNotify?: boolean; notifyMeta?: { persisted?: boolean }; awaitFrontendReadback?: boolean } = {},
 ) {
     const result = await refreshMergedDataAndNotify_ACU();
+    if ((result as { scopeChanged?: boolean } | null)?.scopeChanged) {
+        logDebug_ACU('Skipped UI refresh and table update notification because chat scope changed during merge.');
+        return result;
+    }
 
     // 1. 通知前端 (iframe context)；notifyMeta.persisted=false 表示本次更新未写入聊天持久化（S2-1）
     let didNotifyFrontend = false;

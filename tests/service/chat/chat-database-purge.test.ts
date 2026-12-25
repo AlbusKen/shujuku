@@ -413,5 +413,28 @@ describe('purgeCurrentChatDatabaseState_ACU', () => {
       expect(mocks.restoreMetadata).not.toHaveBeenCalled();
       expect(sharedChat).toEqual(newChatSnapshot);
     });
+
+    it('B3 复核：回落全局模板加载返回期间切到新聊天时，不重载新聊天 SQLite 也不广播模板变更', async () => {
+      const sharedChat: any[] = [{
+        is_user: false,
+        name: '艾莉丝',
+        mes: '原聊天首楼',
+        TavernDB_ACU_Data: { sheet_0: {} },
+      }];
+      mocks.chat = sharedChat;
+      mocks.sqliteMode.mockReturnValue(true);
+      mocks.loadOrCreate.mockImplementationOnce(async () => {
+        mocks.chatIdentity = 'chat-2';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', mes: '新聊天首楼' });
+        return { loaded: false, source: 'empty', scopeChanged: true };
+      });
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(true);
+      expect(result.cleanupWarnings?.join(' ')).toContain('聊天已切换');
+      expect(mocks.reloadProvider).not.toHaveBeenCalled();
+      expect(mocks.notifyTemplate).not.toHaveBeenCalled();
+    });
   });
 });

@@ -184,6 +184,7 @@ vi.mock('../../../src/data/gateways/host-state-gateway', () => ({
 }));
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
+  getChatArray_ACU: vi.fn(() => mockAllChatMessages.value),
   getChatLength_ACU: mockGetChatLength,
 }));
 

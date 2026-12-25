@@ -299,14 +299,14 @@ async function initializeStorageProvider_ACU(mode: StorageMode, epoch: number): 
   setRuntimeHealth_ACU({ status: 'loading', expectedMode: mode, activeMode: currentProvider?.mode ?? null });
   logDebug_ACU(`[StorageStrategy] 初始化 Provider: ${mode}`);
 
-  let result: { loaded: boolean; source: 'merged' | 'initialized' | 'empty'; error?: string };
+  let result: { loaded: boolean; source: 'merged' | 'initialized' | 'empty'; scopeChanged?: boolean; error?: string };
   let nextProvider: ITableStorageProvider | null = null;
   try {
     nextProvider = createProvider(mode);
     result = await loadProviderForCurrentChat_ACU(nextProvider, mode);
     logDebug_ACU(`[StorageStrategy] 数据加载完成: loaded=${result.loaded}, source=${result.source}`);
 
-    if (epoch !== initializationEpoch_ACU) {
+    if (epoch !== initializationEpoch_ACU || result.scopeChanged) {
       nextProvider.dispose();
       return { ok: false, degraded: false, source: result.source, failureCode: 'stale_load_discarded' };
     }
@@ -380,6 +380,12 @@ export async function switchStorageMode(mode: StorageMode): Promise<void> {
     nextProvider = createProvider(mode);
     const result = await loadProviderForCurrentChat_ACU(nextProvider, mode);
     logDebug_ACU(`[StorageStrategy] 切换完成: loaded=${result.loaded}, source=${result.source}`);
+
+    if (result.scopeChanged) {
+      nextProvider.dispose();
+      nextProvider = null;
+      return;
+    }
 
     if (mode === 'sqlite') {
       const failure = evaluateProviderPublishFailure_ACU(result, nextProvider, 'provider_not_ready_after_switch');
@@ -638,10 +644,13 @@ function createProvider(mode: StorageMode): ITableStorageProvider {
 async function loadProviderForCurrentChat_ACU(
   provider: ITableStorageProvider,
   mode: StorageMode,
-): Promise<{ loaded: boolean; source: 'merged' | 'initialized' | 'empty'; error?: string }> {
+): Promise<{ loaded: boolean; source: 'merged' | 'initialized' | 'empty'; scopeChanged?: boolean; error?: string }> {
   if (mode !== 'sqlite') return provider.loadFromChat();
 
   const replay = await loadOrCreateJsonTableFromChatHistory_ACU();
+  if (replay.scopeChanged) {
+    return { loaded: false, source: 'empty', scopeChanged: true };
+  }
   if (typeof provider.loadFromData !== 'function') {
     throw new Error('[StorageStrategy] SQLite provider 未实现 canonical snapshot hydrate。');
   }

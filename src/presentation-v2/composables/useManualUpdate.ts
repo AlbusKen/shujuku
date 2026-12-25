@@ -602,6 +602,9 @@ export function useManualUpdate(): ManualUpdateState {
         });
       }
       const result = await refreshMergedDataAndNotify_ACU();
+      if ((result as { scopeChanged?: boolean } | null)?.scopeChanged) {
+        return;
+      }
       refresh();
       notifyTableDataUpdated_ACU({ reason: 'catch_up_sync_retry', persisted: true });
       if (result.degraded) {

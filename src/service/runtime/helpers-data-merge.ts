@@ -5,7 +5,7 @@
 import { deriveTemplatePresetNameForImport_ACU } from '../../shared/template-preset-utils';
 import { TABLE_ORDER_FIELD_ACU } from '../../shared/constants';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, independentTableStates_ACU, settings_ACU, suppressWorldbookInjectionInGreeting_ACU, _set_suppressWorldbookInjectionInGreeting_ACU, _set_currentJsonTableData_ACU } from './state-manager';
-import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from './chat-operation-scope';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, consumeLastMergeScopeChanged_ACU, markLastMergeScopeChanged_ACU } from './chat-operation-scope';
 import { isSqliteMode } from '../table/storage-mode';
 import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
 import { applyTemplateScopeForCurrentChat_ACU, saveSettings_ACU } from '../settings/settings-service';
@@ -574,6 +574,8 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
       return warnings;
   }
 
+  export { consumeLastMergeScopeChanged_ACU };
+
   // ── 源带行表清单（sheetKey → 规范化显示名）──
   // legacy 合并在每个原始读取点、任何过滤之前登记"源里实际存在真实数据行的表"。
   // 迁移破坏保险闸消费该清单做逐表比对：清单与合并读取同源，闸门不再独立扫描，
@@ -614,6 +616,7 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
 
 
   export async function mergeAllIndependentTables_ACU() {
+      markLastMergeScopeChanged_ACU(false);
       const chat = getChatArray_ACU();
       if (!chat || chat.length === 0) {
           logDebug_ACU('Cannot merge data: Chat history is empty.');
@@ -672,6 +675,7 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
           const mergedLegacyData = await mergeAllIndependentTablesLegacyV1_ACU();
           const sourceInventory = consumeLastMergeSourceInventory_ACU();
           if (!isScopeCurrent()) {
+              markLastMergeScopeChanged_ACU(true);
               logWarn_ACU('[TableStorage] 旧存储合并期间当前聊天或隔离标识已切换，已放弃返回原聊天数据。');
               return null;
           }
@@ -687,6 +691,7 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
                   sourceInventory,
               });
               if (migrationResult.scopeChanged || !isScopeCurrent()) {
+                  markLastMergeScopeChanged_ACU(true);
                   const committed = Boolean(migrationResult.committedToOriginalChat || migrationResult.migrated);
                   logWarn_ACU(
                       committed
@@ -715,6 +720,7 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
               return migrateContentNullToRowId(migrationResult.data);
           } catch (migrationError) {
               if (!isScopeCurrent()) {
+                  markLastMergeScopeChanged_ACU(true);
                   logWarn_ACU('[TableStorage] 旧存储迁移异常返回时当前聊天或隔离标识已切换，已放弃将原聊天数据返回给当前聊天。');
                   return null;
               }

@@ -541,7 +541,7 @@ describe('ensureLegacyStorageMigratedBeforeWrite_ACU pristine identity', () => {
       const result = await ensureLegacyStorageMigratedBeforeWrite_ACU('processUpdatesBatch', { pinPristineIdentity: true });
 
       expect(result.success).toBe(false);
-      expect(result.identityPinned).not.toBe(true);
+      expect(result.identityPinned).toBe(true);
       expect(result.error).toContain('切换');
     } finally {
       _set_SillyTavern_API_ACU(undefined);
@@ -983,5 +983,34 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
 
     expect(result.loaded).toBe(false);
     expect(result.error).toBeDefined();
+  });
+
+  it('B3 复核：initializeJsonTableInChatHistory 等待指导表种子期间切到聊天 B 时，不覆盖 B 运行时也不删 B 的世界书条目', async () => {
+    let hostChatId = 'chat-A';
+    _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+    try {
+      const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '空聊天 A' }];
+      const chatBRuntime = { sheet_b: { name: 'B聊天表', content: [['row_id', '值'], ['1', '保留']] } };
+      mockGetChatArray.mockReturnValue(sharedChat);
+      mockMergeAllIndependentTables.mockResolvedValue(null);
+      mockParseTableTemplateJson.mockReturnValue({
+        sheet_tpl: { name: '模板表', content: [['row_id', '列1']] },
+      });
+      mockEnsureChatSheetGuideSeeded.mockImplementationOnce(async () => {
+        hostChatId = 'chat-B';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', send_date: '2', mes: '聊天 B' });
+        mockCurrentJsonTableDataRef.value = chatBRuntime;
+        return { sheet_tpl: { name: '模板表', content: [['row_id', '列1']], seedRows: [['1', '种子']] } };
+      });
+
+      const result = await loadOrCreateJsonTableFromChatHistory_ACU();
+
+      expect(result).toEqual({ loaded: false, source: 'empty', scopeChanged: true });
+      expect(mockAttachSeedRows).not.toHaveBeenCalled();
+      expect(mockDeleteAllGeneratedEntries).not.toHaveBeenCalled();
+      expect(mockCurrentJsonTableDataRef.value).toBe(chatBRuntime);
+    } finally {
+      _set_SillyTavern_API_ACU(undefined);
+    }
   });
 });

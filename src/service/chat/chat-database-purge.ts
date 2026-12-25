@@ -417,12 +417,20 @@ function isImportProtectedComment_ACU(comment: unknown, importPrefix: string): b
  *   从模板初始化 header-only 结构到内存（不写聊天记录，pristine 保持）。
  * - 失败降级为警告，不推翻已成功的 purge。
  */
-async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(): Promise<string[]> {
+async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(
+    isStillOriginalChat?: () => boolean,
+): Promise<string[]> {
     try {
         const warnings: string[] = [];
         const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+        if (loadResult.scopeChanged || (isStillOriginalChat && !isStillOriginalChat())) {
+            return ['硬清空已完成，但回落全局模板期间聊天已切换，已跳过当前聊天 SQLite 重载与界面通知。'];
+        }
         if (isSqliteMode()) {
             const reloadResult = await reloadStorageProvider();
+            if (isStillOriginalChat && !isStillOriginalChat()) {
+                return ['硬清空已完成，但 SQLite 运行时重载期间聊天已切换，已跳过当前聊天界面通知。'];
+            }
             if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
                 const detail = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '运行时重载未完成或已降级';
                 logError_ACU(`[硬清空] SQLite 运行时重载失败或降级：${detail}`, reloadResult);
@@ -434,6 +442,9 @@ async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(): Promise<st
         }
         if (warnings.length > 0) {
             return warnings;
+        }
+        if (isStillOriginalChat && !isStillOriginalChat()) {
+            return ['硬清空已完成，但回落全局模板完成后聊天已切换，已跳过当前聊天界面通知。'];
         }
         logDebug_ACU('[硬清空] 运行时已回落为当前全局模板的 header-only 空结构（pristine）。');
         // S1-2：回落即模板运行时变更，广播给模板面板刷新名称/徽标/下拉（回落失败不广播）。
@@ -458,7 +469,7 @@ export async function purgeCurrentChatDatabaseState_ACU(): Promise<ChatDatabaseP
             ],
         };
     }
-    const rebuildWarnings = await rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU();
+    const rebuildWarnings = await rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(isStillOriginalChat);
     if (rebuildWarnings.length === 0) return result;
     return {
         ...result,
