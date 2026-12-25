@@ -36,7 +36,16 @@ import {
   resolveTableHistoryStateFromChat_ACU,
 } from '../../../service/table/table-history';
 import { isSqliteMode } from '../../../service/table/storage-mode';
-import { commitCurrentFloorTemplateChanges_ACU, commitCurrentFloorTemplateScopeOnly_ACU, demoteTemplateOnlyRootToScopeOnly_ACU } from '../../../service/table/storage-frame-v2-persist';
+import { commitCurrentFloorTemplateChanges_ACU, commitCurrentFloorTemplateScopeOnly_ACU, demoteTemplateOnlyRootToScopeOnly_ACU, isHistoryBlockEligibleForCurrentTableArchive_ACU } from '../../../service/table/storage-frame-v2-persist';
+import { loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU } from '../../../service/table/storage-frame-v2-replay';
+import {
+  createV2HistoryRewriteState_ACU,
+  decoratePostRewriteFailureError_ACU,
+  flushCurrentTableArchiveSuccessNotice_ACU,
+  formatCurrentTableArchiveBlockedMessage_ACU,
+  tryAutoEstablishCurrentTableArchive_ACU,
+  type V2HistoryRewriteState_ACU,
+} from '../../../service/table/table-v2-recovery-service';
 import { captureTableRuntimeRevisionForWriteSet_ACU } from '../../../service/table/table-write-transaction';
 import { preflightSchemaMigrations_ACU } from '../../../service/table/schema-migration-preflight';
 import { resolveTemplateSwitchMode_ACU } from '../../../service/table/template-switch-mode-resolver';
@@ -48,8 +57,10 @@ import {
   buildChatSheetGuideDataFromData_ACU,
   getChatSheetGuideDataForIsolationKey_ACU,
   getSortedSheetKeys_ACU,
+  materializeDataFromSheetGuide_ACU,
   sanitizeTemplateSnapshotForChat_ACU,
 } from '../../../service/template/chat-scope';
+import { projectV2ReplayDataForDisplay_ACU } from '../../../service/runtime/v2-display-projection';
 import { generateDDL, validateDDLTextAgainstHeaders_ACU } from '../../../data/sqlite/schema-mapper';
 import {
   applyTemplatePresetToCurrent_ACU,
@@ -58,6 +69,7 @@ import {
   upsertTemplatePreset_ACU,
 } from '../../../service/template/template-preset-service';
 import {
+  ensureExportConfigDefaults_ACU,
   ensureGlobalInjectionConfigDefaults_ACU,
   getGlobalInjectionConfigFromData_ACU,
   purgeSheetKeysFromChatHistoryHard_ACU,
@@ -72,6 +84,11 @@ import {
 } from '../../../service/visualizer/visualizer-data-ops';
 import { useToastStore } from '../../stores/toast-store';
 import { formatTemplateOperationError_ACU } from '../template-operation-error';
+import {
+  captureCurrentRecoveryScope_ACU,
+  currentRecoveryScopeMatches_ACU,
+  ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+} from '../useTemplateRecoveryGuard';
 import { useVisualizerStore, type VisualizerLockDraft, type VisualizerSaveTarget } from '../../stores/visualizer-store';
 
 export interface VisualizerSaveInteractions {
@@ -101,7 +118,15 @@ export interface VisualizerDestructiveSchemaChangeSummary {
 type GlobalTemplateSaveResult =
   | { status: 'saved'; presetName: string }
   | { status: 'unchanged' }
-  | { status: 'cancelled' };
+  | { status: 'cancelled' }
+  | { status: 'draft_changed' }
+  | {
+    status: 'scope_switched';
+    presetWritten: boolean;
+    presetName?: string;
+    applied: boolean;
+    originalChatChanged?: boolean;
+  };
 
 function cloneData<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
@@ -265,6 +290,11 @@ function prepareTemplateSheetsForCommit_ACU(
 async function saveGlobalTemplateSnapshot(
   orderedData: Record<string, any>,
   interactions: VisualizerSaveInteractions,
+  context: {
+    isScopeCurrent: () => boolean;
+    isDraftUnchanged: () => boolean;
+    rewriteState: V2HistoryRewriteState_ACU;
+  },
 ): Promise<GlobalTemplateSaveResult> {
   const templateObj: Record<string, any> = {};
   Object.keys(orderedData || {}).forEach(key => {
@@ -305,15 +335,27 @@ async function saveGlobalTemplateSnapshot(
     const promptedName = interactions.requestGlobalPresetName
       ? await interactions.requestGlobalPresetName('新模板预设')
       : null;
+    if (!context.isScopeCurrent()) {
+      return { status: 'scope_switched', presetWritten: false, applied: false };
+    }
     if (!promptedName) return { status: 'cancelled' };
+    if (!context.isDraftUnchanged()) return { status: 'draft_changed' };
     finalGlobalPresetName = normalizeTemplatePresetSelectionValue_ACU(String(promptedName).trim());
   } else {
     const confirmed = interactions.confirmOverwriteGlobalPreset
       ? await interactions.confirmOverwriteGlobalPreset(finalGlobalPresetName)
       : false;
+    if (!context.isScopeCurrent()) {
+      return { status: 'scope_switched', presetWritten: false, applied: false };
+    }
     if (!confirmed) return { status: 'cancelled' };
+    if (!context.isDraftUnchanged()) return { status: 'draft_changed' };
   }
   if (!finalGlobalPresetName) return { status: 'cancelled' };
+  if (!context.isScopeCurrent()) {
+    return { status: 'scope_switched', presetWritten: false, applied: false };
+  }
+  if (!context.isDraftUnchanged()) return { status: 'draft_changed' };
 
   const preparedSnapshot = sanitizeTemplateSnapshotForChat_ACU(templateObj);
   // 比较对象是「目标预设自身」的 templateStr，而不是全局 profile 串：
@@ -326,17 +368,94 @@ async function saveGlobalTemplateSnapshot(
   const presetSaved = upsertTemplatePreset_ACU(finalGlobalPresetName, preparedSnapshot.templateStr);
   if (!presetSaved) throw new Error('无法写入全局预设库。');
 
-  const applied = await applyTemplatePresetToCurrent_ACU(finalGlobalPresetName, {
-    source: 'visualizer_v2_save_to_global',
-    updateGlobal: true,
-    save: true,
-    persistChatScope: false,
-  });
-  if (!applied) throw new Error('模板快照应用失败。');
+  let applied: Awaited<ReturnType<typeof applyTemplatePresetToCurrent_ACU>>;
+  try {
+    applied = await applyTemplatePresetToCurrent_ACU(finalGlobalPresetName, {
+      source: 'visualizer_v2_save_to_global',
+      updateGlobal: true,
+      save: true,
+      persistChatScope: false,
+      rewriteState: context.rewriteState,
+    });
+  } catch (error) {
+    const rawError = error instanceof Error ? error.message : String(error || '模板快照应用失败。');
+    const errObj = error && typeof error === 'object' ? (error as Record<string, any>) : null;
+    if (!context.isScopeCurrent() || errObj?.scopeSwitched === true) {
+      return {
+        status: 'scope_switched',
+        presetWritten: true,
+        presetName: finalGlobalPresetName,
+        applied: errObj?.globalTemplateSaved === true,
+        originalChatChanged: Boolean(
+          errObj?.committedToOriginalChat === true
+          || context.rewriteState.rewriteUsed
+          || rawError.includes('原聊天的模板变更已保存'),
+        ),
+      };
+    }
+    throw new Error(
+      decoratePostRewriteFailureError_ACU(
+        context.rewriteState,
+        `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用到当前生效模板：${rawError}`,
+        '全局模板应用',
+      ),
+    );
+  }
+  const appliedObj = applied && typeof applied === 'object' ? (applied as Record<string, any>) : null;
+  const applySucceeded = Boolean(applied)
+    && !(appliedObj && 'saved' in appliedObj && appliedObj.saved === false);
+  const globalTemplateSaved = appliedObj && typeof appliedObj.globalTemplateSaved === 'boolean'
+    ? appliedObj.globalTemplateSaved
+    : applySucceeded;
+  const rawError = appliedObj && typeof appliedObj.error === 'string'
+    ? appliedObj.error
+    : '';
+  const committedToOriginalChat = Boolean(
+    appliedObj?.committedToOriginalChat === true
+    || appliedObj?.reconciledCurrentChat === true
+    || rawError.includes('原聊天的模板变更已保存'),
+  );
+  const hasExplicitScopeMeta = Boolean(
+    appliedObj
+    && ('committedToOriginalChat' in appliedObj
+      || 'reconciledCurrentChat' in appliedObj
+      || 'globalTemplateSaved' in appliedObj
+      || 'scopeSwitched' in appliedObj),
+  );
+  if (!context.isScopeCurrent() || appliedObj?.scopeSwitched === true) {
+    return {
+      status: 'scope_switched',
+      presetWritten: true,
+      presetName: finalGlobalPresetName,
+      applied: globalTemplateSaved,
+      originalChatChanged: hasExplicitScopeMeta
+        ? (committedToOriginalChat || context.rewriteState.rewriteUsed)
+        : (globalTemplateSaved || context.rewriteState.rewriteUsed || committedToOriginalChat),
+    };
+  }
   // S1-3：inherit_global 聊天下全局切换经协调器，失败（含破坏性 blockers）时
-  // 全局预设名/生效模板未变，抛错让保存流程按失败收尾。
-  if (typeof applied === 'object' && 'saved' in applied && applied.saved === false) {
-    throw new Error(typeof (applied as any).error === 'string' && (applied as any).error ? (applied as any).error : '模板快照应用失败。');
+  // 全局预设名/生效模板未变，抛错让保存流程按失败收尾，并如实说明预设已写入预设库。
+  if (!applySucceeded) {
+    const errorDetail = rawError || '模板快照应用失败。';
+    if (committedToOriginalChat && !globalTemplateSaved) {
+      const mergedMessage = errorDetail.includes('原聊天的模板变更已保存')
+        ? `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用为全局模板；${errorDetail}`
+        : `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用为全局模板；原聊天的模板变更已保存（保留为原聊天独立覆盖），失败原因：${errorDetail}`;
+      throw new Error(
+        decoratePostRewriteFailureError_ACU(
+          context.rewriteState,
+          mergedMessage,
+          '全局模板应用',
+        ),
+      );
+    }
+    throw new Error(
+      decoratePostRewriteFailureError_ACU(
+        context.rewriteState,
+        `全局预设「${finalGlobalPresetName}」已写入预设库，但尚未应用到当前生效模板：${errorDetail}`,
+        '全局模板应用',
+      ),
+    );
   }
   return { status: 'saved', presetName: finalGlobalPresetName };
 }
@@ -445,6 +564,19 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
   const visualizer = useVisualizerStore();
   const toastStore = useToastStore();
 
+  function captureVisualizerDraftSnapshot() {
+    return {
+      tempData: cloneData(visualizer.tempData),
+      sheetOrder: [...visualizer.sheetOrder],
+      templateBaseData: cloneData(visualizer.templateBaseData),
+      templateBaseSheetOrder: [...visualizer.templateBaseSheetOrder],
+      deletedSheetKeys: [...visualizer.deletedSheetKeys],
+      tableLockDrafts: cloneData(visualizer.tableLockDrafts),
+      pendingLockChanges: cloneData(visualizer.pendingLockChanges),
+      lockDirty: visualizer.lockDirty,
+    };
+  }
+
   async function runSaving(task: () => Promise<boolean>): Promise<boolean> {
     if (visualizer.isSaving) return false;
     visualizer.setSaving(true);
@@ -541,8 +673,363 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
     });
   }
 
+function normalizeSheetContentForBaselineComparison_ACU(sheet: unknown): unknown[][] {
+  if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) return [];
+  const content = (sheet as { content?: unknown }).content;
+  if (!Array.isArray(content)) return [];
+  return content.map((row, rowIndex) => {
+    if (!Array.isArray(row)) return [];
+    return row.map((cell, colIndex) => {
+      if (rowIndex > 0 && colIndex === 0 && cell !== null && cell !== undefined) {
+        return String(cell).trim();
+      }
+      return cell ?? null;
+    });
+  });
+}
+
+function normalizeDdlForBaselineComparison_ACU(sheet: unknown): string {
+  if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) return '';
+  const ddl = (sheet as { sourceData?: { ddl?: unknown } }).sourceData?.ddl;
+  return typeof ddl === 'string' ? ddl.replace(/\r\n/g, '\n').trim() : '';
+}
+
+const EMPTY_PROMPT_SOURCE_DATA_KEYS_ACU = ['note', 'initNode', 'insertNode', 'updateNode', 'deleteNode'] as const;
+const UPDATE_CONFIG_UI_SENTINEL_FIELDS_ACU = [
+  'contextDepth',
+  'updateFrequency',
+  'batchSize',
+  'skipFloors',
+  'sendLatestRows',
+  'groupId',
+] as const;
+
+function normalizeSheetMetadataForBaselineComparison_ACU(sheet: any): Record<string, any> {
+  const sheetName = String(sheet?.name || '').trim();
+  const sourceData: Record<string, any> = sheet?.sourceData && typeof sheet.sourceData === 'object' && !Array.isArray(sheet.sourceData)
+    ? cloneData(sheet.sourceData)
+    : {};
+  delete sourceData.ddl;
+  for (const promptKey of EMPTY_PROMPT_SOURCE_DATA_KEYS_ACU) {
+    if (sourceData[promptKey] === '') delete sourceData[promptKey];
+  }
+  if (Array.isArray(sourceData.tableAliases) && sourceData.tableAliases.length === 0) {
+    delete sourceData.tableAliases;
+  }
+  if (Array.isArray(sourceData.hiddenPhysicalColumns) && sourceData.hiddenPhysicalColumns.length === 0) {
+    delete sourceData.hiddenPhysicalColumns;
+  }
+
+  const updateConfig: Record<string, any> = sheet?.updateConfig && typeof sheet.updateConfig === 'object' && !Array.isArray(sheet.updateConfig)
+    ? cloneData(sheet.updateConfig)
+    : {};
+  delete updateConfig.uiSentinel;
+  for (const field of UPDATE_CONFIG_UI_SENTINEL_FIELDS_ACU) {
+    if (updateConfig[field] === undefined || updateConfig[field] === null || updateConfig[field] === -1) {
+      delete updateConfig[field];
+    }
+  }
+  if (updateConfig.sendRowsSqlTemplate === '') delete updateConfig.sendRowsSqlTemplate;
+
+  const normalizedExport = ensureExportConfigDefaults_ACU(sheet?.exportConfig, sheetName);
+  const exportConfig = {
+    ...normalizedExport,
+    injectIntoWorldbook: (normalizedExport as any).injectIntoWorldbook !== false,
+  };
+
+  return { sourceData, updateConfig, exportConfig };
+}
+
+function compareVisualizerDraftBaselineWithReplay_ACU(
+  templateBaseData: Record<string, any> | null | undefined,
+  currentReplayData: Record<string, any> | null | undefined,
+): string[] {
+  const baseObj = templateBaseData && typeof templateBaseData === 'object' && !Array.isArray(templateBaseData)
+    ? templateBaseData
+    : null;
+  const replayObj = currentReplayData && typeof currentReplayData === 'object' && !Array.isArray(currentReplayData)
+    ? currentReplayData
+    : null;
+  const baseKeys = baseObj ? Object.keys(baseObj).filter(key => key.startsWith('sheet_')).sort() : [];
+  const replayKeys = replayObj ? Object.keys(replayObj).filter(key => key.startsWith('sheet_')).sort() : [];
+  // 两边都没有表时视为一致
+  if (baseKeys.length === 0 && replayKeys.length === 0) return [];
+  if (baseKeys.length > 0 && !replayObj) return ['当前表格'];
+
+  const allKeys = [...new Set([...baseKeys, ...replayKeys])].sort();
+  const mismatchedKeys = new Set<string>();
+  const mismatches: string[] = [];
+  const addSheetMismatch = (key: string): void => {
+    if (mismatchedKeys.has(key)) return;
+    mismatchedKeys.add(key);
+    const baseSheet = baseObj?.[key];
+    const replaySheet = replayObj?.[key];
+    const label = String(baseSheet?.name || replaySheet?.name || key).trim() || key;
+    mismatches.push(`「${label}」（${key}）`);
+  };
+
+  const sharedKeys: string[] = [];
+  for (const key of allKeys) {
+    const baseSheet = baseObj?.[key];
+    const replaySheet = replayObj?.[key];
+    if (!baseSheet || !replaySheet) {
+      addSheetMismatch(key);
+      continue;
+    }
+    sharedKeys.push(key);
+    if (String(baseSheet.name || '').trim() !== String(replaySheet.name || '').trim()) {
+      addSheetMismatch(key);
+      continue;
+    }
+    const baseRows = normalizeSheetContentForBaselineComparison_ACU(baseSheet);
+    const replayRows = normalizeSheetContentForBaselineComparison_ACU(replaySheet);
+    if (JSON.stringify(baseRows) !== JSON.stringify(replayRows)) {
+      addSheetMismatch(key);
+      continue;
+    }
+    if (normalizeDdlForBaselineComparison_ACU(baseSheet) !== normalizeDdlForBaselineComparison_ACU(replaySheet)) {
+      addSheetMismatch(key);
+      continue;
+    }
+    if (!sameTemplateValue_ACU(
+      normalizeSheetMetadataForBaselineComparison_ACU(baseSheet),
+      normalizeSheetMetadataForBaselineComparison_ACU(replaySheet),
+    )) {
+      addSheetMismatch(key);
+    }
+  }
+
+  // 顺序比较仅检查严格相对顺序反转：loadSnapshot 会将稀疏/缺失的 orderNo 稠密重编为 0..N-1，
+  // 仅比较双方均有有限 orderNo 时的相对顺序，避免稀疏/缺失/相等 orderNo 误拦正常保存。
+  for (let i = 0; i < sharedKeys.length; i += 1) {
+    const keyA = sharedKeys[i];
+    const baseOrderA = Number(baseObj?.[keyA]?.[TABLE_ORDER_FIELD_ACU]);
+    const replayOrderA = Number(replayObj?.[keyA]?.[TABLE_ORDER_FIELD_ACU]);
+    if (!Number.isFinite(baseOrderA) || !Number.isFinite(replayOrderA)) continue;
+    for (let j = i + 1; j < sharedKeys.length; j += 1) {
+      const keyB = sharedKeys[j];
+      const baseOrderB = Number(baseObj?.[keyB]?.[TABLE_ORDER_FIELD_ACU]);
+      const replayOrderB = Number(replayObj?.[keyB]?.[TABLE_ORDER_FIELD_ACU]);
+      if (!Number.isFinite(baseOrderB) || !Number.isFinite(replayOrderB)) continue;
+      const inverted = (replayOrderA < replayOrderB && baseOrderA > baseOrderB)
+        || (replayOrderA > replayOrderB && baseOrderA < baseOrderB);
+      if (inverted) {
+        addSheetMismatch(keyA);
+        addSheetMismatch(keyB);
+      }
+    }
+  }
+
+  if (baseKeys.length > 0 && replayKeys.length > 0 && !sameTemplateValue_ACU(
+    projectTemplateMateProjection_ACU(baseObj),
+    projectTemplateMateProjection_ACU(replayObj),
+  )) {
+    mismatches.push('全局注入配置');
+  }
+  return mismatches;
+}
+
   async function saveTemplateToCurrentChat(): Promise<boolean> {
     return runSaving(async () => {
+      const scopeBefore = captureCurrentRecoveryScope_ACU();
+      const rewriteState = createV2HistoryRewriteState_ACU();
+      const initialDraftSnapshot = captureVisualizerDraftSnapshot();
+      const isScopeCurrent = (): boolean => currentRecoveryScopeMatches_ACU(scopeBefore);
+      const ensureDraftUnchangedBeforeCommit = (): boolean => {
+        if (sameTemplateValue_ACU(initialDraftSnapshot, captureVisualizerDraftSnapshot())) {
+          return true;
+        }
+        toastStore.warning(
+          decoratePostRewriteFailureError_ACU(
+            rewriteState,
+            '编辑器草稿在保存等待期间已变化，已保留最新草稿并停止提交，请核对后重新保存。',
+            '模板保存',
+          ),
+          { muteable: false, durationMs: 6000 },
+        );
+        return false;
+      };
+      const notifyVisualizerScopeSwitched = (savedToOriginal: boolean): false => {
+        toastStore.warning(
+          savedToOriginal
+            ? '原聊天的历史改写或模板变更已保存，但期间已切换聊天，已停止继续保存（未写入当前聊天）。'
+            : '保存期间已切换聊天，已取消模板保存（未写入当前聊天）。',
+          { muteable: false, durationMs: 6000 },
+        );
+        return false;
+      };
+      const resolveRuntimeTableDataForVisualizerArchive = (): TableDataObject_ACU => {
+        if (currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object'
+          && !Array.isArray(currentJsonTableData_ACU)
+          && Object.keys(currentJsonTableData_ACU).some(key => key.startsWith('sheet_'))) {
+          return currentJsonTableData_ACU as TableDataObject_ACU;
+        }
+        if (visualizer.templateBaseData && typeof visualizer.templateBaseData === 'object'
+          && !Array.isArray(visualizer.templateBaseData)
+          && Object.keys(visualizer.templateBaseData).some(key => key.startsWith('sheet_'))) {
+          return visualizer.templateBaseData as TableDataObject_ACU;
+        }
+        return { mate: { type: 'chatSheets', version: 1 } } as TableDataObject_ACU;
+      };
+      const verifyVisualizerDraftBaselineAfterRewrite = async (isolationKey: string): Promise<'ok' | 'mismatch' | 'switched'> => {
+        let replayed: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> = null;
+        try {
+          replayed = await loadTableStateFromFramesV2Detailed_ACU(getChatArray_ACU(), isolationKey, {
+            updateRuntimeState: false,
+            compatibilityMode: 'disabled',
+            allowTemporaryTemplateBaseline: false,
+            backgroundFixation: 'skip',
+          });
+        } catch {
+          replayed = null;
+        }
+        if (!isScopeCurrent()) {
+          notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
+          return 'switched';
+        }
+        const sheetGuideData = getChatSheetGuideDataForIsolationKey_ACU(isolationKey);
+        const projectedReplayData = replayed?.data
+          ? projectV2ReplayDataForDisplay_ACU(replayed.data as Record<string, any>, {
+            sheetGuideData,
+            materializeGuide: materializeDataFromSheetGuide_ACU,
+            getSortedKeys: getSortedSheetKeys_ACU,
+            logWarnings: false,
+          }).data
+          : null;
+        const mismatches = compareVisualizerDraftBaselineWithReplay_ACU(
+          visualizer.templateBaseData as Record<string, any> | null,
+          projectedReplayData,
+        );
+        if (mismatches.length > 0) {
+          toastStore.error(
+            decoratePostRewriteFailureError_ACU(
+              rewriteState,
+              `当前表格与编辑器草稿所依据的基线不一致（${mismatches.join('、')}），已保留您的草稿并停止保存，请重新载入核对后再试。`,
+              '模板保存',
+            ),
+            { muteable: false },
+          );
+          return 'mismatch';
+        }
+        return 'ok';
+      };
+      const tryArchiveInVisualizer = async (
+        isolationKey: string,
+        triggerReason: string,
+        options: { isSwitchModeBlock?: boolean } = {},
+      ): Promise<{ switchMode: ReturnType<typeof resolveTemplateSwitchMode_ACU> } | null> => {
+        if (!isScopeCurrent()) {
+          notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
+          return null;
+        }
+        if (rewriteState.rewriteUsed) {
+          toastStore.error(
+            decoratePostRewriteFailureError_ACU(
+              rewriteState,
+              options.isSwitchModeBlock ? `模板保存已阻止：${triggerReason}` : triggerReason,
+              '模板保存',
+            ),
+            { muteable: false },
+          );
+          return null;
+        }
+        const runtimeTableData = resolveRuntimeTableDataForVisualizerArchive();
+        // 先检查严格回放预检：若严格回放本身未通过，交由统一恢复守卫处理（已有免确认/需确认
+        // 恢复计划时保持现有流程，无计划时守卫内直接以当前表格建立新存档），并共享同一改写状态。
+        const precheck = await validateCurrentChatTableRecovery_ACU({ chat: getChatArray_ACU(), isolationKey });
+        if (!isScopeCurrent()) {
+          notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
+          return null;
+        }
+        if (!precheck.success) {
+          const guardResult = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
+            visualizer.templateBaseData as Record<string, any> | null,
+            'save-template',
+            { rewriteState, runtimeTableData },
+          );
+          if (!isScopeCurrent()) {
+            notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
+            return null;
+          }
+          if (!guardResult.success) return null;
+        } else {
+          const archiveAttempt = await tryAutoEstablishCurrentTableArchive_ACU({
+            chat: getChatArray_ACU(),
+            isolationKey,
+            runtimeTableData,
+            scopeBefore,
+            rewriteState,
+          });
+          if (archiveAttempt.outcome === 'scope_switched') {
+            notifyVisualizerScopeSwitched(archiveAttempt.committedToOriginalChat);
+            return null;
+          }
+          if (archiveAttempt.outcome === 'rewrite_budget_exhausted') {
+            toastStore.error(
+              decoratePostRewriteFailureError_ACU(
+                rewriteState,
+                options.isSwitchModeBlock ? `模板保存已阻止：${triggerReason}` : triggerReason,
+                '模板保存',
+              ),
+              { muteable: false },
+            );
+            return null;
+          }
+          if (archiveAttempt.outcome === 'blocked') {
+            const detail = formatCurrentTableArchiveBlockedMessage_ACU(archiveAttempt.assessment, {
+              actionText: '保存当前聊天模板',
+              fallbackError: triggerReason,
+              extraTableData: visualizer.templateBaseData as Record<string, any> | null,
+            });
+            toastStore.error(
+              options.isSwitchModeBlock ? `模板保存已阻止：${triggerReason}\n${detail}` : detail,
+              { muteable: false },
+            );
+            return null;
+          }
+          if (archiveAttempt.outcome === 'committed_postcondition_failed') {
+            toastStore.error(
+              `历史已以当前表格建立新存档并留有备份，但运行时重载失败，已保留您的草稿并停止保存：${archiveAttempt.commit.error || '未知错误'}`,
+              { muteable: false },
+            );
+            return null;
+          }
+          if (archiveAttempt.outcome === 'commit_failed') {
+            toastStore.error(
+              `尝试以当前表格建立新存档失败，原记录与草稿已保留：${archiveAttempt.commit.error || '未知错误'}`,
+              { muteable: false },
+            );
+            return null;
+          }
+        }
+        // 写后重新检查：仍不通过就停止并说明，不循环重试。
+        const recheck = await validateCurrentChatTableRecovery_ACU({ chat: getChatArray_ACU(), isolationKey });
+        if (!isScopeCurrent()) {
+          notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
+          return null;
+        }
+        if (!recheck.success) {
+          toastStore.error(
+            `历史已以当前表格建立新存档并留有备份，但重新检查仍未通过，已保留草稿并停止保存（不再重复改写）：${'error' in recheck ? recheck.error : '未知错误'}`,
+            { muteable: false },
+          );
+          return null;
+        }
+        const recheckedSwitchMode = resolveTemplateSwitchMode_ACU(getChatArray_ACU(), isolationKey);
+        if (recheckedSwitchMode.mode === 'blocked') {
+          toastStore.error(
+            `历史已以当前表格建立新存档并留有备份，但模板保存仍被拦截，已保留草稿并停止保存（不再重复改写）：${recheckedSwitchMode.reason}`,
+            { muteable: false },
+          );
+          return null;
+        }
+        if (!ensureDraftUnchangedBeforeCommit()) return null;
+        const baselineCheck = await verifyVisualizerDraftBaselineAfterRewrite(isolationKey);
+        if (baselineCheck !== 'ok') return null;
+        if (!ensureDraftUnchangedBeforeCommit()) return null;
+        return { switchMode: recheckedSwitchMode };
+      };
+
       const commitMateOnlyTemplateChange = async (options: { hasPendingLocks: boolean }): Promise<boolean> => {
         const guideIsolationKey = getCurrentIsolationKey_ACU();
         // 1. fail-closed 前置：模板基线必须存在且包含 sheet，否则无法证明 sheet 投影一致。
@@ -564,12 +1051,14 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           throw new Error('无法为当前模板结构生成聊天指导表。');
         }
         // 3. switchMode 分流。
-        const switchMode = resolveTemplateSwitchMode_ACU(getChatArray_ACU(), guideIsolationKey);
+        let switchMode = resolveTemplateSwitchMode_ACU(getChatArray_ACU(), guideIsolationKey);
         logDebug_ACU(`[ACU-V2 Visualizer] saveTemplateToCurrentChat mate-only 分流: mode=${switchMode.mode}${switchMode.mode === 'blocked' ? `, reason=${switchMode.reason}` : ''}。`);
         if (switchMode.mode === 'blocked') {
-          toastStore.error(`模板保存已阻止：${switchMode.reason}`, { muteable: false });
-          return false;
+          const archiveOk = await tryArchiveInVisualizer(guideIsolationKey, switchMode.reason, { isSwitchModeBlock: true });
+          if (!archiveOk) return false;
+          switchMode = archiveOk.switchMode;
         }
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
         let commitResult;
         if (switchMode.mode === 'pristine') {
           // pristine 会话：与既有 pristine 分支完全一致的三态判定，不得简化为按 reason 文案匹配。
@@ -577,10 +1066,15 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             isolationKey: guideIsolationKey,
             requestId: `visualizer_v2_save:${guideIsolationKey}`,
           });
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || Boolean(demotion?.demoted));
+          if (!ensureDraftUnchangedBeforeCommit()) return false;
           if (!demotion.ok && demotion.noReplayRoot === true) {
             logDebug_ACU(`[ACU-V2 Visualizer] 聊天无回放根，跳过降级直接 scope-only：${demotion.reason}`);
           } else if (!demotion.ok) {
-            toastStore.error(`模板保存被降级预检阻止：${demotion.reason || '仅模板根帧降级失败。'}`, { muteable: false });
+            toastStore.error(
+              decoratePostRewriteFailureError_ACU(rewriteState, `模板保存被降级预检阻止：${demotion.reason || '仅模板根帧降级失败。'}`, '全局注入配置保存'),
+              { muteable: false },
+            );
             return false;
           }
           // 注意：与既有非-mate pristine 分支不同，此处**不得**传 pristineOverride: true。
@@ -614,14 +1108,18 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             pristineOverride: false,
           });
         }
+        if (!isScopeCurrent()) {
+          return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || commitResult.saved === true);
+        }
         // 5. 失败处理：投影不一致时追加可执行指引。
         if (!commitResult.saved) {
           const errorText = commitResult.error || '全局配置保存失败。';
           const projectionMismatch = errorText.includes('scope-only 模板提交要求 baseline 与 candidate 的持久化 Sheet 投影完全一致');
+          const baseMessage = projectionMismatch
+            ? `${errorText}存在未提交的表内容差异，请先保存数据到当前消息，再保存全局配置。`
+            : errorText;
           toastStore.error(
-            projectionMismatch
-              ? `${errorText}存在未提交的表内容差异，请先保存数据到当前消息，再保存全局配置。`
-              : errorText,
+            decoratePostRewriteFailureError_ACU(rewriteState, baseMessage, '全局注入配置保存'),
             { muteable: false },
           );
           return false;
@@ -653,16 +1151,20 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           try {
             await reloadStorageProvider();
           } catch (error) {
+            if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
             logWarn_ACU('[ACU-V2 Visualizer] mate-only commit saved but reloadStorageProvider failed:', error);
             toastStore.error('全局配置已保存，但 SQLite 运行时刷新失败；请重新载入当前聊天后重试。', { muteable: false });
           }
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
         }
         try {
           await refreshMergedDataAndNotify_ACU();
         } catch (error) {
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
           logWarn_ACU('[ACU-V2 Visualizer] mate-only commit saved but refreshMergedDataAndNotify failed:', error);
           toastStore.error('全局配置已保存，但合并数据刷新失败；请重新载入当前聊天后重试。', { muteable: false });
         }
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
         try {
           (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
         } catch {}
@@ -678,6 +1180,9 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             : '全局注入配置已保存到当前聊天。',
           { muteable: false },
         );
+        flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+          toastStore.info(notice, { muteable: false, durationMs: 6000 });
+        });
         return true;
       };
       if (hasVisualizerPendingDataOps_ACU(visualizer)) {
@@ -722,11 +1227,12 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         });
       }
       const guideIsolationKey = getCurrentIsolationKey_ACU();
-      const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
+      const captureTemplateBaseRevision = (): string | null => captureTableRuntimeRevisionForWriteSet_ACU(
         [...new Set([...changedSheetKeys, ...deletedSheetKeys])]
           .map(sheetKey => ({ kind: 'schema' as const, sheetKey })),
         { isolationKey: guideIsolationKey },
       );
+      let baseRevision = captureTemplateBaseRevision();
       let schemaOperations: any[] = [];
       const rebaseSheetKeys = new Set<string>();
       if (changes.schemaChangedSheetKeys.length > 0 && visualizer.templateBaseData) {
@@ -761,7 +1267,15 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
                 choices: (decision.choices || []).map(choice => ({ id: choice.id, label: choice.label })),
                 rebaseChoiceId,
               });
-              if (!selectedId) return false;
+              if (!selectedId) {
+                if (rewriteState.rewriteUsed) {
+                  toastStore.warning(
+                    decoratePostRewriteFailureError_ACU(rewriteState, '已取消表结构迁移选择。', '模板保存'),
+                    { muteable: false, durationMs: 6000 },
+                  );
+                }
+                return false;
+              }
               if (selectedId === rebaseChoiceId) {
                 requestedRebaseSheetKeys.add(decision.sheetKey);
                 continue;
@@ -797,7 +1311,14 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             && confirmationIssues.length === preflight.blockers.length
             && confirmationIssues.every(issue => issue.code === 'DESTRUCTIVE_COLUMN_DROP_CONFIRMATION_REQUIRED');
           if (!onlyDestructiveDropConfirmation) {
-            toastStore.error(`模板结构未通过表结构迁移预检：${preflight.blockers.join('；')}`, { muteable: false });
+            toastStore.error(
+              decoratePostRewriteFailureError_ACU(
+                rewriteState,
+                `模板结构未通过表结构迁移预检：${preflight.blockers.join('；')}`,
+                '模板保存',
+              ),
+              { muteable: false },
+            );
             return false;
           }
           const confirmed = interactions.confirmDestructiveSchemaChange
@@ -810,7 +1331,15 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
               })),
             })
             : false;
-          if (!confirmed) return false;
+          if (!confirmed) {
+            if (rewriteState.rewriteUsed) {
+              toastStore.warning(
+                decoratePostRewriteFailureError_ACU(rewriteState, '已取消破坏性表结构变更确认。', '模板保存'),
+                { muteable: false, durationMs: 6000 },
+              );
+            }
+            return false;
+          }
           const currentConfirmationSnapshot = {
             tempData: cloneData(visualizer.tempData),
             sheetOrder: [...visualizer.sheetOrder],
@@ -929,13 +1458,17 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       //   绝不写 storage frame（零 full checkpoint），避免在聊天末尾立起回放根导致
       //   后续追平撞 fail-fast。
       // - inherit：有实质数据，走 commitCurrentFloorTemplateChanges_ACU（原有语义）。
-      // - blocked：状态无法判定或已损坏，fail-closed 阻止。
-      const switchMode = resolveTemplateSwitchMode_ACU(getChatArray_ACU(), guideIsolationKey);
+      // - blocked：状态无法判定或已损坏，fail-closed 阻止（K2 先尝试以当前表格建档）。
+      if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
+      let switchMode = resolveTemplateSwitchMode_ACU(getChatArray_ACU(), guideIsolationKey);
       logDebug_ACU(`[ACU-V2 Visualizer] saveTemplateToCurrentChat 分流: mode=${switchMode.mode}${switchMode.mode === 'blocked' ? `, reason=${switchMode.reason}` : ''}, deletedSheetKeys=${deletedSheetKeys.join(',') || 'none'}, changedSheetKeys=${changedSheetKeys.join(',') || 'none'}。`);
       if (switchMode.mode === 'blocked') {
-        toastStore.error(`模板保存已阻止：${switchMode.reason}`, { muteable: false });
-        return false;
+        const archiveOk = await tryArchiveInVisualizer(guideIsolationKey, switchMode.reason, { isSwitchModeBlock: true });
+        if (!archiveOk) return false;
+        switchMode = archiveOk.switchMode;
+        baseRevision = captureTemplateBaseRevision();
       }
+      if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
       let commitResult;
       if (switchMode.mode === 'pristine') {
         // pristine 会话的模板保存只写聊天级 guide + template scope（见
@@ -953,10 +1486,15 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           isolationKey: guideIsolationKey,
           requestId: `visualizer_v2_save:${guideIsolationKey}`,
         });
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || Boolean(demotion?.demoted));
+        if (!ensureDraftUnchangedBeforeCommit()) return false;
         if (!demotion.ok && demotion.noReplayRoot === true) {
           logDebug_ACU(`[ACU-V2 Visualizer] 聊天无回放根，跳过降级直接 scope-only：${demotion.reason}`);
         } else if (!demotion.ok) {
-          toastStore.error(`模板保存被降级预检阻止：${demotion.reason || '仅模板根帧降级失败。'}`, { muteable: false });
+          toastStore.error(
+            decoratePostRewriteFailureError_ACU(rewriteState, `模板保存被降级预检阻止：${demotion.reason || '仅模板根帧降级失败。'}`, '模板保存'),
+            { muteable: false },
+          );
           return false;
         }
         const scopeOnlyBaseline = visualizer.templateBaseData && Object.keys(visualizer.templateBaseData).length > 0
@@ -973,8 +1511,12 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           reason: 'visualizer_v2_template_scope_only',
           pristineOverride: true,
         });
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || commitResult.saved === true);
         if (!commitResult.saved) {
-          toastStore.error(commitResult.error || '模板/结构保存失败。', { muteable: false });
+          toastStore.error(
+            decoratePostRewriteFailureError_ACU(rewriteState, commitResult.error || '模板/结构保存失败。', '模板保存'),
+            { muteable: false },
+          );
           return false;
         }
         // scope-only 不处理 deletedSheetKeys 硬删除：pristine 定义为无实质数据，但可能
@@ -983,16 +1525,19 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         if (deletedSheetKeys.length > 0) {
           try {
             const purgeResult = await purgeSheetKeysFromChatHistoryHard_ACU(deletedSheetKeys);
+            if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
             if (purgeResult?.changed && isSqliteMode()) {
               await reloadStorageProvider();
+              if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
             }
           } catch (error) {
+            if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
             logWarn_ACU('[ACU-V2 Visualizer] scope-only 模板保存后 deletedSheetKeys 痕迹清理失败:', error);
             toastStore.error('模板已保存，但已删除表的存储痕迹清理失败；请重新载入当前聊天后重试。', { muteable: false });
           }
         }
       } else {
-        commitResult = await commitCurrentFloorTemplateChanges_ACU({
+        const executeStructuralCommit = () => commitCurrentFloorTemplateChanges_ACU({
           isolationKey: guideIsolationKey,
           sheetChanges,
           deletedSheetKeys,
@@ -1006,8 +1551,36 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           reason: 'visualizer_v2_schema_change',
           baseRevision,
         });
+        commitResult = await executeStructuralCommit();
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || commitResult.saved === true);
+        const commitEligibleForArchive = Boolean(
+          isHistoryBlockEligibleForCurrentTableArchive_ACU((commitResult as any).historyBlock)
+          || (commitResult as any).archiveEligible === true,
+        );
+        if (!commitResult.saved && commitEligibleForArchive) {
+          const archiveOk = await tryArchiveInVisualizer(
+            guideIsolationKey,
+            formatTemplateOperationError_ACU(
+              { ...commitResult, rewriteState, actionLabel: '模板保存' },
+              '模板/结构保存失败。',
+            ),
+          );
+          if (!archiveOk) return false;
+          switchMode = archiveOk.switchMode;
+          baseRevision = captureTemplateBaseRevision();
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed);
+          commitResult = await executeStructuralCommit();
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(rewriteState.rewriteUsed || commitResult.saved === true);
+        }
         if (!commitResult.saved) {
-          toastStore.error(formatTemplateOperationError_ACU(commitResult, '模板/结构保存失败。'), { muteable: false });
+          const formatted = formatTemplateOperationError_ACU(
+            { ...commitResult, rewriteState, actionLabel: '模板保存' },
+            '模板/结构保存失败。',
+          );
+          toastStore.error(
+            decoratePostRewriteFailureError_ACU(rewriteState, formatted, '模板保存'),
+            { muteable: false },
+          );
           return false;
         }
       }
@@ -1047,9 +1620,11 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         try {
           await reloadStorageProvider();
         } catch (error) {
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
           logWarn_ACU('[ACU-V2 Visualizer] template commit saved but reloadStorageProvider failed:', error);
           toastStore.error('模板已保存，但 SQLite 运行时刷新失败；请重新载入当前聊天后重试。', { muteable: false });
         }
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
       }
       if (deletedSummarySheetKeys.length > 0) {
         try {
@@ -1063,16 +1638,20 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             await deleteCurrentSummaryVectorIndexFromChat_ACU();
           }
         } catch (error) {
+          if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
           logWarn_ACU('[ACU-V2 Visualizer] template commit saved but summary vector index cleanup failed:', error);
           toastStore.error('模板已保存，但摘要向量索引清理失败；请重新载入当前聊天后重试。', { muteable: false });
         }
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
       }
       try {
         await refreshMergedDataAndNotify_ACU();
       } catch (error) {
+        if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
         logWarn_ACU('[ACU-V2 Visualizer] template commit saved but refreshMergedDataAndNotify failed:', error);
         toastStore.error('模板已保存，但合并数据刷新失败；请重新载入当前聊天后重试。', { muteable: false });
       }
+      if (!isScopeCurrent()) return notifyVisualizerScopeSwitched(true);
       try {
         (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
       } catch {}
@@ -1093,6 +1672,9 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             ? `模板/结构已保存到当前聊天${scopeOnlyMessage}，已删除 ${deletedSheetKeys.length} 张表。`
             : `模板/结构已保存到当前聊天${scopeOnlyMessage}。`,
         { muteable: false });
+      flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+        toastStore.info(notice, { muteable: false, durationMs: 6000 });
+      });
       return true;
     });
   }
@@ -1103,18 +1685,123 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         toastStore.error('存在未保存的数据增量；本次是模板保存，已阻止混合提交。', { muteable: false });
         return false;
       }
+      const scopeBefore = captureCurrentRecoveryScope_ACU();
+      const rewriteState = createV2HistoryRewriteState_ACU();
+      const initialDraftSnapshot = captureVisualizerDraftSnapshot();
+      const isScopeCurrent = (): boolean => currentRecoveryScopeMatches_ACU(scopeBefore);
+      const isDraftUnchanged = (): boolean => sameTemplateValue_ACU(initialDraftSnapshot, captureVisualizerDraftSnapshot());
+      const notifyGlobalScopeSwitched = (detail: {
+        presetWritten: boolean;
+        presetName?: string;
+        applied: boolean;
+        originalChatChanged?: boolean;
+      }): false => {
+        const presetLabel = detail.presetName ? `「${detail.presetName}」` : '';
+        let message: string;
+        if (detail.presetWritten && detail.applied) {
+          message = detail.originalChatChanged
+            ? `全局预设${presetLabel}已写入并应用，原聊天相关历史或配置已保存，但期间已切换聊天，已停止更新当前聊天锁定设置与界面（未改动当前聊天）。`
+            : `全局预设${presetLabel}已写入并应用，但期间已切换聊天，已停止更新当前聊天锁定设置与界面（未改动当前聊天）。`;
+        } else if (detail.presetWritten) {
+          message = detail.originalChatChanged
+            ? `全局预设${presetLabel}已写入预设库，原聊天的历史改写或模板变更已保存，但期间已切换聊天且应用未完成（未改动当前聊天）。`
+            : `全局预设${presetLabel}已写入预设库，但期间已切换聊天且尚未应用到当前生效模板（未改动当前聊天）。`;
+        } else {
+          message = detail.originalChatChanged
+            ? '原聊天的相关设置已保存，但期间已切换聊天，已停止继续保存（未改动当前聊天）。'
+            : '保存期间已切换聊天，已取消全局模板保存（未写入预设库，未改动当前聊天）。';
+        }
+        toastStore.warning(message, { muteable: false, durationMs: 6000 });
+        return false;
+      };
+
       const orderedData = buildOrderedData(visualizer.tempData, visualizer.sheetOrder, visualizer.tableLockDrafts, {
         renumberOrder: false,
         applySpecialIndex: false,
       });
-      const globalTemplateResult = await saveGlobalTemplateSnapshot(orderedData, interactions);
+      const globalTemplateResult = await saveGlobalTemplateSnapshot(orderedData, interactions, {
+        isScopeCurrent,
+        isDraftUnchanged,
+        rewriteState,
+      });
       if (globalTemplateResult.status === 'cancelled') return false;
+      if (globalTemplateResult.status === 'draft_changed') {
+        toastStore.warning('编辑器草稿在确认等待期间已变化，已保留最新草稿并取消全局模板保存。', { muteable: false, durationMs: 6000 });
+        return false;
+      }
+      if (globalTemplateResult.status === 'scope_switched') {
+        return notifyGlobalScopeSwitched(globalTemplateResult);
+      }
+      if (!isScopeCurrent()) {
+        return notifyGlobalScopeSwitched({
+          presetWritten: globalTemplateResult.status === 'saved',
+          presetName: globalTemplateResult.status === 'saved' ? globalTemplateResult.presetName : undefined,
+          applied: globalTemplateResult.status === 'saved',
+          originalChatChanged: rewriteState.rewriteUsed,
+        });
+      }
+
+      const presetWritten = globalTemplateResult.status === 'saved';
+      const presetName = globalTemplateResult.status === 'saved' ? globalTemplateResult.presetName : undefined;
       saveLockDrafts(visualizer.tableLockDrafts, visualizer.tempData);
-      if (isSqliteMode()) await reloadStorageProvider();
-      await refreshMergedDataAndNotify_ACU();
+      if (isSqliteMode()) {
+        try {
+          await reloadStorageProvider();
+        } catch (error) {
+          if (!isScopeCurrent()) {
+            return notifyGlobalScopeSwitched({
+              presetWritten,
+              presetName,
+              applied: presetWritten,
+              originalChatChanged: true,
+            });
+          }
+          const rawError = error instanceof Error ? error.message : String(error || 'SQLite 运行时重载失败。');
+          const baseMessage = presetWritten
+            ? `全局预设「${presetName}」已写入并应用，但 SQLite 运行时重载失败：${rawError}`
+            : rawError;
+          throw new Error(decoratePostRewriteFailureError_ACU(rewriteState, baseMessage, '全局模板保存'));
+        }
+        if (!isScopeCurrent()) {
+          return notifyGlobalScopeSwitched({
+            presetWritten,
+            presetName,
+            applied: presetWritten,
+            originalChatChanged: true,
+          });
+        }
+      }
+      try {
+        await refreshMergedDataAndNotify_ACU();
+      } catch (error) {
+        if (!isScopeCurrent()) {
+          return notifyGlobalScopeSwitched({
+            presetWritten,
+            presetName,
+            applied: presetWritten,
+            originalChatChanged: true,
+          });
+        }
+        const rawError = error instanceof Error ? error.message : String(error || '合并数据刷新失败。');
+        const baseMessage = presetWritten
+          ? `全局预设「${presetName}」已写入并应用，但界面合并数据刷新失败：${rawError}`
+          : rawError;
+        throw new Error(decoratePostRewriteFailureError_ACU(rewriteState, baseMessage, '全局模板保存'));
+      }
+      if (!isScopeCurrent()) {
+        return notifyGlobalScopeSwitched({
+          presetWritten,
+          presetName,
+          applied: presetWritten,
+          originalChatChanged: true,
+        });
+      }
       visualizer.recordGlobalTemplateSaved();
       if (globalTemplateResult.status === 'saved') {
         toastStore.success(`模板/结构已保存到全局预设：${globalTemplateResult.presetName}。`, { muteable: false });
+        flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+          toastStore.info(notice, { muteable: false, durationMs: 6000 });
+        });
       } else {
         toastStore.info('全局模板无变化。', { muteable: false });
       }

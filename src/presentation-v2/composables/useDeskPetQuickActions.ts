@@ -751,6 +751,9 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
             : (result.error ? `补填没有完成：${result.error}` : '补填没有完成，请稍后再试。');
           finishCatchUp('error', msg, result.diagnosticCode);
         }
+        if ((ended || result.outcome === 'sync_pending' || result.outcome === 'progress_metadata_failed') && result.currentTableArchiveNotice) {
+          notify_ACU('info', result.currentTableArchiveNotice, { title: CATCH_UP_TITLE });
+        }
       } catch (error) {
         logError_ACU('[ACU-V2] deskPet acceptCatchUp failed', error);
         finishCatchUp('error', `补填过程中出错了：${formatErrorDetail(error)}`);

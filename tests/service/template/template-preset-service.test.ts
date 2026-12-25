@@ -53,6 +53,7 @@ vi.mock('../../../src/service/settings/settings-service', () => ({
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   currentJsonTableData_ACU: { mate: { type: 'chatSheets', version: 1 } },
+  currentChatFileIdentifier_ACU: 'chat-a',
   getCurrentIsolationKey_ACU: vi.fn(() => ''),
   settings_ACU: mockSettings,
   _set_currentJsonTableData_ACU: vi.fn(),
@@ -113,11 +114,15 @@ vi.mock('../../../src/service/template/chat-template-reconciler', () => ({
 vi.mock('../../../src/service/table/storage-frame-v2-persist', () => ({
   commitCurrentFloorTemplateChanges_ACU: vi.fn(),
   commitCurrentFloorTemplateScopeOnly_ACU: vi.fn(),
+  isHistoryBlockEligibleForCurrentTableArchive_ACU: (detail: any) => Boolean(
+    detail && detail.code === 'history_indeterminate' && detail.indeterminateScope === 'at_or_after_root',
+  ),
 }));
 const replayMocks = vi.hoisted(() => ({
   load: vi.fn(),
 }));
 vi.mock('../../../src/service/table/storage-frame-v2-replay', () => ({
+  validateCurrentChatTableRecovery_ACU: vi.fn(async () => ({ success: true })),
   loadTableStateFromFramesV2_ACU: replayMocks.load,
   loadTableStateFromFramesV2Detailed_ACU: vi.fn(async (...args: any[]) => {
     const data = await replayMocks.load(...args);

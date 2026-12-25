@@ -18,6 +18,11 @@ import {
   getGlobalTemplateSnapshotForCurrentProfile_ACU,
 } from '../../service/template/chat-scope';
 import {
+  createV2HistoryRewriteState_ACU,
+  decoratePostRewriteFailureError_ACU,
+  flushCurrentTableArchiveSuccessNotice_ACU,
+} from '../../service/table/table-v2-recovery-service';
+import {
   captureCurrentRecoveryScope_ACU,
   currentRecoveryScopeMatches_ACU,
   ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
@@ -50,15 +55,24 @@ export async function runFollowGlobalTemplateFlow_ACU({
   signal?: AbortSignal;
 }): Promise<boolean> {
   const scopeBefore = captureCurrentRecoveryScope_ACU();
+  const rewriteState = createV2HistoryRewriteState_ACU();
   const isScopeCurrent = (): boolean => currentRecoveryScopeMatches_ACU(scopeBefore);
   const globalSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
   const guideData = globalSnapshot?.templateObj
     ? buildChatSheetGuideDataFromTemplateObj_ACU(globalSnapshot.templateObj, { stripSeedRows: false })
     : null;
-  const recoveryGuard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(guideData, 'switch-template');
+  const recoveryGuard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
+    guideData,
+    'switch-template',
+    { rewriteState },
+  );
   if (!recoveryGuard.success) return false;
   if (!isScopeCurrent()) {
-    toast.warning('操作期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。');
+    toast.warning(
+      rewriteState.rewriteUsed
+        ? '原聊天的历史改写已保存，但期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。'
+        : '操作期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。',
+    );
     return false;
   }
 
@@ -66,13 +80,15 @@ export async function runFollowGlobalTemplateFlow_ACU({
     if (!isScopeCurrent()) {
       return {
         saved: false,
-        error: '操作期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。',
+        error: rewriteState.rewriteUsed
+          ? '原聊天的历史改写已保存，但期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。'
+          : '操作期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。',
       };
     }
-    const firstAttempt = await followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal });
+    const firstAttempt = await followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal, rewriteState });
     if (!isStaleRevisionConflict(firstAttempt)) return firstAttempt;
     if (signal?.aborted || !isScopeCurrent()) return firstAttempt;
-    return followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal });
+    return followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal, rewriteState });
   };
 
   let result = await applyWithSingleStaleRetry(false);
@@ -89,9 +105,18 @@ export async function runFollowGlobalTemplateFlow_ACU({
         cancelLabel: '取消',
         confirmVariant: 'danger',
       });
-      if (!confirmed) return false;
+      if (!confirmed) {
+        if (rewriteState.rewriteUsed) {
+          toast.warning('历史已改写并留有备份，但已取消破坏性模板变更，当前聊天未跟随全局模板。', { muteable: false, durationMs: 6000 });
+        }
+        return false;
+      }
       if (!isScopeCurrent()) {
-        toast.warning('确认期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。');
+        toast.warning(
+          rewriteState.rewriteUsed
+            ? '原聊天的历史改写已保存，但确认期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。'
+            : '确认期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。',
+        );
         return false;
       }
       result = await applyWithSingleStaleRetry(true);
@@ -99,11 +124,15 @@ export async function runFollowGlobalTemplateFlow_ACU({
   }
 
   if (!result || result.saved !== true) {
-    toast.error(formatTemplateOperationError_ACU(result, '跟随全局模板失败。'));
+    const formatted = formatTemplateOperationError_ACU(result, '跟随全局模板失败。');
+    toast.error(decoratePostRewriteFailureError_ACU(rewriteState, formatted, '跟随全局模板'));
     return false;
   }
   if (result.alreadyFollowing) {
     toast.info('当前聊天已跟随全局模板，无需清除覆盖。');
+    flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+      toast.info(notice, { muteable: false, durationMs: 6000 });
+    });
     return true;
   }
   const warning = typeof result.postCommitWarning === 'string' ? result.postCommitWarning : '';
@@ -112,6 +141,9 @@ export async function runFollowGlobalTemplateFlow_ACU({
   } else {
     toast.success('已清除聊天模板覆盖，当前聊天跟随全局模板。', { muteable: false });
   }
+  flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+    toast.info(notice, { muteable: false, durationMs: 6000 });
+  });
   return true;
 }
 

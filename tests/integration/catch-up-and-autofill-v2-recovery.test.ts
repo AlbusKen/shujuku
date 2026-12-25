@@ -560,14 +560,16 @@ describe('步骤 3（I）：手动追平就地修复与安全边界', () => {
     expect(h.callCustomOpenAI).not.toHaveBeenCalled();
   });
 
-  it('无恢复计划时停止并给出表名、楼层、原因与导出备份提示，零写入零 AI 调用', async () => {
+  it('无恢复计划且当前表格不可读时停止并给出表名、楼层、原因与导出备份提示，零写入零 AI 调用', async () => {
     const { orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
     const baseData = JSON.parse(JSON.stringify(h.state.currentJsonTableData));
-    h.loadTableStateFromFramesV2Detailed.mockResolvedValueOnce({
-      baseKind: 'compat_tolerant_replay',
-      data: baseData,
-      legacyToleranceDiagnosis: { strictError: 'hard_corruption', tolerances: [], identityRemaps: [] },
-    });
+    h.loadTableStateFromFramesV2Detailed
+      .mockResolvedValueOnce({
+        baseKind: 'compat_tolerant_replay',
+        data: baseData,
+        legacyToleranceDiagnosis: { strictError: 'hard_corruption', tolerances: [], identityRemaps: [] },
+      })
+      .mockResolvedValueOnce(null);
     h.prepareV2Recovery.mockResolvedValueOnce({
       status: 'unrecoverable',
       isolationKey: '',
@@ -647,13 +649,14 @@ describe('步骤 3（I）：手动追平就地修复与安全边界', () => {
 });
 
 describe('步骤 3（I）：手动重填与自动填表边界', () => {
-  it('手动重填遇到从旧备份还原（recoverable_from_recovery_backup）保持自动重建、不弹窗', async () => {
+  it('手动填表遇到仅剩旧备份（recoverable_from_recovery_backup）按设计 4.8 保持拦截且零写入（留给 K3 询问）', async () => {
     const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
     const baseData = JSON.parse(JSON.stringify(h.state.currentJsonTableData));
     h.state.chat = makeCatchUpChat(
       { schemaVersion: 2, version: 2, headRevision: 'empty', logEntries: [] },
       { recoveryBackup: { recoveryKind: 'manual_refill_cleanup', storageFrame: makeFullFrame(baseData) } },
     );
+    const chatBefore = JSON.stringify(h.state.chat);
     h.prepareV2Recovery.mockResolvedValueOnce({
       planId: 'plan-refill-backup',
       status: 'recoverable_from_recovery_backup',
@@ -662,17 +665,16 @@ describe('步骤 3（I）：手动重填与自动填表边界', () => {
       requiresConfirmation: false,
       message: '可从恢复备份自动重建。',
     });
-    h.commitPreparedV2Recovery.mockImplementationOnce(async (planId: string) => {
-      h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame = makeFullFrame(baseData);
-      return { status: 'committed', planId };
-    });
 
     const processBatch = vi.fn(async () => ({ success: true }));
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined));
 
     expect(h.prepareV2Recovery).toHaveBeenCalledTimes(1);
-    expect(h.commitPreparedV2Recovery).toHaveBeenCalledWith('plan-refill-backup');
-    expect(result).toMatchObject({ success: true });
+    expect(h.commitPreparedV2Recovery).not.toHaveBeenCalled();
+    expect(processBatch).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('手动填表不会自动执行这项修复');
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
   });
 
   it('自动填表遇到需修复历史时不弹窗、不改写历史（backgroundFixation=skip），直接停止并说明原因', async () => {

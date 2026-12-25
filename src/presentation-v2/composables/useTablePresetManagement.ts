@@ -37,6 +37,12 @@ import { useToastStore } from '../stores/toast-store';
 import { safeJsonParse_ACU } from '../../shared/json-helpers';
 import { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualizer-surface';
 import {
+  createV2HistoryRewriteState_ACU,
+  decoratePostRewriteFailureError_ACU,
+  flushCurrentTableArchiveSuccessNotice_ACU,
+  type V2HistoryRewriteState_ACU,
+} from '../../service/table/table-v2-recovery-service';
+import {
   captureCurrentRecoveryScope_ACU,
   currentRecoveryScopeMatches_ACU,
   ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
@@ -161,13 +167,16 @@ export function useTablePresetManagement() {
     presetName: string,
     options: { source: string; updateGlobal: boolean; persistChatScope: boolean },
     scopeBefore?: TemplateRecoveryScopeSnapshot_ACU,
+    rewriteState?: V2HistoryRewriteState_ACU,
   ): Promise<any> {
     const scopeSnapshot = scopeBefore || captureCurrentRecoveryScope_ACU();
     const applyWithSingleStaleRetry = async (destructiveChangeConfirmed: boolean): Promise<any> => {
       if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
         return {
           saved: false,
-          error: '操作期间已切换聊天，已取消模板变更（未写入当前聊天）。',
+          error: rewriteState?.rewriteUsed
+            ? '原聊天的历史改写已保存，但期间已切换聊天，已取消模板变更（未写入当前聊天）。'
+            : '操作期间已切换聊天，已取消模板变更（未写入当前聊天）。',
         };
       }
       const buildOptions = () => ({
@@ -177,6 +186,7 @@ export function useTablePresetManagement() {
         persistChatScope: options.persistChatScope,
         destructiveChangeConfirmed,
         signal: templateOperationController.signal,
+        ...(rewriteState ? { rewriteState } : {}),
       });
       const firstAttempt = await applyTemplatePresetToCurrent_ACU(presetName, buildOptions());
       if (!isStaleRevisionConflict(firstAttempt)) return firstAttempt;
@@ -205,7 +215,9 @@ export function useTablePresetManagement() {
     if (!currentRecoveryScopeMatches_ACU(scopeSnapshot)) {
       return {
         saved: false,
-        error: '确认期间已切换聊天，已取消模板变更（未写入当前聊天）。',
+        error: rewriteState?.rewriteUsed
+          ? '原聊天的历史改写已保存，但确认期间已切换聊天，已取消模板变更（未写入当前聊天）。'
+          : '确认期间已切换聊天，已取消模板变更（未写入当前聊天）。',
       };
     }
     return applyWithSingleStaleRetry(true);
@@ -233,28 +245,36 @@ export function useTablePresetManagement() {
     }
     await run(async () => {
       const scopeBefore = captureCurrentRecoveryScope_ACU();
+      const rewriteState = createV2HistoryRewriteState_ACU();
       const preset = getTemplatePreset_ACU(normalized);
       if (!preset?.templateStr) throw new Error('找不到目标预设。');
       const guideData = buildChatSheetGuideDataFromTemplateObj_ACU(
         typeof preset.templateStr === 'string' ? safeJsonParse_ACU(preset.templateStr, null) : preset.templateStr,
         { stripSeedRows: false },
       );
-      const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(guideData, 'switch-template');
+      const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(guideData, 'switch-template', { rewriteState });
       if (!guard.success) return;
       if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-        toast.warning('操作期间已切换聊天，已取消切换预设（未写入当前聊天）。');
+        toast.warning(
+          rewriteState.rewriteUsed
+            ? '原聊天的历史改写已保存，但期间已切换聊天，已取消切换预设（未写入当前聊天）。'
+            : '操作期间已切换聊天，已取消切换预设（未写入当前聊天）。',
+        );
         return;
       }
       const result = await applyPresetWithDestructiveConfirmAndRetry(normalized, {
         source: 'v2_table_drawer_edit',
         updateGlobal: false,
         persistChatScope: true,
-      }, scopeBefore);
+      }, scopeBefore, rewriteState);
       const applyError = getTemplateApplyError_ACU(result, '切换到目标预设失败。');
-      if (applyError) throw new Error(applyError);
+      if (applyError) throw new Error(decoratePostRewriteFailureError_ACU(rewriteState, applyError, '切换预设'));
       const warning = getTemplateApplyWarning_ACU(result);
       if (warning) {
         toast.warning(warning, { muteable: false, durationMs: 6000 });
+        flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+          toast.info(notice, { muteable: false, durationMs: 6000 });
+        });
         return;
       }
       if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
@@ -264,6 +284,9 @@ export function useTablePresetManagement() {
       const opened = await openVisualizerSurface_ACU({ source: 'v2-shell' });
       if (!opened) throw new Error('可视化编辑器加载失败。');
       toast.success(`已切换到「${normalized}」并打开可视化编辑器。`);
+      flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+        toast.info(notice, { muteable: false, durationMs: 6000 });
+      });
     });
   }
 
@@ -275,15 +298,20 @@ export function useTablePresetManagement() {
     const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
     await run(async () => {
       const scopeBefore = captureCurrentRecoveryScope_ACU();
+      const rewriteState = createV2HistoryRewriteState_ACU();
       const globalWriteCheck = canWriteCurrentProfileTemplate_ACU();
       if (!globalWriteCheck.writable) {
         throw new Error(globalWriteCheck.error);
       }
       if (doesGlobalTemplateSwitchAffectCurrentChat_ACU()) {
-        const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
+        const guard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template', { rewriteState });
         if (!guard.success) return;
         if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-          toast.warning('操作期间已切换聊天，已取消设为全局默认（未写入当前聊天）。');
+          toast.warning(
+            rewriteState.rewriteUsed
+              ? '原聊天的历史改写已保存，但期间已切换聊天，已取消设为全局默认（未写入当前聊天）。'
+              : '操作期间已切换聊天，已取消设为全局默认（未写入当前聊天）。',
+          );
           return;
         }
       }
@@ -293,12 +321,15 @@ export function useTablePresetManagement() {
         source: 'v2_table_drawer_set_default',
         updateGlobal: true,
         persistChatScope: false,
-      }, scopeBefore);
+      }, scopeBefore, rewriteState);
       const applyError = getTemplateApplyError_ACU(result, '设为全局默认失败。');
-      if (applyError) throw new Error(applyError);
+      if (applyError) throw new Error(decoratePostRewriteFailureError_ACU(rewriteState, applyError, '设为全局默认'));
       const applyWarning = getTemplateApplyWarning_ACU(result);
       if (applyWarning) toast.warning(applyWarning, { muteable: false, durationMs: 6000 });
       toast.success(`「${normalized || '默认预设'}」已设为全局默认。`);
+      flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+        toast.info(notice, { muteable: false, durationMs: 6000 });
+      });
       // S1-2：当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
       if (currentRecoveryScopeMatches_ACU(scopeBefore) && getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
         await promptFollowGlobalAfterSetDefault_ACU({
@@ -320,6 +351,7 @@ export function useTablePresetManagement() {
       toast.warning('默认预设不能删除。');
       return;
     }
+    const scopeBefore = captureCurrentRecoveryScope_ACU();
     const confirmed = await dialogStore.confirm({
       title: '删除全局模板预设',
       message: `确定要删除全局模板预设「${name}」吗？此操作不可撤销。`,
@@ -327,39 +359,98 @@ export function useTablePresetManagement() {
       confirmVariant: 'danger',
     });
     if (!confirmed) return;
+    if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+      toast.warning(`确认期间已切换聊天，已取消删除预设「${name}」（未改动当前聊天，预设未删除）。`, { muteable: false, durationMs: 6000 });
+      return;
+    }
     await run(async () => {
+      const rewriteState = createV2HistoryRewriteState_ACU();
       const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
       const wasGlobalDefault = defaultPresetName.value === normalized;
       const wasActive = normalizeTemplatePresetSelectionValue_ACU(resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true })) === normalized;
+      let globalFallbackSaved = false;
+      let originalChatFallbackSaved = false;
+
+      const buildScopeSwitchedNotice = (): string => {
+        const savedParts: string[] = [];
+        if (globalFallbackSaved) savedParts.push('全局默认回退');
+        if (originalChatFallbackSaved) savedParts.push('原聊天回退');
+        else if (rewriteState.rewriteUsed) savedParts.push('原聊天历史改写');
+        const prefix = savedParts.length > 0 ? `${savedParts.join('与')}已保存，但` : '';
+        return `${prefix}期间已切换聊天，已停止删除预设（未改动当前聊天，预设「${name}」未删除）。`;
+      };
+
       if (wasGlobalDefault) {
         // S1-3：回退到内置默认模板同样经协调器（inherit_global 聊天生效模板会变），
-        // 破坏性 blockers 需确认重试；失败则中止删除（fail-closed）。
+        // 破坏性 blockers 需确认重试；失败则停止删除（fail-closed）。
         const globalResult = await applyPresetWithDestructiveConfirmAndRetry('', {
           source: 'v2_table_drawer_delete_default_fallback',
           updateGlobal: true,
           persistChatScope: false,
-        });
+        }, scopeBefore, rewriteState);
         const globalError = getTemplateApplyError_ACU(globalResult, '全局默认回退失败，未删除预设。');
-        if (globalError) throw new Error(globalError);
+        if (globalError) {
+          const decorated = decoratePostRewriteFailureError_ACU(rewriteState, globalError, '删除预设');
+          if (!currentRecoveryScopeMatches_ACU(scopeBefore) && !decorated.includes('未删除')) {
+            throw new Error(`${decorated.replace(/[。.]$/, '')}，预设「${name}」未删除。`);
+          }
+          throw new Error(decorated);
+        }
+        globalFallbackSaved = true;
+        if (globalResult && typeof globalResult === 'object' && globalResult.reconciledCurrentChat === true) {
+          originalChatFallbackSaved = true;
+        }
       }
       if (wasActive) {
+        if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+          toast.warning(buildScopeSwitchedNotice(), { muteable: false, durationMs: 6000 });
+          return;
+        }
         const chatResult = await applyTemplatePresetToCurrent_ACU('', {
           source: 'v2_table_drawer_delete_active_fallback',
           updateGlobal: false,
           save: true,
           persistChatScope: true,
           signal: templateOperationController.signal,
+          rewriteState,
         });
         const chatError = getTemplateApplyError_ACU(chatResult, '当前聊天回退失败，未删除预设。');
-        if (chatError) throw new Error(chatError);
+        if (chatError) {
+          const decorated = decoratePostRewriteFailureError_ACU(rewriteState, chatError, '删除预设');
+          if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+            const withGlobalPrefix = globalFallbackSaved && !decorated.includes('全局默认')
+              ? `全局默认回退已保存，但${decorated}`
+              : decorated;
+            const withNotDeleted = withGlobalPrefix.includes('未删除')
+              ? withGlobalPrefix
+              : `${withGlobalPrefix.replace(/[。.]$/, '')}，预设「${name}」未删除。`;
+            throw new Error(withNotDeleted);
+          }
+          throw new Error(decorated);
+        }
+        originalChatFallbackSaved = true;
+        if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+          toast.warning(buildScopeSwitchedNotice(), { muteable: false, durationMs: 6000 });
+          return;
+        }
         const warning = getTemplateApplyWarning_ACU(chatResult);
         if (warning) {
           toast.warning(warning, { muteable: false, durationMs: 6000 });
+          flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+            toast.info(notice, { muteable: false, durationMs: 6000 });
+          });
           return;
         }
       }
+      if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+        toast.warning(buildScopeSwitchedNotice(), { muteable: false, durationMs: 6000 });
+        return;
+      }
       if (!deleteTemplatePreset_ACU(name)) throw new Error('删除失败或预设不存在。');
       toast.success(`已删除全局模板预设「${name}」。`);
+      flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+        toast.info(notice, { muteable: false, durationMs: 6000 });
+      });
     });
   }
 

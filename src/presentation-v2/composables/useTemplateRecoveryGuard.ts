@@ -11,12 +11,26 @@ import { validateCurrentChatTableRecovery_ACU } from '../../service/table/storag
 import {
   buildV2RecoveryCommitOptions_ACU,
   commitPreparedV2Recovery_ACU,
+  createV2HistoryRewriteState_ACU,
+  decoratePostRewriteFailureError_ACU,
+  flushCurrentTableArchiveSuccessNotice_ACU,
+  formatCurrentTableArchiveBlockedMessage_ACU,
   prepareV2Recovery_ACU,
   requiresUserConfirmationForInPlaceV2Recovery_ACU,
+  tryAutoEstablishCurrentTableArchive_ACU,
+  type V2HistoryRewriteState_ACU,
   type V2RecoverySummary_ACU,
 } from '../../service/table/table-v2-recovery-service';
+import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
+
+export {
+  createV2HistoryRewriteState_ACU,
+  decoratePostRewriteFailureError_ACU,
+  flushCurrentTableArchiveSuccessNotice_ACU,
+  type V2HistoryRewriteState_ACU,
+};
 
 export type TemplateRecoveryGuardAction_ACU = 'save-template' | 'switch-template' | 'manual-catch-up';
 
@@ -178,11 +192,30 @@ export function currentRecoveryScopeMatches_ACU(scopeBefore: TemplateRecoverySco
   return chatOperationScopeMatches_ACU(scopeBefore);
 }
 
+export interface TemplateRecoveryGuardOptions_ACU {
+  /** 显式操作级改写预算，在同一用户操作的多道检查间共享，确保最多改写一次历史。 */
+  rewriteState?: V2HistoryRewriteState_ACU;
+  /** 可选覆盖界面当前展示的表格快照；缺省读取 currentJsonTableData_ACU。 */
+  runtimeTableData?: TableDataObject_ACU | null;
+}
+
+function resolveRuntimeTableDataForArchiveGuard_ACU(
+  explicit?: TableDataObject_ACU | null,
+): TableDataObject_ACU {
+  const source = explicit !== undefined ? explicit : currentJsonTableData_ACU;
+  if (source && typeof source === 'object' && !Array.isArray(source)) {
+    return source as TableDataObject_ACU;
+  }
+  return { mate: { type: 'chatSheets', version: 1 } } as TableDataObject_ACU;
+}
+
 export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
   guideData: Record<string, any> | null,
   action: TemplateRecoveryGuardAction_ACU,
+  options?: TemplateRecoveryGuardOptions_ACU,
 ): Promise<TemplateRecoveryGuardResult_ACU> {
   const scopeBefore = captureCurrentRecoveryScope_ACU();
+  const rewriteState = options?.rewriteState ?? createV2HistoryRewriteState_ACU();
   const dialogStore = useDialogStore();
   const toast = useToastStore();
   const actionText = getActionDisplayName_ACU(action);
@@ -205,23 +238,20 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
   }
   if (validation.success) return { success: true, dataWasReset: false };
 
-  let summary: V2RecoverySummary_ACU;
-  try {
-    summary = await prepareV2Recovery_ACU();
-  } catch (error) {
-    if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-      return notifyScopeSwitched(false);
-    }
-    const errText = error instanceof Error ? error.message : String(error || '未知错误');
+  const validationError = 'error' in validation ? validation.error : undefined;
+  const validationAffectedKeys = 'affectedSheetKeys' in validation ? validation.affectedSheetKeys : undefined;
+
+  if (rewriteState.rewriteUsed) {
     await dialogStore.confirm({
       title: `无法安全执行${actionText}`,
       message: formatV2RecoveryNoPlanStopMessage_ACU({
         action,
-        validationError: errText || ('error' in validation ? validation.error : undefined),
-        affectedSheetKeys: 'affectedSheetKeys' in validation ? validation.affectedSheetKeys : undefined,
+        validationError,
+        affectedSheetKeys: validationAffectedKeys,
         extraTableData: guideData,
+        recheckFailed: true,
       }),
-      dangerMessage: '原记录已完整保留，未执行写入。',
+      dangerMessage: '本次操作已改写过一次历史并留有备份，不再重复改写；请先到「数据管理」页导出原始数据帧备份。',
       confirmLabel: '知道了',
       cancelLabel: '关闭',
       confirmVariant: 'primary',
@@ -229,8 +259,129 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
     return { success: false, dataWasReset: false };
   }
 
+  const tryCurrentTableArchiveFallback = async (fallbackContext: {
+    priorSummary?: V2RecoverySummary_ACU | null;
+    fallbackError?: string;
+    affectedSheetKeys?: readonly string[];
+  }): Promise<TemplateRecoveryGuardResult_ACU> => {
+    const archiveAttempt = await tryAutoEstablishCurrentTableArchive_ACU({
+      chat: getChatArray_ACU(),
+      isolationKey: scopeBefore.isolationKey,
+      runtimeTableData: resolveRuntimeTableDataForArchiveGuard_ACU(options?.runtimeTableData),
+      scopeBefore,
+      rewriteState,
+    });
+
+    if (archiveAttempt.outcome === 'scope_switched') {
+      return notifyScopeSwitched(archiveAttempt.committedToOriginalChat);
+    }
+    if (archiveAttempt.outcome === 'rewrite_budget_exhausted') {
+      await dialogStore.confirm({
+        title: `无法安全执行${actionText}`,
+        message: formatV2RecoveryNoPlanStopMessage_ACU({
+          action,
+          summary: fallbackContext.priorSummary,
+          validationError: fallbackContext.fallbackError || validationError,
+          affectedSheetKeys: fallbackContext.affectedSheetKeys || validationAffectedKeys,
+          extraTableData: guideData,
+          recheckFailed: true,
+        }),
+        dangerMessage: '本次操作已改写过一次历史并留有备份，不再重复改写。',
+        confirmLabel: '知道了',
+        cancelLabel: '关闭',
+        confirmVariant: 'primary',
+      });
+      return { success: false, dataWasReset: false };
+    }
+    if (archiveAttempt.outcome === 'blocked') {
+      const runtimeForLabel = resolveRuntimeTableDataForArchiveGuard_ACU(options?.runtimeTableData);
+      await dialogStore.confirm({
+        title: `无法安全执行${actionText}`,
+        message: formatCurrentTableArchiveBlockedMessage_ACU(archiveAttempt.assessment, {
+          actionText,
+          priorSummary: fallbackContext.priorSummary,
+          fallbackError: fallbackContext.fallbackError || validationError,
+          extraTableData: {
+            ...runtimeForLabel,
+            ...(guideData && typeof guideData === 'object' ? guideData : {}),
+          },
+        }),
+        dangerMessage: '原记录已完整保留，未执行写入。',
+        confirmLabel: '知道了',
+        cancelLabel: '关闭',
+        confirmVariant: 'primary',
+      });
+      return { success: false, dataWasReset: false };
+    }
+    if (archiveAttempt.outcome === 'committed_postcondition_failed') {
+      await dialogStore.confirm({
+        title: '新存档已保存，但运行时重载失败',
+        message: `已以当前表格建立新存档并留有备份，但运行时重载失败：${archiveAttempt.commit.error || '未知错误'}。\n已停止「${actionText}」，请重新加载当前聊天核对数据后再试。`,
+        dangerMessage: '注意：新存档已写入聊天记录并留有备份（不是未改动状态），请先重新加载聊天。',
+        confirmLabel: '知道了',
+        cancelLabel: '关闭',
+        confirmVariant: 'primary',
+      });
+      return { success: false, dataWasReset: false };
+    }
+    if (archiveAttempt.outcome === 'commit_failed') {
+      await dialogStore.confirm({
+        title: '建立新存档失败',
+        message: `尝试以当前表格建立新存档时保存失败：${archiveAttempt.commit.error || '未知错误'}。\n已保留当前聊天原记录且未继续「${actionText}」。`,
+        dangerMessage: '原记录已完整保留，未写入损坏改动；建议先到「数据管理」页导出原始数据帧备份。',
+        confirmLabel: '知道了',
+        cancelLabel: '关闭',
+        confirmVariant: 'primary',
+      });
+      return { success: false, dataWasReset: false };
+    }
+
+    // 建档成功：不弹「损坏」提示，写后重新检查；仍不通过就停止并说明，不循环重试。
+    const recheck = await validateCurrentChatTableRecovery_ACU();
+    if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+      return notifyScopeSwitched(true);
+    }
+    if (recheck.success) {
+      return { success: true, dataWasReset: false };
+    }
+    await dialogStore.confirm({
+      title: '建立新存档后重新检查未通过',
+      message: formatV2RecoveryNoPlanStopMessage_ACU({
+        action,
+        summary: fallbackContext.priorSummary,
+        validationError: 'error' in recheck ? recheck.error : undefined,
+        affectedSheetKeys: 'affectedSheetKeys' in recheck ? recheck.affectedSheetKeys : undefined,
+        extraTableData: guideData,
+        recheckFailed: true,
+      }),
+      dangerMessage: '已以当前表格建立新存档并留有备份，但重新检查仍未通过，已停止重试。',
+      confirmLabel: '知道了',
+      cancelLabel: '关闭',
+      confirmVariant: 'primary',
+    });
+    return { success: false, dataWasReset: false };
+  };
+
+  let summary: V2RecoverySummary_ACU | null = null;
+  let prepareErrorText: string | undefined;
+  try {
+    summary = await prepareV2Recovery_ACU();
+  } catch (error) {
+    if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+      return notifyScopeSwitched(false);
+    }
+    prepareErrorText = error instanceof Error ? error.message : String(error || '未知错误');
+  }
+
   if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
     return notifyScopeSwitched(false);
+  }
+
+  if (prepareErrorText !== undefined || !summary) {
+    return tryCurrentTableArchiveFallback({
+      fallbackError: prepareErrorText || validationError,
+      affectedSheetKeys: validationAffectedKeys,
+    });
   }
 
   if (summary.status === 'healthy') {
@@ -239,39 +390,19 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
       return notifyScopeSwitched(false);
     }
     if (recheck.success) return { success: true, dataWasReset: false };
-    await dialogStore.confirm({
-      title: `无法安全执行${actionText}`,
-      message: formatV2RecoveryNoPlanStopMessage_ACU({
-        action,
-        summary,
-        validationError: 'error' in recheck ? recheck.error : ('error' in validation ? validation.error : undefined),
-        affectedSheetKeys: 'affectedSheetKeys' in recheck ? recheck.affectedSheetKeys : ('affectedSheetKeys' in validation ? validation.affectedSheetKeys : undefined),
-        extraTableData: guideData,
-      }),
-      dangerMessage: '原记录已完整保留，未执行写入。',
-      confirmLabel: '知道了',
-      cancelLabel: '关闭',
-      confirmVariant: 'primary',
+    return tryCurrentTableArchiveFallback({
+      priorSummary: summary,
+      fallbackError: 'error' in recheck ? recheck.error : validationError,
+      affectedSheetKeys: 'affectedSheetKeys' in recheck ? recheck.affectedSheetKeys : validationAffectedKeys,
     });
-    return { success: false, dataWasReset: false };
   }
 
   if (!summary.planId || !summary.status.startsWith('recoverable_')) {
-    await dialogStore.confirm({
-      title: `无法安全执行${actionText}`,
-      message: formatV2RecoveryNoPlanStopMessage_ACU({
-        action,
-        summary,
-        validationError: 'error' in validation ? validation.error : undefined,
-        affectedSheetKeys: 'affectedSheetKeys' in validation ? validation.affectedSheetKeys : undefined,
-        extraTableData: guideData,
-      }),
-      dangerMessage: '原记录已完整保留，未执行写入。',
-      confirmLabel: '知道了',
-      cancelLabel: '关闭',
-      confirmVariant: 'primary',
+    return tryCurrentTableArchiveFallback({
+      priorSummary: summary,
+      fallbackError: validationError,
+      affectedSheetKeys: validationAffectedKeys,
     });
-    return { success: false, dataWasReset: false };
   }
 
   const needsConfirmation = requiresUserConfirmationForInPlaceV2Recovery_ACU(summary);
@@ -288,10 +419,14 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
 
   const commitOptions = buildV2RecoveryCommitOptions_ACU(summary, needsConfirmation);
   const commitResult = await commitPreparedV2Recovery_ACU(summary.planId, commitOptions);
+  const savedToOriginal = commitResult.status === 'committed'
+    || commitResult.status === 'committed_postcondition_failed';
+  if (savedToOriginal) {
+    rewriteState.rewriteUsed = true;
+    rewriteState.rewriteKind = 'v2_recovery';
+  }
 
   if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-    const savedToOriginal = commitResult.status === 'committed'
-      || commitResult.status === 'committed_postcondition_failed';
     return notifyScopeSwitched(savedToOriginal);
   }
 

@@ -2414,6 +2414,37 @@ function hasAnyRestorableRecoveryBackup_ACU(chat: any[], isolationKey: string): 
   return false;
 }
 
+/**
+ * 判断当前隔离域是否存在带有效表格数据或不可安全还原的旧恢复备份
+ * （跳过 `demoted_template_only_root` 与无数据行空备份）。
+ * 用于零根/空表场景拦截（如手动重填遇到「只剩旧备份」时保持拦截、留给 K3 选择）。
+ */
+export function hasAnyBlockingRecoveryBackup_ACU(chat: any[] | null | undefined, isolationKey: string): boolean {
+  if (!Array.isArray(chat) || chat.length === 0) return false;
+  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (!tagData || typeof tagData !== 'object') continue;
+    const candidates: TableV2RecoveryBackup_ACU[] = [];
+    if (tagData.recoveryBackup && typeof tagData.recoveryBackup === 'object') {
+      candidates.push(tagData.recoveryBackup);
+    }
+    if (Array.isArray(tagData.recoveryBackupHistory)) {
+      for (const item of tagData.recoveryBackupHistory) {
+        if (item && typeof item === 'object') candidates.push(item);
+      }
+    }
+    for (const backup of candidates) {
+      const inspection = inspectRecoveryBackupEntry_ACU(backup);
+      if (inspection.kind === 'valid_full_data' || inspection.kind === 'block_non_restorable') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function scanArchiveUnreadableRecords_ACU(
   chat: any[],
   isolationKey: string,
@@ -3441,4 +3472,254 @@ export async function establishCurrentTableArchive_ACU(
     confirmProceed: options.confirmProceed,
   });
   return { assessment, commit };
+}
+
+// ─── K2：显式操作级改写预算与受阻自动建档辅助 ─────────────────────────────────
+
+/**
+ * 显式操作级改写状态：在单次用户操作（换模板、可视化保存、手动追平、手动填表）的
+ * 多道检查之间显式传递，禁止使用模块级全局标记。
+ * 保证整个用户操作最多改写一次历史，且只在原操作成功后展示一次旧坏记录轻提示。
+ */
+export interface V2HistoryRewriteState_ACU {
+  rewriteUsed: boolean;
+  rewriteKind?: 'v2_recovery' | 'current_table_archive';
+  unreadableOldRecordCount?: number;
+  unreadableNotice?: string;
+  noticeShown?: boolean;
+}
+
+export function createV2HistoryRewriteState_ACU(): V2HistoryRewriteState_ACU {
+  return { rewriteUsed: false };
+}
+
+export function flushCurrentTableArchiveSuccessNotice_ACU(
+  rewriteState: V2HistoryRewriteState_ACU | null | undefined,
+  showNotice: (notice: string) => void,
+): boolean {
+  if (!rewriteState || rewriteState.rewriteKind !== 'current_table_archive') return false;
+  if (!rewriteState.unreadableNotice || rewriteState.noticeShown) return false;
+  rewriteState.noticeShown = true;
+  showNotice(rewriteState.unreadableNotice);
+  return true;
+}
+
+export function decoratePostRewriteFailureError_ACU(
+  rewriteState: V2HistoryRewriteState_ACU | null | undefined,
+  errorText: string,
+  actionLabel = '本次操作',
+): string {
+  const clean = String(errorText || '操作未完成。').trim();
+  if (!rewriteState?.rewriteUsed) return clean;
+  if (
+    clean.includes('历史已改写')
+    || clean.includes('新存档已保存')
+    || clean.includes('历史修复已保存')
+    || clean.includes('历史已以当前表格建立新存档')
+  ) {
+    return clean;
+  }
+  const kindText = rewriteState.rewriteKind === 'current_table_archive'
+    ? '历史已以当前表格建立新存档并留有备份'
+    : '历史已改写并留有备份';
+  return `${kindText}，但${actionLabel}未完成：${clean}`;
+}
+
+export function formatCurrentTableArchiveBlockedMessage_ACU(
+  assessment: CurrentTableArchiveAssessment_ACU,
+  options: {
+    actionText: string;
+    priorSummary?: V2RecoverySummary_ACU | null;
+    fallbackError?: string;
+    extraTableData?: Record<string, any> | null;
+  },
+): string {
+  const tableLabels = new Set<string>();
+  const addSheetLabel = (sheetKey?: string, sheetName?: string): void => {
+    const cleanKey = typeof sheetKey === 'string' ? sheetKey.trim() : '';
+    const cleanName = typeof sheetName === 'string' ? sheetName.trim() : '';
+    const extraName = !cleanName && cleanKey && options.extraTableData?.[cleanKey]?.name
+      ? String(options.extraTableData[cleanKey].name).trim()
+      : '';
+    const name = cleanName || extraName;
+    if (name && cleanKey) tableLabels.add(`「${name}」（${cleanKey}）`);
+    else if (name) tableLabels.add(`「${name}」`);
+    else if (cleanKey) tableLabels.add(cleanKey);
+  };
+  for (const diff of assessment.runtimeDiffs) addSheetLabel(diff.sheetKey, diff.sheetName);
+  for (const merge of assessment.conflictingIdentityMerges) addSheetLabel(merge.toKey, merge.canonicalName);
+  for (const item of assessment.unreadableSheets) addSheetLabel(item.sheetKey, item.sheetName);
+  for (const key of options.priorSummary?.affectedSheetKeys || []) addSheetLabel(key);
+
+  const floorLabelByIndex = new Map<number, string>();
+  const addFloor = (messageIndex?: number, aiFloor?: number): void => {
+    if (typeof messageIndex !== 'number' || !Number.isInteger(messageIndex) || messageIndex < 0) return;
+    const hasAiFloor = typeof aiFloor === 'number' && Number.isInteger(aiFloor) && aiFloor > 0;
+    if (hasAiFloor) {
+      floorLabelByIndex.set(messageIndex, `第 ${aiFloor} AI楼层（消息 #${messageIndex}）`);
+    } else if (!floorLabelByIndex.has(messageIndex)) {
+      floorLabelByIndex.set(messageIndex, `消息 #${messageIndex}`);
+    }
+  };
+  for (const item of assessment.unreadableSheets) addFloor(item.messageIndex, item.aiFloor);
+  if (floorLabelByIndex.size === 0 && typeof assessment.targetMessageIndex === 'number') {
+    addFloor(assessment.targetMessageIndex, assessment.targetAiFloor);
+  }
+  if (typeof options.priorSummary?.sourceMessageIndex === 'number') {
+    addFloor(options.priorSummary.sourceMessageIndex);
+  }
+  const floorLabels = [...floorLabelByIndex.values()];
+
+  const reasons: string[] = [];
+  if (assessment.runtimeDiffs.length > 0) {
+    const diffDetails = assessment.runtimeDiffs.map(diff => {
+      if (diff.reason === 'missing_in_replay') return `「${diff.sheetName}」在界面存在但历史回放缺失`;
+      if (diff.reason === 'missing_in_runtime') return `「${diff.sheetName}」在历史回放存在但界面未显示`;
+      return `「${diff.sheetName}」界面 ${diff.runtimeRowCount} 行与历史回放 ${diff.replayRowCount} 行不一致`;
+    });
+    reasons.push(`重新读取的表格与界面显示不一致：${diffDetails.join('；')}`);
+  }
+  if (assessment.conflictingIdentityMerges.length > 0) {
+    const mergeDetails = assessment.conflictingIdentityMerges.map(
+      item => `「${item.canonicalName}」归并覆盖了 ${item.conflictingRowIds.length} 行不同内容`,
+    );
+    reasons.push(`兼容归并存在内容不同的行覆盖：${mergeDetails.join('；')}`);
+  }
+  if (assessment.unreadableSheets.length > 0) {
+    const sheetDetails = assessment.unreadableSheets.map(item => {
+      const cleanKey = typeof item.sheetKey === 'string' ? item.sheetKey.trim() : '';
+      const cleanName = typeof item.sheetName === 'string' ? item.sheetName.trim() : '';
+      const extraName = !cleanName && cleanKey && options.extraTableData?.[cleanKey]?.name
+        ? String(options.extraTableData[cleanKey].name).trim()
+        : '';
+      const resolvedName = cleanName || extraName;
+      const target = resolvedName && cleanKey
+        ? `「${resolvedName}」（${cleanKey}）`
+        : (resolvedName || cleanKey ? `「${resolvedName || cleanKey}」` : '（无法判断归属表）');
+      return `第 ${item.aiFloor} AI楼层（消息 #${item.messageIndex}）${target}：${item.reason}`;
+    });
+    const hasUnattributable = assessment.unreadableSheets.some(item => !item.attributable);
+    reasons.push(hasUnattributable
+      ? `检测到无法判断归属表的损坏记录，不能假定其他表不受影响：${sheetDetails.join('；')}`
+      : `部分表或隐藏表读不出：${sheetDetails.join('；')}`);
+  }
+  if (assessment.status === 'unreadable_or_empty' && assessment.hasRestorableRecoveryBackup) {
+    reasons.push('当前表格不可读出或为空，但检测到聊天中保留了可还原的旧备份（需用户选择处理方式，当前未自动写入）');
+  }
+  if (reasons.length === 0 && assessment.message) {
+    reasons.push(assessment.message);
+  }
+  if (options.priorSummary?.message && !reasons.some(item => item.includes(options.priorSummary!.message))) {
+    reasons.push(options.priorSummary.message);
+  }
+  if (options.fallbackError && !reasons.some(item => item.includes(options.fallbackError!))) {
+    reasons.push(options.fallbackError);
+  }
+
+  const reasonText = reasons.join('；') || '当前聊天历史需要人工核对处理。';
+  const lines = [
+    `无法自动以当前表格继续，已停止「${options.actionText}」且未写入任何数据。`,
+    `涉及表格：${tableLabels.size > 0 ? [...tableLabels].join('、') : '未定位到具体单表（全历史检查受阻）'}`,
+    ...(floorLabels.length > 0 ? [`定位楼层：${floorLabels.join('、')}`] : []),
+    `原因：${reasonText}`,
+    ...(reasonText.includes('导出原始数据帧备份')
+      ? []
+      : ['建议：请先到「数据管理」页点击「导出原始数据帧备份」保留现场，再排查或处理问题。']),
+  ];
+  return lines.join('\n');
+}
+
+export type TryAutoEstablishCurrentTableArchiveResult_ACU =
+  | {
+    outcome: 'committed';
+    assessment: CurrentTableArchiveAssessment_ACU;
+    commit: CurrentTableArchiveCommitResult_ACU;
+  }
+  | {
+    outcome: 'blocked';
+    assessment: CurrentTableArchiveAssessment_ACU;
+  }
+  | {
+    outcome: 'commit_failed';
+    assessment: CurrentTableArchiveAssessment_ACU;
+    commit: CurrentTableArchiveCommitResult_ACU;
+  }
+  | {
+    outcome: 'committed_postcondition_failed';
+    assessment: CurrentTableArchiveAssessment_ACU;
+    commit: CurrentTableArchiveCommitResult_ACU;
+  }
+  | {
+    outcome: 'scope_switched';
+    committedToOriginalChat: boolean;
+    assessment?: CurrentTableArchiveAssessment_ACU;
+    commit?: CurrentTableArchiveCommitResult_ACU;
+  }
+  | {
+    outcome: 'rewrite_budget_exhausted';
+  };
+
+/**
+ * K2 共用入口：在单次操作内最多尝试一次「以当前表格建立新存档」。
+ * 仅当评估状态为 `ready` 且不需要确认时才执行写入；其余情况（与界面不一致、归并覆盖冲突、
+ * 部分读不出、全部读不出、只剩旧备份）一律零写入返回 `blocked`（留给 K3）。
+ */
+export async function tryAutoEstablishCurrentTableArchive_ACU(options: {
+  chat?: any[];
+  isolationKey?: string;
+  runtimeTableData?: TableDataObject_ACU | null;
+  scopeBefore?: ChatOperationScopeSnapshot_ACU;
+  rewriteState: V2HistoryRewriteState_ACU;
+}): Promise<TryAutoEstablishCurrentTableArchiveResult_ACU> {
+  if (options.rewriteState.rewriteUsed) {
+    return { outcome: 'rewrite_budget_exhausted' };
+  }
+  const scopeBefore = options.scopeBefore ?? captureChatOperationScope_ACU(options.chat, options.isolationKey);
+  if (!chatOperationScopeMatches_ACU(scopeBefore)) {
+    return { outcome: 'scope_switched', committedToOriginalChat: false };
+  }
+
+  const assessment = await prepareCurrentTableArchive_ACU({
+    chat: options.chat ?? getChatArray_ACU(),
+    isolationKey: options.isolationKey ?? scopeBefore.isolationKey,
+    runtimeTableData: options.runtimeTableData,
+  });
+
+  if (!chatOperationScopeMatches_ACU(scopeBefore)) {
+    return { outcome: 'scope_switched', committedToOriginalChat: false, assessment };
+  }
+
+  if (assessment.status !== 'ready' || assessment.requiresConfirmation || !assessment.planId) {
+    return { outcome: 'blocked', assessment };
+  }
+
+  const commit = await commitPreparedCurrentTableArchive_ACU(assessment.planId);
+  const savedToOriginal = commit.status === 'committed' || commit.status === 'committed_postcondition_failed';
+
+  if (savedToOriginal) {
+    options.rewriteState.rewriteUsed = true;
+    options.rewriteState.rewriteKind = 'current_table_archive';
+    if (typeof commit.unreadableOldRecordCount === 'number' && commit.unreadableOldRecordCount > 0) {
+      options.rewriteState.unreadableOldRecordCount = commit.unreadableOldRecordCount;
+      options.rewriteState.unreadableNotice = commit.notice
+        || `有 ${commit.unreadableOldRecordCount} 条旧记录读不出，已留备份。`;
+    }
+  }
+
+  if (commit.scopeChanged || !chatOperationScopeMatches_ACU(scopeBefore)) {
+    return {
+      outcome: 'scope_switched',
+      committedToOriginalChat: savedToOriginal,
+      assessment,
+      commit,
+    };
+  }
+
+  if (commit.status === 'committed_postcondition_failed') {
+    return { outcome: 'committed_postcondition_failed', assessment, commit };
+  }
+  if (commit.status !== 'committed') {
+    return { outcome: 'commit_failed', assessment, commit };
+  }
+  return { outcome: 'committed', assessment, commit };
 }

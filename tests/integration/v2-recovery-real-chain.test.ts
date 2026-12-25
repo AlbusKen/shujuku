@@ -1485,7 +1485,9 @@ describe('第四轮复核 1：手动填表被锚点预检阻断时向用户透�
 
   it('提交失败（commit_failed_rolled_back）：透出 commitResult.error、说明未保存更改、补齐楼层与导出提示，零 AI 且聊天未变', async () => {
     const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    const dataOld = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
     const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(dataA));
     h.state.chat = [
       {
         is_user: false,
@@ -1493,18 +1495,20 @@ describe('第四轮复核 1：手动填表被锚点预检阻断时向用户透�
         TavernDB_ACU_IsolatedData: {
           '': {
             _acu_storage_version: 2,
-            storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
-            recoveryBackup: {
-              version: 1,
-              createdAt: 1700000001000,
-              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
-              sourceMessageIndex: 0,
-              storageFrame: makeFullFrame(dataA, 'init', 1),
-            },
+            storageFrame: makeFullFrame(dataOld, 'init', 1),
           },
         },
       },
-      { is_user: false, mes: 'AI 2' },
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: makeFullFrame(dataA, 'manual_refill', 2),
+          },
+        },
+      },
     ];
     const chatBefore = JSON.stringify(h.state.chat);
     h.saveChatStrict.mockRejectedValueOnce(new Error('磁盘已满无法保存'));
@@ -1516,8 +1520,8 @@ describe('第四轮复核 1：手动填表被锚点预检阻断时向用户透�
     expect(result.success).toBe(false);
     expect(result.error).toContain('磁盘已满无法保存');
     expect(result.error).toContain('未保存');
-    expect(result.error).toContain('第 1 AI楼层');
-    expect(result.error).toContain('#0');
+    expect(result.error).toContain('第 2 AI楼层');
+    expect(result.error).toContain('#1');
     expect(result.error).toContain('导出原始数据帧备份');
     expect((result.error?.match(/导出原始数据帧备份/g) || []).length).toBe(1);
     expect(result.error).not.toContain('V2 orchestrateManualUpdate:anchor_preflight');
@@ -1530,7 +1534,9 @@ describe('第四轮复核 1：手动填表被锚点预检阻断时向用户透�
   it('已保存但重新加载失败（committed_postcondition_failed）：明确提示「修复已保存，但后续检查或重新加载失败」并引导重载聊天，不说成未保存或已回滚', async () => {
     const recoveryMod = await import('../../src/service/table/table-v2-recovery-service');
     const { orchestrateManualUpdate_ACU } = await import('../../src/service/table/update-orchestrator');
+    const dataOld = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
     const dataA = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(dataA));
     h.state.chat = [
       {
         is_user: false,
@@ -1538,18 +1544,20 @@ describe('第四轮复核 1：手动填表被锚点预检阻断时向用户透�
         TavernDB_ACU_IsolatedData: {
           '': {
             _acu_storage_version: 2,
-            storageFrame: { version: 2, headRevision: 'rev-0', logEntries: [] },
-            recoveryBackup: {
-              version: 1,
-              createdAt: 1700000001000,
-              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
-              sourceMessageIndex: 0,
-              storageFrame: makeFullFrame(dataA, 'init', 1),
-            },
+            storageFrame: makeFullFrame(dataOld, 'init', 1),
           },
         },
       },
-      { is_user: false, mes: 'AI 2' },
+      {
+        is_user: false,
+        mes: 'AI 2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: makeFullFrame(dataA, 'manual_refill', 2),
+          },
+        },
+      },
     ];
     const spy = vi.spyOn(recoveryMod, 'commitPreparedV2Recovery_ACU').mockResolvedValueOnce({
       status: 'committed_postcondition_failed',
@@ -1794,19 +1802,49 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     ];
   };
 
+  /** 手动填表真正免确认恢复计划夹具：双完整存档收敛（#0 降级留备份、#1 保留为唯一完整存档且保留「龙牙剑」） */
+  const makeRedundantFullCheckpointChat = () => {
+    const oldData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '铁剑']]) };
+    const latestData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: makeSheet('背包', [['row_id', '名称'], ['1', '龙牙剑']]) };
+    return [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        send_date: '2026-12-25 10:00',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: makeFullFrame(oldData, 'init', 1),
+          },
+        },
+      },
+      {
+        is_user: false,
+        mes: 'AI 2',
+        send_date: '2026-12-25 10:05',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: makeFullFrame(latestData, 'manual_refill', 2),
+          },
+        },
+      },
+    ];
+  };
+
   it('保存等待期间切换聊天且保存成功：落盘已写入修复根，手动填表、换模板、手动追平均不再提示未保存', async () => {
     const { orchestrateManualUpdate_ACU, orchestrateManualCatchUp_ACU } = await import('../../src/service/table/update-orchestrator');
     const { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } = await import('../../src/presentation-v2/composables/useTemplateRecoveryGuard');
     const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
     const { useToastStore } = await import('../../src/presentation-v2/stores/toast-store');
 
-    const resetToOriginalChat = () => {
+    const resetToOriginalChat = (chatFactory: () => any[] = makeRecoverableBackupChat) => {
       h.state.chatKey = 'chat-real-a';
       h.state.hostChatId = 'chat-real-a';
       h.state.isolationKey = '';
       h.state.settings.dataIsolationEnabled = false;
       h.state.settings.dataIsolationCode = '';
-      h.state.chat = makeRecoverableBackupChat();
+      h.state.chat = chatFactory();
       h.reloadStorageProvider.mockClear();
       h.callCustomOpenAI.mockClear();
     };
@@ -1823,8 +1861,8 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
       return () => persistedSnapshot;
     };
 
-    // (1) 手动填表入口
-    resetToOriginalChat();
+    // (1) 手动填表入口（使用免确认重复完整存档收敛夹具）
+    resetToOriginalChat(makeRedundantFullCheckpointChat);
     const getManualPersisted = installSwitchChatOnSave();
     const processBatch = vi.fn(async () => ({ success: true }));
     const manualRes = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
@@ -1837,8 +1875,11 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     expect(manualRes.error).not.toContain('未保存');
     expect(manualRes.error).not.toContain('已回滚');
     expect(manualRes.error).not.toContain('终止');
-    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
-    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.data?.sheet_0?.content?.[1]?.[1]).toBe('龙牙剑');
+    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint).toBeUndefined();
+    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.headRevision).toBe('redundant-full-downgraded');
+    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.recoveryBackup?.recoveryKind).toBe('redundant_full_checkpoint_convergence');
+    expect(getManualPersisted()?.[1]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.kind).toBe('full');
+    expect(getManualPersisted()?.[1]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.data?.sheet_0?.content?.[1]?.[1]).toBe('龙牙剑');
     expect(h.state.chat).toEqual([{ is_user: false, mes: '新聊天 B 开场白', send_date: '2026-12-25 11:00' }]);
     expect(processBatch).not.toHaveBeenCalled();
     expect(h.reloadStorageProvider).not.toHaveBeenCalled();
@@ -1885,13 +1926,13 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
     const { useToastStore } = await import('../../src/presentation-v2/stores/toast-store');
 
-    const resetToOriginalScope = () => {
+    const resetToOriginalScope = (chatFactory: () => any[] = makeRecoverableBackupChat) => {
       h.state.chatKey = 'chat-real-a';
       h.state.hostChatId = 'chat-real-a';
       h.state.isolationKey = '';
       h.state.settings.dataIsolationEnabled = false;
       h.state.settings.dataIsolationCode = '';
-      h.state.chat = makeRecoverableBackupChat();
+      h.state.chat = chatFactory();
       h.reloadStorageProvider.mockClear();
       h.callCustomOpenAI.mockClear();
     };
@@ -1907,8 +1948,8 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
       return () => persistedSnapshot;
     };
 
-    // (1) 手动填表入口（仅切换隔离标识，与切换聊天措辞区分）
-    resetToOriginalScope();
+    // (1) 手动填表入口（仅切换隔离标识，与切换聊天措辞区分；使用免确认重复完整存档收敛夹具）
+    resetToOriginalScope(makeRedundantFullCheckpointChat);
     const getManualPersisted = installSwitchIsolationOnSave();
     const processBatch = vi.fn(async () => ({ success: true }));
     const manualRes = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, vi.fn(async () => undefined), {
@@ -1923,7 +1964,11 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     expect(manualRes.error).not.toContain('未保存');
     expect(manualRes.error).not.toContain('已回滚');
     expect(manualRes.error).not.toContain('终止');
-    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.reason).toBe('integrity_repair');
+    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint).toBeUndefined();
+    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.headRevision).toBe('redundant-full-downgraded');
+    expect(getManualPersisted()?.[0]?.TavernDB_ACU_IsolatedData?.['']?.recoveryBackup?.recoveryKind).toBe('redundant_full_checkpoint_convergence');
+    expect(getManualPersisted()?.[1]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.kind).toBe('full');
+    expect(getManualPersisted()?.[1]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.data?.sheet_0?.content?.[1]?.[1]).toBe('龙牙剑');
     expect(processBatch).not.toHaveBeenCalled();
     expect(h.reloadStorageProvider).not.toHaveBeenCalled();
 
@@ -2020,7 +2065,7 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     h.state.isolationKey = '';
     h.state.settings.dataIsolationEnabled = false;
     h.state.settings.dataIsolationCode = '';
-    h.state.chat = makeRecoverableBackupChat();
+    h.state.chat = makeRedundantFullCheckpointChat();
 
     const chatBMessages = [{ is_user: false, mes: '新聊天 B 首楼', send_date: '2026-12-25 14:00' }];
     h.saveChatStrict.mockImplementationOnce(async () => {
@@ -2051,7 +2096,7 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     h.state.isolationKey = '';
     h.state.settings.dataIsolationEnabled = false;
     h.state.settings.dataIsolationCode = '';
-    h.state.chat = makeRecoverableBackupChat();
+    h.state.chat = makeRedundantFullCheckpointChat();
     const beforeSnapshot = JSON.parse(JSON.stringify(h.state.chat));
 
     h.saveChatStrict.mockImplementationOnce(async () => {
@@ -2084,7 +2129,7 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     h.state.isolationKey = '';
     h.state.settings.dataIsolationEnabled = false;
     h.state.settings.dataIsolationCode = '';
-    h.state.chat = makeRecoverableBackupChat();
+    h.state.chat = makeRedundantFullCheckpointChat();
 
     const spy = vi.spyOn(recoveryMod, 'commitPreparedV2Recovery_ACU').mockResolvedValueOnce({
       status: 'committed_postcondition_failed',

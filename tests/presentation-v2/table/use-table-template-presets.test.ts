@@ -291,7 +291,11 @@ describe('useTableTemplatePresets', () => {
 
     await presets.selectChatPreset('chat-A');
 
-    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU).toHaveBeenCalledWith(expect.any(Object), 'switch-template');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU).toHaveBeenCalledWith(
+      expect.any(Object),
+      'switch-template',
+      { rewriteState: expect.objectContaining({ rewriteUsed: false }) },
+    );
     expect(applyTemplatePresetToCurrent_ACU).not.toHaveBeenCalled();
   });
 

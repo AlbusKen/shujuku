@@ -335,19 +335,38 @@ const mockPrepareV2Recovery = vi.fn(async (options: any) => ({
   message: '仅检测到无 base 的 V2 日志；无法编造恢复数据。',
 }));
 const mockCommitPreparedV2Recovery = vi.fn(async (planId: string) => ({ status: 'committed', planId }));
-vi.mock('../../../src/service/table/table-v2-recovery-service', () => ({
-  prepareV2Recovery_ACU: (...args: any[]) => mockPrepareV2Recovery(...args),
-  commitPreparedV2Recovery_ACU: (...args: any[]) => mockCommitPreparedV2Recovery(...args),
-  requiresUserConfirmationForInPlaceV2Recovery_ACU: (summary: any) => (
-    Boolean(summary && (summary.requiresConfirmation === true || summary.status === 'recoverable_from_recovery_backup'))
-  ),
-  buildV2RecoveryCommitOptions_ACU: (summary: any, confirmed: boolean) => {
-    if (!confirmed || !summary?.requiresConfirmation) return {};
-    if (summary.status === 'recoverable_compat_tolerant_replay') return { confirmCompatTolerantFixation: true };
-    if (summary.status === 'recoverable_orphan_data_replace') return { confirmOrphanDataReplace: true };
-    return {};
-  },
-}));
+vi.mock('../../../src/service/table/table-v2-recovery-service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/table-v2-recovery-service')>();
+  return {
+    ...actual,
+    prepareV2Recovery_ACU: (...args: any[]) => mockPrepareV2Recovery(...args),
+    commitPreparedV2Recovery_ACU: (...args: any[]) => mockCommitPreparedV2Recovery(...args),
+    tryAutoEstablishCurrentTableArchive_ACU: vi.fn(async () => ({
+      outcome: 'blocked' as const,
+      assessment: {
+        status: 'unreadable_or_empty' as const,
+        isolationKey: '',
+        requiresConfirmation: false,
+        hasRestorableRecoveryBackup: false,
+        unreadableOldRecords: [],
+        unreadableSheets: [],
+        runtimeDiffs: [],
+        conflictingIdentityMerges: [],
+        rowIdRepairCount: 0,
+        message: '聊天记录中没有可独立回放的表格数据。',
+      },
+    })),
+    requiresUserConfirmationForInPlaceV2Recovery_ACU: (summary: any) => (
+      Boolean(summary && (summary.requiresConfirmation === true || summary.status === 'recoverable_from_recovery_backup'))
+    ),
+    buildV2RecoveryCommitOptions_ACU: (summary: any, confirmed: boolean) => {
+      if (!confirmed || !summary?.requiresConfirmation) return {};
+      if (summary.status === 'recoverable_compat_tolerant_replay') return { confirmCompatTolerantFixation: true };
+      if (summary.status === 'recoverable_orphan_data_replace') return { confirmOrphanDataReplace: true };
+      return {};
+    },
+  };
+});
 
 // provisional bridge 模块 mock：orchestrator 的 catch-up 测试默认不走 bridge 路径，
 // 跨边界用例显式驱动 establish/finalize/rollback/recover 的调用顺序与结果。
@@ -3507,7 +3526,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', '值A']] } } },
               logEntries: [{
                 seq: 1,
                 entryId: 'summary-row-1',
@@ -3586,6 +3605,11 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockSettings.manualUpdateContextDepth = 2;
     mockSettings.manualUpdateBatchSize = 1;
     mockSettings = { ...mockSettings, summaryVectorIndexModeEnabled: true };
+    mockEnsureSummaryVectorMirrorAfterTableFill.mockResolvedValue({
+      attempted: true,
+      skipped: false,
+      reason: 'mirror_synced',
+    });
     mockEnqueueSummaryVectorIndexFlush.mockClear();
     mockArchiveSummaryVectorIndexNow.mockClear();
     mockRebuildCurrentSummaryVectorIndexNow.mockClear();
@@ -3643,7 +3667,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', '事件']] } } },
               logEntries: [{
                 seq: 1, entryId: 'opaque-summary-operation', createdAt: 1, source: 'manual_crud', targetMessageIndex: 1, aiFloor: 1,
                 filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
@@ -3705,7 +3729,15 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 0,
+                data: {
+                  mate: { type: 'chatSheets', version: 1 },
+                  sheet_0: { name: '纪要表', content: [['row_id', '事件'], ['1', '基线']] },
+                },
+              },
               summaryVectorIndexFrame: {
                 version: 3,
                 sourceTableKey: 'sheet_0',
@@ -3718,7 +3750,7 @@ describe('orchestrateManualUpdate_ACU', () => {
                 operations: [{
                   kind: 'data_replace',
                   reason: 'import',
-                  data: { sheet_0: { name: '纪要表', content: [['row_id', '事件'], ['3', '无法按行归属']] } },
+                  data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', '事件'], ['3', '无法按行归属']] } },
                 }],
               }],
             },
@@ -3775,7 +3807,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', '事件']] } } },
               summaryVectorIndexFrame: {
                 version: 3,
                 sourceTableKey: 'sheet_0',
@@ -3806,9 +3838,16 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(commitManualRefillSheetSnapshotInRangeAtomic_ACU).mockResolvedValueOnce({ success: true, changed: true, clearedCount: 1, checkpointCount: 1, targetMessageIndex: 1 });
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
     mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
+    const replayMod = await import('../../../src/service/table/storage-frame-v2-replay');
+    const validateSpy = vi.spyOn(replayMod, 'validateCurrentChatTableRecovery_ACU').mockResolvedValueOnce({ success: true } as any);
 
-    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
-    vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
+    let result;
+    try {
+      result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+    } finally {
+      validateSpy.mockRestore();
+      vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
+    }
 
     expect(result.success, result.error).toBe(true);
     expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0']);
@@ -3841,7 +3880,19 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 0,
+                data: {
+                  mate: { type: 'chatSheets', version: 1 },
+                  sheet_0: {
+                    name: '纪要表',
+                    sourceData: { ddl: 'CREATE TABLE chronicle (row_id INTEGER PRIMARY KEY, code_index TEXT, summary TEXT);' },
+                    content: [['row_id', 'code_index', 'summary']],
+                  },
+                },
+              },
               logEntries: [{
                 seq: 1, entryId: 'sql-summary-1', createdAt: 1, source: 'auto_fill', targetMessageIndex: 1, aiFloor: 1,
                 filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
@@ -4462,6 +4513,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '测试表', content: [['row_id', '值']] } } },
               logEntries: [{ seq: 1, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '旧数据'] }], filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [] }],
             },
           },
@@ -4499,6 +4551,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '测试表', content: [['row_id', '值']] } } },
               logEntries: [{ seq: 1, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '旧数据'] }], filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [] }],
             },
           },
@@ -4536,6 +4589,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '测试表', content: [['row_id', '值']] } } },
               logEntries: [{ seq: 1, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '旧数据'] }], filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [] }],
             },
           },
@@ -11236,6 +11290,7 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
               logEntries: [{
                 seq: 1,
                 entryId: 'sql-by-code-index',
@@ -11330,6 +11385,24 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 0,
+                data: {
+                  mate: { type: 'chatSheets', version: 1 },
+                  sheet_0: {
+                    name: '纪要表',
+                    sourceData: { ddl: 'CREATE TABLE chronicle (row_id INTEGER PRIMARY KEY, code_index TEXT, summary TEXT);' },
+                    content: [['row_id', 'code_index', 'summary']],
+                  },
+                  sheet_1: {
+                    name: '其他表',
+                    sourceData: { ddl: 'CREATE TABLE other (row_id INTEGER PRIMARY KEY, a INTEGER);' },
+                    content: [['row_id', 'a'], ['1', '0']],
+                  },
+                },
+              },
               summaryVectorIndexFrame: {
                 version: 3,
                 sourceTableKey: 'sheet_0',
@@ -11678,6 +11751,7 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
               summaryVectorIndexFrame: {
                 version: 3,
                 sourceTableKey: 'sheet_0',
@@ -11765,6 +11839,7 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
               summaryVectorIndexFrame: {
                 version: 3,
                 sourceTableKey: 'sheet_0',
@@ -11815,6 +11890,7 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
         _acu_storage_version: 2,
         storageFrame: {
           version: 2,
+          checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
           summaryVectorIndexFrame: {
             version: 3,
             sourceTableKey: 'sheet_0',
@@ -11871,6 +11947,7 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
               logEntries: [{
                 seq: 1, entryId: 'a-1', createdAt: 1, source: 'auto_fill', targetMessageIndex: 1, aiFloor: 1,
                 filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
@@ -12382,7 +12459,20 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
     const unrelatedFloorAt3: any = { is_user: false, mes: '替换进来的无关楼层', TavernDB_ACU_IsolatedData: { '': { marker: 'keep-me' } } };
     const chat: any[] = [
       { is_user: true, mes: '用户0' },
-      { is_user: false, mes: 'AI回复1' },
+      {
+        is_user: false,
+        mes: 'AI回复1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
+              logEntries: [],
+            },
+          },
+        },
+      },
       { is_user: true, mes: '用户2' },
       {
         is_user: false,
@@ -12436,7 +12526,19 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: JSON.parse(JSON.stringify(mockCurrentJsonTableData)) },
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 1,
+                data: {
+                  mate: { type: 'chatSheets', version: 1 },
+                  sheet_0: {
+                    name: '纪要表',
+                    sourceData: { ddl: 'CREATE TABLE chronicle (row_id INTEGER PRIMARY KEY, code_index TEXT, summary TEXT);' },
+                    content: [['row_id', 'code_index', 'summary'], ['1', 'AM0001', '旧']],
+                  },
+                },
+              },
               logEntries: [],
               summaryVectorIndexFrame: {
                 version: 3,
@@ -12496,6 +12598,7 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
               summaryVectorIndexFrame: {
                 version: 3,
                 sourceTableKey: 'sheet_0',
