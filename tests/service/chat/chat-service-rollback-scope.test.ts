@@ -20,9 +20,18 @@ const state = vi.hoisted(() => ({
   chatKey: 'chat-A',
   isolationKey: 'iso-a',
   saveCount: 0,
+  saveHostHook: null as null | (() => Promise<void>),
   saveStrictHook: null as null | (() => Promise<void>),
+  setChatMessagesHook: null as null | ((updates: any[], options?: any) => Promise<boolean>),
+  setChatMessagesCalls: [] as Array<{ updates: any[]; options?: any }>,
+  refreshMessageBlockCalls: [] as number[],
+  emitMessageUpdatedCalls: [] as number[],
+  deleteVectorExternalHook: null as null | ((manifest: any) => Promise<void>),
+  deleteVectorExternalCalls: [] as any[],
+  replayV2Hook: null as null | ((chat: any[], isolationKey: string, options?: any) => Promise<void>),
   foldVectorMirrorHook: null as null | (() => Promise<void>),
   cleanupUnreachableCount: 0,
+  currentJsonTableData: null as any,
   settings: {
     retainRecentLayers: 1,
     dataIsolationEnabled: true,
@@ -36,6 +45,7 @@ vi.mock('../../../src/data/gateways/chat-gateway', () => ({
   getLastMessageIndex_ACU: () => state.sharedChat.length - 1,
   saveChatToHost_ACU: vi.fn(async () => {
     state.saveCount += 1;
+    if (state.saveHostHook) await state.saveHostHook();
   }),
   saveChatToHostCoalesced_ACU: vi.fn(async () => {
     state.saveCount += 1;
@@ -49,9 +59,18 @@ vi.mock('../../../src/data/gateways/chat-gateway', () => ({
   }),
   stopGeneration_ACU: vi.fn(),
   deleteLastMessage_ACU: vi.fn(),
-  setChatMessages_ACU: vi.fn(async () => true),
-  emitMessageUpdated_ACU: vi.fn(),
-  refreshMessageBlock_ACU: vi.fn(async () => undefined),
+  setChatMessages_ACU: vi.fn(async (updates: any[], options?: any) => {
+    state.setChatMessagesCalls.push({ updates, options });
+    if (state.setChatMessagesHook) return state.setChatMessagesHook(updates, options);
+    return true;
+  }),
+  emitMessageUpdated_ACU: vi.fn(async (index: number) => {
+    state.emitMessageUpdatedCalls.push(index);
+  }),
+  refreshMessageBlock_ACU: vi.fn(async (index: number) => {
+    state.refreshMessageBlockCalls.push(index);
+    return undefined;
+  }),
 }));
 
 vi.mock('../../../src/service/runtime/state-manager', async importOriginal => {
@@ -61,7 +80,7 @@ vi.mock('../../../src/service/runtime/state-manager', async importOriginal => {
     settings_ACU: state.settings,
     get currentChatFileIdentifier_ACU() { return state.chatKey; },
     getCurrentIsolationKey_ACU: () => state.isolationKey,
-    currentJsonTableData_ACU: null,
+    get currentJsonTableData_ACU() { return state.currentJsonTableData; },
   };
 });
 
@@ -69,10 +88,27 @@ vi.mock('../../../src/service/vector/summary-vector-index-storage-service', asyn
   const actual = await importOriginal<typeof import('../../../src/service/vector/summary-vector-index-storage-service')>();
   return {
     ...actual,
-    deleteSummaryVectorIndexExternal_ACU: vi.fn(async () => {}),
+    deleteSummaryVectorIndexExternal_ACU: vi.fn(async (manifest: any) => {
+      state.deleteVectorExternalCalls.push(manifest);
+      if (state.deleteVectorExternalHook) await state.deleteVectorExternalHook(manifest);
+    }),
     cleanupUnreachableSummaryVectorIndexFiles_ACU: vi.fn(async () => {
       state.cleanupUnreachableCount += 1;
       return { deletedPaths: [], retainedPaths: [], failedDeletes: [], blockedByReachability: [] };
+    }),
+  };
+});
+
+vi.mock('../../../src/service/table/storage-frame-v2-replay', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/storage-frame-v2-replay')>();
+  return {
+    ...actual,
+    loadTableStateFromFramesV2Detailed_ACU: vi.fn(async (...args: Parameters<typeof actual.loadTableStateFromFramesV2Detailed_ACU>) => {
+      const result = await actual.loadTableStateFromFramesV2Detailed_ACU(...args);
+      if (state.replayV2Hook) {
+        await state.replayV2Hook(args[0], args[1], args[2]);
+      }
+      return result;
     }),
   };
 });
@@ -101,7 +137,13 @@ import {
   rebuildFullCheckpointAtomic_ACU,
   replaceManualRefillSheetBaselineInRangeAtomic_ACU,
   clearManualRefillSheetDataInRange_ACU,
+  replaceChatMessage_ACU,
+  switchContentReplaceVersion_ACU,
+  ensureManualCatchUpAnchorBeforeTarget_ACU,
+  clearTableDataAtFloors_ACU,
+  clearManualRefillIncrementalDataInRange_ACU,
 } from '../../../src/service/chat/chat-service';
+import { getTableDataFingerprint_ACU } from '../../../src/service/table/table-data-upgrade-audit';
 import { registerMaterialCheckpointFloorSync_ACU } from '../../../src/service/chat/material-checkpoint-sync';
 import { buildCanonicalFullCheckpoint_ACU } from '../../../src/service/table/canonical-checkpoint-builder';
 import {
@@ -251,9 +293,18 @@ beforeEach(() => {
   state.chatKey = 'chat-A';
   state.isolationKey = 'iso-a';
   state.saveCount = 0;
+  state.saveHostHook = null;
   state.saveStrictHook = null;
+  state.setChatMessagesHook = null;
+  state.setChatMessagesCalls = [];
+  state.refreshMessageBlockCalls = [];
+  state.emitMessageUpdatedCalls = [];
+  state.deleteVectorExternalHook = null;
+  state.deleteVectorExternalCalls = [];
+  state.replayV2Hook = null;
   state.foldVectorMirrorHook = null;
   state.cleanupUnreachableCount = 0;
+  state.currentJsonTableData = null;
   state.settings.retainRecentLayers = 1;
   state.settings.dataIsolationEnabled = true;
   state.settings.dataIsolationCode = 'iso-a';
@@ -529,5 +580,785 @@ describe('chat-service.ts 8 处跨聊天回滚与写入前核对', () => {
     } finally {
       listening = false;
     }
+  });
+});
+
+function buildEditableChatA(isolationKey = 'iso-a') {
+  const headRevision = 'rev-a-1';
+  const bodyA = '聊天 A 原稿正文';
+  const fpA = getTableDataFingerprint_ACU(bodyA);
+  return [
+    {
+      message_id: 0,
+      is_user: true,
+      name: '玩家',
+      send_date: '2026-12-25 10:00',
+      mes: '聊天 A 用户输入',
+    },
+    {
+      message_id: 1,
+      is_user: false,
+      name: '艾莉丝',
+      send_date: '2026-12-25 10:01',
+      mes: bodyA,
+      swipe_id: 0,
+      swipes: [bodyA],
+      extra: { preserved: 'keep-a' },
+      TavernDB_ACU_IsolatedData: {
+        [isolationKey]: {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision,
+            logEntries: [{
+              seq: 1,
+              entryId: 'e-a-1',
+              createdAt: 1000,
+              source: 'auto',
+              targetMessageIndex: 1,
+              aiFloor: 1,
+              filledSheetKeys: ['sheet_a'],
+              changedSheetKeys: ['sheet_a'],
+              groupKeys: [],
+              operations: [],
+              writeSet: [{ kind: 'all' }],
+            }],
+          },
+        },
+      },
+      [NATIVE_SWIPE_TABLE_FIELD_ACU]: {
+        [isolationKey]: {
+          version: 2,
+          kind: 'single_candidate',
+          slot: 0,
+          bodyFingerprint: fpA,
+          head: headRevision,
+        },
+      },
+    },
+  ];
+}
+
+function buildEditableChatB(isolationKey = 'iso-a') {
+  const headRevision = 'rev-b-1';
+  const bodyB = '聊天 B 专属正文';
+  const fpB = getTableDataFingerprint_ACU(bodyB);
+  return [
+    {
+      message_id: 0,
+      is_user: true,
+      name: '玩家B',
+      send_date: '2026-12-25 11:00',
+      mes: '聊天 B 用户输入',
+    },
+    {
+      message_id: 1,
+      is_user: false,
+      name: '鲍勃',
+      send_date: '2026-12-25 11:01',
+      mes: bodyB,
+      swipe_id: 0,
+      swipes: [bodyB],
+      extra: { preserved: 'keep-b' },
+      TavernDB_ACU_IsolatedData: {
+        [isolationKey]: {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision,
+            logEntries: [{
+              seq: 1,
+              entryId: 'e-b-1',
+              createdAt: 2000,
+              source: 'auto',
+              targetMessageIndex: 1,
+              aiFloor: 1,
+              filledSheetKeys: ['sheet_b'],
+              changedSheetKeys: ['sheet_b'],
+              groupKeys: [],
+              operations: [],
+              writeSet: [{ kind: 'all' }],
+            }],
+          },
+        },
+      },
+      [NATIVE_SWIPE_TABLE_FIELD_ACU]: {
+        [isolationKey]: {
+          version: 2,
+          kind: 'single_candidate',
+          slot: 0,
+          bodyFingerprint: fpB,
+          head: headRevision,
+        },
+      },
+    },
+  ];
+}
+
+function buildRelocatableAnchorChatA(isolationKey = 'iso-a') {
+  const emptySheet = makeSheet('sheet_a', 'A表', []);
+  const resetTag = makeFullCheckpointTag(isolationKey, 2, 2, emptySheet, 'init');
+  const headRev = resetTag.storageFrame.headRevision;
+  return [
+    {
+      is_user: false,
+      name: '艾莉丝',
+      send_date: '2026-12-25 10:00',
+      mes: '聊天 A AI #0',
+    },
+    {
+      is_user: true,
+      name: '玩家',
+      send_date: '2026-12-25 10:01',
+      mes: '继续',
+    },
+    {
+      is_user: false,
+      name: '艾莉丝',
+      send_date: '2026-12-25 10:02',
+      mes: '聊天 A AI #2',
+      TavernDB_ACU_IsolatedData: {
+        [isolationKey]: resetTag,
+      },
+      [NATIVE_SWIPE_TABLE_FIELD_ACU]: {
+        [isolationKey]: {
+          version: 2,
+          kind: 'single_candidate',
+          slot: 0,
+          bodyFingerprint: getTableDataFingerprint_ACU('聊天 A AI #2'),
+          head: headRev,
+        },
+      },
+    },
+  ];
+}
+
+function buildSummaryClearableChatA(isolationKey = 'iso-a') {
+  const summarySheet = makeSheet('sheet_summary', '总结表', [['1', 'A总结']]);
+  const otherSheet = makeSheet('sheet_other', '物品表', [['1', 'A保留物品']]);
+  const makeFrameMsg = (idx: number, mes: string, manifestPath: string) => ({
+    is_user: false,
+    name: '艾莉丝',
+    send_date: `2026-12-25 10:0${idx}`,
+    mes,
+    TavernDB_ACU_IsolatedData: {
+      [isolationKey]: {
+        _acu_storage_version: 2,
+        summaryVectorIndexManifest: { path: manifestPath, version: 1 },
+        storageFrame: {
+          version: 2,
+          headRevision: `rev-a-${idx}`,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1000,
+            reason: 'manual',
+            data: {
+              mate: { type: 'chatSheets', version: 1 },
+              sheet_summary: structuredClone(summarySheet),
+              sheet_other: structuredClone(otherSheet),
+            },
+            event: {
+              filledSheetKeys: ['sheet_summary', 'sheet_other'],
+              changedSheetKeys: ['sheet_summary', 'sheet_other'],
+              groupKeys: [],
+            },
+          },
+          logEntries: [{
+            seq: 1,
+            entryId: `e-a-${idx}`,
+            createdAt: 1000,
+            source: 'auto',
+            targetMessageIndex: idx,
+            aiFloor: idx === 0 ? 1 : 2,
+            filledSheetKeys: ['sheet_summary'],
+            changedSheetKeys: ['sheet_summary'],
+            groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_summary', rowId: '1', cells: ['1', 'A增量'] }],
+            writeSet: [{ kind: 'sheet', sheetKey: 'sheet_summary' }],
+          }],
+        },
+      },
+    },
+    [NATIVE_SWIPE_TABLE_FIELD_ACU]: {
+      [isolationKey]: {
+        version: 2,
+        kind: 'single_candidate',
+        slot: 0,
+        bodyFingerprint: getTableDataFingerprint_ACU(mes),
+        head: `rev-a-${idx}`,
+      },
+    },
+  });
+
+  return [
+    makeFrameMsg(0, '聊天 A 总结楼 0', 'vec/chat-a-0.json'),
+    { is_user: true, name: '玩家', send_date: '2026-12-25 10:01', mes: '继续' },
+    makeFrameMsg(2, '聊天 A 总结楼 2', 'vec/chat-a-2.json'),
+  ];
+}
+
+function buildSummaryChatB(isolationKey = 'iso-a') {
+  const summarySheet = makeSheet('sheet_summary', '总结表', [['1', 'B专属总结']]);
+  const makeFrameMsg = (idx: number, mes: string, manifestPath: string) => ({
+    is_user: false,
+    name: '鲍勃',
+    send_date: `2026-12-25 11:0${idx}`,
+    mes,
+    TavernDB_ACU_IsolatedData: {
+      [isolationKey]: {
+        _acu_storage_version: 2,
+        summaryVectorIndexManifest: { path: manifestPath, version: 1 },
+        storageFrame: {
+          version: 2,
+          headRevision: `rev-b-${idx}`,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 2000,
+            reason: 'manual',
+            data: {
+              mate: { type: 'chatSheets', version: 1 },
+              sheet_summary: structuredClone(summarySheet),
+            },
+            event: {
+              filledSheetKeys: ['sheet_summary'],
+              changedSheetKeys: ['sheet_summary'],
+              groupKeys: [],
+            },
+          },
+          logEntries: [{
+            seq: 1,
+            entryId: `e-b-${idx}`,
+            createdAt: 2000,
+            source: 'auto',
+            targetMessageIndex: idx,
+            aiFloor: idx === 0 ? 1 : 2,
+            filledSheetKeys: ['sheet_summary'],
+            changedSheetKeys: ['sheet_summary'],
+            groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_summary', rowId: '1', cells: ['1', 'B增量'] }],
+            writeSet: [{ kind: 'sheet', sheetKey: 'sheet_summary' }],
+          }],
+        },
+      },
+    },
+    [NATIVE_SWIPE_TABLE_FIELD_ACU]: {
+      [isolationKey]: {
+        version: 2,
+        kind: 'single_candidate',
+        slot: 0,
+        bodyFingerprint: getTableDataFingerprint_ACU(mes),
+        head: `rev-b-${idx}`,
+      },
+    },
+  });
+
+  return [
+    makeFrameMsg(0, '聊天 B 总结楼 0', 'vec/chat-b-0.json'),
+    { is_user: true, name: '玩家B', send_date: '2026-12-25 11:01', mes: '继续B' },
+    makeFrameMsg(2, '聊天 B 总结楼 2', 'vec/chat-b-2.json'),
+  ];
+}
+
+function switchInPlaceToCustomChatB(chatB: any[]) {
+  state.sharedChat.splice(0, state.sharedChat.length, ...chatB);
+  setHostChatId('chat-B');
+  state.chatKey = 'chat-B';
+}
+
+describe('chat-service.ts 四处切聊天/切隔离标识保护 (R2C)', () => {
+  describe('1. applyMessageTextAndExtraToHost_ACU', () => {
+    it('setChatMessages 返回 true 期间原地切到聊天 B：不得改写 B 的 swipes/归档、不得保存 B，且返回 false', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.setChatMessagesHook = async () => {
+        switchInPlaceToCustomChatB(buildEditableChatB('iso-a'));
+        snapshotB = structuredClone(state.sharedChat);
+        return true;
+      };
+
+      const ok = await replaceChatMessage_ACU(1, '聊天 A 优化后正文', { mode: 'rewrite' });
+
+      expect(ok).toBe(false);
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('setChatMessages 返回 false（降级路径）期间原地切到聊天 B：不得降级写入/保存/刷新 B，且返回 false', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.setChatMessagesHook = async () => {
+        switchInPlaceToCustomChatB(buildEditableChatB('iso-a'));
+        snapshotB = structuredClone(state.sharedChat);
+        return false;
+      };
+
+      const ok = await replaceChatMessage_ACU(1, '聊天 A 降级优化正文', { mode: 'rewrite' });
+
+      expect(ok).toBe(false);
+      expect(state.saveCount).toBe(0);
+      expect(state.refreshMessageBlockCalls).toEqual([]);
+      expect(state.emitMessageUpdatedCalls).toEqual([]);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('setChatMessages 返回 true 后 saveChatToHost 失败期间原地切到聊天 B：不得回滚 B 也不得对 B 发二次 setChatMessages', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.setChatMessagesHook = async (updates: any[]) => {
+        for (const u of updates) {
+          const target = state.sharedChat[u.message_id];
+          if (target) {
+            target.mes = u.mes;
+            target.extra = u.extra;
+          }
+        }
+        return true;
+      };
+      state.saveHostHook = async () => {
+        switchInPlaceToCustomChatB(buildEditableChatB('iso-a'));
+        snapshotB = structuredClone(state.sharedChat);
+        throw new Error('save failed after switch');
+      };
+
+      const ok = await replaceChatMessage_ACU(1, '聊天 A 会保存失败的新稿', { mode: 'rewrite' });
+
+      expect(ok).toBe(false);
+      expect(state.saveCount).toBe(1);
+      expect(state.setChatMessagesCalls).toHaveLength(1);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('等待 setChatMessages 期间仅切换隔离标识：不得继续写 swipes/归档或保存，且返回 false', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
+      const beforeChat = structuredClone(state.sharedChat);
+
+      state.setChatMessagesHook = async () => {
+        state.isolationKey = 'iso-b';
+        state.settings.dataIsolationCode = 'iso-b';
+        return false;
+      };
+
+      const ok = await replaceChatMessage_ACU(1, '聊天 A 切隔离新稿', { mode: 'rewrite' });
+
+      expect(ok).toBe(false);
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(beforeChat);
+    });
+
+    it('switchContentReplaceVersion_ACU 在 setChatMessages 返回 true 期间切隔离标识：不保存且返回未成功', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
+      state.setChatMessagesHook = async (updates: any[]) => {
+        for (const u of updates) {
+          const target = state.sharedChat[u.message_id];
+          if (target) {
+            target.mes = u.mes;
+            target.extra = u.extra;
+          }
+        }
+        return true;
+      };
+      expect(await replaceChatMessage_ACU(1, '聊天 A 重写版', { mode: 'rewrite' })).toBe(true);
+      const saveCountBeforeSwitch = state.saveCount;
+
+      state.setChatMessagesHook = async () => {
+        state.isolationKey = 'iso-b';
+        state.settings.dataIsolationCode = 'iso-b';
+        return true;
+      };
+
+      const switchRes = await switchContentReplaceVersion_ACU('original', 1);
+      expect(switchRes.success).toBe(false);
+      expect(state.saveCount).toBe(saveCountBeforeSwitch);
+    });
+
+    it('降级路径 saveChatToHost 成功期间原地切到聊天 B：不得刷新或通知 B，且返回 false', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.setChatMessagesHook = async () => false;
+      state.saveHostHook = async () => {
+        switchInPlaceToCustomChatB(buildEditableChatB('iso-a'));
+        snapshotB = structuredClone(state.sharedChat);
+      };
+
+      const ok = await replaceChatMessage_ACU(1, '聊天 A 降级保存中切走', { mode: 'rewrite' });
+
+      expect(ok).toBe(false);
+      expect(state.refreshMessageBlockCalls).toEqual([]);
+      expect(state.emitMessageUpdatedCalls).toEqual([]);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('仍在原聊天 A 时保存失败，mes/extra/swipes/归档回滚与 best-effort 宿主回退行为保持不变', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildEditableChatA('iso-a'));
+      const beforeChat = structuredClone(state.sharedChat);
+
+      state.setChatMessagesHook = async (updates: any[]) => {
+        for (const u of updates) {
+          const target = state.sharedChat[u.message_id];
+          if (target) {
+            target.mes = u.mes;
+            target.extra = u.extra;
+          }
+        }
+        return true;
+      };
+      state.saveHostHook = async () => {
+        throw new Error('local save failed');
+      };
+
+      const ok = await replaceChatMessage_ACU(1, '会被回滚的新稿', { mode: 'rewrite' });
+
+      expect(ok).toBe(false);
+      expect(state.setChatMessagesCalls).toHaveLength(2);
+      expect(state.sharedChat).toEqual(beforeChat);
+    });
+  });
+
+  describe('2. ensureManualCatchUpAnchorBeforeTarget_ACU', () => {
+    it('replayAfter 异步校验期间原地切到聊天 B：不得写入或保存 B，且返回 blocked', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildRelocatableAnchorChatA('iso-a'));
+
+      let replayCalls = 0;
+      let snapshotB: any[] = [];
+      state.replayV2Hook = async () => {
+        replayCalls += 1;
+        if (replayCalls === 2) {
+          switchInPlaceToCustomChatB(buildChatB(3, 'iso-a'));
+          snapshotB = structuredClone(state.sharedChat);
+        }
+      };
+
+      const res = await ensureManualCatchUpAnchorBeforeTarget_ACU(0, 'iso-a');
+
+      expect(res.status).toBe('blocked');
+      if (res.status === 'blocked') {
+        expect(res.error).not.toContain('终止');
+      }
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('saveChatToHostStrict 失败期间原地切到聊天 B：不得把 A 的 swipe 归档回滚写进 B', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildRelocatableAnchorChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.saveStrictHook = async () => {
+        const chatB = buildChatB(3, 'iso-a');
+        chatB[2][NATIVE_SWIPE_TABLE_FIELD_ACU] = {
+          'iso-a': { version: 2, activeBody: 'B-floor-2-keep' },
+        };
+        switchInPlaceToCustomChatB(chatB);
+        snapshotB = structuredClone(state.sharedChat);
+        throw new Error('anchor strict save failed');
+      };
+
+      const res = await ensureManualCatchUpAnchorBeforeTarget_ACU(0, 'iso-a');
+
+      expect(res.status).toBe('blocked');
+      if (res.status === 'blocked') {
+        expect(res.error).not.toContain('终止');
+      }
+      expect(state.saveCount).toBe(1);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('replayAfter 等待期间仅切换隔离标识：不得前移写入、不得写入新隔离标识且不保存', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildRelocatableAnchorChatA('iso-a'));
+      const beforeChat = structuredClone(state.sharedChat);
+
+      let replayCalls = 0;
+      state.replayV2Hook = async () => {
+        replayCalls += 1;
+        if (replayCalls === 2) {
+          state.isolationKey = 'iso-b';
+          state.settings.dataIsolationCode = 'iso-b';
+        }
+      };
+
+      const res = await ensureManualCatchUpAnchorBeforeTarget_ACU(0, 'iso-a');
+
+      expect(res.status).toBe('blocked');
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(beforeChat);
+    });
+
+    it('等独占写锁期间原地切到聊天 B：获锁后不得检查/写入或保存 B，且返回 blocked', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildRelocatableAnchorChatA('iso-a'));
+
+      let releaseLock!: () => void;
+      const lockHeld = new Promise<void>(resolve => { releaseLock = resolve; });
+      let enteredLock!: () => void;
+      const lockEntered = new Promise<void>(resolve => { enteredLock = resolve; });
+
+      const blocker = runTableWriteTransaction_ACU({
+        source: 'system',
+        reason: 'hold_for_anchor_preflight',
+        isolationKey: 'iso-a',
+        writeSet: [{ kind: 'all' }],
+        maintenanceMode: 'exclusive',
+      }, async () => {
+        enteredLock();
+        await lockHeld;
+      });
+      await lockEntered;
+
+      const preflightPromise = ensureManualCatchUpAnchorBeforeTarget_ACU(0, 'iso-a');
+      switchInPlaceToCustomChatB(buildRelocatableAnchorChatA('iso-a'));
+      state.sharedChat[0].mes = '聊天 B AI #0';
+      const snapshotB = structuredClone(state.sharedChat);
+      releaseLock();
+      await blocker;
+
+      const res = await preflightPromise;
+      expect(res.status).toBe('blocked');
+      if (res.status === 'blocked') {
+        expect(res.error).not.toContain('终止');
+      }
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('仍在原聊天 A 时严格保存失败，受影响楼层数据、Identity 与 swipe 归档完整回滚', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildRelocatableAnchorChatA('iso-a'));
+      const beforeChat = structuredClone(state.sharedChat);
+
+      state.saveStrictHook = async () => {
+        throw new Error('anchor save error');
+      };
+
+      const res = await ensureManualCatchUpAnchorBeforeTarget_ACU(0, 'iso-a');
+
+      expect(res.status).toBe('blocked');
+      expect(state.saveCount).toBe(1);
+      expect(state.sharedChat).toEqual(beforeChat);
+    });
+  });
+
+  describe('3. clearTableDataAtFloorsCore_ACU', () => {
+    it('循环内删除外置向量等待期间原地切到聊天 B：不得清理 B 后续楼层、不得保存 B，且抛错', async () => {
+      state.currentJsonTableData = {
+        sheet_summary: { name: '总结表' },
+        sheet_other: { name: '物品表' },
+      };
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.deleteVectorExternalHook = async () => {
+        switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
+        snapshotB = structuredClone(state.sharedChat);
+      };
+
+      await expect(clearTableDataAtFloors_ACU([0, 2], ['sheet_summary'])).rejects.toThrow(/切换/);
+      expect(state.saveCount).toBe(0);
+      expect(state.deleteVectorExternalCalls).toHaveLength(1);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('等独占写锁期间仅切换隔离标识：获锁后不得清理也不得保存', async () => {
+      state.currentJsonTableData = { sheet_summary: { name: '总结表' } };
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+      const beforeChat = structuredClone(state.sharedChat);
+
+      let releaseLock!: () => void;
+      const lockHeld = new Promise<void>(resolve => { releaseLock = resolve; });
+      let enteredLock!: () => void;
+      const lockEntered = new Promise<void>(resolve => { enteredLock = resolve; });
+
+      const blocker = runTableWriteTransaction_ACU({
+        source: 'system',
+        reason: 'hold_for_clear_floors',
+        isolationKey: 'iso-a',
+        writeSet: [{ kind: 'all' }],
+        maintenanceMode: 'exclusive',
+      }, async () => {
+        enteredLock();
+        await lockHeld;
+      });
+      await lockEntered;
+
+      const clearPromise = clearTableDataAtFloors_ACU([0, 2], ['sheet_summary']);
+      state.isolationKey = 'iso-b';
+      state.settings.dataIsolationCode = 'iso-b';
+      releaseLock();
+      await blocker;
+
+      await expect(clearPromise).rejects.toThrow(/切换/);
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(beforeChat);
+    });
+
+    it('saveChatToHost 失败期间原地切到聊天 B：不得把 A 的 swipe 归档回滚进 B', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.saveHostHook = async () => {
+        switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
+        snapshotB = structuredClone(state.sharedChat);
+        throw new Error('clear floors save failed');
+      };
+
+      await expect(clearTableDataAtFloors_ACU([0], ['sheet_summary'])).rejects.toThrow('clear floors save failed');
+      expect(state.saveCount).toBe(1);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('等独占写锁期间原地切到聊天 B：获锁后不得清理 B 也不得保存', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+
+      let releaseLock!: () => void;
+      const lockHeld = new Promise<void>(resolve => { releaseLock = resolve; });
+      let enteredLock!: () => void;
+      const lockEntered = new Promise<void>(resolve => { enteredLock = resolve; });
+
+      const blocker = runTableWriteTransaction_ACU({
+        source: 'system',
+        reason: 'hold_for_clear_floors_chat_b',
+        isolationKey: 'iso-a',
+        writeSet: [{ kind: 'all' }],
+        maintenanceMode: 'exclusive',
+      }, async () => {
+        enteredLock();
+        await lockHeld;
+      });
+      await lockEntered;
+
+      const clearPromise = clearTableDataAtFloors_ACU([0, 2], ['sheet_summary']);
+      switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
+      const snapshotB = structuredClone(state.sharedChat);
+      releaseLock();
+      await blocker;
+
+      await expect(clearPromise).rejects.toThrow(/切换/);
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('仍在原聊天 A 时保存失败，swipe 归档回滚行为保持不变', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+      const beforeSwipe2 = structuredClone(state.sharedChat[2][NATIVE_SWIPE_TABLE_FIELD_ACU]);
+
+      state.saveHostHook = async () => {
+        throw new Error('clear floors local fail');
+      };
+
+      await expect(clearTableDataAtFloors_ACU([0])).rejects.toThrow('clear floors local fail');
+      expect(state.sharedChat[2][NATIVE_SWIPE_TABLE_FIELD_ACU]).toEqual(beforeSwipe2);
+    });
+  });
+
+  describe('4. clearManualRefillIncrementalDataInRangeCore_ACU', () => {
+    it('循环内删除外置向量等待期间原地切到聊天 B：不得清理 B 后续楼层、不得保存 B，且抛错', async () => {
+      state.currentJsonTableData = {
+        sheet_summary: { name: '总结表' },
+        sheet_other: { name: '物品表' },
+      };
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.deleteVectorExternalHook = async () => {
+        switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
+        snapshotB = structuredClone(state.sharedChat);
+      };
+
+      await expect(clearManualRefillIncrementalDataInRange_ACU([0, 2], ['sheet_summary'])).rejects.toThrow(/切换/);
+      expect(state.saveCount).toBe(0);
+      expect(state.deleteVectorExternalCalls).toHaveLength(1);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('等独占写锁期间仅切换隔离标识：获锁后不得清理也不得保存', async () => {
+      state.currentJsonTableData = { sheet_summary: { name: '总结表' } };
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+      const beforeChat = structuredClone(state.sharedChat);
+
+      let releaseLock!: () => void;
+      const lockHeld = new Promise<void>(resolve => { releaseLock = resolve; });
+      let enteredLock!: () => void;
+      const lockEntered = new Promise<void>(resolve => { enteredLock = resolve; });
+
+      const blocker = runTableWriteTransaction_ACU({
+        source: 'system',
+        reason: 'hold_for_clear_incremental',
+        isolationKey: 'iso-a',
+        writeSet: [{ kind: 'all' }],
+        maintenanceMode: 'exclusive',
+      }, async () => {
+        enteredLock();
+        await lockHeld;
+      });
+      await lockEntered;
+
+      const clearPromise = clearManualRefillIncrementalDataInRange_ACU([0, 2], ['sheet_summary']);
+      state.isolationKey = 'iso-b';
+      state.settings.dataIsolationCode = 'iso-b';
+      releaseLock();
+      await blocker;
+
+      await expect(clearPromise).rejects.toThrow(/切换/);
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(beforeChat);
+    });
+
+    it('saveChatToHost 失败期间原地切到聊天 B：不得把 A 的 swipe 归档回滚进 B', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+
+      let snapshotB: any[] = [];
+      state.saveHostHook = async () => {
+        switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
+        snapshotB = structuredClone(state.sharedChat);
+        throw new Error('clear inc save failed');
+      };
+
+      await expect(clearManualRefillIncrementalDataInRange_ACU([0], ['sheet_summary'])).rejects.toThrow('clear inc save failed');
+      expect(state.saveCount).toBe(1);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('等独占写锁期间原地切到聊天 B：获锁后不得清理 B 也不得保存', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+
+      let releaseLock!: () => void;
+      const lockHeld = new Promise<void>(resolve => { releaseLock = resolve; });
+      let enteredLock!: () => void;
+      const lockEntered = new Promise<void>(resolve => { enteredLock = resolve; });
+
+      const blocker = runTableWriteTransaction_ACU({
+        source: 'system',
+        reason: 'hold_for_clear_inc_chat_b',
+        isolationKey: 'iso-a',
+        writeSet: [{ kind: 'all' }],
+        maintenanceMode: 'exclusive',
+      }, async () => {
+        enteredLock();
+        await lockHeld;
+      });
+      await lockEntered;
+
+      const clearPromise = clearManualRefillIncrementalDataInRange_ACU([0, 2], ['sheet_summary']);
+      switchInPlaceToCustomChatB(buildSummaryChatB('iso-a'));
+      const snapshotB = structuredClone(state.sharedChat);
+      releaseLock();
+      await blocker;
+
+      await expect(clearPromise).rejects.toThrow(/切换/);
+      expect(state.saveCount).toBe(0);
+      expect(state.sharedChat).toEqual(snapshotB);
+    });
+
+    it('仍在原聊天 A 时保存失败，swipe 归档回滚行为保持不变', async () => {
+      state.sharedChat.splice(0, state.sharedChat.length, ...buildSummaryClearableChatA('iso-a'));
+      const beforeSwipe0 = structuredClone(state.sharedChat[0][NATIVE_SWIPE_TABLE_FIELD_ACU]);
+
+      state.saveHostHook = async () => {
+        throw new Error('clear inc local fail');
+      };
+
+      await expect(clearManualRefillIncrementalDataInRange_ACU([0], ['sheet_summary'])).rejects.toThrow('clear inc local fail');
+      expect(state.sharedChat[0][NATIVE_SWIPE_TABLE_FIELD_ACU]).toEqual(beforeSwipe0);
+    });
   });
 });
