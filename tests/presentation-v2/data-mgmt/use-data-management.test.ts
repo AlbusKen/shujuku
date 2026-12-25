@@ -5,18 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   vi.resetModules();
-  const settings: any = { dataIsolationCode: 'alpha', deleteStartFloor: 1, deleteEndFloor: null, retainRecentLayers: 100, charCardPrompt: [], storageMode: options.sqliteMode ? 'sqlite' : 'native' };
-  const history = ['alpha', 'beta'];
-  const switchIsolation = vi.fn(async (code: string) => { settings.dataIsolationCode = code; });
-  const removeHistory = vi.fn((code: string) => history.splice(history.indexOf(code), 1));
-  const cleanupLegacyIsolation = vi.fn(async () => {
-    const removedCodes = [...history];
-    history.splice(0, history.length);
-    settings.dataIsolationCode = '';
-    settings.dataIsolationEnabled = false;
-    return { removedCodes, failedCodes: [], switchedToDefault: true };
-  });
-  const deleteGenerated = vi.fn(async () => undefined);
+  const settings: any = { deleteStartFloor: 1, deleteEndFloor: null, retainRecentLayers: 100, charCardPrompt: [], storageMode: options.sqliteMode ? 'sqlite' : 'native' };
   const applyTemplateScope = vi.fn();
   const overrideLatest = vi.fn(async () => 2);
   const deleteScoped = vi.fn(async () => ({ path: 'range' as const, deletedCount: 2 }));
@@ -29,7 +18,7 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
     version: 1,
     exportedAt: 1700000000000,
     chatIdentifier: 'chat',
-    isolationKey: settings.dataIsolationCode,
+    isolationKey: '',
     frameCount: 2,
     frames: [
       { messageIndex: 1, aiFloor: 1, storageFrame: { schemaVersion: 2 } },
@@ -37,9 +26,8 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
     ],
   }));
 
-  vi.doMock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: settings, currentChatFileIdentifier_ACU: 'chat', currentJsonTableData_ACU: { sheet_a: {} }, getCurrentIsolationKey_ACU: () => settings.dataIsolationCode }));
-  vi.doMock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: applyTemplateScope, applyCombinedSettingsImport_ACU: vi.fn(), getDataIsolationHistory_ACU: () => [...history], removeDataIsolationHistory_ACU: removeHistory, saveSettings_ACU: vi.fn(), switchIsolationProfile_ACU: switchIsolation }));
-  vi.doMock('../../../src/service/settings/legacy-isolation-cleanup-service', () => ({ cleanupLegacyIsolationProfiles_ACU: cleanupLegacyIsolation }));
+  vi.doMock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: settings, currentChatFileIdentifier_ACU: 'chat', currentJsonTableData_ACU: { sheet_a: {} }, getCurrentIsolationKey_ACU: () => '' }));
+  vi.doMock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: applyTemplateScope, applyCombinedSettingsImport_ACU: vi.fn(), saveSettings_ACU: vi.fn() }));
   vi.doMock('../../../src/service/settings/settings-write-service', () => ({
     resetAllPromptsToDefault_ACU: vi.fn(() => ({ ok: true, code: 'ok', changed: true })),
     snapshotSettingsFields_ACU: vi.fn(() => ({})),
@@ -48,7 +36,7 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   vi.doMock('../../../src/service/chat/chat-service', () => ({ getChatArray_ACU: () => options.chat ?? [{ is_user: false }], deleteLocalDataWithScope_ACU: deleteScoped, isFullRangeDeletionRequest_ACU: () => false, overrideLatestLayerWithTemplateCore_ACU: overrideLatest }));
   vi.doMock('../../../src/service/table/table-service', () => ({ loadOrCreateJsonTableFromChatHistory_ACU: loadOrCreate }));
   vi.doMock('../../../src/service/worldbook/worldbook-cleanup', () => ({ cleanupWorldbookEntriesAfterDataDeletion_ACU: cleanupWorldbook }));
-  vi.doMock('../../../src/service/worldbook/pipeline', () => ({ deleteAllGeneratedEntries_ACU: deleteGenerated, refreshMergedDataAndNotify_ACU: refreshMerged }));
+  vi.doMock('../../../src/service/worldbook/pipeline', () => ({ refreshMergedDataAndNotify_ACU: refreshMerged }));
   vi.doMock('../../../src/service/table/storage-mode', () => ({ getCurrentStorageMode: () => (options.sqliteMode ? 'sqlite' : 'native'), isSqliteMode: () => options.sqliteMode === true }));
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({ reloadStorageProvider: reloadProvider }));
   vi.doMock('../../../src/service/table/table-v2-recovery-service', () => ({ exportCurrentChatRawV2FramesBackup_ACU: exportRawFrames }));
@@ -65,68 +53,35 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   const toastError = vi.spyOn(toast, 'error').mockImplementation(() => {});
   const toastWarning = vi.spyOn(toast, 'warning').mockImplementation(() => {});
   const toastInfo = vi.spyOn(toast, 'info').mockImplementation(() => {});
-  return { flow: useDataManagement(), settings, history, switchIsolation, removeHistory, cleanupLegacyIsolation, deleteGenerated, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, exportRawFrames, toast, toastSuccess, toastError, toastWarning, toastInfo };
+  return { flow: useDataManagement(), settings, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, exportRawFrames, toast, toastSuccess, toastError, toastWarning, toastInfo };
 }
 
 beforeEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('useDataManagement', () => {
-  it('隔离切换和历史删除保持当前隔离域状态一致', async () => {
+  it('已移除隔离切换、历史标识、配置档找回与旧隔离清理入口', async () => {
     const d = await loadFlow();
-    d.flow.refresh();
-    d.flow.isolationCode.value = 'gamma';
-    await d.flow.applyIsolation();
-    expect(d.switchIsolation).toHaveBeenCalledWith('gamma');
-    expect(d.flow.currentIsolationLabel.value).toBe('gamma');
-    await d.flow.removeHistory('beta');
-    expect(d.removeHistory).toHaveBeenCalledWith('beta');
-    await d.flow.removeHistory('gamma');
-    expect(d.switchIsolation).toHaveBeenLastCalledWith('');
-    expect(d.removeHistory).toHaveBeenCalledWith('gamma');
+    const flowAny = d.flow as Record<string, unknown>;
+    expect(flowAny.applyIsolation).toBeUndefined();
+    expect(flowAny.recoverProfileCode).toBeUndefined();
+    expect(flowAny.removeHistory).toBeUndefined();
+    expect(flowAny.cleanupLegacyIsolationProfiles).toBeUndefined();
+    expect(flowAny.deleteCurrentIsolationEntries).toBeUndefined();
+    expect(flowAny.isolationCode).toBeUndefined();
+    expect(flowAny.isolationHistory).toBeUndefined();
+    expect(flowAny.profileRecoveryCodes).toBeUndefined();
   });
 
-  it('隐藏入口对应的业务链路仍可独立执行', async () => {
+  it('隐藏入口对应的非隔离业务链路仍可独立执行', async () => {
     const d = await loadFlow();
     d.flow.refresh();
-    await d.flow.deleteCurrentIsolationEntries();
     await d.flow.overrideLatestLayerWithTemplate();
     await d.flow.deleteLocalData('current');
-    expect(d.deleteGenerated).toHaveBeenCalledOnce();
     expect(d.applyTemplateScope.mock.invocationCallOrder[0]).toBeLessThan(d.overrideLatest.mock.invocationCallOrder[0]);
     expect(d.deleteScoped).toHaveBeenCalledWith('current', 1, null, 'range');
     expect(d.loadOrCreate).toHaveBeenCalled();
     expect(d.refreshMerged).toHaveBeenCalled();
     expect(d.cleanupWorldbook).toHaveBeenCalled();
-  });
-
-  it('全局旧隔离标签清理成功后刷新历史并切换到默认状态', async () => {
-    const d = await loadFlow();
-    d.flow.refresh();
-    expect(d.flow.legacyIsolationCount.value).toBe(2);
-
-    await d.flow.cleanupLegacyIsolationProfiles();
-
-    expect(d.cleanupLegacyIsolation).toHaveBeenCalledOnce();
-    expect(d.flow.legacyIsolationCount.value).toBe(0);
-    expect(d.flow.currentIsolationLabel.value).toBe('默认数据（未隔离）');
-    expect(d.toastSuccess).toHaveBeenCalledWith('已清理 2 个旧隔离标签，并切换到默认数据。');
-  });
-
-  it('部分旧隔离标签清理失败时保留计数并展示警告', async () => {
-    const d = await loadFlow();
-    d.flow.refresh();
-    d.cleanupLegacyIsolation.mockResolvedValueOnce({
-      removedCodes: ['alpha'],
-      failedCodes: [{ code: 'beta', error: 'remove failed' }],
-      switchedToDefault: true,
-    });
-    d.settings.dataIsolationCode = '';
-    d.history.splice(0, d.history.length, 'beta');
-
-    await d.flow.cleanupLegacyIsolationProfiles();
-
-    expect(d.flow.legacyIsolationCount.value).toBe(1);
-    expect(d.toastWarning).toHaveBeenCalledWith('已清理 1 个旧隔离标签；1 个删除失败，已保留登记，可重试。');
   });
   it('已移除 V2 恢复页诊断/提交方法，保留原始数据帧备份导出', async () => {
     const d = await loadFlow();
@@ -159,7 +114,6 @@ describe('useDataManagement', () => {
     expect(d.reloadProvider).not.toHaveBeenCalled();
     expect(d.refreshMerged).toHaveBeenCalledOnce();
     expect(d.cleanupWorldbook).not.toHaveBeenCalled();
-    expect(d.deleteGenerated).not.toHaveBeenCalled();
     // 本页 refresh 与成功 toast 保留。
     expect(d.toastSuccess).toHaveBeenCalled();
   });
@@ -266,12 +220,11 @@ describe('useDataManagement', () => {
 
   it('操作异常时在错误提示中保留脱敏错误详情而非吞掉 message', async () => {
     const d = await loadFlow();
-    d.switchIsolation.mockRejectedValueOnce(new Error('storage quota exceeded'));
-    d.flow.isolationCode.value = 'gamma';
+    d.overrideLatest.mockRejectedValueOnce(new Error('storage quota exceeded'));
 
-    await d.flow.applyIsolation();
+    await d.flow.overrideLatestLayerWithTemplate();
 
-    expect(d.toastError).toHaveBeenCalledWith('切换隔离标识失败：storage quota exceeded');
+    expect(d.toastError).toHaveBeenCalledWith('模板覆盖失败：storage quota exceeded');
   });
 
   it('R2A 顺手项：overrideLatestLayerWithTemplate 与 deleteLocalData(range) 遇 scopeChanged 时不继续清理也不提示成功', async () => {
@@ -287,67 +240,6 @@ describe('useDataManagement', () => {
     expect(d.refreshMerged).not.toHaveBeenCalled();
     expect(d.cleanupWorldbook).not.toHaveBeenCalled();
     expect(d.toastSuccess).not.toHaveBeenCalled();
-  });
-
-  it('R2A 必须证明：applyIsolation 切换隔离标识后会触发当前聊天数据重载，并在加载遇到 scopeChanged 时不误报成功', async () => {
-    const d = await loadFlow();
-    d.loadOrCreate.mockResolvedValueOnce({ loaded: true, source: 'merged' } as any);
-    d.flow.isolationCode.value = 'gamma';
-
-    await d.flow.applyIsolation();
-
-    expect(d.switchIsolation).toHaveBeenCalledWith('gamma');
-    expect(d.loadOrCreate).toHaveBeenCalledTimes(1);
-    expect(d.toastSuccess).toHaveBeenCalledTimes(1);
-  });
-
-  it('R2B 低频项2：SQLite 模式切换隔离标识只走 reloadStorageProvider 不重复调用 loadOrCreate', async () => {
-    const d = await loadFlow({ sqliteMode: true });
-    d.flow.isolationCode.value = 'gamma';
-
-    await d.flow.applyIsolation();
-
-    expect(d.switchIsolation).toHaveBeenCalledWith('gamma');
-    expect(d.reloadProvider).toHaveBeenCalledTimes(1);
-    expect(d.loadOrCreate).not.toHaveBeenCalled();
-    expect(d.toastSuccess).toHaveBeenCalledTimes(1);
-  });
-
-  it('R2B 低频项2：SQLite 模式切换隔离标识遇到 reloadResult 降级或失败时提示警告，不提示成功', async () => {
-    const d1 = await loadFlow({ sqliteMode: true });
-    d1.reloadProvider.mockResolvedValueOnce({ ok: false, degraded: true });
-    d1.flow.isolationCode.value = 'gamma';
-
-    await d1.flow.applyIsolation();
-
-    expect(d1.toastWarning).toHaveBeenCalledWith(expect.stringContaining('降级'), expect.anything());
-    expect(d1.toastSuccess).not.toHaveBeenCalled();
-
-    const d2 = await loadFlow({ sqliteMode: true });
-    d2.reloadProvider.mockResolvedValueOnce({ ok: false, degraded: false, error: 'sqlite init failed' } as any);
-    d2.flow.isolationCode.value = 'delta';
-
-    await d2.flow.applyIsolation();
-
-    expect(d2.toastWarning).toHaveBeenCalledWith(expect.stringContaining('重载失败'), expect.anything());
-    expect(d2.toastSuccess).not.toHaveBeenCalled();
-  });
-
-  it('R2B 低频项2：隔离标识已切换但加载因 scopeChanged 中断时，给出温和提示说明标识已切换且表格未载入完成', async () => {
-    const d = await loadFlow({ sqliteMode: true });
-    d.reloadProvider.mockResolvedValueOnce({ ok: false, degraded: false, scopeChanged: true } as any);
-    d.flow.isolationCode.value = 'gamma';
-
-    await d.flow.applyIsolation();
-
-    expect(d.switchIsolation).toHaveBeenCalledWith('gamma');
-    expect(d.toastSuccess).not.toHaveBeenCalled();
-    expect(d.toastError).not.toHaveBeenCalled();
-    expect(d.toastInfo).toHaveBeenCalledTimes(1);
-    const noticeText = String(d.toastInfo.mock.calls[0]?.[0] || '');
-    expect(noticeText).toContain('已切换');
-    expect(noticeText).toContain('未载入完成');
-    expect(noticeText).not.toContain('终止');
   });
 });
 

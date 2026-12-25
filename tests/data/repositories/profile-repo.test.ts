@@ -57,12 +57,9 @@ import {
   writeProfileSettingsToStorage_ACU,
   readProfileTemplateFromStorage_ACU,
   writeProfileTemplateToStorage_ACU,
-  deleteProfileFromStorage_ACU,
   saveCurrentProfileTemplate_ACU,
   sanitizeSettingsForProfileSave_ACU,
-  listStoredProfileCodes_ACU,
   wasGlobalMetaMissingOnLoad_ACU,
-  setGlobalMetaWriteSuspended_ACU,
 } from '../../../src/data/repositories/profile-repo';
 
 beforeEach(() => {
@@ -104,14 +101,14 @@ describe('loadGlobalMeta_ACU', () => {
     expect(meta.activeIsolationCode).toBe('');
   });
 
-  it('存储有有效数据时加载', () => {
+  it('存储有有效数据时加载并忽略残留 activeIsolationCode', () => {
     mockStore._store.set('acu_global_meta', JSON.stringify({
       version: 1,
       activeIsolationCode: 'code_1',
       isolationCodeList: ['code_1', 'code_2'],
     }));
     const meta = loadGlobalMeta_ACU();
-    expect(meta.activeIsolationCode).toBe('code_1');
+    expect(meta.activeIsolationCode).toBe('');
     expect(meta.isolationCodeList).toEqual(['code_1', 'code_2']);
   });
 
@@ -217,35 +214,11 @@ describe('writeProfileTemplateToStorage_ACU', () => {
   });
 });
 
-// ═══ deleteProfileFromStorage_ACU ═══
-describe('deleteProfileFromStorage_ACU', () => {
-  it('删除指定标签的设置与模板，不影响默认 Profile', () => {
-    mockStore._store.set('acu_settings_old', 'settings');
-    mockStore._store.set('acu_template_old', 'template');
-    mockStore._store.set('acu_settings_', 'default-settings');
-    mockStore._store.set('acu_template_', 'default-template');
-
-    deleteProfileFromStorage_ACU('old');
-
-    expect(mockStore.removeItem).toHaveBeenCalledWith('acu_settings_old');
-    expect(mockStore.removeItem).toHaveBeenCalledWith('acu_template_old');
-    expect(mockStore._store.has('acu_settings_old')).toBe(false);
-    expect(mockStore._store.has('acu_template_old')).toBe(false);
-    expect(mockStore._store.get('acu_settings_')).toBe('default-settings');
-    expect(mockStore._store.get('acu_template_')).toBe('default-template');
-  });
-
-  it('空标签拒绝删除，避免误删默认 Profile', () => {
-    expect(() => deleteProfileFromStorage_ACU('   ')).toThrow('不能删除默认 Profile');
-    expect(mockStore.removeItem).not.toHaveBeenCalled();
-  });
-});
-
 // ═══ saveCurrentProfileTemplate_ACU ═══
 describe('saveCurrentProfileTemplate_ACU', () => {
-  it('使用传入的 templateStr', () => {
+  it('传入旧隔离码时仍固定写入默认配置档模板', () => {
     saveCurrentProfileTemplate_ACU('custom_template', { dataIsolationCode: 'code_1' });
-    expect(mockStore.setItem).toHaveBeenCalledWith('acu_template_code_1', 'custom_template');
+    expect(mockStore.setItem).toHaveBeenCalledWith('acu_template_', 'custom_template');
   });
 
   it('不传 templateStr 时使用 TABLE_TEMPLATE_ACU', () => {
@@ -298,44 +271,12 @@ describe('接管暂停状态冷启动恢复', () => {
   });
 });
 
-describe('首次安装双重证据', () => {
-  it('列出已存储配置档标识：默认槽为空串，解码槽位，忽略其他键', () => {
-    (mockStore as any).keys = vi.fn(() => [
-      'acu_profile____default____settings',
-      'acu_profile__alpha__template',
-      'acu_profile__alpha__settings',
-      'acu_profile__b%20c__settings',
-      'acu_profile__%E0%A4%A__settings',
-      'acu_global_meta',
-    ]);
-    try {
-      expect(listStoredProfileCodes_ACU()).toEqual(['', 'alpha', 'b c']);
-    } finally {
-      delete (mockStore as any).keys;
-    }
-  });
-
-  it('存储不支持枚举时返回 null，不当作没有配置档', () => {
-    expect(listStoredProfileCodes_ACU()).toBeNull();
-  });
-
+describe('GlobalMeta 缺失标记', () => {
   it('记录本次加载 GlobalMeta 是否缺失', () => {
     loadGlobalMeta_ACU();
     expect(wasGlobalMetaMissingOnLoad_ACU()).toBe(true);
     mockStore._store.set('acu_global_meta', JSON.stringify({ activeIsolationCode: 'alpha' }));
     loadGlobalMeta_ACU();
     expect(wasGlobalMetaMissingOnLoad_ACU()).toBe(false);
-  });
-
-  it('暂停写入期间不写 GlobalMeta，恢复后照常写入', () => {
-    setGlobalMetaWriteSuspended_ACU(true);
-    try {
-      expect(saveGlobalMeta_ACU()).toBe(false);
-      expect(mockStore.setItem).not.toHaveBeenCalled();
-    } finally {
-      setGlobalMetaWriteSuspended_ACU(false);
-    }
-    expect(saveGlobalMeta_ACU()).toBe(true);
-    expect(mockStore.setItem).toHaveBeenCalledWith('acu_global_meta', expect.any(String));
   });
 });

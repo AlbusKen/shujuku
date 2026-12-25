@@ -6,7 +6,7 @@
 
 import { safeJsonParse_ACU, safeJsonStringify_ACU } from '../../shared/json-helpers';
 import { logWarn_ACU } from '../../shared/utils';
-import { STORAGE_KEY_GLOBAL_META_ACU, STORAGE_KEY_PROFILE_PREFIX_ACU, DEFAULT_ISOLATION_SLOT_ACU, normalizeIsolationCode_ACU, getProfileSettingsKey_ACU, getProfileTemplateKey_ACU } from '../../shared/data-constants';
+import { STORAGE_KEY_GLOBAL_META_ACU, normalizeIsolationCode_ACU, getProfileSettingsKey_ACU, getProfileTemplateKey_ACU } from '../../shared/data-constants';
 import { getConfigStorage_ACU } from '../storage/tavern-storage';
 import { TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU, writeConfigItem_ACU } from '../storage/config-read';
@@ -62,44 +62,10 @@ export function buildDefaultGlobalMeta_ACU(): any {
 }
 
 let globalMetaMissingOnLoad_ACU = false;
-let globalMetaWriteSuspended_ACU = false;
 
 /** 最近一次 loadGlobalMeta_ACU 是否读到键缺失；损坏与读取失败会抛错，不计入缺失。 */
 export function wasGlobalMetaMissingOnLoad_ACU(): boolean {
     return globalMetaMissingOnLoad_ACU;
-}
-
-/** 配置档待用户选择时暂停写入 GlobalMeta，避免把缺失状态固化为空隔离码。 */
-export function setGlobalMetaWriteSuspended_ACU(suspended: boolean): void {
-    globalMetaWriteSuspended_ACU = suspended;
-}
-
-export function isGlobalMetaWriteSuspended_ACU(): boolean {
-    return globalMetaWriteSuspended_ACU;
-}
-
-/** 列出存储中已有设置或模板的配置档标识，默认槽为 ''；存储不支持枚举时返回 null。 */
-export function listStoredProfileCodes_ACU(): string[] | null {
-    const store = getConfigStorage_ACU();
-    if (typeof store?.keys !== 'function') return null;
-    const prefix = `${STORAGE_KEY_PROFILE_PREFIX_ACU}__`;
-    const codes = new Set<string>();
-    for (const key of store.keys()) {
-        if (typeof key !== 'string' || !key.startsWith(prefix)) continue;
-        const match = /^(.+)__(settings|template)$/.exec(key.slice(prefix.length));
-        if (!match) continue;
-        if (match[1] === DEFAULT_ISOLATION_SLOT_ACU) {
-            codes.add('');
-            continue;
-        }
-        try {
-            const code = normalizeIsolationCode_ACU(decodeURIComponent(match[1]));
-            if (code) codes.add(code);
-        } catch {
-            // 无法解码的槽位不是本插件写入的配置档。
-        }
-    }
-    return [...codes];
 }
 
 export function loadGlobalMeta_ACU(): any {
@@ -112,16 +78,12 @@ export function loadGlobalMeta_ACU(): any {
     }
     globalMeta_ACU = { ...buildDefaultGlobalMeta_ACU(), ...parsed };
     setTakeoverRuntimeEnabled_ACU(globalMeta_ACU.takeoverEnabledGlobal !== false);
-    globalMeta_ACU.activeIsolationCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode);
+    globalMeta_ACU.activeIsolationCode = '';
     if (!Array.isArray(globalMeta_ACU.isolationCodeList)) globalMeta_ACU.isolationCodeList = [];
     return globalMeta_ACU;
 }
 
 export function saveGlobalMeta_ACU(): boolean {
-    if (globalMetaWriteSuspended_ACU) {
-        logWarn_ACU('[GlobalMeta] 配置档待选择，暂停写入全局元信息。');
-        return false;
-    }
     try {
         // 每次写入前重读，保护启动之外的直接保存路径和外部发生的损坏。
         readGlobalMetaObject_ACU();
@@ -177,28 +139,10 @@ export function writeProfileTemplateToStorage_ACU(code: string, templateStr: str
     writeConfigItem_ACU(store, getProfileTemplateKey_ACU(code), String(templateStr || ''));
 }
 
-/**
- * 删除非默认隔离标签对应的设置与表格模板。
- *
- * 空标识代表默认 Profile，必须保留；调用方只应传入待退役的旧隔离码。
- */
-export function deleteProfileFromStorage_ACU(code: string): void {
-    const normalizedCode = normalizeIsolationCode_ACU(code);
-    if (!normalizedCode) {
-        throw new Error('不能删除默认 Profile。');
-    }
-    const store = getConfigStorage_ACU();
-    if (!store || typeof store.removeItem !== 'function') {
-        throw new Error('当前配置存储不支持删除 Profile。');
-    }
-    store.removeItem(getProfileSettingsKey_ACU(normalizedCode));
-    store.removeItem(getProfileTemplateKey_ACU(normalizedCode));
-}
-export function saveCurrentProfileTemplate_ACU(templateStr?: string, settings?: any): void {
+export function saveCurrentProfileTemplate_ACU(templateStr?: string, _settings?: any): void {
     const tpl = templateStr !== undefined ? templateStr : TABLE_TEMPLATE_ACU;
-    const code = normalizeIsolationCode_ACU(settings?.dataIsolationCode || '');
-    writeProfileTemplateToStorage_ACU(code, String(tpl || ''));
-    clearProfileTemplateReadFailed_ACU(code);
+    writeProfileTemplateToStorage_ACU('', String(tpl || ''));
+    clearProfileTemplateReadFailed_ACU('');
 }
 
 export function sanitizeSettingsForProfileSave_ACU(settingsObj: any): any {

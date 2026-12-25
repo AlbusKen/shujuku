@@ -38,6 +38,7 @@ export interface SettingsLoadBaseline_ACU {
   globalMetaRaw: string | null;
   profileSettingsRaw: string | null;
   profileTemplateRaw: string | null;
+  hasTemplatePresets: boolean;
   canEnumerateProfileKeys: boolean;
   knownProfileKeys: string[];
 }
@@ -266,6 +267,7 @@ export function recordSettingsLoadBaseline_ACU(params: {
     profileTemplateRaw: params.profileTemplateMissing
       ? null
       : readOptionalStoreRaw_ACU(params.store, getProfileTemplateKeySafe_ACU(params.activeCode)),
+    hasTemplatePresets: readOptionalStoreRaw_ACU(params.store, getTemplatePresetsKey_ACU()) !== null,
     canEnumerateProfileKeys: typeof params.store?.keys === 'function',
     knownProfileKeys: readKnownProfileKeys_ACU(params.store),
   };
@@ -528,16 +530,40 @@ export function inspectServerNamespaceConflict_ACU(
   }
   const ns = serverResult.namespace;
 
-  if (baseline.globalMetaMissing && hasAnyPersistedAcuKey_ACU(ns)) {
-    return {
-      conflict: true,
-      reason: 'server_has_settings',
-      message: '检测到服务器已存在数据库插件配置，已阻止默认配置覆盖并重新加载服务器配置。',
-    };
-  }
-
   const globalMetaKey = getGlobalMetaKey_ACU();
   const settingsKey = getProfileSettingsKeySafe_ACU(baseline.activeCode);
+  const templateKey = getProfileTemplateKeySafe_ACU(baseline.activeCode);
+
+  if (baseline.globalMetaMissing) {
+    if (hasOwnPresentValue_ACU(ns, globalMetaKey)) {
+      return {
+        conflict: true,
+        reason: 'server_has_settings',
+        message: '检测到服务器已存在数据库插件配置，已阻止默认配置覆盖并重新加载服务器配置。',
+      };
+    }
+    if (!baseline.hasTemplatePresets && hasOwnPresentValue_ACU(ns, getTemplatePresetsKey_ACU())) {
+      return {
+        conflict: true,
+        reason: 'server_has_settings',
+        message: '检测到服务器已存在数据库插件配置，已阻止默认配置覆盖并重新加载服务器配置。',
+      };
+    }
+    if (!baseline.canEnumerateProfileKeys) {
+      const knownDefaultKeys = new Set<string>();
+      if (!baseline.profileSettingsMissing) knownDefaultKeys.add(settingsKey);
+      if (!baseline.profileTemplateMissing) knownDefaultKeys.add(templateKey);
+      const serverProfileKeys = listProfileKeysInNamespace_ACU(ns);
+      if (serverProfileKeys.some((key) => !knownDefaultKeys.has(key))) {
+        return {
+          conflict: true,
+          reason: 'server_has_settings',
+          message: '检测到服务器已存在数据库插件配置，已阻止默认配置覆盖并重新加载服务器配置。',
+        };
+      }
+    }
+  }
+
   if (
     baseline.profileSettingsMissing
     && (hasOwnPresentValue_ACU(ns, settingsKey) || hasOwnPresentValue_ACU(ns, getAllSettingsKey_ACU()))
@@ -549,7 +575,6 @@ export function inspectServerNamespaceConflict_ACU(
     };
   }
 
-  const templateKey = getProfileTemplateKeySafe_ACU(baseline.activeCode);
   if (
     baseline.profileTemplateMissing
     && (hasNonEmptyTemplateValue_ACU(ns, templateKey) || hasNonEmptyTemplateValue_ACU(ns, getCustomTemplateKey_ACU()))

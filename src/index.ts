@@ -31,7 +31,6 @@ import './shared/defaults';
 import './shared/defaults-json.js';
 import './data/storage/config-storage';
 import './data/repositories/profile-repo';
-import './data/repositories/isolation-repo';
 
 // ═══════════════════════════════════════════════════════════════
 // service 层

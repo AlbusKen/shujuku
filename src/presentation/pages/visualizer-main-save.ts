@@ -357,7 +357,7 @@ export async function saveVisualizerTemplateChanges_ACU(scope: 'chat' | 'global'
         return;
     }
     try {
-        assertProfileTemplateWritable_ACU(settings_ACU?.dataIsolationCode || '');
+        assertProfileTemplateWritable_ACU('');
     } catch (error) {
         showToastr_ACU('error', `保存全局模板失败：${error instanceof Error ? error.message : '全局模板当前不可写入。'}`);
         return;

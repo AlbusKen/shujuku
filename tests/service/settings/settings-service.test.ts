@@ -13,8 +13,6 @@ const {
   mockIsIndexedDbAvailable,
   mockInitTavernSettingsBridge,
   mockPersistSettingsToStorage,
-  mockAddDataIsolationHistory,
-  mockNormalizeDataIsolationHistory,
   mockSaveGlobalMeta,
   mockLoadGlobalMeta,
   mockReadProfileSettings,
@@ -22,7 +20,6 @@ const {
   mockWriteProfileSettings,
   mockWriteProfileTemplate,
   mockSanitizeSettingsForProfileSave,
-  mockEnsureProfileExists,
   mockSetSettings,
   mockSetTableTemplate,
   mockGetCurrentIsolationKey,
@@ -87,8 +84,6 @@ const {
     mockIsIndexedDbAvailable: vi.fn(() => false),
     mockInitTavernSettingsBridge: vi.fn().mockResolvedValue(undefined),
     mockPersistSettingsToStorage: vi.fn(),
-    mockAddDataIsolationHistory: vi.fn(),
-    mockNormalizeDataIsolationHistory: vi.fn(),
     mockSaveGlobalMeta: vi.fn(),
     mockLoadGlobalMeta: vi.fn(),
     mockReadProfileSettings: vi.fn(() => null),
@@ -96,7 +91,6 @@ const {
     mockWriteProfileSettings: vi.fn(),
     mockWriteProfileTemplate: vi.fn(),
     mockSanitizeSettingsForProfileSave: vi.fn((obj: any) => ({ ...obj })),
-    mockEnsureProfileExists: vi.fn(),
     mockSetSettings: vi.fn((newSettings: any) => {
       Object.assign(mockSettings, newSettings);
     }),
@@ -224,27 +218,17 @@ vi.mock('../../../src/shared/defaults', () => ({
   buildDefaultContentRewritePromptGroup_ACU: () => [],
 }));
 
-vi.mock('../../../src/data/repositories/isolation-repo', () => ({
-  addDataIsolationHistory_ACU: mockAddDataIsolationHistory,
-  ensureProfileExists_ACU: mockEnsureProfileExists,
-  normalizeDataIsolationHistory_ACU: mockNormalizeDataIsolationHistory,
-}));
-
 const profileRecoveryMocks = vi.hoisted(() => ({
-  listStoredProfileCodes: vi.fn((): string[] | null => []),
-  setGlobalMetaWriteSuspended: vi.fn(),
   wasGlobalMetaMissingOnLoad: vi.fn(() => false),
 }));
 
 vi.mock('../../../src/data/repositories/profile-repo', () => ({
   globalMeta_ACU: mockGlobalMeta,
-  listStoredProfileCodes_ACU: profileRecoveryMocks.listStoredProfileCodes,
   loadGlobalMeta_ACU: mockLoadGlobalMeta,
   readProfileSettingsFromStorage_ACU: mockReadProfileSettings,
   readProfileTemplateFromStorage_ACU: mockReadProfileTemplate,
   sanitizeSettingsForProfileSave_ACU: mockSanitizeSettingsForProfileSave,
   saveGlobalMeta_ACU: mockSaveGlobalMeta,
-  setGlobalMetaWriteSuspended_ACU: profileRecoveryMocks.setGlobalMetaWriteSuspended,
   wasGlobalMetaMissingOnLoad_ACU: profileRecoveryMocks.wasGlobalMetaMissingOnLoad,
   writeProfileSettingsToStorage_ACU: mockWriteProfileSettings,
   writeProfileTemplateToStorage_ACU: mockWriteProfileTemplate,
@@ -360,7 +344,6 @@ import {
   _reset_projectedPlotWorldbookScopeKey_ACU,
   loadSettings_ACU,
   loadTemplateFromStorage_ACU,
-  switchIsolationProfile_ACU,
   buildDefaultSettings_ACU,
   applyTemplateScopeForCurrentChat_ACU,
   persistCurrentTemplatePresetName_ACU,
@@ -377,7 +360,6 @@ import {
 import { SERVER_CONFLICT_NOTICE_TEXT_ACU, _setServerSettingsFetcherForTests_ACU } from '../../../src/service/settings/settings-server-sync';
 import { _resetSettingsLoadReadinessForTests_ACU, isProfileTemplateReadFailed_ACU } from '../../../src/shared/settings-load-readiness';
 import { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU } from '../../../src/shared/notice-hub';
-import { _resetProfileRecoveryState_ACU, getProfileRecoveryCodes_ACU } from '../../../src/service/settings/profile-recovery-state';
 import { afterEach } from 'vitest';
 
 beforeEach(() => {
@@ -1168,42 +1150,29 @@ describe('loadSettings_ACU', () => {
     expect(saveSettings_ACU().saved).toBe(true);
   });
 
-  it('隔离切换先校验目标，损坏时不保存旧配置、不改变活动标识', async () => {
-    mockGlobalMeta.activeIsolationCode = 'old';
-    mockReadProfileSettings.mockImplementation(() => {
-      throw new ConfigStorageReadError_ACU('target', 'corrupt');
-    });
-    await expect(switchIsolationProfile_ACU('target')).rejects.toMatchObject({ reason: 'corrupt' });
-    expect(mockGlobalMeta.activeIsolationCode).toBe('old');
-    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
-    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
-    expect(mockEnsureProfileExists).not.toHaveBeenCalled();
-  });
-
   it.each(['global-corrupt', 'profile-corrupt', 'migration-corrupt', 'global-read-failed', 'profile-read-failed', 'template-read-failed'] as const)(
     '真实 repository 启动保护：%s 保留原文且不写回', async scenario => {
       const repo = await vi.importActual<typeof import('../../../src/data/repositories/profile-repo')>(
         '../../../src/data/repositories/profile-repo',
       );
       const values = new Map<string, string>([
-        ['ACU_GLOBAL_META', JSON.stringify({ activeIsolationCode: 'saved', migratedLegacySingleStore: true })],
-        ['ACU_PROFILE_saved', '{"apiConfig":{"model":"saved"}}'],
-        ['ACU_TEMPLATE_saved', DEFAULT_TEMPLATE_STR_ACU],
+        ['ACU_GLOBAL_META', JSON.stringify({ activeIsolationCode: '', migratedLegacySingleStore: true })],
+        ['ACU_PROFILE_', '{"apiConfig":{"model":"saved"}}'],
+        ['ACU_TEMPLATE_', DEFAULT_TEMPLATE_STR_ACU],
       ]);
-      if (scenario === 'global-corrupt') values.set('ACU_GLOBAL_META', '{"activeIsolationCode":"saved","vectorMemoryConfigGlobal":');
-      if (scenario === 'profile-corrupt') values.set('ACU_PROFILE_saved', '{"apiConfig":');
+      if (scenario === 'global-corrupt') values.set('ACU_GLOBAL_META', '{"activeIsolationCode":"","vectorMemoryConfigGlobal":');
+      if (scenario === 'profile-corrupt') values.set('ACU_PROFILE_', '{"apiConfig":');
       if (scenario === 'migration-corrupt') {
         values.set('ACU_GLOBAL_META', '{"activeIsolationCode":"","migratedLegacySingleStore":false}');
-        values.set('ACU_ALL_SETTINGS', '{"dataIsolationCode":"saved"}');
-        values.set('ACU_PROFILE_saved', '{"apiConfig":');
+        values.set('ACU_ALL_SETTINGS', '{"apiConfig":');
       }
       const original = new Map(values);
       const storage = {
         _isTavern: true,
         getItem: vi.fn((key: string) => {
           if ((scenario === 'global-read-failed' && key === 'ACU_GLOBAL_META') ||
-              (scenario === 'profile-read-failed' && key === 'ACU_PROFILE_saved') ||
-              (scenario === 'template-read-failed' && key === 'ACU_TEMPLATE_saved')) throw new Error('unavailable');
+              (scenario === 'profile-read-failed' && key === 'ACU_PROFILE_') ||
+              (scenario === 'template-read-failed' && key === 'ACU_TEMPLATE_')) throw new Error('unavailable');
           return values.get(key) ?? null;
         }),
         setItem: vi.fn((key: string, value: string) => values.set(key, value)),
@@ -1234,9 +1203,9 @@ describe('loadSettings_ACU', () => {
     );
     const corruptRaw = '{"mate":{"type":"chatSheets"}';
     const values = new Map<string, string>([
-      ['ACU_GLOBAL_META', JSON.stringify({ activeIsolationCode: 'saved', migratedLegacySingleStore: true })],
-      ['ACU_PROFILE_saved', '{"apiConfig":{"model":"saved"}}'],
-      ['ACU_TEMPLATE_saved', corruptRaw],
+      ['ACU_GLOBAL_META', JSON.stringify({ activeIsolationCode: '', migratedLegacySingleStore: true })],
+      ['ACU_PROFILE_', '{"apiConfig":{"model":"saved"}}'],
+      ['ACU_TEMPLATE_', corruptRaw],
     ]);
     const storage = {
       _isTavern: true,
@@ -1251,9 +1220,9 @@ describe('loadSettings_ACU', () => {
     mockGetDefaultTemplateSnapshot.mockReturnValue({ templateStr: NEW_DEFAULT_TEMPLATE_STR_ACU });
 
     expect(() => loadSettings_ACU()).not.toThrow();
-    expect(isProfileTemplateReadFailed_ACU('saved')).toBe(true);
+    expect(isProfileTemplateReadFailed_ACU('')).toBe(true);
     expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
-    expect(values.get('ACU_TEMPLATE_saved')).toBe(corruptRaw);
+    expect(values.get('ACU_TEMPLATE_')).toBe(corruptRaw);
     expect(getNoticeHubSnapshot_ACU().notices).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ kind: 'warning', text: TEMPLATE_CORRUPT_NOTICE_TEXT_ACU }),
@@ -1262,7 +1231,7 @@ describe('loadSettings_ACU', () => {
 
     // 后续普通设置保存不覆盖原损坏模板，且保持模板读取失败隔离态
     expect(saveSettings_ACU().saved).toBe(true);
-    expect(values.get('ACU_TEMPLATE_saved')).toBe(corruptRaw);
+    expect(values.get('ACU_TEMPLATE_')).toBe(corruptRaw);
     expect(isProfileTemplateReadFailed_ACU('saved')).toBe(true);
 
     // 用户主动保存/导入模板后，解除该 profile 的模板读取失败隔离态
@@ -1418,71 +1387,6 @@ describe('loadSettings_ACU', () => {
 
 });
 
-describe('GlobalMeta 缺失时的配置档找回', () => {
-  beforeEach(() => {
-    mockGetConfigStorage.mockReturnValue({ _isTavern: true, getItem: vi.fn(() => null), removeItem: vi.fn() });
-    mockGlobalMeta.activeIsolationCode = '';
-    mockGlobalMeta.isolationCodeList = [];
-    _resetProfileRecoveryState_ACU();
-  });
-  afterEach(() => {
-    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(false);
-    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue([]);
-    mockGlobalMeta.activeIsolationCode = '';
-    mockGlobalMeta.isolationCodeList = [];
-    _resetProfileRecoveryState_ACU();
-  });
-
-  it('GlobalMeta 缺失但存在非默认配置档：暂停写入，配置档进入隔离历史可选回', () => {
-    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
-    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue(['', 'alpha', 'beta']);
-
-    loadSettings_ACU();
-
-    expect(profileRecoveryMocks.setGlobalMetaWriteSuspended).toHaveBeenLastCalledWith(true);
-    expect(mockGlobalMeta.isolationCodeList).toEqual(['alpha', 'beta']);
-    expect(mockGlobalMeta.activeIsolationCode).toBe('');
-    expect(getProfileRecoveryCodes_ACU()).toEqual(['alpha', 'beta']);
-  });
-
-  it('GlobalMeta 与所有配置档都缺失时按首次安装处理，不暂停写入', () => {
-    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
-    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue([]);
-
-    loadSettings_ACU();
-
-    expect(profileRecoveryMocks.setGlobalMetaWriteSuspended).toHaveBeenLastCalledWith(false);
-    expect(getProfileRecoveryCodes_ACU()).toBeNull();
-  });
-
-  it('GlobalMeta 缺失且仅存在默认槽位配置档时：暂停写入 globalMeta，不把空串写入隔离历史', () => {
-    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
-    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue(['']);
-
-    loadSettings_ACU();
-
-    expect(profileRecoveryMocks.setGlobalMetaWriteSuspended).toHaveBeenLastCalledWith(true);
-    expect(mockGlobalMeta.isolationCodeList).toEqual([]);
-    expect(getProfileRecoveryCodes_ACU()).toBeNull();
-    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
-  });
-
-  it('用户切换配置档后恢复写入，其余待找回配置档保留在隔离历史', async () => {
-    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
-    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue(['alpha', 'beta']);
-    loadSettings_ACU();
-
-    await switchIsolationProfile_ACU('alpha');
-
-    expect(profileRecoveryMocks.setGlobalMetaWriteSuspended).toHaveBeenLastCalledWith(false);
-    expect(mockAddDataIsolationHistory).toHaveBeenCalledWith('beta', { save: false });
-    expect(mockGlobalMeta.activeIsolationCode).toBe('alpha');
-    expect(getProfileRecoveryCodes_ACU()).toBeNull();
-    // 配置档找回切换时不得把回落默认配置写回旧默认槽位 ''
-    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
-  });
-});
-
 // ═══ #88 多设备访问防默认覆盖：加载期禁写 + 首次写入前服务器核对 ═══
 describe('#88 设置防覆盖保护', () => {
   beforeEach(() => {
@@ -1496,14 +1400,11 @@ describe('#88 设置防覆盖保护', () => {
     mockReadProfileTemplate.mockReturnValue(null);
     mockSaveGlobalMeta.mockReturnValue(true);
     profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(false);
-    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue([]);
   });
 
   afterEach(() => {
     _setServerSettingsFetcherForTests_ACU(null);
     profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(false);
-    profileRecoveryMocks.listStoredProfileCodes.mockReturnValue([]);
-    _resetProfileRecoveryState_ACU();
   });
 
   it('globalMeta、配置档设置与模板均缺失时，加载期仅在内存填充默认值，零写回', () => {
@@ -1607,20 +1508,6 @@ describe('#88 设置防覆盖保护', () => {
 
     expect(res).toEqual({ loaded: 'persisted', changed: false });
     expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
-  });
-
-  it('切换配置档时若目标模板损坏则拒绝切换，不改写旧配置或活动标识', async () => {
-    mockGlobalMeta.activeIsolationCode = 'old';
-    mockReadProfileSettings.mockReturnValue({ autoUpdateEnabled: true });
-    mockReadProfileTemplate.mockImplementation((code: string) => (code === 'broken' ? '{bad' : DEFAULT_TEMPLATE_STR_ACU));
-
-    await expect(switchIsolationProfile_ACU('broken')).rejects.toMatchObject({
-      code: 'CONFIG_STORAGE_READ_FAILED',
-      reason: 'corrupt',
-    });
-    expect(mockGlobalMeta.activeIsolationCode).toBe('old');
-    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
-    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
   });
 
   it('默认态首次写入前向服务器核对：确认服务器为空后解锁保存并退出默认态', async () => {
@@ -1773,29 +1660,6 @@ describe('#88 设置防覆盖保护', () => {
     expect(mockSettings.autoUpdateEnabled).toBe(false);
     expect(mockSettings.customField).toBe('host-late-hydrated');
     expect(getSettingsLoadReadinessSnapshot_ACU().loadedFromDefaults).toBe(false);
-  });
-
-  it('switchIsolationProfile_ACU 在服务器核对返回 stale 时抛错取消切换，不写回旧配置或 globalMeta', async () => {
-    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(true);
-    let resolveFetch!: (val: { status: 'empty'; namespace: null }) => void;
-    _setServerSettingsFetcherForTests_ACU(vi.fn(() => new Promise<{ status: 'empty'; namespace: null }>(resolve => {
-      resolveFetch = resolve;
-    })));
-
-    loadSettings_ACU();
-    mockSaveGlobalMeta.mockClear();
-    mockPersistSettingsToStorage.mockClear();
-    mockEnsureProfileExists.mockClear();
-
-    const switching = switchIsolationProfile_ACU('next-slot');
-    // 核对在飞期间触发新一轮加载导致 loadEpoch 推进，原核对返回 stale
-    loadSettings_ACU();
-    resolveFetch({ status: 'empty', namespace: null });
-
-    await expect(switching).rejects.toThrow('设置已在核对期间重新加载');
-    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
-    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
-    expect(mockEnsureProfileExists).not.toHaveBeenCalled();
   });
 
   it('默认态未核对前，setGlobalPlotEnabled / setZeroTkOccupyMode / persistCurrentTemplatePresetName 同样被阻断', () => {

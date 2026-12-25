@@ -193,7 +193,7 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
   }
   if (cleanup.restoreTemplateAndPrompts) {
     try {
-      assertProfileTemplateWritable_ACU(settings_ACU?.dataIsolationCode || '');
+      assertProfileTemplateWritable_ACU('');
     } catch (error) {
       return {
         success: false,

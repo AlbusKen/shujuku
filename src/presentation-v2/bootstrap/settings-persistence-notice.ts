@@ -9,7 +9,6 @@ import {
   type SettingsPersistenceState_ACU,
 } from '../../service/settings/settings-persistence-status';
 import { beginNoticeTask_ACU, getNoticeHubSnapshot_ACU, subscribeNoticeHub_ACU, type NoticeTaskHandle_ACU } from '../../shared/notice-hub';
-import { getProfileRecoveryCodes_ACU, subscribeProfileRecovery_ACU } from '../../service/settings/profile-recovery-state';
 import { SETTINGS_UNSAVED_TEXT_ACU, exportSettingsNamespaceBackup_ACU } from '../composables/useSettingsPersistence';
 import {
   formatSettingsRescueTime_ACU,
@@ -23,7 +22,6 @@ export type SettingsPersistenceNoticeOptions_ACU = { openShell?: (pageId?: strin
 
 let handle_ACU: NoticeTaskHandle_ACU | null = null;
 let rescueHandle_ACU: NoticeTaskHandle_ACU | null = null;
-let recoveryHandle_ACU: NoticeTaskHandle_ACU | null = null;
 let cleanups_ACU: Array<() => void> | null = null;
 
 function sync_ACU(state: SettingsPersistenceState_ACU): void {
@@ -58,27 +56,12 @@ function syncRescue_ACU(candidate: SettingsRescueCandidate_ACU | null, openShell
   });
 }
 
-function syncRecovery_ACU(codes: string[] | null, openShell?: (pageId?: string) => unknown): void {
-  recoveryHandle_ACU?.end();
-  recoveryHandle_ACU = null;
-  if (!codes) return;
-  recoveryHandle_ACU = beginNoticeTask_ACU('配置档', {
-    detail: `未找到全局配置记录，存储中仍有配置档：${codes.join('、')}。请在数据管理中选择配置档，选择前不会写入全局配置。`,
-    kind: 'error',
-    code: 'CONFIG_PROFILE_RECOVERY_REQUIRED',
-    busy: false,
-    dismissible: false,
-    action: openShell ? { label: '查看', run: () => { void openShell('data-mgmt'); } } : null,
-  });
-}
-
 export function installSettingsPersistenceNotice_ACU(options: SettingsPersistenceNoticeOptions_ACU = {}): void {
   if (cleanups_ACU) return;
   const cleanups: Array<() => void> = [];
   cleanups_ACU = cleanups;
   cleanups.push(subscribeSettingsPersistence_ACU(sync_ACU));
   cleanups.push(watch(settingsRescueCandidate_ACU, candidate => syncRescue_ACU(candidate, options.openShell), { flush: 'sync' }));
-  cleanups.push(subscribeProfileRecovery_ACU(codes => syncRecovery_ACU(codes, options.openShell)));
   let settingsVersion = getNoticeHubSnapshot_ACU().settingsVersion;
   const stopHub = subscribeNoticeHub_ACU(() => {
     if (isSettingsRescueChecked_ACU()) { stopHub(); return; }
@@ -90,7 +73,6 @@ export function installSettingsPersistenceNotice_ACU(options: SettingsPersistenc
   cleanups.push(stopHub);
   sync_ACU(getSettingsPersistenceState_ACU());
   syncRescue_ACU(settingsRescueCandidate_ACU.value, options.openShell);
-  syncRecovery_ACU(getProfileRecoveryCodes_ACU(), options.openShell);
   void refreshSettingsRescueCandidate_ACU();
 }
 
@@ -102,6 +84,4 @@ export function _resetSettingsPersistenceNotice_ACU(): void {
   handle_ACU = null;
   rescueHandle_ACU?.end();
   rescueHandle_ACU = null;
-  recoveryHandle_ACU?.end();
-  recoveryHandle_ACU = null;
 }

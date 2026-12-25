@@ -4,29 +4,23 @@
  * v2 页面只依赖本 composable；旧 settings / chat / worldbook / template service
  * 调用集中在这里，避免 Vue 组件跨进旧 presentation 层。
  */
-import { computed, getCurrentScope, onScopeDispose, reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU } from '../../shared/defaults-json.js';
-import { normalizeIsolationCode_ACU } from '../../shared/data-constants';
 import { ensureSheetOrderNumbers_ACU, logError_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../../service/runtime/state-manager';
 import {
   applyTemplateScopeForCurrentChat_ACU,
   applyCombinedSettingsImport_ACU,
-  getDataIsolationHistory_ACU,
-  removeDataIsolationHistory_ACU,
   saveSettings_ACU,
-  switchIsolationProfile_ACU,
 } from '../../service/settings/settings-service';
-import { getProfileRecoveryCodes_ACU, subscribeProfileRecovery_ACU } from '../../service/settings/profile-recovery-state';
-import { cleanupLegacyIsolationProfiles_ACU } from '../../service/settings/legacy-isolation-cleanup-service';
 import { normalizeResetDefaultsOptions, hasSelectedResetDefaultsOption, resetAllDefaults_ACU, type ResetDefaultsCleanupOptions } from '../../service/table/reset-defaults-service';
 import { getCurrentStorageMode, isSqliteMode } from '../../service/table/storage-mode';
 import { reloadStorageProvider } from '../../service/table/table-storage-strategy';
 import { getChatArray_ACU, deleteLocalDataWithScope_ACU, isFullRangeDeletionRequest_ACU, overrideLatestLayerWithTemplateCore_ACU } from '../../service/chat/chat-service';
 import { loadOrCreateJsonTableFromChatHistory_ACU } from '../../service/table/table-service';
 import { cleanupWorldbookEntriesAfterDataDeletion_ACU } from '../../service/worldbook/worldbook-cleanup';
-import { deleteAllGeneratedEntries_ACU, refreshMergedDataAndNotify_ACU } from '../../service/worldbook/pipeline';
+import { refreshMergedDataAndNotify_ACU } from '../../service/worldbook/pipeline';
 import { applyTemplateSnapshotToScope_ACU } from '../../service/template/template-preset-service';
 import { sanitizeChatSheetsObject_ACU } from '../../service/template/chat-scope';
 import { buildCurrentTableCheckpoint_ACU, parseTableCheckpointFile_ACU, restoreTableCheckpointToLatestAi_ACU, type TableCheckpointFileV1_ACU } from '../../service/table/table-checkpoint-transfer';
@@ -140,15 +134,7 @@ export function useDataManagement() {
   const toast = useToastStore();
   const message = ref<DataMgmtMessage | null>(null);
   const busyAction = ref('');
-  const isolationCode = ref('');
-  const activeIsolationCode = ref('');
   const mixedStorageDecision = ref<MixedStorageDecisionSummary_ACU | null>(null);
-  const isolationHistory = ref<string[]>([]);
-  const profileRecoveryCodes = ref<string[]>(getProfileRecoveryCodes_ACU() || []);
-  const unsubscribeProfileRecovery = subscribeProfileRecovery_ACU(codes => {
-    profileRecoveryCodes.value = codes ? [...codes] : [];
-  });
-  if (getCurrentScope()) onScopeDispose(unsubscribeProfileRecovery);
   const deleteRange = reactive({
     startFloor: 1 as number | string,
     endFloor: '' as number | string,
@@ -156,20 +142,6 @@ export function useDataManagement() {
   const retainRecentLayers = ref(100);
   const aiMessageCount = ref(0);
 
-  const currentIsolationLabel = computed(() => {
-    const code = activeIsolationCode.value;
-    return code || '默认数据（未隔离）';
-  });
-  const isolationModeLabel = computed(() => (activeIsolationCode.value ? '已启用隔离' : '未启用隔离'));
-  const isolationHistoryOptions = computed(() =>
-    isolationHistory.value.map(code => ({ value: code, label: code })),
-  );
-  const legacyIsolationCodes = computed(() => {
-    const codes = new Set(isolationHistory.value);
-    if (activeIsolationCode.value) codes.add(activeIsolationCode.value);
-    return [...codes];
-  });
-  const legacyIsolationCount = computed(() => legacyIsolationCodes.value.length);
   const rangeLabel = computed(() => {
     const start = normalizeFloorValue(deleteRange.startFloor);
     const end = normalizeFloorValue(deleteRange.endFloor);
@@ -227,11 +199,6 @@ export function useDataManagement() {
   }
 
   function refresh(): void {
-    const currentCode = normalizeIsolationCode_ACU(settings_ACU.dataIsolationCode || '');
-    activeIsolationCode.value = currentCode;
-    isolationCode.value = currentCode;
-    isolationHistory.value = getDataIsolationHistory_ACU();
-    profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
     deleteRange.startFloor = settings_ACU.deleteStartFloor || 1;
     deleteRange.endFloor = settings_ACU.deleteEndFloor || '';
     retainRecentLayers.value = normalizeRetainRecentLayers(settings_ACU.retainRecentLayers ?? 100);
@@ -245,181 +212,6 @@ export function useDataManagement() {
 
   function getCheckpointTargetStorageMode(): 'native' | 'sqlite' {
     return getCurrentStorageMode();
-  }
-
-  type IsolationReloadOutcome =
-    | { status: 'ok' }
-    | { status: 'scope_changed' }
-    | { status: 'warning'; detail: string };
-
-  async function reloadCurrentChatAfterIsolationSwitch(): Promise<IsolationReloadOutcome> {
-    if (isSqliteMode()) {
-      const reloadResult = await reloadStorageProvider();
-      if (reloadResult?.scopeChanged) return { status: 'scope_changed' };
-      if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
-        const detail = reloadResult.degraded
-          ? '但 SQLite 运行时重载后已降级为原生 JSON'
-          : `但 SQLite 运行时重载失败${reloadResult.error ? `（${reloadResult.error}）` : ''}`;
-        return { status: 'warning', detail };
-      }
-      return { status: 'ok' };
-    }
-    const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
-    if (loadResult?.scopeChanged) return { status: 'scope_changed' };
-    if (loadResult && loadResult.loaded === false && loadResult.error) {
-      return { status: 'warning', detail: `但当前聊天表格加载失败（${loadResult.error}）` };
-    }
-    return { status: 'ok' };
-  }
-
-  async function applyIsolation(): Promise<void> {
-    const targetCode = normalizeIsolationCode_ACU(isolationCode.value);
-    busyAction.value = 'apply-isolation';
-    try {
-      await switchIsolationProfile_ACU(targetCode);
-      const reloadOutcome = await reloadCurrentChatAfterIsolationSwitch();
-      refresh();
-      activeIsolationCode.value = targetCode;
-      isolationCode.value = targetCode;
-      isolationHistory.value = getDataIsolationHistory_ACU();
-    profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
-      message.value = null;
-      const targetLabel = targetCode || '默认数据（未隔离）';
-      if (reloadOutcome.status === 'scope_changed') {
-        toast.info(`隔离标识已切换到 ${targetLabel}，但当前聊天表格未载入完成，请稍候或刷新。`);
-        return;
-      }
-      if (reloadOutcome.status === 'warning') {
-        toast.warning(`已切换到 ${targetLabel}，${reloadOutcome.detail}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
-        return;
-      }
-      toast.success(`已切换到 ${targetLabel}。`);
-    } catch (e: any) {
-      logError_ACU('[ACU-V2] applyIsolation failed', e);
-      message.value = null;
-      toast.error(`切换隔离标识失败：${formatErrorDetail(e)}`);
-    } finally {
-      busyAction.value = '';
-    }
-  }
-
-  async function recoverProfileCode(code: string): Promise<boolean> {
-    if (busyAction.value) return false;
-    const targetCode = normalizeIsolationCode_ACU(code);
-    busyAction.value = 'recover-profile';
-    try {
-      await switchIsolationProfile_ACU(targetCode);
-      const reloadOutcome = await reloadCurrentChatAfterIsolationSwitch();
-      refresh();
-      activeIsolationCode.value = targetCode;
-      isolationCode.value = targetCode;
-      message.value = null;
-      const targetLabel = targetCode || '默认配置档';
-      if (reloadOutcome.status === 'scope_changed') {
-        toast.info(`配置档已切换到「${targetLabel}」，但当前聊天表格未载入完成，请稍候或刷新。`);
-        return false;
-      }
-      if (reloadOutcome.status === 'warning') {
-        toast.warning(`已恢复配置档「${targetLabel}」，${reloadOutcome.detail}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
-        return false;
-      }
-      toast.success(`已恢复配置档「${targetLabel}」，设置写入保护已解除。`);
-      return true;
-    } catch (e: any) {
-      logError_ACU('[ACU-V2] recoverProfileCode failed', e);
-      message.value = null;
-      toast.error(`恢复配置档失败：${formatErrorDetail(e)}`, { muteable: false });
-      return false;
-    } finally {
-      busyAction.value = '';
-    }
-  }
-
-  async function removeHistory(code: string): Promise<void> {
-    const target = normalizeIsolationCode_ACU(code);
-    if (!target) return;
-    busyAction.value = 'remove-history';
-    try {
-      const wasActive = target === activeIsolationCode.value;
-      let reloadOutcome: IsolationReloadOutcome = { status: 'ok' };
-      if (wasActive) {
-        await switchIsolationProfile_ACU('');
-        reloadOutcome = await reloadCurrentChatAfterIsolationSwitch();
-      }
-      removeDataIsolationHistory_ACU(target);
-      refresh();
-      if (wasActive) {
-        activeIsolationCode.value = '';
-        isolationCode.value = '';
-        isolationHistory.value = getDataIsolationHistory_ACU();
-    profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
-        message.value = null;
-        if (reloadOutcome.status === 'scope_changed') {
-          toast.info(`已从历史记录移除标识：${target}，隔离标识已切换到默认数据（未隔离），但当前聊天表格未载入完成，请稍候或刷新。`);
-          return;
-        }
-        if (reloadOutcome.status === 'warning') {
-          toast.warning(`已从历史记录移除标识：${target} 并切换到默认数据（未隔离），${reloadOutcome.detail}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
-          return;
-        }
-        toast.success(`已从历史记录移除标识：${target}；当前已切换到默认数据（未隔离）。`);
-      } else {
-        message.value = null;
-        toast.success(`已从历史记录移除标识：${target}`);
-      }
-    } catch (e: any) {
-      logError_ACU('[ACU-V2] removeHistory failed', e);
-      message.value = null;
-      toast.error(`移除历史标识失败：${formatErrorDetail(e)}`);
-    } finally {
-      busyAction.value = '';
-    }
-  }
-
-  async function cleanupLegacyIsolationProfiles(): Promise<void> {
-    if (busyAction.value) return;
-    busyAction.value = 'cleanup-legacy-isolation';
-    try {
-      const result = await cleanupLegacyIsolationProfiles_ACU();
-      let reloadOutcome: IsolationReloadOutcome = { status: 'ok' };
-      if (result.switchedToDefault) {
-        reloadOutcome = await reloadCurrentChatAfterIsolationSwitch();
-      }
-      refresh();
-      message.value = null;
-      if (result.failedCodes.length > 0) {
-        toast.warning(`已清理 ${result.removedCodes.length} 个旧隔离标签；${result.failedCodes.length} 个删除失败，已保留登记，可重试。`);
-      } else if (result.removedCodes.length === 0) {
-        toast.info('没有发现可清理的旧隔离标签。');
-      } else if (result.switchedToDefault && reloadOutcome.status === 'scope_changed') {
-        toast.info(`已清理 ${result.removedCodes.length} 个旧隔离标签并切换到默认数据，但当前聊天表格未载入完成，请稍候或刷新。`);
-      } else if (result.switchedToDefault && reloadOutcome.status === 'warning') {
-        toast.warning(`已清理 ${result.removedCodes.length} 个旧隔离标签并切换到默认数据，${reloadOutcome.detail}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
-      } else {
-        toast.success(`已清理 ${result.removedCodes.length} 个旧隔离标签，并切换到默认数据。`);
-      }
-    } catch (e: any) {
-      logError_ACU('[ACU-V2] cleanupLegacyIsolationProfiles failed', e);
-      message.value = null;
-      toast.error(`清理旧隔离标签失败：${formatErrorDetail(e)}`);
-    } finally {
-      busyAction.value = '';
-    }
-  }
-
-  async function deleteCurrentIsolationEntries(): Promise<void> {
-    busyAction.value = 'delete-isolation-entries';
-    try {
-      await deleteAllGeneratedEntries_ACU(null, { skipScopeCheck: true });
-      message.value = null;
-      toast.success('已删除当前标识对应的数据库注入条目。');
-    } catch (e: any) {
-      logError_ACU('[ACU-V2] deleteCurrentIsolationEntries failed', e);
-      message.value = null;
-      toast.error(`删除注入条目失败：${formatErrorDetail(e)}`);
-    } finally {
-      busyAction.value = '';
-    }
   }
 
   async function importCombinedSettings(file: File): Promise<void> {
@@ -857,15 +649,7 @@ export function useDataManagement() {
   return {
     message,
     busyAction,
-    isolationCode,
-    isolationHistory,
-    profileRecoveryCodes,
     mixedStorageDecision,
-    isolationHistoryOptions,
-    legacyIsolationCodes,
-    legacyIsolationCount,
-    currentIsolationLabel,
-    isolationModeLabel,
     deleteRange,
     deleteSheetKeys,
     deletableSheetOptions,
@@ -880,11 +664,6 @@ export function useDataManagement() {
     tableCount,
     refresh,
     getCheckpointTargetStorageMode,
-    applyIsolation,
-    recoverProfileCode,
-    removeHistory,
-    cleanupLegacyIsolationProfiles,
-    deleteCurrentIsolationEntries,
     importCombinedSettings,
     exportCombinedSettings,
     exportJsonData,

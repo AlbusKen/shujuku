@@ -54,22 +54,22 @@ describe('persistSettingsToStorage_ACU', () => {
     expect(mockGetConfigStorage).not.toHaveBeenCalled();
   });
 
-  it('正常写入存储', () => {
+  it('正常写入存储并固定使用默认配置档，忽略旧隔离码', () => {
     const settings = { apiConfig: { url: 'http://test' } };
     persistSettingsToStorage_ACU(settings, 'iso_code');
 
     expect(mockGetConfigStorage).toHaveBeenCalled();
     expect(mockSanitizeSettingsForProfileSave).toHaveBeenCalledWith(settings);
-    expect(mockGetProfileSettingsKey).toHaveBeenCalledWith('iso_code');
+    expect(mockGetProfileSettingsKey).toHaveBeenCalledWith('');
     expect(mockStore.setItem).toHaveBeenCalledWith(
-      'profile_iso_code',
+      'profile_',
       expect.any(String),
     );
 
-    // 验证写入的 JSON 包含 dataIsolationCode
+    // 验证写入的 JSON 中 dataIsolationCode 恒为空串
     const writtenJson = mockStore.setItem.mock.calls[0][1];
     const parsed = JSON.parse(writtenJson);
-    expect(parsed.dataIsolationCode).toBe('iso_code');
+    expect(parsed.dataIsolationCode).toBe('');
   });
 
   it('isolationCode 为 undefined 时使用空字符串', () => {
@@ -81,14 +81,14 @@ describe('persistSettingsToStorage_ACU', () => {
     expect(mockGetProfileSettingsKey).toHaveBeenCalledWith('');
   });
 
-  it('sanitize 后的对象被序列化', () => {
+  it('sanitize 后的对象被序列化且 dataIsolationCode 固定为空串', () => {
     mockSanitizeSettingsForProfileSave.mockReturnValue({ sanitized: true });
     persistSettingsToStorage_ACU({ raw: true }, 'code');
 
     const writtenJson = mockStore.setItem.mock.calls[0][1];
     const parsed = JSON.parse(writtenJson);
     expect(parsed.sanitized).toBe(true);
-    expect(parsed.dataIsolationCode).toBe('code');
+    expect(parsed.dataIsolationCode).toBe('');
   });
 
   it.each(['{broken', '[]', 'null', ''])('目标配置损坏时拒绝覆盖：%s', raw => {
