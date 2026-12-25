@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   getChineseColumnName: vi.fn((_tableName: string, columnName: string) => columnName),
   getChineseTableName: vi.fn((tableName: string) => tableName),
   getStorageProvider: vi.fn(),
+  getActiveStorageProvider: vi.fn(),
   isSqliteMode: vi.fn(() => true),
   isStorageRuntimeReadyForSyncRead: vi.fn(() => true),
   getStorageRuntimeHealth: vi.fn(() => ({
@@ -65,6 +66,7 @@ vi.mock('../../src/presentation/components/pipeline-ui-helpers', () => ({
 
 vi.mock('../../src/service/table/table-storage-strategy', () => ({
   getStorageProvider: mocks.getStorageProvider,
+  getActiveStorageProvider: mocks.getActiveStorageProvider,
   reloadStorageProvider: mocks.reloadStorageProvider,
   ensureStorageProviderReady_ACU: mocks.ensureStorageProviderReady,
   isStorageRuntimeReadyForSyncRead_ACU: mocks.isStorageRuntimeReadyForSyncRead,
@@ -164,6 +166,11 @@ describe('createSqlApi', () => {
     mocks.isSqliteMode.mockReturnValue(true);
     mocks.isStorageRuntimeReadyForSyncRead.mockReturnValue(true);
     mocks.getStorageProvider.mockImplementation(createBareProvider_ACU);
+    mocks.getActiveStorageProvider.mockImplementation(() => ({
+      ...createBareProvider_ACU(),
+      mode: 'sqlite',
+      hasPendingWasmCrashRecovery_ACU: () => false,
+    }));
     mocks.getNameMapper.mockReturnValue({
       translateSql: mocks.translateSql,
       resolveColumnName: mocks.resolveColumnName,
