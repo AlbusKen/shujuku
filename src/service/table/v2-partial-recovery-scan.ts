@@ -2120,7 +2120,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       // 严格沿用 storage-frame-v2-replay 的同名归并模式判定（在含冻结表的逻辑活跃视图上匹配）。
       const mergeMode: 'structure' | 'merge' | 'replace' = checkpoint.timeline && checkpoint.reason === 'schema_change'
         ? (incoming.content?.length > 1 ? 'merge' : 'structure')
-        : (logicalCandidate[targetKey] ? 'replace' : 'merge');
+        : (logicalCandidate[checkpoint.sheetKey] ? 'replace' : 'merge');
       const resolvedKey = supersedeSameNameSheetForReplay_ACU(
         logicalCandidate,
         targetKey,
@@ -2434,8 +2434,17 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
             const logicalActiveState = buildLogicalActiveState();
             const hiddenSheets = buildHiddenSheetsMap();
 
-            // 休眠表 sql_sheet_batch 的跳过判断必须在归属判断之前，避免误报。
-            if (shouldSkipDormantSqlSheetBatchForReplay_ACU(logicalActiveState, operation, identity, headerOnlyTemplate)) {
+            // 休眠表 sql_sheet_batch 的跳过判断必须在归属判断之前，避免误报；
+            // 但目标表已冻结、当前活跃状态仍受无法归属坏记录影响，或 statements 非数组时不得走休眠跳过，交由后续归属判断。
+            const dormantTargetKey = opKind === 'sql_sheet_batch' && isSheetKey_ACU((operation as any).sheetKey)
+              ? redirectReplaySheetKey_ACU(identity, (operation as any).sheetKey)
+              : null;
+            const canCheckDormantSkip = opKind === 'sql_sheet_batch'
+              && Array.isArray((operation as any).statements)
+              && !activeStateTaintedByUnattributable
+              && !(dormantTargetKey && trackers.get(dormantTargetKey)?.broken);
+            if (canCheckDormantSkip
+              && shouldSkipDormantSqlSheetBatchForReplay_ACU(logicalActiveState, operation, identity, headerOnlyTemplate)) {
               continue;
             }
 
@@ -2888,10 +2897,14 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
   }
 
   // 根前坏记录明确指向某张表且该表在全历史中无任何可信数据时，显式标出（含隐藏表场景）。
+  // 若起点之后已有可信移除记录（data_replace / DROP TABLE），不再以 no_trusted_data 复活列出。
   for (const [sheetKey, preRootBads] of preRootBadRecordsBySheet) {
     const resolved = redirectReplaySheetKey_ACU(identity, sheetKey);
     const existing = trackers.get(resolved);
     if (existing && existing.lastUsableData !== null) {
+      continue;
+    }
+    if (trustedRemovedSheetKeys.has(resolved)) {
       continue;
     }
     const isHidden = preRootBads.some(item => item.isHiddenSheetArtifact === true);

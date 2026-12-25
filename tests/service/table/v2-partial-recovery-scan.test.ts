@@ -4290,4 +4290,286 @@ describe('K3A 增量复核收敛：严格回放优先与 7 项阻断回归', () 
     });
     expect(diag.partialSheetKeys).toEqual(['sheet_hid']);
   });
+
+  it('阻断 3（根前坏快照后可信移除）：起点后经 data_replace 或 DROP TABLE 移除的表不再以 no_trusted_data 出现（严格与按单表路径均成立），从未取得可信内容的表仍列出并拦截', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+
+    // 1) 严格回放路径：根前有 sheet_1 坏快照，起点存档含有效 sheet_1，之后经 data_replace 移除
+    h.chat = [
+      aiMsg({
+        version: 2,
+        perSheetCheckpoints: {
+          sheet_1: { kind: 'sheet_full', createdAt: 1, reason: 'manual', sheetKey: 'sheet_1', data: null as any },
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 2,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('背包', 'inv_tbl', [['1', '木剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSqlSheet('临时表', 'tmp_tbl', [['1', '旧行']], { uid: 'tmp', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3-data-replace-remove',
+          createdAt: 3,
+          source: 'import',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          operations: [{
+            kind: 'data_replace',
+            reason: 'import',
+            data: makeTableData({
+              sheet_0: makeSqlSheet('背包', 'inv_tbl', [['1', '铁剑']], { uid: 'inv', orderNo: 0 }),
+            }),
+          }],
+        }],
+      }),
+    ];
+    const diagStrictRemove = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagStrictRemove.overallStatus).toBe('all_complete');
+    expect(diagStrictRemove.noTrustedDataSheetKeys).toEqual([]);
+    expect(diagStrictRemove.sheetsByKey.sheet_1).toBeUndefined();
+    expect(diagStrictRemove.scan.beforeRootUnreadableCount).toBe(1);
+
+    // 2) 按单表推进路径：根前有 sheet_1 与 sheet_never 坏快照，起点存档含有效 sheet_1（不含 sheet_never），
+    //    之后 DROP TABLE 移除 sheet_1，且另有无关坏表 sheet_bad 强制走按单表推进
+    resetHarness();
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    h.chat = [
+      aiMsg({
+        version: 2,
+        perSheetCheckpoints: {
+          sheet_1: { kind: 'sheet_full', createdAt: 1, reason: 'manual', sheetKey: 'sheet_1', data: null as any },
+          sheet_never: { kind: 'sheet_full', createdAt: 1, reason: 'manual', sheetKey: 'sheet_never', data: null as any },
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 2,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('背包', 'inv_tbl', [['1', '木剑']], { uid: 'inv', orderNo: 0 }),
+            sheet_1: makeSqlSheet('tmptbl', 'tmptbl', [['1', '旧行']], { uid: 'tmp', orderNo: 1 }),
+            sheet_bad: makeSqlSheet('受损表', 'bad_tbl', [['1', '旧']], { uid: 'bad', orderNo: 2 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b3-drop-and-corrupt-other',
+          createdAt: 3,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1', 'sheet_bad'],
+          changedSheetKeys: ['sheet_1', 'sheet_bad'],
+          operations: [
+            { kind: 'sql_sheet_batch', sheetKey: 'sheet_1', tableName: 'tmptbl', statements: ['DROP TABLE tmptbl'] },
+            { kind: 'row_upsert', sheetKey: 'sheet_bad', rowId: '2', cells: 'BAD_CELLS' as any },
+          ],
+        }],
+      }),
+    ];
+    const diagPerSheetRemove = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    // sheet_1 已被可信 DROP TABLE 移除，不得以 no_trusted_data 出现
+    expect(diagPerSheetRemove.sheetsByKey.sheet_1).toBeUndefined();
+    // sheet_never 从未取得可信内容，仍须以 no_trusted_data 列出
+    expect(diagPerSheetRemove.noTrustedDataSheetKeys).toEqual(['sheet_never']);
+    expect(diagPerSheetRemove.sheetsByKey.sheet_never).toMatchObject({
+      status: 'no_trusted_data',
+      hasTrustedData: false,
+    });
+    expect(diagPerSheetRemove.completeSheetKeys).toEqual(['sheet_0']);
+  });
+
+  it('阻断 4（休眠表跳过护栏）：休眠表已冻结或 statements 非数组时不得走休眠跳过，跨表 SQL 冻结受波及完好表且非法 statements 记为无法归属', async () => {
+    h.storageMode = 'sqlite';
+    h.settings.storageMode = 'sqlite';
+    const dormantSheet = {
+      uid: 'dormant_1',
+      name: '休眠表',
+      content: [['row_id', '']],
+      sourceData: {},
+      updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 5, skipFloors: 0, groupId: -1 },
+      exportConfig: {},
+      orderNo: 1,
+    };
+    h.chat = [
+      // 第 1 楼：活跃表 sheet_0 + 休眠表 sheet_1
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSqlSheet('角色表', 'hero_tbl', [['1', '勇者']], { uid: 'hero', orderNo: 0 }),
+            sheet_1: dormantSheet,
+          }),
+        },
+        logEntries: [],
+      }),
+      // 第 2 楼：用 sheet=null 的 sheet_replace 损坏 sheet_1
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b4-corrupt-dormant',
+          createdAt: 2,
+          source: 'manual_edit',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [{
+            kind: 'sheet_replace',
+            sheetKey: 'sheet_1',
+            sheet: null as any,
+          }],
+        }],
+      }),
+      // 第 3 楼：两条 sheetKey=sheet_1 的 sql_sheet_batch：第一条实际写 hero_tbl，第二条 statements 非数组
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b4-cross-and-bad-stmts',
+          createdAt: 3,
+          source: 'raw_sql_batch',
+          targetMessageIndex: 2,
+          aiFloor: 3,
+          filledSheetKeys: ['sheet_1'],
+          changedSheetKeys: ['sheet_1'],
+          operations: [
+            {
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_1',
+              tableName: 'dormant_tbl',
+              statements: ["INSERT INTO hero_tbl (row_id, name) VALUES (2, '越权写入')"],
+            },
+            {
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_1',
+              tableName: 'dormant_tbl',
+              statements: 'NOT_AN_ARRAY' as any,
+            },
+          ],
+        }],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    // 两条均不得被跳过：共 3 条坏记录（楼 1 损坏 sheet_1 + 楼 2 跨表 multi_sheet + 楼 2 非法 statements unattributable）
+    expect(diag.scan.unreadableRecordCount).toBe(3);
+    expect(diag.scan.records[1]).toMatchObject({
+      messageIndex: 2,
+      aiFloor: 3,
+      attribution: 'multi_sheet',
+      sheetKeys: ['sheet_0', 'sheet_1'],
+      operationKind: 'sql_sheet_batch',
+    });
+    expect(diag.scan.records[2]).toMatchObject({
+      messageIndex: 2,
+      aiFloor: 3,
+      attribution: 'unattributable',
+      operationKind: 'sql_sheet_batch',
+    });
+    // sheet_0 绝不得仍标 complete，且未写入「越权写入」
+    expect(diag.completeSheetKeys).toEqual([]);
+    expect(diag.sheetsByKey.sheet_0.status).toBe('partial');
+    expect(diag.sheetsByKey.sheet_0.data?.content).toEqual([['row_id', 'name'], ['1', '勇者']]);
+  });
+
+  it('阻断 5（按单表推进路径下的 perSheetCheckpoints 同名归并）：历史中另有无关坏表强制走按单表推进时，manual 快照仍与严格回放一致保留旧行并加入新行', async () => {
+    h.chat = [
+      aiMsg({
+        version: 2,
+        checkpoint: {
+          kind: 'full',
+          createdAt: 1,
+          reason: 'init',
+          data: makeTableData({
+            sheet_0: makeSheet('角色表', [['1', '勇者']], { uid: 'role_0', orderNo: 0 }),
+            sheet_bad: makeSheet('无关坏表', [['1', '旧值']], { uid: 'bad_0', orderNo: 1 }),
+          }),
+        },
+        logEntries: [],
+      }),
+      aiMsg({
+        version: 2,
+        logEntries: [{
+          seq: 1,
+          entryId: 'b5-replace-and-corrupt-other',
+          createdAt: 2,
+          source: 'manual_edit',
+          targetMessageIndex: 1,
+          aiFloor: 2,
+          filledSheetKeys: ['sheet_old', 'sheet_bad'],
+          changedSheetKeys: ['sheet_old', 'sheet_bad'],
+          operations: [
+            {
+              kind: 'sheet_replace',
+              sheetKey: 'sheet_old',
+              sheet: makeSheet('角色表', [['1', '勇者']], { uid: 'role_old', orderNo: 0 }),
+            },
+            {
+              kind: 'row_upsert',
+              sheetKey: 'sheet_bad',
+              rowId: '2',
+              cells: 'CORRUPT_BAD_SHEET' as any,
+            },
+          ],
+        }],
+      }),
+      aiMsg({
+        version: 2,
+        perSheetCheckpoints: {
+          sheet_old: {
+            kind: 'sheet_full',
+            createdAt: 3,
+            reason: 'manual',
+            sheetKey: 'sheet_old',
+            data: makeSheet('角色表', [['2', '法师']], { uid: 'role_old', orderNo: 0 }),
+          },
+        },
+        logEntries: [],
+      }),
+    ];
+
+    const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+
+    // 确认确实走了按单表推进路径（sheet_bad 报坏，sheet_0 完好）
+    expect(diag.scan.unreadableRecordCount).toBe(1);
+    expect(diag.partialSheetKeys).toEqual(['sheet_bad']);
+    expect(diag.completeSheetKeys).toEqual(['sheet_0']);
+    // sheet_0 必须保留旧行「勇者」并加入新行「法师」，与严格回放一致
+    expect(diag.sheetsByKey.sheet_0.data?.content).toEqual([
+      ['row_id', '名称'],
+      ['1', '勇者'],
+      ['2', '法师'],
+    ]);
+    expect(diag.sheetsByKey.sheet_0.lastUsableMessageIndex).toBe(2);
+    expect(diag.sheetsByKey.sheet_0.lastUsableAiFloor).toBe(3);
+  });
 });
