@@ -5282,6 +5282,15 @@ export async function orchestrateManualCatchUp_ACU(
     }
     const initialScope = captureChatOperationScope_ACU();
     const rewriteState: V2HistoryRewriteState_ACU = createV2HistoryRewriteState_ACU();
+    const finalizeCatchUpResult = (result: ManualUpdateResult): ManualUpdateResult => {
+        if (result.success || !rewriteState.rewriteUsed) {
+            return result;
+        }
+        return {
+            ...result,
+            error: decoratePostRewriteFailureError_ACU(rewriteState, result.error || '手动追平未完成。', '手动追平'),
+        };
+    };
     const isInitialScopeCurrent = (): boolean => chatOperationScopeMatches_ACU(initialScope);
     const resolveArchiveRuntimeTableData = () => (
         currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object' && !Array.isArray(currentJsonTableData_ACU)
@@ -5299,9 +5308,13 @@ export async function orchestrateManualCatchUp_ACU(
     const buildScopeSwitchedBlockedResult = (currentPlan: ManualCatchUpPlan_ACU | undefined, committedToOriginalChat: boolean): ManualUpdateResult => ({
         success: false,
         outcome: 'blocked',
-        error: committedToOriginalChat
-            ? '原聊天的历史修复已保存，但期间已切换聊天，已停止本次追平（未写入当前聊天）。'
-            : '追平期间已切换聊天，已取消历史修复与追平，原记录未改动。',
+        error: !committedToOriginalChat
+            ? '追平期间已切换聊天，已取消历史修复与追平，原记录未改动。'
+            : rewriteState.rewriteUsed
+                ? (rewriteState.rewriteKind === 'current_table_archive'
+                    ? '原聊天的新存档已保存并留有备份，但期间已切换聊天，已停止本次追平（未写入当前聊天）。'
+                    : '原聊天的历史修复已保存并留有备份，但期间已切换聊天，已停止本次追平（未写入当前聊天）。')
+                : '原聊天的历史修复已保存，但期间已切换聊天，已停止本次追平（未写入当前聊天）。',
         ...(currentPlan ? { catchUpPlan: currentPlan } : {}),
         committedBucketCount: 0,
         dataCommitted: false,
@@ -5309,6 +5322,7 @@ export async function orchestrateManualCatchUp_ACU(
         terminalProgressSaved: false,
         diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
     });
+    const runManualCatchUpBody = async (): Promise<ManualUpdateResult> => {
 
     // 追平规划前必须先完成 legacy→V2 迁移：迁移会按 skipUpdateFloors 在后方楼层创建
     // migration full checkpoint。若等到 chunk 执行时才迁移，第一 bucket 的目标楼层早于
@@ -5506,7 +5520,7 @@ export async function orchestrateManualCatchUp_ACU(
                     return {
                         success: false,
                         outcome: 'blocked',
-                        error: `历史修复已保存到聊天记录，但运行时重载失败（${commitResult.error || '未知错误'}）。本次追平已停止，请重新加载当前聊天核对数据后再试。`,
+                        error: `历史修复已保存到聊天记录并留有备份，但运行时重载失败（${commitResult.error || '未知错误'}）。本次追平已停止，请重新加载当前聊天核对数据后再试。`,
                         catchUpPlan: plan,
                         committedBucketCount: 0,
                         dataCommitted: false,
@@ -6065,11 +6079,13 @@ export async function orchestrateManualCatchUp_ACU(
                         diagnosticCode: settleError.diagnosticCode ?? 'boundary_commit_failed',
                     };
                 }
-                const terminalError = await persistCatchUpTerminalProgress('stopped', '手动追平已终止。');
+                const stoppedReason = rewriteState.rewriteUsed ? '手动追平已停止。' : '手动追平已终止。';
+                const stoppedPrefix = rewriteState.rewriteUsed ? '手动追平已停止' : '手动追平已终止';
+                const terminalError = await persistCatchUpTerminalProgress('stopped', stoppedReason);
                 await refreshCommittedDataBeforeExit();
                 return {
                     success: false, outcome: 'stopped',
-                    error: terminalError ? `手动追平已终止；终态进度保存失败：${terminalError}` : '手动追平已终止。',
+                    error: terminalError ? `${stoppedPrefix}；终态进度保存失败：${terminalError}` : stoppedReason,
                     committedBucketCount, catchUpPlan: plan,
                     dataCommitted: committedBucketCount > 0,
                     replayVerified: false,
@@ -6108,11 +6124,13 @@ export async function orchestrateManualCatchUp_ACU(
                             diagnosticCode: settleError.diagnosticCode ?? 'boundary_commit_failed',
                         };
                     }
-                    const terminalError = await persistCatchUpTerminalProgress('stopped', '手动追平已终止。');
+                    const stoppedReason = rewriteState.rewriteUsed ? '手动追平已停止。' : '手动追平已终止。';
+                    const stoppedPrefix = rewriteState.rewriteUsed ? '手动追平已停止' : '手动追平已终止';
+                    const terminalError = await persistCatchUpTerminalProgress('stopped', stoppedReason);
                     await refreshCommittedDataBeforeExit();
                     return {
                         success: false, outcome: 'stopped',
-                        error: terminalError ? `手动追平已终止；终态进度保存失败：${terminalError}` : '手动追平已终止。',
+                        error: terminalError ? `${stoppedPrefix}；终态进度保存失败：${terminalError}` : stoppedReason,
                         committedBucketCount, catchUpPlan: plan,
                         dataCommitted: committedBucketCount > 0,
                         replayVerified: false,
@@ -6204,7 +6222,8 @@ export async function orchestrateManualCatchUp_ACU(
                 committedBucketCount += result.committedBucketCount;
                 if (!result.success) {
                     const outcome = result.aborted ? 'stopped' : undefined;
-                    const primaryError = result.error || (result.aborted ? '手动追平已终止。' : '手动追平失败。');
+                    const abortedFallback = rewriteState.rewriteUsed ? '手动追平已停止。' : '手动追平已终止。';
+                    const primaryError = result.error || (result.aborted ? abortedFallback : '手动追平失败。');
                     // 终态不变量：stopped/failed 只能在 staging 已汇合或丢弃后写入。
                     // 已有已提交 bucket 时先收敛 staging；收敛失败则返回 integrity_failed，不写误导性终态。
                     const settleResult = await settleStagingBoundary();
@@ -6381,6 +6400,23 @@ export async function orchestrateManualCatchUp_ACU(
         await forceFlushChatSave_ACU();
         _set_isAutoUpdatingCard_ACU(false);
     }
+    };
+    try {
+        return finalizeCatchUpResult(await runManualCatchUpBody());
+    } catch (error: any) {
+        if (!rewriteState.rewriteUsed) {
+            throw error;
+        }
+        return finalizeCatchUpResult({
+            success: false,
+            outcome: 'blocked',
+            error: error?.message || String(error || '手动追平执行异常。'),
+            committedBucketCount: 0,
+            dataCommitted: false,
+            replayVerified: false,
+            terminalProgressSaved: false,
+        });
+    }
 }
 
 /**
@@ -6490,10 +6526,10 @@ async function ensureManualRefillAnchorHealth_ACU(
             const withFloor = joinFloor(detail, formatFloorSuffix(kind.summary.sourceMessageIndex, detail, scopePrefix));
             const normalized = /[。！？]$/.test(withFloor) ? withFloor : `${withFloor}。`;
             if (kind.scopeChangeKind === 'chat') {
-                return `原聊天的历史修复已保存，但后续检查或重新加载失败：${normalized}当前聊天未改动，请回到原聊天核对数据后再试。`;
+                return `原聊天的历史修复已保存并留有备份，但后续检查或重新加载失败：${normalized}当前聊天未改动，请回到原聊天核对数据后再试。`;
             }
             if (kind.scopeChangeKind === 'isolation') {
-                return `原隔离标识的历史修复已保存，但后续检查或重新加载失败：${normalized}当前隔离标识未改动，请切回原隔离标识核对数据后再试。`;
+                return `原隔离标识的历史修复已保存并留有备份，但后续检查或重新加载失败：${normalized}当前隔离标识未改动，请切回原隔离标识核对数据后再试。`;
             }
             return `修复已保存，但后续检查或重新加载失败：${normalized}请重新加载当前聊天核对数据后再试。`;
         }
@@ -6634,7 +6670,7 @@ async function ensureManualRefillAnchorHealth_ACU(
         });
         if (archiveAttempt.outcome === 'scope_switched') {
             const err = archiveAttempt.committedToOriginalChat
-                ? '原聊天的新存档已保存，但期间已切换聊天，已停止手动填表（未写入当前聊天）。'
+                ? '原聊天的新存档已保存并留有备份，但期间已切换聊天，已停止手动填表（未写入当前聊天）。'
                 : '手动填表前已切换聊天，已取消历史改写与填表（未写入当前聊天）。';
             return { blockedError: err, healed: false, rewriteState };
         }
@@ -6667,7 +6703,7 @@ async function ensureManualRefillAnchorHealth_ACU(
         const postViolation = await healthViolation(getChatArray_ACU());
         if (!chatOperationScopeMatches_ACU(initialScope)) {
             return {
-                blockedError: '原聊天的新存档已保存，但期间已切换聊天，已停止手动填表（未写入当前聊天）。',
+                blockedError: '原聊天的新存档已保存并留有备份，但期间已切换聊天，已停止手动填表（未写入当前聊天）。',
                 healed: false,
                 rewriteState,
             };
@@ -6726,7 +6762,7 @@ async function ensureManualRefillAnchorHealth_ACU(
         }
         if (!chatOperationScopeMatches_ACU(initialScope)) {
             return {
-                blockedError: '原聊天的历史修复已保存，但期间已切换聊天，已停止手动填表（未写入当前聊天）。',
+                blockedError: '原聊天的历史修复已保存并留有备份，但期间已切换聊天，已停止手动填表（未写入当前聊天）。',
                 healed: false,
                 rewriteState,
             };
@@ -6739,7 +6775,7 @@ async function ensureManualRefillAnchorHealth_ACU(
     const postViolation = await healthViolation(getChatArray_ACU());
     if (!chatOperationScopeMatches_ACU(initialScope)) {
         return {
-            blockedError: '原聊天的历史修复已保存，但期间已切换聊天，已停止手动填表（未写入当前聊天）。',
+            blockedError: '原聊天的历史修复已保存并留有备份，但期间已切换聊天，已停止手动填表（未写入当前聊天）。',
             healed: false,
             rewriteState,
         };
@@ -7091,6 +7127,15 @@ export async function orchestrateManualUpdate_ACU(
     let manualRefillStartChatIdentity: ManualRefillChatIdentity_ACU | null = null;
     let manualRefillSummarySourceTableKeys: string[] = [];
     const manualRewriteState: V2HistoryRewriteState_ACU = createV2HistoryRewriteState_ACU();
+    const finalizeManualUpdateResult = (result: ManualUpdateResult): ManualUpdateResult => {
+        if (result.success || !manualRewriteState.rewriteUsed) {
+            return result;
+        }
+        return {
+            ...result,
+            error: decoratePostRewriteFailureError_ACU(manualRewriteState, result.error || '手动填表未完成。', '手动填表'),
+        };
+    };
     const buildManualRefillFailureResult = (errorMessage: string): ManualUpdateResult => ({
         success: false,
         error: decoratePostRewriteFailureError_ACU(manualRewriteState, errorMessage, '手动填表'),
@@ -7276,6 +7321,7 @@ export async function orchestrateManualUpdate_ACU(
         return { ok: true };
     };
 
+    const runManualUpdateBody = async (): Promise<ManualUpdateResult> => {
     try {
         if (isAutoUpdatingCard_ACU) {
             return { success: false, error: '数据库更新正在进行中，请稍候...' };
@@ -7336,7 +7382,7 @@ export async function orchestrateManualUpdate_ACU(
             if (!chatOperationScopeMatches_ACU(preflightScope)) {
                 return {
                     success: false,
-                    error: '原聊天的历史改写已保存，但期间已切换聊天，已停止手动填表（未写入当前聊天）。',
+                    error: '期间已切换聊天，已停止手动填表（未写入当前聊天）。',
                 };
             }
             // 自动收敛或建立新存档可能改变回放输出，重填基线必须基于最新状态。
@@ -7344,13 +7390,13 @@ export async function orchestrateManualUpdate_ACU(
             if (!chatOperationScopeMatches_ACU(preflightScope)) {
                 return {
                     success: false,
-                    error: '原聊天的历史改写已保存，但期间已切换聊天，已停止手动填表（未写入当前聊天）。',
+                    error: '期间已切换聊天，已停止手动填表（未写入当前聊天）。',
                 };
             }
             if (!currentJsonTableData_ACU) {
                 return {
                     success: false,
-                    error: decoratePostRewriteFailureError_ACU(manualRewriteState, '锚点自动收敛后数据库未能重新加载。', '手动填表'),
+                    error: '锚点自动收敛后数据库未能重新加载。',
                 };
             }
         }
@@ -7937,11 +7983,13 @@ export async function orchestrateManualUpdate_ACU(
                     committedBucketCount += chunkResult.committedBucketCount;
                     postCommitWarnings.push(...(chunkResult.postCommitWarnings || []));
                     if (!chunkResult.success) {
+                        const failedFallback = manualRewriteState.rewriteUsed ? '手动更新失败或已停止。' : '手动更新失败或被终止。';
+                        const stoppedFallback = manualRewriteState.rewriteUsed ? '手动更新已停止。' : '手动更新已终止。';
                         chunkResult.failedGroups.forEach(key => {
-                            failedGroups.push({ key, error: chunkResult.error || '手动更新失败或被终止。' });
+                            failedGroups.push({ key, error: chunkResult.error || failedFallback });
                         });
                         if (chunkResult.failedGroups.length === 0) {
-                            failedGroups.push({ key: chunkKeys[0] || 'manual_refill', error: chunkResult.error || '手动更新已终止。' });
+                            failedGroups.push({ key: chunkKeys[0] || 'manual_refill', error: chunkResult.error || stoppedFallback });
                         }
                     }
                 } else {
@@ -7975,9 +8023,10 @@ export async function orchestrateManualUpdate_ACU(
                             stagedBucketCount += preResult.committedBucketCount;
                             postCommitWarnings.push(...(preResult.postCommitWarnings || []));
                             if (!preResult.success || preResult.aborted || wasStoppedByUser_ACU) {
+                                const stoppedFallback = manualRewriteState.rewriteUsed ? '手动更新已停止。' : '手动更新已终止。';
                                 failedGroups.push({
                                     key: group.key,
-                                    error: preResult.error || (wasStoppedByUser_ACU ? '手动更新已终止。' : '边界前 staging 提交失败。'),
+                                    error: preResult.error || (wasStoppedByUser_ACU ? stoppedFallback : '边界前 staging 提交失败。'),
                                 });
                                 groupFailed = true;
                                 break;
@@ -8083,12 +8132,12 @@ export async function orchestrateManualUpdate_ACU(
 
         if (failedGroups.length > 0) {
             const firstFailure = failedGroups[0];
-            const failureError = firstFailure.error || '手动更新失败或被终止。';
+            const failureError = firstFailure.error || (manualRewriteState.rewriteUsed ? '手动更新失败或已停止。' : '手动更新失败或被终止。');
             return await failManualRefillSession(failureError);
         }
 
         if (wasStoppedByUser_ACU) {
-            return await failManualRefillSession('手动更新已终止。');
+            return await failManualRefillSession(manualRewriteState.rewriteUsed ? '手动更新已停止。' : '手动更新已终止。');
         }
 
         if (manualRefillEnabled) {
@@ -8200,10 +8249,17 @@ export async function orchestrateManualUpdate_ACU(
             } : {}),
         };
     } catch (error: any) {
-        // 破坏性清理尚未开始：异常原样抛出（可能是普通路径的配置/准入错误，或
+        // 破坏性清理尚未开始且未改写历史：异常原样抛出（可能是普通路径的配置/准入错误，或
         // 发生在清理之前的规划错误），不吞掉，由上层按既有方式处理。
+        // 若预检已改写历史并留有备份，改为返回结构化失败并统一说明历史已改写并留有备份，
+        // 避免 V2 或旧版无 catch 入口丢失该提示。
         if (!refillCleanupStarted) {
-            throw error;
+            if (!manualRewriteState.rewriteUsed) {
+                throw error;
+            }
+            const failureError = error?.message || String(error || '手动更新执行异常。');
+            logError_ACU('[Manual Update] 历史已改写后、清理开始前发生未处理异常:', error);
+            return buildManualRefillFailureResult(failureError);
         }
         const failureError = error?.message || String(error || '手动更新执行异常。');
         logError_ACU('[Manual Update] 执行过程中发生未处理异常:', error);
@@ -8212,4 +8268,6 @@ export async function orchestrateManualUpdate_ACU(
         _set_manualExtraHint_ACU('');
         _set_isAutoUpdatingCard_ACU(false);
     }
+    };
+    return finalizeManualUpdateResult(await runManualUpdateBody());
 }
