@@ -260,6 +260,15 @@ function currentScopeMatches_ACU(plan: ScopedRewritePlan_ACU): boolean {
     && chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
 }
 /**
+ * 宿主保存后 / 运行时重载前后的作用域核对：不再强求数组对象引用 === plan.chat，
+ * 避免同一聊天重载后更换 chat 数组或克隆消息对象时被误判为「已切换聊天」；
+ * 真正切换聊天或隔离标识仍由 chatOperationScopeMatches_ACU 严格拦截。
+ */
+function currentScopeMatchesAfterSave_ACU(plan: ScopedRewritePlan_ACU): boolean {
+  const liveChat = getChatArray_ACU();
+  return chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
+}
+/**
  * 仅核对当前活跃聊天是否仍是计划捕获的原聊天（忽略隔离标识变化）。
  * 用于保存失败后的内存回滚判断：切换聊天且宿主原地复用数组时不得把原聊天内容写进新聊天；
  * 仅切换隔离标识而聊天未变时仍须回滚原聊天内存。
@@ -268,6 +277,10 @@ function currentChatMatchesPlan_ACU(plan: ScopedRewritePlan_ACU): boolean {
   const liveChat = getChatArray_ACU();
   return liveChat === plan.chat
     && chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey);
+}
+function currentChatMatchesAfterSave_ACU(plan: ScopedRewritePlan_ACU): boolean {
+  const liveChat = getChatArray_ACU();
+  return chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey);
 }
 function getFrames_ACU(chat: any[], isolationKey: string): Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> {
   const frames: Array<{ messageIndex: number; frame: TableStorageFrameV2_ACU }> = [];
@@ -1746,8 +1759,8 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
         hostSaved = true;
 
         config.deletePlan();
-        if (!currentScopeMatches_ACU(plan)) {
-          const scopeChangeKind = classifyScopeChangeKind();
+        if (!currentScopeMatchesAfterSave_ACU(plan)) {
+          const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan) ? 'isolation' : 'chat';
           return {
             ...extraFields,
             status: 'committed_postcondition_failed',
@@ -1776,8 +1789,8 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
   const expectedStorageMode = getCurrentStorageMode();
   try {
     if (expectedStorageMode === 'sqlite') {
-      if (!currentScopeMatches_ACU(plan)) {
-        const scopeChangeKind = classifyScopeChangeKind();
+      if (!currentScopeMatchesAfterSave_ACU(plan)) {
+        const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan) ? 'isolation' : 'chat';
         return {
           ...commitResult,
           status: 'committed_postcondition_failed',
@@ -1791,8 +1804,8 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
         throw new Error('SQLite 运行时重载后已静默回退到 native provider。');
       }
     }
-    if (!currentScopeMatches_ACU(plan)) {
-      const scopeChangeKind = classifyScopeChangeKind();
+    if (!currentScopeMatchesAfterSave_ACU(plan)) {
+      const scopeChangeKind: V2RecoveryScopeChangeKind_ACU = currentChatMatchesAfterSave_ACU(plan) ? 'isolation' : 'chat';
       return {
         ...commitResult,
         status: 'committed_postcondition_failed',
