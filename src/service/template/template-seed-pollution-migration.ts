@@ -14,7 +14,12 @@
  */
 
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
-import { getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
+import {
+  captureChatOperationScope_ACU,
+  chatOperationScopeMatches_ACU,
+  type ChatOperationScopeSnapshot_ACU,
+} from '../runtime/chat-operation-scope';
 import { extractBusinessKeyColumns_ACU } from './template-data-preflight';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { reloadStorageProvider, didSqliteFallbackAfterReload_ACU } from '../table/table-storage-strategy';
@@ -48,8 +53,9 @@ export interface SeedMigrationPlan_ACU {
     scopedConfigContainer: any;
     chatSnapshot: any[];
   };
-  /** commit 时校验作用域与帧是否变化的 chat 引用 */
+  /** commit 时校验作用域与帧是否变化的 chat 引用与作用域快照 */
   chat: any[];
+  scope: ChatOperationScopeSnapshot_ACU;
 }
 
 export type PrepareSeedMigrationResult_ACU =
@@ -87,7 +93,19 @@ function getErrorMessage_ACU(error: unknown): string {
 }
 
 function currentScopeMatches_ACU(plan: SeedMigrationPlan_ACU): boolean {
-  return plan.chat === getChatArray_ACU();
+  const liveChat = getChatArray_ACU();
+  return liveChat === plan.chat
+    && chatOperationScopeMatches_ACU(plan.scope, liveChat, getCurrentIsolationKey_ACU());
+}
+
+/**
+ * 仅核对当前活跃聊天是否仍是计划捕获的原聊天（忽略隔离标识变化）。
+ * 保存失败后仅在仍在原聊天时恢复原聊天内存，避免原地复用数组切聊天时覆盖新聊天。
+ */
+function currentChatMatchesPlan_ACU(plan: SeedMigrationPlan_ACU): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === plan.chat
+    && chatOperationScopeMatches_ACU(plan.scope, liveChat, plan.scope.isolationKey);
 }
 
 /** 从 guide sheet 提取 seedRows（含下划线旧字段兼容） */
@@ -257,7 +275,7 @@ export function prepareSeedMigration_ACU(
   const plan: SeedMigrationPlan_ACU = {
     planId: buildPlanId_ACU(),
     kind: 'seed_pollution_cleanup',
-    chatKey: String((globalThis as any).currentChatFileIdentifier_ACU ?? '').trim() || 'current-chat',
+    chatKey: String(currentChatFileIdentifier_ACU || (globalThis as any).currentChatFileIdentifier_ACU || '').trim() || 'current-chat',
     isolationKey,
     createdAt: Date.now(),
     actions,
@@ -268,6 +286,7 @@ export function prepareSeedMigration_ACU(
       chatSnapshot: clone_ACU(chat),
     },
     chat,
+    scope: captureChatOperationScope_ACU(chat, isolationKey),
   };
   seedMigrationPlans_ACU.set(plan.planId, plan);
   return { status: 'plan_ready', plan };
@@ -353,8 +372,15 @@ export async function commitSeedMigration_ACU(
         try {
           await saveChatToHostStrict_ACU();
         } catch (error) {
-          plan.chat.splice(0, plan.chat.length, ...beforeChat);
-          return failure(`宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`);
+          if (currentChatMatchesPlan_ACU(plan)) {
+            plan.chat.splice(0, plan.chat.length, ...beforeChat);
+            if (!currentScopeMatches_ACU(plan)) {
+              seedMigrationPlans_ACU.delete(planId);
+            }
+            return failure(`宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`);
+          }
+          seedMigrationPlans_ACU.delete(planId);
+          return failure(`宿主保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}`);
         }
 
         seedMigrationPlans_ACU.delete(planId);
@@ -366,10 +392,27 @@ export async function commitSeedMigration_ACU(
   });
   if (commitResult.status !== 'committed') return commitResult;
 
+  if (!currentScopeMatches_ACU(plan)) {
+    return {
+      status: 'committed_postcondition_failed',
+      planId,
+      error: '原聊天迁移已保存，但保存后聊天或隔离标识已切换，已跳过后续重载。',
+      appliedActions,
+    };
+  }
+
   const expectedStorageMode = getCurrentStorageMode();
   try {
     if (expectedStorageMode === 'sqlite') {
-      await reloadStorageProvider();
+      const reloadResult = await reloadStorageProvider();
+      if (reloadResult?.scopeChanged || !currentScopeMatches_ACU(plan)) {
+        return {
+          status: 'committed_postcondition_failed',
+          planId,
+          error: '原聊天迁移已保存，但 SQLite 重载期间聊天或隔离标识已切换。',
+          appliedActions,
+        };
+      }
       if (didSqliteFallbackAfterReload_ACU(expectedStorageMode)) {
         throw new Error('SQLite 运行时重载后已静默回退到 native provider。');
       }
@@ -405,13 +448,35 @@ export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMig
     await saveChatToHostStrict_ACU();
     seedMigrationPlans_ACU.delete(planId);
   } catch (error) {
-    plan.chat.splice(0, plan.chat.length, ...beforeChat);
-    return { status: 'commit_failed_rolled_back', planId, error: `回滚保存失败，已恢复内存：${getErrorMessage_ACU(error)}` };
+    if (currentChatMatchesPlan_ACU(plan)) {
+      plan.chat.splice(0, plan.chat.length, ...beforeChat);
+      if (!currentScopeMatches_ACU(plan)) {
+        seedMigrationPlans_ACU.delete(planId);
+      }
+      return { status: 'commit_failed_rolled_back', planId, error: `回滚保存失败，已恢复内存：${getErrorMessage_ACU(error)}` };
+    }
+    seedMigrationPlans_ACU.delete(planId);
+    return { status: 'commit_failed_rolled_back', planId, error: `回滚保存失败，且期间聊天已切换，未改动当前聊天内存：${getErrorMessage_ACU(error)}` };
+  }
+
+  if (!currentScopeMatches_ACU(plan)) {
+    return {
+      status: 'committed_postcondition_failed',
+      planId,
+      error: '原聊天回滚已保存，但保存后聊天或隔离标识已切换，已跳过后续重载。',
+    };
   }
 
   try {
     if (getCurrentStorageMode() === 'sqlite') {
-      await reloadStorageProvider();
+      const reloadResult = await reloadStorageProvider();
+      if (reloadResult?.scopeChanged || !currentScopeMatches_ACU(plan)) {
+        return {
+          status: 'committed_postcondition_failed',
+          planId,
+          error: '原聊天回滚已保存，但 SQLite 重载期间聊天或隔离标识已切换。',
+        };
+      }
     }
     return { status: 'committed', planId, error: 'rollback_applied' };
   } catch (error) {

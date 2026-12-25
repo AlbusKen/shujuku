@@ -1,6 +1,12 @@
+import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { inspectTailSwipe_ACU, readTailSwipe_ACU } from '../../data/gateways/chat-message-snapshot';
 import { NATIVE_SWIPE_TABLE_FIELD_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { peekChatScopedConfigContainer_ACU } from '../../data/storage/chat-history';
+import {
+  captureChatOperationScope_ACU,
+  chatOperationScopeMatches_ACU,
+  type ChatOperationScopeSnapshot_ACU,
+} from '../runtime/chat-operation-scope';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 
@@ -619,21 +625,40 @@ export function planNativeSwipeStateReconcileForBodyEdit_ACU(
   return null;
 }
 
-/** 原地应用归档补丁，并返回原子回滚闭包。 */
+/** 原地应用归档补丁，并返回带原聊天作用域核对与幂等保护的原子回滚闭包。 */
 export function applyNativeSwipeStatePatches_ACU(
   chat: any[],
   patches: readonly NativeSwipeStateFieldPatch_ACU[],
+  expectedScope?: ChatOperationScopeSnapshot_ACU,
 ): () => void {
+  const boundToLiveChat = getChatArray_ACU() === chat;
+  const scopeAtApply = expectedScope ?? (boundToLiveChat ? captureChatOperationScope_ACU(chat) : null);
+  const appliedEntries: Array<{ patch: NativeSwipeStateFieldPatch_ACU; message: Record<string, any> }> = [];
   for (const patch of patches) {
     const message = chat[patch.messageIndex];
     if (!message || typeof message !== 'object') continue;
+    appliedEntries.push({ patch, message });
     if (patch.next === undefined) delete message[NATIVE_SWIPE_TABLE_FIELD_ACU];
     else message[NATIVE_SWIPE_TABLE_FIELD_ACU] = patch.next;
   }
+  let rolledBack = false;
   return () => {
-    for (const patch of patches) {
+    if (rolledBack) return;
+    rolledBack = true;
+    if (boundToLiveChat || expectedScope) {
+      const liveChat = getChatArray_ACU();
+      if (
+        liveChat !== chat
+        || !scopeAtApply
+        || !chatOperationScopeMatches_ACU(scopeAtApply, liveChat, scopeAtApply.isolationKey)
+      ) {
+        return;
+      }
+    }
+    for (const { patch, message: appliedMessage } of appliedEntries) {
       const message = chat[patch.messageIndex];
       if (!message || typeof message !== 'object') continue;
+      if (!boundToLiveChat && !expectedScope && message !== appliedMessage) continue;
       if (patch.existed) message[NATIVE_SWIPE_TABLE_FIELD_ACU] = patch.previous;
       else delete message[NATIVE_SWIPE_TABLE_FIELD_ACU];
     }

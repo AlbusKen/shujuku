@@ -114,7 +114,7 @@ import {
   hydrateStorageProviderFromSnapshot_ACU,
 } from '../../../src/service/table/table-storage-strategy';
 import { createCanonicalSnapshotEnvelope_ACU } from '../../../src/service/table/canonical-snapshot-envelope';
-import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../../../src/service/runtime/state-manager';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../../../src/service/runtime/state-manager';
 
 function deferred_ACU<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -1234,6 +1234,275 @@ describe('table-storage-strategy', () => {
       });
       expect(getCurrentProviderMode()).toBe('native');
       expect(getStorageRuntimeHealth_ACU().status).not.toBe('loading');
+    });
+
+    it('R2B 低频项3：旧隔离标识重载在途时切换标识并调用 reloadStorageProvider，不得搭上旧航班而漏载新标识', async () => {
+      mockStorageMode = 'sqlite';
+      const prevEnabled = settings_ACU.dataIsolationEnabled;
+      const prevCode = settings_ACU.dataIsolationCode;
+      try {
+        settings_ACU.dataIsolationEnabled = true;
+        settings_ACU.dataIsolationCode = 'iso-alpha';
+        await initStorageProvider({ forceNewFlight: true });
+        mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+        const alphaGate = deferred_ACU<any>();
+        const alphaEntered = deferred_ACU<void>();
+        const betaData = { mate: {}, sheet_beta: { name: '新标识表', content: [['row_id', '值'], ['1', 'beta']] } };
+        mockLoadOrCreateJsonTableFromChatHistory
+          .mockImplementationOnce(async () => {
+            alphaEntered.resolve();
+            return alphaGate.promise;
+          })
+          .mockResolvedValueOnce({ loaded: true, source: 'merged', data: betaData });
+
+        // 1. 旧标识 iso-alpha 开始重载并在回放中挂起
+        const alphaReloadPromise = reloadStorageProvider();
+        await alphaEntered.promise;
+
+        // 2. 同聊天切换隔离标识到 iso-beta 并发起新重载
+        settings_ACU.dataIsolationCode = 'iso-beta';
+        const betaReloadPromise = reloadStorageProvider();
+
+        // 3. 放行旧航班（旧航班因隔离标识变化返回 scopeChanged: true）
+        alphaGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+
+        const [alphaResult, betaResult] = await Promise.all([alphaReloadPromise, betaReloadPromise]);
+
+        expect(alphaResult.ok).toBe(false);
+        expect(betaResult).toMatchObject({ ok: true, degraded: false, source: 'merged' });
+        expect(mockLoadOrCreateJsonTableFromChatHistory).toHaveBeenCalledTimes(2);
+        expect(getActiveStorageProvider()?.getCurrentData()).toEqual(betaData);
+        expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+          status: 'ready',
+          expectedMode: 'sqlite',
+          activeMode: 'sqlite',
+        });
+      } finally {
+        settings_ACU.dataIsolationEnabled = prevEnabled;
+        settings_ACU.dataIsolationCode = prevCode;
+      }
+    });
+
+    it('R2B 复核阻断1：旧重载航班被新航班推进 epoch 作废时仍保留 scopeChanged: true，避免调用方误报 SQLite 重载失败', async () => {
+      mockStorageMode = 'sqlite';
+      const prevEnabled = settings_ACU.dataIsolationEnabled;
+      const prevCode = settings_ACU.dataIsolationCode;
+      try {
+        settings_ACU.dataIsolationEnabled = true;
+        settings_ACU.dataIsolationCode = 'iso-alpha';
+        await initStorageProvider({ forceNewFlight: true });
+        mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+        const alphaGate = deferred_ACU<any>();
+        const alphaEntered = deferred_ACU<void>();
+        const betaData = { mate: {}, sheet_beta: { name: '新标识表', content: [['row_id', '值'], ['1', 'beta']] } };
+        mockLoadOrCreateJsonTableFromChatHistory
+          .mockImplementationOnce(async () => {
+            alphaEntered.resolve();
+            return alphaGate.promise;
+          })
+          .mockResolvedValueOnce({ loaded: true, source: 'merged', data: betaData });
+
+        const alphaReloadPromise = reloadStorageProvider();
+        await alphaEntered.promise;
+
+        // 切到 iso-beta 并发起新重载，推进 initializationEpoch_ACU
+        settings_ACU.dataIsolationCode = 'iso-beta';
+        const betaReloadPromise = reloadStorageProvider();
+        const betaResult = await betaReloadPromise;
+        expect(betaResult).toMatchObject({ ok: true, degraded: false });
+
+        // 放行旧航班：即使此时 epoch 已过期，也必须保留 scopeChanged: true
+        alphaGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+        const alphaResult = await alphaReloadPromise;
+
+        expect(alphaResult).toMatchObject({
+          ok: false,
+          degraded: false,
+          scopeChanged: true,
+          failureCode: 'stale_load_discarded',
+        });
+      } finally {
+        settings_ACU.dataIsolationEnabled = prevEnabled;
+        settings_ACU.dataIsolationCode = prevCode;
+      }
+    });
+
+    it('R2B 复核阻断2：新重载作废旧航班后等锁期间作用域又变化而提前返回时，未有更新航班接管则复位 loading 为 idle，已有更新航班则不得覆盖其状态', async () => {
+      mockStorageMode = 'sqlite';
+      const prevEnabled = settings_ACU.dataIsolationEnabled;
+      const prevCode = settings_ACU.dataIsolationCode;
+      try {
+        // 场景 A：无更新航班接管 -> 提前返回必须把停在 loading 的健康状态复位为 idle + stale_load_discarded
+        settings_ACU.dataIsolationEnabled = true;
+        settings_ACU.dataIsolationCode = 'iso-alpha';
+        await initStorageProvider({ forceNewFlight: true });
+        mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+        const alphaGate = deferred_ACU<any>();
+        const alphaEntered = deferred_ACU<void>();
+        mockLoadOrCreateJsonTableFromChatHistory.mockImplementationOnce(async () => {
+          alphaEntered.resolve();
+          return alphaGate.promise;
+        });
+
+        const alphaReload = reloadStorageProvider();
+        await alphaEntered.promise;
+        expect(getStorageRuntimeHealth_ACU().status).toBe('loading');
+
+        // 占用 iso-beta 写锁，使 iso-beta 重载在作废旧航班后排队等锁
+        const betaLockGate = deferred_ACU<void>();
+        const betaLockEntered = deferred_ACU<void>();
+        const betaBlocker = runTableWriteTransaction_ACU({
+          source: 'system',
+          reason: 'hold_beta_lock',
+          isolationKey: 'iso-beta',
+          writeSet: [{ kind: 'all' }],
+          maintenanceMode: 'exclusive',
+        }, async () => {
+          betaLockEntered.resolve();
+          await betaLockGate.promise;
+        });
+        await betaLockEntered.promise;
+
+        settings_ACU.dataIsolationCode = 'iso-beta';
+        const betaReload = reloadStorageProvider();
+
+        // 放行被作废的 alpha 航班（因 epoch 过期不会更新 health，此时仍停在 loading）
+        alphaGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+        await alphaReload;
+        expect(getStorageRuntimeHealth_ACU().status).toBe('loading');
+
+        // 再次切到 iso-gamma，但不发起新重载；释放 beta 锁让 beta 提前返回
+        settings_ACU.dataIsolationCode = 'iso-gamma';
+        betaLockGate.resolve();
+        await betaBlocker;
+        const betaResult = await betaReload;
+
+        expect(betaResult).toMatchObject({
+          ok: false,
+          degraded: false,
+          scopeChanged: true,
+          failureCode: 'stale_load_discarded',
+        });
+        expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+          status: 'idle',
+          failureCode: 'stale_load_discarded',
+        });
+
+        // 场景 B：更新的 iso-gamma 航班已接管并进入 ready/loading -> 旧 beta 提前返回不得覆盖新航班状态
+        settings_ACU.dataIsolationCode = 'iso-alpha';
+        const gammaData = { mate: {}, sheet_g: { content: [['row_id'], ['g']] } };
+        const alphaGate2 = deferred_ACU<any>();
+        const alphaEntered2 = deferred_ACU<void>();
+        const gammaGate = deferred_ACU<any>();
+        const gammaEntered = deferred_ACU<void>();
+        mockLoadOrCreateJsonTableFromChatHistory
+          .mockImplementationOnce(async () => {
+            alphaEntered2.resolve();
+            return alphaGate2.promise;
+          })
+          .mockImplementationOnce(async () => {
+            gammaEntered.resolve();
+            return gammaGate.promise;
+          });
+
+        const alphaReload2 = reloadStorageProvider();
+        await alphaEntered2.promise;
+
+        const betaLockGate2 = deferred_ACU<void>();
+        const betaLockEntered2 = deferred_ACU<void>();
+        const betaBlocker2 = runTableWriteTransaction_ACU({
+          source: 'system',
+          reason: 'hold_beta_lock_2',
+          isolationKey: 'iso-beta',
+          writeSet: [{ kind: 'all' }],
+          maintenanceMode: 'exclusive',
+        }, async () => {
+          betaLockEntered2.resolve();
+          await betaLockGate2.promise;
+        });
+        await betaLockEntered2.promise;
+
+        settings_ACU.dataIsolationCode = 'iso-beta';
+        const betaReload2 = reloadStorageProvider();
+
+        alphaGate2.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+        await alphaReload2;
+
+        // 切到 iso-gamma 并发起更新航班，使其推进 epoch 并处于 loading
+        settings_ACU.dataIsolationCode = 'iso-gamma';
+        const gammaReload = reloadStorageProvider();
+        await gammaEntered.promise;
+        expect(getStorageRuntimeHealth_ACU().status).toBe('loading');
+
+        // 释放 beta 锁让旧 beta 提前返回：绝不能把正在进行的 gamma 的 loading 复位成 idle
+        betaLockGate2.resolve();
+        await betaBlocker2;
+        await betaReload2;
+        expect(getStorageRuntimeHealth_ACU().status).toBe('loading');
+
+        gammaGate.resolve({ loaded: true, source: 'merged', data: gammaData });
+        const gammaResult = await gammaReload;
+        expect(gammaResult).toMatchObject({ ok: true, degraded: false });
+        expect(getStorageRuntimeHealth_ACU().status).toBe('ready');
+      } finally {
+        settings_ACU.dataIsolationEnabled = prevEnabled;
+        settings_ACU.dataIsolationCode = prevCode;
+      }
+    });
+
+    it('R2B 复核阻断3：旧隔离标识重载晚于新标识完成后，不得误推新标识的 RuntimeRevision', async () => {
+      mockStorageMode = 'sqlite';
+      const prevEnabled = settings_ACU.dataIsolationEnabled;
+      const prevCode = settings_ACU.dataIsolationCode;
+      try {
+        settings_ACU.dataIsolationEnabled = true;
+        settings_ACU.dataIsolationCode = 'iso-alpha';
+        const alphaData = { mate: {}, sheet_a: { content: [['row_id'], ['alpha']] } };
+        const betaData = { mate: {}, sheet_b: { content: [['row_id'], ['beta']] } };
+        mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValueOnce({ loaded: true, source: 'merged', data: alphaData });
+        await initStorageProvider({ forceNewFlight: true });
+        mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+        const alphaGate = deferred_ACU<any>();
+        const alphaEntered = deferred_ACU<void>();
+        mockLoadOrCreateJsonTableFromChatHistory
+          .mockImplementationOnce(async () => {
+            alphaEntered.resolve();
+            return alphaGate.promise;
+          })
+          .mockResolvedValueOnce({ loaded: true, source: 'merged', data: betaData });
+
+        // 1. iso-alpha 开始重载（此时 beforeIdentity 为 alphaData）
+        const alphaReload = reloadStorageProvider();
+        await alphaEntered.promise;
+
+        // 2. 切到 iso-beta 并完成重载（currentProvider 现为 betaData）
+        settings_ACU.dataIsolationCode = 'iso-beta';
+        const betaResult = await reloadStorageProvider();
+        expect(betaResult).toMatchObject({ ok: true, degraded: false });
+
+        const betaRevBeforeAlphaFinishes = captureTableRuntimeRevisionForWriteSet_ACU(
+          [{ kind: 'all' }],
+          { isolationKey: 'iso-beta' },
+        );
+
+        // 3. 放行旧 iso-alpha 航班
+        alphaGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+        const alphaResult = await alphaReload;
+        expect(alphaResult.ok).toBe(false);
+
+        const betaRevAfterAlphaFinishes = captureTableRuntimeRevisionForWriteSet_ACU(
+          [{ kind: 'all' }],
+          { isolationKey: 'iso-beta' },
+        );
+        expect(betaRevAfterAlphaFinishes).toBe(betaRevBeforeAlphaFinishes);
+      } finally {
+        settings_ACU.dataIsolationEnabled = prevEnabled;
+        settings_ACU.dataIsolationCode = prevCode;
+      }
     });
   });
 

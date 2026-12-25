@@ -247,14 +247,29 @@ export function useDataManagement() {
     return getCurrentStorageMode();
   }
 
-  async function reloadCurrentChatAfterIsolationSwitch(): Promise<boolean> {
-    const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
-    if (loadResult?.scopeChanged) return false;
+  type IsolationReloadOutcome =
+    | { status: 'ok' }
+    | { status: 'scope_changed' }
+    | { status: 'warning'; detail: string };
+
+  async function reloadCurrentChatAfterIsolationSwitch(): Promise<IsolationReloadOutcome> {
     if (isSqliteMode()) {
       const reloadResult = await reloadStorageProvider();
-      if (reloadResult?.scopeChanged) return false;
+      if (reloadResult?.scopeChanged) return { status: 'scope_changed' };
+      if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+        const detail = reloadResult.degraded
+          ? '但 SQLite 运行时重载后已降级为原生 JSON'
+          : `但 SQLite 运行时重载失败${reloadResult.error ? `（${reloadResult.error}）` : ''}`;
+        return { status: 'warning', detail };
+      }
+      return { status: 'ok' };
     }
-    return true;
+    const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+    if (loadResult?.scopeChanged) return { status: 'scope_changed' };
+    if (loadResult && loadResult.loaded === false && loadResult.error) {
+      return { status: 'warning', detail: `但当前聊天表格加载失败（${loadResult.error}）` };
+    }
+    return { status: 'ok' };
   }
 
   async function applyIsolation(): Promise<void> {
@@ -262,15 +277,23 @@ export function useDataManagement() {
     busyAction.value = 'apply-isolation';
     try {
       await switchIsolationProfile_ACU(targetCode);
-      const reloaded = await reloadCurrentChatAfterIsolationSwitch();
+      const reloadOutcome = await reloadCurrentChatAfterIsolationSwitch();
       refresh();
       activeIsolationCode.value = targetCode;
       isolationCode.value = targetCode;
       isolationHistory.value = getDataIsolationHistory_ACU();
     profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
       message.value = null;
-      if (!reloaded) return;
-      toast.success(`已切换到 ${targetCode || '默认数据（未隔离）'}。`);
+      const targetLabel = targetCode || '默认数据（未隔离）';
+      if (reloadOutcome.status === 'scope_changed') {
+        toast.info(`隔离标识已切换到 ${targetLabel}，但当前聊天表格未载入完成，请稍候或刷新。`);
+        return;
+      }
+      if (reloadOutcome.status === 'warning') {
+        toast.warning(`已切换到 ${targetLabel}，${reloadOutcome.detail}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
+        return;
+      }
+      toast.success(`已切换到 ${targetLabel}。`);
     } catch (e: any) {
       logError_ACU('[ACU-V2] applyIsolation failed', e);
       message.value = null;
@@ -286,13 +309,21 @@ export function useDataManagement() {
     busyAction.value = 'recover-profile';
     try {
       await switchIsolationProfile_ACU(targetCode);
-      const reloaded = await reloadCurrentChatAfterIsolationSwitch();
+      const reloadOutcome = await reloadCurrentChatAfterIsolationSwitch();
       refresh();
       activeIsolationCode.value = targetCode;
       isolationCode.value = targetCode;
       message.value = null;
-      if (!reloaded) return false;
-      toast.success(`已恢复配置档「${targetCode || '默认配置档'}」，设置写入保护已解除。`);
+      const targetLabel = targetCode || '默认配置档';
+      if (reloadOutcome.status === 'scope_changed') {
+        toast.info(`配置档已切换到「${targetLabel}」，但当前聊天表格未载入完成，请稍候或刷新。`);
+        return false;
+      }
+      if (reloadOutcome.status === 'warning') {
+        toast.warning(`已恢复配置档「${targetLabel}」，${reloadOutcome.detail}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
+        return false;
+      }
+      toast.success(`已恢复配置档「${targetLabel}」，设置写入保护已解除。`);
       return true;
     } catch (e: any) {
       logError_ACU('[ACU-V2] recoverProfileCode failed', e);
@@ -310,10 +341,10 @@ export function useDataManagement() {
     busyAction.value = 'remove-history';
     try {
       const wasActive = target === activeIsolationCode.value;
-      let reloaded = true;
+      let reloadOutcome: IsolationReloadOutcome = { status: 'ok' };
       if (wasActive) {
         await switchIsolationProfile_ACU('');
-        reloaded = await reloadCurrentChatAfterIsolationSwitch();
+        reloadOutcome = await reloadCurrentChatAfterIsolationSwitch();
       }
       removeDataIsolationHistory_ACU(target);
       refresh();
@@ -323,7 +354,14 @@ export function useDataManagement() {
         isolationHistory.value = getDataIsolationHistory_ACU();
     profileRecoveryCodes.value = getProfileRecoveryCodes_ACU() || [];
         message.value = null;
-        if (!reloaded) return;
+        if (reloadOutcome.status === 'scope_changed') {
+          toast.info(`已从历史记录移除标识：${target}，隔离标识已切换到默认数据（未隔离），但当前聊天表格未载入完成，请稍候或刷新。`);
+          return;
+        }
+        if (reloadOutcome.status === 'warning') {
+          toast.warning(`已从历史记录移除标识：${target} 并切换到默认数据（未隔离），${reloadOutcome.detail}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
+          return;
+        }
         toast.success(`已从历史记录移除标识：${target}；当前已切换到默认数据（未隔离）。`);
       } else {
         message.value = null;
@@ -343,8 +381,9 @@ export function useDataManagement() {
     busyAction.value = 'cleanup-legacy-isolation';
     try {
       const result = await cleanupLegacyIsolationProfiles_ACU();
+      let reloadOutcome: IsolationReloadOutcome = { status: 'ok' };
       if (result.switchedToDefault) {
-        await reloadCurrentChatAfterIsolationSwitch();
+        reloadOutcome = await reloadCurrentChatAfterIsolationSwitch();
       }
       refresh();
       message.value = null;
@@ -352,6 +391,10 @@ export function useDataManagement() {
         toast.warning(`已清理 ${result.removedCodes.length} 个旧隔离标签；${result.failedCodes.length} 个删除失败，已保留登记，可重试。`);
       } else if (result.removedCodes.length === 0) {
         toast.info('没有发现可清理的旧隔离标签。');
+      } else if (result.switchedToDefault && reloadOutcome.status === 'scope_changed') {
+        toast.info(`已清理 ${result.removedCodes.length} 个旧隔离标签并切换到默认数据，但当前聊天表格未载入完成，请稍候或刷新。`);
+      } else if (result.switchedToDefault && reloadOutcome.status === 'warning') {
+        toast.warning(`已清理 ${result.removedCodes.length} 个旧隔离标签并切换到默认数据，${reloadOutcome.detail}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
       } else {
         toast.success(`已清理 ${result.removedCodes.length} 个旧隔离标签，并切换到默认数据。`);
       }

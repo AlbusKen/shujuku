@@ -10,6 +10,7 @@ import { escapeHtml_ACU } from '../../shared/html-helpers';
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { jQuery_API_ACU } from '../dom-utils';
 import { isSqliteMode } from '../../service/table/storage-mode';
+import { reloadStorageProvider } from '../../service/table/table-storage-strategy';
 import { settings_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU } from '../../service/runtime/state-manager';
 import { $popupInstance_ACU, $charCardPromptToggle_ACU, $charCardPromptAreaDiv_ACU, $saveCharCardPromptButton_ACU, $resetCharCardPromptButton_ACU, $loadModelsButton_ACU, $saveApiConfigButton_ACU, $clearApiConfigButton_ACU, $useMainApiCheckbox_ACU, $customApiModelInput_ACU, $customApiModelSelect_ACU, $importTableSelectAll_ACU, $importTableSelectNone_ACU } from '../state/ui-refs';
 import { saveSettingsAndNotify_ACU } from '../components/settings-ui-helpers';
@@ -305,9 +306,29 @@ export async function bindDataEvents_ACU(): Promise<void> {
                 if ($dataIsolationCodeInput.length) $dataIsolationCodeInput.val(settings_ACU.dataIsolationCode || '');
                 
                 // 强制重载
-                const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
-                if (loadResult?.scopeChanged) {
-                    return;
+                if (isSqliteMode()) {
+                    const reloadResult = await reloadStorageProvider();
+                    if (reloadResult?.scopeChanged) {
+                        showToastr_ACU('info', '隔离标识已切换，但当前聊天表格未载入完成，请稍候或刷新。');
+                        return;
+                    }
+                    if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+                        const detail = reloadResult.degraded
+                            ? 'SQLite 运行时重载后已降级为原生 JSON'
+                            : `SQLite 运行时重载失败${reloadResult.error ? `（${reloadResult.error}）` : ''}`;
+                        showToastr_ACU('warning', `隔离标识已切换，但${detail}，请刷新聊天或检查运行日志。`);
+                        return;
+                    }
+                } else {
+                    const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+                    if (loadResult?.scopeChanged) {
+                        showToastr_ACU('info', '隔离标识已切换，但当前聊天表格未载入完成，请稍候或刷新。');
+                        return;
+                    }
+                    if (loadResult && loadResult.loaded === false && loadResult.error) {
+                        showToastr_ACU('warning', `隔离标识已切换，但当前聊天表格加载失败（${loadResult.error}）。`);
+                        return;
+                    }
                 }
                 
                 // 触发UI刷新

@@ -5,6 +5,11 @@ import { readIsolatedDataContainer_ACU, writeMessageIdentity_ACU } from '../../d
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
+import {
+  captureChatOperationScope_ACU,
+  chatOperationScopeMatches_ACU,
+  type ChatOperationScopeSnapshot_ACU,
+} from '../runtime/chat-operation-scope';
 import { createCanonicalSnapshotEnvelope_ACU } from './canonical-snapshot-envelope';
 import { buildCanonicalSheetCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { getOriginalFullFrameFingerprint_ACU } from './manual-catch-up-provisional-bridge';
@@ -664,6 +669,24 @@ export type TableFillBoundaryCommitResult_ACU =
  * - boundary 目标表 == target overlay；非目标表 == liveBoundary
  * - head 非目标表 == liveHead；目标表必须由 candidate 完整 replay 得到，允许原 suffix log 继续生效
  */
+function isBoundaryOperationScopeCurrent_ACU(
+  expectedChat: unknown[],
+  operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === expectedChat
+    && chatOperationScopeMatches_ACU(operationScope, liveChat, getCurrentIsolationKey_ACU());
+}
+
+function isBoundaryOperationChatCurrent_ACU(
+  expectedChat: unknown[],
+  operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+  const liveChat = getChatArray_ACU();
+  return liveChat === expectedChat
+    && chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey);
+}
+
 export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
   runId: string,
   options: {
@@ -682,6 +705,10 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   const chatKey = options.chatKey ?? currentChatFileIdentifier_ACU;
   const targetSheetKeys = [...options.targetSheetKeys];
+  const initialChat = options.chatView?.chat ?? getChatArray_ACU();
+  const operationScope = !options.chatView
+    ? captureChatOperationScope_ACU(initialChat, isolationKey)
+    : null;
 
   return runTableWriteTransaction_ACU({
     source: 'manual_fill',
@@ -692,7 +719,8 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
   }, async () => {
     if (options.signal?.aborted) throw new DOMException('填表任务已取消。', 'AbortError');
     if (String(currentChatFileIdentifier_ACU || '') !== String(chatKey || '')
-      || String(getCurrentIsolationKey_ACU() || '') !== String(isolationKey || '')) {
+      || String(getCurrentIsolationKey_ACU() || '') !== String(isolationKey || '')
+      || (operationScope && !isBoundaryOperationScopeCurrent_ACU(initialChat, operationScope))) {
       return failBoundary_ACU('staging_scope_changed', 'boundary commit 复检失败：chatKey 或 isolationKey 已切换。');
     }
 
@@ -882,6 +910,9 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
 
     if (options.signal?.aborted) throw new DOMException('填表任务已取消。', 'AbortError');
     options.chatView?.assertCurrent();
+    if (operationScope && !isBoundaryOperationScopeCurrent_ACU(initialChat, operationScope)) {
+      return failBoundary_ACU('staging_scope_changed', 'boundary commit 写入前聊天或隔离标识已切换，已取消写入。');
+    }
     const beforeRefs = chat.slice();
     const beforeSnapshot = JSON.parse(JSON.stringify(chat));
     const swipePatches = !options.chatView
@@ -896,16 +927,22 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     try {
       chat.length = 0;
       chat.push(...candidateChat);
-      if (swipePatches.length > 0) applyNativeSwipeStatePatches_ACU(chat, swipePatches);
+      if (swipePatches.length > 0) applyNativeSwipeStatePatches_ACU(chat, swipePatches, operationScope ?? undefined);
       writeMessageIdentity_ACU(candidateOriginalMessage, {
         enabled: settings_ACU.dataIsolationEnabled,
         code: settings_ACU.dataIsolationCode,
       });
       if (!options.chatView) await saveChatToHostStrict_ACU();
     } catch (error: any) {
-      chat.length = 0;
-      chat.push(...beforeRefs);
-      return failBoundary_ACU('boundary_strict_save_failed', `boundary commit 严格保存失败：${error?.message || String(error)}`);
+      if (!operationScope || isBoundaryOperationChatCurrent_ACU(initialChat, operationScope)) {
+        chat.length = 0;
+        chat.push(...beforeRefs);
+        return failBoundary_ACU('boundary_strict_save_failed', `boundary commit 严格保存失败：${error?.message || String(error)}`);
+      }
+      return failBoundary_ACU(
+        'boundary_strict_save_failed',
+        `boundary commit 严格保存失败，且期间聊天已切换，未改动当前聊天内存：${error?.message || String(error)}`,
+      );
     }
     options.chatView?.onFramesPersisted?.(options.originalFullIndex, [options.originalFullIndex]);
     logDebug_ACU(`[TableFillBoundaryStaging] 已原子汇合：runId=${runId}, originalFull=${options.originalFullIndex}, sheets=${targetSheetKeys.join('、')}。`);
