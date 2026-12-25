@@ -624,6 +624,113 @@ describe('K1 存档语义、数据守恒、备份策略与边界守卫', () => {
     expect(h.save).not.toHaveBeenCalled();
   });
 
+  it('小改 1-3：已折叠合法空表允许存档、recoveryBackupHistory 裁剪记告警、archive 计划缓存清理跨聊旧计划并限容', async () => {
+    // 小改 1：用户清空后已折叠成完整存档的合法空表（compaction/manual 等），不得误判为 unreadable_or_empty
+    h.chat = [aiMsg({
+      version: 2,
+      checkpoint: {
+        kind: 'full',
+        createdAt: 10,
+        reason: 'compaction',
+        data: makeTableData([]),
+        scheduleSummary: { sheet_0: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } },
+      },
+      logEntries: [],
+    })];
+    const compactedEmpty = await establishCurrentTableArchive_ACU();
+    expect(compactedEmpty.assessment.status).toBe('ready');
+    expect(compactedEmpty.commit?.status).toBe('committed');
+
+    // 小改 2：recoveryBackupHistory 超出 5 份裁剪时记录 logWarn_ACU
+    resetHarness();
+    const prevWarnEnabled = isWarnLogEnabled();
+    setWarnLogEnabled(true);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const initBackup = {
+        version: 1 as const,
+        createdAt: 1,
+        recoveryKind: 'repaired_full_checkpoint' as const,
+        sourceMessageIndex: 0,
+        storageFrame: { version: 2 as const, checkpoint: { kind: 'full' as const, createdAt: 1, reason: 'init' as const, data: makeTableData([['1', '初始备份']]) }, logEntries: [] },
+      };
+      const existingHistory = Array.from({ length: 5 }, (_, idx) => ({
+        version: 1 as const,
+        createdAt: 10 + idx,
+        recoveryKind: 'current_table_archive' as const,
+        sourceMessageIndex: 0,
+        storageFrame: { version: 2 as const, checkpoint: { kind: 'full' as const, createdAt: 10 + idx, reason: 'manual' as const, data: makeTableData([['1', `历史备份${idx}`]]) }, logEntries: [] },
+      }));
+      h.chat = [aiMsg({
+        version: 2,
+        checkpoint: { kind: 'full', createdAt: 100, reason: 'init', data: makeTableData([['1', '当前第6份']]) },
+        logEntries: [],
+      }, { recoveryBackup: initBackup, recoveryBackupHistory: existingHistory })];
+
+      const trimmedResult = await establishCurrentTableArchive_ACU();
+      expect(trimmedResult.commit?.status).toBe('committed');
+      expect(h.chat[0].TavernDB_ACU_IsolatedData[''].recoveryBackupHistory).toHaveLength(5);
+      expect(warnSpy.mock.calls.some(args => args.some(arg => String(arg).includes('recoveryBackupHistory')))).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+      setWarnLogEnabled(prevWarnEnabled);
+    }
+
+    // 小改 3a：切聊后重新 prepare 会清理已不属于当前聊天的旧计划
+    resetHarness();
+    h.chat = [aiMsg({
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([['1', '聊天A数据']]) },
+      logEntries: [],
+    })];
+    const planA = await prepareCurrentTableArchive_ACU();
+    expect(planA.planId).toBeDefined();
+
+    h.scope.chatKey = 'chat-B';
+    h.scope.hostChatId = 'chat-B';
+    h.chat = [aiMsg({
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 2, reason: 'init', data: makeTableData([['1', '聊天B数据']]) },
+      logEntries: [],
+    })];
+    const planB = await prepareCurrentTableArchive_ACU();
+    expect(planB.planId).toBeDefined();
+    const staleCommit = await commitPreparedCurrentTableArchive_ACU(planA.planId!);
+    expect(staleCommit.status).toBe('commit_failed_rolled_back');
+    expect(staleCommit.error).toContain('不存在或已失效');
+
+    // 小改 3b：同一聊天跨多隔离键连续 prepare 超出容量上限（8）时淘汰最早计划
+    resetHarness();
+    const isoData: Record<string, any> = {};
+    for (let i = 0; i < 10; i += 1) {
+      isoData[`iso_${i}`] = {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          checkpoint: { kind: 'full', createdAt: i + 1, reason: 'init', data: makeTableData([['1', `物品${i}`]]) },
+          logEntries: [],
+        },
+      };
+    }
+    h.chat = [{ is_user: false, mes: '多隔离槽', TavernDB_ACU_IsolatedData: isoData }];
+    const planIds: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      h.scope.isolationKey = `iso_${i}`;
+      const assessed = await prepareCurrentTableArchive_ACU({ isolationKey: `iso_${i}` });
+      expect(assessed.planId).toBeDefined();
+      planIds.push(assessed.planId!);
+    }
+    // 最早的计划（iso_0）应已因容量上限被淘汰
+    h.scope.isolationKey = 'iso_0';
+    const evicted = await commitPreparedCurrentTableArchive_ACU(planIds[0]);
+    expect(evicted.status).toBe('commit_failed_rolled_back');
+    expect(evicted.error).toContain('不存在或已失效');
+    // 最新的计划（iso_9）仍可正常提交
+    h.scope.isolationKey = 'iso_9';
+    const latest = await commitPreparedCurrentTableArchive_ACU(planIds[9]);
+    expect(latest.status).toBe('committed');
+  });
+
   it('界面运行时表格与重新回放一致时直接建档；不一致或兼容归并覆盖不同行时零写入并要求确认', async () => {
     // (0) 界面与回放一致 -> 直接建档
     h.chat = [aiMsg({

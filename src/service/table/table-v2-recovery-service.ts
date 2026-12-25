@@ -8,6 +8,7 @@ import {
   type ChatOperationScopeSnapshot_ACU,
 } from '../runtime/chat-operation-scope';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { logWarn_ACU } from '../../shared/utils';
 import { buildCanonicalFullCheckpoint_ACU, buildCanonicalSheetCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { auditTableDataForUpgrade_ACU, getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { repairTableDataFromAudit_ACU, type UpgradeIdRemap_ACU } from './table-data-repair';
@@ -677,7 +678,11 @@ function attachRecoveryBackupPreservingExisting_ACU(
     const deduped = history.filter(item => getRecoveryBackupContentFingerprint_ACU(item) !== newBackupFingerprint);
     deduped.push(clone_ACU(newBackup));
     if (deduped.length > MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU) {
-      deduped.splice(0, deduped.length - MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU);
+      const trimmedCount = deduped.length - MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU;
+      deduped.splice(0, trimmedCount);
+      logWarn_ACU(
+        `[V2 Recovery] recoveryBackupHistory 超过上限（${MAX_RECOVERY_BACKUP_HISTORY_ENTRIES_ACU}），已裁剪最早的 ${trimmedCount} 份历史备份。`,
+      );
     }
     tagData.recoveryBackupHistory = deduped;
     return;
@@ -1968,6 +1973,20 @@ interface CurrentTableArchivePlan_ACU {
 }
 
 const currentTableArchivePlans_ACU = new Map<string, CurrentTableArchivePlan_ACU>();
+const MAX_CURRENT_TABLE_ARCHIVE_PLANS_ACU = 8;
+
+function pruneStaleCurrentTableArchivePlans_ACU(
+  currentChat: any[],
+  currentScope: ChatOperationScopeSnapshot_ACU,
+): void {
+  for (const [existingId, existingPlan] of currentTableArchivePlans_ACU) {
+    if (existingPlan.chat !== currentChat
+      || existingPlan.chatKey !== currentScope.chatKey
+      || existingPlan.scope.storageIdentity !== currentScope.storageIdentity) {
+      currentTableArchivePlans_ACU.delete(existingId);
+    }
+  }
+}
 
 function buildArchivePlanId_ACU(): string {
   return `v2_archive_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -2319,14 +2338,28 @@ function isTemplateOnlyEmptyHistory_ACU(
     return true;
   }
   if (transitionRef) return false;
-  if (!checkpointRef?.frame.checkpoint) return true;
-  const hasAnyLogsAtOrAfterRoot = frameRefs.some(ref => {
-    if (ref.messageIndex < checkpointRef.messageIndex) return false;
+  const checkpoint = checkpointRef?.frame.checkpoint;
+  if (!checkpoint) return true;
+  // compaction / manual / schema_change / import / periodic / integrity_repair 等已折叠的完整存档
+  // 即便所有表已被用户清空，也是合法空表历史，不得误判为模板临时垫底空表。
+  if (checkpoint.reason !== 'init' && checkpoint.reason !== 'migration') {
+    return false;
+  }
+  if (migratedHiddenSheets.length > 0) return false;
+  if (Object.keys(sanitizeScheduleSummaryMapV2_ACU(checkpoint.scheduleSummary, { dropEmptyEntries: true })).length > 0) {
+    return false;
+  }
+  const cpEvent = checkpoint.event && typeof checkpoint.event === 'object' ? checkpoint.event : undefined;
+  if (extractValidEventSheetKeys_ACU(cpEvent?.filledSheetKeys).length > 0
+    || extractValidEventSheetKeys_ACU(cpEvent?.groupKeys).length > 0) {
+    return false;
+  }
+  const hasAnyLogs = frameRefs.some(ref => {
     const rawLogs = (ref.frame as { logEntries?: unknown }).logEntries;
     if (Array.isArray(rawLogs)) return rawLogs.length > 0;
     return rawLogs !== undefined && rawLogs !== null && typeof rawLogs === 'object';
   });
-  return !hasAnyLogsAtOrAfterRoot;
+  return !hasAnyLogs;
 }
 
 function findPreviousAiMessageIndex_ACU(chat: any[], beforeMessageIndex: number): number {
@@ -2555,6 +2588,7 @@ async function prepareCurrentTableArchivePreTailBase_ACU(
 function createCurrentTableArchivePlan_ACU(
   plan: Omit<CurrentTableArchivePlan_ACU, 'planId'>,
 ): string {
+  pruneStaleCurrentTableArchivePlans_ACU(plan.chat, plan.scope);
   for (const [existingId, existingPlan] of currentTableArchivePlans_ACU) {
     if (existingPlan.chat === plan.chat
       && existingPlan.chatKey === plan.chatKey
@@ -2565,6 +2599,11 @@ function createCurrentTableArchivePlan_ACU(
   }
   const planId = buildArchivePlanId_ACU();
   currentTableArchivePlans_ACU.set(planId, { ...plan, planId });
+  while (currentTableArchivePlans_ACU.size > MAX_CURRENT_TABLE_ARCHIVE_PLANS_ACU) {
+    const oldestKey = currentTableArchivePlans_ACU.keys().next().value;
+    if (oldestKey === undefined) break;
+    currentTableArchivePlans_ACU.delete(oldestKey);
+  }
   return planId;
 }
 
@@ -2601,6 +2640,7 @@ export async function prepareCurrentTableArchive_ACU(
   const chat = options.chat || getChatArray_ACU();
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   const capturedScope = captureChatOperationScope_ACU(chat, isolationKey);
+  pruneStaleCurrentTableArchivePlans_ACU(chat, capturedScope);
   const hasRestorableRecoveryBackup = hasAnyRestorableRecoveryBackup_ACU(chat, isolationKey);
   const reject = (
     status: CurrentTableArchiveStatus_ACU,
