@@ -4897,8 +4897,10 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
     let clearedCount = 0;
     let retainedArchiveRows = false;
 
-    const normalizedIndices = targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length);
-    const rangeStart = normalizedIndices.length > 0 ? Math.min(...normalizedIndices) : -1;
+    const normalizedIndices = [...new Set(
+        targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length && Boolean(chat[idx]) && !chat[idx].is_user),
+    )].sort((a, b) => a - b);
+    const rangeStart = normalizedIndices.length > 0 ? normalizedIndices[0] : -1;
     const snapshots = new Map<number, ReturnType<typeof messageFieldSnapshot_ACU>>();
     normalizedIndices.forEach(idx => snapshots.set(idx, messageFieldSnapshot_ACU(chat[idx])));
     // 候选克隆上执行清理：strict save 失败时 live chat 保持原位，不产生半写清理。
@@ -5007,7 +5009,12 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                         }
                         const restoredKeys = Object.keys(restoredTargetSheets).filter(key => key.startsWith('sheet_'));
                         if (restoredKeys.length > 0) {
-                            const targetMsg = idx === rangeStart ? msg : candidateChat[rangeStart];
+                            const postPurgeTag = readIsolatedTagData_ACU(msg, isolationKey);
+                            const archiveFloorStillHasFull = isV2TagData_ACU(postPurgeTag)
+                                && postPurgeTag.storageFrame.checkpoint?.kind === 'full';
+                            const targetMsg = (idx === rangeStart || archiveFloorStillHasFull)
+                                ? msg
+                                : candidateChat[rangeStart];
                             prepareManualRefillDataContainer_ACU(targetMsg);
                             const cleaned = targetMsg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
                             cleaned._acu_storage_version = 2;

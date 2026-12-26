@@ -241,6 +241,9 @@ import {
   validateCurrentChatTableRecovery_ACU,
 } from '../../src/service/table/storage-frame-v2-replay';
 import {
+  clearManualRefillSheetDataInRange_ACU,
+} from '../../src/service/chat/chat-service';
+import {
   commitCurrentFloorTemplateChanges_ACU,
   persistTableMutationLogV2_ACU,
 } from '../../src/service/table/storage-frame-v2-persist';
@@ -1483,6 +1486,162 @@ describe.each(['native', 'sqlite'] as const)('R10-2/3 重填边界与新旧表 k
       expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames)).toContain(`bad_op_s3_${keyMode}`);
     },
   );
+
+  it.each(['partial', 'all'] as const)(
+    'R10-F1 多楼层范围 + 范围前读不出 + 存档在非首楼 (%s)，冷回放不丢选中表与未选表',
+    async (selectionMode) => {
+      resetAll(mode);
+      const keys = ['sheet_bag', 'sheet_skill'];
+      h.state.settings.manualUpdateContextDepth = 2;
+      h.state.settings.manualUpdateBatchSize = 1;
+      const template = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+        sheet_skill: makeSheet('sheet_skill', '技能', [], 1, { groupId: 2, batchSize: 1 }),
+      };
+      h.state.tableTemplate = JSON.stringify(template);
+      const transitionData = JSON.parse(h.state.tableTemplate);
+      transitionData.sheet_bag.content.push(['1', 'pre-bag']);
+      transitionData.sheet_skill.content.push(['1', 'pre-skill']);
+
+      const badOp = `bad_f1_${selectionMode}`;
+      h.state.chat = [
+        {
+          ...makeAiMsg('AI 1'),
+          TavernDB_ACU_IsolatedData: {
+            '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [] } },
+          },
+        },
+        makeAiMsg('AI 2'),
+        {
+          ...makeAiMsg('AI 3'),
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                headRevision: `r-f1-${selectionMode}`,
+                logEntries: [{
+                  seq: 1, entryId: `e-f1-${selectionMode}`, createdAt: 1700000003000, source: 'manual_update',
+                  targetMessageIndex: 2, aiFloor: 3, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+                  operations: [{ kind: badOp }],
+                }],
+              },
+              compatTransitionCheckpoint: {
+                version: 1,
+                kind: 'compat_replay_transition',
+                createdAt: 1700000003500,
+                data: transitionData,
+                cutoff: { messageIndex: 2, seq: 1, operationIndex: 0 },
+                scheduleSummary: {
+                  sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+                  sheet_skill: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+                },
+                tolerances: [`unknown_operation_kind_skipped:${badOp}`],
+              },
+            },
+          },
+        },
+      ];
+      const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+      expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+      installSaveCapture();
+
+      const selected = selectionMode === 'partial' ? ['sheet_bag'] : keys;
+      const result = await runRefill(selected, keys, 'FRESHF1');
+      expect(result.success, result.error).toBe(true);
+      expect(choose).not.toHaveBeenCalled();
+      expect(result.currentTableArchiveNotice).toMatch(/保留.*旧/);
+      expect(result.currentTableArchiveNotice).not.toContain('终止');
+
+      const data = await coldRead();
+      expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual([
+        'pre-bag', expect.stringMatching(/^FRESHF1/), expect.stringMatching(/^FRESHF1/),
+      ]);
+      if (selectionMode === 'partial') {
+        expect(data.sheet_skill.content.slice(1).map((r: any[]) => r[1])).toEqual(['pre-skill']);
+      } else {
+        expect(data.sheet_skill.content.slice(1).map((r: any[]) => r[1])).toEqual([
+          'pre-skill', expect.stringMatching(/^FRESHF1/), expect.stringMatching(/^FRESHF1/),
+        ]);
+      }
+      expect(h.state.currentJsonTableData?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(
+        data.sheet_bag.content.slice(1).map((r: any[]) => r[1]),
+      );
+      expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames)).toContain(badOp);
+    },
+  );
+
+  it('R10-F2 清理范围含乱序索引与用户消息下标：不写到用户消息、不因乱序删掉刚写回的旧行', async () => {
+    resetAll(mode);
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    const archiveData = JSON.parse(h.state.tableTemplate);
+    archiveData.sheet_bag.content.push(['1', 'pre-bag']);
+
+    h.state.chat = [
+      {
+        ...makeAiMsg('AI 1'),
+        TavernDB_ACU_IsolatedData: {
+          '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [] } },
+        },
+      },
+      { is_user: true, mes: 'User between' },
+      makeAiMsg('AI 2'),
+      {
+        ...makeAiMsg('AI 3'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r-f2',
+              checkpoint: {
+                kind: 'full',
+                createdAt: 1700000004000,
+                reason: 'manual',
+                archiveProvenance: { version: 1, kind: 'current_table_archive' },
+                data: archiveData,
+              },
+              logEntries: [],
+            },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000004000,
+              recoveryKind: 'current_table_archive',
+              sourceMessageIndex: 3,
+              compatTransitionCheckpoint: {
+                version: 1,
+                kind: 'compat_replay_transition',
+                createdAt: 1700000003500,
+                data: archiveData,
+                cutoff: { messageIndex: 3, seq: 1, operationIndex: 0 },
+                tolerances: ['unknown_operation_kind_skipped:bad_f2'],
+              },
+            },
+          },
+        },
+      },
+    ];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(archiveData));
+    installSaveCapture();
+
+    await clearManualRefillSheetDataInRange_ACU([1, 3, 2], ['sheet_bag']);
+    expect(saves.length).toBe(1);
+    const savedChat = saves[0];
+    expect(savedChat[1].TavernDB_ACU_IsolatedData).toBeUndefined();
+    const data = await coldRead();
+    expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual(['pre-bag']);
+  });
 });
 
 describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mode) => {

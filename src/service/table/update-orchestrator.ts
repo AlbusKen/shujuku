@@ -8969,11 +8969,16 @@ export async function orchestrateManualUpdate_ACU(
 
             if (!boundaryPlan && refillCleanupIndices.length > 0) {
                 const liveChatAfterCleanup = getChatArray_ACU();
+                const aiCleanupIndices = refillCleanupIndices
+                    .filter(index => Number.isInteger(index) && index >= 0 && index < (liveChatAfterCleanup?.length ?? 0) && !liveChatAfterCleanup[index]?.is_user)
+                    .sort((a, b) => a - b);
+                const refillRangeStart = aiCleanupIndices.length > 0 ? aiCleanupIndices[0] : -1;
                 const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(liveChatAfterCleanup, currentIsolationKey);
                 const fullTagAfterCleanup = fullIndexAfterCleanup >= 0
                     ? readIsolatedTagData_ACU(liveChatAfterCleanup?.[fullIndexAfterCleanup], currentIsolationKey)
                     : null;
-                if (fullIndexAfterCleanup === refillCleanupIndices[0]
+                if (refillRangeStart >= 0
+                    && fullIndexAfterCleanup === refillRangeStart
                     && fullTagAfterCleanup?.storageFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive') {
                     for (const group of Object.values(updateGroups)) {
                         group.mergeBaseMaxMessageIndex = fullIndexAfterCleanup;
@@ -9083,7 +9088,10 @@ export async function orchestrateManualUpdate_ACU(
                     group.indices, fullIndex, schemaBoundaries, fullMessageIndexSet,
                 )) {
                     const destination = segment.indices[0] < fullIndex ? pre : post;
-                    destination.push({ ...group, indices: [...segment.indices], mergeBaseMaxMessageIndex: segment.mergeBaseMaxMessageIndex });
+                    const mergeBaseMaxMessageIndex = retainedArchiveRowsDueToUnreadablePreRange && segment.indices[0] < fullIndex
+                        ? fullIndex
+                        : segment.mergeBaseMaxMessageIndex;
+                    destination.push({ ...group, indices: [...segment.indices], mergeBaseMaxMessageIndex });
                 }
             }
             if (pre.length) preChunks.push(pre);
