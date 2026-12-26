@@ -251,57 +251,69 @@ beforeEach(() => {
   _set_currentChatFileIdentifier_ACU('chat-A');
 });
 
-describe('R12：延迟重载设置切聊天半切换态防串写（真实 chat-scope & chat-history）', () => {
-  it('A -> B 半切换（chat 仍是 A，chatId 与 chatMetadata 已切到 B）：延迟重载不改写任一聊天消息或 chatMetadata，切换完成后各自使用正确模板', async () => {
-    const chatA = makeChatWithOverride('聊天A开场白', CHAT_A_TEMPLATE_STR, '聊天A模板');
+describe('R12/R15：延迟重载设置只读套用模板与宿主真实切聊天顺序安全（真实 chat-scope & chat-history）', () => {
+  it('按宿主真实顺序 A -> B 切换（阶段 1 清空、阶段 2 B 填充未发 CHAT_CHANGED）：延迟重载不改写任一聊天消息或 chatMetadata，切换完成后各自使用正确模板', async () => {
+    const sharedChat: any[] = [];
+    const chatAMessages = makeChatWithOverride('聊天A开场白', CHAT_A_TEMPLATE_STR, '聊天A模板');
     const metaA: Record<string, any> = {
       [CHAT_SCOPED_CONFIG_FIELD_ACU]: buildScopedConfig(CHAT_A_TEMPLATE_STR, '聊天A模板'),
       [`${CHAT_SCOPED_CONFIG_FIELD_ACU}__chatId`]: 'chat-A',
     };
-    const chatB = makeInheritGlobalChat('聊天B开场白');
+    const chatBMessages = makeInheritGlobalChat('聊天B开场白');
     const metaB: Record<string, any> = {};
 
-    const chatABefore = JSON.stringify(chatA);
+    const chatABefore = JSON.stringify(chatAMessages);
     const metaABefore = JSON.stringify(metaA);
-    const chatBBefore = JSON.stringify(chatB);
+    const chatBBefore = JSON.stringify(chatBMessages);
     const metaBBefore = JSON.stringify(metaB);
 
     // 停留在 A 时安排延迟重载
-    h.chat = chatA;
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatAMessages));
+    h.chat = sharedChat;
     h.chatMetadata = metaA;
     h.chatId = 'chat-A';
     _set_currentChatFileIdentifier_ACU('chat-A');
     setupDeferredIdbReload();
 
-    // 模拟 A -> B 半切换空档：chatId 与 chatMetadata 已切到 B，但 chat 仍是 A，CHAT_CHANGED 尚未更新 runtime 标识
-    h.chat = chatA;
+    // 真实顺序阶段 1：chatId 变为 B、chat 原地清空、chatMetadata 换空对象
+    h.chatId = 'chat-B';
+    sharedChat.length = 0;
+    h.chatMetadata = metaB;
+    _set_currentChatFileIdentifier_ACU('chat-A');
+
+    await resolveDeferredIdbReload();
+
+    expect(JSON.stringify(chatAMessages)).toBe(chatABefore);
+    expect(JSON.stringify(metaA)).toBe(metaABefore);
+    expect(JSON.stringify(metaB)).toBe(metaBBefore);
+    expect(h.updateChatMetadataCalls).toEqual([]);
+    expect(h.saveChatCalls).toBe(0);
+    expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_a_only');
+
+    // 真实顺序阶段 2：chat 原地填入 B 的消息（CHAT_CHANGED 尚未到达，runtime 仍是 chat-A）
+    setupDeferredIdbReload();
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatBMessages));
     h.chatId = 'chat-B';
     h.chatMetadata = metaB;
     _set_currentChatFileIdentifier_ACU('chat-A');
 
     await resolveDeferredIdbReload();
 
-    // 两个聊天的消息和 chatMetadata 必须逐字节不变
-    expect(JSON.stringify(chatA)).toBe(chatABefore);
-    expect(JSON.stringify(metaA)).toBe(metaABefore);
-    expect(JSON.stringify(chatB)).toBe(chatBBefore);
+    expect(JSON.stringify(sharedChat)).toBe(chatBBefore);
     expect(JSON.stringify(metaB)).toBe(metaBBefore);
     expect(h.updateChatMetadataCalls).toEqual([]);
     expect(h.saveChatCalls).toBe(0);
-    // 半切换态不误把 A 的模板应用到内存
+    expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_0');
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_a_only');
 
-    // 切换完成到 B（等价于 CHAT_CHANGED 延迟收敛后应用模板）：B 必须使用自己的全局模板
-    h.chat = chatB;
-    h.chatId = 'chat-B';
-    h.chatMetadata = metaB;
+    // 切换完成到 B：B 必须使用自己的全局模板
     _set_currentChatFileIdentifier_ACU('chat-B');
     applyTemplateScopeForCurrentChat_ACU();
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_0');
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_a_only');
 
     // 再切回 A：A 必须仍使用自己的 A 模板
-    h.chat = chatA;
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatAMessages));
     h.chatId = 'chat-A';
     h.chatMetadata = metaA;
     _set_currentChatFileIdentifier_ACU('chat-A');
@@ -309,84 +321,78 @@ describe('R12：延迟重载设置切聊天半切换态防串写（真实 chat-s
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_chat_a_only');
   });
 
-  it('B -> A 半切换（两个半切换顺序：chat 仍是 B 而 chatId/meta 已是 A，以及 chat 已是 B 而 chatId/meta 仍是 A）：两聊天逐字节不变且切换后模板正确', async () => {
-    const chatA = makeInheritGlobalChat('聊天A开场白');
+  it('按宿主真实顺序 B -> A 切换与残留旧 owner metadata：两聊天逐字节不变且切换后模板正确', async () => {
+    const sharedChat: any[] = [];
+    const chatAMessages = makeInheritGlobalChat('聊天A开场白');
     const metaA: Record<string, any> = {};
-    const chatB = makeChatWithOverride('聊天B开场白', CHAT_B_TEMPLATE_STR, '聊天B模板');
+    const chatBMessages = makeChatWithOverride('聊天B开场白', CHAT_B_TEMPLATE_STR, '聊天B模板');
     const metaB: Record<string, any> = {
       [CHAT_SCOPED_CONFIG_FIELD_ACU]: buildScopedConfig(CHAT_B_TEMPLATE_STR, '聊天B模板'),
       [`${CHAT_SCOPED_CONFIG_FIELD_ACU}__chatId`]: 'chat-B',
     };
 
-    const chatABefore = JSON.stringify(chatA);
+    const chatABefore = JSON.stringify(chatAMessages);
     const metaABefore = JSON.stringify(metaA);
-    const chatBBefore = JSON.stringify(chatB);
+    const chatBBefore = JSON.stringify(chatBMessages);
     const metaBBefore = JSON.stringify(metaB);
 
-    // 方向 1：B -> A，chat 仍是 B，chatId 与 meta 已切到 A，runtime 仍是 B
-    h.chat = chatB;
+    // 真实顺序阶段 1：B -> A，chatId 变为 A、chat 原地清空、chatMetadata 换空对象
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatBMessages));
+    h.chat = sharedChat;
     h.chatMetadata = metaB;
     h.chatId = 'chat-B';
     _set_currentChatFileIdentifier_ACU('chat-B');
     setupDeferredIdbReload();
 
-    h.chat = chatB;
+    h.chatId = 'chat-A';
+    sharedChat.length = 0;
+    h.chatMetadata = metaA;
+    _set_currentChatFileIdentifier_ACU('chat-B');
+    await resolveDeferredIdbReload();
+
+    expect(JSON.stringify(chatAMessages)).toBe(chatABefore);
+    expect(JSON.stringify(metaA)).toBe(metaABefore);
+    expect(JSON.stringify(chatBMessages)).toBe(chatBBefore);
+    expect(JSON.stringify(metaB)).toBe(metaBBefore);
+    expect(h.updateChatMetadataCalls).toEqual([]);
+    expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_b_only');
+
+    // 真实顺序阶段 2：B -> A，chat 原地填入 A（CHAT_CHANGED 未到）
+    setupDeferredIdbReload();
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatAMessages));
     h.chatId = 'chat-A';
     h.chatMetadata = metaA;
     _set_currentChatFileIdentifier_ACU('chat-B');
     await resolveDeferredIdbReload();
 
-    expect(JSON.stringify(chatA)).toBe(chatABefore);
+    expect(JSON.stringify(sharedChat)).toBe(chatABefore);
     expect(JSON.stringify(metaA)).toBe(metaABefore);
-    expect(JSON.stringify(chatB)).toBe(chatBBefore);
     expect(JSON.stringify(metaB)).toBe(metaBBefore);
     expect(h.updateChatMetadataCalls).toEqual([]);
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_b_only');
 
-    // 方向 2：chat 已先换成 B，chatId / meta / runtime 仍停在 A（最容易在只读以外误把 B 写进 A 的 meta）
-    h.chat = chatA;
-    h.chatMetadata = metaA;
-    h.chatId = 'chat-A';
-    _set_currentChatFileIdentifier_ACU('chat-A');
+    // 残留旧 owner='chat-B' 的 metaB 时：chat-history 校验 owner 与 readOnly 零写入均生效
     setupDeferredIdbReload();
-
-    h.chat = chatB;
-    h.chatId = 'chat-A';
-    h.chatMetadata = metaA;
-    _set_currentChatFileIdentifier_ACU('chat-A');
-    await resolveDeferredIdbReload();
-
-    expect(JSON.stringify(chatA)).toBe(chatABefore);
-    expect(JSON.stringify(metaA)).toBe(metaABefore);
-    expect(JSON.stringify(chatB)).toBe(chatBBefore);
-    expect(JSON.stringify(metaB)).toBe(metaBBefore);
-    expect(h.updateChatMetadataCalls).toEqual([]);
-
-    // 方向 3：chat 与 chatId 与 runtime 已切到 A，但 chatMetadata 仍残留 owner='chat-B' 的 metaB
-    setupDeferredIdbReload();
-    h.chat = chatA;
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatAMessages));
     h.chatId = 'chat-A';
     h.chatMetadata = metaB;
     _set_currentChatFileIdentifier_ACU('chat-A');
     await resolveDeferredIdbReload();
 
-    expect(JSON.stringify(chatA)).toBe(chatABefore);
+    expect(JSON.stringify(sharedChat)).toBe(chatABefore);
     expect(JSON.stringify(metaA)).toBe(metaABefore);
-    expect(JSON.stringify(chatB)).toBe(chatBBefore);
     expect(JSON.stringify(metaB)).toBe(metaBBefore);
     expect(h.updateChatMetadataCalls).toEqual([]);
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_b_only');
 
     // 切换完成到 A：使用全局模板
-    h.chat = chatA;
-    h.chatId = 'chat-A';
     h.chatMetadata = metaA;
     _set_currentChatFileIdentifier_ACU('chat-A');
     applyTemplateScopeForCurrentChat_ACU();
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_b_only');
 
     // 切换完成到 B：使用 B 模板
-    h.chat = chatB;
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatBMessages));
     h.chatId = 'chat-B';
     h.chatMetadata = metaB;
     _set_currentChatFileIdentifier_ACU('chat-B');
@@ -464,7 +470,15 @@ describe('R12：延迟重载设置切聊天半切换态防串写（真实 chat-s
     }
   });
 
-  it('聊天身份无法确认（runtime 仍为 unknown_chat_init 或宿主无 chatId）时，延迟重载不应用聊天模板且不改写聊天', async () => {
+  it.each([
+    { label: '双后缀 backup.jsonl.jsonl', hostChatId: 'backup.jsonl.jsonl', runtimeId: 'backup.jsonl', exposeChatId: true },
+    { label: '双后缀 save.json.json', hostChatId: 'save.json.json', runtimeId: 'save.json', exposeChatId: true },
+    { label: '双后缀 archive.jsonl.json', hostChatId: 'archive.jsonl.json', runtimeId: 'archive.jsonl', exposeChatId: true },
+    { label: '尾随空格 chat-A.jsonl ', hostChatId: 'chat-A.jsonl ', runtimeId: 'chat-A.jsonl ', exposeChatId: true },
+    { label: '单聊改名后 CHAT_CHANGED 到达前', hostChatId: 'chat-A-renamed', runtimeId: 'chat-A', exposeChatId: true },
+    { label: '启动期 runtime 尚为 unknown_chat_init', hostChatId: 'chat-A', runtimeId: 'unknown_chat_init', exposeChatId: true },
+    { label: '宿主不提供 chatId', hostChatId: undefined, runtimeId: 'chat-A', exposeChatId: false },
+  ])('延迟重载在 $label 时仍以只读方式套用当前聊天模板，且零写入消息与 chatMetadata', async ({ hostChatId, runtimeId, exposeChatId }) => {
     const chatA = makeChatWithOverride('聊天A开场白', CHAT_A_TEMPLATE_STR, '聊天A模板');
     const metaA: Record<string, any> = {};
     const chatBefore = JSON.stringify(chatA);
@@ -472,24 +486,17 @@ describe('R12：延迟重载设置切聊天半切换态防串写（真实 chat-s
 
     h.chat = chatA;
     h.chatMetadata = metaA;
-    h.chatId = 'chat-A';
-    _set_currentChatFileIdentifier_ACU('unknown_chat_init');
+    h.exposeChatId = exposeChatId;
+    h.chatId = hostChatId;
+    _set_currentChatFileIdentifier_ACU(runtimeId);
     setupDeferredIdbReload();
     await resolveDeferredIdbReload();
 
+    expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_chat_a_only');
     expect(JSON.stringify(chatA)).toBe(chatBefore);
     expect(JSON.stringify(metaA)).toBe(metaBefore);
-    expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_a_only');
-
-    // 宿主不提供 chatId 时也无法确认身份
-    h.exposeChatId = false;
-    _set_currentChatFileIdentifier_ACU('chat-A');
-    setupDeferredIdbReload();
-    await resolveDeferredIdbReload();
-
-    expect(JSON.stringify(chatA)).toBe(chatBefore);
-    expect(JSON.stringify(metaA)).toBe(metaBefore);
-    expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_a_only');
+    expect(h.updateChatMetadataCalls).toEqual([]);
+    expect(h.saveChatCalls).toBe(0);
   });
 
   it('聊天身份稳定一致时，延迟重载以只读方式恢复当前聊天模板，且不修改消息或 chatMetadata', async () => {

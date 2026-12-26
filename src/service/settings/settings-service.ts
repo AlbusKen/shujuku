@@ -30,10 +30,8 @@ import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStor
 import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU } from '../../data/storage/settings-save-confirm';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
 import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
-import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_settings_ACU} from '../runtime/state-manager';
-import { normalizeChatIdentityForMatch_ACU } from '../runtime/chat-operation-scope';
+import { getCurrentIsolationKey_ACU, settings_ACU, _set_settings_ACU} from '../runtime/state-manager';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
-import { CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU, getActiveChatStorageIdentity_ACU, snapshotChatMetadataFields_ACU } from '../../data/storage/chat-history';
 import { getCurrentCharSettings_ACU, getCurrentWorldbookConfig_ACU } from './settings-readers';
 import { getCurrentCharacterScopeKey_ACU, resolveCurrentCharacterScope_ACU } from './character-scope';
 import { API_PROMPT_POST_PROCESSING_DEFAULT_ACU, API_REASONING_EFFORT_DEFAULT_ACU, reconcileApiBindingForCurrentChat_ACU } from './api-preset-service';
@@ -254,41 +252,14 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
 }
 let settingsReloadAfterIdbScheduled_ACU = false;
 
-function hasConfirmedCurrentChatIdentityForDeferredReload_ACU(chat: unknown[]): boolean {
-  if (!Array.isArray(chat) || chat.length === 0) return false;
-  const storageIdentity = getActiveChatStorageIdentity_ACU(chat);
-  if (!storageIdentity || storageIdentity === '__host_without_chat_id__') return false;
-
-  const normalizedHostId = normalizeChatIdentityForMatch_ACU(storageIdentity);
-  const normalizedRuntimeId = normalizeChatIdentityForMatch_ACU(currentChatFileIdentifier_ACU);
-  if (!normalizedHostId || !normalizedRuntimeId || normalizedHostId !== normalizedRuntimeId) {
-      return false;
-  }
-
-  const metadataSnapshot = snapshotChatMetadataFields_ACU([
-      CHAT_SCOPED_CONFIG_FIELD_ACU,
-      CHAT_SHEET_GUIDE_FIELD_ACU,
-  ]);
-  for (const entry of metadataSnapshot.fields) {
-      const owner = String(entry.ownerValue ?? '').trim();
-      if (!owner) continue;
-      const normalizedOwner = normalizeChatIdentityForMatch_ACU(owner);
-      if (owner !== storageIdentity && (!normalizedOwner || normalizedOwner !== normalizedHostId)) {
-          return false;
-      }
-  }
-
-  return true;
-}
-
 function reapplyCurrentChatTemplateScopeAfterDeferredReload_ACU(
   isolationKey = getCurrentIsolationKey_ACU(),
 ): void {
-  // 延迟重载或降级重试重新加载全局模板后，仅在聊天身份确认一致时以只读方式解析并应用当前聊天模板，
+  // 延迟重载或降级重试重新加载全局模板后，以只读方式解析并应用当前聊天模板，
   // 绝不改写任何聊天消息或 chatMetadata；聊天模板损坏抛错时只记录告警，不把全局模板恢复报成失败。
   try {
       const chat = getChatArray_ACU();
-      if (hasConfirmedCurrentChatIdentityForDeferredReload_ACU(chat)) {
+      if (Array.isArray(chat) && chat.length > 0) {
           const hasChatScope = Boolean(
               getCurrentChatTemplateScopeState_ACU({ chat, isolationKey, readOnly: true })
               || migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, isolationKey, readOnly: true }),
@@ -304,7 +275,7 @@ function reapplyCurrentChatTemplateScopeAfterDeferredReload_ACU(
 
 function finalizeDeferredSettingsReload_ACU(): void {
   // 延迟重载内部 loadSettings_ACU() 会把 TABLE_TEMPLATE_ACU 重置为全局模板；
-  // 仅在聊天身份确认一致时以只读方式解析并应用当前聊天模板，绝不改写任何聊天消息或 chatMetadata。
+  // 以只读方式解析并应用当前聊天模板，绝不改写任何聊天消息或 chatMetadata。
   reapplyCurrentChatTemplateScopeAfterDeferredReload_ACU();
   if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
       notifySettingsDeferredLoadSettled_ACU();
