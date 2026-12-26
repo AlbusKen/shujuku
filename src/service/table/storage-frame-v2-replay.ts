@@ -3191,6 +3191,8 @@ let progressIdentityBatch_ACU: {
   chat: any[];
   isolationKey: string;
   frames: V2FrameRef_ACU[];
+  serialized: (string | undefined)[];
+  transition: V2ReplayRootResolution_ACU['transitionRef'];
   identity: ReplayIdentityMergeContext_ACU;
 } | undefined;
 
@@ -3202,21 +3204,27 @@ export function resolveProgressIdentity_ACU(
     ? { frameRefs: input, checkpointRef, transitionRef: null, rootMessageIndex: checkpointRef?.messageIndex ?? 0 }
     : input;
   const batch = progressIdentityBatch_ACU;
-  if (batch && batch.chat === chat && batch.isolationKey === isolationKey && !root.transitionRef
+  const serializedAt = (ref: V2FrameRef_ACU) => {
+    const raw = chat[ref.messageIndex]?.TavernDB_ACU_IsolatedData;
+    return typeof raw === 'string' ? raw : undefined;
+  };
+  if (batch && batch.chat === chat && batch.isolationKey === isolationKey
+    && batch.transition?.checkpoint === root.transitionRef?.checkpoint
     && batch.frames.length === root.frameRefs.length
-    && batch.frames.every((ref, i) => ref.frame === root.frameRefs[i].frame && ref.messageIndex === root.frameRefs[i].messageIndex)) {
+    && batch.frames.every((ref, i) => ref.messageIndex === root.frameRefs[i].messageIndex
+      && (ref.frame === root.frameRefs[i].frame || (batch.serialized[i] !== undefined && batch.serialized[i] === serializedAt(ref))))) {
     return batch.identity;
   }
   const identity = projectReplayIdentity_ACU(chat, isolationKey, root);
-  if (!root.transitionRef) {
-    if (!batch) queueMicrotask(() => { progressIdentityBatch_ACU = undefined; });
-    progressIdentityBatch_ACU = { chat, isolationKey, frames: root.frameRefs, identity };
-  }
+  if (!batch) queueMicrotask(() => { progressIdentityBatch_ACU = undefined; });
+  progressIdentityBatch_ACU = {
+    chat, isolationKey, frames: root.frameRefs, serialized: root.frameRefs.map(serializedAt), transition: root.transitionRef, identity,
+  };
   return identity;
 }
 
 function sheetHeader_ACU(sheet: Sheet_ACU): Sheet_ACU {
-  return { ...sheet, content: [sheet.content?.[0] ?? []] };
+  return { ...sheet, sourceData: { ...sheet.sourceData }, content: [sheet.content?.[0] ?? []] };
 }
 
 // 生命周期投影逐张接管 full 中的表、且不消费日志中的身份变化，不能直接
@@ -3236,7 +3244,9 @@ function projectReplayIdentity_ACU(
   function merge(stage: string): void {
     if (Object.keys(state).length < 2) return;
     if (template === undefined) {
-      template = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
+      const scope = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey, readOnly: true });
+      const snapshot = scope ?? getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true });
+      template = resolveHeaderOnlyTemplateFromSource_ACU(snapshot?.templateStr || snapshot?.templateObj);
       const preferences = createReplayIdentityMergeContext_ACU(template);
       identity.preferredKeys = preferences.preferredKeys;
       identity.distinctCurrentNames = preferences.distinctCurrentNames;
@@ -3459,6 +3469,8 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   let replacementAnchorCursor: ReplacementAnchor_ACU | null = null;
   const replayGeneration = getTableReplayGeneration_ACU();
   const snapshotScheduleWrites: ReplayScheduleWrites_ACU | null = snapshotRun ? new Map() : null;
+  // 无缓存的副作用回放也只使用本次写入，不能从上轮运行状态回灌重填已清掉的楼层。
+  if (!scheduleRecorder && !snapshotScheduleWrites && options.updateRuntimeState !== false) scheduleRecorder = new Map();
 
   if (transitionRef) {
     state = cloneSpv79TransitionData_ACU(transitionRef.checkpoint);
@@ -3903,6 +3915,17 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
     // JS op（sheet_replace / data_replace）在最后一个 SQL 段之后引入的同名 key 在此收口，
     // 保证返回的 data 永远是单身份。
     mergeSameNameSheetIdentitiesForReplay_ACU(state, identity, 'final', aliasContext, metrics);
+    const writes = scheduleRecorder ?? snapshotScheduleWrites;
+    if (writes && identity.keyRedirects.size) {
+      for (const oldKey of identity.keyRedirects.keys()) {
+        const floor = writes.get(oldKey);
+        const key = redirectReplaySheetKey_ACU(identity, oldKey);
+        if (floor === undefined || oldKey === key) continue;
+        writes.set(key, Math.max(writes.get(key) ?? 0, floor));
+        writes.delete(oldKey);
+      }
+      if (options.updateRuntimeState !== false) applyScheduleWrites_ACU(writes);
+    }
     // 阶段 H：捕获全部命中后，主结果 data 以最终 state 为准（与单边界语义一致）；
     // capturedBoundaries 由调用方通过 loadTableStatesAtBoundariesFromFramesV2Detailed_ACU
     // 读取。若捕获列表非空（部分 boundary 未命中——例如 boundary 早于起算 checkpoint

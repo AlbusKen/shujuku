@@ -175,6 +175,11 @@ describe.each(['native', 'sqlite'] as const)('填写进度跟随回放身份 (%s
     });
     expect(result?.identityMerges).toContainEqual(expect.objectContaining({ fromKey: 'sheet_legacy', toKey: key }));
     await checkPlans(key);
+    delete runtime.independentTableStates_ACU[key];
+    await loadTableStateFromFramesV2Detailed_ACU(host.chat, '', {
+      updateRuntimeState: true, backgroundFixation: 'skip', skipSnapshotCache: true,
+    });
+    expect(runtime.independentTableStates_ACU[key]?.lastUpdatedAiFloor).toBe(2);
   });
 
   it('两键先后填写，取较新楼层且只保留归并后的摘要', async () => {
@@ -261,4 +266,3 @@ describe.each(['native', 'sqlite'] as const)('填写进度跟随回放身份 (%s
     await checkPlans(key);
   });
 });
-
