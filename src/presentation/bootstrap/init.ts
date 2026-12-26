@@ -126,6 +126,15 @@ function hasActiveChatMessages_ACU(): boolean {
   return Array.isArray((SillyTavern_API_ACU as any)?.chat) && ((SillyTavern_API_ACU as any).chat as any[]).length > 0;
 }
 
+function getNormalizedHostChatId_ACU(): string {
+  const rawHostChatId = typeof (SillyTavern_API_ACU as any)?.getCurrentChatId === 'function'
+    ? (SillyTavern_API_ACU as any).getCurrentChatId()
+    : SillyTavern_API_ACU?.chatId;
+  return rawHostChatId && String(rawHostChatId).trim() && String(rawHostChatId).trim() !== 'null'
+    ? cleanChatName_ACU(String(rawHostChatId).trim()).trim()
+    : '';
+}
+
 function notifyRuntimeTableCleared_ACU(): void {
   try {
     (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
@@ -550,14 +559,25 @@ export   function mainInitialize_ACU() {
           // [新增] 切换角色卡（聊天）时，强制从新聊天记录的本地数据读取最新的表格并刷新UI
           logDebug_ACU('ACU: Chat changed, forcing reload of table data from new chat history.');
           const scheduledChatIdentifier_ACU = cleanChatName_ACU(chatFileName);
+          const normalizedScheduledChatId_ACU = scheduledChatIdentifier_ACU.trim();
+          const hadHostChatIdAtSchedule_ACU = Boolean(getNormalizedHostChatId_ACU());
 
           // 稍作延迟以确保SillyTavern已完全加载新聊天的消息列表
           setTimeout(async () => {
            // C5 加载失败可见化：三层兼容读取全部失败的真损坏数据才会走到这里的
            // catch——不再静默空表，弹可操作的错误提示。
            try {
-             if (chatEpoch !== autoFillChatEpoch || (scheduledChatIdentifier_ACU && currentChatFileIdentifier_ACU !== scheduledChatIdentifier_ACU)) {
-                 logDebug_ACU(`ACU: Skip delayed chat refresh because active chat already changed to "${currentChatFileIdentifier_ACU || '未知'}".`);
+             const activeHostChatId_ACU = getNormalizedHostChatId_ACU();
+             const hostChatSwitched_ACU = Boolean(normalizedScheduledChatId_ACU) && (
+               (Boolean(activeHostChatId_ACU) && activeHostChatId_ACU !== normalizedScheduledChatId_ACU)
+               || (hadHostChatIdAtSchedule_ACU && !activeHostChatId_ACU)
+             );
+             if (
+               chatEpoch !== autoFillChatEpoch
+               || (scheduledChatIdentifier_ACU && currentChatFileIdentifier_ACU !== scheduledChatIdentifier_ACU)
+               || hostChatSwitched_ACU
+             ) {
+                 logDebug_ACU(`ACU: Skip delayed chat refresh because active chat already changed to "${activeHostChatId_ACU || currentChatFileIdentifier_ACU || '未知'}".`);
                  return;
              }
 
@@ -1628,6 +1648,7 @@ export   function mainInitialize_ACU() {
       const initWithChatId = async (chatId: string) => {
           const initChatEpoch = autoFillChatEpoch;
           const expectedInitChatId = cleanChatName_ACU(chatId);
+          const normalizedExpectedInitChatId = expectedInitChatId.trim();
           const initChatScope = captureChatOperationScope_ACU(SillyTavern_API_ACU?.chat);
           logDebug_ACU(`ACU: Initializing with current chat on load: ${chatId}`);
           await resetScriptStateForNewChat_ACU(chatId, { reason: 'startup_restore' });
@@ -1640,18 +1661,13 @@ export   function mainInitialize_ACU() {
           // provisional bridge 恢复门直接读取宿主聊天，不依赖消息投影，这里不再重复全量拉取。
           // 与 CHAT_CHANGED 对齐：resetScriptStateForNewChat_ACU 内部 loadSettings_ACU()
           // 会把 TABLE_TEMPLATE_ACU 重置为全局模板；此处在有活跃聊天消息且聊天未切换时恢复当前聊天模板作用域。
-          const rawHostChatId = typeof (SillyTavern_API_ACU as any)?.getCurrentChatId === 'function'
-            ? (SillyTavern_API_ACU as any).getCurrentChatId()
-            : SillyTavern_API_ACU?.chatId;
-          const activeHostChatId = rawHostChatId && String(rawHostChatId).trim() && String(rawHostChatId).trim() !== 'null'
-            ? cleanChatName_ACU(String(rawHostChatId).trim())
-            : '';
+          const activeHostChatId = getNormalizedHostChatId_ACU();
           const currentInitScope = captureChatOperationScope_ACU(SillyTavern_API_ACU?.chat);
           const initChatStillCurrent = initChatEpoch === autoFillChatEpoch
-            && (!expectedInitChatId || currentChatFileIdentifier_ACU === expectedInitChatId)
-            && (!expectedInitChatId || activeHostChatId === expectedInitChatId)
+            && (!normalizedExpectedInitChatId || String(currentChatFileIdentifier_ACU || '').trim() === normalizedExpectedInitChatId)
+            && (!normalizedExpectedInitChatId || activeHostChatId === normalizedExpectedInitChatId)
             && (!initChatScope.hadFirstMessage || (
-              chatOperationScopeMatches_ACU({ ...initChatScope, chatKey: expectedInitChatId }, SillyTavern_API_ACU?.chat)
+              chatOperationScopeMatches_ACU({ ...initChatScope, chatKey: normalizedExpectedInitChatId }, SillyTavern_API_ACU?.chat)
               && currentInitScope.hadFirstMessage
               && currentInitScope.firstMessageFingerprint === initChatScope.firstMessageFingerprint
             ));

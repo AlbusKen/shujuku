@@ -328,9 +328,17 @@ export async function resetAllDefaults_ACU(options: ResetDefaultsCleanupOptions 
 
     if (shouldRefreshTableData) {
       try {
-        await loadOrCreateJsonTableFromChatHistory_ACU();
-        await refreshMergedDataAndNotify_ACU();
-        completedSteps.push('derived_refresh');
+        const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+        if (loadResult?.scopeChanged) {
+          warnings.push('期间聊天已切换，已跳过当前聊天视图刷新。');
+        } else {
+          const refreshResult = await refreshMergedDataAndNotify_ACU();
+          if (refreshResult?.scopeChanged) {
+            warnings.push('期间聊天已切换，已跳过当前聊天视图刷新。');
+          } else {
+            completedSteps.push('derived_refresh');
+          }
+        }
       } catch (error) {
         logWarn_ACU('[恢复默认] 表格合并视图刷新失败:', error);
         failures.push({

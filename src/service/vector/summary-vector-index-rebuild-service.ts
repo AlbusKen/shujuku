@@ -40,7 +40,10 @@ export async function rebuildCurrentSummaryVectorIndexNow_ACU(
     };
     assertActive();
     if (!currentJsonTableData_ACU) {
-        await loadOrCreateJsonTableFromChatHistory_ACU();
+        const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+        if (loadResult?.scopeChanged) {
+            throw new Error('加载数据库期间聊天已切换，已取消重建交火索引快照。');
+        }
     }
     assertActive();
     if (!currentJsonTableData_ACU) {

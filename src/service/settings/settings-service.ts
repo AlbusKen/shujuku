@@ -31,6 +31,7 @@ import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU }
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
 import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_settings_ACU} from '../runtime/state-manager';
+import { normalizeChatIdentityForMatch_ACU } from '../runtime/chat-operation-scope';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU, getActiveChatStorageIdentity_ACU, snapshotChatMetadataFields_ACU } from '../../data/storage/chat-history';
 import { getCurrentCharSettings_ACU, getCurrentWorldbookConfig_ACU } from './settings-readers';
@@ -202,14 +203,12 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
 
         if (!isLocked) {
             if (isProfileTemplateReadUnreadable_ACU(activeCode)) {
+                let tplResult: ReturnType<typeof loadTemplateFromStorage_ACU>;
                 try {
-                    const tplResult = loadTemplateFromStorage_ACU(activeCode, {
+                    tplResult = loadTemplateFromStorage_ACU(activeCode, {
                         allowPersistMigration: false,
                         allowLocalCacheFallback: false,
                     });
-                    if (tplResult.loaded === 'persisted' || tplResult.loaded === 'default') {
-                        applyTemplateScopeForCurrentChat_ACU({ isolationKey: activeCode });
-                    }
                 } catch (error) {
                     const readErr = error instanceof ConfigStorageReadError_ACU
                         ? error
@@ -219,6 +218,9 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
                         });
                     logError_ACU(`[设置重试:${reason}] 重新读取模板仍失败：${readErr.message}`);
                     return { recovered: false, error: readErr };
+                }
+                if (tplResult.loaded === 'persisted' || tplResult.loaded === 'default') {
+                    reapplyCurrentChatTemplateScopeAfterDeferredReload_ACU(activeCode);
                 }
             }
             return {
@@ -252,17 +254,6 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
 }
 let settingsReloadAfterIdbScheduled_ACU = false;
 
-function normalizeChatIdentityForMatch_ACU(raw: unknown): string {
-  const text = String(raw ?? '').trim();
-  if (!text || text === 'null' || text === 'unknown_chat_init' || text === 'unknown_chat_source') {
-      return '';
-  }
-  const lastSegment = text.includes('/') || text.includes('\\')
-      ? text.split(/[\\/]/).pop() || ''
-      : text;
-  return lastSegment.replace(/\.jsonl$/, '').replace(/\.json$/, '').trim();
-}
-
 function hasConfirmedCurrentChatIdentityForDeferredReload_ACU(chat: unknown[]): boolean {
   if (!Array.isArray(chat) || chat.length === 0) return false;
   const storageIdentity = getActiveChatStorageIdentity_ACU(chat);
@@ -290,13 +281,14 @@ function hasConfirmedCurrentChatIdentityForDeferredReload_ACU(chat: unknown[]): 
   return true;
 }
 
-function finalizeDeferredSettingsReload_ACU(): void {
-  // 延迟重载内部 loadSettings_ACU() 会把 TABLE_TEMPLATE_ACU 重置为全局模板；
-  // 仅在聊天身份确认一致时以只读方式解析并应用当前聊天模板，绝不改写任何聊天消息或 chatMetadata。
+function reapplyCurrentChatTemplateScopeAfterDeferredReload_ACU(
+  isolationKey = getCurrentIsolationKey_ACU(),
+): void {
+  // 延迟重载或降级重试重新加载全局模板后，仅在聊天身份确认一致时以只读方式解析并应用当前聊天模板，
+  // 绝不改写任何聊天消息或 chatMetadata；聊天模板损坏抛错时只记录告警，不把全局模板恢复报成失败。
   try {
       const chat = getChatArray_ACU();
       if (hasConfirmedCurrentChatIdentityForDeferredReload_ACU(chat)) {
-          const isolationKey = getCurrentIsolationKey_ACU();
           const hasChatScope = Boolean(
               getCurrentChatTemplateScopeState_ACU({ chat, isolationKey, readOnly: true })
               || migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, isolationKey, readOnly: true }),
@@ -308,6 +300,12 @@ function finalizeDeferredSettingsReload_ACU(): void {
   } catch (error) {
       logWarn_ACU('[设置加载] 延迟重载后重新应用聊天模板作用域失败:', error);
   }
+}
+
+function finalizeDeferredSettingsReload_ACU(): void {
+  // 延迟重载内部 loadSettings_ACU() 会把 TABLE_TEMPLATE_ACU 重置为全局模板；
+  // 仅在聊天身份确认一致时以只读方式解析并应用当前聊天模板，绝不改写任何聊天消息或 chatMetadata。
+  reapplyCurrentChatTemplateScopeAfterDeferredReload_ACU();
   if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
       notifySettingsDeferredLoadSettled_ACU();
       notifyChatConfigurationChanged_ACU('fill-mode');

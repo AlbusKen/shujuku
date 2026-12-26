@@ -8,7 +8,7 @@ import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } fro
 import { logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { getUiSurface_ACU, showUiSurfaceToast_ACU } from '../../shared/ui-surface-registry';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
-import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, isSameChatWithChangedIsolation_ACU } from '../runtime/chat-operation-scope';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, isSameChatWithChangedIsolation_ACU, normalizeChatIdentityForMatch_ACU } from '../runtime/chat-operation-scope';
 import { applyTemplateScopeForCurrentChat_ACU } from '../settings/settings-service';
 import {
   attachSeedRowsToCurrentDataFromGuide_ACU,
@@ -577,6 +577,14 @@ async function loadOrCreateJsonTableFromChatHistoryCore_ACU(
 ): Promise<JsonTableLoadResult_ACU> {
   const chat = getChatArray_ACU();
   const initialScope = captureChatOperationScope_ACU(chat, getCurrentIsolationKey_ACU());
+  const normalizedHostId = initialScope.storageIdentity && initialScope.storageIdentity !== '__host_without_chat_id__'
+    ? normalizeChatIdentityForMatch_ACU(initialScope.storageIdentity)
+    : '';
+  const normalizedRuntimeId = normalizeChatIdentityForMatch_ACU(initialScope.chatKey);
+  if (normalizedHostId && normalizedRuntimeId && normalizedHostId !== normalizedRuntimeId) {
+    logDebug_ACU(`[TableService] 加载入口检测到宿主聊天标识("${normalizedHostId}")与运行时标识("${normalizedRuntimeId}")不一致，跳过本次加载以避免半切换串写。`);
+    return { loaded: false, source: 'empty', scopeChanged: true };
+  }
   const isScopeCurrent = (): boolean => {
     const liveChat = getChatArray_ACU();
     return liveChat === chat

@@ -87,6 +87,17 @@ describe('rebuildCurrentSummaryVectorIndexNow_ACU', () => {
     expect(h.rebuild).not.toHaveBeenCalled();
   });
 
+  it('载入返回 scopeChanged 时立即中止重建，即使期间内存表已被新聊天填充也不跨聊天写入', async () => {
+    h.data = null;
+    h.load.mockImplementationOnce(async () => {
+      h.data = { sheet_summary: { name: '纪要表', content: [['row_id', '纪要'], ['1', '新聊天内容']] } };
+      return { loaded: false, source: 'empty', scopeChanged: true };
+    });
+    await expect(rebuildCurrentSummaryVectorIndexNow_ACU()).rejects.toThrow('聊天已切换');
+    expect(h.rebuild).not.toHaveBeenCalled();
+    expect(h.updateLorebook).not.toHaveBeenCalled();
+  });
+
   it('镜像跳过或失败时不刷新世界书', async () => {
     h.rebuild.mockResolvedValue({ success: false, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, reason: 'unsupported_replay_base', errors: ['表格基底不是 full checkpoint。'] });
     const result = await rebuildCurrentSummaryVectorIndexNow_ACU();
