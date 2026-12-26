@@ -4872,12 +4872,14 @@ function hasPluginTableRecordsBeforeIndex_ACU(
     return false;
 }
 
+let lastManualRefillRetainedArchiveRows_ACU = false;
+
 async function clearManualRefillSheetDataInRangeCore_ACU(
     targetMessageIndices: number[],
     targetSheetKeys: string[] | null = null,
     operationScope?: ChatOperationScopeSnapshot_ACU,
-    options?: { onArchiveRowsRetained?: () => void },
 ): Promise<number> {
+    lastManualRefillRetainedArchiveRows_ACU = false;
     if (!targetMessageIndices || targetMessageIndices.length === 0) return 0;
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填范围清理必须指定目标表。');
@@ -5071,7 +5073,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             normalizedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
             await saveChatToHostStrict_ACU();
             if (retainedArchiveRows) {
-                options?.onArchiveRowsRetained?.();
+                lastManualRefillRetainedArchiveRows_ACU = true;
             }
             logDebug_ACU(`[手动重填预清理] 共清理 ${clearedCount} 条消息的选中表范围内旧数据，聊天已严格保存。`);
         }
@@ -5092,7 +5094,6 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
 export async function clearManualRefillSheetDataInRange_ACU(
     targetMessageIndices: number[],
     targetSheetKeys: string[] | null = null,
-    options?: { onArchiveRowsRetained?: () => void },
 ): Promise<number> {
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填范围清理必须指定目标表。');
@@ -5111,9 +5112,14 @@ export async function clearManualRefillSheetDataInRange_ACU(
         if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
             throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
         }
-        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope, options);
+        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope);
     });
 }
+(clearManualRefillSheetDataInRange_ACU as { consumeLastRetainedArchiveRows?: () => boolean }).consumeLastRetainedArchiveRows = (): boolean => {
+    const retained = lastManualRefillRetainedArchiveRows_ACU;
+    lastManualRefillRetainedArchiveRows_ACU = false;
+    return retained;
+};
 
 function purgeTargetSheetKeysFromMessage_ACU(msg: any, targetSheetKeys: string[], _messageIndex: number): boolean {
     return purgeSheetKeysFromMessage_ACU(msg, targetSheetKeys);

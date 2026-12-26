@@ -8933,11 +8933,10 @@ export async function orchestrateManualUpdate_ACU(
                     currentIsolationKey,
                 );
                 refillCleanupStarted = true;
-                await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, {
-                    onArchiveRowsRetained: () => {
-                        retainedArchiveRowsDueToUnreadablePreRange = true;
-                    },
-                });
+                await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys);
+                if ((clearManualRefillSheetDataInRange_ACU as { consumeLastRetainedArchiveRows?: () => boolean }).consumeLastRetainedArchiveRows?.()) {
+                    retainedArchiveRowsDueToUnreadablePreRange = true;
+                }
             } catch (error: any) {
                 logError_ACU('[Manual Refill] 清理本次范围内选中表旧数据失败:', error);
                 const failureError = error?.message || '手动重填清理本次范围内选中表旧数据失败。';
@@ -8969,8 +8968,13 @@ export async function orchestrateManualUpdate_ACU(
             }
 
             if (!boundaryPlan && refillCleanupIndices.length > 0) {
-                const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(getChatArray_ACU(), currentIsolationKey);
-                if (fullIndexAfterCleanup === refillCleanupIndices[0]) {
+                const liveChatAfterCleanup = getChatArray_ACU();
+                const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(liveChatAfterCleanup, currentIsolationKey);
+                const fullTagAfterCleanup = fullIndexAfterCleanup >= 0
+                    ? readIsolatedTagData_ACU(liveChatAfterCleanup?.[fullIndexAfterCleanup], currentIsolationKey)
+                    : null;
+                if (fullIndexAfterCleanup === refillCleanupIndices[0]
+                    && fullTagAfterCleanup?.storageFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive') {
                     for (const group of Object.values(updateGroups)) {
                         group.mergeBaseMaxMessageIndex = fullIndexAfterCleanup;
                     }
