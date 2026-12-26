@@ -7661,7 +7661,8 @@ async function ensureManualRefillAnchorHealth_ACU(
 
         // 已有 checkpoint 锚点：
         // 1) 若仅剩模板空根且阻挡了带数据/不可还原旧备份，也须进入用户选择（还原旧备份 / 全部从空白开始 / 取消）；
-        if (hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey)) {
+        //    若当前回放起点是过渡存档（非模板空根），交由后续严格校验/自动建档处理，不多弹三选一。
+        if (!resolveV2ReplayRoot_ACU(chat, isolationKey).transitionRef && hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey)) {
             const backupEligibility = evaluateRecoveryBackupRestoreEligibility_ACU(chat, isolationKey);
             if (backupEligibility.hasAnyBackupEvidence && backupEligibility.blockedReasonCode !== 'existing_active_base') {
                 return 'V2 orchestrateManualUpdate:anchor_preflight 检测到当前表格为空（仅含模板空根）且留有旧备份，需由用户选择处理方式。';
@@ -8933,9 +8934,19 @@ export async function orchestrateManualUpdate_ACU(
                     currentIsolationKey,
                 );
                 refillCleanupStarted = true;
-                await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys);
-                if ((clearManualRefillSheetDataInRange_ACU as { consumeLastRetainedArchiveRows?: () => boolean }).consumeLastRetainedArchiveRows?.()) {
-                    retainedArchiveRowsDueToUnreadablePreRange = true;
+                const liveChatBeforeCleanup = getChatArray_ACU();
+                const hasCurrentTableArchiveInRange = refillCleanupIndices.some((index) => {
+                    const tag = readIsolatedTagData_ACU(liveChatBeforeCleanup?.[index], currentIsolationKey);
+                    return tag?.storageFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive';
+                });
+                if (hasCurrentTableArchiveInRange) {
+                    const cleanupOutcome: { retainedArchiveRows?: boolean } = {};
+                    await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, cleanupOutcome);
+                    if (cleanupOutcome.retainedArchiveRows) {
+                        retainedArchiveRowsDueToUnreadablePreRange = true;
+                    }
+                } else {
+                    await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys);
                 }
             } catch (error: any) {
                 logError_ACU('[Manual Refill] 清理本次范围内选中表旧数据失败:', error);

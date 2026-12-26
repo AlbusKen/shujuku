@@ -1785,7 +1785,11 @@ function archiveSameFloorTransitionCheckpoints_ACU(
   delete tagData.spv79TransitionCheckpoint;
 }
 
-function getOrInitV2Frame_ACU(isolatedData: Record<string, any>, isolationKey: string): TableStorageFrameV2_ACU {
+function getOrInitV2Frame_ACU(
+  isolatedData: Record<string, any>,
+  isolationKey: string,
+  sourceMessageIndex: number | null = null,
+): TableStorageFrameV2_ACU {
   const tagData = isolatedData[isolationKey];
   if (isV2TagData_ACU(tagData)) {
     return tagData.storageFrame;
@@ -1824,8 +1828,8 @@ function getOrInitV2Frame_ACU(isolatedData: Record<string, any>, isolationKey: s
         version: 1,
         createdAt: Date.now(),
         recoveryKind: 'current_table_archive',
-        sourceMessageIndex: null,
-        rawIsolatedData: deepClone_ACU(tagData.storageFrame),
+        sourceMessageIndex,
+        storageFrame: deepClone_ACU(tagData.storageFrame) as TableStorageFrameV2_ACU,
       });
     }
   }
@@ -4184,7 +4188,7 @@ async function persistTableMutationLogV2Core_ACU(
     : null;
   const isolatedData = replacementIsolatedDataByMessageIndex.get(target.index)
     ?? cloneIsolatedData_ACU(target.message) as Record<string, any>;
-  const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey);
+  const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey, target.index);
   const currentWriteSet = options.writeSet ?? options.transactionContext?.writeSet;
   const revisionWriteSet = options.revisionWriteSet;
   const requestedBaseRevision = options.baseRevision !== undefined
@@ -4257,7 +4261,7 @@ async function persistTableMutationLogV2Core_ACU(
     if (latestFullCheckpoint.index !== target.index) {
       // 既有 full 在更早楼层：锚点必须落在那层（回放根），而不是当前目标层。
       const rootIsolatedData = cloneIsolatedData_ACU(latestFullCheckpoint.message) as Record<string, any>;
-      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey);
+      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey, latestFullCheckpoint.index);
       const rootWrite = writeSheetAnchorCheckpointsToFrame_ACU(
         rootFrame,
         anchorData.bySheetKey,
@@ -4926,7 +4930,7 @@ async function persistTableMutationLogBatchV2Core_ACU(
         return { saved: false, error: `V2 batch 收敛缺少既有 full checkpoint 根消息（index=${latestCheckpoint.index}），已拒绝。` };
       }
       const rootIsolatedData = cloneIsolatedData_ACU(rootMessage) as Record<string, any>;
-      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey);
+      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey, latestCheckpoint.index);
       const rootWrite = writeSheetAnchorCheckpointsToFrame_ACU(
         rootFrame,
         anchorData.bySheetKey,
@@ -5145,7 +5149,7 @@ async function persistTableSheetCheckpointV2Core_ACU(
   }
 
   const isolatedData = cloneIsolatedData_ACU(target.message) as Record<string, any>;
-  const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey);
+  const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey, target.index);
   const conflictingEntry = (frame.logEntries || []).find(entry => logEntryConflictsWithSheetCheckpoint_ACU(entry, options.sheetKey));
   if (conflictingEntry) {
     return {
@@ -5998,7 +6002,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         }
 
         const isolatedData = cloneIsolatedData_ACU(target.message) as Record<string, any>;
-        const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey);
+        const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey, target.index);
         archiveSameFloorTransitionCheckpoints_ACU(isolatedData[isolationKey], target.index, createdAt);
         frame.checkpoint = checkpointResult.checkpoint;
         frame.perSheetCheckpoints = Object.fromEntries(initialSheetCheckpoints.map(checkpoint => [checkpoint.sheetKey, checkpoint]));
@@ -6123,7 +6127,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     let isolatedData = cloneIsolatedData_ACU(target.message) as Record<string, any>;
     // 缺 frame 时由 getOrInitV2Frame_ACU 初始化空 frame（version:2, logEntries:[]），
     // 保留既有 summaryVectorIndexState / summaryVectorIndexManifest。
-    const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey);
+    const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey, target.index);
     if (!isV2TagData_ACU(isolatedData[isolationKey])) {
       throw new Error('目标 V2 storage frame 在模板提交准备期间发生变化。');
     }
@@ -6213,7 +6217,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       const rootIsolatedData = latestFullCheckpoint.index === target.index
         ? isolatedData
         : cloneIsolatedData_ACU(chat[latestFullCheckpoint.index]) as Record<string, any>;
-      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey);
+      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey, latestFullCheckpoint.index);
       const rootWrite = writeSheetAnchorCheckpointsToFrame_ACU(
         rootFrame,
         anchorData.bySheetKey,
