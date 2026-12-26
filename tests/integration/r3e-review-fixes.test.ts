@@ -48,7 +48,9 @@ const h = vi.hoisted(() => {
     } as Record<string, any>,
   };
   const saveChatToHostStrict = vi.fn(async () => undefined);
-  const callCustomOpenAI = vi.fn(async () => '<tableEdit><!--\n--></tableEdit>');
+  const callCustomOpenAI = vi.fn(async (
+    _input: { messagesText: string; tableDataText: string }, _signal: unknown, _options: { targetSheetKeys: string[] },
+  ) => '<tableEdit><!--\n--></tableEdit>');
   return { state, saveChatToHostStrict, callCustomOpenAI };
 });
 
@@ -133,7 +135,7 @@ vi.mock('../../src/service/ai/prompt-builder', async (importOriginal) => {
   return {
     ...actual,
     prepareAIInput_ACU: vi.fn(actual.prepareAIInput_ACU),
-    callCustomOpenAI_ACU: () => h.callCustomOpenAI(),
+    callCustomOpenAI_ACU: h.callCustomOpenAI,
   };
 });
 
@@ -388,7 +390,7 @@ async function setup(mode: 'native' | 'sqlite', bag: ReturnType<typeof inventory
   return data;
 }
 
-async function readDiskData() {
+async function coldReplay() {
   expect(h.saveChatToHostStrict).toHaveBeenCalled();
   disposeStorageProvider();
   clearLiveReplayCache_ACU();
@@ -396,7 +398,11 @@ async function readDiskData() {
   const replay = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
     updateRuntimeState: false, compatibilityMode: 'disabled',
   });
-  const data = replay!.data as Record<string, any>;
+  return replay!.data as Record<string, any>;
+}
+
+async function readDiskData() {
+  const data = await coldReplay();
   expect(data.sheet_status.content).toEqual([['row_id', '名称'], ...sideRows]);
   return data;
 }
@@ -598,26 +604,29 @@ describe('R3F 多组手动重填', () => {
   const tag = () => h.state.chat[root].TavernDB_ACU_IsolatedData[''];
   const rows = (key: string, floors: number[]) => [header, ...floors.map((n, i) => [String(i + 1), `${key}-${n}`])];
 
-  async function grouped(mode: 'native' | 'sqlite', count: number, concurrency: number, floors = 4) {
-    resetAll(mode, 1);
+  async function grouped(mode: 'native' | 'sqlite', count: number, concurrency: number, floors = 4,
+    layout: '跨根' | '全选' | '首楼存档' = '跨根', batchSize = 1) {
+    resetAll(mode, batchSize);
     h.state.settings.manualUpdateContextDepth = floors;
     h.state.settings.maxConcurrentGroups = concurrency;
     const targets = keys.slice(0, count);
     const data: Record<string, any> = { mate: { type: 'chatSheets', version: 1 } };
     targets.forEach((key, i) => {
-      data[key] = makeSheet(key, ['琥珀', '蓝宝石', '珊瑚'][i], old, i, { batchSize: 1, groupId: i + 1 });
+      data[key] = makeSheet(key, ['琥珀', '蓝宝石', '珊瑚'][i], old, i, { batchSize, groupId: i + 1 });
     });
-    data.sheet_status = makeSheet('sheet_status', '状态', sideRows, count);
+    if (layout !== '全选') data.sheet_status = makeSheet('sheet_status', '状态', sideRows, count);
+    const sheetKeys = Object.keys(data).filter(key => key.startsWith('sheet_'));
     const template = structuredClone(data);
-    for (const key of [...targets, 'sheet_status']) template[key].content.length = 1;
+    for (const key of sheetKeys) template[key].content.length = 1;
     h.state.tableTemplate = JSON.stringify(template);
     setChatSheetGuideDataForIsolationKey_ACU('', structuredClone(template), {
       reason: 'init', syncTemplateScope: true, templateSource: structuredClone(template),
     });
     h.state.chat = Array.from({ length: floors }, (_, i) => makeAiMsg(`第${i + 1}楼`));
     expect((await persistFloor({
-      targetMessageIndex: root, afterData: data, operations: [],
-      filledSheetKeys: ['sheet_status'], changedSheetKeys: ['sheet_status'], rev: 'full',
+      targetMessageIndex: layout === '首楼存档' ? 0 : root, afterData: data, operations: [],
+      filledSheetKeys: data.sheet_status ? ['sheet_status'] : targets,
+      changedSheetKeys: data.sheet_status ? ['sheet_status'] : targets, rev: 'full',
     })).saved).toBe(true);
     async function reload(saved: Record<string, any>) {
       h.state.currentJsonTableData = structuredClone(saved);
@@ -632,10 +641,9 @@ describe('R3F 多组手动重填', () => {
     vi.mocked(loadAllChatMessages_ACU).mockClear();
     const calls: string[] = [];
     function answer(intercept?: (key: string, floor: number) => string | undefined) {
-      h.callCustomOpenAI.mockImplementation(async () => {
-        const [messages, , sheets] = vi.mocked(prepareAIInput_ACU).mock.calls.at(-1)!;
-        const key = sheets![0];
-        const floor = Number(messages.at(-1)!.mes.match(/\d+/)![0]);
+      h.callCustomOpenAI.mockImplementation(async ({ messagesText }, _, { targetSheetKeys }) => {
+        const key = targetSheetKeys[0];
+        const floor = Number(messagesText.match(/\d+(?=楼)/g)!.at(-1));
         const value = `${key}-${floor}`;
         calls.push(value);
         return intercept?.(key, floor) ?? edit(mode === 'sqlite'
@@ -644,10 +652,11 @@ describe('R3F 多组手动重填', () => {
       });
     }
     answer();
-    const run = (resumeSession = false) => orchestrateManualUpdate_ACU(
-      targets, processUpdates_ACU, async () => { await refreshMergedDataAndNotify_ACU(); },
-      { clearBeforeUpdate: true, resumeSession, executionSnapshot: { sheetKeys: [...targets, 'sheet_status'] } },
-    );
+    const run = (resumeSession = false, onProgress?: (event: { phase: string }) => void) =>
+      orchestrateManualUpdate_ACU(
+        targets, processUpdates_ACU, async () => { await refreshMergedDataAndNotify_ACU(); },
+        { clearBeforeUpdate: true, resumeSession, executionSnapshot: { sheetKeys }, onProgress },
+      );
     return { targets, calls, answer, run, reload };
   }
 
@@ -655,6 +664,109 @@ describe('R3F 多组手动重填', () => {
     h.state.wasStoppedByUser = true;
     throw new DOMException('停止', 'AbortError');
   }
+
+  describe('R3G 不走暂存的多组重填', () => {
+    const floors = [1, 2, 3, 4, 5];
+
+    async function startRefill({ run, targets }: Awaited<ReturnType<typeof grouped>>) {
+      const contents = () => targets.map(key => structuredClone(h.state.currentJsonTableData![key].content));
+      expect(contents()).toEqual(targets.map(() => [header, ...old]));
+      // 外层第一个 preparing 位于预清理及 reload 之后、第一次有界回放之前。
+      let afterReload: string[][][] | undefined;
+      const result = await run(false, event => {
+        if (event.phase === 'preparing') afterReload ??= contents();
+      });
+      expect(result.success, result.error).toBe(true);
+      expect(afterReload).toEqual(targets.map(() => [header]));
+    }
+
+    function checkPrompts(targets: string[]) {
+      for (const [{ tableDataText, messagesText }, , { targetSheetKeys }] of h.callCustomOpenAI.mock.calls) {
+        const first = Number(messagesText.match(/\d+(?=楼)/)![0]);
+        expect(tableDataText).not.toContain('旧数据');
+        expect(tableDataText).not.toContain('失败内容');
+        for (const key of targets) {
+          for (const n of floors) {
+            if (!targetSheetKeys.includes(key) || n >= first) expect(tableDataText).not.toContain(`${key}-${n}`);
+          }
+        }
+      }
+    }
+
+    async function checkFinal(targets: string[], expectedFloors = floors) {
+      h.state.currentJsonTableData = null;
+      const saved = await coldReplay();
+      const counts = targets.map(key => saved[key].content.length - 1).join('/');
+      for (const key of targets) expect(saved[key].content, `冷回放行数 ${counts}`).toEqual(rows(key, expectedFloors));
+      expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
+      return saved;
+    }
+
+    for (const mode of ['native', 'sqlite'] as const) {
+      for (const batch of [1, 2]) {
+        it.each([[2, 1], [2, 2], [3, 1], [3, 2]])(`${mode} 全选 %i 组并发 %i 每批 ${batch} 楼`, async (count, concurrency) => {
+          const task = await grouped(mode, count, concurrency, 5, '全选', batch);
+          const { targets, calls } = task;
+          await startRefill(task);
+          const ends = batch === 1 ? floors : [2, 4, 5];
+          expect(calls.sort()).toEqual(targets.flatMap(key => ends.map(n => `${key}-${n}`)).sort());
+          checkPrompts(targets);
+          await checkFinal(targets, ends);
+        });
+      }
+
+      it(`${mode} 存档在首楼，旁表原样保留`, async () => {
+        const task = await grouped(mode, 2, 1, 5, '首楼存档');
+        const { targets } = task;
+        await startRefill(task);
+        checkPrompts(targets);
+        const saved = await checkFinal(targets);
+        expect(saved.sheet_status.content).toEqual([header, ...sideRows]);
+      });
+
+      it.each([0, 1])(`${mode} 全选，组索引 %i 中途停止后冷启动续跑`, async index => {
+        const { targets, calls, answer, run, reload } = await grouped(mode, 2, 1, 5, '全选');
+        answer((key, floor) => {
+          if (key === targets[index] && floor === 3) stop();
+        });
+        const stopped = await run();
+        expect(stopped.success).toBe(false);
+        expect(stopped.committedBucketCount, stopped.error).toBe(index * 5 + 2);
+        h.state.currentJsonTableData = null;
+        const saved = await coldReplay();
+        for (const [i, key] of targets.entries()) {
+          expect(saved[key].content).toEqual(rows(key, i < index ? floors : i === index ? [1, 2] : []));
+        }
+        await reload(saved);
+        h.state.wasStoppedByUser = false;
+        calls.length = 0;
+        answer();
+        const resumed = await run(true);
+        expect(resumed.success, resumed.error).toBe(true);
+        expect(resumed.resumedFromSession).toBe(true);
+        expect(calls).toEqual(targets.flatMap(key => floors.map(n => `${key}-${n}`)).slice(index * 5 + 2));
+        checkPrompts(targets);
+        await checkFinal(targets);
+      });
+
+      it.each(['格式错误', '越权'])(`${mode} 第二组首次响应%s，拒绝后重试不污染任一组`, async reason => {
+        const { targets, calls, answer, run } = await grouped(mode, 2, 1, 5, '全选');
+        answer((key, floor) => {
+          if (key !== targets[1] || floor !== 3 || calls.length !== 8) return;
+          if (reason === '格式错误') return '失败内容：缺少表格编辑标签';
+          // SQLite 会保留混合响应中合法的语句；只返回越权语句，触发整批拒绝重试。
+          return edit(mode === 'sqlite'
+            ? `INSERT INTO sheet_amber(name) VALUES ('失败内容');`
+            : `insertRow(1, {"0":"失败内容"})\ninsertRow(0, {"0":"失败内容"})`);
+        });
+        const result = await run();
+        expect(result.success, result.error).toBe(true);
+        expect(calls).toEqual(targets.flatMap((key, i) => (i ? [1, 2, 3, 3, 4, 5] : floors).map(n => `${key}-${n}`)));
+        checkPrompts(targets);
+        await checkFinal(targets);
+      });
+    }
+  });
 
   it.each(['未传会话却新增会话', '已传会话却改其他字段', '已传会话却改会话内容'])('汇合拒绝：%s', async scenario => {
     const { targets } = await grouped('native', 2, 1);
