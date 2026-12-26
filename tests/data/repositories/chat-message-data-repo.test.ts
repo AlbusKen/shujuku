@@ -1643,6 +1643,36 @@ describe('purgeManualRefillIncrementalSheetKeysFromMessage_ACU', () => {
     expect(aliases.sqlTableNames).not.toContain('zhujuexinxi');
   });
 
+  it('重填按当前名称区分独立表，保留其带键 SQL，仍清理已退役和当前同名的两代键', () => {
+    const current = {
+      sheet_original: { name: 'B' },
+      sheet_recreated: { name: 'A' },
+      sheet_same: { name: 'B' },
+    };
+    const insert = {
+      kind: 'sql_sheet_batch', sheetKey: 'sheet_recreated', tableName: 'a',
+      statements: ['INSERT INTO a (row_id) VALUES (1)'],
+    };
+    const frame = {
+      version: 2,
+      checkpoint: { kind: 'full', data: {
+        sheet_original: { name: 'A' },
+        sheet_old: { name: 'B' },
+      } },
+      logEntries: [{ operations: [insert], patches: [insert] }],
+    };
+    const msg = { is_user: false, TavernDB_ACU_IsolatedData: { tag1: { storageFrame: frame } } };
+    const aliases = collectSheetIdentityAliasesForPurge_ACU([msg], 'tag1', ['sheet_original'], current);
+    expect(aliases.sheetKeys).toEqual(['sheet_old', 'sheet_original', 'sheet_same']);
+    expect(aliases.sqlTableNames).toContain('a');
+    expect(purgeSheetKeysFromMessageForIsolation_ACU(
+      msg, 'tag1', aliases.sheetKeys, aliases.sqlTableNames, aliases.independentSheetKeys,
+    )).toBe(true);
+    expect(msg.TavernDB_ACU_IsolatedData.tag1.storageFrame.logEntries).toEqual([
+      { operations: [insert], patches: [insert] },
+    ]);
+  });
+
   it('SQL 模式增量预清理遇到无法识别的 sql_batch 语句时保留原 operation', () => {
     const msg: any = {
       TavernDB_ACU_IsolatedData: {

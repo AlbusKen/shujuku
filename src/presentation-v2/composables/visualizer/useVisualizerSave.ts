@@ -60,6 +60,7 @@ import {
   materializeDataFromSheetGuide_ACU,
   sanitizeTemplateSnapshotForChat_ACU,
 } from '../../../service/template/chat-scope';
+import { stripConflictingTableAliasesForTemplate_ACU } from '../../../service/template/chat-template-reconciler';
 import { projectV2ReplayDataForDisplay_ACU } from '../../../service/runtime/v2-display-projection';
 import { generateDDL, validateDDLTextAgainstHeaders_ACU } from '../../../data/sqlite/schema-mapper';
 import {
@@ -1275,6 +1276,9 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
         renumberOrder: false,
         applySpecialIndex: false,
       });
+      // 旧名已被另一张表占用时，原表须在新表 introduction 之前更新身份。
+      // 同批 rebase 会先于 introduction 回放，单独的 meta_update 日志则在其后。
+      const sanitizedAliasKeys = stripConflictingTableAliasesForTemplate_ACU(orderedData as TableDataObject_ACU);
       const changes = classifyVisualizerTemplateChanges_ACU(
         visualizer.templateBaseData,
         orderedData,
@@ -1316,7 +1320,7 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
       );
       let baseRevision = captureTemplateBaseRevision();
       let schemaOperations: any[] = [];
-      const rebaseSheetKeys = new Set<string>();
+      const rebaseSheetKeys = new Set(sanitizedAliasKeys);
       if (changes.schemaChangedSheetKeys.length > 0 && visualizer.templateBaseData) {
         const preflightSnapshot = {
           tempData: cloneData(visualizer.tempData),
@@ -1506,6 +1510,15 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
       }
       const preparation = prepareTemplateSheetsForCommit_ACU(orderedData, changedSheetKeys);
       const templateScopeSource = cloneData(orderedData);
+      // 整表 rebase 保存当前行；聊天模板用于重填时建根，只能继承指导表的种子行。
+      // 同时删表时，提交层还会用 templateSource 构造完整存档，不能在此裁掉其数据。
+      if (sanitizedAliasKeys.size && !deletedSheetKeys.length) {
+        for (const key of sanitizedAliasKeys) {
+          // 分次保存时上次聊天模板已含运行时行，不得再从它把这些行推断成种子。
+          if (existingGuide?.[key] && !Array.isArray(existingGuide[key].seedRows)) delete guideData[key].seedRows;
+          templateScopeSource[key].content = [templateScopeSource[key].content[0], ...(guideData[key]?.seedRows || [])];
+        }
+      }
       const schemaOperationBySheetKey = new Map(schemaOperations.map(operation => [operation.sheetKey, operation]));
       const sheetChanges = changedSheetKeys.map(sheetKey => {
         if (changes.addedSheetKeys.includes(sheetKey)) {
@@ -1767,6 +1780,13 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
       try {
         (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
       } catch {}
+      // markSaved 从工作副本建立下次保存的基线，不能把已经清除的旧名带回去。
+      for (const key of sanitizedAliasKeys) {
+        const source = visualizer.tempData?.[key]?.sourceData;
+        if (!source) continue;
+        if (orderedData[key].sourceData.tableAliases) source.tableAliases = orderedData[key].sourceData.tableAliases;
+        else delete source.tableAliases;
+      }
       if (lockSaveFailed && (visualizer.lockDirty || visualizer.pendingLockChanges.length > 0)) {
         visualizer.markTemplateSavedWithPendingLocks();
       } else {

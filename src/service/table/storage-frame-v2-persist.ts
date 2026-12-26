@@ -518,6 +518,7 @@ function buildReplacementPurgedIsolatedDataOverrides_ACU(
       tagData.storageFrame,
       new Set(aliases.sheetKeys),
       aliases.sqlTableNames,
+      aliases.independentSheetKeys,
     )) {
       overrides.set(messageIndex, nextIsolatedData);
     }
@@ -572,6 +573,7 @@ function removeFailingOperationFromFrame_ACU(
   failure: { seq: number; operationIndex: number; kind: string; failingStatementIndex: number | null },
   targetSheetKeySet: ReadonlySet<string>,
   targetSqlTableNames: ReadonlySet<string>,
+  independentSheetKeys?: ReadonlySet<string>,
 ): boolean {
   if (!isObjectRecord_ACU(frame) || !Array.isArray(frame.logEntries)) return false;
   const entryIdx = frame.logEntries.findIndex(
@@ -613,7 +615,7 @@ function removeFailingOperationFromFrame_ACU(
     const single = { ...op, statements: [statements[badIndex]] };
     const owned = op.kind === 'sql_sheet_batch'
       ? (typeof op.sheetKey === 'string' && sheetKeySet.has(op.sheetKey))
-        || purgeSqlSheetBatchOperationV2_ACU(single, effectiveSqlTableNames).changed
+        || purgeSqlSheetBatchOperationV2_ACU(single, effectiveSqlTableNames, independentSheetKeys).changed
       : purgeSqlBatchOperationV2_ACU(single, effectiveSqlTableNames).changed;
     if (!owned) return false;
     if (statements.length === 1) operations.splice(index, 1);
@@ -622,7 +624,7 @@ function removeFailingOperationFromFrame_ACU(
       if (Array.isArray(op.params)) op.params.splice(badIndex, 1);
     }
   } else if (isPatch) {
-    const purged = purgePatchArrayV2_ACU([op], sheetKeySet, effectiveSqlTableNames);
+    const purged = purgePatchArrayV2_ACU([op], sheetKeySet, effectiveSqlTableNames, independentSheetKeys);
     if (!purged.changed) return false;
     if (Array.isArray(purged.value) && purged.value.length) operations[index] = purged.value[0];
     else operations.splice(index, 1);
@@ -739,6 +741,7 @@ export async function buildUnreadableOnlyPurgedIsolatedDataOverrides_ACU(
         },
         targetSheetKeySet,
         targetSqlTableNames,
+        aliases.independentSheetKeys,
       );
       if (!removed) return overrides;
       overrides.set(failurePoint.messageIndex, nextIsolatedData);
@@ -6096,6 +6099,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     const rebaseSheets = new Map<string, Sheet_ACU>();
     const revealSheets = new Map<string, Sheet_ACU>();
     const hideSheetKeys = new Set<string>();
+    const targetNames = new Map<string, string>();
     let removedNullRowCount = 0;
     for (const change of requestedChanges) {
       if (change.kind === 'hide') {
@@ -6103,6 +6107,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         continue;
       }
       const targetSheetData = deepClone_ACU(change.kind === 'operations' ? change.targetSheetData : change.sheetData);
+      targetNames.set(change.sheetKey, targetSheetData.name);
       // introduction 允许两种形态：header-only 空壳（首次填表前可改结构），
       // 或模板自带数据的整表（作者已定义初始格式，引入时即落盘）。
       if (change.kind === 'introduction' && !Array.isArray(targetSheetData.content?.[0])) {
@@ -6165,7 +6170,8 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         const activeDifferentNameKeys: string[] = [];
         for (const [activeKey, activeSheet] of Object.entries(activeReplay.data)) {
           if (!activeKey.startsWith('sheet_') || activeKey === change.sheetKey || !isObjectRecord_ACU(activeSheet)) continue;
-          const activeCanonicalName = canonicalizeDisplayName_ACU((activeSheet as Sheet_ACU).name);
+          // 同批改名后，不能再把改名前的表当成新表的历史来源。
+          const activeCanonicalName = canonicalizeDisplayName_ACU(targetNames.get(activeKey) ?? (activeSheet as Sheet_ACU).name);
           if (!incomingCanonicalName || activeCanonicalName !== incomingCanonicalName) {
             activeDifferentNameKeys.push(activeKey);
           }
