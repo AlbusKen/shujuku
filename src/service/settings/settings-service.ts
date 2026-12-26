@@ -28,7 +28,7 @@ import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
 import { isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
 import {
-    configIdbCacheLoaded_ACU, configIdbCacheLoadingPromise_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU,
+    configIdbCacheLoaded_ACU, configIdbCacheLoadingPromise_ACU, configIdbRebuilt_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU,
     initTavernSettingsBridge_ACU, isConfigIdbCacheLoadFailed_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU,
     markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU,
     retryConfigIdbCacheLoad_ACU, setConfigBackendStaleHandler_ACU, setConfigIdbStatusHandlers_ACU, _set_pendingSettingsReloadFromIdb_ACU,
@@ -791,7 +791,8 @@ function checkSettingsWriteGate_ACU(options: { triggerRetry?: boolean } = {}): S
           logError_ACU('Failed to probe config storage before first write:', error);
           return { saved: false, storageType: 'memory', code: 'storage_error', error: '保存设置时发生浏览器存储错误。' };
       }
-      const gate = evaluateFirstWriteServerGate_ACU(store?.getTavernItem
+      // 完好副本沿用合并读取，仍能发现加载后才出现的本地设置；重建后只核对酒馆。
+      const gate = evaluateFirstWriteServerGate_ACU(store?.getTavernItem && configIdbRebuilt_ACU
           ? { _isTavern: store._isTavern, getItem: store.getTavernItem } : store);
       if ('code' in gate) {
           if (gate.driftDetected) {
@@ -1044,7 +1045,8 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           ? legacyTemplateRaw.trim().length > 0
           : Boolean(legacyTemplateRaw && String(legacyTemplateRaw).trim().length > 0);
       let didLegacyMigration = false;
-      const onlyLocal = (key: string) => loadBackend === 'tavern' && typeof store?.getTavernItem === 'function' && store.getTavernItem(key) == null;
+      const onlyLocal = (key: string) => loadBackend === 'tavern' && typeof store?.getTavernItem === 'function'
+          && configIdbRebuilt_ACU && store.getTavernItem(key) == null;
       if (
           !globalMeta_ACU.migratedLegacySingleStore
           && !legacySettingsUnreadable

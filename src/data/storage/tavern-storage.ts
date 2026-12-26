@@ -374,6 +374,8 @@ const configIdbPendingSyncKeys_ACU = new Set<string>();
 // 等待确认期间，下一次读取也可能失败。保留历次已抢救值，不向普通配置读取暴露部分结果。
 const configIdbRescued_ACU = new Map<string, any>();
 export let configIdbCacheLoaded_ACU = false;
+// 仅本页成功重建过的副本可能包含刚抢救的值；正常打开和重试读取成功都不置位。
+export let configIdbRebuilt_ACU = false;
 export let configIdbCacheLoadingPromise_ACU: Promise<void> | null = null;
 export let configIdbCacheLoadFailed_ACU = false;
 export let configIdbCacheLastError_ACU: { stage: 'idb_open' | 'idb_cursor'; causeName?: string } | null = null;
@@ -596,6 +598,7 @@ async function refillConfigIdb_ACU(entries: Map<string, any>): Promise<void> {
     }
     await readConfigIdbCache_ACU();
     if (configIdbCacheLoadFailed_ACU) throw new Error('IndexedDB reload failed');
+    configIdbRebuilt_ACU = true;
     _configIdbStatusHandlers_ACU?.onRebuilt?.();
 }
 
@@ -740,7 +743,7 @@ export function getConfigStorage_ACU(): any {
         return ns && Object.prototype.hasOwnProperty.call(ns, key) ? ns[key] : missing;
     };
     const storage: any = {
-        // 首写核对只关心酒馆中的记录，不能把本地抢救值误认为酒馆已回填。
+        // 重建判断和重建后的首写核对不能把本地抢救值误认为酒馆已回填。
         getTavernItem: (key: string) => {
             const value = readHost(key);
             return value === missing ? null : value;
@@ -852,6 +855,7 @@ export function _resetTavernStorageState_ACU(): void {
     _configBackendStaleHandler_ACU = null;
     configIdbPromise_ACU = null;
     configIdbCacheLoaded_ACU = false;
+    configIdbRebuilt_ACU = false;
     configIdbCacheLoadingPromise_ACU = null;
     configIdbDeleteRequest_ACU = null;
     configIdbCacheLoadFailed_ACU = false;
