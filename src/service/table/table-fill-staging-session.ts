@@ -1,4 +1,6 @@
 import type { SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
+import type { RuntimeEffectiveSchema_ACU } from '../../data/sqlite/sync-bridge';
+import { getRuntimeEffectiveSchema_ACU } from '../../shared/ddl-utils';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
@@ -154,11 +156,24 @@ export function createTableFillStagingSession_ACU(
           for (const sheetKey of (bucketTargetSheetKeys ?? run.targetSheetKeys)) {
             if (tableData[sheetKey] && typeof tableData[sheetKey] === 'object') {
               if (run.overlay.preBoundaryBaseBySheet?.[sheetKey]) {
-                // SQLite 导出仅含固定元数据，且从物理列重建表头。跨存档补填只取
-                // DML 结果，保留工作视图的显示名、columnIds 和其他存档元数据。
-                const content = tableData[sheetKey].content;
-                content[0] = workingView[sheetKey].content[0];
-                tableData[sheetKey] = { ...workingView[sheetKey], content };
+                // SELECT * 按物理列序导出；建表映射按 DDL 顺序给出唯一的工作视图下标。
+                // 只有两边所有列都已映射时才还原，列不齐时直接沿用 SQLite 的完整导出。
+                const exported = tableData[sheetKey];
+                const schema = getRuntimeEffectiveSchema_ACU(exported) as RuntimeEffectiveSchema_ACU | undefined;
+                const mappings = schema?.columnMap.mappings;
+                const original = workingView[sheetKey];
+                const header = original.content[0];
+                const content = exported.content;
+                if (mappings && mappings.length === header.length && mappings.length === content[0].length) {
+                  content[0] = header;
+                  if (mappings.some(({ sourceIndex }, i) => sourceIndex !== i)) {
+                    for (let i = 1; i < content.length; i++) {
+                      const row = content[i].slice();
+                      mappings.forEach(({ sourceIndex }, j) => { content[i][sourceIndex] = row[j]; });
+                    }
+                  }
+                  tableData[sheetKey] = { ...original, content };
+                }
               }
               targetScopedView[sheetKey] = tableData[sheetKey];
             }

@@ -42,6 +42,7 @@ import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU } from './storage-frame-v2-types';
 import type { ITableStorageProvider, SqlTableApplyScope_ACU, SqlWasmRecoveryOptions_ACU } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
+import { createSheetInsertPlan, type EffectiveDDLColumnMap_ACU } from '../../shared/effective-ddl';
 import { rebindSheetKeysThroughTableAliasesDetailed_ACU, SheetTableAliasResolutionError_ACU } from '../../shared/sql-read-resolver';
 import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { recoverProvisionalBridgeSession_ACU, hasActiveProvisionalBridgeAnywhere_ACU } from './manual-catch-up-provisional-bridge';
@@ -3800,11 +3801,12 @@ async function processGroupedRuntimeChunkCore_ACU(
                 _set_currentJsonTableData_ACU(mergedBatchData);
             }
             const baseSnapshot = JSON.parse(JSON.stringify(mergedBatchData));
+            const bucketSheetKeys = [...new Set(attemptPlannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
             // 存档起步的 detached provider 与提示、执行必须使用同一份结构，不能按当前模板再次建表。
-            const useSnapshotScope = isHistoricalBoundedSqlBucket || (
-                options.commitMode === 'stage_only' && isSqliteMode()
-                && attemptPlannedJobs.some(job => job.group.sheetKeys.some(key => stagingOverlay?.preBoundaryBaseBySheet?.[key]))
-            );
+            const stagedSqlKeys = options.commitMode === 'stage_only' && isSqliteMode()
+                ? bucketSheetKeys.filter(key => stagingOverlay?.preBoundaryBaseBySheet?.[key])
+                : [];
+            const useSnapshotScope = isHistoricalBoundedSqlBucket || stagedSqlKeys.length > 0;
             const bucketSqlApplyScope = useSnapshotScope
                 ? await captureHistoricalSqlApplyScope_ACU(
                     bucketLiveChat,
@@ -3812,13 +3814,23 @@ async function processGroupedRuntimeChunkCore_ACU(
                     baseSnapshot as TableDataObject_ACU,
                 )
                 : executionScope.sqlApplyScope;
+            // 补充别名按 DDL 位置解释模板表头。错序时只调整无行模板，避免把不同物理列
+            // 误注册成彼此的别名；提示和暂存的工作表仍使用存档列序。
+            for (const key of stagedSqlKeys) {
+                const template = bucketSqlApplyScope?.templateData[key];
+                const columnMap = bucketSqlApplyScope?.runtimeSchema?.bySheetKey.get(key)?.columnMap as EffectiveDDLColumnMap_ACU | undefined;
+                if (!template || !('content' in template) || !columnMap) continue;
+                const { mappings } = columnMap;
+                if (mappings.length === template.content[0].length && mappings.some(({ sourceIndex }, i) => sourceIndex !== i)) {
+                    template.content[0] = mappings.map(({ displayName }) => displayName);
+                }
+            }
             const bucketTemplateScope = useSnapshotScope && bucketSqlApplyScope
                 ? intersectTemplateScopeWithHistoricalData_ACU(
                     executionScope.templateScope,
                     bucketSqlApplyScope.templateData,
                 )
                 : executionScope.templateScope;
-            const bucketSheetKeys = [...new Set(attemptPlannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
             const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
                 buildWriteSetForSheetKeys_ACU(bucketSheetKeys, baseSnapshot),
                 { chatKey: executionScope.chatKey, isolationKey: executionScope.isolationKey },
@@ -6960,10 +6972,20 @@ export async function orchestrateManualCatchUp_ACU(
             // 存在 sheet 只证明锚点可见，不证明本轮 bucket 的 operations 真正进入可回放
             // 时间线。对运行时产生的数据内容逐表比对，防止“有表头但本轮数据被最后 checkpoint
             // 跳过”的伪成功。
-            const replayMismatchSheetKeys = selectedSheetKeys.filter(sheetKey =>
-                JSON.stringify(replayData[sheetKey]?.content)
-                !== JSON.stringify((currentJsonTableData_ACU as Record<string, any> | null)?.[sheetKey]?.content),
-            );
+            const replayMismatchSheetKeys = selectedSheetKeys.filter(sheetKey => {
+                const replaySheet = replayData[sheetKey];
+                const current = (currentJsonTableData_ACU as Record<string, any> | null)?.[sheetKey]?.content;
+                let expected = replaySheet.content;
+                // SQLite 导出是物理列序，而存档保留用户列序。只有表头也能逐列还原才换序，
+                // 仍然核对全部行、全部列和行号，不按共同列或子集判断成功。
+                if (stagingRun?.overlay.sheets[sheetKey] && isSqliteMode() && current?.[0]
+                    && !isSameSheetHeader_ACU(expected[0], current[0])) {
+                    const { mappings } = createSheetInsertPlan(replaySheet);
+                    if (mappings.length !== expected[0].length || mappings.length !== current[0].length) return true;
+                    expected = expected.map((row: unknown[]) => mappings.map(({ sourceIndex }) => row[sourceIndex]));
+                }
+                return JSON.stringify(expected) !== JSON.stringify(current);
+            });
             if (replayMismatchSheetKeys.length > 0) {
                 return {
                     error: `V2 replay 与本轮已提交数据不一致：${replayMismatchSheetKeys.join('、')}。`,

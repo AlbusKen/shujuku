@@ -556,3 +556,31 @@ describe('R3E 2：暂存使用工作视图的 SQL 结构', () => {
     expect((await readDisk(later)).content).toEqual([columns, ...oldRows, ['3', '花', '5']]);
   });
 });
+
+describe('R3E 3：SQLite 导出物理列与存档列序不同', () => {
+  it.each(['自动', '追平'] as const)('%s：原有行和新增行都按工作视图列序落盘', async action => {
+    const headers = ['row_id', '数量', '名称'];
+    const rows = [['1', '23', '饼干'], ['2', '13', '苹果']];
+    const bag = inventory(rows, 1, ddl, headers);
+    bag.columnIds = ['row_id', 'amount', 'item'];
+    await setup('sqlite', bag);
+    h.callCustomOpenAI.mockResolvedValueOnce(flower);
+    const result = await fill(action);
+    const saved = await readDisk();
+    expect(saved.content).toEqual([headers, ...rows, ['3', '5', '花']]);
+    expect(saved.columnIds).toEqual(bag.columnIds);
+    expect(saved.sourceData.ddl).toEqual(ddl);
+    expect(result.success, JSON.stringify(result)).toBe(true);
+  });
+
+  it('DDL 比存档多一列，保留 SQLite 导出的整张表', async () => {
+    const rows = [['1', '饼干'], ['2', '苹果']];
+    await setup('sqlite', inventory(rows, 1, ddl, ['row_id', '名称']));
+    h.callCustomOpenAI.mockResolvedValueOnce(edit("INSERT INTO sheet_bag(name) VALUES ('花');"));
+    const result = await runAutoFillProductionWiring();
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    expect((await readDisk()).content).toEqual([
+      columns, ['1', '饼干', null], ['2', '苹果', null], ['3', '花', null],
+    ]);
+  });
+});
