@@ -153,6 +153,13 @@ export function createTableFillStagingSession_ACU(
           const targetScopedView: Record<string, any> = {};
           for (const sheetKey of (bucketTargetSheetKeys ?? run.targetSheetKeys)) {
             if (tableData[sheetKey] && typeof tableData[sheetKey] === 'object') {
+              if (run.overlay.preBoundaryBaseBySheet?.[sheetKey]) {
+                // SQLite 导出仅含固定元数据，且从物理列重建表头。跨存档补填只取
+                // DML 结果，保留工作视图的显示名、columnIds 和其他存档元数据。
+                const content = tableData[sheetKey].content;
+                content[0] = workingView[sheetKey].content[0];
+                tableData[sheetKey] = { ...workingView[sheetKey], content };
+              }
               targetScopedView[sheetKey] = tableData[sheetKey];
             }
           }

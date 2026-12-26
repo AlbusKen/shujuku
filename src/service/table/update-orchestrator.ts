@@ -732,7 +732,7 @@ async function settleStagedBoundaryAndPublish_ACU(
         templateFingerprint: stagingRun.templateFingerprint,
         stagedSnapshot: stagingRun.overlay.sheets,
         targetSheetKeys: actuallyStagedSheetKeys,
-        ...(stagingRun.preBoundaryBaseBySheet ? { preBoundaryBaseBySheet: stagingRun.preBoundaryBaseBySheet } : {}),
+        ...(stagingRun.overlay.preBoundaryBaseBySheet ? { preBoundaryBaseBySheet: stagingRun.overlay.preBoundaryBaseBySheet } : {}),
         signal,
         ...(chatView ? { chatView } : {}),
     });

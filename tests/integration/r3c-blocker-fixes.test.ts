@@ -399,6 +399,120 @@ async function runAutoFillProductionWiring() {
   return { plan, autoRes, coldData, coldErr };
 }
 
+describe('R3D 存档前补填从存档表起步', () => {
+  async function setupBoundary(bag: ReturnType<typeof makeSheet>, oldBag?: ReturnType<typeof makeSheet>) {
+    const data = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0),
+      sheet_bag: bag,
+    };
+    const tpl = { ...data, sheet_status: makeSheet('sheet_status', '状态') };
+    h.state.tableTemplate = JSON.stringify(tpl);
+    setChatSheetGuideDataForIsolationKey_ACU('', structuredClone(tpl), {
+      reason: 'init', syncTemplateScope: true, templateSource: structuredClone(tpl),
+    });
+    h.state.chat = [makeAiMsg('第一层'), makeAiMsg('第二层'), makeAiMsg('存档')];
+    if (oldBag) {
+      h.state.chat[0].TavernDB_ACU_IsolatedData = { '': { storageVersion: 2, storageFrame: {
+        version: 2, headRevision: 'old', logEntries: [{
+          seq: 1, entryId: 'old', commitRevision: 'old', createdAt: 10, source: 'auto_fill',
+          targetMessageIndex: 0, aiFloor: 1, filledSheetKeys: ['sheet_status', 'sheet_bag'],
+          changedSheetKeys: ['sheet_status', 'sheet_bag'],
+          operations: [{ kind: 'data_replace', reason: 'checkpoint_fallback', data: { ...data, sheet_bag: oldBag } }],
+        }],
+      } } };
+      h.state.chat[2].TavernDB_ACU_IsolatedData = { '': { storageVersion: 2, storageFrame: {
+        version: 2, headRevision: 'new', logEntries: [], checkpoint: {
+          kind: 'full', createdAt: 20, reason: 'manual', data: structuredClone(data),
+          scheduleSummary: { sheet_status: { lastCompletedAiFloor: 3 }, sheet_bag: { lastCompletedAiFloor: 1 } },
+          event: { filledSheetKeys: ['sheet_status'], changedSheetKeys: [] },
+        },
+      } } };
+    } else {
+      expect((await persistFloor({
+        targetMessageIndex: 2, afterData: data, operations: [], filledSheetKeys: ['sheet_status'],
+        changedSheetKeys: ['sheet_status'], rev: 'seed',
+      })).saved).toBe(true);
+    }
+    h.state.currentJsonTableData = structuredClone(data);
+    clearLiveReplayCache_ACU();
+    if (h.state.storageMode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    h.saveChatToHostStrict.mockClear();
+  }
+
+  function insert(name: string) {
+    return h.state.storageMode === 'sqlite'
+      ? `<tableEdit><!--\nINSERT INTO sheet_bag (name) VALUES ('${name}');\n--></tableEdit>`
+      : `<tableEdit><!--\ninsertRow(1, {"0": "${name}"})\n--></tableEdit>`;
+  }
+
+  for (const mode of ['native', 'sqlite'] as const) {
+    for (const action of ['追平', '自动'] as const) {
+      it.each([1, 2])(`${mode} ${action} 批次 %i：种子行与每批 AI 行全部保留`, async batchSize => {
+        resetAll(mode, batchSize);
+        const bag = makeSheet('sheet_bag', '背包', [['1', '种子']], 1, { batchSize });
+        await setupBoundary(bag);
+        let n = 0;
+        h.callCustomOpenAI.mockImplementation(async () => insert(`AI${++n}`));
+        const result = action === '追平' ? await runCatchUp(['sheet_bag']) : await runAutoFillProductionWiring();
+        if ('res' in result) {
+          expect(result.dialogs).toEqual([]);
+          expect(result.res.success).toBe(true);
+        } else expect(result.autoRes.success).toBe(true);
+        expect(h.saveChatToHostStrict).toHaveBeenCalled();
+        expect(result.coldErr).toBeNull();
+        expect(n).toBe(Math.ceil(2 / batchSize) + 1);
+        const expected = [...bag.content, ...Array.from({ length: n }, (_, i) => [String(i + 2), `AI${i + 1}`])];
+        expect(result.coldData.sheet_bag.content).toEqual(expected);
+        expect(result.coldData.sheet_status.content.slice(1)).toEqual([['1', '健康']]);
+        h.prepareAIInput.mock.calls.forEach((args: any[], i) => {
+          expect(args[3].tableData.sheet_bag.content).toEqual(expected.slice(0, i + 2));
+        });
+      });
+    }
+    const oldDdl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT,\n  qty TEXT\n);';
+    const rows = [['1', '原有']];
+    const make = (data: string[][], headers?: string[], ddl?: string) =>
+      makeSheet('sheet_bag', '背包', data, 1, { batchSize: 1, headers, ddl });
+    const changed = makeSheet('sheet_bag', '行囊', rows, 1, { batchSize: 1, columnIds: ['row_id', 'new_name'] });
+    Object.assign(changed.sourceData, { columnAliases: { name: ['旧名称'] } });
+    const cases = [
+      ['空表删列', make([], ['row_id', '名称', '数量'], oldDdl), make([])],
+      ['空表改列名', make([], ['row_id', '旧名'], oldDdl.replace('name TEXT,\n  qty TEXT', 'old_name TEXT')), make([])],
+      ['元数据更新', make(rows), changed],
+    ] as const;
+    const blank = make(rows, ['row_id', '']);
+    const duplicates = make([['1', '原有', '保留']], ['row_id', '名称', '名称'], '');
+    const nativeCases = [['空列头', blank, blank], ['重复列名', duplicates, duplicates]] as const;
+    for (const [title, old, live] of [...cases, ...(mode === 'native' ? nativeCases : [])]) {
+      it(`${mode} ${title}：照常补填并保留存档表`, async () => {
+        resetAll(mode, 1);
+        await setupBoundary(live, old);
+        h.callCustomOpenAI.mockResolvedValueOnce(insert('补填'));
+        const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag']);
+        expect(dialogs).toEqual([]);
+        expect(res.success, res.error).toBe(true);
+        expect(h.saveChatToHostStrict).toHaveBeenCalled();
+        expect(coldErr).toBeNull();
+        expect(h.callCustomOpenAI).toHaveBeenCalledTimes(2);
+        const aiRow = [String(live.content.length), '补填', ...live.content[0].slice(2).map(() => '')];
+        expect(coldData.sheet_bag.content).toEqual([...live.content, aiRow]);
+        expect(coldData.sheet_status.content.slice(1)).toEqual([['1', '健康']]);
+        expect(coldData.sheet_bag.name).toEqual(live.name);
+        expect(coldData.sheet_bag.sourceData.ddl).toEqual(live.sourceData.ddl);
+        if (live === changed) {
+          expect(coldData.sheet_bag.columnIds).toEqual(changed.columnIds);
+          expect(coldData.sheet_bag.sourceData.columnAliases).toEqual({ name: ['旧名称'] });
+        }
+        expect((h.prepareAIInput.mock.calls[0] as any[])[3].tableData.sheet_bag.content).toEqual(live.content);
+      });
+    }
+  }
+});
+
 describe('R3C 阻断 1：暂存段撞号与汇合保护', () => {
   for (const mode of ['native', 'sqlite'] as const) {
     it(`跨存档暂存段追平撞号 (${mode})：存档后有手动新增 row_id=1 时，存档前 AI 行与手动行都保留`, async () => {
@@ -1225,6 +1339,7 @@ describe('R3C 阻断 2：存档内容判断、列对齐汇合与手动重填回�
       expect(callIdx).toBeGreaterThanOrEqual(2);
       const names = (coldData?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
       expect(names).toContain('补填AI法杖');
+      expect(coldData.sheet_bag.content.slice(1)).toEqual([['1', '模板种子剑'], ['2', '补填AI法杖']]);
     });
 
     it(`2.2 改表加空列 (${mode})：照常补填存档前楼层，汇合后保留新列头/DDL/行数据`, async () => {
@@ -1524,10 +1639,12 @@ describe('R3C 阻断 2：存档内容判断、列对齐汇合与手动重填回�
       h.callCustomOpenAI.mockImplementation(async () => {
         callIdx += 1;
         if (callIdx === 1) {
-          // 存档前 AI 2 按旧列序（名称=0, 数量=1）写入
+          // native 指令用提示中的实际列序寻址，而非假设始终使用旧表头。
+          const headers = (h.prepareAIInput.mock.calls[0] as any[])[3].tableData.sheet_bag.content[0].slice(1);
+          const values = { [headers.indexOf('名称')]: '回蓝药', [headers.indexOf('数量')]: '9' };
           return mode === 'sqlite'
             ? "<tableEdit><!--\nINSERT INTO sheet_bag (name, qty) VALUES ('回蓝药', '9');\n--></tableEdit>"
-            : '<tableEdit><!--\ninsertRow(1, {"0": "回蓝药", "1": "9"})\n--></tableEdit>';
+            : `<tableEdit><!--\ninsertRow(1, ${JSON.stringify(values)})\n--></tableEdit>`;
         }
         return '<tableEdit><!--\n--></tableEdit>';
       });
