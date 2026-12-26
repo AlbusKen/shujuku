@@ -1838,6 +1838,23 @@ function getValidatedFrameLastLogSeq_ACU(frame: TableStorageFrameV2_ACU): number
   return Math.max(0, previousSeq);
 }
 
+/**
+ * 同楼新模板事件的基线序号：取剩余日志尾与同楼已有 timeline 事件最大 afterSeq 的较大值。
+ * 手动重填等操作删减日志后，旧事件可能保留大于剩余日志尾的 afterSeq；新事件与新日志必须排在
+ * 已有事件之后，且不得改写旧事件序号。
+ */
+function getValidatedFrameTimelineBaseSeq_ACU(frame: TableStorageFrameV2_ACU): number {
+  const lastLogSeq = getValidatedFrameLastLogSeq_ACU(frame);
+  let maxExistingAfterSeq = 0;
+  for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
+    const afterSeq = record.checkpoint?.timeline?.afterSeq;
+    if (Number.isInteger(afterSeq) && (afterSeq as number) > maxExistingAfterSeq) {
+      maxExistingAfterSeq = afterSeq as number;
+    }
+  }
+  return Math.max(lastLogSeq, maxExistingAfterSeq);
+}
+
 function checkpointDataContainsSheet_ACU(checkpoint: TableCheckpointV2_ACU | null | undefined, sheetKey: string): boolean {
   return Boolean(checkpoint?.data && Object.prototype.hasOwnProperty.call(checkpoint.data, sheetKey));
 }
@@ -5568,7 +5585,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     const scheduleSummaryBySheet = sanitizeScheduleSummaryMapV2_ACU(
       collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: target.index }),
     );
-    const targetFrameLastLogSeq = getValidatedFrameLastLogSeq_ACU(frame);
+    const targetFrameLastLogSeq = getValidatedFrameTimelineBaseSeq_ACU(frame);
     // reveal 目标集合：包括显式 reveal change，以及"introduction 但历史存在(active 无)"自动转 reveal 的 sheetKey。
     const revealDataBySheet = new Map<string, Sheet_ACU>();
     const revealKeyBySheet = new Map<string, string>();

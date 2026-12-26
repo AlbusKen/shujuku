@@ -152,7 +152,7 @@ vi.mock('../../src/service/vector/summary-vector-mirror-fold', () => ({
 }));
 
 import * as stateManager from '../../src/service/runtime/state-manager';
-import { purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
+import { clearManualRefillIncrementalDataInRange_ACU, purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
 import {
   clearLiveReplayCache_ACU,
   deriveSheetLifecycleFromFramesV2_ACU,
@@ -892,6 +892,82 @@ describe('扩展组合、兼容与核对护栏', () => {
     const active2 = Object.keys(rep2.data).filter(k => k.startsWith('sheet_'));
     expect(active2).toEqual(['sheet_a']);
     expect(rep2.data.sheet_a.content.slice(1).map((r: any) => r[0]).sort()).toEqual(['1', '2']);
+  });
+
+  it.each<StorageMode>(['native', 'sqlite'])('同楼删减日志留下 afterSeq>日志尾 的隐藏事件后，再切回模板与带 operations 提交仍保持正确先后', async (storageMode) => {
+    resetState(storageMode);
+    const kRole = buildStableSheetKeyCandidate_ACU('角色表')!;
+    const kBag = buildStableSheetKeyCandidate_ACU('背包')!;
+    mocks.chat.push(
+      makeAiMsg({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 10,
+          reason: 'init',
+          data: makeTemplate({
+            [kRole]: makeSheet(kRole, '角色表', [['1', '主角', '满血']], { orderNo: 0, storageMode }),
+            [kBag]: makeSheet(kBag, '背包', [['1', '药水', 'x1']], { orderNo: 1, storageMode }),
+          }),
+        },
+      }, 'AI 0'),
+      makeAiMsg(undefined, 'AI 1'),
+    );
+
+    // 1. 在楼层 1 给背包写一条日志（seq=1），再隐藏角色表（afterSeq=1）
+    await writeRow(kBag, ['2', '干粮', 'x2'], storageMode, 1);
+    expect((await switchTemplate(makeTemplate({
+      [kBag]: makeSheet(kBag, '背包', [], { orderNo: 0, storageMode }),
+    }), 'seq_hide_role')).saved).toBe(true);
+
+    const frame1BeforeClear = mocks.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame1BeforeClear.logEntries.map((e: any) => e.seq)).toEqual([1]);
+    const hideEventBefore = frame1BeforeClear.sheetTimelineEvents.find((e: any) => e.checkpoint.sheetKey === kRole);
+    expect(hideEventBefore?.checkpoint?.timeline?.afterSeq).toBe(1);
+
+    // 2. 通过真实手动重填预清理入口裁剪楼层 1 的背包日志 → 留下 logEntries=[] 但 sheet_hide(afterSeq=1)
+    const cleared = await clearManualRefillIncrementalDataInRange_ACU([1], [kBag]);
+    expect(cleared).toBeGreaterThan(0);
+    const frame1AfterClear = mocks.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame1AfterClear.logEntries).toEqual([]);
+    expect(frame1AfterClear.sheetTimelineEvents[0].checkpoint.timeline.afterSeq).toBe(1);
+
+    // 3. 在同一楼层切回含角色表的模板：角色表必须恢复成功且不被旧 hide(afterSeq=1) 盖掉
+    const resReveal = await switchTemplate(makeTemplate({
+      [kRole]: makeSheet(kRole, '角色表', [], { orderNo: 0, storageMode }),
+      [kBag]: makeSheet(kBag, '背包', [], { orderNo: 1, storageMode }),
+    }), 'seq_reveal_role');
+    expect(resReveal.saved).toBe(true);
+
+    // 旧隐藏事件序号未被改写
+    expect(mocks.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.sheetTimelineEvents[0].checkpoint.timeline.afterSeq).toBe(1);
+    const repReveal = await coldReplay();
+    expect(repReveal.data[kRole]?.name).toBe('角色表');
+    expect(repReveal.data[kRole]?.content.slice(1)).toEqual([['1', '主角', '满血']]);
+
+    // 4. 再在同一楼层（当前 logEntries=[] 但已有 afterSeq=1 事件）提交带 operations 的混合变更：
+    //    新日志 seq 必须 > 1，确保位于旧事件与新事件之后，且通过全部校验
+    const updatedBag = makeSheet(kBag, '背包', [['1', '药水', 'x1']], { orderNo: 7, storageMode });
+    const resOps = await commitCurrentFloorTemplateChanges_ACU({
+      guideData: makeTemplate({ [kRole]: repReveal.data[kRole], [kBag]: updatedBag }),
+      storageMode,
+      targetMessageIndex: 1,
+      sheetChanges: [
+        { kind: 'hide', sheetKey: kRole, sheetData: repReveal.data[kRole] },
+        {
+          kind: 'operations',
+          sheetKey: kBag,
+          targetSheetData: updatedBag,
+          operations: [{ kind: 'meta_update', sheetKey: kBag, meta: { orderNo: 7 } }],
+        },
+      ],
+    });
+    expect(resOps.saved).toBe(true);
+    const finalFrame1 = mocks.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(finalFrame1.logEntries[finalFrame1.logEntries.length - 1]?.seq).toBeGreaterThan(1);
+    const repOps = await coldReplay();
+    expect(repOps.data[kRole]).toBeUndefined();
+    expect(repOps.data[kBag]?.orderNo).toBe(7);
+    expect(deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '').hiddenSheetKeys).toEqual([kRole]);
   });
 
   // 注：B 项保存前候选回放核对因需经理授权修改 tests/service/table/storage-frame-v2-persist.test.ts:4211/4235 旧断言暂未合入，
