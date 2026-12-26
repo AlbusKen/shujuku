@@ -31,6 +31,7 @@ import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU }
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
 import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_settings_ACU} from '../runtime/state-manager';
+import { normalizeChatIdentityForMatch_ACU } from '../runtime/chat-operation-scope';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU, getActiveChatStorageIdentity_ACU, snapshotChatMetadataFields_ACU } from '../../data/storage/chat-history';
 import { getCurrentCharSettings_ACU, getCurrentWorldbookConfig_ACU } from './settings-readers';
@@ -252,17 +253,6 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
     return pending;
 }
 let settingsReloadAfterIdbScheduled_ACU = false;
-
-function normalizeChatIdentityForMatch_ACU(raw: unknown): string {
-  const text = String(raw ?? '').trim();
-  if (!text || text === 'null' || text === 'unknown_chat_init' || text === 'unknown_chat_source') {
-      return '';
-  }
-  const lastSegment = text.includes('/') || text.includes('\\')
-      ? text.split(/[\\/]/).pop() || ''
-      : text;
-  return lastSegment.replace(/\.jsonl$/, '').replace(/\.json$/, '').trim();
-}
 
 function hasConfirmedCurrentChatIdentityForDeferredReload_ACU(chat: unknown[]): boolean {
   if (!Array.isArray(chat) || chat.length === 0) return false;

@@ -346,11 +346,15 @@ export async function prepareMergeSummary_ACU(defaultMergePrompt: string): Promi
     }
 
     // 刷新内存数据库
+    let loadResult: Awaited<ReturnType<typeof loadOrCreateJsonTableFromChatHistory_ACU>> | undefined;
     try {
         await loadAllChatMessages_ACU();
-        await loadOrCreateJsonTableFromChatHistory_ACU();
+        loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
     } catch (e) {
         logWarn_ACU('[手动合并纪要] 合并前刷新数据库失败，将继续使用当前内存数据:', e);
+    }
+    if (loadResult?.scopeChanged) {
+        return { valid: false, error: '合并准备期间已切换聊天，已取消本次合并，请在新聊天重试。' };
     }
 
     // 校验参数

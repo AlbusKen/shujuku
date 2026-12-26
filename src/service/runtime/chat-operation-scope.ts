@@ -23,6 +23,17 @@ export interface ChatOperationScopeSnapshot_ACU {
   firstMessageFingerprint: string;
 }
 
+export function normalizeChatIdentityForMatch_ACU(raw: unknown): string {
+  const text = String(raw ?? '').trim();
+  if (!text || text === 'null' || text === 'unknown_chat_init' || text === 'unknown_chat_source') {
+    return '';
+  }
+  const lastSegment = text.includes('/') || text.includes('\\')
+    ? text.split(/[\\/]/).pop() || ''
+    : text;
+  return lastSegment.replace(/\.jsonl$/, '').replace(/\.json$/, '').trim();
+}
+
 function buildFirstMessageFingerprint_ACU(chat: unknown[] | null | undefined): {
   hadFirstMessage: boolean;
   firstMessageFingerprint: string;
