@@ -148,6 +148,7 @@ function buildLiveReplayCacheKey_ACU(
   if (options.captureSink) return null;
   if (typeof options.onEntryApplied === 'function') return null;
   if (options.sqliteTextHydrationModeOverride) return null;
+  if (options.skipSnapshotCache) return null;
   return [
     'live',
     getChatReplayIdentity_ACU(chat),
@@ -573,6 +574,8 @@ export function summarizeLegacyToleranceReport_ACU(report: LegacyToleranceReport
 export interface LoadTableStateFromFramesV2Options_ACU {
   maxMessageIndex?: number;
   updateRuntimeState?: boolean;
+  /** 保存前候选回放专用：跳过最新回放快照缓存与实时回放缓存的读写，避免污染真实聊天缓存。 */
+  skipSnapshotCache?: boolean;
   throwOnRecoveryRequired?: boolean;
   /**
    * 默认关闭，保留无锚点 artifacts 返回 null 的 fail-closed 契约。
@@ -991,12 +994,16 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   // 防止不同表键的同名活跃表覆盖隐藏条目，也防止迁移来的同名隐藏事件反杀活跃表。
   const activeLifecycleSheets = {} as TableDataObject_ACU;
   const identity = createReplayIdentityMergeContext_ACU(null);
-  const resolveActiveLifecycleKey = (sheetKey: string, sheet: Sheet_ACU): string => {
+  const resolveActiveLifecycleKey = (
+    sheetKey: string,
+    sheet: Sheet_ACU,
+    batchContext?: CommitBatchIdentityContext_ACU | null,
+  ): string => {
     const definition = deepClone_ACU(sheet);
     const redirectedKey = redirectReplaySheetKey_ACU(identity, sheetKey);
     const key = supersedeSameNameSheetForReplay_ACU(
       activeLifecycleSheets, redirectedKey, definition,
-      identity, 'lifecycle', undefined, undefined, 'structure',
+      identity, 'lifecycle', undefined, undefined, 'structure', batchContext,
     );
     activeLifecycleSheets[key] = definition;
     if (sheetKey !== key) registerReplayKeyRedirect_ACU(identity, sheetKey, key);
@@ -1129,7 +1136,8 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
     // 与 replay 的 applyDueIntroductions 一致：afterSeq 在对应 log seq 之后生效；
     // 同一帧多个 checkpoint 由 getValidatedSheetCheckpoints_ACU 归一并保序。
     const timelineCheckpoints = getValidatedTimelineCheckpointsForFrame_ACU(validatedCheckpoints);
-    for (const checkpoint of timelineCheckpoints) {
+    for (let index = 0; index < timelineCheckpoints.length; index += 1) {
+      const checkpoint = timelineCheckpoints[index];
       const { sheetKey } = checkpoint;
       if (!sheetKey.startsWith('sheet_')) continue;
       const timeline = checkpoint.timeline!;
@@ -1163,7 +1171,8 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
         delete activeLifecycleSheets[targetKey];
         statusBySheetKey[targetKey] = entry;
       } else {
-        statusBySheetKey[resolveActiveLifecycleKey(sheetKey, checkpoint.data)] = entry;
+        const batchContext = resolveCommitBatchIdentityContext_ACU(timelineCheckpoints, index, identity);
+        statusBySheetKey[resolveActiveLifecycleKey(sheetKey, checkpoint.data, batchContext)] = entry;
       }
     }
   }
@@ -2034,6 +2043,76 @@ export function redirectReplaySheetKey_ACU(identity: ReplayIdentityMergeContext_
   return current;
 }
 
+export interface CommitBatchIdentityContext_ACU {
+  /** 同批位于当前记录之后的非隐藏记录写完后的最终身份（按 sheetKey / 重定向后 key 索引）。 */
+  upcomingIdentities: ReadonlyMap<string, Sheet_ACU>;
+  /** 同批其他不同当前名的非隐藏记录的最终当前名、表键与 uid，防止同批改名/清别名后被 reuseSheetDataByName_ACU 回灌旧别名。 */
+  batchOtherIdentityNames: ReadonlySet<string>;
+}
+
+/**
+ * 同一次提交写入的一批模板结构记录（同帧、createdAt 与 afterSeq 相同、带 timeline、
+ * reason 为 schema_change）：统一推导本批写完后的身份上下文。
+ * 回放、生命周期推导和坏记录扫描共用此函数，避免按序应用批内前一条时误用另一张表
+ * 尚未清掉的旧名或旧别名将其归并，也避免同批表复用历史数据时把属于本批其他表的旧名
+ * 再次合并回 tableAliases。
+ */
+export function resolveCommitBatchIdentityContext_ACU(
+  checkpoints: readonly TableSheetCheckpointV2_ACU[],
+  currentIndex: number,
+  identity?: ReplayIdentityMergeContext_ACU | null,
+): CommitBatchIdentityContext_ACU | undefined {
+  const current = checkpoints[currentIndex];
+  if (!current
+    || current.timeline === undefined
+    || current.reason !== 'schema_change'
+    || typeof current.createdAt !== 'number'
+    || !Number.isFinite(current.createdAt)
+    || typeof current.timeline.afterSeq !== 'number') {
+    return undefined;
+  }
+  const isSameBatch = (cp: TableSheetCheckpointV2_ACU | undefined): boolean => Boolean(
+    cp
+    && cp.timeline !== undefined
+    && cp.reason === 'schema_change'
+    && cp.createdAt === current.createdAt
+    && cp.timeline.afterSeq === current.timeline!.afterSeq,
+  );
+  let batchStart = currentIndex;
+  while (batchStart > 0 && isSameBatch(checkpoints[batchStart - 1])) batchStart -= 1;
+  let batchEnd = currentIndex;
+  while (batchEnd + 1 < checkpoints.length && isSameBatch(checkpoints[batchEnd + 1])) batchEnd += 1;
+  if (batchStart === batchEnd) return undefined;
+
+  const currentCanonicalKey = identity ? redirectReplaySheetKey_ACU(identity, current.sheetKey) : current.sheetKey;
+  const currentCanonicalName = canonicalizeDisplayName_ACU(current.data?.name);
+  const upcomingIdentities = new Map<string, Sheet_ACU>();
+  const batchOtherIdentityNames = new Set<string>();
+
+  for (let index = batchStart; index <= batchEnd; index += 1) {
+    if (index === currentIndex) continue;
+    const peer = checkpoints[index];
+    if (!peer || peer.timeline?.kind === 'sheet_hide') continue;
+    if (!peer.data || typeof peer.data !== 'object' || Array.isArray(peer.data)) continue;
+    const peerCanonicalKey = identity ? redirectReplaySheetKey_ACU(identity, peer.sheetKey) : peer.sheetKey;
+    if (index > currentIndex) {
+      upcomingIdentities.set(peer.sheetKey, peer.data);
+      if (peerCanonicalKey !== peer.sheetKey) upcomingIdentities.set(peerCanonicalKey, peer.data);
+    }
+    if (peer.sheetKey === current.sheetKey || peerCanonicalKey === currentCanonicalKey) continue;
+    const peerCanonicalName = canonicalizeDisplayName_ACU(peer.data.name);
+    // 仅记录本批其他不同当前名的表身份；同批两条同名不同键的记录仍照旧归并。
+    if (!peerCanonicalName || peerCanonicalName === currentCanonicalName) continue;
+    batchOtherIdentityNames.add(peerCanonicalName);
+    const peerKeyCanonical = canonicalizeDisplayName_ACU(peer.sheetKey);
+    if (peerKeyCanonical) batchOtherIdentityNames.add(peerKeyCanonical);
+    const peerUidCanonical = canonicalizeDisplayName_ACU(peer.data.uid);
+    if (peerUidCanonical) batchOtherIdentityNames.add(peerUidCanonical);
+  }
+  if (upcomingIdentities.size === 0 && batchOtherIdentityNames.size === 0) return undefined;
+  return { upcomingIdentities, batchOtherIdentityNames };
+}
+
 export function supersedeSameNameSheetForReplay_ACU(
   candidate: TableDataObject_ACU,
   incomingKey: string,
@@ -2043,8 +2122,10 @@ export function supersedeSameNameSheetForReplay_ACU(
   aliasContext?: ReplayAliasContext_ACU | null,
   metrics?: TableReplayMetricsV2_ACU,
   mode: 'structure' | 'merge' | 'replace' = 'replace',
+  batchContext?: CommitBatchIdentityContext_ACU | null,
 ): string {
   if (!identity) return incomingKey;
+  const upcomingIdentities = batchContext?.upcomingIdentities;
   const incomingIdentities = new Set(collectSheetIdentityCanonicals_ACU(incomingSheet));
   if (incomingIdentities.size === 0) return incomingKey;
   const sameNameKeys = Object.keys(candidate)
@@ -2052,7 +2133,8 @@ export function supersedeSameNameSheetForReplay_ACU(
     .filter(key => {
       const sheet = (candidate as Record<string, unknown>)[key];
       if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) return false;
-      return collectSheetIdentityCanonicals_ACU(sheet as Sheet_ACU).some(name => incomingIdentities.has(name));
+      const identitySource = upcomingIdentities?.get(key) ?? (sheet as Sheet_ACU);
+      return collectSheetIdentityCanonicals_ACU(identitySource).some(name => incomingIdentities.has(name));
     })
     .sort();
   const canonicalKey = candidate[incomingKey] ? incomingKey : sameNameKeys[0] ?? incomingKey;
@@ -2086,6 +2168,17 @@ export function supersedeSameNameSheetForReplay_ACU(
     });
   }
   if (before && mode !== 'replace') Object.assign(incomingSheet, reuseSheetDataByName_ACU(before, incomingSheet, mode));
+  if (batchContext && batchContext.batchOtherIdentityNames.size > 0 && Array.isArray(incomingSheet.sourceData?.tableAliases)) {
+    const filteredAliases = incomingSheet.sourceData.tableAliases.filter(alias => {
+      const canonical = canonicalizeDisplayName_ACU(alias);
+      return !canonical || !batchContext.batchOtherIdentityNames.has(canonical);
+    });
+    if (filteredAliases.length !== incomingSheet.sourceData.tableAliases.length) {
+      incomingSheet.sourceData = { ...incomingSheet.sourceData };
+      if (filteredAliases.length > 0) incomingSheet.sourceData.tableAliases = filteredAliases;
+      else delete incomingSheet.sourceData.tableAliases;
+    }
+  }
   if (incomingKey !== canonicalKey) {
     incomingSheet.sourceData = { ...incomingSheet.sourceData };
     incomingSheet.sourceData.tableAliases = [...new Set([...(incomingSheet.sourceData.tableAliases || []), incomingKey])];
@@ -2249,7 +2342,8 @@ async function applySheetCheckpointsForReplay_ACU(
   // sheet checkpoint 属 JS 语义：离开 SQL 段先 materialize（导出并 dispose）。
   if (runtime) await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
   const candidate = deepClone_ACU(state);
-  for (const checkpoint of checkpoints) {
+  for (let index = 0; index < checkpoints.length; index += 1) {
+    const checkpoint = checkpoints[index];
     if (checkpoint.timeline?.kind === 'sheet_hide') {
       // hide 只删除已登记重定向后的表键，不再跨表键按表名匹配活跃表，
       // 与 deriveSheetLifecycleFromFramesV2_ACU 保持同一口径。
@@ -2260,6 +2354,7 @@ async function applySheetCheckpointsForReplay_ACU(
     } else {
       // 模板结构事件按名保留数据；普通单表快照仍保留显式数据替换语义。
       const sheet = deepClone_ACU(checkpoint.data);
+      const batchContext = resolveCommitBatchIdentityContext_ACU(checkpoints, index, identity);
       const targetKey = supersedeSameNameSheetForReplay_ACU(
         candidate,
         redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey),
@@ -2271,6 +2366,7 @@ async function applySheetCheckpointsForReplay_ACU(
         checkpoint.timeline && checkpoint.reason === 'schema_change'
           ? sheet.content?.length > 1 ? 'merge' : 'structure'
           : candidate[checkpoint.sheetKey] ? 'replace' : 'merge',
+        batchContext,
       );
       if (checkpoint.sheetKey !== targetKey) {
         sheet.sourceData = { ...sheet.sourceData, tableAliases: [...new Set([...(sheet.sourceData?.tableAliases || []), checkpoint.sheetKey])] };
@@ -3540,7 +3636,10 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   }
 }
 
-function createReplaySnapshotRun_ACU(options: LoadTableStateFromFramesV2Options_ACU): ReplaySnapshotRun_ACU | null {
+function createReplaySnapshotRun_ACU(
+  options: LoadTableStateFromFramesV2Options_ACU,
+): ReplaySnapshotRun_ACU | null {
+  if (options.skipSnapshotCache) return null;
   // 观察路径与预检覆盖路径必须逐条经过全部 entry，不能从快照中途续放。
   if (Array.isArray(options.captureBoundaries) && options.captureBoundaries.length > 0) return null;
   if (typeof options.onEntryApplied === 'function') return null;
