@@ -7,37 +7,69 @@ const h = vi.hoisted(() => ({
   peekScope: vi.fn(), peekGuide: vi.fn(),
   setScope: vi.fn(), setGuideContainer: vi.fn(), setScopeState: vi.fn(), setGuideData: vi.fn(), applyScope: vi.fn(), reload: vi.fn(), deleteGenerated: vi.fn(), refreshMerged: vi.fn(), sanitizeTemplate: vi.fn(), sqliteMode: false, storageMode: 'native' as 'native' | 'sqlite',
 }));
-vi.mock('../../../src/shared/utils', () => ({ hashUserInput_ACU: (input: string) => {
-  let hash = 2166136261;
-  for (let index = 0; index < input.length; index += 1) hash = Math.imul(hash ^ input.charCodeAt(index), 16777619);
-  return (hash >>> 0).toString(16);
-}, logDebug_ACU: vi.fn(), logError_ACU: vi.fn(), parseTableTemplateJson_ACU: () => h.templateData }));
-vi.mock('../../../src/data/storage/chat-history', () => ({
-  getActiveChatStorageIdentity_ACU: () => h.storageId,
-  CHAT_SCOPED_CONFIG_FIELD_ACU: 'TavernDB_ACU_ScopedConfig',
-  CHAT_SHEET_GUIDE_FIELD_ACU: 'TavernDB_ACU_InternalSheetGuide',
-  peekChatScopedConfigContainer_ACU: h.peekScope, peekChatSheetGuideContainer_ACU: h.peekGuide,
-  setChatScopedConfigContainer_ACU: (chat: any[], value: any) => { chat[0].TavernDB_ACU_ScopedConfig = h.scope = value; h.setScope(value); },
-  setChatSheetGuideContainer_ACU: (chat: any[], value: any) => { chat[0].TavernDB_ACU_InternalSheetGuide = h.guide = value; h.setGuideContainer(value); },
+vi.mock('../../../src/shared/utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/shared/utils')>();
+  return {
+    ...actual,
+    hashUserInput_ACU: (input: string) => {
+      let hash = 2166136261;
+      for (let index = 0; index < input.length; index += 1) hash = Math.imul(hash ^ input.charCodeAt(index), 16777619);
+      return (hash >>> 0).toString(16);
+    },
+    logDebug_ACU: vi.fn(),
+    logError_ACU: vi.fn(),
+    logWarn_ACU: vi.fn(),
+    parseTableTemplateJson_ACU: () => h.templateData,
+  };
+});
+vi.mock('../../../src/data/storage/chat-history', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/data/storage/chat-history')>();
+  return {
+    ...actual,
+    getActiveChatStorageIdentity_ACU: () => h.storageId,
+    CHAT_SCOPED_CONFIG_FIELD_ACU: 'TavernDB_ACU_ScopedConfig',
+    CHAT_SHEET_GUIDE_FIELD_ACU: 'TavernDB_ACU_InternalSheetGuide',
+    peekChatScopedConfigContainer_ACU: h.peekScope,
+    peekChatSheetGuideContainer_ACU: h.peekGuide,
+    setChatScopedConfigContainer_ACU: (chat: any[], value: any) => { chat[0].TavernDB_ACU_ScopedConfig = h.scope = value; h.setScope(value); },
+    setChatSheetGuideContainer_ACU: (chat: any[], value: any) => { chat[0].TavernDB_ACU_InternalSheetGuide = h.guide = value; h.setGuideContainer(value); },
+  };
+});
+vi.mock('../../../src/data/gateways/chat-gateway', () => ({
+  getChatArray_ACU: () => h.chat,
+  saveChatToHostStrict_ACU: h.strictSave,
 }));
-vi.mock('../../../src/data/gateways/chat-gateway', () => ({ saveChatToHostStrict_ACU: h.strictSave }));
 vi.mock('../../../src/service/chat/chat-service', () => ({ getChatArray_ACU: () => h.chat, clearAllAiTableDataForCheckpointRestore_ACU: h.clear, cleanupCheckpointVectorIndexManifestsAfterCommit_ACU: h.cleanup }));
-vi.mock('../../../src/service/runtime/state-manager', () => ({ currentChatFileIdentifier_ACU: 'chat-a', getCurrentIsolationKey_ACU: () => '' }));
+vi.mock('../../../src/service/runtime/state-manager', () => ({
+  currentChatFileIdentifier_ACU: 'chat-a',
+  getCurrentIsolationKey_ACU: () => '',
+  independentTableStates_ACU: {},
+  settings_ACU: { storageMode: 'native', dataIsolationEnabled: false, dataIsolationCode: '' },
+}));
 vi.mock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: h.applyScope }));
 vi.mock('../../../src/service/worldbook/pipeline', () => ({ deleteAllGeneratedEntries_ACU: h.deleteGenerated, refreshMergedDataAndNotify_ACU: h.refreshMerged }));
 vi.mock('../../../src/service/table/storage-mode', () => ({ isSqliteMode: () => h.sqliteMode }));
-vi.mock('../../../src/service/template/chat-scope', () => ({
-  buildChatTemplateScopeStateFromCurrent_ACU: (options: any) => ({ mode: 'chat_override', templateStr: JSON.stringify(options.templateSource) }), getChatSheetGuideDataForIsolationKey_ACU: () => h.guideData, getCurrentChatTemplateScopeState_ACU: () => h.scope,
-  normalizeGuideData_ACU: (data: any) => data, sanitizeChatSheetsObject_ACU: (data: any) => data,
-  sanitizeTemplateSnapshotForChat_ACU: h.sanitizeTemplate,
-  setChatSheetGuideDataForIsolationKey_ACU: (_: any, data: any) => { h.guideData = data; h.setGuideData(data); return true; }, setCurrentChatTemplateScopeState_ACU: (state: any) => { h.scope = state; h.setScopeState(state); return true; },
-}));
+vi.mock('../../../src/service/template/chat-scope', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/template/chat-scope')>();
+  return {
+    ...actual,
+    buildChatTemplateScopeStateFromCurrent_ACU: (options: any) => ({ mode: 'chat_override', templateStr: JSON.stringify(options.templateSource) }),
+    getChatSheetGuideDataForIsolationKey_ACU: () => h.guideData,
+    getCurrentChatTemplateScopeState_ACU: () => h.scope,
+    normalizeGuideData_ACU: (data: any) => data,
+    sanitizeChatSheetsObject_ACU: (data: any) => data,
+    sanitizeTemplateSnapshotForChat_ACU: h.sanitizeTemplate,
+    setChatSheetGuideDataForIsolationKey_ACU: (_: any, data: any) => { h.guideData = data; h.setGuideData(data); return true; },
+    setCurrentChatTemplateScopeState_ACU: (state: any) => { h.scope = state; h.setScopeState(state); return true; },
+  };
+});
 vi.mock('../../../src/service/table/table-storage-strategy', () => ({ getStorageProvider: () => ({ mode: h.storageMode, getCurrentData: () => h.providerData, replaceAllData: h.replace, ...(h.hasRestoreRuntime ? { restoreRuntimeSnapshot: h.restoreRuntime } : {}), ...(h.hasClearRuntime ? { clearRuntimeData: h.clearRuntime } : {}), createRuntimeSnapshot: () => { if (h.snapshotError) throw h.snapshotError; return h.runtimeSnapshot; } }), getActiveStorageProvider: () => ({ mode: h.storageMode, getCurrentData: () => h.providerData }), reloadStorageProvider: h.reload }));
 vi.mock('../../../src/service/table/table-history', () => ({ getLatestAiMessageIndexFromChat_ACU: (chat: any[]) => chat.map((m, i) => !m.is_user ? i : -1).filter(i => i >= 0).pop() ?? -1 }));
 vi.mock('../../../src/service/table/table-service', () => ({ persistTablesToChatMessage_ACU: h.persist }));
 vi.mock('../../../src/service/table/table-write-transaction', () => ({ runTableWriteTransaction_ACU: async (_: any, task: any) => task({ runCommit: async (fn: any) => fn(), assertFresh: vi.fn() }) }));
 
 import { buildCurrentTableCheckpoint_ACU, parseTableCheckpointFile_ACU, restoreTableCheckpointToLatestAi_ACU } from '../../../src/service/table/table-checkpoint-transfer';
+import { loadTableStateFromFramesV2_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 
 const data = { mate: { type: 'acu', version: 1 }, sheet_0: { name: '表', content: [['row_id'], ['1']] } };
 const canonicalize = (value: any): any => Array.isArray(value) ? value.map(canonicalize) : value && typeof value === 'object' ? Object.keys(value).sort().reduce((out: any, key) => ({ ...out, [key]: canonicalize(value[key]) }), {}) : value;
@@ -151,6 +183,153 @@ describe('table checkpoint transfer', () => {
     expect(h.chat[0].TavernDB_ACU_InternalSheetGuide).toEqual({ version: 1, tags: {} });
     expect(h.clearRuntime).toHaveBeenCalledOnce();
     expect(h.strictSave).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { replaceMode: '原地替换消息对象', writeImportedFrame: false },
+    { replaceMode: '原地替换消息对象', writeImportedFrame: true },
+    { replaceMode: '替换整个消息数组', writeImportedFrame: false },
+    { replaceMode: '替换整个消息数组', writeImportedFrame: true },
+  ])('R9-B4：同聊天$replaceMode后导入失败（写入导入帧=$writeImportedFrame），最终保存副本、当前数组与冷回放完整还原原表格', async ({ replaceMode, writeImportedFrame }) => {
+    const originalTable = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { uid: 'sheet_0', name: '原物品表', content: [['row_id', '物品'], ['1', '原古剑']] },
+    };
+    const importedTable = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { uid: 'sheet_0', name: '导入新表', content: [['row_id', '物品'], ['1', '导入铁盾']] },
+    };
+    const importedCheckpoint = signCheckpoint({
+      format: 'acu-table-checkpoint',
+      version: 1,
+      createdAt: 2,
+      source: { storageMode: 'native' },
+      tableSnapshot: importedTable,
+      templateSnapshot: { data: importedTable, presetName: '导入预设' },
+      guideSnapshot: { data: importedTable },
+    }) as any;
+
+    const originalV2Tag = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1000,
+            reason: 'init',
+            data: originalTable,
+          },
+          logEntries: [],
+        },
+      },
+    };
+    h.chat = [
+      { is_user: true, mes: '用户开场', TavernDB_ACU_ScopedConfig: { version: 1, old: true }, TavernDB_ACU_InternalSheetGuide: { version: 1, tags: {} } },
+      { is_user: false, mes: 'AI一楼', TavernDB_ACU_IsolatedData: structuredClone(originalV2Tag) },
+    ];
+    h.providerData = structuredClone(originalTable);
+    h.clear.mockImplementationOnce(async () => {
+      delete h.chat[1].TavernDB_ACU_IsolatedData;
+      return { clearedCount: 1, vectorManifestsToDeleteAfterCommit: [] };
+    });
+
+    let savedCopy: any[] | null = null;
+    h.strictSave.mockImplementationOnce(async () => {
+      savedCopy = structuredClone(h.chat);
+    });
+
+    h.persist.mockImplementationOnce(async () => {
+      if (writeImportedFrame) {
+        h.chat[1].TavernDB_ACU_IsolatedData = {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: {
+                kind: 'full',
+                createdAt: 2000,
+                reason: 'import',
+                data: structuredClone(importedTable),
+              },
+              logEntries: [],
+            },
+          },
+        };
+      }
+      const replaced = structuredClone(h.chat);
+      if (replaceMode === '原地替换消息对象') {
+        h.chat.splice(0, h.chat.length, ...replaced);
+      } else {
+        h.chat = replaced;
+      }
+      return { saved: false, error: 'strict failed' };
+    });
+
+    const result = await restoreTableCheckpointToLatestAi_ACU(importedCheckpoint);
+
+    expect(result).toEqual({ success: false, error: 'strict failed' });
+    expect(h.strictSave).toHaveBeenCalledTimes(1);
+    expect(savedCopy).not.toBeNull();
+    // 直接检查最终保存副本与当前消息数组
+    expect(savedCopy![1].TavernDB_ACU_IsolatedData).toEqual(originalV2Tag);
+    expect(h.chat[1].TavernDB_ACU_IsolatedData).toEqual(originalV2Tag);
+    expect(savedCopy![0].TavernDB_ACU_ScopedConfig).toEqual({ version: 1, old: true });
+    expect(savedCopy![0].TavernDB_ACU_InternalSheetGuide).toEqual({ version: 1, tags: {} });
+    // 直接对最终保存副本和当前消息数组做冷回放验证
+    const replayedSaved = await loadTableStateFromFramesV2_ACU(savedCopy!, '');
+    const replayedLive = await loadTableStateFromFramesV2_ACU(h.chat, '');
+    expect(replayedSaved?.sheet_0?.content).toEqual(originalTable.sheet_0.content);
+    expect(replayedLive?.sheet_0?.content).toEqual(originalTable.sheet_0.content);
+  });
+
+  it('R9-B4：同聊天回滚运行时期间宿主再次替换数组，补偿保存前仍还原最新当前数组', async () => {
+    const originalTable = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { uid: 'sheet_0', name: '原物品表', content: [['row_id', '物品'], ['1', '原古剑']] },
+    };
+    const originalV2Tag = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          checkpoint: { kind: 'full', createdAt: 1000, reason: 'init', data: originalTable },
+          logEntries: [],
+        },
+      },
+    };
+    h.chat = [
+      { is_user: true, mes: '用户开场', TavernDB_ACU_ScopedConfig: { version: 1, old: true }, TavernDB_ACU_InternalSheetGuide: { version: 1, tags: {} } },
+      { is_user: false, mes: 'AI一楼', TavernDB_ACU_IsolatedData: structuredClone(originalV2Tag) },
+    ];
+    h.providerData = structuredClone(originalTable);
+    h.runtimeSnapshot = new Uint8Array([7]);
+    h.clear.mockImplementationOnce(async () => {
+      delete h.chat[1].TavernDB_ACU_IsolatedData;
+      return { clearedCount: 1, vectorManifestsToDeleteAfterCommit: [] };
+    });
+    let staleClonedDuringPersist: any[] = [];
+    h.persist.mockImplementationOnce(async () => {
+      staleClonedDuringPersist = structuredClone(h.chat);
+      return { saved: false, error: 'strict failed' };
+    });
+    h.restoreRuntime.mockImplementationOnce(async () => {
+      // 模拟恢复运行时期间宿主又用未还原的克隆数组覆盖了当前 chat
+      h.chat = structuredClone(staleClonedDuringPersist);
+    });
+    let savedCopy: any[] | null = null;
+    h.strictSave.mockImplementationOnce(async () => {
+      savedCopy = structuredClone(h.chat);
+    });
+
+    const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint);
+
+    expect(result).toEqual({ success: false, error: 'strict failed' });
+    expect(savedCopy).not.toBeNull();
+    expect(savedCopy![1].TavernDB_ACU_IsolatedData).toEqual(originalV2Tag);
+    expect(h.chat[1].TavernDB_ACU_IsolatedData).toEqual(originalV2Tag);
+    const replayedSaved = await loadTableStateFromFramesV2_ACU(savedCopy!, '');
+    expect(replayedSaved?.sheet_0?.content).toEqual(originalTable.sheet_0.content);
   });
   beforeEach(() => { vi.clearAllMocks(); h.chat = [{ is_user: true }, { is_user: false, TavernDB_ACU_Data: { old: true } }]; h.providerData = null; h.templateData = data; h.guideData = data; h.runtimeSnapshot = undefined; h.snapshotError = null; h.hasClearRuntime = true; h.hasRestoreRuntime = true; h.sqliteMode = false; h.storageMode = 'native'; h.scope = { version: 1, old: true }; h.guide = { version: 1, tags: {} }; h.peekScope.mockImplementation(() => h.scope); h.peekGuide.mockImplementation(() => h.guide); h.sanitizeTemplate.mockImplementation((source: any) => { const templateObj = typeof source === 'string' ? JSON.parse(source) : JSON.parse(JSON.stringify(source)); return { templateObj, templateStr: JSON.stringify(templateObj) }; }); h.replace.mockImplementation(async (next: any) => { h.providerData = next; return { success: true }; }); h.persist.mockResolvedValue({ saved: true, messageIndex: 1 }); h.clear.mockImplementation(async () => { delete h.chat[1].TavernDB_ACU_Data; return { clearedCount: 1, vectorManifestsToDeleteAfterCommit: [] }; }); h.setScopeState.mockImplementation((state: any) => { h.scope = state; return true; }); });
   it('在解析阶段拒绝非法 JSON、危险键与完整性不匹配', () => { expect(parseTableCheckpointFile_ACU('{')).toMatchObject({ success: false }); expect(parseTableCheckpointFile_ACU('{"format":"acu-table-checkpoint","__proto__":{}}')).toMatchObject({ success: false }); expect(parseTableCheckpointFile_ACU(JSON.stringify({ ...checkpoint, integrity: { algorithm: 'fnv1a', payloadHash: 'bad' } }))).toMatchObject({ success: false }); });

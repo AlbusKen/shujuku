@@ -231,7 +231,7 @@ export function buildCurrentTableCheckpoint_ACU(): TableCheckpointFileV1_ACU {
   return checkpoint;
 }
 
-type MessageFieldSnapshot_ACU = { msg: any; fields: Record<string, { exists: boolean; value: any }> };
+type MessageFieldSnapshot_ACU = { index: number; msg: any; fields: Record<string, { exists: boolean; value: any }> };
 const RESTORE_MESSAGE_FIELDS_ACU = ['TavernDB_ACU_Data', 'TavernDB_ACU_SummaryData', 'TavernDB_ACU_IndependentData', 'TavernDB_ACU_Identity', 'TavernDB_ACU_IsolatedData', 'TavernDB_ACU_ModifiedKeys', 'TavernDB_ACU_UpdateGroupKeys'];
 function captureMessageSnapshots_ACU(chat: any[]): MessageFieldSnapshot_ACU[] {
   const snapshots: MessageFieldSnapshot_ACU[] = [];
@@ -245,13 +245,39 @@ function captureMessageSnapshots_ACU(chat: any[]): MessageFieldSnapshot_ACU[] {
       const exists = Object.prototype.hasOwnProperty.call(msg, key);
       fields[key] = { exists, value: exists && msg[key] !== undefined ? cloneJson_ACU(msg[key]) : undefined };
     }
-    snapshots.push({ msg, fields });
+    snapshots.push({ index, msg, fields });
   });
   return snapshots;
 }
+function applyMessageFieldSnapshot_ACU(target: any, fields: MessageFieldSnapshot_ACU['fields']): void {
+  for (const [key, field] of Object.entries(fields)) {
+    if (field.exists) target[key] = field.value !== undefined ? cloneJson_ACU(field.value) : undefined;
+    else delete target[key];
+  }
+}
+function isSameMessageIdentity_ACU(left: any, right: any): boolean {
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+  return Boolean(left.is_user) === Boolean(right.is_user)
+    && String(left.name ?? '') === String(right.name ?? '')
+    && String(left.send_date ?? '') === String(right.send_date ?? '')
+    && String(left.mes ?? '') === String(right.mes ?? '');
+}
 function restoreMessageSnapshots_ACU(snapshots: MessageFieldSnapshot_ACU[]): void {
-  for (const snapshot of snapshots) for (const [key, field] of Object.entries(snapshot.fields)) {
-    if (field.exists) snapshot.msg[key] = field.value; else delete snapshot.msg[key];
+  for (const snapshot of snapshots) applyMessageFieldSnapshot_ACU(snapshot.msg, snapshot.fields);
+}
+function restoreMessageSnapshotsToLiveChat_ACU(
+  snapshots: MessageFieldSnapshot_ACU[],
+  originalMessageSet: Set<any>,
+  liveChat: any[],
+): void {
+  if (!Array.isArray(liveChat)) return;
+  const liveMessageSet = new Set<any>(liveChat);
+  for (const snapshot of snapshots) {
+    if (liveMessageSet.has(snapshot.msg)) continue;
+    const target = liveChat[snapshot.index];
+    if (!target || originalMessageSet.has(target)) continue;
+    if (!isSameMessageIdentity_ACU(snapshot.msg, target)) continue;
+    applyMessageFieldSnapshot_ACU(target, snapshot.fields);
   }
 }
 
@@ -351,6 +377,7 @@ export async function restoreTableCheckpointToLatestAi_ACU(parsed: TableCheckpoi
   let operationScope: ChatOperationScopeSnapshot_ACU;
   let provider: ReturnType<typeof getStorageProvider>;
   let rollbackStrategy: RuntimeRollbackStrategy_ACU;
+  let originalMessageSet: Set<any>;
   let messageSnapshots: MessageFieldSnapshot_ACU[];
   let oldScopeContainer: any;
   let oldGuideContainer: any;
@@ -376,6 +403,7 @@ export async function restoreTableCheckpointToLatestAi_ACU(parsed: TableCheckpoi
       rollbackStrategy = { kind: 'empty' };
     }
     if (typeof provider.replaceAllData !== 'function') throw new Error('当前表格存储不支持 Checkpoint 数据恢复。');
+    originalMessageSet = new Set<any>(chat);
     messageSnapshots = captureMessageSnapshots_ACU(chat);
     oldScopeContainer = cloneJson_ACU(peekChatScopedConfigContainer_ACU(chat));
     oldGuideContainer = cloneJson_ACU(peekChatSheetGuideContainer_ACU(chat));
@@ -416,6 +444,8 @@ export async function restoreTableCheckpointToLatestAi_ACU(parsed: TableCheckpoi
     };
     if (!inOriginalChat()) return switchedFailure;
     const liveChat = getChatArray_ACU();
+    const liveChatRefs = Array.isArray(liveChat) ? liveChat.slice() : [];
+    restoreMessageSnapshotsToLiveChat_ACU(messageSnapshots, originalMessageSet, liveChat);
     setChatScopedConfigContainer_ACU(liveChat, oldScopeContainer);
     setChatSheetGuideContainer_ACU(liveChat, oldGuideContainer);
     try {
@@ -428,6 +458,15 @@ export async function restoreTableCheckpointToLatestAi_ACU(parsed: TableCheckpoi
         provider.clearRuntimeData!();
       }
       if (!inOriginalChat()) return switchedFailure;
+      const latestLiveChat = getChatArray_ACU();
+      if (
+        latestLiveChat !== liveChat
+        || (Array.isArray(latestLiveChat) && (latestLiveChat.length !== liveChatRefs.length || latestLiveChat.some((msg, idx) => msg !== liveChatRefs[idx])))
+      ) {
+        restoreMessageSnapshotsToLiveChat_ACU(messageSnapshots, originalMessageSet, latestLiveChat);
+        setChatScopedConfigContainer_ACU(latestLiveChat, oldScopeContainer);
+        setChatSheetGuideContainer_ACU(latestLiveChat, oldGuideContainer);
+      }
       applyTemplateScopeForCurrentChat_ACU();
       await saveChatToHostStrict_ACU();
     } catch (rollbackError: any) {
