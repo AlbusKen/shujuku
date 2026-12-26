@@ -5179,23 +5179,6 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
     }
 
     const candidate = buildReplacementPurgedCandidateChat_ACU(chat, isolationKey, plannedIndices, selectedSheetKeys);
-    // 仅当 candidate 确实裁掉了原始帧/日志时，才先对原始 chat 做硬损坏预检：
-    // - 避免原始聊天的硬损坏楼层恰好落在 plannedIndices 内而被 candidate 静默裁掉；
-    // - 当 candidate === chat（未裁掉任何原始记录）时，不重复调用回放且不吞掉返回值，统一由下方分段严格检查处理。
-    if (hasCheckpoint && candidate !== chat) {
-        try {
-            await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
-                updateRuntimeState: false,
-                backgroundFixation: 'skip',
-            });
-        } catch (error) {
-            return {
-                ok: false,
-                error: `追平前检测到聊天历史存在无法读出的损坏记录：${error instanceof Error ? error.message : String(error)}`,
-            };
-        }
-    }
-
     const roots = collectV2FullCheckpointIndices_ACU(candidate, isolationKey);
     if (roots.length === 0) return { ok: true };
     const precedingRoots = roots.filter(index => index <= plannedIndices[0]);
