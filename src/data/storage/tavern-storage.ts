@@ -12,7 +12,7 @@ import { ConfigStorageReadError_ACU, ConfigStorageWriteBlockedError_ACU, extract
 import { getSettingsPersistenceState_ACU, noteSettingsWrite_ACU, noteSettingsWriteFailed_ACU } from './settings-save-confirm';
 
 // ── 常量 ──
-import { idbWriteRequest_ACU, isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
+import { idbRequestToPromise_ACU, idbWriteRequest_ACU, isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
 
 export const USE_TAVERN_SETTINGS_STORAGE_ACU = true;
 export const TAVERN_SETTINGS_NAMESPACE_ACU = `${SCRIPT_ID_PREFIX_ACU}__userscript_settings_v1`;
@@ -371,7 +371,11 @@ export let configIdbPromise_ACU: Promise<any> | null = null;
 export const configIdbCache_ACU = new Map<string, any>();
 export const configIdbDeletedKeys_ACU = new Set<string>();
 const configIdbPendingSyncKeys_ACU = new Set<string>();
+// 等待确认期间，下一次读取也可能失败。保留历次已抢救值，不向普通配置读取暴露部分结果。
+const configIdbRescued_ACU = new Map<string, any>();
 export let configIdbCacheLoaded_ACU = false;
+// 仅本页成功重建过的副本可能包含刚抢救的值；正常打开和重试读取成功都不置位。
+export let configIdbRebuilt_ACU = false;
 export let configIdbCacheLoadingPromise_ACU: Promise<void> | null = null;
 export let configIdbCacheLoadFailed_ACU = false;
 export let configIdbCacheLastError_ACU: { stage: 'idb_open' | 'idb_cursor'; causeName?: string } | null = null;
@@ -382,7 +386,12 @@ export type ConfigIdbWriteFailureEvent_ACU = {
     causeName: string;
 };
 
+export type ConfigIdbSalvage_ACU = { readable: Map<string, any>; unreadable: string[] };
+type DecideRepair_ACU = (salvage: ConfigIdbSalvage_ACU | null) => Promise<boolean>;
 export type ConfigIdbStatusHandlers_ACU = {
+    onReadFailure?: DecideRepair_ACU;
+    onRebuildFailure?: () => void;
+    onRebuilt?: () => void;
     onWriteFailure?: (event: ConfigIdbWriteFailureEvent_ACU) => void;
     onRecovered?: () => void;
 };
@@ -448,8 +457,9 @@ export function openConfigDb_ACU(): Promise<any> {
     return tracked;
 }
 
-async function flushPendingConfigIdbWrites_ACU(db: any): Promise<void> {
-    if (!db || configIdbPendingSyncKeys_ACU.size === 0) return;
+async function flushPendingConfigIdbWrites_ACU(db: any): Promise<boolean> {
+    if (!db || configIdbPendingSyncKeys_ACU.size === 0) return true;
+    let flushed = true;
     const keys = [...configIdbPendingSyncKeys_ACU];
     configIdbPendingSyncKeys_ACU.clear();
     for (const key of keys) {
@@ -465,26 +475,22 @@ async function flushPendingConfigIdbWrites_ACU(db: any): Promise<void> {
         } catch (e) {
             const causeName = extractSafeErrorName_ACU(e) || 'Error';
             logError_ACU(`[TavernStorage] IndexedDB 配置回补同步失败 (cause=${causeName})`);
+            flushed = false;
+            configIdbPendingSyncKeys_ACU.add(key);
             notifyConfigIdbWriteFailure_ACU('flush', causeName);
         }
     }
+    return flushed;
 }
 
-export function loadConfigIdbCache_ACU(options: { retry?: boolean } = {}): Promise<void> {
-    const retry = options.retry === true;
-    if (configIdbCacheLoaded_ACU && !configIdbCacheLoadFailed_ACU) return Promise.resolve();
-    if (configIdbCacheLoadFailed_ACU && !retry) return Promise.resolve();
-    if (configIdbCacheLoadingPromise_ACU) return configIdbCacheLoadingPromise_ACU;
-    if (!isIndexedDbAvailable_ACU()) {
-        configIdbCacheLoaded_ACU = true;
-        configIdbCacheLoadFailed_ACU = false;
-        configIdbCacheLastError_ACU = null;
-        return Promise.resolve();
-    }
-    if (retry) {
-        configIdbPromise_ACU = null;
-    }
-    const loadingPromise = new Promise<void>(async (resolve) => {
+function closeConfigDb_ACU(db: IDBDatabase): void {
+    configIdbPromise_ACU = null;
+    db?.close?.();
+}
+
+function readConfigIdbCache_ACU(): Promise<void> {
+    return new Promise<void>(async (resolve) => {
+        let db: any;
         let stage: 'idb_open' | 'idb_cursor' = 'idb_open';
         const failLoad = (err: unknown, failStage: 'idb_open' | 'idb_cursor') => {
             const causeName = extractSafeErrorName_ACU(err);
@@ -492,11 +498,11 @@ export function loadConfigIdbCache_ACU(options: { retry?: boolean } = {}): Promi
             configIdbCacheLastError_ACU = { stage: failStage, ...(causeName ? { causeName } : {}) };
             configIdbCacheLoadFailed_ACU = true;
             configIdbCacheLoaded_ACU = false;
-            configIdbPromise_ACU = null;
+            closeConfigDb_ACU(db);
             resolve();
         };
         try {
-            const db = await openConfigDb_ACU();
+            db = await openConfigDb_ACU();
             if (!db) {
                 configIdbCacheLoaded_ACU = true;
                 configIdbCacheLoadFailed_ACU = false;
@@ -533,9 +539,9 @@ export function loadConfigIdbCache_ACU(options: { retry?: boolean } = {}): Promi
                         configIdbCacheLoadFailed_ACU = false;
                         configIdbCacheLastError_ACU = null;
                         configIdbCacheLoaded_ACU = true;
+                        configIdbRescued_ACU.clear();
                         if (wasFailed) notifyConfigIdbRecovered_ACU();
-                        void flushPendingConfigIdbWrites_ACU(db);
-                        resolve();
+                        void flushPendingConfigIdbWrites_ACU(db).then(() => resolve());
                     });
                 }
             };
@@ -549,7 +555,114 @@ export function loadConfigIdbCache_ACU(options: { retry?: boolean } = {}): Promi
         } catch (e) {
             failLoad(e, stage);
         }
-    }).finally(() => {
+    });
+}
+
+/** 每个键独立事务，避免丢失 blob 导致整批中止。 */
+async function salvageConfigIdb_ACU(): Promise<ConfigIdbSalvage_ACU | null> {
+    let db: any;
+    try {
+        db = await openConfigDb_ACU();
+        const store = () => db.transaction(CONFIG_IDB_STORE_NAME_ACU, 'readonly').objectStore(CONFIG_IDB_STORE_NAME_ACU);
+        const keys = await idbRequestToPromise_ACU(store().getAllKeys());
+        if (!Array.isArray(keys) || keys.some(key => typeof key !== 'string')) return null;
+        const readable = new Map<string, any>();
+        const unreadable: string[] = [];
+        for (const key of keys) {
+            try {
+                readable.set(key, await idbRequestToPromise_ACU(store().get(key)));
+            } catch {
+                unreadable.push(key);
+            }
+        }
+        return { readable, unreadable };
+    } catch {
+        return null;
+    } finally {
+        closeConfigDb_ACU(db);
+    }
+}
+
+/** 删除成功后才回填。失败期间的本地修改（含删除）优先，直到重读成功才开放直接写入。 */
+async function refillConfigIdb_ACU(entries: Map<string, any>): Promise<void> {
+    for (const [key, value] of entries) {
+        if (configIdbPendingSyncKeys_ACU.has(key) || configIdbDeletedKeys_ACU.has(key)) continue;
+        configIdbCache_ACU.set(key, value);
+        configIdbPendingSyncKeys_ACU.add(key);
+    }
+    const db = await openConfigDb_ACU();
+    if (!db) throw new Error('IndexedDB unavailable');
+    if (!await flushPendingConfigIdbWrites_ACU(db)) {
+        closeConfigDb_ACU(db);
+        throw new Error('IndexedDB refill failed');
+    }
+    await readConfigIdbCache_ACU();
+    if (configIdbCacheLoadFailed_ACU) throw new Error('IndexedDB reload failed');
+    configIdbRebuilt_ACU = true;
+    _configIdbStatusHandlers_ACU?.onRebuilt?.();
+}
+
+// blocked 不是取消；不能再次排队打开或删除。其他页面关闭后原请求仍负责回填。
+let configIdbDeleteRequest_ACU: IDBOpenDBRequest | null = null;
+
+function rebuildConfigIdb_ACU(): Promise<void> {
+    const entries = new Map(configIdbRescued_ACU);
+    const ns = readTavernSettingsNamespace_ACU();
+    if (ns) for (const [key, value] of Object.entries(ns)) {
+        if (value != null) entries.set(key, value);
+    }
+    return new Promise<void>((resolve, reject) => {
+        const request: IDBOpenDBRequest = (topLevelWindow_ACU as any).indexedDB.deleteDatabase(CONFIG_IDB_DB_NAME_ACU);
+        configIdbDeleteRequest_ACU = request;
+        request.onblocked = () => reject(new Error('IndexedDB blocked'));
+        request.onerror = () => {
+            configIdbDeleteRequest_ACU = null;
+            reject(request.error);
+        };
+        request.onsuccess = () => {
+            void refillConfigIdb_ACU(entries).catch(() => {
+                _configIdbStatusHandlers_ACU?.onRebuildFailure?.();
+            }).finally(() => {
+                configIdbDeleteRequest_ACU = null;
+                resolve();
+            });
+        };
+    });
+}
+
+export function loadConfigIdbCache_ACU(options: { retry?: boolean; decideRepair?: DecideRepair_ACU } = {}): Promise<void> {
+    const retry = options.retry === true;
+    if (configIdbCacheLoadingPromise_ACU) return configIdbCacheLoadingPromise_ACU;
+    if (configIdbDeleteRequest_ACU) return Promise.resolve();
+    if (configIdbCacheLoaded_ACU && !configIdbCacheLoadFailed_ACU) return Promise.resolve();
+    if (configIdbCacheLoadFailed_ACU && !retry) return Promise.resolve();
+    if (!isIndexedDbAvailable_ACU()) {
+        configIdbCacheLoaded_ACU = true;
+        configIdbCacheLoadFailed_ACU = false;
+        configIdbCacheLastError_ACU = null;
+        return Promise.resolve();
+    }
+    const loadingPromise = (async () => {
+        await readConfigIdbCache_ACU();
+        if (configIdbCacheLoadFailed_ACU && !retry) await readConfigIdbCache_ACU();
+        const decide = options.decideRepair ?? _configIdbStatusHandlers_ACU?.onReadFailure;
+        if (!configIdbCacheLoadFailed_ACU || !decide) return;
+        const salvage = await salvageConfigIdb_ACU();
+        if (salvage) for (const [key, value] of salvage.readable) configIdbRescued_ACU.set(key, value);
+        try {
+            if (!await decide(salvage)) return;
+        } catch (error) {
+            // 无法核实酒馆内容时不能删除，保留原读失败状态并允许手动重试。
+            logWarn_ACU(`[TavernStorage] 无法确认酒馆配置 (cause=${extractSafeErrorName_ACU(error) || 'Error'})`);
+            _configIdbStatusHandlers_ACU?.onRebuildFailure?.();
+            return;
+        }
+        try {
+            await rebuildConfigIdb_ACU();
+        } catch {
+            _configIdbStatusHandlers_ACU?.onRebuildFailure?.();
+        }
+    })().finally(() => {
         if (configIdbCacheLoadingPromise_ACU === loadingPromise) {
             configIdbCacheLoadingPromise_ACU = null;
         }
@@ -563,8 +676,8 @@ export function ensureConfigIdbCacheLoaded_ACU(): Promise<void> {
 }
 
 /** 显式重试打开并加载 IndexedDB 配置缓存；同一时间只执行一次。 */
-export async function retryConfigIdbCacheLoad_ACU(): Promise<boolean> {
-    await loadConfigIdbCache_ACU({ retry: true });
+export async function retryConfigIdbCacheLoad_ACU(decideRepair?: DecideRepair_ACU): Promise<boolean> {
+    await loadConfigIdbCache_ACU({ retry: true, decideRepair });
     return configIdbCacheLoaded_ACU && !configIdbCacheLoadFailed_ACU;
 }
 
@@ -624,10 +737,20 @@ export function getConfigStorage_ACU(): any {
             causeName: configIdbCacheLoadFailed_ACU ? configIdbCacheLastError_ACU?.causeName : undefined,
         });
     };
+    const missing = Symbol();
+    const readHost = (key: string) => {
+        const ns = hasTavern ? readTavernSettingsNamespace_ACU() : null;
+        return ns && Object.prototype.hasOwnProperty.call(ns, key) ? ns[key] : missing;
+    };
     const storage: any = {
+        // 重建判断和重建后的首写核对不能把本地抢救值误认为酒馆已回填。
+        getTavernItem: (key: string) => {
+            const value = readHost(key);
+            return value === missing ? null : value;
+        },
         getItem: (key: string) => {
-            const ns = hasTavern ? readTavernSettingsNamespace_ACU() : null;
-            if (ns && Object.prototype.hasOwnProperty.call(ns, key)) return ns[key];
+            const value = readHost(key);
+            if (value !== missing) return value;
             // 缓存加载失败或仍未就绪不能作为键不存在的证据（也不能使用部分读取结果）。
             if (configIdbCacheLoadFailed_ACU || (!configIdbCacheLoaded_ACU && isIndexedDbAvailable_ACU())) {
                 throwIdbReadError(key);
@@ -732,9 +855,12 @@ export function _resetTavernStorageState_ACU(): void {
     _configBackendStaleHandler_ACU = null;
     configIdbPromise_ACU = null;
     configIdbCacheLoaded_ACU = false;
+    configIdbRebuilt_ACU = false;
     configIdbCacheLoadingPromise_ACU = null;
+    configIdbDeleteRequest_ACU = null;
     configIdbCacheLoadFailed_ACU = false;
     configIdbCacheLastError_ACU = null;
     pendingSettingsReloadFromIdb_ACU = false;
+    configIdbRescued_ACU.clear();
     configIdbPendingSyncKeys_ACU.clear();
 }

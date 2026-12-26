@@ -10,6 +10,7 @@ const harness = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../src/service/settings/settings-persistence-status', () => ({
+  subscribeLocalConfigRepair_ACU: () => vi.fn(),
   flushPendingLocalConfigCacheUnavailableNotice_ACU: () => harness.flushLocalCacheNotice(),
   getSettingsPersistenceState_ACU: () => harness.state,
   subscribeSettingsPersistence_ACU: (listener: (state: string) => void) => {

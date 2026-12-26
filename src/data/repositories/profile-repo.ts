@@ -25,7 +25,7 @@ function readStoredObject_ACU(key: string, stage?: string): Record<string, any> 
     }
 }
 
-function readGlobalMetaObject_ACU(): Record<string, any> | null {
+export function readGlobalMetaObject_ACU(): Record<string, any> | null {
     const value = readStoredObject_ACU(STORAGE_KEY_GLOBAL_META_ACU, 'global_meta');
     if (value && (
         ('takeoverEnabledGlobal' in value && typeof value.takeoverEnabledGlobal !== 'boolean') ||

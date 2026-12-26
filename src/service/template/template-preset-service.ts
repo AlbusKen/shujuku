@@ -74,22 +74,25 @@ function buildDefaultTemplatePresetsStore_ACU() {
 /**
  * 严格读取模板预设库：
  * - 存储不可读（read_failed）或内容损坏（corrupt）抛结构化错误，绝不伪装为空库；
- * - 仅当键确认不存在时返回默认空结构。
+ * - 仅当键确认不存在时返回 null；不改动最近一次读取错误。
  */
-function readTemplatePresetsStoreStrict_ACU() {
+export function readTemplatePresetsObject_ACU(): Record<string, any> | null {
     const store = getConfigStorage_ACU();
     const parsed = readConfigObject_ACU(store, STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'template_presets_read');
-    const base = buildDefaultTemplatePresetsStore_ACU();
-    if (parsed === null) {
-        lastTemplatePresetsError_ACU = null;
-        return base;
-    }
+    if (parsed === null) return null;
     if ('presets' in parsed && (!parsed.presets || typeof parsed.presets !== 'object' || Array.isArray(parsed.presets))) {
         throw new ConfigStorageReadError_ACU(STORAGE_KEY_TEMPLATE_PRESETS_ACU, 'corrupt', {
             stage: 'template_presets_schema',
         });
     }
+    return parsed;
+}
+
+function readTemplatePresetsStoreStrict_ACU() {
+    const parsed = readTemplatePresetsObject_ACU();
+    const base = buildDefaultTemplatePresetsStore_ACU();
     lastTemplatePresetsError_ACU = null;
+    if (parsed === null) return base;
     return {
         ...base,
         ...parsed,

@@ -6,7 +6,8 @@
 // 属于 service 层（业务编排），不是纯 data 层。
 // ═══════════════════════════════════════════════════════════════
 
-import { STORAGE_KEY_ALL_SETTINGS_ACU, STORAGE_KEY_CUSTOM_TEMPLATE_ACU } from '../../shared/data-constants';
+import { STORAGE_KEY_ALL_SETTINGS_ACU, STORAGE_KEY_CUSTOM_TEMPLATE_ACU, STORAGE_KEY_GLOBAL_META_ACU, STORAGE_KEY_TEMPLATE_PRESETS_ACU, getProfileSettingsKey_ACU, getProfileTemplateKey_ACU } from '../../shared/data-constants';
+
 import { CREATIVE_IDENTITY_LEGACY_PROMPTS_ACU, DEFAULT_BUILTIN_PLOT_PRESETS_ACU, DEFAULT_CHAR_CARD_PROMPT_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_PLOT_SETTINGS_ACU, DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_TABLE_TEMPLATE_ACU, DEFAULT_TIME_RECALL_PLOT_PRESET_ACU, LEGACY_DEFAULT_PROMPTS_V147_ACU, LEGACY_TABLE_TEMPLATE_SNAPSHOTS_V147_ACU, ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, DEFAULT_PROMPTS_REFACTOR_UPGRADE_VERSION_ACU, LEGACY_VECTOR_KEYWORD_PROMPT_GROUPS_V147_ACU, SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION_ACU, TABLE_FILL_PROMPT_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_PROFILE_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU, TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU, TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU, VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU, VECTOR_MEMORY_KEYWORD_PROMPT_REFACTOR_VERSION_ACU, VECTOR_MEMORY_LEGACY_MIN_SCORE_DEFAULTS_ACU, VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU, VECTOR_MEMORY_RECALL_PARAMS_FORCE_OVERRIDE_VERSION_ACU, VECTOR_MEMORY_SOURCE_TEXT_UPGRADE_VERSION_ACU, buildDefaultAgentWorldbookControl_ACU, buildDefaultAgentWorldbookPromptTemplates_ACU, buildDefaultPlotWorldbookConfig_ACU, buildDefaultContentOptimizationPromptGroup_ACU, buildDefaultContentRewritePromptGroup_ACU, defaultWorldbookConfig_ACU, defaultVectorMemoryConfig_ACU, type CharacterWorldbookAutoSelectStore_ACU } from '../../shared/defaults';
 import { TABLE_FILL_MAIN_PROMPT_HISTORY_ACU } from '../../shared/defaults-json.js';
@@ -16,7 +17,7 @@ import { CREATIVE_IDENTITY_PROMPT_UPGRADE_VERSION_ACU, CONTENT_SAFETY_PROMPT_FOR
 import { applyCreativeIdentityProfileUpgrade_ACU, applyCreativeIdentityVectorUpgrade_ACU } from './creative-identity-upgrade';
 import { applyContentSafetyProfileDefaults_ACU, CONTENT_SAFETY_PROFILE_PROMPT_KEYS_ACU, restoreCustomPlotPromptGroups_ACU } from './content-safety-upgrade';
 import { upgradeTimeRecallPrefill_ACU } from '../plot/time-recall-prefill';
-import { globalMeta_ACU, loadGlobalMeta_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
+import { globalMeta_ACU, loadGlobalMeta_ACU, readGlobalMetaObject_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
 import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setGlobalMetaWriteGateHandler_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
 import { buildInMemoryDefaultTemplate_ACU, isDefaultTableTemplateCandidate_ACU, normalizeLoadedTemplateObject_ACU, readAndValidateProfileTemplate_ACU } from './settings-template-loader';
@@ -26,10 +27,16 @@ import { persistSettingsToStorage_ACU } from '../../data/storage/config-storage'
 import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU } from '../../data/storage/config-read';
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
 import { isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
-import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigIdbCacheLoadFailed_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, retryConfigIdbCacheLoad_ACU, setConfigBackendStaleHandler_ACU, setConfigIdbStatusHandlers_ACU, _set_pendingSettingsReloadFromIdb_ACU } from '../../data/storage/tavern-storage';
+import {
+    configIdbCacheLoaded_ACU, configIdbCacheLoadingPromise_ACU, configIdbRebuilt_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU,
+    initTavernSettingsBridge_ACU, isConfigIdbCacheLoadFailed_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU,
+    markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU,
+    retryConfigIdbCacheLoad_ACU, setConfigBackendStaleHandler_ACU, setConfigIdbStatusHandlers_ACU, _set_pendingSettingsReloadFromIdb_ACU,
+    type ConfigIdbSalvage_ACU,
+} from '../../data/storage/tavern-storage';
 import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU } from '../../data/storage/settings-save-confirm';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
-import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
+import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU, readTemplatePresetsObject_ACU } from '../template/template-preset-service';
 import { getCurrentIsolationKey_ACU, settings_ACU, _set_settings_ACU} from '../runtime/state-manager';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { getCurrentCharSettings_ACU, getCurrentWorldbookConfig_ACU } from './settings-readers';
@@ -67,6 +74,7 @@ let pendingLocalConfigCacheNoticeId_ACU: string | null = null;
 let localConfigCacheUnavailableLogged_ACU = false;
 
 function canShowLocalConfigCacheUnavailableNotice_ACU(): boolean {
+    if (isConfigIdbCacheLoadFailed_ACU() && configIdbCacheLoadingPromise_ACU && !pendingRepair_ACU) return false;
     if (!settingsStorageReadyForSave_ACU || settingsReadFailure_ACU) return false;
     if (isProfileTemplateReadUnreadable_ACU('')) return false;
     if (getSettingsPersistenceSnapshot_ACU().state === 'unsaved') return false;
@@ -126,19 +134,91 @@ export function flushPendingLocalConfigCacheUnavailableNotice_ACU(): boolean {
     return enqueueLocalConfigCacheUnavailableNotice_ACU();
 }
 
+export type LocalConfigRepair_ACU = {
+    missing: string[];
+    localOnly: string[] | null;
+    unreadable: string[];
+};
+type RepairListener_ACU = (repair: LocalConfigRepair_ACU | 'failed' | null) => void;
+let pendingRepair_ACU: Parameters<RepairListener_ACU>[0] = null;
+let repairListener_ACU: RepairListener_ACU | null = null;
+
+function publishRepair_ACU(repair: Parameters<RepairListener_ACU>[0]): void {
+    pendingRepair_ACU = repair;
+    repairListener_ACU?.(repair);
+}
+
+export function subscribeLocalConfigRepair_ACU(listener: RepairListener_ACU): () => void {
+    repairListener_ACU = listener;
+    listener(pendingRepair_ACU);
+    return () => { repairListener_ACU = null; };
+}
+
+/** 只检查酒馆自己的键；仓储读取函数仅在键存在时调用，不能让本地回退冒充酒馆记录。 */
+async function decideConfigRepair_ACU(salvage: ConfigIdbSalvage_ACU | null): Promise<boolean> {
+    if (!isTavernBridgeInitSettled_ACU()) await initTavernSettingsBridge_ACU();
+    const store = getConfigStorage_ACU();
+    const connected = store._isTavern;
+    const has = (key: string) => connected && store.getTavernItem(key) != null;
+    const checks: [string, string, () => boolean][] = [
+        [STORAGE_KEY_GLOBAL_META_ACU, '全局配置', () => readGlobalMetaObject_ACU() !== null],
+        [getProfileSettingsKey_ACU(''), '当前设置', () => readProfileSettingsFromStorage_ACU('') !== null],
+        [getProfileTemplateKey_ACU(''), '当前模板', () => readAndValidateProfileTemplate_ACU('').status === 'present'],
+        [STORAGE_KEY_TEMPLATE_PRESETS_ACU, '模板预设库', () => readTemplatePresetsObject_ACU() !== null],
+    ];
+    const missing: string[] = connected ? [] : ['未连接酒馆设置'];
+    for (const [key, label, validate] of checks) {
+        try {
+            if (!has(key) || !validate()) missing.push(label);
+        } catch { missing.push(label); }
+    }
+    const labels = new Map(checks.map(([key, label]) => [key, label]));
+    labels.set(STORAGE_KEY_ALL_SETTINGS_ACU, '旧版设置');
+    labels.set(STORAGE_KEY_CUSTOM_TEMPLATE_ACU, '旧版模板');
+    const label = (key: string, i: number) => labels.get(key) ?? `其他配置 ${i + 1}`;
+    const localOnly = salvage ? [...salvage.readable.keys()].filter(key => !has(key)) : null;
+    const unreadable = salvage?.unreadable ?? [];
+    if (connected && !missing.length && localOnly?.length === 0 && unreadable.every(has)) return true;
+    publishRepair_ACU({ missing, localOnly: localOnly?.map(label) ?? null, unreadable: unreadable.map(label) });
+    return false;
+}
+
+export async function confirmConfigRepair_ACU(): Promise<void> {
+    // 选择期间可能有保存触发重试。先等它结束，再重读抢救，绝不按陈旧的值回填。
+    if (configIdbCacheLoadingPromise_ACU) await configIdbCacheLoadingPromise_ACU;
+    if (settingsIdbRetryPromise_ACU) await settingsIdbRetryPromise_ACU;
+    if (!pendingRepair_ACU || !isConfigIdbCacheLoadFailed_ACU()) return;
+    // 自动重建失败后按当前条件重新判断，不把「处理」当作清除授权。
+    if (pendingRepair_ACU === 'failed') {
+        await retrySettingsLoadAfterIdbFailure_ACU('retry_repair', decideConfigRepair_ACU);
+    } else {
+        await retrySettingsLoadAfterIdbFailure_ACU('confirmed_repair', async () => true);
+    }
+}
+
 setConfigIdbStatusHandlers_ACU({
+    onReadFailure: async salvage => !pendingRepair_ACU && decideConfigRepair_ACU(salvage),
+    onRebuildFailure: () => publishRepair_ACU('failed'),
+    onRebuilt: () => {
+        notify_ACU('success', '已重建本地配置副本，聊天里的表格不受影响。', { title: '本地配置副本' });
+        if (!pendingSettingsReloadFromIdb_ACU && !settingsIdbRetryPromise_ACU && (settingsReadFailure_ACU || isProfileTemplateReadUnreadable_ACU(''))) {
+            void retrySettingsLoadAfterIdbFailure_ACU('rebuild_completed');
+        }
+    },
     onWriteFailure: () => {
         scheduleLocalConfigCacheUnavailableNotice_ACU('idb_write_error');
     },
     onRecovered: () => {
         if (isIndexedDbAvailable_ACU() && !isConfigIdbCacheLoadFailed_ACU()) {
             cancelPendingLocalConfigCacheUnavailableNotice_ACU();
+            publishRepair_ACU(null);
         }
     },
 });
 
 /** 仅供测试重置页面会话级本地副本提醒状态。 */
 export function _resetLocalConfigCacheNoticeStateForTests_ACU(): void {
+    publishRepair_ACU(null);
     if (pendingLocalConfigCacheNoticeId_ACU) {
         removeQueuedNotice_ACU(pendingLocalConfigCacheNoticeId_ACU);
         pendingLocalConfigCacheNoticeId_ACU = null;
@@ -174,6 +254,7 @@ export const _set_settingsStorageReadyForSave_ACU = (val: boolean) => {
  */
 export function retrySettingsLoadAfterIdbFailure_ACU(
     reason = 'manual_retry',
+    decideRepair?: Parameters<typeof retryConfigIdbCacheLoad_ACU>[0],
 ): Promise<{ recovered: boolean; error?: ConfigStorageReadError_ACU }> {
     if (settingsIdbRetryPromise_ACU) return settingsIdbRetryPromise_ACU;
     const pending = (async () => {
@@ -190,7 +271,7 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
         let yieldedAsync = false;
         if (hadIdbFailure && isIndexedDbAvailable_ACU()) {
             yieldedAsync = true;
-            const idbReady = await retryConfigIdbCacheLoad_ACU();
+            const idbReady = await retryConfigIdbCacheLoad_ACU(decideRepair);
             if (!idbReady && !isLocked) {
                 return { recovered: false };
             }
@@ -710,7 +791,9 @@ function checkSettingsWriteGate_ACU(options: { triggerRetry?: boolean } = {}): S
           logError_ACU('Failed to probe config storage before first write:', error);
           return { saved: false, storageType: 'memory', code: 'storage_error', error: '保存设置时发生浏览器存储错误。' };
       }
-      const gate = evaluateFirstWriteServerGate_ACU(store);
+      // 完好副本沿用合并读取，仍能发现加载后才出现的本地设置；重建后只核对酒馆。
+      const gate = evaluateFirstWriteServerGate_ACU(store?.getTavernItem && configIdbRebuilt_ACU
+          ? { _isTavern: store._isTavern, getItem: store.getTavernItem } : store);
       if ('code' in gate) {
           if (gate.driftDetected) {
               logWarn_ACU('[设置保存] 检测到酒馆设置命名空间已在加载后出现配置，已阻止默认配置覆盖并重新加载。');
@@ -962,9 +1045,13 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
           ? legacyTemplateRaw.trim().length > 0
           : Boolean(legacyTemplateRaw && String(legacyTemplateRaw).trim().length > 0);
       let didLegacyMigration = false;
+      const onlyLocal = (key: string) => loadBackend === 'tavern' && typeof store?.getTavernItem === 'function'
+          && configIdbRebuilt_ACU && store.getTavernItem(key) == null;
       if (
           !globalMeta_ACU.migratedLegacySingleStore
           && !legacySettingsUnreadable
+          && !(legacySettingsObj && onlyLocal(STORAGE_KEY_ALL_SETTINGS_ACU))
+          && !(hasLegacyTemplateContent && onlyLocal(STORAGE_KEY_CUSTOM_TEMPLATE_ACU))
           && !legacyHasIsolationCode
           && (legacySettingsObj || hasLegacyTemplateContent)
       ) {
@@ -1002,8 +1089,8 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
       loadStageRef.current = 'profile_recovery';
       globalMeta_ACU.activeIsolationCode = '';
       const savedSettingsAtStage3 = readProfileSettingsFromStorage_ACU(activeCode);
-      const hasPersistedGlobalMeta = !globalMetaMissingOnLoad || didLegacyMigration;
-      const hasPersistedProfileSettings = savedSettingsAtStage3 !== null;
+      const hasPersistedGlobalMeta = (!globalMetaMissingOnLoad || didLegacyMigration) && !onlyLocal(STORAGE_KEY_GLOBAL_META_ACU);
+      const hasPersistedProfileSettings = savedSettingsAtStage3 !== null && !onlyLocal(getProfileSettingsKey_ACU(activeCode));
       const canPersistGlobalMetaDuringLoad = hasPersistedGlobalMeta && hasPersistedProfileSettings;
       const canPersistProfileSettingsDuringLoad = canPersistGlobalMetaDuringLoad;
       let shouldPersistGlobalMetaAfterLoad_ACU = false;
