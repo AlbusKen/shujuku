@@ -811,6 +811,144 @@ describe.each(['native', 'sqlite'] as const)('R7 过渡存档重填 [%s]', mode 
   });
 });
 
+describe.each(['native', 'sqlite'] as const)('R10-1 过渡存档同楼缺失或损坏 storageFrame 写入 [%s]', mode => {
+  const saves: any[][] = [];
+
+  function makeTransitionTag(frameKind: 'missing' | 'corrupt_obj' | 'corrupt_str') {
+    const oldData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '旧铁剑']], 0),
+    };
+    const tag: Record<string, any> = {
+      compatTransitionCheckpoint: {
+        version: 1,
+        kind: 'compat_replay_transition',
+        createdAt: 1700000001000,
+        data: JSON.parse(JSON.stringify(oldData)),
+        cutoff: { messageIndex: 0, seq: 3, operationIndex: 0 },
+        scheduleSummary: { sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } },
+        tolerances: ['unknown_operation_kind_skipped:legacy_bad'],
+      },
+      recoveryBackup: {
+        version: 1,
+        createdAt: 1700000000100,
+        recoveryKind: 'current_table_archive',
+        sourceMessageIndex: 0,
+        rawIsolatedData: 'existing_primary_backup_marker',
+      },
+      recoveryBackupHistory: [{
+        version: 1,
+        createdAt: 1700000000050,
+        recoveryKind: 'current_table_archive',
+        sourceMessageIndex: 0,
+        rawIsolatedData: 'existing_history_backup_marker',
+      }],
+    };
+    if (frameKind === 'corrupt_obj') {
+      tag._acu_storage_version = 2;
+      tag.storageFrame = { version: 2, logEntries: 'corrupt_log_entries_marker' };
+    } else if (frameKind === 'corrupt_str') {
+      tag.storageFrame = 'corrupt_storage_frame_str_marker';
+    }
+    return { tag, oldData };
+  }
+
+  it.each(['missing', 'corrupt_obj'] as const)('persistTableMutationLogV2_ACU 同楼新写入冷回放可见旧行与新行 (%s)', async (frameKind) => {
+    resetAll(mode);
+    const { tag, oldData } = makeTransitionTag(frameKind);
+    h.state.tableTemplate = JSON.stringify({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+    });
+    h.state.chat = [{ ...makeAiMsg('AI 1'), TavernDB_ACU_IsolatedData: { '': tag } }];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(oldData));
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+
+    const afterData = JSON.parse(JSON.stringify(oldData));
+    afterData.sheet_bag.content.push(['2', '新药水']);
+    const operations = mode === 'sqlite'
+      ? [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_bag', statements: ["INSERT INTO sheet_bag (row_id, name) VALUES (2, '新药水');"] }]
+      : [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '新药水'] }];
+    const res = await persistFloor({
+      targetMessageIndex: 0,
+      afterData,
+      operations,
+      filledSheetKeys: ['sheet_bag'],
+      changedSheetKeys: ['sheet_bag'],
+      rev: 'r10-1',
+    });
+    expect(res.saved, res.error).toBe(true);
+    expect(saves.length).toBeGreaterThanOrEqual(1);
+    const savedChat = saves.at(-1)!;
+    expect(JSON.stringify(h.state.chat)).toBe(JSON.stringify(savedChat));
+
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.data?.sheet_bag?.content.slice(1)).toEqual([['1', '旧铁剑'], ['2', '新药水']]);
+
+    const exported = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', savedChat).frames);
+    expect(exported).toContain('existing_primary_backup_marker');
+    expect(exported).toContain('existing_history_backup_marker');
+    expect(exported).toContain('unknown_operation_kind_skipped:legacy_bad');
+    if (frameKind === 'corrupt_obj') {
+      expect(exported).toContain('corrupt_log_entries_marker');
+    }
+  });
+
+  it.each(['missing', 'corrupt_str'] as const)('commitCurrentFloorTemplateChanges_ACU 同楼初始化完整存档不丢旧行且新表可读 (%s)', async (frameKind) => {
+    resetAll(mode);
+    const { tag, oldData } = makeTransitionTag(frameKind);
+    const nextTemplate = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+      sheet_new: makeSheet('sheet_new', '新表', [], 1),
+    };
+    h.state.tableTemplate = JSON.stringify(nextTemplate);
+    h.state.chat = [{ ...makeAiMsg('AI 1'), TavernDB_ACU_IsolatedData: { '': tag } }];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(oldData));
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+
+    const res = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: nextTemplate.sheet_new as any }],
+      guideData: nextTemplate as any,
+      templateSource: nextTemplate as any,
+      syncTemplateScope: false,
+      source: 'test_template_init',
+      reason: 'r10_transition_init',
+      storageMode: mode,
+    });
+    expect(res.saved).toBe(true);
+    expect(saves.length).toBeGreaterThanOrEqual(1);
+    const savedChat = saves.at(-1)!;
+    expect(JSON.stringify(h.state.chat)).toBe(JSON.stringify(savedChat));
+
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.baseKind).toBe('full_checkpoint');
+    expect(cold?.data?.sheet_bag?.content.slice(1)).toEqual([['1', '旧铁剑']]);
+    expect(cold?.data?.sheet_new?.name).toBe('新表');
+
+    const exported = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', savedChat).frames);
+    expect(exported).toContain('existing_primary_backup_marker');
+    expect(exported).toContain('existing_history_backup_marker');
+    expect(exported).toContain('unknown_operation_kind_skipped:legacy_bad');
+    if (frameKind === 'corrupt_str') {
+      expect(exported).toContain('corrupt_storage_frame_str_marker');
+    }
+  });
+});
+
 describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mode) => {
   beforeEach(() => {
     resetAll(mode);
