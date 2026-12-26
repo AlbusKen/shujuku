@@ -28,6 +28,7 @@ import {
   dedupeCompatTransitionRowIdentities_ACU,
   findLatestTransitionCheckpoint_ACU,
   isFrameArtifactAfterSpv79TransitionCutoff_ACU,
+  transitionSkippedUnknownOperations_ACU,
 } from './compat-transition-checkpoint';
 import { didSqliteFallbackAfterReload_ACU, reloadStorageProvider } from './table-storage-strategy';
 import {
@@ -2711,7 +2712,17 @@ function scanArchiveUnreadableRecords_ACU(
     if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) continue;
     const hasV2Trace = hasV2TableHistoryEvidence_ACU(tagData) || tagData.storageFrame !== undefined;
     if (!hasV2Trace) continue;
-    if (isReplayableV2TagData_ACU(tagData)) continue;
+    if (isReplayableV2TagData_ACU(tagData)) {
+      // 帧格式合法不代表操作都读得出。过渡根已吸收的未知操作仅计入旧记录提示，
+      // 原日志随过渡根保留在备份中，不把它当作当前表损坏。
+      if (transitionRef?.messageIndex === messageIndex && transitionSkippedUnknownOperations_ACU(transitionRef)) {
+        unreadableOldRecords.push({
+          messageIndex, aiFloor, attributable: false,
+          reason: '兼容回放时跳过了无法识别的旧操作',
+        });
+      }
+      continue;
+    }
 
     const absorbedByTransition = Boolean(
       transitionRef && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(messageIndex, transitionRef.checkpoint),

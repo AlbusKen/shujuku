@@ -230,6 +230,8 @@ vi.mock('../../src/presentation-v2/bootstrap/mount', () => ({
 }));
 
 import {
+  applyCompatTransitionPlacementsToChat_ACU,
+  buildCompatTransitionFixationPlan_ACU,
   clearLiveReplayCache_ACU,
   deriveSheetLifecycleFromFramesV2_ACU,
   loadTableStateFromFramesV2Detailed_ACU,
@@ -240,9 +242,15 @@ import {
   persistTableMutationLogV2_ACU,
 } from '../../src/service/table/storage-frame-v2-persist';
 import {
+  executeAutoFillStagingGroups_ACU,
+  executeCardUpdateCore_ACU,
   orchestrateManualCatchUp_ACU,
   orchestrateManualUpdate_ACU,
+  processGroupedRuntimeChunk_ACU,
+  processUpdates_ACU,
+  processUpdatesBatch_ACU,
 } from '../../src/service/table/update-orchestrator';
+import { buildAutoUpdatePlan_ACU, executeAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
 import { exportCurrentChatRawV2FramesBackup_ACU } from '../../src/service/table/table-v2-recovery-service';
 import { upsertTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
 import { setChatSheetGuideDataForIsolationKey_ACU, setCurrentChatTemplateScopeState_ACU } from '../../src/service/template/chat-scope';
@@ -321,6 +329,7 @@ function resetAll(storageMode: 'native' | 'sqlite') {
   h.state.isolationKey = '';
   h.state.storageMode = storageMode;
   h.state.settings.storageMode = storageMode;
+  h.state.settings.manualUpdateContextDepth = 5;
   h.state.settings.manualUpdateBatchSize = 5;
   h.state.settings.updateBatchSize = 5;
   h.state.chat = [];
@@ -473,6 +482,190 @@ function buildEmptyRootWithBackupChat(mode: 'native' | 'sqlite') {
   h.state.currentJsonTableData = JSON.parse(JSON.stringify(emptyTemplate));
   clearLiveReplayCache_ACU();
 }
+
+describe('R4：完整存档后有兼容过渡根', () => {
+  let savedChat: any[];
+
+  async function coldRead(expectedBase = 'full_checkpoint') {
+    clearLiveReplayCache_ACU();
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
+      updateRuntimeState: false, skipSnapshotCache: true, compatibilityMode: 'disabled',
+    });
+    expect(replay?.baseKind).toBe(expectedBase);
+    return replay!.data;
+  }
+
+  async function buildChat(withOwner: boolean) {
+    resetAll('native');
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const names = ['全局数据表', '纪要表', '背包物品表', '大总结', '任务与事件表', '选项表', '重要角色表', '主角技能表', '主角信息表'];
+    const keys = ['sheet_quan_ju_shu_ju_biao', 'sheet_ji_yao_biao', 'sheet_bag', 'sheet_summary', 'sheet_task', 'sheet_choices', 'sheet_role', 'sheet_skill', 'sheet_player'];
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      ...Object.fromEntries(keys.map((key, i) => [key, makeSheet(key, names[i], [], i)])),
+    };
+    Object.assign(template, { sheet_ji_yao_biao: makeSheet(keys[1], names[1], [], 1, {
+      headers: ['row_id', '编码索引', '纪要'],
+      ddl: 'CREATE TABLE sheet_ji_yao_biao (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  code TEXT, -- 编码索引\n  note TEXT -- 纪要\n);',
+    }) });
+    h.state.tableTemplate = JSON.stringify(template);
+    const initialData = JSON.parse(h.state.tableTemplate);
+    initialData[keys[0]].content.push(['1', '大厅1']);
+    initialData[keys[1]].content.push(['1', 'AM0001', '旧纪要']);
+    h.state.chat = Array.from({ length: 7 }, (_, i) => ({ is_user: i % 2 === 1, mes: `message ${i}` }));
+    expect((await persistFloor({ targetMessageIndex: 6, afterData: initialData, operations: [],
+      filledSheetKeys: keys, changedSheetKeys: keys.slice(0, 2), rev: 'r4' })).saved).toBe(true);
+    const owner = withOwner ? [keys[1]] : [];
+    const entry = {
+      seq: 1, entryId: 'post-bad-1', createdAt: 1700000003000, source: 'manual_update', targetMessageIndex: 8,
+      aiFloor: 5, filledSheetKeys: owner, changedSheetKeys: owner, groupKeys: [],
+      operations: [{ kind: 'corrupt_unknown_op_after_root', ...(withOwner ? { sheetKey: keys[1] } : {}) }],
+    };
+    h.state.chat.push({ is_user: true, mes: 'user' }, {
+      ...makeAiMsg('AI 5'), TavernDB_ACU_IsolatedData: { '': {
+        _acu_storage_version: 2, storageFrame: { version: 2, headRevision: 'r5', logEntries: [entry] },
+      } },
+    });
+    const plan = await buildCompatTransitionFixationPlan_ACU(h.state.chat, '', { allowIdentityRemaps: false });
+    if (!plan.ok) throw new Error(plan.reason);
+    applyCompatTransitionPlacementsToChat_ACU(h.state.chat, '', plan.placements);
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+    expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+    upsertTemplatePreset_ACU('trial-template-b', JSON.stringify({ ...template,
+      sheet_ce_shi_xin_biao: makeSheet('sheet_ce_shi_xin_biao', '测试新表', [], 9),
+    }));
+    h.saveChatToHostStrict.mockClear();
+    savedChat = JSON.parse(JSON.stringify(h.state.chat));
+    h.saveChatToHostStrict.mockImplementation(async () => {
+      savedChat = JSON.parse(JSON.stringify(h.state.chat));
+    });
+    return { keys, choose: vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null) };
+  }
+
+  function checkBackup() {
+    const backup = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU({ chat: savedChat, isolationKey: '' }));
+    expect(backup).toContain('corrupt_unknown_op_after_root');
+    expect(backup).toContain('post-bad-1');
+  }
+
+  it.each([true, false])('D1/D4 换模板：旧行与新增表均可冷读，坏记录可导出，带归属=%s', async (owned) => {
+    const { keys, choose } = await buildChat(owned);
+    await useTableTemplatePresets().selectChatPreset('trial-template-b');
+    expect(useToastStore().items.filter(item => item.kind === 'error')).toEqual([]);
+    expect(useToastStore().items.filter(item => item.kind === 'info' && item.text.includes('已留备份'))).toHaveLength(1);
+    expect(choose).not.toHaveBeenCalled();
+    expect(h.saveChatToHostStrict).toHaveBeenCalled();
+    const data = await coldRead();
+    expect(data[keys[0]].content.slice(1)).toEqual([['1', '大厅1']]);
+    expect(data[keys[1]].content.slice(1)).toEqual([['1', 'AM0001', '旧纪要']]);
+    expect(data.sheet_ce_shi_xin_biao.name).toBe('测试新表');
+    checkBackup();
+  });
+
+  it('D2 手动重填：全选九表最近一层，连续填写、换模板及冷读', async () => {
+    const { keys, choose } = await buildChat(true);
+    for (const n of [14, 15]) {
+      h.callCustomOpenAI.mockResolvedValue(`<tableEdit><!--\ninsertRow(0, {"0":"大厅${n}"})\ninsertRow(1, {"0":"AM0002","1":"纪要${n}"})\n--></tableEdit>`);
+      const result = await orchestrateManualUpdate_ACU(keys,
+        (indices, mode, options) => processUpdatesBatch_ACU(indices, mode, options,
+          (messages, index, updateMode, silent, targets, request, progress, abort) =>
+            executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request,
+              abort ?? new AbortController(), progress)),
+        async () => { await refreshMergedDataAndNotify_ACU(); }, { clearBeforeUpdate: true });
+      expect(result.success, result.error).toBe(true);
+      if (n === 14) expect(result.currentTableArchiveNotice).toContain('已留备份');
+      else expect(result.currentTableArchiveNotice).toBeUndefined();
+      expect(JSON.stringify(savedChat)).not.toContain('manualRefillSessionV1');
+      const data = await coldRead();
+      expect(data[keys[0]].content.map(row => row[1])).toEqual(['名称', '大厅1', `大厅${n}`]);
+      expect(data[keys[1]].content.slice(1)).toEqual([['1', 'AM0001', '旧纪要'], ['2', 'AM0002', `纪要${n}`]]);
+      checkBackup();
+    }
+    await useTableTemplatePresets().selectChatPreset('trial-template-b');
+    expect(choose).not.toHaveBeenCalled();
+    expect((await coldRead()).sheet_ce_shi_xin_biao.name).toBe('测试新表');
+  });
+
+  it.each(['追平', '自动'])('%s：同楼后续日志仍能直接写入过渡根，不丢旧行', async kind => {
+    const { keys, choose } = await buildChat(true);
+    h.callCustomOpenAI.mockResolvedValue('<tableEdit><!--\ninsertRow(0, {"0":"大厅7"})\n--></tableEdit>');
+    const refreshData = async () => { await refreshMergedDataAndNotify_ACU(); };
+    if (kind === '追平') {
+      const result = await orchestrateManualCatchUp_ACU(keys, refreshData, {});
+      expect(result.success, result.error).toBe(true);
+      expect(result.currentTableArchiveNotice).toMatch(/旧记录读不出.*原记录.*可导出/);
+      expect(result.currentTableArchiveNotice?.match(/旧记录读不出/g)).toHaveLength(1);
+      const again = await orchestrateManualCatchUp_ACU(keys, refreshData, {});
+      expect(again.outcome).toBe('no_work');
+      expect(again.currentTableArchiveNotice).toBeUndefined();
+    } else {
+      const plan = buildAutoUpdatePlan_ACU(h.state.chat, h.state.currentJsonTableData!, h.state.settings, '');
+      const result = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
+        processUpdates: processUpdates_ACU,
+        processGroupedUpdates: processGroupedRuntimeChunk_ACU,
+        processStagingGroupedUpdates: (groups, mode, opts) => executeAutoFillStagingGroups_ACU(groups, mode, {
+          ...opts, boundary: plan.boundary,
+        }),
+        refreshData,
+        loadAllChatMessages: async () => undefined,
+        purgeOldLayerData: async () => undefined,
+      });
+      expect(result.success).toBe(true);
+    }
+    expect(choose).not.toHaveBeenCalled();
+    expect(h.saveChatToHostStrict).toHaveBeenCalled();
+    const data = await coldRead('compat_transition_checkpoint');
+    expect(data[keys[0]].content.map(row => row[1])).toEqual(['名称', '大厅1', '大厅7']);
+    expect(data[keys[1]].content.slice(1)).toEqual([['1', 'AM0001', '旧纪要']]);
+    checkBackup();
+  });
+
+  it('正常聊天追平：不显示旧记录轻提示，不改写原存档', async () => {
+    const { keys, choose } = await buildChat(true);
+    delete h.state.chat[8].TavernDB_ACU_IsolatedData;
+    clearLiveReplayCache_ACU();
+    h.callCustomOpenAI.mockResolvedValue('<tableEdit><!--\ninsertRow(0, {"0":"大厅7"})\n--></tableEdit>');
+    const result = await orchestrateManualCatchUp_ACU(keys,
+      async () => { await refreshMergedDataAndNotify_ACU(); }, {});
+    expect(result.success, result.error).toBe(true);
+    expect(result.currentTableArchiveNotice).toBeUndefined();
+    expect(choose).not.toHaveBeenCalled();
+    expect(savedChat[6].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.kind).toBe('full');
+    expect((await coldRead())[keys[0]].content.map(row => row[1])).toEqual(['名称', '大厅1', '大厅7']);
+  });
+
+  it.each(['取消', '保存失败'])('D2 重填前建档%s：零批次，原聊天完整保留', async kind => {
+    const { keys } = await buildChat(true);
+    const before = JSON.stringify(h.state.chat);
+    const abort = new AbortController();
+    if (kind === '取消') abort.abort();
+    else h.saveChatToHostStrict.mockRejectedValueOnce(new Error('模拟保存失败'));
+    const process = vi.fn();
+    const result = await orchestrateManualUpdate_ACU(keys, process,
+      async () => { await refreshMergedDataAndNotify_ACU(); },
+      { clearBeforeUpdate: true, abortSignal: abort.signal });
+    expect(result.success).toBe(false);
+    if (kind === '取消') expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    else expect(result.error).toContain('模拟保存失败');
+    expect(result.currentTableArchiveNotice).toBeUndefined();
+    expect(process).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(before);
+    expect(JSON.stringify(savedChat)).toBe(before);
+  });
+
+  it('D1 建档保存失败：原聊天完整回滚，不提示已留备份', async () => {
+    await buildChat(true);
+    const before = JSON.stringify(h.state.chat);
+    h.saveChatToHostStrict.mockRejectedValueOnce(new Error('模拟保存失败'));
+    await useTableTemplatePresets().selectChatPreset('trial-template-b');
+    expect(useToastStore().items.some(item => item.kind === 'error' && item.text.includes('模拟保存失败'))).toBe(true);
+    expect(useToastStore().items.some(item => item.kind === 'info' && item.text.includes('已留备份'))).toBe(false);
+    expect(JSON.stringify(h.state.chat)).toBe(before);
+    expect(JSON.stringify(savedChat)).toBe(before);
+  });
+});
 
 describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mode) => {
   beforeEach(() => {

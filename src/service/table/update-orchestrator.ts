@@ -95,6 +95,8 @@ export function resolveTableApiPresetOverride_ACU(tableName: any): string {
     return (typeof preset === 'string' && preset.trim()) ? preset.trim() : '';
 }
 import { checkIfFirstTimeInit_ACU, ensureLegacyStorageMigratedBeforeWrite_ACU } from './table-service';
+import { resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
+import { findLatestTransitionCheckpoint_ACU, transitionSkippedUnknownOperations_ACU } from './compat-transition-checkpoint';
 import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, buildReplacementPurgedCandidateChat_ACU, buildUnreadableOnlyPurgedCandidateChat_ACU, collectV2FullCheckpointIndices_ACU, hasAnyV2Checkpoint_ACU, isDemotedTemplateOnlyEmptyShellChatV2_ACU } from './storage-frame-v2-persist';
 import { parseAndApplyTableEditsToData_ACU, prepareAIInput_ACU } from '../ai/prompt-builder';
 import {
@@ -680,7 +682,7 @@ export interface ManualUpdateResult {
     anchorPreflightSavedBeforeSwitch?: boolean;
     /** 锚点前移目标消息索引（与 anchorPreflightSavedBeforeSwitch 配对透传）。 */
     anchorPreflightCheckpointMessageIndex?: number;
-    /** K2：以当前表格建立新存档且存在根前读不出的旧记录时的事后轻提示（仅原操作成功后由 UI 展示一次）。 */
+    /** 建档备份或过渡根保留旧记录的轻提示（仅原操作成功后由 UI 展示一次）。 */
     currentTableArchiveNotice?: string;
     /** K2：以当前表格建立新存档时检测到的根前不可读旧记录条数。 */
     unreadableOldRecordCount?: number;
@@ -5976,13 +5978,11 @@ export async function orchestrateManualCatchUp_ACU(
     let skippedPreBoundaryFloors: SkippedPreBoundaryFloorInfo_ACU[] = [];
     const archiveSuccessFields = () => {
         const skippedNotice = formatSkippedPreBoundaryNotice_ACU(skippedPreBoundaryFloors);
-        const archiveNotice = (rewriteState.rewriteKind === 'current_table_archive' || rewriteState.rewriteKind === 'selective_table_archive')
-            ? rewriteState.unreadableNotice
-            : undefined;
+        const archiveNotice = rewriteState.unreadableNotice;
         const combinedNotice = [archiveNotice, skippedNotice].filter(Boolean).join('；') || undefined;
         return {
             ...(combinedNotice ? { currentTableArchiveNotice: combinedNotice } : {}),
-            ...(archiveNotice ? { unreadableOldRecordCount: rewriteState.unreadableOldRecordCount } : {}),
+            ...(archiveNotice && rewriteState.unreadableOldRecordCount !== undefined ? { unreadableOldRecordCount: rewriteState.unreadableOldRecordCount } : {}),
             ...(skippedPreBoundaryFloors.length > 0 ? {
                 skippedPreBoundaryFloors: skippedPreBoundaryFloors.map(item => ({
                     ...item,
@@ -6937,6 +6937,12 @@ export async function orchestrateManualCatchUp_ACU(
             }
             const liveChat = getChatArray_ACU();
             const currentIsoKey = getCurrentIsolationKey_ACU();
+            // 同楼后续日志可直接写在过渡根后，无需改写。只在本轮确有提交且回放仍使用
+            // 该根时沿用一次成功提示；没有生成 recoveryBackup，不能声称已另建备份。
+            if (committedBucketCount > 0 && !rewriteState.unreadableNotice && replay?.baseKind === 'compat_transition_checkpoint'
+                && transitionSkippedUnknownOperations_ACU(findLatestTransitionCheckpoint_ACU(liveChat, currentIsoKey, safeTargetMessageIndex))) {
+                rewriteState.unreadableNotice = '有旧记录读不出，原记录已保留，可导出原始数据帧备份。';
+            }
             const hasLaterMutations = hasV2StateMutationsAfterMessageIndex_ACU(liveChat, currentIsoKey, safeTargetMessageIndex);
             if (hasLaterMutations) {
                 // 追平终点早于后续 V2 状态/结构变更帧时，内存运行时已重载为全聊天 head，
@@ -7666,6 +7672,11 @@ async function ensureManualRefillAnchorHealth_ACU(
             const validation = await validateCurrentChatTableRecovery_ACU({ chat, isolationKey });
             if (!validation.success) {
                 return 'error' in validation && validation.error ? validation.error : '当前 V2 历史无法通过严格回放检查。';
+            }
+            // 重填末端快照要求 full_checkpoint；过渡根能严格读取，却不能承载这次提交。
+            // 增量更新不提交末端快照；这里只在新重填清理前处理，不能改写续跑会话。
+            if (!options.checkZeroRoot && resolveV2ReplayRoot_ACU(chat, isolationKey).transitionRef) {
+                return '当前回放起点为过渡存档，手动重填需先以当前表格建立完整存档。';
             }
         }
         return null;

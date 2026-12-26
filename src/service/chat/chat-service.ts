@@ -48,7 +48,7 @@ import { runScopedRetentionGcAfterFlush_ACU } from '../vector/summary-vector-ind
 import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from '../table/storage-strategy-resolver';
 import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, sortHiddenSheetKeysByHideOrder_ACU } from '../table/storage-frame-v2-replay';
 import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU, getLatestFrameSheetCheckpoint_ACU } from '../table/storage-frame-v2-sheet-events';
-import { assertSingleActiveFullCheckpointV2_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
+import { assertSingleActiveFullCheckpointV2_ACU, collectCurrentTableArchiveBackups_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
 import {
     applyNativeSwipeStatePatches_ACU,
     planNativeSwipeStateReconcileForBodyEdit_ACU,
@@ -4872,7 +4872,20 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             const msg = candidateChat[idx];
             if (!msg || msg.is_user) continue;
 
+            // 过渡根转成的当前表格存档包含范围之前的行；旧 full 已降为 fallback。
+            // 重填同楼只替换后续日志和单表事件，不能连同这个回放基底一起删掉。
+            const tag = readIsolatedTagData_ACU(msg, isolationKey);
+            const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
+            const keepBase = idx === normalizedIndices[0] && root?.archiveProvenance?.kind === 'current_table_archive'
+                && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
             const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames);
+            if (keepBase && changed) {
+                prepareManualRefillDataContainer_ACU(msg);
+                const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey];
+                cleaned._acu_storage_version = 2;
+                cleaned.storageFrame ??= { version: 2, logEntries: [] };
+                cleaned.storageFrame.checkpoint = root;
+            }
             if (changed) {
                 clearedCount++;
                 logDebug_ACU(`[手动重填预清理] 已清理消息索引 ${idx} 上选中表的范围内旧数据 (标签: ${isolationKey || '无'})`);
