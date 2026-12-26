@@ -44,10 +44,15 @@ export { migrateContentNullToRowId };
           && canonicalizeDisplayName_ACU(guideData[key]?.name) === canonicalName);
   }
 
-  export async function mergeAllIndependentTablesLegacyV1_ACU(snapshot?: {
+  interface MergeLegacyV1InternalResult_ACU {
+      data: Record<string, any> | null;
+      fromGuideFallback: boolean;
+  }
+
+  async function mergeAllIndependentTablesLegacyV1Internal_ACU(snapshot?: {
       chat: any[]; isolationKey: string; sheetGuideData: any; templateSheetKeys: string[];
       isolationConfig: { enabled: boolean; code: string }; templateData: Record<string, any>;
-  }) {
+  }): Promise<MergeLegacyV1InternalResult_ACU> {
       // 桥接只消费显式快照；诊断和调度写入仅发生在调用内存，不触碰普通运行时。
       const tableStates = snapshot ? {} as typeof independentTableStates_ACU : independentTableStates_ACU;
       const registerSheets = snapshot ? (_data: unknown): void => undefined : registerMergeSourceSheets_ACU;
@@ -58,7 +63,7 @@ export { migrateContentNullToRowId };
       const chat = snapshot ? snapshot.chat : getChatArray_ACU();
       if (!chat || chat.length === 0) {
           logDebug_ACU('Cannot merge data: Chat history is empty.');
-          return null;
+          return { data: null, fromGuideFallback: false };
       }
 
       // [数据隔离核心] 获取当前隔离标签键名
@@ -301,9 +306,12 @@ export { migrateContentNullToRowId };
               const base = materializeDataFromSheetGuide_ACU(sheetGuideData, { includeSeedRows: false });
               const orderedKeys = getSortedSheetKeys_ACU(base,
                   snapshot ? { ignoreChatGuide: true, includeMissingFromGuide: true, templateSnapshot: snapshot.templateData } : undefined);
-              return migrateContentNullToRowId(reorderDataBySheetKeys_ACU(base, orderedKeys));
+              return {
+                  data: migrateContentNullToRowId(reorderDataBySheetKeys_ACU(base, orderedKeys)),
+                  fromGuideFallback: true,
+              };
           }
-          return null;
+          return { data: null, fromGuideFallback: false };
       }
 
       // [兼容迁移] 旧版：updateConfig 的 0 表示"沿用UI"；新版：-1 表示"沿用UI"
@@ -363,7 +371,15 @@ export { migrateContentNullToRowId };
       const orderedKeys = getSortedSheetKeys_ACU(mergedData,
           snapshot ? { ignoreChatGuide: true, includeMissingFromGuide: true, templateSnapshot: snapshot.templateData } : undefined);
       mergedData = reorderDataBySheetKeys_ACU(mergedData, orderedKeys);
-      return migrateContentNullToRowId(mergedData);
+      return { data: migrateContentNullToRowId(mergedData), fromGuideFallback: false };
+  }
+
+  export async function mergeAllIndependentTablesLegacyV1_ACU(snapshot?: {
+      chat: any[]; isolationKey: string; sheetGuideData: any; templateSheetKeys: string[];
+      isolationConfig: { enabled: boolean; code: string }; templateData: Record<string, any>;
+  }) {
+      const result = await mergeAllIndependentTablesLegacyV1Internal_ACU(snapshot);
+      return result.data;
   }
 
   // ── 单表隔离信息暂存（模块级，无状态污染）──
@@ -432,6 +448,8 @@ export { migrateContentNullToRowId };
   export interface MergeAllIndependentTablesResult_ACU {
       data: Record<string, any> | null;
       scopeChanged: boolean;
+      /** 未从聊天历史读出任何表格、改用指导表物化空结构垫底时为 true。 */
+      fromGuideFallback?: boolean;
   }
 
   export async function mergeAllIndependentTablesDetailed_ACU(): Promise<MergeAllIndependentTablesResult_ACU> {
@@ -488,7 +506,8 @@ export { migrateContentNullToRowId };
       }
 
       if (strategy.mode === 'legacy-v1') {
-          const mergedLegacyData = await mergeAllIndependentTablesLegacyV1_ACU();
+          const legacyMerge = await mergeAllIndependentTablesLegacyV1Internal_ACU();
+          const mergedLegacyData = legacyMerge.data;
           const sourceInventory = consumeLastMergeSourceInventory_ACU();
           if (!isScopeCurrent()) {
               logWarn_ACU('[TableStorage] 旧存储合并期间当前聊天或隔离标识已切换，已放弃返回原聊天数据。');
@@ -517,7 +536,11 @@ export { migrateContentNullToRowId };
               if (!migrationResult.migrated) {
                   if (migrationResult.committedToOriginalChat) {
                       logWarn_ACU(`[TableStorage] 原聊天旧存储迁移已保存，但后置校验未通过，临时回退直读原数据：${migrationResult.error || '请重新加载当前聊天核对数据'}`);
-                      return { data: migrateContentNullToRowId(mergedLegacyData), scopeChanged: false };
+                      return {
+                          data: migrateContentNullToRowId(mergedLegacyData),
+                          scopeChanged: false,
+                          ...(legacyMerge.fromGuideFallback ? { fromGuideFallback: true } : {}),
+                      };
                   }
                   throw new Error(`旧存储迁移到 V2 失败: ${migrationResult.error || '未执行迁移'}`);
               }
@@ -544,16 +567,24 @@ export { migrateContentNullToRowId };
               // ensureLegacyStorageMigratedBeforeWrite_ACU 维持严格，写仍要求迁移成功。
               const message = migrationError instanceof Error ? migrationError.message : String(migrationError);
               logWarn_ACU(`[TableStorage] 旧存储迁移失败，已降级为直读旧格式（数据可用，写入前仍需完成迁移）：${message}`);
-              return { data: migrateContentNullToRowId(mergedLegacyData), scopeChanged: false };
+              return {
+                  data: migrateContentNullToRowId(mergedLegacyData),
+                  scopeChanged: false,
+                  ...(legacyMerge.fromGuideFallback ? { fromGuideFallback: true } : {}),
+              };
           }
       }
 
-      const fallbackMerged = await mergeAllIndependentTablesLegacyV1_ACU();
+      const fallbackMerged = await mergeAllIndependentTablesLegacyV1Internal_ACU();
       if (!isScopeCurrent()) {
           logWarn_ACU('[TableStorage] 旧存储兜底合并等待期间当前聊天或隔离标识已切换，已放弃返回原聊天数据。');
           return { data: null, scopeChanged: true };
       }
-      return { data: migrateContentNullToRowId(fallbackMerged), scopeChanged: false };
+      return {
+          data: migrateContentNullToRowId(fallbackMerged.data),
+          scopeChanged: false,
+          ...(fallbackMerged.fromGuideFallback ? { fromGuideFallback: true } : {}),
+      };
   }
 
   export async function mergeAllIndependentTables_ACU() {
