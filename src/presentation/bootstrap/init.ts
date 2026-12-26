@@ -1635,6 +1635,11 @@ export   function mainInitialize_ACU() {
           }
           // 聊天消息投影由下方 refreshMergedDataAndNotifyWithUI_ACU 内部统一加载；
           // provisional bridge 恢复门直接读取宿主聊天，不依赖消息投影，这里不再重复全量拉取。
+          // 与 CHAT_CHANGED 对齐：resetScriptStateForNewChat_ACU 内部 loadSettings_ACU()
+          // 会把 TABLE_TEMPLATE_ACU 重置为全局模板；此处在有活跃聊天消息时恢复当前聊天模板作用域。
+          if (hasActiveChatMessages_ACU()) {
+            applyTemplateScopeForCurrentChat_ACU();
+          }
 
           // [provisional bridge] 启动加载当前聊天后统一恢复门：
           // 若上次运行崩溃留下 active provisional bridge（原 full 被暂存、临时根在链上），

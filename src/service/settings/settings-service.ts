@@ -228,10 +228,7 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
 
         try {
             loadSettings_ACU();
-            if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
-                notifySettingsDeferredLoadSettled_ACU();
-                notifyChatConfigurationChanged_ACU('fill-mode');
-            }
+            finalizeDeferredSettingsReload_ACU();
             return { recovered: !isConfigIdbCacheLoadFailed_ACU() && settingsStorageReadyForSave_ACU };
         } catch (error) {
             const readErr = error instanceof ConfigStorageReadError_ACU
@@ -253,6 +250,27 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
 }
 let settingsReloadAfterIdbScheduled_ACU = false;
 
+function finalizeDeferredSettingsReload_ACU(): void {
+  // 延迟重载内部 loadSettings_ACU() 会把 TABLE_TEMPLATE_ACU 重置为全局模板；
+  // 若当前聊天已存在聊天级模板作用域，立即重新应用；无聊天级模板时保持刚加载的全局模板。
+  try {
+      const isolationKey = getCurrentIsolationKey_ACU();
+      const hasChatScope = Boolean(
+          getCurrentChatTemplateScopeState_ACU({ isolationKey })
+          || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey }),
+      );
+      if (hasChatScope) {
+          applyTemplateScopeForCurrentChat_ACU({ isolationKey });
+      }
+  } catch (error) {
+      logWarn_ACU('[设置加载] 延迟重载后重新应用聊天模板作用域失败:', error);
+  }
+  if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
+      notifySettingsDeferredLoadSettled_ACU();
+      notifyChatConfigurationChanged_ACU('fill-mode');
+  }
+}
+
 function scheduleSettingsReloadAfterIdbReady_ACU(reason: string): void {
   setSettingsDeferredLoadPending_ACU(true);
   if (settingsReloadAfterIdbScheduled_ACU) return;
@@ -264,10 +282,7 @@ function scheduleSettingsReloadAfterIdbReady_ACU(reason: string): void {
       if (pendingSettingsReloadFromIdb_ACU) {
           _set_pendingSettingsReloadFromIdb_ACU(false);
           loadSettings_ACU();
-          if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
-              notifySettingsDeferredLoadSettled_ACU();
-              notifyChatConfigurationChanged_ACU('fill-mode');
-          }
+          finalizeDeferredSettingsReload_ACU();
       }
   }).catch(() => {
       settingsReloadAfterIdbScheduled_ACU = false;
@@ -291,10 +306,7 @@ function scheduleSettingsReloadAfterBridgeReady_ACU(reason: string): void {
       settingsReloadAfterBridgeScheduled_ACU = false;
       try {
           loadSettings_ACU();
-          if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
-              notifySettingsDeferredLoadSettled_ACU();
-              notifyChatConfigurationChanged_ACU('fill-mode');
-          }
+          finalizeDeferredSettingsReload_ACU();
       } catch (error) {
           logError_ACU('[设置加载] 桥接就绪后重载失败，保存门禁保持关闭。', error);
       }
@@ -305,10 +317,7 @@ function reloadSettingsFromTavernBackend_ACU(): void {
   logWarn_ACU('[设置加载] 酒馆设置已可用，丢弃本地副本并从酒馆设置重新加载。');
   try {
       loadSettings_ACU();
-      if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
-          notifySettingsDeferredLoadSettled_ACU();
-          notifyChatConfigurationChanged_ACU('fill-mode');
-      }
+      finalizeDeferredSettingsReload_ACU();
   } catch (error) {
       logError_ACU('[设置加载] 从酒馆设置重新加载失败，保存门禁保持关闭。', error);
   }
@@ -316,18 +325,12 @@ function reloadSettingsFromTavernBackend_ACU(): void {
 
 function reloadSettingsAfterServerConflict_ACU(): void {
   loadSettings_ACU();
-  if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
-      notifySettingsDeferredLoadSettled_ACU();
-      notifyChatConfigurationChanged_ACU('fill-mode');
-  }
+  finalizeDeferredSettingsReload_ACU();
 }
 
 function reloadSettingsForBaselineRecovery_ACU(): void {
   loadSettings_ACU();
-  if (!pendingSettingsReloadFromIdb_ACU && !settingsReloadAfterBridgeScheduled_ACU) {
-      notifySettingsDeferredLoadSettled_ACU();
-      notifyChatConfigurationChanged_ACU('fill-mode');
-  }
+  finalizeDeferredSettingsReload_ACU();
 }
 
 /**
