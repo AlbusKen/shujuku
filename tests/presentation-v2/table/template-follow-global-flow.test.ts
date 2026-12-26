@@ -134,6 +134,25 @@ describe('runFollowGlobalTemplateFlow_ACU', () => {
     expect(toastMsg).toContain('目标相关 operation 无法验证');
     expect(toastMsg).not.toContain('history_indeterminate');
   });
+
+  it('跟随全局成功且存在旧记录备份提示时，toast.info 传 alwaysShowContent: true', async () => {
+    const ui = makeUi();
+    const archiveText = '有 1 条旧记录读不出，已留备份。';
+    mocks.follow.mockImplementationOnce(async (opts: any) => {
+      opts.rewriteState.rewriteUsed = true;
+      opts.rewriteState.rewriteKind = 'current_table_archive';
+      opts.rewriteState.unreadableOldRecordCount = 1;
+      opts.rewriteState.unreadableNotice = archiveText;
+      return { saved: true, mode: 'inherit_global', presetName: '全局A' };
+    });
+
+    expect(await runFollowGlobalTemplateFlow_ACU(ui)).toBe(true);
+    expect(ui.toast.info).toHaveBeenCalledWith(archiveText, {
+      muteable: false,
+      durationMs: 6000,
+      alwaysShowContent: true,
+    });
+  });
 });
 
 describe('promptFollowGlobalAfterSetDefault_ACU', () => {

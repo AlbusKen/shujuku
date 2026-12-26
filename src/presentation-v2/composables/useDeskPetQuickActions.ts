@@ -794,7 +794,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
           finishCatchUp('error', msg, result.diagnosticCode);
         }
         if ((ended || result.outcome === 'sync_pending' || result.outcome === 'progress_metadata_failed') && result.currentTableArchiveNotice) {
-          notify_ACU('info', result.currentTableArchiveNotice, { title: CATCH_UP_TITLE });
+          notify_ACU('info', result.currentTableArchiveNotice, { title: CATCH_UP_TITLE, alwaysShowContent: true });
         }
       } catch (error) {
         logError_ACU('[ACU-V2] deskPet acceptCatchUp failed', error);

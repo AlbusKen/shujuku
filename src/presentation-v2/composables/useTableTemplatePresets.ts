@@ -396,7 +396,7 @@ export function useTableTemplatePresets() {
         toast.warning(result.postCommitWarning, { muteable: false, durationMs: 6000 });
       }
       flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-        toast.info(notice, { muteable: false, durationMs: 6000 });
+        toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       });
       message.value = null;
       // S1-2：当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
@@ -552,7 +552,7 @@ export function useTableTemplatePresets() {
         toast.warning(result.postCommitWarning, { muteable: false, durationMs: 6000 });
       }
       flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-        toast.info(notice, { muteable: false, durationMs: 6000 });
+        toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       });
       message.value = null;
     });
@@ -625,7 +625,7 @@ export function useTableTemplatePresets() {
       if (warning) toast.warning(warning, { muteable: false, durationMs: 6000 });
       else toast.success('已恢复历史模板归档。', { muteable: false });
       flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-        toast.info(notice, { muteable: false, durationMs: 6000 });
+        toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       });
     });
   }
@@ -697,7 +697,7 @@ export function useTableTemplatePresets() {
       message.value = null;
       toast.success(`已另存为全局模板预设「${finalName}」。`);
       flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-        toast.info(notice, { muteable: false, durationMs: 6000 });
+        toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       });
     });
   }
@@ -748,7 +748,7 @@ export function useTableTemplatePresets() {
           );
         }
         flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-          toast.info(notice, { muteable: false, durationMs: 6000 });
+          toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
         });
       }
       message.value = null;
@@ -832,7 +832,7 @@ export function useTableTemplatePresets() {
         toast.success(`模板已保存并切换为「${finalName}」。`, { muteable: false });
       }
       flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-        toast.info(notice, { muteable: false, durationMs: 6000 });
+        toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       });
     });
   }

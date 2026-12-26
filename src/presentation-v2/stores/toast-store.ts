@@ -41,6 +41,8 @@ export interface ToastOptions {
   busy?: boolean;
   /** 业务错误码（如续写的 CONTINUATION_*），随一次性通知传给桌宠气泡展示。 */
   code?: string;
+  /** 为 true 时即使桌宠未开启「显示真实工作内容」也直接展示正文，仅用于必须直出的提醒。 */
+  alwaysShowContent?: boolean;
 }
 
 const DEFAULT_DURATION_BY_KIND: Record<ToastKind, number> = {
@@ -211,9 +213,10 @@ export const useToastStore = defineStore("acu-v2-toast", {
         endTask(id, outcome);
         return;
       }
-      const hubOptions: { actions?: NoticeAction_ACU[]; code?: string } = {};
+      const hubOptions: { actions?: NoticeAction_ACU[]; code?: string; alwaysShowContent?: boolean } = {};
       if (action) hubOptions.actions = [action];
       if (options.code) hubOptions.code = options.code;
+      if (options.alwaysShowContent === true) hubOptions.alwaysShowContent = true;
       notify_ACU(item.kind, item.text, hubOptions);
     },
     toHubAction(id: string, action: ToastAction): NoticeAction_ACU {

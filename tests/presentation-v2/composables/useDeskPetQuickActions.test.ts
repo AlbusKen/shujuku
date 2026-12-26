@@ -609,4 +609,30 @@ describe('useDeskPetQuickActions', () => {
     clearLastHybridAlgoRecallDiagnostic_ACU();
     scope.stop();
   });
+
+  it('桌宠一键追平完成后带 currentTableArchiveNotice 时传 alwaysShowContent: true', async () => {
+    const archiveText = '有 1 条旧记录读不出，已留备份。';
+    orchestrateResult = {
+      success: true,
+      outcome: 'complete',
+      committedBucketCount: 2,
+      dataCommitted: true,
+      currentTableArchiveNotice: archiveText,
+    };
+    const { actions, scope, getNoticeHubSnapshot_ACU } = await importQuickActions();
+
+    await actions.requestCatchUp();
+    await waitForCondition(() => actions.confirm.value !== null, '追平确认卡');
+    actions.acceptCatchUp();
+    await waitForCondition(() => getNoticeHubSnapshot_ACU().notices.length >= 2, '追平结果与旧记录提示');
+
+    const notices = getNoticeHubSnapshot_ACU().notices;
+    expect(notices[0].text).toContain('共写入 2 段');
+    expect(notices[1]).toMatchObject({
+      kind: 'info',
+      text: archiveText,
+      alwaysShowContent: true,
+    });
+    scope.stop();
+  });
 });

@@ -887,4 +887,67 @@ describe('useNoticeCarousel 外观节奏', () => {
       stop();
     }
   });
+
+  it('队首待播提示带 alwaysShowContent 时先播提示不插冷笑话，冷笑话延后按原节奏播，普通提示节奏不变', async () => {
+    const pet = ref(defaultDeskPetAppearance_ACU());
+    pet.value.jokes = { mode: 'replace', heading: '冷知识', items: ['自定义笑话'] };
+    const bubble = ref(defaultNoticeBubbleAppearance_ACU());
+    bubble.value.carousel = { slideMs: 1000, slidesPerJoke: 1, idleJokeMs: 0 };
+    const { carousel, stop } = startCarousel(pet, bubble);
+    try {
+      notify_ACU('success', '手动填表完成。');
+      notify_ACU('info', '有 1 条旧记录读不出，已留备份。', { alwaysShowContent: true });
+      notify_ACU('info', '后续普通提示');
+      await nextTick();
+
+      // 第 1 片：完成消息（slidesSinceJoke 变为 1，已达 slidesPerJoke）
+      expect(carousel.slide.value).toMatchObject({ type: 'notice', notice: { text: '手动填表完成。' } });
+
+      // 第 2 片：队首是 alwaysShowContent，必须紧跟播报而不被冷笑话插队
+      await advance(1000);
+      expect(carousel.slide.value).toMatchObject({
+        type: 'notice',
+        notice: { text: '有 1 条旧记录读不出，已留备份。', alwaysShowContent: true },
+      });
+
+      // 第 3 片：之后队首是普通提示，冷笑话按原节奏补播
+      await advance(1000);
+      expect(carousel.slide.value).toMatchObject({ type: 'joke', text: '自定义笑话', heading: '冷知识' });
+
+      // 第 4 片：随后播放剩余普通提示
+      await advance(1000);
+      expect(carousel.slide.value).toMatchObject({ type: 'notice', notice: { text: '后续普通提示' } });
+    } finally {
+      stop();
+    }
+  });
+
+  it('静默模式下带 alwaysShowContent 的提示也不弹出', async () => {
+    const pet = ref(defaultDeskPetAppearance_ACU());
+    const bubble = ref(defaultNoticeBubbleAppearance_ACU());
+    const silent = ref(true);
+    const snapshot = shallowRef(getNoticeHubSnapshot_ACU());
+    const unsubscribe = subscribeNoticeHub_ACU(() => {
+      snapshot.value = getNoticeHubSnapshot_ACU();
+    });
+    const hubState = {
+      snapshot,
+      silent: computed(() => silent.value),
+      petEnabled: computed(() => true),
+      jokesEnabled: computed(() => true),
+      showRealWork: computed(() => false),
+      petAppearance: computed(() => pet.value),
+      bubbleAppearance: computed(() => bubble.value),
+    };
+    const scope = effectScope();
+    const carousel = scope.run(() => useNoticeCarousel(hubState, computed(() => [])))!;
+    try {
+      notify_ACU('info', '有 1 条旧记录读不出，已留备份。', { alwaysShowContent: true });
+      await nextTick();
+      expect(carousel.slide.value).toBeNull();
+    } finally {
+      scope.stop();
+      unsubscribe();
+    }
+  });
 });

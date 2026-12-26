@@ -126,7 +126,8 @@ export function useNoticeCarousel(hubState: NoticeHubState, tasks: ComputedRef<A
       return;
     }
     const slidesPerJoke = rhythm.value.slidesPerJoke;
-    if (hubState.jokesEnabled.value && slidesPerJoke > 0 && slidesSinceJoke >= slidesPerJoke && hasContent()) {
+    const headAlwaysShow = hubState.snapshot.value.notices[0]?.alwaysShowContent === true;
+    if (!headAlwaysShow && hubState.jokesEnabled.value && slidesPerJoke > 0 && slidesSinceJoke >= slidesPerJoke && hasContent()) {
       slidesSinceJoke = 0;
       showJoke();
       return;

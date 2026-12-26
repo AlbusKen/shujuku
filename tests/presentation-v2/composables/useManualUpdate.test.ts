@@ -802,3 +802,166 @@ describe('useManualUpdate 手动追平表更新通知', () => {
     __resetToastStoreForTests();
   });
 });
+
+describe('R13 旧记录读不出提示在默认设置下直出正文且不被冷笑话插队', () => {
+  it('默认设置下手动填表完成后紧跟旧记录提示，不被冷笑话插队且气泡直接显示正文', async () => {
+    vi.useFakeTimers();
+    const {
+      useManualUpdate,
+      dialog,
+      orchestrateManualUpdate_ACU,
+      __resetToastStoreForTests,
+    } = await importManualUpdate();
+    const [
+      vue,
+      noticeHub,
+      { useNoticeCarousel },
+      { default: NoticeBubble },
+      { defaultDeskPetAppearance_ACU, defaultNoticeBubbleAppearance_ACU },
+    ] = await Promise.all([
+      import('vue'),
+      import('../../../src/shared/notice-hub'),
+      import('../../../src/presentation-v2/composables/useNoticeCarousel'),
+      import('../../../src/presentation-v2/components/NoticeBubble.vue'),
+      import('../../../src/shared/desk-pet-appearance'),
+    ]);
+    noticeHub.__resetNoticeHubForTests_ACU();
+
+    const archiveText = '有 1 条旧记录读不出，已留备份。';
+    let finishOrchestrate!: (value: any) => void;
+    orchestrateManualUpdate_ACU.mockImplementationOnce(() => new Promise(resolve => {
+      finishOrchestrate = resolve;
+    }));
+
+    const snapshot = vue.shallowRef(noticeHub.getNoticeHubSnapshot_ACU());
+    const unsubscribe = noticeHub.subscribeNoticeHub_ACU(() => {
+      snapshot.value = noticeHub.getNoticeHubSnapshot_ACU();
+    });
+    const petAppearance = defaultDeskPetAppearance_ACU();
+    const bubbleAppearance = defaultNoticeBubbleAppearance_ACU();
+    const hubState = {
+      snapshot,
+      silent: vue.computed(() => false),
+      petEnabled: vue.computed(() => true),
+      jokesEnabled: vue.computed(() => true),
+      showRealWork: vue.computed(() => false),
+      petAppearance: vue.computed(() => petAppearance),
+      bubbleAppearance: vue.computed(() => bubbleAppearance),
+    };
+    const tasks = vue.computed(() => snapshot.value.tasks.map(task => ({
+      id: task.id,
+      feature: task.feature,
+      detail: task.detail,
+      kind: task.kind,
+      busy: task.busy,
+      dismissible: task.dismissible,
+      action: task.action
+        ? { label: task.action.label, variant: task.action.variant, run: () => noticeHub.runNoticeTaskAction_ACU(task.id) }
+        : null,
+      ...(task.code ? { code: task.code } : {}),
+    })));
+    const scope = vue.effectScope();
+    const carousel = scope.run(() => useNoticeCarousel(hubState, tasks))!;
+
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const app = vue.createApp(vue.defineComponent({
+      setup: () => () => vue.h(NoticeBubble, {
+        slide: carousel.slide.value,
+        task: carousel.currentTask.value,
+        anchor: null,
+        viewportWidth: 1024,
+        viewportHeight: 768,
+        actionBusy: false,
+        showRealWork: hubState.showRealWork.value,
+        appearance: bubbleAppearance,
+      }),
+    }));
+    app.mount(el);
+
+    try {
+      const manual = useManualUpdate();
+      const pending = manual.runManualUpdate();
+      await waitForCondition(() => dialog.active?.title === '执行手动填表', '手动填表确认弹窗出现');
+      dialog.submitActive();
+      await waitForCondition(() => carousel.slide.value?.type === 'task', '进行中任务片出现');
+
+      finishOrchestrate({ success: true, currentTableArchiveNotice: archiveText });
+      await pending;
+      await vue.nextTick();
+
+      // 第 1 条一次性消息：手动填表完成（普通提示，默认显示状态词）
+      expect(carousel.slide.value?.type).toBe('notice');
+      expect(carousel.slide.value?.type === 'notice' ? carousel.slide.value.notice.text : '').toBe('手动填表完成。');
+      expect(el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toMatch(/^正在.+…$/);
+
+      // 推进一个默认停留时长（slidesSinceJoke 已达 slidesPerJoke=2）：紧接着必须是旧记录提示，不能被冷笑话插队
+      vi.advanceTimersByTime(bubbleAppearance.carousel.slideMs);
+      await vue.nextTick();
+
+      expect(carousel.slide.value?.type).toBe('notice');
+      if (carousel.slide.value?.type === 'notice') {
+        expect(carousel.slide.value.notice.text).toBe(archiveText);
+        expect(carousel.slide.value.notice.alwaysShowContent).toBe(true);
+      }
+      expect(el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe(archiveText);
+      expect(el.querySelector('.acu-notice-bubble__detail')).toBeNull();
+    } finally {
+      app.unmount();
+      el.remove();
+      scope.stop();
+      unsubscribe();
+      noticeHub.__resetNoticeHubForTests_ACU();
+      __resetToastStoreForTests();
+      vi.useRealTimers();
+    }
+  });
+
+  it('手动追平完成后带 currentTableArchiveNotice 时向 notice-hub 透传 alwaysShowContent: true', async () => {
+    const {
+      useManualUpdate,
+      dialog,
+      prepareManualCatchUpPlan_ACU,
+      orchestrateManualCatchUp_ACU,
+      __resetToastStoreForTests,
+    } = await importManualUpdate();
+    const noticeHub = await import('../../../src/shared/notice-hub');
+    noticeHub.__resetNoticeHubForTests_ACU();
+
+    const archiveText = '有 2 条旧记录读不出，已留备份。';
+    prepareManualCatchUpPlan_ACU.mockResolvedValue({
+      success: true,
+      plan: {
+        targetAiFloor: 1,
+        targetMessageIndex: 0,
+        planSignature: 'sig',
+        waves: [{
+          startAiFloor: 1,
+          endAiFloor: 1,
+          messageIndices: [0],
+          sheetKeys: ['sheet_0'],
+          groups: [{ batchSize: 2, messageIndices: [0] }],
+        }],
+      },
+    });
+    orchestrateManualCatchUp_ACU.mockResolvedValue({
+      outcome: 'complete',
+      success: true,
+      dataCommitted: true,
+      committedBucketCount: 1,
+      currentTableArchiveNotice: archiveText,
+    });
+    const manual = useManualUpdate();
+
+    const pending = manual.runManualCatchUp();
+    await waitForCondition(() => dialog.active?.title === '一键追平还没填的内容', '追平确认弹窗出现');
+    dialog.submitActive();
+    await pending;
+
+    const archiveNotice = noticeHub.getNoticeHubSnapshot_ACU().notices.find(item => item.text === archiveText);
+    expect(archiveNotice).toBeDefined();
+    expect(archiveNotice?.alwaysShowContent).toBe(true);
+    noticeHub.__resetNoticeHubForTests_ACU();
+    __resetToastStoreForTests();
+  });
+});
