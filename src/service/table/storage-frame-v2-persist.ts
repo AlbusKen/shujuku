@@ -100,6 +100,8 @@ export interface PersistTableMutationV2Options_ACU extends TableFillRequestGuard
   revisionWriteSet?: TableMutationWriteSetV2_ACU;
   /** 在追加本次 entry 前，裁剪指定消息与表的历史手动填表增量。 */
   replaceExistingIncremental?: ReplaceExistingIncrementalOptions_ACU;
+  /** 配合 replaceExistingIncremental 使用：true 时仅裁剪目标楼层里读不出的目标表损坏日志，保留可读记录。 */
+  preserveReadableExistingIncremental?: boolean;
   /** 调用方已处于 transactionContext.runCommit 临界区内时使用，避免嵌套 commit 锁。 */
   assumeCommitLock?: boolean;
   /** 对破坏性复合写入要求宿主真实保存；默认保持历史宽松保存语义。 */
@@ -535,6 +537,181 @@ export function buildReplacementPurgedCandidateChat_ACU(
     isolationKey,
     targetMessageIndices,
     targetSheetKeys,
+  );
+  return overrides.size > 0
+    ? buildCandidateChatWithIsolatedDataOverrides_ACU(chat, overrides)
+    : chat;
+}
+
+const KNOWN_UNREADABLE_PURGE_SHEET_OP_KINDS_ACU = new Set([
+  'row_upsert',
+  'row_delete',
+  'meta_update',
+  'sheet_replace',
+  'sheet_schema_migrate',
+  'sql_sheet_batch',
+]);
+
+function operationBelongsToTargetSheetsForUnreadablePurge_ACU(
+  operation: any,
+  targetSheetKeySet: ReadonlySet<string>,
+  targetSqlTableNames: ReadonlySet<string>,
+): boolean {
+  if (!isObjectRecord_ACU(operation)) return false;
+  if (operation.kind === 'data_replace') {
+    // checkpoint_fallback 是降级回放基底，绝不裁掉。
+    if (operation.reason === 'checkpoint_fallback') return false;
+    return false;
+  }
+  if (typeof operation.kind === 'string'
+    && KNOWN_UNREADABLE_PURGE_SHEET_OP_KINDS_ACU.has(operation.kind)
+    && typeof operation.sheetKey === 'string'
+    && targetSheetKeySet.has(operation.sheetKey)) {
+    return true;
+  }
+  if (operation.kind === 'sql_batch' && Array.isArray(operation.statements) && targetSqlTableNames.size > 0) {
+    const statements = operation.statements.filter((s: unknown): s is string => typeof s === 'string' && s.trim().length > 0);
+    if (statements.length === 0) return false;
+    return statements.every((stmt: string) => {
+      const m = /^\s*(?:INSERT\s+(?:OR\s+[A-Za-z]+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+[A-Za-z]+)?|DELETE\s+FROM)\s+("[^"]+"|`[^`]+`|\[[^\]]+\]|[^\s(,;]+)/i.exec(stmt);
+      if (!m) return false;
+      const tableName = decodeSqlIdentifier_ACU(m[1]).toLowerCase();
+      return targetSqlTableNames.has(tableName);
+    });
+  }
+  return false;
+}
+
+function normalizeFrameHeadRevisionAfterSurgicalPurge_ACU(frame: any, removedCommitRevisions: ReadonlySet<string>): void {
+  if (!isObjectRecord_ACU(frame)) return;
+  const entries = Array.isArray(frame.logEntries) ? frame.logEntries : [];
+  if (typeof frame.headRevision === 'string' && removedCommitRevisions.has(frame.headRevision)) {
+    let lastRevision: string | null = null;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const rev = entries[i]?.commitRevision ?? entries[i]?.revision;
+      if (typeof rev === 'string' && rev.trim()) {
+        lastRevision = rev;
+        break;
+      }
+    }
+    frame.headRevision = lastRevision;
+  }
+}
+
+function removeFailingOperationFromFrame_ACU(
+  frame: any,
+  failure: { seq: number; operationIndex: number },
+  targetSheetKeySet: ReadonlySet<string>,
+  targetSqlTableNames: ReadonlySet<string>,
+): boolean {
+  if (!isObjectRecord_ACU(frame) || !Array.isArray(frame.logEntries)) return false;
+  const entryIdx = frame.logEntries.findIndex(
+    (entry: any) => isObjectRecord_ACU(entry) && Number(entry.seq) === failure.seq,
+  );
+  if (entryIdx < 0) return false;
+  const entry = frame.logEntries[entryIdx];
+  if (!Array.isArray(entry.operations) || failure.operationIndex < 0 || failure.operationIndex >= entry.operations.length) {
+    return false;
+  }
+  const failingOp = entry.operations[failure.operationIndex];
+  if (!operationBelongsToTargetSheetsForUnreadablePurge_ACU(failingOp, targetSheetKeySet, targetSqlTableNames)) {
+    return false;
+  }
+  const nextOps = entry.operations.filter((_: unknown, idx: number) => idx !== failure.operationIndex);
+  entry.operations = nextOps;
+  const hasRemainingOps = nextOps.length > 0;
+  const hasRemainingPatches = Array.isArray(entry.patches) && entry.patches.length > 0;
+  const hasOtherFilled = Array.isArray(entry.filledSheetKeys)
+    && entry.filledSheetKeys.some((key: unknown) => typeof key === 'string' && !targetSheetKeySet.has(key));
+  const hasOtherGroup = Array.isArray(entry.groupKeys)
+    && entry.groupKeys.some((key: unknown) => typeof key === 'string' && !targetSheetKeySet.has(key));
+  if (!hasRemainingOps && !hasRemainingPatches && !hasOtherFilled && !hasOtherGroup) {
+    const removedRevs = new Set<string>();
+    if (typeof entry.commitRevision === 'string') removedRevs.add(entry.commitRevision);
+    if (typeof entry.revision === 'string') removedRevs.add(entry.revision);
+    frame.logEntries.splice(entryIdx, 1);
+    normalizeFrameHeadRevisionAfterSurgicalPurge_ACU(frame, removedRevs);
+  }
+  return true;
+}
+
+/**
+ * 追平与自动填表保留可读手动记录模式：
+ * 以严格回放定位目标楼层内确实读不出的目标表损坏操作并逐条外科裁剪，保留所有能读出的日志（含手动增、删、改与中断残留）。
+ */
+export async function buildUnreadableOnlyPurgedIsolatedDataOverrides_ACU(
+  chat: any[],
+  isolationKey: string,
+  targetMessageIndices: number[],
+  targetSheetKeys: string[],
+  runtimeData?: TableDataObject_ACU | null,
+): Promise<Map<number, Record<string, any>>> {
+  const overrides = new Map<number, Record<string, any>>();
+  if (!Array.isArray(chat) || targetMessageIndices.length === 0 || targetSheetKeys.length === 0) {
+    return overrides;
+  }
+  const targetIndexSet = new Set(
+    targetMessageIndices.filter(idx => Number.isInteger(idx) && idx >= 0 && idx < chat.length),
+  );
+  if (targetIndexSet.size === 0) return overrides;
+  const hasAnyTargetLogEntry = [...targetIndexSet].some(idx => {
+    const tagData = readIsolatedTagData_ACU(chat[idx], isolationKey) as any;
+    return isV2TagData_ACU(tagData) && Array.isArray(tagData.storageFrame.logEntries) && tagData.storageFrame.logEntries.length > 0;
+  });
+  if (!hasAnyTargetLogEntry) return overrides;
+  const maxTargetIndex = Math.max(...targetIndexSet);
+  const aliases = collectSheetIdentityAliasesForPurge_ACU(chat, isolationKey, targetSheetKeys, runtimeData);
+  const targetSheetKeySet = new Set(aliases.sheetKeys);
+  const targetSqlTableNames = new Set(aliases.sqlTableNames);
+
+  const MAX_SURGICAL_STEPS = 64;
+  for (let step = 0; step < MAX_SURGICAL_STEPS; step += 1) {
+    const candidateChat = overrides.size > 0
+      ? buildCandidateChatWithIsolatedDataOverrides_ACU(chat, overrides)
+      : chat;
+    try {
+      await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
+        maxMessageIndex: maxTargetIndex,
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+        backgroundFixation: 'skip',
+      });
+      return overrides;
+    } catch (error) {
+      if (!(error instanceof V2ReplayOperationError_ACU) || !targetIndexSet.has(error.messageIndex)) {
+        return overrides;
+      }
+      const nextIsolatedData = overrides.get(error.messageIndex)
+        ?? (cloneIsolatedData_ACU(chat[error.messageIndex]) as Record<string, any>);
+      const tagData = nextIsolatedData?.[isolationKey];
+      if (!isV2TagData_ACU(tagData)) return overrides;
+      const removed = removeFailingOperationFromFrame_ACU(
+        tagData.storageFrame,
+        { seq: error.seq, operationIndex: error.operationIndex },
+        targetSheetKeySet,
+        targetSqlTableNames,
+      );
+      if (!removed) return overrides;
+      overrides.set(error.messageIndex, nextIsolatedData);
+    }
+  }
+  return overrides;
+}
+
+/** 构造「仅裁剪不可读目标表坏日志」后的只读候选聊天，供追平预检与基底回放复用。 */
+export async function buildUnreadableOnlyPurgedCandidateChat_ACU(
+  chat: any[],
+  isolationKey: string,
+  targetMessageIndices: number[],
+  targetSheetKeys: string[],
+  runtimeData?: TableDataObject_ACU | null,
+): Promise<any[]> {
+  const overrides = await buildUnreadableOnlyPurgedIsolatedDataOverrides_ACU(
+    chat,
+    isolationKey,
+    targetMessageIndices,
+    targetSheetKeys,
+    runtimeData,
   );
   return overrides.size > 0
     ? buildCandidateChatWithIsolatedDataOverrides_ACU(chat, overrides)
@@ -3754,13 +3931,21 @@ async function persistTableMutationLogV2Core_ACU(
     temporaryBaselineUpgrade = true;
   }
   const replacementIsolatedDataByMessageIndex = replacement
-    ? buildReplacementPurgedIsolatedDataOverrides_ACU(
-      chat,
-      isolationKey,
-      replacement.targetMessageIndices,
-      replacement.targetSheetKeys,
-      afterData,
-    )
+    ? (options.preserveReadableExistingIncremental === true
+      ? await buildUnreadableOnlyPurgedIsolatedDataOverrides_ACU(
+        chat,
+        isolationKey,
+        replacement.targetMessageIndices,
+        replacement.targetSheetKeys,
+        afterData,
+      )
+      : buildReplacementPurgedIsolatedDataOverrides_ACU(
+        chat,
+        isolationKey,
+        replacement.targetMessageIndices,
+        replacement.targetSheetKeys,
+        afterData,
+      ))
     : new Map<number, Record<string, any>>();
   const preWriteChat = replacementIsolatedDataByMessageIndex.size > 0
     ? buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex)

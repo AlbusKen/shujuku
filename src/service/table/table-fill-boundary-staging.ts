@@ -232,17 +232,21 @@ function extractCanonicalSheetDataRows_ACU(sheet: unknown): string[][] {
 }
 
 /**
- * 判断完整存档点上的表是否包含「边界前历史基底里不存在的新增/改动行」。
- * 用规范化字符串多集比对，避免 SQLite 的行序或数字/字符串类型差异产生误报；
- * 只要存档点中存在任何在边界前基底中未出现过的行，写 sheet_rebase 就会静默覆盖该行，返回 true。
+ * 判断完整存档点上的表是否包含「与边界前历史基底不同的已有内容（新增、改动或删除的行）」。
+ * 用规范化字符串多集比对，避免 SQLite 的行序或数字/字符串类型差异产生误报：
+ * - 若 preBaseSheet 为 null（存档前无持久化记录、或仅临时模板垫底、或存档前基底读不出），
+ *   preRows 为空，仅当存档点已有数据行时返回 true；
+ * - 若 preBaseSheet 为真实持久化基底，只要存档点出现新增/改动行，或删掉了基底里原有的行，
+ *   都返回 true，避免跨存档暂存覆盖新增/改动行或把已删行补回来。
  */
 export function hasBoundaryExistingRowsConflict_ACU(
   preBaseSheet: unknown,
   liveBoundarySheet: unknown,
 ): boolean {
   const liveRows = extractCanonicalSheetDataRows_ACU(liveBoundarySheet);
-  if (liveRows.length === 0) return false;
   const preRows = extractCanonicalSheetDataRows_ACU(preBaseSheet);
+  if (liveRows.length !== preRows.length) return true;
+  if (liveRows.length === 0) return false;
   const preCounts = new Map<string, number>();
   for (const row of preRows) {
     const key = JSON.stringify(row);
@@ -257,6 +261,50 @@ export function hasBoundaryExistingRowsConflict_ACU(
   return false;
 }
 
+function hasPersistedSheetDataArtifactUpToIndex_ACU(
+  chat: any[],
+  isolationKey: string,
+  maxIndex: number,
+  sheetKey: string,
+): boolean {
+  if (!Array.isArray(chat) || maxIndex < 0) return false;
+  const limit = Math.min(maxIndex, chat.length - 1);
+  for (let index = 0; index <= limit; index += 1) {
+    const message = chat[index];
+    if (!message || message.is_user) continue;
+    const container = readIsolatedDataContainer_ACU(message);
+    const tagData = container?.[isolationKey];
+    if (!isV2TagData_ACU(tagData)) continue;
+    const frame = (tagData as any).storageFrame as TableStorageFrameV2_ACU | undefined;
+    if (!frame) continue;
+    if (frame.checkpoint?.kind === 'full' && frame.checkpoint.data?.[sheetKey]) {
+      return true;
+    }
+    if (getFrameSheetCheckpointRecords_ACU(frame).some(record => record.checkpoint?.sheetKey === sheetKey)) {
+      return true;
+    }
+    for (const entry of frame.logEntries || []) {
+      if (!entry || typeof entry !== 'object') continue;
+      const ops = Array.isArray((entry as any).operations) ? (entry as any).operations : [];
+      if (ops.some((op: any) => (
+        op && typeof op === 'object' && (
+          op.sheetKey === sheetKey
+          || (op.kind === 'data_replace' && Boolean(op.data?.[sheetKey]))
+          || op.kind === 'sql_batch'
+          || op.kind === 'table_edit_dsl'
+        )
+      ))) {
+        return true;
+      }
+      const patches = Array.isArray((entry as any).patches) ? (entry as any).patches : [];
+      if (patches.some((patch: any) => patch && typeof patch === 'object' && patch.sheetKey === sheetKey)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export interface PreBoundaryCheckpointConflict_ACU {
   sheetKey: string;
   sheetName: string;
@@ -267,8 +315,8 @@ export interface PreBoundaryCheckpointConflict_ACU {
 
 /**
  * 追平/自动填表跨完整存档前预检：
- * 核对每个「在完整存档之前确有待填楼层」的表，其完整存档点上是否已存在边界前基底所没有的数据行。
- * 若存在，直接以 sheet_rebase 汇合会静默丢行，必须在 AI 调用和写入前阻断。
+ * 核对每个「在完整存档之前确有待填楼层」的表，其完整存档点上是否已存在相对边界前基底的新增、改动或删除。
+ * 注意模板种子行和临时模板垫底不得误判为删除；存档前基底读不出时，存档有行即按已有内容处理。
  */
 export async function detectPreBoundaryCheckpointConflicts_ACU(params: {
   chat: any[];
@@ -301,13 +349,13 @@ export async function detectPreBoundaryCheckpointConflicts_ACU(params: {
     return { conflicts: [] };
   }
 
-  const preBaseByMaxIndex = new Map<number, Record<string, any> | null>();
+  const preReplayByMaxIndex = new Map<number, TableReplayResultV2_ACU | null>();
   const distinctPreMaxIndices = [...new Set(
     sheetKeys.map(sheetKey => params.firstPreIndexBySheetKey[sheetKey] - 1),
   )];
   for (const preBaseMaxIndex of distinctPreMaxIndices) {
     if (preBaseMaxIndex < 0) {
-      preBaseByMaxIndex.set(preBaseMaxIndex, null);
+      preReplayByMaxIndex.set(preBaseMaxIndex, null);
       continue;
     }
     try {
@@ -321,9 +369,9 @@ export async function detectPreBoundaryCheckpointConflicts_ACU(params: {
           backgroundFixation: 'skip',
         },
       );
-      preBaseByMaxIndex.set(preBaseMaxIndex, (preReplay?.data as Record<string, any>) || null);
+      preReplayByMaxIndex.set(preBaseMaxIndex, preReplay || null);
     } catch {
-      preBaseByMaxIndex.set(preBaseMaxIndex, null);
+      preReplayByMaxIndex.set(preBaseMaxIndex, null);
     }
   }
 
@@ -331,8 +379,20 @@ export async function detectPreBoundaryCheckpointConflicts_ACU(params: {
   const preBoundaryBaseBySheet: Record<string, Sheet_ACU | null> = {};
   for (const sheetKey of sheetKeys) {
     const firstPreMessageIndex = params.firstPreIndexBySheetKey[sheetKey];
-    const preBaseData = preBaseByMaxIndex.get(firstPreMessageIndex - 1) || null;
-    const preBaseSheet = (preBaseData?.[sheetKey] && typeof preBaseData[sheetKey] === 'object')
+    const preBaseMaxIndex = firstPreMessageIndex - 1;
+    const preReplay = preReplayByMaxIndex.get(preBaseMaxIndex) || null;
+    const preBaseData = (preReplay?.data as Record<string, any>) || null;
+    const isTemporaryTemplateFallback = Boolean(
+      preReplay
+      && (
+        preReplay.baseKind === 'temporary_template_baseline'
+        || preReplay.compatibilityRepairs?.some(
+          repair => repair.sheetKey === sheetKey && repair.kind === 'temporary_sheet_anchor',
+        )
+      )
+      && !hasPersistedSheetDataArtifactUpToIndex_ACU(params.chat, params.isolationKey, preBaseMaxIndex, sheetKey),
+    );
+    const preBaseSheet = (!isTemporaryTemplateFallback && preBaseData?.[sheetKey] && typeof preBaseData[sheetKey] === 'object')
       ? (JSON.parse(JSON.stringify(preBaseData[sheetKey])) as Sheet_ACU)
       : null;
     preBoundaryBaseBySheet[sheetKey] = preBaseSheet;

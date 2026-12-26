@@ -9774,7 +9774,7 @@ describe('orchestrateManualCatchUp_ACU', () => {
               version: 2,
               checkpoint: {
                 kind: 'full', reason: 'init', createdAt: 1,
-                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值'], ['1', '真实']] } },
+                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值']] } },
                 event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
               },
               logEntries: [],
@@ -10471,7 +10471,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
               version: 2,
               checkpoint: {
                 kind: 'full', reason: 'init', createdAt: 1,
-                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值'], ['1', '真实']] } },
+                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值']] } },
                 event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
      },
               logEntries: [],
@@ -10531,7 +10531,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
               version: 2,
               checkpoint: {
                 kind: 'full', reason: 'init', createdAt: 1,
-                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值'], ['1', '真实']] } },
+                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值']] } },
                 event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
               },
               logEntries: [],

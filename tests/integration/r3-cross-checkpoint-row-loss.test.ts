@@ -415,7 +415,7 @@ function buildScenario4Chat(mode: 'native' | 'sqlite', concurrentGroups: boolean
 
 describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
   for (const mode of ['native', 'sqlite'] as const) {
-    it(`形态 A-冲突保护 (${mode})：AI 2 完整存档中 sheet_bag 已有「铁剑」、sheet_ally 有「莉莉」「凯尔」，不静默覆盖既有行并保留原数据`, async () => {
+    it(`形态 A-存档已有内容 (${mode})：AI 2 完整存档中 sheet_bag 已有「铁剑」、sheet_ally 有「莉莉」「凯尔」，跳过存档前并保留既有行接着填`, async () => {
       resetAll(mode, 5);
       const tpl = {
         mate: { type: 'chatSheets', version: 1 },
@@ -447,13 +447,15 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
       h.saveChatToHostStrict.mockClear();
       h.callCustomOpenAI.mockClear();
 
-      const { res, coldData, coldErr } = await runCatchUp(['sheet_bag', 'sheet_ally']);
-      expect(res.success).toBe(false);
-      expect((res as any).diagnosticCode).toBe('boundary_existing_rows_conflict');
-      expect(res.error).toContain('sheet_bag');
+      const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag', 'sheet_ally']);
+      expect(dialogs).toHaveLength(0);
+      expect(res.success).toBe(true);
       expect(coldErr).toBeNull();
-      expect(coldData?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑']]);
+      const bagNames = (coldData?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
+      expect(bagNames).toContain('铁剑');
+      expect(bagNames.some((name: string) => name.startsWith('药水'))).toBe(true);
       expect(coldData?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
+      expect(res.skippedPreBoundaryFloors?.some(item => item.sheetKey === 'sheet_bag' && item.skippedAiFloors.includes(1))).toBe(true);
     });
 
     it(`形态 A-无冲突跨存档 (${mode})：AI 2 完整存档中 sheet_bag 为空、sheet_ally 有「莉莉」「凯尔」且已填，追平成功且 sheet_ally 不丢行`, async () => {
@@ -616,7 +618,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         purgeOldLayerData: async () => undefined,
       });
       const coldConflict = await coldReplayStrict();
-      expect(autoRes.success).toBe(false);
+      expect(autoRes.success).toBe(true);
       expect(coldConflict?.data?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑']]);
       expect(coldConflict?.data?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
       expect(coldConflict?.data?.sheet_quest?.content?.slice(1)).toEqual([['1', '主线任务']]);
@@ -740,31 +742,24 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         h.callCustomOpenAI.mockClear();
         h.callCustomOpenAI.mockImplementation(async () => '<tableEdit><!--\n--></tableEdit>');
 
-        // 1) 追平两张表：完成建档与备份，但因 sheet_ally 新存档含「凯尔」与存档前基底冲突，在边界汇合写入前明确报错，不覆盖「凯尔」
+        // 1) 追平两张表：完成建档与备份后，sheet_ally 跳过存档前楼层保留「莉莉」「凯尔」，sheet_bag 正常补填，单次直接成功
         const { res, coldData, coldErr } = await runCatchUp(['sheet_bag', 'sheet_ally'], 'use_last_usable');
-        expect(res.success).toBe(false);
-        expect((res as any).diagnosticCode).toBe('boundary_existing_rows_conflict');
-        expect(res.error).toContain('已以当前表格建立新存档并留有备份');
-        expect(res.error).toContain('sheet_ally');
+        expect(res.success).toBe(true);
         expect(coldErr).toBeNull();
         expect(coldData?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑']]);
         expect(coldData?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
         expect(h.state.chat.some(m => Boolean(m?.TavernDB_ACU_IsolatedData?.['']?.recoveryBackup))).toBe(true);
+        expect(res.skippedPreBoundaryFloors?.some(item => item.sheetKey === 'sheet_ally')).toBe(true);
 
-        // 2) 建档后单选无冲突表 sheet_bag 追平：成功跨过新存档写入 AI 2..5，同时 sheet_ally 仍完整保留「莉莉」「凯尔」
-        h.callCustomOpenAI.mockImplementation(async () => {
-          const id = 90 + h.callCustomOpenAI.mock.calls.length;
-          if (mode === 'sqlite') {
-            return `<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (${id}, '补填药水${id}');\n--></tableEdit>`;
-          }
-          return `<tableEdit><!--\ninsertRow(0, {"0": "补填药水${id}"})\n--></tableEdit>`;
-        });
-        const followUp = await runCatchUp(['sheet_bag'], null);
+        // 2) 再次追平：两张表均已追平至末楼，不调用 AI、不重复提示
+        h.callCustomOpenAI.mockClear();
+        const followUp = await runCatchUp(['sheet_bag', 'sheet_ally'], null);
         expect(followUp.res.success).toBe(true);
+        expect(followUp.res.outcome).toBe('no_work');
+        expect(h.callCustomOpenAI).not.toHaveBeenCalled();
         expect(followUp.coldErr).toBeNull();
         expect(followUp.coldData?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
-        expect(followUp.coldData?.sheet_bag?.content?.slice(1).map((r: any[]) => r[1])).toContain('铁剑');
-        expect(followUp.coldData?.sheet_bag?.content?.slice(1).length).toBeGreaterThan(1);
+        expect(followUp.coldData?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑']]);
       }
     });
 

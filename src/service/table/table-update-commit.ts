@@ -49,6 +49,7 @@ export interface TableUpdateCommitPersistOverride_ACU {
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
   replaceExistingIncremental?: ReplaceExistingIncrementalOptions_ACU;
+  preserveReadableExistingIncremental?: boolean;
   strictSave?: boolean;
 }
 
@@ -84,6 +85,7 @@ export interface RunTableUpdateCommitOptions_ACU extends TableFillRequestGuard_A
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
   replaceExistingIncremental?: ReplaceExistingIncrementalOptions_ACU;
+  preserveReadableExistingIncremental?: boolean;
   strictSave?: boolean;
   /** manual catch-up provisional bridge run 的 runId；透传给 V2 persist 做准入校验。 */
   manualCatchUpRunId?: string;
@@ -437,6 +439,9 @@ export async function runTableUpdateCommit_ACU<T>(
                 ? { manualRefillSessionV1: persistOptions.manualRefillSessionV1 !== undefined ? persistOptions.manualRefillSessionV1 : options.manualRefillSessionV1 }
                 : {}),
               replaceExistingIncremental: persistOptions.replaceExistingIncremental ?? options.replaceExistingIncremental,
+              ...((persistOptions.preserveReadableExistingIncremental ?? options.preserveReadableExistingIncremental) === true
+                ? { preserveReadableExistingIncremental: true }
+                : {}),
               strictSave: persistOptions.strictSave ?? options.strictSave,
               manualCatchUpRunId: options.manualCatchUpRunId,
               performanceRunId: options.performanceRunId,

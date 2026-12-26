@@ -34,8 +34,10 @@ import { getAggregatedSummaryVectorIndexSnapshot_ACU } from '../vector/summary-v
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { isVectorPipelineEnabledForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
 
-import { getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFromChat_ACU } from './table-history';
-import { planManualCatchUpWaves_ACU, type ManualCatchUpPlan_ACU } from './manual-fill-planner';
+import { countAiMessagesUpToIndex_ACU, getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFromChat_ACU } from './table-history';
+import { planManualCatchUpWaves_ACU, type ManualCatchUpPlan_ACU, type ManualCatchUpWave_ACU } from './manual-fill-planner';
+import { getFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
+import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
 import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/message-handler';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU } from './storage-frame-v2-types';
 import type { ITableStorageProvider, SqlTableApplyScope_ACU, SqlWasmRecoveryOptions_ACU } from '../../shared/table-storage-provider';
@@ -92,7 +94,7 @@ export function resolveTableApiPresetOverride_ACU(tableName: any): string {
     return (typeof preset === 'string' && preset.trim()) ? preset.trim() : '';
 }
 import { checkIfFirstTimeInit_ACU, ensureLegacyStorageMigratedBeforeWrite_ACU } from './table-service';
-import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, buildReplacementPurgedCandidateChat_ACU, collectV2FullCheckpointIndices_ACU, hasAnyV2Checkpoint_ACU, isDemotedTemplateOnlyEmptyShellChatV2_ACU } from './storage-frame-v2-persist';
+import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, buildReplacementPurgedCandidateChat_ACU, buildUnreadableOnlyPurgedCandidateChat_ACU, collectV2FullCheckpointIndices_ACU, hasAnyV2Checkpoint_ACU, isDemotedTemplateOnlyEmptyShellChatV2_ACU } from './storage-frame-v2-persist';
 import { parseAndApplyTableEditsToData_ACU, prepareAIInput_ACU } from '../ai/prompt-builder';
 import {
     extractTableEditTagContent_ACU,
@@ -103,7 +105,7 @@ import {
 import { buildGuidedBaseDataFromSheetGuide_ACU, getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
-import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
+import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { isSqliteWasmCrashError_ACU } from '../../data/sqlite/sqlite-engine';
 import { hasMalformedV2FrameInChat_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU } from './storage-frame-v2-replay';
 import * as storageStrategyModule_ACU from './table-storage-strategy';
@@ -681,6 +683,15 @@ export interface ManualUpdateResult {
     currentTableArchiveNotice?: string;
     /** K2：以当前表格建立新存档时检测到的根前不可读旧记录条数。 */
     unreadableOldRecordCount?: number;
+    /** R3B：跨完整存档追平时因存档已有新内容而跳过存档前楼层的表及跳过的 AI 楼层。 */
+    skippedPreBoundaryFloors?: Array<{
+        sheetKey: string;
+        sheetName: string;
+        skippedAiFloors: number[];
+        resumeFromAiFloor: number;
+    }>;
+    /** R3B：跳过存档前楼层的轻提示文案（已并入 currentTableArchiveNotice 供现有界面提示展示）。 */
+    skippedPreBoundaryNotice?: string;
 }
 
 export interface ManualCatchUpPlanningResult_ACU {
@@ -1513,11 +1524,11 @@ function mergeGuideStructureIntoBaseData_ACU(data: Record<string, any>): Record<
 
 async function loadV2ReplayMergeBase_ACU(
     batchNumber: number,
-    options: { maxMessageIndex?: number; preserveHistoricalSchema?: boolean } = {},
+    options: { maxMessageIndex?: number; preserveHistoricalSchema?: boolean; chatOverrideForReplay?: any[] } = {},
     replayEvidence?: import('./v2-replay-session').V2ReplayEvidence_ACU | null,
     chatView?: TableFillChatView_ACU,
 ): Promise<{ data: Record<string, any> | null; attempted: boolean; failed?: string }> {
-    const chat = chatView?.chat ?? getChatArray_ACU();
+    const chat = options.chatOverrideForReplay ?? chatView?.chat ?? getChatArray_ACU();
     if (!Array.isArray(chat) || chat.length === 0) return { data: null, attempted: false };
 
     const isolationKey = getCurrentIsolationKey_ACU();
@@ -1629,16 +1640,272 @@ export function resolveBucketMergeBaseMaxMessageIndex_ACU(params: {
     chat: any[] | null | undefined;
     isolationKey: string;
     replaceExistingIncremental?: boolean;
+    preserveReadableExistingIncremental?: boolean;
     preserveLowerBound?: boolean;
 }): number {
     const { lowerBound, saveTargetIndex } = params;
     if (params.preserveLowerBound) return lowerBound;
     if (!Number.isInteger(saveTargetIndex) || saveTargetIndex <= lowerBound) return lowerBound;
-    if (params.replaceExistingIncremental) {
+    if (params.replaceExistingIncremental && !params.preserveReadableExistingIncremental) {
         const rootIndex = getLatestV2FullCheckpointMessageIndex_ACU(params.chat || [], params.isolationKey);
         return rootIndex > lowerBound && rootIndex <= saveTargetIndex ? rootIndex : lowerBound;
     }
     return saveTargetIndex;
+}
+
+/**
+ * 收集目标楼层之后的聊天历史中已被引用或新增的 row_id（按 sheetKey 归类），
+ * 供较早批次 AI 新增行分配 row_id 时预留避让，避免与较晚楼层的手动新增行撞号。
+ */
+async function collectFutureReservedRowIdsBySheetKey_ACU(
+    chat: any[],
+    isolationKey: string,
+    afterMessageIndex: number,
+    sheetKeys: readonly string[],
+): Promise<Map<string, Set<string>>> {
+    const reserved = new Map<string, Set<string>>();
+    if (!Array.isArray(chat) || afterMessageIndex < 0 || afterMessageIndex >= chat.length - 1 || sheetKeys.length === 0) {
+        return reserved;
+    }
+    const targetSet = new Set(sheetKeys);
+    const addRowId = (sheetKey: string, rawRowId: unknown): void => {
+        if (!targetSet.has(sheetKey)) return;
+        const normalized = String(rawRowId ?? '').trim();
+        if (!normalized) return;
+        let bucket = reserved.get(sheetKey);
+        if (!bucket) {
+            bucket = new Set<string>();
+            reserved.set(sheetKey, bucket);
+        }
+        bucket.add(normalized);
+    };
+    const addSheetRows = (sheetKey: string, sheet: any): void => {
+        if (!targetSet.has(sheetKey) || !sheet || !Array.isArray(sheet.content)) return;
+        for (let rowIdx = 1; rowIdx < sheet.content.length; rowIdx += 1) {
+            const row = sheet.content[rowIdx];
+            if (Array.isArray(row)) addRowId(sheetKey, row[0]);
+        }
+    };
+    for (let index = afterMessageIndex + 1; index < chat.length; index += 1) {
+        const msg = chat[index];
+        if (!msg || msg.is_user) continue;
+        const tagData = readIsolatedTagData_ACU(msg, isolationKey) as any;
+        if (!isV2TagData_ACU(tagData)) continue;
+        const frame = tagData.storageFrame;
+        if (frame.checkpoint?.kind === 'full' && frame.checkpoint.data) {
+            for (const sheetKey of targetSet) addSheetRows(sheetKey, frame.checkpoint.data[sheetKey]);
+        }
+        for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
+            if (record.checkpoint?.sheetKey) addSheetRows(record.checkpoint.sheetKey, record.checkpoint.data);
+        }
+        for (const entry of frame.logEntries || []) {
+            if (!entry || typeof entry !== 'object') continue;
+            for (const op of entry.operations || []) {
+                if (!op || typeof op !== 'object') continue;
+                if (op.kind === 'row_upsert' || op.kind === 'row_delete') {
+                    addRowId(op.sheetKey, op.rowId);
+                    if (op.kind === 'row_upsert' && Array.isArray(op.cells)) addRowId(op.sheetKey, op.cells[0]);
+                } else if (op.kind === 'sheet_replace') {
+                    addSheetRows(op.sheetKey, op.sheet);
+                } else if (op.kind === 'data_replace' && op.data) {
+                    for (const sheetKey of targetSet) addSheetRows(sheetKey, op.data[sheetKey]);
+                } else if (op.kind === 'sql_sheet_batch' && typeof op.sheetKey === 'string' && targetSet.has(op.sheetKey)) {
+                    const extracted = extractRowIdsFromSqlSheetBatch_ACU(op);
+                    if (extracted.ok) {
+                        for (const rowId of extracted.rowIds) addRowId(op.sheetKey, rowId);
+                    }
+                }
+            }
+            for (const patch of entry.patches || []) {
+                if (!patch || typeof patch !== 'object') continue;
+                if (patch.kind === 'row_upsert' || patch.kind === 'row_delete') {
+                    addRowId(patch.sheetKey, patch.rowId);
+                    if (patch.kind === 'row_upsert' && Array.isArray(patch.cells)) addRowId(patch.sheetKey, patch.cells[0]);
+                } else if (patch.kind === 'sheet_replace') {
+                    addSheetRows(patch.sheetKey, patch.sheet);
+                }
+            }
+        }
+    }
+    // 兜底补充全聊天回放终态中的 row_id（覆盖 sql_batch / table_edit_dsl / 未列出 row_id 的 SQL 插入）。
+    try {
+        const headReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+            updateRuntimeState: false,
+            backgroundFixation: 'skip',
+        });
+        if (headReplay?.data) {
+            for (const sheetKey of targetSet) addSheetRows(sheetKey, (headReplay.data as any)[sheetKey]);
+        }
+    } catch {
+        // 回放不可用时沿用逐帧静态扫描收集到的预留集。
+    }
+    return reserved;
+}
+
+/** 原生模式：若本批 AI 新插入的行分配到的 row_id 与较晚楼层预留 row_id 冲突，为其重新分配未占用 row_id。 */
+function remapNewlyInsertedCollidingRowIds_ACU(
+    baseSnapshot: Record<string, any>,
+    workingTableData: Record<string, any>,
+    reservedBySheetKey: ReadonlyMap<string, ReadonlySet<string>>,
+): void {
+    for (const [sheetKey, futureReserved] of reservedBySheetKey) {
+        if (!futureReserved || futureReserved.size === 0) continue;
+        const workingSheet = workingTableData?.[sheetKey];
+        if (!workingSheet || !Array.isArray(workingSheet.content) || workingSheet.content.length <= 1) continue;
+        const baseSheet = baseSnapshot?.[sheetKey];
+        const baseRowIds = new Set<string>();
+        if (baseSheet && Array.isArray(baseSheet.content)) {
+            for (let i = 1; i < baseSheet.content.length; i += 1) {
+                const id = Array.isArray(baseSheet.content[i]) ? String(baseSheet.content[i][0] ?? '').trim() : '';
+                if (id) baseRowIds.add(id);
+            }
+        }
+        const allUsedRowIds = createStableRowIdReservation_ACU(workingSheet.content.slice(1));
+        for (const id of futureReserved) allUsedRowIds.add(id);
+        for (let i = 1; i < workingSheet.content.length; i += 1) {
+            const row = workingSheet.content[i];
+            if (!Array.isArray(row)) continue;
+            const rowId = String(row[0] ?? '').trim();
+            if (!rowId || baseRowIds.has(rowId) || !futureReserved.has(rowId)) continue;
+            const nextRowId = allocateStableRowId_ACU(allUsedRowIds);
+            row[0] = nextRowId;
+            allUsedRowIds.add(nextRowId);
+        }
+    }
+}
+
+interface SkippedPreBoundaryFloorInfo_ACU {
+    sheetKey: string;
+    sheetName: string;
+    skippedAiFloors: number[];
+    resumeFromAiFloor: number;
+}
+
+function formatSkippedPreBoundaryNotice_ACU(items: readonly SkippedPreBoundaryFloorInfo_ACU[]): string | undefined {
+    if (!items.length) return undefined;
+    const parts = items.map(item => {
+        const floorsText = item.skippedAiFloors.length === 1
+            ? `第 ${item.skippedAiFloors[0]} 楼`
+            : `第 ${item.skippedAiFloors[0]}~${item.skippedAiFloors[item.skippedAiFloors.length - 1]} 楼`;
+        return `「${item.sheetName}」跳过存档前的${floorsText}并从第 ${item.resumeFromAiFloor} 楼接着填`;
+    });
+    return `完整存档已有部分表的新内容，已保留既有内容：${parts.join('；')}（跳过楼层未记为已填）。`;
+}
+
+/** 逐表裁剪手动追平计划中位于完整存档之前的待填楼层（仅针对存档已有新内容的表），其他表照常保留。 */
+function pruneManualCatchUpPlanPreBoundarySheets_ACU(
+    plan: ManualCatchUpPlan_ACU,
+    chat: any[],
+    originalFullIndex: number,
+    skippedSheetKeySet: ReadonlySet<string>,
+    sheetNameByKey: ReadonlyMap<string, string>,
+): { plan: ManualCatchUpPlan_ACU; skippedPreBoundaryFloors: SkippedPreBoundaryFloorInfo_ACU[] } {
+    const skippedFloorsMap = new Map<string, Set<number>>();
+    const nextWaves: ManualCatchUpWave_ACU[] = [];
+    for (const wave of plan.waves) {
+        const preIndices = wave.messageIndices.filter(index => index < originalFullIndex);
+        const postIndices = wave.messageIndices.filter(index => index >= originalFullIndex);
+        if (preIndices.length > 0) {
+            const preAiFloors = preIndices.map(index => countAiMessagesUpToIndex_ACU(chat, index)).filter(floor => floor > 0);
+            for (const sheetKey of wave.sheetKeys) {
+                if (!skippedSheetKeySet.has(sheetKey)) continue;
+                let floorSet = skippedFloorsMap.get(sheetKey);
+                if (!floorSet) {
+                    floorSet = new Set<number>();
+                    skippedFloorsMap.set(sheetKey, floorSet);
+                }
+                for (const floor of preAiFloors) floorSet.add(floor);
+            }
+            const keptGroups = wave.groups
+                .map(group => ({
+                    ...group,
+                    sheetKeys: group.sheetKeys.filter(sheetKey => !skippedSheetKeySet.has(sheetKey)),
+                }))
+                .filter(group => group.sheetKeys.length > 0);
+            const keptSheetKeys = [...new Set(keptGroups.flatMap(group => group.sheetKeys))].sort();
+            if (keptSheetKeys.length > 0) {
+                nextWaves.push({
+                    startAiFloor: countAiMessagesUpToIndex_ACU(chat, preIndices[0]) || wave.startAiFloor,
+                    endAiFloor: countAiMessagesUpToIndex_ACU(chat, preIndices[preIndices.length - 1]) || wave.endAiFloor,
+                    messageIndices: preIndices,
+                    sheetKeys: keptSheetKeys,
+                    groups: keptGroups,
+                });
+            }
+        }
+        if (postIndices.length > 0) {
+            nextWaves.push({
+                startAiFloor: countAiMessagesUpToIndex_ACU(chat, postIndices[0]) || wave.startAiFloor,
+                endAiFloor: countAiMessagesUpToIndex_ACU(chat, postIndices[postIndices.length - 1]) || wave.endAiFloor,
+                messageIndices: postIndices,
+                sheetKeys: [...wave.sheetKeys],
+                groups: wave.groups.map(group => ({ ...group, sheetKeys: [...group.sheetKeys] })),
+            });
+        }
+    }
+    const resumeFromAiFloor = countAiMessagesUpToIndex_ACU(chat, originalFullIndex);
+    const skippedPreBoundaryFloors: SkippedPreBoundaryFloorInfo_ACU[] = [...skippedFloorsMap.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([sheetKey, floorSet]) => ({
+            sheetKey,
+            sheetName: sheetNameByKey.get(sheetKey) || sheetKey,
+            skippedAiFloors: [...floorSet].sort((a, b) => a - b),
+            resumeFromAiFloor,
+        }));
+    const nextPlan: ManualCatchUpPlan_ACU = {
+        ...plan,
+        waves: nextWaves,
+        planSignature: JSON.stringify({
+            targetAiFloor: plan.targetAiFloor,
+            targetMessageIndex: plan.targetMessageIndex,
+            waves: nextWaves.map(w => ({ startAiFloor: w.startAiFloor, endAiFloor: w.endAiFloor, sheetKeys: w.sheetKeys })),
+        }),
+    };
+    return { plan: nextPlan, skippedPreBoundaryFloors };
+}
+
+/** 逐表裁剪自动填表分组中位于完整存档之前的楼层（仅针对存档已有新内容的表），保留存档及之后楼层与其他表的存档前楼层。 */
+function pruneAutoFillGroupsPreBoundarySheets_ACU(
+    groups: GroupedRuntimeUpdateGroup_ACU[],
+    originalFullIndex: number,
+    skippedSheetKeySet: ReadonlySet<string>,
+): GroupedRuntimeUpdateGroup_ACU[] {
+    const result: GroupedRuntimeUpdateGroup_ACU[] = [];
+    for (const group of groups) {
+        const sortedIndices = [...(group.indices || [])].sort((a, b) => a - b);
+        const preIndices = sortedIndices.filter(index => index < originalFullIndex);
+        const postIndices = sortedIndices.filter(index => index >= originalFullIndex);
+        const skippedInGroup = (group.sheetKeys || []).filter(key => skippedSheetKeySet.has(key));
+        const keptInGroup = (group.sheetKeys || []).filter(key => !skippedSheetKeySet.has(key));
+        if (skippedInGroup.length === 0 || preIndices.length === 0) {
+            if (sortedIndices.length > 0 && (group.sheetKeys || []).length > 0) {
+                result.push({ ...group, indices: sortedIndices, sheetKeys: [...(group.sheetKeys || [])] });
+            }
+            continue;
+        }
+        if (keptInGroup.length === 0) {
+            if (postIndices.length > 0) {
+                result.push({ ...group, indices: postIndices, sheetKeys: [...skippedInGroup] });
+            }
+            continue;
+        }
+        // 同组内既有要跳过存档前的表、又有需补填存档前的表：拆分 pre 段（只含未跳过表）与 post 段（含全部表）。
+        result.push({
+            ...group,
+            key: `${group.key}|pre`,
+            indices: preIndices,
+            sheetKeys: keptInGroup,
+        });
+        if (postIndices.length > 0) {
+            result.push({
+                ...group,
+                key: `${group.key}|post`,
+                indices: postIndices,
+                sheetKeys: [...(group.sheetKeys || [])],
+            });
+        }
+    }
+    return result;
 }
 
 /**
@@ -1676,6 +1943,8 @@ export async function buildBatchMergeBase_ACU(
         liveRuntimeAuthoritative?: boolean;
         /** 历史边界写入：忠实保留回放得到的历史表结构，不用当前最新 guide 覆写历史 DDL 或注入未来新增表。 */
         preserveHistoricalSchema?: boolean;
+        /** 仅裁剪不可读坏日志后的候选聊天（供保留可读手动记录模式在有坏日志时构建基底）。 */
+        chatOverrideForReplay?: any[];
     } = {},
     replayEvidence?: import('./v2-replay-session').V2ReplayEvidence_ACU | null,
 ): Promise<{ data: Record<string, any> | null; error: string | null }> {
@@ -1687,6 +1956,7 @@ export async function buildBatchMergeBase_ACU(
         const replayOptions = {
             ...(hasBoundedScope ? { maxMessageIndex: options.maxMessageIndex } : {}),
             ...(options.preserveHistoricalSchema ? { preserveHistoricalSchema: true } : {}),
+            ...(options.chatOverrideForReplay ? { chatOverrideForReplay: options.chatOverrideForReplay } : {}),
         };
         if (options.liveRuntimeAuthoritative && !chatView) {
             const liveRuntimeBase = await readLiveSqliteRuntimeMergeBase_ACU(batchNumber);
@@ -2196,6 +2466,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         templateScope?: TemplateScope_ACU;
         sqlApplyScope?: SqlTableApplyScope_ACU;
         replaceExistingIncremental?: { targetMessageIndices: number[]; targetSheetKeys: string[] };
+        preserveReadableExistingIncremental?: boolean;
+        futureReservedRowIdsBySheetKey?: ReadonlyMap<string, ReadonlySet<string>>;
         manualRefillProgress?: ManualRefillProgressV2_ACU;
         manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
         syncAfterCommit?: boolean;
@@ -2464,6 +2736,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             trackingSheetKeys: null,
             trackAsUpdate: true,
             replaceExistingIncremental: options.replaceExistingIncremental,
+            ...(options.preserveReadableExistingIncremental === true ? { preserveReadableExistingIncremental: true } : {}),
             manualRefillProgress: options.manualRefillProgress,
             ...(options.manualRefillSessionV1 !== undefined ? { manualRefillSessionV1: options.manualRefillSessionV1 } : {}),
             manualCatchUpRunId: options.manualCatchUpRunId,
@@ -2487,16 +2760,22 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     ? { fallbackData: baseSnapshot as TableDataObject_ACU }
                     : {}),
             };
+            const effectiveSqlApplyScope = (capturedSqlApplyScope && options.futureReservedRowIdsBySheetKey && options.futureReservedRowIdsBySheetKey.size > 0)
+                ? { ...capturedSqlApplyScope }
+                : capturedSqlApplyScope;
+            if (effectiveSqlApplyScope && options.futureReservedRowIdsBySheetKey && options.futureReservedRowIdsBySheetKey.size > 0) {
+                attachSqlScopeReservedRowIdsBySheetKey_ACU(effectiveSqlApplyScope, options.futureReservedRowIdsBySheetKey);
+            }
             let parseResult: any;
             try {
                 parseResult = hasRecoverable
                     ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU!(
                         sqlTexts,
                         options.updateMode,
-                        capturedSqlApplyScope,
+                        effectiveSqlApplyScope,
                         recoveryOptions,
                     )
-                    : provider.applyEditsWithSystemRowIds!(sqlTexts, options.updateMode, capturedSqlApplyScope);
+                    : provider.applyEditsWithSystemRowIds!(sqlTexts, options.updateMode, effectiveSqlApplyScope);
             } catch (error: any) {
                 if (error?.name === 'AbortError' || error instanceof TableFillTargetStaleError_ACU) {
                     throw error;
@@ -2728,6 +3007,9 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         parsedKeys.forEach((sheetKey: string) => modifiedKeySet.add(sheetKey));
     }
 
+    if (options.futureReservedRowIdsBySheetKey && options.futureReservedRowIdsBySheetKey.size > 0) {
+        remapNewlyInsertedCollidingRowIds_ACU(baseSnapshot, workingTableData, options.futureReservedRowIdsBySheetKey);
+    }
     const preSpecialIndexSnapshot: Record<string, any> = {};
     if (operations.length > 0) {
         for (const sheetKey of new Set<string>([...modifiedKeySet, ...initializedSheetKeys])) {
@@ -2962,6 +3244,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 trackAsUpdate: true,
                 operations: effectiveOperations,
                 replaceExistingIncremental: options.replaceExistingIncremental,
+                ...(options.preserveReadableExistingIncremental === true ? { preserveReadableExistingIncremental: true } : {}),
                 manualRefillProgress: options.manualRefillProgress,
                 ...(options.manualRefillSessionV1 !== undefined ? { manualRefillSessionV1: options.manualRefillSessionV1 } : {}),
                 manualCatchUpRunId: options.manualCatchUpRunId,
@@ -3109,6 +3392,7 @@ async function processGroupedRuntimeChunkCore_ACU(
         isImportMode?: boolean;
         abortController?: AbortController;
         replaceExistingIncremental?: boolean;
+        preserveReadableExistingIncremental?: boolean;
         buildManualRefillProgress?: (bucket: {
             saveTargetIndex: number;
             messageIndices: number[];
@@ -3412,11 +3696,28 @@ async function processGroupedRuntimeChunkCore_ACU(
                 chat: bucketLiveChat,
                 isolationKey: executionScope.isolationKey,
                 replaceExistingIncremental: options.replaceExistingIncremental === true,
+                preserveReadableExistingIncremental: options.preserveReadableExistingIncremental === true,
                 preserveLowerBound: options.commitMode === 'stage_only' || options.skipWriteTargetAdmission === true,
             });
             if (mergeBaseMaxMessageIndex !== mergeBaseLowerBound) {
                 logDebug_ACU(`[Batch ${bucket.batchNumber}] 基底边界提升至目标楼层既有帧：${mergeBaseLowerBound} -> ${mergeBaseMaxMessageIndex}（saveTarget=${bucket.saveTargetIndex}）。`);
             }
+            const bucketMessageIndicesForMergeBase = [...new Set(bucket.plannedJobs.flatMap(job => job.messageIndices))].sort((a, b) => a - b);
+            const bucketSheetKeysForMergeBase = [...new Set(bucket.plannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
+            const mergeBaseChatOverride = (
+                options.commitMode !== 'stage_only'
+                && options.replaceExistingIncremental === true
+                && options.preserveReadableExistingIncremental === true
+                && bucketMessageIndicesForMergeBase.length > 0
+                && bucketSheetKeysForMergeBase.length > 0
+            )
+                ? await buildUnreadableOnlyPurgedCandidateChat_ACU(
+                    bucketLiveChat,
+                    executionScope.isolationKey,
+                    bucketMessageIndicesForMergeBase,
+                    bucketSheetKeysForMergeBase,
+                )
+                : undefined;
             const baseResult: { data: Record<string, any> | null; error: string | null } =
                 options.commitMode === 'stage_only' && options.stagingBase
                 ? { data: options.stagingBase, error: null }
@@ -3427,6 +3728,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                     // 不能拿最新楼层的 live SQLite（可能已发生 schema 迁移或后续写行）冒充早期楼层基底。
                     liveRuntimeAuthoritative: options.commitMode !== 'stage_only' && !isHistoricalBoundedSqlBucket,
                     preserveHistoricalSchema: isHistoricalBoundedSqlBucket,
+                    ...(mergeBaseChatOverride && mergeBaseChatOverride !== bucketLiveChat ? { chatOverrideForReplay: mergeBaseChatOverride } : {}),
                     ...(chatView ? { chatView } : {}),
                 }, replayEvidence);
             if (!baseResult.data) {
@@ -3715,6 +4017,19 @@ async function processGroupedRuntimeChunkCore_ACU(
                     committedBucketCount,
                 })
                 : undefined;
+            const futureReservedRowIdsBySheetKey = (
+                !options.isImportMode
+                && !isManualRefillPath
+                && options.commitMode !== 'stage_only'
+                && hasV2StateMutationsAfterMessageIndex_ACU(bucketLiveChat, executionScope.isolationKey, bucket.saveTargetIndex)
+            )
+                ? await collectFutureReservedRowIdsBySheetKey_ACU(
+                    bucketLiveChat,
+                    executionScope.isolationKey,
+                    bucket.saveTargetIndex,
+                    replacementSheetKeys,
+                )
+                : undefined;
             const applyResult = await applyUnifiedGroupFillResponses_ACU(responses, baseSnapshot, {
                 signal: options.abortController?.signal,
                 saveTargetIndex: bucket.saveTargetIndex,
@@ -3725,7 +4040,11 @@ async function processGroupedRuntimeChunkCore_ACU(
                         targetMessageIndices: replacementMessageIndices,
                         targetSheetKeys: replacementSheetKeys,
                     },
+                    ...(options.preserveReadableExistingIncremental === true ? { preserveReadableExistingIncremental: true } : {}),
                 } : {}),
+                ...(futureReservedRowIdsBySheetKey && futureReservedRowIdsBySheetKey.size > 0
+                    ? { futureReservedRowIdsBySheetKey }
+                    : {}),
                 ...(options.buildManualRefillProgress ? {
                     manualRefillProgress: options.buildManualRefillProgress({
                         saveTargetIndex: bucket.saveTargetIndex,
@@ -3977,16 +4296,62 @@ export async function executeAutoFillStagingGroups_ACU(
         originalFullIndex,
         firstPreIndexBySheetKey,
     });
+    let effectiveGroups = normalizedGroups;
+    let effectivePreBoundaryBaseBySheet = autoBoundaryConflictCheck.preBoundaryBaseBySheet;
     if (autoBoundaryConflictCheck.conflicts.length > 0) {
+        const skippedSheetKeySet = new Set(autoBoundaryConflictCheck.conflicts.map(item => item.sheetKey));
         const conflictDesc = autoBoundaryConflictCheck.conflicts
-            .map(item => `「${item.sheetName}」（${item.sheetKey}，存档已有 ${item.liveBoundaryRowCount} 行、存档前基底 ${item.preBaseRowCount} 行）`)
+            .map(item => `「${item.sheetName}」（${item.sheetKey}）`)
             .join('、');
-        return {
-            success: false,
-            failedGroups: normalizedGroups.map(group => group.key),
-            error: `跨完整存档自动填表已中止：${conflictDesc}在完整存档楼层（消息 #${originalFullIndex}）已存在存档前未包含的行数据，直接跨存档补填会覆盖既有行。原数据未改动。`,
-            committedBucketCount: 0,
-        };
+        logWarn_ACU(
+            `[AutoFill] 完整存档（消息 #${originalFullIndex}）已有新内容，已为 ${conflictDesc} 跳过存档前楼层并从存档所在楼层接着填（跳过楼层未记为已填）。`,
+        );
+        effectiveGroups = pruneAutoFillGroupsPreBoundarySheets_ACU(normalizedGroups, originalFullIndex, skippedSheetKeySet);
+        if (effectiveGroups.length === 0) {
+            return { success: true, failedGroups: [], committedBucketCount: 0 };
+        }
+        const remainingPreSheetKeys = preBoundarySheetKeys.filter(key => !skippedSheetKeySet.has(key));
+        if (remainingPreSheetKeys.length === 0) {
+            return processGroupedRuntimeChunk_ACU(effectiveGroups, mode, {
+                abortController: options.abortController,
+                onProgress: options.onProgress,
+                respectGlobalStop: options.respectGlobalStop,
+                replaceExistingIncremental: true,
+                preserveReadableExistingIncremental: true,
+                ...(chatView ? { chatView } : {}),
+                performanceRunId: options.performanceRunId,
+                performanceParentSpanId: options.performanceParentSpanId,
+            });
+        }
+        const remainingAllIndices = [...new Set(effectiveGroups.flatMap(group => group.indices || []))].sort((a, b) => a - b);
+        try {
+            boundaryPlan = planTableFillBoundaryStaging_ACU({
+                runKind: 'auto_fill',
+                runId: boundaryPlan.scope.runId,
+                chatKey,
+                isolationKey,
+                targetSheetKeys: remainingPreSheetKeys,
+                templateFingerprint,
+                messageIndices: remainingAllIndices,
+                fullCheckpointIndices: boundary?.fullCheckpointIndices || [],
+            });
+        } catch (error: any) {
+            return {
+                success: false,
+                failedGroups: effectiveGroups.map(group => group.key),
+                error: `跨 full checkpoint 自动填表重规划失败：${error?.message || String(error)}`,
+                committedBucketCount: 0,
+            };
+        }
+        if (effectivePreBoundaryBaseBySheet) {
+            const filteredBase: Record<string, any> = {};
+            for (const key of remainingPreSheetKeys) {
+                if (Object.prototype.hasOwnProperty.call(effectivePreBoundaryBaseBySheet, key)) {
+                    filteredBase[key] = effectivePreBoundaryBaseBySheet[key];
+                }
+            }
+            effectivePreBoundaryBaseBySheet = filteredBase;
+        }
     }
     stagingRun = createTableFillStagingRunContext_ACU({
         runId: boundaryPlan.scope.runId,
@@ -4000,8 +4365,8 @@ export async function executeAutoFillStagingGroups_ACU(
             originalFullIndex,
         ),
         templateFingerprint,
-        ...(autoBoundaryConflictCheck.preBoundaryBaseBySheet
-            ? { preBoundaryBaseBySheet: autoBoundaryConflictCheck.preBoundaryBaseBySheet }
+        ...(effectivePreBoundaryBaseBySheet
+            ? { preBoundaryBaseBySheet: effectivePreBoundaryBaseBySheet }
             : {}),
     });
     stagingSession = createTableFillStagingSession_ACU(stagingRun, chatView?.assertCurrent);
@@ -4033,7 +4398,7 @@ export async function executeAutoFillStagingGroups_ACU(
     };
 
     try {
-    const groupPlans = normalizedGroups.map(group => {
+    const groupPlans = effectiveGroups.map(group => {
         const groupIndices = [...(group.indices || [])].sort((a, b) => a - b);
         const segments = splitMessageIndicesAtSchemaBoundaries_ACU(groupIndices, originalFullIndex, schemaBoundaries);
         return {
@@ -4042,7 +4407,7 @@ export async function executeAutoFillStagingGroups_ACU(
             postSegments: segments.filter(segment => segment.indices.length > 0 && segment.indices[0] >= originalFullIndex),
         };
     });
-    const allGroupKeys = normalizedGroups.map(group => group.key);
+    const allGroupKeys = effectiveGroups.map(group => group.key);
     let stagedBucketCount = 0;
 
     // run 级屏障：所有组的 pre 都成功后才允许汇合；失败时整轮 overlay 丢弃。
@@ -4063,6 +4428,7 @@ export async function executeAutoFillStagingGroups_ACU(
                 commitMode: 'stage_only',
                 stagingSession: stagingSession || undefined,
                 replaceExistingIncremental: true,
+                preserveReadableExistingIncremental: true,
                 syncAfterCommit: false,
                 onProgress: options.onProgress,
                 performanceRunId: options.performanceRunId,
@@ -4098,7 +4464,7 @@ export async function executeAutoFillStagingGroups_ACU(
     for (const { group, postSegments } of groupPlans) {
         for (const postSegment of postSegments) {
             if (options.abortController?.signal.aborted) {
-                return { success: false, failedGroups: [...failedGroups, ...normalizedGroups.map(g => g.key)], error: '自动填表已终止。', aborted: true, committedBucketCount };
+                return { success: false, failedGroups: [...failedGroups, ...effectiveGroups.map(g => g.key)], error: '自动填表已终止。', aborted: true, committedBucketCount };
             }
             const postGroups: GroupedRuntimeUpdateGroup_ACU[] = [{
                 ...group,
@@ -4110,6 +4476,7 @@ export async function executeAutoFillStagingGroups_ACU(
                 respectGlobalStop: options.respectGlobalStop,
                 ...(chatView ? { chatView } : {}),
                 replaceExistingIncremental: true,
+                preserveReadableExistingIncremental: true,
                 syncAfterCommit: false,
                 onProgress: options.onProgress,
                 performanceRunId: options.performanceRunId,
@@ -5247,15 +5614,15 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         }
     }
 
-    // 按每个 wave 实际计划的 (messageIndices, sheetKeys) 构造只读候选聊天，
-    // 避免扁平 plannedIndices × selectedSheetKeys 误裁掉已填表在较早楼层的损坏日志。
+    // 按每个 wave 实际计划的 (messageIndices, sheetKeys) 构造「仅裁剪不可读坏日志」的只读候选聊天，
+    // 保留所有能读出的手动增、删、改记录，同时越过目标表在待填楼层里读不出的坏日志（K3B 2c1-2c4 不退化）。
     let candidate = chat;
     for (const wave of plan.waves) {
         const waveIndices = wave.messageIndices
             .filter((index): index is number => Number.isInteger(index) && index >= 0 && index < chat.length);
         const waveSheetKeys = [...new Set(wave.sheetKeys)].sort();
         if (waveIndices.length === 0 || waveSheetKeys.length === 0) continue;
-        candidate = buildReplacementPurgedCandidateChat_ACU(candidate, isolationKey, waveIndices, waveSheetKeys);
+        candidate = await buildUnreadableOnlyPurgedCandidateChat_ACU(candidate, isolationKey, waveIndices, waveSheetKeys);
     }
     // 仅当 per-wave candidate 确实裁掉了原始帧/日志，且未裁剪原聊天本身回放抛错（确有无法读出的坏记录）时，
     // 才按基线实测边界拦截注定失败的形态；原聊天本身能读出的健康聊天直接跳过，走下方原有分段回放，不建档、不弹窗：
@@ -5300,7 +5667,7 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
                     for (const slice of firstSlices) {
                         if (slice.saveTargetIndex !== minSaveTargetIndex) continue;
                         for (const sheetKey of slice.sheetKeys) firstBucketSheetKeys.add(sheetKey);
-                        preWriteProbeChat = buildReplacementPurgedCandidateChat_ACU(
+                        preWriteProbeChat = await buildUnreadableOnlyPurgedCandidateChat_ACU(
                             preWriteProbeChat,
                             isolationKey,
                             slice.indices,
@@ -5559,15 +5926,25 @@ export async function orchestrateManualCatchUp_ACU(
             ? (currentJsonTableData_ACU as any)
             : ({ mate: { type: 'chatSheets', version: 1 } } as any)
     );
-    const archiveSuccessFields = () => (
-        (rewriteState.rewriteKind === 'current_table_archive' || rewriteState.rewriteKind === 'selective_table_archive')
-            && rewriteState.unreadableNotice
-            ? {
-                currentTableArchiveNotice: rewriteState.unreadableNotice,
-                unreadableOldRecordCount: rewriteState.unreadableOldRecordCount,
-            }
-            : {}
-    );
+    let skippedPreBoundaryFloors: SkippedPreBoundaryFloorInfo_ACU[] = [];
+    const archiveSuccessFields = () => {
+        const skippedNotice = formatSkippedPreBoundaryNotice_ACU(skippedPreBoundaryFloors);
+        const archiveNotice = (rewriteState.rewriteKind === 'current_table_archive' || rewriteState.rewriteKind === 'selective_table_archive')
+            ? rewriteState.unreadableNotice
+            : undefined;
+        const combinedNotice = [archiveNotice, skippedNotice].filter(Boolean).join('；') || undefined;
+        return {
+            ...(combinedNotice ? { currentTableArchiveNotice: combinedNotice } : {}),
+            ...(archiveNotice ? { unreadableOldRecordCount: rewriteState.unreadableOldRecordCount } : {}),
+            ...(skippedPreBoundaryFloors.length > 0 ? {
+                skippedPreBoundaryFloors: skippedPreBoundaryFloors.map(item => ({
+                    ...item,
+                    skippedAiFloors: [...item.skippedAiFloors],
+                })),
+            } : {}),
+            ...(skippedNotice ? { skippedPreBoundaryNotice: skippedNotice } : {}),
+        };
+    };
     const buildScopeSwitchedBlockedResult = (currentPlan: ManualCatchUpPlan_ACU | undefined, committedToOriginalChat: boolean): ManualUpdateResult => ({
         success: false,
         outcome: 'blocked',
@@ -6325,24 +6702,95 @@ export async function orchestrateManualCatchUp_ACU(
         if (!isInitialScopeCurrent()) {
             return buildScopeSwitchedBlockedResult(plan, rewriteState.rewriteUsed);
         }
-        stagingRun = createTableFillStagingRunContext_ACU({
-            runId,
-            chatKey: boundaryPlan.scope.chatKey,
-            isolationKey: boundaryPlan.scope.isolationKey,
-            targetSheetKeys: boundaryPlan.scope.targetSheetKeys,
-            originalFullIndex: boundaryPlan.scope.originalFullIndex,
-            originalFullFingerprint: readOriginalFullFrameFingerprint_ACU(
+        let effectivePreBoundaryBaseBySheet = catchUpBoundaryConflictCheck.preBoundaryBaseBySheet;
+        if (catchUpBoundaryConflictCheck.conflicts.length > 0) {
+            const skippedSheetKeySet = new Set(catchUpBoundaryConflictCheck.conflicts.map(item => item.sheetKey));
+            const sheetNameByKey = new Map(catchUpBoundaryConflictCheck.conflicts.map(item => [item.sheetKey, item.sheetName]));
+            const pruned = pruneManualCatchUpPlanPreBoundarySheets_ACU(
+                plan,
                 liveChat,
-                stagingIsolationKey,
                 originalFullIndex,
-            ),
-            templateFingerprint,
-            ...(catchUpBoundaryConflictCheck.preBoundaryBaseBySheet
-                ? { preBoundaryBaseBySheet: catchUpBoundaryConflictCheck.preBoundaryBaseBySheet }
-                : {}),
-        });
-        stagingSession = createTableFillStagingSession_ACU(stagingRun);
-        logDebug_ACU(`[手动追平] 已冻结跨根 staging scope：runId=${runId}, originalFull=${originalFullIndex}, preBoundary=${boundaryPlan.preBoundaryIndices.length}, preSheets=${boundaryPlan.scope.targetSheetKeys.join('、')}。`);
+                skippedSheetKeySet,
+                sheetNameByKey,
+            );
+            plan = pruned.plan;
+            skippedPreBoundaryFloors = pruned.skippedPreBoundaryFloors;
+            selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
+            logDebug_ACU(
+                `[手动追平] 完整存档已有新内容，已逐表跳过存档前楼层：${skippedPreBoundaryFloors.map(item => `${item.sheetKey}@${item.skippedAiFloors.join(',')}`).join('；')}。`,
+            );
+            if (plan.waves.length === 0) {
+                return {
+                    success: true,
+                    outcome: 'no_work',
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    replayVerified: true,
+                    terminalProgressSaved: false,
+                    ...archiveSuccessFields(),
+                };
+            }
+            const remainingPreSheetKeys = boundaryPlan.scope.targetSheetKeys.filter(key => !skippedSheetKeySet.has(key));
+            if (remainingPreSheetKeys.length === 0) {
+                boundaryPlan = null;
+                stagingRun = null;
+                stagingSession = null;
+            } else {
+                const remainingAllIndices = [...new Set(plan.waves.flatMap(wave => wave.messageIndices))].sort((a, b) => a - b);
+                try {
+                    boundaryPlan = planTableFillBoundaryStaging_ACU({
+                        runKind: 'manual_catch_up',
+                        runId,
+                        chatKey: currentChatFileIdentifier_ACU,
+                        isolationKey: stagingIsolationKey,
+                        targetSheetKeys: remainingPreSheetKeys,
+                        templateFingerprint,
+                        messageIndices: remainingAllIndices,
+                        fullCheckpointIndices: [originalFullIndex],
+                    });
+                } catch (error: any) {
+                    return {
+                        success: false,
+                        outcome: 'blocked',
+                        error: `跨 full checkpoint 追平重规划失败：${error?.message || String(error)}`,
+                        catchUpPlan: plan,
+                        committedBucketCount: 0,
+                        dataCommitted: false,
+                        diagnosticCode: 'staging_plan_failed',
+                    };
+                }
+                if (effectivePreBoundaryBaseBySheet) {
+                    const filteredBase: Record<string, any> = {};
+                    for (const key of remainingPreSheetKeys) {
+                        if (Object.prototype.hasOwnProperty.call(effectivePreBoundaryBaseBySheet, key)) {
+                            filteredBase[key] = effectivePreBoundaryBaseBySheet[key];
+                        }
+                    }
+                    effectivePreBoundaryBaseBySheet = filteredBase;
+                }
+            }
+        }
+        if (boundaryPlan) {
+            stagingRun = createTableFillStagingRunContext_ACU({
+                runId,
+                chatKey: boundaryPlan.scope.chatKey,
+                isolationKey: boundaryPlan.scope.isolationKey,
+                targetSheetKeys: boundaryPlan.scope.targetSheetKeys,
+                originalFullIndex: boundaryPlan.scope.originalFullIndex,
+                originalFullFingerprint: readOriginalFullFrameFingerprint_ACU(
+                    liveChat,
+                    stagingIsolationKey,
+                    originalFullIndex,
+                ),
+                templateFingerprint,
+                ...(effectivePreBoundaryBaseBySheet
+                    ? { preBoundaryBaseBySheet: effectivePreBoundaryBaseBySheet }
+                    : {}),
+            });
+            stagingSession = createTableFillStagingSession_ACU(stagingRun);
+            logDebug_ACU(`[手动追平] 已冻结跨根 staging scope：runId=${runId}, originalFull=${originalFullIndex}, preBoundary=${boundaryPlan.preBoundaryIndices.length}, preSheets=${boundaryPlan.scope.targetSheetKeys.join('、')}。`);
+        }
     }
 
     const maxConcurrentGroups = Math.max(1, Math.trunc(Number(settings_ACU.maxConcurrentGroups) || 1));
@@ -6701,6 +7149,7 @@ export async function orchestrateManualCatchUp_ACU(
                     manualCatchUpRun: true,
                     ...(isPreBoundarySegment ? { commitMode: 'stage_only' as const, stagingSession: stagingSession || undefined } : {}),
                     replaceExistingIncremental: true,
+                    preserveReadableExistingIncremental: true,
                     syncAfterCommit: false,
                     onProgress: event => options.onProgress?.({
                         ...event,

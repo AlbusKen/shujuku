@@ -1620,7 +1620,7 @@ describe('K3B 多余拦截清理 [sqlite 运行时就绪与追平预检 2c1/2c2/
       expect(hasRecoveryBackupInChat()).toBe(false);
     }
 
-    // 1d2: batchSize=1，AI 2 与 AI 3 均有正常手动记录 -> 不触发建档、不弹窗、不得返回 success:true 却丢行
+    // 1d2: batchSize=1，AI 2 与 AI 3 均有正常手动记录 -> 不触发建档、不弹窗、成功保留已有行并冷回放通过
     {
       resetAll('sqlite');
       h.state.settings.manualUpdateBatchSize = 1;
@@ -1641,11 +1641,16 @@ describe('K3B 多余拦截清理 [sqlite 运行时就绪与追平预检 2c1/2c2/
       const res = await runCatchUp(['sheet_bag'], dialog);
       expect(chooseSpy).not.toHaveBeenCalled();
       expect(hasRecoveryBackupInChat()).toBe(false);
-      expect(res.success).toBe(false);
-      expect(String(res.error || '')).not.toContain('损坏记录已进入当前运行时');
+      expect(res.success).toBe(true);
+      clearLiveReplayCache_ACU();
+      const cold1d2 = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      const names1d2 = (cold1d2?.data?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
+      expect(names1d2).toContain('铁剑');
+      expect(names1d2).toContain('二楼记录');
+      expect(names1d2).toContain('三楼记录');
     }
 
-    // 1d3: batchSize=2，AI 3（首片）与 AI 4（次片）均有正常手动记录 -> 不触发建档、不弹窗、不伪成功丢行
+    // 1d3: batchSize=2，AI 3（首片）与 AI 4（次片）均有正常手动记录 -> 不触发建档、不弹窗、成功保留已有行并冷回放通过
     {
       resetAll('sqlite');
       h.state.settings.manualUpdateBatchSize = 2;
@@ -1666,11 +1671,16 @@ describe('K3B 多余拦截清理 [sqlite 运行时就绪与追平预检 2c1/2c2/
       const res = await runCatchUp(['sheet_bag'], dialog);
       expect(chooseSpy).not.toHaveBeenCalled();
       expect(hasRecoveryBackupInChat()).toBe(false);
-      expect(res.success).toBe(false);
-      expect(String(res.error || '')).not.toContain('损坏记录已进入当前运行时');
+      expect(res.success).toBe(true);
+      clearLiveReplayCache_ACU();
+      const cold1d3 = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      const names1d3 = (cold1d3?.data?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
+      expect(names1d3).toContain('铁剑');
+      expect(names1d3).toContain('三楼记录');
+      expect(names1d3).toContain('四楼记录');
     }
 
-    // 1d4: 多组并发（group 0 batchSize=1, group 1 batchSize=2），AI 2 与 AI 3 均有正常手动记录 -> 不触发建档、不弹窗、不伪成功丢行
+    // 1d4: 多组并发（group 0 batchSize=1, group 1 batchSize=2），AI 2 与 AI 3 均有正常手动记录 -> 不触发建档、不弹窗、成功保留已有行并冷回放通过
     {
       resetAll('sqlite');
       h.state.settings.manualUpdateBatchSize = 2;
@@ -1703,11 +1713,14 @@ describe('K3B 多余拦截清理 [sqlite 运行时就绪与追平预检 2c1/2c2/
       const res = await runCatchUp(['sheet_bag', 'sheet_ally'], dialog);
       expect(chooseSpy).not.toHaveBeenCalled();
       expect(hasRecoveryBackupInChat()).toBe(false);
-      expect(res.success).toBe(false);
-      expect(String(res.error || '')).not.toContain('损坏记录已进入当前运行时');
+      expect(res.success).toBe(true);
+      clearLiveReplayCache_ACU();
+      const cold1d4 = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      expect(cold1d4?.data?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑']]);
+      expect(cold1d4?.data?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
     }
 
-    // 1d5: 多组同 batchSize=2，AI 3 有 sheet_bag 手动记录 -> 不触发建档、不弹窗、不伪成功丢行
+    // 1d5: 多组同 batchSize=2，AI 3 有 sheet_bag 手动记录 -> 不触发建档、不弹窗、成功保留已有行并冷回放通过
     {
       resetAll('sqlite');
       h.state.settings.manualUpdateBatchSize = 2;
@@ -1739,8 +1752,11 @@ describe('K3B 多余拦截清理 [sqlite 运行时就绪与追平预检 2c1/2c2/
       const res = await runCatchUp(['sheet_bag', 'sheet_ally'], dialog);
       expect(chooseSpy).not.toHaveBeenCalled();
       expect(hasRecoveryBackupInChat()).toBe(false);
-      expect(res.success).toBe(false);
-      expect(String(res.error || '')).not.toContain('损坏记录已进入当前运行时');
+      expect(res.success).toBe(true);
+      clearLiveReplayCache_ACU();
+      const cold1d5 = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      expect(cold1d5?.data?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑'], ['2', '手动盾']]);
+      expect(cold1d5?.data?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉']]);
     }
 
     // 2c3-sqlite-norm: 确有坏记录的 SQLite 聊天（AI 1 含倒序行 + 整数列 '01'），干净加载后 AI 3 出现坏日志 -> 按 row_id 与 SQLite 实际存储比对通过，不弹窗并完成
