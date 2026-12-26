@@ -837,6 +837,35 @@ describe('buildBatchMergeBase_ACU', () => {
     expect(showUiSurfaceToast_ACU).not.toHaveBeenCalled();
   });
 
+  it('历史基底只让出被新表占用的旧名，保留其它聊天表名、参数和数据', async () => {
+    const { getChatSheetGuideDataForIsolationKey_ACU, buildGuidedBaseDataFromSheetGuide_ACU } = await import('../../../src/service/template/chat-scope');
+    const sheet = (uid: string, name: string) => ({ uid, name, content: [['row_id', '值']], updateConfig: { groupId: 0 } });
+    const guide = {
+      sheet_new: sheet('sheet_new', '甲表'),
+      sheet_old: sheet('sheet_old', '乙表'),
+      sheet_other: sheet('sheet_other', '指导表名称'),
+    };
+    const original = { ...sheet('sheet_old', '甲表'), content: [['row_id', '值'], ['1', '原行']], updateConfig: { groupId: 2 } };
+    const other = sheet('sheet_other', '聊天内自定');
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValueOnce(guide);
+    vi.mocked(buildGuidedBaseDataFromSheetGuide_ACU).mockReturnValueOnce(guide);
+    mockGetChatArray_ACU.mockReturnValue([{
+      is_user: false, mes: '历史', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: {
+        version: 2, logEntries: [], checkpoint: { kind: 'full', reason: 'init', createdAt: 1,
+          data: { mate: { type: 'acu', version: 1 }, sheet_old: original, sheet_other: other } },
+      } } },
+    }]);
+    try {
+      const result = await buildBatchMergeBase_ACU(1, { maxMessageIndex: 0 });
+      expect(result.error).toBeNull();
+      expect(result.data).toMatchObject({ sheet_new: guide.sheet_new, sheet_old: { ...original, name: '乙表' }, sheet_other: other });
+      expect(original.name).toBe('甲表');
+    } finally {
+      mockGetChatArray_ACU.mockReturnValue([]);
+      mockCurrentJsonTableData = null;
+    }
+  });
+
   it('SQLite runtime 历史随机 key 保留为已建立身份，guide 同名结构合并到同一 key 且不新增稳定 key', async () => {
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { isSqliteMode } = await import('../../../src/service/table/storage-mode');

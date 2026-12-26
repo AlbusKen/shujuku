@@ -45,7 +45,7 @@ import type { ITableStorageProvider, SqlTableApplyScope_ACU, SqlWasmRecoveryOpti
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { createSheetInsertPlan, type EffectiveDDLColumnMap_ACU } from '../../shared/effective-ddl';
 import { formatSheetIdentityFailure_ACU, rebindSheetKeysThroughTableAliasesDetailed_ACU, SheetTableAliasResolutionError_ACU, type UnmatchedSheetTableAliasEntry_ACU } from '../../shared/sql-read-resolver';
-import { PhysicalTableNameCollisionError_ACU } from '../../shared/sheet-identity';
+import { canonicalizeDisplayName_ACU, PhysicalTableNameCollisionError_ACU } from '../../shared/sheet-identity';
 import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { recoverProvisionalBridgeSession_ACU, hasActiveProvisionalBridgeAnywhere_ACU } from './manual-catch-up-provisional-bridge';
 import {
@@ -1093,6 +1093,27 @@ function sanitizeRetryFeedback_ACU(value: unknown, maxLength = MAX_RETRY_FEEDBAC
         .slice(0, maxLength);
 }
 
+// 当前键在历史中缺失、同名历史表又已有自己的当前键时，不能按旧名将新表绑到原表。
+function rebindBatchSheetKeys_ACU(
+    keys: string[], source: Record<string, any> | null | undefined, target: Record<string, any>,
+    options: { collectUnmatchedTarget: boolean },
+) {
+    const missing: UnmatchedSheetTableAliasEntry_ACU[] = [];
+    if (options.collectUnmatchedTarget && source && keys.some(key => source[key] && !target[key])) {
+        const claimedNames = new Set(Object.keys(target)
+            .filter(key => key.startsWith('sheet_') && source[key])
+            .map(key => canonicalizeDisplayName_ACU(target[key]?.name)).filter(Boolean));
+        keys = keys.filter(key => {
+            if (target[key] || !claimedNames.has(canonicalizeDisplayName_ACU(source[key]?.name))) return true;
+            missing.push({ selector: key, sourceSheetKey: key, sourceSheetName: source[key].name, reason: 'no_target_candidate' });
+            return false;
+        });
+    }
+    const result = rebindSheetKeysThroughTableAliasesDetailed_ACU(keys, source, target, options);
+    result.unmatchedSourceSheets.push(...missing);
+    return result;
+}
+
 function historicalSkipMessage_ACU(entries: UnmatchedSheetTableAliasEntry_ACU[]): string {
     return entries.map(entry =>
         formatSheetIdentityFailure_ACU(entry.reason, entry.sourceSheetName || entry.sourceSheetKey, [], '该楼层'),
@@ -1519,6 +1540,28 @@ function getRuntimeTableDataSnapshot_ACU(fallbackData: Record<string, any> | nul
 
 
 
+// 指导表补入的新键若复用了旧名，只有同键的历史表能让出该名。其它聊天内自定名仍保留。
+function restoreReusedSheetNames_ACU(base: Record<string, any>, current: Record<string, any>): void {
+    const addedNames = new Set(Object.keys(current)
+        .filter(key => key.startsWith('sheet_') && !base[key])
+        .map(key => canonicalizeDisplayName_ACU(current[key]?.name)).filter(Boolean));
+    if (!addedNames.size) return;
+    const historicalKeys = new Map<string, string>();
+    for (const key of Object.keys(base)) {
+        if (!key.startsWith('sheet_')) continue;
+        const name = canonicalizeDisplayName_ACU(base[key]?.name);
+        // 历史数据本身同名时，不替它消歧，由原有校验拦截。
+        historicalKeys.set(name, historicalKeys.has(name) ? '' : key);
+    }
+    // 甲→乙、乙→丙后新增甲时，也要让出乙；Set 只遍历每个被占用的名称一次。
+    for (const name of addedNames) {
+        const key = historicalKeys.get(name);
+        if (!key || !current[key]?.name) continue;
+        base[key].name = current[key].name;
+        addedNames.add(canonicalizeDisplayName_ACU(current[key].name));
+    }
+}
+
 function mergeGuideStructureIntoBaseData_ACU(data: Record<string, any>): Record<string, any> {
     const base = cloneTableDataSnapshot_ACU(data) || {};
     const batchIsoKey = getCurrentIsolationKey_ACU();
@@ -1528,6 +1571,7 @@ function mergeGuideStructureIntoBaseData_ACU(data: Record<string, any>): Record<
     }
 
     const guideBase = buildGuidedBaseDataFromSheetGuide_ACU(sheetGuideForBatch);
+    if (guideBase) restoreReusedSheetNames_ACU(base, guideBase);
     if (!base.mate && guideBase?.mate) base.mate = JSON.parse(JSON.stringify(guideBase.mate));
     Object.keys(guideBase || {}).forEach(sheetKey => {
         if (!sheetKey.startsWith('sheet_')) return;
@@ -3081,6 +3125,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         ): Record<string, any> => {
             if (options.chatView || !liveData || typeof liveData !== 'object') return candidateData;
             const merged: Record<string, any> = JSON.parse(JSON.stringify(candidateData));
+            // 历史 SQLite 空回复也会发布快照；补回 live 非目标表前先让出它们已复用的旧名。
+            if (options.useHistoricalBoundedSql) restoreReusedSheetNames_ACU(merged, liveData);
             for (const [sheetKey, sheet] of Object.entries(liveData)) {
                 if (!sheetKey.startsWith('sheet_') || !sheet || typeof sheet !== 'object') continue;
                 if (ownedKeys.has(sheetKey)) continue;
@@ -3780,7 +3826,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                 attemptPlannedJobs = [];
                 for (const plannedJob of bucket.plannedJobs) {
                     const sourceSheetKeys = plannedJob.group.sheetKeys || [];
-                    const rebindResult = rebindSheetKeysThroughTableAliasesDetailed_ACU(
+                    const rebindResult = rebindBatchSheetKeys_ACU(
                         sourceSheetKeys,
                         templateForLookup || schedulingIdentitySnapshot,
                         mergedBatchData,
@@ -5333,7 +5379,7 @@ export async function processUpdatesBatch_ACU(
             let effectiveTargetSheetKeys = targetSheetKeys;
             if (Array.isArray(targetSheetKeys) && targetSheetKeys.length > 0) {
                 try {
-                    const rebindResult = rebindSheetKeysThroughTableAliasesDetailed_ACU(
+                    const rebindResult = rebindBatchSheetKeys_ACU(
                         targetSheetKeys,
                         schedulingIdentitySnapshot,
                         mergedBatchData,

@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDDLColumnNames, parseDDLTableName } from '../../src/data/sqlite/schema-mapper';
 import { clearManualRefillSheetDataInRange_ACU, purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
 import { disposeStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
-import { executeCardUpdateCore_ACU, orchestrateManualUpdate_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
+import { executeAutoFillStagingGroups_ACU, executeCardUpdateCore_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
+import { buildAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
+import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
 import { getCurrentChatTemplateScopeState_ACU, getSortedSheetKeys_ACU } from '../../src/service/template/chat-scope';
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
 import { applyChatTemplateSnapshotWithReconciliation_ACU } from '../../src/service/template/template-preset-service';
@@ -23,11 +25,11 @@ const host = vi.hoisted(() => ({ chat: [] as any[], id: 'rename-recreate', templ
 vi.mock('../../src/service/ai/prompt-builder', async original => ({
   ...(await original<typeof import('../../src/service/ai/prompt-builder')>()),
   callCustomOpenAI_ACU: host.respond,
-  prepareAIInput_ACU: async () => ({ messages: [{ role: 'user', content: '填表' }] }),
 }));
 vi.mock('../../src/shared/host-api', async original => ({
   ...(await original<typeof import('../../src/shared/host-api')>()),
   SillyTavern_API_ACU: { getCurrentChatId: () => host.id, chatId: host.id },
+  TavernHelper_API_ACU: { getCharWorldbookNames: async () => ({ primary: null, additional: [] }) },
 }));
 vi.mock('../../src/data/gateways/chat-gateway', async original => ({
   ...(await original<typeof import('../../src/data/gateways/chat-gateway')>()),
@@ -66,18 +68,23 @@ async function save() {
 }
 
 const oldRow = ['1', '原表', '旧行'];
-async function openOriginalSheet() {
+function initSheet(name: string, rows: string[][]) {
   const store = useVisualizerStore();
   store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 } });
-  useVisualizerData().addSheet('A');
+  useVisualizerData().addSheet(name);
   const original = store.currentSheetKey!;
   host.template = JSON.stringify(store.tempData);
   _set_TABLE_TEMPLATE_ACU(host.template);
   const data = JSON.parse(host.template);
-  data[original].content.push(oldRow);
+  data[original].content.push(...rows);
   const init = buildCanonicalFullCheckpoint_ACU({ data, reason: 'init', createdAt: Date.now() });
   if (!init.checkpoint) throw new Error(init.error);
   writeInitFullCheckpointFrameV2_ACU({ chat: host.chat, targetIndex: 0, isolationKey: '', checkpoint: init.checkpoint });
+  return original;
+}
+
+async function openOriginalSheet() {
+  const original = initSheet('A', [oldRow]);
   host.chat.push({ is_user: false, mes: '编辑前' });
   runtime._set_currentJsonTableData_ACU(await replay());
   expect(await useVisualizerData().loadFromCurrentContext()).toBe(true);
@@ -135,7 +142,7 @@ describe.each(['native', 'sqlite'] as const)('编辑器改名再新建同名表 
     host.respond.mockReset();
     Object.assign(runtime.settings_ACU, {
       manualUpdateContextDepth: 5, manualUpdateBatchSize: 5, skipUpdateFloors: 0,
-      retainRecentLayers: 2, vectorMemoryEnabled: false,
+      retainRecentLayers: 2, vectorMemoryEnabled: false, autoUpdateTokenThreshold: 0,
       apiConfig: { useMainApi: false, url: 'https://example.invalid', apiKey: 'test', model: 'test' },
       charCardPrompt: [{ role: 'system', content: '填表' }],
     });
@@ -149,6 +156,149 @@ describe.each(['native', 'sqlite'] as const)('编辑器改名再新建同名表 
   });
 
   afterEach(() => disposeStorageProvider());
+
+  function advance(floor: number) {
+    while (host.chat.length < floor) host.chat.push({ is_user: false, mes: `第${host.chat.length + 1}楼` });
+  }
+
+  function progress(sheetKey: string) {
+    return resolveTableHistoryStateFromChat_ACU(host.chat, {
+      sheetKey, isolationKey: '', settings: runtime.settings_ACU, isSummaryTable: false,
+    }).lastCompletedAiFloor;
+  }
+
+  async function fillOriginal() {
+    const original = initSheet('甲表', []);
+    advance(2);
+    const loaded = await reloadStorageProvider();
+    expect(loaded.ok, loaded.error).toBe(true);
+    const ddl = (await replay())[original].sourceData.ddl;
+    const insert = mode === 'sqlite'
+      ? `INSERT INTO ${parseDDLTableName(ddl)} (${parseDDLColumnNames(ddl).join(', ')}) VALUES (1, '原表', '旧行');`
+      : 'insertRow(0, {"0":"原表","1":"旧行"})';
+    host.respond.mockResolvedValue(`<tableEdit><!--\n${insert}\n--></tableEdit>`);
+    const result = await orchestrateManualCatchUp_ACU([original], refresh, {});
+    expect(result.success, result.error).toBe(true);
+    expect((await replay())[original].content.slice(1)).toEqual([oldRow]);
+    expect(progress(original)).toBe(2);
+    host.respond.mockReset();
+    return original;
+  }
+
+  async function editAt(floor: number, key: string, rename: string | null, separate = false) {
+    advance(floor);
+    expect(await useVisualizerData().loadFromCurrentContext()).toBe(true);
+    useVisualizerStore().selectSheet(key);
+    if (rename) useVisualizerConfigEditing().renameSheet(rename);
+    if (separate) await save();
+    // 第三张表先以独立名称建草稿，再于同次保存前改名；编辑器的甲表候选键已被前两张占用。
+    useVisualizerData().addSheet(rename === '丙表' ? '草稿' : rename ? '甲表' : '乙表');
+    const added = useVisualizerStore().currentSheetKey!;
+    expect(added).not.toBe(key);
+    if (rename === '丙表') useVisualizerConfigEditing().renameSheet('甲表');
+    await save();
+    expect(progress(added)).toBe(floor);
+    return added;
+  }
+
+  it.each(['同次保存', '分两次保存', '首批空', '仅首批插入', '自动', '连续改名', '只新增不同名'])('跨历史楼层填表：%s', async scenario => {
+    const auto = scenario === '自动';
+    const twice = scenario === '连续改名';
+    const rename = scenario !== '只新增不同名';
+    const original = await fillOriginal();
+    const added = await editAt(auto ? 7 : 5, original, rename ? '乙表' : null, scenario === '分两次保存');
+    const third = twice ? await editAt(7, added, '丙表') : null;
+    advance(auto ? 8 : twice ? 9 : 7);
+    const loaded = await reloadStorageProvider();
+    expect(loaded.ok, loaded.error).toBe(true);
+    const keys = third ? [original, added, third] : [original, added];
+    expect(keys.map(progress)).toEqual(third ? [2, 5, 7] : [2, auto ? 7 : 5]);
+    const calls = new Map<string, number>();
+    host.respond.mockImplementation(async (_, __, { tableData, targetSheetKeys }) => {
+      const order = getSortedSheetKeys_ACU(tableData);
+      const statements = targetSheetKeys.map((key: string) => {
+        const n = (calls.get(key) ?? 0) + 1;
+        calls.set(key, n);
+        const first = key === original && n === 1;
+        if ((first && scenario === '首批空') || (!first && scenario === '仅首批插入')) return '';
+        const label = `表${keys.indexOf(key)}`;
+        const ddl = tableData[key].sourceData.ddl;
+        return mode === 'sqlite'
+          ? `INSERT INTO ${parseDDLTableName(ddl)} (${parseDDLColumnNames(ddl).slice(1).join(', ')}) VALUES ('${label}', '批${n}');`
+          : `insertRow(${order.indexOf(key)}, {"0":"${label}","1":"批${n}"})`;
+      });
+      return `<tableEdit><!--\n${statements.join('\n')}\n--></tableEdit>`;
+    });
+    if (auto) {
+      const plan = buildAutoUpdatePlan_ACU(host.chat, await replay(), { autoUpdateFrequency: 1, updateBatchSize: 3 }, '');
+      const groups = Object.entries(plan.updateGroups).map(([key, group]) => ({ ...group, key, requestOptions: null }));
+      expect(groups.map(group => group.indices)).toEqual([[2, 3, 4, 5, 6, 7], [7]]);
+      const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: plan.boundary });
+      expect(result.success, result.error).toBe(true);
+    } else {
+      runtime.settings_ACU.manualUpdateBatchSize = 2;
+      const result = await orchestrateManualCatchUp_ACU(keys, refresh, {});
+      expect(result.success, result.error).toBe(true);
+    }
+    const floors = keys.map(key => host.respond.mock.calls.flatMap(([input, , opts]) =>
+      opts.targetSheetKeys.includes(key) ? [...input.messagesText.matchAll(/第(\d+)楼/g)].map(match => Number(match[1])) : []));
+    const covered = [2, auto ? 7 : 5, 7];
+    expect(floors).toEqual(keys.map((_, i) => host.chat.slice(covered[i]).map((_, j) => covered[i] + 1 + j)));
+    const expected = {
+      [original]: { name: rename ? '乙表' : '甲表', rows: [oldRow] },
+      [added]: { name: third ? '丙表' : rename ? '甲表' : '乙表', rows: [] as string[][] },
+    };
+    if (third) expected[third] = { name: '甲表', rows: [] };
+    const batches = scenario === '首批空' ? [[2, 3], [1]] : scenario === '仅首批插入' ? [[1], []]
+      : third ? [[1, 2, 3, 4, 5], [1, 2, 3], [1]] : [auto ? [1, 2] : [1, 2, 3], [1]];
+    keys.forEach((key, index) => {
+      const rows = expected[key].rows;
+      for (const n of batches[index]) rows.push([String(rows.length + 1), `表${index}`, `批${n}`]);
+    });
+    expect(summarize(await replay())).toEqual(expected);
+    expect(keys.map(progress)).toEqual(keys.map(() => host.chat.length));
+    disposeStorageProvider();
+    host.chat = JSON.parse(JSON.stringify(host.chat));
+    runtime._set_allChatMessages_ACU(host.chat);
+    runtime._set_currentJsonTableData_ACU(null);
+    clearLiveReplayCache_ACU();
+    const reloaded = await reloadStorageProvider();
+    expect(reloaded.ok, reloaded.error).toBe(true);
+    expect(summarize(runtime.currentJsonTableData_ACU!)).toEqual(expected);
+    expect(keys.map(progress)).toEqual(keys.map(() => host.chat.length));
+  });
+
+  if (mode === 'sqlite') it('跨历史楼层填表：早期只选新甲时不按甲表旧名填入原表', async () => {
+    const original = await fillOriginal();
+    const added = await editAt(5, original, '乙表');
+    advance(7);
+    const loaded = await reloadStorageProvider();
+    expect(loaded.ok, loaded.error).toBe(true);
+    host.respond.mockResolvedValue('<tableEdit><!--\n--></tableEdit>');
+    const result = await processGroupedRuntimeChunk_ACU([{
+      key: 'new', groupId: -1, indices: [2, 3, 5, 6], batchSize: 2, sheetKeys: [added], requestOptions: null,
+    }], 'auto_independent');
+    expect(result.success, result.error).toBe(true);
+    expect(host.respond.mock.calls.map(([, , opts]) => opts.targetSheetKeys)).toEqual([[added]]);
+    expect([progress(original), progress(added)]).toEqual([2, 7]);
+  });
+
+  it('跨历史楼层填表：当前快照确有两张甲表，调用模型和写入前拦截', async () => {
+    const original = await fillOriginal();
+    const added = await editAt(5, original, null);
+    advance(7);
+    const data = await replay();
+    data[added].name = data[original].name;
+    runtime._set_currentJsonTableData_ACU(data);
+    const before = structuredClone(host.chat);
+    const plan = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1 }, '');
+    const groups = Object.entries(plan.updateGroups).map(([key, group]) => ({ ...group, key, requestOptions: null }));
+    const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: plan.boundary });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('无法区分「甲表」对应的多张表');
+    expect(host.respond).not.toHaveBeenCalled();
+    expect(host.chat).toEqual(before);
+  });
 
   it('改名同时加列再新建原名表，原表的行按编辑器列结构保留', async () => {
     const original = await openOriginalSheet();
