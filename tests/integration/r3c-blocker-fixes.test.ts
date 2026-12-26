@@ -1540,7 +1540,7 @@ describe('R3C 阻断 2：存档内容判断、列对齐汇合与手动重填回�
       const rows = coldData?.sheet_bag?.content?.slice(1) || [];
       expect(rows).toEqual(expect.arrayContaining([
         ['1', '铁剑', '1', ''],
-        expect.arrayContaining(['存档前AI盾', '2', '']),
+        expect.arrayContaining(['存档前AI盾', '2', mode === 'sqlite' ? null : '']),
       ]));
       expect(rows.every((r: any[]) => r.length === 4)).toBe(true);
     });

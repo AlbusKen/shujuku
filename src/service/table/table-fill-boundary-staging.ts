@@ -1386,19 +1386,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
 
     // 手动重填（含续跑）不经过内容预检，仍从清理后的历史结构起步，必要时保留原来的列投影。
     for (const sheetKey of targetSheetKeys) {
-      const initialSheet = options.preBoundaryBaseBySheet?.[sheetKey];
-      if (initialSheet) {
-        // SQLite 未写入的新列返回 null，沿用原结构投影对新增行的空值表示。
-        const originalIds = new Set(initialSheet.content.slice(1).map(row => row[0]));
-        const content = overlaySheets[sheetKey].content;
-        for (let i = 1; i < content.length; i++) {
-          const row = content[i];
-          if (!originalIds.has(row[0]) && row.includes(null)) {
-            content[i] = row.map(value => value ?? '');
-          }
-        }
-        continue;
-      }
+      if (options.preBoundaryBaseBySheet?.[sheetKey]) continue;
       const projected = projectOverlaySheetOntoBoundarySchema_ACU(
         overlaySheets[sheetKey],
         liveBoundary.data?.[sheetKey] as Sheet_ACU | undefined,
@@ -1498,8 +1486,10 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
       for (const sheetKey of sheetKeys) {
         const isTarget = targetSheetKeys.includes(sheetKey);
         if (isTarget) {
-          if (canonicalSheetFingerprint_ACU(candidateBoundary.data?.[sheetKey]) !== canonicalSheetFingerprint_ACU(overlaySheets[sheetKey])) {
-            logWarn_ACU(`[TableFillBoundaryStaging] selected_sheet_boundary_mismatch: runId=${runId}, cutoff=${options.originalFullIndex}, sheetKey=${sheetKey}, overlay=${canonicalSheetFingerprint_ACU(overlaySheets[sheetKey])}, candidate=${canonicalSheetFingerprint_ACU(candidateBoundary.data?.[sheetKey])}`);
+          const candidateFingerprint = canonicalSheetFingerprint_ACU(candidateBoundary.data?.[sheetKey]);
+          const overlayFingerprint = canonicalSheetFingerprint_ACU(overlaySheets[sheetKey]);
+          if (candidateFingerprint !== overlayFingerprint) {
+            logWarn_ACU(`[TableFillBoundaryStaging] selected_sheet_boundary_mismatch: runId=${runId}, cutoff=${options.originalFullIndex}, sheetKey=${sheetKey}, overlay=${overlayFingerprint}, candidate=${candidateFingerprint}`);
             return failBoundary_ACU('selected_sheet_boundary_mismatch', `boundary commit 后 selected sheet 边界回放不一致：${sheetKey}。`);
           }
           if (!candidateHead.data?.[sheetKey] || typeof candidateHead.data[sheetKey] !== 'object') {

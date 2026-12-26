@@ -1,0 +1,423 @@
+/**
+ * R3E 跨完整存档：真实提示词、暂存、写盘、冷回放，仅替代宿主和 AI 接口。
+ *
+ * @vitest-environment jsdom
+ */
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const directory = mkdtempSync(join(tmpdir(), 'r3e-'));
+const chatPath = join(directory, 'chat.json');
+afterEach(() => { disposeStorageProvider(); });
+afterAll(() => rmSync(directory, { recursive: true, force: true }));
+
+
+const h = vi.hoisted(() => {
+  const state = {
+    chatKey: 'r3e-test-chat',
+    hostChatId: 'r3e-test-chat',
+    isolationKey: '',
+    storageMode: 'native' as 'native' | 'sqlite',
+    chat: [] as any[],
+    currentJsonTableData: null as Record<string, any> | null,
+    tableTemplate: '',
+    wasStoppedByUser: false,
+    settings: {
+      storageMode: 'native',
+      dataIsolationEnabled: false,
+      dataIsolationCode: '',
+      skipUpdateFloors: 0,
+      manualUpdateContextDepth: 5,
+      manualUpdateBatchSize: 5,
+      updateBatchSize: 5,
+      autoUpdateThreshold: 1,
+      autoUpdateFrequency: 1,
+      autoUpdateBatchSize: 5,
+      autoUpdateEnabled: true,
+      maxConcurrentGroups: 2,
+      vectorMemoryEnabled: false,
+      desktopPetEnabled: true,
+      apiMode: 'custom',
+      apiConfig: { useMainApi: false, url: 'http://localhost', apiKey: 'test', model: 'test' },
+      charCardPrompt: [{ role: 'system', content: 'prompt' }],
+      currentTemplatePresetName: '默认预设',
+      templatePresets: {} as Record<string, any>,
+    } as Record<string, any>,
+  };
+  const saveChatToHostStrict = vi.fn(async () => undefined);
+  const callCustomOpenAI = vi.fn(async () => '<tableEdit><!--\n--></tableEdit>');
+  return { state, saveChatToHostStrict, callCustomOpenAI };
+});
+
+vi.mock('../../src/shared/host-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/shared/host-api')>();
+  return {
+    ...actual,
+    SillyTavern_API_ACU: {
+      getCurrentChatId: () => h.state.hostChatId,
+      get chatId() { return h.state.hostChatId; },
+      saveChat: () => h.saveChatToHostStrict(),
+    },
+    TavernHelper_API_ACU: {
+      createWorldbookReadGuard: vi.fn(async () => async () => undefined),
+      getLorebookEntries: vi.fn(async () => []),
+      setLorebookEntries: vi.fn(async () => undefined),
+      createLorebookEntries: vi.fn(async () => undefined),
+      deleteLorebookEntries: vi.fn(async () => undefined),
+      getLorebooks: vi.fn(async () => ['test-lorebook']),
+      getCharWorldbookNames: vi.fn(async () => ({ primary: 'test-lorebook', additional: [] })),
+    },
+  };
+});
+
+vi.mock('../../src/data/gateways/chat-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/gateways/chat-gateway')>();
+  return {
+    ...actual,
+    getChatArray_ACU: () => h.state.chat,
+    saveChatToHost_ACU: () => h.saveChatToHostStrict(),
+    saveChatToHostStrict_ACU: () => h.saveChatToHostStrict(),
+    saveChatToHostCoalesced_ACU: () => h.saveChatToHostStrict(),
+    getCurrentChatId_ACU: () => h.state.chatKey,
+  };
+});
+
+vi.mock('../../src/shared/defaults-json.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/shared/defaults-json.js')>();
+  return {
+    ...actual,
+    get TABLE_TEMPLATE_ACU() { return h.state.tableTemplate || actual.TABLE_TEMPLATE_ACU; },
+  };
+});
+
+vi.mock('../../src/service/runtime/state-manager', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/runtime/state-manager')>();
+  return {
+    ...actual,
+    get settings_ACU() { return h.state.settings; },
+    get currentJsonTableData_ACU() { return h.state.currentJsonTableData; },
+    _set_currentJsonTableData_ACU: vi.fn((next: any) => { h.state.currentJsonTableData = next; }),
+    get currentChatFileIdentifier_ACU() { return h.state.chatKey; },
+    getCurrentIsolationKey_ACU: () => h.state.isolationKey,
+    get TABLE_TEMPLATE_ACU() { return h.state.tableTemplate; },
+    _set_TABLE_TEMPLATE_ACU: vi.fn((next: string) => { h.state.tableTemplate = next; }),
+    get allChatMessages_ACU() { return h.state.chat; },
+    get coreApisAreReady_ACU() { return true; },
+    get isAutoUpdatingCard_ACU() { return false; },
+    _set_isAutoUpdatingCard_ACU: vi.fn(),
+    get wasStoppedByUser_ACU() { return h.state.wasStoppedByUser; },
+    _set_wasStoppedByUser_ACU: vi.fn((v: boolean) => { h.state.wasStoppedByUser = Boolean(v); }),
+    _set_manualExtraHint_ACU: vi.fn(),
+  };
+});
+
+vi.mock('../../src/service/runtime/helpers-remaining', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/runtime/helpers-remaining')>();
+  return {
+    ...actual,
+    saveTableLocksForSheet_ACU: vi.fn(),
+    setSpecialIndexLockEnabled_ACU: vi.fn(),
+  };
+});
+
+vi.mock('../../src/service/table/storage-mode', () => ({
+  getCurrentStorageMode: () => h.state.storageMode,
+  isSqliteMode: () => h.state.storageMode === 'sqlite',
+}));
+
+vi.mock('../../src/service/ai/prompt-builder', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/ai/prompt-builder')>();
+  return {
+    ...actual,
+    callCustomOpenAI_ACU: () => h.callCustomOpenAI(),
+  };
+});
+
+vi.mock('../../src/data/repositories/profile-repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/repositories/profile-repo')>();
+  return {
+    ...actual,
+    readProfileTemplateFromStorage_ACU: () => h.state.tableTemplate || null,
+    saveCurrentProfileTemplate_ACU: vi.fn(),
+    readProfileTemplatePresetsFromStorage_ACU: () => h.state.settings.templatePresets || {},
+    saveProfileTemplatePresetsToStorage_ACU: vi.fn((presets: any) => {
+      h.state.settings.templatePresets = JSON.parse(JSON.stringify(presets || {}));
+    }),
+  };
+});
+
+vi.mock('../../src/service/settings/settings-service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/settings/settings-service')>();
+  return {
+    ...actual,
+    applyTemplateScopeForCurrentChat_ACU: vi.fn(() => ({ mode: 'inherit_global' })),
+    saveSettings_ACU: vi.fn(() => ({ saved: true })),
+  };
+});
+
+vi.mock('../../src/data/gateways/character-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/gateways/character-gateway')>();
+  return {
+    ...actual,
+    getCharLorebooks_ACU: vi.fn(async () => ({ primary: 'test-lorebook', additional: [] })),
+    getCurrentCharacterWorldbookBinding_ACU: vi.fn(async () => ({
+      primary: 'test-lorebook',
+      additional: [],
+      orderedNames: ['test-lorebook'],
+      apiSource: 'getCharWorldbookNames',
+    })),
+  };
+});
+
+vi.mock('../../src/service/worldbook/worldbook-service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/worldbook/worldbook-service')>();
+  return {
+    ...actual,
+    getCombinedWorldbookContent_ACU: vi.fn(async () => ''),
+    getCurrentCharPrimaryLorebook_ACU: vi.fn(async () => 'test-lorebook'),
+    getLorebookEntries_ACU: vi.fn(async () => []),
+  };
+});
+
+vi.mock('../../src/service/worldbook/pipeline', () => ({
+  loadAllChatMessages_ACU: vi.fn(async () => h.state.chat),
+  updateReadableLorebookEntry_ACU: vi.fn(async () => undefined),
+  getCombinedWorldbookContent_ACU: vi.fn(async () => ''),
+  refreshMergedDataAndNotify_ACU: vi.fn(async () => {
+    const { mergeAllIndependentTablesDetailed_ACU } = await import('../../src/service/runtime/helpers-data-merge');
+    const merged = await mergeAllIndependentTablesDetailed_ACU();
+    if (merged?.data) {
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(merged.data));
+    }
+    return { degraded: false };
+  }),
+}));
+
+vi.mock('../../src/shared/notice-hub', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/shared/notice-hub')>();
+  return {
+    ...actual,
+    notify_ACU: vi.fn(),
+    getNoticeHubSnapshot_ACU: vi.fn(() => ({ tasks: [], notices: [] })),
+  };
+});
+
+vi.mock('../../src/presentation-v2/bootstrap/mount', () => ({
+  openAcuV2App: vi.fn(async () => undefined),
+  getAcuV2PiniaForBridge: vi.fn(() => null),
+}));
+
+import {
+  clearLiveReplayCache_ACU,
+  loadTableStateFromFramesV2Detailed_ACU,
+} from '../../src/service/table/storage-frame-v2-replay';
+import {
+  persistTableMutationLogV2_ACU,
+} from '../../src/service/table/storage-frame-v2-persist';
+import {
+  executeAutoFillStagingGroups_ACU,
+  orchestrateManualCatchUp_ACU,
+  orchestrateManualUpdate_ACU,
+  processGroupedRuntimeChunk_ACU,
+} from '../../src/service/table/update-orchestrator';
+import { processUpdates_ACU } from '../../src/presentation/triggers/update-process';
+import {
+  buildAutoUpdatePlan_ACU,
+  executeAutoUpdatePlan_ACU,
+} from '../../src/service/table/update-scheduler';
+import { setChatSheetGuideDataForIsolationKey_ACU } from '../../src/service/template/chat-scope';
+import {
+  disposeStorageProvider,
+  initStorageProvider,
+  reloadStorageProvider,
+} from '../../src/service/table/table-storage-strategy';
+import { refreshMergedDataAndNotify_ACU } from '../../src/service/worldbook/pipeline';
+import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
+
+function makeSheet(
+  uid: string,
+  name: string,
+  rows: string[][] = [],
+  orderNo = 0,
+  extra?: { groupId?: number; batchSize?: number; headers?: string[]; ddl?: string; columnIds?: string[] },
+) {
+  const headers = extra?.headers ?? ['row_id', '名称'];
+  const ddl = extra?.ddl ?? `CREATE TABLE ${uid} (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT -- 名称\n);`;
+  return {
+    uid,
+    name,
+    content: [headers, ...rows],
+    sourceData: { note: '', initNode: '', deleteNode: '', updateNode: '', ddl },
+    ...(extra?.columnIds ? { columnIds: [...extra.columnIds] } : {}),
+    updateConfig: {
+      contextDepth: 5,
+      updateFrequency: 1,
+      batchSize: extra?.batchSize ?? 5,
+      skipFloors: 0,
+      groupId: extra?.groupId ?? -1,
+    },
+    exportConfig: {},
+    orderNo,
+  };
+}
+
+function makeAiMsg(mes: string) {
+  return { is_user: false, mes } as Record<string, any>;
+}
+
+function resetAll(mode: 'native' | 'sqlite', batchSize = 5) {
+  disposeStorageProvider();
+  setActivePinia(createPinia());
+  const dialog = useDialogStore();
+  vi.spyOn(dialog, 'alert').mockResolvedValue(undefined);
+  vi.spyOn(dialog, 'confirm').mockResolvedValue(true);
+
+  clearLiveReplayCache_ACU();
+  h.state.chatKey = `r3e-${mode}-${Math.random().toString(36).slice(2, 6)}`;
+  h.state.hostChatId = h.state.chatKey;
+  h.state.isolationKey = '';
+  h.state.storageMode = mode;
+  h.state.settings.storageMode = mode;
+  h.state.settings.skipUpdateFloors = 0;
+  h.state.settings.manualUpdateBatchSize = batchSize;
+  h.state.settings.updateBatchSize = batchSize;
+  h.state.settings.autoUpdateBatchSize = batchSize;
+  h.state.settings.autoUpdateThreshold = 1;
+  h.state.settings.autoUpdateFrequency = 1;
+  h.state.settings.maxConcurrentGroups = 2;
+  h.state.chat = [];
+  h.state.currentJsonTableData = null;
+  h.state.tableTemplate = '';
+  h.state.wasStoppedByUser = false;
+  h.saveChatToHostStrict.mockReset();
+  h.saveChatToHostStrict.mockImplementation(async () => { writeFileSync(chatPath, JSON.stringify(h.state.chat)); });
+  h.callCustomOpenAI.mockReset();
+  h.callCustomOpenAI.mockImplementation(async () => '<tableEdit><!--\n--></tableEdit>');
+}
+
+async function persistFloor(params: {
+  targetMessageIndex: number;
+  afterData: Record<string, any>;
+  operations: any[];
+  filledSheetKeys: string[];
+  changedSheetKeys: string[];
+  rev: string;
+  source?: string;
+}) {
+  return persistTableMutationLogV2_ACU({
+    targetMessageIndex: params.targetMessageIndex,
+    isolationKey: '',
+    source: (params.source ?? 'auto_fill') as any,
+    afterData: JSON.parse(JSON.stringify(params.afterData)) as any,
+    operations: params.operations,
+    filledSheetKeys: params.filledSheetKeys,
+    candidateChangedSheetKeys: params.changedSheetKeys,
+    transactionContext: {
+      baseRevision: params.rev,
+      assertFresh: () => undefined,
+      runCommit: async (commit: any) => commit(),
+    },
+  });
+}
+/** 与生产 settings-ui-trigger.ts 一致：SQLite 普通组不走 processGroupedUpdates，走 processUpdates_ACU */
+async function runAutoFillProductionWiring() {
+  const plan = buildAutoUpdatePlan_ACU(h.state.chat, h.state.currentJsonTableData!, h.state.settings, '');
+  const useGroupedAutoUpdates = h.state.storageMode !== 'sqlite';
+  const autoRes = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
+    processUpdates: (indices, updateMode, opts) => processUpdates_ACU(indices, updateMode, opts),
+    ...(useGroupedAutoUpdates
+      ? {
+          processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
+        }
+      : {}),
+    processStagingGroupedUpdates: (groups, updateMode, opts) => executeAutoFillStagingGroups_ACU(groups, updateMode, {
+      ...opts,
+      boundary: plan.boundary,
+    }),
+    refreshData: async () => refreshMergedDataAndNotify_ACU() as any,
+    loadAllChatMessages: async () => undefined,
+    purgeOldLayerData: async () => undefined,
+  });
+  return autoRes;
+}
+
+const columns = ['row_id', '名称', '数量'];
+const sideRows = [['1', '健康'], ['2', '清醒']];
+const ddl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT -- 数量\n);';
+const edit = (body = '') => `<tableEdit><!--\n${body}\n--></tableEdit>`;
+
+function inventory(rows: string[][] = [], batchSize = 1, schema = ddl, headers = columns, name = '库存') {
+  return makeSheet('sheet_bag', name, rows, 0, { batchSize, headers, ddl: schema });
+}
+
+async function setup(mode: 'native' | 'sqlite', bag: ReturnType<typeof inventory>, fullIndex = 1,
+  floors = fullIndex + 1, template = bag) {
+  resetAll(mode, bag.updateConfig.batchSize);
+  const data = {
+    mate: { type: 'chatSheets', version: 1 },
+    sheet_bag: bag,
+    sheet_status: makeSheet('sheet_status', '状态', sideRows, 1),
+  };
+  const tpl = structuredClone({ ...data, sheet_bag: template });
+  tpl.sheet_status.content.length = 1;
+  h.state.tableTemplate = JSON.stringify(tpl);
+  setChatSheetGuideDataForIsolationKey_ACU('', structuredClone(tpl), {
+    reason: 'init', syncTemplateScope: true, templateSource: structuredClone(tpl),
+  });
+  h.state.chat = Array.from({ length: floors }, (_, i) => makeAiMsg(`第${i + 1}楼`));
+  expect((await persistFloor({
+    targetMessageIndex: fullIndex, afterData: data, operations: [],
+    filledSheetKeys: ['sheet_status'], changedSheetKeys: ['sheet_status'], rev: 'full',
+  })).saved).toBe(true);
+  h.state.currentJsonTableData = structuredClone(data);
+  clearLiveReplayCache_ACU();
+  if (mode === 'sqlite') {
+    await initStorageProvider();
+    await reloadStorageProvider();
+  }
+  h.saveChatToHostStrict.mockClear();
+  return data;
+}
+
+async function readDisk() {
+  expect(h.saveChatToHostStrict).toHaveBeenCalled();
+  disposeStorageProvider();
+  clearLiveReplayCache_ACU();
+  h.state.chat = JSON.parse(readFileSync(chatPath, 'utf8'));
+  const replay = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+    updateRuntimeState: false, compatibilityMode: 'disabled',
+  });
+  const data = replay!.data as Record<string, any>;
+  expect(data.sheet_status.content).toEqual([['row_id', '名称'], ...sideRows]);
+  return data.sheet_bag;
+}
+
+async function fill(action: '追平' | '自动') {
+  return action === '追平'
+    ? orchestrateManualCatchUp_ACU(['sheet_bag'], async () => { await refreshMergedDataAndNotify_ACU(); })
+    : runAutoFillProductionWiring();
+}
+
+describe('R3E 1：SQLite 过存档保留 NULL', () => {
+  for (const action of ['追平', '自动'] as const) {
+    it(`${action}：UNIQUE 列未赋值时两条记录仍可重新加载`, async () => {
+      await setup('sqlite', inventory([], 1, ddl.replace('qty TEXT', 'qty TEXT UNIQUE')));
+      h.callCustomOpenAI.mockResolvedValueOnce(edit("INSERT INTO sheet_bag(name) VALUES ('苹果'),('梨');"));
+      const result = await fill(action);
+      expect((await readDisk()).content).toEqual([columns, ['1', '苹果', null], ['2', '梨', null]]);
+      expect(result.success, JSON.stringify(result)).toBe(true);
+    });
+
+    it(`${action}：存档后 IS NULL 能更新存档前插入的行`, async () => {
+      await setup('sqlite', inventory());
+      h.callCustomOpenAI.mockResolvedValueOnce(edit("INSERT INTO sheet_bag(name,qty) VALUES ('苹果',NULL);"))
+        .mockResolvedValueOnce(edit("UPDATE sheet_bag SET qty='0' WHERE qty IS NULL;"));
+      const result = await fill(action);
+      expect((await readDisk()).content).toEqual([columns, ['1', '苹果', '0']]);
+      expect(result.success, JSON.stringify(result)).toBe(true);
+    });
+  }
+});
