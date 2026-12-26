@@ -52,8 +52,8 @@ const m = vi.hoisted(() => ({
 vi.mock('../../../src/shared/host-api', () => ({ SillyTavern_API_ACU: m.api, jQuery_API_ACU: vi.fn(() => ({ length: 0 })) }));
 vi.mock('../../../src/shared/env', () => ({ topLevelWindow_ACU: { AutoCardUpdaterAPI: { _notifyTableUpdate: vi.fn() } } }));
 vi.mock('../../../src/presentation/theme/toast', () => ({ showToastr_ACU: (...args: any[]) => m.showToastr(...args) }));
-vi.mock('../../../src/shared/utils', () => ({
-  cleanChatName_ACU: vi.fn((name: string) => String(name || '').trim()),
+vi.mock('../../../src/shared/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/shared/utils')>()),
   logDebug_ACU: vi.fn(),
   logError_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
@@ -301,5 +301,36 @@ describe('R11：initWithChatId 启动/刷新恢复同步聊天模板', () => {
     await Promise.resolve();
 
     expect(m.applyTemplateScope).not.toHaveBeenCalled();
+  });
+
+  it('R14：CHAT_CHANGED 1200ms 延迟回调到期前宿主半切换（chatId 已变更但新 CHAT_CHANGED 尚未到达）时，不得调用 applyTemplateScopeForCurrentChat_ACU', async () => {
+    mainInitialize_ACU();
+    const chatChangedHandler = m.listeners.get('CHAT_CHANGED')?.[0];
+    expect(chatChangedHandler).toBeTypeOf('function');
+
+    m.api.chatId = 'chat-A';
+    m.api.chat = [{ is_user: false, mes: '聊天A开场白' }];
+    await chatChangedHandler!('chat-A');
+
+    // 1200ms 定时器到期前宿主进入 A -> B 半切换：chatId 已换到 chat-B，chat 仍是 chat-A，新 CHAT_CHANGED 尚未触发
+    await vi.advanceTimersByTimeAsync(1100);
+    m.api.chatId = 'chat-B';
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(m.applyTemplateScope).not.toHaveBeenCalled();
+  });
+
+  it('R14：initWithChatId 聊天名带前导空格时，expectedInitChatId 与宿主 chatId 统一 trim 后应正常调用 applyTemplateScopeForCurrentChat_ACU', async () => {
+    m.api.chatId = '  chat-leading-space.jsonl';
+    m.api.chat = [{ is_user: false, mes: '带前导空格聊天开场白' }];
+    m.resetScript.mockImplementation(async (name: string) => {
+      // 对齐生产 resetScriptStateForNewChat_ACU：_set_currentChatFileIdentifier_ACU(cleanChatName_ACU(chatFileName))
+      m.currentChatKey = String(name).replace(/\.jsonl$/, '').replace(/\.json$/, '');
+    });
+
+    mainInitialize_ACU();
+    await vi.advanceTimersByTimeAsync(1100);
+
+    expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
   });
 });
