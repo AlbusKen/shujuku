@@ -49,11 +49,13 @@ import {
   redactReplaySqlFailureMessage_ACU,
   redirectReplaySheetKey_ACU,
   registerReplayKeyRedirect_ACU,
+  resolveCommitBatchIdentityContext_ACU,
   resolveDslReplaySheetKeys_ACU,
   resolveHeaderOnlyTemplateSnapshot_ACU,
   shouldSkipDormantSqlSheetBatchForReplay_ACU,
   supersedeSameNameSheetForReplay_ACU,
   V2ReplayOperationError_ACU,
+  type CommitBatchIdentityContext_ACU,
   type ReplayIdentityMergeContext_ACU,
   type ReplacementAnchor_ACU,
   type SqlReplayRuntime_ACU,
@@ -2243,24 +2245,16 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
       checkpoint: TableSheetCheckpointV2_ACU,
       messageIndex: number,
       aiFloor: number,
+      batchContext?: CommitBatchIdentityContext_ACU | null,
     ): void => {
       const targetKey = redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey);
       const isHeaderOnlySchemaChange = isHeaderOnlySchemaChangeCheckpoint_ACU(checkpoint);
       const logicalCandidate = deepClone_ACU(buildLogicalActiveState());
 
       if (checkpoint.timeline?.kind === 'sheet_hide') {
-        const incoming = deepClone_ACU(checkpoint.data);
-        const resolvedKey = supersedeSameNameSheetForReplay_ACU(
-          logicalCandidate,
-          targetKey,
-          incoming,
-          identity,
-          'k3a-sheet-hide',
-          undefined,
-          undefined,
-          'structure',
-        );
-        if (resolvedKey !== checkpoint.sheetKey) registerReplayKeyRedirect_ACU(identity, checkpoint.sheetKey, resolvedKey);
+        // 与严格回放 / 生命周期推导同口径：只隐藏已登记重定向对应的表键，
+        // 不再跨表键按表名匹配其他活跃表。
+        const resolvedKey = targetKey;
         syncIdentityRedirectsOnTrackers();
         if (runtime.loaded) disposeSqlReplayRuntime_ACU(runtime);
         delete activeHealthyState[resolvedKey];
@@ -2314,6 +2308,7 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         undefined,
         undefined,
         mergeMode,
+        batchContext,
       );
       if (checkpoint.sheetKey !== resolvedKey) {
         incoming.sourceData = {
@@ -2484,8 +2479,15 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
 
       const applyDueTimeline = (nextSeq: number): void => {
         const due = pendingTimeline.filter(cp => cp.timeline!.afterSeq < nextSeq);
-        for (const cp of due) {
-          applySingleSheetCheckpoint(cp, messageIndex, aiFloor);
+        for (let index = 0; index < due.length; index += 1) {
+          const cp = due[index];
+          const batchIndex = parsedCps.validTimeline.indexOf(cp);
+          const batchContext = resolveCommitBatchIdentityContext_ACU(
+            parsedCps.validTimeline,
+            batchIndex >= 0 ? batchIndex : index,
+            identity,
+          );
+          applySingleSheetCheckpoint(cp, messageIndex, aiFloor, batchContext);
           const idx = pendingTimeline.indexOf(cp);
           if (idx >= 0) pendingTimeline.splice(idx, 1);
         }

@@ -2,11 +2,15 @@ import { ref } from 'vue';
 import { TABLE_ORDER_FIELD_ACU } from '../../../shared/constants';
 import { logWarn_ACU } from '../../../shared/utils';
 import { allocateStableSheetKeys_ACU, canonicalizeDisplayName_ACU } from '../../../shared/sheet-identity';
+import { collectSheetIdentityCanonicals_ACU } from '../../../shared/sheet-identity-merge';
 import { generateDDL } from '../../../data/sqlite/schema-mapper';
+import { getChatArray_ACU } from '../../../service/chat/chat-service';
+import * as stateManager_ACU from '../../../service/runtime/state-manager';
 import {
   currentJsonTableData_ACU,
   _set_currentJsonTableData_ACU,
 } from '../../../service/runtime/state-manager';
+import { deriveSheetLifecycleFromFramesV2_ACU } from '../../../service/table/storage-frame-v2-replay';
 import {
   getTableLocksForSheet_ACU,
   isSpecialIndexLockEnabled_ACU,
@@ -140,17 +144,45 @@ export function useVisualizerData() {
     return loaded;
   }
 
+  function collectUnrelatedHiddenSheetOccupants(targetCanonicalName: string): Array<{ sheetKey: string; canonicalName: string }> {
+    try {
+      const chat = typeof getChatArray_ACU === 'function' ? getChatArray_ACU() : [];
+      if (!Array.isArray(chat) || chat.length === 0) return [];
+      const isolationKey = typeof stateManager_ACU.getCurrentIsolationKey_ACU === 'function'
+        ? stateManager_ACU.getCurrentIsolationKey_ACU()
+        : '';
+      const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, isolationKey);
+      const occupants: Array<{ sheetKey: string; canonicalName: string }> = [];
+      for (const hiddenKey of lifecycle.hiddenSheetKeys) {
+        const entry = lifecycle.statusBySheetKey[hiddenKey];
+        const restoreSheet = entry?.restoreSourceData;
+        if (restoreSheet && collectSheetIdentityCanonicals_ACU(restoreSheet).includes(targetCanonicalName)) {
+          // 同名或别名对得上的隐藏表不排除，沿用现有按名恢复语义。
+          continue;
+        }
+        occupants.push({ sheetKey: hiddenKey, canonicalName: '' });
+      }
+      return occupants;
+    } catch {
+      return [];
+    }
+  }
+
   function addSheet(name: string): void {
     const normalizedName = String(name || '').trim();
     if (!normalizedName) return;
+    const targetCanonicalName = canonicalizeDisplayName_ACU(normalizedName);
     const existingSheets = Object.entries(visualizer.tempData || {})
       .filter(([key, sheet]) => key.startsWith('sheet_') && !!sheet)
       .map(([sheetKey, sheet]: [string, any]) => ({ sheetKey, canonicalName: sheet.name }));
-    if (existingSheets.some(sheet => canonicalizeDisplayName_ACU(sheet.canonicalName) === canonicalizeDisplayName_ACU(normalizedName))) {
+    if (existingSheets.some(sheet => canonicalizeDisplayName_ACU(sheet.canonicalName) === targetCanonicalName)) {
       toastStore.warning(`表名「${normalizedName}」与现有表重复，已拒绝新增。`, { muteable: false });
       return;
     }
-    const allocation = allocateStableSheetKeys_ACU([normalizedName], { existing: existingSheets });
+    const unrelatedHiddenOccupants = collectUnrelatedHiddenSheetOccupants(targetCanonicalName);
+    const allocation = allocateStableSheetKeys_ACU([normalizedName], {
+      existing: [...existingSheets, ...unrelatedHiddenOccupants],
+    });
     if (allocation.diagnostics.length > 0 || !allocation.keys[0]) {
       toastStore.warning(`无法为表「${normalizedName}」生成稳定 key。`, { muteable: false });
       return;

@@ -1,5 +1,11 @@
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
-import { buildStableSheetKeyCandidate_ACU, canonicalizeDisplayName_ACU } from '../../shared/sheet-identity';
+import {
+  allocateStableSheetKeys_ACU,
+  buildStableSheetKeyCandidate_ACU,
+  canonicalizeDisplayName_ACU,
+  detectPhysicalTableNameCollisions_ACU,
+  PhysicalTableNameCollisionError_ACU,
+} from '../../shared/sheet-identity';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
 import { matchSheetColumnsByName_ACU } from '../../shared/sheet-column-reuse';
 import { mergeLegacySheetIdentities_ACU } from '../../shared/sheet-identity-merge';
@@ -10,6 +16,7 @@ import { hydrateTableDataStrict_ACU } from '../table/sqlite-template-validation'
 import { normalizeTemplateRowIds_ACU } from './template-row-id-normalizer';
 import type { StorageMode } from '../../shared/table-storage-provider';
 import type { TableSheetLifecycleProjectionV2_ACU } from '../table/storage-frame-v2-types';
+import { pickLatestHiddenSheetKey_ACU } from '../table/storage-frame-v2-replay';
 
 export interface ChatTemplateReconcileInput_ACU {
   baselineData: TableDataObject_ACU;
@@ -126,16 +133,38 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
   }
   // 休眠来源与基线同一契约：SQLite 下补齐缺失 DDL。无法生成时不新增阻断，由实际被认领的恢复路径报告具体错误。
   if (input.storageMode !== 'native') applyMissingDdlFallback_ACU(hiddenData, '休眠表');
-  mergeLegacySheetIdentities_ACU(hiddenData, undefined, {
-    distinctCurrentNames: new Set(templateByName.keys()),
-  });
-  const hiddenByName = new Map(listSheets_ACU(hiddenData).map(([key, sheet]) => [canonicalizeDisplayName_ACU(sheet.name), { key, sheet }]));
-  const claimedHiddenKeys = new Set([...templateByName.keys()]
-    .map(name => hiddenByName.get(name)?.key).filter((key): key is string => !!key));
+  // K5：同名隐藏表不再合并，按表键各自保留；命中多张时仅恢复最近一次隐藏的那张，其余保持隐藏。
+  const hiddenStatusByKey = input.lifecycle?.statusBySheetKey || {};
+  const hiddenEntriesByName = new Map<string, SheetEntry_ACU[]>();
+  for (const [key, sheet] of listSheets_ACU(hiddenData)) {
+    const canonical = canonicalizeDisplayName_ACU(sheet.name);
+    if (!canonical) continue;
+    const list = hiddenEntriesByName.get(canonical) || [];
+    list.push({ key, sheet });
+    hiddenEntriesByName.set(canonical, list);
+  }
+  const pickLatestHiddenEntry = (entries: readonly SheetEntry_ACU[] | undefined): SheetEntry_ACU | undefined => {
+    if (!entries || entries.length === 0) return undefined;
+    if (entries.length === 1) return entries[0];
+    const latestKey = pickLatestHiddenSheetKey_ACU(entries.map(item => item.key), hiddenStatusByKey);
+    return entries.find(item => item.key === latestKey) ?? entries[entries.length - 1];
+  };
+  // 任一模板表按当前名覆盖的全部同名隐藏表（包括未被选中的较早同名隐藏表）均记为已占用，
+  // 防止未选中的同名隐藏表被同一模板里的另一张表借历史别名误认领。
+  const claimedHiddenKeys = new Set<string>();
+  for (const name of templateByName.keys()) {
+    for (const item of hiddenEntriesByName.get(name) || []) claimedHiddenKeys.add(item.key);
+  }
 
   const matchedKeys = new Set<string>();
   const rebaseKeys = new Set<string>();
   const revealKeys = new Set<string>();
+  // 新表派生键不得复用的已占用表键集合：基线表 + 所有已知隐藏表（含名称/别名不匹配及被认领/排除者）+ 本次已恢复/已引入的表。
+  const occupiedSheetKeys = new Set<string>([
+    ...listSheets_ACU(baselineData).map(([key]) => key),
+    ...listSheets_ACU(hiddenData).map(([key]) => key),
+    ...claimedHiddenKeys,
+  ]);
   // 被任一模板表按当前名精确匹配占用的 baseline key：别名认回必须跳过这些表，
   // 否则「模板同时含新旧两个名字」会因迭代顺序产生歧义匹配或误报重复。
   // 陈旧旧 identity 同样不参与别名认回（它们的身份已由被认领的新 key 持有）。
@@ -148,8 +177,17 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
     const matchedByName = baselineByName.get(canonicalName);
     const occupiedByKey = baselineData[templateEntry.key] as Sheet_ACU | undefined;
     if (matchedByName && occupiedByKey && matchedByName.key !== templateEntry.key) {
-      blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」的名称匹配当前聊天 key「${matchedByName.key}」，但模板 key「${templateEntry.key}」已被表「${occupiedByKey.name || templateEntry.key}」占用，无法唯一协调。`);
-      continue;
+      const occupiedCanonicalName = canonicalizeDisplayName_ACU(occupiedByKey.name);
+      const occupiedClaimedByAnotherTemplateSheet = Boolean(
+        occupiedCanonicalName
+        && occupiedCanonicalName !== canonicalName
+        && templateByName.has(occupiedCanonicalName)
+        && baselineByName.get(occupiedCanonicalName)?.key === templateEntry.key,
+      );
+      if (!occupiedClaimedByAnotherTemplateSheet) {
+        blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」的名称匹配当前聊天 key「${matchedByName.key}」，但模板 key「${templateEntry.key}」已被表「${occupiedByKey.name || templateEntry.key}」占用，无法唯一协调。`);
+        continue;
+      }
     }
     let previous = matchedByName;
     if (!previous) {
@@ -161,8 +199,10 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       previous = aliasMatches[0];
     }
     if (!previous) {
-      const hidden = hiddenByName.get(canonicalName)
-        ?? findExplicitTableAliasMatches_ACU(templateEntry.sheet, hiddenData, claimedHiddenKeys)[0];
+      const exactHiddenMatches = hiddenEntriesByName.get(canonicalName);
+      const hidden = exactHiddenMatches?.length
+        ? pickLatestHiddenEntry(exactHiddenMatches)
+        : pickLatestHiddenEntry(findExplicitTableAliasMatches_ACU(templateEntry.sheet, hiddenData, claimedHiddenKeys));
       if (hidden) {
         try {
           const restored = reconcileMatchedSheet_ACU(
@@ -172,46 +212,63 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
           candidateData[hidden.key] = restored.sheet;
           revealKeys.add(hidden.key);
           claimedHiddenKeys.add(hidden.key);
+          occupiedSheetKeys.add(hidden.key);
+          // 选中的隐藏表若存在其他同名隐藏表，全部标为已占用，避免被同模板其他表误认领。
+          const hiddenCanonicalName = canonicalizeDisplayName_ACU(hidden.sheet.name);
+          for (const sibling of hiddenEntriesByName.get(hiddenCanonicalName) || []) {
+            claimedHiddenKeys.add(sibling.key);
+            occupiedSheetKeys.add(sibling.key);
+          }
           audit.push(restored.audit);
         } catch (error: any) {
           blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」无法恢复：${error?.message || String(error)}`);
         }
         continue;
       }
-      const introducedKey = buildStableSheetKeyCandidate_ACU(templateEntry.sheet.name);
-      if (!introducedKey) {
+      const baseCandidateKey = buildStableSheetKeyCandidate_ACU(templateEntry.sheet.name);
+      if (!baseCandidateKey) {
         blockers.push(`新增表「${templateEntry.sheet.name || templateEntry.key}」缺少可用于派生 key 的有效显示名。`);
         continue;
       }
-      // 生命周期感知：派生 key 在历史中曾存在（hidden / indeterminate / active）时，
-      // 这不是"新增表"。协调层显式消费唯一生命周期事实，不再靠 baseline 缺席猜测。
-      const lifecycleEntry = input.lifecycle?.statusBySheetKey?.[introducedKey];
-      if (lifecycleEntry) {
-        if (lifecycleEntry.status === 'hidden') {
-          // hidden → 显式 reveal：恢复历史 key（稳定 sheetKey），数据由 persist 层
-          // resolveRevealSource_ACU 恢复"离开时最新状态"。协调层只带模板结构，不伪装 introduction。
-          const revealed = asIntroducedSheet_ACU(templateEntry.sheet, introducedKey);
-          candidateData[introducedKey] = revealed;
-          audit.push({ sheetKey: introducedKey, resolvedSheetKey: introducedKey, match: 'introduced', templateSheetKey: templateEntry.key, templateName: templateEntry.sheet.name, canonicalName, inheritedColumns: [], addedColumns: headers_ACU(revealed).slice(1), deletedColumns: [], hiddenColumns: [], physicalColumnMappings: [], fills: [], affectedRowCount: Math.max(0, revealed.content.length - 1), metadataChanged: false, metadataChangedFields: [], destructiveChangeConfirmed: false, operations: [] });
-          revealKeys.add(introducedKey);
+      // 隐藏条目缺 restoreSourceData、无法核对名称时，保持现有处理；
+      // 仅当派生键未被任何已知表（含带 restoreSourceData 的隐藏表、基线表、本次已恢复/引入表）占用时，
+      // 才直接消费该键的生命周期状态。
+      const baseLifecycleEntry = input.lifecycle?.statusBySheetKey?.[baseCandidateKey];
+      if (!occupiedSheetKeys.has(baseCandidateKey) && baseLifecycleEntry) {
+        if (baseLifecycleEntry.status === 'hidden') {
+          // hidden（且缺少 restoreSourceData）→ 显式 reveal：保持现有处理。
+          const revealed = asIntroducedSheet_ACU(templateEntry.sheet, baseCandidateKey);
+          candidateData[baseCandidateKey] = revealed;
+          occupiedSheetKeys.add(baseCandidateKey);
+          audit.push({ sheetKey: baseCandidateKey, resolvedSheetKey: baseCandidateKey, match: 'introduced', templateSheetKey: templateEntry.key, templateName: templateEntry.sheet.name, canonicalName, inheritedColumns: [], addedColumns: headers_ACU(revealed).slice(1), deletedColumns: [], hiddenColumns: [], physicalColumnMappings: [], fills: [], affectedRowCount: Math.max(0, revealed.content.length - 1), metadataChanged: false, metadataChangedFields: [], destructiveChangeConfirmed: false, operations: [] });
+          revealKeys.add(baseCandidateKey);
           continue;
         }
-        if (lifecycleEntry.status === 'indeterminate') {
+        if (baseLifecycleEntry.status === 'indeterminate') {
+          blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」(${baseCandidateKey}) 的历史生命周期无法判定（indeterminate），已阻止模板提交。请先到「数据管理」页导出原始数据帧备份后再排查。`);
+          continue;
+        }
+        // status === 'active' 但基线不含该表：保持现有策略，按 introduction 继续，由提交层权威判定。
+      }
+      let introducedKey = baseCandidateKey;
+      if (occupiedSheetKeys.has(introducedKey)) {
+        // 派生键已被另一张表占用：调用 allocateStableSheetKeys_ACU 分配新键；
+        // existing 仅传 sheetKey（不传名称），防止新表按名称拿回被排除隐藏表的旧键。
+        const allocation = allocateStableSheetKeys_ACU([templateEntry.sheet.name], {
+          existing: [...occupiedSheetKeys].map(sheetKey => ({ canonicalName: '', sheetKey })),
+        });
+        const allocatedKey = allocation.keys[0];
+        if (!allocatedKey || allocation.diagnostics.length > 0 || occupiedSheetKeys.has(allocatedKey)) {
+          const occupiedSheet = (candidateData[introducedKey] || baselineData[introducedKey] || hiddenData[introducedKey]) as Sheet_ACU | undefined;
+          blockers.push(`新增表「${templateEntry.sheet.name || templateEntry.key}」派生 key「${introducedKey}」与表「${occupiedSheet?.name || introducedKey}」冲突，且无法分配不冲突的新 key。`);
+          continue;
+        }
+        introducedKey = allocatedKey;
+        const allocatedLifecycleEntry = input.lifecycle?.statusBySheetKey?.[introducedKey];
+        if (allocatedLifecycleEntry?.status === 'indeterminate') {
           blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」(${introducedKey}) 的历史生命周期无法判定（indeterminate），已阻止模板提交。请先到「数据管理」页导出原始数据帧备份后再排查。`);
           continue;
         }
-        // status === 'active' 但基线不含该表：这里刻意不 fail-closed。
-        //
-        // 「是否仍活跃」的权威来源只有 replay 后的 active state，不是 lifecycle 派生结论；
-        // lifecycle 是历史 timeline 归并，遇到无 full-checkpoint 基底（replacement_anchor /
-        // temporary baseline）等场景仍可能与同一时点的基线不一致。在协调层按这个非权威结论
-        // 拒绝，会把「模板重新包含一张历史痕迹表」变成用户无法自救的死局：重新读取表格不会
-        // 改变任何历史事实，错误必然复现。
-        //
-        // 因此这里按 introduction 继续，真正的覆盖风险由提交层用权威事实判定：
-        // storage-frame-v2-persist.ts 的 activeHas → active_introduction_conflict（活数据保护），
-        // introductionHistoryEvidence_ACU → reveal / indeterminate（历史存在则唤醒而非覆盖）。
-        // never_seen 同样落到 introduction。
       }
       const occupiedByIntroducedKey = candidateData[introducedKey] as Sheet_ACU | undefined;
       if (occupiedByIntroducedKey) {
@@ -220,7 +277,14 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       }
       try {
         const introduced = asIntroducedSheet_ACU(templateEntry.sheet, introducedKey);
+        if (input.storageMode !== 'native' && typeof introduced.sourceData?.ddl === 'string' && introduced.sourceData.ddl.trim()) {
+          const ddlTableName = parseDDLTableName(introduced.sourceData.ddl);
+          if (ddlTableName && (ddlTableName === templateEntry.key || ddlTableName === baseCandidateKey) && ddlTableName !== introducedKey) {
+            introduced.sourceData.ddl = rebindCreateTableName_ACU(introduced.sourceData.ddl, introducedKey);
+          }
+        }
         candidateData[introducedKey] = introduced;
+        occupiedSheetKeys.add(introducedKey);
         audit.push({ sheetKey: introducedKey, resolvedSheetKey: introducedKey, match: 'introduced', templateSheetKey: templateEntry.key, templateName: templateEntry.sheet.name, canonicalName, inheritedColumns: [], addedColumns: headers_ACU(introduced).slice(1), deletedColumns: [], hiddenColumns: [], physicalColumnMappings: [], fills: [], affectedRowCount: Math.max(0, introduced.content.length - 1), metadataChanged: false, metadataChangedFields: [], destructiveChangeConfirmed: false, operations: [] });
       } catch (error: any) {
         blockers.push(`新增表「${templateEntry.sheet.name || templateEntry.key}」(${introducedKey}) 无法引入：${error?.message || String(error)}`);
@@ -287,7 +351,38 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       audit.push({ sheetKey: key, resolvedSheetKey: key, match: 'deleted', baselineSheetKey: key, baselineName: sheet.name, canonicalName: canonicalizeDisplayName_ACU(sheet.name), inheritedColumns: [], addedColumns: [], deletedColumns: [], hiddenColumns: headers_ACU(sheet).slice(1), physicalColumnMappings: [], fills: [], affectedRowCount: Math.max(0, sheet.content.length - 1), metadataChanged: false, metadataChangedFields: [], destructiveChangeConfirmed: input.destructiveChangeConfirmed, operations: [] });
     }
   }
+  // 两张同时在用、拼音相同但名称不同的表在 SQLite 模式下物理表名会冲突，按既有规则阻断并提示改名；
+  // native 模式不建 SQLite 物理表，不因物理表名相同误拦。
+  if (input.storageMode !== 'native') {
+    const physicalCollisions = detectPhysicalTableNameCollisions_ACU(candidateData);
+    if (physicalCollisions.length > 0) {
+      blockers.push(new PhysicalTableNameCollisionError_ACU(physicalCollisions).message);
+    }
+  }
   if (blockers.length > 0) return emptyPlan_ACU(baselineData, audit, blockers);
+
+  // 同一模板里的两张表不得因旧别名/表键/uid 重叠而被回放合并为一张：
+  // 清理本次写入候选数据中与同模板其他表当前名、表键或 uid 冲突的旧别名（不改旧历史）。
+  const sanitizedAliasKeys = stripConflictingTableAliasesForTemplate_ACU(candidateData);
+  for (const key of matchedKeys) {
+    if (!sanitizedAliasKeys.has(key)) continue;
+    const beforeProjection = clone_ACU(baselineData[key]);
+    delete (beforeProjection as any)?.seedRows;
+    const afterProjection = clone_ACU(candidateData[key]);
+    delete (afterProjection as any)?.seedRows;
+    const changed = JSON.stringify(beforeProjection) !== JSON.stringify(afterProjection);
+    if (changed || mergedKeys.has(key)) rebaseKeys.add(key);
+    else rebaseKeys.delete(key);
+  }
+
+  // 协调层已检查并排除的表键（全部隐藏表 + 全部基线表，含本次切走隐藏的基线表）：
+  // 仅通过内存字段传给提交层，防止提交层在 introduction 路径再把已被排除的隐藏表
+  // 或仍在用的基线表按旧别名或物理表名唤醒/改绑。
+  const excludedKeysForIntroduction = [...new Set([
+    ...listSheets_ACU(hiddenData).map(([hiddenKey]) => hiddenKey),
+    ...listSheets_ACU(baselineData).map(([baselineKey]) => baselineKey),
+    ...hiddenSheetKeys,
+  ])].sort();
 
   // checkpoint.data 就是协调器算好的目标全量；结构变更统一表达为数据边界上的 per-sheet checkpoint。
   const sheetChanges: TemplateSheetChange_ACU[] = [];
@@ -296,7 +391,13 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       sheetChanges.push({ kind: 'reveal', sheetKey: key, sheetData: sheet });
       audit.find(item => item.sheetKey === key)?.operations.push({ kind: 'reveal' });
     } else if (!baselineData[key]) {
-      sheetChanges.push({ kind: 'introduction', sheetKey: key, sheetData: sheet });
+      const excludedForSheet = excludedKeysForIntroduction.filter(excludedKey => excludedKey !== key);
+      sheetChanges.push({
+        kind: 'introduction',
+        sheetKey: key,
+        sheetData: sheet,
+        ...(excludedForSheet.length > 0 ? { excludedHiddenSheetKeys: excludedForSheet } : {}),
+      });
       audit.find(item => item.sheetKey === key)?.operations.push({ kind: 'introduction' });
     } else if (rebaseKeys.has(key)) {
       sheetChanges.push({ kind: 'rebase', sheetKey: key, sheetData: sheet });
@@ -580,6 +681,37 @@ function accumulateTableAliases_ACU(sheet: Sheet_ACU, before: Sheet_ACU, templat
   });
   if (normalized.length > 0) sheet.sourceData.tableAliases = normalized;
   else delete sheet.sourceData.tableAliases;
+}
+
+/**
+ * 清理同一模板内某张表携带的与另一张活跃表当前名、表键或 uid 冲突的旧别名。
+ * 仅修改传入的新候选/新 checkpoint 副本，绝不改写旧历史记录。
+ */
+export function stripConflictingTableAliasesForTemplate_ACU(data: TableDataObject_ACU): Set<string> {
+  const sheets = listSheets_ACU(data);
+  const changedKeys = new Set<string>();
+  if (sheets.length <= 1) return changedKeys;
+  for (const [sheetKey, sheet] of sheets) {
+    const existingAliases = getExplicitTableAliases_ACU(sheet);
+    if (existingAliases.length === 0) continue;
+    const otherIdentities = new Set<string>();
+    for (const [otherKey, otherSheet] of sheets) {
+      if (otherKey === sheetKey) continue;
+      for (const identity of [otherSheet.name, otherKey, otherSheet.uid]) {
+        const canonical = canonicalizeDisplayName_ACU(identity);
+        if (canonical) otherIdentities.add(canonical);
+      }
+    }
+    const filtered = existingAliases.filter(alias => !otherIdentities.has(canonicalizeDisplayName_ACU(alias)));
+    if (filtered.length === existingAliases.length) continue;
+    if (!sheet.sourceData || typeof sheet.sourceData !== 'object') {
+      sheet.sourceData = {} as Sheet_ACU['sourceData'];
+    }
+    if (filtered.length > 0) sheet.sourceData.tableAliases = filtered;
+    else delete sheet.sourceData.tableAliases;
+    changedKeys.add(sheetKey);
+  }
+  return changedKeys;
 }
 
 /**

@@ -95,6 +95,7 @@ import {
   persistTableMutationLogV2_ACU,
 } from '../../../src/service/table/storage-frame-v2-persist';
 import {
+  buildCurrentTableArchivePreTailBaseFrame_ACU,
   commitPreparedCurrentTableArchive_ACU,
   commitPreparedV2Recovery_ACU,
   establishCurrentTableArchive_ACU,
@@ -2661,6 +2662,419 @@ describe('K1 安全改写、保存失败回滚与切聊保护（seq-safe-rewrite
       expect(res.scopeChanged).toBeUndefined();
       expect(h.chat).toEqual([beforeSnap[0], beforeSnap[2], beforeSnap[3]]);
       expect(assertSingleActiveFullCheckpointV2_ACU(h.chat, '')).toBeNull();
+    });
+  });
+
+  describe('K4（步骤 3B-4）：同名隐藏表建立当前表格存档不漏迁且写后核对可发现漏迁', () => {
+    it('4C 历史（旧表 sheet_old 隐藏后引入同名活跃表 sheet_current）建档时迁入隐藏表，两张表各自保留', async () => {
+      const oldRole = makeSheet('角色表', [['1', '旧勇者'], ['2', '隐藏旧行']], { uid: 'sheet_old' });
+      const currentRole = makeSheet('角色表', [['1', '新主角']], { uid: 'sheet_current' });
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: { mate: { type: 'acu', version: 1 }, sheet_old: oldRole },
+          },
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 2,
+              reason: 'schema_change',
+              sheetKey: 'sheet_old',
+              hideSourcePresetName: '旧预设A',
+              data: oldRole,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 3,
+              reason: 'schema_change',
+              sheetKey: 'sheet_current',
+              data: currentRole,
+              timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+      ];
+
+      const assessment = await prepareCurrentTableArchive_ACU();
+      expect(assessment.status).toBe('ready');
+      expect(assessment.migratedHiddenSheetKeys).toEqual(['sheet_old']);
+
+      const commit = await commitPreparedCurrentTableArchive_ACU(assessment.planId!);
+      expect(commit).toEqual(expect.objectContaining({ status: 'committed' }));
+      expect(commit.migratedHiddenSheetKeys).toEqual(['sheet_old']);
+
+      // 建档后：新存档目标层同时保留活跃表 sheet_current 和迁移来的隐藏表 sheet_old
+      const postLifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+      expect(postLifecycle.activeSheetKeys).toEqual(['sheet_current']);
+      expect(postLifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+      expect(postLifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+      expect(postLifecycle.statusBySheetKey.sheet_old?.hideSourcePresetName).toBe('旧预设A');
+
+      // 严格回放仍完整保留活跃表 sheet_current（不被同帧迁移的 sheet_hide(sheet_old) 误删）
+      clearLiveReplayCache_ACU();
+      const postReplay = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(Object.keys(postReplay!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+      expect(postReplay!.data.sheet_current.content).toEqual(currentRole.content);
+
+      // 写后核对口径验证：如果目标层漏迁了 sheet_old 的 sheet_hide，新存档后 lifecycle 能直接发现缺失
+      const leakedChat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 10,
+            reason: 'integrity_repair',
+            data: { mate: { type: 'acu', version: 1 }, sheet_current: currentRole },
+          },
+          logEntries: [],
+        }),
+      ];
+      const leakedLifecycle = deriveSheetLifecycleFromFramesV2_ACU(leakedChat, '');
+      expect(leakedLifecycle.hiddenSheetKeys).toEqual([]);
+      expect(leakedLifecycle.hiddenSheetKeys).not.toEqual(assessment.migratedHiddenSheetKeys);
+    });
+
+    it('删末楼/重生成上一楼快照（buildCurrentTableArchivePreTailBaseFrame_ACU）：两张同名表均保留且严格回放完整', async () => {
+      const oldRole = makeSheet('角色表', [['1', '旧勇者'], ['2', '隐藏旧行']], { uid: 'sheet_old' });
+      const currentRole = makeSheet('角色表', [['1', '新主角']], { uid: 'sheet_current' });
+      const currentRoleFloor3 = makeSheet('角色表', [['1', '新主角'], ['2', '末楼新增']], { uid: 'sheet_current' });
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: { mate: { type: 'acu', version: 1 }, sheet_old: oldRole },
+          },
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 2,
+              reason: 'schema_change',
+              sheetKey: 'sheet_old',
+              hideSourcePresetName: '旧预设A',
+              data: oldRole,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 3,
+              reason: 'schema_change',
+              sheetKey: 'sheet_current',
+              data: currentRole,
+              timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [{
+            seq: 1,
+            entryId: 'floor-3-append',
+            createdAt: 4,
+            source: 'manual_fill',
+            targetMessageIndex: 3,
+            aiFloor: 4,
+            filledSheetKeys: ['sheet_current'],
+            changedSheetKeys: ['sheet_current'],
+            groupKeys: [],
+            operations: [{ kind: 'sheet_replace', sheetKey: 'sheet_current', sheet: currentRoleFloor3, reason: 'manual_crud' }],
+          }],
+        }),
+      ];
+
+      const preTail = await buildCurrentTableArchivePreTailBaseFrame_ACU(h.chat, '', 2, { activateAtMessageIndex: 2 });
+      expect(preTail.ok).toBe(true);
+      if (!preTail.ok) return;
+      expect(Object.keys(preTail.fullCheckpoint.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+      expect(preTail.fullCheckpoint.data.sheet_current.content).toEqual(currentRole.content);
+      expect(preTail.hiddenCheckpoints.map(cp => cp.sheetKey)).toEqual(['sheet_old']);
+      expect(preTail.hiddenCheckpoints[0].data.content).toEqual(oldRole.content);
+
+      // 将上一楼快照装回独立帧做严格回放与 lifecycle 验证：活跃表不被同帧 hide 误删，隐藏表完整
+      const singleFrameChat = [
+        aiMsg({
+          version: 2,
+          checkpoint: preTail.fullCheckpoint,
+          sheetTimelineEvents: preTail.hiddenCheckpoints.map((cp, ordinal) => ({ ordinal, checkpoint: cp })),
+          logEntries: [],
+        }),
+      ];
+      clearLiveReplayCache_ACU();
+      const replayed = await loadTableStateFromFramesV2Detailed_ACU(singleFrameChat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(Object.keys(replayed!.data).filter(k => k.startsWith('sheet_'))).toEqual(['sheet_current']);
+      expect(replayed!.data.sheet_current.content).toEqual(currentRole.content);
+      const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(singleFrameChat, '');
+      expect(lifecycle.activeSheetKeys).toEqual(['sheet_current']);
+      expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_old']);
+      expect(lifecycle.statusBySheetKey.sheet_old?.restoreSourceData?.content).toEqual(oldRole.content);
+    });
+
+    it('K5：表键字典序与隐藏先后相反时，建立新存档与上一楼快照均保持隐藏先后顺序，再恢复命中较晚隐藏表', async () => {
+      const earlyZ = makeSheet('角色表', [['1', '早期勇者Z']], { uid: 'sheet_z_early' });
+      const lateA = makeSheet('角色表', [['1', '较晚勇者A']], { uid: 'sheet_a_late' });
+      const bag = makeSheet('背包', [['1', '铁剑']], { uid: 'sheet_bag', orderNo: 1 });
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: { mate: { type: 'acu', version: 1 }, sheet_z_early: earlyZ, sheet_bag: bag },
+          },
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [
+            {
+              ordinal: 0,
+              checkpoint: {
+                kind: 'sheet_full',
+                createdAt: 2,
+                reason: 'schema_change',
+                sheetKey: 'sheet_z_early',
+                data: earlyZ,
+                timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+              },
+            },
+            {
+              ordinal: 1,
+              checkpoint: {
+                kind: 'sheet_full',
+                createdAt: 3,
+                reason: 'schema_change',
+                sheetKey: 'sheet_a_late',
+                data: lateA,
+                timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 1, afterSeq: 0 },
+              },
+            },
+            {
+              ordinal: 2,
+              checkpoint: {
+                kind: 'sheet_full',
+                createdAt: 4,
+                reason: 'schema_change',
+                sheetKey: 'sheet_a_late',
+                data: lateA,
+                timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+              },
+            },
+          ],
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [],
+        }),
+      ];
+
+      // 1. 上一楼快照保序：sheet_z_early 必须排在 sheet_a_late 之前
+      const preTail = await buildCurrentTableArchivePreTailBaseFrame_ACU(h.chat, '', 1, { activateAtMessageIndex: 1 });
+      expect(preTail.ok).toBe(true);
+      if (!preTail.ok) return;
+      expect(preTail.hiddenCheckpoints.map(cp => cp.sheetKey)).toEqual(['sheet_z_early', 'sheet_a_late']);
+
+      // 2. 建立当前表格存档保序
+      const { assessment, commit } = await establishCurrentTableArchive_ACU();
+      expect(assessment.status).toBe('ready');
+      expect(commit?.status).toBe('committed');
+      const archivedFrame = h.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame;
+      expect(archivedFrame.sheetTimelineEvents.map((e: any) => e.checkpoint.sheetKey)).toEqual([
+        'sheet_z_early',
+        'sheet_a_late',
+      ]);
+
+      // 3. 建档后恢复：应恢复较晚隐藏的 sheet_a_late，sheet_z_early 仍隐藏且数据不变
+      const tplRole = makeSheet('角色表', [], { uid: 'sheet_tpl_role', orderNo: 0 });
+      const tplBag = makeSheet('背包', [], { uid: 'sheet_tpl_bag', orderNo: 1 });
+      const switchRes = await commitCurrentFloorTemplateChanges_ACU({
+        isolationKey: '',
+        guideData: { mate: { type: 'acu', version: 1 }, sheet_tpl_role: tplRole, sheet_bag: bag } as any,
+        templateSource: { mate: { type: 'acu', version: 1 }, sheet_tpl_role: tplRole, sheet_tpl_bag: tplBag } as any,
+        sheetChanges: [{ kind: 'reveal', sheetKey: 'sheet_tpl_role', sheetData: tplRole }],
+      });
+      expect(switchRes.saved).toBe(true);
+      clearLiveReplayCache_ACU();
+      const afterReplay = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(afterReplay?.data.sheet_a_late?.content).toEqual(lateA.content);
+      expect(afterReplay?.data.sheet_z_early).toBeUndefined();
+      const afterLifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+      expect(afterLifecycle.hiddenSheetKeys).toEqual(['sheet_z_early']);
+      expect(afterLifecycle.statusBySheetKey.sheet_z_early?.restoreSourceData?.content).toEqual(earlyZ.content);
+    });
+
+    it('K5：含旧过渡根合并两次推导隐藏表时（过渡根前 2 张 + 过渡根后 1 张），建档与上一楼快照不颠倒先后', async () => {
+      const pre1 = makeSheet('角色表', [['1', '过渡前1']], { uid: 'sheet_z1_pre' });
+      const pre2 = makeSheet('角色表', [['1', '过渡前2']], { uid: 'sheet_z2_pre' });
+      const post1 = makeSheet('角色表', [['1', '过渡后_最新']], { uid: 'sheet_a_post' });
+      const bag = makeSheet('背包', [['1', '铁剑']], { uid: 'sheet_bag', orderNo: 1 });
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: { mate: { type: 'acu', version: 1 }, sheet_z1_pre: pre1, sheet_bag: bag },
+          },
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [
+            {
+              ordinal: 0,
+              checkpoint: {
+                kind: 'sheet_full',
+                createdAt: 2,
+                reason: 'schema_change',
+                sheetKey: 'sheet_z1_pre',
+                data: pre1,
+                timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+              },
+            },
+            {
+              ordinal: 1,
+              checkpoint: {
+                kind: 'sheet_full',
+                createdAt: 3,
+                reason: 'schema_change',
+                sheetKey: 'sheet_z2_pre',
+                data: pre2,
+                timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 1, afterSeq: 0 },
+              },
+            },
+            {
+              ordinal: 2,
+              checkpoint: {
+                kind: 'sheet_full',
+                createdAt: 4,
+                reason: 'schema_change',
+                sheetKey: 'sheet_z2_pre',
+                data: pre2,
+                timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+              },
+            },
+          ],
+          logEntries: [],
+        }),
+        aiMsg(
+          {
+            version: 2,
+            logEntries: [],
+          },
+          {
+            compatTransitionCheckpoint: {
+              version: 1,
+              createdAt: 10,
+              cutoff: { messageIndex: 2, seq: 0, operationIndex: 0 },
+              data: { mate: { type: 'acu', version: 1 }, sheet_a_post: post1, sheet_bag: bag },
+            },
+          },
+        ),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 20,
+              reason: 'schema_change',
+              sheetKey: 'sheet_a_post',
+              data: post1,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 3, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [],
+        }),
+      ];
+
+      // 1. 上一楼快照合并两次推导：顺序必须是 [sheet_z1_pre, sheet_z2_pre, sheet_a_post]
+      const preTail = await buildCurrentTableArchivePreTailBaseFrame_ACU(h.chat, '', 3, { activateAtMessageIndex: 3 });
+      expect(preTail.ok).toBe(true);
+      if (!preTail.ok) return;
+      expect(preTail.hiddenCheckpoints.map(cp => cp.sheetKey)).toEqual([
+        'sheet_z1_pre',
+        'sheet_z2_pre',
+        'sheet_a_post',
+      ]);
+
+      // 2. 建立新存档合并两次推导：顺序也必须是 [sheet_z1_pre, sheet_z2_pre, sheet_a_post]
+      const { assessment, commit } = await establishCurrentTableArchive_ACU();
+      expect(assessment.status).toBe('ready');
+      expect(commit?.status).toBe('committed');
+      const archivedFrame = h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame;
+      expect(archivedFrame.sheetTimelineEvents.map((e: any) => e.checkpoint.sheetKey)).toEqual([
+        'sheet_z1_pre',
+        'sheet_z2_pre',
+        'sheet_a_post',
+      ]);
+
+      // 3. 建档后恢复：应恢复过渡根后最晚隐藏的 sheet_a_post
+      const tplRole = makeSheet('角色表', [], { uid: 'sheet_tpl_role', orderNo: 0 });
+      const tplBag = makeSheet('背包', [], { uid: 'sheet_tpl_bag', orderNo: 1 });
+      const switchRes = await commitCurrentFloorTemplateChanges_ACU({
+        isolationKey: '',
+        guideData: { mate: { type: 'acu', version: 1 }, sheet_tpl_role: tplRole, sheet_bag: bag } as any,
+        templateSource: { mate: { type: 'acu', version: 1 }, sheet_tpl_role: tplRole, sheet_tpl_bag: tplBag } as any,
+        sheetChanges: [{ kind: 'reveal', sheetKey: 'sheet_tpl_role', sheetData: tplRole }],
+      });
+      expect(switchRes.saved).toBe(true);
+      clearLiveReplayCache_ACU();
+      const afterReplay = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(afterReplay?.data.sheet_a_post?.content).toEqual(post1.content);
+      const afterLifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+      expect(afterLifecycle.hiddenSheetKeys).toEqual(['sheet_z1_pre', 'sheet_z2_pre']);
     });
   });
 });

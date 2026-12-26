@@ -1232,4 +1232,80 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     expect(frame.perSheetCheckpoints).toBeUndefined();
     expect(frame.sheetTimelineEvents).toBeUndefined();
   });
+
+  it('K5：更早被吸收帧内同一隐藏表恢复后再次隐藏时，回退嫁接后仍保持最终隐藏先后顺序', async () => {
+    const earlier = aiMsg('更早楼含多次隐藏与重隐', {
+      version: 2,
+      logEntries: [],
+      sheetTimelineEvents: [
+        {
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full' as const,
+            createdAt: 1001,
+            reason: 'schema_change' as const,
+            sheetKey: 'sheet_a',
+            data: { name: '角色表', content: [['row_id', '名称'], ['1', 'A_初版']] },
+            timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        },
+        {
+          ordinal: 1,
+          checkpoint: {
+            kind: 'sheet_full' as const,
+            createdAt: 1002,
+            reason: 'schema_change' as const,
+            sheetKey: 'sheet_b',
+            data: { name: '角色表', content: [['row_id', '名称'], ['1', 'B_中间隐藏']] },
+            timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        },
+        {
+          ordinal: 2,
+          checkpoint: {
+            kind: 'sheet_full' as const,
+            createdAt: 1003,
+            reason: 'schema_change' as const,
+            sheetKey: 'sheet_a',
+            data: { name: '角色表', content: [['row_id', '名称'], ['1', 'A_恢复']] },
+            timeline: { kind: 'sheet_reveal' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        },
+        {
+          ordinal: 3,
+          checkpoint: {
+            kind: 'sheet_full' as const,
+            createdAt: 1004,
+            reason: 'schema_change' as const,
+            sheetKey: 'sheet_a',
+            data: { name: '角色表', content: [['row_id', '名称'], ['1', 'A_最终隐藏']] },
+            timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        },
+      ],
+    });
+    const compactedRoot = {
+      kind: 'full' as const,
+      createdAt: 3000,
+      reason: 'compaction' as const,
+      data: { sheet_0: { name: '背包', content: [['row_id', '物品名'], ['1', '新存档剑']] } },
+    };
+    const tailArchive = aiMsg('末楼压缩存档', {
+      version: 2,
+      checkpoint: compactedRoot,
+      logEntries: [],
+    });
+    const chat = [earlier, tailArchive];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+
+    chat.splice(1, 1);
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result.recovered).toBe(true);
+    const events = earlier.TavernDB_ACU_IsolatedData[''].storageFrame.sheetTimelineEvents;
+    expect(events.map((e: any) => e.checkpoint.sheetKey)).toEqual(['sheet_b', 'sheet_a']);
+    expect(events[1].ordinal).toBeGreaterThan(events[0].ordinal);
+    expect(events[1].checkpoint.data.content).toEqual([['row_id', '名称'], ['1', 'A_最终隐藏']]);
+  });
 });

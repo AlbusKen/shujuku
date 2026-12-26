@@ -1820,3 +1820,218 @@ describe('reconcileRevealedSheetWithTemplate_ACU（S1-4 reveal 后列级再协�
       .toThrow(/reveal 恢复数据不合法.*row_id 重复/);
   });
 });
+
+describe('K5（步骤 3B-5）同名隐藏表恢复选择与未选中保护', () => {
+  it('两张同名隐藏表不合并，按隐藏先后恢复最近一次隐藏的一张', async () => {
+    const earlyHidden = sheet('sheet_z_early', '角色表', ['row_id', '名称'], '', [['1', '勇者Z_早期']]);
+    const lateHidden = sheet('sheet_a_late', '角色表', ['row_id', '名称'], '', [['1', '勇者A_较晚']]);
+    const bag = sheet('sheet_bag', '背包', ['row_id', '物品'], '', [['1', '木剑']]);
+    delete earlyHidden.sourceData.ddl;
+    delete lateHidden.sourceData.ddl;
+    delete bag.sourceData.ddl;
+
+    const templateRole = sheet('sheet_tpl_role', '角色表', ['row_id', '名称'], '', []);
+    const templateBag = sheet('sheet_tpl_bag', '背包', ['row_id', '物品'], '', []);
+    delete templateRole.sourceData.ddl;
+    delete templateBag.sourceData.ddl;
+
+    const plan = await reconcileChatTemplate_ACU({
+      baselineData: state({ sheet_bag: bag }),
+      templateData: state({ sheet_tpl_role: templateRole, sheet_tpl_bag: templateBag }),
+      lifecycle: {
+        activeSheetKeys: ['sheet_bag'],
+        hiddenSheetKeys: ['sheet_a_late', 'sheet_z_early'],
+        indeterminateSheetKeys: [],
+        neverSeenSheetKeys: [],
+        statusBySheetKey: {
+          sheet_bag: { status: 'active', lastTimelineKind: 'sheet_introduction', lastTimelineMessageIndex: 0 },
+          sheet_z_early: {
+            status: 'hidden',
+            lastTimelineKind: 'sheet_hide',
+            lastTimelineMessageIndex: 1,
+            lastTimelineAfterSeq: 0,
+            lastHideOrder: 1,
+            restoreSourceData: earlyHidden,
+          } as any,
+          sheet_a_late: {
+            status: 'hidden',
+            lastTimelineKind: 'sheet_hide',
+            lastTimelineMessageIndex: 1,
+            lastTimelineAfterSeq: 0,
+            lastHideOrder: 2,
+            restoreSourceData: lateHidden,
+          } as any,
+        },
+      },
+      destructiveChangeConfirmed: false,
+      storageMode: 'native',
+    });
+
+    expect(plan.blockers).toEqual([]);
+    expect(plan.candidateData.sheet_a_late?.content).toEqual([['row_id', '名称'], ['1', '勇者A_较晚']]);
+    expect(plan.candidateData.sheet_z_early).toBeUndefined();
+    expect(plan.sheetChanges.filter(c => c.kind === 'reveal').map(c => c.sheetKey)).toEqual(['sheet_a_late']);
+  });
+
+  it('未选中的同名隐藏表不得被模板里的另一张表通过显式别名误认领', async () => {
+    const earlyHidden = sheet('sheet_z_early', '角色表', ['row_id', '名称'], '', [['1', '早期勇者']]);
+    earlyHidden.sourceData.tableAliases = ['早期人物'];
+    const lateHidden = sheet('sheet_a_late', '角色表', ['row_id', '名称'], '', [['1', '较晚勇者']]);
+    delete earlyHidden.sourceData.ddl;
+    delete lateHidden.sourceData.ddl;
+
+    const templateRole = sheet('sheet_tpl_role', '角色表', ['row_id', '名称'], '', []);
+    const templateOther = sheet('sheet_tpl_other', '早期人物', ['row_id', '名称'], '', []);
+    delete templateRole.sourceData.ddl;
+    delete templateOther.sourceData.ddl;
+
+    const plan = await reconcileChatTemplate_ACU({
+      baselineData: state({}),
+      templateData: state({ sheet_tpl_role: templateRole, sheet_tpl_other: templateOther }),
+      lifecycle: {
+        activeSheetKeys: [],
+        hiddenSheetKeys: ['sheet_a_late', 'sheet_z_early'],
+        indeterminateSheetKeys: [],
+        neverSeenSheetKeys: [],
+        statusBySheetKey: {
+          sheet_z_early: {
+            status: 'hidden',
+            lastTimelineKind: 'sheet_hide',
+            lastTimelineMessageIndex: 1,
+            lastTimelineAfterSeq: 0,
+            lastHideOrder: 1,
+            restoreSourceData: earlyHidden,
+          } as any,
+          sheet_a_late: {
+            status: 'hidden',
+            lastTimelineKind: 'sheet_hide',
+            lastTimelineMessageIndex: 2,
+            lastTimelineAfterSeq: 0,
+            lastHideOrder: 2,
+            restoreSourceData: lateHidden,
+          } as any,
+        },
+      },
+      destructiveChangeConfirmed: false,
+      storageMode: 'native',
+    });
+
+    expect(plan.blockers).toEqual([]);
+    // 「角色表」恢复最近一次隐藏的 sheet_a_late
+    expect(plan.candidateData.sheet_a_late?.content).toEqual([['row_id', '名称'], ['1', '较晚勇者']]);
+    // 「早期人物」不得误认领未被选中的同名隐藏表 sheet_z_early，应作为新表引入
+    expect(plan.candidateData.sheet_z_early).toBeUndefined();
+    expect(plan.sheetChanges.filter(c => c.kind === 'reveal').map(c => c.sheetKey)).toEqual(['sheet_a_late']);
+    expect(plan.sheetChanges.filter(c => c.kind === 'introduction').map(c => c.sheetData.name)).toEqual(['早期人物']);
+  });
+
+  it('通过显式别名命中多张同名隐藏表时，只恢复最近一次隐藏的一张且另一张不被同模板其他表误认领', async () => {
+    const earlyHidden = sheet('sheet_z_early', '旧角色', ['row_id', '名称'], '', [['1', '早期旧角色']]);
+    earlyHidden.sourceData.tableAliases = ['最初人物'];
+    const lateHidden = sheet('sheet_a_late', '旧角色', ['row_id', '名称'], '', [['1', '较晚旧角色']]);
+    delete earlyHidden.sourceData.ddl;
+    delete lateHidden.sourceData.ddl;
+
+    const templateFirst = sheet('sheet_tpl_1', '主角表', ['row_id', '名称'], '', []);
+    templateFirst.sourceData.tableAliases = ['旧角色'];
+    const templateSecond = sheet('sheet_tpl_2', '最初人物', ['row_id', '名称'], '', []);
+    delete templateFirst.sourceData.ddl;
+    delete templateSecond.sourceData.ddl;
+
+    const plan = await reconcileChatTemplate_ACU({
+      baselineData: state({}),
+      templateData: state({ sheet_tpl_1: templateFirst, sheet_tpl_2: templateSecond }),
+      lifecycle: {
+        activeSheetKeys: [],
+        hiddenSheetKeys: ['sheet_a_late', 'sheet_z_early'],
+        indeterminateSheetKeys: [],
+        neverSeenSheetKeys: [],
+        statusBySheetKey: {
+          sheet_z_early: {
+            status: 'hidden',
+            lastTimelineKind: 'sheet_hide',
+            lastTimelineMessageIndex: 1,
+            lastTimelineAfterSeq: 0,
+            lastHideOrder: 1,
+            restoreSourceData: earlyHidden,
+          } as any,
+          sheet_a_late: {
+            status: 'hidden',
+            lastTimelineKind: 'sheet_hide',
+            lastTimelineMessageIndex: 2,
+            lastTimelineAfterSeq: 0,
+            lastHideOrder: 2,
+            restoreSourceData: lateHidden,
+          } as any,
+        },
+      },
+      destructiveChangeConfirmed: false,
+      storageMode: 'native',
+    });
+
+    expect(plan.blockers).toEqual([]);
+    expect(plan.sheetChanges.filter(c => c.kind === 'reveal').map(c => c.sheetKey)).toEqual(['sheet_a_late']);
+    expect(plan.candidateData.sheet_a_late?.content).toEqual([['row_id', '名称'], ['1', '较晚旧角色']]);
+    expect(plan.candidateData.sheet_z_early).toBeUndefined();
+    expect(plan.sheetChanges.filter(c => c.kind === 'introduction').map(c => c.sheetData.name)).toEqual(['最初人物']);
+  });
+
+  it('重复导入同一模板时，仅在模板键占用者已被同模板另一张表按当前名精确认领时放行，且不把占用者表键写成别名', async () => {
+    const role = sheet('sheet_ren_wu_biao', '角色表', ['row_id', '名称'], '', [['1', '勇者']]);
+    const person = sheet('sheet_ren_wu_biao_alt', '人物表', ['row_id', '名称'], '', [['1', '路人']]);
+    delete role.sourceData.ddl;
+    delete person.sourceData.ddl;
+
+    const tplRole = sheet('sheet_jiao_se_biao', '角色表', ['row_id', '名称'], '', []);
+    const tplPerson = sheet('sheet_ren_wu_biao', '人物表', ['row_id', '名称'], '', []);
+    delete tplRole.sourceData.ddl;
+    delete tplPerson.sourceData.ddl;
+
+    // 占用者「角色表」(sheet_ren_wu_biao) 已被同模板另一张表按当前名精确认领 -> 放行
+    const allowed = await reconcileChatTemplate_ACU({
+      baselineData: state({ sheet_ren_wu_biao: role, sheet_ren_wu_biao_alt: person }),
+      templateData: state({ sheet_jiao_se_biao: tplRole, sheet_ren_wu_biao: tplPerson }),
+      destructiveChangeConfirmed: false,
+      storageMode: 'native',
+    });
+    expect(allowed.blockers).toEqual([]);
+    expect(allowed.candidateData.sheet_ren_wu_biao?.name).toBe('角色表');
+    expect(allowed.candidateData.sheet_ren_wu_biao_alt?.name).toBe('人物表');
+    expect(allowed.candidateData.sheet_ren_wu_biao_alt?.sourceData?.tableAliases || []).not.toContain('sheet_ren_wu_biao');
+
+    // 占用者「角色表」未被同模板其他表按当前名认领（只导入人物表）-> 仍阻断
+    const blocked = await reconcileChatTemplate_ACU({
+      baselineData: state({ sheet_ren_wu_biao: role, sheet_ren_wu_biao_alt: person }),
+      templateData: state({ sheet_ren_wu_biao: tplPerson }),
+      destructiveChangeConfirmed: false,
+      storageMode: 'native',
+    });
+    expect(blocked.blockers.join('\n')).toContain('无法唯一协调');
+  });
+
+  it('活跃表带有旧别名且新模板同时引入该别名同名的新表时，在本次新候选中去掉冲突别名并产出 rebase', async () => {
+    const role = sheet('sheet_ren_wu_biao', '角色表', ['row_id', '名称'], '', [['1', '勇者']]);
+    role.sourceData.tableAliases = ['人物表'];
+    delete role.sourceData.ddl;
+
+    const tplRole = sheet('sheet_jiao_se_biao', '角色表', ['row_id', '名称'], '', []);
+    const tplPerson = sheet('sheet_ren_wu_biao', '人物表', ['row_id', '名称'], '', []);
+    delete tplRole.sourceData.ddl;
+    delete tplPerson.sourceData.ddl;
+
+    const plan = await reconcileChatTemplate_ACU({
+      baselineData: state({ sheet_ren_wu_biao: role }),
+      templateData: state({ sheet_jiao_se_biao: tplRole, sheet_ren_wu_biao: tplPerson }),
+      destructiveChangeConfirmed: false,
+      storageMode: 'native',
+    });
+
+    expect(plan.blockers).toEqual([]);
+    expect(plan.candidateData.sheet_ren_wu_biao?.sourceData?.tableAliases || []).not.toContain('人物表');
+    expect(plan.sheetChanges.some(c => c.kind === 'rebase' && c.sheetKey === 'sheet_ren_wu_biao')).toBe(true);
+    const intro = plan.sheetChanges.find(c => c.kind === 'introduction');
+    expect(intro).toBeDefined();
+    expect(intro!.sheetKey).not.toBe('sheet_ren_wu_biao');
+    expect(intro!.sheetData.name).toBe('人物表');
+  });
+});

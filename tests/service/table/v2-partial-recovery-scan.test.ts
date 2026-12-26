@@ -6294,4 +6294,163 @@ describe('K3A 严格回放路径活跃表不输出楼层与未知楼层处理', 
     expect(diag.sheetsByKey.sheet_1.missingFromMessageIndex).toBe(2);
     expect(diag.sheetsByKey.sheet_1.missingFromAiFloor).toBe(3);
   });
+
+  describe('K4：坏记录扫描 applySingleSheetCheckpoint 对 sheet_hide 与严格回放同口径', () => {
+    it('同帧含活跃 sheet_current 完整存档与同名 sheet_hide(sheet_old)（无坏记录）：两张表均按各自表键保留且内容完整', async () => {
+      const oldRole = makeSheet('角色表', [['1', '旧勇者'], ['2', '隐藏旧行']], { uid: 'sheet_old', orderNo: 0 });
+      const currentRole = makeSheet('角色表', [['1', '当前活跃勇者']], { uid: 'sheet_current', orderNo: 0 });
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 10,
+            reason: 'compaction',
+            data: makeTableData({ sheet_current: currentRole }),
+          },
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 2,
+              reason: 'compaction',
+              sheetKey: 'sheet_old',
+              hideSourcePresetName: '旧预设',
+              data: oldRole,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+      ];
+
+      const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+      expect(diag.overallStatus).toBe('all_complete');
+      expect(diag.sheetsByKey.sheet_current).toMatchObject({
+        visibility: 'active',
+        status: 'complete',
+      });
+      expect(diag.sheetsByKey.sheet_current.data?.content).toEqual(currentRole.content);
+      expect(diag.sheetsByKey.sheet_old).toMatchObject({
+        visibility: 'hidden',
+        status: 'complete',
+        hideSourcePresetName: '旧预设',
+      });
+      expect(diag.sheetsByKey.sheet_old.data?.content).toEqual(oldRole.content);
+    });
+
+    it('同帧含活跃 sheet_current 与同名 sheet_hide(sheet_old) 且另有一条无关表坏记录：两张同名表均完好保留', async () => {
+      const oldRole = makeSheet('角色表', [['1', '旧勇者'], ['2', '隐藏旧行']], { uid: 'sheet_old', orderNo: 0 });
+      const currentRole = makeSheet('角色表', [['1', '当前活跃勇者']], { uid: 'sheet_current', orderNo: 0 });
+      const bagSheet = makeSheet('背包', [['1', '铁剑']], { uid: 'sheet_bag', orderNo: 1 });
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 10,
+            reason: 'compaction',
+            data: makeTableData({ sheet_current: currentRole, sheet_bag: bagSheet }),
+          },
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 2,
+              reason: 'compaction',
+              sheetKey: 'sheet_old',
+              data: oldRole,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [{
+            seq: 1,
+            entryId: 'unrelated-bag-bad-op',
+            createdAt: 11,
+            source: 'manual_fill',
+            targetMessageIndex: 1,
+            aiFloor: 2,
+            filledSheetKeys: ['sheet_bag'],
+            changedSheetKeys: ['sheet_bag'],
+            operations: [
+              { kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: 'BROKEN_CELLS' as any },
+            ],
+          }],
+        }),
+      ];
+
+      const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+      expect(diag.overallStatus).toBe('partial_readable');
+      expect(diag.sheetsByKey.sheet_bag.status).toBe('partial');
+      expect(diag.sheetsByKey.sheet_current).toMatchObject({
+        visibility: 'active',
+        status: 'complete',
+      });
+      expect(diag.sheetsByKey.sheet_current.data?.content).toEqual(currentRole.content);
+      expect(diag.sheetsByKey.sheet_old).toMatchObject({
+        visibility: 'hidden',
+        status: 'complete',
+      });
+      expect(diag.sheetsByKey.sheet_old.data?.content).toEqual(oldRole.content);
+    });
+
+    it('冻结的坏表被仅表头 schema_change 的 sheet_hide 隐藏时，仍保持冻结状态与原最后可用内容', async () => {
+      const bagSheet = makeSheet('背包', [['1', '铁剑']], { uid: 'sheet_bag', orderNo: 0 });
+      const headerOnlyBag = makeSheet('背包', [], { uid: 'sheet_bag', orderNo: 0 });
+      h.chat = [
+        aiMsg({
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 1,
+            reason: 'init',
+            data: makeTableData({ sheet_bag: bagSheet }),
+          },
+          logEntries: [],
+        }),
+        aiMsg({
+          version: 2,
+          logEntries: [{
+            seq: 1,
+            entryId: 'bag-bad-before-hide',
+            createdAt: 2,
+            source: 'manual_fill',
+            targetMessageIndex: 1,
+            aiFloor: 2,
+            filledSheetKeys: ['sheet_bag'],
+            changedSheetKeys: ['sheet_bag'],
+            operations: [
+              { kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: 'BROKEN_CELLS' as any },
+            ],
+          }],
+        }),
+        aiMsg({
+          version: 2,
+          sheetTimelineEvents: [{
+            ordinal: 0,
+            checkpoint: {
+              kind: 'sheet_full',
+              createdAt: 3,
+              reason: 'schema_change',
+              sheetKey: 'sheet_bag',
+              data: headerOnlyBag,
+              timeline: { kind: 'sheet_hide', activateAtMessageIndex: 2, afterSeq: 0 },
+            },
+          }],
+          logEntries: [],
+        }),
+      ];
+
+      const diag = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+      expect(diag.sheetsByKey.sheet_bag).toMatchObject({
+        visibility: 'hidden',
+        status: 'partial',
+      });
+      expect(diag.sheetsByKey.sheet_bag.data?.content).toEqual(bagSheet.content);
+    });
+  });
 });

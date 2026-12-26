@@ -359,6 +359,8 @@ function collectPreservedHiddenSheetCheckpoints_ACU(
         const sheetKey = checkpoint?.sheetKey || record.recordKey;
         if (!sheetKey || typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) continue;
         if (!checkpoint || typeof checkpoint !== 'object') continue;
+        // 先删后插，使 Map 迭代顺序反映每张表最后一次事件的先后，避免同帧重隐后顺序倒置。
+        latestBySheetKey.delete(sheetKey);
         latestBySheetKey.set(sheetKey, checkpoint);
     }
 
@@ -756,7 +758,15 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             for (const [frame, { targetMessage, groups }] of timelineGrafts) {
                 const targetIndex = chat.indexOf(targetMessage);
                 const originalTargetIndex = vault_ACU!.messageIndices.get(targetMessage) ?? Number.POSITIVE_INFINITY;
-                const tailSeq = Math.max(0, ...frame.logEntries.map(log => log.seq));
+                const surviving = getOrderedFrameSheetCheckpointRecords_ACU(frame).filter(record => record.checkpoint.timeline);
+                const tailSeq = Math.max(
+                    0,
+                    ...frame.logEntries.map(log => log.seq),
+                    ...surviving.map(record => {
+                        const afterSeq = record.checkpoint.timeline?.afterSeq;
+                        return Number.isInteger(afterSeq) && (afterSeq as number) > 0 ? (afterSeq as number) : 0;
+                    }),
+                );
                 const before: TableSheetCheckpointV2_ACU[] = [];
                 const after: TableSheetCheckpointV2_ACU[] = [];
                 for (const group of groups.sort((left, right) => left.sourceIndex - right.sourceIndex)) {
@@ -768,7 +778,6 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                         (prepend ? before : after).push(checkpoint);
                     }
                 }
-                const surviving = getOrderedFrameSheetCheckpointRecords_ACU(frame).filter(record => record.checkpoint.timeline);
                 for (const record of surviving) {
                     if (record.ordinal === undefined) delete frame.perSheetCheckpoints![record.recordKey];
                 }

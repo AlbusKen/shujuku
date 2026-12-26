@@ -293,6 +293,12 @@ export interface TableSheetCheckpointV2_ACU {
    * 记录休眠前活跃的模板预设名。展示性可选字段，回放与校验不依赖它。
    */
   hideSourcePresetName?: string;
+  /**
+   * 单次模板提交批次标识：由 commitCurrentFloorTemplateChanges_ACU 为本次提交的各条单表
+   * timeline checkpoint（含 hide）统一生成。仅携带相同非空标记的记录视作同一批次；
+   * 缺失该可选字段的旧版记录一律按逐条归并语义回放，不提升存储版本，不改写旧历史。
+   */
+  commitBatchId?: string;
   timeline?: TableSheetIntroductionTimelineV2_ACU | TableSheetRebaseTimelineV2_ACU | TableSheetRevealTimelineV2_ACU | TableSheetHideTimelineV2_ACU;
 }
 
@@ -744,6 +750,12 @@ export interface TableSheetLifecycleEntryV2_ACU {
   lastTimelineMessageIndex?: number;
   /** 最后一条可见性 timeline 事件的 afterSeq（frame 内排序）。 */
   lastTimelineAfterSeq?: number;
+  /**
+   * 只读内存派生序号（不落盘）：表示本次生命周期推导按实际回放遍历顺序处理到最近一次
+   * sheet_hide 事件时的严格单调序号（越大表示越晚隐藏）。
+   * 仅在同一份 lifecycle 推导结果内可直接比较；跨两次推导合并时须先归一化基准。
+   */
+  lastHideOrder?: number;
   /**
    * 最后一条 hide timeline checkpoint 的 createdAt（毫秒时间戳；S3-4 休眠时间展示）。
    * 仅 hide 归并时从 checkpoint.createdAt 附带；历史 checkpoint 缺失时不填充。

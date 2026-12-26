@@ -38,6 +38,8 @@ import {
   deriveSheetLifecycleFromFramesV2_ACU,
   flushPendingCompatTransitionFixations_ACU,
   loadTableStateFromFramesV2Detailed_ACU,
+  mergeEarlierHiddenLifecycleEntries_ACU,
+  sortHiddenSheetKeysByHideOrder_ACU,
   V2ReplayOperationError_ACU,
   type CompatTransitionPlacement_ACU,
   type TableReplayBaseKindV2_ACU,
@@ -2844,19 +2846,7 @@ export async function buildCurrentTableArchivePreTailBaseFrame_ACU(
     const withoutPrevTransitions = clone_ACU(chat.slice(0, previousAiMessageIndex + 1));
     removeTransitionCheckpointsUpToIndex_ACU(withoutPrevTransitions, isolationKey, previousAiMessageIndex);
     const unmaskedPrevLifecycle = deriveSheetLifecycleFromFramesV2_ACU(withoutPrevTransitions, isolationKey, { maxMessageIndex: previousAiMessageIndex });
-    for (const hiddenKey of unmaskedPrevLifecycle.hiddenSheetKeys) {
-      if (Object.prototype.hasOwnProperty.call(prevData, hiddenKey)) continue;
-      if (!prevLifecycle.hiddenSheetKeys.includes(hiddenKey)) {
-        prevLifecycle = {
-          ...prevLifecycle,
-          hiddenSheetKeys: [...prevLifecycle.hiddenSheetKeys, hiddenKey].sort(),
-          statusBySheetKey: {
-            ...prevLifecycle.statusBySheetKey,
-            [hiddenKey]: unmaskedPrevLifecycle.statusBySheetKey[hiddenKey],
-          },
-        };
-      }
-    }
+    prevLifecycle = mergeEarlierHiddenLifecycleEntries_ACU(prevLifecycle, unmaskedPrevLifecycle, prevData);
   }
   if (prevLifecycle.indeterminateSheetKeys.length > 0) {
     return { ok: false, reason: '上一楼存在不可判定的表生命周期状态' };
@@ -2894,7 +2884,8 @@ export async function buildCurrentTableArchivePreTailBaseFrame_ACU(
   }
 
   const prevHiddenCheckpoints: TableSheetCheckpointV2_ACU[] = [];
-  for (const hiddenSheetKey of prevLifecycle.hiddenSheetKeys) {
+  // 按隐藏先后写入（由事件的 ordinal 承载顺序），避免按表键字典序写回导致先后丢失。
+  for (const hiddenSheetKey of sortHiddenSheetKeysByHideOrder_ACU(prevLifecycle.hiddenSheetKeys, prevLifecycle.statusBySheetKey)) {
     if (Object.prototype.hasOwnProperty.call(prevData, hiddenSheetKey)) continue;
     const entry = prevLifecycle.statusBySheetKey[hiddenSheetKey];
     if (!entry?.restoreSourceData) {
@@ -3136,19 +3127,7 @@ export async function prepareCurrentTableArchive_ACU(
     const withoutTransitions = clone_ACU(chat.slice(0, targetMessageIndex + 1));
     removeTransitionCheckpointsUpToIndex_ACU(withoutTransitions, isolationKey, targetMessageIndex);
     const unmaskedLifecycle = deriveSheetLifecycleFromFramesV2_ACU(withoutTransitions, isolationKey, { maxMessageIndex: targetMessageIndex });
-    for (const hiddenKey of unmaskedLifecycle.hiddenSheetKeys) {
-      if (Object.prototype.hasOwnProperty.call(candidateData, hiddenKey)) continue;
-      if (!lifecycle.hiddenSheetKeys.includes(hiddenKey)) {
-        lifecycle = {
-          ...lifecycle,
-          hiddenSheetKeys: [...lifecycle.hiddenSheetKeys, hiddenKey].sort(),
-          statusBySheetKey: {
-            ...lifecycle.statusBySheetKey,
-            [hiddenKey]: unmaskedLifecycle.statusBySheetKey[hiddenKey],
-          },
-        };
-      }
-    }
+    lifecycle = mergeEarlierHiddenLifecycleEntries_ACU(lifecycle, unmaskedLifecycle, candidateData);
   }
   const unreadableSheets: CurrentTableArchiveUnreadableRecord_ACU[] = [...atOrAfterRootUnreadable];
   for (const indKey of lifecycle.indeterminateSheetKeys) {
@@ -3162,7 +3141,8 @@ export async function prepareCurrentTableArchive_ACU(
   }
 
   const migratedHiddenSheets: MigratedHiddenSheetSpec_ACU[] = [];
-  for (const hiddenSheetKey of lifecycle.hiddenSheetKeys) {
+  // 按隐藏先后收集，后续写回 sheetTimelineEvents 时由 ordinal 承载顺序。
+  for (const hiddenSheetKey of sortHiddenSheetKeysByHideOrder_ACU(lifecycle.hiddenSheetKeys, lifecycle.statusBySheetKey)) {
     if (Object.prototype.hasOwnProperty.call(candidateData, hiddenSheetKey)) continue;
     const entry = lifecycle.statusBySheetKey[hiddenSheetKey];
     if (!entry?.restoreSourceData) {

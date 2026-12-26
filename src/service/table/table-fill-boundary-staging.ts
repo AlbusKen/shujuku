@@ -806,7 +806,11 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
 
     const originalTagData = JSON.parse(JSON.stringify(originalContainer[isolationKey]));
     const frame = originalTagData.storageFrame as TableStorageFrameV2_ACU;
-    const maxSeq = Math.max(0, ...(frame.logEntries || []).map(entry => Number((entry as any).seq) || 0));
+    let maxSeq = Math.max(0, ...(frame.logEntries || []).map(entry => Number((entry as any).seq) || 0));
+    for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
+      const afterSeq = record.checkpoint?.timeline?.afterSeq;
+      if (Number.isInteger(afterSeq) && (afterSeq as number) > maxSeq) maxSeq = afterSeq as number;
+    }
     const now = Date.now();
     for (const sheetKey of targetSheetKeys) {
       const sheetCheckpointResult = buildCanonicalSheetCheckpoint_ACU({

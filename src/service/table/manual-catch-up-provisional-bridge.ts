@@ -33,7 +33,7 @@ import type {
 } from './storage-frame-v2-types';
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { scheduleSummaryVectorMirrorFlushAfterPersist_ACU } from '../vector/summary-vector-index-flush-queue';
-import { appendFrameSheetTimelineEvents_ACU } from './storage-frame-v2-sheet-events';
+import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 
 /** bridge 元数据所在 isolation tag 上的非 replay 字段名。 */
 export const MANUAL_CATCH_UP_BRIDGE_FIELD_ACU = 'manualCatchUpProvisionalBridge';
@@ -750,7 +750,11 @@ export async function finalizeProvisionalBridge_ACU(
 
     // 3. 在原 full frame 的 perSheetCheckpoints 为 selected sheets 写 sheet_rebase。
     const frame = originalTagData.storageFrame as TableStorageFrameV2_ACU;
-    const maxSeq = Math.max(0, ...(frame.logEntries || []).map(entry => Number(entry.seq) || 0));
+    let maxSeq = Math.max(0, ...(frame.logEntries || []).map(entry => Number(entry.seq) || 0));
+    for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
+      const afterSeq = record.checkpoint?.timeline?.afterSeq;
+      if (Number.isInteger(afterSeq) && (afterSeq as number) > maxSeq) maxSeq = afterSeq as number;
+    }
     const now = Date.now();
     for (const sheetKey of bridge.selectedSheetKeys) {
       const sheetCheckpointResult = buildCanonicalSheetCheckpoint_ACU({

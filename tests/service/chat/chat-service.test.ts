@@ -108,12 +108,16 @@ vi.mock('../../../src/service/table/table-write-transaction', () => ({
   invalidateTableRuntimeRevision_ACU: vi.fn(),
 }));
 
-vi.mock('../../../src/service/table/storage-frame-v2-replay', () => ({
-  loadTableStateFromFramesV2_ACU: mockLoadTableStateFromFramesV2,
-  loadTableStateFromFramesV2Detailed_ACU: mockLoadTableStateFromFramesV2Detailed,
-  collectScheduleSummaryFromFramesV2_ACU: mockCollectScheduleSummaryFromFramesV2,
-  deriveSheetLifecycleFromFramesV2_ACU: mockDeriveSheetLifecycleFromFramesV2,
-}));
+vi.mock('../../../src/service/table/storage-frame-v2-replay', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/storage-frame-v2-replay')>();
+  return {
+    ...actual,
+    loadTableStateFromFramesV2_ACU: mockLoadTableStateFromFramesV2,
+    loadTableStateFromFramesV2Detailed_ACU: mockLoadTableStateFromFramesV2Detailed,
+    collectScheduleSummaryFromFramesV2_ACU: mockCollectScheduleSummaryFromFramesV2,
+    deriveSheetLifecycleFromFramesV2_ACU: mockDeriveSheetLifecycleFromFramesV2,
+  };
+});
 
 vi.mock('../../../src/service/vector/summary-vector-index-storage-service', () => ({
   deleteSummaryVectorIndexExternal_ACU: mockDeleteSummaryVectorIndexExternal,
