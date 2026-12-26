@@ -179,6 +179,7 @@ import {
 import {
   applyTemplateSnapshotToScope_ACU,
   deleteTemplatePreset_ACU,
+  getLastTemplatePresetsError_ACU,
   getTemplatePreset_ACU,
   listTemplatePresetNames_ACU,
   upsertTemplatePreset_ACU,
@@ -436,6 +437,92 @@ describe('L1 配置副本重建', () => {
     await runNoticeTaskAction_ACU(task().id);
     await new Promise(resolve => setTimeout(resolve, 0));
   }
+  it('完好副本：酒馆无旧版单份设置和模板时仍迁移本地内容', async () => {
+    const { ns } = setupTavernNamespace({});
+    const idb = createFakeIdbController([
+      [STORAGE_KEY_ALL_SETTINGS_ACU, JSON.stringify({ dataIsolationCode: '', autoUpdateThreshold: 17 })],
+      [STORAGE_KEY_CUSTOM_TEMPLATE_ACU, VALID_TEMPLATE_A],
+    ]);
+    idb.install();
+    await start();
+    expect(settings_ACU.autoUpdateThreshold).toBe(17);
+    expect(JSON.parse(ns[profile]).autoUpdateThreshold).toBe(17);
+    expect(JSON.parse(ns[template]).sheet_0.name).toBe('用户真实模板A');
+    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).migratedLegacySingleStore).toBe(true);
+    expect(idb.data.has(STORAGE_KEY_ALL_SETTINGS_ACU)).toBe(false);
+    expect(idb.data.has(STORAGE_KEY_CUSTOM_TEMPLATE_ACU)).toBe(false);
+    expect(idb.openCalls).toBe(1);
+    expect(idb.deleted).toEqual([]);
+  });
+  it.each([profile, STORAGE_KEY_GLOBAL_META_ACU])('完好副本：%s 只在本地时仍能升级和首次直接保存', async key => {
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: JSON.stringify({ migratedLegacySingleStore: true, plotEnabledGlobal: false }),
+      [profile]: JSON.stringify({ autoUpdateThreshold: 23 }),
+      [template]: VALID_TEMPLATE_A,
+    });
+    const idb = createFakeIdbController([[key, ns[key]]]);
+    delete ns[key];
+    idb.install();
+    await start();
+    expect(settings_ACU.autoUpdateThreshold).toBe(23);
+    expect(globalMeta_ACU.plotEnabledGlobal).toBe(false);
+    const upgraded = ns[key];
+    settings_ACU.autoUpdateThreshold = 24;
+    expect(saveSettings_ACU()).toMatchObject({ saved: true, storageType: 'tavern' });
+    expect(upgraded).toBeDefined();
+    expect(JSON.parse(ns[profile]).autoUpdateThreshold).toBe(24);
+    expect(JSON.parse(ns[STORAGE_KEY_GLOBAL_META_ACU]).plotEnabledGlobal).toBe(false);
+    expect(idb.openCalls).toBe(1);
+    expect(idb.deleted).toEqual([]);
+  });
+  it('完好副本：加载后本地才出现缺失的设置时，首写仍检查本地变化并重新加载', async () => {
+    const { ns } = setupTavernNamespace({ [STORAGE_KEY_GLOBAL_META_ACU]: '{"migratedLegacySingleStore":true}' });
+    createFakeIdbController().install();
+    await start();
+    expect(ns[profile]).toBeUndefined();
+    await tavernStorageModule.configIdbSetCached_ACU(profile, '{"autoUpdateThreshold":37}');
+    expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'server_conflict' });
+    expect(settings_ACU.autoUpdateThreshold).toBe(37);
+  });
+  it('重建后本页仍核对服务器，刷新后按完好副本加载', async () => {
+    const { ns, idb } = prepare();
+    delete ns[profile];
+    idb.data.set(profile, '{"autoUpdateThreshold":31}');
+    await start();
+    await confirm();
+    expect(settingsServiceModule.getCurrentSettingsLoadBaseline_ACU()?.profileSettingsMissing).toBe(true);
+    expect(ns[profile]).toBeUndefined();
+    _resetTavernStorageState_ACU();
+    configIdbCache_ACU.clear();
+    await start();
+    expect(settings_ACU.autoUpdateThreshold).toBe(31);
+    expect(saveSettings_ACU()).toMatchObject({ saved: true, storageType: 'tavern' });
+    expect(JSON.parse(ns[profile]).autoUpdateThreshold).toBe(31);
+    expect(idb.deleted).toHaveLength(1);
+  });
+  it('重建失败后再点处理，校验不改未保存的全局配置或预设库错误状态', async () => {
+    const { ns, idb } = prepare();
+    idb.deleteMode = 'error';
+    await start();
+    expect(idb.deleted).toHaveLength(1);
+    const before = globalMeta_ACU;
+    const edited = !before.plotEnabledGlobal;
+    before.plotEnabledGlobal = edited;
+    const presets = ns[STORAGE_KEY_TEMPLATE_PRESETS_ACU];
+    ns[STORAGE_KEY_TEMPLATE_PRESETS_ACU] = '{"presets":false}';
+    listTemplatePresetNames_ACU();
+    const previousError = getLastTemplatePresetsError_ACU();
+    expect(previousError).not.toBeNull();
+    ns[STORAGE_KEY_TEMPLATE_PRESETS_ACU] = presets;
+    const original = { ...ns };
+    await runNoticeTaskAction_ACU(task().id);
+    expect(idb.deleted).toHaveLength(2);
+    expect.soft(globalMeta_ACU.plotEnabledGlobal).toBe(edited);
+    expect.soft(getLastTemplatePresetsError_ACU()).toBe(previousError);
+    expect(globalMeta_ACU === before).toBe(true);
+    expect(ns).toEqual(original);
+  });
+
   it('1 四项齐全，同名不可读键可以回填；刷新一次正常读取且无新提醒', async () => {
     const { ns, idb } = prepare();
     idb.unreadable.add(profile);
