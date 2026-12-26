@@ -992,7 +992,7 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
   });
 
   it('B3 复核：initializeJsonTableInChatHistory 等待指导表种子期间切到聊天 B 时，不覆盖 B 运行时也不删 B 的世界书条目', async () => {
-    let hostChatId = 'test-chat';
+    let hostChatId = 'chat-A';
     _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
     try {
       const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '空聊天 A' }];
@@ -1031,7 +1031,7 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
     process.on('unhandledRejection', onUnhandled);
-    _set_SillyTavern_API_ACU({ getCurrentChatId: () => 'test-chat' } as any);
+    _set_SillyTavern_API_ACU({ getCurrentChatId: () => 'chat-A' } as any);
     try {
       const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '聊天 A' }];
       mockGetChatArray.mockReturnValue(sharedChat);
@@ -1075,7 +1075,7 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
       refreshVisualizer: vi.fn(async () => {}),
       showToast,
     });
-    _set_SillyTavern_API_ACU({ getCurrentChatId: () => 'test-chat' } as any);
+    _set_SillyTavern_API_ACU({ getCurrentChatId: () => 'chat-A' } as any);
     try {
       const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '聊天 A' }];
       mockGetChatArray.mockReturnValue(sharedChat);

@@ -283,7 +283,7 @@ describe('R11：initWithChatId 启动/刷新恢复同步聊天模板', () => {
     expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
   });
 
-  it('R12：initWithChatId 两个 await 期间宿主半切换（chatId 已变更但 CHAT_CHANGED 尚未到达）时，不得调用 applyTemplateScopeForCurrentChat_ACU', async () => {
+  it('initWithChatId 两个 await 期间按宿主真实顺序切聊天清空（chatId 变为 B 且 chat 原地清空）时，不调用 applyTemplateScopeForCurrentChat_ACU', async () => {
     let resolveLoadPreset: (() => void) | null = null;
     m.loadPreset.mockImplementationOnce(() => new Promise<void>(resolve => {
       resolveLoadPreset = resolve;
@@ -293,8 +293,9 @@ describe('R11：initWithChatId 启动/刷新恢复同步聊天模板', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(resolveLoadPreset).toBeTypeOf('function');
 
-    // 宿主半切换：chatId 已换到 chat-other-B，chat 仍是旧聊天且 CHAT_CHANGED 尚未触发
+    // 真实酒馆 1.13.5 切换阶段 1：chatId 变为 B 的同时 chat 原地清空（无 await 间隔）
     m.api.chatId = 'chat-other-B';
+    m.api.chat.length = 0;
     resolveLoadPreset!();
     await Promise.resolve();
     await Promise.resolve();
@@ -303,7 +304,50 @@ describe('R11：initWithChatId 启动/刷新恢复同步聊天模板', () => {
     expect(m.applyTemplateScope).not.toHaveBeenCalled();
   });
 
-  it('R14：CHAT_CHANGED 1200ms 延迟回调到期前宿主半切换（chatId 已变更但新 CHAT_CHANGED 尚未到达）时，不得调用 applyTemplateScopeForCurrentChat_ACU', async () => {
+  it('initWithChatId 两个 await 期间按宿主真实顺序填入 B（CHAT_CHANGED 尚未到达）或单聊改名后，仍正常调用 applyTemplateScopeForCurrentChat_ACU', async () => {
+    // 场景 1：A->B 阶段 2（chat 已原地填入 B 且 chatId 已是 B，但 CHAT_CHANGED 尚未到达）
+    let resolveLoadPreset1: (() => void) | null = null;
+    m.loadPreset.mockImplementationOnce(() => new Promise<void>(resolve => {
+      resolveLoadPreset1 = resolve;
+    }));
+
+    mainInitialize_ACU();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resolveLoadPreset1).toBeTypeOf('function');
+
+    m.api.chatId = 'chat-other-B';
+    m.api.chat.splice(0, m.api.chat.length, { is_user: false, mes: '聊天B开场白' });
+    resolveLoadPreset1!();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
+
+    // 场景 2：单聊改名后 CHAT_CHANGED 尚未到达（chatId 已是新名，chat 仍是原聊天内容）
+    m.applyTemplateScope.mockClear();
+    m.api.chatId = 'chat-rename-src';
+    m.api.chat = [{ is_user: false, mes: '原聊天开场白' }];
+    m.currentChatKey = 'chat-rename-src';
+    let resolveLoadPreset2: (() => void) | null = null;
+    m.loadPreset.mockImplementationOnce(() => new Promise<void>(resolve => {
+      resolveLoadPreset2 = resolve;
+    }));
+
+    mainInitialize_ACU();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resolveLoadPreset2).toBeTypeOf('function');
+
+    m.api.chatId = 'chat-rename-dst';
+    resolveLoadPreset2!();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
+  });
+
+  it('CHAT_CHANGED 1200ms 延迟回调到期时宿主 chatId 暂时为空（如 getCharacters 刷新期间）仍正常加载并套用模板', async () => {
     mainInitialize_ACU();
     const chatChangedHandler = m.listeners.get('CHAT_CHANGED')?.[0];
     expect(chatChangedHandler).toBeTypeOf('function');
@@ -312,15 +356,62 @@ describe('R11：initWithChatId 启动/刷新恢复同步聊天模板', () => {
     m.api.chat = [{ is_user: false, mes: '聊天A开场白' }];
     await chatChangedHandler!('chat-A');
 
-    // 1200ms 定时器到期前宿主进入 A -> B 半切换：chatId 已换到 chat-B，chat 仍是 chat-A，新 CHAT_CHANGED 尚未触发
+    // getCharacters() 期间 characters 被短暂清空导致 getCurrentChatId() 临时返回空，之后不再发 CHAT_CHANGED
     await vi.advanceTimersByTimeAsync(1100);
-    m.api.chatId = 'chat-B';
+    m.api.chatId = '';
     await vi.advanceTimersByTimeAsync(200);
 
-    expect(m.applyTemplateScope).not.toHaveBeenCalled();
+    expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
+    expect(m.refreshMergedWithUI).toHaveBeenCalledTimes(1);
   });
 
-  it('R14：initWithChatId 聊天名带前导空格时，expectedInitChatId 与宿主 chatId 统一 trim 后应正常调用 applyTemplateScopeForCurrentChat_ACU', async () => {
+  it('聊天名为带尾随空格（chat-A.jsonl ）时，initWithChatId 与 CHAT_CHANGED 两条加载路径均正常套用模板', async () => {
+    const trailingSpaceName = 'chat-A.jsonl ';
+    m.resetScript.mockImplementation(async (name: string) => {
+      // 对齐生产 resetScriptStateForNewChat_ACU：_set_currentChatFileIdentifier_ACU(cleanChatName_ACU(chatFileName))
+      m.currentChatKey = String(name).replace(/\.jsonl$/, '').replace(/\.json$/, '');
+    });
+
+    // 路径 1：initWithChatId
+    m.api.chatId = trailingSpaceName;
+    m.api.chat = [{ is_user: false, mes: '尾随空格聊天开场白' }];
+    mainInitialize_ACU();
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
+
+    // 路径 2：CHAT_CHANGED 1200ms 延迟回调
+    m.applyTemplateScope.mockClear();
+    const chatChangedHandler = m.listeners.get('CHAT_CHANGED')?.[0];
+    expect(chatChangedHandler).toBeTypeOf('function');
+    await chatChangedHandler!(trailingSpaceName);
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'backup.jsonl.jsonl',
+    'save.json.json',
+    'archive.jsonl.json',
+  ])('双后缀聊天名（%s）时，initWithChatId 与 CHAT_CHANGED 均正常套用模板', async (chatName) => {
+    m.resetScript.mockImplementation(async (name: string) => {
+      m.currentChatKey = String(name).replace(/\.jsonl$/, '').replace(/\.json$/, '');
+    });
+
+    m.api.chatId = chatName;
+    m.api.chat = [{ is_user: false, mes: `${chatName} 开场白` }];
+    mainInitialize_ACU();
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
+
+    m.applyTemplateScope.mockClear();
+    const chatChangedHandler = m.listeners.get('CHAT_CHANGED')?.[0];
+    expect(chatChangedHandler).toBeTypeOf('function');
+    await chatChangedHandler!(chatName);
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
+  });
+
+  it('R14：initWithChatId 聊天名带前导空格时，仍正常调用 applyTemplateScopeForCurrentChat_ACU', async () => {
     m.api.chatId = '  chat-leading-space.jsonl';
     m.api.chat = [{ is_user: false, mes: '带前导空格聊天开场白' }];
     m.resetScript.mockImplementation(async (name: string) => {

@@ -275,30 +275,33 @@ beforeEach(() => {
   _set_currentChatFileIdentifier_ACU('chat-A');
 });
 
-describe('R14：本地缓存失败后降级分支重试（!isLocked）切聊天防串写（真实 chat-scope & chat-history）', () => {
-  it('降级分支 A -> B 半切换（chat 仍是 A，chatId 与 chatMetadata 已切到 B）：两聊天消息和 chatMetadata 逐字节不变，返回值按实际恢复返回', async () => {
-    const chatA = makeChatWithOverride('聊天A开场白', CHAT_A_TEMPLATE_STR, '聊天A模板');
+describe('R14/R15：本地缓存失败后降级分支重试（!isLocked）只读套用模板与切聊天安全（真实 chat-scope & chat-history）', () => {
+  it('降级分支按宿主真实顺序 A -> B 切换（阶段 1 清空、阶段 2 B 填充未发 CHAT_CHANGED）：两聊天消息和 chatMetadata 逐字节不变，返回值按实际恢复返回', async () => {
+    const sharedChat: any[] = [];
+    const chatAMessages = makeChatWithOverride('聊天A开场白', CHAT_A_TEMPLATE_STR, '聊天A模板');
     const metaA: Record<string, any> = {
       [CHAT_SCOPED_CONFIG_FIELD_ACU]: buildScopedConfig(CHAT_A_TEMPLATE_STR, '聊天A模板'),
       [`${CHAT_SCOPED_CONFIG_FIELD_ACU}__chatId`]: 'chat-A',
     };
-    const chatB = makeInheritGlobalChat('聊天B开场白');
+    const chatBMessages = makeInheritGlobalChat('聊天B开场白');
     const metaB: Record<string, any> = {};
 
-    const chatABefore = JSON.stringify(chatA);
+    const chatABefore = JSON.stringify(chatAMessages);
     const metaABefore = JSON.stringify(metaA);
-    const chatBBefore = JSON.stringify(chatB);
+    const chatBBefore = JSON.stringify(chatBMessages);
     const metaBBefore = JSON.stringify(metaB);
 
-    h.chat = chatA;
+    // 停留在聊天 A
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatAMessages));
+    h.chat = sharedChat;
     h.chatMetadata = metaA;
     h.chatId = 'chat-A';
     _set_currentChatFileIdentifier_ACU('chat-A');
     enterDegradedTemplateReadFailedState();
 
-    // A -> B 半切换空档：chatId 与 chatMetadata 已切到 B，chat 仍是 A，runtime 仍是 A
-    h.chat = chatA;
+    // 真实顺序阶段 1：chatId 变为 B、chat 原地清空、chatMetadata 换空对象
     h.chatId = 'chat-B';
+    sharedChat.length = 0;
     h.chatMetadata = metaB;
     _set_currentChatFileIdentifier_ACU('chat-A');
 
@@ -307,7 +310,7 @@ describe('R14：本地缓存失败后降级分支重试（!isLocked）切聊天�
     const unsubSettled = subscribeSettingsDeferredLoadSettled_ACU(settledSpy);
     const unsubConfig = subscribeChatConfigurationChanges_ACU(configChangedSpy);
     try {
-      const result = await retrySettingsLoadAfterIdbFailure_ACU('test_degraded_a_to_b');
+      const result = await retrySettingsLoadAfterIdbFailure_ACU('test_degraded_a_to_b_cleared');
       expect(result).toEqual({ recovered: true });
       expect(settledSpy).not.toHaveBeenCalled();
       expect(configChangedSpy).not.toHaveBeenCalled();
@@ -316,27 +319,37 @@ describe('R14：本地缓存失败后降级分支重试（!isLocked）切聊天�
       unsubConfig();
     }
 
-    expect(JSON.stringify(chatA)).toBe(chatABefore);
+    expect(JSON.stringify(chatAMessages)).toBe(chatABefore);
     expect(JSON.stringify(metaA)).toBe(metaABefore);
-    expect(JSON.stringify(chatB)).toBe(chatBBefore);
     expect(JSON.stringify(metaB)).toBe(metaBBefore);
     expect(h.updateChatMetadataCalls).toEqual([]);
     expect(h.saveChatCalls).toBe(0);
-    // 读回的全局模板生效，未串入聊天 A 模板
+    expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_global_persisted');
+    expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_a_only');
+
+    // 真实顺序阶段 2：chat 原地填入 B 的消息，CHAT_CHANGED 尚未到达（runtime 仍是 chat-A）
+    enterDegradedTemplateReadFailedState();
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatBMessages));
+    h.chatId = 'chat-B';
+    h.chatMetadata = metaB;
+    _set_currentChatFileIdentifier_ACU('chat-A');
+
+    expect(await retrySettingsLoadAfterIdbFailure_ACU('test_degraded_a_to_b_filled')).toEqual({ recovered: true });
+    expect(JSON.stringify(sharedChat)).toBe(chatBBefore);
+    expect(JSON.stringify(metaB)).toBe(metaBBefore);
+    expect(h.updateChatMetadataCalls).toEqual([]);
+    expect(h.saveChatCalls).toBe(0);
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_global_persisted');
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_a_only');
 
     // 切换完成到 B：B 应使用全局模板
-    h.chat = chatB;
-    h.chatId = 'chat-B';
-    h.chatMetadata = metaB;
     _set_currentChatFileIdentifier_ACU('chat-B');
     applyTemplateScopeForCurrentChat_ACU();
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_global_persisted');
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_a_only');
 
     // 再切回 A：A 仍使用自己的模板
-    h.chat = chatA;
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatAMessages));
     h.chatId = 'chat-A';
     h.chatMetadata = metaA;
     _set_currentChatFileIdentifier_ACU('chat-A');
@@ -344,67 +357,63 @@ describe('R14：本地缓存失败后降级分支重试（!isLocked）切聊天�
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_chat_a_only');
   });
 
-  it('降级分支 B -> A 半切换（三个半切换顺序）：两聊天消息和 chatMetadata 逐字节不变', async () => {
-    const chatA = makeInheritGlobalChat('聊天A开场白');
+  it('降级分支按宿主真实顺序 B -> A 切换与残留旧 owner metadata：两聊天消息和 chatMetadata 逐字节不变', async () => {
+    const sharedChat: any[] = [];
+    const chatAMessages = makeInheritGlobalChat('聊天A开场白');
     const metaA: Record<string, any> = {};
-    const chatB = makeChatWithOverride('聊天B开场白', CHAT_B_TEMPLATE_STR, '聊天B模板');
+    const chatBMessages = makeChatWithOverride('聊天B开场白', CHAT_B_TEMPLATE_STR, '聊天B模板');
     const metaB: Record<string, any> = {
       [CHAT_SCOPED_CONFIG_FIELD_ACU]: buildScopedConfig(CHAT_B_TEMPLATE_STR, '聊天B模板'),
       [`${CHAT_SCOPED_CONFIG_FIELD_ACU}__chatId`]: 'chat-B',
     };
 
-    const chatABefore = JSON.stringify(chatA);
+    const chatABefore = JSON.stringify(chatAMessages);
     const metaABefore = JSON.stringify(metaA);
-    const chatBBefore = JSON.stringify(chatB);
+    const chatBBefore = JSON.stringify(chatBMessages);
     const metaBBefore = JSON.stringify(metaB);
 
-    // 顺序 1：chat 仍是 B，chatId 与 meta 已切到 A，runtime 仍是 B
-    h.chat = chatB;
+    // 真实顺序阶段 1：B -> A，chatId 变为 A、chat 原地清空、chatMetadata 换空对象
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatBMessages));
+    h.chat = sharedChat;
     h.chatMetadata = metaB;
     h.chatId = 'chat-B';
     _set_currentChatFileIdentifier_ACU('chat-B');
     enterDegradedTemplateReadFailedState();
 
-    h.chat = chatB;
     h.chatId = 'chat-A';
+    sharedChat.length = 0;
     h.chatMetadata = metaA;
     _set_currentChatFileIdentifier_ACU('chat-B');
-    expect(await retrySettingsLoadAfterIdbFailure_ACU('test_degraded_b_to_a_1')).toEqual({ recovered: true });
-    expect(JSON.stringify(chatA)).toBe(chatABefore);
+    expect(await retrySettingsLoadAfterIdbFailure_ACU('test_degraded_b_to_a_cleared')).toEqual({ recovered: true });
+    expect(JSON.stringify(chatAMessages)).toBe(chatABefore);
     expect(JSON.stringify(metaA)).toBe(metaABefore);
-    expect(JSON.stringify(chatB)).toBe(chatBBefore);
+    expect(JSON.stringify(chatBMessages)).toBe(chatBBefore);
     expect(JSON.stringify(metaB)).toBe(metaBBefore);
     expect(h.updateChatMetadataCalls).toEqual([]);
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_b_only');
 
-    // 顺序 2：chat 已先换成 B，chatId / meta / runtime 仍停在 A
-    h.chat = chatA;
-    h.chatMetadata = metaA;
-    h.chatId = 'chat-A';
-    _set_currentChatFileIdentifier_ACU('chat-A');
+    // 真实顺序阶段 2：B -> A，chat 原地填入 A（CHAT_CHANGED 尚未到达，runtime 仍是 B）
     enterDegradedTemplateReadFailedState();
-
-    h.chat = chatB;
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatAMessages));
     h.chatId = 'chat-A';
     h.chatMetadata = metaA;
-    _set_currentChatFileIdentifier_ACU('chat-A');
-    expect(await retrySettingsLoadAfterIdbFailure_ACU('test_degraded_b_to_a_2')).toEqual({ recovered: true });
-    expect(JSON.stringify(chatA)).toBe(chatABefore);
+    _set_currentChatFileIdentifier_ACU('chat-B');
+    expect(await retrySettingsLoadAfterIdbFailure_ACU('test_degraded_b_to_a_filled')).toEqual({ recovered: true });
+    expect(JSON.stringify(sharedChat)).toBe(chatABefore);
     expect(JSON.stringify(metaA)).toBe(metaABefore);
-    expect(JSON.stringify(chatB)).toBe(chatBBefore);
     expect(JSON.stringify(metaB)).toBe(metaBBefore);
     expect(h.updateChatMetadataCalls).toEqual([]);
+    expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_b_only');
 
-    // 顺序 3：chat、chatId、runtime 已切到 A，但 chatMetadata 仍残留 owner='chat-B' 的 metaB
+    // 残留旧 owner='chat-B' 的 metaB 时（chat-history 的 owner 隔离生效 + readOnly 零写入）
     enterDegradedTemplateReadFailedState();
-    h.chat = chatA;
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatAMessages));
     h.chatId = 'chat-A';
     h.chatMetadata = metaB;
     _set_currentChatFileIdentifier_ACU('chat-A');
-    expect(await retrySettingsLoadAfterIdbFailure_ACU('test_degraded_b_to_a_3')).toEqual({ recovered: true });
-    expect(JSON.stringify(chatA)).toBe(chatABefore);
+    expect(await retrySettingsLoadAfterIdbFailure_ACU('test_degraded_b_to_a_stale_owner')).toEqual({ recovered: true });
+    expect(JSON.stringify(sharedChat)).toBe(chatABefore);
     expect(JSON.stringify(metaA)).toBe(metaABefore);
-    expect(JSON.stringify(chatB)).toBe(chatBBefore);
     expect(JSON.stringify(metaB)).toBe(metaBBefore);
     expect(h.updateChatMetadataCalls).toEqual([]);
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_b_only');
@@ -485,29 +494,31 @@ describe('R14：本地缓存失败后降级分支重试（!isLocked）切聊天�
     expect(failedResult.error?.reason).toBe('read_failed');
   });
 
-  it('saveSettings_ACU 在降级态触发自动重试且恰逢 A -> B 半切换时，不串写聊天模板', async () => {
-    const chatA = makeChatWithOverride('聊天A开场白', CHAT_A_TEMPLATE_STR, '聊天A模板');
+  it('saveSettings_ACU 在降级态触发自动重试且恰逢按宿主真实顺序 A -> B 切换时，不串写聊天模板', async () => {
+    const sharedChat: any[] = [];
+    const chatAMessages = makeChatWithOverride('聊天A开场白', CHAT_A_TEMPLATE_STR, '聊天A模板');
     const metaA: Record<string, any> = {
       [CHAT_SCOPED_CONFIG_FIELD_ACU]: buildScopedConfig(CHAT_A_TEMPLATE_STR, '聊天A模板'),
       [`${CHAT_SCOPED_CONFIG_FIELD_ACU}__chatId`]: 'chat-A',
     };
-    const chatB = makeInheritGlobalChat('聊天B开场白');
+    const chatBMessages = makeInheritGlobalChat('聊天B开场白');
     const metaB: Record<string, any> = {};
 
-    const chatABefore = JSON.stringify(chatA);
+    const chatABefore = JSON.stringify(chatAMessages);
     const metaABefore = JSON.stringify(metaA);
-    const chatBBefore = JSON.stringify(chatB);
+    const chatBBefore = JSON.stringify(chatBMessages);
     const metaBBefore = JSON.stringify(metaB);
 
-    h.chat = chatA;
+    sharedChat.splice(0, sharedChat.length, ...structuredClone(chatAMessages));
+    h.chat = sharedChat;
     h.chatMetadata = metaA;
     h.chatId = 'chat-A';
     _set_currentChatFileIdentifier_ACU('chat-A');
     enterDegradedTemplateReadFailedState();
 
-    // A -> B 半切换期间触发 saveSettings_ACU（内部会异步调用 retrySettingsLoadAfterIdbFailure_ACU）
-    h.chat = chatA;
+    // 按宿主真实顺序进入 A -> B 阶段 1（清空），触发 saveSettings_ACU 自动重试
     h.chatId = 'chat-B';
+    sharedChat.length = 0;
     h.chatMetadata = metaB;
     _set_currentChatFileIdentifier_ACU('chat-A');
 
@@ -516,13 +527,40 @@ describe('R14：本地缓存失败后降级分支重试（!isLocked）切聊天�
     const retryRes = await retrySettingsLoadAfterIdbFailure_ACU('await_save_triggered_degraded_retry');
     expect(retryRes).toEqual({ recovered: true });
 
-    expect(JSON.stringify(chatA)).toBe(chatABefore);
+    expect(JSON.stringify(chatAMessages)).toBe(chatABefore);
     expect(JSON.stringify(metaA)).toBe(metaABefore);
-    expect(JSON.stringify(chatB)).toBe(chatBBefore);
+    expect(JSON.stringify(chatBMessages)).toBe(chatBBefore);
     expect(JSON.stringify(metaB)).toBe(metaBBefore);
     expect(h.updateChatMetadataCalls).toEqual([]);
     expect(h.saveChatCalls).toBe(0);
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_global_persisted');
     expect(JSON.parse(TABLE_TEMPLATE_ACU)).not.toHaveProperty('sheet_chat_a_only');
+  });
+
+  it.each([
+    { label: '双后缀 backup.jsonl.jsonl', hostChatId: 'backup.jsonl.jsonl', runtimeId: 'backup.jsonl' },
+    { label: '双后缀 save.json.json', hostChatId: 'save.json.json', runtimeId: 'save.json' },
+    { label: '双后缀 archive.jsonl.json', hostChatId: 'archive.jsonl.json', runtimeId: 'archive.jsonl' },
+    { label: '尾随空格 chat-A.jsonl ', hostChatId: 'chat-A.jsonl ', runtimeId: 'chat-A.jsonl ' },
+    { label: '单聊改名后 CHAT_CHANGED 到达前', hostChatId: 'chat-A-renamed', runtimeId: 'chat-A' },
+  ])('降级分支重试后，$label 仍以只读方式套用自身聊天模板且零写入', async ({ hostChatId, runtimeId }) => {
+    const chatA = makeChatWithOverride(`${hostChatId} 开场白`, CHAT_A_TEMPLATE_STR, '聊天A模板');
+    const metaA: Record<string, any> = {};
+    const chatBefore = JSON.stringify(chatA);
+    const metaBefore = JSON.stringify(metaA);
+
+    h.chat = chatA;
+    h.chatMetadata = metaA;
+    h.chatId = hostChatId;
+    _set_currentChatFileIdentifier_ACU(runtimeId);
+    enterDegradedTemplateReadFailedState();
+
+    const result = await retrySettingsLoadAfterIdbFailure_ACU(`test_degraded_${hostChatId}`);
+    expect(result).toEqual({ recovered: true });
+    expect(JSON.parse(TABLE_TEMPLATE_ACU)).toHaveProperty('sheet_chat_a_only');
+    expect(JSON.stringify(chatA)).toBe(chatBefore);
+    expect(JSON.stringify(metaA)).toBe(metaBefore);
+    expect(h.updateChatMetadataCalls).toEqual([]);
+    expect(h.saveChatCalls).toBe(0);
   });
 });
