@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   collectSummary: vi.fn(() => ({ sheet_a: { lastFilledAiFloor: 7, lastChangedAiFloor: 6 } })),
   loadReplayState: vi.fn(),
   loadReplayDetailed: vi.fn(),
+  actualLoadReplayDetailed: null as any,
   scopeContainer: null as any,
   guideContainer: null as any,
   setGuide: vi.fn(() => true),
@@ -91,12 +92,27 @@ vi.mock('../../../src/service/table/storage-strategy-resolver', () => ({
         .some(field => Array.isArray(message[field]) && message[field].some((key: unknown) => typeof key === 'string' && key.startsWith('sheet_')));
   }),
 }));
-vi.mock('../../../src/service/table/storage-frame-v2-replay', async importOriginal => ({
-  ...(await importOriginal<typeof import('../../../src/service/table/storage-frame-v2-replay')>()),
-  collectScheduleSummaryFromFramesV2_ACU: mocks.collectSummary,
-  loadTableStateFromFramesV2_ACU: mocks.loadReplayState,
-  loadTableStateFromFramesV2Detailed_ACU: mocks.loadReplayDetailed,
-}));
+vi.mock('../../../src/service/table/storage-frame-v2-replay', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/storage-frame-v2-replay')>();
+  mocks.actualLoadReplayDetailed = actual.loadTableStateFromFramesV2Detailed_ACU;
+  return {
+    ...actual,
+    collectScheduleSummaryFromFramesV2_ACU: mocks.collectSummary,
+    loadTableStateFromFramesV2_ACU: mocks.loadReplayState,
+    loadTableStateFromFramesV2Detailed_ACU: (...args: any[]) => {
+      if (args[2]?.skipSnapshotCache === true && typeof mocks.actualLoadReplayDetailed === 'function') {
+        try {
+          const mockResult = mocks.loadReplayDetailed(...args);
+          if (mockResult && typeof mockResult.catch === 'function') mockResult.catch(() => undefined);
+        } catch {
+          // 忽略旧单测默认 mock 异常，候选回放委托真实回放实现。
+        }
+        return mocks.actualLoadReplayDetailed(...args);
+      }
+      return mocks.loadReplayDetailed(...args);
+    },
+  };
+});
 vi.mock('../../../src/data/storage/chat-history', () => ({
   getActiveChatStorageIdentity_ACU: vi.fn(() => mocks.chatIdentity),
   peekChatScopedConfigContainer_ACU: vi.fn(() => mocks.scopeContainer),
@@ -3074,11 +3090,17 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
   });
 
   it('模板结构提交在同一严格提交中收敛 provisional replay 基线并保留原 frame backup', async () => {
-    const message = seedFrame({ logEntries: [] });
+    const headerOnlySheetA = { ...sheetA, content: [['row_id', 'value']] };
+    const sheetBWithRow = { ...sheetB, content: [['row_id', 'value'], ['1', 'b-row']] };
+    const message = seedFrame({
+      logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: headerOnlySheetA, sheet_b: sheetBWithRow } },
+      perSheetCheckpoints: undefined,
+    });
     const preCommitData = {
       mate: { type: 'acu' },
-      sheet_a: { ...sheetA, content: [['row_id', 'value'], ['1', '收敛前值']] },
-      sheet_b: sheetB,
+      sheet_a: headerOnlySheetA,
+      sheet_b: sheetBWithRow,
     } as any;
     // 收敛必须能解析模板锚点；指纹与 repair 一致。
     mocks.templateObj = { mate: { type: 'acu' }, sheet_a: { ...sheetA, content: [['row_id', 'value']] } } as any;
@@ -3205,8 +3227,10 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
       name: '收敛期间隐藏表',
       content: [['row_id', 'value'], ['1', '不可丢失的数据']],
     };
+    const headerOnlySheetA = { ...sheetA, content: [['row_id', 'value']] };
     const message = seedFrame({
       logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: headerOnlySheetA, sheet_b: sheetB } },
       perSheetCheckpoints: {
         sheet_hidden_convergence: {
           kind: 'sheet_full', createdAt: 10, reason: 'schema_change', sheetKey: 'sheet_hidden_convergence',
@@ -3839,7 +3863,15 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
   it('别表合法 sql_sheet_batch 归属明确时可证伪目标表，不阻碍 introduction', async () => {
     // 阶段 1 修复：sql_sheet_batch 的 sheetKey 是完整影响面，别表合法写入
     // 不得把同 isolationKey 下目标表的 evidence 永久变成 indeterminate。
+    const sheetOther = {
+      ...sheetB,
+      uid: 'sheet_other',
+      name: 'other_table',
+      sourceData: { ddl: 'CREATE TABLE other_table (row_id INTEGER PRIMARY KEY, value TEXT);' },
+      content: [['row_id', 'value']],
+    };
     const message = seedFrame({
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB, sheet_other: sheetOther } },
       logEntries: [makeEntry({ operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_other', statements: ['UPDATE other_table SET value = ?'], params: [['v']] }] })],
     });
     const introducedSheet = { ...sheetB, uid: 'introduced-after-other-batch', name: '新增表' };
@@ -4207,13 +4239,21 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
     const revived = latestTimelineCheckpoint(message.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_hidden');
     expect(revived?.timeline?.kind).toBe('sheet_reveal');
     expect(revived?.data?.content).toEqual([['row_id', 'value'], ['1', '隐藏前的数据']]);
-    // 只有 activeReplay 一次 detailed replay；reveal 数据来自 hide checkpoint，不触发逐边界回退。
-    expect(mocks.loadReplayDetailed).toHaveBeenCalledTimes(1);
+    // 只有 activeReplay 一次不带 skipSnapshotCache 的 detailed replay 与 1 次带 skipSnapshotCache 的保存前候选回放；
+    // reveal 数据来自 hide checkpoint，不触发逐边界回退。
+    const nonCandidateCalls = mocks.loadReplayDetailed.mock.calls.filter(call => !call[2]?.skipSnapshotCache);
+    const candidateCalls = mocks.loadReplayDetailed.mock.calls.filter(call => call[2]?.skipSnapshotCache === true);
+    expect(nonCandidateCalls).toHaveLength(1);
+    expect(candidateCalls).toHaveLength(1);
   });
 
   it('[阶段7] hide 直接取 active replay state 的当前数据，不触发逐边界 bounded replay', async () => {
     const sheetToHide = { ...sheetA, uid: 'sheet_a', name: '表A', content: [['row_id', 'value'], ['1', 'active-data']] };
-    const message = seedFrame({ logEntries: [] });
+    const message = seedFrame({
+      logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu', version: 1 }, sheet_a: sheetToHide } },
+      perSheetCheckpoints: undefined,
+    });
     // activeReplayState 含该表（hide 的目标是当前可见表）。
     mocks.loadReplayDetailed.mockResolvedValue({
       baseKind: 'full_checkpoint',
@@ -4231,8 +4271,12 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
     const hidden = latestTimelineCheckpoint(message.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_a');
     expect(hidden?.timeline?.kind).toBe('sheet_hide');
     expect(hidden?.data?.content).toEqual([['row_id', 'value'], ['1', 'active-data']]);
-    // hide 数据来自 activeReplayState（已加载），不再为 hide 单独逐边界回退。
-    expect(mocks.loadReplayDetailed).toHaveBeenCalledTimes(1);
+    // hide 数据来自 activeReplayState（已加载），不再为 hide 单独逐边界回退；
+    // 不带 skipSnapshotCache 的回放恰好 1 次，带 skipSnapshotCache 的保存前候选回放恰好 1 次。
+    const nonCandidateCalls = mocks.loadReplayDetailed.mock.calls.filter(call => !call[2]?.skipSnapshotCache);
+    const candidateCalls = mocks.loadReplayDetailed.mock.calls.filter(call => call[2]?.skipSnapshotCache === true);
+    expect(nonCandidateCalls).toHaveLength(1);
+    expect(candidateCalls).toHaveLength(1);
   });
   it('同名表以新模板 key 引入时恢复休眠旧 key，guide、templateSource 与返回结果同步改挂到旧 key', async () => {
     const hiddenData = { ...sheetB, uid: 'sheet_old', name: '主角装备表', content: [['row_id', 'value'], ['1', '旧 key 数据']] };
@@ -4275,7 +4319,11 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
 
   it('[S3-4] hide checkpoint 前向记录 hideSourcePresetName（休眠溯源）', async () => {
     const sheetToHide = { ...sheetA, uid: 'sheet_a', name: '表A', content: [['row_id', 'value'], ['1', 'active-data']] };
-    const message = seedFrame({ logEntries: [] });
+    const message = seedFrame({
+      logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu', version: 1 }, sheet_a: sheetToHide } },
+      perSheetCheckpoints: undefined,
+    });
     mocks.loadReplayDetailed.mockResolvedValue({
       baseKind: 'full_checkpoint',
       data: { sheet_a: sheetToHide, mate: { type: 'acu', version: 1 } },
@@ -4297,7 +4345,11 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
 
   it('[S3-4] 未提供 hideSourcePresetName（或空白）时 hide checkpoint 不写该字段', async () => {
     const sheetToHide = { ...sheetA, uid: 'sheet_a', name: '表A', content: [['row_id', 'value'], ['1', 'active-data']] };
-    const message = seedFrame({ logEntries: [] });
+    const message = seedFrame({
+      logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu', version: 1 }, sheet_a: sheetToHide } },
+      perSheetCheckpoints: undefined,
+    });
     mocks.loadReplayDetailed.mockResolvedValue({
       baseKind: 'full_checkpoint',
       data: { sheet_a: sheetToHide, mate: { type: 'acu', version: 1 } },

@@ -957,6 +957,245 @@ async function validateHardDeleteCandidate_ACU(
   return null;
 }
 
+function collectSheetRowIdSetForCandidateCheck_ACU(sheet: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!isObjectRecord_ACU(sheet) || !Array.isArray(sheet.content)) return ids;
+  for (const row of sheet.content.slice(1)) {
+    if (!Array.isArray(row)) continue;
+    const rowId = String(row[0] ?? '').trim();
+    if (rowId) ids.add(rowId);
+  }
+  return ids;
+}
+
+function normalizeSheetContentForCandidateCheck_ACU(sheet: unknown): string[][] {
+  if (!isObjectRecord_ACU(sheet) || !Array.isArray(sheet.content)) return [];
+  return sheet.content
+    .filter(Array.isArray)
+    .map(row => row.map(cell => (cell === null || cell === undefined ? '' : String(cell))));
+}
+
+function areSheetContentRowsEqualForCandidateCheck_ACU(left: unknown, right: unknown): boolean {
+  const leftRows = normalizeSheetContentForCandidateCheck_ACU(left);
+  const rightRows = normalizeSheetContentForCandidateCheck_ACU(right);
+  if (leftRows.length !== rightRows.length) return false;
+  for (let rowIndex = 0; rowIndex < leftRows.length; rowIndex += 1) {
+    const l = leftRows[rowIndex];
+    const r = rightRows[rowIndex];
+    if (l.length !== r.length) return false;
+    for (let colIndex = 0; colIndex < l.length; colIndex += 1) {
+      if (l[colIndex] !== r[colIndex]) return false;
+    }
+  }
+  return true;
+}
+
+async function validateTemplateCommitCandidateReplay_ACU(params: {
+  candidateChat: any[];
+  isolationKey: string;
+  targetMessageIndex: number;
+  beforeActiveState: TableDataObject_ACU;
+  beforeLifecycle: TableSheetLifecycleProjectionV2_ACU;
+  checkpoints: readonly TableSheetCheckpointV2_ACU[];
+  requestedChanges: readonly TemplateSheetChange_ACU[];
+  hideSheetKeys: ReadonlySet<string>;
+  revealSourceBySheetKey: ReadonlyMap<string, Sheet_ACU>;
+  guideData: unknown;
+}): Promise<string | null> {
+  const {
+    candidateChat,
+    isolationKey,
+    targetMessageIndex,
+    beforeActiveState,
+    beforeLifecycle,
+    checkpoints,
+    requestedChanges,
+    hideSheetKeys,
+    revealSourceBySheetKey,
+    guideData,
+  } = params;
+
+  let candidateReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>>;
+  try {
+    candidateReplay = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
+      maxMessageIndex: targetMessageIndex,
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `保存前候选回放校验失败：回放候选提交时发生异常（${message}），本次未写入。`;
+  }
+  if (!candidateReplay || !isObjectRecord_ACU(candidateReplay.data)) {
+    return '保存前候选回放校验失败：无法回放本次提交后的表格状态，本次未写入。';
+  }
+
+  type ExpectedActiveEntry = {
+    name: string;
+    kind: 'unchanged' | 'introduction' | 'reveal' | 'rebase' | 'operations';
+    beforeSheet?: Sheet_ACU;
+    requiredRowIds: Set<string>;
+  };
+  const expectedActive = new Map<string, ExpectedActiveEntry>();
+  for (const [key, rawSheet] of Object.entries(beforeActiveState)) {
+    if (!key.startsWith('sheet_') || !isObjectRecord_ACU(rawSheet)) continue;
+    if (hideSheetKeys.has(key)) continue;
+    const sheet = rawSheet as Sheet_ACU;
+    expectedActive.set(key, {
+      name: String(sheet.name || ''),
+      kind: 'unchanged',
+      beforeSheet: sheet,
+      requiredRowIds: collectSheetRowIdSetForCandidateCheck_ACU(sheet),
+    });
+  }
+
+  for (const change of requestedChanges) {
+    if (change.kind !== 'operations') continue;
+    const beforeSheet = isObjectRecord_ACU(beforeActiveState[change.sheetKey])
+      ? (beforeActiveState[change.sheetKey] as Sheet_ACU)
+      : undefined;
+    let expectedName = String(change.targetSheetData?.name || beforeSheet?.name || '');
+    let hasRowMutatingOperation = false;
+    for (const op of change.operations) {
+      if (!isObjectRecord_ACU(op)) continue;
+      const opKind = String((op as { kind?: unknown }).kind || '');
+      if (opKind === 'meta_update' && isObjectRecord_ACU((op as any).meta) && typeof (op as any).meta.name === 'string') {
+        expectedName = (op as any).meta.name;
+      } else if (opKind === 'sheet_replace' && isObjectRecord_ACU((op as any).sheet) && typeof (op as any).sheet.name === 'string') {
+        expectedName = (op as any).sheet.name;
+        hasRowMutatingOperation = true;
+      } else if (opKind !== 'meta_update' && opKind !== 'sheet_schema_migrate') {
+        hasRowMutatingOperation = true;
+      }
+    }
+    const requiredRowIds = hasRowMutatingOperation
+      ? collectSheetRowIdSetForCandidateCheck_ACU(change.targetSheetData)
+      : collectSheetRowIdSetForCandidateCheck_ACU(beforeSheet);
+    expectedActive.set(change.sheetKey, {
+      name: expectedName,
+      kind: 'operations',
+      beforeSheet,
+      requiredRowIds,
+    });
+  }
+
+  const restoredHiddenKeys = new Set<string>();
+  for (const cp of checkpoints) {
+    if (cp.timeline?.kind === 'sheet_hide') continue;
+    if (!cp.sheetKey.startsWith('sheet_') || !isObjectRecord_ACU(cp.data)) continue;
+    const beforeSheet = isObjectRecord_ACU(beforeActiveState[cp.sheetKey])
+      ? (beforeActiveState[cp.sheetKey] as Sheet_ACU)
+      : undefined;
+    const kind: ExpectedActiveEntry['kind'] = cp.timeline?.kind === 'sheet_introduction'
+      ? 'introduction'
+      : cp.timeline?.kind === 'sheet_reveal'
+        ? 'reveal'
+        : 'rebase';
+    if (kind === 'reveal') restoredHiddenKeys.add(cp.sheetKey);
+    const requiredRowIds = new Set<string>();
+    for (const id of collectSheetRowIdSetForCandidateCheck_ACU(cp.data)) requiredRowIds.add(id);
+    if (kind === 'reveal') {
+      for (const id of collectSheetRowIdSetForCandidateCheck_ACU(revealSourceBySheetKey.get(cp.sheetKey))) {
+        requiredRowIds.add(id);
+      }
+    } else if (kind === 'rebase') {
+      for (const id of collectSheetRowIdSetForCandidateCheck_ACU(beforeSheet)) {
+        requiredRowIds.add(id);
+      }
+    }
+    expectedActive.set(cp.sheetKey, {
+      name: String(cp.data.name || ''),
+      kind,
+      beforeSheet,
+      requiredRowIds,
+    });
+  }
+
+  const actualData = candidateReplay.data as Record<string, unknown>;
+  const actualKeys = Object.keys(actualData)
+    .filter(key => key.startsWith('sheet_') && isObjectRecord_ACU(actualData[key]))
+    .sort();
+  const actualKeySet = new Set(actualKeys);
+  const expectedKeys = [...expectedActive.keys()].sort();
+
+  for (const key of expectedKeys) {
+    const exp = expectedActive.get(key)!;
+    if (!actualKeySet.has(key)) {
+      const displayName = exp.name || resolveSheetDisplayNameForError_ACU(key, undefined, guideData);
+      return `保存前候选回放校验失败：表「${displayName}」(${key}) 在回放结果中缺失，本次未写入。`;
+    }
+  }
+  for (const key of actualKeys) {
+    if (!expectedActive.has(key)) {
+      const actualSheet = actualData[key] as Sheet_ACU;
+      const displayName = String(actualSheet.name || '') || resolveSheetDisplayNameForError_ACU(key, actualSheet, guideData);
+      return `保存前候选回放校验失败：表「${displayName}」(${key}) 不应在回放结果中出现，本次未写入。`;
+    }
+  }
+
+  for (const key of expectedKeys) {
+    const exp = expectedActive.get(key)!;
+    const actualSheet = actualData[key] as Sheet_ACU;
+    const displayName = exp.name || resolveSheetDisplayNameForError_ACU(key, actualSheet, guideData);
+    if (canonicalizeDisplayName_ACU(actualSheet.name) !== canonicalizeDisplayName_ACU(exp.name)) {
+      return `保存前候选回放校验失败：表「${displayName}」(${key}) 回放后的名称为「${actualSheet.name || ''}」，与预期不一致，本次未写入。`;
+    }
+    if (exp.kind === 'unchanged') {
+      if (!areSheetContentRowsEqualForCandidateCheck_ACU(actualSheet, exp.beforeSheet)) {
+        return `保存前候选回放校验失败：未改动表「${displayName}」(${key}) 的数据在回放后发生变化，本次未写入。`;
+      }
+    } else if (exp.requiredRowIds.size > 0) {
+      const actualRowIds = collectSheetRowIdSetForCandidateCheck_ACU(actualSheet);
+      const missingRowIds = [...exp.requiredRowIds].filter(id => !actualRowIds.has(id));
+      if (missingRowIds.length > 0) {
+        return `保存前候选回放校验失败：表「${displayName}」(${key}) 在回放后丢失数据行（缺失 row_id：${missingRowIds.slice(0, 5).join(', ')}），本次未写入。`;
+      }
+    }
+  }
+
+  const postLifecycle = deriveSheetLifecycleFromFramesV2_ACU(candidateChat, isolationKey, {
+    maxMessageIndex: targetMessageIndex,
+  });
+  for (const hiddenKey of beforeLifecycle.hiddenSheetKeys) {
+    if (restoredHiddenKeys.has(hiddenKey)) continue;
+    const beforeEntry = beforeLifecycle.statusBySheetKey[hiddenKey];
+    const postEntry = postLifecycle.statusBySheetKey[hiddenKey];
+    const displayName = String(beforeEntry?.restoreSourceData?.name || '')
+      || resolveSheetDisplayNameForError_ACU(hiddenKey, beforeEntry?.restoreSourceData, guideData);
+    if (postEntry?.status !== 'hidden') {
+      return `保存前候选回放校验失败：原有隐藏表「${displayName}」(${hiddenKey}) 未保留在隐藏列表中，本次未写入。`;
+    }
+    if (beforeEntry?.restoreSourceData) {
+      if (!postEntry.restoreSourceData
+        || canonicalizeDisplayName_ACU(postEntry.restoreSourceData.name) !== canonicalizeDisplayName_ACU(beforeEntry.restoreSourceData.name)
+        || !areSheetContentRowsEqualForCandidateCheck_ACU(postEntry.restoreSourceData, beforeEntry.restoreSourceData)) {
+        return `保存前候选回放校验失败：原有隐藏表「${displayName}」(${hiddenKey}) 的隐藏数据在回放后发生变化，本次未写入。`;
+      }
+    }
+  }
+  for (const hiddenKey of hideSheetKeys) {
+    const postEntry = postLifecycle.statusBySheetKey[hiddenKey];
+    const beforeSheet = isObjectRecord_ACU(beforeActiveState[hiddenKey])
+      ? (beforeActiveState[hiddenKey] as Sheet_ACU)
+      : undefined;
+    const displayName = String(beforeSheet?.name || '')
+      || resolveSheetDisplayNameForError_ACU(hiddenKey, beforeSheet, guideData);
+    if (postEntry?.status !== 'hidden') {
+      return `保存前候选回放校验失败：本次隐藏的表「${displayName}」(${hiddenKey}) 未正确留在隐藏列表中，本次未写入。`;
+    }
+    const beforeRowIds = collectSheetRowIdSetForCandidateCheck_ACU(beforeSheet);
+    if (beforeRowIds.size > 0) {
+      const hiddenRowIds = collectSheetRowIdSetForCandidateCheck_ACU(postEntry.restoreSourceData);
+      const missingRowIds = [...beforeRowIds].filter(id => !hiddenRowIds.has(id));
+      if (missingRowIds.length > 0) {
+        return `保存前候选回放校验失败：本次隐藏的表「${displayName}」(${hiddenKey}) 隐藏快照缺失数据行（缺失 row_id：${missingRowIds.slice(0, 5).join(', ')}），本次未写入。`;
+      }
+    }
+  }
+
+  return null;
+}
+
 export function getLatestTableStorageHeadRevisionV2_ACU(chat: any[] | null | undefined, isolationKey: string): string | null {
   if (!Array.isArray(chat) || chat.length === 0) return null;
   let headRevision: string | null = null;
@@ -5403,6 +5642,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     let primarySaveAttempted = false;
     let sharedStateMutated = false;
     let convergenceRootSnapshot: { message: any; hadIsolatedData: boolean; isolatedData: unknown } | null = null;
+    let convergenceRootOverride: { index: number; isolatedData: Record<string, any> } | null = null;
     let purgedMessageCount = 0;
     let hardDeleteCheckpointCreated = false;
     let rollbackMaterialCheckpoint: (() => void) | null = null;
@@ -5555,12 +5795,8 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         throw new Error(rootWrite.error);
       }
       if (latestFullCheckpoint.index !== target.index) {
-        // 根帧不在当前目标：把带锚点的 isolatedData 挂回真实根消息，随候选保存落盘。
-        const rootMessage = chat[latestFullCheckpoint.index];
-        convergenceRootSnapshot = { message: rootMessage, hadIsolatedData: Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_IsolatedData'), isolatedData: rootMessage.TavernDB_ACU_IsolatedData };
-        chat[latestFullCheckpoint.index].TavernDB_ACU_IsolatedData = rootIsolatedData;
-        // 根消息已实际修改：若后续（候选验证等）抛错，必须参与回滚还原。
-        sharedStateMutated = true;
+        // 根帧不在当前目标：先保留在内存候选覆写中，待候选回放核对通过后再与目标帧一起挂回真实消息。
+        convergenceRootOverride = { index: latestFullCheckpoint.index, isolatedData: rootIsolatedData };
       } else {
         // 根帧即目标帧：锚点已写入 frame（isolatedData 同一对象），无需额外挂回。
         isolatedData = rootIsolatedData;
@@ -5993,6 +6229,10 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // 所有异步准备完成后，在第一次内存写入前重新核验当前活动聊天与取消状态。
       assertTemplateCommitChatContext_ACU(chat, options);
       let persistedCheckpoints = checkpoints;
+      const candidateOverrides = new Map<number, unknown>([[target.index, isolatedData]]);
+      if (convergenceRootOverride) {
+        candidateOverrides.set(convergenceRootOverride.index, convergenceRootOverride.isolatedData);
+      }
       if (deletedSheetKeys.length > 0) {
         // data_replace 是完整历史状态，不能靠从旧 payload 局部删除 key 来伪造历史。
         // 最新楼层改写为删除后的完整 checkpoint，使更早的整库替换不再参与当前 replay。
@@ -6033,34 +6273,73 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         for (const message of candidateChat) {
           if (message && !message.is_user) purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys);
         }
+        if (convergenceRootOverride && candidateChat[convergenceRootOverride.index]) {
+          candidateChat[convergenceRootOverride.index].TavernDB_ACU_IsolatedData = convergenceRootOverride.isolatedData;
+        }
         candidateChat[target.index].TavernDB_ACU_IsolatedData = isolatedData;
         const candidateValidationError = await validateHardDeleteCandidate_ACU(
           candidateChat, isolationKey, target.index, deletedSheetKeys, terminalData,
         );
         assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
         if (candidateValidationError) throw new Error(candidateValidationError);
+        if (activeReplay.requiresCheckpointConvergence || activeReplay.compatibilityRepairs?.length) {
+          const convergenceError = await validateProvisionalConvergenceCandidate_ACU(
+            candidateChat,
+            isolationKey,
+            target.index,
+          );
+          if (convergenceError) throw new Error(convergenceError);
+          transactionContext.assertFresh?.('commitCurrentFloorTemplateChanges:before_convergence_save');
+        }
       } else {
         appendFrameSheetTimelineEvents_ACU(frame, checkpoints);
         if (entryOptions) appendMutationLogEntry_ACU(frame, entryOptions);
-      }
-      if (activeReplay.requiresCheckpointConvergence || activeReplay.compatibilityRepairs?.length) {
-        const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(
-          chat,
-          new Map([[target.index, isolatedData]]),
-        );
-        const candidateValidationError = await validateProvisionalConvergenceCandidate_ACU(
+
+        const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, candidateOverrides);
+        if (activeReplay.requiresCheckpointConvergence || activeReplay.compatibilityRepairs?.length) {
+          const convergenceError = await validateProvisionalConvergenceCandidate_ACU(
+            candidateChat,
+            isolationKey,
+            target.index,
+          );
+          assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
+          if (convergenceError) throw new Error(convergenceError);
+          transactionContext.assertFresh?.('commitCurrentFloorTemplateChanges:before_convergence_save');
+        }
+        const revealSourceBySheetKey = new Map<string, Sheet_ACU>();
+        for (const [requestedKey, sourceSheet] of revealDataBySheet) {
+          const resolvedKey = revealKeyBySheet.get(requestedKey) ?? requestedKey;
+          revealSourceBySheetKey.set(resolvedKey, sourceSheet);
+        }
+        const candidateReplayCheckError = await validateTemplateCommitCandidateReplay_ACU({
           candidateChat,
           isolationKey,
-          target.index,
-        );
-        if (candidateValidationError) throw new Error(candidateValidationError);
-        transactionContext.assertFresh?.('commitCurrentFloorTemplateChanges:before_convergence_save');
+          targetMessageIndex: target.index,
+          beforeActiveState: activeReplayState,
+          beforeLifecycle: lifecycle,
+          checkpoints,
+          requestedChanges,
+          hideSheetKeys,
+          revealSourceBySheetKey,
+          guideData: options.guideData,
+        });
+        assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
+        if (candidateReplayCheckError) throw new Error(candidateReplayCheckError);
       }
       assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       const swipeBeforeChat = chat.map(message => (message && typeof message === 'object'
         ? { ...message, TavernDB_ACU_IsolatedData: cloneOptionalJson_ACU(message.TavernDB_ACU_IsolatedData) }
         : message));
       sharedStateMutated = true;
+      if (convergenceRootOverride) {
+        const rootMessage = chat[convergenceRootOverride.index];
+        convergenceRootSnapshot = {
+          message: rootMessage,
+          hadIsolatedData: Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_IsolatedData'),
+          isolatedData: rootMessage.TavernDB_ACU_IsolatedData,
+        };
+        rootMessage.TavernDB_ACU_IsolatedData = convergenceRootOverride.isolatedData;
+      }
       purgedMessageCount = deletedSheetKeys.length === 0 ? 0 : messageSnapshots.reduce((count, snapshot) => (
         purgeSheetKeysFromMessage_ACU(snapshot.message, deletedSheetKeys) ? count + 1 : count
       ), 0);

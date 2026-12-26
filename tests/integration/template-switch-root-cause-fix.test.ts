@@ -21,7 +21,30 @@ const mocks = vi.hoisted(() => ({
   guideContainer: null as any,
   globalTemplateStr: '{}',
   configStore: {} as Record<string, string>,
+  candidateReplayTap: null as null | ((result: any) => any),
+  candidateLifecycleTap: null as null | ((result: any, chatArg: any) => any),
 }));
+
+vi.mock('../../src/service/table/storage-frame-v2-replay', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/table/storage-frame-v2-replay')>();
+  return {
+    ...actual,
+    loadTableStateFromFramesV2Detailed_ACU: async (...args: any[]) => {
+      const result = await (actual.loadTableStateFromFramesV2Detailed_ACU as any)(...args);
+      if (args[2]?.skipSnapshotCache === true && typeof mocks.candidateReplayTap === 'function') {
+        return mocks.candidateReplayTap(result);
+      }
+      return result;
+    },
+    deriveSheetLifecycleFromFramesV2_ACU: (...args: any[]) => {
+      const result = (actual.deriveSheetLifecycleFromFramesV2_ACU as any)(...args);
+      if (typeof mocks.candidateLifecycleTap === 'function') {
+        return mocks.candidateLifecycleTap(result, args[0]);
+      }
+      return result;
+    },
+  };
+});
 
 vi.mock('../../src/shared/host-api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/shared/host-api')>();
@@ -230,6 +253,8 @@ function resetState(storageMode: StorageMode = 'native') {
   mocks.scopeContainer = null;
   mocks.guideContainer = null;
   mocks.globalTemplateStr = '{}';
+  mocks.candidateReplayTap = null;
+  mocks.candidateLifecycleTap = null;
   for (const key of Object.keys(mocks.configStore)) delete mocks.configStore[key];
   stateManager._set_currentChatFileIdentifier_ACU(mocks.chatIdentifier);
   stateManager.settings_ACU.dataIsolationEnabled = false;
@@ -970,8 +995,396 @@ describe('扩展组合、兼容与核对护栏', () => {
     expect(deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '').hiddenSheetKeys).toEqual([kRole]);
   });
 
-  // 注：B 项保存前候选回放核对因需经理授权修改 tests/service/table/storage-frame-v2-persist.test.ts:4211/4235 旧断言暂未合入，
-  // B5.3 核对用例待 B 合入时一并启用（本轮已单测验证 B 启用时可精准拦截）。
+  it.each<StorageMode>(['native', 'sqlite'])('B 必测：operations + hide + 同名 introduction 混用不得保存成功却少表（被拦且零写入）[%s]', async (storageMode) => {
+    resetState(storageMode);
+    mocks.chat.push(makeAiMsg({
+      checkpoint: {
+        kind: 'full',
+        createdAt: 10,
+        reason: 'init',
+        data: makeTemplate({
+          sheet_old_a: makeSheet('sheet_old_a', '甲表', [['1', '旧甲', 'old']], { storageMode }),
+          sheet_bag: makeSheet('sheet_bag', '背包', [['1', '水', '1']], { storageMode }),
+        }),
+      },
+    }, 'AI 0'), makeAiMsg(undefined, 'AI 1'));
+
+    mocks.scopeContainer = { existing: 'scope_before' };
+    mocks.guideContainer = { existing: 'guide_before' };
+    const chatBefore = JSON.stringify(mocks.chat);
+    const scopeBefore = JSON.stringify(mocks.scopeContainer);
+    const guideBefore = JSON.stringify(mocks.guideContainer);
+
+    const base = (await coldReplay()).data;
+    const updatedBag = makeSheet('sheet_bag', '背包', [['1', '水', '1']], { orderNo: 9, storageMode });
+    const newA = makeSheet('sheet_new_a', '甲表', [['1', '新甲', 'new']], { storageMode });
+    const res = await commitCurrentFloorTemplateChanges_ACU({
+      guideData: makeTemplate({ sheet_bag: updatedBag, sheet_new_a: newA }),
+      storageMode,
+      targetMessageIndex: 1,
+      syncTemplateScope: true,
+      templateSource: makeTemplate({ sheet_bag: updatedBag, sheet_new_a: newA }),
+      sheetChanges: [
+        { kind: 'hide', sheetKey: 'sheet_old_a', sheetData: base.sheet_old_a },
+        { kind: 'introduction', sheetKey: 'sheet_new_a', sheetData: newA, excludedHiddenSheetKeys: ['sheet_old_a'] },
+        {
+          kind: 'operations',
+          sheetKey: 'sheet_bag',
+          targetSheetData: updatedBag,
+          operations: [{ kind: 'meta_update', sheetKey: 'sheet_bag', meta: { orderNo: 9 } }],
+        },
+      ],
+    });
+
+    expect(res.saved).toBe(false);
+    expect(res.error || '').toContain('甲表');
+    expect(res.error || '').toContain('未写入');
+    expect(res.error || '').not.toContain('终止');
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(mocks.chat)).toBe(chatBefore);
+    expect(JSON.stringify(mocks.scopeContainer)).toBe(scopeBefore);
+    expect(JSON.stringify(mocks.guideContainer)).toBe(guideBefore);
+  });
+
+  describe.each<StorageMode>(['native', 'sqlite'])('B 必测：人为故障拦截与零副作用 [%s]', (storageMode) => {
+    const setupBase = () => {
+      resetState(storageMode);
+      mocks.chat.push(makeAiMsg({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 10,
+          reason: 'init',
+          data: makeTemplate({
+            sheet_hero: makeSheet('sheet_hero', '英雄表', [['1', '亚瑟', '骑士']], { orderNo: 0, storageMode }),
+            sheet_bag: makeSheet('sheet_bag', '背包', [['1', '药水', 'x1']], { orderNo: 1, storageMode }),
+          }),
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 11,
+            reason: 'schema_change',
+            sheetKey: 'sheet_hidden_note',
+            data: makeSheet('sheet_hidden_note', '隐藏笔记', [['1', '秘密', 's1']], { storageMode }),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }, 'AI 0'), makeAiMsg(undefined, 'AI 1'));
+      mocks.scopeContainer = { mark: 'scope_init' };
+      mocks.guideContainer = { mark: 'guide_init' };
+    };
+
+    const runRenameCommit = async (useExistingCache = false) => {
+      const base = useExistingCache
+        ? (await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', { updateRuntimeState: false }))!.data
+        : (await coldReplay()).data;
+      const renamedHero = JSON.parse(JSON.stringify(base.sheet_hero));
+      renamedHero.name = '主角表';
+      if (storageMode === 'sqlite') renamedHero.sourceData.ddl = generateDDL(renamedHero, 'sheet_hero');
+      const guide = makeTemplate({ sheet_hero: renamedHero, sheet_bag: base.sheet_bag });
+      return commitCurrentFloorTemplateChanges_ACU({
+        guideData: guide,
+        storageMode,
+        targetMessageIndex: 1,
+        syncTemplateScope: true,
+        templateSource: guide,
+        sheetChanges: [{ kind: 'rebase', sheetKey: 'sheet_hero', sheetData: renamedHero }],
+      });
+    };
+
+    it('人为少一张表 → 拒绝保存、零变化、不调用保存', async () => {
+      setupBase();
+      const chatBefore = JSON.stringify(mocks.chat);
+      const scopeBefore = JSON.stringify(mocks.scopeContainer);
+      const guideBefore = JSON.stringify(mocks.guideContainer);
+      mocks.candidateReplayTap = (result) => {
+        const cloned = JSON.parse(JSON.stringify(result));
+        delete cloned.data.sheet_bag;
+        return cloned;
+      };
+      const res = await runRenameCommit(true);
+      expect(res.saved).toBe(false);
+      expect(res.error || '').toContain('背包');
+      expect(res.error || '').toContain('未写入');
+      expect(res.error || '').not.toContain('终止');
+      expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(mocks.chat)).toBe(chatBefore);
+      expect(JSON.stringify(mocks.scopeContainer)).toBe(scopeBefore);
+      expect(JSON.stringify(mocks.guideContainer)).toBe(guideBefore);
+    });
+
+    it('人为错名 → 拒绝保存、零变化、不调用保存', async () => {
+      setupBase();
+      const chatBefore = JSON.stringify(mocks.chat);
+      const scopeBefore = JSON.stringify(mocks.scopeContainer);
+      const guideBefore = JSON.stringify(mocks.guideContainer);
+      mocks.candidateReplayTap = (result) => {
+        const cloned = JSON.parse(JSON.stringify(result));
+        cloned.data.sheet_hero.name = '被篡改的表名';
+        return cloned;
+      };
+      const res = await runRenameCommit();
+      expect(res.saved).toBe(false);
+      expect(res.error || '').toContain('主角表');
+      expect(res.error || '').toContain('未写入');
+      expect(res.error || '').not.toContain('终止');
+      expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(mocks.chat)).toBe(chatBefore);
+      expect(JSON.stringify(mocks.scopeContainer)).toBe(scopeBefore);
+      expect(JSON.stringify(mocks.guideContainer)).toBe(guideBefore);
+    });
+
+    it('人为丢行 → 拒绝保存、零变化、不调用保存', async () => {
+      setupBase();
+      const chatBefore = JSON.stringify(mocks.chat);
+      const scopeBefore = JSON.stringify(mocks.scopeContainer);
+      const guideBefore = JSON.stringify(mocks.guideContainer);
+      mocks.candidateReplayTap = (result) => {
+        const cloned = JSON.parse(JSON.stringify(result));
+        cloned.data.sheet_hero.content = [cloned.data.sheet_hero.content[0]];
+        return cloned;
+      };
+      const res = await runRenameCommit();
+      expect(res.saved).toBe(false);
+      expect(res.error || '').toContain('主角表');
+      expect(res.error || '').toContain('未写入');
+      expect(res.error || '').not.toContain('终止');
+      expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(mocks.chat)).toBe(chatBefore);
+      expect(JSON.stringify(mocks.scopeContainer)).toBe(scopeBefore);
+      expect(JSON.stringify(mocks.guideContainer)).toBe(guideBefore);
+    });
+
+    it('人为隐藏表丢失 → 拒绝保存、零变化、不调用保存', async () => {
+      setupBase();
+      const chatBefore = JSON.stringify(mocks.chat);
+      const scopeBefore = JSON.stringify(mocks.scopeContainer);
+      const guideBefore = JSON.stringify(mocks.guideContainer);
+      mocks.candidateLifecycleTap = (result, chatArg) => {
+        if (chatArg === mocks.chat) return result;
+        const cloned = JSON.parse(JSON.stringify(result));
+        cloned.hiddenSheetKeys = [];
+        delete cloned.statusBySheetKey.sheet_hidden_note;
+        return cloned;
+      };
+      const res = await runRenameCommit();
+      expect(res.saved).toBe(false);
+      expect(res.error || '').toContain('隐藏笔记');
+      expect(res.error || '').toContain('未写入');
+      expect(res.error || '').not.toContain('终止');
+      expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(mocks.chat)).toBe(chatBefore);
+      expect(JSON.stringify(mocks.scopeContainer)).toBe(scopeBefore);
+      expect(JSON.stringify(mocks.guideContainer)).toBe(guideBefore);
+    });
+
+    it('候选回放前后：真实聊天、运行时状态和回放缓存均不变', async () => {
+      setupBase();
+      // 预热真实聊天回放缓存与运行时状态
+      const warm = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', { updateRuntimeState: false });
+      expect(warm).not.toBeNull();
+      const runtimeBefore = JSON.stringify(stateManager.independentTableStates_ACU);
+      const chatBefore = JSON.stringify(mocks.chat);
+
+      mocks.candidateReplayTap = (result) => {
+        const cloned = JSON.parse(JSON.stringify(result));
+        delete cloned.data.sheet_bag;
+        return cloned;
+      };
+      const res = await runRenameCommit(true);
+      expect(res.saved).toBe(false);
+      expect(JSON.stringify(mocks.chat)).toBe(chatBefore);
+      expect(JSON.stringify(stateManager.independentTableStates_ACU)).toBe(runtimeBefore);
+
+      // 真实聊天回放缓存仍完整命中，未被候选回放污染或清空
+      mocks.candidateReplayTap = null;
+      const afterHit = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', { updateRuntimeState: false });
+      expect(afterHit?.metrics?.replayReuseCount).toBe(1);
+    });
+  });
+
+  describe.each<StorageMode>(['native', 'sqlite'])('B 必测：旧历史兼容不新增误拦 [%s]', (storageMode) => {
+    it('旧历史含同名不同键归并：仍可正常保存', async () => {
+      resetState(storageMode);
+      mocks.chat.push(makeAiMsg({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 10,
+          reason: 'init',
+          data: makeTemplate({
+            sheet_legacy_bag: makeSheet('sheet_legacy_bag', '背包', [['1', '旧药水', 'x1']], { orderNo: 0, storageMode }),
+            sheet_bag: makeSheet('sheet_bag', '背包', [['2', '新药水', 'x2']], { orderNo: 1, storageMode }),
+          }),
+        },
+      }, 'AI 0'), makeAiMsg(undefined, 'AI 1'));
+
+      const res = await switchTemplate(makeTemplate({
+        sheet_bag: makeSheet('sheet_bag', '背包', [], { headers: ['row_id', '名称', '详情', '备注'], orderNo: 0, storageMode }),
+      }), 'compat_same_name_merge');
+      expect(res.saved).toBe(true);
+      const rep = await coldReplay();
+      const bagKey = Object.keys(rep.data).find(k => k.startsWith('sheet_') && rep.data[k]?.name === '背包')!;
+      expect(rep.data[bagKey].content.slice(1).map((r: any) => r[0]).sort()).toEqual(['1', '2']);
+    });
+
+    it('旧历史含行标识修补（缺失/空 row_id）：仍可正常保存', async () => {
+      resetState(storageMode);
+      mocks.chat.push(makeAiMsg({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 10,
+          reason: 'init',
+          data: makeTemplate({
+            sheet_bag: makeSheet('sheet_bag', '背包', [['', '无ID药水', 'x1'], ['2', '干粮', 'x2']], { orderNo: 0, storageMode }),
+          }),
+        },
+      }, 'AI 0'), makeAiMsg(undefined, 'AI 1'));
+
+      const res = await switchTemplate(makeTemplate({
+        sheet_bag: makeSheet('sheet_bag', '行囊', [], { tableAliases: ['背包'], orderNo: 0, storageMode }),
+      }), 'compat_row_id_repair');
+      expect(res.saved).toBe(true);
+      const rep = await coldReplay();
+      expect(rep.data.sheet_bag?.name).toBe('行囊');
+      expect(rep.data.sheet_bag?.content.slice(1).length).toBeGreaterThanOrEqual(2);
+    });
+
+    it('旧历史含收敛补锚（provisional temporary_sheet_anchor）：仍可正常收敛并保存', async () => {
+      resetState(storageMode);
+      const bagSheet = makeSheet('sheet_bag', '背包', [['1', '药水', 'x1']], { orderNo: 0, storageMode });
+      const taskSheet = makeSheet('sheet_task', '任务表', [], { orderNo: 1, storageMode });
+      const tpl = makeTemplate({ sheet_bag: makeSheet('sheet_bag', '背包', [], { orderNo: 0, storageMode }), sheet_task: taskSheet });
+      mocks.globalTemplateStr = JSON.stringify(tpl);
+
+      const tableName = storageMode === 'sqlite' ? (parseDDLTableName(taskSheet.sourceData.ddl) || 'renwubiao') : 'renwubiao';
+      const cols = storageMode === 'sqlite' ? parseDDLColumnNames(taskSheet.sourceData.ddl) : ['row_id', '名称', '详情'];
+      mocks.chat.push(
+        makeAiMsg({
+          checkpoint: {
+            kind: 'full',
+            createdAt: 10,
+            reason: 'init',
+            data: makeTemplate({ sheet_bag: bagSheet }),
+          },
+        }, 'AI 0'),
+        makeAiMsg({
+          logEntries: [{
+            seq: 1,
+            entryId: 'e_anchor',
+            createdAt: 15,
+            source: 'manual_fill',
+            targetMessageIndex: 1,
+            aiFloor: 2,
+            filledSheetKeys: ['sheet_task'],
+            changedSheetKeys: ['sheet_task'],
+            groupKeys: [],
+            operations: [{
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_task',
+              tableName,
+              reason: 'system',
+              statements: [`INSERT INTO ${tableName} (${cols.join(', ')}) VALUES (1, '补锚任务', 'ok')`],
+            }],
+          }],
+        }, 'AI 1'),
+        makeAiMsg(undefined, 'AI 2'),
+      );
+
+      const res = await switchTemplate(makeTemplate({
+        sheet_bag: makeSheet('sheet_bag', '背包', [], { headers: ['row_id', '名称', '详情', '重量'], orderNo: 0, storageMode }),
+        sheet_task: taskSheet,
+      }), 'compat_convergence');
+      expect(res.saved).toBe(true);
+      const rep = await coldReplay();
+      expect(rep.data.sheet_task?.content.slice(1).map((r: any) => r[0])).toEqual(['1']);
+      expect(rep.data.sheet_bag?.content[0]).toEqual(['row_id', '名称', '详情', '重量']);
+    });
+
+    it('旧历史含过渡根（spv79TransitionCheckpoint）：仍可正常保存', async () => {
+      resetState(storageMode);
+      const transitionData = makeTemplate({
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '过渡药水', 'x1']], { orderNo: 0, storageMode }),
+      });
+      mocks.chat.push({
+        is_user: false,
+        mes: 'AI 0',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            spv79TransitionCheckpoint: {
+              version: 1,
+              kind: 'spv79_duplicate_row_id_transition',
+              createdAt: 10,
+              cutoff: { messageIndex: 0, seq: 0, operationIndex: 0 },
+              data: transitionData,
+            },
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', createdAt: 5, reason: 'init', data: transitionData },
+              logEntries: [],
+            },
+          },
+        },
+      }, makeAiMsg(undefined, 'AI 1'));
+
+      const res = await switchTemplate(makeTemplate({
+        sheet_bag: makeSheet('sheet_bag', '储物袋', [], { tableAliases: ['背包'], orderNo: 0, storageMode }),
+      }), 'compat_transition_root');
+      expect(res.saved).toBe(true);
+      const rep = await coldReplay();
+      expect(rep.data.sheet_bag?.name).toBe('储物袋');
+      expect(rep.data.sheet_bag?.content.slice(1)).toEqual([['1', '过渡药水', 'x1']]);
+    });
+
+    it('旧历史含隐藏表缺恢复数据：仍可正常保存', async () => {
+      resetState(storageMode);
+      mocks.chat.push(makeAiMsg({
+        checkpoint: {
+          kind: 'full',
+          createdAt: 10,
+          reason: 'init',
+          data: makeTemplate({
+            sheet_bag: makeSheet('sheet_bag', '背包', [['1', '水', 'x1']], { orderNo: 0, storageMode }),
+          }),
+        },
+        sheetTimelineEvents: [{
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full',
+            createdAt: 11,
+            reason: 'schema_change',
+            sheetKey: 'sheet_missing_restore',
+            // 故意省略 restoreSourceData 的典型旧隐藏表（无 data / 无数据行）
+            data: makeSheet('sheet_missing_restore', '旧空隐表', [], { storageMode }),
+            timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        }],
+      }, 'AI 0'), makeAiMsg(undefined, 'AI 1'));
+      // 模拟生命周期缺少 restoreSourceData（例如早期历史无有效 restoreSourceData）
+      const origTap = mocks.candidateLifecycleTap;
+      mocks.candidateLifecycleTap = (result) => {
+        const entry = result.statusBySheetKey?.sheet_missing_restore;
+        if (entry?.status === 'hidden') delete entry.restoreSourceData;
+        return result;
+      };
+      try {
+        const base = (await coldReplay()).data;
+        const renamedBag = JSON.parse(JSON.stringify(base.sheet_bag));
+        renamedBag.name = '行囊';
+        if (storageMode === 'sqlite') renamedBag.sourceData.ddl = generateDDL(renamedBag, 'sheet_bag');
+        const res = await commitCurrentFloorTemplateChanges_ACU({
+          guideData: makeTemplate({ sheet_bag: renamedBag }),
+          storageMode,
+          targetMessageIndex: 1,
+          sheetChanges: [{ kind: 'rebase', sheetKey: 'sheet_bag', sheetData: renamedBag }],
+        });
+        expect(res.saved).toBe(true);
+      } finally {
+        mocks.candidateLifecycleTap = origTap;
+      }
+    });
+  });
 
   it('目标表自己有坏记录时仍被拦截且零写入', async () => {
     resetState('sqlite');
