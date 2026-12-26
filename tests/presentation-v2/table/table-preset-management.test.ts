@@ -403,4 +403,33 @@ describe('useTablePresetManagement', () => {
       text: '全局模板当前只读（配置读取未就绪）。',
     });
   });
+
+  it('设为全局默认（setAsDefault）产生旧记录备份提示时向 toast.info 传 alwaysShowContent: true', async () => {
+    const {
+      management,
+      applyTemplatePresetToCurrent,
+    } = await importManagement();
+    const { useToastStore, __resetToastStoreForTests } = await import('../../../src/presentation-v2/stores/toast-store');
+    const toast = useToastStore();
+    const infoSpy = vi.spyOn(toast, 'info');
+
+    const archiveText = '有 1 条旧记录读不出，已留备份。';
+    applyTemplatePresetToCurrent.mockImplementationOnce(async (_name: string, opts: any) => {
+      opts.rewriteState.rewriteUsed = true;
+      opts.rewriteState.rewriteKind = 'current_table_archive';
+      opts.rewriteState.unreadableOldRecordCount = 1;
+      opts.rewriteState.unreadableNotice = archiveText;
+      return { saved: true, presetName: 'global-B' };
+    });
+
+    await management.setAsDefault('global-B');
+
+    expect(applyTemplatePresetToCurrent).toHaveBeenCalledTimes(1);
+    expect(infoSpy).toHaveBeenCalledWith(archiveText, {
+      muteable: false,
+      durationMs: 6000,
+      alwaysShowContent: true,
+    });
+    __resetToastStoreForTests();
+  });
 });

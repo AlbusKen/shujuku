@@ -1263,7 +1263,7 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
           { muteable: false },
         );
         flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-          toastStore.info(notice, { muteable: false, durationMs: 6000 });
+          toastStore.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
         });
         return true;
       };
@@ -1785,7 +1785,7 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
             : `模板/结构已保存到当前聊天${scopeOnlyMessage}。`,
         { muteable: false });
       flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-        toastStore.info(notice, { muteable: false, durationMs: 6000 });
+        toastStore.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       });
       return true;
     });
@@ -1912,7 +1912,7 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
       if (globalTemplateResult.status === 'saved') {
         toastStore.success(`模板/结构已保存到全局预设：${globalTemplateResult.presetName}。`, { muteable: false });
         flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-          toastStore.info(notice, { muteable: false, durationMs: 6000 });
+          toastStore.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
         });
       } else {
         toastStore.info('全局模板无变化。', { muteable: false });

@@ -2363,6 +2363,7 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
       expect(store.lastSavedTarget).toBe('template-global');
       const archiveNotices = toastMock.info.mock.calls.filter(call => String(call[0] || '').includes('有 2 条旧记录读不出，已留备份'));
       expect(archiveNotices).toHaveLength(1);
+      expect(archiveNotices[0]?.[1]).toEqual({ muteable: false, durationMs: 6000, alwaysShowContent: true });
     });
 
     it('saveTemplateToGlobal 在命名输入 / 覆盖确认 / 应用模板 / 重载 / 刷新后切聊，均不得向新聊天写锁、重载、刷新或标记已保存', async () => {

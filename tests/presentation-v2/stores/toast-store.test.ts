@@ -192,4 +192,39 @@ describe("toast-store", () => {
     expect(errorLogs.some((entry) => entry.message.includes("SILENT_ERR_CODE") && entry.message.includes("操作失败"))).toBe(true);
     logBuffer._resetForTesting();
   });
+
+  it("alwaysShowContent 仅在显式传 true 时透传给 notice-hub，普通提示不带该字段", async () => {
+    const { store } = await freshStore();
+    const hub = await import("../../../src/shared/notice-hub");
+    hub.__resetNoticeHubForTests_ACU();
+
+    store.info("有 1 条旧记录读不出，已留备份。", { muteable: false, durationMs: 6000, alwaysShowContent: true });
+    store.info("普通提示");
+
+    const [alwaysShow, ordinary] = hub.getNoticeHubSnapshot_ACU().notices;
+    expect(alwaysShow).toMatchObject({
+      kind: "info",
+      text: "有 1 条旧记录读不出，已留备份。",
+      alwaysShowContent: true,
+    });
+    expect(ordinary.text).toBe("普通提示");
+    expect("alwaysShowContent" in ordinary).toBe(false);
+  });
+
+  it("静默模式下带 alwaysShowContent: true 的提示仍不弹出也不入队", async () => {
+    const { store } = await freshStore();
+    const hub = await import("../../../src/shared/notice-hub");
+    hub.__resetNoticeHubForTests_ACU();
+    hub.configureNoticeHub_ACU({ isSilent: () => true });
+
+    const id = store.info("有 1 条旧记录读不出，已留备份。", {
+      muteable: false,
+      durationMs: 6000,
+      alwaysShowContent: true,
+    });
+
+    expect(id).toBeNull();
+    expect(store.items).toHaveLength(0);
+    expect(hub.getNoticeHubSnapshot_ACU().notices).toHaveLength(0);
+  });
 });

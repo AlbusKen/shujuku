@@ -602,7 +602,7 @@ export function useManualUpdate(): ManualUpdateState {
         );
       }
       if (result.success && result.currentTableArchiveNotice) {
-        toast.info(result.currentTableArchiveNotice, { muteable: false, durationMs: 6000 });
+        toast.info(result.currentTableArchiveNotice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       }
     } catch (error: any) {
       logError_ACU('[ACU-V2] runManualUpdate failed', error);
@@ -793,7 +793,7 @@ export function useManualUpdate(): ManualUpdateState {
         finishToast('error', msg, result.diagnosticCode);
       }
       if (result.success && result.currentTableArchiveNotice) {
-        toast.info(result.currentTableArchiveNotice, { muteable: false, durationMs: 6000 });
+        toast.info(result.currentTableArchiveNotice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       }
     } catch (error) {
       logError_ACU('[ACU-V2] runManualCatchUp failed', error);

@@ -155,7 +155,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
   if (result.alreadyFollowing) {
     toast.info('当前聊天已跟随全局模板，无需清除覆盖。');
     flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-      toast.info(notice, { muteable: false, durationMs: 6000 });
+      toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
     });
     return true;
   }
@@ -166,7 +166,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
     toast.success('已清除聊天模板覆盖，当前聊天跟随全局模板。', { muteable: false });
   }
   flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-    toast.info(notice, { muteable: false, durationMs: 6000 });
+    toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
   });
   return true;
 }

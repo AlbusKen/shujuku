@@ -297,4 +297,46 @@ describe('NoticeBubble 错误诊断与交互', () => {
     expect(detail!.style.display).toBe('none');
     expect(detail!.textContent).toContain(otherWarningText);
   });
+
+  it('showRealWork 默认关闭时，普通 info 提示仍显示状态词，带 alwaysShowContent 的 info 提示直接展示正文', () => {
+    const ordinary = mountBubble(
+      {
+        type: 'notice',
+        key: 'info-ordinary',
+        word: '整理',
+        notice: {
+          id: 'n-info-ordinary',
+          kind: 'info',
+          title: '',
+          text: '普通状态通知',
+          createdAt: 0,
+          actions: [],
+        },
+      },
+      { showRealWork: false },
+    );
+    expect(ordinary.el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe('正在整理…');
+    expect(ordinary.el.querySelector<HTMLElement>('.acu-notice-bubble__detail')?.style.display).toBe('none');
+
+    const archiveText = '有 1 条旧记录读不出，已留备份。';
+    const alwaysShow = mountBubble(
+      {
+        type: 'notice',
+        key: 'info-archive',
+        word: '整理',
+        notice: {
+          id: 'n-info-archive',
+          kind: 'info',
+          title: '',
+          text: archiveText,
+          alwaysShowContent: true,
+          createdAt: 0,
+          actions: [],
+        },
+      },
+      { showRealWork: false },
+    );
+    expect(alwaysShow.el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe(archiveText);
+    expect(alwaysShow.el.querySelector('.acu-notice-bubble__detail')).toBeNull();
+  });
 });

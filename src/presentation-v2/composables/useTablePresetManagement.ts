@@ -298,7 +298,7 @@ export function useTablePresetManagement() {
       if (warning) {
         toast.warning(warning, { muteable: false, durationMs: 6000 });
         flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-          toast.info(notice, { muteable: false, durationMs: 6000 });
+          toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
         });
         return;
       }
@@ -310,7 +310,7 @@ export function useTablePresetManagement() {
       if (!opened) throw new Error('可视化编辑器加载失败。');
       toast.success(`已切换到「${normalized}」并打开可视化编辑器。`);
       flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-        toast.info(notice, { muteable: false, durationMs: 6000 });
+        toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       });
     });
   }
@@ -355,7 +355,7 @@ export function useTablePresetManagement() {
       if (applyWarning) toast.warning(applyWarning, { muteable: false, durationMs: 6000 });
       toast.success(`「${normalized || '默认预设'}」已设为全局默认。`);
       flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-        toast.info(notice, { muteable: false, durationMs: 6000 });
+        toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       });
       // S1-2：当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
       if (currentRecoveryScopeMatches_ACU(scopeBefore) && getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
@@ -465,7 +465,7 @@ export function useTablePresetManagement() {
         if (warning) {
           toast.warning(warning, { muteable: false, durationMs: 6000 });
           flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-            toast.info(notice, { muteable: false, durationMs: 6000 });
+            toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
           });
           return;
         }
@@ -477,7 +477,7 @@ export function useTablePresetManagement() {
       if (!deleteTemplatePreset_ACU(name)) throw new Error('删除失败或预设不存在。');
       toast.success(`已删除全局模板预设「${name}」。`);
       flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
-        toast.info(notice, { muteable: false, durationMs: 6000 });
+        toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
       });
     });
   }
