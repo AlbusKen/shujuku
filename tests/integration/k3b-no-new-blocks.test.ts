@@ -149,7 +149,10 @@ vi.mock('../../src/service/ai/prompt-builder', async (importOriginal) => {
   return {
     ...actual,
     callCustomOpenAI_ACU: (...args: any[]) => h.callCustomOpenAI(...args),
-    prepareAIInput_ACU: vi.fn(async () => ({ messages: [{ role: 'user', content: 'test' }] })),
+    prepareAIInput_ACU: vi.fn(async (_msgs?: any, _mode?: any, targetSheetKeys?: any) => ({
+      messages: [{ role: 'user', content: 'test' }],
+      targetSheetKeys: Array.isArray(targetSheetKeys) ? [...targetSheetKeys] : [],
+    })),
   };
 });
 
@@ -711,18 +714,20 @@ describe.each(['native', 'sqlite'] as const)('R7 过渡存档重填 [%s]', mode 
 
   function refill(selected: string[], label: string) {
     let n = 0;
+    h.callCustomOpenAI.mockImplementation(async (dynamicContent?: any) => {
+      const targets: string[] = dynamicContent?.targetSheetKeys?.length ? dynamicContent.targetSheetKeys : [selected[0]];
+      const key = targets[0];
+      n++;
+      const edit = mode === 'sqlite'
+        ? `INSERT INTO ${key} (row_id, name) VALUES (${10 + n}, '${label}${n}');`
+        : `insertRow(${keys.indexOf(key)}, {"0":"${label}${n}"})`;
+      return `<tableEdit><!--\n${edit}\n--></tableEdit>`;
+    });
     return orchestrateManualUpdate_ACU(selected,
       (indices, update, options) => processUpdatesBatch_ACU(indices, update, options,
-        (messages, index, updateMode, silent, targets, request, progress, abort) => {
-          const key = targets![0];
-          n++;
-          const edit = mode === 'sqlite'
-            ? `INSERT INTO ${key} (row_id, name) VALUES (${10 + n}, '${label}${n}');`
-            : `insertRow(${keys.indexOf(key)}, {"0":"${label}${n}"})`;
-          h.callCustomOpenAI.mockResolvedValue(`<tableEdit><!--\n${edit}\n--></tableEdit>`);
-          return executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request,
-            abort ?? new AbortController(), progress);
-        }), refresh, { clearBeforeUpdate: true });
+        (messages, index, updateMode, silent, targets, request, progress, abort) =>
+          executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request,
+            abort ?? new AbortController(), progress)), refresh, { clearBeforeUpdate: true });
   }
 
   async function cold() {

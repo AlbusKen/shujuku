@@ -1763,15 +1763,26 @@ function getOrInitV2Frame_ACU(isolatedData: Record<string, any>, isolationKey: s
     _acu_storage_version: 2,
   };
 
-  if (tagData?.summaryVectorIndexState !== undefined) {
-    nextTagData.summaryVectorIndexState = tagData.summaryVectorIndexState;
-  }
-  if (tagData?.summaryVectorIndexManifest !== undefined) {
-    nextTagData.summaryVectorIndexManifest = tagData.summaryVectorIndexManifest;
-  }
-  const existingMirror = tagData?.storageFrame?.summaryVectorIndexFrame;
-  if (existingMirror !== undefined && existingMirror !== null && typeof existingMirror === 'object') {
-    nextTagData.storageFrame.summaryVectorIndexFrame = existingMirror;
+  if (isObjectRecord_ACU(tagData)) {
+    for (const key of [
+      'recoveryBackup',
+      'recoveryBackupHistory',
+      'migrationAuditBackup',
+      'mixedStorageDecisionBackup',
+      'spv79TransitionCheckpoint',
+      'compatTransitionCheckpoint',
+      'manualRefillSessionV1',
+      'summaryVectorIndexState',
+      'summaryVectorIndexManifest',
+    ] as const) {
+      if (tagData[key] !== undefined) {
+        nextTagData[key] = tagData[key];
+      }
+    }
+    const existingMirror = tagData.storageFrame?.summaryVectorIndexFrame;
+    if (existingMirror !== undefined && existingMirror !== null && typeof existingMirror === 'object') {
+      nextTagData.storageFrame.summaryVectorIndexFrame = existingMirror;
+    }
   }
 
   isolatedData[isolationKey] = nextTagData;
