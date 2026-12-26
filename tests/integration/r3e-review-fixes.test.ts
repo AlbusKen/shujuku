@@ -726,6 +726,54 @@ describe('R3F 多组手动重填', () => {
       expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
     });
 
+    it(`${mode} 全部前段空响应也能从存档冷启动续跑`, async () => {
+      const { targets, calls, answer, run, reload } = await grouped(mode, 2, 1);
+      answer((_, floor) => floor < 3 ? edit() : stop());
+      const stopped = await run();
+      expect(stopped.success).toBe(false);
+      const saved = await readDiskData();
+      expect(readManualRefillSession_ACU(h.state.chat, ''), stopped.error).toMatchObject({
+        status: 'found', messageIndex: root, session: { runId: stopped.manualRefillSessionRunId },
+      });
+      await reload(saved);
+      calls.length = 0;
+      h.state.wasStoppedByUser = false;
+      answer();
+      const resumed = await run(true);
+      expect(resumed.success, resumed.error).toBe(true);
+      expect(calls).toEqual(targets.flatMap(key => [`${key}-3`, `${key}-4`]));
+      const done = await readDiskData();
+      for (const key of targets) expect(done[key].content).toEqual(rows(key, [3, 4]));
+      expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
+    });
+
+    it(`${mode} 首组多批后第二组停止，续跑取最新进度且保留首组末行`, async () => {
+      const { targets, calls, answer, run, reload } = await grouped(mode, 2, 1);
+      answer((key, floor) => {
+        if (key === keys[1] && floor === 3) stop();
+      });
+      const stopped = await run();
+      expect(stopped.success).toBe(false);
+      expect(stopped.committedBucketCount, stopped.error).toBe(6);
+      const saved = await readDiskData();
+      expect(saved[keys[0]].content).toEqual(rows(keys[0], [1, 2, 3, 4]));
+      expect(saved[keys[1]].content).toEqual(rows(keys[1], [1, 2]));
+      expect(readManualRefillSession_ACU(h.state.chat, '')).toMatchObject({
+        status: 'found', messageIndex: 3, allMessageIndices: [root, 3],
+        session: { runId: stopped.manualRefillSessionRunId },
+      });
+      await reload(saved);
+      calls.length = 0;
+      h.state.wasStoppedByUser = false;
+      answer();
+      const resumed = await run(true);
+      expect(resumed.success, resumed.error).toBe(true);
+      expect(calls).toEqual([`${keys[1]}-3`, `${keys[1]}-4`]);
+      const done = await readDiskData();
+      for (const key of targets) expect(done[key].content).toEqual(rows(key, [1, 2, 3, 4]));
+      expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
+    });
+
     it.each(['刚汇合', '首组后段已保存一批', '第二组前段空响应'])(`${mode} %s：停止后冷启动续跑`, async scenario => {
       const { targets, calls, answer, run, reload } = await grouped(mode, 2, 1);
       const partial = scenario === '首组后段已保存一批';
@@ -764,8 +812,18 @@ describe('R3F 多组手动重填', () => {
     it(`${mode} 所有组仅前段，清除范围外存档的会话`, async () => {
       const { targets, run } = await grouped(mode, 2, 1, 3);
       h.state.settings.skipUpdateFloors = 1;
+      const saves: any[] = [];
+      h.saveChatToHostStrict.mockImplementation(async () => {
+        saves.push(structuredClone(tag()));
+        writeFileSync(chatPath, JSON.stringify(h.state.chat));
+      });
       const result = await run();
       expect(result.success, result.error).toBe(true);
+      const merged = saves.filter(saved => saved.manualRefillSessionV1);
+      expect(merged).toHaveLength(1);
+      expect(merged[0].manualRefillSessionV1.runId).toBe(result.manualRefillSessionRunId);
+      expect(merged[0].storageFrame.sheetTimelineEvents.map((event: any) => event.checkpoint.sheetKey).sort())
+        .toEqual(targets);
       const saved = await readDiskData();
       for (const key of targets) expect(saved[key].content).toEqual(rows(key, [1, 2]));
       expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
