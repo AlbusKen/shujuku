@@ -2816,7 +2816,7 @@ function readExplicitSheetKeyAliases_ACU(definition?: Sheet_ACU): string[] {
     .filter(value => value.startsWith('sheet_'));
 }
 
-function collectCurrentTableArchiveBackups_ACU(tagData: unknown): TableV2RecoveryBackup_ACU[] {
+export function collectCurrentTableArchiveBackups_ACU(tagData: unknown): TableV2RecoveryBackup_ACU[] {
   if (!isObjectRecord_ACU(tagData)) return [];
   const results: TableV2RecoveryBackup_ACU[] = [];
   const pushIfArchive = (candidate: unknown): void => {
@@ -6480,6 +6480,16 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       }
     };
     checkpoints.sort((left, right) => timelineOrderRank(left) - timelineOrderRank(right));
+
+    // 过渡根整层吸收 cutoff 楼的单表事件，只有带操作游标的后续日志能在同楼继续写。
+    // 走现有建档重试，让引入/隐藏等事件落在可见的完整存档上；不影响纯日志或后续楼层。
+    if (checkpoints.length > 0 && deletedSheetKeys.length === 0
+      && (activeReplay.baseKind === 'compat_transition_checkpoint' || activeReplay.baseKind === 'spv79_transition_checkpoint')) {
+      const transition = findLatestTransitionCheckpoint_ACU(chat, isolationKey, target.index);
+      if (transition && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(target.index, transition.checkpoint)) {
+        throw Object.assign(new Error('当前楼层的过渡存档会覆盖新表事件，需先以当前表格建立完整存档。'), { archiveEligible: true });
+      }
+    }
 
     const operationChanges = requestedChanges.filter((change): change is Extract<TemplateSheetChange_ACU, { kind: 'operations' }> => change.kind === 'operations');
     const operations = operationChanges.flatMap(change => change.operations.map(operation => deepClone_ACU(operation)));

@@ -95,6 +95,7 @@ export function resolveTableApiPresetOverride_ACU(tableName: any): string {
     return (typeof preset === 'string' && preset.trim()) ? preset.trim() : '';
 }
 import { checkIfFirstTimeInit_ACU, ensureLegacyStorageMigratedBeforeWrite_ACU } from './table-service';
+import { resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
 import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, buildReplacementPurgedCandidateChat_ACU, buildUnreadableOnlyPurgedCandidateChat_ACU, collectV2FullCheckpointIndices_ACU, hasAnyV2Checkpoint_ACU, isDemotedTemplateOnlyEmptyShellChatV2_ACU } from './storage-frame-v2-persist';
 import { parseAndApplyTableEditsToData_ACU, prepareAIInput_ACU } from '../ai/prompt-builder';
 import {
@@ -7666,6 +7667,10 @@ async function ensureManualRefillAnchorHealth_ACU(
             const validation = await validateCurrentChatTableRecovery_ACU({ chat, isolationKey });
             if (!validation.success) {
                 return 'error' in validation && validation.error ? validation.error : '当前 V2 历史无法通过严格回放检查。';
+            }
+            // 重填末端快照要求 full_checkpoint；过渡根能严格读取，却不能承载这次提交。
+            if (!options.checkZeroRoot && resolveV2ReplayRoot_ACU(chat, isolationKey).transitionRef) {
+                return '当前回放起点为过渡存档，手动重填需先以当前表格建立完整存档。';
             }
         }
         return null;

@@ -242,11 +242,15 @@ import {
   persistTableMutationLogV2_ACU,
 } from '../../src/service/table/storage-frame-v2-persist';
 import {
+  executeAutoFillStagingGroups_ACU,
   executeCardUpdateCore_ACU,
   orchestrateManualCatchUp_ACU,
   orchestrateManualUpdate_ACU,
+  processGroupedRuntimeChunk_ACU,
+  processUpdates_ACU,
   processUpdatesBatch_ACU,
 } from '../../src/service/table/update-orchestrator';
+import { buildAutoUpdatePlan_ACU, executeAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
 import { exportCurrentChatRawV2FramesBackup_ACU } from '../../src/service/table/table-v2-recovery-service';
 import { upsertTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
 import { setChatSheetGuideDataForIsolationKey_ACU, setCurrentChatTemplateScopeState_ACU } from '../../src/service/template/chat-scope';
@@ -325,6 +329,7 @@ function resetAll(storageMode: 'native' | 'sqlite') {
   h.state.isolationKey = '';
   h.state.storageMode = storageMode;
   h.state.settings.storageMode = storageMode;
+  h.state.settings.manualUpdateContextDepth = 5;
   h.state.settings.manualUpdateBatchSize = 5;
   h.state.settings.updateBatchSize = 5;
   h.state.chat = [];
@@ -479,12 +484,14 @@ function buildEmptyRootWithBackupChat(mode: 'native' | 'sqlite') {
 }
 
 describe('R4：完整存档后有兼容过渡根', () => {
-  async function coldRead() {
+  let savedChat: any[];
+
+  async function coldRead(expectedBase = 'full_checkpoint') {
     clearLiveReplayCache_ACU();
-    const replay = await loadTableStateFromFramesV2Detailed_ACU(JSON.parse(JSON.stringify(h.state.chat)), '', {
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
       updateRuntimeState: false, skipSnapshotCache: true, compatibilityMode: 'disabled',
     });
-    expect(replay?.baseKind).toBe('full_checkpoint');
+    expect(replay?.baseKind).toBe(expectedBase);
     return replay!.data;
   }
 
@@ -498,10 +505,14 @@ describe('R4：完整存档后有兼容过渡根', () => {
       mate: { type: 'chatSheets', version: 1 },
       ...Object.fromEntries(keys.map((key, i) => [key, makeSheet(key, names[i], [], i)])),
     };
+    Object.assign(template, { sheet_ji_yao_biao: makeSheet(keys[1], names[1], [], 1, {
+      headers: ['row_id', '编码索引', '纪要'],
+      ddl: 'CREATE TABLE sheet_ji_yao_biao (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  code TEXT, -- 编码索引\n  note TEXT -- 纪要\n);',
+    }) });
     h.state.tableTemplate = JSON.stringify(template);
     const initialData = JSON.parse(h.state.tableTemplate);
     initialData[keys[0]].content.push(['1', '大厅1']);
-    initialData[keys[1]].content.push(['1', '旧纪要']);
+    initialData[keys[1]].content.push(['1', 'AM0001', '旧纪要']);
     h.state.chat = Array.from({ length: 7 }, (_, i) => ({ is_user: i % 2 === 1, mes: `message ${i}` }));
     expect((await persistFloor({ targetMessageIndex: 6, afterData: initialData, operations: [],
       filledSheetKeys: keys, changedSheetKeys: keys.slice(0, 2), rev: 'r4' })).saved).toBe(true);
@@ -526,6 +537,10 @@ describe('R4：完整存档后有兼容过渡根', () => {
       sheet_ce_shi_xin_biao: makeSheet('sheet_ce_shi_xin_biao', '测试新表', [], 9),
     }));
     h.saveChatToHostStrict.mockClear();
+    savedChat = JSON.parse(JSON.stringify(h.state.chat));
+    h.saveChatToHostStrict.mockImplementation(async () => {
+      savedChat = JSON.parse(JSON.stringify(h.state.chat));
+    });
     return { keys, choose: vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null) };
   }
 
@@ -539,11 +554,12 @@ describe('R4：完整存档后有兼容过渡根', () => {
     const { keys, choose } = await buildChat(owned);
     await useTableTemplatePresets().selectChatPreset('trial-template-b');
     expect(useToastStore().items.filter(item => item.kind === 'error')).toEqual([]);
+    expect(useToastStore().items.filter(item => item.kind === 'info' && item.text.includes('已留备份'))).toHaveLength(1);
     expect(choose).not.toHaveBeenCalled();
     expect(h.saveChatToHostStrict).toHaveBeenCalled();
     const data = await coldRead();
     expect(data[keys[0]].content.slice(1)).toEqual([['1', '大厅1']]);
-    expect(data[keys[1]].content.slice(1)).toEqual([['1', '旧纪要']]);
+    expect(data[keys[1]].content.slice(1)).toEqual([['1', 'AM0001', '旧纪要']]);
     expect(data.sheet_ce_shi_xin_biao.name).toBe('测试新表');
     checkBackup();
   });
@@ -551,7 +567,7 @@ describe('R4：完整存档后有兼容过渡根', () => {
   it('D2 手动重填：全选九表最近一层，连续填写、换模板及冷读', async () => {
     const { keys, choose } = await buildChat(true);
     for (const n of [14, 15]) {
-      h.callCustomOpenAI.mockResolvedValue(`<tableEdit><!--\ninsertRow(0, {"0":"大厅${n}"})\n--></tableEdit>`);
+      h.callCustomOpenAI.mockResolvedValue(`<tableEdit><!--\ninsertRow(0, {"0":"大厅${n}"})\ninsertRow(1, {"0":"AM0002","1":"纪要${n}"})\n--></tableEdit>`);
       const result = await orchestrateManualUpdate_ACU(keys,
         (indices, mode, options) => processUpdatesBatch_ACU(indices, mode, options,
           (messages, index, updateMode, silent, targets, request, progress, abort) =>
@@ -559,15 +575,57 @@ describe('R4：完整存档后有兼容过渡根', () => {
               abort ?? new AbortController(), progress)),
         async () => { await refreshMergedDataAndNotify_ACU(); }, { clearBeforeUpdate: true });
       expect(result.success, result.error).toBe(true);
-      expect(JSON.stringify(h.state.chat)).not.toContain('manualRefillSessionV1');
+      if (n === 14) expect(result.currentTableArchiveNotice).toContain('已留备份');
+      else expect(result.currentTableArchiveNotice).toBeUndefined();
+      expect(JSON.stringify(savedChat)).not.toContain('manualRefillSessionV1');
       const data = await coldRead();
       expect(data[keys[0]].content.map(row => row[1])).toEqual(['名称', '大厅1', `大厅${n}`]);
-      expect(data[keys[1]].content.slice(1)).toEqual([['1', '旧纪要']]);
+      expect(data[keys[1]].content.slice(1)).toEqual([['1', 'AM0001', '旧纪要'], ['2', 'AM0002', `纪要${n}`]]);
       checkBackup();
     }
     await useTableTemplatePresets().selectChatPreset('trial-template-b');
     expect(choose).not.toHaveBeenCalled();
     expect((await coldRead()).sheet_ce_shi_xin_biao.name).toBe('测试新表');
+  });
+
+  it.each(['追平', '自动'])('%s：同楼后续日志仍能直接写入过渡根，不丢旧行', async kind => {
+    const { keys, choose } = await buildChat(true);
+    h.callCustomOpenAI.mockResolvedValue('<tableEdit><!--\ninsertRow(0, {"0":"大厅7"})\n--></tableEdit>');
+    const refreshData = async () => { await refreshMergedDataAndNotify_ACU(); };
+    if (kind === '追平') {
+      const result = await orchestrateManualCatchUp_ACU(keys, refreshData, {});
+      expect(result.success, result.error).toBe(true);
+    } else {
+      const plan = buildAutoUpdatePlan_ACU(h.state.chat, h.state.currentJsonTableData!, h.state.settings, '');
+      const result = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
+        processUpdates: processUpdates_ACU,
+        processGroupedUpdates: processGroupedRuntimeChunk_ACU,
+        processStagingGroupedUpdates: (groups, mode, opts) => executeAutoFillStagingGroups_ACU(groups, mode, {
+          ...opts, boundary: plan.boundary,
+        }),
+        refreshData,
+        loadAllChatMessages: async () => undefined,
+        purgeOldLayerData: async () => undefined,
+      });
+      expect(result.success).toBe(true);
+    }
+    expect(choose).not.toHaveBeenCalled();
+    expect(h.saveChatToHostStrict).toHaveBeenCalled();
+    const data = await coldRead('compat_transition_checkpoint');
+    expect(data[keys[0]].content.map(row => row[1])).toEqual(['名称', '大厅1', '大厅7']);
+    expect(data[keys[1]].content.slice(1)).toEqual([['1', 'AM0001', '旧纪要']]);
+    checkBackup();
+  });
+
+  it('D1 建档保存失败：原聊天完整回滚，不提示已留备份', async () => {
+    await buildChat(true);
+    const before = JSON.stringify(h.state.chat);
+    h.saveChatToHostStrict.mockRejectedValueOnce(new Error('模拟保存失败'));
+    await useTableTemplatePresets().selectChatPreset('trial-template-b');
+    expect(useToastStore().items.some(item => item.kind === 'error' && item.text.includes('模拟保存失败'))).toBe(true);
+    expect(useToastStore().items.some(item => item.kind === 'info' && item.text.includes('已留备份'))).toBe(false);
+    expect(JSON.stringify(h.state.chat)).toBe(before);
+    expect(JSON.stringify(savedChat)).toBe(before);
   });
 });
 
