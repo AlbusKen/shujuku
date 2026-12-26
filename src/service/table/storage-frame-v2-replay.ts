@@ -3278,7 +3278,7 @@ function projectReplayIdentity_ACU(
           // 重填先于原加入层写入时，保留的同批空引入只维护结构，不覆盖已重填的前沿。
           if (cp.timeline?.kind !== 'sheet_introduction' || existed || key !== cp.sheetKey
             || redirectReplaySheetKey_ACU(identity, key) !== key || introductionFloors.has(key)) continue;
-          const floor = introductionBaselineAiFloor_ACU(ref.aiFloor, ref.messageIndex > rootMessageIndex);
+          const floor = introductionBaselineAiFloor_ACU(ref.aiFloor, ref.messageIndex, rootMessageIndex, cp.scheduleSummary);
           if (floor) introductionFloors.set(key, floor);
         }
         dirty = true;
@@ -3414,7 +3414,9 @@ export function collectScheduleSummaryFromFramesV2_ACU(
           }
         } else if (sanitized !== undefined) {
           summary[checkpoint.sheetKey] = sanitized;
-        } else if (checkpoint.scheduleSummary === undefined) {
+        } else if (checkpoint.scheduleSummary === undefined
+          && !(checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
+            && !checkpoint.event && checkpoint.data.content?.length === 1)) {
           summary[checkpoint.sheetKey] = {};
         }
         applyEventToScheduleSummary_ACU(summary, checkpoint.event, ref.aiFloor);

@@ -245,6 +245,19 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     await plans(added, 20);
   });
 
+  it('压缩边界恰好在引入楼层，保留已保存的加入基线', async () => {
+    await init(true);
+    const added = await addAt(25);
+    advance(26);
+    await purgeOldLayerData_ACU();
+    expect(collectV2FullCheckpointIndices_ACU(host.chat, '')).toEqual([24]);
+    host.chat = JSON.parse(JSON.stringify(host.chat));
+    runtime._set_allChatMessages_ACU(host.chat);
+    await refresh();
+    verifyBaseline(added, 25);
+    await plans(added, 25);
+  });
+
   it('加入后连续填写，从最新进度继续', async () => {
     await init(true);
     const added = await addAt(20);
@@ -300,7 +313,8 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
 
   for (const rename of [false, true]) {
     it.each([false, true])(`从首楼重填，保留同批引入=${rename}，首批后停止=%s`, async stop => {
-      const original = await init(true);
+      const original = await init();
+      await fill(original, '1');
       const added = await addAt(4, rename);
       advance(6);
       runtime.settings_ACU.manualUpdateContextDepth = 6;
@@ -328,9 +342,12 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
       expect(result.success, result.error).toBe(!stop);
       expect(count).toBe(stop ? 1 : 3);
       const after = await replay();
-      expect(after[original].content.slice(1)).toEqual([['1', '原始', '未填表']]);
+      expect(after[original].content.slice(1)).toEqual([['1', 'A', '行1']]);
+      expect(history(original).lastCompletedAiFloor).toBe(2);
+      expect(collectScheduleSummaryFromFramesV2_ACU(host.chat, '', { maxMessageIndex: 1 })[original].lastFilledAiFloor).toBe(2);
       expect(after[added].content.slice(1)).toEqual(Array.from({ length: count }, (_, i) => [String(i + 1), '重填', `批次${i + 1}`]));
       expect(history(added).lastTrackedUpdateAiFloor).toBe(stop ? 2 : 6);
+      await plans(added, stop ? 2 : 6);
       expect.soft(history(added).lastCompletedAiFloor).toBe(stop ? 2 : 6);
       expect(collectScheduleSummaryFromFramesV2_ACU(host.chat, '')[added]?.lastFilledAiFloor).toBe(stop ? 2 : 6);
     });

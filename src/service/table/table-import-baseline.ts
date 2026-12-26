@@ -8,10 +8,13 @@ function validBaselineFloor_ACU(value: unknown, messageAiFloor: number): number 
 /** 只对确认为 introduction 的新键调用。首次建表、已有进度、从更早楼层重填的表不再起算。 */
 export function introductionBaselineAiFloor_ACU(
   aiFloor: number,
-  hasEarlierHistory: boolean,
+  messageIndex: number,
+  rootMessageIndex: number | undefined,
   progress?: TableCheckpointScheduleSummaryV2_ACU,
 ): number {
-  return hasEarlierHistory && !progress?.lastFilledAiFloor && !progress?.lastImportBaselineAiFloor ? aiFloor : 0;
+  const existing = validBaselineFloor_ACU(progress?.lastImportBaselineAiFloor, aiFloor);
+  if (existing || progress?.lastFilledAiFloor) return existing;
+  return rootMessageIndex !== undefined && messageIndex > rootMessageIndex ? aiFloor : 0;
 }
 
 /** 导入、加入基线都不是填表完成事件；旧恢复帧仅凭明确的 checkpoint_fallback 记录识别。 */
@@ -19,7 +22,6 @@ export function getV2ImportBaselineAiFloor_ACU(
   frame: TableStorageFrameV2_ACU | undefined,
   sheetKey: string,
   messageAiFloor: number,
-
 ): number {
   if (!frame || !sheetKey.startsWith('sheet_')) return 0;
   const checkpoint = frame.checkpoint;

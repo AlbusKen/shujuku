@@ -6445,8 +6445,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         maxAiFloor: currentAiFloor,
         dropEmpty: true,
       }) ?? {};
-      const baseline = introductionBaselineAiFloor_ACU(currentAiFloor,
-        !!latestFullCheckpoint && latestFullCheckpoint.index < target.index, scheduleSummary);
+      const baseline = introductionBaselineAiFloor_ACU(currentAiFloor, target.index, latestFullCheckpoint?.index, scheduleSummary);
       if (baseline) {
         scheduleSummary.lastImportBaselineAiFloor = baseline;
         // 同次删除其他表时会直接建完整存档，不再持久化单表时间线。
