@@ -3518,7 +3518,12 @@ async function processGroupedRuntimeChunkCore_ACU(
         runId: options.performanceRunId,
         parentSpanId: options.performanceParentSpanId,
     }, chatView);
-    const templateForLookup = executionScope.sqlApplyScope?.templateData || parseTableTemplateJson_ACU({ stripSeedRows: true });
+    // 与 templateScope 共用同一权威来源：SQLite 走 sqlApplyScope.templateData，
+    // 原生模式优先走当前聊天解析出的 executionScope.templateScope?.sheets，
+    // 仅在模板范围未知时回退全局缓存，避免全局缓存未同步时把聊天独有表误判为身份冲突。
+    const templateForLookup = executionScope.sqlApplyScope?.templateData
+        || executionScope.templateScope?.sheets
+        || parseTableTemplateJson_ACU({ stripSeedRows: true });
     const failedGroups = new Set<string>();
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
     let firstError: string | undefined;
