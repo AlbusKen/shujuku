@@ -577,13 +577,15 @@ export interface TableMigrationAuditBackupV1_ACU {
 export interface TableV2RecoveryBackup_ACU {
   version: 1;
   createdAt: number;
-  recoveryKind: 'repaired_full_checkpoint' | 'confirmed_orphan_data_replace' | 'temporary_template_baseline_upgrade' | 'temporary_sheet_anchor_convergence' | 'relocated_checkpoint_discarded_prefix' | 'manual_catch_up_provisional_bridge' | 'redundant_full_checkpoint_convergence' | 'demoted_template_only_root' | 'restored_from_recovery_backup' | 'compat_tolerant_replay_fixation' | 'rebuilt_full_checkpoint_from_manual_refill' | 'current_table_archive';
+  recoveryKind: 'repaired_full_checkpoint' | 'confirmed_orphan_data_replace' | 'temporary_template_baseline_upgrade' | 'temporary_sheet_anchor_convergence' | 'relocated_checkpoint_discarded_prefix' | 'manual_catch_up_provisional_bridge' | 'redundant_full_checkpoint_convergence' | 'demoted_template_only_root' | 'restored_from_recovery_backup' | 'compat_tolerant_replay_fixation' | 'rebuilt_full_checkpoint_from_manual_refill' | 'current_table_archive' | 'blank_start_reset';
   sourceMessageIndex: number | null;
   failedMessageIndex?: number;
   failedSeq?: number;
   failure?: string;
   /** 原始 V2 storageFrame；若该楼层仅携带旧过渡根（无 storageFrame），可省略此字段。 */
   storageFrame?: TableStorageFrameV2_ACU;
+  /** 若原消息的 TavernDB_ACU_IsolatedData 容器本身损坏，按 unknown 原样留存以便导出。 */
+  rawIsolatedData?: unknown;
   /** 移除旧过渡根前保留的 SPv7.9 过渡根备份（可选字段，旧版本自动忽略）。 */
   spv79TransitionCheckpoint?: Spv79TransitionCheckpointV1_ACU;
   /** 移除旧过渡根前保留的兼容过渡根备份（可选字段，旧版本自动忽略）。 */
@@ -768,6 +770,8 @@ export interface TableSheetLifecycleEntryV2_ACU {
   hideSourcePresetName?: string;
   /** 最近一次可见（introduction / rebase / reveal）后、hide 前的可信数据快照；仅 hidden 时存在。 */
   restoreSourceData?: Sheet_ACU;
+  /** 从该表键在其他历史记录（checkpoint / timeline / log）中推导出的最近已知显示名（只读辅助，不落盘）。 */
+  historicalName?: string;
 }
 
 /** 只读生命周期派生结果：同一历史输入只产生一份确定结论。 */

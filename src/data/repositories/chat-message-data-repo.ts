@@ -487,7 +487,7 @@ function purgeManualRefillProgressV2_ACU(progress: any, sheetKeys: Set<string>):
     return changed;
 }
 
-function purgeSqlBatchOperationV2_ACU(operation: any, targetSqlTableNames: Set<string>): { operation: any | null; changed: boolean } {
+export function purgeSqlBatchOperationV2_ACU(operation: any, targetSqlTableNames: Set<string>): { operation: any | null; changed: boolean } {
     if (!Array.isArray(operation.statements) || targetSqlTableNames.size === 0) {
         return { operation, changed: false };
     }
@@ -514,7 +514,7 @@ function purgeSqlBatchOperationV2_ACU(operation: any, targetSqlTableNames: Set<s
  * 但语句里的物理表名不会变。key 不命中时按 tableName / 语句改写的表名再判一次，
  * 否则「删除主角信息表」会放过旧 key 写下的 INSERT INTO zhujuexinxibiao。
  */
-function purgeSqlSheetBatchOperationV2_ACU(operation: any, targetSqlTableNames: Set<string>): { operation: any | null; changed: boolean } {
+export function purgeSqlSheetBatchOperationV2_ACU(operation: any, targetSqlTableNames: Set<string>): { operation: any | null; changed: boolean } {
     const tableName = normalizeSqlIdentifierForPurge_ACU(operation.tableName);
     if (tableName && targetSqlTableNames.has(tableName)) {
         return { operation: null, changed: true };
@@ -634,7 +634,7 @@ function hasMeaningfulManualRefillLogPayloadV2_ACU(entry: any): boolean {
     return hasNonEmptyArray_ACU(entry?.operations) || hasNonEmptyArray_ACU(entry?.patches) || hasNonEmptyArray_ACU(entry?.filledSheetKeys) || hasNonEmptyArray_ACU(entry?.changedSheetKeys) || hasNonEmptyArray_ACU(entry?.groupKeys) || hasNonEmptyArray_ACU(entry?.event?.filledSheetKeys) || hasNonEmptyArray_ACU(entry?.event?.changedSheetKeys) || hasNonEmptyArray_ACU(entry?.event?.groupKeys) || (Array.isArray(entry?.writeSet) && entry.writeSet.some((unit: any) => isObjectRecord_ACU(unit) && unit.kind !== 'all')) || hasNonEmptyArray_ACU(entry?.manualRefillProgress?.selectedSheetKeys) || (isObjectRecord_ACU(entry?.manualRefillProgress?.completedSheetMessageIndexByKey) && Object.keys(entry.manualRefillProgress.completedSheetMessageIndexByKey).length > 0);
 }
 
-function purgePatchArrayV2_ACU(patches: any, sheetKeys: Set<string>, targetSqlTableNames: Set<string>): { value: any; changed: boolean } {
+export function purgePatchArrayV2_ACU(patches: any, sheetKeys: Set<string>, targetSqlTableNames: Set<string>): { value: any; changed: boolean } {
     if (!Array.isArray(patches)) return { value: patches, changed: false };
     let changed = false;
     const next: any[] = [];

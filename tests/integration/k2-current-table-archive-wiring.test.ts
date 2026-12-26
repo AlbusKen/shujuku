@@ -762,7 +762,7 @@ describe('K2 自然复现与换模板 / 可视化保存 / 手动填表 / 手动�
     expect(dialog1.active!.message).toContain('背包');
     expect(dialog1.active!.message).toContain('不一致');
     expect(dialog1.active!.message).not.toContain('终止');
-    dialog1.submitActive();
+    dialog1.cancelActive();
     await expect(pending1).resolves.toEqual({ success: false, dataWasReset: false });
     expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
     expect(JSON.stringify(h.state.chat)).toBe(chatBefore1);
@@ -1425,16 +1425,16 @@ describe('K2 自然复现与换模板 / 可视化保存 / 手动填表 / 手动�
       expect(serviceRes.error).toContain('涉及表格：「背包」（sheet_0）');
       expect(serviceRes.error).toContain('「背包」（sheet_0）：该楼层增量无法回放');
 
-      // 2) useTemplateRecoveryGuard 操作前受阻弹窗
+      // 2) useTemplateRecoveryGuard 操作前受阻弹窗（K3B 接入后弹出与界面不一致选择，仍显示表名「背包」而非仅原始键）
       h.state.chat = buildNineLayerCompatChat(false);
       const dialogStore = useDialogStore();
       const guardPending = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template', {
         rewriteState: createV2HistoryRewriteState_ACU(),
       });
-      await vi.waitFor(() => expect(dialogStore.active?.title).toBe('无法安全执行切换当前聊天模板'));
+      await vi.waitFor(() => expect(dialogStore.active?.title).toBe('聊天记录与当前界面表格不一致'));
       const dialogMessage = dialogStore.active?.message || '';
-      expect(dialogMessage).toContain('涉及表格：「背包」（sheet_0）');
-      expect(dialogMessage).toContain('「背包」（sheet_0）：该楼层增量无法回放');
+      expect(dialogMessage).toContain('「背包」');
+      expect(dialogMessage).toContain('不一致');
       dialogStore.cancelActive();
       const guardRes = await guardPending;
       expect(guardRes.success).toBe(false);

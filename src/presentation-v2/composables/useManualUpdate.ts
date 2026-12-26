@@ -2,6 +2,7 @@ import { computed, ref, type ComputedRef, type Ref } from 'vue';
 import {
   settings_ACU,
   abortAllActiveRequests_ACU,
+  wasStoppedByUser_ACU,
   _set_isAutoUpdatingCard_ACU,
   _set_manualExtraHint_ACU,
   _set_wasStoppedByUser_ACU,
@@ -38,6 +39,7 @@ import { formatErrorDetail, formatManualUpdateDiagnosticMessage } from '../copy/
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
 import { buildInPlaceV2RecoveryConfirmDialogOptions_ACU } from './useTemplateRecoveryGuard';
+import { runUnreadableRecoveryChoiceFlow_ACU } from './useUnreadableRecoveryChoiceFlow';
 import { useTableDataUpdatedSubscription } from './useTableDataUpdatedListener';
 
 type MessageKind = 'info' | 'success' | 'warning' | 'error';
@@ -559,28 +561,46 @@ export function useManualUpdate(): ManualUpdateState {
           onProgress: handleProgress,
           // 把确认前快照传给 service 层：orchestrator 在破坏性清理前会再次校验 runtime。
           executionSnapshot: { sheetKeys: snapshotRuntimeKeys },
+          confirmV2Recovery: summary => dialogStore.confirm(
+            buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, 'manual-update'),
+          ),
+          resolveUnreadableRecoveryChoice: request => runUnreadableRecoveryChoiceFlow_ACU({
+            actionText: request.actionText,
+            isolationKey: request.isolationKey,
+            scopeBefore: request.scopeBefore,
+            rewriteState: request.rewriteState,
+            runtimeTableData: request.runtimeTableData,
+            shouldAbortBeforeCommit: () => abortRequested || wasStoppedByUser_ACU,
+            showOutcomeFeedback: true,
+            dialogStore,
+            toastStore: toast,
+          }),
         },
       );
       if (result.success) {
         notifyTableDataUpdated_ACU({ reason: 'manual_update_complete', persisted: true });
       }
-      finishToast(
-        result.success ? (result.checkpointWarning || result.postCommitWarnings?.length ? 'warning' : 'success') : (abortRequested || result.error?.includes('终止') ? 'warning' : 'error'),
-        result.success
-          ? `${result.autoMergeTriggered
-              ? `手动填表完成;自动合并总结${result.autoMergeSuccess ? '已完成' : '未完成'}。`
-              : '手动填表完成。'}${result.checkpointWarning
-                ? ` 但 AI 楼层保留边界 checkpoint 建立失败：${result.checkpointWarning}`
-                : ''}${result.postCommitWarnings?.length
-                  ? `\n${[...new Set(result.postCommitWarnings.map(warning => warning.message))].join('\n')}`
-                  : ''}`
-          : (abortRequested
-              ? '手动填表任务已由用户终止。'
-              : (result.diagnosticCode
-                  ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '手动填表失败')
-                  : (result.error || '手动填表失败。'))),
-        result.success || abortRequested ? undefined : result.diagnosticCode,
-      );
+      if (result.cancelled) {
+        finishToast('info', '已取消，未改动数据。');
+      } else {
+        finishToast(
+          result.success ? (result.checkpointWarning || result.postCommitWarnings?.length ? 'warning' : 'success') : (abortRequested || result.error?.includes('终止') ? 'warning' : 'error'),
+          result.success
+            ? `${result.autoMergeTriggered
+                ? `手动填表完成;自动合并总结${result.autoMergeSuccess ? '已完成' : '未完成'}。`
+                : '手动填表完成。'}${result.checkpointWarning
+                  ? ` 但 AI 楼层保留边界 checkpoint 建立失败：${result.checkpointWarning}`
+                  : ''}${result.postCommitWarnings?.length
+                    ? `\n${[...new Set(result.postCommitWarnings.map(warning => warning.message))].join('\n')}`
+                    : ''}`
+            : (abortRequested
+                ? '手动填表任务已由用户终止。'
+                : (result.diagnosticCode
+                    ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '手动填表失败')
+                    : (result.error || '手动填表失败。'))),
+          result.success || abortRequested ? undefined : result.diagnosticCode,
+        );
+      }
       if (result.success && result.currentTableArchiveNotice) {
         toast.info(result.currentTableArchiveNotice, { muteable: false, durationMs: 6000 });
       }
@@ -721,6 +741,17 @@ export function useManualUpdate(): ManualUpdateState {
           confirmV2Recovery: summary => dialogStore.confirm(
             buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, 'manual-catch-up'),
           ),
+          resolveUnreadableRecoveryChoice: request => runUnreadableRecoveryChoiceFlow_ACU({
+            actionText: request.actionText,
+            isolationKey: request.isolationKey,
+            scopeBefore: request.scopeBefore,
+            rewriteState: request.rewriteState,
+            runtimeTableData: request.runtimeTableData,
+            abortSignal: catchUpAbortController?.signal,
+            showOutcomeFeedback: true,
+            dialogStore,
+            toastStore: toast,
+          }),
         },
       );
       if (result.dataCommitted === true) {
@@ -729,7 +760,9 @@ export function useManualUpdate(): ManualUpdateState {
       if (result.dataCommitted === true || (result.success && (result.committedBucketCount ?? 0) > 0)) {
         notifyTableDataUpdated_ACU({ reason: 'manual_catch_up_complete', persisted: true });
       }
-      if (result.outcome === 'sync_pending') {
+      if (result.cancelled) {
+        finishToast('info', '已取消，未改动数据。');
+      } else if (result.outcome === 'sync_pending') {
         showCatchUpSyncPending();
       } else if (result.outcome === 'no_work') {
         finishToast('info', '所选表都已经是最新的，不用再补了。');

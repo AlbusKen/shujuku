@@ -1,4 +1,6 @@
 import type { SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
+import type { RuntimeEffectiveSchema_ACU } from '../../data/sqlite/sync-bridge';
+import { getRuntimeEffectiveSchema_ACU } from '../../shared/ddl-utils';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
@@ -23,6 +25,8 @@ export interface StagingBucketInput_ACU {
   dslResponses?: Array<{ aiResponse: string; targetSheetKeys: readonly string[] }>;
   /** 调用方已在隔离副本上应用 DSL 时，直接收口 overlay，不再二次应用。 */
   appliedTableData?: Record<string, any>;
+  /** 本批实际填写的目标表键；传入时仅更新这些表的 overlay，不把其他表从旧基底拷入暂存。 */
+  targetSheetKeys?: readonly string[];
   sqlApplyScope?: SqlTableApplyScope_ACU;
 }
 
@@ -87,10 +91,19 @@ export function createTableFillStagingSession_ACU(
       } else if (input.logicalTarget || !Number.isSafeInteger(input.saveTargetIndex) || input.saveTargetIndex! < 0) {
         return { ok: false, error: 'staging session 物理目标下标无效。', errorCategory: 'precondition' };
       }
+      const bucketTargetSheetKeys = Array.isArray(input.targetSheetKeys)
+        ? input.targetSheetKeys.filter(sheetKey => run.targetSheetKeys.includes(sheetKey))
+        : undefined;
       const mergeOverlay = (data: Record<string, any>) => {
         const stale = assertScope('mergeOverlay');
         if (stale?.ok === false) throw new Error(stale.error);
-        return mergeTargetOverlayFromBucket_ACU(run.overlay, data, input.saveTargetIndex ?? null, input.logicalTarget);
+        return mergeTargetOverlayFromBucket_ACU(
+          run.overlay,
+          data,
+          input.saveTargetIndex ?? null,
+          input.logicalTarget,
+          bucketTargetSheetKeys,
+        );
       };
       const workingView = assembleBucketWorkingView_ACU(input.historicalBase, run.overlay);
       try {
@@ -140,8 +153,28 @@ export function createTableFillStagingSession_ACU(
           }
           const tableData = parseResult.tableData as Record<string, any>;
           const targetScopedView: Record<string, any> = {};
-          for (const sheetKey of run.targetSheetKeys) {
+          for (const sheetKey of (bucketTargetSheetKeys ?? run.targetSheetKeys)) {
             if (tableData[sheetKey] && typeof tableData[sheetKey] === 'object') {
+              if (run.overlay.preBoundaryBaseBySheet?.[sheetKey]) {
+                // SELECT * 按物理列序导出；建表映射按 DDL 顺序给出唯一的工作视图下标。
+                // 只有两边所有列都已映射时才还原，列不齐时直接沿用 SQLite 的完整导出。
+                const exported = tableData[sheetKey];
+                const schema = getRuntimeEffectiveSchema_ACU(exported) as RuntimeEffectiveSchema_ACU | undefined;
+                const mappings = schema?.columnMap.mappings;
+                const original = workingView[sheetKey];
+                const header = original.content[0];
+                const content = exported.content;
+                if (mappings && mappings.length === header.length && mappings.length === content[0].length) {
+                  content[0] = header;
+                  if (mappings.some(({ sourceIndex }, i) => sourceIndex !== i)) {
+                    for (let i = 1; i < content.length; i++) {
+                      const row = content[i].slice();
+                      mappings.forEach(({ sourceIndex }, j) => { content[i][sourceIndex] = row[j]; });
+                    }
+                  }
+                  tableData[sheetKey] = { ...original, content };
+                }
+              }
               targetScopedView[sheetKey] = tableData[sheetKey];
             }
           }

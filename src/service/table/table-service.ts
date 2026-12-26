@@ -60,6 +60,8 @@ export interface TableChatPersistOptions_ACU extends TableFillRequestGuard_ACU {
   manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
   /** 在本次 V2 entry 写入前替换指定 bucket 的历史增量。 */
   replaceExistingIncremental?: ReplaceExistingIncrementalOptions_ACU;
+  /** 配合 replaceExistingIncremental 使用：true 时仅裁剪读不出的目标表损坏日志，保留可读记录。 */
+  preserveReadableExistingIncremental?: boolean;
   /** 调用方已处于 transactionContext.runCommit 临界区内时使用，避免嵌套 commit 锁。 */
   assumeCommitLock?: boolean;
   /** 对破坏性复合写入要求宿主真实保存；默认保持历史宽松保存语义。 */
@@ -248,6 +250,7 @@ async function persistTablesToChatMessageWithLockOption_ACU(
     manualRefillProgress,
     manualRefillSessionV1,
     replaceExistingIncremental,
+    preserveReadableExistingIncremental,
     assumeCommitLock,
     strictSave,
     manualCatchUpRunId,
@@ -361,6 +364,7 @@ async function persistTablesToChatMessageWithLockOption_ACU(
         manualRefillProgress,
         ...(manualRefillSessionV1 !== undefined ? { manualRefillSessionV1 } : {}),
         replaceExistingIncremental,
+        ...(preserveReadableExistingIncremental === true ? { preserveReadableExistingIncremental: true } : {}),
         isolationKey: currentIsolationKey,
         revisionWriteSet,
         assumeCommitLock,

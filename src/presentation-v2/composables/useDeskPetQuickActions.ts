@@ -47,13 +47,16 @@ import {
 } from '../../service/vector/summary-vector-index-recall-status';
 import { getAcuV2PiniaForBridge, openAcuV2App } from '../bootstrap/mount';
 import { getAcuHostDocument, getAcuHostWindow } from '../bootstrap/host-document';
+import { useDialogStore } from '../stores/dialog-store';
 import { useRouterStore } from '../stores/router-store';
+import { useToastStore } from '../stores/toast-store';
 import { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualizer-surface';
 import {
   buildDeskPetConfigInspection,
   formatDeskPetConfigReport,
 } from './desk-pet-config-inspector';
 import { buildInPlaceV2RecoveryConfirmDialogOptions_ACU } from './useTemplateRecoveryGuard';
+import { runUnreadableRecoveryChoiceFlow_ACU } from './useUnreadableRecoveryChoiceFlow';
 import type { V2RecoverySummary_ACU } from '../../service/table/table-v2-recovery-service';
 import type {
   DeskPetMenuConfigView,
@@ -712,6 +715,43 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
             executionSnapshot: { sheetKeys: current.snapshotKeys },
             confirmedPlan: current.plan,
             confirmV2Recovery: summary => requestInlineV2RecoveryConfirm(summary, controller.signal),
+            resolveUnreadableRecoveryChoice: async (request) => {
+              if (disposed || controller.signal.aborted) {
+                return {
+                  status: 'stopped',
+                  outcome: 'aborted',
+                  committedToOriginalChat: false,
+                  error: '追平已停止，未改动数据。',
+                };
+              }
+              // 桌宠内联确认卡无法承载多选项，打开主弹窗宿主并复用统一选择流程。
+              try {
+                await openAcuV2App();
+              } catch { /* 忽略宿主打开异常，继续尝试当前可用 pinia */ }
+              if (disposed || controller.signal.aborted) {
+                return {
+                  status: 'stopped',
+                  outcome: 'aborted',
+                  committedToOriginalChat: false,
+                  error: '追平已停止，未改动数据。',
+                };
+              }
+              const pinia = getAcuV2PiniaForBridge();
+              const dialogStore = pinia ? useDialogStore(pinia) : useDialogStore();
+              const toastStore = pinia ? useToastStore(pinia) : useToastStore();
+              return runUnreadableRecoveryChoiceFlow_ACU({
+                actionText: request.actionText,
+                isolationKey: request.isolationKey,
+                scopeBefore: request.scopeBefore,
+                rewriteState: request.rewriteState,
+                runtimeTableData: request.runtimeTableData,
+                abortSignal: controller.signal,
+                shouldAbortBeforeCommit: () => disposed || controller.signal.aborted,
+                showOutcomeFeedback: true,
+                dialogStore,
+                toastStore,
+              });
+            },
           },
         );
         if (result.dataCommitted === true) {
@@ -721,7 +761,9 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
           notifyTableDataUpdated_ACU({ reason: 'desk_pet_catch_up_complete', persisted: true });
         }
         const ended = result.outcome === 'complete' || result.outcome === 'no_work' || result.success;
-        if (result.outcome === 'sync_pending') {
+        if (result.cancelled) {
+          finishCatchUp('info', '已取消，未改动数据。');
+        } else if (result.outcome === 'sync_pending') {
           finishCatchUp('warning', '内容已经写入，但世界书同步未完成；可以到「世界书」页或「填表工作台」刷新重试同步。');
         } else if (result.outcome === 'no_work') {
           finishCatchUp('info', '所有表都已经是最新的，不用再补了。');

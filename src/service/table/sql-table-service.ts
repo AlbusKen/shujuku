@@ -634,6 +634,38 @@ function buildRowIdReservationsByRuntimeTable_ACU(
   return reservations;
 }
 
+const sqlScopeReservedRowIdsBySheetKey_ACU = new WeakMap<SqlTableApplyScope_ACU, ReadonlyMap<string, ReadonlySet<string>>>();
+
+/** 为 SQLite apply scope 附加较晚楼层已占用的 row_id 预留（按 sheetKey 索引），防止早批次 AI 新增行与晚楼层手动行撞号。 */
+export function attachSqlScopeReservedRowIdsBySheetKey_ACU(
+  scope: SqlTableApplyScope_ACU | undefined,
+  reservedBySheetKey: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+): void {
+  if (!scope || !reservedBySheetKey || reservedBySheetKey.size === 0) return;
+  sqlScopeReservedRowIdsBySheetKey_ACU.set(scope, reservedBySheetKey);
+}
+
+function buildAdditionalRowIdReservationsFromSqlScope_ACU(
+  scope: SqlTableApplyScope_ACU | undefined,
+  runtimeData: TableDataObject_ACU,
+): Map<string, Set<string>> {
+  const byTable = new Map<string, Set<string>>();
+  if (!scope) return byTable;
+  const bySheetKey = sqlScopeReservedRowIdsBySheetKey_ACU.get(scope);
+  if (!bySheetKey || bySheetKey.size === 0) return byTable;
+  for (const [sheetKey, rowIds] of bySheetKey) {
+    if (!rowIds || rowIds.size === 0) continue;
+    const tableName = getPhysicalTableNameForSheet_ACU(runtimeData, sheetKey).toLowerCase();
+    const bucket = byTable.get(tableName) || new Set<string>();
+    for (const rowId of rowIds) {
+      const normalized = String(rowId ?? '').trim();
+      if (normalized) bucket.add(normalized);
+    }
+    if (bucket.size > 0) byTable.set(tableName, bucket);
+  }
+  return byTable;
+}
+
 export class SqlRowIdMaterializationError_ACU extends Error {
   readonly cause?: unknown;
   constructor(message: string, cause?: unknown) {
@@ -2654,10 +2686,12 @@ export class SqlTableService implements ITableStorageProvider {
       }
 
       // [阶段 E] AI 写路径不再 reseed（seed 已在 loadFromData 建表时物化）。
-      // 保留空 row_id 预留 Map：materializeSystemRowIdsForSqlInserts_ACU 仍会从
-      // runtimeData 自身构建预留，此处无新增预留。
-      const reseedPlan: { inserts: string[]; rowIdsByTable: Map<string, Set<string>> } = { inserts: [], rowIdsByTable: new Map<string, Set<string>>() };
+      // 预留 Map 用于防止早批次 AI INSERT 与较晚楼层已有行（如手动新增行）分配到相同 row_id。
       const runtimeData = this._exportCurrentDataStrict();
+      const reseedPlan: { inserts: string[]; rowIdsByTable: Map<string, Set<string>> } = {
+        inserts: [],
+        rowIdsByTable: buildAdditionalRowIdReservationsFromSqlScope_ACU(scope, runtimeData),
+      };
       let materializedStatements: string[];
       try {
         materializedStatements = materializeSystemRowIdsForSqlInserts_ACU(

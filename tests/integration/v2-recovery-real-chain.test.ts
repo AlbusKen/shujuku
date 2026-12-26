@@ -469,7 +469,7 @@ describe('复核项 3（真实链路）：demoteTemplateOnlyRootToScopeOnly 空�
 
     // 取消：零写入，chat 与 save 次数完全不变
     const cancelTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
-    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('当前表格为空，检测到旧备份'));
     dialog.cancelActive();
     await expect(cancelTask).resolves.toEqual({ success: false, dataWasReset: false });
     expect(h.saveChatStrict).not.toHaveBeenCalled();
@@ -477,8 +477,8 @@ describe('复核项 3（真实链路）：demoteTemplateOnlyRootToScopeOnly 空�
 
     // 确认：走真实 commitPreparedV2Recovery_ACU 写入，并通过真实 validateCurrentChatTableRecovery_ACU 复检
     const confirmTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
-    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
-    dialog.submitActive();
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('当前表格为空，检测到旧备份'));
+    dialog.submitActive('restore_backup');
     await expect(confirmTask).resolves.toEqual({ success: true, dataWasReset: false });
     expect(h.saveChatStrict).toHaveBeenCalledTimes(1);
     await expect(validateCurrentChatTableRecovery_ACU()).resolves.toEqual({ success: true });
@@ -1669,9 +1669,9 @@ describe('复核项 2（1.2s 窗口与存储标识）：storageIdentity 立即�
     h.state.chat = makeBrokenChat();
     const dialog = useDialogStore();
     const guardTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
-    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('当前表格为空，检测到旧备份'));
     h.state.hostChatId = 'chat-real-b'; // chatKey 仍为 'chat-real-a'
-    dialog.submitActive();
+    dialog.submitActive('restore_backup');
     await expect(guardTask).resolves.toEqual({ success: false, dataWasReset: false });
     expect(h.saveChatStrict).not.toHaveBeenCalled();
 
@@ -1728,8 +1728,8 @@ describe('复核项 2（1.2s 窗口与存储标识）：storageIdentity 立即�
     try {
       const dialog = useDialogStore();
       const task = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
-      await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
-      dialog.submitActive();
+      await vi.waitFor(() => expect(dialog.active?.title).toContain('当前表格为空，检测到旧备份'));
+      dialog.submitActive('restore_backup');
       await expect(task).resolves.toEqual({ success: true, dataWasReset: false });
       expect(h.reloadStorageProvider).toHaveBeenCalledTimes(1);
       expect(h.state.chat[0]).not.toBe(originalMsg0Ref);
@@ -1891,8 +1891,8 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     const toast = useToastStore();
     toast.clear();
     const guardTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
-    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
-    dialog.submitActive();
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('当前表格为空，检测到旧备份'));
+    dialog.submitActive('restore_backup');
     await expect(guardTask).resolves.toEqual({ success: false, dataWasReset: false });
     const templateToast = toast.items[toast.items.length - 1];
     expect(templateToast?.kind).toBe('warning');
@@ -1979,8 +1979,8 @@ describe('步骤 4C：宿主保存期间切换聊天或隔离标识且保存成�
     const toast = useToastStore();
     toast.clear();
     const guardTask = ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
-    await vi.waitFor(() => expect(dialog.active?.title).toContain('确认从旧备份还原'));
-    dialog.submitActive();
+    await vi.waitFor(() => expect(dialog.active?.title).toContain('当前表格为空，检测到旧备份'));
+    dialog.submitActive('restore_backup');
     await expect(guardTask).resolves.toEqual({ success: false, dataWasReset: false });
     const templateToast = toast.items[toast.items.length - 1];
     expect(templateToast?.kind).toBe('warning');

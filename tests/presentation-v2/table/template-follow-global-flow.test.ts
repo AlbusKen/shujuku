@@ -22,6 +22,7 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
 }));
 vi.mock('../../../src/presentation-v2/composables/useTemplateRecoveryGuard', () => ({
   ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU: mocks.guard,
+  resolveTemplateCommitUnreadableChoice_ACU: vi.fn(async () => ({ retry: false, handled: false })),
   captureCurrentRecoveryScope_ACU: () => ({ chatKey: mocks.chatKey, isolationKey: mocks.isolationKey }),
   currentRecoveryScopeMatches_ACU: (scope: { chatKey: string; isolationKey: string }) => (
     scope.chatKey === mocks.chatKey && scope.isolationKey === mocks.isolationKey

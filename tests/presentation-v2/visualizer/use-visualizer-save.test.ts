@@ -3200,9 +3200,47 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
       guardSpy.mockRestore();
     });
 
-    it('未改写历史时结构提交命中 historyBlock：保持既有“切换模板受阻，已停止且未写入”文案一字不变', async () => {
+    it('未改写历史时结构提交命中 historyBlock：弹出“该表从空表开始 / 取消”，取消时返回 false、零写入、草稿保留', async () => {
       const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
       const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+      const { useDialogStore } = await import('../../../src/presentation-v2/stores/dialog-store');
+      const scanMod = await import('../../../src/service/table/v2-partial-recovery-scan');
+
+      const prepareSpy = vi.spyOn(scanMod, 'prepareUnreadableRecoveryChoices_ACU').mockResolvedValueOnce({
+        scenario: 'evidence_only_sheet',
+        actionText: '保存当前聊天模板',
+        isolationKey: 'iso-test',
+        scope: { chatKey: 'chat-test', hostChatId: 'chat-test', isolationKey: 'iso-test', chatRef: serviceMock.getChatArray_ACU() },
+        diagnosis: {} as any,
+        archiveAssessment: null,
+        backupEligibility: { status: 'none', canRestore: false, hasAnyBackupEvidence: false, requiresTemplateRootDemotion: false },
+        canGuaranteeOtherSheetsIntact: true,
+        unattributableDetails: [],
+        unreadableSheets: [{
+          sheetKey: 'sheet_quest',
+          sheetName: '任务追踪表',
+          isHidden: true,
+          status: 'no_trusted_data',
+          hasTrustedData: false,
+          damagedFloors: [{ messageIndex: 2, aiFloor: 2, floorLabel: '第 2 条 AI 回复（消息 #2）', reason: sampleHistoryBlock.reason }],
+          availableChoices: ['start_empty', 'cancel'],
+        }],
+        runtimeDiffs: [],
+        conflictingIdentityMerges: [],
+        evidenceSheet: {
+          sheetKey: 'sheet_quest',
+          sheetName: '任务追踪表',
+          messageIndex: 2,
+          aiFloor: 2,
+          floorLabel: '第 2 条 AI 回复（消息 #2）',
+          reason: sampleHistoryBlock.reason,
+          code: 'reveal_source_missing',
+        },
+        availableActions: ['start_empty', 'cancel'],
+        summaryMessage: '表「任务追踪表」（sheet_quest）在消息 #2 曾经存在，但找不到可信旧数据。',
+        planFingerprint: 'fp-cancel',
+      } as any);
+      const executeSpy = vi.spyOn(scanMod, 'executeUnreadableRecoveryChoice_ACU');
 
       const store = useVisualizerStore();
       store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('角色状态') }, ['sheet_test_vz2']);
@@ -3214,13 +3252,109 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
         historyBlock: sampleHistoryBlock,
       } as any);
 
-      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+      const dialog = useDialogStore();
+      const savePromise = useVisualizerSave().saveTemplateToCurrentChat();
+      await vi.waitFor(() => expect(dialog.active).not.toBeNull());
+      expect(dialog.active?.kind).toBe('choice');
+      expect(dialog.active?.actions?.map(a => a.label)).toEqual(['该表从空表开始']);
+      expect(dialog.active?.cancelLabel).toBe('取消');
+      expect(dialog.active?.message).toContain('任务追踪表');
+      dialog.cancelActive();
 
+      const saved = await savePromise;
       expect(saved).toBe(false);
-      expect(toastMock.error).toHaveBeenCalledWith(
-        '切换模板受阻，已停止且未写入：表「任务追踪表」（sheet_quest），第 2 AI楼层（消息 #2），原因：历史记录表明该表曾存在，但无法定位可信恢复来源。',
-        { muteable: false },
+      expect(executeSpy).not.toHaveBeenCalled();
+      expect(serviceMock.commitCurrentFloorTemplateChanges_ACU).toHaveBeenCalledTimes(1);
+      expect(store.tempData.sheet_quest?.name).toBe('任务追踪表');
+      expect(store.dirty).toBe(true);
+      prepareSpy.mockRestore();
+      executeSpy.mockRestore();
+    });
+
+    it('未改写历史时结构提交命中 historyBlock：选择“该表从空表开始”后继续完成保存', async () => {
+      const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+      const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+      const { useDialogStore } = await import('../../../src/presentation-v2/stores/dialog-store');
+      const scanMod = await import('../../../src/service/table/v2-partial-recovery-scan');
+
+      const prepareSpy = vi.spyOn(scanMod, 'prepareUnreadableRecoveryChoices_ACU').mockResolvedValueOnce({
+        scenario: 'evidence_only_sheet',
+        actionText: '保存当前聊天模板',
+        isolationKey: 'iso-test',
+        scope: { chatKey: 'chat-test', hostChatId: 'chat-test', isolationKey: 'iso-test', chatRef: serviceMock.getChatArray_ACU() },
+        diagnosis: {} as any,
+        archiveAssessment: null,
+        backupEligibility: { status: 'none', canRestore: false, hasAnyBackupEvidence: false, requiresTemplateRootDemotion: false },
+        canGuaranteeOtherSheetsIntact: true,
+        unattributableDetails: [],
+        unreadableSheets: [{
+          sheetKey: 'sheet_quest',
+          sheetName: '任务追踪表',
+          isHidden: true,
+          status: 'no_trusted_data',
+          hasTrustedData: false,
+          damagedFloors: [{ messageIndex: 2, aiFloor: 2, floorLabel: '第 2 条 AI 回复（消息 #2）', reason: sampleHistoryBlock.reason }],
+          availableChoices: ['start_empty', 'cancel'],
+        }],
+        runtimeDiffs: [],
+        conflictingIdentityMerges: [],
+        evidenceSheet: {
+          sheetKey: 'sheet_quest',
+          sheetName: '任务追踪表',
+          messageIndex: 2,
+          aiFloor: 2,
+          floorLabel: '第 2 条 AI 回复（消息 #2）',
+          reason: sampleHistoryBlock.reason,
+          code: 'reveal_source_missing',
+        },
+        availableActions: ['start_empty', 'cancel'],
+        summaryMessage: '表「任务追踪表」（sheet_quest）在消息 #2 曾经存在，但找不到可信旧数据。',
+        planFingerprint: 'fp-continue',
+      } as any);
+      const executeSpy = vi.spyOn(scanMod, 'executeUnreadableRecoveryChoice_ACU').mockImplementationOnce(async (_plan, _sel, opts) => {
+        opts.rewriteState.rewriteUsed = true;
+        opts.rewriteState.rewriteKind = 'selective_table_archive';
+        return { outcome: 'committed', rewriteKind: 'selective_table_archive', dataWasReset: false };
+      });
+
+      const store = useVisualizerStore();
+      const baseData = { mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet('角色状态') };
+      store.loadSnapshot(baseData, ['sheet_test_vz2']);
+      store.addSheet('sheet_quest', sheet('任务追踪表'));
+      serviceMock.replayData = JSON.parse(JSON.stringify(baseData));
+      serviceMock.resolveTemplateSwitchMode_ACU.mockReturnValue({ mode: 'inherit' } as any);
+      serviceMock.validateCurrentChatTableRecovery_ACU.mockResolvedValue({ success: true });
+      serviceMock.commitCurrentFloorTemplateChanges_ACU
+        .mockResolvedValueOnce({
+          saved: false,
+          error: 'V2 reveal_source_missing: sheet_quest',
+          historyBlock: sampleHistoryBlock,
+        } as any)
+        .mockResolvedValueOnce({
+          saved: true,
+          mode: 'template_only',
+          messageIndex: 0,
+          checkpoints: [],
+          removedNullRowCount: 0,
+        } as any);
+
+      const dialog = useDialogStore();
+      const savePromise = useVisualizerSave().saveTemplateToCurrentChat();
+      await vi.waitFor(() => expect(dialog.active).not.toBeNull());
+      expect(dialog.active?.actions?.map(a => a.label)).toEqual(['该表从空表开始']);
+      dialog.submitActive('start_empty');
+
+      const saved = await savePromise;
+      expect(saved).toBe(true);
+      expect(executeSpy).toHaveBeenCalledTimes(1);
+      expect(executeSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ scenario: 'evidence_only_sheet' }),
+        { kind: 'start_empty_evidence_sheet' },
+        expect.anything(),
       );
+      expect(serviceMock.commitCurrentFloorTemplateChanges_ACU).toHaveBeenCalledTimes(2);
+      prepareSpy.mockRestore();
+      executeSpy.mockRestore();
     });
   });
 });

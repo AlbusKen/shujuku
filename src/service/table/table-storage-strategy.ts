@@ -71,6 +71,7 @@ let activeInitialization: { mode: StorageMode; promise: Promise<StorageRuntimeLo
 let initializationEpoch_ACU = 0;
 let activeReload_ACU: { scope: ChatOperationScopeSnapshot_ACU; promise: Promise<StorageRuntimeLoadResult_ACU> } | null = null;
 let runtimeLifecycleEpoch_ACU = 0;
+let activeProviderScope: ChatOperationScopeSnapshot_ACU | null = null;
 
 /**
  * 当前存储 runtime 生命周期 epoch（只读）。阶段 D/E 编排层用它构造
@@ -113,6 +114,9 @@ function runtimeIdentityChanged_ACU(
 
 function setRuntimeHealth_ACU(next: Omit<StorageRuntimeHealth_ACU, 'loadToken'>): void {
   runtimeHealth = { ...next, loadToken: runtimeHealth.loadToken + 1 };
+  activeProviderScope = next.status === 'ready'
+    ? captureChatOperationScope_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU())
+    : null;
 }
 
 /** 只读健康快照；绝不触发 provider 懒初始化。 */
@@ -127,6 +131,21 @@ export function isStorageRuntimeReadyForSyncRead_ACU(): boolean {
     && runtimeHealth.expectedMode === expectedMode
     && currentProvider?.mode === expectedMode
     && currentProvider.isReady();
+}
+
+/**
+ * 同步判断 SQLite 运行时是否已就绪且确属当前聊天与隔离标识。
+ * 绝不触发 provider 懒初始化；在途重载/初始化、降级或已切换聊天时返回 false。
+ */
+export function isSqliteRuntimeReadyForCurrentChat_ACU(
+  chatArg: any[] | null | undefined,
+  isolationKey: string,
+): boolean {
+  if (activeReload_ACU || activeInitialization) return false;
+  if (getCurrentStorageMode() !== 'sqlite') return false;
+  if (!isStorageRuntimeReadyForSyncRead_ACU()) return false;
+  if (!activeProviderScope) return false;
+  return chatOperationScopeMatches_ACU(activeProviderScope, chatArg, isolationKey);
 }
 
 /** 同步判断存储运行时是否正处于重载/初始化在途，或 SQLite 运行时尚未就绪。 */

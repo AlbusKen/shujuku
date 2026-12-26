@@ -4240,11 +4240,21 @@ describe('orchestrateManualUpdate_ACU', () => {
     };
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
     mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockImplementationOnce(async () => ({
-      ok: true,
-      boundaryCommitSummary: { selectedSheetKeys: ['sheet_0'], originalFullCheckpointIndex: 4 },
-      verifiedHeadSnapshot: JSON.parse(JSON.stringify(mockCurrentJsonTableData)),
-    }));
+    mockCommitStagedSheetsAtFullBoundaryAtomic.mockImplementationOnce(async (_runId, options) => {
+      // 后段回放到原 full 所在楼层，必须能读到前段刚汇合的表；不改清理后的 scheduleSummary。
+      const { appendFrameSheetTimelineEvents_ACU } = await import('../../../src/service/table/storage-frame-v2-sheet-events');
+      const frame = chat[4].TavernDB_ACU_IsolatedData[''].storageFrame;
+      const sheet = structuredClone(options.stagedSnapshot.sheet_0);
+      appendFrameSheetTimelineEvents_ACU(frame, [{
+        kind: 'sheet_full', createdAt: 3, reason: 'manual', sheetKey: 'sheet_0', data: sheet,
+        timeline: { kind: 'sheet_rebase', activateAtMessageIndex: 4, afterSeq: 0 },
+      }]);
+      return {
+        ok: true,
+        boundaryCommitSummary: { selectedSheetKeys: ['sheet_0'], originalFullCheckpointIndex: 4 },
+        verifiedHeadSnapshot: { ...structuredClone(frame.checkpoint.data), sheet_0: sheet },
+      };
+    });
 
     try {
       const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, {
@@ -9774,7 +9784,7 @@ describe('orchestrateManualCatchUp_ACU', () => {
               version: 2,
               checkpoint: {
                 kind: 'full', reason: 'init', createdAt: 1,
-                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值'], ['1', '真实']] } },
+                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值']] } },
                 event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
               },
               logEntries: [],
@@ -10471,7 +10481,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
               version: 2,
               checkpoint: {
                 kind: 'full', reason: 'init', createdAt: 1,
-                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值'], ['1', '真实']] } },
+                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值']] } },
                 event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
      },
               logEntries: [],
@@ -10531,7 +10541,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
               version: 2,
               checkpoint: {
                 kind: 'full', reason: 'init', createdAt: 1,
-                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值'], ['1', '真实']] } },
+                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值']] } },
                 event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
               },
               logEntries: [],

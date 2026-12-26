@@ -3,7 +3,15 @@ import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite
 import type { TableFillChatView_ACU } from './table-fill-request-guard';
 import { readIsolatedDataContainer_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
-import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { logDebug_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
+import { canonicalizeDisplayName_ACU } from '../../shared/sheet-identity';
+import { parseDDLColumnInfos_ACU } from '../../shared/ddl-utils';
+import { CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU } from '../../data/storage/chat-history';
+import {
+  ensureStableRowIdsForSheetContent_ACU,
+  getChatSheetGuideDataForIsolationKey_ACU,
+  getEffectiveSeedRowsForSheet_ACU,
+} from '../template/chat-scope';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import {
   captureChatOperationScope_ACU,
@@ -14,9 +22,14 @@ import { createCanonicalSnapshotEnvelope_ACU } from './canonical-snapshot-envelo
 import { buildCanonicalSheetCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { getOriginalFullFrameFingerprint_ACU } from './manual-catch-up-provisional-bridge';
 import { isSqliteMode } from './storage-mode';
-import { loadTableStatesAtBoundariesFromFramesV2Detailed_ACU, type TableReplayResultV2_ACU } from './storage-frame-v2-replay';
+import {
+  loadTableStateFromFramesV2Detailed_ACU,
+  loadTableStatesAtBoundariesFromFramesV2Detailed_ACU,
+  type TableReplayResultV2_ACU,
+} from './storage-frame-v2-replay';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
-import type { TableStorageFrameV2_ACU } from './storage-frame-v2-types';
+import type { ManualRefillSessionStateV1_ACU, TableStorageFrameV2_ACU } from './storage-frame-v2-types';
+import { validateManualRefillSessionStateV1_ACU } from './storage-frame-v2-persist';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import { getRuntimeLifecycleEpoch_ACU, hydrateStorageProviderFromSnapshot_ACU } from './table-storage-strategy';
@@ -39,6 +52,8 @@ export type TableFillBoundaryDiagnosticCode_ACU =
   | 'boundary_strict_save_failed'
   | 'runtime_publish_failed'
   | 'boundary_replay_mismatch'
+  | 'boundary_existing_rows_conflict'
+  | 'staged_row_id_collision'
   | 'boundary_commit_failed';
 
 export type TableFillBoundaryStagingPhase =
@@ -96,6 +111,8 @@ export interface TableFillBoundaryStagingPlan_ACU {
  */
 export interface TableFillTargetOverlay_ACU {
   readonly targetSheetKeys: readonly string[];
+  /** 预检通过的存档表仅供起步和汇合复检；sheets 仍只收录实际暂存结果。 */
+  readonly preBoundaryBaseBySheet?: Readonly<Record<string, Sheet_ACU | null>>;
   sheets: Record<string, Sheet_ACU>;
   lastTargetMessageIndex: number | null;
   lastLogicalTarget?: import('../zero-layer/timeline').ZeroLayerFloorRef_ACU & { kind: 'logical' };
@@ -129,6 +146,7 @@ export function createTableFillStagingRunContext_ACU(input: {
   templateFingerprint: string;
   logicalTarget?: import('../zero-layer/timeline').ZeroLayerFloorRef_ACU & { kind: 'logical' };
   storageMode?: 'native' | 'sqlite';
+  preBoundaryBaseBySheet?: Readonly<Record<string, Sheet_ACU | null>>;
 }): TableFillStagingRunContext_ACU {
   return {
     runId: input.runId,
@@ -140,7 +158,10 @@ export function createTableFillStagingRunContext_ACU(input: {
     templateFingerprint: input.templateFingerprint,
     ...(input.logicalTarget ? { logicalTarget: structuredClone(input.logicalTarget) } : {}),
     ...(input.storageMode ? { storageMode: input.storageMode } : {}),
-    overlay: createEmptyTargetOverlay_ACU(input.targetSheetKeys),
+    overlay: {
+      ...createEmptyTargetOverlay_ACU(input.targetSheetKeys),
+      ...(input.preBoundaryBaseBySheet ? { preBoundaryBaseBySheet: JSON.parse(JSON.stringify(input.preBoundaryBaseBySheet)) } : {}),
+    },
   };
 }
 
@@ -181,7 +202,7 @@ export function assembleBucketWorkingView_ACU(
     : {};
   if (!overlay) return base;
   for (const sheetKey of overlay.targetSheetKeys) {
-    const overlaySheet = overlay.sheets[sheetKey];
+    const overlaySheet = overlay.sheets[sheetKey] ?? overlay.preBoundaryBaseBySheet?.[sheetKey];
     if (overlaySheet && typeof overlaySheet === 'object') {
       base[sheetKey] = JSON.parse(JSON.stringify(overlaySheet));
     }
@@ -194,17 +215,469 @@ export function mergeTargetOverlayFromBucket_ACU(
   data: Record<string, any> | null | undefined,
   targetMessageIndex: number | null,
   logicalTarget?: import('../zero-layer/timeline').ZeroLayerFloorRef_ACU & { kind: 'logical' },
+  bucketTargetSheetKeys?: readonly string[],
 ): TableFillTargetOverlay_ACU {
+  const effectiveSheetKeys = Array.isArray(bucketTargetSheetKeys)
+    ? bucketTargetSheetKeys.filter(sheetKey => overlay.targetSheetKeys.includes(sheetKey))
+    : overlay.targetSheetKeys;
   return {
-    targetSheetKeys: overlay.targetSheetKeys,
+    ...overlay,
     sheets: {
       ...overlay.sheets,
-      ...extractTargetOverlaySheets_ACU(data, overlay.targetSheetKeys),
+      ...extractTargetOverlaySheets_ACU(data, effectiveSheetKeys),
     },
     lastTargetMessageIndex: targetMessageIndex,
     ...(logicalTarget ? { lastLogicalTarget: structuredClone(logicalTarget) } : {}),
     stagedBucketCount: overlay.stagedBucketCount + 1,
   };
+}
+
+function extractCanonicalSheetDataRows_ACU(sheet: unknown): string[][] {
+  if (!sheet || typeof sheet !== 'object') return [];
+  const content = (sheet as { content?: unknown }).content;
+  if (!Array.isArray(content) || content.length <= 1) return [];
+  return content.slice(1).map(row => (
+    Array.isArray(row)
+      ? row.map(cell => (cell === null || cell === undefined ? '' : String(cell)))
+      : []
+  ));
+}
+
+interface BoundaryColumnDescriptor_ACU {
+  index: number;
+  header: string;
+  canonical: string;
+  physical: string | null;
+  aliases: Set<string>;
+}
+
+interface BoundaryColumnAlignmentResult_ACU {
+  reliable: boolean;
+  matchedPairs: Array<{ preIndex: number; liveIndex: number }>;
+  addedLiveColIndices: number[];
+}
+
+function extractBoundaryColumnDescriptors_ACU(sheet: unknown): BoundaryColumnDescriptor_ACU[] | null {
+  if (!sheet || typeof sheet !== 'object') return null;
+  const content = (sheet as any).content;
+  if (!Array.isArray(content) || !Array.isArray(content[0])) return null;
+  const headers = content[0].map((cell: unknown) => String(cell ?? '').trim());
+  const ddlText = typeof (sheet as any).sourceData?.ddl === 'string' ? (sheet as any).sourceData.ddl : '';
+  const ddlCols = ddlText ? parseDDLColumnInfos_ACU(ddlText) : [];
+  const hasAlignedDdl = ddlCols.length === headers.length;
+  const rawColumnAliases = (sheet as any).sourceData?.columnAliases;
+  const aliasesByPhysical = new Map<string, Set<string>>();
+  if (rawColumnAliases && typeof rawColumnAliases === 'object' && !Array.isArray(rawColumnAliases)) {
+    for (const [phys, aliasList] of Object.entries(rawColumnAliases)) {
+      if (!Array.isArray(aliasList)) continue;
+      const set = new Set<string>();
+      for (const alias of aliasList) {
+        const canonical = canonicalizeDisplayName_ACU(String(alias ?? ''));
+        if (canonical) set.add(canonical);
+      }
+      if (set.size > 0) aliasesByPhysical.set(phys.trim().toLowerCase(), set);
+    }
+  }
+  const descriptors: BoundaryColumnDescriptor_ACU[] = [];
+  for (let i = 1; i < headers.length; i += 1) {
+    const header = headers[i];
+    const canonical = canonicalizeDisplayName_ACU(header);
+    if (!canonical) return null;
+    const physical = hasAlignedDdl && ddlCols[i]?.sqlName ? ddlCols[i].sqlName.toLowerCase() : null;
+    const aliases = physical && aliasesByPhysical.has(physical)
+      ? new Set(aliasesByPhysical.get(physical)!)
+      : new Set<string>();
+    descriptors.push({ index: i, header, canonical, physical, aliases });
+  }
+  return descriptors;
+}
+
+/**
+ * 按列身份（canonical 显示名 → physical SQL 列名 → columnAliases）将 preSheet 列对齐到 liveSheet 列。
+ * - 任一侧存在空列头、重复列身份歧义、或 preSheet 列在 liveSheet 中找不到唯一对应（如删列或无别名未知改名），
+ *   返回 reliable: false，由调用方按已有内容处理以避免覆盖。
+ */
+function alignSheetColumnsForBoundary_ACU(
+  preSheet: unknown,
+  liveSheet: unknown,
+): BoundaryColumnAlignmentResult_ACU {
+  const preCols = extractBoundaryColumnDescriptors_ACU(preSheet);
+  const liveCols = extractBoundaryColumnDescriptors_ACU(liveSheet);
+  if (!preCols || !liveCols) {
+    return { reliable: false, matchedPairs: [], addedLiveColIndices: [] };
+  }
+  // 检查同一侧是否存在重复 canonical 且无唯一 physical 可消歧
+  const hasAmbiguousDuplicates = (cols: BoundaryColumnDescriptor_ACU[]): boolean => {
+    const seenCanonical = new Map<string, number>();
+    const seenPhysical = new Set<string>();
+    for (const col of cols) {
+      seenCanonical.set(col.canonical, (seenCanonical.get(col.canonical) || 0) + 1);
+      if (col.physical) {
+        if (seenPhysical.has(col.physical)) return true;
+        seenPhysical.add(col.physical);
+      }
+    }
+    for (const col of cols) {
+      if ((seenCanonical.get(col.canonical) || 0) > 1 && !col.physical) return true;
+    }
+    return false;
+  };
+  if (hasAmbiguousDuplicates(preCols) || hasAmbiguousDuplicates(liveCols)) {
+    return { reliable: false, matchedPairs: [], addedLiveColIndices: [] };
+  }
+
+  const matchedPre = new Set<number>();
+  const matchedLive = new Set<number>();
+  const matchedPairs: Array<{ preIndex: number; liveIndex: number }> = [];
+
+  const tryMatchByPredicate = (
+    predicate: (preCol: BoundaryColumnDescriptor_ACU, liveCol: BoundaryColumnDescriptor_ACU) => boolean,
+  ): boolean => {
+    for (const preCol of preCols) {
+      if (matchedPre.has(preCol.index)) continue;
+      const candidates = liveCols.filter(liveCol => !matchedLive.has(liveCol.index) && predicate(preCol, liveCol));
+      if (candidates.length > 1) return false;
+      if (candidates.length === 1) {
+        const chosen = candidates[0];
+        // 同时确认不会与另一条未匹配 preCol 争抢同一个 chosen
+        const competingPre = preCols.filter(other => !matchedPre.has(other.index) && predicate(other, chosen));
+        if (competingPre.length > 1) return false;
+        matchedPre.add(preCol.index);
+        matchedLive.add(chosen.index);
+        matchedPairs.push({ preIndex: preCol.index, liveIndex: chosen.index });
+      }
+    }
+    return true;
+  };
+
+  // 1) canonical 显示名精确匹配
+  if (!tryMatchByPredicate((p, l) => p.canonical === l.canonical)) {
+    return { reliable: false, matchedPairs: [], addedLiveColIndices: [] };
+  }
+  // 2) physical SQL 列名匹配
+  if (!tryMatchByPredicate((p, l) => Boolean(p.physical && l.physical && p.physical === l.physical))) {
+    return { reliable: false, matchedPairs: [], addedLiveColIndices: [] };
+  }
+  // 3) 显式 columnAliases 匹配
+  if (!tryMatchByPredicate((p, l) => l.aliases.has(p.canonical) || p.aliases.has(l.canonical))) {
+    return { reliable: false, matchedPairs: [], addedLiveColIndices: [] };
+  }
+
+  // 若 preSheet 中存在无法在 liveSheet 中对齐的列（如删列或无别名改名），判定无法可靠对齐
+  if (matchedPre.size !== preCols.length) {
+    return { reliable: false, matchedPairs: [], addedLiveColIndices: [] };
+  }
+
+  matchedPairs.sort((a, b) => a.preIndex - b.preIndex);
+  const addedLiveColIndices = liveCols
+    .filter(col => !matchedLive.has(col.index))
+    .map(col => col.index);
+  return { reliable: true, matchedPairs, addedLiveColIndices };
+}
+
+function buildTemplateSeedSheetForBoundary_ACU(
+  sheetKey: string,
+  isolationKey: string,
+): Sheet_ACU | null {
+  try {
+    const guideData = getChatSheetGuideDataForIsolationKey_ACU(isolationKey);
+    const templateObj = parseTableTemplateJson_ACU({ stripSeedRows: false }) as Record<string, any> | null;
+    let seedRows = getEffectiveSeedRowsForSheet_ACU(sheetKey, {
+      guideData,
+      allowTemplateFallback: true,
+    });
+    if (!Array.isArray(seedRows) || seedRows.length === 0) {
+      const guideSeed = (guideData as any)?.[sheetKey]?.[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU];
+      if (Array.isArray(guideSeed) && guideSeed.length > 0) {
+        seedRows = guideSeed;
+      } else {
+        const tplContent = templateObj?.[sheetKey]?.content;
+        if (Array.isArray(tplContent) && tplContent.length > 1) {
+          seedRows = tplContent.slice(1);
+        }
+      }
+    }
+    if (!Array.isArray(seedRows) || seedRows.length === 0) return null;
+    const baseTemplateSheet = templateObj?.[sheetKey] || (guideData as any)?.[sheetKey];
+    if (!baseTemplateSheet || typeof baseTemplateSheet !== 'object' || !Array.isArray(baseTemplateSheet.content) || !Array.isArray(baseTemplateSheet.content[0])) {
+      return null;
+    }
+    const headers = baseTemplateSheet.content[0].slice();
+    const normalizedContent = ensureStableRowIdsForSheetContent_ACU([
+      headers,
+      ...seedRows.map((row: any) => (Array.isArray(row) ? row.slice() : [])),
+    ]);
+    return {
+      ...JSON.parse(JSON.stringify(baseTemplateSheet)),
+      content: normalizedContent,
+    } as Sheet_ACU;
+  } catch {
+    return null;
+  }
+}
+
+function projectOverlaySheetOntoBoundarySchema_ACU(
+  overlaySheet: Sheet_ACU,
+  liveBoundarySheet: Sheet_ACU | undefined,
+): { ok: true; sheet: Sheet_ACU } | { ok: false; error: string } {
+  if (!liveBoundarySheet || typeof liveBoundarySheet !== 'object') {
+    return { ok: true, sheet: overlaySheet };
+  }
+  const overlayHeaders = Array.isArray(overlaySheet.content?.[0]) ? overlaySheet.content[0].map(c => String(c ?? '')) : [];
+  const liveHeaders = Array.isArray(liveBoundarySheet.content?.[0]) ? liveBoundarySheet.content[0].map(c => String(c ?? '')) : [];
+  const overlayDdl = String(overlaySheet.sourceData?.ddl || '').trim();
+  const liveDdl = String(liveBoundarySheet.sourceData?.ddl || '').trim();
+  if (JSON.stringify(overlayHeaders) === JSON.stringify(liveHeaders) && overlayDdl === liveDdl) {
+    return { ok: true, sheet: overlaySheet };
+  }
+  const alignment = alignSheetColumnsForBoundary_ACU(overlaySheet, liveBoundarySheet);
+  if (!alignment.reliable) {
+    return {
+      ok: false,
+      error: `无法将暂存表结构可靠对齐到完整存档的新表头结构（sheetKey=${overlaySheet.uid || ''}）。`,
+    };
+  }
+  const projected = JSON.parse(JSON.stringify(liveBoundarySheet)) as Sheet_ACU;
+  const colCount = liveHeaders.length;
+  const overlayRows = Array.isArray(overlaySheet.content) ? overlaySheet.content.slice(1) : [];
+  const projectedRows: (string | null)[][] = overlayRows.map(row => {
+    const nextRow: (string | null)[] = new Array(colCount).fill('');
+    if (Array.isArray(row)) {
+      nextRow[0] = row[0] ?? '';
+      for (const { preIndex, liveIndex } of alignment.matchedPairs) {
+        if (liveIndex < colCount) {
+          nextRow[liveIndex] = preIndex < row.length ? (row[preIndex] ?? '') : '';
+        }
+      }
+    }
+    return nextRow;
+  });
+  projected.content = [liveBoundarySheet.content[0].slice(), ...projectedRows];
+  return { ok: true, sheet: projected };
+}
+
+/**
+ * 判断完整存档点上的表是否包含「与边界前历史基底不同的已有内容（新增、改动或删除的行）」。
+ * 用规范化字符串多集比对，避免 SQLite 的行序或数字/字符串类型差异产生误报：
+ * - 若 preBaseSheet 为 null（存档前无持久化记录且无对应模板种子行，或存档前基底读不出），
+ *   preRows 为空，仅当存档点已有数据行时返回 true；
+ * - 若两侧表头不同，按列身份对齐后比对：新增列全为空不算新内容，新增列有值算新内容，
+ *   无法可靠对齐时按已有内容处理（返回 true），避免覆盖；
+ * - 若 preBaseSheet 为真实持久化基底或模板种子行基线，只要存档点出现新增/改动行，或删掉了基底里原有的行，
+ *   都返回 true，避免跨存档暂存覆盖新增/改动行或把已删行补回来。
+ */
+export function hasBoundaryExistingRowsConflict_ACU(
+  preBaseSheet: unknown,
+  liveBoundarySheet: unknown,
+): boolean {
+  const liveRows = extractCanonicalSheetDataRows_ACU(liveBoundarySheet);
+  if (!preBaseSheet || typeof preBaseSheet !== 'object') {
+    return liveRows.length > 0;
+  }
+  const preRows = extractCanonicalSheetDataRows_ACU(preBaseSheet);
+  if (liveRows.length !== preRows.length) return true;
+  if (liveRows.length === 0) return false;
+
+  // 相同表头直接比较整行，不要求空列名或重名列具有可推断的列身份。
+  const preHeaders = (preBaseSheet as Sheet_ACU).content?.[0];
+  const liveHeaders = (liveBoundarySheet as Sheet_ACU).content?.[0];
+  const sameHeaders = Array.isArray(preHeaders) && Array.isArray(liveHeaders)
+    && preHeaders.length === liveHeaders.length
+    && preHeaders.every((header, index) => header === liveHeaders[index]);
+  const alignment = sameHeaders ? null : alignSheetColumnsForBoundary_ACU(preBaseSheet, liveBoundarySheet);
+  if (alignment && !alignment.reliable) return true;
+
+  // 新增列只要任一行有非空值即视为已有新内容
+  if (alignment && alignment.addedLiveColIndices.length > 0) {
+    for (const row of liveRows) {
+      for (const colIdx of alignment.addedLiveColIndices) {
+        if (String(row[colIdx] ?? '').trim() !== '') return true;
+      }
+    }
+  }
+
+  const preCounts = new Map<string, number>();
+  for (const row of preRows) {
+    const projected = alignment ? [row[0] ?? '', ...alignment.matchedPairs.map(p => row[p.preIndex] ?? '')] : row;
+    const key = JSON.stringify(projected);
+    preCounts.set(key, (preCounts.get(key) || 0) + 1);
+  }
+  for (const row of liveRows) {
+    const projected = alignment ? [row[0] ?? '', ...alignment.matchedPairs.map(p => row[p.liveIndex] ?? '')] : row;
+    const key = JSON.stringify(projected);
+    const remaining = preCounts.get(key) || 0;
+    if (remaining <= 0) return true;
+    preCounts.set(key, remaining - 1);
+  }
+  return false;
+}
+
+function hasPersistedSheetDataArtifactUpToIndex_ACU(
+  chat: any[],
+  isolationKey: string,
+  maxIndex: number,
+  sheetKey: string,
+): boolean {
+  if (!Array.isArray(chat) || maxIndex < 0) return false;
+  const limit = Math.min(maxIndex, chat.length - 1);
+  for (let index = 0; index <= limit; index += 1) {
+    const message = chat[index];
+    if (!message || message.is_user) continue;
+    const container = readIsolatedDataContainer_ACU(message);
+    const tagData = container?.[isolationKey];
+    if (!isV2TagData_ACU(tagData)) continue;
+    const frame = (tagData as any).storageFrame as TableStorageFrameV2_ACU | undefined;
+    if (!frame) continue;
+    if (frame.checkpoint?.kind === 'full' && frame.checkpoint.data?.[sheetKey]) {
+      return true;
+    }
+    if (getFrameSheetCheckpointRecords_ACU(frame).some(record => record.checkpoint?.sheetKey === sheetKey)) {
+      return true;
+    }
+    for (const entry of frame.logEntries || []) {
+      if (!entry || typeof entry !== 'object') continue;
+      const ops = Array.isArray((entry as any).operations) ? (entry as any).operations : [];
+      if (ops.some((op: any) => (
+        op && typeof op === 'object' && (
+          op.sheetKey === sheetKey
+          || (op.kind === 'data_replace' && Boolean(op.data?.[sheetKey]))
+          || op.kind === 'sql_batch'
+          || op.kind === 'table_edit_dsl'
+        )
+      ))) {
+        return true;
+      }
+      const patches = Array.isArray((entry as any).patches) ? (entry as any).patches : [];
+      if (patches.some((patch: any) => patch && typeof patch === 'object' && patch.sheetKey === sheetKey)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface PreBoundaryCheckpointConflict_ACU {
+  sheetKey: string;
+  sheetName: string;
+  firstPreMessageIndex: number;
+  liveBoundaryRowCount: number;
+  preBaseRowCount: number;
+}
+
+/**
+ * 追平/自动填表跨完整存档前预检：
+ * 核对每个「在完整存档之前确有待填楼层」的表，其完整存档点上是否已存在相对边界前基底的新增、改动或删除。
+ * 注意模板种子行和临时模板垫底不得误判为删除；存档前基底读不出时，存档有行即按已有内容处理。
+ */
+export async function detectPreBoundaryCheckpointConflicts_ACU(params: {
+  chat: any[];
+  isolationKey: string;
+  originalFullIndex: number;
+  firstPreIndexBySheetKey: Readonly<Record<string, number>>;
+}): Promise<{
+  conflicts: PreBoundaryCheckpointConflict_ACU[];
+  preBoundaryBaseBySheet?: Record<string, Sheet_ACU | null>;
+}> {
+  const sheetKeys = Object.keys(params.firstPreIndexBySheetKey).sort();
+  if (!Array.isArray(params.chat) || sheetKeys.length === 0) {
+    return { conflicts: [] };
+  }
+  const fullMessage = params.chat[params.originalFullIndex];
+  const fullContainer = fullMessage ? readIsolatedDataContainer_ACU(fullMessage) : null;
+  const fullTag = fullContainer?.[params.isolationKey];
+  if (!isV2TagData_ACU(fullTag) || (fullTag as any).storageFrame?.checkpoint?.kind !== 'full') {
+    // 非真实 V2 full 帧（例如单元测试中的 mock chat）：跳过预检，交由后续边界校验处理。
+    return { conflicts: [] };
+  }
+  const liveStates = await loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(
+    params.chat,
+    params.isolationKey,
+    [params.originalFullIndex],
+    { updateRuntimeState: false, compatibilityMode: 'disabled' },
+  );
+  const liveBoundary = liveStates.get(params.originalFullIndex);
+  if (!liveBoundary || liveBoundary.baseKind !== 'full_checkpoint' || !liveBoundary.data) {
+    return { conflicts: [] };
+  }
+
+  const preReplayByMaxIndex = new Map<number, TableReplayResultV2_ACU | null>();
+  const distinctPreMaxIndices = [...new Set(
+    sheetKeys.map(sheetKey => params.firstPreIndexBySheetKey[sheetKey] - 1),
+  )];
+  for (const preBaseMaxIndex of distinctPreMaxIndices) {
+    if (preBaseMaxIndex < 0) {
+      preReplayByMaxIndex.set(preBaseMaxIndex, null);
+      continue;
+    }
+    try {
+      const preReplay = await loadTableStateFromFramesV2Detailed_ACU(
+        params.chat,
+        params.isolationKey,
+        {
+          maxMessageIndex: preBaseMaxIndex,
+          updateRuntimeState: false,
+          allowTemporaryTemplateBaseline: true,
+          backgroundFixation: 'skip',
+        },
+      );
+      preReplayByMaxIndex.set(preBaseMaxIndex, preReplay || null);
+    } catch {
+      preReplayByMaxIndex.set(preBaseMaxIndex, null);
+    }
+  }
+
+  const conflicts: PreBoundaryCheckpointConflict_ACU[] = [];
+  const preBoundaryBaseBySheet: Record<string, Sheet_ACU | null> = {};
+  for (const sheetKey of sheetKeys) {
+    const firstPreMessageIndex = params.firstPreIndexBySheetKey[sheetKey];
+    const preBaseMaxIndex = firstPreMessageIndex - 1;
+    const preReplay = preReplayByMaxIndex.get(preBaseMaxIndex) || null;
+    const preBaseData = (preReplay?.data as Record<string, any>) || null;
+    const hasPersistedPreArtifact = hasPersistedSheetDataArtifactUpToIndex_ACU(
+      params.chat,
+      params.isolationKey,
+      preBaseMaxIndex,
+      sheetKey,
+    );
+    const isTemporaryTemplateFallback = Boolean(
+      preReplay
+      && (
+        preReplay.baseKind === 'temporary_template_baseline'
+        || preReplay.compatibilityRepairs?.some(
+          repair => repair.sheetKey === sheetKey && repair.kind === 'temporary_sheet_anchor',
+        )
+      )
+      && !hasPersistedPreArtifact,
+    );
+    const liveBoundarySheet = liveBoundary.data?.[sheetKey];
+    let preBaseSheet: Sheet_ACU | null = (
+      !isTemporaryTemplateFallback && preBaseData?.[sheetKey] && typeof preBaseData[sheetKey] === 'object'
+    )
+      ? (JSON.parse(JSON.stringify(preBaseData[sheetKey])) as Sheet_ACU)
+      : null;
+    // 存档前没有任何持久化记录时：
+    // - 存档为空表时保持 preBaseSheet=null（不得把模板种子行误判为删除）；
+    // - 存档非空时，以该表的模板种子行作为比对基线（仅含未改动模板种子行不算已有新内容，改动/增删则识别出来）。
+    if (!hasPersistedPreArtifact && !preBaseSheet) {
+      const liveRows = extractCanonicalSheetDataRows_ACU(liveBoundarySheet);
+      if (liveRows.length > 0) {
+        preBaseSheet = buildTemplateSeedSheetForBoundary_ACU(sheetKey, params.isolationKey);
+      }
+    }
+    if (hasBoundaryExistingRowsConflict_ACU(preBaseSheet, liveBoundarySheet)) {
+      conflicts.push({
+        sheetKey,
+        sheetName: String((liveBoundarySheet as any)?.name || sheetKey),
+        firstPreMessageIndex,
+        liveBoundaryRowCount: extractCanonicalSheetDataRows_ACU(liveBoundarySheet).length,
+        preBaseRowCount: extractCanonicalSheetDataRows_ACU(preBaseSheet).length,
+      });
+    } else {
+      // 行等价时直接以存档表起步，保留种子行、现有列序和元数据；缺表仍用历史工作视图。
+      preBoundaryBaseBySheet[sheetKey] = (liveBoundarySheet as Sheet_ACU | undefined) ?? null;
+    }
+  }
+  return { conflicts, preBoundaryBaseBySheet };
 }
 
 export function readOriginalFullFrameFingerprint_ACU(
@@ -239,6 +712,7 @@ function assertCandidateWriteSurface_ACU(
   isolationKey: string,
   originalFullIndex: number,
   targetSheetKeys: readonly string[],
+  manualRefillSessionV1?: ManualRefillSessionStateV1_ACU,
 ): string | null {
   if (!Array.isArray(liveChat) || !Array.isArray(candidateChat) || liveChat.length !== candidateChat.length) {
     return 'candidate 改变了消息数量';
@@ -283,9 +757,11 @@ function assertCandidateWriteSurface_ACU(
       const candidateTag = candidateIso[key] && typeof candidateIso[key] === 'object' ? candidateIso[key] : {};
       const liveFrame = (liveTag.storageFrame || {}) as TableStorageFrameV2_ACU;
       const candidateFrame = (candidateTag.storageFrame || {}) as TableStorageFrameV2_ACU;
-      const liveTagRest = { ...liveTag, storageFrame: undefined };
+      // 仅允许本次重填明确提交的进度；未传时仍须与原 tag 完全一致。
+      const expectedTagRest = { ...liveTag, storageFrame: undefined,
+        ...(manualRefillSessionV1 !== undefined ? { manualRefillSessionV1 } : {}) };
       const candidateTagRest = { ...candidateTag, storageFrame: undefined };
-      if (getTableDataFingerprint_ACU(liveTagRest) !== getTableDataFingerprint_ACU(candidateTagRest)) {
+      if (getTableDataFingerprint_ACU(expectedTagRest) !== getTableDataFingerprint_ACU(candidateTagRest)) {
         return 'full checkpoint 宿主 tag 元数据被改写';
       }
       if (getTableDataFingerprint_ACU(liveFrame.checkpoint ?? null) !== getTableDataFingerprint_ACU(candidateFrame.checkpoint ?? null)) {
@@ -687,6 +1163,93 @@ function isBoundaryOperationChatCurrent_ACU(
     && chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey);
 }
 
+function extractCanonicalRowMapById_ACU(sheet: unknown): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const rows = extractCanonicalSheetDataRows_ACU(sheet);
+  for (const row of rows) {
+    const rowId = String(row[0] ?? '').trim();
+    if (!rowId) continue;
+    map.set(rowId, row);
+  }
+  return map;
+}
+
+function getSheetColumnIdentityKeys_ACU(sheet: unknown): string[] | null {
+  if (!sheet || typeof sheet !== 'object') return null;
+  const content = (sheet as any).content;
+  if (!Array.isArray(content) || !Array.isArray(content[0])) return null;
+  const headers = content[0].map((cell: unknown) => String(cell ?? '').trim());
+  const rawColIds = Array.isArray((sheet as any).columnIds) ? (sheet as any).columnIds : null;
+  const keys: string[] = [];
+  for (let i = 1; i < headers.length; i += 1) {
+    const colId = rawColIds && typeof rawColIds[i] === 'string' ? rawColIds[i].trim() : '';
+    keys.push(colId ? `id:${colId}` : `name:${headers[i]}`);
+  }
+  return keys;
+}
+
+function isStagedNewRowPreservedInHead_ACU(
+  stagedRow: string[],
+  candidateRow: string[],
+  overlaySheet: unknown,
+  candidateHeadSheet: unknown,
+): boolean {
+  const overlayKeys = getSheetColumnIdentityKeys_ACU(overlaySheet);
+  const headKeys = getSheetColumnIdentityKeys_ACU(candidateHeadSheet);
+  if (!overlayKeys || !headKeys) {
+    return JSON.stringify(stagedRow) === JSON.stringify(candidateRow);
+  }
+  if (overlayKeys.length === headKeys.length && overlayKeys.every((k, i) => k === headKeys[i])) {
+    return JSON.stringify(stagedRow) === JSON.stringify(candidateRow);
+  }
+  // 后续楼层若发生加列/调列序等结构变更，按列身份比对共同列的值
+  const headIndexByKey = new Map<string, number>();
+  const duplicatedHeadKeys = new Set<string>();
+  headKeys.forEach((key, idx) => {
+    if (headIndexByKey.has(key)) duplicatedHeadKeys.add(key);
+    else headIndexByKey.set(key, idx + 1);
+  });
+  for (let i = 0; i < overlayKeys.length; i += 1) {
+    const key = overlayKeys[i];
+    if (duplicatedHeadKeys.has(key)) continue;
+    const headColIdx = headIndexByKey.get(key);
+    if (headColIdx === undefined) continue;
+    const stagedVal = stagedRow[i + 1] ?? '';
+    const headVal = candidateRow[headColIdx] ?? '';
+    if (stagedVal !== headVal) return false;
+  }
+  return true;
+}
+
+/**
+ * 最后一道汇合保护：检查本次暂存新增的行（liveBoundary 中不存在的 row_id）
+ * 在后续楼层回放后是否被同号新增行覆盖或丢失。
+ * 既有行（liveBoundary 中已存在的 row_id）在后续楼层的正常修改和删除不在此检查范围，避免误报。
+ */
+function findOverwrittenStagedNewRowId_ACU(
+  liveBoundarySheet: unknown,
+  overlaySheet: unknown,
+  liveHeadSheet: unknown,
+  candidateHeadSheet: unknown,
+): string | null {
+  const liveBoundaryRows = extractCanonicalRowMapById_ACU(liveBoundarySheet);
+  const overlayRows = extractCanonicalRowMapById_ACU(overlaySheet);
+  const liveHeadRows = extractCanonicalRowMapById_ACU(liveHeadSheet);
+  const candidateHeadRows = extractCanonicalRowMapById_ACU(candidateHeadSheet);
+
+  for (const [rowId, stagedRow] of overlayRows) {
+    if (liveBoundaryRows.has(rowId)) continue;
+    // 该 row_id 在汇合前边界不存在，但 liveHead 已存在 -> 后续楼层同号新增，必发生覆盖/丢行
+    if (liveHeadRows.has(rowId)) return rowId;
+    const candidateRow = candidateHeadRows.get(rowId);
+    if (!candidateRow) return rowId;
+    if (!isStagedNewRowPreservedInHead_ACU(stagedRow, candidateRow, overlaySheet, candidateHeadSheet)) {
+      return rowId;
+    }
+  }
+  return null;
+}
+
 export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
   runId: string,
   options: {
@@ -698,6 +1261,9 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     /** 仅含目标表的 overlay 快照。 */
     stagedSnapshot: Record<string, any>;
     targetSheetKeys: readonly string[];
+    manualRefillSessionV1?: ManualRefillSessionStateV1_ACU;
+    /** 可选：边界前基底快照；传入时若完整存档点包含基底未见的新增/改动行，拒绝用 sheet_rebase 静默覆盖。 */
+    preBoundaryBaseBySheet?: Readonly<Record<string, Sheet_ACU | null>>;
     signal?: AbortSignal;
     chatView?: TableFillChatView_ACU;
   },
@@ -804,7 +1370,48 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
       return failBoundary_ACU('boundary_replay_mismatch', `boundary commit live replay 验证异常：${error?.message || String(error)}`);
     }
 
+    if (options.preBoundaryBaseBySheet) {
+      const conflictingLabels: string[] = [];
+      for (const sheetKey of targetSheetKeys) {
+        if (!Object.prototype.hasOwnProperty.call(options.preBoundaryBaseBySheet, sheetKey)) continue;
+        const preBaseSheet = options.preBoundaryBaseBySheet[sheetKey];
+        const liveBoundarySheet = liveBoundary.data?.[sheetKey];
+        if (hasBoundaryExistingRowsConflict_ACU(preBaseSheet, liveBoundarySheet)) {
+          const sheetName = String((liveBoundarySheet as any)?.name || sheetKey);
+          conflictingLabels.push(`「${sheetName}」（${sheetKey}）`);
+        }
+      }
+      if (conflictingLabels.length > 0) {
+        return failBoundary_ACU(
+          'boundary_existing_rows_conflict',
+          `跨完整存档汇合已中止：${conflictingLabels.join('、')}在完整存档楼层（消息 #${options.originalFullIndex}）已存在存档前基底未包含的行数据，直接汇合会覆盖既有行。原数据未改动。`,
+        );
+      }
+    }
+
+    // 手动重填（含续跑）不经过内容预检，仍从清理后的历史结构起步，必要时保留原来的列投影。
+    for (const sheetKey of targetSheetKeys) {
+      if (options.preBoundaryBaseBySheet?.[sheetKey]) continue;
+      const projected = projectOverlaySheetOntoBoundarySchema_ACU(
+        overlaySheets[sheetKey],
+        liveBoundary.data?.[sheetKey] as Sheet_ACU | undefined,
+      );
+      if (projected.ok === false) {
+        return failBoundary_ACU(
+          'boundary_existing_rows_conflict',
+          `跨完整存档汇合已取消：${projected.error} 原数据未改动。`,
+        );
+      }
+      overlaySheets[sheetKey] = projected.sheet;
+    }
+
     const originalTagData = JSON.parse(JSON.stringify(originalContainer[isolationKey]));
+    if (options.manualRefillSessionV1 !== undefined) {
+      const validation = validateManualRefillSessionStateV1_ACU(options.manualRefillSessionV1);
+      if (validation.valid === false) return failBoundary_ACU('candidate_write_surface_violation', validation.error);
+      originalTagData.manualRefillSessionV1 = JSON.parse(JSON.stringify(validation.session));
+    }
+
     const frame = originalTagData.storageFrame as TableStorageFrameV2_ACU;
     let maxSeq = Math.max(0, ...(frame.logEntries || []).map(entry => Number((entry as any).seq) || 0));
     for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
@@ -850,6 +1457,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
       isolationKey,
       options.originalFullIndex,
       targetSheetKeys,
+      options.manualRefillSessionV1,
     );
     if (writeSurfaceError) {
       return failBoundary_ACU('candidate_write_surface_violation', `boundary commit 写入面越权：${writeSurfaceError}。`);
@@ -890,12 +1498,27 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
       for (const sheetKey of sheetKeys) {
         const isTarget = targetSheetKeys.includes(sheetKey);
         if (isTarget) {
-          if (canonicalSheetFingerprint_ACU(candidateBoundary.data?.[sheetKey]) !== canonicalSheetFingerprint_ACU(overlaySheets[sheetKey])) {
-            logWarn_ACU(`[TableFillBoundaryStaging] selected_sheet_boundary_mismatch: runId=${runId}, cutoff=${options.originalFullIndex}, sheetKey=${sheetKey}, overlay=${canonicalSheetFingerprint_ACU(overlaySheets[sheetKey])}, candidate=${canonicalSheetFingerprint_ACU(candidateBoundary.data?.[sheetKey])}`);
+          const candidateFingerprint = canonicalSheetFingerprint_ACU(candidateBoundary.data?.[sheetKey]);
+          const overlayFingerprint = canonicalSheetFingerprint_ACU(overlaySheets[sheetKey]);
+          if (candidateFingerprint !== overlayFingerprint) {
+            logWarn_ACU(`[TableFillBoundaryStaging] selected_sheet_boundary_mismatch: runId=${runId}, cutoff=${options.originalFullIndex}, sheetKey=${sheetKey}, overlay=${overlayFingerprint}, candidate=${candidateFingerprint}`);
             return failBoundary_ACU('selected_sheet_boundary_mismatch', `boundary commit 后 selected sheet 边界回放不一致：${sheetKey}。`);
           }
           if (!candidateHead.data?.[sheetKey] || typeof candidateHead.data[sheetKey] !== 'object') {
             return failBoundary_ACU('selected_sheet_boundary_mismatch', `boundary commit 候选 head 缺少目标表：${sheetKey}。`);
+          }
+          const collidedRowId = findOverwrittenStagedNewRowId_ACU(
+            liveBoundary.data?.[sheetKey],
+            overlaySheets[sheetKey],
+            liveHead.data?.[sheetKey],
+            candidateHead.data?.[sheetKey],
+          );
+          if (collidedRowId !== null) {
+            logWarn_ACU(`[TableFillBoundaryStaging] staged_row_id_collision: runId=${runId}, cutoff=${options.originalFullIndex}, head=${headIndex}, sheetKey=${sheetKey}, rowId=${collidedRowId}`);
+            return failBoundary_ACU(
+              'staged_row_id_collision',
+              `boundary commit 检测到暂存新增行与后续楼层撞号被覆盖：${sheetKey}（row_id=${collidedRowId}），已取消汇合，原数据未改动。`,
+            );
           }
           continue;
         }

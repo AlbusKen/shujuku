@@ -156,6 +156,7 @@ import { assertSingleActiveFullCheckpointV2_ACU } from '../../src/service/table/
 import { deleteTemplatePreset_ACU, getTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
 import { useVisualizerStore } from '../../src/presentation-v2/stores/visualizer-store';
 import { useVisualizerSave } from '../../src/presentation-v2/composables/visualizer/useVisualizerSave';
+import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
 import { useToastStore, __resetToastStoreForTests } from '../../src/presentation-v2/stores/toast-store';
 
 function makeSheet(name = '背包', rows: any[][] = [['1', '铁剑']], extras: Record<string, any> = {}) {
@@ -884,10 +885,16 @@ describe('独立复核阻断 2：经真实 mergeAllIndependentTablesDetailed_ACU
       store.sheetOrder.push('sheet_draft');
       store.setDirty(true);
 
+      const dialogStore = useDialogStore();
+      const chooseSpy = vi.spyOn(dialogStore, 'choose').mockResolvedValue(null);
+
       const saved = await useVisualizerSave().saveTemplateToCurrentChat();
 
       expect(saved).toBe(false);
-      // 建档评估已在 missing_in_replay 拦截，未写入新存档
+      expect(chooseSpy).toHaveBeenCalledTimes(1);
+      expect(chooseSpy.mock.calls[0]?.[0]?.title).toBe('聊天记录与当前界面表格不一致');
+      expect(chooseSpy.mock.calls[0]?.[0]?.message).toContain('仅指导表新表');
+      // 用户点取消后零写入，未写入新存档，草稿保留
       expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
       expect(store.tempData?.sheet_draft?.name).toBe('待保存新表');
     }
@@ -1142,14 +1149,18 @@ describe('独立复核阻断 2：经真实 mergeAllIndependentTablesDetailed_ACU
       h.state.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries.operations[0].cells[1] = '外部改为秘银剑';
       clearLiveReplayCache_ACU();
 
+      const dialogStore = useDialogStore();
+      const chooseSpy = vi.spyOn(dialogStore, 'choose').mockResolvedValue(null);
+
       const saved = await useVisualizerSave().saveTemplateToCurrentChat();
 
       expect(saved).toBe(false);
+      expect(chooseSpy).toHaveBeenCalledTimes(1);
+      const chooseOpts = chooseSpy.mock.calls[0]?.[0];
+      expect(`${chooseOpts?.title || ''}\n${chooseOpts?.message || ''}`).toContain('不一致');
+      expect(chooseOpts?.message).toContain('背包');
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
       expect(store.tempData?.sheet_draft?.name).toBe('保留草稿2');
-      // 建档前即被 runtimeDiffs 拦截或基线核对拦截，均不得提交草稿
-      const errOrWarn = useToastStore().items.find(item => item.kind === 'error')?.text || '';
-      expect(errOrWarn).toContain('不一致');
-      expect(errOrWarn).toContain('背包');
     }
 
     // 3) 历史中真实存在的表多出（外部新增真实历史表）-> 拦截并保留草稿
@@ -1169,14 +1180,56 @@ describe('独立复核阻断 2：经真实 mergeAllIndependentTablesDetailed_ACU
       h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_extra = makeSheet('外部新增历史表', [['1', '记录']], { uid: 'sheet_extra', orderNo: 2 });
       clearLiveReplayCache_ACU();
 
+      const dialogStore = useDialogStore();
+      const chooseSpy = vi.spyOn(dialogStore, 'choose').mockResolvedValue(null);
+
       const saved = await useVisualizerSave().saveTemplateToCurrentChat();
 
       expect(saved).toBe(false);
+      expect(chooseSpy).toHaveBeenCalledTimes(1);
+      const chooseOpts = chooseSpy.mock.calls[0]?.[0];
+      expect(`${chooseOpts?.title || ''}\n${chooseOpts?.message || ''}`).toContain('不一致');
+      expect(chooseOpts?.message).toContain('外部新增历史表');
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
       expect(store.tempData?.sheet_draft?.name).toBe('保留草稿3');
-      const errOrWarn = useToastStore().items.find(item => item.kind === 'error')?.text || '';
-      expect(errOrWarn).toContain('不一致');
-      expect(errOrWarn).toContain('外部新增历史表');
     }
+  });
+
+  it('与界面不一致时选择采用聊天记录内容后，若草稿基线与新存档不一致则停止保存、保留草稿并说明新存档已保存，不得覆盖刚采用的内容', async () => {
+    h.state.storageMode = 'native';
+    buildLegacyChatWithGuideOverlay();
+    const { store } = await loadVisualizerFromRealMerge();
+    store.tempData!.sheet_draft = makeSheet('保留草稿-采用后不覆盖', [], { uid: 'sheet_draft', orderNo: 2 });
+    store.sheetOrder.push('sheet_draft');
+    store.setDirty(true);
+
+    // 外部改动聊天中第 2 楼的行数据，使其与编辑器打开时的基线不一致
+    h.state.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries.operations[0].cells[1] = '外部改为秘银剑';
+    clearLiveReplayCache_ACU();
+
+    const dialogStore = useDialogStore();
+    const chooseSpy = vi.spyOn(dialogStore, 'choose').mockResolvedValue('adopt_readable');
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(false);
+    expect(chooseSpy).toHaveBeenCalledTimes(1);
+    expect(chooseSpy.mock.calls[0]?.[0]?.title).toBe('聊天记录与当前界面表格不一致');
+    // 选择采用后只写入一次新存档，草稿未提交覆盖
+    expect(h.saveChatToHostStrict).toHaveBeenCalledTimes(1);
+    expect(store.tempData?.sheet_draft?.name).toBe('保留草稿-采用后不覆盖');
+    const errMsg = useToastStore().items.find(item => item.kind === 'error')?.text || '';
+    expect(errMsg).toContain('建立新存档并留有备份');
+    expect(errMsg).toContain('基线不一致');
+    expect(errMsg).toContain('背包');
+
+    // 冷回放核对：刚采用的内容完整保留，未被草稿覆盖
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data.sheet_0?.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '外部改为秘银剑']]);
+    expect(replayed?.data.sheet_draft).toBeUndefined();
   });
 
   it('草稿打开后指导表新增一张表且原有表元数据与回放相同：保存必须被拦截且草稿保留', async () => {

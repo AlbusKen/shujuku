@@ -88,6 +88,7 @@ describe('K2F-1: 历史已改写后命中 historyBlock 的报错文案', () => {
     }));
     vi.doMock('../../src/presentation-v2/composables/useTemplateRecoveryGuard', () => ({
       ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+      resolveTemplateCommitUnreadableChoice_ACU: vi.fn(async () => ({ retry: false, handled: false })),
       captureCurrentRecoveryScope_ACU: () => ({ chatKey: currentChatKey, isolationKey: currentIsolationKey }),
       currentRecoveryScopeMatches_ACU: (scope: { chatKey: string; isolationKey: string }) => (
         scope.chatKey === currentChatKey && scope.isolationKey === currentIsolationKey
@@ -317,6 +318,7 @@ describe('K2F-2: deletePreset 切聊保护', () => {
     }));
     vi.doMock('../../src/presentation-v2/composables/useTemplateRecoveryGuard', () => ({
       ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU: vi.fn(async () => ({ success: true, dataWasReset: false })),
+      resolveTemplateCommitUnreadableChoice_ACU: vi.fn(async () => ({ retry: false, handled: false })),
       captureCurrentRecoveryScope_ACU: () => ({ chatKey: currentChatKey, isolationKey: currentIsolationKey }),
       currentRecoveryScopeMatches_ACU: (scope: { chatKey: string; isolationKey: string }) => (
         scope.chatKey === currentChatKey && scope.isolationKey === currentIsolationKey

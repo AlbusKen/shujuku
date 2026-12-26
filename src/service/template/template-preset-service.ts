@@ -1109,6 +1109,22 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         return undefined;
     };
 
+    const extractSheetDefinitionsForTemplateChoice = (
+        ...sources: Array<Record<string, any> | null | undefined>
+    ): Record<string, any> | undefined => {
+        const defs: Record<string, any> = {};
+        for (const src of sources) {
+            if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+            for (const [key, value] of Object.entries(src)) {
+                if (!key.startsWith('sheet_') || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+                if (Array.isArray((value as any).content) && Array.isArray((value as any).content[0]) && (value as any).content[0].length > 0) {
+                    defs[key] = JSON.parse(JSON.stringify(value));
+                }
+            }
+        }
+        return Object.keys(defs).length > 0 ? defs : undefined;
+    };
+
     const attemptCurrentTableArchiveAndRecheck = async (
         triggerReason: string,
         historyBlock?: V2HistoryBlockDetail_ACU,
@@ -1169,6 +1185,8 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                     }),
                     ...(historyBlock ? { historyBlock } : {}),
                     currentTableArchiveAssessment: archiveAttempt.assessment,
+                    unreadableChoiceNeeded: true,
+                    templateSheetDefinitions: extractSheetDefinitionsForTemplateChoice(snapshot.templateObj),
                 },
             };
         }
@@ -1377,10 +1395,48 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             };
         }
         if (plan.blockers.length > 0) {
+            let revealHistoryBlock: V2HistoryBlockDetail_ACU | undefined;
+            if (plan.revealHistoryBlock) {
+                const rawBlock = plan.revealHistoryBlock;
+                let aiFloor: number | undefined;
+                if (typeof rawBlock.messageIndex === 'number' && Number.isInteger(rawBlock.messageIndex) && rawBlock.messageIndex >= 0 && rawBlock.messageIndex < liveChat.length) {
+                    let count = 0;
+                    for (let idx = 0; idx <= rawBlock.messageIndex; idx += 1) {
+                        if (liveChat[idx] && !liveChat[idx].is_user) count += 1;
+                    }
+                    if (count > 0) aiFloor = count;
+                }
+                revealHistoryBlock = {
+                    code: rawBlock.code,
+                    sheetKey: rawBlock.sheetKey,
+                    ...(rawBlock.sheetName ? { sheetName: rawBlock.sheetName } : {}),
+                    ...(typeof rawBlock.messageIndex === 'number' && Number.isInteger(rawBlock.messageIndex)
+                        ? { messageIndex: rawBlock.messageIndex }
+                        : {}),
+                    ...(aiFloor !== undefined ? { aiFloor } : {}),
+                    reason: rawBlock.reason,
+                };
+            }
+            const revealTemplateDefs = revealHistoryBlock
+                ? extractSheetDefinitionsForTemplateChoice(
+                    plan.revealHistoryBlock?.templateSheet
+                        ? { [revealHistoryBlock.sheetKey]: plan.revealHistoryBlock.templateSheet }
+                        : undefined,
+                    targetTemplateData,
+                    plan.candidateData,
+                )
+                : undefined;
             return {
                 saved: false,
                 blockers: plan.blockers,
                 error: decoratePostRewriteFailureError_ACU(effectiveRewriteState, plan.blockers.join('；'), '模板切换'),
+                ...(revealHistoryBlock ? {
+                    historyBlock: revealHistoryBlock,
+                    ...(!effectiveRewriteState.rewriteUsed ? {
+                        unreadableChoiceNeeded: true,
+                        ...(revealTemplateDefs ? { templateSheetDefinitions: revealTemplateDefs } : {}),
+                    } : {}),
+                } : {}),
             };
         }
         // ═══ 阶段 D：merge 模式显式合并（计划 D2）═══
@@ -1538,6 +1594,9 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
 
         const rawCommitError = typeof committed.error === 'string' ? committed.error : '';
         const isStaleConflict = /^V2 stale_revision_conflict(?:\b|:)/.test(rawCommitError);
+        const choiceTemplateDefs = commitHistoryBlock
+            ? extractSheetDefinitionsForTemplateChoice(plan.candidateData, targetTemplateData)
+            : undefined;
         return {
             ...committed,
             error: isStaleConflict
@@ -1545,6 +1604,10 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                 : decoratePostRewriteFailureError_ACU(effectiveRewriteState, rawCommitError || '模板提交失败。', '模板切换'),
             blockers: plan.blockers,
             audit: plan.audit,
+            ...(commitHistoryBlock && !effectiveRewriteState.rewriteUsed ? {
+                unreadableChoiceNeeded: true,
+                ...(choiceTemplateDefs ? { templateSheetDefinitions: choiceTemplateDefs } : {}),
+            } : {}),
         };
     }
 
