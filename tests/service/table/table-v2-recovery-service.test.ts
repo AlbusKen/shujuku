@@ -1083,6 +1083,26 @@ describe('table-v2-recovery-service', () => {
     expect(h.chat).toEqual(beforeSame);
   });
 
+  it('K3C：处理前原始备份保留有效容器中损坏的数据槽，不导出其他槽位，不改动聊天', () => {
+    const chat = [
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': 'bad-slot', other: 'unrelated' } },
+      { is_user: false, TavernDB_ACU_IsolatedData: JSON.stringify({ '': ['bad-array'] }) },
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': false } },
+      { is_user: false, TavernDB_ACU_IsolatedData: { '': null } },
+      { is_user: false, TavernDB_ACU_IsolatedData: { other: 'unrelated' } },
+    ];
+    const before = JSON.stringify(chat);
+    const exported = exportCurrentChatRawV2FramesBackup_ACU('', chat);
+    expect(exported.frameCount).toBe(3);
+    expect(exported.frames).toEqual([
+      { messageIndex: 0, aiFloor: 1, malformed: true, rawIsolatedData: 'bad-slot' },
+      { messageIndex: 1, aiFloor: 2, malformed: true, rawIsolatedData: ['bad-array'] },
+      { messageIndex: 2, aiFloor: 3, malformed: true, rawIsolatedData: false },
+    ]);
+    expect(JSON.stringify(chat)).toBe(before);
+    expect(h.save).not.toHaveBeenCalled();
+  });
+
   it('缺口 5：exportCurrentChatRawV2FramesBackup_ACU 导出畸形帧、损坏隔离容器、仅含 recoveryBackup 的槽位及 recoveryBackupHistory', () => {
     const existingBackup = {
       version: 1 as const,
