@@ -3,10 +3,11 @@
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDDLColumnNames, parseDDLTableName } from '../../src/data/sqlite/schema-mapper';
-import { purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
+import { clearManualRefillSheetDataInRange_ACU, purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
 import { disposeStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
 import { executeCardUpdateCore_ACU, orchestrateManualUpdate_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
-import { getSortedSheetKeys_ACU } from '../../src/service/template/chat-scope';
+import { getCurrentChatTemplateScopeState_ACU, getSortedSheetKeys_ACU } from '../../src/service/template/chat-scope';
+import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
 import { applyChatTemplateSnapshotWithReconciliation_ACU } from '../../src/service/template/template-preset-service';
 import { useVisualizerConfigEditing } from '../../src/presentation-v2/composables/visualizer/useVisualizerConfigEditing';
 import { useVisualizerData } from '../../src/presentation-v2/composables/visualizer/useVisualizerData';
@@ -71,6 +72,7 @@ async function openOriginalSheet() {
   useVisualizerData().addSheet('A');
   const original = store.currentSheetKey!;
   host.template = JSON.stringify(store.tempData);
+  _set_TABLE_TEMPLATE_ACU(host.template);
   const data = JSON.parse(host.template);
   data[original].content.push(oldRow);
   const init = buildCanonicalFullCheckpoint_ACU({ data, reason: 'init', createdAt: Date.now() });
@@ -219,9 +221,11 @@ describe.each(['native', 'sqlite'] as const)('编辑器改名再新建同名表 
     expect(host.respond).toHaveBeenCalled();
   }
 
-  it('重填从改名前的楼层开始，仅重填 B，不丢新 A 的行', async () => {
-    const { original, added } = await renameAndAdd(false);
+  it.each([false, true])('重填从改名前的楼层开始，仅重填 B，不丢新 A 的行（分次保存：%s）', async separate => {
+    const { original, added } = await renameAndAdd(separate);
     await appendRows([original, added]);
+    const template = JSON.parse(getCurrentChatTemplateScopeState_ACU().templateStr);
+    expect(template[original].content).toEqual([['row_id', '列1', '列2']]);
     await refill([original]);
     expect(summarize(await replay())).toEqual({
       [original]: { name: 'B', rows: [['1', 'B', '重填']] },
@@ -229,8 +233,21 @@ describe.each(['native', 'sqlite'] as const)('编辑器改名再新建同名表 
     });
   });
 
-  it.each(['可见', '隐藏'])('仅重填新 A，%s的 B 保留改名前后的行', async visibility => {
+  it('只预清理新 A 后，不应因丢失同批 introduction 令 B 恢复别名 A', async () => {
     const { original, added } = await renameAndAdd(false);
+    await appendRows([original, added]);
+    await refresh();
+    await clearManualRefillSheetDataInRange_ACU([0, 1, 2], [added]);
+    const data = await replay();
+    expect(data[original].sourceData.tableAliases).toBeUndefined();
+    expect(summarize(data)).toEqual({
+      [original]: { name: 'B', rows: [oldRow, ['2', 'B', '新行']] },
+      [added]: { name: 'A', rows: [] },
+    });
+  });
+
+  it.each(['可见', '分次保存', '隐藏'])('仅重填新 A，%s的 B 保留改名前后的行', async visibility => {
+    const { original, added } = await renameAndAdd(visibility === '分次保存');
     const template = await replay();
     template[original].content.splice(1);
     await appendRows([original, added]);
@@ -238,6 +255,8 @@ describe.each(['native', 'sqlite'] as const)('编辑器改名再新建同名表 
       await switchTemplate({ mate: template.mate, [added]: template[added] });
       expect(summarize(await replay())).toEqual({ [added]: { name: 'A', rows: [['1', 'A', '新行']] } });
     }
+    const beforeCleanup = await replay();
+    expect(beforeCleanup[added].content.slice(1)).toEqual([['1', 'A', '新行']]);
     await refill([added]);
     if (visibility === '隐藏') await switchTemplate(template);
     expect(summarize(await replay())).toEqual({

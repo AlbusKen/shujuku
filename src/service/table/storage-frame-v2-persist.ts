@@ -518,6 +518,7 @@ function buildReplacementPurgedIsolatedDataOverrides_ACU(
       tagData.storageFrame,
       new Set(aliases.sheetKeys),
       aliases.sqlTableNames,
+      aliases.independentSheetKeys,
     )) {
       overrides.set(messageIndex, nextIsolatedData);
     }
@@ -572,6 +573,7 @@ function removeFailingOperationFromFrame_ACU(
   failure: { seq: number; operationIndex: number; kind: string; failingStatementIndex: number | null },
   targetSheetKeySet: ReadonlySet<string>,
   targetSqlTableNames: ReadonlySet<string>,
+  independentSheetKeys?: ReadonlySet<string>,
 ): boolean {
   if (!isObjectRecord_ACU(frame) || !Array.isArray(frame.logEntries)) return false;
   const entryIdx = frame.logEntries.findIndex(
@@ -613,7 +615,7 @@ function removeFailingOperationFromFrame_ACU(
     const single = { ...op, statements: [statements[badIndex]] };
     const owned = op.kind === 'sql_sheet_batch'
       ? (typeof op.sheetKey === 'string' && sheetKeySet.has(op.sheetKey))
-        || purgeSqlSheetBatchOperationV2_ACU(single, effectiveSqlTableNames).changed
+        || purgeSqlSheetBatchOperationV2_ACU(single, effectiveSqlTableNames, independentSheetKeys).changed
       : purgeSqlBatchOperationV2_ACU(single, effectiveSqlTableNames).changed;
     if (!owned) return false;
     if (statements.length === 1) operations.splice(index, 1);
@@ -622,7 +624,7 @@ function removeFailingOperationFromFrame_ACU(
       if (Array.isArray(op.params)) op.params.splice(badIndex, 1);
     }
   } else if (isPatch) {
-    const purged = purgePatchArrayV2_ACU([op], sheetKeySet, effectiveSqlTableNames);
+    const purged = purgePatchArrayV2_ACU([op], sheetKeySet, effectiveSqlTableNames, independentSheetKeys);
     if (!purged.changed) return false;
     if (Array.isArray(purged.value) && purged.value.length) operations[index] = purged.value[0];
     else operations.splice(index, 1);
@@ -739,6 +741,7 @@ export async function buildUnreadableOnlyPurgedIsolatedDataOverrides_ACU(
         },
         targetSheetKeySet,
         targetSqlTableNames,
+        aliases.independentSheetKeys,
       );
       if (!removed) return overrides;
       overrides.set(failurePoint.messageIndex, nextIsolatedData);

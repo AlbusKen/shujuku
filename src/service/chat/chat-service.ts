@@ -3391,7 +3391,7 @@ async function clearTableDataAtFloorsCore_ACU(
         if (!msg || msg.is_user) continue;
 
         const changed = targetAliases
-            ? purgeTargetSheetKeysFromMessage_ACU(msg, targetAliases.sheetKeys, idx)
+            ? purgeSheetKeysFromMessage_ACU(msg, targetAliases.sheetKeys, targetAliases.independentSheetKeys)
             : clearTableFieldsForIsolation_ACU(msg, isolationKey, isolationConfig);
         if (clearsSummaryOrOutline) {
             const tagData = readIsolatedTagData_ACU(msg, isolationKey);
@@ -3508,7 +3508,7 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(
         const msg = candidateChat[idx];
         if (!msg || msg.is_user) continue;
 
-        const changed = purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg, isolationKey, purgeSheetKeys, knownSqlTableNames);
+        const changed = purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg, isolationKey, purgeSheetKeys, knownSqlTableNames, targetAliases.independentSheetKeys);
         if (clearsSummaryOrOutline) {
             const isolatedData = msg?.TavernDB_ACU_IsolatedData;
             const tagData = isolatedData && typeof isolatedData === 'object' && !Array.isArray(isolatedData)
@@ -4779,8 +4779,8 @@ export async function replaceManualRefillSheetBaselineInRangeAtomic_ACU(
             for (const idx of normalizedIndices) {
                 const msg = chat[idx];
                 if (!msg || msg.is_user) continue;
-                const removedBaseline = purgeSheetKeysFromMessageForIsolation_ACU(msg, options.isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames);
-                const removedIncremental = purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg, options.isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames);
+                const removedBaseline = purgeSheetKeysFromMessageForIsolation_ACU(msg, options.isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
+                const removedIncremental = purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg, options.isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
                 if (clearsSummaryOrOutline) {
                     const tagData = readIsolatedTagData_ACU(msg, options.isolationKey);
                     await deleteVectorIndexManifestFromTagData_ACU(tagData, { deleteExternal: false, onManifest: manifest => vectorManifestsToDeleteAfterCommit.push(manifest) });
@@ -4918,7 +4918,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
             const isTransitionArchiveRoot = root?.archiveProvenance?.kind === 'current_table_archive'
                 && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
-            const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames);
+            const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
             if (isTransitionArchiveRoot && changed && root) {
                 let preRangeReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> | null = null;
                 let preRangeReplayFailed = false;
@@ -5122,10 +5122,6 @@ export async function clearManualRefillSheetDataInRange_ACU(
     });
 }
 
-function purgeTargetSheetKeysFromMessage_ACU(msg: any, targetSheetKeys: string[], _messageIndex: number): boolean {
-    return purgeSheetKeysFromMessage_ACU(msg, targetSheetKeys);
-}
-
 /**
  * 按表清理前把目标 key 扩展为「同一显示名的全部 key 代 + 全部 SQL 物理表名」。
  * 扩展出别名时写日志，方便排查"删了 A 表为什么 B key 的数据也没了"。
@@ -5135,7 +5131,7 @@ function resolveSheetIdentityAliasesForClear_ACU(
     isolationKey: string,
     targetSheetKeys: string[],
     logScope: string,
-): { sheetKeys: string[]; sqlTableNames: string[] } {
+): ReturnType<typeof collectSheetIdentityAliasesForPurge_ACU> {
     const aliases = collectSheetIdentityAliasesForPurge_ACU(chat, isolationKey, targetSheetKeys, currentJsonTableData_ACU as Record<string, any> | null);
     const requested = new Set(targetSheetKeys);
     const expandedKeys = aliases.sheetKeys.filter(sheetKey => !requested.has(sheetKey));

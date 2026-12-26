@@ -514,7 +514,13 @@ export function purgeSqlBatchOperationV2_ACU(operation: any, targetSqlTableNames
  * 但语句里的物理表名不会变。key 不命中时按 tableName / 语句改写的表名再判一次，
  * 否则「删除主角信息表」会放过旧 key 写下的 INSERT INTO zhujuexinxibiao。
  */
-export function purgeSqlSheetBatchOperationV2_ACU(operation: any, targetSqlTableNames: Set<string>): { operation: any | null; changed: boolean } {
+export function purgeSqlSheetBatchOperationV2_ACU(
+    operation: any,
+    targetSqlTableNames: Set<string>,
+    independentSheetKeys?: ReadonlySet<string>,
+): { operation: any | null; changed: boolean } {
+    // 带键操作已归属另一张独立表时，旧物理名不再是清理依据。
+    if (independentSheetKeys?.has(operation.sheetKey)) return { operation, changed: false };
     const tableName = normalizeSqlIdentifierForPurge_ACU(operation.tableName);
     if (tableName && targetSqlTableNames.has(tableName)) {
         return { operation: null, changed: true };
@@ -526,7 +532,7 @@ function purgeOperationV2_ACU(
     operation: any,
     sheetKeys: Set<string>,
     targetSqlTableNames: Set<string>,
-    options: { purgeCheckpointFallbackBase?: boolean } = {},
+    options: { purgeCheckpointFallbackBase?: boolean; independentSheetKeys?: ReadonlySet<string> } = {},
 ): { operation: any | null; changed: boolean } {
     if (!isObjectRecord_ACU(operation)) return { operation, changed: false };
 
@@ -564,13 +570,15 @@ function purgeOperationV2_ACU(
     }
 
     if (operation.kind === 'sql_sheet_batch') {
-        return purgeSqlSheetBatchOperationV2_ACU(operation, targetSqlTableNames);
+        return purgeSqlSheetBatchOperationV2_ACU(operation, targetSqlTableNames, options.independentSheetKeys);
     }
 
     return { operation, changed: false };
 }
 
-function purgePatchV2_ACU(patch: any, sheetKeys: Set<string>, targetSqlTableNames: Set<string>): { patch: any | null; changed: boolean } {
+function purgePatchV2_ACU(
+    patch: any, sheetKeys: Set<string>, targetSqlTableNames: Set<string>, independentSheetKeys?: ReadonlySet<string>,
+): { patch: any | null; changed: boolean } {
     if (!isObjectRecord_ACU(patch)) return { patch, changed: false };
     if (
         (patch.kind === 'sheet_replace'
@@ -593,7 +601,7 @@ function purgePatchV2_ACU(patch: any, sheetKeys: Set<string>, targetSqlTableName
         return { patch: result.operation, changed: result.changed };
     }
     if (patch.kind === 'sql_sheet_batch') {
-        const result = purgeSqlSheetBatchOperationV2_ACU(patch, targetSqlTableNames);
+        const result = purgeSqlSheetBatchOperationV2_ACU(patch, targetSqlTableNames, independentSheetKeys);
         return { patch: result.operation, changed: result.changed };
     }
     return { patch, changed: false };
@@ -613,7 +621,7 @@ function purgeOperationArrayV2_ACU(
     operations: any,
     sheetKeys: Set<string>,
     targetSqlTableNames: Set<string>,
-    options: { purgeCheckpointFallbackBase?: boolean } = {},
+    options: { purgeCheckpointFallbackBase?: boolean; independentSheetKeys?: ReadonlySet<string> } = {},
 ): { value: any; changed: boolean } {
     if (!Array.isArray(operations)) return { value: operations, changed: false };
     let changed = false;
@@ -634,12 +642,14 @@ function hasMeaningfulManualRefillLogPayloadV2_ACU(entry: any): boolean {
     return hasNonEmptyArray_ACU(entry?.operations) || hasNonEmptyArray_ACU(entry?.patches) || hasNonEmptyArray_ACU(entry?.filledSheetKeys) || hasNonEmptyArray_ACU(entry?.changedSheetKeys) || hasNonEmptyArray_ACU(entry?.groupKeys) || hasNonEmptyArray_ACU(entry?.event?.filledSheetKeys) || hasNonEmptyArray_ACU(entry?.event?.changedSheetKeys) || hasNonEmptyArray_ACU(entry?.event?.groupKeys) || (Array.isArray(entry?.writeSet) && entry.writeSet.some((unit: any) => isObjectRecord_ACU(unit) && unit.kind !== 'all')) || hasNonEmptyArray_ACU(entry?.manualRefillProgress?.selectedSheetKeys) || (isObjectRecord_ACU(entry?.manualRefillProgress?.completedSheetMessageIndexByKey) && Object.keys(entry.manualRefillProgress.completedSheetMessageIndexByKey).length > 0);
 }
 
-export function purgePatchArrayV2_ACU(patches: any, sheetKeys: Set<string>, targetSqlTableNames: Set<string>): { value: any; changed: boolean } {
+export function purgePatchArrayV2_ACU(
+    patches: any, sheetKeys: Set<string>, targetSqlTableNames: Set<string>, independentSheetKeys?: ReadonlySet<string>,
+): { value: any; changed: boolean } {
     if (!Array.isArray(patches)) return { value: patches, changed: false };
     let changed = false;
     const next: any[] = [];
     patches.forEach(patch => {
-        const result = purgePatchV2_ACU(patch, sheetKeys, targetSqlTableNames);
+        const result = purgePatchV2_ACU(patch, sheetKeys, targetSqlTableNames, independentSheetKeys);
         if (result.changed) changed = true;
         if (result.patch) next.push(result.patch);
     });
@@ -885,7 +895,9 @@ function pruneEmptyV2TagDataAfterSheetPurge_ACU(
     }
 }
 
-function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>, knownSqlTableNames?: Iterable<string>): boolean {
+function purgeSheetKeysFromStorageFrameV2_ACU(
+    frame: any, sheetKeys: Set<string>, knownSqlTableNames?: Iterable<string>, independentSheetKeys?: ReadonlySet<string>,
+): boolean {
     if (!isObjectRecord_ACU(frame)) return false;
     let changed = false;
     const previousHeadRevision = frame.headRevision;
@@ -927,7 +939,21 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
         });
     }
     if (Array.isArray(frame.sheetTimelineEvents)) {
-        const retained = frame.sheetTimelineEvents.filter((event: any) => !sheetKeys.has(event?.checkpoint?.sheetKey));
+        // 清理行数据时，同批独立表的 rebase 仍依赖空 introduction 来排除已被占用的旧名。
+        // 只保留原本就没有行的结构事件；绝不把待清理的数据或旧表快照带回来。
+        const retainedRebases = new Set<string>();
+        for (const event of frame.sheetTimelineEvents) {
+            const cp = event?.checkpoint;
+            if (cp?.commitBatchId && cp.timeline?.kind === 'sheet_rebase' && independentSheetKeys?.has(cp.sheetKey)) {
+                retainedRebases.add(cp.commitBatchId);
+            }
+        }
+        const retained = frame.sheetTimelineEvents.filter((event: any) => {
+            const cp = event?.checkpoint;
+            return !sheetKeys.has(cp?.sheetKey)
+            || (cp?.timeline?.kind === 'sheet_introduction' && cp.reason === 'schema_change'
+                && cp.data?.content?.length === 1 && retainedRebases.has(cp.commitBatchId));
+        });
         if (retained.length !== frame.sheetTimelineEvents.length) {
             frame.sheetTimelineEvents = retained;
             changed = true;
@@ -948,12 +974,13 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
             if (purgeEventSheetKeysV2_ACU(entry, sheetKeys)) entryChanged = true;
             const operations = purgeOperationArrayV2_ACU(entry.operations, sheetKeys, targetSqlTableNames, {
                 purgeCheckpointFallbackBase: true,
+                independentSheetKeys,
             });
             if (operations.changed) {
                 entry.operations = operations.value;
                 entryChanged = true;
             }
-            const patches = purgePatchArrayV2_ACU(entry.patches, sheetKeys, targetSqlTableNames);
+            const patches = purgePatchArrayV2_ACU(entry.patches, sheetKeys, targetSqlTableNames, independentSheetKeys);
             if (patches.changed) {
                 entry.patches = patches.value;
                 entryChanged = true;
@@ -1006,7 +1033,9 @@ function normalizeManualRefillFrameHeadRevisionV2_ACU(frame: any, previousHeadRe
     frame.headRevision = latestEntryRevision || (typeof previousHeadRevision === 'string' && !previousEntryRevisions.has(previousHeadRevision) ? previousHeadRevision : null);
 }
 
-export function purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>, knownSqlTableNames?: Iterable<string>): boolean {
+export function purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(
+    frame: any, sheetKeys: Set<string>, knownSqlTableNames?: Iterable<string>, independentSheetKeys?: ReadonlySet<string>,
+): boolean {
     if (!isObjectRecord_ACU(frame)) return false;
     // 单表 checkpoint 是重放基底；增量预清除只裁剪日志和重填进度，不能删除或改写 shard。
     // 需要替换基底时必须走完整的 purgeSheetKeysFromStorageFrameV2_ACU 流程。
@@ -1048,12 +1077,13 @@ export function purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(fram
             if (purgeEventSheetKeysV2_ACU(entry.event, sheetKeys)) entryChanged = true;
             const operations = purgeOperationArrayV2_ACU(entry.operations, sheetKeys, targetSqlTableNames, {
                 purgeCheckpointFallbackBase: false,
+                independentSheetKeys,
             });
             if (operations.changed) {
                 entry.operations = operations.value;
                 entryChanged = true;
             }
-            const patches = purgePatchArrayV2_ACU(entry.patches, sheetKeys, targetSqlTableNames);
+            const patches = purgePatchArrayV2_ACU(entry.patches, sheetKeys, targetSqlTableNames, independentSheetKeys);
             if (patches.changed) {
                 entry.patches = patches.value;
                 entryChanged = true;
@@ -1096,7 +1126,9 @@ export function purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(fram
     return changed;
 }
 
-export function purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg: any, isolationKey: string, sheetKeys: string[], knownSqlTableNames?: Iterable<string>): boolean {
+export function purgeManualRefillIncrementalSheetKeysFromMessage_ACU(
+    msg: any, isolationKey: string, sheetKeys: string[], knownSqlTableNames?: Iterable<string>, independentSheetKeys?: ReadonlySet<string>,
+): boolean {
     if (!msg || !Array.isArray(sheetKeys) || sheetKeys.length === 0) return false;
 
     let msgChanged = false;
@@ -1107,7 +1139,7 @@ export function purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg: any, i
     const nextIsolated = safeClone(isolated);
     const tagData = nextIsolated[isolationKey || ''];
     if (!tagData || typeof tagData !== 'object') return false;
-    if (purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet, knownSqlTableNames)) {
+    if (purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet, knownSqlTableNames, independentSheetKeys)) {
         msgChanged = true;
     }
 
@@ -1132,6 +1164,7 @@ export function purgeSheetKeysFromMessageForIsolation_ACU(
     isolationKey: string,
     sheetKeys: string[],
     knownSqlTableNames?: Iterable<string>,
+    independentSheetKeys?: ReadonlySet<string>,
 ): boolean {
     if (!msg || !Array.isArray(sheetKeys) || sheetKeys.length === 0) return false;
 
@@ -1182,7 +1215,7 @@ export function purgeSheetKeysFromMessageForIsolation_ACU(
     if (purgeManualRefillSessionSheetKeys_ACU(tagData, sheetKeySet)) {
         msgChanged = true;
     }
-    if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet, knownSqlTableNames)) msgChanged = true;
+    if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet, knownSqlTableNames, independentSheetKeys)) msgChanged = true;
 
     if (msgChanged) {
         pruneEmptyV2TagDataAfterSheetPurge_ACU(nextIsolated, tagKey, hadStorageFrame);
@@ -1200,11 +1233,13 @@ export interface SheetIdentityAliasesForPurge_ACU {
     sheetKeys: string[];
     /** 上述全部 key 在运行时与各帧定义中的 SQL 表名候选（含拼音物理表名），已小写规范化。 */
     sqlTableNames: string[];
+    /** 仍独立存在的非目标表，不能凭历史名称或 SQL 表名清理。 */
+    independentSheetKeys?: ReadonlySet<string>;
 }
 
 function forEachSheetDefinitionInTagData_ACU(
     tagData: any,
-    visit: (sheetKey: string, sheet: any) => void,
+    visit: (sheetKey: string, sheet: any, timelineKind?: string) => void,
 ): void {
     if (!isObjectRecord_ACU(tagData)) return;
     const visitRecord = (record: any): void => {
@@ -1222,13 +1257,16 @@ function forEachSheetDefinitionInTagData_ACU(
     if (isObjectRecord_ACU(frame.perSheetCheckpoints)) {
         Object.keys(frame.perSheetCheckpoints).forEach(sheetKey => {
             if (!sheetKey.startsWith('sheet_')) return;
-            visit(sheetKey, frame.perSheetCheckpoints[sheetKey]?.data);
+            const checkpoint = frame.perSheetCheckpoints[sheetKey];
+            visit(sheetKey, checkpoint?.data, checkpoint?.timeline?.kind);
         });
     }
     if (Array.isArray(frame.sheetTimelineEvents)) {
         for (const event of frame.sheetTimelineEvents) {
             const checkpoint = event?.checkpoint;
-            if (typeof checkpoint?.sheetKey === 'string' && checkpoint.sheetKey.startsWith('sheet_')) visit(checkpoint.sheetKey, checkpoint.data);
+            if (typeof checkpoint?.sheetKey === 'string' && checkpoint.sheetKey.startsWith('sheet_')) {
+                visit(checkpoint.sheetKey, checkpoint.data, checkpoint.timeline?.kind);
+            }
         }
     }
     if (!Array.isArray(frame.logEntries)) return;
@@ -1284,24 +1322,33 @@ export function collectSheetIdentityAliasesForPurge_ACU(
         if (tagData) tagDataList.push(tagData);
     });
 
-    if (isObjectRecord_ACU(runtimeData)) {
-        targetKeys.forEach(sheetKey => noteDisplayName(runtimeData[sheetKey]));
-    }
-    tagDataList.forEach(tagData => forEachSheetDefinitionInTagData_ACU(tagData, (sheetKey, sheet) => {
+    // 隐藏表仍有可恢复的当前定义，但不在运行时可见表里。沿用现有遍历取最后一次隐藏的名称。
+    const currentSheets: Record<string, any> = {};
+    tagDataList.forEach(tagData => forEachSheetDefinitionInTagData_ACU(tagData, (sheetKey, sheet, timelineKind) => {
         if (targetKeys.has(sheetKey)) noteDisplayName(sheet);
+        if (timelineKind === 'sheet_hide') currentSheets[sheetKey] = sheet;
+        else if (timelineKind) delete currentSheets[sheetKey];
     }));
+    if (isObjectRecord_ACU(runtimeData)) Object.assign(currentSheets, runtimeData);
 
+    const currentTargetNames = new Set<string>();
+    for (const key of targetKeys) {
+        const name = canonicalizeDisplayName_ACU(currentSheets[key]?.name);
+        if (name) currentTargetNames.add(name);
+    }
+    const independentSheetKeys = new Set<string>();
     const expandedKeys = new Set(targetKeys);
+    for (const [key, sheet] of Object.entries(currentSheets)) {
+        if (!key.startsWith('sheet_') || targetKeys.has(key)) continue;
+        const name = canonicalizeDisplayName_ACU(sheet?.name);
+        if (currentTargetNames.has(name)) expandedKeys.add(key);
+        else if (name && currentTargetNames.size) independentSheetKeys.add(key);
+    }
+    currentTargetNames.forEach(name => targetDisplayNames.add(name));
     if (targetDisplayNames.size > 0) {
         tagDataList.forEach(tagData => forEachSheetDefinitionInTagData_ACU(tagData, (sheetKey, sheet) => {
-            if (targetDisplayNames.has(canonicalizeDisplayName_ACU(sheet?.name))) expandedKeys.add(sheetKey);
+            if (!independentSheetKeys.has(sheetKey) && targetDisplayNames.has(canonicalizeDisplayName_ACU(sheet?.name))) expandedKeys.add(sheetKey);
         }));
-        if (isObjectRecord_ACU(runtimeData)) {
-            Object.keys(runtimeData).forEach(sheetKey => {
-                if (!sheetKey.startsWith('sheet_')) return;
-                if (targetDisplayNames.has(canonicalizeDisplayName_ACU(runtimeData[sheetKey]?.name))) expandedKeys.add(sheetKey);
-            });
-        }
     }
 
     const sqlTableNames = new Set<string>();
@@ -1317,6 +1364,7 @@ export function collectSheetIdentityAliasesForPurge_ACU(
     return {
         sheetKeys: [...expandedKeys].sort(),
         sqlTableNames: [...sqlTableNames].sort(),
+        independentSheetKeys,
     };
 }
 
@@ -1540,7 +1588,7 @@ export function writeLocalMessageAnchor_ACU(msg: any, anchor: string): void {
  * @param sheetKeys 要删除的 sheetKey 列表
  * @returns 是否发生了变化
  */
-export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): boolean {
+export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[], independentSheetKeys?: ReadonlySet<string>): boolean {
     if (!msg || !Array.isArray(sheetKeys) || sheetKeys.length === 0) return false;
 
     let msgChanged = false;
@@ -1599,7 +1647,7 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
             if (purgeManualRefillSessionSheetKeys_ACU(tagData, sheetKeySet)) {
                 tagChanged = true;
             }
-            if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet)) {
+            if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet, undefined, independentSheetKeys)) {
                 tagChanged = true;
             }
             if (tagChanged) {

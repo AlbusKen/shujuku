@@ -1510,6 +1510,15 @@ function compareVisualizerDraftBaselineWithReplay_ACU(
       }
       const preparation = prepareTemplateSheetsForCommit_ACU(orderedData, changedSheetKeys);
       const templateScopeSource = cloneData(orderedData);
+      // 整表 rebase 保存当前行；聊天模板用于重填时建根，只能继承指导表的种子行。
+      // 同时删表时，提交层还会用 templateSource 构造完整存档，不能在此裁掉其数据。
+      if (sanitizedAliasKeys.size && !deletedSheetKeys.length) {
+        for (const key of sanitizedAliasKeys) {
+          // 分次保存时上次聊天模板已含运行时行，不得再从它把这些行推断成种子。
+          if (existingGuide?.[key] && !Array.isArray(existingGuide[key].seedRows)) delete guideData[key].seedRows;
+          templateScopeSource[key].content = [templateScopeSource[key].content[0], ...(guideData[key]?.seedRows || [])];
+        }
+      }
       const schemaOperationBySheetKey = new Map(schemaOperations.map(operation => [operation.sheetKey, operation]));
       const sheetChanges = changedSheetKeys.map(sheetKey => {
         if (changes.addedSheetKeys.includes(sheetKey)) {
