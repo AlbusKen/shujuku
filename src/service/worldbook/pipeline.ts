@@ -827,6 +827,7 @@ export async function refreshMergedDataAndNotify_ACU(
       
     // 合并数据 (使用新的独立表合并逻辑)
     let mergedData: Record<string, any> | null = null;
+    let mergedFromGuideFallback = false;
     try {
         if (options.canonicalData && typeof options.canonicalData === 'object') {
             mergedData = JSON.parse(JSON.stringify(options.canonicalData));
@@ -837,6 +838,7 @@ export async function refreshMergedDataAndNotify_ACU(
                 return buildScopeChangedResult();
             }
             mergedData = mergeResult.data;
+            mergedFromGuideFallback = mergeResult.fromGuideFallback === true;
         }
         // 单表隔离信息在合并函数内已做逐表 try/catch，正常路径下不会整体抛错。
         // 这里仅用于捕获非预期异常并补充诊断上下文，不吞掉异常。
@@ -866,11 +868,12 @@ export async function refreshMergedDataAndNotify_ACU(
     // 优先用"已保存指导表的物化结构（不展开 seedRows）"作为基底；
     // 若不存在指导表，才使用"模板结构（不展开预置数据）"。
     const fromTemplateFallback = !mergedData;
-    let unreadableHistory = false;
+    // 只检查本次回放已读过的宿主消息结构；不重放、不改变其他刷新调用方的降级语义。
+    // 合并未读出任何历史表（返回 null，或仅用指导表物化垫底）时统一检查损坏容器/数据槽/V2帧。
+    const unreadableHistory = (!mergedData || mergedFromGuideFallback)
+        && hasMalformedV2FrameInChat_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
     if (!mergedData) {
         const currentIsolationKey = getCurrentIsolationKey_ACU();
-        // 只检查本次回放已读过的宿主消息结构；不重放、不改变其他刷新调用方的降级语义。
-        unreadableHistory = hasMalformedV2FrameInChat_ACU(getChatArray_ACU(), currentIsolationKey);
         const guide = getChatSheetGuideDataForIsolationKey_ACU(currentIsolationKey);
         if (guide && typeof guide === 'object' && Object.keys(guide).some(k => k.startsWith('sheet_'))) {
             logDebug_ACU('[回溯空数据] 无历史表格数据：使用已保存指导表物化结构（不展开 seedRows）作为基底。');
