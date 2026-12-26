@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 
 import { createPinia, setActivePinia } from 'pinia';
+import { saveChatToHostStrict_ACU } from '../../src/data/gateways/chat-gateway';
+import { readIsolatedTagData_ACU } from '../../src/data/repositories/chat-message-data-repo';
+import { mergeAllIndependentTables_ACU } from '../../src/service/runtime/helpers-data-merge';
+import { getLatestFrameSheetCheckpoint_ACU } from '../../src/service/table/storage-frame-v2-sheet-events';
 import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
 import { buildAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
 import { writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
@@ -36,7 +40,7 @@ vi.mock('../../src/service/ai/prompt-builder', async original => ({
 }));
 vi.mock('../../src/shared/host-api', async original => ({
   ...(await original<typeof import('../../src/shared/host-api')>()),
-  SillyTavern_API_ACU: { getCurrentChatId: () => host.id, chatId: host.id },
+  SillyTavern_API_ACU: { getCurrentChatId: () => host.id, chatId: host.id, saveChat: host.save },
 }));
 vi.mock('../../src/data/gateways/chat-gateway', async original => ({
   ...(await original<typeof import('../../src/data/gateways/chat-gateway')>()),
@@ -371,6 +375,84 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     reload('甲', first);
     expect(template()[key].updateConfig.updateFrequency).toBe(7);
     expect((await replay())[key].content.slice(1)).toEqual([['1', '甲', '原始']]);
+  });
+
+  async function switchElsewhere() {
+    const key = await follow();
+    await fill(key, 2, true);
+    advance(6);
+    const first = host.chat;
+    const other = await init('乙');
+    const store = useVisualizerStore();
+    store.loadSnapshot(rekey(template(), other, globalKey));
+    useVisualizerData().addSheet('新增');
+    const added = store.currentSheetKey!;
+    const target = store.tempData!;
+    target[globalKey].updateConfig = { ...target[globalKey].updateConfig, updateFrequency: 0 };
+    target[added].updateConfig = { ...target[added].updateConfig, updateFrequency: 3, batchSize: 10 };
+    await apply(target);
+    return { key, first, added };
+  }
+
+  async function project(chat: any[]) {
+    const before = JSON.stringify(chat);
+    host.save.mockClear();
+    vi.mocked(saveChatToHostStrict_ACU).mockClear();
+    expect(reload('甲', chat)).toBe('inherit_global');
+    const data = await mergeAllIndependentTables_ACU();
+    runtime._set_currentJsonTableData_ACU(data);
+    expect(JSON.stringify(host.chat)).toBe(before);
+    expect(host.save).not.toHaveBeenCalled();
+    expect(saveChatToHostStrict_ACU).not.toHaveBeenCalled();
+    return data!;
+  }
+
+  it('跨聊天新增表仅投影，返回和反复重载不写入聊天', async () => {
+    const { key, first, added } = await switchElsewhere();
+    const data = await project(first);
+    expect(data[added].name).toBe('新增');
+    expect((await replay())[added]).toBeUndefined();
+    expect(history(key).lastCompletedAiFloor).toBe(2);
+    await project(host.chat);
+    advance(7);
+    const returnedAtSix = JSON.stringify(host.chat);
+    await project(host.chat);
+    expect((await replay())[added]).toBeUndefined();
+    // 甲在第 7 楼才首次打开新模板，与第 6 楼已打开、再聊一楼，持久化输入相同。
+    await project([...first, { is_user: false, mes: '楼层 7' }]);
+    expect(JSON.stringify(host.chat)).toBe(returnedAtSix);
+    expect(history(key).lastCompletedAiFloor).toBe(2);
+  });
+
+  it.each(['自动', '追平'])('跨聊天新增表首次%s写入后，重载保留引入记录和填写进度', async entry => {
+    const { key, first, added } = await switchElsewhere();
+    runtime.settings_ACU.manualUpdateBatchSize = 10;
+    await project(first);
+    advance(9);
+    const data = await project(host.chat);
+    const auto = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1 }, '');
+    const ddl = data[added].sourceData.ddl;
+    const statement = mode === 'sqlite'
+      ? `INSERT INTO ${parseDDLTableName(ddl)} (${parseDDLColumnNames(ddl).join(', ')}) VALUES (1, '新增', '完成');`
+      : `insertRow(${getSortedSheetKeys_ACU(data).indexOf(added)}, {"0":"新增","1":"完成"})`;
+    host.respond.mockResolvedValue(`<tableEdit><!--\n${statement}\n--></tableEdit>`);
+    expect((await reloadStorageProvider()).ok).toBe(true);
+    const groups = Object.entries(auto.updateGroups).map(([groupKey, group]) => ({ ...group, key: groupKey, requestOptions: null }));
+    const result = entry === '自动'
+      ? await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: auto.boundary })
+      : await orchestrateManualCatchUp_ACU([added], refresh, {});
+    expect(result.success, result.error).toBe(true);
+    const reloaded = await project(host.chat);
+    const manual = await prepareManualCatchUpPlan_ACU([added]);
+    expect(manual.success, manual.error).toBe(true);
+    expect(manual.plan?.waves).toEqual([]);
+    expect(buildAutoUpdatePlan_ACU(host.chat, reloaded, { autoUpdateFrequency: 1 }, '').tablesToUpdate).toEqual([]);
+    expect(history(key).lastCompletedAiFloor).toBe(2);
+    expect(history(added).lastTrackedUpdateAiFloor).toBe(9);
+    expect(host.chat.some(message => {
+      const frame = readIsolatedTagData_ACU(message, '')?.storageFrame;
+      return getLatestFrameSheetCheckpoint_ACU(frame, added)?.timeline?.kind === 'sheet_introduction';
+    })).toBe(true);
   });
 
   it('13 旧版编辑器 inherit_global 与 V1 历史继续冻结', async () => {
