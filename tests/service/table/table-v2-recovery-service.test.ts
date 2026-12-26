@@ -943,6 +943,38 @@ describe('table-v2-recovery-service', () => {
     expect(h.chat).toEqual(switchedChatMessages);
   });
 
+  it.each([
+    { switched: true, reuseArray: true },
+    { switched: true, reuseArray: false },
+    { switched: false, reuseArray: true },
+    { switched: false, reuseArray: false },
+  ])('R6：宿主保存失败，写入后消息全部克隆，切换聊天=$switched，原地复用数组=$reuseArray', async ({ switched, reuseArray }) => {
+    const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
+    h.chat = chatWithFrame(source);
+    const original = h.chat[0];
+    original.TavernDB_ACU_NativeSwipeState = { '': { version: 2, slot: 0 } };
+    const before = structuredClone(original);
+    const prepared = await prepareV2Recovery_ACU();
+    expect(prepared.planId).toBeTruthy();
+    let written = '';
+    h.save.mockImplementationOnce(async () => {
+      written = JSON.stringify(h.chat);
+      if (reuseArray) h.chat.splice(0, h.chat.length, ...JSON.parse(written));
+      else h.chat = JSON.parse(written);
+      if (switched) h.scope.chatKey = 'branch';
+      throw new Error('保存中断');
+    });
+
+    const result = await commitPreparedV2Recovery_ACU(prepared.planId!);
+    expect(result.status).toBe('commit_failed_rolled_back');
+    expect(result.error).toContain(switched ? '聊天已切换' : '已恢复内存聊天');
+    expect(written).toContain('recoveryBackup');
+    expect(written).not.toContain('TavernDB_ACU_NativeSwipeState');
+    expect(original).toEqual(before);
+    if (switched) expect(JSON.stringify(h.chat)).toBe(written);
+    else expect(h.chat).toEqual([before]);
+  });
+
   it('步骤 4C-2：宿主保存失败且期间仅切换隔离标识（聊天未变）时，仍须回滚原聊天内存', async () => {
     const source = frame({ kind: 'full', createdAt: 1, reason: 'init', data: data([['1', '铁剑'], [' 1 ', '副本']]) });
     h.chat = chatWithFrame(source);

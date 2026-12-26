@@ -2086,26 +2086,21 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
         try {
           await saveChatToHostStrict_ACU();
         } catch (error) {
-          const liveChat = getChatArray_ACU();
           // 必须在还原字段前基于写入值完成原聊天与克隆目标判定
           const stillInOriginalChat = currentChatMatchesAfterSave_ACU(plan, postSaveTracker);
-          const clonedFloorTargets = new Map<number, any>();
-          for (const floorSnap of affectedFloorSnapshots) {
-            const clonedTarget = findClonedTargetMessageInLiveChat_ACU(
-              liveChat,
-              floorSnap.message,
-              writtenCloneSigByIndex.get(floorSnap.messageIndex),
-            );
-            if (clonedTarget) clonedFloorTargets.set(floorSnap.messageIndex, clonedTarget);
-          }
-          const clonedSwipeTargets = new Map<number, any>();
-          for (const swipeSnap of swipeSnapshots) {
-            const clonedTarget = findClonedTargetMessageInLiveChat_ACU(
-              liveChat,
-              swipeSnap.message,
-              writtenCloneSigByIndex.get(swipeSnap.messageIndex),
-            );
-            if (clonedTarget) clonedSwipeTargets.set(swipeSnap.messageIndex, clonedTarget);
+          const clonedTargets = new Map<number, any>();
+          // 分支聊天也可能包含完全相同的写入值，只有原聊天可以按签名找回宿主替换的消息。
+          if (stillInOriginalChat) {
+            const liveChat = getChatArray_ACU();
+            for (const { messageIndex, message } of [...affectedFloorSnapshots, ...swipeSnapshots]) {
+              if (clonedTargets.has(messageIndex)) continue;
+              const clonedTarget = findClonedTargetMessageInLiveChat_ACU(
+                liveChat,
+                message,
+                writtenCloneSigByIndex.get(messageIndex),
+              );
+              if (clonedTarget) clonedTargets.set(messageIndex, clonedTarget);
+            }
           }
 
           const restoreFieldOnTarget = (
@@ -2119,9 +2114,9 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
             else delete target[field];
           };
           // 被本次写入改动过的原消息对象一律还原其字段（切换聊天会载入新对象，还原旧对象不影响新聊天）；
-          // 当前聊天中命中唯一克隆签名的新对象同步还原。
+          // 原聊天命中唯一克隆签名的新对象同步还原。
           for (const floorSnap of affectedFloorSnapshots) {
-            const clonedTarget = clonedFloorTargets.get(floorSnap.messageIndex);
+            const clonedTarget = clonedTargets.get(floorSnap.messageIndex);
             for (const fieldChange of floorSnap.fields) {
               restoreFieldOnTarget(floorSnap.message, fieldChange.field, fieldChange.existed, fieldChange.previous);
               if (clonedTarget) {
@@ -2130,7 +2125,7 @@ async function executeSafeV2RewriteCommit_ACU<TExtra extends Record<string, unkn
             }
           }
           for (const swipeSnap of swipeSnapshots) {
-            const clonedTarget = clonedSwipeTargets.get(swipeSnap.messageIndex);
+            const clonedTarget = clonedTargets.get(swipeSnap.messageIndex);
             const restoreSwipe = (target: any): void => {
               if (!target || typeof target !== 'object') return;
               if (swipeSnap.existed) target[NATIVE_SWIPE_TABLE_FIELD_ACU] = swipeSnap.previous;
