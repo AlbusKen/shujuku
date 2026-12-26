@@ -20,6 +20,7 @@ import { consumeLastMergeQuarantinedSheetKeys_ACU, consumeLastMergeWarnings_ACU,
 import { normalizeCanonicalTableRows_ACU, repairLegacyAutoMergedRowTails_ACU } from '../../shared/canonical-row-normalizer';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { persistNullRowCleanupShards_ACU, type NullRowCleanupPersistStatus_ACU } from '../table/storage-frame-v2-persist';
+import { hasMalformedV2FrameInChat_ACU } from '../table/storage-frame-v2-replay';
 import { allocConsecutiveOrderBlock_ACU, applyPlacementToEntry_ACU, buildDefaultGlobalInjectionConfig_ACU, buildUsedOrderSet_ACU, ensureExportConfigDefaults_ACU, ensureGlobalInjectionConfigDefaults_ACU, getEntryOrderNumber_ACU, getFixedPlacementDefaultsForTable_ACU, getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU, isEntryPlacementMatched_ACU, normalizeLorebookPosition_ACU, normalizePlacementConfig_ACU, updateCustomTableExports_ACU, updateImportantPersonsRelatedEntries_ACU, updateOutlineTableEntry_ACU, updateSummaryTableEntries_ACU } from './injection-engine';
 import { buildExistingEntryUpdatePatch_ACU, isLorebookEntryFieldsMatched_ACU } from './entry-diff';
 // pipeline.ts
@@ -782,6 +783,8 @@ function migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(data: Record<string, a
 export interface RefreshMergedDataResult_ACU {
     mergedData: Record<string, any> | null;
     fromTemplateFallback: boolean;
+    /** 损坏历史完全不可读时，供聊天加载入口在 UI 刷新后核对处理目标。 */
+    isUnreadableHistoryCurrent?: () => boolean;
     integrityFixed: boolean;
     removedNullRowCount: number;
     canonicalIssues: Array<{ sheetKey: string; rowIndex: number; reason: string }>;
@@ -863,8 +866,11 @@ export async function refreshMergedDataAndNotify_ACU(
     // 优先用"已保存指导表的物化结构（不展开 seedRows）"作为基底；
     // 若不存在指导表，才使用"模板结构（不展开预置数据）"。
     const fromTemplateFallback = !mergedData;
+    let unreadableHistory = false;
     if (!mergedData) {
         const currentIsolationKey = getCurrentIsolationKey_ACU();
+        // 只检查本次回放已读过的宿主消息结构；不重放、不改变其他刷新调用方的降级语义。
+        unreadableHistory = hasMalformedV2FrameInChat_ACU(getChatArray_ACU(), currentIsolationKey);
         const guide = getChatSheetGuideDataForIsolationKey_ACU(currentIsolationKey);
         if (guide && typeof guide === 'object' && Object.keys(guide).some(k => k.startsWith('sheet_'))) {
             logDebug_ACU('[回溯空数据] 无历史表格数据：使用已保存指导表物化结构（不展开 seedRows）作为基底。');
@@ -989,6 +995,7 @@ export async function refreshMergedDataAndNotify_ACU(
     return {
         mergedData,
         fromTemplateFallback,
+        ...(unreadableHistory ? { isUnreadableHistoryCurrent: isScopeCurrent } : {}),
         integrityFixed,
         removedNullRowCount,
         canonicalIssues,

@@ -48,6 +48,7 @@ vi.mock('../../../src/data/gateways/worldbook-gateway', () => ({
 }));
 
 vi.mock('../../../src/data/storage/tavern-storage', () => ({
+  setConfigIdbStatusHandlers_ACU: vi.fn(),
   persistTavernSettings_ACU: mockPersistSettings,
 }));
 
