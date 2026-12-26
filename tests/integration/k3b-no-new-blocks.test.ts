@@ -1787,4 +1787,216 @@ describe('K3B 多余拦截清理 [sqlite 运行时就绪与追平预检 2c1/2c2/
       expect(hasRecoveryBackupInChat()).toBe(false);
     }
   });
+
+  it('8. 隐藏表自身行数据与表头完好但 DDL/投影滞后：checkC、3c、3d 无损恢复不弹窗；native 减列后切 SQLite 恢复不弹清空选择且完好数据不丢', async () => {
+    const runRevealWithHiddenCheckpoint = async (hiddenSheet: any, revealTplSheet: any) => {
+      resetAll('sqlite');
+      const bagSheet = makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0);
+      const afterHide = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: bagSheet };
+      h.state.tableTemplate = JSON.stringify(afterHide);
+      h.state.chat = [
+        makeAiMsg('AI 1'),
+        {
+          is_user: false,
+          mes: 'AI 2 历史隐藏表',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                headRevision: 'rev-legacy-hide',
+                checkpoint: {
+                  kind: 'full',
+                  createdAt: 10,
+                  reason: 'init',
+                  data: JSON.parse(JSON.stringify(afterHide)),
+                  event: { filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'] },
+                },
+                logEntries: [],
+                sheetTimelineEvents: [
+                  {
+                    ordinal: 0,
+                    checkpoint: {
+                      kind: 'sheet_full',
+                      createdAt: 11,
+                      reason: 'schema_change',
+                      sheetKey: hiddenSheet.uid || 'sheet_hidden',
+                      data: JSON.parse(JSON.stringify(hiddenSheet)),
+                      event: { filledSheetKeys: [], changedSheetKeys: [hiddenSheet.uid || 'sheet_hidden'] },
+                      timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(afterHide)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(afterHide)) });
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(afterHide));
+      clearLiveReplayCache_ACU();
+      await initStorageProvider();
+      await reloadStorageProvider();
+      h.saveChatToHostStrict.mockClear();
+
+      const nextTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+        [revealTplSheet.uid || 'sheet_hidden']: revealTplSheet,
+      };
+      upsertTemplatePreset_ACU('恢复旧隐藏表预设', JSON.stringify(nextTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue('start_empty');
+      await useTableTemplatePresets().selectChatPreset('恢复旧隐藏表预设');
+      clearLiveReplayCache_ACU();
+      const rep = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      return {
+        chooseCalls: chooseSpy.mock.calls.length,
+        errToasts: useToastStore().items.filter(i => i.kind === 'error').map(i => i.text),
+        revealedContent: rep?.data?.sheet_hidden?.content,
+      };
+    };
+
+    // 3c: DDL 缺少中文注释 -> SQLite 无损恢复，不弹窗
+    {
+      const hiddenNoComment = makeSheet('sheet_hidden', '旧任务', [['1', '清理哥布林']], 1, {
+        headers: ['row_id', '任务名称'],
+        ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY,\n  task_name TEXT\n);',
+      });
+      const revealTpl = makeSheet('sheet_hidden', '旧任务', [], 1, {
+        headers: ['row_id', '任务名称'],
+        ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  task_name TEXT -- 任务名称\n);',
+      });
+      const res = await runRevealWithHiddenCheckpoint(hiddenNoComment, revealTpl);
+      expect(res.chooseCalls).toBe(0);
+      expect(res.errToasts).toEqual([]);
+      expect(res.revealedContent).toEqual([['row_id', '任务名称'], ['1', '清理哥布林']]);
+    }
+
+    // 3d: 表头已改名但 DDL 注释滞后（-- 旧任务名）-> SQLite 无损恢复，不弹窗
+    {
+      const hiddenStaleComment = makeSheet('sheet_hidden', '旧任务', [['1', '清理哥布林']], 1, {
+        headers: ['row_id', '新任务名'],
+        ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  task_name TEXT -- 旧任务名\n);',
+      });
+      const revealTpl = makeSheet('sheet_hidden', '旧任务', [], 1, {
+        headers: ['row_id', '新任务名'],
+        ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  task_name TEXT -- 新任务名\n);',
+      });
+      const res = await runRevealWithHiddenCheckpoint(hiddenStaleComment, revealTpl);
+      expect(res.chooseCalls).toBe(0);
+      expect(res.errToasts).toEqual([]);
+      expect(res.revealedContent).toEqual([['row_id', '新任务名'], ['1', '清理哥布林']]);
+    }
+
+    // checkC: 真实入口 native 模式无注释 DDL 隐藏 -> 切 SQLite 模式恢复 -> 不弹窗且无损恢复
+    {
+      resetAll('native');
+      const bag = makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0);
+      const noCommentSheet = makeSheet('sheet_hidden', '旧任务', [['1', '清理哥布林']], 1, {
+        headers: ['row_id', '任务名称'],
+        ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY,\n  task_name TEXT\n);',
+      });
+      const initData = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: bag, sheet_hidden: noCommentSheet };
+      h.state.tableTemplate = JSON.stringify(initData);
+      h.state.chat = [makeAiMsg('AI 1')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(initData)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(initData)) });
+      expect((await persistFloor({ targetMessageIndex: 0, afterData: initData, operations: [], filledSheetKeys: ['sheet_bag', 'sheet_hidden'], changedSheetKeys: ['sheet_bag', 'sheet_hidden'], rev: 'cc-1' })).saved).toBe(true);
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(initData));
+      h.state.chat.push(makeAiMsg('AI 2 native hide'));
+      upsertTemplatePreset_ACU('隐藏旧任务', JSON.stringify({ mate: { type: 'chatSheets', version: 1 }, sheet_bag: bag }));
+      await useTableTemplatePresets().selectChatPreset('隐藏旧任务');
+
+      // 切换存储模式为 SQLite 并恢复
+      disposeStorageProvider();
+      h.state.storageMode = 'sqlite';
+      h.state.settings.storageMode = 'sqlite';
+      clearLiveReplayCache_ACU();
+      await initStorageProvider();
+      await reloadStorageProvider();
+      h.saveChatToHostStrict.mockClear();
+
+      const revealTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: bag,
+        sheet_hidden: makeSheet('sheet_hidden', '旧任务', [], 1, {
+          headers: ['row_id', '任务名称'],
+          ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  task_name TEXT -- 任务名称\n);',
+        }),
+      };
+      upsertTemplatePreset_ACU('恢复旧任务', JSON.stringify(revealTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue('start_empty');
+      await useTableTemplatePresets().selectChatPreset('恢复旧任务');
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(useToastStore().items.filter(i => i.kind === 'error')).toEqual([]);
+      clearLiveReplayCache_ACU();
+      const repAfter = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(repAfter?.data.sheet_hidden?.content).toEqual([['row_id', '任务名称'], ['1', '清理哥布林']]);
+    }
+
+    // native 减列后（产生 native 隐藏列与未重写 DDL）隐藏，再切 SQLite 恢复：不弹「找不到可信旧数据」选择，零写入、报具体结构错误、完好数据不丢
+    {
+      resetAll('native');
+      const bag = makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0);
+      const init3Col = makeSheet('sheet_hidden', '旧任务', [['1', '清理哥布林', '高']], 1, {
+        headers: ['row_id', '任务名称', '优先级'],
+        ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  task_name TEXT, -- 任务名称\n  prio TEXT -- 优先级\n);',
+      });
+      const initData = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: bag, sheet_hidden: init3Col };
+      h.state.tableTemplate = JSON.stringify(initData);
+      h.state.chat = [makeAiMsg('AI 1')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(initData)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(initData)) });
+      expect((await persistFloor({ targetMessageIndex: 0, afterData: initData, operations: [], filledSheetKeys: ['sheet_bag', 'sheet_hidden'], changedSheetKeys: ['sheet_bag', 'sheet_hidden'], rev: 'nd-1' })).saved).toBe(true);
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(initData));
+
+      // native 减列 -> 产生尾部隐藏列「优先级」而 DDL 保留为 2 列
+      h.state.chat.push(makeAiMsg('AI 2 drop col'));
+      const dropColTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: bag,
+        sheet_hidden: makeSheet('sheet_hidden', '旧任务', [], 1, {
+          headers: ['row_id', '任务名称'],
+          ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  task_name TEXT -- 任务名称\n);',
+        }),
+      };
+      upsertTemplatePreset_ACU('原生减列预设', JSON.stringify(dropColTpl));
+      await useTableTemplatePresets().selectChatPreset('原生减列预设');
+
+      // native 隐藏
+      h.state.chat.push(makeAiMsg('AI 3 hide'));
+      upsertTemplatePreset_ACU('原生隐藏预设', JSON.stringify({ mate: { type: 'chatSheets', version: 1 }, sheet_bag: bag }));
+      await useTableTemplatePresets().selectChatPreset('原生隐藏预设');
+
+      // 切换存储模式为 SQLite 并尝试恢复
+      disposeStorageProvider();
+      h.state.storageMode = 'sqlite';
+      h.state.settings.storageMode = 'sqlite';
+      clearLiveReplayCache_ACU();
+      await initStorageProvider();
+      await reloadStorageProvider();
+      h.saveChatToHostStrict.mockClear();
+      const chatBefore = JSON.stringify(h.state.chat);
+
+      upsertTemplatePreset_ACU('SQLite恢复减列表预设', JSON.stringify(dropColTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue('start_empty');
+      await useTableTemplatePresets().selectChatPreset('SQLite恢复减列表预设');
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+      expect(useToastStore().items.filter(i => i.kind === 'error').map(i => i.text).join('\n')).toContain('DDL');
+      const lc = deriveSheetLifecycleFromFramesV2_ACU(h.state.chat, '');
+      expect(lc.statusBySheetKey.sheet_hidden?.restoreSourceData?.content).toEqual([
+        ['row_id', '任务名称', '优先级'],
+        ['1', '清理哥布林', '高'],
+      ]);
+    }
+  });
 });

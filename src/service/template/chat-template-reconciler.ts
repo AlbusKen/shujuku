@@ -903,52 +903,32 @@ function normalizeIntroducedRow_ACU(row: unknown, headerWidth: number, sheetKey:
 
 /**
  * 在与新模板合并之前单独校验休眠/隐藏表恢复来源自身是否完好。
- * 只有旧隐藏表自身数据、表头、行结构、隐藏列投影或（SQLite 下）自身 DDL 损坏时才返回 valid: false；
- * 与新模板的表头/DDL/物理列冲突不在此校验范围内，由合并阶段返回与基线一致的具体结构错误。
+ * 只检查对象结构、row_id 首列表头、行宽、row_id 为空或重复、表头为空或重复；
+ * 不做 DDL 或隐藏列投影检查：行数据完好但 DDL/投影滞后时按基线进入合并，
+ * 合并成功则无损恢复，合并失败则报具体结构错误、零写入、不进入选择流程。
  */
 export function validateHiddenRestoreSourceSheet_ACU(
   sheet: Sheet_ACU,
-  sheetKey: string,
-  contract: 'native' | 'sqlite',
+  _sheetKey?: string,
+  _contract?: 'native' | 'sqlite',
 ): { valid: true; reason?: undefined } | { valid: false; reason: string } {
   if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) {
     return { valid: false, reason: '隐藏表恢复来源缺少有效对象结构。' };
   }
-  const cloned = clone_ACU(sheet);
   try {
-    validateBaselineSheetRows_ACU(cloned);
-    const beforeHeaders = headers_ACU(cloned);
-    const sqlite = contract === 'sqlite';
-    let beforeColumns: ReturnType<typeof parseDDLColumnInfos_ACU> = [];
-    if (sqlite) {
-      const fallback = applyMissingDdlFallback_ACU({ [sheetKey]: cloned } as unknown as TableDataObject_ACU, '休眠表');
-      if (fallback.blockers.length > 0) {
-        return { valid: false, reason: fallback.blockers.join('；') };
-      }
-      const ddlText = String(cloned.sourceData?.ddl || '');
-      beforeColumns = parseDDLColumnInfos_ACU(ddlText);
-      if (beforeColumns.length !== beforeHeaders.length) {
-        return { valid: false, reason: '休眠表自身 DDL 与表头列数不一致。' };
-      }
-      const ddlValidation = validateDDLTextAgainstHeaders_ACU(ddlText, beforeHeaders);
-      if (!ddlValidation.valid) {
-        return { valid: false, reason: `休眠表自身 DDL 校验失败：${ddlValidation.message}` };
-      }
-    }
-    const beforeEntries = beforeHeaders.slice(1).map((name, index) => ({
+    validateBaselineSheetRows_ACU(sheet);
+    const beforeHeaders = headers_ACU(sheet);
+    const beforeEntries = beforeHeaders.slice(1).map(name => ({
       canonical: canonicalizeDisplayName_ACU(name),
-      physical: sqlite ? beforeColumns[index + 1].sqlName : name,
+      lower: name.toLowerCase(),
     }));
     const beforeByCanonical = new Map(beforeEntries.map(column => [column.canonical, column]));
-    if (beforeByCanonical.size !== beforeHeaders.length - 1 || (!sqlite && beforeEntries.some(entry => !entry.canonical))) {
+    if (beforeByCanonical.size !== beforeHeaders.length - 1 || beforeEntries.some(entry => !entry.canonical)) {
       return { valid: false, reason: '休眠表自身存在空列或规范化重复列。' };
     }
-    const beforeByPhysical = new Map(beforeEntries.map(column => [column.physical.toLowerCase(), column]));
-    if (beforeByPhysical.size !== beforeEntries.length) {
-      return { valid: false, reason: sqlite ? '休眠表自身 DDL 存在重复 physical column。' : '休眠表自身存在大小写不敏感的重复表头。' };
-    }
-    if (cloned.content.length > 1) {
-      getSheetColumnProjection_ACU(cloned);
+    const beforeByLower = new Map(beforeEntries.map(column => [column.lower, column]));
+    if (beforeByLower.size !== beforeEntries.length) {
+      return { valid: false, reason: '休眠表自身存在大小写不敏感的重复表头。' };
     }
     return { valid: true };
   } catch (error: any) {
