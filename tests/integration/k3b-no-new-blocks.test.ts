@@ -1296,3 +1296,231 @@ describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mod
     }
   });
 });
+
+describe('K3B 多余拦截清理 [sqlite 运行时就绪与追平预检 2c1/2c2/2c3]', () => {
+  beforeEach(() => {
+    resetAll('sqlite');
+  });
+
+  const buildBaseTwoTableChat = async () => {
+    const tpl = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+      sheet_ally: makeSheet('sheet_ally', '同伴', [], 1),
+    };
+    const d1 = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0),
+      sheet_ally: makeSheet('sheet_ally', '同伴', [['1', '莉莉']], 1),
+    };
+    const d2 = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0),
+      sheet_ally: makeSheet('sheet_ally', '同伴', [['1', '莉莉'], ['2', '凯尔']], 1),
+    };
+    h.state.tableTemplate = JSON.stringify(tpl);
+    h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2'), makeAiMsg('AI 3')];
+    setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+      reason: 'sqlite_2c_init',
+      syncTemplateScope: true,
+      templateSource: JSON.parse(JSON.stringify(tpl)),
+    });
+    expect((await persistFloor({
+      targetMessageIndex: 0,
+      afterData: d1,
+      operations: [],
+      filledSheetKeys: ['sheet_bag', 'sheet_ally'],
+      changedSheetKeys: ['sheet_bag', 'sheet_ally'],
+      rev: 's2c-1',
+    })).saved).toBe(true);
+    expect((await persistFloor({
+      targetMessageIndex: 1,
+      afterData: d2,
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_ally', rowId: '2', cells: ['2', '凯尔'] }],
+      filledSheetKeys: ['sheet_ally'],
+      changedSheetKeys: ['sheet_ally'],
+      rev: 's2c-2',
+    })).saved).toBe(true);
+    return { tpl, d1, d2 };
+  };
+
+  it('6. SQLite 追平预检区分 2c1（冷加载弹选择）、2c2（坏记录已进内存弹选择）、2c3（加载后才出现坏记录不弹窗并完成）', async () => {
+    const runCatchUp = async (dialog: ReturnType<typeof useDialogStore>) => orchestrateManualCatchUp_ACU(
+      ['sheet_bag'],
+      () => refreshMergedDataAndNotify_ACU() as any,
+      {
+        resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+          actionText: req.actionText,
+          isolationKey: req.isolationKey,
+          scopeBefore: req.scopeBefore,
+          rewriteState: req.rewriteState,
+          runtimeTableData: req.runtimeTableData,
+          dialogStore: dialog,
+          toastStore: useToastStore(),
+        }),
+      },
+    );
+
+    // 2c1: 冷加载遇到坏记录（SQLite 未就绪）-> 必须弹选择，取消零写入
+    {
+      resetAll('sqlite');
+      const { d2 } = await buildBaseTwoTableChat();
+      expect((await persistFloor({
+        targetMessageIndex: 2,
+        afterData: { ...d2, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '盾']], 0) },
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '盾'] }],
+        filledSheetKeys: [],
+        changedSheetKeys: ['sheet_bag'],
+        rev: 's2c-3',
+      })).saved).toBe(true);
+      h.state.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].operations[0].cells = 'BAD';
+      await initStorageProvider();
+      await reloadStorageProvider();
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(d2));
+      clearLiveReplayCache_ACU();
+      h.saveChatToHostStrict.mockClear();
+      h.callCustomOpenAI.mockClear();
+
+      const chatBefore = JSON.stringify(h.state.chat);
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValueOnce(null);
+      const res = await runCatchUp(dialog);
+      expect(chooseSpy).toHaveBeenCalledTimes(1);
+      expect(res.success).toBe(false);
+      expect(res.cancelled).toBe(true);
+      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+    }
+
+    // 2c2: 坏记录在损坏前已进入 SQLite 内存运行时（内存含「盾」，裁剪后回放不含「盾」，基线写盘后必报不一致）-> 必须弹选择，取消零写入
+    {
+      resetAll('sqlite');
+      const { d2 } = await buildBaseTwoTableChat();
+      expect((await persistFloor({
+        targetMessageIndex: 2,
+        afterData: { ...d2, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '盾']], 0) },
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '盾'] }],
+        filledSheetKeys: [],
+        changedSheetKeys: ['sheet_bag'],
+        rev: 's2c-3',
+      })).saved).toBe(true);
+      clearLiveReplayCache_ACU();
+      await initStorageProvider();
+      await reloadStorageProvider();
+      // 损坏已进入内存的那条 AI 3 日志
+      h.state.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].operations[0].cells = 'BAD';
+      clearLiveReplayCache_ACU();
+      h.saveChatToHostStrict.mockClear();
+      h.callCustomOpenAI.mockClear();
+
+      const chatBefore = JSON.stringify(h.state.chat);
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValueOnce(null);
+      const res = await runCatchUp(dialog);
+      expect(chooseSpy).toHaveBeenCalledTimes(1);
+      expect(res.success).toBe(false);
+      expect(res.cancelled).toBe(true);
+      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+    }
+
+    // 2c3: SQLite 运行时已干净加载就绪，之后 AI 3 才出现坏记录（未进入内存）-> 不弹窗并完整跑通写盘与冷回放
+    {
+      resetAll('sqlite');
+      const { d2 } = await buildBaseTwoTableChat();
+      clearLiveReplayCache_ACU();
+      await initStorageProvider();
+      await reloadStorageProvider();
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(d2));
+      // 加载完成后 AI 3 才出现一条坏日志（从未进入 SQLite 内存）
+      h.state.chat[2].TavernDB_ACU_IsolatedData = {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 's2c-3-bad',
+            logEntries: [{
+              seq: 1,
+              revision: 's2c-3-bad',
+              parentRevision: null,
+              createdAt: 100,
+              source: 'auto_fill',
+              targetMessageIndex: 2,
+              aiFloor: 3,
+              filledSheetKeys: [],
+              changedSheetKeys: ['sheet_bag'],
+              operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: 'BAD' }],
+            }],
+          },
+        },
+      };
+      clearLiveReplayCache_ACU();
+      h.saveChatToHostStrict.mockClear();
+      h.callCustomOpenAI.mockClear();
+
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      const res = await runCatchUp(dialog);
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(res.success).toBe(true);
+      expect(h.callCustomOpenAI).toHaveBeenCalledTimes(1);
+      clearLiveReplayCache_ACU();
+      const cold = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(cold?.data.sheet_bag?.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '药水']]);
+      expect(cold?.data.sheet_ally?.content).toEqual([['row_id', '名称'], ['1', '莉莉'], ['2', '凯尔']]);
+    }
+
+    // 2c4: SQLite 运行时虽为 ready 但属于其他聊天（未 dispose 即切聊天）-> 视为未就绪，仍弹选择且取消零写入
+    {
+      resetAll('sqlite');
+      const { d2 } = await buildBaseTwoTableChat();
+      clearLiveReplayCache_ACU();
+      await initStorageProvider();
+      await reloadStorageProvider();
+      // 模拟运行时属于旧聊天，但当前聊天已切换为另一会话且 AI 3 存在坏日志
+      h.state.chatKey = 'other-chat-after-load';
+      h.state.hostChatId = 'other-chat-after-load';
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(d2));
+      h.state.chat[2].TavernDB_ACU_IsolatedData = {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 's2c-4-bad',
+            logEntries: [{
+              seq: 1,
+              revision: 's2c-4-bad',
+              parentRevision: null,
+              createdAt: 100,
+              source: 'auto_fill',
+              targetMessageIndex: 2,
+              aiFloor: 3,
+              filledSheetKeys: [],
+              changedSheetKeys: ['sheet_bag'],
+              operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: 'BAD' }],
+            }],
+          },
+        },
+      };
+      clearLiveReplayCache_ACU();
+      h.saveChatToHostStrict.mockClear();
+      h.callCustomOpenAI.mockClear();
+
+      const chatBefore = JSON.stringify(h.state.chat);
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValueOnce(null);
+      const res = await runCatchUp(dialog);
+      expect(chooseSpy).toHaveBeenCalledTimes(1);
+      expect(res.success).toBe(false);
+      expect(res.cancelled).toBe(true);
+      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+    }
+  });
+});

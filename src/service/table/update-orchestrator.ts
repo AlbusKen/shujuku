@@ -105,6 +105,7 @@ import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { isSqliteWasmCrashError_ACU } from '../../data/sqlite/sqlite-engine';
 import { hasMalformedV2FrameInChat_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU } from './storage-frame-v2-replay';
+import * as storageStrategyModule_ACU from './table-storage-strategy';
 import { createDetachedSqlTableService_ACU, ensureStorageProviderReady_ACU, getStorageProvider, reloadStorageProvider } from './table-storage-strategy';
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
 import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
@@ -5195,13 +5196,21 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         candidate = buildReplacementPurgedCandidateChat_ACU(candidate, isolationKey, waveIndices, waveSheetKeys);
     }
     // 仅当 per-wave candidate 确实裁掉了原始帧/日志时，按基线实测边界拦截注定失败的形态：
-    // - SQLite 模式：运行时加载与 schema 冻结需先回放未裁剪原聊天，原聊天硬损坏必然导致 provider_unavailable / 写前探针拒绝；
-    // - 原生模式：模拟首个实际落盘 bucket（plan.waves[0] 中最早 saveTargetIndex 的分片）裁剪后若仍回放抛错，
-    //   首个 bucket 的全历史写前探针必然因后续未替换坏楼层而拒绝；若首个 bucket 本身即替换掉该坏日志，
-    //   基线原本即可完整跑通且不丢数据，此处放行不弹窗。
+    // - SQLite 运行时未就绪或不属于当前聊天（如冷加载 2c1）：回放未裁剪原聊天，硬损坏必致 provider_unavailable，拦入选择流程；
+    // - 原生模式，或 SQLite 运行时已就绪且属于当前聊天：模拟首个实际落盘 bucket（plan.waves[0] 中最早 saveTargetIndex 的分片）
+    //   裁剪后回放；若仍抛错，首个 bucket 写前探针必拒绝。
+    // - SQLite 运行时就绪且首个 bucket 裁掉了原日志时，额外核对内存运行时与裁剪后回放基线是否一致：
+    //   * 坏记录在损坏前已进入 SQLite 内存（2c2）：内存领先于裁剪基线，基线写盘后在 verifyCommittedCatchUpReplay 必报不一致，拦入选择流程；
+    //   * 加载后才出现坏记录（2c3）：内存与裁剪基线完全一致，基线可无损跑通，放行不弹窗。
     if (hasCheckpoint && candidate !== chat) {
+        const sqliteMode = isSqliteMode();
+        const sqliteRuntimeReadyForCurrentChat = sqliteMode
+            && Object.prototype.hasOwnProperty.call(storageStrategyModule_ACU, 'isSqliteRuntimeReadyForCurrentChat_ACU')
+            && typeof storageStrategyModule_ACU.isSqliteRuntimeReadyForCurrentChat_ACU === 'function'
+            && storageStrategyModule_ACU.isSqliteRuntimeReadyForCurrentChat_ACU(chat, isolationKey);
         let preWriteProbeChat = chat;
-        if (!isSqliteMode()) {
+        const firstBucketSheetKeys = new Set<string>();
+        if (!sqliteMode || sqliteRuntimeReadyForCurrentChat) {
             const firstWave = plan.waves.find(wave => wave.messageIndices.length > 0 && wave.groups.length > 0);
             if (firstWave) {
                 const validWaveIndices = firstWave.messageIndices
@@ -5218,6 +5227,7 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
                 }
                 for (const slice of firstSlices) {
                     if (slice.saveTargetIndex !== minSaveTargetIndex) continue;
+                    for (const sheetKey of slice.sheetKeys) firstBucketSheetKeys.add(sheetKey);
                     preWriteProbeChat = buildReplacementPurgedCandidateChat_ACU(
                         preWriteProbeChat,
                         isolationKey,
@@ -5227,8 +5237,9 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
                 }
             }
         }
+        let probeReplay;
         try {
-            await loadTableStateFromFramesV2Detailed_ACU(preWriteProbeChat, isolationKey, {
+            probeReplay = await loadTableStateFromFramesV2Detailed_ACU(preWriteProbeChat, isolationKey, {
                 updateRuntimeState: false,
                 backgroundFixation: 'skip',
             });
@@ -5237,6 +5248,31 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
                 ok: false,
                 error: `追平前检测到聊天历史存在无法读出的损坏记录：${error instanceof Error ? error.message : String(error)}`,
             };
+        }
+        if (sqliteMode && sqliteRuntimeReadyForCurrentChat && preWriteProbeChat !== chat) {
+            const activeProvider = Object.prototype.hasOwnProperty.call(storageStrategyModule_ACU, 'getActiveStorageProvider')
+                && typeof storageStrategyModule_ACU.getActiveStorageProvider === 'function'
+                ? storageStrategyModule_ACU.getActiveStorageProvider()
+                : null;
+            const liveRuntimeData = activeProvider?.mode === 'sqlite' && activeProvider.isReady()
+                ? activeProvider.getCurrentData()
+                : null;
+            const probeData = probeReplay?.data as Record<string, any> | undefined;
+            const keysToVerify = firstBucketSheetKeys.size > 0
+                ? [...firstBucketSheetKeys]
+                : [...new Set(plan.waves.flatMap(w => w.sheetKeys))];
+            const divergedKeys = !liveRuntimeData || !probeData
+                ? keysToVerify
+                : keysToVerify.filter(sheetKey =>
+                    JSON.stringify((liveRuntimeData as Record<string, any>)[sheetKey]?.content)
+                    !== JSON.stringify(probeData[sheetKey]?.content),
+                );
+            if (divergedKeys.length > 0) {
+                return {
+                    ok: false,
+                    error: `追平前检测到 SQLite 内存运行时与可回放历史不一致（${divergedKeys.join('、')}），待覆盖楼层的损坏记录已进入当前运行时，需由用户选择处理方式。`,
+                };
+            }
         }
     }
 
