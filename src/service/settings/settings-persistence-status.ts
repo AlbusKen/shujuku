@@ -11,4 +11,9 @@ export {
     type SettingsNamespaceBackup_ACU,
 } from '../../data/storage/settings-namespace-backup';
 export { installSettingsRescueWriter_ACU } from '../../data/storage/settings-rescue';
-export { flushPendingLocalConfigCacheUnavailableNotice_ACU } from './settings-service';
+export {
+    flushPendingLocalConfigCacheUnavailableNotice_ACU,
+    subscribeLocalConfigRepair_ACU,
+    confirmConfigRepair_ACU,
+    type LocalConfigRepair_ACU,
+} from './settings-service';
