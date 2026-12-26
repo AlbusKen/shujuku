@@ -1,6 +1,7 @@
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { hashUserInput_ACU, logDebug_ACU, logError_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
-import { peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
+import { CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU, peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import { saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { getChatArray_ACU, clearAllAiTableDataForCheckpointRestore_ACU, cleanupCheckpointVectorIndexManifestsAfterCommit_ACU } from '../chat/chat-service';
 import { getCurrentIsolationKey_ACU } from '../runtime/state-manager';
@@ -233,11 +234,20 @@ export function buildCurrentTableCheckpoint_ACU(): TableCheckpointFileV1_ACU {
 type MessageFieldSnapshot_ACU = { msg: any; fields: Record<string, { exists: boolean; value: any }> };
 const RESTORE_MESSAGE_FIELDS_ACU = ['TavernDB_ACU_Data', 'TavernDB_ACU_SummaryData', 'TavernDB_ACU_IndependentData', 'TavernDB_ACU_Identity', 'TavernDB_ACU_IsolatedData', 'TavernDB_ACU_ModifiedKeys', 'TavernDB_ACU_UpdateGroupKeys'];
 function captureMessageSnapshots_ACU(chat: any[]): MessageFieldSnapshot_ACU[] {
-  return chat.filter(msg => msg && !msg.is_user).map(msg => ({ msg, fields: RESTORE_MESSAGE_FIELDS_ACU.reduce((out: Record<string, { exists: boolean; value: any }>, key) => {
-    const exists = Object.prototype.hasOwnProperty.call(msg, key);
-    out[key] = { exists, value: exists ? cloneJson_ACU(msg[key]) : undefined };
-    return out;
-  }, {}) }));
+  const snapshots: MessageFieldSnapshot_ACU[] = [];
+  chat.forEach((msg, index) => {
+    if (!msg || (index !== 0 && msg.is_user)) return;
+    const keys = msg.is_user ? [] : [...RESTORE_MESSAGE_FIELDS_ACU];
+    // 首楼也有配置副本。切聊后只能还原原对象，不能通过 setter 写入当前 metadata。
+    if (index === 0) keys.push(CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU);
+    const fields: MessageFieldSnapshot_ACU['fields'] = {};
+    for (const key of keys) {
+      const exists = Object.prototype.hasOwnProperty.call(msg, key);
+      fields[key] = { exists, value: exists && msg[key] !== undefined ? cloneJson_ACU(msg[key]) : undefined };
+    }
+    snapshots.push({ msg, fields });
+  });
+  return snapshots;
 }
 function restoreMessageSnapshots_ACU(snapshots: MessageFieldSnapshot_ACU[]): void {
   for (const snapshot of snapshots) for (const [key, field] of Object.entries(snapshot.fields)) {
@@ -272,9 +282,11 @@ async function runCheckpointDerivedRefresh_ACU(
   checked: TableCheckpointFileV1_ACU,
   isolationKey: string,
   vectorManifests: any[],
+  inOriginalChat: () => boolean,
 ): Promise<Pick<TableCheckpointRestoreResult_ACU, 'cleanupWarnings' | 'derivedRefreshWarnings' | 'postCondition'>> {
   const derivedRefreshWarnings: string[] = [];
   const runDerivedStep = async (label: string, task: () => void | Promise<void>): Promise<void> => {
+    if (!inOriginalChat()) return;
     try {
       await task();
     } catch (error: any) {
@@ -297,11 +309,15 @@ async function runCheckpointDerivedRefresh_ACU(
   await runDerivedStep('聊天运行时与世界书刷新失败', async () => { await refreshMergedDataAndNotify_ACU(); });
 
   let cleanupWarnings: string[] | undefined;
-  try {
+  await runDerivedStep('向量索引清理失败', async () => {
     const warnings = await cleanupCheckpointVectorIndexManifestsAfterCommit_ACU(vectorManifests);
     if (warnings.length) cleanupWarnings = warnings;
-  } catch (error: any) {
-    derivedRefreshWarnings.push(`向量索引清理失败：${error?.message || String(error)}`);
+  });
+  if (!inOriginalChat()) {
+    return {
+      ...(cleanupWarnings ? { cleanupWarnings } : {}),
+      derivedRefreshWarnings: [...derivedRefreshWarnings, '原聊天 Checkpoint 已保存，期间聊天已切换，已跳过后续刷新与检查。'],
+    };
   }
 
   const finalProvider = getActiveStorageProvider();
@@ -332,6 +348,7 @@ export async function restoreTableCheckpointToLatestAi_ACU(parsed: TableCheckpoi
   let chat: any[];
   let targetMessageIndex: number;
   let isolationKey: string;
+  let operationScope: ChatOperationScopeSnapshot_ACU;
   let provider: ReturnType<typeof getStorageProvider>;
   let rollbackStrategy: RuntimeRollbackStrategy_ACU;
   let messageSnapshots: MessageFieldSnapshot_ACU[];
@@ -343,6 +360,7 @@ export async function restoreTableCheckpointToLatestAi_ACU(parsed: TableCheckpoi
     targetMessageIndex = getLatestAiMessageIndexFromChat_ACU(chat);
     if (targetMessageIndex < 0) return { success: false, error: '当前聊天没有 AI 楼层，无法恢复 Checkpoint。' };
     isolationKey = getCurrentIsolationKey_ACU();
+    operationScope = captureChatOperationScope_ACU(chat, isolationKey);
     provider = getStorageProvider();
     const currentData = provider.getCurrentData();
     const oldData = currentData === null ? null : cloneJson_ACU(currentData);
@@ -364,13 +382,20 @@ export async function restoreTableCheckpointToLatestAi_ACU(parsed: TableCheckpoi
   } catch (error: any) {
     return { success: false, error: error?.message || 'Checkpoint 恢复预检失败。' };
   }
+  const inOriginalChat = () => chatOperationScopeMatches_ACU(operationScope, getChatArray_ACU(), isolationKey);
+  const requireOriginalChat = () => {
+    if (!inOriginalChat()) throw new Error('Checkpoint 导入已中止，原聊天未保存。');
+  };
   let vectorManifests: any[] = [];
   try {
     const result = await runTableWriteTransaction_ACU({ source: 'import', reason: 'restoreTableCheckpoint', isolationKey, writeSet: [{ kind: 'all' }], maintenanceMode: 'exclusive' }, async (transactionContext) => {
       return transactionContext.runCommit(async () => {
+        requireOriginalChat();
         const cleared = await clearAllAiTableDataForCheckpointRestore_ACU();
+        requireOriginalChat();
         vectorManifests = cleared.vectorManifestsToDeleteAfterCommit;
         const replaced = await provider.replaceAllData(cloneJson_ACU(checked.tableSnapshot));
+        requireOriginalChat();
         if (!replaced?.success) throw new Error(replaced?.error || 'Checkpoint 表格运行时恢复失败。');
         const templateState = buildChatTemplateScopeStateFromCurrent_ACU({ isolationKey, presetName: checked.templateSnapshot.presetName, source: 'checkpoint_import', templateSource: checked.templateSnapshot.data, guideData: checked.guideSnapshot.data });
         if (!templateState || !setCurrentChatTemplateScopeState_ACU(templateState, { isolationKey, reason: 'checkpoint_import' })) throw new Error('Checkpoint 模板作用域恢复失败。');
@@ -381,12 +406,18 @@ export async function restoreTableCheckpointToLatestAi_ACU(parsed: TableCheckpoi
         return { clearedCount: cleared.clearedCount, restoredMessageIndex: persisted.messageIndex ?? targetMessageIndex };
       }, [{ kind: 'all' }]);
     });
-    const derivedRefresh = await runCheckpointDerivedRefresh_ACU(checked, isolationKey, vectorManifests);
+    const derivedRefresh = await runCheckpointDerivedRefresh_ACU(checked, isolationKey, vectorManifests, inOriginalChat);
     return { success: true, ...result, ...derivedRefresh };
   } catch (error: any) {
     restoreMessageSnapshots_ACU(messageSnapshots);
-    setChatScopedConfigContainer_ACU(chat, oldScopeContainer);
-    setChatSheetGuideContainer_ACU(chat, oldGuideContainer);
+    const switchedFailure = {
+      success: false,
+      error: `Checkpoint 恢复失败：${error?.message || String(error)}；期间聊天已切换，已还原原消息，未向新聊天保存。`,
+    };
+    if (!inOriginalChat()) return switchedFailure;
+    const liveChat = getChatArray_ACU();
+    setChatScopedConfigContainer_ACU(liveChat, oldScopeContainer);
+    setChatSheetGuideContainer_ACU(liveChat, oldGuideContainer);
     try {
       if (rollbackStrategy.kind === 'binary') {
         await provider.restoreRuntimeSnapshot!(rollbackStrategy.snapshot);
@@ -396,9 +427,11 @@ export async function restoreTableCheckpointToLatestAi_ACU(parsed: TableCheckpoi
       } else {
         provider.clearRuntimeData!();
       }
+      if (!inOriginalChat()) return switchedFailure;
       applyTemplateScopeForCurrentChat_ACU();
       await saveChatToHostStrict_ACU();
     } catch (rollbackError: any) {
+      if (!inOriginalChat()) return { ...switchedFailure, error: `${switchedFailure.error} 回滚失败：${rollbackError?.message || String(rollbackError)}` };
       return { success: false, error: `Checkpoint 恢复失败：${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}` };
     }
     return { success: false, error: error?.message || 'Checkpoint 恢复失败。' };

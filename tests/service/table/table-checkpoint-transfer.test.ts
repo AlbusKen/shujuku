@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
+  storageId: 'chat-a',
   chat: [] as any[], providerData: null as any, templateData: null as any, guideData: null as any, scope: { version: 1, old: true } as any, guide: { version: 1, tags: {} } as any,
   strictSave: vi.fn(), clear: vi.fn(), cleanup: vi.fn().mockResolvedValue([]), replace: vi.fn(), restoreRuntime: vi.fn(), clearRuntime: vi.fn(), persist: vi.fn(), runtimeSnapshot: undefined as unknown, snapshotError: null as Error | null, hasClearRuntime: true, hasRestoreRuntime: true,
   peekScope: vi.fn(), peekGuide: vi.fn(),
@@ -12,13 +13,16 @@ vi.mock('../../../src/shared/utils', () => ({ hashUserInput_ACU: (input: string)
   return (hash >>> 0).toString(16);
 }, logDebug_ACU: vi.fn(), logError_ACU: vi.fn(), parseTableTemplateJson_ACU: () => h.templateData }));
 vi.mock('../../../src/data/storage/chat-history', () => ({
+  getActiveChatStorageIdentity_ACU: () => h.storageId,
+  CHAT_SCOPED_CONFIG_FIELD_ACU: 'TavernDB_ACU_ScopedConfig',
+  CHAT_SHEET_GUIDE_FIELD_ACU: 'TavernDB_ACU_InternalSheetGuide',
   peekChatScopedConfigContainer_ACU: h.peekScope, peekChatSheetGuideContainer_ACU: h.peekGuide,
-  setChatScopedConfigContainer_ACU: (_: any, value: any) => { h.scope = value; h.setScope(value); },
-  setChatSheetGuideContainer_ACU: (_: any, value: any) => { h.guide = value; h.setGuideContainer(value); },
+  setChatScopedConfigContainer_ACU: (chat: any[], value: any) => { chat[0].TavernDB_ACU_ScopedConfig = h.scope = value; h.setScope(value); },
+  setChatSheetGuideContainer_ACU: (chat: any[], value: any) => { chat[0].TavernDB_ACU_InternalSheetGuide = h.guide = value; h.setGuideContainer(value); },
 }));
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({ saveChatToHostStrict_ACU: h.strictSave }));
 vi.mock('../../../src/service/chat/chat-service', () => ({ getChatArray_ACU: () => h.chat, clearAllAiTableDataForCheckpointRestore_ACU: h.clear, cleanupCheckpointVectorIndexManifestsAfterCommit_ACU: h.cleanup }));
-vi.mock('../../../src/service/runtime/state-manager', () => ({ getCurrentIsolationKey_ACU: () => '' }));
+vi.mock('../../../src/service/runtime/state-manager', () => ({ currentChatFileIdentifier_ACU: 'chat-a', getCurrentIsolationKey_ACU: () => '' }));
 vi.mock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: h.applyScope }));
 vi.mock('../../../src/service/worldbook/pipeline', () => ({ deleteAllGeneratedEntries_ACU: h.deleteGenerated, refreshMergedDataAndNotify_ACU: h.refreshMerged }));
 vi.mock('../../../src/service/table/storage-mode', () => ({ isSqliteMode: () => h.sqliteMode }));
@@ -47,6 +51,107 @@ const signCheckpoint = (payload: any) => ({ ...payload, integrity: { algorithm: 
 const checkpoint = signCheckpoint({ format: 'acu-table-checkpoint', version: 1, createdAt: 1, source: { storageMode: 'native' }, tableSnapshot: data, templateSnapshot: { data, presetName: '预设' }, guideSnapshot: { data } }) as any;
 
 describe('table checkpoint transfer', () => {
+  beforeEach(() => { h.storageId = 'chat-a'; });
+
+  function switchChat(reuseArray = true) {
+    // chatKey 仍然滞后，只有同步宿主标识改变。
+    h.storageId = 'chat-b';
+    h.scope = { version: 1, owner: 'B' };
+    h.guide = { version: 1, tags: { B: {} } };
+    h.providerData = { owner: 'B' };
+    const next = [
+      { is_user: true, TavernDB_ACU_ScopedConfig: h.scope, TavernDB_ACU_InternalSheetGuide: h.guide },
+      { is_user: false, TavernDB_ACU_Data: { owner: 'B' } },
+    ];
+    if (reuseArray) h.chat.splice(0, h.chat.length, ...next);
+    else h.chat = next;
+    return JSON.stringify(next);
+  }
+
+  it.each([true, false])('R6：导入保存失败，切聊天后仅恢复原消息，复用数组=%s', async reuseArray => {
+    const original = [...h.chat];
+    const before = structuredClone(original);
+    let switched = '';
+    h.persist.mockImplementationOnce(async () => {
+      // 生产模板与指导表 setter 除 metadata 外还会写回首楼。
+      original[0].TavernDB_ACU_ScopedConfig = h.scope;
+      original[0].TavernDB_ACU_InternalSheetGuide = h.guideData;
+      switched = switchChat(reuseArray);
+      return { saved: false, error: 'strict failed' };
+    });
+    const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint);
+    expect.soft(JSON.stringify(h.chat)).toBe(switched);
+    expect.soft(original).toEqual(before);
+    expect.soft(h.setScope).not.toHaveBeenCalled();
+    expect.soft(h.setGuideContainer).not.toHaveBeenCalled();
+    expect.soft(h.clearRuntime).not.toHaveBeenCalled();
+    expect.soft(h.strictSave).not.toHaveBeenCalled();
+    expect(h.applyScope).not.toHaveBeenCalled();
+    expect(h.replace).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining('strict failed') });
+    expect(result.error).toContain('聊天已切换');
+  });
+
+  it.each(['清理旧楼', '替换运行时'])('R6：%s后已切换聊天，不在新聊天继续导入和保存', async stage => {
+    let switched = '';
+    if (stage === '清理旧楼') {
+      h.clear.mockImplementationOnce(async () => {
+        switched = switchChat();
+        return { clearedCount: 0, vectorManifestsToDeleteAfterCommit: [] };
+      });
+    } else {
+      h.replace.mockImplementationOnce(async () => { switched = switchChat(); return { success: true }; });
+    }
+    const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint);
+    expect(JSON.stringify(h.chat)).toBe(switched);
+    expect(h.setScopeState).not.toHaveBeenCalled();
+    expect(h.persist).not.toHaveBeenCalled();
+    expect(h.strictSave).not.toHaveBeenCalled();
+    expect(h.replace).toHaveBeenCalledTimes(stage === '清理旧楼' ? 0 : 1);
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining('聊天已切换') });
+  });
+
+  it.each(['保存', 'SQLite 重载'])('R6：导入成功，%s期间切换聊天，跳过后续派生操作', async stage => {
+    h.sqliteMode = true;
+    let switched = '';
+    if (stage === '保存') h.persist.mockImplementationOnce(async () => { switched = switchChat(); return { saved: true }; });
+    else h.reload.mockImplementationOnce(async () => { switched = switchChat(); });
+    const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint);
+    expect(JSON.stringify(h.chat)).toBe(switched);
+    expect(h.deleteGenerated).not.toHaveBeenCalled();
+    expect(h.refreshMerged).not.toHaveBeenCalled();
+    expect(h.cleanup).not.toHaveBeenCalled();
+    expect(h.strictSave).not.toHaveBeenCalled();
+    expect(h.applyScope).toHaveBeenCalledTimes(stage === '保存' ? 0 : 1);
+    expect(h.reload).toHaveBeenCalledTimes(stage === '保存' ? 0 : 1);
+    expect(result).toMatchObject({ success: true, derivedRefreshWarnings: [expect.stringMatching(/原聊天.*已保存.*聊天已切换/)] });
+  });
+
+  it('R6：恢复旧运行时期间切聊天，不再应用模板或二次保存', async () => {
+    h.runtimeSnapshot = new Uint8Array([42]);
+    h.persist.mockResolvedValueOnce({ saved: false, error: 'strict failed' });
+    h.restoreRuntime.mockImplementationOnce(async () => { switchChat(); });
+    const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint);
+    expect(h.restoreRuntime).toHaveBeenCalledOnce();
+    expect(h.strictSave).not.toHaveBeenCalled();
+    expect(h.applyScope).not.toHaveBeenCalled();
+    expect(result.error).toContain('聊天已切换');
+  });
+
+  it('R6：同聊天原地替换消息后导入保存失败，首楼配置、原消息、运行时仍回滚并再次保存', async () => {
+    const original = h.chat[1];
+    h.persist.mockImplementationOnce(async () => {
+      h.chat.splice(0, h.chat.length, ...structuredClone(h.chat));
+      return { saved: false, error: 'strict failed' };
+    });
+    const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint);
+    expect(result).toEqual({ success: false, error: 'strict failed' });
+    expect(original.TavernDB_ACU_Data).toEqual({ old: true });
+    expect(h.chat[0].TavernDB_ACU_ScopedConfig).toEqual({ version: 1, old: true });
+    expect(h.chat[0].TavernDB_ACU_InternalSheetGuide).toEqual({ version: 1, tags: {} });
+    expect(h.clearRuntime).toHaveBeenCalledOnce();
+    expect(h.strictSave).toHaveBeenCalledOnce();
+  });
   beforeEach(() => { vi.clearAllMocks(); h.chat = [{ is_user: true }, { is_user: false, TavernDB_ACU_Data: { old: true } }]; h.providerData = null; h.templateData = data; h.guideData = data; h.runtimeSnapshot = undefined; h.snapshotError = null; h.hasClearRuntime = true; h.hasRestoreRuntime = true; h.sqliteMode = false; h.storageMode = 'native'; h.scope = { version: 1, old: true }; h.guide = { version: 1, tags: {} }; h.peekScope.mockImplementation(() => h.scope); h.peekGuide.mockImplementation(() => h.guide); h.sanitizeTemplate.mockImplementation((source: any) => { const templateObj = typeof source === 'string' ? JSON.parse(source) : JSON.parse(JSON.stringify(source)); return { templateObj, templateStr: JSON.stringify(templateObj) }; }); h.replace.mockImplementation(async (next: any) => { h.providerData = next; return { success: true }; }); h.persist.mockResolvedValue({ saved: true, messageIndex: 1 }); h.clear.mockImplementation(async () => { delete h.chat[1].TavernDB_ACU_Data; return { clearedCount: 1, vectorManifestsToDeleteAfterCommit: [] }; }); h.setScopeState.mockImplementation((state: any) => { h.scope = state; return true; }); });
   it('在解析阶段拒绝非法 JSON、危险键与完整性不匹配', () => { expect(parseTableCheckpointFile_ACU('{')).toMatchObject({ success: false }); expect(parseTableCheckpointFile_ACU('{"format":"acu-table-checkpoint","__proto__":{}}')).toMatchObject({ success: false }); expect(parseTableCheckpointFile_ACU(JSON.stringify({ ...checkpoint, integrity: { algorithm: 'fnv1a', payloadHash: 'bad' } }))).toMatchObject({ success: false }); });
   it('在解析阶段拒绝与运行时表头不一致的指导表', () => { const mismatched = { ...checkpoint, guideSnapshot: { data: { ...data, sheet_0: { ...data.sheet_0, content: [['row_id', '额外列']] } } } }; expect(parseTableCheckpointFile_ACU(JSON.stringify(mismatched))).toMatchObject({ success: false }); });
