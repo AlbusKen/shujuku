@@ -360,10 +360,12 @@ describe.each(['native', 'sqlite'] as const)('K3B 服务层情形判断、选项
     delete h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_secret;
     clearLiveReplayCache_ACU();
 
+    const secretDef = makeSheet('secret', '隐藏档案', [], 3);
     const plan = await prepareChoices({
       chat: h.chat,
       isolationKey: '',
       actionText: '切换当前聊天模板',
+      templateSheetDefinitions: { sheet_secret: secretDef as any },
     });
     expect(plan).not.toBeNull();
     expect(plan.scenario).toBe('partial_unreadable');
@@ -371,7 +373,7 @@ describe.each(['native', 'sqlite'] as const)('K3B 服务层情形判断、选项
     expect(secretItem).toBeDefined();
     expect(secretItem.isHidden).toBe(true);
     expect(secretItem.hasTrustedData).toBe(false);
-    // 无可用内容时不显示 use_last_usable
+    // 无可用内容且有真实表头定义时不显示 use_last_usable，提供 start_empty / cancel
     expect(secretItem.availableChoices).toEqual(['start_empty', 'cancel']);
 
     const rewriteState = createV2HistoryRewriteState_ACU();
@@ -390,7 +392,7 @@ describe.each(['native', 'sqlite'] as const)('K3B 服务层情形判断、选项
     expect(replay?.data.sheet_bag?.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '秘银盾']]);
     const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
     expect(lifecycle.hiddenSheetKeys).toEqual(['sheet_secret']);
-    expect(lifecycle.statusBySheetKey.sheet_secret?.restoreSourceData?.content).toHaveLength(1);
+    expect(lifecycle.statusBySheetKey.sheet_secret?.restoreSourceData?.content).toEqual([['row_id', '名称']]);
     expect((await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' })).success).toBe(true);
     expect(await prepareChoices({ chat: h.chat, isolationKey: '', actionText: '切换当前聊天模板' })).toBeNull();
   });
@@ -837,5 +839,363 @@ describe.each(['native', 'sqlite'] as const)('K3B 服务层情形判断、选项
     );
     expect(failRes.outcome).toBe('commit_failed');
     expect(JSON.stringify(h.chat)).toBe(chatSnap);
+  });
+
+  it('9. [步骤一-1] 曾存在表与其他读不出表共存：同一次选择全部列出并逐表选择，不得静默丢表或静默截断', async () => {
+    const prepareChoices = (partialRecoveryScan as any).prepareUnreadableRecoveryChoices_ACU;
+    const executeChoice = (partialRecoveryScan as any).executeUnreadableRecoveryChoice_ACU;
+
+    // 楼层 0（根前）：指向 sheet_old_quest 的坏记录；楼层 1（根）：完好 sheet_bag + sheet_ally；楼层 2：sheet_ally 损坏
+    h.chat = [makeAiMessage('AI 1'), makeAiMessage('AI 2'), makeAiMessage('AI 3')];
+    const initRes = await persistTableMutationLogV2_ACU({
+      targetMessageIndex: 1,
+      isolationKey: '',
+      source: 'auto_fill',
+      afterData: {
+        mate: { type: 'acu', version: 1 },
+        sheet_bag: makeSheet('bag', '背包', [['1', '铁剑']], 0),
+        sheet_ally: makeSheet('ally', '同伴', [['1', '艾莉丝']], 1),
+      } as any,
+      operations: [],
+      filledSheetKeys: ['sheet_bag', 'sheet_ally'],
+      candidateChangedSheetKeys: ['sheet_bag', 'sheet_ally'],
+      transactionContext: {
+        baseRevision: 'rev-init-9',
+        assertFresh: () => undefined,
+        runCommit: async (commit: any) => commit(),
+      },
+    });
+    expect(initRes.saved).toBe(true);
+    const floor2Res = await persistTableMutationLogV2_ACU({
+      targetMessageIndex: 2,
+      isolationKey: '',
+      source: 'auto_fill',
+      afterData: {
+        mate: { type: 'acu', version: 1 },
+        sheet_bag: makeSheet('bag', '背包', [['1', '铁剑']], 0),
+        sheet_ally: makeSheet('ally', '同伴', [['1', '艾莉丝'], ['2', '鲍勃']], 1),
+      } as any,
+      operations: [
+        { kind: 'row_upsert', sheetKey: 'sheet_ally', rowId: '2', cells: ['2', '鲍勃'] },
+      ],
+      filledSheetKeys: ['sheet_ally'],
+      candidateChangedSheetKeys: ['sheet_ally'],
+      transactionContext: {
+        baseRevision: 'rev-f2-9',
+        assertFresh: () => undefined,
+        runCommit: async (commit: any) => commit(),
+      },
+    });
+    expect(floor2Res.saved).toBe(true);
+    // 人工损坏楼层 0（根前目标表）与楼层 2（根后另一张表）
+    h.chat[0].TavernDB_ACU_IsolatedData = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          perSheetCheckpoints: {
+            sheet_old_quest: { kind: 'sheet_full', sheetKey: 'sheet_old_quest', data: { invalid: true } },
+          },
+          logEntries: [],
+        },
+      },
+    };
+    h.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].operations[0] = {
+      kind: 'row_upsert',
+      sheetKey: 'sheet_ally',
+      rowId: '2',
+      cells: 'corrupt-cells',
+    };
+    h.save.mockClear();
+    clearLiveReplayCache_ACU();
+
+    const newQuestSheet = makeSheet('old_quest', '任务', [], 2);
+    const plan = await prepareChoices({
+      chat: h.chat,
+      isolationKey: '',
+      actionText: '切换当前聊天模板',
+      historyBlock: {
+        code: 'history_indeterminate',
+        indeterminateScope: 'before_root_target_corrupt',
+        sheetKey: 'sheet_old_quest',
+        sheetName: '任务',
+        messageIndex: 0,
+        aiFloor: 1,
+        reason: '根前记录指向该表但结构损坏',
+      },
+      templateSheetDefinitions: { sheet_old_quest: newQuestSheet as any },
+    });
+    expect(plan).not.toBeNull();
+    const listedKeys = plan.unreadableSheets.map((s: any) => s.sheetKey).sort();
+    expect(listedKeys).toEqual(['sheet_ally', 'sheet_old_quest']);
+
+    // 不得通过 start_empty_evidence_sheet 绕过另一张读不出表直接静默截断写入
+    const bypassRes = await executeChoice(
+      plan,
+      { kind: 'start_empty_evidence_sheet' },
+      { rewriteState: createV2HistoryRewriteState_ACU() },
+    );
+    expect(bypassRes.outcome).toBe('invalid_selection');
+    expect(h.save).not.toHaveBeenCalled();
+
+    // 通过逐表选择同时决定 sheet_old_quest 与 sheet_ally，成功保存且不丢表
+    const resolveRes = await executeChoice(
+      plan,
+      {
+        kind: 'resolve_sheets',
+        sheetDecisions: {
+          sheet_old_quest: 'start_empty',
+          sheet_ally: 'use_last_usable',
+        },
+      },
+      { rewriteState: createV2HistoryRewriteState_ACU() },
+    );
+    expect(resolveRes.outcome).toBe('committed');
+    expect(h.save).toHaveBeenCalledTimes(1);
+    clearLiveReplayCache_ACU();
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data.sheet_bag?.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
+    expect(replayed?.data.sheet_ally?.content).toEqual([['row_id', '名称'], ['1', '艾莉丝']]);
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(h.chat, '');
+    expect(lifecycle.hiddenSheetKeys).toContain('sheet_old_quest');
+    expect(lifecycle.statusBySheetKey.sheet_old_quest?.restoreSourceData?.content).toEqual([['row_id', '名称']]);
+  });
+
+  it('10. [步骤一-2] 兼容读取可完整读出全部表且无根后无法归属坏记录：与界面不一致或归并覆盖冲突归情形 2，与界面一致返回 null 走自动建档', async () => {
+    const prepareChoices = (partialRecoveryScan as any).prepareUnreadableRecoveryChoices_ACU;
+    // 10a. 人工构造兼容回放可读（sql_sheet_batch 遇重复 row_id 仅严格回放失败，兼容回放完整读出）的历史
+    h.chat = [
+      makeAiMessage('AI 1', {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 100,
+            reason: 'init',
+            data: {
+              mate: { type: 'acu', version: 1 },
+              sheet_bag: makeSheet('bag', '背包', [['1', '旧铁剑'], ['1', '重复编号盾']], 0),
+              sheet_ally: makeSheet('ally', '同伴', [['1', '艾莉丝']], 1),
+            },
+          },
+          logEntries: [],
+        },
+      }),
+      makeAiMessage('AI 2', {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          logEntries: [
+            {
+              seq: 1,
+              createdAt: 200,
+              source: 'auto_fill',
+              operations: [
+                {
+                  kind: 'sql_sheet_batch',
+                  sheetKey: 'sheet_bag',
+                  statements: ["INSERT INTO bag (row_id, name) VALUES (2, '新药水');"],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    ];
+    clearLiveReplayCache_ACU();
+
+    const diagBefore = await partialRecoveryScan.diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
+    expect(diagBefore.overallStatus).toBe('partial_readable');
+    expect(diagBefore.scan.canGuaranteeOtherSheetsIntact).toBe(true);
+
+    // 运行时界面与兼容读出结果不一致 -> 应归为情形 2（runtime_or_merge_mismatch），不得误报 partial_unreadable
+    const mismatchRuntime = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bag: makeSheet('bag', '背包', [['1', '旧铁剑']], 0),
+      sheet_ally: makeSheet('ally', '同伴', [['1', '艾莉丝']], 1),
+    };
+    const planMismatch = await prepareChoices({
+      chat: h.chat,
+      isolationKey: '',
+      actionText: '切换当前聊天模板',
+      runtimeTableData: mismatchRuntime as any,
+    });
+    expect(planMismatch?.scenario).toBe('runtime_or_merge_mismatch');
+    expect(planMismatch?.availableActions).toEqual(['adopt_readable', 'cancel']);
+    expect(planMismatch?.runtimeDiffs.some((d: any) => d.sheetKey === 'sheet_bag')).toBe(true);
+
+    // 运行时界面与兼容读出结果一致 -> 应返回 null（走现有自动建档，不弹选择）
+    const compatReplayed = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
+      updateRuntimeState: false,
+      allowTemporaryTemplateBaseline: false,
+      backgroundFixation: 'skip',
+    });
+    expect(compatReplayed?.baseKind).toBe('compat_tolerant_replay');
+    const planConsistent = await prepareChoices({
+      chat: h.chat,
+      isolationKey: '',
+      actionText: '切换当前聊天模板',
+      runtimeTableData: compatReplayed?.data as any,
+    });
+    expect(planConsistent).toBeNull();
+
+    // 10b. 兼容归并覆盖过内容不同的行 -> 应归为情形 2（runtime_or_merge_mismatch），不得误报 partial_unreadable
+    h.chat = [
+      makeAiMessage('AI 1', {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          checkpoint: {
+            kind: 'full',
+            createdAt: 100,
+            reason: 'init',
+            data: {
+              mate: { type: 'acu', version: 1 },
+              sheet_legacy: makeSheet('bag1', '背包', [['1', '旧剑']], 0),
+              sheet_beibao: makeSheet('bag2', '背包', [['1', '新剑']], 1),
+            },
+          },
+          logEntries: [],
+        },
+      }),
+    ];
+    clearLiveReplayCache_ACU();
+    const planMergeConflict = await prepareChoices({
+      chat: h.chat,
+      isolationKey: '',
+      actionText: '切换当前聊天模板',
+    });
+    expect(planMergeConflict?.scenario).toBe('runtime_or_merge_mismatch');
+    expect(planMergeConflict?.availableActions).toEqual(['adopt_readable', 'cancel']);
+    expect(planMergeConflict?.conflictingIdentityMerges).toHaveLength(1);
+  });
+
+  it('11. [步骤一-3] 找不到真实表结构时不得编造 [row_id, 内容]，不提供该表从空表开始并保留全部从空白开始出路', async () => {
+    const prepareChoices = (partialRecoveryScan as any).prepareUnreadableRecoveryChoices_ACU;
+    const executeChoice = (partialRecoveryScan as any).executeUnreadableRecoveryChoice_ACU;
+
+    // 楼层 0（根前）：指向 sheet_ghost 的损坏单表检查点；楼层 1（根）：只有 sheet_bag，全聊天及入参中均无 sheet_ghost 真实结构
+    h.chat = [makeAiMessage('AI 1'), makeAiMessage('AI 2')];
+    const initRes = await persistTableMutationLogV2_ACU({
+      targetMessageIndex: 1,
+      isolationKey: '',
+      source: 'auto_fill',
+      afterData: {
+        mate: { type: 'acu', version: 1 },
+        sheet_bag: makeSheet('bag', '背包', [['1', '铁剑']], 0),
+      } as any,
+      operations: [],
+      filledSheetKeys: ['sheet_bag'],
+      candidateChangedSheetKeys: ['sheet_bag'],
+      transactionContext: {
+        baseRevision: 'rev-11',
+        assertFresh: () => undefined,
+        runCommit: async (commit: any) => commit(),
+      },
+    });
+    expect(initRes.saved).toBe(true);
+    h.chat[0].TavernDB_ACU_IsolatedData = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          perSheetCheckpoints: {
+            sheet_ghost: { kind: 'sheet_full', sheetKey: 'sheet_ghost', data: { broken: true } },
+          },
+          logEntries: [],
+        },
+      },
+    };
+    h.save.mockClear();
+    clearLiveReplayCache_ACU();
+
+    // 11a. evidence_only_sheet 缺少真实结构
+    const evidencePlan = await prepareChoices({
+      chat: h.chat,
+      isolationKey: '',
+      actionText: '切换当前聊天模板',
+      historyBlock: {
+        code: 'history_indeterminate',
+        indeterminateScope: 'before_root_target_corrupt',
+        sheetKey: 'sheet_ghost',
+        sheetName: '幽灵表',
+        messageIndex: 0,
+        aiFloor: 1,
+        reason: '根前记录损坏',
+      },
+    });
+    expect(evidencePlan).not.toBeNull();
+    const ghostItem = evidencePlan.unreadableSheets.find((s: any) => s.sheetKey === 'sheet_ghost');
+    expect(ghostItem?.availableChoices).not.toContain('start_empty');
+    expect(evidencePlan.availableActions).not.toContain('start_empty');
+    expect(evidencePlan.availableActions).toContain('blank_start_all');
+    expect(evidencePlan.availableActions).toContain('cancel');
+    expect(evidencePlan.summaryMessage).toMatch(/表头|结构/);
+
+    // 强行提交 start_empty_evidence_sheet 必须被拒绝且零写入
+    const forcedEmpty = await executeChoice(
+      evidencePlan,
+      { kind: 'start_empty_evidence_sheet' },
+      { rewriteState: createV2HistoryRewriteState_ACU() },
+    );
+    expect(forcedEmpty.outcome).toBe('invalid_selection');
+    expect(h.save).not.toHaveBeenCalled();
+
+    // 11b. partial_unreadable 中指向隐藏表的坏记录且找不到真实结构
+    h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.sheetTimelineEvents = [
+      { kind: 'sheet_hide', sheetKey: 'sheet_ghost', createdAt: 10, afterSeq: 0, snapshot: { invalid: true } },
+    ];
+    clearLiveReplayCache_ACU();
+    const partialPlan = await prepareChoices({
+      chat: h.chat,
+      isolationKey: '',
+      actionText: '切换当前聊天模板',
+    });
+    expect(partialPlan?.scenario).toBe('partial_unreadable');
+    const ghostPartial = partialPlan.unreadableSheets.find((s: any) => s.sheetKey === 'sheet_ghost');
+    expect(ghostPartial?.availableChoices).not.toContain('start_empty');
+    expect(partialPlan.availableActions).toContain('blank_start_all');
+    expect(partialPlan.availableActions).toContain('cancel');
+    const forcedResolve = await executeChoice(
+      partialPlan,
+      { kind: 'resolve_sheets', sheetDecisions: { sheet_ghost: 'start_empty' } },
+      { rewriteState: createV2HistoryRewriteState_ACU() },
+    );
+    expect(forcedResolve.outcome).toBe('invalid_selection');
+    expect(h.save).not.toHaveBeenCalled();
+  });
+
+  it('12. [步骤一-4] 零根畸形帧：validateCurrentChatTableRecovery_ACU 识别损坏，空壳帧与新聊天仍通过', async () => {
+    // 12a. 零根畸形 storageFrame.logEntries
+    h.chat = [
+      makeAiMessage('AI 1', { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: 'corrupt' } }),
+    ];
+    clearLiveReplayCache_ACU();
+    const malformedRes = await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' });
+    expect(malformedRes.success).toBe(false);
+
+    // 12b. 零根损坏隔离容器 JSON 字符串
+    h.chat = [{ is_user: false, mes: 'AI 1', TavernDB_ACU_IsolatedData: '{broken-json' }];
+    clearLiveReplayCache_ACU();
+    const corruptContainerRes = await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' });
+    expect(corruptContainerRes.success).toBe(false);
+
+    // 12c. 正常降级后仅剩 { version: 2, logEntries: [] } 空壳帧 -> 必须通过
+    h.chat = [
+      makeAiMessage('AI 1', { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [] } }),
+    ];
+    clearLiveReplayCache_ACU();
+    const emptyShellRes = await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' });
+    expect(emptyShellRes.success).toBe(true);
+
+    // 12d. 无表格历史的新聊天 -> 必须通过
+    h.chat = [{ is_user: false, mes: 'AI 1' }];
+    clearLiveReplayCache_ACU();
+    const freshRes = await validateCurrentChatTableRecovery_ACU({ chat: h.chat, isolationKey: '' });
+    expect(freshRes.success).toBe(true);
   });
 });

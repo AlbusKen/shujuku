@@ -104,7 +104,7 @@ import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { isSqliteWasmCrashError_ACU } from '../../data/sqlite/sqlite-engine';
-import { hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU } from './storage-frame-v2-replay';
+import { hasMalformedV2FrameInChat_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU } from './storage-frame-v2-replay';
 import { createDetachedSqlTableService_ACU, ensureStorageProviderReady_ACU, getStorageProvider, reloadStorageProvider } from './table-storage-strategy';
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
 import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
@@ -6540,36 +6540,7 @@ async function ensureManualRefillAnchorHealth_ACU(
         return appendExportBackupHint(`手动填表前已完成自动修复，但修复后重新检查仍未通过：${kind.violation}`);
     };
 
-    const hasMalformedZeroRootV2Frame = (chat: any[]): boolean => {
-        if (!Array.isArray(chat)) return false;
-        for (let i = 0; i < chat.length; i += 1) {
-            const message = chat[i];
-            if (!message || message.is_user) continue;
-            const rawContainer = message.TavernDB_ACU_IsolatedData;
-            if (rawContainer !== undefined && rawContainer !== null) {
-                if (typeof rawContainer === 'string') {
-                    try {
-                        const parsed = JSON.parse(rawContainer);
-                        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
-                    } catch {
-                        return true;
-                    }
-                } else if (typeof rawContainer !== 'object' || Array.isArray(rawContainer)) {
-                    return true;
-                }
-            }
-            const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
-            if (!tagData || typeof tagData !== 'object') continue;
-            if (tagData._acu_storage_version === 2 || tagData.storageFrame !== undefined) {
-                const frame = tagData.storageFrame;
-                if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return true;
-                if (frame.version !== 2) return true;
-                if (!Array.isArray(frame.logEntries)) return true;
-                if (frame.checkpoint !== undefined && frame.checkpoint?.kind !== 'full') return true;
-            }
-        }
-        return false;
-    };
+    const hasMalformedZeroRootV2Frame = (chat: any[]): boolean => hasMalformedV2FrameInChat_ACU(chat, isolationKey);
 
     const healthViolation = async (chat: any[]): Promise<string | null> => {
         const multiRoot = assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, 'orchestrateManualUpdate:anchor_preflight');

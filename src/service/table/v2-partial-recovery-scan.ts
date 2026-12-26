@@ -3441,6 +3441,8 @@ export interface V2UnreadableSheetChoiceItem_ACU {
   missingFromAiFloor?: number;
   damagedFloors: V2DamagedFloorDetail_ACU[];
   availableChoices: V2PerSheetRecoveryChoice_ACU[];
+  /** 找不到真实表头结构时，说明为何不能提供「该表从空表开始」。 */
+  cannotStartEmptyReason?: string;
 }
 
 export interface V2EvidenceOnlySheetDetail_ACU {
@@ -3553,6 +3555,12 @@ function resolveSheetNameForChoice_ACU(
   return cleanPreferred || sheetKey;
 }
 
+function hasValidRealHeaderRow_ACU(raw: unknown): raw is Sheet_ACU {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const content = (raw as Sheet_ACU).content;
+  return Array.isArray(content) && Array.isArray(content[0]) && content[0].length > 0;
+}
+
 function buildEmptySheetFromSources_ACU(options: {
   sheetKey: string;
   sheetName: string;
@@ -3561,12 +3569,11 @@ function buildEmptySheetFromSources_ACU(options: {
   existingSheet?: Sheet_ACU | null;
   templateSheetDefinitions?: Record<string, Sheet_ACU> | null;
   extraTableData?: Record<string, any> | null;
-}): Sheet_ACU {
+  runtimeTableData?: Record<string, any> | null;
+}): Sheet_ACU | null {
   const toHeaderOnly = (raw: Sheet_ACU): Sheet_ACU => {
     const cloned = deepClone_ACU(raw);
-    const headerRow = Array.isArray(cloned.content) && Array.isArray(cloned.content[0]) && cloned.content[0].length > 0
-      ? deepClone_ACU(cloned.content[0])
-      : ['row_id', '内容'];
+    const headerRow = deepClone_ACU(cloned.content[0]);
     return {
       ...cloned,
       uid: cloned.uid || options.sheetKey,
@@ -3575,42 +3582,43 @@ function buildEmptySheetFromSources_ACU(options: {
     };
   };
 
-  if (options.existingSheet && Array.isArray(options.existingSheet.content) && Array.isArray(options.existingSheet.content[0])) {
+  if (hasValidRealHeaderRow_ACU(options.existingSheet)) {
     return toHeaderOnly(options.existingSheet);
   }
   const fromTemplateDef = options.templateSheetDefinitions?.[options.sheetKey];
-  if (fromTemplateDef && Array.isArray(fromTemplateDef.content) && Array.isArray(fromTemplateDef.content[0])) {
+  if (hasValidRealHeaderRow_ACU(fromTemplateDef)) {
     return toHeaderOnly(fromTemplateDef);
   }
   const fromExtra = options.extraTableData?.[options.sheetKey];
-  if (fromExtra && typeof fromExtra === 'object' && Array.isArray(fromExtra.content) && Array.isArray(fromExtra.content[0])) {
-    return toHeaderOnly(fromExtra as Sheet_ACU);
+  if (hasValidRealHeaderRow_ACU(fromExtra)) {
+    return toHeaderOnly(fromExtra);
+  }
+  const fromRuntime = options.runtimeTableData?.[options.sheetKey];
+  if (hasValidRealHeaderRow_ACU(fromRuntime)) {
+    return toHeaderOnly(fromRuntime);
   }
   const headerSnapshot = resolveHeaderOnlyTemplateSnapshot_ACU(options.chat, options.isolationKey);
   if (headerSnapshot) {
     const exact = headerSnapshot[options.sheetKey];
-    if (exact && typeof exact === 'object' && Array.isArray((exact as Sheet_ACU).content) && Array.isArray((exact as Sheet_ACU).content[0])) {
-      return toHeaderOnly(exact as Sheet_ACU);
+    if (hasValidRealHeaderRow_ACU(exact)) {
+      return toHeaderOnly(exact);
     }
     const cleanTargetName = options.sheetName.trim();
     if (cleanTargetName) {
+      const matchedByName: Sheet_ACU[] = [];
       for (const [key, value] of Object.entries(headerSnapshot)) {
-        if (!key.startsWith('sheet_') || !value || typeof value !== 'object') continue;
-        const candidate = value as Sheet_ACU;
-        if (String(candidate.name || '').trim() === cleanTargetName && Array.isArray(candidate.content) && Array.isArray(candidate.content[0])) {
-          return toHeaderOnly(candidate);
+        if (!key.startsWith('sheet_') || !hasValidRealHeaderRow_ACU(value)) continue;
+        if (String(value.name || '').trim() === cleanTargetName) {
+          matchedByName.push(value);
         }
+      }
+      if (matchedByName.length === 1) {
+        return toHeaderOnly(matchedByName[0]);
       }
     }
   }
-  return {
-    uid: options.sheetKey,
-    name: options.sheetName || options.sheetKey,
-    content: [['row_id', '内容']],
-    sourceData: { note: '', initNode: '', deleteNode: '', updateNode: '' },
-    updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1, sendLatestRows: -1, groupId: -1 },
-    exportConfig: {},
-  } as unknown as Sheet_ACU;
+  // 找不到真实表结构时返回 null，绝不编造 ['row_id', '内容'] 列头。
+  return null;
 }
 
 function captureChatTagSnapshotFingerprint_ACU(chat: any[], isolationKey: string): string {
@@ -3711,6 +3719,43 @@ export async function prepareUnreadableRecoveryChoices_ACU(
   );
   const unattributableDetails = dedupeDamagedFloorDetails_ACU(atOrAfterUnattributable);
 
+  const buildUnreadableSheetChoiceItem = (sheetKey: string): V2UnreadableSheetChoiceItem_ACU => {
+    const sheet = diagnosis.sheetsByKey[sheetKey];
+    const sheetName = resolveSheetNameForChoice_ACU(sheetKey, sheet?.sheetName, [
+      templateSheetDefinitions,
+      options.extraTableData,
+      options.runtimeTableData as Record<string, any> | null,
+    ]);
+    const directDetails = dedupeDamagedFloorDetails_ACU(sheet?.unreadableRecords || []);
+    const damagedFloors = directDetails.length > 0 ? directDetails : unattributableDetails;
+    const hasRealSchema = buildEmptySheetFromSources_ACU({
+      sheetKey,
+      sheetName,
+      chat,
+      isolationKey,
+      existingSheet: sheet?.data,
+      templateSheetDefinitions,
+      extraTableData: options.extraTableData,
+      runtimeTableData: options.runtimeTableData as Record<string, any> | null,
+    }) !== null;
+    const availableChoices: V2PerSheetRecoveryChoice_ACU[] = [];
+    if (sheet?.hasTrustedData) availableChoices.push('use_last_usable');
+    if (hasRealSchema) availableChoices.push('start_empty');
+    availableChoices.push('cancel');
+    return {
+      sheetKey,
+      sheetName,
+      isHidden: Boolean(sheet?.isHidden),
+      status: sheet?.status || 'no_trusted_data',
+      hasTrustedData: Boolean(sheet?.hasTrustedData),
+      ...(sheet?.missingFromMessageIndex !== undefined ? { missingFromMessageIndex: sheet.missingFromMessageIndex } : {}),
+      ...(sheet?.missingFromAiFloor !== undefined ? { missingFromAiFloor: sheet.missingFromAiFloor } : {}),
+      damagedFloors,
+      availableChoices,
+      ...(!hasRealSchema ? { cannotStartEmptyReason: '找不到该表的真实表头结构，不能以空表开始' } : {}),
+    };
+  };
+
   // 情形 5：flow-evidence（历史记录证明某表曾存在但无可信数据，或根前坏记录明确指向目标表）
   if (isEvidenceOnlyHistoryBlock_ACU(options.historyBlock)) {
     const block = options.historyBlock;
@@ -3736,12 +3781,87 @@ export async function prepareUnreadableRecoveryChoices_ACU(
       code: block.code,
       ...(block.indeterminateScope ? { indeterminateScope: block.indeterminateScope } : {}),
     };
-    const summaryLines = [
+
+    const existingEvidenceDiag = diagnosis.sheetsByKey[block.sheetKey];
+    const evidenceHasRealSchema = buildEmptySheetFromSources_ACU({
+      sheetKey: block.sheetKey,
+      sheetName,
+      chat,
+      isolationKey,
+      existingSheet: existingEvidenceDiag?.data,
+      templateSheetDefinitions,
+      extraTableData: options.extraTableData,
+      runtimeTableData: options.runtimeTableData as Record<string, any> | null,
+    }) !== null;
+    const evidenceChoiceItem: V2UnreadableSheetChoiceItem_ACU = {
+      sheetKey: block.sheetKey,
+      sheetName,
+      isHidden: existingEvidenceDiag ? existingEvidenceDiag.isHidden : true,
+      status: 'no_trusted_data',
+      hasTrustedData: false,
+      damagedFloors: [{
+        messageIndex: msgIdx,
+        aiFloor,
+        floorLabel,
+        reason: evidenceSheet.reason,
+      }],
+      availableChoices: evidenceHasRealSchema ? ['start_empty', 'cancel'] : ['cancel'],
+      ...(!evidenceHasRealSchema ? { cannotStartEmptyReason: '找不到该表的真实表头结构，不能以空表开始' } : {}),
+    };
+
+    // 同时存在其他读不出/部分可读的表时，必须在同一次选择中全部列出并逐表选择，严禁静默丢表或静默截断。
+    const otherProblemKeys = [...new Set([
+      ...diagnosis.partialSheetKeys,
+      ...diagnosis.noTrustedDataSheetKeys,
+    ])].filter(key => key !== block.sheetKey).sort();
+    const otherChoiceItems = otherProblemKeys.map(buildUnreadableSheetChoiceItem);
+    const unreadableSheets = [evidenceChoiceItem, ...otherChoiceItems].sort((a, b) => a.sheetKey.localeCompare(b.sheetKey));
+    const hasOtherUnreadable = otherChoiceItems.length > 0 || !diagnosis.scan.canGuaranteeOtherSheetsIntact;
+    const anyMissingSchema = unreadableSheets.some(item => !item.availableChoices.includes('start_empty'));
+
+    const summaryLines: string[] = [];
+    if (!diagnosis.scan.canGuaranteeOtherSheetsIntact) {
+      summaryLines.push(`执行「${actionText}」时检测到无法判断归属表的损坏记录，无法判断影响哪些表，不能保证其他未列出的表不受影响。`);
+      for (const detail of unattributableDetails) {
+        summaryLines.push(`- ${detail.floorLabel}：${detail.reason}`);
+      }
+    }
+    summaryLines.push(
       `执行「${actionText}」时，历史记录表明表「${sheetName}」（${block.sheetKey}）曾经存在，但找不到可信的旧数据，系统不会自动把它当成新空表。`,
       `相关楼层：${floorLabel}`,
       `原因：${evidenceSheet.reason}`,
-      '选择「该表从空表开始」后，其他可读的表、填表进度和隐藏表都会保留，原记录会留存备份，这张表会以空表结构写入新存档，之后可手动重填；取消则不改任何数据。',
-    ];
+    );
+    if (!evidenceHasRealSchema) {
+      summaryLines.push(`表「${sheetName}」找不到真实表头结构，无法提供「该表从空表开始」（不会编造列结构）。`);
+    }
+    if (otherChoiceItems.length > 0) {
+      summaryLines.push('同时检测到以下其他受影响的表格，须在本次一并逐表选择处理方式：');
+      for (const item of otherChoiceItems) {
+        const hiddenTag = item.isHidden ? '（隐藏表）' : '';
+        const floorDesc = item.damagedFloors.length > 0
+          ? item.damagedFloors.map(f => `${f.floorLabel}：${f.reason}`).join('；')
+          : '无法定位楼层';
+        const schemaHint = item.cannotStartEmptyReason ? `；${item.cannotStartEmptyReason}` : '';
+        const usableHint = item.hasTrustedData
+          ? (typeof item.missingFromAiFloor === 'number' && item.missingFromAiFloor > 0
+            ? `（最后可用内容可保留，从第 ${item.missingFromAiFloor} 条 AI 回复起会缺内容${schemaHint}）`
+            : `（最后可用内容可保留，损坏之后的内容会缺失${schemaHint}）`)
+          : `（没有可用内容${schemaHint}）`;
+        summaryLines.push(`- 「${item.sheetName}」${hiddenTag}：${floorDesc}${usableHint}`);
+      }
+    }
+    if (!hasOtherUnreadable && evidenceHasRealSchema) {
+      summaryLines.push('选择「该表从空表开始」后，其他可读的表、填表进度和隐藏表都会保留，原记录会留存备份，这张表会以空表结构写入新存档，之后可手动重填；取消则不改任何数据。');
+    } else if (anyMissingSchema || !diagnosis.scan.canGuaranteeOtherSheetsIntact) {
+      summaryLines.push('你可以按可用选项逐表选择，或选择「全部从空白开始」（原记录与备份会完整保留且仍可导出，不会写入空表存档），或取消本次操作（不改动任何数据）。');
+    } else {
+      summaryLines.push('请对上述全部受影响表逐表选择处理方式，或取消本次操作（取消不会写入任何数据）。');
+    }
+
+    const availableActions: V2GlobalRecoveryAction_ACU[] = !hasOtherUnreadable && evidenceHasRealSchema
+      ? ['start_empty', 'cancel']
+      : (anyMissingSchema || !diagnosis.scan.canGuaranteeOtherSheetsIntact ? ['blank_start_all', 'cancel'] : ['cancel']);
+
     const planFingerprint = buildPlanFingerprint_ACU({
       chat,
       isolationKey,
@@ -3762,30 +3882,93 @@ export async function prepareUnreadableRecoveryChoices_ACU(
       backupEligibility,
       canGuaranteeOtherSheetsIntact: diagnosis.scan.canGuaranteeOtherSheetsIntact,
       unattributableDetails,
-      unreadableSheets: [{
-        sheetKey: block.sheetKey,
-        sheetName,
-        isHidden: true,
-        status: 'no_trusted_data',
-        hasTrustedData: false,
-        damagedFloors: [{
-          messageIndex: msgIdx,
-          aiFloor,
-          floorLabel,
-          reason: evidenceSheet.reason,
-        }],
-        availableChoices: ['start_empty', 'cancel'],
-      }],
+      unreadableSheets,
       runtimeDiffs: [],
       conflictingIdentityMerges: [],
       evidenceSheet,
-      availableActions: ['start_empty', 'cancel'],
+      availableActions,
       summaryMessage: summaryLines.join('\n'),
       planFingerprint,
       templateSheetDefinitions,
       runtimeTableData: options.runtimeTableData,
       historyBlock: block,
     };
+  }
+
+  // 情形 2 优先核对：兼容读取能完整读出全部表（含隐藏表）且没有根后无法归属的坏记录时，
+  // - 与界面不一致或归并覆盖过不同内容 -> 归为情形 2（runtime_or_merge_mismatch），不得误报为部分表读不出；
+  // - 与界面一致且无归并覆盖冲突 -> 返回 null，交由现有自动建档处理，不弹选择。
+  if (
+    (diagnosis.overallStatus === 'all_complete'
+      || diagnosis.overallStatus === 'partial_readable'
+      || diagnosis.overallStatus === 'none_readable')
+    && diagnosis.scan.canGuaranteeOtherSheetsIntact
+    && !diagnosis.isTemplateBaselineOnly
+  ) {
+    const assessment = await prepareCurrentTableArchive_ACU({
+      chat,
+      isolationKey,
+      runtimeTableData: options.runtimeTableData,
+    });
+    const archiveKnownKeys = new Set<string>([
+      ...Object.keys(assessment.candidateData || {}).filter(key => key.startsWith('sheet_')),
+      ...(assessment.migratedHiddenSheetKeys || []),
+    ]);
+    const allNoTrustedAccountedFor = diagnosis.noTrustedDataSheetKeys.every(key => archiveKnownKeys.has(key));
+    if (allNoTrustedAccountedFor) {
+      if (assessment.status === 'requires_confirmation'
+        && (assessment.runtimeDiffs.length > 0 || assessment.conflictingIdentityMerges.length > 0)) {
+        const lines: string[] = [
+          `执行「${actionText}」前重新读取聊天记录，发现以下表格与当前界面显示不一致，或兼容归并覆盖过不同内容的行：`,
+        ];
+        for (const diff of assessment.runtimeDiffs) {
+          if (diff.reason === 'missing_in_replay') {
+            lines.push(`- 「${diff.sheetName}」：界面显示 ${diff.runtimeRowCount} 行，但聊天记录中没有这张表`);
+          } else if (diff.reason === 'missing_in_runtime') {
+            lines.push(`- 「${diff.sheetName}」：聊天记录可读出 ${diff.replayRowCount} 行，但界面当前未显示`);
+          } else {
+            lines.push(`- 「${diff.sheetName}」：界面显示 ${diff.runtimeRowCount} 行，聊天记录可读出 ${diff.replayRowCount} 行（内容不一致）`);
+          }
+        }
+        for (const merge of assessment.conflictingIdentityMerges) {
+          lines.push(`- 「${merge.canonicalName}」：兼容归并覆盖了 ${merge.conflictingRowIds.length} 行不同内容`);
+        }
+        lines.push('选择「采用聊天记录中可读的内容」会把聊天记录中的完整数据、填表进度与隐藏表存为新存档（原记录留存备份）并继续；取消则不改动任何数据。');
+
+        const planFingerprint = buildPlanFingerprint_ACU({
+          chat,
+          isolationKey,
+          scenario: 'runtime_or_merge_mismatch',
+          diagnosis,
+          backupEligibility,
+          runtimeDiffs: assessment.runtimeDiffs,
+          conflictingIdentityMerges: assessment.conflictingIdentityMerges,
+        });
+
+        return {
+          scenario: 'runtime_or_merge_mismatch',
+          actionText,
+          isolationKey,
+          scope,
+          diagnosis,
+          archiveAssessment: assessment,
+          backupEligibility,
+          canGuaranteeOtherSheetsIntact: diagnosis.scan.canGuaranteeOtherSheetsIntact,
+          unattributableDetails,
+          unreadableSheets: [],
+          runtimeDiffs: assessment.runtimeDiffs,
+          conflictingIdentityMerges: assessment.conflictingIdentityMerges,
+          availableActions: ['adopt_readable', 'cancel'],
+          summaryMessage: lines.join('\n'),
+          planFingerprint,
+          templateSheetDefinitions,
+          runtimeTableData: options.runtimeTableData,
+        };
+      }
+      if (assessment.status === 'ready') {
+        return null;
+      }
+    }
   }
 
   // 情形 1：部分表读不出（含隐藏表、含无法归属根后坏记录）
@@ -3795,30 +3978,8 @@ export async function prepareUnreadableRecoveryChoices_ACU(
       ...diagnosis.noTrustedDataSheetKeys,
     ])].sort();
 
-    const unreadableSheets: V2UnreadableSheetChoiceItem_ACU[] = problemKeys.map(sheetKey => {
-      const sheet = diagnosis.sheetsByKey[sheetKey];
-      const sheetName = resolveSheetNameForChoice_ACU(sheetKey, sheet?.sheetName, [
-        templateSheetDefinitions,
-        options.extraTableData,
-        options.runtimeTableData as Record<string, any> | null,
-      ]);
-      const directDetails = dedupeDamagedFloorDetails_ACU(sheet?.unreadableRecords || []);
-      const damagedFloors = directDetails.length > 0 ? directDetails : unattributableDetails;
-      const availableChoices: V2PerSheetRecoveryChoice_ACU[] = sheet?.hasTrustedData
-        ? ['use_last_usable', 'start_empty', 'cancel']
-        : ['start_empty', 'cancel'];
-      return {
-        sheetKey,
-        sheetName,
-        isHidden: Boolean(sheet?.isHidden),
-        status: sheet?.status || 'no_trusted_data',
-        hasTrustedData: Boolean(sheet?.hasTrustedData),
-        ...(sheet?.missingFromMessageIndex !== undefined ? { missingFromMessageIndex: sheet.missingFromMessageIndex } : {}),
-        ...(sheet?.missingFromAiFloor !== undefined ? { missingFromAiFloor: sheet.missingFromAiFloor } : {}),
-        damagedFloors,
-        availableChoices,
-      };
-    });
+    const unreadableSheets: V2UnreadableSheetChoiceItem_ACU[] = problemKeys.map(buildUnreadableSheetChoiceItem);
+    const anyMissingSchema = unreadableSheets.some(item => !item.availableChoices.includes('start_empty'));
 
     const lines: string[] = [];
     if (!diagnosis.scan.canGuaranteeOtherSheetsIntact) {
@@ -3834,14 +3995,21 @@ export async function prepareUnreadableRecoveryChoices_ACU(
       const floorDesc = item.damagedFloors.length > 0
         ? item.damagedFloors.map(f => `${f.floorLabel}：${f.reason}`).join('；')
         : '无法定位楼层';
+      const schemaHint = item.cannotStartEmptyReason ? `；${item.cannotStartEmptyReason}` : '';
       const usableHint = item.hasTrustedData
         ? (typeof item.missingFromAiFloor === 'number' && item.missingFromAiFloor > 0
-          ? `（最后可用内容可保留，从第 ${item.missingFromAiFloor} 条 AI 回复起会缺内容）`
-          : '（最后可用内容可保留，损坏之后的内容会缺失）')
-        : '（没有可用内容，只能从空表开始或取消）';
+          ? `（最后可用内容可保留，从第 ${item.missingFromAiFloor} 条 AI 回复起会缺内容${schemaHint}）`
+          : `（最后可用内容可保留，损坏之后的内容会缺失${schemaHint}）`)
+        : (item.availableChoices.includes('start_empty')
+          ? '（没有可用内容，只能从空表开始或取消）'
+          : `（没有可用内容${schemaHint}，可选择全部从空白开始或取消）`);
       lines.push(`- 「${item.sheetName}」${hiddenTag}：${floorDesc}${usableHint}`);
     }
-    lines.push('请选择每张受影响表的处理方式，或取消本次操作（取消不会写入任何数据）。');
+    if (anyMissingSchema || !diagnosis.scan.canGuaranteeOtherSheetsIntact) {
+      lines.push('请选择可用处理方式，或选择「全部从空白开始」（原记录与备份会完整保留且仍可导出，不会写入空表存档），或取消本次操作（取消不会写入任何数据）。');
+    } else {
+      lines.push('请选择每张受影响表的处理方式，或取消本次操作（取消不会写入任何数据）。');
+    }
 
     const planFingerprint = buildPlanFingerprint_ACU({
       chat,
@@ -3866,7 +4034,9 @@ export async function prepareUnreadableRecoveryChoices_ACU(
       unreadableSheets,
       runtimeDiffs: [],
       conflictingIdentityMerges: [],
-      availableActions: diagnosis.scan.canGuaranteeOtherSheetsIntact ? ['cancel'] : ['blank_start_all', 'cancel'],
+      availableActions: (diagnosis.scan.canGuaranteeOtherSheetsIntact && !anyMissingSchema)
+        ? ['cancel']
+        : ['blank_start_all', 'cancel'],
       summaryMessage: lines.join('\n'),
       planFingerprint,
       templateSheetDefinitions,
@@ -3982,63 +4152,6 @@ export async function prepareUnreadableRecoveryChoices_ACU(
       templateSheetDefinitions,
       runtimeTableData: options.runtimeTableData,
     };
-  }
-
-  // 情形 2：当前表格可读，但与界面显示不一致或兼容归并覆盖过不同内容的行
-  if (diagnosis.overallStatus === 'all_complete') {
-    const assessment = await prepareCurrentTableArchive_ACU({
-      chat,
-      isolationKey,
-      runtimeTableData: options.runtimeTableData,
-    });
-    if (assessment.status === 'requires_confirmation' && (assessment.runtimeDiffs.length > 0 || assessment.conflictingIdentityMerges.length > 0)) {
-      const lines: string[] = [
-        `执行「${actionText}」前重新读取聊天记录，发现以下表格与当前界面显示不一致，或兼容归并覆盖过不同内容的行：`,
-      ];
-      for (const diff of assessment.runtimeDiffs) {
-        if (diff.reason === 'missing_in_replay') {
-          lines.push(`- 「${diff.sheetName}」：界面显示 ${diff.runtimeRowCount} 行，但聊天记录中没有这张表`);
-        } else if (diff.reason === 'missing_in_runtime') {
-          lines.push(`- 「${diff.sheetName}」：聊天记录可读出 ${diff.replayRowCount} 行，但界面当前未显示`);
-        } else {
-          lines.push(`- 「${diff.sheetName}」：界面显示 ${diff.runtimeRowCount} 行，聊天记录可读出 ${diff.replayRowCount} 行（内容不一致）`);
-        }
-      }
-      for (const merge of assessment.conflictingIdentityMerges) {
-        lines.push(`- 「${merge.canonicalName}」：兼容归并覆盖了 ${merge.conflictingRowIds.length} 行不同内容`);
-      }
-      lines.push('选择「采用聊天记录中可读的内容」会把聊天记录中的完整数据、填表进度与隐藏表存为新存档（原记录留存备份）并继续；取消则不改动任何数据。');
-
-      const planFingerprint = buildPlanFingerprint_ACU({
-        chat,
-        isolationKey,
-        scenario: 'runtime_or_merge_mismatch',
-        diagnosis,
-        backupEligibility,
-        runtimeDiffs: assessment.runtimeDiffs,
-        conflictingIdentityMerges: assessment.conflictingIdentityMerges,
-      });
-
-      return {
-        scenario: 'runtime_or_merge_mismatch',
-        actionText,
-        isolationKey,
-        scope,
-        diagnosis,
-        archiveAssessment: assessment,
-        backupEligibility,
-        canGuaranteeOtherSheetsIntact: diagnosis.scan.canGuaranteeOtherSheetsIntact,
-        unattributableDetails,
-        unreadableSheets: [],
-        runtimeDiffs: assessment.runtimeDiffs,
-        conflictingIdentityMerges: assessment.conflictingIdentityMerges,
-        availableActions: ['adopt_readable', 'cancel'],
-        summaryMessage: lines.join('\n'),
-        planFingerprint,
-        templateSheetDefinitions,
-        runtimeTableData: options.runtimeTableData,
-      };
-    }
   }
 
   return null;
@@ -4198,12 +4311,22 @@ export async function executeUnreadableRecoveryChoice_ACU(
     return finalizeCommit(commit, 'current_table_archive', false);
   }
 
-  // 分支 4：flow-evidence 曾存在但无可信数据的表 -> 写入空隐藏事件并保留其他可读表
+  // 分支 4：flow-evidence 单张曾存在但无可信数据的表 -> 写入空隐藏事件并保留其他完好表
+  // 若同时存在其他读不出/部分可读表、无法归属根后坏记录或缺少真实表结构，严禁走此快捷分支，必须拒绝并要求逐表选择或全部从空白开始。
   if (selection.kind === 'start_empty_evidence_sheet') {
     if (rescanPlan.scenario !== 'evidence_only_sheet' || !rescanPlan.evidenceSheet) {
       return { outcome: 'invalid_selection', error: '当前状态不是缺来源历史表受阻情形。' };
     }
     const evidence = rescanPlan.evidenceSheet;
+    if (!rescanPlan.canGuaranteeOtherSheetsIntact) {
+      return { outcome: 'invalid_selection', error: '当前存在无法归属的损坏记录，不能仅对单张历史表执行空表开始。' };
+    }
+    if (rescanPlan.unreadableSheets.length !== 1 || rescanPlan.unreadableSheets[0]?.sheetKey !== evidence.sheetKey) {
+      return { outcome: 'invalid_selection', error: '当前同时存在其他读不出的表，须对全部受影响表逐表选择后再写入。' };
+    }
+    if (!rescanPlan.availableActions.includes('start_empty')) {
+      return { outcome: 'invalid_selection', error: `表「${evidence.sheetName}」找不到真实表头结构，不能以空表开始。` };
+    }
     const candidateData: TableDataObject_ACU = {
       mate: deepClone_ACU(rescanPlan.diagnosis.usableActiveTableData?.mate || createDefaultMate_ACU()),
     };
@@ -4219,7 +4342,12 @@ export async function executeUnreadableRecoveryChoice_ACU(
     for (const sheetKey of rescanPlan.diagnosis.allSheetKeys) {
       if (sheetKey === evidence.sheetKey) continue;
       const sheet = rescanPlan.diagnosis.sheetsByKey[sheetKey];
-      if (!sheet?.hasTrustedData || !sheet.data) continue;
+      if (!sheet || sheet.status !== 'complete' || !sheet.hasTrustedData || !sheet.data) {
+        return {
+          outcome: 'invalid_selection',
+          error: `表「${sheet?.sheetName || sheetKey}」（${sheetKey}）存在未由用户确认的读取异常，已拒绝写入以避免静默丢表或静默截断。`,
+        };
+      }
       if (sheet.isHidden) {
         migratedHiddenSheets.push({
           sheetKey,
@@ -4241,7 +4369,14 @@ export async function executeUnreadableRecoveryChoice_ACU(
       isolationKey: plan.isolationKey,
       templateSheetDefinitions: plan.templateSheetDefinitions,
       extraTableData: options.extraTableData,
+      runtimeTableData: plan.runtimeTableData as Record<string, any> | null,
     });
+    if (!emptyEvidenceSheet) {
+      return {
+        outcome: 'invalid_selection',
+        error: `找不到表「${evidence.sheetName}」（${evidence.sheetKey}）的真实表头结构，不能以空表开始。`,
+      };
+    }
     if (!Object.prototype.hasOwnProperty.call(candidateData, evidence.sheetKey)) {
       migratedHiddenSheets.push({
         sheetKey: evidence.sheetKey,
@@ -4270,10 +4405,10 @@ export async function executeUnreadableRecoveryChoice_ACU(
     return finalizeCommit(commit, 'selective_table_archive', false);
   }
 
-  // 分支 5：部分表读不出 -> 按每张表的用户选择构造新存档（含隐藏表空隐藏事件）
+  // 分支 5：部分表读不出（含与曾存在历史表共存情形） -> 按每张表的用户选择构造新存档（含隐藏表空隐藏事件）
   if (selection.kind === 'resolve_sheets') {
-    if (rescanPlan.scenario !== 'partial_unreadable') {
-      return { outcome: 'invalid_selection', error: '当前状态不是部分表读不出情形。' };
+    if (rescanPlan.scenario !== 'partial_unreadable' && rescanPlan.scenario !== 'evidence_only_sheet') {
+      return { outcome: 'invalid_selection', error: '当前状态不支持逐表选择写入。' };
     }
     const candidateData: TableDataObject_ACU = {
       mate: deepClone_ACU(rescanPlan.diagnosis.usableActiveTableData?.mate || createDefaultMate_ACU()),
@@ -4293,18 +4428,32 @@ export async function executeUnreadableRecoveryChoice_ACU(
       if (decision !== 'use_last_usable' && decision !== 'start_empty') {
         return { outcome: 'invalid_selection', error: `缺少表「${item.sheetName}」的处理选择。` };
       }
-      if (decision === 'use_last_usable' && !item.hasTrustedData) {
-        return { outcome: 'invalid_selection', error: `表「${item.sheetName}」没有可用内容，不能选择使用最后可用内容。` };
+      if (!item.availableChoices.includes(decision)) {
+        return {
+          outcome: 'invalid_selection',
+          error: decision === 'start_empty'
+            ? `表「${item.sheetName}」${item.cannotStartEmptyReason || '不能以空表开始'}。`
+            : `表「${item.sheetName}」没有可用内容，不能选择使用最后可用内容。`,
+        };
       }
     }
 
+    const handledSheetKeys = new Set<string>();
     for (const sheetKey of rescanPlan.diagnosis.allSheetKeys) {
       const sheet = rescanPlan.diagnosis.sheetsByKey[sheetKey];
-      if (!sheet) continue;
+      if (!sheet) {
+        return {
+          outcome: 'invalid_selection',
+          error: `表 ${sheetKey} 缺少诊断数据，已拒绝写入以避免静默丢表。`,
+        };
+      }
       const unreadableItem = unreadableByKey.get(sheetKey);
       const decision = unreadableItem ? selection.sheetDecisions[sheetKey] : 'use_last_usable';
+      handledSheetKeys.add(sheetKey);
+      const isHiddenForArchive = sheet.isHidden
+        || (rescanPlan.evidenceSheet?.sheetKey === sheetKey && sheet.visibility !== 'active');
 
-      if (sheet.isHidden) {
+      if (isHiddenForArchive) {
         if (decision === 'start_empty') {
           const emptyHidden = buildEmptySheetFromSources_ACU({
             sheetKey,
@@ -4314,7 +4463,14 @@ export async function executeUnreadableRecoveryChoice_ACU(
             existingSheet: sheet.data,
             templateSheetDefinitions: plan.templateSheetDefinitions,
             extraTableData: options.extraTableData,
+            runtimeTableData: plan.runtimeTableData as Record<string, any> | null,
           });
+          if (!emptyHidden) {
+            return {
+              outcome: 'invalid_selection',
+              error: `找不到隐藏表「${unreadableItem?.sheetName || sheet.sheetName}」（${sheetKey}）的真实表头结构，不能以空表开始。`,
+            };
+          }
           migratedHiddenSheets.push({
             sheetKey,
             data: emptyHidden,
@@ -4329,12 +4485,17 @@ export async function executeUnreadableRecoveryChoice_ACU(
             ...(sheet.hideSourcePresetName ? { hideSourcePresetName: sheet.hideSourcePresetName } : {}),
             ...(sheet.lastTimelineCreatedAt !== undefined ? { createdAt: sheet.lastTimelineCreatedAt } : {}),
           });
+        } else {
+          return {
+            outcome: 'invalid_selection',
+            error: `隐藏表「${sheet.sheetName}」（${sheetKey}）缺少可用数据且未选择从空表开始，已拒绝写入以避免静默丢表。`,
+          };
         }
         continue;
       }
 
       if (decision === 'start_empty') {
-        candidateData[sheetKey] = buildEmptySheetFromSources_ACU({
+        const emptyActive = buildEmptySheetFromSources_ACU({
           sheetKey,
           sheetName: unreadableItem?.sheetName || sheet.sheetName,
           chat: liveChat,
@@ -4342,11 +4503,52 @@ export async function executeUnreadableRecoveryChoice_ACU(
           existingSheet: sheet.data,
           templateSheetDefinitions: plan.templateSheetDefinitions,
           extraTableData: options.extraTableData,
+          runtimeTableData: plan.runtimeTableData as Record<string, any> | null,
         });
+        if (!emptyActive) {
+          return {
+            outcome: 'invalid_selection',
+            error: `找不到表「${unreadableItem?.sheetName || sheet.sheetName}」（${sheetKey}）的真实表头结构，不能以空表开始。`,
+          };
+        }
+        candidateData[sheetKey] = emptyActive;
       } else if (sheet.data) {
         candidateData[sheetKey] = deepClone_ACU(sheet.data);
         if (sheet.scheduleSummary) activeScheduleSummary[sheetKey] = deepClone_ACU(sheet.scheduleSummary);
+      } else {
+        return {
+          outcome: 'invalid_selection',
+          error: `表「${sheet.sheetName}」（${sheetKey}）缺少可用数据且未包含在本次选择清单中，已拒绝写入以避免静默丢表。`,
+        };
       }
+    }
+
+    // 若 evidenceSheet 不在 diagnosis.allSheetKeys 中（例如根前坏记录未进追踪器），补充按用户选择写入空隐藏事件。
+    if (rescanPlan.evidenceSheet && !handledSheetKeys.has(rescanPlan.evidenceSheet.sheetKey)) {
+      const evidence = rescanPlan.evidenceSheet;
+      const decision = selection.sheetDecisions[evidence.sheetKey];
+      if (decision !== 'start_empty') {
+        return { outcome: 'invalid_selection', error: `缺少表「${evidence.sheetName}」的处理选择。` };
+      }
+      const emptyEvidenceSheet = buildEmptySheetFromSources_ACU({
+        sheetKey: evidence.sheetKey,
+        sheetName: evidence.sheetName,
+        chat: liveChat,
+        isolationKey: plan.isolationKey,
+        templateSheetDefinitions: plan.templateSheetDefinitions,
+        extraTableData: options.extraTableData,
+        runtimeTableData: plan.runtimeTableData as Record<string, any> | null,
+      });
+      if (!emptyEvidenceSheet) {
+        return {
+          outcome: 'invalid_selection',
+          error: `找不到表「${evidence.sheetName}」（${evidence.sheetKey}）的真实表头结构，不能以空表开始。`,
+        };
+      }
+      migratedHiddenSheets.push({
+        sheetKey: evidence.sheetKey,
+        data: emptyEvidenceSheet,
+      });
     }
 
     const prepared = prepareCustomCurrentTableArchive_ACU({

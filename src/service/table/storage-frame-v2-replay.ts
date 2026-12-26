@@ -4892,6 +4892,58 @@ export async function flushPendingCompatTransitionFixations_ACU(): Promise<void>
   }
 }
 
+/**
+ * 检查聊天中（从 minMessageIndex 起）是否存在结构损坏的 V2 存储容器/帧。
+ * 正常降级后仅剩 { version: 2, logEntries: [] } 的空壳帧与无表格历史的新聊天均返回 false。
+ */
+export function hasMalformedV2FrameInChat_ACU(
+  chatArg: any[] | null | undefined,
+  isolationKey: string,
+  options: { minMessageIndex?: number } = {},
+): boolean {
+  if (!Array.isArray(chatArg) || chatArg.length === 0) return false;
+  const startIndex = typeof options.minMessageIndex === 'number' && options.minMessageIndex > 0
+    ? Math.floor(options.minMessageIndex)
+    : 0;
+  for (let i = startIndex; i < chatArg.length; i += 1) {
+    const message = chatArg[i];
+    if (!message || message.is_user) continue;
+    const rawContainer = message.TavernDB_ACU_IsolatedData;
+    let parsedContainer: Record<string, any> | null = null;
+    if (rawContainer !== undefined && rawContainer !== null) {
+      if (typeof rawContainer === 'string') {
+        try {
+          const parsed = JSON.parse(rawContainer);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
+          parsedContainer = parsed as Record<string, any>;
+        } catch {
+          return true;
+        }
+      } else if (typeof rawContainer !== 'object' || Array.isArray(rawContainer)) {
+        return true;
+      } else {
+        parsedContainer = rawContainer as Record<string, any>;
+      }
+    }
+    if (parsedContainer) {
+      const rawTagValue = parsedContainer[isolationKey];
+      if (rawTagValue !== undefined && rawTagValue !== null && (typeof rawTagValue !== 'object' || Array.isArray(rawTagValue))) {
+        return true;
+      }
+    }
+    const tagData = readIsolatedTagData_ACU(message, isolationKey) as Record<string, any> | null;
+    if (!tagData || typeof tagData !== 'object') continue;
+    if (tagData._acu_storage_version === 2 || tagData.storageFrame !== undefined) {
+      const frame = tagData.storageFrame;
+      if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return true;
+      if (frame.version !== 2) return true;
+      if (!Array.isArray(frame.logEntries)) return true;
+      if (frame.checkpoint !== undefined && frame.checkpoint?.kind !== 'full') return true;
+    }
+  }
+  return false;
+}
+
 export async function validateCurrentChatTableRecovery_ACU(
   options: { chat?: any[]; isolationKey?: string } = {},
 ): Promise<
@@ -4902,7 +4954,9 @@ export async function validateCurrentChatTableRecovery_ACU(
   if (!Array.isArray(chat) || chat.length === 0) return { success: true };
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   let hasV2Frames = false;
-  let hasAnyCheckpoint = findLatestTransitionCheckpoint_ACU(chat, isolationKey) !== null;
+  const latestTransition = findLatestTransitionCheckpoint_ACU(chat, isolationKey);
+  let hasAnyCheckpoint = latestTransition !== null;
+  let latestCheckpointMessageIndex = latestTransition ? latestTransition.messageIndex : -1;
   for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
     const message = chat[messageIndex];
     if (!message || message.is_user) continue;
@@ -4912,7 +4966,24 @@ export async function validateCurrentChatTableRecovery_ACU(
     const frame = tagData.storageFrame as TableStorageFrameV2_ACU;
     if (frame.checkpoint?.kind === 'full') {
       hasAnyCheckpoint = true;
+      if (messageIndex > latestCheckpointMessageIndex) {
+        latestCheckpointMessageIndex = messageIndex;
+      }
     }
+  }
+  // 零根畸形帧 / 根及之后结构损坏帧：isV2TagData_ACU 会跳过 logEntries 非数组或容器损坏的帧，
+  // 须用共享的 hasMalformedV2FrameInChat_ACU 检出，避免全部损坏且无存档点的聊天误判为通过。
+  // 正常降级后的 { version: 2, logEntries: [] } 空壳帧与无表格历史的新聊天均不会被误判。
+  if (hasMalformedV2FrameInChat_ACU(chat, isolationKey, {
+    minMessageIndex: hasAnyCheckpoint && latestCheckpointMessageIndex >= 0 ? latestCheckpointMessageIndex : 0,
+  })) {
+    return {
+      success: false,
+      diagnosticCode: 'replay_requires_checkpoint_convergence',
+      error: hasAnyCheckpoint
+        ? '当前 V2 历史在最新存档点及之后存在结构损坏的存储帧或数据容器，无法直接写入。'
+        : '当前 V2 历史存在结构损坏的零根存储帧或数据容器且缺少可用完整存档点，无法直接写入。',
+    };
   }
   // 复核项 3：demoteTemplateOnlyRootToScopeOnly_ACU 正常降级后仅留 { version: 2, logEntries: [] }
   // 空壳帧，不是损坏；只有存在无锚点的实质回放内容时才判失败。
