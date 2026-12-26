@@ -950,6 +950,75 @@ describe.each(['native', 'sqlite'] as const)('R10-1 过渡存档同楼缺失或�
       expect(exported).toContain('corrupt_storage_frame_str_marker');
     }
   });
+
+  it('R10-F4 同楼模板初始化：过渡存档含同名不同 key 表与新模板未声明表，旧行与休眠表均不丢失', async () => {
+    resetAll(mode);
+    const oldData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_old_bag: makeSheet('sheet_old_bag', '背包', [['1', '旧铁剑']], 0),
+      sheet_extra_old: makeSheet('sheet_extra_old', '旧任务', [['1', '隐藏旧任务']], 1),
+    };
+    const nextTemplate = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+      sheet_new: makeSheet('sheet_new', '新表', [], 1),
+    };
+    (nextTemplate.sheet_bag.sourceData as any).tableAliases = ['sheet_old_bag'];
+    h.state.tableTemplate = JSON.stringify(nextTemplate);
+    h.state.chat = [{
+      ...makeAiMsg('AI 1'),
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          compatTransitionCheckpoint: {
+            version: 1,
+            kind: 'compat_replay_transition',
+            createdAt: 1700000001000,
+            data: JSON.parse(JSON.stringify(oldData)),
+            cutoff: { messageIndex: 0, seq: 2, operationIndex: 0 },
+            scheduleSummary: {
+              sheet_old_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+              sheet_extra_old: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+            },
+            tolerances: ['unknown_operation_kind_skipped:f4_bad'],
+          },
+        },
+      },
+    }];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(oldData));
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+
+    const res = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      sheetChanges: [
+        { kind: 'introduction', sheetKey: 'sheet_new', sheetData: nextTemplate.sheet_new as any },
+      ],
+      guideData: nextTemplate as any,
+      templateSource: nextTemplate as any,
+      syncTemplateScope: false,
+      source: 'test_template_f4',
+      reason: 'r10_f4_transition_init',
+      storageMode: mode,
+    });
+    expect(res.saved).toBe(true);
+    const savedChat = saves.at(-1)!;
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.baseKind).toBe('full_checkpoint');
+    expect(cold?.data?.sheet_bag?.content.slice(1)).toEqual([['1', '旧铁剑']]);
+    expect(cold?.data?.sheet_old_bag).toBeUndefined();
+    expect(cold?.data?.sheet_new?.name).toBe('新表');
+    expect(cold?.data?.sheet_extra_old).toBeUndefined();
+
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(savedChat, '');
+    expect(lifecycle.statusBySheetKey.sheet_extra_old?.status).toBe('hidden');
+    expect(lifecycle.statusBySheetKey.sheet_extra_old?.restoreSourceData?.content?.slice(1)).toEqual([['1', '隐藏旧任务']]);
+    expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', savedChat).frames)).toContain('unknown_operation_kind_skipped:f4_bad');
+  });
 });
 
 describe.each(['native', 'sqlite'] as const)('R10-2/3 重填边界与新旧表 key [%s]', mode => {
@@ -1641,6 +1710,91 @@ describe.each(['native', 'sqlite'] as const)('R10-2/3 重填边界与新旧表 k
     expect(savedChat[1].TavernDB_ACU_IsolatedData).toBeUndefined();
     const data = await coldRead();
     expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual(['pre-bag']);
+  });
+
+  it('R10-F3 三层批大小 1 重填：mergeBaseMaxMessageIndex 仅作下界，第二、三批能读到前批刚写入的行', async () => {
+    resetAll(mode);
+    const keys = ['sheet_bag'];
+    h.state.settings.manualUpdateContextDepth = 3;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    const transitionData = JSON.parse(h.state.tableTemplate);
+    transitionData.sheet_bag.content.push(['1', 'pre-bag']);
+
+    h.state.chat = [
+      {
+        ...makeAiMsg('AI 1'),
+        TavernDB_ACU_IsolatedData: {
+          '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [] } },
+        },
+      },
+      makeAiMsg('AI 2'),
+      makeAiMsg('AI 3'),
+      {
+        ...makeAiMsg('AI 4'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r-f3',
+              logEntries: [{
+                seq: 1, entryId: 'e-f3', createdAt: 1700000003000, source: 'manual_update',
+                targetMessageIndex: 3, aiFloor: 4, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+                operations: [{ kind: 'bad_f3_op' }],
+              }],
+            },
+            compatTransitionCheckpoint: {
+              version: 1,
+              kind: 'compat_replay_transition',
+              createdAt: 1700000003500,
+              data: transitionData,
+              cutoff: { messageIndex: 3, seq: 1, operationIndex: 0 },
+              scheduleSummary: { sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } },
+              tolerances: ['unknown_operation_kind_skipped:bad_f3_op'],
+            },
+          },
+        },
+      },
+    ];
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+    installSaveCapture();
+
+    const result = await runRefill(keys, keys, 'FRESHF3');
+    expect(result.success, result.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+
+    const data = await coldRead();
+    expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      'pre-bag', 'FRESHF31', 'FRESHF32', 'FRESHF33',
+    ]);
+    // 核对逐批持久化保存副本：第二批提交时已含第一批行，第三批提交时已含前两批行
+    const progressiveSnapshots: string[][] = [];
+    for (const saved of saves) {
+      clearLiveReplayCache_ACU();
+      const replay = await loadTableStateFromFramesV2Detailed_ACU(saved, '', {
+        updateRuntimeState: false,
+        skipSnapshotCache: true,
+        compatibilityMode: 'disabled',
+      });
+      if (replay?.baseKind === 'full_checkpoint') {
+        const names = replay.data.sheet_bag?.content.slice(1).map((r: any[]) => r[1]) || [];
+        if (names.length > 1) progressiveSnapshots.push(names);
+      }
+    }
+    expect(progressiveSnapshots).toContainEqual(['pre-bag', 'FRESHF31']);
+    expect(progressiveSnapshots).toContainEqual(['pre-bag', 'FRESHF31', 'FRESHF32']);
+    expect(progressiveSnapshots).toContainEqual(['pre-bag', 'FRESHF31', 'FRESHF32', 'FRESHF33']);
   });
 });
 

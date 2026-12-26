@@ -5876,22 +5876,96 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         for (const sheetKey of checkpointSheets) {
           const sheet = checkpointData[sheetKey] as Sheet_ACU;
           sheet.content = [deepClone_ACU(sheet.content[0])];
-          const transitionSheet = (activeTransition?.checkpoint.data as Record<string, unknown> | undefined)?.[sheetKey];
-          if (isObjectRecord_ACU(transitionSheet) && Array.isArray(transitionSheet.content) && transitionSheet.content.length > 1) {
-            const reconciled = reconcileRevealedSheetWithTemplate_ACU(
-              deepClone_ACU(transitionSheet) as Sheet_ACU,
-              sheet,
-              sheetKey,
-              storageMode,
-            ).sheet;
-            checkpointData[sheetKey] = reconciled;
-            if (storageMode === 'sqlite') createSheetInsertPlan(reconciled);
+        }
+        const remappedTransitionKeysByTarget = new Map<string, string[]>();
+        const hiddenTransitionCheckpoints: TableSheetCheckpointV2_ACU[] = [];
+        if (activeTransition?.checkpoint.data && isObjectRecord_ACU(activeTransition.checkpoint.data)) {
+          const transitionMergeState = deepClone_ACU(activeTransition.checkpoint.data) as Record<string, any>;
+          const transitionIdentities = new Set<string>();
+          for (const [key, sheet] of Object.entries(transitionMergeState)) {
+            if (!key.startsWith('sheet_') || !isObjectRecord_ACU(sheet)) continue;
+            for (const id of collectSheetIdentityCanonicals_ACU(sheet as Sheet_ACU)) transitionIdentities.add(id);
+          }
+          for (const sheetKey of checkpointSheets) {
+            if (transitionMergeState[sheetKey]) continue;
+            const tplSheet = checkpointData[sheetKey] as Sheet_ACU;
+            if (collectSheetIdentityCanonicals_ACU(tplSheet).some(id => transitionIdentities.has(id))) {
+              transitionMergeState[sheetKey] = deepClone_ACU(tplSheet);
+            }
+          }
+          const transitionMerge = mergeLegacySheetIdentities_ACU(
+            transitionMergeState as TableDataObject_ACU,
+            checkpointSheets,
+          );
+          for (const remap of transitionMerge.remaps) {
+            const list = remappedTransitionKeysByTarget.get(remap.toKey) || [];
+            list.push(remap.fromKey);
+            remappedTransitionKeysByTarget.set(remap.toKey, list);
+          }
+          for (const sheetKey of checkpointSheets) {
+            const transitionSheet = transitionMergeState[sheetKey];
+            if (isObjectRecord_ACU(transitionSheet) && Array.isArray(transitionSheet.content) && transitionSheet.content.length > 1) {
+              const reconciled = reconcileRevealedSheetWithTemplate_ACU(
+                deepClone_ACU(transitionSheet) as Sheet_ACU,
+                checkpointData[sheetKey] as Sheet_ACU,
+                sheetKey,
+                storageMode,
+              ).sheet;
+              reconciled.uid = sheetKey;
+              checkpointData[sheetKey] = reconciled;
+              if (storageMode === 'sqlite') createSheetInsertPlan(reconciled);
+            }
+          }
+          const checkpointSheetSet = new Set(checkpointSheets);
+          const deletedSet = new Set(deletedSheetKeys);
+          const aiFloor = countAiFloor_ACU(chat, target.index);
+          for (const [extraKey, extraSheet] of Object.entries(transitionMergeState)) {
+            if (!extraKey.startsWith('sheet_') || checkpointSheetSet.has(extraKey) || deletedSet.has(extraKey)) continue;
+            if (!isObjectRecord_ACU(extraSheet) || !Array.isArray(extraSheet.content) || extraSheet.content.length === 0) continue;
+            const extraSchedule = sanitizeSheetScheduleSummaryV2_ACU(
+              activeTransition.checkpoint.scheduleSummary?.[extraKey],
+              { maxAiFloor: aiFloor, dropEmpty: true },
+            );
+            const hideCpResult = buildCanonicalSheetCheckpoint_ACU({
+              createdAt,
+              reason: 'schema_change',
+              sheetKey: extraKey,
+              data: deepClone_ACU(extraSheet) as Sheet_ACU,
+              ...(extraSchedule ? { scheduleSummary: deepClone_ACU(extraSchedule) } : {}),
+              event: { filledSheetKeys: [], changedSheetKeys: [extraKey], groupKeys: [] },
+              baseRevision: options.baseRevision !== undefined ? options.baseRevision : transactionContext.baseRevision,
+              context: { messageIndex: target.index, aiFloor, isolationKey },
+            });
+            if (hideCpResult.checkpoint) {
+              hiddenTransitionCheckpoints.push({
+                ...hideCpResult.checkpoint,
+                timeline: {
+                  kind: 'sheet_hide',
+                  activateAtMessageIndex: target.index,
+                  afterSeq: 0,
+                },
+              });
+            }
           }
         }
         const transitionScheduleSummary = activeTransition?.checkpoint.scheduleSummary
           ? sanitizeScheduleSummaryMapV2_ACU(
             Object.fromEntries(
-              Object.entries(activeTransition.checkpoint.scheduleSummary).filter(([sheetKey]) => checkpointSheets.includes(sheetKey)),
+              checkpointSheets.flatMap((sheetKey) => {
+                const candidateKeys = [sheetKey, ...(remappedTransitionKeysByTarget.get(sheetKey) || [])];
+                const merged: Record<string, number> = {};
+                for (const candidateKey of candidateKeys) {
+                  const entry = activeTransition.checkpoint.scheduleSummary?.[candidateKey];
+                  if (!entry || typeof entry !== 'object') continue;
+                  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+                    const value = entry[field];
+                    if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+                      merged[field] = merged[field] === undefined ? value : Math.max(merged[field], value);
+                    }
+                  }
+                }
+                return Object.keys(merged).length > 0 ? [[sheetKey, merged]] : [];
+              }),
             ),
             { maxAiFloor: countAiFloor_ACU(chat, target.index), dropEmptyEntries: true },
           )
@@ -5929,6 +6003,9 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         frame.checkpoint = checkpointResult.checkpoint;
         frame.perSheetCheckpoints = Object.fromEntries(initialSheetCheckpoints.map(checkpoint => [checkpoint.sheetKey, checkpoint]));
         delete frame.sheetTimelineEvents;
+        if (hiddenTransitionCheckpoints.length > 0) {
+          appendFrameSheetTimelineEvents_ACU(frame, hiddenTransitionCheckpoints);
+        }
         frame.logEntries = [];
         frame.headRevision = buildCommitRevision_ACU('checkpoint', generateEntryId_ACU());
         const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
