@@ -19,7 +19,11 @@ const {
   mockAssertSingleFull: vi.fn(() => null as string | null),
   mockRunTableWriteTransaction: vi.fn(),
   mockReadDeletedReplyRollback: vi.fn(),
-  mockState: { chatKey: 'chat-a' },
+  mockState: { chatKey: 'chat-a', storageId: 'a' },
+}));
+
+vi.mock('../../../src/data/storage/chat-history', () => ({
+  getActiveChatStorageIdentity_ACU: () => mockState.storageId,
 }));
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
@@ -120,6 +124,7 @@ beforeEach(() => {
     assertSimulation: () => null,
   });
   mockState.chatKey = 'chat-a';
+  mockState.storageId = 'a';
   mockSaveChatToHostStrict.mockResolvedValue(undefined);
   mockAssertSingleFull.mockReturnValue(null);
   mockRunTableWriteTransaction.mockImplementation(async (_options: any, task: any) => task());
@@ -444,6 +449,101 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     expect(result.error).toContain('违反单根不变量');
     expect(JSON.stringify(incMsg.TavernDB_ACU_IsolatedData)).toBe(before);
     expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+  });
+
+  function prepareMaterialGraft() {
+    const root = aiMsg('root', { version: 2, checkpoint: fullCheckpoint(), logEntries: [] });
+    const survivor = aiMsg('inc', logFrame());
+    survivor.TavernDB_ACU_NativeSwipeState = { '': { version: 2, slot: 1 } };
+    registerMaterialCheckpointRecoveryAdapter_ACU({
+      capture: msg => msg === root ? {
+        continuation: { swipeId: '0', snapshot: 'A' }, simulation: { anchor: 'A', ledger: {} },
+      } : null,
+      graftContinuation(msg, artifact) { (msg as any)._qrf_continuation_agent = artifact; return true; },
+      graftSimulation(_, msg, artifact) { (msg as any)._qrf_world_simulation_state = artifact; return true; },
+      assertContinuation: () => null,
+      assertSimulation: () => null,
+    });
+    const chat = [root, survivor];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+    chat.shift();
+    return { chat, survivor, before: structuredClone(survivor) };
+  }
+
+  it.each(['原地复用', '新数组', '同聊天克隆', '原聊天'])('R6：删楼嫁接保存失败，回滚材料、表格和候选回复（%s）', async mode => {
+    const { chat, survivor, before } = prepareMaterialGraft();
+    let written: any;
+    let switched: string | undefined;
+    mockSaveChatToHostStrict.mockImplementationOnce(async () => {
+      written = structuredClone(survivor);
+      if (mode === '同聊天克隆') chat.splice(0, chat.length, structuredClone(survivor));
+      if (mode === '原地复用' || mode === '新数组') {
+        mockState.storageId = 'b';
+        const next = [{ ...aiMsg('inc', logFrame()), _qrf_continuation_agent: { owner: 'B' },
+          _qrf_world_simulation_state: { owner: 'B' }, TavernDB_ACU_NativeSwipeState: { owner: 'B' } }];
+        switched = JSON.stringify(next);
+        if (mode === '原地复用') chat.splice(0, chat.length, ...next);
+        else mockGetChatArray.mockReturnValue(next);
+      }
+      throw new Error('host save failed');
+    });
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(result).toMatchObject({ recovered: false, graftedCount: 0, error: 'host save failed' });
+    expect(written._qrf_continuation_agent).toBeDefined();
+    expect(written._qrf_world_simulation_state).toBeDefined();
+    expect(written.TavernDB_ACU_NativeSwipeState).toBeUndefined();
+    if (switched) expect.soft(JSON.stringify(mockGetChatArray())).toBe(switched);
+    expect(survivor).toEqual(before);
+    if (mode === '同聊天克隆') {
+      expect(chat[0]._qrf_continuation_agent).toBeUndefined();
+      expect(chat[0]._qrf_world_simulation_state).toBeUndefined();
+    }
+  });
+
+  it('R6：同聊天保存等待期间插入楼层，只回滚原消息，不按旧下标删除新增楼层材料', async () => {
+    const { chat, survivor, before } = prepareMaterialGraft();
+    const inserted = {
+      ...aiMsg('插入楼层'),
+      _qrf_continuation_agent: { owner: 'inserted' },
+      _qrf_world_simulation_state: { owner: 'inserted' },
+    };
+    const expected = JSON.stringify(inserted);
+    mockSaveChatToHostStrict.mockImplementationOnce(async () => {
+      chat.unshift(inserted);
+      throw new Error('host save failed');
+    });
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(result.recovered).toBe(false);
+    expect(JSON.stringify(chat[0])).toBe(expected);
+    expect(survivor).toEqual(before);
+  });
+
+  it.each([false, true])('R6：删楼保存成功但切换聊天，不使用新消息重建保管库（网关监听=%s）', async withListener => {
+    if (withListener) installCheckpointDeleteGuard_ACU();
+    const { chat } = prepareMaterialGraft();
+    const vault = __getCheckpointVaultForTests_ACU();
+    mockSaveChatToHostStrict.mockImplementationOnce(async () => {
+      mockState.storageId = 'b';
+      chat.splice(0, chat.length, aiMsg('B'));
+      if (withListener) mockRegisterPostChatSaveListener.mock.calls[0][0]();
+    });
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(result.recovered).toBe(true);
+    expect(__getCheckpointVaultForTests_ACU()).toEqual(vault);
+  });
+
+  it('R6：等待删楼写锁期间已切换聊天，不执行嫁接或保存', async () => {
+    const { chat } = prepareMaterialGraft();
+    mockRunTableWriteTransaction.mockImplementationOnce(async (_, task) => {
+      mockState.storageId = 'b';
+      chat.splice(0, chat.length, aiMsg('B'));
+      return task();
+    });
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+    expect(result.recovered).toBe(false);
+    expect(chat).toEqual([aiMsg('B')]);
   });
 
   it('宿主保存失败时回滚改动、保留保管库、下轮可重试成功', async () => {
