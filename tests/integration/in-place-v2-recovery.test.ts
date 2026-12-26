@@ -58,6 +58,7 @@ describe('步骤 3（I）：换模板 / 保存模板守卫就地修复（真实 
               _acu_storage_version: 2,
               storageFrame: {
                 schemaVersion: 2,
+                version: 2,
                 headRevision: 'r1',
                 checkpoint: {
                   kind: 'full',
@@ -105,9 +106,13 @@ describe('步骤 3（I）：换模板 / 保存模板守卫就地修复（真实 
     vi.doMock('../../src/service/table/table-storage-strategy', () => ({
       reloadStorageProvider,
     }));
-    vi.doMock('../../src/service/table/storage-frame-v2-replay', () => ({
-      validateCurrentChatTableRecovery_ACU: validateCurrentChatTableRecovery,
-    }));
+    vi.doMock('../../src/service/table/storage-frame-v2-replay', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../../src/service/table/storage-frame-v2-replay')>();
+      return {
+        ...actual,
+        validateCurrentChatTableRecovery_ACU: validateCurrentChatTableRecovery,
+      };
+    });
     vi.doMock('../../src/service/table/table-v2-recovery-service', async (importOriginal) => {
       const actual = await importOriginal<typeof import('../../src/service/table/table-v2-recovery-service')>();
       return {
@@ -191,6 +196,34 @@ describe('步骤 3（I）：换模板 / 保存模板守卫就地修复（真实 
 
   it('从旧备份还原（recoverable_from_recovery_backup）在换模板时必须弹窗；取消零写入，确认后提交并继续', async () => {
     const ctx = await setupGuardTest();
+    const backupSheetData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: { uid: 'inv', name: '背包', content: [['row_id', '物品'], ['1', '铁剑']], sourceData: {}, updateConfig: {}, exportConfig: {}, orderNo: 0 },
+    };
+    ctx.state.chat = [
+      {
+        is_user: false,
+        mes: 'AI 1',
+        TavernDB_ACU_IsolatedData: {
+          'iso-a': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, headRevision: 'r-empty', logEntries: [] },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: {
+                version: 2,
+                headRevision: 'r-backup',
+                checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: backupSheetData },
+                logEntries: [],
+              },
+            },
+          },
+        },
+      },
+    ];
     const beforeChat = JSON.stringify(ctx.state.chat);
     ctx.validateCurrentChatTableRecovery.mockResolvedValueOnce({
       success: false,
@@ -209,6 +242,8 @@ describe('步骤 3（I）：换模板 / 保存模板守卫就地修复（真实 
     // 取消：零写入
     const cancelPending = ctx.ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
     await vi.waitFor(() => expect(ctx.dialog.active).not.toBeNull());
+    expect(ctx.dialog.active?.kind).toBe('choice');
+    expect(ctx.dialog.active?.title).toContain('当前表格为空，检测到旧备份');
     expect(ctx.dialog.active?.message).toContain('背包');
     expect(ctx.dialog.active?.message).toContain('备份');
     ctx.dialog.cancelActive();
@@ -217,7 +252,7 @@ describe('步骤 3（I）：换模板 / 保存模板守卫就地修复（真实 
     expect(ctx.saveChatToHostStrict).not.toHaveBeenCalled();
     expect(JSON.stringify(ctx.state.chat)).toBe(beforeChat);
 
-    // 确认：提交并复检通过
+    // 确认：三选一选择还原旧备份，提交并复检通过
     ctx.validateCurrentChatTableRecovery
       .mockResolvedValueOnce({ success: false, error: '零根状态，存在恢复备份。' })
       .mockResolvedValueOnce({ success: true });
@@ -232,9 +267,11 @@ describe('步骤 3（I）：换模板 / 保存模板守卫就地修复（真实 
     });
     const confirmPending = ctx.ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(null, 'switch-template');
     await vi.waitFor(() => expect(ctx.dialog.active).not.toBeNull());
-    ctx.dialog.submitActive();
+    expect(ctx.dialog.active?.title).toContain('当前表格为空，检测到旧备份');
+    ctx.dialog.submitActive('restore_backup');
     await expect(confirmPending).resolves.toEqual({ success: true, dataWasReset: false });
-    expect(ctx.commitPreparedV2Recovery).toHaveBeenCalledWith('plan-backup-2', {});
+    expect(ctx.saveChatToHostStrict).toHaveBeenCalledTimes(1);
+    expect(ctx.state.chat[0].TavernDB_ACU_IsolatedData['iso-a'].storageFrame.checkpoint.kind).toBe('full');
   });
 
   it('需确认的兼容身份归并 / 无锚点替换计划：确认后传入对应确认项', async () => {
