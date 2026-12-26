@@ -5925,7 +5925,14 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           const aiFloor = countAiFloor_ACU(chat, target.index);
           for (const [extraKey, extraSheet] of Object.entries(transitionMergeState)) {
             if (!extraKey.startsWith('sheet_') || checkpointSheetSet.has(extraKey) || deletedSet.has(extraKey)) continue;
-            if (!isObjectRecord_ACU(extraSheet) || !Array.isArray(extraSheet.content) || extraSheet.content.length === 0) continue;
+            if (!isObjectRecord_ACU(extraSheet) || !Array.isArray(extraSheet.content) || extraSheet.content.length === 0) {
+              const sheetLabel = resolveSheetDisplayNameForError_ACU(
+                extraKey,
+                isObjectRecord_ACU(extraSheet) ? (extraSheet as Sheet_ACU) : undefined,
+                options.guideData,
+              );
+              throw new Error(`预填表模板提交无法为过渡存档中的未声明表「${sheetLabel}」（${extraKey}）建立隐藏存档：表结构不完整。`);
+            }
             const extraSchedule = sanitizeSheetScheduleSummaryV2_ACU(
               activeTransition.checkpoint.scheduleSummary?.[extraKey],
               { maxAiFloor: aiFloor, dropEmpty: true },
@@ -5940,16 +5947,18 @@ export async function commitCurrentFloorTemplateChanges_ACU(
               baseRevision: options.baseRevision !== undefined ? options.baseRevision : transactionContext.baseRevision,
               context: { messageIndex: target.index, aiFloor, isolationKey },
             });
-            if (hideCpResult.checkpoint) {
-              hiddenTransitionCheckpoints.push({
-                ...hideCpResult.checkpoint,
-                timeline: {
-                  kind: 'sheet_hide',
-                  activateAtMessageIndex: target.index,
-                  afterSeq: 0,
-                },
-              });
+            if (!hideCpResult.checkpoint) {
+              const sheetLabel = resolveSheetDisplayNameForError_ACU(extraKey, extraSheet as Sheet_ACU, options.guideData);
+              throw new Error(`预填表模板提交无法为过渡存档中的未声明表「${sheetLabel}」（${extraKey}）建立隐藏存档：${hideCpResult.error}`);
             }
+            hiddenTransitionCheckpoints.push({
+              ...hideCpResult.checkpoint,
+              timeline: {
+                kind: 'sheet_hide',
+                activateAtMessageIndex: target.index,
+                afterSeq: 0,
+              },
+            });
           }
         }
         const transitionScheduleSummary = activeTransition?.checkpoint.scheduleSummary

@@ -96,7 +96,7 @@ export function resolveTableApiPresetOverride_ACU(tableName: any): string {
 }
 import { checkIfFirstTimeInit_ACU, ensureLegacyStorageMigratedBeforeWrite_ACU } from './table-service';
 import { resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
-import { findLatestTransitionCheckpoint_ACU, transitionSkippedUnknownOperations_ACU } from './compat-transition-checkpoint';
+import { findLatestTransitionCheckpoint_ACU, isEntryAfterSpv79TransitionCutoff_ACU, transitionSkippedUnknownOperations_ACU } from './compat-transition-checkpoint';
 import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, buildReplacementPurgedCandidateChat_ACU, buildUnreadableOnlyPurgedCandidateChat_ACU, collectV2FullCheckpointIndices_ACU, hasAnyV2Checkpoint_ACU, isDemotedTemplateOnlyEmptyShellChatV2_ACU } from './storage-frame-v2-persist';
 import { parseAndApplyTableEditsToData_ACU, prepareAIInput_ACU } from '../ai/prompt-builder';
 import {
@@ -7592,7 +7592,16 @@ async function ensureManualRefillAnchorHealth_ACU(
 
     const hasMalformedZeroRootV2Frame = (chat: any[]): boolean => hasMalformedV2FrameInChat_ACU(chat, isolationKey);
 
+    const hasAnyReadableSheetRows = (data: unknown): boolean => Boolean(
+        data && typeof data === 'object' && !Array.isArray(data)
+        && Object.entries(data as Record<string, any>).some(
+            ([key, sheet]) => key.startsWith('sheet_') && Array.isArray(sheet?.content) && sheet.content.length > 1,
+        ),
+    );
+    let emptyTableBlockedByRecoveryBackup = false;
+
     const healthViolation = async (chat: any[]): Promise<string | null> => {
+        emptyTableBlockedByRecoveryBackup = false;
         const multiRoot = assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, 'orchestrateManualUpdate:anchor_preflight');
         if (multiRoot) return multiRoot;
         const hasCheckpointAnchor = hasAnyV2Checkpoint_ACU(chat, isolationKey);
@@ -7660,12 +7669,44 @@ async function ensureManualRefillAnchorHealth_ACU(
         }
 
         // 已有 checkpoint 锚点：
-        // 1) 若仅剩模板空根且阻挡了带数据/不可还原旧备份，也须进入用户选择（还原旧备份 / 全部从空白开始 / 取消）；
-        //    若当前回放起点是过渡存档（非模板空根），交由后续严格校验/自动建档处理，不多弹三选一。
-        if (!resolveV2ReplayRoot_ACU(chat, isolationKey).transitionRef && hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey)) {
-            const backupEligibility = evaluateRecoveryBackupRestoreEligibility_ACU(chat, isolationKey);
-            if (backupEligibility.hasAnyBackupEvidence && backupEligibility.blockedReasonCode !== 'existing_active_base') {
-                return 'V2 orchestrateManualUpdate:anchor_preflight 检测到当前表格为空（仅含模板空根）且留有旧备份，需由用户选择处理方式。';
+        // 1) 若仅剩空表头存档（含仅表头的过渡存档）且阻挡了带数据/不可还原旧备份，也须进入用户选择
+        //    （还原旧备份 / 全部从空白开始 / 取消）；只有当前实际可读出数据行时才跳过询问。
+        const transitionRef = resolveV2ReplayRoot_ACU(chat, isolationKey).transitionRef;
+        if (hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey)) {
+            let transitionHasReadableRows = false;
+            if (transitionRef) {
+                const hasPostCutoffMutations = chat.slice(transitionRef.messageIndex).some((message, offset) => {
+                    if (!message || message.is_user) return false;
+                    const idx = transitionRef.messageIndex + offset;
+                    const tag = readIsolatedTagData_ACU(message, isolationKey);
+                    if (!isV2TagData_ACU(tag)) return false;
+                    const frame = tag.storageFrame;
+                    if (idx > transitionRef.checkpoint.cutoff.messageIndex && (frame.perSheetCheckpoints || frame.sheetTimelineEvents?.length)) {
+                        return true;
+                    }
+                    return (frame.logEntries || []).some(entry => isEntryAfterSpv79TransitionCutoff_ACU(idx, entry.seq, transitionRef.checkpoint));
+                });
+                if (!hasPostCutoffMutations) {
+                    transitionHasReadableRows = hasAnyReadableSheetRows(transitionRef.checkpoint.data);
+                } else {
+                    try {
+                        const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+                            updateRuntimeState: false,
+                            allowTemporaryTemplateBaseline: false,
+                            backgroundFixation: 'skip',
+                        });
+                        transitionHasReadableRows = hasAnyReadableSheetRows(replay?.data);
+                    } catch {
+                        transitionHasReadableRows = false;
+                    }
+                }
+            }
+            if (!transitionHasReadableRows) {
+                const backupEligibility = evaluateRecoveryBackupRestoreEligibility_ACU(chat, isolationKey);
+                if (backupEligibility.hasAnyBackupEvidence && backupEligibility.blockedReasonCode !== 'existing_active_base') {
+                    emptyTableBlockedByRecoveryBackup = true;
+                    return 'V2 orchestrateManualUpdate:anchor_preflight 检测到当前表格为空（仅含模板空根）且留有旧备份，需由用户选择处理方式。';
+                }
             }
         }
         // 2) 执行严格回放校验，检出兼容宽容只读、临时补锚等平时正常显示但严格写入会被拦的状态。
@@ -7869,6 +7910,9 @@ async function ensureManualRefillAnchorHealth_ACU(
             return { blockedError: null, healed: false, stopped: true, rewriteState };
         }
         if (prepareErr !== undefined || !summary || !summary.planId || !summary.status.startsWith('recoverable_')) {
+            if (emptyTableBlockedByRecoveryBackup) {
+                return await invokeManualChoiceCallback(initialViolation);
+            }
             logWarn_ACU('[ManualUpdate] 无可用旧恢复计划，尝试以当前表格建立新存档：', summary?.status || prepareErr);
             return await tryCurrentTableArchiveForManualUpdate(
                 summary,
