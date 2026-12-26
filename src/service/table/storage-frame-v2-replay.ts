@@ -26,7 +26,7 @@ import type { CompatTransitionCheckpointV1_ACU } from './storage-frame-v2-types'
 import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU, reuseSheetDataByName_ACU, type SheetIdentityRemap_ACU } from '../../shared/sheet-identity-merge';
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { buildReplayOptionsFingerprint_ACU, computeReplayHeadRevisionDigest_ACU, validateV2ReplayEvidenceFresh_ACU } from './v2-replay-session';
-import { getV2ImportBaselineAiFloor_ACU } from './table-import-baseline';
+import { getV2ImportBaselineAiFloor_ACU, introductionBaselineAiFloor_ACU } from './table-import-baseline';
 import { frameHasSheetTimelineArtifacts_ACU, frameHasTableStateMutationsV2_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import {
   extractValidEventSheetKeys_ACU,
@@ -3186,19 +3186,20 @@ async function applyTableOperationV2Core_ACU(
 }
 
 // Dashboard、手动追平等仍在同一个同步循环中逐表查询。仅共享本轮同一组帧的
-// 结构归并；不跨异步保存、切换聊天或替换帧沿用，不缓存任何进度值。
+// 结构归并和首次引入楼层；不跨异步保存、切换聊天或替换帧沿用。
+type ProgressIdentity_ACU = ReplayIdentityMergeContext_ACU & { introductionFloors?: Map<string, number> };
 let progressIdentityBatch_ACU: {
   chat: any[];
   isolationKey: string;
   frames: V2FrameRef_ACU[];
   serialized: (string | undefined)[];
   transition: V2ReplayRootResolution_ACU['transitionRef'];
-  identity: ReplayIdentityMergeContext_ACU;
+  identity: ProgressIdentity_ACU;
 } | undefined;
 
 export function resolveProgressIdentity_ACU(
   chat: any[], isolationKey: string, input: V2ReplayRootResolution_ACU | V2FrameRef_ACU[] = resolveV2ReplayRoot_ACU(chat, isolationKey),
-): ReplayIdentityMergeContext_ACU {
+): ProgressIdentity_ACU {
   const checkpointRef = Array.isArray(input) ? input[findLastFullCheckpointFrameIndex_ACU(input)] : input.checkpointRef;
   const root = Array.isArray(input)
     ? { frameRefs: input, checkpointRef, transitionRef: null, rootMessageIndex: checkpointRef?.messageIndex ?? 0 }
@@ -3231,13 +3232,14 @@ function sheetHeader_ACU(sheet: Sheet_ACU): Sheet_ACU {
 // 用其 active 集合作键对应。这里只向严格回放的归并函数提供表头，不执行行操作或 SQL。
 function projectReplayIdentity_ACU(
   chat: any[], isolationKey: string, { frameRefs, checkpointRef, transitionRef, rootMessageIndex }: V2ReplayRootResolution_ACU,
-): ReplayIdentityMergeContext_ACU {
+): ProgressIdentity_ACU {
   const base = transitionRef?.checkpoint.data ?? checkpointRef?.frame.checkpoint?.data;
   if (!base) return createReplayIdentityMergeContext_ACU(null);
   const headers = (data: TableDataObject_ACU) => Object.fromEntries(Object.entries(data)
     .filter(([key, sheet]) => key.startsWith('sheet_') && sheet && typeof sheet === 'object')
     .map(([key, sheet]) => [key, sheetHeader_ACU(sheet as Sheet_ACU)])) as TableDataObject_ACU;
   let state = headers(base);
+  const introductionFloors = new Map<string, number>();
   // 单表基底不需要模板优先级；单表 checkpoint 的接管也只依据现场活跃表。
   let template: TableDataObject_ACU | null | undefined;
   const identity = createReplayIdentityMergeContext_ACU(null);
@@ -3269,7 +3271,16 @@ function projectReplayIdentity_ACU(
         const start = cursor;
         while (cursor < timeline.length && timeline[cursor].timeline!.afterSeq < seq) cursor++;
         if (cursor === start) return;
-        applyReplaySheetDefinitions_ACU(state, timeline.slice(start, cursor), identity, timeline);
+        for (const cp of timeline.slice(start, cursor)) {
+          const key = redirectReplaySheetKey_ACU(identity, cp.sheetKey);
+          const existed = Boolean(state[key]);
+          applyReplaySheetDefinitions_ACU(state, [cp], identity, timeline);
+          // 重填先于原加入层写入时，保留的同批空引入只维护结构，不覆盖已重填的前沿。
+          if (cp.timeline?.kind !== 'sheet_introduction' || existed || key !== cp.sheetKey
+            || redirectReplaySheetKey_ACU(identity, key) !== key || introductionFloors.has(key)) continue;
+          const floor = introductionBaselineAiFloor_ACU(ref.aiFloor, ref.messageIndex, rootMessageIndex, cp.scheduleSummary);
+          if (floor) introductionFloors.set(key, floor);
+        }
         dirty = true;
       };
       for (const entry of getReplayOrderedFrameLogEntries_ACU(ref.frame, { warnOnRepair: false })) {
@@ -3300,7 +3311,7 @@ function projectReplayIdentity_ACU(
       applyDue(Infinity);
     }
     if (dirty) merge('final');
-    return identity;
+    return { ...identity, introductionFloors };
   } catch (error) {
     logWarn_ACU(`[V2 Replay] 无法确认结构归并，进度仍按原键读取：${String(error)}`);
     return createReplayIdentityMergeContext_ACU(null);
@@ -3395,9 +3406,17 @@ export function collectScheduleSummaryFromFramesV2_ACU(
       const due = pendingIntroductions.filter(checkpoint => checkpoint.timeline!.afterSeq < nextSeq);
       for (const checkpoint of due) {
         const sanitized = sanitizeSheetScheduleSummaryV2_ACU(checkpoint.scheduleSummary);
-        if (sanitized !== undefined) {
+        if (checkpoint.timeline?.kind === 'sheet_introduction' && summary[checkpoint.sheetKey]?.lastFilledAiFloor) {
+          // 手动重填先写入了原加入楼层之前的批次。G 保留的同批空引入只用于身份，
+          // 既不可抹掉已提交批次，也不可用旧加入基线跳过未重填的楼层。
+          if (sanitized?.lastChangedAiFloor !== undefined) {
+            mergeProgress_ACU(summary, checkpoint.sheetKey, { lastChangedAiFloor: sanitized.lastChangedAiFloor });
+          }
+        } else if (sanitized !== undefined) {
           summary[checkpoint.sheetKey] = sanitized;
-        } else if (checkpoint.scheduleSummary === undefined) {
+        } else if (checkpoint.scheduleSummary === undefined
+          && !(checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
+            && !checkpoint.event && checkpoint.data.content?.length === 1)) {
           summary[checkpoint.sheetKey] = {};
         }
         applyEventToScheduleSummary_ACU(summary, checkpoint.event, ref.aiFloor);
@@ -3423,6 +3442,9 @@ export function collectScheduleSummaryFromFramesV2_ACU(
   }
 
   const identity = resolveProgressIdentity_ACU(chat, isolationKey, root);
+  for (const [key, floor] of identity.introductionFloors ?? []) {
+    mergeProgress_ACU(summary, key, { lastImportBaselineAiFloor: floor });
+  }
   for (const oldKey of identity.keyRedirects.keys()) {
     const key = redirectReplaySheetKey_ACU(identity, oldKey);
     if (key === oldKey || !summary[oldKey]) continue;
