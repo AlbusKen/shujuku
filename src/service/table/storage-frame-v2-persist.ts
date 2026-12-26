@@ -15,7 +15,7 @@ import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU, red
 import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performance';
 import { getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
-import { normalizeGuideData_ACU, setChatSheetGuideDataForIsolationKey_ACU } from '../template/chat-scope';
+import { getCurrentChatTemplateScopeState_ACU, normalizeGuideData_ACU, setChatSheetGuideDataForIsolationKey_ACU } from '../template/chat-scope';
 import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-engine';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
 import type { IsolationConfig_ACU } from '../../data/models/chat-message-data';
@@ -1008,6 +1008,7 @@ async function validateTemplateCommitCandidateReplay_ACU(params: {
   hideSheetKeys: ReadonlySet<string>;
   revealSourceBySheetKey: ReadonlyMap<string, Sheet_ACU>;
   guideData: unknown;
+  templateSnapshotOverride?: unknown;
 }): Promise<string | null> {
   const {
     candidateChat,
@@ -1020,6 +1021,7 @@ async function validateTemplateCommitCandidateReplay_ACU(params: {
     hideSheetKeys,
     revealSourceBySheetKey,
     guideData,
+    templateSnapshotOverride,
   } = params;
 
   let candidateReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>>;
@@ -1028,6 +1030,7 @@ async function validateTemplateCommitCandidateReplay_ACU(params: {
       maxMessageIndex: targetMessageIndex,
       updateRuntimeState: false,
       skipSnapshotCache: true,
+      ...(templateSnapshotOverride !== undefined ? { templateSnapshotOverride } : {}),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -5823,6 +5826,12 @@ export async function commitCurrentFloorTemplateChanges_ACU(
 
     }
     const activeReplayState = activeReplay.data;
+    const revealLookupChat = convergenceRootOverride
+      ? buildCandidateChatWithIsolatedDataOverrides_ACU(
+        chat,
+        new Map<number, unknown>([[convergenceRootOverride.index, convergenceRootOverride.isolatedData]]),
+      )
+      : chat;
     const checkpoints: TableSheetCheckpointV2_ACU[] = [];
     const commitBatchId = generateCommitBatchId_ACU();
     const currentAiFloor = countAiFloor_ACU(chat, target.index);
@@ -5883,7 +5892,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         //   才可安全回落 introduction。
         const preferredHideCheckpoint = getLatestFrameSheetCheckpoint_ACU(frame, change.sheetKey);
         const revealSource = await resolveRevealSource_ACU(
-          chat,
+          revealLookupChat,
           isolationKey,
           target.index,
           change.sheetKey,
@@ -5989,7 +5998,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       const sheetName = resolveSheetDisplayNameForError_ACU(change.sheetKey, change.sheetData, options.guideData);
       const preferredHideCheckpoint = getLatestFrameSheetCheckpoint_ACU(frame, change.sheetKey);
       const revealSource = await resolveRevealSource_ACU(
-        chat,
+        revealLookupChat,
         isolationKey,
         target.index,
         change.sheetKey,
@@ -6142,7 +6151,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           messageIndex: target.index,
         };
       } else {
-        hideSource = await resolveRevealSource_ACU(chat, isolationKey, target.index, sheetKey);
+        hideSource = await resolveRevealSource_ACU(revealLookupChat, isolationKey, target.index, sheetKey);
       }
       assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
       if (hideSource.status === 'indeterminate') {
@@ -6240,6 +6249,18 @@ export async function commitCurrentFloorTemplateChanges_ACU(
 
       // 所有异步准备完成后，在第一次内存写入前重新核验当前活动聊天与取消状态。
       assertTemplateCommitChatContext_ACU(chat, options);
+      const sheetKeyRedirects: SheetKeyRedirect_ACU[] = [...revealKeyBySheet]
+        .filter(([requestedKey, sheetKey]) => requestedKey !== sheetKey)
+        .map(([requestedKey, sheetKey]) => ({ requestedKey, sheetKey, uid: revealDataBySheet.get(requestedKey)?.uid }));
+      const redirectedGuideData = redirectSheetKeys_ACU(options.guideData, sheetKeyRedirects);
+      const redirectedTemplateSource = redirectSheetKeys_ACU(options.templateSource, sheetKeyRedirects);
+      const existingScopeStateForCandidate = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey });
+      const willSyncTemplateScopeForCandidate = options.syncTemplateScope === true
+        || existingScopeStateForCandidate?.mode === 'chat_override'
+        || existingScopeStateForCandidate?.mode === 'preset_link';
+      const candidateTemplateSnapshotOverride = willSyncTemplateScopeForCandidate
+        ? (redirectedTemplateSource || existingScopeStateForCandidate?.templateStr || redirectedGuideData)
+        : undefined;
       let persistedCheckpoints = checkpoints;
       const candidateOverrides = new Map<number, unknown>([[target.index, isolatedData]]);
       if (convergenceRootOverride) {
@@ -6333,7 +6354,8 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           requestedChanges,
           hideSheetKeys,
           revealSourceBySheetKey,
-          guideData: options.guideData,
+          guideData: redirectedGuideData,
+          templateSnapshotOverride: candidateTemplateSnapshotOverride,
         });
         assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
         if (candidateReplayCheckError) throw new Error(candidateReplayCheckError);
@@ -6372,14 +6394,11 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         enabled: settings_ACU.dataIsolationEnabled,
         code: settings_ACU.dataIsolationCode,
       });
-      const sheetKeyRedirects: SheetKeyRedirect_ACU[] = [...revealKeyBySheet]
-        .filter(([requestedKey, sheetKey]) => requestedKey !== sheetKey)
-        .map(([requestedKey, sheetKey]) => ({ requestedKey, sheetKey, uid: revealDataBySheet.get(requestedKey)?.uid }));
       assertTemplateCommitChatContext_ACU(initialChat, options, operationScope);
-      const guideUpdated = setChatSheetGuideDataForIsolationKey_ACU(isolationKey, redirectSheetKeys_ACU(options.guideData, sheetKeyRedirects), {
+      const guideUpdated = setChatSheetGuideDataForIsolationKey_ACU(isolationKey, redirectedGuideData, {
         reason: options.reason || 'visualizer_v2_schema_change',
         syncTemplateScope: options.syncTemplateScope === true,
-        templateSource: redirectSheetKeys_ACU(options.templateSource, sheetKeyRedirects),
+        templateSource: redirectedTemplateSource,
         presetName: options.presetName,
         source: options.source,
         updatedAt: createdAt,

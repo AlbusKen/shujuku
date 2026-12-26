@@ -2481,7 +2481,12 @@ export async function diagnoseV2PerSheetReadOnly_ACU(
         const due = pendingTimeline.filter(cp => cp.timeline!.afterSeq < nextSeq);
         for (let index = 0; index < due.length; index += 1) {
           const cp = due[index];
-          const batchContext = resolveCommitBatchIdentityContext_ACU(due, index, identity);
+          const batchIndex = parsedCps.validTimeline.indexOf(cp);
+          const batchContext = resolveCommitBatchIdentityContext_ACU(
+            parsedCps.validTimeline,
+            batchIndex >= 0 ? batchIndex : index,
+            identity,
+          );
           applySingleSheetCheckpoint(cp, messageIndex, aiFloor, batchContext);
           const idx = pendingTimeline.indexOf(cp);
           if (idx >= 0) pendingTimeline.splice(idx, 1);

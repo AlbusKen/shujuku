@@ -91,6 +91,7 @@ function buildInflightReplayKey_ACU(
   // entry 观察回调是调用方私有副作用：共享 core 只会触发启动方的回调，不得去重。
   if (typeof options.onEntryApplied === 'function') return null;
   if (options.sqliteTextHydrationModeOverride) return null;
+  if (options.templateSnapshotOverride !== undefined) return null;
   if (options.replayEvidence) return null;
   if (options.signal) return null;
   if (Number(options.yieldBudgetMs) > 0) return null;
@@ -148,6 +149,7 @@ function buildLiveReplayCacheKey_ACU(
   if (options.captureSink) return null;
   if (typeof options.onEntryApplied === 'function') return null;
   if (options.sqliteTextHydrationModeOverride) return null;
+  if (options.templateSnapshotOverride !== undefined) return null;
   if (options.skipSnapshotCache) return null;
   return [
     'live',
@@ -576,6 +578,12 @@ export interface LoadTableStateFromFramesV2Options_ACU {
   updateRuntimeState?: boolean;
   /** 保存前候选回放专用：跳过最新回放快照缓存与实时回放缓存的读写，避免污染真实聊天缓存。 */
   skipSnapshotCache?: boolean;
+  /**
+   * 仅内存的模板覆盖（仅供 updateRuntimeState:false 的保存前候选回放使用）：
+   * 回放直接使用即将写入的新模板口径推导 headerOnlyTemplate，跳过所有缓存读写，
+   * 绝不影响正常读取或写入聊天。
+   */
+  templateSnapshotOverride?: unknown;
   throwOnRecoveryRequired?: boolean;
   /**
    * 默认关闭，保留无锚点 artifacts 返回 null 的 fail-closed 契约。
@@ -1491,12 +1499,8 @@ export function findLastUsableReplacementAnchor_ACU(frameRefs: V2FrameRef_ACU[])
   return anchor;
 }
 
-export function resolveHeaderOnlyTemplateSnapshot_ACU(chat: any[], isolationKey: string): TableDataObject_ACU | null {
-  const scopeState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey });
-  const globalSnapshot = scopeState ? null : getGlobalTemplateSnapshotForCurrentProfile_ACU();
-  const effectiveTemplate = scopeState?.templateStr || scopeState?.templateObj
-    || globalSnapshot?.templateObj || globalSnapshot?.templateStr;
-  const snapshot = sanitizeTemplateSnapshotForChat_ACU(effectiveTemplate || null);
+function resolveHeaderOnlyTemplateFromSource_ACU(templateSource: unknown): TableDataObject_ACU | null {
+  const snapshot = sanitizeTemplateSnapshotForChat_ACU(templateSource || null);
   if (!snapshot?.templateObj) return null;
 
   const headerOnly = stripSeedRowsFromTemplate_ACU(deepClone_ACU(snapshot.templateObj));
@@ -1506,6 +1510,14 @@ export function resolveHeaderOnlyTemplateSnapshot_ACU(chat: any[], isolationKey:
   const state = headerOnly as TableDataObject_ACU;
   normalizeReplayState_ACU(state, 'temporary template baseline');
   return state;
+}
+
+export function resolveHeaderOnlyTemplateSnapshot_ACU(chat: any[], isolationKey: string): TableDataObject_ACU | null {
+  const scopeState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey });
+  const globalSnapshot = scopeState ? null : getGlobalTemplateSnapshotForCurrentProfile_ACU();
+  const effectiveTemplate = scopeState?.templateStr || scopeState?.templateObj
+    || globalSnapshot?.templateObj || globalSnapshot?.templateStr;
+  return resolveHeaderOnlyTemplateFromSource_ACU(effectiveTemplate || null);
 }
 
 function applyEventToScheduleSummary_ACU(
@@ -2048,6 +2060,8 @@ export interface CommitBatchIdentityContext_ACU {
   upcomingIdentities: ReadonlyMap<string, Sheet_ACU>;
   /** 同批其他不同当前名的非隐藏记录的最终当前名、表键与 uid，防止同批改名/清别名后被 reuseSheetDataByName_ACU 回灌旧别名。 */
   batchOtherIdentityNames: ReadonlySet<string>;
+  /** 同批位于当前记录之后的 sheet_hide 表键（含重定向后 key）：同批含 operations 时 hide 的 afterSeq 大 1，先排除待隐藏表。 */
+  upcomingHiddenKeys: ReadonlySet<string>;
 }
 
 /**
@@ -2082,14 +2096,22 @@ export function resolveCommitBatchIdentityContext_ACU(
   const currentCanonicalName = canonicalizeDisplayName_ACU(current.data?.name);
   const upcomingIdentities = new Map<string, Sheet_ACU>();
   const batchOtherIdentityNames = new Set<string>();
+  const upcomingHiddenKeys = new Set<string>();
 
   for (let index = 0; index < checkpoints.length; index += 1) {
     if (index === currentIndex) continue;
     const peer = checkpoints[index];
     if (!isSameBatch(peer)) continue;
-    if (!peer || peer.timeline?.kind === 'sheet_hide') continue;
-    if (!peer.data || typeof peer.data !== 'object' || Array.isArray(peer.data)) continue;
+    if (!peer) continue;
     const peerCanonicalKey = identity ? redirectReplaySheetKey_ACU(identity, peer.sheetKey) : peer.sheetKey;
+    if (peer.timeline?.kind === 'sheet_hide') {
+      if (index > currentIndex) {
+        upcomingHiddenKeys.add(peer.sheetKey);
+        if (peerCanonicalKey !== peer.sheetKey) upcomingHiddenKeys.add(peerCanonicalKey);
+      }
+      continue;
+    }
+    if (!peer.data || typeof peer.data !== 'object' || Array.isArray(peer.data)) continue;
     if (index > currentIndex) {
       upcomingIdentities.set(peer.sheetKey, peer.data);
       if (peerCanonicalKey !== peer.sheetKey) upcomingIdentities.set(peerCanonicalKey, peer.data);
@@ -2104,8 +2126,8 @@ export function resolveCommitBatchIdentityContext_ACU(
     const peerUidCanonical = canonicalizeDisplayName_ACU(peer.data.uid);
     if (peerUidCanonical) batchOtherIdentityNames.add(peerUidCanonical);
   }
-  if (upcomingIdentities.size === 0 && batchOtherIdentityNames.size === 0) return undefined;
-  return { upcomingIdentities, batchOtherIdentityNames };
+  if (upcomingIdentities.size === 0 && batchOtherIdentityNames.size === 0 && upcomingHiddenKeys.size === 0) return undefined;
+  return { upcomingIdentities, batchOtherIdentityNames, upcomingHiddenKeys };
 }
 
 export function supersedeSameNameSheetForReplay_ACU(
@@ -2126,6 +2148,7 @@ export function supersedeSameNameSheetForReplay_ACU(
   const sameNameKeys = Object.keys(candidate)
     .filter(key => key.startsWith('sheet_') && key !== incomingKey)
     .filter(key => {
+      if (batchContext?.upcomingHiddenKeys?.has(key)) return false;
       const sheet = (candidate as Record<string, unknown>)[key];
       if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) return false;
       const identitySource = upcomingIdentities?.get(key) ?? (sheet as Sheet_ACU);
@@ -2330,6 +2353,7 @@ async function applySheetCheckpointsForReplay_ACU(
   metrics?: TableReplayMetricsV2_ACU,
   context?: ReplayAliasContext_ACU | null,
   identity?: ReplayIdentityMergeContext_ACU | null,
+  allFrameTimelineCheckpoints?: readonly TableSheetCheckpointV2_ACU[],
 ): Promise<void> {
   if (checkpoints.length === 0) return;
   if (context?.enabled) invalidateReplayAliasContext_ACU(context);
@@ -2349,7 +2373,13 @@ async function applySheetCheckpointsForReplay_ACU(
     } else {
       // 模板结构事件按名保留数据；普通单表快照仍保留显式数据替换语义。
       const sheet = deepClone_ACU(checkpoint.data);
-      const batchContext = resolveCommitBatchIdentityContext_ACU(checkpoints, index, identity);
+      const batchSource = allFrameTimelineCheckpoints ?? checkpoints;
+      const batchIndex = allFrameTimelineCheckpoints ? allFrameTimelineCheckpoints.indexOf(checkpoint) : index;
+      const batchContext = resolveCommitBatchIdentityContext_ACU(
+        batchSource,
+        batchIndex >= 0 ? batchIndex : index,
+        identity,
+      );
       const targetKey = supersedeSameNameSheetForReplay_ACU(
         candidate,
         redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey),
@@ -3220,7 +3250,9 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       logWarn_ACU('[V2 Replay] 未找到 full checkpoint，检测到无锚点 V2 replay artifacts，拒绝恢复不完整 V2 表格数据。');
       return null;
     }
-    const temporaryBaseline = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
+    const temporaryBaseline = options.templateSnapshotOverride !== undefined
+      ? resolveHeaderOnlyTemplateFromSource_ACU(options.templateSnapshotOverride)
+      : resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
     if (!temporaryBaseline) {
       logWarn_ACU('[V2 Replay] 无锚点 artifacts 缺少同聊天同隔离域的有效模板，拒绝建立临时基线。');
       return null;
@@ -3285,7 +3317,9 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
     // 列重绑 supplemental 与补锚共用同一份当前模板 header-only 快照：
     // 提前解析一次并缓存（惰性），避免每个 operation 重复解析。
     // 解析失败 → null，列重绑退化为无 supplemental（仍 target-first fail closed）。
-    headerOnlyTemplate = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
+    headerOnlyTemplate = options.templateSnapshotOverride !== undefined
+      ? resolveHeaderOnlyTemplateFromSource_ACU(options.templateSnapshotOverride)
+      : resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
     if (headerOnlyTemplate) headerOnlyTemplateFingerprint = getTableDataFingerprint_ACU(headerOnlyTemplate);
     // 最新回放快照：截取点固定为目标范围内倒数第二个帧；命中可复用快照时从其边界之后续放。
     // 模板键用完整 header-only 结构序列化（与 live 缓存一致），覆盖列重绑与休眠表判定的全部输入。
@@ -3389,7 +3423,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       const applyDueIntroductions = async (nextSeq: number): Promise<void> => {
         const due = pendingIntroductions.filter(checkpoint => checkpoint.timeline!.afterSeq < nextSeq);
         if (due.length === 0) return;
-        await applySheetCheckpointsForReplay_ACU(state, due, runtime, metrics, aliasContext, identity);
+        await applySheetCheckpointsForReplay_ACU(state, due, runtime, metrics, aliasContext, identity, introductions);
         for (const checkpoint of due) {
           if (options.updateRuntimeState !== false) {
             replayEventForState_ACU(checkpoint.event, ref.aiFloor);
@@ -3639,6 +3673,7 @@ function createReplaySnapshotRun_ACU(
   if (Array.isArray(options.captureBoundaries) && options.captureBoundaries.length > 0) return null;
   if (typeof options.onEntryApplied === 'function') return null;
   if (options.sqliteTextHydrationModeOverride) return null;
+  if (options.templateSnapshotOverride !== undefined) return null;
   return { allowContinue: true, continuedFrom: null };
 }
 
@@ -3706,6 +3741,7 @@ async function recoverWithLegacyTolerantReplay_ACU(
   try {
     tolerant = await replayWithLegacyTolerances_ACU(chat, isolationKey, {
       maxMessageIndex: options.maxMessageIndex,
+      ...(options.templateSnapshotOverride !== undefined ? { templateSnapshotOverride: options.templateSnapshotOverride } : {}),
     });
   } catch (tolerantError) {
     logError_ACU(
@@ -3782,6 +3818,9 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
   if (options.sqliteTextHydrationModeOverride && options.updateRuntimeState !== false) {
     throw new Error('[V2 Replay] sqliteTextHydrationModeOverride 仅在 updateRuntimeState:false 的只读路径下允许。');
   }
+  if (options.templateSnapshotOverride !== undefined && options.updateRuntimeState !== false) {
+    throw new Error('[V2 Replay] templateSnapshotOverride 仅在 updateRuntimeState:false 的只读路径下允许。');
+  }
   const chat = chatArg || getChatArray_ACU();
   const isolationKey = isolationKeyArg ?? getCurrentIsolationKey_ACU();
   // 阶段 E：仅内存 evidence 复用。同 chat 引用 + 同 isolationKey + 同 boundary +
@@ -3789,7 +3828,9 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
   // 保持纯函数性质）。不满足一律走冷 replay（fail-open）。
   const evidence = options.replayEvidence;
   const currentHeadRevisionDigest = computeReplayHeadRevisionDigest_ACU(chat, isolationKey);
-  const currentStructureMapping = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
+  const currentStructureMapping = options.templateSnapshotOverride !== undefined
+    ? resolveHeaderOnlyTemplateFromSource_ACU(options.templateSnapshotOverride)
+    : resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
   const currentStructureMappingDigest = (() => {
     const structureMapping = currentStructureMapping;
     return structureMapping ? getTableDataFingerprint_ACU(structureMapping) : '';
@@ -3806,7 +3847,8 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
   // 直接 return 会让回调一次都不触发；观察路径的结果也不得写成普通加载的复用证据。
   const captureMode = (Array.isArray(options.captureBoundaries) && options.captureBoundaries.length > 0)
     || typeof options.onEntryApplied === 'function'
-    || Boolean(options.sqliteTextHydrationModeOverride);
+    || Boolean(options.sqliteTextHydrationModeOverride)
+    || options.templateSnapshotOverride !== undefined;
   const evidenceReusable = !!evidence
   && !options.updateRuntimeState
     && !captureMode
@@ -4267,7 +4309,7 @@ function findLastUsableReplacementAnchorForLegacyTolerant_ACU(
 export async function replayWithLegacyTolerances_ACU(
   chatArg: any[] | null | undefined,
   isolationKey: string,
-  options: { maxMessageIndex?: number } = {},
+  options: { maxMessageIndex?: number; templateSnapshotOverride?: unknown } = {},
 ): Promise<LegacyTolerantReplayResult_ACU> {
   const chat = Array.isArray(chatArg) ? chatArg : [];
   const toleranceReport = createLegacyToleranceReport_ACU();
@@ -4320,7 +4362,9 @@ export async function replayWithLegacyTolerances_ACU(
   // 身份归并 hint：当前模板/指导表侧的 key 优先保留。
   let headerOnlyTemplate: TableDataObject_ACU | null = null;
   try {
-    headerOnlyTemplate = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
+    headerOnlyTemplate = options.templateSnapshotOverride !== undefined
+      ? resolveHeaderOnlyTemplateFromSource_ACU(options.templateSnapshotOverride)
+      : resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
   } catch (_) {
     headerOnlyTemplate = null;
   }
@@ -4357,12 +4401,13 @@ export async function replayWithLegacyTolerances_ACU(
     );
     mergeIdentities(`sheet checkpoints@${ref.messageIndex}`);
     const entries = getLegacyTolerantOrderedEntries_ACU(ref.frame, toleranceReport);
+    const allTimelineCheckpoints = checkpoints.filter(item => item.timeline !== undefined);
     const pendingTimelineCheckpoints = isAnchorFrame
-      ? checkpoints.filter(item => item.timeline !== undefined && item.timeline.afterSeq >= replacementAnchor!.seq)
-      : checkpoints.filter(item => item.timeline !== undefined);
+      ? allTimelineCheckpoints.filter(item => item.timeline!.afterSeq >= replacementAnchor!.seq)
+      : [...allTimelineCheckpoints];
     const applyDueTimelineCheckpoints = async (nextSeq: number): Promise<void> => {
       const due = pendingTimelineCheckpoints.filter(item => item.timeline!.afterSeq < nextSeq);
-      await applySheetCheckpointsForReplay_ACU(state, due, null, undefined, undefined, identity);
+      await applySheetCheckpointsForReplay_ACU(state, due, null, undefined, undefined, identity, allTimelineCheckpoints);
       for (const sheetCheckpoint of due) {
         pendingTimelineCheckpoints.splice(pendingTimelineCheckpoints.indexOf(sheetCheckpoint), 1);
       }
