@@ -3612,8 +3612,18 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
             }
             const candidate = deepClone_ACU(state);
             // 兼容旧版 derived patch log；新 V2 不再写 patches。
-            for (const patch of entry.patches || []) {
-              applyTablePatchV2_ACU(candidate, patch);
+            for (const [patchIndex, patch] of (entry.patches || []).entries()) {
+              try {
+                applyTablePatchV2_ACU(candidate, patch);
+              } catch (error) {
+                if (error instanceof V2ReplayAbortedError_ACU) throw error;
+                throw new V2ReplayOperationError_ACU({
+                  messageIndex: ref.messageIndex,
+                  seq: entry.seq,
+                  operationIndex: patchIndex,
+                  kind: `patch:${String((patch as any)?.kind || 'unknown')}`,
+                }, error);
+              }
             }
             normalizeHistoricalReplayState_ACU(candidate, 'legacy patches');
             replaceState_ACU(state, candidate);
