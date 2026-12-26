@@ -108,17 +108,18 @@ export function exportCurrentChatRawV2FramesBackup_ACU(
       const message = chat[messageIndex];
       if (!message || message.is_user) continue;
       const containerInspection = inspectIsolatedDataContainer_ACU(message);
-      if (containerInspection.status === 'corrupt') {
+      // 容器可解析时，数据槽本身仍可能损坏。与空白起点备份一致，只保留该槽原值。
+      const tagData = containerInspection.status === 'valid' ? containerInspection.container[resolvedIsolationKey] : undefined;
+      if (containerInspection.status === 'corrupt' || (tagData != null && (typeof tagData !== 'object' || Array.isArray(tagData)))) {
         frames.push({
           messageIndex,
           aiFloor: countAiFloorInChat_ACU(chat, messageIndex),
           malformed: true,
-          rawIsolatedData: clone_ACU(message.TavernDB_ACU_IsolatedData),
+          rawIsolatedData: clone_ACU(containerInspection.status === 'corrupt' ? message.TavernDB_ACU_IsolatedData : tagData),
         });
         continue;
       }
-      const tagData = readIsolatedTagData_ACU(message, resolvedIsolationKey) as Record<string, any> | null;
-      if (!tagData || typeof tagData !== 'object' || Array.isArray(tagData)) continue;
+      if (tagData == null) continue;
       const hasValidFrame = isV2TagData_ACU(tagData);
       const hasMalformedV2 = !hasValidFrame && (hasV2TableHistoryEvidence_ACU(tagData) || tagData.storageFrame !== undefined);
       const hasRecoveryBackup = tagData.recoveryBackup !== undefined && tagData.recoveryBackup !== null;
