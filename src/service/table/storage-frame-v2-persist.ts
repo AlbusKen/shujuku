@@ -4125,13 +4125,13 @@ async function persistTableMutationLogV2Core_ACU(
           const timelineKind = historyEvidence.status === 'present' || historyEvidence.status === 'may_exist'
             ? 'sheet_reveal' as const
             : 'sheet_introduction' as const;
-          // timeline 决定回放时该表在本楼何时进入 state：必须早于本次追加的增量。
+          // timeline 决定回放时该表在本楼何时进入 state：必须早于本次追加的增量，且不得早于同楼已有事件。
           introduced.push({
             ...sheetCheckpointResult.checkpoint,
             timeline: {
               kind: timelineKind,
               activateAtMessageIndex: target.index,
-              afterSeq: Math.max(0, ...frame.logEntries.map(item => Number(item.seq) || 0)),
+              afterSeq: getValidatedFrameTimelineBaseSeq_ACU(frame),
             },
           });
         }
@@ -4173,7 +4173,7 @@ async function persistTableMutationLogV2Core_ACU(
         }
       }
     }
-    const nextSeq = Math.max(0, ...frame.logEntries.map(item => Number(item.seq) || 0)) + 1;
+    const nextSeq = getValidatedFrameTimelineBaseSeq_ACU(frame) + 1;
     const parentRevision = resolveMutationParentRevision_ACU(frame, preWriteChat, isolationKey, options.parentRevision);
     entry = appendMutationLogEntry_ACU(frame, {
       seq: nextSeq,
@@ -4634,7 +4634,7 @@ async function persistTableMutationLogBatchV2Core_ACU(
         storageFrame: previousFrame,
       } satisfies TableV2RecoveryBackup_ACU;
     }
-    const nextSeq = Math.max(0, ...(frame.logEntries || []).map(item => Number(item.seq) || 0)) + 1;
+    const nextSeq = getValidatedFrameTimelineBaseSeq_ACU(frame) + 1;
     const entryId = generateEntryId_ACU();
     const parentRevision = resolveMutationParentRevision_ACU(frame, candidateChat, isolationKey);
     const entry: TableMutationLogEntryV2_ACU = {

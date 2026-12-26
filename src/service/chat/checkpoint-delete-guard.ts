@@ -758,7 +758,15 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             for (const [frame, { targetMessage, groups }] of timelineGrafts) {
                 const targetIndex = chat.indexOf(targetMessage);
                 const originalTargetIndex = vault_ACU!.messageIndices.get(targetMessage) ?? Number.POSITIVE_INFINITY;
-                const tailSeq = Math.max(0, ...frame.logEntries.map(log => log.seq));
+                const surviving = getOrderedFrameSheetCheckpointRecords_ACU(frame).filter(record => record.checkpoint.timeline);
+                const tailSeq = Math.max(
+                    0,
+                    ...frame.logEntries.map(log => log.seq),
+                    ...surviving.map(record => {
+                        const afterSeq = record.checkpoint.timeline?.afterSeq;
+                        return Number.isInteger(afterSeq) && (afterSeq as number) > 0 ? (afterSeq as number) : 0;
+                    }),
+                );
                 const before: TableSheetCheckpointV2_ACU[] = [];
                 const after: TableSheetCheckpointV2_ACU[] = [];
                 for (const group of groups.sort((left, right) => left.sourceIndex - right.sourceIndex)) {
@@ -770,7 +778,6 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                         (prepend ? before : after).push(checkpoint);
                     }
                 }
-                const surviving = getOrderedFrameSheetCheckpointRecords_ACU(frame).filter(record => record.checkpoint.timeline);
                 for (const record of surviving) {
                     if (record.ordinal === undefined) delete frame.perSheetCheckpoints![record.recordKey];
                 }

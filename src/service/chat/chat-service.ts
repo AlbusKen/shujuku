@@ -47,7 +47,7 @@ import { finalizeFoldedSummaryVectorMirrorFiles_ACU, foldSummaryVectorMirrorAtBo
 import { runScopedRetentionGcAfterFlush_ACU } from '../vector/summary-vector-index-chat-deletion-gc';
 import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from '../table/storage-strategy-resolver';
 import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, sortHiddenSheetKeysByHideOrder_ACU } from '../table/storage-frame-v2-replay';
-import { appendFrameSheetTimelineEvents_ACU, getLatestFrameSheetCheckpoint_ACU } from '../table/storage-frame-v2-sheet-events';
+import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU, getLatestFrameSheetCheckpoint_ACU } from '../table/storage-frame-v2-sheet-events';
 import { assertSingleActiveFullCheckpointV2_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
 import {
     applyNativeSwipeStatePatches_ACU,
@@ -3714,8 +3714,20 @@ function findManualRefillSheetBaselineTargetIndex_ACU(chat: any[], isolationKey:
 }
 
 function getMaxFrameSequence_ACU(frame: TableStorageFrameV2_ACU): number {
-    if (!Array.isArray(frame.logEntries)) return 0;
-    return frame.logEntries.reduce((max, entry: any) => Number.isInteger(entry?.seq) && entry.seq >= 0 ? Math.max(max, entry.seq) : max, 0);
+    let maxSeq = Array.isArray(frame.logEntries)
+        ? frame.logEntries.reduce((max, entry: any) => Number.isInteger(entry?.seq) && entry.seq >= 0 ? Math.max(max, entry.seq) : max, 0)
+        : 0;
+    try {
+        for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
+            const afterSeq = record.checkpoint?.timeline?.afterSeq;
+            if (Number.isInteger(afterSeq) && (afterSeq as number) > maxSeq) {
+                maxSeq = afterSeq as number;
+            }
+        }
+    } catch {
+        // 损坏的 timeline 结构交给后续校验拦截，此处保持已计算的日志序号基线。
+    }
+    return maxSeq;
 }
 
 function cloneCandidateChat_ACU(chat: any[]): any[] {
