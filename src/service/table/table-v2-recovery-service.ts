@@ -27,8 +27,10 @@ import {
 import {
   dedupeCompatTransitionRowIdentities_ACU,
   findLatestTransitionCheckpoint_ACU,
+  isEntryAfterSpv79TransitionCutoff_ACU,
   isFrameArtifactAfterSpv79TransitionCutoff_ACU,
   transitionSkippedUnknownOperations_ACU,
+  type TransitionCheckpointRef_ACU,
 } from './compat-transition-checkpoint';
 import { didSqliteFallbackAfterReload_ACU, reloadStorageProvider } from './table-storage-strategy';
 import {
@@ -598,12 +600,44 @@ function createPlan_ACU(plan: Omit<RecoveryPlan_ACU, 'planId'>): V2RecoverySumma
     message: plan.message,
   };
 }
-function hasAnySheetDataRows_ACU(data: unknown): boolean {
+export function hasAnySheetDataRows_ACU(data: unknown): boolean {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   const record = data as Record<string, any>;
   return Object.keys(record)
     .filter(key => key.startsWith('sheet_'))
     .some(key => Array.isArray(record[key]?.content) && record[key].content.length > 1);
+}
+
+export function hasPostCutoffTransitionMutations_ACU(
+  chat: any[],
+  isolationKey: string,
+  transition: TransitionCheckpointRef_ACU,
+): boolean {
+  for (let idx = transition.messageIndex; idx < chat.length; idx += 1) {
+    const message = chat[idx];
+    if (!message || message.is_user) continue;
+    const tag = readIsolatedTagData_ACU(message, isolationKey);
+    if (!isV2TagData_ACU(tag)) continue;
+    const frame = tag.storageFrame;
+    if (idx > transition.checkpoint.cutoff.messageIndex
+      && ((frame.perSheetCheckpoints && Object.keys(frame.perSheetCheckpoints).length > 0)
+        || (Array.isArray(frame.sheetTimelineEvents) && frame.sheetTimelineEvents.length > 0))) {
+      return true;
+    }
+    if ((frame.logEntries || []).some(entry => isEntryAfterSpv79TransitionCutoff_ACU(idx, entry.seq, transition.checkpoint))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEmptyTransitionWithoutPostCutoffMutations_ACU(
+  chat: any[],
+  isolationKey: string,
+  transition: TransitionCheckpointRef_ACU,
+): boolean {
+  return !hasAnySheetDataRows_ACU(transition.checkpoint.data)
+    && !hasPostCutoffTransitionMutations_ACU(chat, isolationKey, transition);
 }
 
 function getFrameSubstantiveContentReasons_ACU(frame: Record<string, unknown>): string[] {
@@ -692,7 +726,7 @@ function findBlockingBackupRestoreArtifacts_ACU(
   };
 
   const transition = findLatestTransitionCheckpoint_ACU(chat, isolationKey);
-  if (transition) {
+  if (transition && !isEmptyTransitionWithoutPostCutoffMutations_ACU(chat, isolationKey, transition)) {
     record(transition.messageIndex, `存在过渡根（${transition.source}_transition_checkpoint）`);
   }
 
@@ -2754,7 +2788,11 @@ export function isTemplateOnlyEmptyHistory_ACU(
   if (checkpointRef?.frame.checkpoint?.fallbackProvenance?.kind === 'manual_refill_template_root') {
     return true;
   }
-  if (transitionRef) return false;
+  if (transitionRef) {
+    // 无任何数据行的空表头过渡存档：仅当存在带数据/阻断旧备份时视为“模板空根”，
+    // 驱动三选一询问而不自动建空存档盖住旧备份；无旧备份时仍允许正常建档完成重填。
+    return hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey);
+  }
   const checkpoint = checkpointRef?.frame.checkpoint;
   if (!checkpoint) return true;
   // compaction / manual / schema_change / import / periodic / integrity_repair 等已折叠的完整存档
@@ -4395,6 +4433,32 @@ export async function commitPreparedRecoveryBackupRestore_ACU(
         throw new Error('现有起点已不是可安全降级的模板空根，拒绝覆盖还原。');
       }
       demoteTemplateOnlyRootInChatClone_ACU(candidateChat, plan.isolationKey, demotable.messageIndex, now);
+    }
+
+    // 还原旧备份前，先将任意楼层上残留的空过渡存档归入可导出备份并从原位移除，
+    // 避免较晚楼层的过渡根在冷回放时继续作为起点盖住刚还原的完整存档。
+    for (let msgIdx = 0; msgIdx < candidateChat.length; msgIdx += 1) {
+      const msg = candidateChat[msgIdx];
+      if (!msg || msg.is_user) continue;
+      const msgIsolated = cloneIsolatedData_ACU(msg) as Record<string, any>;
+      const msgTag = msgIsolated[plan.isolationKey];
+      if (!msgTag || typeof msgTag !== 'object' || Array.isArray(msgTag)) continue;
+      const prevCompat = msgTag.compatTransitionCheckpoint;
+      const prevSpv79 = msgTag.spv79TransitionCheckpoint;
+      if (prevCompat === undefined && prevSpv79 === undefined) continue;
+      const nextMsgTag = clone_ACU(msgTag);
+      attachRecoveryBackupPreservingExisting_ACU(nextMsgTag, {
+        version: 1,
+        createdAt: now,
+        recoveryKind: 'demoted_template_only_root',
+        sourceMessageIndex: msgIdx,
+        ...(prevCompat !== undefined ? { compatTransitionCheckpoint: clone_ACU(prevCompat) } : {}),
+        ...(prevSpv79 !== undefined ? { spv79TransitionCheckpoint: clone_ACU(prevSpv79) } : {}),
+      });
+      delete nextMsgTag.compatTransitionCheckpoint;
+      delete nextMsgTag.spv79TransitionCheckpoint;
+      msgIsolated[plan.isolationKey] = nextMsgTag;
+      msg.TavernDB_ACU_IsolatedData = msgIsolated;
     }
 
     const targetIndex = plan.chosen.messageIndex;

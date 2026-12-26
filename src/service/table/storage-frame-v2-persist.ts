@@ -1749,7 +1749,47 @@ function normalizeOperations_ACU(
   return [];
 }
 
-function getOrInitV2Frame_ACU(isolatedData: Record<string, any>, isolationKey: string): TableStorageFrameV2_ACU {
+function appendRecoveryBackupEntry_ACU(
+  tagData: Record<string, any>,
+  backup: TableV2RecoveryBackup_ACU,
+): void {
+  if (isObjectRecord_ACU(tagData.recoveryBackup)) {
+    const history = Array.isArray(tagData.recoveryBackupHistory)
+      ? [...tagData.recoveryBackupHistory]
+      : [];
+    history.push(backup);
+    tagData.recoveryBackupHistory = history;
+    return;
+  }
+  tagData.recoveryBackup = backup;
+}
+
+function archiveSameFloorTransitionCheckpoints_ACU(
+  tagData: unknown,
+  sourceMessageIndex: number,
+  createdAt: number,
+): void {
+  if (!isObjectRecord_ACU(tagData)) return;
+  const hasCompat = tagData.compatTransitionCheckpoint !== undefined && tagData.compatTransitionCheckpoint !== null;
+  const hasSpv79 = tagData.spv79TransitionCheckpoint !== undefined && tagData.spv79TransitionCheckpoint !== null;
+  if (!hasCompat && !hasSpv79) return;
+  appendRecoveryBackupEntry_ACU(tagData, {
+    version: 1,
+    createdAt,
+    recoveryKind: 'current_table_archive',
+    sourceMessageIndex,
+    ...(hasCompat ? { compatTransitionCheckpoint: deepClone_ACU(tagData.compatTransitionCheckpoint) } : {}),
+    ...(hasSpv79 ? { spv79TransitionCheckpoint: deepClone_ACU(tagData.spv79TransitionCheckpoint) } : {}),
+  });
+  delete tagData.compatTransitionCheckpoint;
+  delete tagData.spv79TransitionCheckpoint;
+}
+
+function getOrInitV2Frame_ACU(
+  isolatedData: Record<string, any>,
+  isolationKey: string,
+  sourceMessageIndex: number | null = null,
+): TableStorageFrameV2_ACU {
   const tagData = isolatedData[isolationKey];
   if (isV2TagData_ACU(tagData)) {
     return tagData.storageFrame;
@@ -1782,6 +1822,15 @@ function getOrInitV2Frame_ACU(isolatedData: Record<string, any>, isolationKey: s
     const existingMirror = tagData.storageFrame?.summaryVectorIndexFrame;
     if (existingMirror !== undefined && existingMirror !== null && typeof existingMirror === 'object') {
       nextTagData.storageFrame.summaryVectorIndexFrame = existingMirror;
+    }
+    if (tagData.storageFrame !== undefined) {
+      appendRecoveryBackupEntry_ACU(nextTagData, {
+        version: 1,
+        createdAt: Date.now(),
+        recoveryKind: 'current_table_archive',
+        sourceMessageIndex,
+        storageFrame: deepClone_ACU(tagData.storageFrame) as TableStorageFrameV2_ACU,
+      });
     }
   }
 
@@ -2339,6 +2388,35 @@ function getValidatedFrameTimelineBaseSeq_ACU(frame: TableStorageFrameV2_ACU): n
     }
   }
   return Math.max(lastLogSeq, maxExistingAfterSeq);
+}
+
+/**
+ * 同楼新日志/事件的基线序号：除现有日志尾与同楼 timeline 事件外，
+ * 还必须高于同楼过渡存档的 cutoff.seq，避免 storageFrame 缺失或重建后
+ * 新写入序号 <= cutoff.seq 被回放跳过。
+ */
+function getFrameMutationBaseSeq_ACU(
+  frame: TableStorageFrameV2_ACU,
+  chat: any[],
+  isolationKey: string,
+  messageIndex: number,
+  tagData?: unknown,
+): number {
+  let baseSeq = getValidatedFrameTimelineBaseSeq_ACU(frame);
+  const transition = findLatestTransitionCheckpoint_ACU(chat, isolationKey, messageIndex);
+  if (transition && transition.checkpoint.cutoff.messageIndex === messageIndex
+    && Number.isInteger(transition.checkpoint.cutoff.seq) && transition.checkpoint.cutoff.seq > baseSeq) {
+    baseSeq = transition.checkpoint.cutoff.seq;
+  }
+  if (isObjectRecord_ACU(tagData)) {
+    for (const key of ['compatTransitionCheckpoint', 'spv79TransitionCheckpoint'] as const) {
+      const cutoff = (tagData[key] as any)?.cutoff;
+      if (cutoff && cutoff.messageIndex === messageIndex && Number.isInteger(cutoff.seq) && cutoff.seq > baseSeq) {
+        baseSeq = cutoff.seq;
+      }
+    }
+  }
+  return baseSeq;
 }
 
 function checkpointDataContainsSheet_ACU(checkpoint: TableCheckpointV2_ACU | null | undefined, sheetKey: string): boolean {
@@ -4110,7 +4188,7 @@ async function persistTableMutationLogV2Core_ACU(
     : null;
   const isolatedData = replacementIsolatedDataByMessageIndex.get(target.index)
     ?? cloneIsolatedData_ACU(target.message) as Record<string, any>;
-  const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey);
+  const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey, target.index);
   const currentWriteSet = options.writeSet ?? options.transactionContext?.writeSet;
   const revisionWriteSet = options.revisionWriteSet;
   const requestedBaseRevision = options.baseRevision !== undefined
@@ -4183,7 +4261,7 @@ async function persistTableMutationLogV2Core_ACU(
     if (latestFullCheckpoint.index !== target.index) {
       // 既有 full 在更早楼层：锚点必须落在那层（回放根），而不是当前目标层。
       const rootIsolatedData = cloneIsolatedData_ACU(latestFullCheckpoint.message) as Record<string, any>;
-      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey);
+      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey, latestFullCheckpoint.index);
       const rootWrite = writeSheetAnchorCheckpointsToFrame_ACU(
         rootFrame,
         anchorData.bySheetKey,
@@ -4421,7 +4499,7 @@ async function persistTableMutationLogV2Core_ACU(
         }
       }
     }
-    const nextSeq = getValidatedFrameTimelineBaseSeq_ACU(frame) + 1;
+    const nextSeq = getFrameMutationBaseSeq_ACU(frame, preWriteChat, isolationKey, target.index, isolatedData[isolationKey]) + 1;
     const parentRevision = resolveMutationParentRevision_ACU(frame, preWriteChat, isolationKey, options.parentRevision);
     entry = appendMutationLogEntry_ACU(frame, {
       seq: nextSeq,
@@ -4852,7 +4930,7 @@ async function persistTableMutationLogBatchV2Core_ACU(
         return { saved: false, error: `V2 batch 收敛缺少既有 full checkpoint 根消息（index=${latestCheckpoint.index}），已拒绝。` };
       }
       const rootIsolatedData = cloneIsolatedData_ACU(rootMessage) as Record<string, any>;
-      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey);
+      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey, latestCheckpoint.index);
       const rootWrite = writeSheetAnchorCheckpointsToFrame_ACU(
         rootFrame,
         anchorData.bySheetKey,
@@ -4882,7 +4960,7 @@ async function persistTableMutationLogBatchV2Core_ACU(
         storageFrame: previousFrame,
       } satisfies TableV2RecoveryBackup_ACU;
     }
-    const nextSeq = getValidatedFrameTimelineBaseSeq_ACU(frame) + 1;
+    const nextSeq = getFrameMutationBaseSeq_ACU(frame, candidateChat, isolationKey, targetIndex, tagData) + 1;
     const entryId = generateEntryId_ACU();
     const parentRevision = resolveMutationParentRevision_ACU(frame, candidateChat, isolationKey);
     const entry: TableMutationLogEntryV2_ACU = {
@@ -5071,7 +5149,7 @@ async function persistTableSheetCheckpointV2Core_ACU(
   }
 
   const isolatedData = cloneIsolatedData_ACU(target.message) as Record<string, any>;
-  const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey);
+  const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey, target.index);
   const conflictingEntry = (frame.logEntries || []).find(entry => logEntryConflictsWithSheetCheckpoint_ACU(entry, options.sheetKey));
   if (conflictingEntry) {
     return {
@@ -5798,14 +5876,118 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       try {
         const checkpointData = deepClone_ACU(templateSnapshot);
         const checkpointSheets = Object.keys(checkpointData).filter(key => key.startsWith('sheet_')).sort();
+        const activeTransition = findLatestTransitionCheckpoint_ACU(chat, isolationKey, target.index);
         for (const sheetKey of checkpointSheets) {
           const sheet = checkpointData[sheetKey] as Sheet_ACU;
           sheet.content = [deepClone_ACU(sheet.content[0])];
         }
+        const remappedTransitionKeysByTarget = new Map<string, string[]>();
+        const hiddenTransitionCheckpoints: TableSheetCheckpointV2_ACU[] = [];
+        if (activeTransition?.checkpoint.data && isObjectRecord_ACU(activeTransition.checkpoint.data)) {
+          const transitionMergeState = deepClone_ACU(activeTransition.checkpoint.data) as Record<string, any>;
+          const transitionIdentities = new Set<string>();
+          for (const [key, sheet] of Object.entries(transitionMergeState)) {
+            if (!key.startsWith('sheet_') || !isObjectRecord_ACU(sheet)) continue;
+            for (const id of collectSheetIdentityCanonicals_ACU(sheet as Sheet_ACU)) transitionIdentities.add(id);
+          }
+          for (const sheetKey of checkpointSheets) {
+            if (transitionMergeState[sheetKey]) continue;
+            const tplSheet = checkpointData[sheetKey] as Sheet_ACU;
+            if (collectSheetIdentityCanonicals_ACU(tplSheet).some(id => transitionIdentities.has(id))) {
+              transitionMergeState[sheetKey] = deepClone_ACU(tplSheet);
+            }
+          }
+          const transitionMerge = mergeLegacySheetIdentities_ACU(
+            transitionMergeState as TableDataObject_ACU,
+            checkpointSheets,
+          );
+          for (const remap of transitionMerge.remaps) {
+            const list = remappedTransitionKeysByTarget.get(remap.toKey) || [];
+            list.push(remap.fromKey);
+            remappedTransitionKeysByTarget.set(remap.toKey, list);
+          }
+          for (const sheetKey of checkpointSheets) {
+            const transitionSheet = transitionMergeState[sheetKey];
+            if (isObjectRecord_ACU(transitionSheet) && Array.isArray(transitionSheet.content) && transitionSheet.content.length > 1) {
+              const reconciled = reconcileRevealedSheetWithTemplate_ACU(
+                deepClone_ACU(transitionSheet) as Sheet_ACU,
+                checkpointData[sheetKey] as Sheet_ACU,
+                sheetKey,
+                storageMode,
+              ).sheet;
+              reconciled.uid = sheetKey;
+              checkpointData[sheetKey] = reconciled;
+              if (storageMode === 'sqlite') createSheetInsertPlan(reconciled);
+            }
+          }
+          const checkpointSheetSet = new Set(checkpointSheets);
+          const deletedSet = new Set(deletedSheetKeys);
+          const aiFloor = countAiFloor_ACU(chat, target.index);
+          for (const [extraKey, extraSheet] of Object.entries(transitionMergeState)) {
+            if (!extraKey.startsWith('sheet_') || checkpointSheetSet.has(extraKey) || deletedSet.has(extraKey)) continue;
+            if (!isObjectRecord_ACU(extraSheet) || !Array.isArray(extraSheet.content) || extraSheet.content.length === 0) {
+              const sheetLabel = resolveSheetDisplayNameForError_ACU(
+                extraKey,
+                isObjectRecord_ACU(extraSheet) ? (extraSheet as Sheet_ACU) : undefined,
+                options.guideData,
+              );
+              throw new Error(`预填表模板提交无法为过渡存档中的未声明表「${sheetLabel}」（${extraKey}）建立隐藏存档：表结构不完整。`);
+            }
+            const extraSchedule = sanitizeSheetScheduleSummaryV2_ACU(
+              activeTransition.checkpoint.scheduleSummary?.[extraKey],
+              { maxAiFloor: aiFloor, dropEmpty: true },
+            );
+            const hideCpResult = buildCanonicalSheetCheckpoint_ACU({
+              createdAt,
+              reason: 'schema_change',
+              sheetKey: extraKey,
+              data: deepClone_ACU(extraSheet) as Sheet_ACU,
+              ...(extraSchedule ? { scheduleSummary: deepClone_ACU(extraSchedule) } : {}),
+              event: { filledSheetKeys: [], changedSheetKeys: [extraKey], groupKeys: [] },
+              baseRevision: options.baseRevision !== undefined ? options.baseRevision : transactionContext.baseRevision,
+              context: { messageIndex: target.index, aiFloor, isolationKey },
+            });
+            if (!hideCpResult.checkpoint) {
+              const sheetLabel = resolveSheetDisplayNameForError_ACU(extraKey, extraSheet as Sheet_ACU, options.guideData);
+              throw new Error(`预填表模板提交无法为过渡存档中的未声明表「${sheetLabel}」（${extraKey}）建立隐藏存档：${hideCpResult.error}`);
+            }
+            hiddenTransitionCheckpoints.push({
+              ...hideCpResult.checkpoint,
+              timeline: {
+                kind: 'sheet_hide',
+                activateAtMessageIndex: target.index,
+                afterSeq: 0,
+              },
+            });
+          }
+        }
+        const transitionScheduleSummary = activeTransition?.checkpoint.scheduleSummary
+          ? sanitizeScheduleSummaryMapV2_ACU(
+            Object.fromEntries(
+              checkpointSheets.flatMap((sheetKey) => {
+                const candidateKeys = [sheetKey, ...(remappedTransitionKeysByTarget.get(sheetKey) || [])];
+                const merged: Record<string, number> = {};
+                for (const candidateKey of candidateKeys) {
+                  const entry = activeTransition.checkpoint.scheduleSummary?.[candidateKey];
+                  if (!entry || typeof entry !== 'object') continue;
+                  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+                    const value = entry[field];
+                    if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+                      merged[field] = merged[field] === undefined ? value : Math.max(merged[field], value);
+                    }
+                  }
+                }
+                return Object.keys(merged).length > 0 ? [[sheetKey, merged]] : [];
+              }),
+            ),
+            { maxAiFloor: countAiFloor_ACU(chat, target.index), dropEmptyEntries: true },
+          )
+          : undefined;
         const checkpointResult = buildCanonicalFullCheckpoint_ACU({
           createdAt,
           reason: 'init',
           data: checkpointData as TableDataObject_ACU,
+          ...(transitionScheduleSummary && Object.keys(transitionScheduleSummary).length > 0 ? { scheduleSummary: transitionScheduleSummary } : {}),
           event: { filledSheetKeys: [], changedSheetKeys: checkpointSheets, groupKeys: [] },
           context: { messageIndex: target.index, aiFloor: countAiFloor_ACU(chat, target.index), isolationKey },
         });
@@ -5813,11 +5995,13 @@ export async function commitCurrentFloorTemplateChanges_ACU(
 
         const initialSheetCheckpoints: TableSheetCheckpointV2_ACU[] = [];
         for (const sheetKey of checkpointSheets) {
+          const sheetSchedule = transitionScheduleSummary?.[sheetKey];
           const sheetCheckpointResult = buildCanonicalSheetCheckpoint_ACU({
             createdAt,
             reason: 'schema_change',
             sheetKey,
             data: checkpointData[sheetKey] as Sheet_ACU,
+            ...(sheetSchedule ? { scheduleSummary: deepClone_ACU(sheetSchedule) } : {}),
             event: { filledSheetKeys: [], changedSheetKeys: [sheetKey], groupKeys: [] },
             baseRevision: options.baseRevision !== undefined ? options.baseRevision : transactionContext.baseRevision,
             context: { messageIndex: target.index, aiFloor: countAiFloor_ACU(chat, target.index), isolationKey },
@@ -5827,10 +6011,14 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         }
 
         const isolatedData = cloneIsolatedData_ACU(target.message) as Record<string, any>;
-        const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey);
+        const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey, target.index);
+        archiveSameFloorTransitionCheckpoints_ACU(isolatedData[isolationKey], target.index, createdAt);
         frame.checkpoint = checkpointResult.checkpoint;
         frame.perSheetCheckpoints = Object.fromEntries(initialSheetCheckpoints.map(checkpoint => [checkpoint.sheetKey, checkpoint]));
         delete frame.sheetTimelineEvents;
+        if (hiddenTransitionCheckpoints.length > 0) {
+          appendFrameSheetTimelineEvents_ACU(frame, hiddenTransitionCheckpoints);
+        }
         frame.logEntries = [];
         frame.headRevision = buildCommitRevision_ACU('checkpoint', generateEntryId_ACU());
         const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
@@ -5948,7 +6136,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     let isolatedData = cloneIsolatedData_ACU(target.message) as Record<string, any>;
     // 缺 frame 时由 getOrInitV2Frame_ACU 初始化空 frame（version:2, logEntries:[]），
     // 保留既有 summaryVectorIndexState / summaryVectorIndexManifest。
-    const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey);
+    const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey, target.index);
     if (!isV2TagData_ACU(isolatedData[isolationKey])) {
       throw new Error('目标 V2 storage frame 在模板提交准备期间发生变化。');
     }
@@ -6038,7 +6226,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       const rootIsolatedData = latestFullCheckpoint.index === target.index
         ? isolatedData
         : cloneIsolatedData_ACU(chat[latestFullCheckpoint.index]) as Record<string, any>;
-      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey);
+      const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey, latestFullCheckpoint.index);
       const rootWrite = writeSheetAnchorCheckpointsToFrame_ACU(
         rootFrame,
         anchorData.bySheetKey,
@@ -6083,7 +6271,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     const scheduleSummaryBySheet = sanitizeScheduleSummaryMapV2_ACU(
       collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: target.index }),
     );
-    const targetFrameLastLogSeq = getValidatedFrameTimelineBaseSeq_ACU(frame);
+    const targetFrameLastLogSeq = getFrameMutationBaseSeq_ACU(frame, chat, isolationKey, target.index, isolatedData[isolationKey]);
     // reveal 目标集合：包括显式 reveal change，以及"introduction 但历史存在(active 无)"自动转 reveal 的 sheetKey。
     const revealDataBySheet = new Map<string, Sheet_ACU>();
     const revealKeyBySheet = new Map<string, string>();
@@ -6571,6 +6759,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           context: { messageIndex: target.index, aiFloor: countAiFloor_ACU(chat, target.index), isolationKey },
         });
         if (!terminalCheckpoint.checkpoint) throw new Error(terminalCheckpoint.error);
+        archiveSameFloorTransitionCheckpoints_ACU(isolatedData[isolationKey], target.index, createdAt);
         frame.checkpoint = terminalCheckpoint.checkpoint;
         frame.logEntries = [];
         delete frame.perSheetCheckpoints;

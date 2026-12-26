@@ -126,6 +126,8 @@ import {
     evaluateRecoveryBackupRestoreEligibility_ACU,
     formatCurrentTableArchiveBlockedMessage_ACU,
     hasAnyBlockingRecoveryBackup_ACU,
+    hasAnySheetDataRows_ACU,
+    hasPostCutoffTransitionMutations_ACU,
     prepareV2Recovery_ACU,
     requiresUserConfirmationForInPlaceV2Recovery_ACU,
     tryAutoEstablishCurrentTableArchive_ACU,
@@ -7597,7 +7599,10 @@ async function ensureManualRefillAnchorHealth_ACU(
 
     const hasMalformedZeroRootV2Frame = (chat: any[]): boolean => hasMalformedV2FrameInChat_ACU(chat, isolationKey);
 
+    let emptyTableBlockedByRecoveryBackup = false;
+
     const healthViolation = async (chat: any[]): Promise<string | null> => {
+        emptyTableBlockedByRecoveryBackup = false;
         const multiRoot = assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, 'orchestrateManualUpdate:anchor_preflight');
         if (multiRoot) return multiRoot;
         const hasCheckpointAnchor = hasAnyV2Checkpoint_ACU(chat, isolationKey);
@@ -7665,11 +7670,33 @@ async function ensureManualRefillAnchorHealth_ACU(
         }
 
         // 已有 checkpoint 锚点：
-        // 1) 若仅剩模板空根且阻挡了带数据/不可还原旧备份，也须进入用户选择（还原旧备份 / 全部从空白开始 / 取消）；
+        // 1) 若仅剩空表头存档（含仅表头的过渡存档）且阻挡了带数据/不可还原旧备份，也须进入用户选择
+        //    （还原旧备份 / 全部从空白开始 / 取消）；只有当前实际可读出数据行时才跳过询问。
+        const transitionRef = resolveV2ReplayRoot_ACU(chat, isolationKey).transitionRef;
         if (hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey)) {
-            const backupEligibility = evaluateRecoveryBackupRestoreEligibility_ACU(chat, isolationKey);
-            if (backupEligibility.hasAnyBackupEvidence && backupEligibility.blockedReasonCode !== 'existing_active_base') {
-                return 'V2 orchestrateManualUpdate:anchor_preflight 检测到当前表格为空（仅含模板空根）且留有旧备份，需由用户选择处理方式。';
+            let transitionHasReadableRows = false;
+            if (transitionRef) {
+                if (!hasPostCutoffTransitionMutations_ACU(chat, isolationKey, transitionRef)) {
+                    transitionHasReadableRows = hasAnySheetDataRows_ACU(transitionRef.checkpoint.data);
+                } else {
+                    try {
+                        const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+                            updateRuntimeState: false,
+                            allowTemporaryTemplateBaseline: false,
+                            backgroundFixation: 'skip',
+                        });
+                        transitionHasReadableRows = hasAnySheetDataRows_ACU(replay?.data);
+                    } catch {
+                        transitionHasReadableRows = false;
+                    }
+                }
+            }
+            if (!transitionHasReadableRows) {
+                const backupEligibility = evaluateRecoveryBackupRestoreEligibility_ACU(chat, isolationKey);
+                if (backupEligibility.hasAnyBackupEvidence && backupEligibility.blockedReasonCode !== 'existing_active_base') {
+                    emptyTableBlockedByRecoveryBackup = true;
+                    return 'V2 orchestrateManualUpdate:anchor_preflight 检测到当前表格为空（仅含模板空根）且留有旧备份，需由用户选择处理方式。';
+                }
             }
         }
         // 2) 执行严格回放校验，检出兼容宽容只读、临时补锚等平时正常显示但严格写入会被拦的状态。
@@ -7873,6 +7900,9 @@ async function ensureManualRefillAnchorHealth_ACU(
             return { blockedError: null, healed: false, stopped: true, rewriteState };
         }
         if (prepareErr !== undefined || !summary || !summary.planId || !summary.status.startsWith('recoverable_')) {
+            if (emptyTableBlockedByRecoveryBackup) {
+                return await invokeManualChoiceCallback(initialViolation);
+            }
             logWarn_ACU('[ManualUpdate] 无可用旧恢复计划，尝试以当前表格建立新存档：', summary?.status || prepareErr);
             return await tryCurrentTableArchiveForManualUpdate(
                 summary,
@@ -8296,6 +8326,7 @@ export async function orchestrateManualUpdate_ACU(
     let manualRefillStartChatIdentity: ManualRefillChatIdentity_ACU | null = null;
     let manualRefillSummarySourceTableKeys: string[] = [];
     const manualRewriteState: V2HistoryRewriteState_ACU = createV2HistoryRewriteState_ACU();
+    let retainedArchiveRowsDueToUnreadablePreRange = false;
     const finalizeManualUpdateResult = (result: ManualUpdateResult): ManualUpdateResult => {
         if (result.success || result.cancelled || !manualRewriteState.rewriteUsed) {
             return result;
@@ -8937,7 +8968,20 @@ export async function orchestrateManualUpdate_ACU(
                     currentIsolationKey,
                 );
                 refillCleanupStarted = true;
-                await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys);
+                const liveChatBeforeCleanup = getChatArray_ACU();
+                const hasCurrentTableArchiveInRange = refillCleanupIndices.some((index) => {
+                    const tag = readIsolatedTagData_ACU(liveChatBeforeCleanup?.[index], currentIsolationKey);
+                    return tag?.storageFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive';
+                });
+                if (hasCurrentTableArchiveInRange) {
+                    const cleanupOutcome: { retainedArchiveRows?: boolean } = {};
+                    await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, cleanupOutcome);
+                    if (cleanupOutcome.retainedArchiveRows) {
+                        retainedArchiveRowsDueToUnreadablePreRange = true;
+                    }
+                } else {
+                    await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys);
+                }
             } catch (error: any) {
                 logError_ACU('[Manual Refill] 清理本次范围内选中表旧数据失败:', error);
                 const failureError = error?.message || '手动重填清理本次范围内选中表旧数据失败。';
@@ -8965,6 +9009,25 @@ export async function orchestrateManualUpdate_ACU(
                 }
                 if (rootEstablish.changed) {
                     logDebug_ACU(`[Manual Refill] 已在 AI 楼层 #${rootEstablish.targetMessageIndex} 建立模板临时根，后续 bucket 写入将有合法锚点。`);
+                }
+            }
+
+            if (!boundaryPlan && refillCleanupIndices.length > 0) {
+                const liveChatAfterCleanup = getChatArray_ACU();
+                const aiCleanupIndices = refillCleanupIndices
+                    .filter(index => Number.isInteger(index) && index >= 0 && index < (liveChatAfterCleanup?.length ?? 0) && !liveChatAfterCleanup[index]?.is_user)
+                    .sort((a, b) => a - b);
+                const refillRangeStart = aiCleanupIndices.length > 0 ? aiCleanupIndices[0] : -1;
+                const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(liveChatAfterCleanup, currentIsolationKey);
+                const fullTagAfterCleanup = fullIndexAfterCleanup >= 0
+                    ? readIsolatedTagData_ACU(liveChatAfterCleanup?.[fullIndexAfterCleanup], currentIsolationKey)
+                    : null;
+                if (refillRangeStart >= 0
+                    && fullIndexAfterCleanup === refillRangeStart
+                    && fullTagAfterCleanup?.storageFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive') {
+                    for (const group of Object.values(updateGroups)) {
+                        group.mergeBaseMaxMessageIndex = fullIndexAfterCleanup;
+                    }
                 }
             }
 
@@ -9070,7 +9133,10 @@ export async function orchestrateManualUpdate_ACU(
                     group.indices, fullIndex, schemaBoundaries, fullMessageIndexSet,
                 )) {
                     const destination = segment.indices[0] < fullIndex ? pre : post;
-                    destination.push({ ...group, indices: [...segment.indices], mergeBaseMaxMessageIndex: segment.mergeBaseMaxMessageIndex });
+                    const mergeBaseMaxMessageIndex = retainedArchiveRowsDueToUnreadablePreRange && segment.indices[0] < fullIndex
+                        ? fullIndex
+                        : segment.mergeBaseMaxMessageIndex;
+                    destination.push({ ...group, indices: [...segment.indices], mergeBaseMaxMessageIndex });
                 }
             }
             if (pre.length) preChunks.push(pre);
@@ -9352,6 +9418,13 @@ export async function orchestrateManualUpdate_ACU(
             logWarn_ACU('自动合并总结检测失败:', e);
         }
 
+        const baseArchiveNotice = (manualRewriteState.rewriteKind === 'current_table_archive' || manualRewriteState.rewriteKind === 'selective_table_archive')
+            ? (manualRewriteState.unreadableNotice || '')
+            : '';
+        const retainedArchiveNotice = retainedArchiveRowsDueToUnreadablePreRange
+            ? '范围前的旧记录读不出，已为选中表保留当前存档中的旧行（可能包含本层旧值）。'
+            : '';
+        const combinedArchiveNotice = [baseArchiveNotice, retainedArchiveNotice].filter(Boolean).join('');
         return {
             success: true,
             autoMergeTriggered,
@@ -9360,9 +9433,9 @@ export async function orchestrateManualUpdate_ACU(
             ...(manualRefillSession ? { manualRefillSessionRunId: manualRefillSession.runId } : {}),
             ...(resumedFromSession ? { resumedFromSession: true } : {}),
             ...(postCommitWarnings.length ? { postCommitWarnings } : {}),
-            ...((manualRewriteState.rewriteKind === 'current_table_archive' || manualRewriteState.rewriteKind === 'selective_table_archive') && manualRewriteState.unreadableNotice ? {
-                currentTableArchiveNotice: manualRewriteState.unreadableNotice,
-                unreadableOldRecordCount: manualRewriteState.unreadableOldRecordCount,
+            ...(combinedArchiveNotice ? {
+                currentTableArchiveNotice: combinedArchiveNotice,
+                ...(manualRewriteState.unreadableOldRecordCount !== undefined ? { unreadableOldRecordCount: manualRewriteState.unreadableOldRecordCount } : {}),
             } : {}),
         };
     } catch (error: any) {

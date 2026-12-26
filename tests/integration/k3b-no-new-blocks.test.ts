@@ -241,6 +241,9 @@ import {
   validateCurrentChatTableRecovery_ACU,
 } from '../../src/service/table/storage-frame-v2-replay';
 import {
+  clearManualRefillSheetDataInRange_ACU,
+} from '../../src/service/chat/chat-service';
+import {
   commitCurrentFloorTemplateChanges_ACU,
   persistTableMutationLogV2_ACU,
 } from '../../src/service/table/storage-frame-v2-persist';
@@ -808,6 +811,1552 @@ describe.each(['native', 'sqlite'] as const)('R7 过渡存档重填 [%s]', mode 
     for (const key of ['sheet_skill', 'sheet_role']) {
       expect(data[key].content.slice(1).map(row => row[1])).toEqual([`base-${key}`, `stale-${key}`]);
     }
+  });
+});
+
+describe.each(['native', 'sqlite'] as const)('R10-1 过渡存档同楼缺失或损坏 storageFrame 写入 [%s]', mode => {
+  const saves: any[][] = [];
+
+  function makeTransitionTag(frameKind: 'missing' | 'corrupt_obj' | 'corrupt_str') {
+    const oldData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '旧铁剑']], 0),
+    };
+    const tag: Record<string, any> = {
+      compatTransitionCheckpoint: {
+        version: 1,
+        kind: 'compat_replay_transition',
+        createdAt: 1700000001000,
+        data: JSON.parse(JSON.stringify(oldData)),
+        cutoff: { messageIndex: 0, seq: 3, operationIndex: 0 },
+        scheduleSummary: { sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } },
+        tolerances: ['unknown_operation_kind_skipped:legacy_bad'],
+      },
+      recoveryBackup: {
+        version: 1,
+        createdAt: 1700000000100,
+        recoveryKind: 'current_table_archive',
+        sourceMessageIndex: 0,
+        rawIsolatedData: 'existing_primary_backup_marker',
+      },
+      recoveryBackupHistory: [{
+        version: 1,
+        createdAt: 1700000000050,
+        recoveryKind: 'current_table_archive',
+        sourceMessageIndex: 0,
+        rawIsolatedData: 'existing_history_backup_marker',
+      }],
+    };
+    if (frameKind === 'corrupt_obj') {
+      tag._acu_storage_version = 2;
+      tag.storageFrame = { version: 2, logEntries: 'corrupt_log_entries_marker' };
+    } else if (frameKind === 'corrupt_str') {
+      tag.storageFrame = 'corrupt_storage_frame_str_marker';
+    }
+    return { tag, oldData };
+  }
+
+  it.each(['missing', 'corrupt_obj'] as const)('persistTableMutationLogV2_ACU 同楼新写入冷回放可见旧行与新行 (%s)', async (frameKind) => {
+    resetAll(mode);
+    const { tag, oldData } = makeTransitionTag(frameKind);
+    h.state.tableTemplate = JSON.stringify({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+    });
+    h.state.chat = [{ ...makeAiMsg('AI 1'), TavernDB_ACU_IsolatedData: { '': tag } }];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(oldData));
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+
+    const afterData = JSON.parse(JSON.stringify(oldData));
+    afterData.sheet_bag.content.push(['2', '新药水']);
+    const operations = mode === 'sqlite'
+      ? [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_bag', statements: ["INSERT INTO sheet_bag (row_id, name) VALUES (2, '新药水');"] }]
+      : [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '新药水'] }];
+    const res = await persistFloor({
+      targetMessageIndex: 0,
+      afterData,
+      operations,
+      filledSheetKeys: ['sheet_bag'],
+      changedSheetKeys: ['sheet_bag'],
+      rev: 'r10-1',
+    });
+    expect(res.saved, res.error).toBe(true);
+    expect(saves.length).toBeGreaterThanOrEqual(1);
+    const savedChat = saves.at(-1)!;
+    expect(JSON.stringify(h.state.chat)).toBe(JSON.stringify(savedChat));
+
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.data?.sheet_bag?.content.slice(1)).toEqual([['1', '旧铁剑'], ['2', '新药水']]);
+
+    const exported = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', savedChat).frames);
+    expect(exported).toContain('existing_primary_backup_marker');
+    expect(exported).toContain('existing_history_backup_marker');
+    expect(exported).toContain('unknown_operation_kind_skipped:legacy_bad');
+    if (frameKind === 'corrupt_obj') {
+      expect(exported).toContain('corrupt_log_entries_marker');
+      const savedTag = savedChat[0].TavernDB_ACU_IsolatedData[''];
+      const frameBackup = (savedTag.recoveryBackupHistory || []).find((b: any) => JSON.stringify(b).includes('corrupt_log_entries_marker'))
+        ?? (JSON.stringify(savedTag.recoveryBackup || {}).includes('corrupt_log_entries_marker') ? savedTag.recoveryBackup : null);
+      expect(frameBackup).toBeTruthy();
+      expect(frameBackup.rawIsolatedData).toBeUndefined();
+      expect(frameBackup.storageFrame).toEqual({ version: 2, logEntries: 'corrupt_log_entries_marker' });
+      expect(frameBackup.sourceMessageIndex).toBe(0);
+    }
+  });
+
+  it('R10-F5 损坏 storageFrame 经 getOrInitV2Frame_ACU 备份后，后续重填不多弹旧备份选择且数据不丢', async () => {
+    resetAll(mode);
+    const { tag, oldData } = makeTransitionTag('corrupt_obj');
+    delete tag.recoveryBackup;
+    delete tag.recoveryBackupHistory;
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    h.state.chat = [
+      { ...makeAiMsg('AI 1'), TavernDB_ACU_IsolatedData: { '': tag } },
+      makeAiMsg('AI 2'),
+    ];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(oldData));
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+
+    const afterData = JSON.parse(JSON.stringify(oldData));
+    afterData.sheet_bag.content.push(['2', '过渡后新行']);
+    const operations = mode === 'sqlite'
+      ? [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_bag', statements: ["INSERT INTO sheet_bag (row_id, name) VALUES (2, '过渡后新行');"] }]
+      : [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '过渡后新行'] }];
+    const persistRes = await persistFloor({
+      targetMessageIndex: 0,
+      afterData,
+      operations,
+      filledSheetKeys: ['sheet_bag'],
+      changedSheetKeys: ['sheet_bag'],
+      rev: 'r10-f5-0',
+    });
+    expect(persistRes.saved, persistRes.error).toBe(true);
+    const backup = h.state.chat[0].TavernDB_ACU_IsolatedData[''].recoveryBackup;
+    expect(backup.rawIsolatedData).toBeUndefined();
+    expect(backup.storageFrame).toEqual({ version: 2, logEntries: 'corrupt_log_entries_marker' });
+    expect(backup.sourceMessageIndex).toBe(0);
+
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(afterData));
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+    h.callCustomOpenAI.mockImplementation(async () => (
+      mode === 'sqlite'
+        ? "<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (3, '重填新行');\n--></tableEdit>"
+        : '<tableEdit><!--\ninsertRow(0, {"0":"重填新行"})\n--></tableEdit>'
+    ));
+    const refillRes = await orchestrateManualUpdate_ACU(
+      ['sheet_bag'],
+      (indices, update, options) => processUpdatesBatch_ACU(
+        indices,
+        update,
+        options,
+        (messages, index, updateMode, silent, targets, request, progress, abort) =>
+          executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request, abort ?? new AbortController(), progress),
+      ),
+      async () => { await refreshMergedDataAndNotify_ACU(); },
+      { clearBeforeUpdate: true },
+    );
+    expect(refillRes.success, refillRes.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(saves.at(-1)!, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.baseKind).toBe('full_checkpoint');
+    expect(cold?.data?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(['旧铁剑', '过渡后新行', '重填新行']);
+    expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames)).toContain('corrupt_log_entries_marker');
+  });
+
+  function setupEmptyTransitionChat(opts: {
+    frameMode: 'no_frame' | 'empty_frame';
+    withBackup: boolean;
+    withSchedule?: boolean;
+    marker: string;
+    transitionOnLaterFloor?: boolean;
+  }) {
+    resetAll(mode);
+    const emptyData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+    };
+    const backupData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '备份旧铁剑']], 0, { groupId: 1, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(emptyData);
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const transitionIndex = opts.transitionOnLaterFloor ? 1 : 0;
+    const transitionCheckpoint: Record<string, any> = {
+      version: 1,
+      kind: 'compat_replay_transition',
+      createdAt: 1700000002000,
+      data: JSON.parse(JSON.stringify(emptyData)),
+      cutoff: { messageIndex: transitionIndex, seq: 1, operationIndex: 0 },
+      tolerances: [`unknown_operation_kind_skipped:${opts.marker}`],
+    };
+    if (opts.withSchedule) {
+      transitionCheckpoint.scheduleSummary = { sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } };
+    }
+    const backupEntry = {
+      version: 1,
+      createdAt: 1700000001000,
+      recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+      sourceMessageIndex: 0,
+      storageFrame: {
+        version: 2,
+        headRevision: 'r-old-backup',
+        checkpoint: { kind: 'full', createdAt: 1700000001000, reason: 'init', data: JSON.parse(JSON.stringify(backupData)) },
+        logEntries: [],
+      },
+    };
+    if (opts.transitionOnLaterFloor) {
+      const floor0Tag: Record<string, any> = opts.withBackup ? { recoveryBackup: backupEntry } : {};
+      const floor1Tag: Record<string, any> = { compatTransitionCheckpoint: transitionCheckpoint };
+      if (opts.frameMode === 'empty_frame') {
+        floor1Tag._acu_storage_version = 2;
+        floor1Tag.storageFrame = { version: 2, logEntries: [] };
+      }
+      h.state.chat = [
+        { ...makeAiMsg('AI 1'), TavernDB_ACU_IsolatedData: { '': floor0Tag } },
+        { ...makeAiMsg('AI 2'), TavernDB_ACU_IsolatedData: { '': floor1Tag } },
+      ];
+    } else {
+      const tag: Record<string, any> = {
+        compatTransitionCheckpoint: transitionCheckpoint,
+        ...(opts.withBackup ? { recoveryBackup: backupEntry } : {}),
+      };
+      if (opts.frameMode === 'empty_frame') {
+        tag._acu_storage_version = 2;
+        tag.storageFrame = { version: 2, logEntries: [] };
+      }
+      h.state.chat = [{ ...makeAiMsg('AI 1'), TavernDB_ACU_IsolatedData: { '': tag } }];
+    }
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(emptyData));
+  }
+
+  it.each([
+    ['no_frame', true],
+    ['empty_frame', true],
+    ['no_frame', false],
+    ['empty_frame', false],
+  ] as const)(
+    'R10-F8 空表头过渡存档 + 带数据旧备份 (%s, clearBeforeUpdate=%s)：弹出选择，取消零写入',
+    async (frameMode, clearBeforeUpdate) => {
+      setupEmptyTransitionChat({ frameMode, withBackup: true, marker: `empty_trans_${frameMode}` });
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      const before = JSON.stringify(h.state.chat);
+      const dialog = useDialogStore();
+      const choose = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      h.saveChatToHostStrict.mockClear();
+
+      const res = await orchestrateManualUpdate_ACU(
+        ['sheet_bag'],
+        vi.fn(async () => ({ success: true, modifiedKeys: ['sheet_bag'], skipped: false })) as any,
+        async () => { await refreshMergedDataAndNotify_ACU(); },
+        {
+          clearBeforeUpdate,
+          resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+            actionText: req.actionText,
+            isolationKey: req.isolationKey,
+            scopeBefore: req.scopeBefore,
+            rewriteState: req.rewriteState,
+            runtimeTableData: req.runtimeTableData,
+            dialogStore: dialog,
+            toastStore: useToastStore(),
+          }),
+        },
+      );
+      expect(choose).toHaveBeenCalledTimes(1);
+      expect(res.success).toBe(false);
+      expect(res.cancelled).toBe(true);
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(before);
+    },
+  );
+
+  it.each(['restore_backup', 'blank_start_all'] as const)(
+    'R10-F8-choice 空表头过渡存档 + 带数据旧备份，用户选择 %s 后填表完成，冷回放与导出正确',
+    async (choice) => {
+      const marker = `empty_trans_${choice}`;
+      setupEmptyTransitionChat({
+        frameMode: 'empty_frame',
+        withBackup: true,
+        marker,
+        transitionOnLaterFloor: choice === 'restore_backup',
+      });
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      const dialog = useDialogStore();
+      const choose = vi.spyOn(dialog, 'choose').mockResolvedValue(choice);
+      saves.length = 0;
+      h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+      h.callCustomOpenAI.mockImplementation(async () => (
+        mode === 'sqlite'
+          ? "<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (2, '新填行');\n--></tableEdit>"
+          : '<tableEdit><!--\ninsertRow(0, {"0":"新填行"})\n--></tableEdit>'
+      ));
+
+      const res = await orchestrateManualUpdate_ACU(
+        ['sheet_bag'],
+        (indices, update, options) => processUpdatesBatch_ACU(
+          indices,
+          update,
+          options,
+          (messages, index, updateMode, silent, targets, request, progress, abort) =>
+            executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request, abort ?? new AbortController(), progress),
+        ),
+        async () => { await refreshMergedDataAndNotify_ACU(); },
+        {
+          clearBeforeUpdate: true,
+          resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+            actionText: req.actionText,
+            isolationKey: req.isolationKey,
+            scopeBefore: req.scopeBefore,
+            rewriteState: req.rewriteState,
+            runtimeTableData: req.runtimeTableData,
+            dialogStore: dialog,
+            toastStore: useToastStore(),
+          }),
+        },
+      );
+      expect(choose).toHaveBeenCalledTimes(1);
+      expect(res.success, res.error).toBe(true);
+      expect(saves.length).toBeGreaterThanOrEqual(1);
+      const savedChat = saves.at(-1)!;
+      // 确认原位置的空过渡存档已被移除，不再作为回放根
+      for (const msg of savedChat) {
+        const tag = msg?.TavernDB_ACU_IsolatedData?.[''];
+        expect(tag?.compatTransitionCheckpoint).toBeUndefined();
+        expect(tag?.spv79TransitionCheckpoint).toBeUndefined();
+      }
+      clearLiveReplayCache_ACU();
+      const cold = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
+        updateRuntimeState: false,
+        skipSnapshotCache: true,
+        compatibilityMode: 'disabled',
+      });
+      expect(cold?.baseKind).toBe('full_checkpoint');
+      if (choice === 'restore_backup') {
+        expect(cold?.data?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(['备份旧铁剑', '新填行']);
+      } else {
+        expect(cold?.data?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(['新填行']);
+      }
+      const exported = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', savedChat).frames);
+      expect(exported).toContain('备份旧铁剑');
+      expect(exported).toContain(marker);
+    },
+  );
+
+  it('R10-F8-no-backup 空表头过渡存档但没有旧备份：不弹窗并正常完成重填', async () => {
+    setupEmptyTransitionChat({ frameMode: 'empty_frame', withBackup: false, marker: 'empty_trans_no_backup' });
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const dialog = useDialogStore();
+    const choose = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+    h.callCustomOpenAI.mockImplementation(async () => (
+      mode === 'sqlite'
+        ? "<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (1, '无备份新行');\n--></tableEdit>"
+        : '<tableEdit><!--\ninsertRow(0, {"0":"无备份新行"})\n--></tableEdit>'
+    ));
+
+    const res = await orchestrateManualUpdate_ACU(
+      ['sheet_bag'],
+      (indices, update, options) => processUpdatesBatch_ACU(
+        indices,
+        update,
+        options,
+        (messages, index, updateMode, silent, targets, request, progress, abort) =>
+          executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request, abort ?? new AbortController(), progress),
+      ),
+      async () => { await refreshMergedDataAndNotify_ACU(); },
+      {
+        clearBeforeUpdate: true,
+        resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+          actionText: req.actionText,
+          isolationKey: req.isolationKey,
+          scopeBefore: req.scopeBefore,
+          rewriteState: req.rewriteState,
+          runtimeTableData: req.runtimeTableData,
+          dialogStore: dialog,
+          toastStore: useToastStore(),
+        }),
+      },
+    );
+    expect(res.success, res.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(saves.at(-1)!, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.baseKind).toBe('full_checkpoint');
+    expect(cold?.data?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(['无备份新行']);
+  });
+
+  it('R10-F8-with-progress 空表头过渡存档带填表进度 + 有旧备份：弹出三选一，不落死路', async () => {
+    setupEmptyTransitionChat({
+      frameMode: 'empty_frame',
+      withBackup: true,
+      withSchedule: true,
+      marker: 'empty_trans_with_progress',
+    });
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const before = JSON.stringify(h.state.chat);
+    const dialog = useDialogStore();
+    const choose = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+    h.saveChatToHostStrict.mockClear();
+
+    const res = await orchestrateManualUpdate_ACU(
+      ['sheet_bag'],
+      vi.fn(async () => ({ success: true, modifiedKeys: ['sheet_bag'], skipped: false })) as any,
+      async () => { await refreshMergedDataAndNotify_ACU(); },
+      {
+        clearBeforeUpdate: true,
+        resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+          actionText: req.actionText,
+          isolationKey: req.isolationKey,
+          scopeBefore: req.scopeBefore,
+          rewriteState: req.rewriteState,
+          runtimeTableData: req.runtimeTableData,
+          dialogStore: dialog,
+          toastStore: useToastStore(),
+        }),
+      },
+    );
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(res.success).toBe(false);
+    expect(res.cancelled).toBe(true);
+    expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(before);
+  });
+
+  it('R10-F8b 空表头过渡存档但后续日志已写入数据行 + 旧备份：手动重填不弹窗并保留后续日志行', async () => {
+    resetAll(mode);
+    const emptyData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+    };
+    const withPostLogData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '后续日志行']], 0, { groupId: 1, batchSize: 1 }),
+    };
+    const backupData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '备份旧铁剑']], 0, { groupId: 1, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(emptyData);
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    h.state.chat = [
+      {
+        ...makeAiMsg('AI 1'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r-post-log',
+              logEntries: [{
+                seq: 2,
+                entryId: 'e-post-2',
+                createdAt: 1700000002500,
+                source: 'auto_fill',
+                targetMessageIndex: 0,
+                aiFloor: 1,
+                filledSheetKeys: ['sheet_bag'],
+                changedSheetKeys: ['sheet_bag'],
+                groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', '后续日志行'] }],
+              }],
+            },
+            compatTransitionCheckpoint: {
+              version: 1,
+              kind: 'compat_replay_transition',
+              createdAt: 1700000002000,
+              data: JSON.parse(JSON.stringify(emptyData)),
+              cutoff: { messageIndex: 0, seq: 1, operationIndex: 0 },
+              tolerances: ['unknown_operation_kind_skipped:empty_trans_post'],
+            },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000001000,
+              recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+              sourceMessageIndex: 0,
+              storageFrame: {
+                version: 2,
+                headRevision: 'r-old-backup',
+                checkpoint: { kind: 'full', createdAt: 1700000001000, reason: 'init', data: JSON.parse(JSON.stringify(backupData)) },
+                logEntries: [],
+              },
+            },
+          },
+        },
+      },
+      makeAiMsg('AI 2'),
+    ];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(withPostLogData));
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const dialog = useDialogStore();
+    const choose = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+    h.callCustomOpenAI.mockImplementation(async () => (
+      mode === 'sqlite'
+        ? "<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (2, '重填新行');\n--></tableEdit>"
+        : '<tableEdit><!--\ninsertRow(0, {"0":"重填新行"})\n--></tableEdit>'
+    ));
+
+    const res = await orchestrateManualUpdate_ACU(
+      ['sheet_bag'],
+      (indices, update, options) => processUpdatesBatch_ACU(
+        indices,
+        update,
+        options,
+        (messages, index, updateMode, silent, targets, request, progress, abort) =>
+          executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request, abort ?? new AbortController(), progress),
+      ),
+      async () => { await refreshMergedDataAndNotify_ACU(); },
+      {
+        clearBeforeUpdate: true,
+        resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+          actionText: req.actionText,
+          isolationKey: req.isolationKey,
+          scopeBefore: req.scopeBefore,
+          rewriteState: req.rewriteState,
+          runtimeTableData: req.runtimeTableData,
+          dialogStore: dialog,
+          toastStore: useToastStore(),
+        }),
+      },
+    );
+    expect(res.success, res.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(saves.at(-1)!, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.baseKind).toBe('full_checkpoint');
+    expect(cold?.data?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(['后续日志行', '重填新行']);
+  });
+
+  it.each(['missing', 'corrupt_str'] as const)('commitCurrentFloorTemplateChanges_ACU 同楼初始化完整存档不丢旧行且新表可读 (%s)', async (frameKind) => {
+    resetAll(mode);
+    const { tag, oldData } = makeTransitionTag(frameKind);
+    const nextTemplate = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+      sheet_new: makeSheet('sheet_new', '新表', [], 1),
+    };
+    h.state.tableTemplate = JSON.stringify(nextTemplate);
+    h.state.chat = [{ ...makeAiMsg('AI 1'), TavernDB_ACU_IsolatedData: { '': tag } }];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(oldData));
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+
+    const res = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: nextTemplate.sheet_new as any }],
+      guideData: nextTemplate as any,
+      templateSource: nextTemplate as any,
+      syncTemplateScope: false,
+      source: 'test_template_init',
+      reason: 'r10_transition_init',
+      storageMode: mode,
+    });
+    expect(res.saved).toBe(true);
+    expect(saves.length).toBeGreaterThanOrEqual(1);
+    const savedChat = saves.at(-1)!;
+    expect(JSON.stringify(h.state.chat)).toBe(JSON.stringify(savedChat));
+
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.baseKind).toBe('full_checkpoint');
+    expect(cold?.data?.sheet_bag?.content.slice(1)).toEqual([['1', '旧铁剑']]);
+    expect(cold?.data?.sheet_new?.name).toBe('新表');
+
+    const exported = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', savedChat).frames);
+    expect(exported).toContain('existing_primary_backup_marker');
+    expect(exported).toContain('existing_history_backup_marker');
+    expect(exported).toContain('unknown_operation_kind_skipped:legacy_bad');
+    if (frameKind === 'corrupt_str') {
+      expect(exported).toContain('corrupt_storage_frame_str_marker');
+    }
+  });
+
+  it('R10-F4 同楼模板初始化：过渡存档含同名不同 key 表与新模板未声明表，旧行与休眠表均不丢失', async () => {
+    resetAll(mode);
+    const oldData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_old_bag: makeSheet('sheet_old_bag', '背包', [['1', '旧铁剑']], 0),
+      sheet_extra_old: makeSheet('sheet_extra_old', '旧任务', [['1', '隐藏旧任务']], 1),
+    };
+    const nextTemplate = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+      sheet_new: makeSheet('sheet_new', '新表', [], 1),
+    };
+    (nextTemplate.sheet_bag.sourceData as any).tableAliases = ['sheet_old_bag'];
+    h.state.tableTemplate = JSON.stringify(nextTemplate);
+    h.state.chat = [{
+      ...makeAiMsg('AI 1'),
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          compatTransitionCheckpoint: {
+            version: 1,
+            kind: 'compat_replay_transition',
+            createdAt: 1700000001000,
+            data: JSON.parse(JSON.stringify(oldData)),
+            cutoff: { messageIndex: 0, seq: 2, operationIndex: 0 },
+            scheduleSummary: {
+              sheet_old_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+              sheet_extra_old: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+            },
+            tolerances: ['unknown_operation_kind_skipped:f4_bad'],
+          },
+        },
+      },
+    }];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(oldData));
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+
+    const res = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      sheetChanges: [
+        { kind: 'introduction', sheetKey: 'sheet_new', sheetData: nextTemplate.sheet_new as any },
+      ],
+      guideData: nextTemplate as any,
+      templateSource: nextTemplate as any,
+      syncTemplateScope: false,
+      source: 'test_template_f4',
+      reason: 'r10_f4_transition_init',
+      storageMode: mode,
+    });
+    expect(res.saved).toBe(true);
+    const savedChat = saves.at(-1)!;
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.baseKind).toBe('full_checkpoint');
+    expect(cold?.data?.sheet_bag?.content.slice(1)).toEqual([['1', '旧铁剑']]);
+    expect(cold?.data?.sheet_old_bag).toBeUndefined();
+    expect(cold?.data?.sheet_new?.name).toBe('新表');
+    expect(cold?.data?.sheet_extra_old).toBeUndefined();
+
+    const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(savedChat, '');
+    expect(lifecycle.statusBySheetKey.sheet_extra_old?.status).toBe('hidden');
+    expect(lifecycle.statusBySheetKey.sheet_extra_old?.restoreSourceData?.content?.slice(1)).toEqual([['1', '隐藏旧任务']]);
+    expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', savedChat).frames)).toContain('unknown_operation_kind_skipped:f4_bad');
+  });
+});
+
+describe.each(['native', 'sqlite'] as const)('R10-2/3 重填边界与新旧表 key [%s]', mode => {
+  const saves: any[][] = [];
+  const refresh = async () => { await refreshMergedDataAndNotify_ACU(); };
+
+  function runRefill(selected: string[], allKeys: string[], label: string) {
+    let n = 0;
+    h.callCustomOpenAI.mockImplementation(async (dynamicContent?: any) => {
+      const targets: string[] = dynamicContent?.targetSheetKeys?.length ? dynamicContent.targetSheetKeys : [selected[0]];
+      const key = targets[0];
+      n += 1;
+      const edit = mode === 'sqlite'
+        ? `INSERT INTO ${key} (row_id, name) VALUES (${20 + n}, '${label}${n}');`
+        : `insertRow(${allKeys.indexOf(key)}, {"0":"${label}${n}"})`;
+      return `<tableEdit><!--\n${edit}\n--></tableEdit>`;
+    });
+    return orchestrateManualUpdate_ACU(
+      selected,
+      (indices, update, options) => processUpdatesBatch_ACU(
+        indices,
+        update,
+        options,
+        (messages, index, updateMode, silent, targets, request, progress, abort) =>
+          executeCardUpdateCore_ACU(
+            messages,
+            index,
+            false,
+            updateMode,
+            silent,
+            targets,
+            request,
+            abort ?? new AbortController(),
+            progress,
+          ),
+      ),
+      refresh,
+      { clearBeforeUpdate: true },
+    );
+  }
+
+  async function coldRead() {
+    clearLiveReplayCache_ACU();
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(saves.at(-1)!, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(replay?.baseKind).toBe('full_checkpoint');
+    return replay!.data;
+  }
+
+  function installSaveCapture() {
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => {
+      saves.push(JSON.parse(JSON.stringify(h.state.chat)));
+    });
+  }
+
+  it('场景 1A：范围前有坏记录（兼容回放），重填首层保留范围前旧行、清本层旧值并完成', async () => {
+    resetAll(mode);
+    const keys = ['sheet_bag', 'sheet_skill'];
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+      sheet_skill: makeSheet('sheet_skill', '技能', [], 1, { groupId: 2, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    const base = JSON.parse(h.state.tableTemplate);
+    base.sheet_bag.content.push(['1', 'base-bag']);
+    base.sheet_skill.content.push(['1', 'base-skill']);
+    h.state.chat = [makeAiMsg('AI 1')];
+    expect((await persistFloor({
+      targetMessageIndex: 0, afterData: base, operations: [],
+      filledSheetKeys: keys, changedSheetKeys: keys, rev: 'r10-1a-0',
+    })).saved).toBe(true);
+    // Floor 1 (before refill range): mid-bag + unknown bad op
+    h.state.chat.push({
+      ...makeAiMsg('AI 2'),
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 'r10-1a-1',
+            logEntries: [
+              {
+                seq: 1, entryId: 'mid-1a', createdAt: 1700000002000, source: 'manual_update',
+                targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'], groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', 'mid-bag'] }],
+              },
+              {
+                seq: 2, entryId: 'bad-1a', createdAt: 1700000002500, source: 'manual_update',
+                targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+                operations: [{ kind: 'corrupt_unknown_op_1a' }],
+              },
+            ],
+          },
+        },
+      },
+    });
+    // Floor 2 (refill floor): stale row + transition checkpoint
+    h.state.chat.push({
+      ...makeAiMsg('AI 3'),
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 'r10-1a-2',
+            logEntries: [
+              {
+                seq: 1, entryId: 'stale-1a', createdAt: 1700000003000, source: 'manual_update',
+                targetMessageIndex: 2, aiFloor: 3, filledSheetKeys: keys, changedSheetKeys: keys, groupKeys: [],
+                operations: [
+                  { kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '3', cells: ['3', 'stale-bag'] },
+                  { kind: 'row_upsert', sheetKey: 'sheet_skill', rowId: '2', cells: ['2', 'stale-skill'] },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    });
+    const plan = await buildCompatTransitionFixationPlan_ACU(h.state.chat, '', { allowIdentityRemaps: false });
+    if (!plan.ok) throw new Error(plan.reason);
+    applyCompatTransitionPlacementsToChat_ACU(h.state.chat, '', plan.placements);
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+    expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+    installSaveCapture();
+
+    const result = await runRefill(keys, keys, 'FRESH1A');
+    expect(result.success, result.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+    expect(result.currentTableArchiveNotice).toContain('已留备份');
+    expect(result.currentTableArchiveNotice).not.toContain('终止');
+
+    const data = await coldRead();
+    expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      'base-bag', 'mid-bag', expect.stringMatching(/^FRESH1A/),
+    ]);
+    expect(data.sheet_skill.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      'base-skill', expect.stringMatching(/^FRESH1A/),
+    ]);
+    expect(JSON.stringify(data)).not.toContain('stale-bag');
+    expect(JSON.stringify(data)).not.toContain('stale-skill');
+    expect(h.state.currentJsonTableData?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(
+      data.sheet_bag.content.slice(1).map((r: any[]) => r[1]),
+    );
+    saves.forEach((chat, i) => {
+      const exported = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', chat).frames);
+      expect(exported, `1A 第 ${i + 1} 次保存导出`).toContain('corrupt_unknown_op_1a');
+    });
+  });
+
+  it('场景 1B：多楼层部分选表重填，保留范围前旧行与未选表', async () => {
+    resetAll(mode);
+    const keys = ['sheet_bag', 'sheet_skill'];
+    h.state.settings.manualUpdateContextDepth = 2;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+      sheet_skill: makeSheet('sheet_skill', '技能', [], 1, { groupId: 2, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    const base = JSON.parse(h.state.tableTemplate);
+    base.sheet_bag.content.push(['1', 'base-bag']);
+    base.sheet_skill.content.push(['1', 'base-skill']);
+    h.state.chat = [makeAiMsg('AI 1')];
+    expect((await persistFloor({
+      targetMessageIndex: 0, afterData: base, operations: [],
+      filledSheetKeys: keys, changedSheetKeys: keys, rev: 'r10-1b-0',
+    })).saved).toBe(true);
+    h.state.chat.push(makeAiMsg('AI 2'), {
+      ...makeAiMsg('AI 3'),
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 'r10-1b-bad',
+            logEntries: [
+              {
+                seq: 1, entryId: 'stale-1b', createdAt: 1700000002000, source: 'manual_update',
+                targetMessageIndex: 2, aiFloor: 3, filledSheetKeys: keys, changedSheetKeys: keys, groupKeys: [],
+                operations: [
+                  { kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', 'stale-bag'] },
+                  { kind: 'row_upsert', sheetKey: 'sheet_skill', rowId: '2', cells: ['2', 'stale-skill'] },
+                ],
+              },
+              {
+                seq: 2, entryId: 'bad-1b', createdAt: 1700000003000, source: 'manual_update',
+                targetMessageIndex: 2, aiFloor: 3, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+                operations: [{ kind: 'bad_unknown_1b' }],
+              },
+            ],
+          },
+        },
+      },
+    });
+    const plan = await buildCompatTransitionFixationPlan_ACU(h.state.chat, '', { allowIdentityRemaps: false });
+    if (!plan.ok) throw new Error(plan.reason);
+    applyCompatTransitionPlacementsToChat_ACU(h.state.chat, '', plan.placements);
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+    installSaveCapture();
+
+    const result = await runRefill(['sheet_bag'], keys, 'FRESH1B');
+    expect(result.success, result.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+    const data = await coldRead();
+    expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      'base-bag', expect.stringMatching(/^FRESH1B/), expect.stringMatching(/^FRESH1B/),
+    ]);
+    expect(data.sheet_skill.content.slice(1).map((r: any[]) => r[1])).toEqual(['base-skill', 'stale-skill']);
+    expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames)).toContain('bad_unknown_1b');
+  });
+
+  it.each(['unanchored', 'empty_shell', 'corrupt_container'] as const)(
+    '场景 2A/2C/1C：范围前有表格记录但读不出 (%s)，保留存档旧行且不弹窗',
+    async (preRangeKind) => {
+      resetAll(mode);
+      const keys = ['sheet_bag'];
+      h.state.settings.manualUpdateContextDepth = 1;
+      h.state.settings.manualUpdateBatchSize = 1;
+      const template = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+      };
+      h.state.tableTemplate = JSON.stringify(template);
+      const transitionData = JSON.parse(h.state.tableTemplate);
+      transitionData.sheet_bag.content.push(['1', 'pre-range-bag']);
+
+      const floor0: Record<string, any> = makeAiMsg('AI 1');
+      if (preRangeKind === 'unanchored') {
+        floor0.TavernDB_ACU_IsolatedData = {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r-unanchored',
+              logEntries: [{
+                seq: 1, entryId: 'unanchored-1', createdAt: 1700000001000, source: 'manual_update',
+                targetMessageIndex: 0, aiFloor: 1, filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'], groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', 'pre-range-bag'] }],
+              }],
+            },
+          },
+        };
+      } else if (preRangeKind === 'empty_shell') {
+        floor0.TavernDB_ACU_IsolatedData = {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: [] },
+          },
+        };
+      } else {
+        floor0.TavernDB_ACU_IsolatedData = '{corrupt_container_2c';
+      }
+
+      const floor1: Record<string, any> = {
+        ...makeAiMsg('AI 2'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r-bad-2ac',
+              logEntries: [{
+                seq: 1, entryId: `bad-${preRangeKind}`, createdAt: 1700000003000, source: 'manual_update',
+                targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+                operations: [{ kind: `bad_op_${preRangeKind}` }],
+              }],
+            },
+            compatTransitionCheckpoint: {
+              version: 1,
+              kind: 'compat_replay_transition',
+              createdAt: 1700000003500,
+              data: transitionData,
+              cutoff: { messageIndex: 1, seq: 1, operationIndex: 0 },
+              scheduleSummary: { sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } },
+              tolerances: [`unknown_operation_kind_skipped:bad_op_${preRangeKind}`],
+            },
+          },
+        },
+      };
+      h.state.chat = [floor0, floor1];
+      const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+      expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+      installSaveCapture();
+
+      const result = await runRefill(keys, keys, 'FRESH2AC');
+      expect(result.success, result.error).toBe(true);
+      expect(choose).not.toHaveBeenCalled();
+      expect(result.currentTableArchiveNotice).toBeTruthy();
+      expect(result.currentTableArchiveNotice).not.toContain('终止');
+      expect(result.currentTableArchiveNotice).toMatch(/保留.*旧/);
+
+      const data = await coldRead();
+      expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual([
+        'pre-range-bag', expect.stringMatching(/^FRESH2AC/),
+      ]);
+      expect(h.state.currentJsonTableData?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(
+        data.sheet_bag.content.slice(1).map((r: any[]) => r[1]),
+      );
+      const exported = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames);
+      expect(exported).toContain(`bad_op_${preRangeKind}`);
+      if (preRangeKind === 'corrupt_container') {
+        expect(exported).toContain('{corrupt_container_2c');
+      }
+    },
+  );
+
+  it('场景 2B：范围前能读出，某表在过渡存档楼层才首次出现时不恢复该表旧行', async () => {
+    resetAll(mode);
+    const keys = ['sheet_bag', 'sheet_new'];
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const preTemplate = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', 'base-bag']], 0, { groupId: 1, batchSize: 1 }),
+    };
+    const fullTemplate = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+      sheet_new: makeSheet('sheet_new', '新表', [], 1, { groupId: 2, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(fullTemplate);
+    h.state.chat = [makeAiMsg('AI 1')];
+    expect((await persistFloor({
+      targetMessageIndex: 0, afterData: preTemplate, operations: [],
+      filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'], rev: 'r10-2b-0',
+    })).saved).toBe(true);
+
+    const transitionData = JSON.parse(h.state.tableTemplate);
+    transitionData.sheet_bag.content.push(['1', 'base-bag'], ['2', 'stale-bag']);
+    transitionData.sheet_new.content.push(['1', 'stale-new']);
+    h.state.chat.push({
+      ...makeAiMsg('AI 2'),
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 'r10-2b-bad',
+            logEntries: [{
+              seq: 1, entryId: 'bad-2b', createdAt: 1700000003000, source: 'manual_update',
+              targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+              operations: [{ kind: 'bad_op_2b' }],
+            }],
+          },
+          compatTransitionCheckpoint: {
+            version: 1,
+            kind: 'compat_replay_transition',
+            createdAt: 1700000003500,
+            data: transitionData,
+            cutoff: { messageIndex: 1, seq: 1, operationIndex: 0 },
+            scheduleSummary: {
+              sheet_bag: { lastFilledAiFloor: 2, lastChangedAiFloor: 2 },
+              sheet_new: { lastFilledAiFloor: 2, lastChangedAiFloor: 2 },
+            },
+            tolerances: ['unknown_operation_kind_skipped:bad_op_2b'],
+          },
+        },
+      },
+    });
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+    expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+    installSaveCapture();
+
+    const result = await runRefill(keys, keys, 'FRESH2B');
+    expect(result.success, result.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+
+    const data = await coldRead();
+    expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      'base-bag', expect.stringMatching(/^FRESH2B/),
+    ]);
+    expect(data.sheet_new.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      expect.stringMatching(/^FRESH2B/),
+    ]);
+    expect(JSON.stringify(data)).not.toContain('stale-new');
+    expect(JSON.stringify(data)).not.toContain('stale-bag');
+    expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames)).toContain('bad_op_2b');
+  });
+
+  it.each(['old_only', 'both_keys'] as const)(
+    '场景 3：新旧两代 key 的同名表重填 (%s)，结果单表无重复行',
+    async (keyMode) => {
+      resetAll(mode);
+      const keys = ['sheet_bag', 'sheet_skill'];
+      h.state.settings.manualUpdateContextDepth = 1;
+      h.state.settings.manualUpdateBatchSize = 1;
+      const newTemplate = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+        sheet_skill: makeSheet('sheet_skill', '技能', [], 1, { groupId: 2, batchSize: 1 }),
+      };
+      (newTemplate.sheet_bag.sourceData as any).tableAliases = ['sheet_old_bag'];
+      h.state.tableTemplate = JSON.stringify(newTemplate);
+
+      const floor0Data: Record<string, any> = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_old_bag: makeSheet('sheet_old_bag', '背包', [['1', 'old-sword']], 0, { groupId: 1, batchSize: 1 }),
+        sheet_skill: makeSheet('sheet_skill', '技能', [['1', 'base-skill']], 1, { groupId: 2, batchSize: 1 }),
+      };
+      if (keyMode === 'both_keys') {
+        floor0Data.sheet_old_bag.content.push(['2', 'dup-row']);
+        floor0Data.sheet_bag = makeSheet('sheet_bag', '背包', [['2', 'dup-row'], ['3', 'new-shield']], 0, { groupId: 1, batchSize: 1 });
+        (floor0Data.sheet_bag.sourceData as any).tableAliases = ['sheet_old_bag'];
+      }
+      h.state.chat = [{
+        ...makeAiMsg('AI 1'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r10-s3-0',
+              checkpoint: {
+                kind: 'full',
+                createdAt: 1700000001000,
+                reason: 'init',
+                data: floor0Data,
+                scheduleSummary: {
+                  sheet_old_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+                  ...(keyMode === 'both_keys' ? { sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } } : {}),
+                  sheet_skill: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+                },
+              },
+              logEntries: [],
+            },
+          },
+        },
+      }];
+
+      const transitionData = JSON.parse(h.state.tableTemplate);
+      transitionData.sheet_bag.content.push(
+        ['1', 'old-sword'],
+        ...(keyMode === 'both_keys' ? [['2', 'dup-row'], ['3', 'new-shield']] : []),
+        ['9', 'stale-bag'],
+      );
+      transitionData.sheet_skill.content.push(['1', 'base-skill'], ['9', 'stale-skill']);
+      h.state.chat.push({
+        ...makeAiMsg('AI 2'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r10-s3-bad',
+              logEntries: [{
+                seq: 1, entryId: `bad-s3-${keyMode}`, createdAt: 1700000003000, source: 'manual_update',
+                targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+                operations: [{ kind: `bad_op_s3_${keyMode}` }],
+              }],
+            },
+            compatTransitionCheckpoint: {
+              version: 1,
+              kind: 'compat_replay_transition',
+              createdAt: 1700000003500,
+              data: transitionData,
+              cutoff: { messageIndex: 1, seq: 1, operationIndex: 0 },
+              scheduleSummary: {
+                sheet_bag: { lastFilledAiFloor: 2, lastChangedAiFloor: 2 },
+                sheet_skill: { lastFilledAiFloor: 2, lastChangedAiFloor: 2 },
+              },
+              tolerances: [`unknown_operation_kind_skipped:bad_op_s3_${keyMode}`],
+            },
+          },
+        },
+      });
+
+      const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+      expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+      installSaveCapture();
+
+      const result = await runRefill(keys, keys, 'FRESH3');
+      expect(result.success, result.error).toBe(true);
+      expect(choose).not.toHaveBeenCalled();
+
+      const data = await coldRead();
+      const bagKeys = Object.keys(data).filter(k => k.startsWith('sheet_') && data[k]?.name === '背包');
+      expect(bagKeys).toEqual(['sheet_bag']);
+      expect(data.sheet_bag.uid).toBe('sheet_bag');
+      expect(data.sheet_old_bag).toBeUndefined();
+      const bagRows = data.sheet_bag.content.slice(1);
+      const bagRowIds = bagRows.map((r: any[]) => String(r[0]));
+      expect(new Set(bagRowIds).size).toBe(bagRowIds.length);
+      const expectedBagNames = keyMode === 'both_keys'
+        ? ['old-sword', 'dup-row', 'new-shield', expect.stringMatching(/^FRESH3/)]
+        : ['old-sword', expect.stringMatching(/^FRESH3/)];
+      expect(bagRows.map((r: any[]) => r[1])).toEqual(expectedBagNames);
+      expect(data.sheet_skill.content.slice(1).map((r: any[]) => r[1])).toEqual([
+        'base-skill', expect.stringMatching(/^FRESH3/),
+      ]);
+      expect(JSON.stringify(data)).not.toContain('stale-bag');
+      expect(JSON.stringify(data)).not.toContain('stale-skill');
+      expect(h.state.currentJsonTableData?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(
+        bagRows.map((r: any[]) => r[1]),
+      );
+      expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames)).toContain(`bad_op_s3_${keyMode}`);
+    },
+  );
+
+  it.each(['partial', 'all'] as const)(
+    'R10-F1 多楼层范围 + 范围前读不出 + 存档在非首楼 (%s)，冷回放不丢选中表与未选表',
+    async (selectionMode) => {
+      resetAll(mode);
+      const keys = ['sheet_bag', 'sheet_skill'];
+      h.state.settings.manualUpdateContextDepth = 2;
+      h.state.settings.manualUpdateBatchSize = 1;
+      const template = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+        sheet_skill: makeSheet('sheet_skill', '技能', [], 1, { groupId: 2, batchSize: 1 }),
+      };
+      h.state.tableTemplate = JSON.stringify(template);
+      const transitionData = JSON.parse(h.state.tableTemplate);
+      transitionData.sheet_bag.content.push(['1', 'pre-bag']);
+      transitionData.sheet_skill.content.push(['1', 'pre-skill']);
+
+      const badOp = `bad_f1_${selectionMode}`;
+      h.state.chat = [
+        {
+          ...makeAiMsg('AI 1'),
+          TavernDB_ACU_IsolatedData: {
+            '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [] } },
+          },
+        },
+        makeAiMsg('AI 2'),
+        {
+          ...makeAiMsg('AI 3'),
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                headRevision: `r-f1-${selectionMode}`,
+                logEntries: [{
+                  seq: 1, entryId: `e-f1-${selectionMode}`, createdAt: 1700000003000, source: 'manual_update',
+                  targetMessageIndex: 2, aiFloor: 3, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+                  operations: [{ kind: badOp }],
+                }],
+              },
+              compatTransitionCheckpoint: {
+                version: 1,
+                kind: 'compat_replay_transition',
+                createdAt: 1700000003500,
+                data: transitionData,
+                cutoff: { messageIndex: 2, seq: 1, operationIndex: 0 },
+                scheduleSummary: {
+                  sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+                  sheet_skill: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+                },
+                tolerances: [`unknown_operation_kind_skipped:${badOp}`],
+              },
+            },
+          },
+        },
+      ];
+      const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+      expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+      installSaveCapture();
+
+      const selected = selectionMode === 'partial' ? ['sheet_bag'] : keys;
+      const result = await runRefill(selected, keys, 'FRESHF1');
+      expect(result.success, result.error).toBe(true);
+      expect(choose).not.toHaveBeenCalled();
+      expect(result.currentTableArchiveNotice).toMatch(/保留.*旧/);
+      expect(result.currentTableArchiveNotice).not.toContain('终止');
+
+      const data = await coldRead();
+      expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual([
+        'pre-bag', expect.stringMatching(/^FRESHF1/), expect.stringMatching(/^FRESHF1/),
+      ]);
+      if (selectionMode === 'partial') {
+        expect(data.sheet_skill.content.slice(1).map((r: any[]) => r[1])).toEqual(['pre-skill']);
+      } else {
+        expect(data.sheet_skill.content.slice(1).map((r: any[]) => r[1])).toEqual([
+          'pre-skill', expect.stringMatching(/^FRESHF1/), expect.stringMatching(/^FRESHF1/),
+        ]);
+      }
+      expect(h.state.currentJsonTableData?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(
+        data.sheet_bag.content.slice(1).map((r: any[]) => r[1]),
+      );
+      expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames)).toContain(badOp);
+    },
+  );
+
+  it('R10-F2 清理范围含乱序索引与用户消息下标：不写到用户消息、不因乱序删掉刚写回的旧行', async () => {
+    resetAll(mode);
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    const archiveData = JSON.parse(h.state.tableTemplate);
+    archiveData.sheet_bag.content.push(['1', 'pre-bag']);
+
+    h.state.chat = [
+      {
+        ...makeAiMsg('AI 1'),
+        TavernDB_ACU_IsolatedData: {
+          '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [] } },
+        },
+      },
+      { is_user: true, mes: 'User between' },
+      makeAiMsg('AI 2'),
+      {
+        ...makeAiMsg('AI 3'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r-f2',
+              checkpoint: {
+                kind: 'full',
+                createdAt: 1700000004000,
+                reason: 'manual',
+                archiveProvenance: { version: 1, kind: 'current_table_archive' },
+                data: archiveData,
+              },
+              logEntries: [],
+            },
+            recoveryBackup: {
+              version: 1,
+              createdAt: 1700000004000,
+              recoveryKind: 'current_table_archive',
+              sourceMessageIndex: 3,
+              compatTransitionCheckpoint: {
+                version: 1,
+                kind: 'compat_replay_transition',
+                createdAt: 1700000003500,
+                data: archiveData,
+                cutoff: { messageIndex: 3, seq: 1, operationIndex: 0 },
+                tolerances: ['unknown_operation_kind_skipped:bad_f2'],
+              },
+            },
+          },
+        },
+      },
+    ];
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(archiveData));
+    installSaveCapture();
+
+    await clearManualRefillSheetDataInRange_ACU([1, 3, 2], ['sheet_bag']);
+    expect(saves.length).toBe(1);
+    const savedChat = saves[0];
+    expect(savedChat[1].TavernDB_ACU_IsolatedData).toBeUndefined();
+    const data = await coldRead();
+    expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual(['pre-bag']);
+  });
+
+  it('R10-F3 三层批大小 1 重填：mergeBaseMaxMessageIndex 仅作下界，第二、三批能读到前批刚写入的行', async () => {
+    resetAll(mode);
+    const keys = ['sheet_bag'];
+    h.state.settings.manualUpdateContextDepth = 3;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    const transitionData = JSON.parse(h.state.tableTemplate);
+    transitionData.sheet_bag.content.push(['1', 'pre-bag']);
+
+    h.state.chat = [
+      {
+        ...makeAiMsg('AI 1'),
+        TavernDB_ACU_IsolatedData: {
+          '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [] } },
+        },
+      },
+      makeAiMsg('AI 2'),
+      makeAiMsg('AI 3'),
+      {
+        ...makeAiMsg('AI 4'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r-f3',
+              logEntries: [{
+                seq: 1, entryId: 'e-f3', createdAt: 1700000003000, source: 'manual_update',
+                targetMessageIndex: 3, aiFloor: 4, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+                operations: [{ kind: 'bad_f3_op' }],
+              }],
+            },
+            compatTransitionCheckpoint: {
+              version: 1,
+              kind: 'compat_replay_transition',
+              createdAt: 1700000003500,
+              data: transitionData,
+              cutoff: { messageIndex: 3, seq: 1, operationIndex: 0 },
+              scheduleSummary: { sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } },
+              tolerances: ['unknown_operation_kind_skipped:bad_f3_op'],
+            },
+          },
+        },
+      },
+    ];
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+    installSaveCapture();
+
+    const result = await runRefill(keys, keys, 'FRESHF3');
+    expect(result.success, result.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+
+    const data = await coldRead();
+    expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      'pre-bag', 'FRESHF31', 'FRESHF32', 'FRESHF33',
+    ]);
+    // 核对逐批持久化保存副本：第二批提交时已含第一批行，第三批提交时已含前两批行
+    const progressiveSnapshots: string[][] = [];
+    for (const saved of saves) {
+      clearLiveReplayCache_ACU();
+      const replay = await loadTableStateFromFramesV2Detailed_ACU(saved, '', {
+        updateRuntimeState: false,
+        skipSnapshotCache: true,
+        compatibilityMode: 'disabled',
+      });
+      if (replay?.baseKind === 'full_checkpoint') {
+        const names = replay.data.sheet_bag?.content.slice(1).map((r: any[]) => r[1]) || [];
+        if (names.length > 1) progressiveSnapshots.push(names);
+      }
+    }
+    expect(progressiveSnapshots).toContainEqual(['pre-bag', 'FRESHF31']);
+    expect(progressiveSnapshots).toContainEqual(['pre-bag', 'FRESHF31', 'FRESHF32']);
+    expect(progressiveSnapshots).toContainEqual(['pre-bag', 'FRESHF31', 'FRESHF32', 'FRESHF33']);
+  });
+
+  it('R10-F7 V7 原定义 1C：范围前楼 0 checkpoint.data 损坏为字符串，重填保留旧行且不弹窗', async () => {
+    resetAll(mode);
+    const keys = ['sheet_bag'];
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    const transitionData = JSON.parse(h.state.tableTemplate);
+    transitionData.sheet_bag.content.push(['1', 'pre-1c-bag']);
+
+    h.state.chat = [
+      {
+        ...makeAiMsg('AI 1'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r-1c-corrupt',
+              checkpoint: {
+                kind: 'full',
+                createdAt: 1700000001000,
+                reason: 'init',
+                data: 'corrupt_checkpoint_data_string_1c',
+              },
+              logEntries: [],
+            },
+          },
+        },
+      },
+      {
+        ...makeAiMsg('AI 2'),
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              headRevision: 'r-1c-bad',
+              logEntries: [{
+                seq: 1, entryId: 'e-1c-str', createdAt: 1700000003000, source: 'manual_update',
+                targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+                operations: [{ kind: 'bad_op_1c_str' }],
+              }],
+            },
+            compatTransitionCheckpoint: {
+              version: 1,
+              kind: 'compat_replay_transition',
+              createdAt: 1700000003500,
+              data: transitionData,
+              cutoff: { messageIndex: 1, seq: 1, operationIndex: 0 },
+              scheduleSummary: { sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } },
+              tolerances: ['unknown_operation_kind_skipped:bad_op_1c_str'],
+            },
+          },
+        },
+      },
+    ];
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+    expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+    installSaveCapture();
+
+    const result = await runRefill(keys, keys, 'FRESH1C');
+    expect(result.success, result.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+    expect(result.currentTableArchiveNotice).toMatch(/保留.*旧/);
+    expect(result.currentTableArchiveNotice).not.toContain('终止');
+
+    const data = await coldRead();
+    expect(data.sheet_bag.content.slice(1).map((r: any[]) => r[1])).toEqual([
+      'pre-1c-bag', expect.stringMatching(/^FRESH1C/),
+    ]);
+    expect(h.state.currentJsonTableData?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(
+      data.sheet_bag.content.slice(1).map((r: any[]) => r[1]),
+    );
+    const exported = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames);
+    expect(exported).toContain('corrupt_checkpoint_data_string_1c');
+    expect(exported).toContain('bad_op_1c_str');
   });
 });
 
