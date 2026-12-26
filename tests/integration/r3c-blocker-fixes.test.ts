@@ -220,8 +220,8 @@ import {
   executeAutoFillStagingGroups_ACU,
   orchestrateManualCatchUp_ACU,
   processGroupedRuntimeChunk_ACU,
-  processUpdates_ACU,
 } from '../../src/service/table/update-orchestrator';
+import { processUpdates_ACU } from '../../src/presentation/triggers/update-process';
 import {
   buildAutoUpdatePlan_ACU,
   executeAutoUpdatePlan_ACU,
@@ -640,5 +640,143 @@ describe('R3C 阻断 1：暂存段撞号与汇合保护', () => {
       ['30', '不撞号AI古剑'],
       ['1', '后续手动红药'],
     ]);
+  });
+});
+
+describe('R3C 阻断 3：SQLite 普通自动填表与 executeCardUpdateCore_ACU 撞号', () => {
+  it('SQLite 普通自动填表（生产接线走 processUpdates_ACU → executeCardUpdateCore_ACU）：早批 AI 新增与晚楼手动 row_id=1 不撞号，两行都保留', async () => {
+    resetAll('sqlite', 1);
+    const tpl = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { batchSize: 1 }),
+    };
+    const d0 = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { batchSize: 1 }),
+    };
+    const d2 = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '晚楼手动红药']], 0, { batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(tpl);
+    h.state.chat = [
+      makeAiMsg('AI 1 初始空存档'),
+      makeAiMsg('AI 2 早批待填'),
+      makeAiMsg('AI 3 晚楼手动新增 row_id=1'),
+    ];
+    setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+      reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+    });
+    expect((await persistFloor({
+      targetMessageIndex: 0,
+      afterData: d0,
+      operations: [],
+      filledSheetKeys: ['sheet_bag'],
+      changedSheetKeys: ['sheet_bag'],
+      rev: 'b3-sql-0',
+    })).saved).toBe(true);
+    expect((await persistFloor({
+      targetMessageIndex: 2,
+      afterData: d2,
+      operations: [{
+        kind: 'sql_sheet_batch',
+        sheetKey: 'sheet_bag',
+        tableName: 'sheet_bag',
+        statements: ["INSERT INTO sheet_bag (row_id, name) VALUES (1, '晚楼手动红药')"],
+      }],
+      filledSheetKeys: [],
+      changedSheetKeys: ['sheet_bag'],
+      rev: 'b3-sql-2',
+      source: 'manual_crud',
+    })).saved).toBe(true);
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(d2));
+    clearLiveReplayCache_ACU();
+    await initStorageProvider();
+    await reloadStorageProvider();
+
+    let callIdx = 0;
+    h.callCustomOpenAI.mockImplementation(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return "<tableEdit><!--\nINSERT INTO sheet_bag (name) VALUES ('早批AI古剑');\n--></tableEdit>";
+      }
+      return '<tableEdit><!--\n--></tableEdit>';
+    });
+
+    const { autoRes, coldData, coldErr } = await runAutoFillProductionWiring();
+    expect(autoRes.success).toBe(true);
+    expect(coldErr).toBeNull();
+    const rows = coldData?.sheet_bag?.content?.slice(1) || [];
+    const names = rows.map((r: any[]) => r[1]);
+    expect(names).toContain('早批AI古剑');
+    expect(names).toContain('晚楼手动红药');
+    expect(rows.length).toBe(2);
+    expect(new Set(rows.map((r: any[]) => String(r[0]))).size).toBe(2);
+  });
+
+  it('Native processUpdates_ACU → executeCardUpdateCore_ACU 非 SQL 分支：早批 AI 新增与晚楼手动 row_id=1 不撞号，两行都保留', async () => {
+    resetAll('native', 1);
+    const tpl = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { batchSize: 1 }),
+    };
+    const d0 = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { batchSize: 1 }),
+    };
+    const d2 = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '晚楼手动红药']], 0, { batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(tpl);
+    h.state.chat = [
+      makeAiMsg('AI 1 初始空存档'),
+      makeAiMsg('AI 2 早批待填'),
+      makeAiMsg('AI 3 晚楼手动新增 row_id=1'),
+    ];
+    setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+      reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+    });
+    expect((await persistFloor({
+      targetMessageIndex: 0,
+      afterData: d0,
+      operations: [],
+      filledSheetKeys: ['sheet_bag'],
+      changedSheetKeys: ['sheet_bag'],
+      rev: 'b3-nat-0',
+    })).saved).toBe(true);
+    expect((await persistFloor({
+      targetMessageIndex: 2,
+      afterData: d2,
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', '晚楼手动红药'] }],
+      filledSheetKeys: [],
+      changedSheetKeys: ['sheet_bag'],
+      rev: 'b3-nat-2',
+      source: 'manual_crud',
+    })).saved).toBe(true);
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(d2));
+    clearLiveReplayCache_ACU();
+
+    let callIdx = 0;
+    h.callCustomOpenAI.mockImplementation(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return '<tableEdit><!--\ninsertRow(0, {"0": "早批AI古剑"})\n--></tableEdit>';
+      }
+      return '<tableEdit><!--\n--></tableEdit>';
+    });
+
+    const batchRes = await processUpdates_ACU([1, 2], 'auto_standard', {
+      targetSheetKeys: ['sheet_bag'],
+      batchSize: 1,
+    });
+    expect(batchRes.success).toBe(true);
+    const cold = await coldReplayStrict();
+    const rows = cold?.data?.sheet_bag?.content?.slice(1) || [];
+    const names = rows.map((r: any[]) => r[1]);
+    expect(names).toContain('早批AI古剑');
+    expect(names).toContain('晚楼手动红药');
+    expect(rows.length).toBe(2);
+    expect(new Set(rows.map((r: any[]) => String(r[0]))).size).toBe(2);
   });
 });

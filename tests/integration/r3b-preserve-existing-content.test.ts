@@ -231,8 +231,8 @@ import {
   executeAutoFillStagingGroups_ACU,
   orchestrateManualCatchUp_ACU,
   processGroupedRuntimeChunk_ACU,
-  processUpdates_ACU,
 } from '../../src/service/table/update-orchestrator';
+import { processUpdates_ACU } from '../../src/presentation/triggers/update-process';
 import {
   buildAutoUpdatePlan_ACU,
   executeAutoUpdatePlan_ACU,
@@ -392,9 +392,14 @@ async function runCatchUp(targetKeys: string[], choiceValue: string | null = nul
 
 async function runAutoFillRealEntry() {
   const plan = buildAutoUpdatePlan_ACU(h.state.chat, h.state.currentJsonTableData!, h.state.settings, '');
+  const useGroupedAutoUpdates = h.state.storageMode !== 'sqlite';
   const autoRes = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
     processUpdates: (indices, updateMode, opts) => processUpdates_ACU(indices, updateMode, opts),
-    processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
+    ...(useGroupedAutoUpdates
+      ? {
+          processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
+        }
+      : {}),
     processStagingGroupedUpdates: (groups, updateMode, opts) => executeAutoFillStagingGroups_ACU(groups, updateMode, {
       ...opts,
       boundary: plan.boundary,

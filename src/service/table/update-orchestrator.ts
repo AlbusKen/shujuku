@@ -4697,6 +4697,21 @@ export async function executeCardUpdateCore_ACU(
                 const aiResponse = collectResult.aiResponse;
 
                 const isSqlTableEdit = isSqliteMode() && typeof collectResult.tableEditText === 'string' && isSqlContent(collectResult.tableEditText);
+                const reservedTargetSheetKeys = Array.isArray(targetSheetKeys) && targetSheetKeys.length > 0
+                    ? targetSheetKeys
+                    : getSortedSheetKeys_ACU(rawBaseSnapshot);
+                const futureReservedRowIdsBySheetKey = (
+                    !isImportMode
+                    && !admissionContext?.skipWriteTargetAdmission
+                    && hasV2StateMutationsAfterMessageIndex_ACU(readChat() || [], executionScope.isolationKey, saveTargetIndex)
+                )
+                    ? await collectFutureReservedRowIdsBySheetKey_ACU(
+                        readChat() || [],
+                        executionScope.isolationKey,
+                        saveTargetIndex,
+                        reservedTargetSheetKeys,
+                    )
+                    : undefined;
 
                 if (isSqlTableEdit) {
                     const writeSet = Array.isArray(targetSheetKeys) && targetSheetKeys.length > 0
@@ -4735,19 +4750,25 @@ export async function executeCardUpdateCore_ACU(
                                 ? { fallbackData: rawBaseSnapshot as TableDataObject_ACU }
                                 : {}),
                         };
+                        const effectiveSqlApplyScope = (attemptSqlApplyScope && futureReservedRowIdsBySheetKey && futureReservedRowIdsBySheetKey.size > 0)
+                            ? { ...attemptSqlApplyScope }
+                            : attemptSqlApplyScope;
+                        if (effectiveSqlApplyScope && futureReservedRowIdsBySheetKey && futureReservedRowIdsBySheetKey.size > 0) {
+                            attachSqlScopeReservedRowIdsBySheetKey_ACU(effectiveSqlApplyScope, futureReservedRowIdsBySheetKey);
+                        }
                         let parseResult: any;
                         try {
                             parseResult = hasRecoverable
                                 ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU!(
                                     [collectResult.tableEditText || ''],
                                     updateMode,
-                                    attemptSqlApplyScope,
+                                    effectiveSqlApplyScope,
                                     recoveryOptions,
                                 )
                                 : provider.applyEditsWithSystemRowIds!(
                                     [collectResult.tableEditText || ''],
                                     updateMode,
-                                    attemptSqlApplyScope,
+                                    effectiveSqlApplyScope,
                                 );
                         } catch (error: any) {
                             if (
@@ -4930,6 +4951,10 @@ export async function executeCardUpdateCore_ACU(
 
                     if (!parseSuccess) {
                         return { success: false, error: sanitizeRetryFeedback_ACU(parseResult?.error || '解析或应用AI更新时出错'), errorCategory: 'model' as const };
+                    }
+
+                    if (futureReservedRowIdsBySheetKey && futureReservedRowIdsBySheetKey.size > 0) {
+                        remapNewlyInsertedCollidingRowIds_ACU(rawBaseSnapshot, workingTableData, futureReservedRowIdsBySheetKey);
                     }
 
                     applySpecialIndexSequenceToSummaryTables_ACU(workingTableData);
