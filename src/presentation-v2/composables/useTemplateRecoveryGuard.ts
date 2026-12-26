@@ -13,10 +13,8 @@ import {
   commitPreparedV2Recovery_ACU,
   createV2HistoryRewriteState_ACU,
   decoratePostRewriteFailureError_ACU,
-  evaluateRecoveryBackupRestoreEligibility_ACU,
   flushCurrentTableArchiveSuccessNotice_ACU,
   formatCurrentTableArchiveBlockedMessage_ACU,
-  hasAnyBlockingRecoveryBackup_ACU,
   prepareV2Recovery_ACU,
   requiresUserConfirmationForInPlaceV2Recovery_ACU,
   tryAutoEstablishCurrentTableArchive_ACU,
@@ -251,46 +249,6 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
     return notifyScopeSwitched(false);
   }
   if (validation.success) {
-    // 正常聊天不触发扫描、不弹新弹窗；仅当当前表格为空且留有带数据/不可安全还原的旧备份时，
-    // 才经由 K3B 选择流程询问（还原旧备份 / 全部从空白开始 / 取消）。
-    const liveChat = getChatArray_ACU();
-    if (!rewriteState.rewriteUsed && hasAnyBlockingRecoveryBackup_ACU(liveChat, scopeBefore.isolationKey)) {
-      const backupEligibility = evaluateRecoveryBackupRestoreEligibility_ACU(liveChat, scopeBefore.isolationKey);
-      if (backupEligibility.hasAnyBackupEvidence && backupEligibility.blockedReasonCode !== 'existing_active_base') {
-        const choiceResult = await runUnreadableRecoveryChoiceFlow_ACU({
-          actionText,
-          isolationKey: scopeBefore.isolationKey,
-          scopeBefore,
-          rewriteState,
-          runtimeTableData: resolveRuntimeTableDataForArchiveGuard_ACU(options?.runtimeTableData),
-          extraTableData: guideData,
-          templateSheetDefinitions: extractTemplateSheetDefinitionsForChoice_ACU(guideData),
-          showOutcomeFeedback: true,
-          dialogStore,
-          toastStore: toast,
-        });
-        if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
-          return notifyScopeSwitched(choiceResult.status === 'committed' || (choiceResult.status === 'stopped' && choiceResult.committedToOriginalChat));
-        }
-        if (choiceResult.status === 'committed') {
-          return { success: true, dataWasReset: choiceResult.dataWasReset };
-        }
-        if (choiceResult.status === 'cancelled' || choiceResult.status === 'stopped') {
-          return { success: false, dataWasReset: false };
-        }
-        if (choiceResult.status === 'error_fallback') {
-          await dialogStore.confirm({
-            title: `无法安全执行${actionText}`,
-            message: `检测到当前表格为空且留有旧备份，但选择流程发生异常（${choiceResult.error}），已停止「${actionText}」且未改动原记录。\n建议：请先到「数据管理」页点击「导出原始数据帧备份」保留现场。`,
-            dangerMessage: '原记录已完整保留，未执行写入。',
-            confirmLabel: '知道了',
-            cancelLabel: '关闭',
-            confirmVariant: 'primary',
-          });
-          return { success: false, dataWasReset: false };
-        }
-      }
-    }
     return { success: true, dataWasReset: false };
   }
 

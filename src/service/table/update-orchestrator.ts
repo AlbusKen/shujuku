@@ -5143,13 +5143,19 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
             error: '追平前检测到结构损坏的零根 V2 历史记录且缺少检查点锚点，无法直接写入。',
         };
     }
-    // 表格为空且只剩带数据或不可还原旧备份（含模板空根阻挡旧备份）：转入受阻选择流程（三选一/二选一）。
-    if (hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey)) {
+    // 零根且非正常模板降级空壳（基线原本就会失败）但留有旧备份时，转入受阻选择流程提供出路；
+    // 已有模板空根（hasCheckpoint=true）或正常模板降级空壳在基线本就能继续追平，不再因旧备份多弹三选一。
+    if (!hasCheckpoint
+        && hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey)
+        && !isDemotedTemplateOnlyEmptyShellChatV2_ACU(chat, isolationKey, {
+            enabled: Boolean(settings_ACU?.dataIsolationEnabled),
+            code: String(settings_ACU?.dataIsolationCode || ''),
+        })) {
         const backupEligibility = evaluateRecoveryBackupRestoreEligibility_ACU(chat, isolationKey);
         if (backupEligibility.hasAnyBackupEvidence && backupEligibility.blockedReasonCode !== 'existing_active_base') {
             return {
                 ok: false,
-                error: '追平前检测到当前表格为空且留有旧备份，需由用户选择处理方式。',
+                error: '追平前检测到当前聊天无完整存档点且留有旧备份，需由用户选择处理方式。',
             };
         }
     }
