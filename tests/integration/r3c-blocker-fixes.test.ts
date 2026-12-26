@@ -220,6 +220,7 @@ import {
 import {
   executeAutoFillStagingGroups_ACU,
   orchestrateManualCatchUp_ACU,
+  orchestrateManualUpdate_ACU,
   processGroupedRuntimeChunk_ACU,
 } from '../../src/service/table/update-orchestrator';
 import { processUpdates_ACU } from '../../src/presentation/triggers/update-process';
@@ -1153,4 +1154,604 @@ describe('R3C 阻断 4：坏日志裁剪与兼容保留', () => {
     const names = (replayed?.data?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
     expect(names).toEqual(['铁剑', '手动保留盾']);
   });
+});
+
+describe('R3C 阻断 2：存档内容判断、列对齐汇合与手动重填回归', () => {
+  it('detectPreBoundaryCheckpointConflicts_ACU & hasBoundaryExistingRowsConflict_ACU：无法可靠对齐的表头变更按已有内容处理', () => {
+    // 删列或无别名的未知列名改名 -> 无法可靠对齐，必须按已有内容处理避免覆盖
+    const oldSheet = makeSheet('sheet_bag', '背包', [['1', '铁剑', '2']], 0, {
+      headers: ['row_id', '名称', '数量'],
+      ddl: 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT,\n  qty TEXT\n);',
+    });
+    const renamedUnknownColSheet = makeSheet('sheet_bag', '背包', [['1', '铁剑', '2']], 0, {
+      headers: ['row_id', '名称', '完全未知新列名'],
+      ddl: 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT,\n  unknown_col TEXT\n);',
+    });
+    expect(hasBoundaryExistingRowsConflict_ACU(oldSheet, renamedUnknownColSheet)).toBe(true);
+  });
+
+  for (const mode of ['native', 'sqlite'] as const) {
+    it(`2.1 存档只有模板种子行 (${mode})：照常补填存档前楼层，写盘冷回放通过`, async () => {
+      resetAll(mode, 1);
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '模板种子剑']], 1, { batchSize: 1 }),
+      };
+      const fullWithSeedOnly = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '模板种子剑']], 1, { batchSize: 1 }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [
+        makeAiMsg('AI 1 存档前待补'),
+        makeAiMsg('AI 2 完整存档（背包仅含模板种子行）'),
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 1,
+        afterData: fullWithSeedOnly,
+        operations: [],
+        filledSheetKeys: ['sheet_status'],
+        changedSheetKeys: ['sheet_status'],
+        rev: 'b2-seed-1',
+      })).saved).toBe(true);
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(fullWithSeedOnly));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+
+      let callIdx = 0;
+      h.callCustomOpenAI.mockImplementation(async () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return mode === 'sqlite'
+            ? "<tableEdit><!--\nINSERT INTO sheet_bag (name) VALUES ('补填AI法杖');\n--></tableEdit>"
+            : '<tableEdit><!--\ninsertRow(1, {"0": "补填AI法杖"})\n--></tableEdit>';
+        }
+        return '<tableEdit><!--\n--></tableEdit>';
+      });
+
+      const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag']);
+      expect(dialogs).toHaveLength(0);
+      expect(res.success).toBe(true);
+      expect(coldErr).toBeNull();
+      // 存档前楼层必须被补填（非跳过），AI 产出的行落盘且冷回放一致
+      expect(callIdx).toBeGreaterThanOrEqual(2);
+      const names = (coldData?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
+      expect(names).toContain('补填AI法杖');
+    });
+
+    it(`2.2 改表加空列 (${mode})：照常补填存档前楼层，汇合后保留新列头/DDL/行数据`, async () => {
+      resetAll(mode, 1);
+      const oldDdl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT -- 数量\n);';
+      const newDdl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT, -- 数量\n  note TEXT -- 备注\n);';
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1, {
+          batchSize: 1, headers: ['row_id', '名称', '数量', '备注'], ddl: newDdl,
+        }),
+      };
+      const d0Old = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑', '1']], 1, {
+          batchSize: 1, headers: ['row_id', '名称', '数量'], ddl: oldDdl,
+        }),
+      };
+      const d2NewColEmpty = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑', '1', '']], 1, {
+          batchSize: 1, headers: ['row_id', '名称', '数量', '备注'], ddl: newDdl,
+        }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [
+        makeAiMsg('AI 1 旧结构已填'),
+        makeAiMsg('AI 2 存档前待补'),
+        makeAiMsg('AI 3 完整存档（加空列「备注」）'),
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 0,
+        afterData: d0Old,
+        operations: [],
+        filledSheetKeys: ['sheet_status', 'sheet_bag'],
+        changedSheetKeys: ['sheet_status', 'sheet_bag'],
+        rev: 'b2-addcol-0',
+      })).saved).toBe(true);
+      // 在消息 2 放一个新结构完整存档（由改表/换模板产生），并降级消息 0 为历史回退基底
+      const oldFrame0 = h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
+      oldFrame0.logEntries = [{
+        seq: 1,
+        entryId: 'demoted-0',
+        commitRevision: oldFrame0.headRevision,
+        createdAt: 10,
+        source: 'auto_fill',
+        targetMessageIndex: 0,
+        aiFloor: 1,
+        filledSheetKeys: ['sheet_status', 'sheet_bag'],
+        changedSheetKeys: ['sheet_status', 'sheet_bag'],
+        operations: [{ kind: 'data_replace', reason: 'checkpoint_fallback', data: JSON.parse(JSON.stringify(d0Old)) }],
+      }];
+      delete oldFrame0.checkpoint;
+      h.state.chat[2].TavernDB_ACU_IsolatedData = {
+        '': {
+          storageVersion: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 'b2-addcol-2',
+            checkpoint: {
+              kind: 'full',
+              createdAt: 20,
+              reason: 'manual',
+              data: JSON.parse(JSON.stringify(d2NewColEmpty)),
+              scheduleSummary: { sheet_status: { lastCompletedAiFloor: 3 }, sheet_bag: { lastCompletedAiFloor: 1 } },
+              event: { filledSheetKeys: ['sheet_status'], changedSheetKeys: [] },
+            },
+            logEntries: [],
+          },
+        },
+      };
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(d2NewColEmpty));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+
+      let callIdx = 0;
+      h.callCustomOpenAI.mockImplementation(async () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return mode === 'sqlite'
+            ? "<tableEdit><!--\nINSERT INTO sheet_bag (name, qty) VALUES ('存档前AI盾', '2');\n--></tableEdit>"
+            : '<tableEdit><!--\ninsertRow(1, {"0": "存档前AI盾", "1": "2"})\n--></tableEdit>';
+        }
+        return '<tableEdit><!--\n--></tableEdit>';
+      });
+
+      const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag']);
+      expect(dialogs).toHaveLength(0);
+      expect(res.success).toBe(true);
+      expect(coldErr).toBeNull();
+      // 存档前 AI 2 必须被补填（未误跳过）
+      expect(callIdx).toBeGreaterThanOrEqual(2);
+      // 汇合后必须保留新列头「备注」，不得盖回 3 列旧结构
+      expect(coldData?.sheet_bag?.content?.[0]).toEqual(['row_id', '名称', '数量', '备注']);
+      const rows = coldData?.sheet_bag?.content?.slice(1) || [];
+      expect(rows).toEqual(expect.arrayContaining([
+        ['1', '铁剑', '1', ''],
+        expect.arrayContaining(['存档前AI盾', '2', '']),
+      ]));
+      expect(rows.every((r: any[]) => r.length === 4)).toBe(true);
+    });
+
+    it(`2.3 改表加有值的列 (${mode})：识别为已有新内容，跳过存档前楼层并保留该列值`, async () => {
+      resetAll(mode, 1);
+      const oldDdl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT -- 数量\n);';
+      const newDdl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT, -- 数量\n  note TEXT -- 备注\n);';
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1, {
+          batchSize: 1, headers: ['row_id', '名称', '数量', '备注'], ddl: newDdl,
+        }),
+      };
+      const d0Old = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑', '1']], 1, {
+          batchSize: 1, headers: ['row_id', '名称', '数量'], ddl: oldDdl,
+        }),
+      };
+      const d2NewColFilled = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑', '1', '祖传神器']], 1, {
+          batchSize: 1, headers: ['row_id', '名称', '数量', '备注'], ddl: newDdl,
+        }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [
+        makeAiMsg('AI 1 旧结构已填'),
+        makeAiMsg('AI 2 存档前待补'),
+        makeAiMsg('AI 3 完整存档（加列并填写备注）'),
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 0,
+        afterData: d0Old,
+        operations: [],
+        filledSheetKeys: ['sheet_status', 'sheet_bag'],
+        changedSheetKeys: ['sheet_status', 'sheet_bag'],
+        rev: 'b2-addcolval-0',
+      })).saved).toBe(true);
+      const oldFrame0 = h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
+      oldFrame0.logEntries = [{
+        seq: 1,
+        entryId: 'demoted-0',
+        commitRevision: oldFrame0.headRevision,
+        createdAt: 10,
+        source: 'auto_fill',
+        targetMessageIndex: 0,
+        aiFloor: 1,
+        filledSheetKeys: ['sheet_status', 'sheet_bag'],
+        changedSheetKeys: ['sheet_status', 'sheet_bag'],
+        operations: [{ kind: 'data_replace', reason: 'checkpoint_fallback', data: JSON.parse(JSON.stringify(d0Old)) }],
+      }];
+      delete oldFrame0.checkpoint;
+      h.state.chat[2].TavernDB_ACU_IsolatedData = {
+        '': {
+          storageVersion: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 'b2-addcolval-2',
+            checkpoint: {
+              kind: 'full',
+              createdAt: 20,
+              reason: 'manual',
+              data: JSON.parse(JSON.stringify(d2NewColFilled)),
+              scheduleSummary: { sheet_status: { lastCompletedAiFloor: 3 }, sheet_bag: { lastCompletedAiFloor: 1 } },
+              event: { filledSheetKeys: ['sheet_status'], changedSheetKeys: [] },
+            },
+            logEntries: [],
+          },
+        },
+      };
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(d2NewColFilled));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+
+      let callIdx = 0;
+      h.callCustomOpenAI.mockImplementation(async () => {
+        callIdx += 1;
+        return mode === 'sqlite'
+          ? "<tableEdit><!--\nINSERT INTO sheet_bag (name, qty, note) VALUES ('存档后AI披风', '1', '新装备');\n--></tableEdit>"
+          : '<tableEdit><!--\ninsertRow(1, {"0": "存档后AI披风", "1": "1", "2": "新装备"})\n--></tableEdit>';
+      });
+
+      const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag']);
+      expect(dialogs).toHaveLength(0);
+      expect(res.success).toBe(true);
+      expect(coldErr).toBeNull();
+      // 跳过存档前 AI 2，只调 1 次 AI（针对 AI 3）
+      expect(callIdx).toBe(1);
+      expect(coldData?.sheet_bag?.content?.[0]).toEqual(['row_id', '名称', '数量', '备注']);
+      const rows = coldData?.sheet_bag?.content?.slice(1) || [];
+      expect(rows).toEqual(expect.arrayContaining([
+        ['1', '铁剑', '1', '祖传神器'],
+        expect.arrayContaining(['存档后AI披风', '1', '新装备']),
+      ]));
+    });
+
+    it(`2.4 改表只调换列顺序 (${mode})：照常补填存档前楼层，汇合后保留新列序且行数据列对齐正确`, async () => {
+      resetAll(mode, 1);
+      const oldDdl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT -- 数量\n);';
+      const reorderedDdl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  qty TEXT, -- 数量\n  name TEXT -- 名称\n);';
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1, {
+          batchSize: 1, headers: ['row_id', '数量', '名称'], ddl: reorderedDdl,
+        }),
+      };
+      const d0Old = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑', '5']], 1, {
+          batchSize: 1, headers: ['row_id', '名称', '数量'], ddl: oldDdl,
+        }),
+      };
+      const d2Reordered = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '5', '铁剑']], 1, {
+          batchSize: 1, headers: ['row_id', '数量', '名称'], ddl: reorderedDdl,
+        }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [
+        makeAiMsg('AI 1 旧列序已填'),
+        makeAiMsg('AI 2 存档前待补'),
+        makeAiMsg('AI 3 完整存档（调换「数量」「名称」列序）'),
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 0,
+        afterData: d0Old,
+        operations: [],
+        filledSheetKeys: ['sheet_status', 'sheet_bag'],
+        changedSheetKeys: ['sheet_status', 'sheet_bag'],
+        rev: 'b2-reorder-0',
+      })).saved).toBe(true);
+      const oldFrame0 = h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
+      oldFrame0.logEntries = [{
+        seq: 1,
+        entryId: 'demoted-0',
+        commitRevision: oldFrame0.headRevision,
+        createdAt: 10,
+        source: 'auto_fill',
+        targetMessageIndex: 0,
+        aiFloor: 1,
+        filledSheetKeys: ['sheet_status', 'sheet_bag'],
+        changedSheetKeys: ['sheet_status', 'sheet_bag'],
+        operations: [{ kind: 'data_replace', reason: 'checkpoint_fallback', data: JSON.parse(JSON.stringify(d0Old)) }],
+      }];
+      delete oldFrame0.checkpoint;
+      h.state.chat[2].TavernDB_ACU_IsolatedData = {
+        '': {
+          storageVersion: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 'b2-reorder-2',
+            checkpoint: {
+              kind: 'full',
+              createdAt: 20,
+              reason: 'manual',
+              data: JSON.parse(JSON.stringify(d2Reordered)),
+              scheduleSummary: { sheet_status: { lastCompletedAiFloor: 3 }, sheet_bag: { lastCompletedAiFloor: 1 } },
+              event: { filledSheetKeys: ['sheet_status'], changedSheetKeys: [] },
+            },
+            logEntries: [],
+          },
+        },
+      };
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(d2Reordered));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+
+      let callIdx = 0;
+      h.callCustomOpenAI.mockImplementation(async () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          // 存档前 AI 2 按旧列序（名称=0, 数量=1）写入
+          return mode === 'sqlite'
+            ? "<tableEdit><!--\nINSERT INTO sheet_bag (name, qty) VALUES ('回蓝药', '9');\n--></tableEdit>"
+            : '<tableEdit><!--\ninsertRow(1, {"0": "回蓝药", "1": "9"})\n--></tableEdit>';
+        }
+        return '<tableEdit><!--\n--></tableEdit>';
+      });
+
+      const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag']);
+      expect(dialogs).toHaveLength(0);
+      expect(res.success).toBe(true);
+      expect(coldErr).toBeNull();
+      expect(callIdx).toBeGreaterThanOrEqual(2);
+      // 汇合后必须保留新列序 ['row_id', '数量', '名称']，且「回蓝药」的列值已正确重排为 ['9', '回蓝药']
+      expect(coldData?.sheet_bag?.content?.[0]).toEqual(['row_id', '数量', '名称']);
+      const rows = coldData?.sheet_bag?.content?.slice(1) || [];
+      expect(rows).toEqual(expect.arrayContaining([
+        ['1', '5', '铁剑'],
+        [expect.any(String), '9', '回蓝药'],
+      ]));
+    });
+
+    it(`2.5 改动种子行 (${mode})：识别为已有内容，跳过存档前楼层并保留改动后的种子行`, async () => {
+      resetAll(mode, 1);
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '模板种子剑']], 1, { batchSize: 1 }),
+      };
+      const fullModifiedSeed = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '魔改种子剑']], 1, { batchSize: 1 }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [
+        makeAiMsg('AI 1 存档前'),
+        makeAiMsg('AI 2 完整存档（用户改过种子行）'),
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 1,
+        afterData: fullModifiedSeed,
+        operations: [],
+        filledSheetKeys: ['sheet_status'],
+        changedSheetKeys: ['sheet_status'],
+        rev: 'b2-modseed-1',
+      })).saved).toBe(true);
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(fullModifiedSeed));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+
+      let callIdx = 0;
+      h.callCustomOpenAI.mockImplementation(async () => {
+        callIdx += 1;
+        return mode === 'sqlite'
+          ? "<tableEdit><!--\nINSERT INTO sheet_bag (name) VALUES ('存档后新弓');\n--></tableEdit>"
+          : '<tableEdit><!--\ninsertRow(1, {"0": "存档后新弓"})\n--></tableEdit>';
+      });
+
+      const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag']);
+      expect(dialogs).toHaveLength(0);
+      expect(res.success).toBe(true);
+      expect(coldErr).toBeNull();
+      // 跳过 AI 1，仅填 AI 2（1 次 AI 调用）
+      expect(callIdx).toBe(1);
+      const names = (coldData?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
+      expect(names).toContain('魔改种子剑');
+      expect(names).toContain('存档后新弓');
+    });
+
+    it(`2.6 删除种子行 (${mode})：存档前已持久化种子行、存档中删掉后识别为已有内容，不复活已删种子行`, async () => {
+      resetAll(mode, 1);
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '模板种子剑']], 1, { batchSize: 1 }),
+      };
+      const d0WithSeed = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '模板种子剑']], 1, { batchSize: 1 }),
+      };
+      const d2DeletedSeed = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1, { batchSize: 1 }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [
+        makeAiMsg('AI 1 持久化含种子行'),
+        makeAiMsg('AI 2 存档前待补'),
+        makeAiMsg('AI 3 完整存档（用户删掉了种子行）'),
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 0,
+        afterData: d0WithSeed,
+        operations: [],
+        filledSheetKeys: ['sheet_status', 'sheet_bag'],
+        changedSheetKeys: ['sheet_status', 'sheet_bag'],
+        rev: 'b2-delseed-0',
+      })).saved).toBe(true);
+      const oldFrame0 = h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
+      oldFrame0.logEntries = [{
+        seq: 1,
+        entryId: 'demoted-0',
+        commitRevision: oldFrame0.headRevision,
+        createdAt: 10,
+        source: 'auto_fill',
+        targetMessageIndex: 0,
+        aiFloor: 1,
+        filledSheetKeys: ['sheet_status', 'sheet_bag'],
+        changedSheetKeys: ['sheet_status', 'sheet_bag'],
+        operations: [{ kind: 'data_replace', reason: 'checkpoint_fallback', data: JSON.parse(JSON.stringify(d0WithSeed)) }],
+      }];
+      delete oldFrame0.checkpoint;
+      h.state.chat[2].TavernDB_ACU_IsolatedData = {
+        '': {
+          storageVersion: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: 'b2-delseed-2',
+            checkpoint: {
+              kind: 'full',
+              createdAt: 20,
+              reason: 'manual',
+              data: JSON.parse(JSON.stringify(d2DeletedSeed)),
+              scheduleSummary: { sheet_status: { lastCompletedAiFloor: 3 }, sheet_bag: { lastCompletedAiFloor: 1 } },
+              event: { filledSheetKeys: ['sheet_status'], changedSheetKeys: [] },
+            },
+            logEntries: [],
+          },
+        },
+      };
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(d2DeletedSeed));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+
+      let callIdx = 0;
+      h.callCustomOpenAI.mockImplementation(async () => {
+        callIdx += 1;
+        return mode === 'sqlite'
+          ? "<tableEdit><!--\nINSERT INTO sheet_bag (name) VALUES ('存档后短刀');\n--></tableEdit>"
+          : '<tableEdit><!--\ninsertRow(1, {"0": "存档后短刀"})\n--></tableEdit>';
+      });
+
+      const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag']);
+      expect(dialogs).toHaveLength(0);
+      expect(res.success).toBe(true);
+      expect(coldErr).toBeNull();
+      expect(callIdx).toBe(1);
+      const names = (coldData?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
+      expect(names).not.toContain('模板种子剑');
+      expect(names).toContain('存档后短刀');
+    });
+
+    it(`回归：手动重填结果不变 (${mode})：重新填写所选表并写盘冷回放一致`, async () => {
+      resetAll(mode, 5);
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+      };
+      const d0 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '旧铁剑']], 0),
+      };
+      const d1 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '旧铁剑'], ['2', '手动旧盾']], 0),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 0,
+        afterData: d0,
+        operations: [],
+        filledSheetKeys: ['sheet_bag'],
+        changedSheetKeys: ['sheet_bag'],
+        rev: 'refill-0',
+      })).saved).toBe(true);
+      expect((await persistFloor({
+        targetMessageIndex: 1,
+        afterData: d1,
+        operations: mode === 'sqlite'
+          ? [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_bag', tableName: 'sheet_bag', statements: ["INSERT INTO sheet_bag (row_id, name) VALUES (2, '手动旧盾')"] }]
+          : [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '手动旧盾'] }],
+        filledSheetKeys: [],
+        changedSheetKeys: ['sheet_bag'],
+        rev: 'refill-1',
+        source: 'manual_crud',
+      })).saved).toBe(true);
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(d1));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+
+      h.callCustomOpenAI.mockImplementation(async () => (
+        mode === 'sqlite'
+          ? "<tableEdit><!--\nINSERT INTO sheet_bag (name) VALUES ('重填新剑');\n--></tableEdit>"
+          : '<tableEdit><!--\ninsertRow(0, {"0": "重填新剑"})\n--></tableEdit>'
+      ));
+
+      const refillRes = await orchestrateManualUpdate_ACU(
+        ['sheet_bag'],
+        (indices, updateMode, opts) => processUpdates_ACU(indices, updateMode, opts),
+        async () => { await refreshMergedDataAndNotify_ACU(); },
+        { clearBeforeUpdate: true },
+      );
+      expect(refillRes.success).toBe(true);
+      const cold = await coldReplayStrict();
+      const names = (cold?.data?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
+      expect(names).toEqual(['重填新剑']);
+    });
+  }
 });
