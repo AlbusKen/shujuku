@@ -910,7 +910,7 @@ export function validateHiddenRestoreSourceSheet_ACU(
   sheet: Sheet_ACU,
   sheetKey: string,
   contract: 'native' | 'sqlite',
-): { valid: true } | { valid: false; reason: string } {
+): { valid: true; reason?: undefined } | { valid: false; reason: string } {
   if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) {
     return { valid: false, reason: '隐藏表恢复来源缺少有效对象结构。' };
   }
