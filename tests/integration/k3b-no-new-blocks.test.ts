@@ -231,6 +231,7 @@ vi.mock('../../src/presentation-v2/bootstrap/mount', () => ({
 
 import {
   clearLiveReplayCache_ACU,
+  deriveSheetLifecycleFromFramesV2_ACU,
   loadTableStateFromFramesV2Detailed_ACU,
   validateCurrentChatTableRecovery_ACU,
 } from '../../src/service/table/storage-frame-v2-replay';
@@ -259,17 +260,25 @@ import { useVisualizerStore } from '../../src/presentation-v2/stores/visualizer-
 import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
 import { useToastStore, __resetToastStoreForTests } from '../../src/presentation-v2/stores/toast-store';
 
-function makeSheet(uid: string, name: string, rows: string[][] = [], orderNo = 0) {
+function makeSheet(
+  uid: string,
+  name: string,
+  rows: string[][] = [],
+  orderNo = 0,
+  extra?: { headers?: string[]; ddl?: string },
+) {
+  const headers = extra?.headers ?? ['row_id', '名称'];
+  const ddl = extra?.ddl ?? `CREATE TABLE ${uid} (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT -- 名称\n);`;
   return {
     uid,
     name,
-    content: [['row_id', '名称'], ...rows],
+    content: [headers, ...rows],
     sourceData: {
       note: '',
       initNode: '',
       deleteNode: '',
       updateNode: '',
-      ddl: `CREATE TABLE ${uid} (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT -- 名称\n);`,
+      ddl,
     },
     updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 5, skipFloors: 0, groupId: -1 },
     exportConfig: {},
@@ -933,6 +942,173 @@ describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mod
       expect(chooseSpy).toHaveBeenCalledTimes(1);
       expect((chooseSpy.mock.calls[0]?.[0]?.actions || []).map((a: any) => a.value)).toEqual(['restore_backup', 'blank_start_all']);
       expect(res.cancelled).toBe(true);
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+    }
+  });
+
+  it('4. 完好隐藏表遭遇新模板结构/DDL冲突：换模板与编辑器保存均不进入选择流程，返回具体结构错误且零写入、完好数据不丢', async () => {
+    const buildIntactHiddenChat = async () => {
+      resetAll(mode);
+      const hiddenIntact = makeSheet('sheet_hidden', '旧任务', [['1', '清理哥布林', '高']], 1, {
+        headers: ['row_id', '名称', '优先级'],
+        ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  priority TEXT -- 优先级\n);',
+      });
+      const initData = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0),
+        sheet_hidden: hiddenIntact,
+      };
+      h.state.tableTemplate = JSON.stringify(initData);
+      h.state.chat = [makeAiMsg('AI 1')];
+      expect((await persistFloor({
+        targetMessageIndex: 0,
+        afterData: initData,
+        operations: [],
+        filledSheetKeys: ['sheet_bag', 'sheet_hidden'],
+        changedSheetKeys: ['sheet_bag', 'sheet_hidden'],
+        rev: 'ih-1',
+      })).saved).toBe(true);
+      h.state.chat.push(makeAiMsg('AI 2'));
+      const afterHide = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0),
+      };
+      expect((await commitCurrentFloorTemplateChanges_ACU({
+        isolationKey: '',
+        sheetChanges: [{ kind: 'hide', sheetKey: 'sheet_hidden', sheetData: hiddenIntact as any }],
+        guideData: afterHide as any,
+        templateSource: afterHide as any,
+        syncTemplateScope: false,
+        source: 'test_hide_intact',
+        reason: 'hide_intact',
+        storageMode: mode,
+      })).saved).toBe(true);
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(afterHide));
+      h.state.tableTemplate = JSON.stringify(afterHide);
+      clearLiveReplayCache_ACU();
+      h.saveChatToHostStrict.mockClear();
+    };
+
+    const conflictingHiddenSheetForSwitch = mode === 'sqlite'
+      ? makeSheet('sheet_hidden', '旧任务', [], 1, {
+        headers: ['row_id', '名称', '说明'],
+        ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT -- 名称\n);',
+      })
+      : makeSheet('sheet_hidden', '旧任务', [], 1, {
+        headers: ['row_id', '名称', 'Tag', 'tag'],
+      });
+    const conflictingHiddenSheetForVisualizer = mode === 'sqlite'
+      ? makeSheet('sheet_hidden', '旧任务', [], 1, {
+        headers: ['row_id', '名称', '说明'],
+        ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT -- 名称\n);',
+      })
+      : makeSheet('sheet_hidden', '旧任务', [], 1, {
+        headers: ['row_id', '名称', 'Tag', 'tag'],
+        ddl: '',
+      });
+
+    // 4A. 换模板入口
+    {
+      await buildIntactHiddenChat();
+      const chatBefore = JSON.stringify(h.state.chat);
+      const conflictTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+        [conflictingHiddenSheetForSwitch.uid]: conflictingHiddenSheetForSwitch,
+      };
+      upsertTemplatePreset_ACU('隐藏表结构冲突预设', JSON.stringify(conflictTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue('start_empty');
+      await useTableTemplatePresets().selectChatPreset('隐藏表结构冲突预设');
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+      const errors = useToastStore().items.filter(i => i.kind === 'error').map(i => i.text).join('\n');
+      if (mode === 'sqlite') {
+        expect(errors).toContain('DDL');
+      } else {
+        expect(errors).toMatch(/重复列|重复表头|重复|duplicate_canonical_column_name/);
+      }
+      const lc = deriveSheetLifecycleFromFramesV2_ACU(h.state.chat, '');
+      expect(lc.statusBySheetKey.sheet_hidden?.restoreSourceData?.content).toEqual([
+        ['row_id', '名称', '优先级'],
+        ['1', '清理哥布林', '高'],
+      ]);
+    }
+
+    // 4B. SQLite 额外验证重复 physical column（换模板）
+    if (mode === 'sqlite') {
+      await buildIntactHiddenChat();
+      const chatBefore = JSON.stringify(h.state.chat);
+      const dupPhysicalTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+        sheet_hidden: makeSheet('sheet_hidden', '旧任务', [], 1, {
+          headers: ['row_id', '名称', '说明A', '说明B'],
+          ddl: 'CREATE TABLE sheet_hidden (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  note TEXT, -- 说明A\n  NOTE TEXT -- 说明B\n);',
+        }),
+      };
+      upsertTemplatePreset_ACU('隐藏表重复物理列冲突预设', JSON.stringify(dupPhysicalTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue('start_empty');
+      await useTableTemplatePresets().selectChatPreset('隐藏表重复物理列冲突预设');
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+      const errors = useToastStore().items.filter(i => i.kind === 'error').map(i => i.text).join('\n');
+      expect(errors).toContain('physical column');
+    }
+
+    // 4C. 编辑器保存入口（直接触达 storage-frame-v2-persist.ts reveal 再协调）
+    {
+      await buildIntactHiddenChat();
+      const chatBefore = JSON.stringify(h.state.chat);
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue('start_empty');
+      const vStore = useVisualizerStore();
+      vStore.loadSnapshot(JSON.parse(JSON.stringify(h.state.currentJsonTableData)), ['sheet_bag']);
+      vStore.addSheet('sheet_hidden', JSON.parse(JSON.stringify(conflictingHiddenSheetForVisualizer)));
+      const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+      expect(saved).toBe(false);
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+      const errors = useToastStore().items.filter(i => i.kind === 'error').map(i => i.text).join('\n');
+      if (mode === 'sqlite') {
+        expect(errors).toContain('DDL');
+      } else {
+        expect(errors).toMatch(/重复列|重复表头|重复|duplicate_canonical_column_name/);
+      }
+      const lc = deriveSheetLifecycleFromFramesV2_ACU(h.state.chat, '');
+      expect(lc.statusBySheetKey.sheet_hidden?.restoreSourceData?.content).toEqual([
+        ['row_id', '名称', '优先级'],
+        ['1', '清理哥布林', '高'],
+      ]);
+    }
+
+    // 4D. 直接验证 commitCurrentFloorTemplateChanges_ACU：完好隐藏表与新模板冲突不返回 historyBlock
+    {
+      await buildIntactHiddenChat();
+      const chatBefore = JSON.stringify(h.state.chat);
+      const nextGuide = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+        sheet_hidden: JSON.parse(JSON.stringify(conflictingHiddenSheetForVisualizer)),
+      };
+      const directRes = await commitCurrentFloorTemplateChanges_ACU({
+        isolationKey: '',
+        sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_hidden', sheetData: JSON.parse(JSON.stringify(conflictingHiddenSheetForVisualizer)) }],
+        guideData: nextGuide as any,
+        templateSource: nextGuide as any,
+        syncTemplateScope: false,
+        source: 'test_direct_conflict',
+        reason: 'direct_conflict',
+        storageMode: mode,
+      });
+      expect(directRes.saved).toBe(false);
+      expect((directRes as any).historyBlock).toBeUndefined();
+      expect(String(directRes.error || '')).toMatch(mode === 'sqlite' ? /DDL/ : /重复列|重复表头/);
       expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
       expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
     }

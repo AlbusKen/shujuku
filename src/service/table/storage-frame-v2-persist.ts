@@ -36,7 +36,7 @@ import {
   sanitizeScheduleSummaryMapV2_ACU,
   sanitizeSheetScheduleSummaryV2_ACU,
 } from './storage-frame-v2-root';
-import { reconcileRevealedSheetWithTemplate_ACU, stripConflictingTableAliasesForTemplate_ACU } from '../template/chat-template-reconciler';
+import { reconcileRevealedSheetWithTemplate_ACU, stripConflictingTableAliasesForTemplate_ACU, validateHiddenRestoreSourceSheet_ACU } from '../template/chat-template-reconciler';
 import { assertSummaryVectorMirrorFrameInvariantsV2_ACU } from '../vector/summary-vector-mirror-resolver';
 import { scheduleSummaryVectorMirrorFlushAfterPersist_ACU } from '../vector/summary-vector-index-flush-queue';
 import { absorbOwnTableSave_ACU, getTableReplayGeneration_ACU } from '../../shared/table-replay-generation';
@@ -6074,14 +6074,9 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // not_found 回退时 revealData 就是模板结构本身（同一对象引用），无需再协调。
       let effectiveRevealData = revealData;
       if (revealTemplateStructure && revealTemplateStructure !== revealData) {
-        let rebase;
-        try {
-          rebase = reconcileRevealedSheetWithTemplate_ACU(revealData, revealTemplateStructure, sheetKey, storageMode);
-          effectiveRevealData = rebase.sheet;
-          // 与其他 targetSheetData 同一关卡：协调结果必须能构造合法 hydrate 映射。
-          if (storageMode === 'sqlite') createSheetInsertPlan(effectiveRevealData);
-        } catch (error: any) {
-          const reason = error?.message || String(error);
+        const hiddenValidation = validateHiddenRestoreSourceSheet_ACU(revealData, sheetKey, storageMode);
+        if (!hiddenValidation.valid) {
+          const reason = `reveal 恢复数据不合法（${sheetKey}）：${hiddenValidation.reason}`;
           const detail = buildV2HistoryBlockDetail_ACU(chat, {
             code: 'reveal_source_indeterminate',
             sheetKey,
@@ -6092,6 +6087,12 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           logDebug_ACU(`[V2 Persist] reveal_source_invalid_data: requestId=${options.requestId || 'unknown'}, sheetKey=${detail.sheetKey}, messageIndex=${detail.messageIndex ?? 'unknown'}, reason=${detail.reason}。`);
           throw new V2HistoryBlockError_ACU(reason, detail);
         }
+        // 旧隐藏表自身已单独校验完好，此处异常属于与新模板的表头/DDL/结构冲突，
+        // 原样抛出具体结构错误，不归入 reveal_source_indeterminate。
+        const rebase = reconcileRevealedSheetWithTemplate_ACU(revealData, revealTemplateStructure, sheetKey, storageMode);
+        effectiveRevealData = rebase.sheet;
+        // 与其他 targetSheetData 同一关卡：协调结果必须能构造合法 hydrate 映射。
+        if (storageMode === 'sqlite') createSheetInsertPlan(effectiveRevealData);
         logDebug_ACU(`[V2 Persist] reveal_rebase: requestId=${options.requestId || 'unknown'}, sheetKey=${sheetKey}, inherited=${rebase.audit.inheritedColumns.length}, added=${rebase.audit.addedColumns.length}, hidden=${rebase.audit.hiddenColumns.length}, changed=${rebase.changed}。`);
       }
       if (requestedKey !== sheetKey) {
