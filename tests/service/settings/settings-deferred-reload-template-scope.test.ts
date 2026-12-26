@@ -146,14 +146,25 @@ vi.mock('../../../src/data/repositories/profile-repo', async (importOriginal) =>
   sanitizeSettingsForProfileSave_ACU: (obj: any) => ({ ...obj }),
 }));
 
+vi.mock('../../../src/shared/host-api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/shared/host-api')>()),
+  SillyTavern_API_ACU: {
+    chat: [{ is_user: false, mes: '开场白' }],
+    chatId: 'r11-deferred-reload-chat',
+    chatMetadata: {},
+    getCurrentChatId: () => 'r11-deferred-reload-chat',
+  },
+}));
+
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
-  getChatArray_ACU: () => [],
+  getChatArray_ACU: () => [{ is_user: false, mes: '开场白' }],
   saveChatToHost_ACU: h.saveChatToHost,
   saveChatToHostStrict_ACU: h.saveChatToHost,
 }));
 
 vi.mock('../../../src/service/runtime/state-manager', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../src/service/runtime/state-manager')>()),
+  currentChatFileIdentifier_ACU: 'r11-deferred-reload-chat',
   get settings_ACU() { return h.settings; },
   _set_settings_ACU: vi.fn((next: any) => { Object.assign(h.settings, next); }),
   getCurrentIsolationKey_ACU: () => '',

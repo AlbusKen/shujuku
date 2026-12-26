@@ -30,7 +30,9 @@ import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStor
 import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU } from '../../data/storage/settings-save-confirm';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
 import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
-import { getCurrentIsolationKey_ACU, settings_ACU, _set_settings_ACU} from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_settings_ACU} from '../runtime/state-manager';
+import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
+import { CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU, getActiveChatStorageIdentity_ACU, snapshotChatMetadataFields_ACU } from '../../data/storage/chat-history';
 import { getCurrentCharSettings_ACU, getCurrentWorldbookConfig_ACU } from './settings-readers';
 import { getCurrentCharacterScopeKey_ACU, resolveCurrentCharacterScope_ACU } from './character-scope';
 import { API_PROMPT_POST_PROCESSING_DEFAULT_ACU, API_REASONING_EFFORT_DEFAULT_ACU, reconcileApiBindingForCurrentChat_ACU } from './api-preset-service';
@@ -250,17 +252,58 @@ export function retrySettingsLoadAfterIdbFailure_ACU(
 }
 let settingsReloadAfterIdbScheduled_ACU = false;
 
+function normalizeChatIdentityForMatch_ACU(raw: unknown): string {
+  const text = String(raw ?? '').trim();
+  if (!text || text === 'null' || text === 'unknown_chat_init' || text === 'unknown_chat_source') {
+      return '';
+  }
+  const lastSegment = text.includes('/') || text.includes('\\')
+      ? text.split(/[\\/]/).pop() || ''
+      : text;
+  return lastSegment.replace(/\.jsonl$/, '').replace(/\.json$/, '').trim();
+}
+
+function hasConfirmedCurrentChatIdentityForDeferredReload_ACU(chat: unknown[]): boolean {
+  if (!Array.isArray(chat) || chat.length === 0) return false;
+  const storageIdentity = getActiveChatStorageIdentity_ACU(chat);
+  if (!storageIdentity || storageIdentity === '__host_without_chat_id__') return false;
+
+  const normalizedHostId = normalizeChatIdentityForMatch_ACU(storageIdentity);
+  const normalizedRuntimeId = normalizeChatIdentityForMatch_ACU(currentChatFileIdentifier_ACU);
+  if (!normalizedHostId || !normalizedRuntimeId || normalizedHostId !== normalizedRuntimeId) {
+      return false;
+  }
+
+  const metadataSnapshot = snapshotChatMetadataFields_ACU([
+      CHAT_SCOPED_CONFIG_FIELD_ACU,
+      CHAT_SHEET_GUIDE_FIELD_ACU,
+  ]);
+  for (const entry of metadataSnapshot.fields) {
+      const owner = String(entry.ownerValue ?? '').trim();
+      if (!owner) continue;
+      const normalizedOwner = normalizeChatIdentityForMatch_ACU(owner);
+      if (owner !== storageIdentity && (!normalizedOwner || normalizedOwner !== normalizedHostId)) {
+          return false;
+      }
+  }
+
+  return true;
+}
+
 function finalizeDeferredSettingsReload_ACU(): void {
   // 延迟重载内部 loadSettings_ACU() 会把 TABLE_TEMPLATE_ACU 重置为全局模板；
-  // 若当前聊天已存在聊天级模板作用域，立即重新应用；无聊天级模板时保持刚加载的全局模板。
+  // 仅在聊天身份确认一致时以只读方式解析并应用当前聊天模板，绝不改写任何聊天消息或 chatMetadata。
   try {
-      const isolationKey = getCurrentIsolationKey_ACU();
-      const hasChatScope = Boolean(
-          getCurrentChatTemplateScopeState_ACU({ isolationKey })
-          || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey }),
-      );
-      if (hasChatScope) {
-          applyTemplateScopeForCurrentChat_ACU({ isolationKey });
+      const chat = getChatArray_ACU();
+      if (hasConfirmedCurrentChatIdentityForDeferredReload_ACU(chat)) {
+          const isolationKey = getCurrentIsolationKey_ACU();
+          const hasChatScope = Boolean(
+              getCurrentChatTemplateScopeState_ACU({ chat, isolationKey, readOnly: true })
+              || migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, isolationKey, readOnly: true }),
+          );
+          if (hasChatScope) {
+              applyTemplateScopeForCurrentChat_ACU({ isolationKey, readOnly: true });
+          }
       }
   } catch (error) {
       logWarn_ACU('[设置加载] 延迟重载后重新应用聊天模板作用域失败:', error);
@@ -2275,10 +2318,13 @@ export   function buildDefaultSettings_ACU() {
   }
 
 
-export   function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurrentIsolationKey_ACU() } = {}) {
+export   function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}) {
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
-      const migratedScopeState = migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey: normalizedKey });
-      const scopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey }) || migratedScopeState;
+      const scopeOptions = readOnly
+          ? { isolationKey: normalizedKey, readOnly: true }
+          : { isolationKey: normalizedKey };
+      const migratedScopeState = migrateLegacyTemplateScopeForCurrentChat_ACU(scopeOptions);
+      const scopeState = getCurrentChatTemplateScopeState_ACU(scopeOptions) || migratedScopeState;
       const selectedPresetName = normalizeTemplatePresetSelectionValue_ACU(scopeState?.presetName || '');
       let targetSnapshot = null;
 
@@ -2293,7 +2339,9 @@ export   function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurre
       }
 
       if (!targetSnapshot?.templateStr) {
-          targetSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
+          targetSnapshot = readOnly
+              ? getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true })
+              : getGlobalTemplateSnapshotForCurrentProfile_ACU();
       }
       if (!targetSnapshot?.templateStr) return null;
 
