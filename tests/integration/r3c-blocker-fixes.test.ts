@@ -897,6 +897,100 @@ describe('R3C 阻断 3：SQLite 普通自动填表与 executeCardUpdateCore_ACU 
   });
 });
 
+describe('R3D 多语句裁剪', () => {
+  const good = "INSERT INTO sheet_bag (row_id, name, qty) VALUES (2, '手动行', '2')";
+  const bad = "INSERT INTO sheet_bag (row_id, absent) VALUES (99, '坏')";
+  const ambiguous = bad.replace('absent', 'old_value');
+  const other = "INSERT INTO sheet_bag (row_id, name, qty) VALUES (3, '另一行', '3')";
+  const initial = [['1', '已有', '1']];
+  const manual = ['2', '手动行', '2'];
+  async function setup(kind: string, statements: string[]) {
+    resetAll('native');
+    const bag = makeSheet('sheet_bag', '背包', initial, 0, {
+      headers: ['row_id', '名称', '数量'],
+      ddl: 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT -- 数量\n);',
+    });
+    // 存档给数量声明的旧列名与新模板中名称的物理列名冲突。
+    Object.assign(bag.sourceData, { columnAliases: { qty: ['old_value'] } });
+    const data = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: bag };
+    const tpl = { ...data, sheet_bag: { ...bag, content: [bag.content[0]],
+      sourceData: { ...bag.sourceData, ddl: bag.sourceData.ddl.replace('name TEXT', 'old_value TEXT') } } };
+    h.state.chat = [makeAiMsg('存档'), makeAiMsg('手动写入与坏 SQL')];
+    h.state.tableTemplate = JSON.stringify(tpl);
+    setChatSheetGuideDataForIsolationKey_ACU('', structuredClone(tpl), {
+      reason: 'init', syncTemplateScope: true, templateSource: structuredClone(tpl),
+    });
+    expect((await persistFloor({
+      targetMessageIndex: 0, afterData: data, operations: [], filledSheetKeys: ['sheet_bag'],
+      changedSheetKeys: ['sheet_bag'], rev: 'r3d-base',
+    })).saved).toBe(true);
+    h.state.currentJsonTableData = structuredClone(data);
+    h.state.currentJsonTableData.sheet_bag.content.push(manual);
+    const field = kind === 'patch' ? 'patches' : 'operations';
+    const operation = kind === 'sql_sheet_batch'
+      ? { kind, sheetKey: 'sheet_bag', tableName: 'sheet_bag', statements }
+      : { kind: 'sql_batch', statements };
+    h.state.chat[1].TavernDB_ACU_IsolatedData = { '': { storageVersion: 2, storageFrame: {
+      version: 2, headRevision: 'r3d-mixed', logEntries: [{
+        seq: 1, entryId: 'mixed', commitRevision: 'r3d-mixed', createdAt: 20, source: 'manual_crud',
+        parentRevision: h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.headRevision,
+        targetMessageIndex: 1, aiFloor: 2, filledSheetKeys: [], changedSheetKeys: ['sheet_bag'], [field]: [operation],
+      }],
+    } } };
+    h.callCustomOpenAI.mockResolvedValue('<tableEdit><!--\ninsertRow(0, {"0": "补填", "1": "4"})\n--></tableEdit>');
+    h.saveChatToHostStrict.mockClear();
+    clearLiveReplayCache_ACU();
+    return field;
+  }
+  for (const [kind, statements, kept] of [
+    ['sql_sheet_batch', [good, ambiguous], [good]],
+    ['sql_sheet_batch', ['', good, ambiguous, other], ['', good, other]],
+    ['sql_sheet_batch', ['', good, bad, other], ['', good, other]],
+    ['sql_batch', ['', good, bad, other], ['', good, other]],
+    ['sql_batch', [`${good}; ${other}`, bad], [`${good}; ${other}`]],
+    ['patch', ['', good, bad, other], ['', good, other]],
+  ] as Array<[string, string[], string[]]>) {
+    it(`${kind} ${statements.length} 条，${statements.includes(ambiguous) ? '重绑' : '执行'}失败只去坏句`, async () => {
+      const field = await setup(kind, statements);
+      if (statements.includes(ambiguous)) {
+        await expect(coldReplayStrict()).rejects.toMatchObject({ cause: { code: 'SQL_COLUMN_ALIAS_AMBIGUOUS_ACU' } });
+      }
+      const purged = await buildUnreadableOnlyPurgedIsolatedDataOverrides_ACU(h.state.chat, '', [1], ['sheet_bag']);
+      expect(purged.get(1)?.[''].storageFrame.logEntries[0]?.[field]?.[0]?.statements).toEqual(kept);
+      const { res, dialogs, coldErr, coldData } = await runCatchUp(['sheet_bag']);
+      expect(dialogs).toEqual([]);
+      expect(res.success, res.error).toBe(true);
+      expect(h.saveChatToHostStrict).toHaveBeenCalled();
+      expect(coldErr).toBeNull();
+      const rows = [...initial, manual];
+      if (kept.join(';').includes(other)) rows.push(['3', '另一行', '3']);
+      expect(coldData.sheet_bag.content.slice(1)).toEqual([...rows, [String(rows.length + 1), '补填', '4']]);
+    });
+  }
+  it('批次级错误没有语句序号，不删除任何语句，自动填表不得报成功', async () => {
+    await setup('sql_sheet_batch', [good, other]);
+    const { SqliteEngine } = await import('../../src/data/sqlite/sqlite-engine');
+    const original = SqliteEngine.prototype.runBatch;
+    const run = vi.spyOn(SqliteEngine.prototype, 'runBatch').mockImplementation(function (this: InstanceType<typeof SqliteEngine>, statements, params) {
+      if (statements.some(statement => statement.includes('手动行'))) throw new Error('批次无法提交');
+      return original.call(this, statements, params);
+    });
+    const before = structuredClone(h.state.chat);
+    try {
+      expect((await buildUnreadableOnlyPurgedIsolatedDataOverrides_ACU(h.state.chat, '', [1], ['sheet_bag'])).size).toBe(0);
+      // 计划收尾的 refreshData 同样会收到回放错误，沿用生产入口的失败路径。
+      await expect(runAutoFillProductionWiring()).rejects.toThrow('批次无法提交');
+      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+      const { res, dialogs } = await runCatchUp(['sheet_bag']);
+      expect(res.success).toBe(false);
+      expect(dialogs).toHaveLength(1);
+      expect(h.state.chat).toEqual(before);
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    } finally { run.mockRestore(); }
+    expect(((await coldReplayStrict())?.data?.sheet_bag as any).content.slice(1)).toEqual([...initial, manual, ['3', '另一行', '3']]);
+  });
+});
+
 describe('R3C 阻断 4：坏日志裁剪与兼容保留', () => {
   for (const mode of ['native', 'sqlite'] as const) {
     it(`4A 兼容可读的手动 sql_sheet_batch 不得裁掉 (${mode})：手动追平走新存档保留手动行不弹窗；自动填表不得丢行报成功`, async () => {

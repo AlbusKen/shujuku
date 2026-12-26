@@ -20,7 +20,7 @@ import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
 import type { IsolationConfig_ACU } from '../../data/models/chat-message-data';
 import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
-import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, getLegacyPatchReplayFailurePoint_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, pickLatestHiddenSheetKey_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
+import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, getFailedReplaySqlIndex_ACU, getLegacyPatchReplayFailurePoint_ACU, normalizeSqlStatementsForReplay_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, pickLatestHiddenSheetKey_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
 import { formatCanonicalRowIssues_ACU, normalizeCanonicalTableRows_ACU } from '../../shared/canonical-row-normalizer';
 import { createSheetInsertPlan, generateDDL, validateDDLTextAgainstHeaders_ACU } from '../../data/sqlite/schema-mapper';
@@ -551,39 +551,6 @@ const KNOWN_UNREADABLE_PURGE_SHEET_OP_KINDS_ACU = new Set([
   'sheet_schema_migrate',
 ]);
 
-function extractFailingSqlStatementIndex_ACU(error: unknown): number | null {
-  const candidates: string[] = [];
-  if (error instanceof Error) {
-    if (error.message) candidates.push(error.message);
-    const cause = (error as { cause?: unknown }).cause;
-    if (cause instanceof Error && cause.message) candidates.push(cause.message);
-    else if (typeof cause === 'string') candidates.push(cause);
-  } else if (typeof error === 'string') {
-    candidates.push(error);
-  }
-  for (const text of candidates) {
-    const match = /第\s*(\d+)\s*条语句失败/.exec(text);
-    if (match) {
-      const oneBased = Number(match[1]);
-      if (Number.isInteger(oneBased) && oneBased >= 1) return oneBased - 1;
-    }
-  }
-  return null;
-}
-
-function removeSingleSqlStatementFromOperation_ACU(operation: any, statementIndex: number): any | null {
-  if (!Array.isArray(operation?.statements) || statementIndex < 0 || statementIndex >= operation.statements.length) {
-    return operation;
-  }
-  const nextStatements = operation.statements.filter((_: unknown, idx: number) => idx !== statementIndex);
-  if (nextStatements.length === 0) return null;
-  const nextOp: any = { ...operation, statements: nextStatements };
-  if (Array.isArray(operation.params)) {
-    nextOp.params = operation.params.filter((_: unknown, idx: number) => idx !== statementIndex);
-  }
-  return nextOp;
-}
-
 function normalizeFrameHeadRevisionAfterSurgicalPurge_ACU(frame: any, removedCommitRevisions: ReadonlySet<string>): void {
   if (!isObjectRecord_ACU(frame)) return;
   const entries = Array.isArray(frame.logEntries) ? frame.logEntries : [];
@@ -616,102 +583,54 @@ function removeFailingOperationFromFrame_ACU(
   const effectiveSqlTableNames = collectSqlTargetTableNamesFromStorageFrameV2_ACU(frame, sheetKeySet);
   for (const name of targetSqlTableNames) effectiveSqlTableNames.add(name);
 
-  let changed = false;
-  if (failure.kind.startsWith('patch:')) {
-    if (!Array.isArray(entry.patches) || failure.operationIndex < 0 || failure.operationIndex >= entry.patches.length) {
-      return false;
-    }
-    const failingPatch = entry.patches[failure.operationIndex];
-    if (
-      isObjectRecord_ACU(failingPatch)
-      && failingPatch.kind === 'sql_batch'
-      && Array.isArray(failingPatch.statements)
-      && failingPatch.statements.length > 1
-      && failure.failingStatementIndex !== null
-      && failure.failingStatementIndex >= 0
-      && failure.failingStatementIndex < failingPatch.statements.length
-    ) {
-      const singleCheck = purgeSqlBatchOperationV2_ACU(
-        { statements: [failingPatch.statements[failure.failingStatementIndex]] },
-        effectiveSqlTableNames,
-      );
-      if (!singleCheck.changed) return false;
-      const nextPatch = removeSingleSqlStatementFromOperation_ACU(failingPatch, failure.failingStatementIndex);
-      if (nextPatch) entry.patches[failure.operationIndex] = nextPatch;
-      else entry.patches.splice(failure.operationIndex, 1);
-      changed = true;
-    } else {
-      const purged = purgePatchArrayV2_ACU([failingPatch], sheetKeySet, effectiveSqlTableNames);
-      if (!purged.changed) return false;
-      if (Array.isArray(purged.value) && purged.value.length > 0) {
-        entry.patches[failure.operationIndex] = purged.value[0];
-      } else {
-        entry.patches.splice(failure.operationIndex, 1);
-      }
-      changed = true;
-    }
-  } else {
-    if (!Array.isArray(entry.operations) || failure.operationIndex < 0 || failure.operationIndex >= entry.operations.length) {
-      return false;
-    }
-    const failingOp = entry.operations[failure.operationIndex];
-    if (!isObjectRecord_ACU(failingOp) || failingOp.kind === 'data_replace') {
-      return false;
-    }
-    if (failingOp.kind === 'sql_batch') {
-      if (
-        Array.isArray(failingOp.statements)
-        && failingOp.statements.length > 1
-        && failure.failingStatementIndex !== null
-        && failure.failingStatementIndex >= 0
-        && failure.failingStatementIndex < failingOp.statements.length
-      ) {
-        const singleCheck = purgeSqlBatchOperationV2_ACU(
-          { statements: [failingOp.statements[failure.failingStatementIndex]] },
-          effectiveSqlTableNames,
-        );
-        if (!singleCheck.changed) return false;
-        const nextOp = removeSingleSqlStatementFromOperation_ACU(failingOp, failure.failingStatementIndex);
-        if (nextOp) entry.operations[failure.operationIndex] = nextOp;
-        else entry.operations.splice(failure.operationIndex, 1);
-        changed = true;
-      } else {
-        const purged = purgeSqlBatchOperationV2_ACU(failingOp, effectiveSqlTableNames);
-        if (!purged.changed) return false;
-        if (purged.operation) entry.operations[failure.operationIndex] = purged.operation;
-        else entry.operations.splice(failure.operationIndex, 1);
-        changed = true;
-      }
-    } else if (failingOp.kind === 'sql_sheet_batch') {
-      const ownsByKey = typeof failingOp.sheetKey === 'string' && sheetKeySet.has(failingOp.sheetKey);
-      const ownsByTable = !ownsByKey && purgeSqlSheetBatchOperationV2_ACU(failingOp, effectiveSqlTableNames).changed;
-      if (!ownsByKey && !ownsByTable) return false;
-      if (
-        Array.isArray(failingOp.statements)
-        && failingOp.statements.length > 1
-        && failure.failingStatementIndex !== null
-        && failure.failingStatementIndex >= 0
-        && failure.failingStatementIndex < failingOp.statements.length
-      ) {
-        const nextOp = removeSingleSqlStatementFromOperation_ACU(failingOp, failure.failingStatementIndex);
-        if (nextOp) entry.operations[failure.operationIndex] = nextOp;
-        else entry.operations.splice(failure.operationIndex, 1);
-      } else {
-        entry.operations.splice(failure.operationIndex, 1);
-      }
-      changed = true;
-    } else if (
-      typeof failingOp.kind === 'string'
-      && KNOWN_UNREADABLE_PURGE_SHEET_OP_KINDS_ACU.has(failingOp.kind)
-      && typeof failingOp.sheetKey === 'string'
-      && sheetKeySet.has(failingOp.sheetKey)
-    ) {
-      entry.operations.splice(failure.operationIndex, 1);
-      changed = true;
-    }
-  }
+  const isPatch = failure.kind.startsWith('patch:');
+  const operations = isPatch ? entry.patches : entry.operations;
+  const index = failure.operationIndex;
+  if (!Array.isArray(operations) || index < 0 || index >= operations.length) return false;
+  const op = operations[index];
+  if (!isObjectRecord_ACU(op) || op.kind === 'data_replace') return false;
 
-  if (!changed) return false;
+  if (op.kind === 'sql_batch' || op.kind === 'sql_sheet_batch') {
+    const statements = op.statements;
+    if (!Array.isArray(statements) || !statements.length) return false;
+    // 只在失败路径计算归属：空语句不占序号，同一项可能被拆为多句。
+    // 不能唯一裁掉一整项时保留原记录，交回已有的不可读处理流程。
+    let remaining = failure.failingStatementIndex;
+    let badIndex = -1;
+    for (const [i, raw] of statements.entries()) {
+      const count = normalizeSqlStatementsForReplay_ACU([raw]).length;
+      if (remaining === null) {
+        if (statements.length === 1 && count === 1) badIndex = i;
+        break;
+      }
+      if (remaining < count) {
+        if (remaining === 0 && count === 1) badIndex = i;
+        break;
+      }
+      remaining -= count;
+    }
+    if (badIndex < 0) return false;
+    const single = { ...op, statements: [statements[badIndex]] };
+    const owned = op.kind === 'sql_sheet_batch'
+      ? (typeof op.sheetKey === 'string' && sheetKeySet.has(op.sheetKey))
+        || purgeSqlSheetBatchOperationV2_ACU(single, effectiveSqlTableNames).changed
+      : purgeSqlBatchOperationV2_ACU(single, effectiveSqlTableNames).changed;
+    if (!owned) return false;
+    if (statements.length === 1) operations.splice(index, 1);
+    else {
+      statements.splice(badIndex, 1);
+      if (Array.isArray(op.params)) op.params.splice(badIndex, 1);
+    }
+  } else if (isPatch) {
+    const purged = purgePatchArrayV2_ACU([op], sheetKeySet, effectiveSqlTableNames);
+    if (!purged.changed) return false;
+    if (Array.isArray(purged.value) && purged.value.length) operations[index] = purged.value[0];
+    else operations.splice(index, 1);
+  } else {
+    if (typeof op.kind !== 'string' || !KNOWN_UNREADABLE_PURGE_SHEET_OP_KINDS_ACU.has(op.kind)
+      || typeof op.sheetKey !== 'string' || !sheetKeySet.has(op.sheetKey)) return false;
+    operations.splice(index, 1);
+  }
   const hasRemainingOps = Array.isArray(entry.operations) && entry.operations.length > 0;
   const hasRemainingPatches = Array.isArray(entry.patches) && entry.patches.length > 0;
   const hasOtherFilled = Array.isArray(entry.filledSheetKeys)
@@ -816,7 +735,7 @@ export async function buildUnreadableOnlyPurgedIsolatedDataOverrides_ACU(
           seq: failurePoint.seq,
           operationIndex: failurePoint.operationIndex,
           kind: failurePoint.kind,
-          failingStatementIndex: extractFailingSqlStatementIndex_ACU(error),
+          failingStatementIndex: getFailedReplaySqlIndex_ACU(error),
         },
         targetSheetKeySet,
         targetSqlTableNames,

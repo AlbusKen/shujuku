@@ -2598,6 +2598,38 @@ function buildReplaySqlTableAliases_ACU(
   return { aliases, conflicts, physicalNames: resolvedPhysicalNames };
 }
 
+// 重绑早于 runBatch，原错误没有 SQL 序号。只在失败时逐句复现重绑，
+// 不执行 SQL，不包装原错误（扫描器依赖其类型、code 与文案）。
+const failedRebindIndex_ACU = new WeakMap<Error, number>();
+
+function rebindReplayBatch_ACU(statements: string[], rebind: (batch: string[]) => string[]): string[] {
+  try {
+    return rebind(statements);
+  } catch (error) {
+    if (error instanceof Error) {
+      for (const [index, statement] of statements.entries()) {
+        try {
+          rebind([statement]);
+        } catch {
+          failedRebindIndex_ACU.set(error, index);
+          break;
+        }
+      }
+    }
+    throw error;
+  }
+}
+
+/** 返回 normalizeSqlStatementsForReplay_ACU 后的序号，裁剪时须映射回原 statements。 */
+export function getFailedReplaySqlIndex_ACU(error: unknown): number | null {
+  const cause = error instanceof V2ReplayOperationError_ACU ? error.cause : error;
+  if (!(cause instanceof Error)) return null;
+  const rebound = failedRebindIndex_ACU.get(cause);
+  if (rebound !== undefined) return rebound;
+  const match = /^第 (\d+) 条语句失败:/.exec(cause.message);
+  return match ? Number(match[1]) - 1 : null;
+}
+
 async function applySqlBatchOperationV2_ACU(
   state: TableDataObject_ACU,
   operation: Extract<TableMutationOperationV2_ACU, { kind: 'sql_batch' | 'sql_sheet_batch' }>,
@@ -2616,13 +2648,13 @@ async function applySqlBatchOperationV2_ACU(
   const hasStructuralSql = statements.some(statement => /^\s*(CREATE|ALTER|DROP|RENAME)\b/i.test(statement));
   const effectiveContext = hasStructuralSql ? null : context;
   const { aliases, conflicts, physicalNames } = buildReplaySqlTableAliases_ACU(state, operation, options.metrics, effectiveContext);
-  const replayStatements = rebindSqlMutationTableReferences_ACU(statements, aliases, {
+  const replayStatements = rebindReplayBatch_ACU(statements, batch => rebindSqlMutationTableReferences_ACU(batch, aliases, {
     lenient: true,
     ambiguousAliases: conflicts,
-  });
+  }));
   // 列名重绑（计划 Phase 4）：仅 sql_sheet_batch 执行。sql_batch 是旧无归属类型，
   // 不做列重绑（计划 3.2）。表重绑已把目标表改写为当前物理名，故列别名以该
-  // 物理名为 key 查询。列重绑抛错不捕获，让调用点的既有 wrapper 附加
+  // 物理名为 key 查询。列重绑抛错原样交给调用点的既有 wrapper 附加
   // messageIndex / seq / operationIndex 上下文；不提供 lenient（计划 4.1）。
   let columnReboundStatements = replayStatements;
   if (operation.kind === 'sql_sheet_batch'
@@ -2668,8 +2700,8 @@ async function applySqlBatchOperationV2_ACU(
     const evidenceByAlias = sourceByAlias.get(targetTableName);
     const candidatesByAlias = conflictCandidates.get(targetTableName);
     let reboundCount = 0;
-    columnReboundStatements = rebindSqlMutationColumnReferences_ACU(
-      replayStatements,
+    columnReboundStatements = rebindReplayBatch_ACU(replayStatements, batch => rebindSqlMutationColumnReferences_ACU(
+      batch,
       columnAliases,
       targetTableName,
       {
@@ -2690,7 +2722,7 @@ async function applySqlBatchOperationV2_ACU(
           }
         },
       },
-    );
+    ));
     if (options.metrics) options.metrics.columnRebindCount += reboundCount;
   }
   const params = Array.isArray(operation.params) ? operation.params : undefined;
@@ -3623,7 +3655,13 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
             // 仅通过 WeakMap 附着精确定位点，供外科坏日志裁剪读取。
             for (const [patchIndex, patch] of (entry.patches || []).entries()) {
               try {
-                applyTablePatchV2_ACU(candidate, patch);
+                // 部分旧帧把 sql_batch 放在 patches，JS patch 分支无法应用它。
+                const operation = patch as TableMutationOperationV2_ACU;
+                if (operation.kind === 'sql_batch') {
+                  await applyTableOperationV2_ACU(candidate, operation);
+                } else {
+                  applyTablePatchV2_ACU(candidate, patch);
+                }
               } catch (error) {
                 if (error && (typeof error === 'object' || typeof error === 'function') && !(error instanceof V2ReplayAbortedError_ACU)) {
                   legacyPatchFailurePointByError_ACU.set(error, {
@@ -4519,7 +4557,14 @@ export async function replayWithLegacyTolerances_ACU(
       } else {
         if (isAnchorFrame && entry.seq === replacementAnchor!.seq) continue;
         for (const [operationIndex, patch] of (entry.patches || []).entries()) {
-          applyTablePatchLegacyDuplicateRowIds_ACU(state, patch, toleranceReport);
+          const operation = patch as TableMutationOperationV2_ACU;
+          if (operation.kind === 'sql_batch') {
+            await applyTableOperationV2Core_ACU(state, operation, undefined, headerOnlyTemplate ?? undefined, {
+              legacyDuplicateRowIds: true, legacyTolerances: toleranceReport, identity,
+            });
+          } else {
+            applyTablePatchLegacyDuplicateRowIds_ACU(state, patch, toleranceReport);
+          }
           cutoff = { messageIndex: ref.messageIndex, seq: entry.seq, operationIndex };
         }
         if (!entry.patches?.length) cutoff = { messageIndex: ref.messageIndex, seq: entry.seq, operationIndex: -1 };
