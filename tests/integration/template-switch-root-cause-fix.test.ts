@@ -995,7 +995,7 @@ describe('扩展组合、兼容与核对护栏', () => {
     expect(deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '').hiddenSheetKeys).toEqual([kRole]);
   });
 
-  it.each<StorageMode>(['native', 'sqlite'])('B 必测：operations + hide + 同名 introduction 混用不得保存成功却少表（被拦且零写入）[%s]', async (storageMode) => {
+  it.each<StorageMode>(['native', 'sqlite'])('B 必测：operations + hide + 同名 introduction 混用时正确保存且不少表 [%s]', async (storageMode) => {
     resetState(storageMode);
     mocks.chat.push(makeAiMsg({
       checkpoint: {
@@ -1011,7 +1011,6 @@ describe('扩展组合、兼容与核对护栏', () => {
 
     mocks.scopeContainer = { existing: 'scope_before' };
     mocks.guideContainer = { existing: 'guide_before' };
-    const chatBefore = JSON.stringify(mocks.chat);
     const scopeBefore = JSON.stringify(mocks.scopeContainer);
     const guideBefore = JSON.stringify(mocks.guideContainer);
 
@@ -1036,14 +1035,50 @@ describe('扩展组合、兼容与核对护栏', () => {
       ],
     });
 
-    expect(res.saved).toBe(false);
-    expect(res.error || '').toContain('甲表');
-    expect(res.error || '').toContain('未写入');
-    expect(res.error || '').not.toContain('终止');
-    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
-    expect(JSON.stringify(mocks.chat)).toBe(chatBefore);
-    expect(JSON.stringify(mocks.scopeContainer)).toBe(scopeBefore);
-    expect(JSON.stringify(mocks.guideContainer)).toBe(guideBefore);
+    expect(res.saved, `expected save to succeed: ${res.error}`).toBe(true);
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+
+    const rep = await coldReplay();
+    const activeKeys = Object.keys(rep.data).filter(k => k.startsWith('sheet_')).sort();
+    expect(activeKeys).toEqual(['sheet_bag', 'sheet_new_a']);
+    expect(activeKeys).toHaveLength(2);
+    expect(rep.data.sheet_new_a?.name).toBe('甲表');
+    expect(rep.data.sheet_new_a?.content).toEqual([['row_id', '名称', '详情'], ['1', '新甲', 'new']]);
+    expect(rep.data.sheet_bag?.orderNo).toBe(9);
+    expect(rep.data.sheet_bag?.content).toEqual([['row_id', '名称', '详情'], ['1', '水', '1']]);
+
+    const lc = deriveSheetLifecycleFromFramesV2_ACU(mocks.chat, '');
+    expect(lc.hiddenSheetKeys).toEqual(['sheet_old_a']);
+    expect(lc.statusBySheetKey.sheet_old_a?.status).toBe('hidden');
+    expect(lc.statusBySheetKey.sheet_old_a?.restoreSourceData?.content).toEqual([['row_id', '名称', '详情'], ['1', '旧甲', 'old']]);
+
+    expect(JSON.stringify(mocks.guideContainer)).not.toBe(guideBefore);
+    expect(Object.keys(mocks.guideContainer?.tags?.['']?.data || {}).filter(k => k.startsWith('sheet_')).sort()).toEqual(['sheet_bag', 'sheet_new_a']);
+    expect(JSON.stringify(mocks.scopeContainer)).not.toBe(scopeBefore);
+    const scopeTemplateObj = JSON.parse(mocks.scopeContainer?.template?.['']?.templateStr || '{}');
+    expect(Object.keys(scopeTemplateObj).filter(k => k.startsWith('sheet_')).sort()).toEqual(['sheet_bag', 'sheet_new_a']);
+
+    // 通过真实提交入口隐藏 sheet_new_a 并显式恢复旧隐藏表 sheet_old_a，确认“旧甲”行可完整取回
+    const restoredOldGuide = makeTemplate({
+      sheet_bag: updatedBag,
+      sheet_old_a: makeSheet('sheet_old_a', '甲表', [], { storageMode }),
+    });
+    const restoreRes = await commitCurrentFloorTemplateChanges_ACU({
+      guideData: restoredOldGuide,
+      storageMode,
+      targetMessageIndex: 1,
+      syncTemplateScope: true,
+      templateSource: restoredOldGuide,
+      sheetChanges: [
+        { kind: 'hide', sheetKey: 'sheet_new_a', sheetData: rep.data.sheet_new_a },
+        { kind: 'reveal', sheetKey: 'sheet_old_a', sheetData: makeSheet('sheet_old_a', '甲表', [], { storageMode }) },
+      ],
+    });
+    expect(restoreRes.saved, `restore sheet_old_a failed: ${restoreRes.error}`).toBe(true);
+    const repRestored = await coldReplay();
+    expect(Object.keys(repRestored.data).filter(k => k.startsWith('sheet_')).sort()).toEqual(['sheet_bag', 'sheet_old_a']);
+    expect(repRestored.data.sheet_old_a?.name).toBe('甲表');
+    expect(repRestored.data.sheet_old_a?.content).toEqual([['row_id', '名称', '详情'], ['1', '旧甲', 'old']]);
   });
 
   describe.each<StorageMode>(['native', 'sqlite'])('B 必测：人为故障拦截与零副作用 [%s]', (storageMode) => {

@@ -408,6 +408,128 @@ describe('D: Same-batch operations + hide + rename', () => {
       expect(Object.keys(diag.usableActiveTableData || {}).filter(k => k.startsWith('sheet_')).sort()).toEqual(['sheet_b', 'sheet_c']);
       expect(diag.hiddenSheetKeys).toEqual(['sheet_a']);
     });
+
+    it(`D-sql-rename (${mode}): 同批隐藏表A + 表B改名为表A + 对表C执行 sql_sheet_batch 插行，被模板提交白名单拒绝且零写入`, async () => {
+      resetState(mode);
+      const sA = makeSheet('sheet_a', '表A', [['1', 'A1', 'x']], { storageMode: mode, orderNo: 0 });
+      const sB = makeSheet('sheet_b', '表B', [['1', 'B1', 'y']], { storageMode: mode, orderNo: 1 });
+      const sC = makeSheet('sheet_c', '表C', [['1', 'C1', 'z']], { storageMode: 'sqlite', orderNo: 2 });
+      const cTableName = parseDDLTableName(sC.sourceData.ddl)!;
+      const cCols = parseDDLColumnNames(sC.sourceData.ddl);
+      mocks.chat.push(makeAiMsg({
+        checkpoint: { kind: 'full', createdAt: 1000, reason: 'init', data: { mate: { type: 'acu', version: 1 }, sheet_a: sA, sheet_b: sB, sheet_c: sC } },
+      }, 'AI_0'));
+      mocks.guideContainer = {
+        '': {
+          mate: { type: 'acu', version: 1 },
+          sheet_a: makeSheet('sheet_a', '表A', [], { storageMode: mode, orderNo: 0 }),
+          sheet_b: makeSheet('sheet_b', '表B', [], { storageMode: mode, orderNo: 1 }),
+          sheet_c: makeSheet('sheet_c', '表C', [], { storageMode: 'sqlite', orderNo: 2 }),
+        },
+      };
+      const chatBefore = JSON.stringify(mocks.chat);
+      const guideBefore = JSON.stringify(mocks.guideContainer);
+      const scopeBefore = JSON.stringify(mocks.scopeContainer);
+
+      const sBAsA = makeSheet('sheet_b', '表A', [['1', 'B1', 'y']], { storageMode: mode, orderNo: 0 });
+      const sCWithRow2 = makeSheet('sheet_c', '表C', [['1', 'C1', 'z'], ['2', 'C2', 'inserted']], { storageMode: 'sqlite', orderNo: 1 });
+      const gNew = {
+        mate: { type: 'acu', version: 1 },
+        sheet_b: makeSheet('sheet_b', '表A', [], { storageMode: mode, orderNo: 0 }),
+        sheet_c: makeSheet('sheet_c', '表C', [], { storageMode: 'sqlite', orderNo: 1 }),
+      };
+      const commitRes = await commitCurrentFloorTemplateChanges_ACU({
+        isolationKey: '',
+        sheetChanges: [
+          { kind: 'hide', sheetKey: 'sheet_a', sheetData: sA },
+          { kind: 'rebase', sheetKey: 'sheet_b', sheetData: sBAsA },
+          {
+            kind: 'operations',
+            sheetKey: 'sheet_c',
+            targetSheetData: sCWithRow2,
+            operations: [{
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_c',
+              tableName: cTableName,
+              reason: 'system',
+              statements: [`INSERT INTO ${cTableName} (${cCols.join(', ')}) VALUES (2, 'C2', 'inserted')`],
+            } as any],
+          },
+        ],
+        guideData: gNew,
+        syncTemplateScope: true,
+        templateSource: gNew,
+        source: 'visualizer_v2_save',
+        reason: 'd_sql_rename',
+      });
+
+      expect(commitRes.saved).toBe(false);
+      expect(commitRes.error || '').toContain('不允许或归属错误的 operation');
+      expect(JSON.stringify(mocks.chat)).toBe(chatBefore);
+      expect(JSON.stringify(mocks.guideContainer)).toBe(guideBefore);
+      expect(JSON.stringify(mocks.scopeContainer)).toBe(scopeBefore);
+      expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    });
+
+    it(`D-sql-intro (${mode}): 同批隐藏表A + introduction 新建同名表A + 对表C执行 sql_sheet_batch 插行，被模板提交白名单拒绝且零写入`, async () => {
+      resetState(mode);
+      const sA = makeSheet('sheet_a', '表A', [['1', 'A1', 'x']], { storageMode: mode, orderNo: 0 });
+      const sC = makeSheet('sheet_c', '表C', [['1', 'C1', 'z']], { storageMode: 'sqlite', orderNo: 1 });
+      const cTableName = parseDDLTableName(sC.sourceData.ddl)!;
+      const cCols = parseDDLColumnNames(sC.sourceData.ddl);
+      mocks.chat.push(makeAiMsg({
+        checkpoint: { kind: 'full', createdAt: 1000, reason: 'init', data: { mate: { type: 'acu', version: 1 }, sheet_a: sA, sheet_c: sC } },
+      }, 'AI_0'));
+      mocks.guideContainer = {
+        '': {
+          mate: { type: 'acu', version: 1 },
+          sheet_a: makeSheet('sheet_a', '表A', [], { storageMode: mode, orderNo: 0 }),
+          sheet_c: makeSheet('sheet_c', '表C', [], { storageMode: 'sqlite', orderNo: 1 }),
+        },
+      };
+      const chatBefore = JSON.stringify(mocks.chat);
+      const guideBefore = JSON.stringify(mocks.guideContainer);
+      const scopeBefore = JSON.stringify(mocks.scopeContainer);
+
+      const sNewA = makeSheet('sheet_new_a', '表A', [['1', '新A1', 'new']], { storageMode: mode, orderNo: 0 });
+      const sCWithRow2 = makeSheet('sheet_c', '表C', [['1', 'C1', 'z'], ['2', 'C2', 'inserted']], { storageMode: 'sqlite', orderNo: 1 });
+      const gNew = {
+        mate: { type: 'acu', version: 1 },
+        sheet_new_a: makeSheet('sheet_new_a', '表A', [], { storageMode: mode, orderNo: 0 }),
+        sheet_c: makeSheet('sheet_c', '表C', [], { storageMode: 'sqlite', orderNo: 1 }),
+      };
+      const commitRes = await commitCurrentFloorTemplateChanges_ACU({
+        isolationKey: '',
+        sheetChanges: [
+          { kind: 'hide', sheetKey: 'sheet_a', sheetData: sA },
+          { kind: 'introduction', sheetKey: 'sheet_new_a', sheetData: sNewA, excludedHiddenSheetKeys: ['sheet_a'] },
+          {
+            kind: 'operations',
+            sheetKey: 'sheet_c',
+            targetSheetData: sCWithRow2,
+            operations: [{
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_c',
+              tableName: cTableName,
+              reason: 'system',
+              statements: [`INSERT INTO ${cTableName} (${cCols.join(', ')}) VALUES (2, 'C2', 'inserted')`],
+            } as any],
+          },
+        ],
+        guideData: gNew,
+        syncTemplateScope: true,
+        templateSource: gNew,
+        source: 'visualizer_v2_save',
+        reason: 'd_sql_intro',
+      });
+
+      expect(commitRes.saved).toBe(false);
+      expect(commitRes.error || '').toContain('不允许或归属错误的 operation');
+      expect(JSON.stringify(mocks.chat)).toBe(chatBefore);
+      expect(JSON.stringify(mocks.guideContainer)).toBe(guideBefore);
+      expect(JSON.stringify(mocks.scopeContainer)).toBe(scopeBefore);
+      expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    });
   }
 });
 
