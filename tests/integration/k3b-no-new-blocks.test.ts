@@ -50,7 +50,12 @@ const h = vi.hoisted(() => {
   };
   const saveChatToHostStrict = vi.fn(async () => undefined);
   const reloadStorageProvider = vi.fn(async () => ({ ok: true, degraded: false }));
-  const callCustomOpenAI = vi.fn(async () => '<tableEdit><!--\n--></tableEdit>');
+  const callCustomOpenAI = vi.fn(async () => {
+    if (state.storageMode === 'sqlite') {
+      return '<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (99, \'药水\');\n--></tableEdit>';
+    }
+    return '<tableEdit><!--\ninsertRow(0, {"0": "药水"})\n--></tableEdit>';
+  });
   const saveCurrentProfileTemplate = vi.fn();
   const notifyCalls: Array<{ kind: string; text: string }> = [];
   return {
@@ -139,26 +144,12 @@ vi.mock('../../src/service/table/storage-mode', () => ({
   isSqliteMode: () => h.state.storageMode === 'sqlite',
 }));
 
-vi.mock('../../src/service/table/table-storage-strategy', () => ({
-  reloadStorageProvider: (...args: any[]) => h.reloadStorageProvider(...args),
-  didSqliteFallbackAfterReload_ACU: () => false,
-  getActiveStorageProvider: () => null,
-  ensureStorageProviderReady_ACU: vi.fn(async () => undefined),
-}));
-
-vi.mock('../../src/service/ai/ai-service', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/service/ai/ai-service')>();
-  return {
-    ...actual,
-    callCustomOpenAI_ACU: (...args: any[]) => h.callCustomOpenAI(...args),
-  };
-});
-
 vi.mock('../../src/service/ai/prompt-builder', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/service/ai/prompt-builder')>();
   return {
     ...actual,
     callCustomOpenAI_ACU: (...args: any[]) => h.callCustomOpenAI(...args),
+    prepareAIInput_ACU: vi.fn(async () => ({ messages: [{ role: 'user', content: 'test' }] })),
   };
 });
 
@@ -253,7 +244,13 @@ import {
 } from '../../src/service/table/update-orchestrator';
 import { exportCurrentChatRawV2FramesBackup_ACU } from '../../src/service/table/table-v2-recovery-service';
 import { upsertTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
-import { setCurrentChatTemplateScopeState_ACU } from '../../src/service/template/chat-scope';
+import { setChatSheetGuideDataForIsolationKey_ACU, setCurrentChatTemplateScopeState_ACU } from '../../src/service/template/chat-scope';
+import {
+  disposeStorageProvider,
+  initStorageProvider,
+  reloadStorageProvider,
+} from '../../src/service/table/table-storage-strategy';
+import { refreshMergedDataAndNotify_ACU } from '../../src/service/worldbook/pipeline';
 import { useTableTemplatePresets } from '../../src/presentation-v2/composables/useTableTemplatePresets';
 import { useVisualizerSave } from '../../src/presentation-v2/composables/visualizer/useVisualizerSave';
 import { useDeskPetQuickActions } from '../../src/presentation-v2/composables/useDeskPetQuickActions';
@@ -285,6 +282,7 @@ function makeAiMsg(mes: string) {
 }
 
 function resetAll(storageMode: 'native' | 'sqlite') {
+  disposeStorageProvider();
   setActivePinia(createPinia());
   const dialog = useDialogStore();
   vi.spyOn(dialog, 'alert').mockResolvedValue(undefined);
@@ -307,7 +305,12 @@ function resetAll(storageMode: 'native' | 'sqlite') {
   h.reloadStorageProvider.mockClear();
   h.reloadStorageProvider.mockImplementation(async () => ({ ok: true, degraded: false }));
   h.callCustomOpenAI.mockClear();
-  h.callCustomOpenAI.mockImplementation(async () => '<tableEdit><!--\n--></tableEdit>');
+  h.callCustomOpenAI.mockImplementation(async () => {
+    if (h.state.storageMode === 'sqlite') {
+      return '<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (99, \'药水\');\n--></tableEdit>';
+    }
+    return '<tableEdit><!--\ninsertRow(0, {"0": "药水"})\n--></tableEdit>';
+  });
   h.notifyCalls.length = 0;
 }
 
@@ -634,44 +637,174 @@ describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mod
     }
   });
 
-  it('2. 坏记录落在待追平楼层内：手动追平预检不再因未裁剪原聊天多弹选择', async () => {
-    resetAll(mode);
-    const bag1 = {
-      mate: { type: 'chatSheets', version: 1 },
-      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0),
-    };
-    h.state.tableTemplate = JSON.stringify(bag1);
-    h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2'), makeAiMsg('AI 3 待追平')];
-    expect((await persistFloor({
-      targetMessageIndex: 0,
-      afterData: bag1,
-      operations: [],
-      filledSheetKeys: ['sheet_bag'],
-      changedSheetKeys: ['sheet_bag'],
-      rev: 'c1',
-    })).saved).toBe(true);
-    expect((await persistFloor({
-      targetMessageIndex: 2,
-      afterData: {
+  it('2. 待追平楼层内日志损坏：基线会失败的形态弹选择（取消零写入，选最后可用内容后完整跑完写盘且不丢其他表/行、再次追平不重复询问）；基线能完成的形态不弹窗直接完成', async () => {
+    const buildCorruptInPlannedChat = async () => {
+      resetAll(mode);
+      const tpl = {
         mate: { type: 'chatSheets', version: 1 },
-        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '盾牌']], 0),
-      },
-      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '盾牌'] }],
-      filledSheetKeys: [],
-      changedSheetKeys: ['sheet_bag'],
-      rev: 'c3',
-    })).saved).toBe(true);
-    h.state.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].operations[0].cells = 'CORRUPT_CELLS';
-    h.state.currentJsonTableData = JSON.parse(JSON.stringify(bag1));
-    clearLiveReplayCache_ACU();
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+        sheet_ally: makeSheet('sheet_ally', '同伴', [], 1),
+      };
+      const initialData = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0),
+        sheet_ally: makeSheet('sheet_ally', '同伴', [['1', '莉莉'], ['2', '凯尔']], 1),
+      };
+      const afterFloor2 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0),
+        sheet_ally: makeSheet('sheet_ally', '同伴', [['1', '莉莉'], ['2', '凯尔']], 1),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [
+        makeAiMsg('开场白'),
+        makeAiMsg('AI 1 初始剧情'),
+        makeAiMsg('AI 2 凯尔加入'),
+        makeAiMsg('AI 3 获得药水'),
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'test_catchup_init',
+        syncTemplateScope: true,
+        templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 1,
+        afterData: initialData,
+        operations: [],
+        filledSheetKeys: ['sheet_bag', 'sheet_ally'],
+        changedSheetKeys: ['sheet_bag', 'sheet_ally'],
+        rev: 'c1',
+      })).saved).toBe(true);
+      expect((await persistFloor({
+        targetMessageIndex: 2,
+        afterData: afterFloor2,
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_ally', rowId: '2', cells: ['2', '凯尔'] }],
+        filledSheetKeys: ['sheet_ally'],
+        changedSheetKeys: ['sheet_ally'],
+        rev: 'c2',
+      })).saved).toBe(true);
+      expect((await persistFloor({
+        targetMessageIndex: 3,
+        afterData: {
+          ...afterFloor2,
+          sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '待坏物品']], 0),
+        },
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '待坏物品'] }],
+        filledSheetKeys: [],
+        changedSheetKeys: ['sheet_bag'],
+        rev: 'c3',
+      })).saved).toBe(true);
+      h.state.chat[3].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].operations[0].cells = 'CORRUPT_CELLS';
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(afterFloor2));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+        h.state.currentJsonTableData = JSON.parse(JSON.stringify(afterFloor2));
+      }
+      h.saveChatToHostStrict.mockClear();
+      h.callCustomOpenAI.mockClear();
+    };
 
+    // 2A. 基线原本能端到端完成的形态（native 模式仅追平坏表 sheet_bag，首个 bucket 直接覆盖坏楼层 #3）：不弹窗且完整写盘不丢同伴表
+    if (mode === 'native') {
+      await buildCorruptInPlannedChat();
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      const resDirect = await orchestrateManualCatchUp_ACU(
+        ['sheet_bag'],
+        () => refreshMergedDataAndNotify_ACU() as any,
+        {
+          resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+            actionText: req.actionText,
+            isolationKey: req.isolationKey,
+            scopeBefore: req.scopeBefore,
+            rewriteState: req.rewriteState,
+            runtimeTableData: req.runtimeTableData,
+            dialogStore: dialog,
+            toastStore: useToastStore(),
+          }),
+        },
+      );
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(resDirect.success).toBe(true);
+      expect(h.callCustomOpenAI).toHaveBeenCalledTimes(1);
+      clearLiveReplayCache_ACU();
+      const directCold = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      expect(directCold?.data.sheet_bag?.content).toEqual([['row_id', '名称'], ['1', '铁剑'], ['2', '药水']]);
+      expect(directCold?.data.sheet_ally?.content).toEqual([['row_id', '名称'], ['1', '莉莉'], ['2', '凯尔']]);
+    }
+
+    // 2B. 基线必然失败的形态（native 下全表追平导致 Wave 1 写 #2 撞后续坏楼层 #3；sqlite 下原聊天硬损坏导致运行时加载/写前校验失败）：
+    //     必须弹出选择；取消零写入；选择「使用最后可用内容」后真正跑完 AI 与写盘，冷回放保留同伴表与新行，再次追平不再询问
+    await buildCorruptInPlannedChat();
+    const chatBefore = JSON.stringify(h.state.chat);
     const dialog = useDialogStore();
-    const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
-    const res = await orchestrateManualCatchUp_ACU(
-      ['sheet_bag'],
-      async () => ({ degraded: false }),
+    const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValueOnce(null);
+
+    const cancelRes = await orchestrateManualCatchUp_ACU(
+      ['sheet_bag', 'sheet_ally'],
+      () => refreshMergedDataAndNotify_ACU() as any,
       {
-        executionSnapshot: { sheetKeys: ['sheet_bag'] },
+        resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+          actionText: req.actionText,
+          isolationKey: req.isolationKey,
+          scopeBefore: req.scopeBefore,
+          rewriteState: req.rewriteState,
+          runtimeTableData: req.runtimeTableData,
+          dialogStore: dialog,
+          toastStore: useToastStore(),
+        }),
+      },
+    );
+    expect(chooseSpy).toHaveBeenCalledTimes(1);
+    expect(cancelRes.success).toBe(false);
+    expect(cancelRes.cancelled).toBe(true);
+    expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+
+    // 选择「使用最后可用内容」-> 建立新存档并完整跑完 AI + 写盘 + 冷回放
+    chooseSpy.mockResolvedValueOnce('use_last_usable');
+    const continueRes = await orchestrateManualCatchUp_ACU(
+      ['sheet_bag', 'sheet_ally'],
+      () => refreshMergedDataAndNotify_ACU() as any,
+      {
+        resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+          actionText: req.actionText,
+          isolationKey: req.isolationKey,
+          scopeBefore: req.scopeBefore,
+          rewriteState: req.rewriteState,
+          runtimeTableData: req.runtimeTableData,
+          dialogStore: dialog,
+          toastStore: useToastStore(),
+        }),
+      },
+    );
+    expect(chooseSpy).toHaveBeenCalledTimes(2);
+    expect(continueRes.success).toBe(true);
+    expect(h.callCustomOpenAI.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(h.saveChatToHostStrict.mock.calls.length).toBeGreaterThanOrEqual(2);
+    clearLiveReplayCache_ACU();
+    const coldAfter = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(coldAfter?.data.sheet_ally?.content).toEqual([['row_id', '名称'], ['1', '莉莉'], ['2', '凯尔']]);
+    expect(coldAfter?.data.sheet_bag?.content.some((row: string[]) => row[1] === '铁剑')).toBe(true);
+    expect(coldAfter?.data.sheet_bag?.content.some((row: string[]) => row[1] === '药水')).toBe(true);
+
+    // 再新增一层未填 AI 回复后再次追平，不得再因同一批旧记录重复弹窗
+    h.state.chat.push(makeAiMsg('AI 4 新剧情'));
+    chooseSpy.mockClear();
+    h.callCustomOpenAI.mockImplementationOnce(async () => '<tableEdit><!--\n--></tableEdit>');
+    const secondRes = await orchestrateManualCatchUp_ACU(
+      ['sheet_bag', 'sheet_ally'],
+      () => refreshMergedDataAndNotify_ACU() as any,
+      {
         resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
           actionText: req.actionText,
           isolationKey: req.isolationKey,
@@ -684,7 +817,7 @@ describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mod
       },
     );
     expect(chooseSpy).not.toHaveBeenCalled();
-    expect(res.cancelled).toBeUndefined();
+    expect(secondRes.success).toBe(true);
   });
 
   it('3. 模板空根 + 带数据旧备份：换模板/跟随全局/保存模板/两种追平不弹三选一且保留原备份；手动填表与增量重填保留三选一', async () => {

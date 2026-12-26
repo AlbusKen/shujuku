@@ -5184,7 +5184,62 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         }
     }
 
-    const candidate = buildReplacementPurgedCandidateChat_ACU(chat, isolationKey, plannedIndices, selectedSheetKeys);
+    // 按每个 wave 实际计划的 (messageIndices, sheetKeys) 构造只读候选聊天，
+    // 避免扁平 plannedIndices × selectedSheetKeys 误裁掉已填表在较早楼层的损坏日志。
+    let candidate = chat;
+    for (const wave of plan.waves) {
+        const waveIndices = wave.messageIndices
+            .filter((index): index is number => Number.isInteger(index) && index >= 0 && index < chat.length);
+        const waveSheetKeys = [...new Set(wave.sheetKeys)].sort();
+        if (waveIndices.length === 0 || waveSheetKeys.length === 0) continue;
+        candidate = buildReplacementPurgedCandidateChat_ACU(candidate, isolationKey, waveIndices, waveSheetKeys);
+    }
+    // 仅当 per-wave candidate 确实裁掉了原始帧/日志时，按基线实测边界拦截注定失败的形态：
+    // - SQLite 模式：运行时加载与 schema 冻结需先回放未裁剪原聊天，原聊天硬损坏必然导致 provider_unavailable / 写前探针拒绝；
+    // - 原生模式：模拟首个实际落盘 bucket（plan.waves[0] 中最早 saveTargetIndex 的分片）裁剪后若仍回放抛错，
+    //   首个 bucket 的全历史写前探针必然因后续未替换坏楼层而拒绝；若首个 bucket 本身即替换掉该坏日志，
+    //   基线原本即可完整跑通且不丢数据，此处放行不弹窗。
+    if (hasCheckpoint && candidate !== chat) {
+        let preWriteProbeChat = chat;
+        if (!isSqliteMode()) {
+            const firstWave = plan.waves.find(wave => wave.messageIndices.length > 0 && wave.groups.length > 0);
+            if (firstWave) {
+                const validWaveIndices = firstWave.messageIndices
+                    .filter((index): index is number => Number.isInteger(index) && index >= 0 && index < chat.length);
+                let minSaveTargetIndex = Number.POSITIVE_INFINITY;
+                const firstSlices: Array<{ indices: number[]; sheetKeys: string[]; saveTargetIndex: number }> = [];
+                for (const group of firstWave.groups) {
+                    const batchSize = Math.max(1, Number(group.batchSize) || Number(settings_ACU.updateBatchSize) || 2);
+                    const slice = validWaveIndices.slice(0, batchSize);
+                    if (slice.length === 0 || group.sheetKeys.length === 0) continue;
+                    const saveTargetIndex = slice[slice.length - 1];
+                    if (saveTargetIndex < minSaveTargetIndex) minSaveTargetIndex = saveTargetIndex;
+                    firstSlices.push({ indices: slice, sheetKeys: group.sheetKeys, saveTargetIndex });
+                }
+                for (const slice of firstSlices) {
+                    if (slice.saveTargetIndex !== minSaveTargetIndex) continue;
+                    preWriteProbeChat = buildReplacementPurgedCandidateChat_ACU(
+                        preWriteProbeChat,
+                        isolationKey,
+                        slice.indices,
+                        slice.sheetKeys,
+                    );
+                }
+            }
+        }
+        try {
+            await loadTableStateFromFramesV2Detailed_ACU(preWriteProbeChat, isolationKey, {
+                updateRuntimeState: false,
+                backgroundFixation: 'skip',
+            });
+        } catch (error) {
+            return {
+                ok: false,
+                error: `追平前检测到聊天历史存在无法读出的损坏记录：${error instanceof Error ? error.message : String(error)}`,
+            };
+        }
+    }
+
     const roots = collectV2FullCheckpointIndices_ACU(candidate, isolationKey);
     if (roots.length === 0) return { ok: true };
     const precedingRoots = roots.filter(index => index <= plannedIndices[0]);
