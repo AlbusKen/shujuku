@@ -132,6 +132,7 @@ vi.mock('../../src/service/ai/prompt-builder', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/service/ai/prompt-builder')>();
   return {
     ...actual,
+    prepareAIInput_ACU: vi.fn(actual.prepareAIInput_ACU),
     callCustomOpenAI_ACU: () => h.callCustomOpenAI(),
   };
 });
@@ -236,6 +237,7 @@ import {
 } from '../../src/service/table/table-storage-strategy';
 import { refreshMergedDataAndNotify_ACU } from '../../src/service/worldbook/pipeline';
 import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
+import { prepareAIInput_ACU } from '../../src/service/ai/prompt-builder';
 
 function makeSheet(
   uid: string,
@@ -281,6 +283,7 @@ function resetAll(mode: 'native' | 'sqlite', batchSize = 5) {
   h.state.isolationKey = '';
   h.state.storageMode = mode;
   h.state.settings.storageMode = mode;
+  vi.mocked(prepareAIInput_ACU).mockClear();
   h.state.settings.skipUpdateFloors = 0;
   h.state.settings.manualUpdateBatchSize = batchSize;
   h.state.settings.updateBatchSize = batchSize;
@@ -382,7 +385,7 @@ async function setup(mode: 'native' | 'sqlite', bag: ReturnType<typeof inventory
   return data;
 }
 
-async function readDisk() {
+async function readDisk(laterSheet?: ReturnType<typeof makeSheet>) {
   expect(h.saveChatToHostStrict).toHaveBeenCalled();
   disposeStorageProvider();
   clearLiveReplayCache_ACU();
@@ -392,6 +395,7 @@ async function readDisk() {
   });
   const data = replay!.data as Record<string, any>;
   expect(data.sheet_status.content).toEqual([['row_id', '名称'], ...sideRows]);
+  if (laterSheet) expect(data[laterSheet.uid].content).toEqual(laterSheet.content);
   return data.sheet_bag;
 }
 
@@ -486,4 +490,69 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
       });
     }
   }
+});
+
+const oldRows = [['1', '饼干', '23'], ['2', '苹果', '13']];
+const flower = edit("INSERT INTO sheet_bag(name,qty) VALUES ('花','5');");
+
+describe('R3E 2：暂存使用工作视图的 SQL 结构', () => {
+  it.each(['追平', '自动'] as const)('%s：存档中改名、之后改回，按存档名执行补填', async action => {
+    const current = inventory(oldRows);
+    const renamed = inventory(oldRows, 1, ddl, columns, '新库存');
+    Object.assign(renamed.sourceData, { tableAliases: ['库存'] });
+    Object.assign(current.sourceData, { tableAliases: ['新库存'] });
+    const data = await setup('sqlite', renamed, 2, 4, current);
+    const afterData = { ...data, sheet_bag: current };
+    h.state.chat[0].TavernDB_ACU_IsolatedData = { '': { storageVersion: 2, storageFrame: {
+      version: 2, headRevision: 'old', logEntries: [{
+        seq: 1, entryId: 'old', commitRevision: 'old', createdAt: 10, source: 'auto_fill',
+        targetMessageIndex: 0, aiFloor: 1, filledSheetKeys: ['sheet_status', 'sheet_bag'],
+        changedSheetKeys: ['sheet_status', 'sheet_bag'],
+        operations: [{ kind: 'data_replace', reason: 'checkpoint_fallback', data: structuredClone(afterData) }],
+      }],
+    } } };
+    const meta = { name: current.name, sourceData: { tableAliases: ['新库存'] } };
+    const saved = await persistFloor({
+      targetMessageIndex: 3, afterData, operations: [{ kind: 'meta_update', sheetKey: 'sheet_bag', meta }],
+      filledSheetKeys: ['sheet_status'], changedSheetKeys: ['sheet_bag'], rev: 'rename-back', source: 'manual_crud',
+    });
+    expect(saved.saved, JSON.stringify(saved)).toBe(true);
+    const reloaded = await readDisk();
+    expect(reloaded.name).toBe('库存');
+    expect(reloaded.content).toEqual([columns, ...oldRows]);
+    h.state.currentJsonTableData = structuredClone(afterData);
+    await initStorageProvider();
+    await reloadStorageProvider();
+    h.saveChatToHostStrict.mockClear();
+    h.callCustomOpenAI.mockResolvedValueOnce(flower);
+    const result = await fill(action);
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    const bag = await readDisk();
+    expect(bag.name).toBe('库存');
+    expect(bag.content).toEqual([columns, ...oldRows, ['3', '花', '5']]);
+    const input = vi.mocked(prepareAIInput_ACU).mock.calls[0][3]!;
+    expect(input.tableData.sheet_bag.name).toBe('新库存');
+    expect(input.sqlApplyScope?.templateData?.sheet_bag.name).toBe('新库存');
+    expect(input.templateScope?.sheets.sheet_bag.name).toBe('新库存');
+  });
+
+  it('存档后引入的旁表不被提前填入或覆盖', async () => {
+    const data = await setup('sqlite', inventory(oldRows), 1, 3);
+    const later = makeSheet('sheet_later', '新增表', [['1', '手动行']], 2);
+    h.state.chat[2].TavernDB_ACU_IsolatedData = { '': { storageVersion: 2, storageFrame: {
+      version: 2, headRevision: 'later', logEntries: [], sheetTimelineEvents: [{
+        ordinal: 0, checkpoint: {
+          kind: 'sheet_full', createdAt: Date.now(), reason: 'schema_change', sheetKey: 'sheet_later', data: later,
+          timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 2, afterSeq: 0 },
+        },
+      }],
+    } } };
+    h.state.currentJsonTableData = structuredClone({ ...data, sheet_later: later });
+    h.state.tableTemplate = JSON.stringify(h.state.currentJsonTableData);
+    await reloadStorageProvider();
+    h.callCustomOpenAI.mockResolvedValueOnce(flower);
+    const result = await fill('追平');
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    expect((await readDisk(later)).content).toEqual([columns, ...oldRows, ['3', '花', '5']]);
+  });
 });

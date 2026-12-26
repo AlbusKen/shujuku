@@ -3743,8 +3743,9 @@ async function processGroupedRuntimeChunkCore_ACU(
                 break;
             }
 
-            const mergedBatchData = options.stagingSession
-                ? assembleBucketWorkingView_ACU(baseResult.data, options.stagingSession.getTargetOverlay())
+            const stagingOverlay = options.stagingSession?.getTargetOverlay();
+            const mergedBatchData = stagingOverlay
+                ? assembleBucketWorkingView_ACU(baseResult.data, stagingOverlay)
                 : baseResult.data;
             // 手动重填（clearBeforeUpdate）已预先破坏性清理选中表范围，末尾会按 targetKeys
             // 提交终态快照并清除会话；若跳过历史缺表会导致未重填的表被误报完成或数据丢失，
@@ -3799,14 +3800,19 @@ async function processGroupedRuntimeChunkCore_ACU(
                 _set_currentJsonTableData_ACU(mergedBatchData);
             }
             const baseSnapshot = JSON.parse(JSON.stringify(mergedBatchData));
-            const bucketSqlApplyScope = isHistoricalBoundedSqlBucket
+            // 存档起步的 detached provider 与提示、执行必须使用同一份结构，不能按当前模板再次建表。
+            const useSnapshotScope = isHistoricalBoundedSqlBucket || (
+                options.commitMode === 'stage_only' && isSqliteMode()
+                && attemptPlannedJobs.some(job => job.group.sheetKeys.some(key => stagingOverlay?.preBoundaryBaseBySheet?.[key]))
+            );
+            const bucketSqlApplyScope = useSnapshotScope
                 ? await captureHistoricalSqlApplyScope_ACU(
                     bucketLiveChat,
                     executionScope.isolationKey,
                     baseSnapshot as TableDataObject_ACU,
                 )
                 : executionScope.sqlApplyScope;
-            const bucketTemplateScope = isHistoricalBoundedSqlBucket && bucketSqlApplyScope
+            const bucketTemplateScope = useSnapshotScope && bucketSqlApplyScope
                 ? intersectTemplateScopeWithHistoricalData_ACU(
                     executionScope.templateScope,
                     bucketSqlApplyScope.templateData,
