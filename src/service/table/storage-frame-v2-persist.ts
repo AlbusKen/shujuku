@@ -26,6 +26,7 @@ import { formatCanonicalRowIssues_ACU, normalizeCanonicalTableRows_ACU } from '.
 import { createSheetInsertPlan, generateDDL, validateDDLTextAgainstHeaders_ACU } from '../../data/sqlite/schema-mapper';
 import { hydrateTableDataStrict_ACU } from './sqlite-template-validation';
 import { buildCanonicalFullCheckpoint_ACU, buildCanonicalSheetCheckpoint_ACU } from './canonical-checkpoint-builder';
+import { introductionBaselineAiFloor_ACU } from './table-import-baseline';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { parseDDLColumnInfos_ACU, parseDDLTableName } from '../../shared/ddl-utils';
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
@@ -4405,6 +4406,35 @@ async function persistTableMutationLogV2Core_ACU(
         // 锚点应用时按名把旧 key 的数据并入（storage-frame-v2-replay.ts
         // mergeSameNameSheetIdentitiesForReplay_ACU），因此不在写入口拒绝。
         const introduced: TableSheetCheckpointV2_ACU[] = [];
+        // 重填早于「A 改名 B、新建 A」时，未来楼层保留着该批的空引入和改名。
+        // 给新 A 补锚前同时带上这次改名的表头，否则旧 A 会接管新 A 的首批写入。
+        // 只复制结构，不前移 B 的行、填写记录或其它批次；旧楼层的事件原样保留。
+        const refill = options.manualRefillSessionV1;
+        if (refill && missingSheetKeys.length) {
+          for (const index of refill.rangeIndices) {
+            if (index <= target.index) continue;
+            const later = readIsolatedTagData_ACU(chat[index], isolationKey)?.storageFrame;
+            const events = later?.sheetTimelineEvents;
+            if (!Array.isArray(events)) continue;
+            for (const { checkpoint: incoming } of events) {
+              if (!incoming?.commitBatchId || incoming.timeline?.kind !== 'sheet_introduction'
+                || !missingSheetKeys.includes(incoming.sheetKey) || incoming.data?.content?.length !== 1) continue;
+              for (const { checkpoint: peer } of events) {
+                if (peer?.commitBatchId !== incoming.commitBatchId || peer.timeline?.kind !== 'sheet_rebase') continue;
+                const previous = replayBeforeAppend?.data[peer.sheetKey] as Sheet_ACU | undefined;
+                if (!previous || canonicalizeDisplayName_ACU(previous.name) !== canonicalizeDisplayName_ACU(incoming.data.name)
+                  || canonicalizeDisplayName_ACU(previous.name) === canonicalizeDisplayName_ACU(peer.data.name)) continue;
+                introduced.push({
+                  kind: 'sheet_full', reason: 'schema_change', createdAt: now, sheetKey: peer.sheetKey,
+                  data: deepClone_ACU({ ...peer.data, content: [peer.data.content[0]] }),
+                  timeline: { kind: 'sheet_rebase', activateAtMessageIndex: target.index, afterSeq: getValidatedFrameTimelineBaseSeq_ACU(frame) },
+                });
+              }
+            }
+          }
+        }
+        const refillBatch = introduced.length ? generateCommitBatchId_ACU() : undefined;
+        for (const cp of introduced) cp.commitBatchId = refillBatch;
         for (const sheetKey of missingSheetKeys) {
           // 锚点只提供表结构，必须裁成 header-only：
           // 本次增量会自行写入数据行，若锚点带上同样的行，回放时会主键冲突
@@ -4457,6 +4487,7 @@ async function persistTableMutationLogV2Core_ACU(
           // timeline 决定回放时该表在本楼何时进入 state：必须早于本次追加的增量，且不得早于同楼已有事件。
           introduced.push({
             ...sheetCheckpointResult.checkpoint,
+            ...(refillBatch ? { commitBatchId: refillBatch } : {}),
             timeline: {
               kind: timelineKind,
               activateAtMessageIndex: target.index,
@@ -6413,7 +6444,14 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       const scheduleSummary = sanitizeSheetScheduleSummaryV2_ACU(scheduleSummaryBySheet[change.sheetKey], {
         maxAiFloor: currentAiFloor,
         dropEmpty: true,
-      });
+      }) ?? {};
+      const baseline = introductionBaselineAiFloor_ACU(currentAiFloor,
+        !!latestFullCheckpoint && latestFullCheckpoint.index < target.index, scheduleSummary);
+      if (baseline) {
+        scheduleSummary.lastImportBaselineAiFloor = baseline;
+        // 同次删除其他表时会直接建完整存档，不再持久化单表时间线。
+        scheduleSummaryBySheet[change.sheetKey] = scheduleSummary;
+      }
       checkpoints.push({
         kind: 'sheet_full',
         createdAt,
@@ -6421,7 +6459,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         commitBatchId,
         sheetKey: change.sheetKey,
         data: introductionSheets.get(change.sheetKey)!,
-        ...(scheduleSummary ? { scheduleSummary: deepClone_ACU(scheduleSummary) } : {}),
+        ...(Object.keys(scheduleSummary).length ? { scheduleSummary: deepClone_ACU(scheduleSummary) } : {}),
         event: { filledSheetKeys: [], changedSheetKeys: [change.sheetKey] },
         timeline: {
           kind: 'sheet_introduction' as const,

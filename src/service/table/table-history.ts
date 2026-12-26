@@ -12,7 +12,7 @@ export interface TableHistoryState_ACU {
     lastTrackedUpdateMessageIndex: number;
     latestDataAiFloor: number;
     lastTrackedUpdateAiFloor: number;
-    /** 导入快照覆盖的楼层，与实际填表完成记录分开。 */
+    /** 导入快照或后来加入的表所覆盖的楼层，与实际填表完成记录分开。 */
     lastImportBaselineAiFloor: number;
     /** 自动填表与追平共用的已覆盖前沿。 */
     lastCompletedAiFloor: number;
@@ -330,6 +330,12 @@ export function resolveTableHistoryStatesFromChat_ACU(
     for (const [isolationKey, frameRefs] of framesByIsolation) {
         if (!frameRefs.length) continue;
         const identity = resolveProgressIdentity_ACU(safeChat, isolationKey, transitions.has(isolationKey) ? undefined : frameRefs);
+        for (const [key, floor] of identity.introductionFloors ?? []) {
+            const target = redirectReplaySheetKey_ACU(identity, key);
+            if (uniqueOptions.get(target)?.isolationKey === isolationKey) {
+                importBaselineBySheetKey.set(target, Math.max(importBaselineBySheetKey.get(target) ?? 0, floor));
+            }
+        }
         for (const source of identity.keyRedirects.keys()) {
             const target = redirectReplaySheetKey_ACU(identity, source);
             if (target === source || uniqueOptions.get(target)?.isolationKey !== isolationKey) continue;
@@ -340,7 +346,7 @@ export function resolveTableHistoryStatesFromChat_ACU(
     }
     const mutable = new Map<string, MutableTableHistoryState_ACU>();
     for (const [sheetKey, options] of uniqueOptions) {
-        let baseline = 0;
+        let baseline = importBaselineBySheetKey.get(sheetKey) ?? 0;
         const keys = [sheetKey, ...(mergedKeys.get(sheetKey) ?? [])];
         for (const { frame, aiFloor } of framesByIsolation.get(options.isolationKey)!) {
             if (!isV2TagData_ACU({ storageFrame: frame })) continue;
