@@ -2689,6 +2689,12 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             const bucketStagedSheetKeys = [...allTargetSheetKeySet]
                 .filter(sheetKey => sqlScopedKeys([sheetKey]).length > 0)
                 .sort();
+            const effectiveSqlApplyScope = (capturedSqlApplyScope && options.futureReservedRowIdsBySheetKey && options.futureReservedRowIdsBySheetKey.size > 0)
+                ? { ...capturedSqlApplyScope }
+                : capturedSqlApplyScope;
+            if (effectiveSqlApplyScope && options.futureReservedRowIdsBySheetKey && options.futureReservedRowIdsBySheetKey.size > 0) {
+                attachSqlScopeReservedRowIdsBySheetKey_ACU(effectiveSqlApplyScope, options.futureReservedRowIdsBySheetKey);
+            }
             const staged = await options.stagingSession.applyBucket({
                 historicalBase: baseSnapshot,
                 saveTargetIndex: options.saveTargetIndex,
@@ -2696,7 +2702,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 updateMode: options.updateMode,
                 sqlTexts,
                 ...(bucketStagedSheetKeys.length > 0 ? { targetSheetKeys: bucketStagedSheetKeys } : {}),
-                sqlApplyScope: capturedSqlApplyScope,
+                sqlApplyScope: effectiveSqlApplyScope,
             });
             if (staged.ok === false) {
                 return {
@@ -4020,7 +4026,6 @@ async function processGroupedRuntimeChunkCore_ACU(
             const futureReservedRowIdsBySheetKey = (
                 !options.isImportMode
                 && !isManualRefillPath
-                && options.commitMode !== 'stage_only'
                 && hasV2StateMutationsAfterMessageIndex_ACU(bucketLiveChat, executionScope.isolationKey, bucket.saveTargetIndex)
             )
                 ? await collectFutureReservedRowIdsBySheetKey_ACU(

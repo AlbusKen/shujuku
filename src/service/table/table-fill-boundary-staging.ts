@@ -44,6 +44,7 @@ export type TableFillBoundaryDiagnosticCode_ACU =
   | 'runtime_publish_failed'
   | 'boundary_replay_mismatch'
   | 'boundary_existing_rows_conflict'
+  | 'staged_row_id_collision'
   | 'boundary_commit_failed';
 
 export type TableFillBoundaryStagingPhase =
@@ -890,6 +891,93 @@ function isBoundaryOperationChatCurrent_ACU(
     && chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey);
 }
 
+function extractCanonicalRowMapById_ACU(sheet: unknown): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const rows = extractCanonicalSheetDataRows_ACU(sheet);
+  for (const row of rows) {
+    const rowId = String(row[0] ?? '').trim();
+    if (!rowId) continue;
+    map.set(rowId, row);
+  }
+  return map;
+}
+
+function getSheetColumnIdentityKeys_ACU(sheet: unknown): string[] | null {
+  if (!sheet || typeof sheet !== 'object') return null;
+  const content = (sheet as any).content;
+  if (!Array.isArray(content) || !Array.isArray(content[0])) return null;
+  const headers = content[0].map((cell: unknown) => String(cell ?? '').trim());
+  const rawColIds = Array.isArray((sheet as any).columnIds) ? (sheet as any).columnIds : null;
+  const keys: string[] = [];
+  for (let i = 1; i < headers.length; i += 1) {
+    const colId = rawColIds && typeof rawColIds[i] === 'string' ? rawColIds[i].trim() : '';
+    keys.push(colId ? `id:${colId}` : `name:${headers[i]}`);
+  }
+  return keys;
+}
+
+function isStagedNewRowPreservedInHead_ACU(
+  stagedRow: string[],
+  candidateRow: string[],
+  overlaySheet: unknown,
+  candidateHeadSheet: unknown,
+): boolean {
+  const overlayKeys = getSheetColumnIdentityKeys_ACU(overlaySheet);
+  const headKeys = getSheetColumnIdentityKeys_ACU(candidateHeadSheet);
+  if (!overlayKeys || !headKeys) {
+    return JSON.stringify(stagedRow) === JSON.stringify(candidateRow);
+  }
+  if (overlayKeys.length === headKeys.length && overlayKeys.every((k, i) => k === headKeys[i])) {
+    return JSON.stringify(stagedRow) === JSON.stringify(candidateRow);
+  }
+  // 后续楼层若发生加列/调列序等结构变更，按列身份比对共同列的值
+  const headIndexByKey = new Map<string, number>();
+  const duplicatedHeadKeys = new Set<string>();
+  headKeys.forEach((key, idx) => {
+    if (headIndexByKey.has(key)) duplicatedHeadKeys.add(key);
+    else headIndexByKey.set(key, idx + 1);
+  });
+  for (let i = 0; i < overlayKeys.length; i += 1) {
+    const key = overlayKeys[i];
+    if (duplicatedHeadKeys.has(key)) continue;
+    const headColIdx = headIndexByKey.get(key);
+    if (headColIdx === undefined) continue;
+    const stagedVal = stagedRow[i + 1] ?? '';
+    const headVal = candidateRow[headColIdx] ?? '';
+    if (stagedVal !== headVal) return false;
+  }
+  return true;
+}
+
+/**
+ * 最后一道汇合保护：检查本次暂存新增的行（liveBoundary 中不存在的 row_id）
+ * 在后续楼层回放后是否被同号新增行覆盖或丢失。
+ * 既有行（liveBoundary 中已存在的 row_id）在后续楼层的正常修改和删除不在此检查范围，避免误报。
+ */
+function findOverwrittenStagedNewRowId_ACU(
+  liveBoundarySheet: unknown,
+  overlaySheet: unknown,
+  liveHeadSheet: unknown,
+  candidateHeadSheet: unknown,
+): string | null {
+  const liveBoundaryRows = extractCanonicalRowMapById_ACU(liveBoundarySheet);
+  const overlayRows = extractCanonicalRowMapById_ACU(overlaySheet);
+  const liveHeadRows = extractCanonicalRowMapById_ACU(liveHeadSheet);
+  const candidateHeadRows = extractCanonicalRowMapById_ACU(candidateHeadSheet);
+
+  for (const [rowId, stagedRow] of overlayRows) {
+    if (liveBoundaryRows.has(rowId)) continue;
+    // 该 row_id 在汇合前边界不存在，但 liveHead 已存在 -> 后续楼层同号新增，必发生覆盖/丢行
+    if (liveHeadRows.has(rowId)) return rowId;
+    const candidateRow = candidateHeadRows.get(rowId);
+    if (!candidateRow) return rowId;
+    if (!isStagedNewRowPreservedInHead_ACU(stagedRow, candidateRow, overlaySheet, candidateHeadSheet)) {
+      return rowId;
+    }
+  }
+  return null;
+}
+
 export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
   runId: string,
   options: {
@@ -1120,6 +1208,19 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
           }
           if (!candidateHead.data?.[sheetKey] || typeof candidateHead.data[sheetKey] !== 'object') {
             return failBoundary_ACU('selected_sheet_boundary_mismatch', `boundary commit 候选 head 缺少目标表：${sheetKey}。`);
+          }
+          const collidedRowId = findOverwrittenStagedNewRowId_ACU(
+            liveBoundary.data?.[sheetKey],
+            overlaySheets[sheetKey],
+            liveHead.data?.[sheetKey],
+            candidateHead.data?.[sheetKey],
+          );
+          if (collidedRowId !== null) {
+            logWarn_ACU(`[TableFillBoundaryStaging] staged_row_id_collision: runId=${runId}, cutoff=${options.originalFullIndex}, head=${headIndex}, sheetKey=${sheetKey}, rowId=${collidedRowId}`);
+            return failBoundary_ACU(
+              'staged_row_id_collision',
+              `boundary commit 检测到暂存新增行与后续楼层撞号被覆盖：${sheetKey}（row_id=${collidedRowId}），已取消汇合，原数据未改动。`,
+            );
           }
           continue;
         }

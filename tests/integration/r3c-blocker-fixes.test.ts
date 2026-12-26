@@ -1,0 +1,644 @@
+/**
+ * R3C 联合复核四类阻断修复回归测试（native 与 sqlite 双模式，均跑真实写盘与严格冷回放）
+ *
+ * @vitest-environment jsdom
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+
+const h = vi.hoisted(() => {
+  const state = {
+    chatKey: 'r3c-test-chat',
+    hostChatId: 'r3c-test-chat',
+    isolationKey: '',
+    storageMode: 'native' as 'native' | 'sqlite',
+    chat: [] as any[],
+    currentJsonTableData: null as Record<string, any> | null,
+    tableTemplate: '',
+    wasStoppedByUser: false,
+    settings: {
+      storageMode: 'native',
+      dataIsolationEnabled: false,
+      dataIsolationCode: '',
+      skipUpdateFloors: 0,
+      manualUpdateContextDepth: 5,
+      manualUpdateBatchSize: 5,
+      updateBatchSize: 5,
+      autoUpdateThreshold: 1,
+      autoUpdateFrequency: 1,
+      autoUpdateBatchSize: 5,
+      autoUpdateEnabled: true,
+      maxConcurrentGroups: 2,
+      vectorMemoryEnabled: false,
+      desktopPetEnabled: true,
+      apiMode: 'custom',
+      apiConfig: { useMainApi: false, url: 'http://localhost', apiKey: 'test', model: 'test' },
+      charCardPrompt: [{ role: 'system', content: 'prompt' }],
+      currentTemplatePresetName: '默认预设',
+      templatePresets: {} as Record<string, any>,
+    } as Record<string, any>,
+  };
+  const saveChatToHostStrict = vi.fn(async () => undefined);
+  const prepareAIInput = vi.fn(async () => ({ messages: [{ role: 'user', content: 'test' }] }));
+  const callCustomOpenAI = vi.fn(async () => '<tableEdit><!--\n--></tableEdit>');
+  return { state, saveChatToHostStrict, callCustomOpenAI, prepareAIInput };
+});
+
+vi.mock('../../src/shared/host-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/shared/host-api')>();
+  return {
+    ...actual,
+    SillyTavern_API_ACU: {
+      getCurrentChatId: () => h.state.hostChatId,
+      get chatId() { return h.state.hostChatId; },
+      saveChat: (...args: any[]) => h.saveChatToHostStrict(...args),
+    },
+    TavernHelper_API_ACU: {
+      createWorldbookReadGuard: vi.fn(async () => async () => undefined),
+      getLorebookEntries: vi.fn(async () => []),
+      setLorebookEntries: vi.fn(async () => undefined),
+      createLorebookEntries: vi.fn(async () => undefined),
+      deleteLorebookEntries: vi.fn(async () => undefined),
+      getLorebooks: vi.fn(async () => ['test-lorebook']),
+      getCharWorldbookNames: vi.fn(async () => ({ primary: 'test-lorebook', additional: [] })),
+    },
+  };
+});
+
+vi.mock('../../src/data/gateways/chat-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/gateways/chat-gateway')>();
+  return {
+    ...actual,
+    getChatArray_ACU: () => h.state.chat,
+    saveChatToHost_ACU: (...args: any[]) => h.saveChatToHostStrict(...args),
+    saveChatToHostStrict_ACU: (...args: any[]) => h.saveChatToHostStrict(...args),
+    saveChatToHostCoalesced_ACU: (...args: any[]) => h.saveChatToHostStrict(...args),
+    getCurrentChatId_ACU: () => h.state.chatKey,
+  };
+});
+
+vi.mock('../../src/shared/defaults-json.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/shared/defaults-json.js')>();
+  return {
+    ...actual,
+    get TABLE_TEMPLATE_ACU() { return h.state.tableTemplate || actual.TABLE_TEMPLATE_ACU; },
+  };
+});
+
+vi.mock('../../src/service/runtime/state-manager', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/runtime/state-manager')>();
+  return {
+    ...actual,
+    get settings_ACU() { return h.state.settings; },
+    get currentJsonTableData_ACU() { return h.state.currentJsonTableData; },
+    _set_currentJsonTableData_ACU: vi.fn((next: any) => { h.state.currentJsonTableData = next; }),
+    get currentChatFileIdentifier_ACU() { return h.state.chatKey; },
+    getCurrentIsolationKey_ACU: () => h.state.isolationKey,
+    get TABLE_TEMPLATE_ACU() { return h.state.tableTemplate; },
+    _set_TABLE_TEMPLATE_ACU: vi.fn((next: string) => { h.state.tableTemplate = next; }),
+    get allChatMessages_ACU() { return h.state.chat; },
+    get coreApisAreReady_ACU() { return true; },
+    get isAutoUpdatingCard_ACU() { return false; },
+    _set_isAutoUpdatingCard_ACU: vi.fn(),
+    get wasStoppedByUser_ACU() { return h.state.wasStoppedByUser; },
+    _set_wasStoppedByUser_ACU: vi.fn((v: boolean) => { h.state.wasStoppedByUser = Boolean(v); }),
+    _set_manualExtraHint_ACU: vi.fn(),
+  };
+});
+
+vi.mock('../../src/service/runtime/helpers-remaining', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/runtime/helpers-remaining')>();
+  return {
+    ...actual,
+    saveTableLocksForSheet_ACU: vi.fn(),
+    setSpecialIndexLockEnabled_ACU: vi.fn(),
+  };
+});
+
+vi.mock('../../src/service/table/storage-mode', () => ({
+  getCurrentStorageMode: () => h.state.storageMode,
+  isSqliteMode: () => h.state.storageMode === 'sqlite',
+}));
+
+vi.mock('../../src/service/ai/prompt-builder', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/ai/prompt-builder')>();
+  return {
+    ...actual,
+    callCustomOpenAI_ACU: (...args: any[]) => h.callCustomOpenAI(...args),
+    prepareAIInput_ACU: (...args: any[]) => h.prepareAIInput(...args),
+  };
+});
+
+vi.mock('../../src/data/repositories/profile-repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/repositories/profile-repo')>();
+  return {
+    ...actual,
+    readProfileTemplateFromStorage_ACU: () => h.state.tableTemplate || null,
+    saveCurrentProfileTemplate_ACU: vi.fn(),
+    readProfileTemplatePresetsFromStorage_ACU: () => h.state.settings.templatePresets || {},
+    saveProfileTemplatePresetsToStorage_ACU: vi.fn((presets: any) => {
+      h.state.settings.templatePresets = JSON.parse(JSON.stringify(presets || {}));
+    }),
+  };
+});
+
+vi.mock('../../src/service/settings/settings-service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/settings/settings-service')>();
+  return {
+    ...actual,
+    applyTemplateScopeForCurrentChat_ACU: vi.fn(() => ({ mode: 'inherit_global' })),
+    saveSettings_ACU: vi.fn(() => ({ saved: true })),
+  };
+});
+
+vi.mock('../../src/data/gateways/character-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/gateways/character-gateway')>();
+  return {
+    ...actual,
+    getCharLorebooks_ACU: vi.fn(async () => ({ primary: 'test-lorebook', additional: [] })),
+    getCurrentCharacterWorldbookBinding_ACU: vi.fn(async () => ({
+      primary: 'test-lorebook',
+      additional: [],
+      orderedNames: ['test-lorebook'],
+      apiSource: 'getCharWorldbookNames',
+    })),
+  };
+});
+
+vi.mock('../../src/service/worldbook/worldbook-service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/service/worldbook/worldbook-service')>();
+  return {
+    ...actual,
+    getCombinedWorldbookContent_ACU: vi.fn(async () => ''),
+    getCurrentCharPrimaryLorebook_ACU: vi.fn(async () => 'test-lorebook'),
+    getLorebookEntries_ACU: vi.fn(async () => []),
+  };
+});
+
+vi.mock('../../src/service/worldbook/pipeline', () => ({
+  loadAllChatMessages_ACU: vi.fn(async () => h.state.chat),
+  updateReadableLorebookEntry_ACU: vi.fn(async () => undefined),
+  getCombinedWorldbookContent_ACU: vi.fn(async () => ''),
+  refreshMergedDataAndNotify_ACU: vi.fn(async () => {
+    const { mergeAllIndependentTablesDetailed_ACU } = await import('../../src/service/runtime/helpers-data-merge');
+    const merged = await mergeAllIndependentTablesDetailed_ACU();
+    if (merged?.data) {
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(merged.data));
+    }
+    return { degraded: false };
+  }),
+}));
+
+vi.mock('../../src/shared/notice-hub', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/shared/notice-hub')>();
+  return {
+    ...actual,
+    notify_ACU: vi.fn(),
+    getNoticeHubSnapshot_ACU: vi.fn(() => ({ tasks: [], notices: [] })),
+  };
+});
+
+vi.mock('../../src/presentation-v2/bootstrap/mount', () => ({
+  openAcuV2App: vi.fn(async () => undefined),
+  getAcuV2PiniaForBridge: vi.fn(() => null),
+}));
+
+import {
+  clearLiveReplayCache_ACU,
+  loadTableStateFromFramesV2Detailed_ACU,
+} from '../../src/service/table/storage-frame-v2-replay';
+import {
+  persistTableMutationLogV2_ACU,
+} from '../../src/service/table/storage-frame-v2-persist';
+import {
+  commitStagedSheetsAtFullBoundaryAtomic_ACU,
+  detectPreBoundaryCheckpointConflicts_ACU,
+  hasBoundaryExistingRowsConflict_ACU,
+  readOriginalFullFrameFingerprint_ACU,
+} from '../../src/service/table/table-fill-boundary-staging';
+import {
+  executeAutoFillStagingGroups_ACU,
+  orchestrateManualCatchUp_ACU,
+  processGroupedRuntimeChunk_ACU,
+  processUpdates_ACU,
+} from '../../src/service/table/update-orchestrator';
+import {
+  buildAutoUpdatePlan_ACU,
+  executeAutoUpdatePlan_ACU,
+} from '../../src/service/table/update-scheduler';
+import { setChatSheetGuideDataForIsolationKey_ACU } from '../../src/service/template/chat-scope';
+import {
+  disposeStorageProvider,
+  initStorageProvider,
+  reloadStorageProvider,
+} from '../../src/service/table/table-storage-strategy';
+import { refreshMergedDataAndNotify_ACU } from '../../src/service/worldbook/pipeline';
+import { runUnreadableRecoveryChoiceFlow_ACU } from '../../src/presentation-v2/composables/useUnreadableRecoveryChoiceFlow';
+import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
+import { useToastStore, __resetToastStoreForTests } from '../../src/presentation-v2/stores/toast-store';
+
+function makeSheet(
+  uid: string,
+  name: string,
+  rows: string[][] = [],
+  orderNo = 0,
+  extra?: { groupId?: number; batchSize?: number; headers?: string[]; ddl?: string; columnIds?: string[] },
+) {
+  const headers = extra?.headers ?? ['row_id', '名称'];
+  const ddl = extra?.ddl ?? `CREATE TABLE ${uid} (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT -- 名称\n);`;
+  return {
+    uid,
+    name,
+    content: [headers, ...rows],
+    sourceData: { note: '', initNode: '', deleteNode: '', updateNode: '', ddl },
+    ...(extra?.columnIds ? { columnIds: [...extra.columnIds] } : {}),
+    updateConfig: {
+      contextDepth: 5,
+      updateFrequency: 1,
+      batchSize: extra?.batchSize ?? 5,
+      skipFloors: 0,
+      groupId: extra?.groupId ?? -1,
+    },
+    exportConfig: {},
+    orderNo,
+  };
+}
+
+function makeAiMsg(mes: string) {
+  return { is_user: false, mes } as Record<string, any>;
+}
+
+function resetAll(mode: 'native' | 'sqlite', batchSize = 5) {
+  disposeStorageProvider();
+  setActivePinia(createPinia());
+  const dialog = useDialogStore();
+  vi.spyOn(dialog, 'alert').mockResolvedValue(undefined);
+  vi.spyOn(dialog, 'confirm').mockResolvedValue(true);
+  __resetToastStoreForTests();
+  clearLiveReplayCache_ACU();
+  h.state.chatKey = `r3c-${mode}-${Math.random().toString(36).slice(2, 6)}`;
+  h.state.hostChatId = h.state.chatKey;
+  h.state.isolationKey = '';
+  h.state.storageMode = mode;
+  h.state.settings.storageMode = mode;
+  h.state.settings.skipUpdateFloors = 0;
+  h.state.settings.manualUpdateBatchSize = batchSize;
+  h.state.settings.updateBatchSize = batchSize;
+  h.state.settings.autoUpdateBatchSize = batchSize;
+  h.state.settings.autoUpdateThreshold = 1;
+  h.state.settings.autoUpdateFrequency = 1;
+  h.state.settings.maxConcurrentGroups = 2;
+  h.state.chat = [];
+  h.state.currentJsonTableData = null;
+  h.state.tableTemplate = '';
+  h.state.wasStoppedByUser = false;
+  h.saveChatToHostStrict.mockReset();
+  h.saveChatToHostStrict.mockResolvedValue(undefined);
+  h.prepareAIInput.mockClear();
+  h.callCustomOpenAI.mockReset();
+  h.callCustomOpenAI.mockImplementation(async () => '<tableEdit><!--\n--></tableEdit>');
+}
+
+async function persistFloor(params: {
+  targetMessageIndex: number;
+  afterData: Record<string, any>;
+  operations: any[];
+  filledSheetKeys: string[];
+  changedSheetKeys: string[];
+  rev: string;
+  source?: string;
+}) {
+  return persistTableMutationLogV2_ACU({
+    targetMessageIndex: params.targetMessageIndex,
+    isolationKey: '',
+    source: (params.source ?? 'auto_fill') as any,
+    afterData: JSON.parse(JSON.stringify(params.afterData)) as any,
+    operations: params.operations,
+    filledSheetKeys: params.filledSheetKeys,
+    candidateChangedSheetKeys: params.changedSheetKeys,
+    transactionContext: {
+      baseRevision: params.rev,
+      assertFresh: () => undefined,
+      runCommit: async (commit: any) => commit(),
+    },
+  });
+}
+
+async function coldReplayStrict() {
+  clearLiveReplayCache_ACU();
+  return loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+    updateRuntimeState: false,
+    compatibilityMode: 'disabled',
+  });
+}
+
+async function runCatchUp(targetKeys: string[], choiceValue: string | null = null) {
+  const dialog = useDialogStore();
+  const dialogs: Array<{ title: string; actions: string[]; message: string }> = [];
+  vi.spyOn(dialog as any, 'choose').mockImplementation(async (opts: any) => {
+    dialogs.push({
+      title: String(opts?.title || ''),
+      actions: (opts?.actions || []).map((a: any) => String(a.value)),
+      message: String(opts?.message || ''),
+    });
+    return choiceValue;
+  });
+  const res = await orchestrateManualCatchUp_ACU(
+    targetKeys,
+    () => refreshMergedDataAndNotify_ACU() as any,
+    {
+      resolveUnreadableRecoveryChoice: (req: any) => runUnreadableRecoveryChoiceFlow_ACU({
+        actionText: req.actionText,
+        isolationKey: req.isolationKey,
+        scopeBefore: req.scopeBefore,
+        rewriteState: req.rewriteState,
+        runtimeTableData: req.runtimeTableData,
+        dialogStore: dialog,
+        toastStore: useToastStore(),
+      }),
+    },
+  );
+  let coldData: any = null;
+  let coldErr: string | null = null;
+  try {
+    coldData = (await coldReplayStrict())?.data;
+  } catch (e: any) {
+    coldErr = String(e?.message || e);
+  }
+  return { res, dialogs, coldData, coldErr };
+}
+
+/** 与生产 settings-ui-trigger.ts 一致：SQLite 普通组不走 processGroupedUpdates，走 processUpdates_ACU */
+async function runAutoFillProductionWiring() {
+  const plan = buildAutoUpdatePlan_ACU(h.state.chat, h.state.currentJsonTableData!, h.state.settings, '');
+  const useGroupedAutoUpdates = h.state.storageMode !== 'sqlite';
+  const autoRes = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
+    processUpdates: (indices, updateMode, opts) => processUpdates_ACU(indices, updateMode, opts),
+    ...(useGroupedAutoUpdates
+      ? {
+          processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
+        }
+      : {}),
+    processStagingGroupedUpdates: (groups, updateMode, opts) => executeAutoFillStagingGroups_ACU(groups, updateMode, {
+      ...opts,
+      boundary: plan.boundary,
+    }),
+    refreshData: async () => refreshMergedDataAndNotify_ACU() as any,
+    loadAllChatMessages: async () => undefined,
+    purgeOldLayerData: async () => undefined,
+  });
+  let coldData: any = null;
+  let coldErr: string | null = null;
+  try {
+    coldData = (await coldReplayStrict())?.data;
+  } catch (e: any) {
+    coldErr = String(e?.message || e);
+  }
+  return { plan, autoRes, coldData, coldErr };
+}
+
+describe('R3C 阻断 1：暂存段撞号与汇合保护', () => {
+  for (const mode of ['native', 'sqlite'] as const) {
+    it(`跨存档暂存段追平撞号 (${mode})：存档后有手动新增 row_id=1 时，存档前 AI 行与手动行都保留`, async () => {
+      resetAll(mode, 1);
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1, { batchSize: 1 }),
+      };
+      const fullAtIdx1 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1, { batchSize: 1 }),
+      };
+      const afterManualIdx2 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '手动红药']], 1, { batchSize: 1 }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [
+        makeAiMsg('AI 1 存档前待填'),
+        makeAiMsg('AI 2 完整存档（背包空）'),
+        makeAiMsg('AI 3 存档后手动新增 row_id=1'),
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 1,
+        afterData: fullAtIdx1,
+        operations: [],
+        filledSheetKeys: ['sheet_status'],
+        changedSheetKeys: ['sheet_status'],
+        rev: 'b1-catchup-1',
+      })).saved).toBe(true);
+      expect((await persistFloor({
+        targetMessageIndex: 2,
+        afterData: afterManualIdx2,
+        operations: mode === 'sqlite'
+          ? [{
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_bag',
+              tableName: 'sheet_bag',
+              statements: ["INSERT INTO sheet_bag (row_id, name) VALUES (1, '手动红药')"],
+            }]
+          : [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', '手动红药'] }],
+        filledSheetKeys: [],
+        changedSheetKeys: ['sheet_bag'],
+        rev: 'b1-catchup-2',
+        source: 'manual_crud',
+      })).saved).toBe(true);
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(afterManualIdx2));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+
+      let callIdx = 0;
+      h.callCustomOpenAI.mockImplementation(async () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return mode === 'sqlite'
+            ? "<tableEdit><!--\nINSERT INTO sheet_bag (name) VALUES ('存档前AI古剑');\n--></tableEdit>"
+            : '<tableEdit><!--\ninsertRow(1, {"0": "存档前AI古剑"})\n--></tableEdit>';
+        }
+        return '<tableEdit><!--\n--></tableEdit>';
+      });
+
+      const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag']);
+      expect(dialogs).toHaveLength(0);
+      expect(res.success).toBe(true);
+      expect(coldErr).toBeNull();
+      const rows = coldData?.sheet_bag?.content?.slice(1) || [];
+      const names = rows.map((r: any[]) => r[1]);
+      expect(names).toContain('存档前AI古剑');
+      expect(names).toContain('手动红药');
+      expect(rows.length).toBe(2);
+      expect(new Set(rows.map((r: any[]) => String(r[0]))).size).toBe(2);
+    });
+
+    it(`跨存档暂存段自动填表撞号 (${mode})：存档后有手动新增 row_id=1 时，存档前 AI 行与手动行都保留`, async () => {
+      resetAll(mode, 1);
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1, { batchSize: 1 }),
+      };
+      const fullAtIdx1 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1, { batchSize: 1 }),
+      };
+      const afterManualIdx2 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_status: makeSheet('sheet_status', '状态', [['1', '健康']], 0, { batchSize: 1 }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '手动红药']], 1, { batchSize: 1 }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [
+        makeAiMsg('AI 1 存档前待填'),
+        makeAiMsg('AI 2 完整存档（背包空）'),
+        makeAiMsg('AI 3 存档后手动新增 row_id=1'),
+      ];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+        reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+      });
+      expect((await persistFloor({
+        targetMessageIndex: 1,
+        afterData: fullAtIdx1,
+        operations: [],
+        filledSheetKeys: ['sheet_status'],
+        changedSheetKeys: ['sheet_status'],
+        rev: 'b1-auto-1',
+      })).saved).toBe(true);
+      expect((await persistFloor({
+        targetMessageIndex: 2,
+        afterData: afterManualIdx2,
+        operations: mode === 'sqlite'
+          ? [{
+              kind: 'sql_sheet_batch',
+              sheetKey: 'sheet_bag',
+              tableName: 'sheet_bag',
+              statements: ["INSERT INTO sheet_bag (row_id, name) VALUES (1, '手动红药')"],
+            }]
+          : [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', '手动红药'] }],
+        filledSheetKeys: ['sheet_status'],
+        changedSheetKeys: ['sheet_bag'],
+        rev: 'b1-auto-2',
+        source: 'manual_crud',
+      })).saved).toBe(true);
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(afterManualIdx2));
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+
+      let bagCalls = 0;
+      h.callCustomOpenAI.mockImplementation(async () => {
+        bagCalls += 1;
+        if (bagCalls === 1) {
+          return mode === 'sqlite'
+            ? "<tableEdit><!--\nINSERT INTO sheet_bag (name) VALUES ('自动AI古剑');\n--></tableEdit>"
+            : '<tableEdit><!--\ninsertRow(1, {"0": "自动AI古剑"})\n--></tableEdit>';
+        }
+        return '<tableEdit><!--\n--></tableEdit>';
+      });
+
+      const { autoRes, coldData, coldErr } = await runAutoFillProductionWiring();
+      expect(autoRes.success).toBe(true);
+      expect(coldErr).toBeNull();
+      const rows = coldData?.sheet_bag?.content?.slice(1) || [];
+      const names = rows.map((r: any[]) => r[1]);
+      expect(names).toContain('自动AI古剑');
+      expect(names).toContain('手动红药');
+      expect(rows.length).toBe(2);
+      expect(new Set(rows.map((r: any[]) => String(r[0]))).size).toBe(2);
+    });
+  }
+
+  it('commitStagedSheetsAtFullBoundaryAtomic_ACU 最后一道保护：暂存新增行被后续同号新增行覆盖时不得返回成功；既有行的正常修改和删除不误报', async () => {
+    resetAll('native', 5);
+    const tpl = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
+    };
+    const fullAtIdx1 = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['10', '旧剑'], ['20', '旧甲']], 0),
+    };
+    const afterSuffixIdx2 = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['10', '升级剑'], ['1', '后续手动红药']], 0),
+    };
+    h.state.tableTemplate = JSON.stringify(tpl);
+    h.state.chat = [
+      makeAiMsg('AI 1 存档前'),
+      makeAiMsg('AI 2 完整存档'),
+      makeAiMsg('AI 3 后续改10、删20、新增1'),
+    ];
+    setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), {
+      reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)),
+    });
+    expect((await persistFloor({
+      targetMessageIndex: 1,
+      afterData: fullAtIdx1,
+      operations: [],
+      filledSheetKeys: [],
+      changedSheetKeys: [],
+      rev: 'guard-1',
+    })).saved).toBe(true);
+    expect((await persistFloor({
+      targetMessageIndex: 2,
+      afterData: afterSuffixIdx2,
+      operations: [
+        { kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '10', cells: ['10', '升级剑'] },
+        { kind: 'row_delete', sheetKey: 'sheet_bag', rowId: '20' },
+        { kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', '后续手动红药'] },
+      ],
+      filledSheetKeys: [],
+      changedSheetKeys: ['sheet_bag'],
+      rev: 'guard-2',
+      source: 'manual_crud',
+    })).saved).toBe(true);
+    clearLiveReplayCache_ACU();
+
+    const chatBeforeCollision = JSON.stringify(h.state.chat);
+    const fp = readOriginalFullFrameFingerprint_ACU(h.state.chat, '', 1);
+    // 1) 撞号场景：stagedSnapshot 新增了 row_id='1'，会被后续 row_id='1' 覆盖 -> 必须拒绝且零改动
+    const collidingRes = await commitStagedSheetsAtFullBoundaryAtomic_ACU('run-collide', {
+      chatKey: h.state.chatKey,
+      isolationKey: '',
+      originalFullIndex: 1,
+      originalFullFingerprint: fp,
+      stagedSnapshot: {
+        sheet_bag: makeSheet('sheet_bag', '背包', [['10', '旧剑'], ['20', '旧甲'], ['1', '撞号AI古剑']], 0),
+      },
+      targetSheetKeys: ['sheet_bag'],
+    });
+    expect(collidingRes.ok).toBe(false);
+    expect(JSON.stringify(h.state.chat)).toBe(chatBeforeCollision);
+
+    // 2) 正常场景：stagedSnapshot 新增未撞号的 row_id='30'，后续楼层对既有行 10 修改、20 删除 -> 不得误报，冷回放全部保留
+    const safeRes = await commitStagedSheetsAtFullBoundaryAtomic_ACU('run-safe', {
+      chatKey: h.state.chatKey,
+      isolationKey: '',
+      originalFullIndex: 1,
+      originalFullFingerprint: fp,
+      stagedSnapshot: {
+        sheet_bag: makeSheet('sheet_bag', '背包', [['10', '旧剑'], ['20', '旧甲'], ['30', '不撞号AI古剑']], 0),
+      },
+      targetSheetKeys: ['sheet_bag'],
+    });
+    expect(safeRes.ok).toBe(true);
+    const cold = await coldReplayStrict();
+    const rows = cold?.data?.sheet_bag?.content?.slice(1) || [];
+    expect(rows).toEqual([
+      ['10', '升级剑'],
+      ['30', '不撞号AI古剑'],
+      ['1', '后续手动红药'],
+    ]);
+  });
+});
