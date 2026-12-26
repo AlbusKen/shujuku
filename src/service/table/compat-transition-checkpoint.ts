@@ -88,6 +88,13 @@ function isCompatCheckpoint_ACU(value: unknown): value is CompatTransitionCheckp
     && hasValidCutoffAndCommonFields_ACU(checkpoint);
 }
 
+/** 过渡根可严格回放，但固化时跳过的未知操作仍是可导出的旧记录。 */
+export function transitionSkippedUnknownOperations_ACU(transition: TransitionCheckpointRef_ACU | null): boolean {
+  const checkpoint = transition?.checkpoint;
+  return checkpoint?.kind === 'compat_replay_transition'
+    && checkpoint.tolerances.some(code => code.startsWith('unknown_operation_kind_skipped:'));
+}
+
 export function findLatestSpv79TransitionCheckpoint_ACU(
   chat: any[] | null | undefined,
   isolationKey: string,

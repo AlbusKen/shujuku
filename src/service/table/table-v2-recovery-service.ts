@@ -28,6 +28,7 @@ import {
   dedupeCompatTransitionRowIdentities_ACU,
   findLatestTransitionCheckpoint_ACU,
   isFrameArtifactAfterSpv79TransitionCutoff_ACU,
+  transitionSkippedUnknownOperations_ACU,
 } from './compat-transition-checkpoint';
 import { didSqliteFallbackAfterReload_ACU, reloadStorageProvider } from './table-storage-strategy';
 import {
@@ -2714,9 +2715,7 @@ function scanArchiveUnreadableRecords_ACU(
     if (isReplayableV2TagData_ACU(tagData)) {
       // 帧格式合法不代表操作都读得出。过渡根已吸收的未知操作仅计入旧记录提示，
       // 原日志随过渡根保留在备份中，不把它当作当前表损坏。
-      if (transitionRef?.messageIndex === messageIndex
-        && transitionRef.checkpoint.kind === 'compat_replay_transition'
-        && transitionRef.checkpoint.tolerances.some(code => code.startsWith('unknown_operation_kind_skipped:'))) {
+      if (transitionRef?.messageIndex === messageIndex && transitionSkippedUnknownOperations_ACU(transitionRef)) {
         unreadableOldRecords.push({
           messageIndex, aiFloor, attributable: false,
           reason: '兼容回放时跳过了无法识别的旧操作',

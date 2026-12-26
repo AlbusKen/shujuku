@@ -545,7 +545,7 @@ describe('R4：完整存档后有兼容过渡根', () => {
   }
 
   function checkBackup() {
-    const backup = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU({ chat: h.state.chat, isolationKey: '' }));
+    const backup = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU({ chat: savedChat, isolationKey: '' }));
     expect(backup).toContain('corrupt_unknown_op_after_root');
     expect(backup).toContain('post-bad-1');
   }
@@ -595,6 +595,11 @@ describe('R4：完整存档后有兼容过渡根', () => {
     if (kind === '追平') {
       const result = await orchestrateManualCatchUp_ACU(keys, refreshData, {});
       expect(result.success, result.error).toBe(true);
+      expect(result.currentTableArchiveNotice).toMatch(/旧记录读不出.*原记录.*可导出/);
+      expect(result.currentTableArchiveNotice?.match(/旧记录读不出/g)).toHaveLength(1);
+      const again = await orchestrateManualCatchUp_ACU(keys, refreshData, {});
+      expect(again.outcome).toBe('no_work');
+      expect(again.currentTableArchiveNotice).toBeUndefined();
     } else {
       const plan = buildAutoUpdatePlan_ACU(h.state.chat, h.state.currentJsonTableData!, h.state.settings, '');
       const result = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
@@ -615,6 +620,39 @@ describe('R4：完整存档后有兼容过渡根', () => {
     expect(data[keys[0]].content.map(row => row[1])).toEqual(['名称', '大厅1', '大厅7']);
     expect(data[keys[1]].content.slice(1)).toEqual([['1', 'AM0001', '旧纪要']]);
     checkBackup();
+  });
+
+  it('正常聊天追平：不显示旧记录轻提示，不改写原存档', async () => {
+    const { keys, choose } = await buildChat(true);
+    delete h.state.chat[8].TavernDB_ACU_IsolatedData;
+    clearLiveReplayCache_ACU();
+    h.callCustomOpenAI.mockResolvedValue('<tableEdit><!--\ninsertRow(0, {"0":"大厅7"})\n--></tableEdit>');
+    const result = await orchestrateManualCatchUp_ACU(keys,
+      async () => { await refreshMergedDataAndNotify_ACU(); }, {});
+    expect(result.success, result.error).toBe(true);
+    expect(result.currentTableArchiveNotice).toBeUndefined();
+    expect(choose).not.toHaveBeenCalled();
+    expect(savedChat[6].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.kind).toBe('full');
+    expect((await coldRead())[keys[0]].content.map(row => row[1])).toEqual(['名称', '大厅1', '大厅7']);
+  });
+
+  it.each(['取消', '保存失败'])('D2 重填前建档%s：零批次，原聊天完整保留', async kind => {
+    const { keys } = await buildChat(true);
+    const before = JSON.stringify(h.state.chat);
+    const abort = new AbortController();
+    if (kind === '取消') abort.abort();
+    else h.saveChatToHostStrict.mockRejectedValueOnce(new Error('模拟保存失败'));
+    const process = vi.fn();
+    const result = await orchestrateManualUpdate_ACU(keys, process,
+      async () => { await refreshMergedDataAndNotify_ACU(); },
+      { clearBeforeUpdate: true, abortSignal: abort.signal });
+    expect(result.success).toBe(false);
+    if (kind === '取消') expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    else expect(result.error).toContain('模拟保存失败');
+    expect(result.currentTableArchiveNotice).toBeUndefined();
+    expect(process).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(before);
+    expect(JSON.stringify(savedChat)).toBe(before);
   });
 
   it('D1 建档保存失败：原聊天完整回滚，不提示已留备份', async () => {
