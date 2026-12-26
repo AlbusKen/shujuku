@@ -6325,22 +6325,6 @@ export async function orchestrateManualCatchUp_ACU(
         if (!isInitialScopeCurrent()) {
             return buildScopeSwitchedBlockedResult(plan, rewriteState.rewriteUsed);
         }
-        if (catchUpBoundaryConflictCheck.conflicts.length > 0) {
-            const conflictDesc = catchUpBoundaryConflictCheck.conflicts
-                .map(item => `「${item.sheetName}」（${item.sheetKey}，存档已有 ${item.liveBoundaryRowCount} 行、存档前基底 ${item.preBaseRowCount} 行）`)
-                .join('、');
-            return {
-                success: false,
-                outcome: 'blocked',
-                error: `跨完整存档追平已中止：${conflictDesc}在完整存档楼层（消息 #${originalFullIndex}）已存在存档前未包含的行数据，直接跨存档补填会覆盖既有行。请确认或仅选择无冲突的表后再追平，当前数据未改动。`,
-                catchUpPlan: plan,
-                committedBucketCount: 0,
-                dataCommitted: false,
-                replayVerified: false,
-                terminalProgressSaved: false,
-                diagnosticCode: 'boundary_existing_rows_conflict',
-            };
-        }
         stagingRun = createTableFillStagingRunContext_ACU({
             runId,
             chatKey: boundaryPlan.scope.chatKey,

@@ -451,8 +451,6 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
       expect(res.success).toBe(false);
       expect((res as any).diagnosticCode).toBe('boundary_existing_rows_conflict');
       expect(res.error).toContain('sheet_bag');
-      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
-      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
       expect(coldErr).toBeNull();
       expect(coldData?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑']]);
       expect(coldData?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
@@ -741,13 +739,12 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         h.saveChatToHostStrict.mockClear();
         h.callCustomOpenAI.mockClear();
 
-        // 1) 追平两张表：完成建档与备份，但因 sheet_ally 新存档含「凯尔」与存档前基底冲突，在追平写前明确报错，不覆盖「凯尔」
+        // 1) 追平两张表：完成建档与备份，但因 sheet_ally 新存档含「凯尔」与存档前基底冲突，在边界汇合写入前明确报错，不覆盖「凯尔」
         const { res, coldData, coldErr } = await runCatchUp(['sheet_bag', 'sheet_ally'], 'use_last_usable');
         expect(res.success).toBe(false);
         expect((res as any).diagnosticCode).toBe('boundary_existing_rows_conflict');
         expect(res.error).toContain('已以当前表格建立新存档并留有备份');
         expect(res.error).toContain('sheet_ally');
-        expect(h.callCustomOpenAI).not.toHaveBeenCalled();
         expect(coldErr).toBeNull();
         expect(coldData?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑']]);
         expect(coldData?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
