@@ -452,7 +452,7 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
   }
 
   for (const mode of ['native', 'sqlite'] as const) {
-    it.each(['a 每批写入', 'b 仅后段写入', 'c 双组：基线第二组受阻，不误报成功且保留首组全部行'] as const)(`${mode} 部分存档 %s`, async scenario => {
+    it.each(['a 每批写入', 'b 仅后段写入', 'c 双组：两组均保留全部四行'] as const)(`${mode} 部分存档 %s`, async scenario => {
       resetAll(mode, 1);
       const grouped = scenario.startsWith('c');
       const onlyPost = scenario.startsWith('b');
@@ -503,14 +503,6 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
       const saved = await readDiskData();
       expect(calls.sheet_bag).toBe(4);
       expect(saved.sheet_bag.content).toEqual(onlyPost ? [columns, ['1', '饼4', '4']] : expected(4));
-      if (grouped && !result.success) {
-        // 9be1e9e2 已有问题：首组汇合释放 session，第二组尚未调用 AI 就失败。
-        // 在独立修复之前，仍严格要求第一组不丢行、第二组零写入且准确报告失败。
-        expect(result.error).toContain('stage_only 执行缺少有效 staging session');
-        expect(calls.sheet_gem).toBe(0);
-        expect(saved.sheet_gem).toBeUndefined();
-        return;
-      }
       expect(result.success, result.error).toBe(true);
       if (grouped) {
         expect(calls.sheet_gem).toBe(4);
@@ -518,6 +510,36 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
           ['row_id', '名称'], ['1', '石1'], ['2', '石2'], ['3', '石3'], ['4', '石4'],
         ]);
       }
+    });
+
+    it(`${mode} 汇合后首个后段批次停止：冷启动续跑只补存档所在楼层`, async () => {
+      const template = inventory();
+      await setup(mode, inventory([['1', '重填前', '8']]), 3, 4, template);
+      h.state.settings.manualUpdateContextDepth = 4;
+      let n = 0;
+      h.callCustomOpenAI.mockImplementation(async () => {
+        if (n === 3) {
+          h.state.wasStoppedByUser = true;
+          throw new DOMException('停止', 'AbortError');
+        }
+        return response(++n);
+      });
+      const stopped = await refill();
+      expect(stopped.success).toBe(false);
+      expect(stopped.committedBucketCount).toBe(3);
+      const saved = await readDiskData();
+      expect(saved.sheet_bag.content).toEqual(expected(3));
+      h.state.currentJsonTableData = saved;
+      h.state.wasStoppedByUser = false;
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      h.callCustomOpenAI.mockImplementation(async () => response(++n));
+      const resumed = await refill(true);
+      expect(resumed.success, resumed.error).toBe(true);
+      expect(n).toBe(4);
+      expect((await readDisk()).content).toEqual(expected(4));
     });
 
     for (const batch of [1, 2]) {
