@@ -1113,4 +1113,186 @@ describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mod
       expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
     }
   });
+
+  it('5. 无名隐藏表不得静默认领：内容有效不认领；内容损坏按历史名核对，查不到名时位置键 sheet_数字 不认领、非位置键精确同键仅询问', async () => {
+    const buildHiddenNamedSheetChat = async (hiddenKey: string, hiddenName: string) => {
+      resetAll(mode);
+      const oldSheet = makeSheet(hiddenKey, hiddenName, [['1', '亚瑟王']], 0);
+      const initData = {
+        mate: { type: 'chatSheets', version: 1 },
+        [hiddenKey]: oldSheet,
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 1),
+      };
+      h.state.tableTemplate = JSON.stringify(initData);
+      h.state.chat = [makeAiMsg('AI 1')];
+      expect((await persistFloor({
+        targetMessageIndex: 0,
+        afterData: initData,
+        operations: [],
+        filledSheetKeys: [hiddenKey, 'sheet_bag'],
+        changedSheetKeys: [hiddenKey, 'sheet_bag'],
+        rev: 'u-1',
+      })).saved).toBe(true);
+      h.state.chat.push(makeAiMsg('AI 2'));
+      const afterHide = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0),
+      };
+      expect((await commitCurrentFloorTemplateChanges_ACU({
+        isolationKey: '',
+        sheetChanges: [{ kind: 'hide', sheetKey: hiddenKey, sheetData: oldSheet as any }],
+        guideData: afterHide as any,
+        templateSource: afterHide as any,
+        syncTemplateScope: false,
+        source: 'test_hide_unnamed',
+        reason: 'hide_unnamed',
+        storageMode: mode,
+      })).saved).toBe(true);
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(afterHide));
+      h.state.tableTemplate = JSON.stringify(afterHide);
+      h.saveChatToHostStrict.mockClear();
+      clearLiveReplayCache_ACU();
+    };
+
+    // 5A. 内容有效但没有名称：按基线处理，不认领、不合并旧行、不弹窗
+    {
+      await buildHiddenNamedSheetChat('sheet_0', '角色信息');
+      const frame2 = h.state.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame;
+      frame2.sheetTimelineEvents[0].checkpoint.data.name = '';
+      if (frame2.perSheetCheckpoints?.sheet_0?.data) {
+        frame2.perSheetCheckpoints.sheet_0.data.name = '';
+      }
+      clearLiveReplayCache_ACU();
+
+      const unrelatedTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_0: makeSheet('sheet_0', '地图列表', [], 0, {
+          headers: ['row_id', '地点'],
+          ddl: 'CREATE TABLE sheet_0 (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  place TEXT -- 地点\n);',
+        }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1),
+      };
+      upsertTemplatePreset_ACU('无名有效隐藏表异名预设', JSON.stringify(unrelatedTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      await useTableTemplatePresets().selectChatPreset('无名有效隐藏表异名预设');
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(useToastStore().items.filter(i => i.kind === 'error')).toEqual([]);
+      clearLiveReplayCache_ACU();
+      const rep = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      const mapSheets = Object.entries(rep?.data || {})
+        .filter(([k, v]: any) => k.startsWith('sheet_') && v?.name === '地图列表')
+        .map(([k, v]: any) => ({ key: k, rows: v.content.slice(1) }));
+      expect(mapSheets).toHaveLength(1);
+      expect(mapSheets[0].rows).toEqual([]);
+      expect(JSON.stringify(rep?.data || {})).not.toContain('亚瑟王');
+    }
+
+    // 5B-1. 内容损坏且无名，但其他历史记录有名称「角色信息」，与模板「地图列表」不一致 -> 不认领、不弹窗
+    {
+      await buildHiddenNamedSheetChat('sheet_0', '角色信息');
+      const frame2 = h.state.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame;
+      frame2.sheetTimelineEvents[0].checkpoint.data = { invalid: true };
+      if (frame2.perSheetCheckpoints?.sheet_0) {
+        frame2.perSheetCheckpoints.sheet_0.data = { invalid: true };
+      }
+      clearLiveReplayCache_ACU();
+
+      const diffNameTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_0: makeSheet('sheet_0', '地图列表', [], 0, {
+          headers: ['row_id', '地点'],
+          ddl: 'CREATE TABLE sheet_0 (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  place TEXT -- 地点\n);',
+        }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1),
+      };
+      upsertTemplatePreset_ACU('无名损坏历史异名预设', JSON.stringify(diffNameTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      await useTableTemplatePresets().selectChatPreset('无名损坏历史异名预设');
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(useToastStore().items.filter(i => i.kind === 'error')).toEqual([]);
+    }
+
+    // 5B-2. 内容损坏且无名，其他历史记录有名称「角色信息」，与模板「角色信息」一致 -> 仅询问（取消零写入）
+    {
+      await buildHiddenNamedSheetChat('sheet_0', '角色信息');
+      const frame2 = h.state.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame;
+      frame2.sheetTimelineEvents[0].checkpoint.data = { invalid: true };
+      if (frame2.perSheetCheckpoints?.sheet_0) {
+        frame2.perSheetCheckpoints.sheet_0.data = { invalid: true };
+      }
+      clearLiveReplayCache_ACU();
+
+      const chatBefore = JSON.stringify(h.state.chat);
+      const sameNameTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_0: makeSheet('sheet_0', '角色信息', [], 0),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1),
+      };
+      upsertTemplatePreset_ACU('无名损坏历史同名预设', JSON.stringify(sameNameTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValueOnce(null);
+      await useTableTemplatePresets().selectChatPreset('无名损坏历史同名预设');
+      expect(chooseSpy).toHaveBeenCalledTimes(1);
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+    }
+
+    // 5C-1. 内容损坏且完全查不到名称，sheet_0 位置键 -> 不认领、不弹窗
+    {
+      await buildHiddenNamedSheetChat('sheet_0', '角色信息');
+      delete h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_0;
+      const frame2 = h.state.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame;
+      frame2.sheetTimelineEvents[0].checkpoint.data = { invalid: true };
+      if (frame2.perSheetCheckpoints?.sheet_0) {
+        frame2.perSheetCheckpoints.sheet_0.data = { invalid: true };
+      }
+      clearLiveReplayCache_ACU();
+
+      const posKeyTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_0: makeSheet('sheet_0', '地图列表', [], 0, {
+          headers: ['row_id', '地点'],
+          ddl: 'CREATE TABLE sheet_0 (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  place TEXT -- 地点\n);',
+        }),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1),
+      };
+      upsertTemplatePreset_ACU('无名损坏位置键预设', JSON.stringify(posKeyTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      await useTableTemplatePresets().selectChatPreset('无名损坏位置键预设');
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(useToastStore().items.filter(i => i.kind === 'error')).toEqual([]);
+    }
+
+    // 5C-2. 内容损坏且完全查不到名称，非位置键 sheet_custom_secret 精确同键 -> 询问（取消零写入）
+    {
+      await buildHiddenNamedSheetChat('sheet_custom_secret', '旧秘闻');
+      delete h.state.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_custom_secret;
+      const frame2 = h.state.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame;
+      frame2.sheetTimelineEvents[0].checkpoint.data = { invalid: true };
+      if (frame2.perSheetCheckpoints?.sheet_custom_secret) {
+        frame2.perSheetCheckpoints.sheet_custom_secret.data = { invalid: true };
+      }
+      clearLiveReplayCache_ACU();
+
+      const chatBefore = JSON.stringify(h.state.chat);
+      const customKeyTpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_custom_secret: makeSheet('sheet_custom_secret', '隐藏秘闻', [], 0),
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 1),
+      };
+      upsertTemplatePreset_ACU('无名损坏非位置键预设', JSON.stringify(customKeyTpl));
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValueOnce(null);
+      await useTableTemplatePresets().selectChatPreset('无名损坏非位置键预设');
+      expect(chooseSpy).toHaveBeenCalledTimes(1);
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+    }
+  });
 });

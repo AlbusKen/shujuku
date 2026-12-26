@@ -770,6 +770,8 @@ export interface TableSheetLifecycleEntryV2_ACU {
   hideSourcePresetName?: string;
   /** 最近一次可见（introduction / rebase / reveal）后、hide 前的可信数据快照；仅 hidden 时存在。 */
   restoreSourceData?: Sheet_ACU;
+  /** 从该表键在其他历史记录（checkpoint / timeline / log）中推导出的最近已知显示名（只读辅助，不落盘）。 */
+  historicalName?: string;
 }
 
 /** 只读生命周期派生结果：同一历史输入只产生一份确定结论。 */

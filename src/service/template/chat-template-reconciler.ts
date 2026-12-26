@@ -226,10 +226,35 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
         : pickLatestHiddenEntry(findExplicitTableAliasMatches_ACU(templateEntry.sheet, hiddenData, claimedHiddenKeys));
       if (!hidden && !claimedHiddenKeys.has(templateEntry.key) && hiddenData[templateEntry.key]) {
         const keyMatchedHidden = hiddenData[templateEntry.key] as Sheet_ACU;
-        // 仅当该隐藏表损坏到连名称都缺失（无法按名称索引或核对）时，才按精确模板表键认领，
-        // 避免把已明确不同名的另一张完好隐藏表错绑到当前模板表。
         if (!canonicalizeDisplayName_ACU(keyMatchedHidden?.name)) {
-          hidden = { key: templateEntry.key, sheet: keyMatchedHidden };
+          // 任何情况下都不得静默合并无名隐藏表的行：
+          // - 内容有效但没有名称：按基线处理，不认领；
+          // - 内容损坏且没有名称：先查该键在其他历史记录中的名称，名称一致才询问，不一致不认领；
+          //   完全查不到名称时，sheet_数字 这类位置键不认领，其他键完全相同才询问（仅返回受阻信息，不走合并）。
+          const contract = input.storageMode === 'native' ? 'native' : 'sqlite';
+          const hiddenValidation = validateHiddenRestoreSourceSheet_ACU(keyMatchedHidden, templateEntry.key, contract);
+          if (!hiddenValidation.valid) {
+            const historicalName = hiddenStatusByKey[templateEntry.key]?.historicalName;
+            const historicalCanonical = canonicalizeDisplayName_ACU(historicalName);
+            const shouldAsk = historicalCanonical
+              ? historicalCanonical === canonicalName
+              : !/^sheet_\d+$/.test(templateEntry.key);
+            if (shouldAsk) {
+              const reason = `表「${templateEntry.sheet.name || templateEntry.key}」无法恢复：${hiddenValidation.reason}`;
+              blockers.push(reason);
+              if (!revealHistoryBlock) {
+                revealHistoryBlock = {
+                  code: 'reveal_source_indeterminate',
+                  sheetKey: templateEntry.key,
+                  sheetName: templateEntry.sheet.name || historicalName || templateEntry.key,
+                  messageIndex: hiddenStatusByKey[templateEntry.key]?.lastTimelineMessageIndex,
+                  reason,
+                  templateSheet: clone_ACU(templateEntry.sheet),
+                };
+              }
+              continue;
+            }
+          }
         }
       }
       if (hidden) {

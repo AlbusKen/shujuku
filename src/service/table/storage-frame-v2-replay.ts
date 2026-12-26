@@ -998,6 +998,60 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   const chat = Array.isArray(chatArg) ? chatArg : [];
   const { frameRefs, transitionRef } = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
   const statusBySheetKey: Record<string, TableSheetLifecycleEntryV2_ACU> = {};
+  const historicalNameBySheetKey = new Map<string, string>();
+  const recordHistoricalName = (sheetKey: unknown, rawName: unknown): void => {
+    if (typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) return;
+    if (typeof rawName !== 'string') return;
+    const trimmed = rawName.trim();
+    if (!trimmed) return;
+    historicalNameBySheetKey.set(sheetKey, trimmed);
+  };
+  const recordFrameHistoricalNames = (frame: any): void => {
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return;
+    const checkpointData = frame.checkpoint?.data;
+    if (checkpointData && typeof checkpointData === 'object' && !Array.isArray(checkpointData)) {
+      for (const [k, v] of Object.entries(checkpointData)) {
+        if (k.startsWith('sheet_') && v && typeof v === 'object') {
+          recordHistoricalName(k, (v as any).name);
+        }
+      }
+    }
+    const perSheet = frame.perSheetCheckpoints;
+    if (perSheet && typeof perSheet === 'object' && !Array.isArray(perSheet)) {
+      for (const [k, cp] of Object.entries(perSheet)) {
+        if (k.startsWith('sheet_') && cp && typeof cp === 'object') {
+          recordHistoricalName(k, (cp as any).data?.name);
+        }
+      }
+    }
+    if (Array.isArray(frame.logEntries)) {
+      for (const entry of frame.logEntries) {
+        if (!entry || !Array.isArray(entry.operations)) continue;
+        for (const op of entry.operations) {
+          if (!op || typeof op !== 'object') continue;
+          if (op.kind === 'meta_update') {
+            recordHistoricalName(op.sheetKey, op.meta?.name);
+          } else if (op.kind === 'sheet_replace') {
+            recordHistoricalName(op.sheetKey, op.sheet?.name);
+          } else if (op.kind === 'data_replace' && op.data && typeof op.data === 'object') {
+            for (const [k, v] of Object.entries(op.data)) {
+              if (k.startsWith('sheet_') && v && typeof v === 'object') {
+                recordHistoricalName(k, (v as any).name);
+              }
+            }
+          }
+        }
+      }
+    }
+    if (Array.isArray(frame.sheetTimelineEvents)) {
+      for (const event of frame.sheetTimelineEvents) {
+        const cp = event?.checkpoint;
+        if (cp && typeof cp === 'object') {
+          recordHistoricalName(cp.sheetKey, cp.data?.name);
+        }
+      }
+    }
+  };
   // 同名归并池只存放当前处于 active 状态的表：已隐藏表或被 full 快照淘汰的表立即移出，
   // 防止不同表键的同名活跃表覆盖隐藏条目，也防止迁移来的同名隐藏事件反杀活跃表。
   const activeLifecycleSheets = {} as TableDataObject_ACU;
@@ -1033,6 +1087,7 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   if (transitionRef) {
     for (const sheetKey of Object.keys(transitionRef.checkpoint.data)) {
       if (!sheetKey.startsWith('sheet_')) continue;
+      recordHistoricalName(sheetKey, (transitionRef.checkpoint.data[sheetKey] as Sheet_ACU)?.name);
       const key = resolveActiveLifecycleKey(sheetKey, transitionRef.checkpoint.data[sheetKey] as Sheet_ACU);
       statusBySheetKey[key] = {
         status: 'active',
@@ -1040,6 +1095,10 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
         lastTimelineMessageIndex: transitionRef.messageIndex,
       };
     }
+  }
+  for (const ref of frameRefs) {
+    if (transitionRef && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(ref.messageIndex, transitionRef.checkpoint)) continue;
+    recordFrameHistoricalNames(ref.frame);
   }
 
   // 起算点必须与 replay 对齐：回放以最后一个 full checkpoint 为基底，更早帧的
@@ -1204,6 +1263,10 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
     if (statusBySheetKey[alias]?.status === 'hidden') continue;
     const entry = statusBySheetKey[redirectReplaySheetKey_ACU(identity, alias)];
     if (entry) statusBySheetKey[alias] = entry;
+  }
+  for (const [sheetKey, entry] of Object.entries(statusBySheetKey)) {
+    const historicalName = historicalNameBySheetKey.get(sheetKey);
+    if (historicalName) entry.historicalName = historicalName;
   }
   return { statusBySheetKey, activeSheetKeys, hiddenSheetKeys, indeterminateSheetKeys, neverSeenSheetKeys };
 }
