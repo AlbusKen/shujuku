@@ -5195,83 +5195,132 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         if (waveIndices.length === 0 || waveSheetKeys.length === 0) continue;
         candidate = buildReplacementPurgedCandidateChat_ACU(candidate, isolationKey, waveIndices, waveSheetKeys);
     }
-    // 仅当 per-wave candidate 确实裁掉了原始帧/日志时，按基线实测边界拦截注定失败的形态：
-    // - SQLite 运行时未就绪或不属于当前聊天（如冷加载 2c1）：回放未裁剪原聊天，硬损坏必致 provider_unavailable，拦入选择流程；
-    // - 原生模式，或 SQLite 运行时已就绪且属于当前聊天：模拟首个实际落盘 bucket（plan.waves[0] 中最早 saveTargetIndex 的分片）
-    //   裁剪后回放；若仍抛错，首个 bucket 写前探针必拒绝。
-    // - SQLite 运行时就绪且首个 bucket 裁掉了原日志时，额外核对内存运行时与裁剪后回放基线是否一致：
-    //   * 坏记录在损坏前已进入 SQLite 内存（2c2）：内存领先于裁剪基线，基线写盘后在 verifyCommittedCatchUpReplay 必报不一致，拦入选择流程；
-    //   * 加载后才出现坏记录（2c3）：内存与裁剪基线完全一致，基线可无损跑通，放行不弹窗。
+    // 仅当 per-wave candidate 确实裁掉了原始帧/日志，且未裁剪原聊天本身回放抛错（确有无法读出的坏记录）时，
+    // 才按基线实测边界拦截注定失败的形态；原聊天本身能读出的健康聊天直接跳过，走下方原有分段回放，不建档、不弹窗：
+    // - SQLite 运行时未就绪或不属于当前聊天（如冷加载 2c1 / 切聊 2c4）：回放未裁剪原聊天抛错，拦入选择流程；
+    // - 原生模式，或 SQLite 运行时已就绪且属于当前聊天：模拟首个实际落盘 bucket 裁剪后回放；若仍抛错，首个 bucket 写前探针必拒绝；
+    // - SQLite 运行时就绪且首个 bucket 裁掉了坏日志时，以 detached SQLite 同源存储规范化并按 row_id 对齐核对内存与裁剪基线：
+    //   * 坏记录在损坏前已进入 SQLite 内存（2c2）：内存与裁剪基线不等，拦入选择流程；
+    //   * 加载后才出现坏记录（2c3）：内存与裁剪基线一致，放行不弹窗。
     if (hasCheckpoint && candidate !== chat) {
-        const sqliteMode = isSqliteMode();
-        const sqliteRuntimeReadyForCurrentChat = sqliteMode
-            && Object.prototype.hasOwnProperty.call(storageStrategyModule_ACU, 'isSqliteRuntimeReadyForCurrentChat_ACU')
-            && typeof storageStrategyModule_ACU.isSqliteRuntimeReadyForCurrentChat_ACU === 'function'
-            && storageStrategyModule_ACU.isSqliteRuntimeReadyForCurrentChat_ACU(chat, isolationKey);
-        let preWriteProbeChat = chat;
-        const firstBucketSheetKeys = new Set<string>();
-        if (!sqliteMode || sqliteRuntimeReadyForCurrentChat) {
-            const firstWave = plan.waves.find(wave => wave.messageIndices.length > 0 && wave.groups.length > 0);
-            if (firstWave) {
-                const validWaveIndices = firstWave.messageIndices
-                    .filter((index): index is number => Number.isInteger(index) && index >= 0 && index < chat.length);
-                let minSaveTargetIndex = Number.POSITIVE_INFINITY;
-                const firstSlices: Array<{ indices: number[]; sheetKeys: string[]; saveTargetIndex: number }> = [];
-                for (const group of firstWave.groups) {
-                    const batchSize = Math.max(1, Number(group.batchSize) || Number(settings_ACU.updateBatchSize) || 2);
-                    const slice = validWaveIndices.slice(0, batchSize);
-                    if (slice.length === 0 || group.sheetKeys.length === 0) continue;
-                    const saveTargetIndex = slice[slice.length - 1];
-                    if (saveTargetIndex < minSaveTargetIndex) minSaveTargetIndex = saveTargetIndex;
-                    firstSlices.push({ indices: slice, sheetKeys: group.sheetKeys, saveTargetIndex });
-                }
-                for (const slice of firstSlices) {
-                    if (slice.saveTargetIndex !== minSaveTargetIndex) continue;
-                    for (const sheetKey of slice.sheetKeys) firstBucketSheetKeys.add(sheetKey);
-                    preWriteProbeChat = buildReplacementPurgedCandidateChat_ACU(
-                        preWriteProbeChat,
-                        isolationKey,
-                        slice.indices,
-                        slice.sheetKeys,
-                    );
-                }
-            }
-        }
-        let probeReplay;
+        let originalChatHasReplayError = false;
         try {
-            probeReplay = await loadTableStateFromFramesV2Detailed_ACU(preWriteProbeChat, isolationKey, {
+            await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
                 updateRuntimeState: false,
                 backgroundFixation: 'skip',
             });
-        } catch (error) {
-            return {
-                ok: false,
-                error: `追平前检测到聊天历史存在无法读出的损坏记录：${error instanceof Error ? error.message : String(error)}`,
-            };
+        } catch {
+            originalChatHasReplayError = true;
         }
-        if (sqliteMode && sqliteRuntimeReadyForCurrentChat && preWriteProbeChat !== chat) {
-            const activeProvider = Object.prototype.hasOwnProperty.call(storageStrategyModule_ACU, 'getActiveStorageProvider')
-                && typeof storageStrategyModule_ACU.getActiveStorageProvider === 'function'
-                ? storageStrategyModule_ACU.getActiveStorageProvider()
-                : null;
-            const liveRuntimeData = activeProvider?.mode === 'sqlite' && activeProvider.isReady()
-                ? activeProvider.getCurrentData()
-                : null;
-            const probeData = probeReplay?.data as Record<string, any> | undefined;
-            const keysToVerify = firstBucketSheetKeys.size > 0
-                ? [...firstBucketSheetKeys]
-                : [...new Set(plan.waves.flatMap(w => w.sheetKeys))];
-            const divergedKeys = !liveRuntimeData || !probeData
-                ? keysToVerify
-                : keysToVerify.filter(sheetKey =>
-                    JSON.stringify((liveRuntimeData as Record<string, any>)[sheetKey]?.content)
-                    !== JSON.stringify(probeData[sheetKey]?.content),
-                );
-            if (divergedKeys.length > 0) {
+        if (originalChatHasReplayError) {
+            const sqliteMode = isSqliteMode();
+            const sqliteRuntimeReadyForCurrentChat = sqliteMode
+                && Object.prototype.hasOwnProperty.call(storageStrategyModule_ACU, 'isSqliteRuntimeReadyForCurrentChat_ACU')
+                && typeof storageStrategyModule_ACU.isSqliteRuntimeReadyForCurrentChat_ACU === 'function'
+                && storageStrategyModule_ACU.isSqliteRuntimeReadyForCurrentChat_ACU(chat, isolationKey);
+            let preWriteProbeChat = chat;
+            const firstBucketSheetKeys = new Set<string>();
+            if (!sqliteMode || sqliteRuntimeReadyForCurrentChat) {
+                const firstWave = plan.waves.find(wave => wave.messageIndices.length > 0 && wave.groups.length > 0);
+                if (firstWave) {
+                    const validWaveIndices = firstWave.messageIndices
+                        .filter((index): index is number => Number.isInteger(index) && index >= 0 && index < chat.length);
+                    let minSaveTargetIndex = Number.POSITIVE_INFINITY;
+                    const firstSlices: Array<{ indices: number[]; sheetKeys: string[]; saveTargetIndex: number }> = [];
+                    for (const group of firstWave.groups) {
+                        const batchSize = Math.max(1, Number(group.batchSize) || Number(settings_ACU.updateBatchSize) || 2);
+                        const slice = validWaveIndices.slice(0, batchSize);
+                        if (slice.length === 0 || group.sheetKeys.length === 0) continue;
+                        const saveTargetIndex = slice[slice.length - 1];
+                        if (saveTargetIndex < minSaveTargetIndex) minSaveTargetIndex = saveTargetIndex;
+                        firstSlices.push({ indices: slice, sheetKeys: group.sheetKeys, saveTargetIndex });
+                    }
+                    for (const slice of firstSlices) {
+                        if (slice.saveTargetIndex !== minSaveTargetIndex) continue;
+                        for (const sheetKey of slice.sheetKeys) firstBucketSheetKeys.add(sheetKey);
+                        preWriteProbeChat = buildReplacementPurgedCandidateChat_ACU(
+                            preWriteProbeChat,
+                            isolationKey,
+                            slice.indices,
+                            slice.sheetKeys,
+                        );
+                    }
+                }
+            }
+            let probeReplay;
+            try {
+                probeReplay = await loadTableStateFromFramesV2Detailed_ACU(preWriteProbeChat, isolationKey, {
+                    updateRuntimeState: false,
+                    backgroundFixation: 'skip',
+                });
+            } catch (error) {
                 return {
                     ok: false,
-                    error: `追平前检测到 SQLite 内存运行时与可回放历史不一致（${divergedKeys.join('、')}），待覆盖楼层的损坏记录已进入当前运行时，需由用户选择处理方式。`,
+                    error: `追平前检测到聊天历史存在无法读出的损坏记录：${error instanceof Error ? error.message : String(error)}`,
                 };
+            }
+            if (sqliteMode && sqliteRuntimeReadyForCurrentChat && preWriteProbeChat !== chat) {
+                const activeProvider = Object.prototype.hasOwnProperty.call(storageStrategyModule_ACU, 'getActiveStorageProvider')
+                    && typeof storageStrategyModule_ACU.getActiveStorageProvider === 'function'
+                    ? storageStrategyModule_ACU.getActiveStorageProvider()
+                    : null;
+                const liveRuntimeData = activeProvider?.mode === 'sqlite' && activeProvider.isReady()
+                    ? activeProvider.getCurrentData()
+                    : null;
+                const probeData = probeReplay?.data as TableDataObject_ACU | undefined;
+                const keysToVerify = firstBucketSheetKeys.size > 0
+                    ? [...firstBucketSheetKeys]
+                    : [...new Set(plan.waves.flatMap(w => w.sheetKeys))];
+                let normalizedProbeData: TableDataObject_ACU | null = null;
+                if (probeData) {
+                    const detached = createDetachedSqlTableService_ACU();
+                    try {
+                        const loaded = await detached.loadFromData(probeData);
+                        if (!loaded.error && detached.isReady()) {
+                            normalizedProbeData = detached.getCurrentData();
+                        }
+                    } catch {
+                        normalizedProbeData = null;
+                    } finally {
+                        detached.dispose();
+                    }
+                }
+                const areSqliteContentsAlignedByRowId = (liveContent: unknown, probeContent: unknown): boolean => {
+                    if (!Array.isArray(liveContent) || !Array.isArray(probeContent)) return false;
+                    if (liveContent.length !== probeContent.length) return false;
+                    if (liveContent.length === 0) return true;
+                    if (JSON.stringify(liveContent[0]) !== JSON.stringify(probeContent[0])) return false;
+                    const toRowMap = (rows: unknown[]): Map<string, string> | null => {
+                        const map = new Map<string, string>();
+                        for (let i = 1; i < rows.length; i += 1) {
+                            const row = rows[i];
+                            if (!Array.isArray(row)) return null;
+                            const rowId = String(row[0] ?? '').trim();
+                            if (!rowId || map.has(rowId)) return null;
+                            map.set(rowId, JSON.stringify(row));
+                        }
+                        return map;
+                    };
+                    const liveMap = toRowMap(liveContent);
+                    const probeMap = toRowMap(probeContent);
+                    if (!liveMap || !probeMap || liveMap.size !== probeMap.size) return false;
+                    for (const [rowId, liveRowJson] of liveMap) {
+                        if (probeMap.get(rowId) !== liveRowJson) return false;
+                    }
+                    return true;
+                };
+                const divergedKeys = !liveRuntimeData || !normalizedProbeData
+                    ? keysToVerify
+                    : keysToVerify.filter(sheetKey => !areSqliteContentsAlignedByRowId(
+                        (liveRuntimeData as Record<string, any>)[sheetKey]?.content,
+                        (normalizedProbeData as Record<string, any>)[sheetKey]?.content,
+                    ));
+                if (divergedKeys.length > 0) {
+                    return {
+                        ok: false,
+                        error: `追平前检测到 SQLite 内存运行时与可回放历史不一致（${divergedKeys.join('、')}），待覆盖楼层的损坏记录已进入当前运行时，需由用户选择处理方式。`,
+                    };
+                }
             }
         }
     }

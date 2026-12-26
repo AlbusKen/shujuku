@@ -263,24 +263,42 @@ import { useToastStore, __resetToastStoreForTests } from '../../src/presentation
 function makeSheet(
   uid: string,
   name: string,
-  rows: string[][] = [],
+  rows: any[][] = [],
   orderNo = 0,
-  extra?: { headers?: string[]; ddl?: string },
+  extra?: {
+    headers?: string[];
+    ddl?: string;
+    groupId?: number;
+    batchSize?: number;
+    hiddenPhysicalColumns?: string[];
+    columnAliases?: Record<string, string[]>;
+  },
 ) {
   const headers = extra?.headers ?? ['row_id', '名称'];
-  const ddl = extra?.ddl ?? `CREATE TABLE ${uid} (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT -- 名称\n);`;
+  const ddl = extra?.ddl !== undefined
+    ? extra.ddl
+    : `CREATE TABLE ${uid} (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT -- 名称\n);`;
+  const sourceData: Record<string, any> = {
+    note: '',
+    initNode: '',
+    deleteNode: '',
+    updateNode: '',
+    ddl,
+  };
+  if (extra?.hiddenPhysicalColumns) sourceData.hiddenPhysicalColumns = extra.hiddenPhysicalColumns;
+  if (extra?.columnAliases) sourceData.columnAliases = extra.columnAliases;
   return {
     uid,
     name,
     content: [headers, ...rows],
-    sourceData: {
-      note: '',
-      initNode: '',
-      deleteNode: '',
-      updateNode: '',
-      ddl,
+    sourceData,
+    updateConfig: {
+      contextDepth: 5,
+      updateFrequency: 1,
+      batchSize: extra?.batchSize ?? 5,
+      skipFloors: 0,
+      groupId: extra?.groupId ?? -1,
     },
-    updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 5, skipFloors: 0, groupId: -1 },
     exportConfig: {},
     orderNo,
   };
@@ -303,6 +321,8 @@ function resetAll(storageMode: 'native' | 'sqlite') {
   h.state.isolationKey = '';
   h.state.storageMode = storageMode;
   h.state.settings.storageMode = storageMode;
+  h.state.settings.manualUpdateBatchSize = 5;
+  h.state.settings.updateBatchSize = 5;
   h.state.chat = [];
   h.state.currentJsonTableData = null;
   h.state.tableTemplate = '';
@@ -330,11 +350,12 @@ async function persistFloor(params: {
   filledSheetKeys: string[];
   changedSheetKeys: string[];
   rev: string;
+  source?: string;
 }) {
   return persistTableMutationLogV2_ACU({
     targetMessageIndex: params.targetMessageIndex,
     isolationKey: '',
-    source: 'auto_fill',
+    source: (params.source ?? 'auto_fill') as any,
     afterData: JSON.parse(JSON.stringify(params.afterData)) as any,
     operations: params.operations,
     filledSheetKeys: params.filledSheetKeys,
@@ -1521,6 +1542,249 @@ describe('K3B 多余拦截清理 [sqlite 运行时就绪与追平预检 2c1/2c2/
       expect(h.callCustomOpenAI).not.toHaveBeenCalled();
       expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
       expect(JSON.stringify(h.state.chat)).toBe(chatBefore);
+    }
+  });
+
+  it('7. 无坏记录的健康 SQLite 聊天追平：1c（行顺序/前导零整数）不弹窗并完成；1d2–1d5 不触发自动建档、不返回成功却丢行', async () => {
+    const hydrateHealthy = async (fallbackData: any) => {
+      clearLiveReplayCache_ACU();
+      await initStorageProvider();
+      await reloadStorageProvider();
+      const rep = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+      h.state.currentJsonTableData = JSON.parse(JSON.stringify(rep?.data ?? fallbackData));
+      clearLiveReplayCache_ACU();
+      h.saveChatToHostStrict.mockClear();
+      h.callCustomOpenAI.mockClear();
+    };
+    const runCatchUp = async (targetKeys: string[], dialog: ReturnType<typeof useDialogStore>) => orchestrateManualCatchUp_ACU(
+      targetKeys,
+      () => refreshMergedDataAndNotify_ACU() as any,
+      {
+        resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+          actionText: req.actionText,
+          isolationKey: req.isolationKey,
+          scopeBefore: req.scopeBefore,
+          rewriteState: req.rewriteState,
+          runtimeTableData: req.runtimeTableData,
+          dialogStore: dialog,
+          toastStore: useToastStore(),
+        }),
+      },
+    );
+    const hasRecoveryBackupInChat = () => h.state.chat.some(m => Boolean(m?.TavernDB_ACU_IsolatedData?.['']?.recoveryBackup));
+
+    // 1c-row-order: 行顺序不同（checkpoint ['2','木盾'],['1','铁剑'] vs SQLite 导出按 row_id 升序）-> 不弹窗并完成
+    {
+      resetAll('sqlite');
+      const tpl = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [], 0) };
+      const d1 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['2', '木盾']], 0) };
+      const d2 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['2', '木盾'], ['1', '铁剑']], 0) };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2'), makeAiMsg('AI 3 未填')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)) });
+      expect((await persistFloor({ targetMessageIndex: 0, afterData: d1, operations: [], filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'], rev: 'ro-1' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 1, afterData: d2, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', '铁剑'] }], filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'], rev: 'ro-2' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 2, afterData: d2, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', '铁剑'] }], filledSheetKeys: [], changedSheetKeys: ['sheet_bag'], rev: 'ro-3', source: 'manual_crud' })).saved).toBe(true);
+      await hydrateHealthy(d2);
+      h.callCustomOpenAI.mockImplementation(async () => "<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (3, '药水');\n--></tableEdit>");
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      const res = await runCatchUp(['sheet_bag'], dialog);
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(res.success).toBe(true);
+      expect(hasRecoveryBackupInChat()).toBe(false);
+      clearLiveReplayCache_ACU();
+      const cold = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+      expect(cold?.data.sheet_bag?.content.slice(1).map((r: any[]) => r[1]).sort()).toEqual(['木盾', '药水', '铁剑'].sort());
+    }
+
+    // 1c-leading-zero-int: 整数列存 '01'（SQLite 规范化为 '1'）-> 不弹窗并完成
+    {
+      resetAll('sqlite');
+      const headers = ['row_id', '名称', '数量'];
+      const ddl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty INTEGER -- 数量\n);';
+      const tpl = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { headers, ddl }) };
+      const d1 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑', '01']], 0, { headers, ddl }) };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)) });
+      expect((await persistFloor({ targetMessageIndex: 0, afterData: d1, operations: [], filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'], rev: 'lz-1' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 1, afterData: d1, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', '铁剑', '01'] }], filledSheetKeys: [], changedSheetKeys: ['sheet_bag'], rev: 'lz-2', source: 'manual_crud' })).saved).toBe(true);
+      await hydrateHealthy(d1);
+      h.callCustomOpenAI.mockImplementation(async () => "<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name, qty) VALUES (51, '药水', 3);\n--></tableEdit>");
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      const res = await runCatchUp(['sheet_bag'], dialog);
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(res.success).toBe(true);
+      expect(hasRecoveryBackupInChat()).toBe(false);
+    }
+
+    // 1d2: batchSize=1，AI 2 与 AI 3 均有正常手动记录 -> 不触发建档、不弹窗、不得返回 success:true 却丢行
+    {
+      resetAll('sqlite');
+      h.state.settings.manualUpdateBatchSize = 1;
+      h.state.settings.updateBatchSize = 1;
+      const tpl = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { batchSize: 1 }) };
+      const d1 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0, { batchSize: 1 }) };
+      const d2 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '二楼记录']], 0, { batchSize: 1 }) };
+      const d3 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '二楼记录'], ['3', '三楼记录']], 0, { batchSize: 1 }) };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2'), makeAiMsg('AI 3')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)) });
+      expect((await persistFloor({ targetMessageIndex: 0, afterData: d1, operations: [], filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'], rev: '1d2-1' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 1, afterData: d2, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '二楼记录'] }], filledSheetKeys: [], changedSheetKeys: ['sheet_bag'], rev: '1d2-2', source: 'manual_crud' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 2, afterData: d3, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '3', cells: ['3', '三楼记录'] }], filledSheetKeys: [], changedSheetKeys: ['sheet_bag'], rev: '1d2-3', source: 'manual_crud' })).saved).toBe(true);
+      await hydrateHealthy(d3);
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      const res = await runCatchUp(['sheet_bag'], dialog);
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(hasRecoveryBackupInChat()).toBe(false);
+      expect(res.success).toBe(false);
+      expect(String(res.error || '')).not.toContain('损坏记录已进入当前运行时');
+    }
+
+    // 1d3: batchSize=2，AI 3（首片）与 AI 4（次片）均有正常手动记录 -> 不触发建档、不弹窗、不伪成功丢行
+    {
+      resetAll('sqlite');
+      h.state.settings.manualUpdateBatchSize = 2;
+      h.state.settings.updateBatchSize = 2;
+      const tpl = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { batchSize: 2 }) };
+      const d1 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0, { batchSize: 2 }) };
+      const d3 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '三楼记录']], 0, { batchSize: 2 }) };
+      const d4 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '三楼记录'], ['3', '四楼记录']], 0, { batchSize: 2 }) };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2'), makeAiMsg('AI 3'), makeAiMsg('AI 4')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)) });
+      expect((await persistFloor({ targetMessageIndex: 0, afterData: d1, operations: [], filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'], rev: '1d3-1' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 2, afterData: d3, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '三楼记录'] }], filledSheetKeys: [], changedSheetKeys: ['sheet_bag'], rev: '1d3-3', source: 'manual_crud' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 3, afterData: d4, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '3', cells: ['3', '四楼记录'] }], filledSheetKeys: [], changedSheetKeys: ['sheet_bag'], rev: '1d3-4', source: 'manual_crud' })).saved).toBe(true);
+      await hydrateHealthy(d4);
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      const res = await runCatchUp(['sheet_bag'], dialog);
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(hasRecoveryBackupInChat()).toBe(false);
+      expect(res.success).toBe(false);
+      expect(String(res.error || '')).not.toContain('损坏记录已进入当前运行时');
+    }
+
+    // 1d4: 多组并发（group 0 batchSize=1, group 1 batchSize=2），AI 2 与 AI 3 均有正常手动记录 -> 不触发建档、不弹窗、不伪成功丢行
+    {
+      resetAll('sqlite');
+      h.state.settings.manualUpdateBatchSize = 2;
+      h.state.settings.updateBatchSize = 2;
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 0, batchSize: 1 }),
+        sheet_ally: makeSheet('sheet_ally', '同伴', [], 1, { groupId: 1, batchSize: 2 }),
+      };
+      const d1 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0, { groupId: 0, batchSize: 1 }),
+        sheet_ally: makeSheet('sheet_ally', '同伴', [['1', '莉莉']], 1, { groupId: 1, batchSize: 2 }),
+      };
+      const d3 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0, { groupId: 0, batchSize: 1 }),
+        sheet_ally: makeSheet('sheet_ally', '同伴', [['1', '莉莉'], ['2', '凯尔']], 1, { groupId: 1, batchSize: 2 }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2'), makeAiMsg('AI 3')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)) });
+      expect((await persistFloor({ targetMessageIndex: 0, afterData: d1, operations: [], filledSheetKeys: ['sheet_bag', 'sheet_ally'], changedSheetKeys: ['sheet_bag', 'sheet_ally'], rev: '1d4-1' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 1, afterData: d1, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '1', cells: ['1', '铁剑'] }], filledSheetKeys: [], changedSheetKeys: ['sheet_bag'], rev: '1d4-2', source: 'manual_crud' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 2, afterData: d3, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_ally', rowId: '2', cells: ['2', '凯尔'] }], filledSheetKeys: [], changedSheetKeys: ['sheet_ally'], rev: '1d4-3', source: 'manual_crud' })).saved).toBe(true);
+      await hydrateHealthy(d3);
+      h.callCustomOpenAI.mockImplementation(async () => '<tableEdit><!--\n--></tableEdit>');
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      const res = await runCatchUp(['sheet_bag', 'sheet_ally'], dialog);
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(hasRecoveryBackupInChat()).toBe(false);
+      expect(res.success).toBe(false);
+      expect(String(res.error || '')).not.toContain('损坏记录已进入当前运行时');
+    }
+
+    // 1d5: 多组同 batchSize=2，AI 3 有 sheet_bag 手动记录 -> 不触发建档、不弹窗、不伪成功丢行
+    {
+      resetAll('sqlite');
+      h.state.settings.manualUpdateBatchSize = 2;
+      h.state.settings.updateBatchSize = 2;
+      const tpl = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 0, batchSize: 2 }),
+        sheet_ally: makeSheet('sheet_ally', '同伴', [], 1, { groupId: 1, batchSize: 2 }),
+      };
+      const d1 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0, { groupId: 0, batchSize: 2 }),
+        sheet_ally: makeSheet('sheet_ally', '同伴', [['1', '莉莉']], 1, { groupId: 1, batchSize: 2 }),
+      };
+      const d3 = {
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '手动盾']], 0, { groupId: 0, batchSize: 2 }),
+        sheet_ally: makeSheet('sheet_ally', '同伴', [['1', '莉莉']], 1, { groupId: 1, batchSize: 2 }),
+      };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2'), makeAiMsg('AI 3')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)) });
+      expect((await persistFloor({ targetMessageIndex: 0, afterData: d1, operations: [], filledSheetKeys: ['sheet_bag', 'sheet_ally'], changedSheetKeys: ['sheet_bag', 'sheet_ally'], rev: '1d5-1' })).saved).toBe(true);
+      expect((await persistFloor({ targetMessageIndex: 2, afterData: d3, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '2', cells: ['2', '手动盾'] }], filledSheetKeys: [], changedSheetKeys: ['sheet_bag'], rev: '1d5-3', source: 'manual_crud' })).saved).toBe(true);
+      await hydrateHealthy(d3);
+      h.callCustomOpenAI.mockImplementation(async () => '<tableEdit><!--\n--></tableEdit>');
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      const res = await runCatchUp(['sheet_bag', 'sheet_ally'], dialog);
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(hasRecoveryBackupInChat()).toBe(false);
+      expect(res.success).toBe(false);
+      expect(String(res.error || '')).not.toContain('损坏记录已进入当前运行时');
+    }
+
+    // 2c3-sqlite-norm: 确有坏记录的 SQLite 聊天（AI 1 含倒序行 + 整数列 '01'），干净加载后 AI 3 出现坏日志 -> 按 row_id 与 SQLite 实际存储比对通过，不弹窗并完成
+    {
+      resetAll('sqlite');
+      const headers = ['row_id', '名称', '数量'];
+      const ddl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty INTEGER -- 数量\n);';
+      const tpl = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { headers, ddl }) };
+      const d1 = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['2', '木盾', '02'], ['1', '铁剑', '01']], 0, { headers, ddl }) };
+      h.state.tableTemplate = JSON.stringify(tpl);
+      h.state.chat = [makeAiMsg('AI 1'), makeAiMsg('AI 2')];
+      setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)) });
+      expect((await persistFloor({ targetMessageIndex: 0, afterData: d1, operations: [], filledSheetKeys: ['sheet_bag'], changedSheetKeys: ['sheet_bag'], rev: '2c3n-1' })).saved).toBe(true);
+      await hydrateHealthy(d1);
+      // 加载完成后 AI 2 出现一条坏日志（从未进入 SQLite 内存）
+      h.state.chat[1].TavernDB_ACU_IsolatedData = {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            headRevision: '2c3n-bad',
+            logEntries: [{
+              seq: 1,
+              revision: '2c3n-bad',
+              parentRevision: null,
+              createdAt: 100,
+              source: 'auto_fill',
+              targetMessageIndex: 1,
+              aiFloor: 2,
+              filledSheetKeys: [],
+              changedSheetKeys: ['sheet_bag'],
+              operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '3', cells: 'BAD' }],
+            }],
+          },
+        },
+      };
+      clearLiveReplayCache_ACU();
+      h.callCustomOpenAI.mockImplementation(async () => "<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name, qty) VALUES (3, '药水', 5);\n--></tableEdit>");
+      const dialog = useDialogStore();
+      const chooseSpy = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      const res = await runCatchUp(['sheet_bag'], dialog);
+      expect(chooseSpy).not.toHaveBeenCalled();
+      expect(res.success).toBe(true);
+      expect(hasRecoveryBackupInChat()).toBe(false);
     }
   });
 });
