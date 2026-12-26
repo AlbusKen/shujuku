@@ -7142,7 +7142,9 @@ async function ensureManualRefillAnchorHealth_ACU(
             return { blockedError: null, healed: false, stopped: true, rewriteState };
         }
         const commitOptions = buildV2RecoveryCommitOptions_ACU(summary, needsConfirmation);
-        const commitResult = await commitPreparedV2Recovery_ACU(summary.planId, commitOptions);
+        const commitResult = Object.keys(commitOptions).length > 0
+            ? await commitPreparedV2Recovery_ACU(summary.planId, commitOptions)
+            : await commitPreparedV2Recovery_ACU(summary.planId);
         const savedToOriginal = commitResult.status === 'committed'
             || commitResult.status === 'committed_postcondition_failed';
         if (savedToOriginal) {
