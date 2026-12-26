@@ -22,7 +22,8 @@ import { ensureExportConfigDefaults_ACU, ensureGlobalInjectionConfigDefaults_ACU
 import { readIsolatedTagData_ACU, readLegacyIndependentData_ACU, readLegacyStandardData_ACU, readLegacySummaryData_ACU, isLegacyMatchForIsolation_ACU } from '../../../data/repositories/chat-message-data-repo';
 import { normalizeGuideData_ACU } from './chat-scope-base';
 import { normalizeSheetGuideRowIds_ACU } from './sheet-guide-row-id-normalizer';
-import { getCurrentChatTemplateScopeState_ACU, buildChatTemplateScopeStateFromCurrent_ACU, setCurrentChatTemplateScopeState_ACU } from './chat-scope-template';
+import { getCurrentChatTemplateScopeState_ACU, buildChatTemplateScopeStateFromCurrent_ACU, setCurrentChatTemplateScopeState_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU } from './chat-scope-template';
+import { peekExplicitGlobalGuide_ACU } from './chat-scope-global';
 import { migrateLegacyTemplateScopeForCurrentChat_ACU, getChatSheetGuideDataForIsolationKey_ACU, buildChatSheetGuideDataFromTemplateObj_ACU } from './chat-scope-guide';
 
   export function getSortedSheetKeys_ACU(dataObj: any, { ignoreChatGuide = false, includeMissingFromGuide = false, templateSnapshot }:
@@ -206,7 +207,11 @@ export function getTemplateSheetKeys_ACU() {
                 }
                 logDebug_ACU('[OrderNo] Chat template order numbers initialized and persisted to current chat scope.');
             } else if (canPersistProfileTemplateNow_ACU('')) {
-                saveCurrentProfileTemplate_ACU(TABLE_TEMPLATE_ACU);
+                // 原始快照的 sanitize 已按全局键补齐序号；运行时键仅属于当前聊天。
+                const globalTemplate = peekExplicitGlobalGuide_ACU()
+                    ? getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true })?.templateStr
+                    : TABLE_TEMPLATE_ACU;
+                if (globalTemplate) saveCurrentProfileTemplate_ACU(globalTemplate);
                 logDebug_ACU('[OrderNo] Global template order numbers initialized and persisted.');
             } else {
                 logDebug_ACU('[OrderNo] Global template order numbers initialized in memory only (settings not ready, unverified default state, or template read failed).');

@@ -11,6 +11,7 @@ import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { ensureStableRowIdsForSeedRows_ACU, getCurrentChatTemplateScopeState_ACU, getEffectiveSeedRowsForSheet_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, getSortedSheetKeys_ACU, sanitizeTemplateSnapshotForChat_ACU } from '../template/chat-scope';
+import { getEffectiveGlobalTemplateForChat_ACU } from '../template/chat-scope/chat-scope-global-template';
 import { formatCanonicalRowIssues_ACU, isEmptyCanonicalRowId_ACU, normalizeCanonicalTableRows_ACU, restoreLegacyRowIdentity_ACU } from '../../shared/canonical-row-normalizer';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
 import { applySheetSchemaMigrationOperation_ACU } from './table-schema-migration';
@@ -1586,7 +1587,7 @@ function resolveHeaderOnlyTemplateFromSource_ACU(templateSource: unknown): Table
 
 export function resolveHeaderOnlyTemplateSnapshot_ACU(chat: any[], isolationKey: string): TableDataObject_ACU | null {
   const scopeState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey });
-  const globalSnapshot = scopeState ? null : getGlobalTemplateSnapshotForCurrentProfile_ACU();
+  const globalSnapshot = scopeState ? null : getEffectiveGlobalTemplateForChat_ACU(getGlobalTemplateSnapshotForCurrentProfile_ACU(), { chat, isolationKey });
   const effectiveTemplate = scopeState?.templateStr || scopeState?.templateObj
     || globalSnapshot?.templateObj || globalSnapshot?.templateStr;
   return resolveHeaderOnlyTemplateFromSource_ACU(effectiveTemplate || null);
@@ -3247,8 +3248,8 @@ function projectReplayIdentity_ACU(
     if (Object.keys(state).length < 2) return;
     if (template === undefined) {
       const scope = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey, readOnly: true });
-      const snapshot = scope ?? getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true });
-      template = resolveHeaderOnlyTemplateFromSource_ACU(snapshot?.templateStr || snapshot?.templateObj);
+      const snapshot = scope ?? getEffectiveGlobalTemplateForChat_ACU(getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true }), { chat, isolationKey });
+      template = resolveHeaderOnlyTemplateFromSource_ACU(scope?.templateStr || snapshot?.templateObj || snapshot?.templateStr);
       const preferences = createReplayIdentityMergeContext_ACU(template);
       identity.preferredKeys = preferences.preferredKeys;
       identity.distinctCurrentNames = preferences.distinctCurrentNames;

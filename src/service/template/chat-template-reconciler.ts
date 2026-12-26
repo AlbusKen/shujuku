@@ -591,7 +591,7 @@ function describeSheetForDiagnostic_ACU(entry: SheetEntry_ACU): string {
   return `「${entry.sheet.name || entry.key}」(${entry.key}, ${sheetDataRowCount_ACU(entry.sheet)} 行)`;
 }
 
-function indexSheetsByName_ACU(
+export function indexSheetsByName_ACU(
   data: TableDataObject_ACU,
   label: string,
   blockers: string[],
@@ -746,7 +746,7 @@ function resolveStaleLegacyBaselineSheetKeys_ACU(baselineData: TableDataObject_A
  * 别名认回——模板同时含新旧两个名字时，旧名表应走 introduction 而不是歧义匹配。
  * （名↔名交集在这里不可能命中：精确名匹配已在调用方先行查找并落空。）
  */
-function findExplicitTableAliasMatches_ACU(template: Sheet_ACU, baselineData: TableDataObject_ACU, excludedBaselineKeys: ReadonlySet<string>): SheetEntry_ACU[] {
+export function findExplicitTableAliasMatches_ACU(template: Sheet_ACU, baselineData: TableDataObject_ACU, excludedBaselineKeys: ReadonlySet<string>): SheetEntry_ACU[] {
   const identities = new Set([
     canonicalizeDisplayName_ACU(template.name),
     ...getExplicitTableAliases_ACU(template).map(canonicalizeDisplayName_ACU),
