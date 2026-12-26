@@ -28,7 +28,8 @@ import {
   type TableReplayResultV2_ACU,
 } from './storage-frame-v2-replay';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
-import type { TableStorageFrameV2_ACU } from './storage-frame-v2-types';
+import type { ManualRefillSessionStateV1_ACU, TableStorageFrameV2_ACU } from './storage-frame-v2-types';
+import { validateManualRefillSessionStateV1_ACU } from './storage-frame-v2-persist';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import { getRuntimeLifecycleEpoch_ACU, hydrateStorageProviderFromSnapshot_ACU } from './table-storage-strategy';
@@ -711,6 +712,7 @@ function assertCandidateWriteSurface_ACU(
   isolationKey: string,
   originalFullIndex: number,
   targetSheetKeys: readonly string[],
+  manualRefillSessionV1?: ManualRefillSessionStateV1_ACU,
 ): string | null {
   if (!Array.isArray(liveChat) || !Array.isArray(candidateChat) || liveChat.length !== candidateChat.length) {
     return 'candidate 改变了消息数量';
@@ -755,9 +757,11 @@ function assertCandidateWriteSurface_ACU(
       const candidateTag = candidateIso[key] && typeof candidateIso[key] === 'object' ? candidateIso[key] : {};
       const liveFrame = (liveTag.storageFrame || {}) as TableStorageFrameV2_ACU;
       const candidateFrame = (candidateTag.storageFrame || {}) as TableStorageFrameV2_ACU;
-      const liveTagRest = { ...liveTag, storageFrame: undefined };
+      // 仅允许本次重填明确提交的进度；未传时仍须与原 tag 完全一致。
+      const expectedTagRest = { ...liveTag, storageFrame: undefined,
+        ...(manualRefillSessionV1 !== undefined ? { manualRefillSessionV1 } : {}) };
       const candidateTagRest = { ...candidateTag, storageFrame: undefined };
-      if (getTableDataFingerprint_ACU(liveTagRest) !== getTableDataFingerprint_ACU(candidateTagRest)) {
+      if (getTableDataFingerprint_ACU(expectedTagRest) !== getTableDataFingerprint_ACU(candidateTagRest)) {
         return 'full checkpoint 宿主 tag 元数据被改写';
       }
       if (getTableDataFingerprint_ACU(liveFrame.checkpoint ?? null) !== getTableDataFingerprint_ACU(candidateFrame.checkpoint ?? null)) {
@@ -1257,6 +1261,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     /** 仅含目标表的 overlay 快照。 */
     stagedSnapshot: Record<string, any>;
     targetSheetKeys: readonly string[];
+    manualRefillSessionV1?: ManualRefillSessionStateV1_ACU;
     /** 可选：边界前基底快照；传入时若完整存档点包含基底未见的新增/改动行，拒绝用 sheet_rebase 静默覆盖。 */
     preBoundaryBaseBySheet?: Readonly<Record<string, Sheet_ACU | null>>;
     signal?: AbortSignal;
@@ -1401,6 +1406,12 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     }
 
     const originalTagData = JSON.parse(JSON.stringify(originalContainer[isolationKey]));
+    if (options.manualRefillSessionV1 !== undefined) {
+      const validation = validateManualRefillSessionStateV1_ACU(options.manualRefillSessionV1);
+      if (validation.valid === false) return failBoundary_ACU('candidate_write_surface_violation', validation.error);
+      originalTagData.manualRefillSessionV1 = JSON.parse(JSON.stringify(validation.session));
+    }
+
     const frame = originalTagData.storageFrame as TableStorageFrameV2_ACU;
     let maxSeq = Math.max(0, ...(frame.logEntries || []).map(entry => Number((entry as any).seq) || 0));
     for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
@@ -1446,6 +1457,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
       isolationKey,
       options.originalFullIndex,
       targetSheetKeys,
+      options.manualRefillSessionV1,
     );
     if (writeSurfaceError) {
       return failBoundary_ACU('candidate_write_surface_violation', `boundary commit 写入面越权：${writeSurfaceError}。`);
