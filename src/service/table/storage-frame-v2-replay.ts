@@ -5011,43 +5011,6 @@ export async function validateCurrentChatTableRecovery_ACU(
         error: `当前 V2 历史仍依赖临时 Sheet 补锚：${affectedSheetKeys.join('、') || '未知 Sheet'}，需先完成修复才能继续写入。`,
       };
     }
-    // 坏记录明确指向隐藏表（如 sheet_hide 事件 data 损坏或生命周期不可判定）且该隐藏表无其他可信数据时，
-    // 活跃表回放仍可能成功，但不得放行跳过选择流程（设计 4.8 / flow-current 条件③）。
-    if (hasV2Frames) {
-      const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, isolationKey);
-      if (lifecycle.indeterminateSheetKeys.length > 0) {
-        return {
-          success: false,
-          affectedSheetKeys: [...lifecycle.indeterminateSheetKeys],
-          error: `当前 V2 历史存在生命周期不可判定的表格或隐藏表：${lifecycle.indeterminateSheetKeys.join('、')}，无法直接写入。`,
-        };
-      }
-      const corruptedHiddenKeys: string[] = [];
-      for (const hiddenKey of lifecycle.hiddenSheetKeys) {
-        if (replay?.data && Object.prototype.hasOwnProperty.call(replay.data, hiddenKey)) continue;
-        const restoreData = lifecycle.statusBySheetKey[hiddenKey]?.restoreSourceData as Record<string, any> | undefined;
-        const hasValidContent = Boolean(
-          restoreData
-          && typeof restoreData === 'object'
-          && !Array.isArray(restoreData)
-          && Array.isArray(restoreData.content)
-          && restoreData.content.length > 0
-          && Array.isArray(restoreData.content[0])
-          && restoreData.content[0].length > 0
-          && restoreData.content.every((row: unknown) => Array.isArray(row)),
-        );
-        if (!hasValidContent) {
-          corruptedHiddenKeys.push(hiddenKey);
-        }
-      }
-      if (corruptedHiddenKeys.length > 0) {
-        return {
-          success: false,
-          affectedSheetKeys: corruptedHiddenKeys,
-          error: `隐藏表 ${corruptedHiddenKeys.join('、')} 缺少可信恢复数据，无法直接写入。`,
-        };
-      }
-    }
     return { success: true };
   } catch (error) {
     return {

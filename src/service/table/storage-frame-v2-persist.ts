@@ -5842,6 +5842,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     // reveal 目标集合：包括显式 reveal change，以及"introduction 但历史存在(active 无)"自动转 reveal 的 sheetKey。
     const revealDataBySheet = new Map<string, Sheet_ACU>();
     const revealKeyBySheet = new Map<string, string>();
+    const revealSourceMessageIndexBySheet = new Map<string, number>();
     const revealFallbackScheduleBySheet = new Map<string, Record<string, any>>();
     for (const change of requestedChanges.filter(item => item.kind === 'introduction')) {
       // 是否“仍活跃”只由 replay 后的 active state 判定。
@@ -5907,6 +5908,9 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           revealDataBySheet.set(change.sheetKey, revealSource.sheetData);
           const resolvedSheetKey = revealSource.sheetKey ?? change.sheetKey;
           revealKeyBySheet.set(change.sheetKey, resolvedSheetKey);
+          if (typeof revealSource.messageIndex === 'number' && Number.isInteger(revealSource.messageIndex)) {
+            revealSourceMessageIndexBySheet.set(change.sheetKey, revealSource.messageIndex);
+          }
           const provenKeys = new Set<string>([resolvedSheetKey, ...(revealSource.sourceSheetKeys || [])]);
           const fallbackSchedule = findFallbackScheduleSummaryForReveal_ACU(
             chat,
@@ -6012,6 +6016,9 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         revealDataBySheet.set(change.sheetKey, revealSource.sheetData);
         const resolvedSheetKey = revealSource.sheetKey ?? change.sheetKey;
         revealKeyBySheet.set(change.sheetKey, resolvedSheetKey);
+        if (typeof revealSource.messageIndex === 'number' && Number.isInteger(revealSource.messageIndex)) {
+          revealSourceMessageIndexBySheet.set(change.sheetKey, revealSource.messageIndex);
+        }
         const provenKeys = new Set<string>([resolvedSheetKey, ...(revealSource.sourceSheetKeys || [])]);
         const fallbackSchedule = findFallbackScheduleSummaryForReveal_ACU(
           chat,
@@ -6067,10 +6074,24 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // not_found 回退时 revealData 就是模板结构本身（同一对象引用），无需再协调。
       let effectiveRevealData = revealData;
       if (revealTemplateStructure && revealTemplateStructure !== revealData) {
-        const rebase = reconcileRevealedSheetWithTemplate_ACU(revealData, revealTemplateStructure, sheetKey, storageMode);
-        effectiveRevealData = rebase.sheet;
-        // 与其他 targetSheetData 同一关卡：协调结果必须能构造合法 hydrate 映射。
-        if (storageMode === 'sqlite') createSheetInsertPlan(effectiveRevealData);
+        let rebase;
+        try {
+          rebase = reconcileRevealedSheetWithTemplate_ACU(revealData, revealTemplateStructure, sheetKey, storageMode);
+          effectiveRevealData = rebase.sheet;
+          // 与其他 targetSheetData 同一关卡：协调结果必须能构造合法 hydrate 映射。
+          if (storageMode === 'sqlite') createSheetInsertPlan(effectiveRevealData);
+        } catch (error: any) {
+          const reason = error?.message || String(error);
+          const detail = buildV2HistoryBlockDetail_ACU(chat, {
+            code: 'reveal_source_indeterminate',
+            sheetKey,
+            sheetName: resolveSheetDisplayNameForError_ACU(sheetKey, revealTemplateStructure, options.guideData),
+            messageIndex: revealSourceMessageIndexBySheet.get(requestedKey) ?? target.index,
+            reason,
+          });
+          logDebug_ACU(`[V2 Persist] reveal_source_invalid_data: requestId=${options.requestId || 'unknown'}, sheetKey=${detail.sheetKey}, messageIndex=${detail.messageIndex ?? 'unknown'}, reason=${detail.reason}。`);
+          throw new V2HistoryBlockError_ACU(reason, detail);
+        }
         logDebug_ACU(`[V2 Persist] reveal_rebase: requestId=${options.requestId || 'unknown'}, sheetKey=${sheetKey}, inherited=${rebase.audit.inheritedColumns.length}, added=${rebase.audit.addedColumns.length}, hidden=${rebase.audit.hiddenColumns.length}, changed=${rebase.changed}。`);
       }
       if (requestedKey !== sheetKey) {

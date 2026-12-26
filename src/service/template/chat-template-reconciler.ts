@@ -63,6 +63,15 @@ export interface ChatTemplateReconcileAudit_ACU {
   operations: Array<{ kind: string; contractVersion?: number; beforeSchemaDigest?: string; targetSchemaDigest?: string }>;
 }
 
+export interface ChatTemplateReconcileRevealHistoryBlock_ACU {
+  code: 'reveal_source_indeterminate';
+  sheetKey: string;
+  sheetName?: string;
+  messageIndex?: number;
+  reason: string;
+  templateSheet?: Sheet_ACU;
+}
+
 export interface ChatTemplateReconcilePlan_ACU {
   candidateData: TableDataObject_ACU;
   sheetChanges: TemplateSheetChange_ACU[];
@@ -70,6 +79,7 @@ export interface ChatTemplateReconcilePlan_ACU {
   hiddenSheetKeys: string[];
   audit: ChatTemplateReconcileAudit_ACU[];
   blockers: string[];
+  revealHistoryBlock?: ChatTemplateReconcileRevealHistoryBlock_ACU;
 }
 
 /**
@@ -83,6 +93,7 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
   const deletedSheetKeys: string[] = [];
   const hiddenSheetKeys: string[] = [];
   const audit: ChatTemplateReconcileAudit_ACU[] = [];
+  let revealHistoryBlock: ChatTemplateReconcileRevealHistoryBlock_ACU | undefined;
   const normalization = normalizeTemplateRowIds_ACU(rawTemplateData, {
     syncDdl: input.storageMode !== 'native',
     rejectCrossSourceDuplicateRowIds: false,
@@ -112,7 +123,12 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
   for (const [key, sheet] of listSheets_ACU(baselineData)) {
     try { validateBaselineSheetRows_ACU(sheet); } catch (error: any) { blockers.push(`当前聊天表「${sheet.name || key}」历史数据无效：${error?.message || String(error)}`); }
   }
-  if (blockers.length > 0) return emptyPlan_ACU(baselineData, audit, blockers);
+  if (blockers.length > 0) {
+    return {
+      ...emptyPlan_ACU(baselineData, audit, blockers),
+      ...(revealHistoryBlock ? { revealHistoryBlock } : {}),
+    };
+  }
   const identityMerge = mergeLegacySheetIdentities_ACU(baselineData, listSheets_ACU(templateData).map(([key]) => key), {
     distinctCurrentNames: new Set(listSheets_ACU(templateData).map(([, sheet]) => canonicalizeDisplayName_ACU(sheet.name))),
   });
@@ -124,7 +140,12 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
   const templateByName = indexSheetsByName_ACU(templateData, '导入模板', blockers);
   validateTableAliasDeclarations_ACU(baselineData, '当前聊天', blockers, staleLegacyBaselineKeys);
   validateTableAliasDeclarations_ACU(templateData, '导入模板', blockers);
-  if (blockers.length > 0) return emptyPlan_ACU(baselineData, audit, blockers);
+  if (blockers.length > 0) {
+    return {
+      ...emptyPlan_ACU(baselineData, audit, blockers),
+      ...(revealHistoryBlock ? { revealHistoryBlock } : {}),
+    };
+  }
 
   const hiddenData = {} as TableDataObject_ACU;
   for (const key of input.lifecycle?.hiddenSheetKeys || []) {
@@ -200,9 +221,17 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
     }
     if (!previous) {
       const exactHiddenMatches = hiddenEntriesByName.get(canonicalName);
-      const hidden = exactHiddenMatches?.length
+      let hidden = exactHiddenMatches?.length
         ? pickLatestHiddenEntry(exactHiddenMatches)
         : pickLatestHiddenEntry(findExplicitTableAliasMatches_ACU(templateEntry.sheet, hiddenData, claimedHiddenKeys));
+      if (!hidden && !claimedHiddenKeys.has(templateEntry.key) && hiddenData[templateEntry.key]) {
+        const keyMatchedHidden = hiddenData[templateEntry.key] as Sheet_ACU;
+        // 仅当该隐藏表损坏到连名称都缺失（无法按名称索引或核对）时，才按精确模板表键认领，
+        // 避免把已明确不同名的另一张完好隐藏表错绑到当前模板表。
+        if (!canonicalizeDisplayName_ACU(keyMatchedHidden?.name)) {
+          hidden = { key: templateEntry.key, sheet: keyMatchedHidden };
+        }
+      }
       if (hidden) {
         try {
           const restored = reconcileMatchedSheet_ACU(
@@ -221,7 +250,18 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
           }
           audit.push(restored.audit);
         } catch (error: any) {
-          blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」无法恢复：${error?.message || String(error)}`);
+          const reason = `表「${templateEntry.sheet.name || templateEntry.key}」无法恢复：${error?.message || String(error)}`;
+          blockers.push(reason);
+          if (!revealHistoryBlock) {
+            revealHistoryBlock = {
+              code: 'reveal_source_indeterminate',
+              sheetKey: hidden.key,
+              sheetName: templateEntry.sheet.name || hidden.sheet.name || hidden.key,
+              messageIndex: hiddenStatusByKey[hidden.key]?.lastTimelineMessageIndex,
+              reason,
+              templateSheet: clone_ACU(templateEntry.sheet),
+            };
+          }
         }
         continue;
       }
@@ -245,7 +285,18 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
           continue;
         }
         if (baseLifecycleEntry.status === 'indeterminate') {
-          blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」(${baseCandidateKey}) 的历史生命周期无法判定（indeterminate），已阻止模板提交。请先到「数据管理」页导出原始数据帧备份后再排查。`);
+          const reason = `表「${templateEntry.sheet.name || templateEntry.key}」(${baseCandidateKey}) 的历史生命周期无法判定（indeterminate），已阻止模板提交。请先到「数据管理」页导出原始数据帧备份后再排查。`;
+          blockers.push(reason);
+          if (!revealHistoryBlock) {
+            revealHistoryBlock = {
+              code: 'reveal_source_indeterminate',
+              sheetKey: baseCandidateKey,
+              sheetName: templateEntry.sheet.name || baseCandidateKey,
+              messageIndex: baseLifecycleEntry.lastTimelineMessageIndex,
+              reason,
+              templateSheet: clone_ACU(templateEntry.sheet),
+            };
+          }
           continue;
         }
         // status === 'active' 但基线不含该表：保持现有策略，按 introduction 继续，由提交层权威判定。
@@ -266,7 +317,18 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
         introducedKey = allocatedKey;
         const allocatedLifecycleEntry = input.lifecycle?.statusBySheetKey?.[introducedKey];
         if (allocatedLifecycleEntry?.status === 'indeterminate') {
-          blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」(${introducedKey}) 的历史生命周期无法判定（indeterminate），已阻止模板提交。请先到「数据管理」页导出原始数据帧备份后再排查。`);
+          const reason = `表「${templateEntry.sheet.name || templateEntry.key}」(${introducedKey}) 的历史生命周期无法判定（indeterminate），已阻止模板提交。请先到「数据管理」页导出原始数据帧备份后再排查。`;
+          blockers.push(reason);
+          if (!revealHistoryBlock) {
+            revealHistoryBlock = {
+              code: 'reveal_source_indeterminate',
+              sheetKey: introducedKey,
+              sheetName: templateEntry.sheet.name || introducedKey,
+              messageIndex: allocatedLifecycleEntry.lastTimelineMessageIndex,
+              reason,
+              templateSheet: clone_ACU(templateEntry.sheet),
+            };
+          }
           continue;
         }
       }
@@ -359,7 +421,12 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       blockers.push(new PhysicalTableNameCollisionError_ACU(physicalCollisions).message);
     }
   }
-  if (blockers.length > 0) return emptyPlan_ACU(baselineData, audit, blockers);
+  if (blockers.length > 0) {
+    return {
+      ...emptyPlan_ACU(baselineData, audit, blockers),
+      ...(revealHistoryBlock ? { revealHistoryBlock } : {}),
+    };
+  }
 
   // 同一模板里的两张表不得因旧别名/表键/uid 重叠而被回放合并为一张：
   // 清理本次写入候选数据中与同模板其他表当前名、表键或 uid 冲突的旧别名（不改旧历史）。

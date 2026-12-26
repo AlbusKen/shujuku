@@ -1395,10 +1395,48 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             };
         }
         if (plan.blockers.length > 0) {
+            let revealHistoryBlock: V2HistoryBlockDetail_ACU | undefined;
+            if (plan.revealHistoryBlock) {
+                const rawBlock = plan.revealHistoryBlock;
+                let aiFloor: number | undefined;
+                if (typeof rawBlock.messageIndex === 'number' && Number.isInteger(rawBlock.messageIndex) && rawBlock.messageIndex >= 0 && rawBlock.messageIndex < liveChat.length) {
+                    let count = 0;
+                    for (let idx = 0; idx <= rawBlock.messageIndex; idx += 1) {
+                        if (liveChat[idx] && !liveChat[idx].is_user) count += 1;
+                    }
+                    if (count > 0) aiFloor = count;
+                }
+                revealHistoryBlock = {
+                    code: rawBlock.code,
+                    sheetKey: rawBlock.sheetKey,
+                    ...(rawBlock.sheetName ? { sheetName: rawBlock.sheetName } : {}),
+                    ...(typeof rawBlock.messageIndex === 'number' && Number.isInteger(rawBlock.messageIndex)
+                        ? { messageIndex: rawBlock.messageIndex }
+                        : {}),
+                    ...(aiFloor !== undefined ? { aiFloor } : {}),
+                    reason: rawBlock.reason,
+                };
+            }
+            const revealTemplateDefs = revealHistoryBlock
+                ? extractSheetDefinitionsForTemplateChoice(
+                    plan.revealHistoryBlock?.templateSheet
+                        ? { [revealHistoryBlock.sheetKey]: plan.revealHistoryBlock.templateSheet }
+                        : undefined,
+                    targetTemplateData,
+                    plan.candidateData,
+                )
+                : undefined;
             return {
                 saved: false,
                 blockers: plan.blockers,
                 error: decoratePostRewriteFailureError_ACU(effectiveRewriteState, plan.blockers.join('；'), '模板切换'),
+                ...(revealHistoryBlock ? {
+                    historyBlock: revealHistoryBlock,
+                    ...(!effectiveRewriteState.rewriteUsed ? {
+                        unreadableChoiceNeeded: true,
+                        ...(revealTemplateDefs ? { templateSheetDefinitions: revealTemplateDefs } : {}),
+                    } : {}),
+                } : {}),
             };
         }
         // ═══ 阶段 D：merge 模式显式合并（计划 D2）═══
