@@ -230,6 +230,8 @@ vi.mock('../../src/presentation-v2/bootstrap/mount', () => ({
 }));
 
 import {
+  applyCompatTransitionPlacementsToChat_ACU,
+  buildCompatTransitionFixationPlan_ACU,
   clearLiveReplayCache_ACU,
   deriveSheetLifecycleFromFramesV2_ACU,
   loadTableStateFromFramesV2Detailed_ACU,
@@ -240,8 +242,10 @@ import {
   persistTableMutationLogV2_ACU,
 } from '../../src/service/table/storage-frame-v2-persist';
 import {
+  executeCardUpdateCore_ACU,
   orchestrateManualCatchUp_ACU,
   orchestrateManualUpdate_ACU,
+  processUpdatesBatch_ACU,
 } from '../../src/service/table/update-orchestrator';
 import { exportCurrentChatRawV2FramesBackup_ACU } from '../../src/service/table/table-v2-recovery-service';
 import { upsertTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
@@ -473,6 +477,99 @@ function buildEmptyRootWithBackupChat(mode: 'native' | 'sqlite') {
   h.state.currentJsonTableData = JSON.parse(JSON.stringify(emptyTemplate));
   clearLiveReplayCache_ACU();
 }
+
+describe('R4：完整存档后有兼容过渡根', () => {
+  async function coldRead() {
+    clearLiveReplayCache_ACU();
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(JSON.parse(JSON.stringify(h.state.chat)), '', {
+      updateRuntimeState: false, skipSnapshotCache: true, compatibilityMode: 'disabled',
+    });
+    expect(replay?.baseKind).toBe('full_checkpoint');
+    return replay!.data;
+  }
+
+  async function buildChat(withOwner: boolean) {
+    resetAll('native');
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const names = ['全局数据表', '纪要表', '背包物品表', '大总结', '任务与事件表', '选项表', '重要角色表', '主角技能表', '主角信息表'];
+    const keys = ['sheet_quan_ju_shu_ju_biao', 'sheet_ji_yao_biao', 'sheet_bag', 'sheet_summary', 'sheet_task', 'sheet_choices', 'sheet_role', 'sheet_skill', 'sheet_player'];
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      ...Object.fromEntries(keys.map((key, i) => [key, makeSheet(key, names[i], [], i)])),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    const initialData = JSON.parse(h.state.tableTemplate);
+    initialData[keys[0]].content.push(['1', '大厅1']);
+    initialData[keys[1]].content.push(['1', '旧纪要']);
+    h.state.chat = Array.from({ length: 7 }, (_, i) => ({ is_user: i % 2 === 1, mes: `message ${i}` }));
+    expect((await persistFloor({ targetMessageIndex: 6, afterData: initialData, operations: [],
+      filledSheetKeys: keys, changedSheetKeys: keys.slice(0, 2), rev: 'r4' })).saved).toBe(true);
+    const owner = withOwner ? [keys[1]] : [];
+    const entry = {
+      seq: 1, entryId: 'post-bad-1', createdAt: 1700000003000, source: 'manual_update', targetMessageIndex: 8,
+      aiFloor: 5, filledSheetKeys: owner, changedSheetKeys: owner, groupKeys: [],
+      operations: [{ kind: 'corrupt_unknown_op_after_root', ...(withOwner ? { sheetKey: keys[1] } : {}) }],
+    };
+    h.state.chat.push({ is_user: true, mes: 'user' }, {
+      ...makeAiMsg('AI 5'), TavernDB_ACU_IsolatedData: { '': {
+        _acu_storage_version: 2, storageFrame: { version: 2, headRevision: 'r5', logEntries: [entry] },
+      } },
+    });
+    const plan = await buildCompatTransitionFixationPlan_ACU(h.state.chat, '', { allowIdentityRemaps: false });
+    if (!plan.ok) throw new Error(plan.reason);
+    applyCompatTransitionPlacementsToChat_ACU(h.state.chat, '', plan.placements);
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+    expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+    upsertTemplatePreset_ACU('trial-template-b', JSON.stringify({ ...template,
+      sheet_ce_shi_xin_biao: makeSheet('sheet_ce_shi_xin_biao', '测试新表', [], 9),
+    }));
+    h.saveChatToHostStrict.mockClear();
+    return { keys, choose: vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null) };
+  }
+
+  function checkBackup() {
+    const backup = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU({ chat: h.state.chat, isolationKey: '' }));
+    expect(backup).toContain('corrupt_unknown_op_after_root');
+    expect(backup).toContain('post-bad-1');
+  }
+
+  it.each([true, false])('D1/D4 换模板：旧行与新增表均可冷读，坏记录可导出，带归属=%s', async (owned) => {
+    const { keys, choose } = await buildChat(owned);
+    await useTableTemplatePresets().selectChatPreset('trial-template-b');
+    expect(useToastStore().items.filter(item => item.kind === 'error')).toEqual([]);
+    expect(choose).not.toHaveBeenCalled();
+    expect(h.saveChatToHostStrict).toHaveBeenCalled();
+    const data = await coldRead();
+    expect(data[keys[0]].content.slice(1)).toEqual([['1', '大厅1']]);
+    expect(data[keys[1]].content.slice(1)).toEqual([['1', '旧纪要']]);
+    expect(data.sheet_ce_shi_xin_biao.name).toBe('测试新表');
+    checkBackup();
+  });
+
+  it('D2 手动重填：全选九表最近一层，连续填写、换模板及冷读', async () => {
+    const { keys, choose } = await buildChat(true);
+    for (const n of [14, 15]) {
+      h.callCustomOpenAI.mockResolvedValue(`<tableEdit><!--\ninsertRow(0, {"0":"大厅${n}"})\n--></tableEdit>`);
+      const result = await orchestrateManualUpdate_ACU(keys,
+        (indices, mode, options) => processUpdatesBatch_ACU(indices, mode, options,
+          (messages, index, updateMode, silent, targets, request, progress, abort) =>
+            executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request,
+              abort ?? new AbortController(), progress)),
+        async () => { await refreshMergedDataAndNotify_ACU(); }, { clearBeforeUpdate: true });
+      expect(result.success, result.error).toBe(true);
+      expect(JSON.stringify(h.state.chat)).not.toContain('manualRefillSessionV1');
+      const data = await coldRead();
+      expect(data[keys[0]].content.map(row => row[1])).toEqual(['名称', '大厅1', `大厅${n}`]);
+      expect(data[keys[1]].content.slice(1)).toEqual([['1', '旧纪要']]);
+      checkBackup();
+    }
+    await useTableTemplatePresets().selectChatPreset('trial-template-b');
+    expect(choose).not.toHaveBeenCalled();
+    expect((await coldRead()).sheet_ce_shi_xin_biao.name).toBe('测试新表');
+  });
+});
 
 describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mode) => {
   beforeEach(() => {
