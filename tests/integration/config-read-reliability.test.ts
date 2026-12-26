@@ -51,7 +51,10 @@ vi.mock('../../src/shared/idb-import-temp', () => ({
     const req = fn(_tx);
     return req?.result;
   }),
-  idbRequestToPromise_ACU: vi.fn(async () => undefined),
+  idbRequestToPromise_ACU: vi.fn((req: any) => new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  })),
 }));
 
 vi.mock('../../src/data/gateways/chat-gateway', () => ({
@@ -139,7 +142,16 @@ import {
   getProfileTemplateKey_ACU,
 } from '../../src/shared/data-constants';
 import { TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
-import { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU } from '../../src/shared/notice-hub';
+import { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU, runNoticeTaskAction_ACU } from '../../src/shared/notice-hub';
+import { installSettingsPersistenceNotice_ACU, _resetSettingsPersistenceNotice_ACU } from '../../src/presentation-v2/bootstrap/settings-persistence-notice';
+const confirmRepair = vi.hoisted(() => vi.fn(async (_options: any) => false));
+vi.mock('../../src/presentation-v2/stores/dialog-store', () => ({ useDialogStore: () => ({ confirm: confirmRepair }) }));
+vi.mock('../../src/presentation-v2/bootstrap/mount', () => ({ getAcuV2PiniaForBridge: () => ({}) }));
+vi.mock('../../src/presentation-v2/composables/useSettingsRescue', async () => ({
+  settingsRescueCandidate_ACU: (await import('vue')).shallowRef(null),
+  isSettingsRescueChecked_ACU: () => true,
+  refreshSettingsRescueCandidate_ACU: vi.fn(),
+}));
 import {
   clearProfileTemplateReadFailed_ACU,
   isProfileTemplateReadFailed_ACU,
@@ -204,6 +216,13 @@ const VALID_TEMPLATE_NO_ORDER = JSON.stringify({
 });
 
 interface FakeIdbController {
+  deleted: string[];
+  connections: number;
+  unreadable: Set<string>;
+  failKeys?: boolean;
+  transient?: boolean;
+  deleteMode?: 'blocked' | 'error' | 'defer';
+  finishDelete?: () => void;
   mode: 'open-throw' | 'open-error' | 'cursor-error' | 'cursor-partial-error' | 'ok';
   data: Map<string, string>;
   openCalls: number;
@@ -216,6 +235,9 @@ interface FakeIdbController {
 function createFakeIdbController(initialEntries: Array<[string, string]> = []): FakeIdbController {
   let pendingOpenCallbacks: Array<() => void> = [];
   const controller: FakeIdbController = {
+    deleted: [],
+    connections: 0,
+    unreadable: new Set(),
     mode: 'ok',
     data: new Map(initialEntries),
     openCalls: 0,
@@ -227,9 +249,31 @@ function createFakeIdbController(initialEntries: Array<[string, string]> = []): 
       for (const cb of callbacks) cb();
     },
     install() {
+      const read = (result: unknown, fail = false) => {
+        const req: any = { result };
+        queueMicrotask(() => fail ? req.onerror() : req.onsuccess());
+        return req;
+      };
       mockTopLevelWindow.indexedDB = {
+        deleteDatabase(name: string) {
+          controller.deleted.push(name);
+          const req: any = {};
+          controller.finishDelete = () => {
+            controller.mode = 'ok';
+            controller.data.clear();
+            controller.unreadable.clear();
+            req.onsuccess();
+          };
+          queueMicrotask(() => {
+            if (controller.connections || controller.deleteMode === 'blocked') req.onblocked();
+            else if (controller.deleteMode === 'error') req.onerror();
+            else if (!controller.deleteMode) controller.finishDelete!();
+          });
+          return req;
+        },
         open: () => {
           controller.openCalls += 1;
+          if (controller.transient && controller.openCalls === 2) controller.mode = 'ok';
           if (controller.mode === 'open-throw') {
             const err = new Error('sensitive-token-should-not-leak');
             err.name = controller.errorName;
@@ -252,11 +296,15 @@ function createFakeIdbController(initialEntries: Array<[string, string]> = []): 
             });
             return openReq;
           }
+          controller.connections++;
           const db = {
+            close() { controller.connections--; },
             objectStoreNames: { contains: () => true },
             createObjectStore: vi.fn(),
             transaction: () => ({
               objectStore: () => ({
+                getAllKeys: () => read([...controller.data.keys()], controller.failKeys),
+                get: (key: string) => read(controller.data.get(key), controller.unreadable.has(key)),
                 openCursor: () => {
                   const cursorReq: any = {};
                   const entries = [...controller.data.entries()];
@@ -330,11 +378,13 @@ function setupTavernNamespace(entries: Record<string, string>) {
 }
 
 function resetAllRuntimeState() {
+  _resetSettingsPersistenceNotice_ACU();
   vi.clearAllMocks();
   Object.keys(mockTopLevelWindow).forEach((k) => delete mockTopLevelWindow[k]);
   configIdbCache_ACU.clear();
   configIdbDeletedKeys_ACU.clear();
   _resetTavernStorageState_ACU();
+  settingsServiceModule._resetLocalConfigCacheNoticeStateForTests_ACU();
   _resetSettingsSaveConfirm_ACU();
   __resetNoticeHubForTests_ACU();
   clearProfileTemplateReadFailed_ACU();
@@ -352,6 +402,149 @@ beforeEach(() => {
 afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
   resetAllRuntimeState();
+});
+
+describe('L1 配置副本重建', () => {
+  const template = getProfileTemplateKey_ACU('');
+  const profile = getProfileSettingsKey_ACU('');
+  function prepare() {
+    const { ns } = setupTavernNamespace({
+      [STORAGE_KEY_GLOBAL_META_ACU]: '{"migratedLegacySingleStore":true}',
+      [profile]: '{"apiPresets":[]}', [template]: VALID_TEMPLATE_B,
+      [STORAGE_KEY_TEMPLATE_PRESETS_ACU]: '{"presets":{}}',
+    });
+    const idb = createFakeIdbController([[template, VALID_TEMPLATE_A], [profile, 'sensitive-token-should-not-leak']]);
+    idb.mode = 'cursor-error';
+    idb.install();
+    installSettingsPersistenceNotice_ACU();
+    return { ns, idb };
+  }
+  async function start() {
+    await initTavernSettingsBridge_ACU();
+    await ensureConfigIdbCacheLoaded_ACU();
+    try { loadSettings_ACU(); } catch (e) { expect(settingsServiceModule.getSettingsReadFailure_ACU()).toBe(e); }
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  function task() {
+    const repairs = getNoticeHubSnapshot_ACU().tasks.filter(t => t.action?.label === '处理');
+    expect(repairs).toHaveLength(1);
+    expect(repairs[0].dismissible).toBe(false);
+    return repairs[0];
+  }
+  async function confirm() {
+    confirmRepair.mockResolvedValueOnce(true);
+    await runNoticeTaskAction_ACU(task().id);
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  it('1 四项齐全，同名不可读键可以回填；刷新一次正常读取且无新提醒', async () => {
+    const { ns, idb } = prepare();
+    idb.unreadable.add(profile);
+    await start();
+    expect(idb.deleted).toEqual([tavernStorageModule.CONFIG_IDB_DB_NAME_ACU]);
+    expect(idb.data.get(template)).toBe(ns[template]);
+    expect(idb.data.get(STORAGE_KEY_TEMPLATE_PRESETS_ACU)).toBe(ns[STORAGE_KEY_TEMPLATE_PRESETS_ACU]);
+    expect(getNoticeHubSnapshot_ACU().notices.map(n => n.text).filter(t => t.includes('副本'))).toEqual([expect.stringContaining('已重建')]);
+    expect(confirmRepair).not.toHaveBeenCalled();
+    const opens = idb.openCalls;
+    _resetTavernStorageState_ACU();
+    configIdbCache_ACU.clear();
+    __resetNoticeHubForTests_ACU();
+    await start();
+    expect(idb.openCalls).toBe(opens + 1);
+    expect(getNoticeHubSnapshot_ACU().notices.filter(n => n.text.includes('副本'))).toHaveLength(0);
+  });
+  it('2 首次失败重试成功，不删除', async () => {
+    const { idb } = prepare();
+    idb.transient = true;
+    await start();
+    expect(idb.openCalls).toBe(2);
+    expect(idb.deleted).toEqual([]);
+    expect(tavernStorageModule.isConfigIdbCacheLoadFailed_ACU()).toBe(false);
+  });
+  it('3 缺模板时确认才清除，保留本地模板，已有设置以酒馆为准', async () => {
+    const { ns, idb } = prepare();
+    delete ns[template];
+    await start();
+    expect(idb.deleted).toEqual([]);
+    expect(confirmRepair).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringMatching(/酒馆.*当前模板[\s\S]*只在本地.*当前模板/), confirmLabel: '清除并重建', cancelLabel: '暂不处理',
+    }));
+    expect(JSON.stringify(confirmRepair.mock.calls)).not.toMatch(/sensitive-token|用户真实模板A|终止/);
+    await confirm();
+    expect(idb.deleted).toHaveLength(1);
+    expect(idb.data.get(template)).toBe(VALID_TEMPLATE_A);
+    expect(idb.data.get(profile)).toBe(ns[profile]);
+    expect(ns[template]).toBeUndefined();
+    expect(TABLE_TEMPLATE_ACU).toContain('用户真实模板A');
+    expect(isProfileTemplateReadFailed_ACU('')).toBe(false);
+  });
+  it.each([STORAGE_KEY_GLOBAL_META_ACU, profile])('4 酒馆缺 %s，确认前锁定，确认后首次保存核对服务器', async key => {
+    const { ns, idb } = prepare();
+    delete ns[key];
+    idb.data.delete(key);
+    await start();
+    expect(saveSettings_ACU().saved).toBe(false);
+    await settingsServiceModule.retrySettingsLoadAfterIdbFailure_ACU();
+    expect(idb.deleted).toEqual([]);
+    await confirm();
+    expect(idb.deleted).toHaveLength(1);
+    expect(settingsServiceModule.isSettingsReadLocked_ACU()).toBe(false);
+    expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'settings_loading' });
+    expect(ns[key]).toBeUndefined();
+  });
+  it('5 只有本地有的不可读键也需要确认', async () => {
+    const { idb } = prepare();
+    idb.data.set(STORAGE_KEY_CUSTOM_TEMPLATE_ACU, 'secret');
+    idb.unreadable.add(STORAGE_KEY_CUSTOM_TEMPLATE_ACU);
+    await start();
+    expect(idb.deleted).toEqual([]);
+    expect(confirmRepair.mock.calls[0]?.[0].message).toMatch(/读不出.*旧版模板/);
+  });
+  it.each(['open', 'keys'])('6 %s 失败不能确认内容，不自动清除', async stage => {
+    const { idb } = prepare();
+    if (stage === 'open') idb.mode = 'open-error';
+    else idb.failKeys = true;
+    await start();
+    expect(idb.deleted).toEqual([]);
+    expect(confirmRepair.mock.calls[0]?.[0].message).toContain('无法确认');
+  });
+  it('7 暂不处理不再自动弹，仍能点击处理', async () => {
+    const { ns, idb } = prepare();
+    delete ns[STORAGE_KEY_TEMPLATE_PRESETS_ACU];
+    await start();
+    expect(saveSettings_ACU().saved).toBe(true);
+    await settingsServiceModule.retrySettingsLoadAfterIdbFailure_ACU();
+    loadSettings_ACU();
+    expect(confirmRepair).toHaveBeenCalledTimes(1);
+    await runNoticeTaskAction_ACU(task().id);
+    expect(confirmRepair).toHaveBeenCalledTimes(2);
+    expect(idb.deleted).toEqual([]);
+  });
+  it.each(['blocked', 'error'] as const)('8 删除 %s 不挂起，仍能保存到酒馆', async mode => {
+    const { idb } = prepare();
+    idb.deleteMode = mode;
+    await start();
+    expect(idb.deleted).toHaveLength(1);
+    expect(task().detail).toContain('关闭其他酒馆页面');
+    expect(tavernStorageModule.isConfigIdbCacheLoadFailed_ACU()).toBe(true);
+    expect(saveSettings_ACU().saved).toBe(true);
+  });
+  it('9 删除进行中保存新设置，不被旧值覆盖', async () => {
+    const { ns, idb } = prepare();
+    idb.deleteMode = 'defer';
+    await initTavernSettingsBridge_ACU();
+    const loading = ensureConfigIdbCacheLoaded_ACU();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(idb.finishDelete).toBeDefined();
+    loadSettings_ACU();
+    settings_ACU.apiPresets.push({ name: '重建期间新增' });
+    expect(saveSettings_ACU().saved).toBe(true);
+    idb.finishDelete!();
+    await loading;
+    await settingsServiceModule.retrySettingsLoadAfterIdbFailure_ACU();
+    expect(idb.data.get(profile)).toContain('重建期间新增');
+    expect(idb.data.get(profile)).toBe(ns[profile]);
+  });
 });
 
 describe('步骤 1（J）配置读取可靠性：真实 tavern-storage + 真实仓储集成', () => {
