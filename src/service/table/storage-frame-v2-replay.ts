@@ -36,6 +36,7 @@ import {
   sanitizeScheduleSummaryMapV2_ACU,
   sanitizeSheetScheduleSummaryV2_ACU,
   type V2FrameRef_ACU,
+  type V2ReplayRootResolution_ACU,
 } from './storage-frame-v2-root';
 import { getTableReplayGeneration_ACU, registerOwnTableSaveListener_ACU } from '../../shared/table-replay-generation';
 
@@ -420,6 +421,7 @@ registerOwnTableSaveListener_ACU((before, after) => {
 /** 清空宿主当前聊天回放缓存（测试隔离与诊断用；正确性不依赖主动清理）。 */
 export function clearLiveReplayCache_ACU(): void {
   liveReplayCache_ACU.clear();
+  progressIdentityBatch_ACU = undefined;
   latestReplaySnapshots_ACU = [];
 }
 
@@ -2431,6 +2433,18 @@ async function applySheetCheckpointsForReplay_ACU(
   // sheet checkpoint 属 JS 语义：离开 SQL 段先 materialize（导出并 dispose）。
   if (runtime) await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
   const candidate = deepClone_ACU(state);
+  applyReplaySheetDefinitions_ACU(candidate, checkpoints, identity, allFrameTimelineCheckpoints, context, metrics);
+  replaceState_ACU(state, candidate);
+}
+
+function applyReplaySheetDefinitions_ACU(
+  candidate: TableDataObject_ACU,
+  checkpoints: TableSheetCheckpointV2_ACU[],
+  identity?: ReplayIdentityMergeContext_ACU | null,
+  allFrameTimelineCheckpoints?: readonly TableSheetCheckpointV2_ACU[],
+  context?: ReplayAliasContext_ACU | null,
+  metrics?: TableReplayMetricsV2_ACU,
+): void {
   for (let index = 0; index < checkpoints.length; index += 1) {
     const checkpoint = checkpoints[index];
     if (checkpoint.timeline?.kind === 'sheet_hide') {
@@ -2469,7 +2483,6 @@ async function applySheetCheckpointsForReplay_ACU(
       candidate[targetKey] = sheet;
     }
   }
-  replaceState_ACU(state, candidate);
 }
 
 /**
@@ -3172,6 +3185,128 @@ async function applyTableOperationV2Core_ACU(
   }
 }
 
+// Dashboard、手动追平等仍在同一个同步循环中逐表查询。仅共享本轮同一组帧的
+// 结构归并；不跨异步保存、切换聊天或替换帧沿用，不缓存任何进度值。
+let progressIdentityBatch_ACU: {
+  chat: any[];
+  isolationKey: string;
+  frames: V2FrameRef_ACU[];
+  serialized: (string | undefined)[];
+  transition: V2ReplayRootResolution_ACU['transitionRef'];
+  identity: ReplayIdentityMergeContext_ACU;
+} | undefined;
+
+export function resolveProgressIdentity_ACU(
+  chat: any[], isolationKey: string, input: V2ReplayRootResolution_ACU | V2FrameRef_ACU[] = resolveV2ReplayRoot_ACU(chat, isolationKey),
+): ReplayIdentityMergeContext_ACU {
+  const checkpointRef = Array.isArray(input) ? input[findLastFullCheckpointFrameIndex_ACU(input)] : input.checkpointRef;
+  const root = Array.isArray(input)
+    ? { frameRefs: input, checkpointRef, transitionRef: null, rootMessageIndex: checkpointRef?.messageIndex ?? 0 }
+    : input;
+  const batch = progressIdentityBatch_ACU;
+  const serializedAt = (ref: V2FrameRef_ACU) => {
+    const raw = chat[ref.messageIndex]?.TavernDB_ACU_IsolatedData;
+    return typeof raw === 'string' ? raw : undefined;
+  };
+  if (batch && batch.chat === chat && batch.isolationKey === isolationKey
+    && batch.transition?.checkpoint === root.transitionRef?.checkpoint
+    && batch.frames.length === root.frameRefs.length
+    && batch.frames.every((ref, i) => ref.messageIndex === root.frameRefs[i].messageIndex
+      && (ref.frame === root.frameRefs[i].frame || (batch.serialized[i] !== undefined && batch.serialized[i] === serializedAt(ref))))) {
+    return batch.identity;
+  }
+  const identity = projectReplayIdentity_ACU(chat, isolationKey, root);
+  if (!batch) queueMicrotask(() => { progressIdentityBatch_ACU = undefined; });
+  progressIdentityBatch_ACU = {
+    chat, isolationKey, frames: root.frameRefs, serialized: root.frameRefs.map(serializedAt), transition: root.transitionRef, identity,
+  };
+  return identity;
+}
+
+function sheetHeader_ACU(sheet: Sheet_ACU): Sheet_ACU {
+  return { ...sheet, sourceData: { ...sheet.sourceData }, content: [sheet.content?.[0] ?? []] };
+}
+
+// 生命周期投影逐张接管 full 中的表、且不消费日志中的身份变化，不能直接
+// 用其 active 集合作键对应。这里只向严格回放的归并函数提供表头，不执行行操作或 SQL。
+function projectReplayIdentity_ACU(
+  chat: any[], isolationKey: string, { frameRefs, checkpointRef, transitionRef, rootMessageIndex }: V2ReplayRootResolution_ACU,
+): ReplayIdentityMergeContext_ACU {
+  const base = transitionRef?.checkpoint.data ?? checkpointRef?.frame.checkpoint?.data;
+  if (!base) return createReplayIdentityMergeContext_ACU(null);
+  const headers = (data: TableDataObject_ACU) => Object.fromEntries(Object.entries(data)
+    .filter(([key, sheet]) => key.startsWith('sheet_') && sheet && typeof sheet === 'object')
+    .map(([key, sheet]) => [key, sheetHeader_ACU(sheet as Sheet_ACU)])) as TableDataObject_ACU;
+  let state = headers(base);
+  // 单表基底不需要模板优先级；单表 checkpoint 的接管也只依据现场活跃表。
+  let template: TableDataObject_ACU | null | undefined;
+  const identity = createReplayIdentityMergeContext_ACU(null);
+  function merge(stage: string): void {
+    if (Object.keys(state).length < 2) return;
+    if (template === undefined) {
+      const scope = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey, readOnly: true });
+      const snapshot = scope ?? getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true });
+      template = resolveHeaderOnlyTemplateFromSource_ACU(snapshot?.templateStr || snapshot?.templateObj);
+      const preferences = createReplayIdentityMergeContext_ACU(template);
+      identity.preferredKeys = preferences.preferredKeys;
+      identity.distinctCurrentNames = preferences.distinctCurrentNames;
+    }
+    mergeSameNameSheetIdentitiesForReplay_ACU(state, identity, stage);
+  }
+  try {
+    merge('base');
+    let dirty = false;
+    for (const ref of frameRefs) {
+      if (ref.messageIndex < rootMessageIndex) continue;
+      const checkpoints = !transitionRef || isFrameArtifactAfterSpv79TransitionCutoff_ACU(ref.messageIndex, transitionRef.checkpoint)
+        ? getValidatedSheetCheckpoints_ACU(ref.frame, ref.messageIndex).map(cp => ({ ...cp, data: sheetHeader_ACU(cp.data) })) : [];
+      const timeline = getValidatedTimelineCheckpointsForFrame_ACU(checkpoints);
+      const untimed = checkpoints.filter(cp => !cp.timeline);
+      applyReplaySheetDefinitions_ACU(state, untimed, identity);
+      if (untimed.length) dirty = true;
+      let cursor = 0;
+      const applyDue = (seq: number) => {
+        const start = cursor;
+        while (cursor < timeline.length && timeline[cursor].timeline!.afterSeq < seq) cursor++;
+        if (cursor === start) return;
+        applyReplaySheetDefinitions_ACU(state, timeline.slice(start, cursor), identity, timeline);
+        dirty = true;
+      };
+      for (const entry of getReplayOrderedFrameLogEntries_ACU(ref.frame, { warnOnRepair: false })) {
+        applyDue(entry.seq);
+        const operations = entry.operations?.length ? entry.operations : entry.patches ?? [];
+        for (const [index, op] of operations.entries()) {
+          if (transitionRef && !isAfterSpv79TransitionCutoff_ACU(ref.messageIndex, entry.seq, index, transitionRef.checkpoint)) continue;
+          if (op.kind === 'sql_batch' || op.kind === 'sql_sheet_batch') {
+            if (dirty) merge('sql hydrate');
+            dirty = false;
+          } else if (op.kind === 'data_replace') {
+            state = headers(op.data);
+            dirty = true;
+          } else if (op.kind === 'sheet_replace' || op.kind === 'meta_update') {
+            const key = entry.operations?.length ? redirectReplaySheetKey_ACU(identity, op.sheetKey) : op.sheetKey;
+            if (op.kind === 'sheet_replace') {
+              const sheet = deepClone_ACU(sheetHeader_ACU(op.sheet));
+              const target = entry.operations?.length
+                ? supersedeSameNameSheetForReplay_ACU(state, key, sheet, identity, 'sheet_replace') : key;
+              state[target] = sheet;
+            } else {
+              applyTablePatchV2_ACU(state, { ...op, sheetKey: key });
+            }
+            dirty = true;
+          }
+        }
+      }
+      applyDue(Infinity);
+    }
+    if (dirty) merge('final');
+    return identity;
+  } catch (error) {
+    logWarn_ACU(`[V2 Replay] 无法确认结构归并，进度仍按原键读取：${String(error)}`);
+    return createReplayIdentityMergeContext_ACU(null);
+  }
+}
+
 export function collectScheduleSummaryFromFramesV2_ACU(
   chatArg: any[] | null | undefined,
   isolationKey: string,
@@ -3180,8 +3315,8 @@ export function collectScheduleSummaryFromFramesV2_ACU(
   const chat = chatArg || [];
   if (!Array.isArray(chat) || chat.length === 0) return {};
 
-  const { frameRefs, checkpointRef, transitionRef } = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
-
+  const root = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
+  const { frameRefs, checkpointRef, transitionRef } = root;
   const summary: TableScheduleSummaryV2_ACU = transitionRef
     ? sanitizeScheduleSummaryMapV2_ACU(transitionRef.checkpoint.scheduleSummary)
     : (checkpointRef?.frame.checkpoint
@@ -3280,20 +3415,28 @@ export function collectScheduleSummaryFromFramesV2_ACU(
         { maxAiFloor: ref.aiFloor, dropEmptyEntries: true },
       );
       for (const [sheetKey, state] of Object.entries(downgradedSchedule)) {
-        const existing = summary[sheetKey] || {};
-        summary[sheetKey] = {
-          ...existing,
-          ...(state.lastFilledAiFloor !== undefined ? { lastFilledAiFloor: Math.max(existing.lastFilledAiFloor ?? 0, state.lastFilledAiFloor) } : {}),
-          ...(state.lastChangedAiFloor !== undefined ? { lastChangedAiFloor: Math.max(existing.lastChangedAiFloor ?? 0, state.lastChangedAiFloor) } : {}),
-          ...(state.lastImportBaselineAiFloor !== undefined ? { lastImportBaselineAiFloor: Math.max(existing.lastImportBaselineAiFloor ?? 0, state.lastImportBaselineAiFloor) } : {}),
-        };
+        mergeProgress_ACU(summary, sheetKey, state);
       }
       applyEventToScheduleSummary_ACU(summary, entry, ref.aiFloor);
     }
     applyDueIntroductions(Number.POSITIVE_INFINITY);
   }
 
+  const identity = resolveProgressIdentity_ACU(chat, isolationKey, root);
+  for (const oldKey of identity.keyRedirects.keys()) {
+    const key = redirectReplaySheetKey_ACU(identity, oldKey);
+    if (key === oldKey || !summary[oldKey]) continue;
+    mergeProgress_ACU(summary, key, summary[oldKey]);
+    delete summary[oldKey];
+  }
   return summary;
+}
+
+function mergeProgress_ACU(summary: TableScheduleSummaryV2_ACU, key: string, state: TableScheduleSummaryV2_ACU[string]): void {
+  const target = summary[key] ??= {};
+  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+    if (state[field] !== undefined) target[field] = Math.max(target[field] ?? 0, state[field]);
+  }
 }
 
 async function loadTableStateFromFramesV2DetailedCore_ACU(
@@ -3326,6 +3469,8 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   let replacementAnchorCursor: ReplacementAnchor_ACU | null = null;
   const replayGeneration = getTableReplayGeneration_ACU();
   const snapshotScheduleWrites: ReplayScheduleWrites_ACU | null = snapshotRun ? new Map() : null;
+  // 无缓存的副作用回放也只使用本次写入，不能从上轮运行状态回灌重填已清掉的楼层。
+  if (!scheduleRecorder && !snapshotScheduleWrites && options.updateRuntimeState !== false) scheduleRecorder = new Map();
 
   if (transitionRef) {
     state = cloneSpv79TransitionData_ACU(transitionRef.checkpoint);
@@ -3770,6 +3915,17 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
     // JS op（sheet_replace / data_replace）在最后一个 SQL 段之后引入的同名 key 在此收口，
     // 保证返回的 data 永远是单身份。
     mergeSameNameSheetIdentitiesForReplay_ACU(state, identity, 'final', aliasContext, metrics);
+    const writes = scheduleRecorder ?? snapshotScheduleWrites;
+    if (writes && identity.keyRedirects.size) {
+      for (const oldKey of identity.keyRedirects.keys()) {
+        const floor = writes.get(oldKey);
+        const key = redirectReplaySheetKey_ACU(identity, oldKey);
+        if (floor === undefined || oldKey === key) continue;
+        writes.set(key, Math.max(writes.get(key) ?? 0, floor));
+        writes.delete(oldKey);
+      }
+      if (options.updateRuntimeState !== false) applyScheduleWrites_ACU(writes);
+    }
     // 阶段 H：捕获全部命中后，主结果 data 以最终 state 为准（与单边界语义一致）；
     // capturedBoundaries 由调用方通过 loadTableStatesAtBoundariesFromFramesV2Detailed_ACU
     // 读取。若捕获列表非空（部分 boundary 未命中——例如 boundary 早于起算 checkpoint
@@ -4639,7 +4795,7 @@ function describeIdentityRemaps_ACU(remaps: SheetIdentityRemap_ACU[]): string {
     .join('；');
 }
 
-function hasTransitionCheckpointTagData_ACU(tagData: unknown): boolean {
+export function hasTransitionCheckpointTagData_ACU(tagData: unknown): boolean {
   return !!tagData && typeof tagData === 'object' && !Array.isArray(tagData)
     && ('compatTransitionCheckpoint' in (tagData as object) || 'spv79TransitionCheckpoint' in (tagData as object));
 }
