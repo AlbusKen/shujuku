@@ -254,6 +254,11 @@ export   function mainInitialize_ACU() {
               ],
           });
       };
+      const reportUnreadableHistory = (chatId: string, chatEpoch: number, refresh: Awaited<ReturnType<typeof refreshMergedDataAndNotifyWithUI_ACU>>) => {
+          if (refresh?.isUnreadableHistoryCurrent?.()) {
+              showTableLoadFailure(chatId, chatEpoch, '表格记录损坏，无法读取。');
+          }
+      };
 
       if (
         SillyTavern_API_ACU &&
@@ -685,6 +690,7 @@ export   function mainInitialize_ACU() {
             logDebug_ACU('ACU: Chat data reload and UI refresh triggered after chat change (Delayed).');
             // 显式完成信号：新 UI 据此刷新 store，替代按固定延迟猜测旧链路已完成。
             notifyChatRuntimeReloaded_ACU(chatFileName);
+            reportUnreadableHistory(chatFileName, chatEpoch, refreshResult);
            } catch (chatChangedError) {
              logError_ACU('ACU: CHAT_CHANGED 延迟刷新失败（已尝试全部兼容读取层）:', chatChangedError);
              showTableLoadFailure(chatFileName, chatEpoch, chatChangedError);
@@ -1706,13 +1712,15 @@ export   function mainInitialize_ACU() {
               logWarn_ACU(`[删楼守卫] initWithChatId 保管库捕获失败: ${e?.message}`);
           }
           notifyChatRuntimeReloaded_ACU(chatId);
+          return refreshResult;
       };
 
       // C5 加载失败可见化：初始加载与 CHAT_CHANGED 同级兜底，不允许静默空表。
       const initWithChatIdSafely = async (chatId: string) => {
           const chatEpoch = autoFillChatEpoch;
           try {
-              await initWithChatId(chatId);
+              const refreshResult = await initWithChatId(chatId);
+              reportUnreadableHistory(chatId, chatEpoch, refreshResult);
           } catch (initError) {
               logError_ACU('ACU: 初始加载表格数据失败（已尝试全部兼容读取层）:', initError);
               showTableLoadFailure(chatId, chatEpoch, initError);

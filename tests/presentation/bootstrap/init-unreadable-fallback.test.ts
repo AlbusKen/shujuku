@@ -50,6 +50,7 @@ import { createV2HistoryRewriteState_ACU } from '../../../src/service/table/tabl
 import { runUnreadableRecoveryChoiceFlow_ACU } from '../../../src/presentation-v2/composables/useUnreadableRecoveryChoiceFlow';
 import { refreshMergedDataAndNotifyWithUI_ACU } from '../../../src/presentation/components/pipeline-ui-helpers';
 import { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU } from '../../../src/shared/notice-hub';
+import { subscribeTableDataUpdated_ACU } from '../../../src/shared/table-data-update-signal';
 
 function frame(withRows = true) {
   const content = [['row_id', '名称']];
@@ -140,6 +141,23 @@ describe.each(['初次载入', '切换聊天'] as const)('真实刷新：%s', so
     expect(currentJsonTableData_ACU.sheet_0.content).toContainEqual(['2', '盾牌']);
   });
 
+  it('刷新完成前宿主已切到其他聊天，不把处理入口挂到新聊天', async () => {
+    h.api.chat = [ai(slot({ ...frame(), logEntries: 'broken-log' }))];
+    const unsubscribe = subscribeTableDataUpdated_ACU(({ reason }) => {
+      if (reason === 'refresh_merged_data_ui') {
+        h.api.chatId = 'chat-B';
+        h.api.chat = [ai()];
+      }
+    });
+    try {
+      expect(await load(source)).toEqual([]);
+      expect(h.api.chatId).toBe('chat-B');
+      expect(h.save).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('从空白开始后，冷载入不因保留损坏备份而重复提示', async () => {
     h.api.chat = [ai(slot({ ...frame(), logEntries: 'broken-log' }))];
     vi.spyOn(useDialogStore(), 'choose').mockResolvedValueOnce('blank_start_all');
@@ -155,18 +173,43 @@ describe.each(['初次载入', '切换聊天'] as const)('真实刷新：%s', so
     expect(await load(source)).toEqual([]);
   });
 
+  it('坏日志从提示选择空白开始：冷读为空且备份仍在，不写模板存档', async () => {
+    h.api.chat = [ai(slot({ ...frame(), logEntries: 'broken-log' }))];
+    const [notice] = await load(source);
+    const process = notice?.actions.find(a => a.label === '处理');
+    expect(process).toBeDefined();
+    const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValueOnce('blank_start_all');
+    let disk = '';
+    h.save.mockImplementationOnce(async () => { disk = JSON.stringify(h.api.chat); });
+    await process!.run();
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(h.save).toHaveBeenCalledTimes(1);
+    const cold = JSON.parse(disk);
+    const saved = cold[0].TavernDB_ACU_IsolatedData[''];
+    expect(saved.storageFrame).toBeUndefined();
+    expect(saved.recoveryBackup.storageFrame).toEqual({ ...frame(), logEntries: 'broken-log' });
+    clearLiveReplayCache_ACU();
+    expect(await validateCurrentChatTableRecovery_ACU({ chat: cold })).toEqual({ success: true });
+    expect(await loadTableStateFromFramesV2Detailed_ACU(cold, '', { updateRuntimeState: false, backgroundFixation: 'skip' })).toBeNull();
+    expect(h.reloaded).toHaveBeenCalledTimes(2);
+  });
+
   it('从提示处理并还原备份后，保存的表格能独立冷回放', async () => {
-    h.api.chat = [ai(slot({ version: 2, logEntries: 'broken-log' }, {
-      version: 1, createdAt: 100, recoveryKind: 'manual_refill_cleanup', sourceMessageIndex: 0,
+    // 坏日志会阻止覆盖还原；这里用数据槽损坏、另有一层可还原备份的聊天。
+    h.api.chat = [ai({ '': 'broken-slot' }), ai(slot({ version: 2, logEntries: [] }, {
+      version: 1, createdAt: 100, recoveryKind: 'manual_refill_cleanup', sourceMessageIndex: 1,
       storageFrame: frame(),
     }))];
     const [notice] = await load(source);
     const process = notice?.actions.find(a => a.label === '处理');
     expect(process).toBeDefined();
-    vi.spyOn(useDialogStore(), 'choose').mockResolvedValueOnce('restore_backup');
+    const choose = vi.spyOn(useDialogStore(), 'choose').mockResolvedValueOnce('restore_backup');
+    const alert = vi.spyOn(useDialogStore(), 'alert').mockResolvedValue(undefined);
     let disk = '';
     h.save.mockImplementationOnce(async () => { disk = JSON.stringify(h.api.chat); });
     await process!.run();
+    expect(choose.mock.calls[0][0].actions).toContainEqual(expect.objectContaining({ value: 'restore_backup' }));
+    expect(alert).not.toHaveBeenCalled();
     expect(h.save).toHaveBeenCalledTimes(1);
     clearLiveReplayCache_ACU();
     const cold = await loadTableStateFromFramesV2Detailed_ACU(JSON.parse(disk), '', { updateRuntimeState: false, backgroundFixation: 'skip' });
