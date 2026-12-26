@@ -20,7 +20,7 @@ import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
 import type { IsolationConfig_ACU } from '../../data/models/chat-message-data';
 import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
-import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, pickLatestHiddenSheetKey_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
+import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, getLegacyPatchReplayFailurePoint_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, pickLatestHiddenSheetKey_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
 import { formatCanonicalRowIssues_ACU, normalizeCanonicalTableRows_ACU } from '../../shared/canonical-row-normalizer';
 import { createSheetInsertPlan, generateDDL, validateDDLTextAgainstHeaders_ACU } from '../../data/sqlite/schema-mapper';
@@ -800,26 +800,29 @@ export async function buildUnreadableOnlyPurgedIsolatedDataOverrides_ACU(
       });
       return overrides;
     } catch (error) {
-      if (!(error instanceof V2ReplayOperationError_ACU) || !targetIndexSet.has(error.messageIndex)) {
+      const failurePoint = error instanceof V2ReplayOperationError_ACU
+        ? error
+        : getLegacyPatchReplayFailurePoint_ACU(error);
+      if (!failurePoint || !targetIndexSet.has(failurePoint.messageIndex)) {
         return overrides;
       }
-      const nextIsolatedData = overrides.get(error.messageIndex)
-        ?? (cloneIsolatedData_ACU(chat[error.messageIndex]) as Record<string, any>);
+      const nextIsolatedData = overrides.get(failurePoint.messageIndex)
+        ?? (cloneIsolatedData_ACU(chat[failurePoint.messageIndex]) as Record<string, any>);
       const tagData = nextIsolatedData?.[isolationKey];
       if (!isV2TagData_ACU(tagData)) return overrides;
       const removed = removeFailingOperationFromFrame_ACU(
         tagData.storageFrame,
         {
-          seq: error.seq,
-          operationIndex: error.operationIndex,
-          kind: error.kind,
+          seq: failurePoint.seq,
+          operationIndex: failurePoint.operationIndex,
+          kind: failurePoint.kind,
           failingStatementIndex: extractFailingSqlStatementIndex_ACU(error),
         },
         targetSheetKeySet,
         targetSqlTableNames,
       );
       if (!removed) return overrides;
-      overrides.set(error.messageIndex, nextIsolatedData);
+      overrides.set(failurePoint.messageIndex, nextIsolatedData);
     }
   }
   return overrides;

@@ -752,6 +752,13 @@ function redactReplaySqlFailureCause_ACU(cause: unknown): unknown {
   return sanitized;
 }
 
+const legacyPatchFailurePointByError_ACU = new WeakMap<object, V2ReplayOperationFailurePoint_ACU>();
+
+export function getLegacyPatchReplayFailurePoint_ACU(error: unknown): V2ReplayOperationFailurePoint_ACU | null {
+  if (!error || (typeof error !== 'object' && typeof error !== 'function')) return null;
+  return legacyPatchFailurePointByError_ACU.get(error) ?? null;
+}
+
 /**
  * 严格回放 operation 级失败。message 与历史字符串格式完全一致（日志/测试/错误提示
  * 均按该格式匹配），额外携带结构化定位字段，供固化与恢复直接消费而不必解析字符串。
@@ -3612,17 +3619,21 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
             }
             const candidate = deepClone_ACU(state);
             // 兼容旧版 derived patch log；新 V2 不再写 patches。
+            // 保留原始 Error 类型（不包装为 V2ReplayOperationError_ACU），避免改变既有扫描器对旧 patches 的归因契约；
+            // 仅通过 WeakMap 附着精确定位点，供外科坏日志裁剪读取。
             for (const [patchIndex, patch] of (entry.patches || []).entries()) {
               try {
                 applyTablePatchV2_ACU(candidate, patch);
               } catch (error) {
-                if (error instanceof V2ReplayAbortedError_ACU) throw error;
-                throw new V2ReplayOperationError_ACU({
-                  messageIndex: ref.messageIndex,
-                  seq: entry.seq,
-                  operationIndex: patchIndex,
-                  kind: `patch:${String((patch as any)?.kind || 'unknown')}`,
-                }, error);
+                if (error && (typeof error === 'object' || typeof error === 'function') && !(error instanceof V2ReplayAbortedError_ACU)) {
+                  legacyPatchFailurePointByError_ACU.set(error, {
+                    messageIndex: ref.messageIndex,
+                    seq: entry.seq,
+                    operationIndex: patchIndex,
+                    kind: `patch:${String((patch as any)?.kind || 'unknown')}`,
+                  });
+                }
+                throw error;
               }
             }
             normalizeHistoricalReplayState_ACU(candidate, 'legacy patches');
