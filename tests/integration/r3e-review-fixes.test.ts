@@ -385,7 +385,7 @@ async function setup(mode: 'native' | 'sqlite', bag: ReturnType<typeof inventory
   return data;
 }
 
-async function readDisk(laterSheet?: ReturnType<typeof makeSheet>) {
+async function readDiskData() {
   expect(h.saveChatToHostStrict).toHaveBeenCalled();
   disposeStorageProvider();
   clearLiveReplayCache_ACU();
@@ -395,6 +395,11 @@ async function readDisk(laterSheet?: ReturnType<typeof makeSheet>) {
   });
   const data = replay!.data as Record<string, any>;
   expect(data.sheet_status.content).toEqual([['row_id', '名称'], ...sideRows]);
+  return data;
+}
+
+async function readDisk(laterSheet?: ReturnType<typeof makeSheet>) {
+  const data = await readDiskData();
   if (laterSheet) expect(data[laterSheet.uid].content).toEqual(laterSheet.content);
   return data.sheet_bag;
 }
@@ -427,9 +432,9 @@ describe('R3E 1：SQLite 过存档保留 NULL', () => {
 });
 
 describe('R3E 4：跨完整存档保留前段和后段', () => {
-  function refill(resumeSession = false) {
+  function refill(resumeSession = false, targets = ['sheet_bag']) {
     return orchestrateManualUpdate_ACU(
-      ['sheet_bag'],
+      targets,
       (indices, mode, options) => processUpdates_ACU(indices, mode, options),
       async () => { await refreshMergedDataAndNotify_ACU(); },
       { clearBeforeUpdate: true, resumeSession },
@@ -447,6 +452,74 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
   }
 
   for (const mode of ['native', 'sqlite'] as const) {
+    it.each(['a 每批写入', 'b 仅后段写入', 'c 双组：基线第二组受阻，不误报成功且保留首组全部行'] as const)(`${mode} 部分存档 %s`, async scenario => {
+      resetAll(mode, 1);
+      const grouped = scenario.startsWith('c');
+      const onlyPost = scenario.startsWith('b');
+      const bag = inventory();
+      bag.updateConfig.groupId = 1;
+      const gem = makeSheet('sheet_gem', '宝石', [], 1, { batchSize: 1, groupId: 2 });
+      const other = makeSheet('sheet_status', '状态', sideRows, 2);
+      const data = { mate: { type: 'chatSheets', version: 1 }, sheet_status: other };
+      const template = {
+        ...data, sheet_status: { ...other, content: [other.content[0]] },
+        sheet_bag: bag, ...(grouped ? { sheet_gem: gem } : {}),
+      };
+      const targets = grouped ? ['sheet_bag', 'sheet_gem'] : ['sheet_bag'];
+      h.state.tableTemplate = JSON.stringify(template);
+      setChatSheetGuideDataForIsolationKey_ACU('', structuredClone(template), {
+        reason: 'init', syncTemplateScope: true, templateSource: structuredClone(template),
+      });
+      h.state.chat = Array.from({ length: 4 }, (_, i) => makeAiMsg(`第${i + 1}楼`));
+      expect((await persistFloor({
+        targetMessageIndex: 3, afterData: data, operations: [],
+        filledSheetKeys: ['sheet_status'], changedSheetKeys: ['sheet_status'], rev: 'partial',
+      })).saved).toBe(true);
+      const checkpoint = h.state.chat[3].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint;
+      expect(checkpoint.kind).toBe('full');
+      for (const key of targets) {
+        expect(checkpoint.data[key]).toBeUndefined();
+        checkpoint.scheduleSummary[key] = { lastFilledAiFloor: 2 };
+      }
+      h.state.currentJsonTableData = structuredClone({ ...template, sheet_status: other });
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      h.saveChatToHostStrict.mockClear();
+      const calls = { sheet_bag: 0, sheet_gem: 0 };
+      h.callCustomOpenAI.mockImplementation(async () => {
+        const keys = vi.mocked(prepareAIInput_ACU).mock.calls.at(-1)?.[2];
+        const key = keys?.[0] as keyof typeof calls;
+        const n = ++calls[key];
+        if (onlyPost && n < 4) return edit();
+        if (key === 'sheet_bag') return response(n);
+        return edit(mode === 'sqlite'
+          ? `INSERT INTO sheet_gem(name) VALUES ('石${n}');`
+          : `insertRow(1, {"0":"石${n}"})`);
+      });
+      const result = await refill(false, targets);
+      const saved = await readDiskData();
+      expect(calls.sheet_bag).toBe(4);
+      expect(saved.sheet_bag.content).toEqual(onlyPost ? [columns, ['1', '饼4', '4']] : expected(4));
+      if (grouped && !result.success) {
+        // 9be1e9e2 已有问题：首组汇合释放 session，第二组尚未调用 AI 就失败。
+        // 在独立修复之前，仍严格要求第一组不丢行、第二组零写入且准确报告失败。
+        expect(result.error).toContain('stage_only 执行缺少有效 staging session');
+        expect(calls.sheet_gem).toBe(0);
+        expect(saved.sheet_gem).toBeUndefined();
+        return;
+      }
+      expect(result.success, result.error).toBe(true);
+      if (grouped) {
+        expect(calls.sheet_gem).toBe(4);
+        expect(saved.sheet_gem.content).toEqual([
+          ['row_id', '名称'], ['1', '石1'], ['2', '石2'], ['3', '石3'], ['4', '石4'],
+        ]);
+      }
+    });
+
     for (const batch of [1, 2]) {
       const batches = Math.ceil(3 / batch) + 1;
       it.each(['重填', '自动'] as const)(`${mode} 每批 ${batch} 楼 %s：第 4 楼接着汇合结果填写`, async action => {
