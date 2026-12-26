@@ -692,7 +692,7 @@ describe.each(['native', 'sqlite'] as const)('K3B 端到端真实界面入口验
     expect(blankRes.cancelled).toBeUndefined();
     expect(hasAnyBlockingRecoveryBackup_ACU(h.state.chat, '')).toBe(false);
     // 原备份仍保留并可导出
-    const exported = exportCurrentChatRawV2FramesBackup_ACU({ chat: h.state.chat, isolationKey: '' });
+    const exported = exportCurrentChatRawV2FramesBackup_ACU('', h.state.chat).frames;
     expect(JSON.stringify(exported)).toContain('铁剑');
 
     // 4C. 增量重填（clearBeforeUpdate: false）：模板空根阻挡旧备份 -> 三选一选「还原旧备份」后成功还原并继续
@@ -857,7 +857,7 @@ describe.each(['native', 'sqlite'] as const)('K3B 端到端真实界面入口验
     expect(chooseBlank).toHaveBeenCalledTimes(1);
     expect(h.saveChatToHostStrict).toHaveBeenCalled();
     expect(checkpointPresentAtBlankSave).toBe(false);
-    const exported = exportCurrentChatRawV2FramesBackup_ACU({ chat: h.state.chat, isolationKey: '' });
+    const exported = exportCurrentChatRawV2FramesBackup_ACU('', h.state.chat).frames;
     expect(JSON.stringify(exported)).toContain('malformed-not-array');
   });
 
