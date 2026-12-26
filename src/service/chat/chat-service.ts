@@ -4872,19 +4872,63 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             const msg = candidateChat[idx];
             if (!msg || msg.is_user) continue;
 
-            // 过渡根转成的当前表格存档包含范围之前的行；旧 full 已降为 fallback。
-            // 重填同楼只替换后续日志和单表事件，不能连同这个回放基底一起删掉。
+            // 过渡根转成的当前表格存档包含建档时的全表数据（含本楼旧值），而旧 full 已降为 fallback。
+            // 重填同楼必须把选中表回退到范围之前（idx - 1）的旧行，绝不能把包含本楼旧值的原 root 原样塞回。
             const tag = readIsolatedTagData_ACU(msg, isolationKey);
             const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
             const keepBase = idx === normalizedIndices[0] && root?.archiveProvenance?.kind === 'current_table_archive'
                 && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
             const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames);
-            if (keepBase && changed) {
-                prepareManualRefillDataContainer_ACU(msg);
-                const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey];
-                cleaned._acu_storage_version = 2;
-                cleaned.storageFrame ??= { version: 2, logEntries: [] };
-                cleaned.storageFrame.checkpoint = root;
+            if (keepBase && changed && root) {
+                const preRangeReplay = idx > 0
+                    ? await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+                        maxMessageIndex: idx - 1,
+                        updateRuntimeState: false,
+                        allowTemporaryTemplateBaseline: false,
+                        backgroundFixation: 'skip',
+                    })
+                    : null;
+                const restoredTargetSheets: Record<string, any> = {};
+                if (preRangeReplay?.data && typeof preRangeReplay.data === 'object') {
+                    for (const sheetKey of targetAliases.sheetKeys) {
+                        const sheet = preRangeReplay.data[sheetKey];
+                        if (sheet && typeof sheet === 'object' && 'content' in sheet && Array.isArray(sheet.content)) {
+                            restoredTargetSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
+                        }
+                    }
+                }
+                const restoredKeys = Object.keys(restoredTargetSheets);
+                if (restoredKeys.length > 0) {
+                    prepareManualRefillDataContainer_ACU(msg);
+                    const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                    cleaned._acu_storage_version = 2;
+                    cleaned.storageFrame ??= { version: 2, logEntries: [] };
+                    const preRangeSchedule = idx > 0
+                        ? collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: idx - 1 })
+                        : null;
+                    const existingCleanedCheckpoint = cleaned.storageFrame.checkpoint;
+                    const nextCheckpoint: TableCheckpointV2_ACU = existingCleanedCheckpoint?.kind === 'full'
+                        ? existingCleanedCheckpoint
+                        : {
+                            kind: 'full',
+                            createdAt: root.createdAt,
+                            reason: root.reason,
+                            ...(root.archiveProvenance ? { archiveProvenance: cloneMessageFieldValue_ACU(root.archiveProvenance) } : {}),
+                            data: {
+                                ...(root.data?.mate ? { mate: cloneMessageFieldValue_ACU(root.data.mate) } : {}),
+                            } as TableDataObject_ACU,
+                        };
+                    Object.assign(nextCheckpoint.data, restoredTargetSheets);
+                    if (preRangeSchedule) {
+                        for (const sheetKey of restoredKeys) {
+                            if (preRangeSchedule[sheetKey]) {
+                                nextCheckpoint.scheduleSummary ??= {};
+                                nextCheckpoint.scheduleSummary[sheetKey] = cloneMessageFieldValue_ACU(preRangeSchedule[sheetKey]);
+                            }
+                        }
+                    }
+                    cleaned.storageFrame.checkpoint = nextCheckpoint;
+                }
             }
             if (changed) {
                 clearedCount++;

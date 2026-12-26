@@ -675,7 +675,7 @@ describe.each(['native', 'sqlite'] as const)('R7 过渡存档重填 [%s]', mode 
   const saves: any[][] = [];
   const refresh = async () => { await refreshMergedDataAndNotify_ACU(); };
 
-  async function setup(depth: number, batchSize: number) {
+  async function setup(depth: number, batchSize: number, opts?: { staleInTransitionFloor?: boolean }) {
     resetAll(mode);
     h.state.settings.manualUpdateContextDepth = depth;
     h.state.settings.manualUpdateBatchSize = batchSize;
@@ -691,11 +691,21 @@ describe.each(['native', 'sqlite'] as const)('R7 过渡存档重填 [%s]', mode 
     expect((await persistFloor({ targetMessageIndex: 0, afterData: base, operations: [],
       filledSheetKeys: keys, changedSheetKeys: keys, rev: 'r7' })).saved).toBe(true);
     for (let i = 1; i <= depth; i++) h.state.chat.push(makeAiMsg(`AI ${i + 1}`));
+    const transitionLogEntries: any[] = [];
+    if (opts?.staleInTransitionFloor) {
+      transitionLogEntries.push({
+        seq: 1, entryId: 'r7-stale', createdAt: 1700000002000, source: 'manual_update', targetMessageIndex: depth,
+        aiFloor: depth + 1, filledSheetKeys: keys, changedSheetKeys: keys, groupKeys: [],
+        operations: keys.map(key => ({ kind: 'row_upsert', sheetKey: key, rowId: '2', cells: ['2', `stale-${key}`] })),
+      });
+    }
+    transitionLogEntries.push({
+      seq: transitionLogEntries.length + 1, entryId: 'r7-bad', createdAt: 1700000003000, source: 'manual_update',
+      targetMessageIndex: depth, aiFloor: depth + 1, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+      operations: [{ kind: 'bad_unknown' }],
+    });
     h.state.chat[depth].TavernDB_ACU_IsolatedData = { '': {
-      _acu_storage_version: 2, storageFrame: { version: 2, headRevision: 'bad', logEntries: [{
-        seq: 1, entryId: 'r7-bad', createdAt: 1700000003000, source: 'manual_update', targetMessageIndex: depth,
-        aiFloor: depth + 1, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [], operations: [{ kind: 'bad_unknown' }],
-      }] },
+      _acu_storage_version: 2, storageFrame: { version: 2, headRevision: 'bad', logEntries: transitionLogEntries },
     } };
     const plan = await buildCompatTransitionFixationPlan_ACU(h.state.chat, '', { allowIdentityRemaps: false });
     if (!plan.ok) throw new Error(plan.reason);
@@ -759,6 +769,45 @@ describe.each(['native', 'sqlite'] as const)('R7 过渡存档重填 [%s]', mode 
     for (const key of keys) expect(data[key].content.slice(1).map(row => row[1])).toEqual([
       `base-${key}`, ...Array(2 / batch).fill(expect.stringMatching(/^REFILL/)),
     ]);
+  });
+
+  it('B2 全选重填过渡存档所在楼层，清除范围内旧值且保留范围前旧行与坏记录备份', async () => {
+    const choose = await setup(1, 1, { staleInTransitionFloor: true });
+    const result = await refill(keys, 'FRESH');
+    expect(result.success, result.error).toBe(true);
+    expect(result.currentTableArchiveNotice).toContain('已留备份');
+    expect(choose).not.toHaveBeenCalled();
+    checkSaves();
+    const data = await cold();
+    for (const key of keys) {
+      expect(data[key].content.slice(1).map(row => row[1])).toEqual([
+        `base-${key}`, expect.stringMatching(/^FRESH/),
+      ]);
+      expect(JSON.stringify(data[key])).not.toContain(`stale-${key}`);
+      expect(h.state.currentJsonTableData?.[key]?.content.slice(1).map((row: any[]) => row[1])).toEqual(
+        data[key].content.slice(1).map(row => row[1]),
+      );
+    }
+  });
+
+  it('B2 部分选表重填过渡存档所在楼层，仅清除选中表旧值且保留未选表与坏记录备份', async () => {
+    const choose = await setup(1, 1, { staleInTransitionFloor: true });
+    const result = await refill(['sheet_bag'], 'FRESH');
+    expect(result.success, result.error).toBe(true);
+    expect(result.currentTableArchiveNotice).toContain('已留备份');
+    expect(choose).not.toHaveBeenCalled();
+    checkSaves();
+    const data = await cold();
+    expect(data.sheet_bag.content.slice(1).map(row => row[1])).toEqual([
+      'base-sheet_bag', expect.stringMatching(/^FRESH/),
+    ]);
+    expect(JSON.stringify(data.sheet_bag)).not.toContain('stale-sheet_bag');
+    expect(h.state.currentJsonTableData?.sheet_bag?.content.slice(1).map((row: any[]) => row[1])).toEqual(
+      data.sheet_bag.content.slice(1).map(row => row[1]),
+    );
+    for (const key of ['sheet_skill', 'sheet_role']) {
+      expect(data[key].content.slice(1).map(row => row[1])).toEqual([`base-${key}`, `stale-${key}`]);
+    }
   });
 });
 
