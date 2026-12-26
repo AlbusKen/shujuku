@@ -149,7 +149,10 @@ vi.mock('../../src/service/ai/prompt-builder', async (importOriginal) => {
   return {
     ...actual,
     callCustomOpenAI_ACU: (...args: any[]) => h.callCustomOpenAI(...args),
-    prepareAIInput_ACU: vi.fn(async () => ({ messages: [{ role: 'user', content: 'test' }] })),
+    prepareAIInput_ACU: vi.fn(async (_msgs?: any, _mode?: any, targetSheetKeys?: any) => ({
+      messages: [{ role: 'user', content: 'test' }],
+      targetSheetKeys: Array.isArray(targetSheetKeys) ? [...targetSheetKeys] : [],
+    })),
   };
 });
 
@@ -545,7 +548,7 @@ describe('R4：完整存档后有兼容过渡根', () => {
   }
 
   function checkBackup() {
-    const backup = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU({ chat: savedChat, isolationKey: '' }));
+    const backup = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', savedChat).frames);
     expect(backup).toContain('corrupt_unknown_op_after_root');
     expect(backup).toContain('post-bad-1');
   }
@@ -664,6 +667,147 @@ describe('R4：完整存档后有兼容过渡根', () => {
     expect(useToastStore().items.some(item => item.kind === 'info' && item.text.includes('已留备份'))).toBe(false);
     expect(JSON.stringify(h.state.chat)).toBe(before);
     expect(JSON.stringify(savedChat)).toBe(before);
+  });
+});
+
+describe.each(['native', 'sqlite'] as const)('R7 过渡存档重填 [%s]', mode => {
+  const keys = ['sheet_bag', 'sheet_skill', 'sheet_role'];
+  const saves: any[][] = [];
+  const refresh = async () => { await refreshMergedDataAndNotify_ACU(); };
+
+  async function setup(depth: number, batchSize: number, opts?: { staleInTransitionFloor?: boolean }) {
+    resetAll(mode);
+    h.state.settings.manualUpdateContextDepth = depth;
+    h.state.settings.manualUpdateBatchSize = batchSize;
+    const template = {
+      mate: { type: 'chatSheets', version: 1 },
+      ...Object.fromEntries(keys.map((key, i) => [key, makeSheet(key, ['背包', '技能', '角色'][i], [], i,
+        { groupId: i + 1, batchSize })])),
+    };
+    h.state.tableTemplate = JSON.stringify(template);
+    const base = JSON.parse(h.state.tableTemplate);
+    for (const key of keys) base[key].content.push(['1', `base-${key}`]);
+    h.state.chat = [makeAiMsg('AI 1')];
+    expect((await persistFloor({ targetMessageIndex: 0, afterData: base, operations: [],
+      filledSheetKeys: keys, changedSheetKeys: keys, rev: 'r7' })).saved).toBe(true);
+    for (let i = 1; i <= depth; i++) h.state.chat.push(makeAiMsg(`AI ${i + 1}`));
+    const transitionLogEntries: any[] = [];
+    if (opts?.staleInTransitionFloor) {
+      transitionLogEntries.push({
+        seq: 1, entryId: 'r7-stale', createdAt: 1700000002000, source: 'manual_update', targetMessageIndex: depth,
+        aiFloor: depth + 1, filledSheetKeys: keys, changedSheetKeys: keys, groupKeys: [],
+        operations: keys.map(key => ({ kind: 'row_upsert', sheetKey: key, rowId: '2', cells: ['2', `stale-${key}`] })),
+      });
+    }
+    transitionLogEntries.push({
+      seq: transitionLogEntries.length + 1, entryId: 'r7-bad', createdAt: 1700000003000, source: 'manual_update',
+      targetMessageIndex: depth, aiFloor: depth + 1, filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+      operations: [{ kind: 'bad_unknown' }],
+    });
+    h.state.chat[depth].TavernDB_ACU_IsolatedData = { '': {
+      _acu_storage_version: 2, storageFrame: { version: 2, headRevision: 'bad', logEntries: transitionLogEntries },
+    } };
+    const plan = await buildCompatTransitionFixationPlan_ACU(h.state.chat, '', { allowIdentityRemaps: false });
+    if (!plan.ok) throw new Error(plan.reason);
+    applyCompatTransitionPlacementsToChat_ACU(h.state.chat, '', plan.placements);
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(h.state.chat, '', { updateRuntimeState: false });
+    expect(loaded?.baseKind).toBe('compat_transition_checkpoint');
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(loaded!.data));
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+    return vi.spyOn(useDialogStore(), 'choose').mockResolvedValue(null);
+  }
+
+  function refill(selected: string[], label: string) {
+    let n = 0;
+    h.callCustomOpenAI.mockImplementation(async (dynamicContent?: any) => {
+      const targets: string[] = dynamicContent?.targetSheetKeys?.length ? dynamicContent.targetSheetKeys : [selected[0]];
+      const key = targets[0];
+      n++;
+      const edit = mode === 'sqlite'
+        ? `INSERT INTO ${key} (row_id, name) VALUES (${10 + n}, '${label}${n}');`
+        : `insertRow(${keys.indexOf(key)}, {"0":"${label}${n}"})`;
+      return `<tableEdit><!--\n${edit}\n--></tableEdit>`;
+    });
+    return orchestrateManualUpdate_ACU(selected,
+      (indices, update, options) => processUpdatesBatch_ACU(indices, update, options,
+        (messages, index, updateMode, silent, targets, request, progress, abort) =>
+          executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request,
+            abort ?? new AbortController(), progress)), refresh, { clearBeforeUpdate: true });
+  }
+
+  async function cold() {
+    clearLiveReplayCache_ACU();
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(saves.at(-1)!, '', {
+      updateRuntimeState: false, skipSnapshotCache: true, compatibilityMode: 'disabled',
+    });
+    expect(replay?.baseKind).toBe('full_checkpoint');
+    return replay!.data;
+  }
+
+  function checkSaves() {
+    expect(saves.length).toBeGreaterThan(1);
+    saves.forEach((chat, i) => {
+      const frames = exportCurrentChatRawV2FramesBackup_ACU('', chat).frames;
+      expect(JSON.stringify(chat).includes('bad_unknown'), `第 ${i + 1} 次保存`).toBe(true);
+      expect(JSON.stringify(frames).includes('bad_unknown'), `第 ${i + 1} 次保存导出`).toBe(true);
+    });
+  }
+
+  it.each([1, 2])('B1 全选三组重填后两层，逐次保存及导出保留坏记录，批大小 %i', async batch => {
+    const choose = await setup(2, batch);
+    const result = await refill(keys, 'REFILL');
+    expect(result.success, result.error).toBe(true);
+    expect(result.currentTableArchiveNotice).toContain('已留备份');
+    expect(choose).not.toHaveBeenCalled();
+    checkSaves();
+    const data = await cold();
+    for (const key of keys) expect(data[key].content.slice(1).map(row => row[1])).toEqual([
+      `base-${key}`, ...Array(2 / batch).fill(expect.stringMatching(/^REFILL/)),
+    ]);
+  });
+
+  it('B2 全选重填过渡存档所在楼层，清除范围内旧值且保留范围前旧行与坏记录备份', async () => {
+    const choose = await setup(1, 1, { staleInTransitionFloor: true });
+    const result = await refill(keys, 'FRESH');
+    expect(result.success, result.error).toBe(true);
+    expect(result.currentTableArchiveNotice).toContain('已留备份');
+    expect(choose).not.toHaveBeenCalled();
+    checkSaves();
+    const data = await cold();
+    for (const key of keys) {
+      expect(data[key].content.slice(1).map(row => row[1])).toEqual([
+        `base-${key}`, expect.stringMatching(/^FRESH/),
+      ]);
+      expect(JSON.stringify(data[key])).not.toContain(`stale-${key}`);
+      expect(h.state.currentJsonTableData?.[key]?.content.slice(1).map((row: any[]) => row[1])).toEqual(
+        data[key].content.slice(1).map(row => row[1]),
+      );
+    }
+  });
+
+  it('B2 部分选表重填过渡存档所在楼层，仅清除选中表旧值且保留未选表与坏记录备份', async () => {
+    const choose = await setup(1, 1, { staleInTransitionFloor: true });
+    const result = await refill(['sheet_bag'], 'FRESH');
+    expect(result.success, result.error).toBe(true);
+    expect(result.currentTableArchiveNotice).toContain('已留备份');
+    expect(choose).not.toHaveBeenCalled();
+    checkSaves();
+    const data = await cold();
+    expect(data.sheet_bag.content.slice(1).map(row => row[1])).toEqual([
+      'base-sheet_bag', expect.stringMatching(/^FRESH/),
+    ]);
+    expect(JSON.stringify(data.sheet_bag)).not.toContain('stale-sheet_bag');
+    expect(h.state.currentJsonTableData?.sheet_bag?.content.slice(1).map((row: any[]) => row[1])).toEqual(
+      data.sheet_bag.content.slice(1).map(row => row[1]),
+    );
+    for (const key of ['sheet_skill', 'sheet_role']) {
+      expect(data[key].content.slice(1).map(row => row[1])).toEqual([`base-${key}`, `stale-${key}`]);
+    }
   });
 });
 
@@ -1059,7 +1203,7 @@ describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mod
       await useTableTemplatePresets().selectChatPreset('空根切换预设');
       expect(chooseSpy).not.toHaveBeenCalled();
       expect(useToastStore().items.filter(i => i.kind === 'error')).toEqual([]);
-      const backupJson = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU({ chat: h.state.chat, isolationKey: '' }));
+      const backupJson = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', h.state.chat).frames);
       expect(backupJson).toContain('旧铁剑');
     }
 
@@ -1076,7 +1220,7 @@ describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mod
       await useTableTemplatePresets().followGlobalTemplate();
       expect(chooseSpy).not.toHaveBeenCalled();
       expect(useToastStore().items.some(i => i.kind === 'success')).toBe(true);
-      const backupJson = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU({ chat: h.state.chat, isolationKey: '' }));
+      const backupJson = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', h.state.chat).frames);
       expect(backupJson).toContain('旧铁剑');
     }
 
@@ -1090,7 +1234,7 @@ describe.each(['native', 'sqlite'] as const)('K3B 多余拦截清理 [%s]', (mod
       await useTableTemplatePresets().saveGlobalAs();
       expect(chooseSpy).not.toHaveBeenCalled();
       expect(useToastStore().items.some(i => i.kind === 'success')).toBe(true);
-      const backupJson = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU({ chat: h.state.chat, isolationKey: '' }));
+      const backupJson = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', h.state.chat).frames);
       expect(backupJson).toContain('旧铁剑');
     }
 
