@@ -17,7 +17,7 @@ import { CREATIVE_IDENTITY_PROMPT_UPGRADE_VERSION_ACU, CONTENT_SAFETY_PROMPT_FOR
 import { applyCreativeIdentityProfileUpgrade_ACU, applyCreativeIdentityVectorUpgrade_ACU } from './creative-identity-upgrade';
 import { applyContentSafetyProfileDefaults_ACU, CONTENT_SAFETY_PROFILE_PROMPT_KEYS_ACU, restoreCustomPlotPromptGroups_ACU } from './content-safety-upgrade';
 import { upgradeTimeRecallPrefill_ACU } from '../plot/time-recall-prefill';
-import { globalMeta_ACU, loadGlobalMeta_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
+import { globalMeta_ACU, loadGlobalMeta_ACU, readGlobalMetaObject_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
 import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setGlobalMetaWriteGateHandler_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
 import { buildInMemoryDefaultTemplate_ACU, isDefaultTableTemplateCandidate_ACU, normalizeLoadedTemplateObject_ACU, readAndValidateProfileTemplate_ACU } from './settings-template-loader';
@@ -36,7 +36,7 @@ import {
 } from '../../data/storage/tavern-storage';
 import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU } from '../../data/storage/settings-save-confirm';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
-import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU, getLastTemplatePresetsError_ACU, listTemplatePresetNames_ACU } from '../template/template-preset-service';
+import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU, readTemplatePresetsObject_ACU } from '../template/template-preset-service';
 import { getCurrentIsolationKey_ACU, settings_ACU, _set_settings_ACU} from '../runtime/state-manager';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { getCurrentCharSettings_ACU, getCurrentWorldbookConfig_ACU } from './settings-readers';
@@ -161,16 +161,10 @@ async function decideConfigRepair_ACU(salvage: ConfigIdbSalvage_ACU | null): Pro
     const connected = store._isTavern;
     const has = (key: string) => connected && store.getTavernItem(key) != null;
     const checks: [string, string, () => boolean][] = [
-        [STORAGE_KEY_GLOBAL_META_ACU, '全局配置', () => {
-            loadGlobalMeta_ACU();
-            return !wasGlobalMetaMissingOnLoad_ACU();
-        }],
+        [STORAGE_KEY_GLOBAL_META_ACU, '全局配置', () => readGlobalMetaObject_ACU() !== null],
         [getProfileSettingsKey_ACU(''), '当前设置', () => readProfileSettingsFromStorage_ACU('') !== null],
         [getProfileTemplateKey_ACU(''), '当前模板', () => readAndValidateProfileTemplate_ACU('').status === 'present'],
-        [STORAGE_KEY_TEMPLATE_PRESETS_ACU, '模板预设库', () => {
-            listTemplatePresetNames_ACU();
-            return !getLastTemplatePresetsError_ACU();
-        }],
+        [STORAGE_KEY_TEMPLATE_PRESETS_ACU, '模板预设库', () => readTemplatePresetsObject_ACU() !== null],
     ];
     const missing: string[] = connected ? [] : ['未连接酒馆设置'];
     for (const [key, label, validate] of checks) {
