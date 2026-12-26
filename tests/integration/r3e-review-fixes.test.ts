@@ -235,7 +235,10 @@ import {
   initStorageProvider,
   reloadStorageProvider,
 } from '../../src/service/table/table-storage-strategy';
-import { refreshMergedDataAndNotify_ACU } from '../../src/service/worldbook/pipeline';
+import { loadAllChatMessages_ACU, refreshMergedDataAndNotify_ACU } from '../../src/service/worldbook/pipeline';
+import { readManualRefillSession_ACU } from '../../src/service/chat/chat-service';
+import { commitStagedSheetsAtFullBoundaryAtomic_ACU } from '../../src/service/table/table-fill-boundary-staging';
+import * as chatRepo from '../../src/data/repositories/chat-message-data-repo';
 import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
 import { prepareAIInput_ACU } from '../../src/service/ai/prompt-builder';
 
@@ -584,6 +587,189 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
         expect((await readDisk()).content).toEqual(expected(batches + 1));
       });
     }
+  }
+});
+
+describe('R3F 多组手动重填', () => {
+  const keys = ['sheet_amber', 'sheet_blue', 'sheet_coral'];
+  const header = ['row_id', '名称'];
+  const old = [['1', '旧数据']];
+  const root = 2;
+  const tag = () => h.state.chat[root].TavernDB_ACU_IsolatedData[''];
+  const rows = (key: string, floors: number[]) => [header, ...floors.map((n, i) => [String(i + 1), `${key}-${n}`])];
+
+  async function grouped(mode: 'native' | 'sqlite', count: number, concurrency: number, floors = 4) {
+    resetAll(mode, 1);
+    h.state.settings.manualUpdateContextDepth = floors;
+    h.state.settings.maxConcurrentGroups = concurrency;
+    const targets = keys.slice(0, count);
+    const data: Record<string, any> = { mate: { type: 'chatSheets', version: 1 } };
+    targets.forEach((key, i) => {
+      data[key] = makeSheet(key, ['琥珀', '蓝宝石', '珊瑚'][i], old, i, { batchSize: 1, groupId: i + 1 });
+    });
+    data.sheet_status = makeSheet('sheet_status', '状态', sideRows, count);
+    const template = structuredClone(data);
+    for (const key of [...targets, 'sheet_status']) template[key].content.length = 1;
+    h.state.tableTemplate = JSON.stringify(template);
+    setChatSheetGuideDataForIsolationKey_ACU('', structuredClone(template), {
+      reason: 'init', syncTemplateScope: true, templateSource: structuredClone(template),
+    });
+    h.state.chat = Array.from({ length: floors }, (_, i) => makeAiMsg(`第${i + 1}楼`));
+    expect((await persistFloor({
+      targetMessageIndex: root, afterData: data, operations: [],
+      filledSheetKeys: ['sheet_status'], changedSheetKeys: ['sheet_status'], rev: 'full',
+    })).saved).toBe(true);
+    async function reload(saved: Record<string, any>) {
+      h.state.currentJsonTableData = structuredClone(saved);
+      clearLiveReplayCache_ACU();
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+    }
+    await reload(data);
+    h.saveChatToHostStrict.mockClear();
+    vi.mocked(loadAllChatMessages_ACU).mockClear();
+    const calls: string[] = [];
+    function answer(intercept?: (key: string, floor: number) => string | undefined) {
+      h.callCustomOpenAI.mockImplementation(async () => {
+        const [messages, , sheets] = vi.mocked(prepareAIInput_ACU).mock.calls.at(-1)!;
+        const key = sheets![0];
+        const floor = Number(messages.at(-1)!.mes.match(/\d+/)![0]);
+        const value = `${key}-${floor}`;
+        calls.push(value);
+        return intercept?.(key, floor) ?? edit(mode === 'sqlite'
+          ? `INSERT INTO ${key}(name) VALUES ('${value}');`
+          : `insertRow(${targets.indexOf(key)}, {"0":"${value}"})`);
+      });
+    }
+    answer();
+    const run = (resumeSession = false) => orchestrateManualUpdate_ACU(
+      targets, processUpdates_ACU, async () => { await refreshMergedDataAndNotify_ACU(); },
+      { clearBeforeUpdate: true, resumeSession, executionSnapshot: { sheetKeys: [...targets, 'sheet_status'] } },
+    );
+    return { targets, calls, answer, run, reload };
+  }
+
+  function stop(): never {
+    h.state.wasStoppedByUser = true;
+    throw new DOMException('停止', 'AbortError');
+  }
+
+  it.each(['未传会话却新增会话', '已传会话却改其他字段', '已传会话却改会话内容'])('汇合拒绝：%s', async scenario => {
+    const { targets } = await grouped('native', 2, 1);
+    const session = {
+      version: 1 as const, kind: 'manual_refill_session' as const, runId: 'r3f', isolationKey: '',
+      status: 'in_progress' as const, rangeIndices: [0, 1, 2, 3], targetSheetKeys: targets,
+      templateFingerprint: 'template', batchSize: 1, createdAt: 1, updatedAt: 2,
+      perSheetProgress: { [keys[0]]: { lastCommittedMessageIndex: 1, committedBatchCount: 2, updatedAt: 2 } },
+    };
+    // 仅在汇合候选克隆装入根 tag 时注入越界改动，原聊天和实际校验、提交路径不替换。
+    const read = chatRepo.readIsolatedDataContainer_ACU;
+    const spy = vi.spyOn(chatRepo, 'readIsolatedDataContainer_ACU').mockImplementation(message => {
+      const data = read(message);
+      if (!data || h.state.chat.includes(message)) return data;
+      return new Proxy(data, { set(target, prop, value) {
+        if (scenario === '已传会话却改其他字段') value.extra = true;
+        else value.manualRefillSessionV1 = { ...session, updatedAt: 3 };
+        return Reflect.set(target, prop, value);
+      } });
+    });
+    try {
+      const result = await commitStagedSheetsAtFullBoundaryAtomic_ACU('r3f', {
+        originalFullIndex: root, targetSheetKeys: [keys[0]],
+        stagedSnapshot: { [keys[0]]: makeSheet(keys[0], '琥珀', [['1', '暂存']]) },
+        ...(scenario.startsWith('已传') ? { manualRefillSessionV1: session } : {}),
+      });
+      expect(result).toMatchObject({ ok: false, diagnosticCode: 'candidate_write_surface_violation' });
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  for (const mode of ['native', 'sqlite'] as const) {
+    it.each([[2, 1], [2, 2], [3, 1], [3, 2]])(`${mode} %i 组并发 %i：所有前段先完成`, async (count, concurrency) => {
+      const { targets, calls, run } = await grouped(mode, count, concurrency);
+      const result = await run();
+      expect(result.success, result.error).toBe(true);
+      expect(calls).toEqual([[1, 2], [3, 4]].flatMap(floors => targets.flatMap(key => floors.map(n => `${key}-${n}`))));
+      expect(vi.mocked(loadAllChatMessages_ACU).mock.calls.length).toBeGreaterThanOrEqual(4 * Math.ceil(count / concurrency));
+      const saved = await readDiskData();
+      for (const key of targets) expect(saved[key].content).toEqual(rows(key, [1, 2, 3, 4]));
+      expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
+    });
+
+    it.each(['失败', '停止'])(`${mode} 第二组前段%s，恢复原数据和索引`, async reason => {
+      const { targets, calls, answer, run } = await grouped(mode, 2, 1);
+      const mirror = { version: 1, sourceTableKey: keys[0], logEntries: [],
+        checkpoint: { kind: 'vector_full', sourceTableKey: keys[0], rowCount: 1, vectorRevision: 'before' } };
+      tag().storageFrame.summaryVectorIndexFrame = structuredClone(mirror);
+      await h.saveChatToHostStrict();
+      h.saveChatToHostStrict.mockClear();
+      answer((key, floor) => {
+        if (key === keys[1] && floor === 2) {
+          if (reason === '停止') stop();
+          throw new Error('第二组请求失败');
+        }
+      });
+      const result = await run();
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('已恢复清理前的表格数据与索引');
+      expect(result.committedBucketCount ?? 0).toBe(0);
+      expect(calls).toContain(`${keys[1]}-2`);
+      expect(calls.every(call => /-[12]$/.test(call))).toBe(true);
+      expect(h.saveChatToHostStrict).toHaveBeenCalledTimes(2); // 仅预清理、恢复
+      const saved = await readDiskData();
+      for (const key of targets) expect(saved[key].content).toEqual([header, ...old]);
+      expect(tag().storageFrame.summaryVectorIndexFrame).toEqual(mirror);
+      expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
+    });
+
+    it.each(['刚汇合', '首组后段已保存一批', '第二组前段空响应'])(`${mode} %s：停止后冷启动续跑`, async scenario => {
+      const { targets, calls, answer, run, reload } = await grouped(mode, 2, 1);
+      const partial = scenario === '首组后段已保存一批';
+      const empty = scenario === '第二组前段空响应';
+      answer((key, floor) => {
+        if (key === keys[0] && floor === (partial ? 4 : 3)) stop();
+        if (key === keys[1] && empty) return edit();
+      });
+      const stopped = await run();
+      expect(stopped.success).toBe(false);
+      expect(stopped.dataCommitted, stopped.error).toBe(true);
+      const saved = await readDiskData();
+      expect(saved[keys[0]].content).toEqual(rows(keys[0], partial ? [1, 2, 3] : [1, 2]));
+      if (empty) expect(saved[keys[1]]?.content?.slice(1) ?? []).toEqual([]);
+      else expect(saved[keys[1]].content).toEqual(rows(keys[1], [1, 2]));
+      const session = readManualRefillSession_ACU(h.state.chat, '');
+      expect(session).toMatchObject({ status: 'found', messageIndex: root, session: {
+        runId: stopped.manualRefillSessionRunId, perSheetProgress: {
+          [keys[0]]: { lastCommittedMessageIndex: partial ? 2 : 1, committedBatchCount: partial ? 3 : 2 },
+          [keys[1]]: { lastCommittedMessageIndex: 1, committedBatchCount: 2 },
+        },
+      } });
+      await reload(saved);
+      h.state.wasStoppedByUser = false;
+      calls.length = 0;
+      answer();
+      const resumed = await run(true);
+      expect(resumed.success, resumed.error).toBe(true);
+      expect(resumed.resumedFromSession).toBe(true);
+      expect(calls).toEqual([...(partial ? [] : [`${keys[0]}-3`]), `${keys[0]}-4`, `${keys[1]}-3`, `${keys[1]}-4`]);
+      const done = await readDiskData();
+      for (const key of targets) expect(done[key].content).toEqual(rows(key, empty && key === keys[1] ? [3, 4] : [1, 2, 3, 4]));
+      expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
+    });
+
+    it(`${mode} 所有组仅前段，清除范围外存档的会话`, async () => {
+      const { targets, run } = await grouped(mode, 2, 1, 3);
+      h.state.settings.skipUpdateFloors = 1;
+      const result = await run();
+      expect(result.success, result.error).toBe(true);
+      const saved = await readDiskData();
+      for (const key of targets) expect(saved[key].content).toEqual(rows(key, [1, 2]));
+      expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
+    });
   }
 });
 
