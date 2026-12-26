@@ -59,7 +59,11 @@ import {
 } from '../../service/vector/summary-vector-index-chat-deletion-gc';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { getHostWindow } from '../../shared/runtime-env';
-import { getUiSurface_ACU, showUiSurfaceToast_ACU } from '../../shared/ui-surface-registry';
+import { notify_ACU } from '../../shared/notice-hub';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../../service/runtime/chat-operation-scope';
+import { createV2HistoryRewriteState_ACU } from '../../service/table/table-v2-recovery-service';
+import { runUnreadableRecoveryChoiceFlow_ACU } from '../../presentation-v2/composables/useUnreadableRecoveryChoiceFlow';
+import { useDataManagement } from '../../presentation-v2/composables/useDataManagement';
 
 import { bindContinuationInternalAiGenerationStarted_ACU, consumeContinuationInternalAiGenerationEnded_ACU } from '../../service/continuation/internal-ai-events';
 import { getContinuationHostGenerationBridge_ACU } from '../../service/continuation/host-generation-bridge-registry';
@@ -206,14 +210,57 @@ export   function mainInitialize_ACU() {
       let hasHandledChatChanged = false;
       let startupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
       let startupPollTimer: ReturnType<typeof setInterval> | null = null;
+      // 复用聊天切换代次，避免 A → B → A 后旧提示仍可操作。
+      let autoFillChatEpoch = 0;
+      const showTableLoadFailure = (chatId: string, chatEpoch: number, error: unknown) => {
+          if (chatEpoch !== autoFillChatEpoch) return;
+          const scopeBefore = captureChatOperationScope_ACU();
+          const message = error instanceof Error ? error.message : String(error);
+          const chatChanged = () => chatEpoch !== autoFillChatEpoch;
+          const inOriginalChat = () => {
+              if (!chatChanged() && chatOperationScopeMatches_ACU(scopeBefore)) return true;
+              notify_ACU('warning', '已切换聊天，请在原聊天重新加载表格后再操作。');
+              return false;
+          };
+
+          // 单按钮 toast 也走通知汇流口；此处直接使用同一通道的多按钮提示。
+          notify_ACU('error', `表格数据加载失败：${message}`, {
+              bypassDedupe: true,
+              actions: [
+                  { label: '处理', run: async () => {
+                      if (!inOriginalChat()) return;
+                      try {
+                          const result = await runUnreadableRecoveryChoiceFlow_ACU({
+                              actionText: '处理表格加载失败', scopeBefore,
+                              rewriteState: createV2HistoryRewriteState_ACU(),
+                              shouldAbortBeforeCommit: chatChanged,
+                          });
+                          if (result.status === 'error_fallback') {
+                              notify_ACU('error', `表格处理失败：${result.error}`);
+                          } else if (result.status === 'not_needed') {
+                              notify_ACU('error', `没有可用的处理方案，请先导出备份。加载失败原因：${message}`);
+                          } else if (result.status === 'committed' && inOriginalChat()) {
+                              // 提交已负责 SQLite 重载。这里只重建合并数据、世界书和界面。
+                              const refreshed = await refreshMergedDataAndNotifyWithUI_ACU();
+                              if (!refreshed?.scopeChanged && !chatChanged()) notifyChatRuntimeReloaded_ACU(chatId);
+                          }
+                      } catch (failure) {
+                          notify_ACU('error', `处理或重新加载表格失败：${failure instanceof Error ? failure.message : String(failure)}`);
+                      }
+                  } },
+                  { label: '导出原始数据帧备份', run: () => {
+                      if (inOriginalChat()) useDataManagement().exportV2RecoveryBackups();
+                  } },
+              ],
+          });
+      };
+
       if (
         SillyTavern_API_ACU &&
         SillyTavern_API_ACU.eventSource &&
         typeof SillyTavern_API_ACU.eventSource.on === 'function' &&
         SillyTavern_API_ACU.eventTypes
       ) {
-        // 消息通知绑定聊天代次；宿主重载可能原地复用 chat 数组。
-        let autoFillChatEpoch = 0;
         const captureAutoFillChatScope = (): (() => boolean) => {
           const api = SillyTavern_API_ACU;
           const chat = api.chat;
@@ -639,16 +686,8 @@ export   function mainInitialize_ACU() {
             // 显式完成信号：新 UI 据此刷新 store，替代按固定延迟猜测旧链路已完成。
             notifyChatRuntimeReloaded_ACU(chatFileName);
            } catch (chatChangedError) {
-             const message = chatChangedError instanceof Error ? chatChangedError.message : String(chatChangedError);
              logError_ACU('ACU: CHAT_CHANGED 延迟刷新失败（已尝试全部兼容读取层）:', chatChangedError);
-             showUiSurfaceToast_ACU({
-               kind: 'error',
-               text: `表格数据加载失败：${message}`,
-               action: {
-                 label: '打开数据管理',
-                 onClick: async () => { await getUiSurface_ACU()?.openSettings?.('data-mgmt'); },
-               },
-             });
+             showTableLoadFailure(chatFileName, chatEpoch, chatChangedError);
              notifyChatRuntimeReloaded_ACU(chatFileName);
            }
          }, 1200); // 增加延迟到1200ms，给SillyTavern更多的DOM渲染和上下文切换时间
@@ -1671,19 +1710,12 @@ export   function mainInitialize_ACU() {
 
       // C5 加载失败可见化：初始加载与 CHAT_CHANGED 同级兜底，不允许静默空表。
       const initWithChatIdSafely = async (chatId: string) => {
+          const chatEpoch = autoFillChatEpoch;
           try {
               await initWithChatId(chatId);
           } catch (initError) {
-              const message = initError instanceof Error ? initError.message : String(initError);
               logError_ACU('ACU: 初始加载表格数据失败（已尝试全部兼容读取层）:', initError);
-              showUiSurfaceToast_ACU({
-                  kind: 'error',
-                  text: `表格数据加载失败：${message}`,
-                  action: {
-                      label: '打开数据管理',
-                      onClick: async () => { await getUiSurface_ACU()?.openSettings?.('data-mgmt'); },
-                  },
-              });
+              showTableLoadFailure(chatId, chatEpoch, initError);
           }
       };
 
