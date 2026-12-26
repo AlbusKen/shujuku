@@ -96,7 +96,7 @@ export function resolveTableApiPresetOverride_ACU(tableName: any): string {
 }
 import { checkIfFirstTimeInit_ACU, ensureLegacyStorageMigratedBeforeWrite_ACU } from './table-service';
 import { resolveV2ReplayRoot_ACU } from './storage-frame-v2-root';
-import { findLatestTransitionCheckpoint_ACU, isEntryAfterSpv79TransitionCutoff_ACU, transitionSkippedUnknownOperations_ACU } from './compat-transition-checkpoint';
+import { findLatestTransitionCheckpoint_ACU, transitionSkippedUnknownOperations_ACU } from './compat-transition-checkpoint';
 import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, buildReplacementPurgedCandidateChat_ACU, buildUnreadableOnlyPurgedCandidateChat_ACU, collectV2FullCheckpointIndices_ACU, hasAnyV2Checkpoint_ACU, isDemotedTemplateOnlyEmptyShellChatV2_ACU } from './storage-frame-v2-persist';
 import { parseAndApplyTableEditsToData_ACU, prepareAIInput_ACU } from '../ai/prompt-builder';
 import {
@@ -126,6 +126,8 @@ import {
     evaluateRecoveryBackupRestoreEligibility_ACU,
     formatCurrentTableArchiveBlockedMessage_ACU,
     hasAnyBlockingRecoveryBackup_ACU,
+    hasAnySheetDataRows_ACU,
+    hasPostCutoffTransitionMutations_ACU,
     prepareV2Recovery_ACU,
     requiresUserConfirmationForInPlaceV2Recovery_ACU,
     tryAutoEstablishCurrentTableArchive_ACU,
@@ -7592,12 +7594,6 @@ async function ensureManualRefillAnchorHealth_ACU(
 
     const hasMalformedZeroRootV2Frame = (chat: any[]): boolean => hasMalformedV2FrameInChat_ACU(chat, isolationKey);
 
-    const hasAnyReadableSheetRows = (data: unknown): boolean => Boolean(
-        data && typeof data === 'object' && !Array.isArray(data)
-        && Object.entries(data as Record<string, any>).some(
-            ([key, sheet]) => key.startsWith('sheet_') && Array.isArray(sheet?.content) && sheet.content.length > 1,
-        ),
-    );
     let emptyTableBlockedByRecoveryBackup = false;
 
     const healthViolation = async (chat: any[]): Promise<string | null> => {
@@ -7675,19 +7671,8 @@ async function ensureManualRefillAnchorHealth_ACU(
         if (hasAnyBlockingRecoveryBackup_ACU(chat, isolationKey)) {
             let transitionHasReadableRows = false;
             if (transitionRef) {
-                const hasPostCutoffMutations = chat.slice(transitionRef.messageIndex).some((message, offset) => {
-                    if (!message || message.is_user) return false;
-                    const idx = transitionRef.messageIndex + offset;
-                    const tag = readIsolatedTagData_ACU(message, isolationKey);
-                    if (!isV2TagData_ACU(tag)) return false;
-                    const frame = tag.storageFrame;
-                    if (idx > transitionRef.checkpoint.cutoff.messageIndex && (frame.perSheetCheckpoints || frame.sheetTimelineEvents?.length)) {
-                        return true;
-                    }
-                    return (frame.logEntries || []).some(entry => isEntryAfterSpv79TransitionCutoff_ACU(idx, entry.seq, transitionRef.checkpoint));
-                });
-                if (!hasPostCutoffMutations) {
-                    transitionHasReadableRows = hasAnyReadableSheetRows(transitionRef.checkpoint.data);
+                if (!hasPostCutoffTransitionMutations_ACU(chat, isolationKey, transitionRef)) {
+                    transitionHasReadableRows = hasAnySheetDataRows_ACU(transitionRef.checkpoint.data);
                 } else {
                     try {
                         const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
@@ -7695,7 +7680,7 @@ async function ensureManualRefillAnchorHealth_ACU(
                             allowTemporaryTemplateBaseline: false,
                             backgroundFixation: 'skip',
                         });
-                        transitionHasReadableRows = hasAnyReadableSheetRows(replay?.data);
+                        transitionHasReadableRows = hasAnySheetDataRows_ACU(replay?.data);
                     } catch {
                         transitionHasReadableRows = false;
                     }

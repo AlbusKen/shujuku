@@ -986,6 +986,283 @@ describe.each(['native', 'sqlite'] as const)('R10-1 过渡存档同楼缺失或�
     expect(JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', saves.at(-1)!).frames)).toContain('corrupt_log_entries_marker');
   });
 
+  function setupEmptyTransitionChat(opts: {
+    frameMode: 'no_frame' | 'empty_frame';
+    withBackup: boolean;
+    withSchedule?: boolean;
+    marker: string;
+    transitionOnLaterFloor?: boolean;
+  }) {
+    resetAll(mode);
+    const emptyData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [], 0, { groupId: 1, batchSize: 1 }),
+    };
+    const backupData = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '备份旧铁剑']], 0, { groupId: 1, batchSize: 1 }),
+    };
+    h.state.tableTemplate = JSON.stringify(emptyData);
+    h.state.settings.manualUpdateContextDepth = 1;
+    h.state.settings.manualUpdateBatchSize = 1;
+    const transitionIndex = opts.transitionOnLaterFloor ? 1 : 0;
+    const transitionCheckpoint: Record<string, any> = {
+      version: 1,
+      kind: 'compat_replay_transition',
+      createdAt: 1700000002000,
+      data: JSON.parse(JSON.stringify(emptyData)),
+      cutoff: { messageIndex: transitionIndex, seq: 1, operationIndex: 0 },
+      tolerances: [`unknown_operation_kind_skipped:${opts.marker}`],
+    };
+    if (opts.withSchedule) {
+      transitionCheckpoint.scheduleSummary = { sheet_bag: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } };
+    }
+    const backupEntry = {
+      version: 1,
+      createdAt: 1700000001000,
+      recoveryKind: 'rebuilt_full_checkpoint_from_manual_refill',
+      sourceMessageIndex: 0,
+      storageFrame: {
+        version: 2,
+        headRevision: 'r-old-backup',
+        checkpoint: { kind: 'full', createdAt: 1700000001000, reason: 'init', data: JSON.parse(JSON.stringify(backupData)) },
+        logEntries: [],
+      },
+    };
+    if (opts.transitionOnLaterFloor) {
+      const floor0Tag: Record<string, any> = opts.withBackup ? { recoveryBackup: backupEntry } : {};
+      const floor1Tag: Record<string, any> = { compatTransitionCheckpoint: transitionCheckpoint };
+      if (opts.frameMode === 'empty_frame') {
+        floor1Tag._acu_storage_version = 2;
+        floor1Tag.storageFrame = { version: 2, logEntries: [] };
+      }
+      h.state.chat = [
+        { ...makeAiMsg('AI 1'), TavernDB_ACU_IsolatedData: { '': floor0Tag } },
+        { ...makeAiMsg('AI 2'), TavernDB_ACU_IsolatedData: { '': floor1Tag } },
+      ];
+    } else {
+      const tag: Record<string, any> = {
+        compatTransitionCheckpoint: transitionCheckpoint,
+        ...(opts.withBackup ? { recoveryBackup: backupEntry } : {}),
+      };
+      if (opts.frameMode === 'empty_frame') {
+        tag._acu_storage_version = 2;
+        tag.storageFrame = { version: 2, logEntries: [] };
+      }
+      h.state.chat = [{ ...makeAiMsg('AI 1'), TavernDB_ACU_IsolatedData: { '': tag } }];
+    }
+    h.state.currentJsonTableData = JSON.parse(JSON.stringify(emptyData));
+  }
+
+  it.each([
+    ['no_frame', true],
+    ['empty_frame', true],
+    ['no_frame', false],
+    ['empty_frame', false],
+  ] as const)(
+    'R10-F8 空表头过渡存档 + 带数据旧备份 (%s, clearBeforeUpdate=%s)：弹出选择，取消零写入',
+    async (frameMode, clearBeforeUpdate) => {
+      setupEmptyTransitionChat({ frameMode, withBackup: true, marker: `empty_trans_${frameMode}` });
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      const before = JSON.stringify(h.state.chat);
+      const dialog = useDialogStore();
+      const choose = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+      h.saveChatToHostStrict.mockClear();
+
+      const res = await orchestrateManualUpdate_ACU(
+        ['sheet_bag'],
+        vi.fn(async () => ({ success: true, modifiedKeys: ['sheet_bag'], skipped: false })) as any,
+        async () => { await refreshMergedDataAndNotify_ACU(); },
+        {
+          clearBeforeUpdate,
+          resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+            actionText: req.actionText,
+            isolationKey: req.isolationKey,
+            scopeBefore: req.scopeBefore,
+            rewriteState: req.rewriteState,
+            runtimeTableData: req.runtimeTableData,
+            dialogStore: dialog,
+            toastStore: useToastStore(),
+          }),
+        },
+      );
+      expect(choose).toHaveBeenCalledTimes(1);
+      expect(res.success).toBe(false);
+      expect(res.cancelled).toBe(true);
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.state.chat)).toBe(before);
+    },
+  );
+
+  it.each(['restore_backup', 'blank_start_all'] as const)(
+    'R10-F8-choice 空表头过渡存档 + 带数据旧备份，用户选择 %s 后填表完成，冷回放与导出正确',
+    async (choice) => {
+      const marker = `empty_trans_${choice}`;
+      setupEmptyTransitionChat({
+        frameMode: 'empty_frame',
+        withBackup: true,
+        marker,
+        transitionOnLaterFloor: choice === 'restore_backup',
+      });
+      if (mode === 'sqlite') {
+        await initStorageProvider();
+        await reloadStorageProvider();
+      }
+      const dialog = useDialogStore();
+      const choose = vi.spyOn(dialog, 'choose').mockResolvedValue(choice);
+      saves.length = 0;
+      h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+      h.callCustomOpenAI.mockImplementation(async () => (
+        mode === 'sqlite'
+          ? "<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (2, '新填行');\n--></tableEdit>"
+          : '<tableEdit><!--\ninsertRow(0, {"0":"新填行"})\n--></tableEdit>'
+      ));
+
+      const res = await orchestrateManualUpdate_ACU(
+        ['sheet_bag'],
+        (indices, update, options) => processUpdatesBatch_ACU(
+          indices,
+          update,
+          options,
+          (messages, index, updateMode, silent, targets, request, progress, abort) =>
+            executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request, abort ?? new AbortController(), progress),
+        ),
+        async () => { await refreshMergedDataAndNotify_ACU(); },
+        {
+          clearBeforeUpdate: true,
+          resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+            actionText: req.actionText,
+            isolationKey: req.isolationKey,
+            scopeBefore: req.scopeBefore,
+            rewriteState: req.rewriteState,
+            runtimeTableData: req.runtimeTableData,
+            dialogStore: dialog,
+            toastStore: useToastStore(),
+          }),
+        },
+      );
+      expect(choose).toHaveBeenCalledTimes(1);
+      expect(res.success, res.error).toBe(true);
+      expect(saves.length).toBeGreaterThanOrEqual(1);
+      const savedChat = saves.at(-1)!;
+      // 确认原位置的空过渡存档已被移除，不再作为回放根
+      for (const msg of savedChat) {
+        const tag = msg?.TavernDB_ACU_IsolatedData?.[''];
+        expect(tag?.compatTransitionCheckpoint).toBeUndefined();
+        expect(tag?.spv79TransitionCheckpoint).toBeUndefined();
+      }
+      clearLiveReplayCache_ACU();
+      const cold = await loadTableStateFromFramesV2Detailed_ACU(savedChat, '', {
+        updateRuntimeState: false,
+        skipSnapshotCache: true,
+        compatibilityMode: 'disabled',
+      });
+      expect(cold?.baseKind).toBe('full_checkpoint');
+      if (choice === 'restore_backup') {
+        expect(cold?.data?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(['备份旧铁剑', '新填行']);
+      } else {
+        expect(cold?.data?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(['新填行']);
+      }
+      const exported = JSON.stringify(exportCurrentChatRawV2FramesBackup_ACU('', savedChat).frames);
+      expect(exported).toContain('备份旧铁剑');
+      expect(exported).toContain(marker);
+    },
+  );
+
+  it('R10-F8-no-backup 空表头过渡存档但没有旧备份：不弹窗并正常完成重填', async () => {
+    setupEmptyTransitionChat({ frameMode: 'empty_frame', withBackup: false, marker: 'empty_trans_no_backup' });
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const dialog = useDialogStore();
+    const choose = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+    saves.length = 0;
+    h.saveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(h.state.chat))); });
+    h.callCustomOpenAI.mockImplementation(async () => (
+      mode === 'sqlite'
+        ? "<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (1, '无备份新行');\n--></tableEdit>"
+        : '<tableEdit><!--\ninsertRow(0, {"0":"无备份新行"})\n--></tableEdit>'
+    ));
+
+    const res = await orchestrateManualUpdate_ACU(
+      ['sheet_bag'],
+      (indices, update, options) => processUpdatesBatch_ACU(
+        indices,
+        update,
+        options,
+        (messages, index, updateMode, silent, targets, request, progress, abort) =>
+          executeCardUpdateCore_ACU(messages, index, false, updateMode, silent, targets, request, abort ?? new AbortController(), progress),
+      ),
+      async () => { await refreshMergedDataAndNotify_ACU(); },
+      {
+        clearBeforeUpdate: true,
+        resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+          actionText: req.actionText,
+          isolationKey: req.isolationKey,
+          scopeBefore: req.scopeBefore,
+          rewriteState: req.rewriteState,
+          runtimeTableData: req.runtimeTableData,
+          dialogStore: dialog,
+          toastStore: useToastStore(),
+        }),
+      },
+    );
+    expect(res.success, res.error).toBe(true);
+    expect(choose).not.toHaveBeenCalled();
+    clearLiveReplayCache_ACU();
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(saves.at(-1)!, '', {
+      updateRuntimeState: false,
+      skipSnapshotCache: true,
+      compatibilityMode: 'disabled',
+    });
+    expect(cold?.baseKind).toBe('full_checkpoint');
+    expect(cold?.data?.sheet_bag?.content.slice(1).map((r: any[]) => r[1])).toEqual(['无备份新行']);
+  });
+
+  it('R10-F8-with-progress 空表头过渡存档带填表进度 + 有旧备份：弹出三选一，不落死路', async () => {
+    setupEmptyTransitionChat({
+      frameMode: 'empty_frame',
+      withBackup: true,
+      withSchedule: true,
+      marker: 'empty_trans_with_progress',
+    });
+    if (mode === 'sqlite') {
+      await initStorageProvider();
+      await reloadStorageProvider();
+    }
+    const before = JSON.stringify(h.state.chat);
+    const dialog = useDialogStore();
+    const choose = vi.spyOn(dialog, 'choose').mockResolvedValue(null);
+    h.saveChatToHostStrict.mockClear();
+
+    const res = await orchestrateManualUpdate_ACU(
+      ['sheet_bag'],
+      vi.fn(async () => ({ success: true, modifiedKeys: ['sheet_bag'], skipped: false })) as any,
+      async () => { await refreshMergedDataAndNotify_ACU(); },
+      {
+        clearBeforeUpdate: true,
+        resolveUnreadableRecoveryChoice: (req) => runUnreadableRecoveryChoiceFlow_ACU({
+          actionText: req.actionText,
+          isolationKey: req.isolationKey,
+          scopeBefore: req.scopeBefore,
+          rewriteState: req.rewriteState,
+          runtimeTableData: req.runtimeTableData,
+          dialogStore: dialog,
+          toastStore: useToastStore(),
+        }),
+      },
+    );
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(res.success).toBe(false);
+    expect(res.cancelled).toBe(true);
+    expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.state.chat)).toBe(before);
+  });
+
   it('R10-F8b 空表头过渡存档但后续日志已写入数据行 + 旧备份：手动重填不弹窗并保留后续日志行', async () => {
     resetAll(mode);
     const emptyData = {
