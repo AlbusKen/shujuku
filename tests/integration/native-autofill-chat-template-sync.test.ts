@@ -149,7 +149,13 @@ vi.mock('../../src/shared/utils', async (importOriginal) => {
 });
 
 import { buildDefaultTableTemplateObject_ACU, buildDefaultTableTemplateString_ACU } from '../../src/shared/table-defaults/index.js';
-import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
+import { TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
+import { TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU } from '../../src/shared/defaults';
+import {
+  STORAGE_KEY_GLOBAL_META_ACU,
+  getProfileSettingsKey_ACU,
+  getProfileTemplateKey_ACU,
+} from '../../src/shared/data-constants';
 import { buildFlightModeBigSummarySheet_ACU } from '../../src/service/flight-mode/big-summary-sheet-def';
 import { buildCanonicalFullCheckpoint_ACU } from '../../src/service/table/canonical-checkpoint-builder';
 import { loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
@@ -169,8 +175,10 @@ import {
   _set_settings_ACU,
   _set_wasStoppedByUser_ACU,
   currentJsonTableData_ACU,
+  settings_ACU,
 } from '../../src/service/runtime/state-manager';
-import { disposeStorageProvider } from '../../src/service/table/table-storage-strategy';
+import { applyTemplateScopeForCurrentChat_ACU, loadSettings_ACU } from '../../src/service/settings/settings-service';
+import { disposeStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
 import { setTakeoverRuntimeEnabled_ACU } from '../../src/shared/takeover-control';
 import { buildStableSheetKeyCandidate_ACU } from '../../src/shared/sheet-identity';
 
@@ -539,5 +547,108 @@ describe('R11：原生模式自动填表与聊天模板来源一致性', () => {
       expect(insertedRow[expectedColIdx]).toBe(`global_filled_${sheetKey}_c${expectedColIdx - 1}`);
     }
     expect(currentJsonTableData_ACU).toBeTruthy();
+  });
+
+  it('R12+R11 复核（SQLite 模式）：刷新并只读应用聊天 9 表模板后（全局仍 8 表），SQLite 自动填表完成全部 9 张表且冷回放一致', async () => {
+    const globalEightObj = normalizeAllSheetsForSingleGroup(buildDefaultTableTemplateObject_ACU(), { withSeedRows: false });
+    const chatNineObj = buildNineTableChatTemplate(globalEightObj);
+    const chatNineSheetKeys = Object.keys(chatNineObj).filter(k => k.startsWith('sheet_'));
+    const initialNineData = buildHeaderOnlyTableData(chatNineObj);
+
+    // 全局配置存储为 8 表，聊天作用域为 9 表
+    h.configStore[STORAGE_KEY_GLOBAL_META_ACU] = JSON.stringify({
+      activeIsolationCode: '',
+      isolationCodeList: [],
+      migratedLegacySingleStore: true,
+    });
+    h.configStore[getProfileSettingsKey_ACU('')] = JSON.stringify({
+      storageMode: 'sqlite',
+      autoUpdateEnabled: true,
+      tableTemplateDefaultsRefreshVersion: TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU,
+    });
+    h.configStore[getProfileTemplateKey_ACU('')] = JSON.stringify(globalEightObj);
+
+    h.chat = buildChatWithCheckpoint(initialNineData);
+    _set_allChatMessages_ACU(h.chat);
+    const guideData = buildChatSheetGuideDataFromTemplateObj_ACU(chatNineObj, { stripSeedRows: true });
+    const scopeState = buildChatTemplateScopeStateFromCurrent_ACU({
+      isolationKey: '',
+      presetName: '经典9表',
+      source: 'flight_mode',
+      templateSource: chatNineObj,
+      guideData,
+    });
+    setCurrentChatTemplateScopeState_ACU(scopeState!, { isolationKey: '', reason: 'r12_sqlite_setup' });
+
+    const chatBeforeReload = JSON.stringify(h.chat);
+    const metaBeforeReload = JSON.stringify(h.chatMetadata);
+
+    // 模拟设置重载把 TABLE_TEMPLATE_ACU 重置为 8 表后，再以只读方式恢复 9 表聊天模板
+    loadSettings_ACU();
+    applyTemplateScopeForCurrentChat_ACU({ isolationKey: '', readOnly: true });
+
+    expect(JSON.stringify(h.chat)).toBe(chatBeforeReload);
+    expect(JSON.stringify(h.chatMetadata)).toBe(metaBeforeReload);
+    expect(Object.keys(JSON.parse(TABLE_TEMPLATE_ACU)).filter(k => k.startsWith('sheet_'))).toHaveLength(9);
+
+    // 配置为 SQLite 自动填表并装载 SQLite provider
+    setupNativeSettings();
+    settings_ACU.storageMode = 'sqlite';
+    _set_currentJsonTableData_ACU(clone(initialNineData));
+    const reloadRes = await reloadStorageProvider();
+    expect(reloadRes.ok).toBe(true);
+
+    h.nextAiResponseBuilder = (options) => {
+      const tableData = options?.tableData || {};
+      const targetSheetKeys: string[] = options?.targetSheetKeys || [];
+      const statements: string[] = [];
+      for (const sheetKey of targetSheetKeys) {
+        const sheet = tableData[sheetKey];
+        const ddl = String(sheet?.sourceData?.ddl || '');
+        const tableMatch = ddl.match(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([\s\S]*?)\)\s*;/i);
+        if (!tableMatch) continue;
+        const tableName = tableMatch[1];
+        const colLines = tableMatch[2]
+          .split('\n')
+          .map(line => line.replace(/--.*$/, '').trim())
+          .filter(line => line && !/^(PRIMARY|FOREIGN|UNIQUE|CHECK|CONSTRAINT)\b/i.test(line));
+        const colDefs = colLines
+          .map(line => {
+            const cleaned = line.replace(/,\s*$/, '').trim();
+            const m = cleaned.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z]+)/);
+            return m ? { name: m[1], type: m[2].toUpperCase() } : null;
+          })
+          .filter((x): x is { name: string; type: string } => Boolean(x));
+        const cols = colDefs.map(c => c.name);
+        const vals = colDefs.map((c, idx) => {
+          if (c.name === 'row_id') return '1';
+          if (c.type.includes('INT') || c.type.includes('REAL') || c.type.includes('NUM')) return String(idx + 1);
+          return `'r12_sql_${sheetKey}_c${idx}'`;
+        });
+        statements.push(`INSERT INTO ${tableName} (${cols.join(', ')}) VALUES (${vals.join(', ')});`);
+      }
+      return `<tableEdit>\n${statements.join('\n')}\n</tableEdit>`;
+    };
+
+    await triggerAutomaticUpdateIfNeeded_ACU();
+
+    expect(h.toastErrors).toEqual([]);
+    expect(h.aiCalls).toHaveLength(1);
+    expect(h.aiCalls[0].targetSheetKeys).toHaveLength(9);
+    expect(h.aiCalls[0].targetSheetKeys).toContain(BIG_SUMMARY_SHEET_KEY);
+    expect(h.savedChatCopies.length).toBeGreaterThan(0);
+
+    const savedCopy = h.savedChatCopies[h.savedChatCopies.length - 1];
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(savedCopy, '', {
+      skipSnapshotCache: true,
+      updateRuntimeState: false,
+    });
+    expect(replayed?.data).toBeTruthy();
+    for (const sheetKey of chatNineSheetKeys) {
+      const sheet = replayed!.data![sheetKey];
+      expect(sheet, `SQLite 冷回放缺少表 ${sheetKey}`).toBeTruthy();
+      expect(sheet.content.length, `SQLite 表 ${sheetKey} 未写入新行`).toBe(2);
+      expect(JSON.stringify(sheet.content)).not.toContain(SEED_ROW_MARKER);
+    }
   });
 });

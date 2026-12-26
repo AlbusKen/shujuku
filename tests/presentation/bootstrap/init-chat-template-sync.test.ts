@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const m = vi.hoisted(() => ({
+  listeners: new Map<string, Array<(...args: any[]) => any>>(),
   api: {
     chat: [{ is_user: false, mes: 'hello' }] as any[],
     chatId: 'chat-refresh-9-tables',
@@ -28,7 +29,11 @@ const m = vi.hoisted(() => ({
       GENERATION_STOPPED: 'GENERATION_STOPPED',
     },
     eventSource: {
-      on: vi.fn(),
+      on: vi.fn((event: string, fn: (...args: any[]) => any) => {
+        const list = m.listeners.get(event) ?? [];
+        list.push(fn);
+        m.listeners.set(event, list);
+      }),
       makeFirst: vi.fn(),
       makeLast: vi.fn(),
       emit: vi.fn(),
@@ -218,11 +223,14 @@ describe('R11：initWithChatId 启动/刷新恢复同步聊天模板', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
+    m.listeners.clear();
     m.callOrder = [];
     m.api.chat = [{ is_user: false, mes: '开场白' }];
     m.api.chatId = 'chat-refresh-9-tables';
     m.currentChatKey = 'chat-refresh-9-tables';
-    m.resetScript.mockResolvedValue(undefined);
+    m.resetScript.mockImplementation(async (name: string) => {
+      m.currentChatKey = name;
+    });
     m.loadPreset.mockResolvedValue(undefined);
     m.refreshMergedWithUI.mockResolvedValue({ mergedData: {}, degraded: false, scopeChanged: false });
   });
@@ -242,5 +250,56 @@ describe('R11：initWithChatId 启动/刷新恢复同步聊天模板', () => {
     expect(m.callOrder.indexOf('applyTemplateScope')).toBeLessThan(m.callOrder.indexOf('refreshMerged'));
     expect(m.saveChat).not.toHaveBeenCalled();
     expect(m.showToastr).not.toHaveBeenCalled();
+  });
+
+  it('R12：initWithChatId 两个 await 期间收到 CHAT_CHANGED 切换聊天时，旧启动链路不得调用 applyTemplateScopeForCurrentChat_ACU', async () => {
+    let resolveLoadPreset: (() => void) | null = null;
+    m.loadPreset.mockImplementationOnce(() => new Promise<void>(resolve => {
+      resolveLoadPreset = resolve;
+    }));
+
+    mainInitialize_ACU();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resolveLoadPreset).toBeTypeOf('function');
+
+    // 启动期间用户切到另一个聊天（CHAT_CHANGED 更新 autoFillChatEpoch 与 currentChatFileIdentifier）
+    const chatChangedHandler = m.listeners.get('CHAT_CHANGED')?.[0];
+    expect(chatChangedHandler).toBeTypeOf('function');
+    m.api.chatId = 'chat-other-B';
+    m.api.chat = [{ is_user: false, mes: '聊天B开场白' }];
+    await chatChangedHandler!('chat-other-B');
+
+    // 旧 initWithChatId('chat-refresh-9-tables') 的 loadPreset 此时才完成
+    resolveLoadPreset!();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 在 CHAT_CHANGED 的 1200ms 延迟回调到期前，旧 initWithChatId 不得调用 applyTemplateScopeForCurrentChat_ACU
+    expect(m.applyTemplateScope).not.toHaveBeenCalled();
+
+    // 1200ms 后由新聊天的 CHAT_CHANGED 延迟回调正常应用模板
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(m.applyTemplateScope).toHaveBeenCalledTimes(1);
+  });
+
+  it('R12：initWithChatId 两个 await 期间宿主半切换（chatId 已变更但 CHAT_CHANGED 尚未到达）时，不得调用 applyTemplateScopeForCurrentChat_ACU', async () => {
+    let resolveLoadPreset: (() => void) | null = null;
+    m.loadPreset.mockImplementationOnce(() => new Promise<void>(resolve => {
+      resolveLoadPreset = resolve;
+    }));
+
+    mainInitialize_ACU();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resolveLoadPreset).toBeTypeOf('function');
+
+    // 宿主半切换：chatId 已换到 chat-other-B，chat 仍是旧聊天且 CHAT_CHANGED 尚未触发
+    m.api.chatId = 'chat-other-B';
+    resolveLoadPreset!();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(m.applyTemplateScope).not.toHaveBeenCalled();
   });
 });

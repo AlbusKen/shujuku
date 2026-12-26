@@ -1626,6 +1626,9 @@ export   function mainInitialize_ACU() {
       // 这确保了无论脚本何时加载，都能正确初始化。
       // [修复] 添加轮询重试机制：如果 chatId 暂时不可用，持续轮询直到可用
       const initWithChatId = async (chatId: string) => {
+          const initChatEpoch = autoFillChatEpoch;
+          const expectedInitChatId = cleanChatName_ACU(chatId);
+          const initChatScope = captureChatOperationScope_ACU(SillyTavern_API_ACU?.chat);
           logDebug_ACU(`ACU: Initializing with current chat on load: ${chatId}`);
           await resetScriptStateForNewChat_ACU(chatId, { reason: 'startup_restore' });
           const agentRuntimeRevision = getAgentWorldbookRuntimeRevision_ACU();
@@ -1636,8 +1639,23 @@ export   function mainInitialize_ACU() {
           // 聊天消息投影由下方 refreshMergedDataAndNotifyWithUI_ACU 内部统一加载；
           // provisional bridge 恢复门直接读取宿主聊天，不依赖消息投影，这里不再重复全量拉取。
           // 与 CHAT_CHANGED 对齐：resetScriptStateForNewChat_ACU 内部 loadSettings_ACU()
-          // 会把 TABLE_TEMPLATE_ACU 重置为全局模板；此处在有活跃聊天消息时恢复当前聊天模板作用域。
-          if (hasActiveChatMessages_ACU()) {
+          // 会把 TABLE_TEMPLATE_ACU 重置为全局模板；此处在有活跃聊天消息且聊天未切换时恢复当前聊天模板作用域。
+          const rawHostChatId = typeof (SillyTavern_API_ACU as any)?.getCurrentChatId === 'function'
+            ? (SillyTavern_API_ACU as any).getCurrentChatId()
+            : SillyTavern_API_ACU?.chatId;
+          const activeHostChatId = rawHostChatId && String(rawHostChatId).trim() && String(rawHostChatId).trim() !== 'null'
+            ? cleanChatName_ACU(String(rawHostChatId).trim())
+            : '';
+          const currentInitScope = captureChatOperationScope_ACU(SillyTavern_API_ACU?.chat);
+          const initChatStillCurrent = initChatEpoch === autoFillChatEpoch
+            && (!expectedInitChatId || currentChatFileIdentifier_ACU === expectedInitChatId)
+            && (!expectedInitChatId || activeHostChatId === expectedInitChatId)
+            && (!initChatScope.hadFirstMessage || (
+              chatOperationScopeMatches_ACU({ ...initChatScope, chatKey: expectedInitChatId }, SillyTavern_API_ACU?.chat)
+              && currentInitScope.hadFirstMessage
+              && currentInitScope.firstMessageFingerprint === initChatScope.firstMessageFingerprint
+            ));
+          if (hasActiveChatMessages_ACU() && initChatStillCurrent) {
             applyTemplateScopeForCurrentChat_ACU();
           }
 
@@ -1696,7 +1714,6 @@ export   function mainInitialize_ACU() {
 
           // 初始加载（未走 CHAT_CHANGED）同样须执行填表模式对账，避免新对话首轮写表后被误判为旧会话。
           // 遇到 scopeChanged 时跳过本次加载依赖的对账，但继续执行下方与本次加载结果无关的收尾初始化。
-          const expectedInitChatId = cleanChatName_ACU(chatId);
           if (!refreshScopeChanged && hasActiveChatMessages_ACU() && (!expectedInitChatId || currentChatFileIdentifier_ACU === expectedInitChatId)) {
               try {
                   const reconciled = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: !!refreshResult && !refreshResult.degraded });
