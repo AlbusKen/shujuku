@@ -40,6 +40,7 @@ async function importComposable() {
   }));
   vi.doMock('../../../src/presentation-v2/composables/useTemplateRecoveryGuard', () => ({
     ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+    resolveTemplateCommitUnreadableChoice_ACU: vi.fn(async () => ({ retry: false, handled: false })),
     captureCurrentRecoveryScope_ACU: () => ({ chatKey: currentChatKey, isolationKey: currentIsolationKey }),
     currentRecoveryScopeMatches_ACU: (scope: { chatKey: string; isolationKey: string }) => (
       scope.chatKey === currentChatKey && scope.isolationKey === currentIsolationKey
