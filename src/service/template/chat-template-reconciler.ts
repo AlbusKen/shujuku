@@ -351,10 +351,13 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       audit.push({ sheetKey: key, resolvedSheetKey: key, match: 'deleted', baselineSheetKey: key, baselineName: sheet.name, canonicalName: canonicalizeDisplayName_ACU(sheet.name), inheritedColumns: [], addedColumns: [], deletedColumns: [], hiddenColumns: headers_ACU(sheet).slice(1), physicalColumnMappings: [], fills: [], affectedRowCount: Math.max(0, sheet.content.length - 1), metadataChanged: false, metadataChangedFields: [], destructiveChangeConfirmed: input.destructiveChangeConfirmed, operations: [] });
     }
   }
-  // 两张同时在用、拼音相同但名称不同的表仍按既有规则阻断并提示改名（SQLite 物理表名会冲突）。
-  const physicalCollisions = detectPhysicalTableNameCollisions_ACU(candidateData);
-  if (physicalCollisions.length > 0) {
-    blockers.push(new PhysicalTableNameCollisionError_ACU(physicalCollisions).message);
+  // 两张同时在用、拼音相同但名称不同的表在 SQLite 模式下物理表名会冲突，按既有规则阻断并提示改名；
+  // native 模式不建 SQLite 物理表，不因物理表名相同误拦。
+  if (input.storageMode !== 'native') {
+    const physicalCollisions = detectPhysicalTableNameCollisions_ACU(candidateData);
+    if (physicalCollisions.length > 0) {
+      blockers.push(new PhysicalTableNameCollisionError_ACU(physicalCollisions).message);
+    }
   }
   if (blockers.length > 0) return emptyPlan_ACU(baselineData, audit, blockers);
 
@@ -372,10 +375,12 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
     else rebaseKeys.delete(key);
   }
 
-  // 协调层已检查并排除的隐藏表（含本次切走隐藏的基线表）：仅通过内存字段传给提交层，
-  // 防止提交层在 introduction 路径再把已被排除/不匹配的隐藏表按旧别名或物理表名唤醒。
-  const excludedHiddenKeysForIntroduction = [...new Set([
+  // 协调层已检查并排除的表键（全部隐藏表 + 全部基线表，含本次切走隐藏的基线表）：
+  // 仅通过内存字段传给提交层，防止提交层在 introduction 路径再把已被排除的隐藏表
+  // 或仍在用的基线表按旧别名或物理表名唤醒/改绑。
+  const excludedKeysForIntroduction = [...new Set([
     ...listSheets_ACU(hiddenData).map(([hiddenKey]) => hiddenKey),
+    ...listSheets_ACU(baselineData).map(([baselineKey]) => baselineKey),
     ...hiddenSheetKeys,
   ])].sort();
 
@@ -386,7 +391,7 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       sheetChanges.push({ kind: 'reveal', sheetKey: key, sheetData: sheet });
       audit.find(item => item.sheetKey === key)?.operations.push({ kind: 'reveal' });
     } else if (!baselineData[key]) {
-      const excludedForSheet = excludedHiddenKeysForIntroduction.filter(hiddenKey => hiddenKey !== key);
+      const excludedForSheet = excludedKeysForIntroduction.filter(excludedKey => excludedKey !== key);
       sheetChanges.push({
         kind: 'introduction',
         sheetKey: key,

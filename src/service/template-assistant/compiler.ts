@@ -1,8 +1,12 @@
 import { TABLE_ORDER_FIELD_ACU } from '../../shared/constants';
 import { parseDDLColumnInfos_ACU, parseDDLColumnNames, parseDDLSafeDefaultLiteral_ACU, updateDDLColumnComment, validateDDLTextAgainstHeaders_ACU } from '../../shared/ddl-utils';
 import { allocateStableSheetKeys_ACU, canonicalizeDisplayName_ACU } from '../../shared/sheet-identity';
+import { collectSheetIdentityCanonicals_ACU } from '../../shared/sheet-identity-merge';
 import { isSummaryOrOutlineTable_ACU } from '../../shared/utils';
+import { getChatArray_ACU } from '../chat/chat-service';
+import * as stateManager_ACU from '../runtime/state-manager';
 import type { SchemaMigrationPreflightIntent_ACU } from '../table/schema-migration-preflight';
+import { deriveSheetLifecycleFromFramesV2_ACU } from '../table/storage-frame-v2-replay';
 import { applySummaryIndexSequenceToTable_ACU, getSummaryIndexColumnIndex_ACU, isSpecialIndexLockEnabled_ACU } from '../runtime/helpers-remaining';
 import { getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { buildDefaultExportConfig_ACU, ensureGlobalInjectionConfigDefaults_ACU, ensureSheetExportConfigDefaults_ACU } from '../worldbook/injection-engine';
@@ -174,6 +178,29 @@ function assertPatchTargetsCurrentSheet_ACU(op: any, currentSheetKey: string | n
     }
 }
 
+function collectUnrelatedHiddenSheetOccupantsForCompiler_ACU(targetCanonicalName: string): Array<{ sheetKey: string; canonicalName: string }> {
+    try {
+        const chat = typeof getChatArray_ACU === 'function' ? getChatArray_ACU() : [];
+        if (!Array.isArray(chat) || chat.length === 0) return [];
+        const isolationKey = typeof stateManager_ACU.getCurrentIsolationKey_ACU === 'function'
+            ? stateManager_ACU.getCurrentIsolationKey_ACU()
+            : '';
+        const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, isolationKey);
+        const occupants: Array<{ sheetKey: string; canonicalName: string }> = [];
+        for (const hiddenKey of lifecycle.hiddenSheetKeys) {
+            const entry = lifecycle.statusBySheetKey[hiddenKey];
+            const restoreSheet = entry?.restoreSourceData;
+            if (restoreSheet && collectSheetIdentityCanonicals_ACU(restoreSheet).includes(targetCanonicalName)) {
+                continue;
+            }
+            occupants.push({ sheetKey: hiddenKey, canonicalName: '' });
+        }
+        return occupants;
+    } catch {
+        return [];
+    }
+}
+
 function createUniqueSheetKey_ACU(dataObj: AnyRecord, sheetName: string) {
     const canonicalName = canonicalizeDisplayName_ACU(sheetName);
     const existing = Object.entries(dataObj)
@@ -182,7 +209,10 @@ function createUniqueSheetKey_ACU(dataObj: AnyRecord, sheetName: string) {
     if (existing.some(sheet => canonicalizeDisplayName_ACU(sheet.canonicalName) === canonicalName)) {
         throw new Error(`add_sheet 的表名「${sheetName}」与现有表重复`);
     }
-    const allocation = allocateStableSheetKeys_ACU([sheetName], { existing });
+    const unrelatedHiddenOccupants = collectUnrelatedHiddenSheetOccupantsForCompiler_ACU(canonicalName);
+    const allocation = allocateStableSheetKeys_ACU([sheetName], {
+        existing: [...existing, ...unrelatedHiddenOccupants],
+    });
     if (allocation.diagnostics.length > 0 || !allocation.keys[0]) {
         throw new Error(`add_sheet 无法为表「${sheetName}」生成稳定 key`);
     }

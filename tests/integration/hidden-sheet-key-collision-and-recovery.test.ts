@@ -406,7 +406,7 @@ describe.each(['native', 'sqlite'] as const)('隐藏表撞键与恢复一致性�
     assertNoTransientFieldsPersisted(mocks.chat);
   });
 
-  it('同音不同名两张表同时在用（任务表 + 人物表）仍按规则阻断并提示改名', async () => {
+  it('同音不同名两张表同时在用（任务表 + 人物表）：native 可保存且两表独立不串，sqlite 阻断并提示改名', async () => {
     const kTask = buildStableSheetKeyCandidate_ACU('任务表')!;
     const kBag = buildStableSheetKeyCandidate_ACU('背包')!;
     mocks.chat.push(
@@ -430,8 +430,23 @@ describe.each(['native', 'sqlite'] as const)('隐藏表撞键与恢复一致性�
       [kBag]: makeSheet(kBag, '背包', [], { orderNo: 2, withDdl }),
     }), 'T_homophone_active');
 
-    expect(res.saved).toBe(false);
-    expect(`${res.error || ''} ${(res.blockers || []).join(' ')}`).toMatch(/拼音相同|重命名|物理表名冲突|不能共享同一 key/);
+    if (storageMode === 'native') {
+      expect(res.saved).toBe(true);
+      clearLiveReplayCache_ACU();
+      const replay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', {
+        updateRuntimeState: false,
+        compatibilityMode: 'disabled',
+      });
+      const personKey = Object.keys(replay!.data).find(k => k.startsWith('sheet_') && replay!.data[k]?.name === '人物表')!;
+      expect(personKey).toBeDefined();
+      expect(personKey).not.toBe(kTask);
+      expect(replay!.data[kTask]?.name).toBe('任务表');
+      expect(replay!.data[kTask]?.content.slice(1)).toEqual([['1', '任务1', '主线']]);
+      expect(replay!.data[personKey]?.content.slice(1)).toEqual([]);
+    } else {
+      expect(res.saved).toBe(false);
+      expect(`${res.error || ''} ${(res.blockers || []).join(' ')}`).toMatch(/拼音相同|重命名|物理表名冲突|不能共享同一 key/);
+    }
   });
 
   it('4A：直接提交 introduction 命中较早同名隐藏表的派生键时，恢复较晚隐藏的那张且较早那张不变', async () => {

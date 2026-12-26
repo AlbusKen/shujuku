@@ -5455,9 +5455,25 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     const revealCheckpointSources = new Map<string, unknown>();
     for (const change of requestedChanges.filter(item => item.kind === 'introduction' || item.kind === 'reveal')) {
       if (change.kind !== 'introduction' && change.kind !== 'reveal') continue;
-      const excludedHiddenKeys = change.kind === 'introduction'
+      let excludedHiddenKeys = change.kind === 'introduction'
         ? normalizeExcludedHiddenSheetKeys_ACU(change.excludedHiddenSheetKeys)
         : undefined;
+      if (change.kind === 'introduction') {
+        // 提交层 introduction 兜底：仍在用且当前显示名不同的表，绝不得仅凭旧别名被新表改绑；
+        // 当前名完全相同的旧键表不在此排除，沿用现有行为。
+        const incomingCanonicalName = canonicalizeDisplayName_ACU(change.sheetData?.name);
+        const activeDifferentNameKeys: string[] = [];
+        for (const [activeKey, activeSheet] of Object.entries(activeReplay.data)) {
+          if (!activeKey.startsWith('sheet_') || activeKey === change.sheetKey || !isObjectRecord_ACU(activeSheet)) continue;
+          const activeCanonicalName = canonicalizeDisplayName_ACU((activeSheet as Sheet_ACU).name);
+          if (!incomingCanonicalName || activeCanonicalName !== incomingCanonicalName) {
+            activeDifferentNameKeys.push(activeKey);
+          }
+        }
+        if (activeDifferentNameKeys.length > 0) {
+          excludedHiddenKeys = new Set<string>([...(excludedHiddenKeys || []), ...activeDifferentNameKeys]);
+        }
+      }
       if (excludedHiddenKeys) excludedHiddenKeysBySheet.set(change.sheetKey, excludedHiddenKeys);
       const relatedKeys = collectLogicalHistorySheetKeys_ACU(
         chat, isolationKey, target.index, change.sheetKey, change.sheetData, aggregatedHistorySheets, excludedHiddenKeys,
@@ -5757,8 +5773,18 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     // 统一写入 reveal checkpoint（timeline: sheet_reveal，回放语义同 rebase）。
     for (const [requestedKey, revealData] of revealDataBySheet) {
       const sheetKey = revealKeyBySheet.get(requestedKey) ?? requestedKey;
-      if (sheetKey === requestedKey && Object.prototype.hasOwnProperty.call(activeReplayState, sheetKey)) {
+      const isAlreadyActive = Object.prototype.hasOwnProperty.call(activeReplayState, sheetKey);
+      if (sheetKey === requestedKey && isAlreadyActive) {
         throw new Error(`V2 sheet reveal requires a hidden sheet: sheetKey=${sheetKey} 仍存在于 active checkpoint state。`);
+      }
+      const revealTemplateStructure = revealSheets.get(requestedKey) ?? introductionSheets.get(requestedKey);
+      if (isAlreadyActive && sheetKey !== requestedKey) {
+        const activeSheet = activeReplayState[sheetKey] as Sheet_ACU | undefined;
+        const activeName = canonicalizeDisplayName_ACU(activeSheet?.name);
+        const requestedName = canonicalizeDisplayName_ACU(revealTemplateStructure?.name ?? revealData.name);
+        if (!activeName || !requestedName || activeName !== requestedName) {
+          throw new Error(`V2 sheet introduction 拒绝仅凭旧别名改绑到仍在用的不同名表：requestedKey=${requestedKey}, activeKey=${sheetKey}。`);
+        }
       }
       const existingCheckpoint = frame.perSheetCheckpoints?.[sheetKey];
       if (existingCheckpoint && Number(existingCheckpoint.createdAt) > createdAt) {
@@ -5768,7 +5794,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // （加列/减列/改名）。落盘前把恢复数据 rebase 到当前模板列集——匹配列继承数据、
       // 新列按契约填充、模板缺失列进尾部隐藏列（列级休眠，数据不删）。
       // not_found 回退时 revealData 就是模板结构本身（同一对象引用），无需再协调。
-      const revealTemplateStructure = revealSheets.get(requestedKey) ?? introductionSheets.get(requestedKey);
       let effectiveRevealData = revealData;
       if (revealTemplateStructure && revealTemplateStructure !== revealData) {
         const rebase = reconcileRevealedSheetWithTemplate_ACU(revealData, revealTemplateStructure, sheetKey, storageMode);
