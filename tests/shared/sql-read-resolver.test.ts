@@ -543,7 +543,7 @@ describe('sql read resolver', () => {
     } as any;
 
     expect(() => rebindSheetKeysThroughTableAliases_ACU(['共享名称'], null, tableData))
-      .toThrow(/歧义/);
+      .toThrow(/无法区分.*共享名称.*甲表.*乙表/);
   });
 
   it('跨快照通过显式表级历史名称将旧 key 重绑定为权威 key', () => {
@@ -605,7 +605,7 @@ describe('sql read resolver', () => {
       ['sheet_old_a', 'sheet_old_b'],
       scheduled,
       target,
-    )).toThrow(/多对一冲突/);
+    )).toThrow(/无法区分.*新表.*旧表甲.*旧表乙/);
   });
 
   it('跨快照别名一对多时 fail closed，不扩大目标授权', () => {
@@ -651,10 +651,34 @@ describe('sql read resolver', () => {
       caught = error;
     }
     expect(caught).toBeInstanceOf(SheetTableAliasResolutionError_ACU);
-    expect((caught as SheetTableAliasResolutionError_ACU).message).toMatch(/无法证明/);
+    expect((caught as SheetTableAliasResolutionError_ACU).message).toContain('当前表格数据里找不到表「旧表」');
     expect((caught as SheetTableAliasResolutionError_ACU).reason).toBe('no_target_candidate');
     expect((caught as SheetTableAliasResolutionError_ACU).sourceSheetKey).toBe('sheet_old');
     expect((caught as SheetTableAliasResolutionError_ACU).sourceSheetName).toBe('旧表');
+  });
+
+  it('已登记的目标名称找不到对应记录时，报告读不出而不是缺表', () => {
+    const source = { sheet_role: { name: '人物表' } };
+    const target = { sheet_role: { name: '人物表' } };
+    // 模拟读取时目标记录与登记结果不一致，正常的同一份静态数据不会产生该情况。
+    const names = vi.spyOn(sheetIdentity, 'resolvePhysicalTableNames_ACU')
+      .mockReturnValueOnce(new Map([['sheet_role', 'renwubiao']]))
+      .mockReturnValueOnce(new Map());
+    try {
+      expect(() => rebindSheetKeysThroughTableAliases_ACU(['sheet_role'], source, target))
+        .toThrow(expect.objectContaining({
+          reason: 'target_physical_missing',
+          message: '读不出当前表格数据中的表「人物表」。',
+        }));
+    } finally {
+      names.mockRestore();
+    }
+  });
+
+  it('目标不可用时也用可确认的原表名，找不到显示名才显示表键', () => {
+    const source = { sheet_role: { name: '人物表', uid: 'role_uid' } };
+    expect(() => rebindSheetKeysThroughTableAliases_ACU(['role_uid'], source, null)).toThrow(/读不出.*人物表/);
+    expect(() => rebindSheetKeysThroughTableAliases_ACU(['sheet_missing'], null, null)).toThrow(/读不出.*sheet_missing/);
   });
 
   it('collectUnmatchedTarget=true 时仅收集源快照唯一可解析且目标无候选的表，其余表正常重绑定', () => {

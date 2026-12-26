@@ -1695,7 +1695,7 @@ describe('processUpdatesBatch_ACU', () => {
       expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
         args.some(arg =>
           typeof arg === 'string'
-          && arg.includes('sheet_quan_ju_yu_dang_qian_chang_jing_biao')
+          && arg.includes('该楼层还没有表')
           && arg.includes('全局与当前场景表')
           && arg.includes('Batch 1')
           && arg.includes('target=4'),
@@ -1901,7 +1901,7 @@ describe('processUpdatesBatch_ACU', () => {
         executeUpdate,
       );
       expect(nonHistoricalRes.success).toBe(false);
-      expect(nonHistoricalRes.error).toContain('无法证明其在当前基底中的对应表');
+      expect(nonHistoricalRes.error).toContain('当前表格数据里找不到表「全局与当前场景表」');
       expect(executeUpdate).not.toHaveBeenCalled();
 
       // 2. 历史基底下，源别名无法解析仍 fail closed
@@ -1950,7 +1950,7 @@ describe('processUpdatesBatch_ACU', () => {
         executeUpdate,
       );
       expect(unresolvedRes.success).toBe(false);
-      expect(unresolvedRes.error).toContain('无法解析别名');
+      expect(unresolvedRes.error).toContain('找不到表「sheet_ghost_unknown」');
       expect(executeUpdate).not.toHaveBeenCalled();
     } finally {
       vi.mocked(isSqliteMode).mockReturnValue(false);
@@ -7970,7 +7970,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     ], 'manual_independent');
 
     expect(result).toEqual(expect.objectContaining({ success: false, failedGroups: ['ambiguous-inventory'] }));
-    expect(result.error).toContain('身份重绑定存在歧义');
+    expect(result.error).toMatch(/无法区分.*背包物品表.*旧背包.*新背包/);
     expect(mockPrepareAIInput).not.toHaveBeenCalled();
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
@@ -8277,7 +8277,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
         args.some(arg =>
           typeof arg === 'string'
-          && arg.includes('sheet_quan_ju_yu_dang_qian_chang_jing_biao')
+          && arg.includes('该楼层还没有表')
           && arg.includes('全局与当前场景表')
           && arg.includes('Batch 1')
           && arg.includes('target=4'),
@@ -8289,7 +8289,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     }
   });
 
-  it('SQLite 历史楼层基底缺少整批全部目标表时跳过该 bucket（不调 AI/不持久化），后续含该表的 bucket 恢复填写', async () => {
+  it.each(['auto_standard', 'manual_independent'] as const)('SQLite %s 历史楼层缺少整批全部目标表时跳过该 bucket（不调 AI/不持久化），后续含该表的 bucket 恢复填写', async mode => {
     const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
     const { logWarn_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
@@ -8382,7 +8382,8 @@ describe('processGroupedRuntimeChunk_ACU', () => {
         batchSize: 3,
         sheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
         requestOptions: null,
-      }], 'auto_standard', {
+      }], mode, {
+        manualCatchUpRun: mode === 'manual_independent',
         syncAfterCommit: false,
         onBucketCommitted: bucket => {
           committedBuckets.push({ saveTargetIndex: bucket.saveTargetIndex, sheetKeys: [...bucket.sheetKeys] });
@@ -8390,6 +8391,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       });
 
       expect(result.success, result.error).toBe(true);
+      expect(result.error).toBeFalsy();
       expect(result.failedGroups).toEqual([]);
       // 第一批整批跳过，只调用第二批（target=6）
       expect(mockPrepareAIInput).toHaveBeenCalledTimes(1);
@@ -8505,7 +8507,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       });
       expect(manualRefillRes.success).toBe(false);
       expect(manualRefillRes.failedGroups).toEqual(['manual-refill-group']);
-      expect(manualRefillRes.error).toContain('无法证明其在当前基底中的对应表');
+      expect(manualRefillRes.error).toContain('该楼层还没有表「全局与当前场景表」');
 
       // 2. 非历史基底（目标楼层之后无后续 V2 变更帧，且基底缺少目标表）仍 fail closed
       vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
@@ -8551,7 +8553,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       });
       expect(nonHistoricalRes.success).toBe(false);
       expect(nonHistoricalRes.failedGroups).toEqual(['non-historical-group']);
-      expect(nonHistoricalRes.error).toContain('无法证明其在当前基底中的对应表');
+      expect(nonHistoricalRes.error).toContain('当前表格数据里找不到表「全局与当前场景表」');
       expect(mockPrepareAIInput).not.toHaveBeenCalled();
       expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
       expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
@@ -8559,6 +8561,40 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       vi.mocked(isSqliteMode).mockReturnValue(false);
       vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
     }
+  });
+
+  it('原生自动填表：模板声明了新表，但当前聊天数据中没有时不调 AI', async () => {
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const current = {
+      mate: { type: 'acu', version: 1 },
+      sheet_old: { uid: 'sheet_old', name: '人物表', content: [['row_id', '姓名']], sourceData: {} },
+    };
+    const template = {
+      ...current,
+      sheet_new: { uid: 'sheet_new', name: '场景表', content: [['row_id', '场景']], sourceData: {} },
+    };
+    mockCurrentJsonTableData = structuredClone(current);
+    mockChatArrayForSeedStage.push({
+      is_user: false, mes: '开场', TavernDB_ACU_IsolatedData: {
+        '': { _acu_storage_version: 2, storageFrame: {
+          version: 2, checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: current }, logEntries: [],
+        } },
+      },
+    }, { is_user: false, mes: '最新回复' });
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(template as any);
+    mockResolveTemplateScope.mockReturnValueOnce({ sheetKeys: new Set(['sheet_old', 'sheet_new']), sheets: template });
+    const result = await processGroupedRuntimeChunk_ACU([{
+      key: 'missing', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_new'], requestOptions: null,
+    }], 'auto_standard');
+    expect(result.success).toBe(false);
+    expect(result.failedGroups).toEqual(['missing']);
+    expect(mockPrepareAIInput).not.toHaveBeenCalled();
+    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    expect(result.error).toContain('当前表格数据里找不到表「场景表」');
+    expect(result.error).not.toMatch(/冲突|损坏|sheet_new/);
   });
 
   it('grouped 模板范围未知时，运行时存在但模板未声明的表仍 fail closed', async () => {
@@ -8608,13 +8644,36 @@ describe('processGroupedRuntimeChunk_ACU', () => {
 
     expect(result.success).toBe(false);
     expect(result.failedGroups).toEqual(['unknown-scope-group']);
-    expect(result.error).toContain('无法证明其在当前基底中的对应表');
+    expect(result.error).toContain('当前模板里找不到表「全局与当前场景表」');
     expect(mockPrepareAIInput).not.toHaveBeenCalled();
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
   });
 
-  it('grouped 模板范围已知时，一对多歧义、多对一冲突、多候选与源别名无法解析仍 fail closed', async () => {
+  it('候选列表超出 800 字时，截断后的开头仍有表名和无法区分的原因', async () => {
+    mockChatArrayForSeedStage.push({ is_user: false, mes: '最新回复' });
+    mockCurrentJsonTableData = { sheet_old: { name: '背包表', content: [['row_id', '物品']] } };
+    const sheets = Object.fromEntries(Array.from({ length: 40 }, (_, index) => [
+      `sheet_${index}`,
+      {
+        name: `物品${index}${'明细'.repeat(10)}`,
+        sourceData: { tableAliases: ['背包表'] }, content: [['row_id', '物品']],
+      },
+    ]));
+    mockResolveTemplateScope.mockReturnValueOnce({ sheetKeys: new Set(Object.keys(sheets)), sheets });
+    const result = await processGroupedRuntimeChunk_ACU([{
+      key: 'long', groupId: 0, indices: [0], batchSize: 1, sheetKeys: ['sheet_old'], requestOptions: null,
+    }], 'auto_standard');
+    expect(result.success).toBe(false);
+    expect(result.committedBucketCount).toBe(0);
+    expect(mockPrepareAIInput).not.toHaveBeenCalled();
+    expect(result.error).toHaveLength(800);
+    expect(result.error?.slice(0, 500)).toMatch(/^无法区分「背包表」.*物品0/);
+  });
+
+  it.each(['native', 'sqlite'])('grouped %s 模板范围已知时，一对多歧义、多对一冲突、多候选与源别名无法解析仍 fail closed', async mode => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    vi.mocked(isSqliteMode).mockReturnValue(mode === 'sqlite');
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     vi.mocked(getChatArray_ACU).mockReturnValue([
@@ -8657,7 +8716,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       ], 'auto_standard');
       expect(ambiguousRes.success).toBe(false);
       expect(ambiguousRes.failedGroups).toEqual(['known-scope-ambiguous']);
-      expect(ambiguousRes.error).toContain('歧义');
+      expect(ambiguousRes.error).toMatch(/无法区分.*背包物品表.*inventory.*旧背包.*新背包/);
 
       // 2. 多对一冲突
       mockCurrentJsonTableData = {
@@ -8678,7 +8737,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       ], 'auto_standard');
       expect(manyToOneRes.success).toBe(false);
       expect(manyToOneRes.failedGroups).toEqual(['known-scope-many-to-one']);
-      expect(manyToOneRes.error).toContain('多对一冲突');
+      expect(manyToOneRes.error).toMatch(/无法区分.*新表.*旧表甲.*旧表乙/);
 
       // 3. 多候选
       mockCurrentJsonTableData = {
@@ -8699,7 +8758,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       ], 'auto_standard');
       expect(multiCandidateRes.success).toBe(false);
       expect(multiCandidateRes.failedGroups).toEqual(['known-scope-multi-candidate']);
-      expect(multiCandidateRes.error).toContain('多个别名证据指向不同物理表');
+      expect(multiCandidateRes.error).toMatch(/无法区分.*旧表名.*新表名/);
 
       // 4. 源别名无法解析
       mockCurrentJsonTableData = {
@@ -8719,12 +8778,13 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       ], 'auto_standard');
       expect(unresolvedRes.success).toBe(false);
       expect(unresolvedRes.failedGroups).toEqual(['known-scope-unresolved']);
-      expect(unresolvedRes.error).toContain('无法解析别名');
+      expect(unresolvedRes.error).toContain('找不到表「sheet_ghost_unknown」');
 
       expect(mockPrepareAIInput).not.toHaveBeenCalled();
       expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
       expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
     } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
       mockResolveTemplateScope.mockReturnValue(null as any);
     }
   });

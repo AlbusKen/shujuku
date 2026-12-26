@@ -44,7 +44,8 @@ import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU } from 
 import type { ITableStorageProvider, SqlTableApplyScope_ACU, SqlWasmRecoveryOptions_ACU } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { createSheetInsertPlan, type EffectiveDDLColumnMap_ACU } from '../../shared/effective-ddl';
-import { rebindSheetKeysThroughTableAliasesDetailed_ACU, SheetTableAliasResolutionError_ACU } from '../../shared/sql-read-resolver';
+import { formatSheetIdentityFailure_ACU, rebindSheetKeysThroughTableAliasesDetailed_ACU, SheetTableAliasResolutionError_ACU, type UnmatchedSheetTableAliasEntry_ACU } from '../../shared/sql-read-resolver';
+import { PhysicalTableNameCollisionError_ACU } from '../../shared/sheet-identity';
 import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { recoverProvisionalBridgeSession_ACU, hasActiveProvisionalBridgeAnywhere_ACU } from './manual-catch-up-provisional-bridge';
 import {
@@ -1090,6 +1091,21 @@ function sanitizeRetryFeedback_ACU(value: unknown, maxLength = MAX_RETRY_FEEDBAC
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, maxLength);
+}
+
+function historicalSkipMessage_ACU(entries: UnmatchedSheetTableAliasEntry_ACU[]): string {
+    return entries.map(entry =>
+        formatSheetIdentityFailure_ACU(entry.reason, entry.sourceSheetName || entry.sourceSheetKey, [], '该楼层'),
+    ).join('') + '本批跳过这些表。';
+}
+
+function sheetFailureMessage_ACU(error: unknown, location: '当前模板' | '该楼层' | '当前表格数据'): string {
+    if (error instanceof SheetTableAliasResolutionError_ACU && error.reason === 'no_target_candidate') {
+        return formatSheetIdentityFailure_ACU(
+            error.reason, error.sourceSheetName || error.sourceSheetKey || error.selector || '', [], location,
+        );
+    }
+    return error instanceof Error ? error.message : String(error);
 }
 
 function formatGroupAttemptLabel_ACU(job: GroupFillJob_ACU): string {
@@ -3552,13 +3568,8 @@ async function processGroupedRuntimeChunkCore_ACU(
                         if (declaredButMissing.length > 0) {
                             const firstMissing = declaredButMissing[0];
                             throw new SheetTableAliasResolutionError_ACU(
-                                `表身份重绑定失败：别名「${firstMissing.selector}」无法证明其在当前基底中的对应表。`,
-                                {
-                                    reason: 'no_target_candidate',
-                                    selector: firstMissing.selector,
-                                    sourceSheetKey: firstMissing.sourceSheetKey,
-                                    sourceSheetName: firstMissing.sourceSheetName,
-                                },
+                                formatSheetIdentityFailure_ACU(firstMissing.reason, firstMissing.sourceSheetName || firstMissing.sourceSheetKey, [], '当前模板'),
+                                firstMissing,
                             );
                         }
                         const droppedLabels = rebindResult.unmatchedSourceSheets.map(entry =>
@@ -3580,7 +3591,9 @@ async function processGroupedRuntimeChunkCore_ACU(
             })
             .filter(group => (group.sheetKeys || []).length > 0);
     } catch (error) {
-        const message = error instanceof SheetTableAliasResolutionError_ACU ? error.message : String(error);
+        const message = error instanceof SheetTableAliasResolutionError_ACU || error instanceof PhysicalTableNameCollisionError_ACU
+            ? sheetFailureMessage_ACU(error, '当前模板')
+            : String(error);
         return {
             success: false,
             failedGroups: groups.map(group => group.key),
@@ -3774,18 +3787,13 @@ async function processGroupedRuntimeChunkCore_ACU(
                         { collectUnmatchedTarget: allowHistoricalMissingTableSkip },
                     );
                     if (rebindResult.unmatchedSourceSheets.length > 0) {
-                        const skippedLabels = rebindResult.unmatchedSourceSheets.map(entry =>
-                            entry.sourceSheetName
-                                ? `${entry.sourceSheetKey}（${entry.sourceSheetName}）`
-                                : entry.sourceSheetKey,
-                        );
                         logWarn_ACU(
-                            `[Batch ${plannedJob.batchNumber}] ${formatGroupReference_ACU(plannedJob.group)} 历史楼层基底（target=${bucket.saveTargetIndex}）尚不存在表，本批跳过：${skippedLabels.join('、')}。`,
+                            `[Batch ${plannedJob.batchNumber}] ${formatGroupReference_ACU(plannedJob.group)}（target=${bucket.saveTargetIndex}）${historicalSkipMessage_ACU(rebindResult.unmatchedSourceSheets)}`,
                         );
                     }
                     if (sourceSheetKeys.length > 0 && rebindResult.reboundSheetKeys.length === 0) {
                         logWarn_ACU(
-                            `[Batch ${plannedJob.batchNumber}] ${formatGroupReference_ACU(plannedJob.group)} 历史楼层基底（target=${bucket.saveTargetIndex}）缺少本组全部目标表，已跳过本组并继续后续批次。`,
+                            `[Batch ${plannedJob.batchNumber}] ${formatGroupReference_ACU(plannedJob.group)} 该楼层（target=${bucket.saveTargetIndex}）缺少本组全部目标表，已跳过本组并继续后续批次。`,
                         );
                         continue;
                     }
@@ -3799,7 +3807,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                 }
             } catch (error) {
                 bucket.plannedJobs.forEach(job => failedGroups.add(job.group.key));
-                firstError = firstError || (error instanceof Error ? error.message : String(error));
+                firstError = firstError || sheetFailureMessage_ACU(error, isHistoricalBoundedSqlBucket ? '该楼层' : '当前表格数据');
                 break;
             }
             if (attemptPlannedJobs.length === 0) {
@@ -5332,13 +5340,8 @@ export async function processUpdatesBatch_ACU(
                         { collectUnmatchedTarget: isHistoricalBoundedSqlBatch },
                     );
                     if (rebindResult.unmatchedSourceSheets.length > 0) {
-                        const skippedLabels = rebindResult.unmatchedSourceSheets.map(entry =>
-                            entry.sourceSheetName
-                                ? `${entry.sourceSheetKey}（${entry.sourceSheetName}）`
-                                : entry.sourceSheetKey,
-                        );
                         logWarn_ACU(
-                            `[Batch ${batchNumber}] 历史楼层基底（target=${finalSaveTargetIndex}）尚不存在表，本批跳过：${skippedLabels.join('、')}。`,
+                            `[Batch ${batchNumber}] （target=${finalSaveTargetIndex}）${historicalSkipMessage_ACU(rebindResult.unmatchedSourceSheets)}`,
                         );
                     }
                     effectiveTargetSheetKeys = rebindResult.reboundSheetKeys;
@@ -5347,7 +5350,7 @@ export async function processUpdatesBatch_ACU(
                 }
                 if (effectiveTargetSheetKeys.length === 0) {
                     logWarn_ACU(
-                        `[Batch ${batchNumber}] 历史楼层基底（target=${finalSaveTargetIndex}）缺少本批全部目标表，已跳过本批并继续后续批次。`,
+                        `[Batch ${batchNumber}] 该楼层（target=${finalSaveTargetIndex}）缺少本批全部目标表，已跳过本批并继续后续批次。`,
                     );
                     continue;
                 }

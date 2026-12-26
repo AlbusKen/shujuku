@@ -24,8 +24,8 @@ import { isSqliteMode } from '../../table/storage-mode';
 import { ensureStorageProviderReady_ACU, getStorageRuntimeHealth_ACU } from '../../table/table-storage-strategy';
 import { parseDDLTableName, rebindCreateTableName_ACU, resolveEffectiveDDL, type EffectiveDDLColumnMap_ACU } from '../../../data/sqlite/schema-mapper';
 import { getSheetColumnProjection_ACU, projectSheetDDLForVisibleColumns_ACU } from '../../../shared/ddl-utils';
-import { getPhysicalTableNameForSheet_ACU } from '../../../shared/sheet-identity';
-import { buildSheetTableAliasMap_ACU } from '../../../shared/sql-read-resolver';
+import { getPhysicalTableNameForSheet_ACU, PhysicalTableNameCollisionError_ACU } from '../../../shared/sheet-identity';
+import { buildSheetTableAliasMap_ACU, formatSheetIdentityFailure_ACU, formatSheetNameCollision_ACU } from '../../../shared/sql-read-resolver';
 import { decodeSqlIdentifier_ACU } from '../../../shared/sql-mutation-table-rebind';
 import { replaceDbSqlVariables } from '../../runtime/template-vars/sql-query-var';
 import { getCurrentFlightModeState_ACU } from '../../flight-mode/flight-mode-state';
@@ -762,7 +762,9 @@ function resolvePromptTableNameForSheet_ACU(
         // 当前拼音物理名自身碰撞：结构化前置失败，绝不回退英文名掩盖真实 SQLite 冲突。
         registryFailure = createPromptRuntimeFailure_ACU(
             'authored_table_name_conflict',
-            `表身份解析失败：${error?.message || String(error)}`,
+            error instanceof PhysicalTableNameCollisionError_ACU
+                ? formatSheetNameCollision_ACU(error)
+                : formatSheetIdentityFailure_ACU('target_unavailable', data?.[_sheetKeys[0]]?.name || _sheetKeys[0] || ''),
             false,
         );
         registry = { aliases: new Map(), conflicts: new Set() };

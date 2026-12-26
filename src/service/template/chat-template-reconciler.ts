@@ -6,6 +6,7 @@ import {
   detectPhysicalTableNameCollisions_ACU,
   PhysicalTableNameCollisionError_ACU,
 } from '../../shared/sheet-identity';
+import { formatSheetIdentityFailure_ACU, formatSheetNameCollision_ACU } from '../../shared/sql-read-resolver';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
 import { matchSheetColumnsByName_ACU } from '../../shared/sheet-column-reuse';
 import { mergeLegacySheetIdentities_ACU } from '../../shared/sheet-identity-merge';
@@ -206,7 +207,10 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
         && baselineByName.get(occupiedCanonicalName)?.key === templateEntry.key,
       );
       if (!occupiedClaimedByAnotherTemplateSheet) {
-        blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」的名称匹配当前聊天 key「${matchedByName.key}」，但模板 key「${templateEntry.key}」已被表「${occupiedByKey.name || templateEntry.key}」占用，无法唯一协调。`);
+        blockers.push(formatSheetIdentityFailure_ACU('multiple_target_candidates', templateEntry.sheet.name || templateEntry.key, [
+          { key: matchedByName.key, name: matchedByName.sheet.name },
+          { key: templateEntry.key, name: occupiedByKey.name },
+        ]));
         continue;
       }
     }
@@ -214,7 +218,10 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
     if (!previous) {
       const aliasMatches = findExplicitTableAliasMatches_ACU(templateEntry.sheet, baselineData, nameClaimedBaselineKeys);
       if (aliasMatches.length > 1) {
-        blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」的显式历史别名同时匹配多张当前聊天表，无法唯一协调。`);
+        blockers.push(formatSheetIdentityFailure_ACU(
+          'multiple_target_candidates', templateEntry.sheet.name || templateEntry.key,
+          aliasMatches.map(({ key, sheet }) => ({ key, name: sheet.name })),
+        ));
         continue;
       }
       previous = aliasMatches[0];
@@ -387,7 +394,15 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       continue;
     }
     if (matchedKeys.has(previous.key)) {
-      blockers.push(`导入模板中的多个表同时匹配当前聊天表「${previous.sheet.name || previous.key}」（key=${previous.key}），无法唯一协调。`);
+      // 仅在拦截时复用相同的名称优先、唯一历史名称匹配，列全认领这张原表的模板表。
+      const originalKey = previous.key;
+      const candidates = [...templateByName].filter(([name, entry]) => {
+        const exact = baselineByName.get(name);
+        if (exact) return exact.key === originalKey;
+        const matches = findExplicitTableAliasMatches_ACU(entry.sheet, baselineData, nameClaimedBaselineKeys);
+        return matches.length === 1 && matches[0].key === originalKey;
+      }).map(([, { key, sheet }]) => ({ key, name: sheet.name }));
+      blockers.push(formatSheetIdentityFailure_ACU('many_to_one_conflict', previous.sheet.name || originalKey, candidates));
       continue;
     }
     matchedKeys.add(previous.key);
@@ -451,7 +466,7 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
   if (input.storageMode !== 'native') {
     const physicalCollisions = detectPhysicalTableNameCollisions_ACU(candidateData);
     if (physicalCollisions.length > 0) {
-      blockers.push(new PhysicalTableNameCollisionError_ACU(physicalCollisions).message);
+      blockers.push(formatSheetNameCollision_ACU(new PhysicalTableNameCollisionError_ACU(physicalCollisions)));
     }
   }
   if (blockers.length > 0) {
@@ -585,12 +600,6 @@ function listSheets_ACU(data: TableDataObject_ACU): Array<[string, Sheet_ACU]> {
     .filter(([, sheet]) => !!sheet && typeof sheet === 'object' && !Array.isArray(sheet));
 }
 
-const SHEET_KEY_CONFUSABLE_HINT_ACU = '请核对完整 sheetKey（大写 I、小写 l、数字 1 等字符在普通字体下极易混淆）';
-
-function describeSheetForDiagnostic_ACU(entry: SheetEntry_ACU): string {
-  return `「${entry.sheet.name || entry.key}」(${entry.key}, ${sheetDataRowCount_ACU(entry.sheet)} 行)`;
-}
-
 export function indexSheetsByName_ACU(
   data: TableDataObject_ACU,
   label: string,
@@ -607,7 +616,10 @@ export function indexSheetsByName_ACU(
     }
     const existing = entries.get(canonicalName);
     if (existing) {
-      blockers.push(`${label}表名规范化重复：${describeSheetForDiagnostic_ACU(existing)}与${describeSheetForDiagnostic_ACU({ key, sheet })}规范化后同名「${canonicalName}」，同一逻辑表被两个 sheetKey 同时持有。${SHEET_KEY_CONFUSABLE_HINT_ACU}。`);
+      blockers.push(`${label}：` + formatSheetIdentityFailure_ACU('target_alias_ambiguous', sheet.name || key, [
+        { key: existing.key, name: existing.sheet.name },
+        { key, name: sheet.name },
+      ]));
       continue;
     }
     entries.set(canonicalName, { key, sheet });
@@ -638,7 +650,10 @@ function validateTableAliasDeclarations_ACU(
         continue;
       }
       if (owner.key !== entry.key) {
-        blockers.push(`${label}表别名规范化重复：${describeSheetForDiagnostic_ACU(owner)}与${describeSheetForDiagnostic_ACU(entry)}都声明了「${String(identity).trim()}」。${SHEET_KEY_CONFUSABLE_HINT_ACU}。`);
+        blockers.push(`${label}：` + formatSheetIdentityFailure_ACU('target_alias_ambiguous', String(identity).trim(), [
+          { key: owner.key, name: owner.sheet.name },
+          { key: entry.key, name: entry.sheet.name },
+        ]));
       }
     }
   }
