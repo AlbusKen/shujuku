@@ -492,6 +492,38 @@ describe('L1 配置副本重建', () => {
     expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'settings_loading' });
     expect(ns[key]).toBeUndefined();
   });
+  it.each([STORAGE_KEY_GLOBAL_META_ACU, profile])('4b 抢救的 %s 不能当作酒馆中已存在，不能跳过服务器核对', async key => {
+    const { ns, idb } = prepare();
+    idb.data.set(key, ns[key]);
+    delete ns[key];
+    const original = { ...ns };
+    await start();
+    await confirm();
+    expect(idb.data.has(key)).toBe(true);
+    expect(ns).toEqual(original);
+    expect(saveSettings_ACU()).toMatchObject({ saved: false, code: 'settings_loading' });
+    expect(ns).toEqual(original);
+  });
+  it.each([
+    [STORAGE_KEY_GLOBAL_META_ACU, '{"isolationCodeList":false}'], [profile, '[]'],
+    [template, 'not-json'], [STORAGE_KEY_TEMPLATE_PRESETS_ACU, '{"presets":false}'],
+  ])('校验不通过的 %s 不允许自动重建', async (key, raw) => {
+    const { ns, idb } = prepare();
+    ns[key] = raw;
+    await start();
+    expect(idb.deleted).toEqual([]);
+    expect(ns[key]).toBe(raw);
+    expect(confirmRepair).toHaveBeenCalledOnce();
+  });
+  it('已列出可以保留的内容，在确认时列键失败仍要保留', async () => {
+    const { ns, idb } = prepare();
+    delete ns[template];
+    await start();
+    idb.failKeys = true;
+    await confirm();
+    expect(idb.data.get(template)).toBe(VALID_TEMPLATE_A);
+    expect(TABLE_TEMPLATE_ACU).toContain('用户真实模板A');
+  });
   it('5 只有本地有的不可读键也需要确认', async () => {
     const { idb } = prepare();
     idb.data.set(STORAGE_KEY_CUSTOM_TEMPLATE_ACU, 'secret');
@@ -539,11 +571,28 @@ describe('L1 配置副本重建', () => {
     loadSettings_ACU();
     settings_ACU.apiPresets.push({ name: '重建期间新增' });
     expect(saveSettings_ACU().saved).toBe(true);
+    expect(getNoticeHubSnapshot_ACU().notices.some(n => n.text.includes('暂不可用'))).toBe(false);
     idb.finishDelete!();
     await loading;
     await settingsServiceModule.retrySettingsLoadAfterIdbFailure_ACU();
     expect(idb.data.get(profile)).toContain('重建期间新增');
     expect(idb.data.get(profile)).toBe(ns[profile]);
+  });
+  it('blocked 后的再次保存不排队等待，原删除迟到成功仍回填最新设置', async () => {
+    const { ns, idb } = prepare();
+    idb.deleteMode = 'blocked';
+    await start();
+    await runNoticeTaskAction_ACU(task().id);
+    expect(task().detail).toContain('关闭其他酒馆页面');
+    settings_ACU.apiPresets.push({ name: '等待期间新预设' });
+    expect(saveSettings_ACU().saved).toBe(true);
+    await settingsServiceModule.retrySettingsLoadAfterIdbFailure_ACU();
+    expect(idb.deleted).toHaveLength(1);
+    idb.finishDelete!();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(idb.data.get(profile)).toBe(ns[profile]);
+    expect(idb.data.get(profile)).toContain('等待期间新预设');
+    expect(getNoticeHubSnapshot_ACU().tasks.filter(t => t.action?.label === '处理')).toEqual([]);
   });
 });
 
