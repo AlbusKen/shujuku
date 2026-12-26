@@ -6,6 +6,7 @@ import { parseDDLColumnNames, parseDDLTableName } from '../../src/data/sqlite/sc
 import { purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
 import { disposeStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
 import { executeCardUpdateCore_ACU, orchestrateManualUpdate_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
+import { getSortedSheetKeys_ACU } from '../../src/service/template/chat-scope';
 import { applyChatTemplateSnapshotWithReconciliation_ACU } from '../../src/service/template/template-preset-service';
 import { useVisualizerConfigEditing } from '../../src/presentation-v2/composables/visualizer/useVisualizerConfigEditing';
 import { useVisualizerData } from '../../src/presentation-v2/composables/visualizer/useVisualizerData';
@@ -197,26 +198,69 @@ describe.each(['native', 'sqlite'] as const)('编辑器改名再新建同名表 
     expect(summarize(await replay())).toEqual(expected);
   });
 
-  it('重填从改名前的楼层开始，仅重填 B，不丢新 A 的行', async () => {
-    const { original, added } = await renameAndAdd(false);
-    await appendRows([original, added]);
+  async function refill(keys: string[]) {
     await refresh();
-    const ddl = (await replay())[original].sourceData.ddl;
-    const statement = mode === 'sqlite'
-      ? `INSERT INTO ${parseDDLTableName(ddl)} (${parseDDLColumnNames(ddl).join(', ')}) VALUES (1, 'B', '重填');`
-      : 'insertRow(0, {"0":"B","1":"重填"})';
-    host.respond.mockResolvedValue(`<tableEdit><!--\n${statement}\n--></tableEdit>`);
+    const data = await replay();
+    const order = getSortedSheetKeys_ACU(data);
+    const statements = keys.map(key => {
+      const { sourceData: { ddl }, name } = data[key];
+      return mode === 'sqlite'
+        ? `INSERT INTO ${parseDDLTableName(ddl)} (${parseDDLColumnNames(ddl).join(', ')}) VALUES (1, '${name}', '重填');`
+        : `insertRow(${order.indexOf(key)}, {"0":"${name}","1":"重填"})`;
+    });
+    host.respond.mockResolvedValue(`<tableEdit><!--\n${statements.join('\n')}\n--></tableEdit>`);
     const loaded = await reloadStorageProvider();
     expect(loaded.ok, loaded.error).toBe(true);
-    const result = await orchestrateManualUpdate_ACU([original], (indices, update, options) =>
+    const result = await orchestrateManualUpdate_ACU(keys, (indices, update, options) =>
       processUpdatesBatch_ACU(indices, update, options, (messages, index, kind, silent, keys, request, progress, abort) =>
         executeCardUpdateCore_ACU(messages, index, false, kind, silent, keys, request, abort ?? new AbortController(), progress)),
     refresh, { clearBeforeUpdate: true });
     expect(result.success, result.error).toBe(true);
     expect(host.respond).toHaveBeenCalled();
+  }
+
+  it('重填从改名前的楼层开始，仅重填 B，不丢新 A 的行', async () => {
+    const { original, added } = await renameAndAdd(false);
+    await appendRows([original, added]);
+    await refill([original]);
     expect(summarize(await replay())).toEqual({
       [original]: { name: 'B', rows: [['1', 'B', '重填']] },
       [added]: { name: 'A', rows: [['1', 'A', '新行']] },
     });
+  });
+
+  it.each(['可见', '隐藏'])('仅重填新 A，%s的 B 保留改名前后的行', async visibility => {
+    const { original, added } = await renameAndAdd(false);
+    const template = await replay();
+    template[original].content.splice(1);
+    await appendRows([original, added]);
+    if (visibility === '隐藏') {
+      await switchTemplate({ mate: template.mate, [added]: template[added] });
+      expect(summarize(await replay())).toEqual({ [added]: { name: 'A', rows: [['1', 'A', '新行']] } });
+    }
+    await refill([added]);
+    if (visibility === '隐藏') await switchTemplate(template);
+    expect(summarize(await replay())).toEqual({
+      [original]: { name: 'B', rows: [oldRow, ['2', 'B', '新行']] },
+      [added]: { name: 'A', rows: [['1', 'A', '重填']] },
+    });
+  });
+
+  it('同时重填两表，分别得到新内容', async () => {
+    const { original, added } = await renameAndAdd(false);
+    await appendRows([original, added]);
+    await refill([original, added]);
+    expect(summarize(await replay())).toEqual({
+      [original]: { name: 'B', rows: [['1', 'B', '重填']] },
+      [added]: { name: 'A', rows: [['1', 'A', '重填']] },
+    });
+  });
+
+  it('编辑器删除 B 并保存，不影响 A 的行', async () => {
+    const { original, added } = await renameAndAdd(false);
+    await appendRows([original, added]);
+    useVisualizerStore().deleteSheet(original);
+    await save();
+    expect(summarize(await replay())).toEqual({ [added]: { name: 'A', rows: [['1', 'A', '新行']] } });
   });
 });
