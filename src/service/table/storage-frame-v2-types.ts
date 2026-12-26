@@ -293,6 +293,12 @@ export interface TableSheetCheckpointV2_ACU {
    * 记录休眠前活跃的模板预设名。展示性可选字段，回放与校验不依赖它。
    */
   hideSourcePresetName?: string;
+  /**
+   * 单次模板提交批次标识：由 commitCurrentFloorTemplateChanges_ACU 为本次提交的各条单表
+   * timeline checkpoint（含 hide）统一生成。仅携带相同非空标记的记录视作同一批次；
+   * 缺失该可选字段的旧版记录一律按逐条归并语义回放，不提升存储版本，不改写旧历史。
+   */
+  commitBatchId?: string;
   timeline?: TableSheetIntroductionTimelineV2_ACU | TableSheetRebaseTimelineV2_ACU | TableSheetRevealTimelineV2_ACU | TableSheetHideTimelineV2_ACU;
 }
 

@@ -400,6 +400,13 @@ function generateEntryId_ACU(): string {
   return `v2_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+let nextCommitBatchSeq_ACU = 0;
+
+function generateCommitBatchId_ACU(): string {
+  nextCommitBatchSeq_ACU += 1;
+  return `v2b_${Date.now().toString(36)}_${nextCommitBatchSeq_ACU.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function buildCommitRevision_ACU(seq: number | 'checkpoint', entryId: string): string {
   return `${seq}:${entryId}`;
 }
@@ -5817,6 +5824,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     }
     const activeReplayState = activeReplay.data;
     const checkpoints: TableSheetCheckpointV2_ACU[] = [];
+    const commitBatchId = generateCommitBatchId_ACU();
     const currentAiFloor = countAiFloor_ACU(chat, target.index);
     const scheduleSummaryBySheet = sanitizeScheduleSummaryMapV2_ACU(
       collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: target.index }),
@@ -5958,6 +5966,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         kind: 'sheet_full',
         createdAt,
         reason: 'schema_change',
+        commitBatchId,
         sheetKey: change.sheetKey,
         data: introductionSheets.get(change.sheetKey)!,
         ...(scheduleSummary ? { scheduleSummary: deepClone_ACU(scheduleSummary) } : {}),
@@ -6069,6 +6078,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         kind: 'sheet_full',
         createdAt,
         reason: 'schema_change',
+        commitBatchId,
         sheetKey,
         data: effectiveRevealData,
         ...(scheduleSummary ? { scheduleSummary: deepClone_ACU(scheduleSummary) } : {}),
@@ -6100,6 +6110,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         kind: 'sheet_full',
         createdAt,
         reason: 'schema_change',
+        commitBatchId,
         sheetKey: change.sheetKey,
         data: rebaseSheets.get(change.sheetKey)!,
         ...(scheduleSummary ? { scheduleSummary: deepClone_ACU(scheduleSummary) } : {}),
@@ -6152,6 +6163,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         kind: 'sheet_full',
         createdAt,
         reason: 'schema_change',
+        commitBatchId,
         sheetKey,
         data: hideSource.sheetData,
         ...(scheduleSummary ? { scheduleSummary: deepClone_ACU(scheduleSummary) } : {}),

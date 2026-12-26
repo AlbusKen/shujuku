@@ -2051,11 +2051,11 @@ export interface CommitBatchIdentityContext_ACU {
 }
 
 /**
- * 同一次提交写入的一批模板结构记录（同帧、createdAt 与 afterSeq 相同、带 timeline、
+ * 同一次提交写入的一批模板结构记录（携带相同非空 commitBatchId、带 timeline、
  * reason 为 schema_change）：统一推导本批写完后的身份上下文。
- * 回放、生命周期推导和坏记录扫描共用此函数，避免按序应用批内前一条时误用另一张表
- * 尚未清掉的旧名或旧别名将其归并，也避免同批表复用历史数据时把属于本批其他表的旧名
- * 再次合并回 tableAliases。
+ * 缺失 commitBatchId 的旧版记录一律返回 undefined，沿用旧版逐条归并语义；
+ * 不再依赖 createdAt 判定批次，同一毫秒内的两次独立提交互不串批。
+ * 回放、生命周期推导和坏记录扫描共用此函数。
  */
 export function resolveCommitBatchIdentityContext_ACU(
   checkpoints: readonly TableSheetCheckpointV2_ACU[],
@@ -2063,35 +2063,30 @@ export function resolveCommitBatchIdentityContext_ACU(
   identity?: ReplayIdentityMergeContext_ACU | null,
 ): CommitBatchIdentityContext_ACU | undefined {
   const current = checkpoints[currentIndex];
+  const batchId = typeof current?.commitBatchId === 'string' ? current.commitBatchId.trim() : '';
   if (!current
+    || !batchId
     || current.timeline === undefined
-    || current.reason !== 'schema_change'
-    || typeof current.createdAt !== 'number'
-    || !Number.isFinite(current.createdAt)
-    || typeof current.timeline.afterSeq !== 'number') {
+    || current.reason !== 'schema_change') {
     return undefined;
   }
   const isSameBatch = (cp: TableSheetCheckpointV2_ACU | undefined): boolean => Boolean(
     cp
     && cp.timeline !== undefined
     && cp.reason === 'schema_change'
-    && cp.createdAt === current.createdAt
-    && cp.timeline.afterSeq === current.timeline!.afterSeq,
+    && typeof cp.commitBatchId === 'string'
+    && cp.commitBatchId.trim() === batchId,
   );
-  let batchStart = currentIndex;
-  while (batchStart > 0 && isSameBatch(checkpoints[batchStart - 1])) batchStart -= 1;
-  let batchEnd = currentIndex;
-  while (batchEnd + 1 < checkpoints.length && isSameBatch(checkpoints[batchEnd + 1])) batchEnd += 1;
-  if (batchStart === batchEnd) return undefined;
 
   const currentCanonicalKey = identity ? redirectReplaySheetKey_ACU(identity, current.sheetKey) : current.sheetKey;
   const currentCanonicalName = canonicalizeDisplayName_ACU(current.data?.name);
   const upcomingIdentities = new Map<string, Sheet_ACU>();
   const batchOtherIdentityNames = new Set<string>();
 
-  for (let index = batchStart; index <= batchEnd; index += 1) {
+  for (let index = 0; index < checkpoints.length; index += 1) {
     if (index === currentIndex) continue;
     const peer = checkpoints[index];
+    if (!isSameBatch(peer)) continue;
     if (!peer || peer.timeline?.kind === 'sheet_hide') continue;
     if (!peer.data || typeof peer.data !== 'object' || Array.isArray(peer.data)) continue;
     const peerCanonicalKey = identity ? redirectReplaySheetKey_ACU(identity, peer.sheetKey) : peer.sheetKey;
