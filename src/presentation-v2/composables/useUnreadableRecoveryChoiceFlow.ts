@@ -42,11 +42,16 @@ export interface RunUnreadableRecoveryChoiceFlowOptions_ACU {
   precomputedPlan?: V2UnreadableRecoveryChoicePlan_ACU | null;
   /** 是否直接通过 dialog/toast 反馈结果（默认 true）。 */
   showOutcomeFeedback?: boolean;
+  /** 可选：任务手动停止信号；已停止时不得再弹窗或提交尚未提交的历史改写。 */
+  abortSignal?: AbortSignal;
+  /** 可选：附加停止判据（如手动填表的全局停止标志）；返回 true 时不得再提交历史改写。 */
+  shouldAbortBeforeCommit?: () => boolean;
   dialogStore?: ReturnType<typeof useDialogStore>;
   toastStore?: ReturnType<typeof useToastStore>;
 }
 
 export type UnreadableRecoveryChoiceFlowStoppedOutcome_ACU =
+  | 'aborted'
   | 'stale_changed'
   | 'scope_switched'
   | 'rewrite_budget_exhausted'
@@ -369,6 +374,17 @@ export async function runUnreadableRecoveryChoiceFlow_ACU(
       ? (currentJsonTableData_ACU as TableDataObject_ACU)
       : null);
 
+  const isAborted = (): boolean => Boolean(options.abortSignal?.aborted || options.shouldAbortBeforeCommit?.());
+
+  if (isAborted()) {
+    return {
+      status: 'stopped',
+      outcome: 'aborted',
+      committedToOriginalChat: false,
+      error: `已停止「${options.actionText}」，未写入任何数据。`,
+    };
+  }
+
   if (options.rewriteState.rewriteUsed) {
     const error = '本次操作已改写过一次历史，不再重复改写。';
     if (showFeedback) {
@@ -384,6 +400,7 @@ export async function runUnreadableRecoveryChoiceFlow_ACU(
     return { status: 'stopped', outcome: 'rewrite_budget_exhausted', committedToOriginalChat: true, error };
   }
 
+  let feedbackAttempted = false;
   try {
     // 动态导入：既遵循界面层 -> 服务层单向依赖，又确保局部 mock replay 的单测不会被未用到的导出阻断，异常走 error_fallback。
     const scanMod = await import('../../service/table/v2-partial-recovery-scan');
@@ -416,7 +433,24 @@ export async function runUnreadableRecoveryChoiceFlow_ACU(
       return { status: 'not_needed' };
     }
 
+    if (isAborted()) {
+      return {
+        status: 'stopped',
+        outcome: 'aborted',
+        committedToOriginalChat: false,
+        error: `已停止「${options.actionText}」，未写入任何数据。`,
+      };
+    }
+
     const selection = await promptSelectionForPlan_ACU(plan, dialogStore, options.scopeBefore);
+    if (isAborted()) {
+      return {
+        status: 'stopped',
+        outcome: 'aborted',
+        committedToOriginalChat: false,
+        error: `已停止「${options.actionText}」，未写入任何数据。`,
+      };
+    }
     if (selection === 'scope_switched') {
       const error = `等待选择期间已切换聊天，已取消「${options.actionText}」（未写入当前聊天）。`;
       if (showFeedback) {
@@ -426,6 +460,15 @@ export async function runUnreadableRecoveryChoiceFlow_ACU(
     }
     if (selection.kind === 'cancel') {
       return { status: 'cancelled' };
+    }
+
+    if (isAborted()) {
+      return {
+        status: 'stopped',
+        outcome: 'aborted',
+        committedToOriginalChat: false,
+        error: `已停止「${options.actionText}」，未写入任何数据。`,
+      };
     }
 
     const execResult = await scanMod.executeUnreadableRecoveryChoice_ACU(plan, selection, {
@@ -451,6 +494,7 @@ export async function runUnreadableRecoveryChoiceFlow_ACU(
         || execResult.outcome === 'post_recheck_failed'
         || execResult.outcome === 'rewrite_budget_exhausted');
     if (showFeedback) {
+      feedbackAttempted = true;
       await presentStoppedOutcomeFeedback_ACU({
         outcome: execResult.outcome,
         committedToOriginalChat,
@@ -468,6 +512,39 @@ export async function runUnreadableRecoveryChoiceFlow_ACU(
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error || '未知错误');
+    if (options.rewriteState.rewriteUsed) {
+      logError_ACU('[K3B] 读不出恢复选择在历史已保存后发生异常:', error);
+      const committedError = `选择结果已保存到聊天记录并留有备份，但后续处理发生异常（${message}）。已停止「${options.actionText}」，请重新加载当前聊天核对数据后再试。`;
+      if (showFeedback) {
+        try {
+          if (!chatOperationScopeMatches_ACU(options.scopeBefore)) {
+            toastStore.warning(
+              `原聊天的处理结果已保存，但期间已切换聊天或发生异常，已停止「${options.actionText}」（未写入当前聊天）。`,
+              { muteable: false, durationMs: 6000 },
+            );
+          } else if (feedbackAttempted) {
+            toastStore.error(committedError, { muteable: false, durationMs: 6000 });
+          } else {
+            await presentStoppedOutcomeFeedback_ACU({
+              outcome: 'committed_postcondition_failed',
+              committedToOriginalChat: true,
+              error: committedError,
+              actionText: options.actionText,
+              dialogStore,
+              toastStore,
+            });
+          }
+        } catch (feedbackError) {
+          logError_ACU('[K3B] 已保存后异常反馈展示失败:', feedbackError);
+        }
+      }
+      return {
+        status: 'stopped',
+        outcome: 'committed_postcondition_failed',
+        committedToOriginalChat: true,
+        error: committedError,
+      };
+    }
     logError_ACU('[K3B] 读不出恢复选择流程异常，退回既有受阻提示:', error);
     return { status: 'error_fallback', error: message };
   }

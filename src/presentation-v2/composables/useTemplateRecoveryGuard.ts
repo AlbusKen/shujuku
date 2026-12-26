@@ -45,7 +45,7 @@ export {
   type V2HistoryRewriteState_ACU,
 };
 
-export type TemplateRecoveryGuardAction_ACU = 'save-template' | 'switch-template' | 'manual-catch-up';
+export type TemplateRecoveryGuardAction_ACU = 'save-template' | 'switch-template' | 'manual-catch-up' | 'manual-update';
 
 export interface TemplateRecoveryGuardResult_ACU {
   success: boolean;
@@ -64,6 +64,7 @@ export interface InPlaceV2RecoveryConfirmPayload_ACU {
 function getActionDisplayName_ACU(action: TemplateRecoveryGuardAction_ACU): string {
   if (action === 'save-template') return '保存当前聊天模板';
   if (action === 'manual-catch-up') return '手动追平';
+  if (action === 'manual-update') return '手动填表';
   return '切换当前聊天模板';
 }
 
@@ -481,6 +482,48 @@ export async function ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
       fallbackError: validationError,
       affectedSheetKeys: validationAffectedKeys,
     });
+  }
+
+  // 只剩旧备份时必须经由统一三选一流程（还原旧备份 / 全部从空白开始 / 取消），不得退化为二选一 confirm。
+  if (summary.status === 'recoverable_from_recovery_backup') {
+    const runtimeForLabel = resolveRuntimeTableDataForArchiveGuard_ACU(options?.runtimeTableData);
+    const mergedExtraData = {
+      ...runtimeForLabel,
+      ...(guideData && typeof guideData === 'object' ? guideData : {}),
+    };
+    const choiceResult = await runUnreadableRecoveryChoiceFlow_ACU({
+      actionText,
+      isolationKey: scopeBefore.isolationKey,
+      scopeBefore,
+      rewriteState,
+      runtimeTableData: runtimeForLabel,
+      extraTableData: mergedExtraData,
+      templateSheetDefinitions: extractTemplateSheetDefinitionsForChoice_ACU(guideData, runtimeForLabel),
+      showOutcomeFeedback: true,
+      dialogStore,
+      toastStore: toast,
+    });
+    if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+      return notifyScopeSwitched(
+        choiceResult.status === 'committed'
+        || (choiceResult.status === 'stopped' && choiceResult.committedToOriginalChat),
+      );
+    }
+    if (choiceResult.status === 'committed') {
+      return { success: true, dataWasReset: choiceResult.dataWasReset };
+    }
+    if (choiceResult.status === 'cancelled' || choiceResult.status === 'stopped') {
+      return { success: false, dataWasReset: false };
+    }
+    await dialogStore.confirm({
+      title: `无法安全执行${actionText}`,
+      message: `检测到当前表格为空且留有旧备份，但选择流程未能继续（${choiceResult.status === 'error_fallback' ? choiceResult.error : (summary.message || '状态已变化')}），已停止「${actionText}」且未改动原记录。\n建议：请先到「数据管理」页点击「导出原始数据帧备份」保留现场。`,
+      dangerMessage: '原记录已完整保留，未执行写入。',
+      confirmLabel: '知道了',
+      cancelLabel: '关闭',
+      confirmVariant: 'primary',
+    });
+    return { success: false, dataWasReset: false };
   }
 
   const needsConfirmation = requiresUserConfirmationForInPlaceV2Recovery_ACU(summary);
