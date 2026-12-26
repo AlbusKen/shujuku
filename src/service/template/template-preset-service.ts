@@ -28,6 +28,7 @@ import {
     validateImportedTemplateObject_ACU,
 } from './template-import-validator';
 import { prepareStableSheetIdentities_ACU } from '../../shared/sheet-identity';
+import { FOLLOW_GLOBAL_REASON_ACU, GLOBAL_SWITCH_REASON_ACU, peekExplicitGlobalGuide_ACU } from './chat-scope/chat-scope-global';
 import { redirectSheetKeysInData_ACU } from '../../shared/sheet-identity-merge';
 import { reconcileChatTemplate_ACU } from './chat-template-reconciler';
 import { commitCurrentFloorTemplateChanges_ACU, commitCurrentFloorTemplateScopeOnly_ACU, isHistoryBlockEligibleForCurrentTableArchive_ACU, type V2HistoryBlockDetail_ACU } from '../table/storage-frame-v2-persist';
@@ -268,7 +269,9 @@ export function normalizeTemplateOperationScope_ACU(scope: string) {
 }
 
 export function normalizeTemplateForPresetSave_ACU() {
-    const obj = parseTableTemplateJson_ACU({ stripSeedRows: false });
+    const obj = peekExplicitGlobalGuide_ACU()
+        ? getGlobalTemplateSnapshotForCurrentProfile_ACU()?.templateObj
+        : parseTableTemplateJson_ACU({ stripSeedRows: false });
     if (!obj || typeof obj !== 'object') return null;
     try {
         const sheetKeys = Object.keys(obj).filter(k => k.startsWith('sheet_'));
@@ -590,7 +593,7 @@ export async function persistTemplateScopeSelectionState_ACU(presetName: string,
  * inherit_global 分支——那条路会顺带清除协调刚写入的聊天指导表。
  * saveChatToHost 失败只降级为警告：容器已在内存更新，将随下次保存落盘。
  */
-async function flipCurrentChatScopeToInheritGlobal_ACU(reason: string): Promise<void> {
+async function flipCurrentChatScopeToInheritGlobal_ACU(reason: typeof FOLLOW_GLOBAL_REASON_ACU | typeof GLOBAL_SWITCH_REASON_ACU): Promise<void> {
     setCurrentChatTemplateScopeState_ACU({ mode: 'inherit_global' }, {
         isolationKey: normalizeTemplateScopeIsolationKey_ACU(getCurrentIsolationKey_ACU()),
         reason,
@@ -736,7 +739,7 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
     }
     if (reconciledForGlobalSwitch) {
         // 协调提交写了 chat_override；全局切换语义下当前聊天仍应跟随全局。
-        await flipCurrentChatScopeToInheritGlobal_ACU('template_scope_global_switch_reconcile');
+        await flipCurrentChatScopeToInheritGlobal_ACU(GLOBAL_SWITCH_REASON_ACU);
         if (!chatOperationScopeMatches_ACU(operationScope)) {
             // 全局模板已在切聊前落盘，同步全局预设名以保持全局配置一致（不改动新聊天任何状态）。
             const persistedAfterSwitch = await persistTemplateScopeSelectionState_ACU(normalizedPresetName, {
@@ -1857,7 +1860,7 @@ export async function followGlobalTemplateForCurrentChat_ACU({
         };
     }
 
-    await flipCurrentChatScopeToInheritGlobal_ACU('template_scope_follow_global');
+    await flipCurrentChatScopeToInheritGlobal_ACU(FOLLOW_GLOBAL_REASON_ACU);
     if (!chatOperationScopeMatches_ACU(operationScope)) {
         return {
             saved: false,

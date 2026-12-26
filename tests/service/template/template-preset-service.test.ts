@@ -65,6 +65,7 @@ vi.mock('../../../src/data/gateways/chat-gateway', () => ({
 }));
 vi.mock('../../../src/data/storage/chat-history', () => ({
   getActiveChatStorageIdentity_ACU: vi.fn(() => 'chat-a'),
+  peekChatSheetGuideContainer_ACU: vi.fn(() => null),
 }));
 
 vi.mock('../../../src/service/template/chat-scope', () => ({

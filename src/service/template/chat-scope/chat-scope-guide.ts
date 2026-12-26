@@ -19,6 +19,8 @@ import { ensureExportConfigDefaults_ACU, ensureGlobalInjectionConfigDefaults_ACU
 import { readIsolatedTagData_ACU, readLegacyIndependentData_ACU, readLegacyStandardData_ACU, readLegacySummaryData_ACU, isLegacyMatchForIsolation_ACU } from '../../../data/repositories/chat-message-data-repo';
 import { normalizeChatScopedConfigSource_ACU, normalizeGuideData_ACU, assertReadableSheetSource_ACU, parseReadableSheetSource_ACU } from './chat-scope-base';
 import { normalizeSheetGuideRowIds_ACU } from './sheet-guide-row-id-normalizer';
+import { isExplicitGlobalGuide_ACU } from './chat-scope-global';
+import { getEffectiveGlobalTemplateForChat_ACU } from './chat-scope-global-template';
 // 循环 import — 运行时安全
 import { normalizeTemplateScopeMode_ACU, normalizeTemplateScopeIsolationKey_ACU, sanitizeTemplateSnapshotForChat_ACU, getCurrentChatTemplateScopeState_ACU, setCurrentChatTemplateScopeState_ACU, buildChatTemplateScopeStateFromCurrent_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, normalizeChatTemplateScopeState_ACU } from './chat-scope-template';
 import { getSortedSheetKeys_ACU } from './chat-scope-sheet';
@@ -308,6 +310,7 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
                   && !['inherit_global', 'chat_override', 'preset_link'].includes(legacySlot.templateScopeMode))) {
           throw new Error('只读旧 guide 槽位或作用域损坏，禁止回退其它模板。');
       }
+      if (isExplicitGlobalGuide_ACU(legacySlot)) return null;
       const hasExplicitLegacyScopeMode = typeof legacySlot?.templateScopeMode === 'string' && legacySlot.templateScopeMode.trim() !== '';
       const legacySlotMode = hasExplicitLegacyScopeMode
           ? normalizeTemplateScopeMode_ACU(legacySlot.templateScopeMode)
@@ -369,7 +372,8 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
   // setter 把数据写进 guide 容器（container.tags[key]），只有 shouldSyncTemplateScope
   // 为真时才同步 template scope；而本 getter 读的是 template scope 的 guideData，
   // inherit_global 下 getCurrentChatTemplateScopeState_ACU 返回 null
-  // （chat-scope-template.ts:423-425），因此会一路回退到全局模板快照。
+  // 因此会回退到全局模板快照。明确跟随时只借用指引容器里的聊天表身份，
+  // 不读取它的表结构、参数或种子行作为全局模板的替代品。
   //
   // 结构真相不依赖这条读回路径：填表基底优先取 V2 checkpoint 回放，
   // guide 仅在无 checkpoint 时充当结构源（buildBatchMergeBase_ACU 的分支顺序，
@@ -413,7 +417,9 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           }
       }
 
-      const globalSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: !!snapshot });
+      const globalSnapshot = getEffectiveGlobalTemplateForChat_ACU(
+          getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: !!snapshot }), { chat, isolationKey: normalizedKey },
+      );
       const globalGuideData = buildChatSheetGuideDataFromTemplateObj_ACU(globalSnapshot?.templateObj, { stripSeedRows: false });
       const normalizedGlobalGuideData = normalizeGuideRowIdentitiesForUse_ACU(globalGuideData);
       if (normalizedGlobalGuideData && Object.keys(normalizedGlobalGuideData).some(k => k.startsWith('sheet_'))) {
@@ -444,12 +450,15 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       const container: Record<string, any> = getChatSheetGuideContainer_ACU(chat) || { version: CHAT_SHEET_GUIDE_VERSION_ACU, tags: {} as Record<string, any> };
       if (!container.tags || typeof container.tags !== 'object') container.tags = {} as Record<string, any>;
       container.version = CHAT_SHEET_GUIDE_VERSION_ACU;
-      container.tags[normalizedKey] = {
-          data: normalized,
-          updatedAt,
-          reason: String(reason || ''),
-          templateScopeMode: shouldSyncTemplateScope ? 'chat_override' : 'inherit_global',
-      };
+      const previous = container.tags[normalizedKey];
+      container.tags[normalizedKey] = !shouldSyncTemplateScope && isExplicitGlobalGuide_ACU(previous)
+          ? { ...previous, data: normalized, updatedAt }
+          : {
+              data: normalized,
+              updatedAt,
+              reason: String(reason || ''),
+              templateScopeMode: shouldSyncTemplateScope ? 'chat_override' : 'inherit_global',
+          };
       setChatSheetGuideContainer_ACU(chat, container);
       if (shouldSyncTemplateScope) {
           const fallbackTemplateSource = existingTemplateScopeState?.templateStr || materializeDataFromSheetGuide_ACU(normalized, { includeSeedRows: true });
@@ -498,11 +507,11 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
 
   function getTemplateObjForSeedRows_ACU() {
       try {
-          const snapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
+          const snapshot = getEffectiveGlobalTemplateForChat_ACU(getGlobalTemplateSnapshotForCurrentProfile_ACU());
           if (snapshot?.templateStr && _seedRowsTemplateCacheStr_ACU === snapshot.templateStr && _seedRowsTemplateCacheObj_ACU) return _seedRowsTemplateCacheObj_ACU;
           if (snapshot?.templateObj) {
               _seedRowsTemplateCacheStr_ACU = snapshot.templateStr || '';
-              _seedRowsTemplateCacheObj_ACU = JSON.parse(JSON.stringify(snapshot.templateObj));
+              _seedRowsTemplateCacheObj_ACU = snapshot.templateObj;
               return _seedRowsTemplateCacheObj_ACU;
           }
           const obj = parseTableTemplateJson_ACU({ stripSeedRows: false });

@@ -24,6 +24,7 @@ import { normalizeChatScopedConfigSource_ACU, normalizeGuideData_ACU, parseReada
 import { migrateLegacyTemplateScopeForCurrentChat_ACU, clearChatSheetGuideDataForIsolationKey_ACU, getChatSheetGuideDataForIsolationKey_ACU, buildChatSheetGuideDataFromTemplateObj_ACU, setChatSheetGuideDataForIsolationKey_ACU } from './chat-scope-guide';
 import { sanitizeChatSheetsObject_ACU } from './chat-scope-sheet';
 import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
+import { isExplicitGlobalGuide_ACU, markGuideFollowingGlobal_ACU } from './chat-scope-global';
 
   export function normalizeTemplateScopeMode_ACU(mode: string) {
       if (mode === 'chat_override') return 'chat_override';
@@ -579,6 +580,10 @@ import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
 
       const hasPayload = Object.keys(container).some(key => key !== 'version');
       setChatScopedConfigContainer_ACU(chat, hasPayload ? container : null);
+      // 只有协调完成后的两种翻转需要保留指引身份；普通清除覆盖不改变旧行为。
+      if (isExplicitGlobalGuide_ACU({ templateScopeMode: normalizedState.mode, reason })) {
+          markGuideFollowingGlobal_ACU(chat, normalizedKey, reason);
+      }
 
       return getCurrentChatTemplateScopeState_ACU({ chat, isolationKey: normalizedKey });
   }

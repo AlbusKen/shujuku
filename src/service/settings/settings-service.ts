@@ -43,6 +43,7 @@ import { getCurrentCharSettings_ACU, getCurrentWorldbookConfig_ACU } from './set
 import { getCurrentCharacterScopeKey_ACU, resolveCurrentCharacterScope_ACU } from './character-scope';
 import { API_PROMPT_POST_PROCESSING_DEFAULT_ACU, API_REASONING_EFFORT_DEFAULT_ACU, reconcileApiBindingForCurrentChat_ACU } from './api-preset-service';
 import { getCurrentChatTemplateScopeState_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, migrateLegacyTemplateScopeForCurrentChat_ACU, normalizeTemplateScopeIsolationKey_ACU, sanitizeTemplateSnapshotForChat_ACU } from '../template/chat-scope';
+import { getEffectiveGlobalTemplateForChat_ACU } from '../template/chat-scope/chat-scope-global-template';
 import { deepMerge_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { hasQueuedNotice_ACU, notifyNoticeSettingsChanged_ACU, notify_ACU, removeQueuedNotice_ACU } from '../../shared/notice-hub';
 import { normalizeEditablePromptSegments_ACU } from '../agent/agent-prompt-template';
@@ -2395,9 +2396,9 @@ export   function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurre
       }
 
       if (!targetSnapshot?.templateStr) {
-          targetSnapshot = readOnly
-              ? getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true })
-              : getGlobalTemplateSnapshotForCurrentProfile_ACU();
+          targetSnapshot = getEffectiveGlobalTemplateForChat_ACU(
+              getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly }), { isolationKey: normalizedKey },
+          );
       }
       if (!targetSnapshot?.templateStr) return null;
 

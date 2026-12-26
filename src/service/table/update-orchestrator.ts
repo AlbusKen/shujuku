@@ -15,6 +15,7 @@ import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '..
 import { resolveManualUpdateBatchSize_ACU, resolveManualUpdateContextDepth_ACU } from './manual-update-settings';
 import { checkAutoMergeTrigger_ACU, prepareAutoMergeBatches_ACU, executeAutoMergeBatch_ACU, finalizeAutoMerge_ACU } from '../summary/merge-logic';
 import { ensureStableRowIdsForSheetContent_ACU, filterSheetKeysByTemplateScope_ACU, getChatSheetGuideDataForIsolationKey_ACU, getCurrentChatTemplateScopeState_ACU, getEffectiveSeedRowsForSheet_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, resolveTemplateScope_ACU, sanitizeTemplateSnapshotForChat_ACU, shouldUseInitialSeedRows_ACU } from '../template/chat-scope';
+import { getEffectiveGlobalTemplateForChat_ACU } from '../template/chat-scope/chat-scope-global-template';
 import type { TemplateScope_ACU } from '../template/chat-scope';
 import { closeChatSaveCoalescing_ACU, forceFlushChatSave_ACU, openChatSaveCoalescing_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { captureAiMessageSnapshot_ACU, TableFillTargetStaleError_ACU, type AiMessageSnapshot_ACU } from '../../data/gateways/chat-message-snapshot';
@@ -879,7 +880,7 @@ function buildTemplateScopeFromData_ACU(data: Record<string, any> | null | undef
 
 function resolveManualRefillTemplateData_ACU(chat: any[], isolationKey: string): Record<string, any> | null {
     const scopedState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey });
-    const globalSnapshot = scopedState ? null : getGlobalTemplateSnapshotForCurrentProfile_ACU();
+    const globalSnapshot = scopedState ? null : getEffectiveGlobalTemplateForChat_ACU(getGlobalTemplateSnapshotForCurrentProfile_ACU(), { chat, isolationKey });
     const effectiveTemplate = scopedState?.templateObj || scopedState?.templateStr
         || globalSnapshot?.templateObj || globalSnapshot?.templateStr;
     const snapshot = sanitizeTemplateSnapshotForChat_ACU(effectiveTemplate || null);
