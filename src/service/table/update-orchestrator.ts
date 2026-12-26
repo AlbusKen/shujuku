@@ -48,6 +48,7 @@ import {
   collectV2SchemaBoundaryIndices_ACU,
   commitStagedSheetsAtFullBoundaryAtomic_ACU,
   createTableFillStagingRunContext_ACU,
+  detectPreBoundaryCheckpointConflicts_ACU,
   planTableFillBoundaryStaging_ACU,
   publishVerifiedBoundaryHead_ACU,
   readOriginalFullFrameFingerprint_ACU,
@@ -705,6 +706,13 @@ async function settleStagedBoundaryAndPublish_ACU(
     signal?: AbortSignal,
     chatView?: TableFillChatView_ACU,
 ): Promise<SettleStagedBoundaryResult_ACU> {
+    const actuallyStagedSheetKeys = stagingRun.targetSheetKeys.filter(
+        sheetKey => Boolean(stagingRun.overlay.sheets[sheetKey]),
+    );
+    if (actuallyStagedSheetKeys.length === 0) {
+        await session?.discard();
+        return { ok: true };
+    }
     const commitResult = await commitStagedSheetsAtFullBoundaryAtomic_ACU(stagingRun.runId, {
         chatKey: stagingRun.chatKey,
         isolationKey: stagingRun.isolationKey,
@@ -712,7 +720,8 @@ async function settleStagedBoundaryAndPublish_ACU(
         originalFullFingerprint: stagingRun.originalFullFingerprint,
         templateFingerprint: stagingRun.templateFingerprint,
         stagedSnapshot: stagingRun.overlay.sheets,
-        targetSheetKeys: stagingRun.targetSheetKeys,
+        targetSheetKeys: actuallyStagedSheetKeys,
+        ...(stagingRun.preBoundaryBaseBySheet ? { preBoundaryBaseBySheet: stagingRun.preBoundaryBaseBySheet } : {}),
         signal,
         ...(chatView ? { chatView } : {}),
     });
@@ -2405,12 +2414,16 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         }
 
         if (options.commitMode === 'stage_only' && options.stagingSession) {
+            const bucketStagedSheetKeys = [...allTargetSheetKeySet]
+                .filter(sheetKey => sqlScopedKeys([sheetKey]).length > 0)
+                .sort();
             const staged = await options.stagingSession.applyBucket({
                 historicalBase: baseSnapshot,
                 saveTargetIndex: options.saveTargetIndex,
                 logicalTarget: options.logicalTarget,
                 updateMode: options.updateMode,
                 sqlTexts,
+                ...(bucketStagedSheetKeys.length > 0 ? { targetSheetKeys: bucketStagedSheetKeys } : {}),
                 sqlApplyScope: capturedSqlApplyScope,
             });
             if (staged.ok === false) {
@@ -2421,7 +2434,13 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     errorCategory: staged.errorCategory,
                 };
             }
-            return { success: true, modifiedKeys: [...options.stagingSession.getTargetOverlay().targetSheetKeys], tableData: staged.tableData as any };
+            return {
+                success: true,
+                modifiedKeys: bucketStagedSheetKeys.length > 0
+                    ? bucketStagedSheetKeys
+                    : [...options.stagingSession.getTargetOverlay().targetSheetKeys],
+                tableData: staged.tableData as any,
+            };
         }
 
         let preserveCurrentJsonOnFailure = false;
@@ -2724,12 +2743,14 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
     // 隔离候选不读取物理 frame/checkpoint，也不触发首轮初始化或宿主保存。
     // 与 SQL 分支共用 detached session，仅累积本次授权目标表的 overlay。
     if (options.commitMode === 'stage_only' && options.stagingSession) {
+        const bucketStagedSheetKeys = [...allTargetSheetKeySet].sort();
         const staged = await options.stagingSession.applyBucket({
             historicalBase: baseSnapshot,
             saveTargetIndex: options.saveTargetIndex,
             logicalTarget: options.logicalTarget,
             updateMode: options.updateMode,
             appliedTableData: workingTableData,
+            ...(bucketStagedSheetKeys.length > 0 ? { targetSheetKeys: bucketStagedSheetKeys } : {}),
         });
         if (staged.ok === false) {
             return {
@@ -3893,11 +3914,32 @@ export async function executeAutoFillStagingGroups_ACU(
     let stagingSession: TableFillStagingSession_ACU | null = null;
     let boundaryPlan: TableFillBoundaryStagingPlan_ACU | null = null;
 
-    // 冻结 run 级 staging scope（与手动追平同款：单 full 根复检、范围、目标表、模板指纹）。
+    // 冻结 run 级 staging scope（仅限定为在完整存档之前确有待填楼层的表，不把未在存档前填写的表纳入暂存）。
     const isolationKey = getCurrentIsolationKey_ACU();
     const chatKey = currentChatFileIdentifier_ACU;
     const allPendingIndices = [...new Set(normalizedGroups.flatMap(group => group.indices || []))].sort((a, b) => a - b);
-    const targetSheetKeys = [...new Set(normalizedGroups.flatMap(group => group.sheetKeys || []))].sort();
+    const firstPreIndexBySheetKey: Record<string, number> = {};
+    for (const group of normalizedGroups) {
+        const preIndices = (group.indices || []).filter(index => index < originalFullIndex).sort((a, b) => a - b);
+        if (preIndices.length === 0) continue;
+        const firstPre = preIndices[0];
+        for (const sheetKey of group.sheetKeys || []) {
+            if (firstPreIndexBySheetKey[sheetKey] === undefined || firstPre < firstPreIndexBySheetKey[sheetKey]) {
+                firstPreIndexBySheetKey[sheetKey] = firstPre;
+            }
+        }
+    }
+    const preBoundarySheetKeys = Object.keys(firstPreIndexBySheetKey).sort();
+    if (preBoundarySheetKeys.length === 0) {
+        return processGroupedRuntimeChunk_ACU(normalizedGroups, mode, {
+            abortController: options.abortController,
+            onProgress: options.onProgress,
+            respectGlobalStop: options.respectGlobalStop,
+                ...(chatView ? { chatView } : {}),
+            performanceRunId: options.performanceRunId,
+            performanceParentSpanId: options.performanceParentSpanId,
+        });
+    }
     const templateFingerprint = getTableDataFingerprint_ACU(parseTableTemplateJson_ACU({ stripSeedRows: true }) || {});
     try {
         boundaryPlan = planTableFillBoundaryStaging_ACU({
@@ -3905,7 +3947,7 @@ export async function executeAutoFillStagingGroups_ACU(
             runId: options.performanceRunId || `auto-fill-${Date.now()}`,  // 仅作作用域身份，不写任何持久化
             chatKey,
             isolationKey,
-            targetSheetKeys,
+            targetSheetKeys: preBoundarySheetKeys,
             templateFingerprint,
             messageIndices: allPendingIndices,
             fullCheckpointIndices: boundary?.fullCheckpointIndices || [],
@@ -3929,6 +3971,23 @@ export async function executeAutoFillStagingGroups_ACU(
             performanceParentSpanId: options.performanceParentSpanId,
         });
     }
+    const autoBoundaryConflictCheck = await detectPreBoundaryCheckpointConflicts_ACU({
+        chat: chatView?.chat ?? getChatArray_ACU(),
+        isolationKey: boundaryPlan.scope.isolationKey,
+        originalFullIndex,
+        firstPreIndexBySheetKey,
+    });
+    if (autoBoundaryConflictCheck.conflicts.length > 0) {
+        const conflictDesc = autoBoundaryConflictCheck.conflicts
+            .map(item => `「${item.sheetName}」（${item.sheetKey}，存档已有 ${item.liveBoundaryRowCount} 行、存档前基底 ${item.preBaseRowCount} 行）`)
+            .join('、');
+        return {
+            success: false,
+            failedGroups: normalizedGroups.map(group => group.key),
+            error: `跨完整存档自动填表已中止：${conflictDesc}在完整存档楼层（消息 #${originalFullIndex}）已存在存档前未包含的行数据，直接跨存档补填会覆盖既有行。原数据未改动。`,
+            committedBucketCount: 0,
+        };
+    }
     stagingRun = createTableFillStagingRunContext_ACU({
         runId: boundaryPlan.scope.runId,
         chatKey: boundaryPlan.scope.chatKey,
@@ -3941,6 +4000,9 @@ export async function executeAutoFillStagingGroups_ACU(
             originalFullIndex,
         ),
         templateFingerprint,
+        ...(autoBoundaryConflictCheck.preBoundaryBaseBySheet
+            ? { preBoundaryBaseBySheet: autoBoundaryConflictCheck.preBoundaryBaseBySheet }
+            : {}),
     });
     stagingSession = createTableFillStagingSession_ACU(stagingRun, chatView?.assertCurrent);
 
@@ -5625,6 +5687,12 @@ export async function orchestrateManualCatchUp_ACU(
     let boundaryPlan: TableFillBoundaryStagingPlan_ACU | null = null;
     let stagingRun: TableFillStagingRunContext_ACU | null = null;
     let stagingSession: TableFillStagingSession_ACU | null = null;
+    let pendingPreBoundaryStagingSetup: {
+        originalFullIndex: number;
+        isolationKey: string;
+        firstPreIndexBySheetKey: Record<string, number>;
+        templateFingerprint: string;
+    } | null = null;
     let boundaryCommitted = false;
 
     // 旧版“删除全部数据”会将 header-only reset checkpoint 留在原先较晚楼层。
@@ -6166,47 +6234,53 @@ export async function orchestrateManualCatchUp_ACU(
                     };
                 }
             }
-            // 冻结跨根 staging scope。checkpointMessageIndex 是唯一 full（多根已在
-            // ensureManualCatchUpAnchorBeforeTarget_ACU 内 blocked），作为 originalFullIndex。
+            // 冻结跨根 staging scope：仅限定为在完整存档之前确有待填楼层的表，
+            // 不把未在存档前填写的表纳入暂存或写 sheet_rebase。
+            const originalFullIndex = anchorPreflight.checkpointMessageIndex;
             const allPendingIndices = [...new Set(plan.waves.flatMap(wave => wave.messageIndices))].sort((left, right) => left - right);
+            const firstPreIndexBySheetKey: Record<string, number> = {};
+            for (const wave of plan.waves) {
+                const preIndices = wave.messageIndices.filter(index => index < originalFullIndex);
+                if (preIndices.length === 0) continue;
+                const firstPre = preIndices[0];
+                for (const sheetKey of wave.sheetKeys) {
+                    if (firstPreIndexBySheetKey[sheetKey] === undefined || firstPre < firstPreIndexBySheetKey[sheetKey]) {
+                        firstPreIndexBySheetKey[sheetKey] = firstPre;
+                    }
+                }
+            }
+            const preBoundarySheetKeys = Object.keys(firstPreIndexBySheetKey).sort();
             const templateFingerprint = getTableDataFingerprint_ACU(parseTableTemplateJson_ACU({ stripSeedRows: true }) || {});
-            try {
-                boundaryPlan = planTableFillBoundaryStaging_ACU({
-                    runKind: 'manual_catch_up',
-                    runId,
-                    chatKey: currentChatFileIdentifier_ACU,
+            if (preBoundarySheetKeys.length > 0) {
+                try {
+                    boundaryPlan = planTableFillBoundaryStaging_ACU({
+                        runKind: 'manual_catch_up',
+                        runId,
+                        chatKey: currentChatFileIdentifier_ACU,
+                        isolationKey,
+                        targetSheetKeys: preBoundarySheetKeys,
+                        templateFingerprint,
+                        messageIndices: allPendingIndices,
+                        fullCheckpointIndices: [originalFullIndex],
+                    });
+                } catch (error: any) {
+                    return {
+                        success: false,
+                        outcome: 'blocked',
+                        error: `跨 full checkpoint 追平规划失败：${error?.message || String(error)}`,
+                        catchUpPlan: plan,
+                        committedBucketCount: 0,
+                        dataCommitted: false,
+                        diagnosticCode: 'staging_plan_failed',
+                    };
+                }
+                pendingPreBoundaryStagingSetup = {
+                    originalFullIndex,
                     isolationKey,
-                    targetSheetKeys: selectedSheetKeys,
+                    firstPreIndexBySheetKey,
                     templateFingerprint,
-                    messageIndices: allPendingIndices,
-                    fullCheckpointIndices: [anchorPreflight.checkpointMessageIndex],
-                });
-            } catch (error: any) {
-                return {
-                    success: false,
-                    outcome: 'blocked',
-                    error: `跨 full checkpoint 追平规划失败：${error?.message || String(error)}`,
-                    catchUpPlan: plan,
-                    committedBucketCount: 0,
-                    dataCommitted: false,
-                    diagnosticCode: 'staging_plan_failed',
                 };
             }
-            stagingRun = createTableFillStagingRunContext_ACU({
-                runId,
-                chatKey: boundaryPlan.scope.chatKey,
-                isolationKey: boundaryPlan.scope.isolationKey,
-                targetSheetKeys: boundaryPlan.scope.targetSheetKeys,
-                originalFullIndex: boundaryPlan.scope.originalFullIndex,
-                originalFullFingerprint: readOriginalFullFrameFingerprint_ACU(
-                    liveChat,
-                    isolationKey,
-                    anchorPreflight.checkpointMessageIndex,
-                ),
-                templateFingerprint,
-            });
-            stagingSession = createTableFillStagingSession_ACU(stagingRun);
-            logDebug_ACU(`[手动追平] 已冻结跨根 staging scope：runId=${runId}, originalFull=${anchorPreflight.checkpointMessageIndex}, preBoundary=${boundaryPlan.preBoundaryIndices.length}。`);
         }
     }
 
@@ -6232,6 +6306,59 @@ export async function orchestrateManualCatchUp_ACU(
                 diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
             };
         }
+    }
+
+    if (pendingPreBoundaryStagingSetup && boundaryPlan) {
+        const {
+            originalFullIndex,
+            isolationKey: stagingIsolationKey,
+            firstPreIndexBySheetKey,
+            templateFingerprint,
+        } = pendingPreBoundaryStagingSetup;
+        const liveChat = getChatArray_ACU();
+        const catchUpBoundaryConflictCheck = await detectPreBoundaryCheckpointConflicts_ACU({
+            chat: liveChat,
+            isolationKey: stagingIsolationKey,
+            originalFullIndex,
+            firstPreIndexBySheetKey,
+        });
+        if (!isInitialScopeCurrent()) {
+            return buildScopeSwitchedBlockedResult(plan, rewriteState.rewriteUsed);
+        }
+        if (catchUpBoundaryConflictCheck.conflicts.length > 0) {
+            const conflictDesc = catchUpBoundaryConflictCheck.conflicts
+                .map(item => `「${item.sheetName}」（${item.sheetKey}，存档已有 ${item.liveBoundaryRowCount} 行、存档前基底 ${item.preBaseRowCount} 行）`)
+                .join('、');
+            return {
+                success: false,
+                outcome: 'blocked',
+                error: `跨完整存档追平已中止：${conflictDesc}在完整存档楼层（消息 #${originalFullIndex}）已存在存档前未包含的行数据，直接跨存档补填会覆盖既有行。请确认或仅选择无冲突的表后再追平，当前数据未改动。`,
+                catchUpPlan: plan,
+                committedBucketCount: 0,
+                dataCommitted: false,
+                replayVerified: false,
+                terminalProgressSaved: false,
+                diagnosticCode: 'boundary_existing_rows_conflict',
+            };
+        }
+        stagingRun = createTableFillStagingRunContext_ACU({
+            runId,
+            chatKey: boundaryPlan.scope.chatKey,
+            isolationKey: boundaryPlan.scope.isolationKey,
+            targetSheetKeys: boundaryPlan.scope.targetSheetKeys,
+            originalFullIndex: boundaryPlan.scope.originalFullIndex,
+            originalFullFingerprint: readOriginalFullFrameFingerprint_ACU(
+                liveChat,
+                stagingIsolationKey,
+                originalFullIndex,
+            ),
+            templateFingerprint,
+            ...(catchUpBoundaryConflictCheck.preBoundaryBaseBySheet
+                ? { preBoundaryBaseBySheet: catchUpBoundaryConflictCheck.preBoundaryBaseBySheet }
+                : {}),
+        });
+        stagingSession = createTableFillStagingSession_ACU(stagingRun);
+        logDebug_ACU(`[手动追平] 已冻结跨根 staging scope：runId=${runId}, originalFull=${originalFullIndex}, preBoundary=${boundaryPlan.preBoundaryIndices.length}, preSheets=${boundaryPlan.scope.targetSheetKeys.join('、')}。`);
     }
 
     const maxConcurrentGroups = Math.max(1, Math.trunc(Number(settings_ACU.maxConcurrentGroups) || 1));

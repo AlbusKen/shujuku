@@ -23,6 +23,8 @@ export interface StagingBucketInput_ACU {
   dslResponses?: Array<{ aiResponse: string; targetSheetKeys: readonly string[] }>;
   /** 调用方已在隔离副本上应用 DSL 时，直接收口 overlay，不再二次应用。 */
   appliedTableData?: Record<string, any>;
+  /** 本批实际填写的目标表键；传入时仅更新这些表的 overlay，不把其他表从旧基底拷入暂存。 */
+  targetSheetKeys?: readonly string[];
   sqlApplyScope?: SqlTableApplyScope_ACU;
 }
 
@@ -87,10 +89,19 @@ export function createTableFillStagingSession_ACU(
       } else if (input.logicalTarget || !Number.isSafeInteger(input.saveTargetIndex) || input.saveTargetIndex! < 0) {
         return { ok: false, error: 'staging session 物理目标下标无效。', errorCategory: 'precondition' };
       }
+      const bucketTargetSheetKeys = Array.isArray(input.targetSheetKeys)
+        ? input.targetSheetKeys.filter(sheetKey => run.targetSheetKeys.includes(sheetKey))
+        : undefined;
       const mergeOverlay = (data: Record<string, any>) => {
         const stale = assertScope('mergeOverlay');
         if (stale?.ok === false) throw new Error(stale.error);
-        return mergeTargetOverlayFromBucket_ACU(run.overlay, data, input.saveTargetIndex ?? null, input.logicalTarget);
+        return mergeTargetOverlayFromBucket_ACU(
+          run.overlay,
+          data,
+          input.saveTargetIndex ?? null,
+          input.logicalTarget,
+          bucketTargetSheetKeys,
+        );
       };
       const workingView = assembleBucketWorkingView_ACU(input.historicalBase, run.overlay);
       try {
@@ -140,7 +151,7 @@ export function createTableFillStagingSession_ACU(
           }
           const tableData = parseResult.tableData as Record<string, any>;
           const targetScopedView: Record<string, any> = {};
-          for (const sheetKey of run.targetSheetKeys) {
+          for (const sheetKey of (bucketTargetSheetKeys ?? run.targetSheetKeys)) {
             if (tableData[sheetKey] && typeof tableData[sheetKey] === 'object') {
               targetScopedView[sheetKey] = tableData[sheetKey];
             }
