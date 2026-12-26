@@ -738,6 +738,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         clearLiveReplayCache_ACU();
         h.saveChatToHostStrict.mockClear();
         h.callCustomOpenAI.mockClear();
+        h.callCustomOpenAI.mockImplementation(async () => '<tableEdit><!--\n--></tableEdit>');
 
         // 1) 追平两张表：完成建档与备份，但因 sheet_ally 新存档含「凯尔」与存档前基底冲突，在边界汇合写入前明确报错，不覆盖「凯尔」
         const { res, coldData, coldErr } = await runCatchUp(['sheet_bag', 'sheet_ally'], 'use_last_usable');
@@ -751,6 +752,13 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         expect(h.state.chat.some(m => Boolean(m?.TavernDB_ACU_IsolatedData?.['']?.recoveryBackup))).toBe(true);
 
         // 2) 建档后单选无冲突表 sheet_bag 追平：成功跨过新存档写入 AI 2..5，同时 sheet_ally 仍完整保留「莉莉」「凯尔」
+        h.callCustomOpenAI.mockImplementation(async () => {
+          const id = 90 + h.callCustomOpenAI.mock.calls.length;
+          if (mode === 'sqlite') {
+            return `<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (${id}, '补填药水${id}');\n--></tableEdit>`;
+          }
+          return `<tableEdit><!--\ninsertRow(0, {"0": "补填药水${id}"})\n--></tableEdit>`;
+        });
         const followUp = await runCatchUp(['sheet_bag'], null);
         expect(followUp.res.success).toBe(true);
         expect(followUp.coldErr).toBeNull();
