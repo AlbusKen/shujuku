@@ -5178,9 +5178,11 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         }
     }
 
-    // 原始聊天存在无法兼容回放的硬损坏记录时，不能因 plannedIndices 恰好覆盖该楼层而被 candidate 静默裁掉；
-    // 必须转入受阻选择流程，让用户看到损坏的表与楼层并选择处理方式。
-    if (hasCheckpoint) {
+    const candidate = buildReplacementPurgedCandidateChat_ACU(chat, isolationKey, plannedIndices, selectedSheetKeys);
+    // 仅当 candidate 确实裁掉了原始帧/日志时，才先对原始 chat 做硬损坏预检：
+    // - 避免原始聊天的硬损坏楼层恰好落在 plannedIndices 内而被 candidate 静默裁掉；
+    // - 当 candidate === chat（未裁掉任何原始记录）时，不重复调用回放且不吞掉返回值，统一由下方分段严格检查处理。
+    if (hasCheckpoint && candidate !== chat) {
         try {
             await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
                 updateRuntimeState: false,
@@ -5194,7 +5196,6 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
         }
     }
 
-    const candidate = buildReplacementPurgedCandidateChat_ACU(chat, isolationKey, plannedIndices, selectedSheetKeys);
     const roots = collectV2FullCheckpointIndices_ACU(candidate, isolationKey);
     if (roots.length === 0) return { ok: true };
     const precedingRoots = roots.filter(index => index <= plannedIndices[0]);
