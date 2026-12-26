@@ -3721,10 +3721,9 @@ async function processGroupedRuntimeChunkCore_ACU(
                     bucketSheetKeysForMergeBase,
                 )
                 : undefined;
-            // 跨根后段逐组写回时，后一组可能从更早楼层起步。有界回放会重置 native
-            // runtime，保留此前已提交的非本批目标表，避免终态快照倒退到历史楼层。
-            const refillHead = options.buildManualRefillSession && explicitMergeBaseBounds.length > 0 && !isSqliteMode()
-                ? currentJsonTableData_ACU : null;
+            // 手动重填的后一组即使不跨根也可能从更早楼层起步。保留有界回放前的
+            // native 运行时，让提交时的非目标表合并保留此前各组已经写入的末行。
+            const refillHead = options.buildManualRefillSession && !isSqliteMode() ? currentJsonTableData_ACU : null;
             const baseResult: { data: Record<string, any> | null; error: string | null } =
                 options.commitMode === 'stage_only' && options.stagingBase
                 ? { data: options.stagingBase, error: null }
