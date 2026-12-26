@@ -4954,9 +4954,7 @@ export async function validateCurrentChatTableRecovery_ACU(
   if (!Array.isArray(chat) || chat.length === 0) return { success: true };
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   let hasV2Frames = false;
-  const latestTransition = findLatestTransitionCheckpoint_ACU(chat, isolationKey);
-  let hasAnyCheckpoint = latestTransition !== null;
-  let latestCheckpointMessageIndex = latestTransition ? latestTransition.messageIndex : -1;
+  let hasAnyCheckpoint = findLatestTransitionCheckpoint_ACU(chat, isolationKey) !== null;
   for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
     const message = chat[messageIndex];
     if (!message || message.is_user) continue;
@@ -4966,23 +4964,17 @@ export async function validateCurrentChatTableRecovery_ACU(
     const frame = tagData.storageFrame as TableStorageFrameV2_ACU;
     if (frame.checkpoint?.kind === 'full') {
       hasAnyCheckpoint = true;
-      if (messageIndex > latestCheckpointMessageIndex) {
-        latestCheckpointMessageIndex = messageIndex;
-      }
     }
   }
-  // 零根畸形帧 / 根及之后结构损坏帧：isV2TagData_ACU 会跳过 logEntries 非数组或容器损坏的帧，
-  // 须用共享的 hasMalformedV2FrameInChat_ACU 检出，避免全部损坏且无存档点的聊天误判为通过。
+  // 零根畸形帧：isV2TagData_ACU 会跳过 logEntries 非数组或容器损坏的帧，
+  // 无任何完整存档点时须用共享的 hasMalformedV2FrameInChat_ACU 检出，避免全部损坏且无存档点的聊天误判为通过。
+  // 已有完整存档点时保留后续严格回放与 switchMode 的兼容判定（如旧版单对象 logEntries）；
   // 正常降级后的 { version: 2, logEntries: [] } 空壳帧与无表格历史的新聊天均不会被误判。
-  if (hasMalformedV2FrameInChat_ACU(chat, isolationKey, {
-    minMessageIndex: hasAnyCheckpoint && latestCheckpointMessageIndex >= 0 ? latestCheckpointMessageIndex : 0,
-  })) {
+  if (!hasAnyCheckpoint && hasMalformedV2FrameInChat_ACU(chat, isolationKey)) {
     return {
       success: false,
       diagnosticCode: 'replay_requires_checkpoint_convergence',
-      error: hasAnyCheckpoint
-        ? '当前 V2 历史在最新存档点及之后存在结构损坏的存储帧或数据容器，无法直接写入。'
-        : '当前 V2 历史存在结构损坏的零根存储帧或数据容器且缺少可用完整存档点，无法直接写入。',
+      error: '当前 V2 历史存在结构损坏的零根存储帧或数据容器且缺少可用完整存档点，无法直接写入。',
     };
   }
   // 复核项 3：demoteTemplateOnlyRootToScopeOnly_ACU 正常降级后仅留 { version: 2, logEntries: [] }

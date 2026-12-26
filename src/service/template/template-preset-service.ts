@@ -1109,6 +1109,22 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         return undefined;
     };
 
+    const extractSheetDefinitionsForTemplateChoice = (
+        ...sources: Array<Record<string, any> | null | undefined>
+    ): Record<string, any> | undefined => {
+        const defs: Record<string, any> = {};
+        for (const src of sources) {
+            if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+            for (const [key, value] of Object.entries(src)) {
+                if (!key.startsWith('sheet_') || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+                if (Array.isArray((value as any).content) && Array.isArray((value as any).content[0]) && (value as any).content[0].length > 0) {
+                    defs[key] = JSON.parse(JSON.stringify(value));
+                }
+            }
+        }
+        return Object.keys(defs).length > 0 ? defs : undefined;
+    };
+
     const attemptCurrentTableArchiveAndRecheck = async (
         triggerReason: string,
         historyBlock?: V2HistoryBlockDetail_ACU,
@@ -1169,6 +1185,8 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                     }),
                     ...(historyBlock ? { historyBlock } : {}),
                     currentTableArchiveAssessment: archiveAttempt.assessment,
+                    unreadableChoiceNeeded: true,
+                    templateSheetDefinitions: extractSheetDefinitionsForTemplateChoice(snapshot.templateObj),
                 },
             };
         }
@@ -1538,6 +1556,9 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
 
         const rawCommitError = typeof committed.error === 'string' ? committed.error : '';
         const isStaleConflict = /^V2 stale_revision_conflict(?:\b|:)/.test(rawCommitError);
+        const choiceTemplateDefs = commitHistoryBlock
+            ? extractSheetDefinitionsForTemplateChoice(plan.candidateData, targetTemplateData)
+            : undefined;
         return {
             ...committed,
             error: isStaleConflict
@@ -1545,6 +1566,10 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                 : decoratePostRewriteFailureError_ACU(effectiveRewriteState, rawCommitError || '模板提交失败。', '模板切换'),
             blockers: plan.blockers,
             audit: plan.audit,
+            ...(commitHistoryBlock && !effectiveRewriteState.rewriteUsed ? {
+                unreadableChoiceNeeded: true,
+                ...(choiceTemplateDefs ? { templateSheetDefinitions: choiceTemplateDefs } : {}),
+            } : {}),
         };
     }
 

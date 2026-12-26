@@ -26,6 +26,7 @@ import {
   captureCurrentRecoveryScope_ACU,
   currentRecoveryScopeMatches_ACU,
   ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+  resolveTemplateCommitUnreadableChoice_ACU,
 } from './useTemplateRecoveryGuard';
 import { formatTemplateOperationError_ACU } from './template-operation-error';
 import type { useDialogStore } from '../stores/dialog-store';
@@ -91,7 +92,29 @@ export async function runFollowGlobalTemplateFlow_ACU({
     return followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal, rewriteState });
   };
 
-  let result = await applyWithSingleStaleRetry(false);
+  const runWithUnreadableChoiceRetry = async (destructiveChangeConfirmed: boolean): Promise<any> => {
+    const attempt = await applyWithSingleStaleRetry(destructiveChangeConfirmed);
+    if (!attempt || attempt.saved !== false) return attempt;
+    const choiceOutcome = await resolveTemplateCommitUnreadableChoice_ACU({
+      result: attempt,
+      actionText: '跟随全局模板',
+      scopeBefore,
+      rewriteState,
+      guideData,
+      dialogStore,
+      toastStore: toast,
+    });
+    if (choiceOutcome.retry) {
+      return applyWithSingleStaleRetry(destructiveChangeConfirmed);
+    }
+    if (choiceOutcome.handled) {
+      return { saved: false, handledByRecoveryChoiceFlow: true };
+    }
+    return attempt;
+  };
+
+  let result = await runWithUnreadableChoiceRetry(false);
+  if (result?.handledByRecoveryChoiceFlow) return false;
   if (result && result.saved === false && Array.isArray(result.blockers) && result.blockers.length > 0) {
     const destructiveBlockers = result.blockers.filter((blocker: unknown) => (
       typeof blocker === 'string' && /删除(?:表|列).+需要显式确认/.test(blocker)
@@ -119,7 +142,8 @@ export async function runFollowGlobalTemplateFlow_ACU({
         );
         return false;
       }
-      result = await applyWithSingleStaleRetry(true);
+      result = await runWithUnreadableChoiceRetry(true);
+      if (result?.handledByRecoveryChoiceFlow) return false;
     }
   }
 
