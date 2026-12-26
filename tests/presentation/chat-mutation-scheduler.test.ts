@@ -12,13 +12,30 @@ const h = vi.hoisted(() => ({
   recoverDeleted: vi.fn(),
   latestState: null as any,
   timer: { value: null as any },
+  chat: [] as any[],
+  storageId: '',
+  chatKey: 'chat-1',
+  isolationKey: 'iso-1',
 }));
 
 vi.mock('../../src/service/runtime/state-manager', () => ({
   get chatMutationDebounceTimer_ACU() { return h.timer.value; },
   _set_chatMutationDebounceTimer_ACU: (v: any) => { h.timer.value = v; },
-  currentChatFileIdentifier_ACU: 'chat-1',
-  getCurrentIsolationKey_ACU: () => 'iso-1',
+  get currentChatFileIdentifier_ACU() { return h.chatKey; },
+  getCurrentIsolationKey_ACU: () => h.isolationKey,
+  independentTableStates_ACU: {},
+  settings_ACU: { storageMode: 'native', dataIsolationEnabled: false, dataIsolationCode: '' },
+}));
+vi.mock('../../src/data/storage/chat-history', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/storage/chat-history')>();
+  return {
+    ...actual,
+    getActiveChatStorageIdentity_ACU: () => h.storageId,
+  };
+});
+vi.mock('../../src/data/gateways/chat-gateway', () => ({
+  getChatArray_ACU: () => h.chat,
+  saveChatToHostStrict_ACU: vi.fn(),
 }));
 vi.mock('../../src/service/table/table-storage-strategy', () => ({
   reloadStorageProvider: h.reload,
@@ -49,19 +66,31 @@ vi.mock('../../src/service/vector/summary-vector-mirror-rebuild', () => ({
   chatHasSummaryVectorMirror_ACU: () => !!h.latestState?.summaryVectorIndexState,
 }));
 vi.mock('../../src/service/chat/chat-service', () => ({
-  getChatArray_ACU: () => [],
-  getActiveChatStorageIdentity_ACU: () => '',
+  getChatArray_ACU: () => h.chat,
+  getActiveChatStorageIdentity_ACU: () => h.storageId,
 }));
 vi.mock('../../src/service/vector/summary-vector-index-chat-deletion-gc', () => ({
   runScopedRetentionGcAfterFlush_ACU: vi.fn().mockResolvedValue(undefined),
 }));
-vi.mock('../../src/data/repositories/profile-repo', () => ({
-  globalMeta_ACU: { summaryVectorIndexModeGlobal: true },
-}));
+vi.mock('../../src/data/repositories/profile-repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/data/repositories/profile-repo')>();
+  return {
+    ...actual,
+    globalMeta_ACU: { summaryVectorIndexModeGlobal: true },
+  };
+});
 vi.mock('../../src/service/fill-mode/fill-mode-gate', () => ({
   isVectorPipelineEnabledForCurrentChat_ACU: () => true,
 }));
-vi.mock('../../src/shared/utils', () => ({ logDebug_ACU: vi.fn(), logError_ACU: vi.fn(), logWarn_ACU: vi.fn() }));
+vi.mock('../../src/shared/utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/shared/utils')>();
+  return {
+    ...actual,
+    logDebug_ACU: vi.fn(),
+    logError_ACU: vi.fn(),
+    logWarn_ACU: vi.fn(),
+  };
+});
 
 import {
   scheduleChatMutationRefresh_ACU,
@@ -69,6 +98,7 @@ import {
   flushChatMutationRefresh_ACU,
   __resetChatMutationSchedulerForTests_ACU,
 } from '../../src/presentation/bootstrap/chat-mutation-scheduler';
+import { loadTableStateFromFramesV2_ACU } from '../../src/service/table/storage-frame-v2-replay';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -84,6 +114,10 @@ beforeEach(() => {
   h.enqueueFlush.mockResolvedValue({ queued: true, scopeKey: 'scope-1' });
   h.recoverDeleted.mockResolvedValue({ recovered: false, graftedCount: 0 });
   h.latestState = null;
+  h.chat = [];
+  h.storageId = '';
+  h.chatKey = 'chat-1';
+  h.isolationKey = 'iso-1';
 });
 
 afterEach(() => {
@@ -293,6 +327,137 @@ describe('#56 删楼刷新可等待', () => {
       worldbookFailed: false,
       deleteRecoveryNotice: notice,
     });
+  });
+
+  function makeV2AiChat(owner: string, itemName: string) {
+    const tableData = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { uid: 'sheet_0', name: `${owner}物品表`, content: [['row_id', '物品'], ['1', itemName]] },
+    };
+    return [
+      { is_user: true, mes: `${owner}-用户开场` },
+      {
+        is_user: false,
+        mes: `${owner}-AI一楼`,
+        TavernDB_ACU_IsolatedData: {
+          'iso-1': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', createdAt: 1000, reason: 'init', data: tableData },
+              logEntries: [],
+            },
+          },
+        },
+      },
+    ];
+  }
+
+  it.each([true, false])('R9-B5：删楼恢复保存期间切换聊天（原地复用数组=%s），不刷新新聊天运行时、世界书与向量索引', async (reuseArray) => {
+    const { subscribeChatMutationReloaded_ACU } = await import('../../src/shared/chat-runtime-reload-signal');
+    h.isSqlite.mockReturnValue(true);
+    h.latestState = { summaryVectorIndexState: { manifest: { indexId: 'idx' } } };
+    h.storageId = 'chat-a';
+    h.chat = makeV2AiChat('A', '旧剑A');
+    const chatB = makeV2AiChat('B', '新盾B');
+    const chatBSnapshot = JSON.stringify(chatB);
+    let activeRuntimeOwner = 'B';
+    let activeWorldbookOwner = 'B';
+    h.reload.mockImplementation(async () => { activeRuntimeOwner = 'overwritten-by-A'; });
+    h.refreshUI.mockImplementation(async () => { activeWorldbookOwner = 'overwritten-by-A'; return { ok: true }; });
+    h.recoverDeleted.mockImplementationOnce(async () => {
+      // 模拟删楼恢复等待保存期间宿主切换到了聊天 B（chatKey 尚未更新，仅同步标识改变）
+      h.storageId = 'chat-b';
+      if (reuseArray) h.chat.splice(0, h.chat.length, ...structuredClone(chatB));
+      else h.chat = structuredClone(chatB);
+      return { recovered: true, graftedCount: 1, notice: '原聊天A的提示不应带到B' };
+    });
+
+    const reloadedListener = vi.fn();
+    const unsubscribe = subscribeChatMutationReloaded_ACU(reloadedListener);
+    try {
+      const result = await flushChatMutationRefresh_ACU('chat_modified_deleted');
+      expect(result).toEqual({ ok: true, degraded: false, worldbookFailed: false });
+      expect(h.reload).not.toHaveBeenCalled();
+      expect(h.refreshUI).not.toHaveBeenCalled();
+      expect(reloadedListener).not.toHaveBeenCalled();
+      expect(h.markDirty).not.toHaveBeenCalled();
+      expect(h.enqueueFlush).not.toHaveBeenCalled();
+      expect(activeRuntimeOwner).toBe('B');
+      expect(activeWorldbookOwner).toBe('B');
+      expect(JSON.stringify(h.chat)).toBe(chatBSnapshot);
+      const replayedB = await loadTableStateFromFramesV2_ACU(h.chat, 'iso-1');
+      expect(replayedB?.sheet_0?.content).toEqual([['row_id', '物品'], ['1', '新盾B']]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('R9-B5：删楼后 SQLite 重载期间切换聊天，跳过新聊天世界书刷新与向量标记', async () => {
+    const { subscribeChatMutationReloaded_ACU } = await import('../../src/shared/chat-runtime-reload-signal');
+    h.isSqlite.mockReturnValue(true);
+    h.latestState = { summaryVectorIndexState: { manifest: { indexId: 'idx' } } };
+    h.storageId = 'chat-a';
+    h.chat = makeV2AiChat('A', '旧剑A');
+    const chatB = makeV2AiChat('B', '新盾B');
+    h.reload.mockImplementationOnce(async () => {
+      h.storageId = 'chat-b';
+      h.chat = structuredClone(chatB);
+    });
+
+    const reloadedListener = vi.fn();
+    const unsubscribe = subscribeChatMutationReloaded_ACU(reloadedListener);
+    try {
+      const result = await flushChatMutationRefresh_ACU('chat_modified_deleted');
+      expect(result).toEqual({ ok: true, degraded: false, worldbookFailed: false });
+      expect(h.reload).toHaveBeenCalledTimes(1);
+      expect(h.refreshUI).not.toHaveBeenCalled();
+      expect(reloadedListener).not.toHaveBeenCalled();
+      expect(h.markDirty).not.toHaveBeenCalled();
+      expect(h.enqueueFlush).not.toHaveBeenCalled();
+      const replayedB = await loadTableStateFromFramesV2_ACU(h.chat, 'iso-1');
+      expect(replayedB?.sheet_0?.content).toEqual([['row_id', '物品'], ['1', '新盾B']]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('R9-B5：同聊天未切换（即使数组引用被替换为克隆新数组），删楼后的运行时与世界书刷新照常执行', async () => {
+    h.isSqlite.mockReturnValue(true);
+    h.storageId = 'chat-a';
+    h.chat = makeV2AiChat('A', '原剑A');
+    h.recoverDeleted.mockImplementationOnce(async () => {
+      h.chat = structuredClone(h.chat);
+      return { recovered: true, graftedCount: 1 };
+    });
+
+    const result = await flushChatMutationRefresh_ACU('chat_modified_deleted');
+    expect(result).toEqual({ ok: true, degraded: false, worldbookFailed: false });
+    expect(h.reload).toHaveBeenCalledTimes(1);
+    expect(h.refreshUI).toHaveBeenCalledTimes(1);
+    expect(h.markDirty).toHaveBeenCalledTimes(1);
+    const replayedA = await loadTableStateFromFramesV2_ACU(h.chat, 'iso-1');
+    expect(replayedA?.sheet_0?.content).toEqual([['row_id', '物品'], ['1', '原剑A']]);
+  });
+
+  it('R9-B5：等待在途轮次期间切换聊天，flush 不再在新聊天补跑删楼恢复和刷新', async () => {
+    let resolveFirst!: (v: any) => void;
+    h.storageId = 'chat-a';
+    h.chat = makeV2AiChat('A', '旧剑A');
+    h.refreshUI.mockImplementationOnce(() => new Promise(res => { resolveFirst = res; }));
+    scheduleChatMutationRefresh_ACU('chat_modified_swiped');
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(h.refreshUI).toHaveBeenCalledTimes(1);
+
+    const flushed = flushChatMutationRefresh_ACU('chat_modified_deleted');
+    await vi.runAllTicks();
+    h.storageId = 'chat-b';
+    h.chat = makeV2AiChat('B', '新盾B');
+    resolveFirst({ ok: true });
+
+    await expect(flushed).resolves.toEqual({ ok: true, degraded: false, worldbookFailed: false });
+    expect(h.recoverDeleted).not.toHaveBeenCalled();
+    expect(h.refreshUI).toHaveBeenCalledTimes(1);
   });
 
 });

@@ -108,6 +108,14 @@ function deepClone_ACU<T>(value: T): T {
     return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function isSameMessageIdentity_ACU(left: any, right: any): boolean {
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+    return Boolean(left.is_user) === Boolean(right.is_user)
+        && String(left.name ?? '') === String(right.name ?? '')
+        && String(left.send_date ?? '') === String(right.send_date ?? '')
+        && String(left.mes ?? '') === String(right.mes ?? '');
+}
+
 function hasEntries_ACU(record: Record<string, unknown> | null | undefined): boolean {
     return !!record && typeof record === 'object' && !Array.isArray(record) && Object.keys(record).length > 0;
 }
@@ -480,12 +488,6 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             const field = message.TavernDB_ACU_IsolatedData;
             snapshots.set(message, field === undefined ? undefined : JSON.stringify(field));
         };
-        const restoreSnapshots = (): void => {
-            for (const [message, serialized] of snapshots) {
-                if (serialized === undefined) delete message.TavernDB_ACU_IsolatedData;
-                else message.TavernDB_ACU_IsolatedData = JSON.parse(serialized);
-            }
-        };
         const swipeSnapshots = new Map<any, { existed: boolean; value: unknown }>();
         const invalidateMessageSwipeState = (message: any, isolationKey: string): void => {
             const current = message?.[NATIVE_SWIPE_FIELD_ACU];
@@ -504,30 +506,67 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             if (Object.keys(remaining).length > 0) message[NATIVE_SWIPE_FIELD_ACU] = remaining;
             else delete message[NATIVE_SWIPE_FIELD_ACU];
         };
-        const restoreSwipeSnapshots = (): void => {
-            for (const [message, snap] of swipeSnapshots) {
-                if (snap.existed) message[NATIVE_SWIPE_FIELD_ACU] = snap.value;
-                else delete message[NATIVE_SWIPE_FIELD_ACU];
-            }
-        };
 
         let graftedCount = 0;
         const rolledBackEarlierFloorIndices: number[] = [];
         const affectedIsolationKeys = new Set<string>();
         const originalMessages = chat.slice();
         const materialSnapshots = snapshotMaterialCheckpointFields_ACU(originalMessages);
-        const restoreMaterial = (): void => {
-            // 同聊天整体重载时保留原有材料回滚。不能把移位或插入的消息当成宿主克隆。
-            if (inRecoveryChat_ACU(operationScope) && originalMessages.some((msg, index) => msg !== chat[index])) {
-                const liveMessages = new Set(chat);
+        const getLiveReplacementTargets = (): Map<any, any> => {
+            const replacements = new Map<any, any>();
+            if (!inRecoveryChat_ACU(operationScope)) return replacements;
+            const liveChat = getChatArray_ACU();
+            if (!Array.isArray(liveChat)) return replacements;
+            const liveMessages = new Set<any>(liveChat);
+            originalMessages.forEach((original, index) => {
+                if (!original || liveMessages.has(original)) return;
+                const target = liveChat[index];
+                if (!target || presentMessages.has(target)) return;
+                if (!isSameMessageIdentity_ACU(original, target)) return;
+                replacements.set(original, target);
+            });
+            return replacements;
+        };
+        const rollbackAllChanges = (): void => {
+            // 同聊天替换消息对象或整个数组时，先于还原原对象定位携带本次未保存改动的当前克隆对象。
+            const replacements = getLiveReplacementTargets();
+            for (const [message, serialized] of snapshots) {
+                const replacement = replacements.get(message);
+                if (
+                    replacement
+                    && JSON.stringify(replacement.TavernDB_ACU_IsolatedData) === JSON.stringify(message.TavernDB_ACU_IsolatedData)
+                ) {
+                    if (serialized === undefined) delete replacement.TavernDB_ACU_IsolatedData;
+                    else replacement.TavernDB_ACU_IsolatedData = JSON.parse(serialized);
+                }
+                if (serialized === undefined) delete message.TavernDB_ACU_IsolatedData;
+                else message.TavernDB_ACU_IsolatedData = JSON.parse(serialized);
+            }
+            for (const [message, snap] of swipeSnapshots) {
+                const replacement = replacements.get(message);
+                if (
+                    replacement
+                    && JSON.stringify(replacement[NATIVE_SWIPE_FIELD_ACU]) === JSON.stringify(message[NATIVE_SWIPE_FIELD_ACU])
+                ) {
+                    if (snap.existed) replacement[NATIVE_SWIPE_FIELD_ACU] = snap.value === undefined ? undefined : deepClone_ACU(snap.value);
+                    else delete replacement[NATIVE_SWIPE_FIELD_ACU];
+                }
+                if (snap.existed) message[NATIVE_SWIPE_FIELD_ACU] = snap.value;
+                else delete message[NATIVE_SWIPE_FIELD_ACU];
+            }
+            if (replacements.size > 0) {
                 const clones = originalMessages.map((original, index) => {
-                    const target = chat[index];
-                    if (!target || !original || liveMessages.has(original) || presentMessages.has(target)) return null;
+                    const target = replacements.get(original);
+                    if (!target) return null;
                     return materialSnapshots[index].every(({ field }) =>
                         JSON.stringify(target[field]) === JSON.stringify(original[field]),
                     ) ? target : null;
                 });
-                restoreMaterialCheckpointFields_ACU(clones, materialSnapshots);
+                const clonedMaterialSnapshots = materialSnapshots.map(fields => fields.map(item => ({
+                    ...item,
+                    value: item.existed && item.value !== undefined ? deepClone_ACU(item.value) : item.value,
+                })));
+                restoreMaterialCheckpointFields_ACU(clones, clonedMaterialSnapshots);
             }
             restoreMaterialCheckpointFields_ACU(originalMessages, materialSnapshots);
         };
@@ -848,9 +887,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             if (graftedCount === 0 && rolledBackEarlierFloorIndices.length === 0) {
                 // 全部被跳过、属于被删末尾楼层状态或已无幸存 AI 楼层：无写入无需保存，
                 // 但必须以当前幸存聊天同步保管库，避免已丢弃的被删楼层产物在后续删楼时复活。
-                restoreSnapshots();
-                restoreSwipeSnapshots();
-                restoreMaterial();
+                rollbackAllChanges();
                 captureCheckpointVaultForCurrentChat_ACU(chat);
                 return {
                     recovered: false,
@@ -887,9 +924,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 ...(rollbackNotice ? { notice: rollbackNotice } : {}),
             };
         } catch (error: any) {
-            restoreSnapshots();
-            restoreSwipeSnapshots();
-            restoreMaterial();
+            rollbackAllChanges();
             const message = error?.message || String(error || '删楼 checkpoint 恢复失败。');
             logError_ACU(`[删楼守卫] 删楼 checkpoint 前移恢复失败，已回滚改动（保管库保留，下次删楼事件重试）：${message}`);
             return {
