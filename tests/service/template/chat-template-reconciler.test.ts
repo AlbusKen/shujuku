@@ -247,7 +247,7 @@ describe('reconcileChatTemplate_ACU', () => {
 
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false, storageMode: 'native' });
 
-    expect(plan.blockers.join('\n')).toContain('当前聊天表别名规范化重复');
+    expect(plan.blockers.join('\n')).toMatch(/当前聊天.*无法区分.*「甲表」.*「乙表」/);
     expect(plan.hiddenSheetKeys).toEqual([]);
     expect(plan.sheetChanges).toEqual([]);
   });
@@ -285,7 +285,7 @@ describe('reconcileChatTemplate_ACU', () => {
 
     const plan = await reconcileChatTemplate_ACU({ baselineData: state({}), templateData: template, destructiveChangeConfirmed: false });
 
-    expect(plan.blockers.join('\n')).toContain('表别名规范化重复');
+    expect(plan.blockers.join('\n')).toMatch(/导入模板.*无法区分.*「角色表」.*「甲表」.*「乙表」/);
     expect(plan.sheetChanges).toEqual([]);
   });
 
@@ -471,7 +471,7 @@ describe('reconcileChatTemplate_ACU', () => {
 
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: true });
 
-    expect(plan.blockers.join('\n')).toContain('无法唯一协调');
+    expect(plan.blockers.join('\n')).toMatch(/无法区分.*「主角信息表」.*「主角信息」/);
     expect(plan.sheetChanges).toEqual([]);
     expect(plan.deletedSheetKeys).toEqual([]);
     expect(plan.candidateData.sheet_stable.content[1][1]).toBe('稳定 key 数据');
@@ -1760,7 +1760,7 @@ describe('双向表别名认回（S1-5）', () => {
 
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
 
-    expect(plan.blockers.join('\n')).toContain('显式历史别名同时匹配多张');
+    expect(plan.blockers.join('\n')).toMatch(/无法区分.*「角色表」.*「我的角色表」.*「冒险者表」/);
     expect(plan.sheetChanges).toEqual([]);
   });
 });
@@ -2006,7 +2006,7 @@ describe('K5（步骤 3B-5）同名隐藏表恢复选择与未选中保护', () 
       destructiveChangeConfirmed: false,
       storageMode: 'native',
     });
-    expect(blocked.blockers.join('\n')).toContain('无法唯一协调');
+    expect(blocked.blockers.join('\n')).toMatch(/无法区分.*「人物表」.*「角色表」/);
   });
 
   it('活跃表带有旧别名且新模板同时引入该别名同名的新表时，在本次新候选中去掉冲突别名并产出 rebase', async () => {

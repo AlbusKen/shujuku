@@ -14,6 +14,30 @@ function hintIdFor(message: string, tag = '未分类'): string | undefined {
 }
 
 describe('resolveLogErrorHint', () => {
+  it.each([
+    ['当前表格数据里找不到表「角色」。', 'identity-missing'],
+    ['当前模板里找不到表「角色」。', 'identity-missing'],
+    ['该楼层还没有表「角色」。', 'identity-missing'],
+    ['无法区分「角色」对应的多张表：「甲」、「乙」。', 'identity-conflict'],
+    ['读不出当前表格数据中的表「角色」。', 'identity-unreadable'],
+    ['表身份重绑定失败：别名「sheet_x」无法证明其在当前基底中的对应表。', 'identity-missing'],
+    ['表身份重绑定失败：无法解析别名「sheet_x」。', 'identity-missing'],
+    ['表身份重绑定失败：当前基底不可用。', 'identity-unreadable'],
+    ['表身份重绑定失败：别名「x」对应的物理表不在当前基底中。', 'identity-unreadable'],
+    ['表身份重绑定失败：别名「x」多个别名证据指向不同物理表。', 'identity-conflict'],
+    ['表「角色」的显式历史别名同时匹配多张当前聊天表，无法唯一协调。', 'identity-conflict'],
+    ['当前聊天表别名规范化重复：两张表都声明了「角色」。', 'identity-conflict'],
+    ['导入模板表名规范化重复：规范化后同名「角色」。', 'identity-conflict'],
+  ])('新旧表格提示：%s', (message, id) => {
+    const hint = resolveErrorTextHint(`填表失败：${message}`);
+    expect(hint.id).toBe(id);
+    expect([hint.summary, ...hint.steps].join('')).not.toMatch(/key|恢复页|重绑定|物理表|基底|终止/i);
+    if (id === 'identity-missing') expect(hint.summary).not.toMatch(/冲突|损坏/);
+  });
+
+  it('历史楼层跳过缺表仍为警告，不给错误提示', () => {
+    expect(resolveLogErrorHint({ level: 'warn', tag: '填表', message: '该楼层还没有表「角色」，本批跳过。' })).toBeNull();
+  });
   it('只对 error 级日志给建议', () => {
     expect(resolveLogErrorHint({ level: 'warn', tag: 'SQL', message: 'API请求失败: 429' })).toBeNull();
     expect(resolveLogErrorHint({ level: 'debug', tag: 'SQL', message: 'API请求失败: 429' })).toBeNull();

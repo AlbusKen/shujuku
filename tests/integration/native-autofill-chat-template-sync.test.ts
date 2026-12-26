@@ -453,7 +453,7 @@ describe('R11：原生模式自动填表与聊天模板来源一致性', () => {
     );
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('表身份重绑定失败');
+    expect(result.error).toContain('找不到表');
     expect(result.error).toContain('sheet_truly_unmapped_ghost');
     expect(h.aiCalls).toHaveLength(0);
     expect(h.savedChatCopies).toHaveLength(0);
@@ -506,8 +506,10 @@ describe('R11：原生模式自动填表与聊天模板来源一致性', () => {
     );
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('表身份重绑定存在歧义');
+    expect(result.error).toContain('无法区分');
     expect(result.error).toContain('纪要表');
+    expect(result.error).toContain('大总结');
+    expect(result.error).toContain('歧义旧表');
     expect(h.aiCalls).toHaveLength(0);
     expect(h.savedChatCopies).toHaveLength(0);
   });
