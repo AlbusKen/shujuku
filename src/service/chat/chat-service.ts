@@ -45,7 +45,8 @@ import { assignSummaryVectorIndexStateToTagData_ACU, readSummaryVectorIndexState
 import type { ChatSummaryVectorIndexManifest_ACU, SummaryVectorIndexExternalFileRef_ACU, SummaryVectorIndexSafeGcScopeHint_ACU } from '../vector/summary-vector-index-types';
 import { finalizeFoldedSummaryVectorMirrorFiles_ACU, foldSummaryVectorMirrorAtBoundary_ACU } from '../vector/summary-vector-mirror-fold';
 import { runScopedRetentionGcAfterFlush_ACU } from '../vector/summary-vector-index-chat-deletion-gc';
-import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from '../table/storage-strategy-resolver';
+import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU, resolveTableStorageStrategy_ACU } from '../table/storage-strategy-resolver';
+import { inspectIsolatedDataContainer_ACU } from '../table/storage-frame-v2-root';
 import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, sortHiddenSheetKeysByHideOrder_ACU } from '../table/storage-frame-v2-replay';
 import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU, getLatestFrameSheetCheckpoint_ACU } from '../table/storage-frame-v2-sheet-events';
 import { assertSingleActiveFullCheckpointV2_ACU, collectCurrentTableArchiveBackups_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
@@ -4838,10 +4839,43 @@ export async function replaceManualRefillSheetBaselineInRangeAtomic_ACU(
     });
 }
 
+function hasPluginTableRecordsBeforeIndex_ACU(
+    chat: any[],
+    isolationKey: string,
+    maxExclusiveIndex: number,
+): boolean {
+    const isolationConfig = {
+        enabled: settings_ACU.dataIsolationEnabled,
+        code: settings_ACU.dataIsolationCode,
+    };
+    const limit = Math.min(chat.length, Math.max(0, maxExclusiveIndex));
+    for (let i = 0; i < limit; i += 1) {
+        const msg = chat[i];
+        if (!msg || msg.is_user) continue;
+        if (hasLegacyTopLevelTableData_ACU(msg, isolationConfig)) return true;
+        const container = inspectIsolatedDataContainer_ACU(msg);
+        if (container.status === 'corrupt') return true;
+        if (container.status !== 'valid') continue;
+        const tagData = container.container[isolationKey];
+        if (tagData === undefined || tagData === null) continue;
+        if (typeof tagData !== 'object' || Array.isArray(tagData)) return true;
+        if (isV2TagData_ACU(tagData)
+            || hasV2TableHistoryEvidence_ACU(tagData)
+            || tagData.storageFrame !== undefined
+            || isLegacyV1TagData_ACU(tagData)
+            || tagData.compatTransitionCheckpoint !== undefined
+            || tagData.spv79TransitionCheckpoint !== undefined) {
+            return true;
+        }
+    }
+    return false;
+}
+
 async function clearManualRefillSheetDataInRangeCore_ACU(
     targetMessageIndices: number[],
     targetSheetKeys: string[] | null = null,
     operationScope?: ChatOperationScopeSnapshot_ACU,
+    options?: { onArchiveRowsRetained?: () => void },
 ): Promise<number> {
     if (!targetMessageIndices || targetMessageIndices.length === 0) return 0;
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
@@ -4858,8 +4892,10 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
     }
     const targetAliases = resolveSheetIdentityAliasesForClear_ACU(chat, isolationKey, targetSheetKeys, '手动重填预清理');
     let clearedCount = 0;
+    let retainedArchiveRows = false;
 
     const normalizedIndices = targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length);
+    const rangeStart = normalizedIndices.length > 0 ? Math.min(...normalizedIndices) : -1;
     const snapshots = new Map<number, ReturnType<typeof messageFieldSnapshot_ACU>>();
     normalizedIndices.forEach(idx => snapshots.set(idx, messageFieldSnapshot_ACU(chat[idx])));
     // 候选克隆上执行清理：strict save 失败时 live chat 保持原位，不产生半写清理。
@@ -4873,61 +4909,96 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             if (!msg || msg.is_user) continue;
 
             // 过渡根转成的当前表格存档包含建档时的全表数据（含本楼旧值），而旧 full 已降为 fallback。
-            // 重填同楼必须把选中表回退到范围之前（idx - 1）的旧行，绝不能把包含本楼旧值的原 root 原样塞回。
+            // 重填同楼必须把选中表回退到范围之前（rangeStart - 1）的旧行，绝不能把包含本楼旧值的原 root 原样塞回；
+            // 但若范围之前存在本插件表格记录却无法回放（空壳帧/无锚点增量/损坏容器），宁可保留存档旧行也不丢行。
             const tag = readIsolatedTagData_ACU(msg, isolationKey);
             const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
-            const keepBase = idx === normalizedIndices[0] && root?.archiveProvenance?.kind === 'current_table_archive'
+            const isTransitionArchiveRoot = root?.archiveProvenance?.kind === 'current_table_archive'
                 && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
             const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames);
-            if (keepBase && changed && root) {
-                const preRangeReplay = idx > 0
-                    ? await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
-                        maxMessageIndex: idx - 1,
-                        updateRuntimeState: false,
-                        allowTemporaryTemplateBaseline: false,
-                        backgroundFixation: 'skip',
-                    })
-                    : null;
-                const restoredTargetSheets: Record<string, any> = {};
-                if (preRangeReplay?.data && typeof preRangeReplay.data === 'object') {
-                    for (const sheetKey of targetAliases.sheetKeys) {
-                        const sheet = preRangeReplay.data[sheetKey];
-                        if (sheet && typeof sheet === 'object' && 'content' in sheet && Array.isArray(sheet.content)) {
-                            restoredTargetSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
-                        }
+            if (isTransitionArchiveRoot && changed && root) {
+                let preRangeReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> | null = null;
+                let preRangeReplayFailed = false;
+                if (rangeStart > 0) {
+                    try {
+                        preRangeReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+                            maxMessageIndex: rangeStart - 1,
+                            updateRuntimeState: false,
+                            allowTemporaryTemplateBaseline: false,
+                            backgroundFixation: 'skip',
+                        });
+                    } catch (replayError) {
+                        preRangeReplayFailed = true;
+                        logWarn_ACU('[手动重填预清理] 范围前回放失败，将检查是否存在不可读表格记录:', replayError);
                     }
                 }
-                const restoredKeys = Object.keys(restoredTargetSheets);
-                if (restoredKeys.length > 0) {
-                    prepareManualRefillDataContainer_ACU(msg);
-                    const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
-                    cleaned._acu_storage_version = 2;
-                    cleaned.storageFrame ??= { version: 2, logEntries: [] };
-                    const preRangeSchedule = idx > 0
-                        ? collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: idx - 1 })
-                        : null;
-                    const existingCleanedCheckpoint = cleaned.storageFrame.checkpoint;
-                    const nextCheckpoint: TableCheckpointV2_ACU = existingCleanedCheckpoint?.kind === 'full'
-                        ? existingCleanedCheckpoint
-                        : {
-                            kind: 'full',
-                            createdAt: root.createdAt,
-                            reason: root.reason,
-                            ...(root.archiveProvenance ? { archiveProvenance: cloneMessageFieldValue_ACU(root.archiveProvenance) } : {}),
-                            data: {
-                                ...(root.data?.mate ? { mate: cloneMessageFieldValue_ACU(root.data.mate) } : {}),
-                            } as TableDataObject_ACU,
-                        };
-                    Object.assign(nextCheckpoint.data, restoredTargetSheets);
-                    if (preRangeSchedule) {
-                        for (const sheetKey of restoredKeys) {
-                            if (preRangeSchedule[sheetKey]) {
-                                nextCheckpoint.scheduleSummary ??= {};
-                                nextCheckpoint.scheduleSummary[sheetKey] = cloneMessageFieldValue_ACU(preRangeSchedule[sheetKey]);
+                const preRangeHasSheets = Boolean(
+                    !preRangeReplayFailed
+                    && preRangeReplay?.data
+                    && typeof preRangeReplay.data === 'object'
+                    && Object.keys(preRangeReplay.data).some(key => key.startsWith('sheet_')),
+                );
+                const shouldRetainArchiveRows = !preRangeHasSheets
+                    && rangeStart > 0
+                    && hasPluginTableRecordsBeforeIndex_ACU(chat, isolationKey, rangeStart);
+
+                if (idx === rangeStart || shouldRetainArchiveRows) {
+                    const restoredTargetSheets: Record<string, any> = {};
+                    let sourceSchedule: Record<string, any> | null = null;
+                    if (preRangeHasSheets && preRangeReplay?.data) {
+                        for (const sheetKey of targetAliases.sheetKeys) {
+                            const sheet = preRangeReplay.data[sheetKey];
+                            if (sheet && typeof sheet === 'object' && 'content' in sheet && Array.isArray(sheet.content)) {
+                                restoredTargetSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
                             }
                         }
+                        sourceSchedule = rangeStart > 0
+                            ? collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: rangeStart - 1 })
+                            : null;
+                    } else if (shouldRetainArchiveRows && root.data && typeof root.data === 'object') {
+                        for (const sheetKey of targetAliases.sheetKeys) {
+                            const sheet = (root.data as Record<string, any>)[sheetKey];
+                            if (sheet && typeof sheet === 'object' && 'content' in sheet && Array.isArray(sheet.content)) {
+                                restoredTargetSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
+                            }
+                        }
+                        sourceSchedule = root.scheduleSummary && typeof root.scheduleSummary === 'object'
+                            ? root.scheduleSummary
+                            : null;
+                        if (Object.keys(restoredTargetSheets).length > 0) {
+                            retainedArchiveRows = true;
+                        }
                     }
-                    cleaned.storageFrame.checkpoint = nextCheckpoint;
+                    const restoredKeys = Object.keys(restoredTargetSheets);
+                    if (restoredKeys.length > 0) {
+                        const targetMsg = idx === rangeStart ? msg : candidateChat[rangeStart];
+                        prepareManualRefillDataContainer_ACU(targetMsg);
+                        const cleaned = targetMsg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                        cleaned._acu_storage_version = 2;
+                        cleaned.storageFrame ??= { version: 2, logEntries: [] };
+                        const existingCleanedCheckpoint = cleaned.storageFrame.checkpoint;
+                        const nextCheckpoint: TableCheckpointV2_ACU = existingCleanedCheckpoint?.kind === 'full'
+                            ? existingCleanedCheckpoint
+                            : {
+                                kind: 'full',
+                                createdAt: root.createdAt,
+                                reason: root.reason,
+                                ...(root.archiveProvenance ? { archiveProvenance: cloneMessageFieldValue_ACU(root.archiveProvenance) } : {}),
+                                data: {
+                                    ...(root.data?.mate ? { mate: cloneMessageFieldValue_ACU(root.data.mate) } : {}),
+                                } as TableDataObject_ACU,
+                            };
+                        Object.assign(nextCheckpoint.data, restoredTargetSheets);
+                        if (sourceSchedule) {
+                            for (const sheetKey of restoredKeys) {
+                                if (sourceSchedule[sheetKey]) {
+                                    nextCheckpoint.scheduleSummary ??= {};
+                                    nextCheckpoint.scheduleSummary[sheetKey] = cloneMessageFieldValue_ACU(sourceSchedule[sheetKey]);
+                                }
+                            }
+                        }
+                        cleaned.storageFrame.checkpoint = nextCheckpoint;
+                    }
                 }
             }
             if (changed) {
@@ -4945,6 +5016,9 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             liveChatMutated = true;
             normalizedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
             await saveChatToHostStrict_ACU();
+            if (retainedArchiveRows) {
+                options?.onArchiveRowsRetained?.();
+            }
             logDebug_ACU(`[手动重填预清理] 共清理 ${clearedCount} 条消息的选中表范围内旧数据，聊天已严格保存。`);
         }
         return clearedCount;
@@ -4961,7 +5035,11 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
     }
 }
 
-export async function clearManualRefillSheetDataInRange_ACU(targetMessageIndices: number[], targetSheetKeys: string[] | null = null): Promise<number> {
+export async function clearManualRefillSheetDataInRange_ACU(
+    targetMessageIndices: number[],
+    targetSheetKeys: string[] | null = null,
+    options?: { onArchiveRowsRetained?: () => void },
+): Promise<number> {
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填范围清理必须指定目标表。');
     }
@@ -4979,7 +5057,7 @@ export async function clearManualRefillSheetDataInRange_ACU(targetMessageIndices
         if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
             throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
         }
-        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope);
+        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope, options);
     });
 }
 

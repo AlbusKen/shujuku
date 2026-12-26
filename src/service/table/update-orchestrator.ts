@@ -8291,6 +8291,7 @@ export async function orchestrateManualUpdate_ACU(
     let manualRefillStartChatIdentity: ManualRefillChatIdentity_ACU | null = null;
     let manualRefillSummarySourceTableKeys: string[] = [];
     const manualRewriteState: V2HistoryRewriteState_ACU = createV2HistoryRewriteState_ACU();
+    let retainedArchiveRowsDueToUnreadablePreRange = false;
     const finalizeManualUpdateResult = (result: ManualUpdateResult): ManualUpdateResult => {
         if (result.success || result.cancelled || !manualRewriteState.rewriteUsed) {
             return result;
@@ -8932,7 +8933,11 @@ export async function orchestrateManualUpdate_ACU(
                     currentIsolationKey,
                 );
                 refillCleanupStarted = true;
-                await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys);
+                await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, {
+                    onArchiveRowsRetained: () => {
+                        retainedArchiveRowsDueToUnreadablePreRange = true;
+                    },
+                });
             } catch (error: any) {
                 logError_ACU('[Manual Refill] 清理本次范围内选中表旧数据失败:', error);
                 const failureError = error?.message || '手动重填清理本次范围内选中表旧数据失败。';
@@ -8960,6 +8965,15 @@ export async function orchestrateManualUpdate_ACU(
                 }
                 if (rootEstablish.changed) {
                     logDebug_ACU(`[Manual Refill] 已在 AI 楼层 #${rootEstablish.targetMessageIndex} 建立模板临时根，后续 bucket 写入将有合法锚点。`);
+                }
+            }
+
+            if (!boundaryPlan && refillCleanupIndices.length > 0) {
+                const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(getChatArray_ACU(), currentIsolationKey);
+                if (fullIndexAfterCleanup === refillCleanupIndices[0]) {
+                    for (const group of Object.values(updateGroups)) {
+                        group.mergeBaseMaxMessageIndex = fullIndexAfterCleanup;
+                    }
                 }
             }
 
@@ -9347,6 +9361,13 @@ export async function orchestrateManualUpdate_ACU(
             logWarn_ACU('自动合并总结检测失败:', e);
         }
 
+        const baseArchiveNotice = (manualRewriteState.rewriteKind === 'current_table_archive' || manualRewriteState.rewriteKind === 'selective_table_archive')
+            ? (manualRewriteState.unreadableNotice || '')
+            : '';
+        const retainedArchiveNotice = retainedArchiveRowsDueToUnreadablePreRange
+            ? '范围前的旧记录读不出，已为选中表保留当前存档中的旧行（可能包含本层旧值）。'
+            : '';
+        const combinedArchiveNotice = [baseArchiveNotice, retainedArchiveNotice].filter(Boolean).join('');
         return {
             success: true,
             autoMergeTriggered,
@@ -9355,9 +9376,9 @@ export async function orchestrateManualUpdate_ACU(
             ...(manualRefillSession ? { manualRefillSessionRunId: manualRefillSession.runId } : {}),
             ...(resumedFromSession ? { resumedFromSession: true } : {}),
             ...(postCommitWarnings.length ? { postCommitWarnings } : {}),
-            ...((manualRewriteState.rewriteKind === 'current_table_archive' || manualRewriteState.rewriteKind === 'selective_table_archive') && manualRewriteState.unreadableNotice ? {
-                currentTableArchiveNotice: manualRewriteState.unreadableNotice,
-                unreadableOldRecordCount: manualRewriteState.unreadableOldRecordCount,
+            ...(combinedArchiveNotice ? {
+                currentTableArchiveNotice: combinedArchiveNotice,
+                ...(manualRewriteState.unreadableOldRecordCount !== undefined ? { unreadableOldRecordCount: manualRewriteState.unreadableOldRecordCount } : {}),
             } : {}),
         };
     } catch (error: any) {
