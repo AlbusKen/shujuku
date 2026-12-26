@@ -42,6 +42,7 @@ import {
 } from './material-checkpoint-sync';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { appendFrameSheetTimelineEvents_ACU, getLatestFrameSheetCheckpoint_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from '../table/storage-frame-v2-sheet-events';
 import type {
@@ -75,6 +76,8 @@ interface MaterialCheckpointVaultEntry_ACU {
 
 interface CheckpointVaultState_ACU {
     chatKey: string;
+    /** 网关在严格保存返回前同步通知监听器，此时也必须按本次删楼的聊天核对。 */
+    recoveryScope?: ChatOperationScopeSnapshot_ACU;
     messageIndices: Map<any, number>;
     /** isolationKey → 按楼层序的 frame 条目（含 log-only 信标）。 */
     entriesByIsolationKey: Map<string, CheckpointVaultFrameEntry_ACU[]>;
@@ -187,12 +190,17 @@ export function resetCheckpointVault_ACU(): void {
     vault_ACU = null;
 }
 
+function inRecoveryChat_ACU(scope: ChatOperationScopeSnapshot_ACU): boolean {
+    return chatOperationScopeMatches_ACU(scope, getChatArray_ACU(), scope.isolationKey);
+}
+
 /** 注册 post-save 捕获监听。幂等，重复调用只注册一次。 */
 export function installCheckpointDeleteGuard_ACU(): void {
     if (installed_ACU) return;
     installed_ACU = true;
     registerPostChatSaveListener_ACU(() => {
         try {
+            if (vault_ACU?.recoveryScope && !inRecoveryChat_ACU(vault_ACU.recoveryScope)) return;
             captureCheckpointVaultForCurrentChat_ACU();
         } catch (error: any) {
             logWarn_ACU('[删楼守卫] post-save 保管库同步失败:', error?.message || error);
@@ -454,6 +462,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         };
     }
 
+    const operationScope = captureChatOperationScope_ACU(chat, rolledIsolationKey);
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
         reason: 'message_delete_checkpoint_recovery',
@@ -461,6 +470,9 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         writeSet: [{ kind: 'all' }],
         maintenanceMode: 'exclusive',
     }, async (): Promise<CheckpointDeleteRecoveryResult_ACU> => {
+        if (!inRecoveryChat_ACU(operationScope)) {
+            return { recovered: false, graftedCount: 0, error: '聊天已切换，未保存删楼恢复。' };
+        }
         // 只快照将被改写的消息的 IsolatedData 与 NativeSwipeState 字段，失败时整体还原。
         const snapshots = new Map<any, string | undefined>();
         const snapshotTarget = (message: any): void => {
@@ -502,7 +514,23 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         let graftedCount = 0;
         const rolledBackEarlierFloorIndices: number[] = [];
         const affectedIsolationKeys = new Set<string>();
-        const materialSnapshots = snapshotMaterialCheckpointFields_ACU(chat);
+        const originalMessages = chat.slice();
+        const materialSnapshots = snapshotMaterialCheckpointFields_ACU(originalMessages);
+        const restoreMaterial = (): void => {
+            // 同聊天整体重载时保留原有材料回滚。不能把移位或插入的消息当成宿主克隆。
+            if (inRecoveryChat_ACU(operationScope) && originalMessages.some((msg, index) => msg !== chat[index])) {
+                const liveMessages = new Set(chat);
+                const clones = originalMessages.map((original, index) => {
+                    const target = chat[index];
+                    if (!target || !original || liveMessages.has(original) || presentMessages.has(target)) return null;
+                    return materialSnapshots[index].every(({ field }) =>
+                        JSON.stringify(target[field]) === JSON.stringify(original[field]),
+                    ) ? target : null;
+                });
+                restoreMaterialCheckpointFields_ACU(clones, materialSnapshots);
+            }
+            restoreMaterialCheckpointFields_ACU(originalMessages, materialSnapshots);
+        };
         const graftTargetByLostMessage = new Map<any, any>();
         const timelineGrafts = new Map<TableStorageFrameV2_ACU, {
             targetMessage: any;
@@ -638,6 +666,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                         targetIndex,
                         { activateAtMessageIndex: targetIndex },
                     );
+                    if (!inRecoveryChat_ACU(operationScope)) throw new Error('聊天已切换，未保存删楼恢复。');
                     if (preTail.ok) {
                         fullToGraft = preTail.fullCheckpoint;
                         vectorToGraft = null;
@@ -821,7 +850,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 // 但必须以当前幸存聊天同步保管库，避免已丢弃的被删楼层产物在后续删楼时复活。
                 restoreSnapshots();
                 restoreSwipeSnapshots();
-                restoreMaterialCheckpointFields_ACU(chat, materialSnapshots);
+                restoreMaterial();
                 captureCheckpointVaultForCurrentChat_ACU(chat);
                 return {
                     recovered: false,
@@ -840,8 +869,13 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             const simulationViolation = assertMaterialSimulationCheckpoint_ACU(chat);
             if (simulationViolation) throw new Error(simulationViolation);
 
-            await saveChatToHostStrict_ACU();
-            captureCheckpointVaultForCurrentChat_ACU(chat);
+            capturedVault.recoveryScope = operationScope;
+            try {
+                await saveChatToHostStrict_ACU();
+            } finally {
+                delete capturedVault.recoveryScope;
+            }
+            if (inRecoveryChat_ACU(operationScope)) captureCheckpointVaultForCurrentChat_ACU();
             if (graftedCount > 0) {
                 logWarn_ACU(`[删楼守卫] 删楼 checkpoint 前移恢复完成：共嫁接 ${graftedCount} 个产物。`);
             }
@@ -855,7 +889,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         } catch (error: any) {
             restoreSnapshots();
             restoreSwipeSnapshots();
-            restoreMaterialCheckpointFields_ACU(chat, materialSnapshots);
+            restoreMaterial();
             const message = error?.message || String(error || '删楼 checkpoint 恢复失败。');
             logError_ACU(`[删楼守卫] 删楼 checkpoint 前移恢复失败，已回滚改动（保管库保留，下次删楼事件重试）：${message}`);
             return {

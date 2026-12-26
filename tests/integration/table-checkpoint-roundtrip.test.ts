@@ -20,6 +20,9 @@ vi.mock('../../src/service/runtime/state-manager', () => ({
   settings_ACU: { storageMode: 'native' },
 }));
 vi.mock('../../src/data/storage/chat-history', () => ({
+  getActiveChatStorageIdentity_ACU: () => 'test-chat',
+  CHAT_SCOPED_CONFIG_FIELD_ACU: 'TavernDB_ACU_ScopedConfig',
+  CHAT_SHEET_GUIDE_FIELD_ACU: 'TavernDB_ACU_InternalSheetGuide',
   peekChatScopedConfigContainer_ACU: () => h.scope || {},
   peekChatSheetGuideContainer_ACU: () => h.guide || {},
   setChatScopedConfigContainer_ACU: (_chat: any[], value: any) => { h.scope = value; },
