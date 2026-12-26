@@ -6096,6 +6096,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     const rebaseSheets = new Map<string, Sheet_ACU>();
     const revealSheets = new Map<string, Sheet_ACU>();
     const hideSheetKeys = new Set<string>();
+    const targetNames = new Map<string, string>();
     let removedNullRowCount = 0;
     for (const change of requestedChanges) {
       if (change.kind === 'hide') {
@@ -6103,6 +6104,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         continue;
       }
       const targetSheetData = deepClone_ACU(change.kind === 'operations' ? change.targetSheetData : change.sheetData);
+      targetNames.set(change.sheetKey, targetSheetData.name);
       // introduction 允许两种形态：header-only 空壳（首次填表前可改结构），
       // 或模板自带数据的整表（作者已定义初始格式，引入时即落盘）。
       if (change.kind === 'introduction' && !Array.isArray(targetSheetData.content?.[0])) {
@@ -6165,7 +6167,8 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         const activeDifferentNameKeys: string[] = [];
         for (const [activeKey, activeSheet] of Object.entries(activeReplay.data)) {
           if (!activeKey.startsWith('sheet_') || activeKey === change.sheetKey || !isObjectRecord_ACU(activeSheet)) continue;
-          const activeCanonicalName = canonicalizeDisplayName_ACU((activeSheet as Sheet_ACU).name);
+          // 同批改名后，不能再把改名前的表当成新表的历史来源。
+          const activeCanonicalName = canonicalizeDisplayName_ACU(targetNames.get(activeKey) ?? (activeSheet as Sheet_ACU).name);
           if (!incomingCanonicalName || activeCanonicalName !== incomingCanonicalName) {
             activeDifferentNameKeys.push(activeKey);
           }
