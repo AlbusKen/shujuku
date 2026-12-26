@@ -61,6 +61,7 @@ import { getOriginalFullFrameFingerprint_ACU, hasActiveProvisionalBridgeAnywhere
 import type { ManualRefillSessionStateV1_ACU, TableCheckpointV2_ACU, TableMutationLogEntryV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from '../table/storage-frame-v2-types';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
+import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU } from '../../shared/sheet-identity-merge';
 import { buildCanonicalFullCheckpoint_ACU, buildCanonicalSheetCheckpoint_ACU } from '../table/canonical-checkpoint-builder';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { purgeCurrentChatDatabaseState_ACU, type ChatDatabasePurgeResult_ACU } from './chat-database-purge';
@@ -4943,13 +4944,13 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                     && hasPluginTableRecordsBeforeIndex_ACU(chat, isolationKey, rangeStart);
 
                 if (idx === rangeStart || shouldRetainArchiveRows) {
-                    const restoredTargetSheets: Record<string, any> = {};
+                    const rawRestoredSheets: Record<string, any> = {};
                     let sourceSchedule: Record<string, any> | null = null;
                     if (preRangeHasSheets && preRangeReplay?.data) {
                         for (const sheetKey of targetAliases.sheetKeys) {
                             const sheet = preRangeReplay.data[sheetKey];
                             if (sheet && typeof sheet === 'object' && 'content' in sheet && Array.isArray(sheet.content)) {
-                                restoredTargetSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
+                                rawRestoredSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
                             }
                         }
                         sourceSchedule = rangeStart > 0
@@ -4959,45 +4960,98 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                         for (const sheetKey of targetAliases.sheetKeys) {
                             const sheet = (root.data as Record<string, any>)[sheetKey];
                             if (sheet && typeof sheet === 'object' && 'content' in sheet && Array.isArray(sheet.content)) {
-                                restoredTargetSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
+                                rawRestoredSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
                             }
                         }
                         sourceSchedule = root.scheduleSummary && typeof root.scheduleSummary === 'object'
                             ? root.scheduleSummary
                             : null;
-                        if (Object.keys(restoredTargetSheets).length > 0) {
+                        if (Object.keys(rawRestoredSheets).length > 0) {
                             retainedArchiveRows = true;
                         }
                     }
-                    const restoredKeys = Object.keys(restoredTargetSheets);
-                    if (restoredKeys.length > 0) {
-                        const targetMsg = idx === rangeStart ? msg : candidateChat[rangeStart];
-                        prepareManualRefillDataContainer_ACU(targetMsg);
-                        const cleaned = targetMsg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
-                        cleaned._acu_storage_version = 2;
-                        cleaned.storageFrame ??= { version: 2, logEntries: [] };
-                        const existingCleanedCheckpoint = cleaned.storageFrame.checkpoint;
-                        const nextCheckpoint: TableCheckpointV2_ACU = existingCleanedCheckpoint?.kind === 'full'
-                            ? existingCleanedCheckpoint
-                            : {
-                                kind: 'full',
-                                createdAt: root.createdAt,
-                                reason: root.reason,
-                                ...(root.archiveProvenance ? { archiveProvenance: cloneMessageFieldValue_ACU(root.archiveProvenance) } : {}),
-                                data: {
-                                    ...(root.data?.mate ? { mate: cloneMessageFieldValue_ACU(root.data.mate) } : {}),
-                                } as TableDataObject_ACU,
-                            };
-                        Object.assign(nextCheckpoint.data, restoredTargetSheets);
-                        if (sourceSchedule) {
-                            for (const sheetKey of restoredKeys) {
-                                if (sourceSchedule[sheetKey]) {
-                                    nextCheckpoint.scheduleSummary ??= {};
-                                    nextCheckpoint.scheduleSummary[sheetKey] = cloneMessageFieldValue_ACU(sourceSchedule[sheetKey]);
-                                }
+                    const restoredTargetSheets: Record<string, any> = { ...rawRestoredSheets };
+                    if (Object.keys(restoredTargetSheets).length > 0) {
+                        const rawIdentities = new Set<string>();
+                        for (const sheet of Object.values(rawRestoredSheets)) {
+                            for (const id of collectSheetIdentityCanonicals_ACU(sheet as Sheet_ACU)) rawIdentities.add(id);
+                        }
+                        for (const targetKey of targetSheetKeys) {
+                            if (restoredTargetSheets[targetKey]) continue;
+                            const targetShell = (root.data as Record<string, any> | undefined)?.[targetKey]
+                                ?? (currentJsonTableData_ACU as Record<string, any> | null)?.[targetKey];
+                            if (!targetShell || typeof targetShell !== 'object' || !Array.isArray(targetShell.content) || targetShell.content.length === 0) {
+                                continue;
+                            }
+                            const matchesRaw = collectSheetIdentityCanonicals_ACU(targetShell as Sheet_ACU).some(id => rawIdentities.has(id));
+                            if (matchesRaw) {
+                                const headerOnly = cloneMessageFieldValue_ACU(targetShell);
+                                headerOnly.uid = targetKey;
+                                headerOnly.content = [cloneMessageFieldValue_ACU(targetShell.content[0])];
+                                restoredTargetSheets[targetKey] = headerOnly;
                             }
                         }
-                        cleaned.storageFrame.checkpoint = nextCheckpoint;
+                        const identityMerge = mergeLegacySheetIdentities_ACU(restoredTargetSheets as TableDataObject_ACU, targetSheetKeys);
+                        const remappedFromByTarget = new Map<string, string[]>();
+                        for (const remap of identityMerge.remaps) {
+                            const list = remappedFromByTarget.get(remap.toKey) || [];
+                            list.push(remap.fromKey);
+                            remappedFromByTarget.set(remap.toKey, list);
+                        }
+                        for (const [sheetKey, sheet] of Object.entries(restoredTargetSheets)) {
+                            if (sheetKey.startsWith('sheet_') && sheet && typeof sheet === 'object') {
+                                sheet.uid = sheetKey;
+                            }
+                        }
+                        const restoredKeys = Object.keys(restoredTargetSheets).filter(key => key.startsWith('sheet_'));
+                        if (restoredKeys.length > 0) {
+                            const targetMsg = idx === rangeStart ? msg : candidateChat[rangeStart];
+                            prepareManualRefillDataContainer_ACU(targetMsg);
+                            const cleaned = targetMsg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                            cleaned._acu_storage_version = 2;
+                            cleaned.storageFrame ??= { version: 2, logEntries: [] };
+                            const existingCleanedCheckpoint = cleaned.storageFrame.checkpoint;
+                            const nextCheckpoint: TableCheckpointV2_ACU = existingCleanedCheckpoint?.kind === 'full'
+                                ? existingCleanedCheckpoint
+                                : {
+                                    kind: 'full',
+                                    createdAt: root.createdAt,
+                                    reason: root.reason,
+                                    ...(root.archiveProvenance ? { archiveProvenance: cloneMessageFieldValue_ACU(root.archiveProvenance) } : {}),
+                                    data: {
+                                        ...(root.data?.mate ? { mate: cloneMessageFieldValue_ACU(root.data.mate) } : {}),
+                                    } as TableDataObject_ACU,
+                                };
+                            Object.assign(nextCheckpoint.data, restoredTargetSheets);
+                            if (sourceSchedule) {
+                                for (const sheetKey of restoredKeys) {
+                                    const candidateKeys = [sheetKey, ...(remappedFromByTarget.get(sheetKey) || [])];
+                                    const mergedSummary: Record<string, number> = {};
+                                    for (const candidateKey of candidateKeys) {
+                                        const entry = sourceSchedule[candidateKey];
+                                        if (!entry || typeof entry !== 'object') continue;
+                                        for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+                                            const value = entry[field];
+                                            if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+                                                mergedSummary[field] = mergedSummary[field] === undefined
+                                                    ? value
+                                                    : Math.max(mergedSummary[field], value);
+                                            }
+                                        }
+                                    }
+                                    if (Object.keys(mergedSummary).length > 0) {
+                                        nextCheckpoint.scheduleSummary ??= {};
+                                        nextCheckpoint.scheduleSummary[sheetKey] = mergedSummary;
+                                    }
+                                }
+                            }
+                            if (nextCheckpoint.scheduleSummary) {
+                                for (const remap of identityMerge.remaps) {
+                                    delete nextCheckpoint.scheduleSummary[remap.fromKey];
+                                }
+                            }
+                            cleaned.storageFrame.checkpoint = nextCheckpoint;
+                        }
                     }
                 }
             }
