@@ -9152,12 +9152,15 @@ export async function orchestrateManualUpdate_ACU(
                     // 注意：此处已离开 manualRefillEnabled 的 currentIsolationKey 词法作用域；
                     // 必须使用 boundaryPlan.scope.isolationKey（冻结自 planning 阶段）。
                     const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), boundaryPlan.scope.isolationKey);
+                    const { originalFullIndex } = boundaryPlan.scope;
+                    // 手动重填保留拆段给出的基底；首个后段必须读到刚汇合的存档。
+                    const fullMessageIndexSet = new Set(originalFullIndex === null ? [] : [originalFullIndex]);
                     for (const group of groupedChunk) {
                         let groupFailed = false;
                         const groupIndices = [...(group.indices || [])].sort((a, b) => a - b);
-                        const segments = splitMessageIndicesAtSchemaBoundaries_ACU(groupIndices, boundaryPlan.scope.originalFullIndex, schemaBoundaries);
-                        const preSegments = segments.filter(segment => segment.indices.length > 0 && segment.indices[0] < boundaryPlan!.scope.originalFullIndex!);
-                        const postSegments = segments.filter(segment => segment.indices.length > 0 && segment.indices[0] >= boundaryPlan!.scope.originalFullIndex!);
+                        const segments = splitMessageIndicesAtSchemaBoundaries_ACU(groupIndices, originalFullIndex, schemaBoundaries, fullMessageIndexSet);
+                        const preSegments = segments.filter(segment => segment.indices.length > 0 && segment.indices[0] < originalFullIndex!);
+                        const postSegments = segments.filter(segment => segment.indices.length > 0 && segment.indices[0] >= originalFullIndex!);
 
                         for (const preSegment of preSegments) {
                             const preGroups: GroupedRuntimeUpdateGroup_ACU[] = [{

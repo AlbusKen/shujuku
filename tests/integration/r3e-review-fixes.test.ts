@@ -421,3 +421,69 @@ describe('R3E 1：SQLite 过存档保留 NULL', () => {
     });
   }
 });
+
+describe('R3E 4：跨完整存档保留前段和后段', () => {
+  function refill(resumeSession = false) {
+    return orchestrateManualUpdate_ACU(
+      ['sheet_bag'],
+      (indices, mode, options) => processUpdates_ACU(indices, mode, options),
+      async () => { await refreshMergedDataAndNotify_ACU(); },
+      { clearBeforeUpdate: true, resumeSession },
+    );
+  }
+
+  function response(n: number) {
+    return edit(h.state.storageMode === 'sqlite'
+      ? `INSERT INTO sheet_bag(name,qty) VALUES ('饼${n}','${n}');`
+      : `insertRow(0, {"0":"饼${n}", "1":"${n}"})`);
+  }
+
+  function expected(count: number) {
+    return [columns, ...Array.from({ length: count }, (_, i) => [String(i + 1), `饼${i + 1}`, String(i + 1)])];
+  }
+
+  for (const mode of ['native', 'sqlite'] as const) {
+    for (const batch of [1, 2]) {
+      const batches = Math.ceil(3 / batch) + 1;
+      it.each(['重填', '自动'] as const)(`${mode} 每批 ${batch} 楼 %s：第 4 楼接着汇合结果填写`, async action => {
+        const template = inventory([], batch);
+        const bag = action === '重填' ? inventory([['1', '重填前', '8']], batch) : template;
+        await setup(mode, bag, 3, 4, template);
+        let n = 0;
+        h.callCustomOpenAI.mockImplementation(async () => response(++n));
+        const result = action === '重填' ? await refill() : await runAutoFillProductionWiring();
+        expect(result.success, JSON.stringify(result)).toBe(true);
+        expect(n).toBe(batches);
+        expect((await readDisk()).content).toEqual(expected(batches));
+      });
+
+      it(`${mode} 每批 ${batch} 楼：最后一批中止后续跑不丢前段`, async () => {
+        // 第 4 楼为完整存档，存档起先成功一批，最后一楼停止，续跑只补最后一楼。
+        const floors = 4 + batch;
+        const template = inventory([], batch);
+        const bag = inventory([['1', '重填前', '8']], batch);
+        template.updateConfig.contextDepth = bag.updateConfig.contextDepth = floors;
+        await setup(mode, bag, 3, floors, template);
+        h.state.settings.manualUpdateContextDepth = floors;
+        let n = 0;
+        h.callCustomOpenAI.mockImplementation(async () => {
+          if (n === batches) {
+            h.state.wasStoppedByUser = true;
+            throw new DOMException('停止', 'AbortError');
+          }
+          return response(++n);
+        });
+        const stopped = await refill();
+        expect(stopped.success).toBe(false);
+        expect(n).toBe(batches);
+        h.state.wasStoppedByUser = false;
+        h.callCustomOpenAI.mockImplementation(async () => response(++n));
+        const resumed = await refill(true);
+        expect(resumed.success, resumed.error).toBe(true);
+        expect(resumed.resumedFromSession).toBe(true);
+        expect(n).toBe(batches + 1);
+        expect((await readDisk()).content).toEqual(expected(batches + 1));
+      });
+    }
+  }
+});
