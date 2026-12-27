@@ -166,11 +166,12 @@ export const useIndependentModulesStore = defineStore('acu-v2-independent-module
       }
 
       const targetEnabled = Boolean(enabled);
+      const ranAgentRestore = id === 'agent' && !targetEnabled && this.enabled.agent;
       this.busyModuleId = id;
       this.lastError = null;
 
       try {
-        if (id === 'agent' && !targetEnabled && this.enabled.agent) {
+        if (ranAgentRestore) {
           let restoreResult: AgentPhysicalRestoreResult;
           try {
             restoreResult = await agentDisableHandler();
@@ -202,7 +203,7 @@ export const useIndependentModulesStore = defineStore('acu-v2-independent-module
         this.enabled = { ...saveResult.config.enabled };
         this.corruptedError = null;
         this.lastError = null;
-        if (id === 'agent') {
+        if (id === 'agent' && (targetEnabled || ranAgentRestore)) {
           this.agentMismatch = null;
         }
         syncRouterVisibility();

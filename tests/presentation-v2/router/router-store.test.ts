@@ -262,8 +262,8 @@ describe('router-store · 旧路由别名兼容', () => {
     expect(r.activePageId).toBe(targetId);
   });
 
-  it('未知 id 与未启用模块页在恢复时回退至 dashboard', async () => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ router: { activePageId: 'no-such-page' } }));
+  it.each(['no-such-page', 'agent', 'sql-console'])('未知 id 与未启用模块页 %s 在恢复时回退至 dashboard', async (persistedId) => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ router: { activePageId: persistedId } }));
     const m = await freshImport();
     m.state._set_settings_ACU(makeFreshSettings());
     m.pinia.setActivePinia(m.pinia.createPinia());

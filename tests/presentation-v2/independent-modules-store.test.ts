@@ -196,6 +196,58 @@ describe('independent-modules-store', () => {
     m.modulesStore.setAgentDisableHandler(null);
   });
 
+  it('关闭 agent 模块且物理恢复钩子抛错 reject 时，开关回滚为 true、不保存为 false，并暴露错误信息', async () => {
+    const m = await freshImport();
+    m.state._set_settings_ACU(makeBaseSettings());
+    m.pinia.setActivePinia(m.pinia.createPinia());
+
+    const store = m.modulesStore.useIndependentModulesStore();
+    await store.setModuleEnabled('agent', true);
+    mocks.saveSettings.mockClear();
+
+    m.modulesStore.setAgentDisableHandler(async () => {
+      throw new Error('hook crashed');
+    });
+
+    const res = await store.setModuleEnabled('agent', false);
+
+    expect(store.busyModuleId).toBeNull();
+    expect(res).toEqual({ ok: false, error: 'hook crashed' });
+    expect(store.enabled.agent).toBe(true);
+    expect(store.isEnabled('agent')).toBe(true);
+    expect(store.lastError).toBe('hook crashed');
+    expect(m.state.settings_ACU.independentModules?.enabled?.agent).toBe(true);
+    expect(mocks.saveSettings).not.toHaveBeenCalled();
+
+    m.modulesStore.setAgentDisableHandler(null);
+  });
+
+  it('开关已为 false 且存在 agentMismatch 时再调 setModuleEnabled(agent, false) 不清空 agentMismatch', async () => {
+    const m = await freshImport();
+    m.state._set_settings_ACU(makeBaseSettings());
+    m.pinia.setActivePinia(m.pinia.createPinia());
+
+    const store = m.modulesStore.useIndependentModulesStore();
+    expect(store.enabled.agent).toBe(false);
+    const mismatch = {
+      mismatch: true,
+      bookNames: ['残留接管世界书'],
+      reason: '检测到未恢复的物理接管快照',
+    };
+    store.setAgentMismatch(mismatch);
+
+    const disableHook = vi.fn(async () => ({ ok: true }));
+    m.modulesStore.setAgentDisableHandler(disableHook);
+
+    const res = await store.setModuleEnabled('agent', false);
+
+    expect(res.ok).toBe(true);
+    expect(disableHook).not.toHaveBeenCalled();
+    expect(store.agentMismatch).toEqual(mismatch);
+
+    m.modulesStore.setAgentDisableHandler(null);
+  });
+
   it('agent 物理恢复钩子成功时，关闭 agent 并同步持久化为 false', async () => {
     const m = await freshImport();
     m.state._set_settings_ACU(makeBaseSettings());
