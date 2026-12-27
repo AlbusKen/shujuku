@@ -531,6 +531,12 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
         status: 'degraded', expectedMode: mode, activeMode: 'native',
         failureCode: 'provider_fallback', error: e?.message || String(e),
       });
+    } else {
+      // 加载可能已清空当前表。下次写入须经过 pending 检查并重新加载，不能复用旧就绪态。
+      setRuntimeHealth_ACU({
+        status: 'failed', expectedMode: getCurrentStorageMode(), activeMode: currentProvider?.mode ?? null,
+        failureCode: 'provider_init_failed', error: e?.message || String(e),
+      });
     }
     throw e;
   }

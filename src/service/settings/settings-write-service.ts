@@ -90,6 +90,11 @@ export function withSettingsWrite_ACU(
 
 // ═══ storage 字段簇 ═══
 
+/** 截断前去掉加载错误自带的回退说明，最终提示以实际实例为准。 */
+export function stripStorageModeFallback_ACU(reason: string): string {
+  return reason.trimEnd().replace(/。?已(?:自动)?回退到(?:原生|SQLite)模式。?$/, '');
+}
+
 /** 加载期间读取可能已换掉实例。先对齐实际模式，即使保存失败也保留对齐后的内存值。 */
 export function rollbackStorageMode_ACU(
   snapshot: SettingsSnapshot_ACU,
@@ -102,8 +107,7 @@ export function rollbackStorageMode_ACU(
     settings_ACU.storageMode = activeMode;
     settings_ACU.charCardPrompt = currentTableFillDefaultPrompt_ACU(activeMode);
   }
-  // 去除加载错误自带的回退说明，由实际实例决定最终提示。
-  const detail = reason.replace(/已(?:自动)?回退到(?:原生|SQLite)模式。?$/, '').replace(/。$/, '');
+  const detail = stripStorageModeFallback_ACU(reason).replace(/。$/, '');
   const aligned = `${detail ? `${detail}。` : ''}已回退到${activeMode === 'sqlite' ? 'SQLite' : '原生'}模式。`;
   const message = `${aligned}设置保存失败，请重试保存设置。`;
   try {

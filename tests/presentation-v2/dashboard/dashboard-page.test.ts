@@ -1497,6 +1497,19 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
     expect(toast.items.some(item => item.kind === kind && item.text.includes('原生模式'))).toBe(true);
   });
 
+  it('R8 长错误原因先去掉回退说明，提示只保留一次实际运行时模式', async () => {
+    const { settings, page, toast, switchMode } = await setupStorageSwitch();
+    const detail = '错'.repeat(151);
+    switchMode.mockRejectedValueOnce(new Error(`${detail}。已自动回退到原生模式。`));
+
+    await page.setStorageMode('sqlite');
+
+    expect(settings.storageMode).toBe('native');
+    expect(page.storageMode.value).toBe('native');
+    expect(toast.items.filter(item => item.kind === 'error').map(item => item.text))
+      .toEqual([`存储模式切换失败：${detail}。已回退到原生模式。`]);
+  });
+
   it('R6 pending 拒切时刷新显示，不写设置也不切换', async () => {
     const { settings, page, toast, save, pendingError, switchMode } = await setupStorageSwitch();
     settings.storageMode = 'sqlite';

@@ -91,6 +91,7 @@ function createMockProvider(mode: 'native' | 'sqlite') {
 // mock SqlTableService 和 NativeTableServiceAdapter
 vi.mock('../../../src/service/table/sql-table-service', () => ({
   SqlTableService: vi.fn(() => createMockProvider('sqlite')),
+  SqliteWasmRecoveryBlockedError_ACU: class extends Error {},
 }));
 
 vi.mock('../../../src/service/table/native-table-service-adapter', () => ({
@@ -113,6 +114,12 @@ import {
   getRuntimeLifecycleEpoch_ACU,
   hydrateStorageProviderFromSnapshot_ACU,
 } from '../../../src/service/table/table-storage-strategy';
+import { SqliteWasmRecoveryBlockedError_ACU } from '../../../src/service/table/sql-table-service';
+import {
+  clearRuntimeOnlyPendingSheets_ACU,
+  markRuntimeOnlyPendingSheets_ACU,
+  readRuntimeOnlyPendingSheets_ACU,
+} from '../../../src/service/table/runtime-only-pending-state';
 import { createCanonicalSnapshotEnvelope_ACU } from '../../../src/service/table/canonical-snapshot-envelope';
 import {
   _set_currentChatFileIdentifier_ACU,
@@ -507,6 +514,61 @@ describe('table-storage-strategy', () => {
         status: 'ready', expectedMode: 'sqlite', activeMode: 'sqlite', source: 'empty',
       });
       expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
+    });
+
+    it('R8 切到 native 加载抛错后作废就绪态，回滚到 SQLite 再写前重新加载聊天', async () => {
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const original = getActiveStorageProvider();
+      mockStorageMode = 'native';
+      nativeReloadGate = Promise.reject(new Error('合并失败'));
+      await expect(switchStorageMode('native')).rejects.toThrow('合并失败');
+      expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+        status: 'failed', expectedMode: 'native', activeMode: 'sqlite', failureCode: 'provider_init_failed',
+      });
+
+      mockStorageMode = 'sqlite';
+      const data = { mate: {}, sheet_0: { name: 'beta', content: [['row_id', '值'], ['1', '7']] } };
+      mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValueOnce({ loaded: true, source: 'merged', data });
+      const provider = await ensureStorageProviderReady_ACU();
+      expect(provider).not.toBe(original);
+      expect(provider.getCurrentData()).toEqual(data);
+      expect(provider.applyEdits('updateRow(0, 0, {1: 67})').success).toBe(true);
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
+    });
+
+    it('R8 切到 native 时懒建了实例但加载抛错，ensure 遇到 pending 拒绝重载并保留登记', async () => {
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      mockStorageMode = 'native';
+      nativeReloadStarted = () => { getStorageProvider(); };
+      nativeReloadGate = Promise.reject(new Error('合并失败'));
+      await expect(switchStorageMode('native')).rejects.toThrow('合并失败');
+      nativeReloadGate = null;
+      const active = getActiveStorageProvider();
+      expect(active?.mode).toBe('native');
+      const scope = { chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU() };
+      const pending = { all: false, sheetKeys: ['sheet_0'] };
+      markRuntimeOnlyPendingSheets_ACU(scope, pending);
+      try {
+        await expect(ensureStorageProviderReady_ACU()).rejects.toBeInstanceOf(SqliteWasmRecoveryBlockedError_ACU);
+        expect(getActiveStorageProvider()).toBe(active);
+        expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual(pending);
+      } finally {
+        clearRuntimeOnlyPendingSheets_ACU(scope);
+      }
+    });
+
+    it('R8 切到 SQLite 合并抛错仍替换为新的 native 实例并标记降级', async () => {
+      const original = getActiveStorageProvider();
+      mockStorageMode = 'sqlite';
+      mockLoadOrCreateJsonTableFromChatHistory.mockRejectedValueOnce(new Error('合并失败'));
+      await expect(switchStorageMode('sqlite')).rejects.toThrow('合并失败');
+      expect(getActiveStorageProvider()).not.toBe(original);
+      expect(getCurrentProviderMode()).toBe('native');
+      expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+        status: 'degraded', expectedMode: 'sqlite', activeMode: 'native', failureCode: 'provider_fallback',
+      });
     });
 
     it('SQLite 切换加载失败时 degraded health，同步读取门禁为 false', async () => {

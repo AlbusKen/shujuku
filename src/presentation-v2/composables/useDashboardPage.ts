@@ -24,7 +24,7 @@ import { getCurrentStorageMode } from "../../service/table/storage-mode";
 import { resolveTableHistoryStateFromChat_ACU } from "../../service/table/table-history";
 import { getCurrentProviderMode, pendingRuntimeReloadError_ACU, switchStorageMode } from "../../service/table/table-storage-strategy";
 import { getCurrentTableDisplayData_ACU } from "../../service/settings/settings-readers";
-import { rollbackStorageMode_ACU, setStorageMode_ACU, setAutoUpdateEnabled_ACU, snapshotSettingsFields_ACU } from "../../service/settings/settings-write-service";
+import { rollbackStorageMode_ACU, setStorageMode_ACU, setAutoUpdateEnabled_ACU, snapshotSettingsFields_ACU, stripStorageModeFallback_ACU } from "../../service/settings/settings-write-service";
 import { getSortedSheetKeys_ACU } from "../../service/template/chat-scope";
 import { getActiveTemplatePresetMeta_ACU } from "../../service/template/template-preset-service";
 import { getCurrentFlightModeState_ACU } from "../../service/flight-mode/flight-mode-state";
@@ -1102,7 +1102,9 @@ export function useDashboardPage(): DashboardPageState {
       );
     } catch (error: any) {
       logError_ACU("[ACU-V2] storage mode switch failed", error);
-      rollback(`存储模式切换失败：${formatErrorDetail(error)}`, "error");
+      const raw = typeof error === "string" ? error : error?.message;
+      const detail = stripStorageModeFallback_ACU(typeof raw === "string" ? raw : "");
+      rollback(`存储模式切换失败：${formatErrorDetail(detail)}`, "error");
       return;
     }
     await refresh();
