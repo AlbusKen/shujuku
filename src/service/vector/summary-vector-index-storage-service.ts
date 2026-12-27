@@ -1,6 +1,7 @@
 import { getCurrentIsolationKey_ACU, currentChatFileIdentifier_ACU } from '../runtime/state-manager';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { hashUserInput_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { computeLegacyCompatibleHash_ACU } from '../../shared/sha256-sync';
 import { normalizeSummaryVectorIndexScope_ACU, normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import {
     buildLegacyVectorIndexLosslessScopeTokenV2_ACU,
@@ -1176,7 +1177,7 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
                 && Number(packData.version) === SUMMARY_VECTOR_INDEX_CONTENT_PACK_VERSION_ACU
                 && String(packData.packScope || '') === buildVectorIndexSingleSnapshotV2ScopeToken_ACU(scope)
                 && String(packData.packKey || '') === packKeyFromPath
-                && (!file.checksum || (await sha256Text_ACU(JSON.stringify(packData))) === file.checksum);
+                && (!file.checksum || (await computeLegacyCompatibleHash_ACU(JSON.stringify(packData), file.checksum, sha256Text_ACU)) === file.checksum);
             if (!packMatches) {
                 retainedPaths.push(path);
                 blockedByReachability.push(path);
@@ -1225,20 +1226,26 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
             const scope = candidateManifestScopes[0];
             const scopeToken = buildVectorIndexSingleSnapshotV2ScopeToken_ACU(scope);
             const hashFromPath = path.slice(`${VECTOR_INDEX_MIRROR_MANIFEST_PATH_V2_PREFIX_ACU}${scopeToken}_`.length);
-            const payloadHash = data
-                ? await sha256Text_ACU(JSON.stringify({
+            const payloadJson = data
+                ? JSON.stringify({
                     schema: data.schema,
                     version: data.version,
                     sourceTableKey: data.sourceTableKey,
                     rows: data.rows,
-                }))
+                })
+                : '';
+            const payloadHash = data
+                ? await computeLegacyCompatibleHash_ACU(payloadJson, hashFromPath, sha256Text_ACU)
                 : '';
             const matches = !!data
                 && data.schema === 'summary_vector_mirror_manifest'
                 && Number(data.version) === 1
                 && String(data.sourceTableKey || '') === scope.sourceTableKey
                 && payloadHash === hashFromPath
-                && (!file.checksum || payloadHash === file.checksum || (await sha256Text_ACU(JSON.stringify(data))) === file.checksum);
+                && (!file.checksum
+                    || payloadHash === file.checksum
+                    || (file.checksum !== hashFromPath && (await computeLegacyCompatibleHash_ACU(payloadJson, file.checksum, sha256Text_ACU)) === file.checksum)
+                    || (await computeLegacyCompatibleHash_ACU(JSON.stringify(data), file.checksum, sha256Text_ACU)) === file.checksum);
             if (!matches) {
                 retainedPaths.push(path);
                 blockedByReachability.push(path);
@@ -2717,7 +2724,7 @@ async function loadChunksFromContentPackRefs_ACU(
             if (String(pack.packKey || '') !== String(ref.packKey || '')) {
                 throw new Error(`交火向量内容寻址 pack packKey 不匹配: ${ref.path} expected=${ref.packKey} actual=${pack.packKey}`);
             }
-            const actualChecksum = await sha256Text_ACU(JSON.stringify(pack));
+            const actualChecksum = await computeLegacyCompatibleHash_ACU(JSON.stringify(pack), ref.checksum || '', sha256Text_ACU);
             if (!ref.checksum || actualChecksum !== ref.checksum) {
                 throw new Error(`交火向量内容寻址 pack checksum 不匹配: ${ref.path} expected=${ref.checksum} actual=${actualChecksum}`);
             }
@@ -2950,21 +2957,23 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
             });
             continue;
         }
-        const json = JSON.stringify(loaded.data);
-        const checksum = await sha256Text_ACU(json);
+        const loadedJson = JSON.stringify(loaded.data);
         const registryRef = registry.files.find((item) => item.path === file.path);
-        if (registryRef?.checksum && registryRef.checksum !== checksum) {
-            issues.push({
-                severity: 'error',
-                code: 'checksum_mismatch',
-                path: file.path,
-                role: file.role,
-                messageIndex: file.messageIndex,
-                isolationKey: file.isolationKey,
-                expected: registryRef.checksum,
-                actual: checksum,
-                message: 'registry checksum 与实际文件内容不一致',
-            });
+        if (registryRef?.checksum) {
+            const checksum = await computeLegacyCompatibleHash_ACU(loadedJson, registryRef.checksum, sha256Text_ACU);
+            if (registryRef.checksum !== checksum) {
+                issues.push({
+                    severity: 'error',
+                    code: 'checksum_mismatch',
+                    path: file.path,
+                    role: file.role,
+                    messageIndex: file.messageIndex,
+                    isolationKey: file.isolationKey,
+                    expected: registryRef.checksum,
+                    actual: checksum,
+                    message: 'registry checksum 与实际文件内容不一致',
+                });
+            }
         }
         if (isLegacySingleFileHealthTarget_ACU(file) && !file.manifest.storageIdentity
             && !seenLegacyManifestIndexes.has(file.manifest.indexId)) {
@@ -3107,7 +3116,7 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
                 }
                 // 注释（计划 §T15）：新协议 chunkRefs 为空，chunkRefsForPack 循环自然跳过。
                 if (file.checksum) {
-                    const actualChecksum = await sha256Text_ACU(JSON.stringify(pack));
+                    const actualChecksum = await computeLegacyCompatibleHash_ACU(JSON.stringify(pack), file.checksum, sha256Text_ACU);
                     if (actualChecksum !== file.checksum) {
                         issues.push({
                             severity: 'error',
@@ -3187,7 +3196,7 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
                     if (ref.rowKey) repairableRowKeys.add(ref.rowKey);
                 }
                 if (ref.checksum) {
-                    const chunkChecksum = await sha256Text_ACU(JSON.stringify(chunk));
+                    const chunkChecksum = await computeLegacyCompatibleHash_ACU(JSON.stringify(chunk), ref.checksum, sha256Text_ACU);
                     if (chunkChecksum !== ref.checksum) {
                         issues.push({
                             severity: 'error',
@@ -3207,18 +3216,21 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
                     }
                 }
             }
-            if (file.checksum && checksum !== file.checksum) {
-                issues.push({
-                    severity: 'error',
-                    code: 'checksum_mismatch',
-                    path: file.path,
-                    role: file.role,
-                    messageIndex: file.messageIndex,
-                    isolationKey: file.isolationKey,
-                    expected: file.checksum,
-                    actual: checksum,
-                    message: 'manifest packRef checksum 与实际内容不一致',
-                });
+            if (file.checksum) {
+                const packFileChecksum = await computeLegacyCompatibleHash_ACU(loadedJson, file.checksum, sha256Text_ACU);
+                if (packFileChecksum !== file.checksum) {
+                    issues.push({
+                        severity: 'error',
+                        code: 'checksum_mismatch',
+                        path: file.path,
+                        role: file.role,
+                        messageIndex: file.messageIndex,
+                        isolationKey: file.isolationKey,
+                        expected: file.checksum,
+                        actual: packFileChecksum,
+                        message: 'manifest packRef checksum 与实际内容不一致',
+                    });
+                }
             }
         } else if (file.role === 'vector_chunk') {
             const blob = loaded.data as VectorIndexChunkBlob_ACU;
@@ -3259,22 +3271,25 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
                 });
                 if (file.rowKey || blob.rowKey) repairableRowKeys.add(String(file.rowKey || blob.rowKey));
             }
-            if (file.checksum && checksum !== file.checksum) {
-                issues.push({
-                    severity: 'error',
-                    code: 'checksum_mismatch',
-                    path: file.path,
-                    role: file.role,
-                    messageIndex: file.messageIndex,
-                    isolationKey: file.isolationKey,
-                    chunkKey: file.chunkKey,
-                    chunkId: file.chunkId,
-                    rowKey: file.rowKey,
-                    expected: file.checksum,
-                    actual: checksum,
-                    message: 'manifest chunkRef checksum 与实际内容不一致',
-                });
-                if (file.rowKey) repairableRowKeys.add(file.rowKey);
+            if (file.checksum) {
+                const chunkFileChecksum = await computeLegacyCompatibleHash_ACU(loadedJson, file.checksum, sha256Text_ACU);
+                if (chunkFileChecksum !== file.checksum) {
+                    issues.push({
+                        severity: 'error',
+                        code: 'checksum_mismatch',
+                        path: file.path,
+                        role: file.role,
+                        messageIndex: file.messageIndex,
+                        isolationKey: file.isolationKey,
+                        chunkKey: file.chunkKey,
+                        chunkId: file.chunkId,
+                        rowKey: file.rowKey,
+                        expected: file.checksum,
+                        actual: chunkFileChecksum,
+                        message: 'manifest chunkRef checksum 与实际内容不一致',
+                    });
+                    if (file.rowKey) repairableRowKeys.add(file.rowKey);
+                }
             }
         } else if ((file.role === 'base_shard' || file.role === 'delta_shard') && !seenLegacyManifestIndexes.has(file.indexId || file.manifestKey)) {
             seenLegacyManifestIndexes.add(file.indexId || file.manifestKey);
