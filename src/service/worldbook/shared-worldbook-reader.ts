@@ -2,18 +2,20 @@
  * service/worldbook/shared-worldbook-reader.ts — 脱离 plotSettings 的公共世界书与纪要索引读取器
  *
  * 供正文替换等独立模块按自身世界书来源配置读取参考世界书内容（$1）与纪要索引（$5），
- * 不读取或依赖 `settings_ACU.plotSettings` / `plotWorldbookConfig`。
+ * 不读取或依赖 `settings_ACU.plotSettings` / `plotWorldbookConfig` / 剧情 `abortController_ACU`。
  */
+import { getCurrentCharacterWorldbookBinding_ACU } from '../../data/gateways/character-gateway';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
+import { getCurrentCharacterId_ACU } from '../../data/gateways/host-state-gateway';
+import { classifyLorebookReadError_ACU } from '../../shared/lorebook-read-error';
 import { isEntryBlocked_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { getIsolationPrefix_ACU } from './injection-engine';
 import {
   buildCombinedWorldbookContentByStrategy_ACU,
   createStrictLorebookReadError_ACU,
   getLorebookEntriesStrict_ACU,
 } from './pipeline';
-import { unwrapEventOverviewShell_ACU } from '../runtime/plot-runtime/plot-data-format';
-import { resolveCharacterLorebookNamesStable_ACU } from '../runtime/plot-runtime/plot-task-engine';
 
 export type SharedWorldbookSource_ACU = 'character' | 'manual';
 
@@ -34,7 +36,46 @@ export interface ReadSharedSummaryIndexOptions_ACU {
   manualSelection?: string[];
 }
 
+const CHARACTER_LOREBOOK_RETRY_DELAY_MS_ACU = 300;
 let sharedReaderRunSeq_ACU = 0;
+
+interface SharedReaderScope_ACU {
+  chatId: string | null;
+  characterId: string | null;
+  isolationKey: string;
+  reliable: boolean;
+}
+
+class SharedCharacterLorebookScopeChangedError_ACU extends Error {
+  constructor() {
+    super('CharacterLorebookScopeChanged');
+    this.name = 'SharedCharacterLorebookScopeChangedError_ACU';
+  }
+}
+
+function normalizeScopePart_ACU(value: unknown): string | null {
+  const normalized = typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+  return normalized && normalized !== 'unknown_chat_init' ? normalized : null;
+}
+
+function captureSharedReaderScope_ACU(): SharedReaderScope_ACU {
+  const chatId = normalizeScopePart_ACU(currentChatFileIdentifier_ACU);
+  const characterId = normalizeScopePart_ACU(getCurrentCharacterId_ACU());
+  return {
+    chatId,
+    characterId,
+    isolationKey: String(getCurrentIsolationKey_ACU() ?? ''),
+    reliable: !!chatId && !!characterId,
+  };
+}
+
+function isSameSharedReaderScope_ACU(before: SharedReaderScope_ACU, after: SharedReaderScope_ACU): boolean {
+  return before.reliable
+    && after.reliable
+    && before.chatId === after.chatId
+    && before.characterId === after.characterId
+    && before.isolationKey === after.isolationKey;
+}
 
 function normalizeBookNames_ACU(candidates: unknown): string[] {
   if (!Array.isArray(candidates)) return [];
@@ -49,6 +90,35 @@ function normalizeBookNames_ACU(candidates: unknown): string[] {
   return result;
 }
 
+function unwrapEventOverviewShellLocal_ACU(content: string): string {
+  const raw = String(content ?? '');
+  let current = raw;
+  const openTagRegex = /^<已发生的事件概览(?:\s[^>]*)?>/i;
+  const tagRegex = /<(\/?)\s*已发生的事件概览(?:\s[^>]*)?>/gi;
+  for (let pass = 0; pass < 10; pass += 1) {
+    const trimmed = current.trim();
+    const openMatch = openTagRegex.exec(trimmed);
+    if (!openMatch) break;
+    let depth = 0;
+    let closingStart = -1;
+    let closingEnd = -1;
+    tagRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tagRegex.exec(trimmed)) !== null) {
+      const isClose = match[1] === '/';
+      depth += isClose ? -1 : 1;
+      if (depth === 0) {
+        closingStart = match.index;
+        closingEnd = match.index + match[0].length;
+        break;
+      }
+    }
+    if (closingEnd !== trimmed.length || closingStart < openMatch[0].length) break;
+    current = trimmed.slice(openMatch[0].length, closingStart).trim();
+  }
+  return current;
+}
+
 export function normalizeSharedWorldbookConfig_ACU(raw: unknown): SharedWorldbookConfig_ACU {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { source: 'character', manualSelection: [] };
@@ -60,6 +130,39 @@ export function normalizeSharedWorldbookConfig_ACU(raw: unknown): SharedWorldboo
   };
 }
 
+/**
+ * 解析当前角色卡绑定的世界书名称列表。
+ * 直接通过 character-gateway 读取，不依赖 plot-task-engine 或剧情 abortController_ACU。
+ */
+async function resolveSharedCharacterLorebookNames_ACU(): Promise<string[]> {
+  const initialScope = captureSharedReaderScope_ACU();
+  const readOnce = async (): Promise<string[]> => {
+    const beforeScope = captureSharedReaderScope_ACU();
+    if (initialScope.reliable && !isSameSharedReaderScope_ACU(initialScope, beforeScope)) {
+      throw new SharedCharacterLorebookScopeChangedError_ACU();
+    }
+    const binding = await getCurrentCharacterWorldbookBinding_ACU();
+    const afterScope = captureSharedReaderScope_ACU();
+    if (initialScope.reliable && !isSameSharedReaderScope_ACU(initialScope, afterScope)) {
+      throw new SharedCharacterLorebookScopeChangedError_ACU();
+    }
+    return binding.orderedNames;
+  };
+
+  try {
+    return await readOnce();
+  } catch (error) {
+    if (classifyLorebookReadError_ACU(error) !== 'lorebook_not_found' || !initialScope.reliable) {
+      throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, CHARACTER_LOREBOOK_RETRY_DELAY_MS_ACU));
+    if (!isSameSharedReaderScope_ACU(initialScope, captureSharedReaderScope_ACU())) {
+      throw new SharedCharacterLorebookScopeChangedError_ACU();
+    }
+    return await readOnce();
+  }
+}
+
 async function resolveSharedBookNames_ACU(
   source: SharedWorldbookSource_ACU,
   manualSelection?: string[],
@@ -67,13 +170,13 @@ async function resolveSharedBookNames_ACU(
   if (source === 'manual') {
     return normalizeBookNames_ACU(manualSelection);
   }
-  const charBookNames = await resolveCharacterLorebookNamesStable_ACU();
+  const charBookNames = await resolveSharedCharacterLorebookNames_ACU();
   return normalizeBookNames_ACU(charBookNames);
 }
 
 /**
  * 按显式来源配置读取参考世界书内容（$1 占位符）。
- * 全程不引用 `plotSettings`，也不依赖 Agent 接管快照。
+ * 全程不引用 `plotSettings`，也不依赖 Agent 接管快照或剧情 `abortController_ACU`。
  */
 export async function readSharedWorldbookContent_ACU(
   options: ReadSharedWorldbookContentOptions_ACU,
@@ -122,7 +225,7 @@ export async function readSharedWorldbookContent_ACU(
 
 /**
  * 从世界书读取“纪要索引”条目内容（$5 优先来源）。
- * 不传参数时默认读取当前角色卡绑定世界书；不引用 `plotSettings`。
+ * 不传参数时默认读取当前角色卡绑定世界书；不引用 `plotSettings` 或剧情 `abortController_ACU`。
  */
 export async function readSharedSummaryIndexContent_ACU(
   options?: ReadSharedSummaryIndexOptions_ACU,
@@ -154,7 +257,7 @@ export async function readSharedSummaryIndexContent_ACU(
     });
     if (indexEntry?.content) {
       logDebug_ACU('[共享世界书读取] $5 从世界书纪要索引条目获取成功' + (indexEntry.enabled ? '' : '(条目已禁用)'));
-      return unwrapEventOverviewShell_ACU(indexEntry.content);
+      return unwrapEventOverviewShellLocal_ACU(indexEntry.content);
     }
   }
   return null;

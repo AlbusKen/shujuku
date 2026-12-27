@@ -5,6 +5,8 @@ import { WorldSimulationRuntime_ACU } from '../../../src/service/simulation/simu
 import type { WorldSimulationLedgerModule_ACU } from '../../../src/service/simulation/model';
 import { resolveWorldSimulationAnchor_ACU } from '../../../src/service/simulation/simulation-store';
 import { settings_ACU } from '../../../src/service/runtime/state-manager';
+import { emptyZeroLayerSimulation_ACU } from '../../../src/service/zero-layer/simulation-store';
+import { buildZeroLayerSimulationEffect_ACU } from '../../../src/service/zero-layer/simulation-result';
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 
 const start = vi.fn(async () => ({ status: 'skipped' as const, reason: 'disabled' as const }));
@@ -386,6 +388,91 @@ describe('WorldSimulationRuntime_ACU 公共入口', () => {
     settings_ACU.independentModules = { broken: true } as any;
     await expect(runtime.handleAssistantCompletion(intent)).resolves.toBeNull();
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it('handleLogicalCompletion 在 independentModules.enabled.worldSimulation 为 false 或损坏态时跳过自动推演', async () => {
+    const anchor = {
+      kind: 'logical' as const,
+      chatIdentity: 'logical-chat-1',
+      logicalRef: {
+        sessionId: 'session-1',
+        branchId: 'branch-1',
+        turnId: 'turn-1',
+        attemptId: 'attempt-1',
+        floorId: 'floor-1',
+      },
+      contentDigest: 'digest-1',
+    };
+    const turn = {
+      turnId: 'turn-1',
+      attemptId: 'attempt-1',
+      branchId: 'branch-1',
+      effectReceipts: [] as any[],
+      assistantFloor: {
+        floorId: 'floor-1',
+        data: {} as Record<string, any>,
+      },
+    };
+    const source = {
+      enabled: true,
+      sessionId: 'session-1',
+      activeBranchId: 'branch-1',
+      turns: [turn],
+      branches: [{ branchId: 'branch-1', simulation: { envelope: null } }],
+    } as any;
+    const skipAutomatic = vi.fn(async () => {
+      const effect = buildZeroLayerSimulationEffect_ACU(emptyZeroLayerSimulation_ACU(), anchor, 'skipped-by-config', '自动推演已关闭');
+      turn.assistantFloor.data.simulation = effect.assistantData.simulation;
+      turn.effectReceipts.push(effect.receipt);
+    });
+    const logicalStore = {
+      sessionId: 'session-1',
+      branchId: 'branch-1',
+      readSource: vi.fn(() => source),
+      read: vi.fn(() => null),
+      getChatIdentity: vi.fn(() => 'logical-chat-1'),
+      anchorForTurn: vi.fn(() => anchor),
+      assertAnchor: vi.fn(),
+      skipAutomatic,
+    } as any;
+
+    const runtime = new WorldSimulationRuntime_ACU(orchestrator, () => [], logicalStore);
+    const controller = new AbortController();
+
+    // 场景 1：旧字段为 true，但权威开关为 false
+    settings_ACU.worldSimulationPageEnabled = true;
+    settings_ACU.independentModules = {
+      schemaVersion: 1,
+      migratedFromLegacy: true,
+      enabled: {
+        agent: false,
+        continuation: false,
+        worldSimulation: false,
+        externalImport: false,
+        contentReplace: false,
+        deskPet: true,
+        sqlConsole: false,
+        developer: false,
+      },
+    };
+    await runtime.handleLogicalCompletion(source, 'turn-1', 'attempt-1', controller.signal);
+    expect(skipAutomatic).toHaveBeenCalledTimes(1);
+    expect(skipAutomatic).toHaveBeenCalledWith(anchor);
+    expect(turn.assistantFloor.data.simulation.outcome).toBe('skipped-by-config');
+    expect(start).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+
+    // 场景 2：independentModules 损坏态（fail-closed）
+    turn.effectReceipts = [];
+    turn.assistantFloor.data = {};
+    skipAutomatic.mockClear();
+    settings_ACU.independentModules = { broken: true } as any;
+    await runtime.handleLogicalCompletion(source, 'turn-1', 'attempt-1', controller.signal);
+    expect(skipAutomatic).toHaveBeenCalledTimes(1);
+    expect(skipAutomatic).toHaveBeenCalledWith(anchor);
+    expect(turn.assistantFloor.data.simulation.outcome).toBe('skipped-by-config');
+    expect(start).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
   });
 
   it('stop 等待编排器结算并返回是否确有在途运行', async () => {

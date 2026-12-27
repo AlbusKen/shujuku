@@ -13,6 +13,7 @@ import { performContentOptimization_ACU, type ContentReplaceMode_ACU } from '../
 import { getLastOptimizedMessageIndex_ACU } from '../../service/plot/plot-logic';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
+import type { SharedWorldbookConfig_ACU, SharedWorldbookSource_ACU } from '../../service/worldbook/shared-worldbook-reader';
 import { useToastStore } from './toast-store';
 
 export type ContentReplaceMessageKind = 'info' | 'success' | 'warning' | 'error';
@@ -23,8 +24,6 @@ export interface ContentReplaceMessage {
   text: string;
   at: number;
 }
-
-import type { SharedWorldbookConfig_ACU, SharedWorldbookSource_ACU } from '../../service/worldbook/shared-worldbook-reader';
 
 export interface ContentReplaceRulePair {
   start: string;
