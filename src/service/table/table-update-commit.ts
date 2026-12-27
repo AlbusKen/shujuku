@@ -13,7 +13,9 @@ import { isAppendedOperationsWriteRejection_ACU, isCompatReadonlyWriteRejection_
 import type { ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-persist';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableCheckpointV2_ACU, TableMutationOperationV2_ACU, TableMutationSourceV2_ACU, TableWriteConflictUnitV2_ACU } from './storage-frame-v2-types';
 import {
-  buildSqlSheetBatchOperations_ACU,
+  buildSqlRowChanges_ACU,
+  extractTableNamesFromStatements,
+  mapSqlTableNamesToSheetKeys_ACU,
   rebindSqlMutationIdentifiers_ACU,
   SqliteWasmRecoveryAbortedError_ACU,
   SqliteWasmRecoveryBlockedError_ACU,
@@ -167,10 +169,6 @@ export function classifyPersistRejection_ACU(error: string | undefined): TableUp
     return 'precondition';
   }
   return 'infrastructure';
-}
-
-function normalizeSqlBindParams_ACU(params: (string | number | null)[] | undefined): (string | number | null)[][] | undefined {
-  return Array.isArray(params) && params.length > 0 ? [params.map(value => value ?? null)] : undefined;
 }
 
 /**
@@ -416,7 +414,10 @@ export async function runTableUpdateCommit_ACU<T>(
           if (staged && typeof staged.rollback === 'function') {
             rollbackBeforePersist = staged.rollback;
           }
-          if (!options.skipChatSave) {
+          // SQL 未改变数据时不提交空日志；填表进度仍走原提交入口。
+          if (operations?.length === 0 && applied.mutationResult && EXTERNAL_MUTATION_SOURCES_ACU.has(options.source)) {
+            commitRevisionWriteSet = [];
+          } else if (!options.skipChatSave) {
             assertExpectedCommitScope_ACU(options, '持久化前');
             assertPersistableRowIdentities_ACU(applied.tableData, options.reason, targetSheetKeys);
             const saveResult = await persistTablesToChatMessage_ACU({
@@ -561,6 +562,7 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
     const runtimeSql = runtimeData
       ? rebindSqlMutationIdentifiers_ACU([options.sql], runtimeData)[0]
       : options.sql;
+    const before = provider.getCurrentDataStrict_ACU?.() ?? runtimeData;
     const mutationResult = typeof provider.executeMutationRecoverable_ACU === 'function'
       ? await provider.executeMutationRecoverable_ACU(runtimeSql, options.params, {
         expectedChatKey: options.chatKey,
@@ -584,23 +586,14 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
     if (validationError) {
       return { success: false, error: validationError, mutationResult, tableData: tableData as TableDataObject_ACU };
     }
-    const runtimeOperations = options.operations ? undefined : buildSqlSheetBatchOperations_ACU(
-      [runtimeSql],
-      tableData as TableDataObject_ACU,
-      {
-        params: normalizeSqlBindParams_ACU(options.params),
-        fallbackTargetSheetKeys: options.targetSheetKeys || undefined,
-        allowSingleTargetFallback: true,
-        keepLegacyForUnclassified: true,
-        reason: 'manual_crud',
-      },
-    ).operations;
+    const keys = mapSqlTableNamesToSheetKeys_ACU(tableData, extractTableNamesFromStatements([runtimeSql]));
+    const changes = buildSqlRowChanges_ACU(runtimeData, before, tableData, keys.length ? keys : options.targetSheetKeys ?? [], 'manual_crud');
     return {
       success: true,
       value: options.mapValue({ mutationResult, tableData: tableData as TableDataObject_ACU }),
-      tableData: tableData as TableDataObject_ACU,
+      tableData: changes.tableData,
       mutationResult,
-      ...(runtimeOperations ? { persist: { operations: runtimeOperations } } : {}),
+      persist: { operations: options.operations ?? changes.operations },
     };
   });
 }

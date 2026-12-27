@@ -46,7 +46,6 @@ vi.mock('../../src/service/table/storage-mode', () => ({
 
 const {
   mockApplyParameterizedSqlMutation,
-  mockBuildSqlSheetBatchOperations,
   mockPersistTablesToChatMessage,
   mockRebindSqlMutationTableIdentifiers,
   mockRebindSqlMutationIdentifiers,
@@ -59,15 +58,6 @@ const {
   mockRunTableWriteTransaction,
 } = vi.hoisted(() => ({
   mockApplyParameterizedSqlMutation: vi.fn(),
-  mockBuildSqlSheetBatchOperations: vi.fn((statements: string[], _tableData: any, options: any) => ({
-    operations: [{
-      kind: 'sql_sheet_batch',
-      sheetKey: options.fallbackTargetSheetKeys?.[0] || 'sheet_0',
-      tableName: 'beibaowupinbiao',
-      statements,
-      reason: options.reason,
-    }],
-  })),
   mockPersistTablesToChatMessage: vi.fn().mockResolvedValue({ saved: true, messageIndex: 0 }),
   mockRebindSqlMutationTableIdentifiers: vi.fn((statements: string[]) => statements),
   mockRebindSqlMutationIdentifiers: vi.fn((statements: string[]) => statements),
@@ -112,8 +102,8 @@ vi.mock('../../src/service/table/table-storage-strategy', () => ({
 vi.mock('../../src/service/table/sql-table-service', async (importOriginal) => {
   const original = await importOriginal<typeof import('../../src/service/table/sql-table-service')>();
   return {
+    ...original,
     applyParameterizedSqlMutationToTableDataSnapshot_ACU: mockApplyParameterizedSqlMutation,
-    buildSqlSheetBatchOperations_ACU: mockBuildSqlSheetBatchOperations,
     rebindSqlMutationIdentifiers_ACU: mockRebindSqlMutationIdentifiers,
     rebindSqlMutationTableIdentifiers_ACU: mockRebindSqlMutationTableIdentifiers,
     SqliteWasmRecoveryAbortedError_ACU: original.SqliteWasmRecoveryAbortedError_ACU,

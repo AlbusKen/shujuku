@@ -121,7 +121,7 @@ vi.mock('../../../src/shared/json-helpers', () => ({
 import {
   applySqlEditsToTableDataSnapshot_ACU,
   assertNoHiddenPhysicalColumnMutations_ACU,
-  buildSqlSheetBatchOperations_ACU,
+  mapSqlTableNamesToSheetKeys_ACU,
   captureSqlTableApplyScope_ACU,
   extractRowIdsFromSqlSheetBatch_ACU,
   materializeSystemRowIdsForSqlInserts_ACU,
@@ -221,10 +221,7 @@ describe('rebindSqlMutationTableIdentifiers_ACU · 模板别名补充', () => {
       },
     } as any;
 
-    expect(buildSqlSheetBatchOperations_ACU(
-      ["UPDATE 主角信息 SET name = '阿不思' WHERE row_id = 1"],
-      aliasTemplate,
-    ).classifiedSheetKeys).toEqual(['sheet_zhujue']);
+    expect(mapSqlTableNamesToSheetKeys_ACU(aliasTemplate, extractTableNamesFromStatements(["UPDATE 主角信息 SET name = '阿不思' WHERE row_id = 1"]))).toEqual(['sheet_zhujue']);
   });
 
   it('AI 严格写入重绑定拒绝未知或冲突的作者 DDL 名，不保留原 SQL 交给 SQLite 猜测', () => {
@@ -486,20 +483,13 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     expect(inputSnapshot.sheet_0.content).toEqual([['row_id', 'item_name', 'quantity'], ['1', '铁剑', '3']]);
   });
 
-  it('构建 V2 SQL operation 时不把显式未知表名归属给唯一回退目标', () => {
-    const result = buildSqlSheetBatchOperations_ACU(
-      ['UPDATE missing_contract SET quantity = 9 WHERE row_id = 1'],
-      snapshotTableData,
-      {
-        fallbackTargetSheetKeys: ['sheet_0'],
-        allowSingleTargetFallback: true,
-        keepLegacyForUnclassified: true,
-      },
-    );
-
-    expect(result.classifiedSheetKeys).toEqual([]);
-    expect(result.unknownStatements).toEqual(['UPDATE missing_contract SET quantity = 9 WHERE row_id = 1']);
-    expect(result.operations).toEqual([{ kind: 'sql_batch', statements: ['UPDATE missing_contract SET quantity = 9 WHERE row_id = 1'] }]);
+  it('显式未知表名不归入唯一回退目标', async () => {
+    const result = await applySqlEditsToTableDataSnapshot_ACU('UPDATE missing_contract SET quantity = 9 WHERE row_id = 1',
+      snapshotTableData, 'auto_standard', { targetSheetKeys: ['sheet_0'], requireSheetScopedOperations: true, allowSingleTargetFallback: true });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('missing_contract');
+    expect(result.modifiedKeys).toEqual([]);
+    expect(result.operations).toBeUndefined();
   });
 
   it('SQL 失败时返回错误且不污染输入快照与全局状态', async () => {
@@ -512,7 +502,7 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     expect(mockCurrentJsonTableData).toBeNull();
   });
 
-  it('严格单表日志模式下返回 sql_sheet_batch 而不是旧 sql_batch', async () => {
+  it('严格单表日志模式下只记录执行后的行', async () => {
     const inputSnapshot = JSON.parse(JSON.stringify(snapshotTableData));
     const result = await applySqlEditsToTableDataSnapshot_ACU(
       "UPDATE inventory SET quantity = 9 WHERE row_id = 1; INSERT INTO inventory (item_name, quantity) VALUES ('治疗药水', 5);",
@@ -522,19 +512,13 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     );
 
     expect(result.success).toBe(true);
-    expect(result.operations).toEqual([{
-      kind: 'sql_sheet_batch',
-      sheetKey: 'sheet_0',
-      statements: [
-        'UPDATE beibaowupinbiao SET quantity = 9 WHERE row_id = 1',
-        "INSERT INTO beibaowupinbiao (row_id, item_name, quantity) VALUES (2, '治疗药水', 5)",
-      ],
-      tableName: 'beibaowupinbiao',
-      reason: 'system',
-    }]);
+    expect(result.operations).toEqual([
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '铁剑', '9'] },
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '治疗药水', '5'] },
+    ]);
   });
 
-  it('目标表可识别的 WITH UPDATE 记录为 sql_sheet_batch', async () => {
+  it('WITH UPDATE 记录最终行', async () => {
     const inputSnapshot = JSON.parse(JSON.stringify(snapshotTableData));
     const result = await applySqlEditsToTableDataSnapshot_ACU(
       "WITH selected AS (SELECT 1 AS row_id) UPDATE inventory SET quantity = 9 WHERE row_id IN (SELECT row_id FROM selected);",
@@ -545,13 +529,7 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
 
     expect(result.success).toBe(true);
     expect(result.workingData?.sheet_0.content[1]).toEqual(['1', '铁剑', '9']);
-    expect(result.operations).toEqual([{
-      kind: 'sql_sheet_batch',
-      sheetKey: 'sheet_0',
-      statements: ['WITH selected AS (SELECT 1 AS row_id) UPDATE beibaowupinbiao SET quantity = 9 WHERE row_id IN (SELECT row_id FROM selected)'],
-      tableName: 'beibaowupinbiao',
-      reason: 'system',
-    }]);
+    expect(result.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '铁剑', '9'] }]);
   });
 
   it('无显式列清单的 INSERT SELECT 维持 fail-closed（无法确定 row_id 之外的列对应）', async () => {
@@ -696,8 +674,9 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
 
     expect(result.success).toBe(true);
     expect(result.workingData?.sheet_0.content.slice(1).map((row: any[]) => row[0])).toEqual(['1', '3', '4', '5']);
-    expect((result.operations?.[0] as any).statements).toEqual([
-      "INSERT INTO beibaowupinbiao (row_id, item_name, quantity) VALUES (4, '药水', 5), (5, '卷轴', 2)",
+    expect(result.operations).toEqual([
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '4', cells: ['4', '药水', '5'] },
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '5', cells: ['5', '卷轴', '2'] },
     ]);
   });
 
@@ -708,7 +687,7 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
       mockLockSettings.value = { tableUpdateLocks: {}, specialIndexLocks: {} };
     });
 
-    it('锁定行被 UPDATE：workingData 恢复前像，补偿语句进入 operations，revertedByLocks 上报', async () => {
+    it('锁定行被 UPDATE：workingData 恢复前像，补偿后无净变化不记操作，revertedByLocks 上报', async () => {
       mockLockSettings.value.tableUpdateLocks = {
         [LOCK_SCOPE_KEY]: { sheet_0: { v: 2, rowIds: ['1'], colNames: [], cells: [] } },
       };
@@ -726,11 +705,7 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
       expect(result.revertedByLocks).toEqual([
         { sheetKey: 'sheet_0', tableName: '背包物品表', kind: 'cell_restored', rowId: '1', colName: 'quantity' },
       ]);
-      // 补偿语句必须与原始语句一起持久化（冷回放重放 SQL 时才能得到同样结果）
-      const statements = (result.operations?.[0] as any).statements as string[];
-      expect(statements).toHaveLength(2);
-      expect(statements[0]).toContain('SET quantity = 99');
-      expect(statements[1]).toBe(`UPDATE "beibaowupinbiao" SET "quantity" = '3' WHERE "row_id" = '1';`);
+      expect(result.operations).toEqual([]);
     });
 
     it('锁定行被 DELETE：整行恢复', async () => {
@@ -822,7 +797,7 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     expect(result.join('\n')).not.toContain('666');
   });
 
-  it('普通表保留 INSERT OR REPLACE 原生语义，并将实际 SQL 写入单表 operation', async () => {
+  it('普通表保留 INSERT OR REPLACE 原生语义，并记录两行结果', async () => {
     const inputSnapshot = JSON.parse(JSON.stringify(snapshotTableData));
     inputSnapshot.sheet_0.sourceData.ddl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT NOT NULL, quantity INTEGER DEFAULT 1);';
     inputSnapshot.sheet_0.content = [
@@ -848,10 +823,10 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
       ['1', '新物品', '9'],
       ['2', '新卷轴', '8'],
     ]);
-    expect(result.operations).toEqual([{
-      kind: 'sql_sheet_batch', sheetKey: 'sheet_0', statements: [sql.replace('inventory', 'beibaowupinbiao').replace(/;$/, '')],
-      tableName: 'beibaowupinbiao', reason: 'system',
-    }]);
+    expect(result.operations).toEqual([
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '新物品', '9'] },
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '新卷轴', '8'] },
+    ]);
   });
 
   it('REPLACE INTO 执行后返回 modifiedKeys 并生成单表 operation', async () => {
@@ -877,13 +852,7 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
       ['1', 'INSERT INTO quest_log', '9'],
     ]);
     expect(result.workingData?.sheet_1.content).toEqual([['row_id', 'value'], ['1', '旧任务']]);
-    expect(result.operations).toEqual([{
-      kind: 'sql_sheet_batch',
-      sheetKey: 'sheet_0',
-      statements: ["REPLACE INTO beibaowupinbiao (row_id, item_name, quantity) VALUES (1, 'INSERT INTO quest_log', 9)"],
-      tableName: 'beibaowupinbiao',
-      reason: 'system',
-    }]);
+    expect(result.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'INSERT INTO quest_log', '9'] }]);
   });
 
   it.each([
@@ -1252,48 +1221,38 @@ describe('extractRowIdsFromSqlSheetBatch_ACU', () => {
   });
 });
 
-describe('buildSqlSheetBatchOperations_ACU', () => {
+describe('SQL 执行后按表生成记录', () => {
   const tableData: any = {
-    sheet_0: { uid: 'inventory', name: '背包表', sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, value TEXT);' } },
-    sheet_1: { uid: 'quest_log', name: '任务表', sourceData: { ddl: 'CREATE TABLE quest_log (row_id INTEGER PRIMARY KEY, value TEXT);' } },
+    mate: { type: 'acu', version: 1 },
+    sheet_0: { uid: 'inventory', name: '背包表', content: [['row_id', 'value']], sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, value TEXT);' } },
+    sheet_1: { uid: 'quest_log', name: '任务表', content: [['row_id', 'value']], sourceData: { ddl: 'CREATE TABLE quest_log (row_id INTEGER PRIMARY KEY, value TEXT);' } },
   };
 
-  it('按 SQL 表名归类为单表 sql_sheet_batch，并按相邻同表合并', () => {
-    const result = buildSqlSheetBatchOperations_ACU([
-      "INSERT INTO inventory VALUES (1, 'a')",
-      "UPDATE inventory SET value = 'b' WHERE row_id = 1",
-      "INSERT INTO quest_log VALUES (1, 'q')",
-    ], tableData, { reason: 'system' });
-
+  it('同表连续操作只记录最终结果，不合并不同表', async () => {
+    const result = await applySqlEditsToTableDataSnapshot_ACU(
+      "INSERT INTO inventory (value) VALUES ('a'); UPDATE inventory SET value = 'b' WHERE row_id = 1; INSERT INTO quest_log (value) VALUES ('q')", tableData);
+    expect(result.success, result.error).toBe(true);
+    expect(result.modifiedKeys).toEqual(['sheet_0', 'sheet_1']);
     expect(result.operations).toEqual([
-      { kind: 'sql_sheet_batch', sheetKey: 'sheet_0', statements: ["INSERT INTO inventory VALUES (1, 'a')", "UPDATE inventory SET value = 'b' WHERE row_id = 1"], tableName: 'beibaobiao', reason: 'system' },
-      { kind: 'sql_sheet_batch', sheetKey: 'sheet_1', statements: ["INSERT INTO quest_log VALUES (1, 'q')"], tableName: 'renwubiao', reason: 'system' },
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'b'] },
+      { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '1', cells: ['1', 'q'] },
     ]);
-    expect(result.unknownStatements).toEqual([]);
-    expect(result.ambiguousStatements).toEqual([]);
   });
 
-  it('单目标 fallback 只在显式允许时把未知 SQL 归入目标 sheet', () => {
-    const result = buildSqlSheetBatchOperations_ACU(
-      ['CREATE TABLE temp_table (row_id INTEGER PRIMARY KEY)'],
-      tableData,
-      { fallbackTargetSheetKeys: ['sheet_0'], allowSingleTargetFallback: true, reason: 'system' },
-    );
-
-    expect(result.operations).toEqual([{ kind: 'sql_sheet_batch', sheetKey: 'sheet_0', statements: ['CREATE TABLE temp_table (row_id INTEGER PRIMARY KEY)'], tableName: 'beibaobiao', reason: 'system' }]);
-    expect(result.unknownStatements).toEqual(['CREATE TABLE temp_table (row_id INTEGER PRIMARY KEY)']);
+  it('单目标 fallback 不会把未知 SQL 写到目标表', async () => {
+    const result = await applySqlEditsToTableDataSnapshot_ACU('CREATE TABLE temp_table (row_id INTEGER PRIMARY KEY)',
+      tableData, 'auto_standard', { targetSheetKeys: ['sheet_0'], allowSingleTargetFallback: true });
+    expect(result.success).toBe(false);
+    expect(result.modifiedKeys).toEqual([]);
+    expect(result.operations).toBeUndefined();
   });
 
-  it('未归属语句在不允许单表 fallback 时保留为兼容 sql_batch', () => {
-    const result = buildSqlSheetBatchOperations_ACU(
-      ['UPDATE untracked_table SET value = 1'],
-      tableData,
-      { keepLegacyForUnclassified: true, reason: 'system' },
-    );
-
-    expect(result.operations).toEqual([{ kind: 'sql_batch', statements: ['UPDATE untracked_table SET value = 1'] }]);
-    expect(result.unknownStatements).toEqual(['UPDATE untracked_table SET value = 1']);
-    expect(result.ambiguousStatements).toEqual([]);
+  it('未知表不再产生兼容语句记录', async () => {
+    const result = await applySqlEditsToTableDataSnapshot_ACU('UPDATE untracked_table SET value = 1', tableData);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('untracked_table');
+    expect(result.modifiedKeys).toEqual([]);
+    expect(result.operations).toBeUndefined();
   });
 });
 

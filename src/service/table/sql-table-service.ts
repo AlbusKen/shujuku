@@ -22,6 +22,7 @@ import type {
 } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU, Mate_ACU, Sheet_ACU } from '../../shared/models/table-data';
 import { CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU } from '../../data/storage/chat-history';
+import { buildIncrementalSheetOperationsFromDiff_ACU } from './sheet-diff-operations';
 import type { TableMutationOperationV2_ACU, TableSqlBindValueV2_ACU } from './storage-frame-v2-types';
 import {
   SqliteEngine,
@@ -72,26 +73,10 @@ export interface SnapshotSqlApplyResult_ACU extends ApplyEditsResult {
   revertedByLocks?: LockRevertItem_ACU[];
 }
 
-export interface SqlSheetBatchBuildResult_ACU {
-  operations: TableMutationOperationV2_ACU[];
-  classifiedSheetKeys: string[];
-  unknownStatements: string[];
-  ambiguousStatements: string[];
-}
-
-export interface SqlSheetBatchBuildOptions_ACU {
-  params?: TableSqlBindValueV2_ACU[][];
-  fallbackTargetSheetKeys?: string[];
-  allowSingleTargetFallback?: boolean;
-  keepLegacyForUnclassified?: boolean;
-  reason?: 'manual_crud' | 'import' | 'system';
-}
-
 export interface SnapshotSqlOperationOptions_ACU {
   targetSheetKeys?: string[];
   requireSheetScopedOperations?: boolean;
   allowSingleTargetFallback?: boolean;
-  keepLegacyForUnclassified?: boolean;
 }
 
 const DEFAULT_MATE_ACU: Mate_ACU = {
@@ -1405,103 +1390,34 @@ export function mapSqlTableNamesToSheetKeys_ACU(tableData: TableDataObject_ACU |
   return [...matchedKeys];
 }
 
-function appendSqlSheetBatchOperation_ACU(
-  operations: TableMutationOperationV2_ACU[],
-  sheetKey: string,
-  statement: string,
-  param: TableSqlBindValueV2_ACU[] | undefined,
-  reason: 'manual_crud' | 'import' | 'system',
-  tableName: string,
-): void {
-  const last = operations[operations.length - 1] as any;
-  if (last?.kind === 'sql_sheet_batch' && last.sheetKey === sheetKey) {
-    if (last.tableName !== tableName) throw new Error(`sql_sheet_batch 合并时发现 runtime 表名不一致：${sheetKey}。`);
-    last.statements.push(statement);
-    if (param !== undefined || Array.isArray(last.params)) {
-      if (!Array.isArray(last.params)) last.params = [];
-      last.params.push(param || []);
+/** 同一引擎的两次导出只用来识别变化；未改行沿用聊天中的格式和位置。 */
+export function buildSqlRowChanges_ACU(
+  original: TableDataObject_ACU | null | undefined,
+  before: TableDataObject_ACU | null | undefined,
+  after: TableDataObject_ACU,
+  sheetKeys: readonly string[],
+  reason: 'system' | 'manual_crud' = 'system',
+): { tableData: TableDataObject_ACU; operations: TableMutationOperationV2_ACU[] } {
+  const operations = buildIncrementalSheetOperationsFromDiff_ACU(before, after, sheetKeys, reason);
+  const tableData = { ...after, ...original };
+  // 不以 SQLite 导出的整库覆盖未写表（INTEGER 亲和性、按主键排序等不是 SQL 改动）。
+  for (const op of operations) {
+    if (op.kind !== 'row_upsert' && op.kind !== 'row_delete' && op.kind !== 'sheet_replace') continue;
+    const key = op.sheetKey;
+    const source = original?.[key] as Sheet_ACU | undefined;
+    if (!source || op.kind === 'sheet_replace') {
+      tableData[key] = after[key];
+      continue;
     }
-    return;
+    if (tableData[key] === source) tableData[key] = { ...source, content: source.content.slice() };
+    const content = (tableData[key] as Sheet_ACU).content;
+    const index = content.findIndex((row, i) => i > 0 && row[0] === op.rowId);
+    if (op.kind === 'row_delete') {
+      if (index > 0) content.splice(index, 1);
+    } else if (index > 0) content[index] = [...op.cells];
+    else content.push([...op.cells]);
   }
-  operations.push({
-    kind: 'sql_sheet_batch',
-    sheetKey,
-    statements: [statement],
-    ...(param !== undefined ? { params: [param] } : {}),
-    tableName,
-    reason,
-  });
-}
-
-function appendLegacySqlBatchOperation_ACU(
-  operations: TableMutationOperationV2_ACU[],
-  statement: string,
-  param: TableSqlBindValueV2_ACU[] | undefined,
-): void {
-  const last = operations[operations.length - 1] as any;
-  if (last?.kind === 'sql_batch') {
-    last.statements.push(statement);
-    if (param !== undefined || Array.isArray(last.params)) {
-      if (!Array.isArray(last.params)) last.params = [];
-      last.params.push(param || []);
-    }
-    return;
-  }
-  operations.push({
-    kind: 'sql_batch',
-    statements: [statement],
-    ...(param !== undefined ? { params: [param] } : {}),
-  });
-}
-
-export function buildSqlSheetBatchOperations_ACU(
-  statements: string[],
-  tableData: TableDataObject_ACU,
-  options: SqlSheetBatchBuildOptions_ACU = {},
-): SqlSheetBatchBuildResult_ACU {
-  const operations: TableMutationOperationV2_ACU[] = [];
-  const classifiedSheetKeys = new Set<string>();
-  const unknownStatements: string[] = [];
-  const ambiguousStatements: string[] = [];
-  const fallbackTargetSheetKeys = Array.isArray(options.fallbackTargetSheetKeys)
-    ? options.fallbackTargetSheetKeys.filter(key => typeof key === 'string' && key.startsWith('sheet_'))
-    : [];
-  const allowFallback = options.allowSingleTargetFallback === true && fallbackTargetSheetKeys.length === 1;
-  const keepLegacy = options.keepLegacyForUnclassified === true;
-  const reason = options.reason || 'system';
-
-  (Array.isArray(statements) ? statements : []).forEach((statement, index) => {
-    if (typeof statement !== 'string' || !statement.trim()) return;
-    const param = Array.isArray(options.params) ? options.params[index] : undefined;
-    const tableNames = extractTableNamesFromStatements([statement]);
-    const sheetKeys = mapSqlTableNamesToSheetKeys_ACU(tableData, tableNames);
-    if (sheetKeys.length === 1) {
-      const sheetKey = sheetKeys[0];
-      classifiedSheetKeys.add(sheetKey);
-      appendSqlSheetBatchOperation_ACU(operations, sheetKey, statement, param, reason, getPhysicalTableNameForSheet_ACU(tableData, sheetKey));
-      return;
-    }
-    if (sheetKeys.length === 0 && tableNames.length === 0 && allowFallback) {
-      const sheetKey = fallbackTargetSheetKeys[0];
-      classifiedSheetKeys.add(sheetKey);
-      unknownStatements.push(statement);
-      appendSqlSheetBatchOperation_ACU(operations, sheetKey, statement, param, reason, getPhysicalTableNameForSheet_ACU(tableData, sheetKey));
-      return;
-    }
-    if (sheetKeys.length > 1) {
-      ambiguousStatements.push(statement);
-    } else {
-      unknownStatements.push(statement);
-    }
-    if (keepLegacy) appendLegacySqlBatchOperation_ACU(operations, statement, param);
-  });
-
-  return {
-    operations,
-    classifiedSheetKeys: [...classifiedSheetKeys],
-    unknownStatements,
-    ambiguousStatements,
-  };
+  return { tableData, operations };
 }
 
 export class SqlTableService implements ITableStorageProvider {
@@ -3440,18 +3356,12 @@ export async function applyParameterizedSqlMutationToTableDataSnapshot_ACU(
     const runtimeSql = rebindSqlMutationIdentifiers_ACU([normalizedSql], snapshotCopy)[0];
     await engine.init();
     syncBridge.loadFromTableData(snapshotCopy, { strict: true });
+    const before = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const result = engine.run(runtimeSql, params);
     const workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const modifiedTableNames = extractTableNamesFromStatements([runtimeSql]);
     const modifiedKeys = mapSqlTableNamesToSheetKeys_ACU(workingData, modifiedTableNames);
-    const normalizedParams = Array.isArray(params) && params.length > 0 ? params.map(value => value ?? null) : undefined;
-    const operationBuild = buildSqlSheetBatchOperations_ACU([runtimeSql], workingData, {
-      params: normalizedParams ? [normalizedParams] : undefined,
-      fallbackTargetSheetKeys: operationOptions.targetSheetKeys,
-      allowSingleTargetFallback: operationOptions.allowSingleTargetFallback === true,
-      keepLegacyForUnclassified: true,
-      reason: 'system',
-    });
+    const changes = buildSqlRowChanges_ACU(tableData, before, workingData, modifiedKeys);
 
     logDebug_ACU(`[SqlTableService] 参数化快照 SQL 执行成功: changes=${result.changes}, modifiedKeys=${modifiedKeys.join(',')}`);
     return {
@@ -3459,8 +3369,8 @@ export async function applyParameterizedSqlMutationToTableDataSnapshot_ACU(
       modifiedKeys,
       appliedEdits: 1,
       changes: result.changes,
-      workingData,
-      operations: operationBuild.operations,
+      workingData: changes.tableData,
+      operations: changes.operations,
     };
   });
 }
@@ -3500,6 +3410,7 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
     // 先 hydrate 再物化：INSERT…SELECT/WITH 的 SELECT 预执行需要一个已载入快照的引擎。
     await engine.init();
     syncBridge.loadFromTableData(snapshotCopy, { strict: true });
+    const before = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const statements = materializeSystemRowIdsForSqlInserts_ACU(reboundStatements, snapshotCopy, undefined, {
       selectQueryRunner: (sql: string) => engine.query(sql),
     }).filter(Boolean);
@@ -3509,7 +3420,7 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
     const modifiedTableNames = extractTableNamesFromStatements(statements);
     const modifiedKeys = mapSqlTableNamesToSheetKeys_ACU(interimData, modifiedTableNames);
     // 锁定差异回滚：前像用调用方传入的 tableData（snapshotCopy 在 rebind/物化中可能
-    // 被写入 row_id 预留），补偿语句必须与原始语句一起持久化以保证冷回放一致。
+    // 被写入 row_id 预留），在补偿后再比对最终结果。
     const lockEnforcement = enforceTableLocksAfterSqlApply_ACU(
       engine,
       syncBridge,
@@ -3517,24 +3428,15 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
       interimData,
       modifiedKeys,
     );
-    const workingData = lockEnforcement.workingData;
-    const persistedStatements = lockEnforcement.statements.length > 0
-      ? [...statements, ...lockEnforcement.statements]
-      : statements;
-    const operationBuild = buildSqlSheetBatchOperations_ACU(persistedStatements, workingData, {
-      fallbackTargetSheetKeys: operationOptions.targetSheetKeys,
-      allowSingleTargetFallback: operationOptions.allowSingleTargetFallback === true,
-      keepLegacyForUnclassified: true,
-      reason: 'system',
-    });
+    const changes = buildSqlRowChanges_ACU(tableData, before, lockEnforcement.workingData, modifiedKeys);
 
     logDebug_ACU(`[SqlTableService] 快照 SQL 执行成功: ${statements.length} 条语句, modifiedKeys=${modifiedKeys.join(',')}${lockEnforcement.reverted.length > 0 ? `, 锁定回滚 ${lockEnforcement.reverted.length} 处` : ''}`);
     return {
       success: true,
       modifiedKeys,
       appliedEdits: _updateMode === 'new_columns' ? totalChanges : statements.length,
-      workingData,
-      operations: operationBuild.operations,
+      workingData: changes.tableData,
+      operations: changes.operations,
       ...(lockEnforcement.reverted.length > 0 ? { revertedByLocks: lockEnforcement.reverted } : {}),
     };
   });

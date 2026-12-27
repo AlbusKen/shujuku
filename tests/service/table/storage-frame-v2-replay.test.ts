@@ -296,13 +296,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
       ['3', '盾牌'],
       ['4', '药水'],
     ]);
-    expect(liveResult.operations).toEqual([{
-      kind: 'sql_sheet_batch',
-      sheetKey: 'sheet_0',
-      statements: ["INSERT INTO inventory (row_id, name) VALUES (4, '药水')"],
-      tableName: 'inventory',
-      reason: 'system',
-    }]);
+    expect(liveResult.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '4', cells: ['4', '药水'] }]);
 
     const chat = [{
       is_user: false,
@@ -349,13 +343,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     );
 
     expect(liveResult.success, liveResult.error).toBe(true);
-    expect(liveResult.operations).toEqual([{
-      kind: 'sql_sheet_batch',
-      sheetKey: 'sheet_0',
-      statements: ["INSERT OR REPLACE INTO inventory (row_id, name) VALUES (1, '新槽位一')"],
-      tableName: 'inventory',
-      reason: 'system',
-    }]);
+    expect(liveResult.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '新槽位一'] }]);
 
     const chat = [{
       is_user: false,
@@ -402,10 +390,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     );
     expect(liveResult.success, liveResult.error).toBe(true);
     expect(liveResult.workingData).toBeDefined();
-    expect(liveResult.operations).toEqual([{
-      kind: 'sql_sheet_batch', sheetKey: 'sheet_0', tableName: 'inventory', reason: 'system',
-      statements: ["INSERT OR REPLACE INTO inventory (row_id, name) VALUES (1, '新槽位一')"],
-    }]);
+    expect(liveResult.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '新槽位一'] }]);
 
     const chat = [{
       is_user: false,
@@ -987,7 +972,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
       expect(result.success, `${aliases[index]}: ${result.error || ''}`).toBe(true);
       expect(result.modifiedKeys).toEqual(['sheet_zhu_jue_xin_xi']);
       expect(result.operations).toHaveLength(1);
-      expect(result.operations?.[0]).toMatchObject({ kind: 'sql_sheet_batch', sheetKey: 'sheet_zhu_jue_xin_xi' });
+      expect(result.operations?.[0]).toEqual({ kind: 'row_upsert', sheetKey: 'sheet_zhu_jue_xin_xi', rowId: '1', cells: ['1', `第${index + 1}次填表`] });
       operations.push(...(result.operations || []));
       workingData = result.workingData;
     }

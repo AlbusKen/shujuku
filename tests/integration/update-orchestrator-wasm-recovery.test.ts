@@ -505,9 +505,7 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
       const savedRows = h.persistCalls[0].tableData.sheet_items.content.slice(1);
       expect(savedRows.map((row: string[]) => row[1])).toEqual(['初始铁剑', '炎魔长剑']);
       expect(h.persistCalls[0].operations).toHaveLength(1);
-      expect(h.persistCalls[0].operations[0].kind).toBe('sql_sheet_batch');
-      expect(h.persistCalls[0].operations[0].statements).toHaveLength(1);
-      expect(h.persistCalls[0].operations[0].statements[0]).toMatch(/row_id/i);
+      expect(h.persistCalls[0].operations[0]).toEqual({ kind: 'row_upsert', sheetKey: 'sheet_items', rowId: '2', cells: ['2', '炎魔长剑'] });
     });
 
     it('持续越界：只重试一次 SQL 并归 infrastructure，不再调用模型且零写入', async () => {

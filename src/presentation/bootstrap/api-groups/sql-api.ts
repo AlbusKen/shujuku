@@ -9,7 +9,7 @@ import { ensureStorageProviderReady_ACU, getStorageProvider, getStorageRuntimeHe
 import { isSqliteMode } from '../../../service/table/storage-mode';
 import { resolvePhysicalTableNames_ACU } from '../../../shared/sheet-identity';
 import { runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../service/table/table-update-commit';
-import { buildSqlSheetBatchOperations_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
+import { buildSqlRowChanges_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
 import type { TableWriteConflictUnitV2_ACU } from '../../../service/table/storage-frame-v2-types';
 import type { SqlMutationResult, SqlQueryResult } from '../../../shared/table-storage-provider';
 import { buildSheetColumnAliasMap_ACU, buildSheetTableAliasMap_ACU, type ReadQueryResolveResult_ACU } from '../../../shared/sql-read-resolver';
@@ -659,6 +659,7 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                         splitSqlStatements(String(args.sql || '').replace(/<!--|-->/g, '').trim()),
                         runtimeData,
                     );
+                    const before = provider.getCurrentDataStrict_ACU?.() ?? runtimeData;
                     const batchResult = typeof provider.applyEditsBatchRecoverable_ACU === 'function'
                         ? await provider.applyEditsBatchRecoverable_ACU(runtimeStatements, 'raw_sql_api', undefined, {
                             expectedIsolationKey: getCurrentIsolationKey_ACU(),
@@ -678,21 +679,12 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     if (!tableData) {
                         return { success: false, error: 'SQLite runtime data export failed' };
                     }
-                    const operationBuild = buildSqlSheetBatchOperations_ACU(
-                        runtimeStatements,
-                        tableData as any,
-                        {
-                            fallbackTargetSheetKeys: args.targetSheetKeys || undefined,
-                            allowSingleTargetFallback: true,
-                            keepLegacyForUnclassified: true,
-                            reason: 'manual_crud',
-                        },
-                    );
+                    const changes = buildSqlRowChanges_ACU(runtimeData, before, tableData, batchResult.modifiedKeys, 'manual_crud');
                     return {
                         success: true,
-                        tableData: tableData as any,
+                        tableData: changes.tableData,
                         mutationResult: { changes: batchResult.appliedEdits, errors: [] },
-                        persist: { operations: operationBuild.operations },
+                        persist: { operations: changes.operations },
                         value: {
                             success: true,
                             modifiedKeys: batchResult.modifiedKeys,

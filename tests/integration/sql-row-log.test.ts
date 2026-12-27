@@ -1,0 +1,188 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+
+const host = vi.hoisted(() => ({
+  chat: [] as any[], metadata: {}, id: '', template: '', disk: '',
+  save: vi.fn(async () => { host.disk = JSON.stringify(host.chat); }),
+}));
+vi.mock('../../src/shared/host-api', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/shared/host-api')>(),
+  SillyTavern_API_ACU: {
+    get chat() { return host.chat; }, get chatMetadata() { return host.metadata; },
+    get chatId() { return host.id; }, getCurrentChatId: () => host.id,
+    saveChat: host.save, saveMetadata: vi.fn(),
+  },
+}));
+vi.mock('../../src/data/gateways/chat-gateway', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/data/gateways/chat-gateway')>(),
+  getChatArray_ACU: () => host.chat, getChatLength_ACU: () => host.chat.length,
+  saveChatToHost_ACU: host.save, saveChatToHostCoalesced_ACU: host.save, saveChatToHostStrict_ACU: host.save,
+}));
+vi.mock('../../src/data/repositories/profile-repo', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/data/repositories/profile-repo')>(),
+  readProfileTemplateFromStorage_ACU: () => host.template,
+}));
+vi.mock('../../src/data/storage/chat-history', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/data/storage/chat-history')>(),
+  getActiveChatStorageIdentity_ACU: () => host.id,
+}));
+vi.mock('../../src/service/worldbook/pipeline', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/service/worldbook/pipeline')>(),
+  updateReadableLorebookEntry_ACU: vi.fn(), loadAllChatMessages_ACU: vi.fn(),
+}));
+
+import { buildDefaultExportConfig_ACU } from '../../src/service/worldbook/injection-engine-config';
+import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json';
+import { settings_ACU, _set_currentChatFileIdentifier_ACU, currentJsonTableData_ACU } from '../../src/service/runtime/state-manager';
+import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
+import { disposeStorageProvider, initStorageProvider } from '../../src/service/table/table-storage-strategy';
+import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
+import { applyUnifiedGroupFillResponses_ACU } from '../../src/service/table/update-orchestrator';
+import { applyParameterizedSqlMutationToTableDataSnapshot_ACU, applySqlEditsToTableDataSnapshot_ACU } from '../../src/service/table/sql-table-service';
+import { createTableCrudApi } from '../../src/presentation/bootstrap/api-groups/table-crud-api';
+import { createSqlApi } from '../../src/presentation/bootstrap/api-groups/sql-api';
+import { useSqlConsole } from '../../src/presentation-v2/composables/useSqlConsole';
+
+function sheet(name: string, rows: string[][], orderNo: number, type = 'TEXT') {
+  return {
+    uid: `sheet_${name}`, name, orderNo, content: [['row_id', 'value'], ...rows],
+    sourceData: { ddl: `CREATE TABLE ${name} (row_id INTEGER PRIMARY KEY, value ${type});` },
+    updateConfig: { contextDepth: 5, updateFrequency: 1, batchSize: 1, skipFloors: 0, groupId: -1 }, exportConfig: buildDefaultExportConfig_ACU(name),
+  };
+}
+function data() {
+  return {
+    mate: { type: 'acu', version: 1 },
+    sheet_alpha: sheet('alpha', [['1', 'old']], 0),
+    sheet_beta: sheet('beta', [['2', '007'], ['1', '42']], 1, 'INTEGER'),
+  };
+}
+const ctx = { getApi: () => ({ _notifyTableUpdate: vi.fn() }) } as any;
+const crud = createTableCrudApi(ctx);
+const sql = createSqlApi(ctx);
+const target = { tableName: 'alpha', rowIndex: 1, skipNotify: true, skipRefresh: true };
+const batch = "UPDATE alpha SET value='first'; UPDATE beta SET value=99 WHERE row_id=1";
+const subquery = 'UPDATE alpha SET value=(SELECT value FROM beta WHERE row_id=1)';
+const upsert = (value: string, id = '1', sheetKey = 'sheet_alpha') => ({ kind: 'row_upsert', sheetKey, rowId: id, cells: [id, value] });
+const entries = (disk: string) => JSON.parse(disk).flatMap((m: any) => m.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.logEntries ?? []);
+
+async function open(storageMode: 'native' | 'sqlite', legacy = false) {
+  setActivePinia(createPinia());
+  host.id = `row-log-${storageMode}-${crypto.randomUUID()}`;
+  host.metadata = {};
+  Object.assign(settings_ACU, { storageMode, dataIsolationEnabled: false, dataIsolationCode: '', silentModeEnabled: true });
+  _set_currentChatFileIdentifier_ACU(host.id);
+  const initial = data();
+  host.template = JSON.stringify(initial);
+  _set_TABLE_TEMPLATE_ACU(host.template);
+  const logEntries = legacy ? [{ seq: 1, createdAt: 2, source: 'manual_crud', operations: [{
+    kind: 'sql_sheet_batch', sheetKey: 'sheet_alpha', tableName: 'alpha', statements: ["UPDATE alpha SET value='legacy'"], reason: 'manual_crud',
+  }] }] : [];
+  host.chat = [{ is_user: false, mes: 'root', TavernDB_ACU_IsolatedData: { '': {
+    _acu_storage_version: 2, storageFrame: { version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: initial }, logEntries },
+  } } }, { is_user: false, mes: 'next' }];
+  applyTemplateScopeForCurrentChat_ACU();
+  await initStorageProvider();
+  expect(currentJsonTableData_ACU?.sheet_alpha.content[1]).toEqual(['1', legacy ? 'legacy' : 'old']);
+  host.disk = JSON.stringify(host.chat);
+  host.save.mockClear();
+}
+afterEach(() => { disposeStorageProvider(); clearLiveReplayCache_ACU(); });
+
+async function expectColdReplay() {
+  const display = structuredClone(currentJsonTableData_ACU);
+  disposeStorageProvider();
+  clearLiveReplayCache_ACU();
+  host.chat = JSON.parse(host.disk);
+  const replay = await loadTableStateFromFramesV2Detailed_ACU(host.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+  for (const key of ['sheet_alpha', 'sheet_beta']) expect(replay?.data?.[key].content, key).toEqual(display?.[key].content);
+  return replay!.data;
+}
+
+describe.each(['native', 'sqlite'] as const)('%s 行记录落盘与冷回放', mode => {
+  it.each([
+    ['updateCell', () => crud.updateCell({ ...target, column: 'value', value: 'new' }), upsert('new')],
+    ['updateRow', () => crud.updateRow({ ...target, data: { value: 'new' } }), upsert('new')],
+    ['insertRow', () => crud.insertRow({ ...target, data: { value: 'new' } }), upsert('new', '2')],
+    ['deleteRow', () => crud.deleteRow(target), { kind: 'row_delete', sheetKey: 'sheet_alpha', rowId: '1' }],
+  ] as const)('%s', async (_, write, operation) => {
+    await open(mode);
+    expect(await write()).toBe(_ === 'insertRow' ? 2 : true);
+    expect(entries(host.disk).flatMap((e: any) => e.operations)).toEqual([operation]);
+    await expectColdReplay();
+  });
+
+  it('AI 分组填表', async () => {
+    await open(mode);
+    const baseSnapshot = structuredClone(currentJsonTableData_ACU)!;
+    const tableEditText = mode === 'sqlite' ? "INSERT INTO alpha (value) VALUES ('ai')" : 'insertRow(0, {"0":"ai"})';
+    const result = await applyUnifiedGroupFillResponses_ACU([{
+      success: true, attempt: 1, tableEditText, aiResponse: `<tableEdit>\n<!--\n${tableEditText}\n-->\n</tableEdit>`,
+      job: { groupKey: 'a', groupId: 1, batchNumber: 1, saveTargetIndex: 1, targetSheetKeys: ['sheet_alpha'],
+        updateMode: 'auto_standard', messagesForContext: [], baseSnapshot, isImportMode: false },
+    }] as any, baseSnapshot, { saveTargetIndex: 1, updateMode: 'auto_standard', isImportMode: false });
+    expect(result.success, result.error).toBe(true);
+    const ops = entries(host.disk).flatMap((e: any) => e.operations);
+    if (mode === 'sqlite') expect(ops).toEqual([upsert('ai', '2')]);
+    else expect(ops).toMatchObject([{ kind: 'sheet_replace', sheetKey: 'sheet_alpha', sheet: { content: [['row_id', 'value'], ['1', 'old'], ['2', 'ai']] } }]);
+    await expectColdReplay();
+  });
+
+  it('旧 SQL 记录后接新行记录', async () => {
+    await open(mode, true);
+    const old = entries(host.disk);
+    expect(await crud.updateCell({ ...target, column: 'value', value: 'new' })).toBe(true);
+    expect(entries(host.disk).slice(0, 1)).toEqual(old);
+    expect(entries(host.disk)[1].operations).toEqual([upsert('new')]);
+    await expectColdReplay();
+  });
+});
+
+it('executeSqlBatch 两表只保存一次', async () => {
+  await open('sqlite');
+  expect(await sql.executeSqlBatch({ sql: batch, skipNotify: true })).toMatchObject({ success: true, appliedEdits: 2 });
+  expect(host.save).toHaveBeenCalledTimes(1);
+  expect(entries(host.disk)).toHaveLength(1);
+  expect(entries(host.disk)[0].operations).toEqual([upsert('first'), upsert('99', '1', 'sheet_beta')]);
+  await expectColdReplay();
+});
+it('executeSqlBatch 宿主保存失败两表均不落盘', async () => {
+  await open('sqlite');
+  const before = host.disk;
+  host.save.mockRejectedValueOnce(new Error('disk full'));
+  expect(await sql.executeSqlBatch({ sql: batch, skipNotify: true })).toMatchObject({ success: false });
+  expect(host.disk).toBe(before);
+  expect(entries(JSON.stringify(host.chat))).toEqual([]);
+});
+it('executeSqlMutation 子查询只记计算后的值，不改读表格式和顺序', async () => {
+  await open('sqlite');
+  expect(await sql.executeSqlMutation({ sql: subquery, skipNotify: true })).toMatchObject({ changes: 1, errors: [] });
+  expect(entries(host.disk)[0].operations).toEqual([upsert('42')]);
+  const cold = await expectColdReplay();
+  expect(cold.sheet_beta.content).toEqual(data().sheet_beta.content);
+});
+it('SQL 控制台', async () => {
+  await open('sqlite');
+  const console = useSqlConsole();
+  console.sqlText.value = "UPDATE alpha SET value='console'";
+  await console.executeCurrent();
+  expect(console.result.value).toMatchObject({ kind: 'mutation', changes: 1 });
+  expect(entries(host.disk)[0].operations).toEqual([upsert('console')]);
+  await expectColdReplay();
+});
+it('零行和同值 SQL 不追加记录', async () => {
+  await open('sqlite');
+  expect(await sql.executeSqlMutation({ sql: 'DELETE FROM alpha WHERE row_id=?', params: [99], skipNotify: true })).toMatchObject({ changes: 0, errors: [] });
+  expect(await sql.executeSqlBatch({ sql: 'UPDATE beta SET value=value', skipNotify: true })).toMatchObject({ success: true, appliedEdits: 1 });
+  expect(entries(host.disk)).toEqual([]);
+  await expectColdReplay();
+});
+it('快照批量、参数化执行仅记录有实际变化的表', async () => {
+  const input = data() as any;
+  const first = await applySqlEditsToTableDataSnapshot_ACU(`${subquery}; UPDATE beta SET value=value`, input);
+  expect(first.operations).toEqual([upsert('42')]);
+  expect(first.workingData?.sheet_beta.content).toEqual(input.sheet_beta.content);
+  const next = await applyParameterizedSqlMutationToTableDataSnapshot_ACU('DELETE FROM alpha WHERE row_id=?', [1], input);
+  expect(next.operations).toEqual([{ kind: 'row_delete', sheetKey: 'sheet_alpha', rowId: '1' }]);
+  expect(next.workingData?.sheet_beta.content).toEqual(input.sheet_beta.content);
+});
