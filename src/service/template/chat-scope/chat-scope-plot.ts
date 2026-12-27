@@ -5,7 +5,7 @@
 import { cloneScopedConfigData_ACU, getChatFirstLayerMessage_ACU } from '../../../shared/utils';
 import { ensurePlotPromptsArray_ACU, ensurePlotTasksCompat_ACU, getPlotFinalDirectiveFromSource_ACU, normalizePlotPresetSelectionValue_ACU, setPlotPromptContentByIdForSettings_ACU, stripPlotTaskRuntimeApiPresetFields_ACU } from '../../plot/plot-logic';
 import { getChatArray_ACU } from '../../../data/gateways/chat-gateway';
-import { CHAT_SCOPED_CONFIG_FIELD_ACU, getChatScopedConfigContainer_ACU, normalizeChatScopedConfigContainer_ACU } from '../../../data/storage/chat-history';
+import { CHAT_SCOPED_CONFIG_FIELD_ACU, getChatScopedConfigContainer_ACU, normalizeChatScopedConfigContainer_ACU, peekChatScopedConfigContainer_ACU } from '../../../data/storage/chat-history';
 import { stripLegacyLoopPromptFieldsInPlace_ACU } from '../../../shared/legacy-loop-fields';
 import { normalizeChatScopedConfigSource_ACU } from './chat-scope-base';
 
@@ -48,7 +48,10 @@ import { normalizeChatScopedConfigSource_ACU } from './chat-scope-base';
   }
 
   export function getCurrentChatPlotScopeState_ACU(chat = getChatArray_ACU()) {
-      const container = getChatScopedConfigContainer_ACU(chat);
+      return getPlotScopeFromContainer_ACU(peekChatScopedConfigContainer_ACU(chat));
+  }
+
+  function getPlotScopeFromContainer_ACU(container: Record<string, unknown> | null) {
       const rawState = container?.plot;
       if (!rawState || typeof rawState !== 'object' || Array.isArray(rawState)) return null;
 
@@ -98,7 +101,8 @@ import { normalizeChatScopedConfigSource_ACU } from './chat-scope-base';
           delete first[CHAT_SCOPED_CONFIG_FIELD_ACU];
       }
 
-      return getCurrentChatPlotScopeState_ACU(chat);
+      // 首楼写入后仍通过 get 合并回写聊天元数据。
+      return getPlotScopeFromContainer_ACU(getChatScopedConfigContainer_ACU(chat));
   }
 
   export function clearCurrentChatPlotScopeState_ACU() {

@@ -79,6 +79,7 @@ vi.mock('../../../src/data/storage/chat-history', () => ({
   LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU: '_acu_table_header_guide',
   MAX_CHAT_TEMPLATE_ARCHIVES_PER_TAG_ACU: 5,
   getChatScopedConfigContainer_ACU: mockGetChatScopedConfigContainer,
+  peekChatScopedConfigContainer_ACU: mockGetChatScopedConfigContainer,
   getChatSheetGuideContainer_ACU: vi.fn(() => ({})),
   normalizeChatScopedConfigContainer_ACU: mockNormalizeChatScopedConfigContainer,
 }));
