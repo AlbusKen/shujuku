@@ -4,6 +4,7 @@
  * v2 页面只依赖本 composable；旧 settings / chat / worldbook / template service
  * 调用集中在这里，避免 Vue 组件跨进旧 presentation 层。
  */
+import { getActivePinia } from 'pinia';
 import { computed, getCurrentScope, onScopeDispose, reactive, ref } from 'vue';
 import { DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU } from '../../shared/defaults-json.js';
 import { normalizeIsolationCode_ACU } from '../../shared/data-constants';
@@ -46,6 +47,7 @@ import {
   formatResetDefaultsStep,
   formatStorageModeLabel,
 } from '../copy/error-enum-labels';
+import { useIndependentModulesStore } from '../stores/independent-modules-store';
 import { useToastStore } from '../stores/toast-store';
 
 export type DataMgmtMessageKind = 'info' | 'success' | 'warning' | 'error';
@@ -255,11 +257,17 @@ export function useDataManagement() {
     return getCurrentStorageMode();
   }
 
+  function syncIndependentModulesAfterProfileSwitch(): void {
+    if (!getActivePinia()) return;
+    useIndependentModulesStore().refresh();
+  }
+
   async function applyIsolation(): Promise<void> {
     const targetCode = normalizeIsolationCode_ACU(isolationCode.value);
     busyAction.value = 'apply-isolation';
     try {
       await switchIsolationProfile_ACU(targetCode);
+      syncIndependentModulesAfterProfileSwitch();
       refresh();
       activeIsolationCode.value = targetCode;
       isolationCode.value = targetCode;
@@ -282,6 +290,7 @@ export function useDataManagement() {
     busyAction.value = 'recover-profile';
     try {
       await switchIsolationProfile_ACU(targetCode);
+      syncIndependentModulesAfterProfileSwitch();
       refresh();
       activeIsolationCode.value = targetCode;
       isolationCode.value = targetCode;
@@ -304,6 +313,7 @@ export function useDataManagement() {
     busyAction.value = 'switch-and-prepare-v2-recovery';
     try {
       await switchIsolationProfile_ACU(targetCode);
+      syncIndependentModulesAfterProfileSwitch();
       refresh();
       activeIsolationCode.value = targetCode;
       isolationCode.value = targetCode;
@@ -328,6 +338,7 @@ export function useDataManagement() {
       const wasActive = target === activeIsolationCode.value;
       if (wasActive) {
         await switchIsolationProfile_ACU('');
+        syncIndependentModulesAfterProfileSwitch();
       }
       removeDataIsolationHistory_ACU(target);
       refresh();

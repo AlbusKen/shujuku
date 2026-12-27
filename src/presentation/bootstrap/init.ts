@@ -100,6 +100,8 @@ function isHybridAlgoRecallEnabledSafe_ACU(): boolean {
 export interface PreGenerationStagePlanInput_ACU {
   fillMode: string | null | undefined;
   plotAllowed: boolean;
+  /** 本轮是否允许进入剧情推进管线（例如 planGate.process === false 或 TavernHelper should_stream 时传 false）；缺省 true。 */
+  plotEligible?: boolean;
   agentModuleEnabled: boolean;
   agentRuntimeEnabled: boolean;
   generationType: string | null | undefined;
@@ -149,6 +151,7 @@ export function planPreGenerationStages_ACU(
 
   const mode = input.fillMode;
   const runPlot = Boolean(input.plotAllowed)
+    && input.plotEligible !== false
     && (mode === 'llm' || mode === 'crossfire')
     && isPlotAllowedType;
   const runVectorRecall = (mode === 'vector' || mode === 'crossfire')
@@ -578,6 +581,7 @@ export   function mainInitialize_ACU() {
                 const stagePlan = planPreGenerationStages_ACU({
                   fillMode: fillModeInfo.mode,
                   plotAllowed: fillModeInfo.plotAllowed,
+                  plotEligible: !options.should_stream,
                   agentModuleEnabled: isAgentWorldbookModuleEnabledSafe_ACU(),
                   agentRuntimeEnabled: isAgentWorldbookRuntimeEnabledSafe_ACU(),
                   generationType,
@@ -1539,10 +1543,21 @@ export   function mainInitialize_ACU() {
             const effectiveFillMode = !fillModeInfo.authoritative && planGate?.process === true && fillModeInfo.mode === 'classic'
               ? 'llm'
               : fillModeInfo.mode;
+            const effectivePlotAllowed = fillModeInfo.authoritative
+              ? fillModeInfo.plotAllowed
+              : (fillModeInfo.plotAllowed || planGate?.process === true);
+            const plotSkippedDueToBlock = planGate?.process === false && (
+              planGate.reason === 'takeover_paused'
+              || planGate.reason === 'dry_run'
+              || planGate.reason === 'retrying'
+              || planGate.reason === 'quiet_generation'
+              || planGate.reason === 'automatic_trigger'
+            );
             const stagePlan = planPreGenerationStages_ACU({
               fillMode: effectiveFillMode,
-              plotAllowed: fillModeInfo.plotAllowed || planGate?.process === true,
-              agentModuleEnabled,
+              plotAllowed: effectivePlotAllowed,
+              plotEligible: planGate === null ? undefined : planGate.process === true,
+              agentModuleEnabled: agentModuleEnabled && !plotSkippedDueToBlock,
               agentRuntimeEnabled,
               generationType: type,
               isQuiet: quietLike,

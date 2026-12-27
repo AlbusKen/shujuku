@@ -39,6 +39,10 @@ export const modulesCopy = {
     summary:
       '当前 Agent 世界书模块已关闭，但该角色卡世界书仍保留 Agent 接管配置或未恢复快照。可一键启用模块，或仅将世界书恢复为原生状态：',
     booksLabel: '涉及世界书：',
+    reasonLabels: {
+      config_agent_mode: '世界书配置仍处于 Agent 接管模式',
+      active_snapshot: '存在尚未恢复的 Agent 接管快照',
+    } as Record<string, string>,
   },
   agentBusyHint: '正在处理 Agent 世界书状态，请稍候...',
   deskPetSubOption: {

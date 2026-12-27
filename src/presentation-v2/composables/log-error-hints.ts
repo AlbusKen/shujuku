@@ -150,9 +150,9 @@ const RULES: HintRule[] = [
     summary: '向量表格模式的 Rerank 重排序失败，本轮召回已终止并撤回纪要条目（向量表格模式不会回退为 Embedding 排序）。',
     steps: [
       '向量表格模式必须配置可用的 Rerank 服务，不能通过清空 Rerank 地址来跳过。',
-      '到「填表模式」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）核对 Rerank 完整地址（到 /rerank 这一级）、API Key 与模型名。',
-      'Rerank 网关超时固定为 30 秒，调大「API」页的主 API 请求超时无效；若频繁超时或网络失败，请换用更稳定且支持 CORS 的服务或反向代理。',
-      '暂时没有可用的 Rerank 服务时，请到「填表模式」页改用「交火模式」或「经典表格模式」。',
+      '到「填表与召回」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）核对 Rerank 完整地址（到 /rerank 这一级）、API Key 与模型名。',
+      'Rerank 网关超时固定为 30 秒，调大「API 配置」页的主 API 请求超时无效；若频繁超时或网络失败，请换用更稳定且支持 CORS 的服务或反向代理。',
+      '暂时没有可用的 Rerank 服务时，请到「填表与召回」页改用「交火模式」或「经典表格模式」。',
     ],
   },
   {
@@ -161,9 +161,9 @@ const RULES: HintRule[] = [
     test: /rerank 调用失败|rerank 响应没有任何可用的评分/,
     summary: 'Rerank 重排序没有生效，本轮交火已回退为仅按 Embedding 相似度排序。',
     steps: [
-      '到「填表模式」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）核对 Rerank 的完整接口地址（要填到 /rerank 这一级）、API Key 与模型名。',
+      '到「填表与召回」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）核对 Rerank 的完整接口地址（要填到 /rerank 这一级）、API Key 与模型名。',
       '报错含「网络失败 / Failed to fetch」时多半是服务商不允许浏览器跨域直连，换用支持 CORS 的 Rerank 服务或反向代理地址。',
-      '报错含「超时」时说明超过了 Rerank 网关固定的 30 秒上限（调「API」页主超时无效）；报错含「没有任何可用的评分」时请换用兼容 Jina / Cohere 格式（results[].index / relevance_score）的服务商。',
+      '报错含「超时」时说明超过了 Rerank 网关固定的 30 秒上限（调「API 配置」页主超时无效）；报错含「没有任何可用的评分」时请换用兼容 Jina / Cohere 格式（results[].index / relevance_score）的服务商。',
       '在交火模式下不想用重排序，可把 Rerank 地址与模型都清空，日志就不会再出现这条报错。',
     ],
   },
@@ -177,10 +177,10 @@ const RULES: HintRule[] = [
       ),
     summary: 'Embedding / Rerank 向量服务请求失败（鉴权、地址、限流、超时或网络问题）。',
     steps: [
-      '到「填表模式」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）检查对应接口地址、API Key 与模型名（注意不是在「API」页配置）。',
+      '到「填表与召回」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）检查对应接口地址、API Key 与模型名（注意不是在「API 配置」页配置）。',
       '401 / 403 请检查密钥与模型权限；404 请检查接口路径与模型名拼写；429 请稍后重试或降低调用频率。',
-      '超时说明：Embedding 网关超时固定为 45 秒、Rerank 网关超时固定为 30 秒，调大「API」页的主 API 请求超时无效；持续超时或网络失败请更换稳定且支持 CORS 的服务或反向代理。',
-      '暂时无法修复时，可在「填表模式」页切到「经典表格模式」或「LLM 模型逻辑召回模式」。',
+      '超时说明：Embedding 网关超时固定为 45 秒、Rerank 网关超时固定为 30 秒，调大「API 配置」页的主 API 请求超时无效；持续超时或网络失败请更换稳定且支持 CORS 的服务或反向代理。',
+      '暂时无法修复时，可在「填表与召回」页切到「经典表格模式」或「LLM 模型逻辑召回模式」。',
     ],
   },
 
@@ -231,7 +231,7 @@ const RULES: HintRule[] = [
     summary: '所选的酒馆「连接预设」不可用：被删除、改名、不是 Chat Completion，或里面没有配置 API。',
     steps: [
       '打开酒馆左上角「API 连接」→「连接配置」，确认该预设存在、类型为 Chat Completion 且已绑定 API 与预设。',
-      '回到本插件「API」页重新选择一次连接预设并保存。',
+      '回到本插件「API 配置」页重新选择一次连接预设并保存。',
       '也可以改用「自定义」模式，直接填写接口地址、密钥和模型。',
     ],
   },
@@ -242,7 +242,7 @@ const RULES: HintRule[] = [
     steps: [
       '在酒馆扩展管理里安装并启用「酒馆助手（JS-Slash-Runner）」。',
       '把酒馆更新到最新版本后刷新页面。',
-      '临时方案：到「API」页改用「自定义」模式，不依赖酒馆主 API。',
+      '临时方案：到「API 配置」页改用「自定义」模式，不依赖酒馆主 API。',
     ],
   },
   {
@@ -250,8 +250,8 @@ const RULES: HintRule[] = [
     test: /url\s*或模型未配置|缺少\s*embedding\s*endpoint|缺少\s*embedding\s*model|rerank\s*endpoint\s*为空|rerank\s*model\s*为空|api\s*端点必须是\s*http\s*或\s*https|缺少数据库独立\s*api\s*配置|(?:自定义|独立)?\s*api\s*(?:配置|地址|url|模型|密钥)?\s*(?:未配置|未填写|不完整)|endpoint\s*(?:为空|missing|未配置)|未配置\s*api/,
     summary: 'API 配置不完整或格式无效：接口地址、密钥或模型名未填正确。',
     steps: [
-      '到「API」页补全该预设的接口地址（须以 http:// 或 https:// 开头）、API Key 和模型名，然后保存预设。',
-      '向量相关报错请到「填表模式」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）检查 Embedding / Rerank 的地址与模型。',
+      '到「API 配置」页补全该预设的接口地址（须以 http:// 或 https:// 开头）、API Key 和模型名，然后保存预设。',
+      '向量相关报错请到「填表与召回」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）检查 Embedding / Rerank 的地址与模型。',
       '确认对应功能（填表 / 剧情推进 / 智能续写 / 格林推演）选择的是这个已补全的预设。',
     ],
   },
@@ -409,7 +409,7 @@ const RULES: HintRule[] = [
       || (status !== null && /\bhtml:\s/.test(text)),
     summary: '接口返回了 HTML 网页而不是 API JSON，通常是接口地址填错、反代路径不对，或被 Cloudflare / 登录页拦截。',
     steps: [
-      '到「API」页核对接口地址（注意末尾路径是否多了或少了 /v1，不要填成中转站网页后台地址）。',
+      '到「API 配置」页核对接口地址（注意末尾路径是否多了或少了 /v1，不要填成中转站网页后台地址）。',
       '把接口地址复制到浏览器新标签页打开，确认不是登录页、维护公告页或 Cloudflare 人机验证页。',
       '如果使用中转站，尝试开启或切换「通过酒馆渠道发送」，或换用其他可用线路。',
     ],
@@ -423,7 +423,7 @@ const RULES: HintRule[] = [
       || (status === null && /unauthorized|authentication[ _-]?error|no auth credentials|令牌无效|密钥无效|api key 无效/.test(text)),
     summary: 'API 拒绝了请求：密钥无效、填错或已过期（401）。',
     steps: [
-      '到「API」页打开当前使用的预设，检查 API Key 是否完整、有没有多余空格。',
+      '到「API 配置」页打开当前使用的预设，检查 API Key 是否完整、有没有多余空格。',
       '确认这个 Key 对应的服务商与接口地址、「接口协议」一致（比如 OpenAI 的 Key 不能填到 Claude 地址）。',
       '如果是中转站，登录站点确认 Key 仍然有效、没有被禁用。',
     ],
@@ -489,7 +489,7 @@ const RULES: HintRule[] = [
     test: httpRule(status => status === 404 || status === 405, /not[ _]found.*(?:model|endpoint|route)|model.*(?:not found|does not exist|not exist)|no such model|unknown model|invalid model|模型不存在|找不到模型/),
     summary: '接口地址或模型名不存在（404 / 405）。',
     steps: [
-      '到「API」页检查接口地址：不同服务商对结尾是否带 /v1 要求不同，不要手动加上 /chat/completions 等具体路径，按服务商文档填写。',
+      '到「API 配置」页检查接口地址：不同服务商对结尾是否带 /v1 要求不同，不要手动加上 /chat/completions 等具体路径，按服务商文档填写。',
       '点击「加载模型」重新选择模型，避免手写模型名拼错。',
       '确认服务商仍然提供该模型，旧模型可能已下线。',
     ],
@@ -500,7 +500,7 @@ const RULES: HintRule[] = [
     test: httpRule(status => status === 408 || status === 504 || status === 524, /timeouterror|timed out|\btimeout\b|gateway time-?out|请求超时|响应超时|读取超时/),
     summary: '等待回复超时：服务器已经连上，但在期限内没有返回完整回复（插件请求超时，或网关 408 / 504 / 524）。',
     steps: [
-      '到「API」页调大该预设的「请求超时（秒）」（默认 300 秒），推理模型和长输出需要更久。',
+      '到「API 配置」页调大该预设的「请求超时（秒）」（默认 300 秒），推理模型和长输出需要更久。',
       '调小输出长度，或到「填表工作台」→「自动更新设置」→ 展开「高级参数」调小「批处理层数」，让单次回复更快结束。',
       '504 / 524 是中转站或 Cloudflare 等网关先等不及了，插件这边调大超时无效：换一条线路或联系站方。',
     ],
@@ -544,7 +544,7 @@ const RULES: HintRule[] = [
     test: httpRule(status => status === 400, /bad request|invalid_request_error|unsupported parameter|invalid parameter|unrecognized request argument|unknown parameter|参数错误|请求参数无效/),
     summary: '服务商认为请求内容有问题（400）：通常是模型名或某个参数不被支持。',
     steps: [
-      '到「API」页确认模型名拼写正确，最好通过「加载模型」选择。',
+      '到「API 配置」页确认模型名拼写正确，最好通过「加载模型」选择。',
       '如果调整过 temperature / top_p 等高级参数，先恢复默认再试。',
       '换一个模型试试：部分模型不支持 system 角色或某些字段。',
     ],
@@ -556,7 +556,7 @@ const RULES: HintRule[] = [
     summary: '服务商拒绝了这次请求（4xx），具体原因写在报错正文里。',
     steps: [
       '阅读报错里服务商返回的 message / code 字段，按提示修改模型名、参数或接口地址。',
-      '确认「API」页的「接口协议」与服务商一致，模型名通过「加载模型」选择。',
+      '确认「API 配置」页的「接口协议」与服务商一致，模型名通过「加载模型」选择。',
       SEE_PREVIOUS_LOG,
     ],
   },
@@ -567,7 +567,7 @@ const RULES: HintRule[] = [
     summary: '服务商在响应里返回了错误对象（HTTP 状态码正常，但内容是错误而不是回复）。',
     steps: [
       '看报错里附带的 type / code / message，按含义处理（额度、模型、参数等）。',
-      '确认「API」页的「接口协议」与服务商一致：协议选错时服务商常会返回错误对象。',
+      '确认「API 配置」页的「接口协议」与服务商一致：协议选错时服务商常会返回错误对象。',
       RETRY_LATER,
     ],
   },
@@ -816,9 +816,9 @@ const RULES: HintRule[] = [
     test: /\bembedding\b|\brerank\b|向量|\bvector\b/,
     summary: '向量索引（向量表格模式 / 交火模式）相关操作失败。',
     steps: [
-      '到「填表模式」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）检查接口地址、密钥和模型名，确认服务商支持该接口。',
+      '到「填表与召回」页的「Embedding / Rerank」面板（需选择向量表格模式或交火模式）检查接口地址、密钥和模型名，确认服务商支持该接口。',
       SEE_PREVIOUS_LOG,
-      '可先在「填表模式」页切到「经典表格模式」或「LLM 模型逻辑召回模式」，不影响填表等基础功能。',
+      '可先在「填表与召回」页切到「经典表格模式」或「LLM 模型逻辑召回模式」，不影响填表等基础功能。',
     ],
   },
   {
@@ -858,7 +858,7 @@ const RULES: HintRule[] = [
     summary: '找不到指定名称的预设。',
     steps: [
       '检查预设名是否拼写正确，注意大小写和空格。',
-      '到对应功能页（API / 填表工作台 / 剧情推进）确认该预设仍然存在，可能已被删除或改名。',
+      '到对应功能页（API 配置 / 填表工作台 / 填表与召回）确认该预设仍然存在，可能已被删除或改名。',
       '重新选择一次预设并保存。',
     ],
   },
@@ -901,7 +901,7 @@ const RULES: HintRule[] = [
     test: /剧情推进|\bplot\b/,
     summary: '剧情推进任务执行失败。',
     steps: [
-      '到「剧情推进」页检查所选 API 预设与世界书配置。',
+      '到「填表与召回」页检查所选 API 预设与世界书配置。',
       '如果刚编辑过任务提示词，检查占位符（$ 开头）是否拼写正确。',
       SEE_PREVIOUS_LOG,
     ],
@@ -924,7 +924,7 @@ const RULES: HintRule[] = [
     test: /"reason"\s*:\s*"request_failed"|"diagnosticcode"\s*:\s*"api_request_failed"|reason\s*[:=]\s*request_failed|\bapi_request_failed\b/,
     summary: '自动填表调用 AI 接口失败（未返回具体状态码，通常是网络抖动、中转异常或模型配置问题）。',
     steps: [
-      '先检查本条日志里的 error / httpStatus 字段，或核对「API」页当前填表预设的接口地址、密钥、模型名与通道设置。',
+      '先检查本条日志里的 error / httpStatus 字段，或核对「API 配置」页当前填表预设的接口地址、密钥、模型名与通道设置。',
       '如果使用直连容易被跨域或代理拦截，可尝试开启「通过酒馆渠道发送」；反之可切换直连排查。',
       RETRY_LATER,
     ],

@@ -4,15 +4,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 
-const { mockSaveSettings } = vi.hoisted(() => ({
+const { mockSaveSettings, mockNotifyNoticeSettingsChanged } = vi.hoisted(() => ({
   mockSaveSettings: vi.fn(() => ({ saved: true, storageType: 'tavern' as const })),
+  mockNotifyNoticeSettingsChanged: vi.fn(),
 }));
 
 vi.mock('../../../src/service/settings/settings-service', () => ({
   saveSettings_ACU: mockSaveSettings,
 }));
 
+vi.mock('../../../src/shared/notice-hub', async () => {
+  const actual = await vi.importActual<typeof import('../../../src/shared/notice-hub')>(
+    '../../../src/shared/notice-hub',
+  );
+  return {
+    ...actual,
+    notifyNoticeSettingsChanged_ACU: mockNotifyNoticeSettingsChanged,
+  };
+});
+
 import { settings_ACU } from '../../../src/service/runtime/state-manager';
+import {
+  isContentReplaceEnabledBySettings,
+  readRawLegacyContentReplaceEnabled_ACU,
+} from '../../../src/service/optimization/content-replace-gate';
 import { ACU_V2_STORAGE_KEY } from '../../../src/shared/v2-ui-state';
 import { useDevOptionsStore } from '../../../src/presentation-v2/stores/dev-options-store';
 import {
@@ -105,6 +120,7 @@ describe('independent-modules-service', () => {
     resetSettingsForTest();
     mockSaveSettings.mockReset();
     mockSaveSettings.mockReturnValue({ saved: true, storageType: 'tavern' });
+    mockNotifyNoticeSettingsChanged.mockReset();
     registerDeveloperFlagMirror_ACU(() => {});
     ensureTestLocalStorage().removeItem(ACU_V2_STORAGE_KEY);
   });
@@ -317,5 +333,41 @@ describe('independent-modules-service', () => {
     expect(devOptions.developerOptionsEnabled).toBe(false);
     const persisted = JSON.parse(ensureTestLocalStorage().getItem(ACU_V2_STORAGE_KEY) || '{}');
     expect(persisted?.devOptions?.developerOptionsEnabled).toBe(false);
+  });
+
+  it('损坏态 fail-closed：历史 contentOptimizationSettings/desktopPetEnabled 为 true 时运行时门控均返回 false，仅原始迁移读数保留 true', () => {
+    settings_ACU.contentOptimizationSettings = { enabled: true };
+    settings_ACU.desktopPetEnabled = true;
+    (settings_ACU as any).independentModules = { schemaVersion: 99, enabled: 'broken' };
+
+    expect(readRawLegacyContentReplaceEnabled_ACU()).toBe(true);
+    expect(isContentReplaceEnabledBySettings()).toBe(false);
+    expect(isIndependentModuleEnabled_ACU('deskPet')).toBe(false);
+  });
+
+  it('开关 deskPet 或重置默认变更 deskPet 状态且保存成功时调用 notifyNoticeSettingsChanged_ACU', () => {
+    ensureIndependentModulesMigrated_ACU({ legacyUiTier: null, isFreshInstall: true });
+    mockNotifyNoticeSettingsChanged.mockClear();
+
+    // 非 deskPet 模块变化不触发桌宠刷新通知
+    expect(setIndependentModuleEnabled_ACU('agent', true).ok).toBe(true);
+    expect(mockNotifyNoticeSettingsChanged).not.toHaveBeenCalled();
+
+    // 关闭 deskPet 且保存失败不触发通知
+    mockSaveSettings.mockReturnValueOnce({ saved: false, storageType: 'memory', error: '保存失败' } as any);
+    expect(setIndependentModuleEnabled_ACU('deskPet', false).ok).toBe(false);
+    expect(mockNotifyNoticeSettingsChanged).not.toHaveBeenCalled();
+
+    // 关闭 deskPet 成功 -> 通知
+    expect(setIndependentModuleEnabled_ACU('deskPet', false).ok).toBe(true);
+    expect(mockNotifyNoticeSettingsChanged).toHaveBeenCalledTimes(1);
+
+    // 重复设为相同值不重复通知
+    expect(setIndependentModuleEnabled_ACU('deskPet', false).ok).toBe(true);
+    expect(mockNotifyNoticeSettingsChanged).toHaveBeenCalledTimes(1);
+
+    // 重置默认将 deskPet 从 false 恢复为 true -> 通知
+    expect(resetIndependentModulesToDefault_ACU().ok).toBe(true);
+    expect(mockNotifyNoticeSettingsChanged).toHaveBeenCalledTimes(2);
   });
 });

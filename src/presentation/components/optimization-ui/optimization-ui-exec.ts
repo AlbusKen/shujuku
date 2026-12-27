@@ -17,6 +17,7 @@ import { SCRIPT_ID_PREFIX_ACU } from '../../../shared/constants';
 import { escapeHtml_ACU } from '../../../shared/html-helpers';
 import { cleanChatName_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, normalizeExcludeRules_ACU, normalizeExtractRules_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU } from '../../../shared/utils';
 import { cancelContentOptimization_ACU, contentOptimizationAbortRequested_ACU, ensureOptimizationNotCancelled_ACU, getLastOptimizationBase_ACU, optimizationProgressToast_ACU, performContentOptimization_ACU, setLastOptimizationBase_ACU, _set_optimizationProgressToast_ACU, _set_contentOptimizationAbortRequested_ACU, type ContentReplaceMode_ACU } from '../../../service/optimization/content-optimization';
+import { isContentReplaceEnabledBySettings } from '../../../service/optimization/content-replace-gate';
 import { applyContextTagFilters_ACU } from '../../../service/runtime/helpers-remaining';
 import { getActivePlotEditorSettings_ACU, getPlotPromptContentByIdFromSettings_ACU, setPlotPromptContentByIdForSettings_ACU } from '../../../service/plot/plot-logic';
 
@@ -255,8 +256,8 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
     const mode: ContentReplaceMode_ACU = config.rewriteMode === 'rewrite' ? 'rewrite' : 'replace';
     _set_contentOptimizationAbortRequested_ACU(false);
     
-    // 检查是否启用且允许自动执行
-    if (!config.enabled || config.autoOptimize === false) {
+    // 检查是否启用且允许自动执行（统一走 independentModules 权威源，损坏态 fail-closed）
+    if (!isContentReplaceEnabledBySettings() || config.autoOptimize === false) {
       return false;
     }
     

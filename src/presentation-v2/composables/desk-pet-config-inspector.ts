@@ -60,6 +60,7 @@ import {
   isAgentWorldbookRuntimeEnabled_ACU,
 } from '../../service/agent/agent-worldbook-runtime-state';
 import { isContentReplaceEnabledBySettings } from '../../service/optimization/content-replace-gate';
+import { isIndependentModuleEnabled_ACU } from '../../service/settings/independent-modules-service';
 import { getCurrentRuntimePlotPresetName_ACU } from '../../service/plot/plot-logic';
 import {
   CONTINUATION_FIRST_FLOOR_FIELD_ACU,
@@ -865,8 +866,8 @@ function buildApiBindingsAndPresets(context: {
     });
   }
 
-  // 6. 智能续写 API（仅页面开关开启且存在显式续写 API 配置时派生）
-  if (settings_ACU?.continuationPageEnabled !== false) {
+  // 6. 智能续写 API（仅独立模块开启且存在显式续写 API 配置时派生；损坏态 fail-closed）
+  if (safeCall(() => isIndependentModuleEnabled_ACU('continuation'), false)) {
     const continuationEnvelope = peekFirstFloorFieldReadOnly(CONTINUATION_FIRST_FLOOR_FIELD_ACU);
     const globalContinuation = (settings_ACU as Record<string, any>)?.[CONTINUATION_GLOBAL_SETTINGS_KEY_ACU];
     const continuationSettings =
@@ -899,8 +900,8 @@ function buildApiBindingsAndPresets(context: {
     }
   }
 
-  // 7. 格林推演 API（仅格林推演总开关开启时派生）
-  if (settings_ACU?.worldSimulationPageEnabled === true) {
+  // 7. 格林推演 API（仅独立模块开启时派生；损坏态 fail-closed）
+  if (safeCall(() => isIndependentModuleEnabled_ACU('worldSimulation'), false)) {
     const simEnvelope = peekFirstFloorFieldReadOnly(WORLD_SIMULATION_FIRST_FLOOR_FIELD_ACU);
     const simSettings =
       simEnvelope?.settings && typeof simEnvelope.settings === 'object'

@@ -262,6 +262,7 @@ async function loadInspector(env: MockEnv) {
   }));
   vi.doMock('../../../src/service/optimization/content-replace-gate', () => ({
     isContentReplaceEnabledBySettings: () => env.contentReplaceEnabled,
+    readRawLegacyContentReplaceEnabled_ACU: () => env.contentReplaceEnabled,
   }));
   vi.doMock('../../../src/service/plot/plot-logic', () => ({
     getCurrentRuntimePlotPresetName_ACU: () => env.activePlotPresetName,
@@ -484,6 +485,20 @@ describe('desk-pet-config-inspector (v2)', () => {
     env.contentReplaceEnabled = true;
     env.settings.contentOptimizationSettings = { apiPreset: '失效优化预设' };
     env.settings.worldSimulationPageEnabled = true;
+    env.settings.independentModules = {
+      schemaVersion: 1,
+      migratedFromLegacy: true,
+      enabled: {
+        agent: true,
+        continuation: true,
+        worldSimulation: true,
+        externalImport: false,
+        contentReplace: true,
+        deskPet: true,
+        sqlConsole: false,
+        developer: false,
+      },
+    };
     env.chat = [{
       _qrf_continuation: {
         settings: { apiPresetMode: 'fixed', fixedApiPresetName: '酒馆主通道', agentApiPresets: {} },

@@ -19,7 +19,7 @@ import { applyContentSafetyProfileDefaults_ACU, CONTENT_SAFETY_PROFILE_PROMPT_KE
 import { upgradeTimeRecallPrefill_ACU } from '../plot/time-recall-prefill';
 import { globalMeta_ACU, listStoredProfileCodes_ACU, loadGlobalMeta_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, setGlobalMetaWriteSuspended_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
-import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
+import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, notifySettingsLoaded_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
 import { getProfileRecoveryCodes_ACU, setProfileRecoveryCodes_ACU } from './profile-recovery-state';
 import { buildInMemoryDefaultTemplate_ACU, isDefaultTableTemplateCandidate_ACU, normalizeLoadedTemplateObject_ACU, readAndValidateProfileTemplate_ACU } from './settings-template-loader';
 import { SERVER_CONFLICT_NOTICE_TEXT_ACU, evaluateFirstWriteServerGate_ACU, getCurrentSettingsLoadBaseline_ACU, isCurrentSettingsLoadedFromDefaults_ACU, markSettingsFirstWriteCommitted_ACU, recordSettingsLoadBaseline_ACU, resetServerWriteVerificationState_ACU, verifyServerSettingsBeforeFirstWrite_ACU, type ServerSettingsVerificationResult_ACU } from './settings-server-sync';
@@ -40,6 +40,7 @@ import { getCurrentChatTemplateScopeState_ACU, getGlobalTemplateSnapshotForCurre
 import { deepMerge_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { notifyNoticeSettingsChanged_ACU, notify_ACU } from '../../shared/notice-hub';
 import { normalizeEditablePromptSegments_ACU } from '../agent/agent-prompt-template';
+import { syncIndependentModuleMirrors_ACU } from './independent-modules-service';
 
 export type SaveSettingsResult_ACU = {
   saved: boolean;
@@ -1215,10 +1216,12 @@ function loadSettingsFromStorage_ACU(): void {
           profileTemplateMissing,
       });
       setSettingsStorageReadyForSave_ACU(true);
+      syncIndependentModuleMirrors_ACU();
 
       logDebug_ACU('Settings loaded:', settings_ACU);
       // 静默模式与桌宠开关/位置随设置加载而变，通知气泡与桌宠重读。
       notifyNoticeSettingsChanged_ACU();
+      notifySettingsLoaded_ACU();
   }
 
   // loadSettingsAndRefreshUI_ACU 已搬到 presentation/components/settings-ui-helpers.ts

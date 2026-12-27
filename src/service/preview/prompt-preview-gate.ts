@@ -10,6 +10,7 @@
  * 剧情场景额外要求 llm 且剧情任务总开关开启。
  */
 import { settings_ACU } from '../runtime/state-manager';
+import { isIndependentModuleEnabled_ACU } from '../settings/independent-modules-service';
 import { resolveCurrentChatFillMode_ACU } from '../fill-mode/fill-mode-chat-record';
 import { isAgentWorldbookRuntimeEnabled_ACU } from '../agent/agent-worldbook-runtime-state';
 import { readOrdinaryZeroLayerState_ACU } from '../zero-layer/ordinary-state';
@@ -38,9 +39,8 @@ function isAgentWorldbookTakeoverActive_ACU(): boolean {
 }
 
 function isContinuationActive_ACU(): boolean {
-  // ContinuationSettings_ACU 无 enabled 字段（全局副本只承载参数）；
-  // 「智能续写已开启」的用户可见语义即页面开关。
-  return (settings_ACU as any)?.continuationPageEnabled !== false;
+  // 统一走 independentModules 权威源（损坏态 fail-closed 返回 false）。
+  return isIndependentModuleEnabled_ACU('continuation');
 }
 
 function collectSharedBlockers_ACU(): PromptPreviewBlocker_ACU[] {
@@ -67,13 +67,13 @@ function collectSharedBlockers_ACU(): PromptPreviewBlocker_ACU[] {
       reason: '智能续写已开启，与只读预览互斥',
     });
   }
-  if ((settings_ACU as any)?.contentOptimizationSettings?.enabled === true) {
+  if (isIndependentModuleEnabled_ACU('contentReplace')) {
     blockers.push({
       feature: 'content_optimization',
       reason: '正文优化已开启，与只读预览互斥',
     });
   }
-  if ((settings_ACU as any)?.worldSimulationPageEnabled === true) {
+  if (isIndependentModuleEnabled_ACU('worldSimulation')) {
     blockers.push({
       feature: 'world_simulation',
       reason: '格林推演已开启，与只读预览互斥',

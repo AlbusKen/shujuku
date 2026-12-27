@@ -134,4 +134,16 @@ describe('executeContentOptimization_ACU / executeContentOptimizationWithConfirm
     expect(ok).toBe(false);
     expect(h.performOptimization).not.toHaveBeenCalled();
   });
+
+  it('independentModules 损坏时即使历史 contentOptimizationSettings.enabled=true 也不执行（fail-closed）', async () => {
+    h.settings.contentOptimizationSettings.enabled = true;
+    h.settings.independentModules = { schemaVersion: 99, enabled: 'broken' };
+    try {
+      const ok = await executeContentOptimization_ACU(1);
+      expect(ok).toBe(false);
+      expect(h.performOptimization).not.toHaveBeenCalled();
+    } finally {
+      delete h.settings.independentModules;
+    }
+  });
 });

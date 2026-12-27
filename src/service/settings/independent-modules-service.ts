@@ -10,10 +10,11 @@
  */
 
 import { ACU_V2_DEV_OPTIONS_SECTION_KEY, ACU_V2_STORAGE_KEY } from '../../shared/v2-ui-state';
+import { notifyNoticeSettingsChanged_ACU } from '../../shared/notice-hub';
 import { logWarn_ACU } from '../../shared/utils';
-import { isContentReplaceEnabledBySettings, setContentReplaceEnabledBySettings } from '../optimization/content-replace-gate';
+import { readRawLegacyContentReplaceEnabled_ACU, setContentReplaceEnabledBySettings } from '../optimization/content-replace-gate';
 import { settings_ACU } from '../runtime/state-manager';
-import { saveSettings_ACU } from './settings-service';
+import { saveSettings_ACU, type SaveSettingsResult_ACU } from './settings-service';
 
 export type IndependentModuleId_ACU =
   | 'agent'
@@ -131,7 +132,7 @@ function detectIsFreshInstall_ACU(
   if (s.externalImportPageEnabled !== undefined) return false;
   if (s.worldSimulationPageEnabled !== undefined) return false;
   if (s.desktopPetEnabled === false) return false;
-  if (isContentReplaceEnabledBySettings()) return false;
+  if (readRawLegacyContentReplaceEnabled_ACU()) return false;
 
   return true;
 }
@@ -151,12 +152,18 @@ function computeLegacyMigratedConfig_ACU(
       continuation: tierAboveLow && s?.continuationPageEnabled !== false,
       worldSimulation: s?.worldSimulationPageEnabled === true,
       externalImport: tierAboveLow && s?.externalImportPageEnabled !== false,
-      contentReplace: isContentReplaceEnabledBySettings() === true,
+      contentReplace: readRawLegacyContentReplaceEnabled_ACU() === true,
       deskPet: s?.desktopPetEnabled !== false,
       sqlConsole: s?.storageMode === 'sqlite' || legacyUiTier === 'high',
       developer: Boolean(legacyDeveloperEnabled),
     },
   };
+}
+
+export function inferIndependentModulesConfig_ACU(
+  options?: EnsureIndependentModulesMigratedOptions_ACU,
+): IndependentModulesConfig_ACU {
+  return inferConfigWithoutPersisting_ACU(options);
 }
 
 function inferConfigWithoutPersisting_ACU(options?: EnsureIndependentModulesMigratedOptions_ACU): IndependentModulesConfig_ACU {
@@ -225,9 +232,23 @@ function notifyDeveloperMirror_ACU(enabled: boolean): void {
   }
 }
 
+export type IndependentModulesWriteFailure_ACU = {
+  ok: false;
+  error: string;
+  code?: SaveSettingsResult_ACU['code'];
+};
+
 function commitConfigAndMirrors_ACU(
   nextConfig: IndependentModulesConfig_ACU,
-): { ok: true; config: IndependentModulesConfig_ACU } | { ok: false; error: string } {
+  options?: { notifyIfDeskPetChanged?: boolean },
+): { ok: true; config: IndependentModulesConfig_ACU } | IndependentModulesWriteFailure_ACU {
+  const previousRead = options?.notifyIfDeskPetChanged ? readIndependentModulesState_ACU() : null;
+  const prevDeskPetEnabled = previousRead
+    ? (previousRead.ok === false
+      ? false
+      : (previousRead.exists ? previousRead.config.enabled.deskPet : inferConfigWithoutPersisting_ACU().enabled.deskPet))
+    : undefined;
+
   const snapshot = snapshotMirrorFields_ACU();
   const committed = cloneConfig_ACU(nextConfig);
   settings_ACU.independentModules = committed;
@@ -238,11 +259,15 @@ function commitConfigAndMirrors_ACU(
     restoreMirrorFields_ACU(snapshot);
     return {
       ok: false,
+      ...(saveResult.code ? { code: saveResult.code } : {}),
       error: saveResult.warning || saveResult.error || '独立模块配置保存失败，已回滚。',
     };
   }
 
   notifyDeveloperMirror_ACU(committed.enabled.developer);
+  if (options?.notifyIfDeskPetChanged && prevDeskPetEnabled !== committed.enabled.deskPet) {
+    notifyNoticeSettingsChanged_ACU();
+  }
   return { ok: true, config: cloneConfig_ACU(committed) };
 }
 
@@ -366,7 +391,7 @@ export function isIndependentModuleEnabled_ACU(id: IndependentModuleId_ACU): boo
 
 export function ensureIndependentModulesMigrated_ACU(
   options?: EnsureIndependentModulesMigratedOptions_ACU,
-): { ok: true; config: IndependentModulesConfig_ACU; migrated: boolean } | { ok: false; error: string } {
+): { ok: true; config: IndependentModulesConfig_ACU; migrated: boolean } | IndependentModulesWriteFailure_ACU {
   const read = readIndependentModulesState_ACU();
   if (read.ok === false) {
     return { ok: false, error: read.error };
@@ -380,7 +405,7 @@ export function ensureIndependentModulesMigrated_ACU(
   const nextConfig = inferConfigWithoutPersisting_ACU(options);
   const committed = commitConfigAndMirrors_ACU(nextConfig);
   if (committed.ok === false) {
-    return { ok: false, error: committed.error };
+    return committed;
   }
   return { ok: true, config: committed.config, migrated: true };
 }
@@ -388,7 +413,7 @@ export function ensureIndependentModulesMigrated_ACU(
 export function setIndependentModuleEnabled_ACU(
   id: IndependentModuleId_ACU,
   enabled: boolean,
-): { ok: true; config: IndependentModulesConfig_ACU } | { ok: false; error: string } {
+): { ok: true; config: IndependentModulesConfig_ACU } | IndependentModulesWriteFailure_ACU {
   if (!INDEPENDENT_MODULE_IDS_ACU.includes(id)) {
     return { ok: false, error: `未知的独立模块标识: ${String(id)}。` };
   }
@@ -405,13 +430,15 @@ export function setIndependentModuleEnabled_ACU(
   baseConfig.migratedFromLegacy = true;
   baseConfig.enabled[id] = Boolean(enabled);
 
-  return commitConfigAndMirrors_ACU(baseConfig);
+  return commitConfigAndMirrors_ACU(baseConfig, { notifyIfDeskPetChanged: id === 'deskPet' });
 }
 
 export function resetIndependentModulesToDefault_ACU():
   | { ok: true; config: IndependentModulesConfig_ACU }
-  | { ok: false; error: string } {
-  return commitConfigAndMirrors_ACU(createDefaultIndependentModulesConfig_ACU());
+  | IndependentModulesWriteFailure_ACU {
+  return commitConfigAndMirrors_ACU(createDefaultIndependentModulesConfig_ACU(), {
+    notifyIfDeskPetChanged: true,
+  });
 }
 
 export function registerDeveloperFlagMirror_ACU(syncFn: (enabled: boolean) => void): void {

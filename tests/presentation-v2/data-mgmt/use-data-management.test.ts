@@ -300,5 +300,43 @@ describe('useDataManagement', () => {
 
     expect(d.toastError).toHaveBeenCalledWith('切换隔离标识失败：storage quota exceeded');
   });
+
+  it('切换配置档成功后刷新 independentModulesStore 与 devOptionsStore 镜像', async () => {
+    const d = await loadFlow();
+    const [{ useIndependentModulesStore }, { useDevOptionsStore }] = await Promise.all([
+      import('../../../src/presentation-v2/stores/independent-modules-store'),
+      import('../../../src/presentation-v2/stores/dev-options-store'),
+    ]);
+    const modulesStore = useIndependentModulesStore();
+    const devOptionsStore = useDevOptionsStore();
+    expect(modulesStore.enabled.developer).toBe(false);
+    expect(devOptionsStore.developerOptionsEnabled).toBe(false);
+
+    d.switchIsolation.mockImplementationOnce(async (code: string) => {
+      d.settings.dataIsolationCode = code;
+      d.settings.independentModules = {
+        schemaVersion: 1,
+        migratedFromLegacy: true,
+        enabled: {
+          agent: true,
+          continuation: false,
+          worldSimulation: true,
+          externalImport: false,
+          contentReplace: false,
+          deskPet: true,
+          sqlConsole: false,
+          developer: true,
+        },
+      };
+    });
+
+    d.flow.isolationCode.value = 'beta';
+    await d.flow.applyIsolation();
+
+    expect(modulesStore.enabled.agent).toBe(true);
+    expect(modulesStore.enabled.worldSimulation).toBe(true);
+    expect(modulesStore.enabled.developer).toBe(true);
+    expect(devOptionsStore.developerOptionsEnabled).toBe(true);
+  });
 });
 

@@ -12,12 +12,18 @@ import { defineStore, getActivePinia } from 'pinia';
 import { disableAgentModuleWithPhysicalRestore_ACU } from '../../service/agent/agent-standalone-runtime';
 import {
   ensureIndependentModulesMigrated_ACU,
+  inferIndependentModulesConfig_ACU,
   readIndependentModulesState_ACU,
   resetIndependentModulesToDefault_ACU,
   setIndependentModuleEnabled_ACU,
   syncIndependentModuleMirrors_ACU,
   type IndependentModuleId_ACU,
 } from '../../service/settings/independent-modules-service';
+import {
+  isSettingsDeferredLoadPending_ACU,
+  subscribeSettingsDeferredLoadSettled_ACU,
+  subscribeSettingsLoaded_ACU,
+} from '../../shared/settings-load-readiness';
 import { useDevOptionsStore } from './dev-options-store';
 import { useRouterStore } from './router-store';
 import { readLegacyUiTierForMigration_ACU } from './ui-mode-store';
@@ -75,6 +81,25 @@ function createAllDisabledMap(): Record<IndependentModuleId_ACU, boolean> {
   };
 }
 
+let boundPinia: ReturnType<typeof getActivePinia> | null = null;
+let unsubscribeDeferredLoad: (() => void) | null = null;
+let unsubscribeSettingsLoaded: (() => void) | null = null;
+
+function ensureSettingsSubscriptions(): void {
+  const activePinia = getActivePinia();
+  if (!activePinia) return;
+  if (boundPinia === activePinia && unsubscribeDeferredLoad && unsubscribeSettingsLoaded) return;
+  unsubscribeDeferredLoad?.();
+  unsubscribeSettingsLoaded?.();
+  boundPinia = activePinia;
+  const onSettingsReady = () => {
+    if (getActivePinia() !== activePinia) return;
+    useIndependentModulesStore(activePinia).refresh();
+  };
+  unsubscribeDeferredLoad = subscribeSettingsDeferredLoadSettled_ACU(onSettingsReady);
+  unsubscribeSettingsLoaded = subscribeSettingsLoaded_ACU(onSettingsReady);
+}
+
 function loadInitialState(): {
   enabled: Record<IndependentModuleId_ACU, boolean>;
   corruptedError: string | null;
@@ -91,10 +116,27 @@ function loadInitialState(): {
     };
   }
 
-  const migration = ensureIndependentModulesMigrated_ACU({
+  const migrationOptions = {
     legacyUiTier: readLegacyUiTierForMigration_ACU(),
     legacyDeveloperEnabled: useDevOptionsStore().developerOptionsEnabled,
-  });
+  };
+
+  if (isSettingsDeferredLoadPending_ACU()) {
+    // 冷启动延迟加载门禁期：仅只读初始化视图状态，待设置就绪回调后重试迁移与同步
+    const effectiveConfig = read.exists
+      ? read.config
+      : inferIndependentModulesConfig_ACU(migrationOptions);
+    if (read.exists) {
+      syncIndependentModuleMirrors_ACU();
+    }
+    return {
+      enabled: { ...effectiveConfig.enabled },
+      corruptedError: null,
+      lastError: null,
+    };
+  }
+
+  const migration = ensureIndependentModulesMigrated_ACU(migrationOptions);
 
   if (migration.ok === false) {
     const recheck = readIndependentModulesState_ACU();
@@ -105,8 +147,18 @@ function loadInitialState(): {
         lastError: recheck.error,
       };
     }
+    const effectiveConfig = recheck.exists
+      ? recheck.config
+      : inferIndependentModulesConfig_ACU(migrationOptions);
+    if (migration.code === 'settings_loading') {
+      return {
+        enabled: { ...effectiveConfig.enabled },
+        corruptedError: null,
+        lastError: null,
+      };
+    }
     return {
-      enabled: { ...recheck.config.enabled },
+      enabled: { ...effectiveConfig.enabled },
       corruptedError: null,
       lastError: migration.error,
     };
@@ -132,6 +184,7 @@ function formatErrorMessage(err: unknown, fallback: string): string {
 
 export const useIndependentModulesStore = defineStore('acu-v2-independent-modules', {
   state: (): IndependentModulesStoreState => {
+    ensureSettingsSubscriptions();
     const initial = loadInitialState();
     return {
       enabled: initial.enabled,
@@ -199,8 +252,11 @@ export const useIndependentModulesStore = defineStore('acu-v2-independent-module
             this.corruptedError = recheck.error;
             this.enabled = createAllDisabledMap();
           }
-          this.lastError = saveResult.error;
-          return { ok: false, error: saveResult.error };
+          const error = ranAgentRestore
+            ? `当前角色卡世界书已恢复原生状态，但模块开关保存失败，请重试（原因：${saveResult.error}）`
+            : saveResult.error;
+          this.lastError = error;
+          return { ok: false, error };
         }
 
         this.enabled = { ...saveResult.config.enabled };

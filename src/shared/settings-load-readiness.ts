@@ -32,6 +32,7 @@ let settingsServerCheckError_ACU: string | null = null;
 const templateReadFailedCodes_ACU = new Set<string>();
 
 const settledSubscribers_ACU = new Set<() => void>();
+const loadedSubscribers_ACU = new Set<() => void>();
 const readinessSubscribers_ACU = new Set<(snapshot: SettingsLoadReadinessSnapshot_ACU) => void>();
 
 function normalizeTemplateCode_ACU(code?: string): string {
@@ -153,6 +154,17 @@ export function notifySettingsDeferredLoadSettled_ACU(): void {
 export function subscribeSettingsDeferredLoadSettled_ACU(subscriber: () => void): () => void {
   settledSubscribers_ACU.add(subscriber);
   return () => { settledSubscribers_ACU.delete(subscriber); };
+}
+
+export function notifySettingsLoaded_ACU(): void {
+  for (const subscriber of [...loadedSubscribers_ACU]) {
+    try { subscriber(); } catch { /* 订阅者故障彼此隔离。 */ }
+  }
+}
+
+export function subscribeSettingsLoaded_ACU(subscriber: () => void): () => void {
+  loadedSubscribers_ACU.add(subscriber);
+  return () => { loadedSubscribers_ACU.delete(subscriber); };
 }
 
 export function subscribeSettingsLoadReadiness_ACU(

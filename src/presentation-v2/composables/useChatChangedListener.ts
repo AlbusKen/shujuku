@@ -24,6 +24,12 @@ import {
   subscribeChatRuntimeReloaded_ACU,
 } from '../../shared/chat-runtime-reload-signal';
 import { notify_ACU } from '../../shared/notice-hub';
+import {
+  isSettingsDeferredLoadPending_ACU,
+  isSettingsStorageReadyForSave_ACU,
+  subscribeSettingsDeferredLoadSettled_ACU,
+  subscribeSettingsLoaded_ACU,
+} from '../../shared/settings-load-readiness';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { useApiPresetStore } from '../stores/api-preset-store';
 import { usePlotPresetStore } from '../stores/plot-preset-store';
@@ -72,6 +78,38 @@ export function useChatChangedListener(): void {
   let mismatchCheckToken = 0;
   let lastNotifiedMismatchKey: string | null = null;
   let disposed = false;
+  let initialMismatchCheckDone = false;
+  let sawChatChanged = false;
+  let unsubscribeInitialSettingsLoaded: (() => void) | null = null;
+  let unsubscribeInitialDeferredSettled: (() => void) | null = null;
+
+  function readInitialChatFileName(): string {
+    const api = SillyTavern_API_ACU as Record<string, any> | undefined;
+    if (!api) return '';
+    if (typeof api.getCurrentChatId === 'function') {
+      const id = api.getCurrentChatId();
+      if (typeof id === 'string' && id.trim()) return id.trim();
+    }
+    if (typeof api.chatId === 'string' && api.chatId.trim()) return api.chatId.trim();
+    return '';
+  }
+
+  function cleanupInitialMismatchSubscriptions(): void {
+    unsubscribeInitialSettingsLoaded?.();
+    unsubscribeInitialSettingsLoaded = null;
+    unsubscribeInitialDeferredSettled?.();
+    unsubscribeInitialDeferredSettled = null;
+  }
+
+  function tryRunInitialMismatchCheck(): void {
+    if (disposed || initialMismatchCheckDone || sawChatChanged) return;
+    const initialChatFileName = readInitialChatFileName();
+    if (!initialChatFileName) return;
+    if (!isSettingsStorageReadyForSave_ACU() || isSettingsDeferredLoadPending_ACU()) return;
+    initialMismatchCheckDone = true;
+    cleanupInitialMismatchSubscriptions();
+    void checkAgentTakeoverMismatch(initialChatFileName);
+  }
 
   async function checkAgentTakeoverMismatch(chatFileName: string): Promise<void> {
     if (!getActivePinia()) return;
@@ -128,6 +166,9 @@ export function useChatChangedListener(): void {
       useApiPresetStore().refreshFromSettings();
       useImportFlowStore().refreshFromSettings();
       useFormFillModeStore().refresh();
+      if (getActivePinia()) {
+        useIndependentModulesStore().refresh();
+      }
     } catch (e) {
       logWarn_ACU('[ACU-V2] CHAT_CHANGED 刷新 store 异常', e);
     }
@@ -136,6 +177,8 @@ export function useChatChangedListener(): void {
   }
 
   function onChatChanged(chatFileName: string): void {
+    sawChatChanged = true;
+    cleanupInitialMismatchSubscriptions();
     logDebug_ACU(`[ACU-V2] CHAT_CHANGED 收到: "${chatFileName}"，等待旧链路完成信号后刷新 v2 store`);
     pendingChatFileName = String(chatFileName ?? '');
     mismatchCheckToken++;
@@ -169,12 +212,16 @@ export function useChatChangedListener(): void {
 
   const unsubscribeReloaded = subscribeChatRuntimeReloaded_ACU(onChatRuntimeReloaded);
   const unsubscribeMutationReloaded = subscribeChatMutationReloaded_ACU(onChatMutationReloaded);
+  unsubscribeInitialSettingsLoaded = subscribeSettingsLoaded_ACU(tryRunInitialMismatchCheck);
+  unsubscribeInitialDeferredSettled = subscribeSettingsDeferredLoadSettled_ACU(tryRunInitialMismatchCheck);
   eventSource.on(eventTypes.CHAT_CHANGED, onChatChanged);
   for (const eventName of mutationEventNames) eventSource.on(eventName, onChatMutated);
+  tryRunInitialMismatchCheck();
 
   onBeforeUnmount(() => {
     disposed = true;
     mismatchCheckToken++;
+    cleanupInitialMismatchSubscriptions();
     if (pendingTimer) clearTimeout(pendingTimer);
     if (mutationTimer) clearTimeout(mutationTimer);
     unsubscribeReloaded();

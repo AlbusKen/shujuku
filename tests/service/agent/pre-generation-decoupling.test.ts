@@ -799,6 +799,49 @@ describe('pre-generation-decoupling', () => {
       await (window as any).TavernHelper.generate({ user_input: '脚本直调独立 Agent' });
       expect(m.runStandaloneAgent).toHaveBeenCalledTimes(2);
     });
+
+    it('TavernHelper.generate({ should_stream: true }) 在 llm + 剧情开启模式下触发独立 Agent 且不双触发', async () => {
+      m.fillMode = 'llm';
+      m.settings.plotSettings = { enabled: true };
+      m.evaluatePlot.mockReturnValue({ process: true, reason: 'fresh_send_intent' });
+      m.orchestrateTavernHelper.mockResolvedValue({ action: 'passthrough' });
+      m.runStandaloneAgent.mockResolvedValueOnce({
+        status: 'applied',
+        greenlightCount: 1,
+        greenlights: [{ bookName: 'CharBook', uid: 101 }],
+      });
+
+      const res = await (window as any).TavernHelper.generate({
+        user_input: '流式调用',
+        should_stream: true,
+      });
+
+      expect(res.ok).toBe(true);
+      expect(m.runStandaloneAgent).toHaveBeenCalledTimes(1);
+      expect(m.orchestrateTavernHelper).toHaveBeenCalledTimes(1);
+      expect(m.strategy2).not.toHaveBeenCalled();
+    });
+
+    it('GENERATION_AFTER_COMMANDS 在 llm + 剧情开启但 planGate.process=false 时触发独立 Agent', async () => {
+      m.fillMode = 'llm';
+      m.settings.plotSettings = { enabled: true };
+      m.evaluatePlot.mockReturnValue({ process: false, reason: 'stale_user_message' });
+      m.runStandaloneAgent.mockResolvedValueOnce({
+        status: 'applied',
+        greenlightCount: 1,
+        greenlights: [{ bookName: 'CharBook', uid: 101 }],
+      });
+
+      const lores = {
+        CharBook: [{ world: 'CharBook', uid: 101, comment: '角色设定', disable: true, constant: false }],
+      };
+      await runNormalHostSend('剧情跳过但 Agent 仍需决策', lores);
+
+      expect(m.runStandaloneAgent).toHaveBeenCalledTimes(1);
+      expect(m.strategy2).not.toHaveBeenCalled();
+      expect(lores.CharBook[0].disable).toBe(false);
+      expect(lores.CharBook[0].constant).toBe(true);
+    });
   });
 
   describe('5. 生成类型过滤与 regenerate 就地同步 lores', () => {

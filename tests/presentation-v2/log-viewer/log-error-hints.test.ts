@@ -295,11 +295,11 @@ describe('真实生产日志误判防护矩阵', () => {
     );
     expect(vectorRequired.id).toBe('vector-rerank-required');
     expect(vectorRequired.steps.join(' ')).toContain('不能通过清空 Rerank');
-    expect(vectorRequired.steps.join(' ')).toContain('填表模式');
+    expect(vectorRequired.steps.join(' ')).toContain('填表与召回');
 
     const embedding401 = resolveErrorTextHint('Embedding 请求失败 401: Invalid API key');
     expect(embedding401).toMatchObject({ id: 'vector-api-error', code: 'VECTOR_API_ERROR', httpStatus: 401 });
-    expect(embedding401.steps.join(' ')).toContain('填表模式');
+    expect(embedding401.steps.join(' ')).toContain('填表与召回');
     expect(embedding401.steps.join(' ')).toContain('45 秒');
 
     const rerank429 = resolveErrorTextHint('Rerank 请求失败: 429 rate limit exceeded');
@@ -307,7 +307,7 @@ describe('真实生产日志误判防护矩阵', () => {
 
     const embeddingTimeout = resolveErrorTextHint('Embedding 请求超时（45000ms），已中断。');
     expect(embeddingTimeout.id).toBe('vector-api-error');
-    expect(embeddingTimeout.steps.join(' ')).toContain('调大「API」页的主 API 请求超时无效');
+    expect(embeddingTimeout.steps.join(' ')).toContain('调大「API 配置」页的主 API 请求超时无效');
 
     expect(hintIdFor('Embedding 请求网络失败：getaddrinfo ENOTFOUND api.example.com')).toBe('vector-api-error');
     expect(hintIdFor('Rerank 请求网络失败（batch 1）：TypeError: Failed to fetch')).toBe('vector-api-error');
@@ -425,7 +425,7 @@ describe('真实生产日志误判防护矩阵', () => {
       expect(joined).not.toContain('拉取模型列表');
       expect(joined).not.toContain('syntax-reference');
       expect(joined).not.toContain('.wasm 文件下载');
-      expect(joined).not.toContain('到「API」页关闭该预设的流式');
+      expect(joined).not.toContain('到「API 配置」页关闭该预设的流式');
       expect(joined).not.toContain('清空导入缓存');
     }
     expect(resolveErrorTextHint('empty response').steps.join('\n')).toContain('仪表盘');

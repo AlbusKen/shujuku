@@ -517,4 +517,42 @@ describe('ModuleHubPage', () => {
     expect(mocks.notifyNoticeSettingsChanged).toHaveBeenCalledTimes(1);
     expect(el.querySelector('[data-module-error-banner]')).toBeNull();
   });
+
+  it('agentMismatch.reason 枚举映射为清晰中文，不裸露英文枚举值，且 onMounted 刷新最新状态', async () => {
+    const { el, state, modulesStore } = await mountModuleHub();
+
+    modulesStore.setAgentMismatch({
+      mismatch: true,
+      bookNames: ['角色卡世界书-M'],
+      reason: 'config_agent_mode',
+    });
+    await flushUi();
+    let banner = el.querySelector<HTMLElement>('[data-agent-mismatch-banner]')!;
+    expect(banner.textContent).toContain('世界书配置仍处于 Agent 接管模式');
+    expect(banner.textContent).not.toContain('config_agent_mode');
+
+    modulesStore.setAgentMismatch({
+      mismatch: true,
+      bookNames: ['角色卡世界书-M'],
+      reason: 'active_snapshot',
+    });
+    await flushUi();
+    banner = el.querySelector<HTMLElement>('[data-agent-mismatch-banner]')!;
+    expect(banner.textContent).toContain('存在尚未恢复的 Agent 接管快照');
+    expect(banner.textContent).not.toContain('active_snapshot');
+
+    // 验证新挂载时 onMounted 会主动 refresh 同步外部 settings_ACU 变化
+    state.settings_ACU.independentModules.enabled.sqlConsole = true;
+    const pageMod = await import('../../src/presentation-v2/pages/ModuleHubPage.vue');
+    const piniaMod = await import('pinia');
+    const el2 = document.createElement('div');
+    document.body.appendChild(el2);
+    const app2 = createApp(pageMod.default);
+    app2.use(piniaMod.getActivePinia()!);
+    app2.mount(el2);
+    await flushUi();
+    expect(modulesStore.isEnabled('sqlConsole')).toBe(true);
+    app2.unmount();
+    el2.remove();
+  });
 });

@@ -1,12 +1,37 @@
 /**
  * @vitest-environment jsdom
  */
+import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, defineComponent, h } from 'vue';
 
+const mocks = vi.hoisted(() => ({
+  inspectMismatch: vi.fn(),
+  notify: vi.fn(),
+}));
+
+vi.mock('../../../src/service/agent/agent-standalone-runtime', () => ({
+  inspectCurrentChatAgentTakeoverMismatch_ACU: (...args: unknown[]) => mocks.inspectMismatch(...args),
+}));
+
+vi.mock('../../../src/shared/notice-hub', async () => {
+  const actual = await vi.importActual<typeof import('../../../src/shared/notice-hub')>('../../../src/shared/notice-hub');
+  return {
+    ...actual,
+    notify_ACU: (...args: unknown[]) => mocks.notify(...args),
+  };
+});
+
 import { useChatChangedListener, useChatMutationTick } from '../../../src/presentation-v2/composables/useChatChangedListener';
-import { notifyChatMutationReloaded_ACU } from '../../../src/shared/chat-runtime-reload-signal';
+import { useIndependentModulesStore } from '../../../src/presentation-v2/stores/independent-modules-store';
+import { notifyChatMutationReloaded_ACU, notifyChatRuntimeReloaded_ACU } from '../../../src/shared/chat-runtime-reload-signal';
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
+import {
+  _resetSettingsLoadReadinessForTests_ACU,
+  notifySettingsLoaded_ACU,
+  setSettingsDeferredLoadPending_ACU,
+  setSettingsStorageReadyForSave_ACU,
+} from '../../../src/shared/settings-load-readiness';
 
 function createEventSource() {
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
@@ -30,8 +55,18 @@ function mountListener() {
   return app;
 }
 
-beforeEach(() => { vi.useFakeTimers(); document.body.innerHTML = ''; });
-afterEach(() => { vi.useRealTimers(); _set_SillyTavern_API_ACU(undefined); });
+beforeEach(() => {
+  vi.useFakeTimers();
+  document.body.innerHTML = '';
+  mocks.inspectMismatch.mockReset();
+  mocks.notify.mockReset();
+  _resetSettingsLoadReadinessForTests_ACU();
+});
+afterEach(() => {
+  vi.useRealTimers();
+  _set_SillyTavern_API_ACU(undefined);
+  _resetSettingsLoadReadinessForTests_ACU();
+});
 
 describe('useChatChangedListener · 楼层变动计数', () => {
   it('删楼与 swipe 事件聚合成一次楼层变动计数，卸载后退订', async () => {
@@ -84,5 +119,58 @@ describe('useChatChangedListener · 楼层变动计数', () => {
     app.unmount();
     notifyChatMutationReloaded_ACU();
     expect(tick.value).toBe(before + 1);
+  });
+
+  it('首屏直接加载已接管角色卡时（未再触发 CHAT_CHANGED），设置就绪后执行失配检测并与后续同卡 CHAT_CHANGED 防重', async () => {
+    const eventSource = createEventSource();
+    _set_SillyTavern_API_ACU({
+      chatId: 'card-initial-chat',
+      eventSource,
+      eventTypes: { CHAT_CHANGED: 'chat_changed' },
+    } as any);
+    setSettingsDeferredLoadPending_ACU(true);
+    mocks.inspectMismatch.mockResolvedValue({
+      mismatch: true,
+      bookNames: ['InitBook'],
+      reason: 'active_snapshot',
+    });
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const modulesStore = useIndependentModulesStore(pinia);
+    const host = defineComponent({ setup() { useChatChangedListener(); return () => h('div'); } });
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const app = createApp(host);
+    app.use(pinia);
+    app.mount(el);
+
+    // 设置未就绪前不触发
+    await Promise.resolve();
+    expect(mocks.inspectMismatch).not.toHaveBeenCalled();
+
+    // 设置就绪后自动执行首屏失配检测
+    setSettingsDeferredLoadPending_ACU(false);
+    setSettingsStorageReadyForSave_ACU(true);
+    notifySettingsLoaded_ACU();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mocks.inspectMismatch).toHaveBeenCalledTimes(1);
+    expect(modulesStore.agentMismatch).toEqual({
+      mismatch: true,
+      bookNames: ['InitBook'],
+      reason: 'active_snapshot',
+    });
+    expect(mocks.notify).toHaveBeenCalledTimes(1);
+
+    // 紧随其后的同卡 CHAT_CHANGED 受防重签名保护，不重复刷屏
+    eventSource.emit('chat_changed', 'card-initial-chat');
+    notifyChatRuntimeReloaded_ACU('card-initial-chat');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mocks.notify).toHaveBeenCalledTimes(1);
+    app.unmount();
   });
 });

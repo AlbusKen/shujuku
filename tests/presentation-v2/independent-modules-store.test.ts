@@ -306,6 +306,87 @@ describe('independent-modules-store', () => {
     m.modulesStore.setAgentRestoreOnlyHandler(null);
   });
 
+  it('冷启动延迟加载门禁期不将 settings_loading 挂在 lastError，就绪通知后自动 refresh 完成迁移与同步', async () => {
+    const m = await freshImport();
+    const readiness = await import('../../src/shared/settings-load-readiness');
+    readiness._resetSettingsLoadReadinessForTests_ACU();
+    readiness.setSettingsDeferredLoadPending_ACU(true);
+    m.state._set_settings_ACU({
+      ...makeBaseSettings(),
+      contentOptimizationSettings: { enabled: true },
+    });
+    m.pinia.setActivePinia(m.pinia.createPinia());
+
+    const store = m.modulesStore.useIndependentModulesStore();
+    expect(store.lastError).toBeNull();
+    expect(store.enabled.contentReplace).toBe(true);
+    expect(mocks.saveSettings).not.toHaveBeenCalled();
+
+    // 模拟延迟加载期间返回 settings_loading：也不应挂在 lastError
+    readiness.setSettingsDeferredLoadPending_ACU(false);
+    mocks.saveSettings.mockReturnValueOnce({
+      saved: false,
+      code: 'settings_loading',
+      warning: '设置仍在加载中',
+    } as any);
+    store.refresh();
+    expect(store.lastError).toBeNull();
+    expect(store.enabled.contentReplace).toBe(true);
+
+    // 模拟后端重载完成，服务端配置开启 developer 并关闭 contentReplace
+    m.state._set_settings_ACU({
+      ...makeBaseSettings(),
+      independentModules: {
+        schemaVersion: 1,
+        migratedFromLegacy: true,
+        enabled: {
+          agent: false,
+          continuation: false,
+          worldSimulation: false,
+          externalImport: false,
+          contentReplace: false,
+          deskPet: true,
+          sqlConsole: false,
+          developer: true,
+        },
+      },
+    });
+    readiness.notifySettingsLoaded_ACU();
+
+    expect(store.lastError).toBeNull();
+    expect(store.enabled.contentReplace).toBe(false);
+    expect(store.enabled.developer).toBe(true);
+    expect(m.devOptionsStore.useDevOptionsStore().developerOptionsEnabled).toBe(true);
+    readiness._resetSettingsLoadReadinessForTests_ACU();
+  });
+
+  it('关闭 agent 时世界书已恢复但开关保存失败，返回明确的中间态提示而非误导全部回滚', async () => {
+    const m = await freshImport();
+    m.state._set_settings_ACU(makeBaseSettings());
+    m.pinia.setActivePinia(m.pinia.createPinia());
+
+    const store = m.modulesStore.useIndependentModulesStore();
+    await store.setModuleEnabled('agent', true);
+
+    const disableHook = vi.fn(async () => ({ ok: true }));
+    m.modulesStore.setAgentDisableHandler(disableHook);
+    mocks.saveSettings.mockReturnValueOnce({
+      saved: false,
+      error: '宿主写入超时',
+    } as any);
+
+    const res = await store.setModuleEnabled('agent', false);
+
+    expect(disableHook).toHaveBeenCalledTimes(1);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('当前角色卡世界书已恢复原生状态，但模块开关保存失败，请重试');
+    expect(res.error).toContain('宿主写入超时');
+    expect(store.lastError).toBe(res.error);
+    expect(store.enabled.agent).toBe(true);
+
+    m.modulesStore.setAgentDisableHandler(null);
+  });
+
   it('损坏态下 corruptedError 非空、全部 fail-closed、setModuleEnabled 被拒绝，resetCorrupted 恢复默认', async () => {
     const m = await freshImport();
     const rawCorrupted = { schemaVersion: 99, enabled: 'broken' };

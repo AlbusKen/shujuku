@@ -1,4 +1,5 @@
 import { settings_ACU } from '../runtime/state-manager';
+import { isIndependentModuleEnabled_ACU } from '../settings/independent-modules-service';
 
 function ensureContentReplaceSettings(): Record<string, any> {
   if (!settings_ACU.contentOptimizationSettings || typeof settings_ACU.contentOptimizationSettings !== 'object') {
@@ -17,8 +18,16 @@ function readUserEnabledPreference(cfg: Record<string, any>): boolean {
   return cfg.enabledPreference === true;
 }
 
-export function isContentReplaceEnabledBySettings(): boolean {
+/**
+ * 读取原始 legacy 正文优化开关字段；专供 independent-modules-service 一次性老用户迁移与只读推断使用。
+ * 运行时消费端必须使用 isContentReplaceEnabledBySettings() 以遵循 independentModules 损坏态 fail-closed。
+ */
+export function readRawLegacyContentReplaceEnabled_ACU(): boolean {
   return settings_ACU?.contentOptimizationSettings?.enabled === true;
+}
+
+export function isContentReplaceEnabledBySettings(): boolean {
+  return isIndependentModuleEnabled_ACU('contentReplace');
 }
 
 export function setContentReplaceEnabledBySettings(enabled: boolean): boolean {

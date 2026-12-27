@@ -544,6 +544,58 @@ describe('agent-standalone-runtime', () => {
     }
     expect(mocks.resetAgentWorldbookRuntime).not.toHaveBeenCalled();
 
+    // 存在跳过条目（result.skipped > 0） -> 不得假报成功，不重置运行态
+    mocks.restoreWorldbookGreenlights.mockResolvedValueOnce({
+      updated: true,
+      reason: 'native_worldbook_trigger_restore_skipped',
+      bookNames: ['CharBook'],
+      selectionSignature: 'sig-1',
+      restored: 1,
+      skipped: 2,
+      failed: 0,
+      updates: [],
+    });
+    const skippedRes = await disableAgentModuleWithPhysicalRestore_ACU();
+    expect(skippedRes.ok).toBe(false);
+    if (!skippedRes.ok) {
+      expect(skippedRes.error).toContain('2');
+      expect(skippedRes.error).toContain('跳过');
+    }
+    expect(mocks.resetAgentWorldbookRuntime).not.toHaveBeenCalled();
+
+    // selectionSignature 不匹配导致恢复后仍残留 active 快照 -> 不得假报成功，不重置运行态
+    mocks.restoreWorldbookGreenlights.mockResolvedValueOnce({
+      updated: false,
+      reason: 'no_active_snapshot',
+      bookNames: ['OtherBook'],
+      selectionSignature: 'sig-other',
+      restored: 0,
+      skipped: 0,
+      failed: 0,
+      updates: [],
+    });
+    mocks.readAgentWorldbookStateFromWorldbooks.mockResolvedValueOnce({
+      source: 'worldbook',
+      bookName: 'CharBook',
+      duplicateCount: 0,
+      writableBookName: 'CharBook',
+      control: { enabled: false, mode: 'disabled', worldbookScope: { source: 'character', manualSelection: [] } },
+      snapshot: {
+        active: true,
+        selectionSignature: 'sig-old-mismatch',
+        createdAt: 100,
+        books: {
+          CharBook: [{ uid: 1, previousEnabled: true, previousKeys: ['k'], previousType: 'keyword' }],
+        },
+      },
+    });
+    const activeMismatchRes = await disableAgentModuleWithPhysicalRestore_ACU();
+    expect(activeMismatchRes.ok).toBe(false);
+    if (!activeMismatchRes.ok) {
+      expect(activeMismatchRes.error).toContain('快照');
+    }
+    expect(mocks.resetAgentWorldbookRuntime).not.toHaveBeenCalled();
+
     mocks.restoreWorldbookGreenlights.mockRejectedValueOnce(new Error('host write denied'));
     const throwRes = await disableAgentModuleWithPhysicalRestore_ACU();
     expect(throwRes).toEqual({ ok: false, error: 'host write denied' });

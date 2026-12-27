@@ -33,6 +33,7 @@ import {
   readDeskPetPosition_ACU,
   type AppearanceStore_ACU,
 } from "../../service/settings/desk-pet-appearance-settings";
+import { isIndependentModuleEnabled_ACU } from "../../service/settings/independent-modules-service";
 import { saveSettings_ACU } from "../../service/settings/settings-service";
 import type { DeskPetAppearance_ACU, NoticeBubbleAppearance_ACU } from "../../shared/desk-pet-appearance";
 import { logWarn_ACU } from "../../shared/utils";
@@ -143,9 +144,9 @@ export function useNoticeHubState(): NoticeHubState {
   const petEnabled = computed(() => {
     void snapshot.value.settingsVersion;
     try {
-      return settings_ACU?.desktopPetEnabled !== false;
+      return isIndependentModuleEnabled_ACU("deskPet");
     } catch {
-      return true;
+      return false;
     }
   });
   const jokesEnabled = computed(() => {

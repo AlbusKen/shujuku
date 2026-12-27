@@ -65,10 +65,10 @@
             {{ modulesCopy.agentMismatchBanner.booksLabel }}{{ modulesStore.agentMismatch.bookNames.join('、') }}
           </p>
           <p
-            v-if="modulesStore.agentMismatch.reason"
+            v-if="agentMismatchReasonText"
             class="acu-v2-module-hub-page__banner-detail"
           >
-            {{ modulesStore.agentMismatch.reason }}
+            {{ agentMismatchReasonText }}
           </p>
         </div>
         <div class="acu-v2-module-hub-page__banner-actions">
@@ -281,6 +281,12 @@ const visibleErrorMessage = computed(() => {
   return null;
 });
 
+const agentMismatchReasonText = computed(() => {
+  const reason = modulesStore.agentMismatch?.reason;
+  if (!reason) return '';
+  return modulesCopy.agentMismatchBanner.reasonLabels[reason] || reason;
+});
+
 const deskPetJokesEnabled = computed(() => {
   void settingsTick.value;
   return settings_ACU?.deskPetJokesEnabled !== false;
@@ -403,6 +409,7 @@ async function onRestoreMismatchedWorldbook(): Promise<void> {
 }
 
 onMounted(() => {
+  modulesStore.refresh();
   settingsTick.value += 1;
 });
 

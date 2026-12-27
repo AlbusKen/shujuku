@@ -47,6 +47,7 @@ function resetState() {
   mockSettings.continuationPageEnabled = false;
   mockSettings.contentOptimizationSettings = { enabled: false };
   mockSettings.worldSimulationPageEnabled = false;
+  delete mockSettings.independentModules;
   mockSettings.plotSettings = { enabled: true };
   mockFillMode.value = 'llm';
   mockAgentRuntimeEnabled.value = false;
@@ -56,11 +57,45 @@ describe('evaluatePromptPreviewGate_ACU 全组合', () => {
   beforeEach(resetState);
   afterEach(() => { _set_SillyTavern_API_ACU(undefined); vi.unstubAllGlobals(); pendingZeroLayerPersistence_ACU.clear(); });
 
-  it('续写开关缺省按开启处理，两个预览均阻断', () => {
+  it('续写开关以 independentModules 权威源为准：未迁移缺省按关闭处理，开启时两个预览均阻断', () => {
     delete mockSettings.continuationPageEnabled;
-    const gate = evaluatePromptPreviewGate_ACU();
+    delete mockSettings.independentModules;
+    let gate = evaluatePromptPreviewGate_ACU();
+    expect(gate.tableFill.blockers.map(b => b.feature)).not.toContain('continuation');
+    expect(gate.plot.blockers.map(b => b.feature)).not.toContain('continuation');
+
+    mockSettings.independentModules = {
+      schemaVersion: 1,
+      migratedFromLegacy: true,
+      enabled: {
+        agent: false,
+        continuation: true,
+        worldSimulation: false,
+        externalImport: false,
+        contentReplace: false,
+        deskPet: true,
+        sqlConsole: false,
+        developer: false,
+      },
+    };
+    gate = evaluatePromptPreviewGate_ACU();
     expect(gate.tableFill.blockers.map(b => b.feature)).toContain('continuation');
     expect(gate.plot.blockers.map(b => b.feature)).toContain('continuation');
+  });
+
+  it('independentModules 损坏时 continuation / contentReplace / worldSimulation 全部 fail-closed 为 false', () => {
+    mockSettings.independentModules = { schemaVersion: 99, enabled: 'broken' };
+    mockSettings.continuationPageEnabled = true;
+    mockSettings.contentOptimizationSettings = { enabled: true };
+    mockSettings.worldSimulationPageEnabled = true;
+
+    const gate = evaluatePromptPreviewGate_ACU();
+    const tableFeatures = gate.tableFill.blockers.map(b => b.feature);
+    expect(tableFeatures).not.toContain('continuation');
+    expect(tableFeatures).not.toContain('content_optimization');
+    expect(tableFeatures).not.toContain('world_simulation');
+    expect(gate.tableFill.available).toBe(true);
+    expect(gate.plot.available).toBe(true);
   });
 
   it('真实零层载体阻断两种预览，读取不改写载体且不保存', async () => {
@@ -130,7 +165,22 @@ describe('evaluatePromptPreviewGate_ACU 全组合', () => {
   });
 
   it.each([
-    ['continuation', () => { mockSettings.continuationPageEnabled = true; }, 'continuation'],
+    ['continuation', () => {
+      mockSettings.independentModules = {
+        schemaVersion: 1,
+        migratedFromLegacy: true,
+        enabled: {
+          agent: false,
+          continuation: true,
+          worldSimulation: false,
+          externalImport: false,
+          contentReplace: false,
+          deskPet: true,
+          sqlConsole: false,
+          developer: false,
+        },
+      };
+    }, 'continuation'],
     ['content_optimization', () => { mockSettings.contentOptimizationSettings = { enabled: true }; }, 'content_optimization'],
     ['world_simulation', () => { mockSettings.worldSimulationPageEnabled = true; }, 'world_simulation'],
   ] as const)('互斥开关 %s 开启时两个场景都阻断', (_name, apply, feature) => {
@@ -187,8 +237,20 @@ describe('evaluatePromptPreviewGate_ACU 全组合', () => {
   });
 
   it('多开关叠加：blockers 收齐全部原因且 reason 为中文', () => {
-    mockSettings.continuationPageEnabled = true;
-    mockSettings.worldSimulationPageEnabled = true;
+    mockSettings.independentModules = {
+      schemaVersion: 1,
+      migratedFromLegacy: true,
+      enabled: {
+        agent: false,
+        continuation: true,
+        worldSimulation: true,
+        externalImport: false,
+        contentReplace: false,
+        deskPet: true,
+        sqlConsole: false,
+        developer: false,
+      },
+    };
     mockFillMode.value = 'classic';
     const gate = evaluatePromptPreviewGate_ACU();
     expect(gate.plot.available).toBe(false);

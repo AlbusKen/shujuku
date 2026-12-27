@@ -356,6 +356,21 @@ export async function disableAgentModuleWithPhysicalRestore_ACU(): Promise<Disab
       };
     }
 
+    if (result.skipped > 0) {
+      return {
+        ok: false,
+        error: `Agent 世界书物理恢复未完全完成（有 ${result.skipped} 条条目被跳过），已保留快照，请先核对世界书选择或清理条目后再重试。`,
+      };
+    }
+
+    const postState = await readAgentWorldbookStateFromWorldbooks_ACU();
+    if (postState.snapshot?.active === true) {
+      return {
+        ok: false,
+        error: 'Agent 世界书物理恢复未完成：仍存在未恢复的活跃接管快照（可能因世界书范围不匹配导致未执行恢复），请先核对世界书选择或清理条目后再重试。',
+      };
+    }
+
     resetAgentWorldbookRuntime_ACU();
     _set_pendingFinalGenerationGreenlights_ACU([]);
     return {
