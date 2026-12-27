@@ -448,6 +448,8 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
   let nextProvider: ITableStorageProvider | null = null;
   try {
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const blocked = pendingRuntimeReloadError_ACU();
+      if (blocked) return { switched: false, mode, activeMode: currentProvider?.mode ?? null, error: blocked };
       nextProvider = createProvider(mode);
       const result = await loadProviderForCurrentChat_ACU(nextProvider, mode);
       logDebug_ACU(`[StorageStrategy] 切换完成(attempt=${attempt + 1}): loaded=${result.loaded}, source=${result.source}, scopeChanged=${result.scopeChanged === true}`);

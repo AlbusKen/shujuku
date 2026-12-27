@@ -29,6 +29,7 @@ import { notifyHybridAlgoRecallTagCompletenessAfterFill_ACU } from '../fill-mode
 export interface TableUpdateCommitApplyContext_ACU {
   transactionContext: TableWriteTransactionContext_ACU;
   workingData: TableDataObject_ACU | null;
+  bindSqlWriteProvider: (provider: ITableStorageProvider) => void;
 }
 
 export interface TableUpdateCommitPersistOverride_ACU {
@@ -332,7 +333,8 @@ export async function runTableUpdateCommit_ACU<T>(
         let commitRevisionWriteSet = options.revisionWriteSet;
         return transactionContext.runCommit(async () => {
           assertExpectedCommitScope_ACU(options, 'stage 应用前');
-          const applied = await apply({ transactionContext, workingData });
+          // 暂存不写聊天，只校验实例，不接管发布回调。
+          const applied = await apply({ transactionContext, workingData, bindSqlWriteProvider: assertCurrentSqlWriteProvider_ACU });
           if (!applied.success || !applied.tableData) {
             throw new TableUpdateCommitError_ACU(applied.error || `${options.reason}: stage apply failed`, applied.errorCategory || 'infrastructure');
           }
@@ -404,20 +406,25 @@ export async function runTableUpdateCommit_ACU<T>(
       let commitRevisionWriteSet = options.revisionWriteSet;
       return transactionContext.runCommit(async () => {
         let rollbackBeforePersist: (() => void | Promise<void>) | undefined;
-        // 由 provider 在实际发布时交回写前像。编号同步等后续发布不得覆盖第一次的基底。
-        const provider = !options.chatView && (EXTERNAL_MUTATION_SOURCES_ACU.has(options.source) || FILL_SOURCES_ACU.has(options.source))
-          ? getActiveStorageProvider() : null;
-        const chat = provider?.getSqlDisplayData_ACU ? getChatArray_ACU() : null;
+        // ensure 可能重建实例，必须由实际写入方在执行前绑定。编号同步不得覆盖首次发布的写前像。
+        let provider: ITableStorageProvider | undefined;
+        let chat: ReturnType<typeof getChatArray_ACU> | undefined;
         let before: TableDataObject_ACU | null | undefined;
-        if (provider?.getSqlDisplayData_ACU) provider.onSqlWritePublished_ACU = data => {
-          if (before === undefined) before = data;
+        const bindSqlWriteProvider = (current: ITableStorageProvider) => {
+          assertCurrentSqlWriteProvider_ACU(current);
+          if (!current.getSqlDisplayData_ACU) return;
+          provider = current;
+          chat = getChatArray_ACU();
+          provider.onSqlWritePublished_ACU = data => {
+            if (before === undefined) before = data;
+          };
         };
         try {
           assertExpectedCommitScope_ACU(options, '应用前');
-          const applied = await apply({ transactionContext, workingData });
+          const applied = await apply({ transactionContext, workingData, bindSqlWriteProvider });
           // 旧同步 SQL provider 没有写前像接口，成功执行的 mutation 只能走原冷重载兜底。
-          requiresRuntimeReload = !options.chatView && !provider?.getSqlDisplayData_ACU
-            && !!applied.mutationResult && !applied.mutationResult.errors.length;
+          requiresRuntimeReload = !options.chatView && !!applied.mutationResult && !applied.mutationResult.errors.length
+            && !provider && !getActiveStorageProvider()?.getSqlDisplayData_ACU;
           assertExpectedCommitScope_ACU(options, '应用后');
           if (!applied.success || !applied.tableData) {
             throw new TableUpdateCommitError_ACU(applied.error || `${options.reason}: update apply failed`, applied.errorCategory || 'infrastructure');
@@ -544,7 +551,7 @@ export async function runTableUpdateCommit_ACU<T>(
           }
           throw error;
         } finally {
-          if (provider?.getSqlDisplayData_ACU) provider.onSqlWritePublished_ACU = undefined;
+          if (provider) provider.onSqlWritePublished_ACU = undefined;
         }
       }, () => options.chatView ? [] : commitRevisionWriteSet);
     });
@@ -613,9 +620,9 @@ export interface RunSqliteRuntimeMutationCommitOptions_ACU<T> extends Omit<RunTa
 export async function runSqliteRuntimeMutationCommit_ACU<T>(
   options: RunSqliteRuntimeMutationCommitOptions_ACU<T>,
 ): Promise<RunTableUpdateCommitResult_ACU<T>> {
-  return runTableUpdateCommit_ACU(options, async ({ workingData }) => {
+  return runTableUpdateCommit_ACU(options, async ({ workingData, bindSqlWriteProvider }) => {
     const provider = await ensureStorageProviderReady_ACU();
-    assertCurrentSqlWriteProvider_ACU(provider);
+    bindSqlWriteProvider(provider);
     assertExpectedCommitScope_ACU(options, 'SQL 应用前');
     const runtimeData = (workingData || currentJsonTableData_ACU) as TableDataObject_ACU | null;
     const runtimeSql = runtimeData && !provider.executeMutationRecoverable_ACU

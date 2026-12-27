@@ -30,7 +30,7 @@ import { buildDefaultExportConfig_ACU } from '../../src/service/worldbook/inject
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json';
 import { settings_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, currentJsonTableData_ACU } from '../../src/service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
-import { disposeStorageProvider, initStorageProvider, ensureStorageProviderReady_ACU, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
+import { disposeStorageProvider, getActiveStorageProvider, getStorageProvider, initStorageProvider, ensureStorageProviderReady_ACU, reloadStorageProvider, switchStorageMode } from '../../src/service/table/table-storage-strategy';
 import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { captureTableRuntimeRevisionForWriteSet_ACU } from '../../src/service/table/table-write-transaction';
 import { applyUnifiedGroupFillResponses_ACU, orchestrateManualUpdate_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
@@ -972,6 +972,76 @@ it.each(['deferred refresh', 'gateway'])('R4 native %s prior pending survives', 
   expect.soft(currentJsonTableData_ACU?.sheet_alpha.content[1][1]).toBe('pending');
   expect(pendingSheets()).toEqual(registered);
   expect(await cell('beta', '66')).toBe(true);
+  expect((await expectColdReplay()).sheet_alpha.content[1][1]).toBe('pending');
+});
+
+describe.each(['mutation', 'batch'])('R5 %s', path => {
+  async function refuseAndReplay(reason: string, next: string) {
+    const disk = host.disk;
+    host.save.mockRejectedValueOnce(new Error(reason));
+    expect((await writeSql(path, rejectedUpdate)).join()).toContain(reason);
+    expect(host.disk).toBe(disk);
+    expect(getActiveStorageProvider()?.onSqlWritePublished_ACU).toBeUndefined();
+    expect(await writeSql(next, "UPDATE alpha SET value=value||'-ok'")).toEqual([]);
+    const replay = await expectColdReplay();
+    expect(replay.sheet_beta.content).toEqual(data().sheet_beta.content);
+    expect(replay.sheet_alpha.content[1][1]).toBe('old-ok');
+  }
+
+  it('double refusal durable', async () => {
+    await open('sqlite');
+    const disk = host.disk;
+    const provider = await ensureStorageProviderReady_ACU();
+    const restore = vi.spyOn(provider, 'replaceAllData').mockRejectedValueOnce(new Error('restore refused'));
+    host.save.mockRejectedValueOnce(new Error('first refused'));
+    expect((await execute(rejectedBeta)).errors.join()).toContain('first refused');
+    expect(restore).toHaveBeenCalledOnce();
+    expect(host.disk).toBe(disk);
+    expect(provider.isReady()).toBe(false);
+    await refuseAndReplay('second refused', 'mutation');
+  });
+
+  it('lazy provider durable', async () => {
+    await open('sqlite');
+    disposeStorageProvider();
+    expect(getStorageProvider().isReady()).toBe(false);
+    await refuseAndReplay('lazy refused', 'batch');
+  });
+
+  it('cold replay after refused write', async () => {
+    await open('sqlite');
+    (await ensureStorageProviderReady_ACU()).clearRuntimeData();
+    await refuseAndReplay('refused by host', 'mutation');
+  });
+});
+
+it('R5 AI 填表在 ensure 换实例后保存失败，不污染下一次写入', async () => {
+  await open('sqlite');
+  const previous = await ensureStorageProviderReady_ACU();
+  previous.dispose();
+  host.save.mockRejectedValueOnce(new Error('fill refused'));
+  const result = await fillSql(rejectedUpdate, ['sheet_alpha']);
+  expect(result.error).toContain('fill refused');
+  expect(getActiveStorageProvider()).not.toBe(previous);
+  expect(await writeSql('mutation', "UPDATE alpha SET value=value||'-ok'")).toEqual([]);
+  expect((await expectColdReplay()).sheet_alpha.content[1][1]).toBe('old-ok');
+});
+
+it('R5 switch sqlite to native pending：拒绝并保留未落盘改动', async () => {
+  await open('sqlite');
+  const provider = await ensureStorageProviderReady_ACU();
+  expect((await skipAlpha()).errors).toEqual([]);
+  const registered = pendingSheets();
+  expect(registered).not.toBeNull();
+  settings_ACU.storageMode = 'native';
+  const result = await switchStorageMode('native');
+  expect(result).toMatchObject({ switched: false, activeMode: 'sqlite' });
+  expect(result.error).toMatch(/重试保存.*刷新页面.*放弃/);
+  settings_ACU.storageMode = result.activeMode!;
+  expect(await ensureStorageProviderReady_ACU()).toBe(provider);
+  expect(currentJsonTableData_ACU?.sheet_alpha.content[1][1]).toBe('pending');
+  expect(pendingSheets()).toEqual(registered);
+  expect(await writeSql('mutation', 'UPDATE beta SET value=67 WHERE row_id=1')).toEqual([]);
   expect((await expectColdReplay()).sheet_alpha.content[1][1]).toBe('pending');
 });
 

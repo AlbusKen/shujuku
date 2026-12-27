@@ -119,7 +119,7 @@ import { createDetachedSqlTableService_ACU, ensureStorageProviderReady_ACU, getS
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
 import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { captureTableRuntimeRevisionForWriteSet_ACU } from './table-write-transaction';
-import { assertCurrentSqlWriteProvider_ACU, runTableUpdateCommit_ACU, type TableUpdateCommitApplyResult_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
+import { runTableUpdateCommit_ACU, type TableUpdateCommitApplyContext_ACU, type TableUpdateCommitApplyResult_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
 import { flushRuntimeOnlyPendingChanges_ACU } from './runtime-only-pending-flush';
 import {
     buildV2RecoveryCommitOptions_ACU,
@@ -2513,13 +2513,14 @@ function checkSqlFillChanges_ACU(scope: TemplateScope_ACU, targets: readonly str
 }
 
 async function withFillSqlProvider_ACU<T>(
+    { bindSqlWriteProvider }: TableUpdateCommitApplyContext_ACU,
     chatView: TableFillChatView_ACU | undefined,
     apply: (provider: Awaited<ReturnType<typeof ensureStorageProviderReady_ACU>>) => Promise<T>,
     historicalBaseData?: TableDataObject_ACU | null,
 ): Promise<T> {
     if (!chatView && !historicalBaseData) {
         const provider = await ensureStorageProviderReady_ACU();
-        assertCurrentSqlWriteProvider_ACU(provider);
+        bindSqlWriteProvider(provider);
         return apply(provider);
     }
     const baseData = historicalBaseData ?? await (async () => {
@@ -2677,10 +2678,10 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             targetMessageIndex: options.saveTargetIndex, targetSheetKeys: modifiedKeys, trackingSheetKeys: modifiedKeys,
             trackAsUpdate: false, newColumnProgress: progress,
             operations: buildIncrementalSheetOperationsFromDiff_ACU(baseSnapshot, data, modifiedKeys),
-        }, async () => {
+        }, async ({ bindSqlWriteProvider }) => {
             if (isSqliteMode() && !options.chatView && modifiedKeys.length) {
                 const provider = await ensureStorageProviderReady_ACU();
-                assertCurrentSqlWriteProvider_ACU(provider);
+                bindSqlWriteProvider(provider);
                 provider.syncSheetRowsFromData_ACU!(data, modifiedKeys);
             }
             return { success: true, tableData: data, value: modifiedKeys };
@@ -2887,7 +2888,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             manualCatchUpRunId: options.manualCatchUpRunId,
             commitMode: options.commitMode,
             skipChatSave: options.isImportMode,
-        }, () => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<{ modifiedKeys: string[] }>>(options.chatView, async provider => {
+        }, context => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<{ modifiedKeys: string[] }>>(context, options.chatView, async provider => {
             assertTableFillRequestCurrent_ACU(requestGuard, options.saveTargetIndex, options.chatView?.chat);
             const hasRecoverable = typeof provider.applyEditsWithSystemRowIdsRecoverable_ACU === 'function';
             const hasSync = typeof provider.applyEditsWithSystemRowIds === 'function';
@@ -4816,7 +4817,7 @@ export async function executeCardUpdateCore_ACU(
                         trackingSheetKeys: null,
                         trackAsUpdate: true,
                         skipChatSave: isImportMode,
-                    }, () => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<CardUpdateResult>>(chatView, async provider => {
+                    }, context => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<CardUpdateResult>>(context, chatView, async provider => {
                         assertTableFillRequestCurrent_ACU(requestGuard, saveTargetIndex, readChat());
                         const hasRecoverable = typeof provider.applyEditsWithSystemRowIdsRecoverable_ACU === 'function';
                         const hasSync = typeof provider.applyEditsWithSystemRowIds === 'function';

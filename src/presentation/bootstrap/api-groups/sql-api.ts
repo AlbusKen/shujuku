@@ -8,7 +8,7 @@ import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../../../s
 import { ensureStorageProviderReady_ACU, getStorageProvider, getStorageRuntimeHealth_ACU, isStorageRuntimeReadyForSyncRead_ACU } from '../../../service/table/table-storage-strategy';
 import { isSqliteMode } from '../../../service/table/storage-mode';
 import { resolvePhysicalTableNames_ACU } from '../../../shared/sheet-identity';
-import { assertCurrentSqlWriteProvider_ACU, runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../service/table/table-update-commit';
+import { runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../service/table/table-update-commit';
 import { extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
 import type { TableWriteConflictUnitV2_ACU } from '../../../service/table/storage-frame-v2-types';
 import type { SqlMutationResult, SqlQueryResult } from '../../../shared/table-storage-provider';
@@ -652,9 +652,9 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     trackingSheetKeys: args.trackingSheetKeys === undefined ? [] : args.trackingSheetKeys,
                     trackAsUpdate: false,
                     skipChatSave: args.skipChatSave,
-                }, async ({ workingData }) => {
+                }, async ({ workingData, bindSqlWriteProvider }) => {
                     const provider = await ensureStorageProviderReady_ACU();
-                    assertCurrentSqlWriteProvider_ACU(provider);
+                    bindSqlWriteProvider(provider);
                     // 真正执行批次的 provider 负责统一分句和重绑；仅旧同步接口需要调用方提供分句。
                     const runtimeStatements = provider.applyEditsBatchRecoverable_ACU
                         ? [args.sql]
