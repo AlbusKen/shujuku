@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDDLColumnNames, parseDDLTableName } from '../../src/data/sqlite/schema-mapper';
 import { clearManualRefillSheetDataInRange_ACU, purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
 import { disposeStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
+import { buildCurrentTableCheckpoint_ACU, restoreTableCheckpointToLatestAi_ACU } from '../../src/service/table/table-checkpoint-transfer';
 import { prepareManualCatchUpPlan_ACU, executeCardUpdateCore_ACU, orchestrateManualUpdate_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
 import { getSortedSheetKeys_ACU } from '../../src/service/template/chat-scope';
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
@@ -49,7 +50,10 @@ vi.mock('../../src/service/worldbook/pipeline', () => ({
   loadAllChatMessages_ACU: async () => host.chat,
   updateReadableLorebookEntry_ACU: vi.fn().mockResolvedValue(undefined),
   getCombinedWorldbookContent_ACU: async () => '',
-  refreshMergedDataAndNotify_ACU: async () => refresh(),
+  refreshMergedDataAndNotify_ACU: async () => {
+    // 首次仅设置模板时没有可回放的完整存档，沿用模板提交后的运行时数据。
+    if (collectV2FullCheckpointIndices_ACU(host.chat, '').length) await refresh();
+  },
 }));
 
 async function replay() {
@@ -70,12 +74,16 @@ async function save() {
   expect(saved, useToastStore().items.map(item => item.text).join('；')).toBe(true);
 }
 
-async function switchTemplate(template: Record<string, any>) {
-  host.chat.push({ is_user: false, mes: '切换模板' });
+async function applyTemplate(template: Record<string, any>) {
   const result = await applyChatTemplateSnapshotWithReconciliation_ACU(JSON.stringify(template), {
     presetName: '切换模板', dataMode: 'seed', destructiveChangeConfirmed: true,
   });
   expect(result.saved, result.error).toBe(true);
+}
+
+async function switchTemplate(template: Record<string, any>) {
+  host.chat.push({ is_user: false, mes: '切换模板' });
+  await applyTemplate(template);
 }
 
 describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => {
@@ -170,8 +178,8 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     return added;
   }
 
-  async function plans(key: string, covered: number) {
-    const data = await replay();
+  async function plans(key: string, covered: number, source?: Record<string, any>) {
+    const data = source ?? await replay();
     const auto = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1 }, '');
     const manual = await prepareManualCatchUpPlan_ACU([key]);
     expect(manual.success, manual.error).toBe(true);
@@ -203,6 +211,84 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     advance(22);
     verifyBaseline(key, 0);
     await plans(key, 0);
+  });
+
+  async function restoreAtSix() {
+    const original = await init(true);
+    expect((await reloadStorageProvider()).ok).toBe(true);
+    const snapshot = buildCurrentTableCheckpoint_ACU();
+    advance(6);
+    const restored = await restoreTableCheckpointToLatestAi_ACU(snapshot);
+    expect(restored.success, restored.error).toBe(true);
+    expect(collectV2FullCheckpointIndices_ACU(host.chat, '')).toEqual([5]);
+    await refresh();
+    verifyBaseline(original, 6);
+    return original;
+  }
+
+  async function reload() {
+    host.chat = JSON.parse(JSON.stringify(host.chat));
+    runtime._set_allChatMessages_ACU(host.chat);
+    runtime._set_currentJsonTableData_ACU(null);
+    await refresh();
+  }
+
+  it.each(['换模板', '编辑器'])('恢复完整存档后同楼%s加表，重载和压缩后都从第 7 楼开始', async entry => {
+    const original = await restoreAtSix();
+    let added: string;
+    if (entry === '编辑器') {
+      added = await addAt(6);
+    } else {
+      const store = useVisualizerStore();
+      store.loadSnapshot(JSON.parse(host.template));
+      useVisualizerData().addSheet('C');
+      await applyTemplate(store.tempData!);
+      added = getSortedSheetKeys_ACU(await replay()).find(key => key !== original)!;
+    }
+    expect(checkpoint(added, 6)?.timeline?.kind).toBe('sheet_introduction');
+    expect.soft(checkpoint(added, 6)?.scheduleSummary?.lastImportBaselineAiFloor).toBe(6);
+    await reload();
+    advance(7);
+    verifyBaseline(added, 6);
+    await plans(added, 6);
+    advance(30);
+    await purgeOldLayerData_ACU();
+    expect(collectV2FullCheckpointIndices_ACU(host.chat, '')).toEqual([28]);
+    await reload();
+    verifyBaseline(original, 6);
+    verifyBaseline(added, 6);
+    await plans(added, 6);
+  });
+
+  it.each([undefined, 0])('同楼旧引入基线为 %s 时只读推导，不写回历史', async floor => {
+    await restoreAtSix();
+    const added = await addAt(6);
+    const intro = checkpoint(added, 6)!;
+    if (floor === undefined) delete intro.scheduleSummary;
+    else intro.scheduleSummary = { lastImportBaselineAiFloor: floor };
+    const before = JSON.stringify(host.chat);
+    await reload();
+    expect(checkpoint(added, 6)?.scheduleSummary?.lastImportBaselineAiFloor).toBe(floor);
+    verifyBaseline(added, 6);
+    expect(JSON.stringify(host.chat)).toBe(before);
+  });
+
+  it.each([1, 6])('第 %s 楼首次使用整套模板，无表格历史时所有表从首楼开始', async floor => {
+    advance(floor);
+    const store = useVisualizerStore();
+    store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 } });
+    useVisualizerData().addSheet('A');
+    host.template = JSON.stringify(store.tempData);
+    _set_TABLE_TEMPLATE_ACU(host.template);
+    useVisualizerData().addSheet('C');
+    await applyTemplate(store.tempData!);
+    const data = runtime.currentJsonTableData_ACU!;
+    const keys = getSortedSheetKeys_ACU(data);
+    expect(keys).toHaveLength(2);
+    for (const key of keys) {
+      verifyBaseline(key, 0);
+      await plans(key, 0, data);
+    }
   });
 
   it.each([false, true])('首批表隐藏恢复不是新增，已有填写=%s', async filled => {

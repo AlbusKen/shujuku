@@ -14,7 +14,8 @@ export function introductionBaselineAiFloor_ACU(
 ): number {
   const existing = validBaselineFloor_ACU(progress?.lastImportBaselineAiFloor, aiFloor);
   if (existing || progress?.lastFilledAiFloor) return existing;
-  return rootMessageIndex !== undefined && messageIndex > rootMessageIndex ? aiFloor : 0;
+  // 首批表已在完整存档中，不走新键引入。时间线在存档之后生效，即使两者在同一条消息。
+  return rootMessageIndex !== undefined && messageIndex >= rootMessageIndex ? aiFloor : 0;
 }
 
 /** 导入、加入基线都不是填表完成事件；旧恢复帧仅凭明确的 checkpoint_fallback 记录识别。 */
