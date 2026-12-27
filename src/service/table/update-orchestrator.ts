@@ -106,12 +106,12 @@ import {
     extractTableEditTagContent_ACU,
     isEmptyOrSqlCommentOnlyTableEdit_ACU,
     isSqlContent,
-    normalizeTableEditContent_ACU,
+    extractTableEditInner_ACU,
 } from '../ai/prompt-builder/table-edit-parser';
 import { buildGuidedBaseDataFromSheetGuide_ACU, clearChatSheetGuideDataForIsolationKey_ACU, getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
-import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, SqlTableService, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
+import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, SqlTableService, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, unwrapSqlText_ACU, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { isSqliteWasmCrashError_ACU } from '../../data/sqlite/sqlite-engine';
 import { hasMalformedV2FrameInChat_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU } from './storage-frame-v2-replay';
 import * as storageStrategyModule_ACU from './table-storage-strategy';
@@ -2274,8 +2274,13 @@ export async function collectGroupFillResponse_ACU(
                 diagnoseResponse('table_edit_block_missing');
                 throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
             }
-            const tableEditText = extractedTagContent;
+            let tableEditText = extractedTagContent;
             if (isSqliteMode() && tableEditText && isSqlContent(tableEditText)) {
+                // 通用 DSL 提取会全局删除 HTML 注释边界，完整 SQL 块只去掉外层包装。
+                if (aiResponse.includes('<!--') || aiResponse.includes('-->')) {
+                    const raw = extractTableEditInner_ACU(aiResponse, { allowNoTableEditTags: false });
+                    if (raw?.mode === 'full' || raw?.mode === 'full_last') tableEditText = unwrapSqlText_ACU(raw.inner);
+                }
                 try {
                     // 隐藏列保护使用请求前冻结的 live runtime schema 证据，而不是 baseSnapshot：
                     // 历史快照可能缺失 descriptor 或含旧表头，会把 live 合法列误判为隐藏列。

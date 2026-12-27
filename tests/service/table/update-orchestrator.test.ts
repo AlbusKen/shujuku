@@ -5773,6 +5773,20 @@ describe('collectGroupFillResponse_ACU', () => {
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
   });
 
+  it('SQLite collect 只剥外层包装，SQL 字面量中的 HTML 注释原样保留', async () => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    vi.mocked(isSqliteMode).mockReturnValue(true);
+    try {
+      const text = "INSERT INTO inventory (item_name) VALUES ('药<!--水-->；');";
+      mockPrepareAIInput.mockResolvedValue({ tableDataText: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT);' });
+      mockCallCustomOpenAI.mockResolvedValueOnce(`<tableEdit><!-- ${text} --></tableEdit>`);
+      const result = await collectGroupFillResponse_ACU(createJob());
+      expect(result).toMatchObject({ success: true, tableEditText: text });
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+    }
+  });
+
   it('普通 tableEdit 路径保留 AI 使用的作者英文 SQL 表名', async () => {
     const job = createJob();
     const { isSqliteMode } = await import('../../../src/service/table/storage-mode');

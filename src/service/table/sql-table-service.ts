@@ -51,7 +51,7 @@ import {
   releaseGlobalNameMapperForOwner_ACU,
   type NameMapperOwnerToken_ACU,
 } from '../runtime/template-vars/name-mapper';
-import { generateDDL, generateInserts, resolveEffectiveDDL } from '../../data/sqlite/schema-mapper';
+import { assertRebuildableColumn_ACU, generateDDL, generateInserts, resolveEffectiveDDL } from '../../data/sqlite/schema-mapper';
 import { normalizeSqlStructure, normalizeStatementValues } from '../../data/sqlite/sql-normalizer';
 import { ensureStableRowIdsForSheetContent_ACU, getEffectiveSeedRowsForSheet_ACU, getCurrentChatTemplateScopeState_ACU, sanitizeTemplateSnapshotForChat_ACU, shouldUseInitialSeedRows_ACU } from '../template/chat-scope';
 import { isSqlActiveTemplateSheet_ACU, projectSqlActiveTemplateData_ACU } from '../../shared/sql-active-template';
@@ -100,13 +100,7 @@ function resolveSnapshotMate_ACU(tableData: TableDataObject_ACU): Mate_ACU {
 }
 
 export function normalizeSqlStatementsForRuntimeLog_ACU(sqlStatements: string): string[] {
-  let cleaned = String(sqlStatements || '').replace(/<!--|-->/g, '').trim();
-  const fenceMatch = cleaned.match(/^```[a-zA-Z0-9_-]*\s*\r?\n([\s\S]*?)\r?\n```$/);
-  if (fenceMatch) cleaned = fenceMatch[1].trim();
-  if (!cleaned) return [];
-  return splitSqlStatements(normalizeSqlStructure(cleaned))
-    .map(stmt => normalizeStatementValues(stmt))
-    .filter(Boolean);
+  return splitSqlStatements(sqlStatements).map(normalizeStatementValues);
 }
 
 interface SqlMutationIdentifierToken_ACU {
@@ -1413,6 +1407,9 @@ function inspectExternalSql_ACU(statements: string[]) {
     const conditional = keyword(2, 'IF');
     const index = conditional ? (keyword(0, 'CREATE') ? 5 : 4) : 2;
     const target = getQualifiedSqlIdentifierTail_ACU(statement, tokens, index);
+    if (target !== tokens[index] && tokens[index]?.value.toLowerCase() !== 'main') {
+      throw new Error(`表格快照无法保存非主库的表：${statement}`);
+    }
     if (!target || target.depth || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(target.value) || /^(_acu_|sqlite_)/i.test(target.value)) {
       throw new Error(`无法安全保存表名：${statement}`);
     }
@@ -2943,6 +2940,10 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
 
+  getSqlDisplayData_ACU(): TableDataObject_ACU | null {
+    return this.getSqlWriteBase_ACU(this._readCanonicalView_ACU());
+  }
+
   private getSqlWriteBase_ACU<T extends TableDataObject_ACU | null>(original: T): TableDataObject_ACU | T {
     // getCurrentData 会把排序、数值格式已归一的物理视图发布到 canonical，不能用它覆盖聊天行序。
     const record = this.lastHealthyRuntimeState_ACU;
@@ -2979,14 +2980,17 @@ export class SqlTableService implements ITableStorageProvider {
       return rebindSqlMutationIdentifiers_ACU(bound, data);
     };
     const finalize = () => {
+      const created = new Map<string, string>();
       if (schemas) {
         // SQLite 会连带改写外键等关联 DDL；比较真实定义，未改变的表保留作者原文。
         const keys = new Map([...resolvePhysicalTableNames_ACU(before)].map(([key, name]) => [name, key]));
         for (const name of engine.getTableNames()) {
           const ddl = engine.getTableDDL(name);
           if (ddl === schemas.get(name)) continue;
+          for (const column of engine.getTableInfo(name)) assertRebuildableColumn_ACU(column.name);
           const existing = keys.get(name);
           const key = existing || `sheet_${name}`;
+          if (!existing) created.set(name, key);
           const sheet = before[key] as Sheet_ACU | undefined;
           engine.run(
             'INSERT OR REPLACE INTO _acu_sheet_meta (sheet_key,uid,name,order_no,source_data_json,update_config_json,export_config_json,physical_table_name) VALUES (?,?,?,?,?,?,?,?)',
@@ -2997,6 +3001,9 @@ export class SqlTableService implements ITableStorageProvider {
         }
       }
       const changed = buildSqlRowChanges_ACU(base, before, this._exportCurrentDataStrict(), reason);
+      for (const [name, key] of created) {
+        if (!changed.tableData[key]) throw new Error(`新表「${name}」未进入快照，无法保存。`);
+      }
       validate?.(changed.operations);
       if (schemas && changed.operations.length) {
         // 同步事务内完成严格 hydrate 和映射发布。原库保留到 COMMIT 成功，失败只销毁候选库。
@@ -3473,9 +3480,10 @@ export async function applyParameterizedSqlMutationToTableDataSnapshot_ACU(
   operationOptions: SnapshotSqlOperationOptions_ACU = {},
 ): Promise<SnapshotSqlApplyResult_ACU> {
   return runSnapshotSqliteWithWasmRecovery_ACU('参数化快照 SQL 执行', async (engine, syncBridge) => {
-    const normalizedSql = normalizeStatementValues(normalizeSqlStructure(sql));
+    const statements = normalizeSqlStatementsForRuntimeLog_ACU(sql);
+    if (statements.length !== 1) throw new Error('参数化 SQL 仅支持单条语句。');
     const snapshotCopy = JSON.parse(JSON.stringify(tableData || {})) as TableDataObject_ACU;
-    const runtimeSql = rebindSqlMutationIdentifiers_ACU([normalizedSql], snapshotCopy)[0];
+    const runtimeSql = rebindSqlMutationIdentifiers_ACU(statements, snapshotCopy)[0];
     await engine.init();
     syncBridge.loadFromTableData(snapshotCopy, { strict: true });
     const before = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
@@ -3502,12 +3510,7 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
   _updateMode?: string,
   operationOptions: SnapshotSqlOperationOptions_ACU = {},
 ): Promise<SnapshotSqlApplyResult_ACU> {
-  const cleaned = sqlStatements.replace(/<!--|-->/g, '').trim();
-  if (!cleaned) {
-    return { success: true, modifiedKeys: [], appliedEdits: 0, workingData: JSON.parse(JSON.stringify(tableData || {})) };
-  }
-
-  const rawStatements = splitSqlStatements(cleaned).filter(statement => {
+  const rawStatements = normalizeSqlStatementsForRuntimeLog_ACU(sqlStatements).filter(statement => {
     if (_updateMode !== 'new_columns') return true;
     const tokens = tokenizeSqlMutationIdentifiers_ACU(statement);
     if (!isSqlMutationKeyword_ACU(tokens[getSqlMutationActionIndex_ACU(tokens)], 'UPDATE')) return false;
@@ -3523,7 +3526,7 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
     const snapshotCopy = JSON.parse(JSON.stringify(tableData || {})) as TableDataObject_ACU;
     const requireKnownTables = operationOptions.requireSheetScopedOperations === true;
     const reboundStatements = rebindSqlMutationIdentifiers_ACU(
-      rawStatements.map(stmt => normalizeStatementValues(normalizeSqlStructure(stmt))),
+      rawStatements,
       snapshotCopy,
       undefined,
       { requireKnownTables, requireKnownInsertColumns: true },
@@ -3568,47 +3571,57 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
 // 工具函数
 // ═══════════════════════════════════════════════════════════════
 
-/**
- * 按分号拆分 SQL 语句（跳过字符串内的分号）
- */
+/** 仅识别整段外层包装，不对字面量中的 HTML 标记做替换。 */
+export function unwrapSqlText_ACU(sql: string): string {
+  sql = String(sql || '').trim();
+  const unwrap = (text: string) => text.startsWith('<!--') && text.endsWith('-->') ? text.slice(4, -3).trim() : text;
+  sql = unwrap(sql);
+  const fence = sql.match(/^```[a-zA-Z0-9_-]*\s*\r?\n([\s\S]*?)\r?\n```$/);
+  return fence ? unwrap(fence[1].trim()) : sql;
+}
+
 export function splitSqlStatements(sql: string): string[] {
+  sql = unwrapSqlText_ACU(sql);
   const statements: string[] = [];
   let current = '';
-  let inString = false;
-  let stringChar = '';
-
-  for (let i = 0; i < sql.length; i++) {
-    const char = sql[i];
-
-    if (inString) {
-      current += char;
-      // 检查字符串结束（处理转义的引号 ''）
-      if (char === stringChar) {
-        if (i + 1 < sql.length && sql[i + 1] === stringChar) {
-          // 转义的引号，跳过
-          current += sql[i + 1];
-          i++;
-        } else {
-          inString = false;
-        }
+  let hasSql = false;
+  const finish = () => {
+    if (hasSql) statements.push(current.trim());
+    current = '';
+    hasSql = false;
+  };
+  // 只规范化未受引号/注释保护的结构字符。保留 DDL 行尾注释里的显示列名。
+  const structural = (ch: string) => ch && ch.charCodeAt(0) >= 128 ? normalizeSqlStructure(ch) : ch;
+  for (let i = 0; i < sql.length;) {
+    const char = structural(sql[i]);
+    const start = i++;
+    if (char === '-' && structural(sql[i]) === '-') {
+      const body = ++i;
+      while (i < sql.length && sql[i] !== '\n') i++;
+      current += '--' + sql.slice(body, i);
+    } else if (char === '/' && structural(sql[i]) === '*') {
+      const body = ++i;
+      while (i < sql.length && !(structural(sql[i]) === '*' && structural(sql[i + 1]) === '/')) i++;
+      if (i === sql.length) throw new Error('SQL 块注释未闭合。');
+      current += '/*' + sql.slice(body, i) + '*/';
+      i += 2;
+    } else if (char === "'" || char === '"' || char === '`' || char === '[') {
+      const close = char === '[' ? ']' : char;
+      while (i < sql.length) {
+        if (sql[i++] !== close) continue;
+        if (char === '[' || sql[i] !== close) break;
+        i++;
       }
-    } else if (char === "'" || char === '"') {
-      inString = true;
-      stringChar = char;
-      current += char;
+      current += sql.slice(start, i);
+      hasSql = true;
     } else if (char === ';') {
-      const trimmed = current.trim();
-      if (trimmed) statements.push(trimmed);
-      current = '';
+      finish();
     } else {
       current += char;
+      if (char.trim()) hasSql = true;
     }
   }
-
-  // 最后一条语句（可能没有分号结尾）
-  const trimmed = current.trim();
-  if (trimmed) statements.push(trimmed);
-
+  finish();
   return statements;
 }
 

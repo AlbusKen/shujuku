@@ -552,3 +552,112 @@ it('独立 CREATE TABLE IF NOT EXISTS 物理表已存在时仍为空操作', asy
   expect(await execute('CREATE TABLE IF NOT EXISTS alpha(row_id INTEGER PRIMARY KEY, other TEXT)')).toMatchObject({ success: true, modifiedKeys: [] });
   expect(host.save).not.toHaveBeenCalled();
 });
+
+const mixedDdl = `${create('gamma')}; INSERT INTO gamma VALUES(1,'add'); ALTER TABLE alpha ADD COLUMN extra TEXT; UPDATE alpha SET extra='hello'; DROP TABLE beta`;
+
+async function writeSql(path: string, text: string) {
+  if (path === 'batch') return (await execute(text)).errors;
+  if (path === 'mutation') return (await sql.executeSqlMutation({ sql: text, skipNotify: true })).errors;
+  const ui = useSqlConsole();
+  ui.sqlText.value = text;
+  await ui.executeCurrent();
+  return ui.result.value.kind === 'mutation' ? [] : [ui.result.value.error];
+}
+
+describe.each(['batch', 'mutation', 'console'])('外部 SQL 事务与词法 %s', path => {
+  it('真实网关拒绝保存后恢复原库，下次 CREATE 不带入失败的变更', async () => {
+    await open('sqlite');
+    const gateway = await vi.importActual<typeof import('../../src/data/gateways/chat-gateway')>('../../src/data/gateways/chat-gateway');
+    const baseline = structuredClone(currentJsonTableData_ACU);
+    host.save.mockImplementationOnce(() => gateway.saveChatToHostCoalesced_ACU()).mockRejectedValueOnce(new Error('actual host rejected'));
+    expect((await writeSql(path, mixedDdl)).join()).toContain('actual host rejected');
+    expect(entries(host.disk)).toEqual([]);
+    expect(entries(JSON.stringify(host.chat))).toEqual([]);
+    expect(currentJsonTableData_ACU).toEqual(baseline);
+    const active = (await ensureStorageProviderReady_ACU()).getCurrentDataStrict_ACU!();
+    expect(active.sheet_gamma).toBeUndefined();
+    expect(active.sheet_beta).toBeDefined();
+    expect((await execute(create('delta'))).errors).toEqual([]);
+    expect(currentJsonTableData_ACU?.sheet_gamma).toBeUndefined();
+    expect(currentJsonTableData_ACU?.sheet_beta).toEqual(baseline!.sheet_beta);
+    await checkColdDdl();
+  });
+
+  it.each([
+    ["UPDATE alpha SET value='one' -- note; DROP TABLE beta", 'one'],
+    ["UPDATE alpha SET value='one'; -- note; UPDATE beta SET value=99", 'one'],
+    ["UPDATE alpha SET value='one' －－ note; DROP TABLE beta", 'one'],
+    ["UPDATE alpha SET value='one' -- note; CREATE TABLE gamma(row_id INTEGER PRIMARY KEY, value TEXT)", 'one'],
+    ["UPDATE alpha SET /* reader's note; DELETE FROM beta */ value='甲；（乙）'", '甲；（乙）'],
+    ["UPDATE alpha SET value='模型<!--（隐）-->；原文'';--'", "模型<!--（隐）-->；原文';--"],
+  ])('只执行注释以外的 SQL，字面量不改写：%s', async (text, value) => {
+    await open('sqlite');
+    expect(await writeSql(path, text)).toEqual([]);
+    expect(currentJsonTableData_ACU?.sheet_alpha.content[1]).toEqual(['1', value]);
+    expect(currentJsonTableData_ACU?.sheet_gamma).toBeUndefined();
+    expect(currentJsonTableData_ACU?.sheet_beta?.content).toEqual(data().sheet_beta.content);
+    await checkColdDdl();
+  });
+
+  it.each([false, true])('中文物理列提交前验证，空表=%s', async empty => {
+    const d = data();
+    if (empty) d.sheet_beta = sheet('beta', [], 1);
+    await open('sqlite', false, d);
+    const result = await writeSql(path, 'ALTER TABLE beta ADD COLUMN 备注 TEXT');
+    expect(result.join()).toMatch(/备注.*重建/);
+    expect(host.save).not.toHaveBeenCalled();
+    await checkColdDdl();
+  });
+
+  it('临时库的表不进入快照，整批拒绝', async () => {
+    await open('sqlite');
+    const errors = await writeSql(path, pending + create('temp.gamma'));
+    expect(errors.join()).toContain('保存');
+    expect(currentJsonTableData_ACU?.sheet_alpha.content[1]).toEqual(['1', 'old']);
+    await checkColdDdl();
+  });
+
+  it('合法表名 vacuumlog 不被内部表前缀过滤', async () => {
+    await open('sqlite');
+    expect(await writeSql(path, pending + create('vacuumlog') + "; INSERT INTO vacuumlog VALUES(1,'dust')")).toEqual([]);
+    expect(currentJsonTableData_ACU?.sheet_vacuumlog?.content[1]).toEqual(['1', 'dust']);
+    await checkColdDdl();
+    expect(sql.executeSqlQuery('SELECT * FROM vacuumlog')?.rows[0]?.value).toBe('dust');
+  });
+});
+
+it.each([mixedDdl, 'DROP TABLE beta', create('gamma'), pending + create('gamma'), 'ALTER TABLE alpha ADD COLUMN extra TEXT'])('skipChatSave 结构写回保留最终表集合和原格式：%s', async text => {
+  await open('sqlite');
+  const before = structuredClone(currentJsonTableData_ACU)!;
+  const result = await sql.executeSqlBatch({ sql: text, skipNotify: true, skipChatSave: true });
+  expect(result.errors).toEqual([]);
+  expect(host.save).not.toHaveBeenCalled();
+  const post = structuredClone(currentJsonTableData_ACU)!;
+  (await ensureStorageProviderReady_ACU()).getCurrentData();
+  expect(await writeSql('mutation', "UPDATE alpha SET value='normal'")).toEqual([]);
+  expect(currentJsonTableData_ACU?.sheet_gamma).toEqual(post.sheet_gamma);
+  expect(currentJsonTableData_ACU?.sheet_beta).toEqual(post.sheet_beta && before.sheet_beta);
+  expect(entries(host.disk)[0].operations[0].kind).toBe(text.startsWith('ALTER') ? 'sheet_replace' : 'data_replace');
+  await checkColdDdl();
+});
+
+it('未保存成功的 DML 不随下次 CREATE 写入，早先成功的 skipChatSave 仍在', async () => {
+  await open('sqlite');
+  expect((await sql.executeSqlMutation({ sql: "UPDATE alpha SET value='unsaved'", skipChatSave: true, skipNotify: true })).errors).toEqual([]);
+  host.save.mockRejectedValueOnce(new Error('pending flush rejected')).mockRejectedValueOnce(new Error('write rejected'));
+  expect((await execute("UPDATE alpha SET value='failed'")).success).toBe(false);
+  const live = (await ensureStorageProviderReady_ACU()).getCurrentDataStrict_ACU!();
+  expect(live.sheet_alpha.content[1]).toEqual(['1', 'unsaved']);
+  expect((await execute(create('delta'))).errors).toEqual([]);
+  expect(currentJsonTableData_ACU?.sheet_alpha.content[1]).toEqual(['1', 'unsaved']);
+  await checkColdDdl();
+});
+
+it('快照与参数化入口共用分句，保留字面量和包装内的注释边界', async () => {
+  const value = '甲<!--（乙）-->；';
+  const text = `<!-- UPDATE alpha SET /* reader's */ value='${value}' -- note; DELETE FROM beta\n-->`;
+  const snapshot = await applySqlEditsToTableDataSnapshot_ACU(text, data() as any);
+  expect(snapshot.operations).toEqual([upsert(value)]);
+  const parameterized = await applyParameterizedSqlMutationToTableDataSnapshot_ACU(text, [], data() as any);
+  expect(parameterized.operations).toEqual(snapshot.operations);
+});

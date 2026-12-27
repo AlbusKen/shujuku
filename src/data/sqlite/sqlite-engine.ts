@@ -771,7 +771,7 @@ export class SqliteEngine {
   getTableNames(): string[] {
     this._ensureDb();
     const result = this.query(
-      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_acu_%' ORDER BY name;"
+      "SELECT name FROM sqlite_master WHERE type='table' AND lower(substr(name,1,7)) <> 'sqlite_' AND lower(substr(name,1,5)) <> '_acu_' ORDER BY name;"
     );
     return result.values.map(row => String(row[0]));
   }

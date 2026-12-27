@@ -233,14 +233,19 @@ function markRuntimeOnlyPendingAfterSkipChatSave_ACU(
   options: RunTableUpdateCommitOptions_ACU,
   revisionWriteSet: TableWriteConflictUnitV2_ACU[] | undefined,
   tableData: TableDataObject_ACU,
+  operations?: TableMutationOperationV2_ACU[],
 ): void {
   if (!EXTERNAL_MUTATION_SOURCES_ACU.has(options.source)) return;
+  // SQL 的实际写后像优先于执行前推断的写集。整库替换必须保留 all，才能在写回时识别已删除的表。
+  if (operations?.some(op => op.kind === 'data_replace')) {
+    markRuntimeOnlyPendingSheets_ACU(resolvePendingScope_ACU(options), { all: true, sheetKeys: [] });
+    return;
+  }
+  const changed = operations?.flatMap(op => 'sheetKey' in op ? [op.sheetKey] : []);
   const candidate = extractPendingSheetKeysFromWriteSet_ACU(revisionWriteSet ?? options.writeSet);
-  const pending = candidate.all
-    ? { all: false, sheetKeys: Object.keys(tableData || {}).filter(key => key.startsWith('sheet_')) }
-    : candidate;
-  if (!pending.all && pending.sheetKeys.length === 0) return;
-  markRuntimeOnlyPendingSheets_ACU(resolvePendingScope_ACU(options), pending);
+  const sheetKeys = changed?.length ? changed : candidate.all
+    ? Object.keys(tableData).filter(key => key.startsWith('sheet_')) : candidate.sheetKeys;
+  if (sheetKeys.length) markRuntimeOnlyPendingSheets_ACU(resolvePendingScope_ACU(options), { all: false, sheetKeys });
 }
 
 /**
@@ -389,6 +394,10 @@ export async function runTableUpdateCommit_ACU<T>(
       let commitRevisionWriteSet = options.revisionWriteSet;
       return transactionContext.runCommit(async () => {
         let rollbackBeforePersist: (() => void | Promise<void>) | undefined;
+        // 在提交锁内保留本次写前的显示基底引用，不能拿排队前的 workingData 或物理导出恢复。
+        const provider = !options.chatView && !options.skipChatSave && EXTERNAL_MUTATION_SOURCES_ACU.has(options.source)
+          ? getActiveStorageProvider() : null;
+        const before = provider?.getSqlDisplayData_ACU?.();
         try {
           assertExpectedCommitScope_ACU(options, '应用前');
           requiresRuntimeReload = !options.chatView && Boolean(options.signal || options.targetSnapshot);
@@ -416,6 +425,8 @@ export async function runTableUpdateCommit_ACU<T>(
           if (operations?.length === 0 && applied.mutationResult && EXTERNAL_MUTATION_SOURCES_ACU.has(options.source)) {
             commitRevisionWriteSet = [];
           } else if (!options.skipChatSave) {
+            // saved:false 与宿主异常同走 catch；flush 只写聊天，自身没有修改运行时。
+            requiresRuntimeReload = !options.chatView && !options.skipRuntimeOnlyPendingFlush;
             assertExpectedCommitScope_ACU(options, '持久化前');
             assertPersistableRowIdentities_ACU(applied.tableData, options.reason, targetSheetKeys);
             const saveResult = await persistTablesToChatMessage_ACU({
@@ -453,15 +464,14 @@ export async function runTableUpdateCommit_ACU<T>(
             saved = saveResult.saved;
             messageIndex = saveResult.messageIndex;
             if (!saveResult.saved) {
-              logWarn_ACU(`[TableUpdateCommit] persist failed after runtime update; reload after releasing transaction locks: ${saveResult.error || 'unknown error'}`);
-              requiresRuntimeReload = !options.chatView;
               throw new TableUpdateCommitError_ACU(
                 saveResult.error || `${options.reason}: persist failed`,
                 classifyPersistRejection_ACU(saveResult.error),
               );
             }
+            requiresRuntimeReload = false;
           } else if (!options.chatView) {
-            markRuntimeOnlyPendingAfterSkipChatSave_ACU(options, revisionWriteSet, applied.tableData);
+            markRuntimeOnlyPendingAfterSkipChatSave_ACU(options, revisionWriteSet, applied.tableData, operations);
           }
 
           if (!options.chatView) {
@@ -492,6 +502,15 @@ export async function runTableUpdateCommit_ACU<T>(
           };
         } catch (error) {
           if (rollbackBeforePersist) await rollbackBeforePersist();
+          if (requiresRuntimeReload && before && provider?.replaceAllData) {
+            // 失败时才重建。保留先前 skipChatSave 已成功、但未写回聊天的改动。
+            requiresRuntimeReload = false;
+            assertCurrentSqlWriteProvider_ACU(provider);
+            const restored = await provider.replaceAllData(before);
+            if (!restored.success) {
+              throw new Error(`${options.reason}: ${String(error)}；SQLite 写前状态恢复失败：${restored.error}`);
+            }
+          }
           throw error;
         }
       }, () => options.chatView ? [] : commitRevisionWriteSet);

@@ -232,6 +232,8 @@ export interface ITableStorageProvider {
   getCurrentData(): TableDataObject_ACU | null;
   /** 严格导出；失败抛错，不返回旧运行时视图。 */
   getCurrentDataStrict_ACU?(): TableDataObject_ACU;
+  /** 写入事务的只读显示基底；不发布 SQLite 物理导出，也不改写列序与格式。 */
+  getSqlDisplayData_ACU?(): TableDataObject_ACU | null;
 
 
   /**

@@ -655,11 +655,10 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                 }, async ({ workingData }) => {
                     const provider = await ensureStorageProviderReady_ACU();
                     assertCurrentSqlWriteProvider_ACU(provider);
-                    const statements = splitSqlStatements(String(args.sql || '').replace(/<!--|-->/g, '').trim());
-                    // 真实 provider 在事务内先检查整批建表名，再统一重绑。
+                    // 真正执行批次的 provider 负责统一分句和重绑；仅旧同步接口需要调用方提供分句。
                     const runtimeStatements = provider.applyEditsBatchRecoverable_ACU
-                        ? statements
-                        : rebindSqlMutationIdentifiers_ACU(statements, (workingData || currentJsonTableData_ACU) as any);
+                        ? [args.sql]
+                        : rebindSqlMutationIdentifiers_ACU(splitSqlStatements(args.sql), (workingData || currentJsonTableData_ACU) as any);
                     const recoveryOptions = { expectedIsolationKey: getCurrentIsolationKey_ACU() };
                     const batchResult = typeof provider.applyEditsBatchRecoverable_ACU === 'function'
                         ? await provider.applyEditsBatchRecoverable_ACU(runtimeStatements, 'raw_sql_api', undefined, recoveryOptions)
