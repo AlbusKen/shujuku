@@ -13,7 +13,7 @@ import { rollbackStorageMode_ACU, setStorageMode_ACU, setAutoUpdateEnabled_ACU, 
 import { handleManualUpdate_ACU } from '../triggers/update-process';
 import { handleManualSelectAll_ACU, handleManualSelectNone_ACU } from '../components/table-selector';
 import { renderPromptSegments_ACU, getCharCardPromptFromUI_ACU } from '../components/plot-editors';
-import { pendingRuntimeReloadError_ACU, switchStorageMode } from '../../service/table/table-storage-strategy';
+import { getCurrentProviderMode, pendingRuntimeReloadError_ACU, switchStorageMode } from '../../service/table/table-storage-strategy';
 import { getCurrentStorageMode } from '../../service/table/storage-mode';
 
 /**
@@ -185,7 +185,7 @@ export async function bindStatusEvents_ACU(): Promise<void> {
               const previousMode = getCurrentStorageMode();
               if (selectedMode === previousMode) return;
 
-              const restoreRadio = () => $storageModeRadios.filter(`[value="${previousMode}"]`).prop('checked', true);
+              const restoreRadio = (mode = previousMode) => $storageModeRadios.filter(`[value="${mode}"]`).prop('checked', true);
               const blocked = pendingRuntimeReloadError_ACU();
               if (blocked) {
                   restoreRadio();
@@ -194,10 +194,10 @@ export async function bindStatusEvents_ACU(): Promise<void> {
               }
               const before = snapshotSettingsFields_ACU(['storageMode', 'charCardPrompt']);
               const rollback = (reason: string, kind: 'warning' | 'error') => {
-                  const result = rollbackStorageMode_ACU(before);
-                  restoreRadio();
-                  if (!result.ok) showToastr_ACU('error', `${reason} ${result.message}`);
-                  else showToastr_ACU(kind, reason);
+                  const activeMode = getCurrentProviderMode() ?? previousMode;
+                  const result = rollbackStorageMode_ACU(before, activeMode, reason);
+                  restoreRadio(activeMode);
+                  showToastr_ACU(result.ok ? kind : 'error', result.message || reason);
               };
               const targetModeLabel = selectedMode === 'sqlite' ? 'SQLite' : '原生';
               showToastr_ACU('info', `正在切换到 ${targetModeLabel} 模式...`);
@@ -215,7 +215,7 @@ export async function bindStatusEvents_ACU(): Promise<void> {
                   // 执行模式切换（包含数据重载和 fallback）
                   const switchResult = await switchStorageMode(selectedMode);
                   if (switchResult && !switchResult.switched) {
-                      rollback(switchResult.error || '切换期间聊天已变化，未能完成切换，已保持原模式。', 'warning');
+                      rollback(switchResult.error || '切换期间聊天已变化，未能完成切换。', 'warning');
                       return;
                   }
 
@@ -228,7 +228,7 @@ export async function bindStatusEvents_ACU(): Promise<void> {
                   logDebug_ACU(`存储模式已切换: ${previousMode} → ${selectedMode}`);
               } catch (e: any) {
                   logError_ACU(`存储模式切换失败: ${e?.message}`);
-                  rollback(`模式切换失败: ${e?.message || '未知错误'}。已回退到${previousMode === 'sqlite' ? 'SQLite' : '原生'}模式。`, 'error');
+                  rollback(`模式切换失败: ${e?.message || '未知错误'}`, 'error');
               }
           });
       }

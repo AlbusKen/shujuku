@@ -90,14 +90,25 @@ export function withSettingsWrite_ACU(
 
 // ═══ storage 字段簇 ═══
 
-/** 切换未完成：先与运行时对齐。即使保存失败，也不能再退回刚写入的新模式。 */
-export function rollbackStorageMode_ACU(snapshot: SettingsSnapshot_ACU): SettingsWriteResult_ACU {
-  restoreSettingsFields_ACU(snapshot);
-  const mode = getCurrentStorageMode() === 'sqlite' ? 'SQLite' : '原生';
-  const message = `存储模式已保持为${mode}，但设置保存失败，请重试保存设置。`;
+/** 加载期间读取可能已换掉实例。先对齐实际模式，即使保存失败也保留对齐后的内存值。 */
+export function rollbackStorageMode_ACU(
+  snapshot: SettingsSnapshot_ACU,
+  activeMode: 'native' | 'sqlite',
+  reason = '',
+): SettingsWriteResult_ACU {
+  if (activeMode === (snapshot.storageMode ?? 'native')) {
+    restoreSettingsFields_ACU(snapshot);
+  } else if (settings_ACU.storageMode !== activeMode) {
+    settings_ACU.storageMode = activeMode;
+    settings_ACU.charCardPrompt = currentTableFillDefaultPrompt_ACU(activeMode);
+  }
+  // 去除加载错误自带的回退说明，由实际实例决定最终提示。
+  const detail = reason.replace(/已(?:自动)?回退到(?:原生|SQLite)模式。?$/, '').replace(/。$/, '');
+  const aligned = `${detail ? `${detail}。` : ''}已回退到${activeMode === 'sqlite' ? 'SQLite' : '原生'}模式。`;
+  const message = `${aligned}设置保存失败，请重试保存设置。`;
   try {
     const saveResult = saveSettings_ACU();
-    if (saveResult.saved) return { ok: true, code: 'ok', changed: true, saveResult };
+    if (saveResult.saved) return { ok: true, code: 'ok', changed: true, saveResult, message: aligned };
     const code = saveResult.code === 'settings_loading' ? 'settings_loading' : 'save_failed';
     return { ok: false, code, changed: true, saveResult, message };
   } catch (error) {

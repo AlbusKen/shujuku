@@ -175,6 +175,28 @@ describe('R2A 问题4：popup-bindings-status 存储模式切换', () => {
     expect(mockShowToastr.mock.calls.every(c => !String(c[1]).includes('终止'))).toBe(true);
   });
 
+  it.each(['拒切', '抛错'])('R7 %s 时运行时已切换，设置、radio、提示同步到原生模式', async reason => {
+    state.storageMode = 'sqlite';
+    if (reason === '抛错') mockSwitchStorageMode.mockRejectedValueOnce(new Error('加载失败'));
+    await bindStatusEvents_ACU();
+    await state.changeHandler!.call({ value: 'native' });
+    expect(mockSaveSettings.mock.calls.map(c => c[0])).toEqual(['native', 'native']);
+    expect(state.storageMode).toBe('native');
+    expect(state.checkedRadio).toBe('native');
+    expect(state.charCardPrompt).toEqual([{ role: 'system', content: '默认提示词' }]);
+    expect(mockShowToastr).toHaveBeenCalledWith(reason === '抛错' ? 'error' : 'warning', expect.stringContaining('原生模式'));
+  });
+
+  it('R7 SQLite 加载失败时只提示一次已回退', async () => {
+    mockSwitchStorageMode.mockRejectedValueOnce(new Error('SQLite 模式切换失败: 加载失败。已自动回退到原生模式。'));
+    await bindStatusEvents_ACU();
+    await state.changeHandler!.call({ value: 'sqlite' });
+    const message = mockShowToastr.mock.calls.find(c => c[0] === 'error')?.[1];
+    expect(message).toContain('已回退到原生模式');
+    expect(message.match(/回退/g)).toHaveLength(1);
+    expect(message).not.toContain('。。');
+  });
+
   it('R6 pending 拒切时恢复 radio，不写设置也不切换', async () => {
     state.storageMode = 'sqlite';
     pendingError.mockReturnValueOnce('存在未落盘改动');

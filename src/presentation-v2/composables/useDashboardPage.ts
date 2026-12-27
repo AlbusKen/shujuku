@@ -22,7 +22,7 @@ import {
 import { isVectorPipelineEnabledForCurrentChat_ACU } from "../../service/fill-mode/fill-mode-gate";
 import { getCurrentStorageMode } from "../../service/table/storage-mode";
 import { resolveTableHistoryStateFromChat_ACU } from "../../service/table/table-history";
-import { pendingRuntimeReloadError_ACU, switchStorageMode } from "../../service/table/table-storage-strategy";
+import { getCurrentProviderMode, pendingRuntimeReloadError_ACU, switchStorageMode } from "../../service/table/table-storage-strategy";
 import { getCurrentTableDisplayData_ACU } from "../../service/settings/settings-readers";
 import { rollbackStorageMode_ACU, setStorageMode_ACU, setAutoUpdateEnabled_ACU, snapshotSettingsFields_ACU } from "../../service/settings/settings-write-service";
 import { getSortedSheetKeys_ACU } from "../../service/template/chat-scope";
@@ -1077,20 +1077,22 @@ export function useDashboardPage(): DashboardPageState {
     }
     const before = snapshotSettingsFields_ACU(["storageMode", "charCardPrompt"]);
     const rollback = (reason: string, kind: "warning" | "error") => {
-      const result = rollbackStorageMode_ACU(before);
-      if (!result.ok) toast.error(`${reason} ${result.message}`);
-      else toast[kind](reason);
+      const activeMode = getCurrentProviderMode() ?? normalizeStorageMode(String(before.storageMode));
+      const result = rollbackStorageMode_ACU(before, activeMode, reason);
+      refreshTableDataSnapshot();
+      toast[result.ok ? kind : "error"](result.message || reason);
     };
     try {
       const writeResult = setStorageMode_ACU(mode);
       if (!writeResult.ok) {
         storageMessage.value = { kind: "error", text: writeResult.message || "存储模式保存失败。" };
+        refreshTableDataSnapshot();
         return;
       }
       storageMode.value = mode;
       const switchResult = await switchStorageMode(mode);
       if (switchResult && !switchResult.switched) {
-        rollback(switchResult.error || "切换期间聊天已变化，未能完成存储模式切换，已保持原模式。", "warning");
+        rollback(switchResult.error || "切换期间聊天已变化，未能完成存储模式切换。", "warning");
         return;
       }
       toast.success(
@@ -1101,9 +1103,9 @@ export function useDashboardPage(): DashboardPageState {
     } catch (error: any) {
       logError_ACU("[ACU-V2] storage mode switch failed", error);
       rollback(`存储模式切换失败：${formatErrorDetail(error)}`, "error");
-    } finally {
-      refreshTableDataSnapshot();
+      return;
     }
+    await refresh();
   }
 
   return {

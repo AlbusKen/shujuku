@@ -223,6 +223,7 @@ async function mountDashboardPage(
     isSqliteMode: () => settings.storageMode === "sqlite",
   }));
   vi.doMock("../../../src/service/table/table-storage-strategy", () => ({
+    getCurrentProviderMode: () => 'native',
     pendingRuntimeReloadError_ACU: vi.fn(),
     switchStorageMode: vi.fn(async (mode: string) => {
       if (options.failStorageSwitch) throw new Error("switch failed");
@@ -1450,6 +1451,7 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
       isSqliteMode: () => settings.storageMode === 'sqlite',
     }));
     vi.doMock('../../../src/service/table/table-storage-strategy', () => ({
+      getCurrentProviderMode: () => 'native',
       pendingRuntimeReloadError_ACU: pendingError,
       switchStorageMode: switchMode,
     }));
@@ -1464,6 +1466,36 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
     const page = useDashboardPage();
     return { settings, page, toast, setStorageModeCalls, save, pendingError, switchMode };
   }
+
+  it('R7 成功切换后完整刷新条件模板、正文替换和开发选项', async () => {
+    const { settings, page, switchMode } = await setupStorageSwitch();
+    const { writeSection } = await import('../../../src/presentation-v2/stores/persistence');
+    settings.promptTemplateSettings.enabled = false;
+    settings.contentOptimizationSettings = { enabled: false, enabledPreference: true, enabledSwitchTouched: true };
+    writeSection('devOptions', { developerOptionsEnabled: true });
+    switchMode.mockResolvedValueOnce({ switched: true, mode: 'sqlite', activeMode: 'sqlite', scopeChanged: false,
+      reloadedForCurrentChat: false, failureCode: '', error: '' });
+    await page.setStorageMode('sqlite');
+    expect(page.storageMode.value).toBe('sqlite');
+    expect(settings.promptTemplateSettings.enabled).toBe(true);
+    expect(page.contentReplaceGateEnabled.value).toBe(true);
+    expect(page.advancedToggles.value.find(t => t.key === 'contentReplaceEnabled')?.value).toBe(true);
+    expect(page.advancedToggles.value.find(t => t.key === 'developerOptionsEnabled')?.value).toBe(true);
+  });
+
+  it.each(['拒切', '抛错'])('R7 %s 时运行时已切换，设置、显示、提示同步到原生模式', async reason => {
+    const { settings, page, toast, setStorageModeCalls, switchMode } = await setupStorageSwitch();
+    settings.storageMode = 'sqlite';
+    settings.promptTemplateSettings.enabled = false;
+    if (reason === '抛错') switchMode.mockRejectedValueOnce(new Error('加载失败'));
+    await page.setStorageMode('native');
+    expect(setStorageModeCalls).toEqual(['native', 'native']);
+    expect(settings.storageMode).toBe('native');
+    expect(page.storageMode.value).toBe('native');
+    expect(settings.promptTemplateSettings.enabled).toBe(false);
+    const kind = reason === '抛错' ? 'error' : 'warning';
+    expect(toast.items.some(item => item.kind === kind && item.text.includes('原生模式'))).toBe(true);
+  });
 
   it('R6 pending 拒切时刷新显示，不写设置也不切换', async () => {
     const { settings, page, toast, save, pendingError, switchMode } = await setupStorageSwitch();
