@@ -16,7 +16,7 @@ import {
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { loadOrCreateJsonTableFromChatHistory_ACU } from './table-service';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
-import { _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import {
   captureChatOperationScope_ACU,
   chatOperationScopeMatches_ACU,
@@ -446,10 +446,22 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
   let sawScopeChange = false;
   let reloadedForCurrentChat = false;
   let nextProvider: ITableStorageProvider | null = null;
+  let original: {
+    provider: ITableStorageProvider | null;
+    data: typeof currentJsonTableData_ACU;
+    health: StorageRuntimeHealth_ACU;
+    scope: ChatOperationScopeSnapshot_ACU;
+  } | undefined;
   try {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const blocked = pendingRuntimeReloadError_ACU();
       if (blocked) return { switched: false, mode, activeMode: currentProvider?.mode ?? null, error: blocked };
+      original ??= {
+        provider: currentProvider,
+        data: currentJsonTableData_ACU,
+        health: getStorageRuntimeHealth_ACU(),
+        scope: captureChatOperationScope_ACU(),
+      };
       nextProvider = createProvider(mode);
       const result = await loadProviderForCurrentChat_ACU(nextProvider, mode);
       logDebug_ACU(`[StorageStrategy] 切换完成(attempt=${attempt + 1}): loaded=${result.loaded}, source=${result.source}, scopeChanged=${result.scopeChanged === true}`);
@@ -531,6 +543,18 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
         status: 'degraded', expectedMode: mode, activeMode: 'native',
         failureCode: 'provider_fallback', error: e?.message || String(e),
       });
+    } else if (
+      original?.provider
+      && currentProvider === original.provider
+      && chatOperationScopeMatches_ACU(original.scope)
+      // 准入后又登记了未落盘写入时，不能恢复 ready 绕过 ensure 的保护。
+      && !pendingRuntimeReloadError_ACU()
+    ) {
+      // 原实例仍在同一聊天中，只补回被加载清空的表，不覆盖等待期间发布的新数据。
+      if (currentJsonTableData_ACU === null) _set_currentJsonTableData_ACU(original.data);
+      if (runtimeHealth.loadToken !== original.health.loadToken) {
+        setRuntimeHealth_ACU(original.health);
+      }
     } else {
       // 加载可能已清空当前表。下次写入须经过 pending 检查并重新加载，不能复用旧就绪态。
       setRuntimeHealth_ACU({
