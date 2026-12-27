@@ -9,6 +9,48 @@ import { DEFAULT_MERGE_SUMMARY_PROMPT_ACU } from '../../../src/shared/defaults-j
 const STORAGE_KEY = 'acu_v2_ui_state';
 const capturedDownloads: string[] = [];
 
+function ensureTestLocalStorage(): Storage {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    return window.localStorage;
+  }
+  const map = new Map<string, string>();
+  const storage: Storage = {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, String(value));
+    },
+  };
+  if (typeof window !== 'undefined') {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: storage,
+    });
+  }
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    writable: true,
+    value: storage,
+  });
+  return storage;
+}
+
+ensureTestLocalStorage();
+
 function createSettings() {
   return {
     storageMode: 'native',
@@ -158,6 +200,7 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
       source: 'merged' as const,
     };
   });
+  const openVisualizerSurface = vi.fn(async () => true);
   const chat = [
     {
       is_user: true,
@@ -304,6 +347,9 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
     commitPreparedV2Recovery_ACU: commitV2Recovery,
     exportCurrentChatRawV2FramesBackup_ACU: exportRawV2FramesBackup,
   }));
+  vi.doMock('../../../src/presentation-v2/surfaces/visualizer/open-visualizer-surface', () => ({
+    openVisualizerSurface_ACU: openVisualizerSurface,
+  }));
   const mount = await import('../../../src/presentation-v2/bootstrap/mount');
   await mount.openAcuV2App();
   const { useToastStore } = await import('../../../src/presentation-v2/stores/toast-store');
@@ -340,6 +386,7 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
     runtimeHealth,
     getRuntimeHealth,
     reloadStorageProvider,
+    openVisualizerSurface,
   };
 }
 
@@ -405,11 +452,32 @@ describe('DataMgmtPage', () => {
 
 
 
+  it('顶部渲染「数据库表格编辑」面板与打开按钮，点击触发 openVisualizerSurface_ACU({ source: "v2-shell" })', async () => {
+    const { mount, openVisualizerSurface } = await mountDataMgmtPage();
+
+    const page = document.querySelector('.acu-v2-data-mgmt-page')!;
+    const panels = Array.from(page.querySelectorAll<HTMLElement>('.acu-panel'));
+    expect(panels[0]?.querySelector('.acu-panel__title')?.textContent?.trim()).toBe('数据库表格编辑');
+    expect(panels[0]?.dataset.testid).toBe('visualizer-entry-panel');
+
+    const openBtn = panels[0].querySelector<HTMLButtonElement>('[data-testid="open-visualizer-btn"]')
+      ?? Array.from(panels[0].querySelectorAll<HTMLButtonElement>('button'))
+        .find(item => item.textContent?.includes('打开可视化编辑器'));
+    expect(openBtn).not.toBeNull();
+    openBtn!.click();
+    await new Promise(r => setTimeout(r, 0));
+
+    expect(openVisualizerSurface).toHaveBeenCalledTimes(1);
+    expect(openVisualizerSurface).toHaveBeenCalledWith({ source: 'v2-shell' });
+
+    mount.__resetAcuV2MountForTests();
+  });
+
   it('每个面板都渲染常驻说明信息条', async () => {
     const { mount } = await mountDataMgmtPage();
 
     const panels = document.querySelectorAll('.acu-v2-data-mgmt-page .acu-panel');
-    expect(panels.length).toBe(2);
+    expect(panels.length).toBe(3);
     panels.forEach(panel => {
       expect(panel.querySelector('.acu-panel__description-region .acu-info-banner')).not.toBeNull();
       expect(panel.querySelector('.acu-panel__header .acu-info-banner')).toBeNull();

@@ -154,6 +154,26 @@ export function useLogViewer() {
     toast.success('日志缓冲区已清空。');
   }
 
+  async function copyFiltered(): Promise<void> {
+    const text = filteredLogs.value
+      .map(entry => {
+        const time = new Date(entry.timestamp).toISOString();
+        return `[${time}] [${entry.level.toUpperCase()}] [${entry.tag}] ${entry.message}`;
+      })
+      .join('\n');
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+    if (!clipboard?.writeText) {
+      toast.error('当前环境不支持自动复制，请使用导出功能。');
+      return;
+    }
+    try {
+      await clipboard.writeText(text);
+      toast.success(`已复制 ${filteredLogs.value.length} 条日志。`);
+    } catch {
+      toast.error('复制日志失败，请使用导出功能。');
+    }
+  }
+
   function setDebugCollection(enabled: boolean): void {
     setDebugLogEnabled(enabled);
     debugLogEnabled.value = enabled;
@@ -242,6 +262,7 @@ export function useLogViewer() {
     refresh,
     setPaused,
     clearAll,
+    copyFiltered,
     setDebugCollection,
     setWarnCollection,
     setApiCollection,

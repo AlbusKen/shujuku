@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const panelGridPages = [
-  'AdvancedToolsPage.vue',
   'ApiPage.vue',
   'ContentReplacePage.vue',
   'ContinuationPage.vue',
@@ -13,7 +12,10 @@ const panelGridPages = [
   'FillModePage.vue',
   'FormFillPage.vue',
   'ImportPage.vue',
+  'LogViewerPage.vue',
+  'ModuleHubPage.vue',
   'PlotPage.vue',
+  'SqlConsolePage.vue',
   'WorldSimulationPage.vue',
 ];
 

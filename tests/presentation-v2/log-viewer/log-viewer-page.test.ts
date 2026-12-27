@@ -1,5 +1,5 @@
 /**
- * AdvancedToolsPage 日志面板集成 — 运行日志布局、筛选与实时订阅
+ * LogViewerPage 集成 — 独立运行日志页布局、筛选、复制、导出与实时订阅
  *
  * @vitest-environment jsdom
  */
@@ -7,18 +7,70 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
 
+function ensureTestLocalStorage(): Storage {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    return window.localStorage;
+  }
+  const map = new Map<string, string>();
+  const storage: Storage = {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, String(value));
+    },
+  };
+  if (typeof window !== 'undefined') {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: storage,
+    });
+  }
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    writable: true,
+    value: storage,
+  });
+  return storage;
+}
+
+ensureTestLocalStorage();
+
 async function waitForUi(ms = 0) {
   await new Promise(r => setTimeout(r, ms));
 }
 
-async function mountAdvancedToolsLogPanel(seedLogs = true, warnLogEnabled = seedLogs) {
+async function mountLogViewerPage(seedLogs = true, warnLogEnabled = seedLogs) {
   vi.resetModules();
   document.body.innerHTML = '';
   document.head.innerHTML = '';
   localStorage.setItem(STORAGE_KEY, JSON.stringify({
-    uiTierV2: { tier: 'high' }, router: { activePageId: 'advanced-tools' },
+    router: { activePageId: 'logs' },
     devOptions: { warnLogEnabled },
   }));
+
+  vi.doMock('../../../src/service/settings/settings-service', async () => {
+    const actual = await vi.importActual<typeof import('../../../src/service/settings/settings-service')>(
+      '../../../src/service/settings/settings-service',
+    );
+    return {
+      ...actual,
+      saveSettings_ACU: vi.fn(() => ({ saved: true, storageType: 'memory' })),
+    };
+  });
 
   const logBuffer = await import('../../../src/shared/log-buffer');
   if (seedLogs) {
@@ -46,13 +98,13 @@ async function mountAdvancedToolsLogPanel(seedLogs = true, warnLogEnabled = seed
 }
 
 function getPage(): HTMLElement {
-  const page = document.querySelector<HTMLElement>('.acu-v2-advanced-tools-page');
+  const page = document.querySelector<HTMLElement>('.acu-v2-log-viewer-page');
   expect(page).not.toBeNull();
   return page!;
 }
 
 function findButton(label: string): HTMLButtonElement {
-  const button = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-advanced-tools-page__log-panel button'))
+  const button = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-log-viewer-page__log-panel button'))
     .find(el => el.textContent?.includes(label));
   expect(button).not.toBeUndefined();
   return button!;
@@ -64,44 +116,47 @@ beforeEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('AdvancedToolsPage log panel', () => {
-  it('渲染高级工具页内运行日志面板，状态徽章留在面板标题区', async () => {
-    const { mount } = await mountAdvancedToolsLogPanel();
+describe('LogViewerPage', () => {
+  it('仅渲染独立运行日志面板，不包含 SQL 控制台，状态徽章留在面板标题区', async () => {
+    const { mount } = await mountLogViewerPage();
 
     const page = getPage();
     const text = page.textContent || '';
     expect(text).toContain('运行日志');
     expect(text).toContain('全部级别');
     expect(text).toContain('全部模块');
-    expect(text).toContain('SQL 控制台');
-    expect(page.querySelector<HTMLInputElement>('.acu-v2-advanced-tools-page input')?.placeholder).toBe('搜索日志内容');
+    expect(text).not.toContain('SQL 控制台');
+    expect(page.querySelector('textarea[aria-label="SQL 语句"]')).toBeNull();
+    expect(page.querySelector('.acu-dashboard-storage-mode')).toBeNull();
+    expect(page.querySelector<HTMLInputElement>('.acu-v2-log-viewer-page input')?.placeholder).toBe('搜索日志内容');
     expect(text).toContain('自动滚动');
     expect(text).toContain('错误日志');
     expect(text).toContain('警告日志');
     expect(text).not.toContain('缓冲区状态');
 
-    const panels = document.querySelectorAll('.acu-v2-advanced-tools-page .acu-panel');
-    expect(panels.length).toBe(2);
+    const panels = document.querySelectorAll('.acu-v2-log-viewer-page .acu-panel');
+    expect(panels.length).toBe(1);
     panels.forEach(panel => {
       expect(panel.querySelector('.acu-panel__description-region .acu-info-banner')).not.toBeNull();
       expect(panel.querySelector('.acu-panel__header .acu-info-banner')).toBeNull();
     });
 
-    const mobileNavItems = Array.from(page.querySelectorAll('.acu-mobile-panel-nav__item'))
-      .map(item => item.textContent?.trim());
-    expect(mobileNavItems).toEqual(['SQL 控制台', '运行日志']);
-    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('高级工具');
+    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('运行日志');
     expect(page.querySelector('.acu-page-header')).toBeNull();
-    expect(page.querySelector('.acu-v2-advanced-tools-page__log-panel .acu-panel__header')?.textContent || '').toContain('实时更新中');
+    expect(page.querySelector('.acu-v2-log-viewer-page__log-panel .acu-panel__header')?.textContent || '').toContain('实时更新中');
 
-    const controlRow = page.querySelector<HTMLElement>('.acu-v2-advanced-tools-page__log-control-row');
+    const controlRow = page.querySelector<HTMLElement>('.acu-v2-log-viewer-page__log-control-row');
     expect(controlRow).not.toBeNull();
     const [controlMain, hint] = Array.from(controlRow!.children) as HTMLElement[];
-    expect(controlMain.classList.contains('acu-v2-advanced-tools-page__log-control-main')).toBe(true);
-    expect(hint.classList.contains('acu-v2-advanced-tools-page__hint')).toBe(true);
+    expect(controlMain.classList.contains('acu-v2-log-viewer-page__log-control-main')).toBe(true);
+    expect(hint.classList.contains('acu-v2-log-viewer-page__hint')).toBe(true);
     const [actions, toggles] = Array.from(controlMain.children) as HTMLElement[];
-    expect(actions.classList.contains('acu-v2-advanced-tools-page__log-actions')).toBe(true);
-    expect(toggles.classList.contains('acu-v2-advanced-tools-page__toggles')).toBe(true);
+    expect(actions.classList.contains('acu-v2-log-viewer-page__log-actions')).toBe(true);
+    expect(toggles.classList.contains('acu-v2-log-viewer-page__toggles')).toBe(true);
+    expect(actions.textContent || '').toContain('暂停');
+    expect(actions.textContent || '').toContain('复制');
+    expect(actions.textContent || '').toContain('导出');
+    expect(actions.textContent || '').toContain('清空');
     const toggleLabels = Array.from(toggles.querySelectorAll<HTMLButtonElement>('.acu-toggle'))
       .map(toggle => toggle.textContent?.trim());
     expect(toggleLabels).toEqual(['自动滚动', 'API 请求', 'Warn', 'Debug']);
@@ -111,35 +166,35 @@ describe('AdvancedToolsPage log panel', () => {
   });
 
   it('error 日志下方附带可展开的处理建议，warn / debug 不带', async () => {
-    const { mount, logBuffer } = await mountAdvancedToolsLogPanel(false, true);
+    const { mount, logBuffer } = await mountLogViewerPage(false, true);
     logBuffer.clearLogs();
     logBuffer.pushLog('error', ['[ACU]', '[正文优化] API调用失败: Error: API请求失败: 429 rate limit']);
     logBuffer.pushLog('warn', ['[ACU]', '[SQL] 一条警告']);
     await waitForUi(30);
 
-    const rows = Array.from(document.querySelectorAll<HTMLElement>('.acu-v2-advanced-tools-page__log-row'));
+    const rows = Array.from(document.querySelectorAll<HTMLElement>('.acu-v2-log-viewer-page__log-row'));
     expect(rows.length).toBe(2);
-    const errorRow = rows.find(row => row.classList.contains('acu-v2-advanced-tools-page__log-row--error'))!;
-    const warnRow = rows.find(row => row.classList.contains('acu-v2-advanced-tools-page__log-row--warn'))!;
+    const errorRow = rows.find(row => row.classList.contains('acu-v2-log-viewer-page__log-row--error'))!;
+    const warnRow = rows.find(row => row.classList.contains('acu-v2-log-viewer-page__log-row--warn'))!;
 
-    const hint = errorRow.querySelector<HTMLDetailsElement>('.acu-v2-advanced-tools-page__log-hint');
+    const hint = errorRow.querySelector<HTMLDetailsElement>('.acu-v2-log-viewer-page__log-hint');
     expect(hint).not.toBeNull();
     expect(hint!.dataset.hintId).toBe('http-429');
     expect(hint!.open).toBe(false);
-    expect(hint!.querySelector('.acu-v2-advanced-tools-page__log-hint-code')?.textContent?.trim()).toBe('HTTP_429');
+    expect(hint!.querySelector('.acu-v2-log-viewer-page__log-hint-code')?.textContent?.trim()).toBe('HTTP_429');
     expect(hint!.textContent).toContain('限流');
     expect(hint!.textContent).toContain('怎么处理');
-    expect(hint!.querySelectorAll('.acu-v2-advanced-tools-page__log-hint-steps li').length).toBeGreaterThan(0);
+    expect(hint!.querySelectorAll('.acu-v2-log-viewer-page__log-hint-steps li').length).toBeGreaterThan(0);
 
-    expect(warnRow.querySelector('.acu-v2-advanced-tools-page__log-hint')).toBeNull();
+    expect(warnRow.querySelector('.acu-v2-log-viewer-page__log-hint')).toBeNull();
 
     mount.__resetAcuV2MountForTests();
   });
 
   it('按级别和关键词筛选日志列表', async () => {
-    const { mount } = await mountAdvancedToolsLogPanel();
+    const { mount } = await mountLogViewerPage();
 
-    const levelSelect = document.querySelector<HTMLElement>('.acu-v2-advanced-tools-page .acu-select');
+    const levelSelect = document.querySelector<HTMLElement>('.acu-v2-log-viewer-page .acu-select');
     expect(levelSelect).not.toBeNull();
     levelSelect!.querySelector<HTMLButtonElement>('.acu-select__trigger')!.click();
     await waitForUi();
@@ -149,31 +204,51 @@ describe('AdvancedToolsPage log panel', () => {
     errorItem!.click();
     await waitForUi();
 
-    let text = document.querySelector('.acu-v2-advanced-tools-page__log-list')?.textContent || '';
+    let text = document.querySelector('.acu-v2-log-viewer-page__log-list')?.textContent || '';
     expect(text).toContain('错误日志');
     expect(text).not.toContain('警告日志');
 
-    const search = document.querySelector<HTMLInputElement>('.acu-v2-advanced-tools-page input');
+    const search = document.querySelector<HTMLInputElement>('.acu-v2-log-viewer-page input');
     expect(search).not.toBeNull();
     search!.value = '不存在的关键词';
     search!.dispatchEvent(new Event('input', { bubbles: true }));
     await waitForUi();
 
-    text = document.querySelector('.acu-v2-advanced-tools-page__log-list')?.textContent || '';
+    text = document.querySelector('.acu-v2-log-viewer-page__log-list')?.textContent || '';
     expect(text).toContain('暂无匹配日志');
 
     mount.__resetAcuV2MountForTests();
   });
 
+  it('复制按钮将当前筛选后的日志写入剪贴板', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const { mount } = await mountLogViewerPage();
+    findButton('复制').click();
+    await waitForUi();
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copied = (writeText.mock.calls[0] as unknown as [string])[0];
+    expect(copied).toContain('错误日志');
+    expect(copied).toContain('警告日志');
+    expect(document.body.textContent || '').toContain('已复制');
+
+    mount.__resetAcuV2MountForTests();
+  });
+
   it('Warn 默认关闭，开启后持久化并恢复采集', async () => {
-    const { mount, logBuffer } = await mountAdvancedToolsLogPanel(false, false);
+    const { mount, logBuffer } = await mountLogViewerPage(false, false);
 
     expect(logBuffer.isWarnLogEnabled()).toBe(false);
     logBuffer.pushLog('warn', ['[ACU]', '[SQL] 默认隐藏']);
     await waitForUi(30);
     expect(getPage().textContent || '').not.toContain('默认隐藏');
 
-    const warnToggle = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-advanced-tools-page .acu-toggle'))
+    const warnToggle = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-log-viewer-page .acu-toggle'))
       .find(button => button.textContent?.includes('Warn'));
     expect(warnToggle).not.toBeUndefined();
     expect(warnToggle!.getAttribute('aria-checked')).toBe('false');
@@ -200,7 +275,7 @@ describe('AdvancedToolsPage log panel', () => {
   });
 
   it('暂停时新日志进入积压，恢复后刷新显示', async () => {
-    const { mount, logBuffer } = await mountAdvancedToolsLogPanel(false, true);
+    const { mount, logBuffer } = await mountLogViewerPage(false, true);
 
     findButton('暂停').click();
     await waitForUi();
@@ -209,7 +284,7 @@ describe('AdvancedToolsPage log panel', () => {
 
     let pageText = getPage().textContent || '';
     expect(pageText).toContain('1 条暂停期间新增日志等待显示');
-    expect(document.querySelector('.acu-v2-advanced-tools-page__log-list')?.textContent || '').not.toContain('暂停期间新增');
+    expect(document.querySelector('.acu-v2-log-viewer-page__log-list')?.textContent || '').not.toContain('暂停期间新增');
 
     const resumeButton = findButton('继续');
     resumeButton.click();
@@ -224,7 +299,7 @@ describe('AdvancedToolsPage log panel', () => {
   });
 
   it('API 请求与 Debug 独立采集，持久化恢复并保留脱敏分行', async () => {
-    const { mount, logBuffer } = await mountAdvancedToolsLogPanel(false);
+    const { mount, logBuffer } = await mountLogViewerPage(false);
 
     const { createApiRequestLog_ACU, observeApiResponse_ACU } = await import('../../../src/shared/api-request-log');
     const { logAutoFillSkip_ACU } = await import('../../../src/shared/trigger-diagnostics');
@@ -259,7 +334,7 @@ describe('AdvancedToolsPage log panel', () => {
     await waitForUi(30);
     expect(getPage().textContent || '').not.toContain('不应出现');
 
-    const debugToggle = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-advanced-tools-page .acu-toggle'))
+    const debugToggle = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-log-viewer-page .acu-toggle'))
       .find(button => button.textContent?.includes('Debug'));
     expect(debugToggle).not.toBeUndefined();
     debugToggle!.click();
@@ -274,7 +349,7 @@ describe('AdvancedToolsPage log panel', () => {
     expect(getPage().textContent || '').not.toContain('只开 Debug 不采集 API');
 
     debugToggle!.click();
-    const apiToggle = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-advanced-tools-page .acu-toggle'))
+    const apiToggle = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-log-viewer-page .acu-toggle'))
       .find(button => button.textContent?.trim() === 'API 请求');
     expect(apiToggle).not.toBeUndefined();
     expect(apiToggle!.getAttribute('aria-checked')).toBe('false');
@@ -286,7 +361,7 @@ describe('AdvancedToolsPage log panel', () => {
     const persisted = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
     expect(persisted.devOptions.apiLogEnabled).toBe(true);
     expect(persisted.devOptions.warnLogEnabled).toBe(false);
-    expect(persisted.router.activePageId).toBe('advanced-tools');
+    expect(persisted.router.activePageId).toBe('logs');
     logBuffer.clearLogs();
     logAutoFillSkip_ACU('no_tables_due');
     logBuffer.pushLog('debug', ['[ACU]', '[调试] 只开 API 不采集 Debug']);
@@ -315,14 +390,14 @@ describe('AdvancedToolsPage log panel', () => {
     expect(text).not.toContain('开启前请求不补采集');
     expect(logBuffer.getAllLogs()).toHaveLength(8);
     expect(logBuffer.getAllLogs().every(entry => entry.level === 'api')).toBe(true);
-    const bodyText = Array.from(getPage().querySelectorAll('.acu-v2-advanced-tools-page__log-body'))
+    const bodyText = Array.from(getPage().querySelectorAll('.acu-v2-log-viewer-page__log-body'))
       .map(body => body.textContent || '').join('\n');
     expect(bodyText).toMatch(/提示词首行\n +提示词次行/);
     expect(bodyText).toMatch(/回复首行\n +回复次行/);
     expect(bodyText).toMatch(/嵌套首行\n +嵌套次行/);
     expect(bodyText).not.toContain(String.raw`提示词首行\n提示词次行`);
     expect(bodyText).toContain(JSON.stringify(literalPath));
-    const apiRow = getPage().querySelector('.acu-v2-advanced-tools-page__log-row--api');
+    const apiRow = getPage().querySelector('.acu-v2-log-viewer-page__log-row--api');
     expect(apiRow).not.toBeNull();
     expect(apiRow!.querySelector('.acu-badge')?.textContent?.trim()).toBe('API');
     const levelSelect = getPage().querySelector<HTMLElement>('.acu-select')!;
@@ -333,7 +408,7 @@ describe('AdvancedToolsPage log panel', () => {
     expect(apiOption).not.toBeUndefined();
     apiOption!.click();
     await waitForUi();
-    expect(getPage().querySelectorAll('.acu-v2-advanced-tools-page__log-row--api')).toHaveLength(8);
+    expect(getPage().querySelectorAll('.acu-v2-log-viewer-page__log-row--api')).toHaveLength(8);
     findButton('导出').click();
     await waitForUi();
     expect(URL.createObjectURL).toHaveBeenCalled();
@@ -346,7 +421,7 @@ describe('AdvancedToolsPage log panel', () => {
     expect(logBuffer.getAllLogs()).toHaveLength(10);
     expect(logBuffer.getAllLogs().at(-2)!.level).toBe('debug');
     expect(logBuffer.getAllLogs().at(-1)!.level).toBe('api');
-    expect(getPage().querySelectorAll('.acu-v2-advanced-tools-page__log-row--debug')).toHaveLength(0);
+    expect(getPage().querySelectorAll('.acu-v2-log-viewer-page__log-row--debug')).toHaveLength(0);
 
     const count = logBuffer.getAllLogs().length;
     apiToggle!.click();
@@ -391,7 +466,7 @@ describe('AdvancedToolsPage log panel', () => {
   });
 
   it('清空与导出使用当前筛选后的日志数据', async () => {
-    const { mount, logBuffer } = await mountAdvancedToolsLogPanel(false, true);
+    const { mount, logBuffer } = await mountLogViewerPage(false, true);
     logBuffer.clearLogs();
     logBuffer.setDebugLogEnabled(true);
     logBuffer.pushLog('debug', ['[ACU]', '[调试] Debug 导出日志']);

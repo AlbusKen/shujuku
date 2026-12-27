@@ -4,6 +4,26 @@
       {{ flow.message.value.text }}
     </AcuMessage>
 
+    <AcuPanel
+      data-testid="visualizer-entry-panel"
+      class="acu-v2-data-mgmt-page__visualizer-panel"
+      :title="dataMgmtCopy.panels.visualizer.title"
+      :description="dataMgmtCopy.panels.visualizer.description"
+    >
+      <div class="acu-v2-data-mgmt-page__visualizer-actions">
+        <AcuButton
+          variant="primary"
+          data-testid="open-visualizer-btn"
+          :disabled="!!flow.busyAction.value || runtimeDiagnostic.busy.value || openingVisualizer"
+          :loading="openingVisualizer"
+          @click="onOpenVisualizer"
+        >
+          <i class="fa-solid fa-table"></i>
+          {{ dataMgmtCopy.panels.visualizer.actionLabel }}
+        </AcuButton>
+      </div>
+    </AcuPanel>
+
     <AcuPanelGrid class="acu-v2-data-mgmt-page__layout">
       <div class="acu-v2-data-mgmt-page__panel-stack">
         <AcuPanel
@@ -526,6 +546,8 @@ import {
   formatStorageModeLabel,
 } from "../copy/error-enum-labels";
 import { useDialogStore } from "../stores/dialog-store";
+import { useToastStore } from "../stores/toast-store";
+import { openVisualizerSurface_ACU } from "../surfaces/visualizer/open-visualizer-surface";
 import type { MixedStorageCommitAction_ACU } from "../../shared/models/mixed-storage-commit-action";
 
 /**
@@ -580,9 +602,28 @@ const resetDefaultsCleanupOptions: Array<{
 ];
 
 const dialogStore = useDialogStore();
+const toastStore = useToastStore();
 const flow = useDataManagement();
 const runtimeDiagnostic = useSqliteRuntimeDiagnostic();
 const historyExpanded = ref(false);
+const openingVisualizer = ref(false);
+
+async function onOpenVisualizer(): Promise<void> {
+  if (openingVisualizer.value || !!flow.busyAction.value || runtimeDiagnostic.busy.value) return;
+  openingVisualizer.value = true;
+  try {
+    const opened = await openVisualizerSurface_ACU({ source: 'v2-shell' });
+    if (!opened) {
+      toastStore.error(dataMgmtCopy.panels.visualizer.openFailed);
+      return;
+    }
+    toastStore.success(dataMgmtCopy.panels.visualizer.openSuccess);
+  } catch (error) {
+    toastStore.error(error instanceof Error ? error.message : dataMgmtCopy.panels.visualizer.openFailed);
+  } finally {
+    openingVisualizer.value = false;
+  }
+}
 
 const isolationCodeHint = computed(
   () =>
@@ -882,6 +923,17 @@ watch(useChatChangedTick(), refreshAll);
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+.acu-v2-data-mgmt-page__visualizer-panel {
+  min-width: 0;
+}
+
+.acu-v2-data-mgmt-page__visualizer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
 }
 
 .acu-v2-data-mgmt-page__panel-stack {

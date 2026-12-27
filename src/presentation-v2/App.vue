@@ -160,7 +160,6 @@ import Sidebar from "./components/Sidebar.vue";
 import { useChatChangedListener } from "./composables/useChatChangedListener";
 import { useTemplateRuntimeChangeListener } from "./composables/useTemplateRuntimeChangeListener";
 import { useWorldbookAutoSelectPrompt } from "./composables/useWorldbookAutoSelectPrompt";
-import { useDevOptions } from "./composables/useDevOptions";
 import { SETTINGS_UNSAVED_TEXT_ACU, useSettingsPersistence } from "./composables/useSettingsPersistence";
 import { useSettingsRescue } from "./composables/useSettingsRescue";
 import { canCloseUi } from "./composables/useUiCloseGuard";
@@ -372,6 +371,8 @@ onBeforeUnmount(() => {
   clearThemeMenuCloseTimer();
   clearMobileNavCloseTimer();
   clearDialogRootHideTimer();
+  cancelBootComplete?.();
+  cancelBootComplete = null;
 });
 
 onMounted(() => {
@@ -382,11 +383,7 @@ useChatChangedListener();
 useTemplateRuntimeChangeListener();
 useWorldbookAutoSelectPrompt();
 
-// 关掉"启用开发者选项"且当前页是开发者一级页时，回退到默认页（plan §D24）
-const devOptions = useDevOptions();
-watch(() => devOptions.developerOptionsEnabled.value, () => {
-  router.ensureActiveVisible();
-});
+let cancelBootComplete: (() => void) | null = null;
 
 onMounted(() => {
   router.ensureActiveVisible();
@@ -394,7 +391,10 @@ onMounted(() => {
   // 需要绘制，这里按当前代次清掉启动哨兵，避免从未打开面板时下次刷新被误判为卡死。
   // 打开面板时 MainArea 会重新武装并在首帧后清除；代次不匹配的旧回调会被忽略。
   const generation = router.bootGeneration;
-  scheduleRouterBootComplete_ACU(() => router.markBootComplete(generation));
+  cancelBootComplete = scheduleRouterBootComplete_ACU(() => {
+    cancelBootComplete = null;
+    router.markBootComplete(generation);
+  });
 });
 watch(() => independentModules.enabled, () => router.ensureActiveVisible(), { deep: true });
 

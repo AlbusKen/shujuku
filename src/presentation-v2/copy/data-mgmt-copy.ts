@@ -1,5 +1,13 @@
 export const dataMgmtCopy = {
   panels: {
+    visualizer: {
+      title: "数据库表格编辑",
+      description:
+        "打开可视化表格编辑器，查看、手动新增、修改或删除当前聊天的表格行，并调整表格结构与模板字段。",
+      actionLabel: "打开可视化编辑器",
+      openSuccess: "已打开可视化表格编辑器。",
+      openFailed: "可视化编辑器加载失败。",
+    },
     isolation: {
       title: "数据隔离（已退役）",
       description:
@@ -15,8 +23,8 @@ export const dataMgmtCopy = {
           "显示当前聊天的运行状态。重新初始化只重建内存数据，不会改动聊天、Checkpoint、模板或世界书。",
         reloadLabel: "重新初始化当前聊天 SQLite 运行时",
         reloadSuccess: "当前聊天 SQLite 内存运行时已重新初始化。",
-        reloadDegraded: "SQLite 内存运行时重初始化后已降级为原生 JSON；请查看「高级工具 → 运行日志」。",
-        reloadFailed: "SQLite 内存运行时重新初始化失败；请查看「高级工具 → 运行日志」。",
+        reloadDegraded: "SQLite 内存运行时重初始化后已降级为原生 JSON；请查看「运行日志」。",
+        reloadFailed: "SQLite 内存运行时重新初始化失败；请查看「运行日志」。",
         healthSnapshot: {
           status: "状态",
           expectedMode: "期望模式",

@@ -8,7 +8,7 @@ export const dashboardCopy = {
       "这里会显示当前聊天和已开功能正不正常。只有标为“需要处理”的项目才会影响使用；“未启用”或“待准备”不必理会。",
     togglesTitle: "开关",
     togglesDescription:
-      "基础设置：随时可以开关；高级设置：调整后可能会影响运行，需谨慎修改。",
+      "常用记忆开关，随时可以切换。附加功能请前往「独立功能 → 模块管理」管理。",
   },
   groups: {
     ariaLabel: "开关分组切换",
@@ -206,8 +206,8 @@ export const dashboardCopy = {
     sqlIssue:
       "最近报错指向 SQL 语法或表结构问题，请检查表格模板、列名和 SQL 填表提示词。",
     saveIssue: "最近报错指向保存失败，表格虽已修改，但没成功保存进聊天记录。",
-    genericError: "运行日志中有报错，请去高级工具查看具体内容。",
-    genericWarning: "运行日志中有警告，请去高级工具确认是否需要处理。",
+    genericError: "运行日志中有报错，请前往运行日志查看具体内容。",
+    genericWarning: "运行日志中有警告，请前往运行日志确认是否需要处理。",
   },
   tableStatus: {
     none: "无",

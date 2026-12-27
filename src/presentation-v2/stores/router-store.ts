@@ -125,12 +125,6 @@ export const useRouterStore = defineStore('acu-v2-router', {
       this.activePageId = normalizedId;
       this.armBootPending();
     },
-    setSqliteMode(_on: boolean): void {
-      // 暂留轻量兼容 no-op，待任务 4 瘦身 DashboardPage.vue 时移除。
-    },
-    syncFeatureGate(_key: string, _on: boolean): void {
-      // 暂留轻量兼容 no-op，待任务 4 瘦身 DashboardPage.vue 时移除。
-    },
     /** 当前页变成不可见时回退到默认页。 */
     ensureActiveVisible(): void {
       const current = this.activePage;
@@ -152,16 +146,35 @@ export const useRouterStore = defineStore('acu-v2-router', {
   },
 });
 
-/** 双 rAF：setup/onMounted 卡死时回调不会执行，哨兵保持 true。 */
-export function scheduleRouterBootComplete_ACU(onComplete: () => void): void {
+/** 双 rAF：setup/onMounted 卡死时回调不会执行，哨兵保持 true。返回取消函数避免卸载后覆盖路由持久化。 */
+export function scheduleRouterBootComplete_ACU(onComplete: () => void): () => void {
   const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null;
+  const caf = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : null;
   if (!raf) {
     onComplete();
-    return;
+    return () => {};
   }
-  raf(() => {
-    raf(() => {
+  let cancelled = false;
+  let outerId: number | null = null;
+  let innerId: number | null = null;
+  outerId = raf(() => {
+    outerId = null;
+    if (cancelled) return;
+    innerId = raf(() => {
+      innerId = null;
+      if (cancelled) return;
       onComplete();
     });
   });
+  return () => {
+    cancelled = true;
+    if (outerId !== null) {
+      caf?.(outerId);
+      outerId = null;
+    }
+    if (innerId !== null) {
+      caf?.(innerId);
+      innerId = null;
+    }
+  };
 }

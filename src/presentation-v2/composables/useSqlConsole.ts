@@ -5,18 +5,32 @@
  * 避免页面直接接触 service 单例。
  */
 import { computed, ref, shallowRef } from 'vue';
-import type { SqlQueryResult } from '../../shared/table-storage-provider';
+import type { SqlQueryResult, StorageMode } from '../../shared/table-storage-provider';
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
-import { ensureStorageProviderReady_ACU } from '../../service/table/table-storage-strategy';
-import { isSqliteMode } from '../../service/table/storage-mode';
+import { ensureStorageProviderReady_ACU, switchStorageMode } from '../../service/table/table-storage-strategy';
+import { getCurrentStorageMode, isSqliteMode } from '../../service/table/storage-mode';
+import { setStorageMode_ACU } from '../../service/settings/settings-write-service';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../../service/runtime/state-manager';
 import { runSqliteRuntimeMutationCommit_ACU } from '../../service/table/table-update-commit';
 import { isReadOnlySqlStatement_ACU } from '../../service/runtime/template-vars/read-only-sql-validation';
 import { resolveCurrentRuntimeReadSql_ACU } from '../../service/runtime/read-query-resolver';
+import { dashboardCopy } from '../copy/dashboard-copy';
+import { formatErrorDetail } from '../copy/error-enum-labels';
 import { useToastStore } from '../stores/toast-store';
 
 export type SqlConsoleMessageKind = 'info' | 'success' | 'warning' | 'error';
 export type SqlResultKind = 'idle' | 'query' | 'mutation' | 'error';
+
+export interface DashboardStorageOption {
+  value: StorageMode;
+  label: string;
+  description: string;
+}
+
+export interface SqlStorageMessage {
+  kind: SqlConsoleMessageKind;
+  text: string;
+}
 
 export interface SqlConsoleMessage {
   kind: SqlConsoleMessageKind;
@@ -79,12 +93,31 @@ export function __resetSqlConsoleHistoryForTests(): void {
   sqlHistory.value = [];
 }
 
+function normalizeStorageMode(raw: string): StorageMode {
+  return raw === 'sqlite' ? 'sqlite' : 'native';
+}
+
 export function useSqlConsole() {
   const toast = useToastStore();
   const sqlText = ref('');
   const busyAction = ref('');
-  const isSqliteAvailable = ref(false);
+  const storageMode = ref<StorageMode>(getCurrentStorageMode());
+  const storageMessage = ref<SqlStorageMessage | null>(null);
+  const isSqliteAvailable = ref(storageMode.value === 'sqlite');
   const result = shallowRef<SqlResultState>(emptyResult());
+
+  const storageOptions: DashboardStorageOption[] = [
+    {
+      value: 'native',
+      label: dashboardCopy.storage.modeLabel('native'),
+      description: dashboardCopy.storage.optionDescription.native,
+    },
+    {
+      value: 'sqlite',
+      label: dashboardCopy.storage.modeLabel('sqlite'),
+      description: dashboardCopy.storage.optionDescription.sqlite,
+    },
+  ];
 
   const history = computed(() => sqlHistory.value);
   const hasSqlText = computed(() => sqlText.value.trim().length > 0);
@@ -102,7 +135,43 @@ export function useSqlConsole() {
   });
 
   function refresh(): void {
+    storageMode.value = normalizeStorageMode(getCurrentStorageMode());
     isSqliteAvailable.value = isSqliteMode();
+  }
+
+  async function setStorageMode(rawMode: string): Promise<void> {
+    const mode = normalizeStorageMode(rawMode);
+    const previousMode = normalizeStorageMode(getCurrentStorageMode());
+    // 先通过 service 原子写 settings（含提示词重置）；保存失败即返回，不触发 provider 切换。
+    const writeResult = setStorageMode_ACU(mode);
+    if (!writeResult.ok) {
+      storageMessage.value = {
+        kind: 'error',
+        text: writeResult.message || '存储模式保存失败。',
+      };
+      refresh();
+      return;
+    }
+    storageMode.value = mode;
+    isSqliteAvailable.value = mode === 'sqlite';
+    try {
+      await switchStorageMode(mode);
+      storageMessage.value = null;
+      toast.success(dashboardCopy.storage.switched(mode));
+    } catch (error: any) {
+      logError_ACU('[ACU-V2] storage mode switch failed', error);
+      // provider 切换失败：回滚 settings 到切换前的模式，避免 storageMode 与运行时 provider 分叉。
+      const rollbackResult = setStorageMode_ACU(previousMode);
+      if (!rollbackResult.ok) {
+        logError_ACU('[ACU-V2] storage mode rollback failed', rollbackResult.message);
+      }
+      storageMode.value = previousMode;
+      isSqliteAvailable.value = previousMode === 'sqlite';
+      storageMessage.value = null;
+      toast.error(`存储模式切换失败：${formatErrorDetail(error)}`);
+    } finally {
+      refresh();
+    }
   }
 
   function setSql(sql: string): void {
@@ -214,6 +283,9 @@ export function useSqlConsole() {
   return {
     sqlText,
     busyAction,
+    storageMode,
+    storageMessage,
+    storageOptions,
     isSqliteAvailable,
     result,
     history,
@@ -221,6 +293,7 @@ export function useSqlConsole() {
     statusLabel,
     statusKind,
     refresh,
+    setStorageMode,
     setSql,
     clearSql,
     showTables,

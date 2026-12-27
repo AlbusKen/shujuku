@@ -227,15 +227,19 @@ describe('router-store · 独立模块显隐联动', () => {
     expect(r.activePageId).toBe('dashboard');
   });
 
-  it('保留轻量兼容 no-op 方法 setSqliteMode 与 syncFeatureGate，且不影响独立模块可见性', async () => {
+  it('不再暴露已退役的 setSqliteMode、syncFeatureGate 与 FEATURE_GATE_* 兼容符号', async () => {
     const m = await freshImport();
     m.state._set_settings_ACU(makeFreshSettings());
     m.pinia.setActivePinia(m.pinia.createPinia());
-    const r = m.router.useRouterStore();
+    const r = m.router.useRouterStore() as Record<string, unknown>;
+    const reg = m.registry as Record<string, unknown>;
 
-    expect(() => r.setSqliteMode(true)).not.toThrow();
-    expect(() => r.syncFeatureGate(m.registry.FEATURE_GATE_CONTENT_REPLACE, true)).not.toThrow();
-    expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules']);
+    expect(r.setSqliteMode).toBeUndefined();
+    expect(r.syncFeatureGate).toBeUndefined();
+    expect(reg.FEATURE_GATE_CONTENT_REPLACE).toBeUndefined();
+    expect(reg.FEATURE_GATE_CONTINUATION).toBeUndefined();
+    expect(reg.FEATURE_GATE_WORLD_SIMULATION).toBeUndefined();
+    expect(reg.FEATURE_GATE_IMPORT).toBeUndefined();
   });
 });
 

@@ -10,7 +10,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue';
+import { ref, onBeforeUnmount, onMounted, watch } from 'vue';
 import { scheduleRouterBootComplete_ACU, useRouterStore } from '../stores/router-store';
 import { useRootShellStore } from '../stores/root-shell-store';
 
@@ -26,15 +26,27 @@ function resetScroll() {
   if (containerRef.value) containerRef.value.scrollTop = 0;
 }
 
+let cancelScheduledBootComplete: (() => void) | null = null;
+
+function clearScheduledBootComplete(): void {
+  cancelScheduledBootComplete?.();
+  cancelScheduledBootComplete = null;
+}
+
 function schedulePaintComplete(): void {
+  clearScheduledBootComplete();
   const generation = router.bootGeneration;
-  scheduleRouterBootComplete_ACU(() => router.markBootComplete(generation));
+  cancelScheduledBootComplete = scheduleRouterBootComplete_ACU(() => {
+    cancelScheduledBootComplete = null;
+    router.markBootComplete(generation);
+  });
 }
 
 onMounted(() => {
   resetScroll();
   schedulePaintComplete();
 });
+onBeforeUnmount(clearScheduledBootComplete);
 watch(() => shell.scrollResetTick, resetScroll);
 // 重开 UI 会 remount 当前重页，必须在新 setup 之前重新武装哨兵。
 watch(() => shell.openRefreshTick, () => {
@@ -63,7 +75,6 @@ watch(
 
 .acu-v2-main :deep(.acu-v2-dashboard-page),
 .acu-v2-main :deep(.acu-v2-fill-mode-page),
-.acu-v2-main :deep(.acu-v2-advanced-tools-page),
 .acu-v2-main :deep(.acu-v2-log-viewer-page),
 .acu-v2-main :deep(.acu-v2-sql-console-page),
 .acu-v2-main :deep(.acu-v2-module-hub-page),
@@ -89,7 +100,6 @@ watch(
 @media (max-width: 720px) {
   .acu-v2-main :deep(.acu-v2-dashboard-page),
   .acu-v2-main :deep(.acu-v2-fill-mode-page),
-  .acu-v2-main :deep(.acu-v2-advanced-tools-page),
   .acu-v2-main :deep(.acu-v2-log-viewer-page),
   .acu-v2-main :deep(.acu-v2-sql-console-page),
   .acu-v2-main :deep(.acu-v2-module-hub-page),

@@ -23,12 +23,6 @@ import SqlConsolePage from '../pages/SqlConsolePage.vue';
 import DeveloperPage from '../pages/DeveloperPage.vue';
 import { dashboardCopy } from '../copy/dashboard-copy';
 
-/** 暂保留供 DashboardPage.vue 瘦身前编译引用；任务 4 统一清理。 */
-export const FEATURE_GATE_CONTENT_REPLACE = 'content-replace';
-export const FEATURE_GATE_CONTINUATION = 'continuation';
-export const FEATURE_GATE_WORLD_SIMULATION = 'world-simulation';
-export const FEATURE_GATE_IMPORT = 'import';
-
 export const ACU_V2_FORM_FILL_PAGE_ID = 'form-fill';
 export const ACU_V2_FILL_MODE_PAGE_ID = 'fill-mode';
 
