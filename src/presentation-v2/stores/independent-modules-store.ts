@@ -3,11 +3,13 @@
  *
  * - 启动/首次初始化时执行损坏态校验与一次性老用户迁移；
  * - 权威持久化由 `independent-modules-service` 负责；
- * - 支持注入 Agent 物理恢复钩子（`agentDisableHandler` / `agentRestoreOnlyHandler`），
- *   任务 6 接入真实世界书恢复逻辑，默认无接管时直接返回成功；
+ * - 默认将 `agentDisableHandler` / `agentRestoreOnlyHandler` 绑定到
+ *   `disableAgentModuleWithPhysicalRestore_ACU`（`restore_only` 物理恢复，保留 Skill 元数据），
+ *   同时保留注入覆写接口供测试替换；
  * - 关闭 `agent` 模块若物理恢复失败，回滚开关为开启、不写入 `false`，并暴露 `lastError`。
  */
 import { defineStore, getActivePinia } from 'pinia';
+import { disableAgentModuleWithPhysicalRestore_ACU } from '../../service/agent/agent-standalone-runtime';
 import {
   ensureIndependentModulesMigrated_ACU,
   readIndependentModulesState_ACU,
@@ -46,7 +48,8 @@ interface IndependentModulesStoreState {
   agentMismatch: AgentWorldbookMismatchState | null;
 }
 
-const DEFAULT_AGENT_RESTORE_HANDLER: AgentPhysicalRestoreHandler = async () => ({ ok: true });
+const DEFAULT_AGENT_RESTORE_HANDLER: AgentPhysicalRestoreHandler = () =>
+  disableAgentModuleWithPhysicalRestore_ACU();
 
 let agentDisableHandler: AgentPhysicalRestoreHandler = DEFAULT_AGENT_RESTORE_HANDLER;
 let agentRestoreOnlyHandler: AgentPhysicalRestoreHandler = DEFAULT_AGENT_RESTORE_HANDLER;

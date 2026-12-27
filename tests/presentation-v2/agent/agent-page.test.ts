@@ -11,6 +11,17 @@ const harness = vi.hoisted(() => ({
   refreshControl: vi.fn(async () => undefined),
   loadEntries: vi.fn(async () => ['AgentBook']),
   refreshWorldbooks: vi.fn(async () => undefined),
+  selectedMode: 'classic' as 'classic' | 'vector' | 'llm' | 'crossfire' | 'hybrid_algo',
+  refreshFillMode: vi.fn(),
+}));
+
+vi.mock('../../../src/presentation-v2/stores/form-fill-mode-store', () => ({
+  useFormFillModeStore: () => ({
+    get selectedMode() {
+      return harness.selectedMode;
+    },
+    refresh: harness.refreshFillMode,
+  }),
 }));
 
 vi.mock('../../../src/presentation-v2/composables/usePlotWorldbookAgentControl', async () => {
@@ -84,6 +95,39 @@ describe('AgentPage', () => {
     manual!.click();
     await Promise.resolve();
     expect(harness.setScope).toHaveBeenCalledWith('manual');
+
+    app.unmount();
+  });
+
+  it.each(['classic', 'hybrid_algo'] as const)('%s 模式下页面正常可用并显示“独立模式”运行提示', async (mode) => {
+    harness.selectedMode = mode;
+    const Page = (await import('../../../src/presentation-v2/pages/AgentPage.vue')).default;
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const app = createApp(Page);
+    app.use(createPinia());
+    app.mount(el);
+    await Promise.resolve();
+
+    expect(el.textContent).toContain('Agent 世界书');
+    expect(el.textContent).toContain('独立模式');
+    expect(el.textContent).not.toContain('协同模式');
+
+    app.unmount();
+  });
+
+  it.each(['llm', 'crossfire'] as const)('%s 模式下显示“协同模式”运行提示', async (mode) => {
+    harness.selectedMode = mode;
+    const Page = (await import('../../../src/presentation-v2/pages/AgentPage.vue')).default;
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const app = createApp(Page);
+    app.use(createPinia());
+    app.mount(el);
+    await Promise.resolve();
+
+    expect(el.textContent).toContain('Agent 世界书');
+    expect(el.textContent).toContain('协同模式');
 
     app.unmount();
   });

@@ -34,6 +34,7 @@ import { normalizeAgentContextSettings_ACU } from '../../agent/agent-prompt-temp
 import { getWorldbookEntryKeywordsForSkillify_ACU, isDatabaseGeneratedWorldbookEntryForAgent_ACU } from '../../agent/agent-skillify-service';
 import { recoverAgentWorldbookAfterFailure_ACU, resolvePreTakeoverWorldbookSnapshot_ACU, writeFinalGenerationGreenlights_ACU } from '../../agent/agent-worldbook-takeover';
 import { getAgentWorldbookRuntimeRevision_ACU, isAgentWorldbookNativeFallback_ACU, isAgentWorldbookRuntimeEnabled_ACU, setAgentWorldbookNativeFallback_ACU } from '../../agent/agent-worldbook-runtime-state';
+import { isAgentWorldbookModuleEnabled_ACU } from '../../agent/agent-standalone-runtime';
 import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailability_ACU, type AgentWorldbookFilterAvailability_ACU } from '../../agent/agent-worldbook-skill-meta';
 
   type PlotWorldbookAgentMode_ACU = 'normal' | 'agent-controlled';
@@ -1082,7 +1083,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
     sharedContext.recoverAgentWorldbookFailure = (error: unknown) => recoverAgentFailure_ACU('read_pre_takeover_snapshot', error);
 
     let agentAvailability: AgentWorldbookFilterAvailability_ACU | null = null;
-    if (isAgentWorldbookRuntimeEnabled_ACU()) {
+    if (isAgentWorldbookModuleEnabled_ACU() && isAgentWorldbookRuntimeEnabled_ACU()) {
       try {
         agentAvailability = await resolveAgentWorldbookFilterAvailability_ACU(worldbookReadContext);
         checkCurrent();
@@ -1557,6 +1558,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       const isAgentControlledWorldbook = worldbookOptions.agentMode === 'agent-controlled';
       const useNativeState = worldbookOptions.nativeWorldbookState === true
         || (!worldbookOptions.history && isAgentWorldbookNativeFallback_ACU())
+        || !isAgentWorldbookModuleEnabled_ACU()
         || !isAgentWorldbookRuntimeEnabled_ACU();
       let entryStateView: 'live' | 'pre_takeover' = isAgentControlledWorldbook || useNativeState ? 'live' : 'pre_takeover';
       let entryStateSnapshot;

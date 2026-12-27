@@ -193,24 +193,29 @@ describe('router-store · 独立模块显隐联动', () => {
     m.pinia.setActivePinia(m.pinia.createPinia());
     const r = m.router.useRouterStore();
     const modules = m.modules.useIndependentModulesStore();
+    m.modules.setAgentDisableHandler(async () => ({ ok: true }));
 
-    await modules.setModuleEnabled('agent', true);
-    expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules', 'agent']);
+    try {
+      await modules.setModuleEnabled('agent', true);
+      expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules', 'agent']);
 
-    await modules.setModuleEnabled('sqlConsole', true);
-    expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules', 'agent', 'sql-console']);
+      await modules.setModuleEnabled('sqlConsole', true);
+      expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules', 'agent', 'sql-console']);
 
-    r.setActivePage('agent');
-    expect(r.activePageId).toBe('agent');
-    await modules.setModuleEnabled('agent', false);
-    expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules', 'sql-console']);
-    expect(r.activePageId).toBe('dashboard');
+      r.setActivePage('agent');
+      expect(r.activePageId).toBe('agent');
+      await modules.setModuleEnabled('agent', false);
+      expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules', 'sql-console']);
+      expect(r.activePageId).toBe('dashboard');
 
-    r.setActivePage('sql-console');
-    expect(r.activePageId).toBe('sql-console');
-    await modules.setModuleEnabled('sqlConsole', false);
-    expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules']);
-    expect(r.activePageId).toBe('dashboard');
+      r.setActivePage('sql-console');
+      expect(r.activePageId).toBe('sql-console');
+      await modules.setModuleEnabled('sqlConsole', false);
+      expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules']);
+      expect(r.activePageId).toBe('dashboard');
+    } finally {
+      m.modules.setAgentDisableHandler(null);
+    }
   });
 
   it('未开启的独立模块页拒绝直接跳转', async () => {

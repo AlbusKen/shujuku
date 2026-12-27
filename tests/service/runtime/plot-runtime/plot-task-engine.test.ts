@@ -58,6 +58,7 @@ const {
   mockWriteFinalGenerationGreenlights,
   mockRecoverAgentWorldbookAfterFailure,
   mockIsAgentWorldbookRuntimeEnabled,
+  mockIsAgentWorldbookModuleEnabled,
   mockSetAgentWorldbookNativeFallback,
   mockResolveAgentWorldbookFilterAvailability,
   mockResolvePreTakeoverSnapshot,
@@ -152,6 +153,7 @@ const {
     mockWriteFinalGenerationGreenlights: vi.fn(),
     mockRecoverAgentWorldbookAfterFailure: vi.fn(),
     mockIsAgentWorldbookRuntimeEnabled: vi.fn(),
+    mockIsAgentWorldbookModuleEnabled: vi.fn(),
     mockSetAgentWorldbookNativeFallback: vi.fn(),
     mockResolveAgentWorldbookFilterAvailability: vi.fn(),
     mockResolvePreTakeoverSnapshot: vi.fn(),
@@ -374,6 +376,10 @@ vi.mock('../../../../src/service/agent/agent-worldbook-runtime-state', () => ({
   setAgentWorldbookNativeFallback_ACU: mockSetAgentWorldbookNativeFallback,
 }));
 
+vi.mock('../../../../src/service/agent/agent-standalone-runtime', () => ({
+  isAgentWorldbookModuleEnabled_ACU: mockIsAgentWorldbookModuleEnabled,
+}));
+
 vi.mock('../../../../src/service/agent/agent-worldbook-skill-meta', () => ({
   resolveAgentWorldbookFilterAvailability_ACU: mockResolveAgentWorldbookFilterAvailability,
   hasUsableWorldbookSkillMeta_ACU: vi.fn((comment: unknown) => String(comment || '').includes('ACU_SKILL_META_START')),
@@ -562,6 +568,7 @@ beforeEach(() => {
   });
   mockWriteFinalGenerationGreenlights.mockResolvedValue(true);
   mockIsAgentWorldbookRuntimeEnabled.mockReturnValue(true);
+  mockIsAgentWorldbookModuleEnabled.mockReturnValue(true);
   mockRecoverAgentWorldbookAfterFailure.mockImplementation(async (_error: unknown, options: any) => {
     options.reportWarning?.('Agent 世界书处理失败；普通剧情继续。');
   });
@@ -2989,5 +2996,37 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(sent).toContain('本轮输入提到[已排除]');
   });
 
+  it('独立模块开关关闭 agent 时，协同路径与 $1 世界书视图均跳过 Agent 并走原生 live', async () => {
+    mockIsAgentWorldbookRuntimeEnabled.mockReturnValue(true);
+    mockIsAgentWorldbookModuleEnabled.mockReturnValue(false);
+    mockResolveAgentWorldbookFilterAvailability.mockResolvedValue({
+      available: true,
+      configuredMode: 'agent',
+      control: { enabled: true, mode: 'agent', agentPlotExecutionMode: 'sequential', worldbookScope: { source: 'character', manualSelection: [] } },
+      configSource: 'worldbook',
+      skillCount: 1,
+      bookNames: ['剧情书'],
+      skillMetas: [],
+    });
+
+    await runPlotTasksRuntime_ACU({
+      contextTurnCount: 1,
+      tasks: [{
+        id: 't-module-off', name: '模块关闭守卫', stage: 1, order: 1, maxRetries: 1,
+        description: '需要筛选世界书',
+        promptGroup: [{ role: 'user', content: '$1\n$8' }],
+      }],
+    }, '本轮输入');
+
+    expect(mockResolveAgentWorldbookFilterAvailability).not.toHaveBeenCalled();
+    expect(mockRunAgentDecisionForPlot).not.toHaveBeenCalled();
+    expect(mockWriteFinalGenerationGreenlights).not.toHaveBeenCalled();
+
+    mockBuildCombinedWorldbookContentByStrategy.mockClear();
+    await getWorldbookContentForPlot_ACU({ worldbookSource: 'manual', selectedWorldbooks: ['剧情书'] }, '本轮输入', '');
+    expect(mockBuildCombinedWorldbookContentByStrategy).toHaveBeenCalledWith(expect.objectContaining({
+      entryStateView: 'live',
+    }));
+  });
 
 });

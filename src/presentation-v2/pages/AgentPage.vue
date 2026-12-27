@@ -2,6 +2,17 @@
   <section class="acu-v2-agent-page">
     <AcuPanelGrid class="acu-v2-agent-page__grid">
       <AcuPanel title="Agent 世界书" description="管理 Agent 可用的世界书范围、条目简介（Skill）和接管开关。">
+        <div
+          class="acu-v2-agent-page__mode-banner"
+          :data-agent-run-mode="isCollaborativeMode ? 'collaborative' : 'standalone'"
+          role="status"
+        >
+          <span class="acu-v2-agent-page__mode-badge">
+            {{ isCollaborativeMode ? '协同模式' : '独立模式' }}
+          </span>
+          <span class="acu-v2-agent-page__mode-desc">{{ runModeDescription }}</span>
+        </div>
+
         <WorldbookAgentControlBar
           :agent-control="agentControl"
           @current-worldbook-changed="refreshAll"
@@ -59,6 +70,8 @@ import { useAgentWorldbookEntries } from '../composables/useAgentWorldbookEntrie
 import { useChatChangedTick } from '../composables/useChatChangedListener';
 import { usePlotWorldbookAgentControl } from '../composables/usePlotWorldbookAgentControl';
 import { useWorldbookSelector } from '../composables/useWorldbookSelector';
+import { FILL_MODE_INTROS } from '../copy/fill-mode-copy';
+import { useFormFillModeStore } from '../stores/form-fill-mode-store';
 import { useToastStore } from '../stores/toast-store';
 
 type WorldbookSource = 'character' | 'manual';
@@ -66,7 +79,20 @@ type WorldbookSkillDraft = { description: string; triggerWhen: string };
 
 const worldbook = useWorldbookSelector();
 const agentControl = usePlotWorldbookAgentControl();
+const fillModeStore = useFormFillModeStore();
 const toast = useToastStore();
+
+const isCollaborativeMode = computed(() => (
+  fillModeStore.selectedMode === 'llm' || fillModeStore.selectedMode === 'crossfire'
+));
+const currentFillModeLabel = computed(() => (
+  FILL_MODE_INTROS[fillModeStore.selectedMode]?.label || fillModeStore.selectedMode
+));
+const runModeDescription = computed(() => (
+  isCollaborativeMode.value
+    ? `当前填表模式「${currentFillModeLabel.value}」支持与剧情推进协同运行（单轮仅执行一次决策）；若剧情推进关闭则自动以独立模式运行。`
+    : `当前填表模式「${currentFillModeLabel.value}」下 Agent 世界书以独立模式运行，发送前单独筛选世界书绿灯，不影响数据库纪要条目。`
+));
 const entries = useAgentWorldbookEntries({
   onSkillMetaChanged: agentControl.syncAgentWorldbookTakeoverAfterSkillChange,
 });
@@ -90,6 +116,7 @@ async function refreshEntries(): Promise<void> {
 }
 
 async function refreshAll(): Promise<void> {
+  fillModeStore.refresh();
   await agentControl.refresh();
   await worldbook.refresh();
   await refreshEntries();
@@ -133,6 +160,28 @@ watch(useChatChangedTick(), () => { void refreshAll(); });
 
 <style scoped>
 .acu-v2-agent-page { min-height: 100%; min-width: 0; padding: 20px; display: flex; flex-direction: column; gap: 18px; }
+.acu-v2-agent-page__mode-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--acu-border);
+  border-radius: var(--acu-radius-sm, 6px);
+  background: var(--acu-surface-muted, rgba(127, 127, 127, 0.06));
+  font-size: var(--acu-font-size-caption, 11px);
+  color: var(--acu-text-2, var(--acu-text-3));
+}
+.acu-v2-agent-page__mode-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--acu-accent-soft, rgba(99, 102, 241, 0.14));
+  color: var(--acu-accent, var(--acu-text-1));
+  font-weight: 600;
+}
+.acu-v2-agent-page__mode-desc { min-width: 0; line-height: 1.45; }
 .acu-v2-agent-page__hint { margin: 12px 0 0; color: var(--acu-text-3); font-size: var(--acu-font-size-caption, 11px); }
 .acu-v2-agent-page__hint strong { color: var(--acu-text-1); font-weight: 500; }
 @media (max-width: 860px) { .acu-v2-agent-page { padding: 14px; } }
