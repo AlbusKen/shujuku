@@ -15,17 +15,21 @@
  *   旧链路异常未发信号时由兜底计时器刷新一次
  * - 同时递增全局 chatChangedTick，供非 Pinia 的页面级 composable watch
  */
+import { getActivePinia } from 'pinia';
 import { onBeforeUnmount, ref, type Ref } from 'vue';
+import { inspectCurrentChatAgentTakeoverMismatch_ACU } from '../../service/agent/agent-standalone-runtime';
 import { SillyTavern_API_ACU } from '../../shared/host-api';
 import {
   subscribeChatMutationReloaded_ACU,
   subscribeChatRuntimeReloaded_ACU,
 } from '../../shared/chat-runtime-reload-signal';
+import { notify_ACU } from '../../shared/notice-hub';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { useApiPresetStore } from '../stores/api-preset-store';
 import { usePlotPresetStore } from '../stores/plot-preset-store';
 import { useImportFlowStore } from '../stores/import-flow-store';
 import { useFormFillModeStore } from '../stores/form-fill-mode-store';
+import { useIndependentModulesStore } from '../stores/independent-modules-store';
 
 /** 模块级响应式计数器，每次 CHAT_CHANGED 延迟刷新完成后 +1。 */
 const chatChangedTick = ref(0);
@@ -65,6 +69,41 @@ export function useChatChangedListener(): void {
   let mutationTimer: ReturnType<typeof setTimeout> | null = null;
   /** 最近一次 CHAT_CHANGED 的聊天名；null 表示没有待完成的切换。 */
   let pendingChatFileName: string | null = null;
+  let mismatchCheckToken = 0;
+  let lastNotifiedMismatchKey: string | null = null;
+  let disposed = false;
+
+  async function checkAgentTakeoverMismatch(chatFileName: string): Promise<void> {
+    if (!getActivePinia()) return;
+    const token = ++mismatchCheckToken;
+    try {
+      const result = await inspectCurrentChatAgentTakeoverMismatch_ACU();
+      if (disposed || token !== mismatchCheckToken || !getActivePinia()) return;
+      const modulesStore = useIndependentModulesStore();
+      if (!result?.mismatch) {
+        modulesStore.setAgentMismatch(null);
+        lastNotifiedMismatchKey = null;
+        return;
+      }
+      modulesStore.setAgentMismatch(result);
+      const bookNames = Array.isArray(result.bookNames) ? [...result.bookNames] : [];
+      const mismatchKey = `${chatFileName}::${result.reason || 'unknown'}::${[...bookNames].sort().join('|')}`;
+      if (mismatchKey !== lastNotifiedMismatchKey) {
+        lastNotifiedMismatchKey = mismatchKey;
+        const booksText = bookNames.length > 0 ? `（涉及世界书：${bookNames.join('、')}）` : '';
+        const reasonText = result.reason === 'active_snapshot'
+          ? '仍存在未恢复的 Agent 接管快照'
+          : '仍处于 Agent 接管模式（mode=agent）';
+        notify_ACU(
+          'warning',
+          `当前 Agent 世界书模块已关闭，但当前角色卡世界书${reasonText}${booksText}。请前往「模块管理」启用模块或一键恢复原生状态。`,
+          { title: 'Agent 世界书' },
+        );
+      }
+    } catch (e) {
+      logWarn_ACU('[ACU-V2] CHAT_CHANGED Agent 接管失配检测异常', e);
+    }
+  }
 
   function onChatMutated(): void {
     if (mutationTimer) clearTimeout(mutationTimer);
@@ -81,6 +120,7 @@ export function useChatChangedListener(): void {
   function runChatChangedRefresh(): void {
     if (pendingTimer) clearTimeout(pendingTimer);
     pendingTimer = null;
+    const targetChatFileName = pendingChatFileName ?? '';
     pendingChatFileName = null;
     logDebug_ACU('[ACU-V2] CHAT_CHANGED 刷新开始');
     try {
@@ -92,11 +132,20 @@ export function useChatChangedListener(): void {
       logWarn_ACU('[ACU-V2] CHAT_CHANGED 刷新 store 异常', e);
     }
     chatChangedTick.value++;
+    void checkAgentTakeoverMismatch(targetChatFileName);
   }
 
   function onChatChanged(chatFileName: string): void {
     logDebug_ACU(`[ACU-V2] CHAT_CHANGED 收到: "${chatFileName}"，等待旧链路完成信号后刷新 v2 store`);
     pendingChatFileName = String(chatFileName ?? '');
+    mismatchCheckToken++;
+    if (getActivePinia()) {
+      try {
+        useIndependentModulesStore().setAgentMismatch(null);
+      } catch (e) {
+        logWarn_ACU('[ACU-V2] CHAT_CHANGED 清理 Agent 失配状态异常', e);
+      }
+    }
     if (pendingTimer) clearTimeout(pendingTimer);
     pendingTimer = setTimeout(() => {
       logWarn_ACU('[ACU-V2] 未收到 CHAT_CHANGED 完成信号，按兜底超时刷新 v2 store');
@@ -124,6 +173,8 @@ export function useChatChangedListener(): void {
   for (const eventName of mutationEventNames) eventSource.on(eventName, onChatMutated);
 
   onBeforeUnmount(() => {
+    disposed = true;
+    mismatchCheckToken++;
     if (pendingTimer) clearTimeout(pendingTimer);
     if (mutationTimer) clearTimeout(mutationTimer);
     unsubscribeReloaded();
