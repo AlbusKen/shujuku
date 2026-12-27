@@ -2178,7 +2178,7 @@ describe('executeCardUpdateCore_ACU', () => {
       transactionId: 'tx-ai-sheet-1',
       chatKey: 'test-chat',
       isolationKey: '',
-      source: 'group_fill',
+      source: 'auto_fill',
       baseRevision: 'rev-base',
       writeSet: [{ kind: 'sheet' as const, sheetKey: 'sheet_1' }],
       runCommit: async (commitTask: any) => commitTask(),
@@ -2207,7 +2207,7 @@ describe('executeCardUpdateCore_ACU', () => {
 
     expect(result.success).toBe(true);
     expect(mockRunTableWriteTransaction).toHaveBeenCalledWith(expect.objectContaining({
-      source: 'group_fill',
+      source: 'auto_fill',
       writeSet: [{ kind: 'sheet', sheetKey: 'sheet_1' }],
     }), expect.any(Function));
     const persistOptions = mockPersistTablesToChatMessage.mock.calls[0][0];
@@ -2427,7 +2427,7 @@ describe('executeCardUpdateCore_ACU', () => {
       targetSheetKeys: [],
       updateGroupKeys: ['sheet_0'],
       trackingSheetKeys: [],
-      source: 'group_fill',
+      source: 'auto_fill',
     }));
   });
 
@@ -2453,7 +2453,7 @@ describe('executeCardUpdateCore_ACU', () => {
       targetSheetKeys: ['sheet_0'],
       updateGroupKeys: ['sheet_0', 'sheet_1'],
       trackingSheetKeys: ['sheet_0'],
-      source: 'group_fill',
+      source: 'auto_fill',
     }));
   });
 
@@ -2535,7 +2535,7 @@ describe('executeCardUpdateCore_ACU', () => {
       targetSheetKeys: ['sheet_0', 'sheet_1'],
       updateGroupKeys: ['sheet_0'],
       trackingSheetKeys: ['sheet_0'],
-      source: 'group_fill',
+      source: 'auto_fill',
     }));
   });
 
