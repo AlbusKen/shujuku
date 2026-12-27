@@ -2,6 +2,8 @@
  * K3A（步骤 3B-3a）：坏记录只读扫描、按单表推进只读回放与 recoveryBackupHistory 口径统一测试
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { CHAT_SHEET_GUIDE_FIELD_ACU } from '../../../src/data/storage/chat-history';
+import { getSortedSheetKeys_ACU } from '../../../src/service/template/chat-scope';
 
 const h = vi.hoisted(() => ({
   chat: [] as any[],
@@ -4673,10 +4675,13 @@ describe('K3A 增量复核收敛：严格回放优先与 7 项阻断回归', () 
           }),
         },
         logEntries: [],
-      }, {
-        // 触发 getSortedSheetKeys_ACU 返回空，使下标回退到对象键序
-        sheetGuide: {
-          sheet_unrelated_guide: { name: '无关指导表', orderNo: 0 },
+      }, {}, {
+        // 聊天级指导优先于历史存档推导；无任何匹配键时只能回退到对象键序。
+        [CHAT_SHEET_GUIDE_FIELD_ACU]: {
+          version: 1,
+          tags: { '': { data: makeTableData({
+            sheet_unrelated_guide: makeSqlSheet('无关指导表', 'unrelated', [], { uid: 'unrelated', orderNo: 0 }),
+          }) } },
         },
       }),
       aiMsg({
@@ -4715,6 +4720,7 @@ describe('K3A 增量复核收敛：严格回放优先与 7 项阻断回归', () 
       }),
     ];
 
+    expect(getSortedSheetKeys_ACU(h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data)).toEqual([]);
     const diagFallback = await diagnoseV2PerSheetReadOnly_ACU({ chat: h.chat, isolationKey: '' });
     expect(diagFallback.scan.unreadableRecordCount).toBe(2);
     expect(diagFallback.scan.records[1]).toMatchObject({

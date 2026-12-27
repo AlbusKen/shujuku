@@ -157,6 +157,7 @@ async function mountFormFillPage(
       selectedChatPreset: ref('global:global-A'),
       selectedChatPresetLabel: ref('global-A（全局预设）'),
       isChatOverridden: computed(() => false),
+      hasGlobalTemplateUpdate: ref(false),
       chatPresetItems: ref([
         { value: 'global:', label: '默认预设（全局）', meta: '2 张表' },
         { value: 'global:global-A', label: 'global-A（全局预设）', meta: '2 张表' },

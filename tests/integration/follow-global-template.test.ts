@@ -7,6 +7,8 @@ import { mergeAllIndependentTables_ACU } from '../../src/service/runtime/helpers
 import { getLatestFrameSheetCheckpoint_ACU } from '../../src/service/table/storage-frame-v2-sheet-events';
 import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
 import { buildAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
+import { loadOrCreateJsonTableFromChatHistory_ACU } from '../../src/service/table/table-service';
+import { applyTemplatePresetToCurrent_ACU, deleteTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
 import { writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
 import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { buildCurrentTableCheckpoint_ACU, restoreTableCheckpointToLatestAi_ACU } from '../../src/service/table/table-checkpoint-transfer';
@@ -18,6 +20,7 @@ import { doesGlobalTemplateSwitchAffectCurrentChat_ACU, getActiveTemplatePresetM
 import { importTableJsonThroughCommit_ACU } from '../../src/service/table/table-import-service';
 import {
   ensureChatSheetGuideSeeded_ACU, getChatSheetGuideDataForIsolationKey_ACU, getCurrentChatTemplateScopeState_ACU,
+  listChatTemplateArchiveEntries_ACU,
   getSortedSheetKeys_ACU, getTemplateSheetKeys_ACU, migrateLegacyTemplateScopeForCurrentChat_ACU, setChatSheetGuideDataForIsolationKey_ACU,
 } from '../../src/service/template/chat-scope';
 import { parseTableTemplateJson_ACU } from '../../src/shared/utils';
@@ -808,13 +811,190 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
       ? `INSERT INTO ${parseDDLTableName(ddl)} (${parseDDLColumnNames(ddl).join(', ')}) VALUES (1, '重填', '完成');`
       : 'insertRow(0, {"0":"重填","1":"完成"})';
     host.respond.mockResolvedValue(`<tableEdit><!--\n${statement}\n--></tableEdit>`);
-    expect((await reloadStorageProvider()).ok).toBe(true);
-    const result = await orchestrateManualUpdate_ACU([key], (indices, update, options) =>
-      processUpdatesBatch_ACU(indices, update, options, (messages, index, kind, silent, selected, request, progress, abort) =>
-        executeCardUpdateCore_ACU(messages, index, false, kind, silent, selected, request, abort ?? new AbortController(), progress)),
-    refresh, { clearBeforeUpdate: true });
+    const result = await runRefill(key);
     expect(result.success, result.error).toBe(true);
   }
+
+  async function runRefill(key: string, resumeSession = false) {
+    expect((await reloadStorageProvider()).ok).toBe(true);
+    return orchestrateManualUpdate_ACU([key], (indices, update, options) =>
+      processUpdatesBatch_ACU(indices, update, options, (messages, index, kind, silent, selected, request, progress, abort) =>
+        executeCardUpdateCore_ACU(messages, index, false, kind, silent, selected, request, abort ?? new AbortController(), progress)),
+    refresh, { clearBeforeUpdate: true, resumeSession });
+  }
+
+  for (const kind of ['preset_link', '缺标记', 'V1']) {
+    it.each(['切换', '跟随全局'])(`P2R4-B ${kind} 只读打开，%s 后可恢复旧模板`, async action => {
+      const key = await init();
+      const previous = template();
+      previous[key].updateConfig.updateFrequency = 1;
+      expect(upsertTemplatePreset_ACU('Previous', JSON.stringify(previous))).toBe(true);
+      if (kind === 'preset_link') {
+        host.chat[0][CHAT_SCOPED_CONFIG_FIELD_ACU] = { version: 1, template: { '': { mode: 'preset_link', presetName: 'Previous' } } };
+      } else if (kind === '缺标记') {
+        host.chat[0][CHAT_SHEET_GUIDE_FIELD_ACU] = { version: 1, tags: { '': { data: previous } } };
+      } else {
+        const independentData = await replay();
+        independentData[key].updateConfig.updateFrequency = 1;
+        host.chat[0].TavernDB_ACU_IsolatedData = { '': { independentData } };
+      }
+      const next = JSON.parse(JSON.stringify(previous));
+      next[key].updateConfig.updateFrequency = 4;
+      host.template = JSON.stringify(next);
+      expect(upsertTemplatePreset_ACU('Next', host.template)).toBe(true);
+      const first = host.chat;
+      const before = JSON.stringify(first);
+      host.save.mockClear();
+      vi.mocked(saveChatToHostStrict_ACU).mockClear();
+      expect(reload()).toBe('chat_override');
+      reload('乙', [{ is_user: false, mes: '开场' }]);
+      expect(reload('甲', first)).toBe('chat_override');
+      expect(template()[key].updateConfig.updateFrequency).toBe(1);
+      expect(JSON.stringify(host.chat)).toBe(before);
+      expect(host.save).not.toHaveBeenCalled();
+      expect(saveChatToHostStrict_ACU).not.toHaveBeenCalled();
+      if (kind === 'V1') {
+        const loaded = await loadOrCreateJsonTableFromChatHistory_ACU();
+        expect(loaded.loaded, loaded.error).toBe(true);
+        expect(host.chat[0][CHAT_SCOPED_CONFIG_FIELD_ACU]).toBeUndefined();
+        expect(slot()).toBeUndefined();
+      }
+      const switched = action === '切换'
+        ? await applyTemplatePresetToCurrent_ACU('Next', { updateGlobal: false })
+        : await followGlobalTemplateForCurrentChat_ACU();
+      expect(switched, JSON.stringify(switched)).toMatchObject({ saved: true });
+      expect(deleteTemplatePreset_ACU('Previous')).toBe(true);
+      reload();
+      expect(template()[key].updateConfig.updateFrequency).toBe(4);
+      const entries = listChatTemplateArchiveEntries_ACU().filter(entry => JSON.parse(entry.templateStr)[key].updateConfig.updateFrequency === 1);
+      expect(entries).toHaveLength(1);
+      if (kind === 'preset_link') expect(entries[0].presetName).toBe('Previous');
+      const restored = await applyTemplatePresetToCurrent_ACU(entries[0].presetName, { updateGlobal: false, chatSelectionSource: 'snapshot' });
+      expect(restored).toMatchObject({ saved: true, fromLocalSnapshot: true });
+      expect(reload()).toBe('chat_override');
+      expect(template()[key].updateConfig.updateFrequency).toBe(1);
+    });
+  }
+
+
+  async function setupRefill(kind: string, root: number) {
+    const key = await init();
+    const store = useVisualizerStore();
+    store.loadSnapshot(template());
+    useVisualizerData().addSheet('旁表');
+    const side = store.currentSheetKey!;
+    const data = JSON.parse(JSON.stringify(store.tempData));
+    Object.assign(data[key].updateConfig, { batchSize: 1, contextDepth: 4 });
+    data[side].updateConfig.updateFrequency = 7;
+    runtime.settings_ACU.manualUpdateBatchSize = 1;
+    runtime.settings_ACU.manualUpdateContextDepth = 4;
+    host.template = JSON.stringify(data);
+    data[key].content.push(['1', '甲', '原始']);
+    data[side].content.push(['1', '旁表', '保留']);
+    activate('甲', []);
+    advance(root);
+    if (kind === 'V1') {
+      host.chat[root - 1].TavernDB_ACU_IsolatedData = { '': { independentData: data } };
+      reload();
+      const loaded = await loadOrCreateJsonTableFromChatHistory_ACU();
+      expect(loaded.loaded, loaded.error).toBe(true);
+    } else {
+      const built = buildCanonicalFullCheckpoint_ACU({ data, reason: 'init', createdAt: Date.now() });
+      if (!built.checkpoint) throw new Error(built.error);
+      writeInitFullCheckpointFrameV2_ACU({ chat: host.chat, targetIndex: root - 1, isolationKey: '', checkpoint: built.checkpoint });
+    }
+    expect(readIsolatedTagData_ACU(host.chat[root - 1], '')?.storageFrame?.checkpoint?.kind).toBe('full');
+    advance(4);
+    expect(slot()).toBeUndefined();
+    const before = await project(host.chat);
+    const progress = history(side).lastCompletedAiFloor;
+    const ddl = data[key].sourceData.ddl;
+    const respond = (n: number) => `<tableEdit><!--\n${mode === 'sqlite'
+      ? `INSERT INTO ${parseDDLTableName(ddl)} (${parseDDLColumnNames(ddl).slice(1).join(', ')}) VALUES ('重填', '行${n}');`
+      : `insertRow(0, {"0":"重填","1":"行${n}"})`}\n--></tableEdit>`;
+    return { key, side, before, progress, respond };
+  }
+
+  const newRows = [1, 2, 3, 4].map(i => [String(i), '重填', `行${i}`]);
+  for (const kind of ['V1', 'V2']) {
+    for (const root of [1, 3]) {
+      it.each(['原全局', '全局加表加列'])(`P2R4-A ${kind} 根在第${root}楼，%s，只重填 A`, async variant => {
+        const { key, side, before, progress, respond } = await setupRefill(kind, root);
+        if (variant === '全局加表加列') {
+          const first = host.chat;
+          reload('乙', first);
+          const store = useVisualizerStore();
+          store.loadSnapshot(template());
+          store.selectSheet(key);
+          useVisualizerConfigEditing().addColumn('新列');
+          useVisualizerData().addSheet('新表');
+          expect(store.tempData![key].content[0]).toContain('新列');
+          await apply(store.tempData);
+          await project(first);
+        }
+        let n = 0;
+        host.respond.mockImplementation(async () => respond(++n));
+        const result = await runRefill(key);
+        expect(result.success, result.error).toBe(true);
+        expect(n).toBe(4);
+        expect(slot()).toMatchObject({ reason: 'first_fill', templateScopeMode: 'inherit_global' });
+        disposeStorageProvider();
+        const cold = await project(host.chat);
+        for (const data of [cold, await replay()]) {
+          expect(keys(data).sort()).toEqual([key, side].sort());
+          expect(data[key].content).toEqual([before[key].content[0], ...newRows]);
+          expect(data[side].content).toEqual(before[side].content);
+          expect(data[side].updateConfig).toEqual(before[side].updateConfig);
+        }
+        expect(history(side).lastCompletedAiFloor).toBe(progress);
+        expect(history(key).lastCompletedAiFloor).toBe(4);
+      });
+    }
+  }
+
+  it.each([0, 3])('P2R4-A 已完成 %i 批后停止，零提交恢复，否则冷启动续跑', async stop => {
+    const { key, side, respond, progress } = await setupRefill('V2', 1);
+    const before = await replay();
+    let n = 0;
+    host.respond.mockImplementation(async () => {
+      if (n === stop) {
+        runtime._set_wasStoppedByUser_ACU(true);
+        throw new DOMException('停止', 'AbortError');
+      }
+      return respond(++n);
+    });
+    const stopped = await runRefill(key);
+    expect(stopped.success).toBe(false);
+    expect(host.respond).toHaveBeenCalledTimes(stop + 1);
+    runtime._set_wasStoppedByUser_ACU(false);
+    disposeStorageProvider();
+    await project(host.chat);
+    if (!stop) {
+      expect(host.chat[0][CHAT_SHEET_GUIDE_FIELD_ACU]).toBeUndefined();
+      expect(await replay()).toEqual(before);
+      return;
+    }
+    expect(history(key).lastCompletedAiFloor).toBe(stop);
+    host.respond.mockImplementation(async () => respond(++n));
+    const result = await runRefill(key, true);
+    expect(result.success, result.error).toBe(true);
+    expect(n).toBe(4);
+    const after = await replay();
+    expect(after[key].content.slice(1)).toEqual(newRows);
+    expect(after[side].content).toEqual(before[side].content);
+    expect(history(side).lastCompletedAiFloor).toBe(progress);
+  });
+
+  it('P2R4-A 清理保存失败时恢复原指导表和数据', async () => {
+    const { key } = await setupRefill('V2', 3);
+    const before = await replay();
+    vi.mocked(saveChatToHostStrict_ACU).mockRejectedValueOnce(new Error('清理保存失败'));
+    expect((await runRefill(key)).success).toBe(false);
+    expect(host.respond).not.toHaveBeenCalled();
+    expect(host.chat[0][CHAT_SHEET_GUIDE_FIELD_ACU]).toBeUndefined();
+    expect(await replay()).toEqual(before);
+  });
+
 
   it('跟随后重填仍能写入聊天键', async () => {
     const key = await follow();

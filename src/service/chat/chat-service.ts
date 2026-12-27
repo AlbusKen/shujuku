@@ -32,7 +32,7 @@ import {
     chatOperationScopeMatches_ACU,
     type ChatOperationScopeSnapshot_ACU,
 } from '../runtime/chat-operation-scope';
-import { sanitizeSheetForStorage_ACU } from '../template/chat-scope';
+import { clearChatSheetGuideDataForIsolationKey_ACU, sanitizeSheetForStorage_ACU, setChatSheetGuideDataForIsolationKey_ACU } from '../template/chat-scope';
 import { MESSAGE_TABLE_FIELDS_ACU, NATIVE_SWIPE_TABLE_FIELD_ACU, clearTableFieldsForIsolation_ACU, collectSheetIdentityAliasesForPurge_ACU, isEmptyV2StorageFrameShell_ACU, isPrunableEmptyTagDataAfterV2FrameRemoval_ACU, purgeManualRefillIncrementalSheetKeysFromMessage_ACU, purgeSheetKeysFromMessage_ACU, purgeSheetKeysFromMessageForIsolation_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { MAX_CHECKPOINT_RISK_DETAILS_ACU, scanTargetKeysResidue_ACU } from '../../data/repositories/target-keys-diagnostics';
 import { LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU, getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
@@ -4877,6 +4877,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
     targetSheetKeys: string[] | null = null,
     operationScope?: ChatOperationScopeSnapshot_ACU,
     outResult?: { retainedArchiveRows?: boolean },
+    refillGuide?: Record<string, any> | null,
 ): Promise<number> {
     if (!targetMessageIndices || targetMessageIndices.length === 0) return 0;
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
@@ -5072,8 +5073,10 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
                 throw new Error('手动重填预清理写入前聊天已切换，已取消清理。');
             }
-            // candidate 改动 apply 到 live 后 strict save；失败时原位回滚并抛错，
-            // 由调用方（orchestrator）把清理视为失败处理（保留删除语义，不恢复已删数据）。
+            // 无指导表时清掉选中表也会丢失其结构。与清理一起保存原指导，供分组和续跑使用。
+            if (refillGuide && !setChatSheetGuideDataForIsolationKey_ACU(isolationKey, refillGuide, { reason: 'first_fill' })) {
+                throw new Error('手动重填预清理无法保存聊天指导表。');
+            }
             liveChatMutated = true;
             normalizedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
             await saveChatToHostStrict_ACU();
@@ -5088,6 +5091,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
         // 外置向量文件保持未删除。清理失败由调用方按失败语义处理（不恢复已删业务数据）。
         if (liveChatMutated && isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
             snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+            if (refillGuide) clearChatSheetGuideDataForIsolationKey_ACU({ chat, isolationKey });
             logError_ACU('[手动重填预清理] 清理 strict save 失败，已原位恢复聊天内存状态:', error);
         } else if (liveChatMutated) {
             logError_ACU('[手动重填预清理] 清理 strict save 失败，且期间聊天已切换，跳过回滚以保护当前聊天内存:', error);
@@ -5100,6 +5104,7 @@ export async function clearManualRefillSheetDataInRange_ACU(
     targetMessageIndices: number[],
     targetSheetKeys: string[] | null = null,
     outResult?: { retainedArchiveRows?: boolean },
+    refillGuide?: Record<string, any> | null,
 ): Promise<number> {
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填范围清理必须指定目标表。');
@@ -5118,7 +5123,7 @@ export async function clearManualRefillSheetDataInRange_ACU(
         if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
             throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
         }
-        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope, outResult);
+        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope, outResult, refillGuide);
     });
 }
 

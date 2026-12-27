@@ -181,6 +181,7 @@ vi.mock('../../../src/shared/data-constants', () => ({
 // mock chat-scope-guide（template 的循环依赖）
 vi.mock('../../../src/service/template/chat-scope/chat-scope-guide', () => ({
   migrateLegacyTemplateScopeForCurrentChat_ACU: mockMigrateLegacyTemplateScope,
+  resolvePreviousChatTemplateForArchive_ACU: mockMigrateLegacyTemplateScope,
   clearChatSheetGuideDataForIsolationKey_ACU: mockClearChatSheetGuideData,
   getChatSheetGuideDataForIsolationKey_ACU: mockGetChatSheetGuideData,
   buildChatSheetGuideDataFromTemplateObj_ACU: mockBuildChatSheetGuideDataFromTemplateObj,

@@ -23,6 +23,8 @@ import { isExplicitGlobalGuide_ACU } from './chat-scope-global';
 import { getEffectiveGlobalTemplateForChat_ACU } from './chat-scope-global-template';
 import { getOrderedFrameSheetCheckpointRecords_ACU } from '../../table/storage-frame-v2-sheet-events';
 import { findLastUsableReplacementAnchor_ACU } from '../../table/storage-frame-v2-replay';
+import { findLatestTransitionCheckpoint_ACU } from '../../table/compat-transition-checkpoint';
+import { getLatestV2FullCheckpointMessageIndex_ACU } from '../../table/table-history';
 import type { TemplateReadOnly_ACU } from './chat-scope-template';
 // 循环 import — 运行时安全
 import { normalizeTemplateScopeMode_ACU, normalizeTemplateScopeIsolationKey_ACU, sanitizeTemplateSnapshotForChat_ACU, getCurrentChatTemplateScopeState_ACU, setCurrentChatTemplateScopeState_ACU, buildChatTemplateScopeStateFromCurrent_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, normalizeChatTemplateScopeState_ACU } from './chat-scope-template';
@@ -225,6 +227,16 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
 
           const isolatedTagData = readIsolatedTagData_ACU(message, normalizedKey);
           const frame = isolatedTagData?.storageFrame;
+          // 过渡根覆盖截止楼层及之前的快照，不能用更早的 full 补回旧键。
+          if (!rootFound && (isolatedTagData?.compatTransitionCheckpoint || isolatedTagData?.spv79TransitionCheckpoint)) {
+              const transition = findLatestTransitionCheckpoint_ACU([message], normalizedKey);
+              if (transition && transition.checkpoint.cutoff.messageIndex === i) {
+                  rootFound = true;
+                  for (const [key, sheet] of Object.entries(transition.checkpoint.data)) {
+                      if (!(key in definitions)) definitions[key] = sheet;
+                  }
+              }
+          }
           if (!rootFound && frame?.version === 2) {
               const replacement = findLastUsableReplacementAnchor_ACU([{ frame, messageIndex: i, aiFloor: 0 }]);
               for (const { checkpoint } of getOrderedFrameSheetCheckpointRecords_ACU(frame).reverse()) {
@@ -240,6 +252,14 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
                   rootFound = true;
                   for (const [key, sheet] of Object.entries(base)) {
                       if (!(key in definitions)) definitions[key] = sheet;
+                  }
+                  // 部分存档只有进度而无表体时，仅为存档明确记录的键取生效模板定义。
+                  if (!replacement && frame.checkpoint?.scheduleSummary) {
+                      const missing = Object.keys(frame.checkpoint.scheduleSummary).filter(key => key.startsWith('sheet_') && !(key in definitions));
+                      if (missing.length) {
+                          const active = parseTableTemplateJson_ACU({ stripSeedRows: true });
+                          for (const key of missing) if (active?.[key]) definitions[key] = active[key];
+                      }
                   }
               }
           }
@@ -385,6 +405,21 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       return null;
   }
 
+  export function resolvePreviousChatTemplateForArchive_ACU(chat: any[], isolationKey: string) {
+      const previous = migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, isolationKey, readOnly: 'lenient' });
+      if (previous?.mode !== 'inherit_global' || (peekChatSheetGuideContainer_ACU(chat)?.tags as Record<string, any>)?.[isolationKey]) return previous;
+      // V1 在打开时已迁移为 V2，旧 independentData 不再存在。迁移根仍记录了切换前的表定义。
+      const index = getLatestV2FullCheckpointMessageIndex_ACU(chat, isolationKey);
+      const root = index >= 0 ? readIsolatedTagData_ACU(chat[index], isolationKey)?.storageFrame?.checkpoint : null;
+      if (!root?.migrationProvenance) return previous;
+      return buildChatTemplateScopeStateFromGuideData_ACU({
+          isolationKey,
+          presetName: getLegacyTemplateSnapshotLabel_ACU('legacy_history_frozen'),
+          source: 'legacy_history_frozen',
+          guideData: buildChatSheetGuideDataFromData_ACU(root.data),
+      });
+  }
+
   export function clearChatSheetGuideDataForIsolationKey_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU() } = {}) {
       const first = getChatFirstLayerMessage_ACU(chat);
       if (!first) return false;
@@ -481,6 +516,10 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       if (!container.tags || typeof container.tags !== 'object') container.tags = {} as Record<string, any>;
       container.version = CHAT_SHEET_GUIDE_VERSION_ACU;
       const previous = container.tags[normalizedKey];
+      // 先取得切换前的模板；旧版聊天的模板可能只存在于即将覆盖的指导表中。
+      const previousTemplate = shouldSyncTemplateScope
+          ? existingTemplateScopeState || resolvePreviousChatTemplateForArchive_ACU(chat, normalizedKey) || null
+          : null;
       container.tags[normalizedKey] = !shouldSyncTemplateScope && isExplicitGlobalGuide_ACU(previous)
           ? { ...previous, data: normalized, updatedAt }
           : {
@@ -518,6 +557,7 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           if (!templateState) return false;
           const scopeUpdated = setCurrentChatTemplateScopeState_ACU(templateState, {
               isolationKey: normalizedKey,
+              previousTemplate,
               reason: String(reason || `template_scope_${resolvedSource}`),
           });
           if (!scopeUpdated) return false;

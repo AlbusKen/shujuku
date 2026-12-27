@@ -30,7 +30,11 @@ vi.mock('../../../src/service/runtime/helpers-remaining', async importOriginal =
   ...await importOriginal<typeof import('../../../src/service/runtime/helpers-remaining')>(),
   loadPresetAndCleanCharacterData_ACU: vi.fn(),
 }));
-vi.mock('../../../src/service/worldbook/injection-engine', () => ({ resetScriptStateForNewChat_ACU: vi.fn() }));
+vi.mock('../../../src/service/worldbook/injection-engine', () => ({
+  resetScriptStateForNewChat_ACU: vi.fn(),
+  ensureGlobalInjectionConfigDefaults_ACU: vi.fn(config => config ?? {}),
+  ensureExportConfigDefaults_ACU: vi.fn(config => config ?? {}),
+}));
 vi.mock('../../../src/service/agent/agent-worldbook-config-meta', () => ({ loadAgentWorldbookRuntimeControl_ACU: vi.fn() }));
 vi.mock('../../../src/service/chat/checkpoint-delete-guard', () => ({
   installCheckpointDeleteGuard_ACU: vi.fn(), captureCheckpointVaultForCurrentChat_ACU: vi.fn(),
