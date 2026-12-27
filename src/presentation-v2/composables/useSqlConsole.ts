@@ -123,6 +123,7 @@ export function useSqlConsole() {
   const hasSqlText = computed(() => sqlText.value.trim().length > 0);
   const statusLabel = computed(() => {
     if (busyAction.value === 'execute') return '执行中...';
+    if (busyAction.value === 'switch-storage') return '切换存储模式中...';
     if (result.value.kind === 'query') return `${result.value.rowCount} 行 · ${result.value.elapsedMs}ms`;
     if (result.value.kind === 'mutation') return `${result.value.changes} 行受影响 · ${result.value.elapsedMs}ms`;
     if (result.value.kind === 'error') return `失败 · ${result.value.elapsedMs}ms`;
@@ -140,21 +141,20 @@ export function useSqlConsole() {
   }
 
   async function setStorageMode(rawMode: string): Promise<void> {
+    if (busyAction.value) return;
     const mode = normalizeStorageMode(rawMode);
     const previousMode = normalizeStorageMode(getCurrentStorageMode());
-    // 先通过 service 原子写 settings（含提示词重置）；保存失败即返回，不触发 provider 切换。
-    const writeResult = setStorageMode_ACU(mode);
-    if (!writeResult.ok) {
-      storageMessage.value = {
-        kind: 'error',
-        text: writeResult.message || '存储模式保存失败。',
-      };
-      refresh();
-      return;
-    }
-    storageMode.value = mode;
-    isSqliteAvailable.value = mode === 'sqlite';
+    busyAction.value = 'switch-storage';
     try {
+      // 先通过 service 原子写 settings（含提示词重置）；保存失败即返回，不触发 provider 切换。
+      const writeResult = setStorageMode_ACU(mode);
+      if (!writeResult.ok) {
+        storageMessage.value = {
+          kind: 'error',
+          text: writeResult.message || '存储模式保存失败。',
+        };
+        return;
+      }
       await switchStorageMode(mode);
       storageMessage.value = null;
       toast.success(dashboardCopy.storage.switched(mode));
@@ -165,11 +165,10 @@ export function useSqlConsole() {
       if (!rollbackResult.ok) {
         logError_ACU('[ACU-V2] storage mode rollback failed', rollbackResult.message);
       }
-      storageMode.value = previousMode;
-      isSqliteAvailable.value = previousMode === 'sqlite';
       storageMessage.value = null;
       toast.error(`存储模式切换失败：${formatErrorDetail(error)}`);
     } finally {
+      busyAction.value = '';
       refresh();
     }
   }
@@ -183,11 +182,13 @@ export function useSqlConsole() {
   }
 
   function showTables(): void {
+    if (busyAction.value) return;
     setSql("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_acu_%' ORDER BY name;");
     void executeCurrent();
   }
 
   function showSchema(): void {
+    if (busyAction.value) return;
     setSql("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_acu_%' ORDER BY name;");
     void executeCurrent();
   }
@@ -198,6 +199,7 @@ export function useSqlConsole() {
   }
 
   async function executeCurrent(): Promise<void> {
+    if (busyAction.value) return;
     const sql = sqlText.value.trim();
     if (!sql) {
       toast.warning('SQL 语句不能为空。');

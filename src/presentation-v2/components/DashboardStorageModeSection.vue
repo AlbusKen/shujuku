@@ -3,8 +3,11 @@
     class="acu-dashboard-storage-mode"
     :aria-label="dashboardCopy.storage.sectionLabel"
   >
-    <div class="acu-dashboard-storage-mode__head">
-      <span class="acu-dashboard-storage-mode__label">{{
+    <div
+      class="acu-dashboard-storage-mode__head"
+      :class="{ 'acu-dashboard-storage-mode__head--controls-only': hideHeader }"
+    >
+      <span v-if="!hideHeader" class="acu-dashboard-storage-mode__label">{{
         dashboardCopy.storage.sectionLabel
       }}</span>
       <AcuSegmentedControl
@@ -12,11 +15,12 @@
         :aria-label="dashboardCopy.storage.sectionLabel"
         :options="switchOptions"
         :model-value="modelValue"
+        :disabled="disabled"
         size="sm"
         @update:model-value="select"
       />
     </div>
-    <p class="acu-dashboard-storage-mode__desc-main">
+    <p v-if="!hideHeader" class="acu-dashboard-storage-mode__desc-main">
       {{ dashboardCopy.storage.description }}
     </p>
 
@@ -59,10 +63,15 @@ import AcuSegmentedControl, {
 import type { DashboardStorageOption } from "../composables/useSqlConsole";
 import { dashboardCopy } from "../copy/dashboard-copy";
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   options: DashboardStorageOption[];
   modelValue: string;
-}>();
+  hideHeader?: boolean;
+  disabled?: boolean;
+}>(), {
+  hideHeader: false,
+  disabled: false,
+});
 
 const emit = defineEmits<{
   (e: "update:modelValue", value: string): void;
@@ -87,7 +96,7 @@ const decoratedOptions = computed(() =>
 );
 
 function select(value: string): void {
-  if (value === props.modelValue) return;
+  if (props.disabled || value === props.modelValue) return;
   emit("update:modelValue", value);
 }
 </script>
@@ -106,6 +115,10 @@ function select(value: string): void {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.acu-dashboard-storage-mode__head--controls-only {
+  justify-content: flex-end;
 }
 
 .acu-dashboard-storage-mode__label {

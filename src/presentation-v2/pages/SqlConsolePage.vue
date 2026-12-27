@@ -10,6 +10,8 @@
         <DashboardStorageModeSection
           :model-value="sqlFlow.storageMode.value"
           :options="sqlFlow.storageOptions"
+          :hide-header="true"
+          :disabled="!!sqlFlow.busyAction.value"
           @update:model-value="handleStorageModeChange"
         />
         <AcuMessage
@@ -59,7 +61,7 @@
           <AcuButton
             variant="primary"
             :loading="sqlFlow.busyAction.value === 'execute'"
-            :disabled="!sqlFlow.hasSqlText.value"
+            :disabled="!sqlFlow.hasSqlText.value || !!sqlFlow.busyAction.value"
             @click="sqlFlow.executeCurrent"
           >
             <i class="fa-solid fa-play"></i>

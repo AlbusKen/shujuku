@@ -10,7 +10,10 @@ function mockSqlConsoleDeps(opts: {
   queryResult?: { columns: string[]; values: any[][]; rowCount: number };
   mutationResult?: { changes: number; errors: string[] };
   queryError?: Error;
+  switchStorageModeImpl?: (mode: 'native' | 'sqlite') => Promise<void>;
 }) {
+  let runtimeMode: 'native' | 'sqlite' = opts.sqlite === false ? 'native' : 'sqlite';
+  let settingsMode: 'native' | 'sqlite' = runtimeMode;
   const executeQuery = vi.fn(() => {
     if (opts.queryError) throw opts.queryError;
     return opts.queryResult ?? { columns: ['name'], values: [['items']], rowCount: 1 };
@@ -24,14 +27,36 @@ function mockSqlConsoleDeps(opts: {
   const getStorageProvider = vi.fn(() => provider);
   const resolveCurrentRuntimeReadSql = vi.fn((sql: string) => ({ sql, tableRebindCount: 0, columnRebindCount: 0 }));
   const ensureStorageProviderReady = vi.fn(async () => provider);
+  const setStorageModeSpy = vi.fn((mode: 'native' | 'sqlite') => {
+    settingsMode = mode;
+    return { ok: true, code: 'ok', changed: true };
+  });
+  const switchStorageModeSpy = vi.fn(async (mode: 'native' | 'sqlite') => {
+    if (opts.switchStorageModeImpl) {
+      await opts.switchStorageModeImpl(mode);
+      return;
+    }
+    runtimeMode = mode;
+  });
 
   vi.doMock('../../../src/service/table/storage-mode', () => ({
-    isSqliteMode: () => opts.sqlite !== false,
+    isSqliteMode: () => runtimeMode === 'sqlite',
+    getCurrentStorageMode: () => runtimeMode,
   }));
+  vi.doMock('../../../src/service/settings/settings-write-service', async () => {
+    const actual = await vi.importActual<typeof import('../../../src/service/settings/settings-write-service')>(
+      '../../../src/service/settings/settings-write-service',
+    );
+    return {
+      ...actual,
+      setStorageMode_ACU: setStorageModeSpy,
+    };
+  });
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({
     isStorageRuntimeReadyForSyncRead_ACU: () => true,
     getStorageProvider,
     ensureStorageProviderReady_ACU: ensureStorageProviderReady,
+    switchStorageMode: switchStorageModeSpy,
   }));
   vi.doMock('../../../src/service/runtime/state-manager', () => ({
     settings_ACU: { toastMuteEnabled: false },
@@ -60,7 +85,16 @@ function mockSqlConsoleDeps(opts: {
     resolveCurrentRuntimeReadSql_ACU: resolveCurrentRuntimeReadSql,
   }));
 
-  return { executeQuery, executeMutation, getStorageProvider, resolveCurrentRuntimeReadSql };
+  return {
+    executeQuery,
+    executeMutation,
+    getStorageProvider,
+    resolveCurrentRuntimeReadSql,
+    setStorageModeSpy,
+    switchStorageModeSpy,
+    setRuntimeMode: (mode: 'native' | 'sqlite') => { runtimeMode = mode; },
+    getSettingsMode: () => settingsMode,
+  };
 }
 
 beforeEach(() => {
@@ -137,5 +171,68 @@ describe('useSqlConsole', () => {
     expect(flow.result.value.kind).toBe('error');
     expect(flow.result.value.error).toContain('SQLite 模式');
     expect(flow.history.value).toHaveLength(0);
+  });
+
+  it('存储模式异步切换期间不提前翻转 SQL 可用态，并阻止并发切换与执行 SQL', async () => {
+    let resolveSwitch!: () => void;
+    const switchPromise = new Promise<void>(resolve => { resolveSwitch = resolve; });
+    const deps = mockSqlConsoleDeps({
+      sqlite: false,
+      switchStorageModeImpl: async () => {
+        await switchPromise;
+        deps.setRuntimeMode('sqlite');
+      },
+    });
+    const { flow } = await freshFlow();
+
+    expect(flow.storageMode.value).toBe('native');
+    expect(flow.isSqliteAvailable.value).toBe(false);
+
+    const pending = flow.setStorageMode('sqlite');
+    expect(flow.busyAction.value).toBe('switch-storage');
+    expect(flow.isSqliteAvailable.value).toBe(false);
+    expect(flow.storageMode.value).toBe('native');
+    expect(flow.statusLabel.value).toBe('切换存储模式中...');
+
+    // 并发重入：切换与执行 SQL 均应被忙碌锁拦截
+    flow.sqlText.value = 'SELECT 1;';
+    await flow.setStorageMode('native');
+    await flow.executeCurrent();
+    flow.showTables();
+    expect(deps.switchStorageModeSpy).toHaveBeenCalledTimes(1);
+    expect(deps.getStorageProvider).not.toHaveBeenCalled();
+
+    resolveSwitch();
+    await pending;
+
+    expect(flow.busyAction.value).toBe('');
+    expect(flow.storageMode.value).toBe('sqlite');
+    expect(flow.isSqliteAvailable.value).toBe(true);
+  });
+
+  it('存储模式异步切换失败时保持原 SQL 可用态、回滚设置并释放忙碌锁', async () => {
+    let rejectSwitch!: (err: Error) => void;
+    const switchPromise = new Promise<void>((_resolve, reject) => { rejectSwitch = reject; });
+    const deps = mockSqlConsoleDeps({
+      sqlite: false,
+      switchStorageModeImpl: async () => {
+        await switchPromise;
+      },
+    });
+    const { flow } = await freshFlow();
+
+    const pending = flow.setStorageMode('sqlite');
+    expect(flow.busyAction.value).toBe('switch-storage');
+    expect(flow.isSqliteAvailable.value).toBe(false);
+
+    rejectSwitch(new Error('boom'));
+    await pending;
+
+    expect(deps.setStorageModeSpy).toHaveBeenNthCalledWith(1, 'sqlite');
+    expect(deps.setStorageModeSpy).toHaveBeenNthCalledWith(2, 'native');
+    expect(deps.getSettingsMode()).toBe('native');
+    expect(flow.storageMode.value).toBe('native');
+    expect(flow.isSqliteAvailable.value).toBe(false);
+    expect(flow.busyAction.value).toBe('');
   });
 });

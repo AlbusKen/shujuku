@@ -52,6 +52,7 @@ ensureTestLocalStorage();
 async function mountSqlConsolePage(opts: {
   initialStorageMode?: 'native' | 'sqlite';
   failStorageSwitch?: boolean;
+  switchStorageModeImpl?: (mode: 'native' | 'sqlite', apply: () => void) => Promise<void>;
   queryResult?: { columns: string[]; values: any[][]; rowCount: number };
   mutationResult?: { changes: number; errors: string[] };
 } = {}) {
@@ -59,8 +60,10 @@ async function mountSqlConsolePage(opts: {
   document.body.innerHTML = '';
   document.head.innerHTML = '';
 
+  const initialMode = opts.initialStorageMode ?? 'sqlite';
+  let runtimeMode: 'native' | 'sqlite' = initialMode;
   const settings: any = {
-    storageMode: opts.initialStorageMode ?? 'sqlite',
+    storageMode: initialMode,
     plotSettings: { enabled: false },
     summaryVectorIndexModeDefault: false,
     independentModules: {
@@ -91,7 +94,15 @@ async function mountSqlConsolePage(opts: {
     return { ok: true, code: 'ok', changed: true };
   });
   const switchStorageModeSpy = vi.fn(async (mode: 'native' | 'sqlite') => {
+    if (opts.switchStorageModeImpl) {
+      await opts.switchStorageModeImpl(mode, () => {
+        runtimeMode = mode;
+        settings.storageMode = mode;
+      });
+      return;
+    }
     if (opts.failStorageSwitch) throw new Error('switch failed');
+    runtimeMode = mode;
     settings.storageMode = mode;
   });
   const executeQuery = vi.fn(() => opts.queryResult ?? {
@@ -128,8 +139,8 @@ async function mountSqlConsolePage(opts: {
     };
   });
   vi.doMock('../../../src/service/table/storage-mode', () => ({
-    isSqliteMode: () => settings.storageMode === 'sqlite',
-    getCurrentStorageMode: () => settings.storageMode,
+    isSqliteMode: () => runtimeMode === 'sqlite',
+    getCurrentStorageMode: () => runtimeMode,
   }));
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({
     isStorageRuntimeReadyForSyncRead_ACU: () => true,
@@ -182,6 +193,14 @@ describe('SqlConsolePage', () => {
     expect(text).not.toContain('搜索日志内容');
     expect(page!.querySelectorAll('.acu-panel')).toHaveLength(2);
     expect(page!.querySelector('.acu-dashboard-storage-mode')).not.toBeNull();
+    // 标题与说明只由外层 AcuPanel 渲染一次，不再由 DashboardStorageModeSection 重复渲染
+    const storagePanel = page!.querySelector('#sql-console-storage-panel')!;
+    expect(storagePanel.querySelector('.acu-dashboard-storage-mode__label')).toBeNull();
+    expect(storagePanel.querySelector('.acu-dashboard-storage-mode__desc-main')).toBeNull();
+    expect((storagePanel.textContent || '').split('存储模式').length - 1).toBe(2); // 标题 1 次 + 说明文案内「选择表格数据的存储模式」1 次
+    expect((storagePanel.textContent || '').split('选择表格数据的存储模式').length - 1).toBe(1);
+    expect(storagePanel.querySelectorAll('.acu-panel__title')).toHaveLength(1);
+    expect(storagePanel.querySelector('.acu-panel__title')?.textContent?.trim()).toBe('存储模式');
     expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('SQL 控制台');
     expect(page!.querySelector('.acu-page-header')).toBeNull();
 
@@ -228,6 +247,58 @@ describe('SqlConsolePage', () => {
     const cards = Array.from(page.querySelectorAll<HTMLElement>('.acu-dashboard-storage-mode__card'));
     expect(cards.map(card => card.classList.contains('acu-dashboard-storage-mode__card--active'))).toEqual([false, true]);
     expect(document.body.textContent || '').toContain('已切换到 SQLite 模式。');
+
+    mount.__resetAcuV2MountForTests();
+  });
+
+  it('异步切换存储模式完成前不提前翻转徽章且禁用并发切换与 SQL 执行', async () => {
+    let resolveSwitch!: () => void;
+    const switchPromise = new Promise<void>(resolve => { resolveSwitch = resolve; });
+    const { mount, switchStorageModeSpy, getStorageProvider } = await mountSqlConsolePage({
+      initialStorageMode: 'native',
+      switchStorageModeImpl: async (_mode, apply) => {
+        await switchPromise;
+        apply();
+      },
+    });
+
+    const page = document.querySelector('.acu-v2-sql-console-page') as HTMLElement;
+    const sqlPanel = page.querySelector('#sql-console-panel')!;
+    const storageButtons = Array.from(
+      page.querySelectorAll<HTMLButtonElement>(
+        'div[role="radiogroup"][aria-label="存储模式"] button[role="radio"]',
+      ),
+    );
+    const textarea = page.querySelector<HTMLTextAreaElement>('textarea[aria-label="SQL 语句"]')!;
+    textarea.value = 'SELECT 1;';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 0));
+
+    const executeButton = Array.from(sqlPanel.querySelectorAll<HTMLButtonElement>('button'))
+      .find(button => button.textContent?.includes('执行'))!;
+
+    storageButtons[1].click();
+    await new Promise(r => setTimeout(r, 0));
+
+    // 切换未完成前：徽章仍为「SQL 不可用」，切换与执行按钮禁用，且重入点击不触发第二次切换
+    expect(sqlPanel.querySelector('.acu-panel__header')?.textContent || '').toContain('SQL 不可用');
+    expect(sqlPanel.querySelector('.acu-panel__header')?.textContent || '').not.toContain('SQLite 模式');
+    expect(storageButtons.every(button => button.disabled)).toBe(true);
+    expect(executeButton.disabled).toBe(true);
+    expect(page.textContent || '').toContain('切换存储模式中...');
+
+    storageButtons[0].click();
+    executeButton.click();
+    await new Promise(r => setTimeout(r, 0));
+    expect(switchStorageModeSpy).toHaveBeenCalledTimes(1);
+    expect(getStorageProvider).not.toHaveBeenCalled();
+
+    resolveSwitch();
+    await new Promise(r => setTimeout(r, 0));
+
+    expect(sqlPanel.querySelector('.acu-panel__header')?.textContent || '').toContain('SQLite 模式');
+    expect(storageButtons.every(button => !button.disabled)).toBe(true);
+    expect(executeButton.disabled).toBe(false);
 
     mount.__resetAcuV2MountForTests();
   });
