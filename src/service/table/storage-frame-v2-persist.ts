@@ -4023,7 +4023,7 @@ async function persistTableMutationLogV2Core_ACU(
   const isProgressOnly = operations.length === 0 && !hasMetadataOnlyFillEvent && hasProgress;
   // 复用定位完整存档的遍历，只取本批涉及表的最新补列记录。
   const progressKeys = options.newColumnProgress ? Object.keys(options.newColumnProgress)
-    : options.source === 'group_fill' ? filledSheetKeys : [];
+    : options.source === 'auto_fill' ? filledSheetKeys : [];
   const latestColumns = new Map<string, { index: number; columns: import('./new-column-fill').NewColumnFill_ACU[] }>();
   const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length ? (frame, index) => {
     if (!frame.newColumnProgress && !frame.checkpoint?.scheduleSummary) return;

@@ -3479,7 +3479,10 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
   const rawStatements = splitSqlStatements(cleaned).filter(statement => {
     if (_updateMode !== 'new_columns') return true;
     const tokens = tokenizeSqlMutationIdentifiers_ACU(statement);
-    return isSqlMutationKeyword_ACU(tokens[getSqlMutationActionIndex_ACU(tokens)], 'UPDATE');
+    if (!isSqlMutationKeyword_ACU(tokens[getSqlMutationActionIndex_ACU(tokens)], 'UPDATE')) return false;
+    // 未知表不能拖垮同一回复里的有效更新，也不能通过单表兜底映射到目标表。
+    const [key] = mapSqlTableNamesToSheetKeys_ACU(tableData, extractTableNamesFromStatements([statement]));
+    return !!key && (!operationOptions.targetSheetKeys || operationOptions.targetSheetKeys.includes(key));
   });
   if (rawStatements.length === 0) {
     return { success: true, modifiedKeys: [], appliedEdits: 0, workingData: JSON.parse(JSON.stringify(tableData || {})) };
@@ -3500,7 +3503,7 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
     const statements = materializeSystemRowIdsForSqlInserts_ACU(reboundStatements, snapshotCopy, undefined, {
       selectQueryRunner: (sql: string) => engine.query(sql),
     }).filter(Boolean);
-    engine.runBatch(statements);
+    const { totalChanges } = engine.runBatch(statements);
 
     const interimData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const modifiedTableNames = extractTableNamesFromStatements(statements);
@@ -3529,7 +3532,7 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
     return {
       success: true,
       modifiedKeys,
-      appliedEdits: statements.length,
+      appliedEdits: _updateMode === 'new_columns' ? totalChanges : statements.length,
       workingData,
       operations: operationBuild.operations,
       ...(lockEnforcement.reverted.length > 0 ? { revertedByLocks: lockEnforcement.reverted } : {}),

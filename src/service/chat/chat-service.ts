@@ -49,6 +49,8 @@ import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacy
 import { inspectIsolatedDataContainer_ACU } from '../table/storage-frame-v2-root';
 import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, sortHiddenSheetKeysByHideOrder_ACU } from '../table/storage-frame-v2-replay';
 import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU, getLatestFrameSheetCheckpoint_ACU } from '../table/storage-frame-v2-sheet-events';
+import { getCurrentStorageMode } from '../table/storage-mode';
+import { reconcileRevealedSheetWithTemplate_ACU } from '../template/chat-template-reconciler';
 import { assertSingleActiveFullCheckpointV2_ACU, collectCurrentTableArchiveBackups_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
 import {
     applyNativeSwipeStatePatches_ACU,
@@ -4919,7 +4921,31 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
             const isTransitionArchiveRoot = root?.archiveProvenance?.kind === 'current_table_archive'
                 && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
+            // 同层加列的 rebase 也带有本层数据。只借用其结构，数据必须取自重填范围之前。
+            const frame = isV2TagData_ACU(tag) ? tag.storageFrame : undefined;
+            const columnRebases = idx === rangeStart && !root && frame?.newColumnProgress
+                ? getFrameSheetCheckpointRecords_ACU(frame).filter(({ checkpoint: cp }) =>
+                    cp?.timeline?.kind === 'sheet_rebase' && cp.reason === 'schema_change'
+                    && targetSheetKeys.includes(cp.sheetKey) && frame.newColumnProgress?.[cp.sheetKey]?.length)
+                : [];
             const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
+            if (changed && columnRebases.length) {
+                const cleaned = getV2FrameForIsolation_ACU(msg, isolationKey);
+                const before = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+                    maxMessageIndex: rangeStart - 1, updateRuntimeState: false, backgroundFixation: 'skip',
+                });
+                if (!cleaned || !before?.data) throw new Error('手动重填无法恢复加列前的基底。');
+                const afterSeq = getMaxFrameSequence_ACU(cleaned);
+                for (const { checkpoint: cp } of columnRebases) {
+                    const base = before.data[cp.sheetKey] as Sheet_ACU;
+                    if (!base) continue;
+                    const structure = { ...cp.data, content: [cp.data.content[0]] };
+                    const { sheet } = reconcileRevealedSheetWithTemplate_ACU(base, structure, cp.sheetKey, getCurrentStorageMode());
+                    appendFrameSheetTimelineEvents_ACU(cleaned, [{
+                        ...cp, data: sheet, timeline: { kind: 'sheet_rebase', activateAtMessageIndex: idx, afterSeq },
+                    }]);
+                }
+            }
             if (isTransitionArchiveRoot && changed && root) {
                 let preRangeReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> | null = null;
                 let preRangeReplayFailed = false;
