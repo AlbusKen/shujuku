@@ -449,7 +449,7 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
   let original: {
     provider: ITableStorageProvider | null;
     data: typeof currentJsonTableData_ACU;
-    health: StorageRuntimeHealth_ACU;
+    initEpoch: number;
     scope: ChatOperationScopeSnapshot_ACU;
   } | undefined;
   try {
@@ -459,7 +459,7 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
       original ??= {
         provider: currentProvider,
         data: currentJsonTableData_ACU,
-        health: getStorageRuntimeHealth_ACU(),
+        initEpoch: initializationEpoch_ACU,
         scope: captureChatOperationScope_ACU(),
       };
       nextProvider = createProvider(mode);
@@ -543,6 +543,9 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
         status: 'degraded', expectedMode: mode, activeMode: 'native',
         failureCode: 'provider_fallback', error: e?.message || String(e),
       });
+    } else if (activeReload_ACU || (original && initializationEpoch_ACU !== original.initEpoch)) {
+      // 初始化或重载已接管运行时，旧切换不得回填表数据或改写就绪状态。
+      throw e;
     } else if (
       original?.provider
       && currentProvider === original.provider
@@ -552,9 +555,6 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
     ) {
       // 原实例仍在同一聊天中，只补回被加载清空的表，不覆盖等待期间发布的新数据。
       if (currentJsonTableData_ACU === null) _set_currentJsonTableData_ACU(original.data);
-      if (runtimeHealth.loadToken !== original.health.loadToken) {
-        setRuntimeHealth_ACU(original.health);
-      }
     } else {
       // 加载可能已清空当前表。下次写入须经过 pending 检查并重新加载，不能复用旧就绪态。
       setRuntimeHealth_ACU({

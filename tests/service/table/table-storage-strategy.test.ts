@@ -542,6 +542,52 @@ describe('table-storage-strategy', () => {
       await expect(ensureStorageProviderReady_ACU()).resolves.toBe(original);
     });
 
+    it.each(['ready', 'loading'] as const)('R10 旧切换异常晚到时不覆盖重载的 %s 状态和 JSON', async phase => {
+      const previous = currentJsonTableData_ACU;
+      onTestFinished(() => _set_currentJsonTableData_ACU(previous));
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const oldData = { mate: {}, sheet_0: { content: [['row_id'], ['1']] } };
+      const newData = { mate: {}, sheet_0: { content: [['row_id'], ['2']] } };
+      _set_currentJsonTableData_ACU(oldData);
+
+      const failSwitch = deferred_ACU();
+      nativeReloadGate = failSwitch.promise.then(() => { throw new Error('旧切换合并失败'); });
+      mockStorageMode = 'native';
+      const switching = switchStorageMode('native');
+      mockStorageMode = 'sqlite';
+      const started = deferred_ACU();
+      const release = deferred_ACU();
+      mockLoadOrCreateJsonTableFromChatHistory.mockImplementationOnce(async () => {
+        _set_currentJsonTableData_ACU(null);
+        started.resolve();
+        await release.promise;
+        _set_currentJsonTableData_ACU(newData);
+        return { loaded: true, source: 'merged', data: newData };
+      });
+      const reload = reloadStorageProvider();
+      await started.promise;
+      try {
+        if (phase === 'ready') {
+          release.resolve();
+          await reload;
+        }
+        const health = getStorageRuntimeHealth_ACU();
+        expect(health.status).toBe(phase);
+        failSwitch.resolve();
+        await expect(switching).rejects.toThrow('旧切换合并失败');
+        expect(getStorageRuntimeHealth_ACU()).toEqual(health);
+        expect(currentJsonTableData_ACU).toBe(phase === 'ready' ? newData : null);
+        expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(phase === 'ready');
+      } finally {
+        release.resolve();
+        await reload;
+      }
+      expect(currentJsonTableData_ACU).toBe(newData);
+      expect(getActiveStorageProvider()?.getCurrentData()).toEqual(newData);
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
+    });
+
     it('R9 切到 native 抛错且已懒建替换实例，ensure 重新加载', async () => {
       mockStorageMode = 'sqlite';
       await initStorageProvider();
