@@ -213,6 +213,7 @@ export function useTableTemplatePresets() {
   const chatSnapshotDiffersFromLibrary = ref(false);
 
   const isChatOverridden = computed(() => activeTemplateScope.value === 'chat');
+  const hasGlobalTemplateUpdate = ref(false);
 
   function buildChatPresetItems(
     globalNames: string[],
@@ -320,6 +321,8 @@ export function useTableTemplatePresets() {
     selectedChatPreset.value = nextSelectedChat;
     selectedChatPresetLabel.value = nextItems.find(item => item.value === nextSelectedChat)?.label || '默认预设（全局）';
     activeTemplateScope.value = activeMeta.scope === 'chat' ? 'chat' : 'global';
+    hasGlobalTemplateUpdate.value = !!activeMeta.hasGlobalTemplateUpdate;
+    if (hasGlobalTemplateUpdate.value) selectedChatPresetLabel.value = '本聊天已保存的模板';
     chatPresetItems.value = nextItems;
     chatArchiveItems.value = nextChatArchives.map((entry: TemplateArchiveEntry) => ({
       value: String(entry?.archiveKey || '').trim(),
@@ -872,6 +875,7 @@ export function useTableTemplatePresets() {
     selectedChatPreset,
     selectedChatPresetLabel,
     isChatOverridden,
+    hasGlobalTemplateUpdate,
     chatPresetItems,
     chatArchiveItems,
     runtimeTemplateItem,

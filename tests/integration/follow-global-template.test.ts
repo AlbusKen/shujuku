@@ -12,7 +12,9 @@ import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from
 import { buildCurrentTableCheckpoint_ACU, restoreTableCheckpointToLatestAi_ACU } from '../../src/service/table/table-checkpoint-transfer';
 import { executeAutoFillStagingGroups_ACU, executeCardUpdateCore_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, prepareManualCatchUpPlan_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
 import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
-import { applyTemplateSnapshotToScope_ACU, followGlobalTemplateForCurrentChat_ACU, getTemplatePreset_ACU, normalizeTemplateForPresetSave_ACU, upsertTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
+import { applyTemplateSnapshotToScope_ACU, followGlobalTemplateForCurrentChat_ACU, getTemplatePreset_ACU, normalizeTemplateForPresetSave_ACU, resolveTemplateForExport_ACU, upsertTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
+import { getEffectiveGlobalTemplateForChat_ACU } from '../../src/service/template/chat-scope/chat-scope-global-template';
+import { getActiveTemplatePresetMeta_ACU } from '../../src/service/template/template-preset-service';
 import {
   ensureChatSheetGuideSeeded_ACU, getChatSheetGuideDataForIsolationKey_ACU, getCurrentChatTemplateScopeState_ACU,
   getSortedSheetKeys_ACU, getTemplateSheetKeys_ACU, migrateLegacyTemplateScopeForCurrentChat_ACU, setChatSheetGuideDataForIsolationKey_ACU,
@@ -202,7 +204,7 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     const loaded = await reloadStorageProvider();
     expect(loaded.ok, loaded.error).toBe(true);
     if (auto) {
-      const plan = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1 }, '');
+      const plan = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1, updateBatchSize: 10 }, '');
       expect(plan.tablesToUpdate.map(entry => entry.sheetKey)).toContain(key);
       const groups = Object.entries(plan.updateGroups).map(([groupKey, group]) => ({ ...group, key: groupKey, requestOptions: null }));
       const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: plan.boundary });
@@ -275,7 +277,8 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     await apply(template(), 'chat');
     delete host.chat[0][CHAT_SCOPED_CONFIG_FIELD_ACU];
     expect(reload()).toBe('chat_override');
-    expect(getCurrentChatTemplateScopeState_ACU()?.source).toBe('legacy_frozen');
+    expect(migrateLegacyTemplateScopeForCurrentChat_ACU({ readOnly: true })?.source).toBe('legacy_frozen');
+    expect(host.chat[0][CHAT_SCOPED_CONFIG_FIELD_ACU]).toBeUndefined();
     expect(reload()).toBe('chat_override');
     await refresh();
     expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true });
@@ -360,20 +363,26 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
       reload(id, chat);
       const guide = getChatSheetGuideDataForIsolationKey_ACU('')!;
       expect(keys(guide)).toEqual([key]);
-      expect(guide[key][CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU]).toEqual([['1', '模板', '种子']]);
+      expect(guide[key][CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU] ?? []).toEqual([]);
+      expect(template()[key].content.slice(1)).toEqual([]);
       expect((await replay())[key].content.slice(1)).toEqual([['1', id, '原始']]);
     }
   });
 
-  it('12 另一聊天更新全局，返回后按新结构沿用原键', async () => {
+  it('12 另一聊天更新全局，主动跟随后才更新参数，沿用原键', async () => {
     const key = await follow();
+    const original = template()[key].updateConfig;
     const first = host.chat;
     const other = await init('乙');
     const target = rekey(template(), other, globalKey);
     target[globalKey].updateConfig = { ...target[globalKey].updateConfig, updateFrequency: 7 };
     await apply(target);
-    reload('甲', first);
+    await project(first);
+    expect(template()[key].updateConfig).toEqual(original);
+    expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true });
+    await project(host.chat);
     expect(template()[key].updateConfig.updateFrequency).toBe(7);
+    await expectAlreadyFollowing();
     expect((await replay())[key].content.slice(1)).toEqual([['1', '甲', '原始']]);
   });
 
@@ -407,10 +416,28 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     return data!;
   }
 
-  it('跨聊天新增表仅投影，返回和反复重载不写入聊天', async () => {
+  async function expectAlreadyFollowing() {
+    const before = JSON.stringify(host.chat);
+    expect(getActiveTemplatePresetMeta_ACU().hasGlobalTemplateUpdate).toBe(false);
+    host.save.mockClear();
+    vi.mocked(saveChatToHostStrict_ACU).mockClear();
+    expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true, alreadyFollowing: true });
+    expect(JSON.stringify(host.chat)).toBe(before);
+    expect(host.save).not.toHaveBeenCalled();
+    expect(saveChatToHostStrict_ACU).not.toHaveBeenCalled();
+  }
+
+  it('跨聊天新增表不投影，返回和反复重载不写入聊天，自动和追平只填原表', async () => {
     const { key, first, added } = await switchElsewhere();
     const data = await project(first);
-    expect(data[added].name).toBe('新增');
+    expect(keys(data)).toEqual([key]);
+    expect(keys(template())).toEqual([key]);
+    expect(getActiveTemplatePresetMeta_ACU().hasGlobalTemplateUpdate).toBe(true);
+    expect(data[key].content.slice(1)).toEqual([['1', '甲', '原始'], ['2', '填写', '行2']]);
+    expect(template()[key].updateConfig).toEqual(slot().data[key].updateConfig);
+    const auto = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1 }, '');
+    expect(auto.tablesToUpdate.map(t => [t.sheetKey, t.allIndices])).toEqual([[key, [2, 3, 4, 5]]]);
+    expect((await prepareManualCatchUpPlan_ACU([key])).plan?.waves.flatMap(w => w.messageIndices)).toEqual([2, 3, 4, 5]);
     expect((await replay())[added]).toBeUndefined();
     expect(history(key).lastCompletedAiFloor).toBe(2);
     await project(host.chat);
@@ -422,15 +449,26 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     await project([...first, { is_user: false, mes: '楼层 7' }]);
     expect(JSON.stringify(host.chat)).toBe(returnedAtSix);
     expect(history(key).lastCompletedAiFloor).toBe(2);
+    await fill(key, 3, true);
+    await fill(key, 4, false);
+    expect(keys(await replay())).toEqual([key]);
   });
 
   it.each(['自动', '追平'])('跨聊天新增表首次%s写入后，重载保留引入记录和填写进度', async entry => {
     const { key, first, added } = await switchElsewhere();
     runtime.settings_ACU.manualUpdateBatchSize = 10;
-    await project(first);
+    const before = await project(first);
+    expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true });
+    expect(history(added).lastCompletedAiFloor).toBe(6);
+    const followed = await project(host.chat);
+    expect(followed[added].name).toBe('新增');
+    expect(followed[key].content).toEqual(before[key].content);
+    expect(history(key).lastCompletedAiFloor).toBe(2);
+    await expectAlreadyFollowing();
     advance(9);
     const data = await project(host.chat);
     const auto = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1 }, '');
+    expect(auto.tablesToUpdate.map(t => [t.sheetKey, t.allIndices])).toEqual([[added, [6, 7, 8]]]);
     const ddl = data[added].sourceData.ddl;
     const statement = mode === 'sqlite'
       ? `INSERT INTO ${parseDDLTableName(ddl)} (${parseDDLColumnNames(ddl).join(', ')}) VALUES (1, '新增', '完成');`
@@ -455,6 +493,130 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     })).toBe(true);
   });
 
+  it('全局缺表时仅在跟随后隐藏，恢复后原行和进度都在', async () => {
+    const key = await follow();
+    await fill(key, 2, true);
+    const store = useVisualizerStore();
+    store.loadSnapshot(JSON.parse(host.template));
+    useVisualizerData().addSheet('常驻');
+    await apply(store.tempData);
+    const both = host.template;
+    const reduced = JSON.parse(both);
+    delete reduced[globalKey];
+    host.template = JSON.stringify(reduced);
+    const before = await project(host.chat);
+    expect(keys(template())).toContain(key);
+    expect(history(key).lastCompletedAiFloor).toBe(2);
+    expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true });
+    expect((await project(host.chat))[key]).toBeUndefined();
+    await expectAlreadyFollowing();
+    host.template = both;
+    expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true });
+    expect((await project(host.chat))[key].content).toEqual(before[key].content);
+    expect(history(key).lastCompletedAiFloor).toBe(2);
+  });
+
+  it('同名异键且仅种子不同视为一致，改列后跟随一次即可', async () => {
+    const key = await follow();
+    const target = JSON.parse(host.template);
+    target[globalKey].content.push(['1', '全局', '种子']);
+    host.template = JSON.stringify(target);
+    await project(host.chat);
+    await expectAlreadyFollowing();
+    const original = template()[key].content;
+    const store = useVisualizerStore();
+    store.loadSnapshot(target);
+    useVisualizerConfigEditing().addColumn('备注');
+    host.template = JSON.stringify(store.tempData);
+    await project(host.chat);
+    expect(template()[key].content).toEqual(original);
+    expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true });
+    await project(host.chat);
+    expect(template()[key].content[0]).toContain('备注');
+    await expectAlreadyFollowing();
+  });
+
+  it.each(['聊天', '全局'])('当前聊天编辑器保存单表参数到%s立即生效且重载保持', async target => {
+    const key = await follow();
+    await refresh();
+    expect(await useVisualizerData().loadFromCurrentContext()).toBe(true);
+    useVisualizerConfigEditing().updateUpdateConfig('updateFrequency', 7);
+    const save = useVisualizerSave({ requestGlobalPresetName: async () => '修改参数', confirmOverwriteGlobalPreset: async () => true });
+    expect(await (target === '全局' ? save.saveTemplateToGlobal() : save.saveTemplateToCurrentChat())).toBe(true);
+    expect(template()[key].updateConfig.updateFrequency).toBe(7);
+    reload();
+    expect(template()[key].updateConfig.updateFrequency).toBe(7);
+  });
+
+  it('只有开场白时选过全局模板仍使用最新全局', async () => {
+    const key = await init();
+    const original = template();
+    reload('开场', [{ is_user: false, mes: '开场白' }]);
+    await apply(original);
+    host.template = JSON.stringify(rekey(original, key, globalKey));
+    const before = JSON.stringify(host.chat);
+    expect(reload()).toBe('inherit_global');
+    expect(keys(template())).toEqual([globalKey]);
+    expect(JSON.stringify(host.chat)).toBe(before);
+  });
+
+  it('开场白使用最新模板，普通首次填表保留指导和进度', async () => {
+    const original = await init();
+    const key = 'sheet_a';
+    const global = rekey(JSON.parse(host.template), original, key);
+    host.template = JSON.stringify(global);
+    reload('新', [{ is_user: false, mes: '开场白' }]);
+    expect(keys(template())).toEqual([key]);
+    expect(slot()).toBeUndefined();
+    expect(history(key).lastCompletedAiFloor).toBe(0);
+    runtime._set_currentJsonTableData_ACU(template());
+    const auto = buildAutoUpdatePlan_ACU(host.chat, template(), { autoUpdateFrequency: 1 }, '');
+    expect(auto.tablesToUpdate[0].allIndices).toEqual([0]);
+    host.respond.mockResolvedValue(`<tableEdit><!--\n${mode === 'sqlite'
+      ? `INSERT INTO ${parseDDLTableName(global[key].sourceData.ddl)} (${parseDDLColumnNames(global[key].sourceData.ddl).join(', ')}) VALUES (1, '填写', '行1');`
+      : 'insertRow(0, {"0":"填写","1":"行1"})'}\n--></tableEdit>`);
+    expect((await reloadStorageProvider()).ok).toBe(true);
+    const groups = Object.entries(auto.updateGroups).map(([groupKey, group]) => ({ ...group, key: groupKey, requestOptions: null }));
+    const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: auto.boundary });
+    expect(result.success, result.error).toBe(true);
+    expect(slot()).toMatchObject({ templateScopeMode: 'inherit_global', reason: 'first_fill' });
+    expect(keys(slot().data)).toEqual([key]);
+    host.template = JSON.stringify(rekey(global, key, globalKey));
+    await project(host.chat);
+    expect(keys(template())).toEqual([key]);
+    expect(history(key).lastCompletedAiFloor).toBe(1);
+    await fill(key, 2, true);
+  });
+
+  it.each(['无指导', '旧标记', '缺标记'])('已有表格%s，返回只读使用历史结构', async kind => {
+    const key = await follow();
+    await fill(key, 2, true);
+    if (kind === '无指导') delete host.chat[0][CHAT_SHEET_GUIDE_FIELD_ACU];
+    else if (kind === '旧标记') slot().reason = 'visualizer_v2_save';
+    else delete slot().templateScopeMode;
+    const global = JSON.parse(host.template);
+    global[globalKey].updateConfig.updateFrequency = 7;
+    host.template = JSON.stringify(global);
+    const before = JSON.stringify(host.chat);
+    expect(reload()).toBe(kind === '缺标记' ? 'chat_override' : 'inherit_global');
+    await refresh();
+    expect(keys(template())).toEqual([key]);
+    expect(template()[key].updateConfig.updateFrequency).not.toBe(7);
+    expect(keys(getChatSheetGuideDataForIsolationKey_ACU(''))).toEqual([key]);
+    expect(JSON.stringify(host.chat)).toBe(before);
+    expect(history(key).lastCompletedAiFloor).toBe(2);
+    await fill(key, 3, false);
+  });
+
+  it('有效模板返回值不能改到保存的指导表', async () => {
+    const key = await follow();
+    const before = JSON.stringify(host.chat);
+    const effective = getEffectiveGlobalTemplateForChat_ACU({ templateObj: JSON.parse(host.template), templateStr: host.template });
+    effective!.templateObj[key].sourceData.note = '篡改';
+    effective!.templateObj[key].content[0][1] = '篡改';
+    expect(JSON.stringify(host.chat)).toBe(before);
+  });
+
   it('13 旧版编辑器 inherit_global 与 V1 历史继续冻结', async () => {
     await init();
     const independentData = await replay();
@@ -473,7 +635,7 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
       expect(slot().data[key].sourceData.note).toBe(reason);
       expect(slot().reason).toBe('template_scope_follow_global');
       expect(reload()).toBe('inherit_global');
-      expect(template()[key].sourceData.note).not.toBe(reason);
+      expect(template()[key].sourceData.note).toBe(reason);
     }
   });
 
@@ -485,10 +647,12 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
   });
 
   it('16 另存预设用原始全局键', async () => {
-    await follow();
+    const { first, added } = await switchElsewhere();
+    await project(first);
     const saved = normalizeTemplateForPresetSave_ACU()!;
     expect(upsertTemplatePreset_ACU('另存', saved.templateStr)).toBe(true);
-    expect(keys(JSON.parse(getTemplatePreset_ACU('另存')!.templateStr))).toEqual([globalKey]);
+    expect(keys(JSON.parse(getTemplatePreset_ACU('另存')!.templateStr))).toEqual([globalKey, added]);
+    expect(keys(resolveTemplateForExport_ACU('global')!.jsonData)).toEqual([globalKey, added]);
   });
 
   it('导入 checkpoint 先恢复独立模板再写指引', async () => {
@@ -530,7 +694,10 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     added.name = '新表';
     global[key] = added;
     host.template = JSON.stringify(global);
-    reload();
+    await project(host.chat);
+    expect(keys(template())).toEqual([key]);
+    expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true });
+    await project(host.chat);
     const actual = template();
     expect(keys(actual)).toHaveLength(2);
     expect(actual[key].name).toBe('A');
@@ -553,6 +720,9 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     host.template = JSON.stringify(global);
     for (const [id, chat, expected] of [['甲', first, key], ['乙', second, other], ['甲', first, key]] as const) {
       reload(id, chat);
+      await refresh();
+      expect(template()[expected].name).toBe('A');
+      expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true });
       const guide = await ensureChatSheetGuideSeeded_ACU({ force: true });
       expect(keys(guide)).toEqual([expected]);
       expect(guide![expected].name).toBe('改名');

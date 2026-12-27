@@ -28,8 +28,10 @@ import {
     validateImportedTemplateObject_ACU,
 } from './template-import-validator';
 import { prepareStableSheetIdentities_ACU } from '../../shared/sheet-identity';
-import { FOLLOW_GLOBAL_REASON_ACU, GLOBAL_SWITCH_REASON_ACU, peekExplicitGlobalGuide_ACU } from './chat-scope/chat-scope-global';
+import { FOLLOW_GLOBAL_REASON_ACU, GLOBAL_SWITCH_REASON_ACU } from './chat-scope/chat-scope-global';
 import { redirectSheetKeysInData_ACU } from '../../shared/sheet-identity-merge';
+import { parseDDLTableName, projectSheetHeadersToVisibleColumns_ACU, rebindCreateTableName_ACU } from '../../shared/ddl-utils';
+import { getEffectiveGlobalTemplateForChat_ACU } from './chat-scope/chat-scope-global-template';
 import { reconcileChatTemplate_ACU } from './chat-template-reconciler';
 import { commitCurrentFloorTemplateChanges_ACU, commitCurrentFloorTemplateScopeOnly_ACU, isHistoryBlockEligibleForCurrentTableArchive_ACU, type V2HistoryBlockDetail_ACU } from '../table/storage-frame-v2-persist';
 import { deriveSheetLifecycleFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU, V2ReplayAbortedError_ACU } from '../table/storage-frame-v2-replay';
@@ -221,7 +223,7 @@ export function getTemplatePresetDisplayName_ACU(presetName: string) {
 
 export function resolveActiveTemplatePresetName_ACU({ fallbackToGlobal = true, isolationKey = getCurrentIsolationKey_ACU() } = {}) {
     const normalizedKey = String(isolationKey ?? '');
-    const chatScopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey: normalizedKey });
+    const chatScopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey, readOnly: true }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey: normalizedKey, readOnly: true });
     const mode = normalizeTemplateScopeMode_ACU(chatScopeState?.mode);
 
     // chat_override / preset_link 一旦存在就拥有名称解析权：空 presetName 并不表示
@@ -235,9 +237,27 @@ export function resolveActiveTemplatePresetName_ACU({ fallbackToGlobal = true, i
     return getCurrentTemplatePresetName_ACU(settings_ACU, { requireExisting: false });
 }
 
+// 对比协调可见的结构及配置。保留的旧种子、历史身份及物理列名并非待更新项。
+function hasGlobalTemplateUpdate_ACU(isolationKey: string, historical?: Record<string, any>, global = getGlobalTemplateSnapshotForCurrentProfile_ACU()) {
+    if (!global?.templateObj) return false;
+    const chat = historical ?? getEffectiveGlobalTemplateForChat_ACU(global, { isolationKey })?.templateObj;
+    if (!chat || chat === global.templateObj) return false;
+    const comparable = (data: Record<string, any>) => {
+        const guide = buildChatSheetGuideDataFromData_ACU(data);
+        const sheets = Object.keys(guide).filter(key => key.startsWith('sheet_')).map(key => {
+            const sheet = guide[key];
+            const { ddl, tableAliases, hiddenPhysicalColumns, columnAliases, ...source } = sheet.sourceData;
+            return [sheet.name, sheet.orderNo, projectSheetHeadersToVisibleColumns_ACU(sheet), source, sheet.updateConfig, sheet.exportConfig];
+        });
+        return JSON.stringify([guide.mate, sheets], (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+            ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value);
+    };
+    return comparable(chat) !== comparable(global.templateObj);
+}
+
 export function getActiveTemplatePresetMeta_ACU({ isolationKey = getCurrentIsolationKey_ACU() } = {}) {
     const normalizedKey = String(isolationKey ?? '');
-    const chatScopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey: normalizedKey });
+    const chatScopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey, readOnly: true }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey: normalizedKey, readOnly: true });
     const normalizedMode = normalizeTemplateScopeMode_ACU(chatScopeState?.mode);
     const effectivePresetName = normalizeTemplatePresetSelectionValue_ACU(
         resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey: normalizedKey }),
@@ -249,6 +269,7 @@ export function getActiveTemplatePresetMeta_ACU({ isolationKey = getCurrentIsola
         mode: normalizedMode,
         scope,
         scopeLabel: scope === 'chat' ? '当前聊天' : '全局',
+        hasGlobalTemplateUpdate: scope === 'global' && hasGlobalTemplateUpdate_ACU(normalizedKey, chatScopeState?.guideData),
     };
 }
 
@@ -269,9 +290,7 @@ export function normalizeTemplateOperationScope_ACU(scope: string) {
 }
 
 export function normalizeTemplateForPresetSave_ACU() {
-    const obj = peekExplicitGlobalGuide_ACU()
-        ? getGlobalTemplateSnapshotForCurrentProfile_ACU()?.templateObj
-        : parseTableTemplateJson_ACU({ stripSeedRows: false });
+    const obj = getGlobalTemplateSnapshotForCurrentProfile_ACU()?.templateObj;
     if (!obj || typeof obj !== 'object') return null;
     try {
         const sheetKeys = Object.keys(obj).filter(k => k.startsWith('sheet_'));
@@ -612,9 +631,10 @@ async function flipCurrentChatScopeToInheritGlobal_ACU(reason: typeof FOLLOW_GLO
 export function doesGlobalTemplateSwitchAffectCurrentChat_ACU(
     chat: any[] | null | undefined = getChatArray_ACU(),
 ): boolean {
-    return Array.isArray(chat)
-        && chat.length > 0
-        && !getCurrentChatTemplateScopeState_ACU({ chat });
+    if (!Array.isArray(chat) || !chat.length) return false;
+    const state = getCurrentChatTemplateScopeState_ACU({ chat, readOnly: true })
+        || migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, readOnly: true });
+    return !state || state.mode === 'inherit_global';
 }
 
 /**
@@ -1492,12 +1512,17 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         // - replace/merge：模板数据已物化进 candidateData/checkpoint，guide 只做视图投影，
         //   不得把模板数据再次写入 seedRows（否则 SQLite reseed 会重复 INSERT 同一 UNIQUE 键）。
         // - seed：模板数据保留在 guide seedRows，作为待初始化的种子数据。
+        // 种子按协调结果归属，不按模板原键（可能已被另一张表占用）查找。
+        const seedSource: Record<string, any> = {};
+        for (const { templateSheetKey, resolvedSheetKey } of plan.audit) {
+            if (templateSheetKey && resolvedSheetKey) seedSource[resolvedSheetKey] = targetTemplateData[templateSheetKey];
+        }
         const guideData = buildChatSheetGuideDataFromData_ACU(plan.candidateData, {
             preserveSeedRowsFromGuideData:
                 effectiveDataMode === 'seed' && !pristineChat
                     ? getChatSheetGuideDataForIsolationKey_ACU(isolationKey)
                     : null,
-            seedRowsFromTemplateObj: effectiveDataMode === 'seed' ? targetTemplateData : null,
+            seedRowsFromTemplateObj: effectiveDataMode === 'seed' ? (pristineChat ? targetTemplateData : seedSource) : null,
         });
         if (!guideData) {
             return {
@@ -1514,6 +1539,14 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
                     ? '原聊天的新存档已保存，但期间已切换聊天，已停止模板切换（未写入当前聊天）。'
                     : '目标聊天已切换，已取消模板提交。',
             };
+        }
+        // native 不改写原始 DDL；新表换键后指导表也必须指向新身份。
+        for (const { templateSheetKey, resolvedSheetKey, match } of plan.audit) {
+            if (match !== 'introduced' || !templateSheetKey || templateSheetKey === resolvedSheetKey) continue;
+            const source = guideData[resolvedSheetKey]?.sourceData;
+            if (source?.ddl && parseDDLTableName(source.ddl) === templateSheetKey) {
+                source.ddl = rebindCreateTableName_ACU(source.ddl, resolvedSheetKey);
+            }
         }
         const hasStructuralChanges = plan.sheetChanges.length > 0 || plan.deletedSheetKeys.length > 0;
         if (pristineChat) {
@@ -1833,11 +1866,11 @@ export async function followGlobalTemplateForCurrentChat_ACU({
     const globalPresetName = normalizeTemplatePresetSelectionValue_ACU(
         getCurrentTemplatePresetName_ACU(settings_ACU, { requireExisting: false }),
     );
-    const scopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey });
-    if (!scopeState) {
+    const scopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey, readOnly: true }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey, readOnly: true });
+    const globalSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
+    if (scopeState?.mode !== 'chat_override' && scopeState?.mode !== 'preset_link' && !hasGlobalTemplateUpdate_ACU(isolationKey, scopeState?.guideData, globalSnapshot)) {
         return { saved: true, alreadyFollowing: true, mode: 'inherit_global' as const, presetName: globalPresetName };
     }
-    const globalSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
     if (!globalSnapshot?.templateStr || !globalSnapshot?.templateObj) {
         return { saved: false, error: '无法解析当前全局模板，已取消跟随全局。' };
     }
@@ -1928,10 +1961,10 @@ export function resolveTemplateForExport_ACU(
         }
     } else {
         // chat scope
-        const chatScopeState = getCurrentChatTemplateScopeState_ACU() || migrateLegacyTemplateScopeForCurrentChat_ACU();
+        const chatScopeState = getCurrentChatTemplateScopeState_ACU({ readOnly: true }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ readOnly: true });
         const effectivePresetName = normalizeTemplatePresetSelectionValue_ACU(resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true }));
         let chatSnapshot = null as ReturnType<typeof sanitizeTemplateSnapshotForChat_ACU> | null;
-        if (chatScopeState?.mode === 'chat_override' && chatScopeState?.templateStr) {
+        if (chatScopeState?.templateStr) {
             chatSnapshot = sanitizeTemplateSnapshotForChat_ACU(chatScopeState.templateStr);
         } else if (chatScopeState?.mode === 'preset_link') {
             const linkedPresetName = normalizeTemplatePresetSelectionValue_ACU(chatScopeState.presetName || '');
@@ -1939,7 +1972,7 @@ export function resolveTemplateForExport_ACU(
                 ? sanitizeTemplateSnapshotForChat_ACU(getTemplatePreset_ACU(linkedPresetName)?.templateStr || null)
                 : getDefaultTemplateSnapshot_ACU();
         } else {
-            chatSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
+            chatSnapshot = getEffectiveGlobalTemplateForChat_ACU(getGlobalTemplateSnapshotForCurrentProfile_ACU());
         }
         if (chatSnapshot?.templateObj && typeof chatSnapshot.templateObj === 'object') {
             jsonData = JSON.parse(JSON.stringify(chatSnapshot.templateObj));

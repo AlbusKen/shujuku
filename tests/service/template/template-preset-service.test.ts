@@ -377,15 +377,16 @@ describe('getActiveTemplatePresetMeta_ACU', () => {
 // ═══ normalizeTemplateForPresetSave_ACU ═══
 describe('normalizeTemplateForPresetSave_ACU', () => {
   it('正常模板返回 templateObj 和 templateStr', () => {
-    vi.mocked(parseTableTemplateJson_ACU).mockReturnValueOnce({ sheet_0: { name: '表' }, mate: { type: 'chatSheets' } });
+    const templateObj = { sheet_0: { name: '表' }, mate: { type: 'chatSheets' } };
+    vi.mocked(getGlobalTemplateSnapshotForCurrentProfile_ACU).mockReturnValueOnce({ templateObj, templateStr: JSON.stringify(templateObj) });
     const result = normalizeTemplateForPresetSave_ACU();
     expect(result).not.toBeNull();
     expect(result!.templateObj).not.toBeNull();
     expect(result!.templateObj).toHaveProperty('sheet_0');
     expect(result!.templateStr).toContain('sheet_0');
   });
-  it('parseTableTemplateJson 返回 null 时返回 null', () => {
-    vi.mocked(parseTableTemplateJson_ACU).mockReturnValueOnce(null);
+  it('原始全局模板返回 null 时返回 null，不使用聊天模板', () => {
+    vi.mocked(getGlobalTemplateSnapshotForCurrentProfile_ACU).mockReturnValueOnce(null);
     expect(normalizeTemplateForPresetSave_ACU()).toBeNull();
   });
 });

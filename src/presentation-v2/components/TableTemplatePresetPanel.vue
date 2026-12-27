@@ -15,7 +15,7 @@
       <template v-if="templates.selectedGlobalPreset.value"> · 全局默认: <strong class="acu-text__value">{{ templates.selectedGlobalPreset.value }}</strong></template>
       <template v-else> · 全局默认: <strong class="acu-text__value">默认预设</strong></template>
       <AcuBadge :variant="templates.isChatOverridden.value ? 'accent' : 'neutral'">
-        {{ templates.isChatOverridden.value ? '已覆盖' : '跟随全局' }}
+        {{ templates.isChatOverridden.value ? '已覆盖' : templates.hasGlobalTemplateUpdate.value ? '全局模板有更新，本聊天尚未更新' : '已跟随全局' }}
       </AcuBadge>
     </AcuText>
 
@@ -51,9 +51,9 @@
         @click="templates.restoreArchivedChatTemplate"
       />
       <AcuIconButton
-        v-if="templates.isChatOverridden.value"
+        v-if="templates.isChatOverridden.value || templates.hasGlobalTemplateUpdate.value"
         icon="fa-solid fa-link-slash"
-        title="跟随全局（清除聊天覆盖）"
+        :title="templates.isChatOverridden.value ? '跟随全局（清除聊天覆盖）' : '跟随全局（全局模板有更新，本聊天尚未更新）'"
         :disabled="templates.busy.value || management.busy.value"
         @click="templates.followGlobalTemplate"
       />

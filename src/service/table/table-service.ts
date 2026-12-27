@@ -318,11 +318,11 @@ async function persistTablesToChatMessageWithLockOption_ACU(
       : (trackAsUpdate ? metadataOnlyUpdateGroupKeys : []);
 
     try {
-      const existingGuide = getChatSheetGuideDataForIsolationKey_ACU(currentIsolationKey);
-      if (!options.chatView && (!existingGuide || !Object.keys(existingGuide).some(k => k.startsWith('sheet_')))) {
+      if (!options.chatView && strategy.mode === 'empty') {
+        const existingGuide = getChatSheetGuideDataForIsolationKey_ACU(currentIsolationKey);
         const templateObjForSeed = parseTableTemplateJson_ACU({ stripSeedRows: false });
         const guideData = buildChatSheetGuideDataFromData_ACU(effectiveTableData, {
-          preserveSeedRowsFromGuideData: null,
+          preserveSeedRowsFromGuideData: existingGuide,
           seedRowsFromTemplateObj: templateObjForSeed,
         });
         if (guideData && Object.keys(guideData).some(k => k.startsWith('sheet_'))) {
