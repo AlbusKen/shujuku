@@ -13,9 +13,13 @@
  *
  * 新 UI 自有持久化，物理隔离于 settings_ACU。
  */
-import { defineStore } from 'pinia';
+import { defineStore, getActivePinia } from 'pinia';
 import { applyLegacyUiMenuVisibility } from '../../shared/legacy-ui-menu-entry';
 import { setApiLogEnabled as applyApiLogEnabled, setWarnLogEnabled as applyWarnLogEnabled } from '../../shared/log-buffer';
+import {
+  readIndependentModulesState_ACU,
+  registerDeveloperFlagMirror_ACU,
+} from '../../service/settings/independent-modules-service';
 import { readSection, writeSection } from './persistence';
 
 const SECTION_KEY = 'devOptions';
@@ -67,14 +71,53 @@ function persist(state: DevOptionsState): void {
   });
 }
 
+function resolveAuthoritativeDeveloperFlag(fallback: boolean): { overridden: boolean; value: boolean } {
+  const read = readIndependentModulesState_ACU();
+  if (read.ok === false) {
+    return { overridden: true, value: false };
+  }
+  if (read.exists) {
+    return { overridden: true, value: read.config.enabled.developer };
+  }
+  return { overridden: false, value: fallback };
+}
+
+function syncDeveloperMirrorFromService(enabled: boolean): void {
+  const next = Boolean(enabled);
+  if (getActivePinia()) {
+    const store = useDevOptionsStore();
+    store.applyDeveloperOptionsMirror(next);
+    return;
+  }
+  const current = loadFromStorage();
+  if (current.developerOptionsEnabled !== next) {
+    persist({ ...current, developerOptionsEnabled: next });
+  }
+}
+
+registerDeveloperFlagMirror_ACU(syncDeveloperMirrorFromService);
+
 export const useDevOptionsStore = defineStore('acu-v2-dev-options', {
   state: (): DevOptionsState => {
+    registerDeveloperFlagMirror_ACU(syncDeveloperMirrorFromService);
     const state = loadFromStorage();
+    const authoritative = resolveAuthoritativeDeveloperFlag(state.developerOptionsEnabled);
+    if (authoritative.overridden && state.developerOptionsEnabled !== authoritative.value) {
+      state.developerOptionsEnabled = authoritative.value;
+      persist(state);
+    }
     applyWarnLogEnabled(state.warnLogEnabled);
     applyApiLogEnabled(state.apiLogEnabled);
     return state;
   },
   actions: {
+    applyDeveloperOptionsMirror(enabled: boolean): void {
+      const next = !!enabled;
+      if (this.developerOptionsEnabled !== next) {
+        this.developerOptionsEnabled = next;
+      }
+      persist(this.$state);
+    },
     setDeveloperOptionsEnabled(enabled: boolean): void {
       this.developerOptionsEnabled = !!enabled;
       persist(this.$state);
@@ -104,12 +147,18 @@ export const useDevOptionsStore = defineStore('acu-v2-dev-options', {
     },
     refresh(): void {
       const next = loadFromStorage();
-      this.developerOptionsEnabled = next.developerOptionsEnabled;
+      const authoritative = resolveAuthoritativeDeveloperFlag(next.developerOptionsEnabled);
+      this.developerOptionsEnabled = authoritative.overridden
+        ? authoritative.value
+        : next.developerOptionsEnabled;
       this.plotAdvanced = next.plotAdvanced;
       this.vectorIndexAdvanced = next.vectorIndexAdvanced;
       this.legacyUiMenuVisible = next.legacyUiMenuVisible;
       this.warnLogEnabled = next.warnLogEnabled;
       this.apiLogEnabled = next.apiLogEnabled;
+      if (authoritative.overridden && next.developerOptionsEnabled !== authoritative.value) {
+        persist(this.$state);
+      }
       applyLegacyUiMenuVisibility(this.legacyUiMenuVisible);
       applyWarnLogEnabled(this.warnLogEnabled);
       applyApiLogEnabled(this.apiLogEnabled);
