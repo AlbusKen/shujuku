@@ -566,7 +566,7 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
     assertCurrentSqlWriteProvider_ACU(provider);
     assertExpectedCommitScope_ACU(options, 'SQL 应用前');
     const runtimeData = (workingData || currentJsonTableData_ACU) as TableDataObject_ACU | null;
-    const runtimeSql = runtimeData
+    const runtimeSql = runtimeData && !provider.executeMutationRecoverable_ACU
       ? rebindSqlMutationIdentifiers_ACU([options.sql], runtimeData)[0]
       : options.sql;
     const recoveryOptions = { expectedChatKey: options.chatKey, expectedIsolationKey: options.isolationKey };

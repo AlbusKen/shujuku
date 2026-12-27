@@ -537,7 +537,18 @@ export class SqliteEngine {
     this._lastWasmCrash = null;
 
     // 统一走单一运行时初始化入口（并发安全 + 失败可重试，见 initializeRuntime）
-    const entry = await this.initializeRuntime();
+    this.openEmptyDatabase(await this.initializeRuntime());
+  }
+
+  /** 在同步事务中用同一已就绪的 WASM 运行时验证候选库，不跨 await 暴露未提交数据。 */
+  createSibling(): SqliteEngine {
+    this._ensureDb();
+    const sibling = new SqliteEngine();
+    sibling.openEmptyDatabase(this.runtimeEntry!);
+    return sibling;
+  }
+
+  private openEmptyDatabase(entry: SharedSqlJsRuntimeEntry_ACU): void {
     this.runtimeEntry = entry;
     this.sqlJs = entry.runtime;
 
@@ -703,6 +714,7 @@ export class SqliteEngine {
     statements: string[],
     paramsList: (SqlJsBindParams | undefined)[] | undefined,
     finalize: () => T,
+    prepare?: (statements: string[]) => string[],
   ): BatchResult<T> {
     this._ensureDb();
     if (statements.length === 0) {
@@ -714,6 +726,7 @@ export class SqliteEngine {
     let totalChanges = 0;
     try {
       this.db!.run('BEGIN TRANSACTION;');
+      if (prepare) statements = prepare(statements);
       for (let i = 0; i < statements.length; i++) {
         const stmt = statements[i].trim();
         if (!stmt) continue;

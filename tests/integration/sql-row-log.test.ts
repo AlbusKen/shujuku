@@ -15,16 +15,11 @@ vi.mock('../../src/shared/host-api', async importOriginal => ({
 }));
 vi.mock('../../src/data/gateways/chat-gateway', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/data/gateways/chat-gateway')>(),
-  getChatArray_ACU: () => host.chat, getChatLength_ACU: () => host.chat.length,
   saveChatToHost_ACU: host.save, saveChatToHostCoalesced_ACU: host.save, saveChatToHostStrict_ACU: host.save,
 }));
 vi.mock('../../src/data/repositories/profile-repo', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/data/repositories/profile-repo')>(),
   readProfileTemplateFromStorage_ACU: () => host.template,
-}));
-vi.mock('../../src/data/storage/chat-history', async importOriginal => ({
-  ...await importOriginal<typeof import('../../src/data/storage/chat-history')>(),
-  getActiveChatStorageIdentity_ACU: () => host.id,
 }));
 vi.mock('../../src/service/worldbook/pipeline', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/service/worldbook/pipeline')>(),
@@ -43,6 +38,8 @@ import { applyParameterizedSqlMutationToTableDataSnapshot_ACU, applySqlEditsToTa
 import { createTableCrudApi } from '../../src/presentation/bootstrap/api-groups/table-crud-api';
 import { createSqlApi } from '../../src/presentation/bootstrap/api-groups/sql-api';
 import { useSqlConsole } from '../../src/presentation-v2/composables/useSqlConsole';
+import { SyncBridge } from '../../src/data/sqlite/sync-bridge';
+import { assertCurrentSqlWriteProvider_ACU } from '../../src/service/table/table-update-commit';
 
 function sheet(name: string, rows: string[][], orderNo: number, type = 'TEXT') {
   return {
@@ -394,4 +391,164 @@ it('全表差分开销：20 表、每表 500 行，只修改 1 行', () => {
     expect(buildSqlRowChanges_ACU(input, input, after).operations).toEqual([upsert('changed', '1', 'sheet_0')]);
   }
   console.info(`20×500 行全表差分平均 ${(performance.now() - start) / 10} ms`);
+});
+
+const create = (name: string) => `CREATE TABLE ${name}(row_id INTEGER PRIMARY KEY, value TEXT)`;
+const execute = (text: string) => sql.executeSqlBatch({ sql: text, skipNotify: true });
+const pending = "UPDATE alpha SET value='pending'; ";
+
+async function checkColdDdl() {
+  const display = structuredClone(currentJsonTableData_ACU)!;
+  for (const storageMode of ['native', 'sqlite']) {
+    disposeStorageProvider();
+    clearLiveReplayCache_ACU();
+    host.chat = JSON.parse(host.disk);
+    Object.assign(settings_ACU, { storageMode });
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(host.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    // 初始化会补齐 mate 中的全局注入配置；逐张比较完整表对象（包括元数据）。
+    const sheets = (value: object) => Object.fromEntries(Object.entries(value).filter(([key]) => key.startsWith('sheet_')));
+    expect(sheets(replay!.data), storageMode).toEqual(sheets(display));
+  }
+  const loaded = await initStorageProvider();
+  expect(loaded.degraded, loaded.error).toBeFalsy();
+  expect((await ensureStorageProviderReady_ACU()).mode).toBe('sqlite');
+}
+
+it.each([
+  ['sheet_alpha', "INSERT INTO sheet_alpha VALUES (2,'belongs-to-new')"],
+  ['sheet_alpha', "INSERT OR REPLACE INTO sheet_alpha VALUES (1,'wrong-table')"],
+  ['old_alias', "REPLACE INTO old_alias VALUES (1,'wrong-table')"],
+  ['alpha', "INSERT INTO alpha VALUES (2,'wrong-table')"],
+  ['al_pha', "INSERT INTO al_pha VALUES (2,'wrong-table')"],
+])('CREATE 冲突 %s：%s', async (name, insert) => {
+  const initial = data();
+  Object.assign(initial.sheet_alpha.sourceData, { tableAliases: ['old_alias'] });
+  await open('sqlite', false, initial);
+  const result = await execute(pending + create(name) + '; ' + insert);
+  expect(result.success).toBe(false);
+  expect(result.errors.join()).toContain(name);
+  expect(host.save).not.toHaveBeenCalled();
+  expect(currentJsonTableData_ACU?.sheet_alpha.content).toEqual(initial.sheet_alpha.content);
+  await checkColdDdl();
+});
+
+it.each(['no_id', 'no_id_row', 'hydrate'])('CREATE rollback %s 保留之前未保存的写入', async name => {
+  await open('sqlite');
+  const provider = await ensureStorageProviderReady_ACU();
+  const prev = await sql.executeSqlMutation({ sql: "UPDATE alpha SET value='unsaved'", skipNotify: true, skipChatSave: true });
+  expect(prev.errors).toEqual([]);
+  const before = structuredClone(currentJsonTableData_ACU);
+  const ddl = name === 'hydrate' ? create('gamma') : `CREATE TABLE ${name}(value TEXT)`
+    + (name === 'no_id_row' ? "; INSERT INTO no_id_row VALUES('abc')" : '');
+  const spy = vi.spyOn(SyncBridge.prototype, 'loadFromTableData');
+  if (name === 'hydrate') spy.mockImplementationOnce(() => { throw new Error('N1V hydrate failure'); });
+  try {
+    const result = await sql.executeSqlBatch({ sql: pending + ddl, skipNotify: true, skipChatSave: true });
+    expect(result.success).toBe(false);
+    if (name === 'hydrate') expect(result.errors.join()).toContain('N1V hydrate failure');
+  } finally { spy.mockRestore(); }
+  expect(host.save).not.toHaveBeenCalled();
+  expect(currentJsonTableData_ACU).toEqual(before);
+  expect(await ensureStorageProviderReady_ACU()).toBe(provider);
+  expect(provider.getCurrentDataStrict_ACU!().sheet_alpha.content[1]).toEqual(['1', 'unsaved']);
+});
+
+it.each(['CREATE', 'ALTER'])('%s 保留显示列序、行序、格式和新列 DDL', async kind => {
+  const initial = data();
+  initial.sheet_alpha.content = [['row_id', '数量', '名称'], ['1', '23', '饼干']];
+  initial.sheet_alpha.sourceData.ddl = 'CREATE TABLE alpha (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT -- 数量\n);';
+  await open('sqlite', false, initial, ['1', '23', '饼干']);
+  const before = structuredClone(currentJsonTableData_ACU)!;
+  const result = await execute(kind === 'CREATE' ? create('gamma') + "; INSERT INTO gamma VALUES(1,'ok')"
+    : "ALTER TABLE alpha ADD COLUMN extra TEXT; UPDATE alpha SET extra='value-in-extra'");
+  expect(result.errors).toEqual([]);
+  expect(currentJsonTableData_ACU?.sheet_beta).toEqual(before.sheet_beta);
+  if (kind === 'CREATE') {
+    expect(currentJsonTableData_ACU?.sheet_alpha).toEqual(before.sheet_alpha);
+    expect(currentJsonTableData_ACU?.sheet_gamma.content[1]).toEqual(['1', 'ok']);
+    expect(result.modifiedKeys).toEqual(['sheet_gamma']);
+  } else {
+    expect(currentJsonTableData_ACU?.sheet_alpha.content).toEqual([['row_id', '数量', '名称', 'extra'], ['1', '23', '饼干', 'value-in-extra']]);
+    expect(entries(host.disk)[0].operations[0].sheet.sourceData.ddl).toContain('extra');
+  }
+  await checkColdDdl();
+  if (kind === 'ALTER') expect(sql.executeSqlQuery('SELECT * FROM alpha')?.rows[0]?.extra).toBe('value-in-extra');
+});
+
+it('DROP 模板表后继续写入，冷读表集合一致', async () => {
+  await open('sqlite');
+  expect((await execute('DROP TABLE beta')).errors).toEqual([]);
+  const next = await sql.executeSqlMutation({ sql: "UPDATE alpha SET value='next'", skipNotify: true });
+  expect(next.errors).toEqual([]);
+  expect(currentJsonTableData_ACU?.sheet_beta).toBeUndefined();
+  await checkColdDdl();
+});
+
+it.each([
+  'CREATE UNIQUE INDEX unique_alpha ON alpha(value)',
+  'CREATE VIEW alpha_view AS SELECT * FROM alpha',
+  'CREATE TRIGGER t AFTER UPDATE ON alpha BEGIN DELETE FROM beta; END',
+])('快照无法保存的结构整批拒绝：%s', async ddl => {
+  await open('sqlite');
+  const result = await execute(pending + ddl);
+  expect(result.success).toBe(false);
+  expect(result.errors.join()).toMatch(/保存/);
+  expect(host.save).not.toHaveBeenCalled();
+  expect((await ensureStorageProviderReady_ACU()).getCurrentDataStrict_ACU!().sheet_alpha.content[1]).toEqual(['1', 'old']);
+  await checkColdDdl();
+});
+
+it('500 层聊天写入作用域校验只访问首层', async () => {
+  await open('sqlite');
+  const provider = await ensureStorageProviderReady_ACU();
+  host.chat.length = 500;
+  let reads = 0;
+  for (let i = 1; i < 500; i++) Object.defineProperty(host.chat, i, { get() { reads++; return {}; } });
+  const count = 10000;
+  const start = performance.now();
+  for (let i = 0; i < count; i++) assertCurrentSqlWriteProvider_ACU(provider);
+  console.info(`500 层作用域校验均耗时 ${(performance.now() - start) / count} ms`);
+  expect(reads).toBe(0);
+});
+
+it('控制台 ALTER ADD 后写新列，SQLite 真正重启可查询', async () => {
+  await open('sqlite');
+  const ui = useSqlConsole();
+  ui.sqlText.value = 'ALTER TABLE alpha ADD COLUMN extra TEXT';
+  await ui.executeCurrent();
+  expect(ui.result.value.kind).toBe('mutation');
+  expect((await execute("UPDATE alpha SET extra='written'")).errors).toEqual([]);
+  await checkColdDdl();
+  expect(sql.executeSqlQuery('SELECT extra FROM alpha')?.rows[0]?.extra).toBe('written');
+});
+
+it('控制台拒绝全角分号后的独立索引，回滚前面的 UPDATE', async () => {
+  await open('sqlite');
+  const ui = useSqlConsole();
+  ui.sqlText.value = "UPDATE alpha SET value='bad'； CREATE INDEX i ON alpha(value)";
+  await ui.executeCurrent();
+  expect(ui.result.value).toMatchObject({ kind: 'error', error: expect.stringMatching(/保存/) });
+  expect(host.save).not.toHaveBeenCalled();
+  await checkColdDdl();
+});
+
+it('DROP 之后显式 CREATE 同名表并插入，不能先补旧模板', async () => {
+  await open('sqlite');
+  expect((await execute('DROP TABLE beta')).errors).toEqual([]);
+  expect((await execute(create('beta') + "; INSERT INTO beta VALUES (1,'fresh')")).errors).toEqual([]);
+  await checkColdDdl();
+  expect(sql.executeSqlQuery('SELECT value FROM beta')?.rows[0]?.value).toBe('fresh');
+});
+
+it('同批别名冲突必须发生在第一条 SQL 执行前', async () => {
+  await open('sqlite');
+  const result = await execute("UPDATE missing SET value='bad'; CREATE TABLE main.sheet_alpha(row_id INTEGER PRIMARY KEY, value TEXT)");
+  expect(result.errors.join()).toContain('sheet_alpha');
+  expect(host.save).not.toHaveBeenCalled();
+});
+
+it('独立 CREATE TABLE IF NOT EXISTS 物理表已存在时仍为空操作', async () => {
+  await open('sqlite');
+  expect(await execute('CREATE TABLE IF NOT EXISTS alpha(row_id INTEGER PRIMARY KEY, other TEXT)')).toMatchObject({ success: true, modifiedKeys: [] });
+  expect(host.save).not.toHaveBeenCalled();
 });

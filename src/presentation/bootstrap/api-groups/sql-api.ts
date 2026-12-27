@@ -655,11 +655,11 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                 }, async ({ workingData }) => {
                     const provider = await ensureStorageProviderReady_ACU();
                     assertCurrentSqlWriteProvider_ACU(provider);
-                    const runtimeData = (workingData || currentJsonTableData_ACU) as any;
-                    const runtimeStatements = rebindSqlMutationIdentifiers_ACU(
-                        splitSqlStatements(String(args.sql || '').replace(/<!--|-->/g, '').trim()),
-                        runtimeData,
-                    );
+                    const statements = splitSqlStatements(String(args.sql || '').replace(/<!--|-->/g, '').trim());
+                    // 真实 provider 在事务内先检查整批建表名，再统一重绑。
+                    const runtimeStatements = provider.applyEditsBatchRecoverable_ACU
+                        ? statements
+                        : rebindSqlMutationIdentifiers_ACU(statements, (workingData || currentJsonTableData_ACU) as any);
                     const recoveryOptions = { expectedIsolationKey: getCurrentIsolationKey_ACU() };
                     const batchResult = typeof provider.applyEditsBatchRecoverable_ACU === 'function'
                         ? await provider.applyEditsBatchRecoverable_ACU(runtimeStatements, 'raw_sql_api', undefined, recoveryOptions)
