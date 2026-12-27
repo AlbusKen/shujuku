@@ -839,6 +839,60 @@ describe('pre-generation-decoupling', () => {
       expect(lores.CharBook[1].constant).toBe(false);
     });
 
+    it.each(['vector', 'crossfire'] as const)('%s 模式 regenerate（双入口）仅运行独立 Agent 并同步 lores，严禁调用向量召回与 seed checkpoint', async (mode) => {
+      m.fillMode = mode;
+      m.settings.plotSettings = { enabled: mode === 'crossfire' };
+      // 即便 shouldProcessSummary 返回 true，regenerate 下也不得触发向量召回
+      m.shouldProcessSummary.mockReturnValue(true);
+      m.api.chat = [
+        { is_user: false, mes: '开场白' },
+        { is_user: true, mes: '重算当前回合' },
+        { is_user: false, mes: '待替换旧回复' },
+      ];
+      m.runStandaloneAgent.mockResolvedValueOnce({
+        status: 'applied',
+        greenlightCount: 2,
+        greenlights: [
+          { bookName: 'CharBook', uid: 101 },
+          { bookName: 'CharBook', uid: 999 },
+        ],
+      });
+
+      const lores = {
+        CharBook: [
+          { world: 'CharBook', uid: 101, comment: '角色档案', disable: true, constant: false },
+          { world: 'CharBook', uid: 999, comment: 'TavernDB-ACU-Summary-1', disable: false, constant: false },
+        ],
+      };
+
+      await m.api.eventSource.emit('generation_started', 'regenerate', {}, false);
+      await m.api.eventSource.emit('generation_after_commands', 'regenerate', {}, false);
+      await m.api.eventSource.emit('worldinfo_entries_loaded', lores);
+      await m.api.eventSource.emit('generate_after_data', {}, false);
+
+      expect(m.runStandaloneAgent).toHaveBeenCalledTimes(1);
+      expect(m.processVectorRecall).not.toHaveBeenCalled();
+      expect(m.ensureSeed).not.toHaveBeenCalled();
+      expect(lores.CharBook[0].disable).toBe(false);
+      expect(lores.CharBook[0].constant).toBe(true);
+      expect(lores.CharBook[1].constant).toBe(false);
+
+      m.ensureSeed.mockClear();
+      m.runStandaloneAgent.mockResolvedValueOnce({
+        status: 'applied',
+        greenlightCount: 1,
+        greenlights: [{ bookName: 'CharBook', uid: 101 }],
+      });
+      await (window as any).TavernHelper.generate({ user_input: '脚本重生成', generation_type: 'regenerate' });
+      expect(m.runStandaloneAgent).toHaveBeenCalledTimes(2);
+      expect(m.processVectorRecall).not.toHaveBeenCalled();
+
+      // TavernHelper.generate 在 swipe / impersonate 下也不得误跑向量召回
+      await (window as any).TavernHelper.generate({ user_input: '跳过 swipe', generation_type: 'swipe' });
+      await (window as any).TavernHelper.generate({ user_input: '跳过 impersonate', generation_type: 'impersonate' });
+      expect(m.processVectorRecall).not.toHaveBeenCalled();
+    });
+
     it('swipe / continue / impersonate / quiet / automatic_trigger / 零层 跳过独立 Agent', async () => {
       m.fillMode = 'classic';
       m.api.chat = [
@@ -913,6 +967,42 @@ describe('pre-generation-decoupling', () => {
       expect(res).toEqual({ ok: true, args: [{ user_input: '照常发送' }] });
       expect(m.processVectorRecall).toHaveBeenCalledTimes(1);
       expect(m.hostGenerate).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['failure', 'throw'] as const)('crossfire + 剧情推进关闭 + Agent 启用：向量召回 %s 时仅告警不阻断，独立 Agent 仍同步绿灯', async (vectorFailure) => {
+      m.fillMode = 'crossfire';
+      m.settings.plotSettings = { enabled: false };
+      m.evaluatePlot.mockReturnValue({ process: false, reason: 'plot_disabled' });
+      m.shouldProcessSummary.mockReturnValue(true);
+      if (vectorFailure === 'failure') {
+        m.processVectorRecall.mockResolvedValueOnce({ success: false, skipped: false, reason: 'rerank_error' });
+      } else {
+        m.processVectorRecall.mockRejectedValueOnce(new Error('向量服务异常'));
+      }
+      m.runStandaloneAgent.mockResolvedValueOnce({
+        status: 'applied',
+        greenlightCount: 1,
+        greenlights: [{ bookName: 'CharBook', uid: 101 }],
+      });
+
+      const lores = {
+        CharBook: [
+          { world: 'CharBook', uid: 101, comment: '角色设定', disable: true, constant: false },
+          { world: 'CharBook', uid: 202, comment: 'TavernDB-ACU-Summary-1', disable: false, constant: false },
+        ],
+      };
+
+      await expect(runNormalHostSend('继续推进', lores)).resolves.toBeUndefined();
+      expect(m.processVectorRecall).toHaveBeenCalledTimes(1);
+      expect(m.runStandaloneAgent).toHaveBeenCalledTimes(1);
+      expect(m.showToastr).toHaveBeenCalledWith(
+        'warning',
+        vectorFailure === 'failure' ? '纪要召回未完成，继续发送。' : '纪要召回异常，继续发送。',
+        '剧情推进',
+      );
+      expect(lores.CharBook[0].disable).toBe(false);
+      expect(lores.CharBook[0].constant).toBe(true);
+      expect(lores.CharBook[1].constant).toBe(false);
     });
   });
 

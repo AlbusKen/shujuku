@@ -584,7 +584,15 @@ export   function mainInitialize_ACU() {
                   isAutomatic,
                   isZeroLayer: false,
                 });
+                const normalizedGenType = typeof generationType === 'string' ? generationType.trim() : '';
+                const allowVectorByStage = fillModeInfo.authoritative
+                  ? stagePlan.runVectorRecall
+                  : (normalizedGenType !== 'regenerate'
+                    && normalizedGenType !== 'swipe'
+                    && normalizedGenType !== 'impersonate'
+                    && normalizedGenType !== 'quiet');
                 const shouldRunVector = !stagePlan.runHybridAlgoRecall
+                  && allowVectorByStage
                   && shouldProcessSummaryVectorIndexForGeneration_ACU('tavernhelper', { quiet_prompt: options.quiet_prompt, automatic_trigger: options.automatic_trigger }, false);
                 const preGenTasks: Array<Promise<unknown>> = [];
                 if (shouldRunVector) {
@@ -1171,6 +1179,7 @@ export   function mainInitialize_ACU() {
             kind: 'vector' | 'hybrid_algo' | 'standalone_agent';
             runStandaloneAgent: boolean;
             isRegenerate?: boolean;
+            vectorFailSafe?: boolean;
             chat: any[]; chatKey: string; isolationKey: string; messageIndex: number;
             awaitUserMessage: boolean;
             generationContext: GenerationContext_ACU | undefined;
@@ -1334,6 +1343,11 @@ export   function mainInitialize_ACU() {
                   });
                   assertVectorSend(send);
                   if (!result.success && !result.skipped) {
+                    if (send.vectorFailSafe === true) {
+                      logWarn_ACU('[交火模式] 发送前纪要召回未完成（fail-safe 放行本次发送）:', result.reason || 'unknown');
+                      showToastr_ACU('warning', '纪要召回未完成，继续发送。', '剧情推进');
+                      return result;
+                    }
                     throw new Error('纪要召回未完成。');
                   }
                   return result;
@@ -1349,10 +1363,18 @@ export   function mainInitialize_ACU() {
               });
             } catch (error) {
               assertVectorSend(send);
-              logWarn_ACU('[向量表格] 发送前召回失败，本次生成已停止:', error);
-              showToastr_ACU('error', '纪要召回失败，本次生成已停止。', '向量表格');
-              abortWithReason_ACU(send.controller, new DOMException('纪要召回失败，本次生成已停止。', 'AbortError'));
-              throwIfAborted_ACU(send.controller.signal);
+              if (send.vectorFailSafe === true) {
+                if ((error instanceof DOMException || error instanceof Error) && error.name === 'AbortError') {
+                  throw error;
+                }
+                logWarn_ACU('[交火模式] 发送前纪要召回异常（fail-safe 放行本次发送）:', error);
+                showToastr_ACU('warning', '纪要召回异常，继续发送。', '剧情推进');
+              } else {
+                logWarn_ACU('[向量表格] 发送前召回失败，本次生成已停止:', error);
+                showToastr_ACU('error', '纪要召回失败，本次生成已停止。', '向量表格');
+                abortWithReason_ACU(send.controller, new DOMException('纪要召回失败，本次生成已停止。', 'AbortError'));
+                throwIfAborted_ACU(send.controller.signal);
+              }
             } finally {
               releaseVectorSend(send);
             }
@@ -1527,9 +1549,11 @@ export   function mainInitialize_ACU() {
               isZeroLayer: zeroLayer,
             });
             const hybridAlgoRecall = stagePlan.runHybridAlgoRecall;
+            const runVectorRecallThisTurn = recall && stagePlan.runVectorRecall;
             const plan = !vectorOnly && !hybridAlgoOnly && stagePlan.runPlot && planGate?.process === true;
             const standaloneAgent = stagePlan.runStandaloneAgent && !plan;
-            debug?.step('plot_start', { plan, recall: recall || hybridAlgoRecall, freshIntent: isRecentUserSendIntent_ACU(generationContext), ...(planGate ? { reason: planGate.reason } : {}) });
+            const effectiveRecall = (vectorOnly || standaloneAgent) ? runVectorRecallThisTurn : recall;
+            debug?.step('plot_start', { plan, recall: effectiveRecall || hybridAlgoRecall, freshIntent: isRecentUserSendIntent_ACU(generationContext), ...(planGate ? { reason: planGate.reason } : {}) });
             const input = getSendTextareaValue_ACU();
             const pendingInput = isPendingDisguiseGenerationType_ACU(type) && !!input.trim();
             // #59：最后一楼是本次记录的用户发送但已超出触发时间窗时，提示本轮未执行剧情推进。
@@ -1546,7 +1570,7 @@ export   function mainInitialize_ACU() {
               }
             }
             const existingUserMessage = existingUserIndex >= 0 ? chat[existingUserIndex] : undefined;
-            if (!recall && !plan && !hybridAlgoRecall && !standaloneAgent) {
+            if (!effectiveRecall && !plan && !hybridAlgoRecall && !standaloneAgent) {
               // 剧情推进和向量召回都关闭时，普通用户首轮发送同样需要把初始模板 checkpoint 落在 0 层开场白，
               // 让首个 AI 回复的填表增量写入新回复楼层而不是把带填表数据的 init full checkpoint 直接写在新回复上。
               if ((pendingInput || existing?.is_user)
@@ -1563,10 +1587,11 @@ export   function mainInitialize_ACU() {
             }
             if (!pendingInput && !existingUserMessage) { debug?.step('plot_skip', { reason: 'no_input' }); return; }
             const originalText = pendingInput ? input : String(existingUserMessage.mes || '');
-            if (vectorOnly || hybridAlgoOnly || (standaloneAgent && !plan)) {
-              const sendKind: VectorSend['kind'] = hybridAlgoOnly
+            const enterVectorBarrier = (vectorOnly && runVectorRecallThisTurn) || hybridAlgoRecall || (standaloneAgent && !plan);
+            if (enterVectorBarrier) {
+              const sendKind: VectorSend['kind'] = hybridAlgoRecall
                 ? 'hybrid_algo'
-                : ((vectorOnly || (standaloneAgent && recall)) ? 'vector' : 'standalone_agent');
+                : (runVectorRecallThisTurn ? 'vector' : 'standalone_agent');
               debug?.step('plot_skip', {
                 reason: sendKind === 'hybrid_algo'
                   ? 'hybrid_algo_only'
@@ -1602,6 +1627,7 @@ export   function mainInitialize_ACU() {
                 kind: sendKind,
                 runStandaloneAgent: standaloneAgent,
                 isRegenerate: type === 'regenerate',
+                vectorFailSafe: sendKind === 'vector' && !vectorOnly,
                 chat, chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU(),
                 messageIndex: pendingInput ? chat.length : existingUserIndex, controller,
                 awaitUserMessage: pendingInput,
@@ -1610,7 +1636,7 @@ export   function mainInitialize_ACU() {
                 disposeSignal: () => signal?.removeEventListener('abort', abort),
               };
               if (!pendingInput && !SillyTavern_API_ACU.eventTypes.WORLDINFO_ENTRIES_LOADED) {
-                if (hybridAlgoOnly || standaloneAgent) {
+                if (hybridAlgoRecall || standaloneAgent) {
                   try {
                     await waitForVectorRecall(send, originalText);
                   } finally {
