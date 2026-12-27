@@ -223,6 +223,7 @@ async function mountDashboardPage(
     isSqliteMode: () => settings.storageMode === "sqlite",
   }));
   vi.doMock("../../../src/service/table/table-storage-strategy", () => ({
+    pendingRuntimeReloadError_ACU: vi.fn(),
     switchStorageMode: vi.fn(async (mode: string) => {
       if (options.failStorageSwitch) throw new Error("switch failed");
       settings.storageMode = mode;
@@ -1413,11 +1414,23 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
     expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(0);
   });
 
-  it('R2A 问题4：useDashboardPage.setStorageMode 在 switchStorageMode 返回未切换时不得提示成功，且设置与运行时保持一致', async () => {
+  async function setupStorageSwitch() {
     vi.resetModules();
     const settings = createSettings();
     settings.storageMode = 'native';
+    settings.charCardPrompt = [{ role: 'system', content: '我的提示词' }];
     const setStorageModeCalls: string[] = [];
+    const save = vi.fn(() => ({ saved: true, storageType: 'memory' }));
+    const pendingError = vi.fn<() => string | undefined>();
+    const switchMode = vi.fn(async () => ({
+      switched: false,
+      mode: 'sqlite',
+      activeMode: 'native',
+      scopeChanged: true,
+      reloadedForCurrentChat: true,
+      failureCode: 'stale_load_discarded',
+      error: '切换期间聊天连续变化，未能完成模式切换。',
+    }));
 
     vi.doMock('../../../src/service/runtime/state-manager', () => ({
       settings_ACU: settings,
@@ -1426,28 +1439,19 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
       coreApisAreReady_ACU: true,
       getCurrentIsolationKey_ACU: () => '',
     }));
-    vi.doMock('../../../src/service/settings/settings-write-service', () => ({
-      setStorageMode_ACU: vi.fn((mode: string) => {
-        setStorageModeCalls.push(mode);
-        settings.storageMode = mode;
-        return { ok: true, code: 'ok', changed: true };
-      }),
-      setAutoUpdateEnabled_ACU: vi.fn(() => ({ ok: true, code: 'ok', changed: true })),
+    vi.doMock('../../../src/service/settings/settings-service', () => ({
+      saveSettings_ACU: () => {
+        setStorageModeCalls.push(settings.storageMode);
+        return save();
+      },
     }));
     vi.doMock('../../../src/service/table/storage-mode', () => ({
       getCurrentStorageMode: () => settings.storageMode,
       isSqliteMode: () => settings.storageMode === 'sqlite',
     }));
     vi.doMock('../../../src/service/table/table-storage-strategy', () => ({
-      switchStorageMode: vi.fn(async () => ({
-        switched: false,
-        mode: 'sqlite',
-        activeMode: 'native',
-        scopeChanged: true,
-        reloadedForCurrentChat: true,
-        failureCode: 'stale_load_discarded',
-        error: '切换期间聊天连续变化，未能完成模式切换。',
-      })),
+      pendingRuntimeReloadError_ACU: pendingError,
+      switchStorageMode: switchMode,
     }));
 
     const { createPinia, setActivePinia } = await import('pinia');
@@ -1458,6 +1462,44 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
     ]);
     const toast = useToastStore();
     const page = useDashboardPage();
+    return { settings, page, toast, setStorageModeCalls, save, pendingError, switchMode };
+  }
+
+  it('R6 pending 拒切时刷新显示，不写设置也不切换', async () => {
+    const { settings, page, toast, save, pendingError, switchMode } = await setupStorageSwitch();
+    settings.storageMode = 'sqlite';
+    settings.promptTemplateSettings.enabled = false;
+    pendingError.mockReturnValueOnce('存在未落盘改动');
+    await page.setStorageMode('native');
+    expect(save).not.toHaveBeenCalled();
+    expect(switchMode).not.toHaveBeenCalled();
+    expect(settings.storageMode).toBe('sqlite');
+    expect(page.storageMode.value).toBe('sqlite');
+    expect(settings.charCardPrompt).toEqual([{ role: 'system', content: '我的提示词' }]);
+    expect(toast.items.some(item => item.kind === 'warning' && item.text.includes('未落盘'))).toBe(true);
+  });
+
+  it.each(['拒切', '拒切且回滚保存失败', '异常且回滚保存失败', '回滚保存抛错'])('R6 %s：保留模式和自定义提示词', async reason => {
+    const { settings, page, toast, setStorageModeCalls, save, switchMode } = await setupStorageSwitch();
+    const custom = structuredClone(settings.charCardPrompt);
+    if (reason.startsWith('异常')) switchMode.mockRejectedValueOnce(new Error('switch failed'));
+    if (reason !== '拒切') {
+      save.mockReturnValueOnce({ saved: true, storageType: 'memory' }).mockImplementationOnce(() => {
+        if (reason === '回滚保存抛错') throw new Error('save failed');
+        return { saved: false, storageType: 'memory' };
+      });
+    }
+    await page.setStorageMode('sqlite');
+    await page.refresh();
+    expect(setStorageModeCalls).toEqual(['sqlite', 'native']);
+    expect(settings.storageMode).toBe('native');
+    expect(page.storageMode.value).toBe('native');
+    expect(settings.charCardPrompt).toEqual(custom);
+    if (reason !== '拒切') expect(toast.items.some(item => item.kind === 'error' && /原生.*设置保存失败.*重试保存设置/.test(item.text))).toBe(true);
+  });
+
+  it('R2A 问题4：useDashboardPage.setStorageMode 在 switchStorageMode 返回未切换时不得提示成功，且设置与运行时保持一致', async () => {
+    const { settings, page, toast, setStorageModeCalls } = await setupStorageSwitch();
 
     await page.setStorageMode('sqlite');
 

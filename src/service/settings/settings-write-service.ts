@@ -90,6 +90,21 @@ export function withSettingsWrite_ACU(
 
 // ═══ storage 字段簇 ═══
 
+/** 切换未完成：先与运行时对齐。即使保存失败，也不能再退回刚写入的新模式。 */
+export function rollbackStorageMode_ACU(snapshot: SettingsSnapshot_ACU): SettingsWriteResult_ACU {
+  restoreSettingsFields_ACU(snapshot);
+  const mode = getCurrentStorageMode() === 'sqlite' ? 'SQLite' : '原生';
+  const message = `存储模式已保持为${mode}，但设置保存失败，请重试保存设置。`;
+  try {
+    const saveResult = saveSettings_ACU();
+    if (saveResult.saved) return { ok: true, code: 'ok', changed: true, saveResult };
+    const code = saveResult.code === 'settings_loading' ? 'settings_loading' : 'save_failed';
+    return { ok: false, code, changed: true, saveResult, message };
+  } catch (error) {
+    return { ok: false, code: 'save_failed', changed: true, message: `${message}（${String(error)}）` };
+  }
+}
+
 /** 切换 storageMode + 重置填表提示词（与 provider 切换解耦；provider 失败由调用方回滚） */
 export function setStorageMode_ACU(mode: 'native' | 'sqlite'): SettingsWriteResult_ACU {
   if (mode !== 'native' && mode !== 'sqlite') {
