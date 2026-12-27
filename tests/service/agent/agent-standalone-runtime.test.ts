@@ -27,7 +27,9 @@ const mocks = vi.hoisted(() => ({
   restoreWorldbookGreenlights: vi.fn(),
   readAgentWorldbookStateFromWorldbooks: vi.fn(),
   resolveAgentWorldbookScopeBookNames: vi.fn(async () => ['CharBook']),
+  writeAgentWorldbookControlToWorldbook: vi.fn(),
   getAgentWorldbookRuntimeRevision: vi.fn(() => 7),
+  resetAgentWorldbookRuntime: vi.fn(),
   setAgentWorldbookNativeFallback: vi.fn(),
   setPendingFinalGenerationGreenlights: vi.fn(),
   logWarn: vi.fn(),
@@ -76,10 +78,12 @@ vi.mock('../../../src/service/agent/agent-worldbook-takeover', () => ({
 vi.mock('../../../src/service/agent/agent-worldbook-config-meta', () => ({
   readAgentWorldbookStateFromWorldbooks_ACU: mocks.readAgentWorldbookStateFromWorldbooks,
   resolveAgentWorldbookScopeBookNames_ACU: mocks.resolveAgentWorldbookScopeBookNames,
+  writeAgentWorldbookControlToWorldbook_ACU: mocks.writeAgentWorldbookControlToWorldbook,
 }));
 
 vi.mock('../../../src/service/agent/agent-worldbook-runtime-state', () => ({
   getAgentWorldbookRuntimeRevision_ACU: mocks.getAgentWorldbookRuntimeRevision,
+  resetAgentWorldbookRuntime_ACU: mocks.resetAgentWorldbookRuntime,
   setAgentWorldbookNativeFallback_ACU: mocks.setAgentWorldbookNativeFallback,
 }));
 
@@ -91,6 +95,7 @@ vi.mock('../../../src/shared/utils', async (importOriginal) => {
   };
 });
 
+import { classifyLorebookReadError_ACU } from '../../../src/shared/lorebook-read-error';
 import {
   disableAgentModuleWithPhysicalRestore_ACU,
   inspectCurrentChatAgentTakeoverMismatch_ACU,
@@ -162,6 +167,11 @@ describe('agent-standalone-runtime', () => {
       snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
     });
     mocks.resolveAgentWorldbookScopeBookNames.mockResolvedValue(['CharBook']);
+    mocks.writeAgentWorldbookControlToWorldbook.mockResolvedValue({
+      updated: true,
+      bookName: 'CharBook',
+      control: { enabled: false, mode: 'disabled' },
+    });
   });
 
   it('isAgentWorldbookModuleEnabled_ACU 委托 independentModules.enabled.agent，关闭或损坏态返回 false', () => {
@@ -375,12 +385,159 @@ describe('agent-standalone-runtime', () => {
     expect(lores[5]).toMatchObject({ enabled: false, type: 'keyword' });
   });
 
-  it('disableAgentModuleWithPhysicalRestore_ACU 仅执行 restore_only 恢复并透传成功/失败结果', async () => {
-    const okRes = await disableAgentModuleWithPhysicalRestore_ACU();
-    expect(mocks.restoreWorldbookGreenlights).toHaveBeenCalledWith({ cleanupMode: 'restore_only' });
-    expect(okRes).toEqual({ ok: true, restored: 2 });
-    expect(mocks.setPendingFinalGenerationGreenlights).toHaveBeenCalledWith([]);
+  it('runStandaloneAgentWorldbookDecision_ACU 决策期间 AbortController.abort() 时以非 aborted 分类执行恢复', async () => {
+    const controller = new AbortController();
+    const reportWarning = vi.fn();
+    mocks.runAgentDecisionForPlot.mockImplementation(async () => {
+      controller.abort();
+      return {
+        active: true,
+        taskPlan: [],
+        plotGreenlights: {},
+        finalGenerationGreenlights: [{ bookName: 'CharBook', uid: 1 }],
+        effectiveTasks: [],
+      };
+    });
 
+    const res = await runStandaloneAgentWorldbookDecision_ACU({
+      userMessage: '超时测试',
+      signal: controller.signal,
+      reportWarning,
+    });
+
+    expect(res.status).toBe('fallback');
+    expect(res.reason).toBe('aborted');
+    expect(mocks.writeFinalGenerationGreenlights).not.toHaveBeenCalled();
+    expect(mocks.recoverAgentWorldbookAfterFailure).toHaveBeenCalledTimes(1);
+    const [recoveryErr, recoveryOptions] = mocks.recoverAgentWorldbookAfterFailure.mock.calls[0];
+    expect(classifyLorebookReadError_ACU(recoveryErr)).not.toBe('aborted');
+    expect((recoveryErr as any).category).toBe('standalone_timeout_or_abort');
+    expect(recoveryOptions.reportWarning).toBe(reportWarning);
+    expect(() => recoveryOptions.assertCurrent()).not.toThrow();
+    expect(mocks.setPendingFinalGenerationGreenlights).toHaveBeenLastCalledWith([]);
+  });
+
+  it('runStandaloneAgentWorldbookDecision_ACU 决策抛出 AbortError / TaskAbortedByUser 时转为非 aborted 错误执行恢复', async () => {
+    const abortErr = Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+    mocks.runAgentDecisionForPlot.mockRejectedValueOnce(abortErr);
+
+    const res1 = await runStandaloneAgentWorldbookDecision_ACU({ userMessage: 'AbortError 测试' });
+    expect(res1.status).toBe('fallback');
+    expect(res1.reason).toBe('aborted');
+    const [recoveryErr1] = mocks.recoverAgentWorldbookAfterFailure.mock.calls[0];
+    expect(classifyLorebookReadError_ACU(recoveryErr1)).not.toBe('aborted');
+    expect((recoveryErr1 as any).category).toBe('standalone_timeout_or_abort');
+
+    mocks.recoverAgentWorldbookAfterFailure.mockClear();
+    mocks.runAgentDecisionForPlot.mockRejectedValueOnce(new Error('TaskAbortedByUser'));
+
+    const res2 = await runStandaloneAgentWorldbookDecision_ACU({ userMessage: 'TaskAbortedByUser 测试' });
+    expect(res2.status).toBe('fallback');
+    expect(res2.reason).toBe('aborted');
+    const [recoveryErr2] = mocks.recoverAgentWorldbookAfterFailure.mock.calls[0];
+    expect(classifyLorebookReadError_ACU(recoveryErr2)).not.toBe('aborted');
+    expect((recoveryErr2 as any).category).toBe('standalone_timeout_or_abort');
+  });
+
+  it('runStandaloneAgentWorldbookDecision_ACU 遇到 scope_changed 时保留 scope_changed 不跨作用域恢复', async () => {
+    const scopeErr = Object.assign(new Error('scope changed'), {
+      name: 'WorldbookReadError_ACU',
+      category: 'scope_changed',
+    });
+    mocks.runAgentDecisionForPlot.mockRejectedValueOnce(scopeErr);
+
+    const res = await runStandaloneAgentWorldbookDecision_ACU({ userMessage: '切聊测试' });
+    expect(res.status).toBe('fallback');
+    expect(res.reason).toBe('scope_changed');
+    const [recoveryErr] = mocks.recoverAgentWorldbookAfterFailure.mock.calls[0];
+    expect(recoveryErr).toBe(scopeErr);
+    expect(classifyLorebookReadError_ACU(recoveryErr)).toBe('scope_changed');
+  });
+
+  it('disableAgentModuleWithPhysicalRestore_ACU 执行 full 恢复、保留配置并收敛为 disabled，之后无失配误报', async () => {
+    const initialControl = {
+      enabled: true,
+      mode: 'agent' as const,
+      agentPlotExecutionMode: 'sequential' as const,
+      agentApiPreset: 'AgentPreset-1',
+      agentDecisionPromptSegments: [{ role: 'system', content: '自定义决策提示词' }],
+      worldbookScope: { source: 'manual' as const, manualSelection: ['CharBook'] },
+      contextSettings: { decisionWorldbookCandidateLimit: 42 },
+    };
+    let persistedState: Record<string, any> = {
+      source: 'worldbook',
+      bookName: 'CharBook',
+      duplicateCount: 0,
+      writableBookName: 'CharBook',
+      control: initialControl,
+      snapshot: {
+        active: true,
+        selectionSignature: 'sig-1',
+        createdAt: 100,
+        books: {
+          CharBook: [{ uid: 1, previousEnabled: true, previousKeys: ['k'], previousType: 'keyword' }],
+        },
+      },
+    };
+
+    mocks.readAgentWorldbookStateFromWorldbooks.mockImplementation(async () => persistedState);
+    // 模拟 restoreWorldbookGreenlights_ACU({ cleanupMode: 'full' }) 恢复条目并清理持久状态条目
+    mocks.restoreWorldbookGreenlights.mockImplementationOnce(async () => {
+      persistedState = {
+        source: 'default',
+        bookName: '',
+        duplicateCount: 0,
+        writableBookName: 'CharBook',
+        control: { enabled: false, mode: 'disabled', worldbookScope: { source: 'character', manualSelection: [] } },
+        snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
+      };
+      return {
+        updated: true,
+        reason: 'native_worldbook_trigger_restored',
+        bookNames: ['CharBook'],
+        selectionSignature: 'sig-1',
+        restored: 2,
+        skipped: 0,
+        failed: 0,
+        updates: [],
+      };
+    });
+    mocks.writeAgentWorldbookControlToWorldbook.mockImplementationOnce(async (patch: Record<string, any>) => {
+      persistedState = {
+        source: 'worldbook',
+        bookName: 'CharBook',
+        duplicateCount: 0,
+        writableBookName: 'CharBook',
+        control: patch,
+        snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
+      };
+      return { updated: true, bookName: 'CharBook', control: patch };
+    });
+
+    const okRes = await disableAgentModuleWithPhysicalRestore_ACU();
+    expect(mocks.restoreWorldbookGreenlights).toHaveBeenCalledWith({ cleanupMode: 'full' });
+    expect(mocks.writeAgentWorldbookControlToWorldbook).toHaveBeenCalledWith(expect.objectContaining({
+      enabled: false,
+      mode: 'disabled',
+      agentApiPreset: 'AgentPreset-1',
+      agentDecisionPromptSegments: initialControl.agentDecisionPromptSegments,
+      worldbookScope: initialControl.worldbookScope,
+      contextSettings: initialControl.contextSettings,
+    }));
+    expect(mocks.resetAgentWorldbookRuntime).toHaveBeenCalledTimes(1);
+    expect(mocks.setPendingFinalGenerationGreenlights).toHaveBeenCalledWith([]);
+    expect(okRes).toEqual({ ok: true, restored: 2 });
+
+    // 端到端衔接断言：模块关闭后再次检测失配必须为 false
+    mocks.isIndependentModuleEnabled.mockReturnValue(false);
+    expect(await inspectCurrentChatAgentTakeoverMismatch_ACU()).toEqual({
+      mismatch: false,
+      bookNames: [],
+    });
+
+    // 物理恢复失败 -> 直接返回失败且不改写配置
+    mocks.writeAgentWorldbookControlToWorldbook.mockClear();
+    mocks.resetAgentWorldbookRuntime.mockClear();
     mocks.restoreWorldbookGreenlights.mockResolvedValueOnce({
       updated: true,
       reason: 'native_worldbook_trigger_restore_failed',
@@ -395,6 +552,38 @@ describe('agent-standalone-runtime', () => {
     expect(failRes.ok).toBe(false);
     if (!failRes.ok) {
       expect(failRes.error).toContain('1');
+    }
+    expect(mocks.writeAgentWorldbookControlToWorldbook).not.toHaveBeenCalled();
+
+    // 物理恢复成功但配置收敛写入失败 -> 返回失败供 store 回滚
+    persistedState = {
+      source: 'worldbook',
+      bookName: 'CharBook',
+      duplicateCount: 0,
+      writableBookName: 'CharBook',
+      control: initialControl,
+      snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
+    };
+    mocks.restoreWorldbookGreenlights.mockResolvedValueOnce({
+      updated: false,
+      reason: 'no_active_snapshot',
+      bookNames: ['CharBook'],
+      selectionSignature: 'sig-1',
+      restored: 0,
+      skipped: 0,
+      failed: 0,
+      updates: [],
+    });
+    mocks.writeAgentWorldbookControlToWorldbook.mockResolvedValueOnce({
+      updated: false,
+      bookName: '',
+      reason: 'no_config_host_book',
+      control: initialControl,
+    });
+    const configFailRes = await disableAgentModuleWithPhysicalRestore_ACU();
+    expect(configFailRes.ok).toBe(false);
+    if (!configFailRes.ok) {
+      expect(configFailRes.error).toContain('no_config_host_book');
     }
 
     mocks.restoreWorldbookGreenlights.mockRejectedValueOnce(new Error('host write denied'));

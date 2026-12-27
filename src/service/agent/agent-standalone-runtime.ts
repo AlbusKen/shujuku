@@ -14,6 +14,7 @@
 
 import { getCurrentCharacterWorldbookBinding_ACU } from '../../data/gateways/character-gateway';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
+import { classifyLorebookReadError_ACU } from '../../shared/lorebook-read-error';
 import { logWarn_ACU } from '../../shared/utils';
 import { settings_ACU, _set_pendingFinalGenerationGreenlights_ACU } from '../runtime/state-manager';
 import { createPlotWorldbookReadContext_ACU } from '../runtime/plot-runtime/plot-worldbook-read-context';
@@ -23,9 +24,11 @@ import { isDatabaseGeneratedWorldbookEntryForAgent_ACU } from './agent-skillify-
 import {
   readAgentWorldbookStateFromWorldbooks_ACU,
   resolveAgentWorldbookScopeBookNames_ACU,
+  writeAgentWorldbookControlToWorldbook_ACU,
 } from './agent-worldbook-config-meta';
 import {
   getAgentWorldbookRuntimeRevision_ACU,
+  resetAgentWorldbookRuntime_ACU,
   setAgentWorldbookNativeFallback_ACU,
 } from './agent-worldbook-runtime-state';
 import { resolveAgentWorldbookFilterAvailability_ACU } from './agent-worldbook-skill-meta';
@@ -63,6 +66,21 @@ function formatErrorMessage_ACU(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message) return error.message;
   if (typeof error === 'string' && error.trim()) return error.trim();
   return fallback;
+}
+
+function normalizeRecoveryError_ACU(error: unknown, isExternalAbort: boolean): unknown {
+  const category = classifyLorebookReadError_ACU(error);
+  if (category === 'scope_changed') {
+    // 聊天/作用域已变化时保留 scope_changed，阻止跨作用域恢复旧世界书
+    return error;
+  }
+  if (isExternalAbort || category === 'aborted') {
+    // 外部 AbortSignal / 超时中止需转为非 'aborted' 分类，避免 recoverAgentWorldbookAfterFailure_ACU 早退抛错跳过恢复
+    return Object.assign(new Error('独立 Agent 决策超时或已中止'), {
+      category: 'standalone_timeout_or_abort',
+    });
+  }
+  return error;
 }
 
 function buildRefKey_ACU(bookName: string, uid: unknown): string {
@@ -144,15 +162,16 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
     errorText: string,
   ): Promise<StandaloneAgentDecisionResult_ACU> => {
     _set_pendingFinalGenerationGreenlights_ACU([]);
+    const recoveryError = normalizeRecoveryError_ACU(error, options.signal?.aborted === true);
     try {
-      await recoverAgentWorldbookAfterFailure_ACU(error, {
+      await recoverAgentWorldbookAfterFailure_ACU(recoveryError, {
         phase: 'standalone_agent_decision',
         assertCurrent: assertScopeCurrent,
         reportWarning: options.reportWarning,
         expectedRevision,
       });
-    } catch (recoveryError) {
-      logWarn_ACU('[Agent独立运行] 失败恢复流程未完全完成，已阻断异常外抛以保证正文发送:', recoveryError);
+    } catch (recoveryErrorCaught) {
+      logWarn_ACU('[Agent独立运行] 失败恢复流程未完全完成，已阻断异常外抛以保证正文发送:', recoveryErrorCaught);
     }
     return {
       status: 'fallback',
@@ -247,7 +266,10 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
     };
   } catch (error) {
     const errorText = formatErrorMessage_ACU(error, 'Agent 世界书独立决策失败，已回退原生世界书状态。');
-    const reason = options.signal?.aborted ? 'aborted' : 'standalone_decision_error';
+    const category = classifyLorebookReadError_ACU(error);
+    const reason = category === 'scope_changed'
+      ? 'scope_changed'
+      : (options.signal?.aborted || category === 'aborted' ? 'aborted' : 'standalone_decision_error');
     return await recoverToFallback(error, reason, errorText);
   } finally {
     readContext.dispose?.();
@@ -318,7 +340,8 @@ export function syncStandaloneAgentGreenlightsToLores_ACU(
 
 export async function disableAgentModuleWithPhysicalRestore_ACU(): Promise<DisableAgentModuleResult_ACU> {
   try {
-    const result = await restoreWorldbookGreenlights_ACU({ cleanupMode: 'restore_only' });
+    const beforeState = await readAgentWorldbookStateFromWorldbooks_ACU();
+    const result = await restoreWorldbookGreenlights_ACU({ cleanupMode: 'full' });
     const hasFailure = result.failed > 0
       || result.reason === 'snapshot_state_write_failed'
       || result.reason === 'native_worldbook_trigger_restore_failed';
@@ -331,6 +354,33 @@ export async function disableAgentModuleWithPhysicalRestore_ACU(): Promise<Disab
         error: `Agent 世界书物理恢复未完成（${detail}），已保留快照，请重试。`,
       };
     }
+
+    const afterState = await readAgentWorldbookStateFromWorldbooks_ACU();
+    const afterNeedsDisable = afterState.source === 'worldbook'
+      && (afterState.control?.mode === 'agent' || afterState.control?.enabled === true);
+    const beforeHadWorldbookConfig = beforeState.source === 'worldbook';
+    const beforeNeedsDisable = beforeHadWorldbookConfig
+      && (beforeState.control?.mode === 'agent' || beforeState.control?.enabled === true);
+    const stateEntryDeletedByFullCleanup = beforeHadWorldbookConfig && afterState.source !== 'worldbook';
+
+    if (afterNeedsDisable || beforeNeedsDisable || stateEntryDeletedByFullCleanup) {
+      const preservedControl = afterState.source === 'worldbook'
+        ? afterState.control
+        : beforeState.control;
+      const writeResult = await writeAgentWorldbookControlToWorldbook_ACU({
+        ...preservedControl,
+        enabled: false,
+        mode: 'disabled',
+      });
+      if (!writeResult?.updated) {
+        return {
+          ok: false,
+          error: `Agent 世界书配置收敛失败（${writeResult?.reason || 'config_write_failed'}），已回滚模块开关。`,
+        };
+      }
+    }
+
+    resetAgentWorldbookRuntime_ACU();
     _set_pendingFinalGenerationGreenlights_ACU([]);
     return {
       ok: true,
