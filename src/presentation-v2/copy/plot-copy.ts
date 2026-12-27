@@ -1,6 +1,5 @@
 export const plotCopy = {
   pageTitle: "剧情推进",
-  unsupported: (modeLabel: string) => `当前填表模式为「${modeLabel}」，不支持也不需要剧情推进。`,
   nav: { settings: "剧情推进", preset: "剧情推进预设", worldbook: "剧情推进世界书" },
   controls: {
     title: "剧情推进",

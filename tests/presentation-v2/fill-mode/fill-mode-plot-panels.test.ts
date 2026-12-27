@@ -65,8 +65,7 @@ function createSettings() {
   } as any;
 }
 
-async function mountPlotPage(opts: {
-  uiTier?: 'low' | 'medium' | 'high';
+async function mountFillModePlotPanels(opts: {
   devOptions?: { plotAdvanced?: boolean };
   settings?: any;
   resolveCharacterBinding?: () => Promise<any>;
@@ -142,9 +141,9 @@ beforeEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('PlotPage', () => {
+describe('FillModePage 剧情推进区块', () => {
   it('渲染剧情推进设置、预设与世界书区块，且不再存在独立剧情推进侧栏页与死页提示', async () => {
-    const { mount, settings } = await mountPlotPage({ uiTier: 'low' });
+    const { mount, settings } = await mountFillModePlotPanels();
 
     expect(document.querySelector('.acu-v2-sidebar [data-page-id="plot"]')).toBeNull();
     const fillModeEntry = document.querySelector<HTMLButtonElement>('.acu-v2-sidebar [data-page-id="fill-mode"]');
@@ -215,7 +214,7 @@ describe('PlotPage', () => {
   });
 
   it('开发者选项关闭时，编辑抽屉不渲染"匹配替换"字段', async () => {
-    const { mount } = await mountPlotPage();
+    const { mount } = await mountFillModePlotPanels();
 
     const editButton = Array.from(document.querySelectorAll('button'))
       .find(b => b.getAttribute('title') === '编辑当前预设') as HTMLButtonElement | undefined;
@@ -234,7 +233,7 @@ describe('PlotPage', () => {
   });
 
   it('开发者选项开启时，在编辑抽屉渲染"匹配替换"字段（含 5 个数字字段）', async () => {
-    const { mount } = await mountPlotPage({ devOptions: { plotAdvanced: true } });
+    const { mount } = await mountFillModePlotPanels({ devOptions: { plotAdvanced: true } });
 
     expect(document.querySelector('.acu-v2-fill-mode-plot-recall')!.textContent || '').not.toContain('匹配替换（进阶）');
 
@@ -259,7 +258,7 @@ describe('PlotPage', () => {
   });
 
   it('编辑抽屉保存匹配替换参数到当前剧情推进预设', async () => {
-    const { mount, settings } = await mountPlotPage({ devOptions: { plotAdvanced: true } });
+    const { mount, settings } = await mountFillModePlotPanels({ devOptions: { plotAdvanced: true } });
 
     const editButton = Array.from(document.querySelectorAll('button'))
       .find(b => b.getAttribute('title') === '编辑当前预设') as HTMLButtonElement | undefined;
@@ -298,7 +297,7 @@ describe('PlotPage', () => {
   });
 
   it('任务 API 区域不暴露开发编号和 fallback 术语', async () => {
-    const { mount } = await mountPlotPage();
+    const { mount } = await mountFillModePlotPanels();
 
     const editButton = Array.from(document.querySelectorAll('button'))
       .find(b => b.getAttribute('title') === '编辑当前预设') as HTMLButtonElement | undefined;
@@ -318,7 +317,7 @@ describe('PlotPage', () => {
   });
 
   it('编辑预设抽屉的任务提示词段提供图标式上移和下移按钮', async () => {
-    const { mount } = await mountPlotPage();
+    const { mount } = await mountFillModePlotPanels();
 
     const editButton = Array.from(document.querySelectorAll('button'))
       .find(b => b.getAttribute('title') === '编辑当前预设') as HTMLButtonElement | undefined;
@@ -339,7 +338,7 @@ describe('PlotPage', () => {
   });
 
   it('编辑预设抽屉包含标签筛选，并将规则保存进预设', async () => {
-    const { mount, settings } = await mountPlotPage();
+    const { mount, settings } = await mountFillModePlotPanels();
 
     const editButton = Array.from(document.querySelectorAll('button'))
       .find(b => b.getAttribute('title') === '编辑当前预设') as HTMLButtonElement | undefined;
@@ -401,7 +400,7 @@ describe('PlotPage', () => {
   });
 
   it('每个 AcuPanel 都附常驻说明信息条（D22.5）', async () => {
-    const { mount } = await mountPlotPage();
+    const { mount } = await mountFillModePlotPanels();
     const panels = document.querySelectorAll('.acu-v2-fill-mode-plot-recall .acu-panel');
     expect(panels.length).toBeGreaterThanOrEqual(2);
     panels.forEach(panel => {
@@ -411,7 +410,7 @@ describe('PlotPage', () => {
   });
 
   it('剧情推进 API 预设下拉默认空选项 = "跟随当前活动"，并列出 apiStore 预设', async () => {
-    const { mount } = await mountPlotPage();
+    const { mount } = await mountFillModePlotPanels();
 
     const panel = Array.from(document.querySelectorAll('.acu-v2-fill-mode-plot-recall .acu-panel'))
       .find(p => (p.textContent || '').includes('剧情推进 API 预设'));
@@ -431,7 +430,7 @@ describe('PlotPage', () => {
   });
 
   it('点击"管理预设"按钮打开抽屉并显示已有预设', async () => {
-    const { mount } = await mountPlotPage();
+    const { mount } = await mountFillModePlotPanels();
 
     const gearButton = Array.from(document.querySelectorAll('button'))
       .find(b => b.getAttribute('title') === '管理预设') as HTMLButtonElement | undefined;
@@ -448,7 +447,7 @@ describe('PlotPage', () => {
   });
 
   it('剧情推进预设下拉直接使用 AcuPresetDropdown，显示任务数并支持切换与星标', async () => {
-    const { mount, settings } = await mountPlotPage();
+    const { mount, settings } = await mountFillModePlotPanels();
 
     const trigger = document.querySelector('#plot-preset-panel .acu-preset-dd__trigger') as HTMLButtonElement | null;
     expect(trigger).not.toBeNull();
@@ -478,7 +477,7 @@ describe('PlotPage', () => {
   });
 
   it('剧情推进预设下拉支持选择默认预设，并可将默认预设设为全局默认', async () => {
-    const { mount, settings } = await mountPlotPage();
+    const { mount, settings } = await mountFillModePlotPanels();
 
     const trigger = document.querySelector('#plot-preset-panel .acu-preset-dd__trigger') as HTMLButtonElement | null;
     expect(trigger).not.toBeNull();
@@ -511,7 +510,7 @@ describe('PlotPage', () => {
   it('当前为默认预设时主编辑按钮会从默认新建', async () => {
     const settings = createSettings();
     settings.plotSettings.lastUsedPresetName = '';
-    const { mount } = await mountPlotPage({ settings });
+    const { mount } = await mountFillModePlotPanels({ settings });
 
     const editButton = document.querySelector('button[title="从默认新建预设"]') as HTMLButtonElement | null;
     expect(editButton).not.toBeNull();
@@ -532,7 +531,7 @@ describe('PlotPage', () => {
   });
 
   it('管理抽屉从默认新建时使用内置默认任务初始化，并可保存为自定义预设', async () => {
-    const { mount, settings } = await mountPlotPage();
+    const { mount, settings } = await mountFillModePlotPanels();
 
     const gearButton = Array.from(document.querySelectorAll('button'))
       .find(b => b.getAttribute('title') === '管理预设') as HTMLButtonElement | undefined;
@@ -570,7 +569,7 @@ describe('PlotPage', () => {
   });
 
   it('面板导入按钮会导入为预设并切换当前聊天使用', async () => {
-    const { mount, settings } = await mountPlotPage();
+    const { mount, settings } = await mountFillModePlotPanels();
 
     const input = document.querySelector('.acu-v2-fill-mode-plot-recall .acu-file-button__input') as HTMLInputElement | null;
     expect(input).not.toBeNull();
@@ -594,7 +593,7 @@ describe('PlotPage', () => {
   });
 
   it('世界书来源选择器支持角色卡来源与手动多选', async () => {
-    const { mount, settings } = await mountPlotPage();
+    const { mount, settings } = await mountFillModePlotPanels();
 
     const picker = document.querySelector('.acu-v2-wb-source-picker') as HTMLElement | null;
     expect(picker).not.toBeNull();
@@ -627,7 +626,7 @@ describe('PlotPage', () => {
   it('角色世界书 binding 读取失败时显示明确错误且不将失败持久化为空选择', async () => {
     const settings = createSettings();
     const bindingError = new Error('host binding read failed');
-    const { mount, mockGetCurrentCharacterWorldbookBinding } = await mountPlotPage({
+    const { mount, mockGetCurrentCharacterWorldbookBinding } = await mountFillModePlotPanels({
       settings,
       resolveCharacterBinding: async () => { throw bindingError; },
     });
@@ -643,7 +642,7 @@ describe('PlotPage', () => {
   });
 
   it('世界书条目列表渲染可见条目并过滤数据库生成条目', async () => {
-    const { mount } = await mountPlotPage();
+    const { mount } = await mountFillModePlotPanels();
     await new Promise(r => setTimeout(r, 50));
 
     const entryList = document.querySelector('.acu-v2-wb-entries');
@@ -665,7 +664,7 @@ describe('PlotPage', () => {
   });
 
   it('世界书条目区域渲染"全选"和"全不选"按钮', async () => {
-    const { mount } = await mountPlotPage();
+    const { mount } = await mountFillModePlotPanels();
     await new Promise(r => setTimeout(r, 50));
 
     const toolbar = document.querySelector('.acu-v2-wb-entry-toolbar');
@@ -681,7 +680,7 @@ describe('PlotPage', () => {
   });
 
   it('世界书条目区域渲染搜索过滤输入框', async () => {
-    const { mount } = await mountPlotPage();
+    const { mount } = await mountFillModePlotPanels();
     await new Promise(r => setTimeout(r, 50));
 
     const filterInput = document.querySelector('.acu-v2-wb-entry-toolbar__filter .acu-input') as HTMLInputElement | null;
@@ -695,7 +694,7 @@ describe('PlotPage', () => {
     const settings = createSettings();
     settings.plotSettings.plotWorldbookConfig.enabledEntries = {};
 
-    const { mount } = await mountPlotPage({ settings });
+    const { mount } = await mountFillModePlotPanels({ settings });
     await new Promise(r => setTimeout(r, 50));
 
     expect(settings.plotSettings.plotWorldbookConfig.enabledEntries['CharBook']).toBeDefined();

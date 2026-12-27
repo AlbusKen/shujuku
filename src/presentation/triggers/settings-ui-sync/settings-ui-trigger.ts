@@ -476,8 +476,8 @@ export function cancelPendingAutoFillEvent_ACU(): void {
         const message = result.failedGroups > 0
             ? (firstError
                 ? `并发分组更新有 ${result.failedGroups} 组失败：${firstError}`
-                : `并发分组更新有 ${result.failedGroups} 组失败，请查看「高级工具 → 运行日志」。`)
-            : (firstError || '自动填表未完成，请查看「高级工具 → 运行日志」。');
+                : `并发分组更新有 ${result.failedGroups} 组失败，请查看「运行日志」页。`)
+            : (firstError || '自动填表未完成，请查看「运行日志」页。');
         showToastr_ACU('error', message, errorCode ? { code: errorCode } : {});
     }
     if (result.postCommitWarnings?.length) {

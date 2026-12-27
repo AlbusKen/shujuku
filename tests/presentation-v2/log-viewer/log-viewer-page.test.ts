@@ -62,15 +62,9 @@ async function mountLogViewerPage(seedLogs = true, warnLogEnabled = seedLogs) {
     devOptions: { warnLogEnabled },
   }));
 
-  vi.doMock('../../../src/service/settings/settings-service', async () => {
-    const actual = await vi.importActual<typeof import('../../../src/service/settings/settings-service')>(
-      '../../../src/service/settings/settings-service',
-    );
-    return {
-      ...actual,
-      saveSettings_ACU: vi.fn(() => ({ saved: true, storageType: 'memory' })),
-    };
-  });
+  vi.doMock('../../../src/service/settings/settings-service', () => ({
+    saveSettings_ACU: vi.fn(() => ({ saved: true, storageType: 'memory' })),
+  }));
 
   const logBuffer = await import('../../../src/shared/log-buffer');
   if (seedLogs) {

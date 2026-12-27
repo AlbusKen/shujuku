@@ -725,7 +725,7 @@ export function useManualUpdate(): ManualUpdateState {
           ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '写入后校验未通过')
           : (result.error
               ? `写入后发现数据不一致（${result.error}），已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。`
-              : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。详细信息可在「高级工具 → 运行日志」查看。');
+              : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。详细信息可在「运行日志」页查看。');
         finishToast('error', msg, result.diagnosticCode);
       } else if (result.outcome === 'blocked') {
         const msg = result.diagnosticCode

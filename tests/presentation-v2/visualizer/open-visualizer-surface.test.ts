@@ -114,7 +114,7 @@ describe('openVisualizerSurface_ACU', () => {
 
     expect(result).toBe(true);
     expect(document.getElementById('acu-app-v2')?.style.display).toBe('');
-    expect(document.querySelector('.acu-v2-app__page-title')?.textContent).toBe('API');
+    expect(document.querySelector('.acu-v2-app__page-title')?.textContent).toBe('API 配置');
     expect(document.querySelector('[data-acu-visualizer-surface]')).toBeNull();
     await resetMountedApp();
   });

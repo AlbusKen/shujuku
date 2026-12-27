@@ -358,7 +358,7 @@
             type="button"
             class="acu-desk-pet-menu__action"
             role="menuitem"
-            title="打开高级工具页的运行日志"
+            title="打开运行日志页"
             @click="emit('open-logs')"
           >
             <svg class="acu-desk-pet-menu__icon" viewBox="0 0 16 16" aria-hidden="true">
