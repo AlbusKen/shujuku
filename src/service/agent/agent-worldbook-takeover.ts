@@ -1628,11 +1628,10 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
       if (currentState.source === 'worldbook'
         && (currentState.control?.enabled === true || currentState.control?.mode === 'agent')) {
         const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU({
-          snapshot: finalizedSnapshot,
           control: { enabled: false, mode: 'disabled' },
         });
         if (stateWriteResult.updated) {
-          persistentSnapshot = finalizedSnapshot;
+          persistentSnapshot = stateWriteResult.snapshot ?? currentState.snapshot;
           disabledControlWritten = true;
         } else {
           stateWriteFailed += 1;

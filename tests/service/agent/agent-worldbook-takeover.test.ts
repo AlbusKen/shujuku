@@ -2123,7 +2123,6 @@ describe('#88 clearLegacyPlotAgentWorldbookSnapshot_ACU 旁路写入门禁', () 
     expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
     expect(mockWriteAgentWorldbookState).toHaveBeenCalledTimes(1);
     expect(mockWriteAgentWorldbookState).toHaveBeenCalledWith({
-      snapshot: { active: false, selectionSignature, createdAt: 0, books: {} },
       control: { enabled: false, mode: 'disabled' },
     });
 
@@ -2141,6 +2140,46 @@ describe('#88 clearLegacyPlotAgentWorldbookSnapshot_ACU 旁路写入门禁', () 
     expect(defaultRes.updated).toBe(false);
     expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
     expect(mockWriteAgentWorldbookState).not.toHaveBeenCalled();
+  });
+
+  it('preserveDisabledControl: true 且存在签名失配的活跃快照时，仅 patch control 不传 snapshot，保留原活跃快照', async () => {
+    const mismatchedSnapshot = {
+      active: true,
+      selectionSignature: buildWorldbookSelectionSignature_ACU(['旧世界书']),
+      createdAt: 200,
+      books: {
+        旧世界书: [
+          { uid: 9, takeoverStatus: 'applied', previousEnabled: true, previousKeys: ['旧钥匙'], previousType: 'keyword', commentHash: 'hash:旧条目' },
+        ],
+      },
+    };
+    mockStateSnapshot.current = mismatchedSnapshot;
+    mockReadAgentWorldbookState.mockResolvedValue({
+      source: 'worldbook',
+      bookName: '角色A世界书',
+      control: { enabled: true, mode: 'agent', agentApiPreset: 'CardPreset' },
+      snapshot: mismatchedSnapshot,
+    });
+    mockWriteAgentWorldbookState.mockResolvedValueOnce({
+      updated: true,
+      bookName: '角色A世界书',
+      control: { enabled: false, mode: 'disabled', agentApiPreset: 'CardPreset' },
+      snapshot: mismatchedSnapshot,
+    });
+
+    const res = await restoreWorldbookGreenlights_ACU({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
+
+    expect(res.updated).toBe(true);
+    expect(res.failed).toBe(0);
+    expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
+    expect(mockWriteAgentWorldbookState).toHaveBeenCalledTimes(1);
+    const writeArg = mockWriteAgentWorldbookState.mock.calls[0][0];
+    expect(writeArg).toEqual({ control: { enabled: false, mode: 'disabled' } });
+    expect(Object.prototype.hasOwnProperty.call(writeArg, 'snapshot')).toBe(false);
+    expect(getPlotAgentWorldbookSnapshot_ACU()).toEqual(mismatchedSnapshot);
   });
 });
 
