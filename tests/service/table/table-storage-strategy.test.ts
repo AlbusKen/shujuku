@@ -630,6 +630,51 @@ describe('table-storage-strategy', () => {
       expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
     });
 
+    it('R11 重载因切聊提前退出，旧切换抛错不能保留上个聊天的 ready', async () => {
+      const api = SillyTavern_API_ACU;
+      const key = currentChatFileIdentifier_ACU;
+      onTestFinished(() => {
+        _set_SillyTavern_API_ACU(api);
+        _set_currentChatFileIdentifier_ACU(key);
+      });
+      setMockChatScope_ACU('chat-a');
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const fail = deferred_ACU();
+      nativeReloadGate = fail.promise.then(() => { throw new Error('合并失败'); });
+      mockStorageMode = 'native';
+      const switching = switchStorageMode('native');
+      mockStorageMode = 'sqlite';
+      const reload = reloadStorageProvider();
+      setMockChatScope_ACU('chat-b');
+      await expect(reload).resolves.toMatchObject({ ok: false, scopeChanged: true, failureCode: 'stale_load_discarded' });
+      fail.resolve();
+      await expect(switching).rejects.toThrow('合并失败');
+      expect(getStorageRuntimeHealth_ACU().status).toBe('failed');
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(false);
+    });
+
+    it.each(['拒绝', '取消'])('R11 pending 导致重载%s后，旧切换抛错仍阻止 ensure', async reason => {
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const scope = { chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU() };
+      const pending = { all: false, sheetKeys: ['sheet_0'] };
+      onTestFinished(() => clearRuntimeOnlyPendingSheets_ACU(scope));
+      const fail = deferred_ACU();
+      nativeReloadGate = fail.promise.then(() => { throw new Error('合并失败'); });
+      mockStorageMode = 'native';
+      const switching = switchStorageMode('native');
+      mockStorageMode = 'sqlite';
+      markRuntimeOnlyPendingSheets_ACU(scope, pending);
+      const result = await reloadStorageProvider(reason === '取消' ? { confirmDiscard: async () => false } : {});
+      expect(result.error).toContain('未落盘');
+      fail.resolve();
+      await expect(switching).rejects.toThrow('合并失败');
+      expect(getStorageRuntimeHealth_ACU().status).toBe('failed');
+      await expect(ensureStorageProviderReady_ACU()).rejects.toBeInstanceOf(SqliteWasmRecoveryBlockedError_ACU);
+      expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual(pending);
+    });
+
     it('R9 切换准入后原实例新增 pending，加载抛错后 ensure 拒绝覆盖', async () => {
       mockStorageMode = 'sqlite';
       await initStorageProvider();

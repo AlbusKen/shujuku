@@ -449,7 +449,7 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
   let original: {
     provider: ITableStorageProvider | null;
     data: typeof currentJsonTableData_ACU;
-    initEpoch: number;
+    loadToken: number;
     scope: ChatOperationScopeSnapshot_ACU;
   } | undefined;
   try {
@@ -459,7 +459,7 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
       original ??= {
         provider: currentProvider,
         data: currentJsonTableData_ACU,
-        initEpoch: initializationEpoch_ACU,
+        loadToken: runtimeHealth.loadToken,
         scope: captureChatOperationScope_ACU(),
       };
       nextProvider = createProvider(mode);
@@ -543,8 +543,8 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
         status: 'degraded', expectedMode: mode, activeMode: 'native',
         failureCode: 'provider_fallback', error: e?.message || String(e),
       });
-    } else if (activeReload_ACU || (original && initializationEpoch_ACU !== original.initEpoch)) {
-      // 初始化或重载已接管运行时，旧切换不得回填表数据或改写就绪状态。
+    } else if (original && runtimeHealth.loadToken !== original.loadToken) {
+      // 只有实际发布了新健康状态才算接管，排队后被拒绝或取消的重载不算。
       throw e;
     } else if (
       original?.provider
