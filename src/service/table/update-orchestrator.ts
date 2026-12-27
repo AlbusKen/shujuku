@@ -1,3 +1,4 @@
+import { activeNewColumns_ACU, copyNewColumnValues_ACU, type NewColumnBatch_ACU, type NewColumnProgress_ACU } from './new-column-fill';
 /**
  * service/table/update-orchestrator.ts — 表格更新编排（service 层：纯业务逻辑）
  * 从 presentation/triggers/update-process.ts 提取。
@@ -35,7 +36,7 @@ import { getAggregatedSummaryVectorIndexSnapshot_ACU } from '../vector/summary-v
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { isVectorPipelineEnabledForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
 
-import { countAiMessagesUpToIndex_ACU, getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFromChat_ACU } from './table-history';
+import { countAiMessagesUpToIndex_ACU, getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFromChat_ACU, getLatestAiMessageIndexFromChat_ACU } from './table-history';
 import { planManualCatchUpWaves_ACU, type ManualCatchUpPlan_ACU, type ManualCatchUpWave_ACU } from './manual-fill-planner';
 import { getFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
@@ -778,6 +779,7 @@ async function settleStagedBoundaryAndPublish_ACU(
 }
 
 export interface GroupFillJob_ACU {
+    newColumnBatch?: NewColumnBatch_ACU;
     /** 只消费显式快照，不初始化物理聊天 Sheet Guide。 */
     isolatedSnapshot?: boolean;
     /** 仅用于只读填表收集；逻辑目标不经过物理写入口。 */
@@ -1040,6 +1042,7 @@ function intersectTemplateScopeWithHistoricalData_ACU(
 type ManualRuntimeUpdateGroup_ACU = Omit<GroupedRuntimeUpdateGroup_ACU, 'key'>;
 
 export interface GroupedRuntimeUpdateGroup_ACU {
+    newColumnBatch?: NewColumnBatch_ACU;
     key: string;
     groupId: number;
     indices: number[];
@@ -2180,6 +2183,16 @@ export async function collectGroupFillResponse_ACU(
         if (error?.name === 'AbortError' || isStopped()) return { job, success: false, attempt: 0, aborted: true };
         throw error;
     }
+    if (job.newColumnBatch && dynamicContent?.ok !== false && dynamicContent) {
+        const { progress, floors } = job.newColumnBatch;
+        const targets = (job.targetSheetKeys || []).map(key => {
+            const sheet = job.baseSnapshot[key];
+            const columns = activeNewColumns_ACU(progress[key], sheet, floors?.[0]);
+            return sheet.name + '：' + columns.map(c => c.header).join('、');
+        });
+        dynamicContent.tableDataText = (dynamicContent.tableDataText || '')
+            + '\n本次仅补新列：' + targets.join('；') + '。只更新已有行中为空或为模板默认值的这些列。不要增删行、修改其他列或覆盖已有内容。没有依据时留空。';
+    }
     prepareSpan.end({ success: Boolean(dynamicContent) });
     options.assertCurrent?.();
     if (dynamicContent && typeof dynamicContent === 'object' && dynamicContent.ok === false) {
@@ -2611,6 +2624,56 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             seenTargetSheetKeys.add(sheetKey);
             allTargetSheetKeySet.add(sheetKey);
         }
+    }
+
+    if (firstJob.newColumnBatch) {
+        // 模型编辑仅在隔离副本执行。两个存储模式共用同一处按行身份、列范围的写入裁剪。
+        const data = JSON.parse(JSON.stringify(baseSnapshot));
+        const progress: NewColumnProgress_ACU = {};
+        const modifiedKeys: string[] = [];
+        for (const response of sortedResponses) {
+            const batch = response.job.newColumnBatch!;
+            let candidate = JSON.parse(JSON.stringify(baseSnapshot));
+            if (!isEmptyOrSqlCommentOnlyTableEdit_ACU(response.tableEditText!)) {
+                if (isSqliteMode()) {
+                    const result = await applySqlEditsToTableDataSnapshot_ACU(response.tableEditText!, candidate, options.updateMode, {
+                        targetSheetKeys: response.job.targetSheetKeys, requireSheetScopedOperations: true, allowSingleTargetFallback: true,
+                    });
+                    if (!result.success || !result.workingData) return { success: false, modifiedKeys: [], error: result.error || '补新列 SQL 执行失败。', errorCategory: 'model' };
+                    candidate = result.workingData;
+                } else {
+                    const result = parseAndApplyTableEditsToData_ACU(response.aiResponse!, candidate, options.updateMode, false);
+                    if (!(typeof result === 'object' ? result?.success : result)) return { success: false, modifiedKeys: [], error: '补新列编辑无效。', errorCategory: 'model' };
+                }
+            }
+            for (const key of response.job.targetSheetKeys || []) {
+                const columns = batch.progress[key];
+                const active = activeNewColumns_ACU(columns, data[key], batch.floors?.[0]);
+                if (copyNewColumnValues_ACU(data[key], candidate[key], active, isSqliteMode())) modifiedKeys.push(key);
+                const end = batch.floors?.[batch.floors.length - 1];
+                progress[key] = columns.map(column => active.includes(column)
+                    ? { ...column, completedAiFloor: end ?? column.completedAiFloor, autoPending: false } : column);
+            }
+        }
+        const committed = await runTableUpdateCommit_ACU({
+            source: 'group_fill', reason: '补新列', signal: options.signal, chatView: options.chatView, swipeBody: options.swipeBody,
+            chatKey: capturedChatKey, isolationKey: capturedIsolationKey, baseRevision: options.baseRevision,
+            writeSet: buildWriteSetForSheetKeys_ACU([...allTargetSheetKeySet], data), workingDataMode: 'none',
+            targetMessageIndex: options.saveTargetIndex, targetSheetKeys: modifiedKeys, trackingSheetKeys: modifiedKeys,
+            trackAsUpdate: false, newColumnProgress: progress,
+            operations: buildIncrementalSheetOperationsFromDiff_ACU(baseSnapshot, data, modifiedKeys),
+        }, async () => {
+            if (isSqliteMode() && !options.chatView && modifiedKeys.length) {
+                const provider = await ensureStorageProviderReady_ACU();
+                provider.syncSheetRowsFromData_ACU!(data, modifiedKeys);
+            }
+            return { success: true, tableData: data, value: modifiedKeys };
+        });
+        if (!committed.success) return { success: false, modifiedKeys: [], error: committed.error, aborted: committed.aborted, errorCategory: committed.errorCategory };
+        for (const response of sortedResponses) {
+            for (const key of response.job.targetSheetKeys || []) response.job.newColumnBatch!.progress[key] = progress[key];
+        }
+        return { success: true, modifiedKeys, tableData: data };
     }
 
     const hasSqlResponse = isSqliteMode() && sortedResponses.some(isGroupFillSqlResponse_ACU);
@@ -3674,10 +3737,11 @@ async function processGroupedRuntimeChunkCore_ACU(
             const batchNumber = i + 1;
             const firstMessageIndexOfBatch = batchIndices[0];
             const lastMessageIndexOfBatch = batchIndices[batchIndices.length - 1];
-            const finalSaveTargetIndex = lastMessageIndexOfBatch;
+            const finalSaveTargetIndex = group.newColumnBatch
+                ? getLatestAiMessageIndexFromChat_ACU(executionScope.promptMessages) : lastMessageIndexOfBatch;
 
             const updateMode = resolveUpdateMode_ACU(mode);
-            const bucketKey = `${finalSaveTargetIndex}|${batchNumber}|${updateMode}|${options.isImportMode === true ? 1 : 0}`;
+            const bucketKey = `${group.newColumnBatch ? 'columns' : ''}${finalSaveTargetIndex}|${batchNumber}|${updateMode}|${options.isImportMode === true ? 1 : 0}`;
             const plannedJob: PlannedGroupedRuntimeJob_ACU = {
                 group,
                 batchNumber,
@@ -3939,6 +4003,11 @@ async function processGroupedRuntimeChunkCore_ACU(
                 };
 
                 jobs.push({
+                    ...(plannedJob.group.newColumnBatch ? { newColumnBatch: {
+                        progress: plannedJob.group.newColumnBatch.progress,
+                        floors: plannedJob.group.newColumnBatch.floors?.slice(
+                            (plannedJob.batchNumber - 1) * plannedJob.group.batchSize, plannedJob.batchNumber * plannedJob.group.batchSize),
+                    } } : {}),
                     groupKey: plannedJob.group.key,
                     groupId: plannedJob.group.groupId,
                     batchNumber: plannedJob.batchNumber,
@@ -5298,6 +5367,13 @@ export async function processUpdatesBatch_ACU(
     }
 
     const { targetSheetKeys, batchSize: specificBatchSize, requestOptions } = options;
+    if (options.newColumnBatch) {
+        const { success, aborted, error, postCommitWarnings } = await processGroupedRuntimeChunk_ACU([{
+            key: options.groupKey, groupId: options.groupId, indices: indicesToUpdate, batchSize: specificBatchSize,
+            sheetKeys: targetSheetKeys, requestOptions, newColumnBatch: options.newColumnBatch,
+        }], mode, options);
+        return { success, aborted, error, postCommitWarnings };
+    }
     const chatView: TableFillChatView_ACU | undefined = options.chatView;
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
     const batchAbortController: AbortController = options.abortController ?? new AbortController();
@@ -5621,7 +5697,8 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
 
     const effectiveAiMessageIndices = collectEffectiveAiMessageIndices_ACU(chat);
     const isolationKey = getCurrentIsolationKey_ACU();
-    const plan = planManualCatchUpWaves_ACU(effectiveAiMessageIndices, selectedSheetKeys.map(sheetKey => {
+    const progress: NewColumnProgress_ACU = {};
+    const inputs = selectedSheetKeys.map(sheetKey => {
         const sheet = runtimeTableData?.[sheetKey] || templateData[sheetKey] || {};
         const history = resolveTableHistoryStateFromChat_ACU(chat, {
             sheetKey,
@@ -5629,6 +5706,7 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
             isolationKey,
             settings: settings_ACU,
         });
+        if (history.newColumns) progress[sheetKey] = history.newColumns;
         const updateConfig = sheet.updateConfig || {};
         const groupId = Number.isFinite(updateConfig.groupId) ? Math.trunc(updateConfig.groupId) : -1;
         const preset = resolveTableApiPresetOverride_ACU(sheet.name);
@@ -5642,8 +5720,25 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
             updateMode: 'manual_independent',
             executionKind: isSqliteMode() ? 'sql' as const : 'standard' as const,
         };
-    }), messageIndex => !isNonFillAiFloor_ACU(chat[messageIndex]));
-
+    });
+    const eligible = (index: number) => !isNonFillAiFloor_ACU(chat[index]);
+    const plan = planManualCatchUpWaves_ACU(effectiveAiMessageIndices, inputs, eligible);
+    const ranges = inputs.flatMap(input => {
+        const columns = progress[input.sheetKey];
+        if (!columns) return [];
+        return columns.filter(column => activeNewColumns_ACU([column], runtimeTableData![input.sheetKey], column.completedAiFloor + 1).length)
+            .map(column => ({ ...input, lastCompletedAiFloor: column.completedAiFloor, endAiFloor: column.targetAiFloor }));
+    });
+    if (ranges.length) {
+        const floors = new Map(effectiveAiMessageIndices.map((index, i) => [index, i + 1]));
+        const additions = planManualCatchUpWaves_ACU(effectiveAiMessageIndices, ranges, eligible);
+        for (const wave of additions.waves) {
+            wave.newColumnBatch = { progress, floors: wave.messageIndices.map(index => floors.get(index)!) };
+            wave.sheetKeys = [...new Set(wave.sheetKeys)];
+            for (const group of wave.groups) group.sheetKeys = [...new Set(group.sheetKeys)];
+        }
+        plan.waves.unshift(...additions.waves);
+    }
     return { success: true, plan };
 }
 
@@ -6122,9 +6217,14 @@ export async function orchestrateManualCatchUp_ACU(
     if (!planningResult.success || !planningResult.plan) {
         return { success: false, error: planningResult.error || '无法生成手动追平计划。' };
     }
-    let plan = planningResult.plan;
+    const columnWaves = planningResult.plan.waves.filter(wave => wave.newColumnBatch);
+    const normalPlan = (input: ManualCatchUpPlan_ACU) => columnWaves.length
+        ? { ...input, waves: input.waves.filter(wave => !wave.newColumnBatch) } : input;
+    let plan = normalPlan(planningResult.plan);
     let selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
-    const confirmedBaselinePlan = options.confirmedPlan ?? plan;
+    const confirmedBaselinePlan = options.confirmedPlan && columnWaves.length
+        ? { ...options.confirmedPlan, waves: options.confirmedPlan.waves.filter(w => !w.newColumnBatch) }
+        : options.confirmedPlan ?? plan;
 
     // 确认后 TOCTOU 复检（service 层最终准入）：
     // UI 层在调用前已复检一次，但 orchestrator 内部跨越了 loadAllChatMessages/reloadStorage
@@ -6151,6 +6251,39 @@ export async function orchestrateManualCatchUp_ACU(
         }
     }
 
+    let columnCommits = 0;
+    if (columnWaves.length) {
+        const maxGroups = Math.max(1, Math.trunc(Number(settings_ACU.maxConcurrentGroups) || 1));
+        _set_isAutoUpdatingCard_ACU(true);
+        try {
+            for (const wave of columnWaves) {
+                for (let start = 0; start < wave.groups.length; start += maxGroups) {
+                    if (!isInitialScopeCurrent()) return buildScopeSwitchedBlockedResult(planningResult.plan, columnCommits > 0);
+                    const groups = wave.groups.slice(start, start + maxGroups).map(group => ({
+                        ...group, indices: wave.messageIndices, newColumnBatch: wave.newColumnBatch,
+                    }));
+                    const result = await processGroupedRuntimeChunk_ACU(groups, 'manual_independent', {
+                        abortController: options.abortController, respectGlobalStop: false, manualCatchUpRun: true,
+                        syncAfterCommit: false, onProgress: options.onProgress,
+                    });
+                    columnCommits += result.committedBucketCount;
+                    if (!result.success) {
+                        if (columnCommits && isInitialScopeCurrent()) await refreshData();
+                        return { success: false, error: result.error, outcome: result.aborted ? 'stopped' : 'blocked',
+                            committedBucketCount: columnCommits, dataCommitted: columnCommits > 0, catchUpPlan: planningResult.plan };
+                    }
+                }
+            }
+            if (!isInitialScopeCurrent()) return buildScopeSwitchedBlockedResult(planningResult.plan, columnCommits > 0);
+            if (!plan.waves.length) {
+                await refreshData();
+                return { success: true, outcome: 'complete', committedBucketCount: columnCommits,
+                    dataCommitted: columnCommits > 0, catchUpPlan: planningResult.plan };
+            }
+        } finally {
+            _set_isAutoUpdatingCard_ACU(false);
+        }
+    }
     if (plan.waves.length === 0) {
         return {
             success: true,
@@ -6628,7 +6761,7 @@ export async function orchestrateManualCatchUp_ACU(
                     diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
                 };
             }
-            plan = replannedResult.plan;
+            plan = normalPlan(replannedResult.plan);
             selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
             if (!catchUpPlanMatchesConfirmedScope_ACU(confirmedBaselinePlan, plan)) {
                 return {
@@ -7448,8 +7581,8 @@ export async function orchestrateManualCatchUp_ACU(
         return {
             success: true,
             outcome: 'complete',
-            committedBucketCount,
-            dataCommitted: committedBucketCount > 0,
+            committedBucketCount: committedBucketCount + columnCommits,
+            dataCommitted: committedBucketCount + columnCommits > 0,
             replayVerified: true,
             terminalProgressSaved: true,
             catchUpPlan: plan,

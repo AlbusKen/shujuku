@@ -7,6 +7,8 @@ import { hasTransitionCheckpointTagData_ACU, redirectReplaySheetKey_ACU, resolve
 import { isReplayableV2TagData_ACU, type V2FrameRef_ACU } from './storage-frame-v2-root';
 
 export interface TableHistoryState_ACU {
+    newColumns?: import('./new-column-fill').NewColumnFill_ACU[];
+    introductionFloor?: number;
     latestAiMessageIndex: number;
     latestDataMessageIndex: number;
     lastTrackedUpdateMessageIndex: number;
@@ -326,6 +328,8 @@ export function resolveTableHistoryStatesFromChat_ACU(
     }
 
     // 只展开本次回放确实重定向的键。旧版独立数据仍按原键匹配。
+    const introductionFloors = new Map<string, number>();
+    const newColumns = new Map<string, import('./new-column-fill').NewColumnFill_ACU[]>();
     const mergedKeys = new Map<string, string[]>();
     for (const [isolationKey, frameRefs] of framesByIsolation) {
         if (!frameRefs.length) continue;
@@ -333,6 +337,7 @@ export function resolveTableHistoryStatesFromChat_ACU(
         for (const [key, floor] of identity.introductionFloors ?? []) {
             const target = redirectReplaySheetKey_ACU(identity, key);
             if (uniqueOptions.get(target)?.isolationKey === isolationKey) {
+                introductionFloors.set(target, floor);
                 importBaselineBySheetKey.set(target, Math.max(importBaselineBySheetKey.get(target) ?? 0, floor));
             }
         }
@@ -350,7 +355,11 @@ export function resolveTableHistoryStatesFromChat_ACU(
         const keys = [sheetKey, ...(mergedKeys.get(sheetKey) ?? [])];
         for (const { frame, aiFloor } of framesByIsolation.get(options.isolationKey)!) {
             if (!isV2TagData_ACU({ storageFrame: frame })) continue;
-            for (const key of keys) baseline = Math.max(baseline, getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor));
+            for (const key of keys) {
+                baseline = Math.max(baseline, getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor));
+                const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
+                if (Array.isArray(columns)) newColumns.set(sheetKey, columns);
+            }
         }
         importBaselineBySheetKey.set(sheetKey, baseline);
         mutable.set(sheetKey, {
@@ -403,7 +412,11 @@ export function resolveTableHistoryStatesFromChat_ACU(
 
     const result = new Map<string, TableHistoryState_ACU>();
     for (const [sheetKey, state] of mutable) {
+        const columns = newColumns.get(sheetKey)?.map(column => column.autoPending && state.lastTrackedUpdateAiFloor > column.addedAiFloor
+            ? { ...column, autoPending: false } : column);
         result.set(sheetKey, {
+            ...(columns?.length ? { newColumns: columns } : {}),
+            ...(introductionFloors.has(sheetKey) ? { introductionFloor: introductionFloors.get(sheetKey) } : {}),
             latestAiMessageIndex,
             latestDataMessageIndex: state.latestDataMessageIndex,
             lastTrackedUpdateMessageIndex: state.lastTrackedUpdateMessageIndex,

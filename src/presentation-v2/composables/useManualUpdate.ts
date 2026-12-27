@@ -696,13 +696,13 @@ export function useManualUpdate(): ManualUpdateState {
         return;
       }
       const waveSummary = plan.waves.map((wave, index) =>
-        `第 ${index + 1} 批：${formatAiFloorRange_ACU(wave.startAiFloor, wave.endAiFloor)}；${wave.sheetKeys.map(key => sheetNames.value[key] || key).join('、')}`
+        `第 ${index + 1} 批：${wave.newColumnBatch ? '补新列 ' : ''}${formatAiFloorRange_ACU(wave.startAiFloor, wave.endAiFloor)}；${wave.sheetKeys.map(key => sheetNames.value[key] || key).join('、')}`
       ).join('\n');
       const skipFloors = normalizeNonNegativeInteger(settings_ACU.skipUpdateFloors, 0);
       const skipLine = skipFloors > 0 ? `跳过最新 ${skipFloors} 条 AI 回复（最新的先不补）。\n` : '';
       const confirmed = await dialogStore.confirm({
         title: '一键追平还没填的内容',
-        message: `会补齐所选表还没填的内容。\n目标：补到第 ${plan.targetAiFloor} 条 AI 回复\n会分 ${plan.waves.length} 批处理。\n${skipLine}\n${waveSummary}\n\n只会补每张表上次填完之后的新内容，不会回头修改已经填好的部分。\n开始前会再核对一次表格状态；如果发现表格有变化、可能影响已填内容，会在开始前停下，不会改动任何数据。`,
+        message: `会补齐所选表还没填的内容。\n目标：补到第 ${plan.targetAiFloor} 条 AI 回复\n会分 ${plan.waves.length} 批处理。\n${skipLine}\n${waveSummary}\n\n${plan.waves.some(wave => wave.newColumnBatch) ? '先给当前表格的已有行补新列，不覆盖已有内容，再按各表进度正常填表。' : '只会补每张表上次填完之后的新内容，不会回头修改已经填好的部分。'}\n开始前会再核对一次表格状态；如果发现表格有变化、可能影响已填内容，会在开始前停下，不会改动任何数据。`,
         confirmLabel: '开始追平',
         cancelLabel: '取消',
       });

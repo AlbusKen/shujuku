@@ -3329,12 +3329,16 @@ export function collectScheduleSummaryFromFramesV2_ACU(
 
   const root = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
   const { frameRefs, checkpointRef, transitionRef } = root;
+  const columnProgress: import('./new-column-fill').NewColumnProgress_ACU = {};
   const summary: TableScheduleSummaryV2_ACU = transitionRef
     ? sanitizeScheduleSummaryMapV2_ACU(transitionRef.checkpoint.scheduleSummary)
     : (checkpointRef?.frame.checkpoint
       ? sanitizeScheduleSummaryMapV2_ACU(checkpointRef.frame.checkpoint.scheduleSummary)
       : {});
   if (!transitionRef && checkpointRef?.frame.checkpoint) {
+    for (const [key, state] of Object.entries(checkpointRef.frame.checkpoint.scheduleSummary ?? {})) {
+      if (state?.newColumns) columnProgress[key] = state.newColumns;
+    }
     for (const sheetKey of Object.keys(checkpointRef.frame.checkpoint.data || {})) {
       let baseline = 0;
       try {
@@ -3357,6 +3361,7 @@ export function collectScheduleSummaryFromFramesV2_ACU(
 
   for (const ref of frameRefs) {
     if (!transitionRef && checkpointRef && ref.messageIndex < checkpointRef.messageIndex) continue;
+    if (ref.frame.newColumnProgress) Object.assign(columnProgress, ref.frame.newColumnProgress);
     const frameArtifactsAfterCutoff = !transitionRef
       || isFrameArtifactAfterSpv79TransitionCutoff_ACU(ref.messageIndex, transitionRef.checkpoint);
     // per-sheet artifact 没有 operationIndex；cutoff 消息及之前均由私有根的 summary 覆盖。
@@ -3451,6 +3456,10 @@ export function collectScheduleSummaryFromFramesV2_ACU(
     if (key === oldKey || !summary[oldKey]) continue;
     mergeProgress_ACU(summary, key, summary[oldKey]);
     delete summary[oldKey];
+  }
+  for (const [key, columns] of Object.entries(columnProgress)) {
+    const target = redirectReplaySheetKey_ACU(identity, key);
+    if (columns.length) (summary[target] ??= {}).newColumns = columns;
   }
   return summary;
 }

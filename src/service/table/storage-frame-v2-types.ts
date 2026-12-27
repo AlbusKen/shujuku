@@ -22,6 +22,8 @@ export interface TableMutationEventV2_ACU {
 }
 
 export interface TableCheckpointScheduleSummaryV2_ACU {
+  /** 压缩前各列的独立进度，不计入表的填表前沿。 */
+  newColumns?: import('./new-column-fill').NewColumnFill_ACU[];
   lastFilledAiFloor?: number;
   lastChangedAiFloor?: number;
   /** 导入恢复或新表加入时已覆盖的 AI 楼层，不代表实际执行过填表。 */
@@ -712,6 +714,7 @@ export interface TableSheetTimelineEventV2_ACU {
 }
 
 export interface TableStorageFrameV2_ACU {
+  newColumnProgress?: import('./new-column-fill').NewColumnProgress_ACU;
   version: 2;
   headRevision?: string | null;
   checkpoint?: TableCheckpointV2_ACU;

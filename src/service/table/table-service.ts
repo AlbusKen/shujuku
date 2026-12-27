@@ -56,6 +56,7 @@ export interface TableChatPersistOptions_ACU extends TableFillRequestGuard_ACU {
   revisionWriteSet?: TableWriteConflictUnitV2_ACU[];
   forceCheckpoint?: boolean;
   checkpointReason?: TableCheckpointV2_ACU['reason'];
+  newColumnProgress?: import('./new-column-fill').NewColumnProgress_ACU;
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
   /** 在本次 V2 entry 写入前替换指定 bucket 的历史增量。 */
@@ -361,6 +362,7 @@ async function persistTablesToChatMessageWithLockOption_ACU(
         batchId,
         forceCheckpoint: forceCheckpoint === true || treatAsEmptyBootstrap,
         checkpointReason: checkpointReason || (treatAsEmptyBootstrap ? 'init' : undefined),
+        newColumnProgress: options.newColumnProgress,
         manualRefillProgress,
         ...(manualRefillSessionV1 !== undefined ? { manualRefillSessionV1 } : {}),
         replaceExistingIncremental,

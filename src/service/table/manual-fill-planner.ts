@@ -1,6 +1,7 @@
 export interface ManualCatchUpSheetPlanInput_ACU {
   sheetKey: string;
   lastCompletedAiFloor: number;
+  endAiFloor?: number;
   groupId: number;
   batchSize: number;
   requestOptions?: Record<string, unknown> | null;
@@ -19,6 +20,7 @@ export interface ManualCatchUpGroup_ACU {
 }
 
 export interface ManualCatchUpWave_ACU {
+  newColumnBatch?: import('./new-column-fill').NewColumnBatch_ACU;
   startAiFloor: number;
   endAiFloor: number;
   messageIndices: number[];
@@ -102,7 +104,7 @@ export function planManualCatchUpWaves_ACU(
     .sort((left, right) => left.sheetKey.localeCompare(right.sheetKey));
 
   const ranges = eligibleInputs
-    .map(input => ({ input, start: normalizedFloor_ACU(input.lastCompletedAiFloor) + 1, end: targetAiFloor }))
+    .map(input => ({ input, start: normalizedFloor_ACU(input.lastCompletedAiFloor) + 1, end: Math.min(input.endAiFloor ?? targetAiFloor, targetAiFloor) }))
     .filter(range => range.start <= range.end);
   const boundaries = [...new Set(ranges.flatMap(range => [range.start, range.end + 1]))].sort((left, right) => left - right);
   const waves: ManualCatchUpWave_ACU[] = [];
