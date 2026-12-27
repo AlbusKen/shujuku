@@ -105,6 +105,7 @@ vi.mock('../../../src/data/storage/chat-history', () => ({
   LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU: '_acu_table_header_guide',
   MAX_CHAT_TEMPLATE_ARCHIVES_PER_TAG_ACU: 5,
   getChatScopedConfigContainer_ACU: mockGetChatScopedConfigContainer,
+  peekChatScopedConfigContainer_ACU: mockGetChatScopedConfigContainer,
   getChatSheetGuideContainer_ACU: mockGetChatSheetGuideContainer,
   normalizeChatScopedConfigContainer_ACU: mockNormalizeChatScopedConfigContainer,
   setChatScopedConfigContainer_ACU: mockSetChatScopedConfigContainer,
@@ -333,7 +334,7 @@ describe('getCurrentChatTemplateScopeState_ACU', () => {
     expect(getCurrentChatTemplateScopeState_ACU()).toBeNull();
   });
 
-  it('preset_link 旧状态读取时物化为 chat_override 快照', () => {
+  it('preset_link 普通读取只在内存物化，显式迁移仍写入 chat_override 快照', () => {
     const firstMsg: any = {};
     mockGetChatFirstLayerMessage.mockReturnValue(firstMsg);
     mockGetChatArray.mockReturnValue([firstMsg]);
@@ -358,6 +359,9 @@ describe('getCurrentChatTemplateScopeState_ACU', () => {
     expect(result!.mode).toBe('chat_override');
     expect(result!.presetName).toBe('预设A');
     expect(result!.templateStr).toBeTruthy();
+    expect(mockSetChatScopedConfigContainer).not.toHaveBeenCalled();
+    const migrated = getCurrentChatTemplateScopeState_ACU({ isolationKey: '', readOnly: false });
+    expect(migrated).toMatchObject({ mode: 'chat_override', presetName: '预设A', templateStr: result!.templateStr });
     expect(mockSetChatScopedConfigContainer).toHaveBeenCalled();
   });
 

@@ -2377,15 +2377,13 @@ export   function buildDefaultSettings_ACU() {
 
 export   function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}) {
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
-      const scopeOptions = readOnly
-          ? { isolationKey: normalizedKey, readOnly: true }
-          : { isolationKey: normalizedKey };
+      const scopeOptions = { isolationKey: normalizedKey, readOnly: readOnly ? true : 'lenient' } as const;
       const migratedScopeState = migrateLegacyTemplateScopeForCurrentChat_ACU(scopeOptions);
       const scopeState = getCurrentChatTemplateScopeState_ACU(scopeOptions) || migratedScopeState;
       const selectedPresetName = normalizeTemplatePresetSelectionValue_ACU(scopeState?.presetName || '');
       let targetSnapshot = null;
 
-      if (scopeState?.mode === 'chat_override' && scopeState?.templateStr) {
+      if (scopeState?.templateStr) {
           targetSnapshot = sanitizeTemplateSnapshotForChat_ACU(scopeState.templateStr);
       } else if (scopeState?.mode === 'preset_link') {
           if (selectedPresetName) {

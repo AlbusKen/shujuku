@@ -880,10 +880,13 @@ function buildTemplateScopeFromData_ACU(data: Record<string, any> | null | undef
 }
 
 function resolveManualRefillTemplateData_ACU(chat: any[], isolationKey: string): Record<string, any> | null {
-    const scopedState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey });
-    const globalSnapshot = scopedState ? null : getEffectiveGlobalTemplateForChat_ACU(getGlobalTemplateSnapshotForCurrentProfile_ACU(), { chat, isolationKey });
+    const scopedState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey, readOnly: 'lenient' });
+    const global = scopedState ? null : getGlobalTemplateSnapshotForCurrentProfile_ACU();
+    const globalSnapshot = scopedState ? null : getEffectiveGlobalTemplateForChat_ACU(global, { chat, isolationKey });
+    // 未保存指导表的旧聊天只能在清理前从存档解析表定义。已保存的模板仍保留原种子行。
+    const guide = !scopedState && globalSnapshot === global ? getChatSheetGuideDataForIsolationKey_ACU(isolationKey) : null;
     const effectiveTemplate = scopedState?.templateObj || scopedState?.templateStr
-        || globalSnapshot?.templateObj || globalSnapshot?.templateStr;
+        || guide || globalSnapshot?.templateObj || globalSnapshot?.templateStr;
     const snapshot = sanitizeTemplateSnapshotForChat_ACU(effectiveTemplate || null);
     if (!snapshot?.templateObj || typeof snapshot.templateObj !== 'object' || Array.isArray(snapshot.templateObj)) {
         return null;

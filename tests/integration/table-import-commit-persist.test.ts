@@ -54,6 +54,7 @@ vi.mock('../../src/data/storage/chat-history', () => ({
   getActiveChatStorageIdentity_ACU: (chat: unknown[]) => chat.length > 0 ? 'p3-import-chain' : '',
   getChatScopedConfigContainer_ACU: () => null, getChatSheetGuideContainer_ACU: () => null,
   peekChatScopedConfigContainer_ACU: () => null,
+  peekChatSheetGuideContainer_ACU: () => null,
   setChatScopedConfigContainer_ACU: vi.fn(), setChatSheetGuideContainer_ACU: vi.fn(),
 }));
 vi.mock('../../src/shared/utils', () => ({
@@ -82,7 +83,8 @@ describe('P3 import → commit → V2 persist', () => {
     const firstFrame = h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(firstFrame).toMatchObject({ checkpoint: { kind: 'full', reason: 'init', data: data('first') }, logEntries: [] });
 
-    expect(await importTableJsonThroughCommit_ACU(JSON.stringify(data('second')))).toMatchObject({ success: true, persisted: true });
+    const secondResult = await importTableJsonThroughCommit_ACU(JSON.stringify(data('second')));
+    expect(secondResult, secondResult.error).toMatchObject({ success: true, persisted: true });
     const secondFrame = h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(secondFrame.logEntries).toHaveLength(1);
     expect(secondFrame.logEntries[0]).toMatchObject({ source: 'import', operations: [{ kind: 'data_replace', reason: 'import', data: data('second') }] });

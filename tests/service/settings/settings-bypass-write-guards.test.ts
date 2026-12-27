@@ -57,6 +57,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
 }));
 
 vi.mock('../../../src/service/template/chat-scope/chat-scope-template', () => ({
+  getGlobalTemplateSnapshotForCurrentProfile_ACU: vi.fn(() => ({ templateStr: mockTemplateState.value })),
   getCurrentChatTemplateScopeState_ACU: vi.fn(() => null),
   buildChatTemplateScopeStateFromCurrent_ACU: vi.fn(() => null),
   setCurrentChatTemplateScopeState_ACU: vi.fn(),

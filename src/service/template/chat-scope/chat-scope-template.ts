@@ -407,14 +407,18 @@ import { isExplicitGlobalGuide_ACU, markGuideFollowingGlobal_ACU } from './chat-
   }
 
 
-  export function getCurrentChatTemplateScopeState_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}): any | null {
-      const container = readOnly ? peekChatScopedConfigContainer_ACU(chat, { strict: true }) : getChatScopedConfigContainer_ACU(chat);
+  // true 保留事务快照的严格校验；日常读取只禁止迁移落盘，仍允许旧版回退。
+  export type TemplateReadOnly_ACU = boolean | 'lenient';
+
+  export function getCurrentChatTemplateScopeState_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU(), readOnly = 'lenient' as TemplateReadOnly_ACU } = {}): any | null {
+      const strict = readOnly === true;
+      const container = readOnly ? peekChatScopedConfigContainer_ACU(chat, { strict }) : getChatScopedConfigContainer_ACU(chat);
       const rawSlots = container?.template;
       if (!rawSlots || typeof rawSlots !== 'object' || Array.isArray(rawSlots)) return null;
 
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
       let rawState = (rawSlots as Record<string, any>)[normalizedKey];
-      if (readOnly && Object.prototype.hasOwnProperty.call(rawSlots, normalizedKey)) {
+      if (strict && Object.prototype.hasOwnProperty.call(rawSlots, normalizedKey)) {
           if (!rawState || typeof rawState !== 'object' || Array.isArray(rawState)
               || rawState.mode !== undefined && !['inherit_global', 'chat_override', 'preset_link'].includes(rawState.mode)
               || rawState.isolationKey !== undefined && rawState.isolationKey !== normalizedKey) {
@@ -463,12 +467,12 @@ import { isExplicitGlobalGuide_ACU, markGuideFollowingGlobal_ACU } from './chat-
       return getDefaultTemplateSnapshot_ACU();
   }
 
-  function materializePresetLinkScopeState_ACU(scopeState: Record<string, any>, { isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}): any | null {
+  function materializePresetLinkScopeState_ACU(scopeState: Record<string, any>, { isolationKey = getCurrentIsolationKey_ACU(), readOnly = false as TemplateReadOnly_ACU } = {}): any | null {
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
       const normalizedState = normalizeChatTemplateScopeState_ACU(scopeState, { isolationKey: normalizedKey });
       if (normalizedState.mode !== 'preset_link') return null;
       const linkedPresetName = normalizeTemplatePresetSelectionValue_ACU(normalizedState.presetName || '');
-      const snapshot = resolveSnapshotForPresetName_ACU(linkedPresetName, { readOnly });
+      const snapshot = resolveSnapshotForPresetName_ACU(linkedPresetName, { readOnly: readOnly === true });
       if (!snapshot?.templateStr || !snapshot?.templateObj) return null;
       const guideData = buildChatSheetGuideDataFromTemplateObj_ACU(snapshot.templateObj, { stripSeedRows: false });
       const templateState = buildChatTemplateScopeStateFromCurrent_ACU({

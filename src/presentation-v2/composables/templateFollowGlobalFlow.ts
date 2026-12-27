@@ -163,7 +163,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
   if (warning) {
     toast.warning(warning, { muteable: false, durationMs: 6000 });
   } else {
-    toast.success('已清除聊天模板覆盖，当前聊天跟随全局模板。', { muteable: false });
+    toast.success('当前聊天已更新到最新全局模板。', { muteable: false });
   }
   flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
     toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });

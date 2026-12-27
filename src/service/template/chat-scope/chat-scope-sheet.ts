@@ -2,7 +2,7 @@
  * service/template/chat-scope/chat-scope-sheet.ts
  * Sheet 排序和清洗（E 组）
  */
-import { DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU} from '../../../shared/defaults-json.js';
+import { _set_TABLE_TEMPLATE_ACU } from '../../../shared/defaults-json.js';
 import { canPersistProfileTemplateNow_ACU } from '../../../shared/settings-load-readiness';
 import { readProfileTemplateFromStorage_ACU, saveCurrentProfileTemplate_ACU } from '../../../data/repositories/profile-repo';
 import { DEFAULT_TEMPLATE_PRESET_OPTION_VALUE_ACU, deriveTemplatePresetNameForImport_ACU, getCurrentTemplatePresetName_ACU, normalizeTemplatePresetSelectionValue_ACU } from '../../../shared/template-preset-utils';
@@ -23,7 +23,7 @@ import { readIsolatedTagData_ACU, readLegacyIndependentData_ACU, readLegacyStand
 import { normalizeGuideData_ACU } from './chat-scope-base';
 import { normalizeSheetGuideRowIds_ACU } from './sheet-guide-row-id-normalizer';
 import { getCurrentChatTemplateScopeState_ACU, buildChatTemplateScopeStateFromCurrent_ACU, setCurrentChatTemplateScopeState_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU } from './chat-scope-template';
-import { peekExplicitGlobalGuide_ACU } from './chat-scope-global';
+
 import { migrateLegacyTemplateScopeForCurrentChat_ACU, getChatSheetGuideDataForIsolationKey_ACU, buildChatSheetGuideDataFromTemplateObj_ACU } from './chat-scope-guide';
 
   export function getSortedSheetKeys_ACU(dataObj: any, { ignoreChatGuide = false, includeMissingFromGuide = false, templateSnapshot }:
@@ -186,8 +186,8 @@ export function getTemplateSheetKeys_ACU() {
         try {
             const normalizedTemplateStr = JSON.stringify(templateObj);
             _set_TABLE_TEMPLATE_ACU(normalizedTemplateStr);
-            const currentChatTemplateScope = getCurrentChatTemplateScopeState_ACU() || migrateLegacyTemplateScopeForCurrentChat_ACU();
-            if (currentChatTemplateScope?.templateStr) {
+            const currentChatTemplateScope = getCurrentChatTemplateScopeState_ACU({ readOnly: 'lenient' }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ readOnly: 'lenient' });
+            if (currentChatTemplateScope?.mode === 'chat_override' && currentChatTemplateScope.templateStr) {
                 const updatedGuideData = buildChatSheetGuideDataFromTemplateObj_ACU(templateObj, { stripSeedRows: false });
                 const nextState = buildChatTemplateScopeStateFromCurrent_ACU({
                     isolationKey: currentChatTemplateScope.isolationKey,
@@ -208,9 +208,7 @@ export function getTemplateSheetKeys_ACU() {
                 logDebug_ACU('[OrderNo] Chat template order numbers initialized and persisted to current chat scope.');
             } else if (canPersistProfileTemplateNow_ACU('')) {
                 // 原始快照的 sanitize 已按全局键补齐序号；运行时键仅属于当前聊天。
-                const globalTemplate = peekExplicitGlobalGuide_ACU()
-                    ? getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true })?.templateStr
-                    : TABLE_TEMPLATE_ACU;
+                const globalTemplate = getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true })?.templateStr;
                 if (globalTemplate) saveCurrentProfileTemplate_ACU(globalTemplate);
                 logDebug_ACU('[OrderNo] Global template order numbers initialized and persisted.');
             } else {

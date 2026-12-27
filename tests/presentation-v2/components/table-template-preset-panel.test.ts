@@ -10,6 +10,7 @@ async function mountPanel(opts: {
   runtimeAvailable?: boolean;
   runtimeDiffers?: boolean;
   chatOverridden?: boolean;
+  globalUpdate?: boolean;
   snapshotDiffers?: boolean;
 } = {}) {
   vi.resetModules();
@@ -37,6 +38,7 @@ async function mountPanel(opts: {
       selectedChatPreset: ref('global:global-A'),
       selectedChatPresetLabel: ref('global-A（全局预设）'),
       isChatOverridden,
+      hasGlobalTemplateUpdate: ref(opts.globalUpdate ?? false),
       chatPresetItems: ref([
         { value: 'global:', label: '默认预设（全局）', meta: '2 张表' },
         { value: 'runtime:current', label: '当前生效模板（内存）', meta: '2 张表' },
@@ -139,7 +141,17 @@ describe('TableTemplatePresetPanel · runtime 导出与状态展示', () => {
     app.unmount();
   });
 
-  it('跟随全局按钮仅在聊天覆盖时显示，点击调用 followGlobalTemplate（S1-2）', async () => {
+  it('全局更新但本聊天尚未更新时可主动跟随', async () => {
+    const { app, tplFollowGlobalTemplate } = await mountPanel({ globalUpdate: true });
+    expect(document.body.textContent).toContain('全局模板有更新，本聊天尚未更新');
+    const button = document.querySelector<HTMLButtonElement>('button[title^="跟随全局"]');
+    expect(button?.disabled).toBe(false);
+    button!.click();
+    expect(tplFollowGlobalTemplate).toHaveBeenCalledOnce();
+    app.unmount();
+  });
+
+  it('聊天覆盖时可点击跟随全局，已跟随时隐藏（S1-2）', async () => {
     const { app, tplFollowGlobalTemplate, isChatOverridden } = await mountPanel({ chatOverridden: true });
     const findBtn = () => Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(btn => btn.title === '跟随全局（清除聊天覆盖）');
     const followBtn = findBtn();
@@ -151,6 +163,7 @@ describe('TableTemplatePresetPanel · runtime 导出与状态展示', () => {
     isChatOverridden.value = false;
     await nextTick();
     expect(findBtn()).toBeUndefined();
+    expect(document.body.textContent).toContain('已跟随全局');
     app.unmount();
   });
 
