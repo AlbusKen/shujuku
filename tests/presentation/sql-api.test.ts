@@ -191,6 +191,7 @@ describe('createSqlApi', () => {
       applyEditsBatch: mocks.applyEditsBatch,
       saveToChat: mocks.saveToChat,
       getCurrentData: mocks.getCurrentData,
+      getCurrentDataStrict_ACU: vi.fn(() => mocks.getCurrentData()).mockImplementationOnce(() => structuredClone(mockCurrentJsonTableData)),
     });
     mocks.reloadStorageProvider.mockResolvedValue(undefined);
     mocks.getChatArray.mockReturnValue([]);

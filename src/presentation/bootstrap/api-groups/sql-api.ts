@@ -9,7 +9,7 @@ import { ensureStorageProviderReady_ACU, getStorageProvider, getStorageRuntimeHe
 import { isSqliteMode } from '../../../service/table/storage-mode';
 import { resolvePhysicalTableNames_ACU } from '../../../shared/sheet-identity';
 import { runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../service/table/table-update-commit';
-import { buildSqlRowChanges_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
+import { buildSqlRowChanges_ACU, captureSqlWriteSnapshot_ACU, exportSqlWriteSnapshot_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
 import type { TableWriteConflictUnitV2_ACU } from '../../../service/table/storage-frame-v2-types';
 import type { SqlMutationResult, SqlQueryResult } from '../../../shared/table-storage-provider';
 import { buildSheetColumnAliasMap_ACU, buildSheetTableAliasMap_ACU, type ReadQueryResolveResult_ACU } from '../../../shared/sql-read-resolver';
@@ -659,11 +659,10 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                         splitSqlStatements(String(args.sql || '').replace(/<!--|-->/g, '').trim()),
                         runtimeData,
                     );
-                    const before = provider.getCurrentDataStrict_ACU?.() ?? runtimeData;
+                    const recoveryOptions = { expectedIsolationKey: getCurrentIsolationKey_ACU() };
+                    const before = await captureSqlWriteSnapshot_ACU(provider, recoveryOptions);
                     const batchResult = typeof provider.applyEditsBatchRecoverable_ACU === 'function'
-                        ? await provider.applyEditsBatchRecoverable_ACU(runtimeStatements, 'raw_sql_api', undefined, {
-                            expectedIsolationKey: getCurrentIsolationKey_ACU(),
-                        })
+                        ? await provider.applyEditsBatchRecoverable_ACU(runtimeStatements, 'raw_sql_api', undefined, recoveryOptions)
                         : typeof provider.applyEditsBatch === 'function'
                             ? provider.applyEditsBatch(runtimeStatements, 'raw_sql_api')
                             // 保留语句边界，避免可选 batch 能力缺失时将多条 SQL 拼成非法单句。
@@ -671,15 +670,8 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     if (!batchResult.success) {
                         return { success: false, error: batchResult.error || 'executeSqlBatch failed' };
                     }
-                    // 优先消费可恢复批量写入原子导出的最新 tableData，避免用旧 canonical 视图冒充写入结果。
-                    const tableData = batchResult.tableData
-                        ?? (typeof provider.getCurrentDataStrict_ACU === 'function'
-                            ? provider.getCurrentDataStrict_ACU()
-                            : provider.getCurrentData());
-                    if (!tableData) {
-                        return { success: false, error: 'SQLite runtime data export failed' };
-                    }
-                    const changes = buildSqlRowChanges_ACU(runtimeData, before, tableData, batchResult.modifiedKeys, 'manual_crud');
+                    const tableData = batchResult.tableData ?? exportSqlWriteSnapshot_ACU(provider);
+                    const changes = buildSqlRowChanges_ACU(runtimeData, before, tableData, 'manual_crud');
                     return {
                         success: true,
                         tableData: changes.tableData,

@@ -111,7 +111,7 @@ import {
 import { buildGuidedBaseDataFromSheetGuide_ACU, clearChatSheetGuideDataForIsolationKey_ACU, getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
-import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, buildSqlRowChanges_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
+import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, buildSqlRowChanges_ACU, exportSqlWriteSnapshot_ACU, SqlTableService, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { isSqliteWasmCrashError_ACU } from '../../data/sqlite/sqlite-engine';
 import { hasMalformedV2FrameInChat_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU } from './storage-frame-v2-replay';
 import * as storageStrategyModule_ACU from './table-storage-strategy';
@@ -2488,6 +2488,36 @@ function buildMixedSqliteFormatError_ACU(nonSqlResponses: GroupFillResponse_ACU[
 }
 
 /** Run the same SQL application against the scoped candidate or historical floor snapshot when present. */
+async function applySqlFillWithChanges_ACU(
+    provider: ITableStorageProvider, texts: string[], mode: string, scope: SqlTableApplyScope_ACU | undefined,
+    recovery: SqlWasmRecoveryOptions_ACU, base: Record<string, any>, validate: (operations: TableMutationOperationV2_ACU[]) => void,
+) {
+    // 在 SQLite COMMIT 之前校验实际写集，包括级联副作用；失败由 runBatchWithFinalize 原子回滚。
+    if (provider instanceof SqlTableService) {
+        return provider.applyEditsWithSystemRowIdsRecoverable_ACU(texts, mode, scope, recovery, validate);
+    }
+    const before = exportSqlWriteSnapshot_ACU(provider);
+    const result = provider.applyEditsWithSystemRowIdsRecoverable_ACU
+        ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU(texts, mode, scope, recovery)
+        : provider.applyEditsWithSystemRowIds!(texts, mode, scope);
+    if (!result.success) return result;
+    const changes = buildSqlRowChanges_ACU(base as TableDataObject_ACU, before, result.tableData);
+    validate(changes.operations);
+    return { ...result, ...changes };
+}
+
+function checkSqlFillChanges_ACU(scope: TemplateScope_ACU, targets: readonly string[]) {
+    const allowed = new Set(filterSheetKeysByTemplateScope_ACU([...targets], scope));
+    return (operations: TableMutationOperationV2_ACU[]) => {
+        for (const op of operations) {
+            if (!('sheetKey' in op)) continue;
+            if (targets.length ? !allowed.has(op.sheetKey) : !filterSheetKeysByTemplateScope_ACU([op.sheetKey], scope).length) {
+                throw new Error(`SQL 越权修改了非目标表 (${op.sheetKey})。`);
+            }
+        }
+    };
+}
+
 async function withFillSqlProvider_ACU<T>(
     chatView: TableFillChatView_ACU | undefined,
     apply: (provider: Awaited<ReturnType<typeof ensureStorageProviderReady_ACU>>) => Promise<T>,
@@ -2884,16 +2914,9 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 attachSqlScopeReservedRowIdsBySheetKey_ACU(effectiveSqlApplyScope, options.futureReservedRowIdsBySheetKey);
             }
             let parseResult: any;
-            const before = provider.getCurrentDataStrict_ACU?.() ?? baseSnapshot;
             try {
-                parseResult = hasRecoverable
-                    ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU!(
-                        sqlTexts,
-                        options.updateMode,
-                        effectiveSqlApplyScope,
-                        recoveryOptions,
-                    )
-                    : provider.applyEditsWithSystemRowIds!(sqlTexts, options.updateMode, effectiveSqlApplyScope);
+                parseResult = await applySqlFillWithChanges_ACU(provider, sqlTexts, options.updateMode, effectiveSqlApplyScope,
+                    recoveryOptions, baseSnapshot, checkSqlFillChanges_ACU(capturedTemplateScope, [...allTargetSheetKeySet]));
             } catch (error: any) {
                 if (error?.name === 'AbortError' || error instanceof TableFillTargetStaleError_ACU) {
                     throw error;
@@ -2930,7 +2953,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 ? parseResult.modifiedKeys.filter((key: unknown): key is string => typeof key === 'string')
                 : [];
             const modifiedKeys: string[] = Array.from(new Set<string>(parsedModifiedKeys)).sort();
-            const { tableData: runtimeData, operations } = buildSqlRowChanges_ACU(baseSnapshot as any, before as any, parseResult.tableData, modifiedKeys);
+            const runtimeData = parseResult.tableData;
+            const operations: TableMutationOperationV2_ACU[] = parseResult.operations;
             const isFirstTimeInit = await checkIfFirstTimeInit_ACU(options.chatView?.chat);
             // 模板只起指导作用：快照只覆盖模板声明的表；范围外的表保持休眠。
             const snapshotScope = capturedTemplateScope;
@@ -4825,20 +4849,9 @@ export async function executeCardUpdateCore_ACU(
                             attachSqlScopeReservedRowIdsBySheetKey_ACU(effectiveSqlApplyScope, futureReservedRowIdsBySheetKey);
                         }
                         let parseResult: any;
-                        const before = provider.getCurrentDataStrict_ACU?.() ?? rawBaseSnapshot;
                         try {
-                            parseResult = hasRecoverable
-                                ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU!(
-                                    [collectResult.tableEditText || ''],
-                                    updateMode,
-                                    effectiveSqlApplyScope,
-                                    recoveryOptions,
-                                )
-                                : provider.applyEditsWithSystemRowIds!(
-                                    [collectResult.tableEditText || ''],
-                                    updateMode,
-                                    effectiveSqlApplyScope,
-                                );
+                            parseResult = await applySqlFillWithChanges_ACU(provider, [collectResult.tableEditText || ''], updateMode,
+                                effectiveSqlApplyScope, recoveryOptions, rawBaseSnapshot, checkSqlFillChanges_ACU(attemptTemplateScope, targetSheetKeys || []));
                         } catch (error: any) {
                             if (
                                 error?.name === 'AbortError'
@@ -4858,7 +4871,8 @@ export async function executeCardUpdateCore_ACU(
                             return { success: false, error: sanitizeRetryFeedback_ACU(parseResult?.error || '解析或应用AI更新时出错'), errorCategory: 'model' as const };
                         }
 
-                        const { tableData: runtimeData, operations } = buildSqlRowChanges_ACU(rawBaseSnapshot as any, before as any, parseResult.tableData, parsedKeys);
+                        const runtimeData = parseResult.tableData;
+                        const operations: TableMutationOperationV2_ACU[] = parseResult.operations;
 
                         if (isImportMode) {
                             // import 不写聊天帧、无回放操作，编号可全量应用并同步回写 SQLite provider。

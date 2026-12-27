@@ -1163,6 +1163,7 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
         mode: 'sqlite',
         isReady: () => true,
         getCurrentData: () => JSON.parse(JSON.stringify(baseSnapshot)),
+        getCurrentDataStrict_ACU: () => structuredClone(baseSnapshot),
         applyEditsWithSystemRowIds: syncApply,
       } as any;
       const spy = vi.spyOn(storageStrategy, 'ensureStorageProviderReady_ACU').mockResolvedValue(syncOnlyProvider);

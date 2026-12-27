@@ -14,8 +14,8 @@ import type { ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-p
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableCheckpointV2_ACU, TableMutationOperationV2_ACU, TableMutationSourceV2_ACU, TableWriteConflictUnitV2_ACU } from './storage-frame-v2-types';
 import {
   buildSqlRowChanges_ACU,
-  extractTableNamesFromStatements,
-  mapSqlTableNamesToSheetKeys_ACU,
+  captureSqlWriteSnapshot_ACU,
+  exportSqlWriteSnapshot_ACU,
   rebindSqlMutationIdentifiers_ACU,
   SqliteWasmRecoveryAbortedError_ACU,
   SqliteWasmRecoveryBlockedError_ACU,
@@ -545,7 +545,7 @@ export async function runTableUpdateCommit_ACU<T>(
   }
 }
 
-export interface RunSqliteRuntimeMutationCommitOptions_ACU<T> extends RunTableUpdateCommitOptions_ACU {
+export interface RunSqliteRuntimeMutationCommitOptions_ACU<T> extends Omit<RunTableUpdateCommitOptions_ACU, 'operations'> {
   sql: string;
   params?: (string | number | null)[];
   validate?: (input: { mutationResult: SqlMutationResult; tableData: TableDataObject_ACU }) => string | null;
@@ -562,38 +562,27 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
     const runtimeSql = runtimeData
       ? rebindSqlMutationIdentifiers_ACU([options.sql], runtimeData)[0]
       : options.sql;
-    const before = provider.getCurrentDataStrict_ACU?.() ?? runtimeData;
+    const recoveryOptions = { expectedChatKey: options.chatKey, expectedIsolationKey: options.isolationKey };
+    const before = await captureSqlWriteSnapshot_ACU(provider, recoveryOptions);
     const mutationResult = typeof provider.executeMutationRecoverable_ACU === 'function'
-      ? await provider.executeMutationRecoverable_ACU(runtimeSql, options.params, {
-        expectedChatKey: options.chatKey,
-        expectedIsolationKey: options.isolationKey,
-      })
+      ? await provider.executeMutationRecoverable_ACU(runtimeSql, options.params, recoveryOptions)
       : provider.executeMutation(runtimeSql, options.params);
     assertExpectedCommitScope_ACU(options, 'SQL 应用后');
     if (mutationResult.errors?.length) {
       return { success: false, error: mutationResult.errors.join(', '), mutationResult };
     }
-    // 优先使用本次可恢复写入原子导出的最新 tableData；缺省时在支持严格导出的 provider 上
-    // 使用 getCurrentDataStrict_ACU，绝不拿 getCurrentData() 的旧 canonical 视图冒充写入结果。
-    const tableData = mutationResult.tableData
-      ?? (typeof provider.getCurrentDataStrict_ACU === 'function'
-        ? provider.getCurrentDataStrict_ACU()
-        : provider.getCurrentData());
-    if (!tableData) {
-      return { success: false, error: 'SQLite runtime data export failed', mutationResult };
-    }
+    const tableData = mutationResult.tableData ?? exportSqlWriteSnapshot_ACU(provider);
     const validationError = options.validate?.({ mutationResult, tableData: tableData as TableDataObject_ACU });
     if (validationError) {
       return { success: false, error: validationError, mutationResult, tableData: tableData as TableDataObject_ACU };
     }
-    const keys = mapSqlTableNamesToSheetKeys_ACU(tableData, extractTableNamesFromStatements([runtimeSql]));
-    const changes = buildSqlRowChanges_ACU(runtimeData, before, tableData, keys.length ? keys : options.targetSheetKeys ?? [], 'manual_crud');
+    const changes = buildSqlRowChanges_ACU(runtimeData, before, tableData, 'manual_crud');
     return {
       success: true,
       value: options.mapValue({ mutationResult, tableData: tableData as TableDataObject_ACU }),
       tableData: changes.tableData,
       mutationResult,
-      persist: { operations: options.operations ?? changes.operations },
+      persist: { operations: changes.operations },
     };
   });
 }

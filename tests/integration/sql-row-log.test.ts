@@ -35,10 +35,10 @@ import { buildDefaultExportConfig_ACU } from '../../src/service/worldbook/inject
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json';
 import { settings_ACU, _set_currentChatFileIdentifier_ACU, currentJsonTableData_ACU } from '../../src/service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
-import { disposeStorageProvider, initStorageProvider } from '../../src/service/table/table-storage-strategy';
+import { disposeStorageProvider, initStorageProvider, ensureStorageProviderReady_ACU } from '../../src/service/table/table-storage-strategy';
 import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { applyUnifiedGroupFillResponses_ACU } from '../../src/service/table/update-orchestrator';
-import { applyParameterizedSqlMutationToTableDataSnapshot_ACU, applySqlEditsToTableDataSnapshot_ACU } from '../../src/service/table/sql-table-service';
+import { applyParameterizedSqlMutationToTableDataSnapshot_ACU, applySqlEditsToTableDataSnapshot_ACU, buildSqlRowChanges_ACU } from '../../src/service/table/sql-table-service';
 import { createTableCrudApi } from '../../src/presentation/bootstrap/api-groups/table-crud-api';
 import { createSqlApi } from '../../src/presentation/bootstrap/api-groups/sql-api';
 import { useSqlConsole } from '../../src/presentation-v2/composables/useSqlConsole';
@@ -66,13 +66,12 @@ const subquery = 'UPDATE alpha SET value=(SELECT value FROM beta WHERE row_id=1)
 const upsert = (value: string, id = '1', sheetKey = 'sheet_alpha') => ({ kind: 'row_upsert', sheetKey, rowId: id, cells: [id, value] });
 const entries = (disk: string) => JSON.parse(disk).flatMap((m: any) => m.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.logEntries ?? []);
 
-async function open(storageMode: 'native' | 'sqlite', legacy = false) {
+async function open(storageMode: 'native' | 'sqlite', legacy = false, initial = data()) {
   setActivePinia(createPinia());
   host.id = `row-log-${storageMode}-${crypto.randomUUID()}`;
   host.metadata = {};
   Object.assign(settings_ACU, { storageMode, dataIsolationEnabled: false, dataIsolationCode: '', silentModeEnabled: true });
   _set_currentChatFileIdentifier_ACU(host.id);
-  const initial = data();
   host.template = JSON.stringify(initial);
   _set_TABLE_TEMPLATE_ACU(host.template);
   const logEntries = legacy ? [{ seq: 1, createdAt: 2, source: 'manual_crud', operations: [{
@@ -185,4 +184,79 @@ it('快照批量、参数化执行仅记录有实际变化的表', async () => {
   const next = await applyParameterizedSqlMutationToTableDataSnapshot_ACU('DELETE FROM alpha WHERE row_id=?', [1], input);
   expect(next.operations).toEqual([{ kind: 'row_delete', sheetKey: 'sheet_alpha', rowId: '1' }]);
   expect(next.workingData?.sheet_beta.content).toEqual(input.sheet_beta.content);
+});
+
+function withCascade() {
+  const input = data();
+  input.sheet_beta = sheet('beta', [['1', '1']], 1, 'INTEGER REFERENCES alpha(row_id) ON DELETE CASCADE');
+  return input;
+}
+
+it('外部 DELETE 同时记录外键级联删除的两张表', async () => {
+  await open('sqlite', false, withCascade());
+  const result = await sql.executeSqlMutation({ sql: 'DELETE FROM alpha WHERE row_id=1', skipNotify: true });
+  expect(result.errors).toEqual([]);
+  expect(entries(host.disk)[0].operations).toEqual([
+    { kind: 'row_delete', sheetKey: 'sheet_alpha', rowId: '1' },
+    { kind: 'row_delete', sheetKey: 'sheet_beta', rowId: '1' },
+  ]);
+  await expectColdReplay();
+});
+
+it.each(['DELETE FROM alpha WHERE row_id=1', 'DELETE FROM unknown_table WHERE row_id=1'])('AI 不允许直接或级联越权：%s', async tableEditText => {
+  await open('sqlite', false, withCascade());
+  const baseSnapshot = structuredClone(currentJsonTableData_ACU)!;
+  const result = await applyUnifiedGroupFillResponses_ACU([{
+    success: true, attempt: 1, tableEditText, aiResponse: `<tableEdit>${tableEditText}</tableEdit>`,
+    job: { groupKey: 'a', groupId: 1, batchNumber: 1, saveTargetIndex: 1, targetSheetKeys: ['sheet_alpha'],
+      updateMode: 'auto_standard', messagesForContext: [], baseSnapshot, isImportMode: false },
+  }] as any, baseSnapshot, { saveTargetIndex: 1, updateMode: 'auto_standard', isImportMode: false,
+    templateScope: { sheetKeys: new Set(['sheet_alpha']), sheets: { sheet_alpha: baseSnapshot.sheet_alpha } },
+  });
+  expect(result.success).toBe(false);
+  expect(result.errorCategory).toBe('model');
+  expect(result.error).toContain(tableEditText.includes('unknown_table') ? '无法识别的目标表「unknown_table」' : 'sheet_beta');
+  expect(entries(host.disk)).toEqual([]);
+  const runtime = (await ensureStorageProviderReady_ACU()).getCurrentDataStrict_ACU!();
+  expect(runtime.sheet_alpha.content[1]).toEqual(['1', 'old']);
+  expect(runtime.sheet_beta.content[1]).toEqual(['1', '1']);
+});
+
+it('严格导出前像发生 WASM 崩溃，恢复后重取前像，只有一条净变更', async () => {
+  await open('sqlite');
+  const provider = await ensureStorageProviderReady_ACU();
+  const spy = vi.spyOn(provider, 'getCurrentDataStrict_ACU').mockImplementationOnce(() => {
+    throw new WebAssembly.RuntimeError('memory access out of bounds');
+  });
+  try {
+    const result = await sql.executeSqlMutation({ sql: "UPDATE alpha SET value='recovered'", skipNotify: true });
+    expect(result.errors).toEqual([]);
+    expect(spy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(entries(host.disk)[0].operations).toEqual([upsert('recovered')]);
+    await expectColdReplay();
+  } finally { spy.mockRestore(); }
+});
+
+it('没有严格导出能力时拒绝写入，不用 canonical 视图冒充 SQL 前像', async () => {
+  await open('sqlite');
+  const provider = await ensureStorageProviderReady_ACU();
+  const spy = vi.spyOn(provider, 'getCurrentDataStrict_ACU').mockReturnValueOnce(undefined as any);
+  try {
+    const result = await sql.executeSqlMutation({ sql: "UPDATE alpha SET value='wrong'", skipNotify: true });
+    expect(result.errors.join()).toMatch(/导出|export/);
+    expect(entries(host.disk)).toEqual([]);
+    expect(provider.getCurrentDataStrict_ACU!().sheet_alpha.content[1]).toEqual(['1', 'old']);
+  } finally { spy.mockRestore(); }
+});
+
+it('全表差分开销：20 表、每表 500 行，只修改 1 行', () => {
+  const input: any = { mate: { type: 'acu', version: 1 } };
+  for (let i = 0; i < 20; i++) input[`sheet_${i}`] = sheet(`table_${i}`, Array.from({ length: 500 }, (_, j) => [String(j+1), `物品${j}`]), i);
+  const after = structuredClone(input);
+  after.sheet_0.content[1][1] = 'changed';
+  const start = performance.now();
+  for (let i = 0; i < 10; i++) {
+    expect(buildSqlRowChanges_ACU(input, input, after).operations).toEqual([upsert('changed', '1', 'sheet_0')]);
+  }
+  console.info(`20×500 行全表差分平均 ${(performance.now() - start) / 10} ms`);
 });

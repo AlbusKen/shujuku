@@ -373,6 +373,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     mockEnsureStorageProviderReady.mockResolvedValue({
       executeMutation: mockExecuteRuntimeMutation,
       getCurrentData: mockGetRuntimeData,
+      getCurrentDataStrict_ACU: vi.fn(() => mockGetRuntimeData()).mockImplementationOnce(() => structuredClone(mockCurrentJsonTableData)),
       createRuntimeSnapshot: mockCreateRuntimeSnapshot,
       restoreRuntimeSnapshot: mockRestoreRuntimeSnapshot,
     });
@@ -775,6 +776,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
       const readyProvider = {
         executeMutation: mockExecuteRuntimeMutation,
         getCurrentData: mockGetRuntimeData,
+      getCurrentDataStrict_ACU: vi.fn(() => mockGetRuntimeData()).mockImplementationOnce(() => structuredClone(mockCurrentJsonTableData)),
         createRuntimeSnapshot: mockCreateRuntimeSnapshot,
         restoreRuntimeSnapshot: mockRestoreRuntimeSnapshot,
       };
