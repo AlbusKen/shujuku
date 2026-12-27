@@ -1157,6 +1157,7 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
         modifiedKeys: ['sheet_items'],
         appliedEdits: 1,
         materializedSqlTexts: ["INSERT INTO wupinbiao (row_id, name) VALUES (2, '同步回退物品');"],
+        operations: [{ kind: 'row_upsert', sheetKey: 'sheet_items', rowId: '2', cells: ['2', '同步回退物品'] }],
         tableData: JSON.parse(JSON.stringify(updatedSnapshot)),
       }));
       const syncOnlyProvider = {

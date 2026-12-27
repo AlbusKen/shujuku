@@ -22,7 +22,7 @@ import type {
 } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU, Mate_ACU, Sheet_ACU } from '../../shared/models/table-data';
 import { CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU } from '../../data/storage/chat-history';
-import { buildIncrementalSheetOperationsFromDiff_ACU } from './sheet-diff-operations';
+import { buildIncrementalOperationsForSheetDiff_ACU } from './sheet-diff-operations';
 import type { TableMutationOperationV2_ACU, TableSqlBindValueV2_ACU } from './storage-frame-v2-types';
 import {
   SqliteEngine,
@@ -32,6 +32,8 @@ import {
   isSqliteWasmCrashError_ACU,
   recoverSharedSqliteRuntimeAfterCrash_ACU,
 } from '../../data/sqlite/sqlite-engine';
+import { createSheetInsertPlan } from '../../shared/effective-ddl';
+import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { SyncBridge } from '../../data/sqlite/sync-bridge';
 import {
   currentJsonTableData_ACU,
@@ -1397,15 +1399,20 @@ export function exportSqlWriteSnapshot_ACU(provider: ITableStorageProvider): Tab
   return data;
 }
 
-/** 与 SQLite 的可恢复执行使用同一作用域，严格导出失败不得使用旧视图。 */
-export async function captureSqlWriteSnapshot_ACU(
-  provider: ITableStorageProvider,
-  recoveryOptions: SqlWasmRecoveryOptions_ACU,
-): Promise<TableDataObject_ACU> {
-  const capture = () => exportSqlWriteSnapshot_ACU(provider);
-  return provider instanceof SqlTableService
-    ? provider.runWithWasmCrashRecovery_ACU('SQL 前像导出', capture, recoveryOptions)
-    : capture();
+/** 按建表时的物理列 → 原表列映射复原显示顺序，不在两套结构之间拼接行。 */
+function alignSqlSheet_ACU(source: Sheet_ACU, exported: Sheet_ACU): Sheet_ACU | null {
+  const header = source.content[0];
+  const physical = exported.content[0];
+  if (isSameSheetHeader_ACU(header, physical)) return exported;
+  if (header.length !== physical.length) return null;
+  const { mappings } = createSheetInsertPlan(source);
+  if (mappings.length !== header.length || mappings.some(({ sourceIndex }, i) => header[sourceIndex] !== physical[i])) return null;
+  const content = exported.content.map(row => {
+    const aligned = row.slice();
+    mappings.forEach(({ sourceIndex }, i) => { aligned[sourceIndex] = row[i]; });
+    return aligned;
+  });
+  return { ...source, content };
 }
 
 /** 用同源导出识别净变化，保留未写行在聊天里的格式和位置。 */
@@ -1414,16 +1421,32 @@ export function buildSqlRowChanges_ACU(
   before: TableDataObject_ACU,
   after: TableDataObject_ACU,
   reason: 'system' | 'manual_crud' = 'system',
-): { tableData: TableDataObject_ACU; operations: TableMutationOperationV2_ACU[] } {
+): { tableData: TableDataObject_ACU; operations: TableMutationOperationV2_ACU[]; modifiedKeys: string[] } {
+  const beforeKeys = Object.keys(before).filter(key => key.startsWith('sheet_'));
   const sheetKeys = Object.keys(after).filter(key => key.startsWith('sheet_'));
-  const operations = buildIncrementalSheetOperationsFromDiff_ACU(before, after, sheetKeys, reason);
+  if (beforeKeys.length !== sheetKeys.length || beforeKeys.some(key => !after[key])) {
+    return { tableData: after, operations: [{ kind: 'data_replace', data: after, reason }], modifiedKeys: [...new Set([...beforeKeys, ...sheetKeys])] };
+  }
+  const operations: TableMutationOperationV2_ACU[] = [];
+  const modifiedKeys: string[] = [];
   const tableData = { ...after, ...original };
+  for (const key of sheetKeys) {
+    const source = original?.[key] as Sheet_ACU | undefined;
+    const prev = before[key] as Sheet_ACU;
+    const next = after[key] as Sheet_ACU;
+    const left = source ? alignSqlSheet_ACU(source, prev) : prev;
+    const right = source ? alignSqlSheet_ACU(source, next) : next;
+    if ((!left || !right) && JSON.stringify(prev) === JSON.stringify(next)) continue;
+    const changes = buildIncrementalOperationsForSheetDiff_ACU(key, left && right ? left : null, right && left ? right : next, reason);
+    if (changes.length) modifiedKeys.push(key);
+    operations.push(...changes);
+  }
   for (const op of operations) {
     if (op.kind !== 'row_upsert' && op.kind !== 'row_delete' && op.kind !== 'sheet_replace') continue;
     const key = op.sheetKey;
     const source = original?.[key] as Sheet_ACU | undefined;
     if (!source || op.kind === 'sheet_replace') {
-      tableData[key] = after[key];
+      tableData[key] = op.kind === 'sheet_replace' ? op.sheet : after[key];
       continue;
     }
     if (tableData[key] === source) tableData[key] = { ...source, content: source.content.slice() };
@@ -1434,7 +1457,7 @@ export function buildSqlRowChanges_ACU(
     } else if (index > 0) content[index] = [...op.cells];
     else content.push([...op.cells]);
   }
-  return { tableData, operations };
+  return { tableData, operations, modifiedKeys };
 }
 
 export class SqlTableService implements ITableStorageProvider {
@@ -2447,10 +2470,11 @@ export class SqlTableService implements ITableStorageProvider {
     scope?: SqlTableApplyScope_ACU,
     recoveryOptions?: SqlWasmRecoveryOptions_ACU,
     validateChanges?: (operations: TableMutationOperationV2_ACU[]) => void,
+    original?: TableDataObject_ACU,
   ): Promise<ApplyEditsWithRowIdMaterializationResult_ACU> {
     return this.runWithWasmCrashRecovery_ACU(
       'applyEditsWithSystemRowIds',
-      () => this.applyEditsWithSystemRowIds(sqlTexts, updateMode, scope, validateChanges),
+      () => this.applyEditsWithSystemRowIds(sqlTexts, updateMode, scope, validateChanges, original),
       recoveryOptions,
     );
   }
@@ -2464,11 +2488,7 @@ export class SqlTableService implements ITableStorageProvider {
   ): Promise<ApplyEditsResult> {
     return this.runWithWasmCrashRecovery_ACU(
       'applyEditsBatch',
-      () => {
-        const executed = this._applyEditsBatchCore_ACU(sqlTexts, updateMode, paramsList);
-        const tableData = executed.exportedView ?? this._exportCurrentDataStrict();
-        return { ...executed.result, tableData };
-      },
+      () => this.refreshReplacedSqlData_ACU(this.applyEditsBatch(sqlTexts, updateMode, paramsList)),
       recoveryOptions,
     );
   }
@@ -2495,12 +2515,7 @@ export class SqlTableService implements ITableStorageProvider {
   ): Promise<SqlMutationResult> {
     return this.runWithWasmCrashRecovery_ACU(
       'executeMutation',
-      () => {
-        const executed = this._executeMutationCore_ACU(sql, params);
-        if (executed.result.errors.length > 0) return executed.result;
-        const tableData = executed.exportedView ?? this._exportCurrentDataStrict();
-        return { ...executed.result, tableData };
-      },
+      () => this.refreshReplacedSqlData_ACU(this._executeMutationCore_ACU(sql, params)),
       recoveryOptions,
     );
   }
@@ -2519,14 +2534,6 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
   applyEditsBatch(sqlTexts: string[], _updateMode?: string, paramsList?: (string | number | null)[][]): ApplyEditsResult {
-    return this._applyEditsBatchCore_ACU(sqlTexts, _updateMode, paramsList).result;
-  }
-
-  private _applyEditsBatchCore_ACU(
-    sqlTexts: string[],
-    _updateMode?: string,
-    paramsList?: (string | number | null)[][],
-  ): { result: ApplyEditsResult; exportedView: TableDataObject_ACU | null } {
     this._ensureInitialized();
     const engineBefore = this.engine;
     try {
@@ -2545,36 +2552,8 @@ export class SqlTableService implements ITableStorageProvider {
           userParams.push(runtimeStatements.length === 1 ? paramsList?.[index] : undefined);
         });
       });
-      if (userStatements.length === 0) {
-        return {
-          result: { success: true, modifiedKeys: [], appliedEdits: 0 },
-          exportedView: null,
-        };
-      }
-
-      // [阶段 E] 不再在 AI 写路径前置 reseed：seed 数据已在 loadFromData →
-      // _buildInitialRuntimeTableData_ACU 建表时物化；此处再补种会与 AI INSERT 双写 UNIQUE 业务键。
-      const statements = userStatements;
-      const statementParams = userParams;
-
-      const result = this.engine.runBatch(statements, statementParams);
-      const syncedView = this._exportCurrentDataStrict();
-      this._publishCanonicalView_ACU(syncedView);
-      if (syncedView) this._recordHealthyRuntimeSnapshot_ACU(syncedView);
-
-      const modifiedTables = extractTableNamesFromStatements(statements);
-      const modifiedKeys = this._tableNamesToSheetKeys(modifiedTables);
-
-      logDebug_ACU(`[SqlTableService] SQL 批量执行成功: ${statements.length} 条语句, ${result.totalChanges} 行受影响`);
-
-      return {
-        result: {
-          success: true,
-          modifiedKeys,
-          appliedEdits: userStatements.length,
-        },
-        exportedView: syncedView,
-      };
+      const changes = this.runSqlWrite_ACU(userStatements, 'manual_crud', userParams);
+      return { success: true, appliedEdits: userStatements.length, ...changes };
     } catch (e: any) {
       const crash = this._extractWasmCrash_ACU(e, engineBefore);
       if (crash) {
@@ -2595,7 +2574,8 @@ export class SqlTableService implements ITableStorageProvider {
     _updateMode?: string,
     scope?: SqlTableApplyScope_ACU,
     validateChanges?: (operations: TableMutationOperationV2_ACU[]) => void,
-  ): ApplyEditsWithRowIdMaterializationResult_ACU & { operations?: TableMutationOperationV2_ACU[] } {
+    original?: TableDataObject_ACU,
+  ): ApplyEditsWithRowIdMaterializationResult_ACU {
     this._ensureInitialized();
     const engineBefore = this.engine;
     try {
@@ -2652,22 +2632,9 @@ export class SqlTableService implements ITableStorageProvider {
       }
 
       const statements = [...reseedPlan.inserts, ...materializedStatements.filter(Boolean)];
-      const result = this.engine.runBatchWithFinalize(
-        statements,
-        statements.map((): undefined => undefined),
-        () => {
-          const after = this._exportCurrentDataStrict();
-          const changed = buildSqlRowChanges_ACU(this.getSqlWriteBase_ACU(), runtimeData, after);
-          validateChanges?.(changed.operations);
-          return changed;
-        },
+      const { tableData, operations, modifiedKeys } = this.runSqlWrite_ACU(
+        statements, 'system', undefined, runtimeData, validateChanges, original,
       );
-      const { tableData, operations } = result.finalizeResult!;
-      this._publishCanonicalView_ACU(tableData);
-      this._recordHealthyRuntimeSnapshot_ACU(tableData);
-      const modifiedTables = extractTableNamesFromStatements(statements);
-      const modifiedKeys = this._tableNamesToSheetKeys(modifiedTables);
-      logDebug_ACU(`[SqlTableService] 系统 row_id 批量执行成功: ${statements.length} 条语句, ${result.totalChanges} 行受影响`);
       return {
         success: true,
         modifiedKeys,
@@ -2723,13 +2690,11 @@ export class SqlTableService implements ITableStorageProvider {
    * 执行后自动同步到 JSON 视图
    */
   executeMutation(sql: string, params?: (string | number | null)[]): SqlMutationResult {
-    return this._executeMutationCore_ACU(sql, params).result;
+    const { changes, errors } = this._executeMutationCore_ACU(sql, params);
+    return { changes, errors };
   }
 
-  private _executeMutationCore_ACU(
-    sql: string,
-    params?: (string | number | null)[],
-  ): { result: SqlMutationResult; exportedView: TableDataObject_ACU | null } {
+  private _executeMutationCore_ACU(sql: string, params?: (string | number | null)[]): SqlMutationResult {
     this._ensureInitialized();
     const engineBefore = this.engine;
     try {
@@ -2740,14 +2705,8 @@ export class SqlTableService implements ITableStorageProvider {
         [normalizedSql],
         (this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU,
       )[0];
-      const result = this.engine.run(runtimeSql, params);
-      const syncedView = this._exportCurrentDataStrict();
-      this._publishCanonicalView_ACU(syncedView);
-      if (syncedView) this._recordHealthyRuntimeSnapshot_ACU(syncedView);
-      return {
-        result: { changes: result.changes, errors: [] },
-        exportedView: syncedView,
-      };
+      const { totalChanges, tableData, operations } = this.runSqlWrite_ACU([runtimeSql], 'manual_crud', [params]);
+      return { changes: totalChanges, errors: [], tableData, operations };
     } catch (e: any) {
       const crash = this._extractWasmCrash_ACU(e, engineBefore);
       if (crash) {
@@ -2760,8 +2719,7 @@ export class SqlTableService implements ITableStorageProvider {
       // 同步 JSON 视图避免 SQLite/JSON 状态分裂
       this._syncToJson();
       return {
-        result: { changes: 0, errors: [e?.message || String(e)] },
-        exportedView: null,
+        changes: 0, errors: [e?.message || String(e)],
       };
     }
   }
@@ -2924,9 +2882,53 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
 
-  /** SQL 只按引擎导出差分；显示则保留上次 hydrate 或写入时原有行的顺序、格式。 */
-  private getSqlWriteBase_ACU(): TableDataObject_ACU | null {
-    return this.lastHealthyRuntimeState_ACU?.snapshot ?? this._readCanonicalView_ACU();
+  /** 外部建表未经过模板 hydrate；表集合变化后按完整写后像重建映射，供后续读写使用。 */
+  private async refreshReplacedSqlData_ACU<T extends ApplyEditsResult | SqlMutationResult>(result: T): Promise<T> {
+    const op = result.operations?.[0];
+    if (op?.kind === 'data_replace') {
+      const reload = await this.replaceAllData(op.data);
+      if (!reload.success) throw new SqlRuntimeSnapshotError_ACU(reload.error || 'SQLite 表结构重载失败。');
+    }
+    return result;
+  }
+
+  /** 每次重试都在当前引擎重新取前像，差分和校验成功后才允许 COMMIT。 */
+  private runSqlWrite_ACU(
+    statements: string[],
+    reason: 'manual_crud' | 'system',
+    params?: ((string | number | null)[] | undefined)[],
+    before = exportSqlWriteSnapshot_ACU(this),
+    validate?: (operations: TableMutationOperationV2_ACU[]) => void,
+    original = this._readCanonicalView_ACU(),
+  ) {
+    // getCurrentData 会把排序、数值格式已归一的物理视图发布到 canonical，不能用它覆盖聊天行序。
+    const record = this.lastHealthyRuntimeState_ACU;
+    const base = record?.scope && record.lifecycleEpoch === this.lifecycleEpoch_ACU
+      && isSameSqlTableChatScope_ACU(record.scope, captureCurrentSqlTableChatScope_ACU())
+      ? record.snapshot : original;
+    const result = this.engine.runBatchWithFinalize(statements, params, () => {
+      // 外部 CREATE 不经过模板建表。按实际新增的物理表登记元数据，否则严格导出会拒绝无主表。
+      if (statements.some(statement => parseDDLTableName(statement))) {
+        const existing = new Set(resolvePhysicalTableNames_ACU(before).values());
+        for (const name of this.engine.getTableNames()) {
+          if (existing.has(name)) continue;
+          const key = `sheet_${name}`;
+          this.engine.run(
+            'INSERT INTO _acu_sheet_meta (sheet_key,uid,name,order_no,source_data_json,update_config_json,export_config_json,physical_table_name) VALUES (?,?,?,?,?,?,?,?)',
+            [key, key, name, existing.size, JSON.stringify({ ddl: this.engine.getTableDDL(name) }), '{}', '{}', name],
+          );
+          existing.add(name);
+        }
+      }
+      const after = this._exportCurrentDataStrict();
+      const changed = buildSqlRowChanges_ACU(base, before, after, reason);
+      validate?.(changed.operations);
+      return changed;
+    });
+    const changes = result.finalizeResult!;
+    this._publishCanonicalView_ACU(changes.tableData);
+    this._recordHealthyRuntimeSnapshot_ACU(changes.tableData);
+    return { ...changes, totalChanges: result.totalChanges };
   }
 
   /** 显式快照消费者必须区分导出失败与合法空表，不能消费 getCurrentData 的回退值。 */
@@ -3045,19 +3047,6 @@ export class SqlTableService implements ITableStorageProvider {
       logError_ACU(`[SqlTableService] syncToJson 失败: ${e?.message}`);
       return null;
     }
-  }
-
-  /** 将 SQL 表名映射为 sheetKey */
-  private _tableNamesToSheetKeys(tableNames: string[]): string[] {
-    const view = this._readCanonicalView_ACU();
-    if (!view) return [];
-    const keys: string[] = [];
-    for (const key of Object.keys(view)) {
-      if (!key.startsWith('sheet_')) continue;
-      const runtimeTableName = getPhysicalTableNameForSheet_ACU(view, key);
-      if (tableNames.includes(runtimeTableName)) keys.push(key);
-    }
-    return keys;
   }
 
   /** 确保引擎已初始化 */
@@ -3392,9 +3381,8 @@ export async function applyParameterizedSqlMutationToTableDataSnapshot_ACU(
     const before = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const result = engine.run(runtimeSql, params);
     const workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
-    const modifiedTableNames = extractTableNamesFromStatements([runtimeSql]);
-    const modifiedKeys = mapSqlTableNamesToSheetKeys_ACU(workingData, modifiedTableNames);
     const changes = buildSqlRowChanges_ACU(tableData, before, workingData);
+    const { modifiedKeys } = changes;
 
     logDebug_ACU(`[SqlTableService] 参数化快照 SQL 执行成功: changes=${result.changes}, modifiedKeys=${modifiedKeys.join(',')}`);
     return {
@@ -3451,7 +3439,7 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
 
     const interimData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const modifiedTableNames = extractTableNamesFromStatements(statements);
-    const modifiedKeys = mapSqlTableNamesToSheetKeys_ACU(interimData, modifiedTableNames);
+    const lockTargets = mapSqlTableNamesToSheetKeys_ACU(interimData, modifiedTableNames);
     // 锁定差异回滚：前像用调用方传入的 tableData（snapshotCopy 在 rebind/物化中可能
     // 被写入 row_id 预留），在补偿后再比对最终结果。
     const lockEnforcement = enforceTableLocksAfterSqlApply_ACU(
@@ -3459,9 +3447,10 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
       syncBridge,
       JSON.parse(JSON.stringify(tableData || {})) as TableDataObject_ACU,
       interimData,
-      modifiedKeys,
+      lockTargets,
     );
     const changes = buildSqlRowChanges_ACU(tableData, before, lockEnforcement.workingData);
+    const { modifiedKeys } = changes;
 
     logDebug_ACU(`[SqlTableService] 快照 SQL 执行成功: ${statements.length} 条语句, modifiedKeys=${modifiedKeys.join(',')}${lockEnforcement.reverted.length > 0 ? `, 锁定回滚 ${lockEnforcement.reverted.length} 处` : ''}`);
     return {

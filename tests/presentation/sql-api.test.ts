@@ -1,3 +1,4 @@
+import { buildSqlRowChanges_ACU } from '../../src/service/table/sql-table-service';
 /**
  * tests/presentation/sql-api.test.ts
  * 原生 SQL 对外 API 单元测试
@@ -184,14 +185,15 @@ describe('createSqlApi', () => {
     mocks.saveToChat.mockResolvedValue({ saved: true, messageIndex: 3 });
     mocks.persistTablesToChatMessage.mockResolvedValue({ saved: true, messageIndex: 3 });
     mocks.getCurrentData.mockReturnValue({ mate: { type: 'acu', version: 1 }, sheet_0: { name: 'T', content: [['row_id'], ['1'], ['2']] } });
+    const operations = () => buildSqlRowChanges_ACU(mockCurrentJsonTableData, mockCurrentJsonTableData, mocks.getCurrentData() as any, 'manual_crud').operations;
     mocks.ensureStorageProviderReady.mockResolvedValue({
       executeQuery: mocks.executeQuery,
-      executeMutation: mocks.executeMutation,
+      executeMutation: (...args: any[]) => ({ ...Reflect.apply(mocks.executeMutation, null, args), operations: operations() }),
       applyEdits: mocks.applyEdits,
-      applyEditsBatch: mocks.applyEditsBatch,
+      applyEditsBatch: (...args: any[]) => ({ ...Reflect.apply(mocks.applyEditsBatch, null, args), operations: operations() }),
       saveToChat: mocks.saveToChat,
       getCurrentData: mocks.getCurrentData,
-      getCurrentDataStrict_ACU: vi.fn(() => mocks.getCurrentData()).mockImplementationOnce(() => structuredClone(mockCurrentJsonTableData)),
+      getCurrentDataStrict_ACU: mocks.getCurrentData,
     });
     mocks.reloadStorageProvider.mockResolvedValue(undefined);
     mocks.getChatArray.mockReturnValue([]);

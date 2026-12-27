@@ -111,7 +111,7 @@ import {
 import { buildGuidedBaseDataFromSheetGuide_ACU, clearChatSheetGuideDataForIsolationKey_ACU, getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
-import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, buildSqlRowChanges_ACU, exportSqlWriteSnapshot_ACU, SqlTableService, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
+import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, SqlTableService, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { isSqliteWasmCrashError_ACU } from '../../data/sqlite/sqlite-engine';
 import { hasMalformedV2FrameInChat_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU } from './storage-frame-v2-replay';
 import * as storageStrategyModule_ACU from './table-storage-strategy';
@@ -2494,16 +2494,15 @@ async function applySqlFillWithChanges_ACU(
 ) {
     // 在 SQLite COMMIT 之前校验实际写集，包括级联副作用；失败由 runBatchWithFinalize 原子回滚。
     if (provider instanceof SqlTableService) {
-        return provider.applyEditsWithSystemRowIdsRecoverable_ACU(texts, mode, scope, recovery, validate);
+        return provider.applyEditsWithSystemRowIdsRecoverable_ACU(texts, mode, scope, recovery, validate, base as TableDataObject_ACU);
     }
-    const before = exportSqlWriteSnapshot_ACU(provider);
     const result = provider.applyEditsWithSystemRowIdsRecoverable_ACU
         ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU(texts, mode, scope, recovery)
         : provider.applyEditsWithSystemRowIds!(texts, mode, scope);
     if (!result.success) return result;
-    const changes = buildSqlRowChanges_ACU(base as TableDataObject_ACU, before, result.tableData);
-    validate(changes.operations);
-    return { ...result, ...changes };
+    if (!result.operations) throw new SqlRuntimeSnapshotError_ACU('SQLite provider 未返回本次写入记录。');
+    validate(result.operations);
+    return result;
 }
 
 function checkSqlFillChanges_ACU(scope: TemplateScope_ACU, targets: readonly string[]) {

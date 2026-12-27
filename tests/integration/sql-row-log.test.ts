@@ -37,6 +37,7 @@ import { settings_ACU, _set_currentChatFileIdentifier_ACU, currentJsonTableData_
 import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
 import { disposeStorageProvider, initStorageProvider, ensureStorageProviderReady_ACU } from '../../src/service/table/table-storage-strategy';
 import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
+import { captureTableRuntimeRevisionForWriteSet_ACU } from '../../src/service/table/table-write-transaction';
 import { applyUnifiedGroupFillResponses_ACU } from '../../src/service/table/update-orchestrator';
 import { applyParameterizedSqlMutationToTableDataSnapshot_ACU, applySqlEditsToTableDataSnapshot_ACU, buildSqlRowChanges_ACU } from '../../src/service/table/sql-table-service';
 import { createTableCrudApi } from '../../src/presentation/bootstrap/api-groups/table-crud-api';
@@ -171,14 +172,19 @@ it('SQL 控制台', async () => {
 });
 it('零行和同值 SQL 不追加记录', async () => {
   await open('sqlite');
-  expect(await sql.executeSqlMutation({ sql: 'DELETE FROM alpha WHERE row_id=?', params: [99], skipNotify: true })).toMatchObject({ changes: 0, errors: [] });
-  expect(await sql.executeSqlBatch({ sql: 'UPDATE beta SET value=value', skipNotify: true })).toMatchObject({ success: true, appliedEdits: 1 });
+  const revision = () => captureTableRuntimeRevisionForWriteSet_ACU([{ kind: 'all' }]);
+  const before = revision();
+  expect(await sql.executeSqlMutation({ sql: 'DELETE FROM alpha WHERE row_id=?', params: [99], skipNotify: true })).toMatchObject({ changes: 0, errors: [], saved: true, messageIndex: undefined });
+  expect(await sql.executeSqlBatch({ sql: 'UPDATE beta SET value=value', skipNotify: true })).toMatchObject({ success: true, appliedEdits: 1, modifiedKeys: [], saved: true, messageIndex: undefined });
+  expect(revision()).toBe(before);
+  expect(host.save).not.toHaveBeenCalled();
   expect(entries(host.disk)).toEqual([]);
   await expectColdReplay();
 });
 it('快照批量、参数化执行仅记录有实际变化的表', async () => {
   const input = data() as any;
   const first = await applySqlEditsToTableDataSnapshot_ACU(`${subquery}; UPDATE beta SET value=value`, input);
+  expect(first.modifiedKeys).toEqual(['sheet_alpha']);
   expect(first.operations).toEqual([upsert('42')]);
   expect(first.workingData?.sheet_beta.content).toEqual(input.sheet_beta.content);
   const next = await applyParameterizedSqlMutationToTableDataSnapshot_ACU('DELETE FROM alpha WHERE row_id=?', [1], input);
@@ -220,6 +226,52 @@ it.each(['DELETE FROM alpha WHERE row_id=1', 'DELETE FROM unknown_table WHERE ro
   const runtime = (await ensureStorageProviderReady_ACU()).getCurrentDataStrict_ACU!();
   expect(runtime.sheet_alpha.content[1]).toEqual(['1', 'old']);
   expect(runtime.sheet_beta.content[1]).toEqual(['1', '1']);
+});
+
+it.each(['executeSqlMutation', 'executeSqlBatch'] as const)('%s 执行时崩溃重试不复用旧引擎的前像', async method => {
+  await open('sqlite');
+  const provider = await ensureStorageProviderReady_ACU();
+  const engine = (provider as any).engine;
+  engine.run("UPDATE beta SET value=55 WHERE row_id=1");
+  const crash = () => { throw new WebAssembly.RuntimeError('memory access out of bounds'); };
+  vi.spyOn(engine, 'runBatchWithFinalize').mockImplementationOnce(crash);
+  vi.spyOn(engine, method === 'executeSqlMutation' ? 'run' : 'runBatch').mockImplementationOnce(crash);
+  const result = await sql[method]({ sql: subquery, skipNotify: true });
+  expect(result.errors).toEqual([]);
+  expect((provider as any).engine).not.toBe(engine);
+  expect(entries(host.disk)[0].operations).toEqual([upsert('42')]);
+  await expectColdReplay();
+});
+
+it.each([
+  ['DROP TABLE beta', ['sheet_alpha']],
+  ['CREATE TABLE gamma(row_id INTEGER PRIMARY KEY, value TEXT)', ['sheet_alpha', 'sheet_beta', 'sheet_gamma']],
+] as const)('外部 SQL 表集合变化仅记 data_replace：%s', async (statement, keys) => {
+  await open('sqlite');
+  const result = await sql.executeSqlBatch({ sql: statement, skipNotify: true });
+  expect(result.errors).toEqual([]);
+  const display = structuredClone(currentJsonTableData_ACU)!;
+  expect(Object.keys(display).filter(key => key.startsWith('sheet_')).sort()).toEqual(keys);
+  expect(entries(host.disk).flatMap((e: any) => e.operations)).toEqual([{ kind: 'data_replace', data: display, reason: 'manual_crud' }]);
+  disposeStorageProvider();
+  for (const storageMode of ['native', 'sqlite']) {
+    Object.assign(settings_ACU, { storageMode });
+    clearLiveReplayCache_ACU();
+    host.chat = JSON.parse(host.disk);
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(host.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(replay?.data).toEqual(display);
+  }
+});
+
+it('CREATE 后可继续写入新表，冷启动仍一致', async () => {
+  await open('sqlite');
+  const created = await sql.executeSqlMutation({ sql: 'CREATE TABLE gamma(row_id INTEGER PRIMARY KEY, value TEXT)', skipNotify: true });
+  expect(created.errors).toEqual([]);
+  const written = await sql.executeSqlMutation({ sql: "INSERT INTO gamma VALUES(1,'continued')", skipNotify: true });
+  expect(written.errors).toEqual([]);
+  expect(entries(host.disk)[1].operations).toEqual([upsert('continued', '1', 'sheet_gamma')]);
+  const cold = await expectColdReplay();
+  expect(cold.sheet_gamma.content).toEqual([['row_id', 'value'], ['1', 'continued']]);
 });
 
 it('严格导出前像发生 WASM 崩溃，恢复后重取前像，只有一条净变更', async () => {

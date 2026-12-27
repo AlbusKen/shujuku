@@ -13,9 +13,6 @@ import { isAppendedOperationsWriteRejection_ACU, isCompatReadonlyWriteRejection_
 import type { ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-persist';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableCheckpointV2_ACU, TableMutationOperationV2_ACU, TableMutationSourceV2_ACU, TableWriteConflictUnitV2_ACU } from './storage-frame-v2-types';
 import {
-  buildSqlRowChanges_ACU,
-  captureSqlWriteSnapshot_ACU,
-  exportSqlWriteSnapshot_ACU,
   rebindSqlMutationIdentifiers_ACU,
   SqliteWasmRecoveryAbortedError_ACU,
   SqliteWasmRecoveryBlockedError_ACU,
@@ -563,26 +560,25 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
       ? rebindSqlMutationIdentifiers_ACU([options.sql], runtimeData)[0]
       : options.sql;
     const recoveryOptions = { expectedChatKey: options.chatKey, expectedIsolationKey: options.isolationKey };
-    const before = await captureSqlWriteSnapshot_ACU(provider, recoveryOptions);
-    const mutationResult = typeof provider.executeMutationRecoverable_ACU === 'function'
+    const { operations, ...mutationResult } = typeof provider.executeMutationRecoverable_ACU === 'function'
       ? await provider.executeMutationRecoverable_ACU(runtimeSql, options.params, recoveryOptions)
       : provider.executeMutation(runtimeSql, options.params);
     assertExpectedCommitScope_ACU(options, 'SQL 应用后');
     if (mutationResult.errors?.length) {
       return { success: false, error: mutationResult.errors.join(', '), mutationResult };
     }
-    const tableData = mutationResult.tableData ?? exportSqlWriteSnapshot_ACU(provider);
+    const tableData = mutationResult.tableData ?? provider.getCurrentDataStrict_ACU?.();
+    if (!tableData || !operations) throw new Error('SQLite provider 未返回本次写入结果。');
     const validationError = options.validate?.({ mutationResult, tableData: tableData as TableDataObject_ACU });
     if (validationError) {
       return { success: false, error: validationError, mutationResult, tableData: tableData as TableDataObject_ACU };
     }
-    const changes = buildSqlRowChanges_ACU(runtimeData, before, tableData, 'manual_crud');
     return {
       success: true,
       value: options.mapValue({ mutationResult, tableData: tableData as TableDataObject_ACU }),
-      tableData: changes.tableData,
+      tableData,
       mutationResult,
-      persist: { operations: changes.operations },
+      persist: { operations },
     };
   });
 }

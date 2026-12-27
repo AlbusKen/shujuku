@@ -9,7 +9,7 @@ import { ensureStorageProviderReady_ACU, getStorageProvider, getStorageRuntimeHe
 import { isSqliteMode } from '../../../service/table/storage-mode';
 import { resolvePhysicalTableNames_ACU } from '../../../shared/sheet-identity';
 import { runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../service/table/table-update-commit';
-import { buildSqlRowChanges_ACU, captureSqlWriteSnapshot_ACU, exportSqlWriteSnapshot_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
+import { extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
 import type { TableWriteConflictUnitV2_ACU } from '../../../service/table/storage-frame-v2-types';
 import type { SqlMutationResult, SqlQueryResult } from '../../../shared/table-storage-provider';
 import { buildSheetColumnAliasMap_ACU, buildSheetTableAliasMap_ACU, type ReadQueryResolveResult_ACU } from '../../../shared/sql-read-resolver';
@@ -660,7 +660,6 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                         runtimeData,
                     );
                     const recoveryOptions = { expectedIsolationKey: getCurrentIsolationKey_ACU() };
-                    const before = await captureSqlWriteSnapshot_ACU(provider, recoveryOptions);
                     const batchResult = typeof provider.applyEditsBatchRecoverable_ACU === 'function'
                         ? await provider.applyEditsBatchRecoverable_ACU(runtimeStatements, 'raw_sql_api', undefined, recoveryOptions)
                         : typeof provider.applyEditsBatch === 'function'
@@ -670,13 +669,13 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     if (!batchResult.success) {
                         return { success: false, error: batchResult.error || 'executeSqlBatch failed' };
                     }
-                    const tableData = batchResult.tableData ?? exportSqlWriteSnapshot_ACU(provider);
-                    const changes = buildSqlRowChanges_ACU(runtimeData, before, tableData, 'manual_crud');
+                    const { tableData = provider.getCurrentDataStrict_ACU?.(), operations } = batchResult;
+                    if (!tableData || !operations) throw new Error('SQLite provider 未返回本次写入结果。');
                     return {
                         success: true,
-                        tableData: changes.tableData,
+                        tableData,
                         mutationResult: { changes: batchResult.appliedEdits, errors: [] },
-                        persist: { operations: changes.operations },
+                        persist: { operations },
                         value: {
                             success: true,
                             modifiedKeys: batchResult.modifiedKeys,

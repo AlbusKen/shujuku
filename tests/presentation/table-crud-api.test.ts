@@ -1,3 +1,4 @@
+import { buildSqlRowChanges_ACU } from '../../src/service/table/sql-table-service';
 /**
  * tests/presentation/table-crud-api.test.ts
  * 表格 CRUD API 单元测试 — SQLite 模式 SQL 生成逻辑
@@ -371,7 +372,10 @@ describe('createTableCrudApi — SQLite 模式', () => {
     mockCreateRuntimeSnapshot.mockReturnValue(new Uint8Array([1, 2, 3]));
     mockRestoreRuntimeSnapshot.mockResolvedValue(undefined);
     mockEnsureStorageProviderReady.mockResolvedValue({
-      executeMutation: mockExecuteRuntimeMutation,
+      executeMutation: (sql: string, params?: any[]) => ({
+        ...mockExecuteRuntimeMutation(sql, params),
+        ...buildSqlRowChanges_ACU(mockCurrentJsonTableData, mockCurrentJsonTableData, mockGetRuntimeData(), 'manual_crud'),
+      }),
       getCurrentData: mockGetRuntimeData,
       getCurrentDataStrict_ACU: vi.fn(() => mockGetRuntimeData()).mockImplementationOnce(() => structuredClone(mockCurrentJsonTableData)),
       createRuntimeSnapshot: mockCreateRuntimeSnapshot,
@@ -774,7 +778,10 @@ describe('createTableCrudApi — SQLite 模式', () => {
 
     it('等待模板导入中的 runtime 后，使用最新 canonical 模板插入对象参数数据', async () => {
       const readyProvider = {
-        executeMutation: mockExecuteRuntimeMutation,
+        executeMutation: (sql: string, params?: any[]) => ({
+        ...mockExecuteRuntimeMutation(sql, params),
+        ...buildSqlRowChanges_ACU(mockCurrentJsonTableData, mockCurrentJsonTableData, mockGetRuntimeData(), 'manual_crud'),
+      }),
         getCurrentData: mockGetRuntimeData,
       getCurrentDataStrict_ACU: vi.fn(() => mockGetRuntimeData()).mockImplementationOnce(() => structuredClone(mockCurrentJsonTableData)),
         createRuntimeSnapshot: mockCreateRuntimeSnapshot,
