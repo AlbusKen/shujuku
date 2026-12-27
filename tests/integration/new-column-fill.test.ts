@@ -15,7 +15,7 @@ import { buildAutoUpdatePlan_ACU, executeAutoUpdatePlan_ACU } from '../../src/se
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { disposeStorageProvider, getCurrentProviderMode, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
 import { purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
-import { prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU, executeCardUpdateCore_ACU } from '../../src/service/table/update-orchestrator';
+import { prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU, executeCardUpdateCore_ACU } from '../../src/service/table/update-orchestrator';
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
 import { applyChatTemplateSnapshotWithReconciliation_ACU, followGlobalTemplateForCurrentChat_ACU } from '../../src/service/template/template-preset-service';
 import * as runtime from '../../src/service/runtime/state-manager';
@@ -136,7 +136,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     await refresh();
     return data;
   }
-  async function init(last = 19, both = false, editor = false) {
+  async function init(last = 19, both = false, editor = false, floor = 21) {
     const data = await seed(last);
     advance(20);
     if (editor) {
@@ -149,7 +149,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     }
     await refresh();
     expect((await reloadStorageProvider()).ok).toBe(true);
-    advance(21);
+    advance(floor);
     host.respond.mockResolvedValue(empty);
   }
   const auto = () => buildAutoUpdatePlan_ACU(host.chat, runtime.currentJsonTableData_ACU!, runtime.settings_ACU, '');
@@ -173,6 +173,68 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     expect((await reloadStorageProvider()).ok).toBe(true);
     expect(getCurrentProviderMode()).toBe(mode);
   }
+  const edit = (native: string, sql: string) => `<tableEdit><!--\n${mode === 'sqlite' ? sql : native}\n--></tableEdit>`;
+  it.each([[false,20],[true,20],[false,21],[true,21]] as const)('手动填表 clear=%s 楼层=%i 保留结构和自动补列资格', async (clearBeforeUpdate, floor) => {
+    await init(19, false, false, floor);
+    await coldStart();
+    runtime.settings_ACU.manualUpdateContextDepth = 1;
+    const before = history('sheet_a').newColumns;
+    host.respond.mockResolvedValue(edit('insertRow(0,{"0":"手动"})', "INSERT INTO sheet_a(name) VALUES('手动');"));
+    const result = await orchestrateManualUpdate_ACU(['sheet_a'], (indices, update, options) =>
+      processUpdatesBatch_ACU(indices, update, options, (messages, index, kind, silent, selected, request, progress, abort) =>
+        executeCardUpdateCore_ACU(messages, index, false, kind, silent, selected, request, abort ?? new AbortController(), progress)),
+    refresh, { clearBeforeUpdate });
+    await coldStart();
+    expect(result.success, result.error).toBe(true);
+    const rows = (await replay()).sheet_a.content;
+    expect(rows.at(-1)[1]).toBe('手动');
+    expect(rows.slice(1).map((row: string[]) => row[1])).toEqual(['原值', '保留', '手动']);
+    expect.soft(rows[0]).toEqual(['row_id', '名称', '备注']);
+    expect.soft(history('sheet_a').newColumns).toEqual(before);
+    advance(21);
+    expect(auto().tablesToUpdate.map(t => [t.sheetKey, t.indices])).toEqual([['sheet_a', [18, 19, 20]]]);
+    expect(auto().tablesToUpdate[0].newColumns?.[0].header).toBe('备注');
+  });
+  it.each([
+    ['不存在表插入', 'insertRow(999,{"0":"新"})', "INSERT INTO missing(name) VALUES('新');"],
+    ['仅插入', 'insertRow(0,{"0":"新"})', "INSERT INTO sheet_a(name) VALUES('新');"],
+    ['不存在表更新', 'updateRow(999,0,{"1":"新"})', "UPDATE missing SET memo='新' WHERE row_id=1;"],
+    ['越界更新', 'updateRow(0,999,{"1":"新"})', "UPDATE sheet_a SET memo='新' WHERE row_id=999;"],
+  ])('全部无效：%s，自动保留资格，追平停在首批', async (_, native, sql) => {
+    await init();
+    const rows = (await replay()).sheet_a.content;
+    const pending = { autoPending: true, completedAiFloor: 0 };
+    host.respond.mockImplementation(async input => input.floors[0] === 20 ? empty : edit(native, sql));
+    const result = await runAuto();
+    await coldStart();
+    expect.soft(result.success).toBe(false);
+    expect.soft(history('sheet_a').newColumns?.[0]).toMatchObject(pending);
+    expect.soft(auto().tablesToUpdate[0]?.newColumns).toBeDefined();
+    host.respond.mockClear();
+    const caught = await catchUp();
+    await coldStart();
+    expect.soft(caught.success).toBe(false);
+    expect.soft(floors()).toEqual([[1, 2, 3]]);
+    expect.soft(history('sheet_a').newColumns?.[0]).toMatchObject(pending);
+    expect((await replay()).sheet_a.content).toEqual(rows);
+  });
+  it('有效更新混合无效指令仍写入，纯注释仍按空编辑推进', async () => {
+    await init();
+    host.respond.mockResolvedValueOnce(edit(
+      'updateRow(999,0,{"1":"错"})\nupdateRow(0,999,{"1":"错"})\nupdateRow(0,0,{"1":"补"})',
+      "UPDATE missing SET memo='错'; UPDATE sheet_a SET memo='错' WHERE row_id=999; UPDATE sheet_a SET memo='补' WHERE row_id=1;",
+    ));
+    expect((await runAuto()).success).toBe(true);
+    await coldStart();
+    expect((await replay()).sheet_a.content[1][2]).toBe('补');
+    expect(history('sheet_a').newColumns?.[0].autoPending).toBe(false);
+    host.respond.mockClear();
+    host.respond.mockResolvedValue(edit('-- 无需填写', '-- 无需填写'));
+    expect((await catchUp()).success).toBe(true);
+    await coldStart();
+    expect(floors()).toHaveLength(8);
+    expect(history('sheet_a').newColumns?.[0].completedAiFloor).toBe(19);
+  });
   it('补新列不把删末行后插入的值复制给原行', async () => {
     const { mate } = await seed(19, 19, [['1','甲'], ['2','乙'], ['3','丙']]);
     advance(20);
@@ -180,11 +242,12 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     await coldStart();
     advance(21);
     host.respond.mockResolvedValue(`<tableEdit><!--\n${mode === 'sqlite'
-      ? "DELETE FROM sheet_a WHERE row_id=3; INSERT INTO sheet_a(name,memo) VALUES ('新人','新人值');"
-      : 'deleteRow(0,2)\ninsertRow(0,{"0":"新人","1":"新人值"})'}\n--></tableEdit>`);
+      ? "DELETE FROM sheet_a WHERE row_id=3; INSERT INTO sheet_a(name,memo) VALUES ('新人','新人值'); UPDATE sheet_a SET memo='已补' WHERE row_id=1;"
+      : 'deleteRow(0,2)\ninsertRow(0,{"0":"新人","1":"新人值"})\nupdateRow(0,0,{"1":"已补"})'}\n--></tableEdit>`);
     const result = await runAuto();
     expect(result.success, result.errors?.join()).toBe(true);
     await coldStart();
+    expect((await replay()).sheet_a.content[1][2]).toBe('已补');
     expect((await replay()).sheet_a.content[3]).toEqual(['3','丙',mode === 'sqlite' ? '待补' : null]);
     expect(history('sheet_a').newColumns?.[0].autoPending).toBe(false);
   });

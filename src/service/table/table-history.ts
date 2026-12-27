@@ -412,8 +412,8 @@ export function resolveTableHistoryStatesFromChat_ACU(
 
     const result = new Map<string, TableHistoryState_ACU>();
     for (const [sheetKey, state] of mutable) {
-        const columns = newColumns.get(sheetKey)?.map(column => column.autoPending && state.lastTrackedUpdateAiFloor > column.addedAiFloor
-            ? { ...column, autoPending: false } : column);
+        // 正常进度包含手动填表，补列资格只读提交时记录的值。
+        const columns = newColumns.get(sheetKey);
         result.set(sheetKey, {
             ...(columns?.length ? { newColumns: columns } : {}),
             ...(introductionFloors.has(sheetKey) ? { introductionFloor: introductionFloors.get(sheetKey) } : {}),

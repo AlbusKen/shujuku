@@ -2105,6 +2105,10 @@ export function resolveUpdateMode_ACU(mode: string): string {
     }
 }
 
+function normalFillSource_ACU(updateMode: string) {
+    return updateMode.startsWith('auto') ? 'auto_fill' : 'manual_fill';
+}
+
 export async function collectGroupFillResponse_ACU(
     job: GroupFillJob_ACU,
     feedback?: {
@@ -2635,15 +2639,20 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             const batch = response.job.newColumnBatch!;
             let candidate = JSON.parse(JSON.stringify(baseSnapshot));
             if (!isEmptyOrSqlCommentOnlyTableEdit_ACU(response.tableEditText!)) {
+                let result;
                 if (isSqliteMode()) {
-                    const result = await applySqlEditsToTableDataSnapshot_ACU(response.tableEditText!, candidate, 'new_columns', {
+                    const sql = await applySqlEditsToTableDataSnapshot_ACU(response.tableEditText!, candidate, 'new_columns', {
                         targetSheetKeys: response.job.targetSheetKeys, requireSheetScopedOperations: true, allowSingleTargetFallback: true,
                     });
-                    if (!result.success || !result.workingData) return { success: false, modifiedKeys: [], error: result.error || '补新列 SQL 执行失败。', errorCategory: 'model' };
-                    candidate = result.workingData;
+                    if (!sql.success || !sql.workingData) return { success: false, modifiedKeys: [], error: sql.error || '补新列 SQL 执行失败。', errorCategory: 'model' };
+                    candidate = sql.workingData;
+                    result = sql;
                 } else {
-                    const result = parseAndApplyTableEditsToData_ACU(response.aiResponse!, candidate, 'new_columns', false);
-                    if (!(typeof result === 'object' ? result?.success : result)) return { success: false, modifiedKeys: [], error: '补新列编辑无效。', errorCategory: 'model' };
+                    result = parseAndApplyTableEditsToData_ACU(response.aiResponse!, candidate, 'new_columns', false);
+                }
+                if (typeof result !== 'object' || !result?.appliedEdits
+                    || !result.modifiedKeys.some(key => response.job.targetSheetKeys?.includes(key))) {
+                    return { success: false, modifiedKeys: [], error: '补新列没有有效的更新指令。', errorCategory: 'model' };
                 }
             }
             for (const key of response.job.targetSheetKeys || []) {
@@ -2856,7 +2865,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             ...(options.swipeBody ? { swipeBody: options.swipeBody } : {}),
         };
         const commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
-            source: 'group_fill',
+            source: normalFillSource_ACU(options.updateMode),
             reason: 'applyUnifiedGroupFillResponses:runtime_sql',
             ...requestGuard,
             chatKey: capturedCommitChatKey,
@@ -3359,7 +3368,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 : [...allTargetSheetKeySet];
             const revisionWriteSet = modifiedKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
             commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
-                source: 'group_fill',
+                source: normalFillSource_ACU(options.updateMode),
                 reason: 'applyUnifiedGroupFillResponses:snapshot',
                 signal: options.signal,
                 ...(options.chatView ? { chatView: options.chatView } : {}),
@@ -4871,7 +4880,7 @@ export async function executeCardUpdateCore_ACU(
                         ? targetSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }))
                         : [{ kind: 'all' as const }];
                     const commitResult = await runTableUpdateCommit_ACU<CardUpdateResult>({
-                        source: 'group_fill',
+                        source: normalFillSource_ACU(updateMode),
                         reason: 'executeCardUpdateCore',
                         ...requestGuard,
                         chatKey: executionScope.chatKey,
@@ -5073,7 +5082,7 @@ export async function executeCardUpdateCore_ACU(
                     ? targetSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }))
                     : [{ kind: 'all' as const }];
                 const updateOutcome = await runTableUpdateCommit_ACU<CardUpdateResult>({
-                    source: 'group_fill',
+                    source: normalFillSource_ACU(updateMode),
                     reason: 'executeCardUpdateCore:snapshot',
                     ...requestGuard,
                     chatKey: executionScope.chatKey,
@@ -9217,14 +9226,16 @@ export async function orchestrateManualUpdate_ACU(
                     .sort((a, b) => a - b);
                 const refillRangeStart = aiCleanupIndices.length > 0 ? aiCleanupIndices[0] : -1;
                 const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(liveChatAfterCleanup, currentIsolationKey);
-                const fullTagAfterCleanup = fullIndexAfterCleanup >= 0
-                    ? readIsolatedTagData_ACU(liveChatAfterCleanup?.[fullIndexAfterCleanup], currentIsolationKey)
-                    : null;
-                if (refillRangeStart >= 0
-                    && fullIndexAfterCleanup === refillRangeStart
-                    && fullTagAfterCleanup?.storageFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive') {
+                const startFrame = refillRangeStart >= 0
+                    ? readIsolatedTagData_ACU(liveChatAfterCleanup?.[refillRangeStart], currentIsolationKey)?.storageFrame
+                    : undefined;
+                // 加列结构与当前存档一样，必须纳入清理后首批的回放基底。
+                const restoredColumns = startFrame?.sheetTimelineEvents?.some(({ checkpoint: cp }) =>
+                    cp?.timeline?.kind === 'sheet_rebase' && targetKeys.includes(cp.sheetKey));
+                if (restoredColumns || (fullIndexAfterCleanup === refillRangeStart
+                    && startFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive')) {
                     for (const group of Object.values(updateGroups)) {
-                        group.mergeBaseMaxMessageIndex = fullIndexAfterCleanup;
+                        group.mergeBaseMaxMessageIndex = refillRangeStart;
                     }
                 }
             }
