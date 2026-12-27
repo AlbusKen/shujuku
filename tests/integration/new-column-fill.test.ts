@@ -4,6 +4,11 @@ import { useVisualizerConfigEditing } from '../../src/presentation-v2/composable
 import { useVisualizerData } from '../../src/presentation-v2/composables/visualizer/useVisualizerData';
 import { useVisualizerSave } from '../../src/presentation-v2/composables/visualizer/useVisualizerSave';
 import { useVisualizerStore } from '../../src/presentation-v2/stores/visualizer-store';
+import * as hostState from '../../src/data/gateways/host-state-gateway';
+import { captureZeroLayerCarrier_ACU, physicalHistoryFingerprint_ACU } from '../../src/service/zero-layer/carrier-context';
+import { ZERO_LAYER_CARRIER_FIELD_ACU, type ZeroLayerEnvelope_ACU } from '../../src/service/zero-layer/model';
+import { ZeroLayerStore_ACU } from '../../src/service/zero-layer/store';
+import { createZeroLayerTableSettlement_ACU, computeAnchoredTableBackfill_ACU } from '../../src/service/zero-layer/table-settlement';
 import { createPinia, setActivePinia } from 'pinia';
 import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
 import { buildAutoUpdatePlan_ACU, executeAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
@@ -11,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { disposeStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
 import { prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU, executeCardUpdateCore_ACU } from '../../src/service/table/update-orchestrator';
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
-import { applyChatTemplateSnapshotWithReconciliation_ACU } from '../../src/service/template/template-preset-service';
+import { applyChatTemplateSnapshotWithReconciliation_ACU, followGlobalTemplateForCurrentChat_ACU } from '../../src/service/template/template-preset-service';
 import * as runtime from '../../src/service/runtime/state-manager';
 import { buildCanonicalFullCheckpoint_ACU } from '../../src/service/table/canonical-checkpoint-builder';
 import { collectV2FullCheckpointIndices_ACU, writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
@@ -114,7 +119,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     while (host.chat.length < floor) host.chat.push({ is_user: false, mes: String(host.chat.length + 1) });
   }
   const empty = '<tableEdit><!--\n--></tableEdit>';
-  async function init(last = 19, both = false, editor = false) {
+  async function seed(last = 19) {
     host.chat.length = 0;
     advance(19);
     const data = { mate: { type: 'chatSheets', version: 1 }, sheet_a: sheet('A'), sheet_b: sheet('B') };
@@ -126,6 +131,10 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     if (!root.checkpoint) throw new Error(root.error);
     writeInitFullCheckpointFrameV2_ACU({ chat: host.chat, targetIndex: 18, isolationKey: '', checkpoint: root.checkpoint });
     await refresh();
+    return data;
+  }
+  async function init(last = 19, both = false, editor = false) {
+    const data = await seed(last);
     advance(20);
     if (editor) {
       expect(await useVisualizerData().loadFromCurrentContext()).toBe(true);
@@ -166,6 +175,97 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     expect(floors()).toEqual([[19, 20, 21], [20, 21, 22]]);
     advance(23);
     expect(auto().tablesToUpdate).toEqual([]);
+  });
+  it.each(['隐藏后恢复', '跟随全局'])('%s 带新列：自动只补一次，追平先补再正常填', async source => {
+    const { mate } = await seed();
+    const target = { mate, sheet_a: sheet('A', true), sheet_b: sheet('B') };
+    if (source === '隐藏后恢复') {
+      await applyTemplate({ mate, sheet_b: sheet('B') });
+      expect((await replay()).sheet_a).toBeUndefined();
+      advance(20);
+      await applyTemplate(target);
+    } else {
+      await applyTemplate({ mate, sheet_a: sheet('A'), sheet_b: sheet('B') });
+      advance(20);
+      host.template = JSON.stringify(target);
+      expect(await followGlobalTemplateForCurrentChat_ACU()).toMatchObject({ saved: true, mode: 'inherit_global' });
+    }
+    await refresh();
+    expect((await reloadStorageProvider()).ok).toBe(true);
+    expect((await replay()).sheet_a.content[0]).toEqual(['row_id', '名称', '备注']);
+    expect(auto().tablesToUpdate).toEqual([]);
+    advance(21);
+    host.respond.mockResolvedValue(empty).mockResolvedValueOnce(`<tableEdit><!--\n${mode === 'sqlite'
+      ? "UPDATE sheet_a SET memo='已补' WHERE row_id=1;" : 'updateRow(0,0,{"1":"已补"})'}\n--></tableEdit>`);
+    const result = await runAuto();
+    expect(result.success, result.errors?.join()).toBe(true);
+    expect(floors()).toEqual([[19, 20, 21]]);
+    expect((await replay()).sheet_a.content[1]).toEqual(['1', '原值', '已补']);
+    expect(history('sheet_a').lastCompletedAiFloor).toBe(19);
+    expect(auto().tablesToUpdate).toEqual([]);
+    host.respond.mockClear();
+    const caughtUp = await catchUp();
+    expect(caughtUp.success, caughtUp.error).toBe(true);
+    expect(floors()).toEqual([[1,2,3],[4,5,6],[7,8,9],[10,11,12],[13,14,15],[16,17,18],[19],[20,21]]);
+    expect(host.respond.mock.calls.map(call => call[2].targetSheetKeys)).toEqual([
+      ...Array.from({ length: 7 }, () => ['sheet_a']), keys,
+    ]);
+    expect(history('sheet_a').lastCompletedAiFloor).toBe(21);
+    expect((await prepareManualCatchUpPlan_ACU(keys)).plan?.waves).toEqual([]);
+  });
+  it('零层结算和锚点回填只按逻辑进度正常填表，不消费物理待补新列', async () => {
+    await init();
+    expect(auto().tablesToUpdate[0].newColumns).toBeDefined();
+    const card = vi.spyOn(hostState, 'getCurrentCharacterCardKey_ACU').mockReturnValue('char:zero');
+    const apiMode = runtime.settings_ACU.apiMode;
+    try {
+      runtime.settings_ACU.apiMode = 'custom';
+      const context = captureZeroLayerCarrier_ACU();
+      const data = await replay();
+      const envelope: ZeroLayerEnvelope_ACU = {
+        schemaVersion: 1, sessionId: 'session', carrierId: 'carrier', scope: context.scope,
+        carrierSwipeId: 0, seedBody: host.chat[0].mes, activationMessageCount: host.chat.length,
+        activationFingerprint: await physicalHistoryFingerprint_ACU(context.source),
+        enabled: true, apiPresetName: '', revision: 1, activeBranchId: 'branch',
+        branches: [{ branchId: 'branch', headTurnId: null }], turns: [{
+          turnId: 'turn', branchId: 'branch', parentTurnId: null, attemptId: 'attempt', input: '玩家', body: '22',
+          phase: 'response-durable', createdAt: 1, updatedAt: 1, errorCode: null,
+          userFloor: { floorId: 'user', role: 'user', data: {} }, assistantFloor: { floorId: 'reply', role: 'assistant', data: {} },
+          requiredEffects: ['table'], effectReceipts: [], tableInput: {
+            chatKey: host.id, isolationKey: '', storageMode: mode, tableData: data, templateData: JSON.parse(host.template),
+            completedAiFloorBySheetKey: { sheet_a: 19, sheet_b: 19 }, autoUpdateEnabled: true,
+            scheduling: { autoUpdateFrequency: 3, skipUpdateFloors: 0, autoUpdateThreshold: 3, updateBatchSize: 3 },
+          },
+        }],
+      };
+      envelope.turns[0].tableInput!.templateData.sheet_a = sheet('A', true);
+      host.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] = envelope;
+      host.respond.mockResolvedValue(`<tableEdit><!--\n${mode === 'sqlite'
+        ? "UPDATE sheet_a SET name='正常填' WHERE row_id=1;" : 'updateRow(0,0,{"0":"正常填"})'}\n--></tableEdit>`);
+      const signal = new AbortController().signal;
+      await createZeroLayerTableSettlement_ACU(new ZeroLayerStore_ACU())(envelope, 'turn', 'attempt', signal);
+      const settled = host.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU].turns[0].assistantFloor.data.table;
+      expect(settled.completedAiFloorBySheetKey).toEqual({ sheet_a: 22, sheet_b: 22 });
+      expect(settled.tableData.sheet_a.content[1][1]).toBe('正常填');
+      expect(host.respond).toHaveBeenCalledTimes(1);
+      const anchor: ZeroLayerEnvelope_ACU = structuredClone(host.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU]);
+      anchor.branches[0].headTurnId = 'turn';
+      anchor.turns[0].phase = 'published';
+      anchor.turns[0].tableBackfillStatus = 'pending';
+      host.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] = anchor;
+      const result = await computeAnchoredTableBackfill_ACU(anchor, host.chat, 'turn', 'attempt', signal);
+      expect(result.ok, result.ok ? '' : result.reason).toBe(true);
+      if (result.ok) {
+        expect(result.result.completedAiFloorBySheetKey).toEqual({ sheet_a: 22, sheet_b: 22 });
+        expect(result.result.tableData.sheet_a.content[1][1]).toBe('正常填');
+      }
+      expect(host.respond.mock.calls.map(call => call[2].targetSheetKeys)).toEqual([keys, keys]);
+      expect(history('sheet_a').lastCompletedAiFloor).toBe(19);
+      expect(auto().tablesToUpdate[0].newColumns).toBeDefined();
+    } finally {
+      runtime.settings_ACU.apiMode = apiMode;
+      card.mockRestore();
+    }
   });
   it('编辑器保存加列能识别', async () => {
     await init(19, false, true);
