@@ -1,3 +1,5 @@
+import { reconcileNewColumns_ACU } from './new-column-fill';
+import { resolveTableHistoryStatesFromChat_ACU } from './table-history';
 import { getChatArray_ACU, saveChatToHost_ACU, saveChatToHostCoalesced_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
@@ -91,6 +93,7 @@ export interface PersistTableMutationV2Options_ACU extends TableFillRequestGuard
   error?: string;
   forceCheckpoint?: boolean;
   checkpointReason?: TableCheckpointV2_ACU['reason'];
+  newColumnProgress?: import('./new-column-fill').NewColumnProgress_ACU;
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   /** 手动重填按表逐批进度元数据（写入 tagData.manualRefillSessionV1，不进入 storageFrame；传 null 清除）。 */
   manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
@@ -4014,11 +4017,11 @@ async function persistTableMutationLogV2Core_ACU(
   const operations = normalizeOperations_ACU(options.operations, afterData, options.source, hasExistingCheckpoint);
   const effectiveChangedSheetKeys = candidateChangedSheetKeys;
   const hasMetadataOnlyFillEvent = filledSheetKeys.length > 0 || (Array.isArray(options.groupKeys) && options.groupKeys.length > 0);
-  const hasManualRefillProgress = !!options.manualRefillProgress;
-  const isManualRefillProgressOnly = operations.length === 0 && !hasMetadataOnlyFillEvent && hasManualRefillProgress;
+  const hasProgress = !!options.manualRefillProgress || !!options.newColumnProgress;
+  const isProgressOnly = operations.length === 0 && !hasMetadataOnlyFillEvent && hasProgress;
   const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey);
   const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
-  const writesReplayArtifact = operations.length > 0 || hasMetadataOnlyFillEvent || hasManualRefillProgress || replacement !== null;
+  const writesReplayArtifact = operations.length > 0 || hasMetadataOnlyFillEvent || hasProgress || replacement !== null;
   // 阶段 F：单目标 persist 内部两次同 boundary 冷 replay 的去重证据。
   // provisional convergence 校验（hasExistingCheckpoint 分支）与 append 前的 active
   // sheet state 校验都用 maxMessageIndex=target.index + updateRuntimeState:false，
@@ -4051,7 +4054,7 @@ async function persistTableMutationLogV2Core_ACU(
   const hasUnanchoredArtifacts = !hasCheckpointAnywhere
     && hasUnanchoredReplayArtifactsForChatV2_ACU(chat, isolationKey);
   let temporaryBaselineUpgrade = false;
-  if (hasUnanchoredArtifacts && !isManualRefillProgressOnly) {
+  if (hasUnanchoredArtifacts && !isProgressOnly) {
     const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
       maxMessageIndex: target.index,
       updateRuntimeState: false,
@@ -4136,7 +4139,7 @@ async function persistTableMutationLogV2Core_ACU(
     && !isValidManualRefillSessionStateV1_ACU(options.manualRefillSessionV1)) {
     return { saved: false, error: 'V2 manualRefillSessionV1 格式无效，已拒绝写入。' };
   }
-  if (isManualRefillProgressOnly && !hasExistingCheckpoint) {
+  if (isProgressOnly && !hasExistingCheckpoint) {
     return {
       saved: false,
       error: 'V2 manualRefillProgress-only write requires an existing full checkpoint anchor.',
@@ -4177,7 +4180,7 @@ async function persistTableMutationLogV2Core_ACU(
   // 同一张表的差异只是列，新增列按空处理，不需要另立基线。
   const importDataReplaceBootstrap = isImportDataReplaceBootstrap_ACU(options.source, operations);
   const shouldCheckpoint = !hasCheckpointAnywhere
-    && !isManualRefillProgressOnly
+    && !isProgressOnly
     && (temporaryBaselineUpgrade
       || initialCheckpointReason === 'init'
       || initialCheckpointReason === 'migration'
@@ -4199,7 +4202,7 @@ async function persistTableMutationLogV2Core_ACU(
     ? options.baseRevision
     : options.transactionContext?.baseRevision;
 
-  if (operations.length === 0 && !hasMetadataOnlyFillEvent && !hasManualRefillProgress && options.source !== 'import' && hasExistingCheckpoint) {
+  if (operations.length === 0 && !hasMetadataOnlyFillEvent && !hasProgress && options.source !== 'import' && hasExistingCheckpoint) {
     return { saved: false, error: `V2 operation log requires explicit operations for source=${options.source}; snapshot diff fallback is not allowed.` };
   }
 
@@ -4207,6 +4210,9 @@ async function persistTableMutationLogV2Core_ACU(
     logWarn_ACU(`[V2 Persist] 单一保留边界 checkpoint 策略已忽略非初次 forceCheckpoint：reason=${options.checkpointReason || 'unspecified'}, source=${options.source}`);
   }
 
+  if (options.newColumnProgress) {
+    frame.newColumnProgress = { ...frame.newColumnProgress, ...deepClone_ACU(options.newColumnProgress) };
+  }
   if (options.manualRefillProgress) {
     frame.manualRefillProgress = deepClone_ACU(options.manualRefillProgress);
   }
@@ -6308,6 +6314,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     const scheduleSummaryBySheet = sanitizeScheduleSummaryMapV2_ACU(
       collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: target.index }),
     );
+    const columnChanges: Array<{ key: string; before: Sheet_ACU; after: Sheet_ACU; operations: TableMutationOperationV2_ACU[] }> = [];
     const targetFrameLastLogSeq = getFrameMutationBaseSeq_ACU(frame, chat, isolationKey, target.index, isolatedData[isolationKey]);
     // reveal 目标集合：包括显式 reveal change，以及"introduction 但历史存在(active 无)"自动转 reveal 的 sheetKey。
     const revealDataBySheet = new Map<string, Sheet_ACU>();
@@ -6567,6 +6574,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         // 原样抛出具体结构错误，不归入 reveal_source_indeterminate。
         const rebase = reconcileRevealedSheetWithTemplate_ACU(revealData, revealTemplateStructure, sheetKey, storageMode);
         effectiveRevealData = rebase.sheet;
+        columnChanges.push({ key: sheetKey, before: revealData, after: effectiveRevealData, operations: [] });
         // 与其他 targetSheetData 同一关卡：协调结果必须能构造合法 hydrate 映射。
         if (storageMode === 'sqlite') createSheetInsertPlan(effectiveRevealData);
         logDebug_ACU(`[V2 Persist] reveal_rebase: requestId=${options.requestId || 'unknown'}, sheetKey=${sheetKey}, inherited=${rebase.audit.inheritedColumns.length}, added=${rebase.audit.addedColumns.length}, hidden=${rebase.audit.hiddenColumns.length}, changed=${rebase.changed}。`);
@@ -6734,6 +6742,28 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     }
 
     const operationChanges = requestedChanges.filter((change): change is Extract<TemplateSheetChange_ACU, { kind: 'operations' }> => change.kind === 'operations');
+    for (const change of requestedChanges) {
+      if (change.kind !== 'rebase' && change.kind !== 'operations') continue;
+      const before = activeReplayState[change.sheetKey] as Sheet_ACU;
+      const after = change.kind === 'rebase' ? change.sheetData : change.targetSheetData;
+      if (!before || canonicalJson_ACU(before.content[0]) === canonicalJson_ACU(after.content[0])) continue;
+      columnChanges.push({ key: change.sheetKey, before, after, operations: change.kind === 'operations' ? change.operations : [] });
+    }
+    if (columnChanges.length) {
+      const history = resolveTableHistoryStatesFromChat_ACU(chat, columnChanges.map(({ key }) => ({
+        sheetKey: key, isolationKey, isSummaryTable: false, settings: settings_ACU,
+      })));
+      for (const { key, before, after, operations } of columnChanges) {
+        const previous = history.get(key);
+        const columns = reconcileNewColumns_ACU(before, after, storageMode === 'sqlite', operations,
+          previous?.newColumns ?? [], currentAiFloor, previous?.introductionFloor ?? 0,
+          previous?.lastCompletedAiFloor ?? 0);
+        if (columns.length || previous?.newColumns?.length) (frame.newColumnProgress ??= {})[key] = columns;
+      }
+    }
+    for (const key of deletedSheetKeys) {
+      if (frame.newColumnProgress?.[key] || scheduleSummaryBySheet[key]?.newColumns) (frame.newColumnProgress ??= {})[key] = [];
+    }
     const operations = operationChanges.flatMap(change => change.operations.map(operation => deepClone_ACU(operation)));
 
     const entryOptions: AppendMutationLogEntryOptions_ACU | undefined = operations.length === 0 ? undefined : (() => {

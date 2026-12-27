@@ -1,3 +1,4 @@
+import { activeNewColumns_ACU, type NewColumnBatch_ACU, type NewColumnFill_ACU } from './new-column-fill';
 import { isTakeoverEnabled_ACU } from '../../shared/takeover-control';
 /**
  * service/table/update-scheduler.ts — 自动更新调度核心逻辑
@@ -15,6 +16,7 @@ import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/
 import type { TableUpdatePostCommitWarning_ACU } from './update-orchestrator';
 
 export interface TableUpdateItem {
+    newColumns?: NewColumnFill_ACU[];
     sheetKey: string;
     sheetName: string;
     indices: number[];
@@ -28,6 +30,7 @@ export interface TableUpdateItem {
 }
 
 export interface UpdateGroup {
+    newColumnBatch?: NewColumnBatch_ACU;
     indices: number[];
     batchSize: number;
     groupId: number;
@@ -97,9 +100,8 @@ export function buildAutoUpdatePlan_ACU(
 
     const totalAiMessages = allAiMessageIndices.length;
     // 可填楼集合整份计划只算一次，各表只查集合；下标已按 !is_user 过滤，不再重复读取 is_user。
-    const fillEligibleIndices = logicalHistory
-        ? null
-        : new Set(allAiMessageIndices.filter(index => !isNonFillAiFloor_ACU(liveChat[index])));
+    const eligibleIndices = logicalHistory ? null : allAiMessageIndices.filter(index => !isNonFillAiFloor_ACU(liveChat[index]));
+    const fillEligibleIndices = eligibleIndices && new Set(eligibleIndices);
     const isFillEligibleIndex = (index: number): boolean => fillEligibleIndices?.has(index) ?? false;
 
     // 统一的全局默认参数
@@ -127,7 +129,7 @@ export function buildAutoUpdatePlan_ACU(
         const skipFloors = Math.max(0, (rawSkip === -1) ? globalSkip : rawSkip);
         const groupId = rawGroupId;
 
-        const history = historyBySheetKey.get(sheetKey);
+        const history: { lastCompletedAiFloor: number; newColumns?: NewColumnFill_ACU[] } | undefined = historyBySheetKey.get(sheetKey);
         const lastUpdatedAiFloor = history?.lastCompletedAiFloor ?? 0;
 
         // 待填楼层：物理模式只取可填楼（排除工具楼与旁白），skip 也只数可填楼；前沿仍是 !is_user 序号。
@@ -154,6 +156,18 @@ export function buildAutoUpdatePlan_ACU(
                 batchSize: (rawBatch === -1) ? (settings.updateBatchSize || 3) : ((rawBatch > 0) ? rawBatch : (settings.updateBatchSize || 3)),
                 scheduleSignature: [groupId, threshold, frequency, skipFloors, rawBatch].join('|'),
             });
+        } else if (frequency > 0 && history?.newColumns && eligibleIndices) {
+            const pending = activeNewColumns_ACU(history.newColumns, table).filter(c => c.addedAiFloor < totalAiMessages);
+            if (!pending.length || !isFillEligibleIndex(allAiMessageIndices[totalAiMessages - 1])) continue;
+            const recent = eligibleIndices.slice(-(skipFloors + frequency), skipFloors ? -skipFloors : undefined);
+            if (!recent.length) continue;
+            const override = settings.tableApiPresetOverridesByName?.[String(table.name).trim()];
+            const preset = (typeof override === 'string' && override.trim()) || settings.tableApiPreset || '';
+            tablesToUpdate.push({
+                sheetKey, sheetName: table.name, indices: recent, allIndices: recent, groupId,
+                requiresBoundaryStaging: false, batchSize: recent.length, newColumns: history.newColumns,
+                scheduleSignature: JSON.stringify(['new-columns', groupId, preset]),
+            });
         }
     }
 
@@ -174,6 +188,10 @@ export function buildAutoUpdatePlan_ACU(
                 sheetKeys: [],
                 sheetNames: []
             };
+        }
+        if (item.newColumns) {
+            const batch = updateGroups[key].newColumnBatch ??= { progress: {} } as NewColumnBatch_ACU;
+            batch.progress[item.sheetKey] = item.newColumns;
         }
         updateGroups[key].sheetKeys.push(item.sheetKey);
         updateGroups[key].sheetNames.push(item.sheetName);
@@ -314,6 +332,7 @@ export async function executeAutoUpdatePlan_ACU(
                 indices: group.indices,
                 batchSize: group.batchSize,
                 sheetKeys: group.sheetKeys,
+                ...(group.newColumnBatch ? { newColumnBatch: group.newColumnBatch } : {}),
                 requestOptions: { skipProfileSwitch: true, forceDirectApi: true },
             };
         });
@@ -359,6 +378,7 @@ export async function executeAutoUpdatePlan_ACU(
                     abortController,
                     planManaged: true,
                     targetSheetKeys: group.sheetKeys,
+                    ...(group.newColumnBatch ? { newColumnBatch: group.newColumnBatch, groupKey: key, groupId: group.groupId } : {}),
                     batchSize: group.batchSize,
                     ...(performanceContext?.runId ? { performanceRunId: performanceContext.runId } : {}),
                     requestOptions: { skipProfileSwitch: true, forceDirectApi: true }

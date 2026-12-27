@@ -66,6 +66,7 @@ export interface TableUpdateCommitApplyResult_ACU<T> {
 }
 
 export interface RunTableUpdateCommitOptions_ACU extends TableFillRequestGuard_ACU {
+  newColumnProgress?: import('./new-column-fill').NewColumnProgress_ACU;
   source: TableMutationSourceV2_ACU;
   reason: string;
   chatKey?: string;
@@ -434,6 +435,7 @@ export async function runTableUpdateCommit_ACU<T>(
               revisionWriteSet,
               forceCheckpoint: persistOptions.forceCheckpoint,
               checkpointReason: persistOptions.checkpointReason,
+              newColumnProgress: options.newColumnProgress,
               manualRefillProgress: persistOptions.manualRefillProgress ?? options.manualRefillProgress,
               ...((persistOptions.manualRefillSessionV1 !== undefined || options.manualRefillSessionV1 !== undefined)
                 ? { manualRefillSessionV1: persistOptions.manualRefillSessionV1 !== undefined ? persistOptions.manualRefillSessionV1 : options.manualRefillSessionV1 }
