@@ -22,8 +22,12 @@ import { normalizeSheetGuideRowIds_ACU } from './sheet-guide-row-id-normalizer';
 import { isExplicitGlobalGuide_ACU } from './chat-scope-global';
 import { getEffectiveGlobalTemplateForChat_ACU } from './chat-scope-global-template';
 import { getOrderedFrameSheetCheckpointRecords_ACU } from '../../table/storage-frame-v2-sheet-events';
-import { findLastUsableReplacementAnchor_ACU } from '../../table/storage-frame-v2-replay';
-import { findLatestTransitionCheckpoint_ACU } from '../../table/compat-transition-checkpoint';
+import { applyTablePatchV2_ACU, createReplayIdentityMergeContext_ACU, findLastUsableReplacementAnchor_ACU,
+    getReplayOrderedFrameLogEntries_ACU, redirectReplaySheetKey_ACU, supersedeSameNameSheetForReplay_ACU } from '../../table/storage-frame-v2-replay';
+import { findLatestTransitionCheckpoint_ACU, isAfterSpv79TransitionCutoff_ACU, isEntryAfterSpv79TransitionCutoff_ACU,
+    type TransitionCheckpointRef_ACU } from '../../table/compat-transition-checkpoint';
+import type { TableStorageFrameV2_ACU } from '../../table/storage-frame-v2-types';
+import type { Sheet_ACU } from '../../../shared/models/table-data';
 import { getLatestV2FullCheckpointMessageIndex_ACU } from '../../table/table-history';
 import type { TemplateReadOnly_ACU } from './chat-scope-template';
 // 循环 import — 运行时安全
@@ -191,6 +195,50 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       }
   }
 
+  // 同楼 full 和单表存档已被过渡根吸收；只有日志有截止点之后的操作游标。
+  function getTransitionDefinitions_ACU(checkpoint: TransitionCheckpointRef_ACU['checkpoint'], frame?: TableStorageFrameV2_ACU) {
+      if (frame?.version !== 2) return checkpoint.data;
+      const { messageIndex } = checkpoint.cutoff;
+      let entries;
+      try {
+          entries = getReplayOrderedFrameLogEntries_ACU(frame, { warnOnRepair: false });
+      } catch {
+          // 旧帧不可解码时与替换锚点查找一致，保留可读的过渡根，错误由回放入口报告。
+          return checkpoint.data;
+      }
+      const identity = createReplayIdentityMergeContext_ACU(null);
+      let data = { ...checkpoint.data };
+      for (const entry of entries) {
+          const operations = entry.operations?.length ? entry.operations : null;
+          if (!operations && !isEntryAfterSpv79TransitionCutoff_ACU(messageIndex, entry.seq, checkpoint)) continue;
+          for (const [index, op] of (operations ?? entry.patches ?? []).entries()) {
+              if (operations && !isAfterSpv79TransitionCutoff_ACU(messageIndex, entry.seq, index, checkpoint)) continue;
+              if (op.kind === 'data_replace') {
+                  data = { ...op.data };
+                  continue;
+              }
+              if (op.kind !== 'sheet_replace' && op.kind !== 'meta_update' && op.kind !== 'sheet_schema_migrate') continue;
+              const key = operations ? redirectReplaySheetKey_ACU(identity, op.sheetKey) : op.sheetKey;
+              if (op.kind === 'sheet_replace') {
+                  const sheet = { ...op.sheet };
+                  const target = operations ? supersedeSameNameSheetForReplay_ACU(data, key, sheet, identity, 'sheet_replace') : key;
+                  data[target] = sheet;
+              } else if (data[key]) {
+                  // 只改副本中的定义，不执行行操作、SQL 或迁移历史行。
+                  const sheet = data[key] as Sheet_ACU;
+                  if (op.kind === 'meta_update') {
+                      data[key] = { ...sheet };
+                      applyTablePatchV2_ACU(data, { ...op, sheetKey: key });
+                  } else {
+                      const { headers, ddl } = op.targetSchema;
+                      data[key] = { ...sheet, content: [headers], sourceData: { ...sheet.sourceData, ddl } };
+                  }
+              }
+          }
+      }
+      return data;
+  }
+
   function getHistoricalTemplateGuideDataForIsolationKey_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}) {
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
       if (!Array.isArray(chat) || chat.length === 0) return null;
@@ -227,12 +275,12 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
 
           const isolatedTagData = readIsolatedTagData_ACU(message, normalizedKey);
           const frame = isolatedTagData?.storageFrame;
-          // 过渡根覆盖截止楼层及之前的快照，不能用更早的 full 补回旧键。
+          // 过渡根覆盖截止点及之前的快照，不能用更早的 full 补回旧键。
           if (!rootFound && (isolatedTagData?.compatTransitionCheckpoint || isolatedTagData?.spv79TransitionCheckpoint)) {
               const transition = findLatestTransitionCheckpoint_ACU([message], normalizedKey);
               if (transition && transition.checkpoint.cutoff.messageIndex === i) {
                   rootFound = true;
-                  for (const [key, sheet] of Object.entries(transition.checkpoint.data)) {
+                  for (const [key, sheet] of Object.entries(getTransitionDefinitions_ACU(transition.checkpoint, frame))) {
                       if (!(key in definitions)) definitions[key] = sheet;
                   }
               }

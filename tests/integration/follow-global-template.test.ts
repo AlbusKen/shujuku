@@ -10,7 +10,7 @@ import { buildAutoUpdatePlan_ACU } from '../../src/service/table/update-schedule
 import { loadOrCreateJsonTableFromChatHistory_ACU } from '../../src/service/table/table-service';
 import { applyTemplatePresetToCurrent_ACU, deleteTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
 import { writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
-import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
+import { clearLiveReplayCache_ACU, flushPendingCompatTransitionFixations_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { buildCurrentTableCheckpoint_ACU, restoreTableCheckpointToLatestAi_ACU } from '../../src/service/table/table-checkpoint-transfer';
 import { executeAutoFillStagingGroups_ACU, executeCardUpdateCore_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, prepareManualCatchUpPlan_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
 import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
@@ -28,7 +28,10 @@ import { setSettingsStorageReadyForSave_ACU } from '../../src/shared/settings-lo
 import { CHAT_SHEET_GUIDE_FIELD_ACU, CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU, CHAT_SCOPED_CONFIG_FIELD_ACU } from '../../src/data/storage/chat-history';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDDLColumnNames, parseDDLTableName } from '../../src/data/sqlite/schema-mapper';
-import { disposeStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
+import { disposeStorageProvider, getActiveStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
+import { createCoreDataApi } from '../../src/presentation/bootstrap/api-groups/core-data-api';
+import { useTableTemplatePresets } from '../../src/presentation-v2/composables/useTableTemplatePresets';
+import { SillyTavern_API_ACU } from '../../src/shared/host-api';
 
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
 import { useVisualizerConfigEditing } from '../../src/presentation-v2/composables/visualizer/useVisualizerConfigEditing';
@@ -65,7 +68,7 @@ vi.mock('../../src/service/worldbook/pipeline', () => ({
   loadAllChatMessages_ACU: async () => host.chat,
   updateReadableLorebookEntry_ACU: vi.fn().mockResolvedValue(undefined),
   getCombinedWorldbookContent_ACU: async () => '',
-  refreshMergedDataAndNotify_ACU: async () => refresh(),
+  refreshMergedDataAndNotify_ACU: vi.fn(async () => refresh()),
 }));
 
 async function replay() {
@@ -683,6 +686,102 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     expect(after[key].updateConfig).toEqual(before[key].updateConfig);
     expect(history(key).lastCompletedAiFloor).toBe(3);
     expect((await project(host.chat))[key].content).toEqual(after[key].content);
+  });
+
+  async function loadProvider() {
+    const loaded = await reloadStorageProvider();
+    expect(loaded.ok, loaded.error).toBe(true);
+    expect(getActiveStorageProvider()?.mode).toBe(mode);
+  }
+
+  async function initTransition() {
+    const key = await init();
+    const duplicate = (await replay())[key];
+    duplicate.content.push([' 1 ', '重复', '旧行']);
+    const ddl = duplicate.sourceData.ddl;
+    const tableName = parseDDLTableName(ddl);
+    host.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [{
+      seq: 1, entryId: 'legacy', createdAt: Date.now(), source: 'system', targetMessageIndex: 0, aiFloor: 1,
+      filledSheetKeys: [], changedSheetKeys: [key], groupKeys: [], operations: [
+        { kind: 'sheet_replace', sheetKey: key, sheet: duplicate, reason: 'system' },
+        { kind: 'sql_sheet_batch', sheetKey: key, tableName, reason: 'system',
+          statements: [`UPDATE ${tableName} SET ${parseDDLColumnNames(ddl)[1]} = '更新' WHERE row_id = 1`] },
+      ],
+    }];
+    clearLiveReplayCache_ACU();
+    const loaded = await loadTableStateFromFramesV2Detailed_ACU(host.chat, '', { updateRuntimeState: false });
+    expect(loaded?.baseKind).toBe('compat_tolerant_replay');
+    await flushPendingCompatTransitionFixations_ACU();
+    await loadProvider();
+    const tag = host.chat[0].TavernDB_ACU_IsolatedData[''];
+    expect(tag.compatTransitionCheckpoint).toMatchObject({
+      cutoff: { messageIndex: 0, seq: 1, operationIndex: 1 }, tolerances: ['legacy_duplicate_row_ids'],
+    });
+    expect(slot()).toBeUndefined();
+    const store = useVisualizerStore();
+    store.loadSnapshot(template());
+    useVisualizerData().addSheet('B');
+    const added = store.currentSheetKey!;
+    const sheet = JSON.parse(JSON.stringify(store.tempData![added]));
+    sheet.content.push(['1', '乙', '新增']);
+    return { key, added, sheet, tag };
+  }
+
+  it('P2R5 过渡根同楼 JSON 导入新增表，立即导出与冷启动都可见', async () => {
+    const { key, added, sheet } = await initTransition();
+    const api = createCoreDataApi({ tableUpdateCallbacks: [], tableFillStartCallbacks: [], getApi: () => api });
+    const imported = { ...api.exportTableAsJson(), [added]: sheet };
+    const pipeline = await import('../../src/service/worldbook/pipeline');
+    const actual = await vi.importActual<typeof pipeline>('../../src/service/worldbook/pipeline');
+    vi.mocked(pipeline.refreshMergedDataAndNotify_ACU).mockImplementationOnce(actual.refreshMergedDataAndNotify_ACU);
+    expect(await api.importTableAsJson(JSON.stringify(imported))).toBe(true);
+    const frame = readIsolatedTagData_ACU(host.chat[0], '')!.storageFrame!;
+    expect(frame.logEntries.at(-1)).toMatchObject({ seq: 2, operations: [{ kind: 'data_replace', data: { [added]: { name: 'B' } } }] });
+    expect.soft(keys(api.exportTableAsJson())).toEqual([key, added]);
+    expect.soft(api.exportTableAsJson()[added]?.content).toEqual(sheet.content);
+    disposeStorageProvider();
+    reload();
+    await loadProvider();
+    expect(keys(api.exportTableAsJson())).toEqual([key, added]);
+    expect(api.exportTableAsJson()[added].content).toEqual(sheet.content);
+  });
+
+  it('P2R5 过渡根同楼截止点之后的 sheet_replace 也提供新表定义', async () => {
+    const { key, added, sheet, tag } = await initTransition();
+    tag.storageFrame.logEntries[0].operations.push(
+      { kind: 'sheet_replace', sheetKey: added, sheet, reason: 'system' },
+      { kind: 'meta_update', sheetKey: added, meta: { name: '新表' } },
+    );
+    disposeStorageProvider();
+    reload();
+    await loadProvider();
+    expect(keys(runtime.currentJsonTableData_ACU)).toEqual([key, added]);
+    expect(getChatSheetGuideDataForIsolationKey_ACU('')?.[added].name).toBe('新表');
+    expect(tag.storageFrame.logEntries[0].operations[2].sheet.name).toBe('B');
+  });
+
+  it('P2R5 Vue 模板面板刷新首楼旧 preset_link：显示历史但不迁移到聊天元数据', async () => {
+    await init();
+    expect(upsertTemplatePreset_ACU('Previous', host.template)).toBe(true);
+    host.chat[0][CHAT_SCOPED_CONFIG_FIELD_ACU] = {
+      version: 1, template: { '': { mode: 'preset_link', presetName: 'Previous' } },
+      templateArchives: { '': [{ mode: 'chat_override', archiveKey: 'saved', presetName: '历史', templateStr: host.template }] },
+    };
+    const updateChatMetadata = vi.fn();
+    const api = Object.assign(SillyTavern_API_ACU!, { chatMetadata: {}, updateChatMetadata });
+    try {
+      expect(reload()).toBe('chat_override');
+      await loadProvider();
+      expect(updateChatMetadata).not.toHaveBeenCalled();
+      const panel = useTableTemplatePresets();
+      panel.refresh();
+      expect(panel.chatArchiveItems.value).toMatchObject([{ value: 'saved', label: expect.stringContaining('历史') }]);
+      expect(updateChatMetadata).not.toHaveBeenCalled();
+      expect(api.chatMetadata).toEqual({});
+    } finally {
+      Reflect.deleteProperty(api, 'chatMetadata');
+      Reflect.deleteProperty(api, 'updateChatMetadata');
+    }
   });
 
   it.each(['同楼', '后续楼层'])('P2R3-C 无指导的完整存档%s导入含新增表的 JSON，重载后可见并能继续填', async location => {
