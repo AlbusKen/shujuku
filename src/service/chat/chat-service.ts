@@ -51,6 +51,7 @@ import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV
 import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU, getLatestFrameSheetCheckpoint_ACU } from '../table/storage-frame-v2-sheet-events';
 import { getCurrentStorageMode } from '../table/storage-mode';
 import { reconcileRevealedSheetWithTemplate_ACU } from '../template/chat-template-reconciler';
+import { manualRefillStructureKeys_ACU } from '../table/new-column-fill';
 import { assertSingleActiveFullCheckpointV2_ACU, collectCurrentTableArchiveBackups_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
 import {
     applyNativeSwipeStatePatches_ACU,
@@ -4874,6 +4875,57 @@ function hasPluginTableRecordsBeforeIndex_ACU(
     return false;
 }
 
+async function restoreManualRefillStructures_ACU(
+    chat: any[], isolationKey: string, rangeStart: number, sheetKeys: string[], cleanedMessage: any,
+): Promise<void> {
+    // 两次都从未清理的聊天回放：本楼只提供最终结构，绝不把本楼旧行带回重填基底。
+    const replay = (maxMessageIndex: number) => loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+        maxMessageIndex, updateRuntimeState: false, backgroundFixation: 'skip', compatibilityMode: 'disabled',
+    });
+    let target = sheetKeys.join('、');
+    try {
+        const start = await replay(rangeStart);
+        if (!start?.data) throw new Error('重填起点结构无法回放。');
+        const name = (key: string) => (start.data[key] as Sheet_ACU)?.name || key;
+        target = sheetKeys.map(name).join('、');
+        const before = await replay(rangeStart - 1);
+        if (!before?.data) throw new Error('范围前数据无法回放。');
+        // 隐藏表不在 active 投影内；只在需要时取同一边界的生命周期记录。
+        const lifecycle = sheetKeys.some(key => !before.data[key])
+            ? deriveSheetLifecycleFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: rangeStart - 1 })
+            : undefined;
+        // 本楼若只有恢复事件，裁剪后空帧会被仓库删除。
+        prepareManualRefillDataContainer_ACU(cleanedMessage);
+        const tag = cleanedMessage.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+        tag._acu_storage_version = 2;
+        const frame: TableStorageFrameV2_ACU = tag.storageFrame ??= { version: 2, logEntries: [] };
+        const afterSeq = getMaxFrameSequence_ACU(frame);
+        const checkpoints = sheetKeys.map((sheetKey): TableSheetCheckpointV2_ACU => {
+            target = name(sheetKey);
+            const current = start.data[sheetKey] as Sheet_ACU;
+            if (!current?.content?.[0]) throw new Error('重填起点缺少有效表头。');
+            const active = before.data[sheetKey] as Sheet_ACU | undefined;
+            const hidden = lifecycle?.statusBySheetKey[sheetKey];
+            const base = active ?? (hidden?.status === 'hidden' ? hidden.restoreSourceData : undefined);
+            if (!base) throw new Error('范围前记录和隐藏记录均缺少该表数据。');
+            const structure = { ...current, content: [current.content[0]] };
+            const { sheet } = reconcileRevealedSheetWithTemplate_ACU(base, structure, sheetKey, getCurrentStorageMode());
+            const built = buildCanonicalSheetCheckpoint_ACU({
+                createdAt: Date.now(), reason: 'schema_change', sheetKey, data: sheet,
+                context: { messageIndex: rangeStart, isolationKey },
+            });
+            if (!built.checkpoint) throw new Error(built.error);
+            return {
+                ...built.checkpoint,
+                timeline: { kind: active ? 'sheet_rebase' : 'sheet_reveal', activateAtMessageIndex: rangeStart, afterSeq },
+            };
+        });
+        appendFrameSheetTimelineEvents_ACU(frame, checkpoints);
+    } catch (error: any) {
+        throw new Error(`手动重填无法恢复加列前的基底（${target}）：${error?.message || String(error)}`);
+    }
+}
+
 async function clearManualRefillSheetDataInRangeCore_ACU(
     targetMessageIndices: number[],
     targetSheetKeys: string[] | null = null,
@@ -4921,30 +4973,12 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
             const isTransitionArchiveRoot = root?.archiveProvenance?.kind === 'current_table_archive'
                 && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
-            // 同层加列的 rebase 也带有本层数据。只借用其结构，数据必须取自重填范围之前。
-            const frame = isV2TagData_ACU(tag) ? tag.storageFrame : undefined;
-            const columnRebases = idx === rangeStart && !root && frame?.newColumnProgress
-                ? getFrameSheetCheckpointRecords_ACU(frame).filter(({ checkpoint: cp }) =>
-                    cp?.timeline?.kind === 'sheet_rebase' && cp.reason === 'schema_change'
-                    && targetSheetKeys.includes(cp.sheetKey) && frame.newColumnProgress?.[cp.sheetKey]?.length)
+            const structureKeys = idx === rangeStart && isV2TagData_ACU(tag)
+                ? manualRefillStructureKeys_ACU(tag.storageFrame, targetSheetKeys)
                 : [];
             const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
-            if (changed && columnRebases.length) {
-                const cleaned = getV2FrameForIsolation_ACU(msg, isolationKey);
-                const before = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
-                    maxMessageIndex: rangeStart - 1, updateRuntimeState: false, backgroundFixation: 'skip',
-                });
-                if (!cleaned || !before?.data) throw new Error('手动重填无法恢复加列前的基底。');
-                const afterSeq = getMaxFrameSequence_ACU(cleaned);
-                for (const { checkpoint: cp } of columnRebases) {
-                    const base = before.data[cp.sheetKey] as Sheet_ACU;
-                    if (!base) continue;
-                    const structure = { ...cp.data, content: [cp.data.content[0]] };
-                    const { sheet } = reconcileRevealedSheetWithTemplate_ACU(base, structure, cp.sheetKey, getCurrentStorageMode());
-                    appendFrameSheetTimelineEvents_ACU(cleaned, [{
-                        ...cp, data: sheet, timeline: { kind: 'sheet_rebase', activateAtMessageIndex: idx, afterSeq },
-                    }]);
-                }
+            if (changed && structureKeys.length) {
+                await restoreManualRefillStructures_ACU(chat, isolationKey, rangeStart, structureKeys, msg);
             }
             if (isTransitionArchiveRoot && changed && root) {
                 let preRangeReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> | null = null;

@@ -1,7 +1,27 @@
 import { getSheetColumnProjection_ACU, parseDDLColumnInfos_ACU, parseDDLSafeDefaultLiteral_ACU } from '../../shared/ddl-utils';
 import { matchSheetColumnsByName_ACU } from '../../shared/sheet-column-reuse';
 import type { Sheet_ACU } from '../../shared/models/table-data';
-import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
+import { getFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
+import type { TableMutationOperationV2_ACU, TableStorageFrameV2_ACU } from './storage-frame-v2-types';
+
+/** 只定位重填起点有结构变更的既有表；同楼多次变更的最终结构由回放决定。 */
+export function manualRefillStructureKeys_ACU(frame: TableStorageFrameV2_ACU | undefined, targets: string[]): string[] {
+  if (!frame || frame.checkpoint) return [];
+  const changed = new Set<string>();
+  // 同楼首次引入的表没有范围前行，仍由原重填模板提供空表。
+  const introduced = new Set<string>();
+  for (const { checkpoint } of getFrameSheetCheckpointRecords_ACU(frame)) {
+    if (!checkpoint?.timeline || checkpoint.reason !== 'schema_change') continue;
+    if (checkpoint.timeline.kind === 'sheet_introduction') introduced.add(checkpoint.sheetKey);
+    else if (checkpoint.timeline.kind !== 'sheet_hide') changed.add(checkpoint.sheetKey);
+  }
+  for (const entry of frame.logEntries || []) {
+    for (const operation of entry.operations || []) {
+      if (operation.kind === 'sheet_schema_migrate') changed.add(operation.sheetKey);
+    }
+  }
+  return [...changed].filter(key => targets.includes(key) && !introduced.has(key));
+}
 
 /** 每列保留自己的追平区间，避免再次加列时重跑已提交的批次。 */
 export interface NewColumnFill_ACU {

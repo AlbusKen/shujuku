@@ -1,4 +1,4 @@
-import { activeNewColumns_ACU, copyNewColumnValues_ACU, type NewColumnBatch_ACU, type NewColumnProgress_ACU } from './new-column-fill';
+import { activeNewColumns_ACU, copyNewColumnValues_ACU, manualRefillStructureKeys_ACU, type NewColumnBatch_ACU, type NewColumnProgress_ACU } from './new-column-fill';
 /**
  * service/table/update-orchestrator.ts — 表格更新编排（service 层：纯业务逻辑）
  * 从 presentation/triggers/update-process.ts 提取。
@@ -9229,10 +9229,9 @@ export async function orchestrateManualUpdate_ACU(
                 const startFrame = refillRangeStart >= 0
                     ? readIsolatedTagData_ACU(liveChatAfterCleanup?.[refillRangeStart], currentIsolationKey)?.storageFrame
                     : undefined;
-                // 加列结构与当前存档一样，必须纳入清理后首批的回放基底。
-                const restoredColumns = startFrame?.sheetTimelineEvents?.some(({ checkpoint: cp }) =>
-                    cp?.timeline?.kind === 'sheet_rebase' && targetKeys.includes(cp.sheetKey));
-                if (restoredColumns || (fullIndexAfterCleanup === refillRangeStart
+                // 清理后首批要从含目标表最终结构的起点回放。
+                const restoredStructures = manualRefillStructureKeys_ACU(startFrame, targetKeys);
+                if (restoredStructures.length || (fullIndexAfterCleanup === refillRangeStart
                     && startFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive')) {
                     for (const group of Object.values(updateGroups)) {
                         group.mergeBaseMaxMessageIndex = refillRangeStart;
