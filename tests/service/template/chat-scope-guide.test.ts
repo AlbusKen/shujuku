@@ -198,6 +198,9 @@ vi.mock('../../../src/data/repositories/chat-message-data-repo', () => ({
 
 // 本文件仅测试指引读写。协调器匹配由 follow-global-template 集成用例覆盖。
 vi.mock('../../../src/service/template/chat-template-reconciler', () => ({}));
+vi.mock('../../../src/service/table/storage-frame-v2-replay', () => ({
+  findLastUsableReplacementAnchor_ACU: vi.fn(() => null),
+}));
 
 // mock chat-scope-template（guide 的循环依赖）
 vi.mock('../../../src/service/template/chat-scope/chat-scope-template', () => ({

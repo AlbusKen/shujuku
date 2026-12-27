@@ -14,7 +14,8 @@ import { executeAutoFillStagingGroups_ACU, executeCardUpdateCore_ACU, orchestrat
 import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
 import { applyTemplateSnapshotToScope_ACU, followGlobalTemplateForCurrentChat_ACU, getTemplatePreset_ACU, normalizeTemplateForPresetSave_ACU, resolveTemplateForExport_ACU, upsertTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
 import { getEffectiveGlobalTemplateForChat_ACU } from '../../src/service/template/chat-scope/chat-scope-global-template';
-import { getActiveTemplatePresetMeta_ACU } from '../../src/service/template/template-preset-service';
+import { doesGlobalTemplateSwitchAffectCurrentChat_ACU, getActiveTemplatePresetMeta_ACU, getDefaultTemplateSnapshot_ACU, resolveActiveTemplatePresetName_ACU } from '../../src/service/template/template-preset-service';
+import { importTableJsonThroughCommit_ACU } from '../../src/service/table/table-import-service';
 import {
   ensureChatSheetGuideSeeded_ACU, getChatSheetGuideDataForIsolationKey_ACU, getCurrentChatTemplateScopeState_ACU,
   getSortedSheetKeys_ACU, getTemplateSheetKeys_ACU, migrateLegacyTemplateScopeForCurrentChat_ACU, setChatSheetGuideDataForIsolationKey_ACU,
@@ -608,6 +609,140 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     await fill(key, 3, false);
   });
 
+  it('P2R3-A 旧 preset_link 的预设已删除：普通读取回退默认且可跟随，严格桥接仍拒绝', async () => {
+    const key = await init();
+    host.chat[0][CHAT_SCOPED_CONFIG_FIELD_ACU] = {
+      version: 1, template: { '': { mode: 'preset_link', presetName: '已删除的模板' } },
+    };
+    const before = JSON.stringify(host.chat);
+    const defaults = keys(getDefaultTemplateSnapshot_ACU()!.templateObj);
+    expect(defaults.length).toBeGreaterThan(0);
+    expect(getTemplatePreset_ACU('已删除的模板')).toBeFalsy();
+    expect(reload()).toBe('chat_override');
+    expect(keys(template())).toEqual(defaults);
+    expect(keys(getChatSheetGuideDataForIsolationKey_ACU(''))).toEqual(defaults);
+    expect(resolveActiveTemplatePresetName_ACU()).toBe('已删除的模板');
+    expect(getActiveTemplatePresetMeta_ACU().scope).toBe('chat');
+    expect(doesGlobalTemplateSwitchAffectCurrentChat_ACU()).toBe(false);
+    expect(keys(resolveTemplateForExport_ACU('chat')!.jsonData)).toEqual(defaults);
+    expect(() => getChatSheetGuideDataForIsolationKey_ACU('', { chat: host.chat })).toThrow(/只读/);
+    expect(() => applyTemplateScopeForCurrentChat_ACU({ readOnly: true })).toThrow(/只读/);
+    expect(JSON.stringify(host.chat)).toBe(before);
+    await mergeAllIndependentTables_ACU();
+    expect(JSON.stringify(host.chat)).toBe(before);
+    const result = await followGlobalTemplateForCurrentChat_ACU();
+    expect(result).toMatchObject({ saved: true, mode: 'inherit_global' });
+    expect(reload()).toBe('inherit_global');
+    expect(keys(template())).toEqual([key]);
+    expect((await replay())[key].content[1]).toEqual(['1', '甲', '原始']);
+  });
+
+  it.each(['V1', '指导'])('P2R3-A %s 含不规范表时只读保留其余表，严格桥接仍拒绝', async kind => {
+    const key = await init();
+    const data = { ...template(), sheet_broken: null };
+    const message = kind === 'V1'
+      ? { TavernDB_ACU_IsolatedData: { '': { independentData: data } } }
+      : { [CHAT_SHEET_GUIDE_FIELD_ACU]: { version: 1, tags: { '': { data } } } };
+    activate('旧', [{ is_user: false, ...message }]);
+    const before = JSON.stringify(host.chat);
+    expect(reload()).toBe('chat_override');
+    expect(keys(template())).toEqual([key]);
+    expect(getActiveTemplatePresetMeta_ACU().scope).toBe('chat');
+    expect(keys(getChatSheetGuideDataForIsolationKey_ACU(''))).toEqual([key]);
+    expect(() => getChatSheetGuideDataForIsolationKey_ACU('', { chat: host.chat })).toThrow(/只读/);
+    expect(JSON.stringify(host.chat)).toBe(before);
+  });
+
+  it.each(['同键', '异键'])('P2R3-B 无指导的完整存档，%s全局加表加列改参数后仍依原结构全范围重填', async variant => {
+    const key = await init();
+    await fill(key, 2, true);
+    advance(3);
+    expect(slot()).toBeUndefined();
+    const before = await replay();
+    const store = useVisualizerStore();
+    store.loadSnapshot(template());
+    useVisualizerConfigEditing().addColumn('其他聊天的新列');
+    useVisualizerConfigEditing().updateUpdateConfig('updateFrequency', 7);
+    useVisualizerData().addSheet('其他聊天的新表');
+    const changed = store.tempData!;
+    expect(changed[key].content[0]).toContain('其他聊天的新列');
+    expect(changed[key].updateConfig.updateFrequency).toBe(7);
+    host.template = JSON.stringify(variant === '同键' ? changed : rekey(changed, key, globalKey));
+    const data = await project(host.chat);
+    expect(await replay()).toEqual(before);
+    expect(keys(data)).toEqual([key]);
+    expect(data[key].content).toEqual(before[key].content);
+    expect(data[key].updateConfig).toEqual(before[key].updateConfig);
+    await refill(key);
+    const after = await replay();
+    expect(keys(after)).toEqual([key]);
+    expect(after[key].content).toEqual([before[key].content[0], ['1', '重填', '完成']]);
+    expect(after[key].updateConfig).toEqual(before[key].updateConfig);
+    expect(history(key).lastCompletedAiFloor).toBe(3);
+    expect((await project(host.chat))[key].content).toEqual(after[key].content);
+  });
+
+  it.each(['同楼', '后续楼层'])('P2R3-C 无指导的完整存档%s导入含新增表的 JSON，重载后可见并能继续填', async location => {
+    const key = await init();
+    if (location === '后续楼层') advance(2);
+    const store = useVisualizerStore();
+    store.loadSnapshot(template());
+    useVisualizerData().addSheet('B');
+    const added = store.currentSheetKey!;
+    host.template = JSON.stringify(store.tempData);
+    const imported = JSON.parse(host.template);
+    imported[key].content.push(['1', '甲', '原始']);
+    imported[added].content.push(['1', '乙', '导入']);
+    expect((await reloadStorageProvider()).ok).toBe(true);
+    const result = await importTableJsonThroughCommit_ACU(JSON.stringify(imported));
+    expect(result.success, result.error).toBe(true);
+    expect(result.persisted).toBe(true);
+    expect(slot()).toBeUndefined();
+    expect(readIsolatedTagData_ACU(host.chat.at(-1), '')?.storageFrame?.logEntries[0].operations[0].kind).toBe('data_replace');
+    const data = await project(host.chat);
+    expect((await replay())[added].content).toEqual(imported[added].content);
+    expect(keys(data)).toEqual([key, added]);
+    expect(data[added].content).toEqual(imported[added].content);
+    expect(getSortedSheetKeys_ACU(data)).toEqual([key, added]);
+    await fill(added, 2, false);
+    expect((await replay())[added].content.slice(1)).toEqual([['1', '乙', '导入'], ['2', '填写', '行2']]);
+  });
+
+
+  it('P2R3-C 同帧导入以最后一次整库替换为准，仅保留其后生效的单表变更', async () => {
+    const key = await init();
+    const store = useVisualizerStore();
+    store.loadSnapshot(template());
+    useVisualizerData().addSheet('B');
+    const added = store.currentSheetKey!;
+    const incoming = JSON.parse(JSON.stringify(store.tempData));
+    host.template = JSON.stringify(incoming);
+    expect((await reloadStorageProvider()).ok).toBe(true);
+    for (const frequency of [2, 3]) {
+      incoming[key].updateConfig.updateFrequency = frequency;
+      const result = await importTableJsonThroughCommit_ACU(JSON.stringify(incoming));
+      expect(result.success, result.error).toBe(true);
+    }
+    const frame = readIsolatedTagData_ACU(host.chat[0], '')!.storageFrame!;
+    expect(frame.logEntries).toHaveLength(2);
+    const [first, last] = frame.logEntries;
+    // 与真实导入同帧：前一次替换后写的 A 已被覆盖，最后一次替换后写的 B 生效。
+    frame.sheetTimelineEvents = [key, added].map((sheetKey, ordinal) => ({
+      ordinal,
+      checkpoint: {
+        kind: 'sheet_full', reason: 'manual', createdAt: Date.now(), sheetKey,
+        data: { ...incoming[sheetKey], updateConfig: { updateFrequency: 9 } },
+        timeline: { kind: 'sheet_rebase', activateAtMessageIndex: 0, afterSeq: ordinal ? last.seq : first.seq },
+      },
+    }));
+    const before = JSON.stringify(host.chat);
+    expect(reload()).toBe('inherit_global');
+    const guide = getChatSheetGuideDataForIsolationKey_ACU('')!;
+    expect(guide[key].updateConfig.updateFrequency).toBe(3);
+    expect(guide[added].updateConfig.updateFrequency).toBe(9);
+    expect(JSON.stringify(host.chat)).toBe(before);
+  });
+
   it('有效模板返回值不能改到保存的指导表', async () => {
     const key = await follow();
     const before = JSON.stringify(host.chat);
@@ -667,11 +802,7 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     expect(reload()).toBe('chat_override');
   });
 
-  it('跟随后重填仍能写入聊天键', async () => {
-    const key = await follow();
-    reload();
-    await refresh();
-    advance(3);
+  async function refill(key: string) {
     const ddl = (await replay())[key].sourceData.ddl;
     const statement = mode === 'sqlite'
       ? `INSERT INTO ${parseDDLTableName(ddl)} (${parseDDLColumnNames(ddl).join(', ')}) VALUES (1, '重填', '完成');`
@@ -683,6 +814,14 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
         executeCardUpdateCore_ACU(messages, index, false, kind, silent, selected, request, abort ?? new AbortController(), progress)),
     refresh, { clearBeforeUpdate: true });
     expect(result.success, result.error).toBe(true);
+  }
+
+  it('跟随后重填仍能写入聊天键', async () => {
+    const key = await follow();
+    reload();
+    await refresh();
+    advance(3);
+    await refill(key);
     expect((await replay())[key].content.slice(1)).toEqual([['1', '重填', '完成']]);
     expect(history(key).lastCompletedAiFloor).toBe(3);
   });

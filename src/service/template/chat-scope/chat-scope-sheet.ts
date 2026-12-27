@@ -186,7 +186,7 @@ export function getTemplateSheetKeys_ACU() {
         try {
             const normalizedTemplateStr = JSON.stringify(templateObj);
             _set_TABLE_TEMPLATE_ACU(normalizedTemplateStr);
-            const currentChatTemplateScope = getCurrentChatTemplateScopeState_ACU({ readOnly: true }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ readOnly: true });
+            const currentChatTemplateScope = getCurrentChatTemplateScopeState_ACU({ readOnly: 'lenient' }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ readOnly: 'lenient' });
             if (currentChatTemplateScope?.mode === 'chat_override' && currentChatTemplateScope.templateStr) {
                 const updatedGuideData = buildChatSheetGuideDataFromTemplateObj_ACU(templateObj, { stripSeedRows: false });
                 const nextState = buildChatTemplateScopeStateFromCurrent_ACU({

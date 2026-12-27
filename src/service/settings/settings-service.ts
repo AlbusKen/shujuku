@@ -2377,7 +2377,7 @@ export   function buildDefaultSettings_ACU() {
 
 export   function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}) {
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
-      const scopeOptions = { isolationKey: normalizedKey, readOnly: true };
+      const scopeOptions = { isolationKey: normalizedKey, readOnly: readOnly ? true : 'lenient' } as const;
       const migratedScopeState = migrateLegacyTemplateScopeForCurrentChat_ACU(scopeOptions);
       const scopeState = getCurrentChatTemplateScopeState_ACU(scopeOptions) || migratedScopeState;
       const selectedPresetName = normalizeTemplatePresetSelectionValue_ACU(scopeState?.presetName || '');

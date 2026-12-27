@@ -223,7 +223,7 @@ export function getTemplatePresetDisplayName_ACU(presetName: string) {
 
 export function resolveActiveTemplatePresetName_ACU({ fallbackToGlobal = true, isolationKey = getCurrentIsolationKey_ACU() } = {}) {
     const normalizedKey = String(isolationKey ?? '');
-    const chatScopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey, readOnly: true }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey: normalizedKey, readOnly: true });
+    const chatScopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey, readOnly: 'lenient' }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey: normalizedKey, readOnly: 'lenient' });
     const mode = normalizeTemplateScopeMode_ACU(chatScopeState?.mode);
 
     // chat_override / preset_link 一旦存在就拥有名称解析权：空 presetName 并不表示
@@ -257,7 +257,7 @@ function hasGlobalTemplateUpdate_ACU(isolationKey: string, historical?: Record<s
 
 export function getActiveTemplatePresetMeta_ACU({ isolationKey = getCurrentIsolationKey_ACU() } = {}) {
     const normalizedKey = String(isolationKey ?? '');
-    const chatScopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey, readOnly: true }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey: normalizedKey, readOnly: true });
+    const chatScopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey, readOnly: 'lenient' }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey: normalizedKey, readOnly: 'lenient' });
     const normalizedMode = normalizeTemplateScopeMode_ACU(chatScopeState?.mode);
     const effectivePresetName = normalizeTemplatePresetSelectionValue_ACU(
         resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey: normalizedKey }),
@@ -632,8 +632,8 @@ export function doesGlobalTemplateSwitchAffectCurrentChat_ACU(
     chat: any[] | null | undefined = getChatArray_ACU(),
 ): boolean {
     if (!Array.isArray(chat) || !chat.length) return false;
-    const state = getCurrentChatTemplateScopeState_ACU({ chat, readOnly: true })
-        || migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, readOnly: true });
+    const state = getCurrentChatTemplateScopeState_ACU({ chat, readOnly: 'lenient' })
+        || migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, readOnly: 'lenient' });
     return !state || state.mode === 'inherit_global';
 }
 
@@ -1866,7 +1866,7 @@ export async function followGlobalTemplateForCurrentChat_ACU({
     const globalPresetName = normalizeTemplatePresetSelectionValue_ACU(
         getCurrentTemplatePresetName_ACU(settings_ACU, { requireExisting: false }),
     );
-    const scopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey, readOnly: true }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey, readOnly: true });
+    const scopeState = getCurrentChatTemplateScopeState_ACU({ isolationKey, readOnly: 'lenient' }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ isolationKey, readOnly: 'lenient' });
     const globalSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
     if (scopeState?.mode !== 'chat_override' && scopeState?.mode !== 'preset_link' && !hasGlobalTemplateUpdate_ACU(isolationKey, scopeState?.guideData, globalSnapshot)) {
         return { saved: true, alreadyFollowing: true, mode: 'inherit_global' as const, presetName: globalPresetName };
@@ -1961,7 +1961,7 @@ export function resolveTemplateForExport_ACU(
         }
     } else {
         // chat scope
-        const chatScopeState = getCurrentChatTemplateScopeState_ACU({ readOnly: true }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ readOnly: true });
+        const chatScopeState = getCurrentChatTemplateScopeState_ACU({ readOnly: 'lenient' }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ readOnly: 'lenient' });
         const effectivePresetName = normalizeTemplatePresetSelectionValue_ACU(resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true }));
         let chatSnapshot = null as ReturnType<typeof sanitizeTemplateSnapshotForChat_ACU> | null;
         if (chatScopeState?.templateStr) {
