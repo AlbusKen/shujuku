@@ -3476,7 +3476,11 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
     return { success: true, modifiedKeys: [], appliedEdits: 0, workingData: JSON.parse(JSON.stringify(tableData || {})) };
   }
 
-  const rawStatements = splitSqlStatements(cleaned);
+  const rawStatements = splitSqlStatements(cleaned).filter(statement => {
+    if (_updateMode !== 'new_columns') return true;
+    const tokens = tokenizeSqlMutationIdentifiers_ACU(statement);
+    return isSqlMutationKeyword_ACU(tokens[getSqlMutationActionIndex_ACU(tokens)], 'UPDATE');
+  });
   if (rawStatements.length === 0) {
     return { success: true, modifiedKeys: [], appliedEdits: 0, workingData: JSON.parse(JSON.stringify(tableData || {})) };
   }

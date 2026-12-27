@@ -1496,6 +1496,7 @@ export function collectV2FullCheckpointIndices_ACU(
   chat: any[] | null | undefined,
   isolationKey: string,
   maxMessageIndex?: number,
+  visitFrame?: (frame: TableStorageFrameV2_ACU, index: number) => void,
 ): number[] {
   if (!Array.isArray(chat) || chat.length === 0) return [];
   const upperBound = maxMessageIndex === undefined
@@ -1504,9 +1505,9 @@ export function collectV2FullCheckpointIndices_ACU(
   const indices: number[] = [];
   for (let i = 0; i <= upperBound; i += 1) {
     const tagData = readIsolatedTagData_ACU(chat[i], isolationKey);
-    if (isV2TagData_ACU(tagData) && tagData.storageFrame.checkpoint?.kind === 'full') {
-      indices.push(i);
-    }
+    if (!isV2TagData_ACU(tagData)) continue;
+    visitFrame?.(tagData.storageFrame, i);
+    if (tagData.storageFrame.checkpoint?.kind === 'full') indices.push(i);
   }
   return indices;
 }
@@ -1570,9 +1571,10 @@ export function writeInitFullCheckpointFrameV2_ACU(options: {
 function findLatestFullCheckpoint_ACU(
   chat: any[] | null | undefined,
   isolationKey: string,
+  visitFrame?: (frame: TableStorageFrameV2_ACU, index: number) => void,
 ): { message: any; index: number; checkpoint: TableCheckpointV2_ACU } | null {
   if (!Array.isArray(chat) || chat.length === 0) return null;
-  const indices = collectV2FullCheckpointIndices_ACU(chat, isolationKey);
+  const indices = collectV2FullCheckpointIndices_ACU(chat, isolationKey, undefined, visitFrame);
   if (indices.length === 0) return null;
   const index = indices[indices.length - 1];
   const tagData = readIsolatedTagData_ACU(chat[index], isolationKey);
@@ -4019,8 +4021,18 @@ async function persistTableMutationLogV2Core_ACU(
   const hasMetadataOnlyFillEvent = filledSheetKeys.length > 0 || (Array.isArray(options.groupKeys) && options.groupKeys.length > 0);
   const hasProgress = !!options.manualRefillProgress || !!options.newColumnProgress;
   const isProgressOnly = operations.length === 0 && !hasMetadataOnlyFillEvent && hasProgress;
-  const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey);
-  const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
+  // 复用定位完整存档的遍历，只取本批涉及表的最新补列记录。
+  const progressKeys = options.newColumnProgress ? Object.keys(options.newColumnProgress)
+    : options.source === 'group_fill' ? filledSheetKeys : [];
+  const latestColumns = new Map<string, { index: number; columns: import('./new-column-fill').NewColumnFill_ACU[] }>();
+  const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length ? (frame, index) => {
+    if (!frame.newColumnProgress && !frame.checkpoint?.scheduleSummary) return;
+    for (const key of progressKeys) {
+      const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
+      if (Array.isArray(columns)) latestColumns.set(key, { index, columns });
+    }
+  } : undefined);
+  const latestReplayRootIndex = latestFullCheckpoint?.index ?? null;
   const writesReplayArtifact = operations.length > 0 || hasMetadataOnlyFillEvent || hasProgress || replacement !== null;
   // 阶段 F：单目标 persist 内部两次同 boundary 冷 replay 的去重证据。
   // provisional convergence 校验（hasExistingCheckpoint 分支）与 append 前的 active
@@ -4210,8 +4222,23 @@ async function persistTableMutationLogV2Core_ACU(
     logWarn_ACU(`[V2 Persist] 单一保留边界 checkpoint 策略已忽略非初次 forceCheckpoint：reason=${options.checkpointReason || 'unspecified'}, source=${options.source}`);
   }
 
-  if (options.newColumnProgress) {
-    frame.newColumnProgress = { ...frame.newColumnProgress, ...deepClone_ACU(options.newColumnProgress) };
+  // 跳层时正常填表可能写在加列楼之前。消费实际提交表的自动资格，
+  // 补列则只合并本次准入的列，进度随候选帧一起保存或回滚。
+  for (const key of progressKeys) {
+    const updates = options.newColumnProgress?.[key];
+    const latest = latestColumns.get(key);
+    if (!updates && !latest?.columns.some(column => column.autoPending)) continue;
+    const columns = latest ? latest.columns.map(column => updates
+      ? updates.find(update => update.header === column.header) ?? column
+      : { ...column, autoPending: false }) : updates!;
+    let destination = frame;
+    if (latest && latest.index > target.index) {
+      const index = latest.index;
+      const next = replacementIsolatedDataByMessageIndex.get(index) ?? cloneIsolatedData_ACU(chat[index]);
+      replacementIsolatedDataByMessageIndex.set(index, next);
+      destination = getOrInitV2Frame_ACU(next, isolationKey, index);
+    }
+    (destination.newColumnProgress ??= {})[key] = deepClone_ACU(columns);
   }
   if (options.manualRefillProgress) {
     frame.manualRefillProgress = deepClone_ACU(options.manualRefillProgress);

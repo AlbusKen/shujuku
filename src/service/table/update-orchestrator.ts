@@ -2636,13 +2636,13 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             let candidate = JSON.parse(JSON.stringify(baseSnapshot));
             if (!isEmptyOrSqlCommentOnlyTableEdit_ACU(response.tableEditText!)) {
                 if (isSqliteMode()) {
-                    const result = await applySqlEditsToTableDataSnapshot_ACU(response.tableEditText!, candidate, options.updateMode, {
+                    const result = await applySqlEditsToTableDataSnapshot_ACU(response.tableEditText!, candidate, 'new_columns', {
                         targetSheetKeys: response.job.targetSheetKeys, requireSheetScopedOperations: true, allowSingleTargetFallback: true,
                     });
                     if (!result.success || !result.workingData) return { success: false, modifiedKeys: [], error: result.error || '补新列 SQL 执行失败。', errorCategory: 'model' };
                     candidate = result.workingData;
                 } else {
-                    const result = parseAndApplyTableEditsToData_ACU(response.aiResponse!, candidate, options.updateMode, false);
+                    const result = parseAndApplyTableEditsToData_ACU(response.aiResponse!, candidate, 'new_columns', false);
                     if (!(typeof result === 'object' ? result?.success : result)) return { success: false, modifiedKeys: [], error: '补新列编辑无效。', errorCategory: 'model' };
                 }
             }
@@ -5709,7 +5709,7 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
         if (history.newColumns) progress[sheetKey] = history.newColumns;
         const updateConfig = sheet.updateConfig || {};
         const groupId = Number.isFinite(updateConfig.groupId) ? Math.trunc(updateConfig.groupId) : -1;
-        const preset = resolveTableApiPresetOverride_ACU(sheet.name);
+        const preset = resolveTableApiPresetOverride_ACU(sheet.name) || String(settings_ACU.tableApiPreset || '').trim();
         return {
             sheetKey,
             lastCompletedAiFloor: history.lastCompletedAiFloor,
@@ -6251,15 +6251,20 @@ export async function orchestrateManualCatchUp_ACU(
         }
     }
 
+    const maxConcurrentGroups = Math.max(1, Math.trunc(Number(settings_ACU.maxConcurrentGroups) || 1));
+    function* groupChunks(groups: ManualCatchUpPlan_ACU['waves'][number]['groups']) {
+        for (let start = 0; start < groups.length; start += maxConcurrentGroups) {
+            yield groups.slice(start, start + maxConcurrentGroups);
+        }
+    }
     let columnCommits = 0;
     if (columnWaves.length) {
-        const maxGroups = Math.max(1, Math.trunc(Number(settings_ACU.maxConcurrentGroups) || 1));
         _set_isAutoUpdatingCard_ACU(true);
         try {
             for (const wave of columnWaves) {
-                for (let start = 0; start < wave.groups.length; start += maxGroups) {
+                for (const chunk of groupChunks(wave.groups)) {
                     if (!isInitialScopeCurrent()) return buildScopeSwitchedBlockedResult(planningResult.plan, columnCommits > 0);
-                    const groups = wave.groups.slice(start, start + maxGroups).map(group => ({
+                    const groups = chunk.map(group => ({
                         ...group, indices: wave.messageIndices, newColumnBatch: wave.newColumnBatch,
                     }));
                     const result = await processGroupedRuntimeChunk_ACU(groups, 'manual_independent', {
@@ -7033,11 +7038,10 @@ export async function orchestrateManualCatchUp_ACU(
         }
     }
 
-    const maxConcurrentGroups = Math.max(1, Math.trunc(Number(settings_ACU.maxConcurrentGroups) || 1));
     const totalBuckets = plan.waves.reduce((count, wave) => {
         let waveBuckets = 0;
-        for (let start = 0; start < wave.groups.length; start += maxConcurrentGroups) {
-            waveBuckets += countCatchUpChunkBuckets_ACU(wave.groups.slice(start, start + maxConcurrentGroups), wave.messageIndices);
+        for (const chunk of groupChunks(wave.groups)) {
+            waveBuckets += countCatchUpChunkBuckets_ACU(chunk, wave.messageIndices);
         }
         return count + waveBuckets;
     }, 0);
@@ -7333,7 +7337,10 @@ export async function orchestrateManualCatchUp_ACU(
                 schemaBoundaries,
                 fullMessageIndexSet,
             );
-            for (const segment of waveSegments) {
+            const chunks = [...groupChunks(wave.groups)];
+            for (const { segment, groupChunk } of waveSegments.flatMap(segment =>
+                chunks.map(groupChunk => ({ segment, groupChunk })),
+            )) {
                 if (options.abortController?.signal.aborted) {
                     // 终态不变量：stopped 只能在 staging 已汇合或丢弃后写入。
                     // pre-boundary 只丢 staging；post-boundary 保留已提交结果。
@@ -7363,7 +7370,6 @@ export async function orchestrateManualCatchUp_ACU(
                         terminalProgressSaved: !terminalError,
                     };
                 }
-                const groupChunk = wave.groups.slice(0, wave.groups.length);
                 const groups: GroupedRuntimeUpdateGroup_ACU[] = groupChunk.map(group => ({
                     key: group.key,
                     groupId: group.groupId,
