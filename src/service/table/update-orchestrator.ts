@@ -107,7 +107,7 @@ import {
     isSqlContent,
     normalizeTableEditContent_ACU,
 } from '../ai/prompt-builder/table-edit-parser';
-import { buildGuidedBaseDataFromSheetGuide_ACU, getSortedSheetKeys_ACU } from '../template/chat-scope';
+import { buildGuidedBaseDataFromSheetGuide_ACU, clearChatSheetGuideDataForIsolationKey_ACU, getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
@@ -879,7 +879,7 @@ function buildTemplateScopeFromData_ACU(data: Record<string, any> | null | undef
     return { sheetKeys, sheets };
 }
 
-function resolveManualRefillTemplateData_ACU(chat: any[], isolationKey: string): Record<string, any> | null {
+function resolveManualRefillTemplateData_ACU(chat: any[], isolationKey: string) {
     const scopedState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey, readOnly: 'lenient' });
     const global = scopedState ? null : getGlobalTemplateSnapshotForCurrentProfile_ACU();
     const globalSnapshot = scopedState ? null : getEffectiveGlobalTemplateForChat_ACU(global, { chat, isolationKey });
@@ -891,7 +891,7 @@ function resolveManualRefillTemplateData_ACU(chat: any[], isolationKey: string):
     if (!snapshot?.templateObj || typeof snapshot.templateObj !== 'object' || Array.isArray(snapshot.templateObj)) {
         return null;
     }
-    return snapshot.templateObj as Record<string, any>;
+    return { templateData: snapshot.templateObj as Record<string, any>, guide };
 }
 
 function capturePromptMessageSnapshot_ACU(messages: any[]): any[] {
@@ -8054,6 +8054,7 @@ type ManualRefillChatIdentity_ACU = {
 };
 
 type ManualRefillPreCleanupBackup_ACU = {
+    createdGuideKey?: string;
     chatIdentity: ManualRefillChatIdentity_ACU;
     chatRef: any[];
     chatLength: number;
@@ -8429,6 +8430,9 @@ export async function orchestrateManualUpdate_ACU(
             }
             const MAX_RESTORE_SAVE_ATTEMPTS = 2;
             restoreManualRefillBackupTargets_ACU(liveChatBeforeRestore, resolvedTargets);
+            if (refillCleanupBackup.createdGuideKey !== undefined) {
+                clearChatSheetGuideDataForIsolationKey_ACU({ chat: liveChatBeforeRestore, isolationKey: refillCleanupBackup.createdGuideKey });
+            }
             let restoreSaved = false;
             let restoreSaveError: any = null;
             let switchedDuringRetry = false;
@@ -8680,9 +8684,10 @@ export async function orchestrateManualUpdate_ACU(
         const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true }) || {};
         // 最终 commit 只能消费本次会话开始时解析出的模板，不能在 bucket 已写入后重新读取
         // chat override / profile 全局模板；后者在长事务期间变化会让 fallback 根与本次重填依据脱节。
-        const frozenManualRefillTemplateData = manualRefillEnabled
+        const refillTemplate = manualRefillEnabled
             ? resolveManualRefillTemplateData_ACU(liveChat, getCurrentIsolationKey_ACU())
             : null;
+        const frozenManualRefillTemplateData = refillTemplate?.templateData ?? null;
         const manualRefillTemplateFingerprint = manualRefillEnabled
             ? getTableDataFingerprint_ACU(frozenManualRefillTemplateData || templateData || {})
             : '';
@@ -9026,9 +9031,10 @@ export async function orchestrateManualUpdate_ACU(
                     const tag = readIsolatedTagData_ACU(liveChatBeforeCleanup?.[index], currentIsolationKey);
                     return tag?.storageFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive';
                 });
-                if (hasCurrentTableArchiveInRange) {
+                if (refillTemplate?.guide || hasCurrentTableArchiveInRange) {
                     const cleanupOutcome: { retainedArchiveRows?: boolean } = {};
-                    await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, cleanupOutcome);
+                    const cleared = await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, cleanupOutcome, refillTemplate?.guide);
+                    if (cleared && refillTemplate?.guide) refillCleanupBackup.createdGuideKey = currentIsolationKey;
                     if (cleanupOutcome.retainedArchiveRows) {
                         retainedArchiveRowsDueToUnreadablePreRange = true;
                     }

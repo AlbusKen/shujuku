@@ -92,6 +92,7 @@ async function mountTablePage(opts: {
       selectedChatPreset,
       selectedChatPresetLabel: ref(`${opts.selectedChatPreset ?? 'global-A'}（全局预设）`),
       isChatOverridden: computed(() => selectedChatPreset.value !== selectedGlobalPresetValue.value),
+      hasGlobalTemplateUpdate: ref(false),
       chatPresetItems: ref([
         { value: 'global:', label: '默认预设（全局）', meta: '2 张表' },
         { value: 'global:global-A', label: 'global-A（全局预设）', meta: '2 张表' },

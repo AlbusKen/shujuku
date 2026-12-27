@@ -22,6 +22,7 @@ import { readIsolatedTagData_ACU, readLegacyIndependentData_ACU, readLegacyStand
 import { normalizeChatScopedConfigSource_ACU, normalizeGuideData_ACU, parseReadableSheetSource_ACU } from './chat-scope-base';
 // 循环 import — 运行时安全（无模块级立即执行代码）
 import { migrateLegacyTemplateScopeForCurrentChat_ACU, clearChatSheetGuideDataForIsolationKey_ACU, getChatSheetGuideDataForIsolationKey_ACU, buildChatSheetGuideDataFromTemplateObj_ACU, setChatSheetGuideDataForIsolationKey_ACU } from './chat-scope-guide';
+import { resolvePreviousChatTemplateForArchive_ACU } from './chat-scope-guide';
 import { sanitizeChatSheetsObject_ACU } from './chat-scope-sheet';
 import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
 import { isExplicitGlobalGuide_ACU, markGuideFollowingGlobal_ACU } from './chat-scope-global';
@@ -526,7 +527,7 @@ import { isExplicitGlobalGuide_ACU, markGuideFollowingGlobal_ACU } from './chat-
       }, { isolationKey: normalizedKey });
   }
 
-  export function setCurrentChatTemplateScopeState_ACU(templateState: Record<string, any>, { isolationKey = getCurrentIsolationKey_ACU(), reason = '' } = {}): any | null {
+  export function setCurrentChatTemplateScopeState_ACU(templateState: Record<string, any>, { isolationKey = getCurrentIsolationKey_ACU(), reason = '', previousTemplate = undefined as Record<string, any> | null | undefined } = {}): any | null {
       const chat = getChatArray_ACU();
       const first = getChatFirstLayerMessage_ACU(chat);
       if (!first) return null;
@@ -560,7 +561,11 @@ import { isExplicitGlobalGuide_ACU, markGuideFollowingGlobal_ACU } from './chat-
           ? (container.template as Record<string, any>)[normalizedKey]
           : null;
 
-      archiveTemplateStateIntoContainer_ACU(container, currentRawState, {
+      const previous = previousTemplate !== undefined ? previousTemplate
+          : currentRawState?.mode === 'chat_override' && currentRawState.templateStr
+          ? currentRawState
+          : resolvePreviousChatTemplateForArchive_ACU(chat, normalizedKey);
+      archiveTemplateStateIntoContainer_ACU(container, previous, {
           isolationKey: normalizedKey,
           nextTemplateState: normalizedState,
           reason,
