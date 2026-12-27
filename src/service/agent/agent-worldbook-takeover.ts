@@ -1,4 +1,5 @@
 import type {
+  AgentWorldbookControl_ACU,
   AgentWorldbookControlSnapshot_ACU,
   AgentWorldbookControlSnapshotEntry_ACU,
 } from '../../shared/models/agent-worldbook-model';
@@ -1525,14 +1526,17 @@ async function takeoverWorldbookGreenlightsExclusive_ACU(): Promise<AgentWorldbo
 
 export function restoreWorldbookGreenlights_ACU(options: {
   cleanupMode?: 'full' | 'restore_only';
+  preserveDisabledControl?: boolean;
 } = {}): Promise<AgentWorldbookRestoreResult_ACU> {
   return runExclusiveAgentWorldbookOperation_ACU(() => restoreWorldbookGreenlightsExclusive_ACU(options));
 }
 
 async function restoreWorldbookGreenlightsExclusive_ACU(options: {
   cleanupMode?: 'full' | 'restore_only';
+  preserveDisabledControl?: boolean;
 } = {}): Promise<AgentWorldbookRestoreResult_ACU> {
   const cleanupMode = options.cleanupMode || 'full';
+  const preserveDisabledControl = cleanupMode === 'full' && options.preserveDisabledControl === true;
   const resolvedBookNames = await resolveTakeoverBookNames_ACU();
   const selectionSignature = buildWorldbookSelectionSignature_ACU(resolvedBookNames);
   const worldbookSnapshot = await readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
@@ -1598,11 +1602,19 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
     && shouldRestoreSnapshot
     && !pendingRecoveryReadFailed
     && (restoreUpdates.length === 0 || pendingSnapshotPersisted);
+  let disabledControlWritten = false;
   if (canFinalizeSnapshot && shouldRestoreSnapshot) {
     try {
-      const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU({ snapshot: finalizedSnapshot });
+      const stateWritePatch: {
+        snapshot: AgentWorldbookControlSnapshot_ACU;
+        control?: Partial<AgentWorldbookControl_ACU>;
+      } = preserveDisabledControl && finalizedSnapshot.active !== true && restoreResult.failed === 0
+        ? { snapshot: finalizedSnapshot, control: { enabled: false, mode: 'disabled' } }
+        : { snapshot: finalizedSnapshot };
+      const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU(stateWritePatch);
       if (stateWriteResult.updated) {
         persistentSnapshot = finalizedSnapshot;
+        if (stateWritePatch.control) disabledControlWritten = true;
       } else {
         stateWriteFailed += Math.max(1, completedRestoreUpdates.length);
       }
@@ -1610,8 +1622,29 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
       stateWriteFailed += Math.max(1, completedRestoreUpdates.length);
       logWarn_ACU('[Agent世界书] 接管恢复结果收敛写入失败，已保留 pending 状态供后续诊断。', error);
     }
+  } else if (preserveDisabledControl && !shouldRestoreSnapshot) {
+    try {
+      const currentState = await readAgentWorldbookStateFromWorldbooks_ACU();
+      if (currentState.source === 'worldbook'
+        && (currentState.control?.enabled === true || currentState.control?.mode === 'agent')) {
+        const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU({
+          snapshot: finalizedSnapshot,
+          control: { enabled: false, mode: 'disabled' },
+        });
+        if (stateWriteResult.updated) {
+          persistentSnapshot = finalizedSnapshot;
+          disabledControlWritten = true;
+        } else {
+          stateWriteFailed += 1;
+        }
+      }
+    } catch (error) {
+      stateWriteFailed += 1;
+      logWarn_ACU('[Agent世界书] 原地收敛卡级 Agent 配置为禁用失败。', error);
+    }
   }
   const canCleanupPersistentSnapshot = cleanupMode === 'full'
+    && !preserveDisabledControl
     && canFinalizeSnapshot
     && shouldRestoreSnapshot
     && stateWriteFailed === 0
@@ -1622,7 +1655,7 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
   const deletedStateEntries = canCleanupPersistentSnapshot ? await deleteAgentWorldbookStateEntry_ACU() : 0;
   const legacySnapshotCleared = canClearLegacySnapshot && clearLegacyPlotAgentWorldbookSnapshot_ACU() ? 1 : 0;
   const cleaned = deletedFinalGreenlights + deletedSnapshots + deletedStateEntries + legacySnapshotCleared;
-  const changed = restoreResult.restored + restoreResult.failed + stateWriteFailed + cleaned;
+  const changed = restoreResult.restored + restoreResult.failed + stateWriteFailed + cleaned + (disabledControlWritten ? 1 : 0);
   setPlotAgentWorldbookSnapshot_ACU(canCleanupPersistentSnapshot
     ? buildInactiveSnapshot_ACU(selectionSignature)
     : persistentSnapshot);

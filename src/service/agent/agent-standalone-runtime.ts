@@ -8,7 +8,7 @@
  *   任何异常、超时或 `active: false` 均 fail-safe 调用 `recoverAgentWorldbookAfterFailure_ACU` 且绝不向外抛出。
  * - 提供 `syncStandaloneAgentGreenlightsToLores_ACU` 将绿灯就地同步到宿主内存 `lores`，
  *   严禁触碰任何 `isDatabaseGeneratedWorldbookEntryForAgent_ACU` 为 `true` 的数据库生成条目。
- * - 提供 `disableAgentModuleWithPhysicalRestore_ACU` 执行 `restore_only` 物理恢复（保留 Skill 元数据）。
+ * - 提供 `disableAgentModuleWithPhysicalRestore_ACU` 在同一接管锁内执行 `full` 物理恢复并原地将卡级配置收敛为禁用（保留既有自定义配置与 Skill 元数据，不删除状态条目）。
  * - 提供 `inspectCurrentChatAgentTakeoverMismatch_ACU` 检测模块关闭时的跨角色卡接管失配状态。
  */
 
@@ -24,7 +24,6 @@ import { isDatabaseGeneratedWorldbookEntryForAgent_ACU } from './agent-skillify-
 import {
   readAgentWorldbookStateFromWorldbooks_ACU,
   resolveAgentWorldbookScopeBookNames_ACU,
-  writeAgentWorldbookControlToWorldbook_ACU,
 } from './agent-worldbook-config-meta';
 import {
   getAgentWorldbookRuntimeRevision_ACU,
@@ -340,8 +339,10 @@ export function syncStandaloneAgentGreenlightsToLores_ACU(
 
 export async function disableAgentModuleWithPhysicalRestore_ACU(): Promise<DisableAgentModuleResult_ACU> {
   try {
-    const beforeState = await readAgentWorldbookStateFromWorldbooks_ACU();
-    const result = await restoreWorldbookGreenlights_ACU({ cleanupMode: 'full' });
+    const result = await restoreWorldbookGreenlights_ACU({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
     const hasFailure = result.failed > 0
       || result.reason === 'snapshot_state_write_failed'
       || result.reason === 'native_worldbook_trigger_restore_failed';
@@ -353,31 +354,6 @@ export async function disableAgentModuleWithPhysicalRestore_ACU(): Promise<Disab
         ok: false,
         error: `Agent 世界书物理恢复未完成（${detail}），已保留快照，请重试。`,
       };
-    }
-
-    const afterState = await readAgentWorldbookStateFromWorldbooks_ACU();
-    const afterNeedsDisable = afterState.source === 'worldbook'
-      && (afterState.control?.mode === 'agent' || afterState.control?.enabled === true);
-    const beforeHadWorldbookConfig = beforeState.source === 'worldbook';
-    const beforeNeedsDisable = beforeHadWorldbookConfig
-      && (beforeState.control?.mode === 'agent' || beforeState.control?.enabled === true);
-    const stateEntryDeletedByFullCleanup = beforeHadWorldbookConfig && afterState.source !== 'worldbook';
-
-    if (afterNeedsDisable || beforeNeedsDisable || stateEntryDeletedByFullCleanup) {
-      const preservedControl = afterState.source === 'worldbook'
-        ? afterState.control
-        : beforeState.control;
-      const writeResult = await writeAgentWorldbookControlToWorldbook_ACU({
-        ...preservedControl,
-        enabled: false,
-        mode: 'disabled',
-      });
-      if (!writeResult?.updated) {
-        return {
-          ok: false,
-          error: `Agent 世界书配置收敛失败（${writeResult?.reason || 'config_write_failed'}），已回滚模块开关。`,
-        };
-      }
     }
 
     resetAgentWorldbookRuntime_ACU();

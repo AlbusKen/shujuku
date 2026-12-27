@@ -27,7 +27,6 @@ const mocks = vi.hoisted(() => ({
   restoreWorldbookGreenlights: vi.fn(),
   readAgentWorldbookStateFromWorldbooks: vi.fn(),
   resolveAgentWorldbookScopeBookNames: vi.fn(async () => ['CharBook']),
-  writeAgentWorldbookControlToWorldbook: vi.fn(),
   getAgentWorldbookRuntimeRevision: vi.fn(() => 7),
   resetAgentWorldbookRuntime: vi.fn(),
   setAgentWorldbookNativeFallback: vi.fn(),
@@ -78,7 +77,6 @@ vi.mock('../../../src/service/agent/agent-worldbook-takeover', () => ({
 vi.mock('../../../src/service/agent/agent-worldbook-config-meta', () => ({
   readAgentWorldbookStateFromWorldbooks_ACU: mocks.readAgentWorldbookStateFromWorldbooks,
   resolveAgentWorldbookScopeBookNames_ACU: mocks.resolveAgentWorldbookScopeBookNames,
-  writeAgentWorldbookControlToWorldbook_ACU: mocks.writeAgentWorldbookControlToWorldbook,
 }));
 
 vi.mock('../../../src/service/agent/agent-worldbook-runtime-state', () => ({
@@ -167,11 +165,6 @@ describe('agent-standalone-runtime', () => {
       snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
     });
     mocks.resolveAgentWorldbookScopeBookNames.mockResolvedValue(['CharBook']);
-    mocks.writeAgentWorldbookControlToWorldbook.mockResolvedValue({
-      updated: true,
-      bookName: 'CharBook',
-      control: { enabled: false, mode: 'disabled' },
-    });
   });
 
   it('isAgentWorldbookModuleEnabled_ACU 委托 independentModules.enabled.agent，关闭或损坏态返回 false', () => {
@@ -454,22 +447,19 @@ describe('agent-standalone-runtime', () => {
     expect(classifyLorebookReadError_ACU(recoveryErr)).toBe('scope_changed');
   });
 
-  it('disableAgentModuleWithPhysicalRestore_ACU 执行 full 恢复、保留配置并收敛为 disabled，之后无失配误报', async () => {
-    const initialControl = {
-      enabled: true,
-      mode: 'agent' as const,
-      agentPlotExecutionMode: 'sequential' as const,
-      agentApiPreset: 'AgentPreset-1',
-      agentDecisionPromptSegments: [{ role: 'system', content: '自定义决策提示词' }],
-      worldbookScope: { source: 'manual' as const, manualSelection: ['CharBook'] },
-      contextSettings: { decisionWorldbookCandidateLimit: 42 },
-    };
+  it('disableAgentModuleWithPhysicalRestore_ACU 单次调用 full+preserveDisabledControl 原地收敛，之后无失配误报且失败不重置运行态', async () => {
     let persistedState: Record<string, any> = {
       source: 'worldbook',
       bookName: 'CharBook',
       duplicateCount: 0,
       writableBookName: 'CharBook',
-      control: initialControl,
+      control: {
+        enabled: true,
+        mode: 'agent' as const,
+        agentPlotExecutionMode: 'sequential' as const,
+        agentApiPreset: 'AgentPreset-1',
+        worldbookScope: { source: 'manual' as const, manualSelection: ['CharBook'] },
+      },
       snapshot: {
         active: true,
         selectionSignature: 'sig-1',
@@ -481,15 +471,12 @@ describe('agent-standalone-runtime', () => {
     };
 
     mocks.readAgentWorldbookStateFromWorldbooks.mockImplementation(async () => persistedState);
-    // 模拟 restoreWorldbookGreenlights_ACU({ cleanupMode: 'full' }) 恢复条目并清理持久状态条目
+    // 模拟锁内 restoreWorldbookGreenlights_ACU({ cleanupMode: 'full', preserveDisabledControl: true }) 原地收敛
     mocks.restoreWorldbookGreenlights.mockImplementationOnce(async () => {
       persistedState = {
-        source: 'default',
-        bookName: '',
-        duplicateCount: 0,
-        writableBookName: 'CharBook',
-        control: { enabled: false, mode: 'disabled', worldbookScope: { source: 'character', manualSelection: [] } },
-        snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
+        ...persistedState,
+        control: { ...persistedState.control, enabled: false, mode: 'disabled' },
+        snapshot: { active: false, selectionSignature: 'sig-1', createdAt: 0, books: {} },
       };
       return {
         updated: true,
@@ -502,28 +489,13 @@ describe('agent-standalone-runtime', () => {
         updates: [],
       };
     });
-    mocks.writeAgentWorldbookControlToWorldbook.mockImplementationOnce(async (patch: Record<string, any>) => {
-      persistedState = {
-        source: 'worldbook',
-        bookName: 'CharBook',
-        duplicateCount: 0,
-        writableBookName: 'CharBook',
-        control: patch,
-        snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
-      };
-      return { updated: true, bookName: 'CharBook', control: patch };
-    });
 
     const okRes = await disableAgentModuleWithPhysicalRestore_ACU();
-    expect(mocks.restoreWorldbookGreenlights).toHaveBeenCalledWith({ cleanupMode: 'full' });
-    expect(mocks.writeAgentWorldbookControlToWorldbook).toHaveBeenCalledWith(expect.objectContaining({
-      enabled: false,
-      mode: 'disabled',
-      agentApiPreset: 'AgentPreset-1',
-      agentDecisionPromptSegments: initialControl.agentDecisionPromptSegments,
-      worldbookScope: initialControl.worldbookScope,
-      contextSettings: initialControl.contextSettings,
-    }));
+    expect(mocks.restoreWorldbookGreenlights).toHaveBeenCalledTimes(1);
+    expect(mocks.restoreWorldbookGreenlights).toHaveBeenCalledWith({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
     expect(mocks.resetAgentWorldbookRuntime).toHaveBeenCalledTimes(1);
     expect(mocks.setPendingFinalGenerationGreenlights).toHaveBeenCalledWith([]);
     expect(okRes).toEqual({ ok: true, restored: 2 });
@@ -535,8 +507,7 @@ describe('agent-standalone-runtime', () => {
       bookNames: [],
     });
 
-    // 物理恢复失败 -> 直接返回失败且不改写配置
-    mocks.writeAgentWorldbookControlToWorldbook.mockClear();
+    // 物理恢复失败 -> 返回失败且不调用 resetAgentWorldbookRuntime_ACU
     mocks.resetAgentWorldbookRuntime.mockClear();
     mocks.restoreWorldbookGreenlights.mockResolvedValueOnce({
       updated: true,
@@ -553,20 +524,12 @@ describe('agent-standalone-runtime', () => {
     if (!failRes.ok) {
       expect(failRes.error).toContain('1');
     }
-    expect(mocks.writeAgentWorldbookControlToWorldbook).not.toHaveBeenCalled();
+    expect(mocks.resetAgentWorldbookRuntime).not.toHaveBeenCalled();
 
-    // 物理恢复成功但配置收敛写入失败 -> 返回失败供 store 回滚
-    persistedState = {
-      source: 'worldbook',
-      bookName: 'CharBook',
-      duplicateCount: 0,
-      writableBookName: 'CharBook',
-      control: initialControl,
-      snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
-    };
+    // 快照/配置原地收敛写入失败 -> 返回失败且不调用 resetAgentWorldbookRuntime_ACU
     mocks.restoreWorldbookGreenlights.mockResolvedValueOnce({
-      updated: false,
-      reason: 'no_active_snapshot',
+      updated: true,
+      reason: 'snapshot_state_write_failed',
       bookNames: ['CharBook'],
       selectionSignature: 'sig-1',
       restored: 0,
@@ -574,21 +537,17 @@ describe('agent-standalone-runtime', () => {
       failed: 0,
       updates: [],
     });
-    mocks.writeAgentWorldbookControlToWorldbook.mockResolvedValueOnce({
-      updated: false,
-      bookName: '',
-      reason: 'no_config_host_book',
-      control: initialControl,
-    });
-    const configFailRes = await disableAgentModuleWithPhysicalRestore_ACU();
-    expect(configFailRes.ok).toBe(false);
-    if (!configFailRes.ok) {
-      expect(configFailRes.error).toContain('no_config_host_book');
+    const writeFailRes = await disableAgentModuleWithPhysicalRestore_ACU();
+    expect(writeFailRes.ok).toBe(false);
+    if (!writeFailRes.ok) {
+      expect(writeFailRes.error).toContain('snapshot_state_write_failed');
     }
+    expect(mocks.resetAgentWorldbookRuntime).not.toHaveBeenCalled();
 
     mocks.restoreWorldbookGreenlights.mockRejectedValueOnce(new Error('host write denied'));
     const throwRes = await disableAgentModuleWithPhysicalRestore_ACU();
     expect(throwRes).toEqual({ ok: false, error: 'host write denied' });
+    expect(mocks.resetAgentWorldbookRuntime).not.toHaveBeenCalled();
   });
 
   it('inspectCurrentChatAgentTakeoverMismatch_ACU 正确检测模块关闭时的 mode=agent 与 active_snapshot 失配', async () => {

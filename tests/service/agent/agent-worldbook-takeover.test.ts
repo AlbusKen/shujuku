@@ -2046,6 +2046,102 @@ describe('#88 clearLegacyPlotAgentWorldbookSnapshot_ACU 旁路写入门禁', () 
     expect(mockPersistSettings).toHaveBeenCalledTimes(1);
     _resetSettingsLoadReadinessForTests_ACU();
   });
+
+  it('preserveDisabledControl: true 时物理恢复条目、不删除状态条目，并原地将快照收敛为 inactive 且局部 patch control 为 disabled', async () => {
+    const selectionSignature = buildWorldbookSelectionSignature_ACU(['角色A世界书']);
+    const existingControl = {
+      enabled: true,
+      mode: 'agent',
+      agentApiPreset: 'CardPreset',
+      worldbookScope: { source: 'manual', manualSelection: ['角色A世界书'] },
+      contextSettings: { decisionWorldbookCandidateLimit: 33 },
+    };
+    mockStateSnapshot.current = {
+      active: true,
+      selectionSignature,
+      createdAt: 100,
+      books: {
+        '角色A世界书': [
+          { uid: 1, takeoverStatus: 'applied', previousEnabled: true, previousKeys: ['钥匙A'], previousType: 'keyword', commentHash: 'hash:普通条目A' },
+        ],
+      },
+    };
+    mockEntriesByBook.set('角色A世界书', [
+      { uid: 1, enabled: false, keys: ['钥匙A'], type: 'constant', comment: skillComment_ACU, content: '正文' },
+    ]);
+    mockReadAgentWorldbookState.mockImplementation(async () => ({
+      source: 'worldbook',
+      bookName: '角色A世界书',
+      control: existingControl,
+      snapshot: mockStateSnapshot.current,
+    }));
+
+    const res = await restoreWorldbookGreenlights_ACU({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
+
+    expect(res.restored).toBe(1);
+    expect(res.failed).toBe(0);
+    expect(res.reason).toBe('native_worldbook_trigger_restored');
+    // 绝不删除卡级状态条目
+    expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
+    // 最终一次 write 必须原地传入局部 control patch 且不固化默认提示词
+    const finalCall = mockWriteAgentWorldbookState.mock.calls[mockWriteAgentWorldbookState.mock.calls.length - 1][0];
+    expect(finalCall.snapshot).toEqual({
+      active: false,
+      selectionSignature,
+      createdAt: 0,
+      books: {},
+    });
+    expect(finalCall.control).toEqual({ enabled: false, mode: 'disabled' });
+    expect(finalCall.control).not.toHaveProperty('agentDecisionPromptSegments');
+    expect(finalCall.control).not.toHaveProperty('agentSkillifyPromptSegments');
+    // 恢复后的条目仍保留 Skill 元数据块
+    const restoredEntry = (mockEntriesByBook.get('角色A世界书') || [])[0];
+    expect(restoredEntry.enabled).toBe(true);
+    expect(restoredEntry.type).toBe('keyword');
+    expect(restoredEntry.comment).toContain('ACU_SKILL_META_START');
+    expect(getPlotAgentWorldbookSnapshot_ACU().active).toBe(false);
+  });
+
+  it('preserveDisabledControl: true 且无活跃快照时，仅对已配置卡原地禁用；纯默认卡不创建空条目', async () => {
+    const selectionSignature = buildWorldbookSelectionSignature_ACU(['角色A世界书']);
+    mockStateSnapshot.current = { active: false, selectionSignature: '', createdAt: 0, books: {} };
+    mockReadAgentWorldbookState.mockResolvedValue({
+      source: 'worldbook',
+      bookName: '角色A世界书',
+      control: { enabled: true, mode: 'agent', agentApiPreset: 'CardPreset' },
+      snapshot: mockStateSnapshot.current,
+    });
+
+    const configuredRes = await restoreWorldbookGreenlights_ACU({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
+    expect(configuredRes.updated).toBe(true);
+    expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
+    expect(mockWriteAgentWorldbookState).toHaveBeenCalledTimes(1);
+    expect(mockWriteAgentWorldbookState).toHaveBeenCalledWith({
+      snapshot: { active: false, selectionSignature, createdAt: 0, books: {} },
+      control: { enabled: false, mode: 'disabled' },
+    });
+
+    mockWriteAgentWorldbookState.mockClear();
+    mockReadAgentWorldbookState.mockResolvedValue({
+      source: 'default',
+      bookName: '',
+      control: { enabled: false, mode: 'disabled' },
+      snapshot: mockStateSnapshot.current,
+    });
+    const defaultRes = await restoreWorldbookGreenlights_ACU({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
+    expect(defaultRes.updated).toBe(false);
+    expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
+    expect(mockWriteAgentWorldbookState).not.toHaveBeenCalled();
+  });
 });
 
 });

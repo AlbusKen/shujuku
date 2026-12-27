@@ -4,7 +4,7 @@
  * - 启动/首次初始化时执行损坏态校验与一次性老用户迁移；
  * - 权威持久化由 `independent-modules-service` 负责；
  * - 默认将 `agentDisableHandler` / `agentRestoreOnlyHandler` 绑定到
- *   `disableAgentModuleWithPhysicalRestore_ACU`（`restore_only` 物理恢复，保留 Skill 元数据），
+ *   `disableAgentModuleWithPhysicalRestore_ACU`（锁内 `full` 物理恢复并原地将卡级配置收敛为禁用，保留自定义配置与 Skill 元数据），
  *   同时保留注入覆写接口供测试替换；
  * - 关闭 `agent` 模块若物理恢复失败，回滚开关为开启、不写入 `false`，并暴露 `lastError`。
  */
