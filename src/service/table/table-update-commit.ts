@@ -1,12 +1,13 @@
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { TableFillTargetStaleError_ACU } from '../../data/gateways/chat-message-snapshot';
-import type { SqlMutationResult } from '../../shared/table-storage-provider';
+import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
+import type { ITableStorageProvider, SqlMutationResult } from '../../shared/table-storage-provider';
 import { logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { ensureLegacyStorageMigratedBeforeWrite_ACU, persistTablesToChatMessage_ACU } from './table-service';
-import { ensureStorageProviderReady_ACU, getActiveStorageProvider, reloadStorageProvider } from './table-storage-strategy';
+import { ensureStorageProviderReady_ACU, getActiveStorageProvider, isSqliteRuntimeReadyForCurrentChat_ACU, reloadStorageProvider } from './table-storage-strategy';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
 import { ensureNoActiveProvisionalBridgeForCurrentScope_ACU } from './manual-catch-up-provisional-bridge';
 import { isAppendedOperationsWriteRejection_ACU, isCompatReadonlyWriteRejection_ACU } from './storage-frame-v2-replay';
@@ -542,6 +543,14 @@ export async function runTableUpdateCommit_ACU<T>(
   }
 }
 
+/** 只用于 live SQL 写入：宿主可能先于 CHAT_CHANGED 切聊，ready 的旧引擎不能参与本次计算。 */
+export function assertCurrentSqlWriteProvider_ACU(provider: ITableStorageProvider): void {
+  if (provider.mode === 'sqlite' && (provider !== getActiveStorageProvider()
+    || !isSqliteRuntimeReadyForCurrentChat_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU()))) {
+    throw new TableUpdateCommitError_ACU('当前聊天的 SQLite 运行时尚未就绪，已拒绝写入。', 'precondition');
+  }
+}
+
 export interface RunSqliteRuntimeMutationCommitOptions_ACU<T> extends Omit<RunTableUpdateCommitOptions_ACU, 'operations'> {
   sql: string;
   params?: (string | number | null)[];
@@ -554,6 +563,7 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
 ): Promise<RunTableUpdateCommitResult_ACU<T>> {
   return runTableUpdateCommit_ACU(options, async ({ workingData }) => {
     const provider = await ensureStorageProviderReady_ACU();
+    assertCurrentSqlWriteProvider_ACU(provider);
     assertExpectedCommitScope_ACU(options, 'SQL 应用前');
     const runtimeData = (workingData || currentJsonTableData_ACU) as TableDataObject_ACU | null;
     const runtimeSql = runtimeData

@@ -8,7 +8,7 @@ import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../../../s
 import { ensureStorageProviderReady_ACU, getStorageProvider, getStorageRuntimeHealth_ACU, isStorageRuntimeReadyForSyncRead_ACU } from '../../../service/table/table-storage-strategy';
 import { isSqliteMode } from '../../../service/table/storage-mode';
 import { resolvePhysicalTableNames_ACU } from '../../../shared/sheet-identity';
-import { runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../service/table/table-update-commit';
+import { assertCurrentSqlWriteProvider_ACU, runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../service/table/table-update-commit';
 import { extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
 import type { TableWriteConflictUnitV2_ACU } from '../../../service/table/storage-frame-v2-types';
 import type { SqlMutationResult, SqlQueryResult } from '../../../shared/table-storage-provider';
@@ -654,6 +654,7 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     skipChatSave: args.skipChatSave,
                 }, async ({ workingData }) => {
                     const provider = await ensureStorageProviderReady_ACU();
+                    assertCurrentSqlWriteProvider_ACU(provider);
                     const runtimeData = (workingData || currentJsonTableData_ACU) as any;
                     const runtimeStatements = rebindSqlMutationIdentifiers_ACU(
                         splitSqlStatements(String(args.sql || '').replace(/<!--|-->/g, '').trim()),

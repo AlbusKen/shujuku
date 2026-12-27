@@ -1115,6 +1115,8 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
         isReady: () => true,
         getCurrentData: () => JSON.parse(JSON.stringify(baseSnapshot)),
       } as any;
+      const active = vi.spyOn(storageStrategy, 'getActiveStorageProvider').mockReturnValue(brokenProvider);
+      const ready = vi.spyOn(storageStrategy, 'isSqliteRuntimeReadyForCurrentChat_ACU').mockReturnValue(true);
       const spy = vi.spyOn(storageStrategy, 'ensureStorageProviderReady_ACU').mockResolvedValue(brokenProvider);
       try {
         const response = buildGroupFillResponse("INSERT INTO wupinbiao (name) VALUES ('缺方法物品');", baseSnapshot);
@@ -1145,6 +1147,8 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
         expect(cardResult.errorCategory).toBe('infrastructure');
         expect(h.persistCalls).toHaveLength(0);
       } finally {
+        ready.mockRestore();
+        active.mockRestore();
         spy.mockRestore();
       }
     });
@@ -1167,6 +1171,8 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
         getCurrentDataStrict_ACU: () => structuredClone(baseSnapshot),
         applyEditsWithSystemRowIds: syncApply,
       } as any;
+      const active = vi.spyOn(storageStrategy, 'getActiveStorageProvider').mockReturnValue(syncOnlyProvider);
+      const ready = vi.spyOn(storageStrategy, 'isSqliteRuntimeReadyForCurrentChat_ACU').mockReturnValue(true);
       const spy = vi.spyOn(storageStrategy, 'ensureStorageProviderReady_ACU').mockResolvedValue(syncOnlyProvider);
       try {
         const response = buildGroupFillResponse("INSERT INTO wupinbiao (name) VALUES ('同步回退物品');", baseSnapshot);
@@ -1182,6 +1188,8 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
         expect(syncApply).toHaveBeenCalledTimes(1);
         expect(h.persistCalls).toHaveLength(1);
       } finally {
+        ready.mockRestore();
+        active.mockRestore();
         spy.mockRestore();
       }
     });

@@ -33,7 +33,7 @@ vi.mock('../../src/service/worldbook/pipeline', async importOriginal => ({
 
 import { buildDefaultExportConfig_ACU } from '../../src/service/worldbook/injection-engine-config';
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json';
-import { settings_ACU, _set_currentChatFileIdentifier_ACU, currentJsonTableData_ACU } from '../../src/service/runtime/state-manager';
+import { settings_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, currentJsonTableData_ACU } from '../../src/service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
 import { disposeStorageProvider, initStorageProvider, ensureStorageProviderReady_ACU } from '../../src/service/table/table-storage-strategy';
 import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
@@ -67,7 +67,7 @@ const subquery = 'UPDATE alpha SET value=(SELECT value FROM beta WHERE row_id=1)
 const upsert = (value: string, id = '1', sheetKey = 'sheet_alpha') => ({ kind: 'row_upsert', sheetKey, rowId: id, cells: [id, value] });
 const entries = (disk: string) => JSON.parse(disk).flatMap((m: any) => m.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.logEntries ?? []);
 
-async function open(storageMode: 'native' | 'sqlite', legacy = false, initial = data()) {
+async function open(storageMode: 'native' | 'sqlite', legacy = false, initial = data(), expectedFirstRow = ['1', legacy ? 'legacy' : 'old']) {
   setActivePinia(createPinia());
   host.id = `row-log-${storageMode}-${crypto.randomUUID()}`;
   host.metadata = {};
@@ -83,7 +83,7 @@ async function open(storageMode: 'native' | 'sqlite', legacy = false, initial = 
   } } }, { is_user: false, mes: 'next' }];
   applyTemplateScopeForCurrentChat_ACU();
   await initStorageProvider();
-  expect(currentJsonTableData_ACU?.sheet_alpha.content[1]).toEqual(['1', legacy ? 'legacy' : 'old']);
+  expect(currentJsonTableData_ACU?.sheet_alpha.content[1]).toEqual(expectedFirstRow);
   host.disk = JSON.stringify(host.chat);
   host.save.mockClear();
 }
@@ -135,6 +135,89 @@ describe.each(['native', 'sqlite'] as const)('%s 行记录落盘与冷回放', m
     expect(entries(host.disk).slice(0, 1)).toEqual(old);
     expect(entries(host.disk)[1].operations).toEqual([upsert('new')]);
     await expectColdReplay();
+  });
+});
+
+// 外部 SQL 只由 SQLite 执行；同一份落盘结果必须能由两种存储模式独立冷读。
+describe.each(['native', 'sqlite'] as const)('%s 冷读：SQL 写入的显示顺序与聊天归属', readMode => {
+  it('AI 纪要自动编号后向重排列的旁表追加，cells 仍按显示表头落盘', async () => {
+    const initial = data();
+    initial.sheet_alpha.content = [['row_id', '数量', '名称'], ['1', '23', '饼干']];
+    initial.sheet_alpha.sourceData.ddl = `CREATE TABLE alpha (
+      row_id INTEGER PRIMARY KEY, -- 行号
+      name TEXT, -- 名称
+      qty TEXT -- 数量
+    );`;
+    initial.sheet_beta = sheet('纪要表', [], 1);
+    initial.sheet_beta.uid = 'sheet_beta';
+    initial.sheet_beta.content = [['row_id', '编码索引', '概览']];
+    initial.sheet_beta.sourceData.ddl = `CREATE TABLE chronicle ( -- 纪要表
+      row_id INTEGER PRIMARY KEY, -- 行号
+      code_index TEXT, -- 编码索引
+      summary TEXT NOT NULL -- 概览
+    );`;
+    await open('sqlite', false, initial, ['1', '23', '饼干']);
+    const provider = await ensureStorageProviderReady_ACU();
+    const sync = vi.spyOn(provider, 'syncSheetRowsFromData_ACU');
+    const baseSnapshot = structuredClone(currentJsonTableData_ACU)!;
+    const tableEditText = "INSERT INTO chronicle(summary) VALUES ('第一回初遇')";
+    const ai = await applyUnifiedGroupFillResponses_ACU([{
+      success: true, attempt: 1, tableEditText, aiResponse: `<tableEdit>${tableEditText}</tableEdit>`,
+      job: { groupKey: 'a', groupId: 1, batchNumber: 1, saveTargetIndex: 1, targetSheetKeys: ['sheet_beta'],
+        updateMode: 'auto_standard', messagesForContext: [], baseSnapshot, isImportMode: false },
+    }] as any, baseSnapshot, { saveTargetIndex: 1, updateMode: 'auto_standard', isImportMode: false });
+    expect(ai.success, ai.error).toBe(true);
+    expect(sync).toHaveBeenCalled();
+    sync.mockRestore();
+    const written = await sql.executeSqlBatch({ sql: "INSERT INTO alpha VALUES(2,'花','5')", skipNotify: true });
+    expect(written.success, written.errors.join()).toBe(true);
+    const op = entries(host.disk).at(-1).operations;
+    Object.assign(settings_ACU, { storageMode: readMode });
+    const cold = await expectColdReplay();
+    expect(cold.sheet_alpha.content).toEqual([['row_id', '数量', '名称'], ['1', '23', '饼干'], ['2', '5', '花']]);
+    expect(op).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_alpha', rowId: '2', cells: ['2', '5', '花'] }]);
+  });
+
+  it('同步指定表的行后，旁表保留存档行序和整数表示', async () => {
+    await open('sqlite');
+    const provider = await ensureStorageProviderReady_ACU();
+    const display = structuredClone(currentJsonTableData_ACU)!;
+    provider.syncSheetRowsFromData_ACU!(display, ['sheet_alpha']);
+    const written = await sql.executeSqlMutation({ sql: 'UPDATE beta SET value=99 WHERE row_id=1', skipNotify: true });
+    expect(written.errors).toEqual([]);
+    Object.assign(settings_ACU, { storageMode: readMode });
+    const cold = await expectColdReplay();
+    expect(cold.sheet_beta.content).toEqual([['row_id', 'value'], ['2', '007'], ['1', '99']]);
+    expect(entries(host.disk).flatMap((entry: any) => entry.operations)).toEqual([upsert('99', '1', 'sheet_beta')]);
+  });
+
+  it.each([false, true])('切聊后 provider 未重载（CHAT_CHANGED 已通知=%s），拒绝用旧引擎写入', async notified => {
+    await open('sqlite');
+    expect((await ensureStorageProviderReady_ACU()).isReady()).toBe(true);
+    const next = data();
+    next.sheet_alpha.content[1][1] = 'newchat';
+    host.id = crypto.randomUUID();
+    host.chat = JSON.parse(host.disk);
+    host.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data = next;
+    host.disk = JSON.stringify(host.chat);
+    if (notified) {
+      _set_currentChatFileIdentifier_ACU(host.id);
+      _set_currentJsonTableData_ACU(structuredClone(next));
+    }
+    const write = { sql: "UPDATE alpha SET value=value || '-edit'", skipNotify: true };
+    const single = await sql.executeSqlMutation(write);
+    const multiple = await sql.executeSqlBatch(write);
+    disposeStorageProvider();
+    clearLiveReplayCache_ACU();
+    Object.assign(settings_ACU, { storageMode: readMode });
+    host.chat = JSON.parse(host.disk);
+    _set_currentChatFileIdentifier_ACU(host.id);
+    const cold = await loadTableStateFromFramesV2Detailed_ACU(host.chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
+    expect(cold?.data?.sheet_alpha.content[1]).toEqual(['1', 'newchat']);
+    expect(single.errors.join()).toContain('聊天');
+    expect(multiple.errors.join()).toContain('聊天');
+    expect(entries(host.disk)).toEqual([]);
+    expect(host.save).not.toHaveBeenCalled();
   });
 });
 

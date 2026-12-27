@@ -91,6 +91,7 @@ const mockStageFlightModeHiddenRowIds = vi.fn(() => null);
 const mockGetHiddenChronicleRowIdsAfterBigSummaryInsert = vi.fn(() => null);
 const mockPrepareAIInput = vi.fn();
 const mockReloadStorageProvider = vi.hoisted(() => vi.fn().mockResolvedValue({ ok: true, degraded: false, source: 'merged' }));
+let mockActiveProvider: any;
 const mockEnsureStorageProviderReady = vi.hoisted(() => vi.fn().mockResolvedValue({ mode: 'sqlite', isReady: () => true }));
 const mockResolveTemplateScope = vi.hoisted(() => vi.fn(() => null as any));
 
@@ -245,7 +246,12 @@ vi.mock('../../../src/service/table/table-storage-strategy', async (importOrigin
   return {
     ...actual,
     reloadStorageProvider: (...args: any[]) => mockReloadStorageProvider(...args),
-    ensureStorageProviderReady_ACU: (...args: any[]) => mockEnsureStorageProviderReady(...args),
+    ensureStorageProviderReady_ACU: async (...args: any[]) => {
+      mockActiveProvider = await mockEnsureStorageProviderReady(...args);
+      return mockActiveProvider;
+    },
+    getActiveStorageProvider: () => mockActiveProvider,
+    isSqliteRuntimeReadyForCurrentChat_ACU: () => mockActiveProvider?.mode === 'sqlite' && mockActiveProvider.isReady(),
   };
 });
 
@@ -458,6 +464,7 @@ beforeEach(() => {
   mockEnsureBoundaryCheckpoint.mockResolvedValue({ success: true, changed: false, skipped: true });
   mockPurgeSheetKeysFromChatHistoryHard.mockResolvedValue({ changed: true, changedCount: 1 });
   mockReloadStorageProvider.mockResolvedValue({ ok: true, degraded: false, source: 'merged' });
+  mockActiveProvider = null;
   mockEnsureStorageProviderReady.mockImplementation(async () => {
     const { SqlTableService } = await vi.importActual<typeof import('../../../src/service/table/sql-table-service')>(
       '../../../src/service/table/sql-table-service',

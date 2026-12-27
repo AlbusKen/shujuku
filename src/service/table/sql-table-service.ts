@@ -2161,10 +2161,12 @@ export class SqlTableService implements ITableStorageProvider {
         return this._exportCurrentDataStrict();
       }
       this.syncBridge.replaceSheetsRowsInPlace(entries);
-      const exportedData = this._exportCurrentDataStrict();
-      this._publishCanonicalView_ACU(exportedData);
-      this._recordHealthyRuntimeSnapshot_ACU(exportedData);
-      return exportedData;
+      // 只同步这几张表的行。SELECT * 的物理列序、主键排序和数值转换不能覆盖聊天显示基底。
+      const display = { ...this.getSqlWriteBase_ACU(data) };
+      for (const { sheetKey, sheet } of entries) display[sheetKey] = sheet;
+      this._publishCanonicalView_ACU(display);
+      this._recordHealthyRuntimeSnapshot_ACU(display);
+      return display;
     } catch (e: any) {
       const crash = this._extractWasmCrash_ACU(e, engineBefore);
       if (crash) this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
@@ -2892,6 +2894,14 @@ export class SqlTableService implements ITableStorageProvider {
     return result;
   }
 
+  private getSqlWriteBase_ACU<T extends TableDataObject_ACU | null>(original: T): TableDataObject_ACU | T {
+    // getCurrentData 会把排序、数值格式已归一的物理视图发布到 canonical，不能用它覆盖聊天行序。
+    const record = this.lastHealthyRuntimeState_ACU;
+    return record?.scope && record.lifecycleEpoch === this.lifecycleEpoch_ACU
+      && isSameSqlTableChatScope_ACU(record.scope, captureCurrentSqlTableChatScope_ACU())
+      ? record.snapshot : original;
+  }
+
   /** 每次重试都在当前引擎重新取前像，差分和校验成功后才允许 COMMIT。 */
   private runSqlWrite_ACU(
     statements: string[],
@@ -2901,11 +2911,7 @@ export class SqlTableService implements ITableStorageProvider {
     validate?: (operations: TableMutationOperationV2_ACU[]) => void,
     original = this._readCanonicalView_ACU(),
   ) {
-    // getCurrentData 会把排序、数值格式已归一的物理视图发布到 canonical，不能用它覆盖聊天行序。
-    const record = this.lastHealthyRuntimeState_ACU;
-    const base = record?.scope && record.lifecycleEpoch === this.lifecycleEpoch_ACU
-      && isSameSqlTableChatScope_ACU(record.scope, captureCurrentSqlTableChatScope_ACU())
-      ? record.snapshot : original;
+    const base = this.getSqlWriteBase_ACU(original);
     const result = this.engine.runBatchWithFinalize(statements, params, () => {
       // 外部 CREATE 不经过模板建表。按实际新增的物理表登记元数据，否则严格导出会拒绝无主表。
       if (statements.some(statement => parseDDLTableName(statement))) {

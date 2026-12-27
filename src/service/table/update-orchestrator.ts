@@ -119,7 +119,7 @@ import { createDetachedSqlTableService_ACU, ensureStorageProviderReady_ACU, getS
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
 import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { captureTableRuntimeRevisionForWriteSet_ACU } from './table-write-transaction';
-import { runTableUpdateCommit_ACU, type TableUpdateCommitApplyResult_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
+import { assertCurrentSqlWriteProvider_ACU, runTableUpdateCommit_ACU, type TableUpdateCommitApplyResult_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
 import { flushRuntimeOnlyPendingChanges_ACU } from './runtime-only-pending-flush';
 import {
     buildV2RecoveryCommitOptions_ACU,
@@ -2522,7 +2522,11 @@ async function withFillSqlProvider_ACU<T>(
     apply: (provider: Awaited<ReturnType<typeof ensureStorageProviderReady_ACU>>) => Promise<T>,
     historicalBaseData?: TableDataObject_ACU | null,
 ): Promise<T> {
-    if (!chatView && !historicalBaseData) return apply(await ensureStorageProviderReady_ACU());
+    if (!chatView && !historicalBaseData) {
+        const provider = await ensureStorageProviderReady_ACU();
+        assertCurrentSqlWriteProvider_ACU(provider);
+        return apply(provider);
+    }
     const baseData = historicalBaseData ?? await (async () => {
         const base = await buildBatchMergeBase_ACU(1, { chatView });
         if (!base.data) throw new Error(base.error || '无法建立 Swipe 的 SQLite 基底。');
@@ -2681,6 +2685,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         }, async () => {
             if (isSqliteMode() && !options.chatView && modifiedKeys.length) {
                 const provider = await ensureStorageProviderReady_ACU();
+                assertCurrentSqlWriteProvider_ACU(provider);
                 provider.syncSheetRowsFromData_ACU!(data, modifiedKeys);
             }
             return { success: true, tableData: data, value: modifiedKeys };

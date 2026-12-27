@@ -83,6 +83,7 @@ vi.mock('../../../src/service/table/table-storage-strategy', async importOrigina
     ensureStorageProviderReady_ACU: vi.fn(async () => mocks.provider),
     getStorageProvider: vi.fn(() => mocks.provider),
     getActiveStorageProvider: vi.fn(() => mocks.provider),
+    isSqliteRuntimeReadyForCurrentChat_ACU: vi.fn((chat, key) => chat === mocks.chat && key === '' && mocks.provider.isReady()),
     reloadStorageProvider: vi.fn(async () => ({ ok: true })),
   };
 });
