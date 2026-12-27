@@ -120,7 +120,8 @@ vi.mock('../../src/service/table/storage-mode', () => ({
   isSqliteMode: () => h.state.storageMode === 'sqlite',
 }));
 
-vi.mock('../../src/service/table/table-storage-strategy', () => ({
+vi.mock('../../src/service/table/table-storage-strategy', async importOriginal => ({
+  pendingRuntimeReloadError_ACU: (await importOriginal<typeof import('../../src/service/table/table-storage-strategy')>()).pendingRuntimeReloadError_ACU,
   reloadStorageProvider: (...args: any[]) => h.reloadStorageProvider(...args),
   didSqliteFallbackAfterReload_ACU: () => false,
   getActiveStorageProvider: () => null,

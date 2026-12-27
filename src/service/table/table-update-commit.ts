@@ -404,16 +404,20 @@ export async function runTableUpdateCommit_ACU<T>(
       let commitRevisionWriteSet = options.revisionWriteSet;
       return transactionContext.runCommit(async () => {
         let rollbackBeforePersist: (() => void | Promise<void>) | undefined;
-        // 在提交锁内保留本次写前的显示基底引用，不能拿排队前的 workingData 或物理导出恢复。
-        const provider = !options.chatView && !options.skipChatSave && !options.skipRuntimeOnlyPendingFlush
-          && (EXTERNAL_MUTATION_SOURCES_ACU.has(options.source) || FILL_SOURCES_ACU.has(options.source))
+        // 由 provider 在实际发布时交回写前像。编号同步等后续发布不得覆盖第一次的基底。
+        const provider = !options.chatView && (EXTERNAL_MUTATION_SOURCES_ACU.has(options.source) || FILL_SOURCES_ACU.has(options.source))
           ? getActiveStorageProvider() : null;
-        const before = provider?.getSqlDisplayData_ACU?.();
-        const chat = before ? getChatArray_ACU() : null;
+        const chat = provider?.getSqlDisplayData_ACU ? getChatArray_ACU() : null;
+        let before: TableDataObject_ACU | null | undefined;
+        if (provider?.getSqlDisplayData_ACU) provider.onSqlWritePublished_ACU = data => {
+          if (before === undefined) before = data;
+        };
         try {
           assertExpectedCommitScope_ACU(options, '应用前');
-          requiresRuntimeReload = !options.chatView && Boolean(options.signal || options.targetSnapshot);
           const applied = await apply({ transactionContext, workingData });
+          // 旧同步 SQL provider 没有写前像接口，成功执行的 mutation 只能走原冷重载兜底。
+          requiresRuntimeReload = !options.chatView && !provider?.getSqlDisplayData_ACU
+            && !!applied.mutationResult && !applied.mutationResult.errors.length;
           assertExpectedCommitScope_ACU(options, '应用后');
           if (!applied.success || !applied.tableData) {
             throw new TableUpdateCommitError_ACU(applied.error || `${options.reason}: update apply failed`, applied.errorCategory || 'infrastructure');
@@ -437,8 +441,6 @@ export async function runTableUpdateCommit_ACU<T>(
           if (operations?.length === 0 && applied.mutationResult && EXTERNAL_MUTATION_SOURCES_ACU.has(options.source)) {
             commitRevisionWriteSet = [];
           } else if (!options.skipChatSave) {
-            // saved:false 与宿主异常同走 catch；flush 只写聊天，自身没有修改运行时。
-            requiresRuntimeReload = !options.chatView && !options.skipRuntimeOnlyPendingFlush;
             assertExpectedCommitScope_ACU(options, '持久化前');
             assertPersistableRowIdentities_ACU(applied.tableData, options.reason, targetSheetKeys);
             const saveResult = await persistTablesToChatMessage_ACU({
@@ -513,26 +515,36 @@ export async function runTableUpdateCommit_ACU<T>(
             messageIndex,
           };
         } catch (error) {
-          if (rollbackBeforePersist) await rollbackBeforePersist();
-          if (requiresRuntimeReload && before && provider?.replaceAllData && !provider.hasPendingWasmCrashRecovery_ACU?.()
-            && !(error instanceof TableUpdateCommitError_ACU && error.category === 'model')) {
+          try {
+            if (rollbackBeforePersist) await rollbackBeforePersist();
+          } catch (rollbackError) {
+            logError_ACU('[TableUpdateCommit] 附属状态撤销失败：', rollbackError);
+          }
+          if (before !== undefined && provider) {
             // 只在同一个活跃聊天恢复。失败实例在锁内销毁，下次 ensure 再初始化或阻止覆盖 pending。
             try {
               assertCurrentSqlWriteProvider_ACU(provider);
               if (chat !== getChatArray_ACU()) throw new Error('保存期间聊天已替换');
-              _set_currentJsonTableData_ACU(cloneTableData_ACU(before));
-              const restored = await provider.replaceAllData(before);
-              if (!restored.success) throw new Error(restored.error || 'replaceAllData failed');
-              assertCurrentSqlWriteProvider_ACU(provider);
-              requiresRuntimeReload = false;
+              if (before === null) {
+                provider.clearRuntimeData();
+              } else {
+                _set_currentJsonTableData_ACU(cloneTableData_ACU(before));
+                const restored = await provider.replaceAllData!(before);
+                if (!restored.success) throw new Error(restored.error || 'replaceAllData failed');
+                assertCurrentSqlWriteProvider_ACU(provider);
+              }
             } catch (restoreError) {
               provider.dispose();
               throw new SqliteWasmRecoveryBlockedError_ACU(
                 `${options.reason}: ${String(error)}；SQLite 写前状态恢复失败：${String(restoreError)}`, restoreError,
               );
             }
+          } else if (!options.chatView && options.signal && getActiveStorageProvider()?.hasPendingWasmCrashRecovery_ACU?.()) {
+            requiresRuntimeReload = true;
           }
           throw error;
+        } finally {
+          if (provider?.getSqlDisplayData_ACU) provider.onSqlWritePublished_ACU = undefined;
         }
       }, () => options.chatView ? [] : commitRevisionWriteSet);
     });

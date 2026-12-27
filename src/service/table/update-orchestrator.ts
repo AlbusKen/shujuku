@@ -8629,6 +8629,10 @@ export async function orchestrateManualUpdate_ACU(
             return { success: false, error: 'API未配置，无法更新数据库。' };
         }
 
+        if (options.clearBeforeUpdate) {
+            const error = await flushRuntimeOnlyChangesBeforeFill_ACU('manualRefill');
+            if (error) return { success: false, error: [error, storageStrategyModule_ACU.pendingRuntimeReloadError_ACU()].join(' ') };
+        }
         await loadAllChatMessages_ACU();
         await refreshData();
 
@@ -9077,6 +9081,9 @@ export async function orchestrateManualUpdate_ACU(
                     };
                 }
             }
+            // 确认、准备模板和向量快照均可让出执行权，清理前再拦截期间新增的待保存写入。
+            const blocked = storageStrategyModule_ACU.pendingRuntimeReloadError_ACU();
+            if (blocked) return { success: false, error: blocked };
             try {
                 refillCleanupBackup = snapshotManualRefillPreCleanupBackup_ACU(
                     getChatArray_ACU(),

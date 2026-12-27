@@ -7,6 +7,7 @@ import { isSqliteMode } from '../../service/table/storage-mode';
 import { dataMgmtCopy } from '../copy/data-mgmt-copy';
 import { formatSqliteRuntimeFailureCode } from '../copy/error-enum-labels';
 import { useToastStore } from '../stores/toast-store';
+import { useDialogStore } from '../stores/dialog-store';
 
 const HEALTH_REFRESH_INTERVAL_MS = 1000;
 
@@ -30,6 +31,7 @@ function toHealthSnapshot(health: ReturnType<typeof getStorageRuntimeHealth_ACU>
  */
 export function useSqliteRuntimeDiagnostic() {
   const toast = useToastStore();
+  const dialogs = useDialogStore();
   const health = ref<SqliteRuntimeHealthSnapshot>(toHealthSnapshot(getStorageRuntimeHealth_ACU()));
   const busy = ref(false);
   const isSqliteAvailable = ref(isSqliteMode());
@@ -49,7 +51,14 @@ export function useSqliteRuntimeDiagnostic() {
 
     busy.value = true;
     try {
-      const result = await reloadStorageProvider();
+      const result = await reloadStorageProvider({
+        confirmDiscard: () => dialogs.confirm({
+          title: '放弃未保存的改动？',
+          message: '重载会丢弃未保存的改动。可取消并重试保存，或确认放弃改动。',
+          confirmLabel: '放弃改动并重载',
+          confirmVariant: 'danger',
+        }),
+      });
       refresh();
       if (result.ok) {
         toast.success(dataMgmtCopy.panels.backup.sqliteRuntime.reloadSuccess);
@@ -64,7 +73,7 @@ export function useSqliteRuntimeDiagnostic() {
         const failureCode = health.value.failureCode;
         const reason = failureCode ? `（${formatSqliteRuntimeFailureCode(failureCode)}）` : '';
         toast.error(
-          `${dataMgmtCopy.panels.backup.sqliteRuntime.reloadFailed}${reason}`,
+          (!result.failureCode && result.error) || `${dataMgmtCopy.panels.backup.sqliteRuntime.reloadFailed}${reason}`,
           failureCode ? { code: failureCode } : undefined,
         );
       }

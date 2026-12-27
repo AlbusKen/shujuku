@@ -30,10 +30,13 @@ import { buildDefaultExportConfig_ACU } from '../../src/service/worldbook/inject
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json';
 import { settings_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, currentJsonTableData_ACU } from '../../src/service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
-import { disposeStorageProvider, initStorageProvider, ensureStorageProviderReady_ACU } from '../../src/service/table/table-storage-strategy';
+import { disposeStorageProvider, initStorageProvider, ensureStorageProviderReady_ACU, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
 import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { captureTableRuntimeRevisionForWriteSet_ACU } from '../../src/service/table/table-write-transaction';
-import { applyUnifiedGroupFillResponses_ACU } from '../../src/service/table/update-orchestrator';
+import { applyUnifiedGroupFillResponses_ACU, orchestrateManualUpdate_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
+import * as state from '../../src/service/runtime/state-manager';
+import * as prompt from '../../src/service/ai/prompt-builder';
+import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
 import { applyParameterizedSqlMutationToTableDataSnapshot_ACU, applySqlEditsToTableDataSnapshot_ACU, buildSqlRowChanges_ACU } from '../../src/service/table/sql-table-service';
 import { createTableCrudApi } from '../../src/presentation/bootstrap/api-groups/table-crud-api';
 import { createSqlApi } from '../../src/presentation/bootstrap/api-groups/sql-api';
@@ -915,4 +918,136 @@ it.each(['container', 'identity', 'reused-array', 'same-chat-container', 'same-c
   expect(original.TavernDB_ACU_IsolatedData).toBe(replacement);
   if (mode.endsWith('container')) expect(replacement.other).toEqual({ note: 'host write' });
   expect(original.TavernDB_ACU_Identity).toBe(mode.endsWith('identity') ? 'host identity' : 'old identity');
+});
+
+const skipSql = (text: string) => sql.executeSqlBatch({ sql: text, skipNotify: true, skipChatSave: true });
+const addExtra = 'ALTER TABLE alpha ADD COLUMN extra TEXT';
+
+it.each(['mutation', 'batch'])('R4 pending ALTER common column %s', async path => {
+  await open('sqlite');
+  expect((await skipSql(addExtra)).errors).toEqual([]);
+  const provider = await ensureStorageProviderReady_ACU();
+  const restore = vi.spyOn(provider, 'replaceAllData');
+  host.save.mockRejectedValueOnce(new Error('flush refused'));
+  const errors = await writeSql(path, "UPDATE alpha SET value='new'");
+  expect(errors.join()).toContain('不可严格回放');
+  expect(restore).toHaveBeenCalledOnce();
+  expect(await ensureStorageProviderReady_ACU()).toBe(provider);
+  expect(provider.executeQuery('SELECT value, extra FROM alpha').values).toEqual([['old', null]]);
+  expect(pendingSheets()?.sheetKeys).toEqual(['sheet_alpha']);
+});
+
+it.each(['mutation', 'batch'])('R4 unrelated pending DML survives common column %s', async path => {
+  await open('sqlite');
+  expect((await skipSql('UPDATE beta SET value=88 WHERE row_id=1')).errors).toEqual([]);
+  expect((await skipSql(addExtra)).errors).toEqual([]);
+  const beta = async () => (await ensureStorageProviderReady_ACU()).executeQuery('SELECT value FROM beta WHERE row_id=1').values[0][0];
+  expect(await beta()).toBe(88);
+  host.save.mockRejectedValueOnce(new Error('flush refused'));
+  expect((await writeSql(path, "UPDATE alpha SET value='edit'")).length).toBeGreaterThan(0);
+  expect.soft(await beta()).toBe(88);
+  expect(await writeSql('mutation', 'UPDATE beta SET value=55 WHERE row_id=2')).toEqual([]);
+  const replay = await expectColdReplay();
+  expect(replay.sheet_beta.content).toEqual([['row_id', 'value'], ['2', '55'], ['1', '88']]);
+  expect(replay.sheet_alpha.content[0]).toContain('extra');
+});
+
+it.each(['deferred refresh', 'gateway'])('R4 native %s prior pending survives', async mode => {
+  await open('native');
+  const provider = await ensureStorageProviderReady_ACU();
+  const cell = (tableName: string, value: string, skipChatSave = false) => crud.updateCell({ ...target, tableName, colIdentifier: 'value', value, skipChatSave });
+  expect(await cell('alpha', 'pending', true)).toBe(true);
+  expect(currentJsonTableData_ACU?.sheet_alpha.content[1][1]).toBe('pending');
+  const registered = pendingSheets();
+  expect(registered).not.toBeNull();
+  const gateway = await vi.importActual<typeof import('../../src/data/gateways/chat-gateway')>('../../src/data/gateways/chat-gateway');
+  for (const reason of ['flush refused', 'native write refused']) {
+    if (mode === 'gateway') host.save.mockImplementationOnce(() => gateway.saveChatToHostCoalesced_ACU());
+    host.save.mockRejectedValueOnce(new Error(reason));
+  }
+  expect(await cell(mode === 'gateway' ? 'beta' : 'alpha', 'rejected')).toBe(false);
+  expect(host.save).toHaveBeenCalledTimes(mode === 'gateway' ? 4 : 2);
+  expect(entries(JSON.stringify(host.chat))).toEqual([]);
+  expect.soft(await ensureStorageProviderReady_ACU()).toBe(provider);
+  expect.soft(currentJsonTableData_ACU?.sheet_alpha.content[1][1]).toBe('pending');
+  expect(pendingSheets()).toEqual(registered);
+  expect(await cell('beta', '66')).toBe(true);
+  expect((await expectColdReplay()).sheet_alpha.content[1][1]).toBe('pending');
+});
+
+it.each(['ready', 'blocked'])('R4 %s pending host reload cannot silently discard', async mode => {
+  await open('sqlite');
+  const provider = await ensureStorageProviderReady_ACU();
+  expect((await skipAlpha()).errors).toEqual([]);
+  const registered = pendingSheets();
+  expect(registered).not.toBeNull();
+  if (mode === 'blocked') {
+    host.save.mockRejectedValueOnce(new Error('flush refused')).mockImplementationOnce(async () => {
+      vi.spyOn(provider, 'replaceAllData').mockRejectedValueOnce(new Error('restore refused'));
+      throw new Error('write refused');
+    });
+    expect((await execute(rejectedBeta)).success).toBe(false);
+    expect(provider.isReady()).toBe(false);
+  }
+  const reload = await reloadStorageProvider();
+  expect.soft(reload.ok).toBe(false);
+  expect.soft(reload.error).toMatch(/重试保存.*刷新页面.*放弃/);
+  expect(pendingSheets()).toEqual(registered);
+  const next = await execute('UPDATE beta SET value=55 WHERE row_id=1');
+  if (mode === 'blocked') {
+    expect(next.success).toBe(false);
+    expect(pendingSheets()).toEqual(registered);
+  } else {
+    expect(next.success).toBe(true);
+    expect((await expectColdReplay()).sheet_alpha.content[1][1]).toBe('pending');
+  }
+});
+
+it.each([false, true])('R4 主动重载仅在明确确认后放弃待保存数据：%s', async confirmed => {
+  await open('sqlite');
+  expect((await skipAlpha()).errors).toEqual([]);
+  const confirmDiscard = vi.fn(async () => confirmed);
+  const reload = await reloadStorageProvider({ confirmDiscard });
+  expect(confirmDiscard).toHaveBeenCalledOnce();
+  expect(reload.ok).toBe(confirmed);
+  expect(pendingSheets() === null).toBe(confirmed);
+  expect(currentJsonTableData_ACU?.sheet_alpha.content[1][1]).toBe(confirmed ? 'old' : 'pending');
+});
+
+it('R4 scheduler flush refused refill', async () => {
+  const initial = data();
+  initial.sheet_alpha.updateConfig.groupId = initial.sheet_beta.updateConfig.groupId = 1;
+  await open('sqlite', false, initial);
+  state._set_allChatMessages_ACU(host.chat);
+  state._set_coreApisAreReady_ACU(true);
+  state._set_wasStoppedByUser_ACU(false);
+  Object.assign(settings_ACU, { manualUpdateContextDepth: 1, manualUpdateBatchSize: 1, tableMaxRetries: 3, autoUpdateTokenThreshold: 0,
+    skipUpdateFloors: 0, retainRecentLayers: 10, vectorMemoryEnabled: false, tableApiPreset: '', tableApiPresetOverridesByName: {}, maxConcurrentGroups: 1,
+    apiMode: 'custom', apiConfig: { useMainApi: false, url: 'https://example.invalid', apiKey: 'test', model: 'test' }, charCardPrompt: [{ role: 'system', content: '填表' }] });
+  expect((await skipAlpha()).errors).toEqual([]);
+  const progress = () => resolveTableHistoryStateFromChat_ACU(host.chat, { sheetKey: 'sheet_alpha', isolationKey: '', settings: settings_ACU, isSummaryTable: false }).lastCompletedAiFloor;
+  const before = progress();
+  vi.spyOn(prompt, 'prepareAIInput_ACU').mockResolvedValue({ messages: [{ role: 'user', content: 'test' }] } as any);
+  const ai = vi.spyOn(prompt, 'callCustomOpenAI_ACU').mockResolvedValue('<tableEdit><!--\n--></tableEdit>' as any);
+  const run = vi.fn(async () => ({ success: true } as any));
+  const process = (indices: number[], mode: string, options: any) => processUpdatesBatch_ACU(indices, mode, options, run);
+  const save = host.save.getMockImplementation();
+  host.save.mockRejectedValue(new Error('refill flush refused'));
+  try {
+    const result = await orchestrateManualUpdate_ACU(['sheet_alpha'], process, async () => {
+      (await ensureStorageProviderReady_ACU()).getCurrentData();
+    }, { clearBeforeUpdate: true });
+    expect.soft(result.success).toBe(false);
+    expect.soft(result.error).toContain('未落盘改动写回聊天失败');
+    expect.soft(result.error).toMatch(/重试保存.*刷新页面.*放弃/);
+    expect.soft(host.save).toHaveBeenCalledOnce();
+    expect.soft(ai).not.toHaveBeenCalled();
+    expect.soft(run).not.toHaveBeenCalled();
+    expect.soft(pendingSheets()).not.toBeNull();
+    expect.soft((await ensureStorageProviderReady_ACU()).getCurrentDataStrict_ACU!().sheet_alpha.content[1][1]).toBe('pending');
+    expect(progress()).toBe(before);
+    expect(entries(JSON.stringify(host.chat))).toEqual([]);
+  } finally {
+    host.save.mockImplementation(save!);
+  }
 });

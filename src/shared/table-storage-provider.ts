@@ -234,6 +234,8 @@ export interface ITableStorageProvider {
   getCurrentDataStrict_ACU?(): TableDataObject_ACU;
   /** 写入事务的只读显示基底；不发布 SQLite 物理导出，也不改写列序与格式。 */
   getSqlDisplayData_ACU?(): TableDataObject_ACU | null;
+  /** 提交锁内订阅本次 live SQL 写入的首次发布；COMMIT 前失败不会触发。 */
+  onSqlWritePublished_ACU?: (before: TableDataObject_ACU | null) => void;
 
 
   /**

@@ -1530,6 +1530,7 @@ export function buildSqlRowChanges_ACU(
 }
 
 export class SqlTableService implements ITableStorageProvider {
+  onSqlWritePublished_ACU?: ITableStorageProvider['onSqlWritePublished_ACU'];
   readonly mode = 'sqlite' as const;
   private engine: SqliteEngine;
   private syncBridge: SyncBridge;
@@ -2229,11 +2230,13 @@ export class SqlTableService implements ITableStorageProvider {
       if (entries.length === 0) {
         return this._exportCurrentDataStrict();
       }
+      const before = this.getSqlWriteBase_ACU(this._readCanonicalView_ACU());
       this.syncBridge.replaceSheetsRowsInPlace(entries);
       // 只同步这几张表的行。SELECT * 的物理列序、主键排序和数值转换不能覆盖聊天显示基底。
       const display = { ...this.getSqlWriteBase_ACU(data) };
       for (const { sheetKey, sheet } of entries) display[sheetKey] = sheet;
       this._publishCanonicalView_ACU(display);
+      this.onSqlWritePublished_ACU?.(before);
       this._recordHealthyRuntimeSnapshot_ACU(display);
       return display;
     } catch (e: any) {
@@ -3030,6 +3033,7 @@ export class SqlTableService implements ITableStorageProvider {
     if (this.engine !== engine) engine.dispose();
     const changes = result.finalizeResult!;
     this._publishCanonicalView_ACU(changes.tableData);
+    this.onSqlWritePublished_ACU?.(base);
     this._recordHealthyRuntimeSnapshot_ACU(changes.tableData);
     return { ...changes, totalChanges: result.totalChanges };
   }
