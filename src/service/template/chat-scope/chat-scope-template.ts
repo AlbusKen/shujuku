@@ -304,7 +304,7 @@ import { isExplicitGlobalGuide_ACU, markGuideFollowingGlobal_ACU } from './chat-
   }
 
   function getChatTemplateArchiveEntries_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU() } = {}) {
-      const container = getChatScopedConfigContainer_ACU(chat);
+      const container = peekChatScopedConfigContainer_ACU(chat);
       const rawSlots = container?.templateArchives;
       if (!rawSlots || typeof rawSlots !== 'object' || Array.isArray(rawSlots)) return [];
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
