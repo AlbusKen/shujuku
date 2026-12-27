@@ -48,6 +48,7 @@ async function mountAdvancedToolsSqlPanel(opts: {
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({
     isStorageRuntimeReadyForSyncRead_ACU: () => true,
     getStorageProvider,
+    getActiveStorageProvider: getStorageProvider,
     ensureStorageProviderReady_ACU: ensureStorageProviderReady,
   }));
 

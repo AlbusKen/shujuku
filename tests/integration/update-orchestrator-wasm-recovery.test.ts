@@ -1281,7 +1281,7 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
   });
 
   describe('未落盘改动 + 连续两次越界后的冷加载保护与后续恢复', () => {
-    it('存在 skipChatSave 登记且提交前写回失败时，填表连续两次越界跳过冷加载、保留未落盘改动，且下一次操作可从健康快照恢复', async () => {
+    it('存在 skipChatSave 登记且写回尚未完成时，填表连续两次越界跳过冷加载、保留未落盘改动，且下一次操作可从健康快照恢复', async () => {
       let crashOnFill = false;
       let fillInsertAttempts = 0;
       const rt1 = await createWrappedRealRuntime({
@@ -1325,10 +1325,8 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
       expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: h.chatFileIdentifier, isolationKey: h.isolationKey })).toBe(true);
       expect(h.persistCalls).toHaveLength(0);
 
-      // 2. 模拟提交前写回聊天失败，登记保留
-      registerRuntimeOnlyPendingFlusher_ACU(async () => {
-        throw new Error('flush_to_chat_failed');
-      });
+      // 2. 模拟提交前没有可落盘结果，保留登记，确保实际触发连续越界而非提前停止填表
+      registerRuntimeOnlyPendingFlusher_ACU(async () => ({ flushed: false, sheetKeys: [] }));
 
       const loadOrCreateBefore = h.loadOrCreate.mock.calls.length;
       const mergeAllBefore = h.mergeAll.mock.calls.length;
@@ -1413,9 +1411,7 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
         mapValue: ({ mutationResult }) => mutationResult.changes,
       });
       expect(skipSaveResult.success).toBe(true);
-      registerRuntimeOnlyPendingFlusher_ACU(async () => {
-        throw new Error('flush_failed_empty_chat');
-      });
+      registerRuntimeOnlyPendingFlusher_ACU(async () => ({ flushed: false, sheetKeys: [] }));
 
       const loadOrCreateBefore = h.loadOrCreate.mock.calls.length;
       const mergeAllBefore = h.mergeAll.mock.calls.length;
@@ -1448,7 +1444,7 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
       expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBefore);
     });
 
-    it('无未落盘登记时持续越界仍触发原有重载，有未落盘登记但非越界失败（persist 拒绝）也仍触发原有重载', async () => {
+    it('无未落盘登记时持续越界仍触发原有重载，有未落盘登记且写回异常时停止填表，拒绝冷加载', async () => {
       // 1. 无未落盘登记 + 持续越界：现有重载行为不变（loadOrCreate 被重载触发一次）
       const rt1 = await createWrappedRealRuntime({
         onRun: (sql) => {
@@ -1481,7 +1477,7 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
       expect(noPendingRes.error).not.toContain('已停止重新载入以免覆盖');
       expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBeforeNoPending + 1);
 
-      // 2. 有未落盘登记，但失败与越界无关（persist 保存失败）：现有重载行为不变
+      // 2. 有未落盘登记，写回失败时不再使用旧聊天继续填表
       markRuntimeOnlyPendingSheets_ACU(
         { chatKey: h.chatFileIdentifier, isolationKey: h.isolationKey },
         { all: false, sheetKeys: ['sheet_items'] },
@@ -1507,7 +1503,10 @@ describe('填表主流程 SQLite wasm 越界恢复集成测试（真实 SqlTable
       );
       expect(persistFailRes.success).toBe(false);
       expect(persistFailRes.error).not.toContain('已停止重新载入以免覆盖');
-      expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBeforePersistFail + 1);
+      expect(persistFailRes.error).toContain('flush_failed_before_persist_error');
+      expect(h.loadOrCreate.mock.calls.length).toBe(loadOrCreateBeforePersistFail);
+      expect(h.persistTables).not.toHaveBeenCalled();
+      expect(hasRuntimeOnlyPendingSheets_ACU({ chatKey: h.chatFileIdentifier, isolationKey: h.isolationKey })).toBe(true);
     });
   });
 });

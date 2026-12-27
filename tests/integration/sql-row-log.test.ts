@@ -38,6 +38,7 @@ import { applyParameterizedSqlMutationToTableDataSnapshot_ACU, applySqlEditsToTa
 import { createTableCrudApi } from '../../src/presentation/bootstrap/api-groups/table-crud-api';
 import { createSqlApi } from '../../src/presentation/bootstrap/api-groups/sql-api';
 import { useSqlConsole } from '../../src/presentation-v2/composables/useSqlConsole';
+import { readRuntimeOnlyPendingSheets_ACU } from '../../src/service/table/runtime-only-pending-state';
 import { SyncBridge } from '../../src/data/sqlite/sync-bridge';
 import { assertCurrentSqlWriteProvider_ACU } from '../../src/service/table/table-update-commit';
 
@@ -84,7 +85,7 @@ async function open(storageMode: 'native' | 'sqlite', legacy = false, initial = 
   host.disk = JSON.stringify(host.chat);
   host.save.mockClear();
 }
-afterEach(() => { disposeStorageProvider(); clearLiveReplayCache_ACU(); });
+afterEach(() => { vi.restoreAllMocks(); disposeStorageProvider(); clearLiveReplayCache_ACU(); });
 
 async function expectColdReplay() {
   const display = structuredClone(currentJsonTableData_ACU);
@@ -660,4 +661,229 @@ it('快照与参数化入口共用分句，保留字面量和包装内的注释�
   expect(snapshot.operations).toEqual([upsert(value)]);
   const parameterized = await applyParameterizedSqlMutationToTableDataSnapshot_ACU(text, [], data() as any);
   expect(parameterized.operations).toEqual(snapshot.operations);
+});
+
+// N1V3：使用真实 SQLite、保存入口和冷回放，只在宿主/恢复边界注入错误。
+const rejectedUpdate = "UPDATE alpha SET value='rejected'";
+const rejectedBeta = 'UPDATE beta SET value=99 WHERE row_id=1';
+const skipAlpha = () => sql.executeSqlBatch({ sql: pending, skipNotify: true, skipChatSave: true });
+const pendingSheets = () => readRuntimeOnlyPendingSheets_ACU({ chatKey: host.id, isolationKey: '' });
+
+function fillSql(tableEditText: string, targetSheetKeys: string[], signal?: AbortSignal) {
+  const baseSnapshot = structuredClone(currentJsonTableData_ACU)!;
+  return applyUnifiedGroupFillResponses_ACU([{
+    success: true, attempt: 1, tableEditText, aiResponse: `<tableEdit>${tableEditText}</tableEdit>`,
+    job: { groupKey: 'a', groupId: 1, batchNumber: 1, saveTargetIndex: 1, targetSheetKeys,
+      updateMode: 'auto_standard', messagesForContext: [], baseSnapshot, isImportMode: false },
+  }] as any, baseSnapshot, { saveTargetIndex: 1, updateMode: 'auto_standard', isImportMode: false, signal });
+}
+
+it.each(['＊／', '*／', '＊/', 'plain'])('R3 SQLite block control %s', async marker => {
+  await open('sqlite');
+  const engine = (await ensureStorageProviderReady_ACU() as any).engine;
+  const text = `UPDATE alpha SET value='safe' /* note ${marker} ; DROP TABLE beta; -- */`;
+  engine.run('BEGIN');
+  let reference: string[];
+  try {
+    engine.run(text);
+    reference = engine.getTableNames();
+    expect(reference).toContain('beta');
+    expect(engine.query('SELECT value FROM alpha').values).toEqual([['safe']]);
+  } finally { engine.run('ROLLBACK'); }
+  expect((await execute(text)).errors).toEqual([]);
+  expect((await ensureStorageProviderReady_ACU() as any).engine.getTableNames()).toEqual(reference);
+  const replay = await expectColdReplay();
+  expect(replay.sheet_alpha.content[1][1]).toBe('safe');
+  expect(replay.sheet_beta.content).toEqual(data().sheet_beta.content);
+});
+
+it.each(['batch', 'mutation', 'console'])('R3 fullwidth in ASCII comment %s', async path => {
+  await open('sqlite');
+  expect(await writeSql(path, "UPDATE alpha SET value='safe' /* 注释内 ＊／ ; DROP TABLE beta; -- */")).toEqual([]);
+  expect((await ensureStorageProviderReady_ACU() as any).engine.getTableNames()).toContain('beta');
+  expect((await expectColdReplay()).sheet_beta.content).toEqual(data().sheet_beta.content);
+});
+
+it('R3 全角块注释两端统一为 ASCII，后续语句正常执行', async () => {
+  await open('sqlite');
+  expect((await execute("UPDATE alpha SET value='a' ／＊ ; DROP TABLE beta; ＊／; UPDATE alpha SET value='b'")).errors).toEqual([]);
+  const replay = await expectColdReplay();
+  expect(replay.sheet_alpha.content[1][1]).toBe('b');
+  expect(replay.sheet_beta.content).toEqual(data().sheet_beta.content);
+});
+
+async function expectCleanNextReplace() {
+  const physical = (await ensureStorageProviderReady_ACU()).getCurrentDataStrict_ACU!();
+  expect.soft(physical.sheet_alpha.content[1][1]).toBe('old');
+  expect.soft(physical.sheet_beta).toBeDefined();
+  expect((await execute(create('delta'))).errors).toEqual([]);
+  expect(currentJsonTableData_ACU?.sheet_delta).toBeDefined();
+  expect(currentJsonTableData_ACU?.sheet_alpha.content[1][1]).toBe('old');
+  expect(currentJsonTableData_ACU?.sheet_beta?.content).toEqual(data().sheet_beta.content);
+  await checkColdDdl();
+}
+
+describe.each(['DROP TABLE beta', rejectedUpdate])('R3 保存失败 %s', text => {
+  it.each(['false', 'throw', 'bridge'])('restore %s', async mode => {
+    await open('sqlite');
+    const provider = await ensureStorageProviderReady_ACU();
+    const restore = vi.spyOn(provider, 'replaceAllData');
+    host.save.mockImplementationOnce(async () => {
+      if (mode === 'false') restore.mockResolvedValueOnce({ success: false, error: 'restore failed', modifiedKeys: [], appliedEdits: 0 });
+      if (mode === 'throw') restore.mockRejectedValueOnce(new Error('restore threw'));
+      if (mode === 'bridge') vi.spyOn(SyncBridge.prototype, 'loadFromTableData').mockImplementationOnce(() => { throw new Error('restore bridge failed'); });
+      throw new Error('save failed');
+    });
+    const result = await execute(text);
+    expect(restore).toHaveBeenCalledOnce();
+    restore.mockRestore();
+    expect(result.success).toBe(false);
+    expect(host.save).toHaveBeenCalledOnce();
+    expect(entries(host.disk)).toEqual([]);
+    expect(entries(JSON.stringify(host.chat))).toEqual([]);
+    expect.soft(provider.isReady()).toBe(false);
+    await expectCleanNextReplace();
+  });
+
+  it.each(['scope changed', 'array changed', 'clean chat after host switch'])('%s', async mode => {
+    await open('sqlite');
+    const gateway = await vi.importActual<typeof import('../../src/data/gateways/chat-gateway')>('../../src/data/gateways/chat-gateway');
+    const initialId = host.id, original = host.disk, originalChat = host.chat;
+    const provider = await ensureStorageProviderReady_ACU();
+    const restore = vi.spyOn(provider, 'replaceAllData');
+    const real = mode === 'clean chat after host switch';
+    if (real) host.save.mockImplementationOnce(() => gateway.saveChatToHostCoalesced_ACU());
+    host.save.mockImplementationOnce(async () => {
+      if (mode !== 'array changed') host.id = crypto.randomUUID();
+      if (real) host.chat = [{ is_user: false, mes: 'other chat' }];
+      if (mode === 'array changed') host.chat = JSON.parse(host.disk);
+      throw new Error('chat switched');
+    });
+    const result = await execute(text);
+    host.id = initialId;
+    host.chat = real ? JSON.parse(host.disk) : originalChat;
+    if (real) clearLiveReplayCache_ACU();
+    expect(result.success).toBe(false);
+    expect(host.save).toHaveBeenCalledTimes(real ? 2 : 1);
+    expect(restore).not.toHaveBeenCalled();
+    expect(host.disk).toBe(original);
+    expect.soft(entries(JSON.stringify(host.chat))).toEqual([]);
+    expect.soft(provider.isReady()).toBe(false);
+    if (real) host.save.mockImplementationOnce(() => gateway.saveChatToHostCoalesced_ACU());
+    await expectCleanNextReplace();
+  });
+});
+
+it.each(['AI', 'AI-signal', 'actual gateway', 'external'])('R3 prior unrelated change %s', async mode => {
+  await open('sqlite');
+  const provider = await ensureStorageProviderReady_ACU();
+  expect((await skipAlpha()).errors).toEqual([]);
+  expect(host.save).not.toHaveBeenCalled();
+  const gateway = await vi.importActual<typeof import('../../src/data/gateways/chat-gateway')>('../../src/data/gateways/chat-gateway');
+  const real = () => gateway.saveChatToHostCoalesced_ACU();
+  if (mode === 'actual gateway') host.save.mockImplementationOnce(real);
+  host.save.mockRejectedValueOnce(new Error('flush rejected'));
+  if (mode === 'external') host.save.mockRejectedValueOnce(new Error('write rejected'));
+  const result = mode === 'external' ? await execute(rejectedBeta)
+    : await fillSql(rejectedBeta, ['sheet_beta'], mode === 'AI-signal' ? new AbortController().signal : undefined);
+  expect.soft(result.success).toBe(false);
+  if (mode !== 'external') expect.soft(result.error).toContain('flush rejected');
+  expect.soft(host.save).toHaveBeenCalledTimes(mode === 'AI' || mode === 'AI-signal' ? 1 : 2);
+  expect.soft(entries(host.disk)).toEqual([]);
+  expect.soft(entries(JSON.stringify(host.chat))).toEqual([]);
+  expect.soft(pendingSheets()).not.toBeNull();
+  const physical = provider.getCurrentDataStrict_ACU!();
+  expect.soft(physical.sheet_alpha.content[1][1]).toBe('pending');
+  expect.soft(physical.sheet_beta.content.find((row: any) => row[0] === '1')[1]).toBe('42');
+  if (mode === 'actual gateway') host.save.mockImplementationOnce(real);
+  expect(await writeSql('mutation', 'UPDATE beta SET value=56 WHERE row_id=2')).toEqual([]);
+  const replay = await expectColdReplay();
+  expect(replay.sheet_alpha.content[1][1]).toBe('pending');
+  expect(replay.sheet_beta.content).toEqual([['row_id', 'value'], ['2', '56'], ['1', '42']]);
+});
+
+it.each(['false', 'throw', 'bridge'])('R3 restore pending %s：保留登记和显示，拒绝冷加载及后续写入', async mode => {
+  await open('sqlite');
+  const provider = await ensureStorageProviderReady_ACU();
+  expect((await skipAlpha()).errors).toEqual([]);
+  const before = structuredClone(currentJsonTableData_ACU);
+  const registered = pendingSheets();
+  expect(registered).not.toBeNull();
+  const restore = vi.spyOn(provider, 'replaceAllData');
+  host.save.mockRejectedValueOnce(new Error('flush rejected')).mockImplementationOnce(async () => {
+    if (mode === 'false') restore.mockResolvedValueOnce({ success: false, error: 'restore failed', modifiedKeys: [], appliedEdits: 0 });
+    if (mode === 'throw') restore.mockRejectedValueOnce(new Error('restore threw'));
+    if (mode === 'bridge') vi.spyOn(SyncBridge.prototype, 'loadFromTableData').mockImplementationOnce(() => { throw new Error('restore failed'); });
+    throw new Error('save rejected');
+  });
+  const result = await execute(rejectedBeta);
+  expect(restore).toHaveBeenCalledOnce();
+  restore.mockRestore();
+  expect(result.success).toBe(false);
+  expect.soft(provider.isReady()).toBe(false);
+  expect.soft(currentJsonTableData_ACU).toEqual(before);
+  const next = await execute(create('delta'));
+  expect.soft(next.success).toBe(false);
+  expect.soft(next.errors.join()).toContain('未落盘');
+  expect.soft(pendingSheets()).toEqual(registered);
+  expect.soft(currentJsonTableData_ACU).toEqual(before);
+  expect.soft(host.save).toHaveBeenCalledTimes(2);
+  expect.soft(entries(host.disk)).toEqual([]);
+  expect(entries(JSON.stringify(host.chat))).toEqual([]);
+});
+
+function numberedData() {
+  const initial = data();
+  Object.assign(initial.sheet_beta, { name: '纪要表', content: [['row_id', '编码索引', '概览'], ['1', '', '旧事']],
+    sourceData: { ddl: `CREATE TABLE chronicle ( -- 纪要表
+      row_id INTEGER PRIMARY KEY, -- 行号
+      code_index TEXT, -- 编码索引
+      summary TEXT NOT NULL -- 概览
+    );` } });
+  return initial;
+}
+
+it.each(['existing', 'first'])('R3 numbering outside target %s', async mode => {
+  const initial = numberedData();
+  await open('sqlite', false, initial);
+  if (mode === 'first') {
+    delete host.chat[0].TavernDB_ACU_IsolatedData;
+    host.disk = JSON.stringify(host.chat);
+    clearLiveReplayCache_ACU();
+  }
+  const provider = await ensureStorageProviderReady_ACU();
+  const ref = provider.getSqlDisplayData_ACU!(), pristine = structuredClone(ref);
+  const sync = vi.spyOn(provider, 'syncSheetRowsFromData_ACU');
+  const result = await fillSql("UPDATE alpha SET value='abc'", ['sheet_alpha']);
+  expect(result.success, result.error).toBe(true);
+  const live = provider.getCurrentDataStrict_ACU!();
+  const replay = await expectColdReplay();
+  expect(replay.sheet_alpha.content[1][1]).toBe('abc');
+  expect(live.sheet_beta.content).toEqual(replay.sheet_beta.content);
+  expect(ref).toEqual(pristine);
+  if (mode === 'existing') expect(live.sheet_beta.content).toEqual(initial.sheet_beta.content);
+  else {
+    expect(sync).toHaveBeenCalled();
+    expect(live.sheet_beta.content[1][1]).toBeTruthy();
+  }
+});
+
+it('R3 numbering save failure disk isolation', async () => {
+  const initial = numberedData();
+  await open('sqlite', false, initial);
+  const provider = await ensureStorageProviderReady_ACU();
+  const ref = provider.getSqlDisplayData_ACU!()!, pristine = structuredClone(ref);
+  const sync = vi.spyOn(provider, 'syncSheetRowsFromData_ACU');
+  const restore = vi.spyOn(provider, 'replaceAllData');
+  host.save.mockRejectedValueOnce(new Error('AI save failed'));
+  const ai = await fillSql("INSERT INTO chronicle(summary) VALUES ('前尘')", ['sheet_beta']);
+  expect(ai.success).toBe(false);
+  expect(sync).toHaveBeenCalledOnce();
+  expect.soft(sync.mock.calls[0][0].sheet_beta.content[1]).not.toBe(ref.sheet_beta.content[1]);
+  expect.soft(ref).toEqual(pristine);
+  expect.soft(restore.mock.calls[0]?.[0]).toBe(ref);
+  const live = (await ensureStorageProviderReady_ACU()).getCurrentDataStrict_ACU!();
+  expect(live.sheet_beta.content).toEqual(initial.sheet_beta.content);
+  expect(await writeSql('mutation', "UPDATE alpha SET value='other'")).toEqual([]);
+  expect((await expectColdReplay()).sheet_beta.content).toEqual(initial.sheet_beta.content);
 });

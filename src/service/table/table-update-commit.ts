@@ -1,6 +1,7 @@
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { TableFillTargetStaleError_ACU } from '../../data/gateways/chat-message-snapshot';
+import { getLatestAiMessageIndexFromChat_ACU } from './table-history';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import type { ITableStorageProvider, SqlMutationResult } from '../../shared/table-storage-provider';
 import { logError_ACU, logWarn_ACU } from '../../shared/utils';
@@ -255,8 +256,13 @@ function markRuntimeOnlyPendingAfterSkipChatSave_ACU(
 async function flushRuntimeOnlyPendingBeforeCommit_ACU(options: RunTableUpdateCommitOptions_ACU): Promise<void> {
   if (options.skipChatSave || options.skipRuntimeOnlyPendingFlush) return;
   try {
-    await runRegisteredRuntimeOnlyPendingFlush_ACU(resolvePendingScope_ACU(options), options.reason);
+    const result = await runRegisteredRuntimeOnlyPendingFlush_ACU(resolvePendingScope_ACU(options), options.reason);
+    if (result.error) throw new Error(result.error);
   } catch (error) {
+    // 外部操作以 live runtime 为准；填表依赖聊天基底，不能继续使用写回前的旧行。
+    if (options.source === 'auto_fill' || options.source === 'manual_fill' || options.source === 'group_fill') {
+      throw new TableUpdateCommitError_ACU(`未落盘改动写回聊天失败，已停止填表：${String(error)}`, 'precondition');
+    }
     logError_ACU(`[TableUpdateCommit] ${options.reason}: 运行时未落盘变更写回聊天失败，继续本次提交。`, error);
   }
 }
@@ -395,9 +401,10 @@ export async function runTableUpdateCommit_ACU<T>(
       return transactionContext.runCommit(async () => {
         let rollbackBeforePersist: (() => void | Promise<void>) | undefined;
         // 在提交锁内保留本次写前的显示基底引用，不能拿排队前的 workingData 或物理导出恢复。
-        const provider = !options.chatView && !options.skipChatSave && EXTERNAL_MUTATION_SOURCES_ACU.has(options.source)
+        const provider = !options.chatView && !options.skipChatSave && !options.skipRuntimeOnlyPendingFlush
           ? getActiveStorageProvider() : null;
         const before = provider?.getSqlDisplayData_ACU?.();
+        const chat = before ? getChatArray_ACU() : null;
         try {
           assertExpectedCommitScope_ACU(options, '应用前');
           requiresRuntimeReload = !options.chatView && Boolean(options.signal || options.targetSnapshot);
@@ -429,8 +436,14 @@ export async function runTableUpdateCommit_ACU<T>(
             requiresRuntimeReload = !options.chatView && !options.skipRuntimeOnlyPendingFlush;
             assertExpectedCommitScope_ACU(options, '持久化前');
             assertPersistableRowIdentities_ACU(applied.tableData, options.reason, targetSheetKeys);
+            const targetMessageIndex = persistOptions.targetMessageIndex ?? options.targetMessageIndex;
+            // 宿主切换时持久层不补偿。只撤销原消息对象上仍可确认属于本次写入的暂存帧。
+            const target = chat?.[targetMessageIndex === -1 ? getLatestAiMessageIndexFromChat_ACU(chat) : targetMessageIndex];
+            const previous = target?.TavernDB_ACU_IsolatedData;
+            const identity = target?.TavernDB_ACU_Identity;
+            const isolationKey = getCurrentIsolationKey_ACU();
             const saveResult = await persistTablesToChatMessage_ACU({
-              targetMessageIndex: persistOptions.targetMessageIndex ?? options.targetMessageIndex,
+              targetMessageIndex,
               signal: options.signal,
               targetSnapshot: options.targetSnapshot,
               ...(options.chatView ? { chatView: options.chatView } : {}),
@@ -460,6 +473,19 @@ export async function runTableUpdateCommit_ACU<T>(
               performanceParentSpanId: options.performanceParentSpanId,
               assumeCommitLock: true,
               transactionContext,
+            }).catch(error => {
+              if (target && operations?.length && (chat !== getChatArray_ACU() || !isSqliteRuntimeReadyForCurrentChat_ACU(chat!, isolationKey))) {
+                const frame = target.TavernDB_ACU_IsolatedData?.[isolationKey]?.storageFrame;
+                const last = frame?.logEntries?.at(-1);
+                if (target.TavernDB_ACU_IsolatedData !== previous && last?.source === options.source
+                  && last.commitRevision === frame.headRevision && JSON.stringify(last.operations) === JSON.stringify(operations)) {
+                  if (previous === undefined) delete target.TavernDB_ACU_IsolatedData;
+                  else target.TavernDB_ACU_IsolatedData = previous;
+                  if (identity === undefined) delete target.TavernDB_ACU_Identity;
+                  else target.TavernDB_ACU_Identity = identity;
+                }
+              }
+              throw error;
             });
             saved = saveResult.saved;
             messageIndex = saveResult.messageIndex;
@@ -502,13 +528,22 @@ export async function runTableUpdateCommit_ACU<T>(
           };
         } catch (error) {
           if (rollbackBeforePersist) await rollbackBeforePersist();
-          if (requiresRuntimeReload && before && provider?.replaceAllData) {
-            // 失败时才重建。保留先前 skipChatSave 已成功、但未写回聊天的改动。
-            requiresRuntimeReload = false;
-            assertCurrentSqlWriteProvider_ACU(provider);
-            const restored = await provider.replaceAllData(before);
-            if (!restored.success) {
-              throw new Error(`${options.reason}: ${String(error)}；SQLite 写前状态恢复失败：${restored.error}`);
+          if (requiresRuntimeReload && before && provider?.replaceAllData && !provider.hasPendingWasmCrashRecovery_ACU?.()
+            && !(error instanceof TableUpdateCommitError_ACU && error.category === 'model')) {
+            // 只在同一个活跃聊天恢复。失败实例在锁内销毁，下次 ensure 再初始化或阻止覆盖 pending。
+            try {
+              assertCurrentSqlWriteProvider_ACU(provider);
+              if (chat !== getChatArray_ACU()) throw new Error('保存期间聊天已替换');
+              _set_currentJsonTableData_ACU(cloneTableData_ACU(before));
+              const restored = await provider.replaceAllData(before);
+              if (!restored.success) throw new Error(restored.error || 'replaceAllData failed');
+              assertCurrentSqlWriteProvider_ACU(provider);
+              requiresRuntimeReload = false;
+            } catch (restoreError) {
+              provider.dispose();
+              throw new SqliteWasmRecoveryBlockedError_ACU(
+                `${options.reason}: ${String(error)}；SQLite 写前状态恢复失败：${String(restoreError)}`, restoreError,
+              );
             }
           }
           throw error;

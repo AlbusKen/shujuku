@@ -239,16 +239,13 @@ export async function ensureStorageProviderReady_ACU(
     if (activeProvider?.mode === expectedMode && activeProvider.isReady() && runtimeHealth.status === 'ready') return activeProvider;
   } else {
     if (activeProvider?.mode === expectedMode && activeProvider.isReady() && runtimeHealth.status === 'ready') return activeProvider;
-    // 同步路径遭遇 wasm 运行时崩溃后，活跃 SQLite provider 会标记待恢复态。
+    // wasm 崩溃或保存失败后无法恢复写前状态，都不能以聊天旧数据覆盖 pending。
     // 下一次操作优先触发实例级自动恢复（包含未落盘 skipChatSave 改动校验），
     // 无需刷新页面即可恢复为 ready，且绝不用聊天旧数据静默覆盖未落盘改动。
     if (
       expectedMode === 'sqlite'
       && activeProvider?.mode === 'sqlite'
       && !activeProvider.isReady()
-      && typeof activeProvider.hasPendingWasmCrashRecovery_ACU === 'function'
-      && activeProvider.hasPendingWasmCrashRecovery_ACU()
-      && typeof activeProvider.recoverFromPendingWasmCrash_ACU === 'function'
     ) {
       const lifecycleEpochBefore = runtimeLifecycleEpoch_ACU;
       const chatBefore = String(currentChatFileIdentifier_ACU || '');
@@ -261,13 +258,15 @@ export async function ensureStorageProviderReady_ACU(
         isolationKey: isoBefore,
       });
       try {
-        const recovered = await awaitStorageFlight_ACU(
-          activeProvider.recoverFromPendingWasmCrash_ACU({
-            expectedChatKey: chatBefore,
-            expectedIsolationKey: isoBefore,
-          }),
-          options,
-        );
+        const recovered = activeProvider.hasPendingWasmCrashRecovery_ACU?.()
+          && activeProvider.recoverFromPendingWasmCrash_ACU
+          && await awaitStorageFlight_ACU(
+            activeProvider.recoverFromPendingWasmCrash_ACU({
+              expectedChatKey: chatBefore,
+              expectedIsolationKey: isoBefore,
+            }),
+            options,
+          );
         if (
           recovered
           && isSameChatScope()
@@ -280,7 +279,7 @@ export async function ensureStorageProviderReady_ACU(
         }
         if (isSameChatScope() && hasUnpersistedPending()) {
           throw new SqliteWasmRecoveryBlockedError_ACU(
-            '[StorageStrategy] 存在尚未写入聊天的运行时改动，wasm 崩溃后运行时恢复未能就绪，已停止冷加载以防止聊天旧数据覆盖未落盘改动。请稍后重试当前操作；若仍失败，请刷新页面从聊天持久数据重新载入（未写入聊天的临时改动需重新执行）。',
+            '[StorageStrategy] 存在尚未写入聊天的运行时改动，SQLite 运行时未能恢复，已停止冷加载以防止聊天旧数据覆盖未落盘改动。请稍后重试当前操作；若仍失败，请刷新页面从聊天持久数据重新载入（未写入聊天的临时改动需重新执行）。',
           );
         }
       } catch (recoveryError) {

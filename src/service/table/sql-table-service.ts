@@ -3601,7 +3601,12 @@ export function splitSqlStatements(sql: string): string[] {
       current += '--' + sql.slice(body, i);
     } else if (char === '/' && structural(sql[i]) === '*') {
       const body = ++i;
-      while (i < sql.length && !(structural(sql[i]) === '*' && structural(sql[i + 1]) === '/')) i++;
+      // SQLite 不会归一化注释正文。ASCII 起始符只能由字面 */ 关闭。
+      const ascii = sql.startsWith('/*', start);
+      while (i < sql.length && !sql.startsWith('*/', i)) {
+        if (!ascii && structural(sql[i]) === '*' && structural(sql[i + 1]) === '/') break;
+        i++;
+      }
       if (i === sql.length) throw new Error('SQL 块注释未闭合。');
       current += '/*' + sql.slice(body, i) + '*/';
       i += 2;

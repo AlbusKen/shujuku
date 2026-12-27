@@ -845,14 +845,6 @@ function captureRawSqlChatKey_ACU(): string {
         : String(currentChatFileIdentifier_ACU ?? '');
 }
 
-function isCapturedSqlScopeCurrent_ACU(expectedChatKey: string, expectedIsolationKey: string): boolean {
-    const currentChatKey = captureRawSqlChatKey_ACU();
-    const currentIsolationKey = typeof getCurrentIsolationKey_ACU === 'function'
-        ? String(getCurrentIsolationKey_ACU() ?? '')
-        : '';
-    return currentChatKey === expectedChatKey && currentIsolationKey === expectedIsolationKey;
-}
-
 function classifySqlApplyCatchError_ACU(error: unknown): TableUpdateCommitErrorCategory_ACU {
     if (error instanceof SqliteWasmRecoveryAbortedError_ACU || error instanceof SqliteWasmRecoveryBlockedError_ACU) {
         return 'precondition';
@@ -1414,24 +1406,23 @@ function applyAutoNumberingWithinScopeWithBaseline_ACU(
         return { renumberedSheetKeys: [], beforeSnapshot: {} };
     }
     const view: Record<string, any> = {};
-    const before = new Map<string, string>();
     for (const sheetKey of scopeKeys) {
         if (typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) continue;
         const sheet = afterData[sheetKey];
         if (!sheet || typeof sheet !== 'object') continue;
-        view[sheetKey] = sheet;
-        before.set(sheetKey, JSON.stringify(sheet.content ?? null));
+        // SQL 结果可能复用写前快照的表和行。自动编号会原地写入，先隔离纪要/大纲行。
+        if (!isSummaryOrOutlineTable_ACU(sheet.name) || !Array.isArray(sheet.content)) continue;
+        view[sheetKey] = { ...sheet, content: sheet.content.map((row: unknown) => Array.isArray(row) ? row.slice() : row) };
     }
     applySpecialIndexSequenceToSummaryTables_ACU(view);
     const renumberedSheetKeys: string[] = [];
     const beforeSnapshot: Record<string, any> = {};
-    for (const [sheetKey, snapshot] of before) {
-        if (JSON.stringify(view[sheetKey]?.content ?? null) !== snapshot) {
+    for (const sheetKey of Object.keys(view)) {
+        const snapshot = afterData[sheetKey];
+        if (JSON.stringify(view[sheetKey].content) !== JSON.stringify(snapshot.content)) {
+            beforeSnapshot[sheetKey] = snapshot;
+            afterData[sheetKey] = view[sheetKey];
             renumberedSheetKeys.push(sheetKey);
-            beforeSnapshot[sheetKey] = {
-                ...view[sheetKey],
-                content: JSON.parse(snapshot),
-            };
         }
     }
     return { renumberedSheetKeys, beforeSnapshot };
@@ -1469,18 +1460,17 @@ function shouldDiscardUnauthorizedTableEdits_ACU(): boolean {
 /**
  * 填表基底来自聊天回放，而 SQL 却在 live runtime 上执行。外部脚本用 skipChatSave /
  * isImportMode 写入的行只存在于 runtime，必须在构建任何基底前先写回聊天，
- * 否则 AI 会把这些行当作不存在重新 INSERT。失败只记 warn，不阻断填表。
+ * 否则 AI 会把这些行当作不存在重新 INSERT。写回失败时不能用旧聊天继续构造基底。
  */
-async function flushRuntimeOnlyChangesBeforeFill_ACU(reason: string): Promise<void> {
+async function flushRuntimeOnlyChangesBeforeFill_ACU(reason: string): Promise<string | undefined> {
     try {
         const result = await flushRuntimeOnlyPendingChanges_ACU(reason);
+        if (result.error) throw new Error(result.error);
         if (result.flushed) {
             logDebug_ACU(`[${reason}] 已在填表前写回运行时未落盘变更：${result.sheetKeys.join('、')}（messageIndex=${result.messageIndex}）。`);
-        } else if (result.error) {
-            logWarn_ACU(`[${reason}] 填表前写回运行时未落盘变更失败，基底可能缺少前端写入的行：${result.error}`);
         }
     } catch (error) {
-        logWarn_ACU(`[${reason}] 填表前写回运行时未落盘变更异常，基底可能缺少前端写入的行。`, error);
+        return `未落盘改动写回聊天失败，已停止填表：${error instanceof Error ? error.message : String(error)}`;
     }
 }
 
@@ -2871,7 +2861,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             };
         }
 
-        let preserveCurrentJsonOnFailure = false;
         const requestGuard = {
             signal: options.signal,
             ...(options.chatView ? { chatView: options.chatView } : {}),
@@ -2931,13 +2920,9 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     throw error;
                 }
                 if (error instanceof SqliteWasmRecoveryAbortedError_ACU || error instanceof SqliteWasmRecoveryBlockedError_ACU) {
-                    preserveCurrentJsonOnFailure = true;
                     throw error;
                 }
                 const errorCategory = classifySqlApplyCatchError_ACU(error);
-                if (isSqliteWasmCrashError_ACU(error)) {
-                    preserveCurrentJsonOnFailure = true;
-                }
                 const rawErrorMessage = error?.message || String(error);
                 const failedGroupKey = findSqlFailureGroupKey_ACU(sqlTexts, sortedResponses, rawErrorMessage);
                 return {
@@ -3035,13 +3020,10 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         }, options.useHistoricalBoundedSql ? (baseSnapshot as TableDataObject_ACU) : undefined));
 
         if (!commitResult.success || !commitResult.value) {
-            const shouldRestoreBaseSnapshot = !options.chatView
-                && !options.useHistoricalBoundedSql
-                && !preserveCurrentJsonOnFailure
-                && commitResult.errorCategory !== 'precondition'
-                && isCapturedSqlScopeCurrent_ACU(capturedSqlChatKey, capturedSqlIsolationKey);
-            if (shouldRestoreBaseSnapshot) {
-                _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(baseSnapshot || {})) as any);
+            // 模型 SQL 在事务内被拒绝时未提交写入，仅重置预览；持久化失败由提交层恢复。
+            if (commitResult.errorCategory === 'model' && !options.chatView && !options.useHistoricalBoundedSql
+                && captureRawSqlChatKey_ACU() === capturedSqlChatKey && getCurrentIsolationKey_ACU() === capturedSqlIsolationKey) {
+                _set_currentJsonTableData_ACU(cloneTableDataSnapshot_ACU(baseSnapshot));
             }
             return {
                 success: false,
@@ -3590,7 +3572,8 @@ async function processGroupedRuntimeChunkCore_ACU(
     }
     // stage_only 只写 run 级隔离 staging，不触碰聊天；普通提交路径才需要先让聊天追上 runtime。
     if (!chatView && options.commitMode !== 'stage_only') {
-        await flushRuntimeOnlyChangesBeforeFill_ACU('processGroupedRuntimeChunk');
+        const error = await flushRuntimeOnlyChangesBeforeFill_ACU('processGroupedRuntimeChunk');
+        if (error) return { success: false, failedGroups: groups.map(group => group.key), error, committedBucketCount: 0 };
     }
 
     const executionScope = await captureFillExecutionScope_ACU({
@@ -5328,7 +5311,10 @@ export async function processUpdatesBatch_ACU(
             return { success: false, error: `迁移后存储运行时重载失败，已阻止本次填表：${reloadReason}` };
         }
     }
-    if (!chatView) await flushRuntimeOnlyChangesBeforeFill_ACU('processUpdatesBatch');
+    if (!chatView) {
+        const error = await flushRuntimeOnlyChangesBeforeFill_ACU('processUpdatesBatch');
+        if (error) return { success: false, error };
+    }
 
     if (isStopped()) return { success: false, aborted: true };
     if (!options.planManaged) _set_isAutoUpdatingCard_ACU(true);
