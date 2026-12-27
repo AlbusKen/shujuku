@@ -44,5 +44,6 @@ export const modulesCopy = {
   deskPetSubOption: {
     label: '冷笑话插播',
     description: '默认开启。桌宠空闲时会插播冷笑话。',
+    saveFailed: '冷笑话插播设置保存失败，已恢复原状态。',
   },
 } as const;

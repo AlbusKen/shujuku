@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, nextTick, type App } from 'vue';
 
 const mocks = vi.hoisted(() => ({
-  saveSettings: vi.fn(() => ({ saved: true })),
+  saveSettings: vi.fn((): { saved: boolean; warning?: string; error?: string } => ({ saved: true })),
   notifyNoticeSettingsChanged: vi.fn(),
 }));
 
@@ -443,5 +443,78 @@ describe('ModuleHubPage', () => {
     expect(modulesStore.isEnabled('agent')).toBe(true);
     expect(modulesStore.agentMismatch).toBeNull();
     expect(el.querySelector('[data-agent-mismatch-banner]')).toBeNull();
+  });
+
+  it('损坏态点击「重置模块开关为默认」保存失败时显式展示重置失败错误', async () => {
+    const { el, modulesStore } = await mountModuleHub({
+      independentModules: { schemaVersion: 99, enabled: 'broken' },
+    });
+
+    expect(el.querySelector('[data-corrupted-banner]')).not.toBeNull();
+    expect(el.querySelector('[data-module-error-banner]')).toBeNull();
+
+    mocks.saveSettings.mockReturnValueOnce({
+      saved: false,
+      warning: '写入宿主设置失败：只读模式',
+    });
+
+    const resetBtn = findButtonByText(
+      el.querySelector('[data-corrupted-banner]')!,
+      '重置模块开关为默认',
+    )!;
+    resetBtn.click();
+    await flushUi();
+
+    expect(modulesStore.corruptedError).toBeTruthy();
+    expect(el.querySelector('[data-corrupted-banner]')).not.toBeNull();
+    const errBanner = el.querySelector<HTMLElement>('[data-module-error-banner]');
+    expect(errBanner).not.toBeNull();
+    expect(errBanner!.textContent).toContain('写入宿主设置失败：只读模式');
+
+    // 再次重试保存成功时恢复默认并清除错误条
+    resetBtn.click();
+    await flushUi();
+
+    expect(modulesStore.corruptedError).toBeNull();
+    expect(el.querySelector('[data-corrupted-banner]')).toBeNull();
+    expect(el.querySelector('[data-module-error-banner]')).toBeNull();
+  });
+
+  it('deskPetJokesEnabled 切换保存失败时回滚状态、跳过通知同步并展示错误提示', async () => {
+    const { el, state } = await mountModuleHub();
+    delete state.settings_ACU.deskPetJokesEnabled;
+
+    const deskPetCard = getCard(el, 'deskPet')!;
+    const jokesToggle = deskPetCard.querySelector<HTMLButtonElement>(
+      'button[data-acu-toggle-key="deskPetJokesEnabled"]',
+    )!;
+    expect(jokesToggle.getAttribute('aria-checked')).toBe('true');
+
+    mocks.saveSettings.mockReturnValueOnce({
+      saved: false,
+      error: '存储空间已满',
+    });
+
+    jokesToggle.click();
+    await flushUi();
+
+    expect(
+      Object.prototype.hasOwnProperty.call(state.settings_ACU, 'deskPetJokesEnabled'),
+    ).toBe(false);
+    expect(jokesToggle.getAttribute('aria-checked')).toBe('true');
+    expect(mocks.notifyNoticeSettingsChanged).not.toHaveBeenCalled();
+
+    const errBanner = el.querySelector<HTMLElement>('[data-module-error-banner]');
+    expect(errBanner).not.toBeNull();
+    expect(errBanner!.textContent).toContain('存储空间已满');
+
+    // 保存成功时正常写入、清除错误条并通知变更
+    jokesToggle.click();
+    await flushUi();
+
+    expect(state.settings_ACU.deskPetJokesEnabled).toBe(false);
+    expect(jokesToggle.getAttribute('aria-checked')).toBe('false');
+    expect(mocks.notifyNoticeSettingsChanged).toHaveBeenCalledTimes(1);
+    expect(el.querySelector('[data-module-error-banner]')).toBeNull();
   });
 });

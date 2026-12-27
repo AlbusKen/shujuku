@@ -34,12 +34,12 @@
     </AcuInfoBanner>
 
     <AcuMessage
-      v-if="modulesStore.lastError && !isCorrupted"
+      v-if="visibleErrorMessage"
       kind="error"
       role="alert"
       data-module-error-banner
     >
-      {{ modulesStore.lastError }}
+      {{ visibleErrorMessage }}
     </AcuMessage>
 
     <AcuInfoBanner
@@ -258,6 +258,7 @@ const dialogStore = useDialogStore();
 
 const settingsTick = ref(0);
 const confirmingModuleId = ref<IndependentModuleId_ACU | null>(null);
+const localError = ref<string | null>(null);
 
 const addonModules = computed(() =>
   INDEPENDENT_MODULE_REGISTRY.filter((item) => item.category === 'addon'),
@@ -268,6 +269,17 @@ const advancedModules = computed(() =>
 
 const isCorrupted = computed(() => Boolean(modulesStore.corruptedError));
 const isBusy = computed(() => modulesStore.busyModuleId !== null);
+
+const visibleErrorMessage = computed(() => {
+  if (localError.value) return localError.value;
+  if (
+    modulesStore.lastError &&
+    modulesStore.lastError !== modulesStore.corruptedError
+  ) {
+    return modulesStore.lastError;
+  }
+  return null;
+});
 
 const deskPetJokesEnabled = computed(() => {
   void settingsTick.value;
@@ -328,6 +340,7 @@ async function onToggleModule(
     }
   }
 
+  localError.value = null;
   await modulesStore.setModuleEnabled(meta.id, nextEnabled);
 }
 
@@ -338,25 +351,54 @@ function goToModulePage(pageId: string): void {
 function onToggleDeskPetJokes(nextEnabled: boolean): void {
   if (isCorrupted.value || isBusy.value) return;
   if (!settings_ACU) return;
-  settings_ACU.deskPetJokesEnabled = Boolean(nextEnabled);
-  saveSettings_ACU();
+
+  const target = settings_ACU as Record<string, unknown>;
+  const hadField = Object.prototype.hasOwnProperty.call(
+    target,
+    'deskPetJokesEnabled',
+  );
+  const prevValue = target.deskPetJokesEnabled;
+
+  localError.value = null;
+  target.deskPetJokesEnabled = Boolean(nextEnabled);
+  const saveResult = saveSettings_ACU();
+  if (saveResult?.saved === false) {
+    if (hadField) {
+      target.deskPetJokesEnabled = prevValue;
+    } else {
+      delete target.deskPetJokesEnabled;
+    }
+    localError.value =
+      saveResult.warning ||
+      saveResult.error ||
+      modulesCopy.deskPetSubOption.saveFailed;
+    settingsTick.value += 1;
+    return;
+  }
+
   notifyNoticeSettingsChanged_ACU();
   settingsTick.value += 1;
 }
 
 function onResetCorrupted(): void {
   if (isBusy.value) return;
-  modulesStore.resetCorrupted();
+  localError.value = null;
+  const res = modulesStore.resetCorrupted();
+  if (!res.ok && res.error && res.error === modulesStore.corruptedError) {
+    localError.value = res.error;
+  }
   settingsTick.value += 1;
 }
 
 async function onEnableAgentFromMismatch(): Promise<void> {
   if (isCorrupted.value || isBusy.value) return;
+  localError.value = null;
   await modulesStore.setModuleEnabled('agent', true);
 }
 
 async function onRestoreMismatchedWorldbook(): Promise<void> {
   if (isCorrupted.value || isBusy.value) return;
+  localError.value = null;
   await modulesStore.restoreMismatchedAgentWorldbook();
 }
 
