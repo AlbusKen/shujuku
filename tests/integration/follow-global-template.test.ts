@@ -18,7 +18,9 @@ import { applyTemplateSnapshotToScope_ACU, followGlobalTemplateForCurrentChat_AC
 import { getEffectiveGlobalTemplateForChat_ACU } from '../../src/service/template/chat-scope/chat-scope-global-template';
 import { doesGlobalTemplateSwitchAffectCurrentChat_ACU, getActiveTemplatePresetMeta_ACU, getDefaultTemplateSnapshot_ACU, resolveActiveTemplatePresetName_ACU } from '../../src/service/template/template-preset-service';
 import { importTableJsonThroughCommit_ACU } from '../../src/service/table/table-import-service';
+import { loadPresetAndCleanCharacterData_ACU } from '../../src/service/runtime/plot-runtime/plot-history-preset';
 import {
+  setCurrentChatPlotScopeState_ACU,
   ensureChatSheetGuideSeeded_ACU, getChatSheetGuideDataForIsolationKey_ACU, getCurrentChatTemplateScopeState_ACU,
   listChatTemplateArchiveEntries_ACU,
   getSortedSheetKeys_ACU, getTemplateSheetKeys_ACU, migrateLegacyTemplateScopeForCurrentChat_ACU, setChatSheetGuideDataForIsolationKey_ACU,
@@ -758,6 +760,46 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     expect(keys(runtime.currentJsonTableData_ACU)).toEqual([key, added]);
     expect(getChatSheetGuideDataForIsolationKey_ACU('')?.[added].name).toBe('新表');
     expect(tag.storageFrame.logEntries[0].operations[2].sheet.name).toBe('B');
+  });
+
+  it('P2R6 打开首楼旧 preset_link 只加载剧情预设，显式修改后冷启动恢复聊天剧情', async () => {
+    await init();
+    expect(upsertTemplatePreset_ACU('Previous', host.template)).toBe(true);
+    host.chat[0][CHAT_SCOPED_CONFIG_FIELD_ACU] = {
+      version: 1, template: { '': { mode: 'preset_link', presetName: 'Previous' } },
+    };
+    const preset = { name: '全局剧情', finalSystemDirective: '推进主线', recallCount: 7 };
+    const previous = runtime.settings_ACU.plotSettings;
+    const initial = { lastUsedPresetName: preset.name, promptPresets: [preset] };
+    const updateChatMetadata = vi.fn();
+    const api = Object.assign(SillyTavern_API_ACU!, { chatMetadata: {}, updateChatMetadata });
+    try {
+      runtime.settings_ACU.plotSettings = structuredClone(initial);
+      expect(reload()).toBe('chat_override');
+      await loadProvider();
+      expect(updateChatMetadata).not.toHaveBeenCalled();
+      await loadPresetAndCleanCharacterData_ACU();
+      expect(runtime.settings_ACU.plotSettings).toMatchObject({ finalSystemDirective: '推进主线', recallCount: 7 });
+      expect.soft(updateChatMetadata).not.toHaveBeenCalled();
+      expect.soft(api.chatMetadata).toEqual({});
+
+      const snapshot = { finalSystemDirective: '推进支线', recallCount: 3 };
+      setCurrentChatPlotScopeState_ACU({ mode: 'chat_override', snapshot });
+      const saved = updateChatMetadata.mock.lastCall?.[0];
+      expect(saved).toMatchObject({ [CHAT_SCOPED_CONFIG_FIELD_ACU]: { plot: { snapshot } } });
+
+      disposeStorageProvider();
+      runtime.settings_ACU.plotSettings = structuredClone(initial);
+      api.chatMetadata = JSON.parse(JSON.stringify(saved));
+      expect(reload()).toBe('chat_override');
+      await loadProvider();
+      await loadPresetAndCleanCharacterData_ACU();
+      expect(runtime.settings_ACU.plotSettings).toMatchObject(snapshot);
+    } finally {
+      runtime.settings_ACU.plotSettings = previous;
+      Reflect.deleteProperty(api, 'chatMetadata');
+      Reflect.deleteProperty(api, 'updateChatMetadata');
+    }
   });
 
   it('P2R5 Vue 模板面板刷新首楼旧 preset_link：显示历史但不迁移到聊天元数据', async () => {
