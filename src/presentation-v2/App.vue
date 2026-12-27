@@ -169,7 +169,7 @@ import { useRootShellStore } from "./stores/root-shell-store";
 import { scheduleRouterBootComplete_ACU, useRouterStore } from "./stores/router-store";
 import { isCustomThemeId, useThemeStore } from "./stores/theme-store";
 import { useToastStore } from "./stores/toast-store";
-import { useUiModeStore } from "./stores/ui-mode-store";
+import { useIndependentModulesStore } from "./stores/independent-modules-store";
 import { useVisualizerStore } from "./stores/visualizer-store";
 import VisualizerSurface from "./surfaces/visualizer/VisualizerSurface.vue";
 import type { AcuV2ThemeId } from "./theme/theme-types";
@@ -189,7 +189,7 @@ const dialogStore = useDialogStore();
 const appearanceStore = useAppearanceStore();
 const themeStore = useThemeStore();
 const toastStore = useToastStore();
-const uiMode = useUiModeStore();
+const independentModules = useIndependentModulesStore();
 const visualizer = useVisualizerStore();
 const settingsPersistence = useSettingsPersistence();
 const settingsRescue = useSettingsRescue();
@@ -396,7 +396,7 @@ onMounted(() => {
   const generation = router.bootGeneration;
   scheduleRouterBootComplete_ACU(() => router.markBootComplete(generation));
 });
-watch(() => uiMode.mode, () => router.ensureActiveVisible());
+watch(() => independentModules.enabled, () => router.ensureActiveVisible(), { deep: true });
 
 function openMobileNav(): void {
   clearMobileNavCloseTimer();

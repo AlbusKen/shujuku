@@ -1,42 +1,38 @@
 /**
- * router-store — 一级页路由（D18 / P0-3 / P0-6）
+ * router-store — 一级页路由（两段式导航 + 独立模块可见性）
  *
  * 设计要点：
  * - 不引 vue-router；activePageId 直接驱动主区 <component :is>
- * - sidebar 数据驱动：`visiblePages` 按可见性过滤注册表
- * - P0-6：activePageId 持久化到 acu_v2_ui_state.router；关闭后再开保留页面
- *   抽屉 / 滚动是页面内部状态，不在路由层处理（关闭/重开不持久化）
+ * - sidebar 数据驱动：`visiblePages` 由 `useIndependentModulesStore().isEnabled(page.moduleId)` 决定
+ * - 默认首页恒为 `'dashboard'`
+ * - activePageId 持久化到 acu_v2_ui_state.router；关闭后再开保留页面
  * - 崩溃哨兵：即将渲染一页时写入 bootPending=true；首帧绘制完成后清掉。
- *   下次启动若仍为 true，视为上次卡死，回退到默认可见页，避免重页死循环。
  */
 import { defineStore } from 'pinia';
 import { logWarn_ACU } from '../../shared/utils';
 import {
+  ACU_V2_DEFAULT_PAGE_ID,
   ACU_V2_FILL_MODE_PAGE_ID,
   ACU_V2_FORM_FILL_PAGE_ID,
-  ACU_V2_DEFAULT_PAGE_ID,
   ACU_V2_PAGE_REGISTRY,
-  FEATURE_GATE_CONTENT_REPLACE,
-  FEATURE_GATE_CONTINUATION,
-  FEATURE_GATE_WORLD_SIMULATION,
-  FEATURE_GATE_IMPORT,
 } from '../router/page-registry';
 import type { AcuV2Page, AcuV2PageGroup } from '../router/page-types';
 import { ACU_V2_PAGE_GROUPS } from '../router/page-types';
+import { useIndependentModulesStore } from './independent-modules-store';
 import { readSection, writeSection } from './persistence';
-import { settings_ACU } from '../../service/runtime/state-manager';
-import { ACU_UI_TIER_RANK, useUiModeStore } from './ui-mode-store';
-import { setContentReplaceEnabledBySettings, syncContentReplaceAvailability } from './content-replace-gate';
 
 const SECTION_KEY = 'router';
 const LEGACY_PAGE_ID_ALIASES: Record<string, string> = {
   'basic-config': ACU_V2_FORM_FILL_PAGE_ID,
-  // 交火模式独立页已退役，全部参数并入填表工作台的交火模式分支。
-  'vector-index': ACU_V2_FILL_MODE_PAGE_ID,
   // 填表规则已并入填表工作台。
   'table': ACU_V2_FORM_FILL_PAGE_ID,
-  'sql-console': 'advanced-tools',
-  'log-viewer': 'advanced-tools',
+  // 交火模式独立页已退役，全部参数并入填表与召回。
+  'vector-index': ACU_V2_FILL_MODE_PAGE_ID,
+  // 剧情推进已并入填表与召回。
+  'plot': ACU_V2_FILL_MODE_PAGE_ID,
+  // 高级工具与旧日志页统一映射到运行日志页。
+  'advanced-tools': 'logs',
+  'log-viewer': 'logs',
 };
 
 interface PersistedRouter {
@@ -47,9 +43,6 @@ interface PersistedRouter {
 
 interface RouterState {
   activePageId: string;
-  isSqliteMode: boolean;
-  /** D7 / 4.1 中"默认隐藏 / 受控开启"feature gate 的开关表。 */
-  featureGates: Record<string, boolean>;
   /** 内存代次：过期的 rAF complete 不得清掉后一页的哨兵。 */
   bootGeneration: number;
 }
@@ -64,20 +57,17 @@ function isKnownPage(id: unknown): id is string {
   return Boolean(normalized && ACU_V2_PAGE_REGISTRY.some(p => p.id === normalized));
 }
 
-function readInitialFeatureGates(): Record<string, boolean> {
-  return {
-    [FEATURE_GATE_CONTENT_REPLACE]: syncContentReplaceAvailability(),
-    [FEATURE_GATE_CONTINUATION]: settings_ACU?.continuationPageEnabled !== false,
-    [FEATURE_GATE_WORLD_SIMULATION]: settings_ACU?.worldSimulationPageEnabled === true,
-    [FEATURE_GATE_IMPORT]: settings_ACU?.externalImportPageEnabled !== false,
-  };
+function isPageVisible(page: AcuV2Page): boolean {
+  if (page.moduleId && !useIndependentModulesStore().isEnabled(page.moduleId)) return false;
+  if (page.visibleWhen && !page.visibleWhen()) return false;
+  return true;
 }
 
-function readInitialSqliteMode(): boolean {
-  return settings_ACU?.storageMode === 'sqlite';
+function defaultVisiblePageId(): string {
+  return ACU_V2_DEFAULT_PAGE_ID;
 }
 
-function readInitialActiveId(featureGates: Record<string, boolean>, isSqliteMode: boolean): string {
+function readInitialActiveId(): string {
   const persisted = readSection<PersistedRouter>(SECTION_KEY);
   if (persisted?.bootPending === true) {
     logWarn_ACU('[ACU-V2] previous page paint did not complete; falling back to the default page.');
@@ -86,13 +76,7 @@ function readInitialActiveId(featureGates: Record<string, boolean>, isSqliteMode
   if (persisted && isKnownPage(persisted.activePageId)) {
     const activePageId = normalizePageId(persisted.activePageId) || persisted.activePageId;
     const page = ACU_V2_PAGE_REGISTRY.find(p => p.id === activePageId);
-    const initialState: RouterState = {
-      activePageId,
-      isSqliteMode,
-      featureGates,
-      bootGeneration: 0,
-    };
-    if (page && isPageVisible(page, initialState)) return activePageId;
+    if (page && isPageVisible(page)) return activePageId;
   }
   return defaultVisiblePageId();
 }
@@ -101,45 +85,25 @@ function persistRouterArmed_ACU(activePageId: string): void {
   writeSection(SECTION_KEY, { activePageId, bootPending: true } satisfies PersistedRouter);
 }
 
-function isPageVisible(page: AcuV2Page, state: RouterState): boolean {
-  const uiTier = useUiModeStore().tier;
-  if (page.minUiTier && ACU_UI_TIER_RANK[uiTier] < ACU_UI_TIER_RANK[page.minUiTier]) return false;
-  if (page.requiresSqlite && !state.isSqliteMode) return false;
-  if (page.featureGate && !state.featureGates[page.featureGate]) return false;
-  if (page.visibleWhen && !page.visibleWhen()) return false;
-  return true;
-}
-
-function defaultVisiblePageId(): string {
-  return useUiModeStore().isBasicMode ? ACU_V2_FORM_FILL_PAGE_ID : ACU_V2_DEFAULT_PAGE_ID;
-}
-
 export const useRouterStore = defineStore('acu-v2-router', {
   state: (): RouterState => {
-    const featureGates = readInitialFeatureGates();
-    const isSqliteMode = readInitialSqliteMode();
-    const activePageId = readInitialActiveId(featureGates, isSqliteMode);
+    const activePageId = readInitialActiveId();
     persistRouterArmed_ACU(activePageId);
     return {
       activePageId,
-      isSqliteMode,
-      featureGates,
       bootGeneration: 1,
     };
   },
   getters: {
     pageRegistry: (): readonly AcuV2Page[] => ACU_V2_PAGE_REGISTRY,
     groups: (): typeof ACU_V2_PAGE_GROUPS => ACU_V2_PAGE_GROUPS,
-    visiblePages(state): AcuV2Page[] {
-      return ACU_V2_PAGE_REGISTRY.filter(p => isPageVisible(p, state));
+    visiblePages(): AcuV2Page[] {
+      return ACU_V2_PAGE_REGISTRY.filter(p => isPageVisible(p));
     },
     visiblePagesByGroup(): Record<AcuV2PageGroup, AcuV2Page[]> {
       const out: Record<AcuV2PageGroup, AcuV2Page[]> = {
-        overview: [],
-        config: [],
-        feature: [],
-        tool: [],
-        developer: [],
+        memory: [],
+        addons: [],
       };
       for (const page of this.visiblePages) {
         out[page.group].push(page);
@@ -156,32 +120,21 @@ export const useRouterStore = defineStore('acu-v2-router', {
       if (!normalizedId) return;
       const target = ACU_V2_PAGE_REGISTRY.find(p => p.id === normalizedId);
       if (!target) return;
-      // 切到当前不可见的页（如功能 gate 关闭后又试图回到对应页）
-      // 时拒绝切换，让 sidebar 保持一致状态
-      if (!isPageVisible(target, this)) return;
+      if (!isPageVisible(target)) return;
       if (this.activePageId === normalizedId) return;
       this.activePageId = normalizedId;
       this.armBootPending();
     },
-    setSqliteMode(on: boolean): void {
-      this.isSqliteMode = on;
-      this.ensureActiveVisible();
+    setSqliteMode(_on: boolean): void {
+      // 暂留轻量兼容 no-op，待任务 4 瘦身 DashboardPage.vue 时移除。
     },
-    setFeatureGate(key: string, on: boolean): void {
-      const next = key === FEATURE_GATE_CONTENT_REPLACE
-        ? setContentReplaceEnabledBySettings(on)
-        : on;
-      this.featureGates = { ...this.featureGates, [key]: next };
-      this.ensureActiveVisible();
-    },
-    syncFeatureGate(key: string, on: boolean): void {
-      this.featureGates = { ...this.featureGates, [key]: on };
-      this.ensureActiveVisible();
+    syncFeatureGate(_key: string, _on: boolean): void {
+      // 暂留轻量兼容 no-op，待任务 4 瘦身 DashboardPage.vue 时移除。
     },
     /** 当前页变成不可见时回退到默认页。 */
     ensureActiveVisible(): void {
       const current = this.activePage;
-      if (current && isPageVisible(current, this)) return;
+      if (current && isPageVisible(current)) return;
       this.activePageId = defaultVisiblePageId();
       this.armBootPending();
     },

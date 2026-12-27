@@ -345,12 +345,12 @@ describe('useDeskPetQuickActions', () => {
     scope.stop();
   });
 
-  it('打开日志切到高级工具页，打开表格编辑器走可视化入口', async () => {
+  it('打开日志切到运行日志页，打开表格编辑器走可视化入口', async () => {
     const { actions, scope, openAcuV2App, setActivePage, openVisualizerSurface_ACU } = await importQuickActions();
     actions.openLogs();
     await waitForCondition(() => setActivePage.mock.calls.length > 0, '日志页跳转');
     expect(openAcuV2App).toHaveBeenCalled();
-    expect(setActivePage).toHaveBeenCalledWith('advanced-tools');
+    expect(setActivePage).toHaveBeenCalledWith('logs');
 
     actions.openVisualizer();
     await waitForCondition(() => openVisualizerSurface_ACU.mock.calls.length > 0, '编辑器入口');

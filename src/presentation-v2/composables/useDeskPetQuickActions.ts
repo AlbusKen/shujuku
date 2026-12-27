@@ -58,7 +58,7 @@ import type {
 const CATCH_UP_TITLE = '一键追平';
 /** 与填表工作台一致的任务特征名，用于阻止并发追平。 */
 const MANUAL_CATCH_UP_FEATURE = '手动追平';
-const LOG_PAGE_ID = 'advanced-tools';
+const LOG_PAGE_ID = 'logs';
 
 /** 执行用表键：只认 runtime 真实表，模板表绝不作为追平目标。 */
 function runtimeSheetKeys(): string[] {

@@ -37,6 +37,18 @@ export function normalizeUiTier(value: unknown): AcuUiTier {
   return 'low';
 }
 
+/**
+ * readLegacyUiTierForMigration_ACU — 启动迁移一次性只读读取旧 `uiTierV2`。
+ * 缺失或非法值严格返回 `null`，避免把全新安装误判为轻量档位老用户。
+ */
+export function readLegacyUiTierForMigration_ACU(): AcuUiTier | null {
+  const persisted = readSection<PersistedTier>(TIER_SECTION_KEY);
+  if (!persisted || typeof persisted !== 'object') return null;
+  const raw = persisted.tier;
+  if (raw === 'low' || raw === 'medium' || raw === 'high') return raw;
+  return null;
+}
+
 function loadFromStorage(): AcuUiTier {
   return normalizeUiTier(readSection<PersistedTier>(TIER_SECTION_KEY)?.tier);
 }
