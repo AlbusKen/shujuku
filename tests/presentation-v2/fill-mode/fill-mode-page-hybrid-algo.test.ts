@@ -12,6 +12,32 @@ import type { HybridAlgoReadiness_ACU } from '../../../src/service/fill-mode/fil
 
 const STORAGE_KEY = 'acu_v2_ui_state';
 
+function ensureTestLocalStorage(): Storage {
+  if (typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage) {
+    return globalThis.localStorage;
+  }
+  const store = new Map<string, string>();
+  const storage: Storage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => { store.set(k, String(v)); },
+    removeItem: (k: string) => { store.delete(k); },
+    clear: () => { store.clear(); },
+    key: (i: number) => [...store.keys()][i] ?? null,
+    get length() {
+      return store.size;
+    },
+  };
+  vi.stubGlobal('localStorage', storage);
+  if (typeof window !== 'undefined') {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: storage,
+    });
+  }
+  return storage;
+}
+
 function createSettings() {
   return {
     apiMode: 'custom',
@@ -187,9 +213,8 @@ async function clickDialogButton(label: string): Promise<void> {
 }
 
 beforeEach(() => {
-  localStorage.clear();
+  ensureTestLocalStorage().clear();
   vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 afterEach(() => {

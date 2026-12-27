@@ -399,6 +399,7 @@
     </AcuPanelGrid>
 
     <FormFillVectorPanels v-if="vectorPanelMode" :mode="vectorPanelMode" />
+    <FillModePlotRecallSection v-if="showPlotRecall" />
   </section>
 </template>
 
@@ -417,10 +418,12 @@ import AcuPanelGrid from "../components/_lib/AcuPanelGrid.vue";
 import AcuPresetDropdown from "../components/_lib/AcuPresetDropdown.vue";
 import AcuSelect from "../components/_lib/AcuSelect.vue";
 import AcuToggle from "../components/_lib/AcuToggle.vue";
+import FillModePlotRecallSection from "../components/FillModePlotRecallSection.vue";
 import FormFillVectorPanels from "../components/FormFillVectorPanels.vue";
 import { useChatChangedTick, useChatMutationTick } from "../composables/useChatChangedListener";
 import { useFormFillSettings } from "../composables/useFormFillSettings";
 import { FILL_MODE_INTROS, fillModeCopy } from "../copy/fill-mode-copy";
+import { plotCopy } from "../copy/plot-copy";
 import { vectorIndexCopy } from "../copy/vector-index-copy";
 import {
   DECISION_PROTOCOL_OPTIONS,
@@ -520,6 +523,11 @@ const vectorPanelMode = computed<"vector" | "crossfire" | null>(() => {
   const mode = formFillMode.selectedMode;
   return mode === "vector" || mode === "crossfire" ? mode : null;
 });
+/** 逻辑召回与交火模式需要剧情推进召回区块。 */
+const showPlotRecall = computed(() => {
+  const mode = formFillMode.selectedMode;
+  return mode === "llm" || mode === "crossfire";
+});
 const panelNavItems = computed(() => {
   const items = [
     { id: "fill-mode-select-panel", label: fillModeCopy.nav.mode },
@@ -538,6 +546,13 @@ const panelNavItems = computed(() => {
       { id: "vector-index-status-panel", label: vectorIndexCopy.nav.status },
       { id: "vector-index-api-panel", label: vectorIndexCopy.nav.api },
       { id: "vector-index-archive-panel", label: vectorIndexCopy.nav.archive },
+    );
+  }
+  if (showPlotRecall.value) {
+    items.push(
+      { id: "plot-settings-panel", label: plotCopy.nav.settings },
+      { id: "plot-preset-panel", label: plotCopy.nav.preset },
+      { id: "fill-mode-plot-worldbook-panel", label: plotCopy.nav.worldbook },
     );
   }
   return items;

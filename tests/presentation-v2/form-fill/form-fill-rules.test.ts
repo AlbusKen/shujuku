@@ -9,6 +9,32 @@ import { readFileSync } from 'node:fs';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
 
+function ensureTestLocalStorage(): Storage {
+  if (typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage) {
+    return globalThis.localStorage;
+  }
+  const store = new Map<string, string>();
+  const storage: Storage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => { store.set(k, String(v)); },
+    removeItem: (k: string) => { store.delete(k); },
+    clear: () => { store.clear(); },
+    key: (i: number) => [...store.keys()][i] ?? null,
+    get length() {
+      return store.size;
+    },
+  };
+  vi.stubGlobal('localStorage', storage);
+  if (typeof window !== 'undefined') {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: storage,
+    });
+  }
+  return storage;
+}
+
 function createSettings() {
   return {
     autoUpdateThreshold: 3,
@@ -28,6 +54,21 @@ function createSettings() {
     storageMode: 'native',
     // 真实存量设置已由 useDashboardPage 归一化为启用，避免挂载期补写干扰保存次数断言。
     promptTemplateSettings: { enabled: true },
+    // 预置已迁移的独立模块配置，避免挂载期一次性迁移额外触发 saveSettings_ACU。
+    independentModules: {
+      schemaVersion: 1,
+      migratedFromLegacy: true,
+      enabled: {
+        agent: false,
+        continuation: false,
+        worldSimulation: false,
+        externalImport: false,
+        contentReplace: false,
+        deskPet: true,
+        sqlConsole: false,
+        developer: false,
+      },
+    },
     charCardPrompt: [
       { role: 'SYSTEM', content: '系统段', deletable: true },
       { role: 'USER', content: '主任务', mainSlot: 'A', isMain: true, deletable: false },
@@ -253,9 +294,8 @@ async function mountTablePage(opts: {
 }
 
 beforeEach(() => {
-  localStorage.clear();
+  ensureTestLocalStorage().clear();
   vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 describe('填表工作台 · 填表规则', () => {
@@ -296,6 +336,10 @@ describe('填表工作台 · 填表规则', () => {
 
   it('越权 SQL 降级开关默认开启，切换后立即保存设置', async () => {
     const { mount, settings, saveSettings } = await mountTablePage();
+    const filterHeader = document.querySelector<HTMLButtonElement>('#form-fill-filter-panel button[aria-controls="acu-form-fill-filter-rules"]')!;
+    expect(filterHeader).not.toBeNull();
+    filterHeader.click();
+    await nextTick();
     const toggle = document.querySelector<HTMLButtonElement>(
       '[data-acu-setting-key="discardUnauthorizedTableEditsEnabled"]',
     );

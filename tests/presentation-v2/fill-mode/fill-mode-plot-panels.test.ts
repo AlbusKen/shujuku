@@ -1,11 +1,37 @@
 /**
- * PlotPage 剧情推进面板集成 — LLM模型逻辑召回模式下的独立剧情推进页
+ * FillModePage 剧情推进区块集成 — LLM模型逻辑召回模式下的剧情推进设置、预设与世界书面板
  *
  * @vitest-environment jsdom
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
+
+function ensureTestLocalStorage(): Storage {
+  if (typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage) {
+    return globalThis.localStorage;
+  }
+  const store = new Map<string, string>();
+  const storage: Storage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => { store.set(k, String(v)); },
+    removeItem: (k: string) => { store.delete(k); },
+    clear: () => { store.clear(); },
+    key: (i: number) => [...store.keys()][i] ?? null,
+    get length() {
+      return store.size;
+    },
+  };
+  vi.stubGlobal('localStorage', storage);
+  if (typeof window !== 'undefined') {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: storage,
+    });
+  }
+  return storage;
+}
 
 function createSettings() {
   return {
@@ -48,7 +74,7 @@ async function mountPlotPage(opts: {
   vi.resetModules();
   document.body.innerHTML = '';
   document.head.innerHTML = '';
-  const persisted: any = { uiTierV2: { tier: opts.uiTier ?? 'high' }, router: { activePageId: 'plot' } };
+  const persisted: any = { router: { activePageId: 'fill-mode' } };
   if (opts.devOptions) persisted.devOptions = opts.devOptions;
   localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
 
@@ -112,18 +138,18 @@ async function mountPlotPage(opts: {
 }
 
 beforeEach(() => {
-  localStorage.clear();
+  ensureTestLocalStorage().clear();
   vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 describe('PlotPage', () => {
-  it('渲染主区头部与状态行，header 不再放启用 toggle', async () => {
+  it('渲染剧情推进设置、预设与世界书区块，且不再存在独立剧情推进侧栏页与死页提示', async () => {
     const { mount, settings } = await mountPlotPage({ uiTier: 'low' });
 
-    const plotEntry = document.querySelector<HTMLButtonElement>('.acu-v2-sidebar [data-page-id="plot"]');
-    expect(plotEntry?.textContent).toContain('剧情推进');
-    const page = document.querySelector('.acu-v2-plot-page');
+    expect(document.querySelector('.acu-v2-sidebar [data-page-id="plot"]')).toBeNull();
+    const fillModeEntry = document.querySelector<HTMLButtonElement>('.acu-v2-sidebar [data-page-id="fill-mode"]');
+    expect(fillModeEntry?.textContent).toContain('填表与召回');
+    const page = document.querySelector('.acu-v2-fill-mode-page');
     expect(page).not.toBeNull();
     const text = page!.textContent || '';
     expect(text).toContain('剧情推进');
@@ -171,17 +197,18 @@ describe('PlotPage', () => {
       repo.globalMeta_ACU.formFillPreferencesGlobal = { ...read.preferences, selectedMode: mode };
       modeStore.refresh();
       await nextTick();
-      expect(document.querySelector('.acu-v2-sidebar [data-page-id="plot"]')).not.toBeNull();
       expect(!!document.querySelector('#plot-preset-panel')).toBe(mode === 'llm' || mode === 'crossfire');
-      expect(!!document.querySelector('.acu-v2-plot-page__empty')).toBe(mode === 'classic' || mode === 'vector' || mode === 'hybrid_algo');
+      expect(document.querySelector('.acu-v2-plot-page__empty')).toBeNull();
     }
-    // 通过实际侧栏按钮离开并重开，验证轻量档不只是注册表中有页面。
-    document.querySelector<HTMLButtonElement>('.acu-v2-sidebar [data-page-id="fill-mode"]')!.click();
+    // 兼容别名：通过 router 导航到 'plot' 会映射到 'fill-mode'。
+    const { useRouterStore } = await import('../../../src/presentation-v2/stores/router-store');
+    const router = useRouterStore();
+    router.setActivePage('dashboard');
+    await nextTick();
+    expect(document.querySelector('.acu-v2-dashboard-page')).not.toBeNull();
+    router.setActivePage('plot');
     await nextTick();
     expect(document.querySelector('.acu-v2-fill-mode-page')).not.toBeNull();
-    document.querySelector<HTMLButtonElement>('.acu-v2-sidebar [data-page-id="plot"]')!.click();
-    await nextTick();
-    expect(document.querySelector('.acu-v2-plot-page')).not.toBeNull();
     expect(document.querySelector('#plot-preset-panel')).not.toBeNull();
 
     mount.__resetAcuV2MountForTests();
@@ -209,7 +236,7 @@ describe('PlotPage', () => {
   it('开发者选项开启时，在编辑抽屉渲染"匹配替换"字段（含 5 个数字字段）', async () => {
     const { mount } = await mountPlotPage({ devOptions: { plotAdvanced: true } });
 
-    expect(document.querySelector('.acu-v2-plot-page')!.textContent || '').not.toContain('匹配替换（进阶）');
+    expect(document.querySelector('.acu-v2-fill-mode-plot-recall')!.textContent || '').not.toContain('匹配替换（进阶）');
 
     const editButton = Array.from(document.querySelectorAll('button'))
       .find(b => b.getAttribute('title') === '编辑当前预设') as HTMLButtonElement | undefined;
@@ -375,7 +402,7 @@ describe('PlotPage', () => {
 
   it('每个 AcuPanel 都附常驻说明信息条（D22.5）', async () => {
     const { mount } = await mountPlotPage();
-    const panels = document.querySelectorAll('.acu-v2-plot-page .acu-panel');
+    const panels = document.querySelectorAll('.acu-v2-fill-mode-plot-recall .acu-panel');
     expect(panels.length).toBeGreaterThanOrEqual(2);
     panels.forEach(panel => {
       expect(panel.querySelector('.acu-panel__description-region .acu-info-banner')).not.toBeNull();
@@ -386,7 +413,7 @@ describe('PlotPage', () => {
   it('剧情推进 API 预设下拉默认空选项 = "跟随当前活动"，并列出 apiStore 预设', async () => {
     const { mount } = await mountPlotPage();
 
-    const panel = Array.from(document.querySelectorAll('.acu-v2-plot-page .acu-panel'))
+    const panel = Array.from(document.querySelectorAll('.acu-v2-fill-mode-plot-recall .acu-panel'))
       .find(p => (p.textContent || '').includes('剧情推进 API 预设'));
     expect(panel).not.toBeUndefined();
     const acuSelect = panel!.querySelector('.acu-select') as HTMLElement | null;
@@ -545,7 +572,7 @@ describe('PlotPage', () => {
   it('面板导入按钮会导入为预设并切换当前聊天使用', async () => {
     const { mount, settings } = await mountPlotPage();
 
-    const input = document.querySelector('.acu-v2-plot-page .acu-file-button__input') as HTMLInputElement | null;
+    const input = document.querySelector('.acu-v2-fill-mode-plot-recall .acu-file-button__input') as HTMLInputElement | null;
     expect(input).not.toBeNull();
     const file = new File([
       JSON.stringify([

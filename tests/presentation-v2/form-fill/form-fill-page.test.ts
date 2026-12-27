@@ -7,6 +7,32 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
 
+function ensureTestLocalStorage(): Storage {
+  if (typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage) {
+    return globalThis.localStorage;
+  }
+  const store = new Map<string, string>();
+  const storage: Storage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => { store.set(k, String(v)); },
+    removeItem: (k: string) => { store.delete(k); },
+    clear: () => { store.clear(); },
+    key: (i: number) => [...store.keys()][i] ?? null,
+    get length() {
+      return store.size;
+    },
+  };
+  vi.stubGlobal('localStorage', storage);
+  if (typeof window !== 'undefined') {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: storage,
+    });
+  }
+  return storage;
+}
+
 function createSettings() {
   return {
     autoUpdateThreshold: 3,
@@ -247,7 +273,17 @@ async function mountFormFillPage(
   }));
   vi.doMock('../../../src/service/worldbook/worldbook-service', () => ({
     getCurrentCharPrimaryLorebook_ACU: vi.fn(async () => 'CharBookFF'),
+    getCurrentCharacterWorldbookBinding_ACU: vi.fn(async () => ({
+      primary: 'CharBookFF',
+      additional: [],
+      orderedNames: ['CharBookFF'],
+      apiSource: 'getCharWorldbookNames',
+    })),
     getCharLorebooks_ACU: vi.fn(async () => ({ primary: 'CharBookFF', additional: [] })),
+  }));
+  vi.doMock('../../../src/service/agent/agent-worldbook-takeover', () => ({
+    getPlotAgentWorldbookSnapshot_ACU: () => ({ active: false, selectionSignature: '', createdAt: 0, books: {} }),
+    refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU: vi.fn(async () => ({ active: false, selectionSignature: '', createdAt: 0, books: {} })),
   }));
 
   vi.spyOn(window, 'confirm').mockReturnValue(false);
@@ -281,9 +317,8 @@ async function mountFormFillPage(
 }
 
 beforeEach(() => {
-  localStorage.clear();
+  ensureTestLocalStorage().clear();
   vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 /**
@@ -324,6 +359,19 @@ async function clickToastAction(mount: any, label: string): Promise<void> {
   const item = (await toastStoreOf(mount)).items.find(entry => entry.action?.label.includes(label));
   expect(item).toBeDefined();
   await item!.action!.onClick();
+}
+
+async function expandFilterRulesDisclosure(): Promise<HTMLElement> {
+  const filterPanel = document.getElementById('form-fill-filter-panel')!;
+  expect(filterPanel).not.toBeNull();
+  const header = filterPanel.querySelector<HTMLButtonElement>('button[aria-controls="acu-form-fill-filter-rules"]')!;
+  expect(header).not.toBeNull();
+  if (header.getAttribute('aria-expanded') !== 'true') {
+    header.click();
+    await Promise.resolve();
+    await new Promise(r => setTimeout(r, 0));
+  }
+  return filterPanel;
 }
 
 describe('FormFillPage', () => {
@@ -387,12 +435,54 @@ describe('FormFillPage', () => {
     expect(mobileNavItems).toEqual(['表格状态', '自动更新', '手动填表', '表格模板预设', '提示词', '标签筛选', '写入目标世界书', '附加世界书条目']);
     expect(document.getElementById('form-fill-update-panel')).not.toBeNull();
     expect(page!.querySelector('.acu-v2-form-fill-page__panel--manual')).not.toBeNull();
+    const filterHeader = page!.querySelector<HTMLButtonElement>('#form-fill-filter-panel button[aria-controls="acu-form-fill-filter-rules"]');
+    expect(filterHeader).not.toBeNull();
+    expect(filterHeader!.getAttribute('aria-expanded')).toBe('false');
+    expect(page!.querySelector('#acu-form-fill-filter-rules')).toBeNull();
+
+    mount.__resetAcuV2MountForTests();
+  });
+
+  it('低频过滤与提取规则默认折叠，点击展开后保留全部开关与规则列表功能', async () => {
+    const { mount, settings, saveSettings } = await mountFormFillPage(createSettings(), 'form-fill');
+
+    const filterPanel = document.getElementById('form-fill-filter-panel')!;
+    const header = filterPanel.querySelector<HTMLButtonElement>('button[aria-controls="acu-form-fill-filter-rules"]')!;
+    expect(header).not.toBeNull();
+    expect(header.getAttribute('aria-expanded')).toBe('false');
+    expect(filterPanel.querySelector('button[data-acu-setting-key="discardUnauthorizedTableEditsEnabled"]')).toBeNull();
+    expect(filterPanel.querySelector('button[data-acu-setting-key="tableEditLastPairOnly"]')).toBeNull();
+    expect(filterPanel.querySelectorAll('.acu-rule-pair-list')).toHaveLength(0);
+
+    header.click();
+    await Promise.resolve();
+    await new Promise(r => setTimeout(r, 0));
+
+    expect(header.getAttribute('aria-expanded')).toBe('true');
+    const discardToggle = filterPanel.querySelector<HTMLButtonElement>('button[data-acu-setting-key="discardUnauthorizedTableEditsEnabled"]')!;
+    const lastPairToggle = filterPanel.querySelector<HTMLButtonElement>('button[data-acu-setting-key="tableEditLastPairOnly"]')!;
+    expect(discardToggle).not.toBeNull();
+    expect(lastPairToggle).not.toBeNull();
+    expect(filterPanel.querySelectorAll('.acu-rule-pair-list')).toHaveLength(2);
+    expect(filterPanel.textContent || '').toContain('提取规则');
+    expect(filterPanel.textContent || '').toContain('排除规则');
+
+    discardToggle.click();
+    await Promise.resolve();
+    expect(settings.discardUnauthorizedTableEditsEnabled).toBe(false);
+    expect(saveSettings).toHaveBeenCalled();
+
+    header.click();
+    await Promise.resolve();
+    await new Promise(r => setTimeout(r, 0));
+    expect(header.getAttribute('aria-expanded')).toBe('false');
 
     mount.__resetAcuV2MountForTests();
   });
 
   it('标签筛选里的 tableEdit 解析开关会保存设置', async () => {
     const { mount, settings, saveSettings } = await mountFormFillPage(createSettings(), 'form-fill');
+    await expandFilterRulesDisclosure();
 
     const toggle = document.querySelector(
       'button[data-acu-setting-key="tableEditLastPairOnly"]',
@@ -596,6 +686,7 @@ describe('FormFillPage', () => {
 
   it('打开提示词抽屉时不显示其他面板的保存消息', async () => {
     const { mount } = await mountFormFillPage(createSettings(), 'form-fill');
+    await expandFilterRulesDisclosure();
 
     const toggle = document.querySelector(
       'button[data-acu-setting-key="tableEditLastPairOnly"]',
@@ -617,9 +708,8 @@ describe('FormFillPage', () => {
 
   it('添加排除规则会写入结构化规则', async () => {
     const { mount, settings, saveSettings } = await mountFormFillPage(createSettings(), 'form-fill');
+    const excludePanel = await expandFilterRulesDisclosure();
 
-    const excludePanel = Array.from(document.querySelectorAll('.acu-panel'))
-      .find(panel => (panel.textContent || '').includes('排除规则')) as HTMLElement;
     // 非空规则列表默认折叠：先展开“排除规则”再点击“添加”按钮。
     const expandHeader = Array.from(excludePanel.querySelectorAll<HTMLButtonElement>('.acu-rule-pair-list__header'))
       .find(btn => (btn.textContent || '').includes('排除规则')) as HTMLButtonElement;
@@ -1287,8 +1377,8 @@ describe('FormFillPage · 手动填表面板', () => {
       import('../../../src/shared/table-data-update-signal'),
     ]);
 
-    // useDashboardPage + useManualUpdate 各订阅一次
-    expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(2);
+    // useDashboardPage + useManualUpdate + useDeskPetQuickActions 各订阅一次
+    expect(signal.getTableDataUpdatedSubscriberCountForTests_ACU()).toBe(3);
 
     const readStatusRows = () =>
       Array.from(document.querySelectorAll<HTMLTableRowElement>('.acu-v2-form-fill-page__status-table tbody tr'))

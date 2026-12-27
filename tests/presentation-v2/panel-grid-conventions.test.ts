@@ -14,7 +14,6 @@ const panelGridPages = [
   'ImportPage.vue',
   'LogViewerPage.vue',
   'ModuleHubPage.vue',
-  'PlotPage.vue',
   'SqlConsolePage.vue',
   'WorldSimulationPage.vue',
 ];

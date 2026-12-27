@@ -231,49 +231,59 @@
           :title="formFillCopy.panels.filter.title"
           :description="formFillCopy.panels.filter.description"
         >
-          <div class="acu-v2-form-fill-page__filter">
-            <AcuFormRow
-              label="丢弃纯越权 SQL 语句"
-              hint="默认开启。AI 多改了非目标表的内容时自动丢弃，避免整次重试。"
-            >
-              <AcuToggle
-                :model-value="settings.discardUnauthorizedTableEditsEnabled.value"
-                aria-label="丢弃纯越权 SQL 语句"
-                data-acu-setting-key="discardUnauthorizedTableEditsEnabled"
-                @update:model-value="settings.setDiscardUnauthorizedTableEditsEnabled($event)"
+          <AcuDisclosureGroup
+            class="acu-v2-form-fill-page__filter-disclosure"
+            label="低频过滤与提取规则"
+            :meta="filterDisclosureMeta"
+            :expanded="filterRulesExpanded"
+            body-id="acu-form-fill-filter-rules"
+            body-mode="if"
+            @toggle="filterRulesExpanded = !filterRulesExpanded"
+          >
+            <div class="acu-v2-form-fill-page__filter">
+              <AcuFormRow
+                label="丢弃纯越权 SQL 语句"
+                hint="默认开启。AI 多改了非目标表的内容时自动丢弃，避免整次重试。"
+              >
+                <AcuToggle
+                  :model-value="settings.discardUnauthorizedTableEditsEnabled.value"
+                  aria-label="丢弃纯越权 SQL 语句"
+                  data-acu-setting-key="discardUnauthorizedTableEditsEnabled"
+                  @update:model-value="settings.setDiscardUnauthorizedTableEditsEnabled($event)"
+                />
+              </AcuFormRow>
+
+              <AcuFormRow
+                label="仅识别最后一对 &lt;tableEdit&gt; 标签"
+                hint="默认开启，自动忽略前面思考过程或草稿里的旧指令。"
+              >
+                <AcuToggle
+                  :model-value="settings.tableEditLastPairOnly.value"
+                  aria-label="仅识别最后一对 tableEdit 标签"
+                  data-acu-setting-key="tableEditLastPairOnly"
+                  @update:model-value="settings.setTableEditLastPairOnly($event)"
+                />
+              </AcuFormRow>
+
+              <AcuRulePairList
+                label="提取规则"
+                :model-value="settings.extractRules.value"
+                start-placeholder="提取开始边界"
+                end-placeholder="提取结束边界"
+                add-label="添加提取规则"
+                @update:model-value="settings.setExtractRules($event)"
               />
-            </AcuFormRow>
 
-            <AcuFormRow
-              label="仅识别最后一对 &lt;tableEdit&gt; 标签"
-              hint="默认开启，自动忽略前面思考过程或草稿里的旧指令。"
-            >
-              <AcuToggle
-                :model-value="settings.tableEditLastPairOnly.value"
-                aria-label="仅识别最后一对 tableEdit 标签"
-                data-acu-setting-key="tableEditLastPairOnly"
-                @update:model-value="settings.setTableEditLastPairOnly($event)"
+              <AcuRulePairList
+                label="排除规则"
+                :model-value="settings.excludeRules.value"
+                start-placeholder="排除开始边界"
+                end-placeholder="排除结束边界"
+                add-label="添加排除规则"
+                @update:model-value="settings.setExcludeRules($event)"
               />
-            </AcuFormRow>
-
-            <AcuRulePairList
-              label="提取规则"
-              :model-value="settings.extractRules.value"
-              start-placeholder="提取开始边界"
-              end-placeholder="提取结束边界"
-              add-label="添加提取规则"
-              @update:model-value="settings.setExtractRules($event)"
-            />
-
-            <AcuRulePairList
-              label="排除规则"
-              :model-value="settings.excludeRules.value"
-              start-placeholder="排除开始边界"
-              end-placeholder="排除结束边界"
-              add-label="添加排除规则"
-              @update:model-value="settings.setExcludeRules($event)"
-            />
-          </div>
+            </div>
+          </AcuDisclosureGroup>
         </AcuPanel>
       </div>
 
@@ -369,6 +379,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import AcuBadge, { type AcuBadgeVariant } from "../components/_lib/AcuBadge.vue";
 import AcuButton from "../components/_lib/AcuButton.vue";
+import AcuDisclosureGroup from "../components/_lib/AcuDisclosureGroup.vue";
 import AcuFormRow from "../components/_lib/AcuFormRow.vue";
 import AcuInput from "../components/_lib/AcuInput.vue";
 import AcuMessage from "../components/_lib/AcuMessage.vue";
@@ -423,7 +434,15 @@ const injectionTargetLabel = ref("");
 const entriesSourceLabel = ref("");
 const entryEmptyText = ref(tableCopy.worldbook.emptyDefault);
 const promptDrawerOpen = ref(false);
+const filterRulesExpanded = ref(false);
 const isAutoOptimizingEntries = ref(false);
+
+const filterDisclosureMeta = computed(() => {
+  const extractCount = settings.extractRules.value.length;
+  const excludeCount = settings.excludeRules.value.length;
+  if (extractCount === 0 && excludeCount === 0) return "默认";
+  return `提取 ${extractCount} · 排除 ${excludeCount}`;
+});
 
 const panelNavItems = [
   { id: "form-fill-status-panel", label: formFillCopy.nav.status },

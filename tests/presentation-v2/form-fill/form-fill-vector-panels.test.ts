@@ -9,6 +9,32 @@ import { defaultVectorMemoryConfig_ACU } from '../../../src/shared/defaults';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
 
+function ensureTestLocalStorage(): Storage {
+  if (typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage) {
+    return globalThis.localStorage;
+  }
+  const store = new Map<string, string>();
+  const storage: Storage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => { store.set(k, String(v)); },
+    removeItem: (k: string) => { store.delete(k); },
+    clear: () => { store.clear(); },
+    key: (i: number) => [...store.keys()][i] ?? null,
+    get length() {
+      return store.size;
+    },
+  };
+  vi.stubGlobal('localStorage', storage);
+  if (typeof window !== 'undefined') {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: storage,
+    });
+  }
+  return storage;
+}
+
 function createSettings() {
   return {
     apiMode: 'custom',
@@ -171,6 +197,22 @@ async function mountVectorIndexPage(opts: {
   }));
   vi.doMock('../../../src/service/worldbook/pipeline', () => ({
     updateReadableLorebookEntry_ACU: updateLorebook,
+    getWorldbookNames_ACU: vi.fn(async () => ['CharBook']),
+    getLorebookEntriesByNames_ACU: vi.fn(async () => ({ CharBook: [] })),
+  }));
+  vi.doMock('../../../src/service/worldbook/worldbook-service', () => ({
+    getCurrentCharPrimaryLorebook_ACU: vi.fn(async () => 'CharBook'),
+    getCurrentCharacterWorldbookBinding_ACU: vi.fn(async () => ({
+      primary: 'CharBook',
+      additional: [],
+      orderedNames: ['CharBook'],
+      apiSource: 'getCharWorldbookNames',
+    })),
+    getCharLorebooks_ACU: vi.fn(async () => ({ primary: 'CharBook', additional: [] })),
+  }));
+  vi.doMock('../../../src/service/agent/agent-worldbook-takeover', () => ({
+    getPlotAgentWorldbookSnapshot_ACU: () => ({ active: false, selectionSignature: '', createdAt: 0, books: {} }),
+    refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU: vi.fn(async () => ({ active: false, selectionSignature: '', createdAt: 0, books: {} })),
   }));
   vi.doMock('../../../src/service/vector/summary-vector-index-state-service', () => ({
     getLatestSummaryVectorIndexSnapshotState_ACU: vi.fn(() => ({
@@ -225,9 +267,8 @@ async function mountVectorIndexPage(opts: {
 }
 
 beforeEach(() => {
-  localStorage.clear();
+  ensureTestLocalStorage().clear();
   vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 async function flushDialog(): Promise<HTMLElement> {
@@ -305,7 +346,18 @@ describe('VectorIndexPage', () => {
     expect(promptPanel.querySelector('.acu-v2-vector-index-page__prompt-overview')).toBeNull();
     const mobileNavItems = Array.from(document.querySelectorAll('.acu-v2-fill-mode-page .acu-mobile-panel-nav__item'))
       .map(item => item.textContent?.trim());
-    expect(mobileNavItems).toEqual(['填表模式', '索引状态', '关键词', '向量服务', '提示词', '召回参数', '归档分块']);
+    expect(mobileNavItems).toEqual([
+      '填表模式',
+      '索引状态',
+      '关键词',
+      '向量服务',
+      '提示词',
+      '召回参数',
+      '归档分块',
+      '剧情推进',
+      '剧情推进预设',
+      '剧情推进世界书',
+    ]);
 
     mount.__resetAcuV2MountForTests();
   });
@@ -350,7 +402,17 @@ describe('VectorIndexPage', () => {
     expect(document.querySelector('.acu-v2-vector-index-page__scope-allowlist')).toBeNull();
     const mobileNavItems = Array.from(document.querySelectorAll('.acu-v2-fill-mode-page .acu-mobile-panel-nav__item'))
       .map(item => item.textContent?.trim());
-    expect(mobileNavItems.slice(1)).toEqual(['索引状态', '关键词', '向量服务', '提示词', '召回参数', '归档分块']);
+    expect(mobileNavItems.slice(1)).toEqual([
+      '索引状态',
+      '关键词',
+      '向量服务',
+      '提示词',
+      '召回参数',
+      '归档分块',
+      '剧情推进',
+      '剧情推进预设',
+      '剧情推进世界书',
+    ]);
 
     mount.__resetAcuV2MountForTests();
   });
@@ -373,7 +435,7 @@ describe('VectorIndexPage', () => {
 
     expect(document.querySelector('.acu-v2-vector-index-page .acu-page-header')).toBeNull();
     const globalTitle = document.querySelector('.acu-v2-app__page-title');
-    expect(globalTitle?.textContent?.trim()).toBe('填表模式');
+    expect(globalTitle?.textContent?.trim()).toBe('填表与召回');
 
     mount.__resetAcuV2MountForTests();
   });

@@ -1,5 +1,5 @@
 /**
- * 提示词查看器入口按钮集成测试（FormFillPage / PlotPage）
+ * 提示词查看器入口按钮集成测试（FormFillPage / FillModePage 剧情推进区块）
  *
  * @vitest-environment jsdom
  */
@@ -271,7 +271,7 @@ async function mountFormFillPage() {
   await tick();
 }
 
-/* ---------- PlotPage mount kit（底本 fill-mode-plot-panels.test.ts） ---------- */
+/* ---------- FillModePage (llm) mount kit（底本 fill-mode-plot-panels.test.ts） ---------- */
 
 function createPlotSettings() {
   return {
@@ -305,11 +305,11 @@ function createPlotSettings() {
   } as any;
 }
 
-async function mountPlotPage() {
+async function mountFillModePlotSection() {
   vi.resetModules();
   document.body.innerHTML = '';
   document.head.innerHTML = '';
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({ uiTierV2: { tier: 'high' }, router: { activePageId: 'plot' } }));
+  localStorage.setItem(STORAGE_KEY, JSON.stringify({ router: { activePageId: 'fill-mode' } }));
 
   const settings = createPlotSettings();
   vi.doMock('../../../src/service/runtime/state-manager', () => ({
@@ -429,14 +429,14 @@ describe('FormFillPage 提示词预览入口', () => {
   });
 });
 
-describe('PlotPage 提示词预览入口', () => {
+describe('FillModePage 剧情提示词预览入口', () => {
   it('gate 禁用时按钮 disabled 且 title 为 blockers reason', async () => {
     previewGate.mockReturnValue({
       tableFill: { available: true, blockers: [] },
       plot: { available: false, blockers: [{ feature: 'mode', reason: '仅 LLM 模式可用' }] },
     });
     previewPlot.mockResolvedValue(PLOT_SAMPLE_TRUNCATED);
-    await mountPlotPage();
+    await mountFillModePlotSection();
 
     const btn = findButton('预览剧情提示词');
     expect(btn).toBeTruthy();
@@ -448,7 +448,7 @@ describe('PlotPage 提示词预览入口', () => {
   it('点击打开抽屉，输入模拟文本并生成，展示任务与截断提示', async () => {
     previewGate.mockReturnValue(GATE_OK());
     previewPlot.mockResolvedValue(PLOT_SAMPLE_TRUNCATED);
-    await mountPlotPage();
+    await mountFillModePlotSection();
 
     const btn = findButton('预览剧情提示词');
     expect(btn).toBeTruthy();
