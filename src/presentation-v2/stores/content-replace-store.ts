@@ -24,10 +24,15 @@ export interface ContentReplaceMessage {
   at: number;
 }
 
+import type { SharedWorldbookConfig_ACU, SharedWorldbookSource_ACU } from '../../service/worldbook/shared-worldbook-reader';
+
 export interface ContentReplaceRulePair {
   start: string;
   end: string;
 }
+
+export type ContentReplaceWorldbookSource = SharedWorldbookSource_ACU;
+export type ContentReplaceWorldbookConfig = SharedWorldbookConfig_ACU;
 
 export interface ContentReplacePromptSegment {
   role: string;
@@ -65,6 +70,7 @@ interface ContentReplaceState {
   excludeTags: string;
   extractRules: ContentReplaceRulePair[];
   excludeRules: ContentReplaceRulePair[];
+  worldbookConfig: ContentReplaceWorldbookConfig;
   promptGroup: ContentReplacePromptSegment[];
   replacePromptGroup: ContentReplacePromptSegment[];
   rewritePromptGroup: ContentReplacePromptSegment[];
@@ -170,6 +176,26 @@ function normalizePresets(raw: unknown): ContentReplacePreset[] {
   return out;
 }
 
+function normalizeWorldbookConfig(raw: unknown): ContentReplaceWorldbookConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { source: 'character', manualSelection: [] };
+  }
+  const record = raw as Record<string, unknown>;
+  const seen = new Set<string>();
+  const manualSelection: string[] = [];
+  if (Array.isArray(record.manualSelection)) {
+    for (const item of record.manualSelection) {
+      if (typeof item !== 'string' || !item.trim() || seen.has(item)) continue;
+      seen.add(item);
+      manualSelection.push(item);
+    }
+  }
+  return {
+    source: record.source === 'manual' ? 'manual' : 'character',
+    manualSelection,
+  };
+}
+
 function coerceRulePairs(rules: unknown): ContentReplaceRulePair[] {
   return Array.isArray(rules)
     ? rules.map((rule: any) => ({
@@ -200,6 +226,7 @@ function ensureSettingsShape(): Record<string, any> {
   cfg.excludeTags = typeof cfg.excludeTags === 'string' ? cfg.excludeTags : '';
   cfg.extractRules = normalizeExtractRules_ACU(cfg.extractRules, cfg.extractTags);
   cfg.excludeRules = normalizeExcludeRules_ACU(cfg.excludeRules, cfg.excludeTags);
+  cfg.worldbookConfig = normalizeWorldbookConfig(cfg.worldbookConfig);
   cfg.promptGroup = normalizePromptGroup(cfg.promptGroup, 'replace');
   cfg.rewritePromptGroup = normalizePromptGroup(cfg.rewritePromptGroup, 'rewrite');
   cfg.promptPresets = normalizePresets(cfg.promptPresets);
@@ -340,6 +367,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     excludeTags: '',
     extractRules: [],
     excludeRules: [],
+    worldbookConfig: { source: 'character', manualSelection: [] },
     promptGroup: [],
     replacePromptGroup: [],
     rewritePromptGroup: [],
@@ -442,6 +470,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.excludeTags = cfg.excludeTags || '';
       this.extractRules = clone(cfg.extractRules || []);
       this.excludeRules = clone(cfg.excludeRules || []);
+      this.worldbookConfig = clone(cfg.worldbookConfig);
       this.replacePromptGroup = clone(cfg.promptGroup || []);
       this.rewritePromptGroup = clone(cfg.rewritePromptGroup || []);
       if (keepDirtyDraft && draftPromptGroup) {
@@ -477,6 +506,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg.excludeTags = this.excludeTags;
       cfg.extractRules = normalizeExtractRules_ACU(this.extractRules, this.extractTags);
       cfg.excludeRules = normalizeExcludeRules_ACU(this.excludeRules, this.excludeTags);
+      cfg.worldbookConfig = normalizeWorldbookConfig(this.worldbookConfig);
       if (persistPromptGroup) {
         if (this.rewriteMode === 'rewrite') {
           cfg.rewritePromptGroup = normalizePromptGroup(this.promptGroup, 'rewrite');
@@ -538,6 +568,25 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg.excludeRules = normalizeExcludeRules_ACU(this.excludeRules, this.excludeTags);
       cfg.excludeTags = this.excludeTags;
       persist();
+    },
+    setWorldbookSource(source: string): void {
+      const nextSource: ContentReplaceWorldbookSource = source === 'manual' ? 'manual' : 'character';
+      this.worldbookConfig = {
+        ...this.worldbookConfig,
+        source: nextSource,
+      };
+      this.saveToSettings({ persistPromptGroup: false });
+    },
+    toggleWorldbookSelection(name: string, checked: boolean): void {
+      const rawName = String(name ?? '');
+      if (!rawName.trim()) return;
+      const current = this.worldbookConfig.manualSelection.filter(item => item !== rawName);
+      const nextSelection = checked ? [...current, rawName] : current;
+      this.worldbookConfig = {
+        ...this.worldbookConfig,
+        manualSelection: nextSelection,
+      };
+      this.saveToSettings({ persistPromptGroup: false });
     },
     addPromptSegment(position: 'top' | 'bottom'): void {
       const segment: ContentReplacePromptSegment = { role: 'USER', content: '', deletable: true };

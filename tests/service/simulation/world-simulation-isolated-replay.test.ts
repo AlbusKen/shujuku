@@ -274,9 +274,24 @@ function buildReplay(options: ReplayOptions) {
 }
 
 const previousToolEnabled_ACU = settings_ACU.worldSimulationNativeToolEnabled;
+const previousIndependentModules_ACU = settings_ACU.independentModules;
 describe('T9 格林推演隔离 API replay', () => {
   beforeEach(() => {
     settings_ACU.worldSimulationNativeToolEnabled = true;
+    settings_ACU.independentModules = {
+      schemaVersion: 1,
+      migratedFromLegacy: true,
+      enabled: {
+        agent: false,
+        continuation: false,
+        worldSimulation: true,
+        externalImport: false,
+        contentReplace: false,
+        deskPet: true,
+        sqlConsole: false,
+        developer: false,
+      },
+    };
     vi.clearAllMocks();
     resetWorldSimulationRunCacheForTests_ACU();
     resetWorldSimulationSessionLogForTests_ACU();
@@ -285,6 +300,8 @@ describe('T9 格林推演隔离 API replay', () => {
 
   afterEach(() => {
     settings_ACU.worldSimulationNativeToolEnabled = previousToolEnabled_ACU;
+    if (previousIndependentModules_ACU === undefined) delete settings_ACU.independentModules;
+    else settings_ACU.independentModules = previousIndependentModules_ACU;
     _set_SillyTavern_API_ACU(undefined);
   });
 

@@ -250,4 +250,31 @@ describe('useContentReplaceStore', () => {
     store.setRewriteMode('replace');
     expect(store.promptGroup[0].content).toBe(savedReplaceContent);
   });
+
+  it('独立读写 worldbookConfig，不污染 plotSettings.plotWorldbookConfig', async () => {
+    const { store, settings, saveSettings } = await setupStore();
+    settings.plotSettings = {
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['PlotBookOnly'],
+      },
+    };
+
+    // 缺失时默认为 character + []
+    expect(store.worldbookConfig).toEqual({ source: 'character', manualSelection: [] });
+
+    store.setWorldbookSource('manual');
+    store.toggleWorldbookSelection('世界书甲', true);
+    store.toggleWorldbookSelection('世界书乙', true);
+    store.toggleWorldbookSelection('世界书甲', false);
+
+    expect(store.worldbookConfig).toEqual({ source: 'manual', manualSelection: ['世界书乙'] });
+    expect(settings.contentOptimizationSettings.worldbookConfig).toEqual({ source: 'manual', manualSelection: ['世界书乙'] });
+    expect(settings.plotSettings.plotWorldbookConfig).toEqual({ source: 'manual', manualSelection: ['PlotBookOnly'] });
+    expect(saveSettings).toHaveBeenCalled();
+
+    store.setWorldbookSource('character');
+    expect(settings.contentOptimizationSettings.worldbookConfig).toEqual({ source: 'character', manualSelection: ['世界书乙'] });
+    expect(settings.plotSettings.plotWorldbookConfig).toEqual({ source: 'manual', manualSelection: ['PlotBookOnly'] });
+  });
 });

@@ -9,8 +9,12 @@ import { applyOptimizations_ACU } from '../../shared/text-optimization';
 import { stripThinkingBlocks_ACU } from '../../shared/text-thinking-utils';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { saveOptimizationBaseToCache_ACU, loadOptimizationBaseFromCache_ACU } from '../../data/storage/optimization-cache-storage';
-import { formatOutlineTableForPlot_ACU, formatSummaryIndexForPlot_ACU, getLatestAIMessageContent_ACU, getLatestUserMessageContent_ACU, composeSeedMatchContent_ACU, getPlotFromHistory_ACU, getWorldbookContentForPlot_ACU, parseCalcTags_ACU, parseIfBlockRecursive_ACU, parseMaxTags_ACU, parseMinTags_ACU, parseRandomTags_ACU, replaceCalcVariables_ACU, replaceMaxVariables_ACU, replaceMinVariables_ACU, replaceRandomVariables_ACU } from '../runtime/helpers-remaining';
-import { getSummaryIndexContentForPlot_ACU } from '../runtime/plot-runtime/plot-data-format';
+import { formatOutlineTableForPlot_ACU, formatSummaryIndexForPlot_ACU, getLatestAIMessageContent_ACU, getLatestUserMessageContent_ACU, composeSeedMatchContent_ACU, getPlotFromHistory_ACU, parseCalcTags_ACU, parseIfBlockRecursive_ACU, parseMaxTags_ACU, parseMinTags_ACU, parseRandomTags_ACU, replaceCalcVariables_ACU, replaceMaxVariables_ACU, replaceMinVariables_ACU, replaceRandomVariables_ACU } from '../runtime/helpers-remaining';
+import {
+  normalizeSharedWorldbookConfig_ACU,
+  readSharedSummaryIndexContent_ACU,
+  readSharedWorldbookContent_ACU,
+} from '../worldbook/shared-worldbook-reader';
 import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
 /**
  * service/optimization/content-optimization.ts — 正文优化服务逻辑
@@ -445,7 +449,7 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
    * @param {string} userMessage - 用户消息（用于$8占位符）
    * @returns {Promise<object>} 占位符内容映射
    */
-  async function getOptimizationPlaceholders_ACU(userMessage = '') {
+  export async function getOptimizationPlaceholders_ACU(userMessage = '') {
     const placeholders = {
       $1: '',   // 世界书内容
       $5: '',   // 纪要表/总体大纲表内容
@@ -455,11 +459,16 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
       $U: '',   // 用户设定描述
       $C: ''    // 角色描述
     };
-    const plotSettings = settings_ACU.plotSettings || {};
+    const contentOptConfig = settings_ACU.contentOptimizationSettings || {};
+    const worldbookConfig = normalizeSharedWorldbookConfig_ACU(contentOptConfig.worldbookConfig);
 
     try {
-      // $1: 世界书内容（使用剧情推进的世界书读取逻辑）
-      placeholders.$1 = await getWorldbookContentForPlot_ACU(plotSettings, userMessage, '');
+      // $1: 世界书内容（按正文替换独立 worldbookConfig 读取，不依赖 plotSettings）
+      placeholders.$1 = await readSharedWorldbookContent_ACU({
+        source: worldbookConfig.source,
+        manualSelection: worldbookConfig.manualSelection,
+        userMessage,
+      });
       // [新增] 对世界书内容进行随机数处理
       placeholders.$1 = parseRandomTags_ACU(placeholders.$1);
       placeholders.$1 = replaceRandomVariables_ACU(placeholders.$1);
@@ -471,8 +480,11 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
     }
 
     try {
-      // $5: 纪要索引内容。交火模式会先覆盖世界书“纪要索引”条目；读取不到时再回退本地纪要表/总体大纲。
-      const summaryIndexWorldbookContent = await getSummaryIndexContentForPlot_ACU(plotSettings);
+      // $5: 纪要索引内容。优先按正文替换独立 worldbookConfig 读取世界书“纪要索引”条目；读取不到时回退本地纪要表/总体大纲。
+      const summaryIndexWorldbookContent = await readSharedSummaryIndexContent_ACU({
+        source: worldbookConfig.source,
+        manualSelection: worldbookConfig.manualSelection,
+      });
       if (typeof summaryIndexWorldbookContent === 'string' && summaryIndexWorldbookContent.trim()) {
         placeholders.$5 = summaryIndexWorldbookContent;
         logDebug_ACU('[正文优化] $5 使用世界书纪要索引条目内容:', placeholders.$5 ? `长度=${placeholders.$5.length}` : '(空)');

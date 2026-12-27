@@ -24,7 +24,7 @@ const m = vi.hoisted(() => ({
   messageUpdatedListeners: [] as Array<(messageId: any) => Promise<void>>,
   forceSwipeChanged: false,
   currentChatKey: '',
-  settings: { plotSettings: {} } as { plotSettings: Record<string, unknown>; worldSimulationPageEnabled?: boolean; plotSendDisguiseDisabled?: boolean },
+  settings: { plotSettings: {} } as { plotSettings: Record<string, unknown>; worldSimulationPageEnabled?: boolean; independentModules?: Record<string, unknown>; plotSendDisguiseDisabled?: boolean },
   api: { chat: [] as any[], chatId: '', eventTypes: { CHAT_CHANGED: 'chat', MESSAGE_DELETED: 'deleted', MESSAGE_SWIPED: 'swiped', MESSAGE_SENT: 'message_sent', MESSAGE_EDITED: 'message_edited', MESSAGE_UPDATED: 'message_updated', MESSAGE_RECEIVED: 'message_received', CHARACTER_MESSAGE_RENDERED: 'character_message_rendered', GENERATION_AFTER_COMMANDS: 'after_commands', GENERATION_STARTED: 'generation_started', GENERATION_ENDED: 'generation_ended', GENERATION_STOPPED: 'generation_stopped' }, eventSource: { on: vi.fn(), makeFirst: vi.fn(), makeLast: vi.fn(), emit: vi.fn() } } as any,
   gate: { lastUserMessageId: 7 as any, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, userSendIntentArmed: true, lastGeneration: { stale: true } as any, generationSeq: 0, activeGenerations: [] as any[] },
   resetTakeover: vi.fn(), dispose: vi.fn(), setData: vi.fn(), setTables: vi.fn(), setMessages: vi.fn(), setTotal: vi.fn(), setChat: vi.fn(),
@@ -117,7 +117,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, currentJsonTableData_ACU: null, getCurrentIsolationKey_ACU: () => 'test-isolation', get isAutoUpdatingCard_ACU() { return m.isAutoUpdatingCard; }, get autoFillSchedulingPendingCount_ACU() { return m.autoFillSchedulingPendingCount; }, discardLatestGenerationContext_ACU: vi.fn(() => m.gate.activeGenerations.pop() || null), discardGenerationContextBySeq_ACU: (seq: number) => { const index = m.gate.activeGenerations.findIndex(context => context.seq === seq); return index < 0 ? null : m.gate.activeGenerations.splice(index, 1)[0]; }, clearUserSendIntent_ACU: (...args: any[]) => m.clearUserSendIntent(...args), markUserSendIntent_ACU: vi.fn(), get isProcessing_Plot_ACU() { return m.processingPlot; }, isQuietLikeGeneration_ACU: (...args: any[]) => m.isQuiet(...args), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: (...args: any[]) => m.recordGeneration(...args), recordLastUserSend_ACU: vi.fn(), settings_ACU: m.settings, consumeGenerationContextForEnded_ACU: () => m.consumeGeneration(), evaluatePlotForGeneration_ACU: (...args: any[]) => m.evaluatePlot(...args), shouldProcessPlotForGeneration_ACU: (...args: any[]) => m.shouldProcessPlot(...args), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
   _set_allChatMessages_ACU: m.setMessages, _set_currentChatFileIdentifier_ACU: (value: string) => { m.currentChatKey = value; m.setChat(value); }, _set_currentJsonTableData_ACU: m.setData, _set_independentTableStates_ACU: m.setTables, acquirePlotProcessing_ACU: vi.fn(() => null), releasePlotProcessing_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: m.setTotal, _set_tempPlotToSave_ACU: m.clearPendingPlot,
 }));
-vi.mock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: vi.fn(), loadSettings_ACU: vi.fn() }));
+vi.mock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: vi.fn(), loadSettings_ACU: vi.fn(), saveSettings_ACU: vi.fn() }));
 vi.mock('../../../src/service/worldbook/injection-engine', () => ({ resetScriptStateForNewChat_ACU: m.resetScript }));
 vi.mock('../../../src/service/worldbook/request-table-worldbook', () => ({
   projectTableWorldbookForRequest_ACU: m.projectSwipeWorldbook,
@@ -280,6 +280,7 @@ beforeEach(() => {
   m.publicCompletionObserver.mockReset();
   m.handleNewMessage.mockResolvedValue(undefined);
   delete m.settings.worldSimulationPageEnabled;
+  delete m.settings.independentModules;
   delete m.settings.plotSendDisguiseDisabled;
   m.api.chat = [];
   m.currentChatKey = '';
@@ -1487,6 +1488,39 @@ describe('mainInitialize_ACU world simulation generation isolation', () => {
     expect(m.createSimulationIntent).toHaveBeenCalledWith(42, 'chat-a', 'test-isolation', m.gate.generationSeq);
     expect(m.handleSimulationCompletion).toHaveBeenCalledTimes(1);
     expect(m.handleSimulationCompletion).toHaveBeenCalledWith(expect.objectContaining({ eventMessageId: 42, chatKey: 'chat-a' }));
+  });
+
+  it('independentModules.enabled.worldSimulation 为 false 或结构损坏时，即使旧字段为 true 也不派发格林推演', async () => {
+    m.currentChatKey = 'chat-a';
+    m.api.chat = [{ is_user: false, mes: 'assistant', message_id: 42 }];
+    m.settings.worldSimulationPageEnabled = true;
+    m.settings.independentModules = {
+      schemaVersion: 1,
+      migratedFromLegacy: true,
+      enabled: {
+        agent: false,
+        continuation: false,
+        worldSimulation: false,
+        externalImport: false,
+        contentReplace: false,
+        deskPet: true,
+        sqlConsole: false,
+        developer: false,
+      },
+    };
+
+    m.generationStarted!('normal', {}, false);
+    m.generationEnded!(42);
+    await dispatchCompletionTasks_ACU();
+    expect(m.createSimulationIntent).not.toHaveBeenCalled();
+    expect(m.handleSimulationCompletion).not.toHaveBeenCalled();
+
+    m.settings.independentModules = { broken: true };
+    m.generationStarted!('normal', {}, false);
+    m.generationEnded!(42);
+    await dispatchCompletionTasks_ACU();
+    expect(m.createSimulationIntent).not.toHaveBeenCalled();
+    expect(m.handleSimulationCompletion).not.toHaveBeenCalled();
   });
 
   it('quiet、dryRun 与 automatic_trigger 不派发格林推演', async () => {

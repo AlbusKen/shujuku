@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildDefaultWorldSimulationEnvelope_ACU, buildDefaultWorldSimulationSettings_ACU } from '../../../src/service/simulation/defaults';
 import { beginWorldSimulationSessionRun_ACU, logWorldSimulationSession_ACU, resetWorldSimulationSessionLogForTests_ACU } from '../../../src/service/simulation/agent/agent-session-log';
 import { WorldSimulationRuntime_ACU } from '../../../src/service/simulation/simulation-runtime';
 import type { WorldSimulationLedgerModule_ACU } from '../../../src/service/simulation/model';
 import { resolveWorldSimulationAnchor_ACU } from '../../../src/service/simulation/simulation-store';
+import { settings_ACU } from '../../../src/service/runtime/state-manager';
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 
 const start = vi.fn(async () => ({ status: 'skipped' as const, reason: 'disabled' as const }));
@@ -60,15 +61,41 @@ function pendingFix(
   };
 }
 
+let previousIndependentModules: unknown;
+let previousWorldSimulationPageEnabled: unknown;
+
 beforeEach(() => {
   vi.clearAllMocks();
   inFlight = false;
+  previousIndependentModules = settings_ACU.independentModules;
+  previousWorldSimulationPageEnabled = settings_ACU.worldSimulationPageEnabled;
   resetWorldSimulationSessionLogForTests_ACU();
   _set_SillyTavern_API_ACU(undefined);
 });
 
+afterEach(() => {
+  if (previousIndependentModules === undefined) delete settings_ACU.independentModules;
+  else settings_ACU.independentModules = previousIndependentModules as any;
+  if (previousWorldSimulationPageEnabled === undefined) delete settings_ACU.worldSimulationPageEnabled;
+  else settings_ACU.worldSimulationPageEnabled = previousWorldSimulationPageEnabled as any;
+});
+
 describe('WorldSimulationRuntime_ACU 公共入口', () => {
   it('自动与手动入口统一调用同一 orchestrator，手动入口锚定 user 上方 assistant', async () => {
+    settings_ACU.independentModules = {
+      schemaVersion: 1,
+      migratedFromLegacy: true,
+      enabled: {
+        agent: false,
+        continuation: false,
+        worldSimulation: true,
+        externalImport: false,
+        contentReplace: false,
+        deskPet: true,
+        sqlConsole: false,
+        developer: false,
+      },
+    };
     const chat: any[] = [
       { is_user: true, mes: 'user' },
       { is_user: false, message_id: 42, mes: 'assistant', swipe_id: 0 },
@@ -325,6 +352,40 @@ describe('WorldSimulationRuntime_ACU 公共入口', () => {
     expect(chat[0].mes).toBe('anchor');
     expect(saveChat).toHaveBeenCalledTimes(2);
     expect(runtime.readUiSnapshot().session).toMatchObject({ entries: [], running: false });
+  });
+
+  it('handleAssistantCompletion 遵守 independentModules.enabled.worldSimulation 总开关及损坏态 fail-closed', async () => {
+    const chat: any[] = [
+      { is_user: true, mes: 'user' },
+      { is_user: false, message_id: 42, mes: 'assistant', swipe_id: 0 },
+    ];
+    _set_SillyTavern_API_ACU({ chat, chatId: 'chat-a', getCurrentChatId: () => 'chat-a' } as any);
+    const runtime = new WorldSimulationRuntime_ACU(orchestrator, () => chat);
+    const intent = { eventMessageId: 42, chatKey: 'chat-a', isolationKey: '', capturedAt: 1, capturedChatLength: 2, capturedAiFloorCount: 1 };
+
+    // 即使 legacy 字段为 true，权威开关为 false 时仍阻断自动触发
+    settings_ACU.worldSimulationPageEnabled = true;
+    settings_ACU.independentModules = {
+      schemaVersion: 1,
+      migratedFromLegacy: true,
+      enabled: {
+        agent: false,
+        continuation: false,
+        worldSimulation: false,
+        externalImport: false,
+        contentReplace: false,
+        deskPet: true,
+        sqlConsole: false,
+        developer: false,
+      },
+    };
+    await expect(runtime.handleAssistantCompletion(intent)).resolves.toBeNull();
+    expect(start).not.toHaveBeenCalled();
+
+    // 损坏态 fail-closed，阻断自动触发
+    settings_ACU.independentModules = { broken: true } as any;
+    await expect(runtime.handleAssistantCompletion(intent)).resolves.toBeNull();
+    expect(start).not.toHaveBeenCalled();
   });
 
   it('stop 等待编排器结算并返回是否确有在途运行', async () => {

@@ -73,6 +73,7 @@ import { getContinuationRuntime_ACU } from '../../service/continuation/continuat
 import { continuationDebugErrorType_ACU } from '../../service/continuation/generation-debug';
 import { bindWorldSimulationInternalAiGenerationStarted_ACU, consumeWorldSimulationInternalAiGenerationEnded_ACU, hasWorldSimulationInternalAiInflight_ACU } from '../../service/simulation/simulation-internal-ai-events';
 import { createWorldSimulationCompletionIntentForCurrentChat_ACU, getWorldSimulationRuntime_ACU } from '../../service/simulation/simulation-runtime';
+import { isIndependentModuleEnabled_ACU } from '../../service/settings/independent-modules-service';
 import { reconcileCurrentChatFillModeOnOpen_ACU } from '../../service/fill-mode/fill-mode-reconcile';
 import * as fillModeGate_ACU from '../../service/fill-mode/fill-mode-gate';
 import { getVectorPipelinePlanForCurrentChat_ACU, isVectorPipelineEnabledForCurrentChat_ACU } from '../../service/fill-mode/fill-mode-gate';
@@ -1026,8 +1027,8 @@ export   function mainInitialize_ACU() {
 
                 const simulationInternalInFlight = hasWorldSimulationInternalAiInflight_ACU();
                 const simulationContextBlocked = !!generationContext && (generationContext.dryRun || quietLike || automaticTrigger);
-                // 仪表盘开关同时门控后台自动触发；缺失配置按关闭处理，不影响其他正文完成管线。
-                if (settings_ACU.worldSimulationPageEnabled === true && !simulationContextBlocked && !simulationInternalInFlight && eventMessageId !== undefined) {
+                // 独立模块总开关同时门控后台自动触发；缺失或损坏态均 fail-closed，不影响其他正文完成管线。
+                if (isIndependentModuleEnabled_ACU('worldSimulation') && !simulationContextBlocked && !simulationInternalInFlight && eventMessageId !== undefined) {
                   const simulationIntent = createWorldSimulationCompletionIntentForCurrentChat_ACU(
                     eventMessageId,
                     chatKey,
@@ -1035,7 +1036,7 @@ export   function mainInitialize_ACU() {
                     generationContext?.seq,
                   );
                   dispatch('simulation', () => {
-                    if (!isCurrent() || settings_ACU.worldSimulationPageEnabled !== true) return;
+                    if (!isCurrent() || !isIndependentModuleEnabled_ACU('worldSimulation')) return;
                     return getWorldSimulationRuntime_ACU().handleAssistantCompletion(simulationIntent);
                   });
                 }

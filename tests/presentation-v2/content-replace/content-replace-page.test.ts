@@ -82,6 +82,18 @@ async function mountContentReplacePage() {
       useChatChangedTick: () => vue.ref(0),
     };
   });
+  vi.doMock('../../../src/presentation-v2/composables/useWorldbookSelector', async () => {
+    const vue = await vi.importActual<typeof import('vue')>('vue');
+    return {
+      useWorldbookSelector: () => ({
+        names: vue.shallowRef(['参考书A', '参考书B']),
+        charPrimary: vue.ref('角色主书'),
+        status: vue.ref('success'),
+        error: vue.ref(''),
+        refresh: vi.fn(async () => {}),
+      }),
+    };
+  });
 
   const vue = await import('vue');
   const pinia = await import('pinia');
@@ -345,6 +357,45 @@ describe('ContentReplacePage', () => {
     expect(performOptimization).toHaveBeenCalledWith('这是一段足够长的测试正文。', { currentLoop: 1, userMessage: '' });
     expect(document.querySelector('.acu-v2-content-replace-page')?.textContent || '').not.toContain('测试完成');
     expect(document.querySelector('.acu-v2-content-replace-page__test-output')?.textContent || '').toContain('优化完成：1 处建议');
+
+    app.unmount();
+  });
+
+  it('渲染独立世界书来源选择器并持久化至 contentOptimizationSettings.worldbookConfig', async () => {
+    const { app, settings, saveSettings } = await mountContentReplacePage();
+    settings.plotSettings = {
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['剧情推进专用书'],
+      },
+    };
+
+    const picker = document.querySelector('.acu-v2-content-replace-page .acu-v2-wb-source-picker');
+    expect(picker).not.toBeNull();
+    const pageText = document.querySelector('.acu-v2-content-replace-page')?.textContent || '';
+    expect(pageText).toContain('参考世界书来源');
+
+    const manualBtn = Array.from(picker!.querySelectorAll<HTMLButtonElement>('.acu-segmented__item'))
+      .find(button => button.textContent?.includes('手动选择'));
+    expect(manualBtn).not.toBeUndefined();
+    manualBtn!.click();
+    await new Promise(r => setTimeout(r, 0));
+
+    const bookBtn = Array.from(picker!.querySelectorAll<HTMLButtonElement>('.acu-v2-wb-source-picker__item'))
+      .find(button => button.textContent?.includes('参考书A'));
+    expect(bookBtn).not.toBeUndefined();
+    bookBtn!.click();
+    await new Promise(r => setTimeout(r, 0));
+
+    expect(settings.contentOptimizationSettings.worldbookConfig).toEqual({
+      source: 'manual',
+      manualSelection: ['参考书A'],
+    });
+    expect(settings.plotSettings.plotWorldbookConfig).toEqual({
+      source: 'manual',
+      manualSelection: ['剧情推进专用书'],
+    });
+    expect(saveSettings).toHaveBeenCalled();
 
     app.unmount();
   });
