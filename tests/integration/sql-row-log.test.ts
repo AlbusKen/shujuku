@@ -887,3 +887,32 @@ it('R3 numbering save failure disk isolation', async () => {
   expect(await writeSql('mutation', "UPDATE alpha SET value='other'")).toEqual([]);
   expect((await expectColdReplay()).sheet_beta.content).toEqual(initial.sheet_beta.content);
 });
+
+it.each(['container', 'identity', 'reused-array', 'same-chat-container', 'same-chat-identity'])('R3 保存失败只撤销原消息上本次写入的字段：%s', async mode => {
+  await open('sqlite');
+  const original = host.chat[1];
+  original.TavernDB_ACU_Identity = 'old identity';
+  const nextMessage = { is_user: false, mes: 'another chat', TavernDB_ACU_Identity: 'new identity' };
+  let replacement: any;
+  host.save.mockImplementationOnce(async () => {
+    if (mode.endsWith('container')) {
+      // 保留同样的操作和 revision，宿主仅在另一隔离槽写入新内容。
+      replacement = { ...structuredClone(original.TavernDB_ACU_IsolatedData), other: { note: 'host write' } };
+      original.TavernDB_ACU_IsolatedData = replacement;
+    }
+    if (mode.endsWith('identity')) original.TavernDB_ACU_Identity = 'host identity';
+    if (mode.startsWith('same-chat')) throw new Error('host save rejected');
+    host.id = crypto.randomUUID();
+    if (mode === 'reused-array') host.chat[1] = nextMessage;
+    else host.chat = [{ is_user: false, mes: 'another root' }, nextMessage];
+    throw new Error('host save rejected');
+  });
+  const result = await execute(rejectedUpdate);
+  expect(result.success).toBe(false);
+  expect(host.save).toHaveBeenCalledOnce();
+  expect(entries(host.disk)).toEqual([]);
+  if (!mode.startsWith('same-chat')) expect(host.chat[1]).toEqual({ is_user: false, mes: 'another chat', TavernDB_ACU_Identity: 'new identity' });
+  expect(original.TavernDB_ACU_IsolatedData).toBe(replacement);
+  if (mode.endsWith('container')) expect(replacement.other).toEqual({ note: 'host write' });
+  expect(original.TavernDB_ACU_Identity).toBe(mode.endsWith('identity') ? 'host identity' : 'old identity');
+});

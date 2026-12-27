@@ -1,7 +1,6 @@
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { TableFillTargetStaleError_ACU } from '../../data/gateways/chat-message-snapshot';
-import { getLatestAiMessageIndexFromChat_ACU } from './table-history';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import type { ITableStorageProvider, SqlMutationResult } from '../../shared/table-storage-provider';
 import { logError_ACU, logWarn_ACU } from '../../shared/utils';
@@ -219,6 +218,12 @@ const EXTERNAL_MUTATION_SOURCES_ACU: ReadonlySet<TableMutationSourceV2_ACU> = ne
   'raw_sql_batch',
 ]);
 
+const FILL_SOURCES_ACU: ReadonlySet<TableMutationSourceV2_ACU> = new Set([
+  'auto_fill',
+  'manual_fill',
+  'group_fill',
+]);
+
 function resolvePendingScope_ACU(options: RunTableUpdateCommitOptions_ACU): { chatKey: string; isolationKey: string } {
   return {
     chatKey: String(options.chatKey ?? currentChatFileIdentifier_ACU ?? ''),
@@ -250,8 +255,7 @@ function markRuntimeOnlyPendingAfterSkipChatSave_ACU(
 }
 
 /**
- * 普通持久化提交前先把已登记的 runtime-only 变更写回聊天；失败只记 warn，
- * 不阻断本次提交（登记保留，下一次机会再试）。
+ * 写回失败时保留登记，阻止依赖聊天基底的填表。
  */
 async function flushRuntimeOnlyPendingBeforeCommit_ACU(options: RunTableUpdateCommitOptions_ACU): Promise<void> {
   if (options.skipChatSave || options.skipRuntimeOnlyPendingFlush) return;
@@ -260,7 +264,7 @@ async function flushRuntimeOnlyPendingBeforeCommit_ACU(options: RunTableUpdateCo
     if (result.error) throw new Error(result.error);
   } catch (error) {
     // 外部操作以 live runtime 为准；填表依赖聊天基底，不能继续使用写回前的旧行。
-    if (options.source === 'auto_fill' || options.source === 'manual_fill' || options.source === 'group_fill') {
+    if (FILL_SOURCES_ACU.has(options.source)) {
       throw new TableUpdateCommitError_ACU(`未落盘改动写回聊天失败，已停止填表：${String(error)}`, 'precondition');
     }
     logError_ACU(`[TableUpdateCommit] ${options.reason}: 运行时未落盘变更写回聊天失败，继续本次提交。`, error);
@@ -402,6 +406,7 @@ export async function runTableUpdateCommit_ACU<T>(
         let rollbackBeforePersist: (() => void | Promise<void>) | undefined;
         // 在提交锁内保留本次写前的显示基底引用，不能拿排队前的 workingData 或物理导出恢复。
         const provider = !options.chatView && !options.skipChatSave && !options.skipRuntimeOnlyPendingFlush
+          && (EXTERNAL_MUTATION_SOURCES_ACU.has(options.source) || FILL_SOURCES_ACU.has(options.source))
           ? getActiveStorageProvider() : null;
         const before = provider?.getSqlDisplayData_ACU?.();
         const chat = before ? getChatArray_ACU() : null;
@@ -436,14 +441,8 @@ export async function runTableUpdateCommit_ACU<T>(
             requiresRuntimeReload = !options.chatView && !options.skipRuntimeOnlyPendingFlush;
             assertExpectedCommitScope_ACU(options, '持久化前');
             assertPersistableRowIdentities_ACU(applied.tableData, options.reason, targetSheetKeys);
-            const targetMessageIndex = persistOptions.targetMessageIndex ?? options.targetMessageIndex;
-            // 宿主切换时持久层不补偿。只撤销原消息对象上仍可确认属于本次写入的暂存帧。
-            const target = chat?.[targetMessageIndex === -1 ? getLatestAiMessageIndexFromChat_ACU(chat) : targetMessageIndex];
-            const previous = target?.TavernDB_ACU_IsolatedData;
-            const identity = target?.TavernDB_ACU_Identity;
-            const isolationKey = getCurrentIsolationKey_ACU();
             const saveResult = await persistTablesToChatMessage_ACU({
-              targetMessageIndex,
+              targetMessageIndex: persistOptions.targetMessageIndex ?? options.targetMessageIndex,
               signal: options.signal,
               targetSnapshot: options.targetSnapshot,
               ...(options.chatView ? { chatView: options.chatView } : {}),
@@ -473,19 +472,6 @@ export async function runTableUpdateCommit_ACU<T>(
               performanceParentSpanId: options.performanceParentSpanId,
               assumeCommitLock: true,
               transactionContext,
-            }).catch(error => {
-              if (target && operations?.length && (chat !== getChatArray_ACU() || !isSqliteRuntimeReadyForCurrentChat_ACU(chat!, isolationKey))) {
-                const frame = target.TavernDB_ACU_IsolatedData?.[isolationKey]?.storageFrame;
-                const last = frame?.logEntries?.at(-1);
-                if (target.TavernDB_ACU_IsolatedData !== previous && last?.source === options.source
-                  && last.commitRevision === frame.headRevision && JSON.stringify(last.operations) === JSON.stringify(operations)) {
-                  if (previous === undefined) delete target.TavernDB_ACU_IsolatedData;
-                  else target.TavernDB_ACU_IsolatedData = previous;
-                  if (identity === undefined) delete target.TavernDB_ACU_Identity;
-                  else target.TavernDB_ACU_Identity = identity;
-                }
-              }
-              throw error;
             });
             saved = saveResult.saved;
             messageIndex = saveResult.messageIndex;
