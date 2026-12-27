@@ -1194,6 +1194,7 @@ import { stripThinkingBlocks_ACU } from '../../../shared/text-thinking-utils';
             return;
         }
         const { command, args } = parsed;
+        if (updateMode === 'new_columns' && command !== 'updateRow') return;
 
         try {
             switch (command) {

@@ -165,7 +165,7 @@ export function buildAutoUpdatePlan_ACU(
             const preset = (typeof override === 'string' && override.trim()) || settings.tableApiPreset || '';
             tablesToUpdate.push({
                 sheetKey, sheetName: table.name, indices: recent, allIndices: recent, groupId,
-                requiresBoundaryStaging: false, batchSize: recent.length, newColumns: history.newColumns,
+                requiresBoundaryStaging: false, batchSize: recent.length, newColumns: pending,
                 scheduleSignature: JSON.stringify(['new-columns', groupId, preset]),
             });
         }

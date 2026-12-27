@@ -3241,6 +3241,11 @@ function projectReplayIdentity_ACU(
     .map(([key, sheet]) => [key, sheetHeader_ACU(sheet as Sheet_ACU)])) as TableDataObject_ACU;
   let state = headers(base);
   const introductionFloors = new Map<string, number>();
+  const rootSummary = (transitionRef?.checkpoint ?? checkpointRef?.frame.checkpoint)?.scheduleSummary;
+  for (const [key, summary] of Object.entries(rootSummary ?? {})) {
+    const floor = summary?.introductionFloor;
+    if (floor && Number.isInteger(floor) && floor > 0) introductionFloors.set(key, floor);
+  }
   // 单表基底不需要模板优先级；单表 checkpoint 的接管也只依据现场活跃表。
   let template: TableDataObject_ACU | null | undefined;
   const identity = createReplayIdentityMergeContext_ACU(null);
@@ -3449,7 +3454,7 @@ export function collectScheduleSummaryFromFramesV2_ACU(
 
   const identity = resolveProgressIdentity_ACU(chat, isolationKey, root);
   for (const [key, floor] of identity.introductionFloors ?? []) {
-    mergeProgress_ACU(summary, key, { lastImportBaselineAiFloor: floor });
+    mergeProgress_ACU(summary, key, { lastImportBaselineAiFloor: floor, introductionFloor: floor });
   }
   for (const oldKey of identity.keyRedirects.keys()) {
     const key = redirectReplaySheetKey_ACU(identity, oldKey);
@@ -3466,7 +3471,7 @@ export function collectScheduleSummaryFromFramesV2_ACU(
 
 function mergeProgress_ACU(summary: TableScheduleSummaryV2_ACU, key: string, state: TableScheduleSummaryV2_ACU[string]): void {
   const target = summary[key] ??= {};
-  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor', 'introductionFloor'] as const) {
     if (state[field] !== undefined) target[field] = Math.max(target[field] ?? 0, state[field]);
   }
 }

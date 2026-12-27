@@ -24,6 +24,8 @@ export interface TableMutationEventV2_ACU {
 export interface TableCheckpointScheduleSummaryV2_ACU {
   /** 压缩前各列的独立进度，不计入表的填表前沿。 */
   newColumns?: import('./new-column-fill').NewColumnFill_ACU[];
+  /** 仅来自新表引入事件；普通导入基线不能缩短补列区间。 */
+  introductionFloor?: number;
   lastFilledAiFloor?: number;
   lastChangedAiFloor?: number;
   /** 导入恢复或新表加入时已覆盖的 AI 楼层，不代表实际执行过填表。 */

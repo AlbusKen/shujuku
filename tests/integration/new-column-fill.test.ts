@@ -13,7 +13,8 @@ import { createPinia, setActivePinia } from 'pinia';
 import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
 import { buildAutoUpdatePlan_ACU, executeAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { disposeStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
+import { disposeStorageProvider, getCurrentProviderMode, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
+import { purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
 import { prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU, executeCardUpdateCore_ACU } from '../../src/service/table/update-orchestrator';
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
 import { applyChatTemplateSnapshotWithReconciliation_ACU, followGlobalTemplateForCurrentChat_ACU } from '../../src/service/template/template-preset-service';
@@ -84,6 +85,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     Object.assign(runtime.settings_ACU, {
       manualUpdateContextDepth: 5, manualUpdateBatchSize: 3, tableMaxRetries: 1, autoUpdateTokenThreshold: 0, skipUpdateFloors: 0,
       retainRecentLayers: 2, vectorMemoryEnabled: false,
+      tableApiPreset: '', tableApiPresetOverridesByName: {}, maxConcurrentGroups: 1,
       apiConfig: { useMainApi: false, url: 'https://example.invalid', apiKey: 'test', model: 'test' },
       charCardPrompt: [{ role: 'system', content: '填表' }],
     });
@@ -119,15 +121,16 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     while (host.chat.length < floor) host.chat.push({ is_user: false, mes: String(host.chat.length + 1) });
   }
   const empty = '<tableEdit><!--\n--></tableEdit>';
-  async function seed(last = 19) {
+  async function seed(last = 19, lastB = 19, rows?: string[][]) {
     host.chat.length = 0;
     advance(19);
     const data = { mate: { type: 'chatSheets', version: 1 }, sheet_a: sheet('A'), sheet_b: sheet('B') };
     host.template = JSON.stringify(data);
     _set_TABLE_TEMPLATE_ACU(host.template);
     for (const s of [data.sheet_a, data.sheet_b]) s.content.push(['1', '原值'], ['2', '保留']);
+    if (rows) data.sheet_a.content.splice(1, 2, ...rows);
     const root = buildCanonicalFullCheckpoint_ACU({ data: data as any, reason: 'init', createdAt: Date.now(),
-      scheduleSummary: { sheet_a: { lastFilledAiFloor: last }, sheet_b: { lastFilledAiFloor: 19 } } });
+      scheduleSummary: { sheet_a: { lastFilledAiFloor: last }, sheet_b: { lastFilledAiFloor: lastB } } });
     if (!root.checkpoint) throw new Error(root.error);
     writeInitFullCheckpointFrameV2_ACU({ chat: host.chat, targetIndex: 18, isolationKey: '', checkpoint: root.checkpoint });
     await refresh();
@@ -161,6 +164,130 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
       purgeOldLayerData: async () => {}, loadAllChatMessages: async () => {}, refreshData: refresh,
     } as any);
   }
+  async function coldStart() {
+    disposeStorageProvider();
+    host.chat = JSON.parse(JSON.stringify(host.chat));
+    runtime._set_allChatMessages_ACU(host.chat);
+    runtime._set_currentJsonTableData_ACU(null);
+    await refresh();
+    expect((await reloadStorageProvider()).ok).toBe(true);
+    expect(getCurrentProviderMode()).toBe(mode);
+  }
+  it('补新列不把删末行后插入的值复制给原行', async () => {
+    const { mate } = await seed(19, 19, [['1','甲'], ['2','乙'], ['3','丙']]);
+    advance(20);
+    await applyTemplate({ mate, sheet_a: sheet('A', true), sheet_b: sheet('B') });
+    await coldStart();
+    advance(21);
+    host.respond.mockResolvedValue(`<tableEdit><!--\n${mode === 'sqlite'
+      ? "DELETE FROM sheet_a WHERE row_id=3; INSERT INTO sheet_a(name,memo) VALUES ('新人','新人值');"
+      : 'deleteRow(0,2)\ninsertRow(0,{"0":"新人","1":"新人值"})'}\n--></tableEdit>`);
+    const result = await runAuto();
+    expect(result.success, result.errors?.join()).toBe(true);
+    await coldStart();
+    expect((await replay()).sheet_a.content[3]).toEqual(['3','丙',mode === 'sqlite' ? '待补' : null]);
+    expect(history('sheet_a').newColumns?.[0].autoPending).toBe(false);
+  });
+  it('滚动压缩保留中途加表楼层，补列只读加入后至原进度', async () => {
+    const { mate } = await seed();
+    advance(20);
+    const c = sheet('C');
+    c.content.push(['1', 'C']);
+    const base = { mate, sheet_a: sheet('A'), sheet_b: sheet('B') };
+    await applyTemplate({ ...base, sheet_c: c });
+    await coldStart();
+    expect(history('sheet_c').introductionFloor).toBe(20);
+    host.respond.mockResolvedValue(empty);
+    advance(22);
+    expect((await runAuto()).success).toBe(true);
+    await purgeOldLayerData_ACU();
+    expect(collectV2FullCheckpointIndices_ACU(host.chat, '')).toEqual([20]);
+    await coldStart();
+    advance(23);
+    expect((await runAuto()).success).toBe(true);
+    expect(history('sheet_c').lastCompletedAiFloor).toBe(23);
+    advance(24);
+    await applyTemplate({ ...base, sheet_c: sheet('C', true) });
+    await coldStart();
+    host.respond.mockClear();
+    const result = await orchestrateManualCatchUp_ACU(['sheet_c'], refresh);
+    expect(result.success, result.error).toBe(true);
+    await coldStart();
+    expect(floors()).toEqual([[21,22,23],[24]]);
+    expect(history('sheet_c')).toMatchObject({ introductionFloor: 20, lastCompletedAiFloor: 24 });
+  });
+  it('跳层正常提交即消费自动补列资格', async () => {
+    const { mate } = await seed(18, 18);
+    advance(20);
+    const a = sheet('A', true), b = sheet('B');
+    for (const s of [a, b]) Object.assign(s.updateConfig, { updateFrequency: 2, skipFloors: 1 });
+    await applyTemplate({ mate, sheet_a: a, sheet_b: b });
+    await coldStart();
+    advance(21);
+    host.respond.mockResolvedValue(`<tableEdit><!--\n${mode === 'sqlite'
+      ? "UPDATE sheet_a SET memo='正常' WHERE row_id=1;" : 'updateRow(0,0,{"1":"正常"})'}\n--></tableEdit>`);
+    const result = await runAuto();
+    expect(result.success, result.errors?.join()).toBe(true);
+    expect(floors()).toEqual([[19,20]]);
+    expect(host.respond.mock.calls[0][2].targetSheetKeys).toEqual(keys);
+    await coldStart();
+    expect((await replay()).sheet_a.content[1][2]).toBe('正常');
+    advance(22);
+    expect(auto().tablesToUpdate).toEqual([]);
+    expect(history('sheet_a').newColumns?.[0]).toMatchObject({ autoPending: false, completedAiFloor: 0 });
+  });
+  it('继承和显式选择同一预设时追平两个阶段均合组', async () => {
+    await init(19, true);
+    Object.assign(runtime.settings_ACU, { tableApiPreset: 'P1', tableApiPresetOverridesByName: { B: 'P1' } });
+    await coldStart();
+    const result = await catchUp();
+    expect(result.success, result.error).toBe(true);
+    await coldStart();
+    expect(floors()).toEqual([[1,2,3],[4,5,6],[7,8,9],[10,11,12],[13,14,15],[16,17,18],[19],[20,21]]);
+    for (const call of host.respond.mock.calls) expect(call[2].targetSheetKeys).toEqual(keys);
+    for (const key of keys) expect(history(key).lastCompletedAiFloor).toBe(21);
+  });
+  it('正常追平执行遵守最大并发组数', async () => {
+    const { mate } = await seed();
+    advance(20);
+    const b = sheet('B');
+    b.updateConfig.groupId = 2;
+    await applyTemplate({ mate, sheet_a: sheet('A'), sheet_b: b });
+    await coldStart();
+    advance(21);
+    let active = 0, peak = 0;
+    host.respond.mockImplementation(async () => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      active--;
+      return empty;
+    });
+    const result = await catchUp();
+    expect(result.success, result.error).toBe(true);
+    await coldStart();
+    expect(floors()).toEqual([[20,21],[20,21]]);
+    expect(peak).toBe(1);
+    for (const key of keys) expect(history(key).lastCompletedAiFloor).toBe(21);
+  });
+  it('同楼重试只补旧列，不消费刚加的列', async () => {
+    await init();
+    expect(getCurrentProviderMode()).toBe(mode);
+    host.respond.mockRejectedValueOnce(new Error('失败'));
+    expect((await runAuto()).success).toBe(false);
+    const a = sheet('A', true);
+    a.content[0].push('地区');
+    a.sourceData.ddl = a.sourceData.ddl.replace(' -- 备注', ', -- 备注\n region TEXT -- 地区');
+    await applyTemplate({ mate: { type: 'chatSheets', version: 1 }, sheet_a: a, sheet_b: sheet('B') });
+    await coldStart();
+    host.respond.mockResolvedValue(`<tableEdit><!--\n${mode === 'sqlite'
+      ? "UPDATE sheet_a SET memo='补', region='提前' WHERE row_id=1;" : 'updateRow(0,0,{"1":"补","2":"提前"})'}\n--></tableEdit>`);
+    const result = await runAuto();
+    expect(result.success, result.errors?.join()).toBe(true);
+    await coldStart();
+    expect(host.respond.mock.calls[1][0].tableDataText).toContain('本次仅补新列：A：备注。');
+    expect((await replay()).sheet_a.content[1]).toEqual(['1','原值','补',null]);
+    expect(history('sheet_a').newColumns?.map(c => [c.header, c.autoPending])).toEqual([['备注',false],['地区',true]]);
+  });
   it('21 层只补 A，22 层 A、B 正常共用一次请求', async () => {
     await init();
     expect(auto().tablesToUpdate.map(item => item.indices)).toEqual([[18, 19, 20]]);
