@@ -2479,6 +2479,7 @@ function sheetScheduleSummaryIsValidForIntroductionHistory_ACU(summary: unknown)
     isObjectRecord_ACU(summary)
     && (summary.lastFilledAiFloor === undefined || isFiniteNonNegativeInteger_ACU(summary.lastFilledAiFloor))
     && (summary.lastImportBaselineAiFloor === undefined || isFiniteNonNegativeInteger_ACU(summary.lastImportBaselineAiFloor))
+    && (summary.introductionFloor === undefined || isFiniteNonNegativeInteger_ACU(summary.introductionFloor))
     && (summary.lastChangedAiFloor === undefined || isFiniteNonNegativeInteger_ACU(summary.lastChangedAiFloor))
   );
 }
@@ -4442,6 +4443,8 @@ async function persistTableMutationLogV2Core_ACU(
     if (importDataReplaceBootstrap && operations.some(operation => operation.kind === 'data_replace' && operation.reason === 'checkpoint_fallback')) {
       for (const sheetKey of Object.keys(afterData).filter(key => key.startsWith('sheet_'))) {
         scheduleSummary[sheetKey] = { ...scheduleSummary[sheetKey], lastImportBaselineAiFloor: aiFloor };
+        // 真实导入接管同键表，追平不能再按旧加入层从首楼补齐。
+        delete scheduleSummary[sheetKey].introductionFloor;
       }
     }
     const checkpointResult = buildCanonicalFullCheckpoint_ACU({
@@ -6217,7 +6220,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
                 for (const candidateKey of candidateKeys) {
                   const entry = activeTransition.checkpoint.scheduleSummary?.[candidateKey];
                   if (!entry || typeof entry !== 'object') continue;
-                  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+                  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor', 'introductionFloor'] as const) {
                     const value = entry[field];
                     if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
                       merged[field] = merged[field] === undefined ? value : Math.max(merged[field], value);
@@ -6662,8 +6665,8 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       const baseline = introductionBaselineAiFloor_ACU(currentAiFloor, target.index, latestFullCheckpoint?.index, scheduleSummary);
       if (baseline) {
         scheduleSummary.lastImportBaselineAiFloor = baseline;
-        // 同次删除其他表时会直接建完整存档，不再持久化单表时间线。
-        scheduleSummaryBySheet[change.sheetKey] = scheduleSummary;
+        // 同次删表会改建完整存档，需另存加入层；单表快照仍由引入事件标识。
+        scheduleSummaryBySheet[change.sheetKey] = { ...scheduleSummary, introductionFloor: baseline };
       }
       checkpoints.push({
         kind: 'sheet_full',
