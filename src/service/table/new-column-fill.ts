@@ -1,4 +1,4 @@
-import { getSheetColumnProjection_ACU, parseDDLColumnInfos_ACU, parseDDLSafeDefaultLiteral_ACU } from '../../shared/ddl-utils';
+import { appendDDLColumn_ACU, getSheetColumnProjection_ACU, parseDDLColumnInfos_ACU, parseDDLSafeDefaultLiteral_ACU } from '../../shared/ddl-utils';
 import { matchSheetColumnsByName_ACU } from '../../shared/sheet-column-reuse';
 import type { Sheet_ACU } from '../../shared/models/table-data';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
@@ -12,6 +12,27 @@ export interface NewColumnFill_ACU {
   autoPending?: boolean;
 }
 export type NewColumnProgress_ACU = Record<string, NewColumnFill_ACU[]>;
+
+/** 只追加指定列。模板单纯加列时保留原定义；编辑器混合改名时沿用其新增 TEXT 列的规则。 */
+export function appendCorrectionColumns_ACU(
+  base: Sheet_ACU, source: Sheet_ACU, additions: string[],
+): Sheet_ACU {
+  const headers = [...base.content[0], ...additions];
+  let ddl = source.sourceData?.ddl;
+  if (headers.length !== source.content[0].length || headers.some((name, i) => name !== source.content[0][i])) {
+    const definitions = parseDDLColumnInfos_ACU(ddl || '');
+    ddl = base.sourceData?.ddl;
+    for (const header of additions) {
+      const column = definitions[source.content[0].indexOf(header)];
+      if (!ddl) continue;
+      if (!column || column.normalizedDefinition !== `${column.sqlName} TEXT`) {
+        throw new Error(`无法安全前移列定义：${header}`);
+      }
+      ddl = appendDDLColumn_ACU(ddl, column.sqlName, header);
+    }
+  }
+  return { ...base, content: [headers], sourceData: { ...base.sourceData, ddl } };
+}
 
 /** 后面的加列帧描述列集合，不得用初始进度覆盖同一次加列的历史补填。 */
 export function mergeNewColumnProgress_ACU(previous: NewColumnFill_ACU[] | undefined, columns: NewColumnFill_ACU[]) {

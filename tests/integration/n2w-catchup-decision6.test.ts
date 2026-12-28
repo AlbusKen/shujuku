@@ -387,8 +387,28 @@ describe.each(['native', 'sqlite'] as const)('N2W 决定6 一键追平与100/160
     expect(out.success, out.error).toBe(true);
     expect(requests()[0][1][0]).toBe(101);
     const final = await cold();
+    const expected = ['B原值', ...Array.from({ length: 60 }, (_, i) => `B-${101 + i}`)];
+    // 同一份已落盘历史，截在隐藏/恢复之前的批次必须与最终回放一致。
+    expect(values((await replay(158)).sheet_b)).toEqual(expected.slice(0, -1));
+    const reveal = frame(160).sheetTimelineEvents.find(({ checkpoint: cp }: any) => cp.timeline.kind === 'sheet_reveal').checkpoint;
+    const late = frame(159).logEntries.at(-1);
+    expect(frame(159).manualRefillProgress.mode).toBe('catch_up');
+    expect(late.operations[0]).toMatchObject({ kind: mode === 'native' ? 'sheet_replace' : 'row_upsert', sheetKey: 'sheet_b' });
+    expect(late.createdAt).toBeGreaterThanOrEqual(reveal.createdAt);
     expect(values(final.sheet_b)[0]).toBe('B原值');
     expect(values(final.sheet_b)).toHaveLength(61);
+    expect(values(final.sheet_b)).toEqual(expected);
+
+    // 仅调整跨帧的提交先后：恢复前已提交的历史不应覆盖恢复快照；同帧新日志仍按 seq 生效。
+    for (let n = 101; n < 160; ++n) {
+      for (const entry of frame(n)?.logEntries ?? []) entry.createdAt = reveal.createdAt - 1;
+    }
+    const sameFrame = frame(160).logEntries.at(-1);
+    expect(sameFrame.seq).toBeGreaterThan(reveal.timeline.afterSeq);
+    // 原生最后一批可能是整表，改用只写末行的日志以单独检测前序快照。
+    sameFrame.operations = [{ kind: 'row_upsert', sheetKey: 'sheet_b', rowId: '61', cells: ['61', 'B-160'] }];
+    sameFrame.createdAt = reveal.createdAt;
+    expect(values((await replay()).sheet_b)).toEqual(['B原值', 'B-160']);
   });
 
   it('决定6：改名的表不算新表，沿用原进度，追平不回头补存档前楼层', async () => {

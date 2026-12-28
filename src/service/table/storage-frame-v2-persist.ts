@@ -1,4 +1,4 @@
-import { mergeNewColumnProgress_ACU, reconcileNewColumns_ACU } from './new-column-fill';
+import { appendCorrectionColumns_ACU, mergeNewColumnProgress_ACU, reconcileNewColumns_ACU } from './new-column-fill';
 import { resolveTableHistoryStatesFromChat_ACU } from './table-history';
 import { getChatArray_ACU, saveChatToHost_ACU, saveChatToHostCoalesced_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
@@ -4160,14 +4160,15 @@ async function persistTableMutationLogV2Core_ACU(
       const columns = options.newColumnProgress?.[key] ?? latestColumns.get(key)?.filter(column => column.autoPending);
       const source = columnSchemas.get(key) ?? afterData[key] as Sheet_ACU | undefined;
       const stored = getLatestFrameSheetCheckpoint_ACU(original, key)?.data ?? original.checkpoint?.data[key] as Sheet_ACU | undefined;
-      if (!source || !stored || !columns?.some(column => column.addedAiFloor > aiFloor
-        && !stored.content[0].includes(column.header) && source.content[0].includes(column.header))) continue;
+      if (!source || !stored || !columns?.length) continue;
+      const additions = source.content[0].filter((name): name is string => !!name && !stored.content[0].includes(name)
+        && columns.some(column => column.header === name && column.addedAiFloor > aiFloor));
+      if (!additions.length) continue;
+      const structure = appendCorrectionColumns_ACU(stored, source, additions);
       const next = replacementIsolatedDataByMessageIndex.get(rootIndex) ?? cloneIsolatedData_ACU(chat[rootIndex]);
       const root = getOrInitV2Frame_ACU(next, isolationKey, rootIndex);
-      const structure = deepClone_ACU({ ...stored, content: [source.content[0]],
-        sourceData: { ...stored.sourceData, ddl: source.sourceData?.ddl } });
       appendFrameSheetTimelineEvents_ACU(root, [{
-        kind: 'sheet_full', reason: 'schema_change', createdAt: Date.now(), sheetKey: key, data: structure,
+        kind: 'sheet_full', reason: 'schema_change', createdAt: Date.now(), sheetKey: key, data: deepClone_ACU(structure),
         timeline: { kind: 'sheet_rebase', activateAtMessageIndex: rootIndex, afterSeq: getValidatedFrameTimelineBaseSeq_ACU(root) },
       }]);
       replacementIsolatedDataByMessageIndex.set(rootIndex, next);
