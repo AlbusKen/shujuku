@@ -1611,6 +1611,7 @@ export function assertWriteTargetNotBeforeReplayRoot_ACU(options: {
   ownerMessageIndex?: number;
 }): { allow: true; reason?: never } | { allow: false; reason: string; targetMessageIndex: number; latestFullCheckpointIndex: number } {
   const { chat, isolationKey, targetMessageIndex, ownerMessageIndex } = options;
+  if (!Number.isInteger(targetMessageIndex) || targetMessageIndex < 0) return { allow: true };
   const latestRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
   if (isReplayWriteTargetAllowed_ACU(targetMessageIndex, latestRootIndex, ownerMessageIndex)) return { allow: true };
   return {
@@ -4142,11 +4143,11 @@ async function persistTableMutationLogV2Core_ACU(
           ? { performanceParentSpanId: options.performanceParentSpanId }
           : {}),
       });
+      if (correction && replay) alignCorrectionRows_ACU(operations, afterData, replay.data);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return { saved: false, error: `V2 写入前无法验证 provisional replay：${message}` };
     }
-    if (correction && replay) alignCorrectionRows_ACU(operations, afterData, replay.data);
     if (replay?.requiresCheckpointConvergence || replay?.compatibilityRepairs?.length) {
       // F2：Tier-1 宽容回放结果不是严格可写历史，也没有可收敛的 temporary_sheet_anchor
       // 模型（provisional 收敛依赖 repairs 定位锚点数据），必须拒绝写入并交由受阻操作处的就地修复处理。

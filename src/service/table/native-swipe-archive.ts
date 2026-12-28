@@ -441,6 +441,20 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
     const activeEntry = archive ? archive.entries.find(entry => entry.body === archive.activeBody) : undefined;
     const onlyTailChanged = changedIndices.every(i => i === m);
     const rolledAfterTail = afterTag === null ? null : (isV2TagData_ACU(afterTag) ? rollTailTag_ACU(afterTag) : undefined);
+    // 末楼有多个候选时，共同起点不变；更正和合并后的完整帧只归当前候选。
+    // 带追平进度的帧无法反推出共同起点，后续追加应与该候选自己的存档比较。
+    const activeFrame = activeEntry?.frames[m]?.storageFrame;
+    const nextFrame = isV2TagData_ACU(afterTag) ? afterTag.storageFrame : undefined;
+    const canSyncCandidateCheckpoint = () => {
+      if (!archive || archive.entries.length < 2 || targetIndex !== m || nextFrame?.checkpoint?.kind !== 'full') return false;
+      const nextLogs = nextFrame.logEntries;
+      if (nextLogs[nextLogs.length - 1]?.ownerMessageIndex !== undefined) return true;
+      if (activeFrame?.checkpoint?.kind !== 'full') return false;
+      if (!nextLogs.length && activeFrame.logEntries.some(entry => entry.ownerMessageIndex !== undefined)) return true;
+      return swipeEqual_ACU(activeFrame.checkpoint, nextFrame.checkpoint)
+        && swipeEqual_ACU(activeFrame.perSheetCheckpoints, nextFrame.perSheetCheckpoints)
+        && swipeEqual_ACU(activeFrame.sheetTimelineEvents, nextFrame.sheetTimelineEvents);
+    };
 
     const flightSyncValid = !afterFlight.enabled
       || (
@@ -461,8 +475,8 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
       && selected.body === archive.activeBody
       && onlyTailChanged
       && (afterTag === null || (isV2TagData_ACU(afterTag) && !hasSchemaMigrateOperation_ACU(afterTag)))
-      && rolledAfterTail !== undefined
-      && swipeAnchorTagsEqual_ACU(rolledAfterTail, archive.base[m])
+      && ((rolledAfterTail !== undefined && swipeAnchorTagsEqual_ACU(rolledAfterTail, archive.base[m]))
+        || canSyncCandidateCheckpoint())
       && flightSyncValid;
 
     if (canSyncArchive) {

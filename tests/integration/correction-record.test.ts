@@ -8,11 +8,10 @@ import { disposeStorageProvider, initStorageProvider } from '../../src/service/t
 import { captureAiMessageSnapshot_ACU } from '../../src/data/gateways/chat-message-snapshot';
 import { assertWriteTargetNotBeforeReplayRoot_ACU, commitCurrentFloorTemplateChanges_ACU, persistTableMutationLogV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
 import { buildAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
-import { computeSwipeFingerprint_ACU, readSwipeArchive_ACU, rollTailTag_ACU } from '../../src/service/table/native-swipe-archive';
-import { restoreNativeSwipeTableCandidate_ACU } from '../../src/service/table/native-swipe-table';
+import { readSwipeArchive_ACU } from '../../src/service/table/native-swipe-archive';
+import { captureNativeSwipeTableIntent_ACU, registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU } from '../../src/service/table/native-swipe-table';
 import { clearLiveReplayCache_ACU, collectScheduleSummaryFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
-
 import * as profiles from '../../src/data/repositories/profile-repo';
 
 const originalApi = SillyTavern_API_ACU;
@@ -37,11 +36,17 @@ function setup(storageMode: 'native' | 'sqlite') {
   let disk = JSON.stringify(chat);
   const saveChat = vi.fn(async () => { disk = JSON.stringify(chat); });
   _set_SillyTavern_API_ACU({ chat, chatId, getCurrentChatId: () => chatId, saveChat, chatMetadata: {} } as any);
-  async function fill(index: number, key: 'alpha' | 'beta', rows: string[][]) {
+  async function fill(index: number, key: 'alpha' | 'beta', rows: string[][], catchUp = false) {
     const sheetKey = `sheet_${key}`;
     return persistTableMutationLogV2_ACU({
       source: 'group_fill', targetMessageIndex: index, targetSnapshot: captureAiMessageSnapshot_ACU(chat, index),
       afterData: { ...data, [sheetKey]: sheet(key, rows) } as any, strictSave: true,
+      manualRefillProgress: catchUp ? {
+        kind: 'manual_refill', version: 2, mode: 'catch_up', status: 'committed', runId: 'catch-up',
+        selectedSheetKeys: [sheetKey], contextMessageIndices: [20, 100], originalStartMessageIndex: 20,
+        targetMessageIndex: 100, targetAiFloor: 100, batchSize: 1, completedUntilMessageIndex: index,
+        planSignature: 'catch-up', waveIndex: 0, bucketIndex: index === 20 ? 0 : 1, totalWaves: 1, totalBuckets: 2, updatedAt: index,
+      } : undefined,
       operations: [upsert(sheetKey, rows[rows.length - 1])], filledSheetKeys: [sheetKey], candidateChangedSheetKeys: [sheetKey],
       transactionContext: { writeSet: [{ kind: 'sheet', sheetKey }], baseRevision: null, assertFresh: () => {}, runCommit: async task => task() },
     });
@@ -163,28 +168,38 @@ describe.each(['native', 'sqlite'] as const)('%s 存档更正', mode => {
     expect(history(chat, 'sheet_gamma').lastCompletedAiFloor).toBe(30);
   });
 
-  it('末楼存档的候选归档在合并后冷启动仍可切回与再切', async () => {
+  it.each([false, true])('末楼存档的候选归档在合并后冷启动仍可切回与再切，含追平进度=%s', async catchUp => {
     const { chat, chatId, fill, cold } = setup(mode);
     chat.length = 101;
     const root = chat[100];
     frame(chat).checkpoint.reason = 'init';
-    Object.assign(root, { mes: 'A', swipes: ['A', 'B'], swipe_id: 0 });
-    const base = structuredClone(rollTailTag_ACU(root.TavernDB_ACU_IsolatedData[''])!);
-    const other = structuredClone(base);
-    other.storageFrame.logEntries.push({ seq: 1, source: 'auto_fill', operations: [upsert('sheet_beta', ['1', 'B'])] });
-    root.TavernDB_ACU_NativeSwipeState = { '': { version: 2, activeBody: 'A', activeFingerprint: computeSwipeFingerprint_ACU(chat, ''),
-      base: { 100: base }, entries: [{ body: 'A', frames: {} }, { body: 'B', frames: { 100: other } }] } };
-    expect((await fill(20, 'beta', [['1', 'early']])).saved).toBe(true);
-    expect(readSwipeArchive_ACU(chat, 100, '')?.entries[1].frames[100]).toEqual(other);
-    expect((await fill(100, 'beta', [['1', 'merged']])).saved).toBe(true);
+    const scope = { chatKey: chatId, isolationKey: '', isCurrent: () => true };
+    Object.assign(root, { mes: 'B', swipes: ['B'], swipe_id: 0 });
+    expect((await fill(100, 'beta', [['1', 'B']])).saved).toBe(true);
+    const other = structuredClone(root.TavernDB_ACU_IsolatedData['']);
+    root.swipe_id = 1;
+    const intent = captureNativeSwipeTableIntent_ACU(chat, 100);
+    expect(intent).not.toBeNull();
+    root.swipes.push('A');
+    root.mes = 'A';
+    expect(await registerNativeSwipeTableCandidate_ACU(scope, intent!)).toBe('updated');
+    expect((await fill(20, 'beta', [['1', 'early']], catchUp)).saved).toBe(true);
+    expect(readSwipeArchive_ACU(chat, 100, '')?.entries[0].frames[100]).toEqual(other);
+    expect((await fill(100, 'beta', [['1', 'merged']], catchUp)).saved).toBe(true);
     expect((await cold())?.sheet_beta.content[1]).toEqual(['1', 'merged']);
-    expect(readSwipeArchive_ACU(chat, 100, '')?.entries[1].frames[100]).toEqual(other);
-    for (const [slot, value] of [[1, 'B'], [0, 'merged']] as const) {
+    expect(readSwipeArchive_ACU(chat, 100, '')?.entries[0].frames[100]).toEqual(other);
+    expect(readSwipeArchive_ACU(chat, 100, '')?.entries[1].frames[100]).toEqual(chat[100].TavernDB_ACU_IsolatedData['']);
+    expect((await fill(100, 'beta', [['2', 'next']])).saved).toBe(true);
+    expect((await cold())?.sheet_beta.content[2]).toEqual(['2', 'next']);
+    expect(readSwipeArchive_ACU(chat, 100, '')?.entries[0].frames[100]).toEqual(other);
+    for (const [slot, value] of [[0, 'B'], [1, 'merged']] as const) {
       Object.assign(chat[100], { mes: chat[100].swipes[slot], swipe_id: slot });
-      expect(await restoreNativeSwipeTableCandidate_ACU({ chatKey: chatId, isolationKey: '', isCurrent: () => true }, 100)).toBe('updated');
+      expect(await restoreNativeSwipeTableCandidate_ACU(scope, 100)).toBe('updated');
       expect((await cold())?.sheet_beta.content[1]).toEqual(['1', value]);
+      expect(currentJsonTableData_ACU?.sheet_beta.content[2]).toEqual(slot === 1 ? ['2', 'next'] : undefined);
     }
   });
+
   it('存档→更正→下一层按顺序生效，进度停在所属楼层而非存档楼层', async () => {
     const { chat, saveChat } = setup(mode);
     frame(chat).logEntries.push({ seq: 1, ownerMessageIndex: 20, targetMessageIndex: 100, aiFloor: 20,
