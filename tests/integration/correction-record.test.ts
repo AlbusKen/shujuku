@@ -1,12 +1,19 @@
+// @vitest-environment jsdom
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { _set_SillyTavern_API_ACU, SillyTavern_API_ACU } from '../../src/shared/host-api';
 import { _set_currentChatFileIdentifier_ACU, currentJsonTableData_ACU, settings_ACU } from '../../src/service/runtime/state-manager';
 import { disposeStorageProvider, initStorageProvider } from '../../src/service/table/table-storage-strategy';
 import { captureAiMessageSnapshot_ACU } from '../../src/data/gateways/chat-message-snapshot';
-import { assertWriteTargetNotBeforeReplayRoot_ACU, persistTableMutationLogV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
+import { assertWriteTargetNotBeforeReplayRoot_ACU, commitCurrentFloorTemplateChanges_ACU, persistTableMutationLogV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
+import { buildAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
+import { computeSwipeFingerprint_ACU, readSwipeArchive_ACU, rollTailTag_ACU } from '../../src/service/table/native-swipe-archive';
+import { restoreNativeSwipeTableCandidate_ACU } from '../../src/service/table/native-swipe-table';
 import { clearLiveReplayCache_ACU, collectScheduleSummaryFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
+
+import * as profiles from '../../src/data/repositories/profile-repo';
 
 const originalApi = SillyTavern_API_ACU;
 const sheet = (name: string, rows: string[][] = []) => ({
@@ -26,6 +33,7 @@ function setup(storageMode: 'native' | 'sqlite') {
   const chat: any[] = Array.from({ length: 161 }, (_, index) => ({ is_user: index === 0, mes: `楼层 ${index}` }));
   const data = { mate: { type: 'acu', version: 1 }, sheet_beta: sheet('beta', [['1', 'old']]) };
   chat[100].TavernDB_ACU_IsolatedData = slot({ version: 2, checkpoint: { kind: 'full', reason: 'compaction', createdAt: 1, data }, logEntries: [] });
+  vi.spyOn(profiles, 'readProfileTemplateFromStorage_ACU').mockReturnValue(JSON.stringify(data));
   let disk = JSON.stringify(chat);
   const saveChat = vi.fn(async () => { disk = JSON.stringify(chat); });
   _set_SillyTavern_API_ACU({ chat, chatId, getCurrentChatId: () => chatId, saveChat, chatMetadata: {} } as any);
@@ -45,12 +53,13 @@ function setup(storageMode: 'native' | 'sqlite') {
     await initStorageProvider();
     return currentJsonTableData_ACU;
   }
-  return { chat, fill, cold, saveChat, disk: () => JSON.parse(disk) };
+  return { chat, chatId, fill, cold, saveChat, disk: () => JSON.parse(disk) };
 }
 
 afterEach(() => {
   disposeStorageProvider();
   clearLiveReplayCache_ACU();
+  vi.restoreAllMocks();
   _set_SillyTavern_API_ACU(originalApi);
 });
 
@@ -58,6 +67,8 @@ it('普通写入不得早于存档，更正只允许写到存档且所属楼不�
   const { chat } = setup('native');
   const allowed = (targetMessageIndex: number, ownerMessageIndex?: number) =>
     assertWriteTargetNotBeforeReplayRoot_ACU({ chat, isolationKey: '', targetMessageIndex, ownerMessageIndex }).allow;
+  expect(allowed(-1)).toBe(true);
+  expect(allowed(Number.NaN)).toBe(true);
   expect(allowed(99)).toBe(false);
   expect(allowed(100)).toBe(true);
   expect(allowed(101)).toBe(true);
@@ -67,7 +78,113 @@ it('普通写入不得早于存档，更正只允许写到存档且所属楼不�
   expect(allowed(101, 20)).toBe(false);
 });
 
+function history(chat: any[], sheetKey: string) {
+  return resolveTableHistoryStateFromChat_ACU(chat, { sheetKey, isolationKey: '', settings: settings_ACU, isSummaryTable: false });
+}
+
+function timeline(chat: any[], kind: string, data: ReturnType<typeof sheet>, lastFilledAiFloor?: number) {
+  const events = frame(chat).sheetTimelineEvents ??= [];
+  events.push({ ordinal: events.length, checkpoint: {
+    kind: 'sheet_full', reason: 'schema_change', createdAt: 2, sheetKey: data.uid, data,
+    timeline: { kind, activateAtMessageIndex: 100, afterSeq: 0 },
+    ...(lastFilledAiFloor ? { scheduleSummary: { lastFilledAiFloor } } : {}),
+  } });
+}
+
 describe.each(['native', 'sqlite'] as const)('%s 存档更正', mode => {
+  it('存档列无法对齐时返回失败，零保存，磁盘与冷读均不变', async () => {
+    const { chat, fill, saveChat, cold, disk } = setup(mode);
+    Object.assign(frame(chat).checkpoint.data.sheet_beta, {
+      content: [['row_id', 'unknown'], ['1', 'keep']],
+      sourceData: { ddl: 'CREATE TABLE beta (row_id INTEGER PRIMARY KEY, unknown TEXT);' },
+    });
+    await saveChat();
+    const before = disk();
+    const original = structuredClone((await cold())?.sheet_beta.content);
+    saveChat.mockClear();
+    await expect(fill(20, 'beta', [['1', 'wrong']])).resolves.toMatchObject({
+      saved: false, error: expect.stringContaining('更正记录无法对齐存档列：sheet_beta'),
+    });
+    expect(chat).toEqual(before);
+    expect(disk()).toEqual(before);
+    expect((await cold())?.sheet_beta.content).toEqual(original);
+    expect(saveChat).not.toHaveBeenCalled();
+  });
+
+  it('存档层引入新表，合并前后及冷启动仍从 101 楼开始', async () => {
+    const { chat, fill, cold } = setup(mode);
+    timeline(chat, 'sheet_introduction', sheet('gamma'));
+    const check = () => expect(history(chat, 'sheet_gamma')).toMatchObject({
+      lastCompletedAiFloor: 100, lastImportBaselineAiFloor: 100, lastTrackedUpdateAiFloor: 0, introductionFloor: 100,
+    });
+    expect((await fill(20, 'beta', [['1', 'early']])).saved).toBe(true);
+    check();
+    expect((await fill(100, 'beta', [['1', 'merged']])).saved).toBe(true);
+    check();
+    const data = await cold();
+    check();
+    const auto = buildAutoUpdatePlan_ACU(chat, data!, { autoUpdateFrequency: 1 }, '');
+    expect(auto.tablesToUpdate.find(item => item.sheetKey === 'sheet_gamma')?.allIndices).toEqual(chat.slice(101).map((_, i) => i + 101));
+  });
+
+  it('同楼改名、旧键写入后合并，填写进度仍属于同名表的当前键', async () => {
+    const { chat, fill, cold } = setup(mode);
+    frame(chat).checkpoint.data.sheet_current = sheet('current', [['1', 'keep']]);
+    timeline(chat, 'sheet_rebase', { ...sheet('renamed'), uid: 'sheet_current' }, 10);
+    timeline(chat, 'sheet_introduction', { ...sheet('renamed'), uid: 'sheet_legacy' }, 30);
+    const check = () => {
+      const summary = collectScheduleSummaryFromFramesV2_ACU(chat, '');
+      expect(summary.sheet_current?.lastFilledAiFloor).toBe(30);
+      expect(summary.sheet_legacy).toBeUndefined();
+      expect(history(chat, 'sheet_current').lastCompletedAiFloor).toBe(30);
+    };
+    expect((await fill(20, 'beta', [['1', 'early']])).saved).toBe(true);
+    check();
+    expect((await fill(100, 'beta', [['1', 'merged']])).saved).toBe(true);
+    check();
+    const data = await cold();
+    check();
+    expect(data?.sheet_current.name).toBe('renamed');
+    expect(data?.sheet_current.content[1]).toEqual(['1', 'keep']);
+  });
+
+  it('合并后冷读仍可从隐藏快照恢复行与进度', async () => {
+    const { chat, fill, cold } = setup(mode);
+    timeline(chat, 'sheet_hide', sheet('gamma', [['1', 'hidden']]), 30);
+    expect((await fill(20, 'beta', [['1', 'early']])).saved).toBe(true);
+    expect((await fill(100, 'beta', [['1', 'merged']])).saved).toBe(true);
+    expect((await cold())?.sheet_gamma).toBeUndefined();
+    const reveal = await commitCurrentFloorTemplateChanges_ACU({
+      storageMode: mode, isolationKey: '', guideData: { sheet_gamma: sheet('gamma'), sheet_beta: sheet('beta') },
+      sheetChanges: [{ kind: 'reveal', sheetKey: 'sheet_gamma', sheetData: sheet('gamma') as any }],
+    });
+    expect(reveal.saved, reveal.error).toBe(true);
+    expect((await cold())?.sheet_gamma.content[1]).toEqual(['1', 'hidden']);
+    expect(history(chat, 'sheet_gamma').lastCompletedAiFloor).toBe(30);
+  });
+
+  it('末楼存档的候选归档在合并后冷启动仍可切回与再切', async () => {
+    const { chat, chatId, fill, cold } = setup(mode);
+    chat.length = 101;
+    const root = chat[100];
+    frame(chat).checkpoint.reason = 'init';
+    Object.assign(root, { mes: 'A', swipes: ['A', 'B'], swipe_id: 0 });
+    const base = structuredClone(rollTailTag_ACU(root.TavernDB_ACU_IsolatedData[''])!);
+    const other = structuredClone(base);
+    other.storageFrame.logEntries.push({ seq: 1, source: 'auto_fill', operations: [upsert('sheet_beta', ['1', 'B'])] });
+    root.TavernDB_ACU_NativeSwipeState = { '': { version: 2, activeBody: 'A', activeFingerprint: computeSwipeFingerprint_ACU(chat, ''),
+      base: { 100: base }, entries: [{ body: 'A', frames: {} }, { body: 'B', frames: { 100: other } }] } };
+    expect((await fill(20, 'beta', [['1', 'early']])).saved).toBe(true);
+    expect(readSwipeArchive_ACU(chat, 100, '')?.entries[1].frames[100]).toEqual(other);
+    expect((await fill(100, 'beta', [['1', 'merged']])).saved).toBe(true);
+    expect((await cold())?.sheet_beta.content[1]).toEqual(['1', 'merged']);
+    expect(readSwipeArchive_ACU(chat, 100, '')?.entries[1].frames[100]).toEqual(other);
+    for (const [slot, value] of [[1, 'B'], [0, 'merged']] as const) {
+      Object.assign(chat[100], { mes: chat[100].swipes[slot], swipe_id: slot });
+      expect(await restoreNativeSwipeTableCandidate_ACU({ chatKey: chatId, isolationKey: '', isCurrent: () => true }, 100)).toBe('updated');
+      expect((await cold())?.sheet_beta.content[1]).toEqual(['1', value]);
+    }
+  });
   it('存档→更正→下一层按顺序生效，进度停在所属楼层而非存档楼层', async () => {
     const { chat, saveChat } = setup(mode);
     frame(chat).logEntries.push({ seq: 1, ownerMessageIndex: 20, targetMessageIndex: 100, aiFloor: 20,
