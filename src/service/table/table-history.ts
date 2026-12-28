@@ -357,7 +357,12 @@ export function resolveTableHistoryStatesFromChat_ACU(
         for (const { frame, aiFloor } of framesByIsolation.get(options.isolationKey)!) {
             if (!isV2TagData_ACU({ storageFrame: frame })) continue;
             for (const key of keys) {
-                baseline = Math.max(baseline, getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor));
+                // 旧导入存档可能只有表数据、没有该键的摘要。换键后保留这份导入起点，
+                // 不把它当作填表记录，也不覆盖显式保存的进度。
+                const imported = getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor);
+                const inheritedImport = key !== sheetKey && frame.checkpoint?.reason === 'import'
+                    && frame.checkpoint.data[key] && !frame.checkpoint.scheduleSummary?.[key];
+                baseline = Math.max(baseline, inheritedImport ? aiFloor : imported);
                 const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
                 if (Array.isArray(columns)) newColumns.set(sheetKey, mergeNewColumnProgress_ACU(newColumns.get(sheetKey), columns));
             }

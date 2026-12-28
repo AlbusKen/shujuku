@@ -4631,6 +4631,20 @@ async function persistTableMutationLogV2Core_ACU(
             && (historyEvidence.status === 'present' || historyEvidence.status === 'may_exist')
             ? 'sheet_reveal' as const
             : 'sheet_introduction' as const;
+          // 手动首次建表时，结构已经由本次锚点提供。整表替换会在追平后把加入层前
+          // 补出的行全部清空；这里只把新表的初始行记成增量，已有表的替换语义不变。
+          if (timelineKind === 'sheet_introduction' && options.source === 'manual_crud') {
+            const index = operations.findIndex(op => op.kind === 'sheet_replace' && op.sheetKey === sheetKey);
+            const initial = operations[index];
+            if (initial?.kind === 'sheet_replace' && initial.sheet.content.length > 1
+              && operations.filter(op => 'sheetKey' in op && op.sheetKey === sheetKey).length === 1) {
+              const rows = initial.sheet.content.slice(1).map(cells => ({
+                kind: 'row_upsert' as const, sheetKey, rowId: String(cells[0]), cells,
+              }));
+              operations.splice(index, 1, ...rows);
+            }
+          }
+
           // timeline 决定回放时该表在本楼何时进入 state：必须早于本次追加的增量，且不得早于同楼已有事件。
           introduced.push({
             ...sheetCheckpointResult.checkpoint,

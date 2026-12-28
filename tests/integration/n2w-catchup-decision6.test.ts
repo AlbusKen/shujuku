@@ -443,18 +443,28 @@ describe.each(['native', 'sqlite'] as const)('N2W 决定6 一键追平与100/160
       },
     };
     write();
-    const loaded = await cold();
-    expect(loaded.sheet_b_new).toBeDefined();
-
+    const restored = await replay();
+    expect(restored.sheet_b_old).toBeUndefined();
+    expect(values(restored.sheet_b_new)).toEqual(['旧键原值']);
+    runtime._set_currentJsonTableData_ACU(restored);
     const hist = history('sheet_b_new');
     // 换键归并的表不是新表，不能产生 introductionFloor=160，也不得把追平拉回第 1 楼
     expect(hist.introductionFloor).toBeUndefined();
+    expect(hist.lastImportBaselineAiFloor).toBe(100);
+    expect(hist.lastTrackedUpdateAiFloor).toBe(0);
     const plan = await prepareManualCatchUpPlan_ACU(['sheet_b_new']);
     expect(plan.success, plan.error).toBe(true);
     expect(plan.plan?.waves.flatMap(w => w.messageIndices)[0]).toBe(100);
+
+    const loaded = await cold();
+    expect(loaded.sheet_b_new).toBeDefined();
+    expect(loaded.sheet_b_old).toBeUndefined();
+    expect(values(loaded.sheet_b_new)).toEqual(['旧键原值']);
+    expect(history('sheet_b_new')).toEqual(hist);
+    expect((await prepareManualCatchUpPlan_ACU(['sheet_b_new'])).plan?.waves.flatMap(w => w.messageIndices)[0]).toBe(100);
   });
 
-  it('决定6：普通历史缺表（非 sheet_introduction，仅在后续楼层由 sheet_replace 出现）不能被当成新表去补早期楼层', async () => {
+  it('决定6：手动增删引入新表不算填表记录，追平从首楼补齐并保留手动行', async () => {
     advance(16);
     const a = makeSheet('sheet_a', 'A', 0, 1);
     a.content.push(['1', 'A原值']);
@@ -470,7 +480,7 @@ describe.each(['native', 'sqlite'] as const)('N2W 决定6 一键追平与100/160
     writeInitFullCheckpointFrameV2_ACU({ chat: host.chat, targetIndex: 9, isolationKey: '', checkpoint: root.checkpoint });
     write();
     await cold();
-    // 第 14 楼（index 13）通过正常 persist 以 sheet_replace 出现 sheet_b（无 sheet_introduction，且无 filledSheetKeys）
+    // 第 14 楼的手动 sheet_replace 会补写 sheet_introduction，但不写 filledSheetKeys。
     const bWithRow = structuredClone(bSheet);
     bWithRow.content.push(['1', 'B14']);
     const cur = await replay();
@@ -493,17 +503,22 @@ describe.each(['native', 'sqlite'] as const)('N2W 决定6 一键追平与100/160
     expect(loaded.sheet_b, 'sheet_b should exist in replayed runtime').toBeDefined();
 
     runtime.settings_ACU.manualUpdateBatchSize = 2;
-    expect(history('sheet_b').introductionFloor).toBeUndefined();
-    expect(history('sheet_b').lastCompletedAiFloor).toBe(0);
+    const hist = history('sheet_b');
+    expect(hist.introductionFloor).toBe(14);
+    expect(hist.lastTrackedUpdateAiFloor).toBe(0);
+    expect(hist.hasTrackedUpdate).toBe(false);
+    const plan = await prepareManualCatchUpPlan_ACU(['sheet_b']);
+    expect(plan.plan?.waves.flatMap(w => w.messageIndices)[0]).toBe(0);
     host.respond.mockImplementation(async ({ floors }) =>
       insert('sheet_b', floors.map((n: number) => `B-${n}`), 1));
 
     const out = await catchUp(['sheet_b']);
     expect(out.success, out.error).toBe(true);
-    // 普通历史缺表在缺少 sheet_b 的第 1–13 楼不得被当成新表注入更正记录到存档层
+    const floors = Array.from({ length: 16 }, (_, i) => i + 1);
+    expect(requests().flatMap(([, batch]) => batch)).toEqual(floors);
     const final = await cold();
-    expect(frame(10).checkpoint.data.sheet_b).toBeUndefined();
+    expect(values(frame(10).checkpoint.data.sheet_b)).toEqual(floors.slice(0, 10).map(n => `B-${n}`));
     expect(frame(10).logEntries).toEqual([]);
-    expect(values(final.sheet_b)).toEqual(['B14', 'B-15', 'B-16']);
+    expect(values(final.sheet_b).sort()).toEqual(['B14', ...floors.map(n => `B-${n}`)].sort());
   });
 });

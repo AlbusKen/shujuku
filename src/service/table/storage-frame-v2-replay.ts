@@ -2245,7 +2245,12 @@ export function supersedeSameNameSheetForReplay_ACU(
     incomingSheet.sourceData = { ...incomingSheet.sourceData, tableAliases: existing.sourceData?.tableAliases };
     sameNameKeys.length = 0;
   }
-  const canonicalKey = candidate[incomingKey] ? incomingKey : sameNameKeys[0] ?? incomingKey;
+  // 同名换键时，若只有新键属于当前模板，就把旧表的数据和后续引用一起归到新键。
+  // 否则保留已有持久键，尤其不能因旧模板记录重现而把当前键换回去。
+  const rekey = !existing && mode !== 'replace' && identity.preferredKeys?.includes(incomingKey)
+    && sameNameKeys.some(key => canonicalizeDisplayName_ACU((candidate[key] as Sheet_ACU).name) === incomingName)
+    && !sameNameKeys.some(key => identity.preferredKeys?.includes(key));
+  const canonicalKey = existing || rekey ? incomingKey : sameNameKeys[0] ?? incomingKey;
   let before = candidate[canonicalKey] as Sheet_ACU | undefined;
   const canonicalName = canonicalizeDisplayName_ACU(incomingSheet.name);
   const rowCount = (sheet: Sheet_ACU | undefined): number => (Array.isArray(sheet?.content) ? Math.max(0, sheet!.content.length - 1) : 0);
@@ -2275,7 +2280,11 @@ export function supersedeSameNameSheetForReplay_ACU(
       ...(mode === 'replace' ? { supersededRows: rowCount(loser) } : {}),
     });
   }
-  if (before && mode !== 'replace') Object.assign(incomingSheet, reuseSheetDataByName_ACU(before, incomingSheet, mode));
+  if (before && mode !== 'replace') {
+    const merged = reuseSheetDataByName_ACU(before, incomingSheet, mode);
+    if (rekey) merged.uid = incomingSheet.uid;
+    Object.assign(incomingSheet, merged);
+  }
   if (batchContext && batchContext.batchOtherIdentityNames.size > 0 && Array.isArray(incomingSheet.sourceData?.tableAliases)) {
     const filteredAliases = incomingSheet.sourceData.tableAliases.filter(alias => {
       const canonical = canonicalizeDisplayName_ACU(alias);
@@ -3311,11 +3320,10 @@ function projectReplayIdentity_ACU(
     const floor = summary?.introductionFloor;
     if (floor && Number.isInteger(floor) && floor > 0) introductionFloors.set(key, floor);
   }
-  // 单表基底不需要模板优先级；单表 checkpoint 的接管也只依据现场活跃表。
+  // 单表基底也可能遇到同名换键。在第一次需要比较两张表时再读取模板优先级。
   let template: TableDataObject_ACU | null | undefined;
   const identity = createReplayIdentityMergeContext_ACU(null);
-  function merge(stage: string): void {
-    if (Object.keys(state).length < 2) return;
+  function ensurePreferences(): void {
     if (template === undefined) {
       const scope = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey, readOnly: true });
       const snapshot = scope ?? getEffectiveGlobalTemplateForChat_ACU(getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: true }), { chat, isolationKey });
@@ -3324,6 +3332,10 @@ function projectReplayIdentity_ACU(
       identity.preferredKeys = preferences.preferredKeys;
       identity.distinctCurrentNames = preferences.distinctCurrentNames;
     }
+  }
+  function merge(stage: string): void {
+    if (Object.keys(state).length < 2) return;
+    ensurePreferences();
     mergeSameNameSheetIdentitiesForReplay_ACU(state, identity, stage);
   }
   try {
@@ -3335,6 +3347,7 @@ function projectReplayIdentity_ACU(
         ? getValidatedSheetCheckpoints_ACU(ref.frame, ref.messageIndex).map(cp => ({ ...cp, data: sheetHeader_ACU(cp.data) })) : [];
       const timeline = getValidatedTimelineCheckpointsForFrame_ACU(checkpoints);
       const untimed = checkpoints.filter(cp => !cp.timeline);
+      if (checkpoints.some(cp => !state[cp.sheetKey] && cp.timeline?.kind !== 'sheet_hide')) ensurePreferences();
       applyReplaySheetDefinitions_ACU(state, untimed, identity);
       if (untimed.length) dirty = true;
       let cursor = 0;
@@ -3345,9 +3358,10 @@ function projectReplayIdentity_ACU(
         for (const cp of timeline.slice(start, cursor)) {
           const key = redirectReplaySheetKey_ACU(identity, cp.sheetKey);
           const existed = Boolean(state[key]);
+          const priorMerges = identity.merges.length;
           applyReplaySheetDefinitions_ACU(state, [cp], identity, timeline);
-          // 重填先于原加入层写入时，保留的同批空引入只维护结构，不覆盖已重填的前沿。
-          if (cp.timeline?.kind !== 'sheet_introduction' || existed || key !== cp.sheetKey
+          // 已提前补入或由旧键归并来的表只更新结构，不能重新起算加入层。
+          if (cp.timeline?.kind !== 'sheet_introduction' || existed || identity.merges.length !== priorMerges || key !== cp.sheetKey
             || redirectReplaySheetKey_ACU(identity, key) !== key || introductionFloors.has(key)) continue;
           const floor = introductionBaselineAiFloor_ACU(ref.aiFloor, ref.messageIndex, rootMessageIndex, cp.scheduleSummary);
           if (floor) introductionFloors.set(key, floor);

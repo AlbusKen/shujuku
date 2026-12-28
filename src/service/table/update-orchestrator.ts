@@ -1112,15 +1112,16 @@ function rebindBatchSheetKeys_ACU(
             if (target[key]) return true;
             if (refill?.eligible && !refill.eligible.has(key)) return true;
             const nameTaken = claimedNames.has(canonicalizeDisplayName_ACU(source[key]?.name));
-            // 手动重填写入存档前更正时，允许选中的新表使用清理后的空结构；不带入后续行。
+            // 追平资格由规划决定；后续手动行不代表填过表，也不能提前带入历史批次。
             if (!nameTaken && refill?.correctionIndex === undefined) return true;
             if (refillSheets) {
-                if (refillSheets[key]?.content?.length !== 1) {
+                const sheet = refillSheets[key];
+                if (!Array.isArray(sheet?.content?.[0]) || (!refill?.eligible && sheet.content.length !== 1)) {
                     if (!nameTaken) return true; // 沿用原别名解析，找不到可信目标仍拒绝。
                     throw new Error('重填同名表缺少可信空表结构，无法安全写入。');
                 }
                 if (nameTaken) restoreReusedSheetNames_ACU(target, refillSheets);
-                target[key] = cloneJsonValue_ACU(refillSheets[key]);
+                target[key] = cloneJsonValue_ACU({ ...sheet, content: [sheet.content[0]] });
                 return true;
             }
             missing.push({ selector: key, sourceSheetKey: key, sourceSheetName: source[key].name, reason: 'no_target_candidate' });
@@ -5348,7 +5349,8 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
         let lastCompletedAiFloor = history.lastCompletedAiFloor;
         if (history.introductionFloor) {
             lastCompletedAiFloor = history.lastTrackedUpdateAiFloor;
-            if (!lastCompletedAiFloor) unfilledIntroductions.add(sheetKey);
+            // 加入层之前的空响应只推进进度，续跑仍需给尚无结构的历史批次提供表头。
+            if (lastCompletedAiFloor < history.introductionFloor) unfilledIntroductions.add(sheetKey);
         }
         return {
             sheetKey,
