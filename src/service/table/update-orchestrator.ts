@@ -1095,6 +1095,11 @@ function sanitizeRetryFeedback_ACU(value: unknown, maxLength = MAX_RETRY_FEEDBAC
         .slice(0, maxLength);
 }
 
+// 历史缺表只补结构：保留 seedRows 会让 native 在首次插入时再次生成旧行。
+function cloneHistoricalSheetHeader_ACU(sheet: Sheet_ACU): Sheet_ACU {
+    return cloneJsonValue_ACU({ ...sheet, content: [sheet.content[0]], seedRows: undefined });
+}
+
 // 当前键在历史中缺失、同名历史表又已有自己的当前键时，不能按旧名将新表绑到原表。
 function rebindBatchSheetKeys_ACU(
     keys: string[], source: Record<string, any> | null | undefined, target: Record<string, any>,
@@ -1120,7 +1125,7 @@ function rebindBatchSheetKeys_ACU(
                     throw new Error('重填同名表缺少可信空表结构，无法安全写入。');
                 }
                 if (nameTaken) restoreReusedSheetNames_ACU(target, refillSheets);
-                target[key] = cloneJsonValue_ACU({ ...sheet, content: [sheet.content[0]] });
+                target[key] = cloneHistoricalSheetHeader_ACU(sheet);
                 return true;
             }
             missing.push({ selector: key, sourceSheetKey: key, sourceSheetName: source[key].name, reason: 'no_target_candidate' });
@@ -1556,7 +1561,9 @@ function restoreReusedSheetNames_ACU(base: Record<string, any>, current: Record<
     }
 }
 
-function mergeGuideStructureIntoBaseData_ACU(data: Record<string, any>): Record<string, any> {
+function mergeGuideStructureIntoBaseData_ACU(
+    data: Record<string, any>, plannedCatchUpSheetKeys?: ReadonlySet<string>,
+): Record<string, any> {
     const base = cloneTableDataSnapshot_ACU(data) || {};
     const batchIsoKey = getCurrentIsolationKey_ACU();
     const sheetGuideForBatch = getChatSheetGuideDataForIsolationKey_ACU(batchIsoKey);
@@ -1572,7 +1579,9 @@ function mergeGuideStructureIntoBaseData_ACU(data: Record<string, any>): Record<
         if (base[sheetKey]) {
             restoreGuideStructure(base[sheetKey], guideBase[sheetKey]);
         } else {
-            base[sheetKey] = JSON.parse(JSON.stringify(guideBase[sheetKey]));
+            base[sheetKey] = plannedCatchUpSheetKeys?.has(sheetKey)
+                ? cloneHistoricalSheetHeader_ACU(guideBase[sheetKey])
+                : cloneJsonValue_ACU(guideBase[sheetKey]);
         }
     });
     return base;
@@ -1583,6 +1592,7 @@ async function loadV2ReplayMergeBase_ACU(
     options: { maxMessageIndex?: number; preserveHistoricalSchema?: boolean; chatOverrideForReplay?: any[] } = {},
     replayEvidence?: import('./v2-replay-session').V2ReplayEvidence_ACU | null,
     chatView?: TableFillChatView_ACU,
+    plannedCatchUpSheetKeys?: ReadonlySet<string>,
 ): Promise<{ data: Record<string, any> | null; attempted: boolean; failed?: string }> {
     const chat = options.chatOverrideForReplay ?? chatView?.chat ?? getChatArray_ACU();
     if (!Array.isArray(chat) || chat.length === 0) return { data: null, attempted: false };
@@ -1622,7 +1632,7 @@ async function loadV2ReplayMergeBase_ACU(
         if (!hasUsableRuntimeTableData_ACU(cloned)) return { data: null, attempted: true };
         const mergedData = options.preserveHistoricalSchema
             ? (cloned as Record<string, any>)
-            : mergeGuideStructureIntoBaseData_ACU(cloned as Record<string, any>);
+            : mergeGuideStructureIntoBaseData_ACU(cloned as Record<string, any>, plannedCatchUpSheetKeys);
         if (!chatView && !options.preserveHistoricalSchema) {
             _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(mergedData)));
         }
@@ -2003,6 +2013,7 @@ export async function buildBatchMergeBase_ACU(
         chatOverrideForReplay?: any[];
     } = {},
     replayEvidence?: import('./v2-replay-session').V2ReplayEvidence_ACU | null,
+    plannedCatchUpSheetKeys?: ReadonlySet<string>,
 ): Promise<{ data: Record<string, any> | null; error: string | null }> {
     try {
         const { chatView } = options;
@@ -2019,7 +2030,7 @@ export async function buildBatchMergeBase_ACU(
             if (liveRuntimeBase) return { data: liveRuntimeBase, error: null };
         }
         if (hasBoundedScope) {
-            const v2ReplayResult = await loadV2ReplayMergeBase_ACU(batchNumber, replayOptions, replayEvidence, chatView);
+            const v2ReplayResult = await loadV2ReplayMergeBase_ACU(batchNumber, replayOptions, replayEvidence, chatView, plannedCatchUpSheetKeys);
             if (v2ReplayResult.data) return { data: v2ReplayResult.data, error: null };
             if (v2ReplayResult.failed) {
                 // 回放坏了：绝不能退化为空基底去填表，否则 AI 会按空表生成 INSERT，
@@ -3854,7 +3865,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                     ...(refillCandidate ? { chatOverrideForReplay: refillCandidate } : {}),
                     ...(mergeBaseChatOverride && mergeBaseChatOverride !== bucketLiveChat ? { chatOverrideForReplay: mergeBaseChatOverride } : {}),
                     ...(chatView ? { chatView } : {}),
-                }, replayEvidence);
+                }, replayEvidence, hasLaterMutations ? options.plannedCatchUpSheetKeys : undefined);
             if (!baseResult.data) {
                 bucket.plannedJobs.forEach(job => failedGroups.add(job.group.key));
                 firstError = firstError || baseResult.error || '无法构建合并基底，操作已终止。';

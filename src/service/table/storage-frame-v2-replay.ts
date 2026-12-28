@@ -2529,14 +2529,18 @@ function applyReplaySheetDefinitions_ACU(
         ? hiddenSheets?.get(key) : undefined;
       if (hidden) hiddenSheets?.delete(key);
       const previous = hidden?.preHide ?? candidate[key] as Sheet_ACU | undefined;
-      // 追平新表时，原始引入不应把已前移的列当成删列隐藏。
+      // 引入或恢复时的旧表头不代表删除了追平已前移、尚未到达原加列楼层的列。
       const pending = pendingColumns?.get(key);
-      if (previous && pending?.size && checkpoint.timeline?.kind === 'sheet_introduction') {
+      if (previous && pending?.size
+        && (checkpoint.timeline?.kind === 'sheet_introduction' || checkpoint.timeline?.kind === 'sheet_reveal')) {
         const later = previous.content[0].filter((name): name is string => !!name && pending.has(name) && !sheet.content[0].includes(name));
         if (later.length) {
           const extended = appendCorrectionColumns_ACU(sheet, previous, later);
           sheet.sourceData = extended.sourceData;
           sheet.content[0] = extended.content[0];
+          // 快照独有的行也要与扩展后的表头等宽。
+          const padding = Array(later.length).fill(null);
+          for (let i = 1; i < sheet.content.length; i++) sheet.content[i].push(...padding);
         }
       }
       if (previous && (hidden || (checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
