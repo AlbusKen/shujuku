@@ -238,7 +238,8 @@ describe.each(['native', 'sqlite'] as const)('N2W 候选回复归档放行边界
     const patches = planNativeSwipeStateReconcileForWrite_ACU({
       beforeChat: chat, afterChat, isolationKey: '', targetIndex: 100, policy: 'sync_or_invalidate', source: 'group_fill',
     });
-    expect(patches).toMatchObject([{ messageIndex: 100, action: 'invalidated' }]);
+    // N2 前旧路径，经理裁定维持
+    expect(patches).toMatchObject([{ messageIndex: 100, action: postMerge ? 'invalidated' : 'synced' }]);
   });
 
   it.each([false, true])('只有 filledSheetKeys 没有行操作（postMerge=%s）必须使归档失效', async postMerge => {
@@ -247,7 +248,12 @@ describe.each(['native', 'sqlite'] as const)('N2W 候选回复归档放行边界
     const res = await fill(100, [['1', postMerge ? 'merged' : 'B']], { ops: [] });
     expect(res.saved, res.error).toBe(true);
     await cold();
-    expect(readSwipeArchive_ACU(disk(), 100, '')).toBeNull();
+    if (postMerge) {
+      expect(readSwipeArchive_ACU(disk(), 100, '')).toBeNull();
+    } else {
+      // N2 前旧路径，经理裁定维持
+      expect(readSwipeArchive_ACU(disk(), 100, '')).not.toBeNull();
+    }
   });
 
   it('新增更正记录同时改结构（sheetTimelineEvents）或改新列进度，不能无条件放行同步', async () => {
@@ -293,5 +299,98 @@ describe.each(['native', 'sqlite'] as const)('N2W 候选回复归档放行边界
       beforeChat: chat, afterChat, isolationKey: '', targetIndex: 100, policy: 'sync_or_invalidate', source: 'group_fill',
     });
     expect(patches).toMatchObject([{ messageIndex: 100, action: 'invalidated' }]);
+  });
+
+  it('新增更正记录同时改单表快照、顶层字段或伪造新列进度必须使归档失效；合法补列推进可同步', async () => {
+    const { chat, initTwoCandidates } = setup(mode);
+    await initTwoCandidates(true);
+
+    // 1. 改 perSheetCheckpoints → invalidated
+    {
+      const afterChat = structuredClone(chat);
+      const f = frame(afterChat);
+      f.logEntries.push({
+        seq: f.logEntries.length + 1, entryId: 'corr-per-sheet', createdAt: Date.now(),
+        source: 'group_fill', targetMessageIndex: 100, ownerMessageIndex: 20, aiFloor: 20,
+        filledSheetKeys: ['sheet_beta'], changedSheetKeys: ['sheet_beta'], groupKeys: [],
+        operations: [upsert('sheet_beta', ['1', 'early'])],
+      });
+      f.headRevision = 'rev-corr-per-sheet';
+      f.perSheetCheckpoints = {
+        sheet_beta: {
+          kind: 'sheet_full', reason: 'schema_change', createdAt: Date.now(), sheetKey: 'sheet_beta',
+          data: makeSheet('beta', [['1', 'early']], true),
+        },
+      };
+      expect(planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: chat, afterChat, isolationKey: '', targetIndex: 100, policy: 'sync_or_invalidate', source: 'group_fill',
+      })).toMatchObject([{ messageIndex: 100, action: 'invalidated' }]);
+    }
+
+    // 2. 改顶层 independentData → invalidated
+    {
+      const afterChat = structuredClone(chat);
+      const f = frame(afterChat);
+      f.logEntries.push({
+        seq: f.logEntries.length + 1, entryId: 'corr-top-field', createdAt: Date.now(),
+        source: 'group_fill', targetMessageIndex: 100, ownerMessageIndex: 20, aiFloor: 20,
+        filledSheetKeys: ['sheet_beta'], changedSheetKeys: ['sheet_beta'], groupKeys: [],
+        operations: [upsert('sheet_beta', ['1', 'early'])],
+      });
+      f.headRevision = 'rev-corr-top';
+      afterChat[100].TavernDB_ACU_IsolatedData[''].independentData = { sheet_beta: makeSheet('beta', [['9', 'extra']]) };
+      expect(planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: chat, afterChat, isolationKey: '', targetIndex: 100, policy: 'sync_or_invalidate', source: 'group_fill',
+      })).toMatchObject([{ messageIndex: 100, action: 'invalidated' }]);
+    }
+
+    // 3. 伪造写前不存在的 newColumnProgress → invalidated
+    {
+      const afterChat = structuredClone(chat);
+      const f = frame(afterChat);
+      f.logEntries.push({
+        seq: f.logEntries.length + 1, entryId: 'corr-bogus-col', createdAt: Date.now(),
+        source: 'group_fill', targetMessageIndex: 100, ownerMessageIndex: 20, aiFloor: 20,
+        filledSheetKeys: ['sheet_beta'], changedSheetKeys: ['sheet_beta'], groupKeys: [],
+        operations: [upsert('sheet_beta', ['1', 'early'])],
+      });
+      f.headRevision = 'rev-corr-bogus-col';
+      f.newColumnProgress = {
+        sheet_beta: [{ header: 'memo', addedAiFloor: 100, completedAiFloor: 20, targetAiFloor: 100, autoPending: false }],
+      };
+      expect(planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat: chat, afterChat, isolationKey: '', targetIndex: 100, policy: 'sync_or_invalidate', source: 'group_fill',
+      })).toMatchObject([{ messageIndex: 100, action: 'invalidated' }]);
+    }
+
+    // 4. 合法补列更正推进已有列进度（存在 scheduleSummary.newColumns）→ synced
+    {
+      const beforeChat = structuredClone(chat);
+      const bf = frame(beforeChat);
+      bf.checkpoint.scheduleSummary = {
+        ...(bf.checkpoint.scheduleSummary || {}),
+        sheet_beta: {
+          ...(bf.checkpoint.scheduleSummary?.sheet_beta || {}),
+          newColumns: [{ header: 'memo', addedAiFloor: 100, completedAiFloor: 0, targetAiFloor: 100, autoPending: true }],
+        },
+      };
+      const archive = readSwipeArchive_ACU(beforeChat, 100, '')!;
+      archive.activeFingerprint = (await import('../../src/service/table/native-swipe-archive')).computeSwipeFingerprint_ACU(beforeChat, '');
+      const afterChat = structuredClone(beforeChat);
+      const af = frame(afterChat);
+      af.logEntries.push({
+        seq: af.logEntries.length + 1, entryId: 'corr-valid-col', createdAt: Date.now(),
+        source: 'group_fill', targetMessageIndex: 100, ownerMessageIndex: 20, aiFloor: 20,
+        filledSheetKeys: [], changedSheetKeys: ['sheet_beta'], groupKeys: [],
+        operations: [upsert('sheet_beta', ['1', 'early'])],
+      });
+      af.headRevision = 'rev-corr-valid-col';
+      af.newColumnProgress = {
+        sheet_beta: [{ header: 'memo', addedAiFloor: 100, completedAiFloor: 20, targetAiFloor: 100, autoPending: false }],
+      };
+      expect(planNativeSwipeStateReconcileForWrite_ACU({
+        beforeChat, afterChat, isolationKey: '', targetIndex: 100, policy: 'sync_or_invalidate', source: 'group_fill',
+      })).toMatchObject([{ messageIndex: 100, action: 'synced' }]);
+    }
   });
 });

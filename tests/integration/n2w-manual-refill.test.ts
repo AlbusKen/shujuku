@@ -329,6 +329,11 @@ describe.each(['native', 'sqlite'] as const)('N2W 手动重填对抗 (%s)', mode
     const out = await orchestrateManualUpdate_ACU(['sheet_a'], processUpdates_ACU, refresh, { clearBeforeUpdate: true });
     spy.mockRestore();
     expect(out.success).toBe(false);
+    expect(out.committedBucketCount).toBe(1);
+    expect(out.dataCommitted).toBe(true);
+    expect(out.error).toContain('数据已保存到聊天');
+    expect(out.error).toContain('运行时刷新失败');
+    expect(out.error).not.toContain('已恢复清理前的');
 
     // 关键断言：首批已落盘，绝不能因 post-save reload 抛异常而被当成 committedBucketCount===0 写回旧数据和旧索引！
     const after = await cold();
@@ -337,5 +342,33 @@ describe.each(['native', 'sqlite'] as const)('N2W 手动重填对抗 (%s)', mode
       sheetKey: 'sheet_a', isolationKey: '', settings: runtime.settings_ACU, isSummaryTable: false,
     }).lastCompletedAiFloor).toBe(2);
     expect(origReload).toBeDefined();
+  });
+
+  it('首批保存成功但 reloadStorageProvider 返回失败/降级结果时（SQLite 早期批次），计入已提交并停止，不写回旧备份', async () => {
+    if (mode !== 'sqlite') return;
+    await seed(6, 12);
+    host.respond.mockImplementation(async ({ floors }, _, { targetSheetKeys: [key] }) =>
+      insert(key, floors.map((n: number) => `${key}-${n}`)));
+
+    const spy = vi.spyOn(storageStrategy, 'reloadStorageProvider').mockResolvedValueOnce({
+      ok: false, degraded: true, source: 'merged', failureCode: 'sqlite_reload_failed', error: 'RELOAD_DEGRADED',
+    } as any);
+
+    const out = await orchestrateManualUpdate_ACU(['sheet_a'], processUpdates_ACU, refresh, { clearBeforeUpdate: true });
+    spy.mockRestore();
+    expect(out.success).toBe(false);
+    expect(out.committedBucketCount).toBe(1);
+    expect(out.dataCommitted).toBe(true);
+    expect(out.error).toContain('数据已保存到聊天');
+    expect(out.error).toContain('运行时刷新失败');
+    expect(out.error).not.toContain('已恢复清理前的');
+    expect(host.respond).toHaveBeenCalledTimes(1);
+
+    const after = await cold();
+    expect(values(after.sheet_a)).toEqual(['sheet_a-1', 'sheet_a-2']);
+    expect(resolveTableHistoryStateFromChat_ACU(host.chat, {
+      sheetKey: 'sheet_a', isolationKey: '', settings: runtime.settings_ACU, isSummaryTable: false,
+    }).lastCompletedAiFloor).toBe(2);
+    expect(values(after.sheet_b)).toEqual(['B原1', 'B原2']);
   });
 });
