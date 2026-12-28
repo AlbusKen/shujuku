@@ -233,7 +233,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import type { IndependentModuleId_ACU } from '../../service/settings/independent-modules-service';
 import { settings_ACU } from '../../service/runtime/state-manager';
-import { saveSettings_ACU } from '../../service/settings/settings-service';
+import { setDeskPetJokesEnabled_ACU } from '../../service/settings/settings-write-service';
 import { notifyNoticeSettingsChanged_ACU } from '../../shared/notice-hub';
 import AcuBadge, { type AcuBadgeVariant } from '../components/_lib/AcuBadge.vue';
 import AcuButton from '../components/_lib/AcuButton.vue';
@@ -356,28 +356,12 @@ function goToModulePage(pageId: string): void {
 
 function onToggleDeskPetJokes(nextEnabled: boolean): void {
   if (isCorrupted.value || isBusy.value) return;
-  if (!settings_ACU) return;
-
-  const target = settings_ACU as Record<string, unknown>;
-  const hadField = Object.prototype.hasOwnProperty.call(
-    target,
-    'deskPetJokesEnabled',
-  );
-  const prevValue = target.deskPetJokesEnabled;
 
   localError.value = null;
-  target.deskPetJokesEnabled = Boolean(nextEnabled);
-  const saveResult = saveSettings_ACU();
-  if (saveResult?.saved === false) {
-    if (hadField) {
-      target.deskPetJokesEnabled = prevValue;
-    } else {
-      delete target.deskPetJokesEnabled;
-    }
+  const writeResult = setDeskPetJokesEnabled_ACU(Boolean(nextEnabled));
+  if (!writeResult.ok) {
     localError.value =
-      saveResult.warning ||
-      saveResult.error ||
-      modulesCopy.deskPetSubOption.saveFailed;
+      writeResult.message || modulesCopy.deskPetSubOption.saveFailed;
     settingsTick.value += 1;
     return;
   }

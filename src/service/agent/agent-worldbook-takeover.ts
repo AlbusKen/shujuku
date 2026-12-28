@@ -1602,13 +1602,26 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
     && shouldRestoreSnapshot
     && !pendingRecoveryReadFailed
     && (restoreUpdates.length === 0 || pendingSnapshotPersisted);
+  const canCleanupPersistentSnapshot = cleanupMode === 'full'
+    && !preserveDisabledControl
+    && canFinalizeSnapshot
+    && shouldRestoreSnapshot
+    && finalizedSnapshot.active !== true;
+  const canClearLegacySnapshot = cleanupMode === 'full' && shouldUseLegacySnapshot && restoreResult.skipped === 0 && restoreResult.failed === 0;
+  // 先执行可能抛错的内部临时条目清理，再收敛卡级 control=disabled，避免清理失败导致 control 已永久禁用而模块回滚开启。
+  const deletedFinalGreenlights = (await deleteInternalEntriesByComment_ACU(resolvedBookNames, AGENT_FINAL_GENERATION_GREENLIGHT_COMMENT_ACU)).deleted;
+  const deletedSnapshots = cleanupMode === 'full' ? (await deleteInternalEntriesByComment_ACU(resolvedBookNames, AGENT_WORLDBOOK_SNAPSHOT_COMMENT_ACU)).deleted : 0;
+
   let disabledControlWritten = false;
   if (canFinalizeSnapshot && shouldRestoreSnapshot) {
     try {
       const stateWritePatch: {
         snapshot: AgentWorldbookControlSnapshot_ACU;
         control?: Partial<AgentWorldbookControl_ACU>;
-      } = preserveDisabledControl && finalizedSnapshot.active !== true && restoreResult.failed === 0
+      } = preserveDisabledControl
+        && finalizedSnapshot.active !== true
+        && restoreResult.failed === 0
+        && restoreResult.skipped === 0
         ? { snapshot: finalizedSnapshot, control: { enabled: false, mode: 'disabled' } }
         : { snapshot: finalizedSnapshot };
       const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU(stateWritePatch);
@@ -1625,7 +1638,10 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
   } else if (preserveDisabledControl && !shouldRestoreSnapshot) {
     try {
       const currentState = await readAgentWorldbookStateFromWorldbooks_ACU();
-      if (currentState.source === 'worldbook'
+      // 若世界书仍残留未恢复的活跃快照（如签名失配），不得提前将 control 改为 disabled，留给上层报错拦截。
+      if (currentState.snapshot?.active === true) {
+        persistentSnapshot = currentState.snapshot;
+      } else if (currentState.source === 'worldbook'
         && (currentState.control?.enabled === true || currentState.control?.mode === 'agent')) {
         const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU({
           control: { enabled: false, mode: 'disabled' },
@@ -1642,20 +1658,12 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
       logWarn_ACU('[Agent世界书] 原地收敛卡级 Agent 配置为禁用失败。', error);
     }
   }
-  const canCleanupPersistentSnapshot = cleanupMode === 'full'
-    && !preserveDisabledControl
-    && canFinalizeSnapshot
-    && shouldRestoreSnapshot
-    && stateWriteFailed === 0
-    && finalizedSnapshot.active !== true;
-  const canClearLegacySnapshot = cleanupMode === 'full' && shouldUseLegacySnapshot && restoreResult.skipped === 0 && restoreResult.failed === 0;
-  const deletedFinalGreenlights = (await deleteInternalEntriesByComment_ACU(resolvedBookNames, AGENT_FINAL_GENERATION_GREENLIGHT_COMMENT_ACU)).deleted;
-  const deletedSnapshots = cleanupMode === 'full' ? (await deleteInternalEntriesByComment_ACU(resolvedBookNames, AGENT_WORLDBOOK_SNAPSHOT_COMMENT_ACU)).deleted : 0;
-  const deletedStateEntries = canCleanupPersistentSnapshot ? await deleteAgentWorldbookStateEntry_ACU() : 0;
+  const canDeleteStateEntry = canCleanupPersistentSnapshot && stateWriteFailed === 0;
+  const deletedStateEntries = canDeleteStateEntry ? await deleteAgentWorldbookStateEntry_ACU() : 0;
   const legacySnapshotCleared = canClearLegacySnapshot && clearLegacyPlotAgentWorldbookSnapshot_ACU() ? 1 : 0;
   const cleaned = deletedFinalGreenlights + deletedSnapshots + deletedStateEntries + legacySnapshotCleared;
   const changed = restoreResult.restored + restoreResult.failed + stateWriteFailed + cleaned + (disabledControlWritten ? 1 : 0);
-  setPlotAgentWorldbookSnapshot_ACU(canCleanupPersistentSnapshot
+  setPlotAgentWorldbookSnapshot_ACU(canDeleteStateEntry
     ? buildInactiveSnapshot_ACU(selectionSignature)
     : persistentSnapshot);
 

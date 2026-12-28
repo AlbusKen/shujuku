@@ -20,6 +20,11 @@ import { setContentReplaceEnabledBySettings } from '../../../service/optimizatio
 import { settings_ACU } from '../../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../../service/settings/settings-service';
 import { setAutoUpdateEnabled_ACU } from '../../../service/settings/settings-write-service';
+import {
+  isIndependentModuleEnabled_ACU,
+  setIndependentModuleEnabled_ACU,
+  type IndependentModuleId_ACU,
+} from '../../../service/settings/independent-modules-service';
 import type { WorldSimulationSettings_ACU } from '../../../service/simulation/model';
 import { getWorldSimulationRuntime_ACU } from '../../../service/simulation/simulation-runtime';
 import { notifyNoticeSettingsChanged_ACU } from '../../../shared/notice-hub';
@@ -55,8 +60,19 @@ const FEATURE_TOGGLE_DEFAULTS_ACU = {
 export type FeatureToggleKey_ACU = keyof typeof FEATURE_TOGGLE_DEFAULTS_ACU;
 const NOTICE_TOGGLES_ACU = new Set<string>(['silentModeEnabled', 'desktopPetEnabled', 'deskPetJokesEnabled', 'deskPetShowRealWork']);
 
+const FEATURE_TOGGLE_TO_MODULE_ID_ACU: Partial<Record<FeatureToggleKey_ACU, IndependentModuleId_ACU>> = {
+  desktopPetEnabled: 'deskPet',
+  continuationPageEnabled: 'continuation',
+  worldSimulationPageEnabled: 'worldSimulation',
+  externalImportPageEnabled: 'externalImport',
+};
+
 function readFeatureToggles_ACU(): Record<FeatureToggleKey_ACU, boolean> {
   return Object.fromEntries(Object.entries(FEATURE_TOGGLE_DEFAULTS_ACU).map(([key, fallback]) => {
+    const moduleId = FEATURE_TOGGLE_TO_MODULE_ID_ACU[key as FeatureToggleKey_ACU];
+    if (moduleId) {
+      return [key, isIndependentModuleEnabled_ACU(moduleId)];
+    }
     const value = settings_ACU[key];
     return [key, typeof value === 'boolean' ? value : fallback];
   })) as Record<FeatureToggleKey_ACU, boolean>;
@@ -67,6 +83,14 @@ function setFeatureToggle_ACU(key: string, value: unknown): Record<FeatureToggle
     throw new RangeError(`不支持的功能开关：${key}；可用：${Object.keys(FEATURE_TOGGLE_DEFAULTS_ACU).join('、')}`);
   }
   if (typeof value !== 'boolean') throw new TypeError('功能开关的值必须是 true 或 false');
+  const moduleId = FEATURE_TOGGLE_TO_MODULE_ID_ACU[key as FeatureToggleKey_ACU];
+  if (moduleId) {
+    const writeResult = setIndependentModuleEnabled_ACU(moduleId, value);
+    if (writeResult.ok === false) {
+      throw new Error(writeResult.error);
+    }
+    return readFeatureToggles_ACU();
+  }
   if (key === 'autoUpdateEnabled') {
     setAutoUpdateEnabled_ACU(value);
   } else {
@@ -158,11 +182,18 @@ function createContentReplaceApi_ACU() {
       }
       const hadExisting = Object.prototype.hasOwnProperty.call(settings_ACU, 'contentOptimizationSettings');
       const previousSnapshot = hadExisting ? clone_ACU(settings_ACU.contentOptimizationSettings) : undefined;
+      const hadModules = Object.prototype.hasOwnProperty.call(settings_ACU, 'independentModules');
+      const previousModulesSnapshot = hadModules ? clone_ACU(settings_ACU.independentModules) : undefined;
       const restorePrevious = () => {
         if (hadExisting) {
           settings_ACU.contentOptimizationSettings = previousSnapshot;
         } else {
           delete settings_ACU.contentOptimizationSettings;
+        }
+        if (hadModules) {
+          settings_ACU.independentModules = previousModulesSnapshot;
+        } else {
+          delete settings_ACU.independentModules;
         }
       };
 
@@ -171,9 +202,10 @@ function createContentReplaceApi_ACU() {
           settings_ACU.contentOptimizationSettings = {};
         }
         const cfg = settings_ACU.contentOptimizationSettings as Record<string, any>;
+        let enabledPatchValue: boolean | undefined;
         if ('enabled' in patch) {
           if (typeof patch.enabled !== 'boolean') throw new TypeError('enabled 必须是布尔值');
-          setContentReplaceEnabledBySettings(patch.enabled);
+          enabledPatchValue = patch.enabled;
         }
         for (const boolKey of ['autoOptimize', 'seamlessMode', 'autoApply', 'parallelMode', 'showDiff'] as const) {
           if (boolKey in patch) {
@@ -203,10 +235,18 @@ function createContentReplaceApi_ACU() {
           cfg.excludeRules = normalizeExcludeRules_ACU(patch.excludeRules ?? cfg.excludeRules, cfg.excludeTags || '');
         }
 
-        const saveResult = saveSettings_ACU();
-        if (saveResult && saveResult.saved === false) {
-          restorePrevious();
-          throw new Error(saveResult.error || saveResult.warning || '正文替换设置保存失败');
+        if (enabledPatchValue !== undefined) {
+          const moduleWrite = setIndependentModuleEnabled_ACU('contentReplace', enabledPatchValue);
+          if (moduleWrite.ok === false) {
+            restorePrevious();
+            throw new Error(moduleWrite.error);
+          }
+        } else {
+          const saveResult = saveSettings_ACU();
+          if (saveResult && saveResult.saved === false) {
+            restorePrevious();
+            throw new Error(saveResult.error || saveResult.warning || '正文替换设置保存失败');
+          }
         }
         return readContentReplaceSettingsSnapshot_ACU();
       } catch (error) {

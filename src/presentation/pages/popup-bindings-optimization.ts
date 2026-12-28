@@ -6,6 +6,7 @@ import { SCRIPT_ID_PREFIX_ACU } from '../../shared/constants';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { jQuery_API_ACU } from '../dom-utils';
 import { settings_ACU } from '../../service/runtime/state-manager';
+import { setIndependentModuleEnabled_ACU } from '../../service/settings/independent-modules-service';
 import { $popupInstance_ACU } from '../state/ui-refs';
 import { saveSettingsAndNotify_ACU } from '../components/settings-ui-helpers';
 import { appendExcludeRuleRow_ACU, getLastOptimizedMessageIndex_ACU, readExcludeRulesFromRows_ACU, reoptimizeMessage_ACU } from '../components/optimization-ui';
@@ -22,8 +23,12 @@ export async function bindOptimizationEvents_ACU(): Promise<void> {
       const $optimizationEnabledCheckbox = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-optimization-enabled`);
       if ($optimizationEnabledCheckbox.length) {
         $optimizationEnabledCheckbox.on('change', function() {
-          settings_ACU.contentOptimizationSettings.enabled = jQuery_API_ACU(this).is(':checked');
-          saveSettingsAndNotify_ACU();
+          const checked = jQuery_API_ACU(this).is(':checked');
+          const res = setIndependentModuleEnabled_ACU('contentReplace', checked);
+          if (res.ok === false) {
+            jQuery_API_ACU(this).prop('checked', !checked);
+            showToastr_ACU('error', res.error || '正文替换开关保存失败。');
+          }
         });
       }
 

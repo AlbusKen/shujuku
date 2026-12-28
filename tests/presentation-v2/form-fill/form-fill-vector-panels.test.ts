@@ -435,7 +435,7 @@ describe('VectorIndexPage', () => {
 
     expect(document.querySelector('.acu-v2-vector-index-page .acu-page-header')).toBeNull();
     const globalTitle = document.querySelector('.acu-v2-app__page-title');
-    expect(globalTitle?.textContent?.trim()).toBe('填表与召回');
+    expect(globalTitle?.textContent?.trim()).toBe('填表模式与召回');
 
     mount.__resetAcuV2MountForTests();
   });

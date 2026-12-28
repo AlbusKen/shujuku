@@ -59,7 +59,13 @@ export interface AgentTakeoverMismatchResult_ACU {
   mismatch: boolean;
   bookNames: string[];
   reason?: 'config_agent_mode' | 'active_snapshot';
+  /** 读取世界书或接管状态失败时为 true；调用方不得据此清除已有失配告警。 */
+  checkFailed?: boolean;
+  error?: string;
 }
+
+/** 单调递增的独立 Agent 执行代次，用于阻止延迟中止的旧轮覆盖新轮绿灯。 */
+let latestStandaloneAttemptId_ACU = 0;
 
 function formatErrorMessage_ACU(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message) return error.message;
@@ -136,13 +142,19 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
     };
   }
 
+  const attemptId = ++latestStandaloneAttemptId_ACU;
   const readContext = createPlotWorldbookReadContext_ACU({
     resolveCharacterLorebookNames: async () => (await getCurrentCharacterWorldbookBinding_ACU()).orderedNames,
     signal: options.signal,
   });
   const expectedRevision = getAgentWorldbookRuntimeRevision_ACU();
 
+  const isLatestAttempt = () => attemptId === latestStandaloneAttemptId_ACU;
+
   const assertScopeCurrent = () => {
+    if (!isLatestAttempt()) {
+      throw new Error('StandaloneAgentAttemptSuperseded');
+    }
     if (!readContext.isActive?.()) {
       throw new Error('CharacterLorebookScopeChanged');
     }
@@ -160,6 +172,17 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
     reason: string,
     errorText: string,
   ): Promise<StandaloneAgentDecisionResult_ACU> => {
+    // 若已有更新一轮独立 Agent 决策启动，旧轮严禁清空新轮 pending 绿灯或覆盖新轮世界书状态
+    if (!isLatestAttempt()) {
+      logWarn_ACU('[Agent独立运行] 旧轮决策已被新轮取代，跳过延迟恢复以避免覆盖新轮绿灯。');
+      return {
+        status: 'fallback',
+        greenlightCount: 0,
+        greenlights: [],
+        reason: 'superseded',
+        error: errorText,
+      };
+    }
     _set_pendingFinalGenerationGreenlights_ACU([]);
     const recoveryError = normalizeRecoveryError_ACU(error, options.signal?.aborted === true);
     try {
@@ -253,6 +276,16 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
         reason,
         'Agent 世界书绿灯未能完整写入，已回退原生世界书状态。',
       );
+    }
+
+    if (!isLatestAttempt()) {
+      return {
+        status: 'fallback',
+        greenlightCount: 0,
+        greenlights: [],
+        reason: 'superseded',
+        error: '旧轮 Agent 决策已被新轮取代。',
+      };
     }
 
     const greenlights = [...decision.finalGenerationGreenlights];
@@ -435,6 +468,11 @@ export async function inspectCurrentChatAgentTakeoverMismatch_ACU(): Promise<Age
     return { mismatch: false, bookNames: [] };
   } catch (error) {
     logWarn_ACU('[Agent失配检测] 检查当前角色卡 Agent 接管状态失败:', error);
-    return { mismatch: false, bookNames: [] };
+    return {
+      mismatch: false,
+      bookNames: [],
+      checkFailed: true,
+      error: formatErrorMessage_ACU(error, '检查当前角色卡 Agent 接管状态失败'),
+    };
   }
 }

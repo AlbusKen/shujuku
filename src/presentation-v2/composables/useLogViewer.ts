@@ -155,18 +155,21 @@ export function useLogViewer() {
   }
 
   async function copyFiltered(): Promise<void> {
-    const text = filteredLogs.value
-      .map(entry => {
-        const time = new Date(entry.timestamp).toISOString();
-        return `[${time}] [${entry.level.toUpperCase()}] [${entry.tag}] ${entry.message}`;
-      })
-      .join('\n');
     const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
     if (!clipboard?.writeText) {
       toast.error('当前环境不支持自动复制，请使用导出功能。');
       return;
     }
     try {
+      const text = filteredLogs.value
+        .map(entry => {
+          const parsedDate = new Date(entry.timestamp);
+          const time = Number.isNaN(parsedDate.getTime())
+            ? String(entry.timestamp ?? '')
+            : parsedDate.toISOString();
+          return `[${time}] [${entry.level.toUpperCase()}] [${entry.tag}] ${entry.message}`;
+        })
+        .join('\n');
       await clipboard.writeText(text);
       toast.success(`已复制 ${filteredLogs.value.length} 条日志。`);
     } catch {

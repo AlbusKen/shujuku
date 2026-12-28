@@ -147,7 +147,7 @@ describe('FillModePage 剧情推进区块', () => {
 
     expect(document.querySelector('.acu-v2-sidebar [data-page-id="plot"]')).toBeNull();
     const fillModeEntry = document.querySelector<HTMLButtonElement>('.acu-v2-sidebar [data-page-id="fill-mode"]');
-    expect(fillModeEntry?.textContent).toContain('填表与召回');
+    expect(fillModeEntry?.textContent).toContain('填表模式与召回');
     const page = document.querySelector('.acu-v2-fill-mode-page');
     expect(page).not.toBeNull();
     const text = page!.textContent || '';

@@ -12,7 +12,7 @@
 import { ACU_V2_DEV_OPTIONS_SECTION_KEY, ACU_V2_STORAGE_KEY } from '../../shared/v2-ui-state';
 import { notifyNoticeSettingsChanged_ACU } from '../../shared/notice-hub';
 import { logWarn_ACU } from '../../shared/utils';
-import { readRawLegacyContentReplaceEnabled_ACU, setContentReplaceEnabledBySettings } from '../optimization/content-replace-gate';
+import { readRawLegacyContentReplaceEnabled_ACU, writeContentReplaceMirrorFlag_ACU } from '../optimization/content-replace-gate';
 import { settings_ACU } from '../runtime/state-manager';
 import { saveSettings_ACU, type SaveSettingsResult_ACU } from './settings-service';
 
@@ -149,9 +149,13 @@ function computeLegacyMigratedConfig_ACU(
     migratedFromLegacy: true,
     enabled: {
       agent: s?.plotSettings?.agentWorldbookControl?.mode === 'agent',
-      continuation: tierAboveLow && s?.continuationPageEnabled !== false,
+      continuation: legacyUiTier === 'low'
+        ? false
+        : (tierAboveLow ? s?.continuationPageEnabled !== false : s?.continuationPageEnabled === true),
       worldSimulation: s?.worldSimulationPageEnabled === true,
-      externalImport: tierAboveLow && s?.externalImportPageEnabled !== false,
+      externalImport: legacyUiTier === 'low'
+        ? false
+        : (tierAboveLow ? s?.externalImportPageEnabled !== false : s?.externalImportPageEnabled === true),
       contentReplace: readRawLegacyContentReplaceEnabled_ACU() === true,
       deskPet: s?.desktopPetEnabled !== false,
       sqlConsole: s?.storageMode === 'sqlite' || legacyUiTier === 'high',
@@ -216,7 +220,7 @@ function restoreMirrorFields_ACU(snapshot: Record<string, FieldSnapshotEntry_ACU
 }
 
 function applySettingsMirrorsFromConfig_ACU(config: IndependentModulesConfig_ACU): void {
-  setContentReplaceEnabledBySettings(config.enabled.contentReplace);
+  writeContentReplaceMirrorFlag_ACU(config.enabled.contentReplace);
   settings_ACU.desktopPetEnabled = config.enabled.deskPet;
   settings_ACU.continuationPageEnabled = config.enabled.continuation;
   settings_ACU.worldSimulationPageEnabled = config.enabled.worldSimulation;
@@ -240,7 +244,10 @@ export type IndependentModulesWriteFailure_ACU = {
 
 function commitConfigAndMirrors_ACU(
   nextConfig: IndependentModulesConfig_ACU,
-  options?: { notifyIfDeskPetChanged?: boolean },
+  options?: {
+    notifyIfDeskPetChanged?: boolean;
+    migrateContentReplaceWorldbook?: { source: 'manual'; manualSelection: string[] };
+  },
 ): { ok: true; config: IndependentModulesConfig_ACU } | IndependentModulesWriteFailure_ACU {
   const previousRead = options?.notifyIfDeskPetChanged ? readIndependentModulesState_ACU() : null;
   const prevDeskPetEnabled = previousRead
@@ -253,6 +260,15 @@ function commitConfigAndMirrors_ACU(
   const committed = cloneConfig_ACU(nextConfig);
   settings_ACU.independentModules = committed;
   applySettingsMirrorsFromConfig_ACU(committed);
+  if (options?.migrateContentReplaceWorldbook) {
+    const cfg = settings_ACU.contentOptimizationSettings as Record<string, any>;
+    if (cfg && typeof cfg === 'object' && cfg.worldbookConfig === undefined) {
+      cfg.worldbookConfig = {
+        source: options.migrateContentReplaceWorldbook.source,
+        manualSelection: [...options.migrateContentReplaceWorldbook.manualSelection],
+      };
+    }
+  }
 
   const saveResult = saveSettings_ACU();
   if (saveResult?.saved === false) {
@@ -397,13 +413,42 @@ export function ensureIndependentModulesMigrated_ACU(
     return { ok: false, error: read.error };
   }
 
-  if (read.exists && read.config.migratedFromLegacy === true) {
-    syncIndependentModuleMirrors_ACU();
-    return { ok: true, config: cloneConfig_ACU(read.config), migrated: false };
+  if (read.exists) {
+    if (read.config.migratedFromLegacy === true) {
+      syncIndependentModuleMirrors_ACU();
+      return { ok: true, config: cloneConfig_ACU(read.config), migrated: false };
+    }
+    // 已有合法配置但缺省 migratedFromLegacy：保留原有 enabled，仅补写标记，绝不重算覆盖
+    const normalized = cloneConfig_ACU(read.config);
+    normalized.migratedFromLegacy = true;
+    const committed = commitConfigAndMirrors_ACU(normalized);
+    if (committed.ok === false) {
+      return committed;
+    }
+    return { ok: true, config: committed.config, migrated: true };
   }
 
   const nextConfig = inferConfigWithoutPersisting_ACU(options);
-  const committed = commitConfigAndMirrors_ACU(nextConfig);
+  const legacyPlotWb = (settings_ACU as Record<string, any>)?.plotSettings?.plotWorldbookConfig;
+  const contentOpt = (settings_ACU as Record<string, any>)?.contentOptimizationSettings;
+  const shouldMigrateContentReplaceWb = (
+    (!contentOpt || typeof contentOpt !== 'object' || contentOpt.worldbookConfig === undefined)
+    && isPlainObject_ACU(legacyPlotWb)
+    && legacyPlotWb.source === 'manual'
+    && Array.isArray(legacyPlotWb.manualSelection)
+  );
+  const migratedManualBooks = shouldMigrateContentReplaceWb
+    ? Array.from(new Set(
+      (legacyPlotWb.manualSelection as unknown[])
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0),
+    ))
+    : [];
+
+  const committed = commitConfigAndMirrors_ACU(nextConfig, {
+    ...(shouldMigrateContentReplaceWb && migratedManualBooks.length > 0
+      ? { migrateContentReplaceWorldbook: { source: 'manual' as const, manualSelection: migratedManualBooks } }
+      : {}),
+  });
   if (committed.ok === false) {
     return committed;
   }

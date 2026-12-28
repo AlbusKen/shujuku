@@ -382,4 +382,53 @@ describe('independent-modules-service', () => {
     expect(resetIndependentModulesToDefault_ACU().ok).toBe(true);
     expect(mockNotifyNoticeSettingsChanged).toHaveBeenCalledTimes(2);
   });
+
+  it('M2：已有合法 independentModules 但缺省 migratedFromLegacy 时，仅补写标记绝不覆盖已有 enabled', () => {
+    (settings_ACU as any).independentModules = {
+      schemaVersion: 1,
+      enabled: {
+        agent: true,
+        continuation: false,
+        worldSimulation: true,
+        externalImport: false,
+        contentReplace: true,
+        deskPet: false,
+        sqlConsole: true,
+        developer: false,
+      },
+    };
+    const res = ensureIndependentModulesMigrated_ACU({ legacyUiTier: 'low', isFreshInstall: false });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.config.migratedFromLegacy).toBe(true);
+      expect(res.config.enabled.agent).toBe(true);
+      expect(res.config.enabled.worldSimulation).toBe(true);
+      expect(res.config.enabled.contentReplace).toBe(true);
+      expect(res.config.enabled.deskPet).toBe(false);
+      expect(res.config.enabled.sqlConsole).toBe(true);
+    }
+  });
+
+  it('M1：无 uiTierV2 时显式旧开关 continuationPageEnabled=true / externalImportPageEnabled=true 在未迁移推断中生效', () => {
+    settings_ACU.continuationPageEnabled = true;
+    settings_ACU.externalImportPageEnabled = true;
+    expect(isIndependentModuleEnabled_ACU('continuation')).toBe(true);
+    expect(isIndependentModuleEnabled_ACU('externalImport')).toBe(true);
+  });
+
+  it('M6：老用户首次迁移时将 plotSettings.plotWorldbookConfig 的手动世界书迁移到 contentOptimizationSettings.worldbookConfig', () => {
+    settings_ACU.plotSettings = {
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['LegacyManualA', ' ', 'LegacyManualA', 'LegacyManualB'],
+      },
+    };
+    settings_ACU.contentOptimizationSettings = { enabled: true };
+    const res = ensureIndependentModulesMigrated_ACU({ legacyUiTier: 'low', isFreshInstall: false });
+    expect(res.ok).toBe(true);
+    expect(settings_ACU.contentOptimizationSettings.worldbookConfig).toEqual({
+      source: 'manual',
+      manualSelection: ['LegacyManualA', 'LegacyManualB'],
+    });
+  });
 });

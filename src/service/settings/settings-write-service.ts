@@ -107,6 +107,43 @@ export function setStorageMode_ACU(mode: 'native' | 'sqlite'): SettingsWriteResu
   );
 }
 
+/** 切换 storageMode 失败后按原快照回滚，完整保留用户切换前的自定义填表提示词。 */
+export function restoreStorageModeSnapshot_ACU(
+  previousMode: 'native' | 'sqlite',
+  hadCharCardPrompt: boolean,
+  previousCharCardPrompt: unknown,
+): SettingsWriteResult_ACU {
+  return withSettingsWrite_ACU(
+    ['storageMode', 'charCardPrompt'],
+    () => {
+      settings_ACU.storageMode = previousMode;
+      if (hadCharCardPrompt) {
+        settings_ACU.charCardPrompt = previousCharCardPrompt !== undefined
+          ? JSON.parse(JSON.stringify(previousCharCardPrompt))
+          : undefined;
+      } else {
+        delete settings_ACU.charCardPrompt;
+      }
+    },
+  );
+}
+
+/** 切换桌宠冷笑话子开关（统一走 settings-write-service 写屏障与回滚）。 */
+export function setDeskPetJokesEnabled_ACU(enabled: boolean): SettingsWriteResult_ACU {
+  const target = settings_ACU as Record<string, unknown>;
+  const hadField = Object.prototype.hasOwnProperty.call(target, 'deskPetJokesEnabled');
+  const res = withSettingsWrite_ACU(
+    ['deskPetJokesEnabled'],
+    () => {
+      settings_ACU.deskPetJokesEnabled = Boolean(enabled);
+    },
+  );
+  if (!res.ok && !hadField) {
+    delete target.deskPetJokesEnabled;
+  }
+  return res;
+}
+
 // ═══ update 字段簇 ═══
 
 export type UpdateNumberSettingKey_ACU =

@@ -24,6 +24,7 @@ vi.mock('../../../src/shared/notice-hub', async () => {
 
 import { useChatChangedListener, useChatMutationTick } from '../../../src/presentation-v2/composables/useChatChangedListener';
 import { useIndependentModulesStore } from '../../../src/presentation-v2/stores/independent-modules-store';
+import { _set_currentChatFileIdentifier_ACU } from '../../../src/service/runtime/state-manager';
 import { notifyChatMutationReloaded_ACU, notifyChatRuntimeReloaded_ACU } from '../../../src/shared/chat-runtime-reload-signal';
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 import {
@@ -60,6 +61,7 @@ beforeEach(() => {
   document.body.innerHTML = '';
   mocks.inspectMismatch.mockReset();
   mocks.notify.mockReset();
+  _set_currentChatFileIdentifier_ACU('');
   _resetSettingsLoadReadinessForTests_ACU();
 });
 afterEach(() => {
@@ -121,13 +123,13 @@ describe('useChatChangedListener · 楼层变动计数', () => {
     expect(tick.value).toBe(before + 1);
   });
 
-  it('首屏直接加载已接管角色卡时（未再触发 CHAT_CHANGED），设置就绪后执行失配检测并与后续同卡 CHAT_CHANGED 防重', async () => {
+  it('首屏直接加载已接管角色卡时（未再触发 CHAT_CHANGED），经由 currentChatFileIdentifier_ACU 与设置就绪后执行失配检测并与后续同卡 CHAT_CHANGED 防重', async () => {
     const eventSource = createEventSource();
     _set_SillyTavern_API_ACU({
-      chatId: 'card-initial-chat',
       eventSource,
       eventTypes: { CHAT_CHANGED: 'chat_changed' },
     } as any);
+    _set_currentChatFileIdentifier_ACU('card-initial-chat');
     setSettingsDeferredLoadPending_ACU(true);
     mocks.inspectMismatch.mockResolvedValue({
       mismatch: true,
@@ -171,6 +173,51 @@ describe('useChatChangedListener · 楼层变动计数', () => {
     await Promise.resolve();
 
     expect(mocks.notify).toHaveBeenCalledTimes(1);
+    app.unmount();
+  });
+
+  it('失配检测读取失败（checkFailed=true）时保留已有告警状态，不误清 agentMismatch', async () => {
+    const eventSource = createEventSource();
+    _set_SillyTavern_API_ACU({
+      eventSource,
+      eventTypes: { CHAT_CHANGED: 'chat_changed' },
+    } as any);
+    setSettingsDeferredLoadPending_ACU(false);
+    setSettingsStorageReadyForSave_ACU(true);
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const modulesStore = useIndependentModulesStore(pinia);
+    modulesStore.setAgentMismatch({
+      mismatch: true,
+      bookNames: ['ExistingBook'],
+      reason: 'active_snapshot',
+    });
+    mocks.inspectMismatch.mockResolvedValue({
+      mismatch: false,
+      bookNames: [],
+      checkFailed: true,
+      error: 'read failed',
+    });
+
+    const host = defineComponent({ setup() { useChatChangedListener(); return () => h('div'); } });
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const app = createApp(host);
+    app.use(pinia);
+    app.mount(el);
+
+    // 初始运行重载触发首屏检测
+    notifyChatRuntimeReloaded_ACU('chat-read-err');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mocks.inspectMismatch).toHaveBeenCalledTimes(1);
+    expect(modulesStore.agentMismatch).toEqual({
+      mismatch: true,
+      bookNames: ['ExistingBook'],
+      reason: 'active_snapshot',
+    });
     app.unmount();
   });
 });

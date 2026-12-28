@@ -259,7 +259,9 @@ export function useDataManagement() {
 
   function syncIndependentModulesAfterProfileSwitch(): void {
     if (!getActivePinia()) return;
-    useIndependentModulesStore().refresh();
+    const modulesStore = useIndependentModulesStore();
+    modulesStore.setAgentMismatch(null);
+    modulesStore.refresh();
   }
 
   async function applyIsolation(): Promise<void> {

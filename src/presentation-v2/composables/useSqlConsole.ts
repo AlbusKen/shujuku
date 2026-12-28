@@ -9,8 +9,8 @@ import type { SqlQueryResult, StorageMode } from '../../shared/table-storage-pro
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { ensureStorageProviderReady_ACU, switchStorageMode } from '../../service/table/table-storage-strategy';
 import { getCurrentStorageMode, isSqliteMode } from '../../service/table/storage-mode';
-import { setStorageMode_ACU } from '../../service/settings/settings-write-service';
-import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../../service/runtime/state-manager';
+import { restoreStorageModeSnapshot_ACU, setStorageMode_ACU } from '../../service/settings/settings-write-service';
+import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../../service/runtime/state-manager';
 import { runSqliteRuntimeMutationCommit_ACU } from '../../service/table/table-update-commit';
 import { isReadOnlySqlStatement_ACU } from '../../service/runtime/template-vars/read-only-sql-validation';
 import { resolveCurrentRuntimeReadSql_ACU } from '../../service/runtime/read-query-resolver';
@@ -144,9 +144,13 @@ export function useSqlConsole() {
     if (busyAction.value) return;
     const mode = normalizeStorageMode(rawMode);
     const previousMode = normalizeStorageMode(getCurrentStorageMode());
+    const hadCharCardPrompt = Object.prototype.hasOwnProperty.call(settings_ACU, 'charCardPrompt');
+    const previousCharCardPrompt = hadCharCardPrompt && settings_ACU.charCardPrompt !== undefined
+      ? JSON.parse(JSON.stringify(settings_ACU.charCardPrompt))
+      : undefined;
     busyAction.value = 'switch-storage';
     try {
-      // 先通过 service 原子写 settings（含提示词重置）；保存失败即返回，不触发 provider 切换。
+      // 先通过 service 写 settings（含提示词重置）；保存失败即返回，不触发 provider 切换。
       const writeResult = setStorageMode_ACU(mode);
       if (!writeResult.ok) {
         storageMessage.value = {
@@ -160,8 +164,12 @@ export function useSqlConsole() {
       toast.success(dashboardCopy.storage.switched(mode));
     } catch (error: any) {
       logError_ACU('[ACU-V2] storage mode switch failed', error);
-      // provider 切换失败：回滚 settings 到切换前的模式，避免 storageMode 与运行时 provider 分叉。
-      const rollbackResult = setStorageMode_ACU(previousMode);
+      // provider 切换失败：按原快照回滚 storageMode 与自定义填表提示词，避免覆盖用户自定义提示词。
+      const rollbackResult = restoreStorageModeSnapshot_ACU(
+        previousMode,
+        hadCharCardPrompt,
+        previousCharCardPrompt,
+      );
       if (!rollbackResult.ok) {
         logError_ACU('[ACU-V2] storage mode rollback failed', rollbackResult.message);
       }

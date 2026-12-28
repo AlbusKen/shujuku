@@ -27,17 +27,21 @@ function resetScroll() {
 }
 
 let cancelScheduledBootComplete: (() => void) | null = null;
+let scheduledBootGeneration: number | null = null;
 
 function clearScheduledBootComplete(): void {
   cancelScheduledBootComplete?.();
   cancelScheduledBootComplete = null;
+  scheduledBootGeneration = null;
 }
 
 function schedulePaintComplete(): void {
   clearScheduledBootComplete();
   const generation = router.bootGeneration;
+  scheduledBootGeneration = generation;
   cancelScheduledBootComplete = scheduleRouterBootComplete_ACU(() => {
     cancelScheduledBootComplete = null;
+    scheduledBootGeneration = null;
     router.markBootComplete(generation);
   });
 }
@@ -46,7 +50,16 @@ onMounted(() => {
   resetScroll();
   schedulePaintComplete();
 });
-onBeforeUnmount(clearScheduledBootComplete);
+onBeforeUnmount(() => {
+  // 面板在双 rAF 完成前正常关闭时，释放本次挂载的 bootPending，避免下次打开误判为崩溃回退 dashboard。
+  if (scheduledBootGeneration !== null) {
+    const gen = scheduledBootGeneration;
+    clearScheduledBootComplete();
+    router.markBootComplete(gen);
+    return;
+  }
+  clearScheduledBootComplete();
+});
 watch(() => shell.scrollResetTick, resetScroll);
 // 重开 UI 会 remount 当前重页，必须在新 setup 之前重新武装哨兵。
 watch(() => shell.openRefreshTick, () => {

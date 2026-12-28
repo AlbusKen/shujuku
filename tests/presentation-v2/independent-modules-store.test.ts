@@ -132,7 +132,7 @@ describe('independent-modules-store', () => {
 
     const store = m.modulesStore.useIndependentModulesStore();
 
-    expect(store.enabled.agent).toBe(true);
+    expect(store.enabled.agent).toBe(false);
     expect(store.enabled.continuation).toBe(true);
     expect(store.enabled.externalImport).toBe(true);
     expect(store.enabled.sqlConsole).toBe(true);

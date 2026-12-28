@@ -182,4 +182,5 @@ export function _resetSettingsLoadReadinessForTests_ACU(): void {
   settingsServerCheckState_ACU = 'not_required';
   settingsServerCheckError_ACU = null;
   templateReadFailedCodes_ACU.clear();
+  loadedSubscribers_ACU.clear();
 }

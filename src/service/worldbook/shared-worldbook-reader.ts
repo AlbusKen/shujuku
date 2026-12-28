@@ -188,6 +188,20 @@ export async function readSharedWorldbookContent_ACU(
     return '';
   }
 
+  const runId = `shared-wb-content-${Date.now()}-${++sharedReaderRunSeq_ACU}`;
+  const strictRead = await getLorebookEntriesStrict_ACU(bookNames, {
+    source: 'shared_worldbook_reader',
+    validationPolicy: source === 'manual' ? 'validate_list' : 'trusted_direct',
+    ...(source === 'manual' ? { notFoundPolicy: 'isolate_stale' as const } : {}),
+    runId,
+  });
+  if (strictRead.status !== 'success') {
+    throw createStrictLorebookReadError_ACU(strictRead);
+  }
+  if (strictRead.staleBookNames.length > 0) {
+    logWarn_ACU('[共享世界书读取] 参考世界书读取已忽略不存在的世界书:', strictRead.staleBookNames);
+  }
+
   const historyLimit = Number.isFinite(options?.contextTurnCount)
     ? Math.max(1, Math.trunc(options.contextTurnCount!))
     : 3;
@@ -198,6 +212,7 @@ export async function readSharedWorldbookContent_ACU(
   return await buildCombinedWorldbookContentByStrategy_ACU({
     logPrefix: '[共享世界书读取]',
     bookNames,
+    entriesByBook: strictRead.entriesByBook,
     formatEntry: (entry: any) => String(entry?.content || '').trim(),
     baseScanText,
     includeConstantEntriesInBaseScan: true,

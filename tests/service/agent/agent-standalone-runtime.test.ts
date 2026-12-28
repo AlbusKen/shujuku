@@ -664,5 +664,56 @@ describe('agent-standalone-runtime', () => {
       mismatch: false,
       bookNames: [],
     });
+
+    // M10：读取失败返回 checkFailed=true，不得伪装成正常无失配
+    mocks.readAgentWorldbookStateFromWorldbooks.mockRejectedValueOnce(new Error('lorebook unavailable'));
+    expect(await inspectCurrentChatAgentTakeoverMismatch_ACU()).toMatchObject({
+      mismatch: false,
+      bookNames: [],
+      checkFailed: true,
+    });
+  });
+
+  it('M3：旧轮 abort 后延迟结束，绝不清空新轮已应用的 pending 绿灯或覆盖世界书状态', async () => {
+    mocks.isIndependentModuleEnabled.mockReturnValue(true);
+    let resolveAttempt1!: (val: any) => void;
+    const attempt1Decision = new Promise((resolve) => { resolveAttempt1 = resolve; });
+
+    mocks.runAgentDecisionForPlot
+      .mockImplementationOnce(() => attempt1Decision)
+      .mockResolvedValueOnce({
+        active: true,
+        finalGenerationGreenlights: [{ bookName: 'CharBook', uid: 202 }],
+      });
+
+    const controller1 = new AbortController();
+    const run1 = runStandaloneAgentWorldbookDecision_ACU({
+      userMessage: '第一轮',
+      signal: controller1.signal,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 第一轮被中止，紧接着第二轮启动并成功写入绿灯
+    controller1.abort();
+    const res2 = await runStandaloneAgentWorldbookDecision_ACU({
+      userMessage: '第二轮',
+    });
+    expect(res2.status).toBe('applied');
+    expect(res2.greenlightCount).toBe(1);
+
+    mocks.setPendingFinalGenerationGreenlights.mockClear();
+    mocks.recoverAgentWorldbookAfterFailure.mockClear();
+
+    // 第一轮在第二轮完成后才 resolve 并检测到 abort：不得清空新轮 pending 或触发恢复
+    resolveAttempt1({
+      active: true,
+      finalGenerationGreenlights: [{ bookName: 'CharBook', uid: 101 }],
+    });
+    const res1 = await run1;
+    expect(res1.status).toBe('fallback');
+    expect(res1.reason).toBe('superseded');
+    expect(mocks.setPendingFinalGenerationGreenlights).not.toHaveBeenCalled();
+    expect(mocks.recoverAgentWorldbookAfterFailure).not.toHaveBeenCalled();
   });
 });

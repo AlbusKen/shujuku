@@ -276,4 +276,58 @@ describe('shared-worldbook-reader', () => {
     expect(mockBuildCombined).not.toHaveBeenCalled();
     expect(mockGetEntriesStrict).not.toHaveBeenCalled();
   });
+
+  it('M5：readSharedWorldbookContent_ACU 同样走 strict 路径，报告 staleBookNames 并在读取失败时抛出结构化错误', async () => {
+    mockGetEntriesStrict.mockResolvedValueOnce({
+      status: 'success',
+      source: 'shared_worldbook_reader',
+      validationPolicy: 'validate_list',
+      runId: 'run-stale-1',
+      entriesByBook: { ValidBook: [{ uid: 1, content: 'ok' }] },
+      invalidBookNames: [],
+      failedBookNames: [],
+      failedBooks: [],
+      staleBookNames: ['DeletedBook'],
+    });
+
+    await readSharedWorldbookContent_ACU({
+      source: 'manual',
+      manualSelection: ['ValidBook', 'DeletedBook'],
+      userMessage: '测试 $1 strict',
+    });
+
+    expect(mockGetEntriesStrict).toHaveBeenCalledWith(
+      ['ValidBook', 'DeletedBook'],
+      expect.objectContaining({
+        source: 'shared_worldbook_reader',
+        validationPolicy: 'validate_list',
+        notFoundPolicy: 'isolate_stale',
+      }),
+    );
+    expect(mockLogWarn).toHaveBeenCalledWith(
+      expect.stringContaining('已忽略不存在的世界书'),
+      ['DeletedBook'],
+    );
+    expect(mockBuildCombined).toHaveBeenCalledWith(expect.objectContaining({
+      entriesByBook: { ValidBook: [{ uid: 1, content: 'ok' }] },
+    }));
+
+    mockGetEntriesStrict.mockResolvedValueOnce({
+      status: 'read_failed',
+      source: 'shared_worldbook_reader',
+      validationPolicy: 'validate_list',
+      runId: 'run-fail-1',
+      entriesByBook: {},
+      invalidBookNames: [],
+      failedBookNames: ['ValidBook'],
+      failedBooks: [{ bookName: 'ValidBook', errorCategory: 'unknown' }],
+      staleBookNames: [],
+    });
+
+    await expect(readSharedWorldbookContent_ACU({
+      source: 'manual',
+      manualSelection: ['ValidBook'],
+      userMessage: '测试失败抛错',
+    })).rejects.toThrow('StrictLorebookRead:read_failed');
+  });
 });

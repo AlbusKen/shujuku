@@ -1,5 +1,8 @@
 import { settings_ACU } from '../runtime/state-manager';
-import { isIndependentModuleEnabled_ACU } from '../settings/independent-modules-service';
+import {
+  isIndependentModuleEnabled_ACU,
+  setIndependentModuleEnabled_ACU,
+} from '../settings/independent-modules-service';
 
 function ensureContentReplaceSettings(): Record<string, any> {
   if (!settings_ACU.contentOptimizationSettings || typeof settings_ACU.contentOptimizationSettings !== 'object') {
@@ -26,16 +29,25 @@ export function readRawLegacyContentReplaceEnabled_ACU(): boolean {
   return settings_ACU?.contentOptimizationSettings?.enabled === true;
 }
 
-export function isContentReplaceEnabledBySettings(): boolean {
-  return isIndependentModuleEnabled_ACU('contentReplace');
-}
-
-export function setContentReplaceEnabledBySettings(enabled: boolean): boolean {
+/**
+ * 仅供 independent-modules-service 同步写入旧字段镜像，不走权威源回写以避免递归。
+ */
+export function writeContentReplaceMirrorFlag_ACU(enabled: boolean): boolean {
   const cfg = ensureContentReplaceSettings();
   cfg.enabledSwitchTouched = true;
   cfg.enabledPreference = enabled === true;
   cfg.enabled = cfg.enabledPreference === true;
   return cfg.enabled === true;
+}
+
+export function isContentReplaceEnabledBySettings(): boolean {
+  return isIndependentModuleEnabled_ACU('contentReplace');
+}
+
+export function setContentReplaceEnabledBySettings(enabled: boolean): boolean {
+  const result = setIndependentModuleEnabled_ACU('contentReplace', enabled === true);
+  if (result.ok) return result.config.enabled.contentReplace === true;
+  return isIndependentModuleEnabled_ACU('contentReplace');
 }
 
 export function syncContentReplaceAvailability(): boolean {

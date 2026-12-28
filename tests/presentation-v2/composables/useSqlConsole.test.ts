@@ -31,6 +31,16 @@ function mockSqlConsoleDeps(opts: {
     settingsMode = mode;
     return { ok: true, code: 'ok', changed: true };
   });
+  const restoreStorageModeSnapshotSpy = vi.fn((mode: 'native' | 'sqlite', hadPrompt: boolean, prompt: unknown) => {
+    settingsMode = mode;
+    if (hadPrompt) mockSettingsObj.charCardPrompt = prompt;
+    else delete mockSettingsObj.charCardPrompt;
+    return { ok: true, code: 'ok', changed: true };
+  });
+  const mockSettingsObj: Record<string, any> = {
+    toastMuteEnabled: false,
+    charCardPrompt: [{ role: 'USER', content: '自定义提示词' }],
+  };
   const switchStorageModeSpy = vi.fn(async (mode: 'native' | 'sqlite') => {
     if (opts.switchStorageModeImpl) {
       await opts.switchStorageModeImpl(mode);
@@ -50,6 +60,7 @@ function mockSqlConsoleDeps(opts: {
     return {
       ...actual,
       setStorageMode_ACU: setStorageModeSpy,
+      restoreStorageModeSnapshot_ACU: restoreStorageModeSnapshotSpy,
     };
   });
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({
@@ -59,7 +70,7 @@ function mockSqlConsoleDeps(opts: {
     switchStorageMode: switchStorageModeSpy,
   }));
   vi.doMock('../../../src/service/runtime/state-manager', () => ({
-    settings_ACU: { toastMuteEnabled: false },
+    settings_ACU: mockSettingsObj,
     currentJsonTableData_ACU: { mate: { type: 'acu', version: 1 }, sheet_0: { name: 'T', content: [['row_id'], ['1']] } },
     currentChatFileIdentifier_ACU: 'chat-a',
     isAutoUpdatingCard_ACU: false,
@@ -91,7 +102,9 @@ function mockSqlConsoleDeps(opts: {
     getStorageProvider,
     resolveCurrentRuntimeReadSql,
     setStorageModeSpy,
+    restoreStorageModeSnapshotSpy,
     switchStorageModeSpy,
+    getMockSettings: () => mockSettingsObj,
     setRuntimeMode: (mode: 'native' | 'sqlite') => { runtimeMode = mode; },
     getSettingsMode: () => settingsMode,
   };
@@ -229,7 +242,12 @@ describe('useSqlConsole', () => {
     await pending;
 
     expect(deps.setStorageModeSpy).toHaveBeenNthCalledWith(1, 'sqlite');
-    expect(deps.setStorageModeSpy).toHaveBeenNthCalledWith(2, 'native');
+    expect(deps.restoreStorageModeSnapshotSpy).toHaveBeenCalledWith(
+      'native',
+      true,
+      [{ role: 'USER', content: '自定义提示词' }],
+    );
+    expect(deps.getMockSettings().charCardPrompt).toEqual([{ role: 'USER', content: '自定义提示词' }]);
     expect(deps.getSettingsMode()).toBe('native');
     expect(flow.storageMode.value).toBe('native');
     expect(flow.isSqliteAvailable.value).toBe(false);

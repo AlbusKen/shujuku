@@ -18,6 +18,7 @@
 import { getActivePinia } from 'pinia';
 import { onBeforeUnmount, ref, type Ref } from 'vue';
 import { inspectCurrentChatAgentTakeoverMismatch_ACU } from '../../service/agent/agent-standalone-runtime';
+import { currentChatFileIdentifier_ACU } from '../../service/runtime/state-manager';
 import { SillyTavern_API_ACU } from '../../shared/host-api';
 import {
   subscribeChatMutationReloaded_ACU,
@@ -83,14 +84,11 @@ export function useChatChangedListener(): void {
   let unsubscribeInitialSettingsLoaded: (() => void) | null = null;
   let unsubscribeInitialDeferredSettled: (() => void) | null = null;
 
-  function readInitialChatFileName(): string {
-    const api = SillyTavern_API_ACU as Record<string, any> | undefined;
-    if (!api) return '';
-    if (typeof api.getCurrentChatId === 'function') {
-      const id = api.getCurrentChatId();
-      if (typeof id === 'string' && id.trim()) return id.trim();
-    }
-    if (typeof api.chatId === 'string' && api.chatId.trim()) return api.chatId.trim();
+  function readInitialChatFileName(explicitChatFileName?: string): string {
+    const explicit = String(explicitChatFileName ?? '').trim();
+    if (explicit && explicit !== 'unknown_chat_init') return explicit;
+    const fromState = String(currentChatFileIdentifier_ACU ?? '').trim();
+    if (fromState && fromState !== 'unknown_chat_init') return fromState;
     return '';
   }
 
@@ -101,9 +99,9 @@ export function useChatChangedListener(): void {
     unsubscribeInitialDeferredSettled = null;
   }
 
-  function tryRunInitialMismatchCheck(): void {
+  function tryRunInitialMismatchCheck(explicitChatFileName?: string): void {
     if (disposed || initialMismatchCheckDone || sawChatChanged) return;
-    const initialChatFileName = readInitialChatFileName();
+    const initialChatFileName = readInitialChatFileName(explicitChatFileName);
     if (!initialChatFileName) return;
     if (!isSettingsStorageReadyForSave_ACU() || isSettingsDeferredLoadPending_ACU()) return;
     initialMismatchCheckDone = true;
@@ -117,6 +115,10 @@ export function useChatChangedListener(): void {
     try {
       const result = await inspectCurrentChatAgentTakeoverMismatch_ACU();
       if (disposed || token !== mismatchCheckToken || !getActivePinia()) return;
+      if (result?.checkFailed) {
+        logWarn_ACU('[ACU-V2] Agent 接管失配检测读取失败，保留已有告警状态:', result.error);
+        return;
+      }
       const modulesStore = useIndependentModulesStore();
       if (!result?.mismatch) {
         modulesStore.setAgentMismatch(null);
@@ -197,8 +199,13 @@ export function useChatChangedListener(): void {
   }
 
   function onChatRuntimeReloaded(chatFileName: string): void {
+    // 初始加载完成但未收到 CHAT_CHANGED 时，也借此信号尝试首屏失配检测
+    if (pendingChatFileName === null) {
+      tryRunInitialMismatchCheck(chatFileName);
+      return;
+    }
     // 被后续切换取代的旧链路信号不触发刷新：只认最近一次 CHAT_CHANGED。
-    if (pendingChatFileName === null || chatFileName !== pendingChatFileName) return;
+    if (chatFileName !== pendingChatFileName) return;
     runChatChangedRefresh();
   }
 
