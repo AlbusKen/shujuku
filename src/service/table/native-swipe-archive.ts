@@ -441,19 +441,21 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
     const activeEntry = archive ? archive.entries.find(entry => entry.body === archive.activeBody) : undefined;
     const onlyTailChanged = changedIndices.every(i => i === m);
     const rolledAfterTail = afterTag === null ? null : (isV2TagData_ACU(afterTag) ? rollTailTag_ACU(afterTag) : undefined);
-    // 末楼有多个候选时，共同起点不变；更正和合并后的完整帧只归当前候选。
-    // 带追平进度的帧无法反推出共同起点，后续追加应与该候选自己的存档比较。
-    const activeFrame = activeEntry?.frames[m]?.storageFrame;
-    const nextFrame = isV2TagData_ACU(afterTag) ? afterTag.storageFrame : undefined;
+    // 带追平进度的更正不能反推共同起点。新候选还没有自己的帧时，写前帧就是共同起点。
     const canSyncCandidateCheckpoint = () => {
-      if (!archive || archive.entries.length < 2 || targetIndex !== m || nextFrame?.checkpoint?.kind !== 'full') return false;
-      const nextLogs = nextFrame.logEntries;
-      if (nextLogs[nextLogs.length - 1]?.ownerMessageIndex !== undefined) return true;
-      if (activeFrame?.checkpoint?.kind !== 'full') return false;
-      if (!nextLogs.length && activeFrame.logEntries.some(entry => entry.ownerMessageIndex !== undefined)) return true;
-      return swipeEqual_ACU(activeFrame.checkpoint, nextFrame.checkpoint)
-        && swipeEqual_ACU(activeFrame.perSheetCheckpoints, nextFrame.perSheetCheckpoints)
-        && swipeEqual_ACU(activeFrame.sheetTimelineEvents, nextFrame.sheetTimelineEvents);
+      if (!archive || archive.entries.length < 2 || !selected || selected.swipes.length < 2 || targetIndex !== m) return false;
+      const before = readIsolatedTagData_ACU(beforeChat[m], isolationKey)?.storageFrame;
+      const next = afterTag?.storageFrame;
+      if (before?.checkpoint?.kind !== 'full' || next?.checkpoint?.kind !== 'full') return false;
+      if (!next.logEntries.length) return before.logEntries.some(entry => entry.ownerMessageIndex !== undefined);
+      if (!swipeEqual_ACU(before.checkpoint, next.checkpoint)) return false;
+      const last = next.logEntries[next.logEntries.length - 1];
+      if (last.ownerMessageIndex !== undefined) return last.entryId !== before.logEntries[before.logEntries.length - 1]?.entryId;
+      // 合并后仅该候选的存档区别于共同起点，后续普通追加不能改变它的结构。
+      const base = archive.base[m]?.storageFrame?.checkpoint;
+      return base?.kind === 'full' && !swipeEqual_ACU(before.checkpoint, base)
+        && swipeEqual_ACU(before.perSheetCheckpoints, next.perSheetCheckpoints)
+        && swipeEqual_ACU(before.sheetTimelineEvents, next.sheetTimelineEvents);
     };
 
     const flightSyncValid = !afterFlight.enabled

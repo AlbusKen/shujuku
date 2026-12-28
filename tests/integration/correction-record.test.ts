@@ -8,7 +8,7 @@ import { disposeStorageProvider, initStorageProvider } from '../../src/service/t
 import { captureAiMessageSnapshot_ACU } from '../../src/data/gateways/chat-message-snapshot';
 import { assertWriteTargetNotBeforeReplayRoot_ACU, commitCurrentFloorTemplateChanges_ACU, persistTableMutationLogV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
 import { buildAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
-import { readSwipeArchive_ACU } from '../../src/service/table/native-swipe-archive';
+import { planNativeSwipeStateReconcileForWrite_ACU, readSwipeArchive_ACU } from '../../src/service/table/native-swipe-archive';
 import { captureNativeSwipeTableIntent_ACU, registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU } from '../../src/service/table/native-swipe-table';
 import { clearLiveReplayCache_ACU, collectScheduleSummaryFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
@@ -168,8 +168,9 @@ describe.each(['native', 'sqlite'] as const)('%s 存档更正', mode => {
     expect(history(chat, 'sheet_gamma').lastCompletedAiFloor).toBe(30);
   });
 
-  it.each([false, true])('末楼存档的候选归档在合并后冷启动仍可切回与再切，含追平进度=%s', async catchUp => {
-    const { chat, chatId, fill, cold } = setup(mode);
+  async function setupCandidates() {
+    const context = setup(mode);
+    const { chat, chatId, fill } = context;
     chat.length = 101;
     const root = chat[100];
     frame(chat).checkpoint.reason = 'init';
@@ -183,10 +184,50 @@ describe.each(['native', 'sqlite'] as const)('%s 存档更正', mode => {
     root.swipes.push('A');
     root.mes = 'A';
     expect(await registerNativeSwipeTableCandidate_ACU(scope, intent!)).toBe('updated');
+    return { ...context, scope, other };
+  }
+
+  it('普通末楼写入仍按共同起点同步，首次附带追平进度不能借用更正例外', async () => {
+    const { chat, fill, disk, other } = await setupCandidates();
+    expect((await fill(100, 'beta', [['1', 'normal']])).saved).toBe(true);
+    expect(readSwipeArchive_ACU(disk(), 100, '')?.entries[0].frames[100]).toEqual(other);
+    expect(readSwipeArchive_ACU(disk(), 100, '')?.entries[1].frames[100]).toEqual(chat[100].TavernDB_ACU_IsolatedData['']);
+    expect((await fill(100, 'beta', [['1', 'progress']], true)).saved).toBe(true);
+    expect(readSwipeArchive_ACU(disk(), 100, '')).toBeNull();
+  });
+
+  it.each(['替换存档', '仅改进度'])('旧更正仍在末尾时，%s不能同步候选', async change => {
+    const { chat, fill } = await setupCandidates();
+    expect((await fill(20, 'beta', [['1', 'early']], true)).saved).toBe(true);
+    const afterChat = structuredClone(chat);
+    if (change === '替换存档') frame(afterChat).checkpoint.data.sheet_beta.content[1][1] = 'unrelated';
+    else frame(afterChat).manualRefillProgress.completedUntilMessageIndex = 40;
+    expect(planNativeSwipeStateReconcileForWrite_ACU({
+      beforeChat: chat, afterChat, isolationKey: '', targetIndex: 100, policy: 'sync_or_invalidate', source: 'manual_crud',
+    })).toMatchObject([{ messageIndex: 100, action: 'invalidated' }]);
+  });
+
+  it.each(['非末楼', '宿主仅剩单候选', '归档仅剩单候选'])('%s时，带追平进度的更正仍作废旧归档', async scenario => {
+    const { chat, fill, disk, cold } = await setupCandidates();
+    if (scenario === '非末楼') chat.push({ is_user: false, mes: '101' });
+    if (scenario === '宿主仅剩单候选') Object.assign(chat[100], { swipes: ['A'], swipe_id: 0 });
+    if (scenario === '归档仅剩单候选') readSwipeArchive_ACU(chat, 100, '')!.entries.shift();
+    expect((await fill(20, 'beta', [['1', 'early']], true)).saved).toBe(true);
+    expect(readSwipeArchive_ACU(disk(), 100, '')).toBeNull();
+    expect((await cold())?.sheet_beta.content[1]).toEqual(['1', 'early']);
+  });
+
+  it.each([false, true])('末楼存档的候选归档在合并后冷启动仍可切回与再切，含追平进度=%s', async catchUp => {
+    const { chat, fill, cold, other, scope } = await setupCandidates();
+    const base = structuredClone(readSwipeArchive_ACU(chat, 100, '')!.base);
     expect((await fill(20, 'beta', [['1', 'early']], catchUp)).saved).toBe(true);
+    expect((await cold())?.sheet_beta.content[1]).toEqual(['1', 'early']);
+    expect(readSwipeArchive_ACU(chat, 100, '')?.base).toEqual(base);
+    expect(readSwipeArchive_ACU(chat, 100, '')?.entries[1].frames[100]).toEqual(chat[100].TavernDB_ACU_IsolatedData['']);
     expect(readSwipeArchive_ACU(chat, 100, '')?.entries[0].frames[100]).toEqual(other);
     expect((await fill(100, 'beta', [['1', 'merged']], catchUp)).saved).toBe(true);
     expect((await cold())?.sheet_beta.content[1]).toEqual(['1', 'merged']);
+    expect(readSwipeArchive_ACU(chat, 100, '')?.base).toEqual(base);
     expect(readSwipeArchive_ACU(chat, 100, '')?.entries[0].frames[100]).toEqual(other);
     expect(readSwipeArchive_ACU(chat, 100, '')?.entries[1].frames[100]).toEqual(chat[100].TavernDB_ACU_IsolatedData['']);
     expect((await fill(100, 'beta', [['2', 'next']])).saved).toBe(true);
