@@ -393,6 +393,54 @@ describe('N2V7 重点 B（追平缺表只补表头 / seedRows / 隐藏恢复加�
     }
   });
 
+  it('B-2a-2step（两步常见操作，native vs sqlite）：空表 B 隐藏后恢复（恢复快照仅表头）+ 一键追平（不加列），隐藏前 7 楼追平行不得丢失', async () => {
+    const results: Record<'native' | 'sqlite', { ok: boolean; err?: string; rows?: string[] }> = {} as any;
+    for (const mode of ['native', 'sqlite'] as const) {
+      const { write, cold, insertForTable, seedArchive } = await initEnv(mode, 'b2a-2step-header-reveal');
+      const a = makeSheet('A');
+      const b = makeSheet('B'); // 6 楼存档里 B 只有表头
+      a.content.push(['1', 'A原']);
+      await seedArchive(6, { sheet_a: a, sheet_b: b });
+
+      // 步骤 1：隐藏后恢复（8 楼隐藏 B，10..12 楼推进 A，14 楼恢复 B）
+      advance(8);
+      await applyTemplate({ sheet_a: makeSheet('A') });
+      await cold(true);
+
+      advance(12);
+      write();
+      await cold(true);
+      host.respond.mockImplementation(async ({ floors }, _, { targetSheetKeys: [key], tableData }) =>
+        insertForTable(tableData, key, floors.map((n: number) => `A-${n}`)));
+      expect((await orchestrateManualCatchUp_ACU(['sheet_a'], refresh)).success).toBe(true);
+      await cold(true);
+
+      advance(14);
+      await applyTemplate({ sheet_a: makeSheet('A'), sheet_b: makeSheet('B') });
+      await cold(true);
+
+      // 步骤 2：16 楼直接对 B 一键追平（不加列）
+      advance(16);
+      write();
+      await cold(true);
+      runtime.settings_ACU.manualUpdateBatchSize = 2;
+      host.respond.mockReset().mockImplementation(async ({ floors }, _, { targetSheetKeys: [key], tableData }) =>
+        insertForTable(tableData, key, floors.map((n: number) => `B-${n}`)));
+      const out = await orchestrateManualCatchUp_ACU(['sheet_b'], refresh);
+      if (!out.success) {
+        results[mode] = { ok: false, err: out.error };
+        continue;
+      }
+      const final = await cold(true);
+      results[mode] = { ok: true, rows: values(final.sheet_b) };
+    }
+
+    expect(results.native.ok, `native err=${results.native.err} | sqlite ok=${results.sqlite.ok} err=${results.sqlite.err}`).toBe(true);
+    expect(results.sqlite.ok, `sqlite err=${results.sqlite.err}`).toBe(true);
+    expect(results.native.rows, `native=${JSON.stringify(results.native.rows)} sqlite=${JSON.stringify(results.sqlite.rows)}`).toContain('B-7');
+    expect(results.sqlite.rows, `native=${JSON.stringify(results.native.rows)} sqlite=${JSON.stringify(results.sqlite.rows)}`).toContain('B-7');
+  });
+
   it('B-2a（3-C2 变体 1：恢复快照只有表头，native vs sqlite）：隐藏→空表恢复→加列→追平，双模式冷启动表头/行身份/行顺序一致', async () => {
     const results: Record<'native' | 'sqlite', { ok: boolean; err?: string; headers?: string[]; ids?: string[]; rows?: string[] }> = {} as any;
     for (const mode of ['native', 'sqlite'] as const) {
