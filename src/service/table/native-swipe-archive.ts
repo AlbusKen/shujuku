@@ -8,6 +8,7 @@ import {
   type ChatOperationScopeSnapshot_ACU,
 } from '../runtime/chat-operation-scope';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
+import type { TableCheckpointV2_ACU } from './storage-frame-v2-types';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 
 export type SwipeTag_ACU = NonNullable<ReturnType<typeof readIsolatedTagData_ACU>>;
@@ -51,7 +52,7 @@ export interface NativeSwipeStateFieldPatch_ACU {
 }
 
 export interface NativeSwipeWriteReconcileOptions_ACU {
-  mergedCheckpoint?: import('./storage-frame-v2-types').TableCheckpointV2_ACU;
+  mergedCheckpoint?: TableCheckpointV2_ACU;
   beforeChat: any[];
   afterChat: any[];
   isolationKey: string;
@@ -452,12 +453,7 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
       if (!swipeEqual_ACU(before.checkpoint, next.checkpoint)) return false;
       if (before.logEntries.length + 1 !== next.logEntries.length || !swipeEqual_ACU(before.logEntries, next.logEntries.slice(0, -1))) return false;
       const last = next.logEntries[next.logEntries.length - 1];
-      if (last.ownerMessageIndex !== undefined) return last.entryId !== before.logEntries[before.logEntries.length - 1]?.entryId;
-      // 合并后仅该候选的存档区别于共同起点，后续普通追加不能改变它的结构。
-      const base = archive.base[m]?.storageFrame?.checkpoint;
-      return base?.kind === 'full' && !swipeEqual_ACU(before.checkpoint, base)
-        && swipeEqual_ACU(before.perSheetCheckpoints, next.perSheetCheckpoints)
-        && swipeEqual_ACU(before.sheetTimelineEvents, next.sheetTimelineEvents);
+      return last.ownerMessageIndex !== undefined && last.entryId !== before.logEntries[before.logEntries.length - 1]?.entryId;
     };
 
     const flightSyncValid = !afterFlight.enabled

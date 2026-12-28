@@ -115,6 +115,20 @@ describe.each(['native', 'sqlite'] as const)('%s 存档更正', mode => {
     console.log('SWIPE',mode,kind,result.map(r=>r.action));
     expect(result).toMatchObject([{messageIndex:100,action:'invalidated'}]);
   });
+  it('合并过的帧不能凭与共同起点不同就放行普通追加', async () => {
+    const { chat, fill } = await setupCandidates();
+    expect((await fill(20, 'beta', [['1', 'early']], true)).saved).toBe(true);
+    expect((await fill(100, 'beta', [['1', 'merged']], true)).saved).toBe(true);
+    const beforeChat = structuredClone(chat);
+    expect((await fill(100, 'beta', [['2', 'next']])).saved).toBe(true);
+    const afterChat = structuredClone(beforeChat);
+    frame(afterChat).logEntries = structuredClone(frame(chat).logEntries);
+    frame(afterChat).manualRefillProgress.completedUntilMessageIndex = 40;
+    expect(planNativeSwipeStateReconcileForWrite_ACU({
+      beforeChat, afterChat, isolationKey: '', targetIndex: 100, policy: 'sync_or_invalidate', source: 'manual_crud',
+    })).toMatchObject([{ messageIndex: 100, action: 'invalidated' }]);
+  });
+
   it('合并后再普通追加，真实纯进度提交不应继续同步候选',async()=>{
     const {chat,cold,fill,disk}=await setupCandidates();
     expect((await fill(20,'beta',[['1','early']],true)).saved).toBe(true);
