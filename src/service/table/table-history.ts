@@ -4,6 +4,7 @@ import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { getV2ImportBaselineAiFloor_ACU } from './table-import-baseline';
 import { getLatestFrameSheetCheckpoint_ACU } from './storage-frame-v2-sheet-events';
 import { hasTransitionCheckpointTagData_ACU, redirectReplaySheetKey_ACU, resolveProgressIdentity_ACU } from './storage-frame-v2-replay';
+import { mergeNewColumnProgress_ACU } from './new-column-fill';
 import { isReplayableV2TagData_ACU, type V2FrameRef_ACU } from './storage-frame-v2-root';
 
 export interface TableHistoryState_ACU {
@@ -356,9 +357,14 @@ export function resolveTableHistoryStatesFromChat_ACU(
         for (const { frame, aiFloor } of framesByIsolation.get(options.isolationKey)!) {
             if (!isV2TagData_ACU({ storageFrame: frame })) continue;
             for (const key of keys) {
-                baseline = Math.max(baseline, getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor));
+                // 旧导入存档可能只有表数据、没有该键的摘要。换键后保留这份导入起点，
+                // 不把它当作填表记录，也不覆盖显式保存的进度。
+                const imported = getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor);
+                const inheritedImport = keys.length > 1 && frame.checkpoint?.reason === 'import'
+                    && frame.checkpoint.data[key] && !frame.checkpoint.scheduleSummary?.[key];
+                baseline = Math.max(baseline, inheritedImport ? aiFloor : imported);
                 const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
-                if (Array.isArray(columns)) newColumns.set(sheetKey, columns);
+                if (Array.isArray(columns)) newColumns.set(sheetKey, mergeNewColumnProgress_ACU(newColumns.get(sheetKey), columns));
             }
         }
         importBaselineBySheetKey.set(sheetKey, baseline);
@@ -391,20 +397,21 @@ export function resolveTableHistoryStatesFromChat_ACU(
                     }
                 }
             }
-            const wasResolved = state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateMessageIndex !== -1;
+            // 后续结构快照可能携带落后的填写摘要；继续回看，直到更早楼层不可能推进前沿。
+            const wasResolved = state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateAiFloor >= messageAiFloor;
             if (wasResolved && !sources) continue;
 
             if (state.latestDataMessageIndex === -1 && hasTableDataInMessage_ACU(message, options)) {
                 state.latestDataMessageIndex = index;
             }
-            if (state.lastTrackedUpdateMessageIndex === -1 || sources) {
+            if (state.lastTrackedUpdateAiFloor < messageAiFloor || sources) {
                 const trackedFloor = getTrackedUpdateFloorInMessage_ACU(message, options, messageAiFloor);
                 if (trackedFloor > state.lastTrackedUpdateAiFloor) {
                     state.lastTrackedUpdateMessageIndex = index;
                     state.lastTrackedUpdateAiFloor = trackedFloor;
                 }
             }
-            if (!sources && state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateMessageIndex !== -1) {
+            if (!sources && state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateAiFloor >= messageAiFloor - 1) {
                 unresolvedCount -= 1;
             }
         }

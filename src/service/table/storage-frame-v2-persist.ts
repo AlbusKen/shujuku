@@ -1,14 +1,15 @@
-import { reconcileNewColumns_ACU } from './new-column-fill';
+import { appendCorrectionColumns_ACU, mergeNewColumnProgress_ACU, reconcileNewColumns_ACU } from './new-column-fill';
 import { resolveTableHistoryStatesFromChat_ACU } from './table-history';
 import { getChatArray_ACU, saveChatToHost_ACU, saveChatToHostCoalesced_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { applyNativeSwipeStatePatches_ACU, planNativeSwipeStateReconcileForWrite_ACU } from './native-swipe-archive';
 import { beginMaterialCheckpointSync_ACU, beginMaterialCheckpointSyncTracked_ACU } from '../chat/material-checkpoint-sync';
 import { buildChatFloorIdentity_ACU } from '../../shared/chat-floor-identity';
-import { advanceProvisionalBridgeCommitProgress_ACU, authorizeManualCatchUpBucketWrite_ACU, readActiveProvisionalBridge_ACU } from './manual-catch-up-provisional-bridge';
+import { authorizeManualCatchUpBucketWrite_ACU, readActiveProvisionalBridge_ACU } from './manual-catch-up-provisional-bridge';
 import { cloneIsolatedData_ACU, collectSheetIdentityAliasesForPurge_ACU, collectSqlTargetTableNamesFromStorageFrameV2_ACU, NATIVE_SWIPE_TABLE_FIELD_ACU, purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU, purgePatchArrayV2_ACU, purgeSheetKeysFromMessage_ACU, purgeSqlBatchOperationV2_ACU, purgeSqlSheetBatchOperationV2_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { getActiveChatStorageIdentity_ACU, peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
+import { matchSheetColumnsByName_ACU } from '../../shared/sheet-column-reuse';
 import type { StorageMode } from '../../shared/table-storage-provider';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { canonicalizeDisplayName_ACU, resolvePhysicalTableName_ACU } from '../../shared/sheet-identity';
@@ -22,7 +23,7 @@ import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
 import type { IsolationConfig_ACU } from '../../data/models/chat-message-data';
 import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
-import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, getFailedReplaySqlIndex_ACU, getLegacyPatchReplayFailurePoint_ACU, normalizeSqlStatementsForReplay_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, pickLatestHiddenSheetKey_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
+import { collectReplayRootSchedule_ACU, applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, getFailedReplaySqlIndex_ACU, getLegacyPatchReplayFailurePoint_ACU, normalizeSqlStatementsForReplay_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, pickLatestHiddenSheetKey_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, V2ReplayOperationError_ACU } from './storage-frame-v2-replay';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
 import { formatCanonicalRowIssues_ACU, normalizeCanonicalTableRows_ACU } from '../../shared/canonical-row-normalizer';
 import { createSheetInsertPlan, generateDDL, validateDDLTextAgainstHeaders_ACU } from '../../data/sqlite/schema-mapper';
@@ -114,7 +115,7 @@ export interface PersistTableMutationV2Options_ACU extends TableFillRequestGuard
   manualCatchUpRunId?: string;
   performanceRunId?: string;
   performanceParentSpanId?: string;
-  transactionContext?: Pick<TableWriteTransactionContext_ACU, 'runCommit' | 'baseRevision' | 'writeSet' | 'assertFresh'>;
+  transactionContext?: Pick<TableWriteTransactionContext_ACU, 'runCommit' | 'baseRevision' | 'writeSet' | 'assertFresh'> & { batchStartMessageIndex?: number };
 }
 
 export interface PersistTableMutationLogBatchTargetV2_ACU {
@@ -442,6 +443,7 @@ function appendMutationLogEntry_ACU(
     createdAt: options.createdAt,
     source: options.source,
     targetMessageIndex: options.targetMessageIndex,
+    ...(options.ownerMessageIndex !== undefined ? { ownerMessageIndex: options.ownerMessageIndex } : {}),
     aiFloor: options.aiFloor,
     filledSheetKeys: options.filledSheetKeys,
     changedSheetKeys: options.changedSheetKeys,
@@ -1000,7 +1002,7 @@ async function validateAppendedOperationsReplayCandidate_ACU(
   targetMessageIndex: number,
   appendedEntries: Array<{ messageIndex: number; seq: number }>,
   scope: string,
-): Promise<string | null> {
+): Promise<string | TableDataObject_ACU | null> {
   const appendedEntryKeys = new Set(appendedEntries.map(entry => `${entry.messageIndex}:${entry.seq}`));
   const isAppendedFailure = (failure: { messageIndex: number; seq: number } | undefined): boolean => {
     return !!failure && appendedEntryKeys.has(`${failure.messageIndex}:${failure.seq}`);
@@ -1009,6 +1011,7 @@ async function validateAppendedOperationsReplayCandidate_ACU(
     scope,
     { legacyToleranceDiagnosis: { strictError, tolerances: [], identityRemaps: [] } },
   );
+  let boundaryData: TableDataObject_ACU | null = null;
   const probeReplay = async (probeOptions: { maxMessageIndex?: number }, isSuffixProbe: boolean): Promise<string | null> => {
     let replay;
     try {
@@ -1044,15 +1047,17 @@ async function validateAppendedOperationsReplayCandidate_ACU(
       }
       return compatReadonlyRejection(strictError);
     }
+    if (!isSuffixProbe) boundaryData = replay?.data ?? null;
     return null;
   };
 
   const boundaryError = await probeReplay({ maxMessageIndex: targetMessageIndex }, false);
   if (boundaryError) return boundaryError;
   if (hasV2StateMutationsAfterMessageIndex_ACU(candidateChat, isolationKey, targetMessageIndex)) {
-    return await probeReplay({}, true);
+    const error = await probeReplay({}, true);
+    if (error) return error;
   }
-  return null;
+  return boundaryData;
 }
 
 async function validateProvisionalConvergenceCandidate_ACU(
@@ -1589,48 +1594,39 @@ function findLatestReplayRootMessageIndex_ACU(
   return fullCheckpoint?.index ?? null;
 }
 
-/**
- * 统一「bounded 与 unbounded」两种视角的写目标回放根准入检查。
- *
- * 背景：persist 层在 `persistTableMutationLogV2Core_ACU`（1908）与 sheet checkpoint
- * 路径（2702）对「写目标早于最新 full checkpoint」fail-fast，但该检查发生在 AI 调用
- * 之后——AI 已消耗 token 才在写入阶段暴露。本函数把同一判定前移到编排层：任何写目标
- * 早于回放根（最新 full checkpoint）的 bucket，在发起 AI 请求前就必须被阻止。
- *
- * 视角说明：
- * - bounded（目标楼层及之前是否存在 anchor）：`hasAnyV2Checkpoint_ACU(chat, key, maxMessageIndex)`
- *   只能回答「有没有」，无法区分「目标自身就是根」与「目标早于根」——对目标=根放行、
- *   对目标<根阻止，必须看 unbounded 的 `findLatestFullCheckpoint_ACU` 才能区分。
- * - unbounded：`findLatestFullCheckpoint_ACU` 给出全局最新 full checkpoint 楼层。
- *
- * 例外：provisional bridge run（manual catch-up 追平场景，写目标可合法早于原 full 根，
- * 见 persist 层 2293-2295 的 bridge 写入准入）——`manualCatchUpRunId` 匹配 active bridge
- * 时放行，避免把 bridge 的合法前移写误判为拓扑越界。
- *
- * @returns 可放行时返回 `{ allow: true }`；否则返回 `{ allow: false, reason, targetMessageIndex, latestFullCheckpointIndex }`
- */
+function isReplayWriteTargetAllowed_ACU(target: number, root: number | null, ownerMessageIndex?: number): boolean {
+  return ownerMessageIndex === undefined
+    ? root === null || target >= root
+    : target === root && ownerMessageIndex <= target;
+}
+
+function isFillSource_ACU(source: TableMutationSourceV2_ACU): boolean {
+  return source === 'auto_fill' || source === 'manual_fill' || source === 'group_fill';
+}
+
+function correctionOwner_ACU(source: TableMutationSourceV2_ACU | undefined, requested: number, root: number | null) {
+  return source && isFillSource_ACU(source) && root !== null && requested < root ? requested : undefined;
+}
 export function assertWriteTargetNotBeforeReplayRoot_ACU(options: {
   chat: any[];
   isolationKey: string;
   targetMessageIndex: number;
-  /** manual catch-up provisional bridge run 的 runId；匹配 active bridge 时放行。 */
-  manualCatchUpRunId?: string;
-}): { allow: true; reason?: never } | { allow: false; reason: string; targetMessageIndex: number; latestFullCheckpointIndex: number } {
-  const { chat, isolationKey, targetMessageIndex, manualCatchUpRunId } = options;
-  if (!Array.isArray(chat) || chat.length === 0) return { allow: true };
+  source?: TableMutationSourceV2_ACU;
+  ownerMessageIndex?: number;
+}): { allow: true; reason?: never; targetMessageIndex?: number } | { allow: false; reason: string; targetMessageIndex: number; latestFullCheckpointIndex: number } {
+  const { chat, isolationKey, targetMessageIndex, ownerMessageIndex } = options;
   if (!Number.isInteger(targetMessageIndex) || targetMessageIndex < 0) return { allow: true };
   const latestRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
-  if (latestRootIndex === null) return { allow: true };
-  if (targetMessageIndex >= latestRootIndex) return { allow: true };
-  // provisional bridge 例外：active bridge 且 runId 匹配 → 放行
-  if (manualCatchUpRunId && readActiveProvisionalBridge_ACU(chat, isolationKey)?.runId === manualCatchUpRunId) {
-    return { allow: true };
+  const owner = ownerMessageIndex ?? correctionOwner_ACU(options.source, targetMessageIndex, latestRootIndex);
+  const target = owner !== undefined && ownerMessageIndex === undefined ? latestRootIndex! : targetMessageIndex;
+  if (isReplayWriteTargetAllowed_ACU(target, latestRootIndex, owner)) {
+    return target === targetMessageIndex ? { allow: true } : { allow: true, targetMessageIndex: target };
   }
   return {
     allow: false,
-    reason: `写目标早于 V2 回放根且无有效 provisional bridge：targetMessageIndex=${targetMessageIndex}, latestReplayRootIndex=${latestRootIndex}。`,
+    reason: `写目标不符合 V2 回放根约束：targetMessageIndex=${targetMessageIndex}, latestReplayRootIndex=${latestRootIndex}。`,
     targetMessageIndex,
-    latestFullCheckpointIndex: latestRootIndex,
+    latestFullCheckpointIndex: latestRootIndex ?? -1,
   };
 }
 
@@ -1692,6 +1688,7 @@ function collectScopedAfterDataSheetKeys_ACU(options: PersistTableMutationV2Opti
   };
   addKeys(options.filledSheetKeys);
   addKeys(options.candidateChangedSheetKeys);
+  if (options.newColumnProgress) addKeys(Object.keys(options.newColumnProgress));
   addKeys(options.groupKeys);
   addKeys(options.replaceExistingIncremental?.targetSheetKeys);
 
@@ -2482,6 +2479,7 @@ function sheetScheduleSummaryIsValidForIntroductionHistory_ACU(summary: unknown)
     isObjectRecord_ACU(summary)
     && (summary.lastFilledAiFloor === undefined || isFiniteNonNegativeInteger_ACU(summary.lastFilledAiFloor))
     && (summary.lastImportBaselineAiFloor === undefined || isFiniteNonNegativeInteger_ACU(summary.lastImportBaselineAiFloor))
+    && (summary.introductionFloor === undefined || isFiniteNonNegativeInteger_ACU(summary.introductionFloor))
     && (summary.lastChangedAiFloor === undefined || isFiniteNonNegativeInteger_ACU(summary.lastChangedAiFloor))
   );
 }
@@ -3970,6 +3968,37 @@ function validateSheetCheckpointInput_ACU(
   return { createdAt, reason: options.reason };
 }
 
+// 更正按根帧有效表头编码。旧表没有的列保留同一行的原值；不能定位的来源列不能静默丢掉。
+function alignCorrectionRows_ACU(
+  operations: TableMutationOperationV2_ACU[], afterData: TableDataObject_ACU, boundary: TableDataObject_ACU,
+): void {
+  const mappings = new Map<string, (row: (string | null)[]) => (string | null)[]>();
+  for (const op of operations) {
+    if (op.kind !== 'row_upsert' && op.kind !== 'sheet_replace') continue;
+    const key = op.sheetKey;
+    const target = boundary[key] as Sheet_ACU;
+    const source = op.kind === 'sheet_replace' ? op.sheet : afterData[key] as Sheet_ACU;
+    if (!target || !source) continue;
+    let project = mappings.get(key);
+    if (!project) {
+      if (JSON.stringify(source.content[0]) === JSON.stringify(target.content[0])) continue;
+      const physical = (sheet: Sheet_ACU) => parseDDLColumnInfos_ACU(sheet.sourceData?.ddl || '').map(column => column.sqlName);
+      // 存档 DDL 已声明但旧表头漏列，SQLite 的整表替换会补齐这些物理列；不能投影回残缺表头。
+      const storedColumns = physical(target);
+      if (op.kind === 'sheet_replace' && target.content[0].length < storedColumns.length
+        && source.content[0].length === storedColumns.length
+        && JSON.stringify(physical(source)) === JSON.stringify(storedColumns)) continue;
+      const indices = matchSheetColumnsByName_ACU(target, source, storedColumns, physical(source), true);
+      if (source.content[0].some((_, i) => !indices.includes(i))) throw new Error(`更正记录无法对齐存档列：${key}`);
+      const rows = new Map(target.content.slice(1).map(row => [row[0], row]));
+      project = row => indices.map((index, i) => index < 0 ? rows.get(row[0])?.[i] ?? null : row[index]);
+      mappings.set(key, project);
+    }
+    if (op.kind === 'row_upsert') op.cells = project(op.cells);
+    else op.sheet = { ...target, content: [target.content[0], ...source.content.slice(1).map(project)] };
+  }
+}
+
 async function persistTableMutationLogV2Core_ACU(
   options: PersistTableMutationV2Options_ACU,
 ): Promise<{ saved: boolean; messageIndex?: number; entry?: TableMutationLogEntryV2_ACU; error?: string; historyBlock?: V2HistoryBlockDetail_ACU }> {
@@ -3979,25 +4008,25 @@ async function persistTableMutationLogV2Core_ACU(
     return { saved: false, error: 'chat history is empty' };
   }
 
-  const target = findTargetAiMessage_ACU(chat, options.targetMessageIndex);
-  if (!target) {
+  const requested = findTargetAiMessage_ACU(chat, options.targetMessageIndex);
+  if (!requested) {
     return { saved: false, error: 'no AI message found' };
   }
 
   const preparationChatIdentity = getActiveChatStorageIdentity_ACU(chat);
-  assertTableFillRequestCurrent_ACU(options, target.index, chat);
+  assertTableFillRequestCurrent_ACU(options, requested.index, chat);
   options.transactionContext?.assertFresh?.('persistTableMutationLogV2:before_persist');
-  if (!chat[target.index] || chat[target.index] !== target.message || target.message.is_user) {
+  if (!chat[requested.index] || chat[requested.index] !== requested.message || requested.message.is_user) {
     return { saved: false, error: 'target AI message changed before persist; abort stale table write.' };
   }
 
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
-  const replacementValidation = normalizeIncrementalReplacement_ACU(options.replaceExistingIncremental, target.index, chat);
+  const replacementValidation = normalizeIncrementalReplacement_ACU(options.replaceExistingIncremental, requested.index, chat);
   if (replacementValidation && 'error' in replacementValidation) {
     return { saved: false, error: replacementValidation.error };
   }
   const replacement = replacementValidation as { targetMessageIndices: number[]; targetSheetKeys: string[] } | null;
-  const hasExistingCheckpoint = hasAnyV2Checkpoint_ACU(chat, isolationKey, target.index);
+  let hasExistingCheckpoint = hasAnyV2Checkpoint_ACU(chat, isolationKey, requested.index);
   const hasCheckpointAnywhere = hasAnyV2Checkpoint_ACU(chat, isolationKey);
   const requiresFullAfterData = !hasCheckpointAnywhere
     || (options.source === 'import' && (!Array.isArray(options.operations) || options.operations.length === 0));
@@ -4015,7 +4044,7 @@ async function persistTableMutationLogV2Core_ACU(
   // 对更早楼层填表（追平/重填）时，锚点可能位于更晚的楼层；
   // 只看之前会误判为首次初始化，从而又写一个 init full checkpoint，
   // 于是聊天里出现两个初始基线，回放只认最后一个，前面楼层的数据全部失效。
-  const hasExistingV2Frame = hasAnyV2Frame_ACU(chat, isolationKey, target.index);
+  const hasExistingV2Frame = hasAnyV2Frame_ACU(chat, isolationKey, requested.index);
   const operations = normalizeOperations_ACU(options.operations, afterData, options.source, hasExistingCheckpoint);
   const effectiveChangedSheetKeys = candidateChangedSheetKeys;
   const hasMetadataOnlyFillEvent = filledSheetKeys.length > 0 || (Array.isArray(options.groupKeys) && options.groupKeys.length > 0);
@@ -4024,15 +4053,40 @@ async function persistTableMutationLogV2Core_ACU(
   // 复用定位完整存档的遍历，只取本批涉及表的最新补列记录。
   const progressKeys = options.newColumnProgress ? Object.keys(options.newColumnProgress)
     : options.source === 'auto_fill' ? filledSheetKeys : [];
-  const latestColumns = new Map<string, { index: number; columns: import('./new-column-fill').NewColumnFill_ACU[] }>();
-  const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length ? (frame, index) => {
+  const latestColumns = new Map<string, import('./new-column-fill').NewColumnFill_ACU[]>();
+  const columnSchemas = new Map<string, Sheet_ACU>();
+  const catchUp = options.manualRefillProgress?.mode === 'catch_up' && options.manualRefillProgress.status === 'committed';
+  const sessions = new Map<number, ManualRefillSessionStateV1_ACU>();
+  const renamed = new Map<string, string>();
+  const introductions = new Set<string>();
+  const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length || catchUp ? (frame, index) => {
+    if (catchUp) {
+      const session = readIsolatedTagData_ACU(chat[index], isolationKey)?.manualRefillSessionV1;
+      if (session && isValidManualRefillSessionStateV1_ACU(session)) sessions.set(index, session);
+      if (index > requested.index && frame.sheetTimelineEvents) {
+        for (const { checkpoint: cp } of frame.sheetTimelineEvents) {
+          if (cp.timeline?.kind === 'sheet_rebase' && cp.commitBatchId) renamed.set(cp.sheetKey, cp.data.name);
+          if (cp.timeline?.kind === 'sheet_introduction' && cp.commitBatchId) introductions.add(cp.sheetKey);
+        }
+      }
+    }
     if (!frame.newColumnProgress && !frame.checkpoint?.scheduleSummary) return;
-    for (const key of progressKeys) {
+    // 无记录新表从首楼正常追平时没有补列批次，补锚仍需知道哪些列来自后续加列。
+    for (const key of catchUp && !options.newColumnProgress ? filledSheetKeys : progressKeys) {
       const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
-      if (Array.isArray(columns)) latestColumns.set(key, { index, columns });
+      if (Array.isArray(columns)) latestColumns.set(key, mergeNewColumnProgress_ACU(latestColumns.get(key), columns));
+      if (options.source === 'auto_fill' && !options.newColumnProgress && columns?.some(column => column.autoPending)) {
+        const cp = getLatestFrameSheetCheckpoint_ACU(frame, key);
+        if (cp?.timeline?.kind === 'sheet_rebase' && cp.reason === 'schema_change') columnSchemas.set(key, cp.data);
+      }
     }
   } : undefined);
   const latestReplayRootIndex = latestFullCheckpoint?.index ?? null;
+  const fill = isFillSource_ACU(options.source);
+  const ownerMessageIndex = correctionOwner_ACU(options.source, requested.index, latestReplayRootIndex);
+  const correction = ownerMessageIndex !== undefined;
+  const target = correction ? latestFullCheckpoint! : requested;
+  if (correction) hasExistingCheckpoint = true;
   const writesReplayArtifact = operations.length > 0 || hasMetadataOnlyFillEvent || hasProgress || replacement !== null;
   // 阶段 F：单目标 persist 内部两次同 boundary 冷 replay 的去重证据。
   // provisional convergence 校验（hasExistingCheckpoint 分支）与 append 前的 active
@@ -4054,10 +4108,7 @@ async function persistTableMutationLogV2Core_ACU(
   const boundaryReplayEvidence = bothBoundaryReplaysWillRun
     ? ({} as import('./v2-replay-session').V2ReplayEvidence_ACU)
     : null;
-  // V2 replay 只从最后一个 full checkpoint 开始。向该 checkpoint 之前写入任何
-  // operation、填表事件或追平进度都会制造“保存成功但永远无法回放”的伪提交；不能等到
-  // terminal progress-only 写入时才暴露问题。
-  if (writesReplayArtifact && latestReplayRootIndex !== null && latestReplayRootIndex > target.index) {
+  if (writesReplayArtifact && !isReplayWriteTargetAllowed_ACU(target.index, latestReplayRootIndex, ownerMessageIndex)) {
     return {
       saved: false,
       error: `V2 write target precedes the latest full checkpoint and would never replay: targetMessageIndex=${target.index}, latestFullCheckpointIndex=${latestReplayRootIndex}.`,
@@ -4104,6 +4155,29 @@ async function persistTableMutationLogV2Core_ACU(
         afterData,
       ))
     : new Map<number, Record<string, any>>();
+  const aiFloor = countAiFloor_ACU(chat, requested.index);
+  // 加列前的批次只把表头放到存档，绝不前移当前行。与行操作共用候选、校验和回滚。
+  const rootIndex = latestFullCheckpoint?.index;
+  if (rootIndex !== undefined && progressKeys.length) {
+    const original = readIsolatedTagData_ACU(chat[rootIndex], isolationKey).storageFrame as TableStorageFrameV2_ACU;
+    for (const key of progressKeys) {
+      const columns = options.newColumnProgress?.[key] ?? latestColumns.get(key)?.filter(column => column.autoPending);
+      const source = columnSchemas.get(key) ?? afterData[key] as Sheet_ACU | undefined;
+      const stored = getLatestFrameSheetCheckpoint_ACU(original, key)?.data ?? original.checkpoint?.data[key] as Sheet_ACU | undefined;
+      if (!source || !stored || !columns?.length) continue;
+      const additions = source.content[0].filter((name): name is string => !!name && !stored.content[0].includes(name)
+        && columns.some(column => column.header === name && column.addedAiFloor > aiFloor));
+      if (!additions.length) continue;
+      const structure = appendCorrectionColumns_ACU(stored, source, additions);
+      const next = replacementIsolatedDataByMessageIndex.get(rootIndex) ?? cloneIsolatedData_ACU(chat[rootIndex]);
+      const root = getOrInitV2Frame_ACU(next, isolationKey, rootIndex);
+      appendFrameSheetTimelineEvents_ACU(root, [{
+        kind: 'sheet_full', reason: 'schema_change', createdAt: Date.now(), sheetKey: key, data: deepClone_ACU(structure),
+        timeline: { kind: 'sheet_rebase', activateAtMessageIndex: rootIndex, afterSeq: getValidatedFrameTimelineBaseSeq_ACU(root) },
+      }]);
+      replacementIsolatedDataByMessageIndex.set(rootIndex, next);
+    }
+  }
   const preWriteChat = replacementIsolatedDataByMessageIndex.size > 0
     ? buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex)
     : chat;
@@ -4127,6 +4201,37 @@ async function persistTableMutationLogV2Core_ACU(
           ? { performanceParentSpanId: options.performanceParentSpanId }
           : {}),
       });
+      if (options.newColumnProgress && operations.length && progressKeys.some(key =>
+        options.newColumnProgress![key].some(c => c.completedAiFloor === aiFloor && c.addedAiFloor > aiFloor))) {
+        if (!replay) throw new Error('补列无法验证目标楼层的行。');
+        // 模型基底含未来行；这里只允许在实际写入边界上更新已有行的新列。
+        const projections = new Map<string, Map<string | null, (string | null)[]>>();
+        const projected: TableMutationOperationV2_ACU[] = [];
+        for (const op of operations) {
+          if (op.kind !== 'row_upsert') throw new Error('补列只允许更新已有行。');
+          const key = op.sheetKey;
+          const sheet = replay.data[key] as Sheet_ACU | undefined;
+          if (!sheet) continue;
+          let rows = projections.get(key);
+          if (!rows) {
+            rows = new Map(sheet.content.slice(1).map(row => [row[0], row]));
+            projections.set(key, rows);
+          }
+          const previous = rows.get(op.rowId);
+          if (!previous) continue;
+          const cells = [...previous];
+          const source = afterData[key] as Sheet_ACU;
+          for (const column of options.newColumnProgress[key] ?? []) {
+            if (column.completedAiFloor !== aiFloor) continue;
+            const from = source.content[0].indexOf(column.header);
+            const to = sheet.content[0].indexOf(column.header);
+            if (from <= 0 || to <= 0) throw new Error(`补列无法对齐目标楼层的列：${column.header}`);
+            cells[to] = op.cells[from];
+          }
+          if (cells.some((cell, i) => cell !== previous[i])) projected.push({ ...op, cells });
+        }
+        operations.splice(0, operations.length, ...projected);
+      } else if ((correction || columnSchemas.size && replacementIsolatedDataByMessageIndex.has(rootIndex!)) && replay) alignCorrectionRows_ACU(operations, afterData, replay.data);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return { saved: false, error: `V2 写入前无法验证 provisional replay：${message}` };
@@ -4227,18 +4332,11 @@ async function persistTableMutationLogV2Core_ACU(
   for (const key of progressKeys) {
     const updates = options.newColumnProgress?.[key];
     const latest = latestColumns.get(key);
-    if (!updates && !latest?.columns.some(column => column.autoPending)) continue;
-    const columns = latest ? latest.columns.map(column => updates
+    if (!updates && !latest?.some(column => column.autoPending)) continue;
+    const columns = latest ? latest.map(column => updates
       ? updates.find(update => update.header === column.header) ?? column
       : { ...column, autoPending: false }) : updates!;
-    let destination = frame;
-    if (latest && latest.index > target.index) {
-      const index = latest.index;
-      const next = replacementIsolatedDataByMessageIndex.get(index) ?? cloneIsolatedData_ACU(chat[index]);
-      replacementIsolatedDataByMessageIndex.set(index, next);
-      destination = getOrInitV2Frame_ACU(next, isolationKey, index);
-    }
-    (destination.newColumnProgress ??= {})[key] = deepClone_ACU(columns);
+    (frame.newColumnProgress ??= {})[key] = deepClone_ACU(columns);
   }
   if (options.manualRefillProgress) {
     frame.manualRefillProgress = deepClone_ACU(options.manualRefillProgress);
@@ -4246,7 +4344,10 @@ async function persistTableMutationLogV2Core_ACU(
   if (options.manualRefillSessionV1 !== undefined) {
     const tagData = isolatedData[isolationKey];
     if (tagData && typeof tagData === 'object' && !Array.isArray(tagData)) {
-      if (options.manualRefillSessionV1 === null) {
+      const session = options.manualRefillSessionV1;
+      const last = session?.rangeIndices[session.rangeIndices.length - 1];
+      if (!session || (correction && last === requested.index
+        && session.targetSheetKeys.every(key => session.perSheetProgress[key]?.lastCommittedMessageIndex === last))) {
         delete tagData.manualRefillSessionV1;
       } else {
         tagData.manualRefillSessionV1 = deepClone_ACU(options.manualRefillSessionV1);
@@ -4255,7 +4356,6 @@ async function persistTableMutationLogV2Core_ACU(
   }
   const shouldAppendLogEntry = operations.length > 0 || hasMetadataOnlyFillEvent;
   const now = Date.now();
-  const aiFloor = countAiFloor_ACU(chat, target.index);
   let entry: TableMutationLogEntryV2_ACU | undefined;
 
   // 临时补锚收敛：把 replay 期间的 compatibility 锚点固化为根帧 per-sheet checkpoint。
@@ -4343,6 +4443,8 @@ async function persistTableMutationLogV2Core_ACU(
     if (importDataReplaceBootstrap && operations.some(operation => operation.kind === 'data_replace' && operation.reason === 'checkpoint_fallback')) {
       for (const sheetKey of Object.keys(afterData).filter(key => key.startsWith('sheet_'))) {
         scheduleSummary[sheetKey] = { ...scheduleSummary[sheetKey], lastImportBaselineAiFloor: aiFloor };
+        // 真实导入接管同键表，追平不能再按旧加入层从首楼补齐。
+        delete scheduleSummary[sheetKey].introductionFloor;
       }
     }
     const checkpointResult = buildCanonicalFullCheckpoint_ACU({
@@ -4442,6 +4544,22 @@ async function persistTableMutationLogV2Core_ACU(
         // 重填早于「A 改名 B、新建 A」时，未来楼层保留着该批的空引入和改名。
         // 给新 A 补锚前同时带上这次改名的表头，否则旧 A 会接管新 A 的首批写入。
         // 只复制结构，不前移 B 的行、填写记录或其它批次；旧楼层的事件原样保留。
+        // 追平新表在改名楼以前首次落盘：同键原表只让出旧名，不能把它的旧行并进新表。
+        if (catchUp && missingSheetKeys.length && replayBeforeAppend) {
+          const names = new Set(missingSheetKeys.map(key => canonicalizeDisplayName_ACU((afterData[key] as Sheet_ACU).name)));
+          for (const [key, value] of Object.entries(replayBeforeAppend.data)) {
+            if (!key.startsWith('sheet_')) continue;
+            const previous = value as Sheet_ACU;
+            const current = renamed.get(key);
+            if (!current || !names.has(canonicalizeDisplayName_ACU(previous.name))
+              || canonicalizeDisplayName_ACU(previous.name) === canonicalizeDisplayName_ACU(current)) continue;
+            introduced.push({
+              kind: 'sheet_full', reason: 'schema_change', createdAt: now, sheetKey: key,
+              data: deepClone_ACU({ ...previous, name: current, content: [previous.content[0]] }),
+              timeline: { kind: 'sheet_rebase', activateAtMessageIndex: target.index, afterSeq: getValidatedFrameTimelineBaseSeq_ACU(frame) },
+            });
+          }
+        }
         const refill = options.manualRefillSessionV1;
         if (refill && missingSheetKeys.length) {
           for (const index of refill.rangeIndices) {
@@ -4514,12 +4632,32 @@ async function persistTableMutationLogV2Core_ACU(
           // （同文件 209 行）。因此这里的 kind 只是生命周期标注：
           // may_exist（仅有归属未知的全局 artifact）按"可能存在过"取 reveal，
           // 既不阻断写入，也不宣称该表是全新表。
-          const timelineKind = historyEvidence.status === 'present' || historyEvidence.status === 'may_exist'
+          const timelineKind = !introductions.has(sheetKey)
+            && (historyEvidence.status === 'present' || historyEvidence.status === 'may_exist')
             ? 'sheet_reveal' as const
             : 'sheet_introduction' as const;
+          // 引入锚点已提供结构。若该表的首个操作就是整表替换，只记初始行，
+          // 避免回放时清除后来补到加入层之前的行。同批后续替换仍按整表覆盖。
+          if (timelineKind === 'sheet_introduction') {
+            // 本次引入已带上最终表头；与补列 rebase 同样登记前移列，不推进补填进度。
+            if (catchUp && introductions.has(sheetKey)) {
+              const added = latestColumns.get(sheetKey)?.filter(column => column.addedAiFloor > aiFloor
+                && anchorSheet.content[0].includes(column.header));
+              if (added?.length) (frame.newColumnProgress ??= {})[sheetKey] = deepClone_ACU(added);
+            }
+            const index = operations.findIndex(op => 'sheetKey' in op && op.sheetKey === sheetKey);
+            const initial = operations[index];
+            if (initial?.kind === 'sheet_replace') {
+              const rows = initial.sheet.content.slice(1).map(cells => ({
+                kind: 'row_upsert' as const, sheetKey, rowId: String(cells[0]), cells,
+              }));
+              operations.splice(index, 1, ...rows);
+            }
+          }
           // timeline 决定回放时该表在本楼何时进入 state：必须早于本次追加的增量，且不得早于同楼已有事件。
           introduced.push({
             ...sheetCheckpointResult.checkpoint,
+            ...(correction ? { scheduleSummary: { lastFilledAiFloor: aiFloor } } : {}),
             ...(refillBatch ? { commitBatchId: refillBatch } : {}),
             timeline: {
               kind: timelineKind,
@@ -4573,6 +4711,7 @@ async function persistTableMutationLogV2Core_ACU(
       createdAt: now,
       source: options.source,
       targetMessageIndex: target.index,
+      ownerMessageIndex,
       aiFloor,
       filledSheetKeys,
       changedSheetKeys: effectiveChangedSheetKeys,
@@ -4592,24 +4731,38 @@ async function persistTableMutationLogV2Core_ACU(
     logDebug_ACU(`[V2 Persist] 仅更新 manualRefillProgress，不追加 mutation entry: messageIndex=${target.index}`);
   }
 
-  // provisional bridge 提交进度推进：仅当本次是匹配 runId 的 manual catch-up bucket
-  // （准入已放行，目标 < 原 full 边界）时更新 bridge.lastCommittedTargetIndex，并把它
-  // 所在的根消息并入替换集合，与本次 bucket 提交同一次 strict save 原子落盘。
-  // 崩溃后 recover 依赖该进度区分“零提交回滚”与“有提交 finalize”，不能滞后。
-  const activeBridge = readActiveProvisionalBridge_ACU(chat, isolationKey);
-  if (activeBridge && options.manualCatchUpRunId && activeBridge.runId === options.manualCatchUpRunId
-    && target.index < activeBridge.originalFullCheckpointIndex) {
-    const progress = advanceProvisionalBridgeCommitProgress_ACU(chat, isolationKey, target.index);
-    if (progress.ok && progress.status === 'advanced') {
-      replacementIsolatedDataByMessageIndex.set(progress.messageIndex, progress.isolatedData);
-    } else if (progress.ok === false) {
-      // 结构性失败（找不到根）才阻断；幂等重试（already_committed）不阻断本次提交。
-      if (progress.code === 'root_missing') {
-        return { saved: false, error: `provisional bridge 提交进度推进失败：${progress.error}` };
-      }
+  replacementIsolatedDataByMessageIndex.set(target.index, isolatedData);
+  // 追平与重填共用同一批末前沿；覆盖后不能再从较早帧复活旧会话。
+  if (sessions.size) {
+    const active = [...sessions.values()].sort((a,b) => b.updatedAt - a.updatedAt)[0];
+    const end = active.rangeIndices[active.rangeIndices.length - 1];
+    const covered = active.targetSheetKeys.filter(key => filledSheetKeys.includes(key)
+      && requested.index > (active.perSheetProgress[key]?.lastCommittedMessageIndex ?? -1));
+    if (covered.length) {
+      const next = deepClone_ACU(active);
+      next.updatedAt = Date.now();
+      for (const key of covered) next.perSheetProgress[key] = {
+        lastCommittedMessageIndex: Math.min(end, requested.index), updatedAt: next.updatedAt,
+        committedBatchCount: (active.perSheetProgress[key]?.committedBatchCount ?? 0) + 1,
+      };
+      if (next.targetSheetKeys.every(key => next.perSheetProgress[key]?.lastCommittedMessageIndex === end)) {
+        for (const [index, session] of sessions) {
+          if (session.runId !== active.runId) continue;
+          const slot = replacementIsolatedDataByMessageIndex.get(index) ?? cloneIsolatedData_ACU(chat[index]);
+          delete slot[isolationKey].manualRefillSessionV1;
+          replacementIsolatedDataByMessageIndex.set(index, slot);
+        }
+      } else isolatedData[isolationKey].manualRefillSessionV1 = next;
     }
   }
-  replacementIsolatedDataByMessageIndex.set(target.index, isolatedData);
+  const start = options.transactionContext?.batchStartMessageIndex ?? requested.index;
+  const reachedRoot = fill && (!isProgressOnly || options.newColumnProgress) && rootIndex !== undefined
+    && start <= rootIndex && rootIndex <= requested.index;
+  const rootSlot = reachedRoot ? replacementIsolatedDataByMessageIndex.get(rootIndex!) ?? cloneIsolatedData_ACU(chat[rootIndex!]) : undefined;
+  const rootFrame = rootSlot?.[isolationKey]?.storageFrame as TableStorageFrameV2_ACU | undefined;
+  const mergeCorrections = rootFrame?.checkpoint && (rootFrame.logEntries.some(log => log.ownerMessageIndex !== undefined)
+    || rootFrame.sheetTimelineEvents?.some(({ checkpoint: cp }) => !cp.commitBatchId && cp.timeline?.kind === 'sheet_rebase'
+      && cp.reason === 'schema_change' && rootFrame.newColumnProgress?.[cp.sheetKey]?.some(column => cp.data.content[0].includes(column.header))));
   if (temporaryBaselineUpgrade || provisionalConvergenceReplay) {
     const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
     const candidateValidationError = temporaryBaselineUpgrade
@@ -4628,21 +4781,41 @@ async function persistTableMutationLogV2Core_ACU(
       return { saved: false, error: candidateValidationError };
     }
     options.transactionContext?.assertFresh?.('persistTableMutationLogV2:before_boundary_checkpoint_save');
-  } else if (!shouldCheckpoint && entry && operations.length > 0) {
+  } else if (mergeCorrections || (!shouldCheckpoint && entry && operations.length > 0)) {
     // 写时严格探针：普通增量追加后，候选历史在目标楼层边界必须严格可回放。
     // 追平 / 早期楼层写入的 operations 由 live 基底生成，回放却叠加在 ≤ 目标楼层的
     // 历史上；两者不一致的 entry 一旦落盘，整个聊天历史只能走兼容宽容回放，之后
     // 所有写路径都会被门闸拒绝——必须在这里拦住。
     const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
-    const candidateValidationError = await validateAppendedOperationsReplayCandidate_ACU(
+    const validated = await validateAppendedOperationsReplayCandidate_ACU(
       candidateChat,
       isolationKey,
       target.index,
-      [{ messageIndex: target.index, seq: entry.seq }],
+      entry ? [{ messageIndex: target.index, seq: entry.seq }] : [],
       'V2 写入时',
     );
-    if (candidateValidationError) {
-      return { saved: false, error: candidateValidationError };
+    if (typeof validated === 'string') return { saved: false, error: validated };
+    // 严格试放已包含新引入表及同楼旧日志，直接吸收这一层，不能再执行两遍。
+    if (mergeCorrections && rootFrame && rootSlot && rootIndex !== undefined) {
+      // 跨根批的行仍归批末，合并只吸收存档帧自身，不能将批末行提前写入。
+      const data = target.index === rootIndex ? validated : (await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
+        maxMessageIndex: rootIndex, updateRuntimeState: false, compatibilityMode: 'disabled', backgroundFixation: 'skip',
+      }))?.data;
+      if (!data) return { saved: false, error: '无法回放存档层，未合并更正记录。' };
+      const ref = { frame: rootFrame, messageIndex: rootIndex, aiFloor: aiFloor - chat.slice(rootIndex + 1, requested.index + 1).filter(m => m && !m.is_user).length };
+      const scheduleSummary = collectReplayRootSchedule_ACU(preWriteChat, isolationKey, {
+        frameRefs: [ref], checkpointRef: ref, rootMessageIndex: rootIndex, transitionRef: null,
+      });
+      rootFrame.checkpoint = { ...rootFrame.checkpoint!, data, scheduleSummary };
+      delete rootFrame.checkpoint.event;
+      rootFrame.logEntries = [];
+      // 已生效的快照不能覆盖合并后的行；隐藏表仍须保留恢复数据。
+      const hidden = getFrameSheetCheckpointRecords_ACU(rootFrame).map(record => record.checkpoint)
+        .filter(cp => cp.timeline?.kind === 'sheet_hide' && !data[cp.sheetKey]);
+      delete rootFrame.perSheetCheckpoints;
+      delete rootFrame.sheetTimelineEvents;
+      appendFrameSheetTimelineEvents_ACU(rootFrame, hidden);
+      replacementIsolatedDataByMessageIndex.set(rootIndex, rootSlot);
     }
     options.transactionContext?.assertFresh?.('persistTableMutationLogV2:before_appended_operations_save');
   }
@@ -4656,7 +4829,7 @@ async function persistTableMutationLogV2Core_ACU(
     if (mirrorViolation) return { saved: false, error: mirrorViolation };
   }
   // 所有异步候选校验结束后，在第一笔聊天帧变更之前复核请求与目标。
-  assertTableFillRequestCurrent_ACU(options, target.index);
+  assertTableFillRequestCurrent_ACU(options, requested.index);
   if (!options.chatView && (getChatArray_ACU() !== chat || getActiveChatStorageIdentity_ACU(chat) !== preparationChatIdentity)) {
     throw new Error('目标聊天已切换，已拒绝旧的表格保存。');
   }
@@ -4691,7 +4864,8 @@ async function persistTableMutationLogV2Core_ACU(
     isolationKey,
     policy: 'sync_or_invalidate',
     source: options.source,
-    swipeBody: options.swipeBody,
+    swipeBody: correction ? undefined : options.swipeBody,
+    mergedCheckpoint: mergeCorrections ? rootFrame?.checkpoint : undefined,
     targetIndex: target.index,
   });
   const swipePatchedIndices = new Set(swipePatches.map(patch => patch.messageIndex));
@@ -4770,7 +4944,7 @@ async function persistTableMutationLogV2Core_ACU(
       // 自动填表热路径：经合并调度器存盘（运行窗口内延迟+尾随补存，窗口外行为与直接存盘等价）。
       await saveChatToHostCoalesced_ACU();
     }
-    assertTableFillRequestCurrent_ACU(options, target.index);
+    assertTableFillRequestCurrent_ACU(options, requested.index);
     const readbackConflict = findReadbackConflict();
     if (readbackConflict) {
       throw new Error(`table mutation save readback conflict: chat, floor identity or private fields changed. (${readbackConflict})`);
@@ -4937,7 +5111,7 @@ async function persistTableMutationLogBatchV2Core_ACU(
   const preparationChatIdentity = getActiveChatStorageIdentity_ACU(chat);
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   const latestCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey);
-  const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
+  const latestReplayRootIndex = latestCheckpoint?.index ?? null;
   if (latestReplayRootIndex === null) return { saved: false, error: 'V2 batch write requires an existing replay checkpoint anchor.' };
   options.transactionContext?.assertFresh?.('persistTableMutationLogBatchV2:before_persist');
 
@@ -4946,7 +5120,7 @@ async function persistTableMutationLogBatchV2Core_ACU(
   const targetByIndex = mergedTargets;
   const changedSheetKeys = new Set<string>();
   for (const [targetIndex, target] of targetByIndex) {
-    if (!Number.isInteger(targetIndex) || targetIndex < latestReplayRootIndex || !chat[targetIndex] || chat[targetIndex].is_user) {
+    if (!Number.isInteger(targetIndex) || !isReplayWriteTargetAllowed_ACU(targetIndex, latestReplayRootIndex) || !chat[targetIndex] || chat[targetIndex].is_user) {
       return { saved: false, error: `V2 batch write target is invalid or precedes replay checkpoint: ${targetIndex}.` };
     }
     target.changedSheetKeys.forEach(sheetKey => changedSheetKeys.add(sheetKey));
@@ -5083,14 +5257,14 @@ async function persistTableMutationLogBatchV2Core_ACU(
   } else if (operationCount > 0) {
     // 写时严格探针（同单写路径）：batch 追加的 entries 在最大目标楼层边界必须严格可回放，
     // 否则拒绝落盘，避免写出只能兼容读取的历史。
-    const candidateValidationError = await validateAppendedOperationsReplayCandidate_ACU(
+    const validated = await validateAppendedOperationsReplayCandidate_ACU(
       candidateChat,
       isolationKey,
       Math.max(...targetMessageIndices),
       appendedEntries,
       'V2 batch 写入时',
     );
-    if (candidateValidationError) return { saved: false, error: candidateValidationError };
+    if (typeof validated === 'string') return { saved: false, error: validated };
     options.transactionContext?.assertFresh?.('persistTableMutationLogBatchV2:before_appended_operations_save');
   }
 
@@ -5206,7 +5380,7 @@ async function persistTableSheetCheckpointV2Core_ACU(
   }
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
   const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey);
-  const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
+  const latestReplayRootIndex = latestFullCheckpoint?.index ?? null;
   if (latestReplayRootIndex === null) {
     return { saved: false, error: 'V2 sheet checkpoint requires an existing full checkpoint anchor.' };
   }
@@ -5215,7 +5389,7 @@ async function persistTableSheetCheckpointV2Core_ACU(
   if (!target) {
     return { saved: false, error: 'no AI message found' };
   }
-  if (target.index < latestReplayRootIndex) {
+  if (!isReplayWriteTargetAllowed_ACU(target.index, latestReplayRootIndex)) {
     return { saved: false, error: `V2 sheet checkpoint target precedes the latest full checkpoint and would never replay: targetMessageIndex=${target.index}, latestFullCheckpointIndex=${latestReplayRootIndex}.` };
   }
 
@@ -5345,9 +5519,9 @@ export async function persistNullRowCleanupShards_ACU(
       if (!target) return { status: 'skipped_no_target' };
 
       const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey);
-      const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
+      const latestReplayRootIndex = latestFullCheckpoint?.index ?? null;
       if (latestReplayRootIndex === null) return { status: 'skipped_no_anchor' };
-      if (target.index < latestReplayRootIndex) {
+      if (!isReplayWriteTargetAllowed_ACU(target.index, latestReplayRootIndex)) {
         return {
           status: 'failed',
           error: `null-row cleanup target precedes full checkpoint: targetMessageIndex=${target.index}, latestFullCheckpointIndex=${latestReplayRootIndex}.`,
@@ -5897,7 +6071,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     const latestFullCheckpoint = storageState.kind === 'existing_full_checkpoint'
       ? storageState.checkpoint
       : null;
-    if (latestFullCheckpoint && target.index < latestFullCheckpoint.index) {
+    if (latestFullCheckpoint && !isReplayWriteTargetAllowed_ACU(target.index, latestFullCheckpoint.index)) {
       throw new Error(`V2 当前楼层模板提交目标早于最近 full checkpoint：targetMessageIndex=${target.index}, latestFullCheckpointIndex=${latestFullCheckpoint.index}。`);
     }
 
@@ -6046,7 +6220,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
                 for (const candidateKey of candidateKeys) {
                   const entry = activeTransition.checkpoint.scheduleSummary?.[candidateKey];
                   if (!entry || typeof entry !== 'object') continue;
-                  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+                  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor', 'introductionFloor'] as const) {
                     const value = entry[field];
                     if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
                       merged[field] = merged[field] === undefined ? value : Math.max(merged[field], value);
@@ -6491,8 +6665,8 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       const baseline = introductionBaselineAiFloor_ACU(currentAiFloor, target.index, latestFullCheckpoint?.index, scheduleSummary);
       if (baseline) {
         scheduleSummary.lastImportBaselineAiFloor = baseline;
-        // 同次删除其他表时会直接建完整存档，不再持久化单表时间线。
-        scheduleSummaryBySheet[change.sheetKey] = scheduleSummary;
+        // 同次删表会改建完整存档，需另存加入层；单表快照仍由引入事件标识。
+        scheduleSummaryBySheet[change.sheetKey] = { ...scheduleSummary, introductionFloor: baseline };
       }
       checkpoints.push({
         kind: 'sheet_full',

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { useVisualizerConfigEditing } from '../../src/presentation-v2/composables/visualizer/useVisualizerConfigEditing';
 import { useVisualizerData } from '../../src/presentation-v2/composables/visualizer/useVisualizerData';
 import { useVisualizerSave } from '../../src/presentation-v2/composables/visualizer/useVisualizerSave';
@@ -15,15 +16,16 @@ import { buildAutoUpdatePlan_ACU, executeAutoUpdatePlan_ACU } from '../../src/se
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { disposeStorageProvider, getCurrentProviderMode, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
 import { purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
-import { prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU, executeCardUpdateCore_ACU } from '../../src/service/table/update-orchestrator';
+import { applyUnifiedGroupFillResponses_ACU, prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU, executeCardUpdateCore_ACU } from '../../src/service/table/update-orchestrator';
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
 import { applyChatTemplateSnapshotWithReconciliation_ACU, followGlobalTemplateForCurrentChat_ACU } from '../../src/service/template/template-preset-service';
 import * as runtime from '../../src/service/runtime/state-manager';
 import { buildCanonicalFullCheckpoint_ACU } from '../../src/service/table/canonical-checkpoint-builder';
-import { collectV2FullCheckpointIndices_ACU, writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
+import { captureAiMessageSnapshot_ACU } from '../../src/data/gateways/chat-message-snapshot';
+import { collectV2FullCheckpointIndices_ACU, persistTableMutationLogV2_ACU, writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
 import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 
-const host = vi.hoisted(() => ({ chat: [] as any[], id: 'new-column-fill', template: '', respond: vi.fn() }));
+const host = vi.hoisted(() => ({ chat: [] as any[], id: 'new-column-fill', template: '', respond: vi.fn(), save: vi.fn() }));
 vi.mock('../../src/service/ai/prompt-builder', async original => ({
   ...(await original<typeof import('../../src/service/ai/prompt-builder')>()),
   callCustomOpenAI_ACU: host.respond,
@@ -37,8 +39,9 @@ vi.mock('../../src/data/gateways/chat-gateway', async original => ({
   ...(await original<typeof import('../../src/data/gateways/chat-gateway')>()),
   getChatArray_ACU: () => host.chat,
   getCurrentChatId_ACU: () => host.id,
-  saveChatToHostStrict_ACU: vi.fn().mockResolvedValue(undefined),
-  saveChatToHost_ACU: vi.fn().mockResolvedValue(undefined),
+  saveChatToHostStrict_ACU: host.save,
+  saveChatToHostCoalesced_ACU: host.save,
+  saveChatToHost_ACU: host.save,
 }));
 vi.mock('../../src/data/repositories/profile-repo', async original => ({
   ...(await original<typeof import('../../src/data/repositories/profile-repo')>()),
@@ -75,12 +78,17 @@ async function applyTemplate(template: Record<string, any>) {
 }
 
 describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
+  const disk = `tests/integration/.new-column-${process.pid}-${mode}.json`;
+  const writeChat = () => writeFileSync(disk, JSON.stringify(host.chat));
+  const readChat = () => JSON.parse(readFileSync(disk, 'utf8'));
+  const frame = (index: number) => host.chat[index].TavernDB_ACU_IsolatedData?.['']?.storageFrame;
   beforeEach(() => {
     localStorage.clear();
     setActivePinia(createPinia());
     host.chat = [{ is_user: false, mes: '初始数据' }];
     host.template = '';
     host.respond.mockReset();
+    host.save.mockReset().mockImplementation(async () => writeChat());
     runtime._set_wasStoppedByUser_ACU(false);
     Object.assign(runtime.settings_ACU, {
       manualUpdateContextDepth: 5, manualUpdateBatchSize: 3, tableMaxRetries: 1, autoUpdateTokenThreshold: 0, skipUpdateFloors: 0,
@@ -98,7 +106,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     clearLiveReplayCache_ACU();
   });
 
-  afterEach(() => disposeStorageProvider());
+  afterEach(() => { disposeStorageProvider(); rmSync(disk, { force: true }); });
 
   function history(sheetKey: string) {
     return resolveTableHistoryStateFromChat_ACU(host.chat, {
@@ -164,9 +172,9 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
       purgeOldLayerData: async () => {}, loadAllChatMessages: async () => {}, refreshData: refresh,
     } as any);
   }
-  async function coldStart() {
+  async function coldStart(chat = JSON.parse(JSON.stringify(host.chat))) {
     disposeStorageProvider();
-    host.chat = JSON.parse(JSON.stringify(host.chat));
+    host.chat = chat;
     runtime._set_allChatMessages_ACU(host.chat);
     runtime._set_currentJsonTableData_ACU(null);
     await refresh();
@@ -174,6 +182,310 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     expect(getCurrentProviderMode()).toBe(mode);
   }
   const edit = (native: string, sql: string) => `<tableEdit><!--\n${mode === 'sqlite' ? sql : native}\n--></tableEdit>`;
+  it('探查：21 层已落盘的补列值经过 30 层整表 sheet_rebase 后冷读不丢', async () => {
+    const { mate } = await seed();
+    advance(21);
+    await applyTemplate({ mate, sheet_a: sheet('A', true), sheet_b: sheet('B') });
+    await coldStart(readChat());
+    const data = await replay();
+    const row = data.sheet_a.content[1];
+    expect(row).toEqual(['1', '原值', mode === 'sqlite' ? '待补' : null]);
+    row[2] = '已补';
+    const saved = await persistTableMutationLogV2_ACU({
+      source: 'group_fill', targetMessageIndex: 20, targetSnapshot: captureAiMessageSnapshot_ACU(host.chat, 20),
+      afterData: data, strictSave: true, filledSheetKeys: [], candidateChangedSheetKeys: ['sheet_a'],
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_a', rowId: '1', cells: row }],
+      transactionContext: { writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }], baseRevision: null, assertFresh: () => {}, runCommit: async task => task() },
+    });
+    expect(saved.saved, saved.error).toBe(true);
+    await coldStart(readChat());
+    expect((await replay()).sheet_a.content[1]).toEqual(['1', '原值', '已补']);
+    advance(30);
+    const changed = sheet('A', true);
+    changed.sourceData.note = '第二次模板变更';
+    await applyTemplate({ mate, sheet_a: changed, sheet_b: sheet('B') });
+    await coldStart(readChat());
+    const cp = frame(29).sheetTimelineEvents.find(({ checkpoint }: any) =>
+      checkpoint.sheetKey === 'sheet_a' && checkpoint.timeline.kind === 'sheet_rebase')?.checkpoint;
+    expect(cp.data.content).toHaveLength(3);
+    expect(cp.data.content[1]).toEqual(['1', '原值', '已补']);
+    expect((await replay()).sheet_a.content[1]).toEqual(['1', '原值', '已补']);
+  });
+  async function addColumnAt21(withValues = true) {
+    const { mate } = await seed(19, 19, Array.from({ length: 7 }, (_, i) => [String(i + 1), '原值']));
+    advance(21);
+    await applyTemplate({ mate, sheet_a: sheet('A', true), sheet_b: sheet('B') });
+    await coldStart(readChat());
+    advance(22);
+    host.respond.mockResolvedValue(empty);
+    if (!withValues) return;
+    for (let i = 0; i < 7; i++) {
+      const memo = i ? `补${i + 1}` : '首批';
+      host.respond.mockResolvedValueOnce(edit(`updateRow(0,${i},{"1":"${memo}"})`,
+        `UPDATE sheet_a SET memo='${memo}' WHERE row_id=${i + 1};`));
+    }
+  }
+  it.each(['模板', '编辑器'])('%s加列更正只放一次，续跑合并后删加列楼仍能冷读 11～20 层', async source => {
+    await seed();
+    host.chat[9].TavernDB_ACU_IsolatedData = host.chat[18].TavernDB_ACU_IsolatedData;
+    delete host.chat[18].TavernDB_ACU_IsolatedData;
+    await refresh();
+    advance(21);
+    if (source === '模板') {
+      await applyTemplate({ mate: { type: 'chatSheets', version: 1 }, sheet_a: sheet('A', true), sheet_b: sheet('B') });
+    } else {
+      expect(await useVisualizerData().loadFromCurrentContext()).toBe(true);
+      useVisualizerStore().currentSheetKey = 'sheet_a';
+      useVisualizerConfigEditing().addColumn('备注');
+      expect(await useVisualizerSave().saveTemplateToCurrentChat()).toBe(true);
+    }
+    await coldStart(readChat());
+    const { parseDDLColumnNames } = await import('../../src/data/sqlite/schema-mapper');
+    const memo = parseDDLColumnNames((await replay()).sheet_a.sourceData.ddl)[2];
+    const put = (id: number) => edit(`updateRow(0,${id-1},{"1":"填${id}"})`, `UPDATE sheet_a SET ${memo}='填${id}' WHERE row_id=${id};`);
+    runtime.settings_ACU.manualUpdateBatchSize = 2;
+    const stop = new AbortController();
+    host.respond.mockResolvedValue(empty).mockResolvedValueOnce(put(1)).mockImplementationOnce(async () => { stop.abort(); return empty; });
+    const interrupted = await catchUp(stop);
+    expect(interrupted.outcome, interrupted.error).toBe('stopped');
+    await coldStart(readChat());
+    const root = frame(9);
+    expect(root.checkpoint.data.sheet_a.content[0]).toEqual(['row_id', '名称']);
+    expect(root.sheetTimelineEvents.map((item: any) => item.checkpoint.timeline.kind)).toEqual(['sheet_rebase']);
+    expect(root.logEntries).toMatchObject([{ ownerMessageIndex: 1, operations: [{ kind: 'row_upsert' }] }]);
+    expect((await replay()).sheet_a.content[1]).toEqual(['1', '原值', '填1']);
+    const saves: number[] = [];
+    host.save.mockImplementation(async () => { writeChat(); saves.push(frame(9).sheetTimelineEvents?.length ?? 0); });
+    host.respond.mockImplementation(async ({ floors }: { floors: number[] }) => floors[0] === 11 ? put(2) : empty);
+    const resumed = await catchUp();
+    expect(resumed.success, resumed.error).toBe(true);
+    expect(Math.max(...saves)).toBe(1);
+    await coldStart(readChat());
+    expect(frame(9).logEntries).toEqual([]);
+    expect(frame(9).sheetTimelineEvents ?? []).toEqual([]);
+    expect(frame(9).checkpoint.data.sheet_a.content[1]).toEqual(['1', '原值', '填1']);
+    expect(frame(11).logEntries).toMatchObject([{ targetMessageIndex: 11, operations: [{ kind: 'row_upsert' }] }]);
+    expect(frame(11).logEntries[0]).not.toHaveProperty('ownerMessageIndex');
+    const expected = [['row_id', '名称', '备注'], ['1', '原值', '填1'], ['2', '保留', '填2']];
+    expect((await replay()).sheet_a.content).toEqual(expected);
+    for (const end of [11, 12, 20]) {
+      await coldStart(readChat().slice(0, end));
+      const rows = (await replay()).sheet_a.content;
+      expect(rows.slice(0, 2)).toEqual(expected.slice(0, 2));
+      if (end >= 12) expect(rows).toEqual(expected);
+    }
+  });
+  it.each(['成功', '拒绝保存', '切聊'])('跳层与加列：%s时旧楼行和自动补列资格同进退', async action => {
+    const { mate } = await seed(18);
+    advance(20);
+    const a = sheet('A', true);
+    Object.assign(a.updateConfig, { updateFrequency: 1, skipFloors: 2 });
+    await applyTemplate({ mate, sheet_a: a, sheet_b: sheet('B') });
+    await coldStart(readChat());
+    advance(21);
+    writeChat();
+    const original = readChat();
+    expect(auto().tablesToUpdate.map(t => t.indices)).toEqual([[18]]);
+    host.respond.mockResolvedValue(edit('updateRow(0,0,{"0":"更改"})', "UPDATE sheet_a SET name='更改' WHERE row_id=1;"));
+    const fresh = structuredClone(original);
+    fresh[0].mes = '另一个聊天';
+    const untouched = structuredClone(fresh);
+    let paired = false;
+    host.save.mockImplementation(async () => {
+      if (JSON.stringify(frame(18)).includes('更改')) {
+        paired = frame(18).newColumnProgress?.sheet_a[0].autoPending === false;
+        if (action === '拒绝保存') throw Error('拒绝保存');
+        if (action === '切聊') {
+          host.chat = fresh;
+          runtime._set_currentChatFileIdentifier_ACU('other');
+          runtime._set_allChatMessages_ACU(fresh);
+          return;
+        }
+      }
+      writeChat();
+    });
+    const result = await runAuto();
+    expect(paired).toBe(true);
+    expect(result.success).toBe(action === '成功');
+    if (action === '切聊') {
+      expect(host.chat).toBe(fresh);
+      expect(host.chat).toEqual(untouched);
+      runtime._set_currentChatFileIdentifier_ACU(host.id);
+    }
+    if (action !== '成功') expect(readChat()).toEqual(original);
+    await coldStart(readChat());
+    expect((await replay()).sheet_a.content[1][1]).toBe(action === '成功' ? '更改' : '原值');
+    expect(history('sheet_a').newColumns?.[0].autoPending).toBe(action !== '成功');
+    if (action === '成功') {
+      expect(history('sheet_a').lastCompletedAiFloor).toBe(19);
+      expect(auto().tablesToUpdate).toEqual([]);
+    }
+  });
+  it('补列空编辑的进度随批次落在存档，冷启动不被后来的初始进度覆盖', async () => {
+    await addColumnAt21(false);
+    const controller = new AbortController();
+    host.respond.mockResolvedValueOnce(empty).mockImplementationOnce(async () => { controller.abort(); return empty; });
+    expect((await catchUp(controller)).outcome).toBe('stopped');
+    await coldStart(readChat());
+    expect(frame(18).newColumnProgress.sheet_a[0].completedAiFloor).toBe(3);
+    expect(frame(20).newColumnProgress.sheet_a[0].completedAiFloor).toBe(0);
+    expect(history('sheet_a').newColumns?.[0].completedAiFloor).toBe(3);
+    expect((await prepareManualCatchUpPlan_ACU(keys)).plan?.waves[0].startAiFloor).toBe(4);
+  });
+  it('删除第 21 层原加列楼后，未合并的列和值仍可从磁盘冷读', async () => {
+    await addColumnAt21(false);
+    const stop = new AbortController();
+    host.respond.mockResolvedValueOnce(edit('updateRow(0,0,{"1":"首批"})', "UPDATE sheet_a SET memo='首批' WHERE row_id=1;"))
+      .mockImplementationOnce(async () => { stop.abort(); return empty; });
+    expect((await catchUp(stop)).outcome).toBe('stopped');
+    const chat = readChat();
+    chat.splice(20, 1);
+    await coldStart(chat);
+    expect((await replay()).sheet_a.content.slice(0, 2)).toEqual([['row_id', '名称', '备注'], ['1', '原值', '首批']]);
+  });
+
+  it('存档合并后没有残留行或结构更正，存档内有新列和已补值', async () => {
+    await addColumnAt21();
+    const result = await catchUp();
+    expect(result.success, result.error).toBe(true);
+    await coldStart(readChat().slice(0, 19));
+    expect(frame(18).logEntries).toEqual([]);
+    expect(frame(18).sheetTimelineEvents ?? []).toEqual([]);
+    expect(frame(18).checkpoint.data.sheet_a.content.slice(0, 2)).toEqual([['row_id', '名称', '备注'], ['1', '原值', '首批']]);
+  });
+
+  it('加列更正后，原加列前的旧宽度 row_upsert 严格回放只更新旧列', async () => {
+    const { mate } = await seed();
+    advance(20);
+    const data = await replay();
+    const cells = ['1', '历史修改'];
+    data.sheet_a.content[1] = cells;
+    const saved = await persistTableMutationLogV2_ACU({
+      source: 'manual_crud', targetMessageIndex: 19, targetSnapshot: captureAiMessageSnapshot_ACU(host.chat, 19),
+      afterData: data, strictSave: true, filledSheetKeys: [], candidateChangedSheetKeys: ['sheet_a'],
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_a', rowId: '1', cells }],
+      transactionContext: { writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }], baseRevision: null, assertFresh: () => {}, runCommit: async task => task() },
+    });
+    expect(saved.saved, saved.error).toBe(true);
+    await coldStart(readChat());
+    advance(21);
+    await applyTemplate({ mate, sheet_a: sheet('A', true), sheet_b: sheet('B') });
+    await coldStart(readChat());
+    host.respond.mockResolvedValue(empty).mockResolvedValueOnce(edit('updateRow(0,0,{"1":"首批"})', "UPDATE sheet_a SET memo='首批' WHERE row_id=1;"));
+    const result = await catchUp();
+    expect(result.success, result.error).toBe(true);
+    await coldStart(readChat().slice(0, 20));
+    const strict = await loadTableStateFromFramesV2Detailed_ACU(host.chat, '', {
+      updateRuntimeState: false, compatibilityMode: 'disabled', skipSnapshotCache: true,
+    });
+    expect((strict?.data.sheet_a as any).content[1]).toEqual(['1', '历史修改', '首批']);
+    expect(frame(19).logEntries[0].operations[0].cells).toEqual(cells);
+  });
+
+  it.each(['普通整表替换', '手动重填终态快照', 'sheet_replace 基底'])('%s 不因携带旧加列进度而丢失覆盖语义', async kind => {
+    await addColumnAt21(false);
+    const data = await replay();
+    const original = frame(20);
+    const progress = original.newColumnProgress;
+    const sheet = data.sheet_a;
+    sheet.content = [sheet.content[0], ['1', '替换', '覆盖']];
+    const next: any = { version: 2, logEntries: [], newColumnProgress: progress };
+    if (kind === 'sheet_replace 基底') {
+      next.logEntries.push({ seq: 1, source: 'group_fill', targetMessageIndex: 21, aiFloor: 22, entryId: 'base', createdAt: Date.now(),
+        filledSheetKeys: [], changedSheetKeys: ['sheet_a'], groupKeys: [], operations: [{ kind: 'sheet_replace', sheetKey: 'sheet_a', sheet, reason: 'system' }] });
+    } else {
+      const checkpoint = structuredClone(original.sheetTimelineEvents.find((e: any) => e.checkpoint.sheetKey === 'sheet_a').checkpoint);
+      checkpoint.timeline.activateAtMessageIndex = 21;
+      checkpoint.scheduleSummary = { newColumns: progress.sheet_a };
+      checkpoint.data = sheet;
+      if (kind === '手动重填终态快照') checkpoint.reason = 'manual';
+      next.sheetTimelineEvents = [{ ordinal: 0, checkpoint }];
+    }
+    host.chat[21].TavernDB_ACU_IsolatedData = { '': { _acu_storage_version: 2, storageFrame: next } };
+    writeChat();
+    await coldStart(readChat());
+    const rows = (await replay()).sheet_a.content;
+    expect(rows[1]).toEqual(['1', '替换', '覆盖']);
+    if (kind !== '普通整表替换') expect(rows).toHaveLength(2);
+  });
+
+  it('编辑器目标结构与存档不同，仍按原迁移补列并保留旧值', async () => {
+    await init(19, false, true);
+    await coldStart(readChat());
+    expect(frame(18).checkpoint.data.sheet_a.content[0]).toEqual(['row_id', '名称']);
+    expect((await replay()).sheet_a.content[0]).toEqual(['row_id', '名称', '备注']);
+    expect((await replay()).sheet_a.content[1].slice(0, 2)).toEqual(['1', '原值']);
+  });
+
+  it('21 层加列，补 1～19 按批末层归属，进度同帧，抵达存档合并', async () => {
+    await addColumnAt21();
+    const saved: unknown[] = [];
+    host.save.mockImplementation(async () => {
+      writeChat();
+      const root = frame(18);
+      saved.push([root.newColumnProgress?.sheet_a?.[0].completedAiFloor,
+        root.logEntries.map((log: any) => [log.targetMessageIndex, log.ownerMessageIndex])]);
+    });
+    const result = await catchUp();
+    expect(result.success, result.error).toBe(true);
+    expect(floors()).toEqual([[1,2,3],[4,5,6],[7,8,9],[10,11,12],[13,14,15],[16,17,18],[19],[20],[21,22]]);
+    const ends = [3,6,9,12,15,18];
+    expect(saved.slice(0, 7)).toEqual([...ends.map(end => [end, ends.filter(n => n <= end).map(n => [18, n - 1])]), [19, []]]);
+    await coldStart(readChat());
+    expect(history('sheet_a').newColumns?.[0].completedAiFloor).toBe(19);
+    expect((await replay()).sheet_a.content.slice(1).map((row: string[]) => row[2])).toEqual(['首批','补2','补3','补4','补5','补6','补7']);
+  });
+  it.each(['删除', '重新生成'])('%s最新层后，已提交的新列值和进度不丢', async action => {
+    await addColumnAt21();
+    const controller = new AbortController();
+    host.respond.mockReset().mockResolvedValueOnce(edit('updateRow(0,0,{"1":"首批"})', "UPDATE sheet_a SET memo='首批' WHERE row_id=1;"));
+    host.respond.mockImplementationOnce(async () => { controller.abort(); return empty; });
+    expect((await catchUp(controller)).outcome).toBe('stopped');
+    const chat = readChat();
+    chat.pop();
+    if (action === '重新生成') chat.push({ is_user: false, mes: '新回复' });
+    await coldStart(chat);
+    expect((await replay()).sheet_a.content[1]).toEqual(['1', '原值', '首批']);
+    expect(history('sheet_a').newColumns?.[0].completedAiFloor).toBe(3);
+    expect((await prepareManualCatchUpPlan_ACU(keys)).plan?.waves[0].startAiFloor).toBe(4);
+  });
+  it('存档前分组提交不是初始化，行操作写入更正且冷读保留', async () => {
+    await seed(0);
+    await coldStart();
+    const baseSnapshot = structuredClone(runtime.currentJsonTableData_ACU)!;
+    const tableEditText = mode === 'sqlite' ? "UPDATE sheet_a SET name='更正' WHERE row_id=1" : 'updateRow(0,0,{"0":"更正"})';
+    const result = await applyUnifiedGroupFillResponses_ACU([{
+      success: true, attempt: 1, tableEditText, aiResponse: `<tableEdit>\n<!--\n${tableEditText}\n-->\n</tableEdit>`,
+      job: { groupKey: 'a', groupId: 1, batchNumber: 1, saveTargetIndex: 2, targetSheetKeys: ['sheet_a'],
+        updateMode: 'auto_standard', messagesForContext: [], baseSnapshot, isImportMode: false },
+    }] as any, baseSnapshot, { saveTargetIndex: 2, updateMode: 'auto_standard', isImportMode: false });
+    expect(result.success, result.error).toBe(true);
+    const logs = host.chat[18].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries;
+    expect(logs).toMatchObject([{ ownerMessageIndex: 2, targetMessageIndex: 18 }]);
+    expect(logs[0].operations).toHaveLength(1);
+    await coldStart();
+    expect(runtime.currentJsonTableData_ACU?.sheet_a.content.slice(1)).toEqual([['1', '更正'], ['2', '保留']]);
+  });
+  it('追平跨存档按原批量请求，不因存档切段，逐批保留行改动', async () => {
+    await seed(15);
+    advance(21);
+    await coldStart();
+    host.save.mockImplementationOnce(async () => {
+      writeChat();
+      expect(frame(18).logEntries[0].ownerMessageIndex).toBe(17);
+    });
+    host.respond.mockResolvedValueOnce(edit('updateRow(0,0,{"0":"更正"})', "UPDATE sheet_a SET name='更正' WHERE row_id=1"))
+      .mockResolvedValue(empty);
+    const result = await orchestrateManualCatchUp_ACU(['sheet_a'], refresh);
+    expect(result.success, result.error).toBe(true);
+    expect(floors()).toEqual([[16,17,18], [19,20,21]]);
+    expect(result.committedBucketCount).toBe(2);
+    expect(frame(18).checkpoint.data.sheet_a.content[1]).toEqual(['1', '更正']);
+    expect(frame(18).logEntries.some((entry: any) => entry.ownerMessageIndex === 17)).toBe(false);
+    await coldStart();
+    expect(runtime.currentJsonTableData_ACU?.sheet_a.content.slice(1)).toEqual([['1', '更正'], ['2', '保留']]);
+  });
+
   it.each([[false,20],[true,20],[false,21],[true,21]] as const)('手动填表 clear=%s 楼层=%i 保留结构和自动补列资格', async (clearBeforeUpdate, floor) => {
     await init(19, false, false, floor);
     await coldStart();

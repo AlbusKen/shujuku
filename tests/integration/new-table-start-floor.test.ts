@@ -178,14 +178,14 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     return added;
   }
 
-  async function plans(key: string, covered: number, source?: Record<string, any>) {
+  async function plans(key: string, covered: number, source?: Record<string, any>, catchUpCovered = covered) {
     const data = source ?? await replay();
     const auto = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1 }, '');
     const manual = await prepareManualCatchUpPlan_ACU([key]);
     expect(manual.success, manual.error).toBe(true);
     const pending = host.chat.slice(covered).map((_, i) => i + covered);
     expect.soft(auto.tablesToUpdate.find(item => item.sheetKey === key)?.allIndices ?? []).toEqual(pending);
-    expect.soft(manual.plan?.waves.flatMap(wave => wave.messageIndices)).toEqual(pending);
+    expect.soft(manual.plan?.waves.flatMap(wave => wave.messageIndices)).toEqual(host.chat.slice(catchUpCovered).map((_, i) => i + catchUpCovered));
   }
 
   function verifyBaseline(key: string, floor: number) {
@@ -194,13 +194,13 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     expect.soft(collectScheduleSummaryFromFramesV2_ACU(host.chat, '')[key]?.lastImportBaselineAiFloor ?? 0).toBe(floor);
   }
 
-  it('第 20 层新增，自动与追平从 21 开始，原表不变', async () => {
+  it('第 20 层新增，自动从 21、追平从首楼开始，原表不变', async () => {
     const key = await init();
     await fill(key, '1');
     const added = await addAt(20);
     advance(22);
     await plans(key, 2);
-    await plans(added, 20);
+    await plans(added, 20, undefined, 0);
     verifyBaseline(added, 20);
     expect(checkpoint(added, 20)?.scheduleSummary).toEqual({ lastImportBaselineAiFloor: 20 });
   });
@@ -250,14 +250,14 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     await reload();
     advance(7);
     verifyBaseline(added, 6);
-    await plans(added, 6);
+    await plans(added, 6, undefined, 0);
     advance(30);
     await purgeOldLayerData_ACU();
     expect(collectV2FullCheckpointIndices_ACU(host.chat, '')).toEqual([28]);
     await reload();
     verifyBaseline(original, 6);
     verifyBaseline(added, 6);
-    await plans(added, 6);
+    await plans(added, 6, undefined, 0);
   });
 
   it.each([undefined, 0])('同楼旧引入基线为 %s 时只读推导，不写回历史', async floor => {
@@ -328,7 +328,7 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     runtime._set_allChatMessages_ACU(host.chat);
     await refresh();
     verifyBaseline(added, 20);
-    await plans(added, 20);
+    await plans(added, 20, undefined, 0);
   });
 
   it('压缩边界恰好在引入楼层，保留已保存的加入基线', async () => {
@@ -341,7 +341,7 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     runtime._set_allChatMessages_ACU(host.chat);
     await refresh();
     verifyBaseline(added, 25);
-    await plans(added, 25);
+    await plans(added, 25, undefined, 0);
   });
 
   it('加入后连续填写，从最新进度继续', async () => {
@@ -355,6 +355,31 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     await plans(added, 22);
   });
 
+  it.each(['隐藏恢复', '改名', '换键归并'])('已填表%s后追平沿用自己的进度', async action => {
+    const key = await init();
+    await fill(key, '1');
+    const added = await addAt(5);
+    const data = await replay();
+    if (action === '隐藏恢复') {
+      await switchTemplate({ mate: data.mate, [added]: data[added] });
+      await switchTemplate(JSON.parse(host.template));
+    } else if (action === '改名') {
+      expect(await useVisualizerData().loadFromCurrentContext()).toBe(true);
+      useVisualizerStore().currentSheetKey = key;
+      useVisualizerConfigEditing().renameSheet('改名后');
+      await save();
+      expect((await replay())[key].name).toBe('改名后');
+    } else {
+      const { [key]: original, ...rest } = data;
+      await switchTemplate({ ...rest, sheet_rekey: { ...original, uid: 'sheet_rekey' } });
+    }
+    await refresh();
+    advance(7);
+    const active = getSortedSheetKeys_ACU(await replay()).find(k => k !== added)!;
+    expect(history(active).lastTrackedUpdateAiFloor).toBe(2);
+    expect((await prepareManualCatchUpPlan_ACU([active])).plan?.waves.flatMap(w => w.messageIndices)).toEqual([2, 3, 4, 5, 6]);
+  });
+
   it('A 改名 B 同批新建 A，只有新 A 从加入层之后起算', async () => {
     const key = await init();
     await fill(key, '1');
@@ -362,7 +387,7 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     advance(22);
     expect(history(key).lastCompletedAiFloor).toBe(2);
     verifyBaseline(added, 20);
-    await plans(added, 20);
+    await plans(added, 20, undefined, 0);
     await plans(key, 2);
   });
 

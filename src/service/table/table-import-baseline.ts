@@ -1,5 +1,11 @@
-import type { TableCheckpointScheduleSummaryV2_ACU, TableStorageFrameV2_ACU } from './storage-frame-v2-types';
+import type {
+  TableCheckpointScheduleSummaryV2_ACU, TableDataReplaceOperationV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU,
+} from './storage-frame-v2-types';
 import { getLatestFrameSheetCheckpoint_ACU } from './storage-frame-v2-sheet-events';
+
+export function isJsonImportReplacement_ACU(source: TableMutationSourceV2_ACU, operation: TableDataReplaceOperationV2_ACU): boolean {
+  return source === 'import' && operation.reason === 'import';
+}
 
 function validBaselineFloor_ACU(value: unknown, messageAiFloor: number): number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= messageAiFloor ? value : 0;
@@ -26,17 +32,22 @@ export function getV2ImportBaselineAiFloor_ACU(
 ): number {
   if (!frame || !sheetKey.startsWith('sheet_')) return 0;
   const checkpoint = frame.checkpoint;
+  const summary = checkpoint?.scheduleSummary?.[sheetKey];
   const sheetCheckpoint = getLatestFrameSheetCheckpoint_ACU(frame, sheetKey);
   const persistedFloor = Math.max(
-    validBaselineFloor_ACU(checkpoint?.scheduleSummary?.[sheetKey]?.lastImportBaselineAiFloor, messageAiFloor),
-    // 引入事件需结合此前的身份及填写记录判定；手动重填可能已越过这条结构记录。
-    sheetCheckpoint?.timeline?.kind === 'sheet_introduction' ? 0
-      : validBaselineFloor_ACU(sheetCheckpoint?.scheduleSummary?.lastImportBaselineAiFloor, messageAiFloor),
+    // 完整存档同值时由回放身份提供加入层；旧存档没有标记，仍按导入起点处理。
+    summary?.introductionFloor === summary?.lastImportBaselineAiFloor ? 0
+      : validBaselineFloor_ACU(summary?.lastImportBaselineAiFloor, messageAiFloor),
+    // 单表结构快照可能沿用旧加入层，不能据此认定导入；加入层由回放按表身份和填写记录判定。
+    sheetCheckpoint?.reason === 'import'
+      ? validBaselineFloor_ACU(sheetCheckpoint.scheduleSummary?.lastImportBaselineAiFloor, messageAiFloor)
+      : 0,
   );
-  const isLegacyRestore = checkpoint?.kind === 'full' && checkpoint.reason === 'import'
-    && Boolean(checkpoint.data?.[sheetKey])
-    && (frame.logEntries || []).some(entry => entry.source === 'import'
-      && entry.operations?.some(operation => operation.kind === 'data_replace'
-        && operation.reason === 'checkpoint_fallback' && Boolean(operation.data?.[sheetKey])));
-  return Math.max(persistedFloor, isLegacyRestore ? messageAiFloor : 0);
+  const hasImportCheckpoint = checkpoint?.kind === 'full' && checkpoint.reason === 'import'
+    && Boolean(checkpoint.data?.[sheetKey]);
+  const imported = frame.logEntries?.some(entry => entry.operations?.some(operation =>
+    operation.kind === 'data_replace' && Boolean(operation.data?.[sheetKey])
+    && (isJsonImportReplacement_ACU(entry.source, operation)
+      || (hasImportCheckpoint && entry.source === 'import' && operation.reason === 'checkpoint_fallback'))));
+  return Math.max(persistedFloor, imported ? messageAiFloor : 0);
 }

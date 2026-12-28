@@ -75,7 +75,7 @@ export function sanitizeSheetScheduleSummaryV2_ACU(
   const record = value as Record<string, unknown>;
   const sanitized: TableCheckpointScheduleSummaryV2_ACU = {};
   const maxAiFloor = options.maxAiFloor;
-  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+  for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor', 'introductionFloor'] as const) {
     const raw = record[field];
     if (isNonNegativeIntegerFloor_ACU(raw) && (maxAiFloor === undefined || raw <= maxAiFloor)) {
       sanitized[field] = raw;

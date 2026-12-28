@@ -14,9 +14,10 @@ import { ensureStableRowIdsForSeedRows_ACU, getCurrentChatTemplateScopeState_ACU
 import { getEffectiveGlobalTemplateForChat_ACU } from '../template/chat-scope/chat-scope-global-template';
 import { formatCanonicalRowIssues_ACU, isEmptyCanonicalRowId_ACU, normalizeCanonicalTableRows_ACU, restoreLegacyRowIdentity_ACU } from '../../shared/canonical-row-normalizer';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
+import { appendCorrectionColumns_ACU, mergeNewColumnProgress_ACU } from './new-column-fill';
 import { applySheetSchemaMigrationOperation_ACU } from './table-schema-migration';
 import { canonicalizeDisplayName_ACU, getPhysicalTableNameFromResolvedMap_ACU, getPhysicalTableNameForSheet_ACU, resolvePhysicalTableNames_ACU } from '../../shared/sheet-identity';
-import { parseDDLTableName } from '../../shared/ddl-utils';
+import { getSheetColumnProjection_ACU, parseDDLColumnNames, parseDDLTableName, removeDDLColumnAtIndex_ACU } from '../../shared/ddl-utils';
 import { isSqlActiveTemplateSheet_ACU } from '../../shared/sql-active-template';
 import { decodeSqlIdentifier_ACU, rebindSqlMutationColumnReferences_ACU, rebindSqlMutationTableReferences_ACU } from '../../shared/sql-mutation-table-rebind';
 import { buildSheetColumnAliasMap_ACU, buildSheetTableAliasMap_ACU, type SheetAliasMapResult_ACU, type SheetColumnAliasMapResult_ACU, type SheetColumnAliasEvidence_ACU } from '../../shared/sql-read-resolver';
@@ -27,7 +28,7 @@ import type { CompatTransitionCheckpointV1_ACU } from './storage-frame-v2-types'
 import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU, reuseSheetDataByName_ACU, type SheetIdentityRemap_ACU } from '../../shared/sheet-identity-merge';
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { buildReplayOptionsFingerprint_ACU, computeReplayHeadRevisionDigest_ACU, validateV2ReplayEvidenceFresh_ACU } from './v2-replay-session';
-import { getV2ImportBaselineAiFloor_ACU, introductionBaselineAiFloor_ACU } from './table-import-baseline';
+import { getV2ImportBaselineAiFloor_ACU, introductionBaselineAiFloor_ACU, isJsonImportReplacement_ACU } from './table-import-baseline';
 import { frameHasSheetTimelineArtifacts_ACU, frameHasTableStateMutationsV2_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import {
   extractValidEventSheetKeys_ACU,
@@ -1593,6 +1594,10 @@ export function resolveHeaderOnlyTemplateSnapshot_ACU(chat: any[], isolationKey:
   return resolveHeaderOnlyTemplateFromSource_ACU(effectiveTemplate || null);
 }
 
+function entryScheduleFloor_ACU(entry: TableMutationLogEntryV2_ACU, frameFloor: number): number {
+  return entry.ownerMessageIndex === undefined ? frameFloor : entry.aiFloor;
+}
+
 function applyEventToScheduleSummary_ACU(
   summary: TableScheduleSummaryV2_ACU,
   event: Pick<TableMutationLogEntryV2_ACU, 'filledSheetKeys' | 'changedSheetKeys' | 'groupKeys'> | undefined,
@@ -2218,6 +2223,8 @@ export function supersedeSameNameSheetForReplay_ACU(
   const upcomingIdentities = batchContext?.upcomingIdentities;
   const incomingIdentities = new Set(collectSheetIdentityCanonicals_ACU(incomingSheet));
   if (incomingIdentities.size === 0) return incomingKey;
+  const existing = candidate[incomingKey] as Sheet_ACU | undefined;
+  const incomingName = canonicalizeDisplayName_ACU(incomingSheet.name);
   const sameNameKeys = Object.keys(candidate)
     .filter(key => key.startsWith('sheet_') && key !== incomingKey)
     .filter(key => {
@@ -2225,9 +2232,24 @@ export function supersedeSameNameSheetForReplay_ACU(
       const sheet = (candidate as Record<string, unknown>)[key];
       if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) return false;
       const identitySource = upcomingIdentities?.get(key) ?? (sheet as Sheet_ACU);
+      // 两键已独立存在且本次未换名时，任何一侧的旧别名都不能接管另一张表。
+      // 换名事件仍走逐事件匹配，保留无批次标识的旧存档语义。
+      if (existing && incomingName === canonicalizeDisplayName_ACU(existing.name)) {
+        return canonicalizeDisplayName_ACU(identitySource.name) === incomingName;
+      }
       return collectSheetIdentityCanonicals_ACU(identitySource).some(name => incomingIdentities.has(name));
     })
     .sort();
+  // 早期补表已把「旧甲改乙、新甲」一起落盘。随后旧甲的历史快照不能接管新甲。
+  // 复用同批归并候选（已排除同批隐藏或即将让出名字的表），按已有持久键应用数据。
+  // 无批次标识的旧模板仍须逐事件按名归并。
+  if ((batchContext || stage.startsWith('sheet_replace'))
+    && existing && incomingName && incomingName !== canonicalizeDisplayName_ACU(existing.name)
+    && sameNameKeys.some(key => canonicalizeDisplayName_ACU((upcomingIdentities?.get(key) ?? candidate[key] as Sheet_ACU).name) === incomingName)) {
+    incomingSheet.name = existing.name;
+    incomingSheet.sourceData = { ...incomingSheet.sourceData, tableAliases: existing.sourceData?.tableAliases };
+    sameNameKeys.length = 0;
+  }
   const canonicalKey = candidate[incomingKey] ? incomingKey : sameNameKeys[0] ?? incomingKey;
   let before = candidate[canonicalKey] as Sheet_ACU | undefined;
   const canonicalName = canonicalizeDisplayName_ACU(incomingSheet.name);
@@ -2419,6 +2441,41 @@ function buildReplayCandidate_ACU(
     : deepClone_ACU(state);
 }
 
+function isReplayedColumnAddition_ACU(
+  ref: V2FrameRef_ACU | undefined, key: string, previous: Sheet_ACU | undefined, headers: (string | null)[],
+  inherited?: import('./new-column-fill').NewColumnFill_ACU[],
+): boolean {
+  // 结构事件携带的是变更前摘要。已在摘要中的同一列属于后来的替换，不是原加列。
+  return !!previous && !!ref?.frame.newColumnProgress?.[key]?.some(column =>
+    !inherited?.some(c => c.header === column.header)
+    && headers.includes(column.header) && previous.content[0].includes(column.header));
+}
+
+type HiddenReplaySheets_ACU = Map<string, { preHide: Sheet_ACU; sameFrame: Set<string> }>;
+
+// 仅看隐藏所在帧、屏障之前实际写过的行。日志已按回放顺序归一，同帧的后续写入不参与。
+function sameFrameRowsBeforeHide_ACU(
+  frame: TableStorageFrameV2_ACU,
+  afterSeq: number,
+  key: string,
+  identity?: ReplayIdentityMergeContext_ACU | null,
+): Set<string> {
+  const rows = new Set<string>();
+  for (const entry of getReplayOrderedFrameLogEntries_ACU(frame, { warnOnRepair: false })) {
+    if (entry.seq > afterSeq) break;
+    for (const op of entry.operations?.length ? entry.operations : entry.patches ?? []) {
+      if ('sheetKey' in op && redirectReplaySheetKey_ACU(identity, op.sheetKey) !== key) continue;
+      if (op.kind === 'row_upsert' || op.kind === 'row_delete') {
+        rows.add(String(op.rowId).trim());
+      } else if (op.kind === 'sheet_replace' || op.kind === 'data_replace') {
+        const replacement = op.kind === 'sheet_replace' ? op.sheet : op.data[key] as Sheet_ACU | undefined;
+        for (const row of replacement?.content.slice(1) ?? []) if (row[0]) rows.add(row[0]);
+      }
+    }
+  }
+  return rows;
+}
+
 async function applySheetCheckpointsForReplay_ACU(
   state: TableDataObject_ACU,
   checkpoints: TableSheetCheckpointV2_ACU[],
@@ -2427,6 +2484,9 @@ async function applySheetCheckpointsForReplay_ACU(
   context?: ReplayAliasContext_ACU | null,
   identity?: ReplayIdentityMergeContext_ACU | null,
   allFrameTimelineCheckpoints?: readonly TableSheetCheckpointV2_ACU[],
+  ref?: V2FrameRef_ACU,
+  hiddenSheets?: HiddenReplaySheets_ACU,
+  pendingColumns?: ReadonlyMap<string, Set<string>>,
 ): Promise<void> {
   if (checkpoints.length === 0) return;
   if (context?.enabled) invalidateReplayAliasContext_ACU(context);
@@ -2434,7 +2494,7 @@ async function applySheetCheckpointsForReplay_ACU(
   // sheet checkpoint 属 JS 语义：离开 SQL 段先 materialize（导出并 dispose）。
   if (runtime) await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
   const candidate = deepClone_ACU(state);
-  applyReplaySheetDefinitions_ACU(candidate, checkpoints, identity, allFrameTimelineCheckpoints, context, metrics);
+  applyReplaySheetDefinitions_ACU(candidate, checkpoints, identity, allFrameTimelineCheckpoints, context, metrics, ref, hiddenSheets, pendingColumns);
   replaceState_ACU(state, candidate);
 }
 
@@ -2445,19 +2505,64 @@ function applyReplaySheetDefinitions_ACU(
   allFrameTimelineCheckpoints?: readonly TableSheetCheckpointV2_ACU[],
   context?: ReplayAliasContext_ACU | null,
   metrics?: TableReplayMetricsV2_ACU,
+  ref?: V2FrameRef_ACU,
+  hiddenSheets?: HiddenReplaySheets_ACU,
+  pendingColumns?: ReadonlyMap<string, Set<string>>,
 ): void {
   for (let index = 0; index < checkpoints.length; index += 1) {
     const checkpoint = checkpoints[index];
+    const key = redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey);
     if (checkpoint.timeline?.kind === 'sheet_hide') {
-      // hide 只删除已登记重定向后的表键，不再跨表键按表名匹配活跃表，
-      // 与 deriveSheetLifecycleFromFramesV2_ACU 保持同一口径。
-      const targetKey = redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey);
-      if (Object.prototype.hasOwnProperty.call(candidate, targetKey)) {
-        delete candidate[targetKey];
+      // 只按重定向后的表键保存本次回放的行，不跨键按表名恢复。
+      if (Object.prototype.hasOwnProperty.call(candidate, key)) {
+        if (hiddenSheets && ref) {
+          const sameFrame = sameFrameRowsBeforeHide_ACU(ref.frame, checkpoint.timeline.afterSeq, key, identity);
+          hiddenSheets.set(key, { preHide: candidate[key] as Sheet_ACU, sameFrame });
+        }
+        delete candidate[key];
       }
     } else {
       // 模板结构事件按名保留数据；普通单表快照仍保留显式数据替换语义。
       const sheet = deepClone_ACU(checkpoint.data);
+      // 只有带行的恢复快照才消费隐藏前的回放结果；仅表头的写入锚点仍按原语义生效。
+      const hidden = checkpoint.timeline?.kind === 'sheet_reveal' && sheet.content.length > 1
+        ? hiddenSheets?.get(key) : undefined;
+      if (hidden) hiddenSheets?.delete(key);
+      const previous = hidden?.preHide ?? candidate[key] as Sheet_ACU | undefined;
+      // 引入或恢复时的旧表头不代表删除了追平已前移、尚未到达原加列楼层的列。
+      const pending = pendingColumns?.get(key);
+      if (previous && pending?.size
+        && (checkpoint.timeline?.kind === 'sheet_introduction' || checkpoint.timeline?.kind === 'sheet_reveal')) {
+        const later = previous.content[0].filter((name): name is string => !!name && pending.has(name) && !sheet.content[0].includes(name));
+        if (later.length) {
+          const extended = appendCorrectionColumns_ACU(sheet, previous, later);
+          sheet.sourceData = extended.sourceData;
+          sheet.content[0] = extended.content[0];
+          // 快照独有的行也要与扩展后的表头等宽。
+          const padding = Array(later.length).fill(null);
+          for (let i = 1; i < sheet.content.length; i++) sheet.content[i].push(...padding);
+        }
+      }
+      if (previous && (hidden || (checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
+        && checkpoint.commitBatchId && isReplayedColumnAddition_ACU(ref, checkpoint.sheetKey, previous, sheet.content[0],
+          checkpoint.scheduleSummary?.newColumns)))) {
+        const defaults = new Map(sheet.content.slice(1).map(row => [row[0], row]));
+        const indices = sheet.content[0].map(name => previous.content[0].indexOf(name));
+        const added = ref?.frame.newColumnProgress?.[checkpoint.sheetKey];
+        const project = (prior: (string | null)[]) => indices.map((index, i) =>
+          index < 0 || (!hidden && prior[index] === null && added?.some(c => c.header === sheet.content[0][i]))
+            ? defaults.get(prior[0])?.[i] ?? null : prior[index]);
+        if (hidden) {
+          // 恢复以快照为底，保留同帧写入及日志被清理后仅快照仍有的行。
+          for (const prior of previous.content.slice(1)) {
+            if (prior[0] && !hidden.sameFrame.has(prior[0])) defaults.set(prior[0], project(prior));
+          }
+          sheet.content = [sheet.content[0], ...defaults.values()];
+        } else {
+          // 加列以回放的行集合与顺序为准。
+          sheet.content = [sheet.content[0], ...previous.content.slice(1).map(project)];
+        }
+      }
       const batchSource = allFrameTimelineCheckpoints ?? checkpoints;
       const batchIndex = allFrameTimelineCheckpoints ? allFrameTimelineCheckpoints.indexOf(checkpoint) : index;
       const batchContext = resolveCommitBatchIdentityContext_ACU(
@@ -2804,7 +2909,42 @@ function applyTablePatchLegacyDuplicateRowIds_ACU(
   if (meta.sourceData !== undefined) sheet.sourceData = { ...sheet.sourceData, ...(meta.sourceData as Record<string, unknown>) };
 }
 
-export function applyTablePatchV2_ACU(state: TableDataObject_ACU, patch: TablePatchV2_ACU): void {
+// 仅预看本条日志尚未回放的改名。互换和让位链按各键最后一次改名判断，不能把暂时重名当成占用。
+function resolveEntryRenameTargets_ACU(
+  state: TableDataObject_ACU, operations: readonly (TableMutationOperationV2_ACU | TablePatchV2_ACU)[],
+  start: number, identity?: ReplayIdentityMergeContext_ACU,
+): ReadonlyMap<string, string> {
+  const targets = new Map<string, string>();
+  for (let i = start; i < operations.length; i++) {
+    const op = operations[i];
+    if (op?.kind !== 'meta_update' || op.meta?.name === undefined) continue;
+    targets.set(redirectReplaySheetKey_ACU(identity, op.sheetKey), canonicalizeDisplayName_ACU(op.meta.name));
+  }
+  if (!targets.size) return targets;
+  // 链尾不能让位时，原名仍被占用，沿链回退；每轮至少撤销一个改名才继续。
+  const keys = Object.keys(state).filter(key => key.startsWith('sheet_'));
+  while (targets.size) {
+    const occupied = new Set<string>();
+    const conflicts = new Set<string>();
+    for (const key of keys) {
+      const name = targets.get(key) ?? canonicalizeDisplayName_ACU((state[key] as Sheet_ACU)?.name);
+      if (name && occupied.has(name)) conflicts.add(name);
+      occupied.add(name);
+    }
+    const before = targets.size;
+    for (const [key, name] of targets) {
+      if (conflicts.has(name)) targets.delete(key);
+    }
+    if (targets.size === before) break;
+  }
+  return targets;
+}
+
+export function applyTablePatchV2_ACU(
+  state: TableDataObject_ACU, patch: TablePatchV2_ACU,
+  pendingColumns?: ReadonlyMap<string, Set<string>>,
+  entryNames?: ReadonlyMap<string, string>,
+): void {
   if (patch.kind === 'sheet_replace') {
     state[patch.sheetKey] = deepClone_ACU(patch.sheet);
     return;
@@ -2859,9 +2999,6 @@ export function applyTablePatchV2_ACU(state: TableDataObject_ACU, patch: TablePa
     if (!Array.isArray(header) || header[0] !== 'row_id') {
       throw new Error(`[V2 Replay] row_upsert 要求 row_id 表头：sheetKey=${patch.sheetKey}。`);
     }
-    if (nextCells.length !== header.length) {
-      throw new Error(`[V2 Replay] row_upsert 行宽不匹配：sheetKey=${patch.sheetKey}。`);
-    }
     const matchingIndexes = sheet.content.reduce<number[]>((indexes, row, index) => {
       if (index > 0 && Array.isArray(row) && String(row[0] ?? '').trim() === rowId) indexes.push(index);
       return indexes;
@@ -2870,6 +3007,19 @@ export function applyTablePatchV2_ACU(state: TableDataObject_ACU, patch: TablePa
       throw new Error(`[V2 Replay] row_upsert 遇到重复 row_id：sheetKey=${patch.sheetKey}。`);
     }
     nextCells[0] = rowId;
+    if (nextCells.length !== header.length) {
+      // 只允许存档中明确前移、在这条旧日志之后才添加的列缺席。原日志和原 cells 不改写。
+      const added = pendingColumns?.get(patch.sheetKey);
+      const prior = sheet.content[matchingIndexes[0]];
+      let offset = 0;
+      const aligned = header.map((name, index) => name && index > 0 && added?.has(name)
+        ? prior?.[index] ?? null : nextCells[offset++]);
+      if (offset !== nextCells.length) {
+        throw new Error(`[V2 Replay] row_upsert 行宽不匹配：sheetKey=${patch.sheetKey}。`);
+      }
+      sheet.content[matchingIndexes[0] ?? sheet.content.length] = aligned;
+      return;
+    }
     if (matchingIndexes.length === 1) sheet.content[matchingIndexes[0]] = nextCells;
     else sheet.content.push(nextCells);
     return;
@@ -2888,7 +3038,19 @@ export function applyTablePatchV2_ACU(state: TableDataObject_ACU, patch: TablePa
     const meta = deepClone_ACU(patch.meta || {});
     assertMetaUpdateDoesNotChangeDdl_ACU(patch);
     const sourceData = meta.sourceData;
-    if (meta.name !== undefined) sheet.name = meta.name;
+    const names = entryNames ?? resolveEntryRenameTargets_ACU(state, [patch], 0);
+    if (meta.name !== undefined && names.has(patch.sheetKey)) sheet.name = meta.name;
+    // 追平前移的新表也可能只占用了历史别名，与本次目标名是否可用无关。
+    if (Array.isArray(sourceData?.tableAliases) && sourceData.tableAliases.length) {
+      const occupied = new Set<string>();
+      for (const key of Object.keys(state)) {
+        if (!key.startsWith('sheet_') || key === patch.sheetKey) continue;
+        const name = names.get(key) ?? canonicalizeDisplayName_ACU((state[key] as Sheet_ACU)?.name);
+        if (name) occupied.add(name);
+        occupied.add(canonicalizeDisplayName_ACU(key));
+      }
+      sourceData.tableAliases = sourceData.tableAliases.filter(alias => !occupied.has(canonicalizeDisplayName_ACU(alias)));
+    }
     if (meta.orderNo !== undefined) sheet.orderNo = meta.orderNo;
     if (meta.updateConfig !== undefined) sheet.updateConfig = meta.updateConfig;
     if (meta.exportConfig !== undefined) sheet.exportConfig = meta.exportConfig;
@@ -3066,9 +3228,12 @@ async function applyTableOperationV2Core_ACU(
     legacyTolerances?: LegacyToleranceReport_ACU;
     /** 严格回放的同名身份归并上下文（宽容路径自行归并，不传）。 */
     identity?: ReplayIdentityMergeContext_ACU | null;
+    ref?: V2FrameRef_ACU;
+    pendingColumns?: ReadonlyMap<string, Set<string>>;
   } = {},
   metrics?: TableReplayMetricsV2_ACU,
   context?: ReplayAliasContext_ACU | null,
+  entryNames?: ReadonlyMap<string, string>,
 ): Promise<void> {
   if (!operation || typeof operation !== 'object' || typeof (operation as any).kind !== 'string') {
     if (options.legacyTolerances) {
@@ -3121,7 +3286,48 @@ async function applyTableOperationV2Core_ACU(
     if (operation.kind === 'sheet_schema_migrate') {
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
       const sourceState = buildReplayCandidate_ACU(effectiveRuntime, state, options);
+      const existing = sourceState[operation.sheetKey] as Sheet_ACU | undefined;
+      const pending = options.pendingColumns?.get(operation.sheetKey);
+      const before = operation.beforeSchema;
+      const targetHeaders = operation.targetSchema?.headers;
+      // 只消费这次迁移引入的列；原操作仍可能包含必须按时执行的改名。
+      const corrected = existing && pending?.size && options.ref && (operation.contractVersion === 1 || operation.contractVersion === 2)
+        && existing.uid === before.uid && existing.uid === operation.targetSchema.uid;
+      const restore = corrected
+        && existing.content[0].length > before.headers.length
+        && existing.content[0].every((header, i) => i < before.headers.length
+          ? header === before.headers[i] : !!header && pending.has(header));
+      // 前移列使用最终显示名，原加列事件中它可能尚未改名。按 DDL 物理名定位迁移目标。
+      const targets = restore ? parseDDLColumnNames(existing.sourceData?.ddl || '').map(name =>
+        operation.targetSchema.columns.findIndex(column => column.physicalName === name)) : [];
+      const additions = restore ? existing.content[0].filter((_, i) => i >= before.headers.length && targets[i] >= 0) : [];
+      for (const header of additions) pending?.delete(header);
+      if (restore && additions.length && before.headers.length < targetHeaders.length
+        && targetHeaders.every((header, i) => targets[i] === i && existing.content[0][i] === header)) return;
+      if (restore) {
+        // 从实际 DDL 剥离前移列，不能直接拿日志声明的 beforeSchema 覆盖基底来绕开校验。
+        let ddl = existing.sourceData?.ddl || '';
+        for (let i = existing.content[0].length - 1; i >= before.headers.length; --i) ddl = removeDDLColumnAtIndex_ACU(ddl, i);
+        sourceState[operation.sheetKey] = { ...existing,
+          sourceData: { ...existing.sourceData, ddl },
+          content: existing.content.map(row => row.slice(0, before.headers.length)) };
+      }
       const candidate = await applySheetSchemaMigrationOperation_ACU(sourceState, operation);
+      if (restore) {
+        const migrated = candidate[operation.sheetKey] as Sheet_ACU;
+        // 若先改名、后加列，本次迁移目标尚未包含后续前移列。
+        const later = existing.content[0].slice(before.headers.length)
+          .filter((header, i): header is string => !!header && targets[before.headers.length + i] < 0);
+        if (later.length) {
+          const extended = appendCorrectionColumns_ACU(migrated, existing, later);
+          migrated.sourceData = extended.sourceData;
+          migrated.content[0] = extended.content[0];
+        }
+        for (let i = before.headers.length; i < existing.content[0].length; ++i) {
+          const target = targets[i] >= 0 ? targets[i] : migrated.content[0].indexOf(existing.content[0][i]);
+          for (let r = 1; r < migrated.content.length; ++r) migrated.content[r][target] = existing.content[r][i];
+        }
+      }
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
       } else normalizeHistoricalReplayState_ACU(candidate, 'sheet_schema_migrate');
@@ -3142,6 +3348,21 @@ async function applyTableOperationV2Core_ACU(
         context,
         metrics,
       );
+      // 填表差分可能退化为整表快照；它替换行，但不是原加列事件。只随同表的物理列保留前移登记。
+      const pending = options.pendingColumns?.get(targetKey);
+      if (pending?.size) {
+        const previous = candidate[targetKey] as Sheet_ACU | undefined;
+        const retained = operation.reason === 'system' && previous && previous.uid === replacedSheet.uid
+          ? new Set(getSheetColumnProjection_ACU(previous).columns
+            .filter(column => pending.has(column.header)).map(column => column.physicalName))
+          : null;
+        pending.clear();
+        if (retained?.size) {
+          for (const column of getSheetColumnProjection_ACU(replacedSheet).columns) {
+            if (retained.has(column.physicalName)) pending.add(column.header);
+          }
+        }
+      }
       candidate[targetKey] = replacedSheet;
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
@@ -3156,7 +3377,7 @@ async function applyTableOperationV2Core_ACU(
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
       const candidate = buildReplayCandidate_ACU(effectiveRuntime, state, options);
       if (options.legacyDuplicateRowIds) applyTablePatchLegacyDuplicateRowIds_ACU(candidate, operation, options.legacyTolerances);
-      else applyTablePatchV2_ACU(candidate, operation);
+      else applyTablePatchV2_ACU(candidate, operation, options.pendingColumns, entryNames);
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
       } else normalizeHistoricalReplayState_ACU(candidate, operation.kind);
@@ -3292,6 +3513,7 @@ function projectReplayIdentity_ACU(
       for (const entry of getReplayOrderedFrameLogEntries_ACU(ref.frame, { warnOnRepair: false })) {
         applyDue(entry.seq);
         const operations = entry.operations?.length ? entry.operations : entry.patches ?? [];
+        let entryNames: ReadonlyMap<string, string> | undefined;
         for (const [index, op] of operations.entries()) {
           if (transitionRef && !isAfterSpv79TransitionCutoff_ACU(ref.messageIndex, entry.seq, index, transitionRef.checkpoint)) continue;
           if (op.kind === 'sql_batch' || op.kind === 'sql_sheet_batch') {
@@ -3299,6 +3521,10 @@ function projectReplayIdentity_ACU(
             dirty = false;
           } else if (op.kind === 'data_replace') {
             state = headers(op.data);
+            // 同层先加表再导入时，仅导入数据中的表不再按新表追平。
+            if (isJsonImportReplacement_ACU(entry.source, op)) {
+              for (const key of Object.keys(state)) introductionFloors.delete(key);
+            }
             dirty = true;
           } else if (op.kind === 'sheet_replace' || op.kind === 'meta_update') {
             const key = entry.operations?.length ? redirectReplaySheetKey_ACU(identity, op.sheetKey) : op.sheetKey;
@@ -3308,7 +3534,8 @@ function projectReplayIdentity_ACU(
                 ? supersedeSameNameSheetForReplay_ACU(state, key, sheet, identity, 'sheet_replace') : key;
               state[target] = sheet;
             } else {
-              applyTablePatchV2_ACU(state, { ...op, sheetKey: key });
+              entryNames ??= resolveEntryRenameTargets_ACU(state, operations, index, entry.operations?.length ? identity : undefined);
+              applyTablePatchV2_ACU(state, { ...op, sheetKey: key }, undefined, entryNames);
             }
             dirty = true;
           }
@@ -3333,6 +3560,12 @@ export function collectScheduleSummaryFromFramesV2_ACU(
   if (!Array.isArray(chat) || chat.length === 0) return {};
 
   const root = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
+  return collectReplayRootSchedule_ACU(chat, isolationKey, root);
+}
+
+export function collectReplayRootSchedule_ACU(
+  chat: any[], isolationKey: string, root: V2ReplayRootResolution_ACU,
+): TableScheduleSummaryV2_ACU {
   const { frameRefs, checkpointRef, transitionRef } = root;
   const columnProgress: import('./new-column-fill').NewColumnProgress_ACU = {};
   const summary: TableScheduleSummaryV2_ACU = transitionRef
@@ -3366,7 +3599,11 @@ export function collectScheduleSummaryFromFramesV2_ACU(
 
   for (const ref of frameRefs) {
     if (!transitionRef && checkpointRef && ref.messageIndex < checkpointRef.messageIndex) continue;
-    if (ref.frame.newColumnProgress) Object.assign(columnProgress, ref.frame.newColumnProgress);
+    if (ref.frame.newColumnProgress) {
+      for (const [key, columns] of Object.entries(ref.frame.newColumnProgress)) {
+        columnProgress[key] = mergeNewColumnProgress_ACU(columnProgress[key], columns);
+      }
+    }
     const frameArtifactsAfterCutoff = !transitionRef
       || isFrameArtifactAfterSpv79TransitionCutoff_ACU(ref.messageIndex, transitionRef.checkpoint);
     // per-sheet artifact 没有 operationIndex；cutoff 消息及之前均由私有根的 summary 覆盖。
@@ -3447,7 +3684,7 @@ export function collectScheduleSummaryFromFramesV2_ACU(
       for (const [sheetKey, state] of Object.entries(downgradedSchedule)) {
         mergeProgress_ACU(summary, sheetKey, state);
       }
-      applyEventToScheduleSummary_ACU(summary, entry, ref.aiFloor);
+      applyEventToScheduleSummary_ACU(summary, entry, entryScheduleFloor_ACU(entry, ref.aiFloor));
     }
     applyDueIntroductions(Number.POSITIVE_INFINITY);
   }
@@ -3673,6 +3910,20 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       lastYieldAt = Date.now();
       metrics.yieldCount += 1;
     };
+    // 只有存档帧实际补过的列才可能早于原加列事件。逐事件消费，不依赖删楼后的物理楼号。
+    const pendingColumns = new Map<string, Set<string>>();
+    const rootFrame = !transitionRef && checkpointRef?.frame;
+    if (rootFrame) {
+      for (const [key, columns] of Object.entries(rootFrame.newColumnProgress ?? {})) {
+        const merged = rootFrame.checkpoint?.scheduleSummary?.[key]?.newColumns;
+        const added = columns.filter(c => merged?.some(m => m.header === c.header) || rootFrame.sheetTimelineEvents?.some(({ checkpoint: cp }) =>
+          cp.sheetKey === key && cp.reason === 'schema_change'
+          && (cp.timeline?.kind === 'sheet_introduction' || (!cp.commitBatchId && cp.timeline?.kind === 'sheet_rebase'))
+          && cp.data.content[0].includes(c.header)));
+        if (added.length) pendingColumns.set(key, new Set(added.map(c => c.header)));
+      }
+    }
+    const hiddenSheets: HiddenReplaySheets_ACU = new Map();
     for (const ref of frameRefs) {
       if (ref.messageIndex < replayStartMessageIndex) continue;
       if (snapshotCaptureMessageIndex !== null && ref.messageIndex <= snapshotCaptureMessageIndex) {
@@ -3707,8 +3958,11 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       const applyDueIntroductions = async (nextSeq: number): Promise<void> => {
         const due = pendingIntroductions.filter(checkpoint => checkpoint.timeline!.afterSeq < nextSeq);
         if (due.length === 0) return;
-        await applySheetCheckpointsForReplay_ACU(state, due, runtime, metrics, aliasContext, identity, introductions);
+        await applySheetCheckpointsForReplay_ACU(state, due, runtime, metrics, aliasContext, identity, introductions, ref, hiddenSheets, pendingColumns);
         for (const checkpoint of due) {
+          if (checkpoint.commitBatchId && checkpoint.timeline?.kind === 'sheet_rebase') {
+            for (const name of checkpoint.data.content[0]) if (name) pendingColumns.get(checkpoint.sheetKey)?.delete(name);
+          }
           if (options.updateRuntimeState !== false) {
             replayEventForState_ACU(checkpoint.event, ref.aiFloor);
           }
@@ -3748,6 +4002,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
           let appliedAnyOperation = false;
           if (Array.isArray(entry.operations) && entry.operations.length > 0) {
             metrics.operationCount += entry.operations.length;
+            let entryNames: ReadonlyMap<string, string> | undefined;
             for (const [operationIndex, operation] of entry.operations.entries()) {
               if (transitionRef && !isAfterSpv79TransitionCutoff_ACU(
                 ref.messageIndex,
@@ -3796,14 +4051,18 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                     logWarn_ACU(`[V2 Replay] operation 执行点缺少目标表，已从当前聊天模板临时补锚：sheetKey=${operation.sheetKey}, messageIndex=${ref.messageIndex}, seq=${entry.seq}, operationIndex=${operationIndex}。该状态需要由 recovery 或 compaction 固化。`);
                   }
                 }
-                await applyTableOperationV2_ACU(
+                if (operation?.kind === 'meta_update') {
+                  entryNames ??= resolveEntryRenameTargets_ACU(state, entry.operations, operationIndex, identity);
+                }
+                await applyTableOperationV2Core_ACU(
                   state,
                   operation,
                   runtime,
                   headerOnlyTemplate,
+                  { identity, ref, pendingColumns },
                   metrics,
                   aliasContext,
-                  identity,
+                  entryNames,
                 );
                 appliedAnyOperation = true;
               } catch (error) {
@@ -3835,6 +4094,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
             // 兼容旧版 derived patch log；新 V2 不再写 patches。
             // 保留原始 Error 类型（不包装为 V2ReplayOperationError_ACU），避免改变既有扫描器对旧 patches 的归因契约；
             // 仅通过 WeakMap 附着精确定位点，供外科坏日志裁剪读取。
+            let entryNames: ReadonlyMap<string, string> | undefined;
             for (const [patchIndex, patch] of (entry.patches || []).entries()) {
               try {
                 // 部分旧帧把 sql_batch 放在 patches，JS patch 分支无法应用它。
@@ -3842,7 +4102,10 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                 if (operation.kind === 'sql_batch') {
                   await applyTableOperationV2_ACU(candidate, operation);
                 } else {
-                  applyTablePatchV2_ACU(candidate, patch);
+                  if (patch?.kind === 'meta_update') {
+                    entryNames ??= resolveEntryRenameTargets_ACU(candidate, entry.patches!, patchIndex);
+                  }
+                  applyTablePatchV2_ACU(candidate, patch, pendingColumns, entryNames);
                 }
               } catch (error) {
                 if (error && (typeof error === 'object' || typeof error === 'function') && !(error instanceof V2ReplayAbortedError_ACU)) {
@@ -3862,14 +4125,15 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
           const shouldReplayEntryEvent = !transitionRef || isEntryAfterSpv79TransitionCutoff_ACU(
             ref.messageIndex, entry.seq, transitionRef.checkpoint,
           );
+          const eventFloor = entryScheduleFloor_ACU(entry, ref.aiFloor);
           if (shouldReplayEntryEvent && options.updateRuntimeState !== false) {
-            replayEventForState_ACU(entry, ref.aiFloor);
+            replayEventForState_ACU(entry, eventFloor);
           }
           if (shouldReplayEntryEvent && scheduleRecorder) {
-            recordEventScheduleWrites_ACU(scheduleRecorder, entry, ref.aiFloor);
+            recordEventScheduleWrites_ACU(scheduleRecorder, entry, eventFloor);
           }
           if (shouldReplayEntryEvent && snapshotScheduleWrites) {
-            recordEventScheduleWrites_ACU(snapshotScheduleWrites, entry, ref.aiFloor);
+            recordEventScheduleWrites_ACU(snapshotScheduleWrites, entry, eventFloor);
           }
           if (shouldReplayEntryEvent || appliedAnyOperation) {
             await notifyEntryApplied_ACU(entry);
@@ -3922,6 +4186,8 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
         // 常规模式无补锚时两者执行路径完全一致，其快照可供严格探针续放。
         if (options.compatibilityMode !== 'disabled'
           && compatibilityRepairs.length === 0
+          // 前缀快照只含活跃表，不能截在隐藏与恢复之间，否则续放会漏掉跨帧行。
+          && hiddenSheets.size === 0
           && identity.merges.length === 0
           && getTableReplayGeneration_ACU() === replayGeneration
           && !snapshotPrefix.some(recorded => frameHasTableEditDslOperation_ACU(recorded.frame))
@@ -4722,7 +4988,7 @@ export async function replayWithLegacyTolerances_ACU(
       : [...allTimelineCheckpoints];
     const applyDueTimelineCheckpoints = async (nextSeq: number): Promise<void> => {
       const due = pendingTimelineCheckpoints.filter(item => item.timeline!.afterSeq < nextSeq);
-      await applySheetCheckpointsForReplay_ACU(state, due, null, undefined, undefined, identity, allTimelineCheckpoints);
+      await applySheetCheckpointsForReplay_ACU(state, due, null, undefined, undefined, identity, allTimelineCheckpoints, ref);
       for (const sheetCheckpoint of due) {
         pendingTimelineCheckpoints.splice(pendingTimelineCheckpoints.indexOf(sheetCheckpoint), 1);
       }
@@ -4744,6 +5010,7 @@ export async function replayWithLegacyTolerances_ACU(
             legacyDuplicateRowIds: true,
             legacyTolerances: toleranceReport,
             identity,
+            ref,
           });
           cutoff = { messageIndex: ref.messageIndex, seq: entry.seq, operationIndex };
         }
