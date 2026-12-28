@@ -47,6 +47,7 @@ vi.mock('../../../src/service/settings/character-scope', () => ({
 
 vi.mock('../../../src/service/settings/api-preset-service', () => ({
   API_PROMPT_POST_PROCESSING_DEFAULT_ACU: 'none',
+  API_REASONING_EFFORT_DEFAULT_ACU: 'default',
   reconcileApiBindingForCurrentChat_ACU: () => ({ applied: false, presetName: '' }),
 }));
 

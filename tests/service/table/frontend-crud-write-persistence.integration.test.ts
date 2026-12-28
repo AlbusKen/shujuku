@@ -211,7 +211,9 @@ describe('前端 CRUD 写入的真实持久化链路', () => {
       ['3', '星野桃', '20'],
     ]);
     const frame = (readIsolatedTagData_ACU(mocks.chat[0], '') as any).storageFrame;
+    // 2.1.9（c63deb6d）起运行时行回写为行级增量 row_upsert，不再整表 sheet_replace；
+    // 契约是"普通写入前系统先把之前的运行时行落盘"，两种形态都满足，但必须是 system 来源且针对该表。
     expect(frame.logEntries.some((entry: any) => entry.source === 'system'
-      && entry.operations.some((operation: any) => operation.kind === 'sheet_replace' && operation.sheetKey === 'sheet_tong_shi'))).toBe(true);
+      && entry.operations.some((operation: any) => (operation.kind === 'row_upsert' || operation.kind === 'sheet_replace') && operation.sheetKey === 'sheet_tong_shi'))).toBe(true);
   });
 });

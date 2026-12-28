@@ -221,6 +221,7 @@ vi.mock('../../../src/shared/defaults', () => ({
     maxEntriesPerChannel: { plot: 20, tableFill: 20, finalGeneration: 20 },
   }),
   buildDefaultContentOptimizationPromptGroup_ACU: () => [],
+  buildDefaultContentRewritePromptGroup_ACU: () => [],
 }));
 
 vi.mock('../../../src/data/repositories/isolation-repo', () => ({

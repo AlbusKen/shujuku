@@ -61,6 +61,8 @@ export default defineConfig({
     include: ['tests/**/*.test.ts'],
     globals: true,
     testTimeout: 15000,
+    // Node ≥22 预置的空 localStorage getter 会遮蔽 jsdom 的真实实现，见 tests/setup/web-storage.ts。
+    setupFiles: ['./tests/setup/web-storage.ts'],
     // 全量套件按文件隔离（forks 池），文件级并行不会引入跨文件状态污染。
     // 8 worker 已复现 vitest onTaskUpdate RPC 超时；4 worker 已完整通过 373 files / 7937 tests。
     // 因此默认采用 4 worker；资源受限环境可用 `--maxWorkers=1` 降级串行。
