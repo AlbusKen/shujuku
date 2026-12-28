@@ -148,8 +148,8 @@ function isArchiveMigratedHiddenTimelineEvents_ACU(tag: SwipeTag_ACU): boolean {
 /** 精确识别当前 storageFrame.checkpoint 本身是否由「以当前表格建立新存档」创建（不依赖 recoveryBackup 兜底）。 */
 export function isCurrentTableArchiveTag_ACU(tag: SwipeTag_ACU | null | undefined): boolean {
   if (!tag || !isV2TagData_ACU(tag)) return false;
-  const { checkpoint, perSheetCheckpoints, manualRefillProgress } = tag.storageFrame;
-  if (manualRefillProgress || checkpoint?.manualRefillProgress
+  const { checkpoint, perSheetCheckpoints, manualRefillProgress, newColumnProgress } = tag.storageFrame;
+  if (manualRefillProgress || checkpoint?.manualRefillProgress || newColumnProgress
     || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return false;
   if (checkpoint?.kind !== 'full' || checkpoint.reason !== 'integrity_repair') return false;
   if (checkpoint.archiveProvenance?.kind !== 'current_table_archive') return false;
@@ -161,6 +161,7 @@ export function isCurrentTableArchiveTag_ACU(tag: SwipeTag_ACU | null | undefine
 export function rollTailTag_ACU(tag: SwipeTag_ACU | null): SwipeTag_ACU | null | undefined {
   if (!tag) return null;
   if (!isV2TagData_ACU(tag) || tag.storageFrame.manualRefillProgress || tag.storageFrame.checkpoint?.manualRefillProgress
+    || tag.storageFrame.newColumnProgress
     || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return undefined;
   if (isCurrentTableArchiveTag_ACU(tag)) {
     const { checkpoint, sheetTimelineEvents, logEntries } = tag.storageFrame;
@@ -446,24 +447,62 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
     // 带追平进度的更正不能反推共同起点。新候选还没有自己的帧时，写前帧就是共同起点。
     const canSyncCandidateCheckpoint = () => {
       if (!archive || archive.entries.length < 2 || !selected || selected.swipes.length < 2 || targetIndex !== m) return false;
-      const before = readIsolatedTagData_ACU(beforeChat[m], isolationKey)?.storageFrame;
-      const next = afterTag?.storageFrame;
-      if (before?.checkpoint?.kind !== 'full' || next?.checkpoint?.kind !== 'full') return false;
-      if (!next.logEntries.length) return options.mergedCheckpoint === next.checkpoint;
+      const beforeTag = stripSwipeVectorMirror_ACU(readIsolatedTagData_ACU(beforeChat[m], isolationKey));
+      const nextTag = stripSwipeVectorMirror_ACU(afterTag);
+      if (!beforeTag || !nextTag || !isV2TagData_ACU(beforeTag) || !isV2TagData_ACU(nextTag)) return false;
+      const before = beforeTag.storageFrame;
+      const next = nextTag.storageFrame;
+      if (before.checkpoint?.kind !== 'full' || next.checkpoint?.kind !== 'full') return false;
+      if (!next.logEntries.length) {
+        return options.mergedCheckpoint === next.checkpoint
+          && swipeEqual_ACU({ ...beforeTag, storageFrame: undefined }, { ...nextTag, storageFrame: undefined });
+      }
       if (!swipeEqual_ACU(before.checkpoint, next.checkpoint)) return false;
       if (before.logEntries.length + 1 !== next.logEntries.length || !swipeEqual_ACU(before.logEntries, next.logEntries.slice(0, -1))) return false;
       const last = next.logEntries[next.logEntries.length - 1];
       if (last.entryId === before.logEntries[before.logEntries.length - 1]?.entryId) return false;
-      if (last.ownerMessageIndex !== undefined) return true;
-      // 普通行追加只接受当前候选已保存的帧；除日志及随之推进的 head 外不允许任何变更。
-      return swipeEqual_ACU(activeEntry?.frames[m]?.storageFrame, before)
+      const tagMatchesExceptFrameFields = (omitFrameFields: readonly (keyof SwipeTag_ACU['storageFrame'])[]) => {
+        const project = (tag: SwipeTag_ACU) => {
+          const frameCopy: Record<string, unknown> = { ...tag.storageFrame };
+          for (const field of omitFrameFields) delete frameCopy[field];
+          return { ...tag, storageFrame: frameCopy };
+        };
+        return swipeEqual_ACU(project(beforeTag), project(nextTag));
+      };
+      if (last.ownerMessageIndex !== undefined) {
+        // 新增更正：除本次更正日志、head 及同一次提交推进的追平/补列进度外，其余帧字段与顶层字段均不得变化。
+        const refillProgressValid = swipeEqual_ACU(before.manualRefillProgress, next.manualRefillProgress)
+          || (next.manualRefillProgress?.kind === 'manual_refill'
+            && next.manualRefillProgress.completedUntilMessageIndex === last.ownerMessageIndex);
+        const columnProgressValid = (() => {
+          if (swipeEqual_ACU(before.newColumnProgress, next.newColumnProgress)) return true;
+          if (!next.newColumnProgress) return false;
+          const beforeMap = before.newColumnProgress ?? {};
+          if (Object.keys(beforeMap).some(key => !Object.prototype.hasOwnProperty.call(next.newColumnProgress, key))) return false;
+          return Object.entries(next.newColumnProgress).every(([key, nextCols]) => {
+            const prevCols = beforeMap[key] ?? before.checkpoint?.scheduleSummary?.[key]?.newColumns;
+            if (!Array.isArray(prevCols) || !Array.isArray(nextCols) || prevCols.length !== nextCols.length) return false;
+            return nextCols.every((curr, index) => {
+              const prev = prevCols[index];
+              return curr.header === prev.header
+                && curr.addedAiFloor === prev.addedAiFloor
+                && curr.targetAiFloor === prev.targetAiFloor
+                && curr.completedAiFloor >= prev.completedAiFloor
+                && curr.completedAiFloor <= prev.targetAiFloor
+                && curr.completedAiFloor <= Math.max(prev.completedAiFloor, last.aiFloor)
+                && !(curr.autoPending && !prev.autoPending);
+            });
+          });
+        })();
+        return refillProgressValid
+          && columnProgressValid
+          && tagMatchesExceptFrameFields(['headRevision', 'logEntries', 'manualRefillProgress', 'newColumnProgress']);
+      }
+      // 普通行追加只接受当前候选已保存的帧；除 storageFrame 的日志及随之推进的 head 外，整个 tag 不允许任何变更。
+      return swipeTagsEqualIgnoringVectorMirror_ACU(activeEntry?.frames[m], beforeTag)
         && !!last.operations?.length
         && last.operations.every(op => op.kind === 'row_upsert' || op.kind === 'row_delete')
-        && swipeEqual_ACU(before, { ...next, headRevision: before.headRevision, logEntries: before.logEntries })
-        && swipeEqual_ACU(
-          readIsolatedTagData_ACU(beforeChat[m], isolationKey)?.manualRefillSessionV1,
-          afterTag?.manualRefillSessionV1,
-        );
+        && tagMatchesExceptFrameFields(['headRevision', 'logEntries']);
     };
 
     const flightSyncValid = !afterFlight.enabled

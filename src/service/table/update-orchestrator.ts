@@ -3060,10 +3060,26 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         }
         const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
         if (options.useHistoricalBoundedSql && !options.chatView && !options.isImportMode) {
-            const reloadResult = await reloadStorageProvider();
-            if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
-                const reloadReason = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '存储运行时重载失败或已降级';
-                logError_ACU(`[TableUpdate] 早期楼层 SQL 提交后同步 live SQLite 失败或降级：${reloadReason}`, reloadResult);
+            let reloadFailure: string | null = null;
+            try {
+                const reloadResult = await reloadStorageProvider();
+                if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+                    reloadFailure = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '存储运行时重载失败或已降级';
+                    logError_ACU(`[TableUpdate] 早期楼层 SQL 提交后同步 live SQLite 失败或降级：${reloadFailure}`, reloadResult);
+                }
+            } catch (reloadError) {
+                reloadFailure = reloadError instanceof Error ? reloadError.message : String(reloadError);
+                logError_ACU(`[TableUpdate] 早期楼层 SQL 提交后同步 live SQLite 失败：${reloadFailure}`, reloadError);
+                if (!commitResult.saved || !options.manualRefillSessionV1) throw reloadError;
+            }
+            if (reloadFailure && commitResult.saved && options.manualRefillSessionV1) {
+                return {
+                    success: false,
+                    modifiedKeys: commitResult.value.modifiedKeys,
+                    sessionPersisted: true,
+                    errorCategory: 'infrastructure',
+                    error: `数据已保存到聊天，但运行时刷新失败：${reloadFailure}`,
+                };
             }
         }
         if (!options.chatView && !options.isImportMode && options.syncAfterCommit !== false && commitResult.tableData) {
