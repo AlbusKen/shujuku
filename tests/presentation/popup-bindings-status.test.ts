@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
   storageMode: 'native' as 'native' | 'sqlite',
+  charCardPrompt: [{ role: 'system', content: '我的提示词' }],
   checkedRadio: 'native' as 'native' | 'sqlite',
   changeHandler: null as null | ((this: any) => Promise<void>),
   switchResult: {
@@ -23,7 +24,8 @@ const state = vi.hoisted(() => ({
 
 const {
   mockShowToastr,
-  mockSetStorageMode,
+  mockSaveSettings,
+  pendingError,
   mockSwitchStorageMode,
   emptyJq,
 } = vi.hoisted(() => {
@@ -40,10 +42,8 @@ const {
   emptyJq.find.mockReturnValue(emptyJq);
   return {
     mockShowToastr: vi.fn(),
-    mockSetStorageMode: vi.fn((mode: 'native' | 'sqlite') => {
-      state.storageMode = mode;
-      return { ok: true, code: 'ok', changed: true };
-    }),
+    mockSaveSettings: vi.fn((_mode: string) => ({ saved: true })),
+    pendingError: vi.fn<() => string | undefined>(),
     mockSwitchStorageMode: vi.fn(async () => state.switchResult),
     emptyJq,
   };
@@ -78,7 +78,7 @@ vi.mock('../../src/presentation/dom-utils', () => ({
   })),
 }));
 vi.mock('../../src/service/runtime/state-manager', () => ({
-  settings_ACU: {},
+  settings_ACU: state,
 }));
 vi.mock('../../src/presentation/state/ui-refs', () => ({
   $popupInstance_ACU: {
@@ -117,9 +117,11 @@ vi.mock('../../src/presentation/triggers/settings-ui-sync', () => ({
   saveTableMaxRetries_ACU: vi.fn(),
   saveUpdateBatchSize_ACU: vi.fn(),
 }));
-vi.mock('../../src/service/settings/settings-write-service', () => ({
-  setStorageMode_ACU: mockSetStorageMode,
-  setAutoUpdateEnabled_ACU: vi.fn(),
+vi.mock('../../src/service/settings/settings-service', () => ({
+  saveSettings_ACU: () => mockSaveSettings(state.storageMode),
+}));
+vi.mock('../../src/service/ai/prompt-builder/table-fill-tools', () => ({
+  buildTableFillDefaultPromptSegments_ACU: () => [{ role: 'system', content: '默认提示词' }],
 }));
 vi.mock('../../src/presentation/triggers/update-process', () => ({ handleManualUpdate_ACU: vi.fn() }));
 vi.mock('../../src/presentation/components/table-selector', () => ({
@@ -132,6 +134,7 @@ vi.mock('../../src/presentation/components/plot-editors', () => ({
 }));
 vi.mock('../../src/service/table/table-storage-strategy', () => ({
   switchStorageMode: mockSwitchStorageMode,
+  pendingRuntimeReloadError_ACU: pendingError,
   getCurrentProviderMode: vi.fn(() => 'native'),
 }));
 vi.mock('../../src/service/table/storage-mode', () => ({
@@ -144,6 +147,7 @@ describe('R2A 问题4：popup-bindings-status 存储模式切换', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     state.storageMode = 'native';
+    state.charCardPrompt = [{ role: 'system', content: '我的提示词' }];
     state.checkedRadio = 'native';
     state.changeHandler = null;
     state.switchResult = {
@@ -165,9 +169,64 @@ describe('R2A 问题4：popup-bindings-status 存储模式切换', () => {
 
     expect(state.storageMode).toBe('native');
     expect(state.checkedRadio).toBe('native');
-    expect(mockSetStorageMode.mock.calls.map(c => c[0])).toEqual(['sqlite', 'native']);
+    expect(mockSaveSettings.mock.calls.map(c => c[0])).toEqual(['sqlite', 'native']);
     expect(mockShowToastr.mock.calls.some(c => c[0] === 'success')).toBe(false);
     expect(mockShowToastr.mock.calls.some(c => c[0] === 'warning')).toBe(true);
     expect(mockShowToastr.mock.calls.every(c => !String(c[1]).includes('终止'))).toBe(true);
+  });
+
+  it.each(['拒切', '抛错'])('R7 %s 时运行时已切换，设置、radio、提示同步到原生模式', async reason => {
+    state.storageMode = 'sqlite';
+    if (reason === '抛错') mockSwitchStorageMode.mockRejectedValueOnce(new Error('加载失败'));
+    await bindStatusEvents_ACU();
+    await state.changeHandler!.call({ value: 'native' });
+    expect(mockSaveSettings.mock.calls.map(c => c[0])).toEqual(['native', 'native']);
+    expect(state.storageMode).toBe('native');
+    expect(state.checkedRadio).toBe('native');
+    expect(state.charCardPrompt).toEqual([{ role: 'system', content: '默认提示词' }]);
+    expect(mockShowToastr).toHaveBeenCalledWith(reason === '抛错' ? 'error' : 'warning', expect.stringContaining('原生模式'));
+  });
+
+  it('R7 SQLite 加载失败时只提示一次已回退', async () => {
+    mockSwitchStorageMode.mockRejectedValueOnce(new Error('SQLite 模式切换失败: 加载失败。已自动回退到原生模式。'));
+    await bindStatusEvents_ACU();
+    await state.changeHandler!.call({ value: 'sqlite' });
+    const message = mockShowToastr.mock.calls.find(c => c[0] === 'error')?.[1];
+    expect(message).toContain('已回退到原生模式');
+    expect(message.match(/回退/g)).toHaveLength(1);
+    expect(message).not.toContain('。。');
+  });
+
+  it('R6 pending 拒切时恢复 radio，不写设置也不切换', async () => {
+    state.storageMode = 'sqlite';
+    pendingError.mockReturnValueOnce('存在未落盘改动');
+    await bindStatusEvents_ACU();
+    state.checkedRadio = 'native';
+    await state.changeHandler!.call({ value: 'native' });
+    expect(mockSaveSettings).not.toHaveBeenCalled();
+    expect(mockSwitchStorageMode).not.toHaveBeenCalled();
+    expect(state.storageMode).toBe('sqlite');
+    expect(state.checkedRadio).toBe('sqlite');
+    expect(state.charCardPrompt).toEqual([{ role: 'system', content: '我的提示词' }]);
+    expect(mockShowToastr).toHaveBeenCalledWith('warning', '存在未落盘改动');
+  });
+
+  it.each(['拒切', '拒切且回滚保存失败', '异常且回滚保存失败', '回滚保存抛错'])('R6 %s：保留模式和自定义提示词', async reason => {
+    const custom = structuredClone(state.charCardPrompt);
+    if (reason.startsWith('异常')) mockSwitchStorageMode.mockRejectedValueOnce(new Error('switch failed'));
+    if (reason !== '拒切') {
+      mockSaveSettings.mockReturnValueOnce({ saved: true }).mockImplementationOnce(() => {
+        if (reason === '回滚保存抛错') throw new Error('save failed');
+        return { saved: false };
+      });
+    }
+    await bindStatusEvents_ACU();
+    state.checkedRadio = 'sqlite';
+    await state.changeHandler!.call({ value: 'sqlite' });
+    expect(mockSaveSettings.mock.calls.map(c => c[0])).toEqual(['sqlite', 'native']);
+    expect(state.storageMode).toBe(state.switchResult.activeMode);
+    expect(state.checkedRadio).toBe(state.switchResult.activeMode);
+    expect(state.charCardPrompt).toEqual(custom);
+    if (reason !== '拒切') expect(mockShowToastr).toHaveBeenCalledWith('error', expect.stringMatching(/原生.*设置保存失败.*重试保存设置/));
   });
 });

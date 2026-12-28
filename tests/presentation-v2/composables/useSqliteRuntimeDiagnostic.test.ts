@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 function mockDeps(options: {
   sqlite?: boolean;
-  result?: { ok: boolean; degraded: boolean };
+  result?: { ok: boolean; degraded: boolean; error?: string };
   error?: Error;
 }) {
   const health = {
@@ -17,7 +17,7 @@ function mockDeps(options: {
     error: 'token=secret; ddl=private',
   } as any;
   const getHealth = vi.fn(() => ({ ...health }));
-  const reload = vi.fn(async () => {
+  const reload = vi.fn(async (_options?: { confirmDiscard?: () => Promise<boolean> }) => {
     if (options.error) throw options.error;
     health.loadToken += 1;
     return { source: 'merged', ...(options.result ?? { ok: true, degraded: false }) };
@@ -81,6 +81,28 @@ describe('useSqliteRuntimeDiagnostic', () => {
     expect(flow.busy.value).toBe(false);
     expect(flow.health.value.loadToken).toBe(2);
     expect(toast.items.at(-1)).toMatchObject({ kind });
+    unmount();
+  });
+
+  it('重载被未保存改动阻止，提示重试保存或刷新页面放弃', async () => {
+    const error = '存在未落盘改动，请先重试保存，或刷新页面放弃未保存的改动。';
+    mockDeps({ result: { ok: false, degraded: false, error } });
+    const { flow, toast, unmount } = await mountFlow();
+    await flow.reload();
+    expect(toast.items.at(-1)).toMatchObject({ kind: 'error', text: error });
+    unmount();
+  });
+
+  it('未保存时使用既有确认框明确告知会丢弃改动，等待确认', async () => {
+    const deps = mockDeps({});
+    const { flow, unmount } = await mountFlow();
+    const { useDialogStore } = await import('../../../src/presentation-v2/stores/dialog-store');
+    const confirm = vi.spyOn(useDialogStore(), 'confirm').mockResolvedValue(false);
+    await flow.reload();
+    const ask = deps.reload.mock.calls[0][0]?.confirmDiscard;
+    expect(ask).toBeTypeOf('function');
+    expect(await ask!()).toBe(false);
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('会丢弃未保存') }));
     unmount();
   });
 

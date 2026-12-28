@@ -1,3 +1,4 @@
+import { captureChatOperationScope_ACU } from '../../../src/service/runtime/chat-operation-scope';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildRuntimeOnlyPendingScopeKey_ACU,
@@ -39,7 +40,7 @@ describe('runtime-only-pending-state', () => {
   it('按 scope 隔离登记，多次登记合并且去重', () => {
     markRuntimeOnlyPendingSheets_ACU(scopeA, { all: false, sheetKeys: ['sheet_b', 'sheet_a'] });
     markRuntimeOnlyPendingSheets_ACU(scopeA, { all: false, sheetKeys: ['sheet_a', 'not_a_sheet'] });
-    expect(readRuntimeOnlyPendingSheets_ACU(scopeA)).toEqual({ all: false, sheetKeys: ['sheet_a', 'sheet_b'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(scopeA)).toEqual({ scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_a', 'sheet_b'] });
     expect(readRuntimeOnlyPendingSheets_ACU(scopeB)).toBeNull();
     expect(hasRuntimeOnlyPendingSheets_ACU(scopeA)).toBe(true);
     expect(hasRuntimeOnlyPendingSheets_ACU(scopeB)).toBe(false);
@@ -48,7 +49,7 @@ describe('runtime-only-pending-state', () => {
   it('all 登记一旦出现就保持为 all', () => {
     markRuntimeOnlyPendingSheets_ACU(scopeA, { all: true, sheetKeys: [] });
     markRuntimeOnlyPendingSheets_ACU(scopeA, { all: false, sheetKeys: ['sheet_a'] });
-    expect(readRuntimeOnlyPendingSheets_ACU(scopeA)).toEqual({ all: true, sheetKeys: ['sheet_a'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(scopeA)).toEqual({ scope: captureChatOperationScope_ACU(), all: true, sheetKeys: ['sheet_a'] });
   });
 
   it('clear 只清指定 scope；不传 scope 清空全部', () => {
@@ -56,7 +57,7 @@ describe('runtime-only-pending-state', () => {
     markRuntimeOnlyPendingSheets_ACU(scopeB, { all: false, sheetKeys: ['sheet_b'] });
     clearRuntimeOnlyPendingSheets_ACU(scopeA);
     expect(readRuntimeOnlyPendingSheets_ACU(scopeA)).toBeNull();
-    expect(readRuntimeOnlyPendingSheets_ACU(scopeB)).toEqual({ all: false, sheetKeys: ['sheet_b'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(scopeB)).toEqual({ scope: captureChatOperationScope_ACU(undefined, 'tag'), all: false, sheetKeys: ['sheet_b'] });
     clearRuntimeOnlyPendingSheets_ACU();
     expect(readRuntimeOnlyPendingSheets_ACU(scopeB)).toBeNull();
   });

@@ -9,7 +9,7 @@ import { ensureStorageProviderReady_ACU, getStorageProvider, getStorageRuntimeHe
 import { isSqliteMode } from '../../../service/table/storage-mode';
 import { resolvePhysicalTableNames_ACU } from '../../../shared/sheet-identity';
 import { runSqliteRuntimeMutationCommit_ACU, runTableUpdateCommit_ACU } from '../../../service/table/table-update-commit';
-import { buildSqlSheetBatchOperations_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
+import { extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements } from '../../../service/table/sql-table-service';
 import type { TableWriteConflictUnitV2_ACU } from '../../../service/table/storage-frame-v2-types';
 import type { SqlMutationResult, SqlQueryResult } from '../../../shared/table-storage-provider';
 import { buildSheetColumnAliasMap_ACU, buildSheetTableAliasMap_ACU, type ReadQueryResolveResult_ACU } from '../../../shared/sql-read-resolver';
@@ -652,17 +652,16 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     trackingSheetKeys: args.trackingSheetKeys === undefined ? [] : args.trackingSheetKeys,
                     trackAsUpdate: false,
                     skipChatSave: args.skipChatSave,
-                }, async ({ workingData }) => {
+                }, async ({ workingData, bindSqlWriteProvider }) => {
                     const provider = await ensureStorageProviderReady_ACU();
-                    const runtimeData = (workingData || currentJsonTableData_ACU) as any;
-                    const runtimeStatements = rebindSqlMutationIdentifiers_ACU(
-                        splitSqlStatements(String(args.sql || '').replace(/<!--|-->/g, '').trim()),
-                        runtimeData,
-                    );
+                    bindSqlWriteProvider(provider);
+                    // 真正执行批次的 provider 负责统一分句和重绑；仅旧同步接口需要调用方提供分句。
+                    const runtimeStatements = provider.applyEditsBatchRecoverable_ACU
+                        ? [args.sql]
+                        : rebindSqlMutationIdentifiers_ACU(splitSqlStatements(args.sql), (workingData || currentJsonTableData_ACU) as any);
+                    const recoveryOptions = { expectedIsolationKey: getCurrentIsolationKey_ACU() };
                     const batchResult = typeof provider.applyEditsBatchRecoverable_ACU === 'function'
-                        ? await provider.applyEditsBatchRecoverable_ACU(runtimeStatements, 'raw_sql_api', undefined, {
-                            expectedIsolationKey: getCurrentIsolationKey_ACU(),
-                        })
+                        ? await provider.applyEditsBatchRecoverable_ACU(runtimeStatements, 'raw_sql_api', undefined, recoveryOptions)
                         : typeof provider.applyEditsBatch === 'function'
                             ? provider.applyEditsBatch(runtimeStatements, 'raw_sql_api')
                             // 保留语句边界，避免可选 batch 能力缺失时将多条 SQL 拼成非法单句。
@@ -670,29 +669,13 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     if (!batchResult.success) {
                         return { success: false, error: batchResult.error || 'executeSqlBatch failed' };
                     }
-                    // 优先消费可恢复批量写入原子导出的最新 tableData，避免用旧 canonical 视图冒充写入结果。
-                    const tableData = batchResult.tableData
-                        ?? (typeof provider.getCurrentDataStrict_ACU === 'function'
-                            ? provider.getCurrentDataStrict_ACU()
-                            : provider.getCurrentData());
-                    if (!tableData) {
-                        return { success: false, error: 'SQLite runtime data export failed' };
-                    }
-                    const operationBuild = buildSqlSheetBatchOperations_ACU(
-                        runtimeStatements,
-                        tableData as any,
-                        {
-                            fallbackTargetSheetKeys: args.targetSheetKeys || undefined,
-                            allowSingleTargetFallback: true,
-                            keepLegacyForUnclassified: true,
-                            reason: 'manual_crud',
-                        },
-                    );
+                    const { tableData = provider.getCurrentDataStrict_ACU?.(), operations } = batchResult;
+                    if (!tableData || !operations) throw new Error('SQLite provider 未返回本次写入结果。');
                     return {
                         success: true,
-                        tableData: tableData as any,
+                        tableData,
                         mutationResult: { changes: batchResult.appliedEdits, errors: [] },
-                        persist: { operations: operationBuild.operations },
+                        persist: { operations },
                         value: {
                             success: true,
                             modifiedKeys: batchResult.modifiedKeys,

@@ -31,6 +31,7 @@ function mockSqlConsoleDeps(opts: {
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({
     isStorageRuntimeReadyForSyncRead_ACU: () => true,
     getStorageProvider,
+    getActiveStorageProvider: getStorageProvider,
     ensureStorageProviderReady_ACU: ensureStorageProviderReady,
   }));
   vi.doMock('../../../src/service/runtime/state-manager', () => ({

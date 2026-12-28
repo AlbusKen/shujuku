@@ -2,6 +2,7 @@
  * 复现：开局前端脚本在只有 AI 首楼的新聊天里通过 CRUD API 写行（SQLite 模式）。
  * 不 mock persist / replay / SQLite runtime，检查写入后聊天帧与填表基底是否包含这些行。
  */
+import { captureChatOperationScope_ACU } from '../../../src/service/runtime/chat-operation-scope';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -83,6 +84,7 @@ vi.mock('../../../src/service/table/table-storage-strategy', async importOrigina
     ensureStorageProviderReady_ACU: vi.fn(async () => mocks.provider),
     getStorageProvider: vi.fn(() => mocks.provider),
     getActiveStorageProvider: vi.fn(() => mocks.provider),
+    isSqliteRuntimeReadyForCurrentChat_ACU: vi.fn((chat, key) => chat === mocks.chat && key === '' && mocks.provider.isReady()),
     reloadStorageProvider: vi.fn(async () => ({ ok: true })),
   };
 });
@@ -174,7 +176,7 @@ describe('前端 CRUD 写入的真实持久化链路', () => {
     // 用户看到的现象：数据库里有行、楼层帧里没有对应数据。
     expect(readIsolatedTagData_ACU(mocks.chat[0], '')).toBeNull();
     expect(mocks.provider.getCurrentData().sheet_tong_shi.content).toHaveLength(3);
-    expect(readRuntimeOnlyPendingSheets_ACU(pendingScope())).toEqual({ all: false, sheetKeys: ['sheet_tong_shi'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(pendingScope())).toEqual({ scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_tong_shi'] });
 
     const flush = await flushRuntimeOnlyPendingChanges_ACU('processUpdatesBatch');
     expect(flush).toMatchObject({ flushed: true, sheetKeys: ['sheet_tong_shi'], messageIndex: 0 });
@@ -197,7 +199,7 @@ describe('前端 CRUD 写入的真实持久化链路', () => {
     // 先用一次普通写入建立 init checkpoint，之后的 skipChatSave 行就不能再靠「首次 checkpoint 全量快照」顺带落盘。
     expect((await frontendInsertRow('金城理奈', '10')).success).toBe(true);
     expect((await frontendInsertRow('黑泽刹那', '15', { skipChatSave: true })).success).toBe(true);
-    expect(readRuntimeOnlyPendingSheets_ACU(pendingScope())).toEqual({ all: false, sheetKeys: ['sheet_tong_shi'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(pendingScope())).toEqual({ scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_tong_shi'] });
 
     const persisted = await frontendInsertRow('星野桃', '20');
     expect(persisted.success).toBe(true);

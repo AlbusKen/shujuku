@@ -9,8 +9,10 @@
  *
  * 本模块按 (chatKey, isolationKey) 登记「哪些表有未落盘的运行时变更」；
  * 真正的落盘由 runtime-only-pending-flush 在下一次普通持久化写入 / 填表开始前完成。
- * 这里刻意不依赖任何 service 模块，避免与提交模型形成循环导入。
+ * 登记时捕获宿主聊天身份，不保存表内容。
  */
+
+import { captureChatOperationScope_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 
 export type RuntimeOnlyPendingScope_ACU = {
   chatKey?: string | null;
@@ -18,12 +20,14 @@ export type RuntimeOnlyPendingScope_ACU = {
 };
 
 export type RuntimeOnlyPendingSnapshot_ACU = {
+  scope: ChatOperationScopeSnapshot_ACU;
   /** true 表示曾有 kind:'all' 的写入，需按当前运行时全部表处理。 */
   all: boolean;
   sheetKeys: string[];
 };
 
 type PendingState_ACU = {
+  scope: ChatOperationScopeSnapshot_ACU;
   all: boolean;
   sheetKeys: Set<string>;
 };
@@ -75,7 +79,11 @@ export function markRuntimeOnlyPendingSheets_ACU(
   pending: { all: boolean; sheetKeys: readonly string[] },
 ): void {
   const scopeKey = buildRuntimeOnlyPendingScopeKey_ACU(scope);
-  const state = pendingByScope_ACU.get(scopeKey) || { all: false, sheetKeys: new Set<string>() };
+  const state = pendingByScope_ACU.get(scopeKey) ?? {
+    scope: captureChatOperationScope_ACU(undefined, scope.isolationKey ?? undefined),
+    all: false,
+    sheetKeys: new Set<string>(),
+  };
   if (pending.all) state.all = true;
   for (const sheetKey of pending.sheetKeys) {
     if (typeof sheetKey === 'string' && sheetKey.startsWith('sheet_')) state.sheetKeys.add(sheetKey);
@@ -86,7 +94,7 @@ export function markRuntimeOnlyPendingSheets_ACU(
 export function readRuntimeOnlyPendingSheets_ACU(scope: RuntimeOnlyPendingScope_ACU): RuntimeOnlyPendingSnapshot_ACU | null {
   const state = pendingByScope_ACU.get(buildRuntimeOnlyPendingScopeKey_ACU(scope));
   if (!state || (!state.all && state.sheetKeys.size === 0)) return null;
-  return { all: state.all, sheetKeys: [...state.sheetKeys].sort() };
+  return { scope: state.scope, all: state.all, sheetKeys: [...state.sheetKeys].sort() };
 }
 
 export function hasRuntimeOnlyPendingSheets_ACU(scope: RuntimeOnlyPendingScope_ACU): boolean {

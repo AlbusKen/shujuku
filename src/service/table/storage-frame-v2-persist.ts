@@ -4675,6 +4675,7 @@ async function persistTableMutationLogV2Core_ACU(
   const previousMessageState = [...replacementIsolatedDataByMessageIndex.keys()].map(messageIndex => {
     const message = chat[messageIndex];
     return {
+      message,
       messageIndex,
       hadIsolatedData: Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData'),
       isolatedData: message.TavernDB_ACU_IsolatedData,
@@ -4777,19 +4778,27 @@ async function persistTableMutationLogV2Core_ACU(
     // 本次保存与帧复核均通过：保存前截取的最新回放快照改记到新代次（未替换的帧仍逐帧校验）。
     absorbOwnTableSave_ACU(generationBeforeSave);
   } catch (error) {
-    // 正文与对象引用不参与校验；外部私有写入或聊天切换后不能用旧快照补偿。
-    if (findReadbackConflict() !== null || previousMessageState.some(state => JSON.stringify(state.isolatedData) !== state.isolatedContent)) {
-      throw error;
-    }
-    materialCheckpointSync?.rollback();
+    // 同一聊天可重建楼层对象；发生冲突时只撤销原对象上仍属于本次写入的字段，绝不按下标写新聊天。
+    if (previousMessageState.some(state => JSON.stringify(state.isolatedData) !== state.isolatedContent)) throw error;
+    const conflict = findReadbackConflict() !== null;
+    if (!conflict) materialCheckpointSync?.rollback();
     for (const state of previousMessageState) {
-      const message = chat[state.messageIndex];
-      if (state.hadIsolatedData) message.TavernDB_ACU_IsolatedData = state.isolatedData;
-      else delete message.TavernDB_ACU_IsolatedData;
-      if (state.hadIdentity) message.TavernDB_ACU_Identity = state.identity;
-      else delete message.TavernDB_ACU_Identity;
+      const message = conflict ? state.message : chat[state.messageIndex];
+      const stillStaged = (key: string) => !conflict || stagedFields.some(field =>
+        field.index === state.messageIndex && field.key === key
+        && field.existed === Object.prototype.hasOwnProperty.call(message, key)
+        && field.content === JSON.stringify(message[key]));
+      if ((!conflict || message.TavernDB_ACU_IsolatedData === replacementIsolatedDataByMessageIndex.get(state.messageIndex))
+        && stillStaged('TavernDB_ACU_IsolatedData')) {
+        if (state.hadIsolatedData) message.TavernDB_ACU_IsolatedData = state.isolatedData;
+        else delete message.TavernDB_ACU_IsolatedData;
+      }
+      if (state.messageIndex === target.index && stillStaged('TavernDB_ACU_Identity')) {
+        if (state.hadIdentity) message.TavernDB_ACU_Identity = state.identity;
+        else delete message.TavernDB_ACU_Identity;
+      }
     }
-    rollbackSwipePatches?.();
+    if (!conflict) rollbackSwipePatches?.();
     throw error;
   }
   return { saved: true, messageIndex: target.index, entry };

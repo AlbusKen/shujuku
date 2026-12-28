@@ -34,7 +34,9 @@ vi.mock('../../../src/service/table/storage-mode', () => ({
 import {
   resetAllPromptsToDefault_ACU,
   resetMergeSummaryPrompt_ACU,
+  rollbackStorageMode_ACU,
   setUpdateNumberFields_ACU,
+  snapshotSettingsFields_ACU,
 } from '../../../src/service/settings/settings-write-service';
 import {
   DEFAULT_MERGE_SUMMARY_PROMPT_ACU,
@@ -54,6 +56,42 @@ beforeEach(() => {
   mockSettings.importSplitSize = 10000;
   mockSaveSettings.mockReset();
   mockSaveSettings.mockReturnValue({ saved: true, storageType: 'tavern' });
+});
+
+describe('R7 rollbackStorageMode_ACU', () => {
+  it('运行时仍在原模式，恢复提示词快照再保存', () => {
+    const before = snapshotSettingsFields_ACU(['storageMode', 'charCardPrompt']);
+    mockSettings.storageMode = 'sqlite';
+    mockSettings.charCardPrompt[0].content = '替换后的提示词';
+    const result = rollbackStorageMode_ACU(before, 'native');
+    expect(result.ok).toBe(true);
+    expect(mockSaveSettings).toHaveBeenCalledOnce();
+    expect(mockSettings.storageMode).toBe('native');
+    expect(mockSettings.charCardPrompt).toEqual([{ role: 'USER', content: 'custom-prompt', mainSlot: 'A' }]);
+    expect(result.message).toContain('原生模式');
+  });
+
+  it('运行时已经切换且设置一致，保存失败也保留新提示词', () => {
+    const before = snapshotSettingsFields_ACU(['storageMode', 'charCardPrompt']);
+    mockSettings.storageMode = 'sqlite';
+    const prompt = [{ role: 'USER', content: 'SQL 提示词' }];
+    mockSettings.charCardPrompt = prompt;
+    mockSaveSettings.mockReturnValueOnce({ saved: false, storageType: 'memory' });
+    const result = rollbackStorageMode_ACU(before, 'sqlite');
+    expect(result.ok).toBe(false);
+    expect(mockSettings.storageMode).toBe('sqlite');
+    expect(mockSettings.charCardPrompt).toBe(prompt);
+    expect(result.message).toMatch(/SQLite.*重试保存设置/);
+  });
+
+  it('运行时已切换但设置不同，保存对应模式的默认提示词', () => {
+    const before = snapshotSettingsFields_ACU(['storageMode', 'charCardPrompt']);
+    const result = rollbackStorageMode_ACU(before, 'sqlite');
+    expect(result.ok).toBe(true);
+    expect(mockSaveSettings).toHaveBeenCalledOnce();
+    expect(mockSettings.storageMode).toBe('sqlite');
+    expect(mockSettings.charCardPrompt).toEqual(expectedTableFillDefault_ACU(true));
+  });
 });
 
 describe('resetAllPromptsToDefault_ACU', () => {

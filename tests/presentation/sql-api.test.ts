@@ -1,3 +1,4 @@
+import { buildSqlRowChanges_ACU } from '../../src/service/table/sql-table-service';
 /**
  * tests/presentation/sql-api.test.ts
  * 原生 SQL 对外 API 单元测试
@@ -183,14 +184,16 @@ describe('createSqlApi', () => {
     mocks.applyEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'], appliedEdits: 2 });
     mocks.saveToChat.mockResolvedValue({ saved: true, messageIndex: 3 });
     mocks.persistTablesToChatMessage.mockResolvedValue({ saved: true, messageIndex: 3 });
-    mocks.getCurrentData.mockReturnValue({ mate: { type: 'acu', version: 1 }, sheet_0: { name: 'T', content: [['row_id'], ['1']] } });
+    mocks.getCurrentData.mockReturnValue({ mate: { type: 'acu', version: 1 }, sheet_0: { name: 'T', content: [['row_id'], ['1'], ['2']] } });
+    const operations = () => buildSqlRowChanges_ACU(mockCurrentJsonTableData, mockCurrentJsonTableData, mocks.getCurrentData() as any, 'manual_crud').operations;
     mocks.ensureStorageProviderReady.mockResolvedValue({
       executeQuery: mocks.executeQuery,
-      executeMutation: mocks.executeMutation,
+      executeMutation: (...args: any[]) => ({ ...Reflect.apply(mocks.executeMutation, null, args), operations: operations() }),
       applyEdits: mocks.applyEdits,
-      applyEditsBatch: mocks.applyEditsBatch,
+      applyEditsBatch: (...args: any[]) => ({ ...Reflect.apply(mocks.applyEditsBatch, null, args), operations: operations() }),
       saveToChat: mocks.saveToChat,
       getCurrentData: mocks.getCurrentData,
+      getCurrentDataStrict_ACU: mocks.getCurrentData,
     });
     mocks.reloadStorageProvider.mockResolvedValue(undefined);
     mocks.getChatArray.mockReturnValue([]);
@@ -469,7 +472,7 @@ describe('createSqlApi', () => {
     }));
   });
 
-  it('executeSqlMutation 将唯一 DDL alias 重绑定为 runtime SQL，并记录 sql_sheet_batch', async () => {
+  it('executeSqlMutation 将唯一 DDL alias 重绑定为 runtime SQL，并记录执行后的行', async () => {
     mockCurrentJsonTableData = {
       mate: { type: 'acu', version: 1 },
       sheet_0: {
@@ -478,7 +481,7 @@ describe('createSqlApi', () => {
         content: [['row_id', 'name'], ['1', '旧值']],
       },
     };
-    mocks.getCurrentData.mockReturnValue(mockCurrentJsonTableData);
+    mocks.getCurrentData.mockReturnValue({ ...mockCurrentJsonTableData, sheet_0: { ...mockCurrentJsonTableData.sheet_0, content: [['row_id', 'name'], ['1', '旧值'], ['2', '铁剑']] } });
 
     const result = await api.executeSqlMutation('INSERT INTO inventory(name) VALUES (?)', ['铁剑']);
 
@@ -487,16 +490,14 @@ describe('createSqlApi', () => {
       source: 'raw_sql_mutation',
       targetSheetKeys: ['sheet_0'],
       trackingSheetKeys: [],
-      operations: [{
-        kind: 'sql_sheet_batch', sheetKey: 'sheet_0', tableName: 't',
-        statements: ['INSERT INTO t(name) VALUES (?)'], params: [['铁剑']], reason: 'manual_crud',
-      }],
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '铁剑'] }],
     }));
     expect(mocks.refreshMergedDataAndNotifyWithUI).toHaveBeenCalledWith({ skipNotify: false });
     expect(result).toEqual({ changes: 1, errors: [], saved: true, messageIndex: 3 });
   });
 
   it('executeSqlMutation 在同 scope 锁内执行 SQL 和分层写回', async () => {
+    mocks.getCurrentData.mockReturnValue({ ...mockCurrentJsonTableData, sheet_0: { name: 'inventory', content: [['row_id', 'name'], ['1', '钢剑']] } });
     await api.executeSqlMutation('UPDATE inventory SET name = ?', ['钢剑']);
 
     expect(mocks.runTableWriteTransaction).toHaveBeenCalledWith(expect.objectContaining({
@@ -588,9 +589,11 @@ describe('createSqlApi', () => {
     expect(saveOptions.assumeCommitLock).toBe(true);
   });
 
-  it('executeSqlBatch 执行并持久化 runtime SQL 与 physical tableName', async () => {
+  it('executeSqlBatch 执行 runtime SQL 并持久化最终行', async () => {
     const sql = "INSERT INTO T VALUES (1, 'a'); UPDATE T SET name = 'b' WHERE row_id = 1;";
 
+    mockCurrentJsonTableData.sheet_0.content = [['row_id', 'name']];
+    mocks.getCurrentData.mockReturnValue({ ...mockCurrentJsonTableData, sheet_0: { name: 'T', content: [['row_id', 'name'], ['1', 'b']] } });
     const result = await api.executeSqlBatch(sql);
 
     expect(mocks.applyEditsBatch).toHaveBeenCalledWith(["INSERT INTO t VALUES (1, 'a')", "UPDATE t SET name = 'b' WHERE row_id = 1"], 'raw_sql_api');
@@ -603,10 +606,7 @@ describe('createSqlApi', () => {
       source: 'raw_sql_batch',
       targetSheetKeys: ['sheet_0'],
       trackingSheetKeys: [],
-      operations: [{
-        kind: 'sql_sheet_batch', sheetKey: 'sheet_0', tableName: 't',
-        statements: ["INSERT INTO t VALUES (1, 'a')", "UPDATE t SET name = 'b' WHERE row_id = 1"], reason: 'manual_crud',
-      }],
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'b'] }],
     }));
     expect(mocks.refreshMergedDataAndNotifyWithUI).toHaveBeenCalledWith({ skipNotify: false });
     expect(result).toEqual({

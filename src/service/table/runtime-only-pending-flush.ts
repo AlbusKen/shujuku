@@ -7,14 +7,15 @@
  *   否则 AI 会把 runtime 里已有的行当作不存在重新 INSERT；
  * - 首楼 seed checkpoint 建立之前——seed 会重载运行时，未落盘的行会被直接丢弃。
  *
- * 做法：对登记的表，以当前运行时内容写一条 source:'system' 的 sheet_replace 增量到
- * 最新可追加的 AI 楼层；与聊天回放内容完全一致的表跳过（避免无意义的日志条目）。
+ * 对登记表按显示基底与聊天回放差分，表集合变化时写 data_replace，其余沿用行/表增量。
+ * 与聊天回放内容完全一致的表跳过（避免无意义的日志条目）。
  * 不推进 runtime revision（runtime 本身没有变化），不作为填表记录（不推进调度）。
  */
 
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
+import { chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { isSqliteMode } from './storage-mode';
@@ -44,15 +45,15 @@ function currentScope_ACU(): { chatKey: string; isolationKey: string } {
 async function readRuntimeSnapshot_ACU(): Promise<TableDataObject_ACU | null> {
   if (isSqliteMode()) {
     const provider = await ensureStorageProviderReady_ACU();
-    const data = provider.getCurrentData();
+    const data = provider.getSqlDisplayData_ACU ? provider.getSqlDisplayData_ACU() : provider.getCurrentData();
     return data ? cloneJson_ACU(data as TableDataObject_ACU) : null;
   }
   return currentJsonTableData_ACU ? cloneJson_ACU(currentJsonTableData_ACU as TableDataObject_ACU) : null;
 }
 
 function serializeSheetContent_ACU(sheet: unknown): string {
-  const content = (sheet as Sheet_ACU | null)?.content;
-  return JSON.stringify(Array.isArray(content) ? content : null);
+  const value = sheet as Sheet_ACU | undefined;
+  return JSON.stringify([value?.content, value?.sourceData?.ddl]);
 }
 
 /**
@@ -69,6 +70,7 @@ async function resolveDivergedSheetKeys_ACU(
   targetMessageIndex: number,
   runtimeData: TableDataObject_ACU,
   candidateSheetKeys: string[],
+  all: boolean,
 ): Promise<{ divergedSheetKeys: string[]; replayedData: Record<string, unknown> | null } | null> {
   try {
     const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
@@ -86,8 +88,11 @@ async function resolveDivergedSheetKeys_ACU(
     }
     const replayed = replay?.data as Record<string, unknown> | undefined;
     if (!replayed) return { divergedSheetKeys: candidateSheetKeys, replayedData: null };
+    const keys = all
+      ? [...new Set([...candidateSheetKeys, ...Object.keys(replayed).filter(key => key.startsWith('sheet_'))])]
+      : candidateSheetKeys;
     return {
-      divergedSheetKeys: candidateSheetKeys.filter(sheetKey => (
+      divergedSheetKeys: keys.filter(sheetKey => (
         serializeSheetContent_ACU(replayed[sheetKey]) !== serializeSheetContent_ACU((runtimeData as Record<string, unknown>)[sheetKey])
       )),
       replayedData: replayed,
@@ -103,6 +108,12 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
   const pending = readRuntimeOnlyPendingSheets_ACU(scope);
   if (!pending) return { flushed: false, sheetKeys: [] };
 
+  // CHAT_CHANGED 可能尚未更新内部 chatKey，写回或清除登记前以宿主当前聊天为准。
+  const wrongChat: RuntimeOnlyPendingFlushResult_ACU = {
+    flushed: false, sheetKeys: [], error: '当前聊天与未落盘改动所属聊天不一致，请切回原聊天后重试保存。',
+  };
+  if (!chatOperationScopeMatches_ACU(pending.scope)) return wrongChat;
+
   let runtimeData: TableDataObject_ACU | null;
   try {
     runtimeData = await readRuntimeSnapshot_ACU();
@@ -112,12 +123,13 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     return { flushed: false, sheetKeys: [], error: message };
   }
   if (!runtimeData) return { flushed: false, sheetKeys: [], error: 'runtime snapshot unavailable' };
+  if (!chatOperationScopeMatches_ACU(pending.scope)) return wrongChat;
 
   const runtimeSheetKeys = Object.keys(runtimeData).filter(key => key.startsWith('sheet_'));
   const candidateSheetKeys = pending.all
     ? runtimeSheetKeys
     : pending.sheetKeys.filter(sheetKey => runtimeSheetKeys.includes(sheetKey));
-  if (candidateSheetKeys.length === 0) {
+  if (!pending.all && candidateSheetKeys.length === 0) {
     // 登记的表已不在运行时（被删除/重载），没有可落盘的内容。
     clearRuntimeOnlyPendingSheets_ACU(scope);
     return { flushed: false, sheetKeys: [] };
@@ -129,7 +141,8 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     return { flushed: false, sheetKeys: [], error: 'no AI message to persist runtime-only changes' };
   }
 
-  const diverged = await resolveDivergedSheetKeys_ACU(chat, scope.isolationKey, targetMessageIndex, runtimeData, candidateSheetKeys);
+  const diverged = await resolveDivergedSheetKeys_ACU(chat, scope.isolationKey, targetMessageIndex, runtimeData, candidateSheetKeys, pending.all);
+  if (!chatOperationScopeMatches_ACU(pending.scope)) return wrongChat;
   if (diverged === null) {
     // 保留登记：历史修复完成后，下次提交或构建基底前的 flush 会重试。
     return { flushed: false, sheetKeys: [], error: '聊天历史仅可经兼容宽容回放读出（严格回放失败），已跳过 runtime-only 落盘；请通过手动追平或切换模板完成历史修复，或先到「数据管理」页导出原始数据帧备份。' };
@@ -141,18 +154,18 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     return { flushed: false, sheetKeys: [] };
   }
 
-  const operations: TableMutationOperationV2_ACU[] = buildIncrementalSheetOperationsFromDiff_ACU(
-    replayedData,
-    runtimeData,
-    divergedSheetKeys,
-    'system',
-  );
+  const replace = pending.all && divergedSheetKeys.some(key => !runtimeData[key] || !replayedData?.[key]);
+  const operations: TableMutationOperationV2_ACU[] = replace
+    ? [{ kind: 'data_replace', data: runtimeData, reason: 'system' }]
+    : buildIncrementalSheetOperationsFromDiff_ACU(replayedData, runtimeData, divergedSheetKeys, 'system');
   if (operations.length === 0) {
     clearRuntimeOnlyPendingSheets_ACU(scope);
     logDebug_ACU(`[RuntimeOnlyFlush] ${reason}: 差分结果为空，无需落盘（${divergedSheetKeys.join('、')}）。`);
     return { flushed: false, sheetKeys: [] };
   }
-  const writeSet = divergedSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
+  const writeSet = replace
+    ? [{ kind: 'all' as const }]
+    : divergedSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
 
   const commitResult = await runTableUpdateCommit_ACU<null>({
     source: 'system',
@@ -170,7 +183,7 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     trackingSheetKeys: [],
     trackAsUpdate: false,
     operations,
-    skipRuntimeOnlyPendingFlush: true,
+    pendingScope: pending.scope,
   }, () => ({
     success: true,
     value: null,

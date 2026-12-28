@@ -106,12 +106,12 @@ import {
     extractTableEditTagContent_ACU,
     isEmptyOrSqlCommentOnlyTableEdit_ACU,
     isSqlContent,
-    normalizeTableEditContent_ACU,
+    extractTableEditInner_ACU,
 } from '../ai/prompt-builder/table-edit-parser';
 import { buildGuidedBaseDataFromSheetGuide_ACU, clearChatSheetGuideDataForIsolationKey_ACU, getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
-import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
+import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, attachSqlScopeReservedRowIdsBySheetKey_ACU, SqlTableService, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, unwrapSqlText_ACU, SqliteWasmRecoveryAbortedError_ACU, SqliteWasmRecoveryBlockedError_ACU, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { isSqliteWasmCrashError_ACU } from '../../data/sqlite/sqlite-engine';
 import { hasMalformedV2FrameInChat_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, hasV2StateMutationsAfterMessageIndex_ACU, loadTableStateFromFramesV2Detailed_ACU, validateCurrentChatTableRecovery_ACU } from './storage-frame-v2-replay';
 import * as storageStrategyModule_ACU from './table-storage-strategy';
@@ -119,7 +119,7 @@ import { createDetachedSqlTableService_ACU, ensureStorageProviderReady_ACU, getS
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
 import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { captureTableRuntimeRevisionForWriteSet_ACU } from './table-write-transaction';
-import { runTableUpdateCommit_ACU, type TableUpdateCommitApplyResult_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
+import { runTableUpdateCommit_ACU, type TableUpdateCommitApplyContext_ACU, type TableUpdateCommitApplyResult_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
 import { flushRuntimeOnlyPendingChanges_ACU } from './runtime-only-pending-flush';
 import {
     buildV2RecoveryCommitOptions_ACU,
@@ -845,14 +845,6 @@ function captureRawSqlChatKey_ACU(): string {
         : String(currentChatFileIdentifier_ACU ?? '');
 }
 
-function isCapturedSqlScopeCurrent_ACU(expectedChatKey: string, expectedIsolationKey: string): boolean {
-    const currentChatKey = captureRawSqlChatKey_ACU();
-    const currentIsolationKey = typeof getCurrentIsolationKey_ACU === 'function'
-        ? String(getCurrentIsolationKey_ACU() ?? '')
-        : '';
-    return currentChatKey === expectedChatKey && currentIsolationKey === expectedIsolationKey;
-}
-
 function classifySqlApplyCatchError_ACU(error: unknown): TableUpdateCommitErrorCategory_ACU {
     if (error instanceof SqliteWasmRecoveryAbortedError_ACU || error instanceof SqliteWasmRecoveryBlockedError_ACU) {
         return 'precondition';
@@ -1378,28 +1370,6 @@ function hasSheetContentRows_ACU(sheet: any): boolean {
 }
 
 
-function buildSqlSheetBatchOperationsFromText_ACU(
-    sqlText: string,
-    tableData: Record<string, any>,
-    targetSheetKeys: string[] | null | undefined,
-): { success: true; operations: TableMutationOperationV2_ACU[] } | { success: false; error: string } {
-    const statements = normalizeSqlStatementsForRuntimeLog_ACU(sqlText);
-    if (statements.length === 0) return { success: true, operations: [] };
-    const buildResult = buildSqlSheetBatchOperations_ACU(statements, tableData as any, {
-        fallbackTargetSheetKeys: Array.isArray(targetSheetKeys) ? targetSheetKeys : [],
-        allowSingleTargetFallback: true,
-        keepLegacyForUnclassified: true,
-        reason: 'system',
-    });
-    if (buildResult.ambiguousStatements.length > 0) {
-        return { success: false, error: 'SQL 表身份存在歧义，拒绝生成可回放操作。' };
-    }
-    if (buildResult.unknownStatements.some(statement => extractTableNamesFromStatements([statement]).length > 0)) {
-        return { success: false, error: 'SQL 显式引用了未知表名，拒绝生成可回放操作。' };
-    }
-    return { success: true, operations: buildResult.operations };
-}
-
 function buildSheetReplaceOperationsFromData_ACU(
     afterData: Record<string, any> | null | undefined,
     sheetKeys: string[] | null | undefined,
@@ -1425,7 +1395,7 @@ function buildSheetReplaceOperationsFromData_ACU(
  * 编号只作用于本次会被持久化的表（scopeKeys）：编号变更必须随 afterData 一起落盘，
  * 否则 persist 的 replay === afterData 校验会失败或编号静默丢失。调用方须对返回的
  * 表键追加由 `buildIncrementalSheetOperationsFromDiff_ACU` 生成的行级增量（或无损兜底
- * `sheet_replace`）——sql_sheet_batch 回放不应用编号，必须由后续操作补齐才能保证
+ * `sheet_replace`）——行记录回放不应用编号，必须由后续操作补齐才能保证
  * 回放结果与 afterData 逐字节一致（回放零语义改动，且避免每次填表写入整张纪要表）。
  */
 function applyAutoNumberingWithinScopeWithBaseline_ACU(
@@ -1436,24 +1406,23 @@ function applyAutoNumberingWithinScopeWithBaseline_ACU(
         return { renumberedSheetKeys: [], beforeSnapshot: {} };
     }
     const view: Record<string, any> = {};
-    const before = new Map<string, string>();
     for (const sheetKey of scopeKeys) {
         if (typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) continue;
         const sheet = afterData[sheetKey];
         if (!sheet || typeof sheet !== 'object') continue;
-        view[sheetKey] = sheet;
-        before.set(sheetKey, JSON.stringify(sheet.content ?? null));
+        // SQL 结果可能复用写前快照的表和行。自动编号会原地写入，先隔离纪要/大纲行。
+        if (!isSummaryOrOutlineTable_ACU(sheet.name) || !Array.isArray(sheet.content)) continue;
+        view[sheetKey] = { ...sheet, content: sheet.content.map((row: unknown) => Array.isArray(row) ? row.slice() : row) };
     }
     applySpecialIndexSequenceToSummaryTables_ACU(view);
     const renumberedSheetKeys: string[] = [];
     const beforeSnapshot: Record<string, any> = {};
-    for (const [sheetKey, snapshot] of before) {
-        if (JSON.stringify(view[sheetKey]?.content ?? null) !== snapshot) {
+    for (const sheetKey of Object.keys(view)) {
+        const snapshot = afterData[sheetKey];
+        if (JSON.stringify(view[sheetKey].content) !== JSON.stringify(snapshot.content)) {
+            beforeSnapshot[sheetKey] = snapshot;
+            afterData[sheetKey] = view[sheetKey];
             renumberedSheetKeys.push(sheetKey);
-            beforeSnapshot[sheetKey] = {
-                ...view[sheetKey],
-                content: JSON.parse(snapshot),
-            };
         }
     }
     return { renumberedSheetKeys, beforeSnapshot };
@@ -1491,18 +1460,17 @@ function shouldDiscardUnauthorizedTableEdits_ACU(): boolean {
 /**
  * 填表基底来自聊天回放，而 SQL 却在 live runtime 上执行。外部脚本用 skipChatSave /
  * isImportMode 写入的行只存在于 runtime，必须在构建任何基底前先写回聊天，
- * 否则 AI 会把这些行当作不存在重新 INSERT。失败只记 warn，不阻断填表。
+ * 否则 AI 会把这些行当作不存在重新 INSERT。写回失败时不能用旧聊天继续构造基底。
  */
-async function flushRuntimeOnlyChangesBeforeFill_ACU(reason: string): Promise<void> {
+async function flushRuntimeOnlyChangesBeforeFill_ACU(reason: string): Promise<string | undefined> {
     try {
         const result = await flushRuntimeOnlyPendingChanges_ACU(reason);
+        if (result.error) throw new Error(result.error);
         if (result.flushed) {
             logDebug_ACU(`[${reason}] 已在填表前写回运行时未落盘变更：${result.sheetKeys.join('、')}（messageIndex=${result.messageIndex}）。`);
-        } else if (result.error) {
-            logWarn_ACU(`[${reason}] 填表前写回运行时未落盘变更失败，基底可能缺少前端写入的行：${result.error}`);
         }
     } catch (error) {
-        logWarn_ACU(`[${reason}] 填表前写回运行时未落盘变更异常，基底可能缺少前端写入的行。`, error);
+        return `未落盘改动写回聊天失败，已停止填表：${error instanceof Error ? error.message : String(error)}`;
     }
 }
 
@@ -2296,8 +2264,13 @@ export async function collectGroupFillResponse_ACU(
                 diagnoseResponse('table_edit_block_missing');
                 throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
             }
-            const tableEditText = extractedTagContent;
+            let tableEditText = extractedTagContent;
             if (isSqliteMode() && tableEditText && isSqlContent(tableEditText)) {
+                // 通用 DSL 提取会全局删除 HTML 注释边界，完整 SQL 块只去掉外层包装。
+                if (aiResponse.includes('<!--') || aiResponse.includes('-->')) {
+                    const raw = extractTableEditInner_ACU(aiResponse, { allowNoTableEditTags: false });
+                    if (raw?.mode === 'full' || raw?.mode === 'full_last') tableEditText = unwrapSqlText_ACU(raw.inner);
+                }
                 try {
                     // 隐藏列保护使用请求前冻结的 live runtime schema 证据，而不是 baseSnapshot：
                     // 历史快照可能缺失 descriptor 或含旧表头，会把 live 合法列误判为隐藏列。
@@ -2510,12 +2483,46 @@ function buildMixedSqliteFormatError_ACU(nonSqlResponses: GroupFillResponse_ACU[
 }
 
 /** Run the same SQL application against the scoped candidate or historical floor snapshot when present. */
+async function applySqlFillWithChanges_ACU(
+    provider: ITableStorageProvider, texts: string[], mode: string, scope: SqlTableApplyScope_ACU | undefined,
+    recovery: SqlWasmRecoveryOptions_ACU, base: Record<string, any>, validate: (operations: TableMutationOperationV2_ACU[]) => void,
+) {
+    // 在 SQLite COMMIT 之前校验实际写集，包括级联副作用；失败由 runBatchWithFinalize 原子回滚。
+    if (provider instanceof SqlTableService) {
+        return provider.applyEditsWithSystemRowIdsRecoverable_ACU(texts, mode, scope, recovery, validate, base as TableDataObject_ACU);
+    }
+    const result = provider.applyEditsWithSystemRowIdsRecoverable_ACU
+        ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU(texts, mode, scope, recovery)
+        : provider.applyEditsWithSystemRowIds!(texts, mode, scope);
+    if (!result.success) return result;
+    if (!result.operations) throw new SqlRuntimeSnapshotError_ACU('SQLite provider 未返回本次写入记录。');
+    validate(result.operations);
+    return result;
+}
+
+function checkSqlFillChanges_ACU(scope: TemplateScope_ACU, targets: readonly string[]) {
+    const allowed = new Set(filterSheetKeysByTemplateScope_ACU([...targets], scope));
+    return (operations: TableMutationOperationV2_ACU[]) => {
+        for (const op of operations) {
+            if (!('sheetKey' in op)) continue;
+            if (targets.length ? !allowed.has(op.sheetKey) : !filterSheetKeysByTemplateScope_ACU([op.sheetKey], scope).length) {
+                throw new Error(`SQL 越权修改了非目标表 (${op.sheetKey})。`);
+            }
+        }
+    };
+}
+
 async function withFillSqlProvider_ACU<T>(
+    { bindSqlWriteProvider }: TableUpdateCommitApplyContext_ACU,
     chatView: TableFillChatView_ACU | undefined,
     apply: (provider: Awaited<ReturnType<typeof ensureStorageProviderReady_ACU>>) => Promise<T>,
     historicalBaseData?: TableDataObject_ACU | null,
 ): Promise<T> {
-    if (!chatView && !historicalBaseData) return apply(await ensureStorageProviderReady_ACU());
+    if (!chatView && !historicalBaseData) {
+        const provider = await ensureStorageProviderReady_ACU();
+        bindSqlWriteProvider(provider);
+        return apply(provider);
+    }
     const baseData = historicalBaseData ?? await (async () => {
         const base = await buildBatchMergeBase_ACU(1, { chatView });
         if (!base.data) throw new Error(base.error || '无法建立 Swipe 的 SQLite 基底。');
@@ -2671,9 +2678,10 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             targetMessageIndex: options.saveTargetIndex, targetSheetKeys: modifiedKeys, trackingSheetKeys: modifiedKeys,
             trackAsUpdate: false, newColumnProgress: progress,
             operations: buildIncrementalSheetOperationsFromDiff_ACU(baseSnapshot, data, modifiedKeys),
-        }, async () => {
+        }, async ({ bindSqlWriteProvider }) => {
             if (isSqliteMode() && !options.chatView && modifiedKeys.length) {
                 const provider = await ensureStorageProviderReady_ACU();
+                bindSqlWriteProvider(provider);
                 provider.syncSheetRowsFromData_ACU!(data, modifiedKeys);
             }
             return { success: true, tableData: data, value: modifiedKeys };
@@ -2711,10 +2719,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
     }
 
     if (allResponsesAreRuntimeSql) {
-        const operations: TableMutationOperationV2_ACU[] = [];
         const sqlTexts: string[] = [];
-        // 与 sqlTexts 一一对应的 response，避免屏蔽后按索引取值错位。
-        const sqlResponses: typeof sortedResponses = [];
         // 模板只起指导作用：范围外的表连 SQL 一起屏蔽。
         // 只屏蔽写入而仍执行 SQL，会在运行时改动范围外的表并产生无法回放的孤立增量。
         const sqlScope = capturedTemplateScope;
@@ -2813,7 +2818,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             }
             const sqlText = reboundStatements.join(';\n');
             sqlTexts.push(sqlText);
-            sqlResponses.push(response);
         }
 
         if (sqlTexts.length === 0) {
@@ -2858,7 +2862,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             };
         }
 
-        let preserveCurrentJsonOnFailure = false;
         const requestGuard = {
             signal: options.signal,
             ...(options.chatView ? { chatView: options.chatView } : {}),
@@ -2885,7 +2888,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             manualCatchUpRunId: options.manualCatchUpRunId,
             commitMode: options.commitMode,
             skipChatSave: options.isImportMode,
-        }, () => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<{ modifiedKeys: string[] }>>(options.chatView, async provider => {
+        }, context => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<{ modifiedKeys: string[] }>>(context, options.chatView, async provider => {
             assertTableFillRequestCurrent_ACU(requestGuard, options.saveTargetIndex, options.chatView?.chat);
             const hasRecoverable = typeof provider.applyEditsWithSystemRowIdsRecoverable_ACU === 'function';
             const hasSync = typeof provider.applyEditsWithSystemRowIds === 'function';
@@ -2911,26 +2914,16 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             }
             let parseResult: any;
             try {
-                parseResult = hasRecoverable
-                    ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU!(
-                        sqlTexts,
-                        options.updateMode,
-                        effectiveSqlApplyScope,
-                        recoveryOptions,
-                    )
-                    : provider.applyEditsWithSystemRowIds!(sqlTexts, options.updateMode, effectiveSqlApplyScope);
+                parseResult = await applySqlFillWithChanges_ACU(provider, sqlTexts, options.updateMode, effectiveSqlApplyScope,
+                    recoveryOptions, baseSnapshot, checkSqlFillChanges_ACU(capturedTemplateScope, [...allTargetSheetKeySet]));
             } catch (error: any) {
                 if (error?.name === 'AbortError' || error instanceof TableFillTargetStaleError_ACU) {
                     throw error;
                 }
                 if (error instanceof SqliteWasmRecoveryAbortedError_ACU || error instanceof SqliteWasmRecoveryBlockedError_ACU) {
-                    preserveCurrentJsonOnFailure = true;
                     throw error;
                 }
                 const errorCategory = classifySqlApplyCatchError_ACU(error);
-                if (isSqliteWasmCrashError_ACU(error)) {
-                    preserveCurrentJsonOnFailure = true;
-                }
                 const rawErrorMessage = error?.message || String(error);
                 const failedGroupKey = findSqlFailureGroupKey_ACU(sqlTexts, sortedResponses, rawErrorMessage);
                 return {
@@ -2951,16 +2944,12 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     errorCategory: 'model',
                 };
             }
-            if (Array.isArray(parseResult.materializedSqlTexts)) {
-                sqlTexts.splice(0, sqlTexts.length, ...parseResult.materializedSqlTexts);
-            }
-
-            const runtimeData = parseResult.tableData;
-            operations.length = 0;
             const parsedModifiedKeys: string[] = Array.isArray(parseResult.modifiedKeys)
                 ? parseResult.modifiedKeys.filter((key: unknown): key is string => typeof key === 'string')
                 : [];
             const modifiedKeys: string[] = Array.from(new Set<string>(parsedModifiedKeys)).sort();
+            const runtimeData = parseResult.tableData;
+            const operations: TableMutationOperationV2_ACU[] = parseResult.operations;
             const isFirstTimeInit = await checkIfFirstTimeInit_ACU(options.chatView?.chat);
             // 模板只起指导作用：快照只覆盖模板声明的表；范围外的表保持休眠。
             const snapshotScope = capturedTemplateScope;
@@ -2979,7 +2968,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             const renumberedSheetKeys = autoNumbering.renumberedSheetKeys;
             syncAutoNumberedSheetsToSqlProvider_ACU(provider, runtimeData, renumberedSheetKeys);
             // 与快照路径同理：缺少 full checkpoint 锚点时本次写入是初始
-            // checkpoint，只接受 afterData，不能附带 sql_sheet_batch operations；但若已存在
+            // checkpoint，只接受 afterData，不能附带增量操作；但若已存在
             // 可由模板临时基线回放的 orphan artifacts，则必须保留本次 operations，供 persist
             // 层校验 replay + operations === afterData 后升级为 integrity_repair checkpoint。
             // Prompt 上下文保持执行开始时的冻结快照；但 checkpoint 拓扑是持久化事实，
@@ -2994,22 +2983,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             const hasTemporaryReplayArtifacts = !hasCheckpointAnchor
                 && hasUnanchoredReplayArtifactsForChatV2_ACU(persistChat, persistIsolationKey, { maxMessageIndex: options.saveTargetIndex });
             if (hasCheckpointAnchor || hasTemporaryReplayArtifacts) {
-                // 只遍历实际执行过的 SQL（范围外的表已在收集阶段整条屏蔽），
-                // 因此 sqlResponses 与 sqlTexts 一一对应，不会错位。
-                for (let index = 0; index < sqlResponses.length; index += 1) {
-                    const response = sqlResponses[index];
-                    const operationBuild = buildSqlSheetBatchOperationsFromText_ACU(sqlTexts[index] || '', runtimeData, scopedKeys(response.job.targetSheetKeys || []));
-                    if (operationBuild.success === false) {
-                        return {
-                            success: false,
-                            error: `统一提交失败：${formatResponseGroupReference_ACU(response)} ${sanitizeRetryFeedback_ACU(operationBuild.error)}`,
-                            errorCategory: 'model' as const,
-                        };
-                    }
-                    operations.push(...operationBuild.operations);
-                }
-                // sql_sheet_batch 回放不应用自动编号：仅对编号实际变化的行追加行级 row_upsert
-                // （不满足行级差分条件时自动无损回退为 sheet_replace），保证回放与 afterData 逐字节一致。
                 operations.push(
                     ...buildIncrementalSheetOperationsFromDiff_ACU(
                         autoNumbering.beforeSnapshot,
@@ -3019,6 +2992,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     ),
                 );
             } else {
+                operations.length = 0;
                 logDebug_ACU(
                     `[V2 Fill] 目标楼层 #${options.saveTargetIndex} 前无承载目标表的 full checkpoint，`
                     + `本次以初始 checkpoint 形式提交 SQL 运行时快照（tracked=${keysToTrack.join(',') || '无'}）。`,
@@ -3047,13 +3021,10 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         }, options.useHistoricalBoundedSql ? (baseSnapshot as TableDataObject_ACU) : undefined));
 
         if (!commitResult.success || !commitResult.value) {
-            const shouldRestoreBaseSnapshot = !options.chatView
-                && !options.useHistoricalBoundedSql
-                && !preserveCurrentJsonOnFailure
-                && commitResult.errorCategory !== 'precondition'
-                && isCapturedSqlScopeCurrent_ACU(capturedSqlChatKey, capturedSqlIsolationKey);
-            if (shouldRestoreBaseSnapshot) {
-                _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(baseSnapshot || {})) as any);
+            // 模型 SQL 在事务内被拒绝时未提交写入，仅重置预览；持久化失败由提交层恢复。
+            if (commitResult.errorCategory === 'model' && !options.chatView && !options.useHistoricalBoundedSql
+                && captureRawSqlChatKey_ACU() === capturedSqlChatKey && getCurrentIsolationKey_ACU() === capturedSqlIsolationKey) {
+                _set_currentJsonTableData_ACU(cloneTableDataSnapshot_ACU(baseSnapshot));
             }
             return {
                 success: false,
@@ -3094,8 +3065,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
     let workingTableData = sqlInitialization.workingTableData;
     const initializedSheetKeys = sqlInitialization.initializedSheetKeys;
     const modifiedKeySet = new Set<string>();
-    const operations: TableMutationOperationV2_ACU[] = [];
-
     for (const response of sortedResponses) {
         let parseResult: any;
         if (isSqliteMode() && typeof response.tableEditText === 'string' && isSqlContent(response.tableEditText)) {
@@ -3111,7 +3080,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             );
             if (parseResult?.success && parseResult.workingData) {
                 workingTableData = parseResult.workingData;
-                if (Array.isArray(parseResult.operations)) operations.push(...parseResult.operations);
             }
         } else {
             parseResult = parseAndApplyTableEditsToData_ACU(response.aiResponse!, workingTableData, options.updateMode, options.isImportMode);
@@ -3152,15 +3120,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
 
     if (options.futureReservedRowIdsBySheetKey && options.futureReservedRowIdsBySheetKey.size > 0) {
         remapNewlyInsertedCollidingRowIds_ACU(baseSnapshot, workingTableData, options.futureReservedRowIdsBySheetKey);
-    }
-    const preSpecialIndexSnapshot: Record<string, any> = {};
-    if (operations.length > 0) {
-        for (const sheetKey of new Set<string>([...modifiedKeySet, ...initializedSheetKeys])) {
-            const sheet = (workingTableData as any)?.[sheetKey];
-            if (sheet && typeof sheet === 'object') {
-                preSpecialIndexSnapshot[sheetKey] = JSON.parse(JSON.stringify(sheet));
-            }
-        }
     }
     applySpecialIndexSequenceToSummaryTables_ACU(workingTableData);
 
@@ -3314,47 +3273,10 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
 
             let effectiveOperations: TableMutationOperationV2_ACU[] = [];
             if (hasCheckpointAnchor || hasTemporaryReplayArtifacts) {
-                // operations 必须与 keysToSave 用同一份模板范围：若为范围外的表写增量，
-                // 而 checkpoint 又不含该表，回放时会建不出表并以 no such table 失败。
-                const scopedOperations = operations.filter(operation => {
-                    const sheetKey = (operation as any)?.sheetKey;
-                    if (typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) return true;
-                    return scopedKeys([sheetKey]).length > 0;
-                });
-                if (hasTemporaryReplayArtifacts) {
-                    effectiveOperations = [
-                        ...scopedOperations,
-                        ...buildSheetReplaceOperationsFromData_ACU(tableDataForCommit, keysToSave, 'system'),
-                    ];
-                } else if (scopedOperations.length > 0) {
-                    const scopedSqlSheetKeys = new Set<string>(
-                        scopedOperations
-                            .filter((op): op is Extract<TableMutationOperationV2_ACU, { kind: 'sql_sheet_batch' }> => op.kind === 'sql_sheet_batch')
-                            .map(op => op.sheetKey),
-                    );
-                    const nonSqlKeys = keysToSave.filter(sheetKey => !scopedSqlSheetKeys.has(sheetKey));
-                    const sqlFollowupKeys = keysToSave.filter(sheetKey => scopedSqlSheetKeys.has(sheetKey));
-                    const nonSqlOps = buildIncrementalSheetOperationsFromDiff_ACU(
-                        commitBaseSnapshot,
-                        tableDataForCommit,
-                        nonSqlKeys,
-                        'system',
-                    );
-                    const sqlFollowupOps = buildIncrementalSheetOperationsFromDiff_ACU(
-                        preSpecialIndexSnapshot,
-                        tableDataForCommit,
-                        sqlFollowupKeys,
-                        'system',
-                    );
-                    effectiveOperations = [...scopedOperations, ...nonSqlOps, ...sqlFollowupOps];
-                } else {
-                    effectiveOperations = buildIncrementalSheetOperationsFromDiff_ACU(
-                        commitBaseSnapshot,
-                        tableDataForCommit,
-                        keysToSave,
-                        'system',
-                    );
-                }
+                // 快照已保留 SQL 未修改的原行，按最终结果一次性包含重排、编号和 DSL 修改。
+                effectiveOperations = hasTemporaryReplayArtifacts
+                    ? buildSheetReplaceOperationsFromData_ACU(tableDataForCommit, keysToSave, 'system')
+                    : buildIncrementalSheetOperationsFromDiff_ACU(commitBaseSnapshot, tableDataForCommit, keysToSave, 'system');
             } else {
                 // 本次写入将成为初始 full checkpoint，afterData 快照已包含全部结果；
                 // 记录日志便于区分“按设计走 checkpoint”与“锚点判定异常导致数据未落增量”。
@@ -3651,7 +3573,8 @@ async function processGroupedRuntimeChunkCore_ACU(
     }
     // stage_only 只写 run 级隔离 staging，不触碰聊天；普通提交路径才需要先让聊天追上 runtime。
     if (!chatView && options.commitMode !== 'stage_only') {
-        await flushRuntimeOnlyChangesBeforeFill_ACU('processGroupedRuntimeChunk');
+        const error = await flushRuntimeOnlyChangesBeforeFill_ACU('processGroupedRuntimeChunk');
+        if (error) return { success: false, failedGroups: groups.map(group => group.key), error, committedBucketCount: 0 };
     }
 
     const executionScope = await captureFillExecutionScope_ACU({
@@ -4894,7 +4817,7 @@ export async function executeCardUpdateCore_ACU(
                         trackingSheetKeys: null,
                         trackAsUpdate: true,
                         skipChatSave: isImportMode,
-                    }, () => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<CardUpdateResult>>(chatView, async provider => {
+                    }, context => withFillSqlProvider_ACU<TableUpdateCommitApplyResult_ACU<CardUpdateResult>>(context, chatView, async provider => {
                         assertTableFillRequestCurrent_ACU(requestGuard, saveTargetIndex, readChat());
                         const hasRecoverable = typeof provider.applyEditsWithSystemRowIdsRecoverable_ACU === 'function';
                         const hasSync = typeof provider.applyEditsWithSystemRowIds === 'function';
@@ -4920,18 +4843,8 @@ export async function executeCardUpdateCore_ACU(
                         }
                         let parseResult: any;
                         try {
-                            parseResult = hasRecoverable
-                                ? await provider.applyEditsWithSystemRowIdsRecoverable_ACU!(
-                                    [collectResult.tableEditText || ''],
-                                    updateMode,
-                                    effectiveSqlApplyScope,
-                                    recoveryOptions,
-                                )
-                                : provider.applyEditsWithSystemRowIds!(
-                                    [collectResult.tableEditText || ''],
-                                    updateMode,
-                                    effectiveSqlApplyScope,
-                                );
+                            parseResult = await applySqlFillWithChanges_ACU(provider, [collectResult.tableEditText || ''], updateMode,
+                                effectiveSqlApplyScope, recoveryOptions, rawBaseSnapshot, checkSqlFillChanges_ACU(attemptTemplateScope, targetSheetKeys || []));
                         } catch (error: any) {
                             if (
                                 error?.name === 'AbortError'
@@ -4951,13 +4864,8 @@ export async function executeCardUpdateCore_ACU(
                             return { success: false, error: sanitizeRetryFeedback_ACU(parseResult?.error || '解析或应用AI更新时出错'), errorCategory: 'model' as const };
                         }
 
-                        const runtimeSqlText = parseResult.materializedSqlTexts[0] || '';
-                        const runtimeData = parseResult.tableData as Record<string, any>;
-                        const operationBuild = buildSqlSheetBatchOperationsFromText_ACU(runtimeSqlText, runtimeData, targetSheetKeys);
-                        if (operationBuild.success === false) {
-                            return { success: false, error: sanitizeRetryFeedback_ACU(operationBuild.error), errorCategory: 'model' as const };
-                        }
-                        const operations = operationBuild.operations;
+                        const runtimeData = parseResult.tableData;
+                        const operations: TableMutationOperationV2_ACU[] = parseResult.operations;
 
                         if (isImportMode) {
                             // import 不写聊天帧、无回放操作，编号可全量应用并同步回写 SQLite provider。
@@ -5010,7 +4918,7 @@ export async function executeCardUpdateCore_ACU(
                             : keysToPersist;
                         const updateGroupKeysToUse = Array.isArray(fillAttemptKeys)
                             ? fillAttemptKeys.filter(sheetKey => {
-                                const table = runtimeData?.[sheetKey];
+                                const table = (runtimeData as Record<string, any>)?.[sheetKey];
                                 if (!table || !isSummaryOrOutlineTable_ACU(table.name)) return true;
                                 return keysToTrackAsUpdated.includes(sheetKey);
                             })
@@ -5404,7 +5312,10 @@ export async function processUpdatesBatch_ACU(
             return { success: false, error: `迁移后存储运行时重载失败，已阻止本次填表：${reloadReason}` };
         }
     }
-    if (!chatView) await flushRuntimeOnlyChangesBeforeFill_ACU('processUpdatesBatch');
+    if (!chatView) {
+        const error = await flushRuntimeOnlyChangesBeforeFill_ACU('processUpdatesBatch');
+        if (error) return { success: false, error };
+    }
 
     if (isStopped()) return { success: false, aborted: true };
     if (!options.planManaged) _set_isAutoUpdatingCard_ACU(true);
@@ -8719,6 +8630,10 @@ export async function orchestrateManualUpdate_ACU(
             return { success: false, error: 'API未配置，无法更新数据库。' };
         }
 
+        if (options.clearBeforeUpdate) {
+            const error = await flushRuntimeOnlyChangesBeforeFill_ACU('manualRefill');
+            if (error) return { success: false, error: [error, storageStrategyModule_ACU.pendingRuntimeReloadError_ACU()].join(' ') };
+        }
         await loadAllChatMessages_ACU();
         await refreshData();
 
@@ -9167,6 +9082,9 @@ export async function orchestrateManualUpdate_ACU(
                     };
                 }
             }
+            // 确认、准备模板和向量快照均可让出执行权，清理前再拦截期间新增的待保存写入。
+            const blocked = storageStrategyModule_ACU.pendingRuntimeReloadError_ACU();
+            if (blocked) return { success: false, error: blocked };
             try {
                 refillCleanupBackup = snapshotManualRefillPreCleanupBackup_ACU(
                     getChatArray_ACU(),

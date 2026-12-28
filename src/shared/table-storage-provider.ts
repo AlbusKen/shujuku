@@ -5,6 +5,7 @@
  * 上层代码通过策略选择器获取 Provider，不直接依赖具体实现。
  */
 
+import type { TableMutationOperationV2_ACU } from '../service/table/storage-frame-v2-types';
 import type { TableDataObject_ACU } from './models/table-data';
 
 /** 存储模式 */
@@ -40,6 +41,7 @@ export interface SqlMutationResult {
   errors: string[];
   /** 可恢复写入入口原子导出的最新运行时快照（避免调用方再回读旧视图）。 */
   tableData?: TableDataObject_ACU;
+  operations?: TableMutationOperationV2_ACU[];
 }
 
 /** AI 编辑应用结果 */
@@ -54,6 +56,7 @@ export interface ApplyEditsResult {
   error?: string;
   /** 可恢复批量写入入口原子导出的最新运行时快照（避免调用方再回读旧视图）。 */
   tableData?: TableDataObject_ACU;
+  operations?: TableMutationOperationV2_ACU[];
 }
 
 /** SQLite 原子行身份分配与批量执行结果。 */
@@ -229,6 +232,10 @@ export interface ITableStorageProvider {
   getCurrentData(): TableDataObject_ACU | null;
   /** 严格导出；失败抛错，不返回旧运行时视图。 */
   getCurrentDataStrict_ACU?(): TableDataObject_ACU;
+  /** 写入事务的只读显示基底；不发布 SQLite 物理导出，也不改写列序与格式。 */
+  getSqlDisplayData_ACU?(): TableDataObject_ACU | null;
+  /** 提交锁内订阅本次 live SQL 写入的首次发布；COMMIT 前失败不会触发。 */
+  onSqlWritePublished_ACU?: (before: TableDataObject_ACU | null) => void;
 
 
   /**

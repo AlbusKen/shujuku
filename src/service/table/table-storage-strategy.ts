@@ -24,7 +24,7 @@ import {
 } from '../runtime/chat-operation-scope';
 import { invalidateTableRuntimeRevision_ACU, runTableWriteTransaction_ACU } from './table-write-transaction';
 import { type CanonicalSnapshotEnvelope_ACU, isCanonicalSnapshotEnvelope_ACU } from './canonical-snapshot-envelope';
-import { hasRuntimeOnlyPendingSheets_ACU } from './runtime-only-pending-state';
+import { clearRuntimeOnlyPendingSheets_ACU, hasRuntimeOnlyPendingSheets_ACU } from './runtime-only-pending-state';
 
 /** 当前活跃的 Provider 实例 */
 let currentProvider: ITableStorageProvider | null = null;
@@ -162,13 +162,8 @@ export function isStorageRuntimeBusyOrUnready_ACU(): boolean {
  * 如果尚未初始化，会根据当前设置自动创建
  */
 export function getStorageProvider(): ITableStorageProvider {
-  const mode = getCurrentStorageMode();
-  if (!currentProvider || currentProvider.mode !== mode) {
-    if (currentProvider) {
-      logDebug_ACU(`[StorageStrategy] Provider 模式变化，重建: ${currentProvider.mode} → ${mode}`);
-      currentProvider.dispose();
-    }
-    // 懒初始化：根据当前模式创建 Provider
+  if (!currentProvider) {
+    const mode = getCurrentStorageMode();
     currentProvider = createProvider(mode);
     logDebug_ACU(`[StorageStrategy] 懒初始化 Provider: ${mode}`);
   }
@@ -220,6 +215,13 @@ async function awaitStorageFlight_ACU<T>(
   });
 }
 
+/** 读取可信的在线实例不受影响；任何将用聊天数据覆盖它的操作都须先通过此门。 */
+export function pendingRuntimeReloadError_ACU(): string | undefined {
+  if (hasRuntimeOnlyPendingSheets_ACU({ chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU() })) {
+    return '存在未落盘改动，请先重试保存，或刷新页面放弃未保存的改动。';
+  }
+}
+
 export async function ensureStorageProviderReady_ACU(
   options: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<ITableStorageProvider> {
@@ -239,16 +241,13 @@ export async function ensureStorageProviderReady_ACU(
     if (activeProvider?.mode === expectedMode && activeProvider.isReady() && runtimeHealth.status === 'ready') return activeProvider;
   } else {
     if (activeProvider?.mode === expectedMode && activeProvider.isReady() && runtimeHealth.status === 'ready') return activeProvider;
-    // 同步路径遭遇 wasm 运行时崩溃后，活跃 SQLite provider 会标记待恢复态。
+    // wasm 崩溃或保存失败后无法恢复写前状态，都不能以聊天旧数据覆盖 pending。
     // 下一次操作优先触发实例级自动恢复（包含未落盘 skipChatSave 改动校验），
     // 无需刷新页面即可恢复为 ready，且绝不用聊天旧数据静默覆盖未落盘改动。
     if (
       expectedMode === 'sqlite'
       && activeProvider?.mode === 'sqlite'
       && !activeProvider.isReady()
-      && typeof activeProvider.hasPendingWasmCrashRecovery_ACU === 'function'
-      && activeProvider.hasPendingWasmCrashRecovery_ACU()
-      && typeof activeProvider.recoverFromPendingWasmCrash_ACU === 'function'
     ) {
       const lifecycleEpochBefore = runtimeLifecycleEpoch_ACU;
       const chatBefore = String(currentChatFileIdentifier_ACU || '');
@@ -256,18 +255,16 @@ export async function ensureStorageProviderReady_ACU(
       const isSameChatScope = () => lifecycleEpochBefore === runtimeLifecycleEpoch_ACU
         && String(currentChatFileIdentifier_ACU || '') === chatBefore
         && getCurrentIsolationKey_ACU() === isoBefore;
-      const hasUnpersistedPending = () => hasRuntimeOnlyPendingSheets_ACU({
-        chatKey: chatBefore,
-        isolationKey: isoBefore,
-      });
       try {
-        const recovered = await awaitStorageFlight_ACU(
-          activeProvider.recoverFromPendingWasmCrash_ACU({
-            expectedChatKey: chatBefore,
-            expectedIsolationKey: isoBefore,
-          }),
-          options,
-        );
+        const recovered = activeProvider.hasPendingWasmCrashRecovery_ACU?.()
+          && activeProvider.recoverFromPendingWasmCrash_ACU
+          && await awaitStorageFlight_ACU(
+            activeProvider.recoverFromPendingWasmCrash_ACU({
+              expectedChatKey: chatBefore,
+              expectedIsolationKey: isoBefore,
+            }),
+            options,
+          );
         if (
           recovered
           && isSameChatScope()
@@ -278,11 +275,7 @@ export async function ensureStorageProviderReady_ACU(
           setRuntimeHealth_ACU({ status: 'ready', expectedMode, activeMode: expectedMode, source: runtimeHealth.source ?? 'merged' });
           return activeProvider;
         }
-        if (isSameChatScope() && hasUnpersistedPending()) {
-          throw new SqliteWasmRecoveryBlockedError_ACU(
-            '[StorageStrategy] 存在尚未写入聊天的运行时改动，wasm 崩溃后运行时恢复未能就绪，已停止冷加载以防止聊天旧数据覆盖未落盘改动。请稍后重试当前操作；若仍失败，请刷新页面从聊天持久数据重新载入（未写入聊天的临时改动需重新执行）。',
-          );
-        }
+
       } catch (recoveryError) {
         // 取消或等待超时必须原样抛出：既不得落入冷加载覆盖未落盘改动，也不得误报为重建失败。
         if (
@@ -297,16 +290,11 @@ export async function ensureStorageProviderReady_ACU(
         if (recoveryError instanceof SqliteWasmRecoveryAbortedError_ACU && isSameChatScope()) {
           throw recoveryError;
         }
-        if (isSameChatScope() && hasUnpersistedPending()) {
-          const detail = recoveryError instanceof Error ? recoveryError.message : String(recoveryError);
-          throw new SqliteWasmRecoveryBlockedError_ACU(
-            `[StorageStrategy] 存在尚未写入聊天的运行时改动，wasm 运行时重建失败（${detail}），已停止冷加载以防止聊天旧数据覆盖未落盘改动。请稍后重试当前操作；若仍失败，请刷新页面从聊天持久数据重新载入（未写入聊天的临时改动需重新执行）。`,
-            recoveryError,
-          );
-        }
-        // 无未落盘改动或已切新聊天：退回标准冷初始化路径。
+        // 实例恢复失败，冷初始化前统一检查当前作用域。
       }
     }
+    const blocked = pendingRuntimeReloadError_ACU();
+    if (blocked) throw new SqliteWasmRecoveryBlockedError_ACU(blocked);
     loadResult = await awaitStorageFlight_ACU(initStorageProvider(), options);
   }
   const initializedProvider = getActiveStorageProvider();
@@ -453,8 +441,12 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
   let sawScopeChange = false;
   let reloadedForCurrentChat = false;
   let nextProvider: ITableStorageProvider | null = null;
+  const loadToken = runtimeHealth.loadToken;
+  const runtimeTakenOver = () => runtimeHealth.loadToken !== loadToken;
   try {
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const blocked = pendingRuntimeReloadError_ACU();
+      if (blocked) return { switched: false, mode, activeMode: currentProvider?.mode ?? null, error: blocked };
       nextProvider = createProvider(mode);
       const result = await loadProviderForCurrentChat_ACU(nextProvider, mode);
       logDebug_ACU(`[StorageStrategy] 切换完成(attempt=${attempt + 1}): loaded=${result.loaded}, source=${result.source}, scopeChanged=${result.scopeChanged === true}`);
@@ -493,6 +485,7 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
       if (mode === 'sqlite') {
         const failure = evaluateProviderPublishFailure_ACU(result, nextProvider, 'provider_not_ready_after_switch');
         if (failure) {
+          if (runtimeTakenOver()) throw new Error(failure);
           logError_ACU(`[StorageStrategy] SQLite 切换失败，fallback 到原生模式: ${failure}`);
           nextProvider.dispose();
           nextProvider = null;
@@ -526,10 +519,9 @@ export async function switchStorageMode(mode: StorageMode): Promise<SwitchStorag
       failureCode: 'stale_load_discarded',
     };
   } catch (e: any) {
-    if (e.message?.includes('已自动回退')) throw e;
-
-    logError_ACU(`[StorageStrategy] 切换异常: ${e?.message}`);
     nextProvider?.dispose();
+    if (runtimeTakenOver()) throw e;
+    logError_ACU(`[StorageStrategy] 切换异常: ${e?.message}`);
     if (mode === 'sqlite') {
       replaceActiveProvider_ACU(createProvider('native'));
       setRuntimeHealth_ACU({
@@ -594,6 +586,8 @@ function invalidateInFlightInitialization_ACU(): void {
  * 持有表写事务的调用方必须在其事务释放后再调用本函数，禁止嵌套获取同一维护锁。
  */
 export async function reloadStorageProvider(options: {
+  /** 仅诊断页的用户主动重载提供，自动重载不得放弃改动。 */
+  confirmDiscard?: () => Promise<boolean>;
   /** 调用方已在同一变更链路通过事务按精确 writeSet 推进过 runtime revision，重载仅做视图同步时跳过全表 allRevision 失效。 */
   skipRuntimeRevisionInvalidation?: boolean;
 } = {}): Promise<StorageRuntimeLoadResult_ACU> {
@@ -644,6 +638,17 @@ export async function reloadStorageProvider(options: {
       resetLoadingIfUnclaimed_ACU();
       return { ok: false, degraded: false, scopeChanged: true, failureCode: 'stale_load_discarded' as const };
     }
+    const blocked = pendingRuntimeReloadError_ACU();
+    if (blocked) {
+      if (!await options.confirmDiscard?.()) {
+        resetLoadingIfUnclaimed_ACU();
+        return { ok: false, degraded: false, error: blocked };
+      }
+      if (lifecycleEpoch !== runtimeLifecycleEpoch_ACU || !chatOperationScopeMatches_ACU(reloadScope)) {
+        resetLoadingIfUnclaimed_ACU();
+        return { ok: false, degraded: false, scopeChanged: true, failureCode: 'stale_load_discarded' as const };
+      }
+    }
     const beforeIdentity = captureRuntimeIdentity_ACU(currentProvider);
     const mode = getCurrentStorageMode();
     logDebug_ACU(`[StorageStrategy] 重新加载数据: ${mode}`);
@@ -654,6 +659,7 @@ export async function reloadStorageProvider(options: {
         ? { ...result, scopeChanged: true }
         : result;
     }
+    if (blocked && scopeStillMatches) clearRuntimeOnlyPendingSheets_ACU(reloadScope);
     const afterIdentity = captureRuntimeIdentity_ACU(currentProvider);
     if (scopeStillMatches && runtimeIdentityChanged_ACU(beforeIdentity, afterIdentity)) {
       if (options.skipRuntimeRevisionInvalidation) {

@@ -91,6 +91,7 @@ const mockStageFlightModeHiddenRowIds = vi.fn(() => null);
 const mockGetHiddenChronicleRowIdsAfterBigSummaryInsert = vi.fn(() => null);
 const mockPrepareAIInput = vi.fn();
 const mockReloadStorageProvider = vi.hoisted(() => vi.fn().mockResolvedValue({ ok: true, degraded: false, source: 'merged' }));
+let mockActiveProvider: any;
 const mockEnsureStorageProviderReady = vi.hoisted(() => vi.fn().mockResolvedValue({ mode: 'sqlite', isReady: () => true }));
 const mockResolveTemplateScope = vi.hoisted(() => vi.fn(() => null as any));
 
@@ -245,7 +246,12 @@ vi.mock('../../../src/service/table/table-storage-strategy', async (importOrigin
   return {
     ...actual,
     reloadStorageProvider: (...args: any[]) => mockReloadStorageProvider(...args),
-    ensureStorageProviderReady_ACU: (...args: any[]) => mockEnsureStorageProviderReady(...args),
+    ensureStorageProviderReady_ACU: async (...args: any[]) => {
+      mockActiveProvider = await mockEnsureStorageProviderReady(...args);
+      return mockActiveProvider;
+    },
+    getActiveStorageProvider: () => mockActiveProvider,
+    isSqliteRuntimeReadyForCurrentChat_ACU: () => mockActiveProvider?.mode === 'sqlite' && mockActiveProvider.isReady(),
   };
 });
 
@@ -458,6 +464,7 @@ beforeEach(() => {
   mockEnsureBoundaryCheckpoint.mockResolvedValue({ success: true, changed: false, skipped: true });
   mockPurgeSheetKeysFromChatHistoryHard.mockResolvedValue({ changed: true, changedCount: 1 });
   mockReloadStorageProvider.mockResolvedValue({ ok: true, degraded: false, source: 'merged' });
+  mockActiveProvider = null;
   mockEnsureStorageProviderReady.mockImplementation(async () => {
     const { SqlTableService } = await vi.importActual<typeof import('../../../src/service/table/sql-table-service')>(
       '../../../src/service/table/sql-table-service',
@@ -5266,13 +5273,7 @@ describe('executeCardUpdateCore_ACU — SQL 错误反馈重试', () => {
       expect(persistPayload.tableData.sheet_0.content).toEqual([
         ['row_id', 'col1'], ['1', '旧值'], ['2', '新值'],
       ]);
-      expect(persistPayload.operations).toEqual([{
-        kind: 'sql_sheet_batch',
-        sheetKey: 'sheet_0',
-        statements: ["INSERT INTO ceshibiao (row_id, col1) VALUES (2, '新值')"],
-        tableName: 'ceshibiao',
-        reason: 'system',
-      }]);
+      expect(persistPayload.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '新值'] }]);
     } finally {
       vi.mocked(isSqliteMode).mockReturnValue(false);
     }
@@ -5770,6 +5771,20 @@ describe('collectGroupFillResponse_ACU', () => {
     expect(result.error).toContain('authored_table_name_conflict');
     expect(result.error).toContain('多个表共用作者 DDL 表名');
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+  });
+
+  it('SQLite collect 只剥外层包装，SQL 字面量中的 HTML 注释原样保留', async () => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    vi.mocked(isSqliteMode).mockReturnValue(true);
+    try {
+      const text = "INSERT INTO inventory (item_name) VALUES ('药<!--水-->；');";
+      mockPrepareAIInput.mockResolvedValue({ tableDataText: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT);' });
+      mockCallCustomOpenAI.mockResolvedValueOnce(`<tableEdit><!-- ${text} --></tableEdit>`);
+      const result = await collectGroupFillResponse_ACU(createJob());
+      expect(result).toMatchObject({ success: true, tableEditText: text });
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+    }
   });
 
   it('普通 tableEdit 路径保留 AI 使用的作者英文 SQL 表名', async () => {
@@ -6549,8 +6564,8 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     expect(mockCurrentJsonTableData.sheet_0.content).toEqual([['row_id', 'value'], ['1', 'base-a'], ['2', 'sql-a']]);
     expect(mockCurrentJsonTableData.sheet_1.content).toEqual([['row_id', 'value'], ['1', 'base-b'], ['2', 'sql-b']]);
     expect(mockPersistTablesToChatMessage.mock.calls[0][0].operations).toEqual([
-      { kind: 'sql_sheet_batch', sheetKey: 'sheet_0', statements: ["INSERT INTO biaoa (row_id, value) VALUES (2, 'sql-a')"], tableName: 'biaoa', reason: 'system' },
-      { kind: 'sql_sheet_batch', sheetKey: 'sheet_1', statements: ["INSERT INTO biaob (row_id, value) VALUES (2, 'sql-b')"], tableName: 'biaob', reason: 'system' },
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'sql-a'] },
+      { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: ['2', 'sql-b'] },
     ]);
     vi.mocked(isSqliteMode).mockReturnValue(false);
   });
@@ -6577,9 +6592,9 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
       // 自动编号已应用到 live 出口（编码列按 /编码|索引/ 匹配失败时回退末列）
       const savedData = mockPersistTablesToChatMessage.mock.calls[0][0].tableData;
       expect(savedData.sheet_0.content).toEqual([['row_id', 'value'], ['1', 'AM0001'], ['2', 'AM0002']]);
-      // 回放一致性：sql_sheet_batch 回放不应用编号，对编号变化的行追加最小化 row_upsert
+      // 编号变化同样以行记录保存。
       const operations = mockPersistTablesToChatMessage.mock.calls[0][0].operations;
-      expect(operations.some((op: any) => op.kind === 'sql_sheet_batch' && op.sheetKey === 'sheet_0')).toBe(true);
+      expect(operations[0]).toEqual({ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '新总结'] });
       expect(operations.some((op: any) => op.kind === 'sheet_replace')).toBe(false);
       expect(operations.slice(1)).toEqual([
         { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'AM0001'] },
@@ -6961,8 +6976,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     const persistArgs = mockPersistTablesToChatMessage.mock.calls[0]?.[0];
     expect(persistArgs?.tableData?.sheet_0?.content).toContainEqual(['2', 'sql-conflict']);
     expect(persistArgs?.tableData?.sheet_0?.content.flat()).not.toContain('999');
-    expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).toContain("(row_id, value) VALUES (2, 'sql-conflict')");
-    expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).not.toContain('999');
+    expect(persistArgs.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'sql-conflict'] }]);
     vi.mocked(isSqliteMode).mockReturnValue(false);
   });
 
@@ -6996,7 +7010,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     expect(result.tableData?.sheet_1.content).toEqual([['row_id', 'value'], ['1', 'base-b']]);
     const persistArgs = mockPersistTablesToChatMessage.mock.calls[0]?.[0];
     expect(persistArgs.operations).toEqual([
-      expect.objectContaining({ kind: 'sql_sheet_batch', sheetKey: 'sheet_0' }),
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'allowed'] },
     ]);
     expect(JSON.stringify(persistArgs.operations)).not.toContain('discarded');
     vi.mocked(isSqliteMode).mockReturnValue(false);
@@ -11281,11 +11295,10 @@ describe('SQLite 历史楼层边界追平与 schema 隔离（根因 1 回归）'
       expect(capturedPromptTableData?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
       expect(capturedSqlApplyScope?.templateData?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
       expect(capturedSqlApplyScope?.runtimeData?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
-      // 落盘的 sql_sheet_batch 基于历史 schema 生成，并在落盘后同步重载 live SQLite
+      // 落盘行使用历史 schema 宽度。
       const persistArgs = mockPersistTablesToChatMessage.mock.calls[0]?.[0];
       expect(persistArgs?.targetMessageIndex).toBe(3);
-      expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).toContain("INSERT INTO zhujuexinxibiao (row_id, character_name) VALUES (1, '林默')");
-      expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).not.toContain('location_name');
+      expect(persistArgs.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '林默'] }]);
       expect(mockReloadStorageProvider).toHaveBeenCalledTimes(1);
     } finally {
       vi.mocked(isSqliteMode).mockReturnValue(false);

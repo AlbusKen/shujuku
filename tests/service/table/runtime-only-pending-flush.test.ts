@@ -1,8 +1,10 @@
+import { captureChatOperationScope_ACU } from '../../../src/service/runtime/chat-operation-scope';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   chat: [] as any[],
   chatKey: 'chat-a',
+  hostChatId: 'chat-a',
   isolationKey: '',
   sqlite: true,
   providerData: null as any,
@@ -12,7 +14,11 @@ const mocks = vi.hoisted(() => ({
   settings: { dataIsolationEnabled: false, dataIsolationCode: '' },
 }));
 
-vi.mock('../../../src/shared/utils', () => ({
+vi.mock('../../../src/shared/host-api', () => ({
+  SillyTavern_API_ACU: { getCurrentChatId: () => mocks.hostChatId },
+}));
+vi.mock('../../../src/shared/utils', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../src/shared/utils')>(),
   logDebug_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
   logError_ACU: vi.fn(),
@@ -63,6 +69,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
   beforeEach(() => {
     clearRuntimeOnlyPendingSheets_ACU();
     mocks.chat.length = 0;
+    mocks.hostChatId = mocks.chatKey;
     mocks.chat.push({ is_user: false, mes: 'AI0' }, { is_user: true, mes: 'U1' }, { is_user: false, mes: 'AI2' });
     mocks.sqlite = true;
     mocks.providerData = {
@@ -81,6 +88,35 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     expect(mocks.commit).not.toHaveBeenCalled();
   });
 
+  it.each(['写回前', '回放期间', '无差分', '登记表不存在'])('R11 %s宿主切聊但内部标识未更新，不提交且保留登记', async phase => {
+    const pending = { scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_a'] };
+    markRuntimeOnlyPendingSheets_ACU(scope(), pending);
+    if (phase === '登记表不存在') delete mocks.providerData.sheet_a;
+    if (phase === '回放期间' || phase === '无差分') {
+      mocks.replay.mockImplementationOnce(async () => {
+        mocks.hostChatId = 'chat-b';
+        return { data: phase === '无差分' ? mocks.providerData : {} };
+      });
+    } else {
+      mocks.hostChatId = 'chat-b';
+    }
+
+    const result = await flushRuntimeOnlyPendingChanges_ACU('test');
+
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(result.flushed).toBe(false);
+    expect(result.error).toBeTruthy();
+    expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual(pending);
+  });
+
+  it('R11 宿主返回聊天路径时相同路径可以写回', async () => {
+    mocks.hostChatId = 'chats/chat-a.jsonl';
+    markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_a'] });
+    const result = await flushRuntimeOnlyPendingChanges_ACU('test');
+    expect(result.flushed).toBe(true);
+    expect(mocks.commit).toHaveBeenCalledOnce();
+  });
+
   it('登记表与回放不一致时，以最小化行级增量写回最新 AI 楼层并清空登记', async () => {
     markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_a', 'sheet_b'] });
 
@@ -97,7 +133,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
       trackAsUpdate: false,
       trackingSheetKeys: [],
       revisionWriteSet: [],
-      skipRuntimeOnlyPendingFlush: true,
+      pendingScope: captureChatOperationScope_ACU(),
       writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }],
     });
     expect(options.operations).toEqual([{
@@ -134,7 +170,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     mocks.commit.mockResolvedValue({ success: false, error: 'host save failed' });
     const result = await flushRuntimeOnlyPendingChanges_ACU('test');
     expect(result).toEqual({ flushed: false, sheetKeys: ['sheet_a'], error: 'host save failed' });
-    expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ all: false, sheetKeys: ['sheet_a'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_a'] });
   });
 
   it('没有 AI 楼层可写时不提交且保留登记', async () => {

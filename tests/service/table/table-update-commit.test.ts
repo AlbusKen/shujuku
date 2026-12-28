@@ -1,3 +1,4 @@
+import { captureChatOperationScope_ACU } from '../../../src/service/runtime/chat-operation-scope';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -267,7 +268,7 @@ describe('runTableUpdateCommit_ACU migration gate', () => {
     });
     const guarded = await runTableUpdateCommit_ACU({ ...options('test_write_guard'), targetSheetKeys: ['sheet_target'] }, apply);
     expect(guarded).toMatchObject({ success: false, errorCategory: 'model', error: expect.stringContaining('写入时基底与回放基底不一致') });
-    expect(mocks.reload).toHaveBeenCalledTimes(1);
+    expect(mocks.reload).not.toHaveBeenCalled();
 
     // 兼容只读门闸：聊天历史本身只能宽容回放，重试 AI 修不好历史——不重试，指向显式恢复。
     mocks.persist.mockResolvedValueOnce({
@@ -276,7 +277,7 @@ describe('runTableUpdateCommit_ACU migration gate', () => {
     });
     const readonly = await runTableUpdateCommit_ACU({ ...options('test_compat_readonly'), targetSheetKeys: ['sheet_target'] }, apply);
     expect(readonly).toMatchObject({ success: false, errorCategory: 'precondition', error: expect.stringContaining('兼容宽容回放读出') });
-    expect(mocks.reload).toHaveBeenCalledTimes(2);
+    expect(mocks.reload).not.toHaveBeenCalled();
     expect(mocks.setCurrentData).not.toHaveBeenCalled();
   });
 
@@ -407,7 +408,7 @@ describe('runTableUpdateCommit_ACU runtime-only 未落盘登记与写回', () =>
 
     expect(result).toMatchObject({ success: true, saved: true });
     expect(mocks.persist).not.toHaveBeenCalled();
-    expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ all: false, sheetKeys: ['sheet_a'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_a'] });
   });
 
   it('kind:all 的外部 skipChatSave 写集按当前全部表登记', async () => {
@@ -420,7 +421,7 @@ describe('runTableUpdateCommit_ACU runtime-only 未落盘登记与写回', () =>
       skipChatSave: true,
     }, async () => ({ success: true, tableData: data }));
 
-    expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ all: false, sheetKeys: ['sheet_a', 'sheet_b'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_a', 'sheet_b'] });
   });
 
   it('非外部来源（填表 import 候选 / 运行时恢复）的 skipChatSave 不登记', async () => {
@@ -480,7 +481,7 @@ describe('runTableUpdateCommit_ACU runtime-only 未落盘登记与写回', () =>
       writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }],
       targetMessageIndex: 0,
       targetSheetKeys: ['sheet_a'],
-      skipRuntimeOnlyPendingFlush: true,
+      pendingScope: captureChatOperationScope_ACU(),
     }, async () => ({ success: true, tableData: data }));
     expect(flusher).not.toHaveBeenCalled();
   });
@@ -663,7 +664,7 @@ describe('填表请求提交边界', () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
-  it('持久化失败回滚后 reloadStorageProvider 降级时保留 reloadResult.error', async () => {
+  it('旧同步 SQL provider 已发布但不支持原地恢复，重载降级时保留 reloadResult.error', async () => {
     const validData: any = {
       mate: { type: 'acu', version: 1 },
       sheet_0: { uid: 'sheet_0', name: '测试表', content: [['row_id', '名称'], ['1', '值']] },
@@ -676,6 +677,7 @@ describe('填表请求提交边界', () => {
     const result = await runTableUpdateCommit_ACU(options('rollback_reload_degraded'), async () => ({
       success: true,
       tableData: validData,
+      mutationResult: { changes: 1, errors: [] },
     }));
 
     expect(result.success).toBe(false);
@@ -713,12 +715,13 @@ describe('填表请求提交边界', () => {
     expect(result.error).toContain('存在未写入聊天的改动，已停止重新载入以免覆盖');
     expect(mocks.reload).not.toHaveBeenCalled();
     expect(readRuntimeOnlyPendingSheets_ACU({ chatKey: '', isolationKey: 'scope-a' })).toEqual({
+      scope: captureChatOperationScope_ACU(),
       all: false,
       sheetKeys: ['sheet_0'],
     });
   });
 
-  it('无未落盘登记或活跃 provider 非 wasm 崩溃待恢复态时仍调用 reloadStorageProvider', async () => {
+  it('连续崩溃无登记时重载损坏实例；普通 SQL 未发布失败不重载', async () => {
     // 1. 无未落盘登记
     mocks.migration.mockResolvedValueOnce({ success: true, migrated: false });
     mocks.transaction.mockImplementationOnce(async (_opts, task) => task({ runCommit: async (commit: any) => commit() }, null));
@@ -754,7 +757,7 @@ describe('填表请求提交边界', () => {
     );
 
     const resNonWasmFail = await runTableUpdateCommit_ACU({
-      ...options('non_wasm_fail_still_reload'),
+      ...options('non_wasm_unpublished'),
       signal: new AbortController().signal,
     }, async () => ({
       success: false,
@@ -763,6 +766,6 @@ describe('填表请求提交边界', () => {
     }));
     expect(resNonWasmFail.success).toBe(false);
     expect(resNonWasmFail.error).not.toContain('已停止重新载入以免覆盖');
-    expect(mocks.reload).toHaveBeenCalledTimes(1);
+    expect(mocks.reload).not.toHaveBeenCalled();
   });
 });

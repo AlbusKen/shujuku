@@ -270,10 +270,14 @@ function escapeValue(val: string | null | undefined): string {
   return `'${val.replace(/'/g, "''")}'`;
 }
 
-/**
- * 清理 SQL 标识符（防止注入）
- * 只保留字母、数字、下划线
- */
+/** 外部 DDL 在提交前校验，包括目前没有数据行、还不会生成 INSERT 的空表。 */
+export function assertRebuildableColumn_ACU(name: string): void {
+  if (sanitizeIdentifier(name) !== name) {
+    throw new Error(`物理列名「${name}」无法无损重建，请使用英文、数字、下划线组成的 SQL 标识符。`);
+  }
+}
+
+/** 清理 SQL 标识符（只保留字母、数字、下划线）。 */
 function sanitizeIdentifier(name: string): string {
   // 如果已经是合法标识符，直接返回
   if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) return name;
