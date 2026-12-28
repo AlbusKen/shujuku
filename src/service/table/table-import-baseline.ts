@@ -1,5 +1,11 @@
-import type { TableCheckpointScheduleSummaryV2_ACU, TableStorageFrameV2_ACU } from './storage-frame-v2-types';
+import type {
+  TableCheckpointScheduleSummaryV2_ACU, TableDataReplaceOperationV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU,
+} from './storage-frame-v2-types';
 import { getLatestFrameSheetCheckpoint_ACU } from './storage-frame-v2-sheet-events';
+
+export function isJsonImportReplacement_ACU(source: TableMutationSourceV2_ACU, operation: TableDataReplaceOperationV2_ACU): boolean {
+  return source === 'import' && operation.reason === 'import';
+}
 
 function validBaselineFloor_ACU(value: unknown, messageAiFloor: number): number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= messageAiFloor ? value : 0;
@@ -37,10 +43,11 @@ export function getV2ImportBaselineAiFloor_ACU(
       ? validBaselineFloor_ACU(sheetCheckpoint.scheduleSummary?.lastImportBaselineAiFloor, messageAiFloor)
       : 0,
   );
-  const isLegacyRestore = checkpoint?.kind === 'full' && checkpoint.reason === 'import'
-    && Boolean(checkpoint.data?.[sheetKey])
-    && (frame.logEntries || []).some(entry => entry.source === 'import'
-      && entry.operations?.some(operation => operation.kind === 'data_replace'
-        && operation.reason === 'checkpoint_fallback' && Boolean(operation.data?.[sheetKey])));
-  return Math.max(persistedFloor, isLegacyRestore ? messageAiFloor : 0);
+  const hasImportCheckpoint = checkpoint?.kind === 'full' && checkpoint.reason === 'import'
+    && Boolean(checkpoint.data?.[sheetKey]);
+  const imported = frame.logEntries?.some(entry => entry.operations?.some(operation =>
+    operation.kind === 'data_replace' && Boolean(operation.data?.[sheetKey])
+    && (isJsonImportReplacement_ACU(entry.source, operation)
+      || (hasImportCheckpoint && entry.source === 'import' && operation.reason === 'checkpoint_fallback'))));
+  return Math.max(persistedFloor, imported ? messageAiFloor : 0);
 }

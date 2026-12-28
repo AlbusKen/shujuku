@@ -28,7 +28,7 @@ import type { CompatTransitionCheckpointV1_ACU } from './storage-frame-v2-types'
 import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU, reuseSheetDataByName_ACU, type SheetIdentityRemap_ACU } from '../../shared/sheet-identity-merge';
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { buildReplayOptionsFingerprint_ACU, computeReplayHeadRevisionDigest_ACU, validateV2ReplayEvidenceFresh_ACU } from './v2-replay-session';
-import { getV2ImportBaselineAiFloor_ACU, introductionBaselineAiFloor_ACU } from './table-import-baseline';
+import { getV2ImportBaselineAiFloor_ACU, introductionBaselineAiFloor_ACU, isJsonImportReplacement_ACU } from './table-import-baseline';
 import { frameHasSheetTimelineArtifacts_ACU, frameHasTableStateMutationsV2_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import {
   extractValidEventSheetKeys_ACU,
@@ -3517,6 +3517,10 @@ function projectReplayIdentity_ACU(
             dirty = false;
           } else if (op.kind === 'data_replace') {
             state = headers(op.data);
+            // 同层先加表再导入时，仅导入数据中的表不再按新表追平。
+            if (isJsonImportReplacement_ACU(entry.source, op)) {
+              for (const key of Object.keys(state)) introductionFloors.delete(key);
+            }
             dirty = true;
           } else if (op.kind === 'sheet_replace' || op.kind === 'meta_update') {
             const key = entry.operations?.length ? redirectReplaySheetKey_ACU(identity, op.sheetKey) : op.sheetKey;
