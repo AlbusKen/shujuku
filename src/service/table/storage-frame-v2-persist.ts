@@ -4053,11 +4053,16 @@ async function persistTableMutationLogV2Core_ACU(
   const progressKeys = options.newColumnProgress ? Object.keys(options.newColumnProgress)
     : options.source === 'auto_fill' ? filledSheetKeys : [];
   const latestColumns = new Map<string, import('./new-column-fill').NewColumnFill_ACU[]>();
+  const columnSchemas = new Map<string, Sheet_ACU>();
   const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length ? frame => {
     if (!frame.newColumnProgress && !frame.checkpoint?.scheduleSummary) return;
     for (const key of progressKeys) {
       const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
       if (Array.isArray(columns)) latestColumns.set(key, mergeNewColumnProgress_ACU(latestColumns.get(key), columns));
+      if (!options.newColumnProgress && columns?.some(column => column.autoPending)) {
+        const cp = getLatestFrameSheetCheckpoint_ACU(frame, key);
+        if (cp?.timeline?.kind === 'sheet_rebase' && cp.reason === 'schema_change') columnSchemas.set(key, cp.data);
+      }
     }
   } : undefined);
   const latestReplayRootIndex = latestFullCheckpoint?.index ?? null;
@@ -4137,12 +4142,13 @@ async function persistTableMutationLogV2Core_ACU(
   const aiFloor = countAiFloor_ACU(chat, requested.index);
   // 加列前的批次只把表头放到存档，绝不前移当前行。与行操作共用候选、校验和回滚。
   const rootIndex = latestFullCheckpoint?.index;
-  if (rootIndex !== undefined && options.newColumnProgress) {
+  if (rootIndex !== undefined && progressKeys.length) {
     const original = readIsolatedTagData_ACU(chat[rootIndex], isolationKey).storageFrame as TableStorageFrameV2_ACU;
-    for (const [key, columns] of Object.entries(options.newColumnProgress)) {
-      const source = afterData[key] as Sheet_ACU | undefined;
+    for (const key of progressKeys) {
+      const columns = options.newColumnProgress?.[key] ?? latestColumns.get(key)?.filter(column => column.autoPending);
+      const source = columnSchemas.get(key) ?? afterData[key] as Sheet_ACU | undefined;
       const stored = getLatestFrameSheetCheckpoint_ACU(original, key)?.data ?? original.checkpoint?.data[key] as Sheet_ACU | undefined;
-      if (!source || !stored || !columns.some(column => column.addedAiFloor > aiFloor
+      if (!source || !stored || !columns?.some(column => column.addedAiFloor > aiFloor
         && !stored.content[0].includes(column.header) && source.content[0].includes(column.header))) continue;
       const next = replacementIsolatedDataByMessageIndex.get(rootIndex) ?? cloneIsolatedData_ACU(chat[rootIndex]);
       const root = getOrInitV2Frame_ACU(next, isolationKey, rootIndex);
@@ -4178,7 +4184,7 @@ async function persistTableMutationLogV2Core_ACU(
           ? { performanceParentSpanId: options.performanceParentSpanId }
           : {}),
       });
-      if (correction && replay) alignCorrectionRows_ACU(operations, afterData, replay.data);
+      if ((correction || columnSchemas.size && replacementIsolatedDataByMessageIndex.has(rootIndex!)) && replay) alignCorrectionRows_ACU(operations, afterData, replay.data);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return { saved: false, error: `V2 写入前无法验证 provisional replay：${message}` };
@@ -6540,8 +6546,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // 换模板新引入的空表没有覆盖此前内容。显式记录零覆盖，区别于缺少摘要的旧聊天。
       const emptyTemplateSheet = options.reason === 'chat_template_reconciliation'
         && latestFullCheckpoint && target.index > latestFullCheckpoint.index
-        && !requestedChanges.some(item => item.kind === 'rebase'
-          && JSON.stringify((activeReplayState[item.sheetKey] as Sheet_ACU)?.content[0]) !== JSON.stringify(item.sheetData.content[0]))
+        && !scheduleSummary.lastFilledAiFloor && !scheduleSummary.lastImportBaselineAiFloor
         && introductionSheets.get(change.sheetKey)?.content.length === 1;
       const baseline = emptyTemplateSheet ? 0 : introductionBaselineAiFloor_ACU(currentAiFloor, target.index, latestFullCheckpoint?.index, scheduleSummary);
       if (baseline || emptyTemplateSheet) {

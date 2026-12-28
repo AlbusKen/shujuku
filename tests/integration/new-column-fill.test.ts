@@ -332,6 +332,91 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     expect(history('sheet_a').newColumns?.[0].completedAiFloor).toBe(3);
     expect((await prepareManualCatchUpPlan_ACU(keys)).plan?.waves[0].startAiFloor).toBe(4);
   });
+  it('删除第 21 层原加列楼后，未合并的列和值仍可从磁盘冷读', async () => {
+    await addColumnAt21(false);
+    const stop = new AbortController();
+    host.respond.mockResolvedValueOnce(edit('updateRow(0,0,{"1":"首批"})', "UPDATE sheet_a SET memo='首批' WHERE row_id=1;"))
+      .mockImplementationOnce(async () => { stop.abort(); return empty; });
+    expect((await catchUp(stop)).outcome).toBe('stopped');
+    const chat = readChat();
+    chat.splice(20, 1);
+    await coldStart(chat);
+    expect((await replay()).sheet_a.content.slice(0, 2)).toEqual([['row_id', '名称', '备注'], ['1', '原值', '首批']]);
+  });
+
+  it('存档合并后没有残留行或结构更正，存档内有新列和已补值', async () => {
+    await addColumnAt21();
+    const result = await catchUp();
+    expect(result.success, result.error).toBe(true);
+    await coldStart(readChat().slice(0, 19));
+    expect(frame(18).logEntries).toEqual([]);
+    expect(frame(18).sheetTimelineEvents ?? []).toEqual([]);
+    expect(frame(18).checkpoint.data.sheet_a.content.slice(0, 2)).toEqual([['row_id', '名称', '备注'], ['1', '原值', '首批']]);
+  });
+
+  it('加列更正后，原加列前的旧宽度 row_upsert 严格回放只更新旧列', async () => {
+    const { mate } = await seed();
+    advance(20);
+    const data = await replay();
+    const cells = ['1', '历史修改'];
+    data.sheet_a.content[1] = cells;
+    const saved = await persistTableMutationLogV2_ACU({
+      source: 'manual_crud', targetMessageIndex: 19, targetSnapshot: captureAiMessageSnapshot_ACU(host.chat, 19),
+      afterData: data, strictSave: true, filledSheetKeys: [], candidateChangedSheetKeys: ['sheet_a'],
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_a', rowId: '1', cells }],
+      transactionContext: { writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }], baseRevision: null, assertFresh: () => {}, runCommit: async task => task() },
+    });
+    expect(saved.saved, saved.error).toBe(true);
+    await coldStart(readChat());
+    advance(21);
+    await applyTemplate({ mate, sheet_a: sheet('A', true), sheet_b: sheet('B') });
+    await coldStart(readChat());
+    host.respond.mockResolvedValue(empty).mockResolvedValueOnce(edit('updateRow(0,0,{"1":"首批"})', "UPDATE sheet_a SET memo='首批' WHERE row_id=1;"));
+    const result = await catchUp();
+    expect(result.success, result.error).toBe(true);
+    await coldStart(readChat().slice(0, 20));
+    const strict = await loadTableStateFromFramesV2Detailed_ACU(host.chat, '', {
+      updateRuntimeState: false, compatibilityMode: 'disabled', skipSnapshotCache: true,
+    });
+    expect((strict?.data.sheet_a as any).content[1]).toEqual(['1', '历史修改', '首批']);
+    expect(frame(19).logEntries[0].operations[0].cells).toEqual(cells);
+  });
+
+  it.each(['普通整表替换', '手动重填终态快照', 'sheet_replace 基底'])('%s 不因携带旧加列进度而丢失覆盖语义', async kind => {
+    await addColumnAt21(false);
+    const data = await replay();
+    const original = frame(20);
+    const progress = original.newColumnProgress;
+    const sheet = data.sheet_a;
+    sheet.content = [sheet.content[0], ['1', '替换', '覆盖']];
+    const next: any = { version: 2, logEntries: [], newColumnProgress: progress };
+    if (kind === 'sheet_replace 基底') {
+      next.logEntries.push({ seq: 1, source: 'group_fill', targetMessageIndex: 21, aiFloor: 22, entryId: 'base', createdAt: Date.now(),
+        filledSheetKeys: [], changedSheetKeys: ['sheet_a'], groupKeys: [], operations: [{ kind: 'sheet_replace', sheetKey: 'sheet_a', sheet, reason: 'system' }] });
+    } else {
+      const checkpoint = structuredClone(original.sheetTimelineEvents.find((e: any) => e.checkpoint.sheetKey === 'sheet_a').checkpoint);
+      checkpoint.timeline.activateAtMessageIndex = 21;
+      checkpoint.scheduleSummary = { newColumns: progress.sheet_a };
+      checkpoint.data = sheet;
+      if (kind === '手动重填终态快照') checkpoint.reason = 'manual';
+      next.sheetTimelineEvents = [{ ordinal: 0, checkpoint }];
+    }
+    host.chat[21].TavernDB_ACU_IsolatedData = { '': { _acu_storage_version: 2, storageFrame: next } };
+    writeChat();
+    await coldStart(readChat());
+    const rows = (await replay()).sheet_a.content;
+    expect(rows[1]).toEqual(['1', '替换', '覆盖']);
+    if (kind !== '普通整表替换') expect(rows).toHaveLength(2);
+  });
+
+  it('编辑器目标结构与存档不同，仍按原迁移补列并保留旧值', async () => {
+    await init(19, false, true);
+    await coldStart(readChat());
+    expect(frame(18).checkpoint.data.sheet_a.content[0]).toEqual(['row_id', '名称']);
+    expect((await replay()).sheet_a.content[0]).toEqual(['row_id', '名称', '备注']);
+    expect((await replay()).sheet_a.content[1].slice(0, 2)).toEqual(['1', '原值']);
+  });
+
   it('21 层加列，补 1～19 按批末层归属，进度同帧，抵达存档合并', async () => {
     await addColumnAt21();
     const saved: unknown[] = [];

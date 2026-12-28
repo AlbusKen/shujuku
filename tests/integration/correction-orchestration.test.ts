@@ -176,6 +176,17 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     expect((await prepareManualCatchUpPlan_ACU(keys)).plan?.waves).toEqual([]);
   });
 
+  it('换模板新增空表的起点不受另一张表同时加列影响', async () => {
+    await seed(10, 16);
+    await template({ sheet_a: sheet('A', true), sheet_b: sheet('B'), sheet_c: sheet('C') });
+    await cold();
+    expect(history('sheet_c').lastCompletedAiFloor).toBe(0);
+    const plan = buildAutoUpdatePlan_ACU(host.chat, runtime.currentJsonTableData_ACU!, runtime.settings_ACU, '');
+    expect(plan.tablesToUpdate.find(item => item.sheetKey === 'sheet_c')?.indices).toEqual(
+      Array.from({ length: 16 }, (_, index) => index),
+    );
+  });
+
   it.each(['追平', '自动', '停止续填'])('100/160 缩比：新空表%s，存档前更正、当层合并、之后普通写入', async action => {
     await seed(10, 16);
     const a = sheet('A'), b = sheet('B');

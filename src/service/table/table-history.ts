@@ -392,20 +392,21 @@ export function resolveTableHistoryStatesFromChat_ACU(
                     }
                 }
             }
-            const wasResolved = state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateMessageIndex !== -1;
+            // 后续结构快照可能携带落后的填写摘要；继续回看，直到更早楼层不可能推进前沿。
+            const wasResolved = state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateAiFloor >= messageAiFloor;
             if (wasResolved && !sources) continue;
 
             if (state.latestDataMessageIndex === -1 && hasTableDataInMessage_ACU(message, options)) {
                 state.latestDataMessageIndex = index;
             }
-            if (state.lastTrackedUpdateMessageIndex === -1 || sources) {
+            if (state.lastTrackedUpdateAiFloor < messageAiFloor || sources) {
                 const trackedFloor = getTrackedUpdateFloorInMessage_ACU(message, options, messageAiFloor);
                 if (trackedFloor > state.lastTrackedUpdateAiFloor) {
                     state.lastTrackedUpdateMessageIndex = index;
                     state.lastTrackedUpdateAiFloor = trackedFloor;
                 }
             }
-            if (!sources && state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateMessageIndex !== -1) {
+            if (!sources && state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateAiFloor >= messageAiFloor - 1) {
                 unresolvedCount -= 1;
             }
         }
