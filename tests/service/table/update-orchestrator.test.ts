@@ -3737,7 +3737,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['3'],
       sourceTableKey: 'sheet_0',
@@ -3813,7 +3813,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['3'],
       sourceTableKey: 'sheet_0',
@@ -3891,7 +3891,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     }
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['3'],
       sourceTableKey: 'sheet_0',
@@ -3973,7 +3973,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockArchiveSummaryVectorIndexNow).not.toHaveBeenCalled();
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['1', '2'],
@@ -11435,7 +11435,7 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).not.toHaveBeenCalled();
     expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).not.toHaveBeenCalled();
     expect(mockRebuildCurrentSummaryVectorIndexNow).not.toHaveBeenCalled();

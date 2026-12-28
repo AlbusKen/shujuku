@@ -8316,7 +8316,7 @@ export async function orchestrateManualUpdate_ACU(
                 });
                 if (refillTemplate?.guide || hasCurrentTableArchiveInRange || refillCleanupIndices.includes(originalFullIndex)) {
                     const cleanupOutcome: { retainedArchiveRows?: boolean } = {};
-                    const cleared = await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, cleanupOutcome, refillTemplate?. ?? undefined, manualRefillSession);
+                    const cleared = await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, cleanupOutcome, refillTemplate?.guide, manualRefillSession);
                     if (cleared && refillTemplate?.guide) refillCleanupBackup.createdGuideKey = currentIsolationKey;
                     if (cleanupOutcome.retainedArchiveRows) {
                         retainedArchiveRowsDueToUnreadablePreRange = true;
