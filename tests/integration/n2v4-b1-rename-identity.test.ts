@@ -391,8 +391,10 @@ describe.each(['native', 'sqlite'] as const)('N2V4 B-1 改名/互换/改名链/�
     expect(beforeCatchUp[newKeyB].name).toBe('B表');
 
     // 对两张新建同名表从首楼追平（跨越第 6 楼存档合并）
-    host.respond.mockImplementation(async ({ floors }, _, { targetSheetKeys: [key], tableData }) =>
-      insertForTable(tableData, key, floors.map((n: number) => `${key}-${n}`)));
+    host.respond.mockImplementation(async ({ floors }, _, { targetSheetKeys, tableData }) =>
+      `<tableEdit><!--\n${targetSheetKeys.flatMap((key: string) =>
+        insertForTable(tableData, key, floors.map((n: number) => `${key}-${n}`)).split('\n').slice(1, -1)
+      ).join('\n')}\n--></tableEdit>`);
     const out = await orchestrateManualCatchUp_ACU([newKeyA, newKeyB], refresh);
     expect(out.success, out.error).toBe(true);
 
