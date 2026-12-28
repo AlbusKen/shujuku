@@ -3879,7 +3879,7 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         }
 
         const normalizedIndices = [...new Set(options.targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length))].sort((a, b) => a - b);
-        const completedMessageIndex = [...normalizedIndices].reverse().find(idx => !chat[idx]?.is_user);
+        let completedMessageIndex = [...normalizedIndices].reverse().find(idx => !chat[idx]?.is_user);
         if (completedMessageIndex === undefined) {
             return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: '手动重填最终快照提交失败：目标消息范围不含 AI 回复楼层。' };
         }
@@ -3890,6 +3890,7 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         }
         const fallbackRequired = anchor.fullCheckpointIndices.length === 0;
         const rootMessageIndex = fallbackRequired ? anchor.fallbackRootIndex : anchor.fullCheckpointIndices[0];
+        completedMessageIndex = Math.max(completedMessageIndex, rootMessageIndex);
         if (rootMessageIndex < 0 || chat[rootMessageIndex]?.is_user) {
             return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: '手动重填最终快照提交失败：找不到可承载回放根的 AI 楼层。' };
         }
@@ -4880,6 +4881,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
     operationScope?: ChatOperationScopeSnapshot_ACU,
     outResult?: { retainedArchiveRows?: boolean },
     refillGuide?: Record<string, any> | null,
+    refillTemplate?: Record<string, any> | null,
 ): Promise<number> {
     if (!targetMessageIndices || targetMessageIndices.length === 0) return 0;
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
@@ -4919,6 +4921,14 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             // 但若范围之前存在本插件表格记录却无法回放（空壳帧/无锚点增量/损坏容器），宁可保留存档旧行也不丢行。
             const tag = readIsolatedTagData_ACU(msg, isolationKey);
             const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
+            // 清除所选表的内容，不移动完整存档；全选时也保留原楼层及表结构。
+            const shells: Record<string, Sheet_ACU> = {};
+            if (refillTemplate && root?.kind === 'full') {
+                for (const key of targetSheetKeys) {
+                    const sheet = (refillTemplate[key] ?? root.data?.[key]) as Sheet_ACU;
+                    if (sheet?.content?.length) shells[key] = cloneMessageFieldValue_ACU(sheet);
+                }
+            }
             const isTransitionArchiveRoot = root?.archiveProvenance?.kind === 'current_table_archive'
                 && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
             // 同层加列的 rebase 也带有本层数据。只借用其结构，数据必须取自重填范围之前。
@@ -4928,7 +4938,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                     cp?.timeline?.kind === 'sheet_rebase' && cp.reason === 'schema_change'
                     && targetSheetKeys.includes(cp.sheetKey) && frame.newColumnProgress?.[cp.sheetKey]?.length)
                 : [];
-            const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
+            let changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
             if (changed && columnRebases.length) {
                 const cleaned = getV2FrameForIsolation_ACU(msg, isolationKey);
                 const before = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
@@ -4972,7 +4982,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                     && rangeStart > 0
                     && hasPluginTableRecordsBeforeIndex_ACU(chat, isolationKey, rangeStart);
 
-                if (idx === rangeStart || shouldRetainArchiveRows) {
+                if (idx === rangeStart || shouldRetainArchiveRows || preRangeHasSheets) {
                     const rawRestoredSheets: Record<string, any> = {};
                     let sourceSchedule: Record<string, any> | null = null;
                     if (preRangeHasSheets && preRangeReplay?.data) {
@@ -5034,12 +5044,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                         }
                         const restoredKeys = Object.keys(restoredTargetSheets).filter(key => key.startsWith('sheet_'));
                         if (restoredKeys.length > 0) {
-                            const postPurgeTag = readIsolatedTagData_ACU(msg, isolationKey);
-                            const archiveFloorStillHasFull = isV2TagData_ACU(postPurgeTag)
-                                && postPurgeTag.storageFrame.checkpoint?.kind === 'full';
-                            const targetMsg = (idx === rangeStart || archiveFloorStillHasFull)
-                                ? msg
-                                : candidateChat[rangeStart];
+                            const targetMsg = msg;
                             prepareManualRefillDataContainer_ACU(targetMsg);
                             const cleaned = targetMsg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
                             cleaned._acu_storage_version = 2;
@@ -5089,6 +5094,18 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                     }
                 }
             }
+            if (root && Object.keys(shells).length) {
+                prepareManualRefillDataContainer_ACU(msg);
+                const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                cleaned._acu_storage_version = 2;
+                cleaned.storageFrame ??= { version: 2, logEntries: [] };
+                const checkpoint = cleaned.storageFrame.checkpoint ??= { ...root, data: { mate: root.data.mate }, scheduleSummary: {}, event: undefined };
+                for (const [key, sheet] of Object.entries(shells)) {
+                    if (checkpoint.data[key]) continue;
+                    checkpoint.data[key] = sheet;
+                    changed = true;
+                }
+            }
             if (changed) {
                 clearedCount++;
                 logDebug_ACU(`[手动重填预清理] 已清理消息索引 ${idx} 上选中表的范围内旧数据 (标签: ${isolationKey || '无'})`);
@@ -5131,6 +5148,7 @@ export async function clearManualRefillSheetDataInRange_ACU(
     targetSheetKeys: string[] | null = null,
     outResult?: { retainedArchiveRows?: boolean },
     refillGuide?: Record<string, any> | null,
+    refillTemplate?: Record<string, any> | null,
 ): Promise<number> {
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填范围清理必须指定目标表。');
@@ -5149,7 +5167,7 @@ export async function clearManualRefillSheetDataInRange_ACU(
         if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
             throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
         }
-        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope, outResult, refillGuide);
+        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope, outResult, refillGuide, refillTemplate);
     });
 }
 

@@ -1604,16 +1604,24 @@ function isFillSource_ACU(source: TableMutationSourceV2_ACU): boolean {
   return source === 'auto_fill' || source === 'manual_fill' || source === 'group_fill';
 }
 
+function correctionOwner_ACU(source: TableMutationSourceV2_ACU | undefined, requested: number, root: number | null) {
+  return source && isFillSource_ACU(source) && root !== null && requested < root ? requested : undefined;
+}
 export function assertWriteTargetNotBeforeReplayRoot_ACU(options: {
   chat: any[];
   isolationKey: string;
   targetMessageIndex: number;
+  source?: TableMutationSourceV2_ACU;
   ownerMessageIndex?: number;
-}): { allow: true; reason?: never } | { allow: false; reason: string; targetMessageIndex: number; latestFullCheckpointIndex: number } {
+}): { allow: true; reason?: never; targetMessageIndex?: number } | { allow: false; reason: string; targetMessageIndex: number; latestFullCheckpointIndex: number } {
   const { chat, isolationKey, targetMessageIndex, ownerMessageIndex } = options;
   if (!Number.isInteger(targetMessageIndex) || targetMessageIndex < 0) return { allow: true };
   const latestRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
-  if (isReplayWriteTargetAllowed_ACU(targetMessageIndex, latestRootIndex, ownerMessageIndex)) return { allow: true };
+  const owner = ownerMessageIndex ?? correctionOwner_ACU(options.source, targetMessageIndex, latestRootIndex);
+  const target = owner !== undefined && ownerMessageIndex === undefined ? latestRootIndex! : targetMessageIndex;
+  if (isReplayWriteTargetAllowed_ACU(target, latestRootIndex, owner)) {
+    return target === targetMessageIndex ? { allow: true } : { allow: true, targetMessageIndex: target };
+  }
   return {
     allow: false,
     reason: `写目标不符合 V2 回放根约束：targetMessageIndex=${targetMessageIndex}, latestReplayRootIndex=${latestRootIndex}。`,
@@ -4048,9 +4056,9 @@ async function persistTableMutationLogV2Core_ACU(
   } : undefined);
   const latestReplayRootIndex = latestFullCheckpoint?.index ?? null;
   const fill = isFillSource_ACU(options.source);
-  const correction = fill && latestFullCheckpoint && requested.index < latestFullCheckpoint.index;
-  const target = correction ? latestFullCheckpoint : requested;
-  const ownerMessageIndex = correction ? requested.index : undefined;
+  const ownerMessageIndex = correctionOwner_ACU(options.source, requested.index, latestReplayRootIndex);
+  const correction = ownerMessageIndex !== undefined;
+  const target = correction ? latestFullCheckpoint! : requested;
   if (correction) hasExistingCheckpoint = true;
   const writesReplayArtifact = operations.length > 0 || hasMetadataOnlyFillEvent || hasProgress || replacement !== null;
   // 阶段 F：单目标 persist 内部两次同 boundary 冷 replay 的去重证据。
@@ -4611,7 +4619,7 @@ async function persistTableMutationLogV2Core_ACU(
     logDebug_ACU(`[V2 Persist] 仅更新 manualRefillProgress，不追加 mutation entry: messageIndex=${target.index}`);
   }
 
-  const mergeCorrections = fill && !correction && frame.checkpoint && frame.logEntries.some(log => log.ownerMessageIndex !== undefined);
+  const mergeCorrections = fill && !isProgressOnly && !correction && frame.checkpoint && frame.logEntries.some(log => log.ownerMessageIndex !== undefined);
   replacementIsolatedDataByMessageIndex.set(target.index, isolatedData);
   if (temporaryBaselineUpgrade || provisionalConvergenceReplay) {
     const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);

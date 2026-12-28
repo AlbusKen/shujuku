@@ -15,7 +15,7 @@ import { buildAutoUpdatePlan_ACU, executeAutoUpdatePlan_ACU } from '../../src/se
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { disposeStorageProvider, getCurrentProviderMode, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
 import { purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
-import { prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU, executeCardUpdateCore_ACU } from '../../src/service/table/update-orchestrator';
+import { applyUnifiedGroupFillResponses_ACU, prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU, executeCardUpdateCore_ACU } from '../../src/service/table/update-orchestrator';
 import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
 import { applyChatTemplateSnapshotWithReconciliation_ACU, followGlobalTemplateForCurrentChat_ACU } from '../../src/service/template/template-preset-service';
 import * as runtime from '../../src/service/runtime/state-manager';
@@ -174,6 +174,38 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     expect(getCurrentProviderMode()).toBe(mode);
   }
   const edit = (native: string, sql: string) => `<tableEdit><!--\n${mode === 'sqlite' ? sql : native}\n--></tableEdit>`;
+  it('存档前分组提交不是初始化，行操作写入更正且冷读保留', async () => {
+    await seed(0);
+    await coldStart();
+    const baseSnapshot = structuredClone(runtime.currentJsonTableData_ACU)!;
+    const tableEditText = mode === 'sqlite' ? "UPDATE sheet_a SET name='更正' WHERE row_id=1" : 'updateRow(0,0,{"0":"更正"})';
+    const result = await applyUnifiedGroupFillResponses_ACU([{
+      success: true, attempt: 1, tableEditText, aiResponse: `<tableEdit>\n<!--\n${tableEditText}\n-->\n</tableEdit>`,
+      job: { groupKey: 'a', groupId: 1, batchNumber: 1, saveTargetIndex: 2, targetSheetKeys: ['sheet_a'],
+        updateMode: 'auto_standard', messagesForContext: [], baseSnapshot, isImportMode: false },
+    }] as any, baseSnapshot, { saveTargetIndex: 2, updateMode: 'auto_standard', isImportMode: false });
+    expect(result.success, result.error).toBe(true);
+    const logs = host.chat[18].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries;
+    expect(logs).toMatchObject([{ ownerMessageIndex: 2, targetMessageIndex: 18 }]);
+    expect(logs[0].operations).toHaveLength(1);
+    await coldStart();
+    expect(runtime.currentJsonTableData_ACU?.sheet_a.content.slice(1)).toEqual([['1', '更正'], ['2', '保留']]);
+  });
+  it('追平跨存档按原批量请求，不因存档切段，逐批保留行改动', async () => {
+    await seed(15);
+    advance(21);
+    await coldStart();
+    host.respond.mockResolvedValueOnce(edit('updateRow(0,0,{"0":"更正"})', "UPDATE sheet_a SET name='更正' WHERE row_id=1"))
+      .mockResolvedValue(empty);
+    const result = await orchestrateManualCatchUp_ACU(['sheet_a'], refresh);
+    expect(result.success, result.error).toBe(true);
+    expect(floors()).toEqual([[16,17,18], [19,20,21]]);
+    expect(result.committedBucketCount).toBe(2);
+    expect(host.chat[18].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].ownerMessageIndex).toBe(17);
+    await coldStart();
+    expect(runtime.currentJsonTableData_ACU?.sheet_a.content.slice(1)).toEqual([['1', '更正'], ['2', '保留']]);
+  });
+
   it.each([[false,20],[true,20],[false,21],[true,21]] as const)('手动填表 clear=%s 楼层=%i 保留结构和自动补列资格', async (clearBeforeUpdate, floor) => {
     await init(19, false, false, floor);
     await coldStart();
