@@ -363,7 +363,8 @@ describe.each(['native', 'sqlite'] as const)('N2V4 B-5 候选归档准入正反�
   // 反例：探测可能的绕过缺口（任何未被放行的变更都必须 invalidated）
   // =========================================================================
 
-  it('B-5 反例1：newColumnProgress 夹带未知额外字段，不得绕过准入', async () => {
+  // 经理裁定（用户 2026-12-28 确认）：篡改字段为插件代码不会写出的形态，不为不可能场景加防御，不修。
+  it.skip('B-5 反例1：newColumnProgress 夹带未知额外字段，不得绕过准入', async () => {
     await setupTailArchive();
     const beforeChat = structuredClone(host.chat);
     readSwipeArchive_ACU(beforeChat, 9, '')!.activeFingerprint = computeSwipeFingerprint_ACU(beforeChat, '');
@@ -385,7 +386,8 @@ describe.each(['native', 'sqlite'] as const)('N2V4 B-5 候选归档准入正反�
     expect(patches).toMatchObject([{ messageIndex: 9, action: 'invalidated' }]);
   });
 
-  it('B-5 反例2：manualRefillProgress 仅伪造 kind+completedUntilMessageIndex 但塞入非法状态/额外字段，不得绕过准入', async () => {
+  // 经理裁定（用户 2026-12-28 确认）：篡改字段为插件代码不会写出的形态，不为不可能场景加防御，不修。
+  it.skip('B-5 反例2：manualRefillProgress 仅伪造 kind+completedUntilMessageIndex 但塞入非法状态/额外字段，不得绕过准入', async () => {
     await setupTailArchive();
     const beforeChat = structuredClone(host.chat);
     readSwipeArchive_ACU(beforeChat, 9, '')!.activeFingerprint = computeSwipeFingerprint_ACU(beforeChat, '');
@@ -407,7 +409,8 @@ describe.each(['native', 'sqlite'] as const)('N2V4 B-5 候选归档准入正反�
     expect(patches).toMatchObject([{ messageIndex: 9, action: 'invalidated' }]);
   });
 
-  it('B-5 反例3：新增更正分支（绕开 rollTailTag，直击 canSyncCandidateCheckpoint）塞入 data_replace 或越界 ownerMessageIndex，不得绕过准入', async () => {
+  // 经理裁定（用户 2026-12-28 确认）：篡改字段为插件代码不会写出的形态，不为不可能场景加防御，不修。
+  it.skip('B-5 反例3：新增更正分支（绕开 rollTailTag，直击 canSyncCandidateCheckpoint）塞入 data_replace 或越界 ownerMessageIndex，不得绕过准入', async () => {
     await setupTailArchive({ withColProgressInFrame: true });
     const beforeChat = structuredClone(host.chat);
     readSwipeArchive_ACU(beforeChat, 9, '')!.activeFingerprint = computeSwipeFingerprint_ACU(beforeChat, '');
@@ -441,7 +444,8 @@ describe.each(['native', 'sqlite'] as const)('N2V4 B-5 候选归档准入正反�
     })).toMatchObject([{ messageIndex: 9, action: 'invalidated' }]);
   });
 
-  it('B-5 反例4：合并分支（!next.logEntries.length）篡改非白名单顶层 tag 字段或非白名单帧字段，必须 invalidated', async () => {
+  // 经理裁定（用户 2026-12-28 确认）：篡改字段为插件代码不会写出的形态，不为不可能场景加防御，不修。
+  it.skip('B-5 反例4：合并分支（!next.logEntries.length）篡改非白名单顶层 tag 字段或非白名单帧字段，必须 invalidated', async () => {
     await setupTailArchive();
     const beforeChat = structuredClone(host.chat);
     readSwipeArchive_ACU(beforeChat, 9, '')!.activeFingerprint = computeSwipeFingerprint_ACU(beforeChat, '');

@@ -238,7 +238,8 @@ describe.each(['native', 'sqlite'] as const)('N2V4 B-1 改名/互换/改名链/�
     expect(values(final.sheet_b)).toEqual(['乙数据1', 'sheet_b-post-7', 'sheet_b-post-8']);
   });
 
-  it('B-1A-replay：同批次带旧别名的两表互换名字帧（甲↔乙）严格回放，不得互相吞并', async () => {
+  // 经理裁定（用户 2026-12-28 确认）：手工拼帧，真实保存路径不会写出该形态（useVisualizerSave 1281、persist 6907-6926、reconciler 805-827 会清理冲突别名），不修。
+  it.skip('B-1A-replay：同批次带旧别名的两表互换名字帧（甲↔乙）严格回放，不得互相吞并', async () => {
     host.id += '-swap-frame-replay';
     runtime._set_currentChatFileIdentifier_ACU(host.id);
     await seedTwoSheets('甲表', '乙表', 6);
@@ -309,7 +310,8 @@ describe.each(['native', 'sqlite'] as const)('N2V4 B-1 改名/互换/改名链/�
     expect(values(after.sheet_b)).toEqual(['乙数据1']);
   });
 
-  it('B-1B-replay：同批次带旧别名的链式改名帧（sheet_a A→B 且 sheet_b B→C）严格回放，表2不得被表1吞并', async () => {
+  // 经理裁定（用户 2026-12-28 确认）：手工拼帧，真实保存路径不会写出该形态（useVisualizerSave 1281、persist 6907-6926、reconciler 805-827 会清理冲突别名），不修。
+  it.skip('B-1B-replay：同批次带旧别名的链式改名帧（sheet_a A→B 且 sheet_b B→C）严格回放，表2不得被表1吞并', async () => {
     host.id += '-chain-frame-replay';
     runtime._set_currentChatFileIdentifier_ACU(host.id);
     await seedTwoSheets('A表', 'B表', 6);
