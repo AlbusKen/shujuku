@@ -1,35 +1,17 @@
-/**
- * service/table/manual-catch-up-provisional-bridge.ts
- *
- * 一键追平后置 Full Checkpoint 的临时锚点与边界汇合（provisional bridge）。
- *
- * 背景：当追平目标早于现有正式 full checkpoint、且 selected sheet 需要从开头补齐时，
- * 直接向目标楼层写增量会被 persist 的 `target < latestFullCheckpoint` fail-fast 拒绝。
- * 本模块为本次 run 建立临时 full checkpoint，一路填到原 full 边界后，把 selected sheets
- * 的累计结果原子折叠为原 full frame 上的 sheet_rebase，恢复原正式根。
- *
- * 不变量（对应计划 §3.2）：
- *  - 稳定态单正式根；provisional 建立后持久化态仍只有一个 active full（原 full 只存于 recovery backup）；
- *  - 可回放提交：每个 committed bucket 都能在临时根上 bounded replay，最终被汇合；
- *  - 边界汇合：非目标表/原 provenance/日志/其他隔离数据不被覆盖，selected sheets 等于累计结果；
- *  - 零猜测恢复：runId/原根指纹/聊天标识/隔离键/frame 拓扑不匹配时 fail-closed；
- *  - 终态：complete/stopped/failed/sync_pending 只在 session finalize/rollback 后写入。
- */
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { notifyMaterialCheckpointFloor_ACU } from '../chat/material-checkpoint-sync';
 import { readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
-import { logDebug_ACU, logWarn_ACU, logError_ACU } from '../../shared/utils';
+import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { loadTableStateFromFramesV2Detailed_ACU, loadTableStatesAtBoundariesFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
-import { buildCanonicalFullCheckpoint_ACU, buildCanonicalSheetCheckpoint_ACU } from './canonical-checkpoint-builder';
+import { buildCanonicalSheetCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import type {
   ManualCatchUpProvisionalBridgeV1_ACU,
   TableStorageFrameV2_ACU,
-  TableV2RecoveryBackup_ACU,
 } from './storage-frame-v2-types';
 import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { scheduleSummaryVectorMirrorFlushAfterPersist_ACU } from '../vector/summary-vector-index-flush-queue';
@@ -141,31 +123,6 @@ export function getOriginalFullFrameFingerprint_ACU(frame: TableStorageFrameV2_A
 }
 
 /**
- * 定位原正式 full checkpoint 所在消息与 frame。
- * 返回全部 full checkpoint（正序）+ 最后一个（replay 的正式根）。
- * 调用方必须校验唯一性；存在多个 full 时不得把任一当作唯一根。
- */
-export function findOriginalFullCheckpoint_ACU(
-  chat: any[],
-  isolationKey: string,
-): {
-  all: Array<{ messageIndex: number; message: any; tagData: any; frame: TableStorageFrameV2_ACU }>;
-  latest: { messageIndex: number; message: any; tagData: any; frame: TableStorageFrameV2_ACU } | null;
-} {
-  const all: Array<{ messageIndex: number; message: any; tagData: any; frame: TableStorageFrameV2_ACU }> = [];
-  chat.forEach((message, messageIndex) => {
-    if (!message || message.is_user) return;
-    const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
-    if (!isV2TagData_ACU(tagData)) return;
-    const checkpoint = tagData.storageFrame?.checkpoint;
-    if (checkpoint?.kind === 'full') {
-      all.push({ messageIndex, message, tagData, frame: tagData.storageFrame as TableStorageFrameV2_ACU });
-    }
-  });
-  return { all, latest: all.length > 0 ? all[all.length - 1] : null };
-}
-
-/**
  * 检查当前聊天是否存在 active provisional bridge session（任何消息、任何隔离键）。
  * 应用启动、加载聊天或任意新表写入前调用。
  */
@@ -189,25 +146,6 @@ export function hasActiveProvisionalBridgeAnywhere_ACU(chat: any[]): boolean {
 }
 
 /**
- * 写 bridge 元数据到目标消息的 isolation tag（非 replay 字段）。
- * 不负责保存；调用方必须在事务/候选提交内调用并 strict save。
- */
-export function writeProvisionalBridgeToMessage_ACU(
-  message: any,
-  isolationKey: string,
-  bridge: ManualCatchUpProvisionalBridgeV1_ACU,
-): void {
-  const container = readIsolatedDataContainer_ACU(message) || {};
-  const existingTag = container[isolationKey];
-  const tagData: Record<string, unknown> = isV2TagData_ACU(existingTag)
-    ? (existingTag as unknown as Record<string, unknown>)
-    : { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [] } };
-  tagData[MANUAL_CATCH_UP_BRIDGE_FIELD_ACU] = JSON.parse(JSON.stringify(bridge));
-  container[isolationKey] = tagData as any;
-  message.TavernDB_ACU_IsolatedData = container;
-}
-
-/**
  * 从消息的 isolation tag 移除 bridge 元数据（finalize 后清理）。
  */
 export function clearProvisionalBridgeFromMessage_ACU(message: any, isolationKey: string): void {
@@ -218,67 +156,6 @@ export function clearProvisionalBridgeFromMessage_ACU(message: any, isolationKey
     delete (tagData as unknown as Record<string, unknown>)[MANUAL_CATCH_UP_BRIDGE_FIELD_ACU];
   }
   message.TavernDB_ACU_IsolatedData = container;
-}
-
-/**
- * 推进 active bridge 的 lastCommittedTargetIndex（单调递增，禁止回退）。
- * 在 bucket strict commit 的同一次保存中调用：返回更新后的根消息 isolatedData
- * 供 persist 合并进替换集合，保证“bucket 已提交”与“bridge 进度已推进”原子落盘，
- * 避免崩溃后 recover 把已提交数据误判为零提交而回滚丢弃。
- */
-export function advanceProvisionalBridgeCommitProgress_ACU(
-  chat: any[],
-  isolationKey: string,
-  saveTargetIndex: number,
-):
-  | { ok: true; status: 'advanced'; messageIndex: number; isolatedData: Record<string, any> }
-  | { ok: true; status: 'already_committed' }
-  | { ok: false; code: 'bridge_missing' | 'phase_invalid' | 'boundary_reached' | 'root_missing'; error: string } {
-  const bridge = readActiveProvisionalBridge_ACU(chat, isolationKey);
-  if (!bridge) return { ok: false, code: 'bridge_missing', error: '未找到 active provisional bridge session，无法推进提交进度。' };
-  if (bridge.phase !== 'provisional_active') {
-    return { ok: false, code: 'phase_invalid', error: `provisional bridge 当前 phase=${bridge.phase}，不允许推进提交进度。` };
-  }
-  if (saveTargetIndex >= bridge.originalFullCheckpointIndex) {
-    return { ok: false, code: 'boundary_reached', error: `bucket 目标 ${saveTargetIndex} 已到达原 full 边界，应先 finalize 而不是推进 provisional 进度。` };
-  }
-  if (saveTargetIndex <= bridge.lastCommittedTargetIndex) {
-    // 重试同一 bucket：进度已包含该目标，幂等放行（不重复推进）。
-    return { ok: true, status: 'already_committed' };
-  }
-  const nextBridge: ManualCatchUpProvisionalBridgeV1_ACU = {
-    ...bridge,
-    lastCommittedTargetIndex: saveTargetIndex,
-    updatedAt: Date.now(),
-  };
-  const rootMessage = chat[bridge.provisionalRootIndex];
-  if (!rootMessage) {
-    return { ok: false, code: 'root_missing', error: `provisional root 楼层 ${bridge.provisionalRootIndex} 不存在，无法推进提交进度。` };
-  }
-  writeProvisionalBridgeToMessage_ACU(rootMessage, isolationKey, nextBridge);
-  const container = readIsolatedDataContainer_ACU(rootMessage) || {};
-  return { ok: true, status: 'advanced', messageIndex: bridge.provisionalRootIndex, isolatedData: container };
-}
-
-
-/**
- * 恢复备份（recoveryKind='manual_catch_up_provisional_bridge'）写入原根消息的 recoveryBackup。
- * 用于 bridge 建立时把被替换的原 full frame 留作事故复盘证据。
- */
-export function buildProvisionalBridgeRecoveryBackup_ACU(
-  bridge: ManualCatchUpProvisionalBridgeV1_ACU,
-  originalFrame: TableStorageFrameV2_ACU,
-): TableV2RecoveryBackup_ACU {
-  return {
-    version: 1,
-    createdAt: Date.now(),
-    recoveryKind: 'manual_catch_up_provisional_bridge',
-    sourceMessageIndex: bridge.originalFullCheckpointIndex,
-    storageFrame: JSON.parse(JSON.stringify(originalFrame)),
-    ...(bridge.lastCommittedTargetIndex >= 0
-      ? { failedMessageIndex: bridge.lastCommittedTargetIndex }
-      : {}),
-  };
 }
 
 /**
@@ -347,17 +224,6 @@ export function assertBridgeScopeMatchesLiveChat_ACU(
 }
 
 /**
- * 计算追平 bucket 是否仍处于 provisional 阶段（目标早于原 full 边界）。
- */
-export function isTargetBeforeOriginalFullCheckpoint_ACU(
-  bridge: ManualCatchUpProvisionalBridgeV1_ACU,
-  saveTargetIndex: number,
-): boolean {
-  return bridge.phase !== 'finalized'
-    && saveTargetIndex < bridge.originalFullCheckpointIndex;
-}
-
-/**
  * 校验手动追平 bucket 是否被当前 bridge 授权写入。
  * 不通过全局布尔放行：必须匹配 runId、isolationKey、聊天标识与目标区间。
  */
@@ -386,262 +252,6 @@ export function authorizeManualCatchUpBucketWrite_ACU(
   }
   return { ok: true };
 }
-
-
-/**
- * 建立 provisional bridge（t4）。
- *
- * 在 exclusive 写事务中：
- *   1. 校验唯一正式 full checkpoint、chatKey/isolationKey 与原 frame 指纹；
- *   2. 仅允许 selected sheets 的第一缺口位于该 checkpoint 之前；
- *   3. 构造 provisional 基线：非目标表沿用原 full 数据；selected sheets 若
- *      lastCompletedAiFloor === 0 使用当前有效模板的 header/seed 基线；
- *      若声称存在 checkpoint 前已完成历史但无法从持久化证据重建 start-1 状态则 blocked；
- *   4. 在追平范围首个有效 AI 楼层写 canonical provisional full checkpoint（reason='manual'，
- *      带 run provenance）；
- *   5. 完整备份原 full frame 并从原位置移除 replay full（原位置不得留下会在 provisional
- *      基线上重复执行的未知 artifact）；
- *   6. 候选聊天分别 replay 到首 bucket 前、原 full 边界和聊天末端，验证非目标表与预期一致；
- *   7. strict save，失败完整回滚。
- *
- * 关键限制：建立后稳定持久化态仍只有一个 active full；原 full 只存在于 recovery backup。
- */
-export async function establishProvisionalBridge_ACU(
-  runId: string,
-  selectedSheetKeys: string[],
-  rangeStartMessageIndex: number,
-  originalFullCheckpointIndex: number,
-  options: {
-    /** selected sheet 在 checkpoint 前是否存在无法重建的已完成历史（start-1 状态缺失）。 */
-    selectedSheetBaselines?: Record<string, { lastCompletedAiFloor: number; headerOnly: boolean }>;
-    templateData?: Record<string, any>;
-    chatKey?: string;
-    isolationKey?: string;
-  } = {},
-): Promise<
-  | { ok: true; bridge: ManualCatchUpProvisionalBridgeV1_ACU; provisionalRootIndex: number }
-  | { ok: false; error: string; diagnosticCode?: string }
-> {
-  const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
-  const chatKey = options.chatKey ?? currentChatFileIdentifier_ACU;
-  const initialChat = getChatArray_ACU();
-  const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
-
-  return runTableWriteTransaction_ACU({
-    source: 'manual_fill',
-    reason: 'establishManualCatchUpProvisionalBridge',
-    isolationKey,
-    writeSet: [{ kind: 'all' }],
-    maintenanceMode: 'exclusive',
-  }, async () => {
-    const chat = getChatArray_ACU();
-    if (!Array.isArray(chat) || chat.length === 0) {
-      return { ok: false, error: '聊天记录为空，无法建立 provisional bridge。' };
-    }
-    if (!isBridgeOperationChatCurrent_ACU(initialChat, operationScope)) {
-      return { ok: false, error: 'provisional bridge 建立等锁期间聊天已切换，已取消写入。' };
-    }
-    if (getActiveChatStorageIdentity_ACU(chat) !== chatKey) {
-      return { ok: false, error: '当前聊天与请求 chatKey 不匹配，拒绝建立 provisional bridge。' };
-    }
-    if (getCurrentIsolationKey_ACU() !== isolationKey) {
-      return { ok: false, error: '当前隔离键与请求不匹配，拒绝建立 provisional bridge。' };
-    }
-    if (hasActiveProvisionalBridgeAnywhere_ACU(chat)) {
-      return { ok: false, error: '已存在 active provisional bridge session，拒绝建立第二个临时根。', diagnosticCode: 'provisional_bridge_conflict' };
-    }
-    if (!Array.isArray(selectedSheetKeys) || selectedSheetKeys.length === 0) {
-      return { ok: false, error: 'provisional bridge 需要至少一个 selected sheet。' };
-    }
-
-    const { all: allOriginalFulls, latest: original } = findOriginalFullCheckpoint_ACU(chat, isolationKey);
-    if (!original) {
-      return { ok: false, error: '未找到正式 full checkpoint，无法建立 provisional bridge。' };
-    }
-    // 唯一正式 full 承诺（本文件顶部不变量 §3.2）：存在多个 full 时拒绝建立，
-    // 绝不把任一 full 当作唯一根，避免 provisional 基线与冗余 full 竞争回放根。
-    if (allOriginalFulls.length !== 1) {
-      return {
-        ok: false,
-        error: `存在 ${allOriginalFulls.length} 个 full checkpoint（${allOriginalFulls.map(item => item.messageIndex).join('、')}），provisional bridge 只允许基于唯一正式 full 建立。`,
-        diagnosticCode: 'provisional_bridge_multiple_full_checkpoints',
-      };
-    }
-    if (original.messageIndex !== originalFullCheckpointIndex) {
-      return { ok: false, error: `原 full checkpoint 楼层与请求不一致：expected=${originalFullCheckpointIndex}, actual=${original.messageIndex}。` };
-    }
-    if (!Number.isInteger(rangeStartMessageIndex) || rangeStartMessageIndex < 0 || rangeStartMessageIndex >= originalFullCheckpointIndex) {
-      return { ok: false, error: `追平起始楼层必须早于原 full 边界：rangeStart=${rangeStartMessageIndex}, originalFull=${originalFullCheckpointIndex}。` };
-    }
-
-    const originalFrame = JSON.parse(JSON.stringify(original.frame)) as TableStorageFrameV2_ACU;
-    const originalFingerprint = getOriginalFullFrameFingerprint_ACU(originalFrame);
-    const checkpoint = originalFrame.checkpoint;
-    if (!checkpoint || checkpoint.kind !== 'full') {
-      return { ok: false, error: '原 full frame 缺少 checkpoint，无法建立 provisional bridge。' };
-    }
-
-    // 2. 仅允许 selected sheets 的第一缺口位于该 checkpoint 之前。
-    //    若 selected sheet 在原 full 之前已有完成历史但无法重建 start-1 状态，则 blocked。
-    const templateData = options.templateData || {};
-    const provisionalData: Record<string, any> = {
-      mate: JSON.parse(JSON.stringify(checkpoint.data?.mate ?? { type: 'acu' })),
-    };
-    for (const [sheetKey, sheetValue] of Object.entries(checkpoint.data || {})) {
-      if (!sheetKey.startsWith('sheet_')) continue;
-      if (selectedSheetKeys.includes(sheetKey)) continue;
-      provisionalData[sheetKey] = JSON.parse(JSON.stringify(sheetValue));
-    }
-    for (const sheetKey of selectedSheetKeys) {
-      const baseline = options.selectedSheetBaselines?.[sheetKey];
-      const templateSheet = templateData?.[sheetKey];
-      if (baseline && baseline.lastCompletedAiFloor > 0) {
-        // 声称存在 checkpoint 前已完成历史但系统无法从持久化证据重建 start-1 状态。
-        return {
-          ok: false,
-          error: `selected sheet ${sheetKey} 在原 full 之前存在已完成历史（lastCompletedAiFloor=${baseline.lastCompletedAiFloor}），但系统无法从持久化重建 start-1 基线；已 blocked，避免用未来状态倒灌过去。`,
-          diagnosticCode: 'provisional_baseline_unreconstructable',
-        };
-      }
-      const headerOnly = baseline?.headerOnly !== false;
-      const sourceSheet = templateSheet && typeof templateSheet === 'object'
-        ? templateSheet
-        : checkpoint.data?.[sheetKey];
-      if (!sourceSheet || typeof sourceSheet !== 'object') {
-        return { ok: false, error: `selected sheet ${sheetKey} 缺少模板/原 full 数据，无法构造 provisional 基线。` };
-      }
-      const cloned = JSON.parse(JSON.stringify(sourceSheet));
-      if (headerOnly && Array.isArray(cloned.content) && cloned.content.length > 1) {
-        cloned.content = [cloned.content[0]];
-      }
-      delete cloned.seedRows;
-      provisionalData[sheetKey] = cloned;
-    }
-
-    // 3. 构造 provisional full checkpoint（reason='manual'，带 run provenance）。
-    const now = Date.now();
-    const provisionalCheckpointResult = buildCanonicalFullCheckpoint_ACU({
-      createdAt: now,
-      reason: 'manual',
-      data: provisionalData as any,
-      event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
-      context: { messageIndex: rangeStartMessageIndex, aiFloor: 1, isolationKey, reason: 'manual' },
-    });
-    if (!provisionalCheckpointResult.checkpoint) {
-      return { ok: false, error: `无法构建 provisional full checkpoint：${provisionalCheckpointResult.error}` };
-    }
-
-    // 4. 在原 full 位置暂存：完整备份原 full frame，并从原位置移除 replay full。
-    //    原位置不得留下会在 provisional 基线上重复执行的未知 artifact。
-    const candidateChat = JSON.parse(JSON.stringify(chat)) as any[];
-    const provisionalMessage = candidateChat[rangeStartMessageIndex];
-    if (!provisionalMessage || provisionalMessage.is_user) {
-      return { ok: false, error: `追平起始楼层 ${rangeStartMessageIndex} 不是有效 AI 楼层。` };
-    }
-    const provisionalContainer = readIsolatedDataContainer_ACU(provisionalMessage) || {};
-    const provisionalTagData = isV2TagData_ACU(provisionalContainer[isolationKey])
-      ? JSON.parse(JSON.stringify(provisionalContainer[isolationKey]))
-      : { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [] } };
-    provisionalTagData.storageFrame = {
-      version: 2,
-      checkpoint: JSON.parse(JSON.stringify(provisionalCheckpointResult.checkpoint)),
-      headRevision: `provisional:${runId}`,
-      logEntries: [],
-    };
-    const bridge: ManualCatchUpProvisionalBridgeV1_ACU = {
-      version: 1,
-      kind: 'manual_catch_up_provisional_bridge',
-      runId,
-      chatKey,
-      isolationKey,
-      selectedSheetKeys: [...selectedSheetKeys],
-      rangeStartMessageIndex,
-      originalFullCheckpointIndex,
-      phase: 'provisional_active',
-      originalFullFrameFingerprint: originalFingerprint,
-      provisionalRootIndex: rangeStartMessageIndex,
-      lastCommittedTargetIndex: -1,
-      createdAt: now,
-      updatedAt: now,
-      originalFullFrame: originalFrame,
-    };
-    provisionalTagData[MANUAL_CATCH_UP_BRIDGE_FIELD_ACU] = bridge;
-    provisionalContainer[isolationKey] = provisionalTagData;
-    provisionalMessage.TavernDB_ACU_IsolatedData = provisionalContainer;
-
-    // 原 full frame 从原位置移除（保留 recoveryBackup 在原消息 tag 上）。
-    const originalMessage = candidateChat[originalFullCheckpointIndex];
-    const originalContainer = readIsolatedDataContainer_ACU(originalMessage) || {};
-    const originalTagData = originalContainer[isolationKey];
-    if (isV2TagData_ACU(originalTagData)) {
-      originalTagData.recoveryBackup = buildProvisionalBridgeRecoveryBackup_ACU(bridge, originalFrame);
-      originalTagData.storageFrame = { version: 2, logEntries: [] };
-    }
-    originalContainer[isolationKey] = originalTagData;
-    originalMessage.TavernDB_ACU_IsolatedData = originalContainer;
-
-    // 5. 候选聊天验证：首 bucket 前、原 full 边界、聊天末端。
-    try {
-      // 阶段 H：三个 boundary 共享同一起算根时一次前向捕获；跨根/越界时
-      // 内部回退逐次冷 replay 或抛错。校验语义与逐边界完全一致（下方循环不变）。
-      const boundaryStates = await loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(
-        candidateChat, isolationKey,
-        [rangeStartMessageIndex, originalFullCheckpointIndex - 1, candidateChat.length - 1],
-        { updateRuntimeState: false, compatibilityMode: 'disabled' },
-      );
-      for (const [boundary, replay] of boundaryStates) {
-        if (!replay || replay.baseKind !== 'full_checkpoint') {
-          return { ok: false, error: `provisional bridge 候选 replay 未建立正式基底：boundary=${boundary}。`, diagnosticCode: 'bridge_replay_mismatch' };
-        }
-        if (replay.requiresCheckpointConvergence || replay.compatibilityRepairs?.length) {
-          return { ok: false, error: `provisional bridge 候选 replay 依赖兼容修复：boundary=${boundary}。`, diagnosticCode: 'bridge_replay_mismatch' };
-        }
-        // 非目标表必须与原 full 数据一致。
-        for (const [sheetKey, sheetValue] of Object.entries(checkpoint.data || {})) {
-          if (!sheetKey.startsWith('sheet_') || selectedSheetKeys.includes(sheetKey)) continue;
-          const replaySheet = replay.data?.[sheetKey] as { content?: unknown } | undefined;
-          const originalSheet = sheetValue as { content?: unknown } | undefined;
-          if (JSON.stringify(replaySheet?.content) !== JSON.stringify(originalSheet?.content)) {
-            return { ok: false, error: `provisional bridge 候选 replay 非目标表不一致：${sheetKey}。`, diagnosticCode: 'bridge_replay_mismatch' };
-          }
-        }
-      }
-    } catch (error: any) {
-      return { ok: false, error: `provisional bridge 候选 replay 验证异常：${error?.message || String(error)}`, diagnosticCode: 'bridge_replay_mismatch' };
-    }
-
-    // 6. strict save，失败仅在仍在原聊天时回滚。
-    if (!isBridgeOperationScopeCurrent_ACU(chat, operationScope)) {
-      return { ok: false, error: 'provisional bridge 建立提交前聊天已切换，已取消写入。' };
-    }
-    const before = JSON.parse(JSON.stringify(chat));
-    notifyMaterialCheckpointFloor_ACU(candidateChat, rangeStartMessageIndex);
-    try {
-      chat.length = 0;
-      chat.push(...candidateChat);
-      writeMessageIdentity_ACU(provisionalMessage, {
-        enabled: settings_ACU.dataIsolationEnabled,
-        code: settings_ACU.dataIsolationCode,
-      });
-      await saveChatToHostStrict_ACU();
-    } catch (error: any) {
-      const errMsg = error?.message || String(error);
-      if (isBridgeOperationChatCurrent_ACU(chat, operationScope)) {
-        chat.length = 0;
-        chat.push(...before);
-        return { ok: false, error: `provisional bridge 建立严格保存失败：${errMsg}` };
-      }
-      return { ok: false, error: `provisional bridge 建立严格保存失败，且期间聊天已切换，未改动当前聊天内存：${errMsg}` };
-    }
-    logDebug_ACU(`[ManualCatchUpBridge] 已建立 provisional full checkpoint：runId=${runId}, root=${rangeStartMessageIndex}, originalFull=${originalFullCheckpointIndex}, sheets=${selectedSheetKeys.join('、')}。`);
-    return {
-      ok: true,
-      bridge,
-      provisionalRootIndex: rangeStartMessageIndex,
-    };
-  });
-}
-
 
 /**
  * 到达原 full 边界时原子汇合（t6）。

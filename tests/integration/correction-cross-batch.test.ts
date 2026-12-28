@@ -257,7 +257,8 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     await cross();
     runtime.settings_ACU.manualUpdateBatchSize=size; const count=size===3?2:4;
     const controller = new AbortController();
-    const spy=vi.spyOn(staging,'commitStagedSheetsAtFullBoundaryAtomic_ACU');
+    expect(staging).not.toHaveProperty('commitStagedSheetsAtFullBoundaryAtomic_ACU');
+    const spy=vi.spyOn(staging,'createTableFillStagingRunContext_ACU');
     const originalSession=sessionApi.createTableFillStagingSession_ACU;
     const stageCalls:any[]=[];
     vi.spyOn(sessionApi,'createTableFillStagingSession_ACU').mockImplementation((...args)=>{

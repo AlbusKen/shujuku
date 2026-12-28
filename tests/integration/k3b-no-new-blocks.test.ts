@@ -248,7 +248,6 @@ import {
   persistTableMutationLogV2_ACU,
 } from '../../src/service/table/storage-frame-v2-persist';
 import {
-  executeAutoFillStagingGroups_ACU,
   executeCardUpdateCore_ACU,
   orchestrateManualCatchUp_ACU,
   orchestrateManualUpdate_ACU,
@@ -611,9 +610,6 @@ describe('R4：完整存档后有兼容过渡根', () => {
       const result = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
         processUpdates: processUpdates_ACU,
         processGroupedUpdates: processGroupedRuntimeChunk_ACU,
-        processStagingGroupedUpdates: (groups, mode, opts) => executeAutoFillStagingGroups_ACU(groups, mode, {
-          ...opts, boundary: plan.boundary,
-        }),
         refreshData,
         loadAllChatMessages: async () => undefined,
         purgeOldLayerData: async () => undefined,

@@ -4,7 +4,7 @@
  * 覆盖四类核心场景（native 与 sqlite 双模式，均跑写盘与冷回放）：
  * 1. 形态 A：单个完整存档（含既有行冲突保护 + 空表无冲突跨存档成功）
  * 2. 形态 B：两个完整存档，未在存档前填写的 sheet_ally 保持不变，sheet_bag 正确跨存档写入
- * 3. 自动填表：真实入口（buildAutoUpdatePlan_ACU + executeAutoUpdatePlan_ACU）与 executeAutoFillStagingGroups_ACU
+ * 3. 自动填表：真实入口（buildAutoUpdatePlan_ACU + executeAutoUpdatePlan_ACU）与 processGroupedRuntimeChunk_ACU
  * 4. 建档后追平：单组 batchSize=1 与两组并发（保留已建存档与备份并明确报错，单选无冲突表可成功追平）
  * 5. 补充覆盖：三张表进度各不相同、批次大小 1 与 >1、切换聊天与保存失败完整回滚。
  *
@@ -225,7 +225,7 @@ import {
   persistTableMutationLogV2_ACU,
 } from '../../src/service/table/storage-frame-v2-persist';
 import {
-  executeAutoFillStagingGroups_ACU,
+
   orchestrateManualCatchUp_ACU,
   processGroupedRuntimeChunk_ACU,
   processUpdates_ACU,
@@ -618,10 +618,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
       const autoRes = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
         processUpdates: (indices, updateMode, opts) => processUpdates_ACU(indices, updateMode, opts),
         processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
-        processStagingGroupedUpdates: (groups, updateMode, opts) => executeAutoFillStagingGroups_ACU(groups, updateMode, {
-          ...opts,
-          boundary: plan.boundary,
-        }),
+
         refreshData: async () => refreshMergedDataAndNotify_ACU() as any,
         loadAllChatMessages: async () => undefined,
         purgeOldLayerData: async () => undefined,
@@ -632,7 +629,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
       expect(coldConflict?.data?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
       expect(coldConflict?.data?.sheet_quest?.content?.slice(1)).toEqual([['1', '主线任务']]);
 
-      // 2) 直调 executeAutoFillStagingGroups_ACU 混合组（sheet_bag 跨存档无冲突，sheet_ally 仅边界后）：sheet_ally 不得被清空
+      // 2) 直调混合组（sheet_bag 跨存档无冲突，sheet_ally 仅边界后）：sheet_ally 不得被清空
       resetAll(mode, 5);
       const fullEmptyBag = {
         mate: { type: 'chatSheets', version: 1 },
@@ -658,11 +655,11 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         await reloadStorageProvider();
       }
       h.callCustomOpenAI.mockImplementation(bagEdits('自动药水', 70));
-      const directRes = await executeAutoFillStagingGroups_ACU([
+      const directRes = await processGroupedRuntimeChunk_ACU([
         { key: 'g0', groupId: 0, indices: [0, 1, 2], batchSize: 5, sheetKeys: ['sheet_bag'], requestOptions: null },
         { key: 'g1', groupId: 1, indices: [2], batchSize: 5, sheetKeys: ['sheet_ally'], requestOptions: null },
       ], 'auto_independent', {
-        boundary: { fullCheckpointIndices: [1], requiresBoundaryStaging: true },
+        replaceExistingIncremental: true, preserveReadableExistingIncremental: true, syncAfterCommit: false,
       });
       const coldDirect = await coldReplayStrict();
       expect(directRes.success).toBe(true);
@@ -694,10 +691,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
       const cleanAutoRes = await executeAutoUpdatePlan_ACU(cleanPlan, h.state.settings, vi.fn(), {
         processUpdates: (indices, updateMode, opts) => processUpdates_ACU(indices, updateMode, opts),
         processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
-        processStagingGroupedUpdates: (groups, updateMode, opts) => executeAutoFillStagingGroups_ACU(groups, updateMode, {
-          ...opts,
-          boundary: cleanPlan.boundary,
-        }),
+
         refreshData: async () => refreshMergedDataAndNotify_ACU() as any,
         loadAllChatMessages: async () => undefined,
         purgeOldLayerData: async () => undefined,

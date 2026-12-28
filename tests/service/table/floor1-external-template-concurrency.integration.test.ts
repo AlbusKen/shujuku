@@ -130,7 +130,6 @@ import {
   processUpdatesBatch_ACU,
   executeCardUpdateCore_ACU,
   processGroupedRuntimeChunk_ACU,
-  executeAutoFillStagingGroups_ACU,
 } from '../../../src/service/table/update-orchestrator';
 import { resolveTableHistoryStatesFromChat_ACU } from '../../../src/service/table/table-history';
 import { createTableCrudApi } from '../../../src/presentation/bootstrap/api-groups/table-crud-api';
@@ -271,13 +270,6 @@ async function runAutoFillPlan(settingsObj: any) {
       ...(useGrouped ? {
         processGroupedUpdates: async (groups, mode, options) => processGroupedRuntimeChunk_ACU(groups, mode, options),
       } : {}),
-      processStagingGroupedUpdates: async (groups, mode, options) => executeAutoFillStagingGroups_ACU(groups, mode, {
-        ...options,
-        boundary: {
-          fullCheckpointIndices: plan.boundary?.fullCheckpointIndices || [],
-          requiresBoundaryStaging: plan.boundary?.requiresBoundaryStaging || false,
-        },
-      }),
       refreshData: async () => ({}),
       loadAllChatMessages: async () => {},
       purgeOldLayerData: async () => {},
