@@ -2,7 +2,7 @@ import type { ACUMessage } from '../../shared/host-api';
 import { hasAnyTableData_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { getV2ImportBaselineAiFloor_ACU } from './table-import-baseline';
-import { getLatestFrameSheetCheckpoint_ACU } from './storage-frame-v2-sheet-events';
+import { getFrameSheetCheckpointRecords_ACU, getLatestFrameSheetCheckpoint_ACU } from './storage-frame-v2-sheet-events';
 import { hasTransitionCheckpointTagData_ACU, redirectReplaySheetKey_ACU, resolveProgressIdentity_ACU } from './storage-frame-v2-replay';
 import { mergeNewColumnProgress_ACU } from './new-column-fill';
 import { isReplayableV2TagData_ACU, type V2FrameRef_ACU } from './storage-frame-v2-root';
@@ -354,12 +354,39 @@ export function resolveTableHistoryStatesFromChat_ACU(
     for (const [sheetKey, options] of uniqueOptions) {
         let baseline = importBaselineBySheetKey.get(sheetKey) ?? 0;
         const keys = [sheetKey, ...(mergedKeys.get(sheetKey) ?? [])];
+        // 若表在原加入层之前已被追平/重填写入，resolveProgressIdentity_ACU 不再认定加入基线生效；
+        // 但后续加列/改名等单表快照可能已抄写过该加入层的 lastImportBaselineAiFloor，
+        // 不得把已被越过的加入基线误当成真正的导入基线。
+        const supersededIntroFloors = introductionFloors.has(sheetKey) ? null : new Set<number>();
         for (const { frame, aiFloor } of framesByIsolation.get(options.isolationKey)!) {
             if (!isV2TagData_ACU({ storageFrame: frame })) continue;
             for (const key of keys) {
+                if (supersededIntroFloors) {
+                    try {
+                        for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
+                            const cp = record.checkpoint;
+                            if ((record.recordKey === key || cp?.sheetKey === key)
+                                && cp?.timeline?.kind === 'sheet_introduction'
+                                && !cp.scheduleSummary?.lastFilledAiFloor) {
+                                const introBaseline = cp.scheduleSummary?.lastImportBaselineAiFloor;
+                                supersededIntroFloors.add(
+                                    typeof introBaseline === 'number' && Number.isInteger(introBaseline) && introBaseline > 0 && introBaseline <= aiFloor
+                                        ? introBaseline
+                                        : aiFloor,
+                                );
+                            }
+                        }
+                    } catch { /* 畸形时间线记录由下方读取路径处理 */ }
+                }
                 // 旧导入存档可能只有表数据、没有该键的摘要。换键后保留这份导入起点，
                 // 不把它当作填表记录，也不覆盖显式保存的进度。
-                const imported = getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor);
+                let imported = getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor);
+                if (imported > 0 && supersededIntroFloors?.has(imported)) {
+                    const checkpointBaseline = frame.checkpoint
+                        ? getV2ImportBaselineAiFloor_ACU({ ...frame, perSheetCheckpoints: undefined, sheetTimelineEvents: undefined }, key, aiFloor)
+                        : 0;
+                    if (imported > checkpointBaseline) imported = checkpointBaseline;
+                }
                 const inheritedImport = keys.length > 1 && frame.checkpoint?.reason === 'import'
                     && frame.checkpoint.data[key] && !frame.checkpoint.scheduleSummary?.[key];
                 baseline = Math.max(baseline, inheritedImport ? aiFloor : imported);
