@@ -4,6 +4,7 @@ import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { getV2ImportBaselineAiFloor_ACU } from './table-import-baseline';
 import { getLatestFrameSheetCheckpoint_ACU } from './storage-frame-v2-sheet-events';
 import { hasTransitionCheckpointTagData_ACU, redirectReplaySheetKey_ACU, resolveProgressIdentity_ACU } from './storage-frame-v2-replay';
+import { mergeNewColumnProgress_ACU } from './new-column-fill';
 import { isReplayableV2TagData_ACU, type V2FrameRef_ACU } from './storage-frame-v2-root';
 
 export interface TableHistoryState_ACU {
@@ -358,7 +359,7 @@ export function resolveTableHistoryStatesFromChat_ACU(
             for (const key of keys) {
                 baseline = Math.max(baseline, getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor));
                 const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
-                if (Array.isArray(columns)) newColumns.set(sheetKey, columns);
+                if (Array.isArray(columns)) newColumns.set(sheetKey, mergeNewColumnProgress_ACU(newColumns.get(sheetKey), columns));
             }
         }
         importBaselineBySheetKey.set(sheetKey, baseline);

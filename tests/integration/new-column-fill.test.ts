@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { useVisualizerConfigEditing } from '../../src/presentation-v2/composables/visualizer/useVisualizerConfigEditing';
 import { useVisualizerData } from '../../src/presentation-v2/composables/visualizer/useVisualizerData';
 import { useVisualizerSave } from '../../src/presentation-v2/composables/visualizer/useVisualizerSave';
@@ -23,7 +24,7 @@ import { buildCanonicalFullCheckpoint_ACU } from '../../src/service/table/canoni
 import { collectV2FullCheckpointIndices_ACU, writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
 import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 
-const host = vi.hoisted(() => ({ chat: [] as any[], id: 'new-column-fill', template: '', respond: vi.fn() }));
+const host = vi.hoisted(() => ({ chat: [] as any[], id: 'new-column-fill', template: '', respond: vi.fn(), save: vi.fn() }));
 vi.mock('../../src/service/ai/prompt-builder', async original => ({
   ...(await original<typeof import('../../src/service/ai/prompt-builder')>()),
   callCustomOpenAI_ACU: host.respond,
@@ -37,8 +38,9 @@ vi.mock('../../src/data/gateways/chat-gateway', async original => ({
   ...(await original<typeof import('../../src/data/gateways/chat-gateway')>()),
   getChatArray_ACU: () => host.chat,
   getCurrentChatId_ACU: () => host.id,
-  saveChatToHostStrict_ACU: vi.fn().mockResolvedValue(undefined),
-  saveChatToHost_ACU: vi.fn().mockResolvedValue(undefined),
+  saveChatToHostStrict_ACU: host.save,
+  saveChatToHostCoalesced_ACU: host.save,
+  saveChatToHost_ACU: host.save,
 }));
 vi.mock('../../src/data/repositories/profile-repo', async original => ({
   ...(await original<typeof import('../../src/data/repositories/profile-repo')>()),
@@ -75,12 +77,17 @@ async function applyTemplate(template: Record<string, any>) {
 }
 
 describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
+  const disk = `tests/integration/.new-column-${process.pid}-${mode}.json`;
+  const writeChat = () => writeFileSync(disk, JSON.stringify(host.chat));
+  const readChat = () => JSON.parse(readFileSync(disk, 'utf8'));
+  const frame = (index: number) => host.chat[index].TavernDB_ACU_IsolatedData?.['']?.storageFrame;
   beforeEach(() => {
     localStorage.clear();
     setActivePinia(createPinia());
     host.chat = [{ is_user: false, mes: '初始数据' }];
     host.template = '';
     host.respond.mockReset();
+    host.save.mockReset().mockImplementation(async () => writeChat());
     runtime._set_wasStoppedByUser_ACU(false);
     Object.assign(runtime.settings_ACU, {
       manualUpdateContextDepth: 5, manualUpdateBatchSize: 3, tableMaxRetries: 1, autoUpdateTokenThreshold: 0, skipUpdateFloors: 0,
@@ -98,7 +105,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     clearLiveReplayCache_ACU();
   });
 
-  afterEach(() => disposeStorageProvider());
+  afterEach(() => { disposeStorageProvider(); rmSync(disk, { force: true }); });
 
   function history(sheetKey: string) {
     return resolveTableHistoryStateFromChat_ACU(host.chat, {
@@ -164,9 +171,9 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
       purgeOldLayerData: async () => {}, loadAllChatMessages: async () => {}, refreshData: refresh,
     } as any);
   }
-  async function coldStart() {
+  async function coldStart(chat = JSON.parse(JSON.stringify(host.chat))) {
     disposeStorageProvider();
-    host.chat = JSON.parse(JSON.stringify(host.chat));
+    host.chat = chat;
     runtime._set_allChatMessages_ACU(host.chat);
     runtime._set_currentJsonTableData_ACU(null);
     await refresh();
@@ -174,6 +181,63 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     expect(getCurrentProviderMode()).toBe(mode);
   }
   const edit = (native: string, sql: string) => `<tableEdit><!--\n${mode === 'sqlite' ? sql : native}\n--></tableEdit>`;
+  async function addColumnAt21(withValues = true) {
+    const { mate } = await seed(19, 19, Array.from({ length: 7 }, (_, i) => [String(i + 1), '原值']));
+    advance(21);
+    await applyTemplate({ mate, sheet_a: sheet('A', true), sheet_b: sheet('B') });
+    await coldStart(readChat());
+    advance(22);
+    host.respond.mockResolvedValue(empty);
+    if (!withValues) return;
+    for (let i = 0; i < 7; i++) {
+      const memo = i ? `补${i + 1}` : '首批';
+      host.respond.mockResolvedValueOnce(edit(`updateRow(0,${i},{"1":"${memo}"})`,
+        `UPDATE sheet_a SET memo='${memo}' WHERE row_id=${i + 1};`));
+    }
+  }
+  it('补列空编辑的进度随批次落在存档，冷启动不被后来的初始进度覆盖', async () => {
+    await addColumnAt21(false);
+    const controller = new AbortController();
+    host.respond.mockResolvedValueOnce(empty).mockImplementationOnce(async () => { controller.abort(); return empty; });
+    expect((await catchUp(controller)).outcome).toBe('stopped');
+    await coldStart(readChat());
+    expect(frame(18).newColumnProgress.sheet_a[0].completedAiFloor).toBe(3);
+    expect(frame(20).newColumnProgress.sheet_a[0].completedAiFloor).toBe(0);
+    expect(history('sheet_a').newColumns?.[0].completedAiFloor).toBe(3);
+    expect((await prepareManualCatchUpPlan_ACU(keys)).plan?.waves[0].startAiFloor).toBe(4);
+  });
+  it('21 层加列，补 1～19 按批末层归属，进度同帧，抵达存档合并', async () => {
+    await addColumnAt21();
+    const saved: unknown[] = [];
+    host.save.mockImplementation(async () => {
+      writeChat();
+      const root = frame(18);
+      saved.push([root.newColumnProgress?.sheet_a?.[0].completedAiFloor,
+        root.logEntries.map((log: any) => [log.targetMessageIndex, log.ownerMessageIndex])]);
+    });
+    const result = await catchUp();
+    expect(result.success, result.error).toBe(true);
+    expect(floors()).toEqual([[1,2,3],[4,5,6],[7,8,9],[10,11,12],[13,14,15],[16,17,18],[19],[20],[21,22]]);
+    const ends = [3,6,9,12,15,18];
+    expect(saved.slice(0, 7)).toEqual([...ends.map(end => [end, ends.filter(n => n <= end).map(n => [18, n - 1])]), [19, []]]);
+    await coldStart(readChat());
+    expect(history('sheet_a').newColumns?.[0].completedAiFloor).toBe(19);
+    expect((await replay()).sheet_a.content.slice(1).map((row: string[]) => row[2])).toEqual(['首批','补2','补3','补4','补5','补6','补7']);
+  });
+  it.each(['删除', '重新生成'])('%s最新层后，已提交的新列值和进度不丢', async action => {
+    await addColumnAt21();
+    const controller = new AbortController();
+    host.respond.mockReset().mockResolvedValueOnce(edit('updateRow(0,0,{"1":"首批"})', "UPDATE sheet_a SET memo='首批' WHERE row_id=1;"));
+    host.respond.mockImplementationOnce(async () => { controller.abort(); return empty; });
+    expect((await catchUp(controller)).outcome).toBe('stopped');
+    const chat = readChat();
+    chat.pop();
+    if (action === '重新生成') chat.push({ is_user: false, mes: '新回复' });
+    await coldStart(chat);
+    expect((await replay()).sheet_a.content[1]).toEqual(['1', '原值', '首批']);
+    expect(history('sheet_a').newColumns?.[0].completedAiFloor).toBe(3);
+    expect((await prepareManualCatchUpPlan_ACU(keys)).plan?.waves[0].startAiFloor).toBe(4);
+  });
   it('存档前分组提交不是初始化，行操作写入更正且冷读保留', async () => {
     await seed(0);
     await coldStart();

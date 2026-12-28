@@ -36,7 +36,7 @@ import { getAggregatedSummaryVectorIndexSnapshot_ACU } from '../vector/summary-v
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { isVectorPipelineEnabledForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
 
-import { countAiMessagesUpToIndex_ACU, getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFromChat_ACU, getLatestAiMessageIndexFromChat_ACU } from './table-history';
+import { countAiMessagesUpToIndex_ACU, getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFromChat_ACU } from './table-history';
 import { planManualCatchUpWaves_ACU, type ManualCatchUpPlan_ACU, type ManualCatchUpWave_ACU } from './manual-fill-planner';
 import { getFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
@@ -3665,8 +3665,7 @@ async function processGroupedRuntimeChunkCore_ACU(
             const batchNumber = i + 1;
             const firstMessageIndexOfBatch = batchIndices[0];
             const lastMessageIndexOfBatch = batchIndices[batchIndices.length - 1];
-            const finalSaveTargetIndex = group.newColumnBatch
-                ? getLatestAiMessageIndexFromChat_ACU(executionScope.promptMessages) : lastMessageIndexOfBatch;
+            const finalSaveTargetIndex = lastMessageIndexOfBatch;
 
             const updateMode = resolveUpdateMode_ACU(mode);
             const bucketKey = `${group.newColumnBatch ? 'columns' : ''}${finalSaveTargetIndex}|${batchNumber}|${updateMode}|${options.isImportMode === true ? 1 : 0}`;
@@ -3736,7 +3735,10 @@ async function processGroupedRuntimeChunkCore_ACU(
             break;
         }
         const writeIndex = admission?.targetMessageIndex ?? bucket.saveTargetIndex;
+        // 补列需要看到刚加入的列，但归属和写入边界仍取本批末层。
+        const columnBatch = bucket.plannedJobs[0].group.newColumnBatch;
         const hasLaterMutations = !options.isImportMode
+            && !columnBatch
             && (!options.buildManualRefillSession || (isSqliteMode() && !chatView))
             && hasV2StateMutationsAfterMessageIndex_ACU(bucketLiveChat, executionScope.isolationKey, writeIndex);
         const isHistoricalBoundedSqlBucket = isSqliteMode()
@@ -3771,7 +3773,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                 bucketFirstMessageIndex - 1,
             );
             const mergeBaseMaxMessageIndex = resolveBucketMergeBaseMaxMessageIndex_ACU({
-                lowerBound: Math.max(mergeBaseLowerBound, admission?.targetMessageIndex ?? -1),
+                lowerBound: columnBatch ? bucketLiveChat.length - 1 : Math.max(mergeBaseLowerBound, admission?.targetMessageIndex ?? -1),
                 saveTargetIndex: writeIndex,
                 chat: bucketLiveChat,
                 isolationKey: executionScope.isolationKey,

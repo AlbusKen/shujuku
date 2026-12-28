@@ -14,6 +14,7 @@ import { ensureStableRowIdsForSeedRows_ACU, getCurrentChatTemplateScopeState_ACU
 import { getEffectiveGlobalTemplateForChat_ACU } from '../template/chat-scope/chat-scope-global-template';
 import { formatCanonicalRowIssues_ACU, isEmptyCanonicalRowId_ACU, normalizeCanonicalTableRows_ACU, restoreLegacyRowIdentity_ACU } from '../../shared/canonical-row-normalizer';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
+import { mergeNewColumnProgress_ACU } from './new-column-fill';
 import { applySheetSchemaMigrationOperation_ACU } from './table-schema-migration';
 import { canonicalizeDisplayName_ACU, getPhysicalTableNameFromResolvedMap_ACU, getPhysicalTableNameForSheet_ACU, resolvePhysicalTableNames_ACU } from '../../shared/sheet-identity';
 import { parseDDLTableName } from '../../shared/ddl-utils';
@@ -3376,7 +3377,11 @@ export function collectReplayRootSchedule_ACU(
 
   for (const ref of frameRefs) {
     if (!transitionRef && checkpointRef && ref.messageIndex < checkpointRef.messageIndex) continue;
-    if (ref.frame.newColumnProgress) Object.assign(columnProgress, ref.frame.newColumnProgress);
+    if (ref.frame.newColumnProgress) {
+      for (const [key, columns] of Object.entries(ref.frame.newColumnProgress)) {
+        columnProgress[key] = mergeNewColumnProgress_ACU(columnProgress[key], columns);
+      }
+    }
     const frameArtifactsAfterCutoff = !transitionRef
       || isFrameArtifactAfterSpv79TransitionCutoff_ACU(ref.messageIndex, transitionRef.checkpoint);
     // per-sheet artifact 没有 operationIndex；cutoff 消息及之前均由私有根的 summary 覆盖。

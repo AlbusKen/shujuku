@@ -1,4 +1,4 @@
-import { reconcileNewColumns_ACU } from './new-column-fill';
+import { mergeNewColumnProgress_ACU, reconcileNewColumns_ACU } from './new-column-fill';
 import { resolveTableHistoryStatesFromChat_ACU } from './table-history';
 import { getChatArray_ACU, saveChatToHost_ACU, saveChatToHostCoalesced_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
@@ -4051,12 +4051,12 @@ async function persistTableMutationLogV2Core_ACU(
   // 复用定位完整存档的遍历，只取本批涉及表的最新补列记录。
   const progressKeys = options.newColumnProgress ? Object.keys(options.newColumnProgress)
     : options.source === 'auto_fill' ? filledSheetKeys : [];
-  const latestColumns = new Map<string, { index: number; columns: import('./new-column-fill').NewColumnFill_ACU[] }>();
-  const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length ? (frame, index) => {
+  const latestColumns = new Map<string, import('./new-column-fill').NewColumnFill_ACU[]>();
+  const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length ? frame => {
     if (!frame.newColumnProgress && !frame.checkpoint?.scheduleSummary) return;
     for (const key of progressKeys) {
       const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
-      if (Array.isArray(columns)) latestColumns.set(key, { index, columns });
+      if (Array.isArray(columns)) latestColumns.set(key, mergeNewColumnProgress_ACU(latestColumns.get(key), columns));
     }
   } : undefined);
   const latestReplayRootIndex = latestFullCheckpoint?.index ?? null;
@@ -4257,18 +4257,11 @@ async function persistTableMutationLogV2Core_ACU(
   for (const key of progressKeys) {
     const updates = options.newColumnProgress?.[key];
     const latest = latestColumns.get(key);
-    if (!updates && !latest?.columns.some(column => column.autoPending)) continue;
-    const columns = latest ? latest.columns.map(column => updates
+    if (!updates && !latest?.some(column => column.autoPending)) continue;
+    const columns = latest ? latest.map(column => updates
       ? updates.find(update => update.header === column.header) ?? column
       : { ...column, autoPending: false }) : updates!;
-    let destination = frame;
-    if (latest && latest.index > target.index) {
-      const index = latest.index;
-      const next = replacementIsolatedDataByMessageIndex.get(index) ?? cloneIsolatedData_ACU(chat[index]);
-      replacementIsolatedDataByMessageIndex.set(index, next);
-      destination = getOrInitV2Frame_ACU(next, isolationKey, index);
-    }
-    (destination.newColumnProgress ??= {})[key] = deepClone_ACU(columns);
+    (frame.newColumnProgress ??= {})[key] = deepClone_ACU(columns);
   }
   if (options.manualRefillProgress) {
     frame.manualRefillProgress = deepClone_ACU(options.manualRefillProgress);
@@ -4627,7 +4620,7 @@ async function persistTableMutationLogV2Core_ACU(
     logDebug_ACU(`[V2 Persist] 仅更新 manualRefillProgress，不追加 mutation entry: messageIndex=${target.index}`);
   }
 
-  const mergeCorrections = fill && !isProgressOnly && !correction && frame.checkpoint && frame.logEntries.some(log => log.ownerMessageIndex !== undefined);
+  const mergeCorrections = fill && (!isProgressOnly || options.newColumnProgress) && !correction && frame.checkpoint && frame.logEntries.some(log => log.ownerMessageIndex !== undefined);
   replacementIsolatedDataByMessageIndex.set(target.index, isolatedData);
   if (temporaryBaselineUpgrade || provisionalConvergenceReplay) {
     const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
