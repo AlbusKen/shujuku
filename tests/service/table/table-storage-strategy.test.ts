@@ -175,9 +175,21 @@ describe('table-storage-strategy', () => {
       expect(provider.mode).toBe('native');
     });
 
+    it('设置先变化时读取仍返回原实例且不触发 dispose 或创建', () => {
+      const original = getActiveStorageProvider();
+      mockStorageMode = 'sqlite';
+      expect(getStorageProvider()).toBe(original);
+      expect(original?.dispose).not.toHaveBeenCalled();
+      expect(allCreatedProviders).toHaveLength(0);
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(false);
+    });
+
     it('懒初始化：未初始化时自动创建', () => {
+      disposeStorageProvider();
+      mockStorageMode = 'sqlite';
       const provider = getStorageProvider();
       expect(provider).not.toBeNull();
+      expect(provider.mode).toBe('sqlite');
     });
   });
 
@@ -588,21 +600,25 @@ describe('table-storage-strategy', () => {
       expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
     });
 
-    it('R9 切到 native 抛错且已懒建替换实例，ensure 重新加载', async () => {
+    it('R9 切到 native 时读取不更换实例，失败回滚后 ensure 复用原 SQLite', async () => {
       mockStorageMode = 'sqlite';
       await initStorageProvider();
+      const original = getActiveStorageProvider();
+      const health = getStorageRuntimeHealth_ACU();
       mockStorageMode = 'native';
-      nativeReloadStarted = () => { getStorageProvider(); };
+      const read = vi.fn(getStorageProvider);
+      nativeReloadStarted = read;
       nativeReloadGate = Promise.reject(new Error('合并失败'));
       await expect(switchStorageMode('native')).rejects.toThrow('合并失败');
-      const lazy = getActiveStorageProvider();
-      expect(getStorageRuntimeHealth_ACU()).toMatchObject({
-        status: 'failed', expectedMode: 'native', activeMode: 'native', failureCode: 'provider_init_failed',
-      });
+      expect(read).toHaveReturnedWith(original);
+      expect(getActiveStorageProvider()).toBe(original);
+      expect(original?.dispose).not.toHaveBeenCalled();
+      expect(getStorageRuntimeHealth_ACU()).toEqual(health);
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(false);
       nativeReloadGate = null;
-      const reloaded = await ensureStorageProviderReady_ACU();
-      expect(reloaded).not.toBe(lazy);
-      expect(reloaded.loadFromChat).toHaveBeenCalledOnce();
+      mockStorageMode = 'sqlite';
+      await expect(ensureStorageProviderReady_ACU()).resolves.toBe(original);
+      expect(original?.loadFromData).toHaveBeenCalledOnce();
       expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
     });
 
@@ -692,16 +708,18 @@ describe('table-storage-strategy', () => {
       expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual(pending);
     });
 
-    it('R8 切到 native 时懒建了实例但加载抛错，ensure 遇到 pending 拒绝重载并保留登记', async () => {
+    it('R8 切到 native 时读取保留原实例，加载抛错后，ensure 遇到 pending 拒绝重载并保留登记', async () => {
       mockStorageMode = 'sqlite';
       await initStorageProvider();
+      const original = getActiveStorageProvider();
       mockStorageMode = 'native';
       nativeReloadStarted = () => { getStorageProvider(); };
       nativeReloadGate = Promise.reject(new Error('合并失败'));
       await expect(switchStorageMode('native')).rejects.toThrow('合并失败');
       nativeReloadGate = null;
       const active = getActiveStorageProvider();
-      expect(active?.mode).toBe('native');
+      expect(active).toBe(original);
+      expect(active?.mode).toBe('sqlite');
       const scope = { chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU() };
       const pending = { all: false, sheetKeys: ['sheet_0'] };
       markRuntimeOnlyPendingSheets_ACU(scope, pending);

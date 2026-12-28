@@ -162,13 +162,8 @@ export function isStorageRuntimeBusyOrUnready_ACU(): boolean {
  * 如果尚未初始化，会根据当前设置自动创建
  */
 export function getStorageProvider(): ITableStorageProvider {
-  const mode = getCurrentStorageMode();
-  if (!currentProvider || currentProvider.mode !== mode) {
-    if (currentProvider) {
-      logDebug_ACU(`[StorageStrategy] Provider 模式变化，重建: ${currentProvider.mode} → ${mode}`);
-      currentProvider.dispose();
-    }
-    // 懒初始化：根据当前模式创建 Provider
+  if (!currentProvider) {
+    const mode = getCurrentStorageMode();
     currentProvider = createProvider(mode);
     logDebug_ACU(`[StorageStrategy] 懒初始化 Provider: ${mode}`);
   }
