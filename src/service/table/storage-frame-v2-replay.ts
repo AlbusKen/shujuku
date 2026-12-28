@@ -2463,6 +2463,17 @@ function applyReplaySheetDefinitions_ACU(
     } else {
       // 模板结构事件按名保留数据；普通单表快照仍保留显式数据替换语义。
       const sheet = deepClone_ACU(checkpoint.data);
+      // 模板加列时快照含当时的行。后补到更早楼层的值优先，只从加列快照取原先不存在的列。
+      const previous = candidate[checkpoint.sheetKey] as Sheet_ACU | undefined;
+      if (checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
+          && previous && sheet.content.length > 1 && checkpoint.scheduleSummary?.newColumns?.length) {
+        const rows = new Map(previous.content.slice(1).map(row => [row[0], row]));
+        const indices = sheet.content[0].map(name => previous.content[0].indexOf(name));
+        for (const row of sheet.content.slice(1)) {
+          const prior = rows.get(row[0]);
+          if (prior) indices.forEach((index, i) => { if (index >= 0) row[i] = prior[index]; });
+        }
+      }
       const batchSource = allFrameTimelineCheckpoints ?? checkpoints;
       const batchIndex = allFrameTimelineCheckpoints ? allFrameTimelineCheckpoints.indexOf(checkpoint) : index;
       const batchContext = resolveCommitBatchIdentityContext_ACU(
@@ -3126,6 +3137,10 @@ async function applyTableOperationV2Core_ACU(
     if (operation.kind === 'sheet_schema_migrate') {
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
       const sourceState = buildReplayCandidate_ACU(effectiveRuntime, state, options);
+      const existing = sourceState[operation.sheetKey] as Sheet_ACU | undefined;
+      if (existing && operation.beforeSchema.headers.length < operation.targetSchema.headers.length
+        && existing.sourceData?.ddl === operation.targetSchema.ddl
+        && JSON.stringify(existing.content[0]) === JSON.stringify(operation.targetSchema.headers)) return;
       const candidate = await applySheetSchemaMigrationOperation_ACU(sourceState, operation);
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。

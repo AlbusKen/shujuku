@@ -1688,6 +1688,7 @@ function collectScopedAfterDataSheetKeys_ACU(options: PersistTableMutationV2Opti
   };
   addKeys(options.filledSheetKeys);
   addKeys(options.candidateChangedSheetKeys);
+  if (options.newColumnProgress) addKeys(Object.keys(options.newColumnProgress));
   addKeys(options.groupKeys);
   addKeys(options.replaceExistingIncremental?.targetSheetKeys);
 
@@ -4133,6 +4134,27 @@ async function persistTableMutationLogV2Core_ACU(
         afterData,
       ))
     : new Map<number, Record<string, any>>();
+  const aiFloor = countAiFloor_ACU(chat, requested.index);
+  // 加列前的批次只把表头放到存档，绝不前移当前行。与行操作共用候选、校验和回滚。
+  const rootIndex = latestFullCheckpoint?.index;
+  if (rootIndex !== undefined && options.newColumnProgress) {
+    const original = readIsolatedTagData_ACU(chat[rootIndex], isolationKey).storageFrame as TableStorageFrameV2_ACU;
+    for (const [key, columns] of Object.entries(options.newColumnProgress)) {
+      const source = afterData[key] as Sheet_ACU | undefined;
+      const stored = getLatestFrameSheetCheckpoint_ACU(original, key)?.data ?? original.checkpoint?.data[key] as Sheet_ACU | undefined;
+      if (!source || !stored || !columns.some(column => column.addedAiFloor > aiFloor
+        && !stored.content[0].includes(column.header) && source.content[0].includes(column.header))) continue;
+      const next = replacementIsolatedDataByMessageIndex.get(rootIndex) ?? cloneIsolatedData_ACU(chat[rootIndex]);
+      const root = getOrInitV2Frame_ACU(next, isolationKey, rootIndex);
+      const structure = deepClone_ACU({ ...stored, content: [source.content[0]],
+        sourceData: { ...stored.sourceData, ddl: source.sourceData?.ddl } });
+      appendFrameSheetTimelineEvents_ACU(root, [{
+        kind: 'sheet_full', reason: 'schema_change', createdAt: Date.now(), sheetKey: key, data: structure,
+        timeline: { kind: 'sheet_rebase', activateAtMessageIndex: rootIndex, afterSeq: getValidatedFrameTimelineBaseSeq_ACU(root) },
+      }]);
+      replacementIsolatedDataByMessageIndex.set(rootIndex, next);
+    }
+  }
   const preWriteChat = replacementIsolatedDataByMessageIndex.size > 0
     ? buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex)
     : chat;
@@ -4281,7 +4303,6 @@ async function persistTableMutationLogV2Core_ACU(
   }
   const shouldAppendLogEntry = operations.length > 0 || hasMetadataOnlyFillEvent;
   const now = Date.now();
-  const aiFloor = countAiFloor_ACU(chat, requested.index);
   let entry: TableMutationLogEntryV2_ACU | undefined;
 
   // 临时补锚收敛：把 replay 期间的 compatibility 锚点固化为根帧 per-sheet checkpoint。
@@ -6519,6 +6540,8 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // 换模板新引入的空表没有覆盖此前内容。显式记录零覆盖，区别于缺少摘要的旧聊天。
       const emptyTemplateSheet = options.reason === 'chat_template_reconciliation'
         && latestFullCheckpoint && target.index > latestFullCheckpoint.index
+        && !requestedChanges.some(item => item.kind === 'rebase'
+          && JSON.stringify((activeReplayState[item.sheetKey] as Sheet_ACU)?.content[0]) !== JSON.stringify(item.sheetData.content[0]))
         && introductionSheets.get(change.sheetKey)?.content.length === 1;
       const baseline = emptyTemplateSheet ? 0 : introductionBaselineAiFloor_ACU(currentAiFloor, target.index, latestFullCheckpoint?.index, scheduleSummary);
       if (baseline || emptyTemplateSheet) {
