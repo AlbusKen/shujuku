@@ -201,7 +201,7 @@ describe('SqlConsolePage', () => {
     expect((storagePanel.textContent || '').split('选择表格数据的存储模式').length - 1).toBe(1);
     expect(storagePanel.querySelectorAll('.acu-panel__title')).toHaveLength(1);
     expect(storagePanel.querySelector('.acu-panel__title')?.textContent?.trim()).toBe('存储模式');
-    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('SQL 控制台');
+    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('存储模式');
     expect(page!.querySelector('.acu-page-header')).toBeNull();
 
     mount.__resetAcuV2MountForTests();

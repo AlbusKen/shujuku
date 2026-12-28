@@ -254,7 +254,7 @@ describe('ModuleHubPage', () => {
 
     expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(dialogStore.active?.kind).toBe('confirm');
-    expect(dialogStore.active?.title).toContain('SQL 控制台');
+    expect(dialogStore.active?.title).toContain('存储模式');
 
     dialogStore.cancelActive();
     await flushUi();

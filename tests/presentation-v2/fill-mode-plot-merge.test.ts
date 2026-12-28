@@ -264,11 +264,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('FillModePage · 填表与召回合并剧情推进', () => {
-  it('fillModeCopy.pageTitle 与顶栏标题均为「填表与召回」', async () => {
-    expect(fillModeCopy.pageTitle).toBe('填表与召回');
+describe('FillModePage · 填表模式与召回合并剧情推进', () => {
+  it('fillModeCopy.pageTitle 与顶栏标题均为「填表模式与召回」', async () => {
+    expect(fillModeCopy.pageTitle).toBe('填表模式与召回');
     const { mount } = await mountMergedFillModePage('classic');
-    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('填表与召回');
+    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('填表模式与召回');
     mount.__resetAcuV2MountForTests();
   });
 

@@ -47,7 +47,7 @@ export const FILL_MODE_INTROS: Record<FillMode_ACU, FillModeIntro> = {
 };
 
 export const fillModeCopy = {
-  pageTitle: '填表与召回',
+  pageTitle: '填表模式与召回',
   nav: {
     mode: '填表模式',
     plot: '剧情推进',

@@ -165,7 +165,7 @@ describe('independent-modules-service', () => {
     }
   });
 
-  it('老用户进阶/高级与显式开启迁移：保留实际启用模块（SQLite/contentReplace/worldSimulation/agent/developer）', () => {
+  it('老用户进阶/高级与显式开启迁移：保留实际启用模块，且未显式开启 Agent 接管时默认不自动开启 agent', () => {
     settings_ACU.storageMode = 'sqlite';
     settings_ACU.worldSimulationPageEnabled = true;
     settings_ACU.contentOptimizationSettings = { enabled: true };
@@ -176,13 +176,25 @@ describe('independent-modules-service', () => {
     });
     expect(res.ok).toBe(true);
     if (res.ok) {
-      expect(res.config.enabled.agent).toBe(true);
+      expect(res.config.enabled.agent).toBe(false);
       expect(res.config.enabled.continuation).toBe(true);
       expect(res.config.enabled.externalImport).toBe(true);
       expect(res.config.enabled.worldSimulation).toBe(true);
       expect(res.config.enabled.contentReplace).toBe(true);
       expect(res.config.enabled.sqlConsole).toBe(true);
       expect(res.config.enabled.developer).toBe(true);
+    }
+  });
+
+  it('老用户旧全局配置显式启用 Agent 接管时，迁移保留 agent=true', () => {
+    settings_ACU.plotSettings = { agentWorldbookControl: { mode: 'agent' } };
+    const res = ensureIndependentModulesMigrated_ACU({
+      legacyUiTier: 'medium',
+      isFreshInstall: false,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.config.enabled.agent).toBe(true);
     }
   });
 
@@ -305,7 +317,7 @@ describe('independent-modules-service', () => {
     expect(res.ok).toBe(true);
     if (res.ok) {
       expect(res.migrated).toBe(true);
-      expect(res.config.enabled.agent).toBe(true);
+      expect(res.config.enabled.agent).toBe(false);
       expect(res.config.enabled.continuation).toBe(true);
       expect(res.config.enabled.externalImport).toBe(true);
       expect(res.config.enabled.sqlConsole).toBe(true);

@@ -64,13 +64,13 @@ export const INDEPENDENT_MODULE_REGISTRY: readonly IndependentModuleMeta[] = Obj
   },
   {
     id: 'sqlConsole',
-    title: 'SQL 控制台',
-    description: '切换原生 JSON / SQLite 存储引擎并直接执行 SQL 查询或修改。',
+    title: '存储模式',
+    description: '切换原生 JSON / SQLite 存储引擎，并在 SQLite 模式下直接执行 SQL 查询或修改。',
     category: 'advanced',
     pageId: 'sql-console',
     requiresEnableConfirm: true,
-    confirmTitle: '开启 SQL 控制台',
-    confirmMessage: 'SQL 控制台可切换存储引擎并直接执行 SQL 语句，仅显示入口，不会自动执行危险操作。',
+    confirmTitle: '开启存储模式',
+    confirmMessage: '存储模式可切换原生 JSON / SQLite 存储引擎并直接执行 SQL 语句，仅显示入口，不会自动执行危险操作。',
   },
   {
     id: 'developer',

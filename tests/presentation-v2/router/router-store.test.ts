@@ -152,7 +152,7 @@ describe('router-store · 两段式导航注册表基线', () => {
     expect(r.pageRegistry.map(p => [p.id, p.title, p.group])).toEqual([
       ['dashboard', '仪表盘', 'memory'],
       ['api', 'API 配置', 'memory'],
-      ['fill-mode', '填表与召回', 'memory'],
+      ['fill-mode', '填表模式与召回', 'memory'],
       ['form-fill', '填表工作台', 'memory'],
       ['data-mgmt', '数据管理', 'memory'],
       ['logs', '运行日志', 'memory'],
@@ -162,7 +162,7 @@ describe('router-store · 两段式导航注册表基线', () => {
       ['world-simulation', '格林推演', 'addons'],
       ['import', '外部导入', 'addons'],
       ['content-replace', '正文替换', 'addons'],
-      ['sql-console', 'SQL 控制台', 'addons'],
+      ['sql-console', '存储模式', 'addons'],
       ['developer', '开发者选项', 'addons'],
     ]);
   });

@@ -22,6 +22,7 @@ import ContentReplacePage from '../pages/ContentReplacePage.vue';
 import SqlConsolePage from '../pages/SqlConsolePage.vue';
 import DeveloperPage from '../pages/DeveloperPage.vue';
 import { dashboardCopy } from '../copy/dashboard-copy';
+import { fillModeCopy } from '../copy/fill-mode-copy';
 
 export const ACU_V2_FORM_FILL_PAGE_ID = 'form-fill';
 export const ACU_V2_FILL_MODE_PAGE_ID = 'fill-mode';
@@ -30,7 +31,7 @@ export const ACU_V2_PAGE_REGISTRY: readonly AcuV2Page[] = Object.freeze([
   // 记忆模块（6 项）
   { id: 'dashboard', title: dashboardCopy.pageTitle, group: 'memory', component: markRaw(DashboardPage) },
   { id: 'api', title: 'API 配置', group: 'memory', component: markRaw(ApiPage) },
-  { id: ACU_V2_FILL_MODE_PAGE_ID, title: '填表与召回', group: 'memory', component: markRaw(FillModePage) },
+  { id: ACU_V2_FILL_MODE_PAGE_ID, title: fillModeCopy.pageTitle, group: 'memory', component: markRaw(FillModePage) },
   { id: ACU_V2_FORM_FILL_PAGE_ID, title: '填表工作台', group: 'memory', component: markRaw(FormFillPage) },
   { id: 'data-mgmt', title: '数据管理', group: 'memory', component: markRaw(DataMgmtPage) },
   { id: 'logs', title: '运行日志', group: 'memory', component: markRaw(LogViewerPage) },
@@ -42,7 +43,7 @@ export const ACU_V2_PAGE_REGISTRY: readonly AcuV2Page[] = Object.freeze([
   { id: 'world-simulation', title: '格林推演', group: 'addons', component: markRaw(WorldSimulationPage), moduleId: 'worldSimulation' },
   { id: 'import', title: '外部导入', group: 'addons', component: markRaw(ImportPage), moduleId: 'externalImport' },
   { id: 'content-replace', title: '正文替换', group: 'addons', component: markRaw(ContentReplacePage), moduleId: 'contentReplace' },
-  { id: 'sql-console', title: 'SQL 控制台', group: 'addons', component: markRaw(SqlConsolePage), moduleId: 'sqlConsole' },
+  { id: 'sql-console', title: '存储模式', group: 'addons', component: markRaw(SqlConsolePage), moduleId: 'sqlConsole' },
   { id: 'developer', title: '开发者选项', group: 'addons', component: markRaw(DeveloperPage), moduleId: 'developer' },
 ]);
 

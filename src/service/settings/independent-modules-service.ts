@@ -148,7 +148,7 @@ function computeLegacyMigratedConfig_ACU(
     schemaVersion: 1,
     migratedFromLegacy: true,
     enabled: {
-      agent: s?.plotSettings?.agentWorldbookControl?.mode === 'agent' || tierAboveLow,
+      agent: s?.plotSettings?.agentWorldbookControl?.mode === 'agent',
       continuation: tierAboveLow && s?.continuationPageEnabled !== false,
       worldSimulation: s?.worldSimulationPageEnabled === true,
       externalImport: tierAboveLow && s?.externalImportPageEnabled !== false,

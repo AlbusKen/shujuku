@@ -295,11 +295,11 @@ describe('真实生产日志误判防护矩阵', () => {
     );
     expect(vectorRequired.id).toBe('vector-rerank-required');
     expect(vectorRequired.steps.join(' ')).toContain('不能通过清空 Rerank');
-    expect(vectorRequired.steps.join(' ')).toContain('填表与召回');
+    expect(vectorRequired.steps.join(' ')).toContain('填表模式与召回');
 
     const embedding401 = resolveErrorTextHint('Embedding 请求失败 401: Invalid API key');
     expect(embedding401).toMatchObject({ id: 'vector-api-error', code: 'VECTOR_API_ERROR', httpStatus: 401 });
-    expect(embedding401.steps.join(' ')).toContain('填表与召回');
+    expect(embedding401.steps.join(' ')).toContain('填表模式与召回');
     expect(embedding401.steps.join(' ')).toContain('45 秒');
 
     const rerank429 = resolveErrorTextHint('Rerank 请求失败: 429 rate limit exceeded');
