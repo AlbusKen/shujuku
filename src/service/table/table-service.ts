@@ -6,9 +6,8 @@
 import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
-import { getUiSurface_ACU, showUiSurfaceToast_ACU } from '../../shared/ui-surface-registry';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
-import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, isSameChatWithChangedIsolation_ACU } from '../runtime/chat-operation-scope';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { applyTemplateScopeForCurrentChat_ACU } from '../settings/settings-service';
 import {
   attachSeedRowsToCurrentDataFromGuide_ACU,
@@ -473,39 +472,24 @@ async function initializeJsonTableInChatHistory_ACU(
   }
   logDebug_ACU('No database found in chat history. Initializing a new one from template.');
 
+  let parsedTemplate: ReturnType<typeof parseTableTemplateJson_ACU>;
   try {
-    const parsedTemplate = parseTableTemplateJson_ACU({ stripSeedRows: true });
-    if (isScopeCurrent && !isScopeCurrent()) {
-      return { initialized: false, scopeChanged: true };
-    }
-    _set_currentJsonTableData_ACU(parsedTemplate);
-    logDebug_ACU('Successfully initialized database in memory.');
+    parsedTemplate = parseTableTemplateJson_ACU({ stripSeedRows: true });
   } catch (error) {
     logError_ACU('Failed to parse template and initialize database in memory:', error);
-    if (!isScopeCurrent || isScopeCurrent()) {
-      _set_currentJsonTableData_ACU(null);
-    }
     return { initialized: false, error: '从模板解析数据库失败，请检查模板格式。' };
   }
-  if (!currentJsonTableData_ACU) {
+  if (isScopeCurrent && !isScopeCurrent()) {
+    return { initialized: false, scopeChanged: true };
+  }
+  if (!parsedTemplate) {
     return { initialized: false, error: '从模板解析数据库失败，请检查模板格式。' };
   }
 
-  logDebug_ACU('Database initialized in memory. It will be saved to chat history on the first update.');
-
+  let guideData;
   try {
-    const guideData = await ensureChatSheetGuideSeeded_ACU({ reason: 'init_chat_seedrows' });
-    if (isScopeCurrent && !isScopeCurrent()) {
-      logDebug_ACU('[TableService] 初始化等待指导表种子期间聊天或隔离标识已切换，停止挂载种子与清理世界书。');
-      return { initialized: false, scopeChanged: true };
-    }
-    if (guideData) {
-      attachSeedRowsToCurrentDataFromGuide_ACU(guideData);
-    }
+    guideData = await ensureChatSheetGuideSeeded_ACU({ reason: 'init_chat_seedrows' });
   } catch (e) {
-    if (isScopeCurrent && !isScopeCurrent()) {
-      return { initialized: false, scopeChanged: true };
-    }
     logWarn_ACU('[SheetGuide] Failed to ensure sheet guide during initialization:', e);
   }
 
@@ -524,6 +508,9 @@ async function initializeJsonTableInChatHistory_ACU(
     return { initialized: false, scopeChanged: true };
   }
 
+  _set_currentJsonTableData_ACU(parsedTemplate);
+  if (guideData) attachSeedRowsToCurrentDataFromGuide_ACU(guideData);
+  logDebug_ACU('Database initialized in memory. It will be saved to chat history on the first update.');
   return { initialized: true };
 }
 
@@ -531,7 +518,7 @@ async function initializeJsonTableInChatHistory_ACU(
  * 从聊天记录加载或创建表格数据到内存。
  * 返回 { loaded: boolean, source: 'merged'|'initialized'|'empty', scopeChanged?: boolean, error?: string }
  * 注意：不再内部调用 refreshMergedDataAndNotify，调用方按需自行刷新。
- * 加载期间内存表被置空；写入方经 waitForJsonTableLoadIdle_ACU 等待加载结束后再解析目标表。
+ * 加载成功前保留已发布的内存表；写入方经 waitForJsonTableLoadIdle_ACU 等待加载结束后再解析目标表。
  */
 export type JsonTableLoadResult_ACU = {
   loaded: boolean;
@@ -545,18 +532,13 @@ export type JsonTableLoadResult_ACU = {
 
 let jsonTableLoadFlight_ACU: Promise<JsonTableLoadResult_ACU> | null = null;
 
-function launchJsonTableLoadFlight_ACU(allowIsolationFollowup: boolean): Promise<JsonTableLoadResult_ACU> {
-  let flight!: Promise<JsonTableLoadResult_ACU>;
-  flight = loadOrCreateJsonTableFromChatHistoryCore_ACU(allowIsolationFollowup, () => jsonTableLoadFlight_ACU === flight)
+export function loadOrCreateJsonTableFromChatHistory_ACU(): Promise<JsonTableLoadResult_ACU> {
+  const flight = loadOrCreateJsonTableFromChatHistoryCore_ACU()
     .finally(() => {
       if (jsonTableLoadFlight_ACU === flight) jsonTableLoadFlight_ACU = null;
     });
   jsonTableLoadFlight_ACU = flight;
   return flight;
-}
-
-export function loadOrCreateJsonTableFromChatHistory_ACU(): Promise<JsonTableLoadResult_ACU> {
-  return launchJsonTableLoadFlight_ACU(true);
 }
 
 /** 同步检查当前是否有聊天表格加载在途。 */
@@ -573,10 +555,7 @@ export async function waitForJsonTableLoadIdle_ACU(): Promise<void> {
   }
 }
 
-async function loadOrCreateJsonTableFromChatHistoryCore_ACU(
-  allowIsolationFollowup = true,
-  isLatestFlight: () => boolean = () => true,
-): Promise<JsonTableLoadResult_ACU> {
+async function loadOrCreateJsonTableFromChatHistoryCore_ACU(): Promise<JsonTableLoadResult_ACU> {
   const chat = getChatArray_ACU();
   const initialScope = captureChatOperationScope_ACU(chat, getCurrentIsolationKey_ACU());
   const isScopeCurrent = (): boolean => {
@@ -584,55 +563,8 @@ async function loadOrCreateJsonTableFromChatHistoryCore_ACU(
     return liveChat === chat
       && chatOperationScopeMatches_ACU(initialScope, liveChat, getCurrentIsolationKey_ACU());
   };
-  const finishScopeChanged = (): JsonTableLoadResult_ACU => {
-    // 仍在同一聊天中、仅切换了隔离标识时，宿主不会触发 CHAT_CHANGED；
-    // 若尚无更新的加载航班接管，最多自动补做一次面向新隔离标识的加载，避免开头置空后停在空表。
-    const liveChat = getChatArray_ACU();
-    if (
-      allowIsolationFollowup
-      && isLatestFlight()
-      && liveChat === chat
-      && isSameChatWithChangedIsolation_ACU(initialScope, liveChat, getCurrentIsolationKey_ACU())
-    ) {
-      logDebug_ACU('[TableService] 同聊天仅切换隔离标识，已为新隔离标识派发单次后续加载。');
-      const followupScope = captureChatOperationScope_ACU(liveChat, getCurrentIsolationKey_ACU());
-      const notifyFollowupFailureIfBlank = (message: string) => {
-        const currentLiveChat = getChatArray_ACU();
-        if (
-          currentLiveChat !== chat
-          || !chatOperationScopeMatches_ACU(followupScope, currentLiveChat, getCurrentIsolationKey_ACU())
-          || isJsonTableLoadInFlight_ACU()
-          || currentJsonTableData_ACU
-        ) {
-          return;
-        }
-        showUiSurfaceToast_ACU({
-          kind: 'error',
-          text: `表格数据加载失败：${message}`,
-          action: {
-            label: '打开数据管理',
-            onClick: async () => { await getUiSurface_ACU()?.openSettings?.('data-mgmt'); },
-          },
-        });
-      };
-      void launchJsonTableLoadFlight_ACU(false).then(
-        (followupResult) => {
-          if (!followupResult.loaded && !followupResult.scopeChanged && followupResult.error) {
-            logError_ACU('[TableService] 同聊天切换隔离标识后的自动补载失败:', followupResult.error);
-            notifyFollowupFailureIfBlank(followupResult.error);
-          }
-        },
-        (followupError) => {
-          const message = followupError instanceof Error ? followupError.message : String(followupError || '未知错误');
-          logError_ACU('[TableService] 同聊天切换隔离标识后的自动补载异常:', followupError);
-          notifyFollowupFailureIfBlank(message);
-        },
-      );
-    }
-    return { loaded: false, source: 'empty', scopeChanged: true };
-  };
+  const scopeChanged: JsonTableLoadResult_ACU = { loaded: false, source: 'empty', scopeChanged: true };
 
-  _set_currentJsonTableData_ACU(null);
   logDebug_ACU('Attempting to load database from chat history...');
 
   applyTemplateScopeForCurrentChat_ACU();
@@ -640,20 +572,20 @@ async function loadOrCreateJsonTableFromChatHistoryCore_ACU(
     logDebug_ACU('Chat history is empty. Initializing new database.');
     const initResult = await initializeJsonTableInChatHistory_ACU(isScopeCurrent);
     if (initResult.scopeChanged || !isScopeCurrent()) {
-      return finishScopeChanged();
+      return scopeChanged;
     }
     return {
       loaded: initResult.initialized,
       source: 'initialized',
       error: initResult.error,
-      data: currentJsonTableData_ACU as TableDataObject_ACU | null,
+      data: initResult.initialized ? currentJsonTableData_ACU : null,
     };
   }
 
   const mergeResult = await mergeAllIndependentTablesDetailed_ACU();
   if (mergeResult.scopeChanged || !isScopeCurrent()) {
     logDebug_ACU('[TableService] 合并加载等待期间聊天或隔离标识已切换，停止覆盖当前聊天运行时与初始化。');
-    return finishScopeChanged();
+    return scopeChanged;
   }
   const mergedData = mergeResult.data;
 
@@ -667,12 +599,12 @@ async function loadOrCreateJsonTableFromChatHistoryCore_ACU(
   logDebug_ACU('No database found for current tag in chat history. Initializing a new one.');
   const initResult = await initializeJsonTableInChatHistory_ACU(isScopeCurrent);
   if (initResult.scopeChanged || !isScopeCurrent()) {
-    return finishScopeChanged();
+    return scopeChanged;
   }
   return {
     loaded: initResult.initialized,
     source: 'initialized',
     error: initResult.error,
-    data: currentJsonTableData_ACU as TableDataObject_ACU | null,
+    data: initResult.initialized ? currentJsonTableData_ACU : null,
   };
 }

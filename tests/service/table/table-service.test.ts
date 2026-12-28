@@ -5,7 +5,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 import { logError_ACU, logWarn_ACU } from '../../../src/shared/utils';
-import { registerUiSurface_ACU, resetUiSurfaceRegistryForTests_ACU } from '../../../src/shared/ui-surface-registry';
 import { buildDefaultTableTemplateObject_ACU } from '../../../src/shared/table-defaults/index.js';
 
 const {
@@ -963,6 +962,7 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
 
     expect(result.source).toBe('merged');
     expect(result.loaded).toBe(true);
+    expect(mockSetCurrentJsonTableData).toHaveBeenCalledTimes(1);
     expect(mockSetCurrentJsonTableData).toHaveBeenCalledWith(mergedData);
   });
 
@@ -981,7 +981,8 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
     expect(result.loaded).toBe(true);
   });
 
-  it('模板解析失败时返回 loaded=false', async () => {
+  it('模板解析失败时返回 loaded=false 并保留已发布表格', async () => {
+    const published = mockCurrentJsonTableDataRef.value;
     mockGetChatArray.mockReturnValue([]);
     mockParseTableTemplateJson.mockImplementation(() => { throw new Error('模板格式错误'); });
 
@@ -989,6 +990,9 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
 
     expect(result.loaded).toBe(false);
     expect(result.error).toBeDefined();
+    expect(result.data).toBeNull();
+    expect(mockCurrentJsonTableDataRef.value).toBe(published);
+    expect(logError_ACU).toHaveBeenCalled();
   });
 
   it('B3 复核：initializeJsonTableInChatHistory 等待指导表种子期间切到聊天 B 时，不覆盖 B 运行时也不删 B 的世界书条目', async () => {
@@ -1013,6 +1017,7 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
 
       expect(result).toEqual({ loaded: false, source: 'empty', scopeChanged: true });
       expect(mockAttachSeedRows).not.toHaveBeenCalled();
+      expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
       expect(mockDeleteAllGeneratedEntries).not.toHaveBeenCalled();
       expect(mockCurrentJsonTableDataRef.value).toBe(chatBRuntime);
     } finally {
@@ -1020,93 +1025,30 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
     }
   });
 
-  it('R2B 低频项1：同聊天切隔离标识后的自动补载抛错时接住异常、记录日志并在表格停在空白时弹出加载失败提示', async () => {
-    const showToast = vi.fn();
-    registerUiSurface_ACU({
-      openSettings: vi.fn(),
-      openVisualizer: vi.fn(async () => true),
-      refreshVisualizer: vi.fn(async () => {}),
-      showToast,
-    });
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
-    process.on('unhandledRejection', onUnhandled);
-    _set_SillyTavern_API_ACU({ getCurrentChatId: () => 'chat-A' } as any);
-    try {
-      const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '聊天 A' }];
-      mockGetChatArray.mockReturnValue(sharedChat);
-      let iso = 'iso-a';
-      mockGetCurrentIsolationKey.mockImplementation(() => iso);
-
-      mockMergeAllIndependentTables
-        .mockImplementationOnce(async () => {
-          // 加载 iso-a 期间切到 iso-b（仍在同一聊天）
-          iso = 'iso-b';
-          return { sheet_a: { name: 'A表', content: [['row_id']] } };
-        })
-        .mockRejectedValueOnce(new Error('iso-b 帧数据损坏'));
-
-      const result = await loadOrCreateJsonTableFromChatHistory_ACU();
-      expect(result).toEqual({ loaded: false, source: 'empty', scopeChanged: true });
-
-      await waitForJsonTableLoadIdle_ACU();
-      await new Promise(resolve => setTimeout(resolve, 20));
-
-      expect(unhandled).toEqual([]);
-      expect(mockCurrentJsonTableDataRef.value).toBeNull();
-      expect(logError_ACU).toHaveBeenCalled();
-      expect(showToast).toHaveBeenCalledWith(expect.objectContaining({
-        kind: 'error',
-        text: '表格数据加载失败：iso-b 帧数据损坏',
-        action: expect.objectContaining({ label: '打开数据管理' }),
-      }));
-    } finally {
-      process.off('unhandledRejection', onUnhandled);
-      resetUiSurfaceRegistryForTests_ACU();
-      _set_SillyTavern_API_ACU(undefined);
-    }
+  it('合并等待期间和抛错后均保留已发布表格', async () => {
+    const published = mockCurrentJsonTableDataRef.value;
+    mockGetChatArray.mockReturnValue([{ is_user: false, mes: 'AI回复' }]);
+    mockMergeAllIndependentTables.mockRejectedValueOnce(new Error('合并失败'));
+    const load = loadOrCreateJsonTableFromChatHistory_ACU();
+    const duringLoad = mockCurrentJsonTableDataRef.value;
+    await expect(load).rejects.toThrow('合并失败');
+    expect(duringLoad).toBe(published);
+    expect(mockCurrentJsonTableDataRef.value).toBe(published);
+    expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
   });
 
-  it('R2B 低频项1：同聊天切隔离标识后的自动补载返回模板解析失败（表格停在空白）时记录日志并提示用户', async () => {
-    const showToast = vi.fn();
-    registerUiSurface_ACU({
-      openSettings: vi.fn(),
-      openVisualizer: vi.fn(async () => true),
-      refreshVisualizer: vi.fn(async () => {}),
-      showToast,
+  it('合并期间作用域变化时保留已发布表格且不再自动补载', async () => {
+    const published = mockCurrentJsonTableDataRef.value;
+    mockGetChatArray.mockReturnValue([{ is_user: false, mes: 'AI回复' }]);
+    mockMergeAllIndependentTables.mockImplementationOnce(async () => {
+      mockGetCurrentIsolationKey.mockReturnValue('iso-b');
+      return { sheet_a: { name: '旧表', content: [['row_id']] } };
     });
-    _set_SillyTavern_API_ACU({ getCurrentChatId: () => 'chat-A' } as any);
-    try {
-      const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '聊天 A' }];
-      mockGetChatArray.mockReturnValue(sharedChat);
-      let iso = 'iso-a';
-      mockGetCurrentIsolationKey.mockImplementation(() => iso);
-
-      mockMergeAllIndependentTables
-        .mockImplementationOnce(async () => {
-          iso = 'iso-b';
-          return null;
-        })
-        .mockResolvedValueOnce(null);
-      mockParseTableTemplateJson.mockImplementationOnce(() => {
-        throw new Error('bad template');
-      });
-
-      const result = await loadOrCreateJsonTableFromChatHistory_ACU();
-      expect(result).toEqual({ loaded: false, source: 'empty', scopeChanged: true });
-
-      await waitForJsonTableLoadIdle_ACU();
-      await new Promise(resolve => setTimeout(resolve, 20));
-
-      expect(mockCurrentJsonTableDataRef.value).toBeNull();
-      expect(logError_ACU).toHaveBeenCalled();
-      expect(showToast).toHaveBeenCalledWith(expect.objectContaining({
-        kind: 'error',
-        text: expect.stringContaining('表格数据加载失败：从模板解析数据库失败'),
-      }));
-    } finally {
-      resetUiSurfaceRegistryForTests_ACU();
-      _set_SillyTavern_API_ACU(undefined);
-    }
+    const result = await loadOrCreateJsonTableFromChatHistory_ACU();
+    await waitForJsonTableLoadIdle_ACU();
+    expect(result).toEqual({ loaded: false, source: 'empty', scopeChanged: true });
+    expect(mockMergeAllIndependentTables).toHaveBeenCalledTimes(1);
+    expect(mockCurrentJsonTableDataRef.value).toBe(published);
+    expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
   });
 });
