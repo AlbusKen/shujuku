@@ -183,7 +183,7 @@ async function createHttpError_ACU(response: Response): Promise<Error> {
 
 /**
  * 将已捕获的宿主生成请求体原样经 pristineFetch 转发到酒馆主 API 生成端点，
- * 使用 readFetchChatTurn_ACU(..., requireComplete: true) 解析完整正文。
+ * 采用假流式（流式接收期间内部完整缓冲，不向外推送半截正文，待输出完毕后再一次性返回）解析完整正文。
  * 串行正文转发与并发 Stage 2 复用同一出口。
  */
 export async function forwardZeroLayerHostRequest_ACU(
@@ -208,11 +208,17 @@ export async function forwardZeroLayerHostRequest_ACU(
     captured.streaming,
     signal,
     true,
-    options?.onPreview,
+    // 假流式：流式传输期间仅在内部完整缓冲，绝不中途触发半截预览/剧情加载。
+    undefined,
+    { allowCleanEofWithContent: true },
   );
   if (signal?.aborted) throw createAbortError_ACU();
   const body = parsed.turn.content.trim();
   if (!body) throw new Error('酒馆主 API 未返回有效正文。');
+  if (options?.onPreview) {
+    try { options.onPreview(body); }
+    catch { /* 展示回调异常不影响完整正文返回与提交。 */ }
+  }
   return body;
 }
 

@@ -425,10 +425,14 @@ export function absorbChatCompletionEvent_ACU(state: ChatTurnAccumulator_ACU, js
     state.content += packet.content;
   } else if (packet && Array.isArray(packet.content)) {
     for (const part of packet.content) {
-      if (part && typeof part === 'object' && (part as Record<string, unknown>).type === 'text' && typeof (part as Record<string, unknown>).text === 'string') {
-        state.content += (part as Record<string, unknown>).text as string;
+      if (!part || typeof part !== 'object') continue;
+      const item = part as Record<string, unknown>;
+      if ((item.type === 'text' || item.type === undefined) && item.thought !== true && !item.thinking && typeof item.text === 'string') {
+        state.content += item.text;
       }
     }
+  } else if (choice && typeof choice.text === 'string') {
+    state.content += choice.text;
   }
   const listed = packet?.tool_calls;
   if (Array.isArray(listed)) {
@@ -437,16 +441,54 @@ export function absorbChatCompletionEvent_ACU(state: ChatTurnAccumulator_ACU, js
   if (record.type === 'content_block_delta' && record.delta && typeof record.delta === 'object') {
     const anthropic = record.delta as Record<string, unknown>;
     const index = typeof record.index === 'number' ? record.index : 0;
-    if (anthropic.type === 'text_delta' && typeof anthropic.text === 'string') state.content += anthropic.text;
+    if ((anthropic.type === 'text_delta' || (anthropic.type === undefined && typeof anthropic.text === 'string')) && typeof anthropic.text === 'string') {
+      state.content += anthropic.text;
+    }
     if (anthropic.type === 'input_json_delta' && typeof anthropic.partial_json === 'string') slot_ACU(state, index).arguments += anthropic.partial_json;
+  } else if (!choice && record.delta && typeof record.delta === 'object') {
+    const genericDelta = record.delta as Record<string, unknown>;
+    if (typeof genericDelta.text === 'string' && genericDelta.type !== 'thinking_delta') {
+      state.content += genericDelta.text;
+    }
+    const cohereContent = (genericDelta.message as Record<string, unknown> | undefined)?.content as Record<string, unknown> | undefined;
+    if (typeof cohereContent?.text === 'string') {
+      state.content += cohereContent.text;
+    }
   }
   if (record.type === 'content_block_start' && record.content_block && typeof record.content_block === 'object') {
     const block = record.content_block as Record<string, unknown>;
-    if (block.type === 'tool_use') {
+    if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+      state.content += block.text;
+    } else if (block.type === 'tool_use') {
       const index = typeof record.index === 'number' ? record.index : state.calls.size;
       const current = slot_ACU(state, index);
       if (typeof block.id === 'string') current.id = block.id;
       if (typeof block.name === 'string') current.name = block.name;
+    }
+  }
+  if (record.event_type === 'text-generation' && typeof record.text === 'string') {
+    state.content += record.text;
+  }
+  if (record.type === 'response.output_text.delta' && typeof record.delta === 'string') {
+    state.content += record.delta;
+  }
+  const responseOutputs = Array.isArray(record.output)
+    ? record.output
+    : (!state.content && record.type === 'response.completed' && Array.isArray((record.response as Record<string, unknown> | undefined)?.output)
+      ? (record.response as Record<string, unknown>).output as unknown[]
+      : null);
+  if (responseOutputs) {
+    for (const item of responseOutputs) {
+      if (!item || typeof item !== 'object') continue;
+      const contentParts = (item as Record<string, unknown>).content;
+      if (!Array.isArray(contentParts)) continue;
+      for (const part of contentParts) {
+        if (!part || typeof part !== 'object') continue;
+        const textPart = part as Record<string, unknown>;
+        if ((textPart.type === 'output_text' || textPart.type === 'text') && typeof textPart.text === 'string') {
+          state.content += textPart.text;
+        }
+      }
     }
   }
   const candidates = Array.isArray(record.candidates) ? record.candidates[0] as Record<string, unknown> | undefined : undefined;
