@@ -8584,7 +8584,6 @@ export async function orchestrateManualUpdate_ACU(
                     return { success: false, error: '表格运行时在确认期间发生变化，已取消本次手动填表，请确认后重试。' };
                 }
             }
-            let persistedInChunk = 0;
             try {
                 const failedGroupCountBeforeChunk = failedGroups.length;
 
@@ -8600,12 +8599,10 @@ export async function orchestrateManualUpdate_ACU(
                             delete refillCleanup.apply;
                             delete refillCleanup.candidateChat;
                             manualRefillSession = persistedSession;
-                            persistedInChunk += 1;
                         },
                     } : {}),
                 });
                 committedBucketCount += chunkResult.committedBucketCount;
-                persistedInChunk = 0;
                 postCommitWarnings.push(...(chunkResult.postCommitWarnings || []));
                 if (!chunkResult.success) {
                     const failedFallback = manualRewriteState.rewriteUsed ? '手动更新失败或已停止。' : '手动更新失败或被终止。';
@@ -8638,7 +8635,6 @@ export async function orchestrateManualUpdate_ACU(
                 // 这里只同步聊天数组，避免刚保存完又通过 refreshData 触发历史回放/重建。
                 await loadAllChatMessages_ACU();
             } catch (error: any) {
-                committedBucketCount += persistedInChunk;
                 const failureError = error?.message || String(error || '手动重填分组执行异常。');
                 logError_ACU('[Manual Refill] 分组执行或同步聊天失败:', error);
                 return await failManualRefillSession(failureError);
