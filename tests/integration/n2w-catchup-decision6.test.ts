@@ -394,20 +394,28 @@ describe.each(['native', 'sqlite'] as const)('N2W 决定6 一键追平与100/160
     const late = frame(159).logEntries.at(-1);
     expect(frame(159).manualRefillProgress.mode).toBe('catch_up');
     expect(late.operations[0]).toMatchObject({ kind: mode === 'native' ? 'sheet_replace' : 'row_upsert', sheetKey: 'sheet_b' });
-    expect(late.createdAt).toBeGreaterThanOrEqual(reveal.createdAt);
     expect(values(final.sheet_b)[0]).toBe('B原值');
     expect(values(final.sheet_b)).toHaveLength(61);
     expect(values(final.sheet_b)).toEqual(expected);
 
-    // 仅调整跨帧的提交先后：恢复前已提交的历史不应覆盖恢复快照；同帧新日志仍按 seq 生效。
-    for (let n = 101; n < 160; ++n) {
-      for (const entry of frame(n)?.logEntries ?? []) entry.createdAt = reveal.createdAt - 1;
-    }
+    // 同帧仍按 seq 生效；导入导致的时间倒序或同毫秒不应改变结果。
     const sameFrame = frame(160).logEntries.at(-1);
     expect(sameFrame.seq).toBeGreaterThan(reveal.timeline.afterSeq);
     // 原生最后一批可能是整表，改用只写末行的日志以单独检测前序快照。
     sameFrame.operations = [{ kind: 'row_upsert', sheetKey: 'sheet_b', rowId: '61', cells: ['61', 'B-160'] }];
     sameFrame.createdAt = reveal.createdAt;
+    for (const delta of [-1, 0]) {
+      for (let n = 101; n < 160; ++n) {
+        for (const entry of frame(n)?.logEntries ?? []) entry.createdAt = reveal.createdAt + delta;
+      }
+      expect(values((await replay()).sheet_b)).toEqual(expected);
+    }
+
+    // 只有真实删除前序日志，恢复才只能得到原值及末行。
+    for (let n = 101; n < 160; ++n) {
+      const prior = frame(n);
+      if (prior) prior.logEntries = [];
+    }
     expect(values((await replay()).sheet_b)).toEqual(['B原值', 'B-160']);
   });
 

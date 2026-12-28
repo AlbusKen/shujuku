@@ -2443,7 +2443,7 @@ async function applySheetCheckpointsForReplay_ACU(
   identity?: ReplayIdentityMergeContext_ACU | null,
   allFrameTimelineCheckpoints?: readonly TableSheetCheckpointV2_ACU[],
   ref?: V2FrameRef_ACU,
-  catchUpFrames?: readonly TableStorageFrameV2_ACU[],
+  hiddenSheets?: Map<string, Sheet_ACU>,
 ): Promise<void> {
   if (checkpoints.length === 0) return;
   if (context?.enabled) invalidateReplayAliasContext_ACU(context);
@@ -2451,7 +2451,7 @@ async function applySheetCheckpointsForReplay_ACU(
   // sheet checkpoint 属 JS 语义：离开 SQL 段先 materialize（导出并 dispose）。
   if (runtime) await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
   const candidate = deepClone_ACU(state);
-  applyReplaySheetDefinitions_ACU(candidate, checkpoints, identity, allFrameTimelineCheckpoints, context, metrics, ref, catchUpFrames);
+  applyReplaySheetDefinitions_ACU(candidate, checkpoints, identity, allFrameTimelineCheckpoints, context, metrics, ref, hiddenSheets);
   replaceState_ACU(state, candidate);
 }
 
@@ -2463,47 +2463,28 @@ function applyReplaySheetDefinitions_ACU(
   context?: ReplayAliasContext_ACU | null,
   metrics?: TableReplayMetricsV2_ACU,
   ref?: V2FrameRef_ACU,
-  catchUpFrames?: readonly TableStorageFrameV2_ACU[],
+  hiddenSheets?: Map<string, Sheet_ACU>,
 ): void {
   for (let index = 0; index < checkpoints.length; index += 1) {
     const checkpoint = checkpoints[index];
+    const key = redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey);
     if (checkpoint.timeline?.kind === 'sheet_hide') {
-      // hide 只删除已登记重定向后的表键，不再跨表键按表名匹配活跃表，
-      // 与 deriveSheetLifecycleFromFramesV2_ACU 保持同一口径。
-      const targetKey = redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey);
-      if (Object.prototype.hasOwnProperty.call(candidate, targetKey)) {
-        delete candidate[targetKey];
+      // 只按重定向后的表键保存本次回放的行，不跨键按表名恢复。
+      if (Object.prototype.hasOwnProperty.call(candidate, key)) {
+        hiddenSheets?.set(key, candidate[key] as Sheet_ACU);
+        delete candidate[key];
       }
     } else {
       // 模板结构事件按名保留数据；普通单表快照仍保留显式数据替换语义。
       const sheet = deepClone_ACU(checkpoint.data);
-      if (checkpoint.timeline?.kind === 'sheet_reveal' && checkpoint.commitBatchId && catchUpFrames?.length) {
-        // 同帧由 afterSeq 排序；跨帧 seq 各自从 1 开始，只有提交时间晚于恢复快照的追平写入需要重放。
-        const key = checkpoint.sheetKey;
-        const restored = { [key]: sheet } as TableDataObject_ACU;
-        for (const frame of catchUpFrames) {
-          if (frame === ref?.frame) continue;
-          for (const entry of getReplayOrderedFrameLogEntries_ACU(frame, { warnOnRepair: false })) {
-            if (entry.source !== 'manual_fill' || !entry.filledSheetKeys?.includes(key)
-              || !(entry.createdAt > checkpoint.createdAt)) continue;
-            for (const op of entry.operations ?? []) {
-              if (op.kind !== 'sheet_replace' && op.kind !== 'row_upsert' && op.kind !== 'row_delete') continue;
-              if (op.sheetKey !== key) continue;
-              if (op.kind === 'sheet_replace') {
-                // 原生追平可能提交完整行集，结构与配置仍由恢复事件提供。
-                sheet.content = reuseSheetDataByName_ACU(op.sheet, sheet, 'structure').content;
-              } else {
-                applyTablePatchV2_ACU(restored, op);
-              }
-            }
-          }
-        }
-      }
-      // 只在原加列快照上按身份保留回放值。结构更正为未填列留 null，仍采用原快照的列默认值。
-      const previous = candidate[redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey)] as Sheet_ACU | undefined;
-      if (previous && checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
+      // 只有带行的恢复快照才消费隐藏前的回放结果；仅表头的写入锚点仍按原语义生效。
+      const hidden = checkpoint.timeline?.kind === 'sheet_reveal' && sheet.content.length > 1
+        ? hiddenSheets?.get(key) : undefined;
+      if (hidden) hiddenSheets?.delete(key);
+      const previous = hidden ?? candidate[key] as Sheet_ACU | undefined;
+      if (previous && (hidden || (checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
         && checkpoint.commitBatchId && isReplayedColumnAddition_ACU(ref, checkpoint.sheetKey, previous, sheet.content[0],
-          checkpoint.scheduleSummary?.newColumns)) {
+          checkpoint.scheduleSummary?.newColumns)))) {
         const defaults = new Map(sheet.content.slice(1).map(row => [row[0], row]));
         const indices = sheet.content[0].map(name => previous.content[0].indexOf(name));
         const added = ref?.frame.newColumnProgress?.[checkpoint.sheetKey];
@@ -3802,11 +3783,8 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
         if (added.length) pendingColumns.set(key, new Set(added.map(c => c.header)));
       }
     }
-    const catchUpFrames: TableStorageFrameV2_ACU[] = [];
+    const hiddenSheets = new Map<string, Sheet_ACU>();
     for (const ref of frameRefs) {
-      // 命中前缀快照时同样保留追平帧引用，不重复扫描聊天或复制行。
-      if (ref === checkpointRef) catchUpFrames.length = 0;
-      if (ref.frame.manualRefillProgress?.mode === 'catch_up') catchUpFrames.push(ref.frame);
       if (ref.messageIndex < replayStartMessageIndex) continue;
       if (snapshotCaptureMessageIndex !== null && ref.messageIndex <= snapshotCaptureMessageIndex) {
         snapshotPrefix.push(captureReplaySnapshotFrame_ACU(ref));
@@ -3840,7 +3818,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       const applyDueIntroductions = async (nextSeq: number): Promise<void> => {
         const due = pendingIntroductions.filter(checkpoint => checkpoint.timeline!.afterSeq < nextSeq);
         if (due.length === 0) return;
-        await applySheetCheckpointsForReplay_ACU(state, due, runtime, metrics, aliasContext, identity, introductions, ref, catchUpFrames);
+        await applySheetCheckpointsForReplay_ACU(state, due, runtime, metrics, aliasContext, identity, introductions, ref, hiddenSheets);
         for (const checkpoint of due) {
           if (checkpoint.commitBatchId && checkpoint.timeline?.kind === 'sheet_rebase') {
             for (const name of checkpoint.data.content[0]) if (name) pendingColumns.get(checkpoint.sheetKey)?.delete(name);
