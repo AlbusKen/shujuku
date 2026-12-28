@@ -275,7 +275,7 @@ describe.each(['native', 'sqlite'] as const)('N2W 加列与删楼对抗 (%s)', m
     expect(afterDelete.sheet_a.content[1]).toEqual(['1', '改后名', '补1', '补2']);
   });
 
-  it.each(['same_floor', 'separate_floors'] as const)('编辑器加列与改名混在一起(%s)，补列后冷启动严格回放不丢值', async arrangement => {
+  it.each(['same_floor', 'separate_floors', 'rename_first'] as const)('编辑器加列与改名混在一起(%s)，补列后冷启动严格回放不丢值', async arrangement => {
     await seedArchiveAt10();
     advance(15);
     const d15 = await replay();
@@ -292,12 +292,18 @@ describe.each(['native', 'sqlite'] as const)('N2W 加列与删楼对抗 (%s)', m
     advance(17);
     if (arrangement === 'same_floor') {
       await editorEdit({ renameFromIndex: 0, renameTo: '标题', addCol: '备注' });
+    } else if (arrangement === 'rename_first') {
+      await editorEdit({ renameFromIndex: 0, renameTo: '标题' });
+      advance(18);
+      await editorEdit({ addCol: '备注' });
     } else {
       await editorEdit({ addCol: '备注' });
       advance(18);
       await editorEdit({ renameFromIndex: 0, renameTo: '标题' });
     }
 
+    const changed = readChat().at(-1).TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(changed.newColumnProgress.sheet_a.map((c: any) => c.header)).toEqual(['备注']);
     const ddlCols = parseDDLColumnNames((await replay()).sheet_a.sourceData.ddl);
     const memoSql = ddlCols[2];
     host.respond.mockImplementation(async ({ floors }) => floors.includes(1)
@@ -307,6 +313,10 @@ describe.each(['native', 'sqlite'] as const)('N2W 加列与删楼对抗 (%s)', m
     const out = await catchUp();
     expect(out.success, out.error).toBe(true);
     const final = await coldStart();
+    // 去掉原改名与加列事件：存档应仅前移新增列，旧列仍按原名承接旧宽日志。
+    const earlier = await coldStart(readChat().slice(0, 16));
+    expect(earlier.sheet_a.content[0]).toEqual(['row_id', '名称', '备注']);
+    expect(earlier.sheet_a.content[1]).toEqual(['1', '十五楼改', '已补备注']);
     expect(final.sheet_a.content[0]).toEqual(['row_id', '标题', '备注']);
     expect(final.sheet_a.content[1]).toEqual(['1', '十五楼改', '已补备注']);
   });
