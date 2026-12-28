@@ -7996,8 +7996,27 @@ export async function orchestrateManualUpdate_ACU(
         const shouldRefreshCurrentChat = !refillCleanupBackup
             || checkManualRefillChatIdentity_ACU(getChatArray_ACU(), refillCleanupBackup.chatIdentity).sameChat;
         if (shouldRefreshCurrentChat) {
+            const needSqliteReload = isSqliteMode()
+                && (committedBucketCount > 0 || boundaryCommitted || boundaryPublishFailed || refillCleanupStarted);
+            let sqliteReloaded = false;
             try {
                 await loadAllChatMessages_ACU();
+                if (needSqliteReload) {
+                    const reloadResult = await reloadStorageProvider();
+                    if (reloadResult?.ok && !reloadResult.degraded) {
+                        sqliteReloaded = true;
+                    } else {
+                        logWarn_ACU('[Manual Refill] 失败后重载 SQLite 运行时失败或降级，已销毁过期实例:', reloadResult);
+                        storageStrategyModule_ACU.disposeStorageProvider?.();
+                    }
+                }
+            } catch (refreshError) {
+                logWarn_ACU('[Manual Refill] 失败后同步聊天或重载 SQLite 运行时失败:', refreshError);
+                if (needSqliteReload && !sqliteReloaded) {
+                    storageStrategyModule_ACU.disposeStorageProvider?.();
+                }
+            }
+            try {
                 await refreshData();
             } catch (refreshError) {
                 logWarn_ACU('[Manual Refill] 失败后刷新运行时数据失败:', refreshError);

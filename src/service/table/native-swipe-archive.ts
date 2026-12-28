@@ -8,6 +8,7 @@ import {
   type ChatOperationScopeSnapshot_ACU,
 } from '../runtime/chat-operation-scope';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
+import { getFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
 import type { TableCheckpointV2_ACU } from './storage-frame-v2-types';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 
@@ -453,14 +454,6 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
       const before = beforeTag.storageFrame;
       const next = nextTag.storageFrame;
       if (before.checkpoint?.kind !== 'full' || next.checkpoint?.kind !== 'full') return false;
-      if (!next.logEntries.length) {
-        return options.mergedCheckpoint === next.checkpoint
-          && swipeEqual_ACU({ ...beforeTag, storageFrame: undefined }, { ...nextTag, storageFrame: undefined });
-      }
-      if (!swipeEqual_ACU(before.checkpoint, next.checkpoint)) return false;
-      if (before.logEntries.length + 1 !== next.logEntries.length || !swipeEqual_ACU(before.logEntries, next.logEntries.slice(0, -1))) return false;
-      const last = next.logEntries[next.logEntries.length - 1];
-      if (last.entryId === before.logEntries[before.logEntries.length - 1]?.entryId) return false;
       const tagMatchesExceptFrameFields = (omitFrameFields: readonly (keyof SwipeTag_ACU['storageFrame'])[]) => {
         const project = (tag: SwipeTag_ACU) => {
           const frameCopy: Record<string, unknown> = { ...tag.storageFrame };
@@ -469,33 +462,79 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
         };
         return swipeEqual_ACU(project(beforeTag), project(nextTag));
       };
+      const isColumnProgressValid = (maxFloor?: number, allowedKeys?: ReadonlySet<string>) => {
+        if (swipeEqual_ACU(before.newColumnProgress, next.newColumnProgress)) return true;
+        if (!next.newColumnProgress || typeof next.newColumnProgress !== 'object' || Array.isArray(next.newColumnProgress)) return false;
+        const beforeMap = before.newColumnProgress ?? {};
+        if (before.newColumnProgress === undefined && Object.keys(next.newColumnProgress).length === 0) return false;
+        if (Object.keys(beforeMap).some(key => !Object.prototype.hasOwnProperty.call(next.newColumnProgress, key))) return false;
+        return Object.entries(next.newColumnProgress).every(([key, nextCols]) => {
+          if (Object.prototype.hasOwnProperty.call(beforeMap, key) && swipeEqual_ACU(beforeMap[key], nextCols)) return true;
+          if (allowedKeys && !allowedKeys.has(key)) return false;
+          const prevCols = beforeMap[key] ?? before.checkpoint?.scheduleSummary?.[key]?.newColumns;
+          if (!Array.isArray(prevCols) || !Array.isArray(nextCols) || prevCols.length !== nextCols.length) return false;
+          return nextCols.every((curr, index) => {
+            const prev = prevCols[index];
+            return !!curr && !!prev
+              && curr.header === prev.header
+              && curr.addedAiFloor === prev.addedAiFloor
+              && curr.targetAiFloor === prev.targetAiFloor
+              && curr.completedAiFloor >= prev.completedAiFloor
+              && curr.completedAiFloor <= prev.targetAiFloor
+              && (maxFloor === undefined || curr.completedAiFloor <= Math.max(prev.completedAiFloor, maxFloor))
+              && !(curr.autoPending && !prev.autoPending);
+          });
+        });
+      };
+      if (!next.logEntries.length) {
+        if (options.mergedCheckpoint !== next.checkpoint || next.perSheetCheckpoints !== undefined) return false;
+        let expectedHidden;
+        try {
+          expectedHidden = getFrameSheetCheckpointRecords_ACU(before)
+            .map(record => record.checkpoint)
+            .filter(cp => cp.timeline?.kind === 'sheet_hide' && !next.checkpoint!.data?.[cp.sheetKey]);
+        } catch {
+          return false;
+        }
+        const expectedTimelineEvents = expectedHidden.length
+          ? expectedHidden.map((checkpoint, ordinal) => ({ ordinal, checkpoint }))
+          : undefined;
+        const refillProgressValid = swipeEqual_ACU(before.manualRefillProgress, next.manualRefillProgress)
+          || (next.manualRefillProgress?.kind === 'manual_refill'
+            && next.manualRefillProgress.completedUntilMessageIndex === m);
+        return swipeEqual_ACU(next.sheetTimelineEvents, expectedTimelineEvents)
+          && refillProgressValid
+          && isColumnProgressValid()
+          && tagMatchesExceptFrameFields([
+            'checkpoint',
+            'headRevision',
+            'logEntries',
+            'manualRefillProgress',
+            'newColumnProgress',
+            'perSheetCheckpoints',
+            'sheetTimelineEvents',
+          ]);
+      }
+      if (!swipeEqual_ACU(before.checkpoint, next.checkpoint)) return false;
+      if (before.logEntries.length + 1 !== next.logEntries.length || !swipeEqual_ACU(before.logEntries, next.logEntries.slice(0, -1))) return false;
+      const last = next.logEntries[next.logEntries.length - 1];
+      if (last.entryId === before.logEntries[before.logEntries.length - 1]?.entryId) return false;
       if (last.ownerMessageIndex !== undefined) {
         // 新增更正：除本次更正日志、head 及同一次提交推进的追平/补列进度外，其余帧字段与顶层字段均不得变化。
         const refillProgressValid = swipeEqual_ACU(before.manualRefillProgress, next.manualRefillProgress)
           || (next.manualRefillProgress?.kind === 'manual_refill'
             && next.manualRefillProgress.completedUntilMessageIndex === last.ownerMessageIndex);
-        const columnProgressValid = (() => {
-          if (swipeEqual_ACU(before.newColumnProgress, next.newColumnProgress)) return true;
-          if (!next.newColumnProgress) return false;
-          const beforeMap = before.newColumnProgress ?? {};
-          if (Object.keys(beforeMap).some(key => !Object.prototype.hasOwnProperty.call(next.newColumnProgress, key))) return false;
-          return Object.entries(next.newColumnProgress).every(([key, nextCols]) => {
-            const prevCols = beforeMap[key] ?? before.checkpoint?.scheduleSummary?.[key]?.newColumns;
-            if (!Array.isArray(prevCols) || !Array.isArray(nextCols) || prevCols.length !== nextCols.length) return false;
-            return nextCols.every((curr, index) => {
-              const prev = prevCols[index];
-              return curr.header === prev.header
-                && curr.addedAiFloor === prev.addedAiFloor
-                && curr.targetAiFloor === prev.targetAiFloor
-                && curr.completedAiFloor >= prev.completedAiFloor
-                && curr.completedAiFloor <= prev.targetAiFloor
-                && curr.completedAiFloor <= Math.max(prev.completedAiFloor, last.aiFloor)
-                && !(curr.autoPending && !prev.autoPending);
-            });
-          });
-        })();
+        const lastTouchedSheetKeys = new Set<string>([
+          ...(Array.isArray(last.filledSheetKeys) ? last.filledSheetKeys : []),
+          ...(Array.isArray(last.changedSheetKeys) ? last.changedSheetKeys : []),
+          ...(Array.isArray(last.operations)
+            ? last.operations
+              .map(op => ('sheetKey' in op && typeof op.sheetKey === 'string' ? op.sheetKey : undefined))
+              .filter((key): key is string => Boolean(key))
+            : []),
+        ]);
         return refillProgressValid
-          && columnProgressValid
+          && isColumnProgressValid(last.aiFloor, lastTouchedSheetKeys)
           && tagMatchesExceptFrameFields(['headRevision', 'logEntries', 'manualRefillProgress', 'newColumnProgress']);
       }
       // 普通行追加只接受当前候选已保存的帧；除 storageFrame 的日志及随之推进的 head 外，整个 tag 不允许任何变更。
