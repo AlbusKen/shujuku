@@ -3289,6 +3289,7 @@ function projectReplayIdentity_ACU(
           // 重填先于原加入层写入时，保留的同批空引入只维护结构，不覆盖已重填的前沿。
           if (cp.timeline?.kind !== 'sheet_introduction' || existed || key !== cp.sheetKey
             || redirectReplaySheetKey_ACU(identity, key) !== key || introductionFloors.has(key)) continue;
+          if (ref.messageIndex > rootMessageIndex && cp.scheduleSummary?.lastImportBaselineAiFloor === 0) continue;
           const floor = introductionBaselineAiFloor_ACU(ref.aiFloor, ref.messageIndex, rootMessageIndex, cp.scheduleSummary);
           if (floor) introductionFloors.set(key, floor);
         }

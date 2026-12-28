@@ -1710,6 +1710,7 @@ async function collectFutureReservedRowIdsBySheetKey_ACU(
     isolationKey: string,
     afterMessageIndex: number,
     sheetKeys: readonly string[],
+    historicalBase?: Record<string, Sheet_ACU>,
 ): Promise<Map<string, Set<string>>> {
     const reserved = new Map<string, Set<string>>();
     if (!Array.isArray(chat) || afterMessageIndex < 0 || afterMessageIndex >= chat.length - 1 || sheetKeys.length === 0) {
@@ -1745,6 +1746,11 @@ async function collectFutureReservedRowIdsBySheetKey_ACU(
         }
         for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
             if (record.checkpoint?.sheetKey) addSheetRows(record.checkpoint.sheetKey, record.checkpoint.data);
+            // 只借用零覆盖的空引入，不把后续手动数据或其它新表注入 SQLite 历史工作视图。
+            const cp = record.checkpoint;
+            if (historicalBase && cp?.timeline?.kind === 'sheet_introduction' && targetSet.has(cp.sheetKey)
+                && !historicalBase[cp.sheetKey] && cp.scheduleSummary?.lastImportBaselineAiFloor === 0
+                && cp.data?.content?.length === 1) historicalBase[cp.sheetKey] = cloneJsonValue_ACU(cp.data);
         }
         for (const entry of frame.logEntries || []) {
             if (!entry || typeof entry !== 'object') continue;
@@ -3831,6 +3837,10 @@ async function processGroupedRuntimeChunkCore_ACU(
             // 因此手动重填路径保持原有 fail-closed 拦截。
             const isManualRefillPath = Boolean(options.buildManualRefillSession);
             const allowHistoricalMissingTableSkip = isHistoricalBoundedSqlBucket && !isManualRefillPath;
+            const futureReservedRowIdsBySheetKey = !options.isImportMode && !isManualRefillPath && hasLaterMutations
+                ? await collectFutureReservedRowIdsBySheetKey_ACU(bucketLiveChat, executionScope.isolationKey,
+                    writeIndex, bucketSheetKeysForMergeBase, allowHistoricalMissingTableSkip ? mergedBatchData : undefined)
+                : undefined;
             let attemptPlannedJobs: PlannedGroupedRuntimeJob_ACU[];
             try {
                 attemptPlannedJobs = [];
@@ -4105,18 +4115,6 @@ async function processGroupedRuntimeChunkCore_ACU(
                 break;
             }
             emitBucketProgress(bucketIndex, { phase: 'saving' });
-            const futureReservedRowIdsBySheetKey = (
-                !options.isImportMode
-                && !isManualRefillPath
-                && hasLaterMutations
-            )
-                ? await collectFutureReservedRowIdsBySheetKey_ACU(
-                    bucketLiveChat,
-                    executionScope.isolationKey,
-                    writeIndex,
-                    replacementSheetKeys,
-                )
-                : undefined;
             const applyResult = await applyUnifiedGroupFillResponses_ACU(responses, baseSnapshot, {
                 signal: options.abortController?.signal,
                 saveTargetIndex: bucket.saveTargetIndex,

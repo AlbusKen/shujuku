@@ -267,7 +267,10 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     }
     if (kind !== '先加列再填') await editor(kind.includes('改名'), kind.includes('加列'));
     const table = await refill();
-    const visible = getSheetColumnProjection_ACU(table).visibleColumns.map(column => column.header);
+    const projection = getSheetColumnProjection_ACU(table);
+    expect(projection.hiddenPhysicalColumns).toEqual([]);
+    expect(projection.visibleColumns[0].header).toBe('row_id');
+    const visible = projection.visibleColumns.slice(1).map(column => column.header);
     expect(visible).toEqual([kind.includes('改名') ? '新名' : '名称', ...(kind.includes('加列') ? ['备注'] : [])]);
     expect(table.content[0]).toEqual(['row_id', ...visible]);
   });

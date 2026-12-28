@@ -4934,10 +4934,10 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             // 但若范围之前存在本插件表格记录却无法回放（空壳帧/无锚点增量/损坏容器），宁可保留存档旧行也不丢行。
             const tag = readIsolatedTagData_ACU(msg, isolationKey);
             const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
-            const isTransitionArchiveRoot = root?.archiveProvenance?.kind === 'current_table_archive'
+            const archive = root?.archiveProvenance?.kind === 'current_table_archive';
+            const isTransitionArchiveRoot = archive
                 && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
             const frame = isV2TagData_ACU(tag) ? tag.storageFrame : undefined;
-            const archive = root?.archiveProvenance?.kind === 'current_table_archive';
             // 同键改名后旧名可被新表占用。保留已落盘的改名，不把旧行带入重填。
             if (retainedSheets.size && frame?.sheetTimelineEvents) {
                 for (const { checkpoint: cp } of frame.sheetTimelineEvents) {
@@ -4977,7 +4977,13 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                         for (const sheetKey of targetAliases.sheetKeys) {
                             const sheet = preRangeReplay.data[sheetKey];
                             if (sheet && typeof sheet === 'object' && 'content' in sheet && Array.isArray(sheet.content)) {
-                                rawRestoredSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
+                                // 建档可能规范化了 DDL，或者吸收了范围内的加列记录。只取存档结构，不能带回本层旧行。
+                                const archived = root.data[sheetKey] as Sheet_ACU | undefined;
+                                const structure = restoredStructures.get(sheetKey) ?? archived;
+                                const restored = structure ? reconcileRevealedSheetWithTemplate_ACU(
+                                    sheet as Sheet_ACU, { ...structure, content: [structure.content[0]] }, sheetKey, getCurrentStorageMode(),
+                                ).sheet : sheet;
+                                rawRestoredSheets[sheetKey] = cloneMessageFieldValue_ACU(restored);
                             }
                         }
                         sourceSchedule = rangeStart > 0
@@ -5083,7 +5089,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             }
             if (changed && frame && rangeStart > 0 && (!root || archive)) {
                 // 编辑器的列映射必须原样执行，不能把改名当作删列再加列。只保留结构操作，不复制同层行操作。
-                const migrations = frame.logEntries.flatMap(entry => {
+                const migrations = frame.logEntries.flatMap((entry): TableMutationLogEntryV2_ACU[] => {
                     const operations = entry.operations?.filter(op => op.kind === 'sheet_schema_migrate' && targetSheetKeys.includes(op.sheetKey));
                     return operations?.length ? [{ ...entry, operations, filledSheetKeys: [], groupKeys: [] }] : [];
                 });
