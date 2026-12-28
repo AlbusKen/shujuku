@@ -2749,8 +2749,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         }
         if (!isSafeHeaderOnlyResetCheckpoint_ACU(sourceTagData.storageFrame)) {
             // 含真实行数据 / migration / compaction / fallback provenance 的正式 full checkpoint
-            // 不能前移（bounded replay 语义可能被污染）；需要 provisional bridge 在不动原根的
-            //前提下从更早楼层建立临时根，追平后再原子汇合回原根。
+            // 不能前移（bounded replay 语义可能被污染）。
             logDebug_ACU(`[追平锚点预检] provisional_bridge_required：checkpoint 非 header-only reset（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
             return { status: 'provisional_bridge_required', checkpointMessageIndex };
         }
@@ -4099,10 +4098,6 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
  * reason='manual' + fallbackProvenance 的模板临时根，让后续 bucket 写入有合法锚点。
  * 末尾 commitManualRefillSheetSnapshotInRangeAtomic_ACU 检测到已有唯一根后，
  * fallbackRequired 为 false，走既有 perSheetCheckpoints rebase 路径，不再重复建根。
- *
- * 与 establishProvisionalBridge_ACU（manual-catch-up-provisional-bridge.ts）不同：
- * 该函数要求原 full checkpoint 存在（fail-closed），本场景恰好是它已被删除，
- * 因此不复用其状态机，只复用其「临时根 → 边界折叠」的设计思想。
  */
 export async function establishManualRefillTemplateRoot_ACU(options: {
     isolationKey: string;

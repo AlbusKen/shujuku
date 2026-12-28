@@ -238,8 +238,6 @@ import {
 } from '../../src/service/table/table-storage-strategy';
 import { loadAllChatMessages_ACU, refreshMergedDataAndNotify_ACU } from '../../src/service/worldbook/pipeline';
 import { readManualRefillSession_ACU } from '../../src/service/chat/chat-service';
-import { commitStagedSheetsAtFullBoundaryAtomic_ACU } from '../../src/service/table/table-fill-boundary-staging';
-import * as chatRepo from '../../src/data/repositories/chat-message-data-repo';
 import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
 import { prepareAIInput_ACU } from '../../src/service/ai/prompt-builder';
 
@@ -775,38 +773,6 @@ describe('R3F 多组手动重填', () => {
         checkPrompts(targets);
         await checkFinal(targets);
       });
-    }
-  });
-
-  it.each(['未传会话却新增会话', '已传会话却改其他字段', '已传会话却改会话内容'])('汇合拒绝：%s', async scenario => {
-    const { targets } = await grouped('native', 2, 1);
-    const session = {
-      version: 1 as const, kind: 'manual_refill_session' as const, runId: 'r3f', isolationKey: '',
-      status: 'in_progress' as const, rangeIndices: [0, 1, 2, 3], targetSheetKeys: targets,
-      templateFingerprint: 'template', batchSize: 1, createdAt: 1, updatedAt: 2,
-      perSheetProgress: { [keys[0]]: { lastCommittedMessageIndex: 1, committedBatchCount: 2, updatedAt: 2 } },
-    };
-    // 仅在汇合候选克隆装入根 tag 时注入越界改动，原聊天和实际校验、提交路径不替换。
-    const read = chatRepo.readIsolatedDataContainer_ACU;
-    const spy = vi.spyOn(chatRepo, 'readIsolatedDataContainer_ACU').mockImplementation(message => {
-      const data = read(message);
-      if (!data || h.state.chat.includes(message)) return data;
-      return new Proxy(data, { set(target, prop, value) {
-        if (scenario === '已传会话却改其他字段') value.extra = true;
-        else value.manualRefillSessionV1 = { ...session, updatedAt: 3 };
-        return Reflect.set(target, prop, value);
-      } });
-    });
-    try {
-      const result = await commitStagedSheetsAtFullBoundaryAtomic_ACU('r3f', {
-        originalFullIndex: root, targetSheetKeys: [keys[0]],
-        stagedSnapshot: { [keys[0]]: makeSheet(keys[0], '琥珀', [['1', '暂存']]) },
-        ...(scenario.startsWith('已传') ? { manualRefillSessionV1: session } : {}),
-      });
-      expect(result).toMatchObject({ ok: false, diagnosticCode: 'candidate_write_surface_violation' });
-      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
-    } finally {
-      spy.mockRestore();
     }
   });
 

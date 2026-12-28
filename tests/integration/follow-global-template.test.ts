@@ -12,7 +12,7 @@ import { applyTemplatePresetToCurrent_ACU, deleteTemplatePreset_ACU } from '../.
 import { writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
 import { clearLiveReplayCache_ACU, flushPendingCompatTransitionFixations_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 import { buildCurrentTableCheckpoint_ACU, restoreTableCheckpointToLatestAi_ACU } from '../../src/service/table/table-checkpoint-transfer';
-import { executeAutoFillStagingGroups_ACU, executeCardUpdateCore_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, prepareManualCatchUpPlan_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
+import { processGroupedRuntimeChunk_ACU, executeCardUpdateCore_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, prepareManualCatchUpPlan_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
 import { applyTemplateScopeForCurrentChat_ACU } from '../../src/service/settings/settings-service';
 import { applyTemplateSnapshotToScope_ACU, followGlobalTemplateForCurrentChat_ACU, getTemplatePreset_ACU, normalizeTemplateForPresetSave_ACU, resolveTemplateForExport_ACU, upsertTemplatePreset_ACU } from '../../src/service/template/template-preset-service';
 import { getEffectiveGlobalTemplateForChat_ACU } from '../../src/service/template/chat-scope/chat-scope-global-template';
@@ -216,7 +216,7 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
       const plan = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1, updateBatchSize: 10 }, '');
       expect(plan.tablesToUpdate.map(entry => entry.sheetKey)).toContain(key);
       const groups = Object.entries(plan.updateGroups).map(([groupKey, group]) => ({ ...group, key: groupKey, requestOptions: null }));
-      const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: plan.boundary });
+      const result = await processGroupedRuntimeChunk_ACU(groups, 'auto_independent', { replaceExistingIncremental: true, preserveReadableExistingIncremental: true, syncAfterCommit: false });
       expect(result.success, result.error).toBe(true);
       expect(result.committedBucketCount).toBe(1);
     } else {
@@ -486,7 +486,7 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     expect((await reloadStorageProvider()).ok).toBe(true);
     const groups = Object.entries(auto.updateGroups).map(([groupKey, group]) => ({ ...group, key: groupKey, requestOptions: null }));
     const result = entry === '自动'
-      ? await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: auto.boundary })
+      ? await processGroupedRuntimeChunk_ACU(groups, 'auto_independent', { replaceExistingIncremental: true, preserveReadableExistingIncremental: true, syncAfterCommit: false })
       : await orchestrateManualCatchUp_ACU([added], refresh, {});
     expect(result.success, result.error).toBe(true);
     const reloaded = await project(host.chat);
@@ -586,7 +586,7 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
       : 'insertRow(0, {"0":"填写","1":"行1"})'}\n--></tableEdit>`);
     expect((await reloadStorageProvider()).ok).toBe(true);
     const groups = Object.entries(auto.updateGroups).map(([groupKey, group]) => ({ ...group, key: groupKey, requestOptions: null }));
-    const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: auto.boundary });
+    const result = await processGroupedRuntimeChunk_ACU(groups, 'auto_independent', { replaceExistingIncremental: true, preserveReadableExistingIncremental: true, syncAfterCommit: false });
     expect(result.success, result.error).toBe(true);
     expect(slot()).toMatchObject({ templateScopeMode: 'inherit_global', reason: 'first_fill' });
     expect(keys(slot().data)).toEqual([key]);

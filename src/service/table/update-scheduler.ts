@@ -28,7 +28,6 @@ export interface TableUpdateItem {
 }
 
 export interface UpdateGroup {
-    requiresBoundaryStaging?: boolean;
     newColumnBatch?: NewColumnBatch_ACU;
     indices: number[];
     batchSize: number;

@@ -224,11 +224,6 @@ import {
   persistTableMutationLogV2_ACU,
 } from '../../src/service/table/storage-frame-v2-persist';
 import {
-  detectPreBoundaryCheckpointConflicts_ACU,
-  hasBoundaryExistingRowsConflict_ACU,
-} from '../../src/service/table/table-fill-boundary-staging';
-import {
-  executeAutoFillStagingGroups_ACU,
   orchestrateManualCatchUp_ACU,
   processGroupedRuntimeChunk_ACU,
 } from '../../src/service/table/update-orchestrator';
@@ -416,10 +411,6 @@ async function runAutoFillRealEntry() {
           processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
         }
       : {}),
-    processStagingGroupedUpdates: (groups, updateMode, opts) => executeAutoFillStagingGroups_ACU(groups, updateMode, {
-      ...opts,
-      boundary: plan.boundary,
-    }),
     refreshData: async () => refreshMergedDataAndNotify_ACU() as any,
     loadAllChatMessages: async () => undefined,
     purgeOldLayerData: async () => undefined,
@@ -435,79 +426,6 @@ async function runAutoFillRealEntry() {
 }
 
 describe('R3B: 进度落后的表已有内容时保留并接着填', () => {
-  it('detectPreBoundaryCheckpointConflicts_ACU：识别删除行，但不把模板种子行/临时垫底误判为删除；基底不可读且存档有行按已有内容处理', async () => {
-    resetAll('native', 5);
-    // 1) 模板含种子行，但存档前没有任何持久化帧，且存档中表为空 -> 不得误判为删除
-    const tplWithSeed = {
-      mate: { type: 'chatSheets', version: 1 },
-      sheet_bag: makeSheet('sheet_bag', '背包', [['1', '模板种子剑']], 0),
-    };
-    const emptyFull = {
-      mate: { type: 'chatSheets', version: 1 },
-      sheet_bag: makeSheet('sheet_bag', '背包', [], 0),
-    };
-    h.state.tableTemplate = JSON.stringify(tplWithSeed);
-    h.state.chat = [makeAiMsg('AI 1 无帧'), makeAiMsg('AI 2 空存档')];
-    setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tplWithSeed)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tplWithSeed)) });
-    expect((await persistFloor({ targetMessageIndex: 1, afterData: emptyFull, operations: [], filledSheetKeys: [], changedSheetKeys: [], rev: 'seed-1' })).saved).toBe(true);
-    const seedCheck = await detectPreBoundaryCheckpointConflicts_ACU({
-      chat: h.state.chat,
-      isolationKey: '',
-      originalFullIndex: 1,
-      firstPreIndexBySheetKey: { sheet_bag: 0 },
-    });
-    expect(seedCheck.conflicts).toEqual([]);
-
-    // 2) 直接比较：存档前基底有行、存档中删掉该行 -> 识别为冲突
-    expect(hasBoundaryExistingRowsConflict_ACU(
-      makeSheet('sheet_bag', '背包', [['1', '铁剑'], ['2', '破盾']], 0),
-      makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0),
-    )).toBe(true);
-
-    // 3) 存档前基底读不出（AI 1 坏帧），但存档里有行 -> 按已有内容处理
-    resetAll('native', 5);
-    const tpl = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [], 0) };
-    const fullWithRow = { mate: { type: 'chatSheets', version: 1 }, sheet_bag: makeSheet('sheet_bag', '背包', [['1', '铁剑']], 0) };
-    h.state.tableTemplate = JSON.stringify(tpl);
-    h.state.chat = [
-      {
-        is_user: false,
-        mes: 'AI 1 坏帧',
-        TavernDB_ACU_IsolatedData: {
-          '': {
-            _acu_storage_version: 2,
-            storageFrame: {
-              version: 2,
-              headRevision: 'bad-pre',
-              logEntries: [{ seq: 1, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bag', rowId: '9', cells: 'BAD' }] }],
-            },
-          },
-        },
-      },
-      makeAiMsg('AI 2 待补'),
-      makeAiMsg('AI 3 完整存档'),
-    ];
-    setChatSheetGuideDataForIsolationKey_ACU('', JSON.parse(JSON.stringify(tpl)), { reason: 'init', syncTemplateScope: true, templateSource: JSON.parse(JSON.stringify(tpl)) });
-    h.state.chat[2].TavernDB_ACU_IsolatedData = {
-      '': {
-        _acu_storage_version: 2,
-        storageFrame: {
-          version: 2,
-          headRevision: 'full-2',
-          checkpoint: { kind: 'full', createdAt: 20, reason: 'manual', data: JSON.parse(JSON.stringify(fullWithRow)), event: { filledSheetKeys: [], changedSheetKeys: [] } },
-          logEntries: [],
-        },
-      },
-    };
-    const unreadablePreCheck = await detectPreBoundaryCheckpointConflicts_ACU({
-      chat: h.state.chat,
-      isolationKey: '',
-      originalFullIndex: 2,
-      firstPreIndexBySheetKey: { sheet_bag: 1 },
-    });
-    expect(unreadablePreCheck.conflicts.map(c => c.sheetKey)).toEqual(['sheet_bag']);
-  });
-
   for (const mode of ['native', 'sqlite'] as const) {
     it(`A1/A3/A4/A5/A6 跨存档新增行 (${mode})：sheet_bag 补填存档前楼层保留「铁剑」接着填，sheet_quest 照常补填；更正不写原楼层，再次执行不空跑`, async () => {
       resetAll(mode, 5);

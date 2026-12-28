@@ -92,8 +92,7 @@ function planAutoFillJobForPreview_ACU(chatHistory: any[], isolationKey: string)
     const liveChat = getChatArray_ACU() || [];
     const plan = buildAutoUpdatePlan_ACU(liveChat, currentJsonTableData_ACU, settings_ACU, isolationKey);
     const updateGroups = plan?.updateGroups || {};
-    const normalGroupKeys = Object.keys(updateGroups)
-        .filter((key) => updateGroups[key]?.requiresBoundaryStaging !== true);
+    const normalGroupKeys = Object.keys(updateGroups);
     const threshold = Number((settings_ACU as any).autoUpdateTokenThreshold) || 0;
     for (const key of normalGroupKeys) {
         const group = updateGroups[key];

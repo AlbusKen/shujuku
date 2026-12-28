@@ -204,12 +204,12 @@ describe('manual catch-up provisional bridge 真实失败基线（t1）', () => 
 /**
  * ── t4：bridge 状态机真实集成测试 ──
  *
- * 覆盖：建立（唯一 active full + 原根备份）、finalize（原根恢复 + selected sheet
+ * 覆盖：旧聊天残留回放、finalize（原根恢复 + selected sheet
  * 由 sheet_rebase 覆盖）、rollback（零提交恢复原根）、fail-closed（冲突拒绝）。
  * 全部使用真实 replay / checkpoint builder / write transaction。
  */
 import { buildCanonicalFullCheckpoint_ACU } from '../../../src/service/table/canonical-checkpoint-builder';
-import { advanceProvisionalBridgeCommitProgress_ACU, ensureNoActiveProvisionalBridgeForCurrentScope_ACU, establishProvisionalBridge_ACU, finalizeProvisionalBridge_ACU, rollbackProvisionalBridge_ACU, recoverProvisionalBridgeSession_ACU } from '../../../src/service/table/manual-catch-up-provisional-bridge';
+import { getOriginalFullFrameFingerprint_ACU, validateProvisionalBridge_ACU, ensureNoActiveProvisionalBridgeForCurrentScope_ACU, finalizeProvisionalBridge_ACU, rollbackProvisionalBridge_ACU, recoverProvisionalBridgeSession_ACU } from '../../../src/service/table/manual-catch-up-provisional-bridge';
 
 describe('manual catch-up provisional bridge 状态机（t4）', () => {
   /**
@@ -292,58 +292,41 @@ describe('manual catch-up provisional bridge 状态机（t4）', () => {
     mocks.isolationKey = '';
   });
 
-  it('建立 provisional bridge：唯一 active full + 原根完整备份 + 临时根落在追平起点', async () => {
-    mocks.chat.push(...buildV2ChatWithFormalFull());
-    const isolationKey = mocks.isolationKey;
-    const runId = 'run-bridge-establish-1';
-
-    const result = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
+  // 旧聊天固定样本：0 楼是临时根，6 楼只剩原根备份，尚未提交任何批次。
+  function loadLegacyBridgeFixture(runId: string) {
+    const { isolationKey } = mocks;
+    const root = mocks.chat[0].TavernDB_ACU_IsolatedData[isolationKey];
+    const original = mocks.chat[6].TavernDB_ACU_IsolatedData[isolationKey];
+    const originalFullFrame = original.storageFrame;
+    const { checkpoint, error } = buildCanonicalFullCheckpoint_ACU({
+      createdAt: 2000, reason: 'manual',
+      data: { mate: { type: 'acu' }, sheet_a: sheet('表A', [['row_id', '值']]) },
+      event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
+      context: { messageIndex: 0, aiFloor: 1, isolationKey, reason: 'manual' },
     });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.provisionalRootIndex).toBe(0);
-
-    // 唯一 active full：原 full 从 replay 时间线移除，临时根是唯一 full。
-    const chat = mocks.chat;
-    const fullIndices = chat
-      .map((message: any, index: number) => (!message.is_user ? index : -1))
-      .filter((index: number) => index >= 0)
-      .filter((index: number) => {
-        const tagData = chat[index]?.TavernDB_ACU_IsolatedData?.[isolationKey];
-        return tagData?.storageFrame?.checkpoint?.kind === 'full';
-      });
-    expect(fullIndices).toEqual([0]);
-
-    // 原 full 位置：storageFrame 被清空，recoveryBackup 保留完整原帧。
-    const originalTag = chat[6]?.TavernDB_ACU_IsolatedData?.[isolationKey];
-    expect(originalTag?.storageFrame?.checkpoint).toBeUndefined();
-    expect(originalTag?.recoveryBackup?.recoveryKind).toBe('manual_catch_up_provisional_bridge');
-    expect(originalTag?.recoveryBackup?.storageFrame?.checkpoint?.kind).toBe('full');
-
-    // bridge 元数据落在临时根消息。
-    const bridgeOnRoot = chat[0]?.TavernDB_ACU_IsolatedData?.[isolationKey]?.manualCatchUpProvisionalBridge;
-    expect(bridgeOnRoot?.runId).toBe(runId);
-    expect(bridgeOnRoot?.phase).toBe('provisional_active');
-    expect(bridgeOnRoot?.originalFullCheckpointIndex).toBe(6);
-  });
+    if (!checkpoint) throw new Error(`旧临时根夹具无效：${error}`);
+    root.storageFrame = { version: 2, checkpoint, logEntries: [], headRevision: `provisional:${runId}` };
+    root.manualCatchUpProvisionalBridge = {
+      version: 1, kind: 'manual_catch_up_provisional_bridge', runId, isolationKey,
+      chatKey: mocks.hostChatId ?? mocks.chatIdentifier, phase: 'provisional_active',
+      selectedSheetKeys: ['sheet_a'], rangeStartMessageIndex: 0, originalFullCheckpointIndex: 6,
+      provisionalRootIndex: 0, lastCommittedTargetIndex: -1, createdAt: 2000, updatedAt: 2000,
+      originalFullFrameFingerprint: getOriginalFullFrameFingerprint_ACU(originalFullFrame), originalFullFrame,
+    };
+    original.storageFrame = { version: 2, logEntries: [] };
+    original.recoveryBackup = {
+      version: 1, createdAt: 2000, recoveryKind: 'manual_catch_up_provisional_bridge',
+      sourceMessageIndex: 6, storageFrame: structuredClone(originalFullFrame),
+    };
+    expect(validateProvisionalBridge_ACU(root.manualCatchUpProvisionalBridge)).toEqual({ valid: true });
+  }
 
   it('建立 provisional bridge 后，真实 replay 到临时根能恢复 selected sheet header 基线', async () => {
     mocks.chat.push(...buildV2ChatWithFormalFull());
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-replay-1';
 
-    const result = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(result.ok).toBe(true);
+    loadLegacyBridgeFixture(runId);
 
     const replay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, isolationKey, {
       maxMessageIndex: 0,
@@ -360,13 +343,7 @@ describe('manual catch-up provisional bridge 状态机（t4）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-finalize-1';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
+    loadLegacyBridgeFixture(runId);
 
     // 模拟追平已把 sheet_a 填到 header + 2 行，写一个 provisional delta（楼层 2）。
     const provisionalFilled = sheet('表A', [['row_id', '值'], ['1', 'a1'], ['2', 'a2']]);
@@ -433,13 +410,7 @@ describe('manual catch-up provisional bridge 状态机（t4）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-rollback-1';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
+    loadLegacyBridgeFixture(runId);
 
     const rollback = await rollbackProvisionalBridge_ACU(runId, {
       chatKey: mocks.chatIdentifier,
@@ -460,13 +431,7 @@ describe('manual catch-up provisional bridge 状态机（t4）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-conflict-1';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
+    loadLegacyBridgeFixture(runId);
 
     const finalize = await finalizeProvisionalBridge_ACU('wrong-run-id', {
       chatKey: mocks.chatIdentifier,
@@ -538,13 +503,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-admission-1';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
+    loadLegacyBridgeFixture(runId);
 
     // 普通写入：不携带 manualCatchUpRunId → 必须被拒绝。
     const normalResult = await persistTableMutationLogV2_ACU(buildPersistOptions({
@@ -560,13 +519,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-admission-2';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
+    loadLegacyBridgeFixture(runId);
 
     // 匹配 runId、目标 2 < 原 full 6 → 放行。
     const authorizedResult = await persistTableMutationLogV2_ACU(buildPersistOptions({
@@ -582,13 +535,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-admission-3';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
+    loadLegacyBridgeFixture(runId);
 
     // 目标 6 >= 原 full 6 → 必须先 finalize。
     const boundaryResult = await persistTableMutationLogV2_ACU(buildPersistOptions({
@@ -604,14 +551,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-recover-zero';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
-    if (!establish.ok) return;
+    loadLegacyBridgeFixture(runId);
     // 模拟崩溃残留：零提交（lastCommittedTargetIndex 保持 -1），active bridge 仍在。
 
     const recovery = await recoverProvisionalBridgeSession_ACU({ isolationKey });
@@ -640,14 +580,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-recover-committed';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
-    if (!establish.ok) return;
+    loadLegacyBridgeFixture(runId);
     // 模拟崩溃残留：有已提交 bucket（target=2 < 原 full 6）。
     const commit = await persistTableMutationLogV2_ACU(buildPersistOptions({
       targetMessageIndex: 2,
@@ -683,14 +616,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-compaction-guard';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
-    if (!establish.ok) return;
+    loadLegacyBridgeFixture(runId);
 
     // 破坏 bridge 的 chatKey，使 recover 的 scope 检查失败（fail-closed 路径）。
     const rootTag = mocks.chat[0]?.TavernDB_ACU_IsolatedData?.[isolationKey];
@@ -716,14 +642,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-finalize-strict-fail';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
-    if (!establish.ok) return;
+    loadLegacyBridgeFixture(runId);
 
     // 模拟追平已把 sheet_a 填到 header + 2 行（楼层 2），并推进 bridge 进度（同一次 strict save）。
     const provisionalFilled = sheet('表A', [['row_id', '值'], ['1', 'a1'], ['2', 'a2']]);
@@ -746,7 +665,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     };
     mocks.chat[2].TavernDB_ACU_IsolatedData = { [isolationKey]: midTag };
 
-    // 构造已推进的 bridge 元数据（模拟真实 persist 中 advanceProvisionalBridgeCommitProgress_ACU 的效果）。
+    // 旧聊天已在第 2 楼提交。
     const rootTag = mocks.chat[0]?.TavernDB_ACU_IsolatedData?.[isolationKey];
     rootTag.manualCatchUpProvisionalBridge = {
       ...rootTag.manualCatchUpProvisionalBridge,
@@ -775,92 +694,12 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     expect(rootTagAfter?.manualCatchUpProvisionalBridge?.phase).toBe('provisional_active');
   });
 
-  it('请求隔离键与当前运行时隔离键不匹配时拒绝建立（作用域不匹配，无 diagnosticCode）', async () => {
-    mocks.chat.push(...buildV2ChatWithFormalFull());
-    const isolationKey = mocks.isolationKey;
-    const runId = 'run-bridge-scope-mismatch';
-
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
-    if (!establish.ok) return;
-
-    // 运行时隔离键保持不变，请求携带另一隔离键：
-    // 「请求隔离键 !== 当前运行时隔离键」在前置校验即拒绝，
-    // 不会进入全局 bridge 冲突检测，因此不携带 provisional_bridge_conflict。
-    const otherIsolationKey = 'other-isolation-key';
-
-    const secondEstablish = await establishProvisionalBridge_ACU('run-bridge-scope-mismatch-2', ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey: otherIsolationKey,
-    });
-    expect(secondEstablish.ok).toBe(false);
-    if (!secondEstablish.ok) {
-      expect(secondEstablish.error).toContain('当前隔离键与请求不匹配');
-      // 作用域不匹配不是 bridge 并发冲突，不得误报 provisional_bridge_conflict。
-      expect(secondEstablish.diagnosticCode).toBeUndefined();
-    }
-  });
-
-  it('不同 isolationKey 下已存在 active bridge 时，第二个临时根被全局拒绝（provisional_bridge_conflict）', async () => {
-    mocks.chat.push(...buildV2ChatWithFormalFull());
-    const isolationKey = mocks.isolationKey;
-    const runId = 'run-bridge-concurrent-1';
-
-    // 在当前运行时隔离键之外预置另一个隔离键的 active bridge，
-    // 保持运行时隔离键与请求一致，从而真正进入全局冲突检测（L422）。
-    const otherIsolationKey = 'other-isolation-key';
-    const tag2 = mocks.chat[2]?.TavernDB_ACU_IsolatedData?.[isolationKey];
-    tag2.manualCatchUpProvisionalBridge = {
-      version: 1,
-      kind: 'manual_catch_up_provisional_bridge',
-      runId: 'run-bridge-concurrent-other-scope',
-      chatKey: mocks.chatIdentifier,
-      isolationKey: otherIsolationKey,
-      selectedSheetKeys: ['sheet_a'],
-      rangeStartMessageIndex: 0,
-      originalFullCheckpointIndex: 6,
-      phase: 'provisional_active',
-      originalFullFrameFingerprint: 'fnv1a:other-scope',
-      provisionalRootIndex: 0,
-      lastCommittedTargetIndex: -1,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      originalFullFrame: { version: 2, logEntries: [] },
-    };
-
-    const secondEstablish = await establishProvisionalBridge_ACU('run-bridge-concurrent-2', ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(secondEstablish.ok).toBe(false);
-    if (!secondEstablish.ok) {
-      expect(secondEstablish.diagnosticCode).toBe('provisional_bridge_conflict');
-    }
-  });
-
-
   it('统一恢复门：当前 isolationKey 有残留时自动 rollback（零提交）', async () => {
     mocks.chat.push(...buildV2ChatWithFormalFull());
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-gate-rollback';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
-    if (!establish.ok) return;
+    loadLegacyBridgeFixture(runId);
 
     const gate = await ensureNoActiveProvisionalBridgeForCurrentScope_ACU({ isolationKey });
     expect(gate.ok).toBe(true);
@@ -885,14 +724,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-gate-other-scope';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
-    if (!establish.ok) return;
+    loadLegacyBridgeFixture(runId);
 
     // 当前作用域切到另一隔离键：残留属于旧键，gate 必须阻断而非假装已恢复。
     const otherIsolationKey = 'other-isolation-key';
@@ -936,88 +768,12 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
     expect(hasActiveProvisionalBridgeAnywhere_ACU(mocks.chat)).toBe(true);
   });
 
-  it('advanceProvisionalBridgeCommitProgress：重复目标返回 already_committed，根缺失返回 root_missing', async () => {
-    mocks.chat.push(...buildV2ChatWithFormalFull());
-    const isolationKey = mocks.isolationKey;
-    const runId = 'run-bridge-progress-status';
-
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
-    if (!establish.ok) return;
-
-    // 首次推进：advanced。
-    const first = advanceProvisionalBridgeCommitProgress_ACU(mocks.chat, isolationKey, 2);
-    expect(first.ok).toBe(true);
-    if (first.ok) expect(first.status).toBe('advanced');
-
-    // 重复目标：already_committed（幂等）。
-    const retry = advanceProvisionalBridgeCommitProgress_ACU(mocks.chat, isolationKey, 2);
-    expect(retry.ok).toBe(true);
-    if (retry.ok) expect(retry.status).toBe('already_committed');
-
-    // 把 bridge 的 provisionalRootIndex 改为越界值：readActive 仍能找到 bridge（元数据在
-    // message 0 的 tag），但 chat[999] 不存在 → 触发 root_missing（结构性失败，persist 会阻断）。
-    const bridgeTag = mocks.chat[0]?.TavernDB_ACU_IsolatedData?.[isolationKey];
-    bridgeTag.manualCatchUpProvisionalBridge.provisionalRootIndex = 999;
-    const broken = advanceProvisionalBridgeCommitProgress_ACU(mocks.chat, isolationKey, 4);
-    expect(broken.ok).toBe(false);
-    if (!broken.ok) expect(broken.code).toBe('root_missing');
-  });
-
-
-  it('P6-4 双 full 拒绝建立 provisional bridge，绝不当唯一根', async () => {
-    mocks.chat.push(...buildV2ChatWithFormalFull());
-    const isolationKey = mocks.isolationKey;
-    // 在楼层 0 额外造一个 full（reason='integrity_repair'），模拟存量双 full 拓扑。
-    const redundantCheckpoint = buildCanonicalFullCheckpoint_ACU({
-      createdAt: 500,
-      reason: 'integrity_repair',
-      data: { mate: { type: 'acu' }, sheet_a: sheet('表A', [['row_id', '值']]) },
-      event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
-      context: { messageIndex: 0, aiFloor: 1, isolationKey, reason: 'integrity_repair' },
-    });
-    if (!redundantCheckpoint.checkpoint) throw new Error('构造冗余 full 失败');
-    mocks.chat[0].TavernDB_ACU_IsolatedData[isolationKey].storageFrame = {
-      version: 2,
-      checkpoint: redundantCheckpoint.checkpoint,
-      headRevision: 'redundant-root',
-      logEntries: [],
-    };
-
-    const result = await establishProvisionalBridge_ACU('run-bridge-multi-full', ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.diagnosticCode).toBe('provisional_bridge_multiple_full_checkpoints');
-      expect(result.error).toContain('2 个 full checkpoint');
-    }
-    // 未建立任何临时根，原 full 未被改写。
-    expect(mocks.chat[0]?.TavernDB_ACU_IsolatedData?.[isolationKey]?.manualCatchUpProvisionalBridge).toBeUndefined();
-    expect(mocks.chat[6]?.TavernDB_ACU_IsolatedData?.[isolationKey]?.storageFrame?.checkpoint?.kind).toBe('full');
-  });
-
   it('P6-4 provisional root 漂移（headRevision 非本 run）时 finalize/rollback/recover 均 fail-closed', async () => {
     mocks.chat.push(...buildV2ChatWithFormalFull());
     const isolationKey = mocks.isolationKey;
     const runId = 'run-bridge-root-drift';
 
-    const establish = await establishProvisionalBridge_ACU(runId, ['sheet_a'], 0, 6, {
-      selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-      templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-      chatKey: mocks.chatIdentifier,
-      isolationKey,
-    });
-    expect(establish.ok).toBe(true);
-    if (!establish.ok) return;
+    loadLegacyBridgeFixture(runId);
 
     // 篡改临时根：headRevision 不再是 provisional:runId（外部改写/残留他 run）。
     const rootTag = mocks.chat[0]?.TavernDB_ACU_IsolatedData?.[isolationKey];
@@ -1058,44 +814,11 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
       mocks.saveChatStrict.mockResolvedValue(undefined);
     });
 
-    it('establishProvisionalBridge 保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并保存失败时，不回滚污染新聊天', async () => {
-      mocks.hostChatId = 'chat-old';
-      mocks.chat.push(...buildV2ChatWithFormalFull());
-      const newChatSnapshot = [
-        { is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' },
-      ];
-      mocks.saveChatStrict.mockImplementationOnce(async () => {
-        mocks.hostChatId = 'chat-new';
-        mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
-        throw new Error('establish save broken');
-      });
-
-      const result = await establishProvisionalBridge_ACU('run-4d-establish', ['sheet_a'], 0, 6, {
-        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-        chatKey: 'chat-old',
-        isolationKey: '',
-      });
-
-      expect(result.ok).toBe(false);
-      if (!result.ok) {
-        expect(result.error).toContain('establish save broken');
-        expect(result.error).toContain('聊天已切换');
-      }
-      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
-      expect(mocks.chat).toEqual(newChatSnapshot);
-    });
-
     it('finalizeProvisionalBridge 保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并保存失败时，不回滚污染新聊天', async () => {
       mocks.hostChatId = 'chat-old';
       mocks.chat.push(...buildV2ChatWithFormalFull());
-      const establish = await establishProvisionalBridge_ACU('run-4d-finalize', ['sheet_a'], 0, 6, {
-        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-        chatKey: 'chat-old',
-        isolationKey: '',
-      });
-      expect(establish.ok).toBe(true);
+      loadLegacyBridgeFixture('run-4d-finalize');
+      expect(mocks.saveChatStrict).not.toHaveBeenCalled();
 
       const newChatSnapshot = [
         { is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' },
@@ -1117,20 +840,15 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
         expect(result.error).toContain('finalize save broken');
         expect(result.error).toContain('聊天已切换');
       }
-      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
       expect(mocks.chat).toEqual(newChatSnapshot);
     });
 
     it('rollbackProvisionalBridge 保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并保存失败时，不回滚污染新聊天', async () => {
       mocks.hostChatId = 'chat-old';
       mocks.chat.push(...buildV2ChatWithFormalFull());
-      const establish = await establishProvisionalBridge_ACU('run-4d-rollback', ['sheet_a'], 0, 6, {
-        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-        chatKey: 'chat-old',
-        isolationKey: '',
-      });
-      expect(establish.ok).toBe(true);
+      loadLegacyBridgeFixture('run-4d-rollback');
+      expect(mocks.saveChatStrict).not.toHaveBeenCalled();
 
       const newChatSnapshot = [
         { is_user: false, name: '鲍勃', send_date: '2026-12-25 11:00', mes: '新聊天首楼' },
@@ -1151,37 +869,14 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
         expect(result.error).toContain('rollback save broken');
         expect(result.error).toContain('聊天已切换');
       }
-      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+      expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
       expect(mocks.chat).toEqual(newChatSnapshot);
     });
 
-    it('establish / finalize / rollback 在原聊天内（含仅切换隔离标识）保存失败时，仍照常回滚原聊天', async () => {
-      // (1) establish：仅切换隔离标识
+    it('finalize / rollback 在原聊天内（含仅切换隔离标识）保存失败时，仍照常回滚原聊天', async () => {
       mocks.hostChatId = 'chat-old';
       mocks.chat.push(...buildV2ChatWithFormalFull());
-      const establishBefore = structuredClone(mocks.chat);
-      mocks.saveChatStrict.mockImplementationOnce(async () => {
-        mocks.isolationKey = 'iso-switched';
-        throw new Error('establish disk full');
-      });
-      const estRes = await establishProvisionalBridge_ACU('run-4d-keep-est', ['sheet_a'], 0, 6, {
-        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-        chatKey: 'chat-old',
-        isolationKey: '',
-      });
-      expect(estRes.ok).toBe(false);
-      expect(mocks.chat).toEqual(establishBefore);
-
-      // (2) finalize：先正常建立，保存失败且仅切换隔离标识
-      mocks.isolationKey = '';
-      const estOk = await establishProvisionalBridge_ACU('run-4d-keep-fin', ['sheet_a'], 0, 6, {
-        selectedSheetBaselines: { sheet_a: { lastCompletedAiFloor: 0, headerOnly: true } },
-        templateData: { sheet_a: sheet('表A', [['row_id', '值']]) },
-        chatKey: 'chat-old',
-        isolationKey: '',
-      });
-      expect(estOk.ok).toBe(true);
+      loadLegacyBridgeFixture('run-4d-keep-fin');
       const finalizeBefore = structuredClone(mocks.chat);
       mocks.saveChatStrict.mockImplementationOnce(async () => {
         mocks.isolationKey = 'iso-switched-2';
@@ -1195,7 +890,7 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
       expect(finRes.ok).toBe(false);
       expect(mocks.chat).toEqual(finalizeBefore);
 
-      // (3) rollback：保存失败且仅切换隔离标识
+      // rollback：保存失败且仅切换隔离标识
       mocks.isolationKey = '';
       const rollbackBefore = structuredClone(mocks.chat);
       mocks.saveChatStrict.mockImplementationOnce(async () => {

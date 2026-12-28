@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDDLColumnNames, parseDDLTableName } from '../../src/data/sqlite/schema-mapper';
 import { clearManualRefillSheetDataInRange_ACU, purgeOldLayerData_ACU } from '../../src/service/chat/chat-service';
 import { disposeStorageProvider, reloadStorageProvider } from '../../src/service/table/table-storage-strategy';
-import { executeAutoFillStagingGroups_ACU, executeCardUpdateCore_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
+import { executeCardUpdateCore_ACU, orchestrateManualCatchUp_ACU, orchestrateManualUpdate_ACU, processGroupedRuntimeChunk_ACU, processUpdatesBatch_ACU } from '../../src/service/table/update-orchestrator';
 import { buildAutoUpdatePlan_ACU } from '../../src/service/table/update-scheduler';
 import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/table-history';
 import { getCurrentChatTemplateScopeState_ACU, getSortedSheetKeys_ACU } from '../../src/service/template/chat-scope';
@@ -233,7 +233,7 @@ describe.each(['native', 'sqlite'] as const)('编辑器改名再新建同名表 
       const plan = buildAutoUpdatePlan_ACU(host.chat, await replay(), { autoUpdateFrequency: 1, updateBatchSize: 3 }, '');
       const groups = Object.entries(plan.updateGroups).map(([key, group]) => ({ ...group, key, requestOptions: null }));
       expect(groups.map(group => group.indices)).toEqual([[2, 3, 4, 5, 6, 7], [7]]);
-      const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: plan.boundary });
+      const result = await processGroupedRuntimeChunk_ACU(groups, 'auto_independent', { replaceExistingIncremental: true, preserveReadableExistingIncremental: true, syncAfterCommit: false });
       expect(result.success, result.error).toBe(true);
     } else {
       runtime.settings_ACU.manualUpdateBatchSize = 2;
@@ -297,7 +297,7 @@ describe.each(['native', 'sqlite'] as const)('编辑器改名再新建同名表 
     const before = structuredClone(host.chat);
     const plan = buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1 }, '');
     const groups = Object.entries(plan.updateGroups).map(([key, group]) => ({ ...group, key, requestOptions: null }));
-    const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', { boundary: plan.boundary });
+    const result = await processGroupedRuntimeChunk_ACU(groups, 'auto_independent', { replaceExistingIncremental: true, preserveReadableExistingIncremental: true, syncAfterCommit: false });
     expect(result.success).toBe(false);
     expect(result.error).toContain('无法区分「甲表」对应的多张表');
     expect(host.respond).not.toHaveBeenCalled();
