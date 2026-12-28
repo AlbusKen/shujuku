@@ -425,10 +425,14 @@ export function absorbChatCompletionEvent_ACU(state: ChatTurnAccumulator_ACU, js
     state.content += packet.content;
   } else if (packet && Array.isArray(packet.content)) {
     for (const part of packet.content) {
-      if (part && typeof part === 'object' && (part as Record<string, unknown>).type === 'text' && typeof (part as Record<string, unknown>).text === 'string') {
-        state.content += (part as Record<string, unknown>).text as string;
+      if (!part || typeof part !== 'object') continue;
+      const item = part as Record<string, unknown>;
+      if ((item.type === 'text' || item.type === undefined) && item.thought !== true && !item.thinking && typeof item.text === 'string') {
+        state.content += item.text;
       }
     }
+  } else if (choice && typeof choice.text === 'string') {
+    state.content += choice.text;
   }
   const listed = packet?.tool_calls;
   if (Array.isArray(listed)) {
@@ -437,16 +441,54 @@ export function absorbChatCompletionEvent_ACU(state: ChatTurnAccumulator_ACU, js
   if (record.type === 'content_block_delta' && record.delta && typeof record.delta === 'object') {
     const anthropic = record.delta as Record<string, unknown>;
     const index = typeof record.index === 'number' ? record.index : 0;
-    if (anthropic.type === 'text_delta' && typeof anthropic.text === 'string') state.content += anthropic.text;
+    if ((anthropic.type === 'text_delta' || (anthropic.type === undefined && typeof anthropic.text === 'string')) && typeof anthropic.text === 'string') {
+      state.content += anthropic.text;
+    }
     if (anthropic.type === 'input_json_delta' && typeof anthropic.partial_json === 'string') slot_ACU(state, index).arguments += anthropic.partial_json;
+  } else if (!choice && record.delta && typeof record.delta === 'object') {
+    const genericDelta = record.delta as Record<string, unknown>;
+    if (typeof genericDelta.text === 'string' && genericDelta.type !== 'thinking_delta') {
+      state.content += genericDelta.text;
+    }
+    const cohereContent = (genericDelta.message as Record<string, unknown> | undefined)?.content as Record<string, unknown> | undefined;
+    if (typeof cohereContent?.text === 'string') {
+      state.content += cohereContent.text;
+    }
   }
   if (record.type === 'content_block_start' && record.content_block && typeof record.content_block === 'object') {
     const block = record.content_block as Record<string, unknown>;
-    if (block.type === 'tool_use') {
+    if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+      state.content += block.text;
+    } else if (block.type === 'tool_use') {
       const index = typeof record.index === 'number' ? record.index : state.calls.size;
       const current = slot_ACU(state, index);
       if (typeof block.id === 'string') current.id = block.id;
       if (typeof block.name === 'string') current.name = block.name;
+    }
+  }
+  if (record.event_type === 'text-generation' && typeof record.text === 'string') {
+    state.content += record.text;
+  }
+  if (record.type === 'response.output_text.delta' && typeof record.delta === 'string') {
+    state.content += record.delta;
+  }
+  const responseOutputs = Array.isArray(record.output)
+    ? record.output
+    : (!state.content && record.type === 'response.completed' && Array.isArray((record.response as Record<string, unknown> | undefined)?.output)
+      ? (record.response as Record<string, unknown>).output as unknown[]
+      : null);
+  if (responseOutputs) {
+    for (const item of responseOutputs) {
+      if (!item || typeof item !== 'object') continue;
+      const contentParts = (item as Record<string, unknown>).content;
+      if (!Array.isArray(contentParts)) continue;
+      for (const part of contentParts) {
+        if (!part || typeof part !== 'object') continue;
+        const textPart = part as Record<string, unknown>;
+        if ((textPart.type === 'output_text' || textPart.type === 'text') && typeof textPart.text === 'string') {
+          state.content += textPart.text;
+        }
+      }
     }
   }
   const candidates = Array.isArray(record.candidates) ? record.candidates[0] as Record<string, unknown> | undefined : undefined;
@@ -515,28 +557,122 @@ export function chatTurnFromJson_ACU(data: unknown): { turn: AiChatTurn_ACU; usa
   return { turn: finishChatTurn_ACU(state), usage: state.usage };
 }
 
-export async function readFetchChatTurn_ACU(response: { headers?: { get(name: string): string | null }; json: () => Promise<unknown>; body?: { getReader(): ReadableStreamDefaultReader<Uint8Array> } }, streaming: boolean, signal?: AbortSignal | null, requireComplete = false, onTextPreview?: (body: string) => void): Promise<{ turn: AiChatTurn_ACU; usage: unknown }> {
+export interface ReadFetchChatTurnOptions_ACU {
+  /**
+   * 假流式/缓冲模式容错：允许 HTTP 200 响应在自然 EOF（无网络中断、无 Abort、无上游错误、
+   * 无异常 finish_reason、无无效 JSON）且已收到非空正文时确认完成，兼容省略 [DONE]/finish_reason 的反代。
+   */
+  readonly allowCleanEofWithContent?: boolean;
+}
+
+const NORMAL_COMPLETE_FINISH_REASONS_ACU = new Set([
+  'stop',
+  'end_turn',
+  'stop_sequence',
+  'eos',
+  'eos_token',
+  'stop_token',
+  'complete',
+  'completed',
+]);
+
+const NON_TERMINAL_FINISH_REASONS_ACU = new Set([
+  '',
+  'null',
+  'none',
+  'finish_reason_unspecified',
+  'stop_reason_unspecified',
+  'unspecified',
+  'in_progress',
+]);
+
+const HARMLESS_SSE_CONTROL_EVENTS_ACU = new Set([
+  'ping',
+  'heartbeat',
+  'keepalive',
+  'keep-alive',
+]);
+
+const TERMINAL_SSE_EVENTS_ACU = new Set([
+  'message_stop',
+  'done',
+  'end',
+  'stream_end',
+  'stream-end',
+]);
+
+function isSseDoneToken_ACU(data: string): boolean {
+  return data === '[DONE]' || data === 'DONE' || data === '[done]';
+}
+
+function isHarmlessSseControlPayload_ACU(data: string): boolean {
+  return /^(?:ping|pong|keep-?alive|heartbeat|ok|\[openrouter processing\]|:.*)$/i.test(data);
+}
+
+function finalizeJsonChatResponse_ACU(
+  json: unknown,
+  requireComplete: boolean,
+  allowCleanEofWithContent: boolean,
+): { turn: AiChatTurn_ACU; usage: unknown } {
+  if (Array.isArray(json)) {
+    const state = accumulator_ACU();
+    let completed = false;
+    for (const item of json) {
+      if (requireComplete && isCompleteChatResponse_ACU(item)) completed = true;
+      else if (!requireComplete && item && typeof item === 'object' && !Array.isArray(item) && (item as Record<string, any>).error) {
+        const detail = describeCompleteResponseUpstreamError_ACU(item as Record<string, any>);
+        throw new Error(`API请求失败: ${detail || '上游返回错误'}`);
+      }
+      absorbChatCompletionEvent_ACU(state, item);
+    }
+    if (requireComplete && !completed && !(allowCleanEofWithContent && state.content.trim().length > 0)) {
+      throw new Error('正文响应缺少完整终态，未确认正文。');
+    }
+    return { turn: finishChatTurn_ACU(state), usage: state.usage };
+  }
+  if (requireComplete) {
+    const complete = isCompleteChatResponse_ACU(json);
+    const record = (json && typeof json === 'object' ? json : {}) as Record<string, any>;
+    const parsed = Array.isArray(record.content)
+      ? chatTurnFromJson_ACU({
+        content: record.content.filter((part: any) => part?.type === 'text').map((part: any) => part.text).join(''),
+        usage: record.usage,
+      })
+      : chatTurnFromJson_ACU(json);
+    if (!complete && !(allowCleanEofWithContent && parsed.turn.content.trim().length > 0)) {
+      throw new Error('正文响应缺少完整终态，未确认正文。');
+    }
+    return parsed;
+  }
+  if (json && typeof json === 'object' && (json as Record<string, any>).error) {
+    const detail = describeCompleteResponseUpstreamError_ACU(json as Record<string, any>);
+    throw new Error(`API请求失败: ${detail || '上游返回错误'}`);
+  }
+  return chatTurnFromJson_ACU(json);
+}
+
+export async function readFetchChatTurn_ACU(
+  response: { headers?: { get(name: string): string | null }; json: () => Promise<unknown>; body?: { getReader(): ReadableStreamDefaultReader<Uint8Array> } },
+  streaming: boolean,
+  signal?: AbortSignal | null,
+  requireComplete = false,
+  onTextPreview?: (body: string) => void,
+  options?: ReadFetchChatTurnOptions_ACU,
+): Promise<{ turn: AiChatTurn_ACU; usage: unknown }> {
+  const allowCleanEofWithContent = options?.allowCleanEofWithContent === true;
   const contentType = (response.headers?.get('content-type') ?? '').toLowerCase();
   if ((!streaming || contentType.includes('application/json')) && !contentType.includes('text/event-stream')) {
     const json = await response.json();
     throwIfAborted_ACU(signal);
-    if (requireComplete) {
-      if (!isCompleteChatResponse_ACU(json)) throw new Error('正文响应缺少完整终态，未确认正文。');
-      const record = json as Record<string, any>;
-      if (Array.isArray(record.content)) {
-        return chatTurnFromJson_ACU({ content: record.content.filter((part: any) => part?.type === 'text').map((part: any) => part.text).join(''), usage: record.usage });
-      }
-    } else if (json && typeof json === 'object' && !Array.isArray(json) && (json as Record<string, any>).error) {
-      const detail = describeCompleteResponseUpstreamError_ACU(json as Record<string, any>);
-      throw new Error(`API请求失败: ${detail || '上游返回错误'}`);
-    }
-    return chatTurnFromJson_ACU(json);
+    return finalizeJsonChatResponse_ACU(json, requireComplete, allowCleanEofWithContent);
   }
   if (requireComplete && !response.body) throw new Error('正文流缺少响应体，未确认正文。');
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
   const state = accumulator_ACU();
   let completed = false;
+  let sawSseEvent = false;
+  let rawFallbackText = '';
   let lastPreview = '';
   const preview = (): void => {
     if (!onTextPreview || signal?.aborted || state.content === lastPreview) return;
@@ -551,27 +687,67 @@ export async function readFetchChatTurn_ACU(response: { headers?: { get(name: st
   const consumePayload = (payload: string): boolean => {
     const data = payload.trim();
     if (!data) return true;
-    if (data === '[DONE]') { completed = true; return true; }
+    if (isSseDoneToken_ACU(data)) { completed = true; return true; }
+    if (isHarmlessSseControlPayload_ACU(data)) return true;
     let json: unknown;
     try { json = JSON.parse(data); }
     catch { return false; }
     absorb(json);
     return true;
   };
-  const parser = createSseEventParser_ACU(({ data, dataLines }) => {
+  const parser = createSseEventParser_ACU(({ event, data, dataLines }) => {
+    sawSseEvent = true;
+    rawFallbackText = '';
+    const eventType = event.trim().toLowerCase();
+    const trimmed = data.trim();
+    if (eventType === 'error') {
+      let detail = '';
+      if (trimmed) {
+        try {
+          const parsedErr = JSON.parse(trimmed);
+          if (parsedErr && typeof parsedErr === 'object' && !Array.isArray(parsedErr)) {
+            detail = describeCompleteResponseUpstreamError_ACU(parsedErr as Record<string, any>);
+          }
+        } catch { /* 非 JSON 错误事件保留文本摘要 */ }
+        if (!detail) detail = trimmed.slice(0, 300);
+      }
+      if (requireComplete) {
+        throw new Error(`正文响应返回上游错误${detail ? `（${detail}）` : ''}，未确认正文。`);
+      }
+      throw new Error(`API请求失败: ${detail || '上游返回错误'}`);
+    }
+    if (HARMLESS_SSE_CONTROL_EVENTS_ACU.has(eventType)) {
+      if (!trimmed || isHarmlessSseControlPayload_ACU(trimmed)) return;
+      if (consumePayload(data)) return;
+      return;
+    }
+    if (TERMINAL_SSE_EVENTS_ACU.has(eventType)) {
+      if (!trimmed || isSseDoneToken_ACU(trimmed)) {
+        completed = true;
+        return;
+      }
+      if (consumePayload(data)) {
+        completed = true;
+        return;
+      }
+      if (requireComplete) throw new Error('正文流包含无效 JSON，未确认正文。');
+      return;
+    }
     if (consumePayload(data)) return;
     // 兼容未用空行分隔、逐行各自是完整 JSON 的非标准流。
     const lines = dataLines.map(line => line.trim()).filter(Boolean);
     const parsed: unknown[] = [];
     let done = false;
+    let sawHarmless = false;
     if (lines.length > 1) {
       for (const line of lines) {
-        if (line === '[DONE]') { done = true; continue; }
+        if (isSseDoneToken_ACU(line)) { done = true; continue; }
+        if (isHarmlessSseControlPayload_ACU(line)) { sawHarmless = true; continue; }
         try { parsed.push(JSON.parse(line)); }
-        catch { parsed.length = 0; done = false; break; }
+        catch { parsed.length = 0; done = false; sawHarmless = false; break; }
       }
     }
-    if (!parsed.length && !done) {
+    if (!parsed.length && !done && !sawHarmless) {
       if (requireComplete) throw new Error('正文流包含无效 JSON，未确认正文。');
       return;
     }
@@ -583,15 +759,61 @@ export async function readFetchChatTurn_ACU(response: { headers?: { get(name: st
       throwIfAborted_ACU(signal);
       const { done, value } = await reader.read();
       if (done) break;
-      parser.push(decoder.decode(value, { stream: true }));
+      const chunkText = decoder.decode(value, { stream: true });
+      if (!sawSseEvent) rawFallbackText += chunkText;
+      parser.push(chunkText);
       preview();
     }
-    parser.push(decoder.decode());
+    const tailText = decoder.decode();
+    if (!sawSseEvent) rawFallbackText += tailText;
+    parser.push(tailText);
     parser.end();
     preview();
+    // 兼容酒馆 forwardFetchResponse 剥离 Content-Type 后返回裸 JSON / JSON 数组 / NDJSON 的反代响应。
+    if (!sawSseEvent) {
+      const trimmedFallback = rawFallbackText.trim();
+      if (trimmedFallback) {
+        let fallbackJson: unknown;
+        let parsedAsJson = false;
+        try {
+          fallbackJson = JSON.parse(trimmedFallback);
+          parsedAsJson = true;
+        } catch { /* 非单块 JSON，继续尝试 NDJSON */ }
+        if (parsedAsJson) {
+          throwIfAborted_ACU(signal);
+          const result = finalizeJsonChatResponse_ACU(fallbackJson, requireComplete, allowCleanEofWithContent);
+          if (onTextPreview && !signal?.aborted && result.turn.content && result.turn.content !== lastPreview) {
+            lastPreview = result.turn.content;
+            try { onTextPreview(result.turn.content); }
+            catch { /* 展示回调不改变响应解析及完整终态校验。 */ }
+          }
+          return result;
+        }
+        const rawLines = trimmedFallback.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        if (rawLines.length > 1 && rawLines.every(line => isSseDoneToken_ACU(line) || line.startsWith('{'))) {
+          const parsedLines: unknown[] = [];
+          let linesDone = false;
+          let allValid = true;
+          for (const line of rawLines) {
+            if (isSseDoneToken_ACU(line)) { linesDone = true; continue; }
+            try { parsedLines.push(JSON.parse(line)); }
+            catch { allValid = false; break; }
+          }
+          if (allValid && (parsedLines.length > 0 || linesDone)) {
+            for (const item of parsedLines) absorb(item);
+            if (linesDone) completed = true;
+            preview();
+          }
+        } else if (requireComplete && (trimmedFallback.startsWith('{') || trimmedFallback.startsWith('['))) {
+          throw new Error('正文流包含无效 JSON，未确认正文。');
+        }
+      }
+    }
     if (requireComplete) {
       throwIfAborted_ACU(signal);
-      if (!completed) throw new Error('正文流在完整终态前结束，未确认正文。');
+      if (!completed && !(allowCleanEofWithContent && state.content.trim().length > 0)) {
+        throw new Error('正文流在完整终态前结束，未确认正文。');
+      }
     }
   } finally {
     reader.releaseLock();
@@ -600,7 +822,7 @@ export async function readFetchChatTurn_ACU(response: { headers?: { get(name: st
 }
 
 function describeCompleteResponseUpstreamError_ACU(record: Record<string, any>): string {
-  const raw = record.error;
+  const raw = record.error ?? record.response?.error;
   if (typeof raw === 'string' && raw.trim()) return raw.trim().slice(0, 300);
   if (raw && typeof raw === 'object') {
     const meta: string[] = [];
@@ -611,6 +833,11 @@ function describeCompleteResponseUpstreamError_ACU(record: Record<string, any>):
     const combined = `${meta.length ? `[${meta.join(', ')}] ` : ''}${msg}`.trim();
     if (combined) return combined.slice(0, 300);
   }
+  if (record.type === 'error' || record.type === 'response.failed') {
+    const fallback = typeof record.message === 'string' ? record.message.trim()
+      : (typeof record.detail === 'string' ? record.detail.trim() : '');
+    if (fallback) return fallback.slice(0, 300);
+  }
   return '';
 }
 
@@ -618,20 +845,51 @@ function describeCompleteResponseUpstreamError_ACU(record: Record<string, any>):
 function isCompleteChatResponse_ACU(json: unknown): boolean {
   if (!json || typeof json !== 'object' || Array.isArray(json)) return false;
   const record = json as Record<string, any>;
-  if (record.error || record.type === 'error') {
+  if (record.error || record.type === 'error' || record.type === 'response.failed' || record.response?.error) {
     const detail = describeCompleteResponseUpstreamError_ACU(record);
     throw new Error(`正文响应返回上游错误${detail ? `（${detail}）` : ''}，未确认正文。`);
   }
+  if (record.type === 'response.incomplete') {
+    const incompleteReason = record.response?.incomplete_details?.reason ?? 'incomplete';
+    throw new Error(`正文响应未正常完成（finish_reason=${String(incompleteReason)}），未确认正文。`);
+  }
+  const responseStatus = typeof record.response?.status === 'string'
+    ? record.response.status.trim().toLowerCase()
+    : (typeof record.status === 'string' && Array.isArray(record.output) ? record.status.trim().toLowerCase() : '');
+  if (responseStatus === 'failed' || responseStatus === 'cancelled') {
+    const detail = describeCompleteResponseUpstreamError_ACU(record);
+    throw new Error(`正文响应返回上游错误${detail ? `（${detail}）` : `（status=${responseStatus}）`}，未确认正文。`);
+  }
+  if (responseStatus === 'incomplete') {
+    const incompleteReason = record.response?.incomplete_details?.reason ?? record.incomplete_details?.reason ?? 'incomplete';
+    throw new Error(`正文响应未正常完成（finish_reason=${String(incompleteReason)}），未确认正文。`);
+  }
   const choice = Array.isArray(record.choices) ? record.choices[0] : undefined;
   const candidate = Array.isArray(record.candidates) ? record.candidates[0] : undefined;
-  const reason = choice?.finish_reason ?? record.stop_reason ?? record.delta?.stop_reason ?? candidate?.finishReason;
-  if (reason !== undefined && reason !== null && !['stop', 'end_turn', 'stop_sequence', 'STOP'].includes(reason)) {
-    throw new Error(`正文响应未正常完成（finish_reason=${String(reason)}），未确认正文。`);
+  const rawReason = choice?.finish_reason
+    ?? record.stop_reason
+    ?? record.delta?.stop_reason
+    ?? candidate?.finishReason
+    ?? record.finish_reason;
+  const normalizedReason = typeof rawReason === 'string'
+    ? rawReason.trim().toLowerCase()
+    : (rawReason === undefined || rawReason === null ? '' : String(rawReason).trim().toLowerCase());
+  const hasMeaningfulReason = rawReason !== undefined && rawReason !== null && !NON_TERMINAL_FINISH_REASONS_ACU.has(normalizedReason);
+  if (hasMeaningfulReason && !NORMAL_COMPLETE_FINISH_REASONS_ACU.has(normalizedReason)) {
+    throw new Error(`正文响应未正常完成（finish_reason=${String(rawReason)}），未确认正文。`);
   }
   if (choice?.message?.tool_calls?.length || choice?.delta?.tool_calls?.length
     || record.content_block?.type === 'tool_use' || record.content?.some?.((part: any) => part?.type === 'tool_use')
+    || (record.type === 'response.output_item.added' && record.item?.type === 'function_call')
+    || record.output?.some?.((item: any) => item?.type === 'function_call')
+    || record.response?.output?.some?.((item: any) => item?.type === 'function_call')
     || candidate?.content?.parts?.some?.((part: any) => part?.functionCall)) {
     throw new Error('正文响应包含未执行的工具调用，未确认正文。');
   }
-  return record.type === 'message_stop' || ['stop', 'end_turn', 'stop_sequence', 'STOP'].includes(reason);
+  return record.type === 'message_stop'
+    || (record.type === 'response.completed' && (!responseStatus || responseStatus === 'completed'))
+    || (Array.isArray(record.output) && responseStatus === 'completed')
+    || record.event_type === 'stream-end'
+    || record.is_finished === true
+    || (hasMeaningfulReason && NORMAL_COMPLETE_FINISH_REASONS_ACU.has(normalizedReason));
 }

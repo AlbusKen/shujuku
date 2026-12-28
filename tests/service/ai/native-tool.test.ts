@@ -203,4 +203,88 @@ describe('readFetchChatTurn_ACU SSE 事件解析', () => {
     });
     expect(anthropicArr.turn.content).toBe('正文');
   });
+
+  it('假流式 allowCleanEofWithContent=true：省略 [DONE]/finish_reason 的正常 EOF 且有正文时通过，空正文仍拒绝', async () => {
+    const cleanEof = `data: ${event('第一段')}\n\ndata: ${event('第二段')}\n\n`;
+    const parsed = await readFetchChatTurn_ACU(streamOf([cleanEof]), true, null, true, undefined, {
+      allowCleanEofWithContent: true,
+    });
+    expect(parsed.turn.content).toBe('第一段第二段');
+
+    const emptyEof = `data: ${event('   ')}\n\n`;
+    await expect(readFetchChatTurn_ACU(streamOf([emptyEof]), true, null, true, undefined, {
+      allowCleanEofWithContent: true,
+    })).rejects.toThrow('完整终态前结束');
+  });
+
+  it('中间分片的空/未指定 finish_reason 与无害 ping/keep-alive 心跳不误报错', async () => {
+    const raw = [
+      ': OPENROUTER PROCESSING\n\n',
+      'event: ping\ndata: ping\n\n',
+      'data: keep-alive\n\n',
+      `data: ${JSON.stringify({ choices: [{ delta: { content: '甲' }, finish_reason: '' }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: '乙' }, finish_reason: 'null' }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: '丙' }, finish_reason: 'stop' }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    expect((await read(raw, true)).turn.content).toBe('甲乙丙');
+  });
+
+  it('兼容 OpenAI Responses API、Anthropic、Gemini 与 Cohere 的流式正文及终态', async () => {
+    const responsesRaw = [
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: '风雪' })}\n\n`,
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: '停了。' })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\n\n`,
+    ].join('');
+    expect((await read(responsesRaw, true)).turn.content).toBe('风雪停了。');
+
+    const anthropicRaw = [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'm1', stop_reason: null } })}\n\n`,
+      `event: ping\ndata: ${JSON.stringify({ type: 'ping' })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '哨塔亮灯。' } })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' } })}\n\n`,
+      'event: message_stop\ndata: {}\n\n',
+    ].join('');
+    expect((await read(anthropicRaw, true)).turn.content).toBe('哨塔亮灯。');
+
+    const geminiRaw = [
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '思考', thought: true }, { text: '北门' }] }, finishReason: 'FINISH_REASON_UNSPECIFIED' }] })}\n\n`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '已封锁。' }] }, finishReason: 'STOP' }] })}\n\n`,
+    ].join('');
+    expect((await read(geminiRaw, true)).turn.content).toBe('北门已封锁。');
+
+    const cohereRaw = [
+      `data: ${JSON.stringify({ event_type: 'text-generation', text: '巡逻结束。' })}\n\n`,
+      `data: ${JSON.stringify({ event_type: 'stream-end', is_finished: true, finish_reason: 'COMPLETE' })}\n\n`,
+    ].join('');
+    expect((await read(cohereRaw, true)).turn.content).toBe('巡逻结束。');
+  });
+
+  it('兼容缺失 Content-Type 的裸 JSON 响应（如酒馆 forwardFetchResponse 透传非流式降级包）', async () => {
+    const rawJsonResp = new Response(
+      JSON.stringify({ choices: [{ message: { role: 'assistant', content: '降级非流式正文' }, finish_reason: 'stop' }] }),
+      { status: 200, headers: {} },
+    );
+    const parsed = await readFetchChatTurn_ACU(rawJsonResp, true, null, true, undefined, {
+      allowCleanEofWithContent: true,
+    });
+    expect(parsed.turn.content).toBe('降级非流式正文');
+  });
+
+  it('严格错误边界：上游 error / event:error / response.failed / response.incomplete / 异常 finish_reason / 工具调用依然报错', async () => {
+    await expect(read(`event: error\ndata: ${JSON.stringify({ error: { code: 'rate_limit', message: 'Too many requests' } })}\n\n`, true))
+      .rejects.toThrow(/返回上游错误.*Too many requests/);
+
+    await expect(read(`data: ${JSON.stringify({ type: 'response.failed', response: { status: 'failed', error: { code: 'server_error', message: 'Upstream failed' } } })}\n\n`, true))
+      .rejects.toThrow(/返回上游错误.*Upstream failed/);
+
+    await expect(read(`data: ${JSON.stringify({ type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } })}\n\n`, true))
+      .rejects.toThrow(/finish_reason=max_output_tokens/);
+
+    await expect(read(`data: ${JSON.stringify({ choices: [{ delta: { content: '半截' }, finish_reason: 'content_filter' }] })}\n\n`, true))
+      .rejects.toThrow(/finish_reason=content_filter/);
+
+    await expect(read(`data: ${JSON.stringify({ type: 'response.output_item.added', item: { type: 'function_call', name: 'read' } })}\n\n`, true))
+      .rejects.toThrow('未执行的工具调用');
+  });
 });
