@@ -68,6 +68,7 @@ export interface TableUpdateCommitApplyResult_ACU<T> {
 }
 
 export interface RunTableUpdateCommitOptions_ACU extends TableFillRequestGuard_ACU {
+  applyRefillCleanup?: () => () => void;
   newColumnProgress?: import('./new-column-fill').NewColumnProgress_ACU;
   source: TableMutationSourceV2_ACU;
   reason: string;
@@ -407,6 +408,7 @@ export async function runTableUpdateCommit_ACU<T>(
       let commitRevisionWriteSet = options.revisionWriteSet;
       return transactionContext.runCommit(async () => {
         let rollbackBeforePersist: (() => void | Promise<void>) | undefined;
+        let undoCleanup: (() => void) | undefined;
         // ensure 可能重建实例，必须由实际写入方在执行前绑定。编号同步不得覆盖首次发布的写前像。
         let provider: ITableStorageProvider | undefined;
         let chat: ReturnType<typeof getChatArray_ACU> | undefined;
@@ -454,6 +456,7 @@ export async function runTableUpdateCommit_ACU<T>(
               throw new TableUpdateCommitError_ACU('持久化前聊天已切换，已拒绝写回未落盘改动。', 'precondition');
             }
             assertPersistableRowIdentities_ACU(applied.tableData, options.reason, targetSheetKeys);
+            undoCleanup = options.applyRefillCleanup?.();
             const saveResult = await persistTablesToChatMessage_ACU({
               targetMessageIndex: persistOptions.targetMessageIndex ?? options.targetMessageIndex,
               signal: options.signal,
@@ -479,7 +482,7 @@ export async function runTableUpdateCommit_ACU<T>(
               ...((persistOptions.preserveReadableExistingIncremental ?? options.preserveReadableExistingIncremental) === true
                 ? { preserveReadableExistingIncremental: true }
                 : {}),
-              strictSave: persistOptions.strictSave ?? options.strictSave,
+              strictSave: undoCleanup ? true : persistOptions.strictSave ?? options.strictSave,
               manualCatchUpRunId: options.manualCatchUpRunId,
               performanceRunId: options.performanceRunId,
               performanceParentSpanId: options.performanceParentSpanId,
@@ -494,17 +497,22 @@ export async function runTableUpdateCommit_ACU<T>(
                 classifyPersistRejection_ACU(saveResult.error),
               );
             }
+            undoCleanup = undefined;
             requiresRuntimeReload = false;
           } else if (!options.chatView) {
             markRuntimeOnlyPendingAfterSkipChatSave_ACU(options, revisionWriteSet, applied.tableData, operations);
           }
 
           if (!options.chatView) {
-            _set_currentJsonTableData_ACU(cloneTableData_ACU(applied.tableData));
-            notifyTableDataUpdated_ACU({
-              reason: options.reason,
-              persisted: !options.skipChatSave && saved,
-            });
+            try {
+              _set_currentJsonTableData_ACU(cloneTableData_ACU(applied.tableData));
+              notifyTableDataUpdated_ACU({ reason: options.reason, persisted: !options.skipChatSave && saved });
+            } catch (error) {
+              if (!options.manualRefillSessionV1 || options.skipChatSave || !saved) throw error;
+              // 事务已经落盘：不能再恢复写前像、索引或清理前的数据。
+              return { success: false, saved, messageIndex, value: applied.value, errorCategory: 'infrastructure' as const,
+                error: `数据已保存到聊天，但运行时刷新失败：${String(error)}` };
+            }
             if (saved) {
               try {
                 notifyHybridAlgoRecallTagCompletenessAfterFill_ACU({
@@ -526,6 +534,7 @@ export async function runTableUpdateCommit_ACU<T>(
             messageIndex,
           };
         } catch (error) {
+          undoCleanup?.();
           try {
             if (rollbackBeforePersist) await rollbackBeforePersist();
           } catch (rollbackError) {

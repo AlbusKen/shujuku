@@ -2426,9 +2426,12 @@ function buildReplayCandidate_ACU(
 
 function isReplayedColumnAddition_ACU(
   ref: V2FrameRef_ACU | undefined, key: string, previous: Sheet_ACU | undefined, headers: (string | null)[],
+  inherited?: import('./new-column-fill').NewColumnFill_ACU[],
 ): boolean {
+  // 结构事件携带的是变更前摘要。已在摘要中的同一列属于后来的替换，不是原加列。
   return !!previous && !!ref?.frame.newColumnProgress?.[key]?.some(column =>
-    column.addedAiFloor === ref.aiFloor && headers.includes(column.header) && previous.content[0].includes(column.header));
+    !inherited?.some(c => c.header === column.header && c.addedAiFloor === column.addedAiFloor)
+    && headers.includes(column.header) && previous.content[0].includes(column.header));
 }
 
 async function applySheetCheckpointsForReplay_ACU(
@@ -2475,18 +2478,15 @@ function applyReplaySheetDefinitions_ACU(
       // 只在原加列快照上按身份保留回放值。结构更正为未填列留 null，仍采用原快照的列默认值。
       const previous = candidate[redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey)] as Sheet_ACU | undefined;
       if (previous && checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
-        && checkpoint.commitBatchId && isReplayedColumnAddition_ACU(ref, checkpoint.sheetKey, previous, sheet.content[0])) {
-        const rows = new Map(previous.content.slice(1).map(row => [row[0], row]));
+        && checkpoint.commitBatchId && isReplayedColumnAddition_ACU(ref, checkpoint.sheetKey, previous, sheet.content[0],
+          checkpoint.scheduleSummary?.newColumns)) {
+        const defaults = new Map(sheet.content.slice(1).map(row => [row[0], row]));
         const indices = sheet.content[0].map(name => previous.content[0].indexOf(name));
         const added = ref?.frame.newColumnProgress?.[checkpoint.sheetKey];
-        for (const row of sheet.content.slice(1)) {
-          const prior = rows.get(row[0]);
-          if (!prior) continue;
-          indices.forEach((index, i) => {
-            if (index < 0 || (prior[index] === null && added?.some(c => c.header === sheet.content[0][i]))) return;
-            row[i] = prior[index];
-          });
-        }
+        // 模板快照只提供缺列的默认值，行的增删和顺序以当前回放为准。
+        sheet.content = [sheet.content[0], ...previous.content.slice(1).map(prior =>
+          indices.map((index, i) => index < 0 || (prior[index] === null && added?.some(c => c.header === sheet.content[0][i]))
+            ? defaults.get(prior[0])?.[i] ?? null : prior[index]))];
       }
       const batchSource = allFrameTimelineCheckpoints ?? checkpoints;
       const batchIndex = allFrameTimelineCheckpoints ? allFrameTimelineCheckpoints.indexOf(checkpoint) : index;

@@ -173,6 +173,7 @@ vi.mock('../../../src/service/vector/summary-vector-index-rebuild-service', () =
 }));
 
 vi.mock('../../../src/service/vector/summary-vector-index-flush-queue', () => ({
+  scheduleSummaryVectorMirrorFlushAfterPersist_ACU: vi.fn(),
   enqueueSummaryVectorIndexFlush_ACU: vi.fn().mockResolvedValue({ queued: true, scopeKey: 'scope' }),
 }));
 
@@ -194,7 +195,7 @@ vi.mock('../../../src/service/summary/merge-logic', () => ({
 import { buildCanonicalFullCheckpoint_ACU } from '../../../src/service/table/canonical-checkpoint-builder';
 import { loadTableStateFromFramesV2Detailed_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 import { _resetTableWriteTransactionLocksForTest_ACU } from '../../../src/service/table/table-write-transaction';
-import { processGroupedRuntimeChunk_ACU } from '../../../src/service/table/update-orchestrator';
+import { orchestrateManualUpdate_ACU, processGroupedRuntimeChunk_ACU } from '../../../src/service/table/update-orchestrator';
 
 function makeRealBoundaryChat(includePostFloor: boolean) {
   const sheet0 = {
@@ -391,5 +392,66 @@ describe('手动重填：普通批次提交失败不改写存档', () => {
       maxMessageIndex: 4, updateRuntimeState: false, compatibilityMode: 'disabled', skipSnapshotCache: true,
     });
     expect(replayed?.data.sheet_0.content).toEqual(initialRuntimeData.sheet_0.content);
+  });
+  it('必改2：真实首批更正保存成功、运行时发布失败：聊天保留新数据、不写回旧数据、计入已提交、停止后续批次、重载运行时且文案如实', async () => {
+    const { chat, initialRuntimeData } = makeRealBoundaryChat(true);
+    h.chat.push(...chat);
+    h.currentJsonTableData = initialRuntimeData;
+    h.settings.skipUpdateFloors = 0;
+    h.settings.manualUpdateBatchSize = 2;
+
+    h.clearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      h.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 2;
+    });
+    h.snapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    h.publishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    const real = await vi.importActual<typeof import('../../../src/service/table/table-service')>('../../../src/service/table/table-service');
+    h.persistTablesToChatMessage.mockImplementationOnce(opts => real.persistTablesToChatMessage_ACU({ ...opts, strictSave: true }));
+    const mockRefreshData = vi.fn().mockResolvedValue(undefined);
+    let disk = '';
+    h.saveChatStrict.mockImplementation(async () => { disk = JSON.stringify(h.chat); });
+    h.setCurrentJsonTableDataImpl = (v: any) => {
+      if (v?.sheet_0?.content?.some((row: any[]) => String(row?.[2] || '').startsWith('重填新事件'))) {
+        throw new Error('runtime head publish boom');
+      }
+      h.currentJsonTableData = v;
+    };
+
+    const result = await orchestrateManualUpdate_ACU(
+      ['sheet_0'],
+      vi.fn().mockResolvedValue({ success: true }),
+      mockRefreshData,
+      { clearBeforeUpdate: true },
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('数据已保存到聊天');
+    // 首批更正已成功写入聊天（仅调用 1 次 saveChatStrict），绝不能走零提交恢复写回旧数据
+    expect(h.saveChatStrict).toHaveBeenCalledTimes(1);
+    // 首批更正已计入已提交，且停止后续边界后批次
+    expect(result.committedBucketCount).toBeGreaterThan(0);
+    expect(result.dataCommitted).toBe(true);
+    expect(h.persistTablesToChatMessage).toHaveBeenCalledTimes(1);
+    expect(h.callCustomOpenAI).toHaveBeenCalledTimes(1);
+    // 聊天中保留首批更正后的新数据（真实 replay 验证），范围外旧索引未写回，范围内旧清理未被还原
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(JSON.parse(disk), '', {
+      maxMessageIndex: 4,
+      updateRuntimeState: false,
+      compatibilityMode: 'disabled',
+    });
+    expect(replayed?.data?.sheet_0?.content?.some((row: any[]) => String(row?.[2] || '').startsWith('重填新事件'))).toBe(true);
+    expect(h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries).toEqual([]);
+    expect(h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toBeUndefined();
+    // 从聊天重新加载运行时
+    expect(h.loadAllChatMessages).toHaveBeenCalled();
+    expect(mockRefreshData).toHaveBeenCalled();
+    // 文案如实说明数据已保存、运行时刷新失败，不得声称已恢复旧数据
+    expect(result.error).toContain('运行时刷新失败');
+    expect(result.error).not.toContain('已恢复清理前的');
   });
 });

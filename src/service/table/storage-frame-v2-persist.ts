@@ -4184,7 +4184,37 @@ async function persistTableMutationLogV2Core_ACU(
           ? { performanceParentSpanId: options.performanceParentSpanId }
           : {}),
       });
-      if ((correction || columnSchemas.size && replacementIsolatedDataByMessageIndex.has(rootIndex!)) && replay) alignCorrectionRows_ACU(operations, afterData, replay.data);
+      if (options.newColumnProgress && operations.length && progressKeys.some(key =>
+        options.newColumnProgress![key].some(c => c.completedAiFloor === aiFloor && c.addedAiFloor > aiFloor))) {
+        if (!replay) throw new Error('补列无法验证目标楼层的行。');
+        // 模型基底含未来行；这里只允许在实际写入边界上更新已有行的新列。
+        const projections = new Map<string, Map<string | null, (string | null)[]>>();
+        const projected: TableMutationOperationV2_ACU[] = [];
+        for (const op of operations) {
+          if (op.kind !== 'row_upsert') throw new Error('补列只允许更新已有行。');
+          const key = op.sheetKey;
+          const sheet = replay.data[key] as Sheet_ACU | undefined;
+          if (!sheet) continue;
+          let rows = projections.get(key);
+          if (!rows) {
+            rows = new Map(sheet.content.slice(1).map(row => [row[0], row]));
+            projections.set(key, rows);
+          }
+          const previous = rows.get(op.rowId);
+          if (!previous) continue;
+          const cells = [...previous];
+          const source = afterData[key] as Sheet_ACU;
+          for (const column of options.newColumnProgress[key] ?? []) {
+            if (column.completedAiFloor !== aiFloor) continue;
+            const from = source.content[0].indexOf(column.header);
+            const to = sheet.content[0].indexOf(column.header);
+            if (from <= 0 || to <= 0) throw new Error(`补列无法对齐目标楼层的列：${column.header}`);
+            cells[to] = op.cells[from];
+          }
+          if (cells.some((cell, i) => cell !== previous[i])) projected.push({ ...op, cells });
+        }
+        operations.splice(0, operations.length, ...projected);
+      } else if ((correction || columnSchemas.size && replacementIsolatedDataByMessageIndex.has(rootIndex!)) && replay) alignCorrectionRows_ACU(operations, afterData, replay.data);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return { saved: false, error: `V2 写入前无法验证 provisional replay：${message}` };

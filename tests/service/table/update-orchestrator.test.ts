@@ -3696,7 +3696,8 @@ describe('orchestrateManualUpdate_ACU', () => {
     expect(result.success).toBe(true);
     // 当前表仍含 1 至 4，但重填范围仅含 AI 楼层 3、4；清理目标不得由当前完整表反推。
     expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledTimes(1);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([4, 6], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([4, 6], ['sheet_0'], {}, null,
+      expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [4, 6] }));
     expect(mockReloadStorageProvider).toHaveBeenCalled();
     expect(commitManualRefillSheetSnapshotInRangeAtomic_ACU).toHaveBeenCalledTimes(1);
     expect(mockArchiveSummaryVectorIndexNow).not.toHaveBeenCalled();
@@ -4152,7 +4153,8 @@ describe('orchestrateManualUpdate_ACU', () => {
     expect(disk.entries(4, 0)[0]).toMatchObject({ targetMessageIndex: 4, ownerMessageIndex: 0 });
     expect(disk.entries(4, 0)[0].operations[0]).toMatchObject({ kind: 'sheet_replace', sheet: { content: [['row_id', '值A']] } });
     expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(2);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([0, 2], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([0, 2], ['sheet_0'], {}, null,
+      expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [0, 2] }));
     expect(mockCommitManualRefillSheetSnapshot).not.toHaveBeenCalled();
     expect(disk.entries(4)).toMatchObject([{ targetMessageIndex: 4, ownerMessageIndex: 0 }, { targetMessageIndex: 4, ownerMessageIndex: 2 }]);
     expect(saved.sheet_0.content).toEqual([['row_id', '值A'], ['1', '新增'], ['2', '新增']]);

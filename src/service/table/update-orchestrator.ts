@@ -2578,6 +2578,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         manualRefillProgress?: ManualRefillProgressV2_ACU;
         manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
         refillOperations?: TableMutationOperationV2_ACU[];
+        refillCleanup?: import('../chat/chat-service').ManualRefillCleanup_ACU;
         syncAfterCommit?: boolean;
         baseRevision?: string | null;
         commitMode?: 'persist_v2' | 'stage_only';
@@ -2888,6 +2889,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         const commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
             source: normalFillSource_ACU(options.updateMode),
             reason: 'applyUnifiedGroupFillResponses:runtime_sql',
+            applyRefillCleanup: options.refillCleanup?.apply,
             ...requestGuard,
             chatKey: capturedCommitChatKey,
             isolationKey: capturedIsolationKey,
@@ -3034,6 +3036,9 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         }, options.useHistoricalBoundedSql ? (baseSnapshot as TableDataObject_ACU) : undefined));
 
         if (!commitResult.success || !commitResult.value) {
+            if (commitResult.saved && options.manualRefillSessionV1) {
+                return { success: false, modifiedKeys: commitResult.value?.modifiedKeys ?? [], sessionPersisted: true, error: commitResult.error };
+            }
             // 模型 SQL 在事务内被拒绝时未提交写入，仅重置预览；持久化失败由提交层恢复。
             if (commitResult.errorCategory === 'model' && !options.chatView && !options.useHistoricalBoundedSql
                 && captureRawSqlChatKey_ACU() === capturedSqlChatKey && getCurrentIsolationKey_ACU() === capturedSqlIsolationKey) {
@@ -3301,6 +3306,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
                 source: normalFillSource_ACU(options.updateMode),
                 reason: 'applyUnifiedGroupFillResponses:snapshot',
+                applyRefillCleanup: options.refillCleanup?.apply,
                 signal: options.signal,
                 ...(options.chatView ? { chatView: options.chatView } : {}),
                 ...(options.swipeBody ? { swipeBody: options.swipeBody } : {}),
@@ -3372,6 +3378,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 success: false,
                 ...(commitResult.aborted ? { aborted: true } : {}),
                 modifiedKeys,
+                sessionPersisted: !!(commitResult.saved && options.manualRefillSessionV1),
                 error: sanitizeRetryFeedback_ACU(commitResult.error || '统一提交失败：保存聊天记录失败。', MAX_WARN_ERROR_LENGTH_ACU),
                 errorCategory: commitResult.errorCategory || 'infrastructure',
             };
@@ -3475,6 +3482,7 @@ async function processGroupedRuntimeChunkCore_ACU(
             committedBucketCount: number;
         }) => ManualRefillProgressV2_ACU;
         refillBase?: Record<string, Sheet_ACU>;
+        refillCleanup?: import('../chat/chat-service').ManualRefillCleanup_ACU;
         buildManualRefillSession?: (bucket: {
             saveTargetIndex: number;
             messageIndices: number[];
@@ -3730,7 +3738,8 @@ async function processGroupedRuntimeChunkCore_ACU(
         const replayEvidence: import('./v2-replay-session').V2ReplayEvidence_ACU | null =
             maxBucketRetries > 1 ? ({} as import('./v2-replay-session').V2ReplayEvidence_ACU) : null;
 
-        const bucketLiveChat = chatView?.chat ?? getChatArray_ACU();
+        const refillCandidate = options.refillCleanup?.candidateChat;
+        const bucketLiveChat = refillCandidate ?? chatView?.chat ?? getChatArray_ACU();
         const admission = options.commitMode === 'stage_only' ? undefined : assertWriteTargetNotBeforeReplayRoot_ACU({
             chat: bucketLiveChat, isolationKey: executionScope.isolationKey, targetMessageIndex: bucket.saveTargetIndex,
             source: options.isImportMode ? 'import' : normalFillSource_ACU(bucket.updateMode),
@@ -3751,7 +3760,7 @@ async function processGroupedRuntimeChunkCore_ACU(
             && options.commitMode !== 'stage_only'
             && !options.isImportMode
             && !chatView
-            && hasLaterMutations;
+            && (hasLaterMutations || !!refillCandidate);
         for (let bucketAttempt = 1; bucketAttempt <= maxBucketRetries; bucketAttempt++) {
             if (isStopped()) {
                 aborted = true;
@@ -3818,7 +3827,8 @@ async function processGroupedRuntimeChunkCore_ACU(
                     // 写入目标早于后续 V2 变更帧时，同样必须以目标楼层回放的历史状态/schema 为准，
                     // 不能拿最新楼层的 live SQLite（可能已发生 schema 迁移或后续写行）冒充早期楼层基底。
                     liveRuntimeAuthoritative: options.commitMode !== 'stage_only' && !isHistoricalBoundedSqlBucket,
-                    preserveHistoricalSchema: isHistoricalBoundedSqlBucket,
+                    preserveHistoricalSchema: isHistoricalBoundedSqlBucket && hasLaterMutations,
+                    ...(refillCandidate ? { chatOverrideForReplay: refillCandidate } : {}),
                     ...(mergeBaseChatOverride && mergeBaseChatOverride !== bucketLiveChat ? { chatOverrideForReplay: mergeBaseChatOverride } : {}),
                     ...(chatView ? { chatView } : {}),
                 }, replayEvidence);
@@ -3848,7 +3858,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                         mergedBatchData,
                         { collectUnmatchedTarget: allowHistoricalMissingTableSkip },
                         isManualRefillPath && isHistoricalBoundedSqlBucket && schedulingIdentitySnapshot
-                            ? { sheets: schedulingIdentitySnapshot, correctionIndex: admission?.targetMessageIndex } : undefined,
+                            ? { sheets: schedulingIdentitySnapshot, correctionIndex: admission?.targetMessageIndex ?? (refillCandidate ? writeIndex : undefined) } : undefined,
                     );
                     if (rebindResult.unmatchedSourceSheets.length > 0) {
                         logWarn_ACU(
@@ -4147,7 +4157,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                         committedBucketCount,
                     }),
                 } : {}),
-                ...(nextManualRefillSession !== undefined ? { manualRefillSessionV1: nextManualRefillSession, refillOperations } : {}),
+                ...(nextManualRefillSession !== undefined ? { manualRefillSessionV1: nextManualRefillSession, refillOperations, refillCleanup: options.refillCleanup } : {}),
                 syncAfterCommit: options.syncAfterCommit,
                 baseRevision,
                 chatKey: executionScope.chatKey,
@@ -4186,6 +4196,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                 break;
             }
 
+            if (applyResult.sessionPersisted) committedBucketCount++;
             if (applyResult.aborted) { aborted = true; break; }
             const safeApplyError = sanitizeRetryFeedback_ACU(applyResult.error || '统一提交失败。', MAX_WARN_ERROR_LENGTH_ACU);
             if (applyResult.errorCategory !== 'model') {
@@ -5891,6 +5902,11 @@ export async function orchestrateManualCatchUp_ACU(
                 }
             }
             if (!isInitialScopeCurrent()) return buildScopeSwitchedBlockedResult(planningResult.plan, columnCommits > 0);
+            // 早期补列只写入当时已有行，不能沿用模型副本中被过滤掉的未来行补值。
+            if (isSqliteMode() && columnCommits && plan.waves.length) {
+                const reload = await reloadStorageProvider();
+                if (!reload.ok) return { success: false, error: reload.error || '补列后重载失败', outcome: 'blocked', committedBucketCount: columnCommits };
+            }
             if (!plan.waves.length) {
                 await refreshData();
                 return { success: true, outcome: 'complete', committedBucketCount: columnCommits,
@@ -8250,6 +8266,7 @@ export async function orchestrateManualUpdate_ACU(
         }
         // 存档在重填范围外时，一次读取范围前的可信数据；有记录但不可读时不得清理或请求模型。
         let refillBase: Record<string, Sheet_ACU> | undefined;
+        const refillCleanup: import('../chat/chat-service').ManualRefillCleanup_ACU = {};
         const originalFullIndex = manualRefillEnabled
             ? getLatestV2FullCheckpointMessageIndex_ACU(liveChat, preflightIsolationKey) : -1;
         if (effectiveRangeIndices[effectiveRangeIndices.length - 1] < originalFullIndex) {
@@ -8354,11 +8371,10 @@ export async function orchestrateManualUpdate_ACU(
                     const tag = readIsolatedTagData_ACU(liveChatBeforeCleanup?.[index], currentIsolationKey);
                     return tag?.storageFrame?.checkpoint?.archiveProvenance?.kind === 'current_table_archive';
                 });
-                if (refillTemplate?.guide || hasCurrentTableArchiveInRange || refillCleanupIndices.includes(originalFullIndex)) {
-                    const cleanupOutcome: { retainedArchiveRows?: boolean } = {};
-                    const cleared = await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, cleanupOutcome, refillTemplate?.guide, manualRefillSession);
+                if (refillTemplate?.guide || hasCurrentTableArchiveInRange || originalFullIndex >= 0) {
+                    const cleared = await clearManualRefillSheetDataInRange_ACU(refillCleanupIndices, targetKeys, refillCleanup, refillTemplate?.guide, manualRefillSession);
                     if (cleared && refillTemplate?.guide) refillCleanupBackup.createdGuideKey = currentIsolationKey;
-                    if (cleanupOutcome.retainedArchiveRows) {
+                    if (refillCleanup.retainedArchiveRows) {
                         retainedArchiveRowsDueToUnreadablePreRange = true;
                     }
                 } else {
@@ -8372,7 +8388,7 @@ export async function orchestrateManualUpdate_ACU(
             logDebug_ACU(`[Manual Refill] 已清理 AI 楼层 ${refillCleanupIndices.join('、')} 上选中表的 checkpoint 与增量；将在全部重填成功后提交完整单表 checkpoint。`);
 
             if (refillCleanupIndices.length > 0) {
-                const liveChatAfterCleanup = getChatArray_ACU();
+                const liveChatAfterCleanup = refillCleanup.candidateChat ?? getChatArray_ACU();
                 const aiCleanupIndices = refillCleanupIndices
                     .filter(index => Number.isInteger(index) && index >= 0 && index < (liveChatAfterCleanup?.length ?? 0) && !liveChatAfterCleanup[index]?.is_user)
                     .sort((a, b) => a - b);
@@ -8384,9 +8400,15 @@ export async function orchestrateManualUpdate_ACU(
             }
 
             try {
-                const reloadResult = await reloadStorageProvider();
-                if (!reloadResult.ok) {
-                    throw new Error(`SQLite runtime 重载未完成: ${reloadResult.failureCode || 'unknown'}${reloadResult.error ? ` (${reloadResult.error})` : ''}`);
+                if (refillCleanup.candidateChat) {
+                    await loadTableStateFromFramesV2Detailed_ACU(refillCleanup.candidateChat, currentIsolationKey, {
+                        updateRuntimeState: false, backgroundFixation: 'skip', compatibilityMode: 'disabled', skipSnapshotCache: true,
+                    });
+                } else {
+                    const reloadResult = await reloadStorageProvider();
+                    if (!reloadResult.ok) {
+                        throw new Error(`SQLite runtime 重载未完成: ${reloadResult.failureCode || 'unknown'}${reloadResult.error ? ` (${reloadResult.error})` : ''}`);
+                    }
                 }
             } catch (error: any) {
                 logError_ACU('[Manual Refill] 清理后刷新运行时快照失败:', error);
@@ -8494,8 +8516,11 @@ export async function orchestrateManualUpdate_ACU(
                     replaceExistingIncremental: false,
                     ...(manualRefillSession ? {
                         refillBase,
+                        refillCleanup,
                         buildManualRefillSession: (bucket) => buildNextManualRefillSessionSnapshot_ACU(manualRefillSession!, bucket),
                         onManualRefillSessionPersisted: (persistedSession) => {
+                            delete refillCleanup.apply;
+                            delete refillCleanup.candidateChat;
                             manualRefillSession = persistedSession;
                         },
                     } : {}),
