@@ -17,7 +17,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
 import { appendCorrectionColumns_ACU, mergeNewColumnProgress_ACU } from './new-column-fill';
 import { applySheetSchemaMigrationOperation_ACU } from './table-schema-migration';
 import { canonicalizeDisplayName_ACU, getPhysicalTableNameFromResolvedMap_ACU, getPhysicalTableNameForSheet_ACU, resolvePhysicalTableNames_ACU } from '../../shared/sheet-identity';
-import { parseDDLColumnNames, parseDDLTableName, removeDDLColumnAtIndex_ACU } from '../../shared/ddl-utils';
+import { getSheetColumnProjection_ACU, parseDDLColumnNames, parseDDLTableName, removeDDLColumnAtIndex_ACU } from '../../shared/ddl-utils';
 import { isSqlActiveTemplateSheet_ACU } from '../../shared/sql-active-template';
 import { decodeSqlIdentifier_ACU, rebindSqlMutationColumnReferences_ACU, rebindSqlMutationTableReferences_ACU } from '../../shared/sql-mutation-table-rebind';
 import { buildSheetColumnAliasMap_ACU, buildSheetTableAliasMap_ACU, type SheetAliasMapResult_ACU, type SheetColumnAliasMapResult_ACU, type SheetColumnAliasEvidence_ACU } from '../../shared/sql-read-resolver';
@@ -3299,6 +3299,21 @@ async function applyTableOperationV2Core_ACU(
         context,
         metrics,
       );
+      // 填表差分可能退化为整表快照；它替换行，但不是原加列事件。只随同表的物理列保留前移登记。
+      const pending = options.pendingColumns?.get(targetKey);
+      if (pending?.size) {
+        const previous = candidate[targetKey] as Sheet_ACU | undefined;
+        const retained = operation.reason === 'system' && previous && previous.uid === replacedSheet.uid
+          ? new Set(getSheetColumnProjection_ACU(previous).columns
+            .filter(column => pending.has(column.header)).map(column => column.physicalName))
+          : null;
+        pending.clear();
+        if (retained?.size) {
+          for (const column of getSheetColumnProjection_ACU(replacedSheet).columns) {
+            if (retained.has(column.physicalName)) pending.add(column.header);
+          }
+        }
+      }
       candidate[targetKey] = replacedSheet;
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
@@ -3989,9 +4004,6 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                   metrics,
                   aliasContext,
                 );
-                if (operation.kind === 'sheet_replace') {
-                  pendingColumns.delete(operation.sheetKey);
-                }
                 appliedAnyOperation = true;
               } catch (error) {
                 if (error instanceof V2ReplayAbortedError_ACU) throw error;
