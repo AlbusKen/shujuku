@@ -12,6 +12,17 @@ export interface NewColumnFill_ACU {
   autoPending?: boolean;
 }
 export type NewColumnProgress_ACU = Record<string, NewColumnFill_ACU[]>;
+
+/** 后面的加列帧描述列集合，不得用初始进度覆盖同一次加列的历史补填。 */
+export function mergeNewColumnProgress_ACU(previous: NewColumnFill_ACU[] | undefined, columns: NewColumnFill_ACU[]) {
+  if (!previous?.length) return columns;
+  return columns.map(column => {
+    const old = previous.find(c => c.header === column.header && c.addedAiFloor === column.addedAiFloor);
+    return old ? { ...column, completedAiFloor: Math.max(old.completedAiFloor, column.completedAiFloor),
+      autoPending: old.autoPending && column.autoPending } : column;
+  });
+}
+
 export interface NewColumnBatch_ACU {
   progress: NewColumnProgress_ACU;
   /** 追平时与本段 indices 对齐；自动补列没有追平前沿。 */

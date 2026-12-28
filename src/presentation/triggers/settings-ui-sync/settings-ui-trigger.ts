@@ -34,7 +34,7 @@ import { reconcileCurrentChatFillModeOnOpen_ACU } from '../../../service/fill-mo
 import { isSettingsDeferredLoadPending_ACU } from '../../../shared/settings-load-readiness';
 import { purgeOldLayerData_ACU } from './settings-ui-config';
 import { buildAutoUpdatePlan_ACU, checkAutoUpdatePreConditions_ACU, executeAutoUpdatePlan_ACU } from '../../../service/table/update-scheduler';
-import { buildBatchMergeBase_ACU, executeAutoFillStagingGroups_ACU, processGroupedRuntimeChunk_ACU, refreshCommittedWorldbook_ACU, type CardUpdateProgressEvent, type TableUpdatePostCommitWarning_ACU } from '../../../service/table/update-orchestrator';
+import { buildBatchMergeBase_ACU, processGroupedRuntimeChunk_ACU, refreshCommittedWorldbook_ACU, type CardUpdateProgressEvent, type TableUpdatePostCommitWarning_ACU } from '../../../service/table/update-orchestrator';
 import type { TableFillChatView_ACU } from '../../../service/table/table-fill-request-guard';
 import { isSqliteMode } from '../../../service/table/storage-mode';
 import { startRuntimePerformanceSpan_ACU } from '../../../shared/runtime-performance';
@@ -319,7 +319,6 @@ export function cancelPendingAutoFillEvent_ACU(): void {
       return true;
     }
 
-    const useGroupedAutoUpdates = !isSqliteMode();
     const autoGroupedAbortController = new AbortController();
     const takeoverSignal = captureTakeoverLease_ACU().signal;
     const pauseAutoFill = () => autoGroupedAbortController.abort();
@@ -394,46 +393,15 @@ export function cancelPendingAutoFillEvent_ACU(): void {
                        ...(chatView ? { chatView } : {}),
                     });
                 },
-                ...(useGroupedAutoUpdates
-                    ? {
-                        processGroupedUpdates: (groups, mode, options) => {
-                            if (!canExecuteAutoFill('process_grouped_updates')) {
-                                return Promise.resolve({ success: false, aborted: true, failedGroups: [] });
-                            }
-                            const upstreamProgress = options?.onProgress;
-                            return processGroupedRuntimeChunk_ACU(groups, mode, {
-                                ...options,
-                                abortController: autoGroupedAbortController,
-                                ...(chatView ? { chatView } : {}),
-                                onProgress: event => {
-                                    upstreamProgress?.(event);
-                                    onAutoGroupedProgress(event);
-                                },
-                            });
-                        },
-                    }
-                    : {}),
-                // spv8.9：跨 replay 根（requiresBoundaryStaging）的组必须走 staging runner，
-                // 与 SQLite/non-SQLite 的 normal 组选择无关。SQLite 下 normal 组继续走
-                // legacy processUpdates_ACU，但跨根 staging 组必须有可用的 staging runner，
-                // 否则 scheduler 会以 staging_runner_unavailable 稳定失败（不再降级到
-                // processUpdates —— 那会让写目标早于 full checkpoint 的 bucket 在 AI 消耗
-                // token 后才被 persist 层 fail-fast）。
-                processStagingGroupedUpdates: (groups, mode, options) => {
-                    if (!canExecuteAutoFill('process_staging_updates')) {
+                processGroupedUpdates: (groups, mode, options) => {
+                    if (!canExecuteAutoFill('process_grouped_updates')) {
                         return Promise.resolve({ success: false, aborted: true, failedGroups: [] });
                     }
-                    // 跨 full checkpoint 边界组：共享 staging runner（pre 段 stage_only、
-                    // 边界原子汇合、post 段普通持久化）。boundary 元数据来自计划构建层。
                     const upstreamProgress = options?.onProgress;
-                    return executeAutoFillStagingGroups_ACU(groups, mode, {
+                    return processGroupedRuntimeChunk_ACU(groups, mode, {
                         ...options,
-                        ...(chatView ? { chatView } : {}),
-                        boundary: {
-                            fullCheckpointIndices: plan.boundary?.fullCheckpointIndices || [],
-                            requiresBoundaryStaging: plan.boundary?.requiresBoundaryStaging || false,
-                        },
                         abortController: autoGroupedAbortController,
+                        ...(chatView ? { chatView } : {}),
                         onProgress: event => {
                             upstreamProgress?.(event);
                             onAutoGroupedProgress(event);
@@ -457,28 +425,24 @@ export function cancelPendingAutoFillEvent_ACU(): void {
     // UI：根据返回值显示结果
     logAutoFillStage_ACU('execution_result', {
       ...context, success: result.success, groupCount: result.totalGroups,
-      failedGroupCount: result.failedGroups, diagnosticCode: result.diagnosticCode,
+      failedGroupCount: result.failedGroups,
     });
     if (result.success === false || result.failedGroups > 0) {
       const firstResultError = Array.isArray(result.errors) && result.errors.length > 0 ? result.errors[0] : '';
-      logAutoFillSkip_ACU(result.diagnosticCode === 'staging_runner_unavailable'
-        ? 'staging_runner_unavailable' : 'execution_failed', {
+      logAutoFillSkip_ACU('execution_failed', {
         ...context, stage: 'execute', groupCount: result.totalGroups,
-        failedGroupCount: result.failedGroups, diagnosticCode: result.diagnosticCode,
+        failedGroupCount: result.failedGroups,
         ...(firstResultError ? extractAutoFillErrorDetails_ACU(firstResultError) : {}),
       });
     }
     if (!result.aborted && (result.failedGroups > 0 || result.success === false)) {
         const firstError = Array.isArray(result.errors) && result.errors.length > 0 ? result.errors[0] : '';
-        const errorCode = typeof result.diagnosticCode === 'string' && result.diagnosticCode.trim()
-            ? result.diagnosticCode.trim()
-            : undefined;
         const message = result.failedGroups > 0
             ? (firstError
                 ? `并发分组更新有 ${result.failedGroups} 组失败：${firstError}`
                 : `并发分组更新有 ${result.failedGroups} 组失败，请查看「高级工具 → 运行日志」。`)
             : (firstError || '自动填表未完成，请查看「高级工具 → 运行日志」。');
-        showToastr_ACU('error', message, errorCode ? { code: errorCode } : {});
+        showToastr_ACU('error', message, {});
     }
     if (result.postCommitWarnings?.length) {
         showToastr_ACU('warning', [...new Set(result.postCommitWarnings.map(warning => warning.message))].join('\n'));

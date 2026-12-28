@@ -441,6 +441,22 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
     const activeEntry = archive ? archive.entries.find(entry => entry.body === archive.activeBody) : undefined;
     const onlyTailChanged = changedIndices.every(i => i === m);
     const rolledAfterTail = afterTag === null ? null : (isV2TagData_ACU(afterTag) ? rollTailTag_ACU(afterTag) : undefined);
+    // 带追平进度的更正不能反推共同起点。新候选还没有自己的帧时，写前帧就是共同起点。
+    const canSyncCandidateCheckpoint = () => {
+      if (!archive || archive.entries.length < 2 || !selected || selected.swipes.length < 2 || targetIndex !== m) return false;
+      const before = readIsolatedTagData_ACU(beforeChat[m], isolationKey)?.storageFrame;
+      const next = afterTag?.storageFrame;
+      if (before?.checkpoint?.kind !== 'full' || next?.checkpoint?.kind !== 'full') return false;
+      if (!next.logEntries.length) return before.logEntries.some(entry => entry.ownerMessageIndex !== undefined);
+      if (!swipeEqual_ACU(before.checkpoint, next.checkpoint)) return false;
+      const last = next.logEntries[next.logEntries.length - 1];
+      if (last.ownerMessageIndex !== undefined) return last.entryId !== before.logEntries[before.logEntries.length - 1]?.entryId;
+      // 合并后仅该候选的存档区别于共同起点，后续普通追加不能改变它的结构。
+      const base = archive.base[m]?.storageFrame?.checkpoint;
+      return base?.kind === 'full' && !swipeEqual_ACU(before.checkpoint, base)
+        && swipeEqual_ACU(before.perSheetCheckpoints, next.perSheetCheckpoints)
+        && swipeEqual_ACU(before.sheetTimelineEvents, next.sheetTimelineEvents);
+    };
 
     const flightSyncValid = !afterFlight.enabled
       || (
@@ -461,8 +477,8 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
       && selected.body === archive.activeBody
       && onlyTailChanged
       && (afterTag === null || (isV2TagData_ACU(afterTag) && !hasSchemaMigrateOperation_ACU(afterTag)))
-      && rolledAfterTail !== undefined
-      && swipeAnchorTagsEqual_ACU(rolledAfterTail, archive.base[m])
+      && ((rolledAfterTail !== undefined && swipeAnchorTagsEqual_ACU(rolledAfterTail, archive.base[m]))
+        || canSyncCandidateCheckpoint())
       && flightSyncValid;
 
     if (canSyncArchive) {

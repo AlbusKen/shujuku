@@ -538,6 +538,8 @@ export interface TableMutationLogEntryV2_ACU extends TableMutationEventV2_ACU {
   createdAt: number;
   source: TableMutationSourceV2_ACU;
   targetMessageIndex: number;
+  /** 仅更正记录：本批最后一条 AI 消息的索引；targetMessageIndex 指向实际承载的存档。 */
+  ownerMessageIndex?: number;
   aiFloor: number;
   operations: TableMutationOperationV2_ACU[];
   /** 兼容旧 V2 derived patch log；新写入不再使用。 */

@@ -51,7 +51,7 @@ const h = vi.hoisted(() => {
     if (opts?.tableData) {
       capturedPromptBaseSnapshots.push(JSON.parse(JSON.stringify(opts.tableData)));
     }
-    return { messages: [{ role: 'user', content: 'test' }] };
+    return { messagesText: _msgs.map((message: any) => message.mes).join('\n') };
   });
   const callCustomOpenAI = vi.fn(async () => '<tableEdit><!--\n--></tableEdit>');
   return { state, saveChatToHostStrict, callCustomOpenAI, prepareAIInput, capturedPromptBaseSnapshots };
@@ -274,6 +274,22 @@ function makeSheet(
   };
 }
 
+function fillRows(bag: string, quest: string, offset: number) {
+  return async ({ messagesText }: any, _: any, { targetSheetKeys }: any) => {
+    const edits = [bag, quest].flatMap((prefix, index) => {
+      const key = index ? 'sheet_quest' : 'sheet_bag';
+      if (!targetSheetKeys.includes(key)) return [];
+      return Array.from(String(messagesText).matchAll(/AI (\d+)/g), match => {
+        const floor = Number(match[1]);
+        return h.state.storageMode === 'sqlite'
+          ? `INSERT INTO ${key} (row_id, name) VALUES (${offset + floor}, '${prefix}${floor}');`
+          : `insertRow(${index}, {"0": "${prefix}${floor}"})`;
+      });
+    });
+    return `<tableEdit><!--\n${edits.join('\n')}\n--></tableEdit>`;
+  };
+}
+
 function makeAiMsg(mes: string) {
   return { is_user: false, mes } as Record<string, any>;
 }
@@ -493,7 +509,7 @@ describe('R3B: 进度落后的表已有内容时保留并接着填', () => {
   });
 
   for (const mode of ['native', 'sqlite'] as const) {
-    it(`A1/A3/A4/A5/A6 跨存档新增行 (${mode})：sheet_bag 跳过存档前楼层保留「铁剑」接着填，sheet_quest 照常补填；跳过的楼层无填写记录，再次执行不空跑`, async () => {
+    it(`A1/A3/A4/A5/A6 跨存档新增行 (${mode})：sheet_bag 补填存档前楼层保留「铁剑」接着填，sheet_quest 照常补填；更正不写原楼层，再次执行不空跑`, async () => {
       resetAll(mode, 5);
       const tpl = {
         mate: { type: 'chatSheets', version: 1 },
@@ -524,22 +540,7 @@ describe('R3B: 进度落后的表已有内容时保留并接着填', () => {
         await initStorageProvider();
         await reloadStorageProvider();
       }
-      let seq = 0;
-      h.callCustomOpenAI.mockImplementation(async (_msgs: any, _mode: any, opts: any) => {
-        seq += 1;
-        const targetKeys: string[] = opts?.targetSheetKeys || [];
-        if (targetKeys.includes('sheet_bag')) {
-          return mode === 'sqlite'
-            ? `<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (${10 + seq}, '新药水${seq}');\n--></tableEdit>`
-            : `<tableEdit><!--\ninsertRow(0, {"0": "新药水${seq}"})\n--></tableEdit>`;
-        }
-        if (targetKeys.includes('sheet_quest')) {
-          return mode === 'sqlite'
-            ? `<tableEdit><!--\nINSERT INTO sheet_quest (row_id, name) VALUES (${10 + seq}, '补填任务${seq}');\n--></tableEdit>`
-            : `<tableEdit><!--\ninsertRow(1, {"0": "补填任务${seq}"})\n--></tableEdit>`;
-        }
-        return '<tableEdit><!--\n--></tableEdit>';
-      });
+      h.callCustomOpenAI.mockImplementation(fillRows('新药水', '补填任务', 10));
 
       const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag', 'sheet_quest', 'sheet_ally']);
       expect(dialogs).toHaveLength(0);
@@ -554,12 +555,11 @@ describe('R3B: 进度落后的表已有内容时保留并接着填', () => {
       expect(questNames.length).toBeGreaterThanOrEqual(2);
       // sheet_ally 保留「莉莉」
       expect(coldData?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉']]);
-      // 跳过的楼层（AI 1 / index 0）没有 sheet_bag 填写记录
+      // 更正所属楼层（AI 1 / index 0）没有 sheet_bag 填写记录
       expect(hasFillRecordAtMessage(h.state.chat[0], 'sheet_bag')).toBe(false);
-      // 轻提示/结果字段说明跳过了哪张表哪些楼层
-      expect(res.skippedPreBoundaryFloors?.some(item => item.sheetKey === 'sheet_bag' && item.skippedAiFloors.includes(1))).toBe(true);
-      expect(res.currentTableArchiveNotice).toContain('背包');
-      expect(res.currentTableArchiveNotice).not.toContain('终止');
+      expect(res.skippedPreBoundaryFloors).toBeUndefined();
+      expect(res.currentTableArchiveNotice).toBeUndefined();
+      expect(bagNames).toContain('新药水1');
 
       // 再次执行：不调用 AI、不重复提示
       h.callCustomOpenAI.mockClear();
@@ -648,19 +648,7 @@ describe('R3B: 进度落后的表已有内容时保留并接着填', () => {
           await initStorageProvider();
           await reloadStorageProvider();
         }
-        let seq = 0;
-        h.callCustomOpenAI.mockImplementation(async (_msgs: any, _mode: any, opts: any) => {
-          seq += 1;
-          const targetKeys: string[] = opts?.targetSheetKeys || [];
-          if (targetKeys.includes('sheet_bag')) {
-            return mode === 'sqlite'
-              ? `<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (${20 + seq}, '后续药水${seq}');\n--></tableEdit>`
-              : `<tableEdit><!--\ninsertRow(0, {"0": "后续药水${seq}"})\n--></tableEdit>`;
-          }
-          return mode === 'sqlite'
-            ? `<tableEdit><!--\nINSERT INTO sheet_quest (row_id, name) VALUES (${20 + seq}, '补填任务${seq}');\n--></tableEdit>`
-            : `<tableEdit><!--\ninsertRow(1, {"0": "补填任务${seq}"})\n--></tableEdit>`;
-        });
+        h.callCustomOpenAI.mockImplementation(fillRows('后续药水', '补填任务', 20));
 
         const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag', 'sheet_quest']);
         expect(dialogs).toHaveLength(0);
@@ -712,19 +700,7 @@ describe('R3B: 进度落后的表已有内容时保留并接着填', () => {
           await initStorageProvider();
           await reloadStorageProvider();
         }
-        let seq = 0;
-        h.callCustomOpenAI.mockImplementation(async (_msgs: any, _mode: any, opts: any) => {
-          seq += 1;
-          const targetKeys: string[] = opts?.targetSheetKeys || [];
-          if (targetKeys.includes('sheet_bag')) {
-            return mode === 'sqlite'
-              ? `<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (${30 + seq}, '自动药水${seq}');\n--></tableEdit>`
-              : `<tableEdit><!--\ninsertRow(0, {"0": "自动药水${seq}"})\n--></tableEdit>`;
-          }
-          return mode === 'sqlite'
-            ? `<tableEdit><!--\nINSERT INTO sheet_quest (row_id, name) VALUES (${30 + seq}, '自动任务${seq}');\n--></tableEdit>`
-            : `<tableEdit><!--\ninsertRow(1, {"0": "自动任务${seq}"})\n--></tableEdit>`;
-        });
+        h.callCustomOpenAI.mockImplementation(fillRows('自动药水', '自动任务', 30));
 
         const first = await runAutoFillRealEntry();
         expect(first.autoRes.success).toBe(true);
@@ -958,7 +934,7 @@ describe('R3B: 进度落后的表已有内容时保留并接着填', () => {
       expect(finalNames).toContain('新AI药水');
     });
 
-    it(`A4 跳过后无剩余楼层 (${mode})：skipUpdateFloors 遮住存档楼层时，不调用 AI、不报失败、不写虚假填写记录`, async () => {
+    it(`A4 仅存档前楼层 (${mode})：skipUpdateFloors 遮住存档楼层时，更正并保留旧行`, async () => {
       resetAll(mode, 5);
       h.state.settings.skipUpdateFloors = 1;
       const tpl = {
@@ -991,8 +967,10 @@ describe('R3B: 进度落后的表已有内容时保留并接着填', () => {
       const { res, dialogs, coldData, coldErr } = await runCatchUp(['sheet_bag']);
       expect(dialogs).toHaveLength(0);
       expect(res.success).toBe(true);
-      expect(res.outcome).toBe('no_work');
-      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+      expect(res.outcome).toBe('complete');
+      expect(h.callCustomOpenAI).toHaveBeenCalledOnce();
+      expect(h.state.chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries).toMatchObject([{ ownerMessageIndex: 0, filledSheetKeys: ['sheet_bag'] }]);
+      h.callCustomOpenAI.mockClear();
       expect(hasFillRecordAtMessage(h.state.chat[0], 'sheet_bag')).toBe(false);
       expect(coldErr).toBeNull();
       expect(coldData?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑']]);

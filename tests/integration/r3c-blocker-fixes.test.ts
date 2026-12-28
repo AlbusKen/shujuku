@@ -218,7 +218,6 @@ import {
   readOriginalFullFrameFingerprint_ACU,
 } from '../../src/service/table/table-fill-boundary-staging';
 import {
-  executeAutoFillStagingGroups_ACU,
   orchestrateManualCatchUp_ACU,
   orchestrateManualUpdate_ACU,
   processGroupedRuntimeChunk_ACU,
@@ -370,21 +369,12 @@ async function runCatchUp(targetKeys: string[], choiceValue: string | null = nul
   return { res, dialogs, coldData, coldErr };
 }
 
-/** 与生产 settings-ui-trigger.ts 一致：SQLite 普通组不走 processGroupedUpdates，走 processUpdates_ACU */
+/** 与生产 settings-ui-trigger.ts 一致：两种模式均走普通分组 */
 async function runAutoFillProductionWiring() {
   const plan = buildAutoUpdatePlan_ACU(h.state.chat, h.state.currentJsonTableData!, h.state.settings, '');
-  const useGroupedAutoUpdates = h.state.storageMode !== 'sqlite';
   const autoRes = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
     processUpdates: (indices, updateMode, opts) => processUpdates_ACU(indices, updateMode, opts),
-    ...(useGroupedAutoUpdates
-      ? {
-          processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
-        }
-      : {}),
-    processStagingGroupedUpdates: (groups, updateMode, opts) => executeAutoFillStagingGroups_ACU(groups, updateMode, {
-      ...opts,
-      boundary: plan.boundary,
-    }),
+    processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
     refreshData: async () => refreshMergedDataAndNotify_ACU() as any,
     loadAllChatMessages: async () => undefined,
     purgeOldLayerData: async () => undefined,
@@ -1545,7 +1535,7 @@ describe('R3C 阻断 2：存档内容判断、列对齐汇合与手动重填回�
       expect(rows.every((r: any[]) => r.length === 4)).toBe(true);
     });
 
-    it(`2.3 改表加有值的列 (${mode})：识别为已有新内容，跳过存档前楼层并保留该列值`, async () => {
+    it(`2.3 改表加有值的列 (${mode})：识别为已有新内容，更正存档前楼层并保留该列值`, async () => {
       resetAll(mode, 1);
       const oldDdl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT -- 数量\n);';
       const newDdl = 'CREATE TABLE sheet_bag (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT, -- 名称\n  qty TEXT, -- 数量\n  note TEXT -- 备注\n);';
@@ -1638,8 +1628,9 @@ describe('R3C 阻断 2：存档内容判断、列对齐汇合与手动重填回�
       expect(dialogs).toHaveLength(0);
       expect(res.success).toBe(true);
       expect(coldErr).toBeNull();
-      // 跳过存档前 AI 2，只调 1 次 AI（针对 AI 3）
-      expect(callIdx).toBe(1);
+      // AI 2 写更正，AI 3 合并。
+      expect(callIdx).toBe(2);
+      expect(res.committedBucketCount).toBe(2);
       expect(coldData?.sheet_bag?.content?.[0]).toEqual(['row_id', '名称', '数量', '备注']);
       const rows = coldData?.sheet_bag?.content?.slice(1) || [];
       expect(rows).toEqual(expect.arrayContaining([
@@ -1757,7 +1748,7 @@ describe('R3C 阻断 2：存档内容判断、列对齐汇合与手动重填回�
       ]));
     });
 
-    it(`2.5 改动种子行 (${mode})：识别为已有内容，跳过存档前楼层并保留改动后的种子行`, async () => {
+    it(`2.5 改动种子行 (${mode})：识别为已有内容，更正存档前楼层并保留改动后的种子行`, async () => {
       resetAll(mode, 1);
       const tpl = {
         mate: { type: 'chatSheets', version: 1 },
@@ -1804,8 +1795,9 @@ describe('R3C 阻断 2：存档内容判断、列对齐汇合与手动重填回�
       expect(dialogs).toHaveLength(0);
       expect(res.success).toBe(true);
       expect(coldErr).toBeNull();
-      // 跳过 AI 1，仅填 AI 2（1 次 AI 调用）
-      expect(callIdx).toBe(1);
+      // AI 1 写更正，AI 2 合并。
+      expect(callIdx).toBe(2);
+      expect(res.committedBucketCount).toBe(2);
       const names = (coldData?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
       expect(names).toContain('魔改种子剑');
       expect(names).toContain('存档后新弓');
@@ -1896,7 +1888,8 @@ describe('R3C 阻断 2：存档内容判断、列对齐汇合与手动重填回�
       expect(dialogs).toHaveLength(0);
       expect(res.success).toBe(true);
       expect(coldErr).toBeNull();
-      expect(callIdx).toBe(1);
+      expect(callIdx).toBe(2);
+      expect(res.committedBucketCount).toBe(2);
       const names = (coldData?.sheet_bag?.content?.slice(1) || []).map((r: any[]) => r[1]);
       expect(names).not.toContain('模板种子剑');
       expect(names).toContain('存档后短刀');

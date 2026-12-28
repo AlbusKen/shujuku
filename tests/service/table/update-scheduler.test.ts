@@ -390,11 +390,12 @@ describe('buildAutoUpdatePlan_ACU', () => {
     // 完整待填缺口应为全部未更新 AI 楼层，即使 contextDepth=1 也不裁剪。
     expect(plan.tablesToUpdate[0].indices).toEqual([1, 3, 5]);
     expect(plan.tablesToUpdate[0].allIndices).toEqual([1, 3, 5]);
-    expect(plan.tablesToUpdate[0].requiresBoundaryStaging).toBe(false);
-    expect(plan.boundary).toEqual({ fullCheckpointIndices: [], requiresBoundaryStaging: false });
-  });
 
-  it('跨 full checkpoint：待填范围早于原 full 的表标记 requiresBoundaryStaging=true', () => {
+    expect(plan.tablesToUpdate[0]).not.toHaveProperty('requiresBoundaryStaging');
+    expect(plan).not.toHaveProperty('boundary');
+
+  });
+  it('跨 full checkpoint：不计算暂存边界，完整范围直交执行器', () => {
     const liveChat = [
       { is_user: true },
       { is_user: false }, // AI 1
@@ -410,8 +411,9 @@ describe('buildAutoUpdatePlan_ACU', () => {
     vi.mocked(getLatestV2FullCheckpointMessageIndex_ACU).mockReturnValue(3);
     const plan = buildAutoUpdatePlan_ACU(liveChat, tableData, baseSettings, '');
     expect(plan.tablesToUpdate).toHaveLength(1);
-    expect(plan.tablesToUpdate[0].requiresBoundaryStaging).toBe(true);
-    expect(plan.boundary).toEqual({ fullCheckpointIndices: [3], requiresBoundaryStaging: true });
+    expect(plan.tablesToUpdate[0]).not.toHaveProperty('requiresBoundaryStaging');
+    expect(plan).not.toHaveProperty('boundary');
+    expect(Object.values(plan.updateGroups).map(group => group.indices)).toEqual([[1, 3, 5]]);
   });
 
   it('跨 full checkpoint：待填范围全在边界后不标记 staging', () => {
@@ -430,11 +432,11 @@ describe('buildAutoUpdatePlan_ACU', () => {
     vi.mocked(getLatestV2FullCheckpointMessageIndex_ACU).mockReturnValue(1);
     const plan = buildAutoUpdatePlan_ACU(liveChat, tableData, baseSettings, '');
     expect(plan.tablesToUpdate).toHaveLength(1);
-    expect(plan.tablesToUpdate[0].requiresBoundaryStaging).toBe(false);
-    expect(plan.boundary).toEqual({ fullCheckpointIndices: [1], requiresBoundaryStaging: false });
+    expect(plan.tablesToUpdate[0]).not.toHaveProperty('requiresBoundaryStaging');
+    expect(plan).not.toHaveProperty('boundary');
   });
 
-  it('同组混合正常表与跨根表时按 staging 归属拆成两个组', () => {
+  it('同组不同待填范围仍拆成两个组', () => {
     const liveChat = [
       { is_user: true },
       {
@@ -459,14 +461,11 @@ describe('buildAutoUpdatePlan_ACU', () => {
     }, 'test-iso');
     expect(plan.tablesToUpdate).toHaveLength(2);
     const groupKeys = Object.keys(plan.updateGroups);
-    // 同 groupId 但 staging 归属不同 → 拆成两个组，防止提交语义混在一次统一提交。
     expect(groupKeys.length).toBe(2);
-    const stagingGroup = groupKeys.find(key => plan.updateGroups[key].requiresBoundaryStaging === true);
-    const normalGroup = groupKeys.find(key => plan.updateGroups[key].requiresBoundaryStaging !== true);
-    expect(stagingGroup).toBeDefined();
-    expect(normalGroup).toBeDefined();
-    expect(plan.updateGroups[stagingGroup!].sheetKeys).toContain('sheet_b');
-    expect(plan.updateGroups[normalGroup!].sheetKeys).toContain('sheet_a');
+    expect(Object.values(plan.updateGroups)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sheetKeys: ['sheet_b'], indices: [1, 3, 5] }),
+      expect.objectContaining({ sheetKeys: ['sheet_a'], indices: [3, 5] }),
+    ]));
   });
 
   it.each([
@@ -662,7 +661,7 @@ describe('executeAutoUpdatePlan_ACU', () => {
     expect(result.failedGroups).toBe(1);
   });
 
-  it('staging 组缺少任何 staging/grouped runner 时不降级到 processUpdates，返回稳定失败', async () => {
+  it('旧计划的跨根标记不再阻断普通填表', async () => {
     const plan = {
       tablesToUpdate: [],
       updateGroups: {
@@ -679,14 +678,11 @@ describe('executeAutoUpdatePlan_ACU', () => {
 
     const result = await executeAutoUpdatePlan_ACU(plan, baseSettings, mockSetAutoUpdating, ops);
 
-    expect(mockProcess).not.toHaveBeenCalled();
-    expect(result.success).toBe(false);
-    expect(result.failedGroups).toBe(1);
-    expect(result.totalGroups).toBe(1);
-    expect(result.errors).toEqual([expect.stringContaining('staging_runner_unavailable')]);
+    expect(mockProcess).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ success: true, failedGroups: 0, totalGroups: 1, errors: [] });
   });
 
-  it('normal 组缺 grouped runner 时可降级到 processUpdates，但 staging 组缺 runner 仍必须失败', async () => {
+  it('未提供 grouped runner 时两组都使用普通批次', async () => {
     const plan = {
       tablesToUpdate: [],
       updateGroups: {
@@ -708,11 +704,8 @@ describe('executeAutoUpdatePlan_ACU', () => {
 
     const result = await executeAutoUpdatePlan_ACU(plan, baseSettings, mockSetAutoUpdating, ops);
 
-    // normal 组走 legacy processUpdates；staging 组不降级，整体失败
-    expect(mockProcess).toHaveBeenCalledTimes(1);
-    expect(result.success).toBe(false);
-    expect(result.failedGroups).toBe(1);
-    expect(result.errors).toEqual([expect.stringContaining('staging_runner_unavailable')]);
+    expect(mockProcess).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ success: true, failedGroups: 0, totalGroups: 2, errors: [] });
   });
 
 
@@ -908,7 +901,7 @@ describe('buildAutoUpdatePlan_ACU 可填楼口径', () => {
     vi.mocked(getLatestV2FullCheckpointMessageIndex_ACU).mockReturnValue(3);
     const chat = [user(), tool(), user(), reply(), user(), reply()];
     expect(buildAutoUpdatePlan_ACU(chat, tableData, settings, '').tablesToUpdate)
-      .toMatchObject([{ indices: [3, 5], requiresBoundaryStaging: false }]);
+      .toMatchObject([{ indices: [3, 5] }]);
   });
 
   it('逻辑模式沿用 Timeline 序列与原公式', () => {

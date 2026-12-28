@@ -14,6 +14,7 @@ import { ensureStableRowIdsForSeedRows_ACU, getCurrentChatTemplateScopeState_ACU
 import { getEffectiveGlobalTemplateForChat_ACU } from '../template/chat-scope/chat-scope-global-template';
 import { formatCanonicalRowIssues_ACU, isEmptyCanonicalRowId_ACU, normalizeCanonicalTableRows_ACU, restoreLegacyRowIdentity_ACU } from '../../shared/canonical-row-normalizer';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
+import { mergeNewColumnProgress_ACU } from './new-column-fill';
 import { applySheetSchemaMigrationOperation_ACU } from './table-schema-migration';
 import { canonicalizeDisplayName_ACU, getPhysicalTableNameFromResolvedMap_ACU, getPhysicalTableNameForSheet_ACU, resolvePhysicalTableNames_ACU } from '../../shared/sheet-identity';
 import { parseDDLTableName } from '../../shared/ddl-utils';
@@ -1593,6 +1594,10 @@ export function resolveHeaderOnlyTemplateSnapshot_ACU(chat: any[], isolationKey:
   return resolveHeaderOnlyTemplateFromSource_ACU(effectiveTemplate || null);
 }
 
+function entryScheduleFloor_ACU(entry: TableMutationLogEntryV2_ACU, frameFloor: number): number {
+  return entry.ownerMessageIndex === undefined ? frameFloor : entry.aiFloor;
+}
+
 function applyEventToScheduleSummary_ACU(
   summary: TableScheduleSummaryV2_ACU,
   event: Pick<TableMutationLogEntryV2_ACU, 'filledSheetKeys' | 'changedSheetKeys' | 'groupKeys'> | undefined,
@@ -2458,6 +2463,17 @@ function applyReplaySheetDefinitions_ACU(
     } else {
       // 模板结构事件按名保留数据；普通单表快照仍保留显式数据替换语义。
       const sheet = deepClone_ACU(checkpoint.data);
+      // 模板加列时快照含当时的行。后补到更早楼层的值优先，只从加列快照取原先不存在的列。
+      const previous = candidate[checkpoint.sheetKey] as Sheet_ACU | undefined;
+      if (checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
+          && previous && sheet.content.length > 1 && checkpoint.scheduleSummary?.newColumns?.length) {
+        const rows = new Map(previous.content.slice(1).map(row => [row[0], row]));
+        const indices = sheet.content[0].map(name => previous.content[0].indexOf(name));
+        for (const row of sheet.content.slice(1)) {
+          const prior = rows.get(row[0]);
+          if (prior) indices.forEach((index, i) => { if (index >= 0) row[i] = prior[index]; });
+        }
+      }
       const batchSource = allFrameTimelineCheckpoints ?? checkpoints;
       const batchIndex = allFrameTimelineCheckpoints ? allFrameTimelineCheckpoints.indexOf(checkpoint) : index;
       const batchContext = resolveCommitBatchIdentityContext_ACU(
@@ -3121,6 +3137,10 @@ async function applyTableOperationV2Core_ACU(
     if (operation.kind === 'sheet_schema_migrate') {
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
       const sourceState = buildReplayCandidate_ACU(effectiveRuntime, state, options);
+      const existing = sourceState[operation.sheetKey] as Sheet_ACU | undefined;
+      if (existing && operation.beforeSchema.headers.length < operation.targetSchema.headers.length
+        && existing.sourceData?.ddl === operation.targetSchema.ddl
+        && JSON.stringify(existing.content[0]) === JSON.stringify(operation.targetSchema.headers)) return;
       const candidate = await applySheetSchemaMigrationOperation_ACU(sourceState, operation);
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
@@ -3284,6 +3304,7 @@ function projectReplayIdentity_ACU(
           // 重填先于原加入层写入时，保留的同批空引入只维护结构，不覆盖已重填的前沿。
           if (cp.timeline?.kind !== 'sheet_introduction' || existed || key !== cp.sheetKey
             || redirectReplaySheetKey_ACU(identity, key) !== key || introductionFloors.has(key)) continue;
+          if (ref.messageIndex > rootMessageIndex && cp.scheduleSummary?.lastImportBaselineAiFloor === 0) continue;
           const floor = introductionBaselineAiFloor_ACU(ref.aiFloor, ref.messageIndex, rootMessageIndex, cp.scheduleSummary);
           if (floor) introductionFloors.set(key, floor);
         }
@@ -3333,6 +3354,12 @@ export function collectScheduleSummaryFromFramesV2_ACU(
   if (!Array.isArray(chat) || chat.length === 0) return {};
 
   const root = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
+  return collectReplayRootSchedule_ACU(chat, isolationKey, root);
+}
+
+export function collectReplayRootSchedule_ACU(
+  chat: any[], isolationKey: string, root: V2ReplayRootResolution_ACU,
+): TableScheduleSummaryV2_ACU {
   const { frameRefs, checkpointRef, transitionRef } = root;
   const columnProgress: import('./new-column-fill').NewColumnProgress_ACU = {};
   const summary: TableScheduleSummaryV2_ACU = transitionRef
@@ -3366,7 +3393,11 @@ export function collectScheduleSummaryFromFramesV2_ACU(
 
   for (const ref of frameRefs) {
     if (!transitionRef && checkpointRef && ref.messageIndex < checkpointRef.messageIndex) continue;
-    if (ref.frame.newColumnProgress) Object.assign(columnProgress, ref.frame.newColumnProgress);
+    if (ref.frame.newColumnProgress) {
+      for (const [key, columns] of Object.entries(ref.frame.newColumnProgress)) {
+        columnProgress[key] = mergeNewColumnProgress_ACU(columnProgress[key], columns);
+      }
+    }
     const frameArtifactsAfterCutoff = !transitionRef
       || isFrameArtifactAfterSpv79TransitionCutoff_ACU(ref.messageIndex, transitionRef.checkpoint);
     // per-sheet artifact 没有 operationIndex；cutoff 消息及之前均由私有根的 summary 覆盖。
@@ -3447,7 +3478,7 @@ export function collectScheduleSummaryFromFramesV2_ACU(
       for (const [sheetKey, state] of Object.entries(downgradedSchedule)) {
         mergeProgress_ACU(summary, sheetKey, state);
       }
-      applyEventToScheduleSummary_ACU(summary, entry, ref.aiFloor);
+      applyEventToScheduleSummary_ACU(summary, entry, entryScheduleFloor_ACU(entry, ref.aiFloor));
     }
     applyDueIntroductions(Number.POSITIVE_INFINITY);
   }
@@ -3862,14 +3893,15 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
           const shouldReplayEntryEvent = !transitionRef || isEntryAfterSpv79TransitionCutoff_ACU(
             ref.messageIndex, entry.seq, transitionRef.checkpoint,
           );
+          const eventFloor = entryScheduleFloor_ACU(entry, ref.aiFloor);
           if (shouldReplayEntryEvent && options.updateRuntimeState !== false) {
-            replayEventForState_ACU(entry, ref.aiFloor);
+            replayEventForState_ACU(entry, eventFloor);
           }
           if (shouldReplayEntryEvent && scheduleRecorder) {
-            recordEventScheduleWrites_ACU(scheduleRecorder, entry, ref.aiFloor);
+            recordEventScheduleWrites_ACU(scheduleRecorder, entry, eventFloor);
           }
           if (shouldReplayEntryEvent && snapshotScheduleWrites) {
-            recordEventScheduleWrites_ACU(snapshotScheduleWrites, entry, ref.aiFloor);
+            recordEventScheduleWrites_ACU(snapshotScheduleWrites, entry, eventFloor);
           }
           if (shouldReplayEntryEvent || appliedAnyOperation) {
             await notifyEntryApplied_ACU(entry);
