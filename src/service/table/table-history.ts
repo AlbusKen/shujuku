@@ -75,6 +75,8 @@ function v2ScheduleFilledFloor_ACU(tagData: any, sheetKey: string): number {
 }
 
 function v2EntryAiFloor_ACU(entry: any, fallbackAiFloor: number): number {
+    // 普通批次跟随承载帧移动，只有存档上的更正才有独立的填写楼层。
+    if (entry?.ownerMessageIndex === undefined) return fallbackAiFloor;
     const value = Number(entry?.aiFloor);
     return Number.isFinite(value) && value > 0 ? value : fallbackAiFloor;
 }
