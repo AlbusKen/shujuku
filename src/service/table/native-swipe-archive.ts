@@ -161,7 +161,7 @@ export function isCurrentTableArchiveTag_ACU(tag: SwipeTag_ACU | null | undefine
 /** Remove reply-local edits while keeping storage anchors needed by the normal fill path. */
 export function rollTailTag_ACU(tag: SwipeTag_ACU | null): SwipeTag_ACU | null | undefined {
   if (!tag) return null;
-  if (!isV2TagData_ACU(tag) || tag.storageFrame.manualRefillProgress || tag.storageFrame.checkpoint?.manualRefillProgress
+  if (!isV2TagData_ACU(tag) || tag.storageFrame.checkpoint?.manualRefillProgress
     || tag.storageFrame.newColumnProgress
     || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return undefined;
   if (isCurrentTableArchiveTag_ACU(tag)) {
@@ -179,6 +179,11 @@ export function rollTailTag_ACU(tag: SwipeTag_ACU | null): SwipeTag_ACU | null |
   }
   if (tag.storageFrame.sheetTimelineEvents?.length) return undefined;
   const { checkpoint, perSheetCheckpoints, summaryVectorIndexFrame, logEntries } = tag.storageFrame;
+  // 无锚点的批末帧随整批撤销；追平游标与同批日志一起退回，不能单独保留。
+  const progress = tag.storageFrame.manualRefillProgress;
+  if (progress && (checkpoint || Object.keys(perSheetCheckpoints || {}).length
+    || progress.kind !== 'manual_refill' || progress.mode !== 'catch_up'
+    || !logEntries.some(entry => entry.targetMessageIndex === progress.completedUntilMessageIndex))) return undefined;
   if (checkpoint?.kind === 'full' && checkpoint.reason === 'compaction') return undefined;
   const initialFill = checkpoint?.kind === 'full' && checkpoint.reason === 'init'
     && Boolean(checkpoint.event?.filledSheetKeys?.length || checkpoint.event?.groupKeys?.length);
@@ -443,17 +448,26 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
     const beforeFp = m < beforeChat.length ? computeSwipeFingerprint_ACU(beforeChat, isolationKey) : '';
     const afterFp = computeSwipeFingerprint_ACU(afterChat, isolationKey);
     const activeEntry = archive ? archive.entries.find(entry => entry.body === archive.activeBody) : undefined;
-    const onlyTailChanged = changedIndices.every(i => i === m);
-    const rolledAfterTail = afterTag === null ? null : (isV2TagData_ACU(afterTag) ? rollTailTag_ACU(afterTag) : undefined);
+    const changed = targetIndex !== undefined && targetIndex >= 0 && targetIndex < m ? targetIndex : m;
+    const changedTag = changed === m ? afterTag : readIsolatedTagData_ACU(afterChat[changed], isolationKey);
+    const rolledAfterTail = changed === m ? rollTailTag_ACU(afterTag) : undefined;
     // 带追平进度的更正不能反推共同起点。新候选还没有自己的帧时，写前帧就是共同起点。
     const canSyncCandidateCheckpoint = () => {
-      if (!archive || archive.entries.length < 2 || !selected || selected.swipes.length < 2 || targetIndex !== m) return false;
-      const beforeTag = stripSwipeVectorMirror_ACU(readIsolatedTagData_ACU(beforeChat[m], isolationKey));
-      const nextTag = stripSwipeVectorMirror_ACU(afterTag);
+      if (!archive || archive.entries.length < 2 || !selected || selected.swipes.length < 2 || targetIndex !== changed) return false;
+      const beforeTag = stripSwipeVectorMirror_ACU(readIsolatedTagData_ACU(beforeChat[changed], isolationKey));
+      const nextTag = stripSwipeVectorMirror_ACU(changedTag);
       if (!beforeTag || !nextTag || !isV2TagData_ACU(beforeTag) || !isV2TagData_ACU(nextTag)) return false;
       const before = beforeTag.storageFrame;
       const next = nextTag.storageFrame;
       if (before.checkpoint?.kind !== 'full' || next.checkpoint?.kind !== 'full') return false;
+      // 只允许真实追加的存档更正改变前缀。普通前楼改写仍作废整个归档。
+      if (changed !== m) {
+        const last = next.logEntries[next.logEntries.length - 1];
+        if (last?.ownerMessageIndex === undefined || last.targetMessageIndex !== changed
+          || !Number.isInteger(last.ownerMessageIndex) || last.ownerMessageIndex < 0 || last.ownerMessageIndex >= changed
+          || !beforeChat[last.ownerMessageIndex] || beforeChat[last.ownerMessageIndex].is_user
+          || !last.operations.length || !last.operations.every(op => op.kind === 'row_upsert' || op.kind === 'row_delete')) return false;
+      }
       const tagMatchesExceptFrameFields = (omitFrameFields: readonly (keyof SwipeTag_ACU['storageFrame'])[]) => {
         const project = (tag: SwipeTag_ACU) => {
           const frameCopy: Record<string, unknown> = { ...tag.storageFrame };
@@ -561,21 +575,25 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
       && archive.activeFingerprint === beforeFp
       && !!selected?.body
       && selected.body === archive.activeBody
-      && onlyTailChanged
-      && (afterTag === null || (isV2TagData_ACU(afterTag) && !hasSchemaMigrateOperation_ACU(afterTag)))
+      && changedIndices.every(i => i === changed)
+      && (changedTag === null || (isV2TagData_ACU(changedTag) && !hasSchemaMigrateOperation_ACU(changedTag)))
       && ((rolledAfterTail !== undefined && swipeAnchorTagsEqual_ACU(rolledAfterTail, archive.base[m]))
         || canSyncCandidateCheckpoint())
       && flightSyncValid;
 
     if (canSyncArchive) {
       const nextFrames: SwipeFrames_ACU = { ...activeEntry.frames };
-      if (swipeTagsEqualIgnoringVectorMirror_ACU(afterTag, archive.base[m])) {
-        delete nextFrames[m];
+      const base = hasSwipeFrame_ACU(archive.base, changed) ? archive.base : {
+        ...archive.base, [changed]: structuredClone(readIsolatedTagData_ACU(beforeChat[changed], isolationKey)),
+      };
+      if (swipeTagsEqualIgnoringVectorMirror_ACU(changedTag, base[changed])) {
+        delete nextFrames[changed];
       } else {
-        nextFrames[m] = afterTag ? structuredClone(afterTag) : null;
+        nextFrames[changed] = changedTag ? structuredClone(changedTag) : null;
       }
       const nextArchive: SwipeArchiveV2_ACU = {
         ...archive,
+        base,
         activeFingerprint: afterFp,
         entries: archive.entries.map(entry => (entry === activeEntry
           ? {

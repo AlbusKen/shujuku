@@ -170,6 +170,27 @@ function generateVectorDeltaEntryId_ACU(): string {
     return `vdelta_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** 增量写入和重建共用来源检查，向量只追加到承载该表格记录的帧。 */
+export function appendSummaryVectorDelta_ACU(
+    chat: any[], isolationKey: string, sourceTableKey: string,
+    plan: UnmirroredEntryDeltaPlanV2_ACU, embedding: SummaryVectorEmbeddingIdentity_ACU,
+    packRefs: SummaryVectorPackRef_ACU[], operations: SummaryVectorIndexMirrorOperationV2_ACU[],
+    skippedRowCount?: number,
+): boolean {
+    const frame = getStorageFrame_ACU(chat, isolationKey, plan.messageIndex);
+    if (!frame || !tableEntryStillExists_ACU(frame, plan.entryId)) return false;
+    const mirror: SummaryVectorIndexMirrorFrameV2_ACU = frame.summaryVectorIndexFrame ?? { version: 3, sourceTableKey, logEntries: [] };
+    const delta: SummaryVectorIndexMirrorLogEntryV2_ACU = {
+        seq: Math.max(0, ...(mirror.logEntries || []).map(entry => Number(entry.seq) || 0)) + 1,
+        entryId: generateVectorDeltaEntryId_ACU(),
+        createdAt: Date.now(),
+        sourceTableEntry: { entryId: plan.entryId, commitRevision: plan.commitRevision, messageIndex: plan.messageIndex },
+        embedding, packRefs, operations, skippedRowCount,
+    };
+    frame.summaryVectorIndexFrame = { ...mirror, sourceTableKey, logEntries: [...(mirror.logEntries || []), delta] };
+    return true;
+}
+
 function snapshotIsolatedData_ACU(chat: any[], messageIndices: number[]): Array<{
     message: any;
     existed: boolean;
@@ -460,11 +481,6 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
             ctx.assertFresh?.('vector_mirror:before_delta_write');
             await ctx.runCommit(async () => {
                 for (const plan of plans) {
-                    const frame = getStorageFrame_ACU(chat, isolationKey, plan.messageIndex);
-                    if (!tableEntryStillExists_ACU(frame, plan.entryId) || !frame) {
-                        logDebug_ACU(`[向量镜像] 丢弃已失效来源 entry 的 delta：entryId=${plan.entryId}, messageIndex=${plan.messageIndex}`);
-                        continue;
-                    }
                     const operations: SummaryVectorIndexMirrorOperationV2_ACU[] = [];
                     for (const rowId of plan.removed) {
                         operations.push({ kind: 'row_remove', rowId });
@@ -481,29 +497,12 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
                         });
                     }
                     if (operations.length === 0) continue;
-                    const mirror: SummaryVectorIndexMirrorFrameV2_ACU = frame.summaryVectorIndexFrame && typeof frame.summaryVectorIndexFrame === 'object'
-                        ? frame.summaryVectorIndexFrame
-                        : { version: 3, sourceTableKey: selected.summaryKey, logEntries: [] };
-                    const nextSeq = Math.max(0, ...(mirror.logEntries || []).map((entry) => Number(entry.seq) || 0)) + 1;
-                    const delta: SummaryVectorIndexMirrorLogEntryV2_ACU = {
-                        seq: nextSeq,
-                        entryId: generateVectorDeltaEntryId_ACU(),
-                        createdAt: Date.now(),
-                        sourceTableEntry: {
-                            entryId: plan.entryId,
-                            commitRevision: plan.commitRevision,
-                            messageIndex: plan.messageIndex,
-                        },
-                        embedding,
-                        packRefs: packPersist ? [packPersist.ref] : [],
-                        operations,
-                        skippedRowCount: plan.added.filter((rowId) => !chunkRefsByRowId.has(rowId)).length || undefined,
-                    };
-                    frame.summaryVectorIndexFrame = {
-                        ...mirror,
-                        sourceTableKey: selected.summaryKey,
-                        logEntries: [...(mirror.logEntries || []), delta],
-                    };
+                    if (!appendSummaryVectorDelta_ACU(chat, isolationKey, selected.summaryKey, plan, embedding,
+                        packPersist ? [packPersist.ref] : [], operations,
+                        plan.added.filter(rowId => !chunkRefsByRowId.has(rowId)).length || undefined)) {
+                        logDebug_ACU(`[向量镜像] 丢弃已失效来源 entry 的 delta：entryId=${plan.entryId}, messageIndex=${plan.messageIndex}`);
+                        continue;
+                    }
                     writtenDeltaCount += 1;
                 }
                 if (writtenDeltaCount === 0) return;
