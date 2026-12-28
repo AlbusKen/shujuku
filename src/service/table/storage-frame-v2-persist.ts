@@ -4057,6 +4057,7 @@ async function persistTableMutationLogV2Core_ACU(
   const catchUp = options.manualRefillProgress?.mode === 'catch_up' && options.manualRefillProgress.status === 'committed';
   const sessions = new Map<number, ManualRefillSessionStateV1_ACU>();
   const renamed = new Map<string, string>();
+  const introductions = new Set<string>();
   const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length || catchUp ? (frame, index) => {
     if (catchUp) {
       const session = readIsolatedTagData_ACU(chat[index], isolationKey)?.manualRefillSessionV1;
@@ -4064,6 +4065,7 @@ async function persistTableMutationLogV2Core_ACU(
       if (index > requested.index && frame.sheetTimelineEvents) {
         for (const { checkpoint: cp } of frame.sheetTimelineEvents) {
           if (cp.timeline?.kind === 'sheet_rebase' && cp.commitBatchId) renamed.set(cp.sheetKey, cp.data.name);
+          if (cp.timeline?.kind === 'sheet_introduction' && cp.commitBatchId) introductions.add(cp.sheetKey);
         }
       }
     }
@@ -4625,7 +4627,8 @@ async function persistTableMutationLogV2Core_ACU(
           // （同文件 209 行）。因此这里的 kind 只是生命周期标注：
           // may_exist（仅有归属未知的全局 artifact）按"可能存在过"取 reveal，
           // 既不阻断写入，也不宣称该表是全新表。
-          const timelineKind = historyEvidence.status === 'present' || historyEvidence.status === 'may_exist'
+          const timelineKind = !introductions.has(sheetKey)
+            && (historyEvidence.status === 'present' || historyEvidence.status === 'may_exist')
             ? 'sheet_reveal' as const
             : 'sheet_introduction' as const;
           // timeline 决定回放时该表在本楼何时进入 state：必须早于本次追加的增量，且不得早于同楼已有事件。

@@ -2233,6 +2233,18 @@ export function supersedeSameNameSheetForReplay_ACU(
       return collectSheetIdentityCanonicals_ACU(identitySource).some(name => incomingIdentities.has(name));
     })
     .sort();
+  // 早期补表已把「旧甲改乙、新甲」一起落盘。随后旧甲的历史快照不能接管新甲。
+  // 复用同批归并候选（已排除同批隐藏或即将让出名字的表），按已有持久键应用数据。
+  const existing = candidate[incomingKey] as Sheet_ACU | undefined;
+  const incomingName = canonicalizeDisplayName_ACU(incomingSheet.name);
+  // 无批次标识的旧模板仍须逐事件按名归并。
+  if ((batchContext || stage.startsWith('sheet_replace'))
+    && existing && incomingName && incomingName !== canonicalizeDisplayName_ACU(existing.name)
+    && sameNameKeys.some(key => canonicalizeDisplayName_ACU((upcomingIdentities?.get(key) ?? candidate[key] as Sheet_ACU).name) === incomingName)) {
+    incomingSheet.name = existing.name;
+    incomingSheet.sourceData = { ...incomingSheet.sourceData, tableAliases: existing.sourceData?.tableAliases };
+    sameNameKeys.length = 0;
+  }
   const canonicalKey = candidate[incomingKey] ? incomingKey : sameNameKeys[0] ?? incomingKey;
   let before = candidate[canonicalKey] as Sheet_ACU | undefined;
   const canonicalName = canonicalizeDisplayName_ACU(incomingSheet.name);
