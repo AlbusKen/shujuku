@@ -1099,14 +1099,22 @@ function sanitizeRetryFeedback_ACU(value: unknown, maxLength = MAX_RETRY_FEEDBAC
 function rebindBatchSheetKeys_ACU(
     keys: string[], source: Record<string, any> | null | undefined, target: Record<string, any>,
     options: { collectUnmatchedTarget: boolean },
+    refillSheets?: Record<string, any> | null,
 ) {
     const missing: UnmatchedSheetTableAliasEntry_ACU[] = [];
-    if (options.collectUnmatchedTarget && source && keys.some(key => source[key] && !target[key])) {
+    if ((options.collectUnmatchedTarget || refillSheets) && source && keys.some(key => source[key] && !target[key])) {
         const claimedNames = new Set(Object.keys(target)
             .filter(key => key.startsWith('sheet_') && source[key])
             .map(key => canonicalizeDisplayName_ACU(target[key]?.name)).filter(Boolean));
         keys = keys.filter(key => {
             if (target[key] || !claimedNames.has(canonicalizeDisplayName_ACU(source[key]?.name))) return true;
+            // 重填清理保留的同批空引入已占用旧名。让旧表按原键改名，新表只取已清理的结构。
+            if (refillSheets) {
+                if (refillSheets[key]?.content?.length !== 1) throw new Error('重填同名表缺少可信空表结构，无法安全写入。');
+                restoreReusedSheetNames_ACU(target, refillSheets);
+                target[key] = cloneJsonValue_ACU(refillSheets[key]);
+                return true;
+            }
             missing.push({ selector: key, sourceSheetKey: key, sourceSheetName: source[key].name, reason: 'no_target_candidate' });
             return false;
         });
@@ -3831,6 +3839,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                         templateForLookup || schedulingIdentitySnapshot,
                         mergedBatchData,
                         { collectUnmatchedTarget: allowHistoricalMissingTableSkip },
+                        isManualRefillPath && isHistoricalBoundedSqlBucket ? schedulingIdentitySnapshot : null,
                     );
                     if (rebindResult.unmatchedSourceSheets.length > 0) {
                         logWarn_ACU(
@@ -6601,7 +6610,9 @@ export async function orchestrateManualCatchUp_ACU(
 
     ): Promise<string | undefined> => {
         try {
-            if (!isInitialScopeCurrent()) return '追平期间已切换聊天，未写入当前聊天的终态进度。';
+            if (!isInitialScopeCurrent()) return rewriteState.rewriteUsed
+                ? buildScopeSwitchedBlockedResult(plan, true).error
+                : '追平期间已切换聊天，未写入当前聊天的终态进度。';
             // terminal progress 是纯 metadata，必须写在当前 live chat 中能看到 full
             // checkpoint 的楼层。优先计划终点；聊天在运行期间变化时才退回最后一个已严格
             // 提交的 bucket，绝不能向无锚点楼层发起一次注定失败的写入。
