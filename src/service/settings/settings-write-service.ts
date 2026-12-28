@@ -8,6 +8,8 @@
 
 import { settings_ACU } from '../runtime/state-manager';
 import { saveSettings_ACU, type SaveSettingsResult_ACU } from './settings-service';
+import { getSettingsPersistenceSnapshot_ACU } from '../../data/storage/settings-save-confirm';
+import { logError_ACU } from '../../shared/utils';
 import { getCurrentStorageMode } from '../table/storage-mode';
 import { buildTableFillDefaultPromptSegments_ACU } from '../ai/prompt-builder/table-fill-tools';
 import {
@@ -54,7 +56,29 @@ export function restoreSettingsFields_ACU(snapshot: SettingsSnapshot_ACU): void 
   }
 }
 
-/** 执行写事务：mutate 内直接修改 settings_ACU；保存失败自动回滚 */
+/**
+ * 判断一次失败的 saveSettings_ACU() 是否已经真实进入持久化写回阶段。
+ *
+ * 背景：tavern-storage.ts 的 setItem 先执行 `ns[key] = v` 与 `persistTavernSettings_ACU()`，
+ * 再写入 IndexedDB 缓存；而 saveSettings_ACU 只在后面检查宿主保存序号，才返回 saved:false。
+ * 因此“保存失败”不等于“没写出去”：宿主命名空间与 IndexedDB 缓存里可能已经留下本次失败的新值，
+ * 失败回滚在恢复内存字段后必须把旧值再持久化一次。
+ *
+ * 但并非所有失败都需要二次保存：
+ * - 写门禁阻断（settings_loading / server_conflict / server_check_failed、读取失败等）在写入前返回，
+ *   不会携带 persistence/writeSeq，也不会推进宿主保存序号；
+ * - 真正写回后才失败的路径会带上 persistence/writeSeq（酒馆保存失败分支），
+ *   并且至少推进了一次 settings-save-confirm 的 latestWriteSeq。
+ */
+function settingsSaveAttemptedPersistence_ACU(
+  saveResult: SaveSettingsResult_ACU,
+  writeSeqBefore: number,
+): boolean {
+  if (saveResult.persistence !== undefined || typeof saveResult.writeSeq === 'number') return true;
+  return getSettingsPersistenceSnapshot_ACU().latestWriteSeq > writeSeqBefore;
+}
+
+/** 执行写事务：mutate 内直接修改 settings_ACU；保存失败自动回滚内存并尽力恢复已落盘的旧值 */
 export function withSettingsWrite_ACU(
   fields: string[],
   mutate: () => void,
@@ -74,9 +98,32 @@ export function withSettingsWrite_ACU(
       message: options.message || '设置写入失败：输入无效。',
     };
   }
+  const writeSeqBefore = getSettingsPersistenceSnapshot_ACU().latestWriteSeq;
   const saveResult = saveSettings_ACU();
   if (!saveResult.saved) {
     restoreSettingsFields_ACU(snapshot);
+    // 保存失败可能发生在 ns[key] 已改、IDB 缓存已写之后：仅恢复内存会让失败值残留在
+    // 宿主命名空间/IndexedDB 缓存中，下次加载或跨设备同步就会读到它。
+    // 对确认发生过持久化写入的失败，用恢复后的旧值再做一次完整保存，把旧值写回这两处。
+    if (settingsSaveAttemptedPersistence_ACU(saveResult, writeSeqBefore)) {
+      // 直接调用 saveSettings_ACU（它不会回调 withSettingsWrite_ACU），不会递归进入本写屏障。
+      let rollbackSaveResult: SaveSettingsResult_ACU | null = null;
+      try {
+        rollbackSaveResult = saveSettings_ACU();
+      } catch (error) {
+        logError_ACU('[设置写入] 保存失败后回滚旧值再次保存时抛出异常，宿主命名空间或 IndexedDB 缓存可能残留本次失败值。', error);
+      }
+      if (rollbackSaveResult && !rollbackSaveResult.saved) {
+        logError_ACU(
+          '[设置写入] 保存失败后已恢复内存旧值，但回滚旧值的二次保存仍失败，宿主命名空间或 IndexedDB 缓存可能残留本次失败值。',
+          {
+            code: rollbackSaveResult.code,
+            error: rollbackSaveResult.error,
+            warning: rollbackSaveResult.warning,
+          },
+        );
+      }
+    }
     return {
       ok: false,
       code: saveResult.code === 'settings_loading' ? 'settings_loading' : 'save_failed',

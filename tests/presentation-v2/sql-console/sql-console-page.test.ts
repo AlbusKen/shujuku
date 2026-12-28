@@ -55,6 +55,9 @@ async function mountSqlConsolePage(opts: {
   switchStorageModeImpl?: (mode: 'native' | 'sqlite', apply: () => void) => Promise<void>;
   queryResult?: { columns: string[]; values: any[][]; rowCount: number };
   mutationResult?: { changes: number; errors: string[] };
+  /** 模拟用户自定义填表提示词（切换模式时会被默认值覆盖，失败回滚应完整恢复）。 */
+  charCardPrompt?: unknown;
+  initialTableData?: any;
 } = {}) {
   vi.resetModules();
   document.body.innerHTML = '';
@@ -64,6 +67,7 @@ async function mountSqlConsolePage(opts: {
   let runtimeMode: 'native' | 'sqlite' = initialMode;
   const settings: any = {
     storageMode: initialMode,
+    ...(opts.charCardPrompt !== undefined ? { charCardPrompt: opts.charCardPrompt } : {}),
     plotSettings: { enabled: false },
     summaryVectorIndexModeDefault: false,
     independentModules: {
@@ -90,6 +94,10 @@ async function mountSqlConsolePage(opts: {
       return { ok: true, code: 'ok', changed: false };
     }
     settings.storageMode = mode;
+    if (opts.charCardPrompt !== undefined) {
+      // 模拟生产 setStorageMode_ACU 切换时重置 charCardPrompt 为模式默认值。
+      settings.charCardPrompt = `默认填表提示词:${mode}`;
+    }
     saveSettings();
     return { ok: true, code: 'ok', changed: true };
   });
@@ -111,16 +119,20 @@ async function mountSqlConsolePage(opts: {
     rowCount: 1,
   });
   const executeMutation = vi.fn(() => opts.mutationResult ?? { changes: 1, errors: [] });
+  const initialTableData = opts.initialTableData ?? {};
+  const setCurrentJsonTableDataSpy = vi.fn();
   const provider = {
     executeQuery,
     executeMutation,
   };
   const getStorageProvider = vi.fn(() => provider);
   const ensureStorageProviderReady = vi.fn(async () => provider);
+  let restoreStorageModeSnapshotSpy!: ReturnType<typeof vi.fn>;
 
   vi.doMock('../../../src/service/runtime/state-manager', () => ({
     settings_ACU: settings,
-    currentJsonTableData_ACU: {},
+    currentJsonTableData_ACU: initialTableData,
+    _set_currentJsonTableData_ACU: setCurrentJsonTableDataSpy,
     currentChatFileIdentifier_ACU: 'chat-sql',
     coreApisAreReady_ACU: true,
     isAutoUpdatingCard_ACU: false,
@@ -133,9 +145,11 @@ async function mountSqlConsolePage(opts: {
     const actual = await vi.importActual<typeof import('../../../src/service/settings/settings-write-service')>(
       '../../../src/service/settings/settings-write-service',
     );
+    restoreStorageModeSnapshotSpy = vi.fn(actual.restoreStorageModeSnapshot_ACU);
     return {
       ...actual,
       setStorageMode_ACU: setStorageModeSpy,
+      restoreStorageModeSnapshot_ACU: restoreStorageModeSnapshotSpy,
     };
   });
   vi.doMock('../../../src/service/table/storage-mode', () => ({
@@ -161,10 +175,12 @@ async function mountSqlConsolePage(opts: {
     settings,
     saveSettings,
     setStorageModeSpy,
+    restoreStorageModeSnapshotSpy,
     switchStorageModeSpy,
     executeQuery,
     executeMutation,
     getStorageProvider,
+    setCurrentJsonTableDataSpy,
   };
 }
 
@@ -175,6 +191,7 @@ beforeEach(() => {
 });
 
 describe('SqlConsolePage', () => {
+  // 首个用例冷加载完整 v2 应用模块图，耗时明显高于后续用例；放宽超时避免受并发负载影响。
   it('同时渲染存储模式切换与 SQL 执行面板，不包含运行日志面板', async () => {
     const { mount } = await mountSqlConsolePage();
 
@@ -205,7 +222,7 @@ describe('SqlConsolePage', () => {
     expect(page!.querySelector('.acu-page-header')).toBeNull();
 
     mount.__resetAcuV2MountForTests();
-  });
+  }, 60000);
 
   it('每个面板都渲染常驻说明信息条', async () => {
     const { mount } = await mountSqlConsolePage();
@@ -304,9 +321,11 @@ describe('SqlConsolePage', () => {
   });
 
   it('存储模式切换失败时回滚设置、写日志并显示错误 toast', async () => {
-    const { mount, settings, setStorageModeSpy } = await mountSqlConsolePage({
+    const customPrompt = [{ role: 'USER', content: '我的自定义填表提示词' }];
+    const { mount, settings, setStorageModeSpy, restoreStorageModeSnapshotSpy } = await mountSqlConsolePage({
       initialStorageMode: 'native',
       failStorageSwitch: true,
+      charCardPrompt: customPrompt,
     });
 
     const storageButtons = Array.from(
@@ -318,8 +337,13 @@ describe('SqlConsolePage', () => {
     await new Promise(r => setTimeout(r, 0));
 
     expect(setStorageModeSpy).toHaveBeenNthCalledWith(1, 'sqlite');
-    expect(setStorageModeSpy).toHaveBeenNthCalledWith(2, 'native');
+    expect(setStorageModeSpy).toHaveBeenCalledTimes(1);
+    expect(setStorageModeSpy).not.toHaveBeenCalledWith('native');
+    // M8：provider 切换失败改走快照恢复，完整还原 storageMode 与用户自定义填表提示词。
+    expect(restoreStorageModeSnapshotSpy).toHaveBeenCalledTimes(1);
+    expect(restoreStorageModeSnapshotSpy).toHaveBeenCalledWith('native', true, customPrompt);
     expect(settings.storageMode).toBe('native');
+    expect(settings.charCardPrompt).toEqual(customPrompt);
     expect(document.body.textContent || '').toContain('存储模式切换失败：switch failed');
     const { getAllLogs } = await import('../../../src/shared/log-buffer');
     expect(getAllLogs().some(entry => entry.message.includes('switch failed'))).toBe(true);
@@ -445,6 +469,52 @@ describe('SqlConsolePage', () => {
     expect(document.querySelector('.acu-v2-sql-console-page__sql-history-item--failure')).not.toBeNull();
     expect(logBuffer.getAllLogs().some(entry => entry.level === 'error' && entry.message.includes('no such table: item'))).toBe(true);
     expect(hub.getNoticeHubSnapshot_ACU().notices.some(notice => notice.kind === 'error' && notice.text.includes('no such table: item'))).toBe(true);
+
+    mount.__resetAcuV2MountForTests();
+  });
+
+  it('多语句变更失败时展示执行失败且不发布部分修改', async () => {
+    const initialTableData = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { name: 'T', content: [['row_id', 'value'], ['1', '旧值']] },
+    };
+    const { mount, executeMutation, setCurrentJsonTableDataSpy } = await mountSqlConsolePage({
+      mutationResult: {
+        changes: 0,
+        errors: ["第 2 条语句失败: INSERT INTO missing VALUES (1) → no such table: missing"],
+      },
+      initialTableData,
+    });
+    const logBuffer = await import('../../../src/shared/log-buffer');
+    logBuffer.clearLogs();
+
+    const textarea = document.querySelector<HTMLTextAreaElement>('.acu-v2-sql-console-page textarea[aria-label="SQL 语句"]')!;
+    textarea.value = "UPDATE item SET name = '新值' WHERE row_id = 1;\nINSERT INTO missing VALUES (1);";
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 0));
+
+    const executeButton = Array.from(document.querySelectorAll<HTMLButtonElement>('.acu-v2-sql-console-page button'))
+      .find(button => button.textContent?.includes('执行'));
+    executeButton!.click();
+    await new Promise(r => setTimeout(r, 0));
+
+    expect(executeMutation).toHaveBeenCalledTimes(1);
+    const [calledSql, calledParams] = executeMutation.mock.calls[0] as any[];
+    expect(calledSql).toContain("SET name = '新值' WHERE row_id = 1");
+    expect(calledSql).toContain('INSERT INTO missing VALUES (1)');
+    expect(calledParams).toBeUndefined();
+
+    const pageText = document.querySelector('.acu-v2-sql-console-page')?.textContent || '';
+    expect(pageText).toContain('第 2 条语句失败');
+    expect(pageText).toContain('失败');
+    expect(pageText).not.toContain('执行成功');
+    expect(pageText).not.toContain('行受影响');
+    expect(document.querySelector('.acu-v2-sql-console-page__sql-history-item--failure')).not.toBeNull();
+    expect(document.querySelector('.acu-v2-sql-console-page__sql-history-item--success')).toBeNull();
+    // 失败提交不发布部分修改到 canonical JSON 视图。
+    expect(setCurrentJsonTableDataSpy).not.toHaveBeenCalled();
+    expect(initialTableData.sheet_0.content).toEqual([['row_id', 'value'], ['1', '旧值']]);
+    expect(logBuffer.getAllLogs().some(entry => entry.level === 'error' && entry.message.includes('第 2 条语句失败'))).toBe(true);
 
     mount.__resetAcuV2MountForTests();
   });

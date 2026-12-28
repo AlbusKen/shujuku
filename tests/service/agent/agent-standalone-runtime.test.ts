@@ -226,6 +226,7 @@ describe('agent-standalone-runtime', () => {
         enabledTasks: [],
         requireTaskPlan: false,
         requireCompleteDecision: true,
+        signal: controller.signal,
       }),
     );
     expect(mocks.writeFinalGenerationGreenlights).toHaveBeenCalledWith(
@@ -715,5 +716,63 @@ describe('agent-standalone-runtime', () => {
     expect(res1.reason).toBe('superseded');
     expect(mocks.setPendingFinalGenerationGreenlights).not.toHaveBeenCalled();
     expect(mocks.recoverAgentWorldbookAfterFailure).not.toHaveBeenCalled();
+  });
+
+  it('M3：旧轮等待 availability 期间被新轮取代，恢复后不得清空新轮已应用的 pending 绿灯', async () => {
+    mocks.isIndependentModuleEnabled.mockReturnValue(true);
+    let resolveAttempt1Availability!: (value: any) => void;
+    const attempt1Availability = new Promise((resolve) => { resolveAttempt1Availability = resolve; });
+    const availability = {
+      available: true,
+      configuredMode: 'agent',
+      control: makeAvailableControl(),
+      configSource: 'worldbook',
+      skillCount: 2,
+      bookNames: ['CharBook'],
+      configBookName: 'CharBook',
+      writableBookName: 'CharBook',
+      reason: 'available',
+      skillMetas: [],
+    };
+    mocks.resolveAgentWorldbookFilterAvailability
+      .mockImplementationOnce(() => attempt1Availability)
+      .mockResolvedValue(availability);
+    mocks.runAgentDecisionForPlot.mockResolvedValue({
+      active: true,
+      taskPlan: [],
+      plotGreenlights: {},
+      finalGenerationGreenlights: [{ bookName: 'CharBook', uid: 202 }],
+      effectiveTasks: [],
+    });
+
+    // 旧轮启动后停在 availability await（signal 不 abort）
+    const run1 = runStandaloneAgentWorldbookDecision_ACU({ userMessage: '第一轮' });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 新轮完整跑完并应用自己的 pending 绿灯
+    const res2 = await runStandaloneAgentWorldbookDecision_ACU({ userMessage: '第二轮' });
+    expect(res2.status).toBe('applied');
+    expect(res2.greenlights).toEqual([{ bookName: 'CharBook', uid: 202 }]);
+    expect(mocks.setPendingFinalGenerationGreenlights).toHaveBeenLastCalledWith([{ bookName: 'CharBook', uid: 202 }]);
+
+    mocks.setPendingFinalGenerationGreenlights.mockClear();
+    mocks.recoverAgentWorldbookAfterFailure.mockClear();
+    mocks.runAgentDecisionForPlot.mockClear();
+
+    // 旧轮恢复后立即识别已被取代：返回 superseded，不清 pending、不触发恢复、不再决策
+    resolveAttempt1Availability(availability);
+    const res1 = await run1;
+
+    expect(res1).toEqual({
+      status: 'fallback',
+      greenlightCount: 0,
+      greenlights: [],
+      reason: 'superseded',
+      error: '旧轮 Agent 决策已被新轮取代。',
+    });
+    expect(mocks.setPendingFinalGenerationGreenlights).not.toHaveBeenCalled();
+    expect(mocks.recoverAgentWorldbookAfterFailure).not.toHaveBeenCalled();
+    expect(mocks.runAgentDecisionForPlot).not.toHaveBeenCalled();
   });
 });

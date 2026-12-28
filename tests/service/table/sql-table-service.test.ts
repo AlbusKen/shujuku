@@ -2654,6 +2654,42 @@ describe('SqlTableService', () => {
       expect(result.changes).toBe(0);
       expect(result.errors.length).toBeGreaterThan(0);
     });
+
+    it('多语句全部成功时累计 changes 并同步 canonical JSON 视图', () => {
+      const result = service.executeMutation(
+        "UPDATE inventory SET quantity = 10 WHERE row_id = 1;\nUPDATE inventory SET quantity = 20 WHERE row_id = 2;",
+      );
+
+      expect(result.errors).toEqual([]);
+      expect(result.changes).toBe(2);
+      expect(service.executeQuery('SELECT quantity FROM inventory ORDER BY row_id').values).toEqual([[10], [20]]);
+      expect(mockCurrentJsonTableData?.sheet_0?.content).toEqual([
+        ['row_id', 'item_name', 'quantity'],
+        ['1', '铁剑', '10'],
+        ['2', '治疗药水', '20'],
+      ]);
+    });
+
+    it('多语句中后句失败时整体回滚：runtime 与 canonical JSON 均保持原值并返回 errors', () => {
+      const canonicalBefore = JSON.parse(JSON.stringify(mockCurrentJsonTableData));
+      expect(canonicalBefore?.sheet_0?.content).toEqual([
+        ['row_id', 'item_name', 'quantity'],
+        ['1', '铁剑', '3'],
+        ['2', '治疗药水', '5'],
+      ]);
+
+      const result = service.executeMutation(
+        "UPDATE inventory SET quantity = 99 WHERE row_id = 1;\nINSERT INTO nonexistent_table VALUES (1);",
+      );
+
+      expect(result.changes).toBe(0);
+      expect(result.errors.length).toBeGreaterThan(0);
+      expect(result.errors[0]).toContain('第 2 条语句失败');
+      // 前句 UPDATE 被事务回滚，SQLite runtime 保持原值
+      expect(service.executeQuery('SELECT quantity FROM inventory WHERE row_id = 1').values).toEqual([[3]]);
+      // canonical JSON 视图不被部分修改发布
+      expect(mockCurrentJsonTableData).toEqual(canonicalBefore);
+    });
   });
 
   // ═══════════════════════════════════════════════════════════════

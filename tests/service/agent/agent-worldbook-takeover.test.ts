@@ -1086,6 +1086,84 @@ describe('agent worldbook takeover native trigger suppression', () => {
     expect(mockStateSnapshot.current).toEqual(persisted);
   });
 
+  it('M3：正文绿灯写入进行中配置代次变化被取代时，持锁期间回滚本次补丁的字段原值', async () => {
+    mockEntriesByBook.set('角色A世界书', [
+      { uid: 1, enabled: true, keys: ['钥匙A'], type: 'selective', comment: skillComment_ACU, content: '内容A' },
+      { uid: 2, enabled: true, keys: ['钥匙B'], type: 'selective', comment: skillCommentB_ACU, content: '内容B' },
+    ]);
+    await takeoverWorldbookGreenlights_ACU();
+    // 条目 2 模拟旧版本已清空关键词的常量蓝灯（本次 patch 只应修复 keys）
+    mockEntriesByBook.set('角色A世界书', (mockEntriesByBook.get('角色A世界书') || []).map(entry => entry.uid === 2
+      ? { ...entry, enabled: true, type: 'constant', keys: [], comment: skillCommentB_ACU }
+      : entry));
+    mockSetLorebookEntries.mockClear();
+    mockSetLorebookEntries.mockImplementationOnce(async (bookName: string, patches: any[]) => {
+      const patchByUid = new Map((patches || []).map(patch => [String(patch.uid), patch]));
+      const entries = mockEntriesByBook.get(bookName) || [];
+      mockEntriesByBook.set(bookName, entries.map(entry => {
+        const patch = patchByUid.get(String(entry.uid));
+        return patch ? { ...entry, ...patch } : entry;
+      }));
+      // 写入落盘后新轮递增运行态代次，使旧轮后续 isCurrent() 返回 false
+      resetAgentWorldbookRuntime_ACU();
+    });
+
+    await expect(writeFinalGenerationGreenlights_ACU([
+      { bookName: '角色A世界书', uid: 1 },
+      { bookName: '角色A世界书', uid: 2 },
+    ])).resolves.toBe(false);
+
+    expect(mockSetLorebookEntries).toHaveBeenCalledTimes(2);
+    expect(mockSetLorebookEntries.mock.calls[0][1]).toEqual([
+      { uid: 1, enabled: true, type: 'constant' },
+      { uid: 2, keys: ['钥匙B'] },
+    ]);
+    // 回滚只恢复本次 patch 改过的字段，不覆盖其他键
+    expect(mockSetLorebookEntries.mock.calls[1]).toEqual([
+      '角色A世界书',
+      [
+        { uid: 1, enabled: false, type: 'selective' },
+        { uid: 2, keys: [] },
+      ],
+    ]);
+    const entries = mockEntriesByBook.get('角色A世界书') || [];
+    expect(entries.find(entry => entry.uid === 1)).toMatchObject({ enabled: false, type: 'selective', keys: ['钥匙A'] });
+    expect(entries.find(entry => entry.uid === 2)).toMatchObject({ enabled: true, type: 'constant', keys: [] });
+  });
+
+  it('M3：正文绿灯写入落盘后被 assertCurrent 判定取代时回滚本次补丁并重抛原错误', async () => {
+    mockEntriesByBook.set('角色A世界书', [
+      { uid: 1, enabled: true, keys: ['钥匙A'], type: 'selective', comment: skillComment_ACU, content: '内容A' },
+    ]);
+    await takeoverWorldbookGreenlights_ACU();
+    mockSetLorebookEntries.mockClear();
+    let superseded = false;
+    mockSetLorebookEntries.mockImplementationOnce(async (bookName: string, patches: any[]) => {
+      const patchByUid = new Map((patches || []).map(patch => [String(patch.uid), patch]));
+      const entries = mockEntriesByBook.get(bookName) || [];
+      mockEntriesByBook.set(bookName, entries.map(entry => {
+        const patch = patchByUid.get(String(entry.uid));
+        return patch ? { ...entry, ...patch } : entry;
+      }));
+      superseded = true;
+    });
+
+    await expect(writeFinalGenerationGreenlights_ACU(
+      [{ bookName: '角色A世界书', uid: 1 }],
+      { assertCurrent: () => { if (superseded) throw new Error('StandaloneAgentAttemptSuperseded'); } },
+    )).rejects.toThrow('StandaloneAgentAttemptSuperseded');
+
+    expect(mockSetLorebookEntries).toHaveBeenCalledTimes(2);
+    expect(mockSetLorebookEntries.mock.calls[1][1]).toEqual([
+      { uid: 1, enabled: false, type: 'selective' },
+    ]);
+    expect(mockEntriesByBook.get('角色A世界书')?.find(entry => entry.uid === 1)).toMatchObject({
+      enabled: false,
+      type: 'selective',
+      keys: ['钥匙A'],
+    });
+  });
+
   it('快照仍 pending 时拒绝完整选择且不写条目', async () => {
     await takeoverWorldbookGreenlights_ACU();
     mockStateSnapshot.current.books['角色A世界书'][0].takeoverStatus = 'pending';

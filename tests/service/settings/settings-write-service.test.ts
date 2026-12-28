@@ -93,6 +93,8 @@ describe('resetAllPromptsToDefault_ACU', () => {
     // 回滚：保持导入前自定义值
     expect(mockSettings.charCardPrompt).toEqual([{ role: 'USER', content: 'custom-prompt', mainSlot: 'A' }]);
     expect(mockSettings.mergeSummaryPrompt).toBe('custom-merge-prompt');
+    // 写门禁阻断发生在持久化之前，不应触发二次保存
+    expect(mockSaveSettings).toHaveBeenCalledTimes(1);
   });
 
   it('save:false 时只改内存不调用 saveSettings', () => {
@@ -139,6 +141,67 @@ describe('resetMergeSummaryPrompt_ACU', () => {
 
     expect(result.ok).toBe(false);
     expect(result.code).toBe('save_failed');
+    expect(mockSettings.mergeSummaryPrompt).toBe('custom-merge-prompt');
+    // 未携带持久化写入证据的失败（未真实写回）不触发二次保存
+    expect(mockSaveSettings).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('withSettingsWrite_ACU 失败回滚的持久化恢复', () => {
+  it('已发生持久化写入后失败（带 persistence/writeSeq）时用恢复后的旧值再保存一次', () => {
+    let valueSeenBySecondSave: unknown;
+    mockSaveSettings
+      .mockReturnValueOnce({
+        saved: false,
+        storageType: 'tavern',
+        code: 'storage_error',
+        error: '酒馆设置保存调用失败，本次修改未写入磁盘。',
+        persistence: 'unsaved',
+        writeSeq: 3,
+      })
+      .mockImplementationOnce(() => {
+        valueSeenBySecondSave = mockSettings.mergeSummaryPrompt;
+        return { saved: true, storageType: 'tavern', persistence: 'pending', writeSeq: 4 };
+      });
+
+    const result = resetMergeSummaryPrompt_ACU();
+
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('save_failed');
+    expect(result.message).toBe('酒馆设置保存调用失败，本次修改未写入磁盘。');
+    expect(result.saveResult).toMatchObject({ saved: false, persistence: 'unsaved', writeSeq: 3 });
+    expect(mockSaveSettings).toHaveBeenCalledTimes(2);
+    // 二次保存发生在内存恢复之后，写回的是旧值
+    expect(mockSettings.mergeSummaryPrompt).toBe('custom-merge-prompt');
+    expect(valueSeenBySecondSave).toBe('custom-merge-prompt');
+  });
+
+  it('二次保存仍失败时仍返回本次写入失败（code 映射不变）', () => {
+    mockSaveSettings
+      .mockReturnValueOnce({ saved: false, storageType: 'tavern', code: 'storage_error', persistence: 'unsaved', writeSeq: 3 })
+      .mockReturnValueOnce({ saved: false, storageType: 'tavern', code: 'storage_error', error: '仍然失败', persistence: 'unsaved', writeSeq: 4 });
+
+    const result = resetMergeSummaryPrompt_ACU();
+
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('save_failed');
+    expect(mockSettings.mergeSummaryPrompt).toBe('custom-merge-prompt');
+    expect(mockSaveSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it('写门禁 server_conflict 阻断不触发二次保存', () => {
+    mockSaveSettings.mockReturnValueOnce({
+      saved: false,
+      storageType: 'memory',
+      code: 'server_conflict',
+      error: '服务器已存在配置',
+    });
+
+    const result = resetMergeSummaryPrompt_ACU();
+
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('save_failed');
+    expect(mockSaveSettings).toHaveBeenCalledTimes(1);
     expect(mockSettings.mergeSummaryPrompt).toBe('custom-merge-prompt');
   });
 });

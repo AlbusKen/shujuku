@@ -694,6 +694,7 @@ async function runAgentDecisionShard_ACU(params: {
   contextSettings: ReturnType<typeof normalizeAgentContextSettings_ACU>;
   presetName: string;
   maxAiAttempts: number;
+  signal?: AbortSignal | null;
 }): Promise<AgentDecisionShardResult_ACU> {
   const requestContext = params.sharedContext.requestContext as import('../runtime/plot-runtime/plot-request-context').PlotRequestContext_ACU | undefined;
   requestContext?.assertCurrent();
@@ -714,11 +715,19 @@ async function runAgentDecisionShard_ACU(params: {
   let lastError: unknown = null;
   let lastErrorMessage = '';
   for (let attempt = 1; attempt <= params.maxAiAttempts; attempt++) {
+    if (params.signal?.aborted) {
+      failureReason = 'agent_request_error';
+      const abortError = new Error('The operation was aborted.');
+      abortError.name = 'AbortError';
+      lastError = abortError;
+      lastErrorMessage = abortError.message;
+      break;
+    }
     try {
       requestContext?.assertCurrent();
       rawResponse = requestContext
         ? await requestContext.callApi(messages, params.presetName)
-        : await callAIWithPreset_ACU(messages, params.presetName);
+        : await callAIWithPreset_ACU(messages, params.presetName, undefined, params.signal ?? null);
       requestContext?.assertCurrent();
     } catch (error: any) {
       requestContext?.assertCurrent();
@@ -726,7 +735,15 @@ async function runAgentDecisionShard_ACU(params: {
       lastError = error;
       lastErrorMessage = String(error?.message || error || 'unknown');
       const retryable = isRetryableAiRequestError_ACU(error);
-      logWarn_ACU(`[Agent决策] 分片 ${params.shard.index + 1}/${params.shardCount} 第 ${attempt}/${params.maxAiAttempts} 次请求失败；${retryable ? '允许重试' : '不可重试'}；候选 ${params.shard.summaries.length} 条：${lastErrorMessage}`);
+      const aborted = params.signal?.aborted === true;
+      logWarn_ACU(`[Agent决策] 分片 ${params.shard.index + 1}/${params.shardCount} 第 ${attempt}/${params.maxAiAttempts} 次请求失败；${aborted ? '已中止' : (retryable ? '允许重试' : '不可重试')}；候选 ${params.shard.summaries.length} 条：${lastErrorMessage}`);
+      if (aborted) {
+        // 外部中止优先于错误分类：即使宿主/超时错误本身可重试，也立即停止并把 cause 归一为 AbortError。
+        const abortError = new Error(lastErrorMessage || 'The operation was aborted.');
+        abortError.name = 'AbortError';
+        lastError = abortError;
+        break;
+      }
       if (!retryable) break;
       continue;
     }
@@ -766,6 +783,7 @@ export async function runAgentDecisionForPlot_ACU(params: {
   enabledTasks: any[];
   requireTaskPlan?: boolean;
   requireCompleteDecision?: boolean;
+  signal?: AbortSignal | null;
 }): Promise<AgentDecisionResult_ACU> {
   const originalTasks = Array.isArray(params.enabledTasks) ? params.enabledTasks : [];
   const requestContext = params.sharedContext.requestContext as import('../runtime/plot-runtime/plot-request-context').PlotRequestContext_ACU | undefined;
@@ -813,6 +831,7 @@ export async function runAgentDecisionForPlot_ACU(params: {
       contextSettings,
       presetName,
       maxAiAttempts,
+      signal: params.signal,
     })));
     requestContext?.assertCurrent();
     if (requestContext || params.requireCompleteDecision) {

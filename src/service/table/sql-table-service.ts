@@ -1881,23 +1881,38 @@ export class SqlTableService implements ITableStorageProvider {
   /**
    * 执行 SQL 变更语句（INSERT/UPDATE/DELETE）
    * 执行后自动同步到 JSON 视图
+   *
+   * 无参数绑定时按分号拆分、逐条重绑定，并以 runBatch 显式事务原子执行：
+   * 任一条失败整体 ROLLBACK，且不把部分修改发布到 canonical JSON 视图；
+   * 带参数绑定时保持单语句语义（参数绑定只针对单条语句）。
    */
   executeMutation(sql: string, params?: (string | number | null)[]): SqlMutationResult {
     this._ensureInitialized();
     this._ensureTablesFromTemplate();
     try {
-      // 对 SQL 做规范化：结构字符兼容化 + 受约束字段值规范化
-      const normalizedSql = normalizeStatementValues(normalizeSqlStructure(sql));
-      const runtimeSql = rebindSqlMutationIdentifiers_ACU(
-        [normalizedSql],
-        (this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU,
-      )[0];
-      const result = this.engine.run(runtimeSql, params);
+      const canonicalData = (this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU;
+      if (params !== undefined) {
+        // 对 SQL 做规范化：结构字符兼容化 + 受约束字段值规范化；带参数时保持单语句语义。
+        const normalizedSql = normalizeStatementValues(normalizeSqlStructure(sql));
+        const runtimeSql = rebindSqlMutationIdentifiers_ACU([normalizedSql], canonicalData)[0];
+        const result = this.engine.run(runtimeSql, params);
+        this._syncToJson();
+        return { changes: result.changes, errors: [] };
+      }
+
+      // 无参数：按现有拆分/规范化逻辑拆成多条语句并逐条重绑定，整批走显式事务。
+      const normalizedStatements = normalizeSqlStatementsForRuntimeLog_ACU(sql);
+      if (normalizedStatements.length === 0) {
+        return { changes: 0, errors: [] };
+      }
+      const runtimeStatements = rebindSqlMutationIdentifiers_ACU(normalizedStatements, canonicalData);
+      const result = this.engine.runBatch(runtimeStatements);
+      // 只有整批提交成功才发布到 canonical JSON 视图。
       this._syncToJson();
-      return { changes: result.changes, errors: [] };
+      return { changes: result.totalChanges, errors: [] };
     } catch (e: any) {
-      // 同步 JSON 视图避免 SQLite/JSON 状态分裂
-      this._syncToJson();
+      // 失败时事务已回滚（单条语句同样原子回滚）；不调用 _syncToJson()，
+      // 避免把部分修改发布到 canonical JSON 视图。
       return { changes: 0, errors: [e?.message || String(e)] };
     }
   }

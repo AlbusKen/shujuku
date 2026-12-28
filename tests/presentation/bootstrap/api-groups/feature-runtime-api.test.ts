@@ -95,9 +95,11 @@ describe('AutoCardUpdaterAPI 格林推演 / 智能续写 / 功能开关', () => 
     expect(h.cont.stopGeneration).toHaveBeenCalledOnce();
   });
 
-  it('功能开关按仪表盘缺省语义读取，写入时保存并通知气泡/桌宠刷新，非法键值拒绝', () => {
+  it('功能开关按独立模块权威源推断读取（全新安装默认值），写入时保存并通知气泡/桌宠刷新，非法键值拒绝', () => {
     const features = createFeatureRuntimeApi_ACU().features;
-    expect(features.getAll()).toMatchObject({ desktopPetEnabled: true, silentModeEnabled: false, worldSimulationPageEnabled: false, continuationPageEnabled: true });
+    // M1 后页面/功能开关读取唯权威源 independentModules；全新安装未迁移时按默认推断：
+    // 仅桌宠默认开启，续写/世界推演/外部导入默认关闭。
+    expect(features.getAll()).toMatchObject({ desktopPetEnabled: true, silentModeEnabled: false, worldSimulationPageEnabled: false, continuationPageEnabled: false, externalImportPageEnabled: false });
     expect(features.set('desktopPetEnabled', false).desktopPetEnabled).toBe(false);
     expect(h.settings.desktopPetEnabled).toBe(false);
     expect(h.saveSettings).toHaveBeenCalledOnce();

@@ -1170,7 +1170,8 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
   const allowedKeySet = buildAllowedFinalGreenlightKeySet_ACU(normalizedGreenlights, snapshotUidSetByBook);
   if (allowedKeySet.size !== normalizedGreenlights.length) return false;
 
-  const buildPatch = (bookName: string, entry: Record<string, any>): Record<string, any> | null => {
+  type GreenlightPatchPair_ACU = { patch: Record<string, any>; restore: Record<string, any> };
+  const buildPatch = (bookName: string, entry: Record<string, any>): GreenlightPatchPair_ACU | null => {
     if (!hasValidWorldbookUid_ACU(entry?.uid)) return null;
     const isAllowed = allowedKeySet.has(buildFinalGreenlightKey_ACU(bookName, entry.uid));
     if (isAllowed) {
@@ -1182,17 +1183,29 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
         && !!snapshotEntry?.commentHash
         && doesTakeoverSnapshotCommentHashMatch_ACU(snapshotEntry.commentHash, String(entry?.comment || ''));
       if (isFinalGenerationBlueLightEntry_ACU(entry) && !shouldRestoreLegacyClearedKeys) return null;
-      return {
-        uid: entry.uid,
-        ...(isFinalGenerationBlueLightEntry_ACU(entry) ? {} : { enabled: true, type: 'constant' }),
-        ...(shouldRestoreLegacyClearedKeys ? { keys: [...previousKeys] } : {}),
-      };
+      const patch: Record<string, any> = { uid: entry.uid };
+      const restore: Record<string, any> = { uid: entry.uid };
+      if (!isFinalGenerationBlueLightEntry_ACU(entry)) {
+        patch.enabled = true;
+        patch.type = 'constant';
+        // 记录本次 patch 将覆盖的字段原值，供被取代/失败时在持锁期间只回滚这些键。
+        restore.enabled = entry.enabled;
+        restore.type = entry.type;
+      }
+      if (shouldRestoreLegacyClearedKeys) {
+        patch.keys = [...previousKeys];
+        restore.keys = Array.isArray(entry.keys) ? [...entry.keys] : entry.keys;
+      }
+      return { patch, restore };
     }
     if (entry.enabled === false) return null;
-    return { uid: entry.uid, enabled: false };
+    return {
+      patch: { uid: entry.uid, enabled: false },
+      restore: { uid: entry.uid, enabled: entry.enabled },
+    };
   };
 
-  const patchesByBook = new Map<string, Record<string, any>[]>();
+  const patchesByBook = new Map<string, { patches: Record<string, any>[]; restores: Record<string, any>[] }>();
   for (const [bookName, uidSet] of snapshotUidSetByBook) {
     if (!isCurrent()) return false;
     const selected = normalizedGreenlights.filter(ref => ref.bookName === bookName);
@@ -1214,19 +1227,76 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
         || hasUnsupportedTakeoverMetaBlock_ACU(entry.comment)
         || !doesTakeoverSnapshotCommentHashMatch_ACU(snapshotEntry.commentHash, String(entry.comment || ''));
     })) return false;
-    const patches = controlledEntries.map(entry => buildPatch(bookName, entry)).filter(Boolean) as Record<string, any>[];
-    if (patches.length > 0) patchesByBook.set(bookName, patches);
+    const patchPairs = controlledEntries.map(entry => buildPatch(bookName, entry)).filter(Boolean) as GreenlightPatchPair_ACU[];
+    if (patchPairs.length > 0) {
+      patchesByBook.set(bookName, {
+        patches: patchPairs.map(pair => pair.patch),
+        restores: patchPairs.map(pair => pair.restore),
+      });
+    }
   }
-  for (const [bookName, patches] of patchesByBook) {
-    if (!isCurrent()) return false;
-    await setLorebookEntriesRequired_ACU(bookName, patches);
-    if (!isCurrent()) return false;
-    const confirmed = new Map((await getLorebookEntriesRequired_ACU(bookName)).map(entry => [String(entry?.uid), entry]));
-    if (!isCurrent()) return false;
-    if (patches.some(patch => Object.entries(patch).some(([key, value]) =>
-      key !== 'uid' && JSON.stringify(confirmed.get(String(patch.uid))?.[key]) !== JSON.stringify(value)))) return false;
+
+  // 已开始写盘后若本轮被取代（或写入抛错），必须在持锁期间回滚本次已落盘的字段：
+  // 仅恢复本次 patch 改动过的键，不得覆盖其他轮内容；回滚失败只记日志，不掩盖原始错误。
+  const appliedRollbacks: Array<{ bookName: string; restores: Record<string, any>[] }> = [];
+  const rollbackAppliedPatches = async (): Promise<void> => {
+    while (appliedRollbacks.length > 0) {
+      const applied = appliedRollbacks.pop()!;
+      if (applied.restores.length === 0) continue;
+      try {
+        await setLorebookEntriesRequired_ACU(applied.bookName, applied.restores);
+      } catch (rollbackError) {
+        logWarn_ACU(`[Agent世界书] 正文绿灯写入被取代后回滚本次补丁失败（保持原错误返回）：${applied.bookName}`, rollbackError);
+      }
+    }
+  };
+  const isCurrentOrRollback = async (): Promise<boolean> => {
+    try {
+      const current = isCurrent();
+      if (!current) await rollbackAppliedPatches();
+      return current;
+    } catch (error) {
+      await rollbackAppliedPatches();
+      throw error;
+    }
+  };
+  const rethrowAfterRollbackIfStale = async (error: unknown): Promise<never> => {
+    // 只有本轮已被取代（isCurrent 返回 false 或 assertCurrent 抛错）才回滚；
+    // 未被取代的普通宿主写入失败仍交给上层 recoverAgentWorldbookAfterFailure 按持久快照恢复。
+    let stale = false;
+    try {
+      stale = !isCurrent();
+    } catch {
+      stale = true;
+    }
+    if (stale) await rollbackAppliedPatches();
+    throw error;
+  };
+  for (const [bookName, plan] of patchesByBook) {
+    if (!await isCurrentOrRollback()) return false;
+    // 先登记本次书级回滚计划再写盘：读取确认或写入中途抛错时才能只回滚本次已落盘内容。
+    appliedRollbacks.push({ bookName, restores: plan.restores });
+    try {
+      await setLorebookEntriesRequired_ACU(bookName, plan.patches);
+    } catch (error) {
+      await rethrowAfterRollbackIfStale(error);
+    }
+    if (!await isCurrentOrRollback()) return false;
+    let confirmedEntries: any[] = [];
+    try {
+      confirmedEntries = await getLorebookEntriesRequired_ACU(bookName);
+    } catch (error) {
+      await rethrowAfterRollbackIfStale(error);
+    }
+    const confirmed = new Map((confirmedEntries || []).map(entry => [String(entry?.uid), entry]));
+    if (!await isCurrentOrRollback()) return false;
+    if (plan.patches.some(patch => Object.entries(patch).some(([key, value]) =>
+      key !== 'uid' && JSON.stringify(confirmed.get(String(patch.uid))?.[key]) !== JSON.stringify(value)))) {
+      await rollbackAppliedPatches();
+      return false;
+    }
   }
-  return isCurrent();
+  return isCurrentOrRollback();
 }
 
 export async function readFinalGenerationGreenlights_ACU(): Promise<AgentWorldbookFinalGreenlightRef_ACU[]> {

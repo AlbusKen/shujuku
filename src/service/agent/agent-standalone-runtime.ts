@@ -167,6 +167,17 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
     assertScopeCurrent();
   };
 
+  const buildSupersededResult = (): StandaloneAgentDecisionResult_ACU => {
+    logWarn_ACU('[Agent独立运行] 旧轮决策已被新轮取代，跳过延迟恢复以避免覆盖新轮绿灯。');
+    return {
+      status: 'fallback',
+      greenlightCount: 0,
+      greenlights: [],
+      reason: 'superseded',
+      error: '旧轮 Agent 决策已被新轮取代。',
+    };
+  };
+
   const recoverToFallback = async (
     error: unknown,
     reason: string,
@@ -223,6 +234,11 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
       );
     }
 
+    // 旧轮在等待可用性检查期间可能已被新轮取代；此时绝不能清空新轮已应用的 pending 绿灯。
+    if (!isLatestAttempt()) {
+      return buildSupersededResult();
+    }
+
     _set_pendingFinalGenerationGreenlights_ACU([]);
 
     const basePlotSettings = settings_ACU?.plotSettings && typeof settings_ACU.plotSettings === 'object'
@@ -249,6 +265,7 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
       enabledTasks: [],
       requireTaskPlan: false,
       requireCompleteDecision: true,
+      signal: options.signal,
     });
 
     if (options.signal?.aborted) {
@@ -279,13 +296,7 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
     }
 
     if (!isLatestAttempt()) {
-      return {
-        status: 'fallback',
-        greenlightCount: 0,
-        greenlights: [],
-        reason: 'superseded',
-        error: '旧轮 Agent 决策已被新轮取代。',
-      };
+      return buildSupersededResult();
     }
 
     const greenlights = [...decision.finalGenerationGreenlights];

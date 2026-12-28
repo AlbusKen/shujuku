@@ -12,7 +12,7 @@ import { ensureNoActiveProvisionalBridgeForCurrentScope_ACU } from './manual-cat
 import { isAppendedOperationsWriteRejection_ACU, isCompatReadonlyWriteRejection_ACU } from './storage-frame-v2-replay';
 import type { ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-persist';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU, TableCheckpointV2_ACU, TableMutationOperationV2_ACU, TableMutationSourceV2_ACU, TableWriteConflictUnitV2_ACU } from './storage-frame-v2-types';
-import { buildSqlSheetBatchOperations_ACU, rebindSqlMutationIdentifiers_ACU } from './sql-table-service';
+import { buildSqlSheetBatchOperations_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU } from './sql-table-service';
 import {
   extractPendingSheetKeysFromWriteSet_ACU,
   markRuntimeOnlyPendingSheets_ACU,
@@ -510,9 +510,26 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
     const provider = await ensureStorageProviderReady_ACU();
     assertExpectedCommitScope_ACU(options, 'SQL 应用前');
     const runtimeData = (workingData || currentJsonTableData_ACU) as TableDataObject_ACU | null;
-    const runtimeSql = runtimeData
-      ? rebindSqlMutationIdentifiers_ACU([options.sql], runtimeData)[0]
-      : options.sql;
+    // 带参数绑定时保持单语句语义；无参数的多语句逐条重绑定，避免把整段 SQL 当成
+    // 单条语句做列重绑（跨表引用会误判为同一条语句的关联表而拒绝）。
+    let runtimeStatements: string[];
+    if (options.params !== undefined) {
+      runtimeStatements = [
+        runtimeData
+          ? rebindSqlMutationIdentifiers_ACU([options.sql], runtimeData)[0]
+          : options.sql,
+      ];
+    } else {
+      const normalizedStatements = normalizeSqlStatementsForRuntimeLog_ACU(options.sql);
+      runtimeStatements = normalizedStatements.length > 1
+        ? (runtimeData
+          ? rebindSqlMutationIdentifiers_ACU(normalizedStatements, runtimeData)
+          : normalizedStatements)
+        : [runtimeData
+          ? rebindSqlMutationIdentifiers_ACU([options.sql], runtimeData)[0]
+          : options.sql];
+    }
+    const runtimeSql = runtimeStatements.length > 1 ? runtimeStatements.join(';\n') : runtimeStatements[0];
     const mutationResult = provider.executeMutation(runtimeSql, options.params);
     if (mutationResult.errors?.length) {
       return { success: false, error: mutationResult.errors.join(', '), mutationResult };
@@ -526,7 +543,7 @@ export async function runSqliteRuntimeMutationCommit_ACU<T>(
       return { success: false, error: validationError, mutationResult, tableData: tableData as TableDataObject_ACU };
     }
     const runtimeOperations = options.operations ? undefined : buildSqlSheetBatchOperations_ACU(
-      [runtimeSql],
+      runtimeStatements,
       tableData as TableDataObject_ACU,
       {
         params: normalizeSqlBindParams_ACU(options.params),
