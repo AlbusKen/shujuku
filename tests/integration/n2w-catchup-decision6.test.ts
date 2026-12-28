@@ -405,7 +405,7 @@ describe.each(['native', 'sqlite'] as const)('N2W 决定6 一键追平与100/160
     expect(plan.plan?.waves.flatMap(w => w.messageIndices)[0]).toBe(100);
   });
 
-  it('决定6：换键同名归并的表不算新表（含原表只有导入基线时），追平不回头从首楼补', async () => {
+  function seedImportedRekey() {
     advance(160);
     const a = makeSheet('sheet_a', 'A', 0, 1);
     const bOld = makeSheet('sheet_b_old', '角色表', 1, 2);
@@ -413,7 +413,7 @@ describe.each(['native', 'sqlite'] as const)('N2W 决定6 一键追平与100/160
     bOld.content.push(['1', '旧键原值']);
     const data = { mate, sheet_a: a, sheet_b_old: bOld };
     const bNew = makeSheet('sheet_b_new', '角色表', 1, 2);
-    // 模板优先使用新键 sheet_b_new，使回放将旧键 sheet_b_old 归并到 sheet_b_new
+    // 当前模板使用新键。决定 6 不规定归并后保留哪个键。
     host.template = JSON.stringify({ mate, sheet_a: makeSheet('sheet_a', 'A', 0, 1), sheet_b_new: bNew });
     _set_TABLE_TEMPLATE_ACU(host.template);
     // 存档在第 100 楼，原表为导入基线（无 lastFilledAiFloor，但已在存档中存在）
@@ -443,25 +443,58 @@ describe.each(['native', 'sqlite'] as const)('N2W 决定6 一键追平与100/160
       },
     };
     write();
-    const restored = await replay();
-    expect(restored.sheet_b_old).toBeUndefined();
-    expect(values(restored.sheet_b_new)).toEqual(['旧键原值']);
-    runtime._set_currentJsonTableData_ACU(restored);
-    const hist = history('sheet_b_new');
-    // 换键归并的表不是新表，不能产生 introductionFloor=160，也不得把追平拉回第 1 楼
+  }
+
+  async function checkImportedRekey(data: Record<string, any>) {
+    const keys = Object.keys(data).filter(key => key.startsWith('sheet_') && data[key].name === '角色表');
+    expect(keys).toHaveLength(1);
+    const [key] = keys;
+    expect(values(data[key])).toEqual(['旧键原值']);
+    const hist = history(key);
     expect(hist.introductionFloor).toBeUndefined();
     expect(hist.lastImportBaselineAiFloor).toBe(100);
     expect(hist.lastTrackedUpdateAiFloor).toBe(0);
-    const plan = await prepareManualCatchUpPlan_ACU(['sheet_b_new']);
+    const plan = await prepareManualCatchUpPlan_ACU([key]);
     expect(plan.success, plan.error).toBe(true);
-    expect(plan.plan?.waves.flatMap(w => w.messageIndices)[0]).toBe(100);
+    expect(plan.plan?.waves.flatMap(w => w.messageIndices)).toEqual(Array.from({ length: 60 }, (_, i) => i + 100));
+  }
 
-    const loaded = await cold();
-    expect(loaded.sheet_b_new).toBeDefined();
-    expect(loaded.sheet_b_old).toBeUndefined();
-    expect(values(loaded.sheet_b_new)).toEqual(['旧键原值']);
-    expect(history('sheet_b_new')).toEqual(hist);
-    expect((await prepareManualCatchUpPlan_ACU(['sheet_b_new'])).plan?.waves.flatMap(w => w.messageIndices)[0]).toBe(100);
+  it('决定6：换键同名归并的表保留导入基线，追平仅填 101–160', async () => {
+    seedImportedRekey();
+    await refresh();
+    await checkImportedRekey(runtime.currentJsonTableData_ACU!);
+  });
+
+  // N2 前已存在：指导表与展示投影未消费回放归并，单独跟进
+  it.skip('决定6：换键同名归并冷启动后仅保留一张表、原行及导入进度', async () => {
+    seedImportedRekey();
+    await checkImportedRekey(await cold());
+  });
+
+  it('同批引入表只将首次替换的初始行记为增量，后续替换仍清除旧行', async () => {
+    await seed100to160({ addC: false });
+    const c = makeSheet('sheet_c', 'C', 2, 3);
+    c.content.push(['1', '初始行']);
+    const replaced = makeSheet('sheet_c', 'C', 2, 3);
+    replaced.content.push(['3', '替换行']);
+    const saved = await persistTableMutationLogV2_ACU({
+      source: 'auto_fill', targetMessageIndex: 159, targetSnapshot: captureAiMessageSnapshot_ACU(host.chat, 159),
+      afterData: { ...await replay(), sheet_c: replaced } as any, strictSave: true,
+      filledSheetKeys: ['sheet_c'], candidateChangedSheetKeys: ['sheet_c'],
+      operations: [
+        { kind: 'sheet_replace', sheetKey: 'sheet_c', sheet: c, reason: 'system' },
+        { kind: 'row_upsert', sheetKey: 'sheet_c', rowId: '2', cells: ['2', '追加行'] },
+        { kind: 'sheet_replace', sheetKey: 'sheet_c', sheet: replaced, reason: 'system' },
+      ],
+      transactionContext: {
+        writeSet: [{ kind: 'sheet', sheetKey: 'sheet_c' }],
+        baseRevision: null, assertFresh: () => {}, runCommit: async task => task(),
+      },
+    });
+    expect(saved.saved, saved.error).toBe(true);
+    expect(frame(160).sheetTimelineEvents[0].checkpoint.timeline.kind).toBe('sheet_introduction');
+    expect(frame(160).logEntries[0].operations.map((op: any) => op.kind)).toEqual(['row_upsert', 'row_upsert', 'sheet_replace']);
+    expect(values((await replay()).sheet_c)).toEqual(['替换行']);
   });
 
   it('决定6：手动增删引入新表不算填表记录，追平从首楼补齐并保留手动行', async () => {

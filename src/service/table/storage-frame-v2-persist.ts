@@ -4631,20 +4631,18 @@ async function persistTableMutationLogV2Core_ACU(
             && (historyEvidence.status === 'present' || historyEvidence.status === 'may_exist')
             ? 'sheet_reveal' as const
             : 'sheet_introduction' as const;
-          // 手动首次建表时，结构已经由本次锚点提供。整表替换会在追平后把加入层前
-          // 补出的行全部清空；这里只把新表的初始行记成增量，已有表的替换语义不变。
-          if (timelineKind === 'sheet_introduction' && options.source === 'manual_crud') {
-            const index = operations.findIndex(op => op.kind === 'sheet_replace' && op.sheetKey === sheetKey);
+          // 引入锚点已提供结构。若该表的首个操作就是整表替换，只记初始行，
+          // 避免回放时清除后来补到加入层之前的行。同批后续替换仍按整表覆盖。
+          if (timelineKind === 'sheet_introduction') {
+            const index = operations.findIndex(op => 'sheetKey' in op && op.sheetKey === sheetKey);
             const initial = operations[index];
-            if (initial?.kind === 'sheet_replace' && initial.sheet.content.length > 1
-              && operations.filter(op => 'sheetKey' in op && op.sheetKey === sheetKey).length === 1) {
+            if (initial?.kind === 'sheet_replace') {
               const rows = initial.sheet.content.slice(1).map(cells => ({
                 kind: 'row_upsert' as const, sheetKey, rowId: String(cells[0]), cells,
               }));
               operations.splice(index, 1, ...rows);
             }
           }
-
           // timeline 决定回放时该表在本楼何时进入 state：必须早于本次追加的增量，且不得早于同楼已有事件。
           introduced.push({
             ...sheetCheckpointResult.checkpoint,
