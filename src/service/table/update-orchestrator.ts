@@ -710,7 +710,6 @@ export interface ManualCatchUpPlanningResult_ACU {
     success: boolean;
     error?: string;
     plan?: ManualCatchUpPlan_ACU;
-    unfilledIntroductions?: ReadonlySet<string>;
 }
 
 type SettleStagedBoundaryResult_ACU =
@@ -3524,7 +3523,7 @@ async function processGroupedRuntimeChunkCore_ACU(
         respectGlobalStop?: boolean;
         /** 手动追平 run 专用标记：执行阶段再次发生 migration 视为 topology drift 并中止。 */
         manualCatchUpRun?: boolean;
-        unfilledIntroductions?: ReadonlySet<string>;
+        plannedCatchUpSheetKeys?: ReadonlySet<string>;
         /** 提交模式：stage_only 只更新 run 级 staging overlay，不写聊天 V2 frame。 */
         commitMode?: 'persist_v2' | 'stage_only';
         stagingSession?: TableFillStagingSession_ACU;
@@ -3881,9 +3880,9 @@ async function processGroupedRuntimeChunkCore_ACU(
                         templateForLookup || schedulingIdentitySnapshot,
                         mergedBatchData,
                         { collectUnmatchedTarget: allowHistoricalMissingTableSkip },
-                        (isManualRefillPath || options.unfilledIntroductions?.size) && isHistoricalBoundedSqlBucket && schedulingIdentitySnapshot
+                        (isManualRefillPath || options.plannedCatchUpSheetKeys?.size) && isHistoricalBoundedSqlBucket && schedulingIdentitySnapshot
                             ? { sheets: schedulingIdentitySnapshot,
-                                eligible: options.unfilledIntroductions,
+                                eligible: options.plannedCatchUpSheetKeys,
                                 correctionIndex: admission?.targetMessageIndex ?? (refillCandidate || options.manualCatchUpRun ? writeIndex : undefined),
                             } : undefined,
                     );
@@ -5348,7 +5347,6 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
     const effectiveAiMessageIndices = collectEffectiveAiMessageIndices_ACU(chat);
     const isolationKey = getCurrentIsolationKey_ACU();
     const progress: NewColumnProgress_ACU = {};
-    const unfilledIntroductions = new Set<string>();
     const inputs = selectedSheetKeys.map(sheetKey => {
         const sheet = runtimeTableData?.[sheetKey] || templateData[sheetKey] || {};
         const history = resolveTableHistoryStateFromChat_ACU(chat, {
@@ -5361,13 +5359,10 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
         const updateConfig = sheet.updateConfig || {};
         const groupId = Number.isFinite(updateConfig.groupId) ? Math.trunc(updateConfig.groupId) : -1;
         const preset = resolveTableApiPresetOverride_ACU(sheet.name) || String(settings_ACU.tableApiPreset || '').trim();
-        // 仅追平忽略加入基线。起点和补表资格取自本表同一次历史解析。
-        let lastCompletedAiFloor = history.lastCompletedAiFloor;
-        if (history.introductionFloor) {
-            lastCompletedAiFloor = history.lastTrackedUpdateAiFloor;
-            // 加入层之前的空响应只推进进度，续跑仍需给尚无结构的历史批次提供表头。
-            if (lastCompletedAiFloor < history.introductionFloor) unfilledIntroductions.add(sheetKey);
-        }
+        // 追平只忽略加入基线，真实导入仍从已有进度之后开始。
+        const lastCompletedAiFloor = history.introductionFloor
+            ? history.lastTrackedUpdateAiFloor
+            : history.lastCompletedAiFloor;
         return {
             sheetKey,
             lastCompletedAiFloor,
@@ -5397,7 +5392,7 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
         }
         plan.waves.unshift(...additions.waves);
     }
-    return { success: true, plan, unfilledIntroductions };
+    return { success: true, plan };
 }
 
 /**
@@ -5879,7 +5874,6 @@ export async function orchestrateManualCatchUp_ACU(
     const normalPlan = (input: ManualCatchUpPlan_ACU) => columnWaves.length
         ? { ...input, waves: input.waves.filter(wave => !wave.newColumnBatch) } : input;
     let plan = normalPlan(planningResult.plan);
-    let unfilledIntroductions = planningResult.unfilledIntroductions;
     let selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
     const confirmedBaselinePlan = options.confirmedPlan && columnWaves.length
         ? { ...options.confirmedPlan, waves: options.confirmedPlan.waves.filter(w => !w.newColumnBatch) }
@@ -6420,7 +6414,6 @@ export async function orchestrateManualCatchUp_ACU(
                 };
             }
             plan = normalPlan(replannedResult.plan);
-            unfilledIntroductions = replannedResult.unfilledIntroductions;
             selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
             if (!catchUpPlanMatchesConfirmedScope_ACU(confirmedBaselinePlan, plan)) {
                 return {
@@ -6781,6 +6774,8 @@ export async function orchestrateManualCatchUp_ACU(
                 };
             }
             const wave = plan.waves[waveIndex];
+            // 本轮已按各表进度选定待填楼层。历史基底缺表（如当时隐藏）时只补这些表的结构。
+            const plannedCatchUpSheetKeys = new Set(wave.sheetKeys);
             const chunks = [...groupChunks(wave.groups)];
             for (const { segment, groupChunk } of waveSegments[waveIndex].flatMap(segment =>
                 chunks.map(groupChunk => ({ segment, groupChunk })),
@@ -6812,7 +6807,7 @@ export async function orchestrateManualCatchUp_ACU(
                     abortController: options.abortController,
                     respectGlobalStop: false,
                     manualCatchUpRun: true,
-                    unfilledIntroductions,
+                    plannedCatchUpSheetKeys,
                     replaceExistingIncremental: true,
                     preserveReadableExistingIncremental: true,
                     syncAfterCommit: false,
