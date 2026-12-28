@@ -2223,6 +2223,8 @@ export function supersedeSameNameSheetForReplay_ACU(
   const upcomingIdentities = batchContext?.upcomingIdentities;
   const incomingIdentities = new Set(collectSheetIdentityCanonicals_ACU(incomingSheet));
   if (incomingIdentities.size === 0) return incomingKey;
+  const existing = candidate[incomingKey] as Sheet_ACU | undefined;
+  const incomingName = canonicalizeDisplayName_ACU(incomingSheet.name);
   const sameNameKeys = Object.keys(candidate)
     .filter(key => key.startsWith('sheet_') && key !== incomingKey)
     .filter(key => {
@@ -2230,24 +2232,25 @@ export function supersedeSameNameSheetForReplay_ACU(
       const sheet = (candidate as Record<string, unknown>)[key];
       if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) return false;
       const identitySource = upcomingIdentities?.get(key) ?? (sheet as Sheet_ACU);
+      // 两键已独立存在且本次未换名时，任何一侧的旧别名都不能接管另一张表。
+      // 换名事件仍走逐事件匹配，保留无批次标识的旧存档语义。
+      if (existing && incomingName === canonicalizeDisplayName_ACU(existing.name)) {
+        return canonicalizeDisplayName_ACU(identitySource.name) === incomingName;
+      }
       return collectSheetIdentityCanonicals_ACU(identitySource).some(name => incomingIdentities.has(name));
     })
     .sort();
   // 早期补表已把「旧甲改乙、新甲」一起落盘。随后旧甲的历史快照不能接管新甲。
   // 复用同批归并候选（已排除同批隐藏或即将让出名字的表），按已有持久键应用数据。
-  const existing = candidate[incomingKey] as Sheet_ACU | undefined;
-  const incomingName = canonicalizeDisplayName_ACU(incomingSheet.name);
-  const occupiedNames = new Set(batchContext?.batchOtherIdentityNames);
-  // 旧模板无批次的换名仍按事件归并；同键同名的历史别名不是跨键接管证据。
-  if (existing && sameNameKeys.length
-    && (batchContext || stage.startsWith('sheet_replace') || incomingName === canonicalizeDisplayName_ACU(existing.name))) {
-    for (const key of sameNameKeys) {
-      occupiedNames.add(canonicalizeDisplayName_ACU((upcomingIdentities?.get(key) ?? candidate[key] as Sheet_ACU).name));
-    }
-    if (occupiedNames.has(incomingName)) incomingSheet.name = existing.name;
+  // 无批次标识的旧模板仍须逐事件按名归并。
+  if ((batchContext || stage.startsWith('sheet_replace'))
+    && existing && incomingName && incomingName !== canonicalizeDisplayName_ACU(existing.name)
+    && sameNameKeys.some(key => canonicalizeDisplayName_ACU((upcomingIdentities?.get(key) ?? candidate[key] as Sheet_ACU).name) === incomingName)) {
+    incomingSheet.name = existing.name;
+    incomingSheet.sourceData = { ...incomingSheet.sourceData, tableAliases: existing.sourceData?.tableAliases };
     sameNameKeys.length = 0;
   }
-  const canonicalKey = sameNameKeys[0] ?? incomingKey;
+  const canonicalKey = candidate[incomingKey] ? incomingKey : sameNameKeys[0] ?? incomingKey;
   let before = candidate[canonicalKey] as Sheet_ACU | undefined;
   const canonicalName = canonicalizeDisplayName_ACU(incomingSheet.name);
   const rowCount = (sheet: Sheet_ACU | undefined): number => (Array.isArray(sheet?.content) ? Math.max(0, sheet!.content.length - 1) : 0);
@@ -2278,10 +2281,10 @@ export function supersedeSameNameSheetForReplay_ACU(
     });
   }
   if (before && mode !== 'replace') Object.assign(incomingSheet, reuseSheetDataByName_ACU(before, incomingSheet, mode));
-  if (occupiedNames.size > 0 && Array.isArray(incomingSheet.sourceData?.tableAliases)) {
+  if (batchContext && batchContext.batchOtherIdentityNames.size > 0 && Array.isArray(incomingSheet.sourceData?.tableAliases)) {
     const filteredAliases = incomingSheet.sourceData.tableAliases.filter(alias => {
       const canonical = canonicalizeDisplayName_ACU(alias);
-      return !canonical || !occupiedNames.has(canonical);
+      return !canonical || !batchContext.batchOtherIdentityNames.has(canonical);
     });
     if (filteredAliases.length !== incomingSheet.sourceData.tableAliases.length) {
       incomingSheet.sourceData = { ...incomingSheet.sourceData };
