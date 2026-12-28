@@ -2905,9 +2905,41 @@ function applyTablePatchLegacyDuplicateRowIds_ACU(
   if (meta.sourceData !== undefined) sheet.sourceData = { ...sheet.sourceData, ...(meta.sourceData as Record<string, unknown>) };
 }
 
+// 仅预看本条日志尚未回放的改名。互换和让位链按各键最后一次改名判断，不能把暂时重名当成占用。
+function resolveEntryRenameTargets_ACU(
+  state: TableDataObject_ACU, operations: readonly (TableMutationOperationV2_ACU | TablePatchV2_ACU)[],
+  start: number, identity?: ReplayIdentityMergeContext_ACU,
+): ReadonlyMap<string, string> {
+  const targets = new Map<string, string>();
+  for (let i = start; i < operations.length; i++) {
+    const op = operations[i];
+    if (op?.kind !== 'meta_update' || op.meta?.name === undefined) continue;
+    targets.set(redirectReplaySheetKey_ACU(identity, op.sheetKey), canonicalizeDisplayName_ACU(op.meta.name));
+  }
+  if (!targets.size) return targets;
+  // 链尾不能让位时，原名仍被占用，沿链回退；每轮至少撤销一个改名才继续。
+  const keys = Object.keys(state).filter(key => key.startsWith('sheet_'));
+  while (targets.size) {
+    const occupied = new Set<string>();
+    const conflicts = new Set<string>();
+    for (const key of keys) {
+      const name = targets.get(key) ?? canonicalizeDisplayName_ACU((state[key] as Sheet_ACU)?.name);
+      if (name && occupied.has(name)) conflicts.add(name);
+      occupied.add(name);
+    }
+    const before = targets.size;
+    for (const [key, name] of targets) {
+      if (conflicts.has(name)) targets.delete(key);
+    }
+    if (targets.size === before) break;
+  }
+  return targets;
+}
+
 export function applyTablePatchV2_ACU(
   state: TableDataObject_ACU, patch: TablePatchV2_ACU,
   pendingColumns?: ReadonlyMap<string, Set<string>>,
+  entryNames?: ReadonlyMap<string, string>,
 ): void {
   if (patch.kind === 'sheet_replace') {
     state[patch.sheetKey] = deepClone_ACU(patch.sheet);
@@ -3002,15 +3034,18 @@ export function applyTablePatchV2_ACU(
     const meta = deepClone_ACU(patch.meta || {});
     assertMetaUpdateDoesNotChangeDdl_ACU(patch);
     const sourceData = meta.sourceData;
-    if (meta.name !== undefined) {
-      // 追平已把改名和新表前移时，历史中间名可能已归另一键。保留本键的名称和别名，仍应用其余元数据。
-      const name = canonicalizeDisplayName_ACU(meta.name);
-      if (name && name !== canonicalizeDisplayName_ACU(sheet.name) && Object.keys(state).some(key =>
-        key.startsWith('sheet_') && key !== patch.sheetKey && canonicalizeDisplayName_ACU((state[key] as Sheet_ACU)?.name) === name)) {
-        if (sourceData) delete sourceData.tableAliases;
-      } else {
-        sheet.name = meta.name;
+    const names = entryNames ?? resolveEntryRenameTargets_ACU(state, [patch], 0);
+    if (meta.name !== undefined && names.has(patch.sheetKey)) sheet.name = meta.name;
+    // 追平前移的新表也可能只占用了历史别名，与本次目标名是否可用无关。
+    if (Array.isArray(sourceData?.tableAliases) && sourceData.tableAliases.length) {
+      const occupied = new Set<string>();
+      for (const key of Object.keys(state)) {
+        if (!key.startsWith('sheet_') || key === patch.sheetKey) continue;
+        const name = names.get(key) ?? canonicalizeDisplayName_ACU((state[key] as Sheet_ACU)?.name);
+        if (name) occupied.add(name);
+        occupied.add(canonicalizeDisplayName_ACU(key));
       }
+      sourceData.tableAliases = sourceData.tableAliases.filter(alias => !occupied.has(canonicalizeDisplayName_ACU(alias)));
     }
     if (meta.orderNo !== undefined) sheet.orderNo = meta.orderNo;
     if (meta.updateConfig !== undefined) sheet.updateConfig = meta.updateConfig;
@@ -3194,6 +3229,7 @@ async function applyTableOperationV2Core_ACU(
   } = {},
   metrics?: TableReplayMetricsV2_ACU,
   context?: ReplayAliasContext_ACU | null,
+  entryNames?: ReadonlyMap<string, string>,
 ): Promise<void> {
   if (!operation || typeof operation !== 'object' || typeof (operation as any).kind !== 'string') {
     if (options.legacyTolerances) {
@@ -3337,7 +3373,7 @@ async function applyTableOperationV2Core_ACU(
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
       const candidate = buildReplayCandidate_ACU(effectiveRuntime, state, options);
       if (options.legacyDuplicateRowIds) applyTablePatchLegacyDuplicateRowIds_ACU(candidate, operation, options.legacyTolerances);
-      else applyTablePatchV2_ACU(candidate, operation, options.pendingColumns);
+      else applyTablePatchV2_ACU(candidate, operation, options.pendingColumns, entryNames);
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
       } else normalizeHistoricalReplayState_ACU(candidate, operation.kind);
@@ -3473,6 +3509,7 @@ function projectReplayIdentity_ACU(
       for (const entry of getReplayOrderedFrameLogEntries_ACU(ref.frame, { warnOnRepair: false })) {
         applyDue(entry.seq);
         const operations = entry.operations?.length ? entry.operations : entry.patches ?? [];
+        let entryNames: ReadonlyMap<string, string> | undefined;
         for (const [index, op] of operations.entries()) {
           if (transitionRef && !isAfterSpv79TransitionCutoff_ACU(ref.messageIndex, entry.seq, index, transitionRef.checkpoint)) continue;
           if (op.kind === 'sql_batch' || op.kind === 'sql_sheet_batch') {
@@ -3489,7 +3526,8 @@ function projectReplayIdentity_ACU(
                 ? supersedeSameNameSheetForReplay_ACU(state, key, sheet, identity, 'sheet_replace') : key;
               state[target] = sheet;
             } else {
-              applyTablePatchV2_ACU(state, { ...op, sheetKey: key });
+              entryNames ??= resolveEntryRenameTargets_ACU(state, operations, index, entry.operations?.length ? identity : undefined);
+              applyTablePatchV2_ACU(state, { ...op, sheetKey: key }, undefined, entryNames);
             }
             dirty = true;
           }
@@ -3956,6 +3994,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
           let appliedAnyOperation = false;
           if (Array.isArray(entry.operations) && entry.operations.length > 0) {
             metrics.operationCount += entry.operations.length;
+            let entryNames: ReadonlyMap<string, string> | undefined;
             for (const [operationIndex, operation] of entry.operations.entries()) {
               if (transitionRef && !isAfterSpv79TransitionCutoff_ACU(
                 ref.messageIndex,
@@ -4004,6 +4043,9 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                     logWarn_ACU(`[V2 Replay] operation 执行点缺少目标表，已从当前聊天模板临时补锚：sheetKey=${operation.sheetKey}, messageIndex=${ref.messageIndex}, seq=${entry.seq}, operationIndex=${operationIndex}。该状态需要由 recovery 或 compaction 固化。`);
                   }
                 }
+                if (operation?.kind === 'meta_update') {
+                  entryNames ??= resolveEntryRenameTargets_ACU(state, entry.operations, operationIndex, identity);
+                }
                 await applyTableOperationV2Core_ACU(
                   state,
                   operation,
@@ -4012,6 +4054,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                   { identity, ref, pendingColumns },
                   metrics,
                   aliasContext,
+                  entryNames,
                 );
                 appliedAnyOperation = true;
               } catch (error) {
@@ -4043,6 +4086,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
             // 兼容旧版 derived patch log；新 V2 不再写 patches。
             // 保留原始 Error 类型（不包装为 V2ReplayOperationError_ACU），避免改变既有扫描器对旧 patches 的归因契约；
             // 仅通过 WeakMap 附着精确定位点，供外科坏日志裁剪读取。
+            let entryNames: ReadonlyMap<string, string> | undefined;
             for (const [patchIndex, patch] of (entry.patches || []).entries()) {
               try {
                 // 部分旧帧把 sql_batch 放在 patches，JS patch 分支无法应用它。
@@ -4050,7 +4094,10 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                 if (operation.kind === 'sql_batch') {
                   await applyTableOperationV2_ACU(candidate, operation);
                 } else {
-                  applyTablePatchV2_ACU(candidate, patch, pendingColumns);
+                  if (patch?.kind === 'meta_update') {
+                    entryNames ??= resolveEntryRenameTargets_ACU(candidate, entry.patches!, patchIndex);
+                  }
+                  applyTablePatchV2_ACU(candidate, patch, pendingColumns, entryNames);
                 }
               } catch (error) {
                 if (error && (typeof error === 'object' || typeof error === 'function') && !(error instanceof V2ReplayAbortedError_ACU)) {
