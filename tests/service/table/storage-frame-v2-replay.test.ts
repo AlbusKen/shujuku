@@ -730,7 +730,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
   });
 
 
-  it('真实 persist 拒绝 checkpoint 之前的 metadata-only 写入，且不触碰聊天或宿主保存', async () => {
+  it('真实 persist 把 checkpoint 之前的 metadata-only 填表作为更正写入存档层', async () => {
     const checkpointData = makeCheckpointData();
     const chat = [
       { is_user: false, mes: '过早目标' },
@@ -768,12 +768,12 @@ describe('loadTableStateFromFramesV2_ACU', () => {
         },
       });
 
-      expect(result).toEqual({
-        saved: false,
-        error: 'V2 write target precedes the latest full checkpoint and would never replay: targetMessageIndex=0, latestFullCheckpointIndex=1.',
-      });
-      expect(chat).toEqual(before);
-      expect(saveChat).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ saved: true, messageIndex: 1, entry: { ownerMessageIndex: 0, operations: [], filledSheetKeys: ['sheet_0'] } });
+      expect(chat[0]).toEqual(before[0]);
+      const frame = chat[1].TavernDB_ACU_IsolatedData![''].storageFrame;
+      expect(frame.checkpoint.data).toEqual(checkpointData);
+      expect(frame.logEntries).toEqual([result.entry]);
+      expect(saveChat).toHaveBeenCalledTimes(1);
     } finally {
       _set_SillyTavern_API_ACU(previousHostApi);
     }

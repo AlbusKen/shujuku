@@ -9,10 +9,7 @@
  *   2. skipUpdateFloors 使 migration checkpoint 落在后方楼层；
  *   3. selected sheet 连续前沿为 0，第一 bucket 目标在前方；
  *   4. preflight（hasAnyV2Checkpoint）初始看不到 full；
- *   5. chunk 内 migration 后第一 persist 得到与截图一致的
- *      `targetMessageIndex < latestFullCheckpointIndex`。
- *
- * 该测试在修复（t2 迁移前置）前必须失败，修复后必须转绿。
+ *   5. 迁移后首批行更正由后方存档承载，保留首批所属楼层。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -143,7 +140,7 @@ describe('manual catch-up provisional bridge 真实失败基线（t1）', () => 
     mocks.isolationKey = '';
   });
 
-  it('chunk 内 migration 把锚点写到后方楼层后，第一 bucket 的 persist 被 fail-fast 拒绝（4 < 2716 同类时序）', async () => {
+  it('chunk 内 migration 把锚点写到后方楼层后，第一 bucket 以行更正写入迁移根', async () => {
     mocks.chat.push(...buildLegacyCatchUpChat());
     const isolationKey = mocks.isolationKey;
 
@@ -171,7 +168,7 @@ describe('manual catch-up provisional bridge 真实失败基线（t1）', () => 
     expect(migrationCheckpointIndex).toBeGreaterThan(0);
 
     // 阶段 C：第一 bucket 目标在前方楼层（例如 AI 楼层 0 → messageIndex 0），
-    // 直接走真实 persist，应被 fail-fast 拒绝。
+    // 走真实 persist，迁移根承载更正。
     const { persistTableMutationLogV2_ACU } = await import('../../../src/service/table/storage-frame-v2-persist');
     const firstBucketTargetIndex = 0;
     const afterData = {
@@ -186,13 +183,8 @@ describe('manual catch-up provisional bridge 真实失败基线（t1）', () => 
     };
     const persistResult = await persistTableMutationLogV2_ACU({
       source: 'manual_fill',
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_a', rowId: '2', cells: ['2', 'a2'] }],
       afterData,
-      operations: [{
-        kind: 'sql_sheet_batch',
-        sheetKey: 'sheet_a',
-        tableName: '表A',
-        statements: ["INSERT INTO 表A (row_id, 值) VALUES ('2', 'a2')"],
-      }],
       filledSheetKeys: ['sheet_a'],
       candidateChangedSheetKeys: ['sheet_a'],
       groupKeys: [],
@@ -201,14 +193,9 @@ describe('manual catch-up provisional bridge 真实失败基线（t1）', () => 
       transactionContext: transactionContext as any,
       strictSave: true,
     });
-
-    // 关键断言：与截图同构的 fail-fast，而不是成功写入。
-    expect(persistResult.saved).toBe(false);
-    expect(persistResult.error).toContain('precedes the latest full checkpoint');
-    expect(persistResult.error).toContain(`targetMessageIndex=${firstBucketTargetIndex}`);
-    expect(persistResult.error).toContain(`latestFullCheckpointIndex=${migrationCheckpointIndex}`);
-
-    // 失败发生在 AI 调用之后：证明用户已经支付调用成本才被阻断。
+    expect(persistResult).toMatchObject({ saved: true, messageIndex: migrationCheckpointIndex,
+      entry: { ownerMessageIndex: firstBucketTargetIndex, targetMessageIndex: migrationCheckpointIndex, aiFloor: 1 } });
+    expect(mocks.chat[migrationCheckpointIndex].TavernDB_ACU_IsolatedData[isolationKey].storageFrame.logEntries).toContainEqual(persistResult.entry);
     expect(migration.migrated).toBe(true);
   });
 });
@@ -667,7 +654,10 @@ describe('manual catch-up provisional bridge 写入准入（t5）', () => {
       manualCatchUpRunId: runId,
     }));
     expect(commit.saved).toBe(true);
-
+    // 旧版本崩溃时已经推进的进度由夹具提供；新写入不再推进桥。
+    const bridge = mocks.chat[0].TavernDB_ACU_IsolatedData[isolationKey].manualCatchUpProvisionalBridge;
+    expect(bridge.lastCommittedTargetIndex).not.toBe(2);
+    bridge.lastCommittedTargetIndex = 2;
     const recovery = await recoverProvisionalBridgeSession_ACU({ isolationKey });
 
     expect(recovery.ok).toBe(true);

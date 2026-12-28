@@ -1593,6 +1593,10 @@ export function resolveHeaderOnlyTemplateSnapshot_ACU(chat: any[], isolationKey:
   return resolveHeaderOnlyTemplateFromSource_ACU(effectiveTemplate || null);
 }
 
+function entryScheduleFloor_ACU(entry: TableMutationLogEntryV2_ACU, frameFloor: number): number {
+  return entry.ownerMessageIndex === undefined ? frameFloor : entry.aiFloor;
+}
+
 function applyEventToScheduleSummary_ACU(
   summary: TableScheduleSummaryV2_ACU,
   event: Pick<TableMutationLogEntryV2_ACU, 'filledSheetKeys' | 'changedSheetKeys' | 'groupKeys'> | undefined,
@@ -3333,6 +3337,12 @@ export function collectScheduleSummaryFromFramesV2_ACU(
   if (!Array.isArray(chat) || chat.length === 0) return {};
 
   const root = resolveV2ReplayRoot_ACU(chat, isolationKey, options.maxMessageIndex);
+  return collectReplayRootSchedule_ACU(chat, isolationKey, root);
+}
+
+export function collectReplayRootSchedule_ACU(
+  chat: any[], isolationKey: string, root: V2ReplayRootResolution_ACU,
+): TableScheduleSummaryV2_ACU {
   const { frameRefs, checkpointRef, transitionRef } = root;
   const columnProgress: import('./new-column-fill').NewColumnProgress_ACU = {};
   const summary: TableScheduleSummaryV2_ACU = transitionRef
@@ -3447,7 +3457,7 @@ export function collectScheduleSummaryFromFramesV2_ACU(
       for (const [sheetKey, state] of Object.entries(downgradedSchedule)) {
         mergeProgress_ACU(summary, sheetKey, state);
       }
-      applyEventToScheduleSummary_ACU(summary, entry, ref.aiFloor);
+      applyEventToScheduleSummary_ACU(summary, entry, entryScheduleFloor_ACU(entry, ref.aiFloor));
     }
     applyDueIntroductions(Number.POSITIVE_INFINITY);
   }
@@ -3862,14 +3872,15 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
           const shouldReplayEntryEvent = !transitionRef || isEntryAfterSpv79TransitionCutoff_ACU(
             ref.messageIndex, entry.seq, transitionRef.checkpoint,
           );
+          const eventFloor = entryScheduleFloor_ACU(entry, ref.aiFloor);
           if (shouldReplayEntryEvent && options.updateRuntimeState !== false) {
-            replayEventForState_ACU(entry, ref.aiFloor);
+            replayEventForState_ACU(entry, eventFloor);
           }
           if (shouldReplayEntryEvent && scheduleRecorder) {
-            recordEventScheduleWrites_ACU(scheduleRecorder, entry, ref.aiFloor);
+            recordEventScheduleWrites_ACU(scheduleRecorder, entry, eventFloor);
           }
           if (shouldReplayEntryEvent && snapshotScheduleWrites) {
-            recordEventScheduleWrites_ACU(snapshotScheduleWrites, entry, ref.aiFloor);
+            recordEventScheduleWrites_ACU(snapshotScheduleWrites, entry, eventFloor);
           }
           if (shouldReplayEntryEvent || appliedAnyOperation) {
             await notifyEntryApplied_ACU(entry);

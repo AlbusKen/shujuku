@@ -300,7 +300,7 @@ describe('manualRefillProgress V2 validation', () => {
     expect(mocks.saveChat).not.toHaveBeenCalled();
   });
 
-  it('拒绝写入位于最新 full checkpoint 之前的填表 artifact，且不产生副作用', async () => {
+  it('早于最新 full checkpoint 的手动填表与进度只写入存档层', async () => {
     mocks.saveChat.mockClear();
     mocks.saveChatStrict.mockClear();
     const { persistTableMutationLogV2_ACU } = await import('../../../src/service/table/storage-frame-v2-persist');
@@ -329,12 +329,12 @@ describe('manualRefillProgress V2 validation', () => {
       transactionContext: makeTransaction(), assumeCommitLock: true,
     });
 
-    expect(result).toEqual({
-      saved: false,
-      error: 'V2 write target precedes the latest full checkpoint and would never replay: targetMessageIndex=0, latestFullCheckpointIndex=1.',
-    });
+    expect(result).toMatchObject({ saved: true, messageIndex: 1, entry: { ownerMessageIndex: 0, aiFloor: 1 } });
+    const frame = checkpointMessage.TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame.logEntries).toEqual([result.entry]);
+    expect(frame.manualRefillProgress.completedSheetMessageIndexByKey).toEqual({ sheet_a: 0 });
     expect(earlierMessage).toEqual(beforeEarlierMessage);
-    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
     expect(mocks.saveChat).not.toHaveBeenCalled();
   });
 
@@ -1862,7 +1862,7 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
     expect(mocks.saveChatStrict).not.toHaveBeenCalled();
   });
 
-  it('拒绝写入更晚 full checkpoint 之前的填表数据，避免产生不可回放增量', async () => {
+  it('更晚 full checkpoint 之前的分组填表写成可回放更正，不写早期消息', async () => {
     const { persistTableMutationLogV2_ACU } = await import('../../../src/service/table/storage-frame-v2-persist');
     const earlyMessage = { is_user: false } as any;
     const laterCheckpointMessage = {
@@ -1890,12 +1890,10 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
       transactionContext: makeTransaction(), assumeCommitLock: true,
     });
 
-    expect(result).toEqual({
-      saved: false,
-      error: 'V2 write target precedes the latest full checkpoint and would never replay: targetMessageIndex=0, latestFullCheckpointIndex=1.',
-    });
+    expect(result).toMatchObject({ saved: true, messageIndex: 1, entry: { ownerMessageIndex: 0, targetMessageIndex: 1 } });
+    expect(laterCheckpointMessage.TavernDB_ACU_IsolatedData[''].storageFrame.logEntries).toEqual([result.entry]);
     expect(earlyMessage.TavernDB_ACU_IsolatedData).toBeUndefined();
-    expect(mocks.saveChat).not.toHaveBeenCalled();
+    expect(mocks.saveChat).toHaveBeenCalledTimes(1);
   });
 
   it('group_fill 写到新的后续楼层时 parentRevision 继承全局 head，而不是新帧的 null', async () => {
