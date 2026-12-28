@@ -1,10 +1,3 @@
-/**
- * tests/service/table/manual-refill-boundary-settle.integration.test.ts
- *
- * 手动重填跨根汇合失败场景真实集成测试：
- * 不 mock table-fill-boundary-staging.ts（真实运行 commitStagedSheetsAtFullBoundaryAtomic_ACU、
- * publishVerifiedBoundaryHead_ACU、canonical-checkpoint-builder 与 storage-frame-v2-replay）。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -201,7 +194,7 @@ vi.mock('../../../src/service/summary/merge-logic', () => ({
 import { buildCanonicalFullCheckpoint_ACU } from '../../../src/service/table/canonical-checkpoint-builder';
 import { loadTableStateFromFramesV2Detailed_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 import { _resetTableWriteTransactionLocksForTest_ACU } from '../../../src/service/table/table-write-transaction';
-import { orchestrateManualUpdate_ACU } from '../../../src/service/table/update-orchestrator';
+import { processGroupedRuntimeChunk_ACU } from '../../../src/service/table/update-orchestrator';
 
 function makeRealBoundaryChat(includePostFloor: boolean) {
   const sheet0 = {
@@ -309,8 +302,7 @@ function makeRealBoundaryChat(includePostFloor: boolean) {
   };
 }
 
-describe('手动重填真实跨根汇合失败与发布失败（不 mock commitStagedSheetsAtFullBoundaryAtomic_ACU）', () => {
-  const mockRefreshData = vi.fn().mockResolvedValue(undefined);
+describe('手动重填：普通批次提交失败不改写存档', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -353,106 +345,48 @@ describe('手动重填真实跨根汇合失败与发布失败（不 mock commitS
     });
   });
 
-  it('必改1：跨根暂存全部成功，真实汇合时 saveChatToHostStrict_ACU 第一次失败、恢复保存成功：范围内原数据与范围外索引都恢复，文案为已恢复', async () => {
-    const { chat, floor0Before, floor2Before, outOfRangeMirror, initialRuntimeData } = makeRealBoundaryChat(false);
+  it.each(['拒绝提交', '提交抛错'] as const)('%s：首个更正失败，后续批次不执行，零保存且磁盘不变', async failure => {
+    const { chat, floor0Before, floor2Before, outOfRangeMirror, initialRuntimeData } = makeRealBoundaryChat(true);
     h.chat.push(...chat);
     h.currentJsonTableData = initialRuntimeData;
-    const origFloor0Ref = h.chat[0];
-    const origFloor2Ref = h.chat[2];
-    const origFloor4Ref = h.chat[4];
-
-    h.clearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
-      h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
-      h.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
-      return 2;
+    const before = JSON.stringify(h.chat);
+    const refs = [...h.chat];
+    let disk = before;
+    h.saveChatStrict.mockImplementation(async () => { disk = JSON.stringify(h.chat); });
+    h.persistTablesToChatMessage.mockImplementationOnce(async () => {
+      if (failure === '提交抛错') throw new Error(failure);
+      return { saved: false, error: failure };
     });
-    h.snapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
-    h.publishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
-      delete h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
-      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    // 直接从重填的普通批次入口开始，排除范围预清理与恢复各自的保存。
+    const result = await processGroupedRuntimeChunk_ACU([{
+      key: 'refill', groupId: 0, indices: [0, 2, 4, 6], batchSize: 2,
+      sheetKeys: ['sheet_0'], requestOptions: null,
+    }], 'manual_independent', {
+      buildManualRefillSession: bucket => ({
+        version: 1, kind: 'manual_refill_session', status: 'in_progress', runId: 'refill',
+        isolationKey: '', rangeIndices: [0, 2, 4, 6], targetSheetKeys: ['sheet_0'],
+        batchSize: 2, templateFingerprint: 'fixture', createdAt: 1, updatedAt: 2,
+        perSheetProgress: { sheet_0: { lastCommittedMessageIndex: bucket.saveTargetIndex, committedBatchCount: 1, updatedAt: 2 } },
+      }),
     });
-    // 第 1 次 saveChatToHostStrict_ACU 发生在真实 commitStagedSheetsAtFullBoundaryAtomic_ACU 中 → 失败；
-    // 第 2 次发生在 failManualRefillSession 恢复原数据与范围外索引时 → 成功。
-    h.saveChatStrict
-      .mockRejectedValueOnce(new Error('boundary strict save failed'))
-      .mockResolvedValueOnce(undefined);
-
-    const result = await orchestrateManualUpdate_ACU(
-      ['sheet_0'],
-      vi.fn().mockResolvedValue({ success: true }),
-      mockRefreshData,
-      { clearBeforeUpdate: true },
-    );
-
-    expect(result.success).toBe(false);
-    expect(h.saveChatStrict).toHaveBeenCalledTimes(2);
-    // 汇合回滚保留原对象引用，resolveManualRefillBackupTargets_ACU 可精确对应并完整恢复
-    expect(h.chat[0]).toBe(origFloor0Ref);
-    expect(h.chat[2]).toBe(origFloor2Ref);
-    expect(h.chat[4]).toBe(origFloor4Ref);
+    expect(result).toMatchObject({ success: false, committedBucketCount: 0, failedGroups: ['refill'] });
+    expect(result.error).toContain(failure);
+    expect(h.callCustomOpenAI).toHaveBeenCalledTimes(1);
+    expect(h.persistTablesToChatMessage).toHaveBeenCalledTimes(1);
+    expect(h.persistTablesToChatMessage).toHaveBeenCalledWith(expect.objectContaining({
+      targetMessageIndex: 2, manualRefillSessionV1: expect.objectContaining({ runId: 'refill' }),
+      operations: [expect.objectContaining({ kind: 'row_upsert', sheetKey: 'sheet_0' })],
+    }));
+    expect(h.saveChatStrict).not.toHaveBeenCalled();
+    expect(disk).toBe(before);
+    expect(JSON.stringify(h.chat)).toBe(before);
+    refs.forEach((message, index) => expect(h.chat[index]).toBe(message));
     expect(h.chat[0].TavernDB_ACU_IsolatedData).toEqual(floor0Before);
     expect(h.chat[2].TavernDB_ACU_IsolatedData).toEqual(floor2Before);
     expect(h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
-    expect(result.error).toContain('已恢复');
-    expect(result.error).not.toContain('楼层结构已发生变化');
-    expect(result.error).not.toContain('不可恢复');
-  });
-
-  it('必改2：真实汇合保存成功、运行时发布失败：聊天保留新数据、不写回旧数据、计入已提交、停止后续批次、重载运行时且文案如实', async () => {
-    const { chat, initialRuntimeData } = makeRealBoundaryChat(true);
-    h.chat.push(...chat);
-    h.currentJsonTableData = initialRuntimeData;
-    h.settings.skipUpdateFloors = 0;
-    h.settings.manualUpdateBatchSize = 2;
-
-    h.clearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
-      h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
-      h.chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
-      return 2;
+    const replayed = await loadTableStateFromFramesV2Detailed_ACU(JSON.parse(disk), '', {
+      maxMessageIndex: 4, updateRuntimeState: false, compatibilityMode: 'disabled', skipSnapshotCache: true,
     });
-    h.snapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
-    h.publishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
-      delete h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
-      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
-    });
-    // 真实 commitStagedSheetsAtFullBoundaryAtomic_ACU 落盘成功后，publishVerifiedBoundaryHead_ACU 调用 _set_currentJsonTableData_ACU 时抛错
-    h.setCurrentJsonTableDataImpl = (v: any) => {
-      if (v?.sheet_0?.content?.some((row: any[]) => String(row?.[2] || '').startsWith('重填新事件'))) {
-        throw new Error('runtime head publish boom');
-      }
-      h.currentJsonTableData = v;
-    };
-
-    const result = await orchestrateManualUpdate_ACU(
-      ['sheet_0'],
-      vi.fn().mockResolvedValue({ success: true }),
-      mockRefreshData,
-      { clearBeforeUpdate: true },
-    );
-
-    expect(result.success).toBe(false);
-    // 汇合已成功写入聊天（仅调用 1 次 saveChatStrict），绝不能走零提交恢复写回旧数据
-    expect(h.saveChatStrict).toHaveBeenCalledTimes(1);
-    // 暂存批次已计入已提交，且停止后续边界后批次
-    expect(result.committedBucketCount).toBeGreaterThan(0);
-    expect(result.dataCommitted).toBe(true);
-    expect(h.persistTablesToChatMessage).not.toHaveBeenCalled();
-    expect(h.callCustomOpenAI).toHaveBeenCalledTimes(1);
-    // 聊天中保留汇合后的新数据（真实 replay 验证），范围外旧索引未写回，范围内旧清理未被还原
-    const replayed = await loadTableStateFromFramesV2Detailed_ACU(h.chat, '', {
-      maxMessageIndex: 4,
-      updateRuntimeState: false,
-      compatibilityMode: 'disabled',
-    });
-    expect(replayed?.data?.sheet_0?.content?.some((row: any[]) => String(row?.[2] || '').startsWith('重填新事件'))).toBe(true);
-    expect(h.chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries).toEqual([]);
-    expect(h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toBeUndefined();
-    // 从聊天重新加载运行时
-    expect(h.loadAllChatMessages).toHaveBeenCalled();
-    expect(mockRefreshData).toHaveBeenCalled();
-    // 文案如实说明数据已保存、运行时刷新失败，不得声称已恢复旧数据
-    expect(result.error).toContain('数据已保存到聊天');
-    expect(result.error).toContain('运行时刷新失败');
-    expect(result.error).not.toContain('已恢复清理前的');
+    expect(replayed?.data.sheet_0.content).toEqual(initialRuntimeData.sheet_0.content);
   });
 });

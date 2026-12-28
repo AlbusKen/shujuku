@@ -221,7 +221,6 @@ import {
   persistTableMutationLogV2_ACU,
 } from '../../src/service/table/storage-frame-v2-persist';
 import {
-  executeAutoFillStagingGroups_ACU,
   orchestrateManualCatchUp_ACU,
   orchestrateManualUpdate_ACU,
   processGroupedRuntimeChunk_ACU,
@@ -330,21 +329,12 @@ async function persistFloor(params: {
     },
   });
 }
-/** 与生产 settings-ui-trigger.ts 一致：SQLite 普通组不走 processGroupedUpdates，走 processUpdates_ACU */
+/** 与生产 settings-ui-trigger.ts 一致：两种模式均走普通分组 */
 async function runAutoFillProductionWiring() {
   const plan = buildAutoUpdatePlan_ACU(h.state.chat, h.state.currentJsonTableData!, h.state.settings, '');
-  const useGroupedAutoUpdates = h.state.storageMode !== 'sqlite';
   const autoRes = await executeAutoUpdatePlan_ACU(plan, h.state.settings, vi.fn(), {
     processUpdates: (indices, updateMode, opts) => processUpdates_ACU(indices, updateMode, opts),
-    ...(useGroupedAutoUpdates
-      ? {
-          processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
-        }
-      : {}),
-    processStagingGroupedUpdates: (groups, updateMode, opts) => executeAutoFillStagingGroups_ACU(groups, updateMode, {
-      ...opts,
-      boundary: plan.boundary,
-    }),
+    processGroupedUpdates: (groups, updateMode, opts) => processGroupedRuntimeChunk_ACU(groups, updateMode, opts),
     refreshData: async () => refreshMergedDataAndNotify_ACU() as any,
     loadAllChatMessages: async () => undefined,
     purgeOldLayerData: async () => undefined,
@@ -498,8 +488,7 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
       }
       h.saveChatToHostStrict.mockClear();
       const calls = { sheet_bag: 0, sheet_gem: 0 };
-      h.callCustomOpenAI.mockImplementation(async () => {
-        const keys = vi.mocked(prepareAIInput_ACU).mock.calls.at(-1)?.[2];
+      h.callCustomOpenAI.mockImplementation(async (_, __, { targetSheetKeys: keys }) => {
         const key = keys?.[0] as keyof typeof calls;
         const n = ++calls[key];
         if (onlyPost && n < 4) return edit();
@@ -509,10 +498,10 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
           : `insertRow(1, {"0":"石${n}"})`);
       });
       const result = await refill(false, targets);
+      expect(result.success, result.error).toBe(true);
       const saved = await readDiskData();
       expect(calls.sheet_bag).toBe(4);
       expect(saved.sheet_bag.content).toEqual(onlyPost ? [columns, ['1', '饼4', '4']] : expected(4));
-      expect(result.success, result.error).toBe(true);
       if (grouped) {
         expect(calls.sheet_gem).toBe(4);
         expect(saved.sheet_gem.content).toEqual([
@@ -801,12 +790,18 @@ describe('R3F 多组手动重填', () => {
   });
 
   for (const mode of ['native', 'sqlite'] as const) {
-    it.each([[2, 1], [2, 2], [3, 1], [3, 2]])(`${mode} %i 组并发 %i：所有前段先完成`, async (count, concurrency) => {
+    it.each([[2, 1], [2, 2], [3, 1], [3, 2]])(`${mode} %i 组并发 %i：按并发组逐批提交`, async (count, concurrency) => {
       const { targets, calls, run } = await grouped(mode, count, concurrency);
       const result = await run();
       expect(result.success, result.error).toBe(true);
-      expect(calls).toEqual([[1, 2], [3, 4]].flatMap(floors => targets.flatMap(key => floors.map(n => `${key}-${n}`))));
-      expect(vi.mocked(loadAllChatMessages_ACU).mock.calls.length).toBeGreaterThanOrEqual(4 * Math.ceil(count / concurrency));
+      const expectedCalls: string[] = [];
+      for (let i = 0; i < targets.length; i += concurrency) {
+        for (const floor of [1, 2, 3, 4]) {
+          expectedCalls.push(...targets.slice(i, i + concurrency).map(key => `${key}-${floor}`));
+        }
+      }
+      expect(calls).toEqual(expectedCalls);
+      expect(loadAllChatMessages_ACU).toHaveBeenCalledTimes(2 + 2 * Math.ceil(count / concurrency));
       const saved = await readDiskData();
       for (const key of targets) expect(saved[key].content).toEqual(rows(key, [1, 2, 3, 4]));
       expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
@@ -853,9 +848,10 @@ describe('R3F 多组手动重填', () => {
       answer();
       const resumed = await run(true);
       expect(resumed.success, resumed.error).toBe(true);
-      expect(calls).toEqual(targets.flatMap(key => [`${key}-3`, `${key}-4`]));
+      expect(calls).toEqual([`${keys[0]}-3`, `${keys[0]}-4`, ...[1, 2, 3, 4].map(n => `${keys[1]}-${n}`)]);
       const done = await readDiskData();
-      for (const key of targets) expect(done[key].content).toEqual(rows(key, [3, 4]));
+      expect(done[keys[0]].content).toEqual(rows(keys[0], [3, 4]));
+      expect(done[keys[1]].content).toEqual(rows(keys[1], [1, 2, 3, 4]));
       expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
     });
 
@@ -871,7 +867,7 @@ describe('R3F 多组手动重填', () => {
       expect(saved[keys[0]].content).toEqual(rows(keys[0], [1, 2, 3, 4]));
       expect(saved[keys[1]].content).toEqual(rows(keys[1], [1, 2]));
       expect(readManualRefillSession_ACU(h.state.chat, '')).toMatchObject({
-        status: 'found', messageIndex: 3, allMessageIndices: [root, 3],
+        status: 'found', messageIndex: root, allMessageIndices: [root, 3],
         session: { runId: stopped.manualRefillSessionRunId },
       });
       await reload(saved);

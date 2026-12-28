@@ -1217,7 +1217,8 @@ export function purgeSheetKeysFromMessageForIsolation_ACU(
     }
     if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet, knownSqlTableNames, independentSheetKeys)) msgChanged = true;
 
-    if (msgChanged) {
+    if (msgChanged || isEmptyV2StorageFrameShell_ACU(tagData.storageFrame)) {
+        msgChanged = true;
         pruneEmptyV2TagDataAfterSheetPurge_ACU(nextIsolated, tagKey, hadStorageFrame);
         if (Object.keys(nextIsolated).length === 0) {
             delete msg.TavernDB_ACU_IsolatedData;

@@ -192,10 +192,10 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 逐次串行调度', () => {
     expect(m.beginTask).not.toHaveBeenCalled();
     expect(m.showToast).not.toHaveBeenCalled();
 
-    for (const staging of [false, true]) {
-      m.sqlite = staging;
+    for (const sqlite of [false, true]) {
+      m.sqlite = sqlite;
       const taskCount = m.beginTask.mock.calls.length;
-      const runner = staging ? m.staging : m.grouped;
+      const runner = m.grouped;
       runner.mockImplementationOnce(async (_groups, _mode, options) => {
         options.onProgress({ phase: 'preparing' });
         expect(m.beginTask).toHaveBeenCalledTimes(taskCount);
@@ -210,7 +210,8 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 逐次串行调度', () => {
         return { success: true, failedGroups: [] };
       });
       m.executePlan.mockImplementationOnce(async (_plan, _settings, _setUpdating, ops) => {
-        const execute = staging ? ops.processStagingGroupedUpdates : ops.processGroupedUpdates;
+        expect(ops.processStagingGroupedUpdates).toBeUndefined();
+        const execute = ops.processGroupedUpdates;
         await execute([], 'auto_independent', {});
         return { failedGroups: 0, errors: [], autoMergeTriggered: false, autoMergeSuccess: false };
       });
@@ -371,12 +372,12 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 逐次串行调度', () => {
     expect(m.logSkip).toHaveBeenCalledExactlyOnceWith('generation_changed', expect.objectContaining({ stage: 'enqueue' }));
   });
 
-  it.each(['processUpdates', 'processGroupedUpdates', 'processStagingGroupedUpdates'] as const)('%s 委托前删楼使任务失效，不启动新请求且不全局取消', async operation => {
+  it.each(['processUpdates', 'processGroupedUpdates', 'sqliteGroupedUpdates'] as const)('%s 委托前删楼使任务失效，不启动新请求且不全局取消', async operation => {
     const { triggerAutomaticUpdateIfNeeded_ACU, cancelPendingAutoFillEvent_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
     m.sqlite = operation !== 'processGroupedUpdates';
     m.executePlan.mockImplementationOnce(async (_plan, _settings, _setUpdating, ops, _performance, controller) => {
       cancelPendingAutoFillEvent_ACU();
-      const result = await ops[operation]([], 'auto_independent', {});
+      const result = await ops[operation === 'sqliteGroupedUpdates' ? 'processGroupedUpdates' : operation]([], 'auto_independent', {});
       if (operation === 'processUpdates') expect(result).toBe(false);
       else expect(result).toEqual({ success: false, aborted: true, failedGroups: [] });
       expect(controller.signal.aborted).toBe(true);

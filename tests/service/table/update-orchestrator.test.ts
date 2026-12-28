@@ -3737,7 +3737,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['3'],
       sourceTableKey: 'sheet_0',
@@ -3813,7 +3813,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['3'],
       sourceTableKey: 'sheet_0',
@@ -3863,6 +3863,11 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockSettings.manualUpdateContextDepth = 1;
     mockSettings.manualUpdateBatchSize = 1;
     mockSettings = { ...mockSettings, summaryVectorIndexModeEnabled: true };
+    // 和真实预清理一样，向量快照收集后移除待重填的坏记录，保留存档表头。
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      getChatArray_ACU()[1].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
     mockClearManualRefillSheetDataInRange.mockClear();
     mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockClear();
     mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockClear();
@@ -3886,7 +3891,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     }
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['3'],
       sourceTableKey: 'sheet_0',
@@ -3968,7 +3973,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockArchiveSummaryVectorIndexNow).not.toHaveBeenCalled();
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['1', '2'],
@@ -8458,7 +8463,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     }
   });
 
-  it('SQLite 非历史基底缺表以及手动重填路径（skipWriteTargetAdmission）在历史基底缺表时仍 fail closed', async () => {
+  it('SQLite 非历史基底缺表以及手动重填路径（会话提交）在历史基底缺表时仍 fail closed', async () => {
     const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
@@ -8496,7 +8501,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     mockCurrentJsonTableData = structuredClone(headSnapshot);
 
     try {
-      // 1. 手动重填（skipWriteTargetAdmission: true）即使在历史基底缺表也必须保持原有 fail closed
+      // 1. 手动重填（携带会话）即使在历史基底缺表也必须保持原有 fail closed
       mockChatArrayForSeedStage.length = 0;
       mockChatArrayForSeedStage.push(
         {
@@ -8545,7 +8550,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
         sheetKeys: ['sheet_bei_bao_wu_pin_biao', 'sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
         requestOptions: null,
       }], 'manual_independent', {
-        skipWriteTargetAdmission: true,
+        buildManualRefillSession: () => { throw new Error('缺表不允许提交会话'); },
         syncAfterCommit: false,
       });
       expect(manualRefillRes.success).toBe(false);
@@ -9156,11 +9161,11 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       return { saved: true, messageIndex: options.targetMessageIndex };
     });
 
-    // 与 orchestrateManualUpdate_ACU 重填路径的真实调用形态一致：重填专用豁免同时声明
-    // 基底边界保持「bucket 首楼 - 1」（目标楼层上的旧增量已被预清理/待重建，不得纳入基底）。
+    // 入口已清除 27～30 楼目标旧日志；让普通批次直接读取实际清理结果。
+    for (const index of [27, 28, 29, 30]) chat[index].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
     const result = await processGroupedRuntimeChunk_ACU([
       { key: 'manual_refill', groupId: 0, indices: [27, 28, 29, 30], batchSize: 2, sheetKeys: ['sheet_0'], requestOptions: null, mergeBaseMaxMessageIndex: 26 },
-    ], 'manual_independent', { skipWriteTargetAdmission: true });
+    ], 'manual_independent');
 
     expect(result.success).toBe(true);
     expect(promptBaseRows).toHaveLength(2);
@@ -11430,7 +11435,7 @@ describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢�
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, undefined, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).not.toHaveBeenCalled();
     expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).not.toHaveBeenCalled();
     expect(mockRebuildCurrentSummaryVectorIndexNow).not.toHaveBeenCalled();

@@ -3879,7 +3879,7 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         }
 
         const normalizedIndices = [...new Set(options.targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length))].sort((a, b) => a - b);
-        let completedMessageIndex = [...normalizedIndices].reverse().find(idx => !chat[idx]?.is_user);
+        const completedMessageIndex = [...normalizedIndices].reverse().find(idx => !chat[idx]?.is_user);
         if (completedMessageIndex === undefined) {
             return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: '手动重填最终快照提交失败：目标消息范围不含 AI 回复楼层。' };
         }
@@ -3890,7 +3890,6 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         }
         const fallbackRequired = anchor.fullCheckpointIndices.length === 0;
         const rootMessageIndex = fallbackRequired ? anchor.fallbackRootIndex : anchor.fullCheckpointIndices[0];
-        completedMessageIndex = Math.max(completedMessageIndex, rootMessageIndex);
         if (rootMessageIndex < 0 || chat[rootMessageIndex]?.is_user) {
             return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: '手动重填最终快照提交失败：找不到可承载回放根的 AI 楼层。' };
         }
@@ -4881,7 +4880,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
     operationScope?: ChatOperationScopeSnapshot_ACU,
     outResult?: { retainedArchiveRows?: boolean },
     refillGuide?: Record<string, any> | null,
-    refillTemplate?: Record<string, any> | null,
+    session?: ManualRefillSessionStateV1_ACU | null,
 ): Promise<number> {
     if (!targetMessageIndices || targetMessageIndices.length === 0) return 0;
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
@@ -4912,6 +4911,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
     let liveChatMutated = false;
     try {
         const candidateChat = cloneCandidateChat_ACU(chat);
+        const retainedSheets = new Map<string, Sheet_ACU>();
         for (const idx of normalizedIndices) {
             const msg = candidateChat[idx];
             if (!msg || msg.is_user) continue;
@@ -4921,14 +4921,6 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             // 但若范围之前存在本插件表格记录却无法回放（空壳帧/无锚点增量/损坏容器），宁可保留存档旧行也不丢行。
             const tag = readIsolatedTagData_ACU(msg, isolationKey);
             const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
-            // 清除所选表的内容，不移动完整存档；全选时也保留原楼层及表结构。
-            const shells: Record<string, Sheet_ACU> = {};
-            if (refillTemplate && root?.kind === 'full') {
-                for (const key of targetSheetKeys) {
-                    const sheet = (refillTemplate[key] ?? root.data?.[key]) as Sheet_ACU;
-                    if (sheet?.content?.length) shells[key] = cloneMessageFieldValue_ACU(sheet);
-                }
-            }
             const isTransitionArchiveRoot = root?.archiveProvenance?.kind === 'current_table_archive'
                 && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
             // 同层加列的 rebase 也带有本层数据。只借用其结构，数据必须取自重填范围之前。
@@ -4938,7 +4930,16 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                     cp?.timeline?.kind === 'sheet_rebase' && cp.reason === 'schema_change'
                     && targetSheetKeys.includes(cp.sheetKey) && frame.newColumnProgress?.[cp.sheetKey]?.length)
                 : [];
-            let changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
+            // 同键改名后旧名可被新表占用。保留已落盘的改名，不把旧行带入重填。
+            if (retainedSheets.size && frame?.sheetTimelineEvents) {
+                for (const { checkpoint: cp } of frame.sheetTimelineEvents) {
+                    const sheet = retainedSheets.get(cp.sheetKey);
+                    if (!sheet || cp.timeline?.kind !== 'sheet_rebase' || cp.reason !== 'schema_change') continue;
+                    sheet.name = cp.data.name;
+                    if (sheet.sourceData) sheet.sourceData.tableAliases = cp.data.sourceData?.tableAliases;
+                }
+            }
+            const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
             if (changed && columnRebases.length) {
                 const cleaned = getV2FrameForIsolation_ACU(msg, isolationKey);
                 const before = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
@@ -5044,9 +5045,8 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                         }
                         const restoredKeys = Object.keys(restoredTargetSheets).filter(key => key.startsWith('sheet_'));
                         if (restoredKeys.length > 0) {
-                            const targetMsg = msg;
-                            prepareManualRefillDataContainer_ACU(targetMsg);
-                            const cleaned = targetMsg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                            prepareManualRefillDataContainer_ACU(msg);
+                            const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
                             cleaned._acu_storage_version = 2;
                             cleaned.storageFrame ??= { version: 2, logEntries: [] };
                             const existingCleanedCheckpoint = cleaned.storageFrame.checkpoint;
@@ -5094,16 +5094,23 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                     }
                 }
             }
-            if (root && Object.keys(shells).length) {
-                prepareManualRefillDataContainer_ACU(msg);
-                const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
-                cleaned._acu_storage_version = 2;
-                cleaned.storageFrame ??= { version: 2, logEntries: [] };
-                const checkpoint = cleaned.storageFrame.checkpoint ??= { ...root, data: { mate: root.data.mate }, scheduleSummary: {}, event: undefined };
-                for (const [key, sheet] of Object.entries(shells)) {
+            // 跨存档重填：清除所选表的行、旧更正和进度，保留原存档的位置与列身份。
+            // 过渡存档已恢复的表优先；存档里没有的表交由普通写入的引入逻辑处理。
+            if (session && changed && root?.kind === 'full') {
+                for (const key of session.targetSheetKeys) {
+                    const sheet = root.data[key] as Sheet_ACU | undefined;
+                    if (!sheet?.content?.length) continue;
+                    prepareManualRefillDataContainer_ACU(msg);
+                    const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                    cleaned._acu_storage_version = 2;
+                    cleaned.storageFrame ??= { version: 2, logEntries: [] };
+                    const checkpoint = cleaned.storageFrame.checkpoint ??= {
+                        kind: 'full', reason: root.reason, createdAt: root.createdAt,
+                        data: { mate: root.data.mate },
+                    };
                     if (checkpoint.data[key]) continue;
-                    checkpoint.data[key] = sheet;
-                    changed = true;
+                    checkpoint.data[key] = cloneMessageFieldValue_ACU({ ...sheet, content: [sheet.content[0]] });
+                    retainedSheets.set(key, checkpoint.data[key]);
                 }
             }
             if (changed) {
@@ -5148,7 +5155,7 @@ export async function clearManualRefillSheetDataInRange_ACU(
     targetSheetKeys: string[] | null = null,
     outResult?: { retainedArchiveRows?: boolean },
     refillGuide?: Record<string, any> | null,
-    refillTemplate?: Record<string, any> | null,
+    session?: ManualRefillSessionStateV1_ACU | null,
 ): Promise<number> {
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填范围清理必须指定目标表。');
@@ -5167,7 +5174,7 @@ export async function clearManualRefillSheetDataInRange_ACU(
         if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
             throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
         }
-        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope, outResult, refillGuide, refillTemplate);
+        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope, outResult, refillGuide, session);
     });
 }
 

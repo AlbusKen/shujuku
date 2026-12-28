@@ -3981,7 +3981,12 @@ function alignCorrectionRows_ACU(
     if (!project) {
       if (JSON.stringify(source.content[0]) === JSON.stringify(target.content[0])) continue;
       const physical = (sheet: Sheet_ACU) => parseDDLColumnInfos_ACU(sheet.sourceData?.ddl || '').map(column => column.sqlName);
-      const indices = matchSheetColumnsByName_ACU(target, source, physical(target), physical(source), true);
+      // 存档 DDL 已声明但旧表头漏列，SQLite 的整表替换会补齐这些物理列；不能投影回残缺表头。
+      const storedColumns = physical(target);
+      if (op.kind === 'sheet_replace' && target.content[0].length < storedColumns.length
+        && source.content[0].length === storedColumns.length
+        && JSON.stringify(physical(source)) === JSON.stringify(storedColumns)) continue;
+      const indices = matchSheetColumnsByName_ACU(target, source, storedColumns, physical(source), true);
       if (source.content[0].some((_, i) => !indices.includes(i))) throw new Error(`更正记录无法对齐存档列：${key}`);
       const rows = new Map(target.content.slice(1).map(row => [row[0], row]));
       project = row => indices.map((index, i) => index < 0 ? rows.get(row[0])?.[i] ?? null : row[index]);
