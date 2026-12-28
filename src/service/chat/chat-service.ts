@@ -47,7 +47,7 @@ import { finalizeFoldedSummaryVectorMirrorFiles_ACU, foldSummaryVectorMirrorAtBo
 import { runScopedRetentionGcAfterFlush_ACU } from '../vector/summary-vector-index-chat-deletion-gc';
 import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU, resolveTableStorageStrategy_ACU } from '../table/storage-strategy-resolver';
 import { inspectIsolatedDataContainer_ACU } from '../table/storage-frame-v2-root';
-import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, sortHiddenSheetKeysByHideOrder_ACU } from '../table/storage-frame-v2-replay';
+import { collectReplayRootSchedule_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, sortHiddenSheetKeysByHideOrder_ACU } from '../table/storage-frame-v2-replay';
 import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU, getLatestFrameSheetCheckpoint_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from '../table/storage-frame-v2-sheet-events';
 import { getCurrentStorageMode } from '../table/storage-mode';
 import { reconcileRevealedSheetWithTemplate_ACU } from '../template/chat-template-reconciler';
@@ -560,15 +560,42 @@ function countAiFloorAtMessage_ACU(chat: any[], messageIndex: number): number {
     return count;
 }
 
-function downgradeV2FullCheckpointAtIndex_ACU(chat: any[], isolationKey: string, messageIndex: number): boolean {
+/** 只试放被挪走的存档帧。与填到存档层时一样，已生效的日志和单表快照不再重放。 */
+export async function foldCheckpointCorrections_ACU(
+    chat: any[], isolationKey: string, messageIndex: number, aiFloor: number, frame: TableStorageFrameV2_ACU,
+): Promise<void> {
+    if (!frame.checkpoint || !frame.logEntries.some(entry => entry.ownerMessageIndex !== undefined)) return;
+    const isolated = [{ is_user: false, TavernDB_ACU_IsolatedData: { [isolationKey]: { _acu_storage_version: 2, storageFrame: frame } } }];
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(isolated, isolationKey, {
+        updateRuntimeState: false, compatibilityMode: 'disabled', backgroundFixation: 'skip', skipSnapshotCache: true,
+        templateSnapshotOverride: resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey),
+    });
+    if (!replay) throw new Error(`无法回放楼层 #${messageIndex} 的存档更正。`);
+    const ref = { frame, messageIndex, aiFloor };
+    const scheduleSummary = collectReplayRootSchedule_ACU(chat, isolationKey, {
+        frameRefs: [ref], checkpointRef: ref, rootMessageIndex: messageIndex, transitionRef: null,
+    });
+    const hidden = getOrderedFrameSheetCheckpointRecords_ACU(frame).map(record => record.checkpoint)
+        .filter(cp => cp.timeline?.kind === 'sheet_hide' && !replay.data[cp.sheetKey]);
+    frame.checkpoint = { ...frame.checkpoint, data: replay.data, scheduleSummary };
+    delete frame.checkpoint.event;
+    frame.logEntries = [];
+    delete frame.perSheetCheckpoints;
+    delete frame.sheetTimelineEvents;
+    appendFrameSheetTimelineEvents_ACU(frame, hidden);
+}
+
+async function downgradeV2FullCheckpointAtIndex_ACU(chat: any[], isolationKey: string, messageIndex: number): Promise<boolean> {
     const msg = chat?.[messageIndex];
     if (!msg || msg.is_user) return false;
     const tagData = readIsolatedTagData_ACU(msg, isolationKey);
     if (!isV2TagData_ACU(tagData)) return false;
 
     const frame = tagData.storageFrame;
+    if (frame.checkpoint?.kind !== 'full') return false;
+    const aiFloor = countAiFloorAtMessage_ACU(chat, messageIndex);
+    await foldCheckpointCorrections_ACU(chat, isolationKey, messageIndex, aiFloor, frame);
     const checkpoint = frame.checkpoint;
-    if (checkpoint?.kind !== 'full') return false;
 
     const existingEntries = Array.isArray(frame.logEntries) ? frame.logEntries : [];
     const finiteSeqs = existingEntries.map(entry => Number(entry.seq)).filter(Number.isFinite);
@@ -596,17 +623,18 @@ function downgradeV2FullCheckpointAtIndex_ACU(chat: any[], isolationKey: string,
             fallbackData[sheetKey] = JSON.parse(JSON.stringify(sheetCheckpoint.data));
         }
     }
-    const sheetKeys = Object.keys(fallbackData).filter(key => key.startsWith('sheet_'));
     const downgradeEntry: TableMutationLogEntryV2_ACU = {
         seq,
         entryId: `downgraded-checkpoint-${messageIndex}-${checkpoint.createdAt || Date.now()}`,
         createdAt: checkpoint.createdAt || Date.now(),
         source: 'system',
         targetMessageIndex: messageIndex,
-        aiFloor: countAiFloorAtMessage_ACU(chat, messageIndex),
-        filledSheetKeys: sheetKeys,
-        changedSheetKeys: sheetKeys,
-        groupKeys: [],
+        aiFloor,
+        // 降级不是一次全表填表；否则旧层会把已合并的更正进度抬到存档层。
+        filledSheetKeys: checkpoint.event?.filledSheetKeys ?? [],
+        changedSheetKeys: checkpoint.event?.changedSheetKeys ?? [],
+        groupKeys: checkpoint.event?.groupKeys ?? [],
+        checkpointScheduleSummary: checkpoint.scheduleSummary,
         operations: [{ kind: 'data_replace', data: fallbackData, reason: 'checkpoint_fallback' }],
         writeSet: [{ kind: 'all' }],
     };
@@ -616,7 +644,7 @@ function downgradeV2FullCheckpointAtIndex_ACU(chat: any[], isolationKey: string,
 }
 
 
-function downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat: any[], anchorIndex: number): number {
+async function downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat: any[], anchorIndex: number): Promise<number> {
     if (!Array.isArray(chat) || anchorIndex < 0 || anchorIndex >= chat.length) return 0;
 
     let downgradedCount = 0;
@@ -629,14 +657,14 @@ function downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat: any[], anchorInd
             if (!msg || msg.is_user) continue;
             const tagData = readIsolatedTagData_ACU(msg, isolationKey);
             if (!isV2TagData_ACU(tagData) || tagData.storageFrame.checkpoint?.kind !== 'full') continue;
-            if (downgradeV2FullCheckpointAtIndex_ACU(chat, isolationKey, i)) downgradedCount += 1;
+            if (await downgradeV2FullCheckpointAtIndex_ACU(chat, isolationKey, i)) downgradedCount += 1;
         }
     }
 
     return downgradedCount;
 }
 
-function downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat: any[], anchorIndex: number): number {
+async function downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat: any[], anchorIndex: number): Promise<number> {
     if (!Array.isArray(chat) || anchorIndex < 0 || anchorIndex >= chat.length) return 0;
 
     let downgradedCount = 0;
@@ -655,7 +683,7 @@ function downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat: any
             // 降级是无损的（checkpoint.data → seq ≤ 0 的 data_replace fallback entry），
             // 数学上不改变回放输出，P5-3 用指纹比对实测举证。
             if (checkpoint?.kind !== 'full') continue;
-            if (downgradeV2FullCheckpointAtIndex_ACU(chat, isolationKey, i)) downgradedCount += 1;
+            if (await downgradeV2FullCheckpointAtIndex_ACU(chat, isolationKey, i)) downgradedCount += 1;
         }
     }
     return downgradedCount;
@@ -739,8 +767,11 @@ async function ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(
             }
             changed = boundaryWrite.changed;
             foldFiles = boundaryWrite.foldFiles;
-            downgradedCount = downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat, anchorIndex);
-            obsoleteInitDowngradedCount = downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat, anchorIndex);
+            downgradedCount = await downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat, anchorIndex);
+            obsoleteInitDowngradedCount = await downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat, anchorIndex);
+            if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+                throw new Error('边界 checkpoint 降级期间聊天已切换，已取消写入。');
+            }
             // 单根不变量：降级后同一隔离键必须至多一个 full checkpoint，
             // 否则写新边界基线前就把历史搞成多根，回放只认最后一个，之前增量全部失效。
             for (const isolationKey of collectIsolationKeysWithV2Frames_ACU(chat)) {

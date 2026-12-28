@@ -16,7 +16,7 @@
  *   权威重建 vault，因此插件侧的删除天然不会被本模块复活（防"删了重生"语义保持）。
  * - 恢复点：MESSAGE_DELETED 调度轮开头（冷回放之前）。丢失产物嫁接到其原位置之后
  *   第一个幸存 frame 楼层：帧内 checkpoint 先于 logEntries 回放，嫁接后顺序与原
- *   语义完全一致；被删楼层自身的 logEntries 不恢复（删楼 = 撤销该楼编辑）。
+ *   语义完全一致；被删楼层自身的编辑不恢复，属于早期批次的更正随存档合并迁移。
  *
  * 残余竞态（接受并记录）：删楼后调度防抖窗口（1.2s）内若插件恰好完成一次保存，
  * post-save 同步会先丢弃待恢复产物。生成 / 填表落盘耗时远大于该窗口，实际不可达。
@@ -57,6 +57,8 @@ interface CheckpointVaultFrameEntry_ACU {
     /** 幸存判定锚：宿主 splice 不改变幸存消息的对象引用。 */
     messageRef: any;
     fullCheckpoint: TableCheckpointV2_ACU | null;
+    corrections: TableStorageFrameV2_ACU['logEntries'];
+    newColumnProgress?: TableStorageFrameV2_ACU['newColumnProgress'];
     perSheetCheckpoints: Record<string, TableSheetCheckpointV2_ACU> | null;
     sheetTimelineEvents: TableSheetTimelineEventV2_ACU[];
     summaryVectorCheckpoint: {
@@ -146,6 +148,8 @@ function captureFrameEntry_ACU(
     return {
         messageRef: message,
         fullCheckpoint: frame?.checkpoint?.kind === 'full' ? deepClone_ACU(frame.checkpoint) : null,
+        corrections: frame?.checkpoint ? deepClone_ACU(frame.logEntries.filter(log => log.ownerMessageIndex !== undefined)) : [],
+        newColumnProgress: frame?.checkpoint && frame.newColumnProgress ? deepClone_ACU(frame.newColumnProgress) : undefined,
         perSheetCheckpoints: frame && hasEntries_ACU(frame.perSheetCheckpoints) ? deepClone_ACU(frame.perSheetCheckpoints!) : null,
         sheetTimelineEvents: frame?.sheetTimelineEvents ? deepClone_ACU(frame.sheetTimelineEvents) : [],
         summaryVectorCheckpoint: frame?.summaryVectorIndexFrame?.checkpoint?.kind === 'vector_full'
@@ -724,6 +728,22 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                     }
                 }
 
+                if (fullToGraft && entry.corrections.length) {
+                    // 不把被删层自己的普通日志带入新根，也不提前吸收目标层的后续写入。
+                    const source: TableStorageFrameV2_ACU = {
+                        version: 2, checkpoint: fullToGraft, logEntries: entry.corrections,
+                        perSheetCheckpoints: Object.fromEntries(untimedPerSheetToGraft),
+                        newColumnProgress: entry.newColumnProgress,
+                    };
+                    appendFrameSheetTimelineEvents_ACU(source, lostRecords.map(record => record.checkpoint));
+                    const { foldCheckpointCorrections_ACU } = await import('./chat-service');
+                    await foldCheckpointCorrections_ACU(chat, isolationKey, targetIndex, targetAiFloor, source);
+                    if (!inRecoveryChat_ACU(operationScope)) throw new Error('聊天已切换，未保存删楼恢复。');
+                    fullToGraft = source.checkpoint!;
+                    untimedPerSheetToGraft.length = 0;
+                    lostRecords = getOrderedFrameSheetCheckpointRecords_ACU(source);
+                }
+
                 const spv79ToGraft = entry.spv79TransitionCheckpoint && !(existingTagData as any)?.spv79TransitionCheckpoint
                     ? deepClone_ACU(entry.spv79TransitionCheckpoint)
                     : null;
@@ -770,6 +790,9 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
 
                 if (fullToGraft) {
                     frame.checkpoint = fullToGraft;
+                    if (entry.newColumnProgress) {
+                        frame.newColumnProgress = { ...entry.newColumnProgress, ...frame.newColumnProgress };
+                    }
                     graftedCount += 1;
                     logWarn_ACU(`[删楼守卫] 被删楼层携带的回放根（reason=${fullToGraft.reason}）已前移嫁接到楼层 #${targetIndex}（isolationKey=[${isolationKey || '无标签'}]）。`);
                 }

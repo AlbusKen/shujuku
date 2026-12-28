@@ -3684,6 +3684,18 @@ export function collectReplayRootSchedule_ACU(
       for (const [sheetKey, state] of Object.entries(downgradedSchedule)) {
         mergeProgress_ACU(summary, sheetKey, state);
       }
+      // 后续帧的 JSON 导入没有完整存档。按回放顺序只检查当前替换中的表，
+      // 不重复扫描整帧，也不把过渡根已吸收的其他日志算进来。
+      if (Array.isArray(entry.operations)) {
+        for (const operation of entry.operations) {
+          if (operation?.kind !== 'data_replace') continue;
+          const importFrame: TableStorageFrameV2_ACU = { version: 2, logEntries: [{ ...entry, operations: [operation] }] };
+          for (const sheetKey of Object.keys(operation.data ?? {})) {
+            const baseline = getV2ImportBaselineAiFloor_ACU(importFrame, sheetKey, ref.aiFloor);
+            if (baseline) mergeProgress_ACU(summary, sheetKey, { lastImportBaselineAiFloor: baseline });
+          }
+        }
+      }
       applyEventToScheduleSummary_ACU(summary, entry, entryScheduleFloor_ACU(entry, ref.aiFloor));
     }
     applyDueIntroductions(Number.POSITIVE_INFINITY);
