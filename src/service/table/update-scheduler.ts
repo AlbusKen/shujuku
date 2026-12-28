@@ -12,8 +12,6 @@ import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performanc
 import { extractAutoFillErrorDetails_ACU, logAutoFillSkip_ACU, logAutoFillStage_ACU } from '../../shared/trigger-diagnostics';
 import { getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { resolveTableHistoryStatesFromChat_ACU } from './table-history';
-import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
-import { getLatestFrameSheetCheckpoint_ACU } from './storage-frame-v2-sheet-events';
 import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/message-handler';
 import type { TableUpdatePostCommitWarning_ACU } from './update-orchestrator';
 
@@ -133,17 +131,6 @@ export function buildAutoUpdatePlan_ACU(
         const effectiveUnrecordedFloors = indicesToUpdate.length;
 
         logDebug_ACU(`[Trigger Check] Table: ${table.name}, TotalAI: ${totalAiMessages}, Skip: ${skipFloors}, LastUpdated: ${lastUpdatedAiFloor}, Unrecorded: ${effectiveUnrecordedFloors}, Freq: ${frequency}`);
-
-        // 新空表历史追平从首楼起，但自动触发频率只数现有存档之后的新增楼层。
-        // 仅查已定位的引入帧与最近 frequency 条 AI 消息，不另扫聊天。
-        if (!logicalHistory && !lastUpdatedAiFloor && frequency > 0 && effectiveUnrecordedFloors >= frequency
-            && table.content?.length === 1 && history && 'latestDataMessageIndex' in history) {
-            const index = Number(history.latestDataMessageIndex);
-            const frame = index >= 0 && readIsolatedTagData_ACU(liveChat[index], isolationKey)?.storageFrame;
-            const cp = frame && getLatestFrameSheetCheckpoint_ACU(frame, sheetKey);
-            if (cp?.timeline?.kind === 'sheet_introduction' && cp.scheduleSummary?.lastImportBaselineAiFloor === 0
-                && indicesToUpdate.slice(-frequency).some(i => readIsolatedTagData_ACU(liveChat[i], isolationKey)?.storageFrame?.checkpoint?.kind === 'full')) continue;
-        }
 
         // updateFrequency=0：该表不参与自动更新
         if (frequency > 0 && effectiveUnrecordedFloors >= frequency && threshold > 0) {

@@ -6543,13 +6543,8 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         maxAiFloor: currentAiFloor,
         dropEmpty: true,
       }) ?? {};
-      // 换模板新引入的空表没有覆盖此前内容。显式记录零覆盖，区别于缺少摘要的旧聊天。
-      const emptyTemplateSheet = options.reason === 'chat_template_reconciliation'
-        && latestFullCheckpoint && target.index > latestFullCheckpoint.index
-        && !scheduleSummary.lastFilledAiFloor && !scheduleSummary.lastImportBaselineAiFloor
-        && introductionSheets.get(change.sheetKey)?.content.length === 1;
-      const baseline = emptyTemplateSheet ? 0 : introductionBaselineAiFloor_ACU(currentAiFloor, target.index, latestFullCheckpoint?.index, scheduleSummary);
-      if (baseline || emptyTemplateSheet) {
+      const baseline = introductionBaselineAiFloor_ACU(currentAiFloor, target.index, latestFullCheckpoint?.index, scheduleSummary);
+      if (baseline) {
         scheduleSummary.lastImportBaselineAiFloor = baseline;
         // 同次删除其他表时会直接建完整存档，不再持久化单表时间线。
         scheduleSummaryBySheet[change.sheetKey] = scheduleSummary;

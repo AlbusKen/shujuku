@@ -180,14 +180,14 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     await seed(10, 16);
     await template({ sheet_a: sheet('A', true), sheet_b: sheet('B'), sheet_c: sheet('C') });
     await cold();
-    expect(history('sheet_c').lastCompletedAiFloor).toBe(0);
+    expect(history('sheet_c')).toMatchObject({ introductionFloor: 16, lastImportBaselineAiFloor: 16, lastCompletedAiFloor: 16 });
+    advance(18);
     const plan = buildAutoUpdatePlan_ACU(host.chat, runtime.currentJsonTableData_ACU!, runtime.settings_ACU, '');
-    expect(plan.tablesToUpdate.find(item => item.sheetKey === 'sheet_c')?.indices).toEqual(
-      Array.from({ length: 16 }, (_, index) => index),
-    );
+    expect(plan.tablesToUpdate.find(item => item.sheetKey === 'sheet_c')?.indices).toEqual([16, 17]);
+    expect((await prepareManualCatchUpPlan_ACU(['sheet_c'])).plan?.waves.flatMap(w => w.messageIndices)).toEqual([16, 17]);
   });
 
-  it.each(['追平', '自动', '停止续填'])('100/160 缩比：新空表%s，存档前更正、当层合并、之后普通写入', async action => {
+  async function addEmptyTableAt16() {
     await seed(10, 16);
     const a = sheet('A'), b = sheet('B');
     a.updateConfig.updateFrequency = b.updateConfig.updateFrequency = 0;
@@ -196,31 +196,66 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     await template({ sheet_a: a, sheet_b: b, sheet_c: c });
     const initial = await cold();
     expect(initial.sheet_c.content).toEqual([['row_id', '名称']]);
+    return initial;
+  }
+
+  it.each(['追平', '自动'])('100/160 缩比：新空表%s只填加入层之后，不回补历史', async action => {
+    const initial = await addEmptyTableAt16();
+    expect(history('sheet_c').lastCompletedAiFloor).toBe(16);
+    expect((await prepareManualCatchUpPlan_ACU(['sheet_c'])).plan?.waves).toEqual([]);
+    expect(buildAutoUpdatePlan_ACU(host.chat, initial, runtime.settings_ACU, '').tablesToUpdate).toEqual([]);
+    const root = structuredClone(frame(10));
+    advance(18);
+    respondByFloor();
+    const result = action === '自动' ? await automatic() : await catchUp(['sheet_c']);
+    expect(result.success).toBe(true);
+    expect(requests()).toEqual([['sheet_c', [17]], ['sheet_c', [18]]]);
+    const final = await cold();
+    expect(values(final.sheet_c)).toEqual(['sheet_c-17', 'sheet_c-18']);
+    expect(history('sheet_c').lastCompletedAiFloor).toBe(18);
+    expect(frame(10)).toEqual(root);
+    expect(final.sheet_a.content).toEqual(initial.sheet_a.content);
+    for (const floor of [17, 18]) {
+      expect(frame(floor).logEntries).toMatchObject([{ targetMessageIndex: floor - 1, filledSheetKeys: ['sheet_c'] }]);
+      expect(frame(floor).logEntries[0]).not.toHaveProperty('ownerMessageIndex');
+    }
+    for (const maxMessageIndex of [9, 14, 15]) {
+      const early = await loadTableStateFromFramesV2Detailed_ACU(read(), '', {
+        maxMessageIndex, updateRuntimeState: false, skipSnapshotCache: true, compatibilityMode: 'disabled',
+      });
+      expect(early).not.toBeNull();
+      if (maxMessageIndex < 15) expect(early!.data.sheet_c).toBeUndefined();
+      else expect(early!.data.sheet_c).toEqual(initial.sheet_c);
+    }
+  });
+
+  it.each([false, true])('100/160 缩比：新空表从第 1 层手动重填，存档前更正、当层合并、之后普通写入，停止续填=%s', async stop => {
+    const initial = await addEmptyTableAt16();
     const keys = ['sheet_c'];
-    const controller = respondByFloor(action === '停止续填' ? 3 : 0);
+    runtime.settings_ACU.manualUpdateContextDepth = 16;
+    respondByFloor();
     const snaps: any[] = [];
     host.save.mockImplementation(async () => { write(); snaps.push(read()); });
-    if (action === '自动') {
-      const result = await automatic();
-      expect(result.success, result.errors?.join()).toBe(true);
-    } else {
-      const result = await catchUp(keys, controller);
-      if (action === '停止续填') {
-        expect(result.outcome, result.error).toBe('stopped');
-        const partial = await cold();
-        expect(values(partial.sheet_c)).toEqual(['sheet_c-1', 'sheet_c-2']);
-        expect(history('sheet_c').lastCompletedAiFloor).toBe(2);
-        const resumed = await catchUp(keys);
-        expect(resumed.success, resumed.error).toBe(true);
-        expect(resumed.committedBucketCount).toBe(14);
-      } else {
-        expect(result.success, result.error).toBe(true);
-        expect(result.committedBucketCount).toBe(16);
-      }
+    const run = (resumeSession: boolean) => orchestrateManualUpdate_ACU(keys, processUpdates_ACU, refresh, {
+      clearBeforeUpdate: true, resumeSession, onProgress: event => {
+        if (stop && !resumeSession && event.phase === 'preparing' && requests().length === 2) runtime._set_wasStoppedByUser_ACU(true);
+      },
+    });
+    const result = await run(false);
+    runtime._set_wasStoppedByUser_ACU(false);
+    expect(result.success, result.error).toBe(!stop);
+    if (stop) {
+      const partial = await cold();
+      expect(values(partial.sheet_c)).toEqual(['sheet_c-1', 'sheet_c-2']);
+      expect(history('sheet_c').lastCompletedAiFloor).toBe(2);
+      expect(requests()).toEqual([['sheet_c', [1]], ['sheet_c', [2]]]);
+      expect(frame(10).logEntries.map((entry: any) => entry.ownerMessageIndex)).toEqual([0, 1]);
+      const resumed = await run(true);
+      expect(resumed.success, resumed.error).toBe(true);
+      expect(resumed.resumedFromSession).toBe(true);
     }
     const final = await cold();
     const batches = Array.from({ length: 16 }, (_, i) => ['sheet_c', [i + 1]]);
-    if (action === '停止续填') batches.splice(2, 0, batches[2]);
     expect(requests()).toEqual(batches);
     const first = snaps.find(chat => frame(10, chat).logEntries.length === 9);
     expect(first).toBeDefined();

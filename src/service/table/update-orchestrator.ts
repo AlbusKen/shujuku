@@ -1099,19 +1099,25 @@ function sanitizeRetryFeedback_ACU(value: unknown, maxLength = MAX_RETRY_FEEDBAC
 function rebindBatchSheetKeys_ACU(
     keys: string[], source: Record<string, any> | null | undefined, target: Record<string, any>,
     options: { collectUnmatchedTarget: boolean },
-    refillSheets?: Record<string, any> | null,
+    refill?: { sheets: Record<string, any>; correctionIndex?: number },
 ) {
+    const refillSheets = refill?.sheets;
     const missing: UnmatchedSheetTableAliasEntry_ACU[] = [];
     if ((options.collectUnmatchedTarget || refillSheets) && source && keys.some(key => source[key] && !target[key])) {
         const claimedNames = new Set(Object.keys(target)
             .filter(key => key.startsWith('sheet_') && source[key])
             .map(key => canonicalizeDisplayName_ACU(target[key]?.name)).filter(Boolean));
         keys = keys.filter(key => {
-            if (target[key] || !claimedNames.has(canonicalizeDisplayName_ACU(source[key]?.name))) return true;
-            // 重填清理保留的同批空引入已占用旧名。让旧表按原键改名，新表只取已清理的结构。
+            if (target[key]) return true;
+            const nameTaken = claimedNames.has(canonicalizeDisplayName_ACU(source[key]?.name));
+            // 手动重填写入存档前更正时，允许选中的新表使用清理后的空结构；不带入后续行。
+            if (!nameTaken && refill?.correctionIndex === undefined) return true;
             if (refillSheets) {
-                if (refillSheets[key]?.content?.length !== 1) throw new Error('重填同名表缺少可信空表结构，无法安全写入。');
-                restoreReusedSheetNames_ACU(target, refillSheets);
+                if (refillSheets[key]?.content?.length !== 1) {
+                    if (!nameTaken) return true; // 沿用原别名解析，找不到可信目标仍拒绝。
+                    throw new Error('重填同名表缺少可信空表结构，无法安全写入。');
+                }
+                if (nameTaken) restoreReusedSheetNames_ACU(target, refillSheets);
                 target[key] = cloneJsonValue_ACU(refillSheets[key]);
                 return true;
             }
@@ -1710,7 +1716,6 @@ async function collectFutureReservedRowIdsBySheetKey_ACU(
     isolationKey: string,
     afterMessageIndex: number,
     sheetKeys: readonly string[],
-    historicalBase?: Record<string, Sheet_ACU>,
 ): Promise<Map<string, Set<string>>> {
     const reserved = new Map<string, Set<string>>();
     if (!Array.isArray(chat) || afterMessageIndex < 0 || afterMessageIndex >= chat.length - 1 || sheetKeys.length === 0) {
@@ -1746,11 +1751,6 @@ async function collectFutureReservedRowIdsBySheetKey_ACU(
         }
         for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
             if (record.checkpoint?.sheetKey) addSheetRows(record.checkpoint.sheetKey, record.checkpoint.data);
-            // 只借用零覆盖的空引入，不把后续手动数据或其它新表注入 SQLite 历史工作视图。
-            const cp = record.checkpoint;
-            if (historicalBase && cp?.timeline?.kind === 'sheet_introduction' && targetSet.has(cp.sheetKey)
-                && !historicalBase[cp.sheetKey] && cp.scheduleSummary?.lastImportBaselineAiFloor === 0
-                && cp.data?.content?.length === 1) historicalBase[cp.sheetKey] = cloneJsonValue_ACU(cp.data);
         }
         for (const entry of frame.logEntries || []) {
             if (!entry || typeof entry !== 'object') continue;
@@ -3837,10 +3837,6 @@ async function processGroupedRuntimeChunkCore_ACU(
             // 因此手动重填路径保持原有 fail-closed 拦截。
             const isManualRefillPath = Boolean(options.buildManualRefillSession);
             const allowHistoricalMissingTableSkip = isHistoricalBoundedSqlBucket && !isManualRefillPath;
-            const futureReservedRowIdsBySheetKey = !options.isImportMode && !isManualRefillPath && hasLaterMutations
-                ? await collectFutureReservedRowIdsBySheetKey_ACU(bucketLiveChat, executionScope.isolationKey,
-                    writeIndex, bucketSheetKeysForMergeBase, allowHistoricalMissingTableSkip ? mergedBatchData : undefined)
-                : undefined;
             let attemptPlannedJobs: PlannedGroupedRuntimeJob_ACU[];
             try {
                 attemptPlannedJobs = [];
@@ -3851,7 +3847,8 @@ async function processGroupedRuntimeChunkCore_ACU(
                         templateForLookup || schedulingIdentitySnapshot,
                         mergedBatchData,
                         { collectUnmatchedTarget: allowHistoricalMissingTableSkip },
-                        isManualRefillPath && isHistoricalBoundedSqlBucket ? schedulingIdentitySnapshot : null,
+                        isManualRefillPath && isHistoricalBoundedSqlBucket && schedulingIdentitySnapshot
+                            ? { sheets: schedulingIdentitySnapshot, correctionIndex: admission?.targetMessageIndex } : undefined,
                     );
                     if (rebindResult.unmatchedSourceSheets.length > 0) {
                         logWarn_ACU(
@@ -4115,6 +4112,18 @@ async function processGroupedRuntimeChunkCore_ACU(
                 break;
             }
             emitBucketProgress(bucketIndex, { phase: 'saving' });
+            const futureReservedRowIdsBySheetKey = (
+                !options.isImportMode
+                && !isManualRefillPath
+                && hasLaterMutations
+            )
+                ? await collectFutureReservedRowIdsBySheetKey_ACU(
+                    bucketLiveChat,
+                    executionScope.isolationKey,
+                    writeIndex,
+                    replacementSheetKeys,
+                )
+                : undefined;
             const applyResult = await applyUnifiedGroupFillResponses_ACU(responses, baseSnapshot, {
                 signal: options.abortController?.signal,
                 saveTargetIndex: bucket.saveTargetIndex,
