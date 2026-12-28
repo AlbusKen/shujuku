@@ -21,7 +21,8 @@ import { _set_TABLE_TEMPLATE_ACU } from '../../src/shared/defaults-json.js';
 import { applyChatTemplateSnapshotWithReconciliation_ACU, followGlobalTemplateForCurrentChat_ACU } from '../../src/service/template/template-preset-service';
 import * as runtime from '../../src/service/runtime/state-manager';
 import { buildCanonicalFullCheckpoint_ACU } from '../../src/service/table/canonical-checkpoint-builder';
-import { collectV2FullCheckpointIndices_ACU, writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
+import { captureAiMessageSnapshot_ACU } from '../../src/data/gateways/chat-message-snapshot';
+import { collectV2FullCheckpointIndices_ACU, persistTableMutationLogV2_ACU, writeInitFullCheckpointFrameV2_ACU } from '../../src/service/table/storage-frame-v2-persist';
 import { clearLiveReplayCache_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../../src/service/table/storage-frame-v2-replay';
 
 const host = vi.hoisted(() => ({ chat: [] as any[], id: 'new-column-fill', template: '', respond: vi.fn(), save: vi.fn() }));
@@ -181,6 +182,35 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     expect(getCurrentProviderMode()).toBe(mode);
   }
   const edit = (native: string, sql: string) => `<tableEdit><!--\n${mode === 'sqlite' ? sql : native}\n--></tableEdit>`;
+  it('探查：21 层已落盘的补列值经过 30 层整表 sheet_rebase 后冷读不丢', async () => {
+    const { mate } = await seed();
+    advance(21);
+    await applyTemplate({ mate, sheet_a: sheet('A', true), sheet_b: sheet('B') });
+    await coldStart(readChat());
+    const data = await replay();
+    const row = data.sheet_a.content[1];
+    expect(row).toEqual(['1', '原值', mode === 'sqlite' ? '待补' : null]);
+    row[2] = '已补';
+    const saved = await persistTableMutationLogV2_ACU({
+      source: 'group_fill', targetMessageIndex: 20, targetSnapshot: captureAiMessageSnapshot_ACU(host.chat, 20),
+      afterData: data, strictSave: true, filledSheetKeys: [], candidateChangedSheetKeys: ['sheet_a'],
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_a', rowId: '1', cells: row }],
+      transactionContext: { writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }], baseRevision: null, assertFresh: () => {}, runCommit: async task => task() },
+    });
+    expect(saved.saved, saved.error).toBe(true);
+    await coldStart(readChat());
+    expect((await replay()).sheet_a.content[1]).toEqual(['1', '原值', '已补']);
+    advance(30);
+    const changed = sheet('A', true);
+    changed.sourceData.note = '第二次模板变更';
+    await applyTemplate({ mate, sheet_a: changed, sheet_b: sheet('B') });
+    await coldStart(readChat());
+    const cp = frame(29).sheetTimelineEvents.find(({ checkpoint }: any) =>
+      checkpoint.sheetKey === 'sheet_a' && checkpoint.timeline.kind === 'sheet_rebase')?.checkpoint;
+    expect(cp.data.content).toHaveLength(3);
+    expect(cp.data.content[1]).toEqual(['1', '原值', '已补']);
+    expect((await replay()).sheet_a.content[1]).toEqual(['1', '原值', '已补']);
+  });
   async function addColumnAt21(withValues = true) {
     const { mate } = await seed(19, 19, Array.from({ length: 7 }, (_, i) => [String(i + 1), '原值']));
     advance(21);
