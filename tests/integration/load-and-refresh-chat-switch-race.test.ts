@@ -512,7 +512,7 @@ describe('B3 第二轮复核：聊天 A 晚于聊天 B 加载/刷新完成时不
     expect(state.currentJsonTableData?.sheet_a?.content).toEqual([['row_id', '物品名'], ['1', '旧聊天铁剑']]);
   });
 
-  it('R2A 必须证明：同一聊天加载期间只切换隔离标识时，原加载返回 scopeChanged 且不覆盖新标识，后续自动补载并最终载入新标识数据', async () => {
+  it('同一聊天加载期间隔离标识变化时返回 scopeChanged，不自动补载且保留已发布表格', async () => {
     const sheetIsoB = makeSheet('sheet_b', 'B聊天背包', [['1', '新标识圣盾']]);
     const dataIsoB = { mate: { type: 'chatSheets', version: 1 }, sheet_b: sheetIsoB } as any;
     const cpIsoB = buildCanonicalFullCheckpoint_ACU({
@@ -566,9 +566,12 @@ describe('B3 第二轮复核：聊天 A 晚于聊天 B 加载/刷新完成时不
       await gate.promise;
     };
 
-    // 1. 默认隔离标识 '' 开始加载（开头已把 currentJsonTableData 置为 null）并在旧格式迁移保存挂起
+    // 1. 保留已发布的数据，在旧格式迁移保存时挂起加载。
+    const published = { sheet_a: makeSheet('sheet_a', '已发布表', [['1', '保留']]) };
+    state.currentJsonTableData = published;
     const loadOldIsoPromise = loadOrCreateJsonTableFromChatHistory_ACU();
     await entered.promise;
+    expect(state.currentJsonTableData).toBe(published);
 
     // 2. 仍在同一聊天 chat-A，只切换隔离标识到 'isoB'（宿主不触发 CHAT_CHANGED，也无外部再手动发起加载）
     state.isolationKey = 'isoB';
@@ -581,10 +584,11 @@ describe('B3 第二轮复核：聊天 A 晚于聊天 B 加载/刷新完成时不
     expect(loadOldIsoResult.loaded).toBe(false);
     expect(loadOldIsoResult.scopeChanged).toBe(true);
 
-    // 4. 等待自动补载完成：当前运行时绝不停在 null/空表，而是准确载入 'isoB' 的真实数据
+    // 4. 等待所有加载结束，不能再为 isoB 发起第二次加载。
     await waitForJsonTableLoadIdle_ACU();
-    expect(state.currentJsonTableData).toMatchObject({
-      sheet_b: { content: [['row_id', '物品名'], ['1', '新标识圣盾']] },
-    });
+    expect(state.currentJsonTableData).toBe(published);
+    expect(state.currentJsonTableData.sheet_a.content).toEqual([['row_id', '物品名'], ['1', '保留']]);
+    expect(state.currentJsonTableData).not.toHaveProperty('sheet_b');
+    expect((await import('../../src/service/settings/settings-service')).applyTemplateScopeForCurrentChat_ACU).toHaveBeenCalledTimes(1);
   });
 });

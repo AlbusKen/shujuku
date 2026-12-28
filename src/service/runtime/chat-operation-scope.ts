@@ -101,17 +101,3 @@ export function chatOperationScopeMatches_ACU(
 
   return true;
 }
-
-/**
- * 判断当前是否仍在同一个聊天中，仅隔离标识发生了变化。
- * 用于在仅切换隔离标识（宿主不触发 CHAT_CHANGED）导致旧加载提前停止后，决定是否需要补一次面向新标识的加载。
- */
-export function isSameChatWithChangedIsolation_ACU(
-  expected: ChatOperationScopeSnapshot_ACU,
-  chatArg?: unknown[] | null,
-  isolationKeyArg?: string,
-): boolean {
-  const current = captureChatOperationScope_ACU(chatArg, isolationKeyArg);
-  if (current.isolationKey === expected.isolationKey) return false;
-  return chatOperationScopeMatches_ACU(expected, chatArg, expected.isolationKey);
-}
