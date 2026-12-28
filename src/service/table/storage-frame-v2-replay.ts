@@ -2434,6 +2434,31 @@ function isReplayedColumnAddition_ACU(
     && headers.includes(column.header) && previous.content[0].includes(column.header));
 }
 
+type HiddenReplaySheets_ACU = Map<string, { preHide: Sheet_ACU; sameFrame: Set<string> }>;
+
+// 仅看隐藏所在帧、屏障之前实际写过的行。日志已按回放顺序归一，同帧的后续写入不参与。
+function sameFrameRowsBeforeHide_ACU(
+  frame: TableStorageFrameV2_ACU,
+  afterSeq: number,
+  key: string,
+  identity?: ReplayIdentityMergeContext_ACU | null,
+): Set<string> {
+  const rows = new Set<string>();
+  for (const entry of getReplayOrderedFrameLogEntries_ACU(frame, { warnOnRepair: false })) {
+    if (entry.seq > afterSeq) break;
+    for (const op of entry.operations?.length ? entry.operations : entry.patches ?? []) {
+      if ('sheetKey' in op && redirectReplaySheetKey_ACU(identity, op.sheetKey) !== key) continue;
+      if (op.kind === 'row_upsert' || op.kind === 'row_delete') {
+        rows.add(String(op.rowId).trim());
+      } else if (op.kind === 'sheet_replace' || op.kind === 'data_replace') {
+        const replacement = op.kind === 'sheet_replace' ? op.sheet : op.data[key] as Sheet_ACU | undefined;
+        for (const row of replacement?.content.slice(1) ?? []) if (row[0]) rows.add(row[0]);
+      }
+    }
+  }
+  return rows;
+}
+
 async function applySheetCheckpointsForReplay_ACU(
   state: TableDataObject_ACU,
   checkpoints: TableSheetCheckpointV2_ACU[],
@@ -2443,7 +2468,7 @@ async function applySheetCheckpointsForReplay_ACU(
   identity?: ReplayIdentityMergeContext_ACU | null,
   allFrameTimelineCheckpoints?: readonly TableSheetCheckpointV2_ACU[],
   ref?: V2FrameRef_ACU,
-  hiddenSheets?: Map<string, Sheet_ACU>,
+  hiddenSheets?: HiddenReplaySheets_ACU,
 ): Promise<void> {
   if (checkpoints.length === 0) return;
   if (context?.enabled) invalidateReplayAliasContext_ACU(context);
@@ -2463,7 +2488,7 @@ function applyReplaySheetDefinitions_ACU(
   context?: ReplayAliasContext_ACU | null,
   metrics?: TableReplayMetricsV2_ACU,
   ref?: V2FrameRef_ACU,
-  hiddenSheets?: Map<string, Sheet_ACU>,
+  hiddenSheets?: HiddenReplaySheets_ACU,
 ): void {
   for (let index = 0; index < checkpoints.length; index += 1) {
     const checkpoint = checkpoints[index];
@@ -2471,7 +2496,10 @@ function applyReplaySheetDefinitions_ACU(
     if (checkpoint.timeline?.kind === 'sheet_hide') {
       // 只按重定向后的表键保存本次回放的行，不跨键按表名恢复。
       if (Object.prototype.hasOwnProperty.call(candidate, key)) {
-        hiddenSheets?.set(key, candidate[key] as Sheet_ACU);
+        if (hiddenSheets && ref) {
+          const sameFrame = sameFrameRowsBeforeHide_ACU(ref.frame, checkpoint.timeline.afterSeq, key, identity);
+          hiddenSheets.set(key, { preHide: candidate[key] as Sheet_ACU, sameFrame });
+        }
         delete candidate[key];
       }
     } else {
@@ -2481,17 +2509,26 @@ function applyReplaySheetDefinitions_ACU(
       const hidden = checkpoint.timeline?.kind === 'sheet_reveal' && sheet.content.length > 1
         ? hiddenSheets?.get(key) : undefined;
       if (hidden) hiddenSheets?.delete(key);
-      const previous = hidden ?? candidate[key] as Sheet_ACU | undefined;
+      const previous = hidden?.preHide ?? candidate[key] as Sheet_ACU | undefined;
       if (previous && (hidden || (checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
         && checkpoint.commitBatchId && isReplayedColumnAddition_ACU(ref, checkpoint.sheetKey, previous, sheet.content[0],
           checkpoint.scheduleSummary?.newColumns)))) {
         const defaults = new Map(sheet.content.slice(1).map(row => [row[0], row]));
         const indices = sheet.content[0].map(name => previous.content[0].indexOf(name));
         const added = ref?.frame.newColumnProgress?.[checkpoint.sheetKey];
-        // 模板快照只提供缺列的默认值，行的增删和顺序以当前回放为准。
-        sheet.content = [sheet.content[0], ...previous.content.slice(1).map(prior =>
-          indices.map((index, i) => index < 0 || (prior[index] === null && added?.some(c => c.header === sheet.content[0][i]))
-            ? defaults.get(prior[0])?.[i] ?? null : prior[index]))];
+        const project = (prior: (string | null)[]) => indices.map((index, i) =>
+          index < 0 || (!hidden && prior[index] === null && added?.some(c => c.header === sheet.content[0][i]))
+            ? defaults.get(prior[0])?.[i] ?? null : prior[index]);
+        if (hidden) {
+          // 恢复以快照为底，保留同帧写入及日志被清理后仅快照仍有的行。
+          for (const prior of previous.content.slice(1)) {
+            if (prior[0] && !hidden.sameFrame.has(prior[0])) defaults.set(prior[0], project(prior));
+          }
+          sheet.content = [sheet.content[0], ...defaults.values()];
+        } else {
+          // 加列以回放的行集合与顺序为准。
+          sheet.content = [sheet.content[0], ...previous.content.slice(1).map(project)];
+        }
       }
       const batchSource = allFrameTimelineCheckpoints ?? checkpoints;
       const batchIndex = allFrameTimelineCheckpoints ? allFrameTimelineCheckpoints.indexOf(checkpoint) : index;
@@ -3783,7 +3820,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
         if (added.length) pendingColumns.set(key, new Set(added.map(c => c.header)));
       }
     }
-    const hiddenSheets = new Map<string, Sheet_ACU>();
+    const hiddenSheets: HiddenReplaySheets_ACU = new Map();
     for (const ref of frameRefs) {
       if (ref.messageIndex < replayStartMessageIndex) continue;
       if (snapshotCaptureMessageIndex !== null && ref.messageIndex <= snapshotCaptureMessageIndex) {
@@ -4040,6 +4077,8 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
         // 常规模式无补锚时两者执行路径完全一致，其快照可供严格探针续放。
         if (options.compatibilityMode !== 'disabled'
           && compatibilityRepairs.length === 0
+          // 前缀快照只含活跃表，不能截在隐藏与恢复之间，否则续放会漏掉跨帧行。
+          && hiddenSheets.size === 0
           && identity.merges.length === 0
           && getTableReplayGeneration_ACU() === replayGeneration
           && !snapshotPrefix.some(recorded => frameHasTableEditDslOperation_ACU(recorded.frame))
