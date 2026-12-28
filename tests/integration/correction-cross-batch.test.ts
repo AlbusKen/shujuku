@@ -208,9 +208,9 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
       await writeChat();
     });
     const result=await runAuto();
-    if(kind==='success') console.log('FRAME_DETAIL',mode,JSON.stringify(old[19].TavernDB_ACU_IsolatedData[''].storageFrame.sheetTimelineEvents.map(({checkpoint:e}:any)=>({kind:e.timeline?.kind,reason:e.reason,rows:e.data?.content,summary:e.scheduleSummary}))));
-    console.log('PAIRED', mode,kind,paired,host.save.mock.calls.length,result.success,result.errors);
-    console.log('PAIR_STATE',mode,kind,JSON.stringify({hist:history(keys[0]),row:(runtime.currentJsonTableData_ACU as any)?.sheet_a?.content?.[1],frames:old.slice(18,20).map(m=>Object.keys(m.TavernDB_ACU_IsolatedData?.['']?.storageFrame||{}))}));
+
+
+
     expect(paired).toBe(true);
     expect(result.success).toBe(kind==='success');
     if(kind==='switch') {
@@ -222,13 +222,13 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     }
     if(kind==='reject') expect(JSON.stringify(old.slice(18,20))).toEqual(before);
     await coldStart();
-    console.log('DISK_STATE',mode,kind,JSON.stringify({hist:history(keys[0]),row:(await replay()).sheet_a.content[1],auto:auto().tablesToUpdate.map(t=>t.indices)}));
+
     if(kind==='success') {
       expect.soft(history(keys[0]).lastCompletedAiFloor).toBe(19);
       expect.soft(auto().tablesToUpdate.map(t=>t.indices)).toEqual([]);
       if(auto().tablesToUpdate.length){
         const again=await runAuto(); await coldStart();
-        console.log('REPEATED',mode,again.success,JSON.stringify(floors()),history(keys[0]).lastCompletedAiFloor);
+
       }
     }
     expect.soft((await replay()).sheet_a.content[1][1]).toBe(kind==='success'?'更改':'原值');
@@ -284,11 +284,11 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     const progress=terminal();
     if(stop) expect(result.outcome).toBe('stopped');
     expect(progress.totalBuckets).toBe(count); expect(stageCalls).toEqual([]); expect(spy).not.toHaveBeenCalled();
-    console.log('CROSS',mode,stop,JSON.stringify({calls,boundaryCounts,stageCalls,success:result.success,outcome:result.outcome,error:result.error,count:result.committedBucketCount,progress,rows:keys.map(k=>(runtime.currentJsonTableData_ACU as any)[k].content),plan:(await prepareManualCatchUpPlan_ACU(keys)).plan?.waves.map(w=>[w.messageIndices,w.sheetKeys])}));
+
     if(stop) {
       const resumed=await catchUp();
       await coldStart();
-      console.log('RESUME',mode,stop,JSON.stringify({calls,boundaryCounts,success:resumed.success,error:resumed.error,progress:terminal(),rows:keys.map(k=>(runtime.currentJsonTableData_ACU as any)[k].content)}));
+
       expect(resumed.success).toBe(true);
       expect(result.committedBucketCount).toBe(stop-1); expect(calls.length).toBe(stop+resumed.committedBucketCount); expect(terminal().totalBuckets).toBe(resumed.committedBucketCount);
     } else {

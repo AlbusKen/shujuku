@@ -218,7 +218,7 @@ describe.each(['native', 'sqlite'] as const)('P2NV3 (%s)', mode => {
     await coldStart();
     const after = await replay();
     advance(21);
-    console.log('AUDIT reveal',mode,kind,JSON.stringify({original,writes,result:result.success,error:result.error,rows:after.sheet_a?.content,b:after.sheet_b?.content,plan:plan(),progress:pending()}));
+
     expect(result.success,result.error).toBe(true);
     if (kind.includes('rebase')) expect(original).toContainEqual(['sheet_a','sheet_rebase']);
     expect.soft(after.sheet_a.content[0]).toEqual(data.sheet_a.content[0]);
@@ -254,7 +254,7 @@ describe.each(['native', 'sqlite'] as const)('P2NV3 (%s)', mode => {
     const result = await manual(true);
     spy.mockRestore();
     if(!switched) {
-      await coldStart(); console.log('AUDIT fault',mode,result.success,result.error,JSON.stringify((await replay()).sheet_a.content));
+      await coldStart();
       host.chat=old; runtime._set_allChatMessages_ACU(old);
     }
     expect(injected).toBe(1);
@@ -285,7 +285,7 @@ describe.each(['native', 'sqlite'] as const)('P2NV3 (%s)', mode => {
     expect(result.success,result.error).toBe(true);
     const after=await replay();
     advance(21);
-    console.log('EDITOR',mode,floor,clear,JSON.stringify({initial,saves,after:after.sheet_a.content,plan:plan(),pending:pending()}));
+
     expect.soft(after.sheet_a.content[0]).toEqual(['row_id','名称','备注']);
     expect(names(after)).toEqual(['原值','保留','本次']);
     expect.soft(pending()).toEqual(before);

@@ -45,7 +45,7 @@ vi.mock('../../src/service/worldbook/pipeline', () => ({
 }));
 
 const mate = { type: 'chatSheets', version: 1 };
-const disk = `tests/integration/.n2v-main-${process.pid}.json`;
+const disk = `tests/integration/.correction-resume-${process.pid}.json`;
 const write = () => writeFileSync(disk, JSON.stringify(host.chat));
 const read = () => JSON.parse(readFileSync(disk, 'utf8'));
 const frame = (floor: number, chat = host.chat) => chat[floor - 1]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame;
@@ -202,6 +202,28 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     expect(values(roots[at90+1].checkpoint.data.sheet_c)).toEqual(floors.slice(0,100).map(i=>`sheet_c-${i}`));
     for(let i=110;i<=160;i+=10)expect(frame(i).logEntries[0].targetMessageIndex).toBe(i-1);
   });
+  it.each([false, true])('重填会话落后于持久化批末，续跑不重复，冷启动=%s', async restart => {
+    await fresh160();
+    const run = (resumeSession: boolean) => orchestrateManualUpdate_ACU(['sheet_c'], processUpdates_ACU, refresh, {
+      clearBeforeUpdate: true, resumeSession, onProgress: e => {
+        if (!resumeSession && e.phase === 'preparing' && requests().length === 2) runtime._set_wasStoppedByUser_ACU(true);
+      },
+    });
+    expect((await run(false)).success).toBe(false);
+    runtime._set_wasStoppedByUser_ACU(false);
+    const session = host.chat[99].TavernDB_ACU_IsolatedData[''].manualRefillSessionV1;
+    expect(session.perSheetProgress.sheet_c.lastCommittedMessageIndex).toBe(19);
+    session.perSheetProgress.sheet_c.lastCommittedMessageIndex = 9;
+    session.perSheetProgress.sheet_c.committedBatchCount = 1;
+    write();
+    if (restart) await cold();
+    const result = await run(true);
+    expect(result.success, result.error).toBe(true);
+    const floors = Array.from({ length: 160 }, (_, i) => i + 1);
+    expect(requests().flatMap(r => r[1])).toEqual(floors);
+    expect(values((await cold()).sheet_c)).toEqual(floors.map(i => `sheet_c-${i}`));
+  });
+
   it.each(['不停','手动','追平'])('决定6 实数100/160 手动重填续跑=%s',async step=>{
     await fresh160(); const snaps:any[]=[];
     host.save.mockImplementation(async()=>{write(); snaps.push(read());});
@@ -217,7 +239,7 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
       const partial=await cold(); expect(values(partial.sheet_c)).toEqual(all.slice(0,20));
       expect(history('sheet_c').lastCompletedAiFloor).toBe(20);
       const resumed=step==='手动'?await run(true):await catchUp(['sheet_c']);
-      console.log('RESUMED160',mode,step,resumed.success,resumed.error,requests().length);
+
       expect(resumed.success,resumed.error).toBe(true);
     }
     const after=await cold();
@@ -225,15 +247,15 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     expect(requests().flatMap(r=>r[1])).toEqual(Array.from({length:160},(_,i)=>i+1));
     const at90=snaps.find(c=>frame(100,c).logEntries.length===9);
     expect(frame(100,at90).logEntries).toMatchObject(Array.from({length:9},(_,i)=>({targetMessageIndex:99,ownerMessageIndex:10*i+9})));
-    console.log('AT100',mode,step,JSON.stringify({ends:requests().map(r=>r[1].at(-1)),rootRows:frame(100).checkpoint.data.sheet_c?.content.length,owners:frame(100).logEntries.map((e:any)=>e.ownerMessageIndex)}));
+
     const at100=snaps.find(c=>frame(100,c).checkpoint.data.sheet_c?.content.length===101);
     if(step==='追平') expect.soft(frame(100).logEntries.filter((e:any)=>e.ownerMessageIndex!==undefined).map((e:any)=>e.ownerMessageIndex)).toEqual([]);
     else { expect(at100).toBeDefined(); expect(frame(100,at100).logEntries).toEqual([]); }
     for(const [,batch] of requests()) {const i=batch.at(-1); if(i>100) expect(frame(i).logEntries[0]).toMatchObject({targetMessageIndex:i-1});}
-    console.log('SESSION',mode,step,(await import('../../src/service/chat/chat-service')).readManualRefillSession_ACU(host.chat,'').status);
+
     if(step==='追平') {
       const length=requests().length; const stale=await run(true); const reread=await cold();
-      console.log('STALE',mode,JSON.stringify({success:stale.success,error:stale.error,extra:requests().length-length,rows:values(reread.sheet_c).length}));
+
       expect.soft(requests()).toHaveLength(length);
       expect.soft(values(reread.sheet_c).length).toBe(160);
     }
@@ -277,7 +299,7 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     advance(22);write();await cold();respondByFloor();
     runtime.settings_ACU.manualUpdateContextDepth=3;runtime.settings_ACU.manualUpdateBatchSize=1;
     const out=await orchestrateManualUpdate_ACU(['sheet_a'],processUpdates_ACU,refresh,{clearBeforeUpdate:true});
-    const after=await cold(); console.log('MULTI',mode,kind,out.success,out.error,JSON.stringify(after.sheet_a.content));
+    const after=await cold();
     expect(out.success,out.error).toBe(true);
     expect(values(after.sheet_a)).toEqual(['原值','保留','sheet_a-20','sheet_a-21','sheet_a-22']);
     expect(after.sheet_a.content[0]).toEqual(['row_id','名称','备注']);
@@ -294,7 +316,7 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     host.id=id;runtime._set_currentChatFileIdentifier_ACU(id);
     expect(host.respond).toHaveBeenCalledOnce(); expect(result.success).toBe(false);
     expect(result.committedBucketCount??0).toBe(0); expect(JSON.stringify(fresh)).toBe(untouched);
-    const after=await cold();console.log('SWITCH_FIRST',mode,result.error,JSON.stringify(after.sheet_a?.content));
+    const after=await cold();
     expect(values(after.sheet_a)).toEqual(['原值','保留']);
   });
   it('同层加列，手动从1楼开始重填不丢列',async()=>{
@@ -302,7 +324,7 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     const before=await cold();expect(before.sheet_a.content[0]).toContain('备注');
     runtime.settings_ACU.manualUpdateContextDepth=21;runtime.settings_ACU.manualUpdateBatchSize=2;respondByFloor();
     const result=await orchestrateManualUpdate_ACU(['sheet_a'],processUpdates_ACU,refresh,{clearBeforeUpdate:true});
-    const after=await cold();console.log('FROM1',mode,result.success,result.error,JSON.stringify(after.sheet_a.content[0]));
+    const after=await cold();
     expect(result.success,result.error).toBe(true); expect(values(after.sheet_a)).toEqual(Array.from({length:21},(_,i)=>`sheet_a-${i+1}`));
     expect(after.sheet_a.content[0]).toEqual(before.sheet_a.content[0]);
   });

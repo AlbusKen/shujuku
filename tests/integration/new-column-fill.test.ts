@@ -470,13 +470,18 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     await seed(15);
     advance(21);
     await coldStart();
+    host.save.mockImplementationOnce(async () => {
+      writeChat();
+      expect(frame(18).logEntries[0].ownerMessageIndex).toBe(17);
+    });
     host.respond.mockResolvedValueOnce(edit('updateRow(0,0,{"0":"更正"})', "UPDATE sheet_a SET name='更正' WHERE row_id=1"))
       .mockResolvedValue(empty);
     const result = await orchestrateManualCatchUp_ACU(['sheet_a'], refresh);
     expect(result.success, result.error).toBe(true);
     expect(floors()).toEqual([[16,17,18], [19,20,21]]);
     expect(result.committedBucketCount).toBe(2);
-    expect(host.chat[18].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].ownerMessageIndex).toBe(17);
+    expect(frame(18).checkpoint.data.sheet_a.content[1]).toEqual(['1', '更正']);
+    expect(frame(18).logEntries.some((entry: any) => entry.ownerMessageIndex === 17)).toBe(false);
     await coldStart();
     expect(runtime.currentJsonTableData_ACU?.sheet_a.content.slice(1)).toEqual([['1', '更正'], ['2', '保留']]);
   });

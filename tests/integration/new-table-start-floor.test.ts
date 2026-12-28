@@ -355,6 +355,31 @@ describe.each(['native', 'sqlite'] as const)('加入覆盖楼层 (%s)', mode => 
     await plans(added, 22);
   });
 
+  it.each(['隐藏恢复', '改名', '换键归并'])('已填表%s后追平沿用自己的进度', async action => {
+    const key = await init();
+    await fill(key, '1');
+    const added = await addAt(5);
+    const data = await replay();
+    if (action === '隐藏恢复') {
+      await switchTemplate({ mate: data.mate, [added]: data[added] });
+      await switchTemplate(JSON.parse(host.template));
+    } else if (action === '改名') {
+      expect(await useVisualizerData().loadFromCurrentContext()).toBe(true);
+      useVisualizerStore().currentSheetKey = key;
+      useVisualizerConfigEditing().renameSheet('改名后');
+      await save();
+      expect((await replay())[key].name).toBe('改名后');
+    } else {
+      const { [key]: original, ...rest } = data;
+      await switchTemplate({ ...rest, sheet_rekey: { ...original, uid: 'sheet_rekey' } });
+    }
+    await refresh();
+    advance(7);
+    const active = getSortedSheetKeys_ACU(await replay()).find(k => k !== added)!;
+    expect(history(active).lastTrackedUpdateAiFloor).toBe(2);
+    expect((await prepareManualCatchUpPlan_ACU([active])).plan?.waves.flatMap(w => w.messageIndices)).toEqual([2, 3, 4, 5, 6]);
+  });
+
   it('A 改名 B 同批新建 A，只有新 A 从加入层之后起算', async () => {
     const key = await init();
     await fill(key, '1');

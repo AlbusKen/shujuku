@@ -184,7 +184,7 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     advance(18);
     const plan = buildAutoUpdatePlan_ACU(host.chat, runtime.currentJsonTableData_ACU!, runtime.settings_ACU, '');
     expect(plan.tablesToUpdate.find(item => item.sheetKey === 'sheet_c')?.indices).toEqual([16, 17]);
-    expect((await prepareManualCatchUpPlan_ACU(['sheet_c'])).plan?.waves.flatMap(w => w.messageIndices)).toEqual([16, 17]);
+    expect((await prepareManualCatchUpPlan_ACU(['sheet_c'])).plan?.waves.flatMap(w => w.messageIndices)).toEqual(Array.from({ length: 18 }, (_, i) => i));
   });
 
   async function addEmptyTableAt16() {
@@ -199,21 +199,25 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     return initial;
   }
 
-  it.each(['追平', '自动'])('100/160 缩比：新空表%s只填加入层之后，不回补历史', async action => {
+  it.each(['追平', '自动'])('100/160 缩比：新空表%s，只有追平回补历史', async action => {
     const initial = await addEmptyTableAt16();
     expect(history('sheet_c').lastCompletedAiFloor).toBe(16);
-    expect((await prepareManualCatchUpPlan_ACU(['sheet_c'])).plan?.waves).toEqual([]);
+    const floors = Array.from({ length: 18 }, (_, i) => i + 1);
+    expect((await prepareManualCatchUpPlan_ACU(['sheet_c'])).plan?.waves.flatMap(w => w.messageIndices)).toEqual(floors.slice(0, 16).map(f => f - 1));
     expect(buildAutoUpdatePlan_ACU(host.chat, initial, runtime.settings_ACU, '').tablesToUpdate).toEqual([]);
     const root = structuredClone(frame(10));
     advance(18);
     respondByFloor();
     const result = action === '自动' ? await automatic() : await catchUp(['sheet_c']);
     expect(result.success).toBe(true);
-    expect(requests()).toEqual([['sheet_c', [17]], ['sheet_c', [18]]]);
+    if (action === '自动') expect(requests()).toEqual([['sheet_c', [17]], ['sheet_c', [18]]]);
+    else expect(requests()).toEqual(floors.map(f => ['sheet_c', [f]]));
     const final = await cold();
-    expect(values(final.sheet_c)).toEqual(['sheet_c-17', 'sheet_c-18']);
+    if (action === '自动') expect(values(final.sheet_c)).toEqual(['sheet_c-17', 'sheet_c-18']);
+    else expect(values(final.sheet_c)).toEqual(floors.map(f => `sheet_c-${f}`));
     expect(history('sheet_c').lastCompletedAiFloor).toBe(18);
-    expect(frame(10)).toEqual(root);
+    if (action === '自动') expect(frame(10)).toEqual(root);
+    else expect(values(frame(10).checkpoint.data.sheet_c)).toEqual(floors.slice(0, 10).map(f => `sheet_c-${f}`));
     expect(final.sheet_a.content).toEqual(initial.sheet_a.content);
     for (const floor of [17, 18]) {
       expect(frame(floor).logEntries).toMatchObject([{ targetMessageIndex: floor - 1, filledSheetKeys: ['sheet_c'] }]);
@@ -224,7 +228,8 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
         maxMessageIndex, updateRuntimeState: false, skipSnapshotCache: true, compatibilityMode: 'disabled',
       });
       expect(early).not.toBeNull();
-      if (maxMessageIndex < 15) expect(early!.data.sheet_c).toBeUndefined();
+      if (action === '追平') expect(values(early!.data.sheet_c)).toEqual(floors.slice(0, maxMessageIndex + 1).map(f => `sheet_c-${f}`));
+      else if (maxMessageIndex < 15) expect(early!.data.sheet_c).toBeUndefined();
       else expect(early!.data.sheet_c).toEqual(initial.sheet_c);
     }
   });

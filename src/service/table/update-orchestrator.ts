@@ -710,6 +710,7 @@ export interface ManualCatchUpPlanningResult_ACU {
     success: boolean;
     error?: string;
     plan?: ManualCatchUpPlan_ACU;
+    unfilledIntroductions?: ReadonlySet<string>;
 }
 
 type SettleStagedBoundaryResult_ACU =
@@ -1099,7 +1100,7 @@ function sanitizeRetryFeedback_ACU(value: unknown, maxLength = MAX_RETRY_FEEDBAC
 function rebindBatchSheetKeys_ACU(
     keys: string[], source: Record<string, any> | null | undefined, target: Record<string, any>,
     options: { collectUnmatchedTarget: boolean },
-    refill?: { sheets: Record<string, any>; correctionIndex?: number },
+    refill?: { sheets: Record<string, any>; correctionIndex?: number; eligible?: ReadonlySet<string> },
 ) {
     const refillSheets = refill?.sheets;
     const missing: UnmatchedSheetTableAliasEntry_ACU[] = [];
@@ -1109,6 +1110,7 @@ function rebindBatchSheetKeys_ACU(
             .map(key => canonicalizeDisplayName_ACU(target[key]?.name)).filter(Boolean));
         keys = keys.filter(key => {
             if (target[key]) return true;
+            if (refill?.eligible && !refill.eligible.has(key)) return true;
             const nameTaken = claimedNames.has(canonicalizeDisplayName_ACU(source[key]?.name));
             // 手动重填写入存档前更正时，允许选中的新表使用清理后的空结构；不带入后续行。
             if (!nameTaken && refill?.correctionIndex === undefined) return true;
@@ -3505,6 +3507,7 @@ async function processGroupedRuntimeChunkCore_ACU(
         respectGlobalStop?: boolean;
         /** 手动追平 run 专用标记：执行阶段再次发生 migration 视为 topology drift 并中止。 */
         manualCatchUpRun?: boolean;
+        unfilledIntroductions?: ReadonlySet<string>;
         /** 提交模式：stage_only 只更新 run 级 staging overlay，不写聊天 V2 frame。 */
         commitMode?: 'persist_v2' | 'stage_only';
         stagingSession?: TableFillStagingSession_ACU;
@@ -3861,8 +3864,11 @@ async function processGroupedRuntimeChunkCore_ACU(
                         templateForLookup || schedulingIdentitySnapshot,
                         mergedBatchData,
                         { collectUnmatchedTarget: allowHistoricalMissingTableSkip },
-                        (isManualRefillPath || options.manualCatchUpRun) && isHistoricalBoundedSqlBucket && schedulingIdentitySnapshot
-                            ? { sheets: schedulingIdentitySnapshot, correctionIndex: admission?.targetMessageIndex ?? (refillCandidate || options.manualCatchUpRun ? writeIndex : undefined) } : undefined,
+                        (isManualRefillPath || options.unfilledIntroductions?.size) && isHistoricalBoundedSqlBucket && schedulingIdentitySnapshot
+                            ? { sheets: schedulingIdentitySnapshot,
+                                eligible: options.unfilledIntroductions,
+                                correctionIndex: admission?.targetMessageIndex ?? (refillCandidate || options.manualCatchUpRun ? writeIndex : undefined),
+                            } : undefined,
                     );
                     if (rebindResult.unmatchedSourceSheets.length > 0) {
                         logWarn_ACU(
@@ -5325,6 +5331,7 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
     const effectiveAiMessageIndices = collectEffectiveAiMessageIndices_ACU(chat);
     const isolationKey = getCurrentIsolationKey_ACU();
     const progress: NewColumnProgress_ACU = {};
+    const unfilledIntroductions = new Set<string>();
     const inputs = selectedSheetKeys.map(sheetKey => {
         const sheet = runtimeTableData?.[sheetKey] || templateData[sheetKey] || {};
         const history = resolveTableHistoryStateFromChat_ACU(chat, {
@@ -5337,6 +5344,7 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
         const updateConfig = sheet.updateConfig || {};
         const groupId = Number.isFinite(updateConfig.groupId) ? Math.trunc(updateConfig.groupId) : -1;
         const preset = resolveTableApiPresetOverride_ACU(sheet.name) || String(settings_ACU.tableApiPreset || '').trim();
+        if (history.introductionFloor && !history.lastTrackedUpdateAiFloor) unfilledIntroductions.add(sheetKey);
         return {
             sheetKey,
             // 仅追平忽略新表的加入基线。没有本表填写记录时从零开始，否则接续本表实际填写前沿。
@@ -5367,7 +5375,7 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
         }
         plan.waves.unshift(...additions.waves);
     }
-    return { success: true, plan };
+    return { success: true, plan, unfilledIntroductions };
 }
 
 /**
@@ -5849,6 +5857,7 @@ export async function orchestrateManualCatchUp_ACU(
     const normalPlan = (input: ManualCatchUpPlan_ACU) => columnWaves.length
         ? { ...input, waves: input.waves.filter(wave => !wave.newColumnBatch) } : input;
     let plan = normalPlan(planningResult.plan);
+    let unfilledIntroductions = planningResult.unfilledIntroductions;
     let selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
     const confirmedBaselinePlan = options.confirmedPlan && columnWaves.length
         ? { ...options.confirmedPlan, waves: options.confirmedPlan.waves.filter(w => !w.newColumnBatch) }
@@ -6389,6 +6398,7 @@ export async function orchestrateManualCatchUp_ACU(
                 };
             }
             plan = normalPlan(replannedResult.plan);
+            unfilledIntroductions = replannedResult.unfilledIntroductions;
             selectedSheetKeys = [...new Set(plan.waves.flatMap(wave => wave.sheetKeys))].sort();
             if (!catchUpPlanMatchesConfirmedScope_ACU(confirmedBaselinePlan, plan)) {
                 return {
@@ -6466,7 +6476,18 @@ export async function orchestrateManualCatchUp_ACU(
         }
     }
 
-    const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
+    const chat = getChatArray_ACU();
+    const isolationKey = getCurrentIsolationKey_ACU();
+    const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(chat, isolationKey).filter(({ index }) => {
+        const frame = readIsolatedTagData_ACU(chat[index], isolationKey)?.storageFrame;
+        // 前一批更正为缺表写入的空表头已是存档基底，不是续跑时新遇到的结构变化。
+        if (!frame?.checkpoint || !frame.logEntries.some(entry => entry.ownerMessageIndex !== undefined)) return true;
+        return getFrameSheetCheckpointRecords_ACU(frame).some(({ checkpoint }) => checkpoint.timeline && (
+            checkpoint.timeline.kind !== 'sheet_introduction' || checkpoint.commitBatchId
+            || !checkpoint.scheduleSummary?.lastFilledAiFloor
+        )) || frame.logEntries.some(entry => entry.operations?.some(op =>
+            op.kind === 'sheet_replace' || op.kind === 'sheet_schema_migrate'));
+    });
     const waveSegments = plan.waves.map(wave => splitMessageIndicesAtSchemaBoundaries_ACU(wave.messageIndices, null, schemaBoundaries));
     const totalBuckets = plan.waves.reduce((count, wave, index) => {
         for (const chunk of groupChunks(wave.groups)) {
@@ -6768,6 +6789,7 @@ export async function orchestrateManualCatchUp_ACU(
                     abortController: options.abortController,
                     respectGlobalStop: false,
                     manualCatchUpRun: true,
+                    unfilledIntroductions,
                     replaceExistingIncremental: true,
                     preserveReadableExistingIncremental: true,
                     syncAfterCommit: false,
@@ -8187,6 +8209,34 @@ export async function orchestrateManualUpdate_ACU(
             });
             resumedFromSession = true;
             effectiveRangeIndices = [...loadedSession.rangeIndices];
+            // 会话可能比同次重填落盘的行更旧。只检查已定位的会话帧，不从其它运行或旧填表推断。
+            const range = new Set(effectiveRangeIndices);
+            for (const index of sessionRead.allMessageIndices) {
+                const tag = readIsolatedTagData_ACU(liveChat[index], preflightIsolationKey);
+                if (tag?.manualRefillSessionV1?.runId !== loadedSession.runId) continue;
+                const frame = tag.storageFrame;
+                if (!frame) continue;
+                const advance = (key: string, owner: number) => {
+                    if (!range.has(owner) || !loadedSession.targetSheetKeys.includes(key)) return;
+                    const progress = manualRefillSession!.perSheetProgress[key];
+                    if (owner <= (progress?.lastCommittedMessageIndex ?? -1)) return;
+                    manualRefillSession!.perSheetProgress[key] = {
+                        lastCommittedMessageIndex: owner,
+                        committedBatchCount: (progress?.committedBatchCount ?? 0) + 1,
+                        updatedAt: loadedSession.updatedAt,
+                    };
+                };
+                for (const entry of frame.logEntries) {
+                    if (entry.createdAt < loadedSession.createdAt || (entry.source !== 'group_fill' && entry.source !== 'manual_fill')) continue;
+                    for (const key of entry.filledSheetKeys) advance(key, entry.ownerMessageIndex ?? index);
+                }
+                if (frame.checkpoint && range.has(index) && !frame.logEntries.some(entry => entry.ownerMessageIndex !== undefined)) {
+                    for (const key of loadedSession.targetSheetKeys) {
+                        const floor = frame.checkpoint.scheduleSummary?.[key]?.lastFilledAiFloor;
+                        if (floor && allAiMessageIndices[floor - 1] === index && manualRefillSession.perSheetProgress[key]) advance(key, index);
+                    }
+                }
+            }
             effectiveBatchSize = loadedSession.batchSize;
             effectiveRefillCleanupIndices = allAiMessageIndices.filter(
                 index => index >= effectiveRangeIndices[0] && index <= effectiveRangeIndices[effectiveRangeIndices.length - 1],

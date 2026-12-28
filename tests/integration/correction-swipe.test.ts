@@ -34,7 +34,7 @@ function setup(storageMode: 'native' | 'sqlite') {
   const data = { mate: { type: 'acu', version: 1 }, sheet_beta: sheet('beta', [['1', 'old']]) };
   chat[100].TavernDB_ACU_IsolatedData = slot({ version: 2, checkpoint: { kind: 'full', reason: 'compaction', createdAt: 1, data }, logEntries: [] });
   vi.spyOn(profiles, 'readProfileTemplateFromStorage_ACU').mockReturnValue(JSON.stringify(data));
-  const file = `tests/integration/.n2v-swipe-${process.pid}-${storageMode}.json`; files.add(file); writeFileSync(file,JSON.stringify(chat));
+  const file = `tests/integration/.correction-swipe-${process.pid}-${storageMode}.json`; files.add(file); writeFileSync(file,JSON.stringify(chat));
   const saveChat = vi.fn(async () => { writeFileSync(file,JSON.stringify(chat)); });
   _set_SillyTavern_API_ACU({ chat, chatId, getCurrentChatId: () => chatId, saveChat, chatMetadata: {} } as any);
   async function fill(index: number, key: 'alpha' | 'beta', rows: string[][], catchUp = false) {
@@ -112,7 +112,7 @@ describe.each(['native', 'sqlite'] as const)('%s 存档更正', mode => {
     if(kind==='合并后仅改进度') frame(afterChat).manualRefillProgress.completedUntilMessageIndex=40;
     else {frame(afterChat).logEntries=[];frame(afterChat).checkpoint.data.sheet_beta.content[1][1]='other';}
     const result=planNativeSwipeStateReconcileForWrite_ACU({beforeChat:chat,afterChat,isolationKey:'',targetIndex:100,policy:'sync_or_invalidate',source:'manual_crud'});
-    console.log('SWIPE',mode,kind,result.map(r=>r.action));
+
     expect(result).toMatchObject([{messageIndex:100,action:'invalidated'}]);
   });
   it('合并过的帧不能凭与共同起点不同就放行普通追加', async () => {

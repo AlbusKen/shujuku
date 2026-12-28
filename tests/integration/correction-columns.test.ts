@@ -78,7 +78,7 @@ async function applyTemplate(template: Record<string, any>) {
 }
 
 describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
-  const disk = `tests/integration/.n2v-col-${process.pid}-${mode}.json`;
+  const disk = `tests/integration/.correction-columns-${process.pid}-${mode}.json`;
   const writeChat = () => writeFileSync(disk, JSON.stringify(host.chat));
   const readChat = () => JSON.parse(readFileSync(disk, 'utf8'));
   const frame = (index: number) => host.chat[index].TavernDB_ACU_IsolatedData?.['']?.storageFrame;
@@ -226,7 +226,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     expect((strict?.data.sheet_a as any).content[1]).toEqual(['1', '历史修改', '首批']);
     expect(frame(19).logEntries[0].operations[0].cells).toEqual(cells);
     await coldStart(readChat().slice(0, 10));
-    console.log('PAST',mode,JSON.stringify({root:frame(9).checkpoint.data.sheet_a.content,now:(await replay()).sheet_a.content}));
+
     expect((await replay()).sheet_a.content[1]).toEqual(['1','原值','首批']);
   });
   async function root10(many=false) {
@@ -249,7 +249,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     await root10(); runtime.settings_ACU.manualUpdateBatchSize=size;
     const out=await catchUp(); expect(out.success,out.error).toBe(true);
     await coldStart(readChat());
-    console.log('MERGE',mode,size,JSON.stringify({requests:floors(),root:frame(9).checkpoint.data.sheet_a.content,logs:frame(9).logEntries.map((e:any)=>e.ownerMessageIndex),final:(await replay()).sheet_a.content}));
+
     expect((await replay()).sheet_a.content.slice(1).map((r:string[])=>r[2])).toEqual(['填1','填2']);
     expect(frame(9).logEntries).toEqual([]);
     expect(frame(9).checkpoint.data.sheet_a.content[1]).toEqual(['1','原值','填1']);
@@ -266,7 +266,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     if(action==='删除') chat.splice(11,1); else chat[11]={is_user:false,mes:'新回复'};
     host.chat=chat; writeChat(); await coldStart(readChat());
     const rows=(await replay()).sheet_a.content;
-    console.log('DROP',mode,action,JSON.stringify({rows,progress:history('sheet_a').newColumns}));
+
     expect(rows[1][2]).toBe('填1');
     expect(rows[2][2]).not.toBe('填2');
     expect(history('sheet_a').newColumns![0].completedAiFloor).toBe(10);
@@ -328,7 +328,7 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
       edit(`insertRow(0,{"0":"普通${n}"})`, `INSERT INTO sheet_a(name) VALUES('普通${n}');`);});
     const out=await catchUp();expect(out.success,out.error).toBe(true);await coldStart(readChat());
     const progress=frame(20).manualRefillProgress;
-    console.log('COUNT',mode,JSON.stringify({calls:floors().length,actual:out.committedBucketCount,total:progress?.totalBuckets}));
+
     expect(out.committedBucketCount).toBe(floors().length);
     expect(progress.totalBuckets).toBe(out.committedBucketCount);
   });

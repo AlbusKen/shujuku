@@ -668,13 +668,26 @@ describe('R3F 多组手动重填', () => {
     async function startRefill({ run, targets }: Awaited<ReturnType<typeof grouped>>) {
       const contents = () => targets.map(key => structuredClone(h.state.currentJsonTableData![key].content));
       expect(contents()).toEqual(targets.map(() => [header, ...old]));
-      // 外层第一个 preparing 位于预清理及 reload 之后、第一次有界回放之前。
-      let afterReload: string[][][] | undefined;
+      const frames = (disk: string) => JSON.parse(disk).map((msg: any) => msg.TavernDB_ACU_IsolatedData);
+      const before = frames(readFileSync(chatPath, 'utf8'));
+      let beforeFirstCommit: unknown;
+      let firstCommit = '';
+      h.saveChatToHostStrict.mockImplementation(async () => {
+        const saved = JSON.stringify(h.state.chat);
+        if (!firstCommit && beforeFirstCommit && saved.includes(`${targets[0]}-1`)) firstCommit = saved;
+        writeFileSync(chatPath, saved);
+      });
       const result = await run(false, event => {
-        if (event.phase === 'preparing') afterReload ??= contents();
+        if (event.phase === 'preparing') beforeFirstCommit ??= frames(readFileSync(chatPath, 'utf8'));
       });
       expect(result.success, result.error).toBe(true);
-      expect(afterReload).toEqual(targets.map(() => [header]));
+      expect(beforeFirstCommit).toEqual(before);
+      const first = await loadTableStateFromFramesV2Detailed_ACU(JSON.parse(firstCommit), '', {
+        updateRuntimeState: false, compatibilityMode: 'disabled', skipSnapshotCache: true,
+      });
+      const saved = targets.map(key => (first!.data[key] as any)?.content ?? []);
+      expect(JSON.stringify(saved)).not.toContain('旧数据');
+      expect(JSON.stringify(saved)).toContain(`${targets[0]}-1`);
     }
 
     function checkPrompts(targets: string[]) {
