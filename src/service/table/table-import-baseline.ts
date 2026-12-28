@@ -29,9 +29,10 @@ export function getV2ImportBaselineAiFloor_ACU(
   const sheetCheckpoint = getLatestFrameSheetCheckpoint_ACU(frame, sheetKey);
   const persistedFloor = Math.max(
     validBaselineFloor_ACU(checkpoint?.scheduleSummary?.[sheetKey]?.lastImportBaselineAiFloor, messageAiFloor),
-    // 引入事件需结合此前的身份及填写记录判定；手动重填可能已越过这条结构记录。
-    sheetCheckpoint?.timeline?.kind === 'sheet_introduction' ? 0
-      : validBaselineFloor_ACU(sheetCheckpoint?.scheduleSummary?.lastImportBaselineAiFloor, messageAiFloor),
+    // 单表结构快照可能沿用旧加入层，不能据此认定导入；加入层由回放按表身份和填写记录判定。
+    sheetCheckpoint?.reason === 'import'
+      ? validBaselineFloor_ACU(sheetCheckpoint.scheduleSummary?.lastImportBaselineAiFloor, messageAiFloor)
+      : 0,
   );
   const isLegacyRestore = checkpoint?.kind === 'full' && checkpoint.reason === 'import'
     && Boolean(checkpoint.data?.[sheetKey])

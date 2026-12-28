@@ -3002,7 +3002,16 @@ export function applyTablePatchV2_ACU(
     const meta = deepClone_ACU(patch.meta || {});
     assertMetaUpdateDoesNotChangeDdl_ACU(patch);
     const sourceData = meta.sourceData;
-    if (meta.name !== undefined) sheet.name = meta.name;
+    if (meta.name !== undefined) {
+      // 追平已把改名和新表前移时，历史中间名可能已归另一键。保留本键的名称和别名，仍应用其余元数据。
+      const name = canonicalizeDisplayName_ACU(meta.name);
+      if (name && name !== canonicalizeDisplayName_ACU(sheet.name) && Object.keys(state).some(key =>
+        key.startsWith('sheet_') && key !== patch.sheetKey && canonicalizeDisplayName_ACU((state[key] as Sheet_ACU)?.name) === name)) {
+        if (sourceData) delete sourceData.tableAliases;
+      } else {
+        sheet.name = meta.name;
+      }
+    }
     if (meta.orderNo !== undefined) sheet.orderNo = meta.orderNo;
     if (meta.updateConfig !== undefined) sheet.updateConfig = meta.updateConfig;
     if (meta.exportConfig !== undefined) sheet.exportConfig = meta.exportConfig;
