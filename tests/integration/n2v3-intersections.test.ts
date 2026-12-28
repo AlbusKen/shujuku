@@ -470,6 +470,9 @@ describe.each(['native', 'sqlite'] as const)('N2V3 三处修复交界对抗 (%s)
   it.each(['分次模板', '编辑器同次', '编辑器分次'] as const)(
     '交界3（规则4/5+决定6）：改名后同名重建新表(%s)，跨存档层一键追平合并且原表数据与名称完整',
     async variant => {
+      // 每个变体都重建聊天，编辑器不能沿用上个变体按聊天 ID 保存的模板。
+      host.id += `-${variant}`;
+      runtime._set_currentChatFileIdentifier_ACU(host.id);
       advance(12);
       const a = makeSheet('sheet_a', '甲表', 0, false, 1);
       const b = makeSheet('sheet_b', '乙表原', 1, false, 2);

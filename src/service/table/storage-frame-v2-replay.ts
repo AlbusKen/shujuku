@@ -17,7 +17,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
 import { appendCorrectionColumns_ACU, mergeNewColumnProgress_ACU } from './new-column-fill';
 import { applySheetSchemaMigrationOperation_ACU } from './table-schema-migration';
 import { canonicalizeDisplayName_ACU, getPhysicalTableNameFromResolvedMap_ACU, getPhysicalTableNameForSheet_ACU, resolvePhysicalTableNames_ACU } from '../../shared/sheet-identity';
-import { parseDDLTableName, removeDDLColumnAtIndex_ACU } from '../../shared/ddl-utils';
+import { parseDDLColumnNames, parseDDLTableName, removeDDLColumnAtIndex_ACU } from '../../shared/ddl-utils';
 import { isSqlActiveTemplateSheet_ACU } from '../../shared/sql-active-template';
 import { decodeSqlIdentifier_ACU, rebindSqlMutationColumnReferences_ACU, rebindSqlMutationTableReferences_ACU } from '../../shared/sql-mutation-table-rebind';
 import { buildSheetColumnAliasMap_ACU, buildSheetTableAliasMap_ACU, type SheetAliasMapResult_ACU, type SheetColumnAliasMapResult_ACU, type SheetColumnAliasEvidence_ACU } from '../../shared/sql-read-resolver';
@@ -2237,15 +2237,17 @@ export function supersedeSameNameSheetForReplay_ACU(
   // 复用同批归并候选（已排除同批隐藏或即将让出名字的表），按已有持久键应用数据。
   const existing = candidate[incomingKey] as Sheet_ACU | undefined;
   const incomingName = canonicalizeDisplayName_ACU(incomingSheet.name);
-  // 无批次标识的旧模板仍须逐事件按名归并。
-  if ((batchContext || stage.startsWith('sheet_replace'))
-    && existing && incomingName && incomingName !== canonicalizeDisplayName_ACU(existing.name)
-    && sameNameKeys.some(key => canonicalizeDisplayName_ACU((upcomingIdentities?.get(key) ?? candidate[key] as Sheet_ACU).name) === incomingName)) {
-    incomingSheet.name = existing.name;
-    incomingSheet.sourceData = { ...incomingSheet.sourceData, tableAliases: existing.sourceData?.tableAliases };
+  const occupiedNames = new Set(batchContext?.batchOtherIdentityNames);
+  // 旧模板无批次的换名仍按事件归并；同键同名的历史别名不是跨键接管证据。
+  if (existing && sameNameKeys.length
+    && (batchContext || stage.startsWith('sheet_replace') || incomingName === canonicalizeDisplayName_ACU(existing.name))) {
+    for (const key of sameNameKeys) {
+      occupiedNames.add(canonicalizeDisplayName_ACU((upcomingIdentities?.get(key) ?? candidate[key] as Sheet_ACU).name));
+    }
+    if (occupiedNames.has(incomingName)) incomingSheet.name = existing.name;
     sameNameKeys.length = 0;
   }
-  const canonicalKey = candidate[incomingKey] ? incomingKey : sameNameKeys[0] ?? incomingKey;
+  const canonicalKey = sameNameKeys[0] ?? incomingKey;
   let before = candidate[canonicalKey] as Sheet_ACU | undefined;
   const canonicalName = canonicalizeDisplayName_ACU(incomingSheet.name);
   const rowCount = (sheet: Sheet_ACU | undefined): number => (Array.isArray(sheet?.content) ? Math.max(0, sheet!.content.length - 1) : 0);
@@ -2276,10 +2278,10 @@ export function supersedeSameNameSheetForReplay_ACU(
     });
   }
   if (before && mode !== 'replace') Object.assign(incomingSheet, reuseSheetDataByName_ACU(before, incomingSheet, mode));
-  if (batchContext && batchContext.batchOtherIdentityNames.size > 0 && Array.isArray(incomingSheet.sourceData?.tableAliases)) {
+  if (occupiedNames.size > 0 && Array.isArray(incomingSheet.sourceData?.tableAliases)) {
     const filteredAliases = incomingSheet.sourceData.tableAliases.filter(alias => {
       const canonical = canonicalizeDisplayName_ACU(alias);
-      return !canonical || !batchContext.batchOtherIdentityNames.has(canonical);
+      return !canonical || !occupiedNames.has(canonical);
     });
     if (filteredAliases.length !== incomingSheet.sourceData.tableAliases.length) {
       incomingSheet.sourceData = { ...incomingSheet.sourceData };
@@ -2481,6 +2483,7 @@ async function applySheetCheckpointsForReplay_ACU(
   allFrameTimelineCheckpoints?: readonly TableSheetCheckpointV2_ACU[],
   ref?: V2FrameRef_ACU,
   hiddenSheets?: HiddenReplaySheets_ACU,
+  pendingColumns?: ReadonlyMap<string, Set<string>>,
 ): Promise<void> {
   if (checkpoints.length === 0) return;
   if (context?.enabled) invalidateReplayAliasContext_ACU(context);
@@ -2488,7 +2491,7 @@ async function applySheetCheckpointsForReplay_ACU(
   // sheet checkpoint 属 JS 语义：离开 SQL 段先 materialize（导出并 dispose）。
   if (runtime) await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
   const candidate = deepClone_ACU(state);
-  applyReplaySheetDefinitions_ACU(candidate, checkpoints, identity, allFrameTimelineCheckpoints, context, metrics, ref, hiddenSheets);
+  applyReplaySheetDefinitions_ACU(candidate, checkpoints, identity, allFrameTimelineCheckpoints, context, metrics, ref, hiddenSheets, pendingColumns);
   replaceState_ACU(state, candidate);
 }
 
@@ -2501,6 +2504,7 @@ function applyReplaySheetDefinitions_ACU(
   metrics?: TableReplayMetricsV2_ACU,
   ref?: V2FrameRef_ACU,
   hiddenSheets?: HiddenReplaySheets_ACU,
+  pendingColumns?: ReadonlyMap<string, Set<string>>,
 ): void {
   for (let index = 0; index < checkpoints.length; index += 1) {
     const checkpoint = checkpoints[index];
@@ -2522,6 +2526,16 @@ function applyReplaySheetDefinitions_ACU(
         ? hiddenSheets?.get(key) : undefined;
       if (hidden) hiddenSheets?.delete(key);
       const previous = hidden?.preHide ?? candidate[key] as Sheet_ACU | undefined;
+      // 追平新表时，原始引入不应把已前移的列当成删列隐藏。
+      const pending = pendingColumns?.get(key);
+      if (previous && pending?.size && checkpoint.timeline?.kind === 'sheet_introduction') {
+        const later = previous.content[0].filter((name): name is string => !!name && pending.has(name) && !sheet.content[0].includes(name));
+        if (later.length) {
+          const extended = appendCorrectionColumns_ACU(sheet, previous, later);
+          sheet.sourceData = extended.sourceData;
+          sheet.content[0] = extended.content[0];
+        }
+      }
       if (previous && (hidden || (checkpoint.timeline?.kind === 'sheet_rebase' && checkpoint.reason === 'schema_change'
         && checkpoint.commitBatchId && isReplayedColumnAddition_ACU(ref, checkpoint.sheetKey, previous, sheet.content[0],
           checkpoint.scheduleSummary?.newColumns)))) {
@@ -3231,10 +3245,13 @@ async function applyTableOperationV2Core_ACU(
         && existing.content[0].length > before.headers.length
         && existing.content[0].every((header, i) => i < before.headers.length
           ? header === before.headers[i] : !!header && pending.has(header));
-      const additions = corrected ? targetHeaders.filter(name => !before.headers.includes(name) && pending.has(name)) : [];
+      // 前移列使用最终显示名，原加列事件中它可能尚未改名。按 DDL 物理名定位迁移目标。
+      const targets = restore ? parseDDLColumnNames(existing.sourceData?.ddl || '').map(name =>
+        operation.targetSchema.columns.findIndex(column => column.physicalName === name)) : [];
+      const additions = restore ? existing.content[0].filter((_, i) => i >= before.headers.length && targets[i] >= 0) : [];
       for (const header of additions) pending?.delete(header);
-      if (corrected && additions.length && before.headers.length < targetHeaders.length
-        && targetHeaders.every(header => existing.content[0].includes(header))) return;
+      if (restore && additions.length && before.headers.length < targetHeaders.length
+        && targetHeaders.every((header, i) => targets[i] === i && existing.content[0][i] === header)) return;
       if (restore) {
         // 从实际 DDL 剥离前移列，不能直接拿日志声明的 beforeSchema 覆盖基底来绕开校验。
         let ddl = existing.sourceData?.ddl || '';
@@ -3248,14 +3265,14 @@ async function applyTableOperationV2Core_ACU(
         const migrated = candidate[operation.sheetKey] as Sheet_ACU;
         // 若先改名、后加列，本次迁移目标尚未包含后续前移列。
         const later = existing.content[0].slice(before.headers.length)
-          .filter((header): header is string => !!header && !migrated.content[0].includes(header));
+          .filter((header, i): header is string => !!header && targets[before.headers.length + i] < 0);
         if (later.length) {
           const extended = appendCorrectionColumns_ACU(migrated, existing, later);
           migrated.sourceData = extended.sourceData;
           migrated.content[0] = extended.content[0];
         }
         for (let i = before.headers.length; i < existing.content[0].length; ++i) {
-          const target = migrated.content[0].indexOf(existing.content[0][i]);
+          const target = targets[i] >= 0 ? targets[i] : migrated.content[0].indexOf(existing.content[0][i]);
           for (let r = 1; r < migrated.content.length; ++r) migrated.content[r][target] = existing.content[r][i];
         }
       }
@@ -3827,7 +3844,8 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       for (const [key, columns] of Object.entries(rootFrame.newColumnProgress ?? {})) {
         const merged = rootFrame.checkpoint?.scheduleSummary?.[key]?.newColumns;
         const added = columns.filter(c => merged?.some(m => m.header === c.header) || rootFrame.sheetTimelineEvents?.some(({ checkpoint: cp }) =>
-          cp.sheetKey === key && !cp.commitBatchId && cp.timeline?.kind === 'sheet_rebase' && cp.reason === 'schema_change'
+          cp.sheetKey === key && cp.reason === 'schema_change'
+          && (cp.timeline?.kind === 'sheet_introduction' || (!cp.commitBatchId && cp.timeline?.kind === 'sheet_rebase'))
           && cp.data.content[0].includes(c.header)));
         if (added.length) pendingColumns.set(key, new Set(added.map(c => c.header)));
       }
@@ -3867,7 +3885,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       const applyDueIntroductions = async (nextSeq: number): Promise<void> => {
         const due = pendingIntroductions.filter(checkpoint => checkpoint.timeline!.afterSeq < nextSeq);
         if (due.length === 0) return;
-        await applySheetCheckpointsForReplay_ACU(state, due, runtime, metrics, aliasContext, identity, introductions, ref, hiddenSheets);
+        await applySheetCheckpointsForReplay_ACU(state, due, runtime, metrics, aliasContext, identity, introductions, ref, hiddenSheets, pendingColumns);
         for (const checkpoint of due) {
           if (checkpoint.commitBatchId && checkpoint.timeline?.kind === 'sheet_rebase') {
             for (const name of checkpoint.data.content[0]) if (name) pendingColumns.get(checkpoint.sheetKey)?.delete(name);

@@ -4070,10 +4070,11 @@ async function persistTableMutationLogV2Core_ACU(
       }
     }
     if (!frame.newColumnProgress && !frame.checkpoint?.scheduleSummary) return;
-    for (const key of progressKeys) {
+    // 无记录新表从首楼正常追平时没有补列批次，补锚仍需知道哪些列来自后续加列。
+    for (const key of catchUp && !options.newColumnProgress ? filledSheetKeys : progressKeys) {
       const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
       if (Array.isArray(columns)) latestColumns.set(key, mergeNewColumnProgress_ACU(latestColumns.get(key), columns));
-      if (!options.newColumnProgress && columns?.some(column => column.autoPending)) {
+      if (options.source === 'auto_fill' && !options.newColumnProgress && columns?.some(column => column.autoPending)) {
         const cp = getLatestFrameSheetCheckpoint_ACU(frame, key);
         if (cp?.timeline?.kind === 'sheet_rebase' && cp.reason === 'schema_change') columnSchemas.set(key, cp.data);
       }
@@ -4635,6 +4636,12 @@ async function persistTableMutationLogV2Core_ACU(
           // 引入锚点已提供结构。若该表的首个操作就是整表替换，只记初始行，
           // 避免回放时清除后来补到加入层之前的行。同批后续替换仍按整表覆盖。
           if (timelineKind === 'sheet_introduction') {
+            // 本次引入已带上最终表头；与补列 rebase 同样登记前移列，不推进补填进度。
+            if (catchUp && introductions.has(sheetKey)) {
+              const added = latestColumns.get(sheetKey)?.filter(column => column.addedAiFloor > aiFloor
+                && anchorSheet.content[0].includes(column.header));
+              if (added?.length) (frame.newColumnProgress ??= {})[sheetKey] = deepClone_ACU(added);
+            }
             const index = operations.findIndex(op => 'sheetKey' in op && op.sheetKey === sheetKey);
             const initial = operations[index];
             if (initial?.kind === 'sheet_replace') {
