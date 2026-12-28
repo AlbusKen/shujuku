@@ -2578,6 +2578,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         manualRefillProgress?: ManualRefillProgressV2_ACU;
         manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
         refillOperations?: TableMutationOperationV2_ACU[];
+        batchStartMessageIndex?: number;
         refillCleanup?: import('../chat/chat-service').ManualRefillCleanup_ACU;
         syncAfterCommit?: boolean;
         baseRevision?: string | null;
@@ -2692,6 +2693,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         }
         const committed = await runTableUpdateCommit_ACU({
             source: 'group_fill', reason: '补新列', signal: options.signal, chatView: options.chatView, swipeBody: options.swipeBody,
+            batchStartMessageIndex: options.batchStartMessageIndex,
             chatKey: capturedChatKey, isolationKey: capturedIsolationKey, baseRevision: options.baseRevision,
             writeSet: buildWriteSetForSheetKeys_ACU([...allTargetSheetKeySet], data), workingDataMode: 'none',
             targetMessageIndex: options.saveTargetIndex, targetSheetKeys: modifiedKeys, trackingSheetKeys: modifiedKeys,
@@ -2889,6 +2891,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         const commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
             source: normalFillSource_ACU(options.updateMode),
             reason: 'applyUnifiedGroupFillResponses:runtime_sql',
+            batchStartMessageIndex: options.batchStartMessageIndex,
             applyRefillCleanup: options.refillCleanup?.apply,
             ...requestGuard,
             chatKey: capturedCommitChatKey,
@@ -3306,6 +3309,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             commitResult = await runTableUpdateCommit_ACU<{ modifiedKeys: string[] }>({
                 source: normalFillSource_ACU(options.updateMode),
                 reason: 'applyUnifiedGroupFillResponses:snapshot',
+                batchStartMessageIndex: options.batchStartMessageIndex,
                 applyRefillCleanup: options.refillCleanup?.apply,
                 signal: options.signal,
                 ...(options.chatView ? { chatView: options.chatView } : {}),
@@ -3857,8 +3861,8 @@ async function processGroupedRuntimeChunkCore_ACU(
                         templateForLookup || schedulingIdentitySnapshot,
                         mergedBatchData,
                         { collectUnmatchedTarget: allowHistoricalMissingTableSkip },
-                        isManualRefillPath && isHistoricalBoundedSqlBucket && schedulingIdentitySnapshot
-                            ? { sheets: schedulingIdentitySnapshot, correctionIndex: admission?.targetMessageIndex ?? (refillCandidate ? writeIndex : undefined) } : undefined,
+                        (isManualRefillPath || options.manualCatchUpRun) && isHistoricalBoundedSqlBucket && schedulingIdentitySnapshot
+                            ? { sheets: schedulingIdentitySnapshot, correctionIndex: admission?.targetMessageIndex ?? (refillCandidate || options.manualCatchUpRun ? writeIndex : undefined) } : undefined,
                     );
                     if (rebindResult.unmatchedSourceSheets.length > 0) {
                         logWarn_ACU(
@@ -4136,6 +4140,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                 : undefined;
             const applyResult = await applyUnifiedGroupFillResponses_ACU(responses, baseSnapshot, {
                 signal: options.abortController?.signal,
+                batchStartMessageIndex: replacementMessageIndices[0],
                 saveTargetIndex: bucket.saveTargetIndex,
                 updateMode: bucket.updateMode,
                 isImportMode: options.isImportMode === true,
@@ -5334,7 +5339,8 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
         const preset = resolveTableApiPresetOverride_ACU(sheet.name) || String(settings_ACU.tableApiPreset || '').trim();
         return {
             sheetKey,
-            lastCompletedAiFloor: history.lastCompletedAiFloor,
+            // 仅追平忽略新表的加入基线。没有本表填写记录时从零开始，否则接续本表实际填写前沿。
+            lastCompletedAiFloor: history.introductionFloor ? history.lastTrackedUpdateAiFloor : history.lastCompletedAiFloor,
             groupId,
             // 追平的分批粒度跟手动面板的「每 N 层合并为一次填表」走，不读自动填表的 updateBatchSize。
             batchSize: resolveManualUpdateBatchSize_ACU(),
@@ -6467,8 +6473,8 @@ export async function orchestrateManualCatchUp_ACU(
             for (const segment of waveSegments[index]) count += countCatchUpChunkBuckets_ACU(chunk, segment.indices);
         }
         return count;
-    }, 0);
-    let committedBucketCount = 0;
+    }, columnCommits);
+    let committedBucketCount = columnCommits;
     let activeWaveIndex = 0;
     let lastCommittedBucketTargetIndex: number | null = null;
     const completedSheetMessageIndexByKey: Record<string, number> = {};
@@ -6900,8 +6906,8 @@ export async function orchestrateManualCatchUp_ACU(
         return {
             success: true,
             outcome: 'complete',
-            committedBucketCount: committedBucketCount + columnCommits,
-            dataCommitted: committedBucketCount + columnCommits > 0,
+            committedBucketCount,
+            dataCommitted: committedBucketCount > 0,
             replayVerified: true,
             terminalProgressSaved: true,
             catchUpPlan: plan,

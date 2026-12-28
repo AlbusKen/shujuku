@@ -115,7 +115,7 @@ export interface PersistTableMutationV2Options_ACU extends TableFillRequestGuard
   manualCatchUpRunId?: string;
   performanceRunId?: string;
   performanceParentSpanId?: string;
-  transactionContext?: Pick<TableWriteTransactionContext_ACU, 'runCommit' | 'baseRevision' | 'writeSet' | 'assertFresh'>;
+  transactionContext?: Pick<TableWriteTransactionContext_ACU, 'runCommit' | 'baseRevision' | 'writeSet' | 'assertFresh'> & { batchStartMessageIndex?: number };
 }
 
 export interface PersistTableMutationLogBatchTargetV2_ACU {
@@ -4054,7 +4054,13 @@ async function persistTableMutationLogV2Core_ACU(
     : options.source === 'auto_fill' ? filledSheetKeys : [];
   const latestColumns = new Map<string, import('./new-column-fill').NewColumnFill_ACU[]>();
   const columnSchemas = new Map<string, Sheet_ACU>();
-  const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length ? frame => {
+  const catchUp = options.manualRefillProgress?.mode === 'catch_up' && options.manualRefillProgress.status === 'committed';
+  const sessions = new Map<number, ManualRefillSessionStateV1_ACU>();
+  const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length || catchUp ? (frame, index) => {
+    if (catchUp) {
+      const session = readIsolatedTagData_ACU(chat[index], isolationKey)?.manualRefillSessionV1;
+      if (session && isValidManualRefillSessionStateV1_ACU(session)) sessions.set(index, session);
+    }
     if (!frame.newColumnProgress && !frame.checkpoint?.scheduleSummary) return;
     for (const key of progressKeys) {
       const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
@@ -4677,8 +4683,38 @@ async function persistTableMutationLogV2Core_ACU(
     logDebug_ACU(`[V2 Persist] 仅更新 manualRefillProgress，不追加 mutation entry: messageIndex=${target.index}`);
   }
 
-  const mergeCorrections = fill && (!isProgressOnly || options.newColumnProgress) && !correction && frame.checkpoint && frame.logEntries.some(log => log.ownerMessageIndex !== undefined);
   replacementIsolatedDataByMessageIndex.set(target.index, isolatedData);
+  // 追平与重填共用同一批末前沿；覆盖后不能再从较早帧复活旧会话。
+  if (sessions.size) {
+    const active = [...sessions.values()].sort((a,b) => b.updatedAt - a.updatedAt)[0];
+    const end = active.rangeIndices[active.rangeIndices.length - 1];
+    const covered = active.targetSheetKeys.filter(key => filledSheetKeys.includes(key)
+      && requested.index > (active.perSheetProgress[key]?.lastCommittedMessageIndex ?? -1));
+    if (covered.length) {
+      const next = deepClone_ACU(active);
+      next.updatedAt = Date.now();
+      for (const key of covered) next.perSheetProgress[key] = {
+        lastCommittedMessageIndex: Math.min(end, requested.index), updatedAt: next.updatedAt,
+        committedBatchCount: (active.perSheetProgress[key]?.committedBatchCount ?? 0) + 1,
+      };
+      if (next.targetSheetKeys.every(key => next.perSheetProgress[key]?.lastCommittedMessageIndex === end)) {
+        for (const [index, session] of sessions) {
+          if (session.runId !== active.runId) continue;
+          const slot = replacementIsolatedDataByMessageIndex.get(index) ?? cloneIsolatedData_ACU(chat[index]);
+          delete slot[isolationKey].manualRefillSessionV1;
+          replacementIsolatedDataByMessageIndex.set(index, slot);
+        }
+      } else isolatedData[isolationKey].manualRefillSessionV1 = next;
+    }
+  }
+  const start = options.transactionContext?.batchStartMessageIndex ?? requested.index;
+  const reachedRoot = fill && (!isProgressOnly || options.newColumnProgress) && rootIndex !== undefined
+    && start <= rootIndex && rootIndex <= requested.index;
+  const rootSlot = reachedRoot ? replacementIsolatedDataByMessageIndex.get(rootIndex!) ?? cloneIsolatedData_ACU(chat[rootIndex!]) : undefined;
+  const rootFrame = rootSlot?.[isolationKey]?.storageFrame as TableStorageFrameV2_ACU | undefined;
+  const mergeCorrections = rootFrame?.checkpoint && (rootFrame.logEntries.some(log => log.ownerMessageIndex !== undefined)
+    || rootFrame.sheetTimelineEvents?.some(({ checkpoint: cp }) => !cp.commitBatchId && cp.timeline?.kind === 'sheet_rebase'
+      && cp.reason === 'schema_change' && rootFrame.newColumnProgress?.[cp.sheetKey]?.some(column => cp.data.content[0].includes(column.header))));
   if (temporaryBaselineUpgrade || provisionalConvergenceReplay) {
     const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
     const candidateValidationError = temporaryBaselineUpgrade
@@ -4712,22 +4748,26 @@ async function persistTableMutationLogV2Core_ACU(
     );
     if (typeof validated === 'string') return { saved: false, error: validated };
     // 严格试放已包含新引入表及同楼旧日志，直接吸收这一层，不能再执行两遍。
-    if (mergeCorrections) {
-      if (!validated) return { saved: false, error: '无法回放存档层，未合并更正记录。' };
-      const data = validated;
-      const ref = { frame, messageIndex: target.index, aiFloor };
+    if (mergeCorrections && rootFrame && rootSlot && rootIndex !== undefined) {
+      // 跨根批的行仍归批末，合并只吸收存档帧自身，不能将批末行提前写入。
+      const data = target.index === rootIndex ? validated : (await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
+        maxMessageIndex: rootIndex, updateRuntimeState: false, compatibilityMode: 'disabled', backgroundFixation: 'skip',
+      }))?.data;
+      if (!data) return { saved: false, error: '无法回放存档层，未合并更正记录。' };
+      const ref = { frame: rootFrame, messageIndex: rootIndex, aiFloor: aiFloor - chat.slice(rootIndex + 1, requested.index + 1).filter(m => m && !m.is_user).length };
       const scheduleSummary = collectReplayRootSchedule_ACU(preWriteChat, isolationKey, {
-        frameRefs: [ref], checkpointRef: ref, rootMessageIndex: target.index, transitionRef: null,
+        frameRefs: [ref], checkpointRef: ref, rootMessageIndex: rootIndex, transitionRef: null,
       });
-      frame.checkpoint = { ...frame.checkpoint!, data, scheduleSummary };
-      delete frame.checkpoint.event;
-      frame.logEntries = [];
+      rootFrame.checkpoint = { ...rootFrame.checkpoint!, data, scheduleSummary };
+      delete rootFrame.checkpoint.event;
+      rootFrame.logEntries = [];
       // 已生效的快照不能覆盖合并后的行；隐藏表仍须保留恢复数据。
-      const hidden = getFrameSheetCheckpointRecords_ACU(frame).map(record => record.checkpoint)
+      const hidden = getFrameSheetCheckpointRecords_ACU(rootFrame).map(record => record.checkpoint)
         .filter(cp => cp.timeline?.kind === 'sheet_hide' && !data[cp.sheetKey]);
-      delete frame.perSheetCheckpoints;
-      delete frame.sheetTimelineEvents;
-      appendFrameSheetTimelineEvents_ACU(frame, hidden);
+      delete rootFrame.perSheetCheckpoints;
+      delete rootFrame.sheetTimelineEvents;
+      appendFrameSheetTimelineEvents_ACU(rootFrame, hidden);
+      replacementIsolatedDataByMessageIndex.set(rootIndex, rootSlot);
     }
     options.transactionContext?.assertFresh?.('persistTableMutationLogV2:before_appended_operations_save');
   }
@@ -4777,6 +4817,7 @@ async function persistTableMutationLogV2Core_ACU(
     policy: 'sync_or_invalidate',
     source: options.source,
     swipeBody: correction ? undefined : options.swipeBody,
+    mergedCheckpoint: mergeCorrections ? rootFrame?.checkpoint : undefined,
     targetIndex: target.index,
   });
   const swipePatchedIndices = new Set(swipePatches.map(patch => patch.messageIndex));

@@ -270,7 +270,7 @@ describe.each(['native', 'sqlite'] as const)('跟随全局 (%s)', mode => {
     const added = keys(data).find(k => k !== key)!;
     advance(5);
     expect(history(added).lastCompletedAiFloor).toBe(4);
-    expect((await prepareManualCatchUpPlan_ACU([added])).plan?.waves.flatMap(w => w.messageIndices)).toEqual([4]);
+    expect((await prepareManualCatchUpPlan_ACU([added])).plan?.waves.flatMap(w => w.messageIndices)).toEqual([0, 1, 2, 3, 4]);
     expect(buildAutoUpdatePlan_ACU(host.chat, data, { autoUpdateFrequency: 1 }, '').tablesToUpdate.find(t => t.sheetKey === added)?.allIndices).toEqual([4]);
   });
 

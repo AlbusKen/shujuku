@@ -68,6 +68,7 @@ export interface TableUpdateCommitApplyResult_ACU<T> {
 }
 
 export interface RunTableUpdateCommitOptions_ACU extends TableFillRequestGuard_ACU {
+  batchStartMessageIndex?: number;
   applyRefillCleanup?: () => () => void;
   newColumnProgress?: import('./new-column-fill').NewColumnProgress_ACU;
   source: TableMutationSourceV2_ACU;
@@ -487,7 +488,8 @@ export async function runTableUpdateCommit_ACU<T>(
               performanceRunId: options.performanceRunId,
               performanceParentSpanId: options.performanceParentSpanId,
               assumeCommitLock: true,
-              transactionContext,
+              transactionContext: options.batchStartMessageIndex === undefined ? transactionContext
+                : Object.assign({}, transactionContext, { batchStartMessageIndex: options.batchStartMessageIndex }),
             });
             saved = saveResult.saved;
             messageIndex = saveResult.messageIndex;

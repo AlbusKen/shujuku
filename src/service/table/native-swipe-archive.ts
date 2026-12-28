@@ -51,6 +51,7 @@ export interface NativeSwipeStateFieldPatch_ACU {
 }
 
 export interface NativeSwipeWriteReconcileOptions_ACU {
+  mergedCheckpoint?: import('./storage-frame-v2-types').TableCheckpointV2_ACU;
   beforeChat: any[];
   afterChat: any[];
   isolationKey: string;
@@ -447,8 +448,9 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
       const before = readIsolatedTagData_ACU(beforeChat[m], isolationKey)?.storageFrame;
       const next = afterTag?.storageFrame;
       if (before?.checkpoint?.kind !== 'full' || next?.checkpoint?.kind !== 'full') return false;
-      if (!next.logEntries.length) return before.logEntries.some(entry => entry.ownerMessageIndex !== undefined);
+      if (!next.logEntries.length) return options.mergedCheckpoint === next.checkpoint;
       if (!swipeEqual_ACU(before.checkpoint, next.checkpoint)) return false;
+      if (before.logEntries.length + 1 !== next.logEntries.length || !swipeEqual_ACU(before.logEntries, next.logEntries.slice(0, -1))) return false;
       const last = next.logEntries[next.logEntries.length - 1];
       if (last.ownerMessageIndex !== undefined) return last.entryId !== before.logEntries[before.logEntries.length - 1]?.entryId;
       // 合并后仅该候选的存档区别于共同起点，后续普通追加不能改变它的结构。

@@ -157,16 +157,50 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     await template({sheet_a:a,sheet_b:b,sheet_c:c}); await cold();
     respondByFloor();
   }
-  it.each(['自动','追平'])('决定6 实数100/160 %s',async action=>{
+  it('决定6 实数100/160 自动只填加入之后',async()=>{
     await fresh160();
-    expect((await prepareManualCatchUpPlan_ACU(['sheet_c'])).plan?.waves).toEqual([]);
     expect(buildAutoUpdatePlan_ACU(host.chat,runtime.currentJsonTableData_ACU!,runtime.settings_ACU,'').tablesToUpdate).toEqual([]);
     const root=structuredClone(frame(100)); advance(162);
-    const out=action==='自动'?await automatic():await catchUp(['sheet_c']);
+    const out=await automatic();
     expect(out.success).toBe(true); const after=await cold();
     expect(requests()).toEqual([['sheet_c',[161,162]]]);
     expect(values(after.sheet_c)).toEqual(['sheet_c-161','sheet_c-162']);
     expect(frame(100)).toEqual(root);
+  });
+  it('决定6 自动已填后追平只填后续',async()=>{
+    await fresh160(); const root=structuredClone(frame(100)); advance(162);
+    expect((await automatic()).success).toBe(true); await cold(); advance(164);
+    expect((await catchUp(['sheet_c'])).success).toBe(true);
+    const after=await cold();
+    expect(requests()).toEqual([['sheet_c',[161,162]],['sheet_c',[163,164]]]);
+    expect(values(after.sheet_c)).toEqual([161,162,163,164].map(i=>`sheet_c-${i}`));
+    expect(frame(100)).toEqual(root);
+  });
+  it.each([false,true])('决定6 无记录追平自首楼开始，停止续跑=%s',async stop=>{
+    await fresh160();
+    const floors=Array.from({length:160},(_,i)=>i+1);
+    const peers=()=>['sheet_a','sheet_b'].map(k=>[runtime.currentJsonTableData_ACU![k],history(k).lastCompletedAiFloor]);
+    const before=structuredClone(peers());
+    const plan=(await prepareManualCatchUpPlan_ACU(['sheet_c'])).plan;
+    expect(plan?.waves.flatMap(w=>w.messageIndices)).toEqual(floors.map(f=>f-1));
+    const roots:any[]=[];
+    host.save.mockImplementation(async()=>{write(); roots.push(frame(100,read()));});
+    if(stop){
+      expect((await catchUp(['sheet_c'],respondByFloor(3))).outcome).toBe('stopped');
+      expect(values((await cold()).sheet_c)).toEqual(floors.slice(0,20).map(i=>`sheet_c-${i}`));
+      host.respond.mockClear(); respondByFloor();
+    }
+    const result=await catchUp(['sheet_c']); expect(result.success,result.error).toBe(true);
+    const after=await cold();
+    expect(requests().flatMap(r=>r[1])).toEqual(floors.slice(stop?20:0));
+    expect(values(after.sheet_c)).toEqual(floors.map(i=>`sheet_c-${i}`));
+    expect(peers()).toEqual(before);
+    const at90=roots.findIndex(f=>f.logEntries.length===9);
+    expect(at90).toBeGreaterThanOrEqual(0);
+    expect(roots[at90].logEntries.map((e:any)=>e.ownerMessageIndex)).toEqual([9,19,29,39,49,59,69,79,89]);
+    expect(roots[at90+1].logEntries).toEqual([]);
+    expect(values(roots[at90+1].checkpoint.data.sheet_c)).toEqual(floors.slice(0,100).map(i=>`sheet_c-${i}`));
+    for(let i=110;i<=160;i+=10)expect(frame(i).logEntries[0].targetMessageIndex).toBe(i-1);
   });
   it.each(['不停','手动','追平'])('决定6 实数100/160 手动重填续跑=%s',async step=>{
     await fresh160(); const snaps:any[]=[];
