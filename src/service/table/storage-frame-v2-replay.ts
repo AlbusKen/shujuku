@@ -2430,7 +2430,7 @@ function isReplayedColumnAddition_ACU(
 ): boolean {
   // 结构事件携带的是变更前摘要。已在摘要中的同一列属于后来的替换，不是原加列。
   return !!previous && !!ref?.frame.newColumnProgress?.[key]?.some(column =>
-    !inherited?.some(c => c.header === column.header && c.addedAiFloor === column.addedAiFloor)
+    !inherited?.some(c => c.header === column.header)
     && headers.includes(column.header) && previous.content[0].includes(column.header));
 }
 
@@ -2836,7 +2836,7 @@ function applyTablePatchLegacyDuplicateRowIds_ACU(
 
 export function applyTablePatchV2_ACU(
   state: TableDataObject_ACU, patch: TablePatchV2_ACU,
-  replay?: { ref: V2FrameRef_ACU; root?: V2FrameRef_ACU },
+  pendingColumns?: ReadonlyMap<string, Set<string>>,
 ): void {
   if (patch.kind === 'sheet_replace') {
     state[patch.sheetKey] = deepClone_ACU(patch.sheet);
@@ -2902,12 +2902,10 @@ export function applyTablePatchV2_ACU(
     nextCells[0] = rowId;
     if (nextCells.length !== header.length) {
       // 只允许存档中明确前移、在这条旧日志之后才添加的列缺席。原日志和原 cells 不改写。
-      const root = replay?.root?.frame;
-      const columns = root?.newColumnProgress?.[patch.sheetKey] ?? root?.checkpoint?.scheduleSummary?.[patch.sheetKey]?.newColumns;
-      const added = new Set(columns?.filter(column => replay && column.addedAiFloor > replay.ref.aiFloor).map(column => column.header));
+      const added = pendingColumns?.get(patch.sheetKey);
       const prior = sheet.content[matchingIndexes[0]];
       let offset = 0;
-      const aligned = header.map((name, index) => name && index > 0 && added.has(name)
+      const aligned = header.map((name, index) => name && index > 0 && added?.has(name)
         ? prior?.[index] ?? null : nextCells[offset++]);
       if (offset !== nextCells.length) {
         throw new Error(`[V2 Replay] row_upsert 行宽不匹配：sheetKey=${patch.sheetKey}。`);
@@ -3112,7 +3110,7 @@ async function applyTableOperationV2Core_ACU(
     /** 严格回放的同名身份归并上下文（宽容路径自行归并，不传）。 */
     identity?: ReplayIdentityMergeContext_ACU | null;
     ref?: V2FrameRef_ACU;
-    root?: V2FrameRef_ACU;
+    pendingColumns?: ReadonlyMap<string, Set<string>>;
   } = {},
   metrics?: TableReplayMetricsV2_ACU,
   context?: ReplayAliasContext_ACU | null,
@@ -3172,7 +3170,8 @@ async function applyTableOperationV2Core_ACU(
       if (existing && options.ref && (operation.contractVersion === 1 || operation.contractVersion === 2)
         && operation.beforeSchema.headers.length < operation.targetSchema.headers.length
         && existing.uid === operation.targetSchema.uid
-        && isReplayedColumnAddition_ACU(options.ref, operation.sheetKey, existing, operation.targetSchema.headers)
+        && operation.targetSchema.headers.some(header => !!header && !operation.beforeSchema.headers.includes(header)
+          && options.pendingColumns?.get(operation.sheetKey)?.has(header))
         && existing.sourceData?.ddl === operation.targetSchema.ddl
         && JSON.stringify(existing.content[0]) === JSON.stringify(operation.targetSchema.headers)) return;
       const candidate = await applySheetSchemaMigrationOperation_ACU(sourceState, operation);
@@ -3210,7 +3209,7 @@ async function applyTableOperationV2Core_ACU(
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
       const candidate = buildReplayCandidate_ACU(effectiveRuntime, state, options);
       if (options.legacyDuplicateRowIds) applyTablePatchLegacyDuplicateRowIds_ACU(candidate, operation, options.legacyTolerances);
-      else applyTablePatchV2_ACU(candidate, operation, options.ref && { ref: options.ref, root: options.root });
+      else applyTablePatchV2_ACU(candidate, operation, options.pendingColumns);
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
       } else normalizeHistoricalReplayState_ACU(candidate, operation.kind);
@@ -3737,6 +3736,18 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       lastYieldAt = Date.now();
       metrics.yieldCount += 1;
     };
+    // 只有存档帧实际补过的列才可能早于原加列事件。逐事件消费，不依赖删楼后的物理楼号。
+    const pendingColumns = new Map<string, Set<string>>();
+    const rootFrame = !transitionRef && checkpointRef?.frame;
+    if (rootFrame) {
+      for (const [key, columns] of Object.entries(rootFrame.newColumnProgress ?? {})) {
+        const merged = rootFrame.checkpoint?.scheduleSummary?.[key]?.newColumns;
+        const added = columns.filter(c => merged?.some(m => m.header === c.header) || rootFrame.sheetTimelineEvents?.some(({ checkpoint: cp }) =>
+          cp.sheetKey === key && !cp.commitBatchId && cp.timeline?.kind === 'sheet_rebase' && cp.reason === 'schema_change'
+          && cp.data.content[0].includes(c.header)));
+        if (added.length) pendingColumns.set(key, new Set(added.map(c => c.header)));
+      }
+    }
     for (const ref of frameRefs) {
       if (ref.messageIndex < replayStartMessageIndex) continue;
       if (snapshotCaptureMessageIndex !== null && ref.messageIndex <= snapshotCaptureMessageIndex) {
@@ -3773,6 +3784,9 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
         if (due.length === 0) return;
         await applySheetCheckpointsForReplay_ACU(state, due, runtime, metrics, aliasContext, identity, introductions, ref);
         for (const checkpoint of due) {
+          if (checkpoint.commitBatchId && checkpoint.timeline?.kind === 'sheet_rebase') {
+            for (const name of checkpoint.data.content[0]) if (name) pendingColumns.get(checkpoint.sheetKey)?.delete(name);
+          }
           if (options.updateRuntimeState !== false) {
             replayEventForState_ACU(checkpoint.event, ref.aiFloor);
           }
@@ -3865,10 +3879,13 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                   operation,
                   runtime,
                   headerOnlyTemplate,
-                  { identity, ref, root: transitionRef ? undefined : checkpointRef },
+                  { identity, ref, pendingColumns },
                   metrics,
                   aliasContext,
                 );
+                if (operation.kind === 'sheet_schema_migrate' || operation.kind === 'sheet_replace') {
+                  pendingColumns.delete(operation.sheetKey);
+                }
                 appliedAnyOperation = true;
               } catch (error) {
                 if (error instanceof V2ReplayAbortedError_ACU) throw error;
@@ -3906,7 +3923,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                 if (operation.kind === 'sql_batch') {
                   await applyTableOperationV2_ACU(candidate, operation);
                 } else {
-                  applyTablePatchV2_ACU(candidate, patch, { ref, root: transitionRef ? undefined : checkpointRef });
+                  applyTablePatchV2_ACU(candidate, patch, pendingColumns);
                 }
               } catch (error) {
                 if (error && (typeof error === 'object' || typeof error === 'function') && !(error instanceof V2ReplayAbortedError_ACU)) {

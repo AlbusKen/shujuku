@@ -453,7 +453,17 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
       if (!swipeEqual_ACU(before.checkpoint, next.checkpoint)) return false;
       if (before.logEntries.length + 1 !== next.logEntries.length || !swipeEqual_ACU(before.logEntries, next.logEntries.slice(0, -1))) return false;
       const last = next.logEntries[next.logEntries.length - 1];
-      return last.ownerMessageIndex !== undefined && last.entryId !== before.logEntries[before.logEntries.length - 1]?.entryId;
+      if (last.entryId === before.logEntries[before.logEntries.length - 1]?.entryId) return false;
+      if (last.ownerMessageIndex !== undefined) return true;
+      // 普通行追加只接受当前候选已保存的帧；除日志及随之推进的 head 外不允许任何变更。
+      return swipeEqual_ACU(activeEntry?.frames[m]?.storageFrame, before)
+        && !!last.operations?.length
+        && last.operations.every(op => op.kind === 'row_upsert' || op.kind === 'row_delete')
+        && swipeEqual_ACU(before, { ...next, headRevision: before.headRevision, logEntries: before.logEntries })
+        && swipeEqual_ACU(
+          readIsolatedTagData_ACU(beforeChat[m], isolationKey)?.manualRefillSessionV1,
+          afterTag?.manualRefillSessionV1,
+        );
     };
 
     const flightSyncValid = !afterFlight.enabled

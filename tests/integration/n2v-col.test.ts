@@ -204,6 +204,21 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     runtime.settings_ACU.manualUpdateBatchSize=2;
     const result = await catchUp();
     expect(result.success, result.error).toBe(true);
+    const shifted = readChat();
+    shifted.splice(10, 1); // 第 11 楼不是任何批次的归属楼层。
+    const strictRead = () => loadTableStateFromFramesV2Detailed_ACU(shifted, '', {
+      updateRuntimeState: false, compatibilityMode: 'disabled', skipSnapshotCache: true,
+    });
+    expect((await strictRead())?.data.sheet_a.content[1]).toEqual(['1', '历史修改', '首批']);
+    // 原加列事件之后写入的坏行不能再借删楼后的物理楼号绕过行宽校验。
+    const frameAtAddition = shifted[19].TavernDB_ACU_IsolatedData[''].storageFrame;
+    const old = shifted[18].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0];
+    frameAtAddition.logEntries.push({
+      ...structuredClone(old), entryId: 'bad-after-addition', seq: frameAtAddition.logEntries.length + 1,
+      targetMessageIndex: 19, createdAt: Date.now(),
+    });
+    await expect(strictRead()).rejects.toThrow(/行宽不匹配/);
+
     await coldStart(readChat().slice(0, 20));
     const strict = await loadTableStateFromFramesV2Detailed_ACU(host.chat, '', {
       updateRuntimeState: false, compatibilityMode: 'disabled', skipSnapshotCache: true,
