@@ -546,6 +546,36 @@ describe('K2F2：orchestrateManualUpdate_ACU 历史改写后的失败说明', ()
 });
 
 describe('K2F2：orchestrateManualCatchUp_ACU 历史改写后的失败、停止与切聊说明', () => {
+  it('追平预检不移动只有表头的重置存档，也不触发保存', async () => {
+    h.state.chat = [
+      { is_user: false, mes: 'AI 1' },
+      { is_user: false, mes: 'AI 2' },
+      aiMsg({
+        version: 2, logEntries: [],
+        checkpoint: {
+          kind: 'full', createdAt: 1, reason: 'init', data: makeTableData([]),
+          event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
+        },
+      }),
+    ];
+    await syncRuntimeFromChat();
+    const before = structuredClone(h.state.chat);
+    // 请求失败另有终态进度保存，只在首次请求时核对预检结果。
+    let atRequest: unknown;
+    h.callCustomOpenAI.mockImplementation(async () => {
+      atRequest ??= { saves: h.saveChatToHostStrict.mock.calls.length, chat: structuredClone(h.state.chat) };
+      throw new Error('预检后停止');
+    });
+    const result = await orchestrateManualCatchUp_ACU(['sheet_0'], h.refreshMergedDataAndNotify, {
+      executionSnapshot: { sheetKeys: ['sheet_0'] },
+    });
+    expect(result.success).toBe(false);
+    expect(h.callCustomOpenAI).toHaveBeenCalled();
+    expect(atRequest).toEqual({ saves: 0, chat: before });
+    await syncRuntimeFromChat();
+    expect(h.state.currentJsonTableData.sheet_0.content).toEqual(makeTableData([]).sheet_0.content);
+  });
+
   it('预检建档后 anchorPreflight 受阻：说明历史已以当前表格建立新存档并留有备份', async () => {
     const messages = buildNineLayerCompatChat();
     messages.push({ is_user: false, mes: '最新未填 AI 回复' });

@@ -139,7 +139,7 @@ vi.mock('../../src/service/ai/prompt-builder', async (importOriginal) => {
   return {
     ...actual,
     callCustomOpenAI_ACU: (...args: any[]) => h.callCustomOpenAI(...args),
-    prepareAIInput_ACU: vi.fn(async () => ({ messages: [{ role: 'user', content: 'test' }] })),
+    prepareAIInput_ACU: vi.fn(actual.prepareAIInput_ACU),
   };
 });
 
@@ -272,6 +272,19 @@ function makeSheet(
   };
 }
 
+function bagEdits(prefix: string, offset: number) {
+  return async ({ messagesText }: any, _: any, { targetSheetKeys }: any) => {
+    const edits = targetSheetKeys.includes('sheet_bag')
+      ? Array.from(String(messagesText).matchAll(/AI (\d+)/g), match => {
+          const id = offset + Number(match[1]);
+          return h.state.storageMode === 'sqlite'
+            ? `INSERT INTO sheet_bag (row_id, name) VALUES (${id}, '${prefix}${id}');`
+            : `insertRow(0, {"0": "${prefix}${id}"})`;
+        }) : [];
+    return `<tableEdit><!--\n${edits.join('\n')}\n--></tableEdit>`;
+  };
+}
+
 function makeAiMsg(mes: string) {
   return { is_user: false, mes } as Record<string, any>;
 }
@@ -303,13 +316,7 @@ function resetAll(mode: 'native' | 'sqlite', batchSize = 5) {
   h.saveChatToHostStrict.mockReset();
   h.saveChatToHostStrict.mockResolvedValue(undefined);
   h.callCustomOpenAI.mockReset();
-  h.callCustomOpenAI.mockImplementation(async () => {
-    const id = 50 + h.callCustomOpenAI.mock.calls.length;
-    if (h.state.storageMode === 'sqlite') {
-      return `<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (${id}, '药水${id}');\n--></tableEdit>`;
-    }
-    return `<tableEdit><!--\ninsertRow(0, {"0": "药水${id}"})\n--></tableEdit>`;
-  });
+  h.callCustomOpenAI.mockImplementation(bagEdits('药水', 50));
 }
 
 async function persistFloor(params: {
@@ -415,7 +422,7 @@ function buildScenario4Chat(mode: 'native' | 'sqlite', concurrentGroups: boolean
 
 describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
   for (const mode of ['native', 'sqlite'] as const) {
-    it(`形态 A-存档已有内容 (${mode})：AI 2 完整存档中 sheet_bag 已有「铁剑」、sheet_ally 有「莉莉」「凯尔」，跳过存档前并保留既有行接着填`, async () => {
+    it(`形态 A-存档已有内容 (${mode})：AI 2 完整存档中 sheet_bag 已有「铁剑」、sheet_ally 有「莉莉」「凯尔」，存档前正常补填并保留既有行`, async () => {
       resetAll(mode, 5);
       const tpl = {
         mate: { type: 'chatSheets', version: 1 },
@@ -455,7 +462,8 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
       expect(bagNames).toContain('铁剑');
       expect(bagNames.some((name: string) => name.startsWith('药水'))).toBe(true);
       expect(coldData?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
-      expect(res.skippedPreBoundaryFloors?.some(item => item.sheetKey === 'sheet_bag' && item.skippedAiFloors.includes(1))).toBe(true);
+      expect(res.skippedPreBoundaryFloors).toBeUndefined();
+      expect(bagNames).toEqual(['铁剑', '药水51', '药水52', '药水53']);
     });
 
     it(`形态 A-无冲突跨存档 (${mode})：AI 2 完整存档中 sheet_bag 为空、sheet_ally 有「莉莉」「凯尔」且已填，追平成功且 sheet_ally 不丢行`, async () => {
@@ -556,6 +564,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         await reloadStorageProvider();
       }
       h.saveChatToHostStrict.mockClear();
+      h.callCustomOpenAI.mockImplementation(bagEdits('药水', 49));
       h.callCustomOpenAI.mockClear();
 
       const { res, coldData, coldErr } = await runCatchUp(['sheet_bag', 'sheet_ally']);
@@ -648,18 +657,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         await initStorageProvider();
         await reloadStorageProvider();
       }
-      let directAiCall = 0;
-      h.callCustomOpenAI.mockImplementation(async () => {
-        directAiCall += 1;
-        if (directAiCall <= 2) {
-          const id = 70 + directAiCall;
-          if (mode === 'sqlite') {
-            return `<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (${id}, '自动药水${id}');\n--></tableEdit>`;
-          }
-          return `<tableEdit><!--\ninsertRow(0, {"0": "自动药水${id}"})\n--></tableEdit>`;
-        }
-        return '<tableEdit><!--\n--></tableEdit>';
-      });
+      h.callCustomOpenAI.mockImplementation(bagEdits('自动药水', 70));
       const directRes = await executeAutoFillStagingGroups_ACU([
         { key: 'g0', groupId: 0, indices: [0, 1, 2], batchSize: 5, sheetKeys: ['sheet_bag'], requestOptions: null },
         { key: 'g1', groupId: 1, indices: [2], batchSize: 5, sheetKeys: ['sheet_ally'], requestOptions: null },
@@ -691,17 +689,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         await initStorageProvider();
         await reloadStorageProvider();
       }
-      let realCleanCall = 0;
-      h.callCustomOpenAI.mockImplementation(async () => {
-        realCleanCall += 1;
-        // 前两次为普通组 sheet_ally / sheet_quest（AI 3），返回空编辑；后续为 staging 组 sheet_bag，插入行
-        if (realCleanCall <= 2) return '<tableEdit><!--\n--></tableEdit>';
-        const id = 80 + realCleanCall;
-        if (mode === 'sqlite') {
-          return `<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (${id}, '真实自动药水${id}');\n--></tableEdit>`;
-        }
-        return `<tableEdit><!--\ninsertRow(0, {"0": "真实自动药水${id}"})\n--></tableEdit>`;
-      });
+      h.callCustomOpenAI.mockImplementation(bagEdits('真实自动药水', 80));
       const cleanPlan = buildAutoUpdatePlan_ACU(h.state.chat, h.state.currentJsonTableData!, h.state.settings, '');
       const cleanAutoRes = await executeAutoUpdatePlan_ACU(cleanPlan, h.state.settings, vi.fn(), {
         processUpdates: (indices, updateMode, opts) => processUpdates_ACU(indices, updateMode, opts),
@@ -721,7 +709,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
       expect(coldCleanAuto?.data?.sheet_bag?.content?.slice(1).length).toBeGreaterThanOrEqual(1);
     });
 
-    it(`建档后追平-单组与两组并发 (${mode})：选“使用最后可用内容”后保留新存档与「凯尔」并明确报错，单选无冲突表可继续成功追平`, async () => {
+    it(`建档后追平-单组与两组并发 (${mode})：选“使用最后可用内容”后保留新存档与「凯尔」，再次追平无需重复填写`, async () => {
       for (const concurrentGroups of [false, true]) {
         const { tpl, d1, d3, d4, runtimeVisible } = buildScenario4Chat(mode, concurrentGroups);
         h.state.tableTemplate = JSON.stringify(tpl);
@@ -749,7 +737,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
         expect(coldData?.sheet_bag?.content?.slice(1)).toEqual([['1', '铁剑']]);
         expect(coldData?.sheet_ally?.content?.slice(1)).toEqual([['1', '莉莉'], ['2', '凯尔']]);
         expect(h.state.chat.some(m => Boolean(m?.TavernDB_ACU_IsolatedData?.['']?.recoveryBackup))).toBe(true);
-        expect(res.skippedPreBoundaryFloors?.some(item => item.sheetKey === 'sheet_ally')).toBe(true);
+        expect(res.skippedPreBoundaryFloors).toBeUndefined();
 
         // 2) 再次追平：两张表均已追平至末楼，不调用 AI、不重复提示
         h.callCustomOpenAI.mockClear();
@@ -821,13 +809,7 @@ describe('R3: 跨完整存档暂存结算丢行回归与修复', () => {
           await initStorageProvider();
           await reloadStorageProvider();
         }
-        h.callCustomOpenAI.mockImplementation(async () => {
-          const id = 60 + h.callCustomOpenAI.mock.calls.length;
-          if (mode === 'sqlite') {
-            return `<tableEdit><!--\nINSERT INTO sheet_bag (row_id, name) VALUES (${id}, '补填物${id}');\n--></tableEdit>`;
-          }
-          return `<tableEdit><!--\ninsertRow(0, {"0": "补填物${id}"})\n--></tableEdit>`;
-        });
+        h.callCustomOpenAI.mockImplementation(bagEdits('补填物', 60));
 
         const { res, coldData, coldErr } = await runCatchUp(['sheet_bag', 'sheet_quest', 'sheet_ally']);
         expect(res.success).toBe(true);

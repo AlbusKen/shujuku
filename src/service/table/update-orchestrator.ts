@@ -10,7 +10,7 @@ import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-histor
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { callCustomOpenAI_ACU, RetryableAiResponseError_ACU } from '../ai/prompt-builder';
 import type { TableFillRetryTurn_ACU } from '../ai/prompt-builder/table-fill-retry';
-import { clearManualRefillSheetDataInRange_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU, ensureManualCatchUpAnchorBeforeTarget_ACU, ensureV2BoundaryCheckpointForRetainedBuffer_ACU, establishManualRefillTemplateRoot_ACU, getChatArray_ACU, readManualRefillSession_ACU, shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU } from '../chat/chat-service';
+import { clearManualRefillSheetDataInRange_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU, ensureV2BoundaryCheckpointForRetainedBuffer_ACU, establishManualRefillTemplateRoot_ACU, getChatArray_ACU, readManualRefillSession_ACU, shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU } from '../chat/chat-service';
 import { coreApisAreReady_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { resolveManualUpdateBatchSize_ACU, resolveManualUpdateContextDepth_ACU } from './manual-update-settings';
@@ -43,7 +43,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
 import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/message-handler';
 import type { ManualRefillProgressV2_ACU, ManualRefillSessionStateV1_ACU } from './storage-frame-v2-types';
 import type { ITableStorageProvider, SqlTableApplyScope_ACU, SqlWasmRecoveryOptions_ACU } from '../../shared/table-storage-provider';
-import type { TableDataObject_ACU } from '../../shared/models/table-data';
+import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { createSheetInsertPlan, type EffectiveDDLColumnMap_ACU } from '../../shared/effective-ddl';
 import { formatSheetIdentityFailure_ACU, rebindSheetKeysThroughTableAliasesDetailed_ACU, SheetTableAliasResolutionError_ACU, type UnmatchedSheetTableAliasEntry_ACU } from '../../shared/sql-read-resolver';
 import { canonicalizeDisplayName_ACU, PhysicalTableNameCollisionError_ACU } from '../../shared/sheet-identity';
@@ -555,6 +555,10 @@ export interface BatchUpdateProgressContext {
     chatView?: TableFillChatView_ACU;
     /** 本批写入目标早于后续 V2 状态/结构变更帧：使用历史楼层基底与 detached SQLite 执行。 */
     historicalBoundedSql?: boolean;
+    batchWrite?: {
+        admission: ReturnType<typeof assertWriteTargetNotBeforeReplayRoot_ACU>;
+        hasLaterMutations: boolean;
+    };
 }
 
 /** 表格提交后的派生刷新告警；不得作为重新执行表格变更的依据。 */
@@ -2559,6 +2563,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         futureReservedRowIdsBySheetKey?: ReadonlyMap<string, ReadonlySet<string>>;
         manualRefillProgress?: ManualRefillProgressV2_ACU;
         manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
+        refillOperations?: TableMutationOperationV2_ACU[];
         syncAfterCommit?: boolean;
         baseRevision?: string | null;
         commitMode?: 'persist_v2' | 'stage_only';
@@ -3007,7 +3012,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     updateGroupKeys: fillAttemptKeys,
                     trackingSheetKeys: keysToTrack,
                     trackAsUpdate: true,
-                    operations,
+                    operations: [...(options.refillOperations ?? []), ...operations],
                     revisionWriteSet,
                     beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(baseSnapshot, options.isImportMode, options.chatView?.chat, capturedIsolationKey),
                 },
@@ -3299,7 +3304,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 updateGroupKeys: fillAttemptKeys,
                 trackingSheetKeys: keysToTrack,
                 trackAsUpdate: true,
-                operations: effectiveOperations,
+                operations: [...(options.refillOperations ?? []), ...effectiveOperations],
                 replaceExistingIncremental: options.replaceExistingIncremental,
                 ...(options.preserveReadableExistingIncremental === true ? { preserveReadableExistingIncremental: true } : {}),
                 manualRefillProgress: options.manualRefillProgress,
@@ -3711,6 +3716,25 @@ async function processGroupedRuntimeChunkCore_ACU(
         const replayEvidence: import('./v2-replay-session').V2ReplayEvidence_ACU | null =
             maxBucketRetries > 1 ? ({} as import('./v2-replay-session').V2ReplayEvidence_ACU) : null;
 
+        const bucketLiveChat = chatView?.chat ?? getChatArray_ACU();
+        const admission = options.commitMode === 'stage_only' ? undefined : assertWriteTargetNotBeforeReplayRoot_ACU({
+            chat: bucketLiveChat, isolationKey: executionScope.isolationKey, targetMessageIndex: bucket.saveTargetIndex,
+            source: options.isImportMode ? 'import' : normalFillSource_ACU(bucket.updateMode),
+        });
+        if (admission?.allow === false) {
+            bucket.plannedJobs.forEach(job => failedGroups.add(job.group.key));
+            firstError = admission.reason;
+            break;
+        }
+        const writeIndex = admission?.targetMessageIndex ?? bucket.saveTargetIndex;
+        const hasLaterMutations = !options.isImportMode
+            && (!options.buildManualRefillSession || (isSqliteMode() && !chatView))
+            && hasV2StateMutationsAfterMessageIndex_ACU(bucketLiveChat, executionScope.isolationKey, writeIndex);
+        const isHistoricalBoundedSqlBucket = isSqliteMode()
+            && options.commitMode !== 'stage_only'
+            && !options.isImportMode
+            && !chatView
+            && hasLaterMutations;
         for (let bucketAttempt = 1; bucketAttempt <= maxBucketRetries; bucketAttempt++) {
             if (isStopped()) {
                 aborted = true;
@@ -3737,22 +3761,6 @@ async function processGroupedRuntimeChunkCore_ACU(
                 explicitMergeBaseBounds.length === 1 ? explicitMergeBaseBounds[0] : Number.NEGATIVE_INFINITY,
                 bucketFirstMessageIndex - 1,
             );
-            const bucketLiveChat = chatView?.chat ?? getChatArray_ACU();
-            const admission = options.commitMode === 'stage_only' ? undefined : assertWriteTargetNotBeforeReplayRoot_ACU({
-                chat: bucketLiveChat, isolationKey: executionScope.isolationKey, targetMessageIndex: bucket.saveTargetIndex,
-                source: options.isImportMode ? 'import' : normalFillSource_ACU(bucket.updateMode),
-            });
-            if (admission?.allow === false) {
-                bucket.plannedJobs.forEach(job => failedGroups.add(job.group.key));
-                firstError = admission.reason;
-                break;
-            }
-            const writeIndex = admission?.targetMessageIndex ?? bucket.saveTargetIndex;
-            const isHistoricalBoundedSqlBucket = isSqliteMode()
-                && options.commitMode !== 'stage_only'
-                && !options.isImportMode
-                && !chatView
-                && hasV2StateMutationsAfterMessageIndex_ACU(bucketLiveChat, executionScope.isolationKey, writeIndex);
             const mergeBaseMaxMessageIndex = resolveBucketMergeBaseMaxMessageIndex_ACU({
                 lowerBound: Math.max(mergeBaseLowerBound, admission?.targetMessageIndex ?? -1),
                 saveTargetIndex: writeIndex,
@@ -3858,6 +3866,35 @@ async function processGroupedRuntimeChunkCore_ACU(
             }
             const baseSnapshot = JSON.parse(JSON.stringify(mergedBatchData));
             const bucketSheetKeys = [...new Set(attemptPlannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
+            const replacementMessageIndices = [...new Set(attemptPlannedJobs.flatMap(job => job.messageIndices))].sort((left, right) => left - right);
+            const replacementSheetKeys = bucketSheetKeys;
+            const sessionBucket = {
+                saveTargetIndex: bucket.saveTargetIndex, messageIndices: replacementMessageIndices,
+                sheetKeys: replacementSheetKeys, committedBucketCount,
+            };
+            const nextManualRefillSession = options.commitMode !== 'stage_only'
+                ? options.buildManualRefillSession?.(sessionBucket) : undefined;
+            // 进度与行同批保存。只在每张表的第一批更正前重置基底，续跑复用已提交行。
+            const resetKeys = admission?.targetMessageIndex !== undefined && nextManualRefillSession
+                ? bucketSheetKeys.filter(key => nextManualRefillSession.perSheetProgress[key]?.committedBatchCount === 1)
+                : [];
+            const range = nextManualRefillSession?.rangeIndices;
+            if (resetKeys.length && range && range[range.length - 1] < writeIndex) {
+                // 存档在清理范围外，不能把存档行当作重填起点。表结构仍按存档读取。
+                const start = range[0];
+                const prior = start > 0 ? await loadTableStateFromFramesV2Detailed_ACU(bucketLiveChat, executionScope.isolationKey, {
+                    maxMessageIndex: start - 1, updateRuntimeState: false, allowTemporaryTemplateBaseline: false, backgroundFixation: 'skip',
+                }) : null;
+                for (const key of resetKeys) {
+                    const sheet = baseSnapshot[key];
+                    const old = prior?.data[key] as Sheet_ACU | undefined;
+                    if (old && JSON.stringify(old.content[0]) !== JSON.stringify(sheet.content[0])) {
+                        throw new Error(`重填范围前的表 ${key} 与存档结构不一致，无法确认可信基底。`);
+                    }
+                    sheet.content = old ? cloneJsonValue_ACU(old.content) : [sheet.content[0]];
+                }
+            }
+            const refillOperations = buildSheetReplaceOperationsFromData_ACU(baseSnapshot, resetKeys, 'system');
             // 存档起步的 detached provider 与提示、执行必须使用同一份结构，不能按当前模板再次建表。
             const stagedSqlKeys = isSqliteMode() ? bucketSheetKeys.filter(key =>
                 admission?.targetMessageIndex !== undefined || stagingOverlay?.preBoundaryBaseBySheet?.[key],
@@ -4062,18 +4099,10 @@ async function processGroupedRuntimeChunkCore_ACU(
                 break;
             }
             emitBucketProgress(bucketIndex, { phase: 'saving' });
-            const replacementMessageIndices = [...new Set(attemptPlannedJobs.flatMap(job => job.messageIndices))].sort((left, right) => left - right);
-            const replacementSheetKeys = [...new Set(attemptPlannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
-            const sessionBucket = {
-                saveTargetIndex: bucket.saveTargetIndex, messageIndices: replacementMessageIndices,
-                sheetKeys: replacementSheetKeys, committedBucketCount,
-            };
-            const nextManualRefillSession = options.commitMode !== 'stage_only'
-                ? options.buildManualRefillSession?.(sessionBucket) : undefined;
             const futureReservedRowIdsBySheetKey = (
                 !options.isImportMode
                 && !isManualRefillPath
-                && hasV2StateMutationsAfterMessageIndex_ACU(bucketLiveChat, executionScope.isolationKey, writeIndex)
+                && hasLaterMutations
             )
                 ? await collectFutureReservedRowIdsBySheetKey_ACU(
                     bucketLiveChat,
@@ -4105,7 +4134,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                         committedBucketCount,
                     }),
                 } : {}),
-                ...(nextManualRefillSession !== undefined ? { manualRefillSessionV1: nextManualRefillSession } : {}),
+                ...(nextManualRefillSession !== undefined ? { manualRefillSessionV1: nextManualRefillSession, refillOperations } : {}),
                 syncAfterCommit: options.syncAfterCommit,
                 baseRevision,
                 chatKey: executionScope.chatKey,
@@ -4113,7 +4142,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                 isolationKey: executionScope.isolationKey,
                 templateScope: bucketTemplateScope,
                 sqlApplyScope: bucketSqlApplyScope,
-                ...(isHistoricalBoundedSqlBucket ? { useHistoricalBoundedSql: true } : {}),
+                ...(isHistoricalBoundedSqlBucket || (isSqliteMode() && resetKeys.length) ? { useHistoricalBoundedSql: true } : {}),
                 commitMode: options.commitMode,
                 stagingSession: options.stagingSession,
                 ...(chatView ? { chatView } : {}),
@@ -4322,7 +4351,7 @@ export async function executeCardUpdateCore_ACU(
         assertTableFillRequestCurrent_ACU(requestGuard, saveTargetIndex, readChat());
         const executionScope = await captureFillExecutionScope_ACU(undefined, chatView);
         assertTableFillRequestCurrent_ACU(requestGuard, saveTargetIndex, readChat());
-        const writeTargetAdmission = assertWriteTargetNotBeforeReplayRoot_ACU({
+        const writeTargetAdmission = progressContext?.batchWrite?.admission ?? assertWriteTargetNotBeforeReplayRoot_ACU({
             chat: readChat() || [], isolationKey: executionScope.isolationKey, targetMessageIndex: saveTargetIndex,
             source: isImportMode ? 'import' : normalFillSource_ACU(updateMode),
         });
@@ -4347,6 +4376,9 @@ export async function executeCardUpdateCore_ACU(
                 diagnostic,
             };
         }
+        const writeIndex = writeTargetAdmission.targetMessageIndex ?? saveTargetIndex;
+        const hasLaterMutations = !isImportMode && (progressContext?.batchWrite?.hasLaterMutations
+            ?? hasV2StateMutationsAfterMessageIndex_ACU(readChat() || [], executionScope.isolationKey, writeIndex));
         const retryHistory: TableFillRetryTurn_ACU[] = [];
         let lastAiResponse = '';
 
@@ -4361,7 +4393,7 @@ export async function executeCardUpdateCore_ACU(
                     && (
                         progressContext?.historicalBoundedSql === true
                         || (Boolean(progressContext?.batchBaseSnapshot)
-                            && hasV2StateMutationsAfterMessageIndex_ACU(readChat() || [], executionScope.isolationKey, saveTargetIndex))
+                            && hasLaterMutations)
                     );
                 const rawBaseSnapshot: Record<string, any> = ((chatView || useHistoricalBoundedSql)
                     ? progressContext?.batchBaseSnapshot
@@ -4430,12 +4462,12 @@ export async function executeCardUpdateCore_ACU(
                     : getSortedSheetKeys_ACU(rawBaseSnapshot);
                 const futureReservedRowIdsBySheetKey = (
                     !isImportMode
-                    && hasV2StateMutationsAfterMessageIndex_ACU(readChat() || [], executionScope.isolationKey, saveTargetIndex)
+                    && hasLaterMutations
                 )
                     ? await collectFutureReservedRowIdsBySheetKey_ACU(
                         readChat() || [],
                         executionScope.isolationKey,
-                        saveTargetIndex,
+                        writeIndex,
                         reservedTargetSheetKeys,
                     )
                     : undefined;
@@ -5000,9 +5032,10 @@ export async function processUpdatesBatch_ACU(
             const admission = assertWriteTargetNotBeforeReplayRoot_ACU({
                 chat: chatHistory, isolationKey: batchIsolationKey, targetMessageIndex: finalSaveTargetIndex, source: normalFillSource_ACU(mode),
             });
-            const isHistoricalBoundedSqlBatch = isSqliteMode()
-                && !chatView
-                && hasV2StateMutationsAfterMessageIndex_ACU(chatHistory, batchIsolationKey, finalSaveTargetIndex);
+            const hasLaterMutations = hasV2StateMutationsAfterMessageIndex_ACU(
+                chatHistory, batchIsolationKey, admission.targetMessageIndex ?? finalSaveTargetIndex,
+            );
+            const isHistoricalBoundedSqlBatch = isSqliteMode() && !chatView && hasLaterMutations;
             const mergeBaseMaxMessageIndex = resolveBucketMergeBaseMaxMessageIndex_ACU({
                 lowerBound: admission.targetMessageIndex ?? firstMessageIndexOfBatch - 1,
                 saveTargetIndex: finalSaveTargetIndex,
@@ -5109,7 +5142,7 @@ export async function processUpdatesBatch_ACU(
                     totalBatches: batches.length,
                     planManaged: options.planManaged === true,
                     batchBaseSnapshot: JSON.parse(JSON.stringify(mergedBatchData)),
-                    ...(isHistoricalBoundedSqlBatch ? { historicalBoundedSql: true } : {}),
+                    batchWrite: { admission, hasLaterMutations },
                     ...(chatView ? { chatView } : {}),
                 },
                 batchAbortController,
@@ -5874,10 +5907,7 @@ export async function orchestrateManualCatchUp_ACU(
     let stagingSession: TableFillStagingSession_ACU | null = null;
     let boundaryCommitted = false;
 
-    // 旧版“删除全部数据”会将 header-only reset checkpoint 留在原先较晚楼层。
-    // 在任何 AI 调用之前修复可证明安全的布局；无法证明安全则阻断，而不是让 bucket
-    // 伪提交后由 terminal progress-only 写入兜底报错。
-    let preflightTargetIndex = plan.waves[0]?.messageIndices[0] ?? plan.targetMessageIndex;
+    const preflightTargetIndex = plan.waves[0]?.messageIndices[0] ?? plan.targetMessageIndex;
     if (preflightTargetIndex !== null && preflightTargetIndex !== undefined) {
         // 历史不可严格回放或存在多根/零根异常时，在任何 AI 调用之前尝试最多一次就地修复：
         // 免确认计划自动修复；需确认或从旧备份还原由调用方传入的 confirmV2Recovery 弹窗确认；
@@ -6342,7 +6372,6 @@ export async function orchestrateManualCatchUp_ACU(
                     diagnosticCode: 'catch_up_runtime_changed_after_confirmation',
                 };
             }
-            preflightTargetIndex = plan.waves[0]?.messageIndices[0] ?? plan.targetMessageIndex;
             const recheckHistory = await ensureStrictlyReplayableHistoryForCatchUp_ACU(plan, initialScope.isolationKey);
             if (!isInitialScopeCurrent()) {
                 return buildScopeSwitchedBlockedResult(plan, true);
@@ -6365,50 +6394,21 @@ export async function orchestrateManualCatchUp_ACU(
                 };
             }
         }
-        const anchorPreflight = await ensureManualCatchUpAnchorBeforeTarget_ACU(preflightTargetIndex, getCurrentIsolationKey_ACU());
-        if (anchorPreflight.status === 'blocked') {
-            const switchedDuringSave = anchorPreflight.savedBeforeSwitch !== undefined;
-            return {
-                success: false,
-                outcome: 'blocked',
-                error: anchorPreflight.error,
-                catchUpPlan: plan,
-                committedBucketCount: 0,
-                dataCommitted: false,
-                ...(switchedDuringSave ? {
-                    replayVerified: false,
-                    terminalProgressSaved: false,
-                    anchorPreflightSavedBeforeSwitch: anchorPreflight.savedBeforeSwitch,
-                    ...(anchorPreflight.checkpointMessageIndex !== undefined
-                        ? { anchorPreflightCheckpointMessageIndex: anchorPreflight.checkpointMessageIndex }
-                        : {}),
-                } : {}),
-                diagnosticCode: switchedDuringSave || !isInitialScopeCurrent()
-                    ? 'catch_up_runtime_changed_after_confirmation'
-                    : 'anchor_preflight_blocked',
-            };
-        }
-        if (!isInitialScopeCurrent()) {
-            return buildScopeSwitchedBlockedResult(plan, rewriteState.rewriteUsed || anchorPreflight.status === 'repaired');
-        }
-        if (anchorPreflight.status === 'provisional_bridge_required') {
-            const isolationKey = getCurrentIsolationKey_ACU();
-            const liveChat = getChatArray_ACU();
-            // 旧版本遗留的 active provisional bridge 仍需恢复（兼容窗口未结束）；
-            // 新运行不再建立 bridge，因此这里只处理历史残留。
-            if (hasActiveProvisionalBridgeAnywhere_ACU(liveChat)) {
-                const recovery = await recoverProvisionalBridgeSession_ACU({ isolationKey });
-                if (!recovery.ok) {
-                    return {
-                        success: false,
-                        outcome: 'blocked',
-                        error: `检测到 active provisional bridge 且自动恢复失败：${(recovery as { ok: false; error: string }).error}`,
-                        catchUpPlan: plan,
-                        committedBucketCount: 0,
-                        dataCommitted: false,
-                        diagnosticCode: 'provisional_recovery_required',
-                    };
-                }
+        if (!isInitialScopeCurrent()) return buildScopeSwitchedBlockedResult(plan, rewriteState.rewriteUsed);
+        // 旧版本遗留的 active provisional bridge 仍需恢复（兼容窗口未结束）；
+        // 新运行不再建立 bridge，因此这里只处理历史残留。
+        if (hasActiveProvisionalBridgeAnywhere_ACU(getChatArray_ACU())) {
+            const recovery = await recoverProvisionalBridgeSession_ACU({ isolationKey: initialScope.isolationKey });
+            if (!recovery.ok) {
+                return {
+                    success: false,
+                    outcome: 'blocked',
+                    error: `检测到 active provisional bridge 且自动恢复失败：${(recovery as { ok: false; error: string }).error}`,
+                    catchUpPlan: plan,
+                    committedBucketCount: 0,
+                    dataCommitted: false,
+                    diagnosticCode: 'provisional_recovery_required',
+                };
             }
         }
     }

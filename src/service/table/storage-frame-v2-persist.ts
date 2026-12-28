@@ -4276,7 +4276,10 @@ async function persistTableMutationLogV2Core_ACU(
   if (options.manualRefillSessionV1 !== undefined) {
     const tagData = isolatedData[isolationKey];
     if (tagData && typeof tagData === 'object' && !Array.isArray(tagData)) {
-      if (options.manualRefillSessionV1 === null) {
+      const session = options.manualRefillSessionV1;
+      const last = session?.rangeIndices[session.rangeIndices.length - 1];
+      if (!session || (correction && last === requested.index
+        && session.targetSheetKeys.every(key => session.perSheetProgress[key]?.lastCommittedMessageIndex === last))) {
         delete tagData.manualRefillSessionV1;
       } else {
         tagData.manualRefillSessionV1 = deepClone_ACU(options.manualRefillSessionV1);

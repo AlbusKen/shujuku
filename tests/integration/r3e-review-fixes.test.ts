@@ -440,10 +440,14 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
     );
   }
 
-  function response(n: number) {
-    return edit(h.state.storageMode === 'sqlite'
+  function response(...floors: number[]) {
+    return edit(floors.map(n => h.state.storageMode === 'sqlite'
       ? `INSERT INTO sheet_bag(name,qty) VALUES ('饼${n}','${n}');`
-      : `insertRow(0, {"0":"饼${n}", "1":"${n}"})`);
+      : `insertRow(0, {"0":"饼${n}", "1":"${n}"})`).join('\n'));
+  }
+
+  function coveredFloors(messagesText: string) {
+    return Array.from(messagesText.matchAll(/第(\d+)楼/g), match => Number(match[1]));
   }
 
   function expected(count: number) {
@@ -541,17 +545,17 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
     });
 
     for (const batch of [1, 2]) {
-      const batches = Math.ceil(3 / batch) + 1;
-      it.each(['重填', '自动'] as const)(`${mode} 每批 ${batch} 楼 %s：第 4 楼接着汇合结果填写`, async action => {
+      const batches = Math.ceil(4 / batch);
+      it.each(['重填', '自动'] as const)(`${mode} 每批 ${batch} 楼 %s：四楼全部写入`, async action => {
         const template = inventory([], batch);
         const bag = action === '重填' ? inventory([['1', '重填前', '8']], batch) : template;
         await setup(mode, bag, 3, 4, template);
         let n = 0;
-        h.callCustomOpenAI.mockImplementation(async () => response(++n));
+        h.callCustomOpenAI.mockImplementation(async ({ messagesText }) => { n++; return response(...coveredFloors(messagesText)); });
         const result = action === '重填' ? await refill() : await runAutoFillProductionWiring();
         expect(result.success, JSON.stringify(result)).toBe(true);
         expect(n).toBe(batches);
-        expect((await readDisk()).content).toEqual(expected(batches));
+        expect((await readDisk()).content).toEqual(expected(4));
       });
 
       it(`${mode} 每批 ${batch} 楼：最后一批中止后续跑不丢前段`, async () => {
@@ -563,23 +567,24 @@ describe('R3E 4：跨完整存档保留前段和后段', () => {
         await setup(mode, bag, 3, floors, template);
         h.state.settings.manualUpdateContextDepth = floors;
         let n = 0;
-        h.callCustomOpenAI.mockImplementation(async () => {
+        h.callCustomOpenAI.mockImplementation(async ({ messagesText }) => {
           if (n === batches) {
             h.state.wasStoppedByUser = true;
             throw new DOMException('停止', 'AbortError');
           }
-          return response(++n);
+          n++;
+          return response(...coveredFloors(messagesText));
         });
         const stopped = await refill();
         expect(stopped.success).toBe(false);
         expect(n).toBe(batches);
         h.state.wasStoppedByUser = false;
-        h.callCustomOpenAI.mockImplementation(async () => response(++n));
+        h.callCustomOpenAI.mockImplementation(async ({ messagesText }) => { n++; return response(...coveredFloors(messagesText)); });
         const resumed = await refill(true);
         expect(resumed.success, resumed.error).toBe(true);
         expect(resumed.resumedFromSession).toBe(true);
         expect(n).toBe(batches + 1);
-        expect((await readDisk()).content).toEqual(expected(batches + 1));
+        expect((await readDisk()).content).toEqual(expected(floors));
       });
     }
   }
@@ -635,9 +640,12 @@ describe('R3F 多组手动重填', () => {
         const floor = Number(messagesText.match(/\d+(?=楼)/g)!.at(-1));
         const value = `${key}-${floor}`;
         calls.push(value);
-        return intercept?.(key, floor) ?? edit(mode === 'sqlite'
+        return intercept?.(key, floor) ?? edit((messagesText.match(/\d+(?=楼)/g) as string[]).map(n => {
+          const value = `${key}-${n}`;
+          return mode === 'sqlite'
           ? `INSERT INTO ${key}(name) VALUES ('${value}');`
-          : `insertRow(${targets.indexOf(key)}, {"0":"${value}"})`);
+          : `insertRow(${targets.indexOf(key)}, {"0":"${value}"})`;
+        }).join('\n'));
       });
     }
     answer();
@@ -700,7 +708,7 @@ describe('R3F 多组手动重填', () => {
           const ends = batch === 1 ? floors : [2, 4, 5];
           expect(calls.sort()).toEqual(targets.flatMap(key => ends.map(n => `${key}-${n}`)).sort());
           checkPrompts(targets);
-          await checkFinal(targets, ends);
+          await checkFinal(targets);
         });
       }
 
@@ -807,7 +815,7 @@ describe('R3F 多组手动重填', () => {
       expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
     });
 
-    it.each(['失败', '停止'])(`${mode} 第二组前段%s，恢复原数据和索引`, async reason => {
+    it.each(['失败', '停止'])(`${mode} 第二组前段%s，保留已提交行和续跑进度`, async reason => {
       const { targets, calls, answer, run } = await grouped(mode, 2, 1);
       const mirror = { version: 1, sourceTableKey: keys[0], logEntries: [],
         checkpoint: { kind: 'vector_full', sourceTableKey: keys[0], rowCount: 1, vectorRevision: 'before' } };
@@ -822,15 +830,17 @@ describe('R3F 多组手动重填', () => {
       });
       const result = await run();
       expect(result.success).toBe(false);
-      expect(result.error).toContain('已恢复清理前的表格数据与索引');
-      expect(result.committedBucketCount ?? 0).toBe(0);
-      expect(calls).toContain(`${keys[1]}-2`);
-      expect(calls.every(call => /-[12]$/.test(call))).toBe(true);
-      expect(h.saveChatToHostStrict).toHaveBeenCalledTimes(2); // 仅预清理、恢复
+      expect(result.error).toContain('已保留已完成批次');
+      expect(result.committedBucketCount).toBe(5);
+      expect(calls.slice(0, 6)).toEqual([1, 2, 3, 4].map(n => `${keys[0]}-${n}`).concat(`${keys[1]}-1`, `${keys[1]}-2`));
+      expect(h.saveChatToHostStrict).toHaveBeenCalledTimes(6); // 预清理和五批提交
       const saved = await readDiskData();
-      for (const key of targets) expect(saved[key].content).toEqual([header, ...old]);
-      expect(tag().storageFrame.summaryVectorIndexFrame).toEqual(mirror);
-      expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
+      expect(saved[targets[0]].content).toEqual(rows(keys[0], [1, 2, 3, 4]));
+      expect(saved[targets[1]].content).toEqual(rows(keys[1], [1]));
+      expect(tag().storageFrame.summaryVectorIndexFrame).toBeUndefined();
+      expect(readManualRefillSession_ACU(h.state.chat, '')).toMatchObject({ status: 'found', session: {
+        perSheetProgress: { [keys[0]]: { committedBatchCount: 4 }, [keys[1]]: { committedBatchCount: 1 } },
+      } });
     });
 
     it(`${mode} 全部前段空响应也能从存档冷启动续跑`, async () => {
@@ -882,28 +892,29 @@ describe('R3F 多组手动重填', () => {
       expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
     });
 
-    it.each(['刚汇合', '首组后段已保存一批', '第二组前段空响应'])(`${mode} %s：停止后冷启动续跑`, async scenario => {
+    it.each(['首组两次更正', '首组后段已保存一批', '第二组前段空响应'])(`${mode} %s：停止后冷启动续跑`, async scenario => {
       const { targets, calls, answer, run, reload } = await grouped(mode, 2, 1);
       const partial = scenario === '首组后段已保存一批';
       const empty = scenario === '第二组前段空响应';
       answer((key, floor) => {
-        if (key === keys[0] && floor === (partial ? 4 : 3)) stop();
+        if (key === keys[empty ? 1 : 0] && floor === (partial ? 4 : 3)) stop();
         if (key === keys[1] && empty) return edit();
       });
       const stopped = await run();
       expect(stopped.success).toBe(false);
       expect(stopped.dataCommitted, stopped.error).toBe(true);
       const saved = await readDiskData();
-      expect(saved[keys[0]].content).toEqual(rows(keys[0], partial ? [1, 2, 3] : [1, 2]));
-      if (empty) expect(saved[keys[1]]?.content?.slice(1) ?? []).toEqual([]);
-      else expect(saved[keys[1]].content).toEqual(rows(keys[1], [1, 2]));
+      const first = empty ? 4 : partial ? 3 : 2;
+      expect(saved[keys[0]].content).toEqual(rows(keys[0], [1, 2, 3, 4].slice(0, first)));
+      expect(saved[keys[1]].content).toEqual([header]);
       const session = readManualRefillSession_ACU(h.state.chat, '');
-      expect(session).toMatchObject({ status: 'found', messageIndex: root, session: {
+      expect(session).toMatchObject({ status: 'found', session: {
         runId: stopped.manualRefillSessionRunId, perSheetProgress: {
-          [keys[0]]: { lastCommittedMessageIndex: partial ? 2 : 1, committedBatchCount: partial ? 3 : 2 },
-          [keys[1]]: { lastCommittedMessageIndex: 1, committedBatchCount: 2 },
+          [keys[0]]: { lastCommittedMessageIndex: first - 1, committedBatchCount: first },
+          ...(empty ? { [keys[1]]: { lastCommittedMessageIndex: 1, committedBatchCount: 2 } } : {}),
         },
       } });
+      if (session.status === 'found' && !empty) expect(session.session.perSheetProgress[keys[1]]).toBeUndefined();
       await reload(saved);
       h.state.wasStoppedByUser = false;
       calls.length = 0;
@@ -911,7 +922,7 @@ describe('R3F 多组手动重填', () => {
       const resumed = await run(true);
       expect(resumed.success, resumed.error).toBe(true);
       expect(resumed.resumedFromSession).toBe(true);
-      expect(calls).toEqual([...(partial ? [] : [`${keys[0]}-3`]), `${keys[0]}-4`, `${keys[1]}-3`, `${keys[1]}-4`]);
+      expect(calls).toEqual(targets.flatMap(key => [1, 2, 3, 4].map(n => `${key}-${n}`)).slice(first + (empty ? 2 : 0)));
       const done = await readDiskData();
       for (const key of targets) expect(done[key].content).toEqual(rows(key, empty && key === keys[1] ? [3, 4] : [1, 2, 3, 4]));
       expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
@@ -927,14 +938,38 @@ describe('R3F 多组手动重填', () => {
       });
       const result = await run();
       expect(result.success, result.error).toBe(true);
-      const merged = saves.filter(saved => saved.manualRefillSessionV1);
-      expect(merged).toHaveLength(1);
-      expect(merged[0].manualRefillSessionV1.runId).toBe(result.manualRefillSessionRunId);
-      expect(merged[0].storageFrame.sheetTimelineEvents.map((event: any) => event.checkpoint.sheetKey).sort())
-        .toEqual(targets);
+      expect(saves).toHaveLength(4);
+      expect(saves[0].manualRefillSessionV1.runId).toBe(result.manualRefillSessionRunId);
+      expect(tag().storageFrame.logEntries.map((e: any) => e.ownerMessageIndex)).toEqual([0, 1, 0, 1]);
+      expect(tag().storageFrame.sheetTimelineEvents ?? []).toEqual([]);
       const saved = await readDiskData();
       for (const key of targets) expect(saved[key].content).toEqual(rows(key, [1, 2]));
+      expect(saved.sheet_status.content).toEqual([header, ...sideRows]);
       expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
+    });
+
+    it(`${mode} 全在存档前停止续跑，基底替换只随各表第一批保存一次`, async () => {
+      const { targets, run, answer, reload } = await grouped(mode, 2, 1, 3);
+      h.state.settings.skipUpdateFloors = 1;
+      answer((key, floor) => { if (key === targets[0] && floor === 2) stop(); });
+      const stopped = await run();
+      expect(stopped.committedBucketCount).toBe(1);
+      const partial = await coldReplay();
+      expect(partial[targets[0]].content).toEqual(rows(targets[0], [1]));
+      expect(partial.sheet_status.content).toEqual([header, ...sideRows]);
+      await reload(partial);
+      h.state.wasStoppedByUser = false;
+      answer();
+      const resumed = await run(true);
+      expect(resumed.success, resumed.error).toBe(true);
+      const saved = await coldReplay();
+      expect(saved.sheet_status.content).toEqual([header, ...sideRows]);
+      for (const key of targets) {
+        const ops = tag().storageFrame.logEntries.flatMap((e: any) => e.operations).filter((op: any) => op.sheetKey === key);
+        expect(ops[0]).toMatchObject({ kind: 'sheet_replace', sheet: { content: [header] } });
+        expect(ops.filter((op: any) => op.kind === 'sheet_replace' && op.sheet.content.length === 1)).toHaveLength(1);
+        expect(saved[key].content).toEqual(rows(key, [1, 2]));
+      }
     });
   }
 });
