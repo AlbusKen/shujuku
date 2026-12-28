@@ -5,6 +5,7 @@
  * 策略：通过模块级可变变量控制 mock provider 的 loadFromChat 行为，
  * 验证 initStorageProvider/switchStorageMode/reloadStorageProvider 的编排逻辑
  */
+import { captureChatOperationScope_ACU } from '../../../src/service/runtime/chat-operation-scope';
 import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest';
 import { _resetTableWriteTransactionLocksForTest_ACU, captureTableRuntimeRevisionForWriteSet_ACU, runTableWriteTransaction_ACU } from '../../../src/service/table/table-write-transaction';
 
@@ -697,7 +698,7 @@ describe('table-storage-strategy', () => {
       await expect(ensureStorageProviderReady_ACU()).resolves.toBe(original);
       mockStorageMode = 'native';
       await expect(ensureStorageProviderReady_ACU()).rejects.toBeInstanceOf(SqliteWasmRecoveryBlockedError_ACU);
-      expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual(pending);
+      expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ ...pending, scope: captureChatOperationScope_ACU() });
     });
 
     it('R9 切换准入后原实例新增 pending，加载抛错后 ensure 拒绝覆盖', async () => {
@@ -716,7 +717,7 @@ describe('table-storage-strategy', () => {
       mockStorageMode = 'native';
       await expect(ensureStorageProviderReady_ACU()).rejects.toBeInstanceOf(SqliteWasmRecoveryBlockedError_ACU);
       expect(getActiveStorageProvider()).toBe(original);
-      expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual(pending);
+      expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ ...pending, scope: captureChatOperationScope_ACU() });
     });
 
     it('R8 切到 native 时读取保留原实例，加载抛错后，ensure 遇到 pending 拒绝重载并保留登记', async () => {
@@ -737,7 +738,7 @@ describe('table-storage-strategy', () => {
       try {
         await expect(ensureStorageProviderReady_ACU()).rejects.toBeInstanceOf(SqliteWasmRecoveryBlockedError_ACU);
         expect(getActiveStorageProvider()).toBe(active);
-        expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual(pending);
+        expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ ...pending, scope: captureChatOperationScope_ACU() });
       } finally {
         clearRuntimeOnlyPendingSheets_ACU(scope);
       }

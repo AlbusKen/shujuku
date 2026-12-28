@@ -15,8 +15,8 @@
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
-import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
-import { cleanChatName_ACU, logDebug_ACU, logError_ACU } from '../../shared/utils';
+import { chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
+import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { isSqliteMode } from './storage-mode';
 import { loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
@@ -109,14 +109,10 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
   if (!pending) return { flushed: false, sheetKeys: [] };
 
   // CHAT_CHANGED 可能尚未更新内部 chatKey，写回或清除登记前以宿主当前聊天为准。
-  const ownsTargetChat = () => {
-    const id = getActiveChatStorageIdentity_ACU(getChatArray_ACU());
-    return !!id && id !== '__host_without_chat_id__' && cleanChatName_ACU(id) === scope.chatKey;
-  };
   const wrongChat: RuntimeOnlyPendingFlushResult_ACU = {
     flushed: false, sheetKeys: [], error: '当前聊天与未落盘改动所属聊天不一致，请切回原聊天后重试保存。',
   };
-  if (!ownsTargetChat()) return wrongChat;
+  if (!chatOperationScopeMatches_ACU(pending.scope)) return wrongChat;
 
   let runtimeData: TableDataObject_ACU | null;
   try {
@@ -127,7 +123,7 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     return { flushed: false, sheetKeys: [], error: message };
   }
   if (!runtimeData) return { flushed: false, sheetKeys: [], error: 'runtime snapshot unavailable' };
-  if (!ownsTargetChat()) return wrongChat;
+  if (!chatOperationScopeMatches_ACU(pending.scope)) return wrongChat;
 
   const runtimeSheetKeys = Object.keys(runtimeData).filter(key => key.startsWith('sheet_'));
   const candidateSheetKeys = pending.all
@@ -146,7 +142,7 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
   }
 
   const diverged = await resolveDivergedSheetKeys_ACU(chat, scope.isolationKey, targetMessageIndex, runtimeData, candidateSheetKeys, pending.all);
-  if (!ownsTargetChat()) return wrongChat;
+  if (!chatOperationScopeMatches_ACU(pending.scope)) return wrongChat;
   if (diverged === null) {
     // 保留登记：历史修复完成后，下次提交或构建基底前的 flush 会重试。
     return { flushed: false, sheetKeys: [], error: '聊天历史仅可经兼容宽容回放读出（严格回放失败），已跳过 runtime-only 落盘；请通过手动追平或切换模板完成历史修复，或先到「数据管理」页导出原始数据帧备份。' };
@@ -187,7 +183,7 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     trackingSheetKeys: [],
     trackAsUpdate: false,
     operations,
-    skipRuntimeOnlyPendingFlush: true,
+    pendingScope: pending.scope,
   }, () => ({
     success: true,
     value: null,

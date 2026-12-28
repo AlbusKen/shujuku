@@ -1,3 +1,4 @@
+import { captureChatOperationScope_ACU } from '../../../src/service/runtime/chat-operation-scope';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -407,7 +408,7 @@ describe('runTableUpdateCommit_ACU runtime-only 未落盘登记与写回', () =>
 
     expect(result).toMatchObject({ success: true, saved: true });
     expect(mocks.persist).not.toHaveBeenCalled();
-    expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ all: false, sheetKeys: ['sheet_a'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_a'] });
   });
 
   it('kind:all 的外部 skipChatSave 写集按当前全部表登记', async () => {
@@ -420,7 +421,7 @@ describe('runTableUpdateCommit_ACU runtime-only 未落盘登记与写回', () =>
       skipChatSave: true,
     }, async () => ({ success: true, tableData: data }));
 
-    expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ all: false, sheetKeys: ['sheet_a', 'sheet_b'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_a', 'sheet_b'] });
   });
 
   it('非外部来源（填表 import 候选 / 运行时恢复）的 skipChatSave 不登记', async () => {
@@ -480,7 +481,7 @@ describe('runTableUpdateCommit_ACU runtime-only 未落盘登记与写回', () =>
       writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }],
       targetMessageIndex: 0,
       targetSheetKeys: ['sheet_a'],
-      skipRuntimeOnlyPendingFlush: true,
+      pendingScope: captureChatOperationScope_ACU(),
     }, async () => ({ success: true, tableData: data }));
     expect(flusher).not.toHaveBeenCalled();
   });
@@ -714,6 +715,7 @@ describe('填表请求提交边界', () => {
     expect(result.error).toContain('存在未写入聊天的改动，已停止重新载入以免覆盖');
     expect(mocks.reload).not.toHaveBeenCalled();
     expect(readRuntimeOnlyPendingSheets_ACU({ chatKey: '', isolationKey: 'scope-a' })).toEqual({
+      scope: captureChatOperationScope_ACU(),
       all: false,
       sheetKeys: ['sheet_0'],
     });

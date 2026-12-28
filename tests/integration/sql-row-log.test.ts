@@ -41,6 +41,8 @@ import { applyParameterizedSqlMutationToTableDataSnapshot_ACU, applySqlEditsToTa
 import { createTableCrudApi } from '../../src/presentation/bootstrap/api-groups/table-crud-api';
 import { createSqlApi } from '../../src/presentation/bootstrap/api-groups/sql-api';
 import { useSqlConsole } from '../../src/presentation-v2/composables/useSqlConsole';
+import { flushRuntimeOnlyPendingChanges_ACU } from '../../src/service/table/runtime-only-pending-flush';
+import { SillyTavern_API_ACU } from '../../src/shared/host-api';
 import { readRuntimeOnlyPendingSheets_ACU } from '../../src/service/table/runtime-only-pending-state';
 import { SyncBridge } from '../../src/data/sqlite/sync-bridge';
 import { assertCurrentSqlWriteProvider_ACU } from '../../src/service/table/table-update-commit';
@@ -1025,6 +1027,63 @@ it('R5 AI 填表在 ensure 换实例后保存失败，不污染下一次写入',
   expect(getActiveStorageProvider()).not.toBe(previous);
   expect(await writeSql('mutation', "UPDATE alpha SET value=value||'-ok'")).toEqual([]);
   expect((await expectColdReplay()).sheet_alpha.content[1][1]).toBe('old-ok');
+});
+
+it('F4 无 chatId 时按首楼识别登记，拒绝异聊并允许原聊天写回', async () => {
+  const api = SillyTavern_API_ACU as any;
+  const id = Object.getOwnPropertyDescriptor(api, 'chatId')!;
+  const getId = api.getCurrentChatId;
+  delete api.getCurrentChatId;
+  delete api.chatId;
+  try {
+    await open('sqlite');
+    expect((await skipAlpha()).errors).toEqual([]);
+    const registered = pendingSheets();
+    host.chat[0].mes = '另一聊天';
+    expect((await flushRuntimeOnlyPendingChanges_ACU('wrong')).flushed).toBe(false);
+    expect(host.save).not.toHaveBeenCalled();
+    expect(pendingSheets()).toEqual(registered);
+    host.chat[0] = { ...host.chat[0], mes: 'root' };
+    expect((await flushRuntimeOnlyPendingChanges_ACU('original')).flushed).toBe(true);
+    expect(pendingSheets()).toBeNull();
+    expect((await expectColdReplay()).sheet_alpha.content[1][1]).toBe('pending');
+  } finally {
+    Object.defineProperty(api, 'chatId', id);
+    api.getCurrentChatId = getId;
+  }
+});
+
+it.each(['写回前', '锁排队期间'])('F4 %s切换到同名异路径聊天不保存、不清登记', async phase => {
+  await open('sqlite');
+  expect((await skipAlpha()).errors).toEqual([]);
+  const original = host.id;
+  const registered = pendingSheets();
+  expect(registered?.sheetKeys).toEqual(['sheet_alpha']);
+  const disk = host.disk;
+  const changeHost = () => {
+    host.id = `other/${original}.jsonl`;
+    host.chat = JSON.parse(disk);
+  };
+  let flushing!: ReturnType<typeof flushRuntimeOnlyPendingChanges_ACU>;
+  if (phase === '锁排队期间') {
+    const tx = await import('../../src/service/table/table-write-transaction');
+    const transactions = vi.spyOn(tx, 'runTableWriteTransaction_ACU');
+    await tx.runTableWriteTransaction_ACU({ source: 'system_reload', reason: 'maintenance', writeSet: [{ kind: 'all' }], maintenanceMode: 'exclusive' }, async () => {
+      flushing = flushRuntimeOnlyPendingChanges_ACU('queued');
+      await vi.waitFor(() => expect(transactions.mock.calls.some(([entry]) => entry.reason === 'runtime_only_flush:queued')).toBe(true));
+      changeHost();
+    });
+  } else {
+    changeHost();
+    flushing = flushRuntimeOnlyPendingChanges_ACU('immediate');
+  }
+  const result = await flushing;
+  expect.soft(result.flushed).toBe(false);
+  expect.soft(result.error).toBeTruthy();
+  expect.soft(host.save).not.toHaveBeenCalled();
+  expect.soft(host.disk).toBe(disk);
+  expect.soft(host.chat).toEqual(JSON.parse(disk));
+  expect(readRuntimeOnlyPendingSheets_ACU({ chatKey: original, isolationKey: '' })).toEqual(registered);
 });
 
 it('R5 switch sqlite to native pending：拒绝并保留未落盘改动', async () => {

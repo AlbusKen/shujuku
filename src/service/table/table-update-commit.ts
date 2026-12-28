@@ -2,6 +2,7 @@ import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } from './table-fill-request-guard';
 import { TableFillTargetStaleError_ACU } from '../../data/gateways/chat-message-snapshot';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
+import { chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import type { ITableStorageProvider, SqlMutationResult } from '../../shared/table-storage-provider';
 import { logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
@@ -99,8 +100,8 @@ export interface RunTableUpdateCommitOptions_ACU extends TableFillRequestGuard_A
    * 由下一次普通持久化提交或填表开始前统一写回聊天。
    */
   skipChatSave?: boolean;
-  /** 仅供 runtime-only flush 自身使用：flush 提交不得再触发一次 flush。 */
-  skipRuntimeOnlyPendingFlush?: boolean;
+  /** 写回提交携带登记时的聊天归属，不再递归触发写回。 */
+  pendingScope?: ChatOperationScopeSnapshot_ACU;
   /**
    * 提交语义判别联合（计划 5.3）。
    *
@@ -259,7 +260,7 @@ function markRuntimeOnlyPendingAfterSkipChatSave_ACU(
  * 写回失败时保留登记，阻止依赖聊天基底的填表。
  */
 async function flushRuntimeOnlyPendingBeforeCommit_ACU(options: RunTableUpdateCommitOptions_ACU): Promise<void> {
-  if (options.skipChatSave || options.skipRuntimeOnlyPendingFlush) return;
+  if (options.skipChatSave || options.pendingScope) return;
   try {
     const result = await runRegisteredRuntimeOnlyPendingFlush_ACU(resolvePendingScope_ACU(options), options.reason);
     if (result.error) throw new Error(result.error);
@@ -449,6 +450,9 @@ export async function runTableUpdateCommit_ACU<T>(
             commitRevisionWriteSet = [];
           } else if (!options.skipChatSave) {
             assertExpectedCommitScope_ACU(options, '持久化前');
+            if (options.pendingScope && !chatOperationScopeMatches_ACU(options.pendingScope)) {
+              throw new TableUpdateCommitError_ACU('持久化前聊天已切换，已拒绝写回未落盘改动。', 'precondition');
+            }
             assertPersistableRowIdentities_ACU(applied.tableData, options.reason, targetSheetKeys);
             const saveResult = await persistTablesToChatMessage_ACU({
               targetMessageIndex: persistOptions.targetMessageIndex ?? options.targetMessageIndex,

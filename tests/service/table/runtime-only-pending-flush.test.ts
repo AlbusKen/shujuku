@@ -1,3 +1,4 @@
+import { captureChatOperationScope_ACU } from '../../../src/service/runtime/chat-operation-scope';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -88,7 +89,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
   });
 
   it.each(['写回前', '回放期间', '无差分', '登记表不存在'])('R11 %s宿主切聊但内部标识未更新，不提交且保留登记', async phase => {
-    const pending = { all: false, sheetKeys: ['sheet_a'] };
+    const pending = { scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_a'] };
     markRuntimeOnlyPendingSheets_ACU(scope(), pending);
     if (phase === '登记表不存在') delete mocks.providerData.sheet_a;
     if (phase === '回放期间' || phase === '无差分') {
@@ -108,7 +109,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual(pending);
   });
 
-  it('R11 宿主返回聊天路径时按已有的聊天文件名规则匹配', async () => {
+  it('R11 宿主返回聊天路径时相同路径可以写回', async () => {
     mocks.hostChatId = 'chats/chat-a.jsonl';
     markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_a'] });
     const result = await flushRuntimeOnlyPendingChanges_ACU('test');
@@ -132,7 +133,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
       trackAsUpdate: false,
       trackingSheetKeys: [],
       revisionWriteSet: [],
-      skipRuntimeOnlyPendingFlush: true,
+      pendingScope: captureChatOperationScope_ACU(),
       writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }],
     });
     expect(options.operations).toEqual([{
@@ -169,7 +170,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     mocks.commit.mockResolvedValue({ success: false, error: 'host save failed' });
     const result = await flushRuntimeOnlyPendingChanges_ACU('test');
     expect(result).toEqual({ flushed: false, sheetKeys: ['sheet_a'], error: 'host save failed' });
-    expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ all: false, sheetKeys: ['sheet_a'] });
+    expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ scope: captureChatOperationScope_ACU(), all: false, sheetKeys: ['sheet_a'] });
   });
 
   it('没有 AI 楼层可写时不提交且保留登记', async () => {
