@@ -170,8 +170,8 @@ import {
   decoratePostRewriteFailureError_ACU,
 } from '../../src/service/table/table-v2-recovery-service';
 import * as provisionalBridgeMod from '../../src/service/table/manual-catch-up-provisional-bridge';
-import * as boundaryStagingMod from '../../src/service/table/table-fill-boundary-staging';
-import * as chatServiceMod from '../../src/service/chat/chat-service';
+import * as planner from '../../src/service/table/manual-fill-planner';
+import * as pipeline from '../../src/service/worldbook/pipeline';
 
 function makeSheet(name = '背包', rows: any[][] = [['1', '铁剑']], extras: Record<string, any> = {}) {
   return {
@@ -576,16 +576,15 @@ describe('K2F2：orchestrateManualCatchUp_ACU 历史改写后的失败、停止�
     expect(h.state.currentJsonTableData.sheet_0.content).toEqual(makeTableData([]).sheet_0.content);
   });
 
-  it('预检建档后 anchorPreflight 受阻：说明历史已以当前表格建立新存档并留有备份', async () => {
+  it('预检建档后运行时重载受阻：说明历史已以当前表格建立新存档并留有备份', async () => {
     const messages = buildNineLayerCompatChat();
     messages.push({ is_user: false, mes: '最新未填 AI 回复' });
     h.state.chat = messages;
     await syncRuntimeFromChat();
 
-    const anchorSpy = vi.spyOn(chatServiceMod, 'ensureManualCatchUpAnchorBeforeTarget_ACU').mockResolvedValueOnce({
-      status: 'blocked',
-      error: '锚点预检检测到异常布局，无法安全继续。',
-    });
+    const reloadSpy = h.reloadStorageProvider.mockImplementation(async () => ({
+      ok: false, degraded: true, error: '重载时检测到异常布局，无法安全继续。',
+    }));
 
     try {
       const result = await orchestrateManualCatchUp_ACU(
@@ -596,13 +595,16 @@ describe('K2F2：orchestrateManualCatchUp_ACU 历史改写后的失败、停止�
 
       expect(result.success).toBe(false);
       expect(result.outcome).toBe('blocked');
-      expect(result.diagnosticCode).toBe('anchor_preflight_blocked');
+      expect(result.diagnosticCode).toBe('catch_up_migration_reload_failed');
       expect(result.error).toContain('历史已以当前表格建立新存档并留有备份');
       expect(result.error).toContain('手动追平未完成');
-      expect(result.error).toContain('锚点预检检测到异常布局');
+      expect(result.error).toContain('重载时检测到异常布局');
       expect(result.error).not.toContain('终止');
+      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+      await syncRuntimeFromChat();
+      expect(h.state.currentJsonTableData.sheet_0.content[1]).toEqual(['1', '铁剑']);
     } finally {
-      anchorSpy.mockRestore();
+      reloadSpy.mockRestore();
     }
   });
 
@@ -639,7 +641,7 @@ describe('K2F2：orchestrateManualCatchUp_ACU 历史改写后的失败、停止�
     }
   });
 
-  it('预检建档后跨存档规划失败（staging_plan_failed）：说明历史已以当前表格建立新存档并留有备份', async () => {
+  it('预检建档后普通追平重新规划失败：说明历史已以当前表格建立新存档并留有备份', async () => {
     const extraSheet = { sheet_1: makeSheet('任务', [['1', '初始任务']], { uid: 'quest', orderNo: 1 }) };
     h.state.tableTemplate = JSON.stringify(makeTableData([], extraSheet));
     const messages = buildNineLayerCompatChat(extraSheet);
@@ -647,8 +649,9 @@ describe('K2F2：orchestrateManualCatchUp_ACU 历史改写后的失败、停止�
     h.state.chat = messages;
     await syncRuntimeFromChat();
 
-    const planSpy = vi.spyOn(boundaryStagingMod, 'planTableFillBoundaryStaging_ACU').mockImplementation(() => {
-      throw new Error('跨根边界规划冲突');
+    const planSpy = vi.spyOn(pipeline, 'loadAllChatMessages_ACU').mockImplementation(async () => {
+      if (h.saveChatToHostStrict.mock.calls.length) h.state.currentJsonTableData = makeTableData();
+      return h.state.chat;
     });
 
     try {
@@ -660,10 +663,13 @@ describe('K2F2：orchestrateManualCatchUp_ACU 历史改写后的失败、停止�
 
       expect(result.success).toBe(false);
       expect(result.outcome).toBe('blocked');
-      expect(result.diagnosticCode).toBe('staging_plan_failed');
+      expect(result.diagnosticCode).toBe('catch_up_runtime_changed_after_confirmation');
       expect(result.error).toContain('历史已以当前表格建立新存档并留有备份');
-      expect(result.error).toContain('跨根边界规划冲突');
+      expect(result.error).toContain('重新规划追平失败');
       expect(result.error).not.toContain('终止');
+      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+      await syncRuntimeFromChat();
+      expect(h.state.currentJsonTableData.sheet_1.content[1]).toEqual(['1', '初始任务']);
     } finally {
       planSpy.mockRestore();
     }
@@ -677,12 +683,11 @@ describe('K2F2：orchestrateManualCatchUp_ACU 历史改写后的失败、停止�
     h.state.chat = messages;
     await syncRuntimeFromChat();
 
-    // 让 planTableFillBoundaryStaging_ACU 正常返回后，把运行时改成与快照不一致，精准命中 AI 调用前二检出口
-    const origPlan = boundaryStagingMod.planTableFillBoundaryStaging_ACU;
-    const planSpy = vi.spyOn(boundaryStagingMod, 'planTableFillBoundaryStaging_ACU').mockImplementation((input) => {
-      const res = origPlan(input);
-      h.state.currentJsonTableData = makeTableData(); // 删掉 sheet_1，触发二检阻断
-      return res;
+    const origPlan = planner.planManualCatchUpWaves_ACU;
+    const planSpy = vi.spyOn(planner, 'planManualCatchUpWaves_ACU').mockImplementation((...args) => {
+      const plan = origPlan(...args);
+      if (h.saveChatToHostStrict.mock.calls.length) h.state.currentJsonTableData = makeTableData();
+      return plan;
     });
 
     try {
@@ -698,6 +703,9 @@ describe('K2F2：orchestrateManualCatchUp_ACU 历史改写后的失败、停止�
       expect(result.error).toContain('历史已以当前表格建立新存档并留有备份');
       expect(result.error).toContain('表格运行时在确认期间发生变化');
       expect(result.error).not.toContain('终止');
+      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+      await syncRuntimeFromChat();
+      expect(h.state.currentJsonTableData.sheet_1.content[1]).toEqual(['1', '初始任务']);
     } finally {
       planSpy.mockRestore();
     }

@@ -375,7 +375,10 @@ describe('手动重填：普通批次提交失败不改写存档', () => {
     expect(h.persistTablesToChatMessage).toHaveBeenCalledTimes(1);
     expect(h.persistTablesToChatMessage).toHaveBeenCalledWith(expect.objectContaining({
       targetMessageIndex: 2, manualRefillSessionV1: expect.objectContaining({ runId: 'refill' }),
-      operations: [expect.objectContaining({ kind: 'row_upsert', sheetKey: 'sheet_0' })],
+      operations: [
+        expect.objectContaining({ kind: 'sheet_replace', sheetKey: 'sheet_0', sheet: expect.objectContaining({ content: initialRuntimeData.sheet_0.content }) }),
+        expect.objectContaining({ kind: 'row_upsert', sheetKey: 'sheet_0' }),
+      ],
     }));
     expect(h.saveChatStrict).not.toHaveBeenCalled();
     expect(disk).toBe(before);

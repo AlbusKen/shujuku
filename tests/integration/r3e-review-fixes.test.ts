@@ -948,6 +948,30 @@ describe('R3F 多组手动重填', () => {
       expect(readManualRefillSession_ACU(h.state.chat, '').status).toBe('none');
     });
 
+    it(`${mode} 非首楼全在存档前，范围前有无法回放的记录时不得用空表代替`, async () => {
+      const { run } = await grouped(mode, 2, 1, 3);
+      h.state.settings.skipUpdateFloors = 1;
+      h.state.settings.manualUpdateContextDepth = 1;
+      h.state.chat[0].TavernDB_ACU_IsolatedData = { '': {
+        _acu_storage_version: 2,
+        storageFrame: { version: 2, logEntries: [{
+          seq: 1, entryId: 'broken-before-range', createdAt: 1, source: 'manual_crud',
+          targetMessageIndex: 0, aiFloor: 1, filledSheetKeys: [], changedSheetKeys: ['sheet_amber'], groupKeys: [],
+          operations: [{ kind: 'row_upsert', sheetKey: 'sheet_amber', rowId: '1', cells: ['1'] }],
+        }] },
+      } };
+      const before = JSON.stringify(h.state.chat);
+      writeFileSync(chatPath, before);
+      h.saveChatToHostStrict.mockClear();
+      const result = await run();
+      expect(result.success, result.error).toBe(false);
+      expect(result.error).toContain('重填范围前');
+      expect(h.callCustomOpenAI).not.toHaveBeenCalled();
+      expect(h.saveChatToHostStrict).not.toHaveBeenCalled();
+      expect(readFileSync(chatPath, 'utf8')).toBe(before);
+      expect(JSON.stringify(h.state.chat)).toBe(before);
+    });
+
     it(`${mode} 全在存档前停止续跑，基底替换只随各表第一批保存一次`, async () => {
       const { targets, run, answer, reload } = await grouped(mode, 2, 1, 3);
       h.state.settings.skipUpdateFloors = 1;

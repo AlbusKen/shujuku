@@ -10,7 +10,7 @@ import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-histor
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { callCustomOpenAI_ACU, RetryableAiResponseError_ACU } from '../ai/prompt-builder';
 import type { TableFillRetryTurn_ACU } from '../ai/prompt-builder/table-fill-retry';
-import { clearManualRefillSheetDataInRange_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU, ensureV2BoundaryCheckpointForRetainedBuffer_ACU, establishManualRefillTemplateRoot_ACU, getChatArray_ACU, readManualRefillSession_ACU, shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU } from '../chat/chat-service';
+import { hasPluginTableRecordsBeforeIndex_ACU, clearManualRefillSheetDataInRange_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU, ensureV2BoundaryCheckpointForRetainedBuffer_ACU, establishManualRefillTemplateRoot_ACU, getChatArray_ACU, readManualRefillSession_ACU, shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU } from '../chat/chat-service';
 import { coreApisAreReady_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU } from '../runtime/chat-operation-scope';
 import { resolveManualUpdateBatchSize_ACU, resolveManualUpdateContextDepth_ACU } from './manual-update-settings';
@@ -3460,6 +3460,7 @@ async function processGroupedRuntimeChunkCore_ACU(
             sheetKeys: string[];
             committedBucketCount: number;
         }) => ManualRefillProgressV2_ACU;
+        refillBase?: Record<string, Sheet_ACU>;
         buildManualRefillSession?: (bucket: {
             saveTargetIndex: number;
             messageIndices: number[];
@@ -3878,16 +3879,10 @@ async function processGroupedRuntimeChunkCore_ACU(
             const resetKeys = admission?.targetMessageIndex !== undefined && nextManualRefillSession
                 ? bucketSheetKeys.filter(key => nextManualRefillSession.perSheetProgress[key]?.committedBatchCount === 1)
                 : [];
-            const range = nextManualRefillSession?.rangeIndices;
-            if (resetKeys.length && range && range[range.length - 1] < writeIndex) {
-                // 存档在清理范围外，不能把存档行当作重填起点。表结构仍按存档读取。
-                const start = range[0];
-                const prior = start > 0 ? await loadTableStateFromFramesV2Detailed_ACU(bucketLiveChat, executionScope.isolationKey, {
-                    maxMessageIndex: start - 1, updateRuntimeState: false, allowTemporaryTemplateBaseline: false, backgroundFixation: 'skip',
-                }) : null;
+            if (options.refillBase) {
                 for (const key of resetKeys) {
                     const sheet = baseSnapshot[key];
-                    const old = prior?.data[key] as Sheet_ACU | undefined;
+                    const old = options.refillBase[key];
                     if (old && JSON.stringify(old.content[0]) !== JSON.stringify(sheet.content[0])) {
                         throw new Error(`重填范围前的表 ${key} 与存档结构不一致，无法确认可信基底。`);
                     }
@@ -6606,6 +6601,7 @@ export async function orchestrateManualCatchUp_ACU(
 
     ): Promise<string | undefined> => {
         try {
+            if (!isInitialScopeCurrent()) return '追平期间已切换聊天，未写入当前聊天的终态进度。';
             // terminal progress 是纯 metadata，必须写在当前 live chat 中能看到 full
             // checkpoint 的楼层。优先计划终点；聊天在运行期间变化时才退回最后一个已严格
             // 提交的 bucket，绝不能向无锚点楼层发起一次注定失败的写入。
@@ -8232,6 +8228,31 @@ export async function orchestrateManualUpdate_ACU(
             manualRefillStartChatIdentity = captureManualRefillChatIdentity_ACU(liveChat, getCurrentIsolationKey_ACU());
             manualRefillSummarySourceTableKeys = collectManualRefillSummarySourceTableKeys_ACU(targetKeys);
         }
+        // 存档在重填范围外时，一次读取范围前的可信数据；有记录但不可读时不得清理或请求模型。
+        let refillBase: Record<string, Sheet_ACU> | undefined;
+        const originalFullIndex = manualRefillEnabled
+            ? getLatestV2FullCheckpointMessageIndex_ACU(liveChat, preflightIsolationKey) : -1;
+        if (effectiveRangeIndices[effectiveRangeIndices.length - 1] < originalFullIndex) {
+            const start = effectiveRangeIndices[0];
+            refillBase = {};
+            if (start > 0 && hasPluginTableRecordsBeforeIndex_ACU(liveChat, preflightIsolationKey, start)) {
+                try {
+                    const prior = await loadTableStateFromFramesV2Detailed_ACU(liveChat, preflightIsolationKey, {
+                        maxMessageIndex: start - 1, updateRuntimeState: false, allowTemporaryTemplateBaseline: false,
+                        backgroundFixation: 'skip', compatibilityMode: 'disabled',
+                    });
+                    if (!prior?.data || prior.requiresCheckpointConvergence || prior.compatibilityRepairs?.length) {
+                        return { success: false, error: '重填范围前的记录无法严格回放，无法确认可信基底。' };
+                    }
+                    for (const key of targetKeys) {
+                        const sheet = prior.data[key];
+                        if (sheet && 'content' in sheet) refillBase[key] = sheet;
+                    }
+                } catch (error) {
+                    return { success: false, error: `重填范围前的记录回放失败：${String(error)}` };
+                }
+            }
+        }
         if (manualRefillEnabled && resumedFromSession) {
             if (isSqliteMode()) {
                 try {
@@ -8249,7 +8270,6 @@ export async function orchestrateManualUpdate_ACU(
         } else if (manualRefillEnabled) {
 
             const currentIsolationKey = getCurrentIsolationKey_ACU();
-            const originalFullIndex = getLatestV2FullCheckpointMessageIndex_ACU(liveChat, currentIsolationKey);
             // 重填会先删除持久化增量，不能在 SQLite runtime 尚未 ready 时进入破坏性阶段。
             // native 路径没有 SQLite 后置条件，保持既有行为。
             if (isSqliteMode()) {
@@ -8453,6 +8473,7 @@ export async function orchestrateManualUpdate_ACU(
 
                     replaceExistingIncremental: false,
                     ...(manualRefillSession ? {
+                        refillBase,
                         buildManualRefillSession: (bucket) => buildNextManualRefillSessionSnapshot_ACU(manualRefillSession!, bucket),
                         onManualRefillSessionPersisted: (persistedSession) => {
                             manualRefillSession = persistedSession;
@@ -8519,25 +8540,27 @@ export async function orchestrateManualUpdate_ACU(
             if (!completedData) {
                 return await failManualRefillSession('手动重填已完成，但无法从运行时导出完整恢复快照；已拒绝写入不完整 checkpoint。');
             }
-            try {
-                const isolationKey = getCurrentIsolationKey_ACU();
-                const snapshotResult = await commitManualRefillSheetSnapshotInRangeAtomic_ACU({
-                    isolationKey,
-                    targetMessageIndices: effectiveRefillCleanupIndices,
-                    targetSheetKeys: targetKeys,
-                    snapshotData: completedData,
-                    templateData: frozenManualRefillTemplateData || undefined,
-                    ...(manualRefillSession ? { clearManualRefillSessionRunId: manualRefillSession.runId } : {}),
-                });
-                if (!snapshotResult.success) {
-                    logError_ACU('[Manual Refill] 重填完成后提交完整单表 checkpoint 失败:', snapshotResult.error);
-                    return await failManualRefillSession(snapshotResult.error || '手动重填完成后提交完整单表 checkpoint 失败。');
+            if (!refillBase) {
+                try {
+                    const isolationKey = getCurrentIsolationKey_ACU();
+                    const snapshotResult = await commitManualRefillSheetSnapshotInRangeAtomic_ACU({
+                        isolationKey,
+                        targetMessageIndices: effectiveRefillCleanupIndices,
+                        targetSheetKeys: targetKeys,
+                        snapshotData: completedData,
+                        templateData: frozenManualRefillTemplateData || undefined,
+                        ...(manualRefillSession ? { clearManualRefillSessionRunId: manualRefillSession.runId } : {}),
+                    });
+                    if (!snapshotResult.success) {
+                        logError_ACU('[Manual Refill] 重填完成后提交完整单表 checkpoint 失败:', snapshotResult.error);
+                        return await failManualRefillSession(snapshotResult.error || '手动重填完成后提交完整单表 checkpoint 失败。');
+                    }
+                    notifyTableDataUpdated_ACU({ reason: 'manual_refill_snapshot_committed', persisted: true });
+                } catch (error: any) {
+                    const failureError = error?.message || String(error || '手动重填完成后提交完整单表 checkpoint 异常。');
+                    logError_ACU('[Manual Refill] 重填完成后提交完整单表 checkpoint 异常:', error);
+                    return await failManualRefillSession(failureError);
                 }
-                notifyTableDataUpdated_ACU({ reason: 'manual_refill_snapshot_committed', persisted: true });
-            } catch (error: any) {
-                const failureError = error?.message || String(error || '手动重填完成后提交完整单表 checkpoint 异常。');
-                logError_ACU('[Manual Refill] 重填完成后提交完整单表 checkpoint 异常:', error);
-                return await failManualRefillSession(failureError);
             }
             try {
                 if (isVectorPipelineEnabledForCurrentChat_ACU()) {

@@ -3893,10 +3893,6 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         if (rootMessageIndex < 0 || chat[rootMessageIndex]?.is_user) {
             return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: '手动重填最终快照提交失败：找不到可承载回放根的 AI 楼层。' };
         }
-        // 全部批次已经作为更正持久化，不能把未填写的存档楼层记为完成。
-        if (completedMessageIndex < rootMessageIndex && !fallbackRequired) {
-            return { success: true, changed: false, clearedCount: 0, checkpointCount: 0 };
-        }
         if (options.targetMessageIndex !== undefined && options.targetMessageIndex !== rootMessageIndex) {
             return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, targetMessageIndex: rootMessageIndex, error: `手动重填最终快照提交失败：指定 anchor #${options.targetMessageIndex} 不等于唯一回放根 #${rootMessageIndex}。` };
         }
@@ -4846,7 +4842,7 @@ export async function replaceManualRefillSheetBaselineInRangeAtomic_ACU(
     });
 }
 
-function hasPluginTableRecordsBeforeIndex_ACU(
+export function hasPluginTableRecordsBeforeIndex_ACU(
     chat: any[],
     isolationKey: string,
     maxExclusiveIndex: number,
