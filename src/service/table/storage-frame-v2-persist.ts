@@ -4056,10 +4056,16 @@ async function persistTableMutationLogV2Core_ACU(
   const columnSchemas = new Map<string, Sheet_ACU>();
   const catchUp = options.manualRefillProgress?.mode === 'catch_up' && options.manualRefillProgress.status === 'committed';
   const sessions = new Map<number, ManualRefillSessionStateV1_ACU>();
+  const renamed = new Map<string, string>();
   const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey, progressKeys.length || catchUp ? (frame, index) => {
     if (catchUp) {
       const session = readIsolatedTagData_ACU(chat[index], isolationKey)?.manualRefillSessionV1;
       if (session && isValidManualRefillSessionStateV1_ACU(session)) sessions.set(index, session);
+      if (index > requested.index && frame.sheetTimelineEvents) {
+        for (const { checkpoint: cp } of frame.sheetTimelineEvents) {
+          if (cp.timeline?.kind === 'sheet_rebase' && cp.commitBatchId) renamed.set(cp.sheetKey, cp.data.name);
+        }
+      }
     }
     if (!frame.newColumnProgress && !frame.checkpoint?.scheduleSummary) return;
     for (const key of progressKeys) {
@@ -4531,6 +4537,22 @@ async function persistTableMutationLogV2Core_ACU(
         // 重填早于「A 改名 B、新建 A」时，未来楼层保留着该批的空引入和改名。
         // 给新 A 补锚前同时带上这次改名的表头，否则旧 A 会接管新 A 的首批写入。
         // 只复制结构，不前移 B 的行、填写记录或其它批次；旧楼层的事件原样保留。
+        // 追平新表在改名楼以前首次落盘：同键原表只让出旧名，不能把它的旧行并进新表。
+        if (catchUp && missingSheetKeys.length && replayBeforeAppend) {
+          const names = new Set(missingSheetKeys.map(key => canonicalizeDisplayName_ACU((afterData[key] as Sheet_ACU).name)));
+          for (const [key, value] of Object.entries(replayBeforeAppend.data)) {
+            if (!key.startsWith('sheet_')) continue;
+            const previous = value as Sheet_ACU;
+            const current = renamed.get(key);
+            if (!current || !names.has(canonicalizeDisplayName_ACU(previous.name))
+              || canonicalizeDisplayName_ACU(previous.name) === canonicalizeDisplayName_ACU(current)) continue;
+            introduced.push({
+              kind: 'sheet_full', reason: 'schema_change', createdAt: now, sheetKey: key,
+              data: deepClone_ACU({ ...previous, name: current, content: [previous.content[0]] }),
+              timeline: { kind: 'sheet_rebase', activateAtMessageIndex: target.index, afterSeq: getValidatedFrameTimelineBaseSeq_ACU(frame) },
+            });
+          }
+        }
         const refill = options.manualRefillSessionV1;
         if (refill && missingSheetKeys.length) {
           for (const index of refill.rangeIndices) {

@@ -5344,11 +5344,15 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
         const updateConfig = sheet.updateConfig || {};
         const groupId = Number.isFinite(updateConfig.groupId) ? Math.trunc(updateConfig.groupId) : -1;
         const preset = resolveTableApiPresetOverride_ACU(sheet.name) || String(settings_ACU.tableApiPreset || '').trim();
-        if (history.introductionFloor && !history.lastTrackedUpdateAiFloor) unfilledIntroductions.add(sheetKey);
+        // 仅追平忽略加入基线。起点和补表资格取自本表同一次历史解析。
+        let lastCompletedAiFloor = history.lastCompletedAiFloor;
+        if (history.introductionFloor) {
+            lastCompletedAiFloor = history.lastTrackedUpdateAiFloor;
+            if (!lastCompletedAiFloor) unfilledIntroductions.add(sheetKey);
+        }
         return {
             sheetKey,
-            // 仅追平忽略新表的加入基线。没有本表填写记录时从零开始，否则接续本表实际填写前沿。
-            lastCompletedAiFloor: history.introductionFloor ? history.lastTrackedUpdateAiFloor : history.lastCompletedAiFloor,
+            lastCompletedAiFloor,
             groupId,
             // 追平的分批粒度跟手动面板的「每 N 层合并为一次填表」走，不读自动填表的 updateBatchSize。
             batchSize: resolveManualUpdateBatchSize_ACU(),
@@ -6482,11 +6486,12 @@ export async function orchestrateManualCatchUp_ACU(
         const frame = readIsolatedTagData_ACU(chat[index], isolationKey)?.storageFrame;
         // 前一批更正为缺表写入的空表头已是存档基底，不是续跑时新遇到的结构变化。
         if (!frame?.checkpoint || !frame.logEntries.some(entry => entry.ownerMessageIndex !== undefined)) return true;
+        // native 首批亦可用 sheet_replace 携带新表基底；它归早期批末，不是存档楼的独立替换。
         return getFrameSheetCheckpointRecords_ACU(frame).some(({ checkpoint }) => checkpoint.timeline && (
             checkpoint.timeline.kind !== 'sheet_introduction' || checkpoint.commitBatchId
             || !checkpoint.scheduleSummary?.lastFilledAiFloor
         )) || frame.logEntries.some(entry => entry.operations?.some(op =>
-            op.kind === 'sheet_replace' || op.kind === 'sheet_schema_migrate'));
+            (op.kind === 'sheet_replace' && entry.ownerMessageIndex === undefined) || op.kind === 'sheet_schema_migrate'));
     });
     const waveSegments = plan.waves.map(wave => splitMessageIndicesAtSchemaBoundaries_ACU(wave.messageIndices, null, schemaBoundaries));
     const totalBuckets = plan.waves.reduce((count, wave, index) => {

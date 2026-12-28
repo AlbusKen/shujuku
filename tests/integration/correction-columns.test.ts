@@ -182,6 +182,43 @@ describe.each(['native', 'sqlite'] as const)('补新列 (%s)', mode => {
     expect(getCurrentProviderMode()).toBe(mode);
   }
   const edit = (native: string, sql: string) => `<tableEdit><!--\n${mode === 'sqlite' ? sql : native}\n--></tableEdit>`;
+  it('同表先后加两列，删去非归属楼后旧宽度日志与两列补值均保留', async () => {
+    const { mate } = await seed(10, 10, undefined, 10);
+    advance(20);
+    const data = await replay();
+    const cells = ['1', '旧日志'];
+    data.sheet_a.content[1] = cells;
+    const saved = await persistTableMutationLogV2_ACU({
+      source: 'manual_crud', targetMessageIndex: 19, targetSnapshot: captureAiMessageSnapshot_ACU(host.chat, 19),
+      afterData: data, strictSave: true, filledSheetKeys: [], candidateChangedSheetKeys: ['sheet_a'],
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_a', rowId: '1', cells }],
+      transactionContext: { writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }], baseRevision: null, assertFresh: () => {}, runCommit: async task => task() },
+    });
+    expect(saved.saved, saved.error).toBe(true);
+    await coldStart(readChat());
+    advance(21);
+    await applyTemplate({ mate, sheet_a: sheet('A', true), sheet_b: sheet('B') });
+    await coldStart(readChat());
+    advance(23);
+    const second = sheet('A', true);
+    second.content[0].push('来源');
+    second.sourceData.ddl = second.sourceData.ddl.replace(' -- 备注', ', -- 备注\n origin TEXT -- 来源');
+    await applyTemplate({ mate, sheet_a: second, sheet_b: sheet('B') });
+    await coldStart(readChat());
+    runtime.settings_ACU.manualUpdateBatchSize = 2;
+    host.respond.mockResolvedValue(empty).mockResolvedValueOnce(edit('updateRow(0,0,{"1":"甲","2":"乙"})',
+      "UPDATE sheet_a SET memo='甲', origin='乙' WHERE row_id=1;"));
+    const result = await catchUp();
+    expect(result.success, result.error).toBe(true);
+    const shifted = readChat();
+    shifted.splice(10, 1);
+    const strict = await loadTableStateFromFramesV2Detailed_ACU(shifted, '', {
+      updateRuntimeState: false, compatibilityMode: 'disabled', skipSnapshotCache: true,
+    });
+    expect(strict?.data.sheet_a.content[1]).toEqual(['1', '旧日志', '甲', '乙']);
+    expect(shifted[18].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].operations[0].cells).toEqual(cells);
+  });
+
   it('补列不能把20层对旧列的修改带回10层', async () => {
     const { mate } = await seed(10,10,undefined,10);
     await refresh();

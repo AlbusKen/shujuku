@@ -241,16 +241,20 @@ describe.each(['native', 'sqlite'] as const)('编辑器改名再新建同名表 
       expect(result.success, result.error).toBe(true);
     }
     const floors = keys.map(key => host.respond.mock.calls.flatMap(([input, , opts]) =>
-      opts.targetSheetKeys.includes(key) ? [...input.messagesText.matchAll(/第(\d+)楼/g)].map(match => Number(match[1])) : []));
-    const covered = [2, auto ? 7 : 5, 7];
+      opts.targetSheetKeys.includes(key) ? [...input.messagesText.matchAll(/初始数据|第(\d+)楼/g)]
+        .map(match => Number(match[1] ?? 1)) : []));
+    // 决定 6：只有新建的空表追平从首楼补；改名原表接续第 2 楼，自动仍从加入后填。
+    const covered = [2, auto ? 7 : 0, 0];
     expect(floors).toEqual(keys.map((_, i) => host.chat.slice(covered[i]).map((_, j) => covered[i] + 1 + j)));
     const expected = {
       [original]: { name: rename ? '乙表' : '甲表', rows: [oldRow] },
       [added]: { name: third ? '丙表' : rename ? '甲表' : '乙表', rows: [] as string[][] },
     };
     if (third) expected[third] = { name: '甲表', rows: [] };
-    const batches = scenario === '首批空' ? [[2, 3], [1]] : scenario === '仅首批插入' ? [[1], []]
-      : third ? [[1, 2, 3, 4, 5], [1, 2, 3], [1]] : [auto ? [1, 2] : [1, 2, 3], [1]];
+    const newBatches = mode === 'native' ? [1, 2, 3, 4, 5] : [1, 2, 3, 4];
+    const batches = scenario === '首批空' ? [[2, 3], newBatches] : scenario === '仅首批插入' ? [[1], []]
+      : third ? [[1, 2, 3, 4], [...newBatches, newBatches.length + 1], [...newBatches, newBatches.length + 1]]
+      : auto ? [[1, 2], [1]] : [[1, 2, 3], newBatches];
     keys.forEach((key, index) => {
       const rows = expected[key].rows;
       for (const n of batches[index]) rows.push([String(rows.length + 1), `表${index}`, `批${n}`]);
