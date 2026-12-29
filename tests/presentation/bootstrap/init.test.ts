@@ -413,15 +413,59 @@ describe('独立 Agent 发送门', () => {
     m.evaluatePlot.mockReturnValue({ process: false, reason: 'fill_mode_no_plot' });
     m.standalone.mockResolvedValue({ status: 'applied', greenlights: [{ bookName: 'book', uid: 1 }] });
   });
-  afterEach(() => { m.agentEnabled = false; });
+  afterEach(async () => {
+    m.agentEnabled = false;
+    m.standalone.mockReset();
+    const state = await import('../../../src/service/runtime/state-manager');
+    vi.mocked(state.isRecentUserSendIntent_ACU).mockReset().mockReturnValue(true);
+  });
 
   it.each([false, true])('TavernHelper 仅按既有发送意图运行，失败仍透传：%s', async intent => {
+    await m.chatChanged!('chat-a');
     const state = await import('../../../src/service/runtime/state-manager');
     vi.mocked(state.isRecentUserSendIntent_ACU).mockReturnValueOnce(intent);
     if (intent) m.standalone.mockRejectedValueOnce(new Error('Agent failed'));
     await (window as any).TavernHelper.generate({ user_input: '正文' });
     expect(m.standalone).toHaveBeenCalledTimes(Number(intent));
     expect((window as any).original_TavernHelper_generate_ACU).toHaveBeenCalledOnce();
+  });
+
+  it('TavernHelper 只在编排器透传时运行独立 Agent，规划已执行和忙碌时都不运行', async () => {
+    await m.chatChanged!('chat-a');
+    m.evaluatePlot.mockReturnValue({ process: true, reason: 'fresh_send_intent' });
+    m.orchestrate.mockResolvedValueOnce({ action: 'planned', finalMessage: '指令', writeBack: { target: 'user_input', value: '指令' } });
+    await (window as any).TavernHelper.generate({ user_input: '正文' });
+    m.orchestrate.mockResolvedValueOnce({ action: 'busy' });
+    await (window as any).TavernHelper.generate({ user_input: '正文' });
+    expect(m.standalone).not.toHaveBeenCalled();
+    await (window as any).TavernHelper.generate({ user_input: '正文', should_stream: true });
+    expect(m.standalone).toHaveBeenCalledOnce();
+    expect((window as any).original_TavernHelper_generate_ACU).toHaveBeenCalledTimes(2);
+  });
+
+  it('无召回、剧情和 Agent 都开启时，仅执行剧情规划并写回', async () => {
+    m.evaluatePlot.mockReturnValue({ process: true, reason: 'fresh_send_intent' });
+    m.strategy2.mockResolvedValueOnce({ action: 'planned', finalMessage: '剧情指令' });
+    m.input = '本轮输入';
+    m.generationStarted!('normal', {}, false);
+    await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    expect(m.processBeforeGen).not.toHaveBeenCalled();
+    expect(m.strategy2).toHaveBeenCalledOnce();
+    expect(m.input).toBe('剧情指令');
+    expect(m.standalone).not.toHaveBeenCalled();
+  });
+
+  it('无召回、剧情子开关关闭时，真实发送运行独立 Agent', async () => {
+    m.evaluatePlot.mockReturnValue({ process: false, reason: 'plot_disabled' });
+    m.input = '本轮输入';
+    m.generationStarted!('normal', {}, false);
+    await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    m.api.chat.push({ is_user: true, mes: m.input });
+    await m.api.eventSource.emit('user_message_rendered', 0);
+    await m.api.eventSource.emit('generate_after_data', {}, false);
+    expect(m.processBeforeGen).not.toHaveBeenCalled();
+    expect(m.strategy2).not.toHaveBeenCalled();
+    expect(m.standalone).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ userMessage: '本轮输入' }));
   });
 
   it.each([false, true])('宿主传入本轮上下文，不把已有用户楼当意图：%s', async intent => {
@@ -450,10 +494,13 @@ describe('独立 Agent 发送门', () => {
     await m.api.eventSource.emit('after_commands', 'normal', {}, false);
     m.api.chat.push({ is_user: true, mes: m.input });
     const rendered = m.api.eventSource.emit('user_message_rendered', 1);
-    await vi.waitFor(() => expect(m.standalone).toHaveBeenCalledOnce());
-    expect(m.processBeforeGen).toHaveBeenCalledOnce();
-    finish();
-    await rendered;
+    try {
+      await vi.waitFor(() => expect(m.standalone).toHaveBeenCalledOnce());
+      expect(m.processBeforeGen).toHaveBeenCalledOnce();
+    } finally {
+      finish();
+      await rendered;
+    }
     const lores = { entries: [{ world: 'book', uid: 1, comment: 'TavernDB-ACU-Summary', constant: false }] };
     await m.api.eventSource.emit('worldinfo_entries_loaded', lores);
     await m.api.eventSource.emit('generate_after_data', {}, false);

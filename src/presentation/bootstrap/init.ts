@@ -489,18 +489,8 @@ export   function mainInitialize_ACU() {
                 }
 
                 const vectorRecall = shouldProcessSummaryVectorIndexForGeneration_ACU('tavernhelper', options, false);
-                const agentEnabled = isAgentWorldbookModuleEnabled_ACU() && isAgentWorldbookRuntimeEnabled_ACU();
-                const stages = planPreGenerationStages_ACU({
-                  plotGate: agentEnabled ? evaluatePlotForGeneration_ACU('tavernhelper', options, false) : null,
-                  plotEligible: !options.should_stream, vectorRecall,
-                  hybridAlgoRecall: !vectorRecall && isHybridAlgoRecallEnabledSafe_ACU(),
-                  agentEnabled, freshIntent: agentEnabled && isRecentUserSendIntent_ACU(),
-                  generationType: options.generation_type ?? options.type ?? 'normal',
-                  background: !!loopState_ACU.isRetrying, zeroLayer: false,
-                });
-                const agent = stages.runStandaloneAgent && userInputForInitialSeed
-                  ? runStandaloneAgent_ACU(userInputForInitialSeed, options.signal) : null;
-                if (stages.runVectorRecall) {
+                const hybridAlgoRecall = !vectorRecall && isHybridAlgoRecallEnabledSafe_ACU();
+                if (vectorRecall) {
                   const userInput = String(options.user_input || options.prompt || getSendTextareaValue_ACU() || '').trim();
                   try {
                     const summaryVectorResult = await processSummaryVectorIndexBeforeGenerationWithUI_ACU({ userInput, source: 'tavernhelper' });
@@ -509,7 +499,7 @@ export   function mainInitialize_ACU() {
                     // T5：发送前注入失败不得中断宿主生成（与 GENERATION_AFTER_COMMANDS 的降级一致）。
                     logWarn_ACU('[交火模式纪要索引] TavernHelper.generate 发送前注入失败，继续原始生成:', error);
                   }
-                } else if (stages.runHybridAlgoRecall) {
+                } else if (hybridAlgoRecall) {
                   const userInput = String(options.user_input || options.prompt || getSendTextareaValue_ACU() || '').trim();
                   try {
                     const hybridResult = await runHybridAlgoNormalModeRecall_ACU({
@@ -524,7 +514,6 @@ export   function mainInitialize_ACU() {
                   }
                 }
 
-                if (agent) await agent;
                 // [重构] 调用 service 层编排函数，传入 UI 规划回调
                 takeoverLease.assertActive();
                 const result = await orchestrateTavernHelperHook_ACU(options, runOptimizationLogicWithUI_ACU);
@@ -567,7 +556,22 @@ export   function mainInitialize_ACU() {
                     }
                     break;
                   }
-                  // 'passthrough' — 未进入剧情规划，保留宿主原有行为。
+                  case 'passthrough': {
+                    // 流式、忙碌和剧情权限均以编排器实际结果为准，不能抢在规划之前另做决策。
+                    if (!userInputForInitialSeed || !isAgentWorldbookModuleEnabled_ACU() || !isAgentWorldbookRuntimeEnabled_ACU()) break;
+                    const stages = planPreGenerationStages_ACU({
+                      plotGate: evaluatePlotForGeneration_ACU('tavernhelper', options, false),
+                      plotEligible: false, vectorRecall, hybridAlgoRecall,
+                      agentEnabled: true, freshIntent: isRecentUserSendIntent_ACU(),
+                      generationType: options.generation_type ?? options.type ?? 'normal',
+                      background: !!loopState_ACU.isRetrying, zeroLayer: false,
+                    });
+                    if (stages.runStandaloneAgent) {
+                      await runStandaloneAgent_ACU(userInputForInitialSeed, options.signal);
+                      takeoverLease.assertActive();
+                    }
+                    break;
+                  }
                 }
 
                 return await (window as any).original_TavernHelper_generate_ACU.apply(this, args);
