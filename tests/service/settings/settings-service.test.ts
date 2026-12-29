@@ -931,6 +931,45 @@ describe('loadSettings_ACU', () => {
     expect(calledWith.discardUnauthorizedTableEditsEnabled).toBe(true);
   });
 
+  it('新安装全部关闭，首次保存前不写入默认值', () => {
+    loadSettings_ACU();
+    expect(Object.values(mockSettings.independentModules.enabled)).toEqual(Array(8).fill(false));
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+  });
+
+  it.each(['native', 'sqlite'])('旧设置 %s 按启用状态迁移并持久化，已有字段不再迁移', storageMode => {
+    vi.stubGlobal('window', { localStorage: { getItem: () => JSON.stringify({ devOptions: { developerOptionsEnabled: true } }) } });
+    try {
+      mockReadProfileSettings.mockReturnValue({
+        storageMode, continuationPageEnabled: true, worldSimulationPageEnabled: true,
+        plotSettings: { agentWorldbookControl: { mode: 'agent' } },
+        contentOptimizationSettings: { enabled: true },
+      });
+      loadSettings_ACU();
+      const enabled = { continuation: true, worldSimulation: true, agent: true, developer: true,
+        contentReplace: true, externalImport: true, deskPet: true, sqlConsole: true };
+      expect(mockSettings.independentModules).toEqual({ enabled });
+      expect(mockPersistSettingsToStorage).toHaveBeenCalledWith(expect.objectContaining({ independentModules: { enabled } }), '');
+      for (const independentModules of [{ enabled: { continuation: false } }, { enabled: 'broken' }, null]) {
+        mockReadProfileSettings.mockReturnValue({ independentModules, continuationPageEnabled: true });
+        loadSettings_ACU();
+        expect(mockSettings.independentModules).toEqual(independentModules);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('旧用户保留关闭的开关，纯入口开启，正文替换优先显式偏好', () => {
+    mockReadProfileSettings.mockReturnValue({ continuationPageEnabled: false,
+      contentOptimizationSettings: { enabled: false, enabledPreference: true, enabledSwitchTouched: true } });
+    loadSettings_ACU();
+    expect(mockSettings.independentModules.enabled).toEqual({
+      agent: false, continuation: false, developer: false, worldSimulation: false,
+      contentReplace: true, externalImport: true, deskPet: true, sqlConsole: true,
+    });
+  });
+
   it('旧版手选书仅用作正文替换的独立初始值，不共享数组或覆盖已有选择', () => {
     const plotWorldbookConfig = { source: 'manual', manualSelection: ['剧情书'] };
     mockReadProfileSettings.mockReturnValue({ plotSettings: { plotWorldbookConfig } });

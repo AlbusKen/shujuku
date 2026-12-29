@@ -6,8 +6,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
   settings: {
+    independentModules: { enabled: { contentReplace: true } },
     contentOptimizationSettings: {
-      enabled: true,
+      enabled: false,
       autoOptimize: true,
       rewriteMode: 'rewrite',
       seamlessMode: false,
@@ -85,7 +86,7 @@ describe('executeContentOptimization_ACU / executeContentOptimizationWithConfirm
     vi.clearAllMocks();
     h.abortRequested = false;
     h.settings.contentOptimizationSettings = {
-      enabled: true,
+      enabled: false,
       autoOptimize: true,
       rewriteMode: 'rewrite',
       seamlessMode: false,

@@ -160,7 +160,6 @@ import Sidebar from "./components/Sidebar.vue";
 import { useChatChangedListener } from "./composables/useChatChangedListener";
 import { useTemplateRuntimeChangeListener } from "./composables/useTemplateRuntimeChangeListener";
 import { useWorldbookAutoSelectPrompt } from "./composables/useWorldbookAutoSelectPrompt";
-import { useDevOptions } from "./composables/useDevOptions";
 import { SETTINGS_UNSAVED_TEXT_ACU, useSettingsPersistence } from "./composables/useSettingsPersistence";
 import { useSettingsRescue } from "./composables/useSettingsRescue";
 import { canCloseUi } from "./composables/useUiCloseGuard";
@@ -169,7 +168,6 @@ import { useRootShellStore } from "./stores/root-shell-store";
 import { scheduleRouterBootComplete_ACU, useRouterStore } from "./stores/router-store";
 import { isCustomThemeId, useThemeStore } from "./stores/theme-store";
 import { useToastStore } from "./stores/toast-store";
-import { useUiModeStore } from "./stores/ui-mode-store";
 import { useVisualizerStore } from "./stores/visualizer-store";
 import VisualizerSurface from "./surfaces/visualizer/VisualizerSurface.vue";
 import type { AcuV2ThemeId } from "./theme/theme-types";
@@ -189,7 +187,6 @@ const dialogStore = useDialogStore();
 const appearanceStore = useAppearanceStore();
 const themeStore = useThemeStore();
 const toastStore = useToastStore();
-const uiMode = useUiModeStore();
 const visualizer = useVisualizerStore();
 const settingsPersistence = useSettingsPersistence();
 const settingsRescue = useSettingsRescue();
@@ -382,11 +379,7 @@ useChatChangedListener();
 useTemplateRuntimeChangeListener();
 useWorldbookAutoSelectPrompt();
 
-// 关掉"启用开发者选项"且当前页是开发者一级页时，回退到默认页（plan §D24）
-const devOptions = useDevOptions();
-watch(() => devOptions.developerOptionsEnabled.value, () => {
-  router.ensureActiveVisible();
-});
+watch(() => router.visiblePages, () => router.ensureActiveVisible(), { flush: 'sync' });
 
 onMounted(() => {
   router.ensureActiveVisible();
@@ -396,7 +389,6 @@ onMounted(() => {
   const generation = router.bootGeneration;
   scheduleRouterBootComplete_ACU(() => router.markBootComplete(generation));
 });
-watch(() => uiMode.mode, () => router.ensureActiveVisible());
 
 function openMobileNav(): void {
   clearMobileNavCloseTimer();

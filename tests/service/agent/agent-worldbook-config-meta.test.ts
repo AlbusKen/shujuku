@@ -36,7 +36,7 @@ const {
     const patchByUid = new Map((patches || []).map(patch => [String(patch.uid), patch]));
     mockEntriesByBook.set(bookName, (mockEntriesByBook.get(bookName) || []).map(entry => patchByUid.has(String(entry.uid)) ? { ...entry, ...patchByUid.get(String(entry.uid)) } : entry));
   }),
-  mockSettings: { plotSettings: {} as any },
+  mockSettings: { independentModules: { enabled: { agent: true } }, plotSettings: {} as any },
   mockLogDebug: vi.fn(),
   mockLogWarn: vi.fn(),
   mockLogError: vi.fn(),

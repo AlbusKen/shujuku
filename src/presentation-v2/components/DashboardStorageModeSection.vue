@@ -56,7 +56,7 @@ import { computed } from "vue";
 import AcuSegmentedControl, {
   type AcuSegmentedOption,
 } from "./_lib/AcuSegmentedControl.vue";
-import type { DashboardStorageOption } from "../composables/useDashboardPage";
+import type { DashboardStorageOption } from "../composables/useStorageModeSwitch";
 import { dashboardCopy } from "../copy/dashboard-copy";
 
 const props = defineProps<{

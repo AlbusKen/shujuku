@@ -24,7 +24,7 @@ const m = vi.hoisted(() => ({
   messageUpdatedListeners: [] as Array<(messageId: any) => Promise<void>>,
   forceSwipeChanged: false,
   currentChatKey: '',
-  settings: { plotSettings: {} } as { plotSettings: Record<string, unknown>; worldSimulationPageEnabled?: boolean; plotSendDisguiseDisabled?: boolean },
+  settings: { plotSettings: {} } as { plotSettings: Record<string, unknown>; independentModules?: { enabled: { worldSimulation: boolean } }; plotSendDisguiseDisabled?: boolean },
   api: { chat: [] as any[], chatId: '', eventTypes: { CHAT_CHANGED: 'chat', MESSAGE_DELETED: 'deleted', MESSAGE_SWIPED: 'swiped', MESSAGE_SENT: 'message_sent', MESSAGE_EDITED: 'message_edited', MESSAGE_UPDATED: 'message_updated', MESSAGE_RECEIVED: 'message_received', CHARACTER_MESSAGE_RENDERED: 'character_message_rendered', GENERATION_AFTER_COMMANDS: 'after_commands', GENERATION_STARTED: 'generation_started', GENERATION_ENDED: 'generation_ended', GENERATION_STOPPED: 'generation_stopped' }, eventSource: { on: vi.fn(), makeFirst: vi.fn(), makeLast: vi.fn(), emit: vi.fn() } } as any,
   gate: { lastUserMessageId: 7 as any, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, userSendIntentArmed: true, lastGeneration: { stale: true } as any, generationSeq: 0, activeGenerations: [] as any[] },
   resetTakeover: vi.fn(), dispose: vi.fn(), setData: vi.fn(), setTables: vi.fn(), setMessages: vi.fn(), setTotal: vi.fn(), setChat: vi.fn(),
@@ -292,7 +292,7 @@ beforeEach(() => {
   m.registerSwipe.mockResolvedValue('registered');
   m.publicCompletionObserver.mockReset();
   m.handleNewMessage.mockResolvedValue(undefined);
-  delete m.settings.worldSimulationPageEnabled;
+  m.settings.independentModules = { enabled: { worldSimulation: false } };
   delete m.settings.plotSendDisguiseDisabled;
   m.api.chat = [];
   m.currentChatKey = '';
@@ -1448,7 +1448,7 @@ describe('mainInitialize_ACU 正文消息事件自动填表接线', () => {
 
   it('扩展重画推演正文的 rendered 事件不触发填表、优化或下一轮推演', async () => {
     m.currentChatKey = 'chat-a';
-    m.settings.worldSimulationPageEnabled = true;
+    m.settings.independentModules!.enabled.worldSimulation = true;
     m.api.chat = [{ is_user: false, mes: '已追加推演投影的正文' }];
 
     await m.api.eventSource.emit('character_message_rendered', 0, 'extension');
@@ -1574,13 +1574,13 @@ describe('mainInitialize_ACU world simulation generation isolation', () => {
     expect(m.getSimulationRuntime).not.toHaveBeenCalled();
     expect(m.handleNewMessage).not.toHaveBeenCalled();
 
-    m.settings.worldSimulationPageEnabled = true;
+    m.settings.independentModules!.enabled.worldSimulation = true;
     m.generationStarted!('normal', {}, false);
     m.generationEnded!(42);
     await dispatchCompletionTasks_ACU();
     expect(m.handleSimulationCompletion).toHaveBeenCalledTimes(1);
 
-    m.settings.worldSimulationPageEnabled = false;
+    m.settings.independentModules!.enabled.worldSimulation = false;
     m.generationStarted!('normal', {}, false);
     m.generationEnded!(42);
     await dispatchCompletionTasks_ACU();
@@ -1590,7 +1590,7 @@ describe('mainInitialize_ACU world simulation generation isolation', () => {
   });
 
   it('普通最终 assistant 正文构造冻结意图并派发一次格林推演', async () => {
-    m.settings.worldSimulationPageEnabled = true;
+    m.settings.independentModules!.enabled.worldSimulation = true;
     m.currentChatKey = 'chat-a';
     m.api.chat = [{ is_user: true, mes: 'user' }, { is_user: false, mes: 'assistant', message_id: 42 }];
 
@@ -1604,7 +1604,7 @@ describe('mainInitialize_ACU world simulation generation isolation', () => {
   });
 
   it('quiet、dryRun 与 automatic_trigger 不派发格林推演', async () => {
-    m.settings.worldSimulationPageEnabled = true;
+    m.settings.independentModules!.enabled.worldSimulation = true;
     m.currentChatKey = 'chat-a';
     m.api.chat = [{ is_user: false, mes: 'assistant', message_id: 42 }];
 

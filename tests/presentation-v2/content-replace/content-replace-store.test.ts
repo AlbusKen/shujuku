@@ -11,6 +11,7 @@ function createSettings() {
       { name: 'fast', apiConfig: {} },
       { name: 'quality', apiConfig: {} },
     ],
+    independentModules: { enabled: { contentReplace: true } },
     contentOptimizationSettings: {
       enabled: false,
       apiPreset: 'fast',
@@ -100,14 +101,29 @@ describe('useContentReplaceStore', () => {
     expect(store.lastOptimizedMessageIndex).toBe(2);
   });
 
+  it('正文世界书来源和手选列表可重选并保存，保持剧情配置不变', async () => {
+    const { store, settings, saveSettings } = await setupStore();
+    settings.plotSettings = { plotWorldbookConfig: { source: 'manual', manualSelection: ['剧情'] } };
+    store.setWorldbookSource('manual');
+    store.toggleWorldbookSelection('甲', true);
+    store.toggleWorldbookSelection('乙', true);
+    store.toggleWorldbookSelection('甲', false);
+    store.refreshFromSettings();
+    expect(store.worldbookConfig).toEqual({ source: 'manual', manualSelection: ['乙'] });
+    store.setWorldbookSource('character');
+    expect(settings.contentOptimizationSettings.worldbookConfig).toEqual({ source: 'character', manualSelection: ['乙'] });
+    expect(settings.plotSettings.plotWorldbookConfig.manualSelection).toEqual(['剧情']);
+    expect(saveSettings).toHaveBeenCalledTimes(5);
+  });
+
   it('保存基础字段时写回 contentOptimizationSettings', async () => {
     const { store, settings, saveSettings } = await setupStore();
 
-    store.setBoolean('enabled', true);
     store.setNumber('loopCount', 99);
     store.setString('apiPreset', 'quality');
 
-    expect(settings.contentOptimizationSettings.enabled).toBe(true);
+    expect(settings.contentOptimizationSettings.enabled).toBe(false);
+    expect(settings.independentModules.enabled.contentReplace).toBe(true);
     expect(settings.contentOptimizationSettings.loopCount).toBe(10);
     expect(settings.contentOptimizationSettings.apiPreset).toBe('quality');
     expect(saveSettings).toHaveBeenCalled();
@@ -189,7 +205,6 @@ describe('useContentReplaceStore', () => {
   it('重新优化最近一次会读取原文、优化并写回聊天消息', async () => {
     const { store, performOptimization, replaceChatMessage, getOriginalContent, toast } = await setupStore();
 
-    store.setBoolean('enabled', true);
     await store.reoptimizeLatest();
 
     expect(getOriginalContent).toHaveBeenCalledWith(2);

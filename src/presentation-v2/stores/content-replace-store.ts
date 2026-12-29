@@ -13,6 +13,8 @@ import { performContentOptimization_ACU, type ContentReplaceMode_ACU } from '../
 import { getLastOptimizedMessageIndex_ACU } from '../../service/plot/plot-logic';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
+import { isContentReplaceEnabledBySettings } from './content-replace-gate';
+import { normalizeSharedWorldbookConfig_ACU, type SharedWorldbookConfig_ACU } from '../../service/worldbook/shared-worldbook-reader';
 import { useToastStore } from './toast-store';
 
 export type ContentReplaceMessageKind = 'info' | 'success' | 'warning' | 'error';
@@ -28,6 +30,9 @@ export interface ContentReplaceRulePair {
   start: string;
   end: string;
 }
+
+export type ContentReplaceWorldbookSource = SharedWorldbookConfig_ACU['source'];
+export type ContentReplaceWorldbookConfig = SharedWorldbookConfig_ACU;
 
 export interface ContentReplacePromptSegment {
   role: string;
@@ -48,7 +53,6 @@ const DEFAULT_CONTENT_REPLACE_PRESET_NAME = '默认预设';
 export const CUSTOM_CONTENT_REPLACE_PRESET_VALUE = '__acu_content_replace_custom__';
 
 interface ContentReplaceState {
-  enabled: boolean;
   autoOptimize: boolean;
   rewriteMode: ContentReplaceMode_ACU;
   apiPreset: string;
@@ -65,6 +69,7 @@ interface ContentReplaceState {
   excludeTags: string;
   extractRules: ContentReplaceRulePair[];
   excludeRules: ContentReplaceRulePair[];
+  worldbookConfig: ContentReplaceWorldbookConfig;
   promptGroup: ContentReplacePromptSegment[];
   replacePromptGroup: ContentReplacePromptSegment[];
   rewritePromptGroup: ContentReplacePromptSegment[];
@@ -170,6 +175,7 @@ function normalizePresets(raw: unknown): ContentReplacePreset[] {
   return out;
 }
 
+
 function coerceRulePairs(rules: unknown): ContentReplaceRulePair[] {
   return Array.isArray(rules)
     ? rules.map((rule: any) => ({
@@ -184,7 +190,6 @@ function ensureSettingsShape(): Record<string, any> {
     settings_ACU.contentOptimizationSettings = {};
   }
   const cfg = settings_ACU.contentOptimizationSettings as Record<string, any>;
-  cfg.enabled = cfg.enabled === true;
   cfg.autoOptimize = cfg.autoOptimize !== false;
   cfg.rewriteMode = cfg.rewriteMode === 'rewrite' ? 'rewrite' : 'replace';
   cfg.apiPreset = typeof cfg.apiPreset === 'string' ? cfg.apiPreset : '';
@@ -200,6 +205,7 @@ function ensureSettingsShape(): Record<string, any> {
   cfg.excludeTags = typeof cfg.excludeTags === 'string' ? cfg.excludeTags : '';
   cfg.extractRules = normalizeExtractRules_ACU(cfg.extractRules, cfg.extractTags);
   cfg.excludeRules = normalizeExcludeRules_ACU(cfg.excludeRules, cfg.excludeTags);
+  cfg.worldbookConfig = normalizeSharedWorldbookConfig_ACU(cfg.worldbookConfig);
   cfg.promptGroup = normalizePromptGroup(cfg.promptGroup, 'replace');
   cfg.rewritePromptGroup = normalizePromptGroup(cfg.rewritePromptGroup, 'rewrite');
   cfg.promptPresets = normalizePresets(cfg.promptPresets);
@@ -323,7 +329,6 @@ function formatOptimizationResult(result: any): string {
 
 export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
   state: (): ContentReplaceState => ({
-    enabled: false,
     autoOptimize: true,
     rewriteMode: 'replace',
     apiPreset: '',
@@ -340,6 +345,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     excludeTags: '',
     extractRules: [],
     excludeRules: [],
+    worldbookConfig: { source: 'character', manualSelection: [] },
     promptGroup: [],
     replacePromptGroup: [],
     rewritePromptGroup: [],
@@ -424,7 +430,6 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       const keepDirtyDraft = options.preserveDirtyPrompt === true && this.promptDirty;
       const draftPromptGroup = keepDirtyDraft ? clone(this.promptGroup) : null;
       const cfg = ensureSettingsShape();
-      this.enabled = cfg.enabled === true;
       this.autoOptimize = cfg.autoOptimize !== false;
       this.rewriteMode = cfg.rewriteMode === 'rewrite' ? 'rewrite' : 'replace';
       this.apiPresetNames = readApiPresetNames();
@@ -442,6 +447,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.excludeTags = cfg.excludeTags || '';
       this.extractRules = clone(cfg.extractRules || []);
       this.excludeRules = clone(cfg.excludeRules || []);
+      this.worldbookConfig = clone(cfg.worldbookConfig);
       this.replacePromptGroup = clone(cfg.promptGroup || []);
       this.rewritePromptGroup = clone(cfg.rewritePromptGroup || []);
       if (keepDirtyDraft && draftPromptGroup) {
@@ -461,7 +467,6 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     saveToSettings(options: { persistPromptGroup?: boolean } = {}): void {
       const persistPromptGroup = options.persistPromptGroup ?? !this.promptDirty;
       const cfg = ensureSettingsShape();
-      cfg.enabled = this.enabled;
       cfg.autoOptimize = this.autoOptimize;
       cfg.rewriteMode = this.rewriteMode;
       cfg.apiPreset = this.apiPreset;
@@ -477,6 +482,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg.excludeTags = this.excludeTags;
       cfg.extractRules = normalizeExtractRules_ACU(this.extractRules, this.extractTags);
       cfg.excludeRules = normalizeExcludeRules_ACU(this.excludeRules, this.excludeTags);
+      cfg.worldbookConfig = normalizeSharedWorldbookConfig_ACU(this.worldbookConfig);
       if (persistPromptGroup) {
         if (this.rewriteMode === 'rewrite') {
           cfg.rewritePromptGroup = normalizePromptGroup(this.promptGroup, 'rewrite');
@@ -490,7 +496,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       persist();
       this.refreshFromSettings({ preserveDirtyPrompt: !persistPromptGroup });
     },
-    setBoolean(key: 'enabled' | 'autoOptimize' | 'seamlessMode' | 'autoApply' | 'showDiff' | 'parallelMode', value: boolean): void {
+    setBoolean(key: 'autoOptimize' | 'seamlessMode' | 'autoApply' | 'showDiff' | 'parallelMode', value: boolean): void {
       this[key] = !!value;
       this.saveToSettings({ persistPromptGroup: false });
     },
@@ -538,6 +544,25 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg.excludeRules = normalizeExcludeRules_ACU(this.excludeRules, this.excludeTags);
       cfg.excludeTags = this.excludeTags;
       persist();
+    },
+    setWorldbookSource(source: string): void {
+      const nextSource: ContentReplaceWorldbookSource = source === 'manual' ? 'manual' : 'character';
+      this.worldbookConfig = {
+        ...this.worldbookConfig,
+        source: nextSource,
+      };
+      this.saveToSettings({ persistPromptGroup: false });
+    },
+    toggleWorldbookSelection(name: string, checked: boolean): void {
+      const rawName = String(name ?? '');
+      if (!rawName.trim()) return;
+      const current = this.worldbookConfig.manualSelection.filter(item => item !== rawName);
+      const nextSelection = checked ? [...current, rawName] : current;
+      this.worldbookConfig = {
+        ...this.worldbookConfig,
+        manualSelection: nextSelection,
+      };
+      this.saveToSettings({ persistPromptGroup: false });
     },
     addPromptSegment(position: 'top' | 'bottom'): void {
       const segment: ContentReplacePromptSegment = { role: 'USER', content: '', deletable: true };
@@ -841,7 +866,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       }
     },
     async reoptimizeLatest(): Promise<void> {
-      if (!this.enabled) {
+      if (!isContentReplaceEnabledBySettings()) {
         setMessage(this, 'warning', '正文替换功能未启用。');
         return;
       }

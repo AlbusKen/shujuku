@@ -20,6 +20,9 @@ async function freshImport(): Promise<{
 }> {
   vi.resetModules();
   const pinia = await import('pinia');
+  const { settings_ACU } = await import('../../../src/service/runtime/state-manager');
+  settings_ACU.independentModules = { enabled: { agent: true, continuation: true, externalImport: true } };
+
   const router = await import('../../../src/presentation-v2/stores/router-store');
   const registry = await import('../../../src/presentation-v2/router/page-registry');
   const rootShell = await import('../../../src/presentation-v2/stores/root-shell-store');
@@ -43,58 +46,41 @@ afterEach(() => {
 });
 
 describe('router-store · pageRegistry 基线', () => {
-  it('注册表恰好 13 项，分布于 5 分组', async () => {
+  const memory = ['dashboard', 'fill-mode', 'form-fill', 'plot', 'api', 'data-mgmt', 'logs'];
+  const medium = ['modules', 'agent', 'continuation', 'import', 'desk-pet'];
+  const high = ['world-simulation', 'content-replace', 'sql-console', 'developer'];
+
+  it('注册表分组、顺序与名称，三档逐项检查，降档不关闭任何模块', async () => {
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
+    const state = await import('../../../src/service/runtime/state-manager');
+    const { INDEPENDENT_MODULE_IDS_ACU } = await import('../../../src/service/settings/independent-modules-service');
+    const enabled = Object.fromEntries(INDEPENDENT_MODULE_IDS_ACU.map(id => [id, true]));
+    state.settings_ACU.independentModules = { enabled: { ...enabled } };
     const r = m.router.useRouterStore();
-    expect(r.pageRegistry.length).toBe(13);
-    const byGroup = r.pageRegistry.reduce<Record<string, number>>((acc, p) => {
-      acc[p.group] = (acc[p.group] || 0) + 1;
-      return acc;
-    }, {});
-    expect(byGroup).toEqual({
-      overview: 1,
-      config: 4,
-      feature: 5,
-      tool: 2,
-      developer: 1,
-    });
-  });
-
-  it('一级页名称与分组顺序符合手动触发 / 配置归属', async () => {
-    const m = await freshImport();
-    m.pinia.setActivePinia(m.pinia.createPinia());
-    const r = m.router.useRouterStore();
-
-    expect(r.pageRegistry.map(p => [p.id, p.title, p.group])).toEqual([
-
-      ['dashboard', '仪表盘', 'overview'],
-      ['fill-mode', '填表模式', 'config'],
-      ['form-fill', '填表工作台', 'config'],
-      ['agent', 'Agent', 'config'],
-      ['api', 'API', 'config'],
-      ['plot', '剧情推进', 'feature'],
-      ['continuation', '智能续写', 'feature'],
-      ['world-simulation', '格林推演', 'feature'],
-      ['import', '外部导入', 'feature'],
-      ['content-replace', '正文替换', 'feature'],
-      ['data-mgmt', '数据管理', 'tool'],
-      ['advanced-tools', '高级工具', 'tool'],
-      ['developer', '开发者选项', 'developer'],
+    const ui = (await import('../../../src/presentation-v2/stores/ui-mode-store')).useUiModeStore();
+    expect(r.groups.map(group => group.title)).toEqual(['记忆模块', '独立功能']);
+    expect(r.pageRegistry.map(p => p.title)).toEqual([
+      '仪表盘', '填表模式', '填表工作台', '剧情推进', 'API', '数据管理', '运行日志', '模块中心',
+      'Agent 世界书', '智能续写', '外部导入', '桌面宠物', '格林推演', '正文替换', 'SQL 控制台', '开发者选项',
     ]);
-  });
-});
-
-describe('router-store · 基础模式默认可见性', () => {
-  it('未持久化时默认进入填表工作台，基础档显示日常配置、数据管理与高级工具（运行日志）', async () => {
-    const m = await freshImport();
-    m.pinia.setActivePinia(m.pinia.createPinia());
-    const r = m.router.useRouterStore();
     expect(r.activePageId).toBe('form-fill');
-    expect(r.visiblePages.map(p => p.id)).toEqual(['dashboard', 'fill-mode', 'form-fill', 'api', 'plot', 'data-mgmt', 'advanced-tools']);
-    expect(r.visiblePagesByGroup.overview.map(p => p.id)).toEqual(['dashboard']);
-    expect(r.visiblePagesByGroup.feature.map(p => p.id)).toEqual(['plot']);
-    expect(r.visiblePagesByGroup.tool.map(p => p.id)).toEqual(['data-mgmt', 'advanced-tools']);
+    for (const [tier, addons] of [['low', []], ['medium', medium], ['high', [...medium, ...high]]] as const) {
+      ui.setTier(tier);
+      expect(r.visiblePagesByGroup.memory.map(p => p.id)).toEqual(memory);
+      expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(addons);
+      expect(r.visiblePages.map(p => p.id)).toEqual([...memory, ...addons]);
+    }
+    r.setActivePage('world-simulation');
+    expect(r.activePageId).toBe('world-simulation');
+    ui.setTier('medium');
+    r.ensureActiveVisible();
+    expect(r.activePageId).toBe('dashboard');
+    r.setActivePage('modules');
+    ui.setTier('low');
+    r.ensureActiveVisible();
+    expect(r.activePageId).toBe('dashboard');
+    expect(state.settings_ACU.independentModules.enabled).toEqual(enabled);
   });
 
   it('基础模式拒绝切到进阶页面，但允许 API 配置与数据管理，切档后保留数据管理页', async () => {
@@ -114,7 +100,7 @@ describe('router-store · 基础模式默认可见性', () => {
       r.ensureActiveVisible();
       expect(r.visiblePages.map(p => p.id)).toContain('data-mgmt');
       expect(r.activePageId).toBe('data-mgmt');
-      expect(r.visiblePagesByGroup.feature.map(p => p.id)).toContain('plot');
+      expect(r.visiblePagesByGroup.memory.map(p => p.id)).toContain('plot');
       r.setActivePage('plot');
       expect(r.activePageId).toBe('plot');
       r.setActivePage('data-mgmt');
@@ -133,21 +119,21 @@ describe('router-store · 高手模式可见性', () => {
     expect(ids).not.toContain('content-replace');
   });
 
-  it('高级工具始终可见，SQL 可用性由页内面板处理', async () => {
+  it('运行日志始终可见，SQL 可用性由页内面板处理', async () => {
     persistAdvancedMode();
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
     const r = m.router.useRouterStore();
-    expect(r.visiblePages.map(p => p.id)).toContain('advanced-tools');
+    expect(r.visiblePages.map(p => p.id)).toContain('logs');
     expect(r.visiblePages.map(p => p.id)).not.toContain('sql-console');
     expect(r.visiblePages.map(p => p.id)).not.toContain('log-viewer');
     r.setSqliteMode(true);
-    expect(r.visiblePages.map(p => p.id)).toContain('advanced-tools');
+    expect(r.visiblePages.map(p => p.id)).toContain('logs');
     r.setSqliteMode(false);
-    expect(r.visiblePages.map(p => p.id)).toContain('advanced-tools');
+    expect(r.visiblePages.map(p => p.id)).toContain('logs');
   });
 
-  it('初始化时从当前 settings 读取 SQLite 模式，但不再影响高级工具可见性', async () => {
+  it('初始化时从当前 settings 读取 SQLite 模式，但不再影响运行日志可见性', async () => {
     persistAdvancedMode();
     const m = await freshImport();
     const state = await import('../../../src/service/runtime/state-manager');
@@ -157,152 +143,32 @@ describe('router-store · 高手模式可见性', () => {
     const r = m.router.useRouterStore();
 
     expect(r.isSqliteMode).toBe(true);
-    expect(r.visiblePages.map(p => p.id)).toContain('advanced-tools');
+    expect(r.visiblePages.map(p => p.id)).toContain('logs');
   });
 
-  it('正文替换 featureGate 打开后出现在可见列表', async () => {
+  it('模块开关控制每个功能页，关闭后不可跳转，不影响剧情推进', async () => {
     persistAdvancedMode();
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
-    const state = await import('../../../src/service/runtime/state-manager');
+    const { settings_ACU } = await import('../../../src/service/runtime/state-manager');
+    const { notifyNoticeSettingsChanged_ACU } = await import('../../../src/shared/notice-hub');
+    settings_ACU.independentModules = { enabled: {} };
     const r = m.router.useRouterStore();
-    r.setFeatureGate(m.registry.FEATURE_GATE_CONTENT_REPLACE, true);
-    expect(r.visiblePages.map(p => p.id)).toContain('content-replace');
-    expect(state.settings_ACU.contentOptimizationSettings?.enabled).toBe(true);
-  });
-
-  it('初始化时正文替换开关未开则隐藏正文替换页', async () => {
-    persistAdvancedMode();
-    const m = await freshImport();
-    const state = await import('../../../src/service/runtime/state-manager');
-    state._set_settings_ACU({
-      ...state.settings_ACU,
-      contentOptimizationSettings: {
-        ...(state.settings_ACU.contentOptimizationSettings || {}),
-        enabled: false,
-      },
-    });
-    m.pinia.setActivePinia(m.pinia.createPinia());
-
-    const r = m.router.useRouterStore();
-
-    expect(r.visiblePages.map(p => p.id)).not.toContain('content-replace');
-    expect(state.settings_ACU.contentOptimizationSettings?.enabled).toBe(false);
-  });
-
-  it('初始化时正文替换用户偏好为开，显示正文替换页', async () => {
-    persistAdvancedMode();
-    const m = await freshImport();
-    const state = await import('../../../src/service/runtime/state-manager');
-    state._set_settings_ACU({
-      ...state.settings_ACU,
-      contentOptimizationSettings: {
-        ...(state.settings_ACU.contentOptimizationSettings || {}),
-        enabled: true,
-        enabledSwitchTouched: true,
-        enabledPreference: true,
-      },
-    });
-    m.pinia.setActivePinia(m.pinia.createPinia());
-
-    const r = m.router.useRouterStore();
-
-    expect(r.visiblePages.map(p => p.id)).toContain('content-replace');
-    expect(state.settings_ACU.contentOptimizationSettings?.enabled).toBe(true);
-  });
-
-  it('初始化时旧 enabled=true 但未登记偏好，按 legacy 值保持启用并显示页面', async () => {
-    persistAdvancedMode();
-    const m = await freshImport();
-    const state = await import('../../../src/service/runtime/state-manager');
-    state._set_settings_ACU({
-      ...state.settings_ACU,
-      contentOptimizationSettings: {
-        ...(state.settings_ACU.contentOptimizationSettings || {}),
-        enabled: true,
-      },
-    });
-    m.pinia.setActivePinia(m.pinia.createPinia());
-
-    const r = m.router.useRouterStore();
-
-    expect(r.visiblePages.map(p => p.id)).toContain('content-replace');
-    expect(state.settings_ACU.contentOptimizationSettings?.enabled).toBe(true);
-  });
-
-  it('高手模式格林推演默认隐藏：overview=1 / config=4 / feature=3 / tool=2 / developer=0', async () => {
-    persistAdvancedMode();
-    const m = await freshImport();
-    m.pinia.setActivePinia(m.pinia.createPinia());
-    const r = m.router.useRouterStore();
-    expect(r.visiblePagesByGroup.overview.length).toBe(1);
-    expect(r.visiblePagesByGroup.config.length).toBe(4);
-    expect(r.visiblePagesByGroup.feature.length).toBe(3);
-    expect(r.visiblePages.map(p => p.id)).not.toContain('world-simulation');
-    expect(r.visiblePagesByGroup.tool.length).toBe(2); // 数据管理 + 高级工具
-    expect(r.visiblePagesByGroup.developer.length).toBe(0); // 默认 developerOptionsEnabled=false
-  });
-
-  it('已有配置显式开启格林推演时初始化显示页面，关闭门禁后隐藏', async () => {
-    persistAdvancedMode();
-    const m = await freshImport();
-    const state = await import('../../../src/service/runtime/state-manager');
-    state._set_settings_ACU({ ...state.settings_ACU, worldSimulationPageEnabled: true });
-    m.pinia.setActivePinia(m.pinia.createPinia());
-    const r = m.router.useRouterStore();
-
-    expect(r.visiblePages.map(p => p.id)).toContain('world-simulation');
-    r.setActivePage('world-simulation');
-    expect(r.activePageId).toBe('world-simulation');
-    r.setFeatureGate(m.registry.FEATURE_GATE_WORLD_SIMULATION, false);
-    expect(r.visiblePages.map(p => p.id)).not.toContain('world-simulation');
-    expect(r.activePageId).toBe('dashboard');
-  });
-
-  it('其余功能关闭时仍保留独立剧情推进页', async () => {
-    persistAdvancedMode();
-    const m = await freshImport();
-    const state = await import('../../../src/service/runtime/state-manager');
-    state._set_settings_ACU({
-      ...state.settings_ACU,
-      continuationPageEnabled: false,
-      worldSimulationPageEnabled: false,
-      externalImportPageEnabled: false,
-      summaryVectorIndexModeDefault: false,
-      plotSettings: {
-        ...(state.settings_ACU.plotSettings || {}),
-        loopSettings: {
-          ...(state.settings_ACU.plotSettings?.loopSettings || {}),
-          maxRetries: 3,
-        },
-      },
-      contentOptimizationSettings: {
-        ...(state.settings_ACU.contentOptimizationSettings || {}),
-        enabled: false,
-      },
-    });
-    m.pinia.setActivePinia(m.pinia.createPinia());
-    const r = m.router.useRouterStore();
-
-    expect(r.visiblePagesByGroup.feature.map(p => p.id)).toEqual(['plot']);
-    expect(r.visiblePages.map(p => p.id)).not.toContain('continuation');
-    expect(r.visiblePages.map(p => p.id)).not.toContain('world-simulation');
-    expect(r.visiblePages.map(p => p.id)).not.toContain('import');
-    expect(r.visiblePages.map(p => p.id)).not.toContain('vector-index');
-  });
-
-  it('developer 一级页随 developerOptionsEnabled 切换可见性（plan §D24）', async () => {
-    persistAdvancedMode();
-    const m = await freshImport();
-    m.pinia.setActivePinia(m.pinia.createPinia());
-    const r = m.router.useRouterStore();
-    const devOptions = (await import('../../../src/presentation-v2/stores/dev-options-store')).useDevOptionsStore();
-
-    expect(r.visiblePages.map(p => p.id)).not.toContain('developer');
-    devOptions.setDeveloperOptionsEnabled(true);
-    expect(r.visiblePages.map(p => p.id)).toContain('developer');
-    devOptions.setDeveloperOptionsEnabled(false);
-    expect(r.visiblePages.map(p => p.id)).not.toContain('developer');
+    expect(r.moduleEntries).toHaveLength(8);
+    for (const page of r.moduleEntries) {
+      settings_ACU.independentModules.enabled[page.moduleId] = true;
+      notifyNoticeSettingsChanged_ACU();
+      expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules', page.id]);
+      r.setActivePage(page.id);
+      expect(r.activePageId).toBe(page.id);
+      settings_ACU.independentModules.enabled[page.moduleId] = false;
+      notifyNoticeSettingsChanged_ACU();
+      r.ensureActiveVisible();
+      r.setActivePage(page.id);
+      expect(r.activePageId).toBe('dashboard');
+      expect(r.visiblePagesByGroup.addons.map(p => p.id)).toEqual(['modules']);
+      expect(r.visiblePagesByGroup.memory.map(p => p.id)).toContain('plot');
+    }
   });
 });
 
@@ -313,7 +179,7 @@ describe('router-store · 切页 + 持久化', () => {
     m.pinia.setActivePinia(m.pinia.createPinia());
     const r = m.router.useRouterStore();
     expect(r.activePageId).toBe('form-fill');
-    expect(r.visiblePages.map(p => p.id)).toEqual(['dashboard', 'fill-mode', 'form-fill', 'api', 'plot', 'data-mgmt', 'advanced-tools']);
+    expect(r.visiblePages.map(p => p.id)).toEqual(['dashboard', 'fill-mode', 'form-fill', 'plot', 'api', 'data-mgmt', 'logs']);
   });
 
   it('高手模式未持久化路由时默认页是 dashboard', async () => {
@@ -347,7 +213,7 @@ describe('router-store · 切页 + 持久化', () => {
     expect(ids).not.toContain('table');
   });
 
-  it('旧 SQL 控制台持久化路由会迁移到高级工具', async () => {
+  it('未开启 SQL 模块时旧 SQL 路由不能绕过门控', async () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ uiTierV2: { tier: 'high' }, router: { activePageId: 'sql-console' } }));
     const m = await freshImport();
     const state = await import('../../../src/service/runtime/state-manager');
@@ -356,15 +222,15 @@ describe('router-store · 切页 + 持久化', () => {
 
     const r = m.router.useRouterStore();
 
-    expect(r.activePageId).toBe('advanced-tools');
+    expect(r.activePageId).toBe('dashboard');
   });
 
-  it('旧运行日志持久化路由会迁移到高级工具', async () => {
+  it('旧运行日志持久化路由会迁移到运行日志', async () => {
     persistAdvancedMode('log-viewer');
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
     const r = m.router.useRouterStore();
-    expect(r.activePageId).toBe('advanced-tools');
+    expect(r.activePageId).toBe('logs');
   });
 
   it('未知 id 落回默认页', async () => {
@@ -387,50 +253,27 @@ describe('router-store · 切页 + 持久化', () => {
     expect(persisted.router.bootPending).toBe(true);
   });
 
-  it('剧情推进独立可见，其余功能页遵守各自开关', async () => {
-    persistAdvancedMode();
-    const m = await freshImport();
-    m.pinia.setActivePinia(m.pinia.createPinia());
-    const r = m.router.useRouterStore();
-
-    expect(r.visiblePagesByGroup.config.map(p => p.id)).not.toContain('plot');
-    expect(r.visiblePagesByGroup.feature.map(p => p.id)[0]).toBe('plot');
-    expect(r.visiblePagesByGroup.feature.map(p => p.id)).toContain('continuation');
-    expect(r.visiblePagesByGroup.feature.map(p => p.id)).not.toContain('world-simulation');
-    r.setFeatureGate(m.registry.FEATURE_GATE_WORLD_SIMULATION, true);
-    expect(r.visiblePagesByGroup.feature.map(p => p.id)).toContain('world-simulation');
-    expect(r.visiblePagesByGroup.feature.map(p => p.id)).toContain('import');
-    expect(r.visiblePages.map(p => p.id)).not.toContain('vector-index');
-
-    r.setFeatureGate(m.registry.FEATURE_GATE_CONTINUATION, false);
-    r.setFeatureGate(m.registry.FEATURE_GATE_WORLD_SIMULATION, false);
-    r.setFeatureGate(m.registry.FEATURE_GATE_IMPORT, false);
-    expect(r.visiblePages.map(p => p.id)).not.toContain('continuation');
-    expect(r.visiblePages.map(p => p.id)).not.toContain('world-simulation');
-    expect(r.visiblePages.map(p => p.id)).not.toContain('import');
-  });
-
   it('setActivePage 拒绝切到不可见页', async () => {
     persistAdvancedMode();
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
     const r = m.router.useRouterStore();
     r.setActivePage('advanced-tools');
-    expect(r.activePageId).toBe('advanced-tools');
+    expect(r.activePageId).toBe('logs');
     r.setActivePage('sql-console');
-    expect(r.activePageId).toBe('advanced-tools'); // 旧 id 兼容迁移
+    expect(r.activePageId).toBe('logs'); // 旧 id 兼容迁移
   });
 
-  it('切换 SQLite 模式不会让高级工具页变成不可见', async () => {
+  it('切换 SQLite 模式不会让运行日志页变成不可见', async () => {
     persistAdvancedMode();
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
     const r = m.router.useRouterStore();
     r.setSqliteMode(true);
     r.setActivePage('advanced-tools');
-    expect(r.activePageId).toBe('advanced-tools');
+    expect(r.activePageId).toBe('logs');
     r.setSqliteMode(false);
-    expect(r.activePageId).toBe('advanced-tools');
+    expect(r.activePageId).toBe('logs');
   });
 
 });

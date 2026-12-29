@@ -43,49 +43,13 @@
         :title="dashboardCopy.panels.togglesTitle"
         :description="dashboardCopy.panels.togglesDescription"
       >
-        <AcuSegmentedControl
-          v-if="showAdvancedGroup"
-          v-model="activeGroup"
-          :options="groupOptions"
-          :aria-label="dashboardCopy.groups.ariaLabel"
-          size="sm"
-        />
-
-        <div
-          class="acu-v2-dashboard-page__toggle-list"
-          :data-acu-toggle-group="effectiveGroup"
-        >
-          <template v-if="effectiveGroup === 'basic'">
-            <ToggleRow
-              v-for="item in dashboard.basicToggles.value"
-              :key="item.key"
-              :item="item"
-              @change="handleToggleChange(item.key, $event)"
-            />
-          </template>
-
-          <template v-else>
-            <ToggleRow
-              v-for="item in visibleAdvancedToggles"
-              :key="item.key"
-              :item="item"
-              @change="handleToggleChange(item.key, $event)"
-            />
-
-            <template v-if="showStorageMode">
-              <DashboardStorageModeSection
-                :model-value="dashboard.storageMode.value"
-                :options="dashboard.storageOptions"
-                @update:model-value="handleStorageModeChange"
-              />
-              <AcuMessage
-                v-if="dashboard.storageMessage.value"
-                :kind="dashboard.storageMessage.value.kind"
-              >
-                {{ dashboard.storageMessage.value.text }}
-              </AcuMessage>
-            </template>
-          </template>
+        <div class="acu-v2-dashboard-page__toggle-list" data-acu-toggle-group="basic">
+          <ToggleRow
+            v-for="item in dashboard.basicToggles.value"
+            :key="item.key"
+            :item="item"
+            @change="dashboard.setToggle(item.key, $event)"
+          />
         </div>
       </AcuPanel>
     </AcuPanelGrid>
@@ -93,127 +57,35 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { onMounted, watch } from "vue";
 import AcuBadge from "../components/_lib/AcuBadge.vue";
 import AcuButton from "../components/_lib/AcuButton.vue";
-import AcuMessage from "../components/_lib/AcuMessage.vue";
 import AcuPanel from "../components/_lib/AcuPanel.vue";
 import AcuPanelGrid from "../components/_lib/AcuPanelGrid.vue";
-import AcuSegmentedControl from "../components/_lib/AcuSegmentedControl.vue";
-import DashboardStorageModeSection from "../components/DashboardStorageModeSection.vue";
 import ToggleRow from "../components/DashboardToggleRow.vue";
 import { useChatChangedTick, useChatMutationTick } from "../composables/useChatChangedListener";
 import { useTemplateRuntimeChangeTick } from "../composables/useTemplateRuntimeChangeListener";
 import { useDashboardPage } from "../composables/useDashboardPage";
-import {
-  FEATURE_GATE_CONTENT_REPLACE,
-  FEATURE_GATE_CONTINUATION,
-  FEATURE_GATE_WORLD_SIMULATION,
-  FEATURE_GATE_IMPORT,
-} from "../router/page-registry";
 import { dashboardCopy } from "../copy/dashboard-copy";
-import { useDialogStore } from "../stores/dialog-store";
 import { useRouterStore } from "../stores/router-store";
-import { useToastStore } from "../stores/toast-store";
-import { ACU_UI_TIER_RANK, useUiModeStore, type AcuUiTier } from "../stores/ui-mode-store";
 
 const dashboard = useDashboardPage();
 const routerStore = useRouterStore();
-const dialogStore = useDialogStore();
-const toastStore = useToastStore();
-const uiMode = useUiModeStore();
-
-const activeGroup = ref<"basic" | "advanced">("basic");
-const groupOptions = [
-  { value: "basic", label: dashboardCopy.groups.basic },
-  { value: "advanced", label: dashboardCopy.groups.advanced },
-];
-
-/**
- * 高级设置中各开关所需的功能档位，与对应一级页的 minUiTier 保持一致。
- * 只裁剪渲染；featureGate 同步仍基于完整列表，避免隐藏开关后已开启的页面状态被改写。
- */
-const ADVANCED_TOGGLE_MIN_TIER: Record<string, AcuUiTier> = {
-  continuationPageEnabled: "medium",
-  externalImportPageEnabled: "medium",
-  worldSimulationPageEnabled: "high",
-  contentReplaceEnabled: "high",
-  developerOptionsEnabled: "high",
-};
-
-function tierAllows(minTier: AcuUiTier): boolean {
-  return ACU_UI_TIER_RANK[uiMode.tier] >= ACU_UI_TIER_RANK[minTier];
-}
-
-const visibleAdvancedToggles = computed(() =>
-  dashboard.advancedToggles.value.filter((item) =>
-    tierAllows(ADVANCED_TOGGLE_MIN_TIER[item.key] ?? "high"),
-  ),
-);
-const showStorageMode = computed(() => tierAllows("medium"));
-const showAdvancedGroup = computed(
-  () => visibleAdvancedToggles.value.length > 0 || showStorageMode.value,
-);
-const effectiveGroup = computed<"basic" | "advanced">(() =>
-  showAdvancedGroup.value ? activeGroup.value : "basic",
-);
-
-async function refreshAll(): Promise<void> {
-  await dashboard.refresh();
-  routerStore.setSqliteMode(dashboard.storageMode.value === "sqlite");
-  syncFeaturePageGates();
-}
-
-function syncFeaturePageGates(): void {
-  routerStore.syncFeatureGate(
-    FEATURE_GATE_CONTENT_REPLACE,
-    dashboard.contentReplaceGateEnabled.value,
-  );
-  routerStore.syncFeatureGate(
-    FEATURE_GATE_CONTINUATION,
-    dashboard.advancedToggles.value.some(
-      (item) => item.key === "continuationPageEnabled" && item.value,
-    ),
-  );
-  routerStore.syncFeatureGate(
-    FEATURE_GATE_WORLD_SIMULATION,
-    dashboard.advancedToggles.value.some(
-      (item) => item.key === "worldSimulationPageEnabled" && item.value,
-    ),
-  );
-  routerStore.syncFeatureGate(
-    FEATURE_GATE_IMPORT,
-    dashboard.advancedToggles.value.some(
-      (item) => item.key === "externalImportPageEnabled" && item.value,
-    ),
-  );
-}
-
 function goToHealthAction(pageId: string): void {
   routerStore.setActivePage(pageId);
 }
 
-async function handleToggleChange(key: string, value: boolean): Promise<void> {
-  dashboard.setToggle(key, value);
-  syncFeaturePageGates();
-}
-
-async function handleStorageModeChange(value: string): Promise<void> {
-  await dashboard.setStorageMode(value);
-  routerStore.setSqliteMode(dashboard.storageMode.value === "sqlite");
-}
-
 onMounted(() => {
-  void refreshAll();
+  void dashboard.refresh();
 });
 watch(useChatChangedTick(), () => {
-  void refreshAll();
+  void dashboard.refresh();
 });
 watch(useChatMutationTick(), () => {
-  void refreshAll();
+  void dashboard.refresh();
 });
 watch(useTemplateRuntimeChangeTick(), () => {
-  void refreshAll();
+  void dashboard.refresh();
 });
 </script>
 

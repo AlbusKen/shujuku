@@ -1,6 +1,6 @@
 /**
  * tests/presentation/popup-bindings-status.test.ts
- * 验证旧界面切换存储模式遇到切聊天未完成切换时：
+ * 旧界面不再提供切换入口，同一组保护在数据管理的切换逻辑上验证：
  * - 不得提示成功；
  * - 必须把设置和 radio 选中状态与运行时对齐，不发生分叉。
  */
@@ -9,7 +9,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({
   storageMode: 'native' as 'native' | 'sqlite',
   charCardPrompt: [{ role: 'system', content: '我的提示词' }],
-  checkedRadio: 'native' as 'native' | 'sqlite',
   changeHandler: null as null | ((this: any) => Promise<void>),
   switchResult: {
     switched: false,
@@ -49,24 +48,9 @@ const {
   };
 });
 
-function makeFakeRadioCollection() {
-  return {
-    length: 2,
-    filter(selector: string) {
-      const m = selector.match(/\[value="([^"]+)"\]/);
-      const targetVal = (m?.[1] || 'native') as 'native' | 'sqlite';
-      return {
-        prop(name: string, val: boolean) {
-          if (name === 'checked' && val) state.checkedRadio = targetVal;
-        },
-      };
-    },
-    on(event: string, handler: (this: any) => Promise<void>) {
-      if (event === 'change') state.changeHandler = handler;
-    },
-  };
-}
-
+vi.mock('../../src/presentation-v2/stores/toast-store', () => ({
+  useToastStore: () => Object.fromEntries(['success', 'warning', 'error'].map(kind => [kind, (text: string) => mockShowToastr(kind, text)])),
+}));
 vi.mock('../../src/presentation/theme/toast', () => ({ showToastr_ACU: mockShowToastr }));
 vi.mock('../../src/shared/utils', () => ({ logDebug_ACU: vi.fn(), logError_ACU: vi.fn(), logWarn_ACU: vi.fn() }));
 vi.mock('../../src/presentation/dom-utils', () => ({
@@ -84,7 +68,7 @@ vi.mock('../../src/presentation/state/ui-refs', () => ({
   $popupInstance_ACU: {
     on: vi.fn(),
     find: vi.fn((selector: string) => {
-      if (selector.includes('-storage-mode')) return makeFakeRadioCollection();
+      if (selector.includes('-storage-mode')) throw new Error('不应再绑定旧入口');
       return emptyJq;
     }),
   },
@@ -143,12 +127,13 @@ vi.mock('../../src/service/table/storage-mode', () => ({
 
 import { bindStatusEvents_ACU } from '../../src/presentation/pages/popup-bindings-status';
 
+import { useStorageModeSwitch } from '../../src/presentation-v2/composables/useStorageModeSwitch';
+
 describe('R2A 问题4：popup-bindings-status 存储模式切换', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     state.storageMode = 'native';
     state.charCardPrompt = [{ role: 'system', content: '我的提示词' }];
-    state.checkedRadio = 'native';
     state.changeHandler = null;
     state.switchResult = {
       switched: false,
@@ -162,13 +147,14 @@ describe('R2A 问题4：popup-bindings-status 存储模式切换', () => {
   });
 
   it('switchStorageMode 返回 switched:false 时不得提示成功，且回滚设置与 radio 状态与运行时对齐', async () => {
+    const page = useStorageModeSwitch();
     await bindStatusEvents_ACU();
-    expect(state.changeHandler).toBeTypeOf('function');
+    expect(state.changeHandler).toBeNull();
 
-    await state.changeHandler!.call({ value: 'sqlite' });
+    await page.setStorageMode('sqlite');
 
     expect(state.storageMode).toBe('native');
-    expect(state.checkedRadio).toBe('native');
+    expect(page.storageMode.value).toBe('native');
     expect(mockSaveSettings.mock.calls.map(c => c[0])).toEqual(['sqlite', 'native']);
     expect(mockShowToastr.mock.calls.some(c => c[0] === 'success')).toBe(false);
     expect(mockShowToastr.mock.calls.some(c => c[0] === 'warning')).toBe(true);
@@ -178,19 +164,19 @@ describe('R2A 问题4：popup-bindings-status 存储模式切换', () => {
   it.each(['拒切', '抛错'])('R7 %s 时运行时已切换，设置、radio、提示同步到原生模式', async reason => {
     state.storageMode = 'sqlite';
     if (reason === '抛错') mockSwitchStorageMode.mockRejectedValueOnce(new Error('加载失败'));
-    await bindStatusEvents_ACU();
-    await state.changeHandler!.call({ value: 'native' });
+    const page = useStorageModeSwitch();
+    await page.setStorageMode('native');
     expect(mockSaveSettings.mock.calls.map(c => c[0])).toEqual(['native', 'native']);
     expect(state.storageMode).toBe('native');
-    expect(state.checkedRadio).toBe('native');
+    expect(page.storageMode.value).toBe('native');
     expect(state.charCardPrompt).toEqual([{ role: 'system', content: '默认提示词' }]);
     expect(mockShowToastr).toHaveBeenCalledWith(reason === '抛错' ? 'error' : 'warning', expect.stringContaining('原生模式'));
   });
 
   it('R7 SQLite 加载失败时只提示一次已回退', async () => {
     mockSwitchStorageMode.mockRejectedValueOnce(new Error('SQLite 模式切换失败: 加载失败。已自动回退到原生模式。'));
-    await bindStatusEvents_ACU();
-    await state.changeHandler!.call({ value: 'sqlite' });
+    const page = useStorageModeSwitch();
+    await page.setStorageMode('sqlite');
     const message = mockShowToastr.mock.calls.find(c => c[0] === 'error')?.[1];
     expect(message).toContain('已回退到原生模式');
     expect(message.match(/回退/g)).toHaveLength(1);
@@ -200,13 +186,12 @@ describe('R2A 问题4：popup-bindings-status 存储模式切换', () => {
   it('R6 pending 拒切时恢复 radio，不写设置也不切换', async () => {
     state.storageMode = 'sqlite';
     pendingError.mockReturnValueOnce('存在未落盘改动');
-    await bindStatusEvents_ACU();
-    state.checkedRadio = 'native';
-    await state.changeHandler!.call({ value: 'native' });
+    const page = useStorageModeSwitch();
+    await page.setStorageMode('native');
     expect(mockSaveSettings).not.toHaveBeenCalled();
     expect(mockSwitchStorageMode).not.toHaveBeenCalled();
     expect(state.storageMode).toBe('sqlite');
-    expect(state.checkedRadio).toBe('sqlite');
+    expect(page.storageMode.value).toBe('sqlite');
     expect(state.charCardPrompt).toEqual([{ role: 'system', content: '我的提示词' }]);
     expect(mockShowToastr).toHaveBeenCalledWith('warning', '存在未落盘改动');
   });
@@ -220,12 +205,11 @@ describe('R2A 问题4：popup-bindings-status 存储模式切换', () => {
         return { saved: false };
       });
     }
-    await bindStatusEvents_ACU();
-    state.checkedRadio = 'sqlite';
-    await state.changeHandler!.call({ value: 'sqlite' });
+    const page = useStorageModeSwitch();
+    await page.setStorageMode('sqlite');
     expect(mockSaveSettings.mock.calls.map(c => c[0])).toEqual(['sqlite', 'native']);
     expect(state.storageMode).toBe(state.switchResult.activeMode);
-    expect(state.checkedRadio).toBe(state.switchResult.activeMode);
+    expect(page.storageMode.value).toBe(state.switchResult.activeMode);
     expect(state.charCardPrompt).toEqual(custom);
     if (reason !== '拒切') expect(mockShowToastr).toHaveBeenCalledWith('error', expect.stringMatching(/原生.*设置保存失败.*重试保存设置/));
   });

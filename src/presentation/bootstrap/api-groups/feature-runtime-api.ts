@@ -16,7 +16,7 @@ import {
   isContentOptimizationRunning_ACU,
   type ContentReplaceMode_ACU,
 } from '../../../service/optimization/content-optimization';
-import { setContentReplaceEnabledBySettings } from '../../../service/optimization/content-replace-gate';
+import { isIndependentModuleEnabled_ACU, setIndependentModuleEnabled_ACU, type IndependentModuleId_ACU } from '../../../service/settings/independent-modules-service';
 import { settings_ACU } from '../../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../../service/settings/settings-service';
 import { setAutoUpdateEnabled_ACU } from '../../../service/settings/settings-write-service';
@@ -53,10 +53,16 @@ const FEATURE_TOGGLE_DEFAULTS_ACU = {
   externalImportPageEnabled: true,
 } as const;
 export type FeatureToggleKey_ACU = keyof typeof FEATURE_TOGGLE_DEFAULTS_ACU;
-const NOTICE_TOGGLES_ACU = new Set<string>(['silentModeEnabled', 'desktopPetEnabled', 'deskPetJokesEnabled', 'deskPetShowRealWork']);
+const MODULE_TOGGLES: Partial<Record<FeatureToggleKey_ACU, IndependentModuleId_ACU>> = {
+  desktopPetEnabled: 'deskPet', continuationPageEnabled: 'continuation',
+  worldSimulationPageEnabled: 'worldSimulation', externalImportPageEnabled: 'externalImport',
+};
+const NOTICE_TOGGLES_ACU = new Set<string>(['silentModeEnabled', 'deskPetJokesEnabled', 'deskPetShowRealWork']);
 
 function readFeatureToggles_ACU(): Record<FeatureToggleKey_ACU, boolean> {
   return Object.fromEntries(Object.entries(FEATURE_TOGGLE_DEFAULTS_ACU).map(([key, fallback]) => {
+    const moduleId = MODULE_TOGGLES[key as FeatureToggleKey_ACU];
+    if (moduleId) return [key, isIndependentModuleEnabled_ACU(moduleId)];
     const value = settings_ACU[key];
     return [key, typeof value === 'boolean' ? value : fallback];
   })) as Record<FeatureToggleKey_ACU, boolean>;
@@ -67,7 +73,11 @@ function setFeatureToggle_ACU(key: string, value: unknown): Record<FeatureToggle
     throw new RangeError(`不支持的功能开关：${key}；可用：${Object.keys(FEATURE_TOGGLE_DEFAULTS_ACU).join('、')}`);
   }
   if (typeof value !== 'boolean') throw new TypeError('功能开关的值必须是 true 或 false');
-  if (key === 'autoUpdateEnabled') {
+  const moduleId = MODULE_TOGGLES[key as FeatureToggleKey_ACU];
+  if (moduleId) {
+    const result = setIndependentModuleEnabled_ACU(moduleId, value);
+    if (!result.ok) throw new Error(result.message);
+  } else if (key === 'autoUpdateEnabled') {
     setAutoUpdateEnabled_ACU(value);
   } else {
     settings_ACU[key] = value;
@@ -75,6 +85,11 @@ function setFeatureToggle_ACU(key: string, value: unknown): Record<FeatureToggle
     if (NOTICE_TOGGLES_ACU.has(key)) notifyNoticeSettingsChanged_ACU();
   }
   return readFeatureToggles_ACU();
+}
+
+function requireEnabled<T>(id: IndependentModuleId_ACU, runtime: () => T): T {
+  if (!isIndependentModuleEnabled_ACU(id)) throw new Error(`模块 ${id} 未开启`);
+  return runtime();
 }
 
 function createWorldSimulationApi_ACU() {
@@ -93,8 +108,8 @@ function createWorldSimulationApi_ACU() {
     getTask: () => clone_ACU(envelope()?.task ?? null),
     getUserRequirements: () => clone_ACU(runtime().readUiSnapshot().userRequirements),
     setUserRequirements: (requirements: unknown) => runtime().saveUserRequirements(requirements),
-    send: (text: string) => runtime().sendAgentMessage(text),
-    resume: () => runtime().resume(),
+    send: (text: string) => requireEnabled('worldSimulation', runtime).sendAgentMessage(text),
+    resume: () => requireEnabled('worldSimulation', runtime).resume(),
     stop: () => runtime().stop(),
     isRunning: () => runtime().isInFlight(),
   });
@@ -112,7 +127,7 @@ function createContinuationApi_ACU() {
       return clone_ACU(saved.settings);
     },
     getEnvelope: () => clone_ACU(runtime().read()),
-    continueTask: () => runtime().continueTask(),
+    continueTask: () => requireEnabled('continuation', runtime).continueTask(),
     stop: () => runtime().stopGeneration(),
   });
 }
@@ -130,7 +145,7 @@ function readContentReplaceSettingsSnapshot_ACU(): Record<string, any> {
   const extractTags = typeof raw.extractTags === 'string' ? raw.extractTags : '';
   const excludeTags = typeof raw.excludeTags === 'string' ? raw.excludeTags : '';
   return clone_ACU({
-    enabled: raw.enabled === true,
+    enabled: isIndependentModuleEnabled_ACU('contentReplace'),
     autoOptimize: raw.autoOptimize !== false,
     rewriteMode: (raw.rewriteMode === 'rewrite' ? 'rewrite' : 'replace') as ContentReplaceMode_ACU,
     apiPreset: typeof raw.apiPreset === 'string' ? raw.apiPreset : '',
@@ -173,7 +188,6 @@ function createContentReplaceApi_ACU() {
         const cfg = settings_ACU.contentOptimizationSettings as Record<string, any>;
         if ('enabled' in patch) {
           if (typeof patch.enabled !== 'boolean') throw new TypeError('enabled 必须是布尔值');
-          setContentReplaceEnabledBySettings(patch.enabled);
         }
         for (const boolKey of ['autoOptimize', 'seamlessMode', 'autoApply', 'parallelMode', 'showDiff'] as const) {
           if (boolKey in patch) {
@@ -203,6 +217,12 @@ function createContentReplaceApi_ACU() {
           cfg.excludeRules = normalizeExcludeRules_ACU(patch.excludeRules ?? cfg.excludeRules, cfg.excludeTags || '');
         }
 
+        // 先验证所有字段；开关变更时模块写事务会同时保存其余配置。
+        if (typeof patch.enabled === 'boolean') {
+          const result = setIndependentModuleEnabled_ACU('contentReplace', patch.enabled);
+          if (!result.ok) throw new Error(result.message);
+          if (result.changed) return readContentReplaceSettingsSnapshot_ACU();
+        }
         const saveResult = saveSettings_ACU();
         if (saveResult && saveResult.saved === false) {
           restorePrevious();
@@ -224,6 +244,7 @@ function createContentReplaceApi_ACU() {
       apiPreset?: string;
       confirm?: boolean;
     } = {}): Promise<RunManualContentReplaceResult_ACU> {
+      if (!isIndependentModuleEnabled_ACU('contentReplace')) throw new Error('正文替换模块未开启');
       const cfg = (settings_ACU.contentOptimizationSettings && typeof settings_ACU.contentOptimizationSettings === 'object')
         ? settings_ACU.contentOptimizationSettings as Record<string, any>
         : {};

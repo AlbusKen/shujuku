@@ -9,7 +9,6 @@ import { useDevOptionsStore } from '../stores/dev-options-store';
 export function useDevOptions() {
   const store = useDevOptionsStore();
   const {
-    developerOptionsEnabled,
     plotAdvanced,
     vectorIndexAdvanced,
     legacyUiMenuVisible,
@@ -17,8 +16,6 @@ export function useDevOptions() {
     apiLogEnabled,
   } = storeToRefs(store);
   return {
-    developerOptionsEnabled,
-    setDeveloperOptionsEnabled: (enabled: boolean) => store.setDeveloperOptionsEnabled(enabled),
     plotAdvanced,
     setPlotAdvanced: (enabled: boolean) => store.setPlotAdvanced(enabled),
     vectorIndexAdvanced,

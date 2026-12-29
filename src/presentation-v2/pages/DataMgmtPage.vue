@@ -4,6 +4,16 @@
       {{ flow.message.value.text }}
     </AcuMessage>
 
+    <AcuPanel title="存储模式" description="切换时会重新加载当前聊天的表格数据。">
+      <DashboardStorageModeSection
+        :model-value="storage.storageMode.value"
+        :options="storage.storageOptions"
+        @update:model-value="changeStorageMode"
+      />
+      <AcuMessage v-if="storage.storageMessage.value" :kind="storage.storageMessage.value.kind">
+        {{ storage.storageMessage.value.text }}
+      </AcuMessage>
+    </AcuPanel>
     <AcuPanelGrid class="acu-v2-data-mgmt-page__layout">
       <div class="acu-v2-data-mgmt-page__panel-stack">
         <AcuPanel
@@ -294,6 +304,8 @@
 
 <script setup lang="ts">
 import { onMounted, watch } from "vue";
+import DashboardStorageModeSection from "../components/DashboardStorageModeSection.vue";
+import { useStorageModeSwitch } from "../composables/useStorageModeSwitch";
 import AcuButton from "../components/_lib/AcuButton.vue";
 import AcuFileButton from "../components/_lib/AcuFileButton.vue";
 import AcuFormRow from "../components/_lib/AcuFormRow.vue";
@@ -372,6 +384,7 @@ const resetDefaultsCleanupOptions: Array<{
 
 const dialogStore = useDialogStore();
 const flow = useDataManagement();
+const storage = useStorageModeSwitch();
 const runtimeDiagnostic = useSqliteRuntimeDiagnostic();
 
 async function onOverrideLatestLayer(): Promise<void> {
@@ -537,7 +550,14 @@ async function onResetAllDefaults(): Promise<void> {
   void flow.resetAllDefaults(cleanup);
 }
 
+async function changeStorageMode(value: string): Promise<void> {
+  if (storage.switching.value || runtimeDiagnostic.busy.value || flow.busyAction.value) return;
+  await storage.setStorageMode(value);
+  runtimeDiagnostic.refresh();
+}
+
 function refreshAll(): void {
+  storage.refresh();
   flow.refresh();
   runtimeDiagnostic.refresh();
 }

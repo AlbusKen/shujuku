@@ -16,13 +16,6 @@ export function generateOptimizationTabHTML(): string {
                                 <h3>正文替换设置</h3>
                                 <p class="notes">AI生成正文后，自动替换内容（在填表之前执行）</p>
                             </div>
-                            <div class="acu-row" style="gap: 8px;">
-                                <label for="${SCRIPT_ID_PREFIX_ACU}-optimization-enabled" style="font-weight: 500; cursor: pointer;">启用功能</label>
-                                <label class="toggle-switch">
-                                    <input id="${SCRIPT_ID_PREFIX_ACU}-optimization-enabled" type="checkbox" />
-                                    <span class="slider"></span>
-                                </label>
-                            </div>
                         </div>
 
                         <!-- 基础设置 -->

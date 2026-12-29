@@ -1,3 +1,4 @@
+import { isIndependentModuleEnabled_ACU } from '../../service/settings/independent-modules-service';
 /**
  * useTaskActivity — 汇总「正在干活」的任务，供桌宠动作与通知气泡共用。
  *
@@ -142,11 +143,7 @@ export function useNoticeHubState(): NoticeHubState {
   });
   const petEnabled = computed(() => {
     void snapshot.value.settingsVersion;
-    try {
-      return settings_ACU?.desktopPetEnabled !== false;
-    } catch {
-      return true;
-    }
+    return isIndependentModuleEnabled_ACU('deskPet');
   });
   const jokesEnabled = computed(() => {
     void snapshot.value.settingsVersion;

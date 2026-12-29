@@ -23,6 +23,7 @@ function createSettings() {
     tableContextExcludeTags: '',
     tableContextExcludeRules: [],
     storageMode: 'native',
+    independentModules: { enabled: { developer: true } },
     tableApiPreset: '',
     charCardPrompt: [
       { role: 'USER', content: '主任务', mainSlot: 'A', isMain: true, deletable: false },
@@ -44,7 +45,7 @@ async function mountDeveloperPage() {
     STORAGE_KEY,
     JSON.stringify({
       uiTierV2: { tier: 'high' }, router: { activePageId: 'developer' },
-      devOptions: { developerOptionsEnabled: true },
+      devOptions: { developerOptionsEnabled: false },
     }),
   );
 

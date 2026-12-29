@@ -11,14 +11,14 @@ export const API_LOG_ENABLED_KEY = 'apiLogEnabled';
  * 在 Vue/Pinia 尚未挂载时读取日志开关，保证启动阶段也遵守持久化设置。
  */
 export function readWarnLogEnabled(): boolean {
-  return readLogEnabled(WARN_LOG_ENABLED_KEY);
+  return readDevOption(WARN_LOG_ENABLED_KEY);
 }
 
 export function readApiLogEnabled(): boolean {
-  return readLogEnabled(API_LOG_ENABLED_KEY);
+  return readDevOption(API_LOG_ENABLED_KEY);
 }
 
-function readLogEnabled(key: string): boolean {
+export function readDevOption(key: string): boolean {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return false;
     const raw = window.localStorage.getItem(ACU_V2_STORAGE_KEY);

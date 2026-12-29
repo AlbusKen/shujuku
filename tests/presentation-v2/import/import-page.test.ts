@@ -12,6 +12,7 @@ function createSettings() {
     apiMode: 'custom',
     apiConfig: { url: '', apiKey: '', model: '', useMainApi: true, max_tokens: 60000, temperature: 1 },
     tavernProfile: '',
+    independentModules: { enabled: { externalImport: true } },
     streamingEnabled: false,
     apiPresets: [],
     defaultApiPresetName: '',

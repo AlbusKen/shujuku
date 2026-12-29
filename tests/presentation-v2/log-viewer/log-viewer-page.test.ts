@@ -73,7 +73,7 @@ describe('AdvancedToolsPage log panel', () => {
     expect(text).toContain('运行日志');
     expect(text).toContain('全部级别');
     expect(text).toContain('全部模块');
-    expect(text).toContain('SQL 控制台');
+    expect(text).not.toContain('SQL 控制台');
     expect(page.querySelector<HTMLInputElement>('.acu-v2-advanced-tools-page input')?.placeholder).toBe('搜索日志内容');
     expect(text).toContain('自动滚动');
     expect(text).toContain('错误日志');
@@ -81,7 +81,7 @@ describe('AdvancedToolsPage log panel', () => {
     expect(text).not.toContain('缓冲区状态');
 
     const panels = document.querySelectorAll('.acu-v2-advanced-tools-page .acu-panel');
-    expect(panels.length).toBe(2);
+    expect(panels.length).toBe(1);
     panels.forEach(panel => {
       expect(panel.querySelector('.acu-panel__description-region .acu-info-banner')).not.toBeNull();
       expect(panel.querySelector('.acu-panel__header .acu-info-banner')).toBeNull();
@@ -89,8 +89,8 @@ describe('AdvancedToolsPage log panel', () => {
 
     const mobileNavItems = Array.from(page.querySelectorAll('.acu-mobile-panel-nav__item'))
       .map(item => item.textContent?.trim());
-    expect(mobileNavItems).toEqual(['SQL 控制台', '运行日志']);
-    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('高级工具');
+    expect(mobileNavItems).toEqual(['运行日志']);
+    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('运行日志');
     expect(page.querySelector('.acu-page-header')).toBeNull();
     expect(page.querySelector('.acu-v2-advanced-tools-page__log-panel .acu-panel__header')?.textContent || '').toContain('实时更新中');
 
@@ -286,7 +286,7 @@ describe('AdvancedToolsPage log panel', () => {
     const persisted = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
     expect(persisted.devOptions.apiLogEnabled).toBe(true);
     expect(persisted.devOptions.warnLogEnabled).toBe(false);
-    expect(persisted.router.activePageId).toBe('advanced-tools');
+    expect(persisted.router.activePageId).toBe('logs');
     logBuffer.clearLogs();
     logAutoFillSkip_ACU('no_tables_due');
     logBuffer.pushLog('debug', ['[ACU]', '[调试] 只开 API 不采集 Debug']);
