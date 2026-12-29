@@ -863,6 +863,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
       let dot = 0;
       let matchedSingletonNormSq = 0;
       let matchedAnyDynamic = false;
+      let directTagConcept = false;
       let minMatchedDfRatio = 1;
       let maxMatchedWq = 0;
       for (let cIdx = 0; cIdx < queryConceptItems.length; cIdx += 1) {
@@ -872,7 +873,12 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         matchedConceptIds.push(item.conceptId);
         if (item.wq > maxMatchedWq) maxMatchedWq = item.wq;
         if (item.dfRatio < minMatchedDfRatio) minMatchedDfRatio = item.dfRatio;
-        if (!item.isBaseSlot) matchedAnyDynamic = true;
+        if (!item.isBaseSlot) {
+          matchedAnyDynamic = true;
+          if (item.wq >= 1 && doc.meta.hasRecallTag && doc.meta.explicitConcepts.includes(item.conceptId)) {
+            directTagConcept = true;
+          }
+        }
         const dVal = md * item.dScale;
         dot += item.qVal * dVal;
         if (item.isSingleton) {
@@ -890,6 +896,8 @@ export function scoreAndSelectChronicleRows_ACU(params: {
           if (cosine > themeCeiling) cosine = themeCeiling;
         }
         const attenuation = Math.min(1, maxMatchedWq);
+        // 本轮直接命中显式动态标签，不让同一行的其他概念稀释这一精确匹配。
+        if (directTagConcept) cosine = Math.max(cosine, 0.8);
         conceptScore = clamp01_ACU(cosine * attenuation);
       }
     }
@@ -1140,9 +1148,24 @@ export function scoreAndSelectChronicleRows_ACU(params: {
 
   const remainingSlots = Math.max(0, cfg.resultCount - recentFixedList.length);
   const nonFixedCandidates: HybridAlgoRecallCandidateScore_ACU[] = [];
+  // 只由高分非固定行的结构化实体标签播种，地点列不算标签。null 表示有多个种子。
+  const seedByEntity = new Map<string, string | null>();
   for (const candidate of scoredCandidates) {
     if (!recentFixedSet.has(candidate.rowId)) {
       nonFixedCandidates.push(candidate);
+      if (remainingSlots > 0 && candidate.rawFinalScore >= 0.35 && candidate.coreRelevance >= cfg.minRelevance) {
+        const doc = docIndexByRowId.get(candidate.rowId);
+        if (!doc?.meta.hasRecallTag) continue;
+        for (const tag of doc.row.parsedRecallTags.entities) {
+          const id = pool.aliasToEntityId.get(normalizeSurface_ACU(tag.canonical));
+          if (!id || query.entityWeights.get(id) !== 1) continue;
+          const df = pool.entitiesById.get(id)?.df ?? 0;
+          if (df < 2 || df / corpusDocCount > 0.1) continue;
+          if (seedByEntity.get(id) !== candidate.rowId) {
+            seedByEntity.set(id, seedByEntity.has(id) ? null : candidate.rowId);
+          }
+        }
+      }
     }
   }
 
@@ -1150,11 +1173,20 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   // 补位阶段优先选择与当前查询共享人物/物品/地点/线索的行（按 plotShareScore 排序），不再按固定重要度补位。
   const rankedSelected: HybridAlgoRecallCandidateScore_ACU[] = [];
   const mmrThresh = cfg.mmrJaccardThreshold;
-  const remaining = nonFixedCandidates.map((cand) => ({
-    cand,
-    share: plotShareByRowId.get(cand.rowId) || 0,
-    bigrams: docIndexByRowId.get(cand.rowId)?.summaryBigrams,
-  }));
+  const remaining = nonFixedCandidates.map((cand) => {
+    const doc = docIndexByRowId.get(cand.rowId);
+    // 仅抬升与另一种子共享本轮低频实体的带标签行，多个命中不叠加，仍由 MMR 去重。
+    if (seedByEntity.size && doc?.meta.hasRecallTag) {
+      for (const id of cand.matchedEntityIds) {
+        const seed = seedByEntity.get(id);
+        if (seed === undefined || seed === cand.rowId) continue;
+        cand.rawFinalScore = round4_ACU(clamp01_ACU(cand.rawFinalScore + 0.12));
+        cand.finalScore = cand.rawFinalScore;
+        break;
+      }
+    }
+    return { cand, share: plotShareByRowId.get(cand.rowId) || 0, bigrams: doc?.summaryBigrams };
+  });
 
   while (rankedSelected.length < remainingSlots && remaining.length > 0) {
     let bestIdx = 0;
