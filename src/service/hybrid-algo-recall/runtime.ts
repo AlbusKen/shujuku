@@ -2,7 +2,7 @@
  * service/hybrid-algo-recall/runtime.ts — 混合算法召回双模式统一运行入口
  *
  * 1. 普通模式：runHybridAlgoNormalModeRecall_ACU
- *    基于 currentJsonTableData_ACU + 近 2 轮非系统对话执行纯算法召回，
+ *    基于 currentJsonTableData_ACU + 与 $7 一致的前文剧情执行纯算法召回，
  *    通过共享 chronicle-blue-light.ts 切换纪要行蓝灯（行数 <= resultCount 时全量蓝灯）。
  * 2. 零层单楼模式：buildZeroLayerHybridAlgoRecallInjection_ACU
  *    纯同步、零宿主世界书 API 读写；基于零层分支快照装配请求内 ZeroLayerFinalPrompt_ACU[]
@@ -24,6 +24,7 @@ import {
 import * as fillModeGate_ACU from '../fill-mode/fill-mode-gate';
 import type { HybridAlgoRecallPlan_ACU } from '../fill-mode/fill-mode-resolver';
 import {
+  settings_ACU,
   currentChatFileIdentifier_ACU,
   currentJsonTableData_ACU,
   getCurrentIsolationKey_ACU,
@@ -38,6 +39,7 @@ import {
   normalizePlacementConfig_ACU,
 } from '../worldbook/injection-engine-config';
 import type { ZeroLayerPlotCandidate_ACU } from '../zero-layer/model';
+import { extractStoryContext_ACU } from './story-context';
 import { isChronicleSheetName_ACU } from './chronicle-extractor';
 import {
   getHybridAlgoDecisionScoringReadiness_ACU,
@@ -425,45 +427,12 @@ function normalizePlanToConfig_ACU(
   };
 }
 
-/**
- * 从聊天历史或零层逻辑历史中提取最近 2 轮非系统对话文本，并自动剔除末尾与本轮输入重复的用户楼层。
- */
+/** 普通模式和零层逻辑历史均只取剧情输出，用户输入独立传给查询。 */
 export function extractRecentTurnsForHybridAlgoRecall_ACU(
   messages: readonly Record<string, unknown>[] | null | undefined,
-  currentInput: string,
 ): HybridAlgoQueryTurn_ACU[] {
-  if (!Array.isArray(messages) || messages.length === 0) return [];
-  const normalizedCurrentInput = String(currentInput ?? '').trim();
-  const nonSystemTurns: HybridAlgoQueryTurn_ACU[] = [];
-
-  for (let i = 0; i < messages.length; i += 1) {
-    const msg = messages[i];
-    if (!msg || typeof msg !== 'object') continue;
-    const rawRole = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
-    if (msg.is_system === true || rawRole === 'system') continue;
-
-    const rawText =
-      typeof msg.mes === 'string'
-        ? msg.mes
-        : typeof msg.content === 'string'
-          ? msg.content
-          : '';
-    const text = rawText.trim();
-    if (!text) continue;
-
-    const role: 'user' | 'assistant' =
-      msg.is_user === true || rawRole === 'user' ? 'user' : 'assistant';
-    nonSystemTurns.push({ role, text });
-  }
-
-  if (nonSystemTurns.length > 0 && normalizedCurrentInput) {
-    const last = nonSystemTurns[nonSystemTurns.length - 1];
-    if (last.role === 'user' && last.text === normalizedCurrentInput) {
-      nonSystemTurns.pop();
-    }
-  }
-
-  return nonSystemTurns.slice(-2);
+  return extractStoryContext_ACU(messages ?? [], settings_ACU.plotSettings ?? {})
+    .map(text => ({ role: 'assistant', text }));
 }
 
 function findChronicleSheetInTableData_ACU(
@@ -671,7 +640,7 @@ export async function runHybridAlgoNormalModeRecall_ACU(
       (Array.isArray(SillyTavern_API_ACU?.chat)
         ? (SillyTavern_API_ACU.chat as Record<string, unknown>[])
         : []);
-    const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(chat, currentInput);
+    const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(chat);
 
     // 可选：Google Gemini Decisions API 两阶段评分通道（默认关闭）
     let decisionFallbackReason: string | undefined;
@@ -885,7 +854,7 @@ export async function runHybridAlgoNormalModeRecall_ACU(
 /**
  * 零层单楼专用纯同步纯算法召回装配入口：
  * - 严格纯同步、绝不触碰任何宿主世界书 API；
- * - 基于当前零层分支 tableData 与 history（提取近 2 轮非系统对话）执行召回；
+ * - 基于当前零层分支 tableData 与 history（提取与 $7 一致的前文剧情）执行召回；
  * - belowThreshold 时全量装配有效纪要行，否则按原始时间序装配选中行；
  * - 格式化严格过滤「召回标签 / recall_tags」与 row_id 列；
  * - 同步产出 filterTexts[] 用于在 processChatCompletionReady_ACU 中剔除宿主世界书偶然绿灯触发的重复纪要内容。
@@ -903,7 +872,7 @@ export function buildZeroLayerHybridAlgoRecallInjection_ACU(
   }
 
   const currentInput = String(input.currentInput ?? '').trim();
-  const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(input.history, currentInput);
+  const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(input.history);
 
   const recallResult = runHybridAlgoRecall_ACU({
     tableData: input.tableData,

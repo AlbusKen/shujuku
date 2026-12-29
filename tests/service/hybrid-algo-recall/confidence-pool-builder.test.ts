@@ -167,6 +167,25 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(singleCjk).toEqual([]);
   });
 
+  it('长剧情按段落 IDF 限制词数，保留末段线索与三轮实体，别名重复提升权重', () => {
+    const pool = buildConfidencePool_ACU(buildWastelandDataset_ACU());
+    const query = (text: string) => buildHybridAlgoQuery_ACU({
+      pool, currentInput: '', recentTurns: [
+        { role: 'assistant', text: '旧诊所' },
+        { role: 'assistant', text: '屋内' },
+        { role: 'assistant', text },
+      ],
+    });
+    const long = query(Array.from({ length: 200 }, (_, i) => `common key${i}`).join('\n'));
+    expect(long.recentTurns).toHaveLength(3);
+    expect(long.bm25TermWeights.has('common')).toBe(false);
+    expect(long.bm25TermWeights.get('key199')).toBeGreaterThan(long.bm25TermWeights.get('key150')!);
+    expect(long.bm25TermWeights.has('key0')).toBe(false);
+    const weight = (text: string) => query(text).entityWeights.get('ent:林建国')!;
+    expect(weight('屋内\n老林')).toBeGreaterThan(weight('老林\n屋内'));
+    expect(weight('林建国\n老林')).toBeGreaterThan(weight('屋内\n老林'));
+  });
+
   it('构建 Concept->Entity 与 Concept<->Concept 双向正向 PMI 边，并支持概念 1-hop 扩散与近轮正文噪声衰减', () => {
     const pool = buildConfidencePool_ACU(buildWastelandDataset_ACU());
     const conceptEdges = pool.cooccurrenceEdges.get('concept:伤病救治') || [];
@@ -690,8 +709,9 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
       });
       expect(res.query.isLowInformationChitchat).toBe(true);
       assertFullQuota20(res, `chitchat:${shortChitchat}`);
-      // 严守闲聊衰减：即使近轮富实体/概念，也不能误穿 minRelevance=0.18
-      expect(res.candidates.every((c) => c.coreRelevance < 0.18)).toBe(true);
+      // 用户没有提供线索时，前文剧情仍能独立驱动召回。
+      expect(res.query.recentScale).toBe(1);
+      expect(res.candidates.some((c) => c.coreRelevance >= 0.18)).toBe(true);
     }
 
     // ② 空输入 ""
@@ -709,7 +729,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
       currentInput: '晚风吹过走廊的时候大家顺手把晾在窗台上的湿衣服收进屋里叠好放进柜子',
       recentTurns: richRecentTurns,
     });
-    expect(noDirectEntityLong.query.recentScale).toBe(0.2);
+    expect(noDirectEntityLong.query.recentScale).toBe(1);
     assertFullQuota20(noDirectEntityLong, 'noDirectEntityLong');
 
     // ④ 极高门槛 minRelevance: 0.99 & minFinalScore: 0.99
@@ -725,7 +745,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     assertFullQuota20(extremeThreshold, 'extremeThreshold');
   });
 
-  it('跨通道分母稀释修复：hasDirectSignal=false 且近 2 轮含其他实体/概念时，本轮强 BM25 命中早期纪要不被分母稀释出局且稳居前列', () => {
+  it('前文实体与本轮强 BM25 命中同时进入召回；无前文时精确匹配排第一', () => {
     const rows: (string | null)[][] = [
       ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
     ];
@@ -778,8 +798,8 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
       ],
     });
 
-    // 确认本轮触发了 hasDirectSignal=false（recentScale=0.2）且近轮同时点亮 entity/concept/graph/bm25 四路
-    expect(res.query.recentScale).toBe(0.2);
+    // 本轮没有直接实体或概念也不压低前文；同时点亮 entity/concept/graph/bm25 四路
+    expect(res.query.recentScale).toBe(1);
     expect(res.query.isLowInformationChitchat).toBe(false);
     expect(res.query.activeChannels).toEqual({
       entity: true,
@@ -795,11 +815,12 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     const target = res.candidates.find((c) => c.rowId === 'd3')!;
     const distractor = res.candidates.find((c) => c.rowId === 'd27')!;
 
-    // 目标行 BM25 命中不再被低权近轮通道稀释跌破 minRelevance=0.18，且稳居第一并大幅领先近轮实体干扰行
+    // 前文也构成独立线索；本轮强 BM25 命中仍须过线并入选。
     expect(target.bm25Score).toBeGreaterThan(0.35);
     expect(target.coreRelevance).toBeGreaterThanOrEqual(0.25);
-    expect(target.finalScore).toBeGreaterThan(distractor.finalScore + 0.15);
-    expect(res.rankedRowIds[0]).toBe('d3');
+    expect(distractor.entityScore).toBeGreaterThan(0);
+    const direct = runHybridAlgoRecall_ACU({ tableData, currentInput: res.query.currentInput });
+    expect(direct.rankedRowIds[0]).toBe('d3');
     expect(res.selectedRowIds).toContain('d3');
   });
 });

@@ -35,6 +35,7 @@ vi.mock('../../../src/service/fill-mode/fill-mode-gate', () => ({
 }));
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({
+  settings_ACU: { plotSettings: { contextTurnCount: 1 } },
   get currentChatFileIdentifier_ACU() {
     return h.chatFileIdentifier;
   },

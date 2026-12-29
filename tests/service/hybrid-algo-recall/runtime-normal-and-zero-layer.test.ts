@@ -273,6 +273,7 @@ import {
   getLastHybridAlgoRecallDiagnostic_ACU,
   runHybridAlgoNormalModeRecall_ACU,
 } from '../../../src/service/hybrid-algo-recall/runtime';
+import { settings_ACU } from '../../../src/service/runtime/state-manager';
 import { clearConfidencePoolCache_ACU, clearScorerCorpusCache_ACU } from '../../../src/service/hybrid-algo-recall';
 import {
   ZERO_LAYER_CARRIER_FIELD_ACU,
@@ -538,24 +539,53 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
   });
 
   describe('extractRecentTurnsForHybridAlgoRecall_ACU', () => {
-    it('filters system messages, strips trailing duplicate currentInput, and keeps latest 2 turns', () => {
-      const chat = [
-        { is_user: false, is_system: true, mes: '系统提示不应纳入' },
-        { is_user: true, is_system: false, mes: '第一轮问题' },
-        { is_user: false, is_system: false, mes: '第一轮回复：提到了老林和旧诊所' },
-        { is_user: true, is_system: false, mes: '老林那边的药品情况如何？' },
-        { is_user: false, is_system: false, mes: '他正忙着盘点药箱。' },
-        { is_user: true, is_system: false, mes: '那件失窃的事后来查清楚了吗？' },
-      ];
+    const history = [
+      { mes: '超出范围' },
+      { is_user: false, is_system: true, mes: '序言<story>较早的隐藏楼层</story>' },
+      { is_user: true, mes: '上一轮问题' },
+      { mes: '前言<story>中段<hide>旁注</hide></story>' },
+      { role: 'user', content: '旧问题' },
+      { role: 'assistant', content: '<story>早稿</story><story><b>尾声</b><br>甲&amp;乙</story>' },
+      { role: 'system', content: '系统提示' },
+      { mes: '规划', _qrf_from_planning: true },
+      { is_user: true, mes: '当前问题' },
+      { mes: '占位', _qrf_plot_pending_placeholder: true },
+    ];
 
-      const turns = extractRecentTurnsForHybridAlgoRecall_ACU(
-        chat,
-        '那件失窃的事后来查清楚了吗？',
-      );
-      expect(turns).toEqual([
-        { role: 'user', text: '老林那边的药品情况如何？' },
-        { role: 'assistant', text: '他正忙着盘点药箱。' },
-      ]);
+    it('按 $7 取三条 AI 历史，兼容隐藏楼层，应用提取标签、排除规则和 HTML 清理', () => {
+      const original = settings_ACU.plotSettings;
+      try {
+        settings_ACU.plotSettings = {
+          contextTurnCount: 3,
+          contextExtractTags: 'story',
+          contextExcludeRules: [{ start: '<hide>', end: '</hide>' }],
+        };
+        expect(extractRecentTurnsForHybridAlgoRecall_ACU(history)).toEqual([
+          { role: 'assistant', text: '较早的隐藏楼层' },
+          { role: 'assistant', text: '中段' },
+          { role: 'assistant', text: '尾声\n甲&乙' },
+        ]);
+      } finally {
+        settings_ACU.plotSettings = original;
+      }
+    });
+
+    it('未指定条数回退一条，零条禁用，提取规则优先于旧标签', () => {
+      const original = settings_ACU.plotSettings;
+      try {
+        settings_ACU.plotSettings = {
+          contextExtractTags: 'b',
+          contextExtractRules: [{ start: '<story>', end: '</story>' }],
+          contextExcludeTags: 'b',
+        };
+        expect(extractRecentTurnsForHybridAlgoRecall_ACU(history)).toEqual([
+          { role: 'assistant', text: '甲&乙' },
+        ]);
+        settings_ACU.plotSettings.contextTurnCount = 0;
+        expect(extractRecentTurnsForHybridAlgoRecall_ACU(history)).toEqual([]);
+      } finally {
+        settings_ACU.plotSettings = original;
+      }
     });
   });
 

@@ -19,11 +19,11 @@ import { buildCombinedWorldbookContentByStrategy_ACU, collectCombinedWorldbookEn
 import { createPlotWorldbookReadContext_ACU, type PlotWorldbookReadContext_ACU } from './plot-worldbook-read-context';
 import { isDatabaseGeneratedLorebookEntry_ACU, resolveGeneratedEntriesForTable_ACU } from '../../worldbook/worldbook-placeholder-classification';
 
-import { hashUserInput_ACU, isEntryBlocked_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU, normalizeExcludeRules_ACU, normalizeExtractRules_ACU } from '../../../shared/utils';
-import { stripThinkingAndUiBlocks_ACU } from '../../../shared/text-thinking-utils';
+import { hashUserInput_ACU, isEntryBlocked_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU, normalizeExcludeRules_ACU } from '../../../shared/utils';
+import { extractStoryContext_ACU } from '../../hybrid-algo-recall/story-context';
 import { ensurePlotTasksCompat_ACU, getPlotPromptContentByIdFromSettings_ACU, normalizePlotTask_ACU, normalizePlotTasks_ACU } from '../../plot/plot-logic';
 import { parseRandomTags_ACU, replaceRandomVariables_ACU, getLatestAIMessageContent_ACU, getLatestUserMessageContent_ACU, composeSeedMatchContent_ACU, replaceDbSqlVariables } from '../template-vars';
-import { applyContextTagFilters_ACU, applyExcludeRulesToText_ACU } from '../helpers-context-tags';
+import { applyExcludeRulesToText_ACU } from '../helpers-context-tags';
 import { mergeAllIndependentTables_ACU } from '../helpers-data-merge';
 import { formatTableDataForLLM_ACU, formatOutlineTableForPlot_ACU, formatSummaryIndexForPlot_ACU, getSummaryIndexContentForPlot_ACU, unwrapEventOverviewShell_ACU } from './plot-data-format';
 import { getNormalizedPlotMessageRole_ACU, tryRenderPlotTemplateWithEjs_ACU, renderPlotTaskContentWithIsolatedVariables_ACU, extractPlotTagsFromResponse_ACU, inspectPlotTagExtraction_ACU, parseTagList_ACU, getPlotPlaceholderTagNames_ACU, buildPlotTagMapFromText_ACU, replacePlotTagPlaceholders_ACU, buildTaskWorldbookTriggerText_ACU, sortPlotTaskResults_ACU, aggregatePlotTaskTags_ACU, buildPlotSaveContentFromTaskResults_ACU, buildFinalPlotInjectionMessage_ACU } from './plot-tag-utils';
@@ -215,8 +215,6 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
     requestContext?.assertCurrent();
     const chat = requestContext?.history ?? getChatArray_ACU();
     let tableData = requestContext?.tableData ?? currentJsonTableData_ACU;
-    const contextTurnCount = plotSettings.contextTurnCount ?? 1;
-    let slicedContext: { role: string; content: string }[] = [];
     let contextEndIndex = (chat?.length || 0) - 1;
     // 真实 AI 占位不属于历史；当前 user 通过独立用户输入注入。
     while (contextEndIndex >= 0 && chat[contextEndIndex]?._qrf_plot_pending_placeholder) contextEndIndex--;
@@ -229,31 +227,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       ? chat.slice(0, contextEndIndex + 1).filter((message: any) => !message?._qrf_plot_pending_placeholder)
       : [];
 
-    if (contextTurnCount > 0) {
-      let aiCount = 0;
-      const extracted: { role: string; content: string }[] = [];
-
-      for (let i = contextEndIndex; i >= 0 && aiCount < contextTurnCount; i--) {
-        const msg = chat[i];
-        if (!msg) continue;
-        if (msg.is_user) continue;
-        if (msg._qrf_from_planning || msg._qrf_plot_pending_placeholder) continue;
-
-        let content = msg.mes;
-        const extractTags = (plotSettings.contextExtractTags || '').trim();
-        const extractRules = normalizeExtractRules_ACU(plotSettings.contextExtractRules, extractTags);
-        const excludeTags = (plotSettings.contextExcludeTags || '').trim();
-        const excludeRules = normalizeExcludeRules_ACU(plotSettings.contextExcludeRules, excludeTags);
-        if (extractTags || extractRules.length > 0 || excludeTags || excludeRules.length > 0) {
-          content = applyContextTagFilters_ACU(content, { extractTags, extractRules, excludeTags, excludeRules });
-        }
-
-        extracted.unshift({ role: 'assistant', content });
-        aiCount++;
-      }
-
-      slicedContext = extracted;
-    }
+    const slicedContext = extractStoryContext_ACU(chat ?? [], plotSettings);
 
     const historyAnchorText = String(runtimeOptions.inputForHash ?? userMessage ?? '');
     const historyLookupOptions = runtimeOptions.hasExistingUserMessage && historyAnchorText.trim()
@@ -389,22 +363,8 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       return text.replace(/\{\{([^{}]+)\}\}/g, (rawToken) => resolvedByToken.get(rawToken) ?? rawToken);
     };
 
-    const sanitizeHtml = (htmlString: string): string => {
-      if (!htmlString) return '';
-      return stripThinkingAndUiBlocks_ACU(String(htmlString))
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<\/?[^>]+(>|$)/g, '')
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#039;/g, "'")
-        .replace(/&nbsp;/g, ' ')
-        .trim();
-    };
-
-    const formattedHistory = (slicedContext && Array.isArray(slicedContext) ? slicedContext : [])
-      .map(msg => `assistant："${sanitizeHtml(msg.content)}"`)
+    const formattedHistory = slicedContext
+      .map(text => `assistant："${text}"`)
       .join(' \n ');
 
     const contextInjectionText = formattedHistory && formattedHistory.trim()

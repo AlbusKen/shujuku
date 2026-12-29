@@ -118,7 +118,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     const recallAt20 = hitsAt20 / positiveCases.length;
     const mrr = mrrSum / positiveCases.length;
 
-    // 2. 评测闲聊假阳性率（开启默认 recentFixedCount=2 且跳过最新 1 条）：
+    // 2. 评测带前文时，纯闲聊是否令不含任何前文信号的候选过线。
     //    足额召回策略要求总输出严格填满 resultCount=20（recent_fixed 2 条 + 兜底补位 18 条），
     //    以「是否存在非固定候选误穿 Stage 1 相关性门槛（coreRelevance >= minRelevance）」度量闲聊相关误触发率。
     let chitchatFalsePositives = 0;
@@ -126,10 +126,13 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
 
     for (const tc of chitchatCases) {
       const tableData = tc.dataset === 'wasteland' ? wastelandData : fantasyData;
+      const recentTurns = tc.recentTurns?.filter(turn => turn.role === 'assistant');
+      const contextOnly = runHybridAlgoRecall_ACU({ tableData, currentInput: '', recentTurns });
+      const contextMatches = new Set(contextOnly.candidates.filter(c => c.coreRelevance > 0).map(c => c.rowId));
       const result = runHybridAlgoRecall_ACU({
+        recentTurns,
         tableData,
         currentInput: tc.currentInput,
-        recentTurns: tc.recentTurns,
         locationHint: tc.locationHint,
         config: {
           resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
@@ -144,7 +147,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
       );
       const fixedSet = new Set(result.recentFixedRowIds);
       const leakedRelevant = result.candidates.filter(
-        (c) => !fixedSet.has(c.rowId) && c.coreRelevance >= HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
+        (c) => !fixedSet.has(c.rowId) && !contextMatches.has(c.rowId) && c.coreRelevance >= HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
       );
       if (leakedRelevant.length > 0) {
         chitchatFalsePositives += 1;
