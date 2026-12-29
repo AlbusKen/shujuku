@@ -13,8 +13,8 @@ flowchart TD
 
   click CROSS href "./impl/state-index.mmd" "查看向量索引如何更新"
   click VECTOR href "./impl/state-index.mmd" "查看向量索引如何更新"
+  click ALGO href "./impl/flow-hybrid-score.mmd" "查看混合算法如何选出纪要"
 
   classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
   class STOP focus
 
-%% @review id=r1 author=ai:team_developer kind=drift status=open targets=ALGO | F-final / 3a9ebc93：快照仅标“本地评分”，未反映阶段 1+2。建议保留 MODE 到混合分支和 ALGO 到 NEXT 的出入条件，中间依次补充：与逻辑召回共用前文（最近 contextTurnCount 条 AI 输出，经标签过滤），与当前输入共同参与、不设前文门控 → 实体、BM25F、主题概念、1-hop 共现图四路融合，叙事先验调节，不再二阶段反馈或重排 → 单池排序 + MMR，补位同分时按共享度优先 → ALGO 点亮纪要。证据：story-context.ts:27-49、runtime.ts:431-435、plot-task-engine.ts:230、query-builder.ts:119-160、scorer.ts:985-1061,1159-1207。

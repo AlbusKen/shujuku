@@ -1,0 +1,11 @@
+flowchart TD
+  INPUT(["本轮用户输入"]) --> QUERY["组合查询<br/>输入与前文同时参与"]
+  CTX["取前文剧情<br/>与逻辑召回同一取法"] --> QUERY
+  QUERY --> SCORE["四路打分<br/>实体、关键词、主题、共现"]
+  SCORE --> PRIOR["叙事先验调节<br/>伏笔与当前剧情相关才加分"]
+  PRIOR --> FIX["保留近期固定窗口"]
+  FIX --> PICK["单池排序并去重<br/>补位优先共享人物与线索"]
+  PICK --> LIGHT(["点亮选中纪要"])
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class CTX focus
