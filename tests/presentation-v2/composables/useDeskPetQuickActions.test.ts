@@ -66,6 +66,7 @@ async function importQuickActions() {
     scopeLabel: '全局',
   }));
   const settings: any = {
+    independentModules: { enabled: { deskPet: true } },
     skipUpdateFloors: 0,
     autoUpdateEnabled: true,
     autoUpdateFrequency: 1,

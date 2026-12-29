@@ -18,14 +18,6 @@ import { refreshApiPresetSelectors_ACU } from '../triggers/settings-ui-sync';
  */
 export async function bindOptimizationEvents_ACU(): Promise<void> {
       // --- [正文替换] UI事件绑定 ---
-      // 正文替换功能开关
-      const $optimizationEnabledCheckbox = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-optimization-enabled`);
-      if ($optimizationEnabledCheckbox.length) {
-        $optimizationEnabledCheckbox.on('change', function() {
-          settings_ACU.contentOptimizationSettings.enabled = jQuery_API_ACU(this).is(':checked');
-          saveSettingsAndNotify_ACU();
-        });
-      }
 
       // API预设选择
       const $optimizationApiPreset = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-optimization-api-preset`);

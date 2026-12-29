@@ -1,10 +1,10 @@
+import { isIndependentModuleEnabled_ACU } from '../settings/independent-modules-service';
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { callAIChatTurn_ACU, callAIWithResolvedPreset_ACU, isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU } from '../ai/api-call';
 import { callContinuationInternalAiWithRetry_ACU } from '../continuation/internal-ai-call';
 import { agentNativeTools_ACU, type AiChatTurn_ACU } from '../ai/native-tool';
-import { settings_ACU } from '../runtime/state-manager';
 import { readZeroLayerPublishedMaterials_ACU } from '../zero-layer/published-materials';
 import { buildOpenAiPromptCacheKey_ACU, supportsExplicitOpenAiCacheKey_ACU } from '../ai/prompt-cache';
 import { WORLD_SIMULATION_AGENT_CATALOG_ACU, worldSimulationAgentNativeTools_ACU, worldSimulationDirectorVisibleCatalog_ACU, type WorldSimulationAgentName_ACU } from './agent/agent-catalog';
@@ -619,7 +619,7 @@ export class WorldSimulationRuntime_ACU {
       if (this.orchestrator.isInFlight(run.chatIdentity)) {
         throw new ZeroLayerError_ACU('effects-pending', '该逻辑正文的推演仍在执行。');
       }
-    } else if (settings_ACU.worldSimulationPageEnabled !== true || existing?.settings.autoTriggerEnabled === false) {
+    } else if (!isIndependentModuleEnabled_ACU('worldSimulation') || existing?.settings.autoTriggerEnabled === false) {
       await store.skipAutomatic(anchor);
       validateZeroLayerSimulationReceipt_ACU(readTurn(), store.sessionId);
       return;

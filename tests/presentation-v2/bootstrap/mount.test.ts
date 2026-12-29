@@ -31,6 +31,8 @@ async function freshImport(): Promise<{
     import('../../../src/presentation-v2/bootstrap/host-document'),
     import('../../../src/presentation-v2/build/sfc-style-runtime'),
   ]);
+  const { settings_ACU } = await import('../../../src/service/runtime/state-manager');
+  settings_ACU.independentModules = { enabled: { deskPet: true } };
   return { mount, host, styleRuntime };
 }
 

@@ -68,6 +68,28 @@
             />
           </AcuFormRow>
         </div>
+
+        <div class="acu-v2-content-replace-page__worldbook-section">
+          <div class="acu-v2-content-replace-page__worldbook-header">
+            <span class="acu-v2-content-replace-page__worldbook-title">参考世界书来源</span>
+            <span class="acu-v2-content-replace-page__worldbook-hint">
+              供 $1 世界书占位符与纪要索引读取使用，独立于剧情推进配置。
+            </span>
+          </div>
+          <WorldbookSourcePicker
+            :source="store.worldbookConfig.source"
+            :selected-names="store.worldbookConfig.manualSelection"
+            :names="worldbook.names.value"
+            :status="worldbook.status.value"
+            :error="worldbook.error.value"
+            @retry="worldbook.refresh()"
+            @update:source="store.setWorldbookSource($event)"
+            @toggle-book="(name, checked) => store.toggleWorldbookSelection(name, checked)"
+          />
+          <p class="acu-v2-content-replace-page__worldbook-scope">
+            当前范围: <strong>{{ worldbookScopeLabel }}</strong>
+          </p>
+        </div>
       </AcuPanel>
 
       <AcuPanel
@@ -350,9 +372,11 @@ import AcuSelect from "../components/_lib/AcuSelect.vue";
 import AcuTextarea from "../components/_lib/AcuTextarea.vue";
 import ContentReplacePresetDrawer from "../components/ContentReplacePresetDrawer.vue";
 import ContentReplacePromptDrawer from "../components/ContentReplacePromptDrawer.vue";
+import WorldbookSourcePicker from "../components/WorldbookSourcePicker.vue";
 import { useApiPresetSelectOptions } from "../composables/useApiPresetSelectOptions";
 import { useChatChangedTick } from "../composables/useChatChangedListener";
 import { useUiCloseGuard } from "../composables/useUiCloseGuard";
+import { useWorldbookSelector } from "../composables/useWorldbookSelector";
 import { contentReplaceCopy } from "../copy/content-replace-copy";
 import {
   CUSTOM_CONTENT_REPLACE_PRESET_VALUE,
@@ -363,11 +387,21 @@ import { useDialogStore } from "../stores/dialog-store";
 
 const store = useContentReplaceStore();
 const dialogStore = useDialogStore();
+const worldbook = useWorldbookSelector();
 const {
   apiStore,
   followActiveApiLabel,
   apiPresetSelectOptions: apiOptions,
 } = useApiPresetSelectOptions();
+const worldbookScopeLabel = computed(() => {
+  if (store.worldbookConfig.source === "character") {
+    return worldbook.charPrimary.value
+      ? `角色卡所有世界书 · 主册 ${worldbook.charPrimary.value}`
+      : "角色卡所有世界书";
+  }
+  const names = store.worldbookConfig.manualSelection;
+  return names.length > 0 ? names.join("、") : "（未选择）";
+});
 const presetDrawerOpen = ref(false);
 const promptDrawerOpen = ref(false);
 const editingPresetName = ref("");
@@ -523,6 +557,7 @@ function confirmPromptClose(): boolean | Promise<boolean> {
 function refreshAll(): void {
   store.refreshFromSettings();
   apiStore.refreshFromSettings();
+  void worldbook.refresh();
 }
 
 onMounted(refreshAll);
@@ -558,6 +593,39 @@ useUiCloseGuard(confirmPromptClose);
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.acu-v2-content-replace-page__worldbook-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--acu-text-3) 14%, transparent);
+}
+
+.acu-v2-content-replace-page__worldbook-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.acu-v2-content-replace-page__worldbook-title {
+  color: var(--acu-text-1);
+  font-size: var(--acu-font-size-body, 12px);
+  font-weight: 600;
+}
+
+.acu-v2-content-replace-page__worldbook-hint,
+.acu-v2-content-replace-page__worldbook-scope {
+  margin: 0;
+  color: var(--acu-text-3);
+  font-size: var(--acu-font-size-caption, 11px);
+  line-height: 1.5;
+}
+
+.acu-v2-content-replace-page__worldbook-scope strong {
+  color: var(--acu-text-2);
+  font-family: var(--acu-font-mono);
 }
 
 .acu-v2-content-replace-page__mini-status {

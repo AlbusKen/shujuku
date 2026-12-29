@@ -34,7 +34,7 @@ vi.mock('../../../../src/service/simulation/simulation-runtime', () => ({ getWor
 vi.mock('../../../../src/service/continuation/continuation-runtime', () => ({ getContinuationRuntime_ACU: () => h.cont }));
 vi.mock('../../../../src/service/runtime/state-manager', () => ({ settings_ACU: h.settings }));
 vi.mock('../../../../src/service/settings/settings-service', () => ({ saveSettings_ACU: () => h.saveSettings() }));
-vi.mock('../../../../src/service/settings/settings-write-service', () => ({ setAutoUpdateEnabled_ACU: (value: boolean) => h.setAutoUpdate(value) }));
+vi.mock('../../../../src/service/settings/settings-write-service', async importOriginal => ({ ...(await importOriginal<object>()), setAutoUpdateEnabled_ACU: (value: boolean) => h.setAutoUpdate(value) }));
 vi.mock('../../../../src/shared/notice-hub', () => ({ notifyNoticeSettingsChanged_ACU: () => h.notify() }));
 vi.mock('../../../../src/presentation/components/optimization-ui/optimization-ui-overlay', () => ({
   showOptimizationOverlay_ACU: (...args: any[]) => h.showProgress(...args),
@@ -63,6 +63,7 @@ describe('AutoCardUpdaterAPI 格林推演 / 智能续写 / 功能开关', () => 
   beforeEach(() => {
     vi.clearAllMocks();
     for (const key of Object.keys(h.settings)) delete h.settings[key];
+    h.settings.independentModules = { enabled: { deskPet: true, continuation: true } };
     h.sim.envelope = { settings: { autoTriggerEnabled: true, dynamics: { rumorTTLDays: 30 } }, ledger: { revision: 3 }, task: null };
     h.sim.readUiSnapshot.mockImplementation(() => ({ envelope: h.sim.envelope, userRequirements: '只推演北境' }));
     h.sim.saveSettings.mockImplementation(async (next: any) => { h.sim.envelope = { ...h.sim.envelope, settings: next }; });
@@ -99,15 +100,30 @@ describe('AutoCardUpdaterAPI 格林推演 / 智能续写 / 功能开关', () => 
     const features = createFeatureRuntimeApi_ACU().features;
     expect(features.getAll()).toMatchObject({ desktopPetEnabled: true, silentModeEnabled: false, worldSimulationPageEnabled: false, continuationPageEnabled: true });
     expect(features.set('desktopPetEnabled', false).desktopPetEnabled).toBe(false);
-    expect(h.settings.desktopPetEnabled).toBe(false);
+    expect(h.settings.independentModules.enabled.deskPet).toBe(false);
     expect(h.saveSettings).toHaveBeenCalledOnce();
     expect(h.notify).toHaveBeenCalledOnce();
     features.set('worldSimulationPageEnabled', true);
-    expect(h.notify).toHaveBeenCalledOnce();
+    expect(h.notify).toHaveBeenCalledTimes(2);
     features.set('autoUpdateEnabled', false);
     expect(h.setAutoUpdate).toHaveBeenCalledWith(false);
     expect(() => features.set('unknownToggle', true)).toThrow('不支持的功能开关');
     expect(() => features.set('desktopPetEnabled', 'yes')).toThrow('true 或 false');
+  });
+
+  it.each([
+    ['desktopPetEnabled', 'deskPet'], ['worldSimulationPageEnabled', 'worldSimulation'],
+    ['continuationPageEnabled', 'continuation'], ['externalImportPageEnabled', 'externalImport'],
+  ])('旧 API %s 只读写模块 %s，不回写旧字段', (key, id) => {
+    const { features } = createFeatureRuntimeApi_ACU();
+    h.settings[key] = true;
+    h.settings.independentModules.enabled[id] = false;
+    expect(features.getAll()[key]).toBe(false);
+    features.set(key, true);
+    expect(h.settings.independentModules.enabled[id]).toBe(true);
+    features.set(key, false);
+    expect(h.settings.independentModules.enabled[id]).toBe(false);
+    expect(h.settings[key]).toBe(true);
   });
 
   it('contentReplace 公开接口支持读写 autoOptimize / rewriteMode 设置与查询消息状态', () => {
@@ -161,8 +177,9 @@ describe('AutoCardUpdaterAPI 格林推演 / 智能续写 / 功能开关', () => 
   });
 
   it('contentReplace.run 在非静默模式下自动挂载进度气泡、确认弹窗（当 autoApply=false）与结果摘要', async () => {
+    h.settings.independentModules.enabled.contentReplace = true;
     h.settings.contentOptimizationSettings = {
-      enabled: true,
+      enabled: false,
       seamlessMode: false,
       autoApply: false,
       showDiff: true,

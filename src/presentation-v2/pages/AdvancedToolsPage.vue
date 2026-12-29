@@ -4,7 +4,7 @@
 
     <AcuPanelGrid
       class="acu-v2-advanced-tools-page__tools-grid"
-      :columns="showSqlPanel ? 2 : 1"
+      :columns="1"
       collapse-at="lg"
     >
       <AcuPanel
@@ -129,6 +129,7 @@
       </AcuPanel>
 
       <AcuPanel
+        v-else
         id="advanced-tools-log-panel"
         class="acu-v2-advanced-tools-page__log-panel"
         :title="advancedToolsCopy.panels.logs.title"
@@ -276,13 +277,12 @@ import { useSqlConsole } from '../composables/useSqlConsole';
 import { type LogErrorHint, resolveLogErrorHint } from '../composables/log-error-hints';
 import { type LogLevelFilter, useLogViewer } from '../composables/useLogViewer';
 import { advancedToolsCopy } from '../copy/advanced-tools-copy';
-import { useUiModeStore } from '../stores/ui-mode-store';
+
 
 const sqlFlow = useSqlConsole();
 const logFlow = useLogViewer();
-const uiMode = useUiModeStore();
-/** SQL 控制台可直接改写聊天数据库，只在高级模式开放；轻量 / 进阶模式本页只显示运行日志。 */
-const showSqlPanel = computed(() => uiMode.isAdvancedMode);
+const props = defineProps<{ sqlOnly?: boolean }>();
+const showSqlPanel = computed(() => props.sqlOnly === true);
 const logListRef = ref<HTMLElement | null>(null);
 
 /** 日志条目不可变，按 id 缓存匹配结果，避免每次列表刷新都对全部条目重跑规则。 */
@@ -306,7 +306,7 @@ function formatHintCode(hint: LogErrorHint): string {
 }
 const panelNavItems = computed(() => [
   ...(showSqlPanel.value ? [{ id: 'advanced-tools-sql-panel', label: advancedToolsCopy.nav.sql }] : []),
-  { id: 'advanced-tools-log-panel', label: advancedToolsCopy.nav.logs },
+  ...(!showSqlPanel.value ? [{ id: 'advanced-tools-log-panel', label: advancedToolsCopy.nav.logs }] : []),
 ]);
 
 function onSqlEditorKeydown(event: KeyboardEvent): void {
@@ -348,7 +348,7 @@ async function scrollLogListToTop(): Promise<void> {
   if (logListRef.value) logListRef.value.scrollTop = 0;
 }
 
-onMounted(sqlFlow.refresh);
+onMounted(() => { if (showSqlPanel.value) sqlFlow.refresh(); });
 watch(() => logFlow.visibleLogs.value.length, scrollLogListToTop, { flush: 'post' });
 </script>
 

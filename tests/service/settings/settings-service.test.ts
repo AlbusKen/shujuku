@@ -931,6 +931,64 @@ describe('loadSettings_ACU', () => {
     expect(calledWith.discardUnauthorizedTableEditsEnabled).toBe(true);
   });
 
+  it('新安装全部关闭，首次保存前不写入默认值', () => {
+    loadSettings_ACU();
+    expect(Object.values(mockSettings.independentModules.enabled)).toEqual(Array(8).fill(false));
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+  });
+
+  it.each(['native', 'sqlite'])('旧设置 %s 按启用状态迁移并持久化，已有字段不再迁移', storageMode => {
+    vi.stubGlobal('window', { localStorage: { getItem: () => JSON.stringify({ devOptions: { developerOptionsEnabled: true } }) } });
+    try {
+      mockReadProfileSettings.mockReturnValue({
+        storageMode, continuationPageEnabled: true, worldSimulationPageEnabled: true,
+        plotSettings: { agentWorldbookControl: { mode: 'agent' } },
+        contentOptimizationSettings: { enabled: true },
+      });
+      loadSettings_ACU();
+      const enabled = { continuation: true, worldSimulation: true, agent: true, developer: true,
+        contentReplace: true, externalImport: true, deskPet: true, sqlConsole: true };
+      expect(mockSettings.independentModules).toEqual({ enabled });
+      expect(mockPersistSettingsToStorage).toHaveBeenCalledWith(expect.objectContaining({ independentModules: { enabled } }), '');
+      for (const independentModules of [{ enabled: { continuation: false } }, { enabled: 'broken' }, null]) {
+        mockReadProfileSettings.mockReturnValue({ independentModules, continuationPageEnabled: true });
+        loadSettings_ACU();
+        expect(mockSettings.independentModules).toEqual(independentModules);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('无旧 Agent 字段时迁移保留卡级接管，旧续写页关闭也不截断宿主续跑', async () => {
+    const runtime = await import('../../../src/service/agent/agent-worldbook-runtime-state');
+    mockReadProfileSettings.mockReturnValue({ continuationPageEnabled: false });
+    loadSettings_ACU();
+    expect(mockSettings.independentModules.enabled).toEqual({
+      agent: true, continuation: true, developer: false, worldSimulation: false,
+      contentReplace: false, externalImport: true, deskPet: true, sqlConsole: true,
+    });
+    expect(runtime.isAgentWorldbookRuntimeEnabled_ACU()).toBe(false);
+    try {
+      const card = { ...mockSettings.plotSettings.agentWorldbookControl, mode: 'agent', enabled: true };
+      expect(runtime.setLoadedAgentWorldbookControl_ACU(card, runtime.getAgentWorldbookRuntimeRevision_ACU())).toBe(true);
+      expect(runtime.isAgentWorldbookRuntimeEnabled_ACU()).toBe(true);
+      mockSettings.independentModules.enabled.agent = false;
+      expect(runtime.isAgentWorldbookRuntimeEnabled_ACU()).toBe(false);
+    } finally {
+      runtime.resetAgentWorldbookRuntime_ACU();
+    }
+  });
+
+  it.each([true, false])('旧正文替换实际启用值 %s 优先于冲突的页面偏好，不改变自动执行设置', enabled => {
+    mockReadProfileSettings.mockReturnValue({
+      contentOptimizationSettings: { enabled, enabledPreference: !enabled, enabledSwitchTouched: true, autoOptimize: false },
+    });
+    loadSettings_ACU();
+    expect(mockSettings.independentModules.enabled.contentReplace).toBe(enabled);
+    expect(mockSettings.contentOptimizationSettings.autoOptimize).toBe(false);
+  });
+
   it('旧版手选书仅用作正文替换的独立初始值，不共享数组或覆盖已有选择', () => {
     const plotWorldbookConfig = { source: 'manual', manualSelection: ['剧情书'] };
     mockReadProfileSettings.mockReturnValue({ plotSettings: { plotWorldbookConfig } });

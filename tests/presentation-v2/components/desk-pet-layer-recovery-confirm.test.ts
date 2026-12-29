@@ -15,7 +15,7 @@ import { createPinia, setActivePinia } from 'pinia';
 const h = vi.hoisted(() => {
   const runtime = {
     settings_ACU: {
-      desktopPetEnabled: true,
+      independentModules: { enabled: { deskPet: true } },
       skipUpdateFloors: 0,
       autoUpdateEnabled: true,
       autoUpdateFrequency: 1,
@@ -141,7 +141,7 @@ async function mountDeskPetLayer() {
   document.body.innerHTML = '';
   __resetNoticeHubForTests_ACU();
   petEnabledRef.value = true;
-  h.runtime.settings_ACU.desktopPetEnabled = true;
+  h.runtime.settings_ACU.independentModules.enabled.deskPet = true;
   h.runtime.currentChatFileIdentifier_ACU = 'chat-deskpet-a';
   h.runtime.getCurrentIsolationKey_ACU = () => '';
   h.prepareManualCatchUpPlan_ACU.mockReset();
@@ -435,7 +435,7 @@ describe('DeskPetLayer 恢复确认卡可见性与全生命周期结算', () => 
 
     await ctx.openMenuAndTriggerCatchUp();
     // 在恢复确认请求到达前关闭桌宠
-    h.runtime.settings_ACU.desktopPetEnabled = false;
+    h.runtime.settings_ACU.independentModules.enabled.deskPet = false;
     petEnabledRef.value = false;
     notifyNoticeSettingsChanged_ACU();
     await flushTicks();

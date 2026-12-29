@@ -1,3 +1,4 @@
+import { useIndependentModulesStore } from '../stores/independent-modules-store';
 import { isTakeoverEnabled_ACU } from '../../shared/takeover-control';
 import { setTakeoverEnabled_ACU } from '../../service/settings/takeover-control-service';
 import {
@@ -22,9 +23,8 @@ import {
 import { isVectorPipelineEnabledForCurrentChat_ACU } from "../../service/fill-mode/fill-mode-gate";
 import { getCurrentStorageMode } from "../../service/table/storage-mode";
 import { resolveTableHistoryStateFromChat_ACU } from "../../service/table/table-history";
-import { getCurrentProviderMode, pendingRuntimeReloadError_ACU, switchStorageMode } from "../../service/table/table-storage-strategy";
 import { getCurrentTableDisplayData_ACU } from "../../service/settings/settings-readers";
-import { rollbackStorageMode_ACU, setStorageMode_ACU, setAutoUpdateEnabled_ACU, snapshotSettingsFields_ACU, stripStorageModeFallback_ACU } from "../../service/settings/settings-write-service";
+import { ensurePromptTemplateEnabled_ACU, setAutoUpdateEnabled_ACU } from "../../service/settings/settings-write-service";
 import { getSortedSheetKeys_ACU } from "../../service/template/chat-scope";
 import { getActiveTemplatePresetMeta_ACU } from "../../service/template/template-preset-service";
 import { getCurrentFlightModeState_ACU } from "../../service/flight-mode/flight-mode-state";
@@ -39,27 +39,19 @@ import {
 } from "../../shared/defaults-json.js";
 import { getAllLogs, subscribe, type LogEntry } from "../../shared/log-buffer";
 import { resolveLogErrorHint } from "./log-error-hints";
-import { formatErrorDetail } from "../copy/error-enum-labels";
 import { notifyNoticeSettingsChanged_ACU } from "../../shared/notice-hub";
 import type { StorageMode } from "../../shared/table-storage-provider";
 import {
-  logError_ACU,
   isSummaryOrOutlineTable_ACU,
   normalizeNonNegativeInteger_ACU,
   normalizePositiveInteger_ACU,
 } from "../../shared/utils";
-import {
-  isContentReplaceEnabledBySettings,
-  setContentReplaceEnabledBySettings,
-  syncContentReplaceAvailability,
-} from "../stores/content-replace-gate";
 import { dashboardCopy } from "../copy/dashboard-copy";
 import { useToastStore } from "../stores/toast-store";
 import { useApiPresetStore } from "../stores/api-preset-store";
 import { useDevOptions } from "./useDevOptions";
 import { useTableDataUpdatedSubscription } from "./useTableDataUpdatedListener";
 
-type MessageKind = "info" | "success" | "warning" | "error";
 type HealthKind = "ok" | "info" | "warning" | "error";
 type BadgeVariant = "neutral" | "accent" | "success" | "warning" | "danger";
 
@@ -82,23 +74,12 @@ export interface DashboardTableStatusRow {
   disabled: boolean;
 }
 
-export interface DashboardMessage {
-  kind: MessageKind;
-  text: string;
-}
-
 export interface DashboardToggleItem {
   key: string;
   label: string;
   description: string;
   value: boolean;
   disabled?: boolean;
-}
-
-export interface DashboardStorageOption {
-  value: StorageMode;
-  label: string;
-  description: string;
 }
 
 export interface DashboardHealthAction {
@@ -123,17 +104,12 @@ export interface DashboardPageState {
   coreApisReady: Ref<boolean>;
   isolationKey: Ref<string>;
   storageMode: Ref<StorageMode>;
-  storageMessage: Ref<DashboardMessage | null>;
-  storageOptions: DashboardStorageOption[];
   tableRows: ComputedRef<DashboardTableStatusRow[]>;
   hasTables: ComputedRef<boolean>;
   basicToggles: ComputedRef<DashboardToggleItem[]>;
-  advancedToggles: ComputedRef<DashboardToggleItem[]>;
   healthItems: ComputedRef<DashboardHealthItem[]>;
-  contentReplaceGateEnabled: ComputedRef<boolean>;
   refresh: () => Promise<void>;
   setToggle: (key: string, value: boolean) => void;
-  setStorageMode: (mode: string) => Promise<void>;
 }
 
 interface Snapshot {
@@ -188,25 +164,9 @@ function countAiMessages(): number {
   }
 }
 
-function normalizeStorageMode(raw: string): StorageMode {
-  return raw === "sqlite" ? "sqlite" : "native";
-}
-
 function hasActiveChatContext(chatFileIdentifier: string): boolean {
   const normalized = String(chatFileIdentifier || "").trim();
   return !!normalized && normalized !== "unknown_chat_init";
-}
-
-function ensurePromptTemplateEnabled(): void {
-  if (
-    !settings_ACU.promptTemplateSettings ||
-    typeof settings_ACU.promptTemplateSettings !== "object"
-  ) {
-    settings_ACU.promptTemplateSettings = {};
-  }
-  if (settings_ACU.promptTemplateSettings.enabled === true) return;
-  settings_ACU.promptTemplateSettings.enabled = true;
-  saveSettings_ACU();
 }
 
 function makeHealthItem(input: {
@@ -723,15 +683,14 @@ function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthI
       warnCount,
       latest.tag,
     ),
-    action: { label: dashboardCopy.logs.action, pageId: "advanced-tools" },
+    action: { label: dashboardCopy.logs.action, pageId: "logs" },
   });
 }
 
 export function useDashboardPage(): DashboardPageState {
   const toast = useToastStore();
+  const modules = useIndependentModulesStore();
   const {
-    developerOptionsEnabled,
-    setDeveloperOptionsEnabled,
     refresh: refreshDevOptions,
   } = useDevOptions();
   const initial = safeReadSnapshot();
@@ -739,24 +698,10 @@ export function useDashboardPage(): DashboardPageState {
   const coreApisReady = ref(initial.coreApisReady);
   const isolationKey = ref(initial.isolationKey);
   const storageMode = ref<StorageMode>(initial.storageMode);
-  const storageMessage = ref<DashboardMessage | null>(null);
   const dataRefreshTick = ref(0);
   const logRefreshTick = ref(0);
   let unsubscribeLogs: (() => void) | null = null;
   let logRefreshQueued = false;
-
-  const storageOptions: DashboardStorageOption[] = [
-    {
-      value: "native",
-      label: dashboardCopy.storage.modeLabel("native"),
-      description: dashboardCopy.storage.optionDescription.native,
-    },
-    {
-      value: "sqlite",
-      label: dashboardCopy.storage.modeLabel("sqlite"),
-      description: dashboardCopy.storage.optionDescription.sqlite,
-    },
-  ];
 
   const sheetKeys = computed(() => {
     void dataRefreshTick.value;
@@ -884,24 +829,6 @@ export function useDashboardPage(): DashboardPageState {
         value: settings_ACU.silentModeEnabled === true,
       },
       {
-        key: "desktopPetEnabled",
-        label: dashboardCopy.toggles.desktopPet.label,
-        description: dashboardCopy.toggles.desktopPet.description,
-        value: settings_ACU.desktopPetEnabled !== false,
-      },
-      // 冷笑话插播是桌宠的子开关：只在勾选桌宠后出现在它下方。
-      ...(settings_ACU.desktopPetEnabled !== false
-        ? [
-            {
-              key: "deskPetJokesEnabled",
-              label: dashboardCopy.toggles.deskPetJokes.label,
-              description: dashboardCopy.toggles.deskPetJokes.description,
-              value: settings_ACU.deskPetJokesEnabled !== false,
-            },
-          ]
-        : []),
-      // 真实工作内容同时适用于桌宠气泡与普通气泡，开关始终可见。
-      {
         key: "deskPetShowRealWork",
         label: dashboardCopy.toggles.deskPetRealWork.label,
         description: dashboardCopy.toggles.deskPetRealWork.description,
@@ -922,50 +849,11 @@ export function useDashboardPage(): DashboardPageState {
     ];
   });
 
-  /** 高级设置 — 配置后基本不动；动了出问题是正常的。 */
-  const advancedToggles = computed<DashboardToggleItem[]>(() => {
-    void dataRefreshTick.value;
-    const items: DashboardToggleItem[] = [
-      {
-        key: "continuationPageEnabled",
-        label: dashboardCopy.toggles.continuation.label,
-        description: dashboardCopy.toggles.continuation.description,
-        value: settings_ACU.continuationPageEnabled !== false,
-      },
-      {
-        key: "worldSimulationPageEnabled",
-        label: dashboardCopy.toggles.worldSimulation.label,
-        description: dashboardCopy.toggles.worldSimulation.description,
-        value: settings_ACU.worldSimulationPageEnabled === true,
-      },
-      {
-        key: "externalImportPageEnabled",
-        label: dashboardCopy.toggles.externalImport.label,
-        description: dashboardCopy.toggles.externalImport.description,
-        value: settings_ACU.externalImportPageEnabled !== false,
-      },
-      {
-        key: "contentReplaceEnabled",
-        label: dashboardCopy.toggles.contentReplace.label,
-        description: dashboardCopy.toggles.contentReplace.description,
-        value: isContentReplaceEnabledBySettings(),
-      },
-    ];
-    // 交火模式改由填表工作台的填表模式选择，仪表盘不再提供重复开关。
-    items.push({
-      key: "developerOptionsEnabled",
-      label: dashboardCopy.developerToggle.label,
-      description: dashboardCopy.developerToggle.description,
-      value: developerOptionsEnabled.value,
-    });
-    return items;
-  });
-
   const healthItems = computed<DashboardHealthItem[]>(() => {
     void dataRefreshTick.value;
     void logRefreshTick.value;
     const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
-    const showDeveloperDiagnostics = developerOptionsEnabled.value === true;
+    const showDeveloperDiagnostics = modules.isEnabled('developer');
     return [
       buildApiHealthItem(coreApisReady.value),
       buildTableHealthItem(
@@ -982,11 +870,6 @@ export function useDashboardPage(): DashboardPageState {
       buildVectorHealthItem(),
       buildLogHealthItem(showDeveloperDiagnostics),
     ];
-  });
-
-  const contentReplaceGateEnabled = computed(() => {
-    void dataRefreshTick.value;
-    return isContentReplaceEnabledBySettings();
   });
 
   function refreshTableDataSnapshot(): void {
@@ -1024,8 +907,7 @@ export function useDashboardPage(): DashboardPageState {
 
   async function refresh(): Promise<void> {
     refreshDevOptions();
-    ensurePromptTemplateEnabled();
-    syncContentReplaceAvailability();
+    ensurePromptTemplateEnabled_ACU();
     refreshTableDataSnapshot();
   }
 
@@ -1035,26 +917,12 @@ export function useDashboardPage(): DashboardPageState {
       catch (error) { toast.error(error instanceof Error ? error.message : "接管开关保存失败"); }
     } else if (key === "zeroTkOccupyModeDefault") {
       setZeroTkOccupyMode_ACU(!!value);
-    } else if (key === "developerOptionsEnabled") {
-      setDeveloperOptionsEnabled(!!value);
-    } else if (
-      key === "continuationPageEnabled" ||
-      key === "worldSimulationPageEnabled" ||
-      key === "externalImportPageEnabled"
-    ) {
-      settings_ACU[key] = !!value;
-      saveSettings_ACU();
-    } else if (key === "contentReplaceEnabled") {
-      setContentReplaceEnabledBySettings(!!value);
-      saveSettings_ACU();
     } else if (key === "autoUpdateEnabled") {
       setAutoUpdateEnabled_ACU(!!value);
     } else if (key === "streamingEnabled") {
       useApiPresetStore().setStreamingEnabled(!!value);
     } else if (
       key === "silentModeEnabled" ||
-      key === "desktopPetEnabled" ||
-      key === "deskPetJokesEnabled" ||
       key === "deskPetShowRealWork"
     ) {
       settings_ACU[key] = !!value;
@@ -1065,50 +933,6 @@ export function useDashboardPage(): DashboardPageState {
     dataRefreshTick.value++;
   }
 
-  async function setStorageMode(rawMode: string): Promise<void> {
-    const mode = normalizeStorageMode(rawMode);
-    const blocked = pendingRuntimeReloadError_ACU();
-    storageMessage.value = null;
-    if (blocked) {
-      toast.warning(blocked);
-      // 完整 refresh 会补写提示词模板设置；拒切时只刷新显示。
-      refreshTableDataSnapshot();
-      return;
-    }
-    const before = snapshotSettingsFields_ACU(["storageMode", "charCardPrompt"]);
-    const rollback = (reason: string, kind: "warning" | "error") => {
-      const activeMode = getCurrentProviderMode() ?? normalizeStorageMode(String(before.storageMode));
-      const result = rollbackStorageMode_ACU(before, activeMode, reason);
-      refreshTableDataSnapshot();
-      toast[result.ok ? kind : "error"](result.message || reason);
-    };
-    try {
-      const writeResult = setStorageMode_ACU(mode);
-      if (!writeResult.ok) {
-        storageMessage.value = { kind: "error", text: writeResult.message || "存储模式保存失败。" };
-        refreshTableDataSnapshot();
-        return;
-      }
-      storageMode.value = mode;
-      const switchResult = await switchStorageMode(mode);
-      if (switchResult && !switchResult.switched) {
-        rollback(switchResult.error || "切换期间聊天已变化，未能完成存储模式切换。", "warning");
-        return;
-      }
-      toast.success(
-        switchResult?.reloadedForCurrentChat
-          ? `${dashboardCopy.storage.switched(mode)}已按当前聊天重新加载。`
-          : dashboardCopy.storage.switched(mode),
-      );
-    } catch (error: any) {
-      logError_ACU("[ACU-V2] storage mode switch failed", error);
-      const raw = typeof error === "string" ? error : error?.message;
-      const detail = stripStorageModeFallback_ACU(typeof raw === "string" ? raw : "");
-      rollback(`存储模式切换失败：${formatErrorDetail(detail)}`, "error");
-      return;
-    }
-    await refresh();
-  }
 
   return {
     chatFileIdentifier,
@@ -1116,17 +940,12 @@ export function useDashboardPage(): DashboardPageState {
     coreApisReady,
     isolationKey,
     storageMode,
-    storageMessage,
-    storageOptions,
     tableRows,
     hasTables,
     basicToggles,
-    advancedToggles,
     healthItems,
-    contentReplaceGateEnabled,
     refresh,
     setToggle,
-    setStorageMode,
   };
 }
 

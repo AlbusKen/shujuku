@@ -14,7 +14,7 @@ async function mountAdvancedToolsSqlPanel(opts: {
   vi.resetModules();
   document.body.innerHTML = '';
   document.head.innerHTML = '';
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({ uiTierV2: { tier: 'high' }, router: { activePageId: 'advanced-tools' } }));
+  localStorage.setItem(STORAGE_KEY, JSON.stringify({ uiTierV2: { tier: 'high' }, router: { activePageId: 'sql-console' } }));
 
   const executeQuery = vi.fn(() => opts.queryResult ?? {
     columns: ['name'],
@@ -32,6 +32,7 @@ async function mountAdvancedToolsSqlPanel(opts: {
   vi.doMock('../../../src/service/runtime/state-manager', () => ({
     settings_ACU: {
       storageMode: 'sqlite',
+      independentModules: { enabled: { sqlConsole: true } },
       plotSettings: { enabled: false },
       summaryVectorIndexModeDefault: false,
     },
@@ -81,17 +82,18 @@ describe('AdvancedToolsPage SQL panel', () => {
     expect(page).not.toBeNull();
     const text = page!.textContent || '';
     expect(text).toContain('SQL 控制台');
-    expect(text).toContain('运行日志');
+    expect(text).not.toContain('运行日志');
+    expect(page!.querySelector('.acu-dashboard-storage-mode')).toBeNull();
     expect(text).toContain('执行历史');
     expect(text).toContain('结果');
     expect(text).toContain('SQLite 模式');
-    expect(page!.querySelectorAll('.acu-panel')).toHaveLength(2);
-    expect(page!.querySelectorAll('.acu-v2-advanced-tools-page__tools-grid > .acu-panel')).toHaveLength(2);
+    expect(page!.querySelectorAll('.acu-panel')).toHaveLength(1);
+    expect(page!.querySelectorAll('.acu-v2-advanced-tools-page__tools-grid > .acu-panel')).toHaveLength(1);
     const mobileNavItems = Array.from(page!.querySelectorAll('.acu-mobile-panel-nav__item'))
       .map(item => item.textContent?.trim());
-    expect(mobileNavItems).toEqual(['SQL 控制台', '运行日志']);
+    expect(mobileNavItems).toEqual(['SQL 控制台']);
 
-    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('高级工具');
+    expect(document.querySelector('.acu-v2-app__page-title')?.textContent?.trim()).toBe('SQL 控制台');
     expect(page!.querySelector('.acu-page-header')).toBeNull();
 
     mount.__resetAcuV2MountForTests();
@@ -101,7 +103,7 @@ describe('AdvancedToolsPage SQL panel', () => {
     const { mount } = await mountAdvancedToolsSqlPanel();
 
     const panels = document.querySelectorAll('.acu-v2-advanced-tools-page .acu-panel');
-    expect(panels.length).toBe(2);
+    expect(panels.length).toBe(1);
     panels.forEach(panel => {
       expect(panel.querySelector('.acu-panel__description-region .acu-info-banner')).not.toBeNull();
       expect(panel.querySelector('.acu-panel__header .acu-info-banner')).toBeNull();

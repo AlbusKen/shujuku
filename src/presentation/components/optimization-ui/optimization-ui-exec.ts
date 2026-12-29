@@ -1,3 +1,4 @@
+import { isIndependentModuleEnabled_ACU } from '../../../service/settings/independent-modules-service';
 /**
  * presentation/components/optimization-ui/optimization-ui-exec.ts
  * 优化执行逻辑
@@ -256,7 +257,7 @@ import { showOptimizationDiffDialogForLoop_ACU, showOptimizationDiff_ACU } from 
     _set_contentOptimizationAbortRequested_ACU(false);
     
     // 检查是否启用且允许自动执行
-    if (!config.enabled || config.autoOptimize === false) {
+    if (!isIndependentModuleEnabled_ACU('contentReplace') || config.autoOptimize === false) {
       return false;
     }
     

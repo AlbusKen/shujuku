@@ -1,3 +1,4 @@
+import { isIndependentModuleEnabled_ACU } from '../settings/independent-modules-service';
 import type { AgentWorldbookControl_ACU } from '../../shared/models/agent-worldbook-model';
 
 let revision = 0;
@@ -14,7 +15,8 @@ export function getLoadedAgentWorldbookControl_ACU(): AgentWorldbookControl_ACU 
 }
 
 export function isAgentWorldbookRuntimeEnabled_ACU(): boolean {
-  return loadedControl?.enabled === true && loadedControl.mode === 'agent';
+  // 模块决定能否运行；卡级状态只确认该卡已完成物理接管。
+  return isIndependentModuleEnabled_ACU('agent') && loadedControl?.enabled === true && loadedControl.mode === 'agent';
 }
 
 export function setLoadedAgentWorldbookControl_ACU(

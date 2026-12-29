@@ -1,3 +1,4 @@
+import { isIndependentModuleEnabled_ACU } from '../../service/settings/independent-modules-service';
 import { captureTakeoverLease_ACU, isTakeoverEnabled_ACU, subscribeTakeoverControl_ACU } from '../../shared/takeover-control';
 import { abortAllActiveRequests_ACU } from '../../service/runtime/state-manager';
 import { stopLoopState_ACU } from '../../service/loop/loop-controller';
@@ -22,7 +23,7 @@ import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../../service/agent/
 import { loadAgentWorldbookRuntimeControl_ACU } from '../../service/agent/agent-worldbook-config-meta';
 import { getAgentWorldbookRuntimeRevision_ACU, isAgentWorldbookRuntimeEnabled_ACU } from '../../service/agent/agent-worldbook-runtime-state';
 import {
-  isAgentWorldbookModuleEnabled_ACU, planPreGenerationStages_ACU,
+  planPreGenerationStages_ACU,
   runStandaloneAgentWorldbookDecision_ACU, syncStandaloneAgentGreenlightsToLores_ACU,
   type StandaloneAgentDecisionResult_ACU,
 } from '../../service/agent/agent-standalone-runtime';
@@ -558,7 +559,7 @@ export   function mainInitialize_ACU() {
                   }
                   case 'passthrough': {
                     // 流式、忙碌和剧情权限均以编排器实际结果为准，不能抢在规划之前另做决策。
-                    if (!userInputForInitialSeed || !isAgentWorldbookModuleEnabled_ACU() || !isAgentWorldbookRuntimeEnabled_ACU()) break;
+                    if (!userInputForInitialSeed || !isAgentWorldbookRuntimeEnabled_ACU()) break;
                     const stages = planPreGenerationStages_ACU({
                       plotGate: evaluatePlotForGeneration_ACU('tavernhelper', options, false),
                       plotEligible: false, vectorRecall, hybridAlgoRecall,
@@ -908,7 +909,7 @@ export   function mainInitialize_ACU() {
                 const simulationInternalInFlight = hasWorldSimulationInternalAiInflight_ACU();
                 const simulationContextBlocked = !!generationContext && (generationContext.dryRun || quietLike || automaticTrigger);
                 // 仪表盘开关同时门控后台自动触发；缺失配置按关闭处理，不影响其他正文完成管线。
-                if (settings_ACU.worldSimulationPageEnabled === true && !simulationContextBlocked && !simulationInternalInFlight && eventMessageId !== undefined) {
+                if (isIndependentModuleEnabled_ACU('worldSimulation') && !simulationContextBlocked && !simulationInternalInFlight && eventMessageId !== undefined) {
                   const simulationIntent = createWorldSimulationCompletionIntentForCurrentChat_ACU(
                     eventMessageId,
                     chatKey,
@@ -916,7 +917,7 @@ export   function mainInitialize_ACU() {
                     generationContext?.seq,
                   );
                   dispatch('simulation', () => {
-                    if (!isCurrent() || settings_ACU.worldSimulationPageEnabled !== true) return;
+                    if (!isCurrent() || !isIndependentModuleEnabled_ACU('worldSimulation')) return;
                     return getWorldSimulationRuntime_ACU().handleAssistantCompletion(simulationIntent);
                   });
                 }
@@ -1325,7 +1326,7 @@ export   function mainInitialize_ACU() {
               ? false
               : shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun, generationContext);
             const vectorOnly = !hybridAlgoOnly && getVectorPipelinePlanForCurrentChat_ACU()?.kind === 'vector';
-            const agentEnabled = isAgentWorldbookModuleEnabled_ACU() && isAgentWorldbookRuntimeEnabled_ACU();
+            const agentEnabled = isAgentWorldbookRuntimeEnabled_ACU();
             const background = isQuietLikeGeneration_ACU(type, params) || !!params?.automatic_trigger;
             const zeroLayer = (agentEnabled || hybridAlgoOnly) && isZeroLayerOwnedChat_ACU();
             const planGate = (vectorOnly || hybridAlgoOnly)

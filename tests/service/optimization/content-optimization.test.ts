@@ -113,7 +113,8 @@ vi.mock('../../../src/service/worldbook/pipeline', () => ({
   createStrictLorebookReadError_ACU: vi.fn((res: any) => new Error(`StrictLorebookRead:${res?.status}`)),
 }));
 
-vi.mock('../../../src/shared/defaults', () => ({
+vi.mock('../../../src/shared/defaults', async importOriginal => ({
+  ...(await importOriginal<object>()),
   buildDefaultContentOptimizationPromptGroup_ACU: vi.fn(() => []),
   buildDefaultContentRewritePromptGroup_ACU: vi.fn(() => []),
   defaultVectorMemoryConfig_ACU: {

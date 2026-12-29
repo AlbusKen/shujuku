@@ -9,12 +9,10 @@ import { settings_ACU } from '../../service/runtime/state-manager';
 import { $popupInstance_ACU, $charCardPromptSegmentsContainer_ACU, $autoUpdateTokenThresholdInput_ACU, $autoUpdateThresholdInput_ACU, $autoUpdateFrequencyInput_ACU, $updateBatchSizeInput_ACU, $maxConcurrentGroupsInput_ACU, $skipUpdateFloorsInput_ACU, $retainRecentLayersInput_ACU, $tableMaxRetriesInput_ACU, $autoUpdateEnabledCheckbox_ACU, $standardizedTableFillEnabledCheckbox_ACU, $toastMuteEnabledCheckbox_ACU, $promptTemplateEnabledCheckbox_ACU, $tableEditLastPairOnlyCheckbox_ACU, $manualUpdateCardButton_ACU, $manualTableSelectAll_ACU, $manualTableSelectNone_ACU } from '../state/ui-refs';
 import { saveSettingsAndNotify_ACU } from '../components/settings-ui-helpers';
 import { saveAutoUpdateFrequency_ACU, saveAutoUpdateThreshold_ACU, saveAutoUpdateTokenThreshold_ACU, saveMaxConcurrentGroups_ACU, saveRetainRecentLayers_ACU, saveSkipUpdateFloors_ACU, saveTableMaxRetries_ACU, saveUpdateBatchSize_ACU } from '../triggers/settings-ui-sync';
-import { rollbackStorageMode_ACU, setStorageMode_ACU, setAutoUpdateEnabled_ACU, snapshotSettingsFields_ACU } from '../../service/settings/settings-write-service';
+import { setAutoUpdateEnabled_ACU } from '../../service/settings/settings-write-service';
 import { handleManualUpdate_ACU } from '../triggers/update-process';
 import { handleManualSelectAll_ACU, handleManualSelectNone_ACU } from '../components/table-selector';
 import { renderPromptSegments_ACU, getCharCardPromptFromUI_ACU } from '../components/plot-editors';
-import { getCurrentProviderMode, pendingRuntimeReloadError_ACU, switchStorageMode } from '../../service/table/table-storage-strategy';
-import { getCurrentStorageMode } from '../../service/table/storage-mode';
 
 /**
  * 绑定状态&操作标签页的所有事件（对话编辑器 + 设置参数 + checkbox + 手动更新）
@@ -171,66 +169,6 @@ export async function bindStatusEvents_ACU(): Promise<void> {
       }
       if ($manualTableSelectNone_ACU && $manualTableSelectNone_ACU.length) {
           $manualTableSelectNone_ACU.on('click', handleManualSelectNone_ACU);
-      }
-
-      // [新增] 存储模式切换（原生 / SQLite）
-      const $storageModeRadios = $popupInstance_ACU.find(`input[name="${SCRIPT_ID_PREFIX_ACU}-storage-mode"]`);
-      if ($storageModeRadios.length) {
-          // 初始化：根据当前设置选中对应的 radio
-          const currentMode = getCurrentStorageMode();
-          $storageModeRadios.filter(`[value="${currentMode}"]`).prop('checked', true);
-
-          $storageModeRadios.on('change', async function() {
-              const selectedMode = String(jQuery_API_ACU(this).val() || 'native') as 'native' | 'sqlite';
-              const previousMode = getCurrentStorageMode();
-              if (selectedMode === previousMode) return;
-
-              const restoreRadio = (mode = previousMode) => $storageModeRadios.filter(`[value="${mode}"]`).prop('checked', true);
-              const blocked = pendingRuntimeReloadError_ACU();
-              if (blocked) {
-                  restoreRadio();
-                  showToastr_ACU('warning', blocked);
-                  return;
-              }
-              const before = snapshotSettingsFields_ACU(['storageMode', 'charCardPrompt']);
-              const rollback = (reason: string, kind: 'warning' | 'error') => {
-                  const activeMode = getCurrentProviderMode() ?? previousMode;
-                  const result = rollbackStorageMode_ACU(before, activeMode, reason);
-                  restoreRadio(activeMode);
-                  showToastr_ACU(result.ok ? kind : 'error', result.message || reason);
-              };
-              const targetModeLabel = selectedMode === 'sqlite' ? 'SQLite' : '原生';
-              showToastr_ACU('info', `正在切换到 ${targetModeLabel} 模式...`);
-
-              try {
-                  // [V1 收敛] 先通过 service 原子写 settings（含提示词重置）；
-                  // 保存失败即返回，不触发 provider 切换。与 V2 useDashboardPage.setStorageMode 语义一致。
-                  const writeResult = setStorageMode_ACU(selectedMode);
-                  if (!writeResult.ok) {
-                      showToastr_ACU('error', writeResult.message || '存储模式保存失败。');
-                      restoreRadio();
-                      return;
-                  }
-
-                  // 执行模式切换（包含数据重载和 fallback）
-                  const switchResult = await switchStorageMode(selectedMode);
-                  if (switchResult && !switchResult.switched) {
-                      rollback(switchResult.error || '切换期间聊天已变化，未能完成切换。', 'warning');
-                      return;
-                  }
-
-                  showToastr_ACU(
-                      'success',
-                      switchResult?.reloadedForCurrentChat
-                          ? `已切换到 ${targetModeLabel} 模式，并已按当前聊天重新加载数据。`
-                          : `已切换到 ${targetModeLabel} 模式，数据已重新加载。`,
-                  );
-                  logDebug_ACU(`存储模式已切换: ${previousMode} → ${selectedMode}`);
-              } catch (e: any) {
-                  logError_ACU(`存储模式切换失败: ${e?.message}`);
-                  rollback(`模式切换失败: ${e?.message || '未知错误'}`, 'error');
-              }
-          });
       }
 
       // Removed $advHideToggle event listener

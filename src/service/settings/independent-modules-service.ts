@@ -1,3 +1,4 @@
+import { notifyNoticeSettingsChanged_ACU } from '../../shared/notice-hub';
 import { settings_ACU } from '../runtime/state-manager';
 import { withSettingsWrite_ACU, type SettingsWriteResult_ACU } from './settings-write-service';
 
@@ -51,9 +52,11 @@ export function isIndependentModuleEnabled_ACU(id: IndependentModuleId_ACU): boo
 }
 
 function writeConfig(config: IndependentModulesConfig_ACU): SettingsWriteResult_ACU {
-  return withSettingsWrite_ACU(['independentModules'], () => {
+  const result = withSettingsWrite_ACU(['independentModules'], () => {
     settings_ACU.independentModules = config;
   });
+  if (result.ok) notifyNoticeSettingsChanged_ACU();
+  return result;
 }
 
 export function setIndependentModuleEnabled_ACU(id: IndependentModuleId_ACU, enabled: boolean): SettingsWriteResult_ACU {

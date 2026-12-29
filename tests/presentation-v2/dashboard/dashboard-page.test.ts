@@ -133,6 +133,7 @@ async function mountDashboardPage(
   } = {},
 ) {
   vi.resetModules();
+  settings.independentModules ??= { enabled: { developer: !!options.developerOptionsEnabled, deskPet: true } };
   const takeover = await import("../../../src/shared/takeover-control");
   takeover.setTakeoverRuntimeEnabled_ACU(true);
   const setTakeover = vi.fn((enabled: boolean) => takeover.setTakeoverRuntimeEnabled_ACU(enabled));
@@ -223,6 +224,7 @@ async function mountDashboardPage(
     isSqliteMode: () => settings.storageMode === "sqlite",
   }));
   vi.doMock("../../../src/service/table/table-storage-strategy", () => ({
+    getStorageRuntimeHealth_ACU: () => ({ status: 'ready', expectedMode: settings.storageMode, activeMode: settings.storageMode, loadToken: 1 }),
     getCurrentProviderMode: () => 'native',
     pendingRuntimeReloadError_ACU: vi.fn(),
     switchStorageMode: vi.fn(async (mode: string) => {
@@ -395,7 +397,7 @@ describe("DashboardPage", () => {
     expect(text).toContain("高级设置");
     expect(text).toContain("自动更新");
     expect(text).toContain("静默模式");
-    expect(text).toContain("桌面宠物");
+    expect(page!.querySelector('[data-acu-toggle-key="desktopPetEnabled"]')).toBeNull();
     expect(text).toContain("开启流式输出");
     expect(text).toContain("0TK 占用模式");
     expect(text).not.toContain("零层卡模式");
@@ -410,8 +412,6 @@ describe("DashboardPage", () => {
       "takeoverEnabled",
       "autoUpdateEnabled",
       "silentModeEnabled",
-      "desktopPetEnabled",
-      "deskPetJokesEnabled",
       "deskPetShowRealWork",
       "zeroTkOccupyModeDefault",
       "streamingEnabled",
@@ -667,7 +667,7 @@ describe("DashboardPage", () => {
 
     const { useRouterStore } =
       await import("../../../src/presentation-v2/stores/router-store");
-    expect(useRouterStore().activePageId).toBe("advanced-tools");
+    expect(useRouterStore().activePageId).toBe("logs");
 
     mount.__resetAcuV2MountForTests();
   });
@@ -762,50 +762,17 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("切换到高级设置后显示高级开关、存储模式选择与开发者总开关", async () => {
-    const { mount, settings, saveSettings } = await mountDashboardPage();
-
-    // 找到 segmented control 的"高级设置"按钮
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    expect(advancedBtn).toBeDefined();
-    advancedBtn!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
-    const text =
-      document.querySelector(".acu-v2-dashboard-page")?.textContent || "";
-    expect(document.querySelector('button[data-acu-toggle-key="plotEnabled"]')).toBeNull();
-    expect(text).toContain("智能续写");
-    expect(text).toContain("格林推演");
-    expect(text).toContain("外部导入");
-    expect(document.querySelector('button[data-acu-toggle-key="summaryVectorIndexModeEnabled"]')).toBeNull();
-    expect(text).toContain("存储模式");
-    expect(text).toContain("原生 JSON");
-    expect(text).toContain("SQLite");
-    expect(text).toContain("兼容性最佳");
-    expect(text).toContain("启用开发者选项");
-    expect(text).not.toContain("启用SQL存储");
-    expect(text).not.toContain("启用条件模板功能");
-    expect(text).not.toContain("0TK 占用模式");
-    expect(text).toContain("选择表格数据的存储模式");
-
-    const visibleToggleKeys = Array.from(
-      document.querySelectorAll<HTMLButtonElement>(
-        "button[data-acu-toggle-key]",
-      ),
-    ).map((button) => button.dataset.acuToggleKey);
-    expect(visibleToggleKeys).toEqual([
-      "continuationPageEnabled",
-      "worldSimulationPageEnabled",
-      "externalImportPageEnabled",
-      "contentReplaceEnabled",
-      "developerOptionsEnabled",
-    ]);
-
+  it("仪表盘移除旧模块开关和存储入口，轻量档的数据管理保留两种存储模式", async () => {
+    const { mount } = await mountDashboardPage();
+    expect(document.querySelector('.acu-dashboard-storage-mode')).toBeNull();
+    for (const key of ['plotEnabled', 'summaryVectorIndexModeEnabled', 'continuationPageEnabled', 'desktopPetEnabled',
+      'worldSimulationPageEnabled', 'externalImportPageEnabled', 'contentReplaceEnabled', 'developerOptionsEnabled']) {
+      expect(document.querySelector(`[data-acu-toggle-key="${key}"]`)).toBeNull();
+    }
+    await openStorage();
+    const text = document.querySelector('.acu-v2-data-mgmt-page')!.textContent!;
+    for (const label of ['存储模式', '原生 JSON', 'SQLite', '兼容性最佳', '选择表格数据的存储模式']) expect(text).toContain(label);
+    expect(text).not.toContain('启用SQL存储');
     const storageGroup = document.querySelector(
       'div[role="radiogroup"][aria-label="存储模式"]',
     );
@@ -826,9 +793,7 @@ describe("DashboardPage", () => {
     expect(
       cards[1].classList.contains("acu-dashboard-storage-mode__card--active"),
     ).toBe(false);
-    expect(text.indexOf("启用开发者选项")).toBeLessThan(
-      text.indexOf("存储模式原生SQL"),
-    );
+
 
     mount.__resetAcuV2MountForTests();
   });
@@ -851,21 +816,20 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("高级设置里的存储模式选择会切换到 SQLite", async () => {
+  async function openStorage() {
+    const ui = (await import('../../../src/presentation-v2/stores/ui-mode-store')).useUiModeStore();
+    ui.setTier('low');
+    const router = (await import('../../../src/presentation-v2/stores/router-store')).useRouterStore();
+    router.setActivePage('data-mgmt');
+    await new Promise(r => setTimeout(r, 0));
+    expect(document.querySelector('[data-page-id="modules"]')).toBeNull();
+    expect(document.querySelector('.acu-v2-sidebar')?.textContent).not.toContain('独立功能');
+    return document.querySelector('.acu-v2-data-mgmt-page') as HTMLElement;
+  }
+
+  it("数据管理里的存储模式选择会切换到 SQLite", async () => {
     const { mount, settings, saveSettings } = await mountDashboardPage();
-
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    advancedBtn!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
-    const page = document.querySelector(
-      ".acu-v2-dashboard-page",
-    ) as HTMLElement;
+    const page = await openStorage();
     const storageButtons = Array.from(
       page.querySelectorAll<HTMLButtonElement>(
         'div[role="radiogroup"][aria-label="存储模式"] button[role="radio"]',
@@ -907,6 +871,8 @@ describe("DashboardPage", () => {
     const hub = await import('../../../src/shared/notice-hub');
     const tick = () => new Promise(resolve => setTimeout(resolve, 0));
     const toggle = () => document.querySelector<HTMLButtonElement>('[data-acu-toggle-key="deskPetShowRealWork"]')!;
+    const modules = (await import('../../../src/presentation-v2/stores/independent-modules-store')).useIndependentModulesStore();
+    const togglePet = () => modules.setModuleEnabled('deskPet', !modules.isEnabled('deskPet'));
     expect(toggle().getAttribute('aria-checked')).toBe('false');
     hub.notify_ACU('info', '正在核对第三批纪要', { title: '纪要召回' });
     await tick();
@@ -920,9 +886,9 @@ describe("DashboardPage", () => {
     expect(body()).toBe('正在核对第三批纪要');
     expect(document.querySelector('.acu-notice-bubble__heading')?.textContent).toBe('纪要召回');
     expect(document.querySelector('.acu-notice-bubble__detail')).toBeNull();
-    document.querySelector<HTMLButtonElement>('[data-acu-toggle-key="desktopPetEnabled"]')!.click();
+    await togglePet();
     await tick();
-    expect(settings.desktopPetEnabled).toBe(false);
+    expect(modules.isEnabled('deskPet')).toBe(false);
     expect(toggle()).not.toBeNull();
     expect(toggle().getAttribute('aria-checked')).toBe('true');
     expect(document.querySelector('[data-acu-toggle-key="deskPetJokesEnabled"]')).toBeNull();
@@ -935,7 +901,7 @@ describe("DashboardPage", () => {
     toggle().click();
     await tick();
     expect(body()).toBe('正在核对第三批纪要');
-    document.querySelector<HTMLButtonElement>('[data-acu-toggle-key="desktopPetEnabled"]')!.click();
+    await togglePet();
     await tick();
     toggle().click();
     await tick();
@@ -963,13 +929,13 @@ describe("DashboardPage", () => {
     expect(settings.deskPetShowRealWork).toBe(false);
     expect(body()).toBe(errorText);
     expect(document.querySelector('.acu-notice-bubble__detail')).toBeNull();
-    document.querySelector<HTMLButtonElement>('[data-acu-toggle-key="desktopPetEnabled"]')!.click();
+    await togglePet();
     await tick();
     expect(toggle()).not.toBeNull();
     expect(toggle().getAttribute('aria-checked')).toBe('false');
     expect(body()).toBe(errorText);
     expect(document.querySelector('.acu-notice-bubble__heading')?.textContent).toBe('纪要召回失败');
-    document.querySelector<HTMLButtonElement>('[data-acu-toggle-key="desktopPetEnabled"]')!.click();
+    await togglePet();
     await tick();
 
     hub.notify_ACU('error', '续写状态保存失败', { code: 'CONTINUATION_PERSIST_FAILED' });
@@ -1011,7 +977,7 @@ describe("DashboardPage", () => {
     await tick();
     expect(body()).toBe('整理最终提示词');
 
-    document.querySelector<HTMLButtonElement>('[data-acu-toggle-key="desktopPetEnabled"]')!.click();
+    await togglePet();
     await tick();
     expect(toggle()).not.toBeNull();
     expect(toggle().getAttribute('aria-checked')).toBe('true');
@@ -1030,7 +996,7 @@ describe("DashboardPage", () => {
     task.update('普通气泡持续显示工作进度');
     await tick();
     expect(body()).toBe('普通气泡持续显示工作进度');
-    document.querySelector<HTMLButtonElement>('[data-acu-toggle-key="desktopPetEnabled"]')!.click();
+    await togglePet();
     await tick();
     expect(toggle().getAttribute('aria-checked')).toBe('true');
     expect(body()).toBe('普通气泡持续显示工作进度');
@@ -1041,12 +1007,7 @@ describe("DashboardPage", () => {
   it("关闭 v2 后通知气泡仍在面板外可见", async () => {
     const { mount } = await mountDashboardPage();
 
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    segmentedButtons.find((b) => (b.textContent || "").trim() === "高级设置")!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
+    await openStorage();
     const storageButtons = Array.from(
       document.querySelectorAll<HTMLButtonElement>(
         'div[role="radiogroup"][aria-label="存储模式"] button[role="radio"]',
@@ -1068,12 +1029,7 @@ describe("DashboardPage", () => {
       failStorageSwitch: true,
     });
 
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    segmentedButtons.find((b) => (b.textContent || "").trim() === "高级设置")!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
+    await openStorage();
     const storageButtons = Array.from(
       document.querySelectorAll<HTMLButtonElement>(
         'div[role="radiogroup"][aria-label="存储模式"] button[role="radio"]',
@@ -1089,138 +1045,44 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("高级设置承载功能页开关，格林推演默认关闭并随切换控制一级页可见性", async () => {
+  it("模块中心按档位显示开关，启停后侧边栏、功能和保存同步，降档只回仪表盘", async () => {
     const { mount, settings, saveSettings } = await mountDashboardPage();
-
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    expect(advancedBtn).toBeDefined();
-    advancedBtn!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
-    let text =
-      document.querySelector(".acu-v2-dashboard-page")?.textContent || "";
-    expect(text).not.toContain("剧情推进");
-    expect(text).toContain("智能续写");
-    expect(text).toContain("格林推演");
-    expect(text).toContain("外部导入");
-    expect(text).toContain("正文替换");
-
-    expect(
-      document.querySelector(".acu-v2-sidebar")?.textContent || "",
-    ).toContain("剧情推进");
-    expect(
-      document.querySelector(".acu-v2-sidebar")?.textContent || "",
-    ).toContain("智能续写");
-    expect(
-      document.querySelector(".acu-v2-sidebar")?.textContent || "",
-    ).not.toContain("格林推演");
-    expect(
-      document.querySelector(".acu-v2-sidebar")?.textContent || "",
-    ).toContain("外部导入");
-    expect(
-      document.querySelector(".acu-v2-sidebar")?.textContent || "",
-    ).not.toContain("交火模式");
-
-    const continuationToggle = document.querySelector(
-      'button[data-acu-toggle-key="continuationPageEnabled"]',
-    ) as HTMLButtonElement;
-    const worldSimulationToggle = document.querySelector(
-      'button[data-acu-toggle-key="worldSimulationPageEnabled"]',
-    ) as HTMLButtonElement;
-    const importToggle = document.querySelector(
-      'button[data-acu-toggle-key="externalImportPageEnabled"]',
-    ) as HTMLButtonElement;
-    expect(document.querySelector('button[data-acu-toggle-key="plotEnabled"]')).toBeNull();
-    expect(continuationToggle).not.toBeNull();
-    expect(worldSimulationToggle).not.toBeNull();
-    expect(importToggle).not.toBeNull();
-    expect(worldSimulationToggle.getAttribute("aria-checked")).toBe("false");
-
-    continuationToggle.click();
-    worldSimulationToggle.click();
-    importToggle.click();
-    await Promise.resolve();
-
-    expect(settings.continuationPageEnabled).toBe(false);
-    expect(settings.worldSimulationPageEnabled).toBe(true);
-    expect(settings.externalImportPageEnabled).toBe(false);
-    text = document.querySelector(".acu-v2-sidebar")?.textContent || "";
-    expect(text).not.toContain("智能续写");
-    expect(text).toContain("格林推演");
-    expect(text).not.toContain("外部导入");
-    expect(worldSimulationToggle.getAttribute("aria-checked")).toBe("true");
+    const router = (await import('../../../src/presentation-v2/stores/router-store')).useRouterStore();
+    const ui = (await import('../../../src/presentation-v2/stores/ui-mode-store')).useUiModeStore();
+    const tick = () => new Promise(r => setTimeout(r, 0));
+    router.setActivePage('modules');
+    await tick();
+    const ids = () => Array.from(document.querySelectorAll<HTMLElement>('[data-module-id]'), el => el.dataset.moduleId);
+    expect(ids()).toEqual(['agent', 'continuation', 'externalImport', 'deskPet', 'worldSimulation', 'contentReplace', 'sqlConsole', 'developer']);
+    for (const item of router.moduleEntries) {
+      const button = document.querySelector<HTMLButtonElement>(`[data-module-id="${item.moduleId}"]`)!;
+      const entry = () => document.querySelector(`[data-page-id="${item.id}"]`);
+      expect(!!entry()).toBe(item.enabled);
+      expect(button.getAttribute('aria-checked')).toBe(String(item.enabled));
+      const saves = saveSettings.mock.calls.length;
+      if (item.moduleId === 'agent') continue; // 关闭物理接管另测
+      button.click(); await tick();
+      expect(settings.independentModules.enabled[item.moduleId]).toBe(!item.enabled);
+      expect(!!entry()).toBe(!item.enabled);
+      expect(button.getAttribute('aria-checked')).toBe(String(!item.enabled));
+      expect(saveSettings).toHaveBeenCalledTimes(saves + 1);
+      button.click(); await tick();
+      expect(!!entry()).toBe(item.enabled);
+      expect(button.getAttribute('aria-checked')).toBe(String(item.enabled));
+      expect(saveSettings).toHaveBeenCalledTimes(saves + 2);
+      expect(settings.independentModules.enabled[item.moduleId]).toBe(item.enabled);
+      expect(document.querySelector('[data-page-id="plot"]')).not.toBeNull();
+      expect(document.querySelector('[data-page-id="vector-index"]')).toBeNull();
+    }
     expect(saveSettings).toHaveBeenCalled();
-
-    const savesBeforeDisablingWorldSimulation = saveSettings.mock.calls.length;
-    worldSimulationToggle.click();
-    await Promise.resolve();
-    expect(settings.worldSimulationPageEnabled).toBe(false);
-    expect(saveSettings).toHaveBeenCalledTimes(savesBeforeDisablingWorldSimulation + 1);
-    expect(worldSimulationToggle.getAttribute("aria-checked")).toBe("false");
-    text = document.querySelector(".acu-v2-sidebar")?.textContent || "";
-    expect(text).toContain("功能");
-    expect(text).toContain("剧情推进");
-    expect(text).not.toContain("格林推演");
-
-    mount.__resetAcuV2MountForTests();
-  });
-
-  it("正文替换开关常驻显示在外部导入下方，开启后才显示页面并启用功能", async () => {
-    const settings = createSettings();
-    settings.contentOptimizationSettings.enabled = false;
-    const { mount } = await mountDashboardPage(settings);
-
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    advancedBtn!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
-    const text =
-      document.querySelector(".acu-v2-dashboard-page")?.textContent || "";
-    expect(text).not.toContain("功能开关");
-    expect(text).toContain("正文替换");
-    expect(
-      document.querySelector(".acu-v2-sidebar")?.textContent || "",
-    ).not.toContain("正文替换");
-    expect(settings.contentOptimizationSettings.enabled).toBe(false);
-
-    const visibleToggleKeys = Array.from(
-      document.querySelectorAll<HTMLButtonElement>(
-        "button[data-acu-toggle-key]",
-      ),
-    ).map((button) => button.dataset.acuToggleKey);
-    expect(visibleToggleKeys).toEqual([
-      "continuationPageEnabled",
-      "worldSimulationPageEnabled",
-      "externalImportPageEnabled",
-      "contentReplaceEnabled",
-      "developerOptionsEnabled",
-    ]);
-
-    const toggle = document.querySelector(
-      'button[data-acu-toggle-key="contentReplaceEnabled"]',
-    ) as HTMLButtonElement;
-    expect(toggle).not.toBeNull();
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-
-    toggle.click();
-    await new Promise((r) => setTimeout(r, 0));
-
-    expect(settings.contentOptimizationSettings.enabled).toBe(true);
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    expect(
-      document.querySelector(".acu-v2-sidebar")?.textContent || "",
-    ).toContain("正文替换");
-
+    document.querySelector<HTMLButtonElement>('[data-module-id="developer"]')!.click();
+    await tick();
+    ui.setTier('medium'); await tick();
+    expect(ids()).toEqual(['agent', 'continuation', 'externalImport', 'deskPet']);
+    expect(document.body.textContent).toContain('开发者选项已开启，升到高级模式可见');
+    ui.setTier('low'); await tick();
+    expect(router.activePageId).toBe('dashboard');
+    expect(settings.independentModules.enabled.developer).toBe(true);
     mount.__resetAcuV2MountForTests();
   });
 
@@ -1243,28 +1105,40 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("开发者总开关会写入 dev-options 持久化", async () => {
-    const { mount } = await mountDashboardPage();
+  it('配置损坏展示错误并能恢复默认', async () => {
+    const settings = createSettings();
+    settings.independentModules = { enabled: { deskPet: 'yes' } };
+    const { mount, saveSettings } = await mountDashboardPage(settings);
+    const router = (await import('../../../src/presentation-v2/stores/router-store')).useRouterStore();
+    router.setActivePage('modules');
+    await new Promise(r => setTimeout(r, 0));
+    expect(document.body.textContent).toContain('必须为布尔值');
+    Array.from(document.querySelectorAll('button')).find(el => el.textContent?.trim() === '恢复默认')!.click();
+    await new Promise(r => setTimeout(r, 0));
+    expect(saveSettings).toHaveBeenCalled();
+    expect(Object.values(settings.independentModules.enabled)).toEqual(Array(8).fill(false));
+    expect(document.querySelectorAll('[data-module-id]')).toHaveLength(8);
+    mount.__resetAcuV2MountForTests();
+  });
 
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    advancedBtn!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
-    const devToggle = document.querySelector(
-      'button[data-acu-toggle-key="developerOptionsEnabled"]',
-    ) as HTMLButtonElement;
-    expect(devToggle).not.toBeNull();
-    devToggle.click();
-    await Promise.resolve();
-
-    const persisted = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
-    expect(persisted?.devOptions?.developerOptionsEnabled).toBe(true);
-
+  it('关闭 Agent 物理恢复失败时回滚并显示原因', async () => {
+    const settings = createSettings();
+    settings.independentModules = { enabled: { agent: true } };
+    const { mount, saveSettings } = await mountDashboardPage(settings);
+    const agent = await import('../../../src/service/agent/agent-standalone-runtime');
+    const restore = vi.spyOn(agent, 'disableAgentModuleWithPhysicalRestore_ACU').mockResolvedValue({ ok: false, error: '物理恢复失败' });
+    const router = (await import('../../../src/presentation-v2/stores/router-store')).useRouterStore();
+    router.setActivePage('modules');
+    await new Promise(r => setTimeout(r, 0));
+    saveSettings.mockClear();
+    const button = document.querySelector<HTMLButtonElement>('[data-module-id="agent"]')!;
+    button.click();
+    await new Promise(r => setTimeout(r, 0));
+    expect(restore).toHaveBeenCalledOnce();
+    expect(saveSettings).not.toHaveBeenCalled();
+    expect(button.getAttribute('aria-checked')).toBe('true');
+    expect(settings.independentModules.enabled.agent).toBe(true);
+    expect(document.body.textContent).toContain('物理恢复失败');
     mount.__resetAcuV2MountForTests();
   });
 });
@@ -1458,29 +1332,27 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
 
     const { createPinia, setActivePinia } = await import('pinia');
     setActivePinia(createPinia());
-    const [{ useDashboardPage }, { useToastStore }] = await Promise.all([
-      import('../../../src/presentation-v2/composables/useDashboardPage'),
+    const [{ useStorageModeSwitch }, { useToastStore }] = await Promise.all([
+      import('../../../src/presentation-v2/composables/useStorageModeSwitch'),
       import('../../../src/presentation-v2/stores/toast-store'),
     ]);
     const toast = useToastStore();
-    const page = useDashboardPage();
+    const page = useStorageModeSwitch();
     return { settings, page, toast, setStorageModeCalls, save, pendingError, switchMode };
   }
 
-  it('R7 成功切换后完整刷新条件模板、正文替换和开发选项', async () => {
+  it('R7 成功切换后刷新模式和条件模板，正文替换和开发选项不从旧字段回写', async () => {
     const { settings, page, switchMode } = await setupStorageSwitch();
-    const { writeSection } = await import('../../../src/presentation-v2/stores/persistence');
     settings.promptTemplateSettings.enabled = false;
-    settings.contentOptimizationSettings = { enabled: false, enabledPreference: true, enabledSwitchTouched: true };
-    writeSection('devOptions', { developerOptionsEnabled: true });
+    settings.independentModules = { enabled: { contentReplace: true, developer: true } };
+    settings.contentOptimizationSettings = { enabled: false };
     switchMode.mockResolvedValueOnce({ switched: true, mode: 'sqlite', activeMode: 'sqlite', scopeChanged: false,
       reloadedForCurrentChat: false, failureCode: '', error: '' });
     await page.setStorageMode('sqlite');
     expect(page.storageMode.value).toBe('sqlite');
     expect(settings.promptTemplateSettings.enabled).toBe(true);
-    expect(page.contentReplaceGateEnabled.value).toBe(true);
-    expect(page.advancedToggles.value.find(t => t.key === 'contentReplaceEnabled')?.value).toBe(true);
-    expect(page.advancedToggles.value.find(t => t.key === 'developerOptionsEnabled')?.value).toBe(true);
+    expect(settings.independentModules.enabled).toEqual({ contentReplace: true, developer: true });
+    expect(settings.contentOptimizationSettings.enabled).toBe(false);
   });
 
   it.each(['拒切', '抛错'])('R7 %s 时运行时已切换，设置、显示、提示同步到原生模式', async reason => {
@@ -1543,7 +1415,7 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
     if (reason !== '拒切') expect(toast.items.some(item => item.kind === 'error' && /原生.*设置保存失败.*重试保存设置/.test(item.text))).toBe(true);
   });
 
-  it('R2A 问题4：useDashboardPage.setStorageMode 在 switchStorageMode 返回未切换时不得提示成功，且设置与运行时保持一致', async () => {
+  it('R2A 问题4：useStorageModeSwitch.setStorageMode 在 switchStorageMode 返回未切换时不得提示成功，且设置与运行时保持一致', async () => {
     const { settings, page, toast, setStorageModeCalls } = await setupStorageSwitch();
 
     await page.setStorageMode('sqlite');

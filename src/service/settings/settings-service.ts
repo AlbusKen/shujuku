@@ -1,3 +1,5 @@
+import { readDevOption } from '../../shared/v2-ui-state';
+import { createDefaultIndependentModulesConfig_ACU } from './independent-modules-service';
 // ═══════════════════════════════════════════════════════════════
 // service/settings/settings-service.ts — 设置加载/保存编排
 // 从 04_shared_helpers.js 迁入
@@ -1132,6 +1134,20 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
               
               // Deep merge saved settings into defaults to ensure new properties are added
               _set_settings_ACU(deepMerge_ACU(defaultSettings, savedSettings));
+              // 必须检查原始配置，不能让默认值补齐掩盖损坏的模块设置。
+              if (Object.prototype.hasOwnProperty.call(savedSettings, 'independentModules')) {
+                  settings_ACU.independentModules = savedSettings.independentModules;
+              } else {
+                  settings_ACU.independentModules = { enabled: {
+                      // 卡级接管在加载设置后才异步读取；旧续写页开关也不限制宿主认领和 API 续跑。
+                      agent: true, continuation: true,
+                      worldSimulation: savedSettings.worldSimulationPageEnabled === true,
+                      contentReplace: savedSettings.contentOptimizationSettings?.enabled === true,
+                      developer: readDevOption('developerOptionsEnabled'),
+                      externalImport: true, sqlConsole: true, deskPet: true,
+                  } };
+                  shouldPersistSettingsAfterLoad_ACU = true;
+              }
               delete settings_ACU.strictJsonTableFillEnabled;
               delete settings_ACU.strictJsonCharCardPrompt;
               delete settings_ACU.strictJsonSqlCharCardPrompt;
@@ -2257,6 +2273,7 @@ export function forceApiPromptPostProcessingOnce_ACU(): void {
 
 export   function buildDefaultSettings_ACU() {
       return {
+          independentModules: createDefaultIndependentModulesConfig_ACU(),
           apiConfig: { url: '', apiKey: '', model: '', useMainApi: true, sendViaTavern: true, max_tokens: 60000, temperature: 1.0, reasoningEffort: API_REASONING_EFFORT_DEFAULT_ACU, promptPostProcessing: API_PROMPT_POST_PROCESSING_DEFAULT_ACU, customApiFormat: 'openai_compat' },
           apiMode: 'custom',
           tavernProfile: '',

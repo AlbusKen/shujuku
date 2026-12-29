@@ -1,3 +1,4 @@
+import { isIndependentModuleEnabled_ACU } from '../../service/settings/independent-modules-service';
 /**
  * useDeskPetQuickActions — 桌宠动作菜单的快捷动作实现。
  *
@@ -484,7 +485,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
       recallVersion.value += 1;
       detectVersion.value += 1;
       cancelPendingIfScopeChanged();
-      if (settings_ACU?.desktopPetEnabled === false) {
+      if (!isIndependentModuleEnabled_ACU('deskPet')) {
         pending = null;
         confirm.value = null;
         settlePendingRecoveryConfirm(false);
@@ -642,7 +643,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   ): Promise<boolean> {
     // 新的确认请求到来前，先将旧的等待确认结算为 false，避免悬挂。
     settlePendingRecoveryConfirm(false);
-    if (disposed || signal?.aborted || settings_ACU?.desktopPetEnabled === false) {
+    if (disposed || signal?.aborted || !isIndependentModuleEnabled_ACU('deskPet')) {
       return Promise.resolve(false);
     }
     const dialogOptions = buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, 'manual-catch-up');

@@ -160,7 +160,6 @@ $select.append(renderOption_ACU(preset.name, preset.name));
       }
 
       // 功能开关
-      $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-optimization-enabled`).prop('checked', !!config.enabled);
 
       // API预设
       const $apiPreset = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-optimization-api-preset`);

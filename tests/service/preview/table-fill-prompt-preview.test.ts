@@ -207,7 +207,7 @@ function resetBase() {
     { role: 'system', content: 'SYS' },
     { role: 'user', content: 'USER' },
   ]);
-  mockSettings.continuationPageEnabled = false;
+  mockSettings.independentModules = { enabled: { continuation: false } };
   mockSettings.contentOptimizationSettings = { enabled: false };
   mockSettings.worldSimulationPageEnabled = false;
   mockSettings.autoUpdateTokenThreshold = 10;
@@ -307,7 +307,7 @@ describe('previewTableFillPrompt_ACU', () => {
   });
 
   it('门控阻断：智能续写开启时抛 PromptPreviewGateBlockedError_ACU 且不触达 prepare', async () => {
-    mockSettings.continuationPageEnabled = true;
+    mockSettings.independentModules.enabled.continuation = true;
     await expect(previewTableFillPrompt_ACU()).rejects.toMatchObject({
       name: 'PromptPreviewGateBlockedError_ACU',
       scenario: 'tableFill',

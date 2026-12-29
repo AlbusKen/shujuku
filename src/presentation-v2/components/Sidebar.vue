@@ -93,9 +93,9 @@ const HIGH_TIER_PHRASE = '开启高级功能';
 const TIER_ORDER: readonly AcuUiTier[] = ['low', 'medium', 'high'];
 
 const tierDescriptions: Record<AcuUiTier, string> = {
-  low: '显示填表工作台、填表模式、剧情推进、API、数据管理与高级工具里的运行日志。剧情推进页按当前填表模式显示配置或说明。',
-  medium: '在轻量模式基础上再显示 Agent、智能续写与外部导入。',
-  high: '在进阶模式基础上再显示格林推演、正文替换、SQL 控制台与开发者选项。',
+  low: '显示填表工作台、填表模式、剧情推进、API、数据管理（含存储模式）与运行日志。剧情推进页按当前填表模式显示配置或说明。',
+  medium: '在轻量模式基础上可在模块中心开启 Agent 世界书、智能续写、外部导入与桌面宠物。',
+  high: '在进阶模式基础上还可开启格林推演、正文替换、SQL 控制台与开发者选项。',
 };
 
 function resetBrandClickSequence(): void {

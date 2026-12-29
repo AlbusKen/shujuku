@@ -178,7 +178,7 @@ function createDefaultEnv(): MockEnv {
       plotApiPreset: '',
       plotTaskApiPresetOverridesById: {},
       contentOptimizationSettings: { apiPreset: '' },
-      continuationPageEnabled: true,
+      independentModules: { enabled: { continuation: true, worldSimulation: false } },
       continuationNativeToolEnabled: false,
       worldSimulationPageEnabled: false,
       worldSimulationNativeToolEnabled: true,
@@ -483,7 +483,7 @@ describe('desk-pet-config-inspector (v2)', () => {
     env.agentControl = { agentApiPreset: '主力预设', agentSkillApiPreset: '填表快模型' };
     env.contentReplaceEnabled = true;
     env.settings.contentOptimizationSettings = { apiPreset: '失效优化预设' };
-    env.settings.worldSimulationPageEnabled = true;
+    env.settings.independentModules.enabled.worldSimulation = true;
     env.chat = [{
       _qrf_continuation: {
         settings: { apiPresetMode: 'fixed', fixedApiPresetName: '酒馆主通道', agentApiPresets: {} },
