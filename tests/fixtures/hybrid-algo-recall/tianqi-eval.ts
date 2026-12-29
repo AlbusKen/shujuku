@@ -3,6 +3,7 @@
  * 离线：baseline 或 spot，可加 --partial 仅统计停损前成功配对的样本。5.8 用 learn，收紧审校用 strict。
  * 离线盲评：packets 导出评审包和独立排序；将 core-*.json 数组放入 judge/ 后执行 core，结果见 judge/scores.json。
  * 横评：offline 从冻结的 algo-rankings.json 导出 v0、生成基线与划分；compare 读取 judge/rankings/*.json。
+ * llm [--live] 按产品规则生成 llm-deepseek 排序；失败楼保留空 top20。
  * 默认只读已冻结回复。--live 仅补齐缺失回复；不把请求、错误正文或请求头写入检查点。
  */
 import { createHash } from 'node:crypto';
@@ -14,6 +15,7 @@ import {
   type LlmChatMessage_ACU, type LlmRecallInvokeResponse_ACU,
 } from '../../../scripts/benchmark-hybrid-vs-llm.ts';
 import { sparseSearchBm25_ACU } from '../../../src/service/vector/summary-vector-hybrid-retrieval.ts';
+import { DEFAULT_TIME_RECALL_PLOT_PRESET_ACU } from '../../../src/shared/defaults-json.js';
 import { buildReviewDictionary, maintainReviewDictionary, type ReviewRow } from './review-dictionary.ts';
 import { formatTag, parseFillTag, parseReviewTag, REVIEW_SECTION_LIMIT } from './review-tags.ts';
 import { buildGradedReferenceMessages, parseGradedMatches, ReferenceStop } from './review-reference.ts';
@@ -30,7 +32,8 @@ let requests = 0, tokens = 0;
 const budget = 16384;
 
 // 单次 85 行审校可能超过非流式上游等待时间。只保留最终正文，不保存推理或原始事件。
-async function streamChat(messages: LlmChatMessage_ACU[], maxTokens: number): Promise<LlmRecallInvokeResponse_ACU> {
+async function streamChat(messages: LlmChatMessage_ACU[], maxTokens: number):
+  Promise<LlmRecallInvokeResponse_ACU & { cost?: number; cachedTokens?: number }> {
   const { baseUrl, apiKey, model, temperature } = config!;
   const start = performance.now();
   const response = await fetch(normalizeChatCompletionsEndpoint_ACU(baseUrl), {
@@ -42,7 +45,8 @@ async function streamChat(messages: LlmChatMessage_ACU[], maxTokens: number): Pr
   if (!response.ok || !response.body) throw Object.assign(Error('HTTP'), { status: response.status });
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '', content = '';
-  let usage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } = {};
+  let usage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number;
+    cost?: number; prompt_cache_hit_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } } = {};
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -52,6 +56,8 @@ async function streamChat(messages: LlmChatMessage_ACU[], maxTokens: number): Pr
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
         if (data === '[DONE]') return { content, model, promptTokens: usage.prompt_tokens,
+          cost: typeof usage.cost === 'number' ? usage.cost : undefined,
+          cachedTokens: usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens,
           completionTokens: usage.completion_tokens, totalTokens: usage.total_tokens, latencyMs: performance.now() - start };
         const event = JSON.parse(data);
         if (event.error) throw Error('SSE error');
@@ -88,7 +94,7 @@ async function ask(id: string, messages: LlmChatMessage_ACU[], maxTokens: number
     const value = String(e.status ?? e.cause?.code ?? e.name);
     const code = /^[A-Za-z0-9_]+$/.test(value) ? value : 'Error';
     save(`${id}-error-${Date.now()}`, { code, totalTokens: null });
-    throw Error(`${id}: ${code}`, { cause: e.status });
+    throw Error(`${id}: ${code}`, { cause: e.status ?? code });
   }
   tokens += reply.totalTokens ?? 0;
   const record = JSON.stringify({ fingerprint, ...reply });
@@ -525,6 +531,73 @@ function core() {
   if (consistency) console.log('agreement', JSON.stringify(consistency));
 }
 
+function logicMessages({ $5, $7, $8 }: TianqiFloor_ACU): LlmChatMessage_ACU[] {
+  const group = DEFAULT_TIME_RECALL_PLOT_PRESET_ACU.plotTasks[0].promptGroup;
+  const rules = group.find(segment => segment.content.startsWith('<task_rules>'))!.content;
+  const story = group.find(segment => segment.content.includes('<story_context>'))!.content;
+  const overview = formatChronicleIndexForLlmRecall_ACU($5, { includeTimeSpan: true });
+  const fields: Record<string, string> = {
+    '$U': '', '$C': '', '$1': '', '$7': $7, '$8': $8,
+    '$5': overview.trim().replace(/^<已发生的事件概览>([\s\S]*)<\/已发生的事件概览>$/, '$1').trim(),
+  };
+  return [
+    { role: 'system', content: rules.replaceAll('{zhaohui}', '20') },
+    { role: 'user', content: story.replace(/\$[UC1578]/g, key => fields[key]) },
+  ];
+}
+
+// 只评 <match> 的选择次序；不能用按时间重排的 <recall> 或理由里的编码补位。
+function logicMatches(content: string, valid: Set<string>): string[] | null {
+  const blocks = [...content.matchAll(/<match>([\s\S]*?)<\/match>/g)];
+  if (blocks.length !== 1) return null;
+  const codes: string[] = [];
+  for (const line of blocks[0][1].split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const fields = line.split('|').map(s => s.trim());
+    if (fields.length !== 6 || fields.some(field => !field) || !valid.has(fields[0]) || codes.includes(fields[0])) return null;
+    codes.push(fields[0]);
+  }
+  return codes.length === Math.min(20, valid.size) ? codes : null;
+}
+
+async function logicRecall(sample: TianqiFloor_ACU[]) {
+  const ranking: Rankings = {};
+  const failed: number[] = [];
+  async function run(item: TianqiFloor_ACU) {
+    const { floor, $5 } = item;
+    const valid = new Set($5.sheet_ji_yao_biao.content.slice(1).map(row => row[5]));
+    const messages = logicMessages(item);
+    for (let retry = 0; retry <= 3; retry++) {
+      const id = `llm-${floor}${retry ? `-retry${retry}` : ''}`;
+      let content: string;
+      try {
+        content = await ask(id, messages, budget);
+      } catch (err) {
+        if (!(err instanceof Error && err.cause)) throw err;
+        console.log(err.message);
+        break;
+      }
+      const top20 = logicMatches(content, valid);
+      console.log(id, top20 ? 'ok' : 'invalid match');
+      if (top20) {
+        ranking[floor] = { top20, recentFixed: [] };
+        return;
+      }
+    }
+    ranking[floor] = { top20: [], recentFixed: [] };
+    failed.push(floor);
+  }
+  let pos = 0;
+  while (pos < sample.length) {
+    const batch = sample.slice(pos, pos + (pos ? Math.min(config?.concurrency ?? 1, 8) : 1));
+    await Promise.all(batch.map(run));
+    pos += batch.length;
+    console.log(JSON.stringify({ pos, failed, requests, tokens }));
+    if (failed.length > pos * 0.2) throw Error('失败楼层超过20%，停止');
+  }
+  saveRanking('llm-deepseek', ranking);
+}
+
 const rankingDir = new URL('rankings/', judge);
 const splitFile = new URL('split.json', judge);
 function saveRanking(name: string, ranking: Rankings) {
@@ -815,6 +888,7 @@ if (import.meta.main) {
     if (process.argv[2] === 'packets') exportPackets();
     else if (process.argv[2] === 'core') core();
     else if (process.argv[2] === 'offline') offline();
+    else if (process.argv[2] === 'llm') await logicRecall(read('sample'));
     else if (process.argv[2] === 'compare') compare();
     else if (process.argv[2] === 'baseline') baseline();
     else if (process.argv[2] === 'spot') spotCheck();
