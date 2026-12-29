@@ -931,6 +931,19 @@ describe('loadSettings_ACU', () => {
     expect(calledWith.discardUnauthorizedTableEditsEnabled).toBe(true);
   });
 
+  it('旧版手选书仅用作正文替换的独立初始值，不共享数组或覆盖已有选择', () => {
+    const plotWorldbookConfig = { source: 'manual', manualSelection: ['剧情书'] };
+    mockReadProfileSettings.mockReturnValue({ plotSettings: { plotWorldbookConfig } });
+    loadSettings_ACU();
+    const loaded = mockSetSettings.mock.calls[0][0];
+    expect(loaded.contentOptimizationSettings.worldbookConfig).toEqual(plotWorldbookConfig);
+    expect(loaded.contentOptimizationSettings.worldbookConfig.manualSelection).not.toBe(plotWorldbookConfig.manualSelection);
+    const own = { source: 'manual', manualSelection: ['正文书'] };
+    mockReadProfileSettings.mockReturnValue({ plotSettings: { plotWorldbookConfig }, contentOptimizationSettings: { worldbookConfig: own } });
+    loadSettings_ACU();
+    expect(mockSetSettings.mock.calls.at(-1)![0].contentOptimizationSettings.worldbookConfig).toEqual(own);
+  });
+
   it('合并已保存设置并升级时间召回旧尾段，保留自定义且持久化', () => {
     mockGlobalMeta.plotEnabledGlobal = true;
     const rules = { role: 'USER', content: '自定义时间分组规则', deletable: false };

@@ -1147,6 +1147,14 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
                   settings_ACU.plotSettings.plotWorldbookConfig.source = (legacySource === 'manual') ? 'manual' : 'character';
                   settings_ACU.plotSettings.plotWorldbookConfig.manualSelection = legacyBooks;
               }
+              // 旧版正文替换借用剧情的手选书。仅在首次读取旧配置时复制选择，后续独立编辑。
+              const optimization = settings_ACU.contentOptimizationSettings;
+              const plotBooks = settings_ACU.plotSettings.plotWorldbookConfig;
+              if (optimization && typeof optimization === 'object' && optimization.worldbookConfig === undefined) {
+                  optimization.worldbookConfig = plotBooks?.source === 'manual' && Array.isArray(plotBooks.manualSelection)
+                      ? { source: 'manual', manualSelection: [...plotBooks.manualSelection] }
+                      : { source: 'character', manualSelection: [] };
+              }
               if (applyGlobalPlotEnabledSetting_ACU({ mutateGlobalMeta: canPersistGlobalMetaDuringLoad }).globalMetaMutated) {
                   shouldPersistGlobalMetaAfterLoad_ACU = true;
               }

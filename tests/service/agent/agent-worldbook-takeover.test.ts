@@ -1087,6 +1087,84 @@ describe('agent worldbook takeover native trigger suppression', () => {
     expect(mockStateSnapshot.current).toEqual(persisted);
   });
 
+  it('M3：正文绿灯写入进行中配置代次变化被取代时，持锁期间回滚本次补丁的字段原值', async () => {
+    mockEntriesByBook.set('角色A世界书', [
+      { uid: 1, enabled: true, keys: ['钥匙A'], type: 'selective', comment: skillComment_ACU, content: '内容A' },
+      { uid: 2, enabled: true, keys: ['钥匙B'], type: 'selective', comment: skillCommentB_ACU, content: '内容B' },
+    ]);
+    await takeoverWorldbookGreenlights_ACU();
+    // 条目 2 模拟旧版本已清空关键词的常量蓝灯（本次 patch 只应修复 keys）
+    mockEntriesByBook.set('角色A世界书', (mockEntriesByBook.get('角色A世界书') || []).map(entry => entry.uid === 2
+      ? { ...entry, enabled: true, type: 'constant', keys: [], comment: skillCommentB_ACU }
+      : entry));
+    mockSetLorebookEntries.mockClear();
+    mockSetLorebookEntries.mockImplementationOnce(async (bookName: string, patches: any[]) => {
+      const patchByUid = new Map((patches || []).map(patch => [String(patch.uid), patch]));
+      const entries = mockEntriesByBook.get(bookName) || [];
+      mockEntriesByBook.set(bookName, entries.map(entry => {
+        const patch = patchByUid.get(String(entry.uid));
+        return patch ? { ...entry, ...patch } : entry;
+      }));
+      // 写入落盘后新轮递增运行态代次，使旧轮后续 isCurrent() 返回 false
+      resetAgentWorldbookRuntime_ACU();
+    });
+
+    await expect(writeFinalGenerationGreenlights_ACU([
+      { bookName: '角色A世界书', uid: 1 },
+      { bookName: '角色A世界书', uid: 2 },
+    ])).resolves.toBe(false);
+
+    expect(mockSetLorebookEntries).toHaveBeenCalledTimes(2);
+    expect(mockSetLorebookEntries.mock.calls[0][1]).toEqual([
+      { uid: 1, enabled: true, type: 'constant' },
+      { uid: 2, keys: ['钥匙B'] },
+    ]);
+    // 回滚只恢复本次 patch 改过的字段，不覆盖其他键
+    expect(mockSetLorebookEntries.mock.calls[1]).toEqual([
+      '角色A世界书',
+      [
+        { uid: 1, enabled: false, type: 'selective' },
+        { uid: 2, keys: [] },
+      ],
+    ]);
+    const entries = mockEntriesByBook.get('角色A世界书') || [];
+    expect(entries.find(entry => entry.uid === 1)).toMatchObject({ enabled: false, type: 'selective', keys: ['钥匙A'] });
+    expect(entries.find(entry => entry.uid === 2)).toMatchObject({ enabled: true, type: 'constant', keys: [] });
+  });
+
+  it('M3：正文绿灯写入落盘后被 assertCurrent 判定取代时回滚本次补丁并重抛原错误', async () => {
+    mockEntriesByBook.set('角色A世界书', [
+      { uid: 1, enabled: true, keys: ['钥匙A'], type: 'selective', comment: skillComment_ACU, content: '内容A' },
+    ]);
+    await takeoverWorldbookGreenlights_ACU();
+    mockSetLorebookEntries.mockClear();
+    let superseded = false;
+    mockSetLorebookEntries.mockImplementationOnce(async (bookName: string, patches: any[]) => {
+      const patchByUid = new Map((patches || []).map(patch => [String(patch.uid), patch]));
+      const entries = mockEntriesByBook.get(bookName) || [];
+      mockEntriesByBook.set(bookName, entries.map(entry => {
+        const patch = patchByUid.get(String(entry.uid));
+        return patch ? { ...entry, ...patch } : entry;
+      }));
+      superseded = true;
+    });
+
+    await expect(writeFinalGenerationGreenlights_ACU(
+      [{ bookName: '角色A世界书', uid: 1 }],
+      { assertCurrent: () => { if (superseded) throw new Error('StandaloneAgentAttemptSuperseded'); } },
+    )).rejects.toThrow('StandaloneAgentAttemptSuperseded');
+
+    expect(mockSetLorebookEntries).toHaveBeenCalledTimes(2);
+    expect(mockSetLorebookEntries.mock.calls[1][1]).toEqual([
+      { uid: 1, enabled: false, type: 'selective' },
+    ]);
+    expect(mockEntriesByBook.get('角色A世界书')?.find(entry => entry.uid === 1)).toMatchObject({
+      enabled: false,
+      type: 'selective',
+      keys: ['钥匙A'],
+    });
+  });
+
   it('快照仍 pending 时拒绝完整选择且不写条目', async () => {
     await takeoverWorldbookGreenlights_ACU();
     mockStateSnapshot.current.books['角色A世界书'][0].takeoverStatus = 'pending';
@@ -2046,6 +2124,131 @@ describe('#88 clearLegacyPlotAgentWorldbookSnapshot_ACU 旁路写入门禁', () 
     expect((settings_ACU as any).plotSettings.agentWorldbookControlSnapshot).toBeUndefined();
     expect(mockPersistSettings).toHaveBeenCalledTimes(1);
     _resetSettingsLoadReadinessForTests_ACU();
+  });
+
+  it('preserveDisabledControl: true 时物理恢复条目、不删除状态条目，并原地将快照收敛为 inactive 且局部 patch control 为 disabled', async () => {
+    const selectionSignature = buildWorldbookSelectionSignature_ACU(['角色A世界书']);
+    const existingControl = {
+      enabled: true,
+      mode: 'agent',
+      agentApiPreset: 'CardPreset',
+      worldbookScope: { source: 'manual', manualSelection: ['角色A世界书'] },
+      contextSettings: { decisionWorldbookCandidateLimit: 33 },
+    };
+    mockStateSnapshot.current = {
+      active: true,
+      selectionSignature,
+      createdAt: 100,
+      books: {
+        '角色A世界书': [
+          { uid: 1, takeoverStatus: 'applied', previousEnabled: true, previousKeys: ['钥匙A'], previousType: 'keyword', commentHash: 'hash:普通条目A' },
+        ],
+      },
+    };
+    mockEntriesByBook.set('角色A世界书', [
+      { uid: 1, enabled: false, keys: ['钥匙A'], type: 'constant', comment: skillComment_ACU, content: '正文' },
+    ]);
+    mockReadAgentWorldbookState.mockImplementation(async () => ({
+      source: 'worldbook',
+      bookName: '角色A世界书',
+      control: existingControl,
+      snapshot: mockStateSnapshot.current,
+    }));
+
+    const res = await restoreWorldbookGreenlights_ACU({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
+
+    expect(res.restored).toBe(1);
+    expect(res.failed).toBe(0);
+    expect(res.reason).toBe('native_worldbook_trigger_restored');
+    // 绝不删除卡级状态条目
+    expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
+    // 最终一次 write 必须原地传入局部 control patch 且不固化默认提示词
+    const finalCall = mockWriteAgentWorldbookState.mock.calls[mockWriteAgentWorldbookState.mock.calls.length - 1][0];
+    expect(finalCall.snapshot).toEqual({
+      active: false,
+      selectionSignature,
+      createdAt: 0,
+      books: {},
+    });
+    expect(finalCall.control).toEqual({ enabled: false, mode: 'disabled' });
+    expect(finalCall.control).not.toHaveProperty('agentDecisionPromptSegments');
+    expect(finalCall.control).not.toHaveProperty('agentSkillifyPromptSegments');
+    // 恢复后的条目仍保留 Skill 元数据块
+    const restoredEntry = (mockEntriesByBook.get('角色A世界书') || [])[0];
+    expect(restoredEntry.enabled).toBe(true);
+    expect(restoredEntry.type).toBe('keyword');
+    expect(restoredEntry.comment).toContain('ACU_SKILL_META_START');
+    expect(getPlotAgentWorldbookSnapshot_ACU().active).toBe(false);
+  });
+
+  it('preserveDisabledControl: true 且无活跃快照时，仅对已配置卡原地禁用；纯默认卡不创建空条目', async () => {
+    const selectionSignature = buildWorldbookSelectionSignature_ACU(['角色A世界书']);
+    mockStateSnapshot.current = { active: false, selectionSignature: '', createdAt: 0, books: {} };
+    mockReadAgentWorldbookState.mockResolvedValue({
+      source: 'worldbook',
+      bookName: '角色A世界书',
+      control: { enabled: true, mode: 'agent', agentApiPreset: 'CardPreset' },
+      snapshot: mockStateSnapshot.current,
+    });
+
+    const configuredRes = await restoreWorldbookGreenlights_ACU({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
+    expect(configuredRes.updated).toBe(true);
+    expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
+    expect(mockWriteAgentWorldbookState).toHaveBeenCalledTimes(1);
+    expect(mockWriteAgentWorldbookState).toHaveBeenCalledWith({
+      control: { enabled: false, mode: 'disabled' },
+    });
+
+    mockWriteAgentWorldbookState.mockClear();
+    mockReadAgentWorldbookState.mockResolvedValue({
+      source: 'default',
+      bookName: '',
+      control: { enabled: false, mode: 'disabled' },
+      snapshot: mockStateSnapshot.current,
+    });
+    const defaultRes = await restoreWorldbookGreenlights_ACU({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
+    expect(defaultRes.updated).toBe(false);
+    expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
+    expect(mockWriteAgentWorldbookState).not.toHaveBeenCalled();
+  });
+
+  it('preserveDisabledControl: true 且存在签名失配的活跃快照时，不提前禁用 control 也不覆写原活跃快照', async () => {
+    const mismatchedSnapshot = {
+      active: true,
+      selectionSignature: buildWorldbookSelectionSignature_ACU(['旧世界书']),
+      createdAt: 200,
+      books: {
+        旧世界书: [
+          { uid: 9, takeoverStatus: 'applied', previousEnabled: true, previousKeys: ['旧钥匙'], previousType: 'keyword', commentHash: 'hash:旧条目' },
+        ],
+      },
+    };
+    mockStateSnapshot.current = mismatchedSnapshot;
+    mockReadAgentWorldbookState.mockResolvedValue({
+      source: 'worldbook',
+      bookName: '角色A世界书',
+      control: { enabled: true, mode: 'agent', agentApiPreset: 'CardPreset' },
+      snapshot: mismatchedSnapshot,
+    });
+
+    const res = await restoreWorldbookGreenlights_ACU({
+      cleanupMode: 'full',
+      preserveDisabledControl: true,
+    });
+
+    expect(res.failed).toBe(0);
+    expect(mockDeleteAgentWorldbookState).not.toHaveBeenCalled();
+    expect(mockWriteAgentWorldbookState).not.toHaveBeenCalled();
+    expect(getPlotAgentWorldbookSnapshot_ACU()).toEqual(mismatchedSnapshot);
   });
 });
 
