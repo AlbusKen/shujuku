@@ -362,7 +362,8 @@ const judge = new URL('judge/', tmp);
 const rankingsFile = new URL('algo-rankings.json', judge);
 type Rankings = Record<number, { top20: string[]; recentFixed: string[]; candidates?: string[] }>;
 type CoreRow = { code: string; reason: string; surface: boolean };
-type Judgment = { floor: number; core: CoreRow[]; secondary: string[] };
+type Judgment = { floor: number; core: CoreRow[]; secondary: string[]; note?: string };
+type SourcedJudgment = Judgment & { source: string };
 
 function rankSample(sample: TianqiFloor_ACU[]): Rankings {
   const rankings: Rankings = {};
@@ -391,57 +392,95 @@ function exportPackets() {
   console.log('盲评包', sample.length, '楼');
 }
 
-function scoreCore(reviews: Judgment[], rankings: Rankings, groups: Record<number, string>) {
+function scoreCore(reviews: SourcedJudgment[], rankings: Rankings, groups: Record<number, string>, tagged?: Rankings) {
   const recentFixed: { floor: number; code: string; reason: string }[] = [];
-  const misses: { floor: number; code: string; reason: string; rank: number | '>20' }[] = [];
-  const rows = reviews.flatMap(({ floor, core }) => {
+  const misses: { floor: number; code: string; reason: string; rank: number | 'NA'; taggedRank: number | 'NA' }[] = [];
+  // 实际入选顺序与候选打分顺序可能不同。候选名次只用于平均名次和漏召对照。
+  function rankOf(result: Rankings[number], code: string) {
+    const position = result.top20.indexOf(code) + 1;
+    const rank = position || (result.candidates?.indexOf(code) ?? -1) + 1 || null;
+    return { position: position || Infinity, rank };
+  }
+  const rows = reviews.flatMap(({ floor, core, source, note }) => {
     if (!rankings[floor] || !groups[floor]) throw Error(`${floor} 楼缺少排序或分组`);
-    const { top20, recentFixed: fixed, candidates } = rankings[floor];
+    const { recentFixed: fixed } = rankings[floor];
     return core.flatMap(({ code, reason, surface }, index) => {
       if (fixed.includes(code)) {
         recentFixed.push({ floor, code, reason });
         return [];
       }
-      // 命中与 MRR 看实际入选顺序，漏召才查完整打分排序（与 MMR 入选顺序不同）。
-      const position = top20.indexOf(code) + 1;
-      if (!position) {
-        const rank = (candidates?.indexOf(code) ?? -1) + 1;
-        misses.push({ floor, code, reason, rank: rank || '>20' });
+      const { position, rank } = rankOf(rankings[floor], code);
+      if (position === Infinity) {
+        const taggedRank = tagged && rankOf(tagged[floor], code).rank;
+        misses.push({ floor, code, reason, rank: rank ?? 'NA', taggedRank: taggedRank ?? 'NA' });
       }
-      return [{ floor, surface, first: index === 0, position: position || Infinity }];
+      return [{ floor, surface, index, position, rank, source, gap: !!note?.trim() }];
     });
   });
 
-  function measure(subset: typeof rows) {
-    const floors = new Map<number, number[]>();
-    for (const { floor, position } of subset) {
-      const positions = floors.get(floor) ?? [];
-      positions.push(position);
-      floors.set(floor, positions);
-    }
-    const positions = [...floors.values()];
-    const hit = (k: number) => ratio(subset.filter(r => r.position <= k).length, subset.length);
-    // 首要纪要只认评审原始 core[0]；若被固定或不属本组，不以其他行递补。
-    const first = subset.filter(r => r.first);
+  const hit = (subset: typeof rows, k: number) => ratio(subset.filter(r => r.position <= k).length, subset.length);
+  function coverage(subset: typeof rows) {
+    const floors = new Set(subset.map(r => r.floor)).size;
+    const missed = new Set(subset.filter(r => r.position > 20).map(r => r.floor)).size;
+    return { rows: subset.length, floors, top5: hit(subset, 5), top10: hit(subset, 10), top20: hit(subset, 20),
+      allTop20: ratio(floors - missed, floors) };
+  }
+  function primary(subset: typeof rows) {
+    // 只认评审原始次序；若被固定或不属本组，不以其他行递补。
+    const first = subset.filter(r => r.index === 0);
+    const ranks = first.flatMap(r => r.rank === null ? [] : [r.rank]);
     return {
-      rows: subset.length, floors: floors.size, top5: hit(5), top10: hit(10), top20: hit(20),
-      mrr: ratio(positions.reduce((sum, p) => sum + 1 / Math.min(...p), 0), floors.size),
-      allTop20: ratio(positions.filter(p => Math.max(...p) <= 20).length, floors.size),
-      firstFloors: first.length, firstTop20: ratio(first.filter(r => r.position <= 20).length, first.length),
+      firstFloors: first.length, firstTop5: hit(first, 5), firstTop10: hit(first, 10), firstTop20: hit(first, 20),
+      firstMeanRank: ratio(ranks.reduce((sum, rank) => sum + rank, 0), ranks.length), firstRankNA: first.length - ranks.length,
+      firstThree: coverage(subset.filter(r => r.index < 3)),
     };
+  }
+  function measure(subset: typeof rows) {
+    const best = new Map<number, number>();
+    for (const { floor, position } of subset) best.set(floor, Math.min(best.get(floor) ?? Infinity, position));
+    const mrr = ratio([...best.values()].reduce((sum, position) => sum + 1 / position, 0), best.size);
+    return { ...coverage(subset), mrr, ...primary(subset) };
   }
   function breakdown(subset: typeof rows) {
     return { overall: measure(subset), groups: Object.fromEntries(['旧事', '远期', '补足'].map(group =>
       [group, measure(subset.filter(row => groups[row.floor] === group))])) };
   }
+  const sources = Object.fromEntries([...new Set(reviews.map(r => r.source))].map(source => {
+    const batch = reviews.filter(r => r.source === source);
+    const meanCore = ratio(batch.reduce((n, r) => n + r.core.length, 0), batch.length);
+    return [source, { floors: batch.length, meanCore, ...primary(rows.filter(r => r.source === source)) }];
+  }));
+  const gaps = { 表内缺行: primary(rows.filter(r => r.gap)), 无缺行: primary(rows.filter(r => !r.gap)) };
   return { ...breakdown(rows), surface: {
     字面线索: breakdown(rows.filter(r => r.surface)), 需要推理: breakdown(rows.filter(r => !r.surface)),
-  }, recentFixed, misses };
+  }, gaps, sources, recentFixed, misses };
+}
+
+function agreement(reviews: Judgment[], checks: Judgment[]) {
+  const byFloor = new Map(reviews.map(r => [r.floor, r.core.map(c => c.code)]));
+  let same = 0, checkInReview = 0, reviewInCheck = 0, jaccard = 0;
+  for (const { floor, core } of checks) {
+    const review = byFloor.get(floor);
+    const check = core.map(c => c.code);
+    if (!review?.length || !check.length) throw Error(`${floor} 楼缺少评审或复核核心纪要`);
+    if (review[0] === check[0]) same++;
+    if (review.includes(check[0])) checkInReview++;
+    if (check.includes(review[0])) reviewInCheck++;
+    const a = new Set(review.slice(0, 3)), b = new Set(check.slice(0, 3));
+    jaccard += [...a].filter(code => b.has(code)).length / new Set([...a, ...b]).size;
+  }
+  const floors = checks.length;
+  return { floors, sameFirst: ratio(same, floors), checkFirstInReview: ratio(checkInReview, floors),
+    reviewFirstInCheck: ratio(reviewInCheck, floors), firstThreeJaccard: ratio(jaccard, floors) };
 }
 
 function core() {
-  const files = readdirSync(judge).filter(name => /^core-.*\.json$/.test(name)).sort();
-  const reviews: Judgment[] = files.flatMap(name => JSON.parse(readFileSync(new URL(name, judge), 'utf8')));
+  const files: string[] = readdirSync(judge).filter(name => /^core-.*\.json$/.test(name)).sort();
+  const reviews: SourcedJudgment[] = files.flatMap(name => {
+    const source = name.replace(/^core-(?:batch-)?/, '').replace(/\.json$/, '');
+    const batch: Judgment[] = JSON.parse(readFileSync(new URL(name, judge), 'utf8'));
+    return batch.map(r => ({ ...r, source }));
+  });
   if (!reviews.length) throw Error('judge/core-*.json 中没有评审记录');
   const seen = new Set<number>();
   for (const { floor, core } of reviews) {
@@ -454,9 +493,16 @@ function core() {
   const groups: Record<number, string> = read('groups');
   const rankings: Record<string, Rankings> = JSON.parse(readFileSync(rankingsFile, 'utf8'));
   const scores = Object.fromEntries(Object.entries(rankings).map(([name, group]) =>
-    [name, scoreCore(reviews, group, groups)]));
-  writeFileSync(new URL('scores.json', judge), JSON.stringify(scores, null, 2));
-  for (const [name, score] of Object.entries(scores)) console.log(name, score.overall);
+    [name, scoreCore(reviews, group, groups, rankings.tagged)]));
+  const xcheck = new URL('xcheck-1.json', judge);
+  const consistency = existsSync(xcheck) ? agreement(reviews, JSON.parse(readFileSync(xcheck, 'utf8'))) : undefined;
+  writeFileSync(new URL('scores.json', judge), JSON.stringify({ ...scores, agreement: consistency }, null, 2));
+  for (const [name, score] of Object.entries(scores)) {
+    const { firstTop5, firstTop10, firstTop20, firstMeanRank, firstRankNA, firstThree, mrr } = score.overall;
+    console.log(name, JSON.stringify({ firstTop5, firstTop10, firstTop20, firstMeanRank, firstRankNA, firstThree,
+      mrr, recentFixed: score.recentFixed.length }));
+  }
+  if (consistency) console.log('agreement', JSON.stringify(consistency));
 }
 
 function baseline() {
