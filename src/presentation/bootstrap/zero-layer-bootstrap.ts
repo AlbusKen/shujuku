@@ -16,6 +16,10 @@ import {
   type ZeroLayerInputTransform_ACU,
   type ZeroLayerInputTransformContext_ACU,
 } from './zero-layer-input';
+import {
+  registerZeroLayerPromptInputTransform_ACU,
+  type ZeroLayerPromptInputTransform_ACU,
+} from '../../service/zero-layer/prompt-input-transform';
 import { captureZeroLayerCarrier_ACU, assertZeroLayerCarrier_ACU, readZeroLayerCarrier_ACU,
   hasZeroLayerCarrierField_ACU } from '../../service/zero-layer/carrier-context';
 import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEnableGuard_ACU } from '../../service/zero-layer/model';
@@ -99,6 +103,13 @@ export function registerZeroLayerInputTransformForPage_ACU(
     const idx = inputTransforms_ACU.indexOf(entry);
     if (idx >= 0) inputTransforms_ACU.splice(idx, 1);
   };
+}
+
+/** 注册零层发模前用户输入投影器（只影响发给 LLM 的消息，不改持久化原文）；返回幂等注销函数。 */
+export function registerZeroLayerPromptInputTransformForPage_ACU(
+  fn: ZeroLayerPromptInputTransform_ACU,
+): () => void {
+  return registerZeroLayerPromptInputTransform_ACU(fn);
 }
 
 /** 展示失败保留已发布数据；重同步只回读，不重新生成或重载 shell。 */

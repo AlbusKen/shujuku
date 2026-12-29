@@ -18,6 +18,7 @@ import type { ZeroLayerBranchCommand_ACU } from './branch-command';
 import type { ZeroLayerExitSelection_ACU } from './exit-model';
 import { notifyZeroLayerViewPreview_ACU } from './view-preview';
 import { buildZeroLayerWorldInfoScanText_ACU, readZeroLayerWorldInfoScanRounds_ACU } from './world-info-scan';
+import { projectZeroLayerPromptInput_ACU } from './prompt-input-transform';
 import { resolveCurrentChatFillMode_ACU } from '../fill-mode/fill-mode-chat-record';
 import { resolveFillPlan_ACU } from '../fill-mode/fill-mode-resolver';
 import { buildZeroLayerHybridAlgoRecallInjection_ACU } from '../hybrid-algo-recall/runtime';
@@ -310,9 +311,15 @@ export class ZeroLayerSession_ACU {
     const depthPrompts = turnPrompts
       ? structuredClone(turnPrompts.filter(item => item.position === 'depth'))
       : [];
+    const projectedTurnInput = projectZeroLayerPromptInput_ACU(turn.input, {
+      sessionId: envelope.sessionId,
+      branchId: turn.branchId,
+      turnId: turn.turnId,
+      phase: 'current',
+    });
     const hybridAlgoPromptContext = dbAssist?.hybridRecall === false
       ? {}
-      : this.buildHybridAlgoPromptContext(allTablesJson, history, turn.input);
+      : this.buildHybridAlgoPromptContext(allTablesJson, history, projectedTurnInput);
     const active: ActiveTurn_ACU = {
       context, envelope, turnId, attemptId, controller: new AbortController(),
       marker: `ACU_ZERO_LAYER_${attemptId.replace(/-/g, '')}`,
@@ -332,7 +339,13 @@ export class ZeroLayerSession_ACU {
 
   private preparedInvocation(active: ActiveTurn_ACU): ZeroLayerPreparedInvocation_ACU {
     const turn = active.envelope.turns.find(item => item.turnId === active.turnId)!;
-    return { quietPrompt: `${active.marker}_BEGIN\n${turn.input}\n${active.marker}_END`, signal: active.controller.signal,
+    const promptInput = projectZeroLayerPromptInput_ACU(turn.input, {
+      sessionId: active.envelope.sessionId,
+      branchId: turn.branchId,
+      turnId: turn.turnId,
+      phase: 'current',
+    });
+    return { quietPrompt: `${active.marker}_BEGIN\n${promptInput}\n${active.marker}_END`, signal: active.controller.signal,
       logicalRef: { sessionId: active.envelope.sessionId, branchId: turn.branchId,
         turnId: turn.turnId, attemptId: turn.attemptId, floorId: turn.assistantFloor.floorId },
       worldInfoScanText: buildZeroLayerWorldInfoScanText_ACU(active.envelope, readZeroLayerWorldInfoScanRounds_ACU()),
@@ -397,9 +410,14 @@ export class ZeroLayerSession_ACU {
       const depthPrompts = options?.turnPrompts
         ? structuredClone(options.turnPrompts.filter(item => item.position === 'depth'))
         : [];
+      const projectedCaptureInput = projectZeroLayerPromptInput_ACU(input, {
+        sessionId: envelope.sessionId,
+        branchId: envelope.activeBranchId,
+        phase: 'current',
+      });
       const hybridAlgoPromptContext = options?.dbAssist?.hybridRecall === false
         ? {}
-        : this.buildHybridAlgoPromptContext(allTablesJson, history, input);
+        : this.buildHybridAlgoPromptContext(allTablesJson, history, projectedCaptureInput);
       const attemptId = crypto.randomUUID();
       const capture: ConcurrentCapture_ACU = {
         context,
@@ -426,7 +444,7 @@ export class ZeroLayerSession_ACU {
       };
       this.captureLease = capture;
       return {
-        quietPrompt: `${capture.marker}_BEGIN\n${input}\n${capture.marker}_END`,
+        quietPrompt: `${capture.marker}_BEGIN\n${projectedCaptureInput}\n${capture.marker}_END`,
         signal: capture.controller.signal,
         worldInfoScanText: buildZeroLayerWorldInfoScanText_ACU(envelope, readZeroLayerWorldInfoScanRounds_ACU()),
         sessionId: envelope.sessionId,
@@ -579,9 +597,20 @@ export class ZeroLayerSession_ACU {
       if (prefix.trim()) replacement.push({ ...message, content: prefix });
       const logicalMessages: unknown[] = [];
       for (const turn of getPublishedZeroLayerPath_ACU(capture.envelope)) {
-        logicalMessages.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
+        const histInput = projectZeroLayerPromptInput_ACU(turn.input, {
+          sessionId: capture.envelope.sessionId,
+          branchId: turn.branchId,
+          turnId: turn.turnId,
+          phase: 'history',
+        });
+        logicalMessages.push({ role: 'user', content: histInput }, { role: 'assistant', content: turn.body });
       }
-      const turnUserMessage = { role: 'user', content: capture.input + capture.inputSuffix };
+      const currentCaptureInput = projectZeroLayerPromptInput_ACU(capture.input, {
+        sessionId: capture.envelope.sessionId,
+        branchId: capture.envelope.activeBranchId,
+        phase: 'current',
+      });
+      const turnUserMessage = { role: 'user', content: currentCaptureInput + capture.inputSuffix };
       logicalMessages.push(turnUserMessage);
       replacement.push(...applyZeroLayerDepthPrompts_ACU(logicalMessages, capture.depthPrompts));
       if (suffix.trim()) replacement.push({ ...message, content: suffix });
@@ -615,12 +644,24 @@ export class ZeroLayerSession_ACU {
     if (prefix.trim()) replacement.push({ ...message, content: prefix });
     const logicalMessages: unknown[] = [];
     for (const turn of getPublishedZeroLayerPath_ACU(active.envelope)) {
-      logicalMessages.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
+      const histInput = projectZeroLayerPromptInput_ACU(turn.input, {
+        sessionId: active.envelope.sessionId,
+        branchId: turn.branchId,
+        turnId: turn.turnId,
+        phase: 'history',
+      });
+      logicalMessages.push({ role: 'user', content: histInput }, { role: 'assistant', content: turn.body });
     }
     const turn = active.envelope.turns.find(item => item.turnId === active.turnId)!;
     if (!turn.plotCandidate) throw new ZeroLayerError_ACU('effects-pending', '正文装配缺少已确认的剧情候选。');
     if (turn.plotCandidate.finalMessage) logicalMessages.push({ role: 'system', content: turn.plotCandidate.finalMessage });
-    const turnUserMessage = { role: 'user', content: turn.input + active.inputSuffix };
+    const currentTurnInput = projectZeroLayerPromptInput_ACU(turn.input, {
+      sessionId: active.envelope.sessionId,
+      branchId: turn.branchId,
+      turnId: turn.turnId,
+      phase: 'current',
+    });
+    const turnUserMessage = { role: 'user', content: currentTurnInput + active.inputSuffix };
     logicalMessages.push(turnUserMessage);
     replacement.push(...applyZeroLayerDepthPrompts_ACU(logicalMessages, active.depthPrompts));
     if (suffix.trim()) replacement.push({ ...message, content: suffix });
