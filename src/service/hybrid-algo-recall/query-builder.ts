@@ -1,6 +1,7 @@
 import {
   matchPoolConcepts_ACU,
   matchPoolEntities_ACU,
+  normalizeSurface_ACU,
   tokenizeTextForBm25_ACU,
 } from './tokenizer';
 import type {
@@ -133,7 +134,14 @@ export function buildHybridAlgoQuery_ACU(
       for (let j = 0; j < paragraphs.length; j++) {
         const text = paragraphs[j];
         const position = 0.5 + 0.5 * ((j + 1) / paragraphs.length);
-        for (const { entityId } of matchPoolEntities_ACU(text, pool)) {
+        const matches = matchPoolEntities_ACU(text, pool);
+        // 匹配区间基于归一化文本。用空格隔开非实体片段，禁止跨实体生成 n-gram。
+        const normalized = matches.length ? normalizeSurface_ACU(text) : text;
+        let cursor = 0;
+        let masked = '';
+        for (const { entityId, start, end } of matches) {
+          masked += normalized.slice(cursor, start) + ' ';
+          cursor = end;
           const count = (entityCounts.get(entityId) ?? 0) + 1;
           entityCounts.set(entityId, count);
           const prominence = (0.6 + 0.4 * position) * (1 + 0.1 * Math.log(count));
@@ -142,7 +150,7 @@ export function buildHybridAlgoQuery_ACU(
         for (const conceptId of matchPoolConcepts_ACU(text, pool).keys()) {
           mergeWeightMax_ACU(conceptWeights, conceptId, turnWeight * 0.3 * position);
         }
-        for (const token of tokenizeTextForBm25_ACU(text, pool, { excludeEntitySpans: true })) {
+        for (const token of tokenizeTextForBm25_ACU(masked + normalized.slice(cursor))) {
           if (bm25TermWeights.get(token) === 1) continue;
           const prior = terms.get(token);
           if (!prior) terms.set(token, { df: 1, last: j });

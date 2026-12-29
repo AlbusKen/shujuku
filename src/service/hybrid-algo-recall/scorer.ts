@@ -79,21 +79,12 @@ const SALIENCE_PRIOR_WEIGHTS_ACU: Record<ChronicleSalienceLevel_ACU, number> = {
 };
 
 interface PrecomputedRowIndex_ACU {
-  docIndex: number;
   row: ExtractedChronicleRow_ACU;
   meta: ChronicleRecallMeta_ACU;
   entityStrengths: Map<string, number>;
   conceptStrengths: Map<string, number>;
   /** 核心概念向量（基础主题槽 + 复现 df>=2 动态概念）的平方 L2 范数；一次性 df<=1 细概念不拉爆分母 */
   coreConceptNormSq: number;
-  tagsFieldTf: Map<string, number>;
-  tagsFieldLen: number;
-  summaryFieldTf: Map<string, number>;
-  summaryFieldLen: number;
-  dialogueFieldTf: Map<string, number>;
-  dialogueFieldLen: number;
-  chronicleFieldTf: Map<string, number>;
-  chronicleFieldLen: number;
   summaryBigrams: Set<string>;
   rareCharWeights: Map<string, number>;
   /** D6：未闭合伏笔预提取的实体 ID 与词条（热查询 O(1) 判定是否与当前查询相关） */
@@ -101,16 +92,16 @@ interface PrecomputedRowIndex_ACU {
   hookTerms: string[];
 }
 
+interface Bm25Term_ACU {
+  idf: number;
+  postings: Array<{ docIndex: number; tf: number }>;
+}
+
 interface PrecomputedCorpusIndex_ACU {
   fingerprint: string;
   docCount: number;
   maxRowOrder: number;
-  avgTagsLen: number;
-  avgSummaryLen: number;
-  avgDialogueLen: number;
-  avgChronicleLen: number;
-  bm25Idf: Map<string, number>;
-  bm25Df: Map<string, number>;
+  bm25TermIndex: Map<string, Bm25Term_ACU>;
   rareCharIdf: Map<string, number>;
   rows: PrecomputedRowIndex_ACU[];
   docByRowId: Map<string, PrecomputedRowIndex_ACU>;
@@ -131,15 +122,6 @@ function computeEffectiveConceptScale_ACU(
   // D7：超线性 IDF 缩放，压低覆盖面过大的基础槽，突出稀有主题与动态概念
   const scaledIdf = Math.min(2.6, Math.pow(Math.max(0.05, idf), 1.25));
   return conf * scaledIdf;
-}
-
-function buildTokenFreqMap_ACU(tokens: string[]): Map<string, number> {
-  const map = new Map<string, number>();
-  for (let i = 0; i < tokens.length; i += 1) {
-    const token = tokens[i];
-    map.set(token, (map.get(token) || 0) + 1);
-  }
-  return map;
 }
 
 function extractUniqueCjkChars_ACU(text: string): Set<string> {
@@ -174,7 +156,7 @@ function getOrBuildCorpusIndex_ACU(
   let totalSummaryLen = 0;
   let totalDialogueLen = 0;
   let totalChronicleLen = 0;
-  const termDf = new Map<string, number>();
+  const fieldTokens: string[][][] = [];
   const charDf = new Map<string, number>();
   const rowCharInfo: Array<{ primary: Set<string>; secondary: Set<string> }> = [];
   const indexedRows: PrecomputedRowIndex_ACU[] = [];
@@ -269,24 +251,11 @@ function getOrBuildCorpusIndex_ACU(
     const dialogueTokens = tokenizeTextForBm25_ACU(row.keyDialogue, pool);
     const chronicleTokens = tokenizeTextForBm25_ACU(row.chronicleText, pool);
 
-    const tagsFieldTf = buildTokenFreqMap_ACU(tagsTokens);
-    const summaryFieldTf = buildTokenFreqMap_ACU(summaryTokens);
-    const dialogueFieldTf = buildTokenFreqMap_ACU(dialogueTokens);
-    const chronicleFieldTf = buildTokenFreqMap_ACU(chronicleTokens);
-
+    fieldTokens.push([tagsTokens, summaryTokens, dialogueTokens, chronicleTokens]);
     totalTagsLen += tagsTokens.length;
     totalSummaryLen += summaryTokens.length;
     totalDialogueLen += dialogueTokens.length;
     totalChronicleLen += chronicleTokens.length;
-
-    const seenCoreTerms = new Set<string>();
-    for (const t of tagsFieldTf.keys()) seenCoreTerms.add(t);
-    for (const t of summaryFieldTf.keys()) seenCoreTerms.add(t);
-    for (const t of dialogueFieldTf.keys()) seenCoreTerms.add(t);
-    for (const t of chronicleFieldTf.keys()) seenCoreTerms.add(t);
-    for (const t of seenCoreTerms) {
-      termDf.set(t, (termDf.get(t) || 0) + 1);
-    }
 
     const primaryCharText = [
       row.location,
@@ -319,20 +288,11 @@ function getOrBuildCorpusIndex_ACU(
 
     const mmrSource = row.summary || row.chronicleText.slice(0, 80);
     indexedRows.push({
-      docIndex: i,
       row,
       meta,
       entityStrengths,
       conceptStrengths,
       coreConceptNormSq: coreNormSq,
-      tagsFieldTf,
-      tagsFieldLen: tagsTokens.length,
-      summaryFieldTf,
-      summaryFieldLen: summaryTokens.length,
-      dialogueFieldTf,
-      dialogueFieldLen: dialogueTokens.length,
-      chronicleFieldTf,
-      chronicleFieldLen: chronicleTokens.length,
       summaryBigrams: extractBigramSet_ACU(mmrSource),
       rareCharWeights: new Map<string, number>(),
       hookEntityIds,
@@ -340,13 +300,40 @@ function getOrBuildCorpusIndex_ACU(
     });
   }
 
-  // 语料统计短语加权（轻量正向 PMI 短语增强，缓存构建期一次完成）
-  const bm25Idf = new Map<string, number>();
-  const bm25Df = new Map<string, number>();
+  // 建索引时按标签、概要、对话、正文的既有顺序累加字段 TF，每个词每行仅一条倒排记录。
   const n = Math.max(1, docCount);
+  const avgLengths = [totalTagsLen, totalSummaryLen, totalDialogueLen, totalChronicleLen].map(
+    (len) => Math.max(1, len / n),
+  );
+  const fields = ['tagsAndEntities', 'summary', 'keyDialogue', 'chronicleText'] as const;
+  const bm25TermIndex = new Map<string, Bm25Term_ACU>();
+  const frequencies = new Map<string, number>();
+  for (let i = 0; i < fieldTokens.length; i += 1) {
+    for (let f = 0; f < fields.length; f += 1) {
+      const field = fields[f];
+      const tokens = fieldTokens[i][f];
+      const b = BM25F_FIELD_B_ACU[field];
+      const norm = 1 - b + b * (tokens.length / avgLengths[f]);
+      frequencies.clear();
+      for (const token of tokens) frequencies.set(token, (frequencies.get(token) ?? 0) + 1);
+      for (const [term, count] of frequencies) {
+        let entry = bm25TermIndex.get(term);
+        if (!entry) {
+          entry = { idf: 0, postings: [] };
+          bm25TermIndex.set(term, entry);
+        }
+        const tf = BM25F_FIELD_WEIGHTS_ACU[field] * (count / norm);
+        const last = entry.postings[entry.postings.length - 1];
+        if (last?.docIndex === i) last.tf += tf;
+        else entry.postings.push({ docIndex: i, tf });
+      }
+    }
+  }
+
+  // 语料统计短语加权（轻量正向 PMI 短语增强，缓存构建期一次完成）
   const maxPmiPhraseDf = Math.max(2, Math.floor(docCount * 0.4));
-  for (const [term, df] of termDf) {
-    bm25Df.set(term, df);
+  for (const [term, entry] of bm25TermIndex) {
+    const df = entry.postings.length;
     let idf = Math.log(1 + (n - df + 0.5) / (df + 0.5));
     if (docCount >= 8 && df >= 2 && df <= maxPmiPhraseDf && !term.startsWith('ent:')) {
       const len = term.length;
@@ -376,7 +363,7 @@ function getOrBuildCorpusIndex_ACU(
         }
       }
     }
-    bm25Idf.set(term, idf);
+    entry.idf = idf;
   }
 
   // 语料统计派生高 IDF 稀有汉字语素表（零硬编码字典、纯语料 DF/IDF 门控）
@@ -413,12 +400,7 @@ function getOrBuildCorpusIndex_ACU(
     fingerprint: pool.fingerprint,
     docCount,
     maxRowOrder,
-    avgTagsLen: docCount > 0 ? Math.max(1, totalTagsLen / docCount) : 1,
-    avgSummaryLen: docCount > 0 ? Math.max(1, totalSummaryLen / docCount) : 1,
-    avgDialogueLen: docCount > 0 ? Math.max(1, totalDialogueLen / docCount) : 1,
-    avgChronicleLen: docCount > 0 ? Math.max(1, totalChronicleLen / docCount) : 1,
-    bm25Idf,
-    bm25Df,
+    bm25TermIndex,
     rareCharIdf,
     rows: indexedRows,
     docByRowId,
@@ -689,18 +671,17 @@ export function scoreAndSelectChronicleRows_ACU(params: {
   const maxCorpusIdf = Math.log(1 + (corpusDocCount - 0.5) / 1.5);
   let activeIdfMass = 0;
   let expectedBgBm25 = 0;
-  const activeBm25QueryTerms: Array<{
-    term: string;
-    wqIdf: number;
-    isDirect: boolean;
-    isShortCjkBigram: boolean;
-  }> = [];
+  // 按原查询词序累加到命中行，保持浮点求和次序和直接命中判定不变。
+  const rawBm25ByDoc = new Float64Array(corpusDocCount);
+  const directHits = new Uint32Array(corpusDocCount);
+  const strongHits = new Uint8Array(corpusDocCount);
   if (active.bm25) {
     for (const [term, wq] of query.bm25TermWeights) {
       if (skipEntityTokensInBm25 && term.startsWith('ent:')) continue;
-      const idf = corpusIndex.bm25Idf.get(term);
-      if (idf !== undefined && idf > 0) {
-        const df = corpusIndex.bm25Df.get(term) ?? 1;
+      const entry = corpusIndex.bm25TermIndex.get(term);
+      if (entry && entry.idf > 0) {
+        const { idf, postings } = entry;
+        const df = postings.length;
         const dfRatio = df / corpusDocCount;
         let specificityFactor = 1.0;
         if (
@@ -722,7 +703,13 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         expectedBgBm25 += wqIdf * dfRatio * 1.55;
         const isDirect = wq >= 0.8;
         const isShortCjkBigram = term.length === 2 && !/[a-z0-9]/i.test(term);
-        activeBm25QueryTerms.push({ term, wqIdf, isDirect, isShortCjkBigram });
+        for (const { docIndex, tf } of postings) {
+          rawBm25ByDoc[docIndex] += wqIdf * ((tf * (BM25F_K1_ACU + 1)) / (tf + BM25F_K1_ACU));
+          if (isDirect) {
+            directHits[docIndex] += 1;
+            if (!isShortCjkBigram) strongHits[docIndex] = 1;
+          }
+        }
       }
     }
   }
@@ -807,52 +794,9 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     // 信号 2：去单字噪声多字段 BM25F 分 S_bm25 ∈ [0, 1]
     // -----------------------------------------------------------------------
     let bm25Score = 0;
-    let rawBm25 = 0;
-    let matchedDirectBm25Count = 0;
-    let matchedDirectStrongTerm = false;
-    if (active.bm25 && activeBm25QueryTerms.length > 0) {
-      const tagsNorm =
-        1 -
-        BM25F_FIELD_B_ACU.tagsAndEntities +
-        BM25F_FIELD_B_ACU.tagsAndEntities * (doc.tagsFieldLen / corpusIndex.avgTagsLen);
-      const summaryNorm =
-        1 -
-        BM25F_FIELD_B_ACU.summary +
-        BM25F_FIELD_B_ACU.summary * (doc.summaryFieldLen / corpusIndex.avgSummaryLen);
-      const dialogueNorm =
-        1 -
-        BM25F_FIELD_B_ACU.keyDialogue +
-        BM25F_FIELD_B_ACU.keyDialogue * (doc.dialogueFieldLen / corpusIndex.avgDialogueLen);
-      const chronicleNorm =
-        1 -
-        BM25F_FIELD_B_ACU.chronicleText +
-        BM25F_FIELD_B_ACU.chronicleText * (doc.chronicleFieldLen / corpusIndex.avgChronicleLen);
-
-      for (let tIdx = 0; tIdx < activeBm25QueryTerms.length; tIdx += 1) {
-        const qTerm = activeBm25QueryTerms[tIdx];
-        const term = qTerm.term;
-        const tfTags = doc.tagsFieldTf.get(term) || 0;
-        const tfSum = doc.summaryFieldTf.get(term) || 0;
-        const tfDlg = doc.dialogueFieldTf.get(term) || 0;
-        const tfChr = doc.chronicleFieldTf.get(term) || 0;
-        if (tfTags === 0 && tfSum === 0 && tfDlg === 0 && tfChr === 0) continue;
-
-        if (qTerm.isDirect) {
-          matchedDirectBm25Count += 1;
-          if (!qTerm.isShortCjkBigram) {
-            matchedDirectStrongTerm = true;
-          }
-        }
-
-        let pseudoTf = 0;
-        if (tfTags > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.tagsAndEntities * (tfTags / tagsNorm);
-        if (tfSum > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.summary * (tfSum / summaryNorm);
-        if (tfDlg > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.keyDialogue * (tfDlg / dialogueNorm);
-        if (tfChr > 0) pseudoTf += BM25F_FIELD_WEIGHTS_ACU.chronicleText * (tfChr / chronicleNorm);
-
-        rawBm25 += qTerm.wqIdf * ((pseudoTf * (BM25F_K1_ACU + 1)) / (pseudoTf + BM25F_K1_ACU));
-      }
-    }
+    let rawBm25 = rawBm25ByDoc[i];
+    const matchedDirectBm25Count = directHits[i];
+    const matchedDirectStrongTerm = strongHits[i];
 
     // -----------------------------------------------------------------------
     // 信号 3：主题概念槽相似度分 S_concept ∈ [0, 1]（D7：IDF 压低高覆盖基础槽）
