@@ -119,7 +119,7 @@ vi.mock('../../src/presentation/components/plot-editors', () => ({
 vi.mock('../../src/service/table/table-storage-strategy', () => ({
   switchStorageMode: mockSwitchStorageMode,
   pendingRuntimeReloadError_ACU: pendingError,
-  getCurrentProviderMode: vi.fn(() => 'native'),
+  getCurrentProviderMode: vi.fn(() => state.switchResult.activeMode),
 }));
 vi.mock('../../src/service/table/storage-mode', () => ({
   getCurrentStorageMode: vi.fn(() => state.storageMode),
@@ -144,6 +144,51 @@ describe('R2A 问题4：popup-bindings-status 存储模式切换', () => {
       failureCode: 'stale_load_discarded',
       error: '切换期间聊天连续变化，未能完成模式切换。',
     };
+  });
+
+  describe.each([['native', 'sqlite'], ['sqlite', 'native']] as const)('%s → %s 数据管理切换', (from, to) => {
+    beforeEach(() => {
+      state.storageMode = from;
+      state.switchResult.mode = to;
+      state.switchResult.activeMode = from;
+    });
+
+    it('未落盘时拦截，不修改设置和提示词', async () => {
+      const page = useStorageModeSwitch();
+      pendingError.mockReturnValueOnce('存在未落盘改动');
+      await page.setStorageMode(to);
+      expect(mockSaveSettings).not.toHaveBeenCalled();
+      expect(mockSwitchStorageMode).not.toHaveBeenCalled();
+      expect(page.storageMode.value).toBe(from);
+      expect(state.storageMode).toBe(from);
+      expect(state.charCardPrompt[0].content).toBe('我的提示词');
+      expect(mockShowToastr).toHaveBeenCalledWith('warning', '存在未落盘改动');
+    });
+
+    it.each(['拒切', '抛错'])('%s 时按实际 provider 恢复原模式，不得提示成功', async failure => {
+      const page = useStorageModeSwitch();
+      if (failure === '抛错') mockSwitchStorageMode.mockRejectedValueOnce(new Error('加载失败'));
+      await page.setStorageMode(to);
+      expect(mockSwitchStorageMode).toHaveBeenCalledWith(to);
+      expect(mockSaveSettings.mock.calls.map(call => call[0])).toEqual([to, from]);
+      expect(page.storageMode.value).toBe(from);
+      expect(state.storageMode).toBe(from);
+      expect(state.charCardPrompt[0].content).toBe('我的提示词');
+      expect(mockShowToastr).toHaveBeenCalledWith(failure === '抛错' ? 'error' : 'warning',
+        expect.stringContaining(from === 'native' ? '原生模式' : 'SQLite模式'));
+      expect(mockShowToastr.mock.calls.some(([kind]) => kind === 'success')).toBe(false);
+    });
+
+    it('异常发生时 provider 已切换，不得强退到旧模式', async () => {
+      const page = useStorageModeSwitch();
+      state.switchResult.activeMode = to;
+      mockSwitchStorageMode.mockRejectedValueOnce(new Error('加载失败'));
+      await page.setStorageMode(to);
+      expect(mockSaveSettings.mock.calls.map(call => call[0])).toEqual([to, to]);
+      expect(page.storageMode.value).toBe(to);
+      expect(state.storageMode).toBe(to);
+      expect(state.charCardPrompt[0].content).toBe('默认提示词');
+    });
   });
 
   it('switchStorageMode 返回 switched:false 时不得提示成功，且回滚设置与 radio 状态与运行时对齐', async () => {

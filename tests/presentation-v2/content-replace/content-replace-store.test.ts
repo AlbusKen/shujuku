@@ -35,37 +35,35 @@ function createSettings() {
   } as any;
 }
 
-async function setupStore() {
-  vi.resetModules();
-  const settings = createSettings();
-  const saveSettings = vi.fn(() => ({ saved: true, storageType: 'memory' }));
-  const performOptimization = vi.fn(async () => ({
+// 每个用例独立 Pinia 与设置对象，依赖只注册一次，避免重载模块图时沿用上一轮 mock。
+const fixture = vi.hoisted(() => ({
+  settings: {} as ReturnType<typeof createSettings>,
+  saveSettings: vi.fn(() => ({ saved: true, storageType: 'memory' })),
+  performOptimization: vi.fn(async () => ({
     success: true,
     optimizations: [{ original: '旧句子', optimized: '新句子', plan: '更顺' }],
     optimizedContent: '新句子',
     summary: '完成',
-  }));
-  const replaceChatMessage = vi.fn(async () => true);
-  const getOriginalContent = vi.fn(() => '旧句子');
-  const getLastOptimizedMessageIndex = vi.fn(() => 2);
+  })),
+  replaceChatMessage: vi.fn(async () => true),
+  getOriginalContent: vi.fn(() => '旧句子'),
+  getLastOptimizedMessageIndex: vi.fn(() => 2),
+}));
 
-  vi.doMock('../../../src/service/runtime/state-manager', () => ({
-    settings_ACU: settings,
-  }));
-  vi.doMock('../../../src/service/settings/settings-service', () => ({
-    saveSettings_ACU: saveSettings,
-  }));
-  vi.doMock('../../../src/service/optimization/content-optimization', () => ({
-    performContentOptimization_ACU: performOptimization,
-  }));
-  vi.doMock('../../../src/service/chat/chat-service', () => ({
-    getOriginalContent_ACU: getOriginalContent,
-    replaceChatMessage_ACU: replaceChatMessage,
-  }));
-  vi.doMock('../../../src/service/plot/plot-logic', () => ({
-    getLastOptimizedMessageIndex_ACU: getLastOptimizedMessageIndex,
-  }));
+vi.mock('../../../src/service/runtime/state-manager', () => ({
+  get settings_ACU() { return fixture.settings; },
+}));
+vi.mock('../../../src/service/settings/settings-service', () => ({ saveSettings_ACU: fixture.saveSettings }));
+vi.mock('../../../src/service/optimization/content-optimization', () => ({ performContentOptimization_ACU: fixture.performOptimization }));
+vi.mock('../../../src/service/chat/chat-service', () => ({
+  getOriginalContent_ACU: fixture.getOriginalContent,
+  replaceChatMessage_ACU: fixture.replaceChatMessage,
+}));
+vi.mock('../../../src/service/plot/plot-logic', () => ({ getLastOptimizedMessageIndex_ACU: fixture.getLastOptimizedMessageIndex }));
 
+async function setupStore() {
+  vi.clearAllMocks();
+  fixture.settings = createSettings();
   const pinia = await import('pinia');
   pinia.setActivePinia(pinia.createPinia());
   const mod = await import('../../../src/presentation-v2/stores/content-replace-store');
@@ -74,16 +72,7 @@ async function setupStore() {
   const toast = toastMod.useToastStore();
   store.refreshFromSettings();
 
-  return {
-    store,
-    settings,
-    saveSettings,
-    performOptimization,
-    replaceChatMessage,
-    getOriginalContent,
-    getLastOptimizedMessageIndex,
-    toast,
-  };
+  return { ...fixture, store, toast };
 }
 
 beforeEach(() => {

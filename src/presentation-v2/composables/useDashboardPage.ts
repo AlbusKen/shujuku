@@ -24,7 +24,7 @@ import { isVectorPipelineEnabledForCurrentChat_ACU } from "../../service/fill-mo
 import { getCurrentStorageMode } from "../../service/table/storage-mode";
 import { resolveTableHistoryStateFromChat_ACU } from "../../service/table/table-history";
 import { getCurrentTableDisplayData_ACU } from "../../service/settings/settings-readers";
-import { setAutoUpdateEnabled_ACU } from "../../service/settings/settings-write-service";
+import { ensurePromptTemplateEnabled_ACU, setAutoUpdateEnabled_ACU } from "../../service/settings/settings-write-service";
 import { getSortedSheetKeys_ACU } from "../../service/template/chat-scope";
 import { getActiveTemplatePresetMeta_ACU } from "../../service/template/template-preset-service";
 import { getCurrentFlightModeState_ACU } from "../../service/flight-mode/flight-mode-state";
@@ -167,18 +167,6 @@ function countAiMessages(): number {
 function hasActiveChatContext(chatFileIdentifier: string): boolean {
   const normalized = String(chatFileIdentifier || "").trim();
   return !!normalized && normalized !== "unknown_chat_init";
-}
-
-function ensurePromptTemplateEnabled(): void {
-  if (
-    !settings_ACU.promptTemplateSettings ||
-    typeof settings_ACU.promptTemplateSettings !== "object"
-  ) {
-    settings_ACU.promptTemplateSettings = {};
-  }
-  if (settings_ACU.promptTemplateSettings.enabled === true) return;
-  settings_ACU.promptTemplateSettings.enabled = true;
-  saveSettings_ACU();
 }
 
 function makeHealthItem(input: {
@@ -919,7 +907,7 @@ export function useDashboardPage(): DashboardPageState {
 
   async function refresh(): Promise<void> {
     refreshDevOptions();
-    ensurePromptTemplateEnabled();
+    ensurePromptTemplateEnabled_ACU();
     refreshTableDataSnapshot();
   }
 

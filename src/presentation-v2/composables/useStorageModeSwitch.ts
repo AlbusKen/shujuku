@@ -2,7 +2,7 @@ import { ref } from 'vue';
 import { getCurrentStorageMode } from '../../service/table/storage-mode';
 import { getCurrentProviderMode, pendingRuntimeReloadError_ACU, switchStorageMode } from '../../service/table/table-storage-strategy';
 import {
-  rollbackStorageMode_ACU, setStorageMode_ACU, snapshotSettingsFields_ACU, stripStorageModeFallback_ACU,
+  ensurePromptTemplateEnabled_ACU, rollbackStorageMode_ACU, setStorageMode_ACU, snapshotSettingsFields_ACU, stripStorageModeFallback_ACU,
 } from '../../service/settings/settings-write-service';
 import { logError_ACU } from '../../shared/utils';
 import type { StorageMode } from '../../shared/table-storage-provider';
@@ -84,6 +84,7 @@ export function useStorageModeSwitch() {
       rollback(`存储模式切换失败：${formatErrorDetail(detail)}`, "error");
       return;
     }
+    ensurePromptTemplateEnabled_ACU();
     refresh();
   }
 

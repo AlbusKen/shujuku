@@ -88,6 +88,19 @@ export function withSettingsWrite_ACU(
   return { ok: true, code: 'ok', changed: mutated, saveResult };
 }
 
+/** 进入仪表盘或成功切换存储后保持条件模板开启，拒切与回滚时不得补写。 */
+export function ensurePromptTemplateEnabled_ACU(): void {
+  if (
+    !settings_ACU.promptTemplateSettings ||
+    typeof settings_ACU.promptTemplateSettings !== 'object'
+  ) {
+    settings_ACU.promptTemplateSettings = {};
+  }
+  if (settings_ACU.promptTemplateSettings.enabled === true) return;
+  settings_ACU.promptTemplateSettings.enabled = true;
+  saveSettings_ACU();
+}
+
 // ═══ storage 字段簇 ═══
 
 /** 截断前去掉加载错误自带的回退说明，最终提示以实际实例为准。 */

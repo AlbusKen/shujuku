@@ -38,7 +38,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => {
   coreApisAreReady_ACU: true,
   currentChatFileIdentifier_ACU: 'chat-a',
   currentJsonTableData_ACU: null,
-  settings_ACU: { contentOptimizationSettings: {} },
+  settings_ACU: { contentOptimizationSettings: { enabled: false }, independentModules: { enabled: { contentReplace: true } } },
   isAutoUpdatingCard_ACU: false,
   wasStoppedByUser_ACU: false,
   getCurrentIsolationKey_ACU: () => '',
@@ -189,7 +189,7 @@ describe('handleContentOptimizationEvent_ACU 有界物化等待', () => {
 
     await handleContentOptimizationEvent_ACU('MESSAGE_RECEIVED', intent);
     await vi.advanceTimersByTimeAsync(500);
-    expect(m.evaluateNewMessageAction).toHaveBeenCalledExactlyOnceWith([user, ai], false, true, false, {}, 1);
+    expect(m.evaluateNewMessageAction).toHaveBeenCalledExactlyOnceWith([user, ai], false, true, false, { enabled: true }, 1);
     expect(m.executeContentOptimization).toHaveBeenCalledExactlyOnceWith(1);
     expect(generationGate_ACU.activeGenerations).toHaveLength(1);
     expect(m.logAutoFillSkip).not.toHaveBeenCalled();
@@ -300,7 +300,7 @@ describe('handleContentOptimizationEvent_ACU 有界物化等待', () => {
     expect(m.evaluateNewMessageAction).toHaveBeenCalledWith(
       [user, user, ai],
       false, true, false,
-      {},
+      { enabled: true },
       2,
     );
     expect(m.triggerAutomaticUpdateIfNeeded).not.toHaveBeenCalled();
@@ -381,7 +381,7 @@ describe('handleContentOptimizationEvent_ACU 有界物化等待', () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(m.triggerAutomaticUpdateIfNeeded).not.toHaveBeenCalled();
     expect(m.evaluateNewMessageAction).toHaveBeenLastCalledWith(
-      m.getChat(), false, true, false, {}, 1,
+      m.getChat(), false, true, false, { enabled: true }, 1,
     );
   });
 

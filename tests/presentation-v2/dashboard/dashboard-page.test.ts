@@ -1058,12 +1058,21 @@ describe("DashboardPage", () => {
       const button = document.querySelector<HTMLButtonElement>(`[data-module-id="${item.moduleId}"]`)!;
       const entry = () => document.querySelector(`[data-page-id="${item.id}"]`);
       expect(!!entry()).toBe(item.enabled);
+      expect(button.getAttribute('aria-checked')).toBe(String(item.enabled));
+      const saves = saveSettings.mock.calls.length;
       if (item.moduleId === 'agent') continue; // 关闭物理接管另测
       button.click(); await tick();
       expect(settings.independentModules.enabled[item.moduleId]).toBe(!item.enabled);
       expect(!!entry()).toBe(!item.enabled);
+      expect(button.getAttribute('aria-checked')).toBe(String(!item.enabled));
+      expect(saveSettings).toHaveBeenCalledTimes(saves + 1);
       button.click(); await tick();
       expect(!!entry()).toBe(item.enabled);
+      expect(button.getAttribute('aria-checked')).toBe(String(item.enabled));
+      expect(saveSettings).toHaveBeenCalledTimes(saves + 2);
+      expect(settings.independentModules.enabled[item.moduleId]).toBe(item.enabled);
+      expect(document.querySelector('[data-page-id="plot"]')).not.toBeNull();
+      expect(document.querySelector('[data-page-id="vector-index"]')).toBeNull();
     }
     expect(saveSettings).toHaveBeenCalled();
     document.querySelector<HTMLButtonElement>('[data-module-id="developer"]')!.click();
@@ -1332,8 +1341,9 @@ describe('DashboardPage 填表/追平落盘自动刷新', () => {
     return { settings, page, toast, setStorageModeCalls, save, pendingError, switchMode };
   }
 
-  it('R7 成功切换后只刷新模式，正文替换和开发选项不从旧字段回写', async () => {
+  it('R7 成功切换后刷新模式和条件模板，正文替换和开发选项不从旧字段回写', async () => {
     const { settings, page, switchMode } = await setupStorageSwitch();
+    settings.promptTemplateSettings.enabled = false;
     settings.independentModules = { enabled: { contentReplace: true, developer: true } };
     settings.contentOptimizationSettings = { enabled: false };
     switchMode.mockResolvedValueOnce({ switched: true, mode: 'sqlite', activeMode: 'sqlite', scopeChanged: false,

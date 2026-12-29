@@ -26,6 +26,7 @@ import { startRuntimePerformanceSpan_ACU } from '../../../shared/runtime-perform
 import { executeContentOptimization_ACU } from '../../components/optimization-ui';
 import { maybeLiftWorldbookSuppression_ACU } from '../../../service/runtime/helpers-remaining';
 
+import { isContentReplaceEnabledBySettings } from '../../../service/optimization/content-replace-gate';
 import { evaluateNewMessageAction_ACU, resolveGeneratedAiMessageIndex_ACU, type AutoFillIntent_ACU } from '../../../service/runtime/message-handler';
 import { logContentOptimizationSkip_ACU } from '../../../shared/trigger-diagnostics';
 import { buildTavernHelperCompat_ACU, formatHostCapabilities_ACU } from '../../../shared/host-compat/tavern-helper-compat';
@@ -364,7 +365,8 @@ import { buildTavernHelperCompat_ACU, formatHostCapabilities_ACU } from '../../.
           isAutoUpdatingCard_ACU,
           coreApisAreReady_ACU,
           wasStoppedByUser_ACU,
-          settings_ACU.contentOptimizationSettings,
+          // 向纯决策函数传入本轮有效开关，不读取或回写旧版 enabled。
+          { ...settings_ACU.contentOptimizationSettings, enabled: isContentReplaceEnabledBySettings() },
           resolvedMessageIndex,
       );
 

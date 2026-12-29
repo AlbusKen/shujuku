@@ -1138,15 +1138,11 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
               if (Object.prototype.hasOwnProperty.call(savedSettings, 'independentModules')) {
                   settings_ACU.independentModules = savedSettings.independentModules;
               } else {
-                  const plot = savedSettings.plotSettings;
-                  const control = plot?.agentWorldbookControl;
-                  const optimization = savedSettings.contentOptimizationSettings;
                   settings_ACU.independentModules = { enabled: {
-                      agent: control === 'agent' || control?.mode === 'agent' || plot?.agentWorldbookControlSnapshot?.active === true,
-                      continuation: savedSettings.continuationPageEnabled !== false, // 旧版缺省即开启
+                      // 卡级接管在加载设置后才异步读取；旧续写页开关也不限制宿主认领和 API 续跑。
+                      agent: true, continuation: true,
                       worldSimulation: savedSettings.worldSimulationPageEnabled === true,
-                      contentReplace: optimization?.enabledSwitchTouched === true
-                          ? optimization.enabledPreference === true : optimization?.enabled === true,
+                      contentReplace: savedSettings.contentOptimizationSettings?.enabled === true,
                       developer: readDevOption('developerOptionsEnabled'),
                       externalImport: true, sqlConsole: true, deskPet: true,
                   } };

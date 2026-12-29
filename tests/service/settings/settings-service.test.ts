@@ -960,14 +960,33 @@ describe('loadSettings_ACU', () => {
     }
   });
 
-  it('旧用户保留关闭的开关，纯入口开启，正文替换优先显式偏好', () => {
-    mockReadProfileSettings.mockReturnValue({ continuationPageEnabled: false,
-      contentOptimizationSettings: { enabled: false, enabledPreference: true, enabledSwitchTouched: true } });
+  it('无旧 Agent 字段时迁移保留卡级接管，旧续写页关闭也不截断宿主续跑', async () => {
+    const runtime = await import('../../../src/service/agent/agent-worldbook-runtime-state');
+    mockReadProfileSettings.mockReturnValue({ continuationPageEnabled: false });
     loadSettings_ACU();
     expect(mockSettings.independentModules.enabled).toEqual({
-      agent: false, continuation: false, developer: false, worldSimulation: false,
-      contentReplace: true, externalImport: true, deskPet: true, sqlConsole: true,
+      agent: true, continuation: true, developer: false, worldSimulation: false,
+      contentReplace: false, externalImport: true, deskPet: true, sqlConsole: true,
     });
+    expect(runtime.isAgentWorldbookRuntimeEnabled_ACU()).toBe(false);
+    try {
+      const card = { ...mockSettings.plotSettings.agentWorldbookControl, mode: 'agent', enabled: true };
+      expect(runtime.setLoadedAgentWorldbookControl_ACU(card, runtime.getAgentWorldbookRuntimeRevision_ACU())).toBe(true);
+      expect(runtime.isAgentWorldbookRuntimeEnabled_ACU()).toBe(true);
+      mockSettings.independentModules.enabled.agent = false;
+      expect(runtime.isAgentWorldbookRuntimeEnabled_ACU()).toBe(false);
+    } finally {
+      runtime.resetAgentWorldbookRuntime_ACU();
+    }
+  });
+
+  it.each([true, false])('旧正文替换实际启用值 %s 优先于冲突的页面偏好，不改变自动执行设置', enabled => {
+    mockReadProfileSettings.mockReturnValue({
+      contentOptimizationSettings: { enabled, enabledPreference: !enabled, enabledSwitchTouched: true, autoOptimize: false },
+    });
+    loadSettings_ACU();
+    expect(mockSettings.independentModules.enabled.contentReplace).toBe(enabled);
+    expect(mockSettings.contentOptimizationSettings.autoOptimize).toBe(false);
   });
 
   it('旧版手选书仅用作正文替换的独立初始值，不共享数组或覆盖已有选择', () => {
