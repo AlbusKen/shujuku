@@ -138,7 +138,7 @@ function distantScore(item: TianqiFloor_ACU) {
 }
 
 /** 固定口径抽样，不用历史召回结果筛题；分组是抽样代理，不是参照答案。 */
-export function sampleTianqi_ACU(floors: TianqiFloor_ACU[]) {
+export function sampleTianqi_ACU(floors: TianqiFloor_ACU[], groups?: Map<number, string>) {
   const candidates = floors.filter(item => item.$8 && item.floor !== 512 && rowCount(item) >= 20);
   const old = candidates.filter(item => /想起|记得|还记|回忆|往事|当年|当初|上次|那次|那天|说过|提过/.test(item.$8));
   const distant = candidates.filter(item => !old.includes(item) && rowCount(item) > 20)
@@ -151,6 +151,7 @@ export function sampleTianqi_ACU(floors: TianqiFloor_ACU[]) {
   const count = 80 - selected.size;
   for (let i = 0; i < count; i++) selected.add(late[Math.floor((i + 0.5) * late.length / count)]);
   const sample = [...selected].sort((a, b) => a.floor - b.floor);
+  if (groups) for (const item of sample) groups.set(item.floor, old.includes(item) ? '旧事' : distant.includes(item) ? '远期' : '补足');
   console.log(`旧事线索 ${old.length}，另选远期 ${distant.length}，按时间均匀补足 ${count}，合计 ${sample.length}，其中 ≥50 行 ${sample.filter(item => rowCount(item) >= 50).length}`);
   console.log('楼号:', sample.map(item => item.floor).join(','));
   return sample;
@@ -159,8 +160,13 @@ export function sampleTianqi_ACU(floors: TianqiFloor_ACU[]) {
 if (import.meta.main) {
   const path = process.argv[2];
   if (!path) throw new Error('请指定天启预报 jsonl 路径');
-  const sample = sampleTianqi_ACU(await replayTianqi_ACU(path));
+  const floors = await replayTianqi_ACU(path);
+  const groups = new Map<number, string>();
+  const sample = sampleTianqi_ACU(floors, groups);
   const dir = new URL('../../../.limcode/tmp/', import.meta.url);
   await mkdir(dir, { recursive: true });
   await writeFile(new URL('tianqi-sample.json', dir), JSON.stringify(sample, null, 2), 'utf8');
+  await writeFile(new URL('tianqi-groups.json', dir), JSON.stringify(Object.fromEntries(groups)));
+  const batch = floors[614].$5[SHEET].content.slice(1).map(row => ({ code: row[5], body: row[3] }));
+  await writeFile(new URL('tianqi-614.json', dir), JSON.stringify(batch));
 }

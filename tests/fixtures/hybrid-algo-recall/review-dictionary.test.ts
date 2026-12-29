@@ -6,6 +6,25 @@ const full = '实体:青铜钥匙(那把旧钥匙,铜钥匙)[物品][主],林婉
 const story = '老板娘拿那把旧钥匙（铜钥匙），试图打开第七号仓库的地下室铁门。';
 
 describe('阶段 0：扩展格式及快速填表', () => {
+  it('在解析处按原因计数，超限按条数而非字段计', () => {
+    const counts: Record<string, number> = {};
+    const themes = Array.from({ length: REVIEW_SECTION_LIMIT + 2 }, (_, i) => `词${i}`);
+    const tag = parseReviewTag(`实体:乙[人物]|锚点:甲,乙|剧情线:谜#坏|母题:${themes.join(',')}|校:2`, '甲', new Set(),
+      (reason, n = 1) => { counts[reason] = (counts[reason] ?? 0) + n; });
+    expect(tag?.anchors).toEqual(['甲']);
+    expect(counts).toEqual({ 实体没有证据: 1, 锚点不是原文子串: 1, 剧情线状态非法: 1, 超过上限: 2 });
+  });
+
+  it('维护拒绝逐条可核对，不改变返回值和词典', () => {
+    const rows = [{ code: 'AM0001', tag: parseFillTag('实体:甲,乙') }];
+    const rejected: string[] = [];
+    const result = maintainReviewDictionary(rows, '合并 甲 > 乙\n合并 乙 > 甲\n删除 甲',
+      (line, reason) => rejected.push(`${line}:${reason}`));
+    expect(result).toEqual({ accepted: 0, rejected: 3 });
+    expect(rejected).toEqual(['删除 甲:重复源', '合并 甲 > 乙:合并成环', '合并 乙 > 甲:合并成环']);
+    expect(formatTag(rows[0].tag!)).toBe('实体:甲,乙');
+  });
+
   it('解析八段、括号内的多个别名和多条线词并可按原格式写回', () => {
     const tag = parseReviewTag(full, story)!;
     expect(tag.entities[0]).toEqual({ canonical: '青铜钥匙', category: '物品', aliases: ['那把旧钥匙', '铜钥匙'], role: 'focal' });

@@ -194,28 +194,38 @@ function apply(command: Command, tags: ReviewTag[], dictionary: Dictionary) {
 }
 
 /** 先在原词典上判定整批指令，再原位改写行。每个源只保留首条有效指令；环上所有边都拒绝。 */
-export function maintainReviewDictionary(rows: readonly ReviewRow[], input: string) {
+export function maintainReviewDictionary(rows: readonly ReviewRow[], input: string,
+  reject?: (line: string, reason: string) => void,
+) {
   const dictionary = buildReviewDictionary(rows);
   const commands = new Map<string, Command>();
   const lines = input.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const newNames = new Set<string>();
+  const sources = new Map<string, string>();
   for (const line of lines) {
     const command = parseCommand(line, dictionary);
-    if (!command || commands.has(command.name)) continue;
+    if (!command) { reject?.(line, '指令格式或词典引用无效'); continue; }
+    if (commands.has(command.name)) { reject?.(line, '重复源'); continue; }
     if (command.op === '改名') {
-      if (newNames.has(command.to)) continue;
+      if (newNames.has(command.to)) { reject?.(line, '重名'); continue; }
       newNames.add(command.to);
     }
+    sources.set(command.name, line);
     commands.set(command.name, command);
   }
   const tags = rows.flatMap(row => row.tag ? [row.tag] : []);
   // 拓扑序保证先合并 A > B 再执行 B > C；环上节点不会入队。
   const incoming = new Map<string, number>();
   for (const cmd of commands.values()) {
-    if (cmd.op === '结线' && !tags.some(tag => tag.clues.has(cmd.name))) commands.delete(cmd.name);
+    if (cmd.op === '结线' && !tags.some(tag => tag.clues.has(cmd.name))) {
+      reject?.(sources.get(cmd.name)!, '没有可结线的行');
+      commands.delete(cmd.name);
+    }
     if (cmd.op !== '合并') continue;
-    if (commands.get(cmd.to)?.op === '删除') commands.delete(cmd.name);
-    else incoming.set(cmd.to, (incoming.get(cmd.to) ?? 0) + 1);
+    if (commands.get(cmd.to)?.op === '删除') {
+      reject?.(sources.get(cmd.name)!, '合并目标被删除');
+      commands.delete(cmd.name);
+    } else incoming.set(cmd.to, (incoming.get(cmd.to) ?? 0) + 1);
   }
   const ordered = [...commands.values()].filter(cmd => !incoming.has(cmd.name));
   for (const cmd of ordered) {
@@ -226,5 +236,6 @@ export function maintainReviewDictionary(rows: readonly ReviewRow[], input: stri
     if (!left && next) ordered.push(next);
   }
   for (const cmd of ordered) apply(cmd, tags, dictionary);
+  if (reject) for (const name of commands.keys()) if (incoming.get(name)) reject(sources.get(name)!, '合并成环');
   return { accepted: ordered.length, rejected: lines.length - ordered.length };
 }
