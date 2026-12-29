@@ -683,6 +683,8 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     weightedChannelWeights.concept +
     weightedChannelWeights.graph;
 
+  const hasDirectCurrentSignal =
+    maxQueryEntityWq >= 0.8 || maxQueryConceptWq >= 0.8 || query.hasCoreferenceCue;
   const isLongBm25Query = bm25QueryMass > 15;
   const maxCorpusIdf = Math.log(1 + (corpusDocCount - 0.5) / 1.5);
   let activeIdfMass = 0;
@@ -703,7 +705,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
         let specificityFactor = 1.0;
         if (
           corpusIndex.docCount >= 8 &&
-          query.recentScale >= 1.0 &&
+          hasDirectCurrentSignal &&
           wq >= 0.8 &&
           maxCorpusIdf > 0
         ) {
@@ -939,7 +941,7 @@ export function scoreAndSelectChronicleRows_ACU(params: {
     }
     if (rawBm25 > 0) {
       bm25Score = clamp01_ACU(rawBm25 / (rawBm25 + effectiveBm25Tau));
-      if (query.recentScale < 1.0 && !query.isLowInformationChitchat && !matchedDirectStrongTerm) {
+      if (!hasDirectCurrentSignal && !query.isLowInformationChitchat && !matchedDirectStrongTerm) {
         if (matchedDirectBm25Count === 1) {
           bm25Score = clamp01_ACU(bm25Score * 0.4);
         } else if (matchedDirectBm25Count === 0) {
