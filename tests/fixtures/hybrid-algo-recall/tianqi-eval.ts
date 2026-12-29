@@ -633,6 +633,49 @@ function offline() {
   saveRanking('bm25', bm25);
 }
 
+function scoreBroad(reviews: Judgment[], rankings: Rankings, layers: Layers) {
+  const dcg = (gains: number[]) => gains.slice(0, 20).reduce((s, g, i) => s + g / Math.log2(i + 2), 0);
+  const floors = reviews.map(({ floor, core, secondary }) => {
+    const { recentFixed, top20 } = rankings[floor] ?? { recentFixed: [], top20: [] };
+    // 重复编码只计一次，交集以核心增益为准。与 core 一样，排除不改变实际入选名次。
+    const gains = new Map(secondary.map(code => [code, 1]));
+    for (const { code } of core) gains.set(code, 2);
+    const counts = () => {
+      const primary = [...gains.values()].filter(g => g === 2).length;
+      return { core: primary, secondary: gains.size - primary, total: gains.size };
+    };
+    const before = counts();
+    for (const code of [...recentFixed, ...layers[floor]]) gains.delete(code);
+    const ideal = dcg([...gains.values()].sort((a, b) => b - a));
+    const ranked = top20.map(code => gains.get(code) ?? 0);
+    const hits = (k: number) => ranked.slice(0, k).filter(Boolean).length;
+    return { before, after: counts(), hits10: hits(10), hits20: hits(20), ndcg: ideal ? dcg(ranked) / ideal : 0 };
+  });
+
+  // 零相关楼保留在条数分布中；宏平均和 nDCG 只对有相关行的楼定义。
+  const eligible = floors.filter(f => f.after.total > 0);
+  const rows = eligible.reduce((sum, f) => sum + f.after.total, 0);
+  function recall(key: 'hits10' | 'hits20') {
+    const hits = eligible.reduce((sum, f) => sum + f[key], 0);
+    const macro = ratio(eligible.reduce((sum, f) => sum + f[key] / f.after.total, 0), eligible.length);
+    return { hits, macro, micro: ratio(hits, rows) };
+  }
+  function distribution(phase: 'before' | 'after') {
+    function stats(key: 'core' | 'secondary' | 'total') {
+      const values = floors.map(f => f[phase][key]).sort((a, b) => a - b);
+      const n = values.length;
+      const median = n ? (values[Math.floor((n - 1) / 2)] + values[Math.floor(n / 2)]) / 2 : null;
+      return { mean: ratio(values.reduce((sum, v) => sum + v, 0), n), median, max: values[n - 1] ?? null };
+    }
+    return { core: stats('core'), secondary: stats('secondary'), total: stats('total') };
+  }
+  return {
+    floors: eligible.length, rows, recall10: recall('hits10'), recall20: recall('hits20'),
+    ndcg20: ratio(eligible.reduce((sum, f) => sum + f.ndcg, 0), eligible.length),
+    distribution: { floors: floors.length, before: distribution('before'), after: distribution('after') },
+  };
+}
+
 function compare() {
   const reviews = loadReviews();
   const groups: Record<number, string> = read('groups');
@@ -649,8 +692,8 @@ function compare() {
   const files = readdirSync(rankingDir).filter(name => name.endsWith('.json')).sort();
   if (!files.length) throw Error('judge/rankings/ 下没有方案');
   const fmt = (n: number | null) => n == null ? '—' : n.toFixed(4);
-  console.log('|方案|分组|首条楼|@5|@10|@20|均名次|NA|前三@20|前三全中|MRR|固定+最新|最新排首条|失败|旧 @5/@10/@20/均名次/前三@20/全中/MRR|');
-  console.log('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|');
+  console.log('|方案|分组|首条楼|@5|@10|@20|均名次|NA|前三@20|前三全中|MRR|固定+最新|最新排首条|失败|旧 @5/@10/@20/均名次/前三@20/全中/MRR|广义@10宏/微|广义@20宏/微|nDCG@20|');
+  console.log('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|');
   const output = Object.fromEntries(files.map(file => {
     const name = file.slice(0, -5);
     const rankings: Rankings = JSON.parse(readFileSync(new URL(file, rankingDir), 'utf8'));
@@ -660,11 +703,14 @@ function compare() {
       const { firstFloors, firstTop5, firstTop10, firstTop20, firstMeanRank, firstRankNA, firstThree, mrr } = overall;
       const old = [previous.firstTop5, previous.firstTop10, previous.firstTop20, previous.firstMeanRank,
         previous.firstThree.top20, previous.firstThree.allTop20, previous.mrr].map(fmt).join('/');
+      const broad = scoreBroad(subset, rankings, layers);
+      const { recall10, recall20, ndcg20 } = broad;
       const cells = [name, group, firstFloors, fmt(firstTop5), fmt(firstTop10), fmt(firstTop20), fmt(firstMeanRank),
         firstRankNA, fmt(firstThree.top20), fmt(firstThree.allTop20), fmt(mrr), `${excluded.recentFixed}+${excluded.latestLayer}`,
-        excluded.firstLatestLayer, failed.length, old];
+        excluded.firstLatestLayer, failed.length, old, `${fmt(recall10.macro)}/${fmt(recall10.micro)}`,
+        `${fmt(recall20.macro)}/${fmt(recall20.micro)}`, fmt(ndcg20)];
       console.log(`|${cells.join('|')}|`);
-      return [group, { ...overall, excluded, failed, previous }];
+      return [group, { ...overall, excluded, failed, previous, broad }];
     });
     return [name, Object.fromEntries(results)];
   }));
