@@ -1,6 +1,6 @@
 import { SillyTavern_API_ACU } from '../../shared/host-api';
 import { logWarn_ACU } from '../../shared/utils';
-import { sha256Base64UrlSync_ACU } from '../../shared/sha256-sync';
+import { sha256Base64UrlSync_ACU, sha256HexSync_ACU } from '../../shared/sha256-sync';
 import {
     normalizeSummaryVectorIndexScope_ACU,
     serializeSummaryVectorIndexScope_ACU,
@@ -429,17 +429,14 @@ async function encodeBase64_ACU(text: string): Promise<string> {
 
 export async function sha256Text_ACU(text: string): Promise<string> {
     const cryptoApi = globalThis.crypto;
-    if (cryptoApi?.subtle) {
+    if (typeof cryptoApi?.subtle?.digest === 'function') {
         const data = new TextEncoder().encode(text);
         const digest = await cryptoApi.subtle.digest('SHA-256', data);
         return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, '0')).join('');
     }
-    let hash = 0;
-    for (let index = 0; index < text.length; index++) {
-        hash = ((hash << 5) - hash) + text.charCodeAt(index);
-        hash |= 0;
-    }
-    return `fallback-${Math.abs(hash)}`;
+    // 非安全上下文（如 http://192.168.x.x 或 http://<tailscale-ip>）下 Web Crypto subtle 不可用，
+    // 回退到纯 JS FIPS 180-4 SHA-256，确保跨上下文产出逐字节一致的哈希，避免校验失配触发全量重建。
+    return sha256HexSync_ACU(text);
 }
 
 export async function uploadVectorIndexJsonFile_ACU(params: {

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { legacyFallbackHashText_ACU } from '../../../src/shared/sha256-sync';
 
 const h = vi.hoisted(() => ({
   read: vi.fn(),
@@ -1064,6 +1065,55 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
 
     expect(result.deletedPaths).toContain(packPath);
     expect(h.remove).toHaveBeenCalledWith(packPath);
+  });
+
+  it('方案B：安全 GC 可验证并回收合法历史 fallback-* pack 与 manifest，篡改或伪造格式仍被 quarantine', async () => {
+    const scopeHint = { chatKey: 'chat-a', isolationKey: 'iso-a', sourceTableKey: 'summary' };
+    const packKey = 'fallback-12345';
+    const packPath = `TavernDB_ACU_vector_v2pack_scope:chat-a|iso-a|summary_${packKey}`;
+    const packBlob = {
+      version: 1, schema: 'content_addressed_vector_pack', packKey, packScope: 'scope:chat-a|iso-a|summary',
+      embeddingModel: 'model-a', dimension: 2, chunks: [],
+    };
+    const packChecksum = legacyFallbackHashText_ACU(JSON.stringify(packBlob));
+
+    const manifestPayload = {
+      schema: 'summary_vector_mirror_manifest',
+      version: 1,
+      sourceTableKey: 'summary',
+      rows: [],
+    };
+    const manifestHash = legacyFallbackHashText_ACU(JSON.stringify(manifestPayload));
+    const manifestPath = `TavernDB_ACU_vector_v2vcp_scope:chat-a|iso-a|summary_${manifestHash}`;
+
+    const badPackPath = 'TavernDB_ACU_vector_v2pack_scope:chat-a|iso-a|summary_fallback-67890';
+    const badPackBlob = { ...packBlob, packKey: 'fallback-67890' };
+    const forgedManifestPath = 'TavernDB_ACU_vector_v2vcp_scope:chat-a|iso-a|summary_fallback-abc';
+
+    h.registry.mockResolvedValue({
+      files: [
+        { path: packPath, createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z', checksum: packChecksum, publicationState: 'published' },
+        { path: manifestPath, createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z', checksum: manifestHash, publicationState: 'published' },
+        { path: badPackPath, createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z', checksum: 'fallback-999999', publicationState: 'published' },
+        { path: forgedManifestPath, createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z', checksum: 'fallback-abc', publicationState: 'published' },
+      ],
+    });
+    h.read.mockImplementation(async (path: string) => {
+      if (path === packPath) return { ok: true, data: packBlob };
+      if (path === manifestPath) return { ok: true, data: manifestPayload };
+      if (path === badPackPath) return { ok: true, data: badPackBlob };
+      if (path === forgedManifestPath) return { ok: true, data: manifestPayload };
+      return { ok: false, error: 'not found' };
+    });
+
+    const result = await cleanupUnreachableSummaryVectorIndexFiles_ACU({ scopeHints: [scopeHint] });
+
+    expect(result.deletedPaths).toEqual([packPath, manifestPath]);
+    expect(result.blockedByReachability).toEqual([badPackPath, forgedManifestPath]);
+    expect(h.remove).toHaveBeenCalledWith(packPath);
+    expect(h.remove).toHaveBeenCalledWith(manifestPath);
+    expect(h.remove).not.toHaveBeenCalledWith(badPackPath);
+    expect(h.remove).not.toHaveBeenCalledWith(forgedManifestPath);
   });
 
   it('T14：pack 的 packScope 与 scope 不符 -> quarantine', async () => {
