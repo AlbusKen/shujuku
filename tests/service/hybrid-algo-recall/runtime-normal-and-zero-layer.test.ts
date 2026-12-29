@@ -915,6 +915,9 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       mocks.chat = [{ is_user: false, is_system: false, mes: '开场：风雪中的营地。' }];
       mocks.textareaInput = '老林在旧诊所查到的失窃吗啡和药箱怎么样了？';
 
+      const { markUserSendIntent_ACU } = await import('../../../src/service/runtime/state-manager');
+      markUserSendIntent_ACU();
+      await mocks.eventSource.emit('generation_started', 'normal', {}, false);
       await mocks.eventSource.emit('generation_after_commands', 'normal', {}, false);
 
       // 模拟宿主入楼并派发 USER_MESSAGE_RENDERED
@@ -935,6 +938,7 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       };
       await mocks.eventSource.emit('worldinfo_entries_loaded', lores);
       await mocks.eventSource.emit('generate_after_data', {}, false);
+      await mocks.eventSource.emit('generation_ended', mocks.chat.length);
 
       // 验证跳过剧情推进与外部向量请求
       expect(mocks.processSummaryVectorBeforeGen).not.toHaveBeenCalled();
