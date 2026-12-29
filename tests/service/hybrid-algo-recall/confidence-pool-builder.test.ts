@@ -199,9 +199,9 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     }
     expect(conceptEdges.some((e) => e.targetKind === 'entity')).toBe(true);
 
-    // 纯抽象概念查询（无显式实体）应通过 Concept->Entity/Concept 边激活图谱通道
+    // 纯抽象主题概念查询（无显式实体）应通过 Concept->Entity/Concept 边激活图谱通道
     const conceptOnlyQuery = buildHybridAlgoQuery_ACU({
-      currentInput: '伤势痊愈和药剂消毒的情况怎样？',
+      currentInput: '背叛猜忌和秘密真相的情况怎样？',
       pool,
     });
     expect(conceptOnlyQuery.activeChannels.concept).toBe(true);
@@ -232,7 +232,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(corefQuery.entityWeights.get('ent:林建国')).toBeGreaterThanOrEqual(0.7);
   });
 
-  it('v3 暗指、只加分不扣分实体焦点权重、DF 抗噪保护与 0ms 查询意图路由', () => {
+  it('只加分不扣分实体焦点权重、单路多实体门控（D4）、条件伏笔加分（D6）与主题层去误触（D7）', () => {
     const tableData = {
       mate: { type: 'chatSheets', version: 1 },
       sheet_chronicle: {
@@ -247,7 +247,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
             '沈青在旧港发现异常暗号',
             '沈青夜巡旧港发现木箱暗记。',
             'AM0001',
-            '实体:沈青[主],旧港 | 概念:探索线索 | 重要度:high | 伏笔:木箱暗记 | 暗指:暗中试探',
+            '实体:沈青[主],旧港 | 概念:探索线索 | 重要度:high | 伏笔:木箱暗记',
           ],
           [
             'r2',
@@ -256,7 +256,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
             '沈青与顾宁在茶楼核对木箱暗记',
             '沈青与顾宁核对旧港木箱暗记并锁定来源。',
             'AM0002',
-            '实体:沈青[主],顾宁[主],茶楼 | 概念:探索线索 | 重要度:high | 伏笔:无 | 暗指:步步追查',
+            '实体:沈青[主],顾宁[主],茶楼 | 概念:探索线索 | 重要度:high | 伏笔:无',
           ],
           [
             'r3',
@@ -273,31 +273,30 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
 
     const pool = buildConfidencePool_ACU(tableData);
     const meta2 = pool.rowMetaByRowId.get('r2')!;
-    expect((pool as unknown as Record<string, unknown>).arcThreadRowIds).toBeUndefined();
-    expect(meta2.subtextCues).toEqual(['步步追查']);
     expect(meta2.entityRoles).toMatchObject({
       'ent:沈青': 'focal',
       'ent:顾宁': 'focal',
     });
 
-    // 0ms 查询意图路由覆盖多实体、时间回溯、零实体抽象与闲聊
-    expect(buildHybridAlgoQuery_ACU({ currentInput: '沈青和顾宁在查什么？', pool }).intent).toBe('multi_entity');
-    const retroQ = buildHybridAlgoQuery_ACU({ currentInput: '最早发现暗号的时候发生了什么？', pool });
-    expect(retroQ.intent).toBe('temporal_retrospective');
-    expect(retroQ.hasTemporalRetrospectiveCue).toBe(true);
-    expect(buildHybridAlgoQuery_ACU({ currentInput: '背后暗中试探的真相是什么？', pool }).intent).toBe('abstract_zero_entity');
-    expect(buildHybridAlgoQuery_ACU({ currentInput: '嗯，好的，先走吧。', pool }).intent).toBe('chitchat');
-
-    // 多实体联合交集奖励 + [主] 温和正向增益应让 r2（双主实体）稳居首位，且时间回溯去近度保护早期带伏笔行 r1 的先验分高于 r2
-    const recall = runHybridAlgoRecall_ACU({
+    // D6：查询命中「木箱暗记」时 r1 的伏笔加分生效，高于无伏笔的 r2；查询不涉及伏笔时 r1 不再无条件 +0.15
+    const recallWithHook = runHybridAlgoRecall_ACU({
       tableData,
-      currentInput: '最早沈青和顾宁核对暗记的事',
+      currentInput: '沈青和顾宁核对木箱暗记的事',
       config: { resultCount: 2, recentFixedCount: 0 },
     });
-    expect(recall.rankedRowIds[0]).toBe('r2');
-    const c1 = recall.candidates.find((c) => c.rowId === 'r1')!;
-    const c2 = recall.candidates.find((c) => c.rowId === 'r2')!;
-    expect(c1.priorScore).toBeGreaterThan(c2.priorScore);
+    expect(recallWithHook.rankedRowIds[0]).toBe('r2');
+    const c1Hit = recallWithHook.candidates.find((c) => c.rowId === 'r1')!;
+    const c2Hit = recallWithHook.candidates.find((c) => c.rowId === 'r2')!;
+    expect(c1Hit.priorScore).toBeGreaterThan(c2Hit.priorScore);
+
+    const recallNoHook = runHybridAlgoRecall_ACU({
+      tableData,
+      currentInput: '沈青在茶楼喝茶的事',
+      config: { resultCount: 2, recentFixedCount: 0 },
+    });
+    const c1Miss = recallNoHook.candidates.find((c) => c.rowId === 'r1')!;
+    const c2Miss = recallNoHook.candidates.find((c) => c.rowId === 'r2')!;
+    expect(c1Miss.priorScore).toBeLessThan(c2Miss.priorScore);
 
     // 只加分不扣分硬性验证：[次] 实体保底权重 1.0 不低于无标记显式实体，[主] 实体温和高于 1.0
     const additiveTable = {
@@ -350,34 +349,68 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(scoreFocal).toBeGreaterThan(scoreUnmarked);
     expect(scoreFocal / scoreUnmarked).toBeLessThanOrEqual(1.1);
 
-    // 暗指词 DF 抗噪保护：高频泛化暗指词不注册进概念触发索引，也不在 BM25F 中污染打分；低频精准暗指词正常生效
-    const dfRows: (string | null)[][] = [
+    // D4 & D5：纯高频人名重合无事件命中时分数受弱关联上限约束，且补位优先按查询共享度而非无关重要度
+    const d4d5Rows: (string | null)[][] = [
       ['row_id', '时间跨度', '地点', '概览', '纪要', '编码索引', '召回标签'],
     ];
     for (let i = 1; i <= 12; i += 1) {
-      const subtext = i <= 6 ? '暗指:泛化试探' : i === 12 ? '暗指:精准隐情' : '';
-      const tag = `实体:人物${i}[主] | 概念:日常记录 | 重要度:normal | 伏笔:无${subtext ? ` | ${subtext}` : ''}`;
-      dfRows.push([`d${i}`, `第${i}天`, '城中', `事件${i}`, `平淡记录第${i}条。`, `AM00${String(i).padStart(2, '0')}`, tag]);
+      if (i === 1) {
+        d4d5Rows.push([
+          'n1',
+          '第1天',
+          '书房',
+          '寒冬与槐莳在书房拆解星象罗盘密码',
+          '寒冬与槐莳在书房核对星象罗盘上的古代密码刻度。',
+          'AM0001',
+          '实体:寒冬,槐莳 | 概念:秘密真相 | 重要度:normal | 伏笔:无',
+        ]);
+      } else if (i === 2) {
+        d4d5Rows.push([
+          'n2',
+          '第2天',
+          '北境',
+          '无关远程里程碑战役',
+          '远方军团在北境冰原击退寒潮兽群。',
+          'AM0002',
+          '实体:远方军团,北境冰原 | 概念:冲突对抗 | 重要度:milestone | 伏笔:寒潮源头',
+        ]);
+      } else {
+        d4d5Rows.push([
+          `n${i}`,
+          `第${i}天`,
+          '大厅',
+          `寒冬与槐莳日常散步第${i}次`,
+          `寒冬和槐莳在大厅闲逛买零食看风景，聊了会儿无关琐事第${i}回。`,
+          `AM${String(i).padStart(4, '0')}`,
+          '实体:寒冬,槐莳 | 概念:日常杂务 | 重要度:normal | 伏笔:无',
+        ]);
+      }
     }
-    const dfTable = {
+    const d4d5Table = {
       mate: { type: 'chatSheets', version: 1 },
-      sheet_chronicle: { uid: 'sheet_chronicle', name: '纪要表', content: dfRows },
+      sheet_chronicle: { uid: 'sheet_chronicle', name: '纪要表', content: d4d5Rows },
     };
-    const dfPool = buildConfidencePool_ACU(dfTable);
-    expect(dfPool.termToConceptIds.has('泛化试探')).toBe(false);
-    expect(dfPool.termToConceptIds.has('精准隐情')).toBe(true);
-    const noisyCueRecall = runHybridAlgoRecall_ACU({
-      tableData: dfTable,
-      currentInput: '泛化试探',
-      config: { resultCount: 5, recentFixedCount: 0 },
+    const d4d5Recall = runHybridAlgoRecall_ACU({
+      tableData: d4d5Table,
+      currentInput: '寒冬和槐莳关于星象罗盘密码的秘密真相',
+      config: { resultCount: 10, recentFixedCount: 0 },
     });
-    expect(noisyCueRecall.candidates.find((c) => c.rowId === 'd1')!.bm25Score).toBe(0);
-    const selectiveCueRecall = runHybridAlgoRecall_ACU({
-      tableData: dfTable,
-      currentInput: '精准隐情',
-      config: { resultCount: 5, recentFixedCount: 0 },
-    });
-    expect(selectiveCueRecall.candidates.find((c) => c.rowId === 'd12')!.bm25Score).toBeGreaterThan(0);
+    const eventHit = d4d5Recall.candidates.find((c) => c.rowId === 'n1')!;
+    const nameOnly = d4d5Recall.candidates.find((c) => c.rowId === 'n3')!;
+    const unrelatedMilestone = d4d5Recall.candidates.find((c) => c.rowId === 'n2')!;
+    expect(d4d5Recall.rankedRowIds[0]).toBe('n1');
+    expect(nameOnly.boostedRelevance).toBeLessThanOrEqual(0.28);
+    expect(eventHit.finalScore).toBeGreaterThan(nameOnly.finalScore + 0.1);
+    // D5：与当前查询共享人物的补位行（n3..n12）排在零共享的无关里程碑行（n2）之前
+    expect(nameOnly.finalScore).toBeGreaterThan(unrelatedMilestone.finalScore);
+    expect(d4d5Recall.rankedRowIds).not.toContain('n2');
+
+    // D7：修正误触词条（「告别」「防备」不再误触发主题概念槽）
+    const d7Pool = buildConfidencePool_ACU(d4d5Table);
+    expect(d7Pool.termToConceptIds.has('告别')).toBe(false);
+    expect(d7Pool.termToConceptIds.has('防备')).toBe(false);
+    expect(d7Pool.conceptsById.has('concept:资源补给')).toBe(false);
+    expect(d7Pool.conceptsById.has('concept:伤病救治')).toBe(false);
   });
 
   it('近期固定窗口默认跳过最新 1 条、保底倒数第 2/3 条，支持小池边界兜底，且非闲聊查询严格填满 resultCount', () => {
@@ -535,14 +568,15 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(pinpoint.bm25Score).toBeGreaterThan(medianBgBm25 + 0.15);
     expect(longRes.rankedRowIds[0]).toBe('m4');
 
-    // 3. df=1 细概念不稀释基础概念槽：m7 挂了 10 个 df=1 动态细概念，但匹配「关系情感」仍具高 conceptScore
+    // 3. df=1 细概念不稀释基础主题槽：m7 挂了 10 个 df=1 动态细概念，匹配「关系情感」仍有效命中且排首位（同时受 D7 基础槽上限约束）
     const emoRes = runHybridAlgoRecall_ACU({
       tableData,
       currentInput: '她是不是吃醋赌气了，两人之间到底是什么心意？',
       config: { resultCount: 5, recentFixedCount: 0 },
     });
     const emoCand = emoRes.candidates.find((c) => c.rowId === 'm7')!;
-    expect(emoCand.conceptScore).toBeGreaterThan(0.45);
+    expect(emoCand.conceptScore).toBeGreaterThan(0.18);
+    expect(emoCand.conceptScore).toBeLessThanOrEqual(0.25);
     expect(emoRes.rankedRowIds[0]).toBe('m7');
 
     // 4. 直接查询 df=1 动态细概念本身时仍可精准命中（不因剔除基础范数而丢召回）
