@@ -18,7 +18,7 @@ export interface BuildHybridAlgoQueryInput_ACU {
   pool: ConfidencePoolSnapshot_ACU;
 }
 
-/** 明确的中文指代/承接追问线索（触发近 2 轮上下文全权补全） */
+/** 明确的中文指代/承接追问线索（触发前文剧情补全） */
 const EXPLICIT_COREFERENCE_CUE_REGEX =
   /(那件|那次|那批|那个|那些|那位|那家伙|那件事|那笔账|那封信|那个约定|那份|那人|上次|之前|刚才|后来|之后|当初|那时|那时候|先前|从前|昔日|那场|那晚|那夜|那日|那回|那笔|那桩|当年|还记得|回想起|怎么样了|好了没|好点没|治好了没|查出来|查到|结果呢|下落|解决了吗|还疼吗|还在吗|他呢|她呢|他们呢|它呢|到底怎么样|有没有消息|找到没|找着没|追到没|交货没|谈妥没|人呢)/;
 
@@ -74,9 +74,7 @@ function computeGraphSourceHubDamp_ACU(df: number, totalDocs: number, isConcept:
 /**
  * 构建读时查询表示：
  * - 主输入（currentInput）最高权重（1.0）；
- * - 近 2 轮上下文指代补全受门控保护：
- *   本轮命中实体、命中概念或存在指代词时 recentScale = 1.0，
- *   纯闲聊/无信息句降权为 0.2，防止上轮话题穿透；
+ * - 前文剧情独立参与查询，不依赖本轮是否命中实体、概念或指代词；
  * - 场景锚点（locationHint）仅在本轮非纯闲聊时注入温和权重；
  * - 严格按 1-hop 正向 PMI 共现图向外扩散 1 跳（绝不 2-hop 漂移）。
  */
@@ -87,10 +85,9 @@ export function buildHybridAlgoQuery_ACU(
   const locationHint = String(input.locationHint ?? '').trim();
   const pool = input.pool;
 
-  // 最多取最近 2 轮非空对话
+  // 前文条数已由 $7 的 contextTurnCount 决定，不再二次截断。
   const recentTurns = (Array.isArray(input.recentTurns) ? input.recentTurns : [])
-    .filter((turn) => turn && typeof turn.text === 'string' && turn.text.trim().length > 0)
-    .slice(-2);
+    .filter((turn) => turn && typeof turn.text === 'string' && turn.text.trim().length > 0);
 
   const entityWeights = new Map<string, number>();
   const conceptWeights = new Map<string, number>();
@@ -113,58 +110,56 @@ export function buildHybridAlgoQuery_ACU(
     mergeWeightMax_ACU(bm25TermWeights, token, 1.0);
   }
 
-  // 2. 门控判定：本轮命中实体/概念或含指代提示词时 recentScale = 1.0，否则降权 0.2
+  // 2. 本轮信号仅用于场景提示与查询意图判定。
   const hasCoreferenceCue = detectCoreferenceCue_ACU(currentInput, curTokens.length);
   const hasTemporalRetrospectiveCue = TEMPORAL_RETROSPECTIVE_CUE_REGEX.test(currentInput);
   const hasDirectSignal = curEntities.length > 0 || curConcepts.size > 0 || hasCoreferenceCue;
-  const recentScale = hasDirectSignal ? 1.0 : 0.2;
   const isLowInformationChitchat = !hasDirectSignal && curTokens.length <= 2;
 
-  // 3. 近 2 轮指代补全（按新旧衰减并乘以门控系数 recentScale）
+  // 3. 前文剧情按轮次衰减。
   if (recentTurns.length > 0) {
     const pureCoreferenceBoost = hasCoreferenceCue && curEntities.length === 0;
-    const baseScales =
-      recentTurns.length === 1
-        ? [pureCoreferenceBoost ? 0.78 : 0.45]
-        : [
-            pureCoreferenceBoost ? 0.48 : 0.25, // t-2（较旧）
-            pureCoreferenceBoost ? 0.78 : 0.45, // t-1（最近）
-          ];
+    const latestWeight = pureCoreferenceBoost ? 0.78 : 0.45;
+    const previousWeight = pureCoreferenceBoost ? 0.48 : 0.25;
 
     for (let i = 0; i < recentTurns.length; i += 1) {
       const turnText = recentTurns[i].text;
-      const turnWeight = Number((baseScales[i] * recentScale).toFixed(4));
-      if (turnWeight <= 0) continue;
+      const age = recentTurns.length - 1 - i;
+      const turnWeight = age === 0 ? latestWeight : previousWeight / age;
 
-      const turnEntities = matchPoolEntities_ACU(turnText, pool);
-      for (const match of turnEntities) {
-        mergeWeightMax_ACU(entityWeights, match.entityId, turnWeight);
-      }
-
-      const turnConcepts = matchPoolConcepts_ACU(turnText, pool);
-      // 超长 AI 回复（数千字）会顺带扫中几乎全部基础概念槽，按文本长度温和衰减近轮概念权（短对话 <= 300 字无衰减）
-      const conceptTurnLengthDamp = Math.min(1, 300 / Math.max(300, turnText.length));
-      const conceptTurnWeight = turnWeight * 0.85 * Math.max(0.2, Math.sqrt(conceptTurnLengthDamp));
-      for (const conceptId of turnConcepts.keys()) {
-        mergeWeightMax_ACU(conceptWeights, conceptId, conceptTurnWeight);
-      }
-
-      // 近轮纯正文 BM25 噪声衰减：
-      // - 存在纯指代词且本轮无直接实体时保留温和平方根衰减，保障 2 轮指代消解；
-      // - 其余情况严格按长度衰减，避免超长酒馆 AI 正文（数千字）注入数千无关 n-gram 淹没用户本轮核心词。
-      const lengthDamp = Math.min(1, 60 / Math.max(60, turnText.length));
-      const bm25TurnFactor = hasCoreferenceCue
-        ? pureCoreferenceBoost
-          ? 0.65 * Math.max(0.18, Math.sqrt(lengthDamp))
-          : 0.34 * lengthDamp
-        : 0.28 * lengthDamp;
-      const bm25TurnWeight = Number((turnWeight * bm25TurnFactor).toFixed(4));
-
-      if (bm25TurnWeight > 0) {
-        const turnTokens = tokenizeTextForBm25_ACU(turnText, pool, { excludeEntitySpans: true });
-        for (const token of turnTokens) {
-          mergeWeightMax_ACU(bm25TermWeights, token, bm25TurnWeight);
+      const paragraphs = turnText.trim().split(/\n+/);
+      const terms = new Map<string, { df: number; last: number }>();
+      const entityCounts = new Map<string, number>();
+      for (let j = 0; j < paragraphs.length; j++) {
+        const text = paragraphs[j];
+        const position = 0.5 + 0.5 * ((j + 1) / paragraphs.length);
+        for (const { entityId } of matchPoolEntities_ACU(text, pool)) {
+          const count = (entityCounts.get(entityId) ?? 0) + 1;
+          entityCounts.set(entityId, count);
+          const prominence = (0.6 + 0.4 * position) * (1 + 0.1 * Math.log(count));
+          mergeWeightMax_ACU(entityWeights, entityId, Math.min(0.95, turnWeight * prominence));
         }
+        for (const conceptId of matchPoolConcepts_ACU(text, pool).keys()) {
+          mergeWeightMax_ACU(conceptWeights, conceptId, turnWeight * 0.3 * position);
+        }
+        for (const token of tokenizeTextForBm25_ACU(text, pool, { excludeEntitySpans: true })) {
+          if (bm25TermWeights.get(token) === 1) continue;
+          const prior = terms.get(token);
+          if (!prior) terms.set(token, { df: 1, last: j });
+          else if (prior.last !== j) {
+            prior.df++;
+            prior.last = j;
+          }
+        }
+      }
+      // 段落为文档，选出本轮有区分度的剧情词；评分器再按纪要行 IDF 计分。
+      const keywords = Array.from(terms, ([term, { df, last }]) => {
+        const position = 0.5 + 0.5 * ((last + 1) / paragraphs.length);
+        const idf = Math.log((paragraphs.length + 1) / (df + 0.5));
+        return { term, position, score: idf * position };
+      }).sort((a, b) => b.score - a.score);
+      for (const { term, position } of keywords.slice(0, 128)) {
+        mergeWeightMax_ACU(bm25TermWeights, term, turnWeight * 0.28 * position);
       }
     }
   }
@@ -184,9 +179,7 @@ export function buildHybridAlgoQuery_ACU(
   // 5. 1-hop 正向 PMI 共现图谱扩散（严格单跳，支持 Entity->Entity/Concept 与 Concept->Entity/Concept，排除已直接命中项以保持正交性）
   const graphTargetWeights = new Map<string, number>();
   const graphEdgesByTarget = new Map<string, ConfidencePoolEdge_ACU[]>();
-  // 当本轮无直接实体/概念/指代信号（recentScale=0.2）时，限制多条近轮弱边叠加的图谱目标权重上限，
-  // 使其与近轮实体权重（<= 0.09）保持同一量级，防止堆叠后反向抬高图谱通道分母占比或误穿透门控。
-  const maxGraphTargetWeight = hasDirectSignal ? 1.2 : Math.min(1.2, recentScale * 0.45);
+  const maxGraphTargetWeight = 1.2;
 
   const propagateEdgesFromNode = (
     sourceId: string,
@@ -270,7 +263,8 @@ export function buildHybridAlgoQuery_ACU(
     bm25TermWeights,
     graphTargetWeights,
     graphEdgesByTarget,
-    recentScale,
+    // 评分器仍需识别孤立输入的单词噪声；有前文时始终按正常权重计分。
+    recentScale: recentTurns.length || hasDirectSignal ? 1 : 0.2,
     hasCoreferenceCue,
     isLowInformationChitchat,
     activeChannels,
