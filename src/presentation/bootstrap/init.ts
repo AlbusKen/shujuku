@@ -15,7 +15,7 @@ import { attemptToLoadCoreApis_ACU } from '../triggers/settings-ui-sync/settings
 import { formatHostCapabilities_ACU, getLastHostCapabilities_ACU } from '../../shared/host-compat/tavern-helper-compat';
 import { ensureInitialSeedCheckpoint_ACU, handleChatCompletionReady_ACU, loadPresetAndCleanCharacterData_ACU } from '../../service/runtime/helpers-remaining';
 import { SillyTavern_API_ACU, type ACUMessage } from '../../shared/host-api';
-import { autoFillSchedulingPendingCount_ACU, consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardGenerationContextBySeq_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, hasActiveContentGeneration_ACU, isAutoUpdatingCard_ACU, clearUserSendIntent_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, type GenerationContext_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
+import { autoFillSchedulingPendingCount_ACU, consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardGenerationContextBySeq_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, getGenerationContextForCommands_ACU, hasActiveContentGeneration_ACU, isAutoUpdatingCard_ACU, isContentGenerationContext_ACU, clearUserSendIntent_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, type GenerationContext_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU, loadSettings_ACU } from '../../service/settings/settings-service';
 import { resetScriptStateForNewChat_ACU } from '../../service/worldbook/injection-engine';
 import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../../service/agent/agent-worldbook-takeover';
@@ -167,10 +167,19 @@ function installSendIntentCaptureHooks_ACU() {
   try {
     const doc = getHostWindow().document;
     if (!doc || sendIntentDocuments_ACU.has(doc)) return;
+    const captureSend = () => {
+      // sendTextareaMessage 在处理命令前先隐藏 swipe；早退时恢复。仅看停止键会误清准备中的正文。
+      const stop = doc.getElementById('mes_stop');
+      const hostIdle = !!stop && doc.defaultView?.getComputedStyle(stop).display === 'none'
+        && doc.body.dataset.generating !== 'true'
+        && !doc.body.classList.contains('hideAllSwipeButtons')
+        && !isProcessing_Plot_ACU && !isPlotPlanningInFlight_ACU();
+      markUserSendIntent_ACU(hostIdle);
+    };
     // 文档级捕获不依赖发送控件的节点身份，宿主重建控件后仍然有效。
     const onSend = (event: Event): void => {
       const target = event.target as Element | null;
-      if (target?.closest?.('#send_but')) markUserSendIntent_ACU();
+      if (target?.closest?.('#send_but')) captureSend();
     };
     for (const eventType of ['click', 'pointerup', 'touchend']) {
       doc.addEventListener(eventType, onSend, true);
@@ -179,7 +188,7 @@ function installSendIntentCaptureHooks_ACU() {
       const target = event.target as Element | null;
       if (!target?.closest?.('#send_textarea') || event.isComposing || event.shiftKey) return;
       const key = event.key || event.code;
-      if (key === 'Enter' || key === 'NumpadEnter') markUserSendIntent_ACU();
+      if (key === 'Enter' || key === 'NumpadEnter') captureSend();
     }, true);
     sendIntentDocuments_ACU.add(doc);
   } catch (e) {
@@ -772,16 +781,15 @@ export   function mainInitialize_ACU() {
                     isolationKey: getCurrentIsolationKey_ACU(), isCurrentChat: captureAutoFillChatScope(),
                   }
                 : null;
+              const context = recordGenerationContext_ACU(type, params, dryRun);
+              const content = isContentGenerationContext_ACU(context);
+              if (!dryRun) autoFillStopCandidateSeq = context.seq;
               // 正文将被重写，上一轮的防抖和物化等待不能继续使用旧楼层。
               // quiet/dryRun/后台请求不会重写正文，不取消普通回复的优化。
-              if (!dryRun && !quietLike && !params?.automatic_trigger) {
+              if (content) {
                 if (type !== 'swipe') nativeSwipeTableIntent = null;
                 cancelPendingContentOptimizationEvent_ACU();
                 cancelPendingAutoFillEvent_ACU();
-              }
-              const context = recordGenerationContext_ACU(type, params, dryRun);
-              autoFillStopCandidateSeq = context.seq;
-              if (!dryRun && !quietLike && !params?.automatic_trigger) {
                 autoFillBodyGeneration = {
                   seq: context.seq,
                   stopped: false,
@@ -794,7 +802,7 @@ export   function mainInitialize_ACU() {
               // 对非 quiet/非 dryRun/非自动触发的生成开放宽松认领（spv8.9.2 状态法），桥内部只在
               // 存在未绑定序列号的等待轮时才会认领。
               getContinuationHostGenerationBridge_ACU()?.onGenerationStarted(context.seq, {
-                allowOrdinaryLooseClaim: !dryRun && !quietLike && !params?.automatic_trigger,
+                allowOrdinaryLooseClaim: content,
                 automaticTrigger: Boolean(params?.automatic_trigger),
                 quietLike,
                 dryRun: Boolean(dryRun),
@@ -1153,19 +1161,16 @@ export   function mainInitialize_ACU() {
             if (event === SillyTavern_API_ACU.eventTypes.CHAT_CHANGED) cancelVectorSend();
             return originalEmit.call(this, event, ...args);
           };
-          // 取消从 emit 外层传播时宿主 Generate 不会解锁 is_send_press。抛错时记下生成序号，
-          // 下一任务序号未变（期间没有新生成开始）才解锁，避免把较新的在途生成误判为空闲。
+          // 取消从 emit 外层传播时宿主 Generate 不会解锁 is_send_press。复用最近的正文身份，
+          // 只在没有更新的正文开始时解锁；后台请求不持有正文发送锁。
           // 该路径宿主也不派发 ENDED/STOPPED：解锁后按身份丢弃被取消生成的上下文，
           // 否则 hasActiveContentGeneration 永久为真。先解锁再丢弃：hideStopButton 若补发 ENDED 会先消费它。
           const releaseHost: HostReleaseFactory_ACU = () => {
-            const seq = generationGate_ACU.generationSeq;
-            const context = generationGate_ACU.activeGenerations.find(item => item.seq === seq);
+            const body = autoFillBodyGeneration;
             return () => {
-              if (generationGate_ACU.generationSeq !== seq) return;
+              if (autoFillBodyGeneration !== body) return;
               releaseHostSendLock_ACU();
-              if (context && generationGate_ACU.activeGenerations.includes(context)) {
-                discardGenerationContextBySeq_ACU(context.seq);
-              }
+              if (body) discardGenerationContextBySeq_ACU(body.seq);
             };
           };
           if (SillyTavern_API_ACU.eventTypes.USER_MESSAGE_RENDERED) {
@@ -1236,9 +1241,8 @@ export   function mainInitialize_ACU() {
             if (!isTakeoverEnabled_ACU()) return;
             const takeoverLease = captureTakeoverLease_ACU();
             // 固定本次事件的观察器，规划期间的内部生成不得把后续结果串到别轮。
-            const generationContext = generationGate_ACU.activeGenerations[generationGate_ACU.activeGenerations.length - 1];
-            const debug = generationContext && generationContext.type === type
-              && Boolean(generationContext.dryRun) === Boolean(dryRun)
+            const generationContext = getGenerationContextForCommands_ACU(type, params, dryRun);
+            const debug = generationContext
               ? getContinuationHostGenerationBridge_ACU()?.captureGenerationDebug?.(generationContext.seq)
               : undefined;
             debug?.step('after_commands', { seq: generationContext?.seq,
@@ -1285,9 +1289,11 @@ export   function mainInitialize_ACU() {
               ? null
               : evaluatePlotForGeneration_ACU(type, params, dryRun, generationContext);
             const plan = planGate?.process === true;
-            debug?.step('plot_start', { plan, recall: recall || hybridAlgoRecall, freshIntent: isRecentUserSendIntent_ACU(generationContext), ...(planGate ? { reason: planGate.reason } : {}) });
-            const input = getSendTextareaValue_ACU();
-            const pendingInput = isPendingDisguiseGenerationType_ACU(type) && !!input.trim();
+            const freshIntent = isRecentUserSendIntent_ACU(generationContext);
+            debug?.step('plot_start', { plan, recall: recall || hybridAlgoRecall, freshIntent, ...(planGate ? { reason: planGate.reason } : {}) });
+            // 程序化普通生成不会创建用户楼；没有发送意图时不能把输入框草稿挂到召回等待门。
+            const input = freshIntent && isPendingDisguiseGenerationType_ACU(type) ? getSendTextareaValue_ACU() : '';
+            const pendingInput = !!input.trim();
             // #59：最后一楼是本次记录的用户发送但已超出触发时间窗时，提示本轮未执行剧情推进。
             if (planGate?.reason === 'stale_user_message') showToastr_ACU('warning', '距离本次发送已超过触发时间窗，本轮未执行剧情推进。', '剧情推进');
             else warnUnrecognizedSend(planGate?.reason);

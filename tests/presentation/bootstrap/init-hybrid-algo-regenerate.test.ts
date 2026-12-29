@@ -42,6 +42,7 @@ const m = vi.hoisted(() => {
         MESSAGE_SWIPED: 'message_swiped',
         MESSAGE_SENT: 'message_sent',
         MESSAGE_RECEIVED: 'message_received',
+        USER_MESSAGE_RENDERED: 'user_message_rendered',
         CHARACTER_MESSAGE_RENDERED: 'character_message_rendered',
         GENERATION_AFTER_COMMANDS: 'generation_after_commands',
         GENERATION_STARTED: 'generation_started',
@@ -52,16 +53,7 @@ const m = vi.hoisted(() => {
       },
       eventSource,
     } as any,
-    gate: {
-      lastUserMessageId: null as any,
-      lastUserMessageText: '',
-      lastUserMessageAt: 0,
-      lastUserSendIntentAt: 0,
-      userSendIntentArmed: false,
-      lastGeneration: null as any,
-      generationSeq: 0,
-      activeGenerations: [] as any[],
-    },
+    input: '',
     hybridEnabled: true,
     waitForPendingRefresh: vi.fn(async () => {}),
     flushChatMutationRefresh: vi.fn(async () => ({ ok: true, degraded: false, worldbookFailed: false })),
@@ -96,41 +88,15 @@ vi.mock('../../../src/service/runtime/helpers-remaining', () => ({
   handleChatCompletionReady_ACU: vi.fn(),
   loadPresetAndCleanCharacterData_ACU: vi.fn(async () => {}),
 }));
-vi.mock('../../../src/service/runtime/state-manager', () => ({
-  chatMutationDebounceTimer_ACU: null,
-  _set_chatMutationDebounceTimer_ACU: vi.fn(),
-  _set_wasStoppedByUser_ACU: vi.fn(),
-  generationGate_ACU: m.gate,
-  hasActiveContentGeneration_ACU: () => false,
-  autoFillSchedulingPendingCount_ACU: 0,
-  consumeGenerationContextForEnded_ACU: vi.fn(() => null),
+// 使用真实的发送意图和生成栈，验证宿主事件在接入与状态管理之间的配对。
+vi.mock('../../../src/service/runtime/state-manager', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../src/service/runtime/state-manager')>(),
   currentChatFileIdentifier_ACU: 'chat-regen-1',
   currentJsonTableData_ACU: {},
-  discardGenerationContextBySeq_ACU: vi.fn(),
-  discardLatestGenerationContext_ACU: vi.fn(),
   getCurrentIsolationKey_ACU: () => '',
-  isAutoUpdatingCard_ACU: false,
-  clearUserSendIntent_ACU: vi.fn(),
-  markUserSendIntent_ACU: vi.fn(),
-  isProcessing_Plot_ACU: false,
-  isQuietLikeGeneration_ACU: (type: any, params: any) => type === 'quiet' || Boolean(params?.quiet_prompt),
-  isRecentUserSendIntent_ACU: () => false,
-  loopState_ACU: { isLooping: false },
-  recordGenerationContext_ACU: vi.fn((type: any, params: any, dryRun: any) => {
-    const context = { seq: ++m.gate.generationSeq, type, params, dryRun };
-    m.gate.activeGenerations.push(context);
-    m.gate.lastGeneration = context;
-    return context;
-  }),
-  recordLastUserSend_ACU: vi.fn(),
   settings_ACU: { plotSettings: {} },
   evaluatePlotForGeneration_ACU: () => ({ process: false, reason: 'disabled' }),
   shouldProcessSummaryVectorIndexForGeneration_ACU: () => false,
-  _set_allChatMessages_ACU: vi.fn(),
-  _set_currentChatFileIdentifier_ACU: vi.fn(),
-  _set_currentJsonTableData_ACU: vi.fn(),
-  _set_independentTableStates_ACU: vi.fn(),
-  _set_lastTotalAiMessages_ACU: vi.fn(),
   _set_tempPlotToSave_ACU: vi.fn(),
 }));
 vi.mock('../../../src/service/table/storage-mode', () => ({ isSqliteMode: () => false }));
@@ -188,7 +154,7 @@ vi.mock('../../../src/shared/host-input', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/shared/host-input')>();
   return {
     ...actual,
-    getSendTextareaValue_ACU: () => '',
+    getSendTextareaValue_ACU: () => m.input,
     setSendTextareaValue_ACU: vi.fn(),
     beginHostGenerationUi_ACU: () => () => {},
     releaseHostSendLock_ACU: vi.fn(),
@@ -222,14 +188,20 @@ vi.mock('../../../src/service/table/native-swipe-table', () => ({
 }));
 
 import { mainInitialize_ACU } from '../../../src/presentation/bootstrap/init';
+import { generationGate_ACU as gate, markUserSendIntent_ACU } from '../../../src/service/runtime/state-manager';
+import { releaseHostSendLock_ACU } from '../../../src/shared/host-input';
 
 describe('混合算法召回（含决策模型）在删楼回滚与编辑后 regenerate 场景的触发', () => {
   let initialized = false;
 
   beforeEach(async () => {
     m.api.chat = [];
-    m.gate.activeGenerations = [];
-    m.gate.generationSeq = 0;
+    gate.activeGenerations = [];
+    gate.generationSeq = 0;
+    gate.lastGeneration = null;
+    gate.userSendIntentArmed = false;
+    m.input = '';
+    vi.mocked(releaseHostSendLock_ACU).mockClear();
     m.hybridEnabled = true;
     m.orderLog = [];
     m.waitForPendingRefresh.mockReset().mockImplementation(async () => {
@@ -251,6 +223,93 @@ describe('混合算法召回（含决策模型）在删楼回滚与编辑后 reg
       initialized = true;
     }
   });
+
+  it.each(['click', 'keydown'])('#109 早退未发 ENDED 后宿主恢复空闲，%s 能再次发送', async kind => {
+    document.body.innerHTML = '<button id="send_but"></button><textarea id="send_textarea"></textarea><button id="mes_stop" style="display:none"></button>';
+    const send = () => kind === 'click'
+      ? document.getElementById('send_but')!.click()
+      : document.getElementById('send_textarea')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    try {
+      const source = m.api.eventSource;
+      send();
+      document.body.classList.add('hideAllSwipeButtons');
+      await source.emit('generation_started', 'normal', {}, false);
+      // 宿主尚在处理命令，停止按钮还未出现，不能把第二次点击留给其他生成。
+      send();
+      expect(gate.userSendIntentArmed).toBe(false);
+      document.body.classList.remove('hideAllSwipeButtons');
+      document.getElementById('mes_stop')!.style.display = 'flex';
+      send();
+      expect(gate.userSendIntentArmed).toBe(false);
+      document.getElementById('mes_stop')!.style.display = 'none';
+      send();
+      await source.emit('generation_started', 'normal', {}, false);
+      expect(gate.lastGeneration?.userSendIntent).toBe(true);
+      expect(gate.activeGenerations).toEqual([gate.lastGeneration]);
+    } finally {
+      document.body.classList.remove('hideAllSwipeButtons');
+      document.body.replaceChildren();
+    }
+  });
+
+  it('#107 MVU 普通生成时末楼为 AI，非空草稿不能挂起召回或阻断请求', async () => {
+    m.api.chat = [{ is_user: false, mes: 'AI 回复' }];
+    m.input = '。';
+    const source = m.api.eventSource;
+    await source.emit('generation_started', 'normal', {}, false);
+    await source.emit('generation_after_commands', 'normal', {}, false);
+    await source.emit('worldinfo_entries_loaded', {});
+    await source.emit('generate_after_data', {}, false);
+    expect(m.runHybridRecall).not.toHaveBeenCalled();
+  });
+
+  it('#107 无发送意图时仅使用现有用户楼，不等草稿入楼', async () => {
+    m.api.chat = [{ is_user: true, mes: '已发送' }];
+    m.input = '下一轮草稿';
+    const source = m.api.eventSource;
+    await source.emit('generation_started', 'normal', {}, false);
+    await source.emit('generation_after_commands', 'normal', {}, false);
+    await source.emit('worldinfo_entries_loaded', {});
+    await source.emit('generate_after_data', {}, false);
+    expect(m.runHybridRecall).toHaveBeenCalledWith(expect.objectContaining({ userInput: '已发送' }));
+  });
+
+  it.each([['normal', {}, true], ['quiet', {}, false], ['normal', { automatic_trigger: true }, false]])(
+    '#109 正文取消后插入 %s/%j/dryRun=%s 仍解锁并只移除正文', async (type, params, dryRun) => {
+      m.api.chat = [{ is_user: false, mes: 'AI 回复' }];
+      m.input = '本轮发送';
+      const source = m.api.eventSource;
+      markUserSendIntent_ACU();
+      await source.emit('generation_started', 'normal', {}, false);
+      const cancelled = gate.lastGeneration;
+      await source.emit('generation_after_commands', 'normal', {}, false);
+      // 未收到 USER_MESSAGE_RENDERED，正文请求边界传播取消，解锁安排在下一宏任务。
+      await expect(source.emit('generate_after_data', {}, false)).rejects.toMatchObject({ name: 'AbortError' });
+      await source.emit('generation_started', type, params, dryRun);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(releaseHostSendLock_ACU).toHaveBeenCalledOnce();
+      expect(gate.activeGenerations).not.toContain(cancelled);
+      expect(gate.activeGenerations).toEqual(dryRun ? [] : [gate.lastGeneration]);
+    },
+  );
+
+  it.each([['normal', {}, true], ['quiet', {}, false], ['normal', { quiet_prompt: '后台' }, false]])(
+    '#109 AFTER_COMMANDS 前插入 %s/%j/dryRun=%s，仍按本轮发送等待入楼', async (type, params, dryRun) => {
+      m.api.chat = [{ is_user: false, mes: 'AI 回复' }];
+      m.input = '本轮发送';
+      const source = m.api.eventSource;
+      markUserSendIntent_ACU();
+      await source.emit('generation_started', 'normal', {}, false);
+      const body = gate.lastGeneration;
+      await source.emit('generation_started', type, params, dryRun);
+      await source.emit('generation_after_commands', 'normal', {}, false);
+      m.api.chat.push({ is_user: true, mes: '真实用户楼' });
+      await source.emit('user_message_rendered', 1);
+      await source.emit('generate_after_data', {}, false);
+      expect(m.runHybridRecall).toHaveBeenCalledWith(expect.objectContaining({ userInput: '真实用户楼' }));
+      expect(body?.userSendIntent).toBe(false);
+    },
+  );
 
   it('删除最新 AI 回复回滚后编辑 User 发言并 regenerate：等待回滚完成、按最新 User 发言重算并同步世界书蓝灯', async () => {
     // 1. 原始对话：开场白 + User「前往城镇」+ AI 回复
