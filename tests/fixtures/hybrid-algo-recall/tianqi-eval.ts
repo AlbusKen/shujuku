@@ -12,7 +12,7 @@ import {
 } from '../../../scripts/benchmark-hybrid-vs-llm.ts';
 import { buildReviewDictionary, maintainReviewDictionary, type ReviewRow } from './review-dictionary.ts';
 import { formatTag, parseFillTag, parseReviewTag, REVIEW_SECTION_LIMIT } from './review-tags.ts';
-import { buildGradedReferenceMessages, parseGradedMatches } from './review-reference.ts';
+import { buildGradedReferenceMessages, parseGradedMatches, ReferenceStop } from './review-reference.ts';
 import type { TianqiFloor_ACU } from './tianqi-replay.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -62,13 +62,17 @@ async function streamChat(messages: LlmChatMessage_ACU[], maxTokens: number): Pr
 }
 
 async function ask(id: string, messages: LlmChatMessage_ACU[], maxTokens: number) {
+  function checked(reply: LlmRecallInvokeResponse_ACU) {
+    if (id.startsWith('ref-') && (reply.completionTokens ?? 0) >= maxTokens) throw new ReferenceStop(`${id} 达到输出上限`);
+    return reply.content;
+  }
   const fingerprint = createHash('sha256').update(JSON.stringify(messages)).digest('hex');
   if (existsSync(pathFor(id))) {
     const record = read(id);
     if (record.fingerprint !== fingerprint || (config && record.model !== config.model)) {
       throw Error(`${id}: 输入或模型已变更，不复用旧检查点`);
     }
-    return record.content as string;
+    return checked(record);
   }
   if (!config) throw Error(`${id}: 缺少检查点，需 --live 及模型环境变量`);
   let reply: LlmRecallInvokeResponse_ACU;
@@ -86,7 +90,7 @@ async function ask(id: string, messages: LlmChatMessage_ACU[], maxTokens: number
   const record = JSON.stringify({ fingerprint, ...reply });
   if (record.includes(config.apiKey)) throw Error('响应含凭据，禁止落盘');
   writeFileSync(pathFor(id), record, { flag: 'wx' });
-  return reply.content;
+  return checked(reply);
 }
 
 interface Chronicle { code: string; body: string }
@@ -247,30 +251,37 @@ async function references(sample: TianqiFloor_ACU[], mode: string) {
   console.log('预计请求', jobs.length * 2, '输入 token', jobs.reduce((n, j) => n + 2 * estimateMessagesTokenCount_ACU(j.messages), 0),
     '最大输出 token', jobs.length * 2 * budget);
   if (mode === 'estimate') return;
-  if (!existsSync(pathFor('increment-81-snapshot'))) throw Error('先完成增量审校');
-  if (mode === 'pilot') {
-    const { floor, valid, messages } = jobs[0];
-    const content = await ask(`ref-${floor}-1`, messages, budget);
-    const parsed = parseGradedMatches(content, valid);
-    if (!content.trim().endsWith('</recall>')) throw Error('单楼试跑输出未闭合');
-    console.log('pilot', floor, parsed.size, 'matches, closed recall');
-    return;
-  }
-  if (!existsSync(pathFor(`ref-${jobs[0].floor}-1`))) throw Error('先单楼试跑');
+
+  const pilotId = `ref-${jobs[0].floor}-1`;
+  if (mode !== 'pilot' && !existsSync(pathFor(pilotId))) throw Error('先单楼试跑');
   type Matches = ReturnType<typeof parseGradedMatches>;
   const results: NonNullable<Awaited<ReturnType<typeof run>>>[] = [], failed: number[] = [];
   let consistent = 0, observed = 0, intersection = 0, total = 0;
+  const observe = (ok: boolean) => { observed++; if (ok) consistent++; };
+  const content = await ask(pilotId, jobs[0].messages, budget);
+  let pilot: Matches;
+  try {
+    pilot = parseGradedMatches(content, jobs[0].valid, 20, observe);
+    if (!content.trim().endsWith('</recall>')) throw Error('单楼试跑输出未闭合');
+  } finally {
+    console.log('pilot', jobs[0].floor, { consistent, observed });
+  }
+  if (mode === 'pilot') return;
+  let stopped = '';
   async function run({ floor, valid, messages }: typeof jobs[number]) {
     const runs: Matches[] = [];
     let retries = 0;
     for (const round of [1, 2]) {
       const id = `ref-${floor}-${round}`;
+      if (id === pilotId) { runs.push(pilot); continue; }
       while (true) {
+        if (stopped) return null;
         try {
           const content = await ask(id, messages, budget);
-          runs.push(parseGradedMatches(content, valid, 20, ok => { observed++; if (ok) consistent++; }));
+          runs.push(parseGradedMatches(content, valid, 20, observe));
           break;
         } catch (err) {
+          if (err instanceof ReferenceStop) stopped = `${id}: ${err.message}`;
           if ((err as Error).cause === 429 && retries < 3) {
             await delay(1000 * 2 ** retries++);
             continue;
@@ -299,6 +310,7 @@ async function references(sample: TianqiFloor_ACU[], mode: string) {
   while (pos < jobs.length) {
     const group = jobs.slice(pos, pos + (pos ? Math.min(config?.concurrency ?? 1, 8) : 1));
     const completed = await Promise.all(group.map(run));
+    if (stopped) throw Error(stopped);
     completed.forEach((r, i) => { if (r) results.push(r); else failed.push(group[i].floor); });
     pos += group.length;
     console.log({ pos, failed, intersection, total, consistent, observed, requests, tokens });
@@ -309,17 +321,18 @@ async function references(sample: TianqiFloor_ACU[], mode: string) {
 
 if (import.meta.main) {
   try {
-    const batch: Chronicle[] = read('614');
-    if (batch.length !== 85) throw Error('614 快照不完整');
-    if (process.argv[2] === 'review') await review(batch);
-    else if (process.argv[2] === 'increment') await review(batch, true);
-    else if (['fill', 'fill-first'].includes(process.argv[2])) {
-      if (!existsSync(pathFor('gold'))) throw Error('先完成全量审校');
-      await fill(batch, process.argv[2] === 'fill-first');
-    } else if (['estimate', 'pilot', 'references'].includes(process.argv[2])) {
+    if (['estimate', 'pilot', 'references'].includes(process.argv[2])) {
       await references(read('sample'), process.argv[2]);
+    } else {
+      const batch: Chronicle[] = read('614');
+      if (batch.length !== 85) throw Error('614 快照不完整');
+      if (process.argv[2] === 'review') await review(batch);
+      else if (process.argv[2] === 'increment') await review(batch, true);
+      else if (['fill', 'fill-first'].includes(process.argv[2])) {
+        if (!existsSync(pathFor('gold'))) throw Error('先完成全量审校');
+        await fill(batch, process.argv[2] === 'fill-first');
+      } else throw Error('未知阶段');
     }
-    else throw Error('未知阶段');
   } catch (e) {
     console.error((e as Error).message);
     process.exitCode = 1;

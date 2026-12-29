@@ -24,8 +24,16 @@ export function buildGradedReferenceMessages(
   ];
 }
 
+export class ReferenceStop extends Error {}
+
 export function parseGradedMatches(reply: string, validCodes: ReadonlySet<string>, topK = HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
   observe?: (consistent: boolean) => void) {
+  for (const section of ['all_am', 'match', 'recall']) {
+    const parts = reply.split(`<${section}>`);
+    const body = (parts[1] ?? '').split(`</${section}>`)[0];
+    const codes = body.match(section === 'all_am' ? /AM\d+/g : /^\s*AM\d+(?=\s*\|)/gm)?.map(s => s.trim()) ?? [];
+    if (parts.length > 2 || new Set(codes).size < codes.length) throw new ReferenceStop(`${section} 重复生成`);
+  }
   const block = /<match>([\s\S]*?)<\/match>/.exec(reply);
   if (!block) throw new Error('缺少完整 match');
   const selected = new Map<string, { type: string; grade: '实' | '弱' | '补位'; reason: string }>();
@@ -36,7 +44,7 @@ export function parseGradedMatches(reply: string, validCodes: ReadonlySet<string
     const [code, type, , , , reason, grade] = fields;
     const consistent = (type === '补位召回') === (grade === '补位');
     observe?.(consistent);
-    if (fields.length !== 7 || !validCodes.has(code) || selected.has(code) ||
+    if (fields.length !== 7 || !validCodes.has(code) ||
         !/^(因果链|人物关系|共同经历|物品线索|矛盾挑战|情感主题|地点延续|补位召回)$/.test(type) ||
         (grade !== '实' && grade !== '弱' && grade !== '补位') || !consistent) {
       invalid = true;
