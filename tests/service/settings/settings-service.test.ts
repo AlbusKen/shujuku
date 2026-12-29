@@ -960,12 +960,22 @@ describe('loadSettings_ACU', () => {
     }
   });
 
-  it('无旧 Agent 字段时迁移保留卡级接管，旧续写页关闭也不截断宿主续跑', async () => {
+  it.each([
+    [{ continuationPageEnabled: true, externalImportPageEnabled: false, desktopPetEnabled: true }, { continuation: true, externalImport: false, deskPet: true }],
+    [{ continuationPageEnabled: false, externalImportPageEnabled: true, desktopPetEnabled: false }, { continuation: false, externalImport: true, deskPet: false }],
+    [{}, { continuation: true, externalImport: true, deskPet: true }],
+  ])('旧续写、外部导入、桌宠开关 %j 分别迁移，缺省开启', (legacy, expected) => {
+    mockReadProfileSettings.mockReturnValue(legacy);
+    loadSettings_ACU();
+    expect(mockSettings.independentModules.enabled).toMatchObject(expected);
+  });
+
+  it('无旧 Agent 字段时迁移保留卡级接管，旧续写页关闭时续写模块关闭', async () => {
     const runtime = await import('../../../src/service/agent/agent-worldbook-runtime-state');
     mockReadProfileSettings.mockReturnValue({ continuationPageEnabled: false });
     loadSettings_ACU();
     expect(mockSettings.independentModules.enabled).toEqual({
-      agent: true, continuation: true, developer: false, worldSimulation: false,
+      agent: true, continuation: false, developer: false, worldSimulation: false,
       contentReplace: false, externalImport: true, deskPet: true, sqlConsole: true,
     });
     expect(runtime.isAgentWorldbookRuntimeEnabled_ACU()).toBe(false);

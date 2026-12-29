@@ -22,7 +22,6 @@ import { generateTableTabHTML } from './main-popup-table';
 import { generateCoreFuncTabHTML } from './main-popup-plot';
 import { generateDataMgmtTabHTML } from './main-popup-datamgmt';
 import { generateAdvancedTabHTML } from './main-popup-advanced';
-import { isSqliteMode } from '../../service/table/storage-mode';
 
 import { MAIN_POPUP_CSS_ACU } from './main-popup-styles';
 import { generateThemeSelectorHTML, bindThemeSelectorEvents } from '../theme/theme-selector';

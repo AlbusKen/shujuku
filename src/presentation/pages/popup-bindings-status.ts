@@ -3,7 +3,7 @@
 
 import { showToastr_ACU } from '../theme/toast';
 import { ACU_TOAST_CATEGORY_ACU, SCRIPT_ID_PREFIX_ACU } from '../../shared/constants';
-import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { logDebug_ACU } from '../../shared/utils';
 import { jQuery_API_ACU } from '../dom-utils';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { $popupInstance_ACU, $charCardPromptSegmentsContainer_ACU, $autoUpdateTokenThresholdInput_ACU, $autoUpdateThresholdInput_ACU, $autoUpdateFrequencyInput_ACU, $updateBatchSizeInput_ACU, $maxConcurrentGroupsInput_ACU, $skipUpdateFloorsInput_ACU, $retainRecentLayersInput_ACU, $tableMaxRetriesInput_ACU, $autoUpdateEnabledCheckbox_ACU, $standardizedTableFillEnabledCheckbox_ACU, $toastMuteEnabledCheckbox_ACU, $promptTemplateEnabledCheckbox_ACU, $tableEditLastPairOnlyCheckbox_ACU, $manualUpdateCardButton_ACU, $manualTableSelectAll_ACU, $manualTableSelectNone_ACU } from '../state/ui-refs';

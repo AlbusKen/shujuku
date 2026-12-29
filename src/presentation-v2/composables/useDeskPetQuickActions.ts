@@ -558,7 +558,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         if (!pinia) throw new Error('v2 app was not mounted.');
         useRouterStore(pinia).setActivePage(LOG_PAGE_ID);
       } catch {
-        notify_ACU('warning', '运行日志打开失败，请在仪表盘里手动进入高级工具页。', { title: '打开日志' });
+        notify_ACU('warning', '运行日志打开失败，请手动进入「运行日志」页。', { title: '打开日志' });
       }
     })();
   }

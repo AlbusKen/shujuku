@@ -394,7 +394,8 @@ describe("DashboardPage", () => {
     // 基础设置默认呈现
     expect(text).toContain("基础设置");
     expect(text).not.toContain("功能开关");
-    expect(text).toContain("高级设置");
+    expect(text).not.toContain("高级设置");
+    expect(text).toContain("模块中心");
     expect(text).toContain("自动更新");
     expect(text).toContain("静默模式");
     expect(page!.querySelector('[data-acu-toggle-key="desktopPetEnabled"]')).toBeNull();
@@ -645,7 +646,7 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("运行日志报错会在健康面板解释并统一跳转高级工具", async () => {
+  it("运行日志报错会在健康面板解释并统一跳转运行日志页", async () => {
     const { mount } = await mountDashboardPage();
     const { pushLog } = await import("../../../src/shared/log-buffer");
 

@@ -8,16 +8,7 @@ export const dashboardCopy = {
       "这里会显示当前聊天和已开功能正不正常。只有标为“需要处理”的项目才会影响使用；“未启用”或“待准备”不必理会。",
     togglesTitle: "开关",
     togglesDescription:
-      "基础设置：随时可以开关；高级设置：调整后可能会影响运行，需谨慎修改。",
-  },
-  groups: {
-    ariaLabel: "开关分组切换",
-    basic: "基础设置",
-    advanced: "高级设置",
-  },
-  developerToggle: {
-    label: "启用开发者选项",
-    description: "默认关闭。显示开发者页面，不推荐无经验用户启用。",
+      "基础设置随时可以开关。独立功能请到「模块中心」开启或关闭（进阶模式及以上）。",
   },
   storage: {
     sectionLabel: "存储模式",
@@ -39,7 +30,6 @@ export const dashboardCopy = {
     switched(mode: StorageMode): string {
       return `已切换到 ${dashboardCopy.storage.modeLabel(mode)} 模式。`;
     },
-    switchFailed: "存储模式切换失败。",
   },
   api: {
     title: "API",
@@ -199,15 +189,6 @@ export const dashboardCopy = {
     ): string {
       return `${reason}本次前端会话累计 ${errorCount} 条 Error、${warnCount} 条 Warn，最近一条来自 ${tag}。`;
     },
-    apiIssue: "最近报错指向 API 配置或连接问题，填表请求可能没发出去。",
-    outputFormatIssue:
-      "最近报错指向填表输出格式问题，AI 返回的内容没被识别成有效改表指令。",
-    commandParseIssue: "最近报错指向填表指令解析问题，可能有部分修改没生效。",
-    sqlIssue:
-      "最近报错指向 SQL 语法或表结构问题，请检查表格模板、列名和 SQL 填表提示词。",
-    saveIssue: "最近报错指向保存失败，表格虽已修改，但没成功保存进聊天记录。",
-    genericError: "运行日志中有报错，请去高级工具查看具体内容。",
-    genericWarning: "运行日志中有警告，请去高级工具确认是否需要处理。",
   },
   tableStatus: {
     none: "无",
@@ -225,11 +206,6 @@ export const dashboardCopy = {
       label: "静默模式",
       description:
         "默认关闭。开启后不再弹出任何弹窗，报错仅会写入日志。",
-    },
-    desktopPet: {
-      label: "桌面宠物",
-      description:
-        "默认开启。开启后通知弹窗会出现在桌宠身边。",
     },
     deskPetJokes: {
       label: "冷笑话插播",
@@ -250,28 +226,5 @@ export const dashboardCopy = {
       description:
         "开启后会进行流式生成；关闭后则是直接完整输出结果。",
     },
-    continuation: {
-      label: "智能续写",
-      description: "手动功能。代替你自动发送提示词，让 AI 持续续写。",
-    },
-    worldSimulation: {
-      label: "格林推演",
-      description: "自动推演主角看不见的幕后变化，确认后能把角色能察觉到的场外信号写进正文。",
-    },
-    externalImport: {
-      label: "外部导入",
-      description:
-        "手动功能。将 TXT 转换为世界书条目，方便制作角色卡。",
-    },
-    contentReplace: {
-      label: "正文替换",
-      description:
-        "默认关闭。开启后每轮正文生成完，会自动检查并优化 AI 回复。",
-    },
-  },
-  templatePreset: {
-    defaultName: "默认预设",
-    globalScope: "全局",
-    readFailed: "读取失败",
   },
 };

@@ -595,7 +595,7 @@ export function useDataManagement() {
       const baseText = `已删除 ${scopeText}${worldbookDeleted ? `，并清理 ${worldbookDeleted} 个世界书条目` : ''}`;
       if (sqliteReloadWarning) {
         message.value = null;
-        toast.warning(`${baseText}，${sqliteReloadWarning}；请刷新聊天并查看「高级工具 → 运行日志」。`, { muteable: false, durationMs: 6000 });
+        toast.warning(`${baseText}，${sqliteReloadWarning}；请刷新聊天并查看「运行日志」页。`, { muteable: false, durationMs: 6000 });
         return;
       }
       setMessage(message, 'success', `${baseText}。`);

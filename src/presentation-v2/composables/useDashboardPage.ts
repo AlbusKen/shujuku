@@ -26,18 +26,12 @@ import { resolveTableHistoryStateFromChat_ACU } from "../../service/table/table-
 import { getCurrentTableDisplayData_ACU } from "../../service/settings/settings-readers";
 import { ensurePromptTemplateEnabled_ACU, setAutoUpdateEnabled_ACU } from "../../service/settings/settings-write-service";
 import { getSortedSheetKeys_ACU } from "../../service/template/chat-scope";
-import { getActiveTemplatePresetMeta_ACU } from "../../service/template/template-preset-service";
-import { getCurrentFlightModeState_ACU } from "../../service/flight-mode/flight-mode-state";
 import {
   getCurrentVectorMemoryConfig_ACU,
   validateSummaryVectorIndexConfig_ACU,
 } from "../../service/vector/vector-memory-config";
 import { validateDDLTextAgainstHeaders_ACU } from "../../shared/ddl-utils";
-import {
-  DEFAULT_CHAR_CARD_PROMPT_ACU,
-  DEFAULT_CHAR_CARD_PROMPT_SQL_ACU,
-} from "../../shared/defaults-json.js";
-import { getAllLogs, subscribe, type LogEntry } from "../../shared/log-buffer";
+import { getAllLogs, subscribe } from "../../shared/log-buffer";
 import { resolveLogErrorHint } from "./log-error-hints";
 import { notifyNoticeSettingsChanged_ACU } from "../../shared/notice-hub";
 import type { StorageMode } from "../../shared/table-storage-provider";
@@ -102,8 +96,6 @@ export interface DashboardPageState {
   chatFileIdentifier: Ref<string>;
   aiMessageCount: ComputedRef<number>;
   coreApisReady: Ref<boolean>;
-  isolationKey: Ref<string>;
-  storageMode: Ref<StorageMode>;
   tableRows: ComputedRef<DashboardTableStatusRow[]>;
   hasTables: ComputedRef<boolean>;
   basicToggles: ComputedRef<DashboardToggleItem[]>;
@@ -115,29 +107,22 @@ export interface DashboardPageState {
 interface Snapshot {
   chatFileIdentifier: string;
   coreApisReady: boolean;
-  isolationKey: string;
   storageMode: StorageMode;
 }
 
 let deferLogRefresh = false;
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value ?? null));
-}
 
 function safeReadSnapshot(): Snapshot {
   try {
     return {
       chatFileIdentifier: String(currentChatFileIdentifier_ACU || ""),
       coreApisReady: coreApisAreReady_ACU === true,
-      isolationKey: String(getCurrentIsolationKey_ACU?.() || ""),
       storageMode: getCurrentStorageMode(),
     };
   } catch {
     return {
       chatFileIdentifier: "",
       coreApisReady: false,
-      isolationKey: "",
       storageMode: "native",
     };
   }
@@ -696,7 +681,6 @@ export function useDashboardPage(): DashboardPageState {
   const initial = safeReadSnapshot();
   const chatFileIdentifier = ref(initial.chatFileIdentifier);
   const coreApisReady = ref(initial.coreApisReady);
-  const isolationKey = ref(initial.isolationKey);
   const storageMode = ref<StorageMode>(initial.storageMode);
   const dataRefreshTick = ref(0);
   const logRefreshTick = ref(0);
@@ -876,7 +860,6 @@ export function useDashboardPage(): DashboardPageState {
     const next = safeReadSnapshot();
     chatFileIdentifier.value = next.chatFileIdentifier;
     coreApisReady.value = next.coreApisReady;
-    isolationKey.value = next.isolationKey;
     storageMode.value = next.storageMode;
     dataRefreshTick.value++;
   }
@@ -930,16 +913,12 @@ export function useDashboardPage(): DashboardPageState {
       notifyNoticeSettingsChanged_ACU();
     }
     dataRefreshTick.value++;
-    dataRefreshTick.value++;
   }
-
 
   return {
     chatFileIdentifier,
     aiMessageCount,
     coreApisReady,
-    isolationKey,
-    storageMode,
     tableRows,
     hasTables,
     basicToggles,
@@ -947,22 +926,4 @@ export function useDashboardPage(): DashboardPageState {
     refresh,
     setToggle,
   };
-}
-
-/** 模板预设状态条数据来源（与"当前活动 API / 当前剧情推进预设"并列展示）。 */
-export interface TemplatePresetSnapshot {
-  displayName: string;
-  scopeLabel: string;
-}
-
-export function readActiveTemplatePresetSnapshot(): TemplatePresetSnapshot {
-  try {
-    const meta = getActiveTemplatePresetMeta_ACU();
-    return {
-      displayName: String(meta.displayName || dashboardCopy.templatePreset.defaultName),
-      scopeLabel: String(meta.scopeLabel || dashboardCopy.templatePreset.globalScope),
-    };
-  } catch {
-    return { displayName: dashboardCopy.templatePreset.readFailed, scopeLabel: "" };
-  }
 }
