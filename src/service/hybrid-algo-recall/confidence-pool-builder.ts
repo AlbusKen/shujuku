@@ -20,8 +20,6 @@ export const CONFIDENCE_POOL_CACHE_MAX_ACU = 8;
 const TOP_COOCCURRENCE_EDGES_PER_ENTITY_ACU = 8;
 const TOP_COOCCURRENCE_EDGES_PER_CONCEPT_ACU = 12;
 const MIN_COOCCURRENCE_COUNT_ACU = 2;
-const SUBTEXT_CUE_MAX_DF_RATIO_ACU = 0.16;
-const SUBTEXT_CUE_DF_GATE_MIN_DOCS_ACU = 10;
 
 interface ConfidencePoolCacheEntry_ACU {
   pool: ConfidencePoolSnapshot_ACU;
@@ -265,7 +263,7 @@ export function buildConfidencePoolFromCorpus_ACU(
   }
 
   // =========================================================================
-  // 2. 10 组跨题材基础概念槽骨架（初始 confidence = 0.65）
+  // 2. 主题层基础概念槽骨架（初始 confidence = 0.65）
   // =========================================================================
   const baseTermToConceptIds = new Map<string, string[]>();
   for (const slot of BASE_CONCEPT_SLOTS_ACU) {
@@ -300,27 +298,6 @@ export function buildConfidencePoolFromCorpus_ACU(
   const rowDiscoveredAliases = new Map<string, Record<string, string[]>>();
   const rowEntityRoles = new Map<string, Record<string, RecallTagEntityRole_ACU>>();
   const totalDocs = corpus.rows.length;
-
-  // 预统计暗指/潜台词词条的文档频次（DF 抗噪保护：过滤高频泛化暗指词，防止污染概念索引与共现图谱）
-  const subtextCueDf = new Map<string, number>();
-  for (const row of corpus.rows) {
-    const cues = row.parsedRecallTags.subtextCues || [];
-    if (cues.length === 0) continue;
-    const seenRowCues = new Set<string>();
-    for (const rawCue of cues) {
-      const normCue = normalizeSurface_ACU(rawCue);
-      if (normCue.length < 2 || seenRowCues.has(normCue)) continue;
-      seenRowCues.add(normCue);
-      subtextCueDf.set(normCue, (subtextCueDf.get(normCue) || 0) + 1);
-    }
-  }
-  const maxSubtextCueDf = Math.max(3, Math.floor(totalDocs * SUBTEXT_CUE_MAX_DF_RATIO_ACU));
-  const isSelectiveSubtextCue = (rawCue: string): boolean => {
-    const normCue = normalizeSurface_ACU(rawCue);
-    if (normCue.length < 2) return false;
-    if (totalDocs < SUBTEXT_CUE_DF_GATE_MIN_DOCS_ACU) return true;
-    return (subtextCueDf.get(normCue) || 0) <= maxSubtextCueDf;
-  };
 
   const markEntityRow = (entityId: string, row: ExtractedChronicleRow_ACU) => {
     let set = entityDistinctRows.get(entityId);
@@ -492,21 +469,6 @@ export function buildConfidencePoolFromCorpus_ACU(
       }
     }
 
-    // 3c. v3 暗指/潜台词词条注册为概念检索触发词（带 DF 抗噪门控：跳过高频泛化暗指词，避免稀释概念 IDF 与污染图谱）
-    for (const rawCue of row.parsedRecallTags.subtextCues || []) {
-      if (!isSelectiveSubtextCue(rawCue)) continue;
-      const normCue = normalizeSurface_ACU(rawCue);
-      if (termToConceptIds.has(normCue)) continue;
-      for (const baseTerm of sortedBaseTerms) {
-        if (baseTerm.length >= 2 && normCue.includes(baseTerm)) {
-          const baseIds = baseTermToConceptIds.get(baseTerm) || [];
-          for (const baseId of baseIds) {
-            addTermToConceptIndex_ACU(termToConceptIds, rawCue, baseId);
-          }
-        }
-      }
-    }
-
     explicitRowEntities.set(row.rowId, rowEntSet);
     explicitRowConcepts.set(row.rowId, rowConSet);
     rowDiscoveredAliases.set(row.rowId, aliasesMap);
@@ -550,7 +512,6 @@ export function buildConfidencePoolFromCorpus_ACU(
     const allEntities = new Set<string>(expEntities);
     const allConcepts = new Set<string>(expConcepts);
     const subtextCues = [...(row.parsedRecallTags.subtextCues || [])];
-    const selectiveSubtextCues = subtextCues.filter(isSelectiveSubtextCue);
 
     const fullText = [
       row.location,
@@ -569,17 +530,6 @@ export function buildConfidencePoolFromCorpus_ACU(
     const matchedConcepts = matchPoolConcepts_ACU(fullText, interimPool);
     for (const conceptId of matchedConcepts.keys()) {
       allConcepts.add(conceptId);
-    }
-
-    // 仅由 DF 门控后的暗指词桥接出的补充概念单独存放（不混入 allConcepts，避免稀释概念余弦分母与污染 PMI 共现图）
-    const subtextConceptIds: string[] = [];
-    if (selectiveSubtextCues.length > 0) {
-      const subtextMatched = matchPoolConcepts_ACU(selectiveSubtextCues.join(' '), interimPool);
-      for (const conceptId of subtextMatched.keys()) {
-        if (!allConcepts.has(conceptId)) {
-          subtextConceptIds.push(conceptId);
-        }
-      }
     }
 
     for (const entityId of allEntities) {
@@ -605,7 +555,6 @@ export function buildConfidencePoolFromCorpus_ACU(
       salience,
       openHooks: [...row.parsedRecallTags.openHooks],
       subtextCues,
-      ...(subtextConceptIds.length > 0 ? { subtextConceptIds } : {}),
       hasRecallTag: row.parsedRecallTags.hasStructuredFormat,
       schemaVersion: 1,
     });
