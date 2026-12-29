@@ -220,6 +220,57 @@ describe('酒馆传输扩展的工具选择兼容', () => {
 
 describe('各酒馆渠道的 API 请求日志', () => {
   beforeEach(() => setApiLogEnabled(true));
+
+  it('#105 连续单词字符和长 token 键名不触发回溯卡顿', () => {
+    // 先用小样本快速暴露回溯，避免回归时直接卡在 20 万字符上。
+    for (const length of [2_000, 200_000]) {
+      const word = 'a'.repeat(length);
+      const start = performance.now();
+      createApiRequestLog_ACU('API直连', '请求', `${word} ${word}token=long-value`);
+      expect(performance.now() - start).toBeLessThan(200);
+      expect(getAllLogs().at(-1)!.message).toContain(`${word} ${word}token="[已隐藏凭据]"`);
+    }
+  });
+
+  it.each(['Authorization', 'api_key', 'X-Api-Key', 'password', 'passwd', 'secret', 'Cookie', 'csrf', 'session-id', 'refreshToken'])(
+    '#105 隐藏 JSON 和 key=value 中的 %s 及其回显', key => {
+      const log = createApiRequestLog_ACU('API直连', '请求', JSON.stringify({ nested: { [key]: 'json-value' }, note: 'json-value' }));
+      log.write('回复', `${key}=plain-value 正文 plain-value json-value`);
+      const [request, response] = getAllLogs();
+      expect(request.message).toContain(`"${key}": "[已隐藏凭据]"`);
+      expect(request.message).toContain('"note": "[已隐藏凭据]"');
+      expect(response.message).toContain(`${key}="[已隐藏凭据]" 正文 [已隐藏凭据] [已隐藏凭据]`);
+    },
+  );
+
+  it('#105 隐藏 URL 用户、密码、查询参数、附加标头和 Bearer 的回显', () => {
+    const log = createApiRequestLog_ACU('API直连', '请求 https://alice:p%40ss@example.test/v1?model=query-value', {
+      custom_include_headers: 'X-Extra: "yaml-value"\nX-Other: header-value',
+      headers: { Authorization: 'Bearer auth-value' },
+    });
+    log.write('回复', '回显 alice p@ss p%40ss query-value yaml-value header-value auth-value');
+    const [request, response] = getAllLogs();
+    expect(request.message).toContain('请求 https://example.test/v1\n');
+    expect(request.message).not.toMatch(/yaml-value|header-value|auth-value/);
+    expect(response.message).toContain('回显' + ' [已隐藏凭据]'.repeat(7));
+  });
+
+  it('#105 普通字段里的凭据与未加引号的 Bearer 也要隐藏', () => {
+    createApiRequestLog_ACU('API直连', '请求', 'note: password=inner-value Authorization: Bearer auth-value 回显 inner-value auth-value');
+    expect(getAllLogs()[0].message).toContain('note: password="[已隐藏凭据]" Authorization: "[已隐藏凭据]" 回显 [已隐藏凭据] [已隐藏凭据]');
+  });
+
+  it('#105 短值只隐藏原字段，不替换正文中的数字和短词；四字符仍隐藏回显', () => {
+    const log = createApiRequestLog_ACU('API直连', '请求 https://example.test/?n=0', {
+      headers: { 'X-Flag': '1', Authorization: 'Bearer 22' },
+      custom_include_headers: 'X-Mode: abc', password: 'abcd',
+    });
+    log.write('回复', 'token=1 正文 101 22 abc abcd');
+    const [request, response] = getAllLogs();
+    expect(request.message).toContain('"headers": "[已隐藏凭据]"');
+    expect(response.message).toContain('token="[已隐藏凭据]" 正文 101 22 abc [已隐藏凭据]');
+  });
+
   it('generateRaw 记录可见参数与完整返回值，不改参数或读取 getter', async () => {
     const prompt = '完整提示词'.repeat(2000);
     const getter = vi.fn(() => { throw new Error('不应读取'); });

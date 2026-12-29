@@ -42,15 +42,23 @@ function snapshot(value: unknown, secrets: Set<string>, ancestors = new Set<obje
     return copy;
 }
 
+// 短值仍在原字段隐藏，但不在正文中替换常见数字、短词或 Bearer 的短令牌。
+function rememberSecret(value: string, secrets: Set<string>): void {
+    const bearer = /^Bearer\s+/i.exec(value);
+    for (const part of bearer ? [value, value.slice(bearer[0].length)] : [value]) {
+        if (part.length >= 4 && part !== HIDDEN) secrets.add(part);
+    }
+}
+
 function collectSecrets(value: unknown, secrets: Set<string>, seen = new Set<object>()): void {
     if (value === HIDDEN) return;
     if (typeof value === 'string') {
-        if (value && value !== HIDDEN) secrets.add(value);
+        rememberSecret(value, secrets);
         // 标头块可能是 YAML 或 Header: Value；所有附加标头值均视为凭据。
         try { const parsed = parseYaml(value); if (parsed && typeof parsed === 'object') collectSecrets(parsed, secrets, seen); } catch { /* 保留逐行提取。 */ }
         for (const line of value.split('\n')) {
             const colon = line.indexOf(':');
-            if (colon > 0) { const part = line.slice(colon + 1).trim(); if (part) secrets.add(part); }
+            if (colon > 0) rememberSecret(line.slice(colon + 1).trim(), secrets);
         }
     } else if (value && typeof value === 'object' && !seen.has(value)) {
         seen.add(value);
@@ -67,23 +75,36 @@ function redactText(text: string, secrets: Set<string>): string {
         try {
             const url = new URL(raw);
             for (const part of [url.username, url.password, ...url.searchParams.values()]) {
-                if (part) { secrets.add(part); try { secrets.add(decodeURIComponent(part)); } catch { /* 保留原值。 */ } }
+                if (!part) continue;
+                rememberSecret(part, secrets);
+                try { rememberSecret(decodeURIComponent(part), secrets); } catch { /* 保留原值。 */ }
             }
             if (!url.search && !url.username && !url.password) return raw;
             url.search = ''; url.username = ''; url.password = '';
             return url.toString();
         } catch { return raw; }
     });
-    result = result.replace(/((?:["']?[\w-]*(?:authorization|api[-_]?key|password|passwd|secret|cookie|csrf|session[-_]?id|[\w-]*token)["']?)\s*[:=]\s*)("(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}]+)/gi,
-        (_match, prefix: string, value: string) => {
-            try { collectSecrets(JSON.parse(value), secrets); } catch { collectSecrets(value.replace(/^['"]|['"]$/g, ''), secrets); }
-            return prefix + JSON.stringify(HIDDEN);
-        });
-    for (const secret of [...secrets].filter(Boolean).sort((a, b) => b.length - a.length)) {
+    // 只从键名边界开始匹配，避免无分隔符的长串从每个字符重新扫描。
+    // 仅在敏感键后就地读取值，普通字段内的嵌套凭据仍由下一轮扫描。
+    const field = /(?<![\w-])([\w-]+)["']?\s*[:=]\s*/g;
+    const fieldValue = /"(?:\\.|[^"\\])*"|'[^']*'|(?:Bearer[ \t]+)?[^\s,;}]+/iy;
+    let start = 0;
+    let redacted = '';
+    let match: RegExpExecArray | null;
+    while ((match = field.exec(result))) {
+        if (!/(?:authorization|api[-_]?key|password|passwd|secret|cookie|csrf|session[-_]?id|token)$/i.test(match[1])) continue;
+        fieldValue.lastIndex = field.lastIndex;
+        const value = fieldValue.exec(result)?.[0];
+        if (!value) continue;
+        try { collectSecrets(JSON.parse(value), secrets); } catch { collectSecrets(value.replace(/^['"]|['"]$/g, ''), secrets); }
+        redacted += result.slice(start, field.lastIndex) + JSON.stringify(HIDDEN);
+        start = field.lastIndex = fieldValue.lastIndex;
+    }
+    result = redacted + result.slice(start);
+    for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
         for (const form of new Set([secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)])) {
             result = result.split(form).join(HIDDEN);
         }
-        if (/^Bearer\s+/i.test(secret)) result = result.split(secret.replace(/^Bearer\s+/i, '')).join(HIDDEN);
     }
     return result;
 }
