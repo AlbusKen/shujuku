@@ -2,6 +2,7 @@
  * node tests/fixtures/hybrid-algo-recall/tianqi-eval.ts <review|fill-first|fill|increment|estimate|pilot|references> [--live]
  * 离线：baseline 或 spot，可加 --partial 仅统计停损前成功配对的样本。5.8 用 learn，收紧审校用 strict。
  * 离线盲评：packets 导出评审包和独立排序；将 core-*.json 数组放入 judge/ 后执行 core，结果见 judge/scores.json。
+ * 横评：offline 从冻结的 algo-rankings.json 导出 v0、生成基线与划分；compare 读取 judge/rankings/*.json。
  * 默认只读已冻结回复。--live 仅补齐缺失回复；不把请求、错误正文或请求头写入检查点。
  */
 import { createHash } from 'node:crypto';
@@ -12,6 +13,7 @@ import {
   resolveOpenAiBenchmarkConfigFromEnv_ACU,
   type LlmChatMessage_ACU, type LlmRecallInvokeResponse_ACU,
 } from '../../../scripts/benchmark-hybrid-vs-llm.ts';
+import { sparseSearchBm25_ACU } from '../../../src/service/vector/summary-vector-hybrid-retrieval.ts';
 import { buildReviewDictionary, maintainReviewDictionary, type ReviewRow } from './review-dictionary.ts';
 import { formatTag, parseFillTag, parseReviewTag, REVIEW_SECTION_LIMIT } from './review-tags.ts';
 import { buildGradedReferenceMessages, parseGradedMatches, ReferenceStop } from './review-reference.ts';
@@ -392,8 +394,12 @@ function exportPackets() {
   console.log('盲评包', sample.length, '楼');
 }
 
-function scoreCore(reviews: SourcedJudgment[], rankings: Rankings, groups: Record<number, string>, tagged?: Rankings) {
-  const recentFixed: { floor: number; code: string; reason: string }[] = [];
+type Layers = Record<number, string[]>;
+function scoreCore(reviews: SourcedJudgment[], rankings: Rankings, groups: Record<number, string>, layers?: Layers, tagged?: Rankings) {
+  type Excluded = { floor: number; code: string; reason: string; index: number };
+  const recentFixed: Excluded[] = [];
+  const latestLayer: Excluded[] = [];
+  const failed: number[] = [];
   const misses: { floor: number; code: string; reason: string; rank: number | 'NA'; taggedRank: number | 'NA' }[] = [];
   // 实际入选顺序与候选打分顺序可能不同。候选名次只用于平均名次和漏召对照。
   function rankOf(result: Rankings[number], code: string) {
@@ -402,16 +408,20 @@ function scoreCore(reviews: SourcedJudgment[], rankings: Rankings, groups: Recor
     return { position: position || Infinity, rank };
   }
   const rows = reviews.flatMap(({ floor, core, source, note }) => {
-    if (!rankings[floor] || !groups[floor]) throw Error(`${floor} 楼缺少排序或分组`);
-    const { recentFixed: fixed } = rankings[floor];
+    if (!groups[floor] || (layers && !layers[floor])) throw Error(`${floor} 楼缺少分组或最近一层`);
+    // 缺失的楼以空结果参与全部命中率计算，不从分母中移除。
+    const result = rankings[floor] ?? { top20: [], recentFixed: [] };
+    if (!result.top20.length && !result.recentFixed.length) failed.push(floor);
     return core.flatMap(({ code, reason, surface }, index) => {
-      if (fixed.includes(code)) {
-        recentFixed.push({ floor, code, reason });
+      // 两者重叠时优先归入旧口径已排除的固定行。
+      const excluded = result.recentFixed.includes(code) ? recentFixed : layers?.[floor].includes(code) ? latestLayer : null;
+      if (excluded) {
+        excluded.push({ floor, code, reason, index });
         return [];
       }
-      const { position, rank } = rankOf(rankings[floor], code);
+      const { position, rank } = rankOf(result, code);
       if (position === Infinity) {
-        const taggedRank = tagged && rankOf(tagged[floor], code).rank;
+        const taggedRank = tagged?.[floor] && rankOf(tagged[floor], code).rank;
         misses.push({ floor, code, reason, rank: rank ?? 'NA', taggedRank: taggedRank ?? 'NA' });
       }
       return [{ floor, surface, index, position, rank, source, gap: !!note?.trim() }];
@@ -453,7 +463,9 @@ function scoreCore(reviews: SourcedJudgment[], rankings: Rankings, groups: Recor
   const gaps = { 表内缺行: primary(rows.filter(r => r.gap)), 无缺行: primary(rows.filter(r => !r.gap)) };
   return { ...breakdown(rows), surface: {
     字面线索: breakdown(rows.filter(r => r.surface)), 需要推理: breakdown(rows.filter(r => !r.surface)),
-  }, gaps, sources, recentFixed, misses };
+  }, gaps, sources, recentFixed, latestLayer, misses, failed,
+    excluded: { recentFixed: recentFixed.length, latestLayer: latestLayer.length,
+      firstLatestLayer: latestLayer.filter(r => r.index === 0).length } };
 }
 
 function agreement(reviews: Judgment[], checks: Judgment[]) {
@@ -474,7 +486,7 @@ function agreement(reviews: Judgment[], checks: Judgment[]) {
     reviewFirstInCheck: ratio(reviewInCheck, floors), firstThreeJaccard: ratio(jaccard, floors) };
 }
 
-function core() {
+function loadReviews() {
   const files: string[] = readdirSync(judge).filter(name => /^core-.*\.json$/.test(name)).sort();
   const reviews: SourcedJudgment[] = files.flatMap(name => {
     const source = name.replace(/^core-(?:batch-)?/, '').replace(/\.json$/, '');
@@ -490,19 +502,100 @@ function core() {
       throw Error(`${floor} 楼核心纪要编码重复或 surface 不是布尔值`);
     }
   }
+  return reviews;
+}
+
+function core() {
+  const reviews = loadReviews();
+  const layers: Layers = read('latest-layer');
   const groups: Record<number, string> = read('groups');
   const rankings: Record<string, Rankings> = JSON.parse(readFileSync(rankingsFile, 'utf8'));
-  const scores = Object.fromEntries(Object.entries(rankings).map(([name, group]) =>
-    [name, scoreCore(reviews, group, groups, rankings.tagged)]));
+  const scores = Object.fromEntries(Object.entries(rankings).map(([name, group]) => {
+    const previous = scoreCore(reviews, group, groups);
+    return [name, { ...scoreCore(reviews, group, groups, layers, rankings.tagged), previous: previous.overall }] as const;
+  }));
   const xcheck = new URL('xcheck-1.json', judge);
   const consistency = existsSync(xcheck) ? agreement(reviews, JSON.parse(readFileSync(xcheck, 'utf8'))) : undefined;
   writeFileSync(new URL('scores.json', judge), JSON.stringify({ ...scores, agreement: consistency }, null, 2));
   for (const [name, score] of Object.entries(scores)) {
     const { firstTop5, firstTop10, firstTop20, firstMeanRank, firstRankNA, firstThree, mrr } = score.overall;
     console.log(name, JSON.stringify({ firstTop5, firstTop10, firstTop20, firstMeanRank, firstRankNA, firstThree,
-      mrr, recentFixed: score.recentFixed.length }));
+      mrr, excluded: score.excluded, previous: score.previous }));
   }
   if (consistency) console.log('agreement', JSON.stringify(consistency));
+}
+
+const rankingDir = new URL('rankings/', judge);
+const splitFile = new URL('split.json', judge);
+function saveRanking(name: string, ranking: Rankings) {
+  mkdirSync(rankingDir, { recursive: true });
+  writeFileSync(new URL(`${name}.json`, rankingDir), JSON.stringify(ranking, null, 2));
+}
+
+function offline() {
+  const sample: TianqiFloor_ACU[] = read('sample');
+  const floors = sample.map(r => r.floor).sort((a, b) => a - b);
+  if (floors.length !== 80 || new Set(floors).size !== 80) throw Error('期望 80 个不同样本楼');
+  const split = { dev: floors.filter((_, i) => i % 2 === 0), test: floors.filter((_, i) => i % 2 === 1) };
+  const { text, tagged } = JSON.parse(readFileSync(rankingsFile, 'utf8'));
+  writeFileSync(splitFile, JSON.stringify(split, null, 2));
+  saveRanking('v0-text', text);
+  saveRanking('v0-tagged', tagged);
+
+  const recency: Rankings = {}, bm25: Rankings = {};
+  for (const { floor, $5, $7, $8 } of sample) {
+    const rows = $5.sheet_ji_yao_biao.content.slice(1);
+    const newest = rows.map(r => r[5]).sort((a, b) => Number(b.slice(2)) - Number(a.slice(2)));
+    recency[floor] = { top20: newest.slice(0, 20), recentFixed: [], candidates: newest };
+    const corpus = rows.map(([rowId, timeSpan, location, body, summary, indexCode], rowOrder) => ({
+      row: { rowKey: rowId, rowId, rowOrder, timeSpan, location, summary, indexCode,
+        vectorSourceText: body, chunkIds: [indexCode] },
+      chunk: { chunkId: indexCode, rowKey: rowId, rowOrder, text: body, vector: [] as number[], sequence: rowOrder },
+      score: 0,
+    }));
+    const candidates = sparseSearchBm25_ACU(`${$8}\n${$7}`, corpus, corpus.length).map(c => c.row.indexCode);
+    bm25[floor] = { top20: candidates.slice(0, 20), recentFixed: [], candidates };
+  }
+  saveRanking('recency', recency);
+  saveRanking('bm25', bm25);
+}
+
+function compare() {
+  const reviews = loadReviews();
+  const groups: Record<number, string> = read('groups');
+  const layers: Layers = read('latest-layer');
+  const split: { dev: number[]; test: number[] } = JSON.parse(readFileSync(splitFile, 'utf8'));
+  const floors = [...split.dev, ...split.test];
+  if (reviews.length !== 80 || new Set(floors).size !== 80 || reviews.some(r => !floors.includes(r.floor))) {
+    throw Error('横评要求评审与划分覆盖相同的 80 楼');
+  }
+  const subsets: Record<string, SourcedJudgment[]> = {
+    全部: reviews, dev: reviews.filter(r => split.dev.includes(r.floor)), test: reviews.filter(r => split.test.includes(r.floor)),
+    ...Object.fromEntries(['旧事', '远期', '补足'].map(g => [g, reviews.filter(r => groups[r.floor] === g)])),
+  };
+  const files = readdirSync(rankingDir).filter(name => name.endsWith('.json')).sort();
+  if (!files.length) throw Error('judge/rankings/ 下没有方案');
+  const fmt = (n: number | null) => n == null ? '—' : n.toFixed(4);
+  console.log('|方案|分组|首条楼|@5|@10|@20|均名次|NA|前三@20|前三全中|MRR|固定+最新|最新排首条|失败|旧 @5/@10/@20/均名次/前三@20/全中/MRR|');
+  console.log('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|');
+  const output = Object.fromEntries(files.map(file => {
+    const name = file.slice(0, -5);
+    const rankings: Rankings = JSON.parse(readFileSync(new URL(file, rankingDir), 'utf8'));
+    const results = Object.entries(subsets).map(([group, subset]) => {
+      const { overall, excluded, failed } = scoreCore(subset, rankings, groups, layers);
+      const previous = scoreCore(subset, rankings, groups).overall;
+      const { firstFloors, firstTop5, firstTop10, firstTop20, firstMeanRank, firstRankNA, firstThree, mrr } = overall;
+      const old = [previous.firstTop5, previous.firstTop10, previous.firstTop20, previous.firstMeanRank,
+        previous.firstThree.top20, previous.firstThree.allTop20, previous.mrr].map(fmt).join('/');
+      const cells = [name, group, firstFloors, fmt(firstTop5), fmt(firstTop10), fmt(firstTop20), fmt(firstMeanRank),
+        firstRankNA, fmt(firstThree.top20), fmt(firstThree.allTop20), fmt(mrr), `${excluded.recentFixed}+${excluded.latestLayer}`,
+        excluded.firstLatestLayer, failed.length, old];
+      console.log(`|${cells.join('|')}|`);
+      return [group, { ...overall, excluded, failed, previous }];
+    });
+    return [name, Object.fromEntries(results)];
+  }));
+  writeFileSync(new URL('compare.json', judge), JSON.stringify(output, null, 2));
 }
 
 function baseline() {
@@ -721,6 +814,8 @@ if (import.meta.main) {
   try {
     if (process.argv[2] === 'packets') exportPackets();
     else if (process.argv[2] === 'core') core();
+    else if (process.argv[2] === 'offline') offline();
+    else if (process.argv[2] === 'compare') compare();
     else if (process.argv[2] === 'baseline') baseline();
     else if (process.argv[2] === 'spot') spotCheck();
     else if (['estimate', 'pilot', 'references'].includes(process.argv[2])) {

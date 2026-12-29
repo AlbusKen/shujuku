@@ -1,6 +1,7 @@
 /** Node 26: node tests/fixtures/hybrid-algo-recall/tianqi-replay.ts <天启预报.jsonl> */
 import { createReadStream } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import initSqlJs from 'sql.js';
 
@@ -50,12 +51,25 @@ function checkCells(floor: number, kind: string, actual: Sheet, expected: Sheet)
   console.log(`${kind} ${floor}: ${expected.content.length - 1} 行，含表头 ${cells}/${cells} 格一致`);
 }
 
+type ReplayFloor = TianqiFloor_ACU & { latestLayer: string[] };
+
+function changedCodes(before: Sheet | undefined, after: Sheet | undefined): string[] {
+  if (!after || before === after) return [];
+  const previous = new Map(before?.content.slice(1).map(row => [row[5], row]));
+  return after.content.slice(1).filter(row => {
+    const old = previous.get(row[5]);
+    // row_id 是存储标识，不属于纪要内容。
+    return !old || row.some((cell, i) => i > 0 && cell !== old[i]);
+  }).map(row => row[5]);
+}
+
 /** 按楼号索引；相邻未变的表共享只读快照。仅适用于本存档的单隔离域、旧版 SQL 增量。 */
-export async function replayTianqi_ACU(path: string): Promise<TianqiFloor_ACU[]> {
+export async function replayTianqi_ACU(path: string): Promise<ReplayFloor[]> {
   const SQL = await initSqlJs();
   const db = new SQL.Database();
-  const floors: TianqiFloor_ACU[] = [];
+  const floors: ReplayFloor[] = [];
   let story = '';
+  let latestLayer: string[] = [];
   let tables: Record<string, Sheet> = {};
   let checkpoints = 0;
   let statements = 0;
@@ -72,8 +86,8 @@ export async function replayTianqi_ACU(path: string): Promise<TianqiFloor_ACU[]>
       const input = message.is_user ? /<本轮用户输入>([\s\S]*?)<\/本轮用户输入>/.exec(message.mes)?.[1].trim() : '';
       if (message.is_user && !input) throw new Error(`${floor}: 用户输入未解包`);
       // 不按 is_system 过滤，不读 qrf_plot、历史 recall 或候选 swipe。
-      floors.push({ floor, $5: tables, $7: story, $8: input });
-      if (!message.is_user) story = cleanStory(message.mes);
+      floors.push({ floor, $5: tables, $7: story, $8: input, latestLayer });
+      const before = tables[SHEET];
 
       for (const { storageFrame: frame } of Object.values(message.TavernDB_ACU_IsolatedData ?? {})) {
         if (!frame) continue;
@@ -108,6 +122,11 @@ export async function replayTianqi_ACU(path: string): Promise<TianqiFloor_ACU[]>
           checkpoints++;
         }
         if (frame.checkpoint) checkCells(floor, '全库', tables[SHEET], frame.checkpoint.data[SHEET]);
+      }
+      // 与 $7 同步推进；该 AI 消息未写纪要时必须清空，不能沿用上次提交。
+      if (!message.is_user) {
+        story = cleanStory(message.mes);
+        latestLayer = changedCodes(before, tables[SHEET]);
       }
     }
   } finally {
@@ -165,7 +184,12 @@ if (import.meta.main) {
   const sample = sampleTianqi_ACU(floors, groups);
   const dir = new URL('../../../.limcode/tmp/', import.meta.url);
   await mkdir(dir, { recursive: true });
-  await writeFile(new URL('tianqi-sample.json', dir), JSON.stringify(sample, null, 2), 'utf8');
+  const sampleFile = new URL('tianqi-sample.json', dir);
+  const frozen = JSON.stringify(sample.map(({ floor, $5, $7, $8 }) => ({ floor, $5, $7, $8 })), null, 2);
+  if (!existsSync(sampleFile)) await writeFile(sampleFile, frozen, { flag: 'wx' });
+  else if (await readFile(sampleFile, 'utf8') !== frozen) throw Error('回放与冻结样本不一致');
+  const layers = Object.fromEntries(sample.map(({ floor }) => [floor, floors[floor].latestLayer]));
+  await writeFile(new URL('tianqi-latest-layer.json', dir), JSON.stringify(layers, null, 2));
   await writeFile(new URL('tianqi-groups.json', dir), JSON.stringify(Object.fromEntries(groups)));
   const batch = floors[614].$5[SHEET].content.slice(1).map(row => ({ code: row[5], body: row[3] }));
   await writeFile(new URL('tianqi-614.json', dir), JSON.stringify(batch));
