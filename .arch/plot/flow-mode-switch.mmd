@@ -1,0 +1,19 @@
+flowchart TD
+  START(["用户选择新的填表模式"]) --> ALLOW{"当前允许切换"}
+  ALLOW -->|"记录损坏，或零层模式限制"| KEEP(["保持原模式"])
+  ALLOW -->|"允许"| CONFIRM{"检查纪要缺口与切出影响<br/>需要时请用户确认"}
+  CONFIRM -->|"用户取消"| KEEP
+  CONFIRM -->|"需要补齐纪要"| FILL["请求模型补齐<br/>结果先不保存"]
+  CONFIRM -->|"无需补齐"| LEAVE["退出旧的特殊模式<br/>原为普通模式时跳过"]
+  FILL -->|"失败"| KEEP
+  FILL -->|"成功"| LEAVE
+  LEAVE -->|"退出失败"| KEEP
+  LEAVE -->|"特殊模式切回普通模式"| DONE(["切换完成"])
+  LEAVE -->|"其余情况"| ENTER["启用新模式<br/>保存补齐结果与模式记录"]
+  ENTER -->|"成功"| DONE
+  ENTER -->|"失败"| PARTIAL(["旧模式可能已退出，新模式未就绪<br/>需重新切换或重开对话"])
+
+  click FILL href "../table/context.mmd" "查看表格与模板"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class PARTIAL focus

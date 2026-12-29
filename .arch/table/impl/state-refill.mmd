@@ -1,0 +1,35 @@
+stateDiagram-v2
+  state "用户已确认" as Confirmed
+  state "检查通过" as Checked
+  state "旧数据已清除" as Cleared
+  state "逐批重填" as Filling
+  state "正在恢复原数据" as Restoring
+  state "已恢复原数据" as Restored
+  state "恢复未能保存" as RestoreFailed
+  state "部分完成" as Partial
+  state "全部完成" as Completed
+  state "未开始" as Rejected
+
+  [*] --> Confirmed
+  Confirmed --> Checked: 表格与聊天未变化，存储已就绪
+  Confirmed --> Rejected: 检查失败，数据未改动
+  Checked --> Cleared: 完成备份、清除与重新加载
+  Cleared --> Filling: 再次确认数据没有被外部修改
+  Cleared --> Restoring: 尚无批次计入完成时失败
+  Filling --> Restoring: 尚无批次计入完成时失败或停止
+  Restoring --> Restored: 备份写回并保存成功
+  Restoring --> RestoreFailed: 写回或保存失败
+  Filling --> Partial: 已有批次计入完成后失败或停止
+  Filling --> Completed: 全部批次与最终快照保存成功
+  Rejected --> [*]
+  Restored --> [*]
+  RestoreFailed --> [*]
+  Partial --> [*]
+  Completed --> [*]
+
+  note right of Partial
+    不会自动恢复已清除的内容。重填跨越存档时，存档之前的批次写成更正记录，写入聊天后才计入完成；已写入但界面刷新失败也算完成。
+  end note
+
+%% @review id=refill-impl-1 author=ai:team_manager kind=impl status=resolved targets=Filling,Partial | 待落地（N2）：重填不再暂存与汇合；存档之前的批次写成更正记录，存档之后这张表的旧记录在重填时清掉；遇到表结构变化找不到可信数据时停止并恢复，不丢行报成功
+%% @reply to=refill-impl-1 author=ai:team_developer | N2 C2，196c339b：重填首批更正带目标表可信基底，续跑不重复清空；范围前记录不可读时在清理及请求前停止。全前段、同批改名新建同名表、旁表保护、停止冷读均已通过 native/SQLite 测试。

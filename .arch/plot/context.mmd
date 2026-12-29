@@ -1,0 +1,41 @@
+flowchart TD
+  SEND["用户发送消息"]
+
+  subgraph PLOTDOMAIN["剧情与召回"]
+    MODE["填表模式治理<br/>五种模式的记录、切换与协调"]
+    PLAN["剧情规划<br/>分阶段执行剧情任务"]
+    AGENT["世界书代理决策<br/>挑选本轮需要的设定"]
+    subgraph RECALL["纪要召回"]
+      ALGO["混合算法召回<br/>本地评分，可选决策模型"]
+      VECTOR["向量索引与召回<br/>向量表格、交火"]
+    end
+    ASSIST["正文替换<br/>改写已生成的回复"]
+    CONCEPT(["核心概念"])
+  end
+
+  TABLE["表格与模板"]
+  WORLDBOOK["世界书"]
+
+  SEND --> MODE
+  MODE -->|"模式允许时推进剧情"| PLAN
+  MODE -->|"选定召回方式"| RECALL
+  MODE -->|"切换时补齐纪要"| TABLE
+  PLAN -->|"请求筛选设定"| AGENT
+  AGENT -->|"点亮选中的条目"| WORLDBOOK
+  WORLDBOOK -->|"提供设定与纪要索引"| PLAN
+  TABLE -->|"提供纪要与召回标签"| ALGO
+  TABLE -->|"纪要变化后更新索引"| VECTOR
+  ALGO -->|"点亮命中的纪要"| WORLDBOOK
+  VECTOR -->|"点亮纪要或改写纪要索引"| WORLDBOOK
+  WORLDBOOK -->|"提供纪要索引"| ASSIST
+
+  click MODE href "./flow-mode-switch.mmd" "查看填表模式如何切换"
+  click PLAN href "./flow-plan.mmd" "查看剧情规划"
+  click ALGO href "./flow-recall.mmd" "查看三种召回的差异"
+  click VECTOR href "./flow-recall.mmd" "查看三种召回的差异"
+  click CONCEPT href "./domain.mmd" "查看剧情与召回的核心概念"
+  click TABLE href "../table/context.mmd" "查看表格与模板"
+  click WORLDBOOK href "../worldbook/context.mmd" "查看世界书"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class MODE focus

@@ -1,0 +1,26 @@
+flowchart TD
+  START["本地副本重试后仍读不出"]
+  SALVAGE["逐项抢救能读出的内容"]
+  CHECK{"酒馆里四项配置都完好，<br/>且本地内容酒馆里都有？"}
+  ASK{"弹框列出缺少、只在本地<br/>和读不出的内容，由用户选择"}
+  REBUILD["只删除配置副本这一个库并重建<br/>同一项以酒馆为准，期间的新修改优先"]
+  RESULT{"重建后能完整读取？"}
+  DONE(["轻提示一次并恢复使用<br/>酒馆仍缺配置时，首次保存先核对服务器"])
+  KEEP(["不删除任何内容<br/>保留处理按钮"])
+  FAIL(["提示重建未完成<br/>关闭其他酒馆页面后可再处理"])
+
+  START --> SALVAGE
+  SALVAGE --> CHECK
+  CHECK -->|"是，自动重建"| REBUILD
+  CHECK -->|"否"| ASK
+  CHECK -->|"无法核实酒馆内容"| FAIL
+  ASK -->|"清除并重建，先重新抢救一次"| REBUILD
+  ASK -->|"暂不处理"| KEEP
+  KEEP -->|"点处理"| ASK
+  REBUILD --> RESULT
+  RESULT -->|"能"| DONE
+  RESULT -->|"不能"| FAIL
+  FAIL -->|"点处理，重新读取并判断"| START
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class CHECK focus

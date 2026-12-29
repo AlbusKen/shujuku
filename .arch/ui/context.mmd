@@ -1,0 +1,34 @@
+flowchart TD
+  HOST["酒馆宿主"]
+  SCRIPT["角色卡与外部脚本"]
+
+  subgraph UI["界面与接入"]
+    ENTRY["启动入口<br/>油猴脚本或酒馆插件"]
+    EVENT["宿主事件接入<br/>聊天切换、发送与生成"]
+    API["对外接口<br/>供外部读写和触发"]
+    RUNTIME["业务触发与提示<br/>沿用旧界面目录中的运行代码"]
+    WORKBENCH["新界面工作台<br/>设置页面、桌宠与通知"]
+    EDITOR["可视化编辑器<br/>表格数据与结构"]
+  end
+
+  BIZ["各业务域与基础能力"]
+
+  HOST -->|"加载插件"| ENTRY
+  ENTRY -->|"绑定事件"| EVENT
+  ENTRY -->|"挂载界面"| WORKBENCH
+  HOST -->|"聊天与生成事件"| EVENT
+  SCRIPT -->|"调用"| API
+  EVENT -->|"触发填表、规划等流程"| RUNTIME
+  EVENT -->|"通知聊天已就绪"| WORKBENCH
+  WORKBENCH -->|"打开"| EDITOR
+  RUNTIME --> BIZ
+  API --> BIZ
+  WORKBENCH -->|"读写设置，触发业务"| BIZ
+  EDITOR -->|"保存数据与模板"| BIZ
+
+  click ENTRY href "./flow-startup.mmd" "查看启动过程"
+  click EVENT href "./flow-chat-switch.mmd" "查看切换聊天"
+  click EDITOR href "../table/context.mmd" "查看表格与模板"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class EVENT focus

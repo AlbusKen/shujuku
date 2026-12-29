@@ -1,0 +1,19 @@
+flowchart TD
+  START(["加载设置"]) --> READ{"读取结果"}
+  READ -->|"宿主或缓存未就绪"| WAIT["暂不允许保存<br/>就绪后重新读取"]
+  WAIT --> READ
+  READ -->|"设置损坏或无法确认是否存在"| LOCK(["禁止保存<br/>保留原有内容，可重试"])
+  LOCK -->|"重试"| READ
+  READ -->|"正常"| SAVE["用户修改后保存<br/>等待宿主确认"]
+  READ -->|"没有配置"| SERVER{"暂用默认值<br/>首次保存前核对服务器"}
+  SERVER -->|"服务器已有配置"| READ
+  SERVER -->|"核对失败"| LOCK
+  SERVER -->|"确实没有"| SAVE
+  SAVE -->|"已确认"| DONE(["保存完成"])
+  SAVE -->|"始终未确认"| RESCUE(["留下保全副本<br/>提示导出，下次可恢复"])
+
+  click READ href "./impl/flow-settings-read.mmd" "查看本地副本读取失败时如何判断"
+  click SAVE href "./impl/state-settings-save.mmd" "查看保存如何确认"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class SERVER focus

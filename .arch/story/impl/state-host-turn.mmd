@@ -1,0 +1,26 @@
+stateDiagram-v2
+  state "没有待认领正文" as None
+  state "等待正文" as Awaiting
+  state "可以重发" as RetryReady
+  state "需要人工处理" as Exhausted
+
+  [*] --> None
+  None --> Awaiting : 记录楼层边界后发送
+  Awaiting --> None : 正文合格，本轮确认
+  Awaiting --> None : 普通模式下停止或重新加载
+  Awaiting --> RetryReady : 正文不合格且仍可重试
+  Awaiting --> RetryReady : 生成被打断
+  RetryReady --> Awaiting : 沿用同一轮身份重发
+  RetryReady --> None : 楼层已变化，改为重新规划
+  Awaiting --> Exhausted : 重试耗尽或无法归属
+  Exhausted --> RetryReady : 重试耗尽后用户继续，且楼层未变
+  Exhausted --> None : 其他情况，改为重新规划
+
+  note right of Awaiting
+    先保存楼层边界，再触发发送。
+    内部模型请求和静默生成不得被认领为正文。
+  end note
+  note left of RetryReady
+    生成被打断不消耗重试次数。
+    楼层数量变化后不得直接重新生成，以免误删前文。
+  end note

@@ -1,0 +1,19 @@
+flowchart TD
+  START(["用户发送输入"]) --> ALLOW{"可以开始新回合"}
+  ALLOW -->|"仍有未完成回合，或存档待确认"| STOP(["本次不发送"])
+  ALLOW -->|"可以"| PREPARE["固定本轮表格基底<br/>执行剧情规划"]
+  PREPARE -->|"失败"| STOP
+  PREPARE -->|"成功"| ASK["借宿主装配提示词<br/>由零层请求模型"]
+  ASK --> RESULT{"请求结果"}
+  RESULT -->|"请求未发出"| STOP
+  RESULT -->|"已发出，结果未知"| UNKNOWN(["不自动重发<br/>核对后放弃本轮"])
+  RESULT -->|"收到完整正文"| SETTLE["保存正文<br/>结算表格、推演与续写"]
+  SETTLE -->|"结算失败，保留正文后补做"| SETTLE
+  SETTLE -->|"全部登记完成"| DONE(["发布回合并更新视图"])
+
+  click PREPARE href "../plot/flow-plan.mmd" "查看剧情规划"
+  click RESULT href "./impl/state-turn.mmd" "查看回合的状态变化"
+  click SETTLE href "./impl/flow-table-settle.mmd" "查看表格如何结算"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class RESULT focus

@@ -1,0 +1,31 @@
+flowchart TD
+  CALLER["填表、编辑与模板<br/>提出表格改动"]
+  READER["世界书、召回与零层<br/>使用表格内容"]
+
+  subgraph STORAGE["表格存储与回放"]
+    COMMIT["统一提交<br/>应用改动、防止互相覆盖、落盘"]
+    RUNTIME["表格运行时<br/>原生或数据库两种形态"]
+    REPLAY["历史回放<br/>由检查点和改动日志还原表格"]
+    MAINTAIN["维护与恢复<br/>迁移、轮换、删楼、清空、候选回复"]
+  end
+
+  CHAT["聊天记录<br/>表格数据随楼层保存"]
+
+  CALLER -->|"提交改动"| COMMIT
+  COMMIT -->|"更新当前表格"| RUNTIME
+  COMMIT -->|"确认历史仍可还原"| REPLAY
+  COMMIT -->|"写入目标楼层"| CHAT
+  RUNTIME -->|"加载时还原"| REPLAY
+  REPLAY -->|"读取楼层数据"| CHAT
+  MAINTAIN -->|"还原边界状态"| REPLAY
+  MAINTAIN -->|"整理楼层数据"| CHAT
+  MAINTAIN -->|"整理后重新加载"| RUNTIME
+  RUNTIME -->|"提供当前表格"| READER
+
+  click COMMIT href "./flow-save.mmd" "查看改动如何保存"
+  click REPLAY href "./flow-restore.mmd" "查看打开聊天后如何恢复表格"
+  click MAINTAIN href "./flow-maintain.mmd" "查看迁移、轮换、删楼与恢复"
+  click CHAT href "./domain.mmd" "查看楼层里保存了什么"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class COMMIT,REPLAY focus

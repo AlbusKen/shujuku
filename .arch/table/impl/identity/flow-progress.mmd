@@ -1,0 +1,19 @@
+flowchart TD
+  START["计算一张表<br/>从哪一层开始填"]
+  RECORD{"原标识或旧标识下<br/>有填写、导入或加入进度？"}
+  ORIGIN{"这张表如何进入聊天？"}
+  CONTINUE(["从已有进度的下一层继续<br/>隐藏后恢复也不重置"])
+  FIRST(["从首个回复楼层开始"])
+  LATER(["从加入楼层的下一层开始<br/>旧楼层由用户手动重填"])
+
+  START --> RECORD
+  RECORD -->|"有"| CONTINUE
+  RECORD -->|"没有"| ORIGIN
+  ORIGIN -->|"随聊天首次建表<br/>含未填过就隐藏再恢复"| FIRST
+  ORIGIN -->|"已有表格历史后加入"| LATER
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class ORIGIN focus
+
+%% @review id=progress-impl-1 author=ai:team_manager kind=impl status=resolved targets=RECORD,LATER | 待落地：进度识别旧标识，后来加入的表不再从首层计算。恢复隐藏表不算重新加入，也不得清掉原进度
+%% @review id=progress-impl-2 author=ai:team_manager kind=impl status=resolved targets=ORIGIN | 待落地：旧聊天的加入记录若已被清理且没有留下进度，则无法推导，按首次建表处理

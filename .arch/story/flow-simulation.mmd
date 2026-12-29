@@ -1,0 +1,18 @@
+flowchart TD
+  START(["正文完成并保持稳定"]) --> ALLOW{"可以开始推演"}
+  ALLOW -->|"未启用，或本楼已推演"| SKIP(["不处理"])
+  ALLOW -->|"已有推演在进行"| QUEUE["排队等待<br/>只保留最新一层"]
+  QUEUE -->|"当前推演结束"| ALLOW
+  ALLOW -->|"可以"| WORK["代理推演幕后变化"]
+  WORK -->|"没有变化"| DONE(["推演完成"])
+  WORK -->|"无法继续，或用户停止"| PAUSE(["暂停并保留进度"])
+  WORK -->|"有变化"| SETTLE["结算世界变化<br/>生成隐藏的幕后内容"]
+  SETTLE -->|"账本与正文一起保存"| DONE
+  SETTLE -->|"楼层已变化，或保存失败"| FAILED(["放弃本次结算并报错"])
+
+  click WORK href "./impl/flow-simulation-loop.mmd" "查看推演代理如何协作"
+  click SETTLE href "./impl/seq-simulation-commit.mmd" "查看推演结果如何提交"
+  click PAUSE href "./impl/state-recovery.mmd" "查看中断后如何恢复"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class SETTLE focus

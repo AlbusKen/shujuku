@@ -1,0 +1,33 @@
+flowchart TD
+  START["用户选择表格并确认"]
+  MODE{"选择哪种方式"}
+  GAP["追平：找出各表尚未填写的楼层"]
+  CATCH["按楼层先后补齐缺口<br/>不改已填写的楼层"]
+  VERIFY["还原结果并核对"]
+  BACKUP["重填：备份所选范围"]
+  CLEAR["清除所选表在范围内的旧数据"]
+  REFILL["从范围开头逐批重填"]
+  SNAPSHOT["保存各表的最终快照"]
+  DONE["刷新界面与世界书"]
+
+  START --> MODE
+  MODE -->|"只补漏填"| GAP
+  GAP --> CATCH
+  CATCH --> VERIFY
+  VERIFY --> DONE
+  MODE -->|"重新填写"| BACKUP
+  BACKUP --> CLEAR
+  CLEAR --> REFILL
+  REFILL --> SNAPSHOT
+  SNAPSHOT --> DONE
+
+  click GAP href "./impl/identity/flow-progress.mmd" "查看每张表从哪一层开始填"
+  click CATCH href "./impl/flow-batch.mmd" "查看单批填写"
+  click REFILL href "./impl/state-refill.mmd" "查看重填失败后的结果"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class CLEAR focus
+
+%% @review id=manual-impl-1 author=ai:team_manager kind=impl status=resolved targets=CATCH,CLEAR,REFILL | 待落地（N2）：追平与重填不再暂存、汇合或建立临时锚点，也不再按存档切段；改到存档之前的批次写成更正记录，存在存档所在楼层，填到存档那一层时合并；中途停止后已提交的批次保留，追平从停下处接着填，不漏不重；重填遇到表结构变化且找不到可信数据时停止并恢复，不丢行报成功
+%% @reply to=manual-impl-1 author=ai:team_developer | N2 C2，196c339b：追平和重填走普通提交，不建临时锚点或按存档切段。已验证逐批提交、停止后续跑、切聊不向新聊天写入及建档保存提示。20 文件 1421 通过；同一提交后台全量仅 9 条已知失败。
+%% @reply to=manual-impl-1 author=ai:team_developer | N2 阻断修复合并 7d695cf5（含 931df6af）：新表追平按自身填写记录决定首楼或续填，手动行不算填表，空响应停止后可续跑；同名重建与归并进度按持久键处理，重填保存后刷新失败不再误报成功。双模式追平与重填定向通过，B8 冷启动两条既有问题另跟进。

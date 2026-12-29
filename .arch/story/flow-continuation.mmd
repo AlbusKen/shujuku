@@ -1,0 +1,20 @@
+flowchart TD
+  START(["用户启动或继续续写"]) --> OUTLINE{"当前阶段有可用大纲"}
+  OUTLINE -->|"没有，或阶段已完成"| PLAN["规划阶段大纲"]
+  OUTLINE -->|"有"| WRITE["代理准备写作指令"]
+  PLAN -->|"无需审阅"| WRITE
+  PLAN -->|"需要用户审阅"| PAUSE(["暂停，等待用户"])
+  WRITE --> SEND["交给宿主生成正文"]
+  SEND --> CHECK{"正文归属与质量检查"}
+  CHECK -->|"不合格，仍可重试"| SEND
+  CHECK -->|"无法归属，或重试耗尽"| PAUSE
+  CHECK -->|"合格"| NEXT{"推进进度后<br/>能否自动继续"}
+  NEXT -->|"可以"| OUTLINE
+  NEXT -->|"未开启，或达到上限"| PAUSE
+
+  click WRITE href "./impl/flow-continuation-loop.mmd" "查看续写代理如何协作"
+  click CHECK href "./impl/state-host-turn.mmd" "查看正文如何认领"
+  click PAUSE href "./impl/state-recovery.mmd" "查看中断后如何恢复"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class CHECK focus

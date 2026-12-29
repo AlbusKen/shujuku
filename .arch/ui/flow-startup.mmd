@@ -1,0 +1,17 @@
+flowchart TD
+  START(["酒馆加载插件或脚本"]) --> SINGLE{"已有另一份在运行"}
+  SINGLE -->|"是"| STOP(["停止启动"])
+  SINGLE -->|"否"| LOAD["等待宿主就绪<br/>加载核心能力"]
+  LOAD -->|"缺少必要能力"| STOP
+  LOAD -->|"成功"| BIND["加载设置<br/>绑定宿主事件"]
+  BIND --> MOUNT["挂载新界面"]
+  MOUNT --> CHAT{"已有打开的聊天"}
+  CHAT -->|"有"| RESTORE["恢复当前聊天的数据"]
+  CHAT -->|"没有"| IDLE(["等待用户打开聊天"])
+  RESTORE --> DONE(["可以使用"])
+
+  click BIND href "../foundation/flow-settings.mmd" "查看设置如何加载"
+  click IDLE href "./flow-chat-switch.mmd" "查看切换聊天"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class LOAD focus

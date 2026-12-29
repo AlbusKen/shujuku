@@ -1,0 +1,18 @@
+flowchart TD
+  START(["准备发送正文"]) --> MODE{"本对话的召回方式"}
+  MODE -->|"交火，在剧情规划前"| CROSS["向量与关键词混合检索<br/>改写纪要索引"]
+  MODE -->|"向量表格，在用户楼层建立后"| VECTOR["向量检索并强制重排<br/>点亮命中的纪要"]
+  MODE -->|"混合算法，在用户楼层建立后"| ALGO["本地评分选出纪要<br/>点亮命中的纪要"]
+  MODE -->|"经典表格或逻辑召回"| NEXT(["继续发送流程"])
+  CROSS -->|"成功"| NEXT
+  CROSS -->|"失败"| FULL["恢复完整纪要索引"]
+  FULL --> NEXT
+  VECTOR -->|"成功"| NEXT
+  VECTOR -->|"失败"| STOP(["撤回点亮并阻断发送"])
+  ALGO -->|"成功，或失败后放行"| NEXT
+
+  click CROSS href "./impl/state-index.mmd" "查看向量索引如何更新"
+  click VECTOR href "./impl/state-index.mmd" "查看向量索引如何更新"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class STOP focus

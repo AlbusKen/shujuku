@@ -1,0 +1,28 @@
+flowchart TD
+  START["准备整理较长的表格历史"]
+  BRIDGE{"遗留的临时桥接已处理好？"}
+  STOP["停止轮换，保留原历史"]
+  DUE{"达到轮换条件？"}
+  SKIP["本次不轮换"]
+  REPLAY["还原到新边界楼层<br/>同时找回隐藏表的数据"]
+  WRITE["在边界写入新的完整检查点<br/>合并已有更正记录，并带上隐藏表"]
+  DOWN["其余完整检查点改存为普通替换日志<br/>确认只剩一个有效起点"]
+  SAVE{"严格保存并回读边界楼层"}
+  CLEAN["轮换完成<br/>旧楼层数据由清理流程另行删除"]
+
+  START --> BRIDGE
+  BRIDGE -->|"否"| STOP
+  BRIDGE -->|"是"| DUE
+  DUE -->|"未达到"| SKIP
+  DUE -->|"达到保留层数加二十层<br/>且距上次整理满二十层"| REPLAY
+  DUE -->|"起点距末尾过远<br/>达到缓冲层数加二十层"| REPLAY
+  REPLAY --> WRITE
+  WRITE --> DOWN
+  DOWN --> SAVE
+  SAVE -->|"成功"| CLEAN
+  SAVE -->|"失败，恢复原内容"| STOP
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class DOWN focus
+
+%% @review id=rotate-impl-1 author=ai:team_manager kind=impl status=resolved targets=WRITE | 待落地（N3）：压缩生成新存档时，把旧存档层上的更正记录合并进新存档，压缩前后显示不变

@@ -1,0 +1,31 @@
+flowchart TD
+  REQUEST["请求还原到指定楼层或最新楼层"]
+  REUSE{"有内容一致的内存结果？"}
+  HIT["直接返回已有结果"]
+  PICK{"按优先级选择起点<br/>过渡检查点、完整检查点<br/>整库替换、获准使用的模板空表"}
+  NONE["没有可靠起点<br/>返回空结果，不拼凑残缺表格"]
+  APPLY["从起点按顺序重放<br/>先更正记录，再单表快照、改动日志与生命周期事件"]
+  STRICT["返回还原结果<br/>临时补入的空表需在下次写入前固化"]
+  PURPOSE{"用于写入前校验或已取消？"}
+  TOLERANT["按旧版兼容规则重新读取"]
+  READONLY["返回兼容结果<br/>拦截常规写入，等待固化或恢复"]
+  FAIL["返回最初的错误"]
+
+  REQUEST --> REUSE
+  REUSE -->|"是"| HIT
+  REUSE -->|"否"| PICK
+  PICK -->|"都没有"| NONE
+  PICK -->|"选定"| APPLY
+  APPLY -->|"成功"| STRICT
+  APPLY -->|"失败"| PURPOSE
+  PURPOSE -->|"是"| FAIL
+  PURPOSE -->|"否"| TOLERANT
+  TOLERANT -->|"成功"| READONLY
+  TOLERANT -->|"失败"| FAIL
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class PICK,PURPOSE focus
+
+%% @review id=replay-impl-1 author=ai:team_manager kind=impl status=resolved targets=APPLY | 待落地（N2）：更正记录在存档之后、存档后第一层之前生效；旧 SQL 语句记录照原样重放，新行记录不进出 SQLite
+%% @reply to=replay-impl-1 author=ai:team_developer | N2-C1：更正随存档帧原顺序重放，冷读验证存档→更正→下一层；仅进度读取需区分更正（修复前所属 20 被识别为 100）。双模式旧 SQL 混排、合并测试已过。
+%% @reply to=replay-impl-1 author=ai:team_developer | N2 C2，196c339b：更正在存档后、后续楼层前生效；保留旧 SQL 回放，新行记录直接应用。更正记录 35 条及回放相关定向通过；同一提交后台全量仅 9 条已知失败。

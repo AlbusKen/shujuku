@@ -1,0 +1,31 @@
+flowchart TD
+  BLOCK["操作前或提交时发现<br/>历史不能安全写入"]
+  ASK{"由用户手动发起？"}
+  PLAN{"不靠旧备份<br/>能否生成恢复计划？"}
+  CONFIRM{"需要确认时<br/>用户是否同意？"}
+  CURRENT["以当前能读出的表格为准<br/>只剩旧备份时也在这里询问"]
+  SAVE["保留原记录并安全改写<br/>每个操作最多一次，改写后重新检查"]
+  RESUME(["继续原来的操作"])
+  STOP(["停止并如实说明结果<br/>包括表名、楼层与原因"])
+
+  BLOCK --> ASK
+  ASK -->|"否，自动填表不改写历史"| STOP
+  ASK -->|"是"| PLAN
+  PLAN -->|"能"| CONFIRM
+  PLAN -->|"不能"| CURRENT
+  CONFIRM -->|"无需确认或已同意"| SAVE
+  CONFIRM -->|"取消，不写入"| STOP
+  CURRENT -->|"处理方式已确定"| SAVE
+  CURRENT -->|"取消，不写入"| STOP
+  SAVE -->|"通过"| RESUME
+  SAVE -->|"保存失败已还原<br/>或检查仍不通过"| STOP
+
+  click CURRENT href "./flow-current.mmd" "查看如何以当前表格为准继续"
+  click SAVE href "./seq-safe-rewrite.mmd" "查看共用的改写与回滚步骤"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class CURRENT focus
+
+%% @review id=continue-impl-1 author=ai:team_manager kind=impl status=resolved targets=PLAN,CURRENT | 待落地：没有恢复计划时不再直接停止，改为以当前能读出的表格为准继续。换模板操作前的检查与提交时的历史检查都要接入，两道检查共用一次改写机会
+%% @reply to=continue-impl-1 author=ai:team_manager | 首轮复核退回后已修订：只剩旧备份时改由当前表格流程统一询问还原、从空白开始或取消；历史证明存在但没有可信数据的表，同样由用户选择，不得自动当成新表。请重审
+%% @reply to=continue-impl-1 author=ai:team_manager | 阶段 1 复核通过，准予落地（复核员 member-1798191944743-310，经理代录）。条件：① 仅剩旧备份时绕过二元确认，进入当前表格流程三选一，不改变外部恢复接口契约；② 换模板（含跟随全局、保存模板、恢复归档、可视化编辑器保存模板）操作前检查与提交时历史检查共用一次改写机会；③ 自动填表不改写历史、不弹窗。

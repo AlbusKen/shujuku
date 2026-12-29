@@ -1,0 +1,16 @@
+flowchart TD
+  START(["用户切换分支或从历史分叉"]) --> CHECK{"没有进行中的回合<br/>且检查点已收尾"}
+  CHECK -->|"不满足"| KEEP(["保持当前分支"])
+  CHECK -->|"切换到已有分支"| SWITCH["设为活动分支"]
+  CHECK -->|"从已发布回合分叉"| COPY["按发布时的快照<br/>复制资料并建立分支"]
+  COPY -->|"该回合没有资料快照"| KEEP
+  COPY -->|"资料完整"| SWITCH
+  SWITCH --> SAVE{"保存存档"}
+  SAVE -->|"确认成功"| DONE(["更新视图<br/>继续后台补表"])
+  SAVE -->|"保存未开始"| KEEP
+  SAVE -->|"结果未知"| HOLD(["暂停全部写入<br/>等待核对存档"])
+
+  click DONE href "./impl/flow-table-settle.mmd" "查看后台如何补表"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class COPY focus

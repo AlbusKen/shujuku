@@ -1,0 +1,33 @@
+flowchart TD
+  READ["重新读取聊天记录<br/>模板临时垫底不算读出"]
+  SCOPE{"读出的结果如何？"}
+  DIFF["列出涉及的表与差异"]
+  PART["列出表名、损坏楼层与原因<br/>无法归属时不得称其他表完好"]
+  NONE["说明没有可用的当前表格<br/>旧备份不能还原时说明原因"]
+  CHOICE{"用户如何选择？"}
+  SAVE(["连同进度与隐藏表<br/>存成唯一的完整存档"])
+  BLANK(["原记录与旧备份留存<br/>回到空白起点，不写空表存档"])
+  STOP(["不写入任何数据"])
+
+  READ --> SCOPE
+  SCOPE -->|"与界面一致且在用的表可用<br/>无关的旧记录读不出则事后轻提示"| SAVE
+  SCOPE -->|"与界面不一致<br/>或归并覆盖过不同内容"| DIFF
+  SCOPE -->|"部分表读不出<br/>隐藏表仅在本次要用到时计入"| PART
+  SCOPE -->|"全部读不出或只剩旧备份"| NONE
+  DIFF --> CHOICE
+  PART --> CHOICE
+  NONE --> CHOICE
+  CHOICE -->|"采用可读内容、还原备份<br/>或仅让坏表从空表开始"| SAVE
+  CHOICE -->|"全部从空白开始"| BLANK
+  CHOICE -->|"取消"| STOP
+
+  click SAVE href "./seq-safe-rewrite.mmd" "查看共用的改写与回滚步骤"
+  click BLANK href "./seq-safe-rewrite.mmd" "查看共用的改写与回滚步骤"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class SCOPE focus
+
+%% @review id=current-impl-2 author=ai:team_manager kind=impl status=resolved targets=DIFF,PART,NONE,CHOICE,BLANK | 待落地：读不出时当场给出选择。表格为空且只剩带数据的旧备份时先经过这里询问；从空白开始后原备份仍保留并可导出
+%% @reply to=current-impl-2 author=ai:team_manager | 首轮复核退回后已修订：受阻流程已把只剩旧备份的情况转到本图。请重审
+%% @reply to=current-impl-2 author=ai:team_manager | 阶段 1 复核通过，准予落地（复核员 member-1798191944743-310，经理代录）。条件：① 全部从空白开始走独立出口，归档原坏记录并保留旧备份可导出，回到空白起点，不写空表完整存档；② 坏记录无法归属时不得声称其他表完好；③ 坏记录指向无其他可信数据的隐藏表时须询问，不得只轻提示；④ 表格为空、只剩旧备份时，手动填表（含增量重填）先三选一询问，取消零写入。
+%% @reply to=current-impl-2 author=ai:team_manager | 按用户指正修订，取代上条条件③：原来能完成的操作不得进入本图。隐藏表的坏记录只在本次要恢复或重新引入该表时询问，其余情况继续并轻提示。条件④只限手动填表与增量重填，换模板和追平原本能完成时不因旧备份询问

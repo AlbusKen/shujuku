@@ -1,0 +1,29 @@
+sequenceDiagram
+  participant Run as 推演运行
+  participant Queue as 聊天提交队列
+  participant Shadow as 影子账本
+  participant Chat as 聊天楼层
+  participant Host as 宿主保存
+
+  Run->>Queue: 提交推演结果
+  Queue->>Chat: 核对楼层锚点与运行身份
+  Chat-->>Queue: 返回当前基线
+  Queue->>Shadow: 预演改动并结算世界变化
+  Shadow-->>Queue: 返回新账本与隐藏内容
+  Queue->>Chat: 再次核对基线
+  alt 楼层或基线已变化
+    Queue-->>Run: 拒绝提交，不写入
+  else 基线未变
+    Queue->>Chat: 同时更新账本、写入证明和正文
+    Queue->>Host: 严格保存一次
+    alt 保存成功且读回一致
+      Queue-->>Run: 提交完成
+    else 保存或读回失败
+      Queue->>Chat: 仅还原未被他人改过的内容
+      Queue->>Host: 补偿保存一次
+      Queue-->>Run: 报错并说明恢复结果
+    end
+  end
+
+  Note over Queue,Shadow: 逐栏提交与最终提交共用同一队列，两者写入的内容不得重叠。
+  Note over Run,Chat: 无法确认已恢复时，必须重新读取账本，不得当作恢复成功。

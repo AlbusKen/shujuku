@@ -1,0 +1,52 @@
+classDiagram
+  direction TB
+  class Carrier["载体楼层"] {
+    聊天中首个角色楼层
+  }
+  class Archive["零层存档"] {
+    是否启用
+    修订号
+    所属聊天与角色卡
+  }
+  class Branch["分支"] {
+    最新已发布回合
+    分叉来源
+    续写与推演资料
+  }
+  class LogicalTurn["逻辑回合"] {
+    用户输入与正文
+    所处阶段
+    上一回合
+  }
+  class Receipt["结算回执"] {
+    剧情、表格、续写或推演
+    已完成或按配置跳过
+  }
+  class PublishedSnapshot["发布时资料快照"] {
+    表格、续写与推演
+  }
+  class ZeroCheckpoint["零层检查点"] {
+    封存较早回合的资料
+  }
+  class BridgeRecord["转入记录"] {
+    普通聊天的起始资料
+  }
+  class ExitRecord["退出清单"] {
+    普通数据的前后内容
+  }
+
+  Carrier "1" *-- "0..1" Archive : 承载
+  Archive "1" *-- "多" Branch : 包含
+  Archive "1" *-- "0..1" ExitRecord : 退出时建立
+  Branch "1" *-- "0..多" LogicalTurn : 推进
+  Branch "1" *-- "0..1" ZeroCheckpoint : 压缩历史
+  Branch "1" *-- "0..1" BridgeRecord : 起点
+  LogicalTurn "1" *-- "0..多" Receipt : 登记
+  LogicalTurn "1" *-- "0..1" PublishedSnapshot : 发布时留存
+
+  note for Branch "同一时刻只有一个活动分支，每个分支最多有一个未完成回合。"
+
+  click LogicalTurn href "./flow-turn.mmd" "查看一个回合如何完成"
+  click Branch href "./flow-branch.mmd" "查看分支切换与分叉"
+  click Archive href "./impl/schema.mmd" "查看存档结构"
+  click ExitRecord href "./impl/seq-exit.mmd" "查看如何退出零层"

@@ -1,0 +1,28 @@
+flowchart TD
+  REPLY["普通模式的回复完成并入楼"]
+  REPLACE["正文替换<br/>功能开启时独立执行"]
+  SIMULATE["格林推演<br/>功能开启时，由生成结束独立触发"]
+  DUE{"有表格到了更新时机？"}
+  SKIP["本轮不填表"]
+  BASE["按批次整理楼层正文与表格基底"]
+  ASK["模型给出表格改动"]
+  COMMIT["校验改动并写入聊天记录<br/>失败按规则重试，耗尽则停止该组后续批次"]
+  PUBLISH["刷新世界书与界面<br/>全部完成后再做最终刷新"]
+
+  REPLY --> REPLACE
+  REPLY --> SIMULATE
+  REPLY --> DUE
+  DUE -->|"否"| SKIP
+  DUE -->|"是"| BASE
+  BASE --> ASK
+  ASK --> COMMIT
+  COMMIT -->|"本批写入成功"| PUBLISH
+  PUBLISH -->|"还有后续批次"| BASE
+
+  click SIMULATE href "./story/flow-simulation.mmd" "查看格林推演"
+  click DUE href "./table/flow-auto-fill.mmd" "查看自动填表"
+  click COMMIT href "./table/storage/flow-save.mmd" "查看表格如何保存"
+  click PUBLISH href "./worldbook/flow-publish.mmd" "查看表格如何发布"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class COMMIT focus

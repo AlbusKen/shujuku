@@ -1,0 +1,25 @@
+stateDiagram-v2
+  state "索引可用" as Ready
+  state "等待写出" as Pending
+  state "正在写出" as Flushing
+  state "等待用户重建" as NeedRebuild
+  state "停止重试" as Failed
+
+  [*] --> Pending : 首次建立索引
+  Ready --> Pending : 纪要表发生变化
+  Pending --> Flushing : 等待期结束且前置检查通过
+  Flushing --> Ready : 向量文件与楼层指针均已发布
+  Flushing --> Pending : 期间又有新变化，或可重试错误
+  Flushing --> NeedRebuild : 向量模型或来源表已更换
+  Flushing --> Failed : 配置或认证错误，或重试耗尽
+  NeedRebuild --> Flushing : 用户确认重建
+  Failed --> Flushing : 修复配置后重新提交
+
+  note right of Flushing
+    先上传向量文件，再在表格写入权内核对来源并保存楼层指针，最后标记文件已发布。
+    镜像缺失或断链时自动重建。
+  end note
+  note left of Pending
+    待写任务持久保存，不随缓存淘汰。
+    重新打开聊天时，恢复超时未完成的任务。
+  end note

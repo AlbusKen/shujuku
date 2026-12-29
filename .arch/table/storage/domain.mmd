@@ -1,0 +1,66 @@
+classDiagram
+  direction TB
+  class Chat["聊天"]
+  class Floor["回复楼层"] {
+    楼层序号
+    正文
+  }
+  class Frame["存储帧"] {
+    最新版本
+  }
+  class FullCheckpoint["完整检查点"] {
+    全部表格内容
+    建立原因
+    填表进度
+  }
+  class SheetEvent["单表快照与生命周期"] {
+    引入、重建、显示或隐藏
+    生效位置
+  }
+  class ChangeLog["改动日志"] {
+    顺序
+    来源
+    所属楼层
+    行的新增、修改、删除
+    结构或表集合变化时单表替换或整库替换
+  }
+  class Correction["更正记录"] {
+    所属楼层
+    按存档时的表结构
+  }
+  class Table["表格"] {
+    名称
+    列结构
+    行内容
+  }
+  class CandidateArchive["候选回复归档"] {
+    共同起点
+    各候选的表格差异
+  }
+
+  Chat "1" *-- "多" Floor : 按顺序包含
+  Floor "1" *-- "0..1" Frame : 携带表格数据
+  Frame "1" *-- "0..1" FullCheckpoint : 回放起点
+  Frame "1" *-- "0..多" SheetEvent : 记录单表变化
+  Frame "1" *-- "0..多" ChangeLog : 按顺序追加
+  FullCheckpoint "1" o-- "0..多" Correction : 存在存档所在楼层
+  FullCheckpoint "1" *-- "多" Table : 保存全貌
+  SheetEvent "多" --> "1" Table : 指向
+  ChangeLog "多" --> "多" Table : 改动
+  Correction "多" --> "多" Table : 修改存档之前的内容
+  Floor "1" *-- "0..1" CandidateArchive : 末楼多候选时保留
+
+  note for FullCheckpoint "整个聊天只保留一个有效的完整检查点。填到存档那一层时，更正合并进存档并删除该层的更正。"
+  note for ChangeLog "新写入不存 SQL 语句：普通改动记行改动，结构或表集合变化记单表或整库替换。旧聊天里的 SQL 语句记录只用于重放。所属楼层被删的记录一律丢弃。"
+
+  click Frame href "./flow-save.mmd" "查看存储帧如何写入"
+  click FullCheckpoint href "./flow-restore.mmd" "查看如何从检查点恢复"
+  click Floor href "./impl/schema.mmd" "查看楼层的持久化结构"
+
+%% @review id=storage-domain-impl-2 author=ai:team_manager kind=impl status=resolved targets=Correction,FullCheckpoint | 待落地（N2/N3）：修改存档之前的内容时写更正记录，存在存档所在楼层；填到存档层时合并；存档被挪走时更正跟着挪
+%% @reply to=storage-domain-impl-2 author=ai:team_developer | N2-C1 写入层已接入：存档前批次写存档层日志，到存档当批复用严格试放结果在同次保存中合并，合并失败保留原存档和更正；双模式 100/160 测试通过。三个入口在 C2 接线，删楼挪动归 N3。
+%% @reply to=storage-domain-impl-2 author=ai:team_developer | N2-C1 收尾 c936e84e：末楼多候选更正与合并只更新当前候选，不改共同起点和另一候选。旧更正残留、普通末楼、非末楼、单候选回归均已在 native/SQLite 验证；删除挪动仍归 N3。
+%% @reply to=storage-domain-impl-2 author=ai:team_developer | 仅 N2 部分，196c339b：早于最近存档的批次写入存档层更正，填到存档时同次合并并删除更正。20 文件 1421 通过，tsc 和 diff 检查均 0；同一提交后台全量仅 9 条已知失败。挪存档随迁归 N3，未实施。
+%% @reply to=storage-domain-impl-2 author=ai:team_developer | N2 C3 已完成：3b2c70ce、bbc36155053a1f7a3db7250521c6e5c37d51d385。补列按批末层写，抵达存档层同次合并并清除更正。新表自动填表和追平只从加入层之后开始；手动从首楼重填的更正、合并、冷启动续跑已双模式验证。全量（排除 n1v-audit）退出码 1，12796 通过、9 条已知失败、46 跳过，无新增失败。挪存档随迁归 N3，未实施。
+%% @reply to=storage-domain-impl-2 author=ai:team_developer | N2 阻断修复合并 7d695cf5（含 931df6af）：收紧候选归档准入；恢复表时按持久键保留跨帧补写行，同帧遵循隐藏屏障与快照；更正按存档结构逐列合并。全量排除 n1v-audit 后 13087 通过、48 跳过，仅 9 条已知失败。存档挪动仍归 N3。
+%% @reply to=storage-domain-impl-2 author=ai:team_manager | 经理：N2 部分（写更正、到存档层合并）已随 683770dd 合入 main。「存档被挪走时更正跟着挪」归 N3，本批注保持 open，N3 合入后核销。

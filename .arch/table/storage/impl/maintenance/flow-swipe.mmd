@@ -1,0 +1,25 @@
+flowchart TD
+  CHANGE{"末楼回复发生了什么变化"}
+  REGISTER["新候选入楼<br/>保存原候选的表格差异"]
+  BASE["表格退回各候选共同的起点<br/>本层这批记录整批丢弃，进度退回这批之前"]
+  FILL["根据新候选重新填表"]
+  CHECK{"归档仍与当前表格一致<br/>且历史可以严格还原？"}
+  RESTORE["用共同起点加上该候选的差异<br/>替换受影响的楼层"]
+  KEEP["不切换表格<br/>返回无法处理的原因"]
+  SAVE["严格保存表格与候选归档<br/>失败则一起还原"]
+
+  CHANGE -->|"生成新候选"| REGISTER
+  REGISTER --> BASE
+  BASE --> SAVE
+  SAVE -->|"仅在刚登记新候选时"| FILL
+  FILL -->|"填表有改动，再次保存"| SAVE
+  CHANGE -->|"切回已有候选"| CHECK
+  CHECK -->|"是"| RESTORE
+  CHECK -->|"否"| KEEP
+  RESTORE --> SAVE
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class CHECK focus
+
+%% @review id=swipe-impl-1 author=ai:team_manager kind=impl status=resolved targets=BASE | 待落地（N3）：最新层重新生成或滑动时，以这层为最新层的整批记录一起丢弃，进度退回这批之前；更早楼层的数据不动
+%% @review id=swipe-impl-2 author=ai:team_manager kind=impl status=resolved targets=BASE | 待落地：末楼由手动填表写入（带整表重设记录）时同样整批丢弃，包括这批覆盖的更早楼层内容，进度退回这批之前，之后靠追平或再填表补回；不再因此跳过候选归档。压缩生成的存档不在此列。

@@ -1,0 +1,19 @@
+flowchart TD
+  MODE{"接口类型"}
+  MODE -->|"酒馆连接预设"| PROFILE{"该预设支持聊天补全"}
+  MODE -->|"酒馆主接口"| MAIN{"主连接支持聊天补全"}
+  MODE -->|"自定义，经酒馆转发"| HOSTAPI["宿主聊天补全端点<br/>不触发宿主生成事件"]
+  MODE -->|"自定义，浏览器直连"| DIRECT["转换为目标协议后直连<br/>失败不改走酒馆"]
+  PROFILE -->|"支持，排队切换预设<br/>结束后还原"| HOSTAPI
+  PROFILE -->|"不支持，普通文本请求"| MANAGER["宿主连接管理器<br/>部分入口不排队切换"]
+  PROFILE -->|"不支持，但要求工具或直发"| REJECT(["拒绝请求"])
+  MAIN -->|"支持"| HOSTAPI
+  MAIN -->|"不支持，普通文本请求"| LEGACY["宿主通用文本接口<br/>不支持工具调用"]
+  MAIN -->|"不支持，但要求工具或直发"| REJECT
+  HOSTAPI --> NORMAL(["提取回复内容"])
+  DIRECT --> NORMAL
+  MANAGER --> NORMAL
+  LEGACY --> NORMAL
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class PROFILE,MAIN focus

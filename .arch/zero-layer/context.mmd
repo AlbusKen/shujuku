@@ -1,0 +1,35 @@
+flowchart TD
+  HOST["酒馆宿主"]
+
+  subgraph ZERO["零层单楼模式"]
+    PAGE["页面接入与视图<br/>接管输入，显示正文"]
+    TURN["回合编排<br/>准备、请求模型、发布"]
+    SETTLE["回合结算<br/>表格、推演与续写"]
+    BRANCH["分支与历史<br/>切换、分叉、只读查询"]
+    MOVE["启用与退出<br/>与普通聊天互相转换"]
+    ARCHIVE["零层存档<br/>全部回合保存在一层楼里"]
+  end
+
+  BIZ["表格、剧情、续写与推演"]
+
+  HOST -->|"用户输入与聊天切换"| PAGE
+  PAGE -->|"提交回合"| TURN
+  PAGE -->|"切换分支或读取历史"| BRANCH
+  PAGE -->|"启用或关闭"| MOVE
+  TURN -->|"借宿主装配提示词并请求模型"| HOST
+  TURN -->|"正文保存后结算"| SETTLE
+  SETTLE -->|"调用各业务能力"| BIZ
+  TURN --> ARCHIVE
+  SETTLE --> ARCHIVE
+  BRANCH --> ARCHIVE
+  MOVE --> ARCHIVE
+  MOVE -->|"退出时写回普通聊天数据"| HOST
+
+  click TURN href "./flow-turn.mmd" "查看一个回合如何完成"
+  click SETTLE href "./impl/flow-table-settle.mmd" "查看表格如何结算"
+  click BRANCH href "./flow-branch.mmd" "查看分支切换与分叉"
+  click MOVE href "./impl/state-bridge.mmd" "查看普通聊天如何转入"
+  click ARCHIVE href "./domain.mmd" "查看存档包含哪些概念"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class TURN focus

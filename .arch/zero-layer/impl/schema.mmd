@@ -1,0 +1,53 @@
+erDiagram
+  ENVELOPE["零层存档"] {
+    int schemaVersion "固定为 1，不符则拒绝读取"
+    string sessionId PK "会话身份"
+    string activationFingerprint "启用时的聊天指纹"
+    boolean enabled "是否启用"
+    int revision "每次提交加一"
+    string activeBranchId FK "活动分支"
+  }
+  BRANCH["分支"] {
+    string branchId PK "分支身份"
+    string headTurnId FK "可空，最新已发布回合"
+    object fork "可选，分叉来源"
+    object continuation "可选，续写资料"
+    object simulation "可选，推演资料"
+  }
+  TURN["逻辑回合"] {
+    string turnId PK "回合身份"
+    string branchId FK "所属分支"
+    string parentTurnId FK "可空，上一回合"
+    string attemptId UK "请求身份"
+    string phase "八种阶段之一"
+    string body "可空，保存后不可改"
+    string tableBackfillStatus "可选，待补、已补或跳过"
+    object publishedMaterials "可选，发布时资料快照"
+  }
+  RECEIPT["结算回执"] {
+    string effectId PK "回执身份"
+    string kind "剧情、表格、续写或推演"
+    string status "已完成或按配置跳过"
+  }
+  BRIDGE["转入记录"] {
+    int schemaVersion "固定为 1"
+    string phase "六个阶段之一"
+  }
+  CHECKPOINT["零层检查点"] {
+    int schemaVersion "固定为 1"
+    object active "可空，生效中的封存资料"
+    object pending "可空，尚未收尾"
+  }
+  EXIT["退出清单"] {
+    int schemaVersion "固定为 1"
+    string phase "已准备或已提交"
+    object assignments "十六个普通字段的前后内容"
+  }
+
+  ENVELOPE ||--|{ BRANCH : "包含"
+  ENVELOPE ||--o{ TURN : "包含"
+  ENVELOPE ||--o| EXIT : "退出时建立"
+  BRANCH ||--o{ TURN : "归属"
+  BRANCH ||--o| BRIDGE : "起点"
+  BRANCH ||--o| CHECKPOINT : "压缩历史"
+  TURN ||--o{ RECEIPT : "登记"

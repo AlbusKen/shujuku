@@ -1,0 +1,41 @@
+flowchart TD
+  HOST["酒馆宿主与外部模型服务"]
+  UI["界面与接入<br/>设置界面、宿主事件、对外接口"]
+
+  subgraph BIZ["业务域"]
+    ZERO["零层单楼模式<br/>逻辑回合、分支、桥接与退出"]
+    STORY["续写与推演<br/>智能续写、格林推演"]
+    PLOT["剧情与召回<br/>填表模式、剧情推进、纪要召回、正文替换"]
+    TABLE["表格与模板<br/>填表、存储回放、模板、外部导入与编辑"]
+    WORLDBOOK["世界书<br/>读取、注入与清理"]
+  end
+
+  subgraph BASE["基础能力"]
+    SUPPORT["公共支撑<br/>模型调用、设置、会话状态<br/>现状：仍反向引用各业务域"]
+    ACCESS["宿主与存储接入<br/>聊天、世界书、模型、本地存储"]
+  end
+
+  HOST -->|"聊天与生成事件"| UI
+  UI -->|"触发业务与展示结果"| BIZ
+  UI -->|"读写设置与会话状态"| SUPPORT
+  ZERO <-->|"承载逻辑回合，共用零层存档"| STORY
+  ZERO -->|"结算本轮表格"| TABLE
+  PLOT <-->|"读取纪要，填表后更新召回索引"| TABLE
+  PLOT -->|"筛选并点亮条目"| WORLDBOOK
+  STORY -->|"读取设定资料"| WORLDBOOK
+  TABLE -->|"发布表格内容"| WORLDBOOK
+  BIZ -->|"调用模型、读取配置、读写聊天与存档"| BASE
+  SUPPORT --> ACCESS
+  ACCESS -->|"访问宿主能力与外部服务"| HOST
+
+  click UI href "./ui/context.mmd" "下钻界面与接入"
+  click ZERO href "./zero-layer/context.mmd" "下钻零层单楼模式"
+  click STORY href "./story/context.mmd" "下钻续写与推演"
+  click PLOT href "./plot/context.mmd" "下钻剧情与召回"
+  click TABLE href "./table/context.mmd" "下钻表格与模板"
+  click WORLDBOOK href "./worldbook/context.mmd" "下钻世界书"
+  click SUPPORT href "./foundation/context.mmd" "下钻基础能力"
+  click ACCESS href "./foundation/context.mmd" "下钻基础能力"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class TABLE focus

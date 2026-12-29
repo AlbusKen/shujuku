@@ -1,0 +1,56 @@
+classDiagram
+  direction TB
+  class Preference["全局模式偏好"] {
+    新对话默认使用的模式
+  }
+  class ModeRecord["对话模式记录"] {
+    经典表格
+    向量表格
+    逻辑召回
+    交火
+    混合算法
+  }
+  class RecallPlan["本次召回计划"] {
+    是否推进剧情
+    召回方式
+  }
+  class RecallResult["召回结果"] {
+    命中的纪要
+    近期固定纪要
+  }
+  class Chronicle["纪要行"] {
+    概要与原文
+    编码索引
+    召回标签
+  }
+  class VectorIndex["向量索引"] {
+    完整检查点
+    后续增量
+  }
+  class PlotPreset["剧情预设"] {
+    名称
+    最终指令
+  }
+  class PlotTask["剧情任务"] {
+    所属阶段与顺序
+    提示词
+    需要提取的标签
+  }
+  class PlotRecord["剧情规划记录"] {
+    本轮规划内容
+    所用预设
+  }
+
+  Preference "1" <-- "多" ModeRecord : 全新对话时继承
+  ModeRecord "1" --> "多" RecallPlan : 每次发送确定一份
+  RecallPlan "1" --> "0..1" RecallResult : 产出
+  RecallResult "1" --> "0..多" Chronicle : 选中
+  VectorIndex "1" --> "多" Chronicle : 收录
+  PlotPreset "1" *-- "多" PlotTask : 包含
+  PlotPreset "1" <-- "多" PlotRecord : 依据
+
+  note for ModeRecord "对话一旦有记录，就以记录为准，不再跟随全局偏好。"
+
+  click ModeRecord href "./flow-mode-switch.mmd" "查看模式如何切换"
+  click RecallPlan href "./flow-recall.mmd" "查看召回如何执行"
+  click PlotTask href "./flow-plan.mmd" "查看任务如何执行"

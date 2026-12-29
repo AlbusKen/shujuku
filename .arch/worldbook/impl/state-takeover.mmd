@@ -1,0 +1,31 @@
+stateDiagram-v2
+  state "未接管" as Inactive
+  state "接管待确认" as Taking
+  state "已接管" as Active
+  state "本轮已放行" as Released
+  state "本轮改用原生世界书" as Fallback
+  state "恢复待确认" as Restoring
+
+  [*] --> Inactive
+  Inactive --> Taking : 接管账本写入成功
+  Taking --> Active : 条目已停用并读回确认
+  Active --> Released : 选中的条目已点亮并读回确认
+  Released --> Active : 新一轮开始前清除点亮
+  Active --> Fallback : 代理决策或点亮失败
+  Released --> Fallback : 本轮代理故障
+  Fallback --> Active : 下一轮重新核对
+  Active --> Restoring : 关闭接管或更换范围
+  Restoring --> Inactive : 全部条目恢复并读回确认
+  Restoring --> Active : 更换范围失败，回滚到旧范围
+
+  note right of Taking
+    先写账本，再停用条目。账本写入失败时，不得改动任何条目。
+    中途中断会留下待确认记录，供下次核对。
+  end note
+  note left of Active
+    存在待确认条目、范围不符或条目被用户改过时，不得点亮。
+    所有接管操作排队执行。
+  end note
+  note right of Restoring
+    用户改过的条目跳过，不覆盖。
+  end note

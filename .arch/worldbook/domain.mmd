@@ -1,0 +1,49 @@
+classDiagram
+  direction TB
+  class Book["世界书"] {
+    书名
+  }
+  class Entry["条目"] {
+    正文与关键词
+    是否启用
+    常驻或关键词触发
+    位置与顺序
+  }
+  class Generated["自动生成条目"] {
+    由表格内容生成
+    可自动更新和清理
+  }
+  class Imported["外部导入条目"] {
+    不参与自动清理
+  }
+  class Placement["放置配置"] {
+    位置
+    深度
+    顺序
+  }
+  class ReadScope["读取范围"] {
+    角色绑定或手动选择
+    选中的条目
+  }
+  class Snapshot["接管快照"] {
+    接管范围
+    是否生效
+  }
+  class Managed["受管条目记录"] {
+    接管前的状态
+    处理进度
+  }
+
+  Book "1" *-- "0..多" Entry : 包含
+  Entry <|-- Generated
+  Entry <|-- Imported
+  Placement "1" --> "多" Generated : 决定位置
+  ReadScope "1" --> "0..多" Book : 选择
+  Snapshot "1" *-- "0..多" Managed : 记录
+  Managed "1" --> "1" Entry : 对应
+
+  note for Entry "常驻条目俗称蓝灯，关键词触发的条目俗称绿灯。"
+
+  click Generated href "./flow-publish.mmd" "查看条目如何生成"
+  click ReadScope href "./flow-read.mmd" "查看条目如何选出"
+  click Snapshot href "./impl/state-takeover.mmd" "查看接管与恢复的状态"

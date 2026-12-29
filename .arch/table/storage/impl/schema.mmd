@@ -1,0 +1,57 @@
+erDiagram
+  FLOOR ||--o{ SLOT : "只用默认槽，旧标识槽原样保留"
+  FLOOR ||--o{ SWIPE_STATE : "只用默认槽，旧标识槽原样保留"
+  SLOT ||--o| FRAME : "新格式"
+  SLOT ||--o| LEGACY : "只读，写入前先迁移"
+  SLOT ||--o{ BACKUP : "不参与还原"
+  SLOT ||--o{ TRANSITION : "兼容旧历史"
+  FRAME ||--o| FULL_CHECKPOINT : "还原起点"
+  FRAME ||--o{ SHEET_EVENT : "按生效位置"
+  FRAME ||--o{ CHANGE_LOG : "按顺序"
+  CHANGE_LOG ||--|{ OPERATION : "包含"
+
+  FLOOR["回复楼层"] {
+  }
+  SWIPE_STATE["候选回复状态"] {
+  }
+  LEGACY["旧格式表格"] {
+  }
+  BACKUP["迁移与恢复备份"] {
+  }
+  TRANSITION["过渡检查点"] {
+  }
+  SLOT["数据槽"] {
+    string isolation_key PK "默认槽固定为空，隔离标识已退役"
+    int storage_version "新格式固定为 2，本批不提升"
+  }
+  FRAME["存储帧"] {
+    int version "必填，固定为 2"
+    string head_revision "可选，最新提交版本"
+  }
+  FULL_CHECKPOINT["完整检查点"] {
+    string reason "必填，建立原因"
+    json all_tables "必填，全部可见表格"
+    json fill_progress "可选，各表填写进度"
+  }
+  SHEET_EVENT["单表快照与事件"] {
+    string sheet_key "必填，表标识"
+    string lifecycle "可选，引入、重建、显示或隐藏"
+    int after_sequence "有生命周期时必填"
+  }
+  CHANGE_LOG["改动日志"] {
+    int sequence "必填，帧内顺序"
+    string source "必填，改动来源"
+    json filled_tables "必填，本次填写的表"
+    json changed_tables "必填，实际改动的表"
+    int owner_floor "可选，所属楼层；更正记录必带"
+  }
+  OPERATION["改动操作"] {
+    string kind "必填；新写入只用行改动、单表替换、整库替换与结构记录"
+    json cells "行改动按存档时的列位置对应"
+  }
+
+%% @review id=schema-impl-2 author=ai:team_manager kind=impl status=resolved targets=CHANGE_LOG,FULL_CHECKPOINT | 待落地（N2）：早于最近存档的改动写成更正记录，存在存档所在楼层的改动日志里，按存档时的表结构写；具体标记方式由 N2 在不提升版本、不新增必填字段与记录类型的前提下确定
+%% @reply to=schema-impl-2 author=ai:team_developer | N2-C1：V2 不变。更正用可选 ownerMessageIndex 表示本批所属消息，aiFloor 为所属 AI 楼，targetMessageIndex 指向实际存档层。按存档层有效表头对齐，双模式列序和保留原值测试通过。
+%% @reply to=schema-impl-2 author=ai:team_developer | N2 C2，196c339b：复用既有日志与操作，targetMessageIndex 指向存档楼层、可选 ownerMessageIndex 表示原目标；按存档结构写入，未提升存储版本。更正位置、所属楼层和冷读均已定向验证。
+%% @reply to=schema-impl-2 author=ai:team_developer | N2 C3 已完成：3b2c70ce、bbc36155053a1f7a3db7250521c6e5c37d51d385。加列更正复用存档帧的结构事件，原加列回放保留已补值，旧宽度行仍可严格读取。新增表沿用加入层基线，只有手动选取存档前范围重填才为新表写更正。V2 格式不变。23 文件 1615 通过、4 跳过；全量（排除 n1v-audit）退出码 1，12796 通过、9 条已知失败、46 跳过，无新增失败。
+%% @reply to=schema-impl-2 author=ai:team_developer | N2 阻断修复合并 7d695cf5（含 931df6af）：更正沿用 V2 所属楼层日志，补列只前移实际新增列，原迁移仍按时改名；首次引入的整表操作按初始行增量写入，避免覆盖早期追平行。定向 1367 通过、2 跳过，tsc 与 diff 检查均 0。

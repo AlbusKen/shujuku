@@ -1,0 +1,27 @@
+flowchart TD
+  FOUND["发现旧格式表格数据"]
+  CHECK{"旧数据合并完整<br/>且能自动修复？"}
+  REJECT["拒绝迁移并保留原件<br/>写入前触发时，同时阻止本次写入"]
+  MIXED{"聊天里也有新格式数据？"}
+  SIDE{"新格式已验证可信<br/>或能确认比旧数据更新？"}
+  KEEP["保留新格式<br/>备份旧数据后清理"]
+  REBUILD["以旧数据为准重建<br/>补入可读出的新格式独有表，并归档原数据"]
+  CREATE["用合并结果建立完整检查点<br/>备份原始输入并清理旧字段"]
+  SAVE{"复核聊天未变化并严格保存"}
+  DONE["改用新格式"]
+
+  FOUND --> CHECK
+  CHECK -->|"否"| REJECT
+  CHECK -->|"是"| MIXED
+  MIXED -->|"没有"| CREATE
+  MIXED -->|"有"| SIDE
+  SIDE -->|"是"| KEEP
+  SIDE -->|"否或无法判断"| REBUILD
+  KEEP --> SAVE
+  REBUILD --> CREATE
+  CREATE --> SAVE
+  SAVE -->|"成功"| DONE
+  SAVE -->|"失败，恢复原件"| REJECT
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class CHECK,SIDE focus

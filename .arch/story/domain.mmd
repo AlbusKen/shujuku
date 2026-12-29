@@ -1,0 +1,51 @@
+classDiagram
+  direction TB
+  class ContinuationTask["续写任务"] {
+    续写目标
+    运行状态
+    停止原因
+  }
+  class Stage["阶段"] {
+    当前进度
+  }
+  class OutlineVersion["大纲版本"] {
+    是否已确认
+    节点与节奏
+  }
+  class Turn["轮次"] {
+    本轮目标
+  }
+  class PendingReply["待认领正文"] {
+    发送前的楼层边界
+    重试次数
+  }
+  class SimulationTask["推演任务"] {
+    运行状态
+  }
+  class Anchor["楼层锚点"] {
+    所属聊天与楼层
+    所选候选回复
+  }
+  class Ledger["世界账本"] {
+    时钟与玩家位置
+    角色、暗流与风闻
+    幕后编年
+  }
+  class Projection["隐藏投影"] {
+    此刻、风闻与暗流
+  }
+
+  ContinuationTask "1" *-- "0..多" Stage : 分为
+  Stage "1" *-- "多" OutlineVersion : 保留各版本
+  OutlineVersion "1" *-- "多" Turn : 安排
+  ContinuationTask "1" --> "0..1" PendingReply : 等待
+  SimulationTask "1" --> "1" Anchor : 锁定
+  SimulationTask "多" --> "1" Ledger : 推进
+  Ledger "1" --> "多" Projection : 生成
+  Projection "0..1" --> "1" Anchor : 写回
+
+  note for Stage "同一时刻只有一个大纲版本生效，重新规划会保留已完成的部分。"
+
+  click ContinuationTask href "./flow-continuation.mmd" "查看智能续写"
+  click SimulationTask href "./flow-simulation.mmd" "查看格林推演"
+  click PendingReply href "./impl/state-host-turn.mmd" "查看正文如何认领"

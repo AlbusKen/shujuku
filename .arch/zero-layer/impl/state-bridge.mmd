@@ -1,0 +1,36 @@
+stateDiagram-v2
+  state "未转入" as None
+  state "已冻结来源" as Inventory
+  state "已记录摘要" as Normalized
+  state "已保存候选资料" as Candidate
+  state "已复核" as Verified
+  state "已确认" as Activated
+  state "资料已就位" as Reconciled
+  state "零层已启用" as Enabled
+  state "来源冲突" as Conflict
+
+  [*] --> None
+  None --> Inventory : 记录普通聊天与配置的指纹
+  Inventory --> Normalized : 第一次只读回放
+  Normalized --> Candidate : 第二次回放结果一致
+  Candidate --> Verified : 第三次回放结果一致
+  Verified --> Activated : 推进确认
+  Activated --> Reconciled : 写入分支资料
+  Reconciled --> Enabled : 单独提交启用
+  Inventory --> Conflict : 来源或旧任务不满足要求
+  Normalized --> Conflict : 来源或配置已变化
+  Candidate --> Conflict : 来源或配置已变化
+  Verified --> Conflict : 来源或配置已变化
+  Activated --> Conflict : 来源或配置已变化
+  Enabled --> Inventory : 尚无回合且原表格已变化
+  Conflict --> [*]
+
+  note right of Inventory
+    全程只写零层存档，不改普通聊天数据。每一步都要保存并读回核对。
+  end note
+  note left of Conflict
+    保持未启用，普通聊天照常使用。
+  end note
+  note right of Reconciled
+    保存结果未知时须先核对存档。恢复只续做到资料就位，不会自动启用。
+  end note

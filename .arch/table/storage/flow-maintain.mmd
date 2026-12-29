@@ -1,0 +1,29 @@
+flowchart TD
+  EVENT{"什么情况需要整理历史"}
+  MIGRATE["把旧格式迁移为新格式"]
+  ROTATE["把完整检查点移到较新的楼层<br/>需要时再清理旧楼层"]
+  DELETE["保住被删楼层携带的恢复数据"]
+  SWIPE["让表格跟随当前选中的候选回复"]
+  IMPORT["用检查点文件替换当前表格"]
+  REPAIR["在受阻操作处修复历史<br/>必要时先请用户确认"]
+  PURGE["清空当前聊天的全部表格数据"]
+  SAFE["安全改写聊天记录<br/>失败时恢复改写前的内容"]
+
+  EVENT -->|"发现旧格式"| MIGRATE
+  EVENT -->|"历史过长"| ROTATE
+  EVENT -->|"删除楼层"| DELETE
+  EVENT -->|"切换或重新生成回复"| SWIPE
+  EVENT -->|"导入检查点"| IMPORT
+  EVENT -->|"操作前发现历史受损"| REPAIR
+  EVENT -->|"用户要求清空"| PURGE
+  MIGRATE & ROTATE & DELETE & SWIPE & IMPORT & REPAIR & PURGE --> SAFE
+
+  click MIGRATE href "./impl/maintenance/flow-migrate.mmd" "查看新旧数据并存时如何取舍"
+  click ROTATE href "./impl/maintenance/flow-rotate.mmd" "查看轮换条件与步骤"
+  click DELETE href "./impl/maintenance/flow-delete.mmd" "查看删楼后的恢复规则"
+  click SWIPE href "./impl/maintenance/flow-swipe.mmd" "查看候选回复的表格切换"
+  click REPAIR href "./impl/maintenance/flow-repair.mmd" "查看操作受阻时如何修复"
+  click SAFE href "./impl/maintenance/seq-safe-rewrite.mmd" "查看共用的改写与回滚步骤"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class SAFE focus

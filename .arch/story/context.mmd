@@ -1,0 +1,38 @@
+flowchart TD
+  HOST["酒馆宿主"]
+  ZERO["零层单楼模式"]
+
+  subgraph STORY["续写与推演"]
+    CONT["续写编排<br/>任务、大纲与轮次"]
+    BRIDGE["宿主生成衔接<br/>发送指令，认领正文"]
+    SIM["推演编排<br/>锁定楼层，安排运行"]
+    AGENT["代理协作<br/>续写与推演各有一套实现"]
+    WORLD["世界结算<br/>碰撞、传闻、暗流与角色时间线"]
+    MATERIAL["资料与账本<br/>随楼层保存和回退"]
+    CONCEPT(["核心概念"])
+  end
+
+  WORLDBOOK["世界书"]
+
+  CONT -->|"请求写作指令"| AGENT
+  CONT -->|"交付写作指令"| BRIDGE
+  BRIDGE -->|"触发生成"| HOST
+  BRIDGE -->|"确认或退回本轮"| CONT
+  HOST -->|"正文已完成"| SIM
+  SIM -->|"请求推演"| AGENT
+  SIM -->|"提交推演结果"| WORLD
+  WORLD -->|"写回隐藏的幕后内容"| HOST
+  WORLD -->|"保存世界账本"| MATERIAL
+  AGENT -->|"读写资料"| MATERIAL
+  AGENT -->|"读取设定"| WORLDBOOK
+  ZERO -->|"启用时提供逻辑历史与存档"| STORY
+
+  click CONT href "./flow-continuation.mmd" "查看智能续写"
+  click SIM href "./flow-simulation.mmd" "查看格林推演"
+  click AGENT href "./impl/flow-agent-loop.mmd" "查看代理如何协作"
+  click CONCEPT href "./domain.mmd" "查看续写与推演的核心概念"
+  click WORLDBOOK href "../worldbook/context.mmd" "查看世界书"
+  click ZERO href "../zero-layer/context.mmd" "查看零层单楼模式"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class AGENT focus

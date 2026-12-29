@@ -1,0 +1,24 @@
+flowchart TD
+  START["准备引入一张表"]
+  ROOT{"当前还原起点及之后<br/>表数据与归属完整？"}
+  SEEN{"能找到这张表<br/>以前的可信数据？"}
+  OLD{"有记录表明<br/>这张表曾经存在？"}
+  RESTORE(["恢复旧表及其进度"])
+  NEW(["作为新表引入<br/>无关或无法归属的旧坏记录只记诊断"])
+  REPAIR(["停止且不写入<br/>转到受阻处理"])
+
+  START --> ROOT
+  ROOT -->|"否"| REPAIR
+  ROOT -->|"是，附属字段损坏只记诊断"| SEEN
+  SEEN -->|"能"| RESTORE
+  SEEN -->|"不能"| OLD
+  OLD -->|"有，含指向它的坏记录<br/>不得自动当成新表"| REPAIR
+  OLD -->|"没有"| NEW
+
+  click REPAIR href "./maintenance/flow-repair.mmd" "查看操作受阻时如何处理"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class OLD focus
+
+%% @review id=evidence-impl-1 author=ai:team_manager kind=impl status=resolved targets=OLD,REPAIR | 待落地：曾经存在但没有可信数据的表，与坏记录指向的表一样转到受阻处理，由用户选择从空表开始或取消。选择结果写入新存档后，再次检查不得因同一批旧记录重复拦截
+%% @reply to=evidence-impl-1 author=ai:team_manager | 阶段 1 复核通过，准予落地（复核员 member-1798191944743-310，经理代录）。条件：① 底层提交对来源缺失和根前目标损坏仍保持拦截与零写入，不自动当新表；② 用户明确选择该表从空表开始后，空表结构写入新存档，隐藏表写入空的隐藏事件，再次检查不因同一批旧记录重复拦截；不删原始记录，不升存储版本，不增必填字段。

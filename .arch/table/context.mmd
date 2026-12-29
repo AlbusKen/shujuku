@@ -1,0 +1,36 @@
+flowchart TD
+  TRIGGER["新回复或用户操作"]
+
+  subgraph TABLE["表格与模板"]
+    SCHEDULE["填表调度<br/>找出到期的表，分组分批"]
+    FILL["填表执行<br/>准备基底、请求模型、校验改动"]
+    TEMPLATE["模板与表格指引<br/>决定有哪些表和列"]
+    EDIT["编辑与导入<br/>可视化编辑、数据导入、改表助手"]
+    SUMMARY["大总结模式<br/>隐藏已归纳的旧纪要"]
+    STORAGE["表格存储与回放"]
+    CONCEPT(["核心概念"])
+  end
+
+  WORLDBOOK["世界书"]
+
+  TRIGGER -->|"自动或手动填表"| SCHEDULE
+  TRIGGER -->|"编辑或导入"| EDIT
+  SCHEDULE -->|"交付批次"| FILL
+  TEMPLATE -->|"限定参与的表和列"| FILL
+  SUMMARY -->|"过滤旧纪要"| FILL
+  SUMMARY -->|"增减大总结表"| TEMPLATE
+  EDIT -->|"修改表结构"| TEMPLATE
+  FILL -->|"提交改动"| STORAGE
+  TEMPLATE -->|"提交结构变化"| STORAGE
+  EDIT -->|"保存数据"| STORAGE
+  STORAGE -->|"发布表格内容"| WORLDBOOK
+  EDIT -->|"写入外部文本的整理结果"| WORLDBOOK
+
+  click SCHEDULE href "./flow-auto-fill.mmd" "查看自动填表"
+  click FILL href "./flow-manual-fill.mmd" "查看手动追平与重填"
+  click TEMPLATE href "./flow-template.mmd" "查看切换模板"
+  click STORAGE href "./storage/context.mmd" "下钻表格存储与回放"
+  click CONCEPT href "./domain.mmd" "查看表格与模板的核心概念"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class FILL focus

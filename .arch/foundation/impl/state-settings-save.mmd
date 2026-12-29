@@ -1,0 +1,36 @@
+stateDiagram-v2
+  state "首次保存待核对" as NeedCheck
+  state "正在核对服务器" as Checking
+  state "核对失败" as CheckFailed
+  state "重新加载设置" as Reloading
+  state "可以保存" as Ready
+  state "等待宿主确认" as Pending
+  state "已确认" as Confirmed
+  state "未保存到服务器" as Unsaved
+  state "无法确认" as Unconfirmable
+
+  [*] --> Ready : 读到已有配置
+  [*] --> NeedCheck : 没有配置，使用默认值
+  NeedCheck --> Checking : 首次保存
+  Checking --> Ready : 服务器没有配置
+  Checking --> Reloading : 服务器已有配置
+  Checking --> CheckFailed : 网络或内容异常
+  Reloading --> Ready : 采用服务器配置
+  Ready --> Pending : 写入并请求宿主保存
+  Ready --> Unconfirmable : 宿主不提供保存通知
+  Pending --> Pending : 通知过早，补发保存
+  Pending --> Confirmed : 收到有效的保存通知
+  Pending --> Unsaved : 等待超时或保存出错
+  Unsaved --> Unsaved : 再次写入，尚未收到有效通知
+  Unsaved --> Confirmed : 后续写入收到有效的保存通知
+  Confirmed --> Pending : 再次修改
+
+  note right of CheckFailed
+    核对未通过前不得写入，以免默认值覆盖真实配置。
+  end note
+  note left of Pending
+    只认可晚于本次写入等待期的通知，补发最多两次。
+  end note
+  note right of Unsaved
+    自动留下保全副本。下次启动时，由用户确认后才恢复。
+  end note

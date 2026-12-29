@@ -1,0 +1,27 @@
+flowchart TD
+  PREPARE["收到表格改动<br/>先处理旧格式与尚未写回的改动"]
+  APPLY["把改动应用到当前表格"]
+  KEEP{"本次要写入聊天记录？"}
+  PENDING["只更新当前表格<br/>外部改动登记为待写回"]
+  ROOT{"聊天里已有完整检查点？"}
+  FULL["把全部表格保存为完整检查点"]
+  LOG["在目标楼层追加改动日志<br/>并确认历史仍能还原"]
+  SAVE["保存聊天记录<br/>失败则拒绝本次改动"]
+  DONE["通知界面与其他使用方"]
+
+  PREPARE --> APPLY
+  APPLY --> KEEP
+  KEEP -->|"否"| PENDING
+  KEEP -->|"是"| ROOT
+  ROOT -->|"否"| FULL
+  ROOT -->|"是"| LOG
+  FULL --> SAVE
+  LOG --> SAVE
+  SAVE -->|"成功"| DONE
+  PENDING --> DONE
+
+  click APPLY href "./impl/commit/seq.mmd" "查看并发保护与失败回滚"
+  click SAVE href "./impl/commit/state-save.mmd" "查看合并存盘的状态"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class SAVE focus

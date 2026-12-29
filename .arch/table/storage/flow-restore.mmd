@@ -1,0 +1,31 @@
+flowchart TD
+  OPEN["切换到另一个聊天"]
+  CLEAR["立即清空上一个聊天的表格"]
+  SCOPE["确定当前聊天使用的模板"]
+  REPLAY["从聊天记录还原表格"]
+  RESULT{"还原结果"}
+  READONLY["按兼容方式读出<br/>可以查看，常规写入被拦下"]
+  LOAD["载入表格运行时<br/>数据库形态不可用时退回原生形态"]
+  ERROR["提示加载失败与原因<br/>当场提供处理入口与备份导出"]
+  READY["刷新界面与世界书"]
+
+  OPEN --> CLEAR
+  CLEAR --> SCOPE
+  SCOPE --> REPLAY
+  REPLAY --> RESULT
+  RESULT -->|"完整还原"| LOAD
+  RESULT -->|"历史有瑕疵但可读"| READONLY
+  RESULT -->|"无法读取"| ERROR
+  READONLY --> LOAD
+  LOAD --> READY
+
+  click REPLAY href "./impl/flow-replay.mmd" "查看起点选择与降级规则"
+  click LOAD href "./impl/state-runtime.mmd" "查看运行时状态变化"
+  click ERROR href "./impl/maintenance/flow-current.mmd" "查看读不出时有哪些选择"
+
+%% @review id=restore-impl-1 author=ai:team_manager kind=impl status=open targets=ERROR | 待落地：全部表格读不出时，在加载提示处就能选择处理方式，不等到换模板才说明
+%% @reply to=restore-impl-1 author=ai:team_manager | 经理代录独立复核结论（member-1798191944743-310）：阶段 1 复核通过，准予落地。条件：等当前表格流程图放行后联动实施；切换聊天和初次载入两处加载失败提示都要覆盖；导出备份不得漏掉损坏的记录；处理前后确认仍在原聊天与原隔离标识，取消则不写入
+%% @reply to=restore-impl-1 author=ai:team_manager | 隔离标识已退役（合并提交 91725a01），上条中的“原隔离标识”不再适用：处理前后只需确认仍在原聊天，取消则不写入
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class REPLAY focus

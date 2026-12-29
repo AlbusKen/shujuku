@@ -1,0 +1,26 @@
+flowchart TD
+  START["切换或导入模板"]
+  CHECK{"模板格式有效<br/>且聊天历史可以安全读取？"}
+  REJECT["停止切换<br/>聊天与全局模板保持原样"]
+  MATCH["匹配新旧表格和列"]
+  PLAN["生成变更计划<br/>新表引入，缺少的旧表默认隐藏"]
+  CONFIRM{"预检通过<br/>且聊天没有变化？"}
+  SAVE["保存聊天模板、表格指引与结构变化"]
+  REFRESH["重新加载表格并刷新世界书<br/>失败时提示重新加载，不撤销模板"]
+
+  START --> CHECK
+  CHECK -->|"否"| REJECT
+  CHECK -->|"是"| MATCH
+  MATCH --> PLAN
+  PLAN --> CONFIRM
+  CONFIRM -->|"否"| REJECT
+  CONFIRM -->|"是"| SAVE
+  SAVE -->|"成功"| REFRESH
+  SAVE -->|"失败"| REJECT
+
+  click MATCH href "./impl/identity/flow-match.mmd" "查看新旧表如何对应"
+  click PLAN href "./storage/impl/flow-evidence.mmd" "查看引入表之前如何检查历史"
+  click SAVE href "./storage/flow-save.mmd" "查看表格历史如何保存"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class PLAN focus

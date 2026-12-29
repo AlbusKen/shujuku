@@ -1,0 +1,26 @@
+flowchart TD
+  DELETE["用户删除楼层"]
+  COMPARE{"对照删除前留存的副本<br/>有数据需要恢复或回滚？"}
+  SYNC["按现有楼层更新副本"]
+  ROLLBACK["删除末楼时，撤回该回复对更早楼层的改动<br/>已被后续修改的楼层跳过并提示"]
+  NEXT{"被删位置之后<br/>还有带表格数据的楼层？"}
+  FORWARD["把丢失的检查点、更正记录与单表事件<br/>移到后面最近的楼层"]
+  BACKWARD["移到最后一条回复<br/>所属楼层被删的记录一律丢弃"]
+  SAVE{"检查起点唯一并严格保存"}
+  RESTORE["撤销本次改动并保留副本<br/>下次删楼时重试"]
+
+  DELETE --> COMPARE
+  COMPARE -->|"没有"| SYNC
+  COMPARE -->|"有"| ROLLBACK
+  ROLLBACK --> NEXT
+  NEXT -->|"有"| FORWARD
+  NEXT -->|"没有"| BACKWARD
+  FORWARD --> SAVE
+  BACKWARD --> SAVE
+  SAVE -->|"成功"| SYNC
+  SAVE -->|"失败"| RESTORE
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class NEXT focus
+
+%% @review id=delete-impl-1 author=ai:team_manager kind=impl status=resolved targets=FORWARD,BACKWARD | 待落地（N3）：存档被删楼保护挪走时，更正记录跟着一起挪；所属楼层被删的记录一律丢弃，最新层被删时整批丢弃、进度退回这批之前；存档之前的中间层被删时更正记录不动

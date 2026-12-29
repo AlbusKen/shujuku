@@ -1,0 +1,17 @@
+flowchart TD
+  START(["需要世界书内容"]) --> SCOPE["确定读取范围<br/>角色绑定或手动选择"]
+  SCOPE --> LOAD["读取范围内的条目"]
+  LOAD --> VIEW{"条目是否被代理接管"}
+  VIEW -->|"普通读取"| ORIGIN["按接管前的状态看待条目"]
+  VIEW -->|"未接管，或由代理控制"| FILTER["按用途筛选<br/>去掉停用和未选中的条目"]
+  ORIGIN --> FILTER
+  FILTER --> ACTIVATE["选入常驻条目<br/>再用关键词匹配其余条目"]
+  ACTIVATE --> MORE{"有新条目被触发"}
+  MORE -->|"有，且未达轮数上限"| ACTIVATE
+  MORE -->|"没有，或已达上限"| SORT["按位置和顺序排列"]
+  SORT --> DONE(["交给提示词使用"])
+
+  click VIEW href "./impl/state-takeover.mmd" "查看接管与恢复的状态"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class VIEW focus

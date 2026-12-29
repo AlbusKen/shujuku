@@ -1,0 +1,28 @@
+stateDiagram-v2
+  state "准备中" as Drafting
+  state "运行中" as Running
+  state "已暂停" as Paused
+  state "已完成" as Completed
+  state "失败" as Failed
+  state "被新任务取代" as Superseded
+
+  [*] --> Drafting
+  Drafting --> Running : 计划已确定
+  Drafting --> Paused : 用户停止或页面重载
+  Drafting --> Failed : 准备出错
+  Running --> Completed : 结果已保存
+  Running --> Paused : 用户停止、无法继续或页面重载
+  Running --> Failed : 锚点失效或运行出错
+  Paused --> Running : 锚点有效，接着原进度运行
+  Paused --> Superseded : 其他楼层触发新的推演
+  Superseded --> [*]
+  Completed --> [*]
+  Failed --> [*]
+
+  note right of Paused
+    本图为推演任务。页面重载只在读取时显示为暂停，不改写存档。
+    恢复时核对写入证明，不得借用其他运行的进度。
+  end note
+  note left of Running
+    续写没有持久的代理进度。重载后转为暂停，删楼后按现存楼层重算已完成轮次。
+  end note

@@ -1,0 +1,29 @@
+flowchart TD
+  START["为模板中的表寻找聊天里的原表<br/>包含已隐藏的表"]
+  KEY{"表标识相同？"}
+  NAME{"按当前名称<br/>能找到几张？"}
+  ALIAS{"按历史名称能找到几张？<br/>排除已被现有表使用的名称"}
+  UNIQUE{"原表已被别的模板表认领<br/>或当前名称指向另一张原表？"}
+  KEEP(["认作同一张表<br/>沿用原标识、数据与进度"])
+  NEW(["认作新表"])
+  STOP(["停止并列出候选表"])
+
+  START --> KEY
+  KEY -->|"是"| UNIQUE
+  KEY -->|"否"| NAME
+  NAME -->|"一张"| UNIQUE
+  NAME -->|"多张"| STOP
+  NAME -->|"没有"| ALIAS
+  ALIAS -->|"一张"| UNIQUE
+  ALIAS -->|"多张"| STOP
+  ALIAS -->|"没有"| NEW
+  UNIQUE -->|"是"| STOP
+  UNIQUE -->|"否"| KEEP
+
+  click KEEP href "./flow-progress.mmd" "查看进度如何沿用"
+  click NEW href "./flow-progress.mmd" "查看新表从哪里开始填"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class UNIQUE focus
+
+%% @review id=identity-impl-1 author=ai:team_manager kind=impl status=open targets=ALIAS,UNIQUE,KEEP | 待落地：当前名称优先于历史名称，一张原表只能对应一张模板表。还原、模板匹配与进度统计共用同一结果

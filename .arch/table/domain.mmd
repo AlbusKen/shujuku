@@ -1,0 +1,50 @@
+classDiagram
+  direction TB
+  class GlobalTemplate["全局模板"] {
+    预设名称
+    表与列的定义
+  }
+  class ChatTemplate["聊天模板"] {
+    跟随全局或单独设置
+    历史归档
+  }
+  class Guide["表格指引"] {
+    表头与顺序
+    初始数据
+  }
+  class Table["表格"] {
+    名称与别名
+    列结构
+    更新参数
+  }
+  class Row["数据行"] {
+    稳定行标识
+  }
+  class TableLock["填表锁"] {
+    锁定的行、列或单元格
+  }
+  class UpdatePlan["更新计划"] {
+    待更新的表
+  }
+  class UpdateGroup["更新分组"] {
+    相同的更新参数
+    待填楼层
+  }
+  class Batch["填表批次"] {
+    楼层范围
+    写入目标楼层
+  }
+
+  GlobalTemplate "1" <-- "多" ChatTemplate : 默认跟随
+  ChatTemplate "1" --> "0..1" Guide : 附带
+  ChatTemplate "1" --> "多" Table : 限定可见范围
+  Table "1" *-- "0..多" Row : 包含
+  Table "1" --> "1" TableLock : 受保护
+  UpdatePlan "1" *-- "0..多" UpdateGroup : 划分
+  UpdateGroup "1" --> "多" Table : 一起更新
+  UpdateGroup "1" *-- "多" Batch : 切分
+
+  note for ChatTemplate "模板未声明的旧表会隐藏，历史数据仍然保留。"
+
+  click ChatTemplate href "./flow-template.mmd" "查看模板如何切换"
+  click UpdatePlan href "./flow-auto-fill.mmd" "查看计划如何执行"

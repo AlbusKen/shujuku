@@ -1,0 +1,21 @@
+flowchart TD
+  DIRECT{"全新运行<br/>且没有待恢复进度"}
+  DIRECT -->|"是"| WORKFLOW["固定流程"]
+  DIRECT -->|"否"| CAPACITY{"请求超过阈值？<br/>超过时先压缩"}
+  WORKFLOW -->|"有结果，或确认没有变化"| DELIVER(["交付推演结果"])
+  WORKFLOW -->|"仍有缺口"| CAPACITY
+  WORKFLOW -->|"受阻"| STOP(["受阻停止"])
+  CAPACITY -->|"仍超限"| FAILED(["拒绝发送<br/>本次推演失败"])
+  CAPACITY -->|"可以发送"| DECIDE{"主代理决定下一步"}
+  DECIDE -->|"查资料或派工"| ACTION["执行动作并返回结果"]
+  ACTION --> CAPACITY
+  DECIDE -->|"无法继续，或次数用尽"| STOP
+  DECIDE -->|"准备交付"| KIND{"待交付的内容"}
+  KIND -->|"证据齐全的无变化<br/>或已全部逐栏确认"| DELIVER
+  KIND -->|"证据不足、仍有缺口或没有候选"| CAPACITY
+  KIND -->|"有候选改动"| REVIEW{"因果审核<br/>与提交前预演"}
+  REVIEW -->|"都通过"| DELIVER
+  REVIEW -->|"任一未通过"| CAPACITY
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class KIND,REVIEW focus

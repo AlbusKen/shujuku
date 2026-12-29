@@ -1,0 +1,20 @@
+flowchart TD
+  DIRECT{"全新运行<br/>且总纲无需维护"}
+  DIRECT -->|"是"| WORKFLOW["固定流程"]
+  DIRECT -->|"否"| CAPACITY{"超过阈值两倍时先压缩<br/>再核对请求是否低于阈值"}
+  WORKFLOW -->|"产出写作指令"| DELIVER(["交付写作指令"])
+  WORKFLOW -->|"未能产出"| CAPACITY
+  CAPACITY -->|"达到或超过阈值，拒绝发送"| FAILED(["报错终止<br/>保留已完成的进度"])
+  CAPACITY -->|"低于阈值"| DECIDE{"主代理决定下一步"}
+  DECIDE -->|"查资料、派工或纠正资料"| ACTION["执行动作并返回结果"]
+  ACTION --> CAPACITY
+  DECIDE -->|"重新启动固定流程"| WORKFLOW
+  DECIDE -->|"次数用尽"| FAILED
+  DECIDE -->|"主动判定无法继续"| STOP(["停止并说明缺口<br/>下次重新开始"])
+  DECIDE -->|"准备交付"| REVIEWED{"需要终审<br/>且本轮尚未终审？"}
+  REVIEWED -->|"是"| REVIEW["发送前终审<br/>只给意见，失败也算已审"]
+  REVIEW -->|"意见一律交回主代理"| CAPACITY
+  REVIEWED -->|"否，登记约束后"| DELIVER
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class REVIEWED focus

@@ -1,0 +1,34 @@
+stateDiagram-v2
+  state "已准备" as Prepared
+  state "请求已发出" as Dispatching
+  state "结果未知" as Unknown
+  state "正文已保存" as BodySaved
+  state "结算已完成" as Settled
+  state "已发布" as Published
+  state "已取消" as Cancelled
+  state "失败" as Failed
+
+  [*] --> Prepared
+  Prepared --> Dispatching : 发送前先保存状态
+  Prepared --> Cancelled : 用户取消或关闭模式
+  Prepared --> Failed : 发送前出错
+  Dispatching --> BodySaved : 收到完整正文
+  Dispatching --> Unknown : 中止、网络异常或关闭模式
+  Dispatching --> Cancelled : 用户放弃
+  Unknown --> BodySaved : 补录完整正文
+  Unknown --> Cancelled : 用户放弃或受控自动放弃
+  BodySaved --> Settled : 所需回执全部登记
+  Settled --> Published : 上一回合仍是分支末端
+  Published --> [*]
+  Cancelled --> [*]
+  Failed --> [*]
+
+  note right of Unknown
+    请求发出后不得自动重发。目前的恢复入口只提供放弃，不会补录正文。
+  end note
+  note left of BodySaved
+    正文只能写入一次。结算失败时保留正文，之后补做结算。
+  end note
+  note right of Published
+    已发布的回合不可改写。保存结果未知时，核对存档前禁止继续写入。
+  end note

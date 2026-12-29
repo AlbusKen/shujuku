@@ -1,0 +1,32 @@
+flowchart TD
+  START["新回复入楼，填表任务排队"]
+  READY{"功能已开启<br/>且聊天与表格已就绪？"}
+  STOP["本次不填表"]
+  PLAN["找出到期的表和漏填楼层<br/>按更新参数分组"]
+  WHERE{"逐批填写<br/>本批改到哪里？"}
+  NORMAL["存档之后：写在本批最新一层"]
+  CORRECT["存档之前：写成更正记录<br/>存在存档所在楼层"]
+  MERGE["填到存档那一层：更正合并进存档<br/>删除该层的更正"]
+  FINISH["刷新界面并清理过旧数据"]
+
+  START --> READY
+  READY -->|"否"| STOP
+  READY -->|"是"| PLAN
+  PLAN -->|"没有到期的表"| STOP
+  PLAN -->|"有到期的表"| WHERE
+  WHERE --> NORMAL
+  WHERE --> CORRECT
+  WHERE --> MERGE
+  NORMAL --> FINISH
+  CORRECT --> FINISH
+  MERGE --> FINISH
+
+  click PLAN href "./impl/identity/flow-progress.mmd" "查看填表起点与进度判断"
+  click WHERE href "./impl/flow-batch.mmd" "查看单批填写、重试与停批"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class WHERE focus
+
+%% @review id=autofill-impl-1 author=ai:team_manager kind=impl status=resolved targets=WHERE,CORRECT,MERGE | 待落地（N2）：不再按存档切段、不再暂存与汇合；改到存档之前的批次写成更正记录，存在存档所在楼层；填到存档那一层的批次在同一次保存里合并更正并删除该层更正；补新列批次也写在本批最新一层
+%% @reply to=autofill-impl-1 author=ai:team_developer | N2 C2，196c339b：自动填表按普通批次提交，不按存档切段；补列落本批最新楼，提前批次写更正、抵达存档同次合并。五组 490 通过、20 文件 1421 通过，双模式 1/1/8 通过；同一提交后台全量 12708 通过，仅 9 条已知失败。
+%% @reply to=autofill-impl-1 author=ai:team_developer | N2 阻断修复合并 7d695cf5（含 931df6af）：自动填表不回补新表加入前楼层；补新列按批末入账，加列与改名按原时序回放，保留已补值。new-column-fill 整文件 94 通过，双模式请求次数 1/1/8。全量仅 9 条已知失败。

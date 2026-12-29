@@ -1,0 +1,28 @@
+sequenceDiagram
+  participant User as 用户操作
+  participant Exit as 退出流程
+  participant Shadow as 影子聊天副本
+  participant Chat as 聊天与零层存档
+  participant Host as 宿主保存
+
+  User->>Exit: 请求退到普通模式
+  Exit->>Chat: 确认已关闭且没有未收尾工作
+  Exit->>Shadow: 重建普通表格、续写与推演数据
+  Shadow-->>Exit: 按普通读法回放并核对
+  alt 数据无法等价表达
+    Exit-->>User: 拒绝退出，不写任何数据
+  else 核对通过
+    Exit->>Chat: 写入退出清单，标记已准备
+    Exit->>Host: 严格保存并读回
+    Exit->>Chat: 再次核对来源与原数据
+    Exit->>Chat: 写入普通数据，标记已提交
+    Exit->>Host: 一次严格保存并读回
+    alt 确认成功
+      Exit-->>User: 普通模式可用，零层历史保留
+    else 保存结果未知
+      Exit-->>User: 等待恢复，按服务器存档对齐
+    end
+  end
+
+  Note over Exit,Chat: 只标记已准备时，普通生成仍被拦截。恢复会续完提交，不会重新请求模型。
+  Note over Chat,Host: 提交后，每次普通请求都会带上已发布的零层历史，缺少接入点时拒绝发送。

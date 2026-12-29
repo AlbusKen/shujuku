@@ -1,0 +1,18 @@
+flowchart TD
+  START(["表格内容需要发布"]) --> TARGET{"能找到目标世界书"}
+  TARGET -->|"找不到"| SKIP(["跳过并提醒"])
+  TARGET -->|"找到"| PROJECT["整理可发布内容<br/>去掉隐藏的行和列"]
+  PROJECT --> COMPARE{"与已有条目比较"}
+  COMPARE -->|"完全一致"| CLEAN["清理过期的自动条目<br/>保留外部导入条目"]
+  COMPARE -->|"内容有变化"| UPDATE["原地更新<br/>保留原有顺序"]
+  COMPARE -->|"没有对应条目"| CREATE["新建条目<br/>避开已占用的顺序"]
+  UPDATE --> CLEAN
+  CREATE --> CLEAN
+  CLEAN --> RESULT{"写入结果"}
+  RESULT -->|"成功"| DONE(["发布完成"])
+  RESULT -->|"失败"| DEGRADED(["表格数据保留<br/>世界书标记为未刷新"])
+
+  click START href "../table/context.mmd" "查看表格与模板"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class COMPARE focus

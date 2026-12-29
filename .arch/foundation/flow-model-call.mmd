@@ -1,0 +1,17 @@
+flowchart TD
+  START(["业务请求模型"]) --> PRESET{"能确定使用哪个接口"}
+  PRESET -->|"指定的预设不存在"| FAIL(["报错<br/>不改用其他接口"])
+  PRESET -->|"可以确定"| SEND["按渠道发送请求"]
+  SEND --> RESULT{"请求结果"}
+  RESULT -->|"成功"| PARSE["统一回复格式<br/>取出正文与工具调用"]
+  PARSE --> DONE(["交给业务使用"])
+  RESULT -->|"超时、限流或服务故障"| RETRY{"业务是否重试"}
+  RETRY -->|"重试"| PRESET
+  RETRY -->|"不再重试"| FAIL
+  RESULT -->|"其他错误"| FAIL
+  RESULT -->|"用户中止或插件暂停"| ABORT(["停止并丢弃结果"])
+
+  click SEND href "./impl/flow-model-route.mmd" "查看各渠道如何发送"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class RESULT focus

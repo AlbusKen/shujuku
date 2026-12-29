@@ -1,0 +1,33 @@
+flowchart TD
+  BIZ["界面与各业务域"]
+
+  subgraph FOUNDATION["基础能力"]
+    MODEL["模型调用<br/>渠道、协议、超时与中止"]
+    SETTINGS["设置与配置档<br/>加载、保存、救援"]
+    SESSION["会话状态<br/>当前聊天与生成门控"]
+    VARS["模板变量<br/>计算与只读查询"]
+    SWITCH["接管总开关<br/>暂停或恢复插件"]
+    ACCESS["宿主与存储接入<br/>兼容有无酒馆助手"]
+  end
+
+  HOST["酒馆宿主与外部模型服务"]
+
+  BIZ -->|"请求模型"| MODEL
+  BIZ -->|"读写设置"| SETTINGS
+  BIZ -->|"读写会话状态"| SESSION
+  BIZ -->|"渲染提示词"| VARS
+  MODEL -->|"读取接口预设"| SETTINGS
+  SETTINGS -->|"保存开关状态"| SWITCH
+  SWITCH -->|"暂停时中止请求"| MODEL
+  VARS -->|"读取当前表格"| SESSION
+  MODEL --> ACCESS
+  SETTINGS --> ACCESS
+  ACCESS -->|"访问宿主能力与外部服务"| HOST
+  FOUNDATION -.->|"现状：仍反向引用业务域"| BIZ
+
+  click MODEL href "./flow-model-call.mmd" "查看模型调用"
+  click SETTINGS href "./flow-settings.mmd" "查看设置的加载与保存"
+  click SESSION href "../ui/impl/state-send-gate.mmd" "查看发送门控"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class ACCESS focus

@@ -1,0 +1,35 @@
+flowchart TD
+  TABLE["表格与模板"]
+  READER["剧情、填表与续写推演"]
+
+  subgraph WB["世界书"]
+    PUBLISH["表格发布与清理<br/>把表格内容写成条目"]
+    READ["提示词读取<br/>按范围和关键词选出条目"]
+    LIGHT["纪要点亮<br/>让命中的纪要本轮常驻"]
+    TAKEOVER["代理接管与恢复<br/>暂时停用条目，按需放行"]
+    STORE["条目存取<br/>统一读写宿主世界书"]
+    CONCEPT(["核心概念"])
+  end
+
+  HOST["酒馆宿主世界书"]
+
+  TABLE -->|"发布表格内容"| PUBLISH
+  READER -->|"读取设定"| READ
+  READER -->|"提交召回命中"| LIGHT
+  READER -->|"提交代理选中的条目"| TAKEOVER
+  TAKEOVER -->|"提供接管前的条目状态"| READ
+  PUBLISH --> STORE
+  READ --> STORE
+  LIGHT --> STORE
+  TAKEOVER --> STORE
+  STORE -->|"读写条目"| HOST
+
+  click TABLE href "../table/context.mmd" "查看表格与模板"
+  click PUBLISH href "./flow-publish.mmd" "查看表格如何发布"
+  click READ href "./flow-read.mmd" "查看条目如何选出"
+  click LIGHT href "../plot/flow-recall.mmd" "查看纪要如何召回"
+  click TAKEOVER href "./impl/state-takeover.mmd" "查看接管与恢复的状态"
+  click CONCEPT href "./domain.mmd" "查看世界书的核心概念"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class TAKEOVER focus

@@ -1,0 +1,35 @@
+flowchart TD
+  START["加载设置"]
+  LOCAL{"本地副本能读取，<br/>或已重建成功？"}
+  NORMAL(["按正常流程加载<br/>照常检查内容与核对服务器"])
+  HOST{"酒馆里已有全局配置记录<br/>和当前配置档设置？"}
+  BROKEN{"配置内容完好？"}
+  LOCK(["禁止保存并保留原内容<br/>说明原因，可重试"])
+  TEMPLATE{"酒馆里有当前模板？"}
+  USE(["正常加载和保存<br/>提示本地副本不可用"])
+  DEFAULT(["设置可正常保存<br/>暂用默认模板，禁止写入模板"])
+
+  START --> LOCAL
+  LOCAL -->|"能"| NORMAL
+  LOCAL -->|"不能"| HOST
+  HOST -->|"缺少任一项或未连接酒馆"| LOCK
+  HOST -->|"都有"| BROKEN
+  BROKEN -->|"否"| LOCK
+  BROKEN -->|"是"| TEMPLATE
+  TEMPLATE -->|"有"| USE
+  TEMPLATE -->|"没有"| DEFAULT
+  LOCK -->|"重试，同时只进行一次"| LOCAL
+  DEFAULT -->|"重试"| LOCAL
+
+  click LOCAL href "./flow-local-copy-rebuild.mmd" "本地副本重建规则"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class HOST focus
+
+%% @review id=settings-read-impl-1 author=ai:team_manager kind=impl status=resolved targets=HOST,USE,DEFAULT | 待落地：酒馆配置完整时，本地副本读取失败不再阻止加载和保存。只跳过读不到的旧版配置，不标记为已迁移，也不删除旧内容
+%% @reply to=settings-read-impl-1 author=ai:team_manager | 独立复核通过，放行改码
+%% @review id=settings-read-impl-2 author=ai:team_manager kind=impl status=resolved targets=LOCK,LOCAL | 待落地：读取失败后可重试，不必刷新页面，并说明真实原因
+%% @reply to=settings-read-impl-2 author=ai:team_manager | 独立复核通过，放行改码
+%% @review id=settings-read-impl-3 author=ai:team_manager kind=impl status=resolved targets=DEFAULT | 待落地：重试成功前，自动补写、切换配置档、恢复默认和手动保存都不得写入模板。模板预设库读不到时同样禁止写入，不得当成空库
+%% @reply to=settings-read-impl-3 author=ai:team_manager | 独立复核通过，放行改码。酒馆里有当前模板但没有预设库时，同样禁止写入预设库
+%% @review id=settings-read-impl-4 author=ai:team_manager kind=impl status=resolved targets=LOCAL,LOCK,USE,DEFAULT | 待落地（用户已同意）：本地副本重试后仍读不出时，先逐项抢救可读内容。酒馆里全局配置、当前设置、当前模板和模板预设库都完好，且没有只存在本地或读不出的其他内容时，自动删除并重建本地副本，完成后轻提示一次；否则弹框列出缺少和读不出的内容，由用户选择清除并重建或暂不处理。只清理配置副本这一个库

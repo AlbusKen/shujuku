@@ -1,0 +1,31 @@
+flowchart TD
+  BASE["还原本批起点的表格"]
+  MATCH{"待填的表都能在起点中找到？"}
+  MISSING{"正在用数据库形态补较早楼层<br/>且不是手动重填？"}
+  SKIP["跳过当时还不存在的表<br/>其余表继续"]
+  ASK["请求模型并解析改动"]
+  ASK_RETRY{"属于模型输出错误或超时<br/>且还有重试次数？"}
+  COMMIT["检查权限、填表锁与行标识<br/>提交本批改动"]
+  COMMIT_RETRY{"属于模型给出的改动有误<br/>且还有重试次数？"}
+  STOP["停止该组后续批次<br/>已保存的批次保留"]
+  NEXT["本批完成，处理下一批"]
+
+  BASE --> MATCH
+  MATCH -->|"是"| ASK
+  MATCH -->|"缺表"| MISSING
+  MATCH -->|"对应关系有歧义"| STOP
+  MISSING -->|"是"| SKIP
+  MISSING -->|"否"| STOP
+  SKIP -->|"还有可填的表"| ASK
+  SKIP -->|"整批都缺"| NEXT
+  ASK -->|"成功"| COMMIT
+  ASK -->|"失败"| ASK_RETRY
+  ASK_RETRY -->|"是，模型错误附上原因"| ASK
+  ASK_RETRY -->|"否"| STOP
+  COMMIT -->|"成功"| NEXT
+  COMMIT -->|"失败"| COMMIT_RETRY
+  COMMIT_RETRY -->|"是，附上错误原因"| ASK
+  COMMIT_RETRY -->|"否，含超时与保存失败"| STOP
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class MISSING,COMMIT_RETRY focus

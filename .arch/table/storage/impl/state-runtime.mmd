@@ -1,0 +1,27 @@
+stateDiagram-v2
+  state "尚未加载" as Idle
+  state "加载中" as Loading
+  state "可用" as Ready
+  state "已降级为原生形态" as Degraded
+  state "加载失败" as Failed
+  state "已销毁" as Disposed
+
+  [*] --> Idle
+  Idle --> Loading: 首次加载
+  Ready --> Loading: 重新加载
+  Degraded --> Loading: 重新加载
+  Failed --> Loading: 重试
+  Disposed --> Loading: 重新加载
+  Loading --> Ready: 候选加载成功且未过期
+  Loading --> Idle: 加载期间切换了存储形态
+  Loading --> Degraded: 数据库形态加载失败
+  Loading --> Failed: 原生形态加载失败
+  Disposed --> Ready: 使用本次还原结果直接载入
+  Disposed --> Degraded: 直接载入数据库失败
+  Ready --> Disposed: 切换聊天或清空数据库
+  Degraded --> Disposed: 切换聊天或清空数据库
+  Loading --> Disposed: 加载期间切换聊天
+
+  note right of Loading
+    新实例通过检查后才替换旧实例。过期的候选直接销毁，不能覆盖新聊天。
+  end note

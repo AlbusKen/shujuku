@@ -1,0 +1,39 @@
+stateDiagram-v2
+  state "空闲" as Idle
+  state "准备素材" as Preparing
+  state "代理决策" as Deciding
+  state "执行阶段任务" as Running
+  state "等待用户楼层" as Waiting
+  state "规划已保存" as Saved
+  state "失败阻断" as Blocked
+  state "用户中止" as Aborted
+  state "丢弃记录" as Discarded
+
+  [*] --> Idle
+  Idle --> Preparing : 取得唯一处理权
+  Preparing --> Deciding : 启用了世界书代理
+  Preparing --> Running : 未启用代理
+  Preparing --> Blocked : 清理上轮点亮失败
+  Deciding --> Running : 决策完成，或降级为原生世界书
+  Running --> Running : 本阶段全部通过，进入下一阶段
+  Running --> Blocked : 任一任务重试耗尽
+  Running --> Aborted : 用户中止
+  Running --> Saved : 用户楼层已存在，严格保存成功
+  Running --> Waiting : 用户楼层尚未建立
+  Running --> Waiting : 严格保存失败，保留待重试
+  Waiting --> Saved : 找到所属楼层并补写
+  Waiting --> Waiting : 补写时保存失败，继续保留
+  Waiting --> Discarded : 已切换到其他聊天
+  Waiting --> Discarded : 被新一轮规划取代
+  Saved --> [*]
+  Blocked --> [*]
+  Aborted --> [*]
+  Discarded --> [*]
+
+  note right of Waiting
+    记录绑定轮次与聊天身份，不得写入其他聊天。
+    短时轮询未找到时，由后续事件或下一轮入口补写。
+  end note
+  note left of Deciding
+    代理也可设为与阶段任务同时进行，此时不裁决任务列表。
+  end note

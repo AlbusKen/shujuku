@@ -1,0 +1,34 @@
+stateDiagram-v2
+  state "空闲" as Idle
+  state "已记录发送意图" as Armed
+  state "正文请求已开始" as Started
+  state "等待召回或规划" as Waiting
+  state "正文生成中" as Generating
+  state "零层接管" as ZeroLayer
+  state "已阻断" as Blocked
+  state "已停止" as Stopped
+  state "已完成" as Finished
+
+  [*] --> Idle
+  Idle --> Armed : 用户点击发送或按回车
+  Armed --> Started : 真实正文请求开始
+  Armed --> Armed : 后台请求开始，保留意图
+  Started --> ZeroLayer : 当前聊天由零层接管
+  Started --> Waiting : 当前模式需要召回或规划
+  Started --> Generating : 无需准备
+  Waiting --> Generating : 准备完成，或按规则放行
+  Waiting --> Blocked : 向量召回或剧情规划失败
+  Waiting --> Stopped : 用户停止
+  Generating --> Finished : 正文完成
+  Generating --> Stopped : 用户停止
+  Blocked --> Idle : 解除宿主发送锁
+  ZeroLayer --> Idle : 解除宿主发送锁
+  Stopped --> Idle
+  Finished --> Idle : 异步开始填表等后续工作
+
+  note right of Armed
+    后台请求不得消耗用户的发送意图。
+  end note
+  note left of Blocked
+    解锁前须确认没有新的生成开始，并按序号移除本次生成记录，否则宿主可能一直无法发送。
+  end note

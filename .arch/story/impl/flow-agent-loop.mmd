@@ -1,0 +1,21 @@
+%% 续写与推演共用的代理协作骨架，两边各有一套实现，审查与容量规则不同
+flowchart TD
+  DIRECT{"全新运行<br/>且满足直接开局条件"}
+  DIRECT -->|"是"| WORKFLOW["固定流程<br/>按既定步骤派发子代理"]
+  DIRECT -->|"否"| CAPACITY["检查上下文容量<br/>必要时压缩历史"]
+  WORKFLOW -->|"顺利完成"| DELIVER(["交付结果"])
+  WORKFLOW -->|"仍有未解决的问题"| CAPACITY
+  CAPACITY -->|"容量足够"| DECIDE{"主代理决定下一步"}
+  CAPACITY -->|"仍超限"| FAILED(["拒绝发送并报错"])
+  DECIDE -->|"查资料或派发子代理"| ACTION["执行动作<br/>受读取量与派发次数限制"]
+  ACTION -->|"返回结果"| CAPACITY
+  DECIDE -->|"准备交付"| REVIEW["交付前检查<br/>续写与推演规则不同"]
+  REVIEW -->|"可以交付"| DELIVER
+  REVIEW -->|"退回主代理"| CAPACITY
+  DECIDE -->|"无法继续，或次数用尽"| STOP(["停止本次运行"])
+
+  click WORKFLOW href "./flow-continuation-loop.mmd" "查看续写代理的具体规则"
+  click REVIEW href "./flow-simulation-loop.mmd" "查看推演代理的具体规则"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class REVIEW focus

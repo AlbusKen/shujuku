@@ -1,0 +1,18 @@
+stateDiagram-v2
+  state "没有待存改动" as Idle
+  state "等待合并存盘" as Deferred
+  state "正在存盘" as Saving
+
+  [*] --> Idle
+  Idle --> Deferred: 批量填表期间产生改动，且距上次存盘不足两分钟
+  Idle --> Saving: 不在合并期间，或距上次存盘已满两分钟
+  Deferred --> Deferred: 继续产生改动
+  Deferred --> Saving: 到达时限、批量结束或强制存盘
+  Deferred --> Idle: 聊天已切换，旧标记作废
+  Saving --> Saving: 存盘期间又有改动，再存一次
+  Saving --> Idle: 存盘成功且没有新改动
+  Saving --> Deferred: 存盘失败，保留待存标记
+
+  note right of Deferred
+    此时改动已在内存中的聊天记录里，但尚未写到磁盘。
+  end note

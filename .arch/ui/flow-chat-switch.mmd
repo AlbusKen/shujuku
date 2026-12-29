@@ -1,0 +1,16 @@
+flowchart TD
+  START(["用户切换聊天"]) --> CLEAR["停止旧聊天的任务<br/>清空旧数据"]
+  CLEAR --> HAS{"新聊天有内容"}
+  HAS -->|"没有聊天或尚无消息"| EMPTY(["界面显示为空"])
+  HAS -->|"有"| SAME{"稍后核对<br/>仍是这个聊天"}
+  SAME -->|"已切到其他聊天"| DROP(["放弃本次加载"])
+  SAME -->|"是"| REBUILD["应用聊天模板<br/>恢复表格数据"]
+  REBUILD -->|"数据损坏"| ERROR(["提示用户处理<br/>不显示为空表"])
+  REBUILD -->|"成功"| ALIGN["核对填表模式<br/>准备向量索引"]
+  ALIGN --> DONE(["通知界面刷新"])
+
+  click REBUILD href "../table/storage/flow-restore.mmd" "查看表格如何恢复"
+  click ALIGN href "../plot/context.mmd" "查看填表模式与召回"
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class SAME focus

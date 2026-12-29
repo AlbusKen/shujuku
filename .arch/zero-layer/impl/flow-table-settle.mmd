@@ -1,0 +1,17 @@
+flowchart TD
+  MODE{"正文已保存<br/>选择表格结算方式"}
+  MODE -->|"续写回合，或关闭后台补表"| SYNC["逐组填表<br/>每组完成后保存进度"]
+  MODE -->|"跳过填表，或恢复时指定沿用"| CARRY["沿用上一轮表格"]
+  MODE -->|"默认"| PLACE["沿用上一轮表格<br/>标记为待补"]
+  SYNC -->|"成功"| PUBLISH["登记表格回执<br/>允许发布回合"]
+  SYNC -->|"失败"| HOLD["停在正文已保存<br/>回合暂不发布，等待恢复"]
+  HOLD -->|"页面发送的非续写回合，自动恢复"| CARRY
+  CARRY --> PUBLISH
+  PLACE --> PUBLISH
+  PUBLISH -->|"存在待补标记"| BACK["后台补表<br/>只看到该回合为止的正文"]
+  BACK -->|"得到结果，或填表失败改为沿用"| VALID{"该回合仍在活动分支"}
+  VALID -->|"否"| DROP(["丢弃结果"])
+  VALID -->|"是"| WRITE(["写入表格，失败的记为已跳过<br/>并更新后续待补回合的基底"])
+
+  classDef focus fill:#1f4e79,stroke:#6aa6ff,color:#ffffff
+  class HOLD,VALID focus
