@@ -346,6 +346,47 @@ describe('手动重填：普通批次提交失败不改写存档', () => {
     });
   });
 
+  it.each(['成功', '模型失败', '提交失败', '并发写入'])('纪要重填延迟安装：范围内有向量索引帧，%s', async outcome => {
+    const { chat, initialRuntimeData, outOfRangeMirror } = makeRealBoundaryChat(false);
+    h.chat.push(...chat);
+    h.currentJsonTableData = initialRuntimeData;
+    h.settings.skipUpdateFloors = 0;
+    h.settings.manualUpdateBatchSize = 3;
+    const service = await vi.importActual<typeof import('../../../src/service/chat/chat-service')>('../../../src/service/chat/chat-service');
+    h.clearManualRefillSheetDataInRange.mockImplementationOnce(service.clearManualRefillSheetDataInRange_ACU);
+    h.snapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    h.publishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true };
+    });
+    if (outcome === '模型失败') h.callCustomOpenAI.mockRejectedValue(new Error(outcome));
+    if (outcome === '提交失败') h.persistTablesToChatMessage.mockResolvedValueOnce({ saved: false, error: outcome });
+    if (outcome === '并发写入') {
+      h.callCustomOpenAI.mockImplementationOnce(async () => {
+        h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_1.content[1][1] = '外部修改';
+        return '<tableEdit>sheet_0</tableEdit>';
+      });
+    }
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn(), vi.fn(), { clearBeforeUpdate: true });
+    expect(h.callCustomOpenAI, result.error).toHaveBeenCalled();
+    if (outcome === '成功') {
+      expect(result.success, result.error).toBe(true);
+      expect(h.persistTablesToChatMessage).toHaveBeenCalledWith(expect.objectContaining({ strictSave: true }));
+      expect(h.publishSummaryVectorMirrorRowRemovalSnapshotNow).toHaveBeenCalledTimes(1);
+      expect(h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toBeUndefined();
+    } else {
+      expect(result.success).toBe(false);
+      expect(result.error).toContain(outcome === '并发写入' ? '范围内的表格已变化' : outcome);
+      expect(h.publishSummaryVectorMirrorRowRemovalSnapshotNow).not.toHaveBeenCalled();
+      expect(h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+      if (outcome === '并发写入') {
+        expect(h.persistTablesToChatMessage).not.toHaveBeenCalled();
+        expect(h.chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_1.content[1][1]).toBe('外部修改');
+      }
+    }
+  });
+
   it.each(['拒绝提交', '提交抛错'] as const)('%s：首个更正失败，后续批次不执行，零保存且磁盘不变', async failure => {
     const { chat, floor0Before, floor2Before, outOfRangeMirror, initialRuntimeData } = makeRealBoundaryChat(true);
     h.chat.push(...chat);

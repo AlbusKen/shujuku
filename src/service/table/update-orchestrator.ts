@@ -3195,7 +3195,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             postCommitWarnings.push(...await refreshCommittedWorldbook_ACU(workingTableData));
             lorebookSpan.end({ success: postCommitWarnings.length === 0 });
             // 刷新失败时保留原先跳过向量收尾的行为，但不覆盖已完成的表格提交。
-            if (postCommitWarnings.length === 0 && isVectorPipelineEnabledForCurrentChat_ACU()) {
+            // 延迟清理的首批先由会话回调发布向量快照，避免先重建新索引又被旧快照覆盖。
+            if (!options.refillCleanup?.apply && postCommitWarnings.length === 0 && isVectorPipelineEnabledForCurrentChat_ACU()) {
                 const vectorSpan = startRuntimePerformanceSpan_ACU('table-fill-vector-flush', {
                     runId: options.performanceRunId,
                     parentSpanId: options.performanceParentSpanId,
@@ -3290,7 +3291,7 @@ async function processGroupedRuntimeChunkCore_ACU(
             sheetKeys: string[];
             committedBucketCount: number;
         }) => ManualRefillSessionStateV1_ACU;
-        onManualRefillSessionPersisted?: (session: ManualRefillSessionStateV1_ACU) => void;
+        onManualRefillSessionPersisted?: (session: ManualRefillSessionStateV1_ACU) => Promise<string | undefined>;
         onBucketCommitted?: (bucket: {
             saveTargetIndex: number;
             messageIndices: number[];
@@ -3951,10 +3952,17 @@ async function processGroupedRuntimeChunkCore_ACU(
                 performanceRunId: options.performanceRunId,
                 performanceParentSpanId: options.performanceParentSpanId,
             });
-            if (applyResult.success) {
-                if (nextManualRefillSession && applyResult.sessionPersisted === true) {
-                    options.onManualRefillSessionPersisted?.(nextManualRefillSession);
+            if (nextManualRefillSession && applyResult.sessionPersisted) {
+                // 即使保存后的运行时刷新失败，清理也已经落盘，必须同步处理旧索引。
+                const publishError = await options.onManualRefillSessionPersisted?.(nextManualRefillSession);
+                if (publishError) {
+                    committedBucketCount++;
+                    jobs.forEach(job => failedGroups.add(job.groupKey));
+                    firstError = [applyResult.error, publishError].filter(Boolean).join('；');
+                    break;
                 }
+            }
+            if (applyResult.success) {
                 postCommitWarnings.push(...(applyResult.postCommitWarnings || []));
                 emitBucketProgress(bucketIndex, { phase: 'complete' });
                 bucketSucceeded = true;
@@ -7531,6 +7539,7 @@ export async function orchestrateManualUpdate_ACU(
     // 一旦已有 bucket 计入完成，就不再回滚清理，只按已提交事实对齐运行时（#18 问题四）。
     let refillCleanupStarted = false;
     let refillCleanupBackup: ManualRefillPreCleanupBackup_ACU | null = null;
+    const refillCleanup: import('../chat/chat-service').ManualRefillCleanup_ACU = {};
     let manualRefillStartChatIdentity: ManualRefillChatIdentity_ACU | null = null;
     let manualRefillSummarySourceTableKeys: string[] = [];
     const manualRewriteState: V2HistoryRewriteState_ACU = createV2HistoryRewriteState_ACU();
@@ -7574,6 +7583,10 @@ export async function orchestrateManualUpdate_ACU(
                 );
             }
             const MAX_RESTORE_SAVE_ATTEMPTS = 2;
+            // 延迟安装的候选尚未写入或已由提交层撤销。此时若与备份不符，不能覆盖其他写入方。
+            if (refillCleanup.apply && !verifyManualRefillBackupTargetsApplied_ACU(liveChatBeforeRestore, resolvedTargets)) {
+                return buildManualRefillFailureResult(`${failureError} 检测到其他写入，未覆盖当前聊天数据。`);
+            }
             restoreManualRefillBackupTargets_ACU(liveChatBeforeRestore, resolvedTargets);
             if (refillCleanupBackup.createdGuideKey !== undefined) {
                 clearChatSheetGuideDataForIsolationKey_ACU({ chat: liveChatBeforeRestore, isolationKey: refillCleanupBackup.createdGuideKey });
@@ -8010,7 +8023,20 @@ export async function orchestrateManualUpdate_ACU(
         }
         // 存档在重填范围外时，一次读取范围前的可信数据；有记录但不可读时不得清理或请求模型。
         let refillBase: Record<string, Sheet_ACU> | undefined;
-        const refillCleanup: import('../chat/chat-service').ManualRefillCleanup_ACU = {};
+        let summaryVectorRemovalSnapshot: SummaryVectorMirrorRowRemovalSnapshot_ACU | null = null;
+        const publishRefillVectors = async (): Promise<string | undefined> => {
+            if (!summaryVectorRemovalSnapshot) return;
+            // 使用清表前的 head，不用清理后的空模板构造 dimension=0 的非法 vector_full。
+            const result = await publishManualRefillSummaryVectors_ACU(
+                summaryVectorRemovalSnapshot, preflightIsolationKey, refillCleanupBackup?.chatIdentity,
+            );
+            summaryVectorRemovalSnapshot = null;
+            if ('error' in result) {
+                logError_ACU('[Manual Refill] 清理后无法使旧交火索引失效:', result.error);
+                return result.error;
+            }
+            if (result.warning) postCommitWarnings.push(result.warning);
+        };
         const originalFullIndex = manualRefillEnabled
             ? getLatestV2FullCheckpointMessageIndex_ACU(liveChat, preflightIsolationKey) : -1;
         if (effectiveRangeIndices[effectiveRangeIndices.length - 1] < originalFullIndex) {
@@ -8072,7 +8098,6 @@ export async function orchestrateManualUpdate_ACU(
             }
 
             let summaryVectorCleanups: ManualRefillSummaryVectorCleanup_ACU[] = [];
-            let summaryVectorRemovalSnapshot: SummaryVectorMirrorRowRemovalSnapshot_ACU | null = null;
             const cleanupChatIdentity = captureManualRefillChatIdentity_ACU(getChatArray_ACU(), currentIsolationKey);
             if (isManualRefillSummaryVectorEnabled_ACU()) {
                 summaryVectorCleanups = collectManualRefillSummaryVectorCleanup_ACU(refillCleanupIndices, targetKeys);
@@ -8160,20 +8185,10 @@ export async function orchestrateManualUpdate_ACU(
                 return await failManualRefillSession(failureError);
             }
 
-            // 按清表前拍下的 head 发布剩余行或使旧索引失效。禁止按 reload 后的空模板表重建，
-            // 否则会写出 dimension=0 的非法 vector_full，后续 persist 在 #0 失败。
-            const vectorPublishResult = await publishManualRefillSummaryVectors_ACU(
-                summaryVectorRemovalSnapshot,
-                currentIsolationKey,
-                refillCleanupBackup?.chatIdentity || cleanupChatIdentity,
-            );
-            if (!vectorPublishResult.ok) {
-                const publishError = 'error' in vectorPublishResult ? vectorPublishResult.error : '手动重填清理后无法使旧纪要向量索引失效。';
-                logError_ACU('[Manual Refill] 清理后无法使旧交火索引失效:', publishError);
-                return await failManualRefillSession(publishError);
-            }
-            if (vectorPublishResult.warning) {
-                postCommitWarnings.push(vectorPublishResult.warning);
+            // 向量发布会改写实时楼层。候选仍待核对时，等首批严格保存后再发布。
+            if (!refillCleanup.apply) {
+                const publishError = await publishRefillVectors();
+                if (publishError) return await failManualRefillSession(publishError);
             }
 
         }
@@ -8266,6 +8281,7 @@ export async function orchestrateManualUpdate_ACU(
                             delete refillCleanup.apply;
                             delete refillCleanup.candidateChat;
                             manualRefillSession = persistedSession;
+                            return publishRefillVectors();
                         },
                     } : {}),
                 });
