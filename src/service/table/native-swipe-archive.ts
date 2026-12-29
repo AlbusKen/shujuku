@@ -136,13 +136,22 @@ export function computeSwipeFingerprint_ACU(chat: any[], isolationKey: string): 
   return getTableDataFingerprint_ACU(readSwipeFrames_ACU(chat, isolationKey).map(tag => stripSwipeVectorMirror_ACU(tag)));
 }
 
+function isManualRebaseTimelineEvent_ACU(
+  event: NonNullable<SwipeTag_ACU['storageFrame']['sheetTimelineEvents']>[number] | undefined,
+): boolean {
+  return event?.checkpoint?.kind === 'sheet_full'
+    && event.checkpoint.reason === 'manual'
+    && event.checkpoint.timeline?.kind === 'sheet_rebase';
+}
+
 function isArchiveMigratedHiddenTimelineEvents_ACU(tag: SwipeTag_ACU): boolean {
   const events = tag.storageFrame?.sheetTimelineEvents;
   if (!events || events.length === 0) return true;
   return events.every(event => (
-    event?.checkpoint?.reason === 'integrity_repair'
-    && event?.checkpoint?.timeline?.kind === 'sheet_hide'
-    && event?.checkpoint?.timeline?.afterSeq === 0
+    (event?.checkpoint?.reason === 'integrity_repair'
+      && event?.checkpoint?.timeline?.kind === 'sheet_hide'
+      && event?.checkpoint?.timeline?.afterSeq === 0)
+    || isManualRebaseTimelineEvent_ACU(event)
   ));
 }
 
@@ -164,20 +173,21 @@ export function rollTailTag_ACU(tag: SwipeTag_ACU | null): SwipeTag_ACU | null |
   if (!isV2TagData_ACU(tag) || tag.storageFrame.checkpoint?.manualRefillProgress
     || tag.storageFrame.newColumnProgress
     || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return undefined;
+  const remainingTimelineEvents = tag.storageFrame.sheetTimelineEvents?.filter(event => !isManualRebaseTimelineEvent_ACU(event));
   if (isCurrentTableArchiveTag_ACU(tag)) {
-    const { checkpoint, sheetTimelineEvents, logEntries } = tag.storageFrame;
+    const { checkpoint, logEntries } = tag.storageFrame;
     return {
       ...tag,
       storageFrame: {
         version: 2,
         logEntries: [],
         checkpoint,
-        ...(sheetTimelineEvents?.length ? { sheetTimelineEvents: structuredClone(sheetTimelineEvents) } : {}),
+        ...(remainingTimelineEvents?.length ? { sheetTimelineEvents: structuredClone(remainingTimelineEvents) } : {}),
         headRevision: logEntries[0] ? logEntries[0].parentRevision : tag.storageFrame.headRevision,
       },
     };
   }
-  if (tag.storageFrame.sheetTimelineEvents?.length) return undefined;
+  if (remainingTimelineEvents?.length) return undefined;
   const { checkpoint, perSheetCheckpoints, summaryVectorIndexFrame, logEntries } = tag.storageFrame;
   // 无锚点的批末帧随整批撤销；追平游标与同批日志一起退回，不能单独保留。
   const progress = tag.storageFrame.manualRefillProgress;
@@ -185,9 +195,12 @@ export function rollTailTag_ACU(tag: SwipeTag_ACU | null): SwipeTag_ACU | null |
     || progress.kind !== 'manual_refill' || progress.mode !== 'catch_up'
     || !logEntries.some(entry => entry.targetMessageIndex === progress.completedUntilMessageIndex))) return undefined;
   if (checkpoint?.kind === 'full' && checkpoint.reason === 'compaction') return undefined;
-  const initialFill = checkpoint?.kind === 'full' && checkpoint.reason === 'init'
-    && Boolean(checkpoint.event?.filledSheetKeys?.length || checkpoint.event?.groupKeys?.length);
-  if (initialFill) return Object.keys(perSheetCheckpoints || {}).length ? undefined : null;
+  const discardableFullCheckpoint = checkpoint?.kind === 'full' && (
+    checkpoint.reason === 'manual'
+    || (checkpoint.reason === 'init'
+      && Boolean(checkpoint.event?.filledSheetKeys?.length || checkpoint.event?.groupKeys?.length))
+  );
+  if (discardableFullCheckpoint) return Object.keys(perSheetCheckpoints || {}).length ? undefined : null;
   if (!checkpoint && !Object.keys(perSheetCheckpoints || {}).length) return null;
   return {
     ...tag,
