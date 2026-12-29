@@ -4,13 +4,40 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { mockSettings, mockSaveCache, mockLoadCache } = vi.hoisted(() => ({
+const { mockSettings, mockState, mockSaveCache, mockLoadCache, mockBuildCombinedWorldbook, mockGetLorebookEntriesStrict, mockGetCurrentCharacterWorldbookBinding, mockGetWorldbookContentForPlot, mockGetSummaryIndexContentForPlot, mockGetPlotFromHistory, mockFormatSummaryIndex, mockFormatOutlineTable, mockGetChatArray } = vi.hoisted(() => ({
   mockSettings: {
     contentOptimizationSettings: { maxOptimizations: 10, loopCount: 1, retryCount: 3 },
     plotSettings: {},
   } as any,
+  mockState: {
+    currentJsonTableData: null as any,
+  },
   mockSaveCache: vi.fn(),
   mockLoadCache: vi.fn(() => null),
+  mockBuildCombinedWorldbook: vi.fn(async () => ''),
+  mockGetLorebookEntriesStrict: vi.fn(async () => ({
+    status: 'success',
+    source: 'shared_worldbook_reader',
+    validationPolicy: 'trusted_direct',
+    runId: 'test',
+    entriesByBook: {},
+    invalidBookNames: [],
+    failedBookNames: [],
+    failedBooks: [],
+    staleBookNames: [],
+  })),
+  mockGetCurrentCharacterWorldbookBinding: vi.fn(async () => ({
+    primary: null as string | null,
+    additional: [] as string[],
+    orderedNames: [] as string[],
+    apiSource: 'getCharWorldbookNames' as const,
+  })),
+  mockGetWorldbookContentForPlot: vi.fn(async () => ''),
+  mockGetSummaryIndexContentForPlot: vi.fn(async () => null),
+  mockGetPlotFromHistory: vi.fn(() => ''),
+  mockFormatSummaryIndex: vi.fn(() => ({ success: false, content: '' })),
+  mockFormatOutlineTable: vi.fn(() => ''),
+  mockGetChatArray: vi.fn(() => [] as any[]),
 }));
 
 vi.mock('../../../src/shared/defaults-json.js', () => ({
@@ -19,16 +46,22 @@ vi.mock('../../../src/shared/defaults-json.js', () => ({
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   settings_ACU: mockSettings,
-  currentJsonTableData_ACU: null,
+  get currentJsonTableData_ACU() { return mockState.currentJsonTableData; },
+  currentChatFileIdentifier_ACU: 'chat-opt-test',
+}));
+
+vi.mock('../../../src/data/gateways/character-gateway', () => ({
+  getCurrentCharacterWorldbookBinding_ACU: mockGetCurrentCharacterWorldbookBinding,
 }));
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
-  getChatArray_ACU: vi.fn(() => []),
+  getChatArray_ACU: mockGetChatArray,
 }));
 
 vi.mock('../../../src/data/gateways/host-state-gateway', () => ({
   getPersonaDescription_ACU: vi.fn(() => ''),
   getCharDescription_ACU: vi.fn(() => ''),
+  getCurrentCharacterId_ACU: vi.fn(() => 'char-1'),
 }));
 
 vi.mock('../../../src/service/ai/api-call', async (importOriginal) => {
@@ -44,6 +77,7 @@ vi.mock('../../../src/shared/text-optimization', () => ({
 }));
 
 vi.mock('../../../src/shared/utils', () => ({
+  isEntryBlocked_ACU: vi.fn(() => false),
   logDebug_ACU: vi.fn(),
   logError_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
@@ -55,13 +89,13 @@ vi.mock('../../../src/data/storage/optimization-cache-storage', () => ({
 }));
 
 vi.mock('../../../src/service/runtime/helpers-remaining', () => ({
-  formatOutlineTableForPlot_ACU: vi.fn(() => ''),
-  formatSummaryIndexForPlot_ACU: vi.fn(() => ({ success: false })),
+  formatOutlineTableForPlot_ACU: mockFormatOutlineTable,
+  formatSummaryIndexForPlot_ACU: mockFormatSummaryIndex,
   getLatestAIMessageContent_ACU: vi.fn(() => ''),
   getLatestUserMessageContent_ACU: vi.fn(() => ''),
   composeSeedMatchContent_ACU: (userContent: string, aiContent: string) => [userContent, aiContent].filter(Boolean).join('\n'),
-  getPlotFromHistory_ACU: vi.fn(() => ''),
-  getWorldbookContentForPlot_ACU: vi.fn(async () => ''),
+  getPlotFromHistory_ACU: mockGetPlotFromHistory,
+  getWorldbookContentForPlot_ACU: mockGetWorldbookContentForPlot,
   parseCalcTags_ACU: vi.fn((s: string) => s),
   parseIfBlockRecursive_ACU: vi.fn((s: string) => s),
   parseMaxTags_ACU: vi.fn((s: string) => s),
@@ -71,6 +105,12 @@ vi.mock('../../../src/service/runtime/helpers-remaining', () => ({
   replaceMaxVariables_ACU: vi.fn((s: string) => s),
   replaceMinVariables_ACU: vi.fn((s: string) => s),
   replaceRandomVariables_ACU: vi.fn((s: string) => s),
+}));
+
+vi.mock('../../../src/service/worldbook/pipeline', () => ({
+  buildCombinedWorldbookContentByStrategy_ACU: mockBuildCombinedWorldbook,
+  getLorebookEntriesStrict_ACU: mockGetLorebookEntriesStrict,
+  createStrictLorebookReadError_ACU: vi.fn((res: any) => new Error(`StrictLorebookRead:${res?.status}`)),
 }));
 
 vi.mock('../../../src/shared/defaults', () => ({
@@ -114,6 +154,32 @@ beforeEach(() => {
   vi.clearAllMocks();
   _set_contentOptimizationAbortRequested_ACU(false);
   mockLoadCache.mockReturnValue(null);
+  mockState.currentJsonTableData = null;
+  mockSettings.plotSettings = {};
+  mockSettings.contentOptimizationSettings = { maxOptimizations: 10, loopCount: 1, retryCount: 3 };
+  mockBuildCombinedWorldbook.mockResolvedValue('');
+  mockGetCurrentCharacterWorldbookBinding.mockResolvedValue({
+    primary: null,
+    additional: [],
+    orderedNames: [],
+    apiSource: 'getCharWorldbookNames',
+  });
+  mockGetLorebookEntriesStrict.mockResolvedValue({
+    status: 'success',
+    source: 'shared_worldbook_reader',
+    validationPolicy: 'trusted_direct',
+    runId: 'test',
+    entriesByBook: {},
+    invalidBookNames: [],
+    failedBookNames: [],
+    failedBooks: [],
+    staleBookNames: [],
+  });
+  mockGetSummaryIndexContentForPlot.mockResolvedValue(null);
+  mockGetPlotFromHistory.mockReturnValue('');
+  mockFormatSummaryIndex.mockReturnValue({ success: false, content: '' });
+  mockFormatOutlineTable.mockReturnValue('');
+  mockGetChatArray.mockReturnValue([]);
 });
 
 // ═══ setLastOptimizationBase_ACU ═══
@@ -506,5 +572,126 @@ describe('performContentOptimization_ACU', () => {
     await performContentOptimization_ACU(bodyWithLiterals, { mode: 'rewrite', feedback: '保留 $& 符号' });
     const sent2 = vi.mocked(callAIWithPreset_ACU).mock.calls[1][0][0].content;
     expect(sent2).toBe(`附加指令：保留 $& 符号\n正文：\n${bodyWithLiterals}`);
+  });
+});
+
+// ═══ getOptimizationPlaceholders_ACU（脱离 plotSettings） ═══
+describe('getOptimizationPlaceholders_ACU 解耦', () => {
+  it('plotSettings 为空或 disabled 且模式为 classic / hybrid_algo 时，仍按 contentOptimizationSettings.worldbookConfig 读取 $1 和本地纪要 $5，且 $6 安全返回空串', async () => {
+    const { getOptimizationPlaceholders_ACU } = await import('../../../src/service/optimization/content-optimization');
+
+    mockGetCurrentCharacterWorldbookBinding.mockResolvedValue({
+      primary: 'CharPrimaryBook',
+      additional: [],
+      orderedNames: ['CharPrimaryBook'],
+      apiSource: 'getCharWorldbookNames',
+    });
+    mockGetChatArray.mockReturnValue([
+      { is_user: true, mes: '上一轮用户发言' },
+      { is_user: false, mes: '上一轮 AI 回复' },
+    ]);
+    mockBuildCombinedWorldbook.mockImplementation(async (options: any) => {
+      return `BOOKS:${(options.bookNames || []).join(',')}|USER:${options.baseScanText}`;
+    });
+    mockState.currentJsonTableData = {
+      sheet_summary: {
+        name: '纪要表',
+        content: [
+          ['row_id', '概要', '编码索引'],
+          ['1', '主角进入钟楼', 'AM0001'],
+        ],
+      },
+    };
+    mockFormatSummaryIndex.mockReturnValue({ success: true, content: '本地纪要索引内容' });
+    mockGetPlotFromHistory.mockReturnValue('');
+
+    // 场景 1：plotSettings 为空 + classic 模式 + 默认 character 来源
+    mockSettings.plotSettings = null;
+    mockSettings.fillMode = 'classic';
+    mockSettings.contentOptimizationSettings = { maxOptimizations: 10, loopCount: 1, retryCount: 1 };
+
+    const resClassic = await getOptimizationPlaceholders_ACU('本轮输入');
+    expect(resClassic.$1).toContain('BOOKS:CharPrimaryBook');
+    expect(resClassic.$1).toContain('本轮输入');
+    expect(resClassic.$5).toBe('本地纪要索引内容');
+    expect(resClassic.$6).toBe('');
+    expect(mockGetWorldbookContentForPlot).not.toHaveBeenCalled();
+    expect(mockGetSummaryIndexContentForPlot).not.toHaveBeenCalled();
+
+    // 场景 2：plotSettings.enabled = false + hybrid_algo 模式 + 手动指定世界书
+    vi.clearAllMocks();
+    mockBuildCombinedWorldbook.mockImplementation(async (options: any) => `BOOKS:${(options.bookNames || []).join(',')}`);
+    mockGetLorebookEntriesStrict.mockResolvedValue({
+      status: 'success',
+      source: 'shared_worldbook_reader',
+      validationPolicy: 'validate_list',
+      runId: 'test',
+      entriesByBook: {
+        ManualBookA: [
+          { comment: 'TavernDB-ACU-CustomExport-纪要索引', content: '<已发生的事件概览>\n手动书纪要索引\n</已发生的事件概览>', enabled: true },
+        ],
+      },
+      invalidBookNames: [],
+      failedBookNames: [],
+      failedBooks: [],
+      staleBookNames: [],
+    });
+    mockGetPlotFromHistory.mockImplementation(() => { throw new Error('无剧情历史'); });
+    mockSettings.plotSettings = { enabled: false };
+    mockSettings.fillMode = 'hybrid_algo';
+    mockSettings.contentOptimizationSettings = {
+      maxOptimizations: 10,
+      loopCount: 1,
+      retryCount: 1,
+      worldbookConfig: {
+        source: 'manual',
+        manualSelection: ['ManualBookA'],
+      },
+    };
+
+    const resHybrid = await getOptimizationPlaceholders_ACU('混合模式输入');
+    expect(resHybrid.$1).toBe('BOOKS:ManualBookA');
+    expect(resHybrid.$5).toBe('手动书纪要索引');
+    expect(resHybrid.$6).toBe('');
+    expect(mockGetCurrentCharacterWorldbookBinding).not.toHaveBeenCalled();
+    expect(mockGetWorldbookContentForPlot).not.toHaveBeenCalled();
+    expect(mockGetSummaryIndexContentForPlot).not.toHaveBeenCalled();
+  });
+
+  it('修改 plotSettings.plotWorldbookConfig 不影响正文替换的 $1 读取结果', async () => {
+    const { getOptimizationPlaceholders_ACU } = await import('../../../src/service/optimization/content-optimization');
+
+    mockGetCurrentCharacterWorldbookBinding.mockResolvedValue({
+      primary: 'CharLorebook',
+      additional: [],
+      orderedNames: ['CharLorebook'],
+      apiSource: 'getCharWorldbookNames',
+    });
+    mockBuildCombinedWorldbook.mockImplementation(async (options: any) => (options.bookNames || []).join(','));
+    mockSettings.contentOptimizationSettings = {
+      worldbookConfig: {
+        source: 'character',
+        manualSelection: [],
+      },
+    };
+
+    mockSettings.plotSettings = {
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['PlotOnlyBook1'],
+      },
+    };
+    const first = await getOptimizationPlaceholders_ACU('测试');
+
+    mockSettings.plotSettings.plotWorldbookConfig = {
+      source: 'manual',
+      manualSelection: ['PlotOnlyBook2', 'PlotOnlyBook3'],
+    };
+    const second = await getOptimizationPlaceholders_ACU('测试');
+
+    expect(first.$1).toBe('CharLorebook');
+    expect(second.$1).toBe('CharLorebook');
+    expect(mockGetWorldbookContentForPlot).not.toHaveBeenCalled();
+    expect(mockGetSummaryIndexContentForPlot).not.toHaveBeenCalled();
   });
 });

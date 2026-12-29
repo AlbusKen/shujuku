@@ -32,6 +32,8 @@ const m = vi.hoisted(() => ({
   notify: vi.fn(), resetScript: vi.fn(), loadPreset: vi.fn(), loadAgentControl: vi.fn(), loadMessages: vi.fn(), refresh: vi.fn(),
   preload: vi.fn(), shouldRebuild: vi.fn(), rebuild: vi.fn(), restoreFlush: vi.fn(),
   // 切聊天向量预热门控：默认启用，保持既有 preload→rebuild/restore 编排语义。
+  standalone: vi.fn(),
+  agentEnabled: false,
   vectorPipelineEnabled: vi.fn(() => true),
   vectorPlan: null as any,
   processBeforeGen: vi.fn(),
@@ -123,6 +125,15 @@ vi.mock('../../../src/service/settings/settings-service', () => ({ applyTemplate
 vi.mock('../../../src/service/worldbook/injection-engine', () => ({ resetScriptStateForNewChat_ACU: m.resetScript }));
 vi.mock('../../../src/service/worldbook/request-table-worldbook', () => ({
   projectTableWorldbookForRequest_ACU: m.projectSwipeWorldbook,
+}));
+vi.mock('../../../src/service/agent/agent-standalone-runtime', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../src/service/agent/agent-standalone-runtime')>(),
+  isAgentWorldbookModuleEnabled_ACU: () => m.agentEnabled,
+  runStandaloneAgentWorldbookDecision_ACU: m.standalone,
+}));
+vi.mock('../../../src/service/agent/agent-worldbook-runtime-state', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../src/service/agent/agent-worldbook-runtime-state')>(),
+  isAgentWorldbookRuntimeEnabled_ACU: () => m.agentEnabled,
 }));
 vi.mock('../../../src/service/agent/agent-worldbook-takeover', () => ({ resetPlotAgentWorldbookSessionSnapshot_ACU: m.resetTakeover }));
 vi.mock('../../../src/service/agent/agent-worldbook-config-meta', () => ({ loadAgentWorldbookRuntimeControl_ACU: m.loadAgentControl }));
@@ -393,6 +404,60 @@ describe('用户入楼补写等待上限', () => {
     await expect(m.messageSent!(0)).resolves.toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
     expect(m.clearPendingPlot).not.toHaveBeenCalled();
+  });
+});
+
+describe('独立 Agent 发送门', () => {
+  beforeEach(() => {
+    m.agentEnabled = true;
+    m.evaluatePlot.mockReturnValue({ process: false, reason: 'fill_mode_no_plot' });
+    m.standalone.mockResolvedValue({ status: 'applied', greenlights: [{ bookName: 'book', uid: 1 }] });
+  });
+  afterEach(() => { m.agentEnabled = false; });
+
+  it.each([false, true])('TavernHelper 仅按既有发送意图运行，失败仍透传：%s', async intent => {
+    const state = await import('../../../src/service/runtime/state-manager');
+    vi.mocked(state.isRecentUserSendIntent_ACU).mockReturnValueOnce(intent);
+    if (intent) m.standalone.mockRejectedValueOnce(new Error('Agent failed'));
+    await (window as any).TavernHelper.generate({ user_input: '正文' });
+    expect(m.standalone).toHaveBeenCalledTimes(Number(intent));
+    expect((window as any).original_TavernHelper_generate_ACU).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('宿主传入本轮上下文，不把已有用户楼当意图：%s', async intent => {
+    const state = await import('../../../src/service/runtime/state-manager');
+    m.generationStarted!('normal', {}, false);
+    const context = m.gate.activeGenerations.at(-1);
+    vi.mocked(state.isRecentUserSendIntent_ACU).mockReturnValueOnce(intent);
+    m.api.chat = [{ is_user: true, mes: '本轮输入' }];
+    await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    expect(state.isRecentUserSendIntent_ACU).toHaveBeenCalledWith(context);
+    const lores = { entries: [{ world: 'book', uid: 1, disable: true, constant: false }] };
+    await m.api.eventSource.emit('worldinfo_entries_loaded', lores);
+    await m.api.eventSource.emit('generate_after_data', {}, false);
+    expect(m.standalone).toHaveBeenCalledTimes(Number(intent));
+    expect(lores.entries[0].constant).toBe(intent);
+  });
+
+  it('普通向量发送在用户楼渲染时并行等待两条管线，保护数据库条目', async () => {
+    m.vectorPlan = { kind: 'vector' };
+    m.shouldProcessSummary.mockReturnValue(true);
+    m.input = '向量发送';
+    m.api.chat = [{ is_user: false, mes: '历史' }];
+    let finish!: () => void;
+    m.processBeforeGen.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ success: true }); }));
+    m.generationStarted!('normal', {}, false);
+    await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    m.api.chat.push({ is_user: true, mes: m.input });
+    const rendered = m.api.eventSource.emit('user_message_rendered', 1);
+    await vi.waitFor(() => expect(m.standalone).toHaveBeenCalledOnce());
+    expect(m.processBeforeGen).toHaveBeenCalledOnce();
+    finish();
+    await rendered;
+    const lores = { entries: [{ world: 'book', uid: 1, comment: 'TavernDB-ACU-Summary', constant: false }] };
+    await m.api.eventSource.emit('worldinfo_entries_loaded', lores);
+    await m.api.eventSource.emit('generate_after_data', {}, false);
+    expect(lores.entries[0].constant).toBe(false);
   });
 });
 

@@ -1,4 +1,5 @@
 import type {
+  AgentWorldbookControl_ACU,
   AgentWorldbookControlSnapshot_ACU,
   AgentWorldbookControlSnapshotEntry_ACU,
 } from '../../shared/models/agent-worldbook-model';
@@ -1169,7 +1170,8 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
   const allowedKeySet = buildAllowedFinalGreenlightKeySet_ACU(normalizedGreenlights, snapshotUidSetByBook);
   if (allowedKeySet.size !== normalizedGreenlights.length) return false;
 
-  const buildPatch = (bookName: string, entry: Record<string, any>): Record<string, any> | null => {
+  type GreenlightPatchPair_ACU = { patch: Record<string, any>; restore: Record<string, any> };
+  const buildPatch = (bookName: string, entry: Record<string, any>): GreenlightPatchPair_ACU | null => {
     if (!hasValidWorldbookUid_ACU(entry?.uid)) return null;
     const isAllowed = allowedKeySet.has(buildFinalGreenlightKey_ACU(bookName, entry.uid));
     if (isAllowed) {
@@ -1181,17 +1183,29 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
         && !!snapshotEntry?.commentHash
         && doesTakeoverSnapshotCommentHashMatch_ACU(snapshotEntry.commentHash, String(entry?.comment || ''));
       if (isFinalGenerationBlueLightEntry_ACU(entry) && !shouldRestoreLegacyClearedKeys) return null;
-      return {
-        uid: entry.uid,
-        ...(isFinalGenerationBlueLightEntry_ACU(entry) ? {} : { enabled: true, type: 'constant' }),
-        ...(shouldRestoreLegacyClearedKeys ? { keys: [...previousKeys] } : {}),
-      };
+      const patch: Record<string, any> = { uid: entry.uid };
+      const restore: Record<string, any> = { uid: entry.uid };
+      if (!isFinalGenerationBlueLightEntry_ACU(entry)) {
+        patch.enabled = true;
+        patch.type = 'constant';
+        // 记录本次 patch 将覆盖的字段原值，供被取代/失败时在持锁期间只回滚这些键。
+        restore.enabled = entry.enabled;
+        restore.type = entry.type;
+      }
+      if (shouldRestoreLegacyClearedKeys) {
+        patch.keys = [...previousKeys];
+        restore.keys = Array.isArray(entry.keys) ? [...entry.keys] : entry.keys;
+      }
+      return { patch, restore };
     }
     if (entry.enabled === false) return null;
-    return { uid: entry.uid, enabled: false };
+    return {
+      patch: { uid: entry.uid, enabled: false },
+      restore: { uid: entry.uid, enabled: entry.enabled },
+    };
   };
 
-  const patchesByBook = new Map<string, Record<string, any>[]>();
+  const patchesByBook = new Map<string, { patches: Record<string, any>[]; restores: Record<string, any>[] }>();
   for (const [bookName, uidSet] of snapshotUidSetByBook) {
     if (!isCurrent()) return false;
     const selected = normalizedGreenlights.filter(ref => ref.bookName === bookName);
@@ -1213,19 +1227,76 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
         || hasUnsupportedTakeoverMetaBlock_ACU(entry.comment)
         || !doesTakeoverSnapshotCommentHashMatch_ACU(snapshotEntry.commentHash, String(entry.comment || ''));
     })) return false;
-    const patches = controlledEntries.map(entry => buildPatch(bookName, entry)).filter(Boolean) as Record<string, any>[];
-    if (patches.length > 0) patchesByBook.set(bookName, patches);
+    const patchPairs = controlledEntries.map(entry => buildPatch(bookName, entry)).filter(Boolean) as GreenlightPatchPair_ACU[];
+    if (patchPairs.length > 0) {
+      patchesByBook.set(bookName, {
+        patches: patchPairs.map(pair => pair.patch),
+        restores: patchPairs.map(pair => pair.restore),
+      });
+    }
   }
-  for (const [bookName, patches] of patchesByBook) {
-    if (!isCurrent()) return false;
-    await setLorebookEntriesRequired_ACU(bookName, patches);
-    if (!isCurrent()) return false;
-    const confirmed = new Map((await getLorebookEntriesRequired_ACU(bookName)).map(entry => [String(entry?.uid), entry]));
-    if (!isCurrent()) return false;
-    if (patches.some(patch => Object.entries(patch).some(([key, value]) =>
-      key !== 'uid' && JSON.stringify(confirmed.get(String(patch.uid))?.[key]) !== JSON.stringify(value)))) return false;
+
+  // 已开始写盘后若本轮被取代（或写入抛错），必须在持锁期间回滚本次已落盘的字段：
+  // 仅恢复本次 patch 改动过的键，不得覆盖其他轮内容；回滚失败只记日志，不掩盖原始错误。
+  const appliedRollbacks: Array<{ bookName: string; restores: Record<string, any>[] }> = [];
+  const rollbackAppliedPatches = async (): Promise<void> => {
+    while (appliedRollbacks.length > 0) {
+      const applied = appliedRollbacks.pop()!;
+      if (applied.restores.length === 0) continue;
+      try {
+        await setLorebookEntriesRequired_ACU(applied.bookName, applied.restores);
+      } catch (rollbackError) {
+        logWarn_ACU(`[Agent世界书] 正文绿灯写入被取代后回滚本次补丁失败（保持原错误返回）：${applied.bookName}`, rollbackError);
+      }
+    }
+  };
+  const isCurrentOrRollback = async (): Promise<boolean> => {
+    try {
+      const current = isCurrent();
+      if (!current) await rollbackAppliedPatches();
+      return current;
+    } catch (error) {
+      await rollbackAppliedPatches();
+      throw error;
+    }
+  };
+  const rethrowAfterRollbackIfStale = async (error: unknown): Promise<never> => {
+    // 只有本轮已被取代（isCurrent 返回 false 或 assertCurrent 抛错）才回滚；
+    // 未被取代的普通宿主写入失败仍交给上层 recoverAgentWorldbookAfterFailure 按持久快照恢复。
+    let stale = false;
+    try {
+      stale = !isCurrent();
+    } catch {
+      stale = true;
+    }
+    if (stale) await rollbackAppliedPatches();
+    throw error;
+  };
+  for (const [bookName, plan] of patchesByBook) {
+    if (!await isCurrentOrRollback()) return false;
+    // 先登记本次书级回滚计划再写盘：读取确认或写入中途抛错时才能只回滚本次已落盘内容。
+    appliedRollbacks.push({ bookName, restores: plan.restores });
+    try {
+      await setLorebookEntriesRequired_ACU(bookName, plan.patches);
+    } catch (error) {
+      await rethrowAfterRollbackIfStale(error);
+    }
+    if (!await isCurrentOrRollback()) return false;
+    let confirmedEntries: any[] = [];
+    try {
+      confirmedEntries = await getLorebookEntriesRequired_ACU(bookName);
+    } catch (error) {
+      await rethrowAfterRollbackIfStale(error);
+    }
+    const confirmed = new Map((confirmedEntries || []).map(entry => [String(entry?.uid), entry]));
+    if (!await isCurrentOrRollback()) return false;
+    if (plan.patches.some(patch => Object.entries(patch).some(([key, value]) =>
+      key !== 'uid' && JSON.stringify(confirmed.get(String(patch.uid))?.[key]) !== JSON.stringify(value)))) {
+      await rollbackAppliedPatches();
+      return false;
+    }
   }
-  return isCurrent();
+  return isCurrentOrRollback();
 }
 
 export async function readFinalGenerationGreenlights_ACU(): Promise<AgentWorldbookFinalGreenlightRef_ACU[]> {
@@ -1525,14 +1596,17 @@ async function takeoverWorldbookGreenlightsExclusive_ACU(): Promise<AgentWorldbo
 
 export function restoreWorldbookGreenlights_ACU(options: {
   cleanupMode?: 'full' | 'restore_only';
+  preserveDisabledControl?: boolean;
 } = {}): Promise<AgentWorldbookRestoreResult_ACU> {
   return runExclusiveAgentWorldbookOperation_ACU(() => restoreWorldbookGreenlightsExclusive_ACU(options));
 }
 
 async function restoreWorldbookGreenlightsExclusive_ACU(options: {
   cleanupMode?: 'full' | 'restore_only';
+  preserveDisabledControl?: boolean;
 } = {}): Promise<AgentWorldbookRestoreResult_ACU> {
   const cleanupMode = options.cleanupMode || 'full';
+  const preserveDisabledControl = cleanupMode === 'full' && options.preserveDisabledControl === true;
   const resolvedBookNames = await resolveTakeoverBookNames_ACU();
   const selectionSignature = buildWorldbookSelectionSignature_ACU(resolvedBookNames);
   const worldbookSnapshot = await readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
@@ -1598,11 +1672,32 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
     && shouldRestoreSnapshot
     && !pendingRecoveryReadFailed
     && (restoreUpdates.length === 0 || pendingSnapshotPersisted);
+  const canCleanupPersistentSnapshot = cleanupMode === 'full'
+    && !preserveDisabledControl
+    && canFinalizeSnapshot
+    && shouldRestoreSnapshot
+    && finalizedSnapshot.active !== true;
+  const canClearLegacySnapshot = cleanupMode === 'full' && shouldUseLegacySnapshot && restoreResult.skipped === 0 && restoreResult.failed === 0;
+  // 先执行可能抛错的内部临时条目清理，再收敛卡级 control=disabled，避免清理失败导致 control 已永久禁用而模块回滚开启。
+  const deletedFinalGreenlights = (await deleteInternalEntriesByComment_ACU(resolvedBookNames, AGENT_FINAL_GENERATION_GREENLIGHT_COMMENT_ACU)).deleted;
+  const deletedSnapshots = cleanupMode === 'full' ? (await deleteInternalEntriesByComment_ACU(resolvedBookNames, AGENT_WORLDBOOK_SNAPSHOT_COMMENT_ACU)).deleted : 0;
+
+  let disabledControlWritten = false;
   if (canFinalizeSnapshot && shouldRestoreSnapshot) {
     try {
-      const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU({ snapshot: finalizedSnapshot });
+      const stateWritePatch: {
+        snapshot: AgentWorldbookControlSnapshot_ACU;
+        control?: Partial<AgentWorldbookControl_ACU>;
+      } = preserveDisabledControl
+        && finalizedSnapshot.active !== true
+        && restoreResult.failed === 0
+        && restoreResult.skipped === 0
+        ? { snapshot: finalizedSnapshot, control: { enabled: false, mode: 'disabled' } }
+        : { snapshot: finalizedSnapshot };
+      const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU(stateWritePatch);
       if (stateWriteResult.updated) {
         persistentSnapshot = finalizedSnapshot;
+        if (stateWritePatch.control) disabledControlWritten = true;
       } else {
         stateWriteFailed += Math.max(1, completedRestoreUpdates.length);
       }
@@ -1610,20 +1705,35 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
       stateWriteFailed += Math.max(1, completedRestoreUpdates.length);
       logWarn_ACU('[Agent世界书] 接管恢复结果收敛写入失败，已保留 pending 状态供后续诊断。', error);
     }
+  } else if (preserveDisabledControl && !shouldRestoreSnapshot) {
+    try {
+      const currentState = await readAgentWorldbookStateFromWorldbooks_ACU();
+      // 若世界书仍残留未恢复的活跃快照（如签名失配），不得提前将 control 改为 disabled，留给上层报错拦截。
+      if (currentState.snapshot?.active === true) {
+        persistentSnapshot = currentState.snapshot;
+      } else if (currentState.source === 'worldbook'
+        && (currentState.control?.enabled === true || currentState.control?.mode === 'agent')) {
+        const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU({
+          control: { enabled: false, mode: 'disabled' },
+        });
+        if (stateWriteResult.updated) {
+          persistentSnapshot = stateWriteResult.snapshot ?? currentState.snapshot;
+          disabledControlWritten = true;
+        } else {
+          stateWriteFailed += 1;
+        }
+      }
+    } catch (error) {
+      stateWriteFailed += 1;
+      logWarn_ACU('[Agent世界书] 原地收敛卡级 Agent 配置为禁用失败。', error);
+    }
   }
-  const canCleanupPersistentSnapshot = cleanupMode === 'full'
-    && canFinalizeSnapshot
-    && shouldRestoreSnapshot
-    && stateWriteFailed === 0
-    && finalizedSnapshot.active !== true;
-  const canClearLegacySnapshot = cleanupMode === 'full' && shouldUseLegacySnapshot && restoreResult.skipped === 0 && restoreResult.failed === 0;
-  const deletedFinalGreenlights = (await deleteInternalEntriesByComment_ACU(resolvedBookNames, AGENT_FINAL_GENERATION_GREENLIGHT_COMMENT_ACU)).deleted;
-  const deletedSnapshots = cleanupMode === 'full' ? (await deleteInternalEntriesByComment_ACU(resolvedBookNames, AGENT_WORLDBOOK_SNAPSHOT_COMMENT_ACU)).deleted : 0;
-  const deletedStateEntries = canCleanupPersistentSnapshot ? await deleteAgentWorldbookStateEntry_ACU() : 0;
+  const canDeleteStateEntry = canCleanupPersistentSnapshot && stateWriteFailed === 0;
+  const deletedStateEntries = canDeleteStateEntry ? await deleteAgentWorldbookStateEntry_ACU() : 0;
   const legacySnapshotCleared = canClearLegacySnapshot && clearLegacyPlotAgentWorldbookSnapshot_ACU() ? 1 : 0;
   const cleaned = deletedFinalGreenlights + deletedSnapshots + deletedStateEntries + legacySnapshotCleared;
-  const changed = restoreResult.restored + restoreResult.failed + stateWriteFailed + cleaned;
-  setPlotAgentWorldbookSnapshot_ACU(canCleanupPersistentSnapshot
+  const changed = restoreResult.restored + restoreResult.failed + stateWriteFailed + cleaned + (disabledControlWritten ? 1 : 0);
+  setPlotAgentWorldbookSnapshot_ACU(canDeleteStateEntry
     ? buildInactiveSnapshot_ACU(selectionSignature)
     : persistentSnapshot);
 

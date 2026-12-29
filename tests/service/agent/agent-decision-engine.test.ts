@@ -1015,4 +1015,69 @@ describe('runAgentDecisionForPlot_ACU', () => {
     expect(explicitFallbackResult.active).toBe(false);
     expect(explicitFallbackResult.fallbackReason).toBe('explicit_agent_fallback');
   });
+
+  it('M3：独立决策把可选 AbortSignal 透传给 callAIWithPreset_ACU', async () => {
+    mockCallAIWithPreset.mockResolvedValue(JSON.stringify({
+      taskPlan: [{ taskId: 'task_id', run: true, effectiveStage: 1, effectiveOrder: 0 }],
+      plotGreenlights: {},
+      finalGenerationGreenlights: [],
+      fallbackMode: false,
+      reason: 'ok',
+    }));
+    const controller = new AbortController();
+
+    const result = await runAgentDecisionForPlot_ACU({
+      plotSettings: { agentWorldbookControl: { enabled: true, mode: 'agent' } },
+      userMessage: '敲门',
+      sharedContext: {},
+      enabledTasks: [{ id: 'task id', name: '默认任务', description: '需要判断的剧情任务', enabled: true, promptGroup: { messages: [] } }],
+      signal: controller.signal,
+    });
+
+    expect(result.active).toBe(true);
+    expect(mockCallAIWithPreset).toHaveBeenCalledTimes(1);
+    expect(mockCallAIWithPreset).toHaveBeenCalledWith(expect.any(Array), '', undefined, controller.signal);
+  });
+
+  it('M3：外部 signal 中止后即使错误被判为可重试也不继续重试，且中止原因保留在 cause', async () => {
+    const controller = new AbortController();
+    mockCallAIWithPreset.mockImplementation(async () => {
+      controller.abort();
+      throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+    });
+
+    const failure = await runAgentDecisionForPlot_ACU({
+      plotSettings: { agentWorldbookControl: { enabled: true, mode: 'agent', contextSettings: { agentAiMaxRetries: 3 } } },
+      userMessage: '敲门',
+      sharedContext: {},
+      enabledTasks: [{ id: 'task id', name: '默认任务', description: '需要判断的剧情任务', enabled: true, promptGroup: { messages: [] } }],
+      requireCompleteDecision: true,
+      signal: controller.signal,
+    }).catch((error: any) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect(String(failure.message)).toContain('agent_request_error');
+    expect(failure.cause?.name).toBe('AbortError');
+    expect(mockCallAIWithPreset).toHaveBeenCalledTimes(1);
+    expect(mockCallAIWithPreset.mock.calls[0][3]).toBe(controller.signal);
+  });
+
+  it('M3：传入已中止的 signal 时不发起 AI 请求并归为请求中止', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    const failure = await runAgentDecisionForPlot_ACU({
+      plotSettings: { agentWorldbookControl: { enabled: true, mode: 'agent', contextSettings: { agentAiMaxRetries: 3 } } },
+      userMessage: '敲门',
+      sharedContext: {},
+      enabledTasks: [{ id: 'task id', name: '默认任务', description: '需要判断的剧情任务', enabled: true, promptGroup: { messages: [] } }],
+      requireCompleteDecision: true,
+      signal: controller.signal,
+    }).catch((error: any) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect(String(failure.message)).toContain('agent_request_error');
+    expect(failure.cause?.name).toBe('AbortError');
+    expect(mockCallAIWithPreset).not.toHaveBeenCalled();
+  });
 });

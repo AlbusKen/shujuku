@@ -20,7 +20,12 @@ import { applyTemplateScopeForCurrentChat_ACU, loadSettings_ACU } from '../../se
 import { resetScriptStateForNewChat_ACU } from '../../service/worldbook/injection-engine';
 import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../../service/agent/agent-worldbook-takeover';
 import { loadAgentWorldbookRuntimeControl_ACU } from '../../service/agent/agent-worldbook-config-meta';
-import { getAgentWorldbookRuntimeRevision_ACU } from '../../service/agent/agent-worldbook-runtime-state';
+import { getAgentWorldbookRuntimeRevision_ACU, isAgentWorldbookRuntimeEnabled_ACU } from '../../service/agent/agent-worldbook-runtime-state';
+import {
+  isAgentWorldbookModuleEnabled_ACU, planPreGenerationStages_ACU,
+  runStandaloneAgentWorldbookDecision_ACU, syncStandaloneAgentGreenlightsToLores_ACU,
+  type StandaloneAgentDecisionResult_ACU,
+} from '../../service/agent/agent-standalone-runtime';
 import { captureCheckpointVaultForCurrentChat_ACU, installCheckpointDeleteGuard_ACU } from '../../service/chat/checkpoint-delete-guard';
 import { installMaterialCheckpointScheduler_ACU } from '../../service/continuation/agent/agent-checkpoint-scheduler';
 import { reloadStorageProvider, disposeStorageProvider, getRuntimeLifecycleEpoch_ACU, hydrateStorageProviderFromSnapshot_ACU } from '../../service/table/table-storage-strategy';
@@ -95,7 +100,18 @@ function isHybridAlgoRecallEnabledSafe_ACU(): boolean {
 }
 
 
-// [从 state-manager.ts 搬入 presentation 层] 安装发送意图捕捉钩子（DOM 事件绑定）
+async function runStandaloneAgent_ACU(userMessage: string, signal?: AbortSignal) {
+  try {
+    const result = await runStandaloneAgentWorldbookDecision_ACU({
+      userMessage, signal, reportWarning: text => showToastr_ACU('warning', text, 'Agent 世界书'),
+    });
+    return result.greenlights;
+  } catch (error) {
+    logWarn_ACU('[Agent 世界书] 独立决策异常，继续原始生成:', error);
+    return [];
+  }
+}
+
 async function ensureInitialSeedCheckpointBeforeGeneration_ACU(reason: string, { allowPendingFirstUserMessage = true } = {}) {
   try {
     // 开局脚本可能只把行写进了运行时（skipChatSave/isImportMode）。seed checkpoint 建立后会
@@ -472,7 +488,19 @@ export   function mainInitialize_ACU() {
                   await ensureInitialSeedCheckpointBeforeGeneration_ACU('tavernhelper_generate_before_ai', { allowPendingFirstUserMessage: true });
                 }
 
-                if (shouldProcessSummaryVectorIndexForGeneration_ACU('tavernhelper', { quiet_prompt: options.quiet_prompt, automatic_trigger: options.automatic_trigger }, false)) {
+                const vectorRecall = shouldProcessSummaryVectorIndexForGeneration_ACU('tavernhelper', options, false);
+                const agentEnabled = isAgentWorldbookModuleEnabled_ACU() && isAgentWorldbookRuntimeEnabled_ACU();
+                const stages = planPreGenerationStages_ACU({
+                  plotGate: agentEnabled ? evaluatePlotForGeneration_ACU('tavernhelper', options, false) : null,
+                  plotEligible: !options.should_stream, vectorRecall,
+                  hybridAlgoRecall: !vectorRecall && isHybridAlgoRecallEnabledSafe_ACU(),
+                  agentEnabled, freshIntent: agentEnabled && isRecentUserSendIntent_ACU(),
+                  generationType: options.generation_type ?? options.type ?? 'normal',
+                  background: !!loopState_ACU.isRetrying, zeroLayer: false,
+                });
+                const agent = stages.runStandaloneAgent && userInputForInitialSeed
+                  ? runStandaloneAgent_ACU(userInputForInitialSeed, options.signal) : null;
+                if (stages.runVectorRecall) {
                   const userInput = String(options.user_input || options.prompt || getSendTextareaValue_ACU() || '').trim();
                   try {
                     const summaryVectorResult = await processSummaryVectorIndexBeforeGenerationWithUI_ACU({ userInput, source: 'tavernhelper' });
@@ -481,7 +509,7 @@ export   function mainInitialize_ACU() {
                     // T5：发送前注入失败不得中断宿主生成（与 GENERATION_AFTER_COMMANDS 的降级一致）。
                     logWarn_ACU('[交火模式纪要索引] TavernHelper.generate 发送前注入失败，继续原始生成:', error);
                   }
-                } else if (isHybridAlgoRecallEnabledSafe_ACU()) {
+                } else if (stages.runHybridAlgoRecall) {
                   const userInput = String(options.user_input || options.prompt || getSendTextareaValue_ACU() || '').trim();
                   try {
                     const hybridResult = await runHybridAlgoNormalModeRecall_ACU({
@@ -496,6 +524,7 @@ export   function mainInitialize_ACU() {
                   }
                 }
 
+                if (agent) await agent;
                 // [重构] 调用 service 层编排函数，传入 UI 规划回调
                 takeoverLease.assertActive();
                 const result = await orchestrateTavernHelperHook_ACU(options, runOptimizationLogicWithUI_ACU);
@@ -1024,7 +1053,9 @@ export   function mainInitialize_ACU() {
           const source = SillyTavern_API_ACU.eventSource;
           const eventType = SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS;
           type VectorSend = {
-            kind: 'vector' | 'hybrid_algo';
+            kind: 'vector' | 'hybrid_algo' | 'agent';
+            standaloneAgent: boolean;
+            greenlights?: StandaloneAgentDecisionResult_ACU['greenlights'];
             chat: any[]; chatKey: string; isolationKey: string; messageIndex: number;
             awaitUserMessage: boolean;
             generationContext: GenerationContext_ACU | undefined;
@@ -1074,8 +1105,28 @@ export   function mainInitialize_ACU() {
               }
             }
           };
+          const syncAgentLores = (send: VectorSend, lores?: Record<string, any[]>) => {
+            if (!lores || !send.greenlights?.length) return;
+            assertVectorSend(send);
+            for (const list of Object.values(lores)) syncStandaloneAgentGreenlightsToLores_ACU(list, send.greenlights);
+          };
           const waitForVectorRecall = async (send: VectorSend, userInput: string, lores?: Record<string, any[]>) => {
             activeVectorWait = send;
+            const withAgent = async <T>(recall: Promise<T>) => {
+              if (!send.standaloneAgent) return recall;
+              const [result, greenlights] = await Promise.all([recall, runStandaloneAgent_ACU(userInput, send.controller.signal)]);
+              send.greenlights = greenlights;
+              syncAgentLores(send, lores);
+              return result;
+            };
+            if (send.kind === 'agent') {
+              try {
+                assertVectorSend(send);
+                await runWithAbortSignal_ACU(send.controller.signal, () => withAgent(Promise.resolve()));
+                assertVectorSend(send);
+              } finally { releaseVectorSend(send); }
+              return;
+            }
             if (send.kind === 'hybrid_algo') {
               try {
                 assertVectorSend(send);
@@ -1085,7 +1136,7 @@ export   function mainInitialize_ACU() {
                   assertVectorSend(send);
                   await ensureInitialSeedCheckpointBeforeGeneration_ACU('hybrid_algo_after_user_message');
                   assertVectorSend(send);
-                  const result = await runHybridAlgoNormalModeRecall_ACU({
+                  const result = await withAgent(runHybridAlgoNormalModeRecall_ACU({
                     userInput,
                     chat: send.chat,
                     source: lores ? 'worldinfo_entries_loaded' : 'user_message_rendered',
@@ -1096,7 +1147,7 @@ export   function mainInitialize_ACU() {
                       send.appliedLorebookEntries = { book, entries };
                       if (lores) syncBlueLightsToLores(lores, book, entries);
                     },
-                  });
+                  }));
                   assertVectorSend(send);
                   if (!result.success && !result.skipped) {
                     logWarn_ACU('[混合算法召回] 发送前召回未完成（fail-safe 放行本次发送）:', result.reason || 'unknown');
@@ -1118,14 +1169,14 @@ export   function mainInitialize_ACU() {
               const result = await runWithAbortSignal_ACU(send.controller.signal, async () => {
                 await ensureInitialSeedCheckpointBeforeGeneration_ACU('vector_after_user_message');
                 assertVectorSend(send);
-                const result = await processSummaryVectorIndexBeforeGenerationWithUI_ACU({
+                const result = await withAgent(processSummaryVectorIndexBeforeGenerationWithUI_ACU({
                   userInput, source: lores ? 'worldinfo_entries_loaded' : 'user_message_rendered', signal: send.controller.signal,
                   assertActive: () => assertVectorSend(send),
                   onVectorTableEntriesApplied: lores ? (book, entries) => {
                     assertVectorSend(send);
                     syncBlueLightsToLores(lores, book, entries);
                   } : undefined,
-                });
+                }));
                 assertVectorSend(send);
                 return result;
               });
@@ -1198,6 +1249,7 @@ export   function mainInitialize_ACU() {
                 return;
               }
               const currentSend = vectorGenerationSend;
+              if (currentSend) syncAgentLores(currentSend, lores);
               if (currentSend?.kind === 'hybrid_algo' && currentSend.appliedLorebookEntries && lores) {
                 assertVectorSend(currentSend);
                 syncBlueLightsToLores(
@@ -1269,17 +1321,18 @@ export   function mainInitialize_ACU() {
               ? false
               : shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun, generationContext);
             const vectorOnly = !hybridAlgoOnly && getVectorPipelinePlanForCurrentChat_ACU()?.kind === 'vector';
-            const hybridAlgoRecall = hybridAlgoOnly
-              && !isQuietLikeGeneration_ACU(type, params)
-              && !params?.automatic_trigger
-              && type !== 'swipe'
-              && type !== 'impersonate'
-              && !isZeroLayerOwnedChat_ACU();
+            const agentEnabled = isAgentWorldbookModuleEnabled_ACU() && isAgentWorldbookRuntimeEnabled_ACU();
+            const background = isQuietLikeGeneration_ACU(type, params) || !!params?.automatic_trigger;
+            const zeroLayer = (agentEnabled || hybridAlgoOnly) && isZeroLayerOwnedChat_ACU();
             const planGate = (vectorOnly || hybridAlgoOnly)
               ? null
               : evaluatePlotForGeneration_ACU(type, params, dryRun, generationContext);
-            const plan = planGate?.process === true;
             const freshIntent = isRecentUserSendIntent_ACU(generationContext);
+            const { runPlot: plan, runHybridAlgoRecall: hybridAlgoRecall, runStandaloneAgent: standaloneAgent } = planPreGenerationStages_ACU({
+              plotGate: planGate, plotEligible: true, vectorRecall: recall,
+              hybridAlgoRecall: hybridAlgoOnly && !background && !zeroLayer && type !== 'swipe' && type !== 'impersonate',
+              agentEnabled, freshIntent, generationType: type ?? '', background: background || !!loopState_ACU.isRetrying, zeroLayer,
+            });
             debug?.step('plot_start', { plan, recall: recall || hybridAlgoRecall, freshIntent, ...(planGate ? { reason: planGate.reason } : {}) });
             // 程序化普通生成不会创建用户楼；没有发送意图时不能把输入框草稿挂到召回等待门。
             const input = freshIntent && isPendingDisguiseGenerationType_ACU(type) ? getSendTextareaValue_ACU() : '';
@@ -1311,12 +1364,12 @@ export   function mainInitialize_ACU() {
                 await ensureInitialSeedCheckpointBeforeGeneration_ACU('generation_after_commands_before_ai', { allowPendingFirstUserMessage: true });
               }
               debug?.step('plot_skip', { reason: hybridAlgoOnly ? 'hybrid_algo_only' : (vectorOnly ? 'vector_only' : (planGate?.reason ?? 'disabled_or_ineligible')) });
-              return;
+              if (!standaloneAgent) return;
             }
             if (!pendingInput && !existingUserMessage) { debug?.step('plot_skip', { reason: 'no_input' }); return; }
             const originalText = pendingInput ? input : String(existingUserMessage.mes || '');
-            if (vectorOnly || hybridAlgoOnly) {
-              const sendKind: VectorSend['kind'] = hybridAlgoOnly ? 'hybrid_algo' : 'vector';
+            if (vectorOnly || hybridAlgoOnly || (standaloneAgent && !recall)) {
+              const sendKind: VectorSend['kind'] = hybridAlgoRecall ? 'hybrid_algo' : recall ? 'vector' : 'agent';
               debug?.step('plot_skip', { reason: hybridAlgoOnly ? 'hybrid_algo_only' : 'vector_only' });
               // 让原普通发送创建用户楼层，不清空输入框、不建立 AI 占位或重生成。
               // 宿主在入楼前终止时可能不再派发渲染事件；新发送释放已取消的旧租约。
@@ -1343,7 +1396,7 @@ export   function mainInitialize_ACU() {
               const restore = beginHostGenerationUi_ACU();
               let restored = false;
               const send: VectorSend = {
-                kind: sendKind,
+                kind: sendKind, standaloneAgent,
                 chat, chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU(),
                 messageIndex: pendingInput ? chat.length : existingUserIndex, controller,
                 awaitUserMessage: pendingInput,
@@ -1352,7 +1405,7 @@ export   function mainInitialize_ACU() {
                 disposeSignal: () => signal?.removeEventListener('abort', abort),
               };
               if (!pendingInput && !SillyTavern_API_ACU.eventTypes.WORLDINFO_ENTRIES_LOADED) {
-                if (hybridAlgoOnly) {
+                if (sendKind !== 'vector') {
                   try {
                     await waitForVectorRecall(send, originalText);
                   } finally {
@@ -1402,12 +1455,14 @@ export   function mainInitialize_ACU() {
               }
               if (recall) {
                 preSendPhase = 'summary_recall';
+                const agent = standaloneAgent ? runStandaloneAgent_ACU(originalText, params?.signal) : null;
                 try {
                   const result = await processSummaryVectorIndexBeforeGenerationWithUI_ACU({ userInput: originalText, source: 'generation_after_commands' });
                   if (!result.success && !result.skipped) warn('纪要召回未完成，继续剧情任务与发送。');
                 } catch {
                   warn('纪要召回异常，继续剧情任务与发送。');
                 }
+                if (agent) await agent;
               }
               takeoverLease.assertActive();
               if (stopRequested) {
