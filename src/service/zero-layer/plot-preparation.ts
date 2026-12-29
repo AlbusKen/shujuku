@@ -8,6 +8,7 @@ import { createDetachedSqlTableService_ACU } from '../table/table-storage-strate
 import { compareWorldbookEntriesForPlaceholder_ACU } from '../worldbook/pipeline';
 import { ZeroLayerError_ACU, type ZeroLayerTurn_ACU, type ZeroLayerPlotCandidate_ACU } from './model';
 import { validateZeroLayerPlotCandidate_ACU } from './validation';
+import { projectZeroLayerPromptInput_ACU } from './prompt-input-transform';
 
 /** 复用任务引擎，只产生请求内候选；不持有物理消息或世界书写权限。 */
 export async function prepareZeroLayerPlot_ACU(
@@ -42,10 +43,16 @@ export async function prepareZeroLayerPlot_ACU(
     const tableData = provider?.getCurrentDataStrict_ACU() ?? structuredClone(input.tableData);
     const entries: Record<string, any>[] = [];
 
+    const promptUserMessage = projectZeroLayerPromptInput_ACU(turn.input, {
+      sessionId: '',
+      branchId: turn.branchId,
+      turnId: turn.turnId,
+      phase: 'current',
+    });
     const requestContext: PlotRequestContext_ACU = {
       history: structuredClone(history), tableData, presetName, signal,
       sqlReadContext: provider ? { provider, mapper: provider.createReadNameMapper_ACU(), tableData } : null,
-      ejsContext: { chat: structuredClone(history), allTablesJson: structuredClone(tableData), userMessage: turn.input },
+      ejsContext: { chat: structuredClone(history), allTablesJson: structuredClone(tableData), userMessage: promptUserMessage },
       finalPromptEntries: entries, assertCurrent,
       resolveTaskApiPreset: task => String(overrides[String(task.id || '')] || task.taskApiPreset || defaultPreset).trim(),
       async callApi(messages, name) {
@@ -63,7 +70,7 @@ export async function prepareZeroLayerPlot_ACU(
         return response;
       },
     };
-    const result = await runPlotTasksRuntime_ACU(plotSettings, turn.input, { requestContext, inputForHash: turn.input });
+    const result = await runPlotTasksRuntime_ACU(plotSettings, promptUserMessage, { requestContext, inputForHash: promptUserMessage });
     assertCurrent();
     if (result.failedResults.length || ('apiRetriesExhausted' in result && result.apiRetriesExhausted)) {
       throw new ZeroLayerError_ACU('effects-pending', '剧情任务未全部完成，正文请求未发送。');

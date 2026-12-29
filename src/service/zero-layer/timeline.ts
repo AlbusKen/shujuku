@@ -2,6 +2,7 @@ import type { ZeroLayerEnvelope_ACU, ZeroLayerScope_ACU, ZeroLayerTurn_ACU } fro
 import { ZeroLayerError_ACU } from './model';
 import { validateZeroLayerEnvelope_ACU } from './validation';
 import { carrierSwipeId_ACU } from './carrier-context';
+import { projectZeroLayerPromptInput_ACU } from './prompt-input-transform';
 
 /** 物理位置与逻辑身份不能互换；物理定位只在同一源快照中有效。 */
 export type ZeroLayerFloorRef_ACU =
@@ -104,11 +105,27 @@ export function projectZeroLayerPromptHistory_ACU(
   currentInput?: string,
 ): Record<string, unknown>[] {
   const messages = snapshot.floors.map(floor => ({
-    ...historyData_ACU(floor.data), mes: floor.body,
+    ...historyData_ACU(floor.data),
+    mes: floor.role === 'user' && floor.ref.kind === 'logical'
+      ? projectZeroLayerPromptInput_ACU(floor.body, {
+        sessionId: snapshot.sessionId,
+        branchId: snapshot.branchId,
+        turnId: floor.ref.turnId,
+        phase: 'history',
+      })
+      : floor.body,
     is_user: floor.role === 'user', is_system: floor.role === 'system',
   }));
   if (currentInput !== undefined) {
-    messages.push({ mes: currentInput, is_user: true, is_system: false });
+    messages.push({
+      mes: projectZeroLayerPromptInput_ACU(currentInput, {
+        sessionId: snapshot.sessionId,
+        branchId: snapshot.branchId,
+        phase: 'current',
+      }),
+      is_user: true,
+      is_system: false,
+    });
   }
   return messages;
 }
