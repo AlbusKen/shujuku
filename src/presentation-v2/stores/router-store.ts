@@ -20,7 +20,6 @@ import {
 import type { AcuV2Page, AcuV2PageGroup } from '../router/page-types';
 import { ACU_V2_PAGE_GROUPS } from '../router/page-types';
 import { readSection, writeSection } from './persistence';
-import { settings_ACU } from '../../service/runtime/state-manager';
 import { ACU_UI_TIER_RANK, useUiModeStore } from './ui-mode-store';
 import { useIndependentModulesStore } from './independent-modules-store';
 
@@ -43,8 +42,6 @@ interface PersistedRouter {
 
 interface RouterState {
   activePageId: string;
-  isSqliteMode: boolean;
-  /** D7 / 4.1 中"默认隐藏 / 受控开启"feature gate 的开关表。 */
   /** 内存代次：过期的 rAF complete 不得清掉后一页的哨兵。 */
   bootGeneration: number;
 }
@@ -57,10 +54,6 @@ function normalizePageId(id: unknown): string | null {
 function isKnownPage(id: unknown): id is string {
   const normalized = normalizePageId(id);
   return Boolean(normalized && ACU_V2_PAGE_REGISTRY.some(p => p.id === normalized));
-}
-
-function readInitialSqliteMode(): boolean {
-  return settings_ACU?.storageMode === 'sqlite';
 }
 
 function readInitialActiveId(): string {
@@ -95,12 +88,10 @@ function defaultVisiblePageId(): string {
 
 export const useRouterStore = defineStore('acu-v2-router', {
   state: (): RouterState => {
-    const isSqliteMode = readInitialSqliteMode();
     const activePageId = readInitialActiveId();
     persistRouterArmed_ACU(activePageId);
     return {
       activePageId,
-      isSqliteMode,
       bootGeneration: 1,
     };
   },
@@ -136,16 +127,12 @@ export const useRouterStore = defineStore('acu-v2-router', {
       if (!normalizedId) return;
       const target = ACU_V2_PAGE_REGISTRY.find(p => p.id === normalizedId);
       if (!target) return;
-      // 切到当前不可见的页（如功能 gate 关闭后又试图回到对应页）
+      // 切到当前不可见的页（如模块关闭后又试图回到对应页）
       // 时拒绝切换，让 sidebar 保持一致状态
       if (!isPageVisible(target)) return;
       if (this.activePageId === normalizedId) return;
       this.activePageId = normalizedId;
       this.armBootPending();
-    },
-    setSqliteMode(on: boolean): void {
-      this.isSqliteMode = on;
-      this.ensureActiveVisible();
     },
     ensureActiveVisible(): void {
       const current = this.activePage;

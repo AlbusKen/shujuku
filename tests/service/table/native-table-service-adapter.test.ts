@@ -166,8 +166,8 @@ describe('NativeTableServiceAdapter', () => {
       expect(() => adapter.executeQuery('SELECT 1')).toThrow('SQL 查询仅在 SQLite 模式下可用');
     });
 
-    it('错误信息包含仪表盘存储模式切换提示', () => {
-      expect(() => adapter.executeQuery('SELECT 1')).toThrow('仪表盘');
+    it('错误信息包含数据管理存储模式切换提示', () => {
+      expect(() => adapter.executeQuery('SELECT 1')).toThrow('数据管理');
       expect(() => adapter.executeQuery('SELECT 1')).toThrow('切到 SQLite 模式');
     });
   });
@@ -180,8 +180,8 @@ describe('NativeTableServiceAdapter', () => {
       expect(() => adapter.executeMutation('INSERT INTO t VALUES (1)')).toThrow('SQL 变更仅在 SQLite 模式下可用');
     });
 
-    it('错误信息包含仪表盘存储模式切换提示', () => {
-      expect(() => adapter.executeMutation('DELETE FROM t')).toThrow('仪表盘');
+    it('错误信息包含数据管理存储模式切换提示', () => {
+      expect(() => adapter.executeMutation('DELETE FROM t')).toThrow('数据管理');
       expect(() => adapter.executeMutation('DELETE FROM t')).toThrow('切到 SQLite 模式');
     });
   });

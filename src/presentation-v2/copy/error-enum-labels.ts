@@ -94,9 +94,9 @@ export interface ManualUpdateDiagnosticGuide {
   actionHint: string;
 }
 
-const GOTO_V2_RECOVERY_HINT = '请先到「数据管理」页导出原始数据帧备份，再重试当前操作或查看「高级工具 → 运行日志」。';
+const GOTO_V2_RECOVERY_HINT = '请先到「数据管理」页导出原始数据帧备份，再重试当前操作或查看「运行日志」页。';
 const RETRY_CATCH_UP_HINT = '请刷新确认后重新发起操作。';
-const CHECK_LOGS_AND_RETRY_HINT = '可查看「高级工具 → 运行日志」定位原因后重试。';
+const CHECK_LOGS_AND_RETRY_HINT = '可查看「运行日志」页定位原因后重试。';
 
 export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnosticGuide> = {
   // ─── 19 个 orchestrator 诊断码 ───
@@ -130,7 +130,7 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
   },
   catch_up_migration_reload_failed: {
     label: '迁移后 SQLite 存储重载降级或失败',
-    actionHint: '请刷新聊天或切换存储模式后重试，详情见「高级工具 → 运行日志」。',
+    actionHint: '请刷新聊天或切换存储模式后重试，详情见「运行日志」页。',
   },
   catch_up_migration_changed_topology: {
     label: '迁移后表格结构或范围发生变化',
@@ -246,7 +246,7 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
   },
   staging_runner_unavailable: {
     label: '当前环境不支持跨基线边界暂存写入',
-    actionHint: '请使用手动追平重试；若仍受阻，请先到「数据管理」页导出原始数据帧备份并查看「高级工具 → 运行日志」。',
+    actionHint: '请使用手动追平重试；若仍受阻，请先到「数据管理」页导出原始数据帧备份并查看「运行日志」页。',
   },
 };
 
@@ -540,7 +540,7 @@ export function formatSqliteRuntimeFailureCode(code?: string | null): string {
 
 // ─── 通用脱敏错误摘要 ───
 
-export function formatErrorDetail(error: unknown, fallback = '请查看「高级工具 → 运行日志」'): string {
+export function formatErrorDetail(error: unknown, fallback = '请查看「运行日志」页'): string {
   const raw = error instanceof Error
     ? error.message
     : typeof error === 'string'

@@ -109,7 +109,7 @@ describe('router-store · pageRegistry 基线', () => {
 });
 
 describe('router-store · 高手模式可见性', () => {
-  it('正文替换默认隐藏（featureGate 未开）', async () => {
+  it('正文替换默认隐藏（模块未开）', async () => {
     persistAdvancedMode();
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
@@ -119,7 +119,7 @@ describe('router-store · 高手模式可见性', () => {
     expect(ids).not.toContain('content-replace');
   });
 
-  it('运行日志始终可见，SQL 可用性由页内面板处理', async () => {
+  it('运行日志始终可见，未开启的 SQL 控制台不可见', async () => {
     persistAdvancedMode();
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
@@ -127,13 +127,9 @@ describe('router-store · 高手模式可见性', () => {
     expect(r.visiblePages.map(p => p.id)).toContain('logs');
     expect(r.visiblePages.map(p => p.id)).not.toContain('sql-console');
     expect(r.visiblePages.map(p => p.id)).not.toContain('log-viewer');
-    r.setSqliteMode(true);
-    expect(r.visiblePages.map(p => p.id)).toContain('logs');
-    r.setSqliteMode(false);
-    expect(r.visiblePages.map(p => p.id)).toContain('logs');
   });
 
-  it('初始化时从当前 settings 读取 SQLite 模式，但不再影响运行日志可见性', async () => {
+  it('SQLite 模式下运行日志仍然可见', async () => {
     persistAdvancedMode();
     const m = await freshImport();
     const state = await import('../../../src/service/runtime/state-manager');
@@ -142,7 +138,6 @@ describe('router-store · 高手模式可见性', () => {
 
     const r = m.router.useRouterStore();
 
-    expect(r.isSqliteMode).toBe(true);
     expect(r.visiblePages.map(p => p.id)).toContain('logs');
   });
 
@@ -269,10 +264,12 @@ describe('router-store · 切页 + 持久化', () => {
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
     const r = m.router.useRouterStore();
-    r.setSqliteMode(true);
+    const { settings_ACU } = await import('../../../src/service/runtime/state-manager');
+    settings_ACU.storageMode = 'sqlite';
     r.setActivePage('advanced-tools');
     expect(r.activePageId).toBe('logs');
-    r.setSqliteMode(false);
+    settings_ACU.storageMode = 'native';
+    r.ensureActiveVisible();
     expect(r.activePageId).toBe('logs');
   });
 

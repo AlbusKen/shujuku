@@ -1139,12 +1139,15 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
                   settings_ACU.independentModules = savedSettings.independentModules;
               } else {
                   settings_ACU.independentModules = { enabled: {
-                      // 卡级接管在加载设置后才异步读取；旧续写页开关也不限制宿主认领和 API 续跑。
-                      agent: true, continuation: true,
+                      // 卡级接管在加载设置后才异步读取。
+                      agent: true,
+                      continuation: savedSettings.continuationPageEnabled !== false,
                       worldSimulation: savedSettings.worldSimulationPageEnabled === true,
                       contentReplace: savedSettings.contentOptimizationSettings?.enabled === true,
                       developer: readDevOption('developerOptionsEnabled'),
-                      externalImport: true, sqlConsole: true, deskPet: true,
+                      externalImport: savedSettings.externalImportPageEnabled !== false,
+                      sqlConsole: true,
+                      deskPet: savedSettings.desktopPetEnabled !== false,
                   } };
                   shouldPersistSettingsAfterLoad_ACU = true;
               }

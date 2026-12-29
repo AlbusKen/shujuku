@@ -179,7 +179,7 @@ describe('NoticeBubble 错误诊断与交互', () => {
     const details = el.querySelector<HTMLDetailsElement>('.acu-notice-bubble__hint');
     expect(details).not.toBeNull();
     expect(details!.dataset.hintId).toBe('generic');
-    expect(details!.textContent).toContain('高级工具');
+    expect(details!.textContent).not.toContain('高级工具');
     expect(details!.textContent).toContain('运行日志');
   });
 
