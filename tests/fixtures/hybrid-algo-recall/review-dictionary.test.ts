@@ -1,9 +1,24 @@
 import { describe, expect, it } from 'vitest';
+import { parseGradedMatches } from './review-reference.ts';
 import { formatTag, parseFillTag, parseReviewTag, REVIEW_SECTION_LIMIT } from './review-tags.ts';
 import { buildReviewDictionary, maintainReviewDictionary, type ReviewRow } from './review-dictionary.ts';
 
 const full = '实体:青铜钥匙(那把旧钥匙,铜钥匙)[物品][主],林婉(老板娘)[人物][次] | 锚点:地下室铁门,第七号仓库 | 剧情线:钥匙之谜#进,黑市交易#开 | 线词:钥匙之谜=铜锁,开锁,地下室,黑市交易=暗号 | 状态:林婉=重伤,青铜钥匙=遗失 | 母题:背叛,信任危机 | 重要度:high | 校:2';
 const story = '老板娘拿那把旧钥匙（铜钥匙），试图打开第七号仓库的地下室铁门。';
+
+describe('阶段 0：档位冲突只向下归一', () => {
+  const line = (type: string, grade: string) => `<match>AM0001 | ${type} | diff_min=NA | unknown | 记不清时间 | 旧址 | ${grade}</match>`;
+  it('具体关联标为补位时，按零收益的补位档统计，保留原始类型', () => {
+    let conflict = 0;
+    const m = parseGradedMatches(line('地点延续', '补位'), new Set(['AM0001']), 1,
+      (ok, normalized) => { expect(ok).toBe(false); if (normalized) conflict++; });
+    expect(m.get('AM0001')).toMatchObject({ grade: '补位', type: '补位召回', rawType: '地点延续' });
+    expect(conflict).toBe(1);
+  });
+  it('补位召回不得抬高为实或弱', () => {
+    for (const grade of ['实', '弱']) expect(() => parseGradedMatches(line('补位召回', grade), new Set(['AM0001']))).toThrow();
+  });
+});
 
 describe('阶段 0：扩展格式及快速填表', () => {
   it('在解析处按原因计数，超限按条数而非字段计', () => {

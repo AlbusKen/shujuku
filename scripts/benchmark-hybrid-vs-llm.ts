@@ -56,6 +56,8 @@ const [
   { buildAllComparisonQueryCases_ACU },
 ] = await loadBenchmarkModules_ACU();
 
+export { runHybridAlgoRecall_ACU };
+
 export const DEFAULT_BENCHMARK_TOP_K_ACU = HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU;
 
 // ============================================================================

@@ -1,12 +1,13 @@
 /** Node 26: 先用 tianqi-replay.ts 生成数据，再依次执行：
  * node tests/fixtures/hybrid-algo-recall/tianqi-eval.ts <review|fill-first|fill|increment|estimate|pilot|references> [--live]
+ * 离线：baseline 或 spot，可加 --partial 仅统计停损前成功配对的样本。
  * 默认只读已冻结回复。--live 仅补齐缺失回复；不把请求、错误正文或请求头写入检查点。
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import {
   estimateMessagesTokenCount_ACU, normalizeChatCompletionsEndpoint_ACU,
-  formatChronicleIndexForLlmRecall_ACU,
+  formatChronicleIndexForLlmRecall_ACU, extractChronicleCodeMapping_ACU, runHybridAlgoRecall_ACU,
   resolveOpenAiBenchmarkConfigFromEnv_ACU,
   type LlmChatMessage_ACU, type LlmRecallInvokeResponse_ACU,
 } from '../../../scripts/benchmark-hybrid-vs-llm.ts';
@@ -256,18 +257,19 @@ async function references(sample: TianqiFloor_ACU[], mode: string) {
   if (mode !== 'pilot' && !existsSync(pathFor(pilotId))) throw Error('先单楼试跑');
   type Matches = ReturnType<typeof parseGradedMatches>;
   const results: NonNullable<Awaited<ReturnType<typeof run>>>[] = [], failed: number[] = [];
-  let consistent = 0, observed = 0, intersection = 0, total = 0;
-  const observe = (ok: boolean) => { observed++; if (ok) consistent++; };
+  let consistent = 0, observed = 0, conflict = 0, intersection = 0, total = 0;
+  const observe = (ok: boolean, normalized: boolean) => { observed++; if (ok) consistent++; if (normalized) conflict++; };
   const content = await ask(pilotId, jobs[0].messages, budget);
   let pilot: Matches;
   try {
     pilot = parseGradedMatches(content, jobs[0].valid, 20, observe);
     if (!content.trim().endsWith('</recall>')) throw Error('单楼试跑输出未闭合');
   } finally {
-    console.log('pilot', jobs[0].floor, { consistent, observed });
+    console.log('pilot', jobs[0].floor, { consistent, observed, conflict });
   }
   if (mode === 'pilot') return;
   let stopped = '';
+  const invalidFloors = new Set<number>();
   async function run({ floor, valid, messages }: typeof jobs[number]) {
     const runs: Matches[] = [];
     let retries = 0;
@@ -287,6 +289,7 @@ async function references(sample: TianqiFloor_ACU[], mode: string) {
             continue;
           }
           console.log(id, (err as Error).message);
+          invalidFloors.add(floor);
           return null;
         }
       }
@@ -310,18 +313,92 @@ async function references(sample: TianqiFloor_ACU[], mode: string) {
   while (pos < jobs.length) {
     const group = jobs.slice(pos, pos + (pos ? Math.min(config?.concurrency ?? 1, 8) : 1));
     const completed = await Promise.all(group.map(run));
-    if (stopped) throw Error(stopped);
-    completed.forEach((r, i) => { if (r) results.push(r); else failed.push(group[i].floor); });
+    completed.forEach((r, i) => {
+      if (r) results.push(r);
+      else if (invalidFloors.has(group[i].floor)) failed.push(group[i].floor);
+    });
     pos += group.length;
-    console.log({ pos, failed, intersection, total, consistent, observed, requests, tokens });
-    if (failed.length > pos * 0.2) throw Error('失败楼层超过20%，停止');
+    console.log(JSON.stringify({ pos, failed, intersection, total, consistent, observed, conflict, requests, tokens }));
+    if (stopped || failed.length > pos * 0.2) {
+      save('references-partial', { results, failed, intersection, total, consistent, observed, conflict, stopped });
+      throw Error(stopped || '失败楼层超过20%，停止');
+    }
   }
-  save('references', { results, failed, intersection, total, consistent, observed });
+  save('references', { results, failed, intersection, total, consistent, observed, conflict });
+}
+
+type Association = { code: string; grade: '实' | '弱' | '补位'; type: string; reason: string };
+interface Reference { floor: number; common: Association[] }
+function rank(item: TianqiFloor_ACU) {
+  const { rowIdToCode } = extractChronicleCodeMapping_ACU(item.$5);
+  const result = runHybridAlgoRecall_ACU({ tableData: item.$5, currentInput: item.$8,
+    recentTurns: [{ role: 'assistant', text: item.$7 }], config: { resultCount: 20 } });
+  return { top: result.rankedRowIds.map(id => rowIdToCode.get(id)!), fixed: result.recentFixedRowIds.map(id => rowIdToCode.get(id)!) };
+}
+
+const ratio = (n: number, d: number) => d ? +(n / d).toFixed(5) : null;
+function baseline() {
+  const groups: Record<number, string> = read('groups');
+  const refs: Reference[] = read(process.argv.includes('--partial') ? 'references-partial' : 'references').results;
+  const reference = new Map(refs.map(r => [r.floor, r.common]));
+  const gain = { 实: 2, 弱: 1, 补位: 0 };
+  function dcg(values: number[]) { return values.reduce((n, v, i) => n + v / Math.log2(i + 2), 0); }
+  const scores = ['sample', 'sample-tagged'].map(id => {
+    const items: TianqiFloor_ACU[] = read(id);
+    const ranked = items.filter(item => reference.has(item.floor)).map(item => ({ floor: item.floor, ...rank(item) }));
+    function measure(group: string, byType = false) {
+      let real = 0, realHit = 0, relevant = 0, relevantHit = 0, count = 0, hits = 0, fixed = 0;
+      let ndcg = 0, graded = 0, floors = 0;
+      for (const { floor, top, fixed: recent } of ranked) {
+        const common = reference.get(floor);
+        if (!common || (!byType && group !== '全部' && groups[floor] !== group)) continue;
+        const matches = common.filter(a => !byType || a.type === group);
+        if (!matches.length) continue;
+        floors++;
+        // 固定窗口另列，既不算打分命中也不计入可竞争的参照集合。
+        const eligible = matches.filter(a => !recent.includes(a.code));
+        fixed += matches.length - eligible.length;
+        const points = new Map(eligible.map(a => [a.code, gain[a.grade]]));
+        for (const [code, value] of points) {
+          count++;
+          const hit = Number(top.includes(code));
+          hits += hit;
+          if (value > 0) { relevant++; relevantHit += hit; }
+          if (value === 2) { real++; realHit += hit; }
+        }
+        const ideal = dcg([...points.values()].sort((a, b) => b - a));
+        if (ideal) { ndcg += dcg(top.map(code => points.get(code) ?? 0)) / ideal; graded++; }
+      }
+      return { group, floors, realRecall: ratio(realHit, real), relevantRecall: ratio(relevantHit, relevant),
+        nDCG: ratio(ndcg, graded), overlap: ratio(hits, count), realHit, real, relevantHit, relevant, hits, count, fixed };
+    }
+    const summary = ['全部', '旧事', '远期', '补足'].map(name => measure(name));
+    const types = [...new Set(refs.flatMap(r => r.common.map(m => m.type)))].map(name => measure(name, true));
+    console.log(id, ranked.length, JSON.stringify({ summary, types }));
+    return { id, summary, types, ranked };
+  });
+  save(process.argv.includes('--partial') ? 'baseline-partial' : 'baseline', scores);
+}
+
+function spotCheck() {
+  const refs: Reference[] = read(process.argv.includes('--partial') ? 'references-partial' : 'references').results;
+  const sample: TianqiFloor_ACU[] = read('sample');
+  const checks = Array.from({ length: 10 }, (_, i) => {
+    const { floor, common } = refs[Math.floor((i + 0.5) * refs.length / 10)];
+    const query = sample.find(s => s.floor === floor)!.$8.slice(0, 42);
+    const real = common.filter(m => m.grade === '实').map(m => `${m.code.slice(2)}:${m.reason}`);
+    const weak = common.filter(m => m.grade === '弱').map(m => m.code.slice(2));
+    return { floor, query, real, weak };
+  });
+  save(process.argv.includes('--partial') ? 'spot-partial' : 'spot', checks);
+  for (const row of checks) console.log(JSON.stringify(row));
 }
 
 if (import.meta.main) {
   try {
-    if (['estimate', 'pilot', 'references'].includes(process.argv[2])) {
+    if (process.argv[2] === 'baseline') baseline();
+    else if (process.argv[2] === 'spot') spotCheck();
+    else if (['estimate', 'pilot', 'references'].includes(process.argv[2])) {
       await references(read('sample'), process.argv[2]);
     } else {
       const batch: Chronicle[] = read('614');
