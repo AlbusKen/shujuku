@@ -364,10 +364,19 @@ type Rankings = Record<number, { top20: string[]; recentFixed: string[]; candida
 type CoreRow = { code: string; reason: string; surface: boolean };
 type Judgment = { floor: number; core: CoreRow[]; secondary: string[] };
 
+function rankSample(sample: TianqiFloor_ACU[]): Rankings {
+  const rankings: Rankings = {};
+  for (const item of sample) {
+    // 20 个名额包含固定行，竞争入选不足 20 时不从候选中补位。
+    const { top, fixed, candidates } = rank(item, true);
+    rankings[item.floor] = { top20: top.slice(0, 20), recentFixed: fixed, candidates };
+  }
+  return rankings;
+}
+
 function exportPackets() {
   const sample: TianqiFloor_ACU[] = read('sample');
   const groups: Record<number, string> = read('groups');
-  const text: Rankings = {};
   mkdirSync(new URL('packets/', judge), { recursive: true });
   for (const item of sample) {
     const { floor, $5, $7, $8 } = item;
@@ -375,11 +384,10 @@ function exportPackets() {
     const packet = [`# ${floor} 楼 · ${groups[floor]}`, '## 当前用户输入', $8, '## 最近一条 AI 输出', $7,
       '## 纪要表', rows.join('\n')].join('\n\n');
     writeFileSync(new URL(`packets/floor-${floor}.md`, judge), packet + '\n');
-    // 20 个名额包含固定行，竞争入选不足 20 时不从候选中补位。
-    const { top, fixed, candidates } = rank(item, true);
-    text[floor] = { top20: top.slice(0, 20), recentFixed: fixed, candidates };
   }
-  writeFileSync(rankingsFile, JSON.stringify({ text }, null, 2));
+  const text = rankSample(sample);
+  const tagged = existsSync(pathFor('sample-tagged')) ? rankSample(read('sample-tagged')) : undefined;
+  writeFileSync(rankingsFile, JSON.stringify({ text, tagged }, null, 2));
   console.log('盲评包', sample.length, '楼');
 }
 
@@ -679,7 +687,6 @@ if (import.meta.main) {
       else if (process.argv[2] === 'increment') await review(batch, true);
       else if (process.argv[2] === 'strict') await review(batch, true, true);
       else if (['fill', 'fill-first'].includes(process.argv[2])) {
-        if (!existsSync(pathFor('gold'))) throw Error('先完成全量审校');
         await fill(batch, process.argv[2] === 'fill-first');
       } else throw Error('未知阶段');
     }
