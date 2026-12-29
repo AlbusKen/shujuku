@@ -102,27 +102,28 @@ type Command = { kind: Kind; name: string } & (
   | { op: '删除' | '结线' }
 );
 
-function parseCommand(line: string, dictionary: Dictionary): Command | null {
+function parseCommand(line: string, dictionary: Dictionary): Command | string {
   // 指令没有命名空间：同名实体和线索不能凭猜测改写。
   const pair = /^(合并|改名)\s+([^>]+?)\s*>\s*([^>]+)$/.exec(line);
   const alias = /^删别名\s+(.+?)\s*[:：]\s*(.+)$/.exec(line);
   const category = /^改类\s+(.+?)\s*\[([^\[\]]+)\]$/.exec(line);
   const single = /^(删除|结线)\s+(.+)$/.exec(line);
   const name = pair?.[2] ?? alias?.[1] ?? category?.[1] ?? single?.[2];
-  if (!name) return null;
+  if (!name) return '指令格式无效';
   const kinds = dictionary.kinds.get(name);
-  if (kinds?.size !== 1) return null;
+  if (kinds?.size !== 1) return kinds ? '源名歧义' : '源不在词典';
   const [kind] = kinds;
   if (pair) {
     const to = pair[3].trim();
-    if (name === to || !to || /[|;；,，、#=()[\]]/.test(to)) return null;
+    if (name === to) return '源目标同名';
+    if (!to || /[|;；,，、#=()[\]]/.test(to)) return '目标格式无效';
     const target = dictionary.kinds.get(to);
     if (pair[1] === '合并') {
-      if (target?.size !== 1 || !target.has(kind)) return null;
+      if (target?.size !== 1 || !target.has(kind)) return target ? '目标歧义或跨类' : '合并目标不在词典';
       return { kind, name, op: '合并', to };
     }
     // 新名字是定义，不是对既有条目的引用；已有目标须显式合并。
-    return target ? null : { kind, name, op: '改名', to };
+    return target ? '改名目标已存在' : { kind, name, op: '改名', to };
   }
   if (alias && kind === 'E' && dictionary.aliases.get(name)?.has(alias[2])) {
     return { kind, name, op: '删别名', value: alias[2] };
@@ -132,7 +133,7 @@ function parseCommand(line: string, dictionary: Dictionary): Command | null {
   }
   if (single?.[1] === '删除') return { kind, name, op: '删除' };
   if (single?.[1] === '结线' && kind === 'L') return { kind, name, op: '结线' };
-  return null;
+  return alias ? '非实体或别名不存在' : '类别或指令类型不匹配';
 }
 
 function changeEntity(tag: ReviewTag, from: string, to?: string, category?: string) {
@@ -204,7 +205,7 @@ export function maintainReviewDictionary(rows: readonly ReviewRow[], input: stri
   const sources = new Map<string, string>();
   for (const line of lines) {
     const command = parseCommand(line, dictionary);
-    if (!command) { reject?.(line, '指令格式或词典引用无效'); continue; }
+    if (typeof command === 'string') { reject?.(line, command); continue; }
     if (commands.has(command.name)) { reject?.(line, '重复源'); continue; }
     if (command.op === '改名') {
       if (newNames.has(command.to)) { reject?.(line, '重名'); continue; }
