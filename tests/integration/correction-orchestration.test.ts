@@ -24,7 +24,10 @@ const host = vi.hoisted(() => ({ chat: [] as any[], id: 'correction-orchestratio
 vi.mock('../../src/service/ai/prompt-builder', async original => ({
   ...(await original<typeof import('../../src/service/ai/prompt-builder')>()),
   callCustomOpenAI_ACU: host.respond,
-  prepareAIInput_ACU: async (chat: any[]) => ({ floors: chat.map(m => Number(m.mes)), messages: [{ role: 'user', content: '填表' }] }),
+  prepareAIInput_ACU: async (chat: any[], _mode: string, _keys: string[], options: any) => ({
+    floors: chat.map(m => Number(m.mes)), messages: [{ role: 'user', content: '填表' }],
+    rows: structuredClone(options.tableData?.sheet_a?.content),
+  }),
 }));
 vi.mock('../../src/shared/host-api', async original => ({
   ...(await original<typeof import('../../src/shared/host-api')>()),
@@ -349,6 +352,26 @@ describe.each(['native', 'sqlite'] as const)('更正与重填编排 %s', mode =>
     else await template({ sheet_a: sheet('A', true), sheet_b: sheet('B') });
     advance(22);
     expect((await refill(3)).content[0]).toEqual(['row_id', '名称', '备注']);
+  });
+  it('重填最近三楼含普通完整存档：预检收敛旧存档后，提示和冷读保留范围前的行', async () => {
+    await seed(4, 8);
+    host.chat[7].TavernDB_ACU_IsolatedData = structuredClone(host.chat[3].TavernDB_ACU_IsolatedData);
+    const latest = frame(8).checkpoint;
+    latest.data.sheet_a.content.push(['3', '范围内作废']);
+    latest.data.sheet_b.content.push(['3', '旁表保留']);
+    write();
+    await cold();
+    runtime.settings_ACU.manualUpdateContextDepth = 3;
+    runtime.settings_ACU.manualUpdateBatchSize = 3;
+    host.respond.mockResolvedValue(insert('sheet_a', ['重填']));
+    const result = await manual(true);
+    expect(result.success, result.error).toBe(true);
+    expect(host.respond.mock.calls[0][0].rows).toEqual([['row_id', '名称'], ['1', '原值'], ['2', '保留']]);
+    const after = await cold();
+    expect(values(after.sheet_a)).toEqual(['原值', '保留', '重填']);
+    expect(values(after.sheet_b)).toEqual(['原值', '保留', '旁表保留']);
+    expect(frame(4).checkpoint).toBeUndefined();
+    expect(host.chat[3].TavernDB_ACU_IsolatedData[''].recoveryBackup.recoveryKind).toBe('redundant_full_checkpoint_convergence');
   });
   it.each(['模板', '编辑器'])('重填起点是当前表格存档，保留范围前数据与同层%s结构', async source => {
     await seed();
