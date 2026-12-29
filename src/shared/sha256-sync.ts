@@ -114,3 +114,40 @@ export function sha256Base64UrlSync_ACU(text: string): string {
         .replace(/\//g, '_')
         .replace(/=+$/g, '');
 }
+
+const LEGACY_FALLBACK_HASH_MAX_VALUE_ACU = 0x80000000;
+
+/**
+ * 历史遗留简易 32 位哈希（原非安全上下文下 sha256Text_ACU 的旧 fallback 实现）。
+ * 仅供存量 `fallback-*` 索引的只读校验与安全 GC 回收使用，禁止用于新写入。
+ */
+export function legacyFallbackHashText_ACU(text: string): string {
+    let hash = 0;
+    for (let index = 0; index < text.length; index += 1) {
+        hash = ((hash << 5) - hash) + text.charCodeAt(index);
+        hash |= 0;
+    }
+    return `fallback-${Math.abs(hash)}`;
+}
+
+/** 严格匹配旧算法可能产出的 `fallback-<0..2147483648>` 格式，避免伪造前缀绕过 SHA-256 校验。 */
+export function isLegacyFallbackHash_ACU(expectedHash: string): boolean {
+    const match = /^fallback-(0|[1-9]\d{0,9})$/.exec(String(expectedHash || ''));
+    return !!match && Number(match[1]) <= LEGACY_FALLBACK_HASH_MAX_VALUE_ACU;
+}
+
+/**
+ * 按预期哈希选择校验算法（只读兼容）：
+ * - 历史 `fallback-<0..2147483648>`：仅用旧简易算法复算比对（供存量读取与安全 GC 回收）；
+ * - 其余情况（含所有 64 位 SHA-256 十六进制）：统一走调用方提供的 `sha256Hasher`。
+ */
+export async function computeLegacyCompatibleHash_ACU(
+    text: string,
+    expectedHash: string,
+    sha256Hasher: (value: string) => Promise<string>,
+): Promise<string> {
+    if (isLegacyFallbackHash_ACU(expectedHash)) {
+        return legacyFallbackHashText_ACU(text);
+    }
+    return sha256Hasher(text);
+}

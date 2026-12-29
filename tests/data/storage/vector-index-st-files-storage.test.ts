@@ -12,9 +12,19 @@ import {
   isVectorIndexContentPackPathV2_ACU,
   registerVectorIndexFiles_ACU,
   resolveVectorIndexRegistryFileScope_ACU,
+  sha256Text_ACU,
   VECTOR_INDEX_SCOPE_FINGERPRINT_LENGTH_ACU,
 } from '../../../src/data/storage/vector-index-st-files-storage';
-import { sha256Base64UrlSync_ACU, sha256HexSync_ACU } from '../../../src/shared/sha256-sync';
+import {
+  isLegacyFallbackHash_ACU,
+  legacyFallbackHashText_ACU,
+  sha256Base64UrlSync_ACU,
+  sha256HexSync_ACU,
+} from '../../../src/shared/sha256-sync';
+import {
+  clearSummaryVectorMirrorPackCache_ACU,
+  loadSummaryVectorMirrorManifest_ACU,
+} from '../../../src/service/vector/summary-vector-mirror-storage';
 
 import { buildVectorIndexSnapshotWriteGeneration_ACU } from '../../../src/service/vector/summary-vector-index-storage-service';
 
@@ -187,6 +197,100 @@ describe('scope 指纹（SHA-256 base64url）', () => {
       expect(sha256HexSync_ACU(sample)).toBe(expected);
     }
     expect(sha256HexSync_ACU('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  });
+
+  it('sha256Text_ACU 在 Web Crypto 不可用时回退纯 JS SHA-256，与安全上下文逐字节一致', async () => {
+    const samples = ['', 'abc', '中文纪要内容', 'x'.repeat(55), 'y'.repeat(56), 'z'.repeat(64), 'w'.repeat(1000)];
+    const expectedList = await Promise.all(samples.map((sample) => sha256Text_ACU(sample)));
+
+    for (const fakeCrypto of [undefined, {}, { subtle: {} }]) {
+      vi.stubGlobal('crypto', fakeCrypto);
+      for (let i = 0; i < samples.length; i += 1) {
+        const actual = await sha256Text_ACU(samples[i]);
+        expect(actual).toBe(expectedList[i]);
+        expect(actual).toMatch(/^[0-9a-f]{64}$/);
+        expect(actual).not.toContain('fallback-');
+      }
+    }
+  });
+
+  it('sha256Text_ACU 在 Web Crypto 可用时优先调用原生 subtle.digest', async () => {
+    const digestSpy = vi.fn(async () => new Uint8Array(32).buffer);
+    vi.stubGlobal('crypto', { subtle: { digest: digestSpy } });
+
+    const actual = await sha256Text_ACU('abc');
+    expect(digestSpy).toHaveBeenCalledTimes(1);
+    expect(actual).toBe('0'.repeat(64));
+  });
+
+  it('loadSummaryVectorMirrorManifest_ACU 在安全上下文与非安全上下文间可互通读取，并只读兼容合法旧 fallback hash', async () => {
+    const payload = {
+      schema: 'summary_vector_mirror_manifest' as const,
+      version: 1,
+      sourceTableKey: 'sheet_summary',
+      rows: [{ rowId: '1', chunks: [{ packHash: 'p1', chunkIndex: 0 }] }],
+    };
+    const serialized = JSON.stringify(payload);
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    })));
+
+    // 1. 安全上下文生成 hash → 非安全上下文（无 crypto.subtle）读取
+    clearSummaryVectorMirrorPackCache_ACU();
+    const secureHash = await sha256Text_ACU(serialized);
+    vi.stubGlobal('crypto', undefined);
+    const loadedInsecure = await loadSummaryVectorMirrorManifest_ACU({
+      manifestHash: secureHash,
+      path: `TavernDB_ACU_vector_v2vcp_scope_${secureHash}`,
+      byteLength: serialized.length,
+    });
+    expect(loadedInsecure).toEqual(payload);
+
+    // 2. 非安全上下文生成 hash → 安全上下文读取
+    clearSummaryVectorMirrorPackCache_ACU();
+    const insecureHash = await sha256Text_ACU(serialized);
+    expect(insecureHash).toBe(secureHash);
+    vi.unstubAllGlobals();
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    })));
+    const loadedSecure = await loadSummaryVectorMirrorManifest_ACU({
+      manifestHash: insecureHash,
+      path: `TavernDB_ACU_vector_v2vcp_scope_${insecureHash}`,
+      byteLength: serialized.length,
+    });
+    expect(loadedSecure).toEqual(payload);
+
+    // 3. 合法旧 fallback-* manifestHash：内容严格匹配旧算法时可只读兼容读取
+    clearSummaryVectorMirrorPackCache_ACU();
+    const legacyHash = legacyFallbackHashText_ACU(serialized);
+    expect(isLegacyFallbackHash_ACU(legacyHash)).toBe(true);
+    const loadedLegacy = await loadSummaryVectorMirrorManifest_ACU({
+      manifestHash: legacyHash,
+      path: `TavernDB_ACU_vector_v2vcp_scope_${legacyHash}`,
+      byteLength: serialized.length,
+    });
+    expect(loadedLegacy).toEqual(payload);
+
+    // 4. 内容不匹配的合法格式 fallback-*、非法前缀 fallback-abc、越界数值 fallback-9999999999 一律拒绝
+    for (const invalidHash of ['fallback-123456', 'fallback-abc', 'fallback-01', 'fallback-2147483649']) {
+      clearSummaryVectorMirrorPackCache_ACU();
+      const loadedInvalid = await loadSummaryVectorMirrorManifest_ACU({
+        manifestHash: invalidHash,
+        path: `TavernDB_ACU_vector_v2vcp_scope_${invalidHash}`,
+        byteLength: serialized.length,
+      });
+      expect(loadedInvalid).toBeNull();
+    }
+    expect(isLegacyFallbackHash_ACU('fallback-2147483648')).toBe(true);
+    expect(isLegacyFallbackHash_ACU('fallback-0')).toBe(true);
+    expect(isLegacyFallbackHash_ACU('fallback-2147483649')).toBe(false);
+    expect(isLegacyFallbackHash_ACU('fallback-01')).toBe(false);
+    expect(isLegacyFallbackHash_ACU('fallback-abc')).toBe(false);
   });
 
   it('指纹定长 43、字母表 [A-Za-z0-9_-]、确定性、对 canonical 归一稳定', () => {

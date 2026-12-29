@@ -15,6 +15,7 @@ import {
     sha256Text_ACU,
     uploadVectorIndexJsonFile_ACU,
 } from '../../data/storage/vector-index-st-files-storage';
+import { computeLegacyCompatibleHash_ACU } from '../../shared/sha256-sync';
 import { normalizeSummaryVectorIndexScope_ACU } from '../../shared/summary-vector-index-scope';
 import type { SummaryVectorManifestRef_ACU, SummaryVectorPackRef_ACU } from '../table/storage-frame-v2-types';
 import {
@@ -357,12 +358,13 @@ export async function loadSummaryVectorMirrorManifest_ACU(
     if (!loaded.ok || !loaded.data) return null;
     if (loaded.data.schema !== 'summary_vector_mirror_manifest' || !Array.isArray(loaded.data.rows)) return null;
     if (ref.manifestHash) {
-        const actualHash = await sha256Text_ACU(JSON.stringify({
+        const payloadJson = JSON.stringify({
             schema: loaded.data.schema,
             version: loaded.data.version,
             sourceTableKey: loaded.data.sourceTableKey,
             rows: loaded.data.rows,
-        }));
+        });
+        const actualHash = await computeLegacyCompatibleHash_ACU(payloadJson, ref.manifestHash, sha256Text_ACU);
         if (actualHash !== ref.manifestHash) return null;
         mirrorManifestCache_ACU.set(cacheKey, loaded.data);
         while (mirrorManifestCache_ACU.size > MIRROR_MANIFEST_CACHE_MAX_ENTRIES_ACU) {
