@@ -28,34 +28,32 @@ export class ReferenceStop extends Error {}
 
 export function parseGradedMatches(reply: string, validCodes: ReadonlySet<string>, topK = HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
   observe?: (consistent: boolean, conflict: boolean) => void) {
-  for (const section of ['all_am', 'match', 'recall']) {
-    const parts = reply.split(`<${section}>`);
-    const body = (parts[1] ?? '').split(`</${section}>`)[0];
-    const codes = body.match(section === 'all_am' ? /AM\d+/g : /^\s*AM\d+(?=\s*\|)/gm)?.map(s => s.trim()) ?? [];
-    if (parts.length > 2 || new Set(codes).size < codes.length) throw new ReferenceStop(`${section} 重复生成`);
-  }
   const block = /<match>([\s\S]*?)<\/match>/.exec(reply);
   if (!block) throw new Error('缺少完整 match');
+  if (reply.split('<match>').length !== 2) throw Error('多个 match 段');
+  const seen = new Set<string>();
   const selected = new Map<string, { type: string; rawType: string; grade: '实' | '弱' | '补位'; reason: string }>();
-  let invalid = false;
+  let invalid = '';
   for (const line of block[1].split(/\r?\n/)) {
     if (!line.trim()) continue;
     const fields = line.split('|').map(value => value.trim());
     const [code, type, , , , reason, grade] = fields;
     const validGrade = grade === '实' || grade === '弱' || grade === '补位';
     const consistent = validGrade && (type === '补位召回') === (grade === '补位');
-    if (selected.has(code)) throw new ReferenceStop(`重复编码 ${code}`);
+    if (seen.has(code)) throw new ReferenceStop(`重复编码 ${code}`);
+    if (/^AM\d+$/.test(code)) seen.add(code);
     if (fields.length !== 7 || fields.some(field => !field) || !validCodes.has(code) ||
         !/^(因果链|人物关系|共同经历|物品线索|矛盾挑战|情感主题|地点延续|补位召回)$/.test(type) ||
         !validGrade || (!consistent && type === '补位召回')) {
       observe?.(consistent, false);
-      invalid = true;
+      invalid ||= !validCodes.has(code) ? '编码非法' : fields.length !== 7 ? '字段数不符' : !validGrade ? '缺档位或非法档位'
+        : !consistent ? '反向冲突' : '字段或类型无效';
       continue;
     }
     observe?.(consistent, !consistent);
     selected.set(code, { type: grade === '补位' ? '补位召回' : type, rawType: type, grade, reason });
   }
-  if (invalid) throw new Error('match 编码、类型或档位无效');
+  if (invalid) throw new Error(invalid);
   if (selected.size !== Math.min(validCodes.size, topK)) throw new Error('match 条数不符');
   return selected;
 }

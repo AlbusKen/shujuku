@@ -1,6 +1,6 @@
 /** Node 26: 先用 tianqi-replay.ts 生成数据，再依次执行：
  * node tests/fixtures/hybrid-algo-recall/tianqi-eval.ts <review|fill-first|fill|increment|estimate|pilot|references> [--live]
- * 离线：baseline 或 spot，可加 --partial 仅统计停损前成功配对的样本。
+ * 离线：baseline 或 spot，可加 --partial 仅统计停损前成功配对的样本。5.8 用 learn，收紧审校用 strict。
  * 默认只读已冻结回复。--live 仅补齐缺失回复；不把请求、错误正文或请求头写入检查点。
  */
 import { createHash } from 'node:crypto';
@@ -64,7 +64,7 @@ async function streamChat(messages: LlmChatMessage_ACU[], maxTokens: number): Pr
 
 async function ask(id: string, messages: LlmChatMessage_ACU[], maxTokens: number) {
   function checked(reply: LlmRecallInvokeResponse_ACU) {
-    if (id.startsWith('ref-') && (reply.completionTokens ?? 0) >= maxTokens) throw new ReferenceStop(`${id} 达到输出上限`);
+    if (/^(ref|strict)-/.test(id) && (reply.completionTokens ?? 0) >= maxTokens) throw new ReferenceStop(`${id} 达到输出上限`);
     return reply.content;
   }
   const fingerprint = createHash('sha256').update(JSON.stringify(messages)).digest('hex');
@@ -130,24 +130,28 @@ function suspectedSplits(dict: ReturnType<typeof buildReviewDictionary>) {
   return [...owners].filter(([, names]) => names.length > 1);
 }
 
-async function review(all: Chronicle[], incremental = false) {
+async function review(all: Chronicle[], incremental = false, strict = false) {
   const fillTags: Record<string, string> = incremental ? read('fill') : {};
   const rows: ReviewRow[] = [];
   const step = incremental ? 20 : all.length;
   for (let i = 0; i < all.length; i += step) {
     const batch = all.slice(i, i + step);
-    const id = incremental ? `increment-${i + 1}` : 'review';
+    const id = incremental ? `${strict ? 'strict' : 'increment'}-${i + 1}` : 'review';
     const current = batch.map<ReviewRow>(({ code }) => ({ code, tag: parseFillTag(fillTags[code] ?? '') }));
     rows.push(...current);
     const dictionary = buildReviewDictionary(rows);
     const messages = reviewMessages(batch, all.slice(Math.max(i - 3, 0), i), dictionary);
+    if (strict) messages[0].content += `\n维护段以下要求优先：每批最多8条指令，无指令只写无并立即结束。禁止重复、禁止源目标同名、禁止枚举词典。只有确凿证据才合并或改名，否则不发。格式必须为“合并 A > B | 证据: 原文片段”或“改名 A > B | 证据: 原文片段”。证据必须从同一行纪要正文连续照抄，片段中须同时原样出现A与B并明确两者同一，例如SCP-3000（巨鳗）。严禁合并职称与具体人物、同类但不同个体的怪物或称谓、组织与其下属小队。`;
     console.log(id, batch.length, 'estimated input tokens', estimateMessagesTokenCount_ACU(messages));
     const content = await ask(id, messages, incremental ? budget : 32768);
-    const stats = applyReview(content, batch, current, rows, dictionary.known);
+    const stats = applyReview(content, batch, current, rows, dictionary.known,
+      strict ? all.slice(0, rows.length).map(r => r.body) : undefined);
     save(`${id}-stats`, stats);
     if (incremental) save(`${id}-evidence`, evidenceFor(stats.commands, stats.rejections, all.slice(0, rows.length)));
     console.log(id, stats.accepted, stats.drops, stats.counts, stats.entities, stats.clues);
     // 标签可解析不代表维护可用：检测整段退化为重复指令的情形，不能继续污染下批。
+    if (strict && (stats.commands.length > 8 || new Set(stats.commands).size !== stats.commands.length ||
+      (content.match(/^AM\d+\s/gm)?.length ?? 0) > batch.length)) throw Error(`${id}: 重复或超限，停止`);
     if (stats.commands.length > 20 && new Set(stats.commands).size * 2 < stats.commands.length) {
       throw Error(`${id}: 维护指令过半重复，停止`);
     }
@@ -177,13 +181,13 @@ function evidenceFor(commands: string[], rejections: { line: string; reason: str
   const decisions = commands.slice().reverse().map(line => refused.get(line)?.pop() ?? '接受').reverse();
   return commands.flatMap((line, i) => {
     if (!/^(合并|改名)/.test(line)) return [];
-    const [a, b] = line.slice(2).split('>').map(s => s.trim());
+    const [a, b] = line.slice(2).split('|')[0].split('>').map(s => s.trim());
     return [{ index: i + 1, line, decision: decisions[i],
       source: a && b ? excerpt(a, b) : '指令残缺', target: a && b ? excerpt(b, a) : '指令残缺' }];
   });
 }
 
-function applyReview(content: string, batch: Chronicle[], current: ReviewRow[], rows: ReviewRow[], known: Set<string>) {
+function applyReview(content: string, batch: Chronicle[], current: ReviewRow[], rows: ReviewRow[], known: Set<string>, bodies?: string[]) {
   const [labels, maintenance] = content.split('【维护】');
   const tags = codedLines(labels);
   const drops: Record<string, number> = {};
@@ -200,7 +204,7 @@ function applyReview(content: string, batch: Chronicle[], current: ReviewRow[], 
   }
   const commands = (maintenance ?? '').split(/\r?\n/).map(l => l.trim()).filter(l => l && l !== '无');
   const rejections: { line: string; reason: string }[] = [];
-  const counts = maintainReviewDictionary(rows, commands.join('\n'), (line, reason) => rejections.push({ line, reason }));
+  const counts = maintainReviewDictionary(rows, commands.join('\n'), (line, reason) => rejections.push({ line, reason }), bodies);
   const result = buildReviewDictionary(rows);
   return { accepted, kept, drops, counts, rejections, commands, maintenancePresent: !!maintenance?.trim(), splits: suspectedSplits(result),
     entities: result.entities.size, clues: result.clues.size, anchors: result.anchors.size, dictionaryChars: result.text.length };
@@ -263,37 +267,49 @@ async function references(sample: TianqiFloor_ACU[], mode: string) {
   let pilot: Matches;
   try {
     pilot = parseGradedMatches(content, jobs[0].valid, 20, observe);
-    if (!content.trim().endsWith('</recall>')) throw Error('单楼试跑输出未闭合');
+
   } finally {
     console.log('pilot', jobs[0].floor, { consistent, observed, conflict });
   }
   if (mode === 'pilot') return;
+  const attempts = [{ id: pilotId, reason: '', consistent, observed, conflict }];
   let stopped = '';
   const invalidFloors = new Set<number>();
   async function run({ floor, valid, messages }: typeof jobs[number]) {
     const runs: Matches[] = [];
-    let retries = 0;
     for (const round of [1, 2]) {
-      const id = `ref-${floor}-${round}`;
-      if (id === pilotId) { runs.push(pilot); continue; }
-      while (true) {
+      const base = `ref-${floor}-${round}`;
+      if (base === pilotId) { runs.push(pilot); continue; }
+      for (let retry = 0; retry <= 3; retry++) {
         if (stopped) return null;
+        const id = retry ? `${base}-retry${retry}` : base;
+        const stat = { id, reason: '', consistent: 0, observed: 0, conflict: 0 };
+        attempts.push(stat);
         try {
           const content = await ask(id, messages, budget);
-          runs.push(parseGradedMatches(content, valid, 20, observe));
+          runs.push(parseGradedMatches(content, valid, 20, (ok, normalized) => {
+            stat.observed++;
+            if (ok) stat.consistent++;
+            if (normalized) stat.conflict++;
+          }));
+          consistent += stat.consistent;
+          observed += stat.observed;
+          conflict += stat.conflict;
           break;
         } catch (err) {
+          stat.reason = (err as Error).message;
           if (err instanceof ReferenceStop) stopped = `${id}: ${err.message}`;
-          if ((err as Error).cause === 429 && retries < 3) {
-            await delay(1000 * 2 ** retries++);
+          console.log(id, stat.reason);
+          if (!stopped && retry < 3 && (existsSync(pathFor(id)) || (err as Error).cause === 429)) {
+            if ((err as Error).cause === 429) await delay(1000 * 2 ** retry);
             continue;
           }
-          console.log(id, (err as Error).message);
           invalidFloors.add(floor);
-          return null;
+          break;
         }
       }
     }
+    if (runs.length !== 2) return null;
     const [a, b] = runs;
     const grades = ['补位', '弱', '实'];
     const common = [...a].flatMap(([code, first]) => {
@@ -320,11 +336,11 @@ async function references(sample: TianqiFloor_ACU[], mode: string) {
     pos += group.length;
     console.log(JSON.stringify({ pos, failed, intersection, total, consistent, observed, conflict, requests, tokens }));
     if (stopped || failed.length > pos * 0.2) {
-      save('references-partial', { results, failed, intersection, total, consistent, observed, conflict, stopped });
+      save('references-partial', { results, failed, intersection, total, consistent, observed, conflict, stopped, attempts });
       throw Error(stopped || '失败楼层超过20%，停止');
     }
   }
-  save('references', { results, failed, intersection, total, consistent, observed, conflict });
+  save('references', { results, failed, intersection, total, consistent, observed, conflict, attempts });
 }
 
 type Association = { code: string; grade: '实' | '弱' | '补位'; type: string; reason: string };
@@ -345,7 +361,7 @@ function baseline() {
   function dcg(values: number[]) { return values.reduce((n, v, i) => n + v / Math.log2(i + 2), 0); }
   const scores = ['sample', 'sample-tagged'].map(id => {
     const items: TianqiFloor_ACU[] = read(id);
-    const ranked = items.filter(item => reference.has(item.floor)).map(item => ({ floor: item.floor, ...rank(item) }));
+    const ranked = items.map(item => ({ floor: item.floor, ...rank(item) }));
     function measure(group: string, byType = false) {
       let real = 0, realHit = 0, relevant = 0, relevantHit = 0, count = 0, hits = 0, fixed = 0;
       let ndcg = 0, graded = 0, floors = 0;
@@ -383,15 +399,170 @@ function baseline() {
 function spotCheck() {
   const refs: Reference[] = read(process.argv.includes('--partial') ? 'references-partial' : 'references').results;
   const sample: TianqiFloor_ACU[] = read('sample');
-  const checks = Array.from({ length: 10 }, (_, i) => {
-    const { floor, common } = refs[Math.floor((i + 0.5) * refs.length / 10)];
+  const groups: Record<number, string> = read('groups');
+  const chosen = ['旧事', '远期', '补足'].flatMap(group => {
+    const pool = refs.filter(r => groups[r.floor] === group);
+    const n = Math.min(pool.length, group === '旧事' ? 4 : 3);
+    return Array.from({ length: n }, (_, i) => pool[Math.floor((i + 0.5) * pool.length / n)]);
+  });
+  const checks = [...chosen, ...refs.filter(r => !chosen.includes(r))].slice(0, 10).map(({ floor, common }) => {
     const query = sample.find(s => s.floor === floor)!.$8.slice(0, 42);
     const real = common.filter(m => m.grade === '实').map(m => `${m.code.slice(2)}:${m.reason}`);
     const weak = common.filter(m => m.grade === '弱').map(m => m.code.slice(2));
-    return { floor, query, real, weak };
+    return { floor, group: groups[floor], query, real, weak };
   });
   save(process.argv.includes('--partial') ? 'spot-partial' : 'spot', checks);
   for (const row of checks) console.log(JSON.stringify(row));
+}
+
+// 5.8：只在前 K 行训练；后 20 行只读正文和模拟填表，预测后才与标准对照。
+function learn(batch: Chronicle[]) {
+  const gold = (read('gold') as { tag: string }[]).map((r, i) => parseReviewTag(r.tag, batch[i].body)!);
+  const fill: Record<string, string> = read('fill');
+  const samples: TianqiFloor_ACU[] = read('sample-tagged');
+  const refs: Reference[] = read('references').results;
+  const grams = (text: string) => new Set(Array.from(text.matchAll(/(?=([\p{Script=Han}A-Za-z0-9]{2}))/gu), m => m[1]));
+  const predictions = [20, 40, 60].map(k => {
+    const train = batch.slice(0, k);
+    const dict = buildReviewDictionary(train.map(({ code }, i) => ({ code, tag: gold[i] })));
+    const names = [...dict.entities.keys()];
+    const words = train.map(({ body }) => grams(body));
+    const df = new Map<string, number>();
+    for (const set of words) for (const w of set) df.set(w, (df.get(w) ?? 0) + 1);
+    const context = (body: string) => names.filter(n => body.includes(n));
+    const contexts = train.map(r => context(r.body));
+    const profiles = names.map(n => {
+      const entry = dict.entities.get(n)!;
+      const others = new Set(contexts.flatMap((list, i) => entry.codes.has(train[i].code) ? list : []));
+      others.delete(n);
+      return { n, others, forms: [n, ...entry.terms] };
+    });
+    function affinity(term: string, profile: typeof profiles[number], nearby: string[]) {
+      const lexical = Math.max(0, ...profile.forms.filter(s => s !== term).map(s => {
+        const chars = [...new Set(term)];
+        return chars.filter(c => s.includes(c)).length / Math.max(chars.length, new Set(s).size);
+      }));
+      return lexical * nearby.filter(n => profile.others.has(n)).length / Math.max(1, nearby.length);
+    }
+    const examples = train.flatMap((_, i) => gold[i].entities.flatMap(e => [e.canonical, ...e.aliases].flatMap(term =>
+      profiles.map(p => ({ score: affinity(term, p, contexts[i]), yes: term !== e.canonical && p.n === e.canonical }))
+        .filter((x, j) => x.score > 0 && term !== profiles[j].n))));
+    // 训练集中没有可学习的字面重叠正例时采用保守阈值。
+    let cutoff = 0.35, best = 0;
+    for (let i = 1; i <= 20; i++) {
+      const selected = examples.filter(x => x.score >= i / 20);
+      const f = 2 * selected.filter(x => x.yes).length / (selected.length + examples.filter(x => x.yes).length || 1);
+      if (f > best) { best = f; cutoff = i / 20; }
+    }
+    const corpus = train.map(r => r.body).join('\n');
+    const ends = new Set(names.map(n => n.at(-1)));
+    function features(s: string) {
+      const occurrences = corpus.split(s);
+      const left = new Set(occurrences.slice(0, -1).map(v => v.at(-1)));
+      const right = new Set(occurrences.slice(1).map(v => v[0]));
+      const cohesion = [...grams(s)].every(g => (df.get(g) ?? 0) <= occurrences.length);
+      return [s.length, ends.has(s.at(-1)), /[A-Z0-9]/.test(s), cohesion, left.size > 1, right.size > 1,
+        ['《','“','「'].some(q => left.has(q)), /[的了和与是]/.test(s), occurrences.length > 1].map((f, i) => `${i}:${f}`);
+    }
+    const negatives = new Set<string>();
+    for (const { body } of train) for (const match of body.matchAll(/(?=([\p{Script=Han}A-Za-z0-9]{2,6}))/gu)) {
+      const w = match[1].slice(0, 2 + match.index! % 5);
+      if (df.get(w.slice(0, 2)) === 1 && !dict.known.has(w)) negatives.add(w);
+    }
+    const models = [names, [...negatives]].map(list => {
+      const counts = new Map<string, number>();
+      for (const w of list) for (const f of features(w)) counts.set(f, (counts.get(f) ?? 0) + 1);
+      return (fs: string[]) => fs.reduce((v, f) => v + Math.log(((counts.get(f) ?? 0) + 1) / (list.length + 2)), 0);
+    });
+    const lines = [...dict.clues].map(([name, entry]) => {
+      const weighted = new Map<string, number>();
+      words.forEach((ws, i) => {
+        if (!entry.codes.has(train[i].code)) return;
+        for (const w of ws) weighted.set(w, (weighted.get(w) ?? 0) + 1 / df.get(w)!);
+      });
+      return { name, terms: [name, ...entry.terms], weighted };
+    });
+    function predict(body: string, raw: string) {
+      const tag = parseFillTag(raw);
+      const nearby = context(body);
+      const alias = new Map<string, string>(), novel = new Set<string>(), clues = new Set<string>();
+        const candidates = tag?.entities.flatMap(e => [e.canonical, ...e.aliases]) ?? [...grams(body)];
+      for (const p of profiles) for (const alias of p.forms.slice(1)) if (body.includes(alias)) candidates.push(alias);
+      for (const term of new Set(candidates)) {
+        if (dict.entities.has(term) || !body.includes(term)) continue;
+        const exact = profiles.filter(p => p.forms.includes(term));
+        const matches = profiles.map(p => ({ name: p.n, score: affinity(term, p, nearby) })).sort((a,b) => b.score - a.score);
+        if (exact.length === 1) alias.set(term, exact[0].n);
+        else if (matches[0].score >= cutoff && matches[0].score > matches[1].score) alias.set(term, matches[0].name);
+        else {
+          const fs = features(term);
+          if (models[0](fs) > models[1](fs)) novel.add(term);
+        }
+      }
+      const text = body + '\n' + [...(tag?.clues.keys() ?? [])].join(',');
+      const ws = grams(text);
+      for (const line of lines) {
+        let score = 0;
+        for (const w of ws) score += line.weighted.get(w) ?? 0;
+        if (score >= 4 || line.terms.some(t => t.length > 1 && text.includes(t))) clues.add(line.name);
+      }
+      return { alias, novel, clues };
+    }
+    const tallies = ['别名', '新实体', '续线'].map(task => ({ task, hit: 0, predicted: 0, expected: 0 }));
+    function compare(i: number, predicted: Set<string>, truth: Set<string>) {
+      const t = tallies[i];
+      t.hit += [...predicted].filter(x => truth.has(x)).length;
+      t.predicted += predicted.size;
+      t.expected += truth.size;
+    }
+    const held = batch.slice(k, k + 20).map(({ body, code }, j) => {
+      const p = predict(body, fill[code]);
+      const g = gold[k + j];
+      compare(0, new Set([...p.alias].map(([a,n]) => `${a}>${n}`)), new Set(g.entities.flatMap(e =>
+        dict.entities.has(e.canonical) ? e.aliases.map(a => `${a}>${e.canonical}`) : [])));
+      compare(1, p.novel, new Set(g.entities.map(e => e.canonical).filter(n => !dict.known.has(n))));
+      compare(2, p.clues, new Set([...g.clues.keys()].filter(n => dict.clues.has(n))));
+      return p;
+    });
+    // 在真实查询的历史快照上投影成产品可读的四段标签，不将扩展字段送进自由词通道。
+    let floors = 0, total = 0, rawHits = 0, processedHits = 0;
+    for (const item of samples) {
+      const content = item.$5.sheet_ji_yao_biao.content;
+      const size = content.length - 1;
+      if (size <= k || size > k + 20) continue;
+      const ref = refs.find(r => r.floor === item.floor);
+      if (!ref) continue;
+      function run(processed: boolean) {
+        const copy = structuredClone(item);
+        copy.$5.sheet_ji_yao_biao.content.slice(1).forEach((row, i) => {
+          if (batch[i].body !== row[3]) return;
+          if (i < k) {
+            const g = gold[i];
+            row[6] = `实体:${g.entities.map(e => e.canonical + (e.aliases.length ? `(${e.aliases.join(',')})` : '')).join(',')} | 重要度:${g.salience} | 伏笔:${[...g.clues.keys()].filter(c => dict.clues.get(c)?.state !== '收').join(',')}`;
+          } else if (processed) {
+            const p = held[i-k];
+            const old = parseFillTag(row[6]);
+            const entities = new Set([...(old?.entities.map(e => e.canonical).filter(n => dict.entities.has(n)) ?? []), ...p.novel,
+              ...[...p.alias].map(([a,n]) => `${n}(${a})`)]);
+            row[6] = `实体:${[...entities].join(',')} | 概念:${old?.concepts.join(',') ?? ''} | 重要度:${old?.salience ?? ''} | 伏笔:${[...new Set([...(old?.clues.keys() ?? []), ...p.clues])].join(',')}`;
+          }
+        });
+        return rank(copy);
+      }
+      const raw = run(false), processed = run(true);
+      const latest = new Set(content.slice(-20).map(row => row[5]));
+      floors++;
+      for (const a of ref.common) if (a.grade !== '补位' && latest.has(a.code) && !raw.fixed.includes(a.code)) {
+        total++;
+        if (raw.top.includes(a.code)) rawHits++;
+        if (processed.top.includes(a.code)) processedHits++;
+      }
+    }
+    return { k, cutoff, tasks: tallies.map(t => ({ ...t, precision: ratio(t.hit,t.predicted), recall: ratio(t.hit,t.expected) })),
+      floors, total, rawHits, processedHits, before: ratio(rawHits,total), after: ratio(processedHits,total) };
+  });
+  save('learning', predictions);
+  for (const row of predictions) console.log(JSON.stringify(row));
 }
 
 if (import.meta.main) {
@@ -404,7 +575,9 @@ if (import.meta.main) {
       const batch: Chronicle[] = read('614');
       if (batch.length !== 85) throw Error('614 快照不完整');
       if (process.argv[2] === 'review') await review(batch);
+      else if (process.argv[2] === 'learn') learn(batch);
       else if (process.argv[2] === 'increment') await review(batch, true);
+      else if (process.argv[2] === 'strict') await review(batch, true, true);
       else if (['fill', 'fill-first'].includes(process.argv[2])) {
         if (!existsSync(pathFor('gold'))) throw Error('先完成全量审校');
         await fill(batch, process.argv[2] === 'fill-first');

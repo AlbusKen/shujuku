@@ -7,6 +7,15 @@ const full = '实体:青铜钥匙(那把旧钥匙,铜钥匙)[物品][主],林婉
 const story = '老板娘拿那把旧钥匙（铜钥匙），试图打开第七号仓库的地下室铁门。';
 
 describe('阶段 0：档位冲突只向下归一', () => {
+  it('只读 match，忽略未闭合且重复的 recall，拒绝 match 重号或超过指定条数', () => {
+    const row = 'AM0001 | 因果链 | diff_min=NA | unknown | 记不清时间 | 旧事 | 实';
+    const codes = new Set(['AM0001', 'AM0002']);
+    const parse = (text: string) => parseGradedMatches(`<match>${text}</match><recall>AM0001 | 1m\nAM0001 | 1m`, codes, 1);
+    expect(parse(row).size).toBe(1);
+    expect(() => parse(`${row}\n${row}`)).toThrow('重复编码');
+    expect(() => parse(`${row}\n${row.replace('0001', '0002')}`)).toThrow('条数');
+    expect(() => parse(row.slice(0, -4))).toThrow();
+  });
   const line = (type: string, grade: string) => `<match>AM0001 | ${type} | diff_min=NA | unknown | 记不清时间 | 旧址 | ${grade}</match>`;
   it('具体关联标为补位时，按零收益的补位档统计，保留原始类型', () => {
     let conflict = 0;
@@ -21,6 +30,17 @@ describe('阶段 0：档位冲突只向下归一', () => {
 });
 
 describe('阶段 0：扩展格式及快速填表', () => {
+  it('收紧审校：合并和改名都须同一行连续原文同时包含双方，维护上限为八条', () => {
+    const rows = [{ code: 'AM0001', tag: parseFillTag('实体:巨鳗,SCP-3000,克拉肯,甲') }];
+    const reasons: string[] = [];
+    const lines = ['合并 巨鳗 > SCP-3000 | 证据: SCP-3000（巨鳗）',
+      '合并 克拉肯 > SCP-3000 | 证据: 克拉肯', '改名 甲 > 乙 | 证据: 甲乙', ...Array(6).fill('删除 不存在')];
+    expect(maintainReviewDictionary(rows, lines.join('\n'), (_, reason) => reasons.push(reason),
+      ['关于SCP-3000（巨鳗）的报告', '克拉肯', '甲', '乙'])).toEqual({ accepted: 1, rejected: 8 });
+    expect(reasons.slice(0, 2)).toEqual(['同一性证据不足', '同一性证据不足']);
+    expect(reasons.at(-1)).toBe('超过维护上限');
+  });
+
   it('在解析处按原因计数，超限按条数而非字段计', () => {
     const counts: Record<string, number> = {};
     const themes = Array.from({ length: REVIEW_SECTION_LIMIT + 2 }, (_, i) => `词${i}`);

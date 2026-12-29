@@ -195,16 +195,33 @@ function apply(command: Command, tags: ReviewTag[], dictionary: Dictionary) {
 }
 
 /** 先在原词典上判定整批指令，再原位改写行。每个源只保留首条有效指令；环上所有边都拒绝。 */
+export function hasIdentityEvidence(a: string, b: string, evidence: string, bodies: readonly string[]) {
+  return !!a && !!b && evidence.includes(a) && evidence.includes(b) && bodies.some(body => body.includes(evidence));
+}
+
 export function maintainReviewDictionary(rows: readonly ReviewRow[], input: string,
   reject?: (line: string, reason: string) => void,
+  strictBodies?: readonly string[],
 ) {
   const dictionary = buildReviewDictionary(rows);
   const commands = new Map<string, Command>();
   const lines = input.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const newNames = new Set<string>();
   const sources = new Map<string, string>();
-  for (const line of lines) {
-    const command = parseCommand(line, dictionary);
+  for (const [i, line] of lines.entries()) {
+    let instruction = line;
+    if (strictBodies) {
+      if (i >= 8) { reject?.(line, '超过维护上限'); continue; }
+      if (/^(合并|改名)/.test(line)) {
+        const pair = /^(合并|改名)\s+([^>|]+?)\s*>\s*([^>|]+?)\s*\|\s*证据[:：]\s*(.+)$/.exec(line);
+        if (!pair || !hasIdentityEvidence(pair[2], pair[3], pair[4], strictBodies)) {
+          reject?.(line, '同一性证据不足');
+          continue;
+        }
+        instruction = `${pair[1]} ${pair[2]} > ${pair[3]}`;
+      }
+    }
+    const command = parseCommand(instruction, dictionary);
     if (typeof command === 'string') { reject?.(line, command); continue; }
     if (commands.has(command.name)) { reject?.(line, '重复源'); continue; }
     if (command.op === '改名') {
