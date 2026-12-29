@@ -4980,7 +4980,8 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                 }
             }
             const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
-            if (archive && changed && root) {
+            // 普通完整存档也可能覆盖重填范围前的行；仅重填会话复用范围前回放，不改变按表删除。
+            if (changed && root && (archive || (session && root.kind === 'full'))) {
                 let preRangeReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> | null = null;
                 let preRangeReplayFailed = false;
                 if (rangeStart > 0) {
