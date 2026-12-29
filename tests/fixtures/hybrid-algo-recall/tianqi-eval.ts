@@ -1,10 +1,11 @@
 /** Node 26: 先用 tianqi-replay.ts 生成数据，再依次执行：
  * node tests/fixtures/hybrid-algo-recall/tianqi-eval.ts <review|fill-first|fill|increment|estimate|pilot|references> [--live]
  * 离线：baseline 或 spot，可加 --partial 仅统计停损前成功配对的样本。5.8 用 learn，收紧审校用 strict。
+ * 离线盲评：packets 导出评审包和独立排序；将 core-*.json 数组放入 judge/ 后执行 core，结果见 judge/scores.json。
  * 默认只读已冻结回复。--live 仅补齐缺失回复；不把请求、错误正文或请求头写入检查点。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import {
   estimateMessagesTokenCount_ACU, normalizeChatCompletionsEndpoint_ACU,
   formatChronicleIndexForLlmRecall_ACU, extractChronicleCodeMapping_ACU, runHybridAlgoRecall_ACU,
@@ -345,14 +346,111 @@ async function references(sample: TianqiFloor_ACU[], mode: string) {
 
 type Association = { code: string; grade: '实' | '弱' | '补位'; type: string; reason: string };
 interface Reference { floor: number; common: Association[] }
-function rank(item: TianqiFloor_ACU) {
+function rank(item: TianqiFloor_ACU, includeCandidates = false) {
   const { rowIdToCode } = extractChronicleCodeMapping_ACU(item.$5);
   const result = runHybridAlgoRecall_ACU({ tableData: item.$5, currentInput: item.$8,
     recentTurns: [{ role: 'assistant', text: item.$7 }], config: { resultCount: 20 } });
-  return { top: result.rankedRowIds.map(id => rowIdToCode.get(id)!), fixed: result.recentFixedRowIds.map(id => rowIdToCode.get(id)!) };
+  return {
+    top: result.rankedRowIds.map(id => rowIdToCode.get(id)!),
+    fixed: result.recentFixedRowIds.map(id => rowIdToCode.get(id)!),
+    candidates: includeCandidates ? result.candidates.map(c => rowIdToCode.get(c.rowId)!) : undefined,
+  };
 }
 
 const ratio = (n: number, d: number) => d ? +(n / d).toFixed(5) : null;
+const judge = new URL('judge/', tmp);
+const rankingsFile = new URL('algo-rankings.json', judge);
+type Rankings = Record<number, { top20: string[]; recentFixed: string[]; candidates?: string[] }>;
+type CoreRow = { code: string; reason: string; surface: boolean };
+type Judgment = { floor: number; core: CoreRow[]; secondary: string[] };
+
+function exportPackets() {
+  const sample: TianqiFloor_ACU[] = read('sample');
+  const groups: Record<number, string> = read('groups');
+  const text: Rankings = {};
+  mkdirSync(new URL('packets/', judge), { recursive: true });
+  for (const item of sample) {
+    const { floor, $5, $7, $8 } = item;
+    const rows = $5.sheet_ji_yao_biao.content.slice(1).map(r => [r[5], r[1], r[2], r[3]].join(' | '));
+    const packet = [`# ${floor} 楼 · ${groups[floor]}`, '## 当前用户输入', $8, '## 最近一条 AI 输出', $7,
+      '## 纪要表', rows.join('\n')].join('\n\n');
+    writeFileSync(new URL(`packets/floor-${floor}.md`, judge), packet + '\n');
+    // 20 个名额包含固定行，竞争入选不足 20 时不从候选中补位。
+    const { top, fixed, candidates } = rank(item, true);
+    text[floor] = { top20: top.slice(0, 20), recentFixed: fixed, candidates };
+  }
+  writeFileSync(rankingsFile, JSON.stringify({ text }, null, 2));
+  console.log('盲评包', sample.length, '楼');
+}
+
+function scoreCore(reviews: Judgment[], rankings: Rankings, groups: Record<number, string>) {
+  const recentFixed: { floor: number; code: string; reason: string }[] = [];
+  const misses: { floor: number; code: string; reason: string; rank: number | '>20' }[] = [];
+  const rows = reviews.flatMap(({ floor, core }) => {
+    if (!rankings[floor] || !groups[floor]) throw Error(`${floor} 楼缺少排序或分组`);
+    const { top20, recentFixed: fixed, candidates } = rankings[floor];
+    return core.flatMap(({ code, reason, surface }, index) => {
+      if (fixed.includes(code)) {
+        recentFixed.push({ floor, code, reason });
+        return [];
+      }
+      // 命中与 MRR 看实际入选顺序，漏召才查完整打分排序（与 MMR 入选顺序不同）。
+      const position = top20.indexOf(code) + 1;
+      if (!position) {
+        const rank = (candidates?.indexOf(code) ?? -1) + 1;
+        misses.push({ floor, code, reason, rank: rank || '>20' });
+      }
+      return [{ floor, surface, first: index === 0, position: position || Infinity }];
+    });
+  });
+
+  function measure(subset: typeof rows) {
+    const floors = new Map<number, number[]>();
+    for (const { floor, position } of subset) {
+      const positions = floors.get(floor) ?? [];
+      positions.push(position);
+      floors.set(floor, positions);
+    }
+    const positions = [...floors.values()];
+    const hit = (k: number) => ratio(subset.filter(r => r.position <= k).length, subset.length);
+    // 首要纪要只认评审原始 core[0]；若被固定或不属本组，不以其他行递补。
+    const first = subset.filter(r => r.first);
+    return {
+      rows: subset.length, floors: floors.size, top5: hit(5), top10: hit(10), top20: hit(20),
+      mrr: ratio(positions.reduce((sum, p) => sum + 1 / Math.min(...p), 0), floors.size),
+      allTop20: ratio(positions.filter(p => Math.max(...p) <= 20).length, floors.size),
+      firstFloors: first.length, firstTop20: ratio(first.filter(r => r.position <= 20).length, first.length),
+    };
+  }
+  function breakdown(subset: typeof rows) {
+    return { overall: measure(subset), groups: Object.fromEntries(['旧事', '远期', '补足'].map(group =>
+      [group, measure(subset.filter(row => groups[row.floor] === group))])) };
+  }
+  return { ...breakdown(rows), surface: {
+    字面线索: breakdown(rows.filter(r => r.surface)), 需要推理: breakdown(rows.filter(r => !r.surface)),
+  }, recentFixed, misses };
+}
+
+function core() {
+  const files = readdirSync(judge).filter(name => /^core-.*\.json$/.test(name)).sort();
+  const reviews: Judgment[] = files.flatMap(name => JSON.parse(readFileSync(new URL(name, judge), 'utf8')));
+  if (!reviews.length) throw Error('judge/core-*.json 中没有评审记录');
+  const seen = new Set<number>();
+  for (const { floor, core } of reviews) {
+    if (seen.has(floor)) throw Error(`${floor} 楼重复评审`);
+    seen.add(floor);
+    if (new Set(core.map(r => r.code)).size !== core.length || core.some(r => typeof r.surface !== 'boolean')) {
+      throw Error(`${floor} 楼核心纪要编码重复或 surface 不是布尔值`);
+    }
+  }
+  const groups: Record<number, string> = read('groups');
+  const rankings: Record<string, Rankings> = JSON.parse(readFileSync(rankingsFile, 'utf8'));
+  const scores = Object.fromEntries(Object.entries(rankings).map(([name, group]) =>
+    [name, scoreCore(reviews, group, groups)]));
+  writeFileSync(new URL('scores.json', judge), JSON.stringify(scores, null, 2));
+  for (const [name, score] of Object.entries(scores)) console.log(name, score.overall);
+}
+
 function baseline() {
   const groups: Record<number, string> = read('groups');
   const refs: Reference[] = read(process.argv.includes('--partial') ? 'references-partial' : 'references').results;
@@ -567,7 +665,9 @@ function learn(batch: Chronicle[]) {
 
 if (import.meta.main) {
   try {
-    if (process.argv[2] === 'baseline') baseline();
+    if (process.argv[2] === 'packets') exportPackets();
+    else if (process.argv[2] === 'core') core();
+    else if (process.argv[2] === 'baseline') baseline();
     else if (process.argv[2] === 'spot') spotCheck();
     else if (['estimate', 'pilot', 'references'].includes(process.argv[2])) {
       await references(read('sample'), process.argv[2]);
