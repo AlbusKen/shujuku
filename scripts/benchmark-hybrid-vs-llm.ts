@@ -1,15 +1,10 @@
-import {
-  clearConfidencePoolCache_ACU,
-  clearScorerCorpusCache_ACU,
-  extractTableCorpus_ACU,
-  runHybridAlgoRecall_ACU,
-  type HybridAlgoQueryTurn_ACU,
-} from '../src/service/hybrid-algo-recall';
+import { registerHooks } from 'node:module';
+import type { HybridAlgoQueryTurn_ACU } from '../src/service/hybrid-algo-recall/index.ts';
 import {
   clearBm25CorpusCache_ACU,
   sparseSearchBm25_ACU,
   type SummaryHybridCandidate_ACU,
-} from '../src/service/vector/summary-vector-hybrid-retrieval';
+} from '../src/service/vector/summary-vector-hybrid-retrieval.ts';
 import {
   DEFAULT_PLOT_PROMPT_GROUP_ACU,
   DEFAULT_TIME_RECALL_PLOT_PRESET_ACU,
@@ -17,24 +12,53 @@ import {
 import {
   HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
   isHybridAlgoRecallTagColumn_ACU,
-} from '../src/shared/models/hybrid-algo-mode-model';
-
-export const DEFAULT_BENCHMARK_TOP_K_ACU = HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU;
+} from '../src/shared/models/hybrid-algo-mode-model.ts';
 import {
   buildFantasyMysteryDataset_ACU,
   buildWastelandDataset_ACU,
-} from '../tests/fixtures/hybrid-algo-recall/benchmark-datasets';
-import { buildV3ReprocessedDataset_ACU } from '../tests/fixtures/hybrid-algo-recall/v3-tag-reprocessor';
-import {
-  buildAllComparisonQueryCases_ACU,
-  type ComparisonQueryCase_ACU,
-  type ComparisonQuerySuite_ACU,
-} from '../tests/fixtures/hybrid-algo-recall/stress-queries';
+} from '../tests/fixtures/hybrid-algo-recall/benchmark-datasets.ts';
+import type {
+  ComparisonQueryCase_ACU,
+  ComparisonQuerySuite_ACU,
+} from '../tests/fixtures/hybrid-algo-recall/stress-queries.ts';
 import {
   buildSimulatedWorldbookLore_ACU,
   type WorldbookDatasetKind_ACU,
   type WorldbookLoreBuildResult_ACU,
-} from '../tests/fixtures/hybrid-algo-recall/worldbook-lore-fixture';
+} from '../tests/fixtures/hybrid-algo-recall/worldbook-lore-fixture.ts';
+
+// Node 原生 ESM 不补 .ts / index.ts；仅在加载这两个目录的传递依赖期间补齐。
+async function loadBenchmarkModules_ACU() {
+  const roots = ['../src/service/hybrid-algo-recall/', '../tests/fixtures/hybrid-algo-recall/']
+    .map(path => new URL(path, import.meta.url).href);
+  const hook = registerHooks({
+    resolve(id, context, next) {
+      if (id.startsWith('.') && !/\.\w+$/.test(id) && roots.some(root => context.parentURL?.startsWith(root))) {
+        id += id.endsWith('/hybrid-algo-recall') ? '/index.ts' : '.ts';
+      }
+      return next(id, context);
+    },
+  });
+  try {
+    return await Promise.all([
+      import('../src/service/hybrid-algo-recall/index.ts'),
+      import('../tests/fixtures/hybrid-algo-recall/v3-tag-reprocessor.ts'),
+      import('../tests/fixtures/hybrid-algo-recall/stress-queries.ts'),
+    ]);
+  } finally {
+    hook.deregister();
+  }
+}
+
+const [
+  { clearConfidencePoolCache_ACU, clearScorerCorpusCache_ACU, extractTableCorpus_ACU, runHybridAlgoRecall_ACU },
+  { buildV3ReprocessedDataset_ACU },
+  { buildAllComparisonQueryCases_ACU },
+] = await loadBenchmarkModules_ACU();
+
+export { runHybridAlgoRecall_ACU };
+
+export const DEFAULT_BENCHMARK_TOP_K_ACU = HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU;
 
 // ============================================================================
 // 类型定义
@@ -2828,7 +2852,11 @@ function isDirectCliInvocation_ACU(): boolean {
 
 if (isDirectCliInvocation_ACU()) {
   try {
-    await runCliBenchmark_ACU();
+    if (getRuntimeProcess_ACU()?.argv?.includes('--help')) {
+      console.log(buildEnvSetupGuide_ACU());
+    } else {
+      await runCliBenchmark_ACU();
+    }
   } catch (err) {
     console.error('[LLM Benchmark] 执行失败:', err);
     const proc = getRuntimeProcess_ACU();
