@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { formatTag, parseFillTag, parseReviewTag, REVIEW_SECTION_LIMIT } from './review-tags.ts';
 import { buildReviewDictionary, maintainReviewDictionary, type ReviewRow } from './review-dictionary.ts';
 
-const full = '实体:青铜钥匙(那把旧钥匙,铜钥匙)[物品][主],林婉(老板娘)[人物][次] | 锚点:地下室铁门,第七号仓库 | 线索:钥匙之谜#进,黑市交易#开 | 线索词:钥匙之谜=铜锁,开锁,地下室,黑市交易=暗号 | 状态:林婉=重伤,青铜钥匙=遗失 | 主题:背叛,信任危机 | 重要度:high | 校:2';
+const full = '实体:青铜钥匙(那把旧钥匙,铜钥匙)[物品][主],林婉(老板娘)[人物][次] | 锚点:地下室铁门,第七号仓库 | 剧情线:钥匙之谜#进,黑市交易#开 | 线词:钥匙之谜=铜锁,开锁,地下室,黑市交易=暗号 | 状态:林婉=重伤,青铜钥匙=遗失 | 母题:背叛,信任危机 | 重要度:high | 校:2';
 const story = '老板娘拿那把旧钥匙（铜钥匙），试图打开第七号仓库的地下室铁门。';
 
 describe('阶段 0：扩展格式及快速填表', () => {
-  it('解析八段、括号内的多个别名和多条线索词并可按原格式写回', () => {
+  it('解析八段、括号内的多个别名和多条线词并可按原格式写回', () => {
     const tag = parseReviewTag(full, story)!;
     expect(tag.entities[0]).toEqual({ canonical: '青铜钥匙', category: '物品', aliases: ['那把旧钥匙', '铜钥匙'], role: 'focal' });
     expect(tag.entities[1].role).toBe('secondary');
@@ -18,23 +18,36 @@ describe('阶段 0：扩展格式及快速填表', () => {
   });
 
   it('保留正文或词典中的规范名/别名；丢弃无证据实体、非原文锚点和非法状态', () => {
-    const tag = parseReviewTag('实体:甲[人物],乙(甲乙)[人物],丙[人物],丁(旧丁)[人物],错[人物] | 锚点:原文,原 文 | 线索:谜#开,坏#结,旧#收,无状态 | 校:2',
+    const tag = parseReviewTag('实体:甲[人物],乙(甲乙)[人物],丙[人物],丁(旧丁)[人物],错[人物] | 锚点:原文,原 文 | 剧情线:谜#开,坏#结,旧#收,无状态 | 校:2',
       '甲乙原文', new Set(['丙', '旧丁']))!;
     expect(tag.entities.map(e => e.canonical)).toEqual(['甲', '乙', '丙', '丁']);
     expect(tag.anchors).toEqual(['原文']);
     expect([...tag.clues]).toEqual([['谜', '开'], ['旧', '收']]);
   });
 
-  it.each(['校:2', '无效', '锚点:捏造 | 校:2', '线索:旧案#停 | 校:2', '实体:无名[人] | 校:2',
+  it.each(['校:2', '无效', '锚点:捏造 | 校:2', '剧情线:旧案#停 | 校:2', '实体:无名[人] | 校:2',
     '重要度:高', '重要度:高 | 校:1', '重要度:高;校:2', '重要度:高；校:2', '重要度:高\n校:2'])('整行失败不打校：%s', raw => {
     expect(parseReviewTag(raw, story)).toBeNull();
   });
 
   it('各段分别限量，单个线索的词也不可绕过上限', () => {
     const names = Array.from({ length: REVIEW_SECTION_LIMIT + 3 }, (_, i) => `词${i}`);
-    const tag = parseReviewTag(`实体:${names.map(n => `${n}[人]`)} | 线索:${names.map(n => `${n}#开`)} | 锚点:${names} | 主题:${names} | 状态:${names.map(n => `${n}=在`)} | 线索词:甲=${names} | 校:2`, names.join())!;
+    const tag = parseReviewTag(`实体:${names.map(n => `${n}[人]`)} | 剧情线:${names.map(n => `${n}#开`)} | 锚点:${names} | 母题:${names} | 状态:${names.map(n => `${n}=在`)} | 线词:甲=${names} | 校:2`, names.join())!;
     for (const count of [tag.entities.length, tag.clues.size, tag.anchors.length, tag.themes.length,
       tag.states.size, tag.keywords.get('甲')!.length]) expect(count).toBe(REVIEW_SECTION_LIMIT);
+  });
+
+  it('历史线索和主题仍按产品伏笔及概念读，不按审校剧情线、母题读', () => {
+    const tag = parseFillTag('线索:旧案 | 主题:信任 | 伏笔:失物 | 剧情线:新案#收 | 线词:新案=门锁')!;
+    expect([...tag.clues]).toEqual([['新案', '收'], ['旧案', undefined], ['失物', undefined]]);
+    expect(tag.concepts).toEqual(['信任']);
+    expect(tag.themes).toEqual([]);
+    expect(tag.keywords.get('新案')).toEqual(['门锁']);
+    expect(parseFillTag(formatTag(tag))).toEqual(tag);
+  });
+
+  it('旧键不能冒充审校扩展字段', () => {
+    expect(parseReviewTag('线索:旧案#开 | 线索词:旧案=钥匙 | 主题:信任 | 校:2', story)).toBeNull();
   });
 
   it('填表四段兼容产品解析器，空伏笔不是线索', () => {
@@ -51,7 +64,7 @@ describe('阶段 0：扩展格式及快速填表', () => {
 
 function rows(): ReviewRow[] {
   return [
-    { code: 'AM0012', tag: parseReviewTag('实体:青铜钥匙(那把旧钥匙)[物品] | 状态:青铜钥匙=持有 | 锚点:铜锁 | 线索:钥匙之谜#开 | 线索词:钥匙之谜=铜锁,开锁 | 校:2', '铜锁旁是那把旧钥匙') },
+    { code: 'AM0012', tag: parseReviewTag('实体:青铜钥匙(那把旧钥匙)[物品] | 状态:青铜钥匙=持有 | 锚点:铜锁 | 剧情线:钥匙之谜#开 | 线词:钥匙之谜=铜锁,开锁 | 校:2', '铜锁旁是那把旧钥匙') },
     { code: 'AM0071', tag: parseReviewTag(full, story) },
     { code: 'AM0072', tag: parseFillTag('实体:林婉(老板娘),旧钥匙 | 概念:旧案 | 伏笔:钥匙之谜'), prediction: parseFillTag('实体:临时实体')! },
   ];
@@ -62,7 +75,7 @@ describe('全量审校视图', () => {
     const dictionary = buildReviewDictionary(rows());
     const text = dictionary.text.split('\n');
     expect(text).toContain('E 青铜钥匙 [物品] 别名:那把旧钥匙,铜钥匙 | 2行 AM0012~AM0071 | 状态:遗失');
-    expect(text).toContain('L 钥匙之谜 #进 | 线索词:铜锁,开锁,地下室 | 2行 AM0012~AM0071');
+    expect(text).toContain('L 钥匙之谜 #进 | 线词:铜锁,开锁,地下室 | 2行 AM0012~AM0071');
     expect(text.slice(-3)).toEqual(['待审条目', '填表 AM0072 实体:林婉(老板娘),旧钥匙 | 概念:旧案 | 伏笔:钥匙之谜', '预测 AM0072 实体:临时实体']);
     expect(dictionary.anchors.has('铜锁')).toBe(true);
     expect(dictionary.known.has('老板娘')).toBe(true);
@@ -116,7 +129,7 @@ describe('批量词典维护', () => {
     for (const row of data.slice(0, 2)) expect(row.tag!.entities[0].category).toBe('道具');
   });
 
-  it('合并线索同时迁移线索词、同一行保留后期状态，填表伏笔同步更新', () => {
+  it('合并线索同时迁移线词、同一行保留后期状态，填表伏笔同步更新', () => {
     const data = rows();
     maintainReviewDictionary(data, '合并 钥匙之谜 > 黑市交易');
     const dictionary = buildReviewDictionary(data);
@@ -156,7 +169,7 @@ describe('批量词典维护', () => {
     expect(data[2].tag!.entities[1].canonical).toBe('旧钥匙');
   });
 
-  it('删除实体及其状态、线索及其线索词，不删除其他条目', () => {
+  it('删除实体及其状态、线索及其线词，不删除其他条目', () => {
     const data = rows();
     maintainReviewDictionary(data, '删除 青铜钥匙\n删除 钥匙之谜');
     for (const row of data) expect(formatTag(row.tag!)).not.toMatch(/青铜钥匙|钥匙之谜/);

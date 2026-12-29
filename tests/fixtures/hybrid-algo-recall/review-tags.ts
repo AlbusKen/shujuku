@@ -1,7 +1,7 @@
 import { normalizeSalienceLevel_ACU, parseRecallTagText_ACU } from '../../../src/service/hybrid-algo-recall/recall-tag-parser.ts';
 import type { ChronicleSalienceLevel_ACU, ParsedRecallTagEntity_ACU } from '../../../src/service/hybrid-algo-recall/types.ts';
 
-// 5.9 未指定具体数量。仅限制单行的各段，不限制全量词典。
+// 5.9 离线口径：仅限制单行的各段，不限制全量词典。
 export const REVIEW_SECTION_LIMIT = 16;
 export type ReviewEntity = ParsedRecallTagEntity_ACU & { category?: string };
 export type ClueState = '开' | '进' | '收';
@@ -27,8 +27,8 @@ export function parseFillTag(raw: string): ReviewTag | null {
   // 未审行也可能被「改类」或「结线」改写；保留这些字段，但仍不打校标记。
   const fields = readFields(raw);
   const categories = new Map(parseEntities(fields.get('实体') ?? '').map(e => [e.canonical, e.category]));
-  // 产品解析器也把「线索」当作「伏笔」，不能把已结线的「谜#收」再解析成开放线索。
-  const plain = raw.split('|').filter(s => !/^\s*线索词?\s*[:：]/.test(s)).join('|')
+  // 历史「线索」「主题」仍交给产品解析器，分别按伏笔、概念读取。
+  const plain = raw.split('|').filter(s => !/^\s*(?:剧情线|线词)\s*[:：]/.test(s)).join('|')
     .replace(/((?:^|\|)\s*实体\s*[:：])([^|]*)/g, (_, key: string, text: string) =>
       key + text.replace(/\[(?!(?:主|次|辅|核心|背景|focal|secondary)\])[^\]]+\]/gi, ''));
   const { entities, concepts, salience, openHooks } = parseRecallTagText_ACU(plain);
@@ -75,7 +75,7 @@ function readFields(raw: string) {
 }
 
 function readClues(tag: ReviewTag, fields: Map<string, string>) {
-  for (const item of splitList(fields.get('线索') ?? '')) {
+  for (const item of splitList(fields.get('剧情线') ?? '')) {
     const m = /^([^#]+)#(开|进|收)$/.exec(item);
     if (m && m[1].trim()) tag.clues.set(m[1].trim(), m[2] as ClueState);
     if (tag.clues.size === REVIEW_SECTION_LIMIT) break;
@@ -84,7 +84,7 @@ function readClues(tag: ReviewTag, fields: Map<string, string>) {
   // A=词1,词2,B=词3：只有新的等号才切换线索；同段所有词共享上限。
   let current = '';
   let count = 0;
-  for (let word of splitList(fields.get('线索词') ?? '')) {
+  for (let word of splitList(fields.get('线词') ?? '')) {
     const at = word.indexOf('=');
     if (at >= 0) {
       current = word.slice(0, at).trim();
@@ -106,7 +106,7 @@ export function parseReviewTag(raw: string, body: string, known: ReadonlySet<str
   const tag = emptyTag(true);
   tag.entities = parseEntities(fields.get('实体') ?? '', name => body.includes(name) || known.has(name));
   tag.anchors = splitList(fields.get('锚点') ?? '').filter(a => body.includes(a)).slice(0, REVIEW_SECTION_LIMIT);
-  tag.themes = splitList(fields.get('主题') ?? '').slice(0, REVIEW_SECTION_LIMIT);
+  tag.themes = splitList(fields.get('母题') ?? '').slice(0, REVIEW_SECTION_LIMIT);
   tag.salience = normalizeSalienceLevel_ACU(fields.get('重要度'));
   readClues(tag, fields);
   for (const item of splitList(fields.get('状态') ?? '')) {
@@ -131,10 +131,10 @@ export function formatTag(tag: ReviewTag): string {
   }));
   add('概念', tag.concepts);
   add('锚点', tag.anchors);
-  add('线索', [...tag.clues].filter(([, state]) => state).map(([name, state]) => `${name}#${state}`));
-  add('线索词', [...tag.keywords].map(([name, words]) => `${name}=${words.join(',')}`));
+  add('剧情线', [...tag.clues].filter(([, state]) => state).map(([name, state]) => `${name}#${state}`));
+  add('线词', [...tag.keywords].map(([name, words]) => `${name}=${words.join(',')}`));
   add('状态', [...tag.states].map(([name, state]) => `${name}=${state}`));
-  add('主题', tag.themes);
+  add('母题', tag.themes);
   if (tag.salience) fields.push(`重要度:${tag.salience}`);
   add('伏笔', [...tag.clues].filter(([, state]) => !state).map(([name]) => name));
   if (tag.reviewed) fields.push('校:2');

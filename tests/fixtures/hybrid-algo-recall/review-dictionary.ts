@@ -89,7 +89,7 @@ export function buildReviewDictionary(rows: readonly ReviewRow[]) {
   }
   for (const [name, l] of clues) {
     lines.push(`L ${name}${l.state ? ` #${l.state}` : ''}` +
-      (l.terms.size ? ` | 线索词:${[...l.terms].join(',')}` : '') + ` | ${range(l)}`);
+      (l.terms.size ? ` | 线词:${[...l.terms].join(',')}` : '') + ` | ${range(l)}`);
   }
   if (pending.length) lines.push('待审条目', ...pending);
   return { text: lines.join('\n'), known, anchors, kinds, aliases, entities, clues };
