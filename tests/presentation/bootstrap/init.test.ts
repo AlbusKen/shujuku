@@ -2206,14 +2206,18 @@ describe('向量模式宿主普通发送', () => {
     m.api.chat = [];
     m.input = '取消轮';
     m.processBeforeGen.mockImplementationOnce(async () => ({ success: false, reason: 'embedding_failed' }));
-    await m.generationStarted!('normal', {}, false);
-    const request = hostSend(vi.fn());
-    await expect(request).rejects.toMatchObject({ name: 'AbortError' });
-    // 抛错时已记下正文身份；宿主随后开始的新正文不能被这次延迟解锁放开。
-    await m.generationStarted!('normal', {}, false);
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(m.activateSendButtons).not.toHaveBeenCalled();
-    expect(m.stopGeneration).not.toHaveBeenCalled();
+    try {
+      await m.generationStarted!('normal', {}, false);
+      const request = hostSend(vi.fn());
+      await expect(request).rejects.toMatchObject({ name: 'AbortError' });
+      // 抛错时已记下正文身份；宿主随后开始的新正文不能被这次延迟解锁放开。
+      await m.generationStarted!('normal', {}, false);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(m.activateSendButtons).not.toHaveBeenCalled();
+      expect(m.stopGeneration).not.toHaveBeenCalled();
+    } finally {
+      m.gate.activeGenerations.length = 0;
+    }
   });
 
   it('取消后解锁时按序号丢弃被取消生成的上下文，不误删其他在途上下文', async () => {

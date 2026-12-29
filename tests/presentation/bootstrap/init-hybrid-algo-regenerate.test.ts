@@ -99,7 +99,7 @@ vi.mock('../../../src/service/runtime/state-manager', async importOriginal => ({
   shouldProcessSummaryVectorIndexForGeneration_ACU: () => false,
   _set_tempPlotToSave_ACU: vi.fn(),
 }));
-vi.mock('../../../src/service/table/storage-mode', () => ({ isSqliteMode: () => false }));
+vi.mock('../../../src/service/table/storage-mode', () => ({ isSqliteMode: () => false, getCurrentStorageMode: () => 'json' }));
 vi.mock('../../../src/service/zero-layer/ordinary-context', () => ({
   readOrdinaryZeroLayerState_ACU: () => null,
 }));
@@ -188,7 +188,7 @@ vi.mock('../../../src/service/table/native-swipe-table', () => ({
 }));
 
 import { mainInitialize_ACU } from '../../../src/presentation/bootstrap/init';
-import { generationGate_ACU as gate, markUserSendIntent_ACU } from '../../../src/service/runtime/state-manager';
+import { clearUserSendIntent_ACU, generationGate_ACU as gate, markUserSendIntent_ACU } from '../../../src/service/runtime/state-manager';
 import { releaseHostSendLock_ACU } from '../../../src/shared/host-input';
 
 describe('混合算法召回（含决策模型）在删楼回滚与编辑后 regenerate 场景的触发', () => {
@@ -199,7 +199,7 @@ describe('混合算法召回（含决策模型）在删楼回滚与编辑后 reg
     gate.activeGenerations = [];
     gate.generationSeq = 0;
     gate.lastGeneration = null;
-    gate.userSendIntentArmed = false;
+    clearUserSendIntent_ACU();
     m.input = '';
     vi.mocked(releaseHostSendLock_ACU).mockClear();
     m.hybridEnabled = true;
@@ -224,32 +224,63 @@ describe('混合算法召回（含决策模型）在删楼回滚与编辑后 reg
     }
   });
 
-  it.each(['click', 'keydown'])('#109 早退未发 ENDED 后宿主恢复空闲，%s 能再次发送', async kind => {
-    document.body.innerHTML = '<button id="send_but"></button><textarea id="send_textarea"></textarea><button id="mes_stop" style="display:none"></button>';
-    const send = () => kind === 'click'
-      ? document.getElementById('send_but')!.click()
-      : document.getElementById('send_textarea')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    try {
+  describe('宿主停止键尚未显示时的原生发送', () => {
+    beforeEach(() => {
+      document.body.innerHTML = '<button id="send_but"></button><textarea id="send_textarea"></textarea><button id="mes_stop" style="display:none"></button>';
+      return () => document.body.replaceChildren();
+    });
+
+    function send(kind: string) {
+      if (kind === 'click') document.getElementById('send_but')!.click();
+      else document.getElementById('send_textarea')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    }
+
+    it.each([
+      ['A ST 1.18.0 重生成', 'regenerate', 'click', false],
+      ['A ST 1.18.0 继续', 'continue', 'keydown', false],
+      ['A ST 1.18.0 扮演', 'impersonate', 'click', false],
+      ['B ST 1.18.0 空聊天首条消息', 'normal', 'click', true],
+      ['C ST 1.13.5 有消息普通发送', 'normal', 'keydown', false],
+    ] as const)('#109 在途保护 %s：%s 期间被拒绝的 %s 不污染 MVU', async (_, type, kind, emptyChat) => {
+      if (!emptyChat) m.api.chat = [{ is_user: false, mes: 'AI 回复' }];
       const source = m.api.eventSource;
-      send();
-      document.body.classList.add('hideAllSwipeButtons');
+      if (type === 'normal') send(kind);
+      await source.emit('generation_started', type, {}, false);
+      const body = gate.lastGeneration;
+      send(kind);
+      expect.soft(gate.activeGenerations).toEqual([body]);
+      expect.soft(gate.userSendIntentArmed).toBe(false);
+
+      await source.emit('generation_ended', m.api.chat.length);
+      m.input = '下一轮草稿';
       await source.emit('generation_started', 'normal', {}, false);
-      // 宿主尚在处理命令，停止按钮还未出现，不能把第二次点击留给其他生成。
-      send();
+      expect(gate.lastGeneration?.userSendIntent).toBe(false);
+      await source.emit('generation_after_commands', 'normal', {}, false);
+      await source.emit('generate_after_data', {}, false);
+      expect(m.runHybridRecall).not.toHaveBeenCalled();
+    });
+
+    it.each(['click', 'keydown'])('#109 早退未发 ENDED 后宿主恢复空闲，%s 能再次发送', async kind => {
+      const source = m.api.eventSource;
+      send(kind);
+      await source.emit('generation_started', 'normal', {}, false);
+      const stale = gate.lastGeneration;
+      send(kind);
+      expect(gate.activeGenerations).toEqual([stale]);
       expect(gate.userSendIntentArmed).toBe(false);
-      document.body.classList.remove('hideAllSwipeButtons');
-      document.getElementById('mes_stop')!.style.display = 'flex';
-      send();
-      expect(gate.userSendIntentArmed).toBe(false);
-      document.getElementById('mes_stop')!.style.display = 'none';
-      send();
       await source.emit('generation_started', 'normal', {}, false);
       expect(gate.lastGeneration?.userSendIntent).toBe(true);
       expect(gate.activeGenerations).toEqual([gate.lastGeneration]);
-    } finally {
-      document.body.classList.remove('hideAllSwipeButtons');
-      document.body.replaceChildren();
-    }
+    });
+
+    it('#109 待恢复发送在聊天切换后不得交给程序化生成', async () => {
+      const source = m.api.eventSource;
+      await source.emit('generation_started', 'normal', {}, false);
+      send('click');
+      await source.emit('chat_changed', '');
+      await source.emit('generation_started', 'normal', {}, false);
+      expect(gate.lastGeneration?.userSendIntent).toBe(false);
+    });
   });
 
   it('#107 MVU 普通生成时末楼为 AI，非空草稿不能挂起召回或阻断请求', async () => {

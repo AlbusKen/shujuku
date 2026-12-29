@@ -147,8 +147,6 @@ function clearRuntimeForNoActiveChat_ACU(chatFileName: unknown): void {
   generationGate_ACU.lastUserMessageId = null;
   generationGate_ACU.lastUserMessageText = '';
   generationGate_ACU.lastUserMessageAt = 0;
-  generationGate_ACU.lastUserSendIntentAt = 0;
-  generationGate_ACU.userSendIntentArmed = false;
   generationGate_ACU.lastGeneration = null;
   generationGate_ACU.generationSeq = 0;
   generationGate_ACU.activeGenerations = [];
@@ -167,19 +165,10 @@ function installSendIntentCaptureHooks_ACU() {
   try {
     const doc = getHostWindow().document;
     if (!doc || sendIntentDocuments_ACU.has(doc)) return;
-    const captureSend = () => {
-      // sendTextareaMessage 在处理命令前先隐藏 swipe；早退时恢复。仅看停止键会误清准备中的正文。
-      const stop = doc.getElementById('mes_stop');
-      const hostIdle = !!stop && doc.defaultView?.getComputedStyle(stop).display === 'none'
-        && doc.body.dataset.generating !== 'true'
-        && !doc.body.classList.contains('hideAllSwipeButtons')
-        && !isProcessing_Plot_ACU && !isPlotPlanningInFlight_ACU();
-      markUserSendIntent_ACU(hostIdle);
-    };
     // 文档级捕获不依赖发送控件的节点身份，宿主重建控件后仍然有效。
     const onSend = (event: Event): void => {
       const target = event.target as Element | null;
-      if (target?.closest?.('#send_but')) captureSend();
+      if (target?.closest?.('#send_but')) markUserSendIntent_ACU();
     };
     for (const eventType of ['click', 'pointerup', 'touchend']) {
       doc.addEventListener(eventType, onSend, true);
@@ -188,7 +177,7 @@ function installSendIntentCaptureHooks_ACU() {
       const target = event.target as Element | null;
       if (!target?.closest?.('#send_textarea') || event.isComposing || event.shiftKey) return;
       const key = event.key || event.code;
-      if (key === 'Enter' || key === 'NumpadEnter') captureSend();
+      if (key === 'Enter' || key === 'NumpadEnter') markUserSendIntent_ACU();
     }, true);
     sendIntentDocuments_ACU.add(doc);
   } catch (e) {
@@ -392,6 +381,7 @@ export   function mainInitialize_ACU() {
         }, 60_000);
 
         SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.CHAT_CHANGED, async (chatFileName: string) => {
+          clearUserSendIntent_ACU();
           hasHandledChatChanged = true;
           if (startupFallbackTimer !== null) {
             clearTimeout(startupFallbackTimer);

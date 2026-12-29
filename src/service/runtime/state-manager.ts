@@ -105,14 +105,16 @@ export const generationGate_ACU = {
   activeGenerations: [] as GenerationContext_ACU[],
 };
 
-export function markUserSendIntent_ACU(hostIdle = false) {
-  // 仅用于诊断；判定只看 armed 与生成上下文绑定。
+// 仅在已有正文时短暂等待宿主确认这次点击；正常 armed 意图仍不按墙钟过期。
+const SEND_RECOVERY_WINDOW_MS_ACU = 250;
+let pendingSendRecoveryUntil_ACU = 0;
+
+export function markUserSendIntent_ACU() {
   generationGate_ACU.lastUserSendIntentAt = Date.now();
   if (hasActiveContentGeneration_ACU()) {
-    // 停止按钮显示前早退（命令中断、连接失败）不会派发 ENDED。
-    // 只有原生发送入口确认宿主已空闲才清理；在途或未知时仍拒绝置位。
-    if (!hostIdle) return;
-    discardContentGenerations_ACU();
+    // 早退未发 ENDED 与真正的在途生成在点击时不可区分。此时不清栈、不置位。
+    pendingSendRecoveryUntil_ACU = generationGate_ACU.lastUserSendIntentAt + SEND_RECOVERY_WINDOW_MS_ACU;
+    return;
   }
   generationGate_ACU.userSendIntentArmed = true;
 }
@@ -124,6 +126,7 @@ export function isRecentUserSendIntent_ACU(context?: GenerationContext_ACU | nul
 
 /** 意图失效：清除未消费的 armed 与已绑定到 context 的意图。 */
 export function clearUserSendIntent_ACU(context?: GenerationContext_ACU | null) {
+  pendingSendRecoveryUntil_ACU = 0;
   generationGate_ACU.lastUserSendIntentAt = 0;
   generationGate_ACU.userSendIntentArmed = false;
   if (context) context.userSendIntent = false;
@@ -154,7 +157,11 @@ export function recordGenerationContext_ACU(type: any, params: any, dryRun: any)
   };
   // 只有会产生正文的生成消费发送意图；quiet/dryRun/自动触发保留给随后的正文生成。
   if (isContentGenerationContext_ACU(context)) {
-    context.userSendIntent = generationGate_ACU.userSendIntentArmed;
+    // 只有紧随点击的正文 STARTED 才兑现待恢复发送，保留插队的后台上下文。
+    const recovered = context.at < pendingSendRecoveryUntil_ACU;
+    pendingSendRecoveryUntil_ACU = 0;
+    if (recovered) discardContentGenerations_ACU();
+    context.userSendIntent = generationGate_ACU.userSendIntentArmed || recovered;
     generationGate_ACU.userSendIntentArmed = false;
   }
   // 宿主 dryRun 只通知开始，不派发 ENDED/STOPPED；不能占用配对栈。
@@ -188,6 +195,8 @@ function discardContentGenerations_ACU(): void {
  * 同时严格保留仍在途的 quiet/automatic_trigger 后台生成上下文。
  */
 export function discardLatestGenerationContext_ACU(): GenerationContext_ACU | null {
+  // ENDED / STOPPED 先于下一正文到达，说明在途期间的点击没有被接受。
+  pendingSendRecoveryUntil_ACU = 0;
   const discarded = generationGate_ACU.activeGenerations.pop() || null;
   if (discarded && isContentGenerationContext_ACU(discarded)) {
     discardContentGenerations_ACU();
@@ -202,6 +211,7 @@ export function discardLatestGenerationContext_ACU(): GenerationContext_ACU | nu
 export function discardGenerationContextBySeq_ACU(seq: number): GenerationContext_ACU | null {
   const index = generationGate_ACU.activeGenerations.findIndex(context => context.seq === seq);
   if (index < 0) return null;
+  if (isContentGenerationContext_ACU(generationGate_ACU.activeGenerations[index])) pendingSendRecoveryUntil_ACU = 0;
   return generationGate_ACU.activeGenerations.splice(index, 1)[0];
 }
 

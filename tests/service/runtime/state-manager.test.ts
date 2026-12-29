@@ -84,8 +84,7 @@ beforeEach(() => {
   generationGate_ACU.lastUserMessageId = null;
   generationGate_ACU.lastUserMessageText = '';
   generationGate_ACU.lastUserMessageAt = 0;
-  generationGate_ACU.lastUserSendIntentAt = 0;
-  generationGate_ACU.userSendIntentArmed = false;
+  clearUserSendIntent_ACU();
   generationGate_ACU.lastGeneration = null;
   generationGate_ACU.generationSeq = 0;
   generationGate_ACU.activeGenerations = [];
@@ -139,6 +138,41 @@ describe('markUserSendIntent_ACU', () => {
     markUserSendIntent_ACU();
     expect(generationGate_ACU.userSendIntentArmed).toBe(false);
     expect(generationGate_ACU.lastUserSendIntentAt).toBeGreaterThan(0);
+  });
+
+  it('#109 待恢复发送仅在紧接的正文 STARTED 兑现一次，插队的后台生成不消费、不被清理', () => {
+    recordGenerationContext_ACU('normal', {}, false);
+    markUserSendIntent_ACU();
+    expect(isRecentUserSendIntent_ACU()).toBe(false);
+    recordGenerationContext_ACU('normal', {}, true);
+    const quiet = recordGenerationContext_ACU('quiet', {}, false);
+    const auto = recordGenerationContext_ACU('normal', { automatic_trigger: true }, false);
+    const next = recordGenerationContext_ACU('normal', {}, false);
+    expect(next.userSendIntent).toBe(true);
+    expect(generationGate_ACU.activeGenerations).toEqual([quiet, auto, next]);
+    expect(recordGenerationContext_ACU('normal', {}, false).userSendIntent).toBe(false);
+  });
+
+  it('#109 待恢复发送超时不清理仍在途的正文，也不绑定无关生成', () => {
+    vi.useFakeTimers();
+    try {
+      const body = recordGenerationContext_ACU('normal', {}, false);
+      markUserSendIntent_ACU();
+      vi.advanceTimersByTime(1000);
+      const next = recordGenerationContext_ACU('normal', {}, false);
+      expect(next.userSendIntent).toBe(false);
+      expect(generationGate_ACU.activeGenerations).toEqual([body, next]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['stop', 'cancel'])('#109 待恢复发送在 %s 后不绑定程序化生成', reason => {
+    const body = recordGenerationContext_ACU('normal', {}, false);
+    markUserSendIntent_ACU();
+    if (reason === 'stop') discardLatestGenerationContext_ACU();
+    else discardGenerationContextBySeq_ACU(body.seq);
+    expect(recordGenerationContext_ACU('normal', {}, false).userSendIntent).toBe(false);
   });
 });
 
