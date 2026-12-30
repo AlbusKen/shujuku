@@ -96,6 +96,11 @@ export function isPlotPlanningInFlight_ACU(): boolean {
             errorMessage: runtimeResult.errorMessage || '剧情任务 API 调用失败且已耗尽重试次数。',
           };
         }
+        if (runtimeResult?.skippedDefaultRecall) {
+          if (abortController_ACU?.signal.aborted) throw new Error('TaskAbortedByUser');
+          options.reportWarning?.('记忆召回标签不完整，本轮将使用原输入继续发送。');
+          return { success: false, skipped: true, reason: 'recall_validation_failed' };
+        }
         if (runtimeResult?.abortedByStageFailure) {
           return {
             success: false,

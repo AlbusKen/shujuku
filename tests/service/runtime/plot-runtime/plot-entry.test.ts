@@ -142,6 +142,18 @@ describe('runOptimizationLogic_ACU', () => {
     expect(result.errorType).toBe('all_failed');
   });
 
+  it('默认召回缺标签时提示本轮跳过，交由宿主发送原输入', async () => {
+    const reportWarning = vi.fn();
+    mockRunPlotTasks.mockResolvedValue({
+      finalMessage: null, skippedDefaultRecall: true, enabledTaskCount: 1,
+      successfulResults: [], failedResults: [{ taskId: 'defaultPlotTask' }],
+    });
+    const result = await runOptimizationLogic_ACU('继续', { reportWarning });
+    expect(result).toEqual({ success: false, skipped: true, reason: 'recall_validation_failed' });
+    expect(reportWarning).toHaveBeenCalledWith(expect.stringContaining('使用原输入'));
+    expect(mockPlanningGuard.inProgress).toBe(false);
+  });
+
   it('阶段失败返回 stage_failure', async () => {
     mockRunPlotTasks.mockResolvedValue({
       finalMessage: null,

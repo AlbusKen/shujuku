@@ -8,7 +8,7 @@ import { withSqlTemplateReadContext_ACU } from '../template-vars/sql-query-var';
  * 剧情推进 — Task 执行引擎（排序/分组/上下文构建/单任务执行/运行时调度）+ 世界书内容获取
  * 从 helpers-plot-runtime.ts 拆出（L532-L1023 + L1513-L1618）
  */
-import { DEFAULT_PLOT_SETTINGS_ACU } from '../../../shared/defaults-json.js';
+import { DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_PLOT_SETTINGS_ACU } from '../../../shared/defaults-json.js';
 import { callApi_ACU, callApiWithPlotPreset_ACU, getApiConfigByPreset_ACU, isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU } from '../../ai/api-call';
 import { abortController_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, planningGuard_ACU, settings_ACU, tempPlotToSave_ACU, _set_tempPlotToSave_ACU, _set_currentJsonTableData_ACU, _set_pendingFinalGenerationGreenlights_ACU } from '../state-manager';
 import { getCurrentCharacterWorldbookBinding_ACU } from '../../../data/gateways/character-gateway';
@@ -161,6 +161,16 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       currentGroup.tasks.push(task);
     });
     return stageGroups;
+  }
+
+  // 旧版自定义任务也可能沿用 defaultPlotTask，不能只按 ID 或显示名称放行。
+  function isBuiltInRecallTask_ACU(task: Record<string, any>): boolean {
+    return task.id === 'defaultPlotTask'
+      && task.extractTags === DEFAULT_PLOT_SETTINGS_ACU.extractTags
+      && !task.extractInjectTags && !task.finalDirectiveTemplate && !task.minLength
+      && task.promptGroup?.length === DEFAULT_PLOT_PROMPT_GROUP_ACU.length
+      && DEFAULT_PLOT_PROMPT_GROUP_ACU.every((segment, i) =>
+        segment.role === task.promptGroup[i]?.role && segment.content === task.promptGroup[i]?.content);
   }
 
   function getEnabledPlotTasks_ACU(plotSettings: Record<string, any>) {
@@ -873,7 +883,10 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
             lastErrorMessage = '任务回复标签提取失败。';
           }
           if (apiSucceeded) break;
-          sharedContext.reportWarning?.(`任务「${taskLabel}」的第 ${attemptIndex + 1} 次回复未通过验收：${lastErrorMessage}`);
+          // 默认召回只在最终放弃时提示一次，避免重试通知排队到下一轮。
+          if (!runtimeOptions.singleDefaultRecall || !lastTagFailureDiagnostics) {
+            sharedContext.reportWarning?.(`任务「${taskLabel}」的第 ${attemptIndex + 1} 次回复未通过验收：${lastErrorMessage}`);
+          }
         }
 
         if (attemptIndex < maxRetries - 1) {
@@ -914,6 +927,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           error: `任务回复验收失败且已耗尽重试次数：${lastErrorMessage}`,
           apiRetriesExhausted: false,
           validationRetriesExhausted: true,
+          tagValidationFailed: lastTagFailureDiagnostics !== null,
           attempts: attemptsUsed,
           stage: taskStage,
           order: normalizedTask.order ?? 0,
@@ -1203,6 +1217,8 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       };
     }
 
+    const singleDefaultRecall = !requestContext && !agentWorldbookControl
+      && enabledTasks.length === 1 && isBuiltInRecallTask_ACU(enabledTasks[0]);
     const stageGroups = groupPlotTasksByStage_ACU(enabledTasks);
     const historyTagMap = buildPlotTagMapFromText_ACU(sharedContext.lastPlotContent || '', null);
 
@@ -1232,6 +1248,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           relayTagMap: stageRelayTagMap,
           historyTagMap,
           historyLookupOptions,
+          singleDefaultRecall,
         });
       });
       const settled = await Promise.allSettled(operations);
@@ -1256,6 +1273,13 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
         });
       }
       const validationFailures = stageFailedResults.filter((result: any) => result.validationRetriesExhausted === true);
+      // 普通发送只有默认召回时，标签不完整就放弃这次召回。不要拼接残片或产生待保存记录。
+      if (singleDefaultRecall && validationFailures[0]?.tagValidationFailed) {
+        return {
+          finalMessage: null as string | null, successfulResults, failedResults, aggregatedTags,
+          enabledTaskCount: 1, skippedDefaultRecall: true,
+        };
+      }
       if (validationFailures.length > 0) {
         logError_ACU('[剧情推进] 任务回复验收重试耗尽，本轮剧情推进失败。', {
           stage: stageGroup.stage,
