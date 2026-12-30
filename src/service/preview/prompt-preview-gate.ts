@@ -1,4 +1,3 @@
-import { settings_ACU } from '../runtime/state-manager';
 import { isIndependentModuleEnabled_ACU } from '../settings/independent-modules-service';
 /**
  * service/preview/prompt-preview-gate.ts — 提示词预览门控（纯读、同步）
@@ -9,9 +8,10 @@ import { isIndependentModuleEnabled_ACU } from '../settings/independent-modules-
  *  3. 正文优化
  *  4. 格林推演
  * 填表场景额外要求当前聊天填表模式为 classic/llm；
- * 剧情场景额外要求 llm 且剧情任务总开关开启。
+ * 剧情场景支持全部 5 种填表模式，只要求当前模式的剧情推进开关已开启。
  */
 import { resolveCurrentChatFillMode_ACU } from '../fill-mode/fill-mode-chat-record';
+import { evaluatePlotPermissionForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
 import { readOrdinaryZeroLayerState_ACU } from '../zero-layer/ordinary-state';
 import type { PromptPreviewBlocker_ACU, PromptPreviewGateResult_ACU } from './prompt-preview-types';
 
@@ -92,17 +92,19 @@ export function evaluatePromptPreviewGate_ACU(): PromptPreviewGateResult_ACU {
   }
 
   const plotBlockers = [...sharedBlockers];
-  if (fillMode !== 'llm') {
-    plotBlockers.push({
-      feature: 'fill_mode',
-      reason: `剧情任务预览要求 LLM 填表模式，当前为「${fillModeLabel}」`,
-    });
-  }
-  if ((settings_ACU as any)?.plotSettings?.enabled !== true) {
-    plotBlockers.push({
-      feature: 'plot_tasks_disabled',
-      reason: '剧情任务总开关未开启',
-    });
+  const plotPermission = evaluatePlotPermissionForCurrentChat_ACU();
+  if (!plotPermission.allowed) {
+    if (plotPermission.reason === 'plot_disabled') {
+      plotBlockers.push({
+        feature: 'plot_tasks_disabled',
+        reason: `当前「${fillModeLabel}」下的剧情推进开关未开启`,
+      });
+    } else {
+      plotBlockers.push({
+        feature: 'fill_mode',
+        reason: `当前聊天填表模式状态异常（${fillModeLabel}），暂不支持剧情提示词预览`,
+      });
+    }
   }
 
   return {

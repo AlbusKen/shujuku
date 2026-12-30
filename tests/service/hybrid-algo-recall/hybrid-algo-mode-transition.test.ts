@@ -101,6 +101,8 @@ import {
   disableHybridAlgoMode_ACU,
   enableHybridAlgoMode_ACU,
 } from '../../../src/service/hybrid-algo-recall/hybrid-algo-mode-transition';
+import * as profileRepo_ACU from '../../../src/data/repositories/profile-repo';
+import { OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU, isPlotEnabledForFillMode_ACU } from '../../../src/service/fill-mode/fill-mode-gate';
 import {
   promoteCurrentChatFillModeForPlotPreset_ACU,
   setCurrentChatFillMode_ACU,
@@ -658,24 +660,27 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
     });
   });
 
-  it('promoteCurrentChatFillModeForPlotPreset_ACU 在 hybrid_algo 有数据时不静默绕过二次确认', async () => {
-    await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({ ok: true, mode: 'hybrid_algo', changed: false });
-    h.tableData.sheet_ji_yao_biao.content.push(
-      ['1', '2024-01-01', '营地', '纪要1', '概1', 'AM0001', '实体:主角 | 概念:探索线索 | 重要度:normal | 伏笔:无'],
-    );
+  it('promoteCurrentChatFillModeForPlotPreset_ACU 在 hybrid_algo 下保留模式与召回标签列，仅开启 hybrid_algo 剧情推进开关', async () => {
+    const saveMetaSpy = vi.spyOn(profileRepo_ACU, 'saveGlobalMeta_ACU').mockReturnValue(true);
+    delete profileRepo_ACU.globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+    try {
+      await expect(setCurrentChatFillMode_ACU('hybrid_algo')).resolves.toEqual({ ok: true, mode: 'hybrid_algo', changed: false });
+      h.tableData.sheet_ji_yao_biao.content.push(
+        ['1', '2024-01-01', '营地', '纪要1', '概1', 'AM0001', '实体:主角 | 概念:探索线索 | 重要度:normal | 伏笔:无'],
+      );
 
-    await expect(promoteCurrentChatFillModeForPlotPreset_ACU()).resolves.toEqual({
-      ok: false,
-      reason: 'irreversible_confirmation_required',
-      currentMode: 'hybrid_algo',
-    });
-
-    await expect(promoteCurrentChatFillModeForPlotPreset_ACU({ confirmIrreversibleChange: true })).resolves.toEqual({
-      ok: true,
-      mode: 'llm',
-      changed: true,
-    });
-    expect(h.container.fillModeByIsolationKey[''].mode).toBe('llm');
+      await expect(promoteCurrentChatFillModeForPlotPreset_ACU()).resolves.toEqual({
+        ok: true,
+        mode: 'hybrid_algo',
+        changed: false,
+      });
+      expect(h.container.fillModeByIsolationKey[''].mode).toBe('hybrid_algo');
+      expect(isPlotEnabledForFillMode_ACU('hybrid_algo')).toBe(true);
+      expect(h.commit).not.toHaveBeenCalled();
+    } finally {
+      delete profileRepo_ACU.globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+      saveMetaSpy.mockRestore();
+    }
   });
 
   it('prompt-preview-gate 与 fill-mode-copy 正确展示混合算法召回中文名与文案', async () => {

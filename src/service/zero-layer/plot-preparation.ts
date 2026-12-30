@@ -1,4 +1,5 @@
 import { settings_ACU } from '../runtime/state-manager';
+import { evaluatePlotPermissionForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
 import { callAIWithResolvedPreset_ACU, getApiConfigByPreset_ACU, requireResolvedApiPreset_ACU } from '../ai/api-call';
 import { runPlotTasksRuntime_ACU } from '../runtime/plot-runtime/plot-task-engine';
 import type { PlotRequestContext_ACU } from '../runtime/plot-runtime/plot-request-context';
@@ -22,7 +23,8 @@ export async function prepareZeroLayerPlot_ACU(
     floorId: turn.userFloor.floorId, presetName, outcome: 'disabled',
     finalMessage: null, content: '', taskContents: {}, finalPrompts: [], filterEntries: [], agentActive: false,
   };
-  if (!plotSettings?.enabled) return candidate;
+  const plotPermission = evaluatePlotPermissionForCurrentChat_ACU();
+  if (!plotPermission.allowed) return candidate;
   if (!turn.tableInput) throw new ZeroLayerError_ACU('effects-pending', '剧情准备缺少本轮表格快照。');
   const input = turn.tableInput;
   const streaming = settings_ACU.streamingEnabled === true;

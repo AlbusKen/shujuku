@@ -3,6 +3,8 @@
  * 模式来自 fill-mode-chat-record（对话记录为唯一权威；无记录时按过渡规则推导）。
  * 飞行开关只是经典方案的内部数据，不参与这里的判定。
  */
+import { globalMeta_ACU, saveGlobalMeta_ACU } from '../../data/repositories/profile-repo';
+import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
 import { logWarn_ACU } from '../../shared/utils';
 import { settings_ACU } from '../runtime/state-manager';
 import {
@@ -13,12 +15,112 @@ import {
 import type { FillMode_ACU } from './fill-mode-preferences';
 import {
   getFillModeBehavior_ACU,
+  isOptionalPlotFillMode_ACU,
   resolveFillPlan_ACU,
   type FillModeBehavior_ACU,
   type HybridAlgoRecallPlan_ACU,
+  type OptionalPlotFillMode_ACU,
   type ResolvedFillPlan_ACU,
   type VectorPipelinePlan_ACU,
 } from './fill-mode-resolver';
+
+/** 非 LLM 模式（classic / vector / hybrid_algo）的独立剧情推进开关映射；不污染 plotEnabledGlobal。 */
+export const OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU = 'optionalPlotEnabledByModeGlobal';
+
+export interface SetPlotEnabledResult_ACU {
+  ok: boolean;
+  mode: FillMode_ACU;
+  enabled: boolean;
+  error?: string;
+}
+
+/**
+ * 纯只读查询指定填表模式下剧情推进是否开启：
+ * - llm / crossfire：沿用全局 plotSettings.enabled（默认开）；
+ * - classic / vector / hybrid_algo：读取独立持久化字段 optionalPlotEnabledByModeGlobal[mode]（默认关）。
+ */
+export function isPlotEnabledForFillMode_ACU(mode: FillMode_ACU): boolean {
+  if (isOptionalPlotFillMode_ACU(mode)) {
+    const raw = globalMeta_ACU?.[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    return raw[mode] === true;
+  }
+  return settings_ACU?.plotSettings?.enabled === true;
+}
+
+/**
+ * 按指定填表模式写入剧情推进开关（写失败快照回滚，成功广播 fill-mode 配置变更）：
+ * - classic / vector / hybrid_algo 写入 globalMeta.optionalPlotEnabledByModeGlobal，绝不触碰 plotEnabledGlobal；
+ * - llm / crossfire 写入 plotEnabledGlobal 与 settings.plotSettings.enabled。
+ */
+export function setPlotEnabledForFillMode_ACU(mode: FillMode_ACU, enabled: boolean): SetPlotEnabledResult_ACU {
+  const next = Boolean(enabled);
+  const meta = globalMeta_ACU;
+  if (isOptionalPlotFillMode_ACU(mode)) {
+    const hadKey = Object.prototype.hasOwnProperty.call(meta, OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU);
+    const previous = meta[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+    const nextMap: Partial<Record<OptionalPlotFillMode_ACU, boolean>> =
+      previous && typeof previous === 'object' && !Array.isArray(previous)
+        ? { ...previous }
+        : {};
+    nextMap[mode] = next;
+    meta[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = nextMap;
+    if (!saveGlobalMeta_ACU()) {
+      if (hadKey) meta[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = previous;
+      else delete meta[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+      return {
+        ok: false,
+        mode,
+        enabled: isPlotEnabledForFillMode_ACU(mode),
+        error: '全局配置保存失败，已保留原剧情推进开关状态。',
+      };
+    }
+    notifyChatConfigurationChanged_ACU('fill-mode');
+    return { ok: true, mode, enabled: next };
+  }
+
+  const hadMetaKey = Object.prototype.hasOwnProperty.call(meta, 'plotEnabledGlobal');
+  const previousMeta = meta.plotEnabledGlobal;
+  const hadPlotSettings = Boolean(
+    settings_ACU?.plotSettings
+    && typeof settings_ACU.plotSettings === 'object'
+    && !Array.isArray(settings_ACU.plotSettings),
+  );
+  const previousSettingsEnabled = hadPlotSettings ? settings_ACU.plotSettings.enabled : undefined;
+  if (settings_ACU && typeof settings_ACU === 'object') {
+    if (!hadPlotSettings) {
+      settings_ACU.plotSettings = { enabled: next };
+    } else {
+      settings_ACU.plotSettings.enabled = next;
+    }
+  }
+  meta.plotEnabledGlobal = next;
+  if (!saveGlobalMeta_ACU()) {
+    if (hadMetaKey) meta.plotEnabledGlobal = previousMeta;
+    else delete meta.plotEnabledGlobal;
+    if (settings_ACU && typeof settings_ACU === 'object') {
+      if (hadPlotSettings && settings_ACU.plotSettings) {
+        settings_ACU.plotSettings.enabled = previousSettingsEnabled;
+      } else {
+        delete settings_ACU.plotSettings;
+      }
+    }
+    return {
+      ok: false,
+      mode,
+      enabled: isPlotEnabledForFillMode_ACU(mode),
+      error: '全局配置保存失败，已保留原剧情推进开关状态。',
+    };
+  }
+  notifyChatConfigurationChanged_ACU('fill-mode');
+  return { ok: true, mode, enabled: next };
+}
+
+/** 按当前对话解析出的填表模式写入剧情推进开关。 */
+export function setEffectivePlotEnabledForCurrentChat_ACU(enabled: boolean): SetPlotEnabledResult_ACU {
+  const current = resolveCurrentChatFillMode_ACU();
+  return setPlotEnabledForFillMode_ACU(current.mode, enabled);
+}
 
 export interface CurrentChatFillModeBehavior_ACU extends FillModeBehavior_ACU {
   mode: FillMode_ACU;
@@ -46,7 +148,8 @@ export interface PlotPermission_ACU {
 }
 
 /**
- * 剧情推进许可：模式允许（llm / crossfire）且 plotSettings.enabled。
+ * 剧情推进许可：全模式支持可选剧情推进，按当前模式的权威开关判定
+ * （llm / crossfire 读 plotSettings.enabled；classic / vector / hybrid_algo 读独立持久化开关，默认关）。
  * 模式推导失败时 fail-closed（不推进剧情）并记录诊断。
  */
 export function evaluatePlotPermissionForCurrentChat_ACU(): PlotPermission_ACU {
@@ -58,7 +161,7 @@ export function evaluatePlotPermissionForCurrentChat_ACU(): PlotPermission_ACU {
     return { allowed: false, reason: 'fill_mode_no_plot', behavior: null };
   }
   if (!behavior.plotAllowed) return { allowed: false, reason: 'fill_mode_no_plot', behavior };
-  if (!settings_ACU?.plotSettings?.enabled) return { allowed: false, reason: 'plot_disabled', behavior };
+  if (!isPlotEnabledForFillMode_ACU(behavior.mode)) return { allowed: false, reason: 'plot_disabled', behavior };
   return { allowed: true, reason: 'allowed', behavior };
 }
 

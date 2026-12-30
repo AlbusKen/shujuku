@@ -78,6 +78,8 @@ import { PromptPreviewGateBlockedError_ACU, PromptPreviewPrepareError_ACU } from
 import { runPlotTasksRuntime_ACU } from '../../../src/service/runtime/plot-runtime/plot-task-engine';
 import { SqliteEngine } from '../../../src/data/sqlite/sqlite-engine';
 import * as storageStrategy from '../../../src/service/table/table-storage-strategy';
+import { globalMeta_ACU } from '../../../src/data/repositories/profile-repo';
+import { OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU } from '../../../src/service/fill-mode/fill-mode-gate';
 import { ensureGlobalNameMapperForDDLs_ACU, disposeGlobalNameMapper } from '../../../src/service/runtime/template-vars/name-mapper';
 import { replaceDbSqlVariables, withSqlTemplateReadContext_ACU } from '../../../src/service/runtime/template-vars/sql-query-var';
 
@@ -90,6 +92,7 @@ function resetBase() {
   mockSettings.contentOptimizationSettings = { enabled: false };
   mockSettings.worldSimulationPageEnabled = false;
   mockFillMode.value = 'llm';
+  delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
   mockEngineError.value = null;
   mockEngineTasks.value = [];
   vi.mocked(runPlotTasksRuntime_ACU).mockClear();
@@ -152,13 +155,22 @@ describe('previewPlotPrompts_ACU', () => {
     });
   });
 
-  it('门控阻断：classic 模式下剧情预览不可用（fill_mode blocker）', async () => {
+  it('门控阻断与放行：classic 默认未开剧情时阻断（plot_tasks_disabled），开启后允许预览', async () => {
     mockFillMode.value = 'classic';
     await expect(previewPlotPrompts_ACU('input')).rejects.toMatchObject({
       name: 'PromptPreviewGateBlockedError_ACU',
       scenario: 'plot',
-      blockers: [expect.objectContaining({ feature: 'fill_mode' })],
+      blockers: [expect.objectContaining({ feature: 'plot_tasks_disabled' })],
     });
+    expect(runPlotTasksRuntime_ACU).not.toHaveBeenCalled();
+
+    globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { classic: true };
+    mockEngineTasks.value = [
+      { id: 't1', name: '经典剧情', stage: 1, messages: [{ role: 'user', content: 'U1' }] },
+    ];
+    const preview = await previewPlotPrompts_ACU('input');
+    expect(preview.tasks.map((t) => t.taskId)).toEqual(['t1']);
+    delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
   });
 
   it('plotSettings 传入引擎前经默认值合并与克隆，不被引擎 compat 写入污染全局设置', async () => {

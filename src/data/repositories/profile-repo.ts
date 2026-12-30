@@ -32,7 +32,12 @@ export function readGlobalMetaObject_ACU(): Record<string, any> | null {
         ('activeIsolationCode' in value && typeof value.activeIsolationCode !== 'string') ||
         ('isolationCodeList' in value && (!Array.isArray(value.isolationCodeList) || value.isolationCodeList.some((code: unknown) => typeof code !== 'string'))) ||
         ('vectorMemoryConfigGlobal' in value && value.vectorMemoryConfigGlobal !== null &&
-            (typeof value.vectorMemoryConfigGlobal !== 'object' || Array.isArray(value.vectorMemoryConfigGlobal)))
+            (typeof value.vectorMemoryConfigGlobal !== 'object' || Array.isArray(value.vectorMemoryConfigGlobal))) ||
+        ('optionalPlotEnabledByModeGlobal' in value && value.optionalPlotEnabledByModeGlobal !== null && (
+            typeof value.optionalPlotEnabledByModeGlobal !== 'object' ||
+            Array.isArray(value.optionalPlotEnabledByModeGlobal) ||
+            Object.values(value.optionalPlotEnabledByModeGlobal).some((flag: unknown) => typeof flag !== 'boolean')
+        ))
     )) throw new ConfigStorageReadError_ACU(STORAGE_KEY_GLOBAL_META_ACU, 'corrupt', { stage: 'global_meta_schema' });
     return value;
 }

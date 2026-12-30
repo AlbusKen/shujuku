@@ -165,15 +165,23 @@ describe('PlotPage', () => {
     save.mockRestore();
 
     const { useFormFillModeStore } = await import('../../../src/presentation-v2/stores/form-fill-mode-store');
+    const { usePlotPresetStore } = await import('../../../src/presentation-v2/stores/plot-preset-store');
     const { nextTick } = await import('vue');
     const modeStore = useFormFillModeStore();
+    const plotStoreForModes = usePlotPresetStore();
+    delete repo.globalMeta_ACU.optionalPlotEnabledByModeGlobal;
     for (const mode of ['classic', 'vector', 'hybrid_algo', 'llm', 'crossfire'] as const) {
       repo.globalMeta_ACU.formFillPreferencesGlobal = { ...read.preferences, selectedMode: mode };
       modeStore.refresh();
+      plotStoreForModes.refreshFromSettings();
       await nextTick();
       expect(document.querySelector('.acu-v2-sidebar [data-page-id="plot"]')).not.toBeNull();
-      expect(!!document.querySelector('#plot-preset-panel')).toBe(mode === 'llm' || mode === 'crossfire');
-      expect(!!document.querySelector('.acu-v2-plot-page__empty')).toBe(mode === 'classic' || mode === 'vector' || mode === 'hybrid_algo');
+      expect(document.querySelector('#plot-preset-panel')).not.toBeNull();
+      expect(document.querySelector('.acu-v2-plot-page__empty')).toBeNull();
+      const enableToggle = document.querySelector<HTMLButtonElement>('[data-acu-plot-enabled-toggle]')!;
+      expect(enableToggle.getAttribute('aria-checked')).toBe(
+        mode === 'llm' || mode === 'crossfire' ? 'true' : 'false',
+      );
     }
     // 通过实际侧栏按钮离开并重开，验证轻量档不只是注册表中有页面。
     document.querySelector<HTMLButtonElement>('.acu-v2-sidebar [data-page-id="fill-mode"]')!.click();

@@ -46,6 +46,7 @@ import {
 } from './fill-mode-chat-record';
 import { stageChatFillModeRecord_ACU } from './fill-mode-chat-record-fields';
 import { hasExistingTableDataForCurrentChat_ACU, inspectSummaryVectorDataForCurrentChat_ACU } from './fill-mode-chat-evidence';
+import { isPlotEnabledForFillMode_ACU, setPlotEnabledForFillMode_ACU } from './fill-mode-gate';
 
 export type { FillModeBackfillInfo_ACU, FillModeBackfillProgress_ACU };
 
@@ -468,24 +469,28 @@ export async function setCurrentChatFillMode_ACU(
 
 /**
  * 注入剧情推进预设时的填表模式联动：
- * 当当前对话处于 classic（经典）、vector（向量）或 hybrid_algo（混合算法召回）时切换为 llm（LLM 召回）；
- * 当前已是 crossfire（交火）或 llm 时保持不变，绝不降级交火模式。
- * 处于 hybrid_algo 且已有纪要数据时走同一确认守卫链路，绝不静默绕过确认。
+ * 全模式均已支持可选剧情推进；保留当前对话的填表模式不变（不丢混合算法召回标签列、不拆经典大总结），
+ * 仅在当前模式的剧情推进开关未开启时启用当前模式的剧情推进开关。
  */
 export async function promoteCurrentChatFillModeForPlotPreset_ACU(
-  options: SetChatFillModeOptions_ACU = {},
+  _options: SetChatFillModeOptions_ACU = {},
 ): Promise<SetChatFillModeResult_ACU> {
   const current = resolveCurrentChatFillMode_ACU();
   if (current.recordStatus === 'no_chat') {
     return { ok: false, reason: 'no_active_chat', currentMode: current.mode };
   }
-  if (current.mode === 'crossfire' || current.mode === 'llm') {
-    return { ok: true, mode: current.mode, changed: false };
+  if (!isPlotEnabledForFillMode_ACU(current.mode)) {
+    const enabledResult = setPlotEnabledForFillMode_ACU(current.mode, true);
+    if (!enabledResult.ok) {
+      return {
+        ok: false,
+        reason: 'save_failed',
+        currentMode: current.mode,
+        ...(enabledResult.error ? { error: enabledResult.error } : {}),
+      };
+    }
   }
-  return setCurrentChatFillMode_ACU('llm', {
-    preserveReplacedTemplate: true,
-    ...options,
-  });
+  return { ok: true, mode: current.mode, changed: false };
 }
 
 /**

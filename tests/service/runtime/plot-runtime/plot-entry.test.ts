@@ -47,6 +47,8 @@ vi.mock('../../../../src/service/runtime/plot-runtime/plot-runtime-scope', () =>
   summarizePlotRuntimeError_ACU: () => ({ category: 'unknown' }),
 }));
 
+import { globalMeta_ACU } from '../../../../src/data/repositories/profile-repo';
+import { OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU } from '../../../../src/service/fill-mode/fill-mode-gate';
 import { runOptimizationLogic_ACU } from '../../../../src/service/runtime/plot-runtime/plot-entry';
 
 beforeEach(() => {
@@ -87,18 +89,34 @@ describe('runOptimizationLogic_ACU', () => {
     expect(result.reason).toBe('disabled');
   });
 
-  it('记录 classic（飞行开关未启用）时兜底跳过，不执行剧情任务', async () => {
+  it('记录 classic（飞行开关未启用）时默认跳过（disabled），开启独立开关后可执行剧情任务', async () => {
+    delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
     seedFillModeForTest_ACU({ record: 'classic', flightEnabled: false });
     const result = await runOptimizationLogic_ACU('继续');
 
-    expect(result).toEqual({ success: false, skipped: true, reason: 'fill_mode_no_plot' });
+    expect(result).toEqual({ success: false, skipped: true, reason: 'disabled' });
     expect(mockRunPlotTasks).not.toHaveBeenCalled();
+
+    globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { classic: true };
+    mockRunPlotTasks.mockResolvedValueOnce({
+      finalMessage: '经典推进结果', successfulResults: [{ taskId: 'task1' }], failedResults: [], enabledTaskCount: 1,
+    });
+    expect(await runOptimizationLogic_ACU('继续')).toMatchObject({ success: true, finalMessage: '经典推进结果' });
+    delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
   });
 
-  it('记录 vector 时兜底跳过', async () => {
+  it('记录 vector 时默认跳过（disabled），开启独立开关后可执行剧情任务', async () => {
+    delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
     seedFillModeForTest_ACU({ record: 'vector' });
-    expect(await runOptimizationLogic_ACU('继续')).toEqual({ success: false, skipped: true, reason: 'fill_mode_no_plot' });
+    expect(await runOptimizationLogic_ACU('继续')).toEqual({ success: false, skipped: true, reason: 'disabled' });
     expect(mockRunPlotTasks).not.toHaveBeenCalled();
+
+    globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { vector: true };
+    mockRunPlotTasks.mockResolvedValueOnce({
+      finalMessage: '向量推进结果', successfulResults: [{ taskId: 'task1' }], failedResults: [], enabledTaskCount: 1,
+    });
+    expect(await runOptimizationLogic_ACU('继续')).toMatchObject({ success: true, finalMessage: '向量推进结果' });
+    delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
   });
 
   it('记录 crossfire 且飞行开关残留开启时按记录处理', async () => {

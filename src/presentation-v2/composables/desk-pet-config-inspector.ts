@@ -688,7 +688,9 @@ function buildFillModeSection(): {
         tone: 'neutral',
       });
     }
+  }
 
+  if (fillMode !== 'llm') {
     if (plotAllowedNow) {
       const presetName = sanitizeDiagnosticText(
         safeCall(() => getCurrentRuntimePlotPresetName_ACU({ fallbackToGlobal: true }), ''),

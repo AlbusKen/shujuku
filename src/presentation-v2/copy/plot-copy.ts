@@ -4,7 +4,7 @@ export const plotCopy = {
   nav: { settings: "剧情推进", preset: "剧情推进预设", worldbook: "剧情推进世界书" },
   controls: {
     title: "剧情推进",
-    description: "LLM模型逻辑召回模式与交火模式依赖剧情推进在正文生成前分析记忆。关闭后保留表格召回，不再执行剧情规划。",
+    description: "所有填表模式均可按需启用剧情推进，在正文生成前执行规划与记忆整理。LLM 逻辑召回与交火模式默认开启；经典、向量与混合算法模式默认关闭，开关独立保存。",
     enableLabel: "启用剧情推进",
     enableHint: "关闭后写正文前不再额外调用 AI，其它记忆功能不变。",
     disguiseDisabledLabel: "解除发送伪装",

@@ -304,4 +304,17 @@ describe('GlobalMeta 缺失标记', () => {
     loadGlobalMeta_ACU();
     expect(wasGlobalMetaMissingOnLoad_ACU()).toBe(false);
   });
+
+  it('校验 optionalPlotEnabledByModeGlobal 结构：合法布尔映射保留，损坏形态抛出结构化错误', () => {
+    mockStore._store.set('acu_global_meta', JSON.stringify({
+      optionalPlotEnabledByModeGlobal: { classic: false, vector: true, hybrid_algo: true },
+    }));
+    const loaded = loadGlobalMeta_ACU();
+    expect(loaded.optionalPlotEnabledByModeGlobal).toEqual({ classic: false, vector: true, hybrid_algo: true });
+
+    for (const bad of ['invalid', [true], { hybrid_algo: 'true' }]) {
+      mockStore._store.set('acu_global_meta', JSON.stringify({ optionalPlotEnabledByModeGlobal: bad }));
+      expect(() => loadGlobalMeta_ACU()).toThrow();
+    }
+  });
 });

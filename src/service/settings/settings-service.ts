@@ -2504,9 +2504,19 @@ export function setGlobalPlotEnabled_ACU(modeEnabled: boolean): boolean {
         settings_ACU.plotSettings = JSON.parse(JSON.stringify(DEFAULT_PLOT_SETTINGS_ACU));
     }
 
+    const previousSettingsEnabled = settings_ACU.plotSettings.enabled;
+    const hadGlobalKey = Object.prototype.hasOwnProperty.call(globalMeta_ACU, 'plotEnabledGlobal');
+    const previousGlobalEnabled = globalMeta_ACU.plotEnabledGlobal;
     settings_ACU.plotSettings.enabled = enabled;
     globalMeta_ACU.plotEnabledGlobal = enabled;
-    saveGlobalMeta_ACU({ bypassWriteGate: true });
+    const saved = saveGlobalMeta_ACU({ bypassWriteGate: true });
+    if (saved === false) {
+        settings_ACU.plotSettings.enabled = previousSettingsEnabled;
+        if (hadGlobalKey) globalMeta_ACU.plotEnabledGlobal = previousGlobalEnabled;
+        else delete globalMeta_ACU.plotEnabledGlobal;
+        return settings_ACU.plotSettings.enabled === true;
+    }
+    notifyChatConfigurationChanged_ACU('fill-mode');
     return enabled;
 }
 

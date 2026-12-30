@@ -6,6 +6,8 @@ import { shouldProcessSummaryVectorIndexForGeneration_ACU } from '../../../src/s
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { resetFillModeSeed_ACU, seedFillModeForTest_ACU } from '../../helpers/fill-mode-seed';
+import { globalMeta_ACU } from '../../../src/data/repositories/profile-repo';
+import { OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU } from '../../../src/service/fill-mode/fill-mode-gate';
 
 const {
   mockGetChatArray,
@@ -576,15 +578,28 @@ describe('shouldProcessPlotForGeneration_ACU', () => {
       _set_settings_ACU({ plotSettings: { enabled: true } });
       markUserSendIntent_ACU();
     }
-    afterEach(() => resetFillModeSeed_ACU());
-
-    it('记录 classic 且飞行开关未启用：跳过', () => {
-      seedChat({ record: 'classic', preferred: 'llm', flightEnabled: false });
-      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'fill_mode_no_plot' });
+    afterEach(() => {
+      delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+      resetFillModeSeed_ACU();
     });
-    it('记录 vector：跳过', () => {
+
+    it('记录 classic 且飞行开关未启用：默认 plot_disabled，开启独立开关后放行', () => {
+      seedChat({ record: 'classic', preferred: 'llm', flightEnabled: false });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
+      globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { classic: true };
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: true, reason: 'fresh_send_intent' });
+    });
+    it('记录 vector：默认 plot_disabled，开启独立开关后放行', () => {
       seedChat({ record: 'vector', preferred: 'llm' });
-      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'fill_mode_no_plot' });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
+      globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { vector: true };
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: true, reason: 'fresh_send_intent' });
+    });
+    it('记录 hybrid_algo：默认 plot_disabled，开启独立开关后放行', () => {
+      seedChat({ record: 'hybrid_algo', preferred: 'llm' });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
+      globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { hybrid_algo: true };
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: true, reason: 'fresh_send_intent' });
     });
     it('记录 llm 且子开关开：处理', () => {
       seedChat({ record: 'llm', preferred: 'classic' });
@@ -595,13 +610,13 @@ describe('shouldProcessPlotForGeneration_ACU', () => {
       _set_settings_ACU({ plotSettings: { enabled: false } });
       expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
     });
-    it('无记录新对话、偏好 classic：首条发送窗口内跳过', () => {
+    it('无记录新对话、偏好 classic：首条发送窗口内默认跳过（plot_disabled）', () => {
       seedChat({ preferred: 'classic' });
-      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'fill_mode_no_plot' });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
     });
-    it('半完成启用状态（记录 classic、飞行开关未落盘）：跳过', () => {
+    it('半完成启用状态（记录 classic、飞行开关未落盘）：默认跳过（plot_disabled）', () => {
       seedChat({ record: 'classic', preferred: 'crossfire', flightEnabled: false });
-      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'fill_mode_no_plot' });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
     });
   });
 

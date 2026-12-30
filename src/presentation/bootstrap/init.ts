@@ -73,6 +73,7 @@ import { useDataManagement } from '../../presentation-v2/composables/useDataMana
 
 import { bindContinuationInternalAiGenerationStarted_ACU, consumeContinuationInternalAiGenerationEnded_ACU } from '../../service/continuation/internal-ai-events';
 import { getContinuationHostGenerationBridge_ACU } from '../../service/continuation/host-generation-bridge-registry';
+import type { ContinuationHostGenerationRedirect_ACU } from '../../service/continuation/host-generation-bridge';
 import { getContinuationRuntime_ACU } from '../../service/continuation/continuation-runtime';
 import { continuationDebugErrorType_ACU } from '../../service/continuation/generation-debug';
 import { bindWorldSimulationInternalAiGenerationStarted_ACU, consumeWorldSimulationInternalAiGenerationEnded_ACU, hasWorldSimulationInternalAiInflight_ACU } from '../../service/simulation/simulation-internal-ai-events';
@@ -1071,6 +1072,20 @@ export   function mainInitialize_ACU() {
           let activeVectorWait: VectorSend | null = null;
           // 保留到正文请求边界，世界书加载层可能吞掉等待取消异常。
           let vectorGenerationSend: VectorSend | null = null;
+          // 续写重定向重发的一次性放行令牌：避免已完成召回/规划的重发正文再次触发发送前管线。
+          let pendingRedirectedSend: {
+            chat: any[];
+            chatKey: string;
+            isolationKey: string;
+            expiresAt: number;
+          } | null = null;
+          const invokeHostGenerateForRedirect = async (generateType: 'normal' | 'regenerate') => {
+            const fromApi = (SillyTavern_API_ACU as unknown as { generate?: (...args: any[]) => any } | undefined)?.generate;
+            const fromWindow = (globalThis as { Generate?: (...args: any[]) => any }).Generate;
+            if (typeof fromApi === 'function') return await fromApi.call(SillyTavern_API_ACU, generateType);
+            if (typeof fromWindow === 'function') return await fromWindow.call(globalThis, generateType);
+            throw new Error('宿主 generate 入口不可用');
+          };
           const assertVectorSend = (send: VectorSend) => {
             if (!isTakeoverEnabled_ACU()) send.controller.abort();
             if (send.chat !== SillyTavern_API_ACU.chat || send.chatKey !== currentChatFileIdentifier_ACU
@@ -1111,7 +1126,7 @@ export   function mainInitialize_ACU() {
             }
           };
           const syncAgentLores = (send: VectorSend, lores?: Record<string, any[]>) => {
-            if (!lores || !send.greenlights?.length) return;
+            if (!lores || !Array.isArray(send.greenlights)) return;
             assertVectorSend(send);
             for (const list of Object.values(lores)) syncStandaloneAgentGreenlightsToLores_ACU(list, send.greenlights);
           };
@@ -1192,6 +1207,10 @@ export   function mainInitialize_ACU() {
               assertVectorSend(send);
               logWarn_ACU('[向量表格] 发送前召回失败，本次生成已停止:', error);
               showToastr_ACU('error', '纪要召回失败，本次生成已停止。', '向量表格');
+              try {
+                const failedRedirect = await getContinuationHostGenerationBridge_ACU()?.prepareHostGenerationRedirect?.(send.generationContext?.seq) ?? null;
+                await failedRedirect?.cancel();
+              } catch { /* 续写取消失败不得掩盖向量召回中止 */ }
               abortWithReason_ACU(send.controller, new DOMException('纪要召回失败，本次生成已停止。', 'AbortError'));
               throwIfAborted_ACU(send.controller.signal);
             } finally {
@@ -1204,7 +1223,10 @@ export   function mainInitialize_ACU() {
           // 切聊天在原监听器执行前作废租约，不等异步重载结束。
           const originalEmit = source.emit;
           source.emit = function (this: unknown, event: string, ...args: any[]) {
-            if (event === SillyTavern_API_ACU.eventTypes.CHAT_CHANGED) cancelVectorSend();
+            if (event === SillyTavern_API_ACU.eventTypes.CHAT_CHANGED) {
+              pendingRedirectedSend = null;
+              cancelVectorSend();
+            }
             return originalEmit.call(this, event, ...args);
           };
           // 取消从 emit 外层传播时宿主 Generate 不会解锁 is_send_press。复用最近的正文身份，
@@ -1294,6 +1316,25 @@ export   function mainInitialize_ACU() {
               : undefined;
             debug?.step('after_commands', { seq: generationContext?.seq,
               quietLike: isQuietLikeGeneration_ACU(type, params), dryRun: Boolean(dryRun), automatic: Boolean(params?.automatic_trigger) });
+            if (
+              pendingRedirectedSend
+              && !dryRun
+              && !isQuietLikeGeneration_ACU(type, params)
+              && !params?.automatic_trigger
+              && type !== 'regenerate'
+              && type !== 'swipe'
+              && type !== 'impersonate'
+            ) {
+              const matched = pendingRedirectedSend.chat === SillyTavern_API_ACU.chat
+                && pendingRedirectedSend.chatKey === currentChatFileIdentifier_ACU
+                && pendingRedirectedSend.isolationKey === getCurrentIsolationKey_ACU()
+                && Date.now() <= pendingRedirectedSend.expiresAt;
+              pendingRedirectedSend = null;
+              if (matched) {
+                debug?.step('plot_skip', { reason: 'already_processed' });
+                return;
+              }
+            }
             const hybridAlgoOnly = isHybridAlgoRecallEnabledSafe_ACU();
             // 内部生成继续自己的请求；普通用户发送不能借忙碌早退绕过规划。
             // 混合算法召回（含决策模型）需要在删楼/编辑后 regenerate 时基于最新有效纪要与用户输入重算蓝灯。
@@ -1316,25 +1357,30 @@ export   function mainInitialize_ACU() {
                 debug?.finish('plot_blocked', { reason: 'busy' }, false);
                 // 静默让路用户不可见，至少给出可感知的延后原因。
                 showToastr_ACU('warning', '上一次剧情推进仍在进行，本次发送已延后，请稍候或稍后手动重发', '剧情推进');
+                try {
+                  const busyRedirect = await getContinuationHostGenerationBridge_ACU()?.prepareHostGenerationRedirect?.(generationContext?.seq) ?? null;
+                  await busyRedirect?.cancel();
+                } catch { /* 续写取消失败不得阻断忙碌延后 */ }
                 redirectPlotSendEvent_ACU(params);
               } else {
                 warnUnrecognizedSend(busyGate.reason);
               }
               return;
             }
+            const isRegenerate = type === 'regenerate';
             const recall = hybridAlgoOnly
               ? false
               : shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun, generationContext);
-            const vectorOnly = !hybridAlgoOnly && getVectorPipelinePlanForCurrentChat_ACU()?.kind === 'vector';
+            const vectorTableMode = !hybridAlgoOnly && getVectorPipelinePlanForCurrentChat_ACU()?.kind === 'vector';
             const agentEnabled = isAgentWorldbookRuntimeEnabled_ACU();
             const background = isQuietLikeGeneration_ACU(type, params) || !!params?.automatic_trigger;
             const zeroLayer = (agentEnabled || hybridAlgoOnly) && isZeroLayerOwnedChat_ACU();
-            const planGate = (vectorOnly || hybridAlgoOnly)
+            const planGate = isRegenerate
               ? null
               : evaluatePlotForGeneration_ACU(type, params, dryRun, generationContext);
             const freshIntent = isRecentUserSendIntent_ACU(generationContext);
             const { runPlot: plan, runHybridAlgoRecall: hybridAlgoRecall, runStandaloneAgent: standaloneAgent } = planPreGenerationStages_ACU({
-              plotGate: planGate, plotEligible: true, vectorRecall: recall,
+              plotGate: planGate, plotEligible: !isRegenerate, vectorRecall: recall,
               hybridAlgoRecall: hybridAlgoOnly && !background && !zeroLayer && type !== 'swipe' && type !== 'impersonate',
               agentEnabled, freshIntent, generationType: type ?? '', background: background || !!loopState_ACU.isRetrying, zeroLayer,
             });
@@ -1368,12 +1414,14 @@ export   function mainInitialize_ACU() {
                 && !isZeroLayerOwnedChat_ACU()) {
                 await ensureInitialSeedCheckpointBeforeGeneration_ACU('generation_after_commands_before_ai', { allowPendingFirstUserMessage: true });
               }
-              debug?.step('plot_skip', { reason: hybridAlgoOnly ? 'hybrid_algo_only' : (vectorOnly ? 'vector_only' : (planGate?.reason ?? 'disabled_or_ineligible')) });
+              debug?.step('plot_skip', { reason: hybridAlgoOnly ? 'hybrid_algo_only' : (vectorTableMode ? 'vector_only' : (planGate?.reason ?? 'disabled_or_ineligible')) });
               if (!standaloneAgent) return;
             }
             if (!pendingInput && !existingUserMessage) { debug?.step('plot_skip', { reason: 'no_input' }); return; }
             const originalText = pendingInput ? input : String(existingUserMessage.mes || '');
-            if (vectorOnly || hybridAlgoOnly || (standaloneAgent && !recall)) {
+            const needsPlan = plan && !shouldSkipPlotIntercept_ACU(originalText)
+              && (pendingInput || !(existing as ACUMessage)._plot_processed);
+            if (!needsPlan && (vectorTableMode || hybridAlgoOnly || (standaloneAgent && !recall))) {
               const sendKind: VectorSend['kind'] = hybridAlgoRecall ? 'hybrid_algo' : recall ? 'vector' : 'agent';
               debug?.step('plot_skip', { reason: hybridAlgoOnly ? 'hybrid_algo_only' : 'vector_only' });
               // 让原普通发送创建用户楼层，不清空输入框、不建立 AI 占位或重生成。
@@ -1390,6 +1438,10 @@ export   function mainInitialize_ACU() {
                     : '上一次剧情向量索引仍在进行，本次发送已延后，请稍候或稍后手动重发',
                   hybridAlgoOnly ? '混合算法召回' : '剧情推进',
                 );
+                try {
+                  const busyRedirect = await getContinuationHostGenerationBridge_ACU()?.prepareHostGenerationRedirect?.(generationContext?.seq) ?? null;
+                  await busyRedirect?.cancel();
+                } catch { /* 续写取消失败不得阻断忙碌延后 */ }
                 redirectPlotSendEvent_ACU(params);
                 return;
               }
@@ -1428,25 +1480,52 @@ export   function mainInitialize_ACU() {
               vectorGenerationSend = send;
               return;
             }
-            const needsPlan = plan && !shouldSkipPlotIntercept_ACU(originalText)
-              && (pendingInput || !(existing as ACUMessage)._plot_processed);
             const disguised = settings_ACU.plotSendDisguiseDisabled !== true;
             if (!needsPlan) debug?.step('plot_skip', { reason: 'already_processed' });
             const userFloor = pendingInput ? null : { chat, message: existing, index: chat.length - 1 };
             // 伪装只换等待动画，其余步骤与解除伪装相同；建不起来时没有句柄，中途失效时句柄自行撤回，都按解除伪装继续。
             let disguise: PlotSendDisguiseHandle_ACU | undefined;
-            // 伪装露出的酒馆停止键与规划任务的「终止」等效。
+            // 伪装露出的酒馆停止键与规划任务的「终止」等效，同时取消单管线内前置召回。
             let stopRequested = false;
             let hostReads = true;
-            const stopSend = () => {
+            const preSendController = new AbortController();
+            const hostSignal: AbortSignal | undefined = params?.signal;
+            const forwardHostAbort = () => preSendController.abort();
+            hostSignal?.addEventListener('abort', forwardHostAbort, { once: true });
+            if (hostSignal?.aborted) forwardHostAbort();
+            let continuationRedirect: ContinuationHostGenerationRedirect_ACU | null = null;
+            let continuationRedirectSettled = false;
+            const cancelContinuationRedirect = async () => {
+              if (!continuationRedirect || continuationRedirectSettled) return;
+              continuationRedirectSettled = true;
+              try {
+                await continuationRedirect.cancel();
+              } catch (cancelError) {
+                logWarn_ACU('[剧情推进] 取消自动续写重定向交接异常:', cancelError);
+              }
+            };
+            const stopSend = async () => {
               debug?.finish('plot_blocked', { reason: stopRequested ? 'user_stopped' : 'failed' }, false);
               hostReads = false;
               redirectPlotSendEvent_ACU(params);
+              await cancelContinuationRedirect();
             };
             const warn = (text: string) => showToastr_ACU('warning', text, '剧情推进');
             let preSendPhase = 'initial_seed';
             let inputWriteFailure: HostInputWriteFailure_ACU | undefined;
+            let plannedFinalMessage: string | null = null;
             try {
+              if (needsPlan) {
+                preSendPhase = 'continuation_redirect';
+                continuationRedirect = await getContinuationHostGenerationBridge_ACU()?.prepareHostGenerationRedirect?.(generationContext?.seq) ?? null;
+              }
+              if (hybridAlgoRecall) {
+                preSendPhase = 'chat_mutation_wait';
+                await waitForPendingChatMutationRefresh_ACU();
+                takeoverLease.assertActive();
+                throwIfAborted_ACU(preSendController.signal);
+              }
+              preSendPhase = 'initial_seed';
               await ensureInitialSeedCheckpointBeforeGeneration_ACU('generation_after_commands_before_ai', { allowPendingFirstUserMessage: true });
               if (disguised) {
                 preSendPhase = 'disguise_setup';
@@ -1454,24 +1533,100 @@ export   function mainInitialize_ACU() {
                   userInput: pendingInput ? originalText : undefined,
                   onStop: () => {
                     stopRequested = true;
+                    preSendController.abort();
                     abortActivePlotPlanning_ACU();
                   },
                 });
               }
-              if (recall) {
-                preSendPhase = 'summary_recall';
-                const agent = standaloneAgent ? runStandaloneAgent_ACU(originalText, params?.signal) : null;
+              if (hybridAlgoRecall) {
+                preSendPhase = 'hybrid_algo_recall';
                 try {
-                  const result = await processSummaryVectorIndexBeforeGenerationWithUI_ACU({ userInput: originalText, source: 'generation_after_commands' });
-                  if (!result.success && !result.skipped) warn('纪要召回未完成，继续剧情任务与发送。');
-                } catch {
-                  warn('纪要召回异常，继续剧情任务与发送。');
+                  await runWithAbortSignal_ACU(preSendController.signal, async () => {
+                    takeoverLease.assertActive();
+                    throwIfAborted_ACU(preSendController.signal);
+                    const result = await runHybridAlgoNormalModeRecall_ACU({
+                      userInput: originalText,
+                      chat,
+                      source: 'generation_after_commands',
+                      signal: preSendController.signal,
+                      assertActive: () => {
+                        takeoverLease.assertActive();
+                        throwIfAborted_ACU(preSendController.signal);
+                      },
+                    });
+                    if (!result.success && !result.skipped) {
+                      logWarn_ACU('[混合算法召回] 发送前召回未完成（fail-safe 继续剧情任务与发送）:', result.reason || 'unknown');
+                      warn('混合算法召回未完成，继续剧情任务与发送。');
+                    }
+                  });
+                } catch (error) {
+                  if (stopRequested || preSendController.signal.aborted
+                    || ((error instanceof DOMException || error instanceof Error) && error.name === 'AbortError')) {
+                    await stopSend();
+                    return;
+                  }
+                  logWarn_ACU('[混合算法召回] 发送前召回异常（fail-safe 继续剧情任务与发送）:', error);
+                  warn('混合算法召回异常，继续剧情任务与发送。');
                 }
-                if (agent) await agent;
+              } else if (recall) {
+                preSendPhase = 'summary_recall';
+                const agent = standaloneAgent ? runStandaloneAgent_ACU(originalText, preSendController.signal) : null;
+                if (vectorTableMode) {
+                  // 向量表格模式：rerank / 向量召回严格 fail-closed，失败必须阻断剧情推进与正文发送。
+                  try {
+                    const result = await runWithAbortSignal_ACU(preSendController.signal, () =>
+                      processSummaryVectorIndexBeforeGenerationWithUI_ACU({
+                        userInput: originalText,
+                        source: 'generation_after_commands',
+                        signal: preSendController.signal,
+                        assertActive: () => {
+                          takeoverLease.assertActive();
+                          throwIfAborted_ACU(preSendController.signal);
+                        },
+                      }),
+                    );
+                    if (!result.success && !result.skipped) {
+                      throw new Error('纪要召回未完成。');
+                    }
+                  } catch (error) {
+                    if (stopRequested || preSendController.signal.aborted) {
+                      await stopSend();
+                      return;
+                    }
+                    logWarn_ACU('[向量表格] 发送前召回失败，本次剧情推进与生成已停止:', error);
+                    showToastr_ACU('error', '纪要召回失败，本次生成已停止。', '向量表格');
+                    abortWithReason_ACU(preSendController, new DOMException('纪要召回失败，本次生成已停止。', 'AbortError'));
+                    await stopSend();
+                    return;
+                  }
+                  if (agent) await agent;
+                } else {
+                  try {
+                    const result = await runWithAbortSignal_ACU(preSendController.signal, () =>
+                      processSummaryVectorIndexBeforeGenerationWithUI_ACU({
+                        userInput: originalText,
+                        source: 'generation_after_commands',
+                        signal: preSendController.signal,
+                        assertActive: () => {
+                          takeoverLease.assertActive();
+                          throwIfAborted_ACU(preSendController.signal);
+                        },
+                      }),
+                    );
+                    if (!result.success && !result.skipped) warn('纪要召回未完成，继续剧情任务与发送。');
+                  } catch (error) {
+                    if (stopRequested || preSendController.signal.aborted) {
+                      await stopSend();
+                      return;
+                    }
+                    warn('纪要召回异常，继续剧情任务与发送。');
+                  }
+                  if (agent) await agent;
+                }
               }
               takeoverLease.assertActive();
-              if (stopRequested) {
-                stopSend();
+              if (stopRequested || preSendController.signal.aborted) {
+                await stopSend();
                 return;
               }
               if (needsPlan) {
@@ -1482,18 +1637,19 @@ export   function mainInitialize_ACU() {
                 takeoverLease.assertActive();
                 debug?.step('plot_result', { reason: result.action });
                 if (result.action === 'busy') {
-                  stopSend();
+                  await stopSend();
                   return;
                 }
                 if (stopRequested || result.blocked === true || result.apiRetriesExhausted === true
                   || result.action === 'failed' || result.action === 'skipped' || result.action === 'loop_retry'
                   || (result.action === 'aborted' && result.manual === true)) {
-                  stopSend();
+                  await stopSend();
                   _set_tempPlotToSave_ACU(null);
                   return;
                 }
                 if (result.action === 'planned' && result.finalMessage?.trim()) {
                   preSendPhase = 'message_writeback';
+                  plannedFinalMessage = result.finalMessage;
                   params.prompt = result.finalMessage;
                   if (userFloor) {
                     userFloor.message.mes = result.finalMessage;
@@ -1521,6 +1677,36 @@ export   function mainInitialize_ACU() {
                 preSendPhase = 'message_refresh';
                 await refreshMessageBlock_ACU(userFloor.index);
               }
+              if (continuationRedirect && !continuationRedirectSettled) {
+                continuationRedirectSettled = true;
+                const redirect = continuationRedirect;
+                const resendChat = chat;
+                const resendChatKey = currentChatFileIdentifier_ACU;
+                const resendIsolationKey = getCurrentIsolationKey_ACU();
+                if (plannedFinalMessage) {
+                  markPlotIntercept_ACU(plannedFinalMessage);
+                }
+                redirectPlotSendEvent_ACU(params, () => {
+                  const generate = async () => {
+                    const guard = {
+                      chat: resendChat,
+                      chatKey: resendChatKey,
+                      isolationKey: resendIsolationKey,
+                      expiresAt: Date.now() + 10_000,
+                    };
+                    pendingRedirectedSend = guard;
+                    try {
+                      return await invokeHostGenerateForRedirect('normal');
+                    } finally {
+                      if (pendingRedirectedSend === guard) pendingRedirectedSend = null;
+                    }
+                  };
+                  void redirect.resume(generate).catch((error) => {
+                    logWarn_ACU('[剧情推进] 自动续写重定向正文生成失败:', error);
+                    showToastr_ACU('error', '宿主正文生成失败，请检查聊天记录后重试。', '剧情推进');
+                  });
+                });
+              }
             } catch (error) {
               debug?.step('failed', { reason: 'exception', errorType: continuationDebugErrorType_ACU(error) });
               // 异常消息可能夹带用户输入或第三方载荷，只记录固定阶段与白名单错误类别。
@@ -1536,7 +1722,7 @@ export   function mainInitialize_ACU() {
                 ...(inputWriteFailure ? { inputWriteFailure } : {}),
               });
               if (needsPlan) {
-                stopSend();
+                await stopSend();
                 showToastr_ACU(
                   'error',
                   preSendPhase === 'input_writeback'
@@ -1546,8 +1732,10 @@ export   function mainInitialize_ACU() {
                 );
                 return;
               }
+              await cancelContinuationRedirect();
               warn('发送前处理异常，保留当前内容并继续发送。');
             } finally {
+              hostSignal?.removeEventListener('abort', forwardHostAbort);
               // 没交付最终指令时伪装把原文还给发送框，与解除伪装时原文一直留在输入框相同。
               disguise?.release(hostReads);
               clearUserSendIntent_ACU(generationContext);

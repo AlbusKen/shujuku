@@ -13,21 +13,29 @@ import {
 } from './fill-mode-preferences';
 
 export type VectorPipelineKind_ACU = 'vector' | 'crossfire';
+export type OptionalPlotFillMode_ACU = 'classic' | 'vector' | 'hybrid_algo';
+export const OPTIONAL_PLOT_FILL_MODES_ACU: readonly OptionalPlotFillMode_ACU[] = ['classic', 'vector', 'hybrid_algo'];
+
+export function isOptionalPlotFillMode_ACU(mode: FillMode_ACU): mode is OptionalPlotFillMode_ACU {
+  return mode === 'classic' || mode === 'vector' || mode === 'hybrid_algo';
+}
 
 export interface FillModeBehavior_ACU {
-  /** 模式允许剧情推进；实际运行还需 plotSettings.enabled。 */
+  /** 模式允许剧情推进；实际运行还需对应模式的剧情推进开关开启。 */
   plotAllowed: boolean;
+  /** 该模式下剧情推进的默认开关状态：llm / crossfire 默认开启，classic / vector / hybrid_algo 默认关闭。 */
+  plotDefaultEnabled: boolean;
   vectorPipeline: VectorPipelineKind_ACU | null;
   /** 本地纯算法召回门控（仅 hybrid_algo 为 true，零外部 Embedding/Rerank/LLM 召回请求）。 */
   localAlgoRecall: boolean;
 }
 
 const FILL_MODE_BEHAVIORS_ACU: Readonly<Record<FillMode_ACU, Readonly<FillModeBehavior_ACU>>> = {
-  classic: { plotAllowed: false, vectorPipeline: null, localAlgoRecall: false },
-  vector: { plotAllowed: false, vectorPipeline: 'vector', localAlgoRecall: false },
-  llm: { plotAllowed: true, vectorPipeline: null, localAlgoRecall: false },
-  crossfire: { plotAllowed: true, vectorPipeline: 'crossfire', localAlgoRecall: false },
-  hybrid_algo: { plotAllowed: false, vectorPipeline: null, localAlgoRecall: true },
+  classic: { plotAllowed: true, plotDefaultEnabled: false, vectorPipeline: null, localAlgoRecall: false },
+  vector: { plotAllowed: true, plotDefaultEnabled: false, vectorPipeline: 'vector', localAlgoRecall: false },
+  llm: { plotAllowed: true, plotDefaultEnabled: true, vectorPipeline: null, localAlgoRecall: false },
+  crossfire: { plotAllowed: true, plotDefaultEnabled: true, vectorPipeline: 'crossfire', localAlgoRecall: false },
+  hybrid_algo: { plotAllowed: true, plotDefaultEnabled: false, vectorPipeline: null, localAlgoRecall: true },
 };
 
 export function getFillModeBehavior_ACU(mode: FillMode_ACU): FillModeBehavior_ACU {

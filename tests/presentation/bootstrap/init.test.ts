@@ -36,6 +36,9 @@ const m = vi.hoisted(() => ({
   agentEnabled: false,
   vectorPipelineEnabled: vi.fn(() => true),
   vectorPlan: null as any,
+  hybridAlgoEnabled: false,
+  runHybridRecall: vi.fn(),
+  syncAgentGreenlights: vi.fn(),
   processBeforeGen: vi.fn(),
   orchestrate: vi.fn(),
   strategy1: vi.fn(), strategy2: vi.fn(), shouldProcessPlot: vi.fn(), evaluatePlot: vi.fn(), clearUserSendIntent: vi.fn(),
@@ -126,11 +129,18 @@ vi.mock('../../../src/service/worldbook/injection-engine', () => ({ resetScriptS
 vi.mock('../../../src/service/worldbook/request-table-worldbook', () => ({
   projectTableWorldbookForRequest_ACU: m.projectSwipeWorldbook,
 }));
-vi.mock('../../../src/service/agent/agent-standalone-runtime', async importOriginal => ({
-  ...await importOriginal<typeof import('../../../src/service/agent/agent-standalone-runtime')>(),
-  isAgentWorldbookModuleEnabled_ACU: () => m.agentEnabled,
-  runStandaloneAgentWorldbookDecision_ACU: m.standalone,
-}));
+vi.mock('../../../src/service/agent/agent-standalone-runtime', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/service/agent/agent-standalone-runtime')>();
+  return {
+    ...actual,
+    isAgentWorldbookModuleEnabled_ACU: () => m.agentEnabled,
+    runStandaloneAgentWorldbookDecision_ACU: m.standalone,
+    syncStandaloneAgentGreenlightsToLores_ACU: (...args: Parameters<typeof actual.syncStandaloneAgentGreenlightsToLores_ACU>) => {
+      m.syncAgentGreenlights(...args);
+      return actual.syncStandaloneAgentGreenlightsToLores_ACU(...args);
+    },
+  };
+});
 vi.mock('../../../src/service/agent/agent-worldbook-runtime-state', async importOriginal => ({
   ...await importOriginal<typeof import('../../../src/service/agent/agent-worldbook-runtime-state')>(),
   isAgentWorldbookRuntimeEnabled_ACU: () => m.agentEnabled,
@@ -163,7 +173,14 @@ vi.mock('../../../src/presentation/components/plot-planning-ui', () => ({ runOpt
 vi.mock('../../../src/presentation/components/summary-vector-index-ui', () => ({ processSummaryVectorIndexBeforeGenerationWithUI_ACU: (...args: any[]) => m.processBeforeGen(...args), shouldRebuildSummaryVectorIndexWithUI_ACU: (...args: any[]) => m.shouldRebuild(...args), rebuildCurrentSummaryVectorIndexWithUI_ACU: (...args: any[]) => m.rebuild(...args) }));
 vi.mock('../../../src/service/vector/summary-vector-index-cache-service', () => ({ preloadSummaryVectorIndexCacheForCurrentChat_ACU: (...args: any[]) => m.preload(...args) }));
 vi.mock('../../../src/service/vector/summary-vector-index-flush-queue', () => ({ restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU: (...args: any[]) => m.restoreFlush(...args) }));
-vi.mock('../../../src/service/fill-mode/fill-mode-gate', () => ({ isVectorPipelineEnabledForCurrentChat_ACU: () => m.vectorPipelineEnabled(), getVectorPipelinePlanForCurrentChat_ACU: () => m.vectorPlan }));
+vi.mock('../../../src/service/fill-mode/fill-mode-gate', () => ({
+  isVectorPipelineEnabledForCurrentChat_ACU: () => m.vectorPipelineEnabled(),
+  getVectorPipelinePlanForCurrentChat_ACU: () => m.vectorPlan,
+  isHybridAlgoRecallEnabledForCurrentChat_ACU: () => m.hybridAlgoEnabled,
+}));
+vi.mock('../../../src/service/hybrid-algo-recall/runtime', () => ({
+  runHybridAlgoNormalModeRecall_ACU: (...args: any[]) => m.runHybridRecall(...args),
+}));
 vi.mock('../../../src/service/vector/summary-vector-index-realign-state', () => ({ markSummaryVectorIndexDirtyForRealign_ACU: vi.fn() }));
 vi.mock('../../../src/service/continuation/internal-ai-events', () => ({
   bindContinuationInternalAiGenerationStarted_ACU: (...args: any[]) => m.bindInternalGeneration(...args),
@@ -284,6 +301,9 @@ beforeEach(() => {
   m.isAutoUpdatingCard = false;
   m.autoFillSchedulingPendingCount = 0;
   m.vectorPlan = null;
+  m.hybridAlgoEnabled = false;
+  m.runHybridRecall.mockReset().mockResolvedValue({ success: true, blueLightCount: 1 });
+  m.syncAgentGreenlights.mockReset();
   m.skipIntercept.mockReturnValue(false);
   m.ensureSeed.mockResolvedValue(false);
   m.isQuiet.mockReturnValue(false);
@@ -1875,7 +1895,7 @@ describe('发送前处理楼层生命周期', () => {
     expect(m.strategy1).not.toHaveBeenCalled();
     expect(m.strategy2).toHaveBeenCalledOnce();
     expect(m.processBeforeGen).toHaveBeenCalledOnce();
-    expect(bridge.prepareHostGenerationRedirect).not.toHaveBeenCalled();
+    expect(bridge.prepareHostGenerationRedirect).toHaveBeenCalledOnce();
     expect(document.querySelector('#chat [data-acu-virtual-floor]')).toBeNull();
     expect(document.body.dataset.generating).toBeUndefined();
     expect(document.querySelector<HTMLElement>('#mes_stop')!.style.display).toBe('none');
@@ -1912,7 +1932,7 @@ describe('发送前处理楼层生命周期', () => {
     expect(m.api.addOneMessage).not.toHaveBeenCalled();
     expect(m.saveChat).not.toHaveBeenCalled();
     expect(m.strategy2).toHaveBeenCalledTimes(stopResults.length);
-    expect(bridge.prepareHostGenerationRedirect).not.toHaveBeenCalled();
+    expect(bridge.prepareHostGenerationRedirect).toHaveBeenCalledTimes(stopResults.length);
     // 已有用户楼沿同一写回路径保存与刷新；保存失败仍允许原请求继续。
     const user = { is_user: true, mes: '任务后保存失败原输入' };
     m.api.chat.push(user);
@@ -2217,7 +2237,7 @@ describe('向量模式宿主普通发送', () => {
   beforeEach(() => {
     m.vectorPlan = { kind: 'vector' };
     m.shouldProcessSummary.mockReturnValue(true);
-    m.shouldProcessPlot.mockReturnValue(true);
+    m.shouldProcessPlot.mockReturnValue(false);
   });
 
   async function hostSend(consume: () => void, params: any = {}, lores = { globalLore: [] as any[], characterLore: [] as any[], chatLore: [] as any[], personaLore: [] as any[] }) {
@@ -2720,5 +2740,172 @@ describe('零层真实宿主发送接管', () => {
       }
       vi.resetModules();
     }
+  });
+});
+
+describe('全模式剧情推进单管线串联与自动续写重定向桥', () => {
+  it('hybrid_algo + runPlot：发送前单管线先召回点亮蓝灯再进入剧情规划，失败则 fail-safe 继续规划', async () => {
+    m.hybridAlgoEnabled = true;
+    m.shouldProcessPlot.mockReturnValue(true);
+    m.shouldProcessSummary.mockReturnValue(false);
+    m.api.chat = [{ is_user: false, mes: '历史' }];
+    m.input = '算法模式开启剧情推进';
+    const order: string[] = [];
+    m.ensureSeed.mockImplementation(async () => { order.push('seed'); return false; });
+    m.runHybridRecall.mockImplementationOnce(async (opts: any) => {
+      order.push(`hybrid_recall:${opts.userInput}`);
+      expect(opts.source).toBe('generation_after_commands');
+      expect(opts.signal).toBeInstanceOf(AbortSignal);
+      return { success: true, blueLightCount: 2 };
+    });
+    m.strategy2.mockImplementationOnce(async (text: string) => {
+      order.push(`plot:${text}`);
+      return { action: 'planned', finalMessage: '融合蓝灯后的最终指令' };
+    });
+    const params: any = {};
+    await expect(m.api.eventSource.emit('after_commands', 'normal', params, false)).resolves.toBeUndefined();
+    expect(order).toEqual(['seed', 'hybrid_recall:算法模式开启剧情推进', 'plot:算法模式开启剧情推进']);
+    expect(params.prompt).toBe('融合蓝灯后的最终指令');
+    expect(m.input).toBe('融合蓝灯后的最终指令');
+
+    // hybrid_algo 召回异常时 fail-safe 放行剧情规划
+    m.input = '召回异常轮';
+    m.runHybridRecall.mockRejectedValueOnce(new Error('recall boom'));
+    m.strategy2.mockResolvedValueOnce({ action: 'planned', finalMessage: '异常放行规划结果' });
+    const params2: any = {};
+    await expect(m.api.eventSource.emit('after_commands', 'normal', params2, false)).resolves.toBeUndefined();
+    expect(params2.prompt).toBe('异常放行规划结果');
+    expect(m.strategy2).toHaveBeenCalledTimes(2);
+  });
+
+  it('hybrid_algo + !runPlot 与 hybrid_algo regenerate：保持无感 pendingVectorSend 快路径，不进剧情规划', async () => {
+    m.hybridAlgoEnabled = true;
+    m.shouldProcessPlot.mockReturnValue(false);
+    m.api.chat = [{ is_user: false, mes: '历史' }];
+    m.input = '仅算法无感发送';
+    await expect(m.api.eventSource.emit('after_commands', 'normal', {}, false)).resolves.toBeUndefined();
+    expect(m.beginDisguise).not.toHaveBeenCalled();
+    expect(m.strategy2).not.toHaveBeenCalled();
+    m.api.chat.push({ is_user: true, mes: '仅算法无感发送' });
+    await m.api.eventSource.emit('user_message_rendered', 1);
+    await m.api.eventSource.emit('generate_after_data', {}, false);
+    expect(m.runHybridRecall).toHaveBeenCalledOnce();
+
+    // 即使剧情开关开启，regenerate 仍走无感快路径不触发剧情规划
+    m.runHybridRecall.mockClear();
+    m.shouldProcessPlot.mockReturnValue(true);
+    m.input = '';
+    m.api.chat = [{ is_user: true, mes: '编辑后的用户发言' }, { is_user: false, mes: '旧AI回复' }];
+    await expect(m.api.eventSource.emit('after_commands', 'regenerate', {}, false)).resolves.toBeUndefined();
+    expect(m.strategy1).not.toHaveBeenCalled();
+    expect(m.strategy2).not.toHaveBeenCalled();
+    const lores = { globalLore: [] as any[] };
+    await m.api.eventSource.emit('worldinfo_entries_loaded', lores);
+    await m.api.eventSource.emit('generate_after_data', {}, false);
+    expect(m.runHybridRecall).toHaveBeenCalledOnce();
+  });
+
+  it('vector + runPlot：先向量召回再规划；向量召回失败时 fail-closed 阻断剧情与发送', async () => {
+    m.vectorPlan = { kind: 'vector' };
+    m.shouldProcessSummary.mockReturnValue(true);
+    m.shouldProcessPlot.mockReturnValue(true);
+    m.api.chat = [{ is_user: false, mes: '历史' }];
+
+    // 1. 成功路径：先召回后规划
+    m.input = '向量开启剧情';
+    const order: string[] = [];
+    m.processBeforeGen.mockImplementationOnce(async (opts: any) => {
+      order.push(`vector_recall:${opts.userInput}`);
+      return { success: true, injectedCount: 2 };
+    });
+    m.strategy2.mockImplementationOnce(async (text: string) => {
+      order.push(`plot:${text}`);
+      return { action: 'planned', finalMessage: '向量蓝灯剧情指令' };
+    });
+    const params: any = {};
+    await expect(m.api.eventSource.emit('after_commands', 'normal', params, false)).resolves.toBeUndefined();
+    expect(order).toEqual(['vector_recall:向量开启剧情', 'plot:向量开启剧情']);
+    expect(params.prompt).toBe('向量蓝灯剧情指令');
+
+    // 2. 失败路径：fail-closed 阻断剧情推进与正文发送
+    m.input = '向量失败轮';
+    m.processBeforeGen.mockResolvedValueOnce({ success: false, reason: 'rerank_failed' });
+    await expect(m.api.eventSource.emit('after_commands', 'normal', {}, false)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(m.strategy2).toHaveBeenCalledTimes(1);
+    expect(showToastr_ACU).toHaveBeenCalledWith('error', '纪要召回失败，本次生成已停止。', '向量表格');
+  });
+
+  it('自动续写重定向桥：规划成功经 redirect.resume 重发并放行二次 after_commands；失败/中止经 redirect.cancel 干净结束', async () => {
+    vi.useFakeTimers();
+    m.hybridAlgoEnabled = true;
+    m.shouldProcessPlot.mockReturnValue(true);
+    m.api.chat = [{ is_user: false, mes: '历史回复' }];
+
+    // 1. 成功路径：hybrid_algo + plot + continuation handoff
+    const handoffOk = {
+      resume: vi.fn(async (generate: () => Promise<unknown>) => { await generate(); }),
+      cancel: vi.fn(async () => undefined),
+    };
+    const bridge = {
+      prepareHostGenerationRedirect: vi.fn(async () => handoffOk),
+      onGenerationStarted: vi.fn(() => true),
+    };
+    m.continuationBridge = bridge;
+    m.generationStarted!('normal', {}, false);
+    const seq1 = m.gate.generationSeq;
+    m.input = '续写原始指令';
+    m.runHybridRecall.mockResolvedValueOnce({ success: true, blueLightCount: 1 });
+    m.strategy2.mockResolvedValueOnce({ action: 'planned', finalMessage: '续写经剧情规划后的指令' });
+    m.generate.mockImplementationOnce(async () => {
+      // 重定向重发会再次触发 GENERATION_AFTER_COMMANDS，必须被一次性令牌放行而不重跑召回与规划
+      await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    });
+    const params: any = {};
+    await expect(m.api.eventSource.emit('after_commands', 'normal', params, false)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(bridge.prepareHostGenerationRedirect).toHaveBeenCalledExactlyOnceWith(seq1);
+    expect(m.input).toBe('续写经剧情规划后的指令');
+    expect(handoffOk.cancel).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(handoffOk.resume).toHaveBeenCalledOnce();
+    expect(m.generate).toHaveBeenCalledExactlyOnceWith('normal');
+    // 二次 after_commands 未重跑召回或规划
+    expect(m.runHybridRecall).toHaveBeenCalledOnce();
+    expect(m.strategy2).toHaveBeenCalledOnce();
+
+    // 2. 失败/中止路径：调用 redirect.cancel，不重发正文
+    const handoffFail = {
+      resume: vi.fn(async (generate: () => Promise<unknown>) => { await generate(); }),
+      cancel: vi.fn(async () => undefined),
+    };
+    bridge.prepareHostGenerationRedirect.mockResolvedValueOnce(handoffFail);
+    m.generationStarted!('normal', {}, false);
+    const seq2 = m.gate.generationSeq;
+    m.input = '续写规划失败指令';
+    m.runHybridRecall.mockResolvedValueOnce({ success: true, blueLightCount: 1 });
+    m.strategy2.mockResolvedValueOnce({ action: 'failed', blocked: true });
+    await expect(m.api.eventSource.emit('after_commands', 'normal', {}, false)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(bridge.prepareHostGenerationRedirect).toHaveBeenLastCalledWith(seq2);
+    expect(handoffFail.cancel).toHaveBeenCalledOnce();
+    expect(handoffFail.resume).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(m.generate).toHaveBeenCalledOnce();
+  });
+
+  it('syncAgentLores：独立 Agent 返回空绿灯数组时仍同步给 syncStandaloneAgentGreenlightsToLores_ACU', async () => {
+    m.agentEnabled = true;
+    m.hybridAlgoEnabled = true;
+    m.shouldProcessPlot.mockReturnValue(false);
+    m.standalone.mockResolvedValueOnce({ status: 'applied', greenlightCount: 0, greenlights: [] });
+    m.api.chat = [{ is_user: false, mes: '历史' }];
+    m.input = '空绿灯轮次';
+    await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+    m.api.chat.push({ is_user: true, mes: '空绿灯轮次' });
+    await m.api.eventSource.emit('user_message_rendered', 1);
+    const lores = { entries: [{ world: 'book', uid: 1, constant: true }] };
+    await m.api.eventSource.emit('worldinfo_entries_loaded', lores);
+    await m.api.eventSource.emit('generate_after_data', {}, false);
+    expect(m.syncAgentGreenlights).toHaveBeenCalledWith(lores.entries, []);
+    m.agentEnabled = false;
   });
 });

@@ -14,7 +14,8 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
 
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 import { setChatScopedConfigContainer_ACU, normalizeChatScopedConfigContainer_ACU, peekChatScopedConfigContainer_ACU } from '../../../src/data/storage/chat-history';
-import { globalMeta_ACU } from '../../../src/data/repositories/profile-repo';
+import { globalMeta_ACU, saveGlobalMeta_ACU } from '../../../src/data/repositories/profile-repo';
+import * as profileRepo_ACU from '../../../src/data/repositories/profile-repo';
 import {
   FILL_MODE_PREFERENCES_KEY_ACU,
   HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU,
@@ -33,16 +34,22 @@ import {
 import { stageChatFillModeRecord_ACU, resolveCurrentChatFillMode_ACU, resolveUnrecordedChatFillMode_ACU } from '../../../src/service/fill-mode/fill-mode-chat-record';
 import { getFillModeBehavior_ACU, resolveFillPlan_ACU } from '../../../src/service/fill-mode/fill-mode-resolver';
 import {
+  OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU,
   evaluatePlotPermissionForCurrentChat_ACU,
   getHybridAlgoRecallPlanForCurrentChat_ACU,
   getVectorPipelinePlanForCurrentChat_ACU,
   isHybridAlgoRecallEnabledForCurrentChat_ACU,
   isPlotAllowedForCurrentChat_ACU,
+  isPlotEnabledForFillMode_ACU,
   isVectorPipelineEnabledForCurrentChat_ACU,
+  setEffectivePlotEnabledForCurrentChat_ACU,
+  setPlotEnabledForFillMode_ACU,
 } from '../../../src/service/fill-mode/fill-mode-gate';
 
 let chat: any[] = [];
 const savedPreferences = globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU];
+const savedOptionalPlot = globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+const savedPlotEnabledGlobal = globalMeta_ACU.plotEnabledGlobal;
 
 function seedContainer(mutate: (container: Record<string, any>) => void): void {
   const container = normalizeChatScopedConfigContainer_ACU(peekChatScopedConfigContainer_ACU(chat));
@@ -91,21 +98,27 @@ beforeEach(() => {
   h.settings = { plotSettings: { enabled: true } };
   _set_SillyTavern_API_ACU({ chat, chatMetadata: {}, getCurrentChatId: () => 'chat-1' } as any);
   delete globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU];
+  delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+  globalMeta_ACU.plotEnabledGlobal = true;
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   _set_SillyTavern_API_ACU(undefined);
   if (savedPreferences === undefined) delete globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU];
   else globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU] = savedPreferences;
+  if (savedOptionalPlot === undefined) delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+  else globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = savedOptionalPlot;
+  globalMeta_ACU.plotEnabledGlobal = savedPlotEnabledGlobal;
 });
 
 describe('填表模式行为映射与偏好校验', () => {
-  it('五种模式对应剧情推进、向量管线与本地混合算法门控', () => {
-    expect(getFillModeBehavior_ACU('classic')).toEqual({ plotAllowed: false, vectorPipeline: null, localAlgoRecall: false });
-    expect(getFillModeBehavior_ACU('vector')).toEqual({ plotAllowed: false, vectorPipeline: 'vector', localAlgoRecall: false });
-    expect(getFillModeBehavior_ACU('llm')).toEqual({ plotAllowed: true, vectorPipeline: null, localAlgoRecall: false });
-    expect(getFillModeBehavior_ACU('crossfire')).toEqual({ plotAllowed: true, vectorPipeline: 'crossfire', localAlgoRecall: false });
-    expect(getFillModeBehavior_ACU('hybrid_algo')).toEqual({ plotAllowed: false, vectorPipeline: null, localAlgoRecall: true });
+  it('五种模式对应剧情推进、默认开关、向量管线与本地混合算法门控', () => {
+    expect(getFillModeBehavior_ACU('classic')).toEqual({ plotAllowed: true, plotDefaultEnabled: false, vectorPipeline: null, localAlgoRecall: false });
+    expect(getFillModeBehavior_ACU('vector')).toEqual({ plotAllowed: true, plotDefaultEnabled: false, vectorPipeline: 'vector', localAlgoRecall: false });
+    expect(getFillModeBehavior_ACU('llm')).toEqual({ plotAllowed: true, plotDefaultEnabled: true, vectorPipeline: null, localAlgoRecall: false });
+    expect(getFillModeBehavior_ACU('crossfire')).toEqual({ plotAllowed: true, plotDefaultEnabled: true, vectorPipeline: 'crossfire', localAlgoRecall: false });
+    expect(getFillModeBehavior_ACU('hybrid_algo')).toEqual({ plotAllowed: true, plotDefaultEnabled: false, vectorPipeline: null, localAlgoRecall: true });
   });
 
   it('运行计划只由模式决定，hybrid_algo 输出独立召回参数且禁用向量管线', () => {
@@ -227,7 +240,7 @@ describe('当前对话模式（真实 scoped container 播种）', () => {
     seedRecord(mode);
     expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ mode, source: 'chat', recordStatus: 'recorded' });
     const behavior = getFillModeBehavior_ACU(mode);
-    expect(isPlotAllowedForCurrentChat_ACU()).toBe(behavior.plotAllowed);
+    expect(isPlotAllowedForCurrentChat_ACU()).toBe(behavior.plotDefaultEnabled);
     expect(isVectorPipelineEnabledForCurrentChat_ACU()).toBe(behavior.vectorPipeline !== null);
     expect(getVectorPipelinePlanForCurrentChat_ACU()?.kind ?? null).toBe(behavior.vectorPipeline);
     expect(isHybridAlgoRecallEnabledForCurrentChat_ACU()).toBe(behavior.localAlgoRecall);
@@ -244,10 +257,48 @@ describe('当前对话模式（真实 scoped container 播种）', () => {
     }
   });
 
-  it('记录 classic 且飞行开关未启用：仍是 classic，不推进剧情', () => {
+  it('记录 classic 且飞行开关未启用：默认关闭剧情推进（plot_disabled），手动开启后放行', () => {
     seedRecord('classic');
     expect(resolveCurrentChatFillMode_ACU().mode).toBe('classic');
-    expect(evaluatePlotPermissionForCurrentChat_ACU()).toMatchObject({ allowed: false, reason: 'fill_mode_no_plot' });
+    expect(evaluatePlotPermissionForCurrentChat_ACU()).toMatchObject({ allowed: false, reason: 'plot_disabled' });
+
+    vi.spyOn(profileRepo_ACU, 'saveGlobalMeta_ACU').mockReturnValue(true);
+    expect(setEffectivePlotEnabledForCurrentChat_ACU(true)).toEqual({ ok: true, mode: 'classic', enabled: true });
+    expect(evaluatePlotPermissionForCurrentChat_ACU()).toMatchObject({ allowed: true, reason: 'allowed' });
+  });
+
+  it('非 LLM 模式剧情开关独立持久化、互不污染且不触碰 plotEnabledGlobal，写入失败完整回滚', () => {
+    const saveSpy = vi.spyOn(profileRepo_ACU, 'saveGlobalMeta_ACU').mockReturnValue(true);
+    h.settings = { plotSettings: { enabled: true } };
+    globalMeta_ACU.plotEnabledGlobal = true;
+
+    // 读时纯只读：未设置时不改写 globalMeta
+    expect(isPlotEnabledForFillMode_ACU('hybrid_algo')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(globalMeta_ACU, OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU)).toBe(false);
+
+    // 仅开启 hybrid_algo，不影响 classic / vector / plotEnabledGlobal
+    expect(setPlotEnabledForFillMode_ACU('hybrid_algo', true)).toEqual({ ok: true, mode: 'hybrid_algo', enabled: true });
+    expect(globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU]).toEqual({ hybrid_algo: true });
+    expect(isPlotEnabledForFillMode_ACU('hybrid_algo')).toBe(true);
+    expect(isPlotEnabledForFillMode_ACU('classic')).toBe(false);
+    expect(isPlotEnabledForFillMode_ACU('vector')).toBe(false);
+    expect(globalMeta_ACU.plotEnabledGlobal).toBe(true);
+    expect(h.settings.plotSettings.enabled).toBe(true);
+
+    // 关闭 llm 不污染 hybrid_algo 的独立开关
+    expect(setPlotEnabledForFillMode_ACU('llm', false)).toEqual({ ok: true, mode: 'llm', enabled: false });
+    expect(globalMeta_ACU.plotEnabledGlobal).toBe(false);
+    expect(h.settings.plotSettings.enabled).toBe(false);
+    expect(isPlotEnabledForFillMode_ACU('hybrid_algo')).toBe(true);
+
+    // 保存失败时回滚内存快照
+    saveSpy.mockReturnValueOnce(false);
+    const failed = setPlotEnabledForFillMode_ACU('vector', true);
+    expect(failed.ok).toBe(false);
+    expect(failed.enabled).toBe(false);
+    expect(isPlotEnabledForFillMode_ACU('vector')).toBe(false);
+    expect(globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU]).toEqual({ hybrid_algo: true });
+    expect(saveGlobalMeta_ACU).toHaveBeenCalled();
   });
 
   it('记录 llm 且飞行开关残留开启：以记录为准', () => {
@@ -308,7 +359,7 @@ describe('当前对话模式（真实 scoped container 播种）', () => {
   it.each(['classic', 'vector', 'llm', 'crossfire', 'hybrid_algo'] as const)('无记录新对话按偏好 %s', (mode) => {
     seedPreferredMode(mode);
     expect(resolveCurrentChatFillMode_ACU()).toMatchObject({ mode, source: 'preferred', recordStatus: 'absent' });
-    expect(isPlotAllowedForCurrentChat_ACU()).toBe(getFillModeBehavior_ACU(mode).plotAllowed);
+    expect(isPlotAllowedForCurrentChat_ACU()).toBe(getFillModeBehavior_ACU(mode).plotDefaultEnabled);
     expect(isHybridAlgoRecallEnabledForCurrentChat_ACU()).toBe(getFillModeBehavior_ACU(mode).localAlgoRecall);
   });
 

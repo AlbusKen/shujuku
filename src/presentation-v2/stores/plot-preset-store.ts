@@ -8,6 +8,9 @@ import { defineStore } from 'pinia';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { saveSettings_ACU, setGlobalPlotEnabled_ACU } from '../../service/settings/settings-service';
 import { setFeatureApiPreset_ACU } from '../../service/settings/feature-preset-reference-service';
+import { resolveCurrentChatFillMode_ACU } from '../../service/fill-mode/fill-mode-chat-record';
+import { isPlotEnabledForFillMode_ACU, setPlotEnabledForFillMode_ACU } from '../../service/fill-mode/fill-mode-gate';
+import { isOptionalPlotFillMode_ACU } from '../../service/fill-mode/fill-mode-resolver';
 import { DEFAULT_PLOT_SETTINGS_ACU } from '../../shared/defaults-json.js';
 import {
   applyGlobalPlotPresetSelectionForEditor_ACU,
@@ -33,7 +36,7 @@ export interface AcuV2PlotPreset {
 }
 
 interface PlotPresetState {
-  /** 启用开关（绑定 settings_ACU.plotSettings.enabled）。 */
+  /** 当前填表模式实际生效的剧情推进开关（llm/crossfire 绑定 plotEnabledGlobal；其余模式绑定独立开关）。 */
   enabled: boolean;
   /** 等待期解除发送伪装；独立全局设置，不随预设切换。 */
   sendDisguiseDisabled: boolean;
@@ -175,7 +178,12 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
     refreshFromSettings(): void {
       ensureSettingsShape();
       const plot = settings_ACU.plotSettings as Record<string, any>;
-      this.enabled = plot.enabled === true;
+      try {
+        const currentMode = resolveCurrentChatFillMode_ACU().mode;
+        this.enabled = isPlotEnabledForFillMode_ACU(currentMode);
+      } catch {
+        this.enabled = plot.enabled === true;
+      }
       this.sendDisguiseDisabled = settings_ACU.plotSendDisguiseDisabled === true;
       this.presets = readPresetList();
       const defaultName = normalizePlotPresetSelectionValue_ACU(plot.lastUsedPresetName || '');
@@ -190,12 +198,24 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       this.taskApiOverrides = cleaned;
     },
 
-    /** 设置剧情推进总开关。 */
+    /** 设置当前填表模式的剧情推进开关；非 LLM 模式写入独立持久化字段，不污染 plotEnabledGlobal。 */
     setEnabled(enabled: boolean): void {
       const next = !!enabled;
+      let currentMode: ReturnType<typeof resolveCurrentChatFillMode_ACU>['mode'] = 'llm';
+      try {
+        currentMode = resolveCurrentChatFillMode_ACU().mode;
+      } catch {
+        currentMode = 'llm';
+      }
+      if (isOptionalPlotFillMode_ACU(currentMode)) {
+        const result = setPlotEnabledForFillMode_ACU(currentMode, next);
+        this.enabled = result.enabled;
+        return;
+      }
       this.enabled = next;
       try {
-        setGlobalPlotEnabled_ACU(next);
+        const persisted = setGlobalPlotEnabled_ACU(next);
+        if (typeof persisted === 'boolean') this.enabled = persisted;
       } catch {
         if (settings_ACU.plotSettings) (settings_ACU.plotSettings as Record<string, any>).enabled = next;
       }

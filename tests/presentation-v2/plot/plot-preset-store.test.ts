@@ -24,7 +24,7 @@ function createSettings() {
   } as any;
 }
 
-async function importStore(settings: any) {
+async function importStore(settings: any, fillMode: 'classic' | 'vector' | 'llm' | 'crossfire' | 'hybrid_algo' = 'llm') {
   vi.resetModules();
   const saveSettings = vi.fn(() => ({ saved: true }));
   const setGlobalPlotEnabled = vi.fn((val: boolean) => {
@@ -62,13 +62,25 @@ async function importStore(settings: any) {
     clearPlotPresetBindingForChat_ACU: vi.fn(),
   }));
 
-  const [{ setActivePinia, createPinia }, { usePlotPresetStore }] = await Promise.all([
+  const [profileRepo, { setActivePinia, createPinia }, { usePlotPresetStore }] = await Promise.all([
+    import('../../../src/data/repositories/profile-repo'),
     import('pinia'),
     import('../../../src/presentation-v2/stores/plot-preset-store'),
   ]);
+  delete profileRepo.globalMeta_ACU.optionalPlotEnabledByModeGlobal;
+  profileRepo.globalMeta_ACU.plotEnabledGlobal = settings.plotSettings?.enabled === true;
+  profileRepo.globalMeta_ACU.formFillPreferencesGlobal = {
+    schemaVersion: 1,
+    selectedMode: fillMode,
+    classic: { recentChronicleRows: 15 },
+    vector: { resultCount: 30, minScore: 0.35, candidateLimit: 200 },
+  };
+  const saveGlobalMetaSpy = vi.spyOn(profileRepo, 'saveGlobalMeta_ACU').mockReturnValue(true);
   setActivePinia(createPinia());
   return {
     store: usePlotPresetStore(),
+    profileRepo,
+    saveGlobalMetaSpy,
     saveSettings,
     setGlobalPlotEnabled,
     switchCurrentChatPlotPreset,
@@ -114,9 +126,9 @@ describe('usePlotPresetStore', () => {
     expect(store.isChatOverridden).toBe(false);
   });
 
-  it('setEnabled 调 setGlobalPlotEnabled_ACU 并触发保存', async () => {
+  it('setEnabled 在 llm 模式调 setGlobalPlotEnabled_ACU 并触发保存', async () => {
     const settings = createSettings();
-    const { store, setGlobalPlotEnabled, saveSettings } = await importStore(settings);
+    const { store, setGlobalPlotEnabled, saveSettings } = await importStore(settings, 'llm');
     store.refreshFromSettings();
 
     store.setEnabled(true);
@@ -124,6 +136,33 @@ describe('usePlotPresetStore', () => {
     expect(setGlobalPlotEnabled).toHaveBeenCalledWith(true);
     expect(saveSettings).toHaveBeenCalled();
     expect(store.enabled).toBe(true);
+  });
+
+  it('非 LLM 模式默认关闭且切换写独立字段，不污染 plotEnabledGlobal，失败时回滚', async () => {
+    const settings = createSettings();
+    settings.plotSettings.enabled = true;
+    const { store, profileRepo, saveGlobalMetaSpy, setGlobalPlotEnabled } = await importStore(settings, 'hybrid_algo');
+    store.refreshFromSettings();
+
+    expect(store.enabled).toBe(false);
+    expect(profileRepo.globalMeta_ACU.plotEnabledGlobal).toBe(true);
+
+    store.setEnabled(true);
+    expect(store.enabled).toBe(true);
+    expect(profileRepo.globalMeta_ACU.optionalPlotEnabledByModeGlobal).toEqual({ hybrid_algo: true });
+    expect(setGlobalPlotEnabled).not.toHaveBeenCalled();
+    expect(profileRepo.globalMeta_ACU.plotEnabledGlobal).toBe(true);
+
+    // 切换到 classic，独立开关仍默认关
+    profileRepo.globalMeta_ACU.formFillPreferencesGlobal.selectedMode = 'classic';
+    store.refreshFromSettings();
+    expect(store.enabled).toBe(false);
+
+    // 持久化失败时回滚
+    saveGlobalMetaSpy.mockReturnValueOnce(false);
+    store.setEnabled(true);
+    expect(store.enabled).toBe(false);
+    expect(profileRepo.globalMeta_ACU.optionalPlotEnabledByModeGlobal).toEqual({ hybrid_algo: true });
   });
 
   it('setActivePresetForCurrentChat 走 switchCurrentChatPlotPreset_ACU', async () => {
