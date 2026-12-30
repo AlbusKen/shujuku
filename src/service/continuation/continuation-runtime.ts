@@ -15,9 +15,9 @@ import { StageExecutionEngine_ACU, type ContinuationExecutionSnapshot_ACU, type 
 import { ContinuationAgentTurnPlanner_ACU } from './agent/agent-main-loop';
 import { readAgentConversation_ACU, renderAgentConversationMessages_ACU } from './agent/agent-conversation-store';
 import {
-  extractAgentRecallCodesFromChat_ACU,
   renderAgentStoryOverview_ACU,
   renderAgentStoryTail_ACU,
+  resolveAgentRecallCodesForCurrentChat_ACU,
   type AgentContextRules_ACU,
 } from './agent/agent-placeholder-resolver';
 import { readAgentModuleSnapshot_ACU, renderAgentChronology_ACU, renderAgentConstraints_ACU, renderAgentHooksByIds_ACU, renderAgentInfoGapByIds_ACU, renderAgentStoryArc_ACU } from './agent/agent-module-store';
@@ -162,7 +162,7 @@ function buildResolvers_ACU(task: ContinuationTask_ACU, stage: ContinuationStage
     $ORIGIN_INSTRUCTION: () => task.originInstruction,
     $USER_REQUIREMENTS: () => renderAgentUserRequirements_ACU(readModules(), task.originInstruction),
     $1: async () => `${renderAgentWorldbookBrowseCatalog_ACU(await loadContinuationWorldbookSnapshot_ACU())}\n写阶段标签之前，如需查阅，先输出 JSON：{"action":"read","reads":["$WORLDBOOK:书名:uid"]} 或 {"action":"search","query":"关键词","scope":["worldbook"]}。不要把设定全文写进标签。`,
-    $STORY_OVERVIEW: () => renderAgentStoryOverview_ACU({ recallCodes: extractAgentRecallCodesFromChat_ACU(readChat()) }),
+    $STORY_OVERVIEW: () => renderAgentStoryOverview_ACU({ recallCodes: resolveAgentRecallCodesForCurrentChat_ACU(readChat()) }),
     $STORY_TAIL: storyTail,
     $STAGE_HISTORY: () => serializeStageHistory_ACU(task),
     $COMPLETED_STAGE_PART: () => completedPrefix_ACU(stage, revision),

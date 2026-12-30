@@ -37,6 +37,10 @@ import { normalizeAmCode_ACU } from '../worldbook-context';
 import { applyContextTagFilters_ACU } from '../../runtime/helpers-context-tags';
 import { renderAgentUserRequirements_ACU } from './agent-user-requirements';
 import { isAiMessage_ACU } from '../../runtime/message-handler';
+import * as stateManager_ACU from '../../runtime/state-manager';
+import * as fillModeGate_ACU from '../../fill-mode/fill-mode-gate';
+import * as hybridAlgoRuntime_ACU from '../../hybrid-algo-recall/runtime';
+import type { HybridAlgoRecallDiagnosticSnapshot_ACU } from '../../hybrid-algo-recall/runtime';
 
 export const AGENT_TABLE_TOKEN_PREFIX_ACU = '$TABLE:';
 export const AGENT_STORY_RANGE_TOKEN_PREFIX_ACU = '$STORY_RANGE:';
@@ -159,6 +163,66 @@ export function extractAgentRecallCodesFromChat_ACU(chat: readonly any[]): strin
       .filter((code): code is string => code !== null))];
   }
   return [];
+}
+
+/**
+ * 解析当前对话用于 `$STORY_OVERVIEW` 展开纪要全文的召回 AM 码：
+ * 1. 优先从最后一个用户楼层提取剧情推进写回的 AM 码；
+ * 2. 提取不到且当前对话处于 `hybrid_algo` 模式时，回退读取最近一次混合算法召回诊断快照中
+ *    与当前 `chatFileIdentifier + isolationKey` 严格匹配的 `selectedIndexCodes`（不跨聊串数据）；
+ * 3. 非 `hybrid_algo` 模式或作用域不匹配时返回空数组，不误复用。
+ */
+export function resolveAgentRecallCodesForCurrentChat_ACU(chat: readonly any[]): string[] {
+  const fromChat = extractAgentRecallCodesFromChat_ACU(chat);
+  if (fromChat.length > 0) return fromChat;
+
+  let isHybridAlgoMode = false;
+  try {
+    const fn = (fillModeGate_ACU as Record<string, unknown>).isHybridAlgoRecallEnabledForCurrentChat_ACU;
+    isHybridAlgoMode = typeof fn === 'function' && Boolean((fn as () => unknown)());
+  } catch {
+    isHybridAlgoMode = false;
+  }
+  if (!isHybridAlgoMode) return [];
+
+  let currentChatFileIdentifier = '';
+  try {
+    currentChatFileIdentifier = String((stateManager_ACU as Record<string, unknown>).currentChatFileIdentifier_ACU || '');
+  } catch {
+    currentChatFileIdentifier = '';
+  }
+  if (!currentChatFileIdentifier) return [];
+
+  let currentIsolationKey = '';
+  try {
+    const getter = (stateManager_ACU as Record<string, unknown>).getCurrentIsolationKey_ACU;
+    currentIsolationKey = typeof getter === 'function' ? String((getter as () => unknown)() || '') : '';
+  } catch {
+    currentIsolationKey = '';
+  }
+
+  let diagnostic: HybridAlgoRecallDiagnosticSnapshot_ACU | null = null;
+  try {
+    const getter = (hybridAlgoRuntime_ACU as Record<string, unknown>).getLastHybridAlgoRecallDiagnostic_ACU;
+    diagnostic = typeof getter === 'function'
+      ? (getter as () => HybridAlgoRecallDiagnosticSnapshot_ACU | null)()
+      : null;
+  } catch {
+    diagnostic = null;
+  }
+  if (!diagnostic || !Array.isArray(diagnostic.selectedIndexCodes) || diagnostic.selectedIndexCodes.length === 0) {
+    return [];
+  }
+
+  const diagChatId = String(diagnostic.chatFileIdentifier || '');
+  const diagIsolationKey = String(diagnostic.isolationKey || '');
+  if (diagChatId !== currentChatFileIdentifier || diagIsolationKey !== currentIsolationKey) {
+    return [];
+  }
+
+  return [...new Set(diagnostic.selectedIndexCodes
+    .map(code => normalizeAmCode_ACU(code))
+    .filter((code): code is string => code !== null))];
 }
 
 function renderStoryFloors_ACU(floors: readonly AgentStoryFloor_ACU[]): string {

@@ -94,6 +94,7 @@ vi.mock('../../../src/shared/utils', async (importOriginal) => {
 });
 
 import { classifyLorebookReadError_ACU } from '../../../src/shared/lorebook-read-error';
+import { setAgentWorldbookSnapshotState_ACU } from '../../../src/service/agent/agent-worldbook-snapshot-state';
 import {
   disableAgentModuleWithPhysicalRestore_ACU,
   inspectCurrentChatAgentTakeoverMismatch_ACU,
@@ -114,6 +115,12 @@ function makeAvailableControl() {
 describe('agent-standalone-runtime', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    setAgentWorldbookSnapshotState_ACU({
+      active: false,
+      selectionSignature: '',
+      createdAt: 0,
+      books: {},
+    });
     mocks.settings.plotSettings = { enabled: false };
     mocks.isIndependentModuleEnabled.mockReturnValue(true);
     mocks.getCurrentCharacterWorldbookBinding.mockResolvedValue({
@@ -377,6 +384,50 @@ describe('agent-standalone-runtime', () => {
     // 不匹配 bookName 或未在绿灯列表中的条目保持不变
     expect(lores[4]).toMatchObject({ enabled: false, type: 'keyword' });
     expect(lores[5]).toMatchObject({ enabled: false, type: 'keyword' });
+  });
+
+  it('syncStandaloneAgentGreenlightsToLores_ACU 会关闭未入选的 Agent 受管残留蓝灯，绝不误改数据库条目或非受管常驻蓝灯', () => {
+    const takeoverComment = '旧轮命中条目\n<!-- ACU_AGENT_WORLDBOOK_TAKEOVER_META_START\n{"version":1,"kind":"agent_worldbook_takeover","previousType":"keyword"}\nACU_AGENT_WORLDBOOK_TAKEOVER_META_END -->';
+    setAgentWorldbookSnapshotState_ACU({
+      active: true,
+      selectionSignature: 'sig-active',
+      createdAt: 100,
+      books: {
+        CharBook: [
+          { uid: 1, takeoverStatus: 'applied', previousEnabled: true, previousKeys: ['旧词'], previousType: 'selective' },
+          { uid: 2, takeoverStatus: 'applied', previousEnabled: true, previousKeys: ['新词'], previousType: 'selective' },
+        ],
+      },
+    });
+
+    const lores: Array<Record<string, any>> = [
+      // 快照内受管、上轮残留蓝灯但本轮未入选 -> 应恢复 constant=false, disable=true
+      { world: 'CharBook', uid: 1, comment: '上轮入选条目', disable: false, constant: true },
+      // 快照内受管、本轮新入选 -> 应点亮 constant=true, disable=false
+      { world: 'CharBook', uid: 2, comment: '本轮入选条目', disable: true, constant: false },
+      // 仅带 takeover meta 注释的受管条目（规范化形态）、上轮残留 -> 应恢复 enabled=false, type='keyword'
+      { bookName: 'CharBook', uid: 3, comment: takeoverComment, enabled: true, type: 'constant' },
+      // 数据库生成常驻蓝灯 -> 绝不误改
+      { world: 'CharBook', uid: 4, comment: 'TavernDB-ACU-Chronicle-001', disable: false, constant: true },
+      // 非 Agent 受管的用户原生常驻蓝灯 -> 绝不误改
+      { world: 'CharBook', uid: 5, comment: '世界观常驻设定', disable: false, constant: true },
+    ];
+
+    const updated = syncStandaloneAgentGreenlightsToLores_ACU(lores, [{ bookName: 'CharBook', uid: 2 }]);
+
+    expect(updated).toBe(3);
+    expect(lores[0]).toMatchObject({ disable: true, constant: false });
+    expect(lores[1]).toMatchObject({ disable: false, constant: true });
+    expect(lores[2]).toMatchObject({ enabled: false, type: 'keyword' });
+    expect(lores[3]).toMatchObject({ disable: false, constant: true });
+    expect(lores[4]).toMatchObject({ disable: false, constant: true });
+
+    // 本轮绿灯为空数组时，同样必须关闭此前点亮的 Agent 受管条目（uid 2），仍保护数据库与常驻蓝灯
+    const clearedCount = syncStandaloneAgentGreenlightsToLores_ACU(lores, []);
+    expect(clearedCount).toBe(1);
+    expect(lores[1]).toMatchObject({ disable: true, constant: false });
+    expect(lores[3]).toMatchObject({ disable: false, constant: true });
+    expect(lores[4]).toMatchObject({ disable: false, constant: true });
   });
 
   it('runStandaloneAgentWorldbookDecision_ACU 决策期间 AbortController.abort() 时以非 aborted 分类执行恢复', async () => {

@@ -517,7 +517,7 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
 
     try {
       // $U: 用户设定描述 (persona_description)
-      placeholders.$U = getPersonaDescription_ACU();
+      placeholders.$U = getPersonaDescription_ACU() || '';
       logDebug_ACU('[正文优化] $U 用户设定:', placeholders.$U ? '成功' : '(空)');
     } catch (e) {
       logWarn_ACU('[正文优化] 获取用户设定失败:', e);
@@ -525,7 +525,7 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
 
     try {
       // $C: 角色描述 (char_description)
-      placeholders.$C = getCharDescription_ACU();
+      placeholders.$C = getCharDescription_ACU() || '';
       logDebug_ACU('[正文优化] $C 角色描述:', placeholders.$C ? '成功' : '(空)');
     } catch (e) {
       logWarn_ACU('[正文优化] 获取角色描述失败:', e);
@@ -592,15 +592,22 @@ import { replaceDbSqlVariables } from '../runtime/template-vars/sql-query-var';
              templateHadFeedbackPlaceholder = true;
              item.content = item.content.replace(/\$FEEDBACK/g, () => feedbackSentinel);
            }
-           // 替换 $CONTENT 占位符（函数形式避免正文含 $& / $$ 等替换模式符被吞字）
-           item.content = item.content.replace(/\$CONTENT/g, () => promptContent);
-           // 替换剧情推进占位符
-           for (const [key, value] of Object.entries(placeholders)) {
-             if (value && typeof value === 'string') {
-               const regex = new RegExp(`\\${key}`, 'g');
-               item.content = item.content.replace(regex, () => value);
-             }
-           }
+           // 单次遍历同时替换 $CONTENT 与 $1/$5/$6/$7/$8/$U/$C：
+           // 1) 空字符串值（如无剧情推进时的 $6 = ''）必须替换为空串，避免字面量 "$6" 泄漏给模型；
+           // 2) 长键优先且单次扫描，避免 $C 误匹配 $CONTENT 或把正文中含有的 $$100 / $6 当作模板占位符二次替换。
+           const placeholderKeys = Object.keys(placeholders)
+             .filter(key => typeof (placeholders as Record<string, unknown>)[key] === 'string');
+           const tokenPattern = new RegExp(
+             ['$CONTENT', ...placeholderKeys]
+               .sort((a, b) => b.length - a.length)
+               .map(key => key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+               .join('|'),
+             'g',
+           );
+           item.content = item.content.replace(tokenPattern, (matched: string) => {
+             if (matched === '$CONTENT') return promptContent;
+             return (placeholders as Record<string, string>)[matched] ?? '';
+           });
 
            // [新增] 条件模板支持：随机数、计算变量、条件判断
            // 1. 解析随机数标签

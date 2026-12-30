@@ -1065,6 +1065,76 @@ describe('getAgentControlledWorldbookEntriesForFinalPrompt_ACU', () => {
     }));
     expect(JSON.stringify(mockLogError.mock.calls)).not.toContain(sensitiveText);
   });
+
+  it('存在 agentWorldbookControl.worldbookScope（manual）时优先使用 Agent 自身手动书单，不受 plotWorldbookConfig 影响', async () => {
+    await getAgentControlledWorldbookEntriesForFinalPrompt_ACU({
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['剧情推进书A'],
+      },
+      agentWorldbookControl: {
+        enabled: true,
+        mode: 'agent',
+        worldbookScope: {
+          source: 'manual',
+          manualSelection: ['Agent书1', 'Agent书2', 'Agent书1'],
+        },
+      },
+    });
+
+    expect(mockCollectCombinedWorldbookEntriesByStrategy).toHaveBeenCalledTimes(1);
+    const options = mockCollectCombinedWorldbookEntriesByStrategy.mock.calls[0][0];
+    expect(options.bookNames).toEqual(['Agent书1', 'Agent书2']);
+    expect(mockGetCurrentCharacterWorldbookBinding).not.toHaveBeenCalled();
+  });
+
+  it('存在 agentWorldbookControl.worldbookScope（character）时忽略 plotWorldbookConfig 手动书单，改用角色绑定世界书', async () => {
+    mockGetCurrentCharacterWorldbookBinding.mockResolvedValue({
+      primary: '角色主书',
+      additional: ['角色附加书'],
+      orderedNames: ['角色主书', '角色附加书'],
+      apiSource: 'getCharWorldbookNames',
+    });
+
+    await getAgentControlledWorldbookEntriesForFinalPrompt_ACU({
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['仅剧情推进书'],
+      },
+      agentWorldbookControl: {
+        enabled: true,
+        mode: 'agent',
+        worldbookScope: {
+          source: 'character',
+          manualSelection: [],
+        },
+      },
+    });
+
+    expect(mockCollectCombinedWorldbookEntriesByStrategy).toHaveBeenCalledTimes(1);
+    const options = mockCollectCombinedWorldbookEntriesByStrategy.mock.calls[0][0];
+    expect(options.bookNames).toEqual(['角色主书', '角色附加书']);
+  });
+
+  it('存在 agentWorldbookControl.worldbookScope（manual 且空书单）时不回退读取 plotWorldbookConfig', async () => {
+    const entries = await getAgentControlledWorldbookEntriesForFinalPrompt_ACU({
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['不应被误读的剧情书'],
+      },
+      agentWorldbookControl: {
+        enabled: true,
+        mode: 'agent',
+        worldbookScope: {
+          source: 'manual',
+          manualSelection: [],
+        },
+      },
+    });
+
+    expect(entries).toEqual([]);
+    expect(mockCollectCombinedWorldbookEntriesByStrategy).not.toHaveBeenCalled();
+  });
 });
 
 describe('runPlotTasksRuntime_ACU', () => {

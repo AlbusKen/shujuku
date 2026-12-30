@@ -73,7 +73,7 @@ import { correctAgentMaterials_ACU, renderAgentCorrectionGuide_ACU } from './age
 import { compactAgentProtocolError_ACU, parseAgentMainAction_ACU, parseAgentMainOutput_ACU, parseAgentToolCall_ACU } from './agent-protocol';
 import {
   buildAgentWorldbookScanText_ACU,
-  extractAgentRecallCodesFromChat_ACU,
+  resolveAgentRecallCodesForCurrentChat_ACU,
   renderAgentOutlineState_ACU,
   renderAgentOutlineWindow_ACU,
   renderAgentStoryCatalog_ACU,
@@ -592,8 +592,8 @@ export class ContinuationAgentTurnPlanner_ACU {
       storyTailFloors: request.settings.storyTailFloors,
       // 提取/排除规则在运行起点归一化一次，所有正文出口（目录/区间/尾楼/未结算/搜索源）统一应用。
       contextRules: { extractRules: request.settings.contextExtractRules, excludeRules: request.settings.contextExcludeRules },
-      // 剧情推进 AI 的召回结果落在最后一个用户楼层里，直接抽 AM 码复用，零额外 AI 调用。
-      recallCodes: extractAgentRecallCodesFromChat_ACU(chat),
+      // 剧情推进 AI 的召回结果落在最后一个用户楼层里；若为 hybrid_algo 模式且用户楼无 AM 码，则回退复用同聊算法召回诊断结果。
+      recallCodes: resolveAgentRecallCodesForCurrentChat_ACU(chat),
     };
     context.originInstruction = context.execution.task.originInstruction;
     // 世界书快照在运行起点预取一次：read/search 是同步寻址，而宿主世界书接口是异步的。

@@ -1647,13 +1647,32 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
 
   async function resolveAgentFinalPromptWorldbookNames_ACU(apiSettings: Record<string, any>): Promise<string[]> {
     let bookNames: string[] = [];
-    const plotCfg = (apiSettings && apiSettings.plotWorldbookConfig) ? apiSettings.plotWorldbookConfig : null;
-    const worldbookSource = plotCfg?.source || apiSettings.worldbookSource || 'character';
+    const agentControl = apiSettings?.agentWorldbookControl
+      && typeof apiSettings.agentWorldbookControl === 'object'
+      && !Array.isArray(apiSettings.agentWorldbookControl)
+      ? apiSettings.agentWorldbookControl
+      : null;
+    const agentScope = agentControl?.worldbookScope
+      && typeof agentControl.worldbookScope === 'object'
+      && !Array.isArray(agentControl.worldbookScope)
+      ? agentControl.worldbookScope
+      : null;
 
-    if (worldbookSource === 'manual') {
-      bookNames = plotCfg?.manualSelection || apiSettings.selectedWorldbooks || [];
+    if (agentScope) {
+      if (agentScope.source === 'manual') {
+        bookNames = Array.isArray(agentScope.manualSelection) ? agentScope.manualSelection : [];
+      } else {
+        bookNames = await resolveCharacterLorebookNamesStable_ACU();
+      }
     } else {
-      bookNames = await resolveCharacterLorebookNamesStable_ACU();
+      const plotCfg = (apiSettings && apiSettings.plotWorldbookConfig) ? apiSettings.plotWorldbookConfig : null;
+      const worldbookSource = plotCfg?.source || apiSettings.worldbookSource || 'character';
+
+      if (worldbookSource === 'manual') {
+        bookNames = plotCfg?.manualSelection || apiSettings.selectedWorldbooks || [];
+      } else {
+        bookNames = await resolveCharacterLorebookNamesStable_ACU();
+      }
     }
 
     return [...new Set<string>((Array.isArray(bookNames) ? bookNames : []).filter((name): name is string => typeof name === 'string' && !!name.trim()))];

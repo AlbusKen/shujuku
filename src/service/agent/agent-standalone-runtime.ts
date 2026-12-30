@@ -14,6 +14,10 @@
 
 import { getCurrentCharacterWorldbookBinding_ACU } from '../../data/gateways/character-gateway';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
+import {
+  createAgentTakeoverMetaPattern_ACU,
+  createSkillMetaPattern_ACU,
+} from '../../shared/agent-worldbook-comment';
 import { classifyLorebookReadError_ACU } from '../../shared/lorebook-read-error';
 import { logWarn_ACU } from '../../shared/utils';
 import { settings_ACU, _set_pendingFinalGenerationGreenlights_ACU } from '../runtime/state-manager';
@@ -22,7 +26,11 @@ import { createPlotWorldbookReadContext_ACU } from '../runtime/plot-runtime/plot
 import { isIndependentModuleEnabled_ACU } from '../settings/independent-modules-service';
 import { normalizeAgentContextSettings_ACU } from './agent-prompt-template';
 import { runAgentDecisionForPlot_ACU, type AgentWorldbookRef_ACU } from './agent-decision-engine';
-import { isDatabaseGeneratedWorldbookEntryForAgent_ACU } from './agent-skillify-service';
+import {
+  getWorldbookEntryKeywordsForSkillify_ACU,
+  isDatabaseGeneratedWorldbookEntryForAgent_ACU,
+} from './agent-skillify-service';
+import { getAgentWorldbookSnapshotState_ACU } from './agent-worldbook-snapshot-state';
 import {
   readAgentWorldbookStateFromWorldbooks_ACU,
   resolveAgentWorldbookScopeBookNames_ACU,
@@ -136,6 +144,36 @@ export function plotSkippedDueToBlock(reason: PlotGenerationGateReason_ACU): boo
   }
 }
 
+export type StandaloneAgentTriggerSource_ACU =
+  | 'generation_after_commands'
+  | 'tavern_helper_hook'
+  | 'regenerate'
+  | 'user_message_rendered'
+  | 'slash_send'
+  | 'continuation_retry';
+
+const EXPLICIT_STANDALONE_AGENT_SOURCES_ACU = new Set<StandaloneAgentTriggerSource_ACU>([
+  'tavern_helper_hook',
+  'regenerate',
+  'user_message_rendered',
+  'slash_send',
+  'continuation_retry',
+]);
+
+function isHardPlotBlockReason_ACU(reason: PlotGenerationGateReason_ACU, allowRetrying = false): boolean {
+  switch (reason) {
+    case 'takeover_paused':
+    case 'dry_run':
+    case 'quiet_generation':
+    case 'automatic_trigger':
+      return true;
+    case 'retrying':
+      return !allowRetrying;
+    default:
+      return false;
+  }
+}
+
 /** 直接组合本轮已有门控结论；剧情因模式跳过时尚未检查后台生成和重试。 */
 export function planPreGenerationStages_ACU(input: {
   plotGate: PlotGenerationGateDecision_ACU | null;
@@ -147,16 +185,29 @@ export function planPreGenerationStages_ACU(input: {
   generationType: string;
   background: boolean;
   zeroLayer: boolean;
+  source?: StandaloneAgentTriggerSource_ACU;
 }) {
   const runPlot = input.plotEligible && input.plotGate?.process === true;
+  const isAllowedGenType = ['', 'normal', 'regenerate'].includes(input.generationType);
+  const isExplicitSource = Boolean(input.source && EXPLICIT_STANDALONE_AGENT_SOURCES_ACU.has(input.source));
+  const isRegenerate = input.generationType === 'regenerate' || input.source === 'regenerate';
+  const hasStandaloneTrigger = input.freshIntent
+    || isRegenerate
+    || isExplicitSource
+    || input.plotGate?.reason === 'fresh_user_message';
+  const blockedByPlotGate = input.plotGate
+    ? (isRegenerate || isExplicitSource
+        ? isHardPlotBlockReason_ACU(input.plotGate.reason, input.source === 'continuation_retry')
+        : plotSkippedDueToBlock(input.plotGate.reason))
+    : false;
   return {
     runPlot,
     runVectorRecall: input.vectorRecall,
     runHybridAlgoRecall: input.hybridAlgoRecall,
-    runStandaloneAgent: input.agentEnabled && input.freshIntent && !runPlot
+    runStandaloneAgent: input.agentEnabled && hasStandaloneTrigger && !runPlot
       && !input.background && !input.zeroLayer
-      && ['', 'normal', 'regenerate'].includes(input.generationType)
-      && (!input.plotGate || !plotSkippedDueToBlock(input.plotGate.reason)),
+      && isAllowedGenType
+      && !blockedByPlotGate,
   };
 }
 
@@ -352,11 +403,55 @@ export async function runStandaloneAgentWorldbookDecision_ACU(
   }
 }
 
+export interface SyncStandaloneAgentGreenlightsOptions_ACU {
+  managedEntries?: readonly AgentWorldbookRef_ACU[];
+}
+
+function parseAgentTakeoverMetaPreviousType_ACU(comment: unknown): { matched: boolean; previousType?: string } {
+  const text = typeof comment === 'string' ? comment : '';
+  if (!text) return { matched: false };
+  const pattern = createAgentTakeoverMetaPattern_ACU();
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    try {
+      const raw = JSON.parse(match[1].trim()) as Record<string, unknown>;
+      if (raw && raw.version === 1 && raw.kind === 'agent_worldbook_takeover') {
+        const previousType = typeof raw.previousType === 'string' && raw.previousType.trim()
+          ? raw.previousType.trim()
+          : undefined;
+        return { matched: true, previousType };
+      }
+    } catch {
+      // 忽略损坏块
+    }
+  }
+  return { matched: false };
+}
+
+function hasUsableSkillMetaInComment_ACU(comment: unknown): boolean {
+  const text = typeof comment === 'string' ? comment : '';
+  if (!text) return false;
+  const pattern = createSkillMetaPattern_ACU();
+  const match = pattern.exec(text);
+  if (!match) return false;
+  try {
+    const raw = JSON.parse(match[1].trim()) as Record<string, unknown>;
+    if (!raw || raw.version !== 1) return false;
+    const desc = typeof raw.description === 'string' ? raw.description.trim() : '';
+    const trig = typeof raw.triggerWhen === 'string' ? raw.triggerWhen.trim() : '';
+    const tk = Number(raw.tk);
+    return Boolean(desc || trig || (Number.isFinite(tk) && tk > 0));
+  } catch {
+    return false;
+  }
+}
+
 export function syncStandaloneAgentGreenlightsToLores_ACU(
   lores: Array<Record<string, any>>,
   greenlights: readonly AgentWorldbookRef_ACU[],
+  options?: SyncStandaloneAgentGreenlightsOptions_ACU,
 ): number {
-  if (!Array.isArray(lores) || !Array.isArray(greenlights) || greenlights.length === 0) {
+  if (!Array.isArray(lores) || !Array.isArray(greenlights)) {
     return 0;
   }
 
@@ -367,7 +462,32 @@ export function syncStandaloneAgentGreenlightsToLores_ACU(
     if (!bookName || !hasValidUid_ACU(ref.uid)) continue;
     greenlightKeys.add(buildRefKey_ACU(bookName, ref.uid));
   }
-  if (greenlightKeys.size === 0) return 0;
+
+  const managedKeys = new Set<string>();
+  const managedPreviousTypeByKey = new Map<string, string>();
+  if (Array.isArray(options?.managedEntries)) {
+    for (const ref of options.managedEntries) {
+      if (!ref || typeof ref !== 'object') continue;
+      const bookName = typeof ref.bookName === 'string' ? ref.bookName : '';
+      if (!bookName || !hasValidUid_ACU(ref.uid)) continue;
+      managedKeys.add(buildRefKey_ACU(bookName, ref.uid));
+    }
+  }
+  const snapshot = getAgentWorldbookSnapshotState_ACU();
+  const hasActiveSnapshot = snapshot.active === true;
+  if (hasActiveSnapshot) {
+    for (const [bookName, entries] of Object.entries(snapshot.books || {})) {
+      if (!bookName || !Array.isArray(entries)) continue;
+      for (const snapEntry of entries) {
+        if (!hasValidUid_ACU(snapEntry?.uid) || snapEntry.takeoverStatus === 'pending') continue;
+        const key = buildRefKey_ACU(bookName, snapEntry.uid);
+        managedKeys.add(key);
+        if (typeof snapEntry.previousType === 'string' && snapEntry.previousType.trim() && snapEntry.previousType.trim().toLowerCase() !== 'constant') {
+          managedPreviousTypeByKey.set(key, snapEntry.previousType.trim());
+        }
+      }
+    }
+  }
 
   let updated = 0;
   for (const entry of lores) {
@@ -377,33 +497,82 @@ export function syncStandaloneAgentGreenlightsToLores_ACU(
     const bookName = typeof entry.bookName === 'string' && entry.bookName
       ? entry.bookName
       : (typeof entry.world === 'string' ? entry.world : '');
-    if (!bookName || !greenlightKeys.has(buildRefKey_ACU(bookName, entry.uid))) continue;
+    if (!bookName) continue;
 
+    const refKey = buildRefKey_ACU(bookName, entry.uid);
     const isNativeShape = 'world' in entry || 'disable' in entry || 'constant' in entry;
     const isNormalizedShape = 'bookName' in entry || 'enabled' in entry || 'type' in entry;
-    let changed = false;
 
-    if ('enabled' in entry || (!('disable' in entry) && isNormalizedShape)) {
-      if (entry.enabled !== true) {
-        entry.enabled = true;
-        changed = true;
+    if (greenlightKeys.has(refKey)) {
+      let changed = false;
+
+      if ('enabled' in entry || (!('disable' in entry) && isNormalizedShape)) {
+        if (entry.enabled !== true) {
+          entry.enabled = true;
+          changed = true;
+        }
       }
+      if ('disable' in entry || (!('enabled' in entry) && isNativeShape)) {
+        if (entry.disable !== false) {
+          entry.disable = false;
+          changed = true;
+        }
+      }
+      if ('type' in entry || (!('constant' in entry) && isNormalizedShape)) {
+        if (entry.type !== 'constant') {
+          entry.type = 'constant';
+          changed = true;
+        }
+      }
+      if ('constant' in entry || (!('type' in entry) && isNativeShape)) {
+        if (entry.constant !== true) {
+          entry.constant = true;
+          changed = true;
+        }
+      }
+
+      if (changed) updated += 1;
+      continue;
     }
-    if ('disable' in entry || (!('enabled' in entry) && isNativeShape)) {
-      if (entry.disable !== false) {
-        entry.disable = false;
+
+    // 本轮未入选：仅对已确认的 Agent 受管非数据库条目清除内存中残留的蓝灯状态，
+    // 绝不误改数据库条目或非 Agent 受管的常驻蓝灯条目。
+    const takeoverMeta = parseAgentTakeoverMetaPreviousType_ACU(entry.comment);
+    const isManaged = managedKeys.has(refKey)
+      || takeoverMeta.matched
+      || (!hasActiveSnapshot
+        && hasUsableSkillMetaInComment_ACU(entry.comment)
+        && getWorldbookEntryKeywordsForSkillify_ACU(entry).length > 0);
+    if (!isManaged) continue;
+
+    const hasStaleBlueLight = entry.constant === true
+      || String(entry.type || '').trim().toLowerCase() === 'constant';
+    if (!hasStaleBlueLight) continue;
+
+    let changed = false;
+    if ('constant' in entry || (!('type' in entry) && isNativeShape)) {
+      if (entry.constant !== false) {
+        entry.constant = false;
         changed = true;
       }
     }
     if ('type' in entry || (!('constant' in entry) && isNormalizedShape)) {
-      if (entry.type !== 'constant') {
-        entry.type = 'constant';
+      if (String(entry.type || '').trim().toLowerCase() === 'constant') {
+        const restoreType = managedPreviousTypeByKey.get(refKey)
+          || (takeoverMeta.previousType && takeoverMeta.previousType.toLowerCase() !== 'constant' ? takeoverMeta.previousType : 'selective');
+        entry.type = restoreType;
         changed = true;
       }
     }
-    if ('constant' in entry || (!('type' in entry) && isNativeShape)) {
-      if (entry.constant !== true) {
-        entry.constant = true;
+    if ('disable' in entry || (!('enabled' in entry) && isNativeShape)) {
+      if (entry.disable !== true) {
+        entry.disable = true;
+        changed = true;
+      }
+    }
+    if ('enabled' in entry || (!('disable' in entry) && isNormalizedShape)) {
+      if (entry.enabled !== false) {
+        entry.enabled = false;
         changed = true;
       }
     }

@@ -574,6 +574,35 @@ describe('performContentOptimization_ACU', () => {
     const sent2 = vi.mocked(callAIWithPreset_ACU).mock.calls[1][0][0].content;
     expect(sent2).toBe(`附加指令：保留 $& 符号\n正文：\n${bodyWithLiterals}`);
   });
+
+  it('无剧情推进时（$6 等占位符为空串）替换为空字符串且不泄漏字面量 "$6"，同时不误伤正文里的 "$6"/"$$100"', async () => {
+    const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
+    const { performContentOptimization_ACU } = await import('../../../src/service/optimization/content-optimization');
+
+    mockGetPlotFromHistory.mockReturnValue('');
+    vi.mocked(callAIWithPreset_ACU).mockResolvedValueOnce('重写结果空规划');
+    mockSettings.contentOptimizationSettings = {
+      rewriteMode: 'rewrite',
+      retryCount: 1,
+      rewritePromptGroup: [
+        { role: 'USER', content: '<上轮规划>$6</上轮规划>\n<世界书>$1</世界书>\n<角色>$C</角色>\n<正文>\n$CONTENT\n</正文>' },
+      ],
+    };
+
+    const bodyText = '她掏出 $6 枚硬币和 $$100 钞票，说：“变量 $C 不要改。”';
+    await performContentOptimization_ACU(bodyText, { mode: 'rewrite' });
+    const sentEmptyPlot = vi.mocked(callAIWithPreset_ACU).mock.calls[0][0][0].content;
+    expect(sentEmptyPlot).toBe(`<上轮规划></上轮规划>\n<世界书></世界书>\n<角色></角色>\n<正文>\n${bodyText}\n</正文>`);
+    expect(sentEmptyPlot).not.toContain('<上轮规划>$6</上轮规划>');
+
+    // 有剧情推进内容时正常填充 $6
+    mockGetPlotFromHistory.mockReturnValue('本轮规划：探索地下密室');
+    vi.mocked(callAIWithPreset_ACU).mockResolvedValueOnce('重写结果有规划');
+    await performContentOptimization_ACU(bodyText, { mode: 'rewrite' });
+    const sentWithPlot = vi.mocked(callAIWithPreset_ACU).mock.calls[1][0][0].content;
+    expect(sentWithPlot).toContain('<上轮规划>本轮规划：探索地下密室</上轮规划>');
+    expect(sentWithPlot).toContain(bodyText);
+  });
 });
 
 // ═══ getOptimizationPlaceholders_ACU（脱离 plotSettings） ═══
