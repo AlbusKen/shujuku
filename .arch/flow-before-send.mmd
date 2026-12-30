@@ -3,23 +3,25 @@ flowchart TD
   OWNER{"当前聊天由零层接管？"}
   ZERO["进入零层单楼回合"]
   MODE{"当前对话的填表模式"}
-  VECTOR["用户楼层建立后，向量召回相关纪要<br/>失败则停止本次正文生成"]
+  VECTOR["向量召回相关纪要<br/>失败则停止本次正文生成"]
   CROSS["用户楼层建立前，交火召回相关纪要<br/>失败仍继续"]
-  LOCAL["用户楼层建立后，本地算法召回相关纪要<br/>失败仍继续生成"]
-  PLAN["剧情推进开启时，在用户楼层建立前规划并写回指令<br/>规划失败则停止本次发送"]
+  LOCAL["本地算法召回相关纪要<br/>失败仍继续生成"]
+  PLAN["当前模式剧情推进开启时，发送前规划并写回指令<br/>规划失败则停止本次发送"]
   GENERATE["宿主生成正文"]
 
   SEND --> OWNER
   OWNER -->|"是"| ZERO
   OWNER -->|"否"| MODE
-  MODE -->|"经典"| GENERATE
+  MODE -->|"经典"| PLAN
   MODE -->|"向量表格"| VECTOR
   MODE -->|"混合算法召回"| LOCAL
   MODE -->|"逻辑召回"| PLAN
   MODE -->|"交火"| CROSS
   CROSS --> PLAN
-  VECTOR --> GENERATE
-  LOCAL --> GENERATE
+  VECTOR -->|"剧情推进开启"| PLAN
+  VECTOR -->|"剧情推进关闭"| GENERATE
+  LOCAL -->|"剧情推进开启"| PLAN
+  LOCAL -->|"剧情推进关闭"| GENERATE
   PLAN --> GENERATE
 
   click ZERO href "./zero-layer/flow-turn.mmd" "查看零层回合"
