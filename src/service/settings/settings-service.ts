@@ -19,6 +19,7 @@ import { CREATIVE_IDENTITY_PROMPT_UPGRADE_VERSION_ACU, CONTENT_SAFETY_PROMPT_FOR
 import { applyCreativeIdentityProfileUpgrade_ACU, applyCreativeIdentityVectorUpgrade_ACU } from './creative-identity-upgrade';
 import { applyContentSafetyProfileDefaults_ACU, CONTENT_SAFETY_PROFILE_PROMPT_KEYS_ACU, restoreCustomPlotPromptGroups_ACU } from './content-safety-upgrade';
 import { upgradeTimeRecallPrefill_ACU } from '../plot/time-recall-prefill';
+import { buildHybridResultCountUpgrade_ACU, FILL_MODE_PREFERENCES_KEY_ACU } from '../fill-mode/fill-mode-preferences';
 import { globalMeta_ACU, loadGlobalMeta_ACU, readGlobalMetaObject_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, wasGlobalMetaMissingOnLoad_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
 import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
 import { clearProfileTemplateReadFailed_ACU, getSettingsLoadReadinessSnapshot_ACU, isProfileTemplateReadFailed_ACU, isProfileTemplateReadUnreadable_ACU, markProfileTemplateReadFailed_ACU, notifySettingsDeferredLoadSettled_ACU, setGlobalMetaWriteGateHandler_ACU, setSettingsDeferredLoadPending_ACU, setSettingsStorageReadyForSave_ACU } from '../../shared/settings-load-readiness';
@@ -830,6 +831,21 @@ export function checkSettingsWritableForOperation_ACU(): SaveSettingsResult_ACU 
 }
 
 export function saveSettings_ACU(): SaveSettingsResult_ACU {
+  return saveSettingsWithGlobalMeta_ACU(null);
+}
+
+// 仅由已过写门禁的保存或加载末尾的受控迁移调用。全局与配置档是两次独立写入，
+// 不用配置档保存结果推断全局迁移是否成功。
+function persistSettingsGlobalMeta_ACU(fillModeUpgrade: Record<string, unknown> | null): void {
+  const previous = globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU];
+  if (fillModeUpgrade) globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU] = fillModeUpgrade;
+  if (!saveGlobalMeta_ACU({ bypassWriteGate: true })) {
+    if (fillModeUpgrade) globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU] = previous;
+    if (isLoadingSettingsFromStorage_ACU) logWarn_ACU('[设置加载] 加载期全局元数据迁移未保存，下一次加载重试。');
+  }
+}
+
+function saveSettingsWithGlobalMeta_ACU(fillModeUpgrade: Record<string, unknown> | null): SaveSettingsResult_ACU {
   const blocked = checkSettingsWriteGate_ACU();
   if (blocked) return blocked;
 
@@ -844,7 +860,7 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
   }
   if (globalMeta_ACU && typeof globalMeta_ACU === 'object') {
     globalMeta_ACU.activeIsolationCode = '';
-    saveGlobalMeta_ACU({ bypassWriteGate: true });
+    persistSettingsGlobalMeta_ACU(fillModeUpgrade);
   }
 
   // 数据层：纯存储持久化（固定写入默认配置档 ''）
@@ -1096,7 +1112,15 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
       const hasPersistedProfileSettings = savedSettingsAtStage3 !== null && !onlyLocal(getProfileSettingsKey_ACU(activeCode));
       const canPersistGlobalMetaDuringLoad = hasPersistedGlobalMeta && hasPersistedProfileSettings;
       const canPersistProfileSettingsDuringLoad = canPersistGlobalMetaDuringLoad;
-      let shouldPersistGlobalMetaAfterLoad_ACU = false;
+      // getItem 可能回落到本地副本。在其他迁移写回前确认来源，只在阶段 6 合并升级。
+      let fillModeUpgrade = canPersistGlobalMetaDuringLoad && loadBackend === 'tavern'
+          ? buildHybridResultCountUpgrade_ACU() : null;
+      if (fillModeUpgrade && typeof store?.getTavernItem === 'function'
+          && (store.getTavernItem(STORAGE_KEY_GLOBAL_META_ACU) == null
+              || store.getTavernItem(getProfileSettingsKey_ACU(activeCode)) == null)) {
+          fillModeUpgrade = null;
+      }
+      let shouldPersistGlobalMetaAfterLoad_ACU = fillModeUpgrade !== null;
 
       // ── 阶段 4：加载模板（缺失时仅内存默认不写回；损坏/本地副本不可读时隔离暂用默认不覆盖；其余存储读取失败直接抛错） ──
       loadStageRef.current = 'template_load';
@@ -1561,13 +1585,11 @@ function loadSettingsFromStorage_ACU(loadStageRef: { current: string } = { curre
 
       // ── 阶段 6：按范围持久化既有数据迁移（绝不在缺失/恢复态写回默认值） ──
       if (canPersistProfileSettingsDuringLoad && (shouldPersistSettingsAfterLoad_ACU || loadSave.requested || bound.applied)) {
-          const saved = saveSettings_ACU();
+          const saved = saveSettingsWithGlobalMeta_ACU(fillModeUpgrade);
           if (saved.saved) logDebug_ACU(`[设置加载] 已统一保存加载期补齐与一次性升级，交火配置版本: ${VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU}`);
           else logWarn_ACU('[设置加载] 加载期补齐与一次性升级未保存，下一次加载重试:', saved.error || saved.warning);
       } else if (canPersistGlobalMetaDuringLoad && shouldPersistGlobalMetaAfterLoad_ACU) {
-          if (!saveGlobalMeta_ACU({ bypassWriteGate: true })) {
-              logWarn_ACU('[设置加载] 加载期全局元数据迁移未保存，下一次加载重试。');
-          }
+          persistSettingsGlobalMeta_ACU(fillModeUpgrade);
       }
 
       // 登记本轮加载基线；若存在缺失回落默认值，首次写入酒馆设置前须先向服务器核对。

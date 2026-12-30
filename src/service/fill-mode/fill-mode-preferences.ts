@@ -78,6 +78,27 @@ function readInt_ACU(value: unknown, fallback: number, min: number, max: number,
   return num;
 }
 
+function readHybridResultCount_ACU(value: unknown, diagnostics: string[]): number {
+  return readInt_ACU(value, HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU, 1, 200, 'hybridAlgo.resultCount', diagnostics);
+}
+
+/** 仅在设置加载末尾使用。缺项已走新默认值；损坏值保留原文及读时诊断，不做整块归一化。 */
+export function buildHybridResultCountUpgrade_ACU(): Record<string, unknown> | null {
+  const raw = globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU];
+  const count = raw?.hybridAlgo?.resultCount;
+  if (raw?.hybridAlgoResultCount30Applied === true || (typeof count !== 'number' && typeof count !== 'string')) {
+    return null;
+  }
+  const diagnostics: string[] = [];
+  readHybridResultCount_ACU(count, diagnostics);
+  if (diagnostics.length) return null;
+  return {
+    ...raw,
+    hybridAlgo: { ...raw.hybridAlgo, resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU },
+    hybridAlgoResultCount30Applied: true,
+  };
+}
+
 function readFloatRange_ACU(value: unknown, fallback: number, min: number, max: number, field: string, diagnostics: string[]): number {
   if (value === undefined) return fallback;
   const num = Number(value);
@@ -125,7 +146,7 @@ export function normalizeFillModePreferences_ACU(
         candidateLimit: readInt_ACU(source.vector?.candidateLimit, VECTOR_CANDIDATE_LIMIT_DEFAULT_ACU, 1, 5000, 'vector.candidateLimit', diagnostics),
       },
       hybridAlgo: {
-        resultCount: readInt_ACU(hybridRaw?.resultCount, HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU, 1, 200, 'hybridAlgo.resultCount', diagnostics),
+        resultCount: readHybridResultCount_ACU(hybridRaw?.resultCount, diagnostics),
         recentFixedCount: readInt_ACU(hybridRaw?.recentFixedCount, HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU, 0, 50, 'hybridAlgo.recentFixedCount', diagnostics),
         minRelevance: readFloatRange_ACU(hybridRaw?.minRelevance, HYBRID_ALGO_MIN_RELEVANCE_DEFAULT_ACU, 0, 1, 'hybridAlgo.minRelevance', diagnostics),
         mmrPenalty: readFloatRange_ACU(hybridRaw?.mmrPenalty, HYBRID_ALGO_MMR_PENALTY_DEFAULT_ACU, 0.3, 1.0, 'hybridAlgo.mmrPenalty', diagnostics),
@@ -206,12 +227,14 @@ export function saveFillModePreferences_ACU(
     : next;
   const { preferences, diagnostics } = normalizeFillModePreferences_ACU(input);
   if (diagnostics.length) return { ok: false, error: diagnostics.join('；') };
-  const hadKey = Object.prototype.hasOwnProperty.call(globalMeta_ACU, FILL_MODE_PREFERENCES_KEY_ACU);
-  const previous = globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU];
-  globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU] = preferences;
+  // 首次自定义也要带完成标记；门禁可能同步重载，失败只回滚本次修改的对象。
+  const meta = globalMeta_ACU;
+  const hadKey = Object.prototype.hasOwnProperty.call(meta, FILL_MODE_PREFERENCES_KEY_ACU);
+  const previous = meta[FILL_MODE_PREFERENCES_KEY_ACU];
+  meta[FILL_MODE_PREFERENCES_KEY_ACU] = { ...preferences, hybridAlgoResultCount30Applied: true };
   if (!saveGlobalMeta_ACU()) {
-    if (hadKey) globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU] = previous;
-    else delete globalMeta_ACU[FILL_MODE_PREFERENCES_KEY_ACU];
+    if (hadKey) meta[FILL_MODE_PREFERENCES_KEY_ACU] = previous;
+    else delete meta[FILL_MODE_PREFERENCES_KEY_ACU];
     return { ok: false, error: '全局配置保存失败，已保留原填表模式。' };
   }
   return { ok: true, preferences };

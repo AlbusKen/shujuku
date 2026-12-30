@@ -442,6 +442,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     // 1. 默认 recentFixedCount=2, recentSkipLatestCount=1：固定 r23、r24，跳过最新 r25，并填满 20 条
     const resNormal = runHybridAlgoRecall_ACU({
       tableData,
+      config: { resultCount: 20 },
       currentInput: '阿宁找到的密封铜匣和密信后来怎样了？',
     });
     expect(resNormal.belowThreshold).toBe(false);
@@ -455,6 +456,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     // 2. 最新第 1 条 r25 不硬排除：本轮直接询问码头启航时凭高分入选 ranked
     const resLatest = runHybridAlgoRecall_ACU({
       tableData,
+      config: { resultCount: 20 },
       currentInput: '码头蒸汽货轮启航仪式上船长宣读了什么公约？',
     });
     expect(resLatest.recentFixedRowIds).toEqual(['r23', 'r24']);
@@ -465,6 +467,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     // 3. 纯闲聊不误触发 Stage 1/2 相关性膨胀，但仍通过先验+MMR 兜底补位严格填满 resultCount=20（绝不退化为 2 条）
     const resChitchat = runHybridAlgoRecall_ACU({
       tableData,
+      config: { resultCount: 20 },
       currentInput: '嗯，今天天气真不错，先歇会儿吧。',
     });
     expect(resChitchat.belowThreshold).toBe(false);
@@ -738,6 +741,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     for (const shortChitchat of ['嗯', '好的', '继续']) {
       const res = runHybridAlgoRecall_ACU({
         tableData,
+        config: { resultCount: 20 },
         currentInput: shortChitchat,
         recentTurns: richRecentTurns,
       });
@@ -751,6 +755,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     // ② 空输入 ""
     const emptyRes = runHybridAlgoRecall_ACU({
       tableData,
+      config: { resultCount: 20 },
       currentInput: '',
     });
     assertFullQuota20(emptyRes, 'emptyInput');
@@ -760,6 +765,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     // ③ 无直接实体/概念命中的自然语言长句 + 近 2 轮富实体上下文
     const noDirectEntityLong = runHybridAlgoRecall_ACU({
       tableData,
+      config: { resultCount: 20 },
       currentInput: '晚风吹过走廊的时候大家顺手把晾在窗台上的湿衣服收进屋里叠好放进柜子',
       recentTurns: richRecentTurns,
     });
@@ -825,6 +831,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
 
     const res = runHybridAlgoRecall_ACU({
       tableData,
+      config: { resultCount: 20 },
       currentInput: '翻开木匣细看青铜罗盘与松脂竹简刻度并抄录在纸页上',
       recentTurns: [
         { role: 'user', text: '林建国和周衡刚才还在旧诊所讨论黑砂团突袭后的伤病救治和冲突战斗。' },
@@ -853,7 +860,7 @@ describe('hybrid-algo-recall: confidence-pool-builder, extractor & tokenizer', (
     expect(target.bm25Score).toBeGreaterThan(0.35);
     expect(target.coreRelevance).toBeGreaterThanOrEqual(0.25);
     expect(distractor.entityScore).toBeGreaterThan(0);
-    const direct = runHybridAlgoRecall_ACU({ tableData, currentInput: res.query.currentInput });
+    const direct = runHybridAlgoRecall_ACU({ tableData, currentInput: res.query.currentInput, config: { resultCount: 20 } });
     expect(direct.rankedRowIds[0]).toBe('d3');
     expect(res.selectedRowIds).toContain('d3');
   });
