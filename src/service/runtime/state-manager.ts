@@ -255,7 +255,7 @@ function hasFreshUserGenerationTrigger_ACU(context?: GenerationContext_ACU | nul
 
 /**
  * 剧情推进门控原因：fresh_* 表示进入规划，其余为跳过原因。
- * plot_disabled：llm / crossfire 模式下剧情推进子开关关闭；fill_mode_no_plot：classic / vector 模式不推进剧情；
+ * plot_disabled：当前填表模式下剧情推进开关关闭（全模式可选，其中 classic / vector / hybrid_algo 默认关闭，llm / crossfire 默认开启）；fill_mode_no_plot：模式门控不允许或模式推导失败 fail-closed；
  * retrying：处于循环重试流程。
  * stale_user_message：最后一楼是已记录的用户发送，但已超出触发时间窗；
  * untracked_user_message：最后一楼是用户消息，但不是最近记录的那次发送。

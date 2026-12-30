@@ -219,6 +219,19 @@ vi.mock('../../../src/service/fill-mode/fill-mode-gate', () => ({
   isVectorPipelineEnabledForCurrentChat_ACU: () =>
     mocks.fillMode === 'vector' || mocks.fillMode === 'crossfire',
   getVectorPipelinePlanForCurrentChat_ACU: () => null,
+  evaluatePlotPermissionForCurrentChat_ACU: () => ({
+    allowed: false,
+    reason: 'plot_disabled' as const,
+    behavior: {
+      mode: mocks.fillMode,
+      source: 'chat' as const,
+      recordStatus: 'recorded' as const,
+      plotAllowed: true,
+      plotDefaultEnabled: mocks.fillMode === 'llm' || mocks.fillMode === 'crossfire',
+      vectorPipeline: mocks.fillMode === 'vector' || mocks.fillMode === 'crossfire' ? mocks.fillMode : null,
+      localAlgoRecall: mocks.fillMode === 'hybrid_algo',
+    },
+  }),
 }));
 
 vi.mock('../../../src/service/worldbook/worldbook-service', () => ({
