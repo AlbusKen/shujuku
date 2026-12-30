@@ -35,6 +35,7 @@ import {
 import { getAggregatedSummaryVectorIndexSnapshot_ACU } from '../vector/summary-vector-index-state-service';
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { isVectorPipelineEnabledForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
+import { ensureChatFillModeReconciledBeforeFill_ACU } from '../fill-mode/fill-mode-reconcile';
 
 import { getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFromChat_ACU } from './table-history';
 import { planManualCatchUpWaves_ACU, type ManualCatchUpPlan_ACU } from './manual-fill-planner';
@@ -6191,6 +6192,13 @@ export async function orchestrateManualCatchUp_ACU(
         }
     }
 
+    // 若当前对话在清空/建档后仍未落盘填表模式记录且为空表，先于首次 AI 填表完成模式对账
+    // （如为混合算法召回模式补齐「召回标签」列），避免无列写表并静默降级为 llm。
+    await ensureChatFillModeReconciledBeforeFill_ACU('手动追平');
+    if (!isInitialScopeCurrent()) {
+        return buildScopeSwitchedBlockedResult(plan, rewriteState.rewriteUsed);
+    }
+
     // 预检后、模型请求之前，再核对一次当前表集合。
     if (options.executionSnapshot !== undefined) {
         if (!runtimeSheetKeysMatchSnapshot_ACU(executionSnapshot)) {
@@ -7816,6 +7824,24 @@ export async function orchestrateManualUpdate_ACU(
                 return {
                     success: false,
                     error: '锚点自动收敛后数据库未能重新加载。',
+                };
+            }
+        }
+
+        // 非续跑路径：若当前对话在清空/建档后仍未落盘填表模式记录且为空表，先于模板读取与首次填表完成模式对账
+        // （如为混合算法召回模式补齐「召回标签」列），让本次重填立即使用更新后的表结构与模板提示词。
+        if (!resumeRequested) {
+            await ensureChatFillModeReconciledBeforeFill_ACU(manualRefillEnabled ? '手动重填' : '手动填表');
+            if (!chatOperationScopeMatches_ACU(preflightScope)) {
+                return {
+                    success: false,
+                    error: '期间已切换聊天，已停止手动填表（未写入当前聊天）。',
+                };
+            }
+            if (!currentJsonTableData_ACU) {
+                return {
+                    success: false,
+                    error: '填表模式对账后数据库未能重新加载。',
                 };
             }
         }

@@ -548,7 +548,12 @@ describe('K2F2：orchestrateManualUpdate_ACU 历史改写后的失败说明', ()
 describe('K2F2：orchestrateManualCatchUp_ACU 历史改写后的失败、停止与切聊说明', () => {
   it('追平预检不移动只有表头的重置存档，也不触发保存', async () => {
     h.state.chat = [
-      { is_user: false, mes: 'AI 1' },
+      {
+        is_user: false,
+        mes: 'AI 1',
+        // 已记录填表模式，隔离前置模式补记写入，专注验证追平历史预检本身零保存
+        TavernDB_ACU_ScopedConfig: { version: 1, fillModeByIsolationKey: { '': { mode: 'llm', recordedAt: 1 } } },
+      },
       { is_user: false, mes: 'AI 2' },
       aiMsg({
         version: 2, logEntries: [],

@@ -6,7 +6,10 @@
  */
 import { computed, reactive, ref } from 'vue';
 import { DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU } from '../../shared/defaults-json.js';
-import { ensureSheetOrderNumbers_ACU, logError_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
+import { ensureSheetOrderNumbers_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
+import { isSettingsDeferredLoadPending_ACU } from '../../shared/settings-load-readiness';
+import { resolveCurrentChatFillMode_ACU } from '../../service/fill-mode/fill-mode-chat-record';
+import { reconcileCurrentChatFillModeOnOpen_ACU } from '../../service/fill-mode/fill-mode-reconcile';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../../service/runtime/state-manager';
 import {
@@ -580,6 +583,25 @@ export function useDataManagement() {
           sqliteReloadWarning = reloadResult.degraded
             ? '但 SQLite 运行时重载后已降级为原生 JSON'
             : '但 SQLite 运行时重载失败';
+        }
+      }
+      if (loadResult?.loaded !== false && !sqliteReloadWarning
+        && !isSettingsDeferredLoadPending_ACU()
+        && resolveCurrentChatFillMode_ACU().recordStatus === 'absent') {
+        try {
+          const reconcileResult = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+          if (reconcileResult?.readiness?.status === 'pending' && reconcileResult.readiness.reason === 'chat_changed') {
+            message.value = null;
+            return;
+          }
+          if (reconcileResult?.readiness?.status === 'failed') {
+            logWarn_ACU('[ACU-V2] 删除本地数据后经典表格自动对账失败:', reconcileResult.readiness);
+          }
+          if (reconcileResult?.hybridAlgoReadiness?.status === 'failed') {
+            logWarn_ACU('[ACU-V2] 删除本地数据后混合算法召回模式自动对账失败:', reconcileResult.hybridAlgoReadiness);
+          }
+        } catch (reconcileError) {
+          logWarn_ACU('[ACU-V2] 删除本地数据后填表模式自动对账失败:', reconcileError);
         }
       }
       const refreshResult = await refreshMergedDataAndNotify_ACU();

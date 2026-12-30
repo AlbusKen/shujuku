@@ -59,6 +59,9 @@ import { clearTableRuntimeWithoutReload_ACU, reloadStorageProvider } from '../ta
 import { loadOrCreateJsonTableFromChatHistory_ACU } from '../table/table-service';
 import { isSqliteMode } from '../table/storage-mode';
 import { notifyTemplateRuntimeCommitted_ACU } from '../../shared/template-runtime-change';
+import { notifyChatConfigurationChanged_ACU } from '../../shared/chat-configuration-change';
+import { isSettingsDeferredLoadPending_ACU } from '../../shared/settings-load-readiness';
+import { reconcileCurrentChatFillModeOnOpen_ACU } from '../fill-mode/fill-mode-reconcile';
 import type { ChatSummaryVectorIndexManifest_ACU, SummaryVectorIndexSafeGcScopeHint_ACU } from '../vector/summary-vector-index-types';
 import { getImportStablePrefix_ACU } from '../../shared/constants';
 import {
@@ -448,10 +451,49 @@ async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(
         if (isStillOriginalChat && !isStillOriginalChat()) {
             return ['硬清空已完成，但回落全局模板完成后聊天已切换，已跳过当前聊天界面通知。'];
         }
+        if (!isSettingsDeferredLoadPending_ACU()) {
+            try {
+                const reconcileResult = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+                if (isStillOriginalChat && !isStillOriginalChat()) {
+                    return ['硬清空已完成，但填表模式自动对账期间聊天已切换，已跳过当前聊天界面通知。'];
+                }
+                if (reconcileResult?.readiness?.status === 'failed') {
+                    const detail = reconcileResult.readiness.error || reconcileResult.readiness.reason || '经典表格启用失败';
+                    logWarn_ACU(`[硬清空] 经典表格自动对账失败：${detail}`, reconcileResult.readiness);
+                    warnings.push(`硬清空已完成，但经典表格自动启用失败：${detail}。`);
+                }
+                if (reconcileResult?.hybridAlgoReadiness?.status === 'failed') {
+                    const detail = reconcileResult.hybridAlgoReadiness.error || reconcileResult.hybridAlgoReadiness.reason || '混合算法召回模式启用失败';
+                    logWarn_ACU(`[硬清空] 混合算法召回模式自动对账失败：${detail}`, reconcileResult.hybridAlgoReadiness);
+                    warnings.push(`硬清空已完成，但混合算法召回模式自动启用失败：${detail}。`);
+                }
+                const alreadyNotified = reconcileResult?.record?.recorded === true
+                    || reconcileResult?.readiness?.status === 'ready'
+                    || reconcileResult?.readiness?.status === 'failed'
+                    || reconcileResult?.hybridAlgoReadiness?.status === 'ready'
+                    || reconcileResult?.hybridAlgoReadiness?.status === 'failed';
+                if (!alreadyNotified) {
+                    notifyChatConfigurationChanged_ACU('fill-mode');
+                }
+            } catch (reconcileError: any) {
+                const message = reconcileError?.message || String(reconcileError || '未知错误');
+                logWarn_ACU(`[硬清空] 填表模式自动对账失败：${message}`, reconcileError);
+                warnings.push(`硬清空已完成，但填表模式自动对账失败：${message}。`);
+                if (isStillOriginalChat && !isStillOriginalChat()) {
+                    return ['硬清空已完成，但填表模式自动对账期间聊天已切换，已跳过当前聊天界面通知。'];
+                }
+                notifyChatConfigurationChanged_ACU('fill-mode');
+            }
+        } else {
+            notifyChatConfigurationChanged_ACU('fill-mode');
+        }
+        if (isStillOriginalChat && !isStillOriginalChat()) {
+            return ['硬清空已完成，但回落全局模板完成后聊天已切换，已跳过当前聊天界面通知。'];
+        }
         logDebug_ACU('[硬清空] 运行时已回落为当前全局模板的 header-only 空结构（pristine）。');
         // S1-2：回落即模板运行时变更，广播给模板面板刷新名称/徽标/下拉（回落失败不广播）。
         notifyTemplateRuntimeCommitted_ACU();
-        return [];
+        return warnings;
     } catch (error: any) {
         const message = error?.message || String(error || '未知错误');
         logWarn_ACU(`[硬清空] 回落全局模板空结构失败：${message}`, error);

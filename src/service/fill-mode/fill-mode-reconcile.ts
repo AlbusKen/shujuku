@@ -25,6 +25,7 @@ import {
   isHybridAlgoModeActiveForCurrentChat_ACU,
   resolveCurrentChatFillMode_ACU,
 } from './fill-mode-chat-record';
+import { hasLegacyFillModeTableData_ACU } from './fill-mode-chat-evidence';
 import {
   describeClassicTransitionFailure_ACU,
   describeHybridAlgoTransitionFailure_ACU,
@@ -251,6 +252,30 @@ export function reconcileCurrentChatFillModeOnOpen_ACU(options: ReconcileFillMod
   });
   inFlightByScope_ACU.set(scopeKey, { chatId, first, task });
   return task;
+}
+
+/**
+ * 手动填表 / 追平执行前的前置填表模式对账守卫：
+ * 仅在表格数据已加载、全局设置已落定、当前对话尚无模式记录（absent）且不存在旧表格数据行时
+ * 触发一次对账（例如为混合算法召回模式补齐「召回标签」列或为经典模式补齐大总结表），
+ * 避免无列写表并在首次落盘后被误判为旧会话而静默降级。
+ * 抛错只记录告警，不中断本次填表流程。
+ */
+export async function ensureChatFillModeReconciledBeforeFill_ACU(
+  contextLabel: string,
+): Promise<ReconcileFillModeResult_ACU | null> {
+  if (!currentJsonTableData_ACU || typeof currentJsonTableData_ACU !== 'object' || Array.isArray(currentJsonTableData_ACU)) {
+    return null;
+  }
+  if (isSettingsDeferredLoadPending_ACU()) return null;
+  if (resolveCurrentChatFillMode_ACU().recordStatus !== 'absent') return null;
+  if (hasLegacyFillModeTableData_ACU()) return null;
+  try {
+    return await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+  } catch (reconcileError) {
+    logWarn_ACU(`[填表模式] ${contextLabel}前自动对账填表模式异常:`, reconcileError);
+    return null;
+  }
 }
 
 /** 手动重新启用经典表格：经同一协调入口补记与补完。 */

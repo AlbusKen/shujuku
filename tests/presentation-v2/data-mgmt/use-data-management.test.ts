@@ -3,7 +3,12 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
+async function loadFlow(options: {
+  chat?: any[];
+  sqliteMode?: boolean;
+  fillModeRecordStatus?: 'recorded' | 'absent' | 'invalid' | 'no_chat';
+  deferredSettingsPending?: boolean;
+} = {}) {
   vi.resetModules();
   const settings: any = { deleteStartFloor: 1, deleteEndFloor: null, retainRecentLayers: 100, charCardPrompt: [], storageMode: options.sqliteMode ? 'sqlite' : 'native' };
   const applyTemplateScope = vi.fn();
@@ -13,6 +18,17 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   const loadOrCreate = vi.fn(async () => undefined);
   const refreshMerged = vi.fn(async () => undefined);
   const cleanupWorldbook = vi.fn(async () => 1);
+  const reconcileFillMode = vi.fn(async () => ({
+    record: { recorded: true, mode: 'hybrid_algo' as const },
+    readiness: { status: 'not_classic' as const },
+    hybridAlgoReadiness: { status: 'ready' as const },
+  }));
+  const resolveFillMode = vi.fn(() => ({
+    mode: 'hybrid_algo' as const,
+    source: 'preferred' as const,
+    recordStatus: options.fillModeRecordStatus ?? 'recorded',
+    preferences: { preferences: { selectedMode: 'hybrid_algo' as const } },
+  }));
   const exportRawFrames = vi.fn(() => ({
     format: 'acu-v2-raw-frames-backup',
     version: 1,
@@ -41,6 +57,9 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({ reloadStorageProvider: reloadProvider }));
   vi.doMock('../../../src/service/table/table-v2-recovery-service', () => ({ exportCurrentChatRawV2FramesBackup_ACU: exportRawFrames }));
   vi.doMock('../../../src/service/template/template-preset-service', () => ({ applyTemplateSnapshotToScope_ACU: vi.fn(), getDefaultTemplateSnapshot_ACU: vi.fn() }));
+  vi.doMock('../../../src/shared/settings-load-readiness', () => ({ isSettingsDeferredLoadPending_ACU: () => options.deferredSettingsPending === true }));
+  vi.doMock('../../../src/service/fill-mode/fill-mode-chat-record', () => ({ resolveCurrentChatFillMode_ACU: resolveFillMode }));
+  vi.doMock('../../../src/service/fill-mode/fill-mode-reconcile', () => ({ reconcileCurrentChatFillModeOnOpen_ACU: reconcileFillMode }));
 
   const { createPinia, setActivePinia } = await import('pinia');
   setActivePinia(createPinia());
@@ -53,7 +72,7 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   const toastError = vi.spyOn(toast, 'error').mockImplementation(() => {});
   const toastWarning = vi.spyOn(toast, 'warning').mockImplementation(() => {});
   const toastInfo = vi.spyOn(toast, 'info').mockImplementation(() => {});
-  return { flow: useDataManagement(), settings, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, exportRawFrames, toast, toastSuccess, toastError, toastWarning, toastInfo };
+  return { flow: useDataManagement(), settings, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, exportRawFrames, reconcileFillMode, resolveFillMode, toast, toastSuccess, toastError, toastWarning, toastInfo };
 }
 
 beforeEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -240,6 +259,42 @@ describe('useDataManagement', () => {
     expect(d.refreshMerged).not.toHaveBeenCalled();
     expect(d.cleanupWorldbook).not.toHaveBeenCalled();
     expect(d.toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it('mode=current 全范围删除清空模式记录（recordStatus=absent）后自动对账，且在 loadOrCreate 之后、refreshMerged 之前执行', async () => {
+    const d = await loadFlow({ fillModeRecordStatus: 'absent' });
+
+    await d.flow.deleteLocalData('current');
+
+    expect(d.reconcileFillMode).toHaveBeenCalledTimes(1);
+    expect(d.reconcileFillMode).toHaveBeenCalledWith({ tableLoaded: true });
+    expect(d.reconcileFillMode.mock.invocationCallOrder[0]).toBeGreaterThan(d.loadOrCreate.mock.invocationCallOrder[0]);
+    expect(d.reconcileFillMode.mock.invocationCallOrder[0]).toBeLessThan(d.refreshMerged.mock.invocationCallOrder[0]);
+    expect(d.cleanupWorldbook).toHaveBeenCalledOnce();
+    expect(d.toastSuccess).toHaveBeenCalledOnce();
+  });
+
+  it('局部删除保留模式记录（recordStatus=recorded）时不重复调用自动对账', async () => {
+    const d = await loadFlow({ fillModeRecordStatus: 'recorded' });
+
+    await d.flow.deleteLocalData('current');
+
+    expect(d.reconcileFillMode).not.toHaveBeenCalled();
+    expect(d.refreshMerged).toHaveBeenCalledOnce();
+    expect(d.toastSuccess).toHaveBeenCalledOnce();
+  });
+
+  it('范围删除后自动对账抛错只打告警，不中断刷新、世界书清理与成功收尾', async () => {
+    const d = await loadFlow({ fillModeRecordStatus: 'absent' });
+    d.reconcileFillMode.mockRejectedValueOnce(new Error('fill mode reconcile error'));
+
+    await d.flow.deleteLocalData('current');
+
+    expect(d.reconcileFillMode).toHaveBeenCalledTimes(1);
+    expect(d.refreshMerged).toHaveBeenCalledOnce();
+    expect(d.cleanupWorldbook).toHaveBeenCalledOnce();
+    expect(d.toastSuccess).toHaveBeenCalledOnce();
+    expect(d.toastError).not.toHaveBeenCalled();
   });
 });
 

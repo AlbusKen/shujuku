@@ -40,6 +40,7 @@ import { resolveCurrentChatFillMode_ACU } from '../../../src/service/fill-mode/f
 import { isHybridAlgoRecallEnabledForCurrentChat_ACU, isPlotAllowedForCurrentChat_ACU, isVectorPipelineEnabledForCurrentChat_ACU } from '../../../src/service/fill-mode/fill-mode-gate';
 import {
   __resetFillModeReconcileForTests_ACU,
+  ensureChatFillModeReconciledBeforeFill_ACU,
   getClassicReadinessForCurrentChat_ACU,
   getHybridAlgoReadinessForCurrentChat_ACU,
   reconcileCurrentChatFillModeOnOpen_ACU,
@@ -347,6 +348,45 @@ describe('reconcileCurrentChatFillModeOnOpen_ACU', () => {
       status: 'failed',
       reason: 'enable_exception',
       error: '模板提交异常',
+    });
+  });
+
+  describe('ensureChatFillModeReconciledBeforeFill_ACU', () => {
+    it('空表且未记录模式时按全局偏好完成对账并启用 hybrid_algo', async () => {
+      seedFillModeForTest_ACU({ preferred: 'hybrid_algo' });
+      const result = await ensureChatFillModeReconciledBeforeFill_ACU('手动重填');
+      expect(result?.record).toEqual({ recorded: true, mode: 'hybrid_algo' });
+      expect(result?.hybridAlgoReadiness).toEqual({ status: 'ready' });
+      expect(h.enableHybridAlgo).toHaveBeenCalledTimes(1);
+    });
+
+    it('已记录模式时不重复对账', async () => {
+      seedFillModeForTest_ACU({ record: 'hybrid_algo', preferred: 'hybrid_algo' });
+      const result = await ensureChatFillModeReconciledBeforeFill_ACU('手动填表');
+      expect(result).toBeNull();
+      expect(h.enableHybridAlgo).not.toHaveBeenCalled();
+      expect(h.strictSave).not.toHaveBeenCalled();
+    });
+
+    it('已有旧表格数据行时不触发对账，避免误把旧存档当新聊天', async () => {
+      seedFillModeForTest_ACU({ preferred: 'hybrid_algo' });
+      h.tableData = legacyTable();
+      const result = await ensureChatFillModeReconciledBeforeFill_ACU('手动追平');
+      expect(result).toBeNull();
+      expect(h.enableHybridAlgo).not.toHaveBeenCalled();
+      expect(h.strictSave).not.toHaveBeenCalled();
+    });
+
+    it('全局设置延迟加载未落定或表数据未加载时不触发对账', async () => {
+      seedFillModeForTest_ACU({ preferred: 'hybrid_algo' });
+      setSettingsDeferredLoadPending_ACU(true);
+      expect(await ensureChatFillModeReconciledBeforeFill_ACU('手动重填')).toBeNull();
+      expect(h.enableHybridAlgo).not.toHaveBeenCalled();
+
+      setSettingsDeferredLoadPending_ACU(false);
+      h.tableData = null;
+      expect(await ensureChatFillModeReconciledBeforeFill_ACU('手动重填')).toBeNull();
+      expect(h.enableHybridAlgo).not.toHaveBeenCalled();
     });
   });
 });

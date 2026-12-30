@@ -16,6 +16,9 @@ import { refreshMergedDataAndNotifyWithUI_ACU, refreshPresetUIAfterSwitch_ACU } 
 import { SCRIPT_ID_PREFIX_ACU } from '../../shared/constants';
 
 import { ensureSheetOrderNumbers_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
+import { isSettingsDeferredLoadPending_ACU } from '../../shared/settings-load-readiness';
+import { resolveCurrentChatFillMode_ACU } from '../../service/fill-mode/fill-mode-chat-record';
+import { reconcileCurrentChatFillModeOnOpen_ACU } from '../../service/fill-mode/fill-mode-reconcile';
 import { loadOrCreateJsonTableFromChatHistory_ACU } from '../../service/table/table-service';
 import { applyChatTemplateSnapshotWithReconciliation_ACU, applyTemplateSnapshotToScope_ACU, normalizeTemplateOperationScope_ACU, parseImportedTemplateData_ACU, upsertTemplatePreset_ACU } from '../../service/template/template-preset-service';
 import { applyCombinedSettingsImport_ACU } from '../../service/settings/settings-service';
@@ -150,9 +153,31 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
           // 刷新内存和UI：删除楼层数据后，SQLite 运行时必须从当前聊天持久化模板/guide 重建
           const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
           if (loadResult?.scopeChanged) return;
+          let sqliteReloadDegraded = false;
           if (isSqliteMode()) {
               const reloadResult = await reloadStorageProvider();
               if (reloadResult?.scopeChanged) return;
+              if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+                  sqliteReloadDegraded = true;
+              }
+          }
+          if (loadResult?.loaded !== false && !sqliteReloadDegraded
+              && !isSettingsDeferredLoadPending_ACU()
+              && resolveCurrentChatFillMode_ACU().recordStatus === 'absent') {
+              try {
+                  const reconcileResult = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+                  if (reconcileResult?.readiness?.status === 'pending' && reconcileResult.readiness.reason === 'chat_changed') {
+                      return;
+                  }
+                  if (reconcileResult?.readiness?.status === 'failed') {
+                      logWarn_ACU('[填表模式] 删除本地数据后经典表格自动对账失败:', reconcileResult.readiness);
+                  }
+                  if (reconcileResult?.hybridAlgoReadiness?.status === 'failed') {
+                      logWarn_ACU('[填表模式] 删除本地数据后混合算法召回模式自动对账失败:', reconcileResult.hybridAlgoReadiness);
+                  }
+              } catch (reconcileError) {
+                  logWarn_ACU('[填表模式] 删除本地数据后填表模式自动对账失败:', reconcileError);
+              }
           }
           const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
           if (refreshResult?.scopeChanged) return;

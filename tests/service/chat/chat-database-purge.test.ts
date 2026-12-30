@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   clearHotCache: vi.fn(), clearFlushTasks: vi.fn(), safeGc: vi.fn(),
   getEntries: vi.fn(), getTarget: vi.fn(), worldbookAvailable: vi.fn(),
   loadOrCreate: vi.fn(), reloadProvider: vi.fn(), sqliteMode: vi.fn(), notifyTemplate: vi.fn(),
+  reconcileFillMode: vi.fn(), notifyChatConfig: vi.fn(), deferredSettingsPending: false,
 }));
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
@@ -55,6 +56,9 @@ vi.mock('../../../src/service/table/table-storage-strategy', () => ({
 vi.mock('../../../src/service/table/table-service', () => ({ loadOrCreateJsonTableFromChatHistory_ACU: mocks.loadOrCreate }));
 vi.mock('../../../src/service/table/storage-mode', () => ({ isSqliteMode: mocks.sqliteMode }));
 vi.mock('../../../src/shared/template-runtime-change', () => ({ notifyTemplateRuntimeCommitted_ACU: mocks.notifyTemplate }));
+vi.mock('../../../src/shared/chat-configuration-change', () => ({ notifyChatConfigurationChanged_ACU: mocks.notifyChatConfig }));
+vi.mock('../../../src/shared/settings-load-readiness', () => ({ isSettingsDeferredLoadPending_ACU: () => mocks.deferredSettingsPending }));
+vi.mock('../../../src/service/fill-mode/fill-mode-reconcile', () => ({ reconcileCurrentChatFillModeOnOpen_ACU: mocks.reconcileFillMode }));
 vi.mock('../../../src/service/vector/summary-vector-index-storage-service', () => ({
   deleteSummaryVectorIndexExternal_ACU: mocks.deleteVector,
   cleanupUnreachableSummaryVectorIndexFiles_ACU: mocks.safeGc,
@@ -83,6 +87,12 @@ beforeEach(() => {
   mocks.clearHotCache.mockResolvedValue(undefined); mocks.clearFlushTasks.mockResolvedValue(undefined); mocks.safeGc.mockResolvedValue({ failedDeletes: [] });
   mocks.loadOrCreate.mockResolvedValue({ loaded: true, source: 'initialized' });
   mocks.reloadProvider.mockResolvedValue(undefined); mocks.sqliteMode.mockReturnValue(false);
+  mocks.deferredSettingsPending = false;
+  mocks.reconcileFillMode.mockResolvedValue({
+    record: { recorded: true, mode: 'hybrid_algo' },
+    readiness: { status: 'not_classic' },
+    hybridAlgoReadiness: { status: 'ready' },
+  });
 });
 
 describe('purgeCurrentChatDatabaseState_ACU', () => {
@@ -464,7 +474,121 @@ describe('purgeCurrentChatDatabaseState_ACU', () => {
       expect(result.saved).toBe(true);
       expect(result.cleanupWarnings?.join(' ')).toContain('聊天已切换');
       expect(mocks.reloadProvider).not.toHaveBeenCalled();
+      expect(mocks.reconcileFillMode).not.toHaveBeenCalled();
       expect(mocks.notifyTemplate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('硬清空重建后填表模式自动对账', () => {
+    it('硬清空重建空运行时后自动调用 reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true })', async () => {
+      mocks.chat = [{ TavernDB_ACU_Data: { sheet_0: {} } }];
+      mocks.sqliteMode.mockReturnValue(true);
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(true);
+      expect(result.cleanupWarnings || []).toEqual([]);
+      expect(mocks.reconcileFillMode).toHaveBeenCalledTimes(1);
+      expect(mocks.reconcileFillMode).toHaveBeenCalledWith({ tableLoaded: true });
+      expect(mocks.reconcileFillMode.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mocks.loadOrCreate.mock.invocationCallOrder[0],
+      );
+      expect(mocks.reconcileFillMode.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mocks.reloadProvider.mock.invocationCallOrder[0],
+      );
+      // reconcile 内部已记录并通知，不重复广播
+      expect(mocks.notifyChatConfig).not.toHaveBeenCalled();
+      expect(mocks.notifyTemplate).toHaveBeenCalledOnce();
+    });
+
+    it('对账抛错时 purge 仍成功并记录 warning，不推翻已提交清空', async () => {
+      mocks.chat = [{ TavernDB_ACU_Data: { sheet_0: {} } }];
+      mocks.reconcileFillMode.mockRejectedValueOnce(new Error('reconcile network error'));
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(true);
+      expect(result.cleanupWarnings?.join(' ')).toContain('reconcile network error');
+      expect(mocks.notifyChatConfig).toHaveBeenCalledWith('fill-mode');
+      expect(mocks.notifyTemplate).toHaveBeenCalledOnce();
+    });
+
+    it('对账返回 hybridAlgoReadiness 或 readiness 为 failed 时 purge 仍成功并记录清晰 warning', async () => {
+      mocks.chat = [{ TavernDB_ACU_Data: { sheet_0: {} } }];
+      mocks.reconcileFillMode.mockResolvedValueOnce({
+        record: { recorded: true, mode: 'hybrid_algo' },
+        readiness: { status: 'not_classic' },
+        hybridAlgoReadiness: { status: 'failed', reason: 'chronicle_not_found', error: '当前表格模板没有纪要表。' },
+      });
+
+      const hybridFailed = await purgeCurrentChatDatabaseState_ACU();
+      expect(hybridFailed.saved).toBe(true);
+      expect(hybridFailed.cleanupWarnings?.join(' ')).toContain('混合算法召回模式自动启用失败');
+      expect(hybridFailed.cleanupWarnings?.join(' ')).toContain('当前表格模板没有纪要表');
+      expect(mocks.notifyTemplate).toHaveBeenCalledTimes(1);
+
+      mocks.chat = [{ TavernDB_ACU_Data: { sheet_0: {} } }];
+      mocks.reconcileFillMode.mockResolvedValueOnce({
+        record: { recorded: true, mode: 'classic' },
+        readiness: { status: 'failed', reason: 'state_persist_failed', error: '经典状态保存失败' },
+        hybridAlgoReadiness: { status: 'not_hybrid_algo' },
+      });
+
+      const classicFailed = await purgeCurrentChatDatabaseState_ACU();
+      expect(classicFailed.saved).toBe(true);
+      expect(classicFailed.cleanupWarnings?.join(' ')).toContain('经典表格自动启用失败');
+      expect(classicFailed.cleanupWarnings?.join(' ')).toContain('经典状态保存失败');
+    });
+
+    it('重建中途切换聊天（SQLite 重载期间或对账期间）时不操作新聊天且不广播界面通知', async () => {
+      const sharedChat: any[] = [{ is_user: false, name: '艾莉丝', mes: '原聊天首楼', TavernDB_ACU_Data: { sheet_0: {} } }];
+      mocks.chat = sharedChat;
+      mocks.sqliteMode.mockReturnValue(true);
+      mocks.reloadProvider.mockImplementationOnce(async () => {
+        mocks.chatIdentity = 'chat-2';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', mes: '新聊天首楼' });
+        return { ok: true, degraded: false };
+      });
+
+      const switchedBeforeReconcile = await purgeCurrentChatDatabaseState_ACU();
+      expect(switchedBeforeReconcile.saved).toBe(true);
+      expect(switchedBeforeReconcile.cleanupWarnings?.join(' ')).toContain('聊天已切换');
+      expect(mocks.reconcileFillMode).not.toHaveBeenCalled();
+      expect(mocks.notifyTemplate).not.toHaveBeenCalled();
+
+      // 对账等待期间切换聊天：不广播界面通知
+      vi.clearAllMocks();
+      mocks.saveStrict.mockResolvedValue(undefined);
+      mocks.transaction.mockImplementation((_options: any, task: any) => task());
+      mocks.loadOrCreate.mockResolvedValue({ loaded: true, source: 'initialized' });
+      mocks.sqliteMode.mockReturnValue(false);
+      mocks.chatIdentity = 'chat-1';
+      const sharedChat2: any[] = [{ is_user: false, name: '艾莉丝', mes: '原聊天首楼', TavernDB_ACU_Data: { sheet_0: {} } }];
+      mocks.chat = sharedChat2;
+      mocks.reconcileFillMode.mockImplementationOnce(async () => {
+        mocks.chatIdentity = 'chat-3';
+        sharedChat2.splice(0, sharedChat2.length, { is_user: false, name: '查理', mes: '新聊天首楼' });
+        return { record: null, readiness: { status: 'pending', reason: 'chat_changed' }, hybridAlgoReadiness: { status: 'pending', reason: 'chat_changed' } };
+      });
+
+      const switchedDuringReconcile = await purgeCurrentChatDatabaseState_ACU();
+      expect(switchedDuringReconcile.saved).toBe(true);
+      expect(switchedDuringReconcile.cleanupWarnings?.join(' ')).toContain('聊天已切换');
+      expect(mocks.notifyChatConfig).not.toHaveBeenCalled();
+      expect(mocks.notifyTemplate).not.toHaveBeenCalled();
+    });
+
+    it('全局设置延迟加载未落定时跳过自动对账，但仍通知 fill-mode 配置刷新 UI', async () => {
+      mocks.chat = [{ TavernDB_ACU_Data: { sheet_0: {} } }];
+      mocks.deferredSettingsPending = true;
+
+      const result = await purgeCurrentChatDatabaseState_ACU();
+
+      expect(result.saved).toBe(true);
+      expect(result.cleanupWarnings || []).toEqual([]);
+      expect(mocks.reconcileFillMode).not.toHaveBeenCalled();
+      expect(mocks.notifyChatConfig).toHaveBeenCalledWith('fill-mode');
+      expect(mocks.notifyTemplate).toHaveBeenCalledOnce();
     });
   });
 });
