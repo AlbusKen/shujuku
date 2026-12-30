@@ -95,7 +95,7 @@ vi.mock('../../../src/service/runtime/state-manager', async importOriginal => ({
   currentJsonTableData_ACU: {},
   getCurrentIsolationKey_ACU: () => '',
   settings_ACU: { plotSettings: {} },
-  evaluatePlotForGeneration_ACU: () => ({ process: false, reason: 'disabled' }),
+  evaluatePlotForGeneration_ACU: () => ({ process: false, reason: 'plot_disabled' }),
   shouldProcessSummaryVectorIndexForGeneration_ACU: () => false,
   _set_tempPlotToSave_ACU: vi.fn(),
 }));

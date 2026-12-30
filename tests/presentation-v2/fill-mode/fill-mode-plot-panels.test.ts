@@ -165,7 +165,6 @@ describe('PlotPage', () => {
     save.mockRestore();
 
     const { useFormFillModeStore } = await import('../../../src/presentation-v2/stores/form-fill-mode-store');
-    const { usePlotPresetStore } = await import('../../../src/presentation-v2/stores/plot-preset-store');
     const { nextTick } = await import('vue');
     const modeStore = useFormFillModeStore();
     const plotStoreForModes = usePlotPresetStore();

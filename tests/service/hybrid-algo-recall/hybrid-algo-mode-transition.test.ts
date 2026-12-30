@@ -668,6 +668,7 @@ describe('setCurrentChatFillMode_ACU 5 模式切换矩阵（含 classic ↔ hybr
       h.tableData.sheet_ji_yao_biao.content.push(
         ['1', '2024-01-01', '营地', '纪要1', '概1', 'AM0001', '实体:主角 | 概念:探索线索 | 重要度:normal | 伏笔:无'],
       );
+      h.commit.mockClear();
 
       await expect(promoteCurrentChatFillModeForPlotPreset_ACU()).resolves.toEqual({
         ok: true,

@@ -2896,6 +2896,7 @@ describe('全模式剧情推进单管线串联与自动续写重定向桥', () =
     m.agentEnabled = true;
     m.hybridAlgoEnabled = true;
     m.shouldProcessPlot.mockReturnValue(false);
+    m.evaluatePlot.mockReturnValue({ process: false, reason: 'plot_disabled' });
     m.standalone.mockResolvedValueOnce({ status: 'applied', greenlightCount: 0, greenlights: [] });
     m.api.chat = [{ is_user: false, mes: '历史' }];
     m.input = '空绿灯轮次';
