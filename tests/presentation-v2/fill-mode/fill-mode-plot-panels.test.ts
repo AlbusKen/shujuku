@@ -3,9 +3,88 @@
  *
  * @vitest-environment jsdom
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const h = vi.hoisted(() => ({
+  settings: {} as any,
+  saveSettings: vi.fn(),
+  setGlobalPlotEnabled: vi.fn((val: boolean) => {
+    if (h.settings?.plotSettings) h.settings.plotSettings.enabled = val;
+    return val;
+  }),
+  fetchAvailableModels: vi.fn(async () => ({ success: true, models: [] })),
+  getWorldbookNames: vi.fn(async () => ['world-A', 'world-B']),
+  getLorebookEntriesByNames: vi.fn(async () => ({
+    CharBook: [
+      { uid: 1, comment: '角色设定', name: '角色设定', enabled: true },
+      { uid: 2, comment: 'TavernDB-ACU-OutlineTable', name: 'TavernDB-ACU-OutlineTable', enabled: true },
+      { uid: 3, comment: '世界观', name: '世界观', enabled: true },
+    ],
+  })),
+  getCurrentCharPrimaryLorebook: vi.fn(async () => 'CharBook'),
+  getCurrentCharacterWorldbookBinding: vi.fn(async () => ({
+    primary: 'CharBook',
+    additional: [],
+    orderedNames: ['CharBook'],
+    apiSource: 'getCharWorldbookNames',
+  })),
+  getCharLorebooks: vi.fn(async () => ({ primary: 'CharBook', additional: [] })),
+  refreshPlotAgentWorldbookSnapshotFromWorldbooks: vi.fn(async () => ({
+    active: false,
+    selectionSignature: '',
+    createdAt: 0,
+    books: {},
+  })),
+}));
+
+vi.mock('../../../src/service/runtime/state-manager', () => ({
+  get settings_ACU() { return h.settings; },
+  currentChatFileIdentifier_ACU: 'chat-plot',
+  currentJsonTableData_ACU: null,
+  getCurrentIsolationKey_ACU: () => '',
+  coreApisAreReady_ACU: true,
+}));
+vi.mock('../../../src/service/settings/settings-service', () => ({
+  saveSettings_ACU: (...args: any[]) => h.saveSettings(...args),
+  setGlobalPlotEnabled_ACU: (val: boolean) => h.setGlobalPlotEnabled(val),
+}));
+vi.mock('../../../src/service/ai/ai-service', () => ({
+  getConnectionManagerProfiles_ACU: () => [],
+  fetchAvailableModels_ACU: (...args: any[]) => h.fetchAvailableModels(...args),
+}));
+vi.mock('../../../src/service/worldbook/pipeline', () => ({
+  getWorldbookNames_ACU: (...args: any[]) => h.getWorldbookNames(...args),
+  getLorebookEntriesByNames_ACU: (...args: any[]) => h.getLorebookEntriesByNames(...args),
+}));
+vi.mock('../../../src/service/worldbook/worldbook-service', () => ({
+  getCurrentCharPrimaryLorebook_ACU: (...args: any[]) => h.getCurrentCharPrimaryLorebook(...args),
+  getCurrentCharacterWorldbookBinding_ACU: (...args: any[]) => h.getCurrentCharacterWorldbookBinding(...args),
+  getCharLorebooks_ACU: (...args: any[]) => h.getCharLorebooks(...args),
+}));
+vi.mock('../../../src/service/agent/agent-worldbook-takeover', () => ({
+  getPlotAgentWorldbookSnapshot_ACU: () => ({ active: false, selectionSignature: '', createdAt: 0, books: {} }),
+  refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU: (...args: any[]) =>
+    h.refreshPlotAgentWorldbookSnapshotFromWorldbooks(...args),
+}));
+
+import { nextTick } from 'vue';
+import * as profileRepo from '../../../src/data/repositories/profile-repo';
+import * as preferences from '../../../src/service/fill-mode/fill-mode-preferences';
+import * as mount from '../../../src/presentation-v2/bootstrap/mount';
+import { __resetSfcStyleRuntimeForTests } from '../../../src/presentation-v2/build/sfc-style-runtime';
+import { __resetPersistenceForTests } from '../../../src/presentation-v2/stores/persistence';
+import { useFormFillModeStore } from '../../../src/presentation-v2/stores/form-fill-mode-store';
+import { usePlotPresetStore } from '../../../src/presentation-v2/stores/plot-preset-store';
+import { __resetThemeInjectorForTests } from '../../../src/presentation-v2/theme/theme-injector';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
+
+function resetGlobalMeta() {
+  for (const key of Object.keys(profileRepo.globalMeta_ACU)) {
+    delete profileRepo.globalMeta_ACU[key];
+  }
+  Object.assign(profileRepo.globalMeta_ACU, profileRepo.buildDefaultGlobalMeta_ACU());
+}
 
 function createSettings() {
   return {
@@ -45,9 +124,13 @@ async function mountPlotPage(opts: {
   settings?: any;
   resolveCharacterBinding?: () => Promise<any>;
 } = {}) {
-  vi.resetModules();
+  mount.__resetAcuV2MountForTests();
+  __resetPersistenceForTests();
+  __resetThemeInjectorForTests();
+  __resetSfcStyleRuntimeForTests();
   document.body.innerHTML = '';
   document.head.innerHTML = '';
+  localStorage.clear();
   const persisted: any = { uiTierV2: { tier: opts.uiTier ?? 'high' }, router: { activePageId: 'plot' } };
   if (opts.devOptions) persisted.devOptions = opts.devOptions;
   localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
@@ -62,50 +145,36 @@ async function mountPlotPage(opts: {
     })),
   );
 
-  vi.doMock('../../../src/service/runtime/state-manager', () => ({
-    settings_ACU: settings,
-    currentChatFileIdentifier_ACU: 'chat-plot',
-    currentJsonTableData_ACU: null,
-    getCurrentIsolationKey_ACU: () => '',
-    coreApisAreReady_ACU: true,
+  h.settings = settings;
+  h.saveSettings = vi.fn();
+  h.setGlobalPlotEnabled = vi.fn((val: boolean) => { settings.plotSettings.enabled = val; return val; });
+  h.fetchAvailableModels = vi.fn(async () => ({ success: true, models: [] }));
+  h.getWorldbookNames = vi.fn(async () => ['world-A', 'world-B']);
+  h.getLorebookEntriesByNames = vi.fn(async () => ({
+    'CharBook': [
+      { uid: 1, comment: '角色设定', name: '角色设定', enabled: true },
+      { uid: 2, comment: 'TavernDB-ACU-OutlineTable', name: 'TavernDB-ACU-OutlineTable', enabled: true },
+      { uid: 3, comment: '世界观', name: '世界观', enabled: true },
+    ],
   }));
-  vi.doMock('../../../src/service/settings/settings-service', () => ({
-    saveSettings_ACU: vi.fn(),
-    setGlobalPlotEnabled_ACU: vi.fn((val: boolean) => { settings.plotSettings.enabled = val; return val; }),
-  }));
-  vi.doMock('../../../src/service/ai/ai-service', () => ({
-    getConnectionManagerProfiles_ACU: () => [],
-    fetchAvailableModels_ACU: vi.fn(async () => ({ success: true, models: [] })),
-  }));
-  vi.doMock('../../../src/service/worldbook/pipeline', () => ({
-    getWorldbookNames_ACU: vi.fn(async () => ['world-A', 'world-B']),
-    getLorebookEntriesByNames_ACU: vi.fn(async () => ({
-      'CharBook': [
-        { uid: 1, comment: '角色设定', name: '角色设定', enabled: true },
-        { uid: 2, comment: 'TavernDB-ACU-OutlineTable', name: 'TavernDB-ACU-OutlineTable', enabled: true },
-        { uid: 3, comment: '世界观', name: '世界观', enabled: true },
-      ],
-    })),
-  }));
-  vi.doMock('../../../src/service/worldbook/worldbook-service', () => ({
-    getCurrentCharPrimaryLorebook_ACU: vi.fn(async () => 'CharBook'),
-    getCurrentCharacterWorldbookBinding_ACU: mockGetCurrentCharacterWorldbookBinding,
-    getCharLorebooks_ACU: vi.fn(async () => ({ primary: 'CharBook', additional: [] })),
-  }));
-  vi.doMock('../../../src/service/agent/agent-worldbook-takeover', () => ({
-    getPlotAgentWorldbookSnapshot_ACU: () => ({ active: false, selectionSignature: '', createdAt: 0, books: {} }),
-    refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU: vi.fn(async () => ({ active: false, selectionSignature: '', createdAt: 0, books: {} })),
+  h.getCurrentCharPrimaryLorebook = vi.fn(async () => 'CharBook');
+  h.getCurrentCharacterWorldbookBinding = mockGetCurrentCharacterWorldbookBinding;
+  h.getCharLorebooks = vi.fn(async () => ({ primary: 'CharBook', additional: [] }));
+  h.refreshPlotAgentWorldbookSnapshotFromWorldbooks = vi.fn(async () => ({
+    active: false,
+    selectionSignature: '',
+    createdAt: 0,
+    books: {},
   }));
 
   // 剧情推进面板只在 LLM模型逻辑召回模式 / 交火模式下出现：经真实权威存储播种所选模式。
-  const profileRepo = await import('../../../src/data/repositories/profile-repo');
+  resetGlobalMeta();
   profileRepo.globalMeta_ACU.formFillPreferencesGlobal = {
     schemaVersion: 1,
     selectedMode: 'llm',
     classic: { recentChronicleRows: 15 },
     vector: { resultCount: 200 },
   };
-  const mount = await import('../../../src/presentation-v2/bootstrap/mount');
   await mount.openAcuV2App();
   await new Promise(r => setTimeout(r, 0));
   return { mount, settings, mockGetCurrentCharacterWorldbookBinding };
@@ -115,6 +184,19 @@ beforeEach(() => {
   localStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  resetGlobalMeta();
+});
+
+afterEach(async () => {
+  mount.__resetAcuV2MountForTests();
+  await new Promise(r => setTimeout(r, 0));
+  __resetPersistenceForTests();
+  __resetThemeInjectorForTests();
+  __resetSfcStyleRuntimeForTests();
+  resetGlobalMeta();
+  document.body.innerHTML = '';
+  document.head.innerHTML = '';
+  localStorage.clear();
 });
 
 describe('PlotPage', () => {
@@ -142,7 +224,6 @@ describe('PlotPage', () => {
     await Promise.resolve();
     expect(settings.plotSendDisguiseDisabled).toBe(true);
     expect(disguiseToggle.getAttribute('aria-checked')).toBe('true');
-    const { usePlotPresetStore } = await import('../../../src/presentation-v2/stores/plot-preset-store');
     const plotStore = usePlotPresetStore();
     plotStore.resetCurrentToDefaults();
     expect(settings.plotSendDisguiseDisabled).toBe(true);
@@ -150,8 +231,7 @@ describe('PlotPage', () => {
     await Promise.resolve();
     expect(settings.plotSendDisguiseDisabled).toBe(false);
 
-    const repo = await import('../../../src/data/repositories/profile-repo');
-    const preferences = await import('../../../src/service/fill-mode/fill-mode-preferences');
+    const repo = profileRepo;
     const legacy = { ...repo.globalMeta_ACU.formFillPreferencesGlobal, llm: { apiPresetName: '旧字段' } };
     repo.globalMeta_ACU.formFillPreferencesGlobal = legacy;
     const read = preferences.readFillModePreferences_ACU();
@@ -164,8 +244,6 @@ describe('PlotPage', () => {
     expect(save).toHaveBeenCalledOnce();
     save.mockRestore();
 
-    const { useFormFillModeStore } = await import('../../../src/presentation-v2/stores/form-fill-mode-store');
-    const { nextTick } = await import('vue');
     const modeStore = useFormFillModeStore();
     const plotStoreForModes = usePlotPresetStore();
     delete repo.globalMeta_ACU.optionalPlotEnabledByModeGlobal;
