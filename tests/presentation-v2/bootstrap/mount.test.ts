@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { nextTick } from 'vue';
+import { ACU_PRODUCT_VERSION_ACU } from '../../../src/shared/product-brand';
 
 const ROOT_ID = 'acu-app-v2';
 const STYLE_DATA_ATTR = 'data-acu-v2-sfc';
@@ -85,14 +86,12 @@ describe('mount — 当前文档场景', () => {
     expect(styles.length).toBeGreaterThan(0);
 
     const text = root!.textContent || '';
-    expect(text).toContain('奶·数据库 II');
-    expect(root!.querySelector('[data-acu-brand-version="1"]')?.textContent?.trim()).toBe('v2.0');
-    // 高手模式默认页是 dashboard，sidebar 有"概览/配置/功能/工具"四组标题
+    expect(text).toContain('奶·数据库 III');
+    expect(root!.querySelector('[data-acu-brand-version="1"]')?.textContent?.trim()).toBe(`v${ACU_PRODUCT_VERSION_ACU}`);
+    // 高级模式默认页是 dashboard，sidebar 有"记忆模块/独立功能"两组标题
     expect(text).toContain('仪表盘');
-    expect(text).toContain('概览');
-    expect(text).toContain('配置');
-    expect(text).toContain('功能');
-    expect(text).toContain('工具');
+    expect(text).toContain('记忆模块');
+    expect(text).toContain('独立功能');
 
     mount.__resetAcuV2MountForTests();
   }, 30000);
@@ -373,8 +372,8 @@ describe('mount — 当前文档场景', () => {
     expect(drawer).not.toBeNull();
     expect(menuButton!.getAttribute('aria-expanded')).toBe('true');
     expect(drawer!.querySelector('.acu-v2-app__mobile-nav-header')).toBeNull();
-    expect(drawer!.textContent).toContain('奶·数据库 II');
-    expect(drawer!.querySelector('[data-acu-brand-version="1"]')?.textContent?.trim()).toBe('v2.0');
+    expect(drawer!.textContent).toContain('奶·数据库 III');
+    expect(drawer!.querySelector('[data-acu-brand-version="1"]')?.textContent?.trim()).toBe(`v${ACU_PRODUCT_VERSION_ACU}`);
     expect(drawer!.getAttribute('data-acu-mobile-nav-width')).toBe('var(--acu-mobile-nav-width)');
     expect(drawer!.style.width).toBe('var(--acu-mobile-nav-width)');
     expect(drawer!.style.maxWidth).toBe('calc(100% - var(--acu-mobile-nav-edge-gap))');
