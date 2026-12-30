@@ -309,7 +309,7 @@ describe('orchestrateAfterCommandsStrategy2_ACU', () => {
     expect(result.action).toBe('skip');
   });
   it('真实 UI 保留跳过原因：无需规划透传，忙碌独立拒绝，未知跳过仍失败', async () => {
-    for (const reason of ['disabled', 'fill_mode_no_plot', 'retrying']) {
+    for (const reason of ['disabled', 'fill_mode_no_plot', 'retrying', 'recall_validation_failed']) {
       mockRunOptimization.mockResolvedValue({ success: false, skipped: true, reason });
       expect(await runOptimizationLogicWithUI_ACU('继续')).toEqual({ skipped: true, reason });
       expect(await orchestrateTavernHelperHook_ACU({ user_input: '继续' }, runOptimizationLogicWithUI_ACU))
@@ -372,7 +372,7 @@ describe('orchestrateAfterCommandsStrategy2_ACU', () => {
     mockRunOptimization.mockResolvedValue({ success: true, hasPartialFailure: true, finalMessage: '部分成功结果', successCount: 1, enabledTaskCount: 2 });
     expect(await orchestrateAfterCommandsStrategy2_ACU('继续', runOptimizationLogicWithUI_ACU))
       .toMatchObject({ action: 'failed', blocked: true });
-    for (const reason of ['disabled', 'retrying', 'inflight']) {
+    for (const reason of ['disabled', 'retrying', 'inflight', 'recall_validation_failed']) {
       mockRunOptimization.mockResolvedValue({ success: false, skipped: true, reason });
       expect(await orchestrateAfterCommandsStrategy1_ACU({ is_user: true, mes: '继续' }, 0, runOptimizationLogicWithUI_ACU))
         .toEqual({ action: reason === 'inflight' ? 'busy' : 'passthrough' });

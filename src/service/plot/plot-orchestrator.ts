@@ -129,10 +129,11 @@ export function prepareStrategy1Context_ACU(lastMessage: any): {
  */
 export type PlanningFn = (userMessage: string, options: any) => Promise<string | null | { skipped?: boolean; reason?: string; aborted?: boolean; manual?: boolean; restoreText?: string; blocked?: boolean; apiRetriesExhausted?: boolean }>;
 
-/** 只有明确的未启用/模式不适用/重试跳过允许普通发送；忙碌或未知跳过不能透传原文。 */
+/** 无需规划或已放弃无效的默认召回时沿用原输入；忙碌或未知跳过不能透传。 */
 function isPlanningNotRequired_ACU(result: Awaited<ReturnType<PlanningFn>>): boolean {
     return !!result && typeof result === 'object' && result.skipped === true
-        && (result.reason === 'disabled' || result.reason === 'fill_mode_no_plot' || result.reason === 'retrying' || result.reason === 'no_tasks');
+        && (result.reason === 'disabled' || result.reason === 'fill_mode_no_plot' || result.reason === 'retrying' || result.reason === 'no_tasks'
+            || result.reason === 'recall_validation_failed');
 }
 
 /** 未取得规划所有权的调用只拒绝自身，不得走有效请求的失败取消。 */

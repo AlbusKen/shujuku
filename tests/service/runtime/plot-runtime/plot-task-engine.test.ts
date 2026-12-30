@@ -173,7 +173,9 @@ vi.mock('../../../../src/data/gateways/ai-gateway', async (importOriginal) => ({
 }));
 
 vi.mock('../../../../src/shared/defaults-json.js', () => ({
+  DEFAULT_PLOT_PROMPT_GROUP_ACU: [{ role: 'user', content: '默认召回' }],
   DEFAULT_PLOT_SETTINGS_ACU: {
+    extractTags: 'recall,supplement',
     loopSettings: { maxRetries: 3 },
   },
 }));
@@ -2725,6 +2727,59 @@ describe('runPlotTasksRuntime_ACU', () => {
         extractedTags: { memory: '注入记忆', chaos: '完整闭合' },
       }),
     ]);
+  });
+
+  describe('单独运行默认记忆召回', () => {
+    const task = {
+      id: 'defaultPlotTask', name: '默认任务', stage: 1, order: 0, maxRetries: 2,
+      extractTags: 'recall,supplement', promptGroup: [{ role: 'user', content: '默认召回' }],
+    };
+
+    it.each(['now: AM0001', '<recall>now: AM0001'])('重试后仍缺完整标签时跳过召回，不保存或注入残片 (%s)', async raw => {
+      mockCallApiWithPlotPreset.mockResolvedValue(raw);
+      const reportWarning = vi.fn();
+      const result = await runPlotTasksRuntime_ACU({ tasks: [task] }, '当前输入', { reportWarning });
+
+      expect(reportWarning).not.toHaveBeenCalled();
+      expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+      expect(result.skippedDefaultRecall).toBe(true);
+      expect(result.finalMessage).toBeNull();
+      expect(result.aggregatedTags.size).toBe(0);
+      expect(mockBuildFinalPlotInjectionMessage).not.toHaveBeenCalled();
+      expect(mockSetTempPlotToSave).not.toHaveBeenCalled();
+      expect(mockSavePlotToLatestMessage).not.toHaveBeenCalled();
+    });
+
+    it('自定义任务即使沿用默认 ID 和标签也仍阻断', async () => {
+      mockCallApiWithPlotPreset.mockResolvedValue('未返回有效标签');
+      const custom = { ...task, promptGroup: [{ role: 'user', content: '自定义剧情' }] };
+      const result = await runPlotTasksRuntime_ACU({ tasks: [custom] }, '当前输入');
+      expect(result.abortedByStageFailure).toBe(true);
+      expect(result.skippedDefaultRecall).not.toBe(true);
+    });
+
+    it('召回后还有其它任务时，仍按阶段失败处理', async () => {
+      mockCallApiWithPlotPreset.mockResolvedValue('缺标签');
+      const nextTask = { ...task, id: 'next', stage: 2 };
+      const result = await runPlotTasksRuntime_ACU({ tasks: [task, nextTask] }, '当前输入');
+      expect(result.abortedByStageFailure).toBe(true);
+      expect(result.skippedDefaultRecall).not.toBe(true);
+      expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+    });
+
+    it('重试后空回复不能沿用上一次缺标签的判定', async () => {
+      mockCallApiWithPlotPreset.mockResolvedValueOnce('缺标签').mockResolvedValueOnce('');
+      const result = await runPlotTasksRuntime_ACU({ tasks: [task] }, '当前输入');
+      expect(result.abortedByStageFailure).toBe(true);
+      expect(result.skippedDefaultRecall).not.toBe(true);
+    });
+
+    it('上次缺标签但最后一次请求失败时，保留 API 错误', async () => {
+      mockCallApiWithPlotPreset.mockResolvedValueOnce('缺标签').mockRejectedValueOnce({ status: 401 });
+      const result = await runPlotTasksRuntime_ACU({ tasks: [task] }, '当前输入');
+      expect(result.apiRetriesExhausted).toBe(true);
+      expect(result.skippedDefaultRecall).not.toBe(true);
+    });
   });
 
   it('配置标签缺失且重试耗尽时停止后续阶段，不保存不完整结果', async () => {
