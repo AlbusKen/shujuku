@@ -50,6 +50,9 @@ export const HYBRID_ALGO_DECISION_MAX_COARSE_THRESHOLD_ACU = 500;
 export const HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU = 40;
 export const HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU = 5;
 export const HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU = 200;
+export const HYBRID_ALGO_DECISION_DEFAULT_BATCH_CONCURRENCY_ACU = 3;
+export const HYBRID_ALGO_DECISION_MIN_BATCH_CONCURRENCY_ACU = 1;
+export const HYBRID_ALGO_DECISION_MAX_BATCH_CONCURRENCY_ACU = 3;
 
 export interface HybridAlgoDecisionScoringConfig_ACU {
   /** 是否启用决策模型两阶段评分（默认 false，实验性） */
@@ -72,6 +75,8 @@ export interface HybridAlgoDecisionScoringConfig_ACU {
   coarseThreshold: number;
   /** 精排候选数量（触发粗排后送入全文细评的 Top-K 数量，5~200，默认 40） */
   fineTopK: number;
+  /** 同阶段最多并发的评分批数，1 为串行。 */
+  batchConcurrency: number;
 }
 
 export interface HybridAlgoDecisionScoringRead_ACU {
@@ -119,7 +124,23 @@ export function buildDefaultHybridAlgoDecisionScoringConfig_ACU(
     timeoutMs: GEMINI_DECISIONS_DEFAULT_TIMEOUT_MS_ACU,
     coarseThreshold: HYBRID_ALGO_DECISION_DEFAULT_COARSE_THRESHOLD_ACU,
     fineTopK: HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU,
+    batchConcurrency: HYBRID_ALGO_DECISION_DEFAULT_BATCH_CONCURRENCY_ACU,
   };
+}
+
+export function normalizeDecisionBatchConcurrency_ACU(value: unknown, diagnostics?: string[]): number {
+  const parsed = typeof value === 'string' ? Number(value) : value;
+  if (
+    typeof parsed === 'number' && Number.isInteger(parsed)
+    && parsed >= HYBRID_ALGO_DECISION_MIN_BATCH_CONCURRENCY_ACU
+    && parsed <= HYBRID_ALGO_DECISION_MAX_BATCH_CONCURRENCY_ACU
+  ) {
+    return parsed;
+  }
+  if (value !== undefined) {
+    diagnostics?.push(`batchConcurrency 非法（${String(value)}），已回退为 ${HYBRID_ALGO_DECISION_DEFAULT_BATCH_CONCURRENCY_ACU}`);
+  }
+  return HYBRID_ALGO_DECISION_DEFAULT_BATCH_CONCURRENCY_ACU;
 }
 
 export function normalizeHybridAlgoDecisionScoringConfig_ACU(raw: unknown): {
@@ -269,6 +290,7 @@ export function normalizeHybridAlgoDecisionScoringConfig_ACU(raw: unknown): {
       timeoutMs,
       coarseThreshold,
       fineTopK,
+      batchConcurrency: normalizeDecisionBatchConcurrency_ACU(source.batchConcurrency, diagnostics),
     },
     diagnostics,
   };

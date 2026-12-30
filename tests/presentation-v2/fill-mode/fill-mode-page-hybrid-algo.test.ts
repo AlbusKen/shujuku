@@ -506,6 +506,7 @@ describe('FillModePage · 混合算法召回', () => {
     const toggleWrap = document.querySelector('[data-acu-hybrid-algo-decision-toggle="1"]');
     expect(toggleWrap).not.toBeNull();
     expect(document.querySelector('[data-acu-hybrid-algo-decision-privacy="1"]')).toBeNull();
+    expect(document.querySelector('[data-acu-hybrid-algo-decision-field="batchConcurrency"]')).toBeNull();
 
     // 点击开启开关
     const toggleBtn = toggleWrap!.querySelector('button') ?? toggleWrap as HTMLElement;
@@ -532,6 +533,7 @@ describe('FillModePage · 混合算法召回', () => {
       minScore: 2,
       coarseThreshold: 120,
       fineTopK: 40,
+      batchConcurrency: 3,
     });
     // 切换协议到 OpenAI-compatible Decisions，默认端点与模型自动联动切换
     const protocolTrigger = document.querySelector<HTMLButtonElement>(
@@ -554,6 +556,12 @@ describe('FillModePage · 混合算法召回', () => {
     const fineTopKInput = document.querySelector<HTMLInputElement>(
       '[data-acu-hybrid-algo-decision-field="fineTopK"] input',
     );
+    const concurrencyInput = document.querySelector<HTMLInputElement>(
+      '[data-acu-hybrid-algo-decision-field="batchConcurrency"] input',
+    );
+    expect(concurrencyInput).toMatchObject({ type: 'number', min: '1', max: '3', step: '1', value: '3' });
+    concurrencyInput!.value = '1';
+    concurrencyInput!.dispatchEvent(new Event('change'));
     expect(coarseInput).not.toBeNull();
     expect(fineTopKInput).not.toBeNull();
     coarseInput!.value = '180';
@@ -570,6 +578,7 @@ describe('FillModePage · 混合算法召回', () => {
       model: 'gpt-6-luna',
       coarseThreshold: 180,
       fineTopK: 50,
+      batchConcurrency: 1,
     });
 
     // 切换请求方式到「酒馆宿主代理」并校验独立持久化
@@ -592,7 +601,10 @@ describe('FillModePage · 混合算法召回', () => {
       protocol: 'openai',
       transportMode: 'host_proxy',
       endpoint: 'https://api.openai.com/v1/decisions',
+      batchConcurrency: 1,
+      apiKey: 'AIza-demo-key',
     });
+    expect(concurrencyInput!.value).toBe('1');
     // 独立存储，不污染既有 formFillPreferencesGlobal.hybridAlgo 结构
     expect(profileRepo.globalMeta_ACU.formFillPreferencesGlobal?.hybridAlgo?.decisionScoring).toBeUndefined();
 

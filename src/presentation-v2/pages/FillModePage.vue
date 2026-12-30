@@ -252,7 +252,7 @@
           </AcuMessage>
           <AcuFormRow
             label="决策模型评分（Gemini Decisions，实验性）"
-            hint="默认关闭。开启后在普通模式发送/Swipe 召回时改用 Google Gemini Decisions API 两阶段评分：≤40 条直接原文细评，>40 条先概览+紧凑标签粗筛 Top-40 再独立原文细评；纯寒暄零命中会撤回全部蓝灯，失败或超时将显式告警并回退本轮本地混合算法召回。"
+            hint="默认关闭。开启后在普通模式发送/Swipe 召回时改用 Decisions API 评分：有效纪要不超过粗排阈值（默认 120 条）时直接精排，超过时先用概要和紧凑标签粗排，再对入选纪要独立精排（原文每批最多 40 条）；纯寒暄零命中会撤回全部蓝灯，失败或超时将显式告警并回退本轮本地混合算法召回。"
           >
             <AcuToggle
               :model-value="formFillMode.decisionScoring.enabled"
@@ -367,6 +367,20 @@
               />
             </AcuFormRow>
             <AcuFormRow
+              label="评分批次并发数"
+              hint="同一阶段最多同时请求的批数（默认 3），不减少总批数。遇到限流可设为 1，改为串行。"
+            >
+              <AcuInput
+                type="number"
+                :min="HYBRID_ALGO_DECISION_MIN_BATCH_CONCURRENCY_ACU"
+                :max="HYBRID_ALGO_DECISION_MAX_BATCH_CONCURRENCY_ACU"
+                :step="1"
+                :model-value="formFillMode.decisionScoring.batchConcurrency"
+                data-acu-hybrid-algo-decision-field="batchConcurrency"
+                @change="formFillMode.setHybridAlgoDecisionBatchConcurrency($event)"
+              />
+            </AcuFormRow>
+            <AcuFormRow
               label="决策评分总超时（秒）"
               hint="单轮粗筛+细评共享的总超时上限（默认 15 秒，范围 3~60 秒）；超时后显式告警并回退本轮本地召回。"
             >
@@ -405,6 +419,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, watch } from "vue";
 import type { SetChatFillModeOptions_ACU } from "../../service/fill-mode/fill-mode-chat-switch";
+import {
+  HYBRID_ALGO_DECISION_MAX_BATCH_CONCURRENCY_ACU,
+  HYBRID_ALGO_DECISION_MIN_BATCH_CONCURRENCY_ACU,
+} from "../../service/hybrid-algo-recall/decision-model-config";
 import { subscribeChatConfigurationChanges_ACU } from "../../shared/chat-configuration-change";
 import { HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU } from "../../shared/models/hybrid-algo-mode-model";
 import { subscribeTableDataUpdated_ACU } from "../../shared/table-data-update-signal";

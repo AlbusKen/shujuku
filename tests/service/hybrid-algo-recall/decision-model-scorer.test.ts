@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TableDataObject_ACU } from '../../../src/shared/models/table-data';
 import {
   GEMINI_DECISIONS_DEFAULT_ENDPOINT_ACU,
@@ -7,6 +7,7 @@ import {
   normalizeGeminiDecisionsEndpoint_ACU,
   parseAndValidateGeminiDecisionsAnswers_ACU,
   type GeminiDecisionsScoreBatchRequest_ACU,
+  type GeminiDecisionsScoreBatchResult_ACU,
   type GeminiDecisionsScoreQuestion_ACU,
 } from '../../../src/data/gateways/gemini-decisions-gateway';
 import {
@@ -323,7 +324,7 @@ describe('runHybridAlgoDecisionModelRecall_ACU 两阶段调度', () => {
     expect(requestBatch).not.toHaveBeenCalled();
   });
 
-  it('短聊天（<= 40 条）：跳过粗筛，单次原文细评且不附带召回标签', async () => {
+  it('单批精排（<= 40 条）：跳过粗筛，单次原文细评且不附带召回标签', async () => {
     const calls: GeminiDecisionsScoreBatchRequest_ACU[] = [];
     const res = await runHybridAlgoDecisionModelRecall_ACU({
       tableData: buildChronicleTable(12, { withTags: true }),
@@ -356,7 +357,7 @@ describe('runHybridAlgoDecisionModelRecall_ACU 两阶段调度', () => {
     expect(calls[0].questions[0].instructions).not.toContain('辅助标签');
   });
 
-  it('长聊天（> 40 条）：粗筛按 120 条分批带紧凑标签与免责声明，Top-40 独立原文细评不透传标签或粗筛分', async () => {
+  it('长聊天（> 120 条）：粗筛按 120 条分批带紧凑标签与免责声明，Top-40 独立原文细评不透传标签或粗筛分', async () => {
     const calls: GeminiDecisionsScoreBatchRequest_ACU[] = [];
     const res = await runHybridAlgoDecisionModelRecall_ACU({
       tableData: buildChronicleTable(135, { withTags: true }),
@@ -415,6 +416,159 @@ describe('runHybridAlgoDecisionModelRecall_ACU 两阶段调度', () => {
       expect(res.selectedIndexCodes).toEqual(['AM0006', 'AM0135']);
     }
   });
+
+  describe('同阶段有界并发', () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    function tiedScores(req: GeminiDecisionsScoreBatchRequest_ACU): GeminiDecisionsScoreBatchResult_ACU {
+      return { answersById: Object.fromEntries(req.questions.map(({ id }) => [id, { id, score: 2 }])) };
+    }
+
+    function controlledBatches() {
+      const calls: Array<{
+        req: GeminiDecisionsScoreBatchRequest_ACU;
+        finish: () => void;
+        fail: (error: Error) => void;
+      }> = [];
+      const requestBatch = (req: GeminiDecisionsScoreBatchRequest_ACU) =>
+        new Promise<GeminiDecisionsScoreBatchResult_ACU>((resolve, reject) => {
+          calls.push({ req, finish: () => resolve(tiedScores(req)), fail: reject });
+        });
+      return { calls, requestBatch, labels: () => calls.map(({ req }) => req.batchLabel) };
+    }
+
+    const input = {
+      tableData: buildChronicleTable(361),
+      currentInput: '追查药箱',
+      recentTurns: [],
+      config: { ...baseConfig, fineTopK: 121 },
+    };
+
+    it('并发 3 按完成补位，粗排全部完成才精排；乱序同分与串行的批标签、Top-K、计数和结果一致', async () => {
+      const { calls, labels, requestBatch } = controlledBatches();
+      const parallel = runHybridAlgoDecisionModelRecall_ACU({ ...input, requestBatch, useCache: false });
+      const coarse = ['coarse#1', 'coarse#2', 'coarse#3', 'coarse#4'];
+      const fine = ['fine#1', 'fine#2', 'fine#3', 'fine#4'];
+      expect(labels()).toEqual(coarse.slice(0, 3));
+      calls[1].finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(labels()).toEqual(coarse);
+      calls[3].finish();
+      calls[2].finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(labels()).toEqual(coarse);
+      calls[0].finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(labels()).toEqual([...coarse, ...fine.slice(0, 3)]);
+      calls[6].finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(labels()).toEqual([...coarse, ...fine]);
+      calls[7].finish();
+      calls[5].finish();
+      calls[4].finish();
+      const result = await parallel;
+      expect(result).toMatchObject({
+        status: 'success', coarseBatchCount: 4, fineBatchCount: 4, returnedScoreCount: 482,
+        coarseCandidateCount: 361, fineCandidateCount: 121,
+        selectedIndexCodes: Array.from({ length: 121 }, (_, i) => `AM${String(i + 1).padStart(4, '0')}`),
+      });
+
+      const serial = controlledBatches();
+      const sequential = runHybridAlgoDecisionModelRecall_ACU({
+        ...input, config: { ...input.config, batchConcurrency: 1 }, requestBatch: serial.requestBatch, useCache: false,
+      });
+      for (const [i, { req }] of calls.entries()) {
+        expect(serial.calls).toHaveLength(i + 1);
+        expect(serial.calls[i].req.batchLabel).toBe(req.batchLabel);
+        expect(serial.calls[i].req.questions).toEqual(req.questions);
+        serial.calls[i].finish();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(await sequential).toEqual(result);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('首错停止领取、取消同阶段在途并保留原错误；迟到的成功或失败都不写缓存', async () => {
+      const { calls, labels, requestBatch } = controlledBatches();
+      const pending = runHybridAlgoDecisionModelRecall_ACU({ ...input, requestBatch });
+      const error = new DecisionsApiHttpError_ACU('HTTP 429', { stage: 'coarse#2', status: 429, transportMode: 'direct' });
+      calls[1].fail(error);
+      await expect(pending).rejects.toBe(error);
+      expect(calls.every(({ req }) => req.signal?.aborted)).toBe(true);
+      calls[0].finish();
+      calls[2].fail(new Error('迟到的拒绝'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(labels()).toEqual(['coarse#1', 'coarse#2', 'coarse#3']);
+      expect(vi.getTimerCount()).toBe(0);
+      const next = await runHybridAlgoDecisionModelRecall_ACU({ ...input, requestBatch: async req => tiedScores(req) });
+      expect(next).toMatchObject({ status: 'success', cacheStatus: 'miss' });
+    });
+
+    it('无缓存直接精排：并发 2 的批次缺分时立即停止，保留失败批标签', async () => {
+      const { calls, labels, requestBatch } = controlledBatches();
+      const pending = runHybridAlgoDecisionModelRecall_ACU({
+        ...input, useCache: false, config: { ...input.config, coarseThreshold: 400, batchConcurrency: 2 },
+        requestBatch: req => req.batchLabel === 'fine#2' ? Promise.resolve({ answersById: {} }) : requestBatch(req),
+      });
+      await expect(pending).rejects.toThrow(/细评阶段缺失有效分值.*fine#2/);
+      expect(calls[0].req.signal?.aborted).toBe(true);
+      calls[0].finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(labels()).toEqual(['fine#1']);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('粗排补位和精排共享整轮截止时间，未完成的精排超时后中止且不再补位', async () => {
+      const { calls, labels, requestBatch } = controlledBatches();
+      const pending = runHybridAlgoDecisionModelRecall_ACU({ ...input, requestBatch });
+      const rejected = expect(pending).rejects.toThrow(/总超时.*15000ms.*fine/);
+      expect(calls.map(({ req }) => req.timeoutMs)).toEqual([15000, 15000, 15000]);
+      await vi.advanceTimersByTimeAsync(5000);
+      calls[1].finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls[3].req.timeoutMs).toBe(10000);
+      await vi.advanceTimersByTimeAsync(9800);
+      calls[0].finish();
+      calls[2].finish();
+      calls[3].finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls.slice(4).map(({ req }) => req.timeoutMs)).toEqual([200, 200, 200]);
+      await vi.advanceTimersByTimeAsync(200);
+      await rejected;
+      expect(calls.slice(4).every(({ req }) => req.signal?.aborted)).toBe(true);
+      calls.slice(4).forEach(call => call.finish());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(labels()).not.toContain('fine#4');
+    });
+
+    it.each([true, false])('外部立即取消：停发并中止在途，最后一位共享等待者退出才取消（useCache=%s）', async useCache => {
+      const { calls, labels, requestBatch } = controlledBatches();
+      const first = new AbortController();
+      const last = new AbortController();
+      const options = { ...input, useCache, requestBatch };
+      const pending = runHybridAlgoDecisionModelRecall_ACU({ ...options, signal: first.signal });
+      const shared = useCache ? runHybridAlgoDecisionModelRecall_ACU({
+        ...options, signal: last.signal, config: { ...input.config, batchConcurrency: 1 },
+      }) : null;
+      first.abort();
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      if (shared) {
+        expect(calls.every(({ req }) => !req.signal?.aborted)).toBe(true);
+        // 已有响应等待微任务处理时，最后等待者退出也不能触发下一批。
+        calls[0].finish();
+        last.abort();
+        await expect(shared).rejects.toMatchObject({ name: 'AbortError' });
+      }
+      expect(calls.every(({ req }) => req.signal?.aborted)).toBe(true);
+      calls.forEach(call => call.finish());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(labels()).toEqual(['coarse#1', 'coarse#2', 'coarse#3']);
+      expect(vi.getTimerCount()).toBe(0);
+      const next = await runHybridAlgoDecisionModelRecall_ACU({ ...input, requestBatch: async req => tiedScores(req) });
+      expect(next).toMatchObject({ cacheStatus: 'miss' });
+    });
+  });
 });
 
 describe('decision-model-config 独立持久化与回滚', () => {
@@ -422,6 +576,31 @@ describe('decision-model-config 独立持久化与回滚', () => {
     const repo = await import('../../../src/data/repositories/profile-repo');
     delete repo.globalMeta_ACU[HYBRID_ALGO_DECISION_SCORING_KEY_ACU];
     runtimeMocks.saveGlobalMetaOk = true;
+  });
+
+  it('旧配置缺少并发数时默认 3 且不回写，非法值保留诊断，局部保存失败不改动原配置', async () => {
+    const repo = await import('../../../src/data/repositories/profile-repo');
+    const previous = { enabled: true, fineTopK: 70, model: 'custom' };
+    repo.globalMeta_ACU[HYBRID_ALGO_DECISION_SCORING_KEY_ACU] = previous;
+    vi.mocked(repo.saveGlobalMeta_ACU).mockClear();
+    expect(readHybridAlgoDecisionScoringConfig_ACU()).toMatchObject({
+      config: { ...previous, batchConcurrency: 3 }, diagnostics: [], source: 'stored',
+    });
+    expect(previous).not.toHaveProperty('batchConcurrency');
+    for (const batchConcurrency of [0, 4, 1.5, NaN]) {
+      const invalid = { ...previous, batchConcurrency };
+      repo.globalMeta_ACU[HYBRID_ALGO_DECISION_SCORING_KEY_ACU] = invalid;
+      const read = readHybridAlgoDecisionScoringConfig_ACU();
+      expect(read.config.batchConcurrency).toBe(3);
+      expect(read.diagnostics.join()).toContain('batchConcurrency');
+      expect(saveHybridAlgoDecisionScoringConfig_ACU({ batchConcurrency }).ok).toBe(false);
+      expect(repo.globalMeta_ACU[HYBRID_ALGO_DECISION_SCORING_KEY_ACU]).toBe(invalid);
+    }
+    expect(repo.saveGlobalMeta_ACU).not.toHaveBeenCalled();
+    expect(saveHybridAlgoDecisionScoringConfig_ACU({ batchConcurrency: 2 }).ok).toBe(true);
+    runtimeMocks.saveGlobalMetaOk = false;
+    expect(saveHybridAlgoDecisionScoringConfig_ACU({ batchConcurrency: 1 }).ok).toBe(false);
+    expect(readHybridAlgoDecisionScoringConfig_ACU().config).toMatchObject({ ...previous, batchConcurrency: 2 });
   });
 
   it('默认关闭，支持局部保存与保存失败回滚', async () => {
@@ -1033,12 +1212,12 @@ describe('Issue #102：宿主 CORS 代理传输层、内存缓存/并发去重�
     }
     expect(requestBatch).toHaveBeenCalledTimes(1);
 
-    // 第 2 次：完全同输入（重 Roll）→ 命中缓存，不重复请求
+    // 第 2 次：同输入仅改变并发数 → 命中缓存，不重复请求
     const r2 = await runHybridAlgoDecisionModelRecall_ACU({
       tableData,
       currentInput: '旧诊所的药箱',
       recentTurns: [],
-      config: baseCfg,
+      config: { ...baseCfg, batchConcurrency: 1 },
       cacheScopeKey: 'chat-A::iso-1',
       requestBatch,
     });

@@ -50,13 +50,16 @@ import {
   type HybridAlgoReadiness_ACU,
 } from '../../service/fill-mode/fill-mode-reconcile';
 import {
+  HYBRID_ALGO_DECISION_DEFAULT_BATCH_CONCURRENCY_ACU,
   HYBRID_ALGO_DECISION_DEFAULT_COARSE_THRESHOLD_ACU,
   HYBRID_ALGO_DECISION_DEFAULT_FINE_TOP_K_ACU,
   HYBRID_ALGO_DECISION_DEFAULT_MIN_SCORE_ACU,
   HYBRID_ALGO_DECISION_DEFAULT_TIMEOUT_MS_ACU,
+  HYBRID_ALGO_DECISION_MAX_BATCH_CONCURRENCY_ACU,
   HYBRID_ALGO_DECISION_MAX_COARSE_THRESHOLD_ACU,
   HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU,
   HYBRID_ALGO_DECISION_MAX_TIMEOUT_MS_ACU,
+  HYBRID_ALGO_DECISION_MIN_BATCH_CONCURRENCY_ACU,
   HYBRID_ALGO_DECISION_MIN_COARSE_THRESHOLD_ACU,
   HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU,
   HYBRID_ALGO_DECISION_MIN_SCORE_LOWER_ACU,
@@ -317,6 +320,15 @@ export const useFormFillModeStore = defineStore('acu-v2-form-fill-mode', {
         HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU,
       );
       this.persistDecisionScoringPatch({ fineTopK: clamped });
+    },
+    setHybridAlgoDecisionBatchConcurrency(value: string | number): void {
+      const clamped = clampInteger(
+        value,
+        HYBRID_ALGO_DECISION_DEFAULT_BATCH_CONCURRENCY_ACU,
+        HYBRID_ALGO_DECISION_MIN_BATCH_CONCURRENCY_ACU,
+        HYBRID_ALGO_DECISION_MAX_BATCH_CONCURRENCY_ACU,
+      );
+      this.persistDecisionScoringPatch({ batchConcurrency: clamped });
     },
     /** 主动刷新召回标签完整性统计并给出状态摘要。 */
     checkHybridAlgoRecallTagHealth(): HybridAlgoRecallTagHealth_ACU {

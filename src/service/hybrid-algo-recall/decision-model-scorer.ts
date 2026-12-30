@@ -3,14 +3,14 @@
  *
  * 设计规格（对齐 Issue #97）：
  * 1. 仅筛含真实纪要正文/概要/重要对话的行（仅含召回标签的行不计入有效候选）；空表返回 skipped(no_rows)。
- * 2. 短聊天（有效行数 <= 40）：跳过粗筛，直接用原始纪要全文进行独立细评（绝不附带召回标签）。
- * 3. 长聊天（有效行数 > 40）：
+ * 2. 有效行数不超过粗排阈值（默认 120）：跳过粗筛，直接独立细评原文（每批最多 40 条，不附带召回标签）。
+ * 3. 超过粗排阈值：
  *    - 粗筛：每批最多 120 条，仅发概要（无概要时用正文预览）+ 紧凑结构化标签（entities 32 / concepts 16 /
  *      openHooks 16 / subtextCues 16 UTF-16 字符预算，超长整项跳过；不传 salience / freeTerms / 本地分）；
  *      含标签批次显式声明「标签可能不准确，不要仅凭人名重合给高分」。
- *      粗筛后按 (-coarseScore, originalRowOrder) 稳定排序取 Top-40。
- *    - 细评：针对 Top-40 重建请求，仅使用原始纪要全文，绝不透传粗筛提示词、召回标签、粗筛分数或排名。
- * 4. 两个阶段均包含防提示词注入约束与「纯寒暄/打招呼评 0 分」规则，共享同一超时截止与 AbortSignal。
+ *      全部粗筛后按 (-coarseScore, originalRowOrder) 稳定排序取 Top-K（默认 40）。
+ *    - 细评：针对 Top-K 重建请求，仅使用原始纪要全文，绝不透传粗筛提示词、召回标签、粗筛分数或排名。
+ * 4. 两个阶段均包含防提示词注入约束与「纯寒暄/打招呼评 0 分」规则，共享总截止时间，仅同阶段批次可并发。
  * 5. 最终选中：fineScore > 0 && fineScore >= minScore；零命中是合法 success（返回 selectedIndexCodes: []），
  *    调用方不得将其视作 belowThreshold 全量切蓝灯。
  */
@@ -27,6 +27,7 @@ import {
   runWithAbortSignal_ACU,
   throwIfAborted_ACU,
 } from '../../shared/abort-signal';
+import { mapWithBoundedConcurrency_ACU } from '../../shared/bounded-concurrency';
 import { sha256Base64UrlSync_ACU } from '../../shared/sha256-sync';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { extractTableCorpus_ACU } from './chronicle-extractor';
@@ -37,6 +38,7 @@ import {
   HYBRID_ALGO_DECISION_MAX_FINE_TOP_K_ACU,
   HYBRID_ALGO_DECISION_MIN_COARSE_THRESHOLD_ACU,
   HYBRID_ALGO_DECISION_MIN_FINE_TOP_K_ACU,
+  normalizeDecisionBatchConcurrency_ACU,
   normalizeDecisionEndpointForProtocol_ACU,
   type HybridAlgoDecisionProtocol_ACU,
   type HybridAlgoDecisionScoringConfig_ACU,
@@ -289,14 +291,21 @@ async function awaitSharedInFlightWithCallerSignal_ACU(
   entry: InFlightDecisionRequestEntry_ACU,
   callerSignal?: AbortSignal,
 ): Promise<DecisionModelRawScoreOutcome_ACU> {
-  try {
-    return await runWithAbortSignal_ACU(callerSignal, () => entry.promise);
-  } finally {
-    entry.waiterCount = Math.max(0, entry.waiterCount - 1);
-    if (callerSignal?.aborted && entry.waiterCount === 0 && !entry.controller.signal.aborted) {
-      abortWithReason_ACU(entry.controller, getAbortReason_ACU(callerSignal));
-    }
-  }
+  // 无取消信号的等待者在整轮结束前不会退出。
+  if (!callerSignal) return entry.promise;
+  return new Promise((resolve, reject) => {
+    // 同步退出，避免已完成的批次在 finally 运行前抢先补位。
+    const onAbort = () => {
+      const reason = getAbortReason_ACU(callerSignal);
+      entry.waiterCount -= 1;
+      if (entry.waiterCount === 0) abortWithReason_ACU(entry.controller, reason);
+      reject(reason);
+    };
+    // 即使首批发出时调用方已取消，也要观察共享请求的迟到拒绝。
+    entry.promise.then(resolve, reject).finally(() => callerSignal.removeEventListener('abort', onAbort));
+    if (callerSignal.aborted) onAbort();
+    else callerSignal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function nowMs_ACU(): number {
@@ -450,10 +459,14 @@ function buildFineQuestionInstructions_ACU(row: ExtractedChronicleRow_ACU): stri
   return lines.join('\n');
 }
 
+function scoringTimeoutError_ACU(totalTimeoutMs: number, stageLabel: string): Error {
+  return new Error(`决策模型评分总超时（${totalTimeoutMs}ms，${stageLabel}），已中断。`);
+}
+
 function computeRemainingTimeoutMs_ACU(deadlineAt: number, totalTimeoutMs: number, stageLabel: string): number {
   const remaining = deadlineAt - nowMs_ACU();
   if (remaining <= 0) {
-    throw new Error(`决策模型评分总超时（${totalTimeoutMs}ms，${stageLabel}），已中断。`);
+    throw scoringTimeoutError_ACU(totalTimeoutMs, stageLabel);
   }
   return remaining;
 }
@@ -534,7 +547,7 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
     }
 
     const existingInFlight = inFlightDecisionRequests_ACU.get(cacheKey);
-    if (existingInFlight) {
+    if (existingInFlight && !existingInFlight.controller.signal.aborted) {
       existingInFlight.waiterCount += 1;
       const sharedRaw = await awaitSharedInFlightWithCallerSignal_ACU(existingInFlight, input.signal);
       throwIfAborted_ACU(input.signal);
@@ -550,52 +563,86 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
 
   const executeRemoteScoring = async (effectiveSignal?: AbortSignal): Promise<DecisionModelRawScoreOutcome_ACU> => {
     const deadlineAt = nowMs_ACU() + totalTimeoutMs;
+    const batchConcurrency = normalizeDecisionBatchConcurrency_ACU(input.config.batchConcurrency);
     let coarseExecuted = false;
     let coarseBatchCount = 0;
     let returnedScoreCount = 0;
     const coarseScoresByRowOrder = new Map<number, number>();
     let finePool: ExtractedChronicleRow_ACU[] = validRows;
 
-    // 阶段一：当有效纪要 > coarseThreshold（默认 120）时执行分批粗筛（每批最多 120 条，概要 + 紧凑标签），取 Top-fineTopK（默认 40）
+    const scoreStage = async (
+      stage: 'coarse' | 'fine',
+      rows: readonly ExtractedChronicleRow_ACU[],
+      scores: Map<number, number>,
+    ): Promise<number> => {
+      throwIfAborted_ACU(effectiveSignal);
+      const coarse = stage === 'coarse';
+      const batchSize = coarse ? DECISION_MODEL_COARSE_BATCH_SIZE_ACU : DECISION_MODEL_FINE_BATCH_SIZE_ACU;
+      const offsets = Array.from({ length: Math.ceil(rows.length / batchSize) }, (_, i) => i * batchSize);
+      const controller = new AbortController();
+      const { signal } = controller;
+      const cancel = () => abortWithReason_ACU(controller, getAbortReason_ACU(effectiveSignal));
+      // 网关单请求超时有最小值，阶段计时仍以整轮绝对截止时间为准。
+      const timer = setTimeout(
+        () => abortWithReason_ACU(controller, scoringTimeoutError_ACU(totalTimeoutMs, stage)),
+        computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, `${stage}#1`),
+      );
+      effectiveSignal?.addEventListener('abort', cancel, { once: true });
+      try {
+        const batches = mapWithBoundedConcurrency_ACU(offsets, batchConcurrency, async (offset, index) => {
+          throwIfAborted_ACU(signal);
+          const batchLabel = `${stage}#${index + 1}`;
+          try {
+            const batchRows = rows.slice(offset, offset + batchSize);
+            const tagHints = coarse ? batchRows.map((row) => buildCompactDecisionTagHint_ACU(row.rawRecallTags)) : [];
+            const batchHasAnyTag = tagHints.some(Boolean);
+            const questions: GeminiDecisionsScoreQuestion_ACU[] = batchRows.map((row, idx) => ({
+              id: `${coarse ? 'c' : 'f'}_${row.rowOrder}`,
+              instructions: coarse
+                ? buildCoarseQuestionInstructions_ACU(row, tagHints[idx], batchHasAnyTag)
+                : buildFineQuestionInstructions_ACU(row),
+              criteria: DECISION_MODEL_SCORE_CRITERIA_ACU,
+            }));
+            const response = await requestBatch({
+              endpoint: input.config.endpoint,
+              apiKey: input.config.apiKey,
+              model: input.config.model,
+              input: sharedContext,
+              questions,
+              batchLabel,
+              timeoutMs: computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, batchLabel),
+              signal,
+              transportMode,
+            });
+            throwIfAborted_ACU(signal);
+            computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, batchLabel);
+            for (const [i, row] of batchRows.entries()) {
+              const answer = response.answersById[questions[i].id];
+              if (!answer || !Number.isFinite(answer.score)) {
+                throw new Error(`${coarse ? '粗筛' : '细评'}阶段缺失有效分值（rowOrder=${row.rowOrder}，${batchLabel}）。`);
+              }
+              scores.set(row.rowOrder, answer.score);
+              returnedScoreCount += 1;
+            }
+          } catch (error) {
+            // 必须在 worker 内停发，不能等外层 Promise.all 拒绝后才取消其他批次。
+            if (!signal.aborted) abortWithReason_ACU(controller, error);
+            throw error;
+          }
+        });
+        // 首批同步发出；立即取消时 runWithAbortSignal 可能不再调用回调，仍须观察迟到拒绝。
+        void batches.catch((): void => {});
+        await runWithAbortSignal_ACU(signal, () => batches);
+        return offsets.length;
+      } finally {
+        clearTimeout(timer);
+        effectiveSignal?.removeEventListener('abort', cancel);
+      }
+    };
+
     if (validRows.length > coarseThreshold) {
       coarseExecuted = true;
-      for (let offset = 0; offset < validRows.length; offset += DECISION_MODEL_COARSE_BATCH_SIZE_ACU) {
-        throwIfAborted_ACU(effectiveSignal);
-        const batchRows = validRows.slice(offset, offset + DECISION_MODEL_COARSE_BATCH_SIZE_ACU);
-        coarseBatchCount += 1;
-        const tagHints = batchRows.map((row) => buildCompactDecisionTagHint_ACU(row.rawRecallTags));
-        const batchHasAnyTag = tagHints.some(Boolean);
-
-        const questions: GeminiDecisionsScoreQuestion_ACU[] = batchRows.map((row, idx) => ({
-          id: `c_${row.rowOrder}`,
-          instructions: buildCoarseQuestionInstructions_ACU(row, tagHints[idx], batchHasAnyTag),
-          criteria: DECISION_MODEL_SCORE_CRITERIA_ACU,
-        }));
-
-        const batchLabel = `coarse#${coarseBatchCount}`;
-        const remainingTimeoutMs = computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, batchLabel);
-        const response = await requestBatch({
-          endpoint: input.config.endpoint,
-          apiKey: input.config.apiKey,
-          model: input.config.model,
-          input: sharedContext,
-          questions,
-          batchLabel,
-          timeoutMs: remainingTimeoutMs,
-          signal: effectiveSignal,
-          transportMode,
-        });
-
-        for (const row of batchRows) {
-          const answer = response.answersById[`c_${row.rowOrder}`];
-          if (!answer || !Number.isFinite(answer.score)) {
-            throw new Error(`粗筛阶段缺失有效分值（rowOrder=${row.rowOrder}，${batchLabel}）。`);
-          }
-          coarseScoresByRowOrder.set(row.rowOrder, answer.score);
-          returnedScoreCount += 1;
-        }
-      }
-
+      coarseBatchCount = await scoreStage('coarse', validRows, coarseScoresByRowOrder);
       finePool = [...validRows]
         .sort((a, b) => {
           const scoreA = coarseScoresByRowOrder.get(a.rowOrder) ?? -Infinity;
@@ -608,41 +655,9 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
 
     // 阶段二：针对未超过粗排阈值的全量或粗筛 Top-K 执行独立原文细评（不携带标签、粗筛分或排名）
     // 当候选数大于单批精排上限（40）时自动分批，避免单请求负载过大。
-    let fineBatchCount = 0;
     const fineScoresByRowOrder = new Map<number, number>();
-    for (let offset = 0; offset < finePool.length; offset += DECISION_MODEL_FINE_BATCH_SIZE_ACU) {
-      throwIfAborted_ACU(effectiveSignal);
-      const batchRows = finePool.slice(offset, offset + DECISION_MODEL_FINE_BATCH_SIZE_ACU);
-      fineBatchCount += 1;
-      const batchLabel = `fine#${fineBatchCount}`;
-      const fineQuestions: GeminiDecisionsScoreQuestion_ACU[] = batchRows.map((row) => ({
-        id: `f_${row.rowOrder}`,
-        instructions: buildFineQuestionInstructions_ACU(row),
-        criteria: DECISION_MODEL_SCORE_CRITERIA_ACU,
-      }));
-
-      const fineRemainingTimeoutMs = computeRemainingTimeoutMs_ACU(deadlineAt, totalTimeoutMs, batchLabel);
-      const fineResponse = await requestBatch({
-        endpoint: input.config.endpoint,
-        apiKey: input.config.apiKey,
-        model: input.config.model,
-        input: sharedContext,
-        questions: fineQuestions,
-        batchLabel,
-        timeoutMs: fineRemainingTimeoutMs,
-        signal: effectiveSignal,
-        transportMode,
-      });
-
-      for (const row of batchRows) {
-        const answer = fineResponse.answersById[`f_${row.rowOrder}`];
-        if (!answer || !Number.isFinite(answer.score)) {
-          throw new Error(`细评阶段缺失有效分值（rowOrder=${row.rowOrder}，${batchLabel}）。`);
-        }
-        fineScoresByRowOrder.set(row.rowOrder, answer.score);
-        returnedScoreCount += 1;
-      }
-    }
+    const fineBatchCount = await scoreStage('fine', finePool, fineScoresByRowOrder);
+    throwIfAborted_ACU(effectiveSignal);
 
     const rawCandidates = finePool.map((row) => {
       const fineScore = fineScoresByRowOrder.get(row.rowOrder);
@@ -672,6 +687,7 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
 
   if (!cacheEnabled) {
     const raw = await executeRemoteScoring(input.signal);
+    throwIfAborted_ACU(input.signal);
     return finalizeDecisionModelRecallResult_ACU(raw, {
       minScore,
       cacheStatus: 'miss',
@@ -690,6 +706,7 @@ export async function runHybridAlgoDecisionModelRecall_ACU(
         if (inFlightDecisionRequests_ACU.get(cacheKey) === entry) {
           inFlightDecisionRequests_ACU.delete(cacheKey);
         }
+        throwIfAborted_ACU(sharedController.signal);
         writeDecisionScoreCache_ACU(cacheKey, raw);
         return raw;
       },
