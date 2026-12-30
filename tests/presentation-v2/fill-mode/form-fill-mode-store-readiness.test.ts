@@ -200,7 +200,7 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
     store.setHybridAlgoResultCount(0);
     expect(store.profiles.hybridAlgo.resultCount).toBe(1);
     store.setHybridAlgoResultCount(Number.NaN);
-    expect(store.profiles.hybridAlgo.resultCount).toBe(20);
+    expect(store.profiles.hybridAlgo.resultCount).toBe(30);
 
     store.setHybridAlgoRecentFixedCount(99);
     expect(store.profiles.hybridAlgo.recentFixedCount).toBe(50);
@@ -230,10 +230,10 @@ describe('form-fill-mode-store 经典与混合算法召回状态', () => {
     vi.spyOn(profileRepo, 'saveGlobalMeta_ACU').mockReturnValue(false);
 
     const store = useFormFillModeStore();
-    expect(store.profiles.hybridAlgo.resultCount).toBe(20);
+    expect(store.profiles.hybridAlgo.resultCount).toBe(30);
 
     store.setHybridAlgoResultCount(36);
-    expect(store.profiles.hybridAlgo.resultCount).toBe(20);
+    expect(store.profiles.hybridAlgo.resultCount).toBe(30);
     expect(store.saveError).toBeTruthy();
   });
 });

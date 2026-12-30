@@ -5,6 +5,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { USER_PREFILL_CONTENT_ACU } from '../../../src/shared/user-prefill.js';
 import { ConfigStorageReadError_ACU } from '../../../src/data/storage/config-read';
+import { readFillModePreferences_ACU, saveFillModePreferences_ACU } from '../../../src/service/fill-mode/fill-mode-preferences';
 
 const {
   mockSettings,
@@ -251,6 +252,7 @@ vi.mock('../../../src/data/storage/tavern-storage', () => ({
   TAVERN_SETTINGS_NAMESPACE_ACU: 'ACU__userscript_settings_v1',
   TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU: '__acuSettingsWrittenAt',
   configIdbCacheLoaded_ACU: false,
+  configIdbRebuilt_ACU: false,
   ensureConfigIdbCacheLoaded_ACU: mockEnsureConfigIdbCacheLoaded,
   getConfigStorage_ACU: mockGetConfigStorage,
   readTavernSettingsNamespace_ACU: mockGetTavernSettingsNamespace,
@@ -322,12 +324,6 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
   normalizeTemplateScopeIsolationKey_ACU: mockNormalizeTemplateScopeIsolationKey,
   sanitizeChatSheetsObject_ACU: mockSanitizeChatSheetsObject,
   sanitizeTemplateSnapshotForChat_ACU: mockSanitizeTemplateSnapshotForChat,
-}));
-
-vi.mock('../../../src/shared/json-helpers', () => ({
-  safeJsonParse_ACU: (json: string, fallback: any) => {
-    try { return JSON.parse(json); } catch { return fallback; }
-  },
 }));
 
 vi.mock('../../../src/shared/utils', () => ({
@@ -1473,6 +1469,162 @@ describe('loadSettings_ACU', () => {
     mockPersistSettingsToStorage.mockReturnValue(true);
   });
 
+});
+
+describe('混合算法召回条数一次性升级', () => {
+  // 仓库走真实 JSON 读写与门禁，宿主只用当前测试的内存副本。
+  const values = new Map<string, string>();
+  const storage = {
+    _isTavern: true,
+    getItem: (key: string) => values.get(key) ?? null,
+    getTavernItem: vi.fn((key: string) => values.get(key) ?? null),
+    setItem: vi.fn((key: string, value: string) => values.set(key, value)),
+  };
+  function seed(preferences?: unknown) {
+    const meta = JSON.parse(values.get('ACU_GLOBAL_META') ?? '{"migratedLegacySingleStore":true}');
+    values.set('ACU_GLOBAL_META', JSON.stringify({ ...meta, formFillPreferencesGlobal: preferences }));
+  }
+  function stored() {
+    return JSON.parse(values.get('ACU_GLOBAL_META')!).formFillPreferencesGlobal;
+  }
+  function customize(resultCount: number) {
+    const { preferences } = readFillModePreferences_ACU();
+    return saveFillModePreferences_ACU({ ...preferences, hybridAlgo: { ...preferences.hybridAlgo, resultCount } });
+  }
+
+  beforeEach(async () => {
+    const repo = await vi.importActual<typeof import('../../../src/data/repositories/profile-repo')>(
+      '../../../src/data/repositories/profile-repo',
+    );
+    values.clear();
+    values.set('ACU_PROFILE_', '{}');
+    values.set('ACU_TEMPLATE_', DEFAULT_TEMPLATE_STR_ACU);
+    mockGetConfigStorage.mockReturnValue(storage);
+    mockReadProfileSettings.mockImplementation(repo.readProfileSettingsFromStorage_ACU);
+    mockReadProfileTemplate.mockImplementation(repo.readProfileTemplateFromStorage_ACU);
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockImplementation(repo.wasGlobalMetaMissingOnLoad_ACU);
+    mockLoadGlobalMeta.mockImplementation(() => {
+      delete mockGlobalMeta.formFillPreferencesGlobal;
+      return Object.assign(mockGlobalMeta, repo.loadGlobalMeta_ACU());
+    });
+    mockSaveGlobalMeta.mockImplementation(options => {
+      Object.assign(repo.globalMeta_ACU, mockGlobalMeta);
+      return repo.saveGlobalMeta_ACU(options);
+    });
+  });
+  afterEach(() => {
+    mockSaveGlobalMeta.mockReset();
+    profileRecoveryMocks.wasGlobalMetaMissingOnLoad.mockReturnValue(false);
+    delete mockGlobalMeta.formFillPreferencesGlobal;
+    _setServerSettingsFetcherForTests_ACU(null);
+  });
+
+  it.each([12, 20, 30, 50])('旧值 %i 只覆盖一次，保留原始字段，手调回 20 后切换聊天不重置', count => {
+    const original = {
+      schemaVersion: 1, selectedMode: 'vector', classic: { recentChronicleRows: 9 },
+      vector: { resultCount: 99, candidateLimit: 400 }, unknown: ['keep'],
+      hybridAlgo: { resultCount: count, recentFixedCount: 4, minRelevance: 0.22, mmrPenalty: 0.6,
+        recencyHalfLifeRows: 35, backfillMaxRetries: 7, extra: 'keep' },
+    };
+    seed(original);
+    loadSettings_ACU();
+    expect(stored()).toEqual({ ...original, hybridAlgo: { ...original.hybridAlgo, resultCount: 30 }, hybridAlgoResultCount30Applied: true });
+    expect(readFillModePreferences_ACU().preferences.hybridAlgo.resultCount).toBe(30);
+    expect(mockSaveGlobalMeta).toHaveBeenCalledTimes(1);
+    expect(customize(20).ok).toBe(true);
+    mockCharacterScope.key = 'char:bob.png';
+    loadSettings_ACU();
+    expect(stored().hybridAlgo.resultCount).toBe(20);
+    expect(readFillModePreferences_ACU().preferences.hybridAlgo.resultCount).toBe(20);
+  });
+
+  // 先跑完其他升级，保留已就绪的配置档以单独验证全局迁移分支。
+  function settleProfile() {
+    seed();
+    loadSettings_ACU();
+    const profile = JSON.stringify(mockSettings);
+    values.set('ACU_PROFILE_', profile);
+    mockPersistSettingsToStorage.mockClear();
+    mockSaveGlobalMeta.mockClear();
+    return profile;
+  }
+
+  it('配置档已就绪时仅写全局一次，完成后重载不重复写入', () => {
+    const profile = settleProfile();
+    seed({ selectedMode: 'hybrid_algo', hybridAlgo: { resultCount: 50 } });
+    loadSettings_ACU();
+    expect(stored().hybridAlgo.resultCount).toBe(30);
+    loadSettings_ACU();
+    expect(mockSaveGlobalMeta).toHaveBeenCalledTimes(1);
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(values.get('ACU_PROFILE_')).toBe(profile);
+  });
+
+  it.each(['broken', { hybridAlgo: [] }, { hybridAlgo: { resultCount: 201 } }])(
+    '损坏偏好 %j 继续诊断并保留原始值', raw => {
+      seed(raw);
+      loadSettings_ACU();
+      const { preferences, diagnostics } = readFillModePreferences_ACU();
+      expect(preferences.hybridAlgo.resultCount).toBe(30);
+      expect(diagnostics).toHaveLength(1);
+      expect(stored()).toEqual(raw);
+    },
+  );
+
+  it.each(['ACU_GLOBAL_META', 'ACU_PROFILE_', '未连接酒馆', '缺配置档'])('加载保护：%s 不触发迁移写入', localKey => {
+    settleProfile();
+    const old = { hybridAlgo: { resultCount: 12 } };
+    seed(old);
+    if (localKey === '缺配置档') values.delete('ACU_PROFILE_');
+    mockGetConfigStorage.mockReturnValue({
+      ...storage, _isTavern: localKey !== '未连接酒馆',
+      getTavernItem: (key: string) => key === localKey ? null : storage.getItem(key),
+    });
+    loadSettings_ACU();
+    expect(mockSaveGlobalMeta).not.toHaveBeenCalled();
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(stored()).toEqual(old);
+    expect(mockGlobalMeta.formFillPreferencesGlobal).toEqual(old);
+  });
+
+  it.each([undefined, { selectedMode: 'classic' }, { hybridAlgo: { recentFixedCount: 3 } }])(
+    '缺项 %j 不补写原始偏好，首次自定义后重载仍有效', raw => {
+      seed(raw);
+      loadSettings_ACU();
+      expect(stored()).toEqual(raw);
+      expect(readFillModePreferences_ACU().preferences.hybridAlgo.resultCount).toBe(30);
+      expect(customize(1).ok).toBe(true);
+      loadSettings_ACU();
+      expect(readFillModePreferences_ACU().preferences.hybridAlgo.resultCount).toBe(1);
+    },
+  );
+
+  it('新装核对前拒绝保存并回滚，核对通过后首次自定义与标记一起保存', async () => {
+    _setServerSettingsFetcherForTests_ACU(vi.fn().mockResolvedValue({ status: 'empty', namespace: null }));
+    loadSettings_ACU();
+    expect(customize(200).ok).toBe(false);
+    expect(mockGlobalMeta).not.toHaveProperty('formFillPreferencesGlobal');
+    expect(values.has('ACU_GLOBAL_META')).toBe(false);
+    await verifySettingsWithServerBeforeFirstWrite_ACU();
+    expect(customize(200).ok).toBe(true);
+    loadSettings_ACU();
+    expect(readFillModePreferences_ACU().preferences.hybridAlgo.resultCount).toBe(200);
+  });
+
+  it('写入失败不留下标记，重载重试，手动保存失败回滚已迁移值', () => {
+    const old = { hybridAlgo: { resultCount: 12 } };
+    seed(old);
+    storage.setItem.mockImplementationOnce(() => { throw new Error('offline'); });
+    loadSettings_ACU();
+    expect(stored()).toEqual(old);
+    expect(mockGlobalMeta.formFillPreferencesGlobal).toEqual(old);
+    loadSettings_ACU();
+    expect(stored().hybridAlgo.resultCount).toBe(30);
+    storage.setItem.mockImplementationOnce(() => { throw new Error('offline'); });
+    expect(customize(15).ok).toBe(false);
+    expect(mockGlobalMeta.formFillPreferencesGlobal).toEqual(stored());
+    expect(stored().hybridAlgo.resultCount).toBe(30);
+  });
 });
 
 // ═══ #88 多设备访问防默认覆盖：加载期禁写 + 首次写入前服务器核对 ═══

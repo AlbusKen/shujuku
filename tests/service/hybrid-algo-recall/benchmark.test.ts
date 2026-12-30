@@ -59,10 +59,10 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     clearBm25CorpusCache_ACU();
   });
 
-  it('量化评测：120/100 长局语料下默认 Top-20 召回、Recall@5 >= 0.85、MRR >= 0.75、闲聊假阳性率 <= 0.10，并显著优于旧稀疏检索', () => {
+  it('量化评测：120/100 长局语料下固定 Top-20 召回、Recall@5 >= 0.85、MRR >= 0.75、闲聊假阳性率 <= 0.10，并显著优于旧稀疏检索', () => {
     expect(extractTableCorpus_ACU(wastelandData).rows.length).toBe(120);
     expect(extractTableCorpus_ACU(fantasyData).rows.length).toBe(100);
-    expect(HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU).toBe(20);
+    const topK = 20;
 
     const positiveCases = BENCHMARK_QUERY_CASES_ACU.filter((c) => !c.isChitchat);
     const chitchatCases = BENCHMARK_QUERY_CASES_ACU.filter((c) => c.isChitchat);
@@ -71,7 +71,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     expect(chitchatCases.length).toBeGreaterThanOrEqual(5);
     expect(BENCHMARK_QUERY_CASES_ACU.length).toBeGreaterThanOrEqual(25);
 
-    // 1. 评测新纯算法引擎（采用默认 resultCount=20，同时统计 Recall@5 / Recall@10 / Recall@20 / MRR）
+    // 1. 评测新纯算法引擎（固定 resultCount=20，同时统计 Recall@5 / Recall@10 / Recall@20 / MRR）
     let hitsAt5 = 0;
     let hitsAt10 = 0;
     let hitsAt20 = 0;
@@ -87,7 +87,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
         recentTurns: tc.recentTurns,
         locationHint: tc.locationHint,
         config: {
-          resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+          resultCount: topK,
           recentFixedCount: 0,
         },
       });
@@ -127,7 +127,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     for (const tc of chitchatCases) {
       const tableData = tc.dataset === 'wasteland' ? wastelandData : fantasyData;
       const recentTurns = tc.recentTurns?.filter(turn => turn.role === 'assistant');
-      const contextOnly = runHybridAlgoRecall_ACU({ tableData, currentInput: '', recentTurns });
+      const contextOnly = runHybridAlgoRecall_ACU({ tableData, currentInput: '', recentTurns, config: { resultCount: topK } });
       const contextMatches = new Set(contextOnly.candidates.filter(c => c.coreRelevance > 0).map(c => c.rowId));
       const result = runHybridAlgoRecall_ACU({
         recentTurns,
@@ -135,15 +135,15 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
         currentInput: tc.currentInput,
         locationHint: tc.locationHint,
         config: {
-          resultCount: HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+          resultCount: topK,
           recentFixedCount: HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
         },
       });
       expect(result.belowThreshold).toBe(false);
-      expect(result.selectedRows.length).toBe(HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU);
+      expect(result.selectedRows.length).toBe(topK);
       expect(result.recentFixedRowIds.length).toBe(HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU);
       expect(result.rankedRowIds.length).toBe(
-        HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU - HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
+        topK - HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU,
       );
       const fixedSet = new Set(result.recentFixedRowIds);
       const leakedRelevant = result.candidates.filter(
@@ -172,7 +172,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
       const legacyResults = sparseSearchBm25_ACU(
         tc.currentInput,
         candidates,
-        HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+        topK,
         tc.dataset,
       );
       const legacyRanked = legacyResults.map((c) => c.row.rowId);
@@ -202,7 +202,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
       const legacyResults = sparseSearchBm25_ACU(
         tc.currentInput,
         candidates,
-        HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU,
+        topK,
         tc.dataset,
       );
       if (legacyResults.length > 0) legacyChitchatFp += 1;
@@ -267,26 +267,30 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     expect(top5RoutineWithMmr).toBeLessThan(top5RoutineWithoutMmr);
   });
 
-  it('有效行数 <= resultCount（默认 20）时返回 belowThreshold=true 并全量保留；超出时默认跳过倒数第 1 条、固定倒数第 2/3 条且填满 20 条', () => {
+  it.each([16, 30])('有效行数 %i <= 默认 30 时返回 belowThreshold=true 并全量保留', count => {
+    expect(HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU).toBe(30);
     const smallData = buildFantasyMysteryDataset_ACU();
-    smallData.sheet_f_chronicle.content = smallData.sheet_f_chronicle.content.slice(0, 17); // 16 rows <= default 20
+    smallData.sheet_f_chronicle.content = smallData.sheet_f_chronicle.content.slice(0, count + 1);
     const below = runHybridAlgoRecall_ACU({
       tableData: smallData,
       currentInput: '随便问问',
     });
     expect(below.belowThreshold).toBe(true);
-    expect(below.selectedRowIds.length).toBe(16);
+    expect(below.selectedRowIds.length).toBe(count);
     expect(below.candidates.every((c) => c.selectionReason === 'below_threshold_all')).toBe(true);
+  });
 
-    // 默认配置：recentFixedCount = 2、recentSkipLatestCount = 1 -> 固定倒数第 2、3 条（W118, W119），跳过最新 W120，且总输出严格填满 20 条
+  it('超出默认 30 条时固定倒数第 2/3 条、跳过最新 1 条，固定项计入总数', () => {
+    // 默认 recentFixedCount = 2、recentSkipLatestCount = 1 -> 固定 W118, W119，跳过最新 W120
     const normalDefault = runHybridAlgoRecall_ACU({
       tableData: wastelandData,
       currentInput: '老林的药箱怎么丢的？',
     });
     expect(normalDefault.belowThreshold).toBe(false);
     expect(normalDefault.recentFixedRowIds).toEqual(['W118', 'W119']);
-    expect(normalDefault.selectedRowIds.length).toBe(20);
-    expect(normalDefault.rankedRowIds.length).toBe(18);
+    expect(normalDefault.selectedRowIds.length).toBe(30);
+    expect(normalDefault.selectedRowIds).toEqual(expect.arrayContaining(['W118', 'W119']));
+    expect(normalDefault.rankedRowIds.length).toBe(28);
     expect(normalDefault.selectedRowIds).toContain('W12');
 
     // 最新第 1 条（W120）不硬排除：与本轮强相关时可凭高分进入 rankedRowIds
@@ -298,7 +302,7 @@ describe('hybrid-algo-recall: 多题材离线评测基准与旧稀疏检索对�
     expect(latestRelevant.recentFixedRowIds).toEqual(['W118', 'W119']);
     expect(latestRelevant.rankedRowIds).toContain('W120');
     expect(latestRelevant.selectedRowIds).toContain('W120');
-    expect(latestRelevant.selectedRowIds.length).toBe(20);
+    expect(latestRelevant.selectedRowIds.length).toBe(30);
 
     // 显式指定 recentFixedCount=3 时，默认跳过最新 1 条，保底倒数第 2~4 条（W117, W118, W119）
     const customFixed = runHybridAlgoRecall_ACU({

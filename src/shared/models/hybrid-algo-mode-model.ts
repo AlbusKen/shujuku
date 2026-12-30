@@ -17,7 +17,7 @@ export const HYBRID_ALGO_MODE_SCOPED_FIELD_ACU = 'hybridAlgoModeByIsolationKey';
 export const HYBRID_ALGO_PENDING_ENABLE_FIELD_ACU = 'hybridAlgoPendingEnableByIsolationKey';
 
 /** 默认召回参数常量 */
-export const HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU = 20;
+export const HYBRID_ALGO_RESULT_COUNT_DEFAULT_ACU = 30;
 export const HYBRID_ALGO_RECENT_FIXED_DEFAULT_ACU = 2;
 /** 近期固定窗口默认跳过的最新纪要条数（最新 1 条已有完整对话上下文，仍参与正常打分竞争） */
 export const HYBRID_ALGO_RECENT_SKIP_LATEST_DEFAULT_ACU = 1;
@@ -31,7 +31,7 @@ export const HYBRID_ALGO_BACKFILL_MAX_RETRIES_MAX_ACU = 10;
 
 /** 全局填表模式偏好中的混合算法召回配置块 */
 export interface HybridAlgoPreferencesConfig_ACU {
-  /** 保留相关纪要条数（默认 20，范围 1~200）；有效纪要行数 <= 此值时全量保留 */
+  /** 保留相关纪要条数（默认 30，范围 1~200）；有效纪要行数 <= 此值时全量保留 */
   resultCount: number;
   /** 近期固定保留条数（默认 2，范围 0~50；默认跳过最新 1 条，保底倒数第 2~N+1 条） */
   recentFixedCount: number;

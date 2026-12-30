@@ -60,7 +60,7 @@ describe('hybrid-algo-recall vs LLM 逻辑召回对比评测套件（120 题 + �
     expect(fantasyMap.validCodes[0]).toBe('FM0001');
     expect(fantasyMap.validCodes[99]).toBe('FM0100');
 
-    expect(DEFAULT_BENCHMARK_TOP_K_ACU).toBe(20);
+    expect(DEFAULT_BENCHMARK_TOP_K_ACU).toBe(30);
     expect(BENCHMARK_QUERY_CASES_ACU.length).toBe(30);
     expect(EXPANDED_STANDARD_QUERY_CASES_ACU.length).toBe(58);
     expect(STRESS_QUERY_CASES_ACU.length).toBe(32);
@@ -198,12 +198,13 @@ describe('hybrid-algo-recall vs LLM 逻辑召回对比评测套件（120 题 + �
     expect(bgText).not.toContain('召回标签');
   });
 
-  it('buildLlmRecallMessages_ACU：默认 Top-20、复用项目真实提示词、无重复标签嵌套且明确指示仅基于纪要索引目录挑选', () => {
+  it('buildLlmRecallMessages_ACU：显式 Top-20、复用项目真实提示词、无重复标签嵌套且明确指示仅基于纪要索引目录挑选', () => {
     const chronicleIndex = formatChronicleIndexForLlmRecall_ACU(wastelandData);
     const background = formatBackgroundSheetsForLlmRecall_ACU(wastelandData);
 
     const timeRecallMsgs = buildLlmRecallMessages_ACU(
       {
+        topK: 20,
         currentInput: '他后来怎么样了，撑过来了吗？',
         recentTurns: [{ role: 'user', text: '说起老周，他当初被胁迫泄密也是为了救女儿。' }],
         locationHint: '红杉营地',
@@ -225,7 +226,7 @@ describe('hybrid-algo-recall vs LLM 逻辑召回对比评测套件（120 题 + �
     expect(joined).not.toContain('{zhaohui}');
     expect(joined).not.toContain('<已发生的事件概览>\n<已发生的事件概览>');
 
-    // 默认 topK=20 且包含真实 Markdown 纪要索引目录行、上下文与 NONE 闲聊门控
+    // 显式 topK=20 且包含真实 Markdown 纪要索引目录行、上下文与 NONE 闲聊门控
     expect(joined).toContain('select at most 20 codes');
     expect(joined).toContain('纪要索引目录（概览 + 编码索引');
     expect(joined).toContain('| 概览 | 编码索引 |');
@@ -247,6 +248,7 @@ describe('hybrid-algo-recall vs LLM 逻辑召回对比评测套件（120 题 + �
       'default_plot',
     );
     const joinedDefault = defaultPlotMsgs.map((m) => m.content).join('\n');
+    expect(joinedDefault).toContain('select at most 30 codes');
     expect(joinedDefault).toContain('<总结大纲>');
     expect(joinedDefault).toContain('<已发生的事件概览>');
     expect(joinedDefault).toContain('| 林建国清点失窃的青霉素冷藏箱 | AM0012 |');
@@ -556,7 +558,7 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
       const cliReport = await runCliBenchmark_ACU({});
-      expect(cliReport.topK).toBe(20);
+      expect(cliReport.topK).toBe(30);
       expect(cliReport.llmEnabled).toBe(false);
       expect(cliReport.groups.standard.queryCount).toBe(88);
       expect(cliReport.groups.standard.positiveCount).toBe(68);
@@ -568,7 +570,7 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
     }
   });
 
-  it('全量 120 题对比评测（默认 Top-20 + 同步统计 Recall@5/10/20/MRR）：真实输出量化结果且零作弊', async () => {
+  it('全量 120 题对比评测（固定 Top-20 + 同步统计 Recall@5/10/20/MRR）：真实输出量化结果且零作弊', async () => {
     const allQueries = buildAllComparisonQueryCases_ACU(datasets);
     const queryById = new Map(allQueries.map((q) => [q.id, q]));
 
@@ -624,8 +626,9 @@ FM0016（身世揭晓）, AM0012 (药箱失窃), FAKE01
       };
     };
 
-    // 默认不传 topK -> 自动使用 DEFAULT_BENCHMARK_TOP_K_ACU (20)
+    // 固定历史 Top-20 评测口径，不随产品默认值改变。
     const report = await runComparisonBenchmark_ACU({
+      topK: 20,
       datasets,
       queries: allQueries,
       llmInvoker: mockLlmInvoker,
