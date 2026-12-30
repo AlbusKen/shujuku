@@ -194,14 +194,33 @@ function apply(command: Command, tags: ReviewTag[], dictionary: Dictionary) {
   }
 }
 
+/** 每批维护指令上限；超过上限时只取前 20 条，其余计入拒绝。 */
+export const REVIEW_MAINTENANCE_LIMIT = 20;
+export type StrictBodies = readonly string[] | ReadonlyMap<string, string>;
+
 /** 先在原词典上判定整批指令，再原位改写行。每个源只保留首条有效指令；环上所有边都拒绝。 */
-export function hasIdentityEvidence(a: string, b: string, evidence: string, bodies: readonly string[]) {
-  return !!a && !!b && evidence.includes(a) && evidence.includes(b) && bodies.some(body => body.includes(evidence));
+export function hasIdentityEvidence(a: string, b: string, evidence: string, bodies: StrictBodies) {
+  if (!a || !b) return false;
+  const trimmed = evidence.trim();
+  const isMap = 'get' in bodies;
+  const cited = /^(AM\d+)\s*「(.+)」$/.exec(trimmed);
+  if (cited) {
+    const [, code, snippet] = cited;
+    if (!snippet || !snippet.includes(a) || !snippet.includes(b)) return false;
+    if (isMap) {
+      const body = bodies.get(code);
+      return !!body && body.includes(snippet);
+    }
+    return bodies.some(body => body.includes(snippet));
+  }
+  if (isMap) return false;
+  return trimmed.includes(a) && trimmed.includes(b) && bodies.some(body => body.includes(trimmed));
 }
 
 export function maintainReviewDictionary(rows: readonly ReviewRow[], input: string,
   reject?: (line: string, reason: string) => void,
-  strictBodies?: readonly string[],
+  strictBodies?: StrictBodies,
+  maxCommands = REVIEW_MAINTENANCE_LIMIT,
 ) {
   const dictionary = buildReviewDictionary(rows);
   const commands = new Map<string, Command>();
@@ -209,16 +228,16 @@ export function maintainReviewDictionary(rows: readonly ReviewRow[], input: stri
   const newNames = new Set<string>();
   const sources = new Map<string, string>();
   for (const [i, line] of lines.entries()) {
+    if (i >= maxCommands) { reject?.(line, '超过维护上限'); continue; }
     let instruction = line;
     if (strictBodies) {
-      if (i >= 8) { reject?.(line, '超过维护上限'); continue; }
       if (/^(合并|改名)/.test(line)) {
-        const pair = /^(合并|改名)\s+([^>|]+?)\s*>\s*([^>|]+?)\s*\|\s*证据[:：]\s*(.+)$/.exec(line);
-        if (!pair || !hasIdentityEvidence(pair[2], pair[3], pair[4], strictBodies)) {
+        const pair = /^(合并|改名)\s+([^>|]+?)\s*>\s*([^>|]+?)(?:\s*\|\s*|\s+)证据[:：]\s*(.+)$/.exec(line);
+        if (!pair || !hasIdentityEvidence(pair[2].trim(), pair[3].trim(), pair[4].trim(), strictBodies)) {
           reject?.(line, '同一性证据不足');
           continue;
         }
-        instruction = `${pair[1]} ${pair[2]} > ${pair[3]}`;
+        instruction = `${pair[1]} ${pair[2].trim()} > ${pair[3].trim()}`;
       }
     }
     const command = parseCommand(instruction, dictionary);

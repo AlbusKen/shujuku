@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseGradedMatches } from './review-reference.ts';
 import { formatTag, parseFillTag, parseReviewTag, REVIEW_SECTION_LIMIT } from './review-tags.ts';
-import { buildReviewDictionary, maintainReviewDictionary, type ReviewRow } from './review-dictionary.ts';
+import { buildReviewDictionary, maintainReviewDictionary, REVIEW_MAINTENANCE_LIMIT, type ReviewRow } from './review-dictionary.ts';
 
 const full = '实体:青铜钥匙(那把旧钥匙,铜钥匙)[物品][主],林婉(老板娘)[人物][次] | 锚点:地下室铁门,第七号仓库 | 剧情线:钥匙之谜#进,黑市交易#开 | 线词:钥匙之谜=铜锁,开锁,地下室,黑市交易=暗号 | 状态:林婉=重伤,青铜钥匙=遗失 | 母题:背叛,信任危机 | 重要度:high | 校:2';
 const story = '老板娘拿那把旧钥匙（铜钥匙），试图打开第七号仓库的地下室铁门。';
@@ -30,15 +30,44 @@ describe('阶段 0：档位冲突只向下归一', () => {
 });
 
 describe('阶段 0：扩展格式及快速填表', () => {
-  it('收紧审校：合并和改名都须同一行连续原文同时包含双方，维护上限为八条', () => {
+  it('收紧审校：合并和改名都须同一行连续原文同时包含双方，维护上限为二十条', () => {
     const rows = [{ code: 'AM0001', tag: parseFillTag('实体:巨鳗,SCP-3000,克拉肯,甲') }];
     const reasons: string[] = [];
     const lines = ['合并 巨鳗 > SCP-3000 | 证据: SCP-3000（巨鳗）',
-      '合并 克拉肯 > SCP-3000 | 证据: 克拉肯', '改名 甲 > 乙 | 证据: 甲乙', ...Array(6).fill('删除 不存在')];
+      '合并 克拉肯 > SCP-3000 | 证据: 克拉肯', '改名 甲 > 乙 | 证据: 甲乙',
+      ...Array(REVIEW_MAINTENANCE_LIMIT - 2).fill('删除 不存在')];
     expect(maintainReviewDictionary(rows, lines.join('\n'), (_, reason) => reasons.push(reason),
-      ['关于SCP-3000（巨鳗）的报告', '克拉肯', '甲', '乙'])).toEqual({ accepted: 1, rejected: 8 });
+      ['关于SCP-3000（巨鳗）的报告', '克拉肯', '甲', '乙'])).toEqual({ accepted: 1, rejected: REVIEW_MAINTENANCE_LIMIT });
     expect(reasons.slice(0, 2)).toEqual(['同一性证据不足', '同一性证据不足']);
     expect(reasons.at(-1)).toBe('超过维护上限');
+  });
+
+  it('按行号核验同行同框证据：有效合并接受，缺同框证据和错行引用拒绝，超过20条截断并计数', () => {
+    const rows: ReviewRow[] = [
+      { code: 'AM0015', tag: parseReviewTag('实体:SCP-3000[怪物],巨鳗[怪物] | 校:2', '关于SCP-3000（巨鳗）的收容报告') },
+      { code: 'AM0046', tag: parseReviewTag('实体:克拉肯[怪物] | 校:2', '深渊克拉肯上浮撞击船体') },
+    ];
+    const bodies = new Map([
+      ['AM0015', '在控制台读到帷幕组织关于SCP-3000（巨鳗）的收容报告'],
+      ['AM0046', '此时深渊克拉肯上浮撞击船体'],
+    ]);
+    const rejections: { line: string; reason: string }[] = [];
+    const lines = [
+      '合并 巨鳗 > SCP-3000 | 证据:AM0046「SCP-3000（巨鳗）」',
+      '合并 巨鳗 > SCP-3000 | 证据:AM0015「SCP-3000（巨鳗）」',
+      '合并 克拉肯 > SCP-3000 | 证据:AM0046「深渊克拉肯」',
+      '合并 克拉肯 > SCP-3000 | 证据:AM0015「SCP-3000（巨鳗）」',
+      '改名 克拉肯 > 深海巨兽 | 证据:AM0046「深渊克拉肯」',
+      ...Array(18).fill('删除 不存在'),
+    ];
+    const res = maintainReviewDictionary(rows, lines.join('\n'),
+      (line, reason) => rejections.push({ line, reason }), bodies);
+    expect(res).toEqual({ accepted: 1, rejected: lines.length - 1 });
+    expect(rows[0].tag!.entities.map(e => e.canonical)).toEqual(['SCP-3000']);
+    expect(rows[0].tag!.entities[0].aliases).toContain('巨鳗');
+    expect(rows[1].tag!.entities.map(e => e.canonical)).toEqual(['克拉肯']);
+    expect(rejections.slice(0, 4).map(r => r.reason)).toEqual(['同一性证据不足', '同一性证据不足', '同一性证据不足', '同一性证据不足']);
+    expect(rejections.filter(r => r.reason === '超过维护上限')).toHaveLength(lines.length - REVIEW_MAINTENANCE_LIMIT);
   });
 
   it('在解析处按原因计数，超限按条数而非字段计', () => {
