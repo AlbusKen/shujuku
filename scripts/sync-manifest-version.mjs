@@ -7,7 +7,7 @@ export function syncManifestVersion_ACU(indexText, manifestText) {
   if (!version) throw new Error('根目录 index.js 的 UserScript 头缺少 @version');
 
   const manifest = JSON.parse(manifestText);
-  const suffix = /\b\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/;
+  const suffix = /\b\d+\.\d+(?:\.\d+)?(?:[-+][\w.+-]+)?$/;
   if (typeof manifest.display_name !== 'string' || !suffix.test(manifest.display_name)) {
     throw new Error('manifest.json 的 display_name 末尾没有版本号');
   }

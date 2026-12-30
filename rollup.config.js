@@ -81,7 +81,7 @@ function createReplacePlugin() {
     values: {
       'process.env.NODE_ENV': JSON.stringify('production'),
       'globalThis.__ACU_BUILD_VERSION__': JSON.stringify(ACU_BUILD_VERSION),
-      'globalThis.__ACU_MANIFEST_VERSION__': JSON.stringify(MANIFEST_VERSION),
+      'globalThis.__ACU_MANIFEST_VERSION__': JSON.stringify(ACU_BUILD_VERSION),
       'globalThis.__ACU_SQLITE_ENGINE__': JSON.stringify(ACU_SQLITE_ENGINE),
       [SQL_WASM_BASE64_GLOBAL]: sqlWasmBase64Value,
       '__ACU_SQLITE_ENGINE_IMPORT__': SQL_WASM_IMPORT_ID,
