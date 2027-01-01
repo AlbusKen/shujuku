@@ -269,6 +269,7 @@ export class ZeroLayerSession_ACU {
     allTablesJson: ChatCompletionPromptContext_ACU['allTablesJson'],
     history: readonly Record<string, unknown>[],
     currentInput: string,
+    count?: number,
   ): Pick<ChatCompletionPromptContext_ACU, 'hybridAlgoRecallPrompts' | 'hybridAlgoFilterTexts'> {
     try {
       const resolved = resolveCurrentChatFillMode_ACU();
@@ -278,7 +279,7 @@ export class ZeroLayerSession_ACU {
         tableData: allTablesJson,
         history,
         currentInput,
-        plan,
+        plan: count === undefined || !plan ? plan : { ...plan, resultCount: count },
       });
       if (injection.prompts.length === 0) return {};
       return {
@@ -319,7 +320,7 @@ export class ZeroLayerSession_ACU {
     });
     const hybridAlgoPromptContext = dbAssist?.hybridRecall === false
       ? {}
-      : this.buildHybridAlgoPromptContext(allTablesJson, history, projectedTurnInput);
+      : this.buildHybridAlgoPromptContext(allTablesJson, history, projectedTurnInput, dbAssist?.hybridRecallCount);
     const active: ActiveTurn_ACU = {
       context, envelope, turnId, attemptId, controller: new AbortController(),
       marker: `ACU_ZERO_LAYER_${attemptId.replace(/-/g, '')}`,
@@ -417,7 +418,7 @@ export class ZeroLayerSession_ACU {
       });
       const hybridAlgoPromptContext = options?.dbAssist?.hybridRecall === false
         ? {}
-        : this.buildHybridAlgoPromptContext(allTablesJson, history, projectedCaptureInput);
+        : this.buildHybridAlgoPromptContext(allTablesJson, history, projectedCaptureInput, options?.dbAssist?.hybridRecallCount);
       const attemptId = crypto.randomUUID();
       const capture: ConcurrentCapture_ACU = {
         context,

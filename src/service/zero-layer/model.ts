@@ -77,6 +77,7 @@ export interface ZeroLayerTurnPrompt_ACU {
 export interface ZeroLayerDbAssistOptions_ACU {
   readonly plot?: boolean;
   readonly hybridRecall?: boolean;
+  readonly hybridRecallCount?: number;
 }
 
 /** 会话准备与并发捕获共享的逐次提交选项子集。 */

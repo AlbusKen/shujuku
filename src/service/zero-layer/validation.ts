@@ -134,6 +134,14 @@ export function validateZeroLayerDbAssist_ACU(raw: unknown): asserts raw is Zero
   if (raw.hybridRecall !== undefined) {
     requireZeroLayerValue_ACU(typeof raw.hybridRecall === 'boolean', '回合 dbAssist.hybridRecall 必须为布尔值。');
   }
+  if (raw.hybridRecallCount !== undefined) {
+    requireZeroLayerValue_ACU(isHybridRecallCount_ACU(raw.hybridRecallCount),
+      '回合 dbAssist.hybridRecallCount 必须为 1–200 的整数。');
+  }
+}
+
+export function isHybridRecallCount_ACU(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 200;
 }
 
 /** 确认标记必须与同一载体内的真实正文结算一致，不能只凭逻辑序号认领。 */
